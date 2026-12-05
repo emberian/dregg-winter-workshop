@@ -1,0 +1,511 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>panzk — Pancake Semantic zkVM, Sub-500 KB ZK Passkeys &amp; PQ zkTLS</title>
+<meta name="description" content="Semantic zkVM compiling CakeML Pancake directly to Lean-verified dsig descriptors, with sub-500 KB ZK WebAuthn ES256 passkeys (444 KB faest-128s, 492 KB qrom-s, 7.3 s prove), verified angelic certificates, and PQ zkTLS 1.3 oracle receipts.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="#">pan<span>zk</span></a>
+  <nav class="nav" aria-label="Primary navigation">
+    <a href="#studio">Live Passkey &amp; Vault</a>
+    <a href="#devnet">Solana Devnet</a>
+    <a href="#passkey">Passkey Explorer</a>
+    <a href="#pipeline">Compiler Pipeline</a>
+    <a href="#benchmarks">Benchmarks</a>
+    <a href="#quickstart">Quickstart</a>
+    <a href="#boundaries">Limits</a>
+    <a href="#constellation">Stack</a>
+  </nav>
+</header>
+
+<main class="wrap">
+  <section class="hero">
+    <p class="kicker">CakeML Pancake Semantic zkVM · Sub-500 KB ZK Passkeys · PQ zkTLS 1.3</p>
+    <h1>Compile semantics, not CPUs.<br><em>Sub-500 KB passkeys &amp; PQ zkTLS.</em></h1>
+    <p class="lede">
+      <code>panzk</code> eliminates the fetch/decode/register-file tax of traditional zkVMs by compiling CakeML's low-level <strong>Pancake</strong> language directly into Lean-verified <code>dsig-v2</code> descriptors over one shared committed bit table. It ships sub-500 KB zero-knowledge WebAuthn ES256 passkeys (<code>panzk-passkey</code>), verified angelic <code>@witness</code> certificates (<code>u256</code>, <code>@farkas_cert</code>, <code>@merkle_verify</code>), and a 1,757-LOC post-quantum <code>zkTLS</code> 1.3 oracle price prover (<code>panzk-zktls</code>).
+    </p>
+
+    <div class="stat-grid">
+      <div class="stat">
+        <div class="stat-val">444 / 492 KB</div>
+        <div class="stat-lbl">faest-128s / qrom-s passkey</div>
+        <div class="stat-sub">Both &lt; 500 KB · 400-bit Merkle + 128b QROM</div>
+      </div>
+      <div class="stat">
+        <div class="stat-val">7.29 s</div>
+        <div class="stat-lbl">First passkey prove (32t EPYC)</div>
+        <div class="stat-sub">Down from 62.16 s · 7.4–7.9 s warm</div>
+      </div>
+      <div class="stat">
+        <div class="stat-val">3,043</div>
+        <div class="stat-lbl">Lean 4 theorems &amp; lemmas</div>
+        <div class="stat-sub">168 PanZk modules · 509 jobs · 0 sorry</div>
+      </div>
+      <div class="stat">
+        <div class="stat-val">717 ms</div>
+        <div class="stat-lbl">PQ zkTLS 1.3 warm prove</div>
+        <div class="stat-sub">129 ms verify · 128b QROM ZkSpine · 0 hits</div>
+      </div>
+    </div>
+
+    <div class="cta-row">
+      <a class="btn primary" href="#passkey">Inspect Sub-500 KB Proof Breakdown</a>
+      <a class="btn" href="https://github.com/emberian/panzk">GitHub Repository</a>
+      <a class="btn" href="https://github.com/emberian/panzk/blob/main/docs/PASSKEY.md">Passkey Report</a>
+    </div>
+  </section>
+
+  <section class="panel-grid two-col">
+    <article class="card">
+      <div class="eyebrow">01 · Semantic zkVM + HOL4 CompilerBridge</div>
+      <h2>One bit table, algebra-matched coprocessors.</h2>
+      <p>
+        Standard zkVMs lower source programs to RISC-V traces and pay cycle-by-cycle overhead for every hash, signature, and byte parser. <code>panzk</code> lowers <code>panLang</code>/<code>crepLang</code> into RVSDG regions (<code>&gamma;</code> conditionals, bounded <code>&theta;</code> loops, <code>O(1)</code> Twist RAM ports) and bridges HOL4 <code>panSem.evaluate</code> (<code>CompilerBridge.lean</code>) to SHA-256, BLAKE3, ChaCha20-Poly1305, P-256 ECDSA, and zero-copy parsers.
+      </p>
+    </article>
+    <article class="card">
+      <div class="eyebrow">02 · Sub-500 KB Privacy-Preserving WebAuthn</div>
+      <h2>Prove hardware-bound login in 444–492 KB.</h2>
+      <p>
+        <code>panzk-passkey</code> hides the P-256 credential public key, signature, blinding bytes, authenticator data, and client data JSON behind a 128-bit MAC-linked hybrid proof: wire-deduplicated VOLE-in-the-head (<code>tau = 14</code> on <code>qrom-s</code>) paired with a unified linked P-256 sumcheck, 400-bit Merkle WHIR Round-0, and a <code>Ring71</code>/OuterLab tail (<code>dsig-v2 @ 0e813d5</code>).
+      </p>
+    </article>
+    <article class="card">
+      <div class="eyebrow">03 · Verified Angelic @witness Certificates</div>
+      <h2>u256, Farkas LP infeasibility &amp; Merkle inclusion.</h2>
+      <p>
+        <code>AngelicCert.lean</code> + <code>crates/panzk-zkvm/src/angelic_cert.rs</code> ship Lean-verified, falsifier-tested <code>U256AddGlue</code> (<code>14.4 KB</code>), <code>U256ModWitnessGlue</code> (<code>88.9 KB</code>), overflow-guarded <code>FarkasCertGlue</code> (<code>15.5 KB</code>, <code>y_i &lt; 2^16</code>), and branchless <code>MerkleVerifyGlue</code> (<code>93.4 KB</code> depth-4 <code>@blake3</code>) on 128-bit QROM <code>qrom-s</code>.
+      </p>
+    </article>
+    <article class="card">
+      <div class="eyebrow">04 · Post-Quantum zkTLS 1.3 Oracle Receipts</div>
+      <h2>Authenticate HTTPS JSON quotes without leaking tokens.</h2>
+      <p>
+        <code>crates/panzk-zktls</code> (<code>1,757 LOC</code>) composes RFC 8439 <code>ChaCha20-Poly1305</code>, <code>BLAKE3</code>, and zero-copy Pancake HTTP/JSON parsing (unaligned barrel shifts, <code>\r\n\r\n</code> header-smuggling barrier, RFC 8446 <code>0x17</code>) on 128-bit QROM <code>ZkSpine</code> (<code>717 ms</code> warm prove, <code>129 ms</code> verify) and <code>panzk-voleith</code> while hiding <code>Authorization</code>/<code>Cookie</code>/<code>X-Api-Key</code> headers.
+      </p>
+    </article>
+  </section>
+
+  <section id="studio" class="section">
+    <div class="section-head">
+      <div>
+        <div class="eyebrow">Real WebAuthn &middot; PRF Snapshot Vault &middot; WebAssembly</div>
+        <h2>Live 1-Tap Passkey Delegation, Encrypted KV/Steering Vault &amp; <code>DRGDEL01</code> Bundle</h2>
+      </div>
+      <p class="section-note">
+        <code>panzk_passkey.wasm</code> (<code>wasm32-unknown-unknown</code>, <code>+simd128</code>) runs in a Web Worker. One <code>navigator.credentials.get</code> tap signs
+        <code>SHA-256(&quot;DRGCHN/PASSKEY-DELEGATE/v1&quot; || pk_chan || epoch)</code>, derives AES-256-GCM &amp; blinded KV-index keys from <code>WebAuthn prf</code>, seals a versioned
+        <code>DRGSNAP1</code> session snapshot (monotonic <code>DRGCHN01</code> checkpoint + private residual-steering vector + conversation-prefix HMAC index), and exports a verifiable
+        <code>DRGDEL01</code> <code>DelegationBundle</code> for <code>dreggference-node</code> / <code>keygate</code>.
+      </p>
+    </div>
+    <div class="explorer-shell">
+      <div class="toggle-row">
+        <button class="btn primary" id="studio-create" type="button" disabled>1. Create Passkey (TouchID / Security Key)</button>
+        <button class="btn primary" id="studio-prove" type="button" data-needs="credential" disabled>2. Sign Challenge &amp; Prove in ZK</button>
+        <button class="btn primary" id="studio-tap" type="button" data-needs="credential" disabled>3. One-tap login: delegate, seal/recover DRGSNAP1 &amp; export DRGDEL01</button>
+        <button class="btn" id="studio-clear-mem" type="button" data-needs="hasSession" disabled>4. Simulate Browser Close / Device Switch (wipe WASM keys)</button>
+        <label class="studio-tier">Security tier
+          <select id="studio-tier">
+            <option value="Everyday80" selected>Everyday80 (&ge; 80-bit quantum)</option>
+            <option value="Standard128">Standard128 (&ge; 128-bit quantum)</option>
+          </select>
+        </label>
+      </div>
+      <div class="metrics-strip">
+        <div class="m-box"><span>Prove</span><strong id="studio-prove-ms">&mdash;</strong></div>
+        <div class="m-box"><span>Verify (in browser)</span><strong id="studio-verify-ms">&mdash;</strong></div>
+        <div class="m-box"><span>Proof size</span><strong id="studio-proof-kb">&mdash;</strong></div>
+        <div class="m-box"><span>clientDataJSON</span><strong id="studio-cdj">&mdash;</strong></div>
+        <div class="m-box"><span>Verdict</span><strong id="studio-verdict">&mdash;</strong></div>
+      </div>
+      <div class="metrics-strip studio-three">
+        <div class="m-box"><span>Channel voucher (<code>DRGCHN01</code>)</span><strong id="studio-tap-voucher">&mdash;</strong></div>
+        <div class="m-box"><span>PRF snapshot vault (<code>DRGSNAP1</code>)</span><strong id="studio-tap-vault">&mdash;</strong></div>
+        <div class="m-box"><span>Delegation bundle (<code>DRGDEL01</code>)</span><strong id="studio-tap-delegate">&mdash;</strong></div>
+      </div>
+
+      <div class="studio-grid">
+        <div class="studio-subcard">
+          <h3>Private Residual-Steering &amp; Blinded KV-Prefix Config (Sealed in <code>DRGSNAP1</code>)</h3>
+          <div class="studio-fields">
+            <label>Layer index <input id="studio-steer-layer" type="number" min="0" max="128" value="16"></label>
+            <label>Steering gain &alpha; <input id="studio-steer-gain" type="number" step="0.05" value="1.25"></label>
+            <label>Preset tag <input id="studio-steer-label" type="text" value="concise-technical-v1"></label>
+            <label>Model ID <input id="studio-model-id" type="number" min="1" value="1"></label>
+            <label class="wide">Residual steering vector (<code>Q8.7</code> <code>i16</code> coords)
+              <input id="studio-steer-coords" type="text" value="256,-128,64,512,-384,96,0,-16">
+            </label>
+            <label class="wide">Conversation prefix (indexed via blinded <code>HMAC-SHA256(kv_index_key, &hellip;)</code>)
+              <input id="studio-kv-prefix" type="text" value="system: dark-pouw v1 | model #1\nuser: ">
+            </label>
+            <label>Prefilled tokens <input id="studio-kv-tokens" type="number" min="1" value="1024"></label>
+          </div>
+          <div class="studio-kv-readout">
+            <div><span>Checkpoint recovery:</span> <code id="studio-snap-checkpoint">&mdash;</code></div>
+            <div><span>Recovered steering:</span> <code id="studio-snap-steering">&mdash;</code></div>
+            <div><span>KV prefix HMAC index:</span> <code id="studio-snap-kv">&mdash;</code></div>
+          </div>
+        </div>
+
+        <div class="studio-subcard">
+          <h3>Verifiable <code>DelegationBundle</code> Export (<code>dreggference-node</code> / <code>keygate</code>)</h3>
+          <p class="studio-note">
+            Self-contained <code>DRGDEL01</code> bundle carrying <code>(pk_chan, epoch)</code>, the zero-knowledge passkey proof over
+            <code>delegation_challenge(pk_chan, epoch)</code>, and the latest <code>127 B</code> <code>DRGCHN/STATE/v1</code> voucher — zero <code>credentialId</code> or <code>prf</code> bytes.
+          </p>
+          <div class="toggle-row">
+            <button class="btn" id="studio-verify-bundle" type="button" data-needs="bundleReady" disabled>Re-verify DRGDEL01 in WASM</button>
+            <button class="btn" id="studio-copy-bundle" type="button" data-needs="bundleReady" disabled>Copy JSON Manifest</button>
+            <button class="btn" id="studio-download-bundle" type="button" data-needs="bundleReady" disabled>Download .drgdel</button>
+          </div>
+          <p class="studio-note"><code id="studio-bundle-summary">Run step 3 to generate and verify a DRGDEL01 DelegationBundle.</code></p>
+          <pre id="studio-bundle-json" class="studio-log">&mdash;</pre>
+        </div>
+      </div>
+
+      <p>Credential commitment: <code id="studio-commit">&mdash;</code></p>
+      <div class="toggle-row">
+        <button class="btn" id="studio-tamper-proof" type="button" data-needs="proved" disabled>Tamper: flip 1 proof bit</button>
+        <button class="btn" id="studio-tamper-challenge" type="button" data-needs="proved" disabled>Tamper: flip 1 challenge bit</button>
+        <span id="studio-tamper"></span>
+      </div>
+      <p id="studio-status" role="status">Loading panzk_passkey.wasm&hellip;</p>
+      <pre id="studio-log" class="studio-log"></pre>
+      <span id="studio-qx" hidden></span>
+    </div>
+  </section>
+
+  <section id="devnet" class="section">
+    <div class="section-head">
+      <div>
+        <div class="eyebrow">Live Read-Only Solana Devnet State Inspector</div>
+        <h2>Inspect <code>dreggference</code> (<code>DRGCHN01</code> / <code>DRGMODL2</code>) on Public Devnet</h2>
+      </div>
+      <p class="section-note">
+        Read-only JSON-RPC decoder for live <code>dreggference-program</code> (<a href="https://explorer.solana.com/address/Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En?cluster=devnet"><code>Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En</code></a>; sibling <code>qsag</code> PQ treasury: <a href="https://explorer.solana.com/address/9heTwnYuQgmCTGm8oaEavYUBZRMtVqRvYPefrerJkThn?cluster=devnet"><code>9heTwnYuQgmCTGm8oaEavYUBZRMtVqRvYPefrerJkThn</code></a>). Mainnet-Beta endpoints and genesis hash are hard-blocked.
+      </p>
+    </div>
+    <div class="explorer-shell">
+      <div class="studio-fields devnet-bar">
+        <label class="wide">Devnet / Localnet RPC URL
+          <input id="devnet-rpc-url" type="text" value="https://api.devnet.solana.com">
+        </label>
+        <label class="wide">Program ID (<code>dreggference-program</code>)
+          <input id="devnet-program-id" type="text" value="Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En">
+        </label>
+        <label class="wide">Optional <code>DRGCHN01</code> Channel PDA Lookup
+          <input id="devnet-channel-pda" type="text" placeholder="Base58 channel PDA (or click Use Studio PDA)">
+        </label>
+      </div>
+      <div class="toggle-row">
+        <button class="btn primary" id="devnet-sync-btn" type="button">Sync Live Solana Devnet State</button>
+        <button class="btn" id="devnet-use-studio-pda" type="button">Use Studio Channel PDA</button>
+      </div>
+      <div class="metrics-strip studio-four">
+        <div class="m-box"><span>Confirmed Slot</span><strong id="devnet-slot">&mdash;</strong></div>
+        <div class="m-box"><span>Configs / Models</span><strong id="devnet-configs-models">&mdash;</strong></div>
+        <div class="m-box"><span>Operator Bonds</span><strong id="devnet-operators">&mdash;</strong></div>
+        <div class="m-box"><span>Active Channels</span><strong id="devnet-channels">&mdash;</strong></div>
+      </div>
+      <p id="devnet-status" class="studio-note">Ready to query read-only Solana Devnet accounts owned by <code>Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En</code>.</p>
+      <pre id="devnet-log" class="studio-log">Click &ldquo;Sync Live Solana Devnet State&rdquo; to decode live DRGCONF4, DRGMODL2, DRGOPBD4, DRGREG02, DRGCHN01, and DRGCSL01 accounts.</pre>
+    </div>
+  </section>
+
+  <section id="passkey" class="section">
+    <div class="section-head">
+      <div>
+        <div class="eyebrow">Interactive Proof-Byte Anatomy</div>
+        <h2>WebAuthn Passkey Compression Explorer (Original &rarr; <code>403de4d</code> &rarr; <code>0e813d5</code>)</h2>
+      </div>
+      <p class="section-note">
+        Compare exact canonical wire proof bytes (<code>ZkPasskeyProof::to_bytes</code>) on the 132-byte <code>valid</code> vector (AMD EPYC-Milan, 32 threads, seed 0).
+      </p>
+    </div>
+
+    <div class="explorer-shell">
+      <div class="toggle-row" role="group" aria-label="Passkey profile selector">
+        <button class="chip active" data-profile="now-faest" type="button">Now (0e813d5) · faest-128s</button>
+        <button class="chip" data-profile="now-qrom" type="button">Now (0e813d5) · qrom-s</button>
+        <button class="chip" data-profile="after-faest" type="button">Staggered (403de4d) · faest-128s</button>
+        <button class="chip" data-profile="after-qrom" type="button">Staggered (403de4d) · qrom-s</button>
+        <button class="chip" data-profile="before-faest" type="button">Original · faest-128s</button>
+        <button class="chip" data-profile="before-qrom" type="button">Original · qrom-s</button>
+      </div>
+
+      <div class="metrics-strip" id="pk-metrics"></div>
+
+      <div class="bar-block">
+        <div class="bar-label">
+          <span>Serialized Proof Composition</span>
+          <strong id="pk-total-label"></strong>
+        </div>
+        <div class="stacked-bar" id="pk-bar" role="img" aria-label="Serialized proof byte breakdown"></div>
+        <div class="legend" id="pk-legend"></div>
+      </div>
+
+      <div class="callout info">
+        <strong>How both profiles broke 500 KB (<code>443.5–445.6 KB</code> <code>faest-128s</code> · <code>491.9–492.4 KB</code> <code>qrom-s</code>):</strong>
+        Unified linked P-256 sumcheck + <code>ec_collapse</code>/<code>fk_collapse</code> shrank column &amp; inverse evaluations from <code>397,320 B</code> to <code>10,523 B</code> (37.8&times;); 61/305-bit packing + hybrid 400-bit-Merkle WHIR Round-0 + <code>Ring71</code>/OuterLab tail cut P-256 total from <code>788,668 B</code> to <code>292,636–294,198 B</code>; and wire deduplication + <code>tau = 14</code> cut <code>qrom-s</code> VOLE from <code>323,409 B</code> to <code>199,235 B</code>. Trade-offs: peak RSS is <code>2.52–3.30 GiB</code> and <code>qrom-s</code> verify is <code>1.72–1.98 s</code>.
+      </div>
+    </div>
+  </section>
+
+  <section id="pipeline" class="section">
+    <div class="section-head">
+      <div>
+        <div class="eyebrow">Verified Compilation Chain</div>
+        <h2>From CakeML Pancake to Shared-Spine &amp; Hybrid Proofs</h2>
+      </div>
+      <p class="section-note">
+        Click any compilation stage to inspect its Lean module, proved guarantee, and explicit open verification boundary.
+      </p>
+    </div>
+
+    <div class="stage-row" role="tablist" aria-label="Compiler stages">
+      <button class="stage-btn active" data-stage="pan" role="tab" aria-selected="true" type="button">
+        <span>01</span><strong>panLang + PanSafe</strong>
+      </button>
+      <button class="stage-btn" data-stage="crep" role="tab" aria-selected="false" type="button">
+        <span>02</span><strong>crepLang + TwistRam</strong>
+      </button>
+      <button class="stage-btn" data-stage="desc" role="tab" aria-selected="false" type="button">
+        <span>03</span><strong>AngelicCert &amp; zkTLS</strong>
+      </button>
+      <button class="stage-btn" data-stage="hybrid" role="tab" aria-selected="false" type="button">
+        <span>04</span><strong>&lt; 500 KB Passkey</strong>
+      </button>
+      <button class="stage-btn" data-stage="hol" role="tab" aria-selected="false" type="button">
+        <span>05</span><strong>HOL4 CompilerBridge</strong>
+      </button>
+    </div>
+
+    <div class="stage-panel" id="stage-panel" role="tabpanel"></div>
+  </section>
+
+  <section id="benchmarks" class="section">
+    <div class="section-head">
+      <div>
+        <div class="eyebrow">Measured on Linux AMD EPYC-Milan (32 Threads)</div>
+        <h2>Passkey, zkTLS 1.3 &amp; Angelic Certificate Performance</h2>
+      </div>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Workload / Profile</th>
+            <th>VOLE / Engine</th>
+            <th>First Prove</th>
+            <th>Warm Prove</th>
+            <th>Verify</th>
+            <th>Total Proof</th>
+            <th>Peak RSS</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Passkey Original · <code>faest-128s</code></td>
+            <td><code>158,835 B</code></td>
+            <td><code>62.16 s</code></td>
+            <td><code>9.30 s</code></td>
+            <td><code>265–268 ms</code></td>
+            <td><code>1,113.2–1,113.5 KB</code></td>
+            <td><code>925.8 MiB</code></td>
+          </tr>
+          <tr>
+            <td>Passkey Original · <code>qrom-s</code></td>
+            <td><code>323,409 B</code></td>
+            <td><code>66.50 s</code></td>
+            <td><code>9.99 s</code></td>
+            <td><code>656–713 ms</code></td>
+            <td><code>1,278.3–1,280.8 KB</code></td>
+            <td><code>954.6 MiB</code></td>
+          </tr>
+          <tr>
+            <td>Passkey Staggered (<code>403de4d</code>) · <code>faest-128s</code></td>
+            <td><code>158,835 B</code></td>
+            <td><code>11.50 s</code></td>
+            <td><code>8.80–11.22 s</code></td>
+            <td><code>255–348 ms</code></td>
+            <td><code>945.9–948.0 KB</code></td>
+            <td><code>1,712.0 MiB</code></td>
+          </tr>
+          <tr>
+            <td>Passkey Staggered (<code>403de4d</code>) · <code>qrom-s</code></td>
+            <td><code>323,409 B</code></td>
+            <td><code>11.45 s</code></td>
+            <td><code>10.58–11.12 s</code></td>
+            <td><code>492–503 ms</code></td>
+            <td><code>1,110.6–1,110.9 KB</code></td>
+            <td><code>1,710.0 MiB</code></td>
+          </tr>
+          <tr class="hi-row">
+            <td><strong>Passkey Current (<code>0e813d5</code>) · <code>faest-128s</code></strong></td>
+            <td><strong><code>151,341 B</code></strong></td>
+            <td><strong><code>7.29 s</code></strong></td>
+            <td><strong><code>7.67–7.89 s</code></strong></td>
+            <td><code>352–456 ms</code></td>
+            <td><strong><code>443.5–445.6 KB</code></strong></td>
+            <td><code>2,645.5 MiB</code></td>
+          </tr>
+          <tr class="hi-row">
+            <td><strong>Passkey Current (<code>0e813d5</code>) · <code>qrom-s</code></strong></td>
+            <td><strong><code>199,235 B</code></strong></td>
+            <td><strong><code>7.87 s</code></strong></td>
+            <td><strong><code>7.41–7.59 s</code></strong></td>
+            <td><code>1,718–1,976 ms</code></td>
+            <td><strong><code>491.9–492.4 KB</code></strong></td>
+            <td><code>3,456.7 MiB</code></td>
+          </tr>
+          <tr>
+            <td><code>panzk-zktls</code> Single-Record (<code>176 B</code>)</td>
+            <td><code>ZkSpine</code> (128b QROM)</td>
+            <td><code>855.9 ms</code></td>
+            <td><code>717.3 ms</code></td>
+            <td><code>129.3 ms</code></td>
+            <td><code>1,119.8 KB</code></td>
+            <td>—</td>
+          </tr>
+          <tr>
+            <td><code>panzk-zktls</code> Bidirectional (<code>128 + 192 B</code>)</td>
+            <td><code>ZkSpine</code> (128b QROM)</td>
+            <td><code>1,430.2 ms</code></td>
+            <td><code>1,086.1 ms</code></td>
+            <td><code>193.8 ms</code></td>
+            <td><code>1,203.6 KB</code></td>
+            <td>—</td>
+          </tr>
+          <tr>
+            <td>Angelic Certs (<code>u256_add</code> / <code>farkas</code> / <code>merkle_d4</code>)</td>
+            <td><code>voleith qrom-s</code></td>
+            <td><code>407–750 ms</code></td>
+            <td>—</td>
+            <td><code>335–748 ms</code></td>
+            <td><code>14.4 / 15.5 / 93.4 KB</code></td>
+            <td>—</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="quickstart" class="section">
+    <div class="section-head">
+      <div>
+        <div class="eyebrow">Reproduce in 3 Commands</div>
+        <h2>Build &amp; Verify Locally</h2>
+      </div>
+    </div>
+
+    <div class="code-stack">
+      <div class="code-card">
+        <div class="code-head">
+          <span>1. Build &amp; run the sub-500 KB zero-knowledge WebAuthn ES256 passkey prover (both profiles)</span>
+          <button class="copy-btn" data-copy="RUSTFLAGS='-C target-cpu=native' cargo build --locked --release -p panzk-passkey --example zk_passkey && target/release/examples/zk_passkey valid faest_128s 1 && target/release/examples/zk_passkey valid qrom_s 1" type="button">Copy</button>
+        </div>
+        <pre><code>RUSTFLAGS='-C target-cpu=native' cargo build --locked --release -p panzk-passkey --example zk_passkey &amp;&amp; target/release/examples/zk_passkey valid faest_128s 1 &amp;&amp; target/release/examples/zk_passkey valid qrom_s 1</code></pre>
+      </div>
+      <div class="code-card">
+        <div class="code-head">
+          <span>2. Run passkey hiding, twin-signature replay &amp; splice-tamper tests</span>
+          <button class="copy-btn" data-copy="cargo test --release -p panzk-passkey --test hiding" type="button">Copy</button>
+        </div>
+        <pre><code>cargo test --release -p panzk-passkey --test hiding</code></pre>
+      </div>
+      <div class="code-card">
+        <div class="code-head">
+          <span>3. Run PQ zkTLS oracle receipt, angelic zkVM certificate &amp; compiled Pancake tests</span>
+          <button class="copy-btn" data-copy="cargo test --release -p panzk-zktls && cargo test --release -p panzk-zkvm && cargo test --release -p panzk-prove --test examples" type="button">Copy</button>
+        </div>
+        <pre><code>cargo test --release -p panzk-zktls &amp;&amp; cargo test --release -p panzk-zkvm &amp;&amp; cargo test --release -p panzk-prove --test examples</code></pre>
+      </div>
+    </div>
+  </section>
+
+  <section id="boundaries" class="section">
+    <div class="section-head">
+      <div>
+        <div class="eyebrow">Honest Assurance Scope</div>
+        <h2>Threat Model &amp; Known Gaps</h2>
+      </div>
+    </div>
+
+    <div class="panel-grid two-col">
+      <article class="card">
+        <h3>Verified &amp; Enforced (<code>0 sorry</code>, <code>0 native_decide</code>)</h3>
+        <ul class="plain-list">
+          <li><strong><code>pan_sound_strong</code> &amp; <code>CompilerBridge</code> (<code>hol_panSem_*</code>):</strong> Connects any standard HOL model <code>(M, R)</code> satisfying <code>PanEvaluateEquations M R</code> to compiled entries, <code>&theta;</code>-loops, call inlining, <code>O(1)</code> Twist RAM, subword loads/stores, and angelic <code>@witness</code> + typed FFI.</li>
+          <li><strong><code>zk_passkey_ring71_tail_rbr_sound</code>:</strong> Kernel-checks <code>p256LinkedRing71TailSchedule_ok</code> (400-bit Merkle WHIR-R0 + <code>Ring71</code> tail, <code>&le; 2^-128</code> QROM at <code>2^64</code> queries) composed with binary VOLE (<code>qromS</code>) and 3&times;128-bit MAC link.</li>
+          <li><strong><code>passkey_channel_delegation_sound</code>:</strong> Binds <code>DRGCHN01</code> <code>(channel, seq, cum_fee, mmr_root, receipt_leaf)</code> state vouchers under <code>pk_chan</code> to the committed P-256 credential behind <code>pk_commit</code> over <code>SHA-256(&quot;DRGCHN/PASSKEY-DELEGATE/v1&quot; || pk_chan || epoch)</code> while proving <code>base64url</code>/<code>clientDataOk</code> challenge uniqueness (cross-epoch assertion reuse needs a 66-byte SHA-256 collision), Solana tx header non-confusion, and that the exported view and the <code>768</code>-bit witness interface never read <code>credentialId</code> or <code>WebAuthn prf</code> vault outputs (<code>519/519</code> <code>lake build</code> jobs green).</li>
+          <li><strong><code>AngelicCert</code> &amp; <code>sha256_xorand_sound</code>:</strong> End-to-end soundness for <code>U256</code> arithmetic, overflow-guarded <code>@farkas_cert</code>, <code>@merkle_verify</code>, and 23,296-row <code>GF(2)</code> SHA-256.</li>
+        </ul>
+      </article>
+      <article class="card">
+        <h3>Open &amp; Explicitly Disclosed</h3>
+        <ul class="plain-list">
+          <li><strong>Concrete <code>min</code>/<code>bool</code> article instantiation:</strong> <code>CompilerBridge</code> is non-vacuous via <code>StdBase</code>, but automatically extracting <code>PanSemRep</code> directly from the concrete linked <code>min</code>/<code>bool</code>/<code>panSem</code> OpenTheory article closure remains open (checked against HOL4 vectors today).</li>
+          <li><strong>General <code>.sexp</code> <code>System::wiring</code> emission:</strong> <code>panzk-zkvm</code>'s <code>System::wiring</code> and <code>panzk-zktls</code>'s <code>spine_wiring_for</code> are authored and falsifier-tested in Rust rather than emitted with a Lean proof for arbitrary <code>.sexp</code> programs.</li>
+          <li><strong>End-to-end Rust verifier soundness:</strong> Mechanized refinement from Rust's hiding <code>verify_zk</code>, <code>Ring71</code>/OuterLab tail, and VOLE ROM extraction to <code>Sat</code> remains open (aligned pin: <code>dsig-v2 @ 0e813d5</code>, <code>509/509</code> <code>lake build</code> green).</li>
+          <li><strong>Passkey subset:</strong> ES256 only, 37-byte authenticator data, <code>1 &le; prefix_len &lt; cdj_len &le; 512</code> (real macOS, iOS and Android assertions run 260–450 bytes), no extensions or cross-origin assertions.</li>
+        </ul>
+      </article>
+    </div>
+  </section>
+
+  <section id="constellation" class="section">
+    <div class="section-head">
+      <div>
+        <div class="eyebrow">Full Stack</div>
+        <h2>The 7-Repo Constellation</h2>
+      </div>
+    </div>
+    <div class="constellation-grid">
+      <a class="c-card" href="https://emberian.github.io/dreggference/">
+        <strong>dreggference</strong>
+        <span>Solana SBF dark inference marketplace, FBA1 &amp; PTJ1 fraud court</span>
+      </a>
+      <a class="c-card" href="https://emberian.github.io/hfhss/">
+        <strong>hfhss</strong>
+        <span>Dark-PoUW blind encrypted inference, Ext2 3PC &amp; 1,072 B ErasureReceipts</span>
+      </a>
+      <a class="c-card" href="https://github.com/emberian/llama-dark-pouw/tree/dark-pouw">
+        <strong>llama-dark-pouw</strong>
+        <span>Metal &amp; Vulkan GPU miner/runtime for 27B PTQ1_0 &amp; LPN-PoUW</span>
+      </a>
+      <a class="c-card" href="https://emberian.github.io/dsig-v2/">
+        <strong>dsig-v2</strong>
+        <span>Law #1 Lean ZK coprocessors, shared bit table &amp; Ext5 Dark FBA</span>
+      </a>
+      <a class="c-card current" href="#">
+        <strong>panzk</strong>
+        <span>Pancake semantic zkVM, &lt; 500 KB ZK passkeys &amp; PQ zkTLS 1.3</span>
+      </a>
+      <a class="c-card" href="https://emberian.github.io/qsag/">
+        <strong>qsag</strong>
+        <span>PQ threshold signing, &lt; 4.1 ms Beam aggregation &amp; 19-chain migration</span>
+      </a>
+      <a class="c-card" href="https://github.com/emberian/keygate">
+        <strong>keygate</strong>
+        <span>Isolated credential &amp; Solana signing broker + &lt; 30 ms PQ guardrails</span>
+      </a>
+    </div>
+  </section>
+</main>
+
+<footer class="footer">
+  <span><code>panzk</code> · Dual-licensed MIT OR Apache-2.0 · Zero external CDN dependencies</span>
+  <span><a href="https://github.com/emberian/panzk">Source</a> · <a href="https://github.com/emberian/panzk/blob/main/docs/PASSKEY.md">PASSKEY.md</a> · <a href="https://github.com/emberian/panzk/blob/main/docs/SEMANTIC_ZKVM.md">SEMANTIC_ZKVM.md</a></span>
+</footer>
+
+<script src="app.js"></script>
+<script src="studio.js"></script>
+</body>
+</html>

@@ -1,0 +1,456 @@
+[
+  {
+    "name": "valid",
+    "comment": "client and authenticator output, unchanged",
+    "failing": [],
+    "statement": {
+      "rp_id": "example.com",
+      "challenge": "16c2dec9c888ca7641a56f64fc114f4571cce75c207dd22adf252735c6a6c918",
+      "origin": "https://example.com",
+      "stored_sign_count": 41,
+      "require_uv": false,
+      "key_commitment": "23d243bfd3cdb152030fcfd9d8806e5d058398a2e48216dab3f328e576ea3032"
+    },
+    "assertion": {
+      "authenticator_data": "a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19471d0000002a",
+      "client_data_json": "7b2274797065223a22776562617574686e2e676574222c226368616c6c656e6765223a2246734c6579636949796e5a427057396b5f4246505258484d35317767666449713379556e4e63616d795267222c226f726967696e223a2268747470733a2f2f6578616d706c652e636f6d222c2263726f73734f726967696e223a66616c73657d",
+      "credential_public_key": "a5010203262001215820f8f13697e42392a80e21b1274431239a49cd28b64f4489337edd8523336043b92258208e94927250ae2178cfe0a1bbe946c4ed8c5f7675233fd18a65efbe81558cea38",
+      "blind": "9757304a0e8eada8606a093f2c43b0e825f520de83948ca88c1a84a8e4789bd9",
+      "sig_r": "5f9e851a09056469aa8f5f4cc59ca0aac2affa75caf0f422d1a1b41eba68b9a7",
+      "sig_s": "60fdda753356b6f530fb434968a38c70d260bbe43d38d86d90ea18af595f07ec"
+    }
+  },
+  {
+    "name": "valid_uv_required",
+    "comment": "the RP requires UV and the authenticator verified the user",
+    "failing": [],
+    "statement": {
+      "rp_id": "example.com",
+      "challenge": "16c2dec9c888ca7641a56f64fc114f4571cce75c207dd22adf252735c6a6c918",
+      "origin": "https://example.com",
+      "stored_sign_count": 41,
+      "require_uv": true,
+      "key_commitment": "23d243bfd3cdb152030fcfd9d8806e5d058398a2e48216dab3f328e576ea3032"
+    },
+    "assertion": {
+      "authenticator_data": "a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19471d0000002a",
+      "client_data_json": "7b2274797065223a22776562617574686e2e676574222c226368616c6c656e6765223a2246734c6579636949796e5a427057396b5f4246505258484d35317767666449713379556e4e63616d795267222c226f726967696e223a2268747470733a2f2f6578616d706c652e636f6d222c2263726f73734f726967696e223a66616c73657d",
+      "credential_public_key": "a5010203262001215820f8f13697e42392a80e21b1274431239a49cd28b64f4489337edd8523336043b92258208e94927250ae2178cfe0a1bbe946c4ed8c5f7675233fd18a65efbe81558cea38",
+      "blind": "9757304a0e8eada8606a093f2c43b0e825f520de83948ca88c1a84a8e4789bd9",
+      "sig_r": "5f9e851a09056469aa8f5f4cc59ca0aac2affa75caf0f422d1a1b41eba68b9a7",
+      "sig_s": "60fdda753356b6f530fb434968a38c70d260bbe43d38d86d90ea18af595f07ec"
+    }
+  },
+  {
+    "name": "valid_chrome_member",
+    "comment": "clientDataJSON with the member Chrome appends",
+    "failing": [],
+    "statement": {
+      "rp_id": "example.com",
+      "challenge": "16c2dec9c888ca7641a56f64fc114f4571cce75c207dd22adf252735c6a6c918",
+      "origin": "https://example.com",
+      "stored_sign_count": 41,
+      "require_uv": false,
+      "key_commitment": "23d243bfd3cdb152030fcfd9d8806e5d058398a2e48216dab3f328e576ea3032"
+    },
+    "assertion": {
+      "authenticator_data": "a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19471d0000002a",
+      "client_data_json": "7b2274797065223a22776562617574686e2e676574222c226368616c6c656e6765223a2246734c6579636949796e5a427057396b5f4246505258484d35317767666449713379556e4e63616d795267222c226f726967696e223a2268747470733a2f2f6578616d706c652e636f6d222c2263726f73734f726967696e223a66616c73652c226f746865725f6b6579735f63616e5f62655f61646465645f68657265223a22646f206e6f7420636f6d7061726520636c69656e74446174614a534f4e20616761696e737420612074656d706c6174652e205365652068747470733a2f2f676f6f2e676c2f796162506578227d",
+      "credential_public_key": "a5010203262001215820f8f13697e42392a80e21b1274431239a49cd28b64f4489337edd8523336043b92258208e94927250ae2178cfe0a1bbe946c4ed8c5f7675233fd18a65efbe81558cea38",
+      "blind": "9757304a0e8eada8606a093f2c43b0e825f520de83948ca88c1a84a8e4789bd9",
+      "sig_r": "c572c12ea0016adb1476f994baeb817cd76e850340a687989c9dacbc3594798e",
+      "sig_s": "edea95b291029acb32a4b6b7f251d28860437b2c1ad892416ae240986a77c2e8"
+    }
+  },
+  {
+    "name": "wrong_rp_id",
+    "comment": "the statement names another RP ID",
+    "failing": [
+      "rpIdHash"
+    ],
+    "statement": {
+      "rp_id": "evil.example",
+      "challenge": "16c2dec9c888ca7641a56f64fc114f4571cce75c207dd22adf252735c6a6c918",
+      "origin": "https://example.com",
+      "stored_sign_count": 41,
+      "require_uv": false,
+      "key_commitment": "23d243bfd3cdb152030fcfd9d8806e5d058398a2e48216dab3f328e576ea3032"
+    },
+    "assertion": {
+      "authenticator_data": "a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19471d0000002a",
+      "client_data_json": "7b2274797065223a22776562617574686e2e676574222c226368616c6c656e6765223a2246734c6579636949796e5a427057396b5f4246505258484d35317767666449713379556e4e63616d795267222c226f726967696e223a2268747470733a2f2f6578616d706c652e636f6d222c2263726f73734f726967696e223a66616c73657d",
+      "credential_public_key": "a5010203262001215820f8f13697e42392a80e21b1274431239a49cd28b64f4489337edd8523336043b92258208e94927250ae2178cfe0a1bbe946c4ed8c5f7675233fd18a65efbe81558cea38",
+      "blind": "9757304a0e8eada8606a093f2c43b0e825f520de83948ca88c1a84a8e4789bd9",
+      "sig_r": "5f9e851a09056469aa8f5f4cc59ca0aac2affa75caf0f422d1a1b41eba68b9a7",
+      "sig_s": "60fdda753356b6f530fb434968a38c70d260bbe43d38d86d90ea18af595f07ec"
+    }
+  },
+  {
+    "name": "wrong_challenge",
+    "comment": "the statement names another challenge",
+    "failing": [
+      "clientData"
+    ],
+    "statement": {
+      "rp_id": "example.com",
+      "challenge": "1f9ec872603c17a4dc94c9f55a4a4ea9072bc15640e49dbddb35c43d090ee377",
+      "origin": "https://example.com",
+      "stored_sign_count": 41,
+      "require_uv": false,
+      "key_commitment": "23d243bfd3cdb152030fcfd9d8806e5d058398a2e48216dab3f328e576ea3032"
+    },
+    "assertion": {
+      "authenticator_data": "a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19471d0000002a",
+      "client_data_json": "7b2274797065223a22776562617574686e2e676574222c226368616c6c656e6765223a2246734c6579636949796e5a427057396b5f4246505258484d35317767666449713379556e4e63616d795267222c226f726967696e223a2268747470733a2f2f6578616d706c652e636f6d222c2263726f73734f726967696e223a66616c73657d",
+      "credential_public_key": "a5010203262001215820f8f13697e42392a80e21b1274431239a49cd28b64f4489337edd8523336043b92258208e94927250ae2178cfe0a1bbe946c4ed8c5f7675233fd18a65efbe81558cea38",
+      "blind": "9757304a0e8eada8606a093f2c43b0e825f520de83948ca88c1a84a8e4789bd9",
+      "sig_r": "5f9e851a09056469aa8f5f4cc59ca0aac2affa75caf0f422d1a1b41eba68b9a7",
+      "sig_s": "60fdda753356b6f530fb434968a38c70d260bbe43d38d86d90ea18af595f07ec"
+    }
+  },
+  {
+    "name": "wrong_origin",
+    "comment": "the statement names another origin",
+    "failing": [
+      "clientData"
+    ],
+    "statement": {
+      "rp_id": "example.com",
+      "challenge": "16c2dec9c888ca7641a56f64fc114f4571cce75c207dd22adf252735c6a6c918",
+      "origin": "https://evil.example",
+      "stored_sign_count": 41,
+      "require_uv": false,
+      "key_commitment": "23d243bfd3cdb152030fcfd9d8806e5d058398a2e48216dab3f328e576ea3032"
+    },
+    "assertion": {
+      "authenticator_data": "a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19471d0000002a",
+      "client_data_json": "7b2274797065223a22776562617574686e2e676574222c226368616c6c656e6765223a2246734c6579636949796e5a427057396b5f4246505258484d35317767666449713379556e4e63616d795267222c226f726967696e223a2268747470733a2f2f6578616d706c652e636f6d222c2263726f73734f726967696e223a66616c73657d",
+      "credential_public_key": "a5010203262001215820f8f13697e42392a80e21b1274431239a49cd28b64f4489337edd8523336043b92258208e94927250ae2178cfe0a1bbe946c4ed8c5f7675233fd18a65efbe81558cea38",
+      "blind": "9757304a0e8eada8606a093f2c43b0e825f520de83948ca88c1a84a8e4789bd9",
+      "sig_r": "5f9e851a09056469aa8f5f4cc59ca0aac2affa75caf0f422d1a1b41eba68b9a7",
+      "sig_s": "60fdda753356b6f530fb434968a38c70d260bbe43d38d86d90ea18af595f07ec"
+    }
+  },
+  {
+    "name": "up_clear",
+    "comment": "UP cleared and re-signed",
+    "failing": [
+      "userPresent"
+    ],
+    "statement": {
+      "rp_id": "example.com",
+      "challenge": "16c2dec9c888ca7641a56f64fc114f4571cce75c207dd22adf252735c6a6c918",
+      "origin": "https://example.com",
+      "stored_sign_count": 41,
+      "require_uv": false,
+      "key_commitment": "23d243bfd3cdb152030fcfd9d8806e5d058398a2e48216dab3f328e576ea3032"
+    },
+    "assertion": {
+      "authenticator_data": "a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19471c0000002a",
+      "client_data_json": "7b2274797065223a22776562617574686e2e676574222c226368616c6c656e6765223a2246734c6579636949796e5a427057396b5f4246505258484d35317767666449713379556e4e63616d795267222c226f726967696e223a2268747470733a2f2f6578616d706c652e636f6d222c2263726f73734f726967696e223a66616c73657d",
+      "credential_public_key": "a5010203262001215820f8f13697e42392a80e21b1274431239a49cd28b64f4489337edd8523336043b92258208e94927250ae2178cfe0a1bbe946c4ed8c5f7675233fd18a65efbe81558cea38",
+      "blind": "9757304a0e8eada8606a093f2c43b0e825f520de83948ca88c1a84a8e4789bd9",
+      "sig_r": "96bd5d2f8816a6b81b058fbb0493473a8301ee56c773143512072653ba321a10",
+      "sig_s": "74a8363005c7c483f95ee51ee37930cde6e7669439f1c6fd6b724ade4080f3d2"
+    }
+  },
+  {
+    "name": "uv_missing",
+    "comment": "the RP requires UV; UV cleared and re-signed",
+    "failing": [
+      "userVerified"
+    ],
+    "statement": {
+      "rp_id": "example.com",
+      "challenge": "16c2dec9c888ca7641a56f64fc114f4571cce75c207dd22adf252735c6a6c918",
+      "origin": "https://example.com",
+      "stored_sign_count": 41,
+      "require_uv": true,
+      "key_commitment": "23d243bfd3cdb152030fcfd9d8806e5d058398a2e48216dab3f328e576ea3032"
+    },
+    "assertion": {
+      "authenticator_data": "a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce1947190000002a",
+      "client_data_json": "7b2274797065223a22776562617574686e2e676574222c226368616c6c656e6765223a2246734c6579636949796e5a427057396b5f4246505258484d35317767666449713379556e4e63616d795267222c226f726967696e223a2268747470733a2f2f6578616d706c652e636f6d222c2263726f73734f726967696e223a66616c73657d",
+      "credential_public_key": "a5010203262001215820f8f13697e42392a80e21b1274431239a49cd28b64f4489337edd8523336043b92258208e94927250ae2178cfe0a1bbe946c4ed8c5f7675233fd18a65efbe81558cea38",
+      "blind": "9757304a0e8eada8606a093f2c43b0e825f520de83948ca88c1a84a8e4789bd9",
+      "sig_r": "39a1e9756ec84410e6064ada9a74d10038604333aac5925512e8933bbb6f3e0e",
+      "sig_s": "d00a2f031b70885c272e4c6b95fda10d81f981d2df613d810ee3fcd5ac07a62d"
+    }
+  },
+  {
+    "name": "bs_without_be",
+    "comment": "BS set without BE, re-signed",
+    "failing": [
+      "backupState"
+    ],
+    "statement": {
+      "rp_id": "example.com",
+      "challenge": "16c2dec9c888ca7641a56f64fc114f4571cce75c207dd22adf252735c6a6c918",
+      "origin": "https://example.com",
+      "stored_sign_count": 41,
+      "require_uv": false,
+      "key_commitment": "23d243bfd3cdb152030fcfd9d8806e5d058398a2e48216dab3f328e576ea3032"
+    },
+    "assertion": {
+      "authenticator_data": "a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce1947150000002a",
+      "client_data_json": "7b2274797065223a22776562617574686e2e676574222c226368616c6c656e6765223a2246734c6579636949796e5a427057396b5f4246505258484d35317767666449713379556e4e63616d795267222c226f726967696e223a2268747470733a2f2f6578616d706c652e636f6d222c2263726f73734f726967696e223a66616c73657d",
+      "credential_public_key": "a5010203262001215820f8f13697e42392a80e21b1274431239a49cd28b64f4489337edd8523336043b92258208e94927250ae2178cfe0a1bbe946c4ed8c5f7675233fd18a65efbe81558cea38",
+      "blind": "9757304a0e8eada8606a093f2c43b0e825f520de83948ca88c1a84a8e4789bd9",
+      "sig_r": "de7004fd62126839ce2c1396fc7ca0807a0cf357031a82499dfcfe8753ee289d",
+      "sig_s": "e45857e8af5ae8da9631ce8ef1cd74309d7027659da62dfcfb04b56513562006"
+    }
+  },
+  {
+    "name": "ed_without_extensions",
+    "comment": "ED set on 37 bytes of authenticator data, re-signed",
+    "failing": [
+      "authDataShape"
+    ],
+    "statement": {
+      "rp_id": "example.com",
+      "challenge": "16c2dec9c888ca7641a56f64fc114f4571cce75c207dd22adf252735c6a6c918",
+      "origin": "https://example.com",
+      "stored_sign_count": 41,
+      "require_uv": false,
+      "key_commitment": "23d243bfd3cdb152030fcfd9d8806e5d058398a2e48216dab3f328e576ea3032"
+    },
+    "assertion": {
+      "authenticator_data": "a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19479d0000002a",
+      "client_data_json": "7b2274797065223a22776562617574686e2e676574222c226368616c6c656e6765223a2246734c6579636949796e5a427057396b5f4246505258484d35317767666449713379556e4e63616d795267222c226f726967696e223a2268747470733a2f2f6578616d706c652e636f6d222c2263726f73734f726967696e223a66616c73657d",
+      "credential_public_key": "a5010203262001215820f8f13697e42392a80e21b1274431239a49cd28b64f4489337edd8523336043b92258208e94927250ae2178cfe0a1bbe946c4ed8c5f7675233fd18a65efbe81558cea38",
+      "blind": "9757304a0e8eada8606a093f2c43b0e825f520de83948ca88c1a84a8e4789bd9",
+      "sig_r": "c0d99b1ace9c084bb9dca439cb120c28d817a8607550d58ca77a1a78659e935a",
+      "sig_s": "fab159a728454338dd603dcec8a8a0ddbd4342036064116c7ea63d302a6291ed"
+    }
+  },
+  {
+    "name": "counter_replay",
+    "comment": "the RP already saw this counter value",
+    "failing": [
+      "signCount"
+    ],
+    "statement": {
+      "rp_id": "example.com",
+      "challenge": "16c2dec9c888ca7641a56f64fc114f4571cce75c207dd22adf252735c6a6c918",
+      "origin": "https://example.com",
+      "stored_sign_count": 42,
+      "require_uv": false,
+      "key_commitment": "23d243bfd3cdb152030fcfd9d8806e5d058398a2e48216dab3f328e576ea3032"
+    },
+    "assertion": {
+      "authenticator_data": "a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19471d0000002a",
+      "client_data_json": "7b2274797065223a22776562617574686e2e676574222c226368616c6c656e6765223a2246734c6579636949796e5a427057396b5f4246505258484d35317767666449713379556e4e63616d795267222c226f726967696e223a2268747470733a2f2f6578616d706c652e636f6d222c2263726f73734f726967696e223a66616c73657d",
+      "credential_public_key": "a5010203262001215820f8f13697e42392a80e21b1274431239a49cd28b64f4489337edd8523336043b92258208e94927250ae2178cfe0a1bbe946c4ed8c5f7675233fd18a65efbe81558cea38",
+      "blind": "9757304a0e8eada8606a093f2c43b0e825f520de83948ca88c1a84a8e4789bd9",
+      "sig_r": "5f9e851a09056469aa8f5f4cc59ca0aac2affa75caf0f422d1a1b41eba68b9a7",
+      "sig_s": "60fdda753356b6f530fb434968a38c70d260bbe43d38d86d90ea18af595f07ec"
+    }
+  },
+  {
+    "name": "tampered_signature",
+    "comment": "one bit of s flipped",
+    "failing": [
+      "signature"
+    ],
+    "statement": {
+      "rp_id": "example.com",
+      "challenge": "16c2dec9c888ca7641a56f64fc114f4571cce75c207dd22adf252735c6a6c918",
+      "origin": "https://example.com",
+      "stored_sign_count": 41,
+      "require_uv": false,
+      "key_commitment": "23d243bfd3cdb152030fcfd9d8806e5d058398a2e48216dab3f328e576ea3032"
+    },
+    "assertion": {
+      "authenticator_data": "a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19471d0000002a",
+      "client_data_json": "7b2274797065223a22776562617574686e2e676574222c226368616c6c656e6765223a2246734c6579636949796e5a427057396b5f4246505258484d35317767666449713379556e4e63616d795267222c226f726967696e223a2268747470733a2f2f6578616d706c652e636f6d222c2263726f73734f726967696e223a66616c73657d",
+      "credential_public_key": "a5010203262001215820f8f13697e42392a80e21b1274431239a49cd28b64f4489337edd8523336043b92258208e94927250ae2178cfe0a1bbe946c4ed8c5f7675233fd18a65efbe81558cea38",
+      "blind": "9757304a0e8eada8606a093f2c43b0e825f520de83948ca88c1a84a8e4789bd9",
+      "sig_r": "5f9e851a09056469aa8f5f4cc59ca0aac2affa75caf0f422d1a1b41eba68b9a7",
+      "sig_s": "60fdda753356b6f530fb434968a38c70d260bbe43d38d86d90ea18af595f07ed"
+    }
+  },
+  {
+    "name": "swapped_key",
+    "comment": "the commitment and COSE_Key are another key's; the signature is key A's",
+    "failing": [
+      "signature"
+    ],
+    "statement": {
+      "rp_id": "example.com",
+      "challenge": "16c2dec9c888ca7641a56f64fc114f4571cce75c207dd22adf252735c6a6c918",
+      "origin": "https://example.com",
+      "stored_sign_count": 41,
+      "require_uv": false,
+      "key_commitment": "ccee9c1433ef7d41c971ab3425ab38ec0238a2a844db7922781d58747d4888a7"
+    },
+    "assertion": {
+      "authenticator_data": "a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19471d0000002a",
+      "client_data_json": "7b2274797065223a22776562617574686e2e676574222c226368616c6c656e6765223a2246734c6579636949796e5a427057396b5f4246505258484d35317767666449713379556e4e63616d795267222c226f726967696e223a2268747470733a2f2f6578616d706c652e636f6d222c2263726f73734f726967696e223a66616c73657d",
+      "credential_public_key": "a5010203262001215820e2a1697984e6cff392b6d5460712b1ed468756b96d896429ae8f7981063d035d22582098621e8560a3bb2d31ee0e9c415dfcc090c046c79768f8da0b3f2c6a56e4c209",
+      "blind": "9757304a0e8eada8606a093f2c43b0e825f520de83948ca88c1a84a8e4789bd9",
+      "sig_r": "5f9e851a09056469aa8f5f4cc59ca0aac2affa75caf0f422d1a1b41eba68b9a7",
+      "sig_s": "60fdda753356b6f530fb434968a38c70d260bbe43d38d86d90ea18af595f07ec"
+    }
+  },
+  {
+    "name": "wrong_blind",
+    "comment": "the blinding bytes do not open the commitment",
+    "failing": [
+      "keyCommitment"
+    ],
+    "statement": {
+      "rp_id": "example.com",
+      "challenge": "16c2dec9c888ca7641a56f64fc114f4571cce75c207dd22adf252735c6a6c918",
+      "origin": "https://example.com",
+      "stored_sign_count": 41,
+      "require_uv": false,
+      "key_commitment": "23d243bfd3cdb152030fcfd9d8806e5d058398a2e48216dab3f328e576ea3032"
+    },
+    "assertion": {
+      "authenticator_data": "a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19471d0000002a",
+      "client_data_json": "7b2274797065223a22776562617574686e2e676574222c226368616c6c656e6765223a2246734c6579636949796e5a427057396b5f4246505258484d35317767666449713379556e4e63616d795267222c226f726967696e223a2268747470733a2f2f6578616d706c652e636f6d222c2263726f73734f726967696e223a66616c73657d",
+      "credential_public_key": "a5010203262001215820f8f13697e42392a80e21b1274431239a49cd28b64f4489337edd8523336043b92258208e94927250ae2178cfe0a1bbe946c4ed8c5f7675233fd18a65efbe81558cea38",
+      "blind": "9657304a0e8eada8606a093f2c43b0e825f520de83948ca88c1a84a8e4789bd9",
+      "sig_r": "5f9e851a09056469aa8f5f4cc59ca0aac2affa75caf0f422d1a1b41eba68b9a7",
+      "sig_s": "60fdda753356b6f530fb434968a38c70d260bbe43d38d86d90ea18af595f07ec"
+    }
+  },
+  {
+    "name": "duplicate_origin",
+    "comment": "a second origin member after the prefix, re-signed: limited verification passes, JSON.parse reads the second",
+    "failing": [
+      "clientData"
+    ],
+    "statement": {
+      "rp_id": "example.com",
+      "challenge": "16c2dec9c888ca7641a56f64fc114f4571cce75c207dd22adf252735c6a6c918",
+      "origin": "https://example.com",
+      "stored_sign_count": 41,
+      "require_uv": false,
+      "key_commitment": "23d243bfd3cdb152030fcfd9d8806e5d058398a2e48216dab3f328e576ea3032"
+    },
+    "assertion": {
+      "authenticator_data": "a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19471d0000002a",
+      "client_data_json": "7b2274797065223a22776562617574686e2e676574222c226368616c6c656e6765223a2246734c6579636949796e5a427057396b5f4246505258484d35317767666449713379556e4e63616d795267222c226f726967696e223a2268747470733a2f2f6578616d706c652e636f6d222c2263726f73734f726967696e223a66616c73652c226f726967696e223a2268747470733a2f2f6576696c2e6578616d706c65227d",
+      "credential_public_key": "a5010203262001215820f8f13697e42392a80e21b1274431239a49cd28b64f4489337edd8523336043b92258208e94927250ae2178cfe0a1bbe946c4ed8c5f7675233fd18a65efbe81558cea38",
+      "blind": "9757304a0e8eada8606a093f2c43b0e825f520de83948ca88c1a84a8e4789bd9",
+      "sig_r": "129970c17f33131794f2b770c44e4d357c8bce064297b2424d08d161865f8304",
+      "sig_s": "b15cd3220ff2a00759d8a4806c1e065698a42c2fc2e0d76f63049934b898bda4"
+    }
+  },
+  {
+    "name": "escaped_origin_key",
+    "comment": "the second origin member's key escaped, re-signed",
+    "failing": [
+      "clientData"
+    ],
+    "statement": {
+      "rp_id": "example.com",
+      "challenge": "16c2dec9c888ca7641a56f64fc114f4571cce75c207dd22adf252735c6a6c918",
+      "origin": "https://example.com",
+      "stored_sign_count": 41,
+      "require_uv": false,
+      "key_commitment": "23d243bfd3cdb152030fcfd9d8806e5d058398a2e48216dab3f328e576ea3032"
+    },
+    "assertion": {
+      "authenticator_data": "a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19471d0000002a",
+      "client_data_json": "7b2274797065223a22776562617574686e2e676574222c226368616c6c656e6765223a2246734c6579636949796e5a427057396b5f4246505258484d35317767666449713379556e4e63616d795267222c226f726967696e223a2268747470733a2f2f6578616d706c652e636f6d222c2263726f73734f726967696e223a66616c73652c225c7530303666726967696e223a2268747470733a2f2f6576696c2e6578616d706c65227d",
+      "credential_public_key": "a5010203262001215820f8f13697e42392a80e21b1274431239a49cd28b64f4489337edd8523336043b92258208e94927250ae2178cfe0a1bbe946c4ed8c5f7675233fd18a65efbe81558cea38",
+      "blind": "9757304a0e8eada8606a093f2c43b0e825f520de83948ca88c1a84a8e4789bd9",
+      "sig_r": "9ad725424ebb3239f8999bba3db4d7454e16d2d54ad3fc460daa9eeed83a8850",
+      "sig_s": "ccbf48faecfd7b42173a8a795078b0c4b71ddaf741c95631fa6ff789754a04da"
+    }
+  },
+  {
+    "name": "malformed_json",
+    "comment": "a member without a value after the prefix, re-signed",
+    "failing": [
+      "clientData"
+    ],
+    "statement": {
+      "rp_id": "example.com",
+      "challenge": "16c2dec9c888ca7641a56f64fc114f4571cce75c207dd22adf252735c6a6c918",
+      "origin": "https://example.com",
+      "stored_sign_count": 41,
+      "require_uv": false,
+      "key_commitment": "23d243bfd3cdb152030fcfd9d8806e5d058398a2e48216dab3f328e576ea3032"
+    },
+    "assertion": {
+      "authenticator_data": "a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19471d0000002a",
+      "client_data_json": "7b2274797065223a22776562617574686e2e676574222c226368616c6c656e6765223a2246734c6579636949796e5a427057396b5f4246505258484d35317767666449713379556e4e63616d795267222c226f726967696e223a2268747470733a2f2f6578616d706c652e636f6d222c2263726f73734f726967696e223a66616c73652c2278223a7d",
+      "credential_public_key": "a5010203262001215820f8f13697e42392a80e21b1274431239a49cd28b64f4489337edd8523336043b92258208e94927250ae2178cfe0a1bbe946c4ed8c5f7675233fd18a65efbe81558cea38",
+      "blind": "9757304a0e8eada8606a093f2c43b0e825f520de83948ca88c1a84a8e4789bd9",
+      "sig_r": "9aaa7db2c26a8f7b9359a2fc3f608aece638013910561fed9347d3dcf94b412c",
+      "sig_s": "b725b02953f5f7e806d497d792e48d1166941b1204eabff9e69206475d5fdddb"
+    }
+  },
+  {
+    "name": "truncated_after_prefix",
+    "comment": "the prefix followed by a comma and nothing else, re-signed: as long as `valid`; limited verification passes, the parse does not",
+    "failing": [
+      "clientData"
+    ],
+    "statement": {
+      "rp_id": "example.com",
+      "challenge": "16c2dec9c888ca7641a56f64fc114f4571cce75c207dd22adf252735c6a6c918",
+      "origin": "https://example.com",
+      "stored_sign_count": 41,
+      "require_uv": false,
+      "key_commitment": "23d243bfd3cdb152030fcfd9d8806e5d058398a2e48216dab3f328e576ea3032"
+    },
+    "assertion": {
+      "authenticator_data": "a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19471d0000002a",
+      "client_data_json": "7b2274797065223a22776562617574686e2e676574222c226368616c6c656e6765223a2246734c6579636949796e5a427057396b5f4246505258484d35317767666449713379556e4e63616d795267222c226f726967696e223a2268747470733a2f2f6578616d706c652e636f6d222c2263726f73734f726967696e223a66616c73652c",
+      "credential_public_key": "a5010203262001215820f8f13697e42392a80e21b1274431239a49cd28b64f4489337edd8523336043b92258208e94927250ae2178cfe0a1bbe946c4ed8c5f7675233fd18a65efbe81558cea38",
+      "blind": "9757304a0e8eada8606a093f2c43b0e825f520de83948ca88c1a84a8e4789bd9",
+      "sig_r": "3b15c9da7b454f2b2117084e7024a941d5f97597e73125f9ec0633d125ef433f",
+      "sig_s": "ae709a2b1f02551886a47526f837f5167820edd6998c87db291d50a9ff8a6ba2"
+    }
+  },
+  {
+    "name": "duplicate_origin_chrome_length",
+    "comment": "a second origin member and a filler, re-signed: as long as `valid_chrome_member`",
+    "failing": [
+      "clientData"
+    ],
+    "statement": {
+      "rp_id": "example.com",
+      "challenge": "16c2dec9c888ca7641a56f64fc114f4571cce75c207dd22adf252735c6a6c918",
+      "origin": "https://example.com",
+      "stored_sign_count": 41,
+      "require_uv": false,
+      "key_commitment": "23d243bfd3cdb152030fcfd9d8806e5d058398a2e48216dab3f328e576ea3032"
+    },
+    "assertion": {
+      "authenticator_data": "a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19471d0000002a",
+      "client_data_json": "7b2274797065223a22776562617574686e2e676574222c226368616c6c656e6765223a2246734c6579636949796e5a427057396b5f4246505258484d35317767666449713379556e4e63616d795267222c226f726967696e223a2268747470733a2f2f6578616d706c652e636f6d222c2263726f73734f726967696e223a66616c73652c226f726967696e223a2268747470733a2f2f6576696c2e6578616d706c65222c2278223a2261616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161227d",
+      "credential_public_key": "a5010203262001215820f8f13697e42392a80e21b1274431239a49cd28b64f4489337edd8523336043b92258208e94927250ae2178cfe0a1bbe946c4ed8c5f7675233fd18a65efbe81558cea38",
+      "blind": "9757304a0e8eada8606a093f2c43b0e825f520de83948ca88c1a84a8e4789bd9",
+      "sig_r": "6b991571abe610a0697400b1f7d667a99302d469b527034031b673360399fc22",
+      "sig_s": "dc51ea43e1c0426d7929ce9f6caa1040162bf99aa54b3edc2f290829a2b61dde"
+    }
+  },
+  {
+    "name": "trailing_zero_chrome_length",
+    "comment": "a JSON text followed by a 0 byte, re-signed: as long as `valid_chrome_member`",
+    "failing": [
+      "clientData"
+    ],
+    "statement": {
+      "rp_id": "example.com",
+      "challenge": "16c2dec9c888ca7641a56f64fc114f4571cce75c207dd22adf252735c6a6c918",
+      "origin": "https://example.com",
+      "stored_sign_count": 41,
+      "require_uv": false,
+      "key_commitment": "23d243bfd3cdb152030fcfd9d8806e5d058398a2e48216dab3f328e576ea3032"
+    },
+    "assertion": {
+      "authenticator_data": "a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19471d0000002a",
+      "client_data_json": "7b2274797065223a22776562617574686e2e676574222c226368616c6c656e6765223a2246734c6579636949796e5a427057396b5f4246505258484d35317767666449713379556e4e63616d795267222c226f726967696e223a2268747470733a2f2f6578616d706c652e636f6d222c2263726f73734f726967696e223a66616c73652c2278223a226161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161227d00",
+      "credential_public_key": "a5010203262001215820f8f13697e42392a80e21b1274431239a49cd28b64f4489337edd8523336043b92258208e94927250ae2178cfe0a1bbe946c4ed8c5f7675233fd18a65efbe81558cea38",
+      "blind": "9757304a0e8eada8606a093f2c43b0e825f520de83948ca88c1a84a8e4789bd9",
+      "sig_r": "49d327d3669bab9973c0c42c6a51c6af2937e6e73afbc2fb6f3dacb6a6c3eb1b",
+      "sig_s": "23a7e918c372e417d0215b7ab47a7b49c506499d4f2e9a4e237a76ca4df536c9"
+    }
+  }
+]

@@ -1,0 +1,10 @@
+in 0 var0 w plo 0 w phi 0
+in 1 cell0 w plo 1 w phi 1
+in 2 cell1 w plo 2 w phi 2
+in 3 clock w plo 3 w phi 3
+in 4 ok w plo 4 w phi 4
+out 0 var0 w plo 106 w phi 106
+out 1 cell0 w plo 107 w phi 107
+out 2 cell1 w plo 108 w phi 108
+out 3 clock w plo 109 w phi 109
+out 4 ok w plo 110 w phi 110

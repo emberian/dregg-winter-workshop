@@ -1,0 +1,166 @@
+rows 16 gates 11 ports 4
+public w plo 123456789 987654321 0 1 0 0 0 4227814277 987654321 0 1 0 0 0 0 0
+public w phi 0 0 0 0 0 0 0 28389652 0 0 0 0 0 0 0 0
+committed w o0 52501 26801 0 1 0 1 21381 21381 26801 0 1 0 0 0 0 0
+committed w o1 1883 15070 0 0 0 0 64511 64511 15070 0 0 0 0 0 0 0
+committed w o2 0 0 0 0 0 0 12564 12564 0 0 0 0 0 0 0 0
+committed w o3 0 0 0 0 0 0 433 433 0 0 0 0 0 0 0 0
+committed w t0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w t1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w t2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w t3 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w u0 0 0 0 0 0 0 12842 0 0 0 0 0 0 0 0 0
+committed w u1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w u2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w u3 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w v0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w v1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w x0 52501 26801 0 1 0 1 52501 21381 26801 0 1 0 0 0 0 0
+committed w x1 1883 15070 0 0 0 0 1883 64511 15070 0 0 0 0 0 0 0
+committed w x2 0 0 0 0 0 0 0 12564 0 0 0 0 0 0 0 0
+committed w x3 0 0 0 0 0 0 0 433 0 0 0 0 0 0 0 0
+committed w y0 52501 26801 0 1 0 1 26801 0 0 0 0 0 0 0 0 0
+committed w y1 1883 15070 0 0 0 0 15070 0 0 0 0 0 0 0 0 0
+committed w y2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w y3 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w z0 52501 26801 0 1 0 1 21381 21381 26801 0 1 0 0 0 0 0
+committed w z1 1883 15070 0 0 0 0 64511 64511 15070 0 0 0 0 0 0 0
+committed w z2 0 0 0 0 0 0 12564 12564 0 0 0 0 0 0 0 0
+committed w z3 0 0 0 0 0 0 433 433 0 0 0 0 0 0 0 0
+committed w c0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w c1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w e 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w a0 21 177 0 1 0 1 17 0 0 0 0 0 0 0 0 0
+committed w a1 205 104 0 0 0 0 72 0 0 0 0 0 0 0 0 0
+committed w a2 91 222 0 0 0 0 90 0 0 0 0 0 0 0 0 0
+committed w a3 7 58 0 0 0 0 2 0 0 0 0 0 0 0 0 0
+committed w a4 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w a5 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w a6 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w a7 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w o0l 21 177 0 1 0 1 133 133 177 0 1 0 0 0 0 0
+committed w o0h 205 104 0 0 0 0 83 83 104 0 0 0 0 0 0 0
+committed w o1l 91 222 0 0 0 0 255 255 222 0 0 0 0 0 0 0
+committed w o1h 7 58 0 0 0 0 251 251 58 0 0 0 0 0 0 0
+committed w o2l 0 0 0 0 0 0 20 20 0 0 0 0 0 0 0 0
+committed w o2h 0 0 0 0 0 0 49 49 0 0 0 0 0 0 0 0
+committed w o3l 0 0 0 0 0 0 177 177 0 0 0 0 0 0 0 0
+committed w o3h 0 0 0 0 0 0 1 1 0 0 0 0 0 0 0 0
+committed w t0l 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w t0h 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w t1l 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w t1h 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w t2l 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w t2h 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w t3l 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w t3h 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w u0l 0 0 0 0 0 0 42 0 0 0 0 0 0 0 0 0
+committed w u0h 0 0 0 0 0 0 50 0 0 0 0 0 0 0 0 0
+committed w u1l 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w u1h 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w u2l 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w u2h 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w u3l 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w u3h 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w v0l 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w v0h 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w v1l 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w v1h 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w xn00 5 1 0 1 0 1 5 5 1 0 1 0 0 0 0 0
+committed w yn00 5 1 0 1 0 1 1 0 0 0 0 0 0 0 0 0
+committed w an00 5 1 0 1 0 1 1 0 0 0 0 0 0 0 0 0
+committed w xn01 1 11 0 0 0 0 1 8 11 0 0 0 0 0 0 0
+committed w yn01 1 11 0 0 0 0 11 0 0 0 0 0 0 0 0 0
+committed w an01 1 11 0 0 0 0 1 0 0 0 0 0 0 0 0 0
+committed w xn02 13 8 0 0 0 0 13 3 8 0 0 0 0 0 0 0
+committed w yn02 13 8 0 0 0 0 8 0 0 0 0 0 0 0 0 0
+committed w an02 13 8 0 0 0 0 8 0 0 0 0 0 0 0 0 0
+committed w xn03 12 6 0 0 0 0 12 5 6 0 0 0 0 0 0 0
+committed w yn03 12 6 0 0 0 0 6 0 0 0 0 0 0 0 0 0
+committed w an03 12 6 0 0 0 0 4 0 0 0 0 0 0 0 0 0
+committed w xn10 11 14 0 0 0 0 11 15 14 0 0 0 0 0 0 0
+committed w yn10 11 14 0 0 0 0 14 0 0 0 0 0 0 0 0 0
+committed w an10 11 14 0 0 0 0 10 0 0 0 0 0 0 0 0 0
+committed w xn11 5 13 0 0 0 0 5 15 13 0 0 0 0 0 0 0
+committed w yn11 5 13 0 0 0 0 13 0 0 0 0 0 0 0 0 0
+committed w an11 5 13 0 0 0 0 5 0 0 0 0 0 0 0 0 0
+committed w xn12 7 10 0 0 0 0 7 11 10 0 0 0 0 0 0 0
+committed w yn12 7 10 0 0 0 0 10 0 0 0 0 0 0 0 0 0
+committed w an12 7 10 0 0 0 0 2 0 0 0 0 0 0 0 0 0
+committed w xn13 0 3 0 0 0 0 0 15 3 0 0 0 0 0 0 0
+committed w yn13 0 3 0 0 0 0 3 0 0 0 0 0 0 0 0 0
+committed w an13 0 3 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w xn20 0 0 0 0 0 0 0 4 0 0 0 0 0 0 0 0
+committed w yn20 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w an20 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w xn21 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 0
+committed w yn21 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w an21 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w xn22 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 0
+committed w yn22 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w an22 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w xn23 0 0 0 0 0 0 0 3 0 0 0 0 0 0 0 0
+committed w yn23 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w an23 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w xn30 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 0
+committed w yn30 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w an30 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w xn31 0 0 0 0 0 0 0 11 0 0 0 0 0 0 0 0
+committed w yn31 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w an31 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w xn32 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 0
+committed w yn32 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w an32 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w xn33 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w yn33 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w an33 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+committed w mx 2 2 2 2 1 1 1 0 0 0 0 1 1 1 1 1
+committed w my 1 2 1 1 5 1 0 0 0 0 0 1 1 1 1 1
+committed w mz 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1
+committed r mo0l sparse 0:8 1:3 21:1 133:2 177:2
+committed r mo0h sparse 0:11 83:2 104:2 205:1
+committed r mo1l sparse 0:11 91:1 222:2 255:2
+committed r mo1h sparse 0:11 7:1 58:2 251:2
+committed r mo2l sparse 0:14 20:2
+committed r mo2h sparse 0:14 49:2
+committed r mo3l sparse 0:14 177:2
+committed r mo3h sparse 0:14 1:2
+committed r mt0l sparse 0:16
+committed r mt0h sparse 0:16
+committed r mt1l sparse 0:16
+committed r mt1h sparse 0:16
+committed r mt2l sparse 0:16
+committed r mt2h sparse 0:16
+committed r mt3l sparse 0:16
+committed r mt3h sparse 0:16
+committed r mu0l sparse 0:15 42:1
+committed r mu0h sparse 0:15 50:1
+committed r mu1l sparse 0:16
+committed r mu1h sparse 0:16
+committed r mu2l sparse 0:16
+committed r mu2h sparse 0:16
+committed r mu3l sparse 0:16
+committed r mu3h sparse 0:16
+committed r mv0l sparse 0:16
+committed r mv0h sparse 0:16
+committed r mv1l sparse 0:16
+committed r mv1h sparse 0:16
+committed r su1 sparse 0:16
+committed r su3 sparse 0:16
+committed r sv1 sparse 0:16
+committed n mn00 sparse 0:8 1:2 5:1 17:3 21:1 85:1
+committed n mn01 sparse 0:11 8:1 11:1 17:1 177:1 187:1
+committed n mn02 sparse 0:11 3:1 8:1 136:1 141:1 221:1
+committed n mn03 sparse 0:11 5:1 6:1 102:1 108:1 204:1
+committed n mn10 sparse 0:11 14:1 15:1 187:1 235:1 238:1
+committed n mn11 sparse 0:11 13:1 15:1 85:1 213:1 221:1
+committed n mn12 sparse 0:11 10:1 11:1 119:1 167:1 170:1
+committed n mn13 sparse 0:12 3:1 15:1 48:1 51:1
+committed n mn20 sparse 0:15 4:1
+committed n mn21 sparse 0:15 1:1
+committed n mn22 sparse 0:15 1:1
+committed n mn23 sparse 0:15 3:1
+committed n mn30 sparse 0:15 1:1
+committed n mn31 sparse 0:15 11:1
+committed n mn32 sparse 0:15 1:1
+committed n mn33 sparse 0:16

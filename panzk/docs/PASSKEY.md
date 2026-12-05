@@ -1,0 +1,143 @@
+# Zero-knowledge WebAuthn assertions
+
+`ZkPasskeySystem` proves that a WebAuthn assertion for a public challenge and origin was signed
+by the ES256 credential behind a public key commitment. The signature, credential public key,
+blinding bytes, authenticator data and client data are private. The relying party supplies the RP
+ID, challenge, origin, stored counter, UV policy, commitment and client data length. The
+`Statement` also fixes the base address used by the program. [Rust API](../crates/panzk-passkey/src/zk_passkey.rs) · [Lean relation](../lean/PanZk/Passkey/Relation.lean)
+
+## Construction
+
+Two security profiles ship side-by-side, with `Everyday80` as the default:
+
+- **`PasskeyProfile::Everyday80` (default):** `>= 80`-bit QROM (`[CDHZ25]` at `t = 2^40`) and
+  `>= 128`-bit classical ROM, using `32 B` (`256`-bit) TurboSHAKE256 Merkle trees and base-field
+  `F_{p_256}` Circle-BaseFold scalars.
+- **`PasskeyProfile::Standard128` (`QROM-128`):** `128`-bit `[CDHZ25]` QROM at `t = 2^64`, using
+  `50 B` (`400`-bit) TurboSHAKE256 Merkle trees, `F_{p_256^2}` Circle-BaseFold scalars, and
+  refereed `[BCIKS20]` Thm 1.5 Johnson list decoding on the circle side plus unique decoding
+  (`rho = 1/8`, `delta = 7/16`) on the binary side.
+
+Both halves commit the same 768 interface bits `(qx, qy, e)` and three random 128-bit masks
+concurrently when multiple threads are enabled, bind the binary commitment root into the
+`Circle-P256` transcript before squeezing a 40-byte (`320`-bit) joint `link_challenge`, derive
+3×6 `GF(2^128)` MAC challenges via `panzk-passkey/mac/v2`, and check the three revealed
+one-time-padded MACs:
+
+1. **Native `Circle-P256` half (`dsig-circle-p256`):** exploits
+   `p_256 + 1 = 2^96 * (2^160 - 2^128 + 2^96 + 1)` (`v_2(p_256 + 1) = 96`) to run twin-coset DIF
+   Circle-FFT over `C(F_{p_256})`, a depth-9 Zero-Knowledge Quad-GKR circuit for
+   `e*G + r*Q - s*R = O` (complete Renes–Costello–Batina projective formulas, canonical `< p_256`
+   and `< n` binary trees, zero mod-`n` inversion), a multiplicative sign-encoded (`sigma(x) = 1 - 2x`)
+   3-rep `GF(2^128)` `MacLink` with zero Phase-2 commitment, and 1-Round Interleaved Hiding
+   Circle-BaseFold (`CircleLinkedProof`). This replaces `Fp61` limb emulation and the heuristic-FS
+   `Ring71` tail on the passkey path.
+2. **Binary half (Unified `GF(2^64)` Binary Spine — default — or `panzk-voleith`):**
+   - **Default (`ZkSpinePasskeyProof`, magic `ZKP2`):** commits the wire-deduplicated Pancake glue,
+     three SHA-256 compressions, and `clientDataJSON` DFA on `dsig-spine`'s single-tree
+     `GF(2^64)` `ZK-Ligero` + Frigo–shelat (`ePrint 2026/2770`) Trace Bit-Packing PCS (`rho = 1/8`
+     unique decoding), running `XorAndZkCo` plus one batched linear coprocessor (`PasskeyLinearCo`)
+     that checks fixed statement bits, output claims, and all 384 `GF(2^128)` `MacLink` forms in
+     one masked degree-2 sumcheck.
+   - **VOLEitH mode (`ZkPasskeyProof`, magic `ZKV2`):** pairs `panzk-voleith` (`Params::everyday_80()`,
+     `Params::qrom_s()` at `tau = 22` with `61,440` GGM leaves, or `Params::faest_128s()`) with
+     `CircleEcdsaLinked`.
+
+The implemented subset supports ES256 keys, 37-byte authenticator data, and
+`1 <= prefix_len < cdj_len <= 512` (no WebAuthn extensions or cross-origin assertions). The bound is
+`cdjMaxLen` in `lean/PanZk/Passkey/ClientDataDfa.lean` and `MAX_CDJ_LEN` in `glue_gen.rs`: the pinned
+`cdj_dfa.dsig.cbor` is `cdjDescriptor 9`, the automaton on 512 symbols. Real assertions need it: Chrome adds a
+random `other_keys_can_be_added_here` member that takes a localhost assertion from 135 to 244 bytes, and
+Android and cross-origin assertions run to about 450.
+[Binary circuit](../crates/panzk-passkey/src/vole.rs) · [Circle-P256 Lean](https://github.com/emberian/dsig-v2/blob/ba207995769ed9b02e5e55936a1765b323d8b224/lean/Dsig/Crypto/CircleP256.lean) · [Regression tests](../crates/panzk-passkey/tests/hiding.rs)
+
+## Proof size and cost
+
+Measurements use the 132-byte `valid` vector on 32-core Linux AMD EPYC-Milan (`DSIG_THREADS=32`,
+`--release`, `RUSTFLAGS='-C target-cpu=native'`). Each row runs in a fresh process; Peak RSS is
+measured via `/usr/bin/time -v` across setup, proving (2 runs), wire roundtrip, and verification.
+Sizes are exact canonical wire lengths (`to_bytes().len()`).
+
+| Build / Backend | Profile | Binary Half (B) | P-256 Half (B) | Total Proof (B) | Warm Prove | Verify | Peak RSS (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Legacy `Fp61` split WHIR | `qrom-s` (`QROM-128`) | 323,409 | 954,811–957,307 | 1,278,268–1,280,764 | 9.99 s | 656–713 ms | 932 |
+| Legacy `Fp61` staggered WHIR (`403de4d`) | `qrom-s` (`QROM-128`) | 323,409 | 787,100–787,420 | 1,110,557–1,110,877 | 10.58–11.12 s | 492–503 ms | 1,670 |
+| Legacy `Fp61` WHIR+`Ring71` (`0e813d5`) | `qrom-s` (`tau=14`, heuristic tail) | 199,235 | 292,636–293,145 | 491,919–492,428 | 7.41–7.59 s | 1,718–1,976 ms | 3,376 |
+| **Unified Binary Spine + `Circle-P256`** | **`Everyday80` (default)** | **116,898–117,442** | **81,965–82,221** | **198,920–199,720** (`194.3–195.0 KiB`) | **513.6 ms** | **129.5 ms** | **264** |
+| **Unified Binary Spine + `Circle-P256`** | **`Standard128` (`QROM-128`)** | **165,540–167,240** | **169,405–170,005** | **335,002–337,302** (`327.2–329.4 KiB`) | **599.0 ms** | **191.7–197.7 ms** | **307** |
+| `panzk-voleith` + `Circle-P256` | `everyday-80` (`tau=16`) | 223,015 | 81,549–82,029 | 304,616–305,096 (`297.5–297.9 KiB`) | 171.1 ms | 122.8–167.2 ms | 197 |
+| `panzk-voleith` + `Circle-P256` | `qrom-s` (`tau=22`, `QROM-128`) | 308,435 | 169,505–169,755 | 477,992–478,242 (`466.8–467.0 KiB`) | 455.3 ms | 222.1–250.5 ms | 285 |
+| `panzk-voleith` + `Circle-P256` | `faest-128s` (classical) | 151,341 | 81,805–82,541 | 233,198–233,934 (`227.7–228.5 KiB`) | 188.0 ms | 141.5–154.5 ms | 191 |
+
+Fresh-process `ZkPasskeySystem::new` setup (circuit construction and wire deduplication, no
+embedded `Fp61` descriptor cache loading) runs in `324–393 ms`.
+
+Standalone `dsig-circle-p256` ECDSA (without `MacLink`) on the same 32-core EPYC host
+(`bench_circle_p256`, `DSIG_THREADS=32`, Peak RSS `124 MiB` across all four runs):
+- `Everyday80`: `69,843 B` (`68.2 KiB`), prove `123.3 ms` (`289.5 ms` 1-thread), verify `25.7 ms` (`21.4 ms` 1-thread).
+- `Standard128` (`QROM-128`): `130,929 B` (`127.9 KiB`), prove `193.9 ms` (`292.8 ms` 1-thread), verify `47.5 ms` (`43.8 ms` 1-thread).
+
+## In the browser (`wasm32`, `+simd128`)
+
+[`crates/panzk-passkey-wasm`](../crates/panzk-passkey-wasm) compiles the same prover and verifier to
+`docs/panzk_passkey.wasm` (`scripts/build_passkey_wasm.sh`, 4.7 MB, no imports, no JavaScript cryptography).
+[`docs/studio.js`](studio.js) calls `navigator.credentials.create()` and `.get()`, and a Web Worker
+([`docs/passkey_worker.js`](passkey_worker.js)) feeds the authenticator's DER ES256 signature, `authenticatorData` and
+`clientDataJSON` to `prove_webauthn_assertion`, then to `verify_webauthn_proof`. The 32-byte seed is
+`crypto.getRandomValues`; there is one thread, so every `par` call site runs sequentially.
+
+[`validation/passkey_wasm_playwright.mjs`](../validation/passkey_wasm_playwright.mjs) drives it in headless Chromium
+with a CDP virtual CTAP2 authenticator, served from `127.0.0.1` (`localhost` mapped to it, since RP IDs cannot be IP
+addresses). Measured on an Apple-silicon laptop, 3 runs per tier, `RUNS=3`:
+
+| Tier | `clientDataJSON` | Prove | Verify | Proof |
+|---|---|---|---|---|
+| `Everyday80` | 135 B | `3.80–3.94 s` | `0.68 s` | `193.5–193.9 KB` |
+| `Everyday80` | 244 B (Chrome's extra member; first run, cold) | `7.20 s` | `1.19 s` | `219.5 KB` |
+| `Standard128` | 135 B | `4.75–4.93 s` | `0.81 s` | `328.1–328.9 KB` |
+
+Tampering with one proof bit or one challenge bit is rejected in both tiers, and a proof made in WebAssembly verifies
+under the native verifier. `cargo test --release -p panzk-passkey-wasm --test webauthn` proves real ES256 assertions of
+195, 300, 450 and 512 bytes natively, and refuses 513.
+
+### One-tap `WebAuthn prf` snapshot vault, `DRGDEL01` delegation bundles & Lean mechanization
+
+- **Mechanized delegation & hiding (`lean/PanZk/Passkey/Delegation.lean`, `0 sorry`, `0 native_decide`):**
+  `passkey_channel_delegation_sound` and `passkey_channel_delegation_rbr_sound_qromS` prove that verifying
+  `ZkPasskeySystem` on `challenge = SHA-256("DRGCHN/PASSKEY-DELEGATE/v1" || pk_chan || epoch_le8)` together with a
+  `127 B` `DRGCHN/STATE/v1` Ed25519 voucher under `pk_chan` binds `(channel, seq, cum_fee, mmr_root, receipt_leaf)` to
+  the ES256 credential behind `pk_commit`, proves `base64url` and `clientDataOk` challenge uniqueness (cross-epoch
+  assertion reuse reduces to a 66-byte SHA-256 collision), establishes Solana legacy/`v0` transaction non-confusion,
+  and models the hiding of `credentialId` and `prf` vault outputs: `delegation_hides_credentialId_and_prf` shows the
+  exported view, `verifies` and the `768`-bit witness interface are by construction independent of `credentialId`,
+  `prf` and vault plaintext (the `Assertion` witness carries none of them; this is a property of the model, not a
+  cryptographic argument), while `delegation_cross_epoch_mac_hvzk` composes the HVZK of `zk_passkey_mac_hvzk` with
+  cross-epoch preimage distinctness.
+- **Versioned `DRGSNAP1` encrypted session snapshots (`crates/panzk-passkey-wasm/src/chan.rs`):**
+  `HKDF-SHA256` derives domain-separated `vault_key`, `wrap_key`, and `kv_index_key` from the 32-byte `prf` secret.
+  `DRGSNAP1` seals the latest monotonic `DRGCHN01` checkpoint `(channel_pda, seq, cum_fee, mmr_root, receipt_leaf, user_sig)`
+  (enforcing anti-rollback on restore), private `Q8.7` residual-steering vectors, and blinded
+  `HMAC-SHA256(kv_index_key, "DRGCHN/KV-PREFIX/v1" || prefix)` KV-cache indices.
+- **Verifiable `DRGDEL01` `DelegationBundle` & live Devnet inspector (`crates/panzk-passkey/src/delegation.rs`, `docs/studio.js`):**
+  Exports self-contained `DRGDEL01` bundles (statement, `ZkSpinePasskeyProof`, optional voucher) with no `credentialId`
+  or `prf` bytes; `DelegationBundle::verify_with` recomputes the challenge from `(pk_chan, epoch)`, never trusting a
+  supplied one, and takes the Ed25519 verifier as a parameter (the wasm passes the strict RFC 8032 `verify_strict`
+  that `dreggference-node` also uses, and rejects non-canonical `127 B` messages). The voucher layout is
+  `dreggference_wire::channel::ChannelState::message` and `keygate`'s `TAG_SIGN_CHANNEL_STATE = 4`; `docs/` inspects
+  live `dreggference-program` (`Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En`) accounts on Solana Devnet read-only.
+
+Porting to a 32-bit `usize` found two bugs the 64-bit targets hid: the Ligero geometry estimate multiplied
+`queries * rows * 8` in `usize`, which wraps and chose a multi-gigabyte matrix, and a 400 KiB lookup table overflowed the
+1 MiB wasm stack. WebAssembly has no carryless multiply, so `dsig-binfield` builds a `64 x 64` product from three
+integer-multiply `32 x 32` products (`clmul_imul`), and `dsig-field` has a two-state `i64x2` Keccak kernel. Together they
+took the prove from `5.9–7.1 s` to `4.0 s` in V8. A `i8x16_swizzle` nibble-table multiply was designed but not built:
+it costs about as many operations as the table method it would replace, and the integer-multiply route measured faster.
+
+## Reproducing
+
+```sh
+RUSTFLAGS='-C target-cpu=native' cargo build --locked --release -p panzk-passkey --example zk_passkey
+DSIG_THREADS=32 /usr/bin/time -v target/release/examples/zk_passkey valid everyday80 2
+DSIG_THREADS=32 /usr/bin/time -v target/release/examples/zk_passkey valid standard128 2
+DSIG_THREADS=32 /usr/bin/time -v target/release/examples/zk_passkey valid vole_qrom_s 2
+```

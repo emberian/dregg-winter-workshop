@@ -1,0 +1,1290 @@
+import Std.Data.HashMap.Basic
+import Std.Data.HashSet.Basic
+
+/-!
+OpenTheory article checker (versions 5 and 6).
+
+The stack is a list whose head is the top. A command that pops two objects
+pops the top first, and that top is the object the article pushed second.
+Terms are hash-consed de Bruijn terms: the binder name is not part of the
+key, so alpha-equal terms are the same id. `defineTypeOp` puts the kernel's
+names `a` and `r` back when it builds the abstraction and representation
+theorems. Type substitution does not walk into a type operator's defining
+predicate.
+-/
+
+namespace PanZk.OpenTheory
+
+open Std
+
+structure OTName where
+  comps : List String
+  deriving DecidableEq, Repr, BEq, Hashable
+
+def OTName.pp (n : OTName) : String :=
+  match n.comps with
+  | [] => "<global>"
+  | ss => joinDot ss
+where
+  joinDot : List String → String
+    | [] => ""
+    | [s] => s
+    | s :: ss => s ++ "." ++ joinDot ss
+
+inductive TyProvKey where
+  | undef
+  | def (pred : Nat) (vars : List String)
+  deriving BEq, Hashable, Repr
+
+inductive TyKey where
+  | var (n : String)
+  | op (name : OTName) (prov : TyProvKey) (args : List Nat)
+  deriving BEq, Hashable, Repr
+
+inductive CProvKey where
+  | undef
+  | def (rhs : Nat)
+  | abs (name : OTName) (prov : TyProvKey)
+  | rep (name : OTName) (prov : TyProvKey)
+  deriving BEq, Hashable, Repr
+
+inductive TmKey where
+  | const (name : OTName) (prov : CProvKey) (ty : Nat)
+  | fvar (name : OTName) (ty : Nat)
+  | bvar (i : Nat) (ty : Nat)
+  | app (f a : Nat) (ty : Nat)
+  | abs (bty : Nat) (body : Nat) (ty : Nat)
+  deriving BEq, Hashable, Repr
+
+structure CloseKey where
+  k : Nat
+  name : OTName
+  ty : Nat
+  tm : Nat
+  deriving BEq, Hashable, Repr
+
+structure InstKey where
+  k : Nat
+  tm : Nat
+  deriving BEq, Hashable, Repr
+
+structure TmVarKey where
+  name : OTName
+  ty : Nat
+  deriving BEq, Hashable, Repr
+
+mutual
+  inductive TyProv where
+    | undef
+    | def (pred : Term) (vars : List String)
+
+  inductive HolType where
+    | mk (id : Nat) (kind : TyKind)
+
+  inductive TyKind where
+    | var (n : String)
+    | op (name : OTName) (prov : TyProv) (args : List HolType)
+
+  inductive CProv where
+    | undef
+    | def (rhs : Term)
+    | abs (name : OTName) (prov : TyProv)
+    | rep (name : OTName) (prov : TyProv)
+
+  inductive Term where
+    | mk (id : Nat) (kind : TKind)
+
+  inductive TKind where
+    | const (name : OTName) (prov : CProv) (ty : HolType)
+    | fvar (name : OTName) (ty : HolType)
+    | bvar (i : Nat) (ty : HolType)
+    | app (f a : Term) (ty : HolType)
+    | abs (bty : HolType) (body : Term) (ty : HolType)
+end
+
+def HolType.id : HolType → Nat
+  | .mk i _ => i
+
+def HolType.kind : HolType → TyKind
+  | .mk _ k => k
+
+def Term.id : Term → Nat
+  | .mk i _ => i
+
+def Term.kind : Term → TKind
+  | .mk _ k => k
+
+def Term.typeOf : Term → HolType
+  | .mk _ (.const _ _ ty) => ty
+  | .mk _ (.fvar _ ty) => ty
+  | .mk _ (.bvar _ ty) => ty
+  | .mk _ (.app _ _ ty) => ty
+  | .mk _ (.abs _ _ ty) => ty
+
+def tyProvKey : TyProv → TyProvKey
+  | .undef => .undef
+  | .def pred vars => .def pred.id vars
+
+def tyKey : TyKind → TyKey
+  | .var n => .var n
+  | .op name prov args => .op name (tyProvKey prov) (args.map (·.id))
+
+def cProvKey : CProv → CProvKey
+  | .undef => .undef
+  | .def rhs => .def rhs.id
+  | .abs name prov => .abs name (tyProvKey prov)
+  | .rep name prov => .rep name (tyProvKey prov)
+
+def tmKey : TKind → TmKey
+  | .const name prov ty => .const name (cProvKey prov) ty.id
+  | .fvar name ty => .fvar name ty.id
+  | .bvar i ty => .bvar i ty.id
+  | .app f a ty => .app f.id a.id ty.id
+  | .abs bty body ty => .abs bty.id body.id ty.id
+
+def boolName : OTName := ⟨["bool"]⟩
+def arrowName : OTName := ⟨["->"]⟩
+def eqName : OTName := ⟨["="]⟩
+def aName : OTName := ⟨["a"]⟩
+def rName : OTName := ⟨["r"]⟩
+
+structure Ax where
+  hyps : List Term
+  concl : Term
+
+inductive DefTag where
+  | cdef (name : OTName) (rhs : Term)
+  /-- A type definition, with the existence theorem it was made from: the
+  witness, and the axioms and definitions that theorem recorded. -/
+  | tdef (name abs rep : OTName) (vars : List String) (pred : Term) (wit : Term)
+      (waxs : List Ax) (wdefs : List DefTag)
+
+structure Thm where
+  hyps : List Term
+  concl : Term
+  axioms : List Ax
+  defs : List DefTag
+
+inductive Obj where
+  | num (n : Int)
+  | name (n : OTName)
+  | ty (t : HolType)
+  | tyop (name : OTName) (prov : TyProv)
+  | const (name : OTName) (prov : CProv)
+  | var (name : OTName) (ty : HolType)
+  | tm (t : Term)
+  | thm (th : Thm)
+  | nil
+  | cons (hd tl : Obj)
+
+def Obj.tag : Obj → String
+  | .num _ => "num"
+  | .name _ => "name"
+  | .ty _ => "ty"
+  | .tyop _ _ => "tyop"
+  | .const _ _ => "const"
+  | .var _ _ => "var"
+  | .tm _ => "tm"
+  | .thm _ => "thm"
+  | .nil => "nil"
+  | .cons _ _ => "cons"
+
+structure CheckOptions where
+  /-- Skip the alpha side-condition of `eqMp`. Used only to show that the real
+  side-condition is what rejects a bad article. -/
+  weakEqMp : Bool := false
+  /-- Skip the free-variable side-condition of `absThm`. Used only to show
+  that the real side-condition is what rejects a bad article. -/
+  weakAbs : Bool := false
+  /-- Accept any application of a constant named `=` as an equation. Used
+  only to show that the type check in `destEq` is what rejects a bad article. -/
+  weakEq : Bool := false
+  /-- Accept a constant term at any type. Used only to show that the instance
+  check in `constTerm` is what rejects a bad article. -/
+  weakConstTerm : Bool := false
+
+inductive Token where
+  | num (n : Int)
+  | name (n : OTName)
+  | cmd (c : String)
+
+structure Store where
+  tyCount : Nat
+  tys : HashMap TyKey HolType
+  tmCount : Nat
+  tms : HashMap TmKey Term
+  tyCache : HashMap Nat HolType
+  tmCache : HashMap Nat Term
+  closeCache : HashMap CloseKey Term
+  instCache : HashMap InstKey Term
+  stack : List Obj
+  dict : HashMap Nat Obj
+  exports : List Thm
+  version : Nat
+  commands : Nat
+  options : CheckOptions
+
+structure Report where
+  version : Nat
+  commands : Nat
+  stackSize : Nat
+  termCount : Nat
+  typeCount : Nat
+  exports : List Thm
+
+abbrev M := EStateM String Store
+
+def Store.empty (opt : CheckOptions) : Store where
+  tyCount := 0
+  tys := {}
+  tmCount := 0
+  tms := {}
+  tyCache := {}
+  tmCache := {}
+  closeCache := {}
+  instCache := {}
+  stack := []
+  dict := {}
+  exports := []
+  version := 5
+  commands := 0
+  options := opt
+
+def push (o : Obj) : M Unit :=
+  modify fun s => { s with stack := o :: s.stack }
+
+def pop : M Obj := do
+  match (← get).stack with
+  | o :: rest =>
+    modify fun s => { s with stack := rest }
+    return o
+  | [] => throw "pop on an empty stack"
+
+def peek : M Obj := do
+  match (← get).stack with
+  | o :: _ => return o
+  | [] => throw "peek on an empty stack"
+
+def internTy (kind : TyKind) : M HolType := fun s =>
+  let key := tyKey kind
+  match s.tys.get? key with
+  | some found => .ok found s
+  | none =>
+    let ty := HolType.mk s.tyCount kind
+    .ok ty { s with tyCount := s.tyCount + 1, tys := s.tys.insert key ty }
+
+def internTm (kind : TKind) : M Term := fun s =>
+  let key := tmKey kind
+  match s.tms.get? key with
+  | some found => .ok found s
+  | none =>
+    let tm := Term.mk s.tmCount kind
+    .ok tm { s with tmCount := s.tmCount + 1, tms := s.tms.insert key tm }
+
+def mkTyVar (n : String) : M HolType := internTy (.var n)
+
+def mkBool : M HolType := internTy (.op boolName .undef [])
+
+def mkArrow (a b : HolType) : M HolType := internTy (.op arrowName .undef [a, b])
+
+def mkApp (f a : Term) : M Term := fun s =>
+  match f.typeOf.kind with
+  | .op name .undef [dom, cod] =>
+    if name != arrowName then .error "app: function type" s
+    else if dom.id != a.typeOf.id then .error "app: argument type mismatch" s
+    else internTm (.app f a cod) s
+  | _ => .error "app: function type" s
+
+def mkAbs (bty : HolType) (body : Term) : M Term := fun s =>
+  match mkArrow bty body.typeOf s with
+  | .ok ty s' => internTm (.abs bty body ty) s'
+  | .error e s' => .error e s'
+
+def destArrow (t : HolType) : M (HolType × HolType) := do
+  match t.kind with
+  | .op name .undef [a, b] =>
+    if name == arrowName then return (a, b) else throw "not a function type"
+  | _ => throw "not a function type"
+
+def mkBvar (i : Nat) (ty : HolType) : M Term := internTm (.bvar i ty)
+
+def mkFvar (name : OTName) (ty : HolType) : M Term := internTm (.fvar name ty)
+
+def destApp (t : Term) : M (Term × Term) := fun s =>
+  match t.kind with
+  | .app f a _ => .ok (f, a) s
+  | _ => .error "not an application" s
+
+def destAbs (t : Term) : M (HolType × Term) := do
+  match t.kind with
+  | .abs bty body _ => return (bty, body)
+  | _ => throw "not an abstraction"
+
+def isEqConst (t : Term) : Bool :=
+  match t.kind with
+  | .const name .undef _ => name == eqName
+  | _ => false
+
+def isBoolTy (ty : HolType) : Bool :=
+  match ty.kind with
+  | .op name .undef [] => name == boolName
+  | _ => false
+
+/-- A constant named `=` can be given any type by `constTerm`. Only at a type
+`α → α → bool` is it equality, so the two sides must have one type and the
+application must be boolean. Without the check, `appThm` turns two such
+applications into a real equation. -/
+def destEq (t : Term) : M (Term × Term) := fun s =>
+  match destApp t s with
+  | .error e s => .error e s
+  | .ok (f, r) s =>
+    match destApp f s with
+    | .error e s => .error e s
+    | .ok (eq, l) s =>
+      if !isEqConst eq then .error "not an equality" s
+      else if !s.options.weakEq && (l.typeOf.id != r.typeOf.id || !isBoolTy t.typeOf) then
+        .error "not an equality: the constant = is not at an equality type" s
+      else .ok (l, r) s
+
+def mkEq (l r : Term) : M Term := fun s =>
+  if l.typeOf.id != r.typeOf.id then .error "eq: side types differ" s
+  else
+    match mkBool s with
+    | .error e s => .error e s
+    | .ok b s =>
+      match mkArrow l.typeOf b s with
+      | .error e s => .error e s
+      | .ok arr s =>
+        match mkArrow l.typeOf arr s with
+        | .error e s => .error e s
+        | .ok eqTy s =>
+          match internTm (.const eqName .undef eqTy) s with
+          | .error e s => .error e s
+          | .ok eqc s =>
+            match mkApp eqc l s with
+            | .error e s => .error e s
+            | .ok el s => mkApp el r s
+
+mutual
+def substTy (sigma : HashMap String HolType) (t : HolType) : M HolType := do
+  if let some r := (← get).tyCache.get? t.id then
+    return r
+  let r ← match t with
+    | .mk _ (.var n) => pure (sigma.getD n t)
+    | .mk _ (.op name prov args) => do
+      let args' ← substTyList sigma args
+      internTy (.op name prov args')
+  modify fun st => { st with tyCache := st.tyCache.insert t.id r }
+  return r
+termination_by sizeOf t
+
+def substTyList (sigma : HashMap String HolType) (ts : List HolType) : M (List HolType) := do
+  match ts with
+  | [] => return []
+  | u :: us =>
+    let u' ← substTy sigma u
+    let us' ← substTyList sigma us
+    return u' :: us'
+termination_by sizeOf ts
+end
+
+def substTm (sigma : HashMap String HolType) (smap : HashMap TmVarKey Term) (t : Term) : M Term := do
+  if let some r := (← get).tmCache.get? t.id then
+    return r
+  let r ← match t with
+    | .mk _ (.const name prov ty) => do
+      internTm (.const name prov (← substTy sigma ty))
+    | .mk _ (.fvar name ty) => do
+      let ty' ← substTy sigma ty
+      match smap.get? ⟨name, ty'.id⟩ with
+      | some rep =>
+        if rep.typeOf.id != ty'.id then throw "subst: replacement has the wrong type"
+        pure rep
+      | none => internTm (.fvar name ty')
+    | .mk _ (.bvar i ty) => internTm (.bvar i (← substTy sigma ty))
+    | .mk _ (.app f a _) => mkApp (← substTm sigma smap f) (← substTm sigma smap a)
+    | .mk _ (.abs bty body _) => mkAbs (← substTy sigma bty) (← substTm sigma smap body)
+  modify fun st => { st with tmCache := st.tmCache.insert t.id r }
+  return r
+termination_by sizeOf t
+
+def closeAt (k : Nat) (name : OTName) (ty : HolType) (t : Term) : M Term := do
+  let key : CloseKey := ⟨k, name, ty.id, t.id⟩
+  if let some r := (← get).closeCache.get? key then
+    return r
+  let r ← match t with
+    | .mk _ (.fvar n tty) =>
+      if n == name && tty.id == ty.id then mkBvar k ty else pure t
+    | .mk _ (.bvar _ _) => pure t
+    | .mk _ (.const _ _ _) => pure t
+    | .mk _ (.app f a _) => mkApp (← closeAt k name ty f) (← closeAt k name ty a)
+    | .mk _ (.abs bty body _) => mkAbs bty (← closeAt (k + 1) name ty body)
+  modify fun st => { st with closeCache := st.closeCache.insert key r }
+  return r
+termination_by sizeOf t
+
+def closeTerm (name : OTName) (ty : HolType) (body : Term) : M Term := do
+  modify fun s => { s with closeCache := ∅ }
+  closeAt 0 name ty body
+
+def mkAbsVar (name : OTName) (ty : HolType) (body : Term) : M Term := do
+  mkAbs ty (← closeTerm name ty body)
+
+/-- `arg` is locally closed, so it is not shifted under binders. -/
+def instAt (k : Nat) (arg : Term) (t : Term) : M Term := do
+  let key : InstKey := ⟨k, t.id⟩
+  if let some r := (← get).instCache.get? key then
+    return r
+  let r ← match t with
+    | .mk _ (.bvar i ty) =>
+      if i == k then pure arg
+      else if i > k then mkBvar (i - 1) ty
+      else pure t
+    | .mk _ (.fvar _ _) => pure t
+    | .mk _ (.const _ _ _) => pure t
+    | .mk _ (.app f a _) => mkApp (← instAt k arg f) (← instAt k arg a)
+    | .mk _ (.abs bty body _) => mkAbs bty (← instAt (k + 1) arg body)
+  modify fun st => { st with instCache := st.instCache.insert key r }
+  return r
+termination_by sizeOf t
+
+def instTerm (arg body : Term) : M Term := do
+  modify fun s => { s with instCache := ∅ }
+  instAt 0 arg body
+
+def collectFree.go (t : Term) (seen : HashSet Nat) (acc : HashSet TmVarKey) :
+    HashSet Nat × HashSet TmVarKey :=
+  if seen.contains t.id then
+    (seen, acc)
+  else
+    let seen := seen.insert t.id
+    match t with
+    | .mk _ (.fvar n ty) => (seen, acc.insert ⟨n, ty.id⟩)
+    | .mk _ (.app f a _) =>
+      let (seen, acc) := collectFree.go f seen acc
+      collectFree.go a seen acc
+    | .mk _ (.abs _ body _) => collectFree.go body seen acc
+    | .mk _ (.const _ _ _) => (seen, acc)
+    | .mk _ (.bvar _ _) => (seen, acc)
+termination_by sizeOf t
+
+def collectFree (t : Term) : HashSet TmVarKey :=
+  (collectFree.go t ∅ ∅).2
+
+mutual
+def collectTyVarsTy (t : HolType) (acc : HashSet String) : HashSet String :=
+  match t with
+  | .mk _ (.var n) => acc.insert n
+  | .mk _ (.op _ _ args) => collectTyVarsTyList args acc
+termination_by sizeOf t
+
+def collectTyVarsTyList (ts : List HolType) (acc : HashSet String) : HashSet String :=
+  match ts with
+  | [] => acc
+  | t :: ts => collectTyVarsTyList ts (collectTyVarsTy t acc)
+termination_by sizeOf ts
+end
+
+def collectTyVarsTm.go (t : Term) (seen : HashSet Nat) (acc : HashSet String) :
+    HashSet Nat × HashSet String :=
+  if seen.contains t.id then
+    (seen, acc)
+  else
+    let seen := seen.insert t.id
+    match t with
+    | .mk _ (.const _ _ ty) => (seen, collectTyVarsTy ty acc)
+    | .mk _ (.fvar _ ty) => (seen, collectTyVarsTy ty acc)
+    | .mk _ (.bvar _ ty) => (seen, collectTyVarsTy ty acc)
+    | .mk _ (.app f a _) =>
+      let (seen, acc) := collectTyVarsTm.go f seen acc
+      collectTyVarsTm.go a seen acc
+    | .mk _ (.abs bty body _) =>
+      collectTyVarsTm.go body seen (collectTyVarsTy bty acc)
+termination_by sizeOf t
+
+def collectTyVarsTm (t : Term) : HashSet String :=
+  (collectTyVarsTm.go t ∅ ∅).2
+
+def insertHyp (x : Term) : List Term → List Term
+  | [] => [x]
+  | y :: ys =>
+    if x.id == y.id then y :: ys
+    else if x.id < y.id then x :: y :: ys
+    else y :: insertHyp x ys
+
+def normalizeHyps (xs : List Term) : List Term :=
+  xs.foldl (fun acc x => insertHyp x acc) []
+
+def unionHyps (xs ys : List Term) : List Term :=
+  xs.foldl (fun acc x => insertHyp x acc) ys
+
+def diffHyps (xs ys : List Term) : List Term :=
+  xs.filter fun x => !ys.any fun y => x.id == y.id
+
+def sameHyps (xs ys : List Term) : Bool :=
+  xs.length == ys.length && (xs.zip ys).all fun p => p.1.id == p.2.id
+
+def sortUnique (msg : String) (xs : List Term) : M (List Term) := do
+  let mut acc : List Term := []
+  for x in xs do
+    if acc.any (fun y => y.id == x.id) then
+      throw msg
+    acc := insertHyp x acc
+  return acc
+
+def axEq (a b : Ax) : Bool :=
+  a.concl.id == b.concl.id && sameHyps a.hyps b.hyps
+
+def mergeAxs (a b : List Ax) : List Ax :=
+  b.foldl (fun acc x => if acc.any (axEq x) then acc else acc ++ [x]) a
+
+def defEq : DefTag → DefTag → Bool
+  | .cdef n r, .cdef n' r' => n == n' && r.id == r'.id
+  | .tdef n a r vs p _ _ _, .tdef n' a' r' vs' p' _ _ _ =>
+      n == n' && a == a' && r == r' && vs == vs' && p.id == p'.id
+  | _, _ => false
+
+/-- The union of two definition lists. Tags `defEq` identifies are kept
+once, the first copy: two copies of a type definition may differ in the
+existence theorem they carry, and either one is a valid record. -/
+def mergeDefs (a b : List DefTag) : List DefTag :=
+  (a ++ b).foldl (fun acc d => if acc.any (defEq d) then acc else acc ++ [d]) []
+
+def hypsBool (b : HolType) : List Term → Bool
+  | [] => true
+  | h :: hs => h.typeOf.id == b.id && hypsBool b hs
+
+def mkThm (hyps : List Term) (concl : Term) (axs : List Ax) (defs : List DefTag) : M Thm := fun s =>
+  let hyps := normalizeHyps hyps
+  match mkBool s with
+  | .error e s => .error e s
+  | .ok b s =>
+    if concl.typeOf.id != b.id then .error "conclusion is not boolean" s
+    else if hypsBool b hyps = false then .error "hypothesis is not boolean" s
+    else .ok { hyps, concl, axioms := axs, defs := defs } s
+
+def ruleRefl (t : Term) : M Thm := fun s =>
+  match mkEq t t s with
+  | .error e s => .error e s
+  | .ok eq s => mkThm [] eq [] [] s
+
+def ruleAssume (t : Term) : M Thm := fun s =>
+  match mkBool s with
+  | .error e s => .error e s
+  | .ok b s =>
+    if t.typeOf.id != b.id then .error "assume: term is not boolean" s
+    else mkThm [t] t [] [] s
+
+def ruleAxiom (hs : List Term) (concl : Term) : M Thm := do
+  let hyps ← sortUnique "alpha-equivalent hypotheses in sequent" hs
+  let th ← mkThm hyps concl [] []
+  return { th with axioms := [{ hyps := th.hyps, concl := th.concl }] }
+
+def ruleAbs (vname : OTName) (vty : HolType) (th : Thm) : M Thm := do
+  let (l, r) ← destEq th.concl
+  for h in th.hyps do
+    if !(← get).options.weakAbs && (collectFree h).contains ⟨vname, vty.id⟩ then
+      throw "abs: variable is free in a hypothesis"
+  let concl ← mkEq (← mkAbsVar vname vty l) (← mkAbsVar vname vty r)
+  mkThm th.hyps concl th.axioms th.defs
+
+def ruleApp (th1 th2 : Thm) : M Thm := do
+  let (l1, r1) ← destEq th1.concl
+  let (l2, r2) ← destEq th2.concl
+  let concl ← mkEq (← mkApp l1 l2) (← mkApp r1 r2)
+  mkThm (unionHyps th1.hyps th2.hyps) concl (mergeAxs th1.axioms th2.axioms)
+    (mergeDefs th1.defs th2.defs)
+
+def ruleEqMp (th1 th2 : Thm) : M Thm := fun s =>
+  match destEq th1.concl s with
+  | .error e s => .error e s
+  | .ok (lhs, rhs) s =>
+    if !s.options.weakEqMp && lhs.id != th2.concl.id then
+      .error "eqMp: left-hand side is not alpha-equivalent to the theorem" s
+    else
+      mkThm (unionHyps th1.hyps th2.hyps) rhs (mergeAxs th1.axioms th2.axioms)
+        (mergeDefs th1.defs th2.defs) s
+
+def ruleDeduct (th1 th2 : Thm) : M Thm := fun s =>
+  let t := th1.concl
+  let u := th2.concl
+  let hyps := unionHyps (diffHyps th1.hyps [u]) (diffHyps th2.hyps [t])
+  match mkEq t u s with
+  | .error e s => .error e s
+  | .ok eq s =>
+    mkThm hyps eq (mergeAxs th1.axioms th2.axioms) (mergeDefs th1.defs th2.defs) s
+
+def ruleBeta (t : Term) : M Thm := do
+  let (f, arg) ← destApp t
+  let (_, body) ← destAbs f
+  mkThm [] (← mkEq t (← instTerm arg body)) [] []
+
+def isSameVar (tm : Term) (name : OTName) (ty : HolType) : Bool :=
+  match tm.kind with
+  | .fvar n tty => n == name && tty.id == ty.id
+  | _ => false
+
+/-- The term map is keyed by the variable's type *after* type substitution.
+The pairs themselves record the types written in the article. An identity
+pair does not erase an earlier replacement; the last non-identity pair wins.
+Identity type pairs are dropped after the last assignment wins. -/
+def ruleSubst (tyPairs : List (String × HolType))
+    (tmPairs : List ((OTName × HolType) × Term)) (th : Thm) : M Thm := do
+  modify fun s => { s with tyCache := ∅, tmCache := ∅ }
+  let mut sigma : HashMap String HolType := {}
+  for (name, ty) in tyPairs do
+    sigma := sigma.insert name ty
+  let mut sigma' : HashMap String HolType := {}
+  for (name, ty) in sigma.toList do
+    let drop := match ty.kind with
+      | .var n => n == name
+      | _ => false
+    if !drop then
+      sigma' := sigma'.insert name ty
+  let mut smap : HashMap TmVarKey Term := {}
+  for ((vname, vty), tm) in tmPairs do
+    if isSameVar tm vname vty then
+      pure ()
+    else if tm.typeOf.id != vty.id then
+      throw "subst: replacement has the wrong type"
+    else
+      smap := smap.insert ⟨vname, vty.id⟩ tm
+  let mut hyps : List Term := []
+  for h in th.hyps do
+    hyps := hyps ++ [← substTm sigma' smap h]
+  let concl ← substTm sigma' smap th.concl
+  mkThm hyps concl th.axioms th.defs
+
+def ruleSym (th : Thm) : M Thm := do
+  let (eqL, _) ← destApp th.concl
+  let (eq, l) ← destApp eqL
+  let th0 ← ruleRefl l
+  let thRand ← ruleApp (← ruleRefl eq) th
+  let th1 ← ruleApp thRand th0
+  ruleEqMp th1 th0
+
+def ruleTrans (th1 th2 : Thm) : M Thm := do
+  let (tm, _) ← destApp th1.concl
+  let th3 ← ruleApp (← ruleRefl tm) th2
+  ruleEqMp th3 th1
+
+def ruleProveHyp (th1 th2 : Thm) : M Thm := do
+  ruleEqMp (← ruleDeduct th1 th2) th1
+
+def ruleRator (th : Thm) (tm : Term) : M Thm := do
+  ruleApp th (← ruleRefl tm)
+
+def ruleRand (tm : Term) (th : Thm) : M Thm := do
+  ruleApp (← ruleRefl tm) th
+
+def ruleDefineConst (name : OTName) (rhs : Term) : M (CProv × Thm × DefTag) := do
+  if !(collectFree rhs).isEmpty then throw "defineConst: term is not closed"
+  let ty := rhs.typeOf
+  let extra := collectTyVarsTm rhs
+  let allowed := collectTyVarsTy ty ∅
+  if !extra.all allowed.contains then
+    throw "defineConst: extra type variables in the term"
+  let prov : CProv := .def rhs
+  let cTm ← internTm (.const name prov ty)
+  let dtag : DefTag := .cdef name rhs
+  let th ← mkThm [] (← mkEq cTm rhs) [] [dtag]
+  return (prov, th, dtag)
+
+structure TypeDef where
+  name : OTName
+  prov : TyProv
+  absConst : OTName
+  absProv : CProv
+  repConst : OTName
+  repProv : CProv
+  absRep : Thm
+  repAbs : Thm
+
+def ruleDefineTypeOp (name absN repN : OTName) (tyvars : List String) (th : Thm) : M TypeDef := do
+  if !th.hyps.isEmpty then throw "defineTypeOp: hypotheses in the existence theorem"
+  let (p, witness) ← destApp th.concl
+  if !(collectFree p).isEmpty then throw "defineTypeOp: predicate is not closed"
+  let mut seen : List String := []
+  for v in tyvars do
+    if seen.contains v then throw "defineTypeOp: duplicate type variables"
+    seen := v :: seen
+  let pvars := collectTyVarsTm p
+  if !tyvars.all pvars.contains || !pvars.all (fun v => tyvars.contains v) then
+    throw "defineTypeOp: supplied type variables differ from the predicate"
+  let (rTy, cod) ← destArrow p.typeOf
+  if cod.id != (← mkBool).id then throw "defineTypeOp: predicate is not a predicate"
+  if witness.typeOf.id != rTy.id then throw "defineTypeOp: witness has the wrong type"
+  let prov : TyProv := .def p tyvars
+  let mut args : List HolType := []
+  for v in tyvars do
+    args := args ++ [← mkTyVar v]
+  let aTy ← internTy (.op name prov args)
+  let absTy ← mkArrow rTy aTy
+  let repTy ← mkArrow aTy rTy
+  let absProv : CProv := .abs name prov
+  let repProv : CProv := .rep name prov
+  let absTm ← internTm (.const absN absProv absTy)
+  let repTm ← internTm (.const repN repProv repTy)
+  let aVar ← mkFvar aName aTy
+  let lhs ← mkAbsVar aName aTy (← mkApp absTm (← mkApp repTm aVar))
+  let rhs ← mkAbsVar aName aTy aVar
+  let dtag : DefTag := .tdef name absN repN tyvars p witness th.axioms th.defs
+  let defs := mergeDefs th.defs [dtag]
+  let absRep ← mkThm [] (← mkEq lhs rhs) th.axioms defs
+  let rVar ← mkFvar rName rTy
+  let inner ← mkEq (← mkApp repTm (← mkApp absTm rVar)) rVar
+  let lhs2 ← mkAbsVar rName rTy inner
+  let rhs2 ← mkAbsVar rName rTy (← mkApp p rVar)
+  let repAbs ← mkThm [] (← mkEq lhs2 rhs2) th.axioms defs
+  return {
+    name, prov, absConst := absN, absProv, repConst := repN, repProv, absRep, repAbs
+  }
+
+def ruleDefineTypeOpLegacy (name absN repN : OTName) (tyvars : List String) (th : Thm) : M TypeDef := do
+  let td ← ruleDefineTypeOp name absN repN tyvars th
+  let (_, rhsAbs) ← destEq td.absRep.concl
+  let (bty, _) ← destAbs rhsAbs
+  let aTm ← mkFvar aName bty
+  let th0 ← ruleRator td.absRep aTm
+  let (eqL, rhsTm) ← destApp th0.concl
+  let (eqC, lhsTm) ← destApp eqL
+  let th1 ← ruleRand eqC (← ruleBeta lhsTm)
+  let th2 ← ruleApp th1 (← ruleBeta rhsTm)
+  let absRep ← ruleEqMp th2 th0
+  let (lhsAbs, _) ← destEq td.repAbs.concl
+  let (rty, _) ← destAbs lhsAbs
+  let rTm ← mkFvar rName rty
+  let th0b ← ruleRator td.repAbs rTm
+  let (eqL2, rhsTm2) ← destApp th0b.concl
+  let (iffC, lhsTm2) ← destApp eqL2
+  let th1b ← ruleRand iffC (← ruleBeta lhsTm2)
+  let th2b ← ruleApp th1b (← ruleBeta rhsTm2)
+  let repAbs ← ruleSym (← ruleEqMp th2b th0b)
+  return { td with absRep, repAbs }
+
+def ruleDefineConstList (nvs : List (OTName × OTName × HolType)) (th : Thm) :
+    M (List (OTName × CProv) × Thm) := do
+  let mut vm : HashMap TmVarKey Term := {}
+  for h in th.hyps do
+    let (l, r) ← destEq h
+    match l.kind with
+    | .fvar n ty =>
+      let key : TmVarKey := ⟨n, ty.id⟩
+      if vm.contains key then throw "defineConstList: repeated variables in assumptions"
+      vm := vm.insert key r
+    | _ => throw "defineConstList: assumption is not an equation of a variable"
+  if !(collectFree th.concl).all (fun k => vm.contains k) then
+    throw "defineConstList: additional free variables in the conclusion"
+  let mut smap : List ((OTName × HolType) × Term) := []
+  let mut defThms : List Thm := []
+  let mut consts : List (OTName × CProv) := []
+  for (name, vname, vty) in nvs do
+    let key : TmVarKey := ⟨vname, vty.id⟩
+    match vm.get? key with
+    | none => throw "defineConstList: variable is not an assumption"
+    | some rhs =>
+      vm := vm.erase key
+      let (prov, dth, _) ← ruleDefineConst name rhs
+      consts := consts ++ [(name, prov)]
+      smap := smap ++ [((vname, vty), ← internTm (.const name prov vty))]
+      defThms := defThms ++ [dth]
+  if !vm.isEmpty then throw "defineConstList: additional assumptions"
+  let mut cur ← ruleSubst [] smap th
+  for dth in defThms do
+    cur ← ruleProveHyp dth cur
+  return (consts, cur)
+
+def objsToList (o : Obj) : Except String (List Obj) :=
+  go o []
+where
+  go : Obj → List Obj → Except String (List Obj)
+    | .nil, acc => .ok acc.reverse
+    | .cons h t, acc => go t (h :: acc)
+    | _, _ => .error "not a list"
+
+def readList (o : Obj) : M (List Obj) := do
+  match objsToList o with
+  | .ok xs => return xs
+  | .error e => throw e
+
+def destPair (o : Obj) : M (Obj × Obj) := do
+  match ← readList o with
+  | [a, b] => return (a, b)
+  | _ => throw "not a pair"
+
+def expectName : Obj → M OTName
+  | .name n => return n
+  | o => throw s!"expected a name, got {o.tag}"
+
+def expectTy : Obj → M HolType
+  | .ty t => return t
+  | o => throw s!"expected a type, got {o.tag}"
+
+def expectTm : Obj → M Term
+  | .tm t => return t
+  | o => throw s!"expected a term, got {o.tag}"
+
+def expectThm : Obj → M Thm
+  | .thm th => return th
+  | o => throw s!"expected a theorem, got {o.tag}"
+
+def expectVar : Obj → M (OTName × HolType)
+  | .var n ty => return (n, ty)
+  | o => throw s!"expected a variable, got {o.tag}"
+
+def expectConst : Obj → M (OTName × CProv)
+  | .const n p => return (n, p)
+  | o => throw s!"expected a constant, got {o.tag}"
+
+def expectTyOp : Obj → M (OTName × TyProv)
+  | .tyop n p => return (n, p)
+  | o => throw s!"expected a type operator, got {o.tag}"
+
+def popIndex : M Nat := do
+  match ← pop with
+  | .num n =>
+    if n < 0 then throw "negative index" else return n.toNat
+  | o => throw s!"expected a number, got {o.tag}"
+
+mutual
+/-- Match a pattern type against an interned target, extending `σ`. Types
+are interned, so identifiers decide equality. -/
+def tyMatch (pat tgt : HolType) (σ : HashMap String HolType) : Option (HashMap String HolType) :=
+  match pat with
+  | .mk _ (.var n) =>
+    match σ.get? n with
+    | some t => if t.id == tgt.id then some σ else none
+    | none => some (σ.insert n tgt)
+  | .mk _ (.op name prov args) =>
+    match tgt.kind with
+    | .op name' prov' args' =>
+      if name == name' && tyProvKey prov == tyProvKey prov' then tyMatchList args args' σ
+      else none
+    | .var _ => none
+
+def tyMatchList (pats tgts : List HolType) (σ : HashMap String HolType) :
+    Option (HashMap String HolType) :=
+  match pats, tgts with
+  | [], [] => some σ
+  | p :: ps, t :: ts =>
+    match tyMatch p t σ with
+    | some σ' => tyMatchList ps ts σ'
+    | none => none
+  | _, _ => none
+end
+
+/-- The first argument of a type operator application. -/
+def firstArg (ty : HolType) : HolType :=
+  match ty.kind with
+  | .op _ _ (a :: _) => a
+  | _ => ty
+
+def patVar (v : String) : HolType := .mk 0 (.var v)
+
+def patBool : HolType := .mk 0 (.op boolName .undef [])
+
+def patArrow (a b : HolType) : HolType := .mk 0 (.op arrowName .undef [a, b])
+
+/-- The generic types of the undefined constants HOL's base is built on:
+primitive equality, and the constants the root article `bool_defs` takes as
+primitive, `T`, `F`, `~`, `/\`, `\/`, `==>`, `!`, `?` and `@`. HOL4's
+`mk_thy_const` builds them only at instances of these types. Any other
+undefined constant has no generic type. -/
+def primPat (name : OTName) : Option HolType :=
+  if name == eqName then some (patArrow (patVar "a") (patArrow (patVar "a") patBool))
+  else if name == ⟨["HOL4", "bool", "T"]⟩ || name == ⟨["HOL4", "bool", "F"]⟩ then some patBool
+  else if name == ⟨["HOL4", "bool", "~"]⟩ then some (patArrow patBool patBool)
+  else if name == ⟨["HOL4", "bool", "/\\"]⟩ || name == ⟨["HOL4", "bool", "\\/"]⟩ ||
+      name == ⟨["HOL4", "min", "==>"]⟩ then some (patArrow patBool (patArrow patBool patBool))
+  else if name == ⟨["HOL4", "bool", "!"]⟩ || name == ⟨["HOL4", "bool", "?"]⟩ then
+    some (patArrow (patArrow (patVar "a") patBool) patBool)
+  else if name == ⟨["HOL4", "min", "@"]⟩ then
+    some (patArrow (patArrow (patVar "a") patBool) (patVar "a"))
+  else none
+
+/-- The generic type of a constant, when it has one: a defined constant's
+right-hand side's type; `r -> A` and `A -> r` for the maps of a defined type
+`A` with representing type `r`; `primPat`'s type for an undefined constant
+in its table. Other undefined constants have none. -/
+def genPat (name : OTName) : CProv → Option HolType
+  | .def rhs => some rhs.typeOf
+  | .abs tname tprov =>
+    match tprov with
+    | .def p vs => some (patArrow (firstArg p.typeOf) (.mk 0 (.op tname tprov (vs.map patVar))))
+    | .undef => none
+  | .rep tname tprov =>
+    match tprov with
+    | .def p vs => some (patArrow (.mk 0 (.op tname tprov (vs.map patVar))) (firstArg p.typeOf))
+    | .undef => none
+  | .undef => primPat name
+
+/-- A constant may occur only at an instance of its generic type. An
+undefined constant outside `primPat`'s table has none and may occur at any
+type. -/
+def constTypeOk (name : OTName) (prov : CProv) (ty : HolType) : Bool :=
+  match genPat name prov with
+  | some pat => (tyMatch pat ty {}).isSome
+  | none => true
+
+def runCmd (cmd : String) : M Unit := do
+  match cmd with
+  | "absTerm" =>
+    let b ← expectTm (← pop)
+    let (n, ty) ← expectVar (← pop)
+    push (.tm (← mkAbsVar n ty b))
+  | "absThm" =>
+    let th ← expectThm (← pop)
+    let (n, ty) ← expectVar (← pop)
+    push (.thm (← ruleAbs n ty th))
+  | "appTerm" =>
+    let a ← expectTm (← pop)
+    let f ← expectTm (← pop)
+    push (.tm (← mkApp f a))
+  | "appThm" =>
+    let a ← expectThm (← pop)
+    let f ← expectThm (← pop)
+    push (.thm (← ruleApp f a))
+  | "assume" =>
+    push (.thm (← ruleAssume (← expectTm (← pop))))
+  | "axiom" =>
+    let c ← expectTm (← pop)
+    let hs ← readList (← pop)
+    let mut ts : List Term := []
+    for h in hs do
+      ts := ts ++ [← expectTm h]
+    push (.thm (← ruleAxiom ts c))
+  | "betaConv" =>
+    push (.thm (← ruleBeta (← expectTm (← pop))))
+  | "cons" =>
+    let t ← pop
+    let h ← pop
+    match t with
+    | .nil => push (.cons h t)
+    | .cons _ _ => push (.cons h t)
+    | _ => throw "cons: tail is not a list"
+  | "const" =>
+    push (.const (← expectName (← pop)) .undef)
+  | "constTerm" =>
+    let ty ← expectTy (← pop)
+    let (n, prov) ← expectConst (← pop)
+    if !(← get).options.weakConstTerm && !constTypeOk n prov ty then
+      throw "constTerm: the type is not an instance of the constant's type"
+    push (.tm (← internTm (.const n prov ty)))
+  | "deductAntisym" =>
+    let b ← expectThm (← pop)
+    let a ← expectThm (← pop)
+    push (.thm (← ruleDeduct a b))
+  | "def" =>
+    let i ← popIndex
+    let o ← peek
+    modify fun s => { s with dict := s.dict.insert i o }
+  | "defineConst" =>
+    let t ← expectTm (← pop)
+    let n ← expectName (← pop)
+    let (prov, th, _) ← ruleDefineConst n t
+    push (.const n prov)
+    push (.thm th)
+  | "defineConstList" =>
+    let th ← expectThm (← pop)
+    let items ← readList (← pop)
+    let mut nvs : List (OTName × OTName × HolType) := []
+    for item in items do
+      let (nv, vv) ← destPair item
+      let nm ← expectName nv
+      let (vn, vt) ← expectVar vv
+      nvs := nvs ++ [(nm, vn, vt)]
+    let (cs, th2) ← ruleDefineConstList nvs th
+    let mut o : Obj := .nil
+    for c in cs.reverse do
+      o := .cons (.const c.1 c.2) o
+    push o
+    push (.thm th2)
+  | "defineTypeOp" =>
+    let th ← expectThm (← pop)
+    let vs ← readList (← pop)
+    let rep ← expectName (← pop)
+    let ab ← expectName (← pop)
+    let nm ← expectName (← pop)
+    let mut tyvars : List String := []
+    for x in vs do
+      let xn ← expectName x
+      if xn.comps.length > 1 then throw "defineTypeOp: type variable is not a global name"
+      tyvars := tyvars ++ [xn.comps.head?.getD ""]
+    let td ←
+      if (← get).version ≥ 6 then ruleDefineTypeOp nm ab rep tyvars th
+      else ruleDefineTypeOpLegacy nm ab rep tyvars th
+    push (.tyop td.name td.prov)
+    push (.const td.absConst td.absProv)
+    push (.const td.repConst td.repProv)
+    push (.thm td.absRep)
+    push (.thm td.repAbs)
+  | "eqMp" =>
+    let b ← expectThm (← pop)
+    let a ← expectThm (← pop)
+    push (.thm (← ruleEqMp a b))
+  | "hdTl" =>
+    match ← pop with
+    | .cons h t =>
+      push h
+      push t
+    | _ => throw "hdTl: empty list"
+  | "nil" => push .nil
+  | "opType" =>
+    let ls ← readList (← pop)
+    let (n, prov) ← expectTyOp (← pop)
+    let mut args : List HolType := []
+    for x in ls do
+      args := args ++ [← expectTy x]
+    push (.ty (← internTy (.op n prov args)))
+  | "pop" =>
+    let _ ← pop
+    pure ()
+  | "pragma" =>
+    let _ ← pop
+    pure ()
+  | "proveHyp" =>
+    let b ← expectThm (← pop)
+    let a ← expectThm (← pop)
+    push (.thm (← ruleProveHyp a b))
+  | "ref" =>
+    let i ← popIndex
+    match (← get).dict.get? i with
+    | some o => push o
+    | none => throw s!"ref: no dictionary entry {i}"
+  | "refl" =>
+    push (.thm (← ruleRefl (← expectTm (← pop))))
+  | "remove" =>
+    let i ← popIndex
+    match (← get).dict.get? i with
+    | some o =>
+      modify fun s => { s with dict := s.dict.erase i }
+      push o
+    | none => throw s!"remove: no dictionary entry {i}"
+  | "subst" =>
+    let th ← expectThm (← pop)
+    let (tyL, tmL) ← destPair (← pop)
+    let mut tyPairs : List (String × HolType) := []
+    for item in ← readList tyL do
+      let (a, b) ← destPair item
+      let nm ← expectName a
+      let ty ← expectTy b
+      if nm.comps.length > 1 then throw "subst: type variable is not a global name"
+      tyPairs := tyPairs ++ [(nm.comps.head?.getD "", ty)]
+    let mut tmPairs : List ((OTName × HolType) × Term) := []
+    for item in ← readList tmL do
+      let (a, b) ← destPair item
+      let (vn, vt) ← expectVar a
+      let tm ← expectTm b
+      tmPairs := tmPairs ++ [((vn, vt), tm)]
+    push (.thm (← ruleSubst tyPairs tmPairs th))
+  | "sym" =>
+    if (← get).version < 6 then throw "sym is not supported in this article version"
+    push (.thm (← ruleSym (← expectThm (← pop))))
+  | "thm" =>
+    let c ← expectTm (← pop)
+    let hs ← readList (← pop)
+    let p ← expectThm (← pop)
+    let mut ts : List Term := []
+    for h in hs do
+      ts := ts ++ [← expectTm h]
+    let declared ← sortUnique "thm: alpha-equivalent hypotheses in sequent" ts
+    if !sameHyps declared p.hyps || c.id != p.concl.id then
+      throw "thm: sequent is not alpha-equivalent to the theorem"
+    let bool ← mkBool
+    for h in declared do
+      if h.typeOf.id != bool.id then throw "thm: hypothesis is not boolean"
+    if c.typeOf.id != bool.id then throw "thm: conclusion is not boolean"
+    modify fun s => { s with exports :=
+      { hyps := declared, concl := c, axioms := p.axioms, defs := p.defs } :: s.exports }
+  | "trans" =>
+    if (← get).version < 6 then throw "trans is not supported in this article version"
+    let b ← expectThm (← pop)
+    let a ← expectThm (← pop)
+    push (.thm (← ruleTrans a b))
+  | "typeOp" =>
+    push (.tyop (← expectName (← pop)) .undef)
+  | "var" =>
+    let ty ← expectTy (← pop)
+    let n ← expectName (← pop)
+    push (.var n ty)
+  | "varTerm" =>
+    let (n, ty) ← expectVar (← pop)
+    push (.tm (← mkFvar n ty))
+  | "varType" =>
+    let n ← expectName (← pop)
+    if n.comps.length > 1 then throw s!"varType: non-global name {n.pp}"
+    push (.ty (← mkTyVar (n.comps.head?.getD "")))
+  | "version" => throw "misplaced version command"
+  | other => throw s!"unknown command {other}"
+
+def execToken (line : Nat) (tok : Token) : M Unit := do
+  try
+    match tok with
+    | .num n => push (.num n)
+    | .name n => push (.name n)
+    | .cmd c => runCmd c
+    modify fun s => { s with commands := s.commands + 1 }
+  catch e =>
+    let shown := match tok with
+      | .num _ => "num"
+      | .name _ => "name"
+      | .cmd c => c
+    throw s!"line {line} ({shown}): {e}"
+
+def finishNum (s : String) (n : Nat) (digits : Nat) (c0 : Char) (neg : Bool) : Except String Int :=
+  if digits == 0 then throw s!"malformed number {s}"
+  else if digits > 1 && c0 == '0' then throw s!"malformed number {s}"
+  else return if neg then -(n : Int) else n
+
+def parseNumFrom (s : String) (fuel : Nat) (p : String.Pos.Raw) (n : Nat) (digits : Nat)
+    (c0 : Char) (neg : Bool) : Except String Int :=
+  match fuel with
+  | 0 => finishNum s n digits c0 neg
+  | fuel + 1 =>
+    if String.Pos.Raw.atEnd s p then finishNum s n digits c0 neg
+    else
+      let c := String.Pos.Raw.get s p
+      if !c.isDigit then throw s!"malformed number {s}"
+      else
+        parseNumFrom s fuel (String.Pos.Raw.next s p)
+          (n * 10 + (c.toNat - '0'.toNat)) (digits + 1) c0 neg
+
+def parseNum (s : String) : Except String Int := do
+  let mut neg := false
+  let mut p : String.Pos.Raw := ⟨0⟩
+  match s.front? with
+  | some '-' =>
+    neg := true
+    p := String.Pos.Raw.next s p
+  | some c =>
+    if !c.isDigit then throw s!"malformed number {s}"
+  | none => throw s!"malformed number {s}"
+  if String.Pos.Raw.atEnd s p then throw s!"malformed number {s}"
+  let c0 := String.Pos.Raw.get s p
+  if !c0.isDigit then throw s!"malformed number {s}"
+  parseNumFrom s s.utf8ByteSize (String.Pos.Raw.next s p) (c0.toNat - '0'.toNat) 1 c0 neg
+
+def parseNameGo (s : String) (fuel : Nat) (p : String.Pos.Raw) (atStart : Bool)
+    (buf : String) (comps : List String) : Except String OTName := do
+  match fuel with
+  | 0 => throw s!"bad name {s}"
+  | fuel + 1 =>
+    if String.Pos.Raw.atEnd s p then
+      throw s!"bad name {s}"
+    else
+      let c := String.Pos.Raw.get s p
+      let p' := String.Pos.Raw.next s p
+      if atStart then
+        if c != '"' then throw s!"bad name {s}"
+        else parseNameGo s fuel p' false "" []
+      else if c == '"' then
+        if !String.Pos.Raw.atEnd s p' then throw s!"bad name {s}"
+        else
+          let comps := (buf :: comps).reverse
+          let comps := if comps == [""] then [] else comps
+          return ⟨comps⟩
+      else if c == '\\' then
+        if String.Pos.Raw.atEnd s p' then throw "truncated escape"
+        else
+          let e := String.Pos.Raw.get s p'
+          let p'' := String.Pos.Raw.next s p'
+          let ch ← match e with
+            | '\\' => pure '\\'
+            | 'n' => pure '\n'
+            | 't' => pure '\t'
+            | '"' => pure '"'
+            | '.' => pure '.'
+            | _ => throw s!"bad escape \\{e}"
+          parseNameGo s fuel p'' false (buf.push ch) comps
+      else if c == '.' then
+        parseNameGo s fuel p' false "" (buf :: comps)
+      else
+        parseNameGo s fuel p' false (buf.push c) comps
+
+def parseName (s : String) : Except String OTName :=
+  parseNameGo s s.utf8ByteSize ⟨0⟩ true "" []
+
+def looksNum (s : String) : Bool :=
+  match s.front? with
+  | some c =>
+    if c.isDigit then true
+    else if c == '-' then
+      let p := String.Pos.Raw.next s ⟨0⟩
+      !String.Pos.Raw.atEnd s p && (String.Pos.Raw.get s p).isDigit
+    else false
+  | none => false
+
+def classify (s : String) : Except String Token := do
+  match s.front? with
+  | some '"' => return .name (← parseName s)
+  | _ =>
+    if looksNum s then return .num (← parseNum s) else return .cmd s
+
+def tokenize (text : String) : Except String (List (Nat × Token)) := do
+  let mut n : Nat := 0
+  let mut acc : List (Nat × Token) := []
+  for line in text.splitOn "\n" do
+    n := n + 1
+    let s := line.trimAscii.toString
+    if s.isEmpty || s.front == '#' then
+      continue
+    acc := (n, ← classify s) :: acc
+  return acc.reverse
+
+def consumeVersion (toks : List (Nat × Token)) : Except String (Nat × List (Nat × Token)) :=
+  match toks with
+  | (_, .num n) :: (line, .cmd "version") :: rest =>
+    if n == 5 || n == 6 then .ok (n.toNat, rest)
+    else .error s!"line {line}: unsupported article version {n}"
+  | _ => .ok (5, toks)
+
+def drive (version : Nat) (toks : List (Nat × Token)) : M Report := do
+  modify fun s => { s with version := version }
+  for (line, tok) in toks do
+    execToken line tok
+  let s ← get
+  return {
+    version := s.version
+    commands := s.commands
+    stackSize := s.stack.length
+    termCount := s.tmCount
+    typeCount := s.tyCount
+    exports := s.exports.reverse
+  }
+
+def checkText (text : String) (opt : CheckOptions := {}) : Except String Report := do
+  let toks ← tokenize text
+  let (version, toks) ← consumeVersion toks
+  match EStateM.run (drive version toks) (Store.empty opt) with
+  | .ok r _ => return r
+  | .error e _ => throw e
+
+def binderAt : List String → Nat → String
+  | [], i => s!"#{i}"
+  | b :: _, 0 => b
+  | _ :: bs, i + 1 => binderAt bs i
+
+def ppTerm (fuel : Nat) (binders : List String) (t : Term) : String :=
+  match fuel with
+  | 0 => "…"
+  | fuel + 1 =>
+    match t.kind with
+    | .bvar i _ => binderAt binders i
+    | .fvar n _ => n.pp
+    | .const n _ _ => n.pp
+    | .abs _ body _ =>
+      let nm := s!"x{binders.length}"
+      "(\\" ++ nm ++ ". " ++ ppTerm fuel (nm :: binders) body ++ ")"
+    | .app f a _ => "(" ++ ppTerm fuel binders f ++ " " ++ ppTerm fuel binders a ++ ")"
+
+def ppComma : List String → String
+  | [] => ""
+  | [s] => s
+  | s :: ss => s ++ ", " ++ ppComma ss
+
+def ppThm (th : Thm) : String :=
+  let hs := th.hyps.map (ppTerm 9 [])
+  if hs.isEmpty then "|- " ++ ppTerm 9 [] th.concl
+  else ppComma hs ++ " |- " ++ ppTerm 9 [] th.concl
+
+end PanZk.OpenTheory

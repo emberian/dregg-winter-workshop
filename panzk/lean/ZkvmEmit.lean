@@ -1,0 +1,185 @@
+import PanZk.Zkvm.Slice
+import PanZk.Zkvm.BinaryCircuit
+import PanZk.Zkvm.GatesXorAnd
+import PanZk.Zkvm.ProgramBundle
+import PanZk.Zkvm.ProgramSexp
+import PanZk.Compile.Recognize
+import PanZk.Pancake.Codec
+
+open PanZk.Pancake PanZk.Compile PanZk.Zkvm PanZk.Zkvm.BinaryCircuit
+open PanZk.Zkvm.ProgramBundle PanZk.Zkvm.ProgramSexp
+open Dsig.Compiler.RegionDescriptor
+
+/-! `panzk-zkvm-emit`
+
+* `panzk-zkvm-emit program [K]`: print the externalized slice for a payload of `K` words
+  (default `4`, 32 bytes) as a crepLang program, in the S-expression syntax of `spec/FORMAT.md`.
+* `panzk-zkvm-emit gates VECTOR`: print the binary gate table of a `crep-eval` vector.
+* `panzk-zkvm-emit xorand VECTOR`: print the lowered XOR-AND circuit of a `crep-eval` vector.
+* `panzk-zkvm-emit dump-sexp (slice_k4 | kv_commit_blake3 | merkle_update_sha256)`:
+  print the canonical `.sexp` of a built-in `ZkvmProgram`.
+* `panzk-zkvm-emit emit-bundle PROGRAM.sexp OUT_DIR`:
+  parse ANY `.sexp` `ZkvmProgram`, verify `P.wfB = true` (matching `wiringSpec_sound` and
+  `wiringSpec_xorand_sound`), and emit `<name>.{wiring,gates,xorand,pnk}` into `OUT_DIR`.
+* `panzk-zkvm-emit check-bundle PROGRAM.sexp OUT_DIR`:
+  verify byte-for-byte that `<OUT_DIR>/<name>.{wiring,gates,xorand,pnk}` matches what Lean emits.
+* `panzk-zkvm-emit (bundle-wiring | bundle-gates | bundle-xorand | bundle-pancake) PROGRAM.sexp`:
+  print a single bundle artifact to stdout. -/
+
+def bitStr (b : Bool) : String := if b then "1" else "0"
+
+def renderRow (g : GateRow) : String :=
+  s!"{bitStr g.live} {bitStr g.c0} {bitStr g.c1x} {bitStr g.c1y} {bitStr g.c2} {g.opx} {g.opy}"
+
+def gateRowsOf (text : String) : Except String (List GateRow × Nat) := do
+  let forms ← (Sexp.parse text).mapError toString
+  let [form] := forms | throw "expected exactly one vector"
+  match decodeVector form with
+  | .error e => throw (toString e)
+  | .ok (.crepEval _ prog initial _ _) =>
+    let some p := FStmt.ofCrep initial.clock prog | throw "program is outside the compiled fragment"
+    let some (base, sIn) := MSt.ofCrep initial | throw "initial state is outside the compiled fragment"
+    let L := layoutOf base sIn
+    return (rows (regionGatesBit (fragRegion L p)), 64 * nPorts L)
+  | .ok _ => throw "expected a crep-eval vector"
+
+def gatesOf (text : String) : Except String String := do
+  let forms ← (Sexp.parse text).mapError toString
+  let [form] := forms | throw "expected exactly one vector"
+  match decodeVector form with
+  | .error e => throw (toString e)
+  | .ok (.crepEval _ prog initial _ _) =>
+    let some p := FStmt.ofCrep initial.clock prog | throw "program is outside the compiled fragment"
+    let some (base, sIn) := MSt.ofCrep initial | throw "initial state is outside the compiled fragment"
+    let L := layoutOf base sIn
+    let gs := regionGatesBit (fragRegion L p)
+    let header := s!"gates {gs.length} inputs {64 * nPorts L} outputs {64 * nPorts L}"
+    return String.intercalate "\n" (header :: (rows gs).map renderRow) ++ "\n"
+  | .ok _ => throw "expected a crep-eval vector"
+
+def loadCheckedProgram (path : String) : IO (Except String ZkvmProgram) := do
+  let text ← IO.FS.readFile path
+  match parseProgramText text with
+  | .error e => return .error e
+  | .ok P =>
+    if !P.wfB then
+      return .error s!"program '{P.name}' failed static well-formedness check ZkvmProgram.wfB"
+    return .ok P
+
+def bundleGatesFrom (L : Layout) (gs : List Gate) : String :=
+  let header := s!"gates {gs.length} inputs {64 * nPorts L} outputs {64 * nPorts L}"
+  String.intercalate "\n" (header :: (rows gs).map renderRow) ++ "\n"
+
+def bundleXorAndFrom (L : Layout) (gs : List Gate) : String :=
+  PanZk.Zkvm.XorAnd.renderCircuit (PanZk.Zkvm.GatesXorAnd.lower (rows gs) (64 * nPorts L))
+
+def bundleGatesText (P : ZkvmProgram) : String :=
+  let L := P.extLayout0
+  bundleGatesFrom L (regionGatesBitFast (fragRegion L P.externalize))
+
+def bundleXorAndText (P : ZkvmProgram) : String :=
+  let L := P.extLayout0
+  bundleXorAndFrom L (regionGatesBitFast (fragRegion L P.externalize))
+
+def bundleWiringText (P : ZkvmProgram) : String :=
+  renderWiringSpec P.wiringSpec
+
+def builtinProgram? : String → Option ZkvmProgram
+  | "slice_k4" => some slice4Program
+  | "kv_commit_blake3" => some kvCommitBlake3Program
+  | "merkle_update_sha256" => some merkleUpdateSha256Program
+  | _ => none
+
+def checkFileExact (path expected : String) : IO Bool := do
+  let got ← IO.FS.readFile path
+  if got == expected then
+    IO.println s!"OK {path}"
+    return true
+  else
+    IO.eprintln s!"DIFFERS {path}"
+    return false
+
+def main (args : List String) : IO UInt32 := do
+  match args with
+  | ["program"] =>
+    IO.println (Sexp.render (Crep.encodeProg sliceExt.toCrep))
+    return 0
+  | ["program", k] =>
+    match k.toNat? with
+    | some k =>
+      IO.println (Sexp.render (Crep.encodeProg (externalize (sliceK k)).toCrep))
+      return 0
+    | none => IO.eprintln "K must be a natural number"; return 2
+  | ["xorand", path] =>
+    match gateRowsOf (← IO.FS.readFile path) with
+    | .ok (rs, inputs) =>
+      IO.print (PanZk.Zkvm.XorAnd.renderCircuit (PanZk.Zkvm.GatesXorAnd.lower rs inputs)); return 0
+    | .error e => IO.eprintln e; return 1
+  | ["gates", path] =>
+    match gatesOf (← IO.FS.readFile path) with
+    | .ok s => IO.print s; return 0
+    | .error e => IO.eprintln e; return 1
+  | ["dump-sexp", name] =>
+    match builtinProgram? name with
+    | some P =>
+      IO.println (Sexp.render (encodeProgram P))
+      return 0
+    | none =>
+      IO.eprintln s!"unknown built-in program '{name}' (expected slice_k4 | kv_commit_blake3 | merkle_update_sha256)"
+      return 2
+  | ["bundle-wiring", path] =>
+    match ← loadCheckedProgram path with
+    | .ok P => IO.print (bundleWiringText P); return 0
+    | .error e => IO.eprintln e; return 1
+  | ["bundle-gates", path] =>
+    match ← loadCheckedProgram path with
+    | .ok P => IO.print (bundleGatesText P); return 0
+    | .error e => IO.eprintln e; return 1
+  | ["bundle-xorand", path] =>
+    match ← loadCheckedProgram path with
+    | .ok P => IO.print (bundleXorAndText P); return 0
+    | .error e => IO.eprintln e; return 1
+  | ["bundle-pancake", path] =>
+    match ← loadCheckedProgram path with
+    | .ok P =>
+      match toPancake P with
+      | .ok src => IO.print src; return 0
+      | .error e => IO.eprintln e; return 1
+    | .error e => IO.eprintln e; return 1
+  | ["emit-bundle", path, outDir] =>
+    match ← loadCheckedProgram path with
+    | .error e => IO.eprintln e; return 1
+    | .ok P =>
+      match toPancake P with
+      | .error e => IO.eprintln e; return 1
+      | .ok pnk =>
+        IO.FS.createDirAll outDir
+        let L := P.extLayout0
+        let gs := regionGatesBitFast (fragRegion L P.externalize)
+        let wiringPath := s!"{outDir}/{P.name}.wiring"
+        let gatesPath := s!"{outDir}/{P.name}.gates"
+        let xorandPath := s!"{outDir}/{P.name}.xorand"
+        let pnkPath := s!"{outDir}/{P.name}.pnk"
+        IO.FS.writeFile wiringPath (bundleWiringText P)
+        IO.FS.writeFile gatesPath (bundleGatesFrom L gs)
+        IO.FS.writeFile xorandPath (bundleXorAndFrom L gs)
+        IO.FS.writeFile pnkPath pnk
+        IO.println s!"EMITTED {P.name} -> {outDir} (nvars={P.nvars}, gates={gs.length}, ramCycles={P.wiringSpec.ramCycles.length}, hashCalls={P.wiringSpec.hashCalls.length})"
+        return 0
+  | ["check-bundle", path, outDir] =>
+    match ← loadCheckedProgram path with
+    | .error e => IO.eprintln e; return 1
+    | .ok P =>
+      match toPancake P with
+      | .error e => IO.eprintln e; return 1
+      | .ok pnk =>
+        let L := P.extLayout0
+        let gs := regionGatesBitFast (fragRegion L P.externalize)
+        let ok1 ← checkFileExact s!"{outDir}/{P.name}.wiring" (bundleWiringText P)
+        let ok2 ← checkFileExact s!"{outDir}/{P.name}.gates" (bundleGatesFrom L gs)
+        let ok3 ← checkFileExact s!"{outDir}/{P.name}.xorand" (bundleXorAndFrom L gs)
+        let ok4 ← checkFileExact s!"{outDir}/{P.name}.pnk" pnk
+        return if ok1 && ok2 && ok3 && ok4 then 0 else 1
+  | _ =>
+    IO.eprintln "usage: panzk-zkvm-emit program [K] | gates VECTOR | xorand VECTOR | dump-sexp NAME | emit-bundle PROG.sexp OUT_DIR | check-bundle PROG.sexp OUT_DIR | bundle-{wiring,gates,xorand,pancake} PROG.sexp"
+    return 2
