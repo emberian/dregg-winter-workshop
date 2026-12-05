@@ -1,0 +1,506 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Command line for the shard quorum (`shard-serve`, `quorum-query`) and the confidential text
+//! pipeline (`chat-export`, `chat-serve`, `chat-query`, `chat-reference`).
+
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::time::Instant;
+
+use ed25519_dalek::SigningKey;
+use solana_address::Address;
+use solana_signer::Signer;
+
+use crate::binwire::{encode_cosigned_bin, QueryBinReq};
+use crate::chain::load_keypair_file;
+use crate::channel::{hex_decode_fixed, hex_encode, KeygateSigner, LocalSigner, StateSigner, UserChannel};
+use crate::chat_pipeline::{
+    confidential_chat, export_client, reference_chat, ChatChannel, ChatRequest, ChatWorkerConfig,
+    ChatWorkerServer, DelegationPolicy,
+};
+use crate::enclave_quorum::TeeVendor;
+use crate::http_node::{HttpWorkerClient, SettleChannelRequest, STREAM_CRS};
+use crate::inference::{ModelSketchBundle, SecurityTier};
+use crate::passkey::{PasskeyPin, PinnedPasskey};
+use crate::quorum_net::{own_binary_sha384, PkiEvidenceSource, QuorumClient, QuorumPins, ShardConfig, ShardEndpoint, ShardServer};
+use crate::tee_quote::{root_certificate, TrustAnchors, VerifyTime};
+
+pub const USAGE: &str = r#"
+SHARD QUORUM (one OS process per shard, no weights; evidence is vendor-native and verified
+against pinned X.509 roots):
+  shard-serve            --listen HOST:PORT --vendor snp|tdx|nitro --evidence-pki DIR
+                         [--measurement SHA384]   (DIR = root.der int.der leaf.der leaf_key.pkcs8;
+                         the measurement defaults to the SHA-384 of this executable)
+  quorum-query           --worker URL --channel PDA --keypair KP --sketch model.sketch --deposit-cap N
+                         [--input FILE] [--out FILE] QUORUM
+  QUORUM = --shard snp=H:P --shard tdx=H:P --shard nitro=H:P --pin-anchor snp=ROOT --pin-anchor tdx=ROOT
+           --pin-anchor nitro=ROOT --allow-binary SHA384 [--min-vendors 3]
+           (ROOT is the vendor's root certificate, PEM or DER; repeat --pin-anchor to add roots)
+
+CONFIDENTIAL TEXT CHAT (SmolLM2-135M-Instruct, one DRGCHN01 voucher per matrix query):
+  chat-export            --model-dir DIR --out-dir CLIENT --sign-keypair KP [--max-rows 64] [--model-id 1]
+  chat-serve             --listen HOST:PORT --model-dir DIR --keypair KP [--max-rows 64] [--fee 1]
+                         [--cheat-matrix I]
+                         [--passkey-commitment HEX --passkey-rp-id ID --passkey-origin URL
+                          [--passkey-min-epoch N] [--passkey-no-uv]]
+  chat-query             --worker HOST:PORT --client-dir CLIENT --pin-signer PK --channel PDA
+                         (--keypair KP | --keygate-sock SOCK) --prompt TEXT [--max-new 16]
+                         [--deposit-cap N] [--max-fee N] [--voucher-out FILE] [QUORUM]
+                         [--passkey-bundle DRGDEL01] (the signer key must be the delegated pk_chan)
+                         [--close-nonce HEX [--owner PK]]
+  chat-reference         --model-dir DIR --prompt TEXT [--max-new 16] [--max-rows 64]
+"#;
+
+pub fn handles(sub: &str) -> bool {
+    matches!(sub, "shard-serve" | "quorum-query" | "chat-export" | "chat-serve" | "chat-query" | "chat-reference")
+}
+
+struct Flags(std::vec::IntoIter<String>);
+
+impl Flags {
+    fn next(&mut self) -> Option<String> {
+        self.0.next()
+    }
+    fn value(&mut self, flag: &str) -> Result<String, String> {
+        self.0.next().ok_or_else(|| format!("missing value for {flag}"))
+    }
+    fn parsed<T: FromStr>(&mut self, flag: &str) -> Result<T, String> {
+        self.value(flag)?.parse().map_err(|_| format!("bad value for {flag}"))
+    }
+}
+
+fn need<T>(v: Option<T>, flag: &str) -> Result<T, String> {
+    v.ok_or_else(|| format!("missing {flag}"))
+}
+
+fn vendor(s: &str) -> Result<TeeVendor, String> {
+    match s {
+        "snp" => Ok(TeeVendor::AmdSevSnp),
+        "tdx" => Ok(TeeVendor::IntelTdx),
+        "nitro" => Ok(TeeVendor::AwsNitro),
+        other => Err(format!("unknown vendor '{other}' (snp|tdx|nitro)")),
+    }
+}
+
+fn keyed(s: &str, flag: &str) -> Result<(TeeVendor, String), String> {
+    let (v, rest) = s.split_once('=').ok_or_else(|| format!("{flag} expects vendor=value"))?;
+    Ok((vendor(v)?, rest.to_string()))
+}
+
+fn address(s: &str) -> Result<Address, String> {
+    s.parse().map_err(|e| format!("bad pubkey '{s}': {e}"))
+}
+
+fn signing_key(path: &str) -> Result<SigningKey, String> {
+    let kp = load_keypair_file(path.as_ref()).map_err(|e| e.to_string())?;
+    Ok(SigningKey::from_bytes(&kp.to_bytes()[..32].try_into().expect("32")))
+}
+
+#[derive(Default)]
+struct QuorumFlags {
+    shards: Vec<ShardEndpoint>,
+    anchors: TrustAnchors,
+    binaries: BTreeSet<[u8; 48]>,
+    min: Option<usize>,
+}
+
+impl QuorumFlags {
+    fn take(&mut self, flag: &str, args: &mut Flags) -> Result<bool, String> {
+        match flag {
+            "--shard" => {
+                let (vendor, addr) = keyed(&args.value(flag)?, flag)?;
+                self.shards.push(ShardEndpoint { vendor, addr });
+            }
+            "--pin-anchor" => {
+                let (v, path) = keyed(&args.value(flag)?, flag)?;
+                let file = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
+                let der = root_certificate(&file).map_err(|e| format!("{path}: {e}"))?;
+                self.anchors.insert(v, der);
+            }
+            "--allow-binary" => {
+                self.binaries.insert(hex_decode_fixed::<48>(&args.value(flag)?)?);
+            }
+            "--min-vendors" => self.min = Some(args.parsed(flag)?),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn connect(&self) -> Result<Option<QuorumClient>, String> {
+        if self.shards.is_empty() {
+            return Ok(None);
+        }
+        let pins = QuorumPins {
+            anchors: self.anchors.clone(),
+            allowed_binaries: self.binaries.clone(),
+            min_distinct_vendors: self.min.unwrap_or(3),
+            time: VerifyTime::at(now_unix()),
+        };
+        let q = QuorumClient::connect(&self.shards, &pins).map_err(|e| e.to_string())?;
+        println!("quorum attested | shards={} distinct_vendors={}", q.shard_count(), q.vendors.len());
+        Ok(Some(q))
+    }
+}
+
+pub fn run(sub: &str, rpc_url: &str, program_id: Option<&str>, args: Vec<String>) -> Result<(), String> {
+    let args = Flags(args.into_iter());
+    match sub {
+        "shard-serve" => shard_serve(args),
+        "quorum-query" => quorum_query(args),
+        "chat-export" => chat_export(args),
+        "chat-serve" => chat_serve(rpc_url, address(need(program_id, "--program-id")?)?, args),
+        "chat-query" => chat_query(args),
+        "chat-reference" => chat_reference(args),
+        other => Err(format!("unknown subcommand '{other}'")),
+    }
+}
+
+fn park() -> ! {
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+}
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn shard_serve(mut args: Flags) -> Result<(), String> {
+    let (mut listen, mut v, mut pki, mut measurement) = ("127.0.0.1:0".to_string(), None, None, None);
+    while let Some(f) = args.next() {
+        match f.as_str() {
+            "--listen" => listen = args.value(&f)?,
+            "--vendor" => v = Some(vendor(&args.value(&f)?)?),
+            "--evidence-pki" => pki = Some(PathBuf::from(args.value(&f)?)),
+            "--measurement" => measurement = Some(hex_decode_fixed::<48>(&args.value(&f)?)?),
+            other => return Err(format!("unknown flag for shard-serve: {other}")),
+        }
+    }
+    let v = need(v, "--vendor")?;
+    let dir: PathBuf = need(pki, "--evidence-pki")?;
+    let measurement = match measurement {
+        Some(m) => m,
+        None => own_binary_sha384().map_err(|e| e.to_string())?,
+    };
+    let evidence = PkiEvidenceSource::load(v, dir.as_path(), measurement, now_unix())
+        .map_err(|e| format!("--evidence-pki {}: {e}", dir.display()))?;
+    let root = evidence.root_digest();
+    let server = ShardServer::start(&listen, ShardConfig { evidence: Box::new(evidence) }).map_err(|e| e.to_string())?;
+    println!(
+        "shard serving | addr={} pid={} vendor={v:?} measurement={} pki_root_sha256={}",
+        server.local_addr(),
+        std::process::id(),
+        hex_encode(&measurement),
+        hex_encode(&root)
+    );
+    park()
+}
+
+fn quorum_query(mut args: Flags) -> Result<(), String> {
+    let mut q = QuorumFlags::default();
+    let (mut worker, mut channel, mut keypair, mut sketch) = (None, None, None, None);
+    let (mut input, mut out): (Option<PathBuf>, Option<PathBuf>) = (None, None);
+    let (mut cap, mut max_fee, mut matrix_idx, mut prompts) = (None, 100_000u64, 0u16, 1usize);
+    while let Some(f) = args.next() {
+        if q.take(&f, &mut args)? {
+            continue;
+        }
+        match f.as_str() {
+            "--worker" => worker = Some(args.value(&f)?),
+            "--channel" => channel = Some(address(&args.value(&f)?)?),
+            "--keypair" => keypair = Some(signing_key(&args.value(&f)?)?),
+            "--sketch" => sketch = Some(PathBuf::from(args.value(&f)?)),
+            "--input" => input = Some(PathBuf::from(args.value(&f)?)),
+            "--out" => out = Some(PathBuf::from(args.value(&f)?)),
+            "--deposit-cap" => cap = Some(args.parsed(&f)?),
+            "--max-fee" => max_fee = args.parsed(&f)?,
+            "--matrix-idx" => matrix_idx = args.parsed(&f)?,
+            "--prompts" => prompts = args.parsed(&f)?,
+            other => return Err(format!("unknown flag for quorum-query: {other}")),
+        }
+    }
+    let worker = HttpWorkerClient::new(need(worker, "--worker")?);
+    let info = worker.info().map_err(|e| e.to_string())?;
+    let bundle = ModelSketchBundle::load_file(&need(sketch, "--sketch")?, false).map_err(|e| e.to_string())?;
+    if hex_encode(&bundle.manifest_root) != info.weight_root_hex {
+        return Err("sketch bundle manifest_root does not match the worker".into());
+    }
+    let m = bundle.matrices.get(usize::from(matrix_idx)).ok_or("--matrix-idx not in the bundle")?;
+    let lp = m.sketch.layer;
+    let input = match input {
+        Some(p) => std::fs::read(p).map_err(|e| e.to_string())?,
+        None => (0..lp.k).map(|i| (((i * 37) % 7) as i8 - 3) as u8).collect(),
+    };
+    if input.is_empty() || input.len() % lp.k != 0 {
+        return Err(format!("input must be a positive multiple of K={}", lp.k));
+    }
+    let rows = input.len() / lp.k;
+    let amp = lp.x_abs_max().min(127) as i8;
+    let x: Vec<i8> = input.iter().map(|&b| (b as i8).clamp(-amp, amp)).collect();
+    let mut quorum = q.connect()?.ok_or("quorum-query needs --shard")?;
+    let channel = need(channel, "--channel")?.to_bytes();
+    let signer = LocalSigner(need(keypair, "--keypair")?);
+    let user = signer.public_key();
+    let worker_pk = address(&info.worker_pubkey)?.to_bytes();
+    let mut user_ch = UserChannel::new(channel, worker_pk, info.model_id, max_fee, signer);
+    let cap = need(cap, "--deposit-cap")?;
+    let mut clear = Vec::new();
+    for _ in 0..prompts {
+        let seq = user_ch.next_seq();
+        let session = quorum.new_session(&lp.params, &STREAM_CRS, rows).map_err(|e| e.to_string())?;
+        let sid = format!("{}-{seq}", hex_encode(&channel[..8]));
+        worker.stage_ksk_bin(matrix_idx, &sid, session.upload()).map_err(|e| e.to_string())?;
+        let (query, pending) = session.encrypt(&lp, &x).map_err(|e| e.to_string())?;
+        let query = crate::inference::stream_query_bytes(&query);
+        let (attested, resp, _) = worker
+            .query_compact_bin(
+                matrix_idx,
+                &QueryBinReq {
+                    channel,
+                    user,
+                    deposit_cap: cap,
+                    seq,
+                    fee: info.fee_per_prompt,
+                    m_rows: rows as u32,
+                    session_id: Some(sid),
+                    query: query.clone(),
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        let ack = user_ch
+            .accept_stream(&pending, &query, &lp, &m.mask_public, &m.sketch.sketch, session.upload(), &attested, &resp)
+            .map_err(|e| format!("REJECTED pre-decrypt seq={seq}: {e} (0 payment signed, 0 shard unmasks)"))?;
+        let t = Instant::now();
+        clear = quorum
+            .verify_and_decrypt(&session, pending, &lp, &resp, &m.mask_public, &m.sketch.sketch)
+            .map_err(|e| e.to_string())?;
+        let unmask = t.elapsed();
+        let reads = session.local_sk_reads();
+        quorum.close_session(session).map_err(|e| e.to_string())?;
+        let cs = worker.ack_bin(&channel, &ack).map_err(|e| e.to_string())?;
+        println!(
+            "quorum-query OK | seq={} cum_fee={} rows={rows} verify_unmask_us={} local_sk_reads={reads} shard_up={}B shard_down={}B",
+            cs.state.seq,
+            cs.state.cum_fee,
+            unmask.as_micros(),
+            quorum.bytes_up,
+            quorum.bytes_down
+        );
+    }
+    if let Some(out) = out {
+        let bytes: Vec<u8> = clear.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(out, bytes).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn chat_export(mut args: Flags) -> Result<(), String> {
+    let (mut model, mut out, mut key) = (None, None, None);
+    let (mut model_id, mut max_rows, mut security) = (1u64, 64usize, SecurityTier::Everyday80);
+    while let Some(f) = args.next() {
+        match f.as_str() {
+            "--model-dir" => model = Some(PathBuf::from(args.value(&f)?)),
+            "--out-dir" => out = Some(PathBuf::from(args.value(&f)?)),
+            "--sign-keypair" => key = Some(signing_key(&args.value(&f)?)?),
+            "--model-id" => model_id = args.parsed(&f)?,
+            "--max-rows" => max_rows = args.parsed(&f)?,
+            "--security" => security = SecurityTier::parse_bits(args.parsed(&f)?).map_err(|e| e.to_string())?,
+            other => return Err(format!("unknown flag for chat-export: {other}")),
+        }
+    }
+    let key = need(key, "--sign-keypair")?;
+    let out = need(out, "--out-dir")?;
+    let t = Instant::now();
+    let (root, bytes) = export_client(&need(model, "--model-dir")?, &out, model_id, security, max_rows, &key)
+        .map_err(|e| e.to_string())?;
+    println!(
+        "chat-export OK | out={} sketch_bytes={bytes} manifest_root={} signer={} secs={:.1}",
+        out.display(),
+        hex_encode(&root),
+        Address::new_from_array(key.verifying_key().to_bytes()),
+        t.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+fn chat_serve(rpc_url: &str, program_id: Address, mut args: Flags) -> Result<(), String> {
+    let mut listen = "127.0.0.1:8090".to_string();
+    let (mut model, mut keypair, mut cheat) = (None, None, None);
+    let (mut model_id, mut max_rows, mut fee, security) = (1u64, 64usize, 1u64, SecurityTier::Everyday80);
+    let (mut commitment, mut rp_id, mut origin, mut min_epoch, mut require_uv) = (None, None, None, 0u64, true);
+    while let Some(f) = args.next() {
+        match f.as_str() {
+            "--passkey-commitment" => commitment = Some(hex_decode_fixed::<32>(&args.value(&f)?)?),
+            "--passkey-rp-id" => rp_id = Some(args.value(&f)?),
+            "--passkey-origin" => origin = Some(args.value(&f)?),
+            "--passkey-min-epoch" => min_epoch = args.parsed(&f)?,
+            "--passkey-no-uv" => require_uv = false,
+            "--listen" => listen = args.value(&f)?,
+            "--model-dir" => model = Some(PathBuf::from(args.value(&f)?)),
+            "--keypair" => keypair = Some(load_keypair_file(args.value(&f)?.as_ref()).map_err(|e| e.to_string())?),
+            "--model-id" => model_id = args.parsed(&f)?,
+            "--max-rows" => max_rows = args.parsed(&f)?,
+            "--fee" => fee = args.parsed(&f)?,
+            "--cheat-matrix" => cheat = Some(args.parsed(&f)?),
+            other => return Err(format!("unknown flag for chat-serve: {other}")),
+        }
+    }
+    let delegation: Option<Box<dyn DelegationPolicy>> = match commitment {
+        Some(key_commitment) => Some(Box::new(PinnedPasskey::new(PasskeyPin {
+            key_commitment,
+            rp_id: need(rp_id, "--passkey-rp-id")?.into_bytes(),
+            origin: need(origin, "--passkey-origin")?,
+            require_uv,
+            min_epoch,
+        }))),
+        None => None,
+    };
+    let keypair = need(keypair, "--keypair")?;
+    let pubkey = keypair.pubkey();
+    let t = Instant::now();
+    let server = ChatWorkerServer::start(
+        &listen,
+        ChatWorkerConfig {
+            program_id,
+            model_dir: need(model, "--model-dir")?,
+            model_id,
+            worker_keypair: keypair,
+            security,
+            max_rows,
+            fee_per_projection: fee,
+            rpc_url: Some(rpc_url.to_string()),
+            cheat_matrix: cheat,
+            delegation,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    println!(
+        "chat worker serving | addr={} pid={} pubkey={pubkey} manifest_root={} setup_secs={:.1} cheat={cheat:?}",
+        server.local_addr(),
+        std::process::id(),
+        hex_encode(&server.manifest_root()),
+        t.elapsed().as_secs_f64()
+    );
+    park()
+}
+
+fn chat_query(mut args: Flags) -> Result<(), String> {
+    let mut q = QuorumFlags::default();
+    let (mut worker, mut dir, mut pin, mut channel, mut prompt) = (None, None, None, None, None);
+    let (mut keypair, mut keygate, mut voucher_out): (Option<String>, Option<PathBuf>, Option<PathBuf>) = (None, None, None);
+    let (mut max_new, mut cap, mut max_fee) = (16usize, 10_000_000u64, 100u64);
+    let (mut close_nonce, mut owner) = (None, None);
+    let mut delegation: Option<Vec<u8>> = None;
+    while let Some(f) = args.next() {
+        if q.take(&f, &mut args)? {
+            continue;
+        }
+        match f.as_str() {
+            "--worker" => worker = Some(args.value(&f)?),
+            "--client-dir" => dir = Some(PathBuf::from(args.value(&f)?)),
+            "--pin-signer" => pin = Some(address(&args.value(&f)?)?),
+            "--channel" => channel = Some(address(&args.value(&f)?)?),
+            "--prompt" => prompt = Some(args.value(&f)?),
+            "--keypair" => keypair = Some(args.value(&f)?),
+            "--keygate-sock" => keygate = Some(PathBuf::from(args.value(&f)?)),
+            "--max-new" => max_new = args.parsed(&f)?,
+            "--deposit-cap" => cap = args.parsed(&f)?,
+            "--max-fee" => max_fee = args.parsed(&f)?,
+            "--voucher-out" => voucher_out = Some(PathBuf::from(args.value(&f)?)),
+            "--close-nonce" => close_nonce = Some(args.value(&f)?),
+            "--owner" => owner = Some(address(&args.value(&f)?)?),
+            "--passkey-bundle" => delegation = Some(std::fs::read(args.value(&f)?).map_err(|e| e.to_string())?),
+            other => return Err(format!("unknown flag for chat-query: {other}")),
+        }
+    }
+    let channel = need(channel, "--channel")?.to_bytes();
+    let signer: Box<dyn StateSigner> = match (keygate, keypair) {
+        (Some(sock), None) => Box::new(KeygateSigner::connect(&sock, &channel)?),
+        (None, Some(kp)) => Box::new(LocalSigner(signing_key(&kp)?)),
+        _ => return Err("give exactly one of --keypair, --keygate-sock".into()),
+    };
+    let user = signer.public_key();
+    if let Some(raw) = &delegation {
+        let bundle = panzk_passkey::delegation::DelegationBundle::from_bytes(raw).map_err(|e| format!("DRGDEL01: {e:?}"))?;
+        if bundle.pk_chan != user {
+            return Err("the signer is not the channel key this passkey bundle delegates".into());
+        }
+    }
+    let mut quorum = q.connect()?;
+    let worker = need(worker, "--worker")?;
+    let prompt = need(prompt, "--prompt")?;
+    let t = Instant::now();
+    let (outcome, stats, last) = confidential_chat(
+        &worker,
+        &need(dir, "--client-dir")?,
+        &need(pin, "--pin-signer")?.to_bytes(),
+        ChatChannel { channel, deposit_cap: cap, max_fee, signer, delegation },
+        quorum.as_mut(),
+        &ChatRequest { prompt: &prompt, max_new },
+        |text| {
+            print!("{text}");
+            let _ = std::io::stdout().flush();
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    println!();
+    println!(
+        "chat-query OK | prompt_tokens={} new_tokens={} secs={:.1} projections={} sessions={} vouchers={} cum_fee={} decrypt={} local_sk_reads={} quorum_unmask_rounds={} worker_up={}B worker_down={}B",
+        outcome.prompt_tokens,
+        outcome.token_ids.len(),
+        t.elapsed().as_secs_f64(),
+        stats.projections,
+        stats.sessions,
+        stats.vouchers,
+        stats.cum_fee,
+        if quorum.is_some() { "quorum" } else { "local" },
+        stats.local_sk_reads,
+        stats.quorum_unmask_rounds,
+        stats.uplink_bytes,
+        stats.downlink_bytes
+    );
+    println!("token_ids={:?}", outcome.token_ids);
+    println!("text={:?}", outcome.text);
+    if let (Some(path), Some(cs)) = (voucher_out, last) {
+        std::fs::write(path, encode_cosigned_bin(&cs)).map_err(|e| e.to_string())?;
+    }
+    if let Some(nonce_hex) = close_nonce {
+        let owner = owner.map_or(user, |a| a.to_bytes());
+        let req = SettleChannelRequest {
+            channel_hex: hex_encode(&channel),
+            user_hex: hex_encode(&user),
+            owner_hex: hex_encode(&owner),
+            nonce_hex,
+            close: true,
+        };
+        let body = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
+        let rep = HttpWorkerClient::new(worker)
+            .call_bin(crate::binwire::OP_SETTLE, &body)
+            .map_err(|e| e.to_string())?;
+        println!("channel settled & closed | {}", String::from_utf8_lossy(&rep));
+    }
+    Ok(())
+}
+
+fn chat_reference(mut args: Flags) -> Result<(), String> {
+    let (mut model, mut prompt, mut max_new, mut max_rows) = (None, None, 16usize, 64usize);
+    while let Some(f) = args.next() {
+        match f.as_str() {
+            "--model-dir" => model = Some(PathBuf::from(args.value(&f)?)),
+            "--prompt" => prompt = Some(args.value(&f)?),
+            "--max-new" => max_new = args.parsed(&f)?,
+            "--max-rows" => max_rows = args.parsed(&f)?,
+            other => return Err(format!("unknown flag for chat-reference: {other}")),
+        }
+    }
+    let prompt = need(prompt, "--prompt")?;
+    let out = reference_chat(&need(model, "--model-dir")?, &ChatRequest { prompt: &prompt, max_new }, max_rows)
+        .map_err(|e| e.to_string())?;
+    println!("token_ids={:?}", out.token_ids);
+    println!("text={:?}", out.text);
+    Ok(())
+}

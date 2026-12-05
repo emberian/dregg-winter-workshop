@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/dreggference-wire",
+    "crates/dreggference-sdk",
+    "crates/dreggference-node",
+]
+# Standalone #![no_std] zero-allocator Pinocchio 0.12.0 SBF programs (kept out of
+# workspace feature unification so `dreggference-wire` builds with `default-features = false`
+# and both programs stay 0 B heap).
+exclude = [
+    "crates/dreggference-program",
+    "crates/dreggference-col-dispute",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/emberian/dreggference"
+
+[profile.release]
+overflow-checks = true
+lto = "fat"
+codegen-units = 1
+opt-level = 3
