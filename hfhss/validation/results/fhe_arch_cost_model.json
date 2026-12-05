@@ -1,0 +1,163 @@
+{
+ "prices": {
+  "instances": 2,
+  "r_key_switch_us": [
+   46.875,
+   77.08333333333333
+  ],
+  "ctpt_mac_per_s": 69587628865.97939,
+  "simd_slots_hypothetical": 9216,
+  "budget_bits": 40.995276590868585,
+  "act_bits": 8,
+  "w_bits": 8,
+  "refresh_bytes_per_element_per_instance": 40.5
+ },
+ "rows": [
+  {
+   "name": "KBN as proposed (d 4608, 24L, gate/2L)",
+   "macs_per_token": 6681526272.0,
+   "slot_products_per_token": 221184.0,
+   "product_depth": 12,
+   "refreshes_per_token": 71,
+   "refresh_bytes_per_token": 80745984.0,
+   "device_s_per_token": 0.19428201433599998,
+   "device_s_per_token_ks_hi": 0.195732014336,
+   "ctpt_s": 0.19203201433599998,
+   "prod_s_hypothetical_simd": 0.0022500000000000003,
+   "refresh_wire_s_per_token_100mbps_50ms": 10.00967872,
+   "ckks_levels_fixed_point_weights": 108,
+   "ckks_levels_integer_weights": 12,
+   "first_refreshes": [
+    "refresh (client-side LTI filter [0])",
+    "refresh (before W_lift[1])",
+    "refresh (client-side LTI filter [1])",
+    "refresh (before W1,W2[1])"
+   ]
+  },
+  {
+   "name": "KBN gated every layer (d 4608, 24L)",
+   "macs_per_token": 11551113216.0,
+   "slot_products_per_token": 835584.0,
+   "product_depth": 48,
+   "refreshes_per_token": 119,
+   "refresh_bytes_per_token": 152907264.0,
+   "device_s_per_token": 0.340487550208,
+   "device_s_per_token_ks_hi": 0.3459653279857777,
+   "ctpt_s": 0.33198755020799997,
+   "prod_s_hypothetical_simd": 0.0085,
+   "refresh_wire_s_per_token_100mbps_50ms": 18.182581120000002,
+   "ckks_levels_fixed_point_weights": 192,
+   "ckks_levels_integer_weights": 48,
+   "first_refreshes": [
+    "refresh (client-side LTI filter [0])",
+    "refresh (before W_proj[0])",
+    "refresh (before W1,W2[0])",
+    "refresh (before bilinear[0])"
+   ]
+  },
+  {
+   "name": "Koopman-H3 (d 2048, 24L)",
+   "macs_per_token": 1132462080.0,
+   "slot_products_per_token": 184320.0,
+   "product_depth": 48,
+   "refreshes_per_token": 119,
+   "refresh_bytes_per_token": 37656576.0,
+   "device_s_per_token": 0.03442279904,
+   "device_s_per_token_ks_hi": 0.03563113237333333,
+   "ctpt_s": 0.03254779904,
+   "prod_s_hypothetical_simd": 0.0018749999999999997,
+   "refresh_wire_s_per_token_100mbps_50ms": 8.96252608,
+   "ckks_levels_fixed_point_weights": 192,
+   "ckks_levels_integer_weights": 48,
+   "first_refreshes": [
+    "refresh (client-side LTI filter [0])",
+    "refresh (before W_proj[0])",
+    "refresh (before W1,W2[0])",
+    "refresh (before bilinear[0])"
+   ]
+  },
+  {
+   "name": "tree, 6 levels, rank 4096 (d 2048)",
+   "macs_per_token": 185597952.0,
+   "slot_products_per_token": 30208.0,
+   "product_depth": 7,
+   "refreshes_per_token": 13,
+   "refresh_bytes_per_token": 5889024.0,
+   "device_s_per_token": 0.005641514287111111,
+   "device_s_per_token_ks_hi": 0.005839546694518518,
+   "ctpt_s": 0.0053342226204444445,
+   "prod_s_hypothetical_simd": 0.00030729166666666665,
+   "refresh_wire_s_per_token_100mbps_50ms": 1.12112192,
+   "ckks_levels_fixed_point_weights": 21,
+   "ckks_levels_integer_weights": 7,
+   "first_refreshes": [
+    "refresh (before tree[0])",
+    "refresh (before W_a,W_b[1])",
+    "refresh (before tree[1])",
+    "refresh (before W_a,W_b[2])"
+   ]
+  },
+  {
+   "name": "PKM soft read P=2, 2^20 slots x 2048",
+   "macs_per_token": 2149580800.0,
+   "slot_products_per_token": 2099200.0,
+   "product_depth": 2,
+   "refreshes_per_token": 3,
+   "refresh_bytes_per_token": 170076672.0,
+   "device_s_per_token": 0.08313471114074074,
+   "device_s_per_token_ks_hi": 0.0968962852148148,
+   "ctpt_s": 0.06178054447407407,
+   "prod_s_hypothetical_simd": 0.021354166666666664,
+   "refresh_wire_s_per_token_100mbps_50ms": 13.75613376,
+   "ckks_levels_fixed_point_weights": 5,
+   "ckks_levels_integer_weights": 2,
+   "first_refreshes": [
+    "refresh (before subkeys)",
+    "refresh (before square)",
+    "refresh (before a . T)"
+   ],
+   "memory_params": 2147483648
+  },
+  {
+   "name": "dense bilinear, same params (2.1e9)",
+   "macs_per_token": 2147481600.0,
+   "slot_products_per_token": 349525.0,
+   "product_depth": 1,
+   "refreshes_per_token": 2,
+   "refresh_bytes_per_token": 84934575.0,
+   "device_s_per_token": 0.06527576407582465,
+   "device_s_per_token_ks_hi": 0.06756711991530671,
+   "ctpt_s": 0.06172021191111111,
+   "prod_s_hypothetical_simd": 0.003555552164713542,
+   "refresh_wire_s_per_token_100mbps_50ms": 6.894766,
+   "ckks_levels_fixed_point_weights": 3,
+   "ckks_levels_integer_weights": 1,
+   "first_refreshes": [
+    "refresh (before bilinear)",
+    "refresh (before W3)"
+   ],
+   "F": 349525
+  },
+  {
+   "name": "PKM soft read P=2, 2^20 x 4608 (source)",
+   "macs_per_token": 4835246080.0,
+   "slot_products_per_token": 4720640.0,
+   "product_depth": 2,
+   "refreshes_per_token": 3,
+   "refresh_bytes_per_token": 382413312.0,
+   "device_s_per_token": 0.18698938733629628,
+   "device_s_per_token_ks_hi": 0.21793614659555555,
+   "ctpt_s": 0.13896855400296296,
+   "prod_s_hypothetical_simd": 0.04802083333333333,
+   "refresh_wire_s_per_token_100mbps_50ms": 30.743064959999998,
+   "ckks_levels_fixed_point_weights": 5,
+   "ckks_levels_integer_weights": 2,
+   "first_refreshes": [
+    "refresh (before subkeys)",
+    "refresh (before square)",
+    "refresh (before a . T)"
+   ],
+   "memory_params": 4831838208
+  }
+ ]
+}

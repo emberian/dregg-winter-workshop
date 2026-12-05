@@ -1,0 +1,76 @@
+# Net-bit fanout of the un-flattened p61_systolic_tile_4x4 module
+# source: rtl/ at commit 72bde0f (unmodified copy); tool: Yosys 0.70+post (git sha1 0c11ea098be065e585a90a06e7b7da49936cf231, Release); host: Apple M2 Max, macOS
+# fanout = number of sink pins (PE-instance input ports + tile output ports) per net bit of the tile module
+#
+# ---- yosys script (yosys -q -s fanout.ys, run from the repository root) ----
+#   read_verilog rtl/p61_wire_reducer.v rtl/p61_systolic_pe.v rtl/p61_systolic_tile_4x4.v
+#   hierarchy -check -top p61_systolic_tile_4x4
+#   proc; opt
+#   write_json tile.json
+# ---- analysis (python3 -I fanout.py tile.json) ----
+#   import json, sys, collections
+#   d = json.load(open(sys.argv[1]))
+#   m = d["modules"]["p61_systolic_tile_4x4"]
+#   pe = d["modules"]["p61_systolic_pe"]
+#   pe_dir = {n: p["direction"] for n, p in pe["ports"].items()}
+#   sinks = collections.Counter(); drivers = collections.Counter()
+#   for pn, p in m["ports"].items():
+#       for b in p["bits"]:
+#           if isinstance(b, int):
+#               (drivers if p["direction"] == "input" else sinks)[b] += 1
+#   other = collections.Counter()
+#   for cn, c in m["cells"].items():
+#       for port, bits in c["connections"].items():
+#           if c["type"] == "p61_systolic_pe":
+#               dirn = pe_dir[port]
+#           else:
+#               dirn = c.get("port_directions", {}).get(port, "?")
+#               other[c["type"]] += 1
+#           for b in bits:
+#               if isinstance(b, int):
+#                   (sinks if dirn == "input" else drivers)[b] += 1
+#   allbits = set(sinks) | set(drivers)
+#   fan = collections.Counter(sinks[b] for b in allbits if drivers[b] or True)
+#   print("PE instances:", sum(1 for c in m["cells"].values() if c["type"] == "p61_systolic_pe"))
+#   print("non-PE cells in tile module:", dict(other))
+#   print("distinct net bits in tile module:", len(allbits))
+#   print("histogram fanout(sinks per bit) -> count:", dict(sorted(fan.items())))
+#   print("bits with >1 driver:", sum(1 for b in allbits if drivers[b] > 1))
+#   nets = {n: v for n, v in m["netnames"].items() if not v.get("hide_name", 0)}
+#   print("public netname bits:", sum(len(v["bits"]) for v in nets.values()))
+#   print("max_fanout:", max(sinks[b] for b in allbits))
+#   name_of = {}
+#   for n, v in m["netnames"].items():
+#       for b in v["bits"]:
+#           if isinstance(b, int):
+#               name_of.setdefault(b, n)
+#   print("fanout-16 bits:", sorted({name_of.get(b) for b in allbits if sinks[b] == 16}))
+#   inter = 0
+#   for b in allbits:
+#       if sinks[b] == 1 and drivers[b] == 1:
+#           pass
+#   # classify: bit driven by a PE output and sunk by a PE input = inter-PE mesh bit
+#   pe_out = collections.Counter(); pe_in = collections.Counter()
+#   for c in m["cells"].values():
+#       for port, bits in c["connections"].items():
+#           for b in bits:
+#               if isinstance(b, int):
+#                   (pe_in if pe_dir[port] == "input" else pe_out)[b] += 1
+#   mesh = [b for b in allbits if pe_out[b] and pe_in[b]]
+#   print("inter-PE mesh bits (PE out -> PE in):", len(mesh), "max fanout among them:", max(sinks[b] for b in mesh))
+#   data = [b for b in allbits if sinks[b] != 16]
+#   print("max fanout excluding the two global bits:", max(sinks[b] for b in data))
+#   print("unsunk bits by net:", collections.Counter(name_of.get(b,'?').split('[')[0] for b in allbits if sinks[b]==0).most_common(8))
+#
+# ---- output ----
+PE instances: 16
+non-PE cells in tile module: {}
+distinct net bits in tile module: 4858
+histogram fanout(sinks per bit) -> count: {0: 732, 1: 4124, 16: 2}
+bits with >1 driver: 0
+public netname bits: 6658
+max_fanout: 16
+fanout-16 bits: ['clk', 'rst_n']
+inter-PE mesh bits (PE out -> PE in): 2328 max fanout among them: 1
+max fanout excluding the two global bits: 1
+unsunk bits by net: [('canon_pe', 732)]

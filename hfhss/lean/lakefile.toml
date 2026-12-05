@@ -1,0 +1,6 @@
+name = "hfhss"
+version = "0.1.0"
+defaultTargets = ["Hfhss"]
+
+[[lean_lib]]
+name = "Hfhss"
