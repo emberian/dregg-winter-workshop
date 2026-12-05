@@ -1,0 +1,34 @@
+[workspace]
+resolver = "2"
+exclude = ["aeneas/qsag-verified", "aeneas/qsag-whir-verified", "crates/qsag-solana-sbf"]
+members = [
+    "crates/qsag-core",
+    "crates/qsag-asm",
+    "crates/qsag-agg",
+    "crates/qsag-cli",
+    "crates/qsag-accel",
+    "crates/qsag-fts",
+    "crates/qsag-hd",
+    "crates/qsag-addr",
+    "crates/qsag-migrate",
+    "crates/qsag-cred",
+    "crates/qsag-policy",
+    "crates/qsag-quorum",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+authors = ["ember arlynx <ember@lunar.town>"]
+repository = "https://github.com/emberian/qsag"
+# Verified compiler baseline; rust-toolchain.toml pins the same release.
+rust-version = "1.99.1"
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

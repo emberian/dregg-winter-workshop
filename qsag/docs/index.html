@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>qsag — Post-Quantum Threshold Custody, &lt; 4.1 ms Beam Aggregation &amp; Solana PQ Migration</title>
+<meta name="description" content="Post-quantum Cut-the-Hash threshold signing (0.87 ms 3-of-4 Jorts), HemQuintic128 / QSAGIVC2 aggregation (4.02 ms Ethereum Beam verify), 19-chain PQ migration, reusable Solana SBF treasury custody, MoltenVK & RADV Vulkan provers, and 6/6 paranoid Lean kernel checks.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="#">q<span>sag</span></a>
+  <nav class="nav" aria-label="Primary navigation">
+    <a href="#solana">Live Devnet 1-TX PQ</a>
+    <a href="#benchmarks">Benchmarks</a>
+    <a href="#assurance">6/6 Lean Kernels</a>
+    <a href="#quickstart">Quickstart</a>
+    <a href="#boundaries">Limits</a>
+    <a href="#constellation">Stack</a>
+  </nav>
+</header>
+
+<main class="wrap">
+  <section class="hero">
+    <p class="kicker">Cut-the-Hash MPC · Pure-Quintic Hem / QSAGIVC2 · 19-Chain PQ Migration</p>
+    <h1>Post-quantum threshold custody.<br><em>4.02 ms committee verification.</em></h1>
+    <p class="lede">
+      <code>qsag</code> lets validator and treasury custodians share post-quantum signing keys, rotate quorums without leaf reuse, migrate legacy Bitcoin/Ethereum/Solana/Zcash wallets into PQ custody, and compress thousands of signatures into one Johnson-radius WHIR proof—backed by <strong>18,187 protocol theorems</strong> replayed across <strong>6/6 paranoid Lean kernels</strong> and bit-exact MoltenVK / RADV Vulkan provers.
+    </p>
+
+    <div class="stat-grid">
+      <div class="stat">
+        <div class="stat-val">4.02 ms</div>
+        <div class="stat-lbl">Ethereum Beam verify (128 signers)</div>
+        <div class="stat-sub">4×32 Jorts · 3.57 ms (16 Jorts + 2 Corduroy)</div>
+      </div>
+      <div class="stat">
+        <div class="stat-val">0.87 ms</div>
+        <div class="stat-lbl">3-of-4 BFT Shamir Jorts sign</div>
+        <div class="stat-sub">4,172 B sig · 31 µs OtMesh Beaver MAC check</div>
+      </div>
+      <div class="stat">
+        <div class="stat-val">131,072</div>
+        <div class="stat-lbl">QSAGIVC2 max (shard, signer) leaves</div>
+        <div class="stat-sub">350–762 KB across 2–256 shards · 1 WHIR open</div>
+      </div>
+      <div class="stat">
+        <div class="stat-val">6 / 6</div>
+        <div class="stat-lbl">Paranoid Lean kernels accepting</div>
+        <div class="stat-sub">18,187 protocol + 1,487 MIR thms · 0 CT errors</div>
+      </div>
+    </div>
+
+    <div class="cta-row">
+      <a class="btn primary" href="#solana">Explore Solana treasury payments</a>
+      <a class="btn" href="https://github.com/emberian/qsag">GitHub Repository</a>
+      <a class="btn" href="https://github.com/emberian/qsag/blob/main/ASSURANCE.md">Assurance Matrix</a>
+    </div>
+  </section>
+
+  <section class="panel-grid three-col">
+    <article class="card">
+      <div class="eyebrow">01 · Cut-the-Hash MPC</div>
+      <h3>Secret hashes in MPC, Merkle trees in the clear.</h3>
+      <p>
+        Evaluates only the four secret hash-oracle families under honest-majority CNF or SPDZ MPC (sequential depth 4 hashes for Jorts/Baggy/Corduroy, 16 for FIPS 205 SLH-DSA), opens boundary digests, and computes public trees natively—cutting threshold latency below 1 ms.
+      </p>
+    </article>
+    <article class="card">
+      <div class="eyebrow">02 · Pure-Quintic Hem &amp; Vulkan</div>
+      <h3>128-bit QROM over F<sub>p<sup>5</sup></sub> with VRAM fusion.</h3>
+      <p>
+        Proves public (<code>QSAGHQM2</code>), private (<code>QSAGZKH2</code>/<code>QSAGZKS2</code>), and high-arity (<code>QSAGIVC2</code>) committees over Goldilocks quintic extensions. Fused Vulkan <code>coset_lde -&gt; canopy</code> eliminates PCIe round-trips on RADV (<code>74.8×</code> Merkle) and matches CPU bit-for-bit on Apple M2 Max MoltenVK.
+      </p>
+    </article>
+    <article class="card">
+      <div class="eyebrow">03 · 19-Chain PQ Migration</div>
+      <h3>Zero-knowledge ownership bridge.</h3>
+      <p>
+        Proves classical key ownership across Bitcoin/Taproot/Ethereum <code>secp256k1</code>, Solana <code>Ed25519</code>, <code>BLS12-381</code>, and Zcash NU7 (Sapling, Orchard, Ironwood, Transparent) into hardware-anchored <code>BeltLatch</code> + <code>HemDynamicShamirQuorum</code> PQ vaults.
+      </p>
+    </article>
+  </section>
+
+  <section id="solana" class="section">
+    <div class="section-head">
+      <div>
+        <div class="eyebrow">Live Solana Devnet · Native sol_keccak256</div>
+        <h2>1 atomic transaction settles post-quantum custody</h2>
+      </div>
+      <p class="section-note">
+        The <code>51,944 B</code> SBPFv3 zero-heap program (<a href="https://explorer.solana.com/address/9heTwnYuQgmCTGm8oaEavYUBZRMtVqRvYPefrerJkThn?cluster=devnet"><code>9heTwnYuQgmCTGm8oaEavYUBZRMtVqRvYPefrerJkThn</code></a>) verifies <code>Everyday80-1TX</code> in <strong>1 single transaction (<code>84,957 CU</code>)</strong> inside Solana's default 200k CU limit, and <code>Standard128</code> Cat-5 dual-auth in 7 transactions.
+      </p>
+    </div>
+
+    <div class="stager-shell">
+      <div class="stager-compare">
+        <div class="compare-card ok">
+          <div class="c-head"><span>Default Everyday80-1TX (868 B JortsKeccak256 · 2-of-3 RSS / 3-of-4)</span><strong>1 ATOMIC TX · 1,081–1,113 B &le; 1,232 B MTU · 84,957 CU</strong></div>
+          <div class="cap-bar" style="background:rgba(52,211,153,0.14);border-color:rgba(52,211,153,0.4);color:#bbf7d0;">
+            1,081 B live Devnet tx (65 B sig + 137 B hdr/keys + 11 B ix hdr + 868 B JortsKeccak256 sig) — 0 staging PDAs · 0 staging rent · 5,000 lamports fee
+          </div>
+        </div>
+        <div class="compare-card ok">
+          <div class="c-head"><span>High-Security Standard128 Dual-Auth Cat-5 (4,564 B Jorts + WOTS+C-Guard)</span><strong>5 Chunks (4×1,167 B + 931 B) + 1 Atomic Settle (164k CU)</strong></div>
+          <div class="tx-grid" id="tx-grid" role="group" aria-label="Solana PQ custody transactions"></div>
+        </div>
+      </div>
+
+      <div class="tx-detail" id="tx-detail"></div>
+
+      <div class="callout" style="background:rgba(96,165,250,0.08);border:1px solid rgba(96,165,250,0.35);margin-bottom:0.85rem;">
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.6rem;margin-bottom:0.5rem;">
+          <strong>Live Solana Devnet Deployment (Finalized &middot; BPFLoaderUpgradeab1e)</strong>
+          <button class="chip" id="btn-qsag-devnet-fetch" type="button">Fetch Live Devnet Vault (api.devnet.solana.com)</button>
+        </div>
+        <div style="font-family:var(--mono);font-size:0.8rem;line-height:1.7;word-break:break-all;">
+          Program: <a href="https://explorer.solana.com/address/9heTwnYuQgmCTGm8oaEavYUBZRMtVqRvYPefrerJkThn?cluster=devnet"><code>9heTwnYuQgmCTGm8oaEavYUBZRMtVqRvYPefrerJkThn</code></a> (<code>51,944 B</code> SBPFv3 &middot; <code>0 B</code> heap &middot; <code>2,624 B</code> max stack)<br>
+          Vault PDA: <a href="https://explorer.solana.com/address/Aedd8NTk19mZTtcdC1rH558fa8ym5h9VoP72rgi8MYj7?cluster=devnet"><code>Aedd8NTk19mZTtcdC1rH558fa8ym5h9VoP72rgi8MYj7</code></a> (<code>360 B</code> <code>PQVAULT2</code> &middot; <code>1,024</code> <code>h=10</code> leaves)<br>
+          1-TX Spend: <a href="https://explorer.solana.com/tx/4FcmaTZqRKBZEYTKV5msBrb4xXZWLTPUTMCdjZmyxrhq1uVz6RM6Pjw2ccjWd8mVU7iy6sePGAewsnvxQyk5EcLj?cluster=devnet"><code>4FcmaTZqRKBZEYTKV5msBrb4xXZWLTPUTMCdjZmyxrhq1uVz6RM6Pjw2ccjWd8mVU7iy6sePGAewsnvxQyk5EcLj</code></a> (<strong><code>84,957 CU</code></strong> &middot; <code>1,081 B</code> tx &middot; <code>5,000</code> lamports &middot; slot <code>528954372</code>)
+        </div>
+        <div id="qsag-devnet-status" style="margin-top:0.5rem;font-family:var(--mono);font-size:0.78rem;color:var(--muted);">
+          Click &ldquo;Fetch Live Devnet Vault&rdquo; to read live <code>PQVAULT2</code> account bytes directly from Solana Devnet JSON-RPC (read-only; Mainnet-Beta hard-blocked).
+        </div>
+      </div>
+
+      <div class="callout">
+        <strong>1,509&times; fewer CUs and 198&times; fewer transactions than the prior Poseidon2 baseline.</strong>
+        <code>Everyday80-1TX</code> runs live on Devnet at <strong>84,957 CU</strong> in <strong>1 atomic transaction</strong> (5,000 lamports fee, 0 staging rent), while <code>Standard128</code> Cat-5 dual-auth settles in 7 transactions (163,992–164,158 CU settle, 35,000 lamports total, full staging rent refunded) across <code>1,024</code> reusable leaves.
+        <a href="https://github.com/emberian/qsag/blob/main/docs/SOLANA_PQ_CUSTODY.md">Live Devnet transcript, CU tables &amp; build instructions</a>
+      </div>
+    </div>
+  </section>
+
+  <section id="benchmarks" class="section">
+    <div class="section-head">
+      <div>
+        <div class="eyebrow">Measured Release Performance</div>
+        <h2>Beam Chain, QSAGIVC2 &amp; Vulkan GPU Explorer</h2>
+      </div>
+      <div class="tab-bar" role="tablist" aria-label="Benchmark category">
+        <button class="chip active" data-bench="beam" role="tab" aria-selected="true" type="button">Beam &amp; Threshold</button>
+        <button class="chip" data-bench="ivc" role="tab" aria-selected="false" type="button">QSAGIVC2 Scaling</button>
+        <button class="chip" data-bench="vulkan" role="tab" aria-selected="false" type="button">Vulkan GPU (RADV &amp; MoltenVK)</button>
+      </div>
+    </div>
+
+    <div class="table-wrap" id="bench-table-wrap"></div>
+  </section>
+
+  <section id="assurance" class="section">
+    <div class="section-head">
+      <div>
+        <div class="eyebrow">Multi-Kernel Formal Verification</div>
+        <h2>Protocol Proofs, Aeneas MIR &amp; Machine-Code Constant-Time</h2>
+      </div>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Assurance Layer</th>
+            <th>Scope</th>
+            <th>Measured / Checked Artifact</th>
+            <th>Explicit Boundary</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Protocol Lean Library</strong></td>
+            <td><code>367</code> modules · <code>18,187</code> theorems</td>
+            <td><code>6/6</code> paranoid kernels · <code>0 sorry</code> · all 13 <code>zk-Hem v2</code> WHIR certs discharged (<code>0 Classical.choice</code>)</td>
+            <td>QROM reductions assume Merkle root consistency, collision bound &amp; ideal hashes</td>
+          </tr>
+          <tr>
+            <td><strong>Custody &amp; WHIR MIR (Aeneas)</strong></td>
+            <td><code>60</code> modules · <code>1,487</code> theorems</td>
+            <td><code>174/197</code> (<code>88.3%</code>) custody fns + <code>86</code> WHIR fns extracted · <code>6/6</code> kernels</td>
+            <td>Outer Rust parsers &amp; caller control flow remain outside MIR equivalences</td>
+          </tr>
+          <tr>
+            <td><strong>Machine Code &amp; SPIR-V</strong></td>
+            <td><code>28</code> <code>.rlib</code> symbols (<code>3,355</code> insns)</td>
+            <td>DOIT/DIT secret-independent · <code>26/28</code> functional equiv · <code>7</code> <code>ELF ≃ Math ≃ MIR</code> triangles · universal <code>poseidon2_perm12.spv</code></td>
+            <td>AVX2/NEON transpose functional proofs open; <code>audit_elf_ct.py</code> certifies <code>codegen-units=1</code></td>
+          </tr>
+          <tr>
+            <td><strong>Planted-Fault GPU &amp; CT Audit</strong></td>
+            <td><code>10</code> SPIR-V shaders · <code>qsag</code> ELF</td>
+            <td><code>10/10</code> planted faults caught on RX 6750 XT · <code>0</code> CT errors · <code>2/2</code> <code>dudect</code> · <code>5</code> fuzzers (<code>0</code> crashes)</td>
+            <td>Module identity &amp; sampled faults on tested RADV driver; Wave64/NVIDIA/Intel open</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="quickstart" class="section">
+    <div class="section-head">
+      <div>
+        <div class="eyebrow">Zero Runtime Dependencies · Rust 1.99.1</div>
+        <h2>Run in 3 Commands</h2>
+      </div>
+    </div>
+
+    <div class="code-stack">
+      <div class="code-card">
+        <div class="code-head">
+          <span>1. Run Solana Ed25519 → 2-of-3 / 3-of-4 Everyday80-1TX &amp; Standard128 PQ custody demo (requires OpenSSL 3+)</span>
+          <button class="copy-btn" data-copy="cargo run --release -p qsag-cli --no-default-features --example solana_pq_treasury" type="button">Copy</button>
+        </div>
+        <pre><code>cargo run --release -p qsag-cli --no-default-features --example solana_pq_treasury</code></pre>
+      </div>
+      <div class="code-card">
+        <div class="code-head">
+          <span>2. Benchmark Ethereum Beam Chain regional verification (4.02 ms / 3.57 ms on i9-12900)</span>
+          <button class="copy-btn" data-copy="cargo run --locked --release -p qsag-agg --example mock_ethereum_beam" type="button">Copy</button>
+        </div>
+        <pre><code>cargo run --locked --release -p qsag-agg --example mock_ethereum_beam</code></pre>
+      </div>
+      <div class="code-card">
+        <div class="code-head">
+          <span>3. Verify bit-exact portable Vulkan GPU == CPU HemQuintic128 proofs (set QSAG_ALLOW_USER_VULKAN_LOADER=1 on macOS)</span>
+          <button class="copy-btn" data-copy="QSAG_VK_DEVICE=0 cargo test -p qsag-agg --features vulkan --lib vulkan_wire_parity_hqm2 -- --ignored --nocapture" type="button">Copy</button>
+        </div>
+        <pre><code>QSAG_VK_DEVICE=0 cargo test -p qsag-agg --features vulkan --lib vulkan_wire_parity_hqm2 -- --ignored --nocapture</code></pre>
+      </div>
+    </div>
+  </section>
+
+  <section id="boundaries" class="section">
+    <div class="section-head">
+      <div>
+        <div class="eyebrow">Honest Scope · Research Prototype</div>
+        <h2>Threat Model &amp; Open Engineering Work</h2>
+      </div>
+    </div>
+
+    <div class="panel-grid two-col">
+      <article class="card">
+        <h3>Key Guarantees</h3>
+        <ul class="plain-list">
+          <li><strong>No leaf reuse across quorum switches:</strong> <code>BeltLatch</code> + TPM 2.0 NV / disjoint-mount / VMGenID anti-rollback anchors burn leaves before share release.</li>
+          <li><strong>Active dishonest-majority checks:</strong> <code>OtMesh</code> active Beaver sacrifice achieves <code>&lt; 2^-255</code> per staged blinding triple and poisons pools on mismatch.</li>
+          <li><strong>Audit-enforced private GPU path:</strong> <code>try_new_audited()</code> rejects Wave64/spilling drivers, scrubs VRAM in command buffer, and issues keyed execution receipts.</li>
+        </ul>
+      </article>
+      <article class="card">
+        <h3>Explicit Gaps &amp; Limits</h3>
+        <ul class="plain-list">
+          <li><strong>No external audit yet:</strong> Applications supply their own on-chain settlement and consensus rules.</li>
+          <li><strong>Rust-authored AIRs:</strong> <code>hem_quintic/rows.rs</code> and <code>recursive_ivc/leaf.rs</code> are written in Rust and modeled in Lean (not yet emitted from Lean descriptors); <code>QSAGIVC2</code> has QROM error checks without a Lean extractor.</li>
+          <li><strong>Solana treasury capacity.</strong> Each fixed quorum root supports up to <code>1,024</code> one-time leaves (<code>h = 10</code>). Each settled leaf permanently advances the <code>BeltLatch</code> replay cursor.</li>
+          <li><strong>Portable Vulkan scope:</strong> <code>try_new_portability()</code> is for public aggregation only; physical NVIDIA/Intel/Wave64 runs remain open.</li>
+        </ul>
+      </article>
+    </div>
+  </section>
+
+  <section id="constellation" class="section">
+    <div class="section-head">
+      <div>
+        <div class="eyebrow">Full Stack</div>
+        <h2>The 7-Repo Constellation</h2>
+      </div>
+    </div>
+    <div class="constellation-grid">
+      <a class="c-card" href="https://emberian.github.io/dreggference/">
+        <strong>dreggference</strong>
+        <span>Solana SBF dark inference marketplace, FBA1 &amp; PTJ1 fraud court</span>
+      </a>
+      <a class="c-card" href="https://emberian.github.io/hfhss/">
+        <strong>hfhss</strong>
+        <span>Dark-PoUW blind encrypted inference, Ext2 3PC &amp; 1,072 B ErasureReceipts</span>
+      </a>
+      <a class="c-card" href="https://github.com/emberian/llama-dark-pouw/tree/dark-pouw">
+        <strong>llama-dark-pouw</strong>
+        <span>Metal &amp; Vulkan GPU miner/runtime for 27B PTQ1_0 &amp; LPN-PoUW</span>
+      </a>
+      <a class="c-card" href="https://emberian.github.io/dsig-v2/">
+        <strong>dsig-v2</strong>
+        <span>Law #1 Lean ZK coprocessors, shared bit table &amp; Ext5 Dark FBA</span>
+      </a>
+      <a class="c-card" href="https://emberian.github.io/panzk/">
+        <strong>panzk</strong>
+        <span>Pancake semantic zkVM &amp; ZK WebAuthn passkey verifier</span>
+      </a>
+      <a class="c-card current" href="#">
+        <strong>qsag</strong>
+        <span>PQ threshold signing, &lt; 4.1 ms Beam aggregation &amp; 19-chain migration</span>
+      </a>
+      <a class="c-card" href="https://github.com/emberian/keygate">
+        <strong>keygate</strong>
+        <span>Isolated credential &amp; Solana signing broker + &lt; 30 ms PQ guardrails</span>
+      </a>
+    </div>
+  </section>
+</main>
+
+<footer class="footer">
+  <span><code>qsag</code> · Dual-licensed MIT OR Apache-2.0 · Zero external CDN dependencies</span>
+  <span><a href="https://github.com/emberian/qsag">Source</a> · <a href="https://github.com/emberian/qsag/blob/main/ASSURANCE.md">ASSURANCE.md</a> · <a href="https://github.com/emberian/qsag/blob/main/docs/SOLANA_PQ_CUSTODY.md">SOLANA_PQ_CUSTODY.md</a> · <a href="https://github.com/emberian/qsag-chip">qsag-chip</a></span>
+</footer>
+
+<script src="app.js"></script>
+</body>
+</html>

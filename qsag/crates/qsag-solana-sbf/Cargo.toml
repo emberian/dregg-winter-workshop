@@ -1,0 +1,37 @@
+[package]
+name = "qsag-solana-sbf"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+description = "Reusable Solana PQ treasury on native sol_keccak256 (Everyday80 1-TX atomic & Standard128 dual-auth)"
+
+[workspace]
+resolver = "2"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+pinocchio = { version = "0.12", default-features = false }
+pinocchio-system = { version = "0.7.1", default-features = false }
+qsag-core = { path = "../qsag-core", default-features = false }
+
+[dev-dependencies]
+litesvm = "0.18.3"
+qsag-core = { path = "../qsag-core", features = ["std", "testing-ephemeral"] }
+solana-address = { version = "=2.8.0", features = ["curve25519"] }
+solana-compute-budget-interface = "3.1"
+solana-instruction = "~3.5.0"
+solana-instruction-error = "~2.5.0"
+solana-keypair = "3.1.2"
+solana-signer = "3.0.1"
+solana-transaction = { version = "4.3", features = ["wincode"] }
+solana-transaction-error = "~3.4.0"
+wincode = "0.6.3"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

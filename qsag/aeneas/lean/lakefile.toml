@@ -1,0 +1,45 @@
+name = "qsag_aeneas"
+version = "0.1.0"
+defaultTargets = ["Aeneas", "QsagVerified", "QsagMirProofs", "QsagSpecWeld", "AuditMirAxioms", "QsagCustodyWeld", "audit-mir-axioms"]
+
+[leanOptions]
+autoImplicit = false
+
+[[lean_lib]]
+name = "Aeneas"
+
+[[lean_lib]]
+name = "QsagVerified"
+
+[[lean_lib]]
+name = "QsagMirProofs"
+
+[[lean_lib]]
+name = "QsagVerifiedChallengeDefs1"
+
+[[lean_lib]]
+name = "QsagVerifiedChallengeDefs2"
+
+[[lean_lib]]
+name = "QsagVerifiedChallenge"
+
+[[lean_lib]]
+name = "AuditMirAxioms"
+
+# Cross-package welds and their axiom census are mandatory default targets. `QsagSpecWeld`
+# imports only primitive `Qsag` specifications; `QsagCustodyWeld` imports protocol-level ones.
+[[lean_lib]]
+name = "QsagSpecWeld"
+
+[[lean_lib]]
+name = "QsagCustodyWeld"
+
+[[require]]
+name = "qsag"
+path = "../../lean"
+
+[[lean_exe]]
+name = "audit-mir-axioms"
+root = "AuditMirAxiomsMain"
+# The runtime loads this module dynamically; keep its compiled audit fresh.
+needs = ["AuditMirAxioms"]
