@@ -1,0 +1,23 @@
+[package]
+name = "dark-pcg-custody"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0 OR MIT"
+description = "TurboSHAKE256 stream expansion / GGM 3-custodian PCG and revocable secret-shared template custody"
+
+[dependencies]
+hfhss-wire = { path = "../hfhss-wire" }
+zeroize = "1"
+ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
+# Real Bonsai tokenizer / safetensors reader for the plastic-memory demo only.
+hfhss-benches = { path = "../../benches", optional = true }
+
+[features]
+unsigned-diagnostics = []
+bonsai = ["dep:hfhss-benches"]
+
+[[bin]]
+name = "sovereign_plastic_agent_demo"
+path = "src/bin/sovereign_plastic_agent_demo.rs"
+required-features = ["bonsai"]

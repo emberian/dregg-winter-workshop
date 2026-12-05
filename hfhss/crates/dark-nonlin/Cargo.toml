@@ -1,0 +1,25 @@
+[package]
+name = "dark-nonlin"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency TurboSHAKE128 BGI16 DPF/DCF, 3-custodian verifiable Taylor splines, and exact pro-rata fills"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+hfhss-wire = { path = "../hfhss-wire" }
+
+[[bin]]
+name = "bench_dark_nonlin"
+path = "src/bin/bench_dark_nonlin.rs"
+
+[[bin]]
+name = "bench_vec_spline"
+path = "src/bin/bench_vec_spline.rs"
+
+[[bin]]
+name = "bench_dpf_dkg3"
+path = "src/bin/bench_dpf_dkg3.rs"
+
+[[bin]]
+name = "bench_matpcg"
+path = "src/bin/bench_matpcg.rs"

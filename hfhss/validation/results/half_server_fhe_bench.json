@@ -1,0 +1,132 @@
+{
+  "kv_prefix_vault": {
+    "kv_dim": 1024,
+    "kv_layers": 24,
+    "open_ms": 112.481125,
+    "prefix_tokens": 4096,
+    "record_bytes": 76678512,
+    "roundtrip_byte_exact": true,
+    "seal_ms": 140.54366900000002,
+    "tamper_rejected": true,
+    "two_segment_softmax_max_abs_error_f64": 2.886579864025407e-15,
+    "wrong_prefix_rejected": true
+  },
+  "lookups": [
+    {
+      "answer_bytes": 27648,
+      "attacks": {
+        "constant_999_answers": {
+          "detected_and_retired": true
+        },
+        "helper_u_histogram_chi2_63dof": 68.97260273972606,
+        "open_real_query": {
+          "opened": 0,
+          "queries": 64
+        },
+        "replay_under_rogue_ticket": {
+          "chance_matches": 5.703125,
+          "queries": 365,
+          "rogue_matches": 8
+        }
+      },
+      "blind_rotations": 0,
+      "canaries": 13,
+      "classical_bits": 97.5,
+      "client_keygen_ms": 7.830280999999999,
+      "client_round_trips_during_eval": 0,
+      "ffn_eval_ms": 192.257325,
+      "ffn_ms_per_lookup": 0.66756015625,
+      "flood_radius_log2": 46.807354921971005,
+      "helper_rounds": 13,
+      "helper_to_server_bytes": 10091520,
+      "inv_sqrt_64_lookups_ms": 26.803118,
+      "lookups": 352,
+      "max_unflooded_noise_log2": 28.414831031425642,
+      "message_modulus": 64,
+      "n": 2048,
+      "network": {
+        "d_ff": 16,
+        "d_model": 16,
+        "helper_rounds_per_layer": 4,
+        "layers": 3,
+        "lookups_per_layer": 96
+      },
+      "output_noise_bound_log2": 25.65319715048228,
+      "output_noise_measured_log2": 15.384109183736607,
+      "outputs_checked": 80,
+      "outputs_wrong": 0,
+      "profile": "Everyday80",
+      "q_bits": 54,
+      "quantum_bits": 85.6,
+      "query_bytes": 5635,
+      "request_noise_channel_tv_bound_log2": -11.358727940641579,
+      "server_to_helper_bytes": 2056775,
+      "ticket_to_helper_bytes": 27744,
+      "upload_to_server_bytes": 96800,
+      "worst_lookup_noise_channel_tv_bound_log2": -19.39252389054537
+    },
+    {
+      "answer_bytes": 55296,
+      "attacks": {
+        "constant_999_answers": {
+          "detected_and_retired": true
+        },
+        "helper_u_histogram_chi2_63dof": 48.28219178082191,
+        "open_real_query": {
+          "opened": 0,
+          "queries": 64
+        },
+        "replay_under_rogue_ticket": {
+          "chance_matches": 5.703125,
+          "queries": 365,
+          "rogue_matches": 5
+        }
+      },
+      "blind_rotations": 0,
+      "canaries": 13,
+      "classical_bits": 247.0,
+      "client_keygen_ms": 6.256409,
+      "client_round_trips_during_eval": 0,
+      "ffn_eval_ms": 369.581281,
+      "ffn_ms_per_lookup": 1.2832683368055555,
+      "flood_radius_log2": 46.807354921971005,
+      "helper_rounds": 13,
+      "helper_to_server_bytes": 20183040,
+      "inv_sqrt_64_lookups_ms": 54.196874,
+      "lookups": 352,
+      "max_unflooded_noise_log2": 29.41475813545815,
+      "message_modulus": 64,
+      "n": 4096,
+      "network": {
+        "d_ff": 16,
+        "d_model": 16,
+        "helper_rounds_per_layer": 4,
+        "layers": 3,
+        "lookups_per_layer": 96
+      },
+      "output_noise_bound_log2": 26.65302107248842,
+      "output_noise_measured_log2": 15.506276584397417,
+      "outputs_checked": 80,
+      "outputs_wrong": 0,
+      "profile": "Standard128",
+      "q_bits": 54,
+      "quantum_bits": 214.9,
+      "query_bytes": 11267,
+      "request_noise_channel_tv_bound_log2": -10.358765473858188,
+      "server_to_helper_bytes": 4112455,
+      "ticket_to_helper_bytes": 55392,
+      "upload_to_server_bytes": 193568,
+      "worst_lookup_noise_channel_tv_bound_log2": -18.392596786512858
+    }
+  ],
+  "single_targeted_cheat": {
+    "batch_slots": 100,
+    "caught": 26,
+    "corrupted_per_batch": 1,
+    "expected_rate": 0.01,
+    "rate": 0.013,
+    "trials": 2000
+  },
+  "suite": "half_server_fhe",
+  "threads": 32
+}

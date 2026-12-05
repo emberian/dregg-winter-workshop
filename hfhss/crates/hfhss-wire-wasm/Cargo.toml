@@ -1,0 +1,13 @@
+[package]
+name = "hfhss-wire-wasm"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0 OR MIT"
+description = "Compact wasm32-unknown-unknown cdylib wrapper over hfhss-wire::wasm_api"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hfhss-wire = { path = "../hfhss-wire", default-features = false, features = ["std", "wasm"] }

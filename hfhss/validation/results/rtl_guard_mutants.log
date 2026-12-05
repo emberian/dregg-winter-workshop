@@ -1,0 +1,5 @@
+real/pe:   exit=0 PASS Verilator differential cosim: 110661 p61_wire_reducer 122b vectors + 4860 stationary lazy-MAC ops + 1,000 W->E 68b systolic chain beats (0 mismatches)!
+real/tile: exit=0 PASS Verilator 4x4 tile cosim: 2048 W->E systolic beats (incl. ovf=127) + 2048 N->S border checks + 4x512 stationary max-norm MACs + acc_clear (0 mismatches)!
+nosat/pe:   exit=1 FAIL p61_systolic_pe chain[2]: got=0x18451a4df55af644 want=0x18851a4df55af5c3
+nosat/tile: exit=1 FAIL tile chain mismatch row=0 beat=0 got=0x1fbfffffc52196e8 exp=0x003fffffc5219666
+guard mutants: the pre-fold mutant is caught by both PE and 4x4 tile cosimulations

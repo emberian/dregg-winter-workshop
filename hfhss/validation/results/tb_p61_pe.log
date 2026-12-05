@@ -1,0 +1,16 @@
+# rtl/tb_p61_pe.cpp Verilator differential cosimulation log
+# source: rtl/ at commit 72bde0f (unmodified copy)
+# tool: Verilator 5.054
+# host: Apple M2 Max (aarch64), macOS, Apple clang++ -std=c++17 -O2 -Wall
+# lint: verilator -Wall --lint-only --top-module <T> rtl/p61_wire_reducer.v rtl/p61_systolic_pe.v rtl/p61_systolic_tile_4x4.v
+#   top=p61_wire_reducer: exit 0, 0 %Warning lines
+#   top=p61_systolic_pe: exit 0, 0 %Warning lines
+#   top=p61_systolic_tile_4x4: exit 0, 0 %Warning lines
+# build: verilator -Wall --cc --top-module p61_wire_reducer --prefix Vp61_wire_reducer rtl/p61_wire_reducer.v
+#        verilator -Wall --cc --top-module p61_systolic_pe --prefix Vp61_systolic_pe rtl/p61_wire_reducer.v rtl/p61_systolic_pe.v
+#        c++ -std=c++17 -O2 -Wall rtl/tb_p61_pe.cpp <sc_time_stamp() stub> <both model archives> libverilated.a
+#        (the stub 'double sc_time_stamp() { return 0; }' is required by Verilator 5 when the testbench does not define it)
+# compiler warnings: 0
+# run: ./tb_p61_pe   exit status: 0
+#
+PASS Verilator differential cosim: 110661 p61_wire_reducer 122b vectors + 4860 stationary lazy-MAC ops + 1,000 W->E 68b systolic chain beats (0 mismatches)!

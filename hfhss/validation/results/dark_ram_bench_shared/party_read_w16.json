@@ -1,0 +1,7 @@
+[
+{"mode":"calibrate","threads":8,"read_gbps":99.84,"aes_ns_per_block_1thread":3.111,"backend":"X86AesNi"},
+{"mode":"party","op":"read","role":0,"n_bits":20,"w":16,"batch":1,"threads":8,"sub":9,"secs":0.012741,"ns_per_record_per_access":12.150,"floor_mem_secs":0.002689,"floor_aes_secs":0.000612,"aes_blocks":1572860,"keys":2},
+{"mode":"party","op":"read","role":0,"n_bits":20,"w":16,"batch":8,"threads":8,"sub":9,"secs":0.054865,"ns_per_record_per_access":6.540,"floor_mem_secs":0.002689,"floor_aes_secs":0.004282,"aes_blocks":11010020,"keys":14},
+{"mode":"party","op":"read","role":0,"n_bits":24,"w":16,"batch":1,"threads":8,"sub":9,"secs":0.108596,"ns_per_record_per_access":6.473,"floor_mem_secs":0.043019,"floor_aes_secs":0.009787,"aes_blocks":25165820,"keys":2},
+{"mode":"party","op":"read","role":0,"n_bits":24,"w":16,"batch":8,"threads":8,"sub":9,"secs":0.853744,"ns_per_record_per_access":6.361,"floor_mem_secs":0.043019,"floor_aes_secs":0.068511,"aes_blocks":176160740,"keys":14}
+]

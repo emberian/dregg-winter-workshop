@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+use dark_pcg_custody::entropy::OsEntropy;
+use dark_pcg_custody::field::{self, Ext5, P61};
+use dark_pcg_custody::ggm::{self, GgmKey};
+use dark_pcg_custody::verifiable_unlearn::{ErasureReceipt, ERASURE_RECEIPT_BYTES};
+
+#[test]
+fn erasure_receipt_rejects_unreduced_coordinates() {
+    let mut bytes = [0u8; ERASURE_RECEIPT_BYTES];
+    bytes[48..56].copy_from_slice(&17u64.wrapping_neg().to_le_bytes());
+    assert_eq!(ErasureReceipt::try_from_bytes(&bytes), Err(field::DecodeError::UnreducedElement));
+}
+use dark_pcg_custody::silent_pcg::*;
+use dark_pcg_custody::turboshake::{turboshake256, TurboShake256};
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+#[test]
+fn turboshake256_reference_vectors() {
+    let mut o = [0u8; 64];
+    turboshake256(b"", 0x1F, &mut o);
+    assert_eq!(hex(&o), "367a329dafea871c7802ec67f905ae13c57695dc2c6663c61035f59a18f8e7db11edc0e12e91ea60eb6b32df06dd7f002fbafabb6e13ec1cc20d995547600db0");
+    let m17: Vec<u8> = (0..17).map(|i| (i % 251) as u8).collect();
+    let mut o = [0u8; 32];
+    turboshake256(&m17, 0x1F, &mut o);
+    assert_eq!(hex(&o), "b3bab0300e6a191fbe6137939835923578794ea54843f5011090fa2f3780a9e5");
+    let m300: Vec<u8> = (0..300).map(|i| (i % 251) as u8).collect();
+    let mut o = [0u8; 40];
+    turboshake256(&m300, 0x0B, &mut o);
+    assert_eq!(hex(&o), "ae2c40b9e434886122ffcd032e883ab905b7b596956c5b0e6b6d84143df48197fc431a4de28f980c");
+    let mut o = [0u8; 200];
+    turboshake256(&[0xff; 135], 0x07, &mut o);
+    assert!(hex(&o).starts_with("29fec2efa1033b15351215d6048c112c27d7c36de31343b5ba7e3341f16d160a"));
+    assert!(hex(&o).ends_with("83fa2140dd09693f01"));
+    let mut o = [0u8; 16];
+    turboshake256(&[0u8; 136], 0x01, &mut o);
+    assert_eq!(hex(&o), "95f223e4a339a5be3740d8b97ace71a7");
+    let mut h = TurboShake256::new(0x0B);
+    h.absorb(&m300[..7]).absorb(&m300[7..200]).absorb(&m300[200..]);
+    let mut o2 = [0u8; 40];
+    h.squeeze(&mut o2[..13]);
+    h.squeeze(&mut o2[13..]);
+    let mut o1 = [0u8; 40];
+    turboshake256(&m300, 0x0B, &mut o1);
+    assert_eq!(o1, o2);
+}
+
+#[test]
+fn p61_reduction_matches_u128_mod() {
+    let mut e = OsEntropy::open().unwrap();
+    let mut b = [0u8; 16];
+    for _ in 0..200_000 {
+        e.fill(&mut b);
+        let x = u128::from_le_bytes(b);
+        assert_eq!(field::reduce(x), (x % P61 as u128) as u64);
+        let (a, c) = ((x as u64) % P61, ((x >> 64) as u64) % P61);
+        assert_eq!(field::mul(a, c), ((a as u128 * c as u128) % P61 as u128) as u64);
+    }
+    for x in [0u128, 1, P61 as u128, (P61 as u128) * (P61 as u128) - 1, u128::MAX] {
+        assert_eq!(field::reduce(x), (x % P61 as u128) as u64);
+    }
+}
+
+#[test]
+fn ext5_is_a_field_on_samples() {
+    let mut h = TurboShake256::new(0x30);
+    h.absorb(b"ext5");
+    for _ in 0..50 {
+        let a = Ext5::sample(&mut h);
+        let b = Ext5::sample(&mut h);
+        let c = Ext5::sample(&mut h);
+        assert_eq!(a.mul(b), b.mul(a));
+        assert_eq!(a.mul(b).mul(c), a.mul(b.mul(c)));
+        assert_eq!(a.mul(b.add(c)), a.mul(b).add(a.mul(c)));
+    }
+    let x = Ext5([0, 1, 0, 0, 0]);
+    assert_eq!(x.mul(x).mul(x).mul(x).mul(x), Ext5([5, 1, 0, 0, 0]));
+}
+
+
+#[test]
+fn ggm_puncture_hides_exactly_the_point() {
+    let mut e = OsEntropy::open().unwrap();
+    let root = e.seed32();
+    let full = GgmKey::new(root, 10);
+    let leaves = ggm::expand_all(&root, 10);
+    for x in [0u64, 1, 511, 512, 1023] {
+        assert_eq!(full.eval(x).unwrap(), leaves[x as usize]);
+    }
+    let mut k = full.clone();
+    assert!(k.puncture(77));
+    assert!(k.puncture(900));
+    assert!(!k.puncture(77));
+    for x in 0..1024u64 {
+        if x == 77 || x == 900 {
+            assert!(k.eval(x).is_none());
+        } else {
+            assert_eq!(k.eval(x).unwrap(), leaves[x as usize]);
+        }
+    }
+    assert!(k.size_bytes() < 2 * 10 * 44);
+}
+
+fn three_custodians() -> ([CustodianPcg; 3], PublicParams) {
+    let mut e = OsEntropy::open().unwrap();
+    let pair = [e.seed32(), e.seed32(), e.seed32()];
+    let pp = PublicParams::new(e.seed32());
+    (std::array::from_fn(|i| CustodianPcg::new(i, &pair[i], &pair[(i + 2) % 3])), pp)
+}
+
+fn sum3(v: [&[u64]; 3], k: usize) -> u64 {
+    field::add(field::add(v[0][k], v[1][k]), v[2][k])
+}
+
+#[test]
+fn silent_triples_are_correct_and_authenticated() {
+    let (c, pp) = three_custodians();
+    let t: [TripleShare; 3] = std::array::from_fn(|i| c[i].triples(&pp, 5).unwrap());
+    let alpha = c[0].alpha_share().add(c[1].alpha_share()).add(c[2].alpha_share());
+    for k in 0..RING_N {
+        let x = sum3([&t[0].x.val, &t[1].x.val, &t[2].x.val], k);
+        let y = sum3([&t[0].y.val, &t[1].y.val, &t[2].y.val], k);
+        let z = sum3([&t[0].z, &t[1].z, &t[2].z], k);
+        assert_eq!(z, field::mul(x, y));
+        let m = t[0].x.mac[k].add(t[1].x.mac[k]).add(t[2].x.mac[k]);
+        assert_eq!(m, alpha.scale(x));
+    }
+    for i in 0..3 {
+        assert_eq!(t[i].x.rep.own, t[(i + 1) % 3].x.rep.prev);
+    }
+    let t2: [TripleShare; 3] = std::array::from_fn(|i| c[i].triples(&pp, 6).unwrap());
+    assert_eq!(sacrifice_check(&c, &t, &t2), Ok(()));
+}
+
+#[test]
+fn direct_stream_scales_with_exact_len_and_pair_known_auth() {
+    let (c, pp) = three_custodians();
+    let alpha = c[0].alpha_share().add(c[1].alpha_share()).add(c[2].alpha_share());
+    // Works for tiny len = 1 and len > RING_N without truncation waste.
+    let small: [AuthShare; 3] = std::array::from_fn(|i| c[i].auth_vector(&pp, 1, 0, 1).unwrap());
+    let x = sum3([&small[0].val, &small[1].val, &small[2].val], 0);
+    let m = small[0].mac[0].add(small[1].mac[0]).add(small[2].mac[0]);
+    assert_eq!(m, alpha.scale(x));
+    let big: [AuthShare; 3] = std::array::from_fn(|i| c[i].auth_vector(&pp, 2, 0, RING_N + 17).unwrap());
+    assert_eq!(big[0].val.len(), RING_N + 17);
+    // pair_known_auth authenticates a pair-known scalar with zero messages.
+    for pair in 0..3 {
+        let v = 123_456_789u64;
+        let parts: [(u64, Ext5); 3] = std::array::from_fn(|i| c[i].pair_known_auth(pair, v));
+        assert_eq!(field::add(field::add(parts[0].0, parts[1].0), parts[2].0), v);
+        assert_eq!(parts[0].1.add(parts[1].1).add(parts[2].1), alpha.scale(v));
+    }
+}
+
+#[test]
+fn sacrifice_and_mac_catch_tampering() {
+    let (c, pp) = three_custodians();
+    let mk = |b| -> [TripleShare; 3] { std::array::from_fn(|i| c[i].triples_len(&pp, b, 256).unwrap()) };
+    let mut t = mk(9);
+    t[1].z[123] = field::add(t[1].z[123], 1);
+    assert_eq!(sacrifice_check(&c, &t, &mk(10)), Err(PcgError::TripleCheck));
+    let mut t = mk(9);
+    t[2].x.val[77] = field::add(t[2].x.val[77], 3);
+    assert_eq!(sacrifice_check(&c, &t, &mk(10)), Err(PcgError::MacCheck));
+}
+
+#[test]
+fn punctured_batch_is_unrecoverable_and_others_survive() {
+    let (mut c, pp) = three_custodians();
+    let before: Vec<u64> = c[0].auth_vector(&pp, 42, 7, 100).unwrap().val;
+    let other: Vec<u64> = c[0].auth_vector(&pp, 43, 7, 100).unwrap().val;
+    for p in c.iter_mut() {
+        p.puncture(42);
+    }
+    assert!(matches!(c[0].auth_vector(&pp, 42, 7, 100), Err(PcgError::Punctured(42))));
+    assert_ne!(before, other);
+    assert_eq!(c[0].auth_vector(&pp, 43, 7, 100).unwrap().val, other);
+    assert!(c[0].seed_bytes() < 8 * 1024);
+}

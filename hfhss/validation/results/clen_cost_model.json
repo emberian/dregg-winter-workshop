@@ -1,0 +1,129 @@
+{
+ "measured": {
+  "relin_r2_ms": 28.3,
+  "tensor_gemm_ms_k5120": 38.8,
+  "r2_key_inner_product_ms": 2.67,
+  "download_r2_ms": 57.7,
+  "upload_4comp_ms": 36.6
+ },
+ "assumed": {
+  "r_keyswitch_ms": 0.0552734375,
+  "conversion_ms": 1.3307421874999998,
+  "ctpt_fraction": 0.5,
+  "upload_r2_ms": 18.3,
+  "plaintext_bits": 40.995276590868585,
+  "ctct_per_encryption": 2,
+  "weight_bits": 7,
+  "activation_bits": 7,
+  "scalar_bits": 8,
+  "conv_taps": 16,
+  "client_ms_per_refresh": null
+ },
+ "plaintext_primes": 2,
+ "rows": [
+  {
+   "compute_ms": 135532.83394133335,
+   "conversion_ms": 131498.62,
+   "refreshes": 35,
+   "refresh_ms": 13148.0,
+   "ctct_products": 16,
+   "total_ms": 148680.83394133335,
+   "d": 1024,
+   "h": 2048,
+   "weights": "public",
+   "mixer": "router",
+   "prefill_ms_per_token": 290.3922537916667
+  },
+  {
+   "compute_ms": 133855.5139413333,
+   "conversion_ms": 130817.28,
+   "refreshes": 31,
+   "refresh_ms": 14288.0,
+   "ctct_products": 8,
+   "total_ms": 148143.5139413333,
+   "d": 1024,
+   "h": 2048,
+   "weights": "public",
+   "mixer": "dense",
+   "prefill_ms_per_token": 289.3428006666666
+  },
+  {
+   "compute_ms": 141444.83394133335,
+   "conversion_ms": 131498.62,
+   "refreshes": 39,
+   "refresh_ms": 19228.0,
+   "ctct_products": 48,
+   "total_ms": 160672.83394133335,
+   "d": 1024,
+   "h": 2048,
+   "weights": "secret",
+   "mixer": "router",
+   "prefill_ms_per_token": 313.8141287916667
+  },
+  {
+   "compute_ms": 140158.23394133334,
+   "conversion_ms": 130817.28,
+   "refreshes": 31,
+   "refresh_ms": 14288.0,
+   "ctct_products": 40,
+   "total_ms": 154446.23394133334,
+   "d": 1024,
+   "h": 2048,
+   "weights": "secret",
+   "mixer": "dense",
+   "prefill_ms_per_token": 301.6528006666667
+  },
+  {
+   "compute_ms": 272094.2678826666,
+   "conversion_ms": 262315.89999999997,
+   "refreshes": 35,
+   "refresh_ms": 26220.0,
+   "ctct_products": 16,
+   "total_ms": 298314.2678826666,
+   "d": 2048,
+   "h": 4096,
+   "weights": "public",
+   "mixer": "router",
+   "prefill_ms_per_token": 582.6450544583332
+  },
+  {
+   "compute_ms": 269449.2678826666,
+   "conversion_ms": 261634.56,
+   "refreshes": 35,
+   "refresh_ms": 31008.0,
+   "ctct_products": 8,
+   "total_ms": 300457.2678826666,
+   "d": 2048,
+   "h": 4096,
+   "weights": "public",
+   "mixer": "dense",
+   "prefill_ms_per_token": 586.8306013333332
+  },
+  {
+   "compute_ms": 285203.70788266667,
+   "conversion_ms": 262315.89999999997,
+   "refreshes": 39,
+   "refresh_ms": 38380.0,
+   "ctct_products": 48,
+   "total_ms": 323583.70788266667,
+   "d": 2048,
+   "h": 4096,
+   "weights": "secret",
+   "mixer": "router",
+   "prefill_ms_per_token": 631.9994294583333
+  },
+  {
+   "compute_ms": 283792.94788266666,
+   "conversion_ms": 261634.56,
+   "refreshes": 35,
+   "refresh_ms": 31008.0,
+   "ctct_products": 40,
+   "total_ms": 314800.94788266666,
+   "d": 2048,
+   "h": 4096,
+   "weights": "secret",
+   "mixer": "dense",
+   "prefill_ms_per_token": 614.8456013333333
+  }
+ ]
+}

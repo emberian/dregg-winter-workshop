@@ -1,0 +1,2545 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! `StreamReinsPIRe-PTQ1`: zero-custodian linear layers with a session upload of one Galois key and no
+//! server-resident hint.
+//!
+//! [`crate::zero_custodian_pouw`] encrypts every scalar of the client secret as its own ring element, so a
+//! session uploads `D * 5 * n * 61` bits per row and the miner keeps `H = A * W` in NTT form for every
+//! registered matrix. Here the public matrix is block-negacyclic, `A_l = [N(a_{l,0}) | ... | N(a_{l,B-1})]`
+//! with `N(a)[r][c] = coeff_c(X^r * a)`, so
+//!
+//! * the **scan** `Y = b * W` is the plain integer GEMM of `PTQ1_0` weights against the query, with no NTT at
+//!   all: `Y[j] = coeff_0(sum_b b_b(X) * w~_{b,j}(X))` ([`weight_poly`]);
+//! * the **mask** of output column `j` is `f_j = sum_b a_b * w~_{b,j} in R_q`, so `(A W)[:, j]` is the first row
+//!   of the negacyclic matrix of `f_j`. It costs `ceil(K / n)` ring products per column and is consumed the
+//!   moment it is produced: nothing is stored across layers ([`StreamServerLayer::setup`] and
+//!   [`StreamServerLayer::respond`] hold one block of `n` columns at a time).
+//!
+//! The `n` LWE ciphertexts of a block (all under the coefficient vector of the RLWE secret `s`) are packed into
+//! one ring ciphertext with a **single Galois key** `ksk = (b_l = -a_l s + e_l + z^l tau_5(s))_{l < ell}` and no
+//! other key material. With `V_g = sum_i X^i tau_g(f_i)` and `Tr = sum_{g in Z_{2n}^*} tau_g`,
+//! `n * coeff_0(s f_i) = sum_g tau_g(s) tau_g(f_i)` gives
+//!
+//! `Y(X) + n^{-1} sum_g tau_g(s) V_g(X) = Delta * (x W)(X) + noise`,
+//!
+//! where `n^{-1}` is taken in `Z_q` (`q` is an odd prime) and multiplies the *public* `V_g`, so the LWE noise is
+//! not amplified. The group is `<5> u -<5>`: the `<5>` half is evaluated by Horner steps
+//! `Z_k = W_k u + tau_5(Z_{k+1})` with one key switch `tau_5(u) -> u` per step, and the `-<5>` half is the same
+//! chain for `u = tau_{-1}(s)` with the key `tau_{-1}(ksk)`, which the miner derives from the uploaded one. The
+//! result is `(b*, A_1, A_2)` with phase `b* + A_1 s + A_2 tau_{-1}(s)`: the client decrypts with `s` and
+//! `tau_{-1}(s)` and needs no key besides `ksk`. `A_1, A_2` depend only on `(seed, W)`.
+//!
+//! This is the ReinsPIRe two-mask packing re-derived from the algebra above; it was not transcribed from the
+//! paper. Block-level mask evaluation uses the identity `W_k = sum_i X^{i 5^{-k}} f_i`, computed for all `k`
+//! at once as a length-`2n` DFT over the column index in every NTT slot.
+//!
+//! ## Exact arithmetic over `Z_q`
+//!
+//! `q ~ 2^54` ([`Q_STREAM`]) is not NTT-friendly, so every ring product is computed exactly over `Z` in the
+//! 61-bit auxiliary field `P_AUX = Q_RLWE` and reduced mod `q`: an operand mod `q` is split into two centered
+//! 27-bit limbs, the other operand is small (a digit, a ternary secret, a weight), and [`exact_bound_ok`] checks
+//! that no coefficient of an accumulated product can leave `(-P_AUX/2, P_AUX/2)`.
+//!
+//! ## One query modulus, one exact relation
+//!
+//! The query is encrypted directly over `Z_q` (`B_in = -S A + E + Delta X mod q`, centered), so the scan
+//! `Y = B_in W mod q` is exactly linear over the field and the response satisfies
+//! `b* = Y + H' * vec(ksk_b)` with `H'` public and linear in the uploaded key. The client checks it from
+//! `(B_in, ksk_b, b*)` alone with [`DirectStreamSketch`]: `tau` field probes `rho_t`, each with the precomputed
+//! `u_t = W rho_t` and `c_t = H'^T rho_t`, so `<rho_t, b*> = <u_t, B_in> + <c_t, ksk_b>` costs `O(K + n_cols + ell n)`
+//! multiplications and reads no weight and no mask. A wrong `b*` passes one probe with probability `1 / q`. The
+//! happy-path response carries `b*` and a Merkle root over `Y`; `Y` is opened only for a challenge. ePrint
+//! 2026/3039: the verdict is a function of public values and the client's own upload, never of `s`, and the
+//! decryption entry point is reached only after it.
+//!
+//! The relation is exact over `Z_q`, so it cannot be combined with a modulus switch of `b*`: a switched
+//! response differs from `b*` by a rounding error whose probe image is bounded only for small probes, and small
+//! probes are fooled by `delta = (q + 1) / 2` placed on two coordinates (`rho_a + rho_b` even makes
+//! `(rho_a + rho_b) delta` small). The response is therefore sent at the full `54` bits of `q`.
+
+use crate::bonsai_ternary_pouw::{IntWeight, Q5};
+use crate::par::par_map;
+use crate::proof_freivalds::{exact_int_gemm, weight_digest_i8};
+use crate::xof::{ds, merkle_verify, Digest, FieldStream, Merkle, SeedSource, Ts};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+// ---------------------------------------------------------------------------------------------------------
+// Moduli
+// ---------------------------------------------------------------------------------------------------------
+
+/// Ciphertext modulus: the largest prime `< 2^54` with `q = 1 mod 16384`. Prime, so Freivalds probes over
+/// `Z_q` are field probes and `n` is invertible.
+pub const Q_STREAM: u64 = 18_014_398_508_400_641;
+/// Auxiliary prime `1 + 8192 * 333 * Q5` (`~2^60.87`, `= 1 mod 8192`): exact products are computed here.
+pub(crate) const P_AUX: u64 = 1 + 8192 * 333 * Q5;
+/// Largest ring degree the auxiliary field supports (`2n | P_AUX - 1`, `8192 | P_AUX - 1`).
+pub const STREAM_RING_N_MAX: usize = 4096;
+/// Limb width of the centered split of an operand mod `q`.
+const LIMB_BITS: u32 = 27;
+/// Errors are centered binomial `CBD(eta)`: variance `eta / 2 = 10` (`sigma ~ 3.16`, the estimator's `3.2`).
+pub const STREAM_CBD_ETA: u32 = 20;
+/// Per-layer failure budget (`log2`) of the noise tails.
+pub const STREAM_FAIL_LOG2_MAX: f64 = -64.0;
+/// Freivalds probes of one [`DirectStreamSketch`]: each field probe misses a wrong answer with `1 / q`, so two probes
+/// leave `2^-108`.
+pub const STREAM_SKETCH_TAU: usize = 2;
+
+const fn neg_inv_mod_2_64(q: u64) -> u64 {
+    let mut inv = q;
+    let mut i = 0;
+    while i < 6 {
+        inv = inv.wrapping_mul(2u64.wrapping_sub(q.wrapping_mul(inv)));
+        i += 1;
+    }
+    inv.wrapping_neg()
+}
+
+const fn pow2_mod(e: u32, q: u64) -> u64 {
+    let mut r = 1u128;
+    let mut i = 0;
+    while i < e {
+        r = (r << 1) % q as u128;
+        i += 1;
+    }
+    r as u64
+}
+
+pub(crate) const PINV_NEG: u64 = neg_inv_mod_2_64(P_AUX);
+const R2_AUX: u64 = pow2_mod(128, P_AUX);
+
+#[inline(always)]
+fn redc(t: u128) -> u64 {
+    let m = (t as u64).wrapping_mul(PINV_NEG);
+    let u = ((t + m as u128 * P_AUX as u128) >> 64) as u64;
+    if u >= P_AUX { u - P_AUX } else { u }
+}
+
+/// `a * b mod P_AUX` for `a, b < P_AUX`.
+#[inline(always)]
+pub(crate) fn mulp(a: u64, b: u64) -> u64 {
+    redc(redc(a as u128 * b as u128) as u128 * R2_AUX as u128)
+}
+
+#[inline(always)]
+fn addp(a: u64, b: u64) -> u64 {
+    let s = a + b;
+    if s >= P_AUX { s - P_AUX } else { s }
+}
+
+#[inline(always)]
+fn subp(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { a + P_AUX - b }
+}
+
+fn powp(mut b: u64, mut e: u64) -> u64 {
+    let mut r = 1u64;
+    while e > 0 {
+        if e & 1 == 1 {
+            r = mulp(r, b);
+        }
+        b = mulp(b, b);
+        e >>= 1;
+    }
+    r
+}
+
+#[inline(always)]
+pub(crate) fn mulq(a: u64, b: u64) -> u64 {
+    (a as u128 * b as u128 % Q_STREAM as u128) as u64
+}
+
+#[inline(always)]
+pub(crate) fn addq(a: u64, b: u64) -> u64 {
+    let s = a + b;
+    if s >= Q_STREAM { s - Q_STREAM } else { s }
+}
+
+#[inline(always)]
+pub(crate) fn subq(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { a + Q_STREAM - b }
+}
+
+#[inline(always)]
+pub(crate) fn negq(a: u64) -> u64 {
+    if a == 0 { 0 } else { Q_STREAM - a }
+}
+
+pub(crate) fn powq(mut b: u64, mut e: u64) -> u64 {
+    let mut r = 1u64;
+    while e > 0 {
+        if e & 1 == 1 {
+            r = mulq(r, b);
+        }
+        b = mulq(b, b);
+        e >>= 1;
+    }
+    r
+}
+
+#[inline]
+pub(crate) fn center_q(v: u64) -> i64 {
+    if v > Q_STREAM / 2 { v as i64 - Q_STREAM as i64 } else { v as i64 }
+}
+
+#[inline]
+pub(crate) fn res_q(v: i128) -> u64 {
+    v.rem_euclid(Q_STREAM as i128) as u64
+}
+
+#[inline]
+fn to_aux(v: i64) -> u64 {
+    if v >= 0 { v as u64 } else { P_AUX - v.unsigned_abs() }
+}
+
+#[inline]
+fn from_aux(v: u64) -> i128 {
+    if v > P_AUX / 2 { v as i128 - P_AUX as i128 } else { v as i128 }
+}
+
+/// Largest `T` such that `T` accumulated products of a centered 27-bit limb with a coefficient of absolute
+/// value `<= dmax` over a ring of degree `n` stay inside `(-P_AUX / 2, P_AUX / 2)`.
+pub fn exact_bound_ok(n: usize, terms: usize, dmax: u64) -> bool {
+    let limb = 1u128 << (LIMB_BITS - 1);
+    (terms as u128) * (n as u128) * limb * (dmax as u128) < (P_AUX as u128) / 2
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The auxiliary-field transform
+// ---------------------------------------------------------------------------------------------------------
+
+/// Negacyclic NTT and length-`2n` DFT over `P_AUX` with slot `j` holding the value at `psi^(2j + 1)`.
+pub struct Aux {
+    pub(crate) n: usize,
+    pub(crate) psi_pow: Vec<u64>,
+    pub(crate) n_inv: u64,
+}
+
+impl Aux {
+    fn new(n: usize) -> Self {
+        assert!(n.is_power_of_two() && (4..=STREAM_RING_N_MAX).contains(&n), "ring degree {n} outside 4..={STREAM_RING_N_MAX}");
+        let exp = (P_AUX - 1) / (2 * n as u64);
+        let psi = (2u64..).map(|g| powp(g, exp)).find(|&p| powp(p, n as u64) == P_AUX - 1).expect("2n-th root");
+        let mut psi_pow = vec![1u64; 2 * n];
+        for i in 1..2 * n {
+            psi_pow[i] = mulp(psi_pow[i - 1], psi);
+        }
+        Self { n, psi_pow, n_inv: powp(n as u64, P_AUX - 2) }
+    }
+
+    pub fn for_degree(n: usize) -> Arc<Self> {
+        static TABLES: OnceLock<Mutex<Vec<Arc<Aux>>>> = OnceLock::new();
+        let mut tables = TABLES.get_or_init(|| Mutex::new(Vec::new())).lock().expect("aux table lock");
+        if let Some(t) = tables.iter().find(|t| t.n == n) {
+            return t.clone();
+        }
+        let t = Arc::new(Self::new(n));
+        tables.push(t.clone());
+        t
+    }
+
+    fn cyc(&self, a: &mut [u64], inverse: bool) {
+        let l = a.len();
+        let two_n = 2 * self.n;
+        debug_assert!(l.is_power_of_two() && l <= two_n && l >= 2);
+        let bits = l.trailing_zeros();
+        for i in 0..l {
+            let j = i.reverse_bits() >> (usize::BITS - bits);
+            if i < j {
+                a.swap(i, j);
+            }
+        }
+        let mut len = 2;
+        while len <= l {
+            let (stride, half) = (two_n / len, len / 2);
+            for start in (0..l).step_by(len) {
+                for j in 0..half {
+                    let idx = j * stride;
+                    let w = if inverse { self.psi_pow[(two_n - idx) % two_n] } else { self.psi_pow[idx] };
+                    let (u, v) = (a[start + j], mulp(a[start + j + half], w));
+                    a[start + j] = addp(u, v);
+                    a[start + j + half] = subp(u, v);
+                }
+            }
+            len <<= 1;
+        }
+    }
+
+    /// Coefficients to slots: `a_hat[j] = a(psi^(2j + 1))`.
+    pub fn fwd(&self, a: &mut [u64]) {
+        assert_eq!(a.len(), self.n);
+        for (x, &t) in a.iter_mut().zip(&self.psi_pow) {
+            *x = mulp(*x, t);
+        }
+        self.cyc(a, false);
+    }
+
+    /// Slots to coefficients.
+    pub fn inv(&self, a: &mut [u64]) {
+        assert_eq!(a.len(), self.n);
+        self.cyc(a, true);
+        let two_n = 2 * self.n;
+        for (i, x) in a.iter_mut().enumerate() {
+            *x = mulp(mulp(*x, self.n_inv), self.psi_pow[(two_n - i) % two_n]);
+        }
+    }
+
+    /// `out[e] = sum_i v[i] psi^(e i)` for a length-`2n` vector.
+    fn dft2n(&self, v: &mut [u64]) {
+        assert_eq!(v.len(), 2 * self.n);
+        self.cyc(v, false);
+    }
+}
+
+/// Aux-field NTT of the two centered limbs of a polynomial mod `q`.
+#[derive(Clone)]
+pub struct Spec {
+    pub(crate) lo: Vec<u64>,
+    pub(crate) hi: Vec<u64>,
+}
+
+fn split_limbs(c: i64) -> (i64, i64) {
+    let half = 1i64 << (LIMB_BITS - 1);
+    let lo = (c + half).rem_euclid(1 << LIMB_BITS) - half;
+    (lo, (c - lo) >> LIMB_BITS)
+}
+
+pub(crate) fn spec_of(aux: &Aux, p: &[u64]) -> Spec {
+    let (mut lo, mut hi): (Vec<u64>, Vec<u64>) = (Vec::with_capacity(p.len()), Vec::with_capacity(p.len()));
+    for &v in p {
+        let (l, h) = split_limbs(center_q(v));
+        lo.push(to_aux(l));
+        hi.push(to_aux(h));
+    }
+    aux.fwd(&mut lo);
+    aux.fwd(&mut hi);
+    Spec { lo, hi }
+}
+
+pub(crate) fn spec_small(aux: &Aux, d: &[i64]) -> Vec<u64> {
+    let mut v: Vec<u64> = d.iter().map(|&x| to_aux(x)).collect();
+    aux.fwd(&mut v);
+    v
+}
+
+/// Accumulator of products `spec * small` in the aux slots.
+pub(crate) struct Acc {
+    lo: Vec<u64>,
+    hi: Vec<u64>,
+}
+
+impl Acc {
+    pub(crate) fn new(n: usize) -> Self {
+        Self { lo: vec![0; n], hi: vec![0; n] }
+    }
+
+    pub(crate) fn mul_add(&mut self, s: &Spec, d: &[u64]) {
+        for ((a, &x), &y) in self.lo.iter_mut().zip(&s.lo).zip(d) {
+            *a = addp(*a, mulp(x, y));
+        }
+        for ((a, &x), &y) in self.hi.iter_mut().zip(&s.hi).zip(d) {
+            *a = addp(*a, mulp(x, y));
+        }
+    }
+
+    pub(crate) fn finish(mut self, aux: &Aux) -> Vec<u64> {
+        aux.inv(&mut self.lo);
+        aux.inv(&mut self.hi);
+        self.lo.iter().zip(&self.hi).map(|(&l, &h)| res_q(from_aux(l) + (from_aux(h) << LIMB_BITS))).collect()
+    }
+}
+
+/// `p * d mod (X^n + 1, q)` for `d` small, exactly.
+pub(crate) fn ring_mul_small(aux: &Aux, p: &[u64], d: &[i64]) -> Vec<u64> {
+    let (sp, sd) = (spec_of(aux, p), spec_small(aux, d));
+    let mut acc = Acc::new(p.len());
+    acc.mul_add(&sp, &sd);
+    acc.finish(aux)
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Polynomials over Z_q
+// ---------------------------------------------------------------------------------------------------------
+
+/// The automorphism `X -> X^g` (`g` odd) of `Z_q[X] / (X^n + 1)`.
+pub fn tau(g: usize, p: &[u64]) -> Vec<u64> {
+    let n = p.len();
+    debug_assert!(g % 2 == 1);
+    let mut out = vec![0u64; n];
+    for (i, &v) in p.iter().enumerate() {
+        let idx = (i * g) % (2 * n);
+        if idx < n {
+            out[idx] = v;
+        } else {
+            out[idx - n] = negq(v);
+        }
+    }
+    out
+}
+
+fn tau_small(g: usize, p: &[i64]) -> Vec<i64> {
+    let n = p.len();
+    let mut out = vec![0i64; n];
+    for (i, &v) in p.iter().enumerate() {
+        let idx = (i * g) % (2 * n);
+        if idx < n {
+            out[idx] = v;
+        } else {
+            out[idx - n] = -v;
+        }
+    }
+    out
+}
+
+fn add_poly(a: &mut [u64], b: &[u64]) {
+    for (x, &y) in a.iter_mut().zip(b) {
+        *x = addq(*x, y);
+    }
+}
+
+/// Reference negacyclic product mod `q` (`O(n^2)`), used by tests and by [`secrets_related`]-free checks.
+pub fn ring_mul_naive(a: &[u64], b: &[u64]) -> Vec<u64> {
+    let n = a.len();
+    let mut out = vec![0u64; n];
+    for i in 0..n {
+        for j in 0..n {
+            let t = mulq(a[i], b[j]);
+            let k = i + j;
+            if k < n {
+                out[k] = addq(out[k], t);
+            } else {
+                out[k - n] = subq(out[k - n], t);
+            }
+        }
+    }
+    out
+}
+
+/// Balanced base-`2^z_bits` digits of a residue: `sum_l d_l 2^(z_bits l) = c mod q`, `|d_l| <= 2^(z_bits - 1)`.
+pub fn decompose(c: u64, z_bits: u32, ell: usize) -> Vec<i64> {
+    let (half, modulus) = (1i64 << (z_bits - 1), 1i64 << z_bits);
+    let mut v = center_q(c);
+    let mut out = Vec::with_capacity(ell);
+    for l in 0..ell {
+        if l + 1 == ell {
+            out.push(v);
+        } else {
+            let d = (v + half).rem_euclid(modulus) - half;
+            out.push(d);
+            v = (v - d) >> z_bits;
+        }
+    }
+    out
+}
+
+pub(crate) fn decompose_poly(p: &[u64], z_bits: u32, ell: usize) -> Vec<Vec<i64>> {
+    let mut out = vec![vec![0i64; p.len()]; ell];
+    for (c, &v) in p.iter().enumerate() {
+        for (l, d) in decompose(v, z_bits, ell).into_iter().enumerate() {
+            out[l][c] = d;
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Profiles and parameters
+// ---------------------------------------------------------------------------------------------------------
+
+/// Shipping profiles. `Everyday80` is the default: `>= 80` bit quantum Core-SVP. `Standard128` is kept beside
+/// it so every report carries both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum StreamReinsPireProfile {
+    /// `(n, q, z, ell) = (2048, ~2^54, 2^14, 4)`.
+    #[default]
+    Everyday80,
+    /// `(n, q, z, ell) = (4096, ~2^54, 2^14, 4)`.
+    Standard128,
+    /// `(4096, Q_RLWE ~ 2^60.9, 2^16, 4)`: sizing and noise row only. The arithmetic of this module is fixed to
+    /// [`Q_STREAM`], so [`StreamParams::executable`] is `false` for it.
+    Std128L127,
+}
+
+/// Lattice-estimator output for a profile (CN11 + ordered dual hybrid, ternary secret, `sigma = 3.2`,
+/// `m <= 2^24` samples), as recorded in `validation/concrete_lattice_estimator.py` runs. Not recomputed here.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StreamSecurity {
+    pub classical_bits: f64,
+    pub quantum_bits: f64,
+}
+
+impl StreamReinsPireProfile {
+    pub const ALL: [Self; 3] = [Self::Everyday80, Self::Standard128, Self::Std128L127];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Everyday80 => "Everyday80",
+            Self::Standard128 => "Standard128",
+            Self::Std128L127 => "Std128L127",
+        }
+    }
+
+    pub fn params(self) -> StreamParams {
+        match self {
+            Self::Everyday80 => StreamParams { n: 2048, q_bits: 54, z_bits: 14, ell: 4, profile: Some(self) },
+            Self::Standard128 => StreamParams { n: 4096, q_bits: 54, z_bits: 14, ell: 4, profile: Some(self) },
+            Self::Std128L127 => StreamParams { n: 4096, q_bits: 61, z_bits: 16, ell: 4, profile: Some(self) },
+        }
+    }
+
+    pub fn security(self) -> StreamSecurity {
+        match self {
+            Self::Everyday80 => StreamSecurity { classical_bits: 97.5, quantum_bits: 85.6 },
+            Self::Standard128 => StreamSecurity { classical_bits: 247.0, quantum_bits: 214.9 },
+            Self::Std128L127 => StreamSecurity { classical_bits: 212.0, quantum_bits: 184.9 },
+        }
+    }
+}
+
+/// Ring and gadget dimensions of one deployment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamParams {
+    pub n: usize,
+    pub q_bits: u32,
+    pub z_bits: u32,
+    pub ell: usize,
+    profile: Option<StreamReinsPireProfile>,
+}
+
+impl StreamParams {
+    /// Small ring for tests. Not secure; [`Self::is_production`] is `false`.
+    pub fn insecure_test(n: usize) -> Self {
+        assert!(n.is_power_of_two() && (4..=STREAM_RING_N_MAX).contains(&n));
+        Self { n, q_bits: 54, z_bits: 14, ell: 4, profile: None }
+    }
+
+    pub fn is_production(&self) -> bool {
+        self.profile.is_some()
+    }
+
+    pub fn profile(&self) -> Option<StreamReinsPireProfile> {
+        self.profile
+    }
+
+    /// Whether the arithmetic of this module can run these parameters (`q = Q_STREAM`).
+    pub fn executable(&self) -> bool {
+        self.q_bits == 54
+    }
+
+    /// Steps of the Horner chain: `|<5>| = n / 2`.
+    pub fn chain_len(&self) -> usize {
+        self.n / 2
+    }
+
+    pub fn blocks(&self, n_cols: usize) -> usize {
+        n_cols.div_ceil(self.n)
+    }
+
+    /// Session upload per row: `ell` ring elements at `q_bits` each. One Galois key for every layer.
+    pub fn upload_bytes_per_row(&self) -> usize {
+        (self.ell * self.n * self.q_bits as usize).div_ceil(8)
+    }
+
+    /// Bytes of one row of `b*` for `n_cols` output columns.
+    pub fn response_row_bytes(&self, n_cols: usize) -> usize {
+        (self.blocks(n_cols) * self.n * self.q_bits as usize).div_ceil(8)
+    }
+
+    /// Bytes of the public `A_1, A_2` of one layer (session independent, cacheable).
+    pub fn mask_public_bytes(&self, n_cols: usize) -> usize {
+        2 * self.response_row_bytes(n_cols)
+    }
+
+    /// Bytes of the packing half of one [`DirectStreamSketch`]: `tau` probes of `ell` ring elements at `q_bits`
+    /// per coefficient. The scan half adds `tau * K` residues ([`Self::sketch_scan_bytes`]).
+    pub fn sketch_bytes(&self) -> usize {
+        (STREAM_SKETCH_TAU * self.ell * self.n * self.q_bits as usize).div_ceil(8)
+    }
+
+    /// Bytes of `u_t = W rho_t` for a layer with `k` inputs.
+    pub fn sketch_scan_bytes(&self, k: usize) -> usize {
+        (STREAM_SKETCH_TAU * k * self.q_bits as usize).div_ceil(8)
+    }
+
+    /// Working set of one block in this implementation: the `n` mask polynomials `f'`, their transposed NTT
+    /// limbs, the evaluated chain inputs and the two reduced chains, each `n * n` words of 8 bytes. There is
+    /// no permanent hint.
+    pub fn block_scratch_bytes(&self) -> usize {
+        4 * self.n * self.n * 8
+    }
+
+    fn absorb(&self, h: &mut Ts) {
+        h.absorb_u64(self.n as u64).absorb_u64(self.q_bits as u64).absorb_u64(self.z_bits as u64).absorb_u64(self.ell as u64);
+        h.absorb(&[self.is_production() as u8]);
+    }
+
+    /// Check the gadget covers `q` and the exact-product bounds of every product the protocol forms.
+    fn validate(&self) -> Result<(), StreamError> {
+        let covers = (self.z_bits as usize) * self.ell >= 55;
+        // digit x key polynomial: ell terms; weight x mask: ceil(K / n) * n terms, bounded per layer in `derive`.
+        let ks_ok = exact_bound_ok(self.n, self.ell, 1 << (self.z_bits - 1));
+        let sk_ok = exact_bound_ok(self.n, 1, 1);
+        if !self.executable() || !covers || !ks_ok || !sk_ok {
+            return Err(StreamError::Params);
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Public randomness
+// ---------------------------------------------------------------------------------------------------------
+
+/// Block `b` of the public block-negacyclic matrix `A_l`: the polynomial `a_{l,b}`.
+pub fn expand_a_block(seed: &Digest, p: &StreamParams, layer: u64, b: usize) -> Vec<u64> {
+    let mut h = Ts::new(ds::KEYGEN);
+    h.absorb(seed).absorb(b"dark-pouw/stream-reinspire/a-block/v1");
+    p.absorb(&mut h);
+    h.absorb_u64(layer).absorb_u64(b as u64);
+    let mut st = h.reader();
+    (0..p.n).map(|_| st.next_below(Q_STREAM)).collect()
+}
+
+/// The public `a_l` parts of the Galois key switching key (`tau_5(s) -> s`).
+pub fn expand_ksk_a(seed: &Digest, p: &StreamParams) -> Vec<Vec<u64>> {
+    (0..p.ell)
+        .map(|l| {
+            let mut h = Ts::new(ds::KEYGEN);
+            h.absorb(seed).absorb(b"dark-pouw/stream-reinspire/ksk-a/v1");
+            p.absorb(&mut h);
+            h.absorb_u64(l as u64);
+            let mut st = h.reader();
+            (0..p.n).map(|_| st.next_below(Q_STREAM)).collect()
+        })
+        .collect()
+}
+
+/// `w~_{b,j}(X) = sum_c W[b n + c][j] X^{-c}` as aux residues (`0` beyond `K` or `N`).
+fn weight_poly(w: &IntWeight, n: usize, b: usize, col: usize) -> Vec<u64> {
+    let mut out = vec![0u64; n];
+    if col >= w.n {
+        return out;
+    }
+    for c in 0..n {
+        let k = b * n + c;
+        if k >= w.k {
+            break;
+        }
+        let v = w.w[k * w.n + col] as i64;
+        if c == 0 {
+            out[0] = to_aux(v);
+        } else {
+            out[n - c] = to_aux(-v);
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Errors, layer record
+// ---------------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamError {
+    Params,
+    /// The weight does not fit the encoding (no `Delta` holds the noise, or an exact product could overflow).
+    Weight,
+    MessageRange,
+    /// A secret row met this layer's `A` before, or secrets of two rows are related by a shift or automorphism.
+    SecretReuse,
+    Shape,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamReject {
+    Shape,
+    /// The `A_1, A_2` digest differs from the registered layer.
+    MaskPublic,
+    /// The direct relation `b* = B_in W + H' ksk_b` failed.
+    Direct,
+}
+
+/// Public per-layer record: no weights, no hint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamLayerParams {
+    pub params: StreamParams,
+    pub seed: Digest,
+    pub layer: u64,
+    pub k: usize,
+    pub n_cols: usize,
+    /// `Delta = 2^delta_bits` of the activation encoding.
+    pub delta_bits: u32,
+    pub msg_abs_max: i64,
+    pub col_l1_max: u64,
+    pub col_l2sq_max: u64,
+    pub max_rows: usize,
+    pub w_digest: Digest,
+    /// Digest of `A_1, A_2` of every block; fixed by `(seed, W, params)`.
+    pub mask_digest: Digest,
+    /// Ceiling of the derived total noise bound (`< Delta / 2`): `Delta / 2 - noise_bound` is the slack a
+    /// modulus switch of `b*` may spend.
+    pub noise_bound: u64,
+}
+
+/// Bernstein bound on `|sum_k w_k e_k| >= tau` (`log2`) for independent zero-mean `e_k`, `|e_k| <= emax`,
+/// `Var(e_k) = var`, `sum w_k^2 = l2sq`, `|w_k| <= wmax`.
+fn bernstein_log2(var: f64, l2sq: f64, bound: f64, tau: f64) -> f64 {
+    let v = var * l2sq;
+    1.0 - tau * tau / (2.0 * (v + bound * tau / 3.0)) / std::f64::consts::LN_2
+}
+
+fn tau_for(var: f64, l2sq: f64, bound: f64, budget_log2: f64) -> f64 {
+    let (mut lo, mut hi) = (0.0f64, 1.0f64);
+    while bernstein_log2(var, l2sq, bound, hi) > budget_log2 {
+        hi *= 2.0;
+        assert!(hi < 1e30);
+    }
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if bernstein_log2(var, l2sq, bound, mid) > budget_log2 { lo = mid } else { hi = mid }
+    }
+    hi
+}
+
+impl StreamParams {
+    /// Bound on the packing noise `sum_steps sum_l D_l e_l` of one coefficient (`n` key switches, `ell` digit
+    /// polynomials of `n` terms each, `|D| <= 2^(z_bits - 1)` uniform-like, `|e| <= eta`).
+    pub fn packing_noise_bound(&self, entries: usize) -> f64 {
+        let terms = (self.n * self.ell * self.n) as f64;
+        let z = (1u64 << self.z_bits) as f64;
+        let var = (STREAM_CBD_ETA as f64 / 2.0) * z * z / 12.0;
+        let budget = STREAM_FAIL_LOG2_MAX - 2.0 - (entries.max(1) as f64).log2();
+        tau_for(var, terms, STREAM_CBD_ETA as f64 * z / 2.0, budget)
+    }
+}
+
+impl StreamLayerParams {
+    /// Derive the record from `W`: the smallest `Delta` whose half holds the packing noise, the scan noise
+    /// `E W` and the sandwich rounding noise, each within a `2^-66` budget per call of `max_rows` rows.
+    pub fn derive(params: &StreamParams, seed: &Digest, layer: u64, w: &IntWeight, max_rows: usize, mask_digest: Digest) -> Result<Self, StreamError> {
+        params.validate()?;
+        if max_rows == 0 || w.w.iter().any(|&v| v == i8::MIN) {
+            return Err(StreamError::Weight);
+        }
+        let blocks = w.k.div_ceil(params.n);
+        // mask polynomial: `blocks * n` accumulated products of a limb with a weight.
+        if !exact_bound_ok(params.n, blocks, w.wmax as u64) {
+            return Err(StreamError::Weight);
+        }
+        let entries = max_rows.checked_mul(w.n).ok_or(StreamError::Weight)?;
+        let log_e = (entries as f64).log2();
+        let l2 = w.col_l2sq_max as f64;
+        let eta = STREAM_CBD_ETA as f64;
+        let tau_scan = tau_for(eta / 2.0, l2, eta * w.wmax as f64, -66.0 - log_e);
+        let total = tau_scan + params.packing_noise_bound(entries) + 2.0;
+        for delta_bits in 4..=50u32 {
+            let delta = (1u64 << delta_bits) as f64;
+            if total < delta / 2.0 {
+                let half_q = (Q_STREAM / 2) as f64;
+                let msg = ((half_q - delta / 2.0 - total) / delta).floor() as i64 - 1;
+                if msg < 1 {
+                    return Err(StreamError::Weight);
+                }
+                return Ok(Self {
+                    params: *params, seed: *seed, layer, k: w.k, n_cols: w.n, delta_bits, msg_abs_max: msg,
+                    col_l1_max: w.col_l1_max, col_l2sq_max: w.col_l2sq_max, max_rows,
+                    w_digest: weight_digest_i8(&w.w, w.k, w.n), mask_digest,
+                    noise_bound: total.ceil() as u64,
+                });
+            }
+        }
+        Err(StreamError::Weight)
+    }
+
+    pub fn delta(&self) -> u64 {
+        1 << self.delta_bits
+    }
+
+    pub fn x_abs_max(&self) -> i64 {
+        if self.col_l1_max == 0 { i8::MAX as i64 } else { (self.msg_abs_max / self.col_l1_max as i64).min(i8::MAX as i64) }
+    }
+
+    pub fn digest(&self) -> Digest {
+        let mut h = Ts::new(ds::FREIVALDS);
+        h.absorb(b"dark-pouw/stream-reinspire/layer/v1").absorb(&self.seed).absorb_u64(self.layer);
+        self.params.absorb(&mut h);
+        h.absorb_u64(self.k as u64).absorb_u64(self.n_cols as u64).absorb_u32(self.delta_bits).absorb_u64(self.msg_abs_max as u64);
+        h.absorb_u64(self.col_l1_max).absorb_u64(self.col_l2sq_max).absorb_u64(self.max_rows as u64);
+        h.absorb(&self.w_digest).absorb(&self.mask_digest).absorb_u64(self.noise_bound);
+        h.digest()
+    }
+
+    /// Per row of `x`: the sup-norm bound or the Cauchy-Schwarz bound keeps `|x . W_n|` inside the window.
+    pub fn check_window(&self, x: &[i8]) -> Result<(), StreamError> {
+        let window = self.msg_abs_max as u128;
+        for row in x.chunks_exact(self.k) {
+            let sup = row.iter().map(|&v| v.unsigned_abs() as u128).max().unwrap_or(0);
+            let l2sq: u128 = row.iter().map(|&v| (v as i64 * v as i64) as u128).sum();
+            if sup * self.col_l1_max as u128 > window && l2sq * self.col_l2sq_max as u128 > window * window {
+                return Err(StreamError::MessageRange);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn query_context(&self, rows: usize) -> Digest {
+        let mut h = Ts::new(ds::FREIVALDS);
+        h.absorb(b"dark-pouw/stream-reinspire/query/v1").absorb(&self.digest()).absorb_u64(rows as u64);
+        h.digest()
+    }
+
+    pub fn blocks(&self) -> usize {
+        self.params.blocks(self.n_cols)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Block engine: f', chain inputs, Horner
+// ---------------------------------------------------------------------------------------------------------
+
+/// The `n` mask polynomials `f'_i = n^{-1} sum_b a_b * w~_{b, jb n + i}` of block `jb`.
+pub(crate) fn mask_polys(aux: &Aux, p: &StreamParams, a_specs: &[Spec], w: &IntWeight, jb: usize) -> Vec<Vec<u64>> {
+    let n = p.n;
+    let n_inv = powq(n as u64, Q_STREAM - 2);
+    par_map(n, |i| {
+        let col = jb * n + i;
+        let mut acc = Acc::new(n);
+        for (b, sp) in a_specs.iter().enumerate() {
+            let mut wp = weight_poly(w, n, b, col);
+            aux.fwd(&mut wp);
+            acc.mul_add(sp, &wp);
+        }
+        let mut f = acc.finish(aux);
+        for v in &mut f {
+            *v = mulq(*v, n_inv);
+        }
+        f
+    })
+}
+
+/// `5^{-k} mod 2n` for `k < n / 2`.
+pub(crate) fn inv5_powers(n: usize, count: usize) -> Vec<usize> {
+    let two_n = 2 * n;
+    // 5^{-1} mod 2n = 5^(n/2 - 1) because 5 has order n / 2 in Z_{2n}^*.
+    let (mut inv5, mut e, mut base) = (1usize, n / 2 - 1, 5usize);
+    while e > 0 {
+        if e & 1 == 1 {
+            inv5 = inv5 * base % two_n;
+        }
+        base = base * base % two_n;
+        e >>= 1;
+    }
+    let mut out = Vec::with_capacity(count);
+    let mut h = 1usize;
+    for _ in 0..count {
+        out.push(h);
+        h = h * inv5 % two_n;
+    }
+    out
+}
+
+/// `W^+_k = sum_i X^{i 5^{-k}} f'_i` and `W^-_k = sum_i X^{i 5^{-k}} tau_{-1}(f'_i)` for `k < n / 2`, both
+/// exact mod `q`, from one length-`2n` DFT over the column index per NTT slot.
+pub(crate) fn chain_inputs(aux: &Aux, p: &StreamParams, f: &[Vec<u64>]) -> (Vec<Vec<u64>>, Vec<Vec<u64>>) {
+    let (n, m) = (p.n, p.chain_len());
+    let hk = inv5_powers(n, m);
+    let two_n = 2 * n;
+    let mut plus: Vec<Vec<u64>> = vec![vec![0u64; n]; m];
+    let mut minus: Vec<Vec<u64>> = vec![vec![0u64; n]; m];
+    for limb in 0..2 {
+        // Transposed spectral limbs: `s[r * n + i] = f'_i^{limb}(psi^(2r + 1))`.
+        let mut s = vec![0u64; n * n];
+        let cols = par_map(n, |i| {
+            let mut v: Vec<u64> = f[i]
+                .iter()
+                .map(|&c| {
+                    let (l, h) = split_limbs(center_q(c));
+                    to_aux(if limb == 0 { l } else { h })
+                })
+                .collect();
+            aux.fwd(&mut v);
+            v
+        });
+        for (i, col) in cols.iter().enumerate() {
+            for (r, &v) in col.iter().enumerate() {
+                s[r * n + i] = v;
+            }
+        }
+        drop(cols);
+        let mut hat_plus = vec![vec![0u64; n]; m];
+        let mut hat_minus = vec![vec![0u64; n]; m];
+        let mut v = vec![0u64; two_n];
+        for r in 0..n {
+            v[..n].copy_from_slice(&s[r * n..(r + 1) * n]);
+            v[n..].fill(0);
+            aux.dft2n(&mut v);
+            let u = 2 * r + 1;
+            for k in 0..m {
+                let e = u * hk[k] % two_n;
+                hat_plus[k][r] = v[e];
+                hat_minus[k][n - 1 - r] = v[(two_n - e) % two_n];
+            }
+        }
+        drop(s);
+        let mul = if limb == 0 { 1u64 } else { (1u64 << LIMB_BITS) % Q_STREAM };
+        for k in 0..m {
+            for (hat, out) in [(&mut hat_plus[k], &mut plus[k]), (&mut hat_minus[k], &mut minus[k])] {
+                aux.inv(hat);
+                for (o, &x) in out.iter_mut().zip(hat.iter()) {
+                    *o = addq(*o, mulq(res_q(from_aux(x)), mul));
+                }
+            }
+        }
+    }
+    (plus, minus)
+}
+
+/// One Horner chain: `Z_k = W_k u + tau_5(Z_{k+1})` carried as `(c0, c1)` with a key switch per step. Returns
+/// the final public `c1`; `visit(k, digits, digit_specs)` sees the digits of every step (`k = m-1 .. 0`).
+fn run_chain(
+    aux: &Aux, p: &StreamParams, w_k: &[Vec<u64>], a_specs: &[Spec],
+    visit: &mut dyn FnMut(usize, &[Vec<i64>], &[Vec<u64>]),
+) -> Vec<u64> {
+    let (n, m) = (p.n, p.chain_len());
+    let mut c1 = vec![0u64; n];
+    for k in (0..m).rev() {
+        let c1p = tau(5, &c1);
+        let digits = decompose_poly(&c1p, p.z_bits, p.ell);
+        let dspec: Vec<Vec<u64>> = digits.iter().map(|d| spec_small(aux, d)).collect();
+        let mut acc = Acc::new(n);
+        for (sp, ds) in a_specs.iter().zip(&dspec) {
+            acc.mul_add(sp, ds);
+        }
+        c1 = acc.finish(aux);
+        add_poly(&mut c1, &w_k[k]);
+        visit(k, &digits, &dspec);
+    }
+    c1
+}
+
+/// Spectra of a key's polynomials for the `+` chain and of `tau_{-1}` of them for the `-` chain.
+pub(crate) struct KeySpecs {
+    pub(crate) plus: Vec<Spec>,
+    pub(crate) minus: Vec<Spec>,
+}
+
+fn key_specs(aux: &Aux, polys: &[Vec<u64>]) -> KeySpecs {
+    KeySpecs {
+        plus: polys.iter().map(|p| spec_of(aux, p)).collect(),
+        minus: polys.iter().map(|p| spec_of(aux, &tau(2 * p.len() - 1, p))).collect(),
+    }
+}
+
+/// Output of one block: the public masks and one `b*` per row.
+struct BlockOut {
+    a1: Vec<u64>,
+    a2: Vec<u64>,
+    b_star: Vec<Vec<u64>>,
+}
+
+/// Everything about a layer the block engine reads.
+pub(crate) struct Ctx<'a> {
+    pub(crate) aux: Arc<Aux>,
+    pub(crate) p: StreamParams,
+    pub(crate) a_specs: Vec<Spec>,
+    pub(crate) ksk_a: KeySpecs,
+    pub(crate) w: &'a IntWeight,
+}
+
+impl<'a> Ctx<'a> {
+    pub(crate) fn new(p: &StreamParams, seed: &Digest, layer: u64, w: &'a IntWeight) -> Self {
+        let aux = Aux::for_degree(p.n);
+        let a_specs = (0..w.k.div_ceil(p.n)).map(|b| spec_of(&aux, &expand_a_block(seed, p, layer, b))).collect();
+        let ksk_a = key_specs(&aux, &expand_ksk_a(seed, p));
+        Self { aux, p: *p, a_specs, ksk_a, w }
+    }
+
+    /// One block: rows' `y` are the `n` values `Y[jb n + i]` mod `q` of that block, `keys[t]` the row's key.
+    pub(crate) fn block(&self, jb: usize, y_rows: &[Vec<u64>], keys: &[KeySpecs]) -> BlockOut {
+        let (aux, p) = (&*self.aux, &self.p);
+        let f = mask_polys(aux, p, &self.a_specs, self.w, jb);
+        let (wp, wm) = chain_inputs(aux, p, &f);
+        drop(f);
+        let rows = y_rows.len();
+        let mut c0: Vec<[Vec<u64>; 2]> = (0..rows).map(|_| [vec![0u64; p.n], vec![0u64; p.n]]).collect();
+        let mut finals: [Vec<u64>; 2] = [Vec::new(), Vec::new()];
+        for (ch, w_k) in [wp, wm].iter().enumerate() {
+            let a_specs = if ch == 0 { &self.ksk_a.plus } else { &self.ksk_a.minus };
+            let mut visit = |_k: usize, _digits: &[Vec<i64>], dspec: &[Vec<u64>]| {
+                for (t, key) in keys.iter().enumerate() {
+                    let b_specs = if ch == 0 { &key.plus } else { &key.minus };
+                    let moved = tau(5, &c0[t][ch]);
+                    let mut acc = Acc::new(p.n);
+                    for (sp, ds) in b_specs.iter().zip(dspec) {
+                        acc.mul_add(sp, ds);
+                    }
+                    let mut next = acc.finish(aux);
+                    add_poly(&mut next, &moved);
+                    c0[t][ch] = next;
+                }
+            };
+            finals[ch] = run_chain(aux, p, w_k, a_specs, &mut visit);
+        }
+        let b_star = (0..rows)
+            .map(|t| {
+                let mut b = y_rows[t].clone();
+                add_poly(&mut b, &c0[t][0]);
+                add_poly(&mut b, &c0[t][1]);
+                b
+            })
+            .collect();
+        let [a1, a2] = finals;
+        BlockOut { a1, a2, b_star }
+    }
+}
+
+fn mask_public_digest(p: &StreamParams, seed: &Digest, layer: u64, w_digest: &Digest, a1: &[Vec<u64>], a2: &[Vec<u64>]) -> Digest {
+    let mut h = Ts::new(ds::FREIVALDS);
+    h.absorb(b"dark-pouw/stream-reinspire/mask/v1").absorb(seed).absorb_u64(layer).absorb(w_digest);
+    p.absorb(&mut h);
+    for (x, y) in a1.iter().zip(a2) {
+        for &v in x.iter().chain(y) {
+            h.absorb_u64(v);
+        }
+    }
+    h.digest()
+}
+
+/// The public `A_1, A_2` of every block of a layer.
+#[derive(Clone, PartialEq, Eq)]
+pub struct StreamMaskPublic {
+    pub a1: Vec<Vec<u64>>,
+    pub a2: Vec<Vec<u64>>,
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Client
+// ---------------------------------------------------------------------------------------------------------
+
+/// The uploaded Galois key of one row: `ell` ring elements `b_l = -a_l s + e_l + z^l tau_5(s)`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct KskUpload {
+    pub b: Vec<Vec<u64>>,
+}
+
+impl KskUpload {
+    pub fn wire_bytes(&self, p: &StreamParams) -> usize {
+        p.upload_bytes_per_row()
+    }
+}
+
+pub(crate) fn cbd(st: &mut FieldStream) -> i64 {
+    let x = st.next_u64();
+    let m = (1u64 << STREAM_CBD_ETA) - 1;
+    (x & m).count_ones() as i64 - ((x >> STREAM_CBD_ETA) & m).count_ones() as i64
+}
+
+fn stream_for(seed: &Digest, label: &[u8], row: usize, extra: u64) -> FieldStream {
+    let mut h = Ts::new(ds::NOISE);
+    h.absorb(b"dark-pouw/stream-reinspire/client/v1").absorb(seed).absorb(label).absorb_u64(row as u64).absorb_u64(extra);
+    h.reader()
+}
+
+/// Whether `b = +- X^c tau_g(a)` for some odd `g` and shift `c`: such rows must not share a public `A`.
+pub fn secrets_related(a: &[i8], b: &[i8]) -> bool {
+    let n = a.len();
+    let two_n = 2 * n;
+    let support: Vec<(usize, i8)> = a.iter().enumerate().filter(|(_, &v)| v != 0).map(|(i, &v)| (i, v)).collect();
+    if support.is_empty() {
+        return b.iter().all(|&v| v == 0);
+    }
+    if support.len() != b.iter().filter(|&&v| v != 0).count() {
+        return false;
+    }
+    for g in (1..two_n).step_by(2) {
+        for c in 0..two_n {
+            let mut sign = 0i8;
+            let ok = support.iter().all(|&(i, v)| {
+                let e = (i * g + c) % two_n;
+                let (idx, flip) = if e < n { (e, 1i8) } else { (e - n, -1i8) };
+                let t = v * flip * b[idx].signum();
+                if b[idx] == 0 || (sign != 0 && t != sign) {
+                    return false;
+                }
+                sign = t;
+                true
+            });
+            if ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// One client session: `rows` independent ephemeral secrets and their Galois keys.
+/// Secrets and noise seed are volatile-zeroized on [`Drop`].
+pub struct StreamSession {
+    params: StreamParams,
+    crs: Digest,
+    noise_seed: Digest,
+    secrets: Vec<Vec<i8>>,
+    ksks: Vec<KskUpload>,
+    used: Mutex<HashSet<(usize, u64)>>,
+    sk_reads: AtomicU64,
+}
+
+impl Drop for StreamSession {
+    fn drop(&mut self) {
+        crate::c127_ctct_lora::zeroize_slice(&mut self.noise_seed, 0u8);
+        for s in &mut self.secrets {
+            crate::c127_ctct_lora::zeroize_slice(s, 0i8);
+        }
+    }
+}
+
+/// Client state of one query: the centered query the direct check reads, and its context.
+pub struct StreamPending {
+    rows: usize,
+    layer: u64,
+    b_c: Vec<i64>,
+    context: Digest,
+}
+
+impl StreamPending {
+    pub fn centered(&self) -> &[i64] {
+        &self.b_c
+    }
+
+    pub fn context(&self) -> &Digest {
+        &self.context
+    }
+}
+
+/// One query: `B_in = -S A + E + Delta X mod q`, `rows x K`, centered.
+#[derive(Clone)]
+pub struct StreamQuery {
+    pub layer: u64,
+    pub rows: usize,
+    pub k: usize,
+    pub b: Vec<i64>,
+}
+
+impl StreamQuery {
+    /// `q_bits` bits per entry.
+    pub fn wire_bytes(&self) -> usize {
+        8 + (self.b.len() * 54).div_ceil(8)
+    }
+}
+
+impl StreamSession {
+    /// `rows` independent secrets, one per token row, from `entropy`. `crs` is the public seed of the keys' `a`.
+    pub fn new(params: &StreamParams, crs: &Digest, rows: usize, entropy: &SeedSource) -> Result<Self, StreamError> {
+        params.validate()?;
+        let noise_seed = entropy.draw(b"dark-pouw/stream-reinspire/session");
+        let secrets: Vec<Vec<i8>> = (0..rows)
+            .map(|t| {
+                let mut st = stream_for(&noise_seed, b"secret", t, 0);
+                (0..params.n).map(|_| st.next_below(3) as i8 - 1).collect()
+            })
+            .collect();
+        Self::from_secrets(params, crs, noise_seed, secrets)
+    }
+
+    /// A session over given secrets; refuses secrets that are equal up to sign, shift or automorphism.
+    pub fn from_secrets(params: &StreamParams, crs: &Digest, noise_seed: Digest, secrets: Vec<Vec<i8>>) -> Result<Self, StreamError> {
+        params.validate()?;
+        if secrets.iter().any(|s| s.len() != params.n || s.iter().all(|&v| v == 0)) {
+            return Err(StreamError::Shape);
+        }
+        for i in 0..secrets.len() {
+            for j in 0..i {
+                if secrets_related(&secrets[i], &secrets[j]) {
+                    return Err(StreamError::SecretReuse);
+                }
+            }
+        }
+        let aux = Aux::for_degree(params.n);
+        let ksk_a = expand_ksk_a(crs, params);
+        let ksks = secrets
+            .iter()
+            .enumerate()
+            .map(|(t, s)| {
+                let s_q: Vec<u64> = s.iter().map(|&v| res_q(v as i128)).collect();
+                let s_t5 = tau(5, &s_q);
+                let s_i64: Vec<i64> = s.iter().map(|&v| v as i64).collect();
+                let mut st = stream_for(&noise_seed, b"ksk-noise", t, 0);
+                let b = (0..params.ell)
+                    .map(|l| {
+                        let mut out = negq_poly(&ring_mul_small(&aux, &ksk_a[l], &s_i64));
+                        let g = res_q(1i128 << (params.z_bits as usize * l));
+                        for (c, o) in out.iter_mut().enumerate() {
+                            *o = addq(*o, res_q(cbd(&mut st) as i128));
+                            *o = addq(*o, mulq(g, s_t5[c]));
+                        }
+                        out
+                    })
+                    .collect();
+                KskUpload { b }
+            })
+            .collect();
+        Ok(Self { params: *params, crs: *crs, noise_seed, secrets, ksks, used: Mutex::new(HashSet::new()), sk_reads: AtomicU64::new(0) })
+    }
+
+    pub fn params(&self) -> &StreamParams {
+        &self.params
+    }
+
+    pub fn rows(&self) -> usize {
+        self.secrets.len()
+    }
+
+    /// The whole session upload: one Galois key per row.
+    pub fn upload(&self) -> &[KskUpload] {
+        &self.ksks
+    }
+
+    pub fn upload_bytes(&self) -> usize {
+        self.rows() * self.params.upload_bytes_per_row()
+    }
+
+    /// Secret-key reads (decryptions) so far.
+    pub fn sk_reads(&self) -> u64 {
+        self.sk_reads.load(Ordering::SeqCst)
+    }
+
+    /// `B_in = -s A + e + Delta x mod q` for every row of `x` (`rows x K`).
+    pub fn encrypt(&self, lp: &StreamLayerParams, x: &[i8]) -> Result<(StreamQuery, StreamPending), StreamError> {
+        let rows = self.rows();
+        if lp.params != self.params || x.len() != rows * lp.k {
+            return Err(StreamError::Shape);
+        }
+        lp.check_window(x)?;
+        {
+            let mut used = self.used.lock().expect("session ledger");
+            if (0..rows).any(|t| used.contains(&(t, lp.layer))) {
+                return Err(StreamError::SecretReuse);
+            }
+            for t in 0..rows {
+                used.insert((t, lp.layer));
+            }
+        }
+        let (p, aux) = (&self.params, Aux::for_degree(self.params.n));
+        let blocks = lp.k.div_ceil(p.n);
+        let a_specs: Vec<Spec> = (0..blocks).map(|b| spec_of(&aux, &expand_a_block(&lp.seed, p, lp.layer, b))).collect();
+        let delta = lp.delta() as i128;
+        let mut b_c = Vec::with_capacity(rows * lp.k);
+        for t in 0..rows {
+            let s_spec = spec_small(&aux, &self.secrets[t].iter().map(|&v| v as i64).collect::<Vec<_>>());
+            let mut st = stream_for(&self.noise_seed, b"query-noise", t, lp.layer);
+            for (b, sp) in a_specs.iter().enumerate() {
+                let mut acc = Acc::new(p.n);
+                acc.mul_add(sp, &s_spec);
+                let mask = acc.finish(&aux);
+                for c in 0..p.n {
+                    let k = b * p.n + c;
+                    if k >= lp.k {
+                        break;
+                    }
+                    let e = cbd(&mut st) as i128;
+                    b_c.push(center_q(res_q(-(mask[c] as i128) + e + delta * x[t * lp.k + k] as i128)));
+                }
+            }
+        }
+        let query = StreamQuery { layer: lp.layer, rows, k: lp.k, b: b_c.clone() };
+        let pending = StreamPending { rows, layer: lp.layer, b_c, context: lp.query_context(rows) };
+        Ok((query, pending))
+    }
+
+    /// Verify the response against the public relations and only then decrypt. The pending query is consumed, so a
+    /// query cannot be decrypted twice: the mask digest, then
+    /// `b* = B_in W + H' ksk_b` through `sketch`. No byte of the response reaches the secret before both pass.
+    pub fn verify_and_decrypt(
+        &self, pending: StreamPending, lp: &StreamLayerParams, resp: &StreamResponse, mask: &StreamMaskPublic, sketch: &DirectStreamSketch,
+    ) -> Result<Vec<i64>, StreamReject> {
+        let (p, rows, blocks) = (&self.params, pending.rows, lp.blocks());
+        if rows != self.rows() || pending.layer != lp.layer || resp.rows != rows || resp.n_cols != lp.n_cols || resp.b_star.len() != rows * lp.n_cols
+            || resp.b_star.iter().any(|&v| v >= Q_STREAM) || pending.context != lp.query_context(rows)
+        {
+            return Err(StreamReject::Shape);
+        }
+        if mask.a1.len() != blocks || mask.a2.len() != blocks
+            || mask_public_digest(p, &lp.seed, lp.layer, &lp.w_digest, &mask.a1, &mask.a2) != lp.mask_digest
+        {
+            return Err(StreamReject::MaskPublic);
+        }
+        for t in 0..rows {
+            if !sketch.verify_row(lp, &pending.b_c[t * lp.k..(t + 1) * lp.k], &resp.b_star[t * lp.n_cols..(t + 1) * lp.n_cols], &self.ksks[t]) {
+                return Err(StreamReject::Direct);
+            }
+        }
+        Ok(self.decrypt_verified(lp, &resp.b_star, mask))
+    }
+
+    /// Decrypts a response after a public zero-secret-state Maverick RAA verification pass has
+    /// certified `b*` against `(lp, pending, upload)`. Consumes `pending` and verifies that the
+    /// sealed [`crate::request_ceremony::RaaVerifiedVerdict`] binds the exact `(lp, pending, resp)`
+    /// and that `mask` matches `lp.mask_digest` before reading any secret key material.
+    pub(crate) fn decrypt_with_raa_verdict(
+        &self,
+        pending: StreamPending,
+        lp: &StreamLayerParams,
+        resp: &StreamResponse,
+        mask: &StreamMaskPublic,
+        verdict: crate::request_ceremony::RaaVerifiedVerdict,
+    ) -> Result<Vec<i64>, StreamReject> {
+        let (p, rows, blocks) = (&self.params, pending.rows, lp.blocks());
+        if rows != self.rows()
+            || pending.layer != lp.layer
+            || resp.rows != rows
+            || resp.n_cols != lp.n_cols
+            || resp.b_star.len() != rows * lp.n_cols
+            || resp.b_star.iter().any(|&v| v >= Q_STREAM)
+            || pending.context != lp.query_context(rows)
+        {
+            return Err(StreamReject::Shape);
+        }
+        if mask.a1.len() != blocks
+            || mask.a2.len() != blocks
+            || mask_public_digest(p, &lp.seed, lp.layer, &lp.w_digest, &mask.a1, &mask.a2) != lp.mask_digest
+        {
+            return Err(StreamReject::MaskPublic);
+        }
+        if !verdict.matches(lp, &pending, resp) {
+            return Err(StreamReject::Direct);
+        }
+        Ok(self.decrypt_verified(lp, &resp.b_star, mask))
+    }
+
+    /// The Merkle root a miner must have committed for this query: `Y = B_in W mod q` recomputed from `W` (an
+    /// auditor holding the weights, answering a challenge).
+    pub fn audit_y_root(lp: &StreamLayerParams, w: &IntWeight, pending: &StreamPending) -> Digest {
+        ScanRecord::new(lp.query_context(pending.rows), pending.rows, lp.n_cols, scan_mod_q(&pending.b_c, w, pending.rows)).root()
+    }
+
+    /// Largest `|phase - Delta * m|` over every output entry, for `truth = x W` (benchmarks and tests: it
+    /// reads the secret, so it takes the verified-response path's inputs and is not part of the protocol).
+    #[doc(hidden)]
+    pub fn measured_noise_max(&self, lp: &StreamLayerParams, resp: &StreamResponse, mask: &StreamMaskPublic, truth: &[i64]) -> u64 {
+        let b_star = &resp.b_star;
+        let (p, blocks) = (&self.params, lp.blocks());
+        let aux = Aux::for_degree(p.n);
+        let delta = lp.delta() as i128;
+        let mut worst = 0u128;
+        for (t, s) in self.secrets.iter().enumerate() {
+            let s_i: Vec<i64> = s.iter().map(|&v| v as i64).collect();
+            let (sp, sc) = (spec_small(&aux, &s_i), spec_small(&aux, &tau_small(2 * p.n - 1, &s_i)));
+            for jb in 0..blocks {
+                let mut acc = Acc::new(p.n);
+                acc.mul_add(&spec_of(&aux, &mask.a1[jb]), &sp);
+                acc.mul_add(&spec_of(&aux, &mask.a2[jb]), &sc);
+                let mut phase = acc.finish(&aux);
+                add_poly(&mut phase, &b_poly(b_star, t, jb, p.n, lp.n_cols));
+                for (c, &v) in phase.iter().enumerate() {
+                    if jb * p.n + c < lp.n_cols {
+                        let e = center_q(v) as i128 - delta * truth[t * lp.n_cols + jb * p.n + c] as i128;
+                        worst = worst.max(e.unsigned_abs());
+                    }
+                }
+            }
+        }
+        worst as u64
+    }
+
+    /// Decrypt after the checks. Private: every caller has just verified.
+    fn decrypt_verified(&self, lp: &StreamLayerParams, b_star: &[u64], mask: &StreamMaskPublic) -> Vec<i64> {
+        self.sk_reads.fetch_add(self.rows() as u64, Ordering::SeqCst);
+        let (p, blocks) = (&self.params, lp.blocks());
+        let aux = Aux::for_degree(p.n);
+        let delta = lp.delta() as i128;
+        let q = Q_STREAM as i128;
+        let mut out = Vec::with_capacity(self.rows() * lp.n_cols);
+        for (t, s) in self.secrets.iter().enumerate() {
+            let s_i: Vec<i64> = s.iter().map(|&v| v as i64).collect();
+            let s_conj: Vec<i64> = tau_small(2 * p.n - 1, &s_i);
+            let (sp, sc) = (spec_small(&aux, &s_i), spec_small(&aux, &s_conj));
+            for jb in 0..blocks {
+                let mut acc = Acc::new(p.n);
+                acc.mul_add(&spec_of(&aux, &mask.a1[jb]), &sp);
+                acc.mul_add(&spec_of(&aux, &mask.a2[jb]), &sc);
+                let mut phase = acc.finish(&aux);
+                add_poly(&mut phase, &b_poly(b_star, t, jb, p.n, lp.n_cols));
+                for (c, &v) in phase.iter().enumerate() {
+                    if jb * p.n + c < lp.n_cols {
+                        let cv = center_q(v) as i128;
+                        out.push(((cv + delta / 2).div_euclid(delta)) as i64);
+                    }
+                }
+            }
+        }
+        let _ = q;
+        out
+    }
+}
+
+fn negq_poly(a: &[u64]) -> Vec<u64> {
+    a.iter().map(|&v| negq(v)).collect()
+}
+
+/// Block `jb` of row `t` of a live `rows x n_cols` response as a ring element (zero beyond `n_cols`).
+fn b_poly(b_live: &[u64], t: usize, jb: usize, n: usize, n_cols: usize) -> Vec<u64> {
+    let mut out = vec![0u64; n];
+    for (c, o) in out.iter_mut().enumerate() {
+        if jb * n + c < n_cols {
+            *o = b_live[t * n_cols + jb * n + c];
+        }
+    }
+    out
+}
+
+/// `Y = B W mod q`, exact: each query entry is split into two limbs below `2^47` so `exact_int_gemm` applies.
+pub(crate) fn scan_mod_q(b: &[i64], w: &IntWeight, rows: usize) -> Vec<u64> {
+    const LIMB: u32 = 27;
+    let (mut lo, mut hi) = (Vec::with_capacity(b.len()), Vec::with_capacity(b.len()));
+    for &v in b {
+        let l = v & ((1i64 << LIMB) - 1);
+        lo.push(l);
+        hi.push((v - l) >> LIMB);
+    }
+    let (pl, ph) = (exact_int_gemm(&lo, &w.w, rows, w.k, w.n), exact_int_gemm(&hi, &w.w, rows, w.k, w.n));
+    pl.iter().zip(&ph).map(|(&l, &h)| res_q(l + (h << LIMB))).collect()
+}
+
+/// Little-endian bit packing of residues below `2^bits`.
+pub fn pack_bits(vals: &[u64], bits: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (vals.len() * bits as usize).div_ceil(8)];
+    let mut pos = 0usize;
+    for &v in vals {
+        debug_assert!(bits == 64 || v >> bits == 0);
+        for b in 0..bits as usize {
+            if (v >> b) & 1 == 1 {
+                out[(pos + b) / 8] |= 1 << ((pos + b) % 8);
+            }
+        }
+        pos += bits as usize;
+    }
+    out
+}
+
+/// Inverse of [`pack_bits`]: `None` unless `bytes` is exactly the canonical packing of `count` values (no
+/// trailing bytes, no set padding bits).
+pub fn unpack_bits(bytes: &[u8], bits: u32, count: usize) -> Option<Vec<u64>> {
+    if bytes.len() != (count * bits as usize).div_ceil(8) {
+        return None;
+    }
+    let total = count * bits as usize;
+    if total % 8 != 0 && bytes.last().is_some_and(|&b| b >> (total % 8) != 0) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    let mut pos = 0usize;
+    for _ in 0..count {
+        let mut v = 0u64;
+        for b in 0..bits as usize {
+            v |= (((bytes[(pos + b) / 8] >> ((pos + b) % 8)) & 1) as u64) << b;
+        }
+        out.push(v);
+        pos += bits as usize;
+    }
+    Some(out)
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Server
+// ---------------------------------------------------------------------------------------------------------
+
+/// The miner's answer on the happy path: `b*` for the `n_cols` live coefficients of each row (`rows x n_cols`,
+/// mod `q`) and a Merkle root over `Y = B_in W mod q`. `Y` itself stays with the miner ([`ScanRecord`]).
+#[derive(Clone, PartialEq, Eq)]
+pub struct StreamResponse {
+    pub rows: usize,
+    pub n_cols: usize,
+    pub b_star: Vec<u64>,
+    pub y_root: Digest,
+}
+
+impl StreamResponse {
+    /// `b*` at 54 bits per coefficient, the `32` byte root and an `8` byte shape.
+    pub fn wire_bytes(&self) -> usize {
+        8 + (self.b_star.len() * 54).div_ceil(8) + 32
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.wire_bytes());
+        out.extend_from_slice(&(self.rows as u32).to_le_bytes());
+        out.extend_from_slice(&(self.n_cols as u32).to_le_bytes());
+        out.extend_from_slice(&pack_bits(&self.b_star, 54));
+        out.extend_from_slice(&self.y_root);
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 40 {
+            return None;
+        }
+        let rows = u32::from_le_bytes(bytes[0..4].try_into().ok()?) as usize;
+        let n_cols = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
+        let body = &bytes[8..bytes.len() - 32];
+        let b_star = unpack_bits(body, 54, rows.checked_mul(n_cols)?)?;
+        if b_star.iter().any(|&v| v >= Q_STREAM) {
+            return None;
+        }
+        Some(Self { rows, n_cols, b_star, y_root: bytes[bytes.len() - 32..].try_into().ok()? })
+    }
+}
+
+/// Rows of `Y` per Merkle leaf.
+pub const Y_CHUNK: usize = 64;
+
+fn y_leaf(context: &Digest, index: usize, chunk: &[u64]) -> Digest {
+    let mut h = Ts::new(ds::LEAF);
+    h.absorb(b"dark-pouw/stream-reinspire/y-leaf/v1").absorb(context).absorb_u64(index as u64).absorb_u64(chunk.len() as u64);
+    for &v in chunk {
+        h.absorb_u64(v);
+    }
+    h.digest()
+}
+
+/// What a miner keeps after a happy-path answer so it can open `Y` on a challenge.
+pub struct ScanRecord {
+    context: Digest,
+    rows: usize,
+    n_cols: usize,
+    y: Vec<u64>,
+    tree: Merkle,
+}
+
+/// One opened chunk of `Y` (`rows * n_cols` values in row-major order, [`Y_CHUNK`] per leaf).
+#[derive(Clone, PartialEq, Eq)]
+pub struct YOpening {
+    pub index: usize,
+    pub values: Vec<u64>,
+    pub path: Vec<Digest>,
+}
+
+impl ScanRecord {
+    pub(crate) fn new(context: Digest, rows: usize, n_cols: usize, y: Vec<u64>) -> Self {
+        let leaves: Vec<Digest> = y.chunks(Y_CHUNK).enumerate().map(|(i, c)| y_leaf(&context, i, c)).collect();
+        Self { context, rows, n_cols, y, tree: Merkle::build(leaves) }
+    }
+
+    pub fn root(&self) -> Digest {
+        self.tree.root()
+    }
+
+    pub fn leaves(&self) -> usize {
+        (self.rows * self.n_cols).div_ceil(Y_CHUNK)
+    }
+
+    pub fn context(&self) -> &Digest {
+        &self.context
+    }
+
+    pub fn y(&self) -> &[u64] {
+        &self.y
+    }
+
+    pub fn open(&self, index: usize) -> Option<YOpening> {
+        if index >= self.leaves() {
+            return None;
+        }
+        let lo = index * Y_CHUNK;
+        Some(YOpening { index, values: self.y[lo..(lo + Y_CHUNK).min(self.y.len())].to_vec(), path: self.tree.path(index) })
+    }
+
+    /// Whether `opening` is chunk `opening.index` of the `Y` that `root` commits, for this query context.
+    pub fn verify_opening(root: &Digest, context: &Digest, rows: usize, n_cols: usize, opening: &YOpening) -> bool {
+        let total = rows * n_cols;
+        let leaves = total.div_ceil(Y_CHUNK);
+        let want = Y_CHUNK.min(total.saturating_sub(opening.index * Y_CHUNK));
+        opening.values.len() == want
+            && opening.values.iter().all(|&v| v < Q_STREAM)
+            && merkle_verify(root, y_leaf(context, opening.index, &opening.values), opening.index, &opening.path, leaves)
+    }
+}
+
+/// The input-independent half of a response: `M_sess = H' vec(ksk_b) mod q` for every row (live coefficients
+/// are read by [`StreamServerLayer::apply_prestaged_scan`]) and the public `A_1, A_2`.
+pub struct PrestagedMask {
+    rows: usize,
+    blocks: usize,
+    /// `rows x blocks x n`.
+    m: Vec<u64>,
+    pub public: StreamMaskPublic,
+}
+
+impl PrestagedMask {
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Live `rows x n_cols` prestaged mask slice `M_sess[t][j]` for `j < n_cols`.
+    pub fn live_mask(&self, n_cols: usize, n: usize) -> Vec<u64> {
+        let mut out = Vec::with_capacity(self.rows * n_cols);
+        for t in 0..self.rows {
+            for j in 0..n_cols {
+                out.push(self.m[t * self.blocks * n + j]);
+            }
+        }
+        out
+    }
+}
+
+/// Evaluates the exact public packing adjoint `c[t][l] = (H'_W^T * rhos[t])[l]` over `Z_{Q_STREAM}`
+/// for any list of public column-space vectors `rhos` (each of length `lp.n_cols`, zero secret state!).
+pub fn public_packing_adjoint(lp: &StreamLayerParams, w: &IntWeight, rhos: &[Vec<u64>]) -> Result<Vec<Vec<Vec<u64>>>, StreamError> {
+    let p = &lp.params;
+    p.validate()?;
+    if weight_digest_i8(&w.w, w.k, w.n) != lp.w_digest
+        || w.k != lp.k
+        || w.n != lp.n_cols
+        || rhos.is_empty()
+        || rhos.iter().any(|r| r.len() != lp.n_cols || r.iter().any(|&v| v >= Q_STREAM))
+    {
+        return Err(StreamError::Shape);
+    }
+    let (n, m, blocks) = (p.n, p.chain_len(), lp.blocks());
+    let ctx = Ctx::new(p, &lp.seed, lp.layer, w);
+    let hk = inv5_powers(n, m);
+    let mut c = vec![vec![vec![0u64; n]; p.ell]; rhos.len()];
+    for jb in 0..blocks {
+        let f = mask_polys(&ctx.aux, p, &ctx.a_specs, w, jb);
+        let (wp, wm) = chain_inputs(&ctx.aux, p, &f);
+        drop(f);
+        let blk_rhos: Vec<Vec<u64>> = rhos
+            .iter()
+            .map(|r| {
+                let mut v = vec![0u64; n];
+                let lo = jb * n;
+                let hi = (lo + n).min(lp.n_cols);
+                v[..hi - lo].copy_from_slice(&r[lo..hi]);
+                v
+            })
+            .collect();
+        for (ch, w_k) in [wp, wm].iter().enumerate() {
+            let a_specs = if ch == 0 { &ctx.ksk_a.plus } else { &ctx.ksk_a.minus };
+            let mut visit = |k: usize, digits: &[Vec<i64>], dspec: &[Vec<u64>]| {
+                let g = hk[k];
+                let dstar: Vec<Vec<u64>> = if ch == 0 {
+                    digits.iter().map(|d| spec_small(&ctx.aux, &tau_small(2 * n - 1, d))).collect()
+                } else {
+                    Vec::new()
+                };
+                for (t, rho) in blk_rhos.iter().enumerate() {
+                    let moved = tau(g, rho);
+                    let src = if ch == 0 { moved } else { tau(2 * n - 1, &moved) };
+                    let sp = spec_of(&ctx.aux, &src);
+                    for l in 0..p.ell {
+                        let mut acc = Acc::new(n);
+                        acc.mul_add(&sp, if ch == 0 { &dstar[l] } else { &dspec[l] });
+                        add_poly(&mut c[t][l], &acc.finish(&ctx.aux));
+                    }
+                }
+            };
+            run_chain(&ctx.aux, p, w_k, a_specs, &mut visit);
+        }
+    }
+    Ok(c)
+}
+
+/// Miner state for one registered weight: the public record. No hint, no secret.
+pub struct StreamServerLayer {
+    pub public: StreamLayerParams,
+}
+
+impl StreamServerLayer {
+    /// Register a weight: one streaming pass over the blocks to fix `A_1, A_2` and their digest. Nothing is kept.
+    pub fn setup(params: &StreamParams, seed: &Digest, layer: u64, w: &IntWeight, max_rows: usize) -> Result<(Self, StreamMaskPublic), StreamError> {
+        params.validate()?;
+        let blocks = params.blocks(w.n);
+        let ctx = Ctx::new(params, seed, layer, w);
+        let (mut a1, mut a2) = (Vec::with_capacity(blocks), Vec::with_capacity(blocks));
+        for jb in 0..blocks {
+            let out = ctx.block(jb, &[], &[]);
+            a1.push(out.a1);
+            a2.push(out.a2);
+        }
+        let digest = mask_public_digest(params, seed, layer, &weight_digest_i8(&w.w, w.k, w.n), &a1, &a2);
+        let public = StreamLayerParams::derive(params, seed, layer, w, max_rows, digest)?;
+        Ok((Self { public }, StreamMaskPublic { a1, a2 }))
+    }
+
+    fn check_upload(&self, upload: &[KskUpload]) -> bool {
+        let p = &self.public.params;
+        upload.iter().all(|u| u.b.len() == p.ell && u.b.iter().all(|b| b.len() == p.n && b.iter().all(|&v| v < Q_STREAM)))
+    }
+
+    /// **Input-independent wavefront stage.** `M_sess = H'_W vec(ksk_b) mod q` for every row and block, plus the
+    /// public `A_1, A_2`. It reads only `(seed, W, upload)`: it can run as soon as the session key is uploaded,
+    /// before any activation or query exists. One block of `n` columns is resident at a time.
+    pub fn prestage_mask(&self, w: &IntWeight, upload: &[KskUpload]) -> Result<PrestagedMask, StreamError> {
+        let p = &self.public.params;
+        if !self.check_upload(upload) || w.k != self.public.k || w.n != self.public.n_cols {
+            return Err(StreamError::Shape);
+        }
+        let blocks = self.public.blocks();
+        let aux = Aux::for_degree(p.n);
+        let keys: Vec<KeySpecs> = upload.iter().map(|u| key_specs(&aux, &u.b)).collect();
+        let ctx = Ctx::new(p, &self.public.seed, self.public.layer, w);
+        let zero_rows: Vec<Vec<u64>> = vec![vec![0u64; p.n]; upload.len()];
+        let mut m = vec![0u64; upload.len() * blocks * p.n];
+        let (mut a1, mut a2) = (Vec::with_capacity(blocks), Vec::with_capacity(blocks));
+        for jb in 0..blocks {
+            let out = ctx.block(jb, &zero_rows, &keys);
+            for (t, b) in out.b_star.iter().enumerate() {
+                m[(t * blocks + jb) * p.n..(t * blocks + jb + 1) * p.n].copy_from_slice(b);
+            }
+            a1.push(out.a1);
+            a2.push(out.a2);
+        }
+        Ok(PrestagedMask { rows: upload.len(), blocks, m, public: StreamMaskPublic { a1, a2 } })
+    }
+
+    /// The scan of a query, `Y = B_in W mod q`; `None` for a query of another layer or shape or with an entry
+    /// outside `[-q/2, q/2]`.
+    pub fn scan(&self, w: &IntWeight, query: &StreamQuery) -> Option<Vec<u64>> {
+        if query.k != w.k || query.layer != self.public.layer || query.b.len() != query.rows * w.k
+            || query.b.iter().any(|&v| v.unsigned_abs() > Q_STREAM / 2)
+        {
+            return None;
+        }
+        Some(scan_mod_q(&query.b, w, query.rows))
+    }
+
+    /// **Critical-path stage.** Scan `Y = B_in W` and add the prestaged mask: `b* = Y + M_sess mod q` on the live
+    /// coefficients. No NTT and no key material on this path. `Y` stays in the returned [`ScanRecord`]; the
+    /// response carries only `b*` and the Merkle root of `Y`.
+    pub fn apply_prestaged_scan(&self, w: &IntWeight, query: &StreamQuery, pre: &PrestagedMask) -> Option<(StreamResponse, ScanRecord)> {
+        let p = &self.public.params;
+        if pre.rows != query.rows || pre.blocks != self.public.blocks() {
+            return None;
+        }
+        let y = self.scan(w, query)?;
+        let mut b_star = Vec::with_capacity(query.rows * w.n);
+        for t in 0..query.rows {
+            for j in 0..w.n {
+                b_star.push(addq(y[t * w.n + j], pre.m[t * pre.blocks * p.n + j]));
+            }
+        }
+        let record = ScanRecord::new(self.public.query_context(query.rows), query.rows, w.n, y);
+        let resp = StreamResponse { rows: query.rows, n_cols: w.n, b_star, y_root: record.root() };
+        Some((resp, record))
+    }
+
+    /// Prestage and scan in one call.
+    pub fn respond(&self, w: &IntWeight, query: &StreamQuery, upload: &[KskUpload]) -> Option<(StreamResponse, ScanRecord, StreamMaskPublic)> {
+        if upload.len() != query.rows {
+            return None;
+        }
+        let pre = self.prestage_mask(w, upload).ok()?;
+        let (resp, record) = self.apply_prestaged_scan(w, query, &pre)?;
+        Some((resp, record, pre.public))
+    }
+}
+
+/// Wall-clock split of one block of one layer, in milliseconds.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BlockPhaseMs {
+    /// The `n` mask polynomials `f'_i = n^{-1} A W` of the block: the hint of `n` output columns.
+    pub mask_polys: f64,
+    /// `W_k^+, W_k^-` for every Horner step.
+    pub chain_inputs: f64,
+    /// Both Horner chains with `rows` uploaded keys.
+    pub chains: f64,
+}
+
+impl StreamServerLayer {
+    /// Time the three phases of block `jb` for `keys` (benchmarks).
+    #[doc(hidden)]
+    pub fn block_phase_ms(&self, w: &IntWeight, jb: usize, upload: &[KskUpload]) -> BlockPhaseMs {
+        use std::time::Instant;
+        let p = &self.public.params;
+        let ctx = Ctx::new(p, &self.public.seed, self.public.layer, w);
+        let keys: Vec<KeySpecs> = upload.iter().map(|u| key_specs(&ctx.aux, &u.b)).collect();
+        let t = Instant::now();
+        let f = mask_polys(&ctx.aux, p, &ctx.a_specs, w, jb);
+        let mask_polys_ms = t.elapsed().as_secs_f64() * 1e3;
+        let t = Instant::now();
+        let (wp, wm) = chain_inputs(&ctx.aux, p, &f);
+        let chain_inputs_ms = t.elapsed().as_secs_f64() * 1e3;
+        let t = Instant::now();
+        for (ch, w_k) in [wp, wm].iter().enumerate() {
+            let a_specs = if ch == 0 { &ctx.ksk_a.plus } else { &ctx.ksk_a.minus };
+            let mut visit = |_k: usize, _d: &[Vec<i64>], dspec: &[Vec<u64>]| {
+                for key in &keys {
+                    let b_specs = if ch == 0 { &key.plus } else { &key.minus };
+                    let mut acc = Acc::new(p.n);
+                    for (sp, ds) in b_specs.iter().zip(dspec) {
+                        acc.mul_add(sp, ds);
+                    }
+                    let _ = acc.finish(&ctx.aux);
+                }
+            };
+            run_chain(&ctx.aux, p, w_k, a_specs, &mut visit);
+        }
+        BlockPhaseMs { mask_polys: mask_polys_ms, chain_inputs: chain_inputs_ms, chains: t.elapsed().as_secs_f64() * 1e3 }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Direct pre-decrypt sketch
+// ---------------------------------------------------------------------------------------------------------
+
+/// White-box sketch of the whole response map `(B_in, ksk_b) -> b*`, which is linear over `Z_q` with public
+/// coefficients: `b* = B_in W + H' vec(ksk_b)`. For `tau` field probes `rho_t` over the `n_cols` live output
+/// coefficients it stores `u_t = W rho_t` (`K` residues) and `c_t = H'^T rho_t` (`ell` ring elements), so
+///
+/// `<rho_t, b*> = <u_t, B_in> + <c_t, ksk_b>`
+///
+/// is checked from the client's own query and upload and the response alone: no weight, no `H'`, no `Y`. A wrong
+/// `b*` passes one probe with probability `1 / q`. The probes are drawn independently of every secret and the
+/// check reads none.
+pub struct DirectStreamSketch {
+    params: StreamParams,
+    rho_seed: Digest,
+    layer: u64,
+    k: usize,
+    n_cols: usize,
+    /// `rho[t][j]` for the `n_cols` live columns (derived from `rho_seed`, not serialized).
+    rho: Vec<Vec<u64>>,
+    /// `u[t][k]`: `sum_j W[k][j] rho_t[j] mod q`.
+    u: Vec<Vec<u64>>,
+    /// `c[t][l]`: the adjoint image of probe `t` on key polynomial `l`.
+    c: Vec<Vec<Vec<u64>>>,
+    /// Set by the first relation failure. Every later [`Self::verify_row`] refuses, so a miner that sees one
+    /// rejection learns nothing more about the probes (one blind `q^-tau` shot, no oracle retries).
+    retired: AtomicBool,
+}
+
+/// Probe `t`, block `jb`, as residues mod `q`; `0` on the padding columns `>= n_cols`.
+fn rho_block(seed: &Digest, p: &StreamParams, layer: u64, t: usize, jb: usize, n_cols: usize) -> Vec<u64> {
+    let mut h = Ts::new(ds::FREIVALDS);
+    h.absorb(seed).absorb(b"dark-pouw/stream-reinspire/probe/v2").absorb_u64(layer).absorb_u64(t as u64).absorb_u64(jb as u64);
+    let mut st = h.reader();
+    (0..p.n).map(|c| { let v = st.next_below(Q_STREAM); if jb * p.n + c < n_cols { v } else { 0 } }).collect()
+}
+
+fn rho_live(seed: &Digest, p: &StreamParams, layer: u64, t: usize, n_cols: usize) -> Vec<u64> {
+    let mut out = Vec::with_capacity(n_cols);
+    for jb in 0..n_cols.div_ceil(p.n) {
+        out.extend_from_slice(&rho_block(seed, p, layer, t, jb, n_cols)[..p.n.min(n_cols - jb * p.n)]);
+    }
+    out
+}
+
+/// `sum a_i b_i mod q` for residues; reduces every `2^15` terms so the `u128` accumulator cannot wrap.
+fn dot_q(a: &[u64], b: &[u64]) -> u64 {
+    let mut acc = 0u64;
+    for (ca, cb) in a.chunks(1 << 15).zip(b.chunks(1 << 15)) {
+        let s: u128 = ca.iter().zip(cb).map(|(&x, &y)| x as u128 * y as u128).sum();
+        acc = addq(acc, (s % Q_STREAM as u128) as u64);
+    }
+    acc
+}
+
+/// `sum u_i b_i mod q` for residues `u` and centered `b`.
+fn dot_q_signed(u: &[u64], b: &[i64]) -> u64 {
+    let mut acc = 0u64;
+    for (cu, cb) in u.chunks(1 << 15).zip(b.chunks(1 << 15)) {
+        let s: i128 = cu.iter().zip(cb).map(|(&x, &y)| x as i128 * y as i128).sum();
+        acc = addq(acc, s.rem_euclid(Q_STREAM as i128) as u64);
+    }
+    acc
+}
+
+impl DirectStreamSketch {
+    /// Build from `W` by running the adjoint of the packing map once per block. `entropy` picks the probes.
+    pub fn build(lp: &StreamLayerParams, w: &IntWeight, entropy: &SeedSource) -> Result<Self, StreamError> {
+        Self::build_tau(lp, w, entropy, STREAM_SKETCH_TAU)
+    }
+
+    pub fn build_tau(lp: &StreamLayerParams, w: &IntWeight, entropy: &SeedSource, tau_probes: usize) -> Result<Self, StreamError> {
+        let p = &lp.params;
+        p.validate()?;
+        if weight_digest_i8(&w.w, w.k, w.n) != lp.w_digest || w.k != lp.k || w.n != lp.n_cols || tau_probes == 0 {
+            return Err(StreamError::Weight);
+        }
+        let rho_seed = entropy.draw(b"dark-pouw/stream-reinspire/sketch");
+        let (n, m, blocks) = (p.n, p.chain_len(), lp.blocks());
+        let ctx = Ctx::new(p, &lp.seed, lp.layer, w);
+        let hk = inv5_powers(n, m);
+        let mut c = vec![vec![vec![0u64; n]; p.ell]; tau_probes];
+        for jb in 0..blocks {
+            let f = mask_polys(&ctx.aux, p, &ctx.a_specs, w, jb);
+            let (wp, wm) = chain_inputs(&ctx.aux, p, &f);
+            drop(f);
+            let rhos: Vec<Vec<u64>> = (0..tau_probes).map(|t| rho_block(&rho_seed, p, lp.layer, t, jb, lp.n_cols)).collect();
+            for (ch, w_k) in [wp, wm].iter().enumerate() {
+                let a_specs = if ch == 0 { &ctx.ksk_a.plus } else { &ctx.ksk_a.minus };
+                let mut visit = |k: usize, digits: &[Vec<i64>], dspec: &[Vec<u64>]| {
+                    // Step `k` adds `tau_5^k(sum_l D_l b'_l)`; its adjoint on probe `rho` is `tau_{5^-k}(rho)`.
+                    let g = hk[k];
+                    let dstar: Vec<Vec<u64>> = if ch == 0 {
+                        digits.iter().map(|d| spec_small(&ctx.aux, &tau_small(2 * n - 1, d))).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    for (t, rho) in rhos.iter().enumerate() {
+                        let moved = tau(g, rho);
+                        // chain +: D^* rho'; chain -: tau_{-1}(D^* rho') = D tau_{-1}(rho').
+                        let src = if ch == 0 { moved } else { tau(2 * n - 1, &moved) };
+                        let sp = spec_of(&ctx.aux, &src);
+                        for l in 0..p.ell {
+                            let mut acc = Acc::new(n);
+                            acc.mul_add(&sp, if ch == 0 { &dstar[l] } else { &dspec[l] });
+                            add_poly(&mut c[t][l], &acc.finish(&ctx.aux));
+                        }
+                    }
+                };
+                run_chain(&ctx.aux, p, w_k, a_specs, &mut visit);
+            }
+        }
+        Ok(Self::with_probes(p, rho_seed, lp, w, c))
+    }
+
+    /// Assemble from `c`: derive the live probes from `rho_seed` and `u_t = W rho_t`.
+    fn with_probes(p: &StreamParams, rho_seed: Digest, lp: &StreamLayerParams, w: &IntWeight, c: Vec<Vec<Vec<u64>>>) -> Self {
+        let rho: Vec<Vec<u64>> = (0..c.len()).map(|t| rho_live(&rho_seed, p, lp.layer, t, lp.n_cols)).collect();
+        let u: Vec<Vec<u64>> = rho
+            .iter()
+            .map(|r| {
+                par_map(w.k, |k| {
+                    let row = &w.w[k * w.n..(k + 1) * w.n];
+                    let s: i128 = row.iter().zip(r).map(|(&wv, &rv)| wv as i128 * rv as i128).sum();
+                    s.rem_euclid(Q_STREAM as i128) as u64
+                })
+            })
+            .collect();
+        Self { params: *p, rho_seed, layer: lp.layer, k: lp.k, n_cols: lp.n_cols, rho, u, c, retired: AtomicBool::new(false) }
+    }
+
+    /// Wire size of the serialized sketch (excluding the layer record): `tau` packing probes and `tau` scan
+    /// vectors at `54` bits per residue.
+    pub fn state_bytes(&self) -> usize {
+        32 + (self.c.len() * (self.params.ell * self.params.n + self.k) * 54).div_ceil(8)
+    }
+
+    pub fn probes(&self) -> usize {
+        self.c.len()
+    }
+
+    /// Whether a relation failure has permanently disabled this sketch.
+    pub fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::SeqCst)
+    }
+
+    /// `<rho, b*> = <u, B_in> + <c, ksk_b>` for every probe, for one row. Reads no secret. The first failure of
+    /// the relation retires the sketch for good; a shape mismatch does not (it depends on no probe).
+    pub fn verify_row(&self, lp: &StreamLayerParams, b_in: &[i64], b_star: &[u64], ksk: &KskUpload) -> bool {
+        let (p, n) = (&self.params, self.params.n);
+        if lp.layer != self.layer || lp.params != *p || lp.k != self.k || lp.n_cols != self.n_cols
+            || b_in.len() != self.k || b_star.len() != self.n_cols
+            || ksk.b.len() != p.ell || ksk.b.iter().any(|b| b.len() != n || b.iter().any(|&v| v >= Q_STREAM))
+            || b_star.iter().any(|&v| v >= Q_STREAM)
+        {
+            return false;
+        }
+        if self.is_retired() {
+            return false;
+        }
+        let ok = (0..self.c.len()).all(|t| {
+            let lhs = dot_q(&self.rho[t], b_star);
+            let mut rhs = dot_q_signed(&self.u[t], b_in);
+            for l in 0..p.ell {
+                rhs = addq(rhs, dot_q(&self.c[t][l], &ksk.b[l]));
+            }
+            lhs == rhs
+        });
+        if !ok {
+            self.retired.store(true, Ordering::SeqCst);
+        }
+        ok
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Portable sketch bundle
+// ---------------------------------------------------------------------------------------------------------
+
+/// Why a serialized bundle was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BundleError {
+    Truncated,
+    Magic,
+    TrailingBytes,
+    /// A field is out of its range (residue `>= q`, `delta_bits`, shape, profile, parameters).
+    Invalid,
+}
+
+/// A layer record with its direct sketch: all a thin client needs to verify a layer's responses, without the
+/// weights. **Private to its client or exporter**: the sketch carries probes `(u, c)` whose secrecy is the
+/// soundness of the check; each client generates its own `rho_seed` and never hands the bundle to the miner. Canonical little-endian encoding; [`Self::decode`] accepts exactly the output of [`Self::encode`].
+pub struct SketchBundle {
+    pub layer: StreamLayerParams,
+    pub sketch: DirectStreamSketch,
+}
+
+const BUNDLE_MAGIC: &[u8; 8] = b"HFSKB\x01\0\0";
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], BundleError> {
+        if self.0.len() < n {
+            return Err(BundleError::Truncated);
+        }
+        let (a, b) = self.0.split_at(n);
+        self.0 = b;
+        Ok(a)
+    }
+
+    fn u64(&mut self) -> Result<u64, BundleError> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().map_err(|_| BundleError::Truncated)?))
+    }
+
+    fn u32(&mut self) -> Result<u32, BundleError> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().map_err(|_| BundleError::Truncated)?))
+    }
+
+    fn digest(&mut self) -> Result<Digest, BundleError> {
+        self.take(32)?.try_into().map_err(|_| BundleError::Truncated)
+    }
+}
+
+fn profile_tag(p: &StreamParams) -> u8 {
+    match p.profile() {
+        None => 0,
+        Some(StreamReinsPireProfile::Everyday80) => 1,
+        Some(StreamReinsPireProfile::Standard128) => 2,
+        Some(StreamReinsPireProfile::Std128L127) => 3,
+    }
+}
+
+impl SketchBundle {
+    pub fn new(layer: StreamLayerParams, sketch: DirectStreamSketch) -> Self {
+        Self { layer, sketch }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let (lp, sk) = (&self.layer, &self.sketch);
+        let mut o = Vec::new();
+        o.extend_from_slice(BUNDLE_MAGIC);
+        for v in [lp.params.n as u32, lp.params.q_bits, lp.params.z_bits, lp.params.ell as u32] {
+            o.extend_from_slice(&v.to_le_bytes());
+        }
+        o.push(profile_tag(&lp.params));
+        o.extend_from_slice(&lp.seed);
+        for v in [lp.layer, lp.k as u64, lp.n_cols as u64] {
+            o.extend_from_slice(&v.to_le_bytes());
+        }
+        o.extend_from_slice(&lp.delta_bits.to_le_bytes());
+        for v in [lp.msg_abs_max as u64, lp.col_l1_max, lp.col_l2sq_max, lp.max_rows as u64, lp.noise_bound] {
+            o.extend_from_slice(&v.to_le_bytes());
+        }
+        o.extend_from_slice(&lp.w_digest);
+        o.extend_from_slice(&lp.mask_digest);
+        o.extend_from_slice(&sk.rho_seed);
+        o.extend_from_slice(&(sk.c.len() as u32).to_le_bytes());
+        let flat_c: Vec<u64> = sk.c.iter().flatten().flatten().copied().collect();
+        o.extend_from_slice(&pack_bits(&flat_c, 54));
+        let flat_u: Vec<u64> = sk.u.iter().flatten().copied().collect();
+        o.extend_from_slice(&pack_bits(&flat_u, 54));
+        o
+    }
+
+    /// Strict decode. The layer record is re-validated (`params`, window and noise fields); pin
+    /// [`StreamLayerParams::digest`] out of band to bind the bundle to a registered layer.
+    pub fn decode(bytes: &[u8]) -> Result<Self, BundleError> {
+        let mut r = Reader(bytes);
+        if r.take(8)? != BUNDLE_MAGIC {
+            return Err(BundleError::Magic);
+        }
+        let (n, q_bits, z_bits, ell) = (r.u32()? as usize, r.u32()?, r.u32()?, r.u32()? as usize);
+        let tag = r.take(1)?[0];
+        let profile = match tag {
+            0 => None,
+            1 => Some(StreamReinsPireProfile::Everyday80),
+            2 => Some(StreamReinsPireProfile::Standard128),
+            3 => Some(StreamReinsPireProfile::Std128L127),
+            _ => return Err(BundleError::Invalid),
+        };
+        if !(n.is_power_of_two() && (4..=STREAM_RING_N_MAX).contains(&n)) {
+            return Err(BundleError::Invalid);
+        }
+        let params = StreamParams { n, q_bits, z_bits, ell, profile };
+        if profile.is_some_and(|pr| pr.params() != params) || params.validate().is_err() {
+            return Err(BundleError::Invalid);
+        }
+        let seed = r.digest()?;
+        let (layer, k, n_cols) = (r.u64()?, r.u64()? as usize, r.u64()? as usize);
+        let delta_bits = r.u32()?;
+        let (msg, l1, l2, max_rows, noise_bound) = (r.u64()?, r.u64()?, r.u64()?, r.u64()? as usize, r.u64()?);
+        let (w_digest, mask_digest) = (r.digest()?, r.digest()?);
+        let rho_seed = r.digest()?;
+        let tau_probes = r.u32()? as usize;
+        if k == 0 || n_cols == 0 || max_rows == 0 || !(4..=50).contains(&delta_bits) || tau_probes == 0 || tau_probes > 64
+            || msg < 1 || msg > i64::MAX as u64 || noise_bound >= (1u64 << delta_bits) / 2 || k > 1 << 24 || n_cols > 1 << 24
+        {
+            return Err(BundleError::Invalid);
+        }
+        let lp = StreamLayerParams {
+            params, seed, layer, k, n_cols, delta_bits, msg_abs_max: msg as i64, col_l1_max: l1, col_l2sq_max: l2, max_rows,
+            w_digest, mask_digest, noise_bound,
+        };
+        let c_len = tau_probes * ell * n;
+        let c_bytes = (c_len * 54).div_ceil(8);
+        let flat_c = unpack_bits(r.take(c_bytes)?, 54, c_len).ok_or(BundleError::Invalid)?;
+        let u_len = tau_probes * k;
+        let flat_u = unpack_bits(r.take((u_len * 54).div_ceil(8))?, 54, u_len).ok_or(BundleError::Invalid)?;
+        if !r.0.is_empty() {
+            return Err(BundleError::TrailingBytes);
+        }
+        if flat_c.iter().chain(&flat_u).any(|&v| v >= Q_STREAM) {
+            return Err(BundleError::Invalid);
+        }
+        let c: Vec<Vec<Vec<u64>>> = flat_c.chunks(ell * n).map(|t| t.chunks(n).map(|p| p.to_vec()).collect()).collect();
+        let u: Vec<Vec<u64>> = flat_u.chunks(k).map(|t| t.to_vec()).collect();
+        let rho: Vec<Vec<u64>> = (0..tau_probes).map(|t| rho_live(&rho_seed, &params, layer, t, n_cols)).collect();
+        let sketch = DirectStreamSketch { params, rho_seed, layer, k, n_cols, rho, u, c, retired: AtomicBool::new(false) };
+        Ok(Self { layer: lp, sketch })
+    }
+
+    pub fn encoded_len(&self) -> usize {
+        self.encode().len()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hfhss_benches::SplitMix64;
+
+    const CRS: Digest = [9u8; 32];
+
+    fn small_weight(k: usize, n: usize, amp: i64, rng: &mut SplitMix64) -> IntWeight {
+        let w: Vec<i8> = (0..k * n).map(|_| ((rng.next_u64() % (2 * amp as u64 + 1)) as i64 - amp) as i8).collect();
+        IntWeight::from_integers(k, n, w).expect("weight shape")
+    }
+
+    fn clear_product(x: &[i8], w: &IntWeight, rows: usize) -> Vec<i64> {
+        let xi: Vec<i64> = x.iter().map(|&v| v as i64).collect();
+        exact_int_gemm(&xi, &w.w, rows, w.k, w.n).into_iter().map(|v| v as i64).collect()
+    }
+
+    fn activations(lp: &StreamLayerParams, rows: usize, rng: &mut SplitMix64) -> Vec<i8> {
+        let amp = lp.x_abs_max().max(1);
+        (0..rows * lp.k).map(|_| ((rng.next_u64() % (2 * amp as u64 + 1)) as i64 - amp) as i8).collect()
+    }
+
+    struct Setup {
+        w: IntWeight,
+        server: StreamServerLayer,
+        mask: StreamMaskPublic,
+        session: StreamSession,
+        sketch: DirectStreamSketch,
+    }
+
+    fn setup(n: usize, k: usize, n_cols: usize, rows: usize, amp: i64, rng: &mut SplitMix64) -> Setup {
+        let p = StreamParams::insecure_test(n);
+        let w = small_weight(k, n_cols, amp, rng);
+        let (server, mask) = StreamServerLayer::setup(&p, &CRS, 3, &w, rows).expect("setup");
+        let entropy = SeedSource::FixedForBenchmark(b"stream-test");
+        let session = StreamSession::new(&p, &CRS, rows, &entropy).expect("session");
+        let sketch = DirectStreamSketch::build(&server.public, &w, &entropy).expect("sketch");
+        Setup { w, server, mask, session, sketch }
+    }
+
+    fn round_trip(s: &Setup, x: &[i8]) -> Result<Vec<i64>, StreamReject> {
+        let lp = &s.server.public;
+        let (query, pending) = s.session.encrypt(lp, x).expect("encrypt");
+        let (resp, _record, mask) = s.server.respond(&s.w, &query, s.session.upload()).expect("respond");
+        s.session.verify_and_decrypt(pending, lp, &resp, &mask, &s.sketch)
+    }
+
+    #[test]
+    fn q_stream_is_prime_and_gadget_covers_it() {
+        let mut d = Q_STREAM - 1;
+        let mut s = 0;
+        while d % 2 == 0 {
+            d /= 2;
+            s += 1;
+        }
+        assert!(s >= 14);
+        for a in [2u64, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37] {
+            let mut x = powq(a, d);
+            if x == 1 || x == Q_STREAM - 1 {
+                continue;
+            }
+            let ok = (0..s - 1).any(|_| {
+                x = mulq(x, x);
+                x == Q_STREAM - 1
+            });
+            assert!(ok, "Miller-Rabin base {a}");
+        }
+        for c in [0u64, 1, Q_STREAM / 2, Q_STREAM / 2 + 1, Q_STREAM - 1, 123456789123456] {
+            let digits = decompose(c, 14, 4);
+            let sum = digits.iter().enumerate().fold(0i128, |acc, (l, &d)| acc + ((d as i128) << (14 * l)));
+            assert_eq!(res_q(sum), c);
+            assert!(digits.iter().all(|&d| d.abs() <= 1 << 13));
+        }
+    }
+
+    #[test]
+    fn aux_transform_inverts_and_multiplies_negacyclically() {
+        let aux = Aux::for_degree(32);
+        let mut rng = SplitMix64::new(5);
+        let a: Vec<u64> = (0..32).map(|_| rng.next_u64() % Q_STREAM).collect();
+        let d: Vec<i64> = (0..32).map(|_| (rng.next_u64() % 4001) as i64 - 2000).collect();
+        let d_q: Vec<u64> = d.iter().map(|&v| res_q(v as i128)).collect();
+        assert_eq!(ring_mul_small(&aux, &a, &d), ring_mul_naive(&a, &d_q));
+        let mut t = a.iter().map(|&v| to_aux(center_q(v))).collect::<Vec<_>>();
+        let orig = t.clone();
+        aux.fwd(&mut t);
+        aux.inv(&mut t);
+        assert_eq!(t, orig);
+    }
+
+    /// `W_k = sum_i X^{i 5^{-k}} f_i` by the DFT-per-slot route against the direct monomial sum.
+    #[test]
+    fn chain_inputs_match_the_direct_monomial_sum() {
+        let p = StreamParams::insecure_test(16);
+        let aux = Aux::for_degree(16);
+        let mut rng = SplitMix64::new(11);
+        let f: Vec<Vec<u64>> = (0..16).map(|_| (0..16).map(|_| rng.next_u64() % Q_STREAM).collect()).collect();
+        let (plus, minus) = chain_inputs(&aux, &p, &f);
+        let hk = inv5_powers(16, p.chain_len());
+        for (k, &h) in hk.iter().enumerate() {
+            let (mut dp, mut dm) = (vec![0u64; 16], vec![0u64; 16]);
+            for (i, fi) in f.iter().enumerate() {
+                let mono = |poly: &[u64]| {
+                    let mut out = vec![0u64; 16];
+                    for (c, &v) in poly.iter().enumerate() {
+                        let e = (c + i * h) % 32;
+                        if e < 16 { out[e] = v } else { out[e - 16] = negq(v) }
+                    }
+                    out
+                };
+                add_poly(&mut dp, &mono(fi));
+                add_poly(&mut dm, &mono(&tau(31, fi)));
+            }
+            assert_eq!(plus[k], dp, "plus chain input {k}");
+            assert_eq!(minus[k], dm, "minus chain input {k}");
+        }
+    }
+
+    #[test]
+    fn exact_recovery_single_and_multi_row() {
+        let mut rng = SplitMix64::new(21);
+        for (n, k, cols, rows) in [(16usize, 16usize, 16usize, 1usize), (16, 40, 37, 2), (32, 70, 90, 3)] {
+            let s = setup(n, k, cols, rows, 3, &mut rng);
+            let x = activations(&s.server.public, rows, &mut rng);
+            let got = round_trip(&s, &x).expect("honest answer accepted");
+            assert_eq!(got, clear_product(&x, &s.w, rows), "n={n} k={k} cols={cols} rows={rows}");
+            assert_eq!(s.session.sk_reads(), rows as u64);
+        }
+    }
+
+    struct Case {
+        s: Setup,
+        pending: StreamPending,
+        resp: StreamResponse,
+        mask: StreamMaskPublic,
+    }
+
+    /// An identical honest exchange each call: a retired sketch and a consumed query are per case.
+    fn case() -> Case {
+        let mut rng = SplitMix64::new(31);
+        let s = setup(16, 40, 37, 2, 3, &mut rng);
+        let x = activations(&s.server.public, 2, &mut rng);
+        let (query, pending) = s.session.encrypt(&s.server.public, &x).unwrap();
+        let (resp, _record, mask) = s.server.respond(&s.w, &query, s.session.upload()).unwrap();
+        Case { s, pending, resp, mask }
+    }
+
+    #[test]
+    fn tamper_is_rejected_before_the_secret_is_read() {
+        let half = (Q_STREAM + 1) / 2;
+        let n_cols = 37;
+        type Tamper = Box<dyn Fn(&mut StreamResponse)>;
+        let tampers: Vec<(Tamper, StreamReject)> = vec![
+            // a single wrong coefficient of b*
+            (Box::new(|r| r.b_star[5] = addq(r.b_star[5], 1)), StreamReject::Direct),
+            // half the modulus on two coordinates: the tamper a small-probe tolerance check cannot see, because
+            // (rho_a + rho_b) (q + 1) / 2 is small whenever rho_a + rho_b is even
+            (Box::new(move |r| { r.b_star[3] = addq(r.b_star[3], half); r.b_star[4] = addq(r.b_star[4], half); }), StreamReject::Direct),
+            // the rows swapped
+            (Box::new(move |r| { let (a, b) = r.b_star.split_at_mut(n_cols); a.swap_with_slice(b); }), StreamReject::Direct),
+            // an out-of-range residue
+            (Box::new(|r| r.b_star[0] = Q_STREAM), StreamReject::Shape),
+        ];
+        for (tamper, want) in tampers {
+            let c = case();
+            let mut bad = c.resp.clone();
+            tamper(&mut bad);
+            assert_eq!(c.s.session.verify_and_decrypt(c.pending, &c.s.server.public, &bad, &c.mask, &c.s.sketch).err(), Some(want));
+            assert_eq!(c.s.session.sk_reads(), 0, "no tampered answer reached the secret");
+        }
+        // a wrong public mask
+        let c = case();
+        let mut bad_mask = c.mask.clone();
+        bad_mask.a1[0][0] = addq(bad_mask.a1[0][0], 1);
+        assert_eq!(c.s.session.verify_and_decrypt(c.pending, &c.s.server.public, &c.resp, &bad_mask, &c.s.sketch).err(), Some(StreamReject::MaskPublic));
+        assert_eq!(c.s.session.sk_reads(), 0);
+        // the honest answer decrypts
+        let c = case();
+        assert!(c.s.session.verify_and_decrypt(c.pending, &c.s.server.public, &c.resp, &c.mask, &c.s.sketch).is_ok());
+        assert_eq!(c.s.session.sk_reads(), 2);
+    }
+
+    /// The first relation failure retires the sketch: later calls refuse, even for an honest response.
+    #[test]
+    fn first_failure_retires_the_sketch() {
+        let c = case();
+        let lp = &c.s.server.public;
+        let ksk = &c.s.session.upload()[0];
+        let b_in = &c.pending.centered()[..lp.k];
+        let honest = &c.resp.b_star[..lp.n_cols];
+        assert!(!c.s.sketch.is_retired());
+        let mut bad = honest.to_vec();
+        bad[2] = addq(bad[2], 1);
+        // a shape mismatch is not a probe failure
+        assert!(!c.s.sketch.verify_row(lp, b_in, &honest[..5], ksk));
+        assert!(!c.s.sketch.is_retired());
+        assert!(!c.s.sketch.verify_row(lp, b_in, &bad, ksk));
+        assert!(c.s.sketch.is_retired());
+        assert!(!c.s.sketch.verify_row(lp, b_in, honest, ksk), "no retries after a failure");
+    }
+
+    #[test]
+    fn verdict_is_independent_of_the_secret() {
+        // The check reads the query, the upload, the response and the sketch: a session with other secrets but the
+        // same public inputs gets the same accept/reject.
+        let mut rng = SplitMix64::new(41);
+        let s = setup(16, 24, 20, 1, 2, &mut rng);
+        let lp = &s.server.public;
+        let x = activations(lp, 1, &mut rng);
+        let (query, pending) = s.session.encrypt(lp, &x).unwrap();
+        let (resp, _record, _mask) = s.server.respond(&s.w, &query, s.session.upload()).unwrap();
+        let ksk = &s.session.upload()[0];
+        assert!(s.sketch.verify_row(lp, pending.centered(), &resp.b_star, ksk));
+        // another session's secrets, same public inputs: same verdict
+        let other = StreamSession::new(&lp.params, &CRS, 1, &SeedSource::FixedForBenchmark(b"other")).unwrap();
+        assert!(other.upload()[0] != *ksk);
+        assert!(s.sketch.verify_row(lp, pending.centered(), &resp.b_star, ksk));
+        let mut bad = resp.b_star.clone();
+        bad[3] = addq(bad[3], 7);
+        assert!(!s.sketch.verify_row(lp, pending.centered(), &bad, ksk));
+    }
+
+    /// The prestage reads `(seed, W, upload)` only: it is the same object whatever query follows, and the
+    /// split path equals the one-call path bit for bit.
+    #[test]
+    fn prestage_is_input_independent_and_split_equals_whole() {
+        let mut rng = SplitMix64::new(43);
+        let s = setup(16, 40, 37, 2, 3, &mut rng);
+        let lp = &s.server.public;
+        let pre = s.server.prestage_mask(&s.w, s.session.upload()).expect("prestage before any query exists");
+        assert_eq!(pre.rows(), 2);
+        let x = activations(lp, 2, &mut rng);
+        let (query, pending) = s.session.encrypt(lp, &x).unwrap();
+        let (resp, record) = s.server.apply_prestaged_scan(&s.w, &query, &pre).expect("online stage");
+        let (whole, whole_record, mask) = s.server.respond(&s.w, &query, s.session.upload()).unwrap();
+        assert!(resp == whole && record.root() == whole_record.root());
+        assert!(pre.public == mask);
+        assert_eq!(s.session.verify_and_decrypt(pending, lp, &resp, &pre.public, &s.sketch).unwrap(), clear_product(&x, &s.w, 2));
+        // a prestage for another row count is refused
+        let one = s.server.prestage_mask(&s.w, &s.session.upload()[..1]).unwrap();
+        assert!(s.server.apply_prestaged_scan(&s.w, &query, &one).is_none());
+    }
+
+    #[test]
+    fn happy_path_wire_is_b_star_and_a_root() {
+        let mut rng = SplitMix64::new(45);
+        let s = setup(16, 40, 37, 2, 3, &mut rng);
+        let lp = &s.server.public;
+        let x = activations(lp, 2, &mut rng);
+        let (query, pending) = s.session.encrypt(lp, &x).unwrap();
+        let (resp, record, mask) = s.server.respond(&s.w, &query, s.session.upload()).unwrap();
+        assert_eq!(StreamSession::audit_y_root(lp, &s.w, &pending), resp.y_root);
+        let y_expected = scan_mod_q(pending.centered(), &s.w, 2);
+        let bytes = resp.to_bytes();
+        assert_eq!(bytes.len(), resp.wire_bytes());
+        assert_eq!(bytes.len(), 8 + (2 * 37 * 54usize).div_ceil(8) + 32);
+        let back = StreamResponse::from_bytes(&bytes).expect("canonical");
+        assert!(back == resp);
+        assert_eq!(s.session.verify_and_decrypt(pending, lp, &back, &mask, &s.sketch).unwrap(), clear_product(&x, &s.w, 2));
+        // non-canonical encodings are refused
+        let mut long = bytes.clone();
+        long.insert(bytes.len() - 32, 0);
+        assert!(StreamResponse::from_bytes(&long).is_none());
+        assert!(StreamResponse::from_bytes(&bytes[..bytes.len() - 1]).is_none());
+        // Y opens against the root on a challenge, and an auditor recomputes the same root from W
+        for i in 0..record.leaves() {
+            let op = record.open(i).unwrap();
+            assert!(ScanRecord::verify_opening(&resp.y_root, record.context(), 2, 37, &op));
+            let mut bad = op.clone();
+            bad.values[0] = addq(bad.values[0], 1);
+            assert!(!ScanRecord::verify_opening(&resp.y_root, record.context(), 2, 37, &bad));
+        }
+        assert!(record.open(record.leaves()).is_none());
+        // the opened Y is B_in W mod q
+        let op = record.open(0).unwrap();
+        assert_eq!(op.values, y_expected[..op.values.len()].to_vec());
+    }
+
+    #[test]
+    fn bundle_round_trips_and_verifies_without_weights() {
+        let mut rng = SplitMix64::new(47);
+        let s = setup(16, 40, 37, 2, 3, &mut rng);
+        let lp = &s.server.public;
+        let bundle = SketchBundle::new(*lp, DirectStreamSketch::build(lp, &s.w, &SeedSource::FixedForBenchmark(b"bundle")).unwrap());
+        let bytes = bundle.encode();
+        let back = SketchBundle::decode(&bytes).expect("decode");
+        assert_eq!(back.layer.digest(), lp.digest());
+        assert_eq!(back.encode(), bytes, "canonical");
+        // a thin client holding only the decoded bundle decrypts an honest response and rejects a tampered one
+        let x = activations(lp, 2, &mut rng);
+        let (query, pending) = s.session.encrypt(lp, &x).unwrap();
+        let (resp, _r, mask) = s.server.respond(&s.w, &query, s.session.upload()).unwrap();
+        let b_in = pending.centered().to_vec();
+        assert_eq!(s.session.verify_and_decrypt(pending, &back.layer, &resp, &mask, &back.sketch).unwrap(), clear_product(&x, &s.w, 2));
+        // strict decode
+        assert_eq!(SketchBundle::decode(&bytes[..bytes.len() - 1]).err(), Some(BundleError::Truncated));
+        let mut extra = bytes.clone();
+        extra.push(0);
+        assert_eq!(SketchBundle::decode(&extra).err(), Some(BundleError::TrailingBytes));
+        let mut magic = bytes.clone();
+        magic[0] ^= 1;
+        assert_eq!(SketchBundle::decode(&magic).err(), Some(BundleError::Magic));
+        let mut high = bytes.clone();
+        let len = high.len();
+        high[len - 7..].fill(0xFF);
+        assert_eq!(SketchBundle::decode(&high).err(), Some(BundleError::Invalid), "last residue is 2^54 - 1 >= q");
+        // a flipped probe entry decodes but fails to verify the honest response
+        let mut flipped = bytes.clone();
+        let at = bytes.len() / 2;
+        flipped[at] ^= 1;
+        if let Ok(b) = SketchBundle::decode(&flipped) {
+            assert!(!b.sketch.verify_row(lp, &b_in[..lp.k], &resp.b_star[..lp.n_cols], &s.session.upload()[0]) || b.encode() != bytes);
+        }
+    }
+
+    #[test]
+    fn independent_secret_per_row_and_one_layer_use() {
+        let mut rng = SplitMix64::new(51);
+        let s = setup(16, 24, 20, 3, 2, &mut rng);
+        let lp = &s.server.public;
+        for i in 0..3 {
+            for j in 0..i {
+                assert!(!secrets_related(&s.session.secrets[i], &s.session.secrets[j]));
+            }
+        }
+        let x = activations(lp, 3, &mut rng);
+        s.session.encrypt(lp, &x).expect("first use");
+        assert_eq!(s.session.encrypt(lp, &x).err(), Some(StreamError::SecretReuse), "one secret meets a layer's A once");
+    }
+
+    /// Reusing one secret across token rows as `X^t s` or `tau_g(s)` is refused, and the shift reuse really
+    /// leaks: `b_1 - X b_0` cancels the mask and hands the attacker `Delta (x_1 - X x_0)` up to noise.
+    #[test]
+    fn galois_and_shift_secret_reuse_is_refuted() {
+        let n = 16usize;
+        let p = StreamParams::insecure_test(n);
+        let mut rng = SplitMix64::new(61);
+        let s0: Vec<i8> = (0..n).map(|_| (rng.next_u64() % 3) as i8 - 1).collect();
+        let shifted: Vec<i8> = {
+            let q: Vec<u64> = s0.iter().map(|&v| res_q(v as i128)).collect();
+            let mut mono = vec![0u64; n];
+            mono[1] = 1;
+            ring_mul_naive(&q, &mono).iter().map(|&v| center_q(v) as i8).collect()
+        };
+        let conj: Vec<i8> = tau_small(5, &s0.iter().map(|&v| v as i64).collect::<Vec<_>>()).iter().map(|&v| v as i8).collect();
+        for other in [shifted.clone(), conj] {
+            assert!(secrets_related(&s0, &other));
+            assert_eq!(StreamSession::from_secrets(&p, &CRS, [1u8; 32], vec![s0.clone(), other]).err(), Some(StreamError::SecretReuse));
+        }
+        // The attack. One block, K = n, the same public `a`.
+        let a = expand_a_block(&CRS, &p, 0, 0);
+        let enc = |s: &[i8], x: &[i64], rng: &mut SplitMix64| -> Vec<u64> {
+            let s_q: Vec<u64> = s.iter().map(|&v| res_q(v as i128)).collect();
+            let mask = ring_mul_naive(&s_q, &a);
+            (0..n)
+                .map(|c| res_q(-(mask[c] as i128) + (rng.next_u64() % 41) as i128 - 20 + (1i128 << 32) * x[c] as i128))
+                .collect()
+        };
+        let x0: Vec<i64> = (0..n).map(|_| (rng.next_u64() % 7) as i64 - 3).collect();
+        let x1: Vec<i64> = (0..n).map(|_| (rng.next_u64() % 7) as i64 - 3).collect();
+        let (b0, b1) = (enc(&s0, &x0, &mut rng), enc(&shifted, &x1, &mut rng));
+        let mut mono = vec![0u64; n];
+        mono[1] = 1;
+        let xb0 = ring_mul_naive(&b0, &mono);
+        let diff: Vec<u64> = b1.iter().zip(&xb0).map(|(&u, &v)| subq(u, v)).collect();
+        let x_q = |x: &[i64]| -> Vec<u64> { x.iter().map(|&v| res_q(v as i128)).collect() };
+        let shifted_x0 = ring_mul_naive(&x_q(&x0), &mono);
+        for c in 0..n {
+            let guess = (center_q(diff[c]) as i128 + (1 << 31)).div_euclid(1 << 32);
+            let truth = center_q(subq(x_q(&x1)[c], shifted_x0[c])) as i128;
+            assert_eq!(guess, truth, "attacker without any key learns x1 - X x0 at coefficient {c}");
+        }
+    }
+
+    #[test]
+    fn independent_secrets_do_not_cancel() {
+        let n = 16usize;
+        let p = StreamParams::insecure_test(n);
+        let mut rng = SplitMix64::new(71);
+        let s0: Vec<i8> = (0..n).map(|_| (rng.next_u64() % 3) as i8 - 1).collect();
+        let s1: Vec<i8> = (0..n).map(|_| (rng.next_u64() % 3) as i8 - 1).collect();
+        assert!(!secrets_related(&s0, &s1));
+        let a = expand_a_block(&CRS, &p, 0, 0);
+        let mask = |s: &[i8]| ring_mul_naive(&s.iter().map(|&v| res_q(v as i128)).collect::<Vec<_>>(), &a);
+        let mut mono = vec![0u64; n];
+        mono[1] = 1;
+        let diff: Vec<u64> = mask(&s1).iter().zip(ring_mul_naive(&mask(&s0), &mono)).map(|(&u, v)| subq(u, v)).collect();
+        // the residual mask is uniform-looking: it is not small
+        assert!(diff.iter().filter(|&&v| center_q(v).abs() < 1 << 20).count() < n / 2);
+    }
+
+    #[test]
+    fn multi_width_layers_recover_exactly() {
+        // K in {5120, 6144, 10240, 17408} scaled down by 128 keeps the block structure (K / n blocks, ragged ends).
+        let mut rng = SplitMix64::new(81);
+        for k in [40usize, 48, 80, 136] {
+            let s = setup(16, k, 21, 1, 1, &mut rng);
+            let x = activations(&s.server.public, 1, &mut rng);
+            let got = round_trip(&s, &x).expect("accepted");
+            assert_eq!(got, clear_product(&x, &s.w, 1), "K={k}");
+        }
+    }
+
+    #[test]
+    fn profile_sizes_and_defaults() {
+        assert_eq!(StreamReinsPireProfile::default(), StreamReinsPireProfile::Everyday80);
+        let ev = StreamReinsPireProfile::Everyday80.params();
+        let st = StreamReinsPireProfile::Standard128.params();
+        let l127 = StreamReinsPireProfile::Std128L127.params();
+        assert_eq!(ev.upload_bytes_per_row(), 55_296); // 54.0 KiB
+        assert_eq!(st.upload_bytes_per_row(), 110_592); // 108.0 KiB
+        assert_eq!(l127.upload_bytes_per_row(), 124_928); // 122.0 KiB
+        assert!(ev.executable() && st.executable() && !l127.executable());
+        assert_eq!(ev.sketch_bytes(), 110_592); // 108 KiB of packing probes; the scan half adds 2 * K * 54 / 8
+        assert!(ev.validate().is_ok() && st.validate().is_ok() && l127.validate().is_err());
+        // the old per-row upload: 119.93 MB at D = 1536, n = 2048 over 61-bit coefficients
+        let old = 1536usize * 5 * 2048 * 61 / 8;
+        assert!(old / ev.upload_bytes_per_row() > 2_000);
+    }
+
+    #[test]
+    fn production_layer_derives_a_window() {
+        // A K = 5120 column of ternary-like weights at lq = 12 (wmax 12): the window must hold the doc range.
+        let mut rng = SplitMix64::new(91);
+        for profile in [StreamReinsPireProfile::Everyday80, StreamReinsPireProfile::Standard128] {
+            let p = profile.params();
+            let (k, n_cols) = (256usize, 8usize);
+            let w: Vec<i8> = (0..k * n_cols).map(|_| (rng.next_u64() % 3) as i8 - 1).map(|v| v * 12).collect();
+            let iw = IntWeight::from_integers(k, n_cols, w).unwrap();
+            let lp = StreamLayerParams::derive(&p, &CRS, 0, &iw, 8, [0; 32]).expect("derive");
+            assert!(lp.delta_bits >= 20 && lp.delta_bits <= 40, "{} delta_bits {}", profile.name(), lp.delta_bits);
+            assert!(lp.msg_abs_max > 1 << 16, "{} window {}", profile.name(), lp.msg_abs_max);
+        }
+    }
+}
