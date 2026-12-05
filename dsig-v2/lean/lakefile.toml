@@ -1,0 +1,27 @@
+name = "dsig"
+version = "0.1.0"
+defaultTargets = ["Dsig", "dsig-emit"]
+
+[[lean_lib]]
+name = "Dsig"
+globs = ["Dsig", "Dsig.+"]
+
+[[lean_exe]]
+name = "dsig-emit"
+root = "Main"
+
+[[lean_exe]]
+name = "hg-emit"
+root = "HgEmit"
+
+[[lean_exe]]
+name = "dsig-satcheck"
+root = "SatCheck"
+
+[[lean_exe]]
+name = "dsig-wiringkat"
+root = "WiringKat"
+
+[[lean_exe]]
+name = "dsigc"
+root = "Dsigc"

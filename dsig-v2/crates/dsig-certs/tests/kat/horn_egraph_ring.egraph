@@ -1,0 +1,7 @@
+egraph v1
+log_rows 7
+log_range 6
+rule (1 ?0 (leaf 0)) = ?0
+rule (2 ?0 (leaf 1)) = ?0
+rule (1 ?0 ?1) = (1 ?1 ?0)
+rule (2 ?0 (1 ?1 ?2)) = (1 (2 ?0 ?1) (2 ?0 ?2))

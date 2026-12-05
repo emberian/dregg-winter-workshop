@@ -1,0 +1,22 @@
+[package]
+name = "dsig-compress"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Outer Akita/LaBRADOR wrap of a committed Keccak-GKR: lattice bit commitment, parity bridge from GF(2^320) to Fp61, one linear-form opening."
+
+[features]
+# Count the verifier's field multiplications and permutations (`dsig_field::opcount`).
+opcount = ["dsig-field/opcount", "dsig-binfield/opcount"]
+
+[dependencies]
+dsig-field = { path = "../dsig-field" }
+dsig-binfield = { path = "../dsig-binfield" }
+dsig-keccak-gkr = { path = "../dsig-keccak-gkr" }
+dsig-lattice-pcs = { path = "../dsig-lattice-pcs" }
+dsig-ring-switch = { path = "../dsig-ring-switch" }
+dsig-agg = { path = "../dsig-agg" }
+
+[lints]
+workspace = true

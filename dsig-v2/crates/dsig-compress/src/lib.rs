@@ -1,0 +1,39 @@
+//! `dsig-compress`: an outer `Akita` / `LaBRADOR` wrap for proofs whose bulk is the opening of
+//! one committed bit table.
+//!
+//! The wired `Keccak-GKR` proofs of `dsig-agg` (the leanXMSS aggregate) commit their
+//! `Input || Output` bit table in `BinPcs` and end in a `BinPcs` opening, which is most of the
+//! proof. [`wrap`] commits the same table as an `Akita` bit column instead and replaces the
+//! opening by three steps on one transcript:
+//!
+//! * [`batch`]: the `GF(2^320)` claims on the table (two GKR boundaries and the wiring claim)
+//!   become one claim at a fresh point, by a degree-2 sumcheck;
+//! * [`bridge`]: that claim crosses to `Fp61` as integer counts whose parities are checked in
+//!   `GF(2^320)` and whose values are bound by one linear form on the committed bits;
+//! * the linear form is opened on the `Akita` commitment by
+//!   [`dsig_lattice_pcs::prover::prove_open_linear`], which also proves the column is boolean.
+//!
+//! [`leanxmss`] is the leanXMSS aggregate over this wrap.
+//!
+//! # What this is and is not
+//!
+//! The inner `Keccak-GKR` and wiring transcripts are shipped as they are: the wrap replaces the
+//! table's polynomial commitment and opening, and does not verify the inner transcript inside
+//! another proof. It is not zero knowledge (see [`wrap`]).
+
+#![deny(warnings)]
+
+pub mod batch;
+pub mod bridge;
+pub mod leanxmss;
+pub mod wrap;
+
+pub use batch::{BatchError, BatchProof, BinClaim, prove_batch, verify_batch};
+pub use bridge::{
+    BridgeClaim, BridgeError, BridgeProof, prove_bridge, prove_bridge_with_masks,
+    sample_bridge_masks, verify_bridge,
+};
+pub use wrap::{
+    WrapError, WrapParams, WrappedBytes, WrappedProof, prove_wrapped, prove_wrapped_with_rng,
+    verify_wrapped,
+};

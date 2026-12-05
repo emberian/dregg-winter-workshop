@@ -1,0 +1,1297 @@
+//! Packed 1-bit-per-bit Binary Polynomial Commitment Scheme (`BinPcs`) over `(GF2_64, BinExt)`
+//! with 50-byte `TurboSHAKE256` Octopus-deduplicated Merkle openings.
+//!
+//! **Zero-knowledge boundary**: `BinPcs` is a **non-ZK** public/coprocessor commitment scheme (opened
+//! `GF2_64` code fibers are deterministic Reed–Solomon evaluations of the packed bit table). Private
+//! witness tables that require honest-verifier zero knowledge use `dsig-whir` (`zk = true`) paired
+//! with `dsig-piop::prove_zk`.
+//!
+//! # Protocol ([LCH14] + [ZCF23] BaseFold + [DP24] Ring-Switching)
+//!
+//! 1. **Bit-level packing (1 bit = 1 bit)**: A Boolean hypercube table `m : {0, 1}^n -> F_2`
+//!    (`n >= 13`) is stored natively as `2^(n - 6)` `u64` words (`P : {0, 1}^(n - 6) -> GF2_64`,
+//!    where `P(y) = sum_{u=0..63} m(u, y) X^u`).
+//! 2. **Lin–Chung–Han Additive Reed–Solomon BaseFold Commitment**: `P`'s multilinear monomial
+//!    coefficients (via [`mobius_gf64`]) are evaluated on the standard `F_2`-linear subspace
+//!    `U^(0) = span(1, X, ..., X^(d-1))` (`d = (n - 6) + log_inv_rate`) in the Novel Polynomial
+//!    Basis, yielding a genuine `[2^d, 2^(n-6), 2^d - 2^(n-6) + 1]` MDS Reed–Solomon codeword over
+//!    `GF2_64`. Contiguous fibers of `2^fold` symbols are committed into a 50-byte `TurboSHAKE256`
+//!    Merkle tree.
+//! 3. **Ring-Switching ([DP24] §4)**: To open `K` multilinear bit claims `m~(z^(i)_lo, z^(i)_hi) = v^(i)`,
+//!    the prover sends `s^(i) in E^64` (`s^(i)_u = m~(u, z^(i)_hi)`). The verifier checks
+//!    `<s^(i), eq(z^(i)_lo, .)> = v^(i)`, draws `eta, alpha in E`, and checks the 320 `GF2_64`
+//!    basis projections via one `(n - 6)`-round degree-2 sumcheck on `sum_y P(y) * W(y) = sigma`,
+//!    where `W(y) = phi_alpha(sum_i eta^i eq(z^(i)_hi, y))` is evaluated at the final point `r''`
+//!    by the verifier in `O(n)` steps via the factored rank-1 tensor in `E (x)_{F_2} E`.
+//! 4. **Lockstep BaseFold**: Opening `P~(r'') = p_eval` runs BaseFold at rate `rho = 2^-log_inv_rate`
+//!    with Merkle trees every `fold` steps down to `FINAL_VARS = 6` (`64` final `BinExt` coeffs)
+//!    and one correlated Octopus-deduplicated query phase of `queries` trajectories.
+
+use dsig_field::keccak::Digest;
+use dsig_field::par;
+
+use crate::ext::{BIN_EXT_BYTES, BIN_FIELD_BITS, BinExt};
+use crate::gf64::GF2_64;
+use crate::merkle::{MerkleTree, hash_leaf_ext, hash_leaf_gf64, hash_leaves, root_from_opening};
+use crate::poly::{StreamingEq, eq_table, fold, fold_gf64, mobius_gf64};
+use crate::transcript::BinTranscript;
+
+pub const FINAL_VARS: usize = 6;
+const QROM_RBR_CONST: f64 = 8.322;
+const QROM_MERKLE_CONST: f64 = 12.640;
+const QROM_SLACK: f64 = 0.023;
+const LOG_QUERY_BUDGET: f64 = 64.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinTarget {
+    /// 128-bit `[CDHZ25]` multi-round QROM soundness at `t = 2^64` queries (unique decoding).
+    Qrom128,
+    /// 128-bit classical ROM soundness (unique decoding, apples-to-apples with 128-bit STARKs).
+    Classical128,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BinPcsParams {
+    pub bit_vars: usize,
+    pub word_vars: usize,
+    pub log_inv_rate: usize,
+    pub fold: usize,
+    pub fold_schedule: Vec<usize>,
+    pub queries: usize,
+    pub target: BinTarget,
+    pub rbr_bits: f64,
+    pub qrom_bits: f64,
+    pub classical_bits: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BinPcsError {
+    Size,
+    Claims,
+    RingSwitch,
+    RingSumcheck,
+    BaseFoldSumcheck,
+    FinalPoly,
+    Merkle { tree: usize },
+    FoldConsistency { tree: usize },
+    Shape,
+}
+
+fn sum_bits(a: f64, b: f64) -> f64 {
+    let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+    if hi == f64::INFINITY {
+        return lo;
+    }
+    lo - (1.0 + (lo - hi).exp2()).log2()
+}
+
+fn qrom_bits_at(rbr: f64, k: usize) -> f64 {
+    let pair = 2.0 * LOG_QUERY_BUDGET + (2.0 * k as f64 + 1.0) * (-LOG_QUERY_BUDGET).exp2() * std::f64::consts::LOG2_E;
+    let rbr_term = rbr - QROM_RBR_CONST - pair;
+    let merkle_term = 400.0 - QROM_MERKLE_CONST - 3.0 * LOG_QUERY_BUDGET;
+    sum_bits(rbr_term, merkle_term) - QROM_SLACK
+}
+
+/// Classical ROM soundness at `t = 2^LOG_QUERY_BUDGET` queries (`t * eps_RBR + 4 * t^2 / 2^400`),
+/// matching `dsig_whir::schedule::classical_bits`.
+fn classical_bits_at(rbr: f64) -> f64 {
+    sum_bits(rbr - LOG_QUERY_BUDGET, 400.0 - 2.0 - 2.0 * LOG_QUERY_BUDGET)
+}
+
+/// The proximity radius `BinPcs` is analysed at: the unique-decoding radius `(1 - rho) / 2`,
+/// where `[BCIKS20]` Theorem 1.4 bounds mutual correlated agreement on lines by `n / |E|` over
+/// every field, characteristic 2 and additive domains included. It is below the Johnson radius
+/// `1 - sqrt(rho)` at every supported rate. Nothing beyond Johnson may be used here: on additive
+/// domains in a proper subfield of the challenge field, the case of `GF(2^64)` domains and
+/// `GF(2^320)` challenges, Dao-Kominers-Thaler-Zheng (ePrint 2026/2424, Lean-checked) give
+/// `(N - 1)(N - 2)/6` exceptional challenges at the Johnson threshold itself (rate 1/16) and
+/// superpolynomial exceptions below it on dense domains.
+pub fn proximity_radius(log_inv_rate: usize) -> f64 {
+    (1.0 - 0.5f64.powi(log_inv_rate as i32)) * 0.5
+}
+
+impl BinPcsParams {
+    pub fn new(bit_vars: usize, log_inv_rate: usize, fold: usize, target: BinTarget) -> Result<Self, BinPcsError> {
+        if !(1..=4).contains(&log_inv_rate) || !(2..=6).contains(&fold)
+            || !(6 + FINAL_VARS + 1..=66 - log_inv_rate).contains(&bit_vars) {
+            return Err(BinPcsError::Size);
+        }
+        let word_vars = bit_vars - 6;
+        let total_folds = word_vars - FINAL_VARS;
+        let num_trees = total_folds.div_ceil(fold);
+        let mut fold_schedule = vec![fold; num_trees];
+        fold_schedule[num_trees - 1] = total_folds - fold * (num_trees - 1);
+
+        let per_query_bits = -(1.0 - proximity_radius(log_inv_rate)).log2();
+        let challenge_rounds = 4 + 2 * word_vars + num_trees;
+        let mca_bits = BIN_FIELD_BITS - (word_vars + log_inv_rate) as f64;
+        let q_max = ((mca_bits + 64.0) / per_query_bits).ceil() as usize;
+
+        let queries = match target {
+            BinTarget::Qrom128 => {
+                if qrom_bits_at(sum_bits(q_max as f64 * per_query_bits, mca_bits), challenge_rounds) < 128.0 {
+                    return Err(BinPcsError::Size);
+                }
+                let mut q = 1usize;
+                while qrom_bits_at(sum_bits(q as f64 * per_query_bits, mca_bits), challenge_rounds) < 128.0 {
+                    q += 1;
+                }
+                q
+            }
+            BinTarget::Classical128 => {
+                if classical_bits_at(sum_bits(q_max as f64 * per_query_bits, mca_bits)) < 128.0 {
+                    return Err(BinPcsError::Size);
+                }
+                let mut q = 1usize;
+                while classical_bits_at(sum_bits(q as f64 * per_query_bits, mca_bits)) < 128.0 {
+                    q += 1;
+                }
+                q
+            }
+        };
+        let rbr_bits = sum_bits(queries as f64 * per_query_bits, mca_bits);
+        let qrom_bits = qrom_bits_at(rbr_bits, challenge_rounds);
+        let classical_bits = classical_bits_at(rbr_bits);
+        Ok(Self {
+            bit_vars,
+            word_vars,
+            log_inv_rate,
+            fold,
+            fold_schedule,
+            queries,
+            target,
+            rbr_bits,
+            qrom_bits,
+            classical_bits,
+        })
+    }
+
+    pub fn qrom_128(bit_vars: usize) -> Result<Self, BinPcsError> {
+        Self::new(bit_vars, 2, 3, BinTarget::Qrom128)
+    }
+
+    pub fn classical_128(bit_vars: usize) -> Result<Self, BinPcsError> {
+        Self::new(bit_vars, 2, 3, BinTarget::Classical128)
+    }
+
+    pub fn descriptor(&self) -> Vec<u8> {
+        let mut out = b"dsig-binpcs/v1".to_vec();
+        for x in [self.bit_vars, self.log_inv_rate, self.fold, self.queries, (self.target == BinTarget::Qrom128) as usize] {
+            out.extend_from_slice(&(x as u64).to_le_bytes());
+        }
+        out
+    }
+}
+
+/// Precomputed subspace bases `b^(s)` and normalized twiddle bases `tw^(s)_i = b^(s)_{i+1} / b^(s)_0`
+/// for `s = 0..word_vars` on `U^(0) = span(1, X, ..., X^(d-1))`.
+struct Subspaces {
+    twiddle_basis: Vec<Vec<GF2_64>>,
+}
+
+impl Subspaces {
+    fn new(d: usize, max_steps: usize) -> Self {
+        let mut basis: Vec<GF2_64> = (0..d).map(|i| GF2_64(1u64 << i)).collect();
+        let mut twiddle_basis = Vec::with_capacity(max_steps);
+        for _ in 0..max_steps {
+            let g0_inv = basis[0].inverse();
+            let tw: Vec<GF2_64> = basis[1..].iter().map(|&b| b * g0_inv).collect();
+            let next: Vec<GF2_64> = tw.iter().map(|&w| w.square() ^ w).collect();
+            twiddle_basis.push(tw);
+            basis = next;
+        }
+        Self { twiddle_basis }
+    }
+
+    #[inline(always)]
+    fn twiddle(&self, step: usize, mut j: usize) -> GF2_64 {
+        let tw = &self.twiddle_basis[step];
+        let mut acc = GF2_64::ZERO;
+        while j != 0 {
+            let i = j.trailing_zeros() as usize;
+            acc ^= tw[i];
+            j &= j - 1;
+        }
+        acc
+    }
+
+    /// Four 256-entry byte lookup tables for `twiddle(step, j)` (`j < 2^32`).
+    fn byte_luts(&self, step: usize) -> [[GF2_64; 256]; 4] {
+        let tw = &self.twiddle_basis[step];
+        let mut lut = [[GF2_64::ZERO; 256]; 4];
+        for b in 0..4 {
+            for m in 1usize..256 {
+                let bit = m.trailing_zeros() as usize;
+                let idx = 8 * b + bit;
+                lut[b][m] = lut[b][m & (m - 1)] ^ if idx < tw.len() { tw[idx] } else { GF2_64::ZERO };
+            }
+        }
+        lut
+    }
+}
+
+#[inline(always)]
+fn bit_reverse(x: usize, bits: usize) -> usize {
+    if bits == 0 { 0 } else { x.reverse_bits() >> (usize::BITS as usize - bits) }
+}
+
+/// Lin–Chung–Han Additive FFT evaluating `2^m` Novel-Basis coefficients on `U^(0)` of size `2^d`.
+fn additive_fft(coeffs: &[GF2_64], d: usize, subs: &Subspaces) -> Vec<GF2_64> {
+    let m = coeffs.len().trailing_zeros() as usize;
+    assert_eq!(coeffs.len(), 1 << m);
+    assert!(d >= m);
+    let n = 1usize << d;
+    let mut cur = vec![GF2_64::ZERO; n];
+    par::for_each_chunk_mut(&mut cur, 1 << 14, |off, chunk| {
+        for (k, slot) in chunk.iter_mut().enumerate() {
+            *slot = coeffs[bit_reverse((off + k) >> (d - m), m)];
+        }
+    });
+    if m == 0 {
+        return cur;
+    }
+    let mut next = vec![GF2_64::ZERO; n];
+    for s in (0..m).rev() {
+        let half_bits = d - s - 1;
+        let half = 1usize << half_bits;
+        let half_mask = half - 1;
+        let block = half << 1;
+        let lut = subs.byte_luts(s);
+        let src = &cur[..];
+        let next_pairs: &mut [[GF2_64; 2]] = next.as_chunks_mut::<2>().0;
+        par::for_each_chunk_mut(next_pairs, 1 << 13, |p_start, pair_chunk| {
+            let flat: &mut [GF2_64] = pair_chunk.as_flattened_mut();
+            crate::clmul::additive_fft_chunk(src, flat, p_start, half_bits, half, half_mask, block, &lut);
+        });
+        core::mem::swap(&mut cur, &mut next);
+    }
+    cur
+}
+
+fn fold_code_gf64(code: &[GF2_64], step: usize, r: BinExt, subs: &Subspaces) -> Vec<BinExt> {
+    let lut = subs.byte_luts(step);
+    par::map_range(code.len() / 2, 1 << 13, |j| {
+        let (lo, hi) = (code[2 * j], code[2 * j + 1]);
+        let jb = (j as u32).to_le_bytes();
+        let tw = lut[0][jb[0] as usize] ^ lut[1][jb[1] as usize] ^ lut[2][jb[2] as usize] ^ lut[3][jb[3] as usize];
+        let odd = lo ^ hi;
+        BinExt::from_gf64(lo) ^ (BinExt::from_gf64(tw) ^ r).mul_gf64(odd)
+    })
+}
+
+fn fold_code_ext(code: &[BinExt], step: usize, r: BinExt, subs: &Subspaces) -> Vec<BinExt> {
+    let lut = subs.byte_luts(step);
+    par::map_range(code.len() / 2, 1 << 13, |j| {
+        let (lo, hi) = (code[2 * j], code[2 * j + 1]);
+        let jb = (j as u32).to_le_bytes();
+        let tw = lut[0][jb[0] as usize] ^ lut[1][jb[1] as usize] ^ lut[2][jb[2] as usize] ^ lut[3][jb[3] as usize];
+        let odd = lo ^ hi;
+        lo ^ ((BinExt::from_gf64(tw) ^ r) * odd)
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BinCommitment {
+    pub root: Digest,
+}
+
+pub struct BinProverState {
+    params: BinPcsParams,
+    commitment: BinCommitment,
+    words: Vec<GF2_64>,
+    code0: Vec<GF2_64>,
+    tree0: MerkleTree,
+}
+
+impl BinProverState {
+    pub fn commitment(&self) -> &BinCommitment {
+        &self.commitment
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreeOpening {
+    pub base_fibers: Vec<GF2_64>,
+    pub ext_fibers: Vec<BinExt>,
+    pub siblings: Vec<Digest>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BinPcsProof {
+    /// Per claim, the 64 Ring-Switching lane evaluations `s_u = m~(u, z_hi)`.
+    pub lane_evals: Vec<[BinExt; 64]>,
+    /// `(c0, c2)` per round of the `(n - 6)`-round Ring-Switching sumcheck `sum_y P(y) W(y) = sigma`.
+    pub ring_sumcheck: Vec<[BinExt; 2]>,
+    pub p_eval: BinExt,
+    /// `(c0, c2)` per round of the BaseFold sumcheck `sum_y P(y) eq(r'', y) = p_eval`.
+    pub fold_sumcheck: Vec<[BinExt; 2]>,
+    pub inner_roots: Vec<Digest>,
+    pub final_coeffs: Vec<BinExt>,
+    pub openings: Vec<TreeOpening>,
+}
+
+impl BinPcsProof {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let put_u32 = |out: &mut Vec<u8>, x: usize| out.extend_from_slice(&(x as u32).to_le_bytes());
+        put_u32(&mut out, self.lane_evals.len());
+        for s in &self.lane_evals {
+            for e in s {
+                out.extend_from_slice(&e.to_bytes());
+            }
+        }
+        put_u32(&mut out, self.ring_sumcheck.len());
+        for [c0, c2] in &self.ring_sumcheck {
+            out.extend_from_slice(&c0.to_bytes());
+            out.extend_from_slice(&c2.to_bytes());
+        }
+        out.extend_from_slice(&self.p_eval.to_bytes());
+        put_u32(&mut out, self.fold_sumcheck.len());
+        for [c0, c2] in &self.fold_sumcheck {
+            out.extend_from_slice(&c0.to_bytes());
+            out.extend_from_slice(&c2.to_bytes());
+        }
+        put_u32(&mut out, self.inner_roots.len());
+        for r in &self.inner_roots {
+            out.extend_from_slice(r);
+        }
+        put_u32(&mut out, self.final_coeffs.len());
+        for c in &self.final_coeffs {
+            out.extend_from_slice(&c.to_bytes());
+        }
+        put_u32(&mut out, self.openings.len());
+        for op in &self.openings {
+            put_u32(&mut out, op.base_fibers.len());
+            for v in &op.base_fibers {
+                out.extend_from_slice(&v.to_bytes());
+            }
+            put_u32(&mut out, op.ext_fibers.len());
+            for v in &op.ext_fibers {
+                out.extend_from_slice(&v.to_bytes());
+            }
+            put_u32(&mut out, op.siblings.len());
+            for s in &op.siblings {
+                out.extend_from_slice(s);
+            }
+        }
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let mut at = 0usize;
+        let take = |n: usize, at: &mut usize| -> Option<&[u8]> {
+            let end = at.checked_add(n)?;
+            if end > bytes.len() {
+                return None;
+            }
+            let s = &bytes[*at..end];
+            *at = end;
+            Some(s)
+        };
+        let u32_le = |at: &mut usize| -> Option<usize> {
+            Some(u32::from_le_bytes(take(4, at)?.try_into().ok()?) as usize)
+        };
+        let ext = |at: &mut usize| -> Option<BinExt> {
+            Some(BinExt::from_bytes(take(BIN_EXT_BYTES, at)?.try_into().ok()?))
+        };
+
+        // Every vector must fit both its protocol limit and its remaining wire footprint.
+        let count = |at: &mut usize, limit: usize, item_bytes: usize| {
+            let n = u32_le(at)?;
+            (n <= limit && n <= (bytes.len() - *at) / item_bytes).then_some(n)
+        };
+        let k_claims = count(&mut at, 1024, 64 * BIN_EXT_BYTES)?;
+        let mut lane_evals = Vec::with_capacity(k_claims);
+        for _ in 0..k_claims {
+            let mut s = [BinExt::ZERO; 64];
+            for slot in &mut s {
+                *slot = ext(&mut at)?;
+            }
+            lane_evals.push(s);
+        }
+        let n_ring = count(&mut at, 64, 2 * BIN_EXT_BYTES)?;
+        let mut ring_sumcheck = Vec::with_capacity(n_ring);
+        for _ in 0..n_ring {
+            ring_sumcheck.push([ext(&mut at)?, ext(&mut at)?]);
+        }
+        let p_eval = ext(&mut at)?;
+        let n_fold = count(&mut at, 64, 2 * BIN_EXT_BYTES)?;
+        let mut fold_sumcheck = Vec::with_capacity(n_fold);
+        for _ in 0..n_fold {
+            fold_sumcheck.push([ext(&mut at)?, ext(&mut at)?]);
+        }
+        let n_roots = count(&mut at, 64, 50)?;
+        let mut inner_roots = Vec::with_capacity(n_roots);
+        for _ in 0..n_roots {
+            inner_roots.push(take(50, &mut at)?.try_into().ok()?);
+        }
+        let n_final = count(&mut at, 4096, BIN_EXT_BYTES)?;
+        let mut final_coeffs = Vec::with_capacity(n_final);
+        for _ in 0..n_final {
+            final_coeffs.push(ext(&mut at)?);
+        }
+        let n_open = count(&mut at, 64, 3 * 4)?;
+        let mut openings = Vec::with_capacity(n_open);
+        for _ in 0..n_open {
+            let nb = count(&mut at, 1 << 20, 8)?;
+            let mut base_fibers = Vec::with_capacity(nb);
+            for _ in 0..nb {
+                base_fibers.push(GF2_64::from_bytes(take(8, &mut at)?.try_into().ok()?));
+            }
+            let ne = count(&mut at, 1 << 20, BIN_EXT_BYTES)?;
+            let mut ext_fibers = Vec::with_capacity(ne);
+            for _ in 0..ne {
+                ext_fibers.push(ext(&mut at)?);
+            }
+            let ns = count(&mut at, 1 << 20, 50)?;
+            let mut siblings = Vec::with_capacity(ns);
+            for _ in 0..ns {
+                siblings.push(take(50, &mut at)?.try_into().ok()?);
+            }
+            openings.push(TreeOpening { base_fibers, ext_fibers, siblings });
+        }
+        (at == bytes.len()).then_some(Self {
+            lane_evals,
+            ring_sumcheck,
+            p_eval,
+            fold_sumcheck,
+            inner_roots,
+            final_coeffs,
+            openings,
+        })
+    }
+}
+
+/// Commit a packed bit-table (`words.len() == 1 << (bit_vars - 6)`).
+pub fn commit(params: &BinPcsParams, bit_words: &[u64]) -> (BinCommitment, BinProverState) {
+    assert_eq!(bit_words.len(), 1 << params.word_vars, "packed bit word count");
+    let words: Vec<GF2_64> = bit_words.iter().map(|&w| GF2_64(w)).collect();
+    let mut coeffs = words.clone();
+    mobius_gf64(&mut coeffs);
+    let d0 = params.word_vars + params.log_inv_rate;
+    let subs = Subspaces::new(d0, params.word_vars);
+    let code0 = additive_fft(&coeffs, d0, &subs);
+    let f0 = 1usize << params.fold_schedule[0];
+    let num_fibers = code0.len() / f0;
+    let digests = hash_leaves(num_fibers, |j| hash_leaf_gf64(&code0[j * f0..(j + 1) * f0]));
+    let tree0 = MerkleTree::new(digests);
+    let commitment = BinCommitment { root: tree0.root() };
+    (
+        commitment.clone(),
+        BinProverState { params: params.clone(), commitment, words, code0, tree0 },
+    )
+}
+
+pub(crate) fn powers_alpha(alpha: BinExt) -> [BinExt; 320] {
+    let mut out = [BinExt::ZERO; 320];
+    let mut cur = BinExt::ONE;
+    for slot in &mut out {
+        *slot = cur;
+        cur *= alpha;
+    }
+    out
+}
+
+/// Apply the `F_2`-linear map `phi_alpha : E -> E` (`gamma_k -> alpha^k`) via 40 byte LUTs.
+/// Heap-allocated: 400 KiB is too large for the 1 MiB stack a `wasm32` module starts with.
+pub(crate) struct PhiLut(Box<[[BinExt; 256]; 40]>);
+
+impl PhiLut {
+    pub(crate) fn new(pows: &[BinExt; 320]) -> Self {
+        let mut lut: Box<[[BinExt; 256]; 40]> =
+            vec![[BinExt::ZERO; 256]; 40].into_boxed_slice().try_into().expect("40 rows");
+        for b in 0..40 {
+            for m in 1usize..256 {
+                let bit = m.trailing_zeros() as usize;
+                lut[b][m] = lut[b][m & (m - 1)] ^ pows[8 * b + bit];
+            }
+        }
+        Self(lut)
+    }
+
+    #[inline(always)]
+    pub(crate) fn apply(&self, x: BinExt) -> BinExt {
+        let bytes = x.to_bytes();
+        let mut acc = BinExt::ZERO;
+        for b in 0..40 {
+            acc ^= self.0[b][bytes[b] as usize];
+        }
+        acc
+    }
+}
+
+/// Verifier's `O(word_vars)` evaluation of `W~(r_prime) = sum_y eq(r_prime, y) phi_alpha(eq(z_hi, y) * weight)`
+/// via the factored rank-1 tensor product in `E (x)_{F_2} E`.
+fn eval_ring_weight_single(r_prime: &[BinExt], z_hi: &[BinExt], weight: BinExt, pows: &[BinExt; 320]) -> BinExt {
+    ring_tensor(r_prime, z_hi, weight).iter().zip(pows).fold(BinExt::ZERO, |s, (&a, &p)| s ^ (a * p))
+}
+
+/// `sum_y eq(r_prime, y) (x) (eq(z_hi, y) * weight)` in `E (x)_{F_2} E`, as its left coefficients
+/// `acc[k]` in the right basis `{1 (x) gamma_k}`: the tensor is `sum_k acc[k] (x) gamma_k`, and
+/// `(id (x) phi_alpha)` of it is `sum_k acc[k] alpha^k`.
+pub(crate) fn ring_tensor(r_prime: &[BinExt], z_hi: &[BinExt], weight: BinExt) -> [BinExt; 320] {
+    assert_eq!(r_prime.len(), z_hi.len());
+    let mut acc = [BinExt::ZERO; 320];
+    for k in 0..320 {
+        if weight.bit(k) == 1 {
+            acc[k] = BinExt::ONE;
+        }
+    }
+    for (&rp, &zh) in r_prime.iter().zip(z_hi) {
+        // One factor `(1 + r) (x) (1 + z) + r (x) z`. Since `gamma_k (1 + z) = gamma_k + gamma_k z` and
+        // `(1 + r) + r = 1`, the product with `sum_k acc[k] (x) gamma_k` is
+        // `sum_k ((1 + r) acc[k]) (x) gamma_k + acc[k] (x) (gamma_k z)`.
+        let a0 = BinExt::ONE ^ rp;
+        let mut next = [BinExt::ZERO; 320];
+        for k in 0..320 {
+            let left = acc[k];
+            if left == BinExt::ZERO {
+                continue;
+            }
+            next[k] ^= a0 * left;
+            let gz = BinExt::basis(k) * zh;
+            for (limb_idx, limb) in gz.0.iter().enumerate() {
+                let mut bits = limb.0;
+                while bits != 0 {
+                    let b = bits.trailing_zeros() as usize;
+                    next[64 * limb_idx + b] ^= left;
+                    bits &= bits - 1;
+                }
+            }
+        }
+        acc = next;
+    }
+    acc
+}
+
+fn bind_pcs_statement(
+    params: &BinPcsParams,
+    commitment: &BinCommitment,
+    claims: &[(Vec<BinExt>, BinExt)],
+    t: &mut BinTranscript,
+) -> Result<(), BinPcsError> {
+    if claims.is_empty() || claims.len() > 1024 || claims.iter().any(|(z, _)| z.len() != params.bit_vars) {
+        return Err(BinPcsError::Claims);
+    }
+    t.absorb(b"binpcs/params", &params.descriptor());
+    t.absorb_digest(b"binpcs/root0", &commitment.root);
+    t.absorb(b"binpcs/num_claims", &(claims.len() as u64).to_le_bytes());
+    for (z, v) in claims {
+        t.absorb_ext(b"binpcs/point", z);
+        t.absorb_ext(b"binpcs/value", &[*v]);
+    }
+    Ok(())
+}
+
+/// Prove degree-2 sumcheck `sum_y A(y) * B(y) = claim` in characteristic 2.
+///
+/// For `q(X) = c0 + c1 X + c2 X^2`, `q(0) = c0` and `q(1) = c0 ^ c1 ^ c2`, so
+/// `q(0) ^ q(1) = c1 ^ c2 = claim`. The prover sends `[c0, c2]` and the verifier derives
+/// `c1 = claim ^ c2`.
+fn prove_product_sumcheck_gf64(
+    p_words: &[GF2_64],
+    mut w_table: Vec<BinExt>,
+    mut claim: BinExt,
+    t: &mut BinTranscript,
+) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
+    let rounds = p_words.len().trailing_zeros() as usize;
+    let mut msgs = Vec::with_capacity(rounds);
+    let mut point = Vec::with_capacity(rounds);
+
+    // Round 0: `p_words` is in `GF2_64`.
+    let (c0_0, c2_0) = par::fold_range(
+        p_words.len() / 2,
+        1 << 12,
+        || (BinExt::ZERO, BinExt::ZERO),
+        |(a0, a2), j| {
+            let (p0, p1) = (p_words[2 * j], p_words[2 * j + 1]);
+            let (w0, w1) = (w_table[2 * j], w_table[2 * j + 1]);
+            (a0 ^ w0.mul_gf64(p0), a2 ^ (w0 ^ w1).mul_gf64(p0 ^ p1))
+        },
+        |(x0, x2), (y0, y2)| (x0 ^ y0, x2 ^ y2),
+    );
+    let c1_0 = claim ^ c2_0;
+    t.absorb_ext(b"binpcs/sumcheck", &[c0_0, c2_0]);
+    let r0 = t.challenge_ext();
+    claim = c0_0 ^ (r0 * (c1_0 ^ (r0 * c2_0)));
+    msgs.push([c0_0, c2_0]);
+    point.push(r0);
+    let mut p_cur = fold_gf64(p_words, r0);
+    w_table = fold(&w_table, r0);
+
+    for _ in 1..rounds {
+        let (c0, c2) = par::fold_range(
+            p_cur.len() / 2,
+            1 << 12,
+            || (BinExt::ZERO, BinExt::ZERO),
+            |(a0, a2), j| {
+                let (p0, p1) = (p_cur[2 * j], p_cur[2 * j + 1]);
+                let (w0, w1) = (w_table[2 * j], w_table[2 * j + 1]);
+                (a0 ^ (p0 * w0), a2 ^ ((p0 ^ p1) * (w0 ^ w1)))
+            },
+            |(x0, x2), (y0, y2)| (x0 ^ y0, x2 ^ y2),
+        );
+        let c1 = claim ^ c2;
+        t.absorb_ext(b"binpcs/sumcheck", &[c0, c2]);
+        let r = t.challenge_ext();
+        claim = c0 ^ (r * (c1 ^ (r * c2)));
+        msgs.push([c0, c2]);
+        point.push(r);
+        p_cur = fold(&p_cur, r);
+        w_table = fold(&w_table, r);
+    }
+    (msgs, point, p_cur[0])
+}
+
+/// Open `claims` `(z, m~(z))` against `state`.
+pub fn open(
+    params: &BinPcsParams,
+    state: &BinProverState,
+    claims: &[(Vec<BinExt>, BinExt)],
+    t: &mut BinTranscript,
+) -> Result<BinPcsProof, BinPcsError> {
+    if *params != state.params {
+        return Err(BinPcsError::Shape);
+    }
+    bind_pcs_statement(params, &state.commitment, claims, t)?;
+    let n_words = 1usize << params.word_vars;
+
+    // 1. Compute `s^(i)_u = m~(u, z^(i)_hi)` for each claim `i` using streaming factored `eq`
+    //    (at most 80 KiB auxiliary RAM per claim instead of a full `2^(n - 6)` `eq_table`).
+    let mut lane_evals = Vec::with_capacity(claims.len());
+    for (z, _) in claims {
+        let eq_hi = StreamingEq::new(&z[6..]);
+        let lo_tab = eq_hi.lo_table();
+        let lo_vars = eq_hi.lo_vars();
+        let lo_mask = eq_hi.lo_len() - 1;
+        // Group 8 words at a time with a 256-entry XOR subset table of `eq_hi` (scaled once per
+        // 8-word group when aligned within a single `lo_len` block).
+        let s_vec = par::fold_range(
+            n_words.div_ceil(8),
+            64,
+            || [BinExt::ZERO; 64],
+            |mut acc, g| {
+                let lo = 8 * g;
+                let hi = (lo + 8).min(n_words);
+                let mut sums = [BinExt::ZERO; 256];
+                if hi - lo == 8 && lo_vars >= 3 {
+                    let blk_scale = eq_hi.block_scale(lo >> lo_vars);
+                    if blk_scale == BinExt::ZERO {
+                        return acc;
+                    }
+                    let sub_lo = lo & lo_mask;
+                    for m in 1usize..256 {
+                        let b = m.trailing_zeros() as usize;
+                        sums[m] = sums[m & (m - 1)] ^ lo_tab[sub_lo + b];
+                    }
+                    let mut words = [0u64; 8];
+                    for (k, o) in words.iter_mut().enumerate() {
+                        *o = state.words[lo + k].0;
+                    }
+                    for u in 0..64 {
+                        let mut mask = 0usize;
+                        for k in 0..8 {
+                            mask |= (((words[k] >> u) & 1) as usize) << k;
+                        }
+                        if mask != 0 {
+                            acc[u] ^= blk_scale * sums[mask];
+                        }
+                    }
+                } else {
+                    for m in 1usize..1 << (hi - lo) {
+                        let b = m.trailing_zeros() as usize;
+                        sums[m] = sums[m & (m - 1)] ^ eq_hi.eval_at(lo + b);
+                    }
+                    let mut words = [0u64; 8];
+                    for (k, o) in words.iter_mut().take(hi - lo).enumerate() {
+                        *o = state.words[lo + k].0;
+                    }
+                    for u in 0..64 {
+                        let mut mask = 0usize;
+                        for k in 0..(hi - lo) {
+                            mask |= (((words[k] >> u) & 1) as usize) << k;
+                        }
+                        if mask != 0 {
+                            acc[u] ^= sums[mask];
+                        }
+                    }
+                }
+                acc
+            },
+            |mut a, b| {
+                for u in 0..64 {
+                    a[u] ^= b[u];
+                }
+                a
+            },
+        );
+        t.absorb_ext(b"binpcs/lanes", &s_vec);
+        lane_evals.push(s_vec);
+    }
+
+    let eta = t.challenge_ext();
+    let alpha = t.challenge_ext();
+    let pows = powers_alpha(alpha);
+    let phi = PhiLut::new(&pows);
+
+    // Combine claims by powers of `eta`: `combined_s[u] = sum_i eta^i s^(i)_u`.
+    let mut eta_pows = Vec::with_capacity(claims.len());
+    let mut cur_eta = BinExt::ONE;
+    for _ in 0..claims.len() {
+        eta_pows.push(cur_eta);
+        cur_eta *= eta;
+    }
+    let mut combined_s = [BinExt::ZERO; 64];
+    for (s, &ep) in lane_evals.iter().zip(&eta_pows) {
+        for u in 0..64 {
+            combined_s[u] ^= ep * s[u];
+        }
+    }
+    // `c_k = sum_{u=0..63} bit(combined_s[u], k) * X^u in GF2_64`, `sigma = sum_{k=0..319} c_k * alpha^k`.
+    let mut sigma = BinExt::ZERO;
+    for k in 0..320 {
+        let mut ck = 0u64;
+        for u in 0..64 {
+            ck |= combined_s[u].bit(k) << u;
+        }
+        sigma ^= pows[k].mul_gf64(GF2_64(ck));
+    }
+
+    // `W(y) = phi_alpha(sum_i eta^i eq(z^(i)_hi, y))` for `y in 0..n_words`.
+    // Stream each claim's factored `eq` table (`<= 80 KiB`) directly into the single combined
+    // `w_table`, so peak storage is strictly one `2^(n - 6)` table regardless of claim count.
+    let mut w_table = vec![BinExt::ZERO; n_words];
+    for ((z, _), &power) in claims.iter().zip(&eta_pows) {
+        StreamingEq::new(&z[6..]).accumulate_scaled(&mut w_table, power);
+    }
+    par::for_each_chunk_mut(&mut w_table, 4096, |_, chunk| {
+        for slot in chunk {
+            *slot = phi.apply(*slot);
+        }
+    });
+
+    // 2. Ring-Switching `(n - 6)`-round sumcheck `sum_y P(y) * W(y) = sigma`.
+    let (ring_sumcheck, r_prime, p_eval) = prove_product_sumcheck_gf64(&state.words, w_table, sigma, t);
+    t.absorb_ext(b"binpcs/p_eval", &[p_eval]);
+
+    // 3. Lockstep BaseFold for `P~(r_prime) = p_eval`.
+    //    Round 0 streams `eq(r_prime[0], b) * eq(r_prime[1..], j)` from a half-sized `eq_hi`
+    //    (`2^(word_vars - 1)` entries) so we never allocate a full `2^word_vars` `eq_r` table.
+    let d0 = params.word_vars + params.log_inv_rate;
+    let subs = Subspaces::new(d0, params.word_vars);
+    let r_prime_0 = r_prime[0];
+    let one_plus_rp0 = BinExt::ONE ^ r_prime_0;
+    let mut e_hyp = eq_table(&r_prime[1..]);
+    let mut p_hyp: Vec<BinExt> = Vec::new();
+    let mut code_ext: Vec<BinExt> = Vec::new();
+    let mut cur_claim = p_eval;
+
+    let mut fold_sumcheck = Vec::with_capacity(params.word_vars - FINAL_VARS);
+    let mut inner_roots = Vec::with_capacity(params.fold_schedule.len() - 1);
+    let mut inner_trees: Vec<(Vec<BinExt>, MerkleTree, usize)> = Vec::with_capacity(params.fold_schedule.len() - 1);
+
+    let mut step = 0usize;
+    for (stage_idx, &k_fold) in params.fold_schedule.iter().enumerate() {
+        for _ in 0..k_fold {
+            let (c0, c2) = if step == 0 {
+                // `e0 = (1 ^ r_prime_0) * e_hi[j]`, `e1 = r_prime_0 * e_hi[j]`, so `e0 ^ e1 = e_hi[j]`.
+                par::fold_range(
+                    state.words.len() / 2,
+                    1 << 12,
+                    || (BinExt::ZERO, BinExt::ZERO),
+                    |(a0, a2), j| {
+                        let (p0, p1) = (state.words[2 * j], state.words[2 * j + 1]);
+                        let eh = e_hyp[j];
+                        let e0 = one_plus_rp0 * eh;
+                        (a0 ^ e0.mul_gf64(p0), a2 ^ eh.mul_gf64(p0 ^ p1))
+                    },
+                    |(x0, x2), (y0, y2)| (x0 ^ y0, x2 ^ y2),
+                )
+            } else {
+                par::fold_range(
+                    p_hyp.len() / 2,
+                    1 << 12,
+                    || (BinExt::ZERO, BinExt::ZERO),
+                    |(a0, a2), j| {
+                        let (p0, p1) = (p_hyp[2 * j], p_hyp[2 * j + 1]);
+                        let (e0, e1) = (e_hyp[2 * j], e_hyp[2 * j + 1]);
+                        (a0 ^ (p0 * e0), a2 ^ ((p0 ^ p1) * (e0 ^ e1)))
+                    },
+                    |(x0, x2), (y0, y2)| (x0 ^ y0, x2 ^ y2),
+                )
+            };
+            let c1 = cur_claim ^ c2;
+            t.absorb_ext(b"binpcs/fold_sc", &[c0, c2]);
+            let r = t.challenge_ext();
+            cur_claim = c0 ^ (r * (c1 ^ (r * c2)));
+            fold_sumcheck.push([c0, c2]);
+
+            if step == 0 {
+                p_hyp = fold_gf64(&state.words, r);
+                code_ext = fold_code_gf64(&state.code0, 0, r, &subs);
+                let scale0 = one_plus_rp0 ^ r;
+                par::for_each_chunk_mut(&mut e_hyp, 4096, |_, chunk| {
+                    for slot in chunk {
+                        *slot *= scale0;
+                    }
+                });
+            } else {
+                p_hyp = fold(&p_hyp, r);
+                code_ext = fold_code_ext(&code_ext, step, r, &subs);
+                e_hyp = fold(&e_hyp, r);
+            }
+            step += 1;
+        }
+        if stage_idx + 1 < params.fold_schedule.len() {
+            let next_fold = params.fold_schedule[stage_idx + 1];
+            let f_width = 1usize << next_fold;
+            let n_fib = code_ext.len() / f_width;
+            let tree = MerkleTree::new(hash_leaves(n_fib, |j| hash_leaf_ext(&code_ext[j * f_width..(j + 1) * f_width])));
+            let root = tree.root();
+            t.absorb_digest(b"binpcs/inner_root", &root);
+            inner_roots.push(root);
+            inner_trees.push((code_ext.clone(), tree, next_fold));
+        }
+    }
+
+    // `p_hyp` now has `2^FINAL_VARS = 64` hypercube evaluations; convert to Novel-Basis (= multilinear monomial) coeffs.
+    let mut final_coeffs = p_hyp;
+    for half_log in 0..FINAL_VARS {
+        let half = 1usize << half_log;
+        let step_sz = half << 1;
+        for blk in final_coeffs.chunks_exact_mut(step_sz) {
+            let (lo, hi) = blk.split_at_mut(half);
+            for (a, b) in lo.iter().zip(hi.iter_mut()) {
+                *b ^= *a;
+            }
+        }
+    }
+    t.absorb_ext(b"binpcs/final", &final_coeffs);
+
+    // 4. Sample correlated query trajectories on Tree 0's fiber index space `0 .. 2^(d0 - fold0)`.
+    let top_fiber_bits = d0 - params.fold_schedule[0];
+    let mut queries: Vec<usize> = (0..params.queries).map(|_| t.challenge_index(top_fiber_bits)).collect();
+    queries.sort_unstable();
+    queries.dedup();
+
+    let mut openings = Vec::with_capacity(params.fold_schedule.len());
+    // Stage 0 opening (`GF2_64` fibers).
+    {
+        let f0 = 1usize << params.fold_schedule[0];
+        let mut base_fibers = Vec::with_capacity(queries.len() * f0);
+        for &q in &queries {
+            base_fibers.extend_from_slice(&state.code0[q * f0..(q + 1) * f0]);
+        }
+        openings.push(TreeOpening { base_fibers, ext_fibers: Vec::new(), siblings: state.tree0.open(&queries) });
+    }
+    // Later stage openings (`BinExt` fibers); after folding stage `i`, fiber index `q` lands at
+    // codeword index `q` of stage `i+1`, which sits inside fiber `q >> fold_{i+1}`.
+    let mut stage_queries = queries;
+    for (fibers_code, tree, k_fold) in &inner_trees {
+        let mut next_q: Vec<usize> = stage_queries.iter().map(|&q| q >> *k_fold).collect();
+        next_q.sort_unstable();
+        next_q.dedup();
+        let width = 1usize << *k_fold;
+        let mut ext_fibers = Vec::with_capacity(next_q.len() * width);
+        for &q in &next_q {
+            ext_fibers.extend_from_slice(&fibers_code[q * width..(q + 1) * width]);
+        }
+        openings.push(TreeOpening { base_fibers: Vec::new(), ext_fibers, siblings: tree.open(&next_q) });
+        stage_queries = next_q;
+    }
+
+    Ok(BinPcsProof {
+        lane_evals,
+        ring_sumcheck,
+        p_eval,
+        fold_sumcheck,
+        inner_roots,
+        final_coeffs,
+        openings,
+    })
+}
+
+/// Verify `proof` for `claims` against `commitment`.
+pub fn verify(
+    params: &BinPcsParams,
+    commitment: &BinCommitment,
+    claims: &[(Vec<BinExt>, BinExt)],
+    proof: &BinPcsProof,
+    t: &mut BinTranscript,
+) -> Result<(), BinPcsError> {
+    let canonical = BinPcsParams::new(params.bit_vars, params.log_inv_rate, params.fold, params.target)?;
+    if *params != canonical {
+        return Err(BinPcsError::Shape);
+    }
+    bind_pcs_statement(params, commitment, claims, t)?;
+    let total_folds = params.word_vars - FINAL_VARS;
+    let n_stages = params.fold_schedule.len();
+    if proof.lane_evals.len() != claims.len()
+        || proof.ring_sumcheck.len() != params.word_vars
+        || proof.fold_sumcheck.len() != total_folds
+        || proof.inner_roots.len() != n_stages - 1
+        || proof.final_coeffs.len() != (1 << FINAL_VARS)
+        || proof.openings.len() != n_stages
+    {
+        return Err(BinPcsError::Shape);
+    }
+
+    for (s, (z, expected)) in proof.lane_evals.iter().zip(claims) {
+        t.absorb_ext(b"binpcs/lanes", s);
+        let eq_lo = eq_table(&z[..6]);
+        let got = s.iter().zip(&eq_lo).fold(BinExt::ZERO, |acc, (&su, &eu)| acc ^ (su * eu));
+        if got != *expected {
+            return Err(BinPcsError::RingSwitch);
+        }
+    }
+
+    let eta = t.challenge_ext();
+    let alpha = t.challenge_ext();
+    let pows = powers_alpha(alpha);
+    let mut eta_pows = Vec::with_capacity(claims.len());
+    let mut cur_eta = BinExt::ONE;
+    for _ in 0..claims.len() {
+        eta_pows.push(cur_eta);
+        cur_eta *= eta;
+    }
+    let mut combined_s = [BinExt::ZERO; 64];
+    for (s, &ep) in proof.lane_evals.iter().zip(&eta_pows) {
+        for u in 0..64 {
+            combined_s[u] ^= ep * s[u];
+        }
+    }
+    let mut sigma = BinExt::ZERO;
+    for k in 0..320 {
+        let mut ck = 0u64;
+        for u in 0..64 {
+            ck |= combined_s[u].bit(k) << u;
+        }
+        sigma ^= pows[k].mul_gf64(GF2_64(ck));
+    }
+
+    // Replay Ring-Switching sumcheck.
+    let mut r_prime = Vec::with_capacity(params.word_vars);
+    for &[c0, c2] in &proof.ring_sumcheck {
+        let c1 = sigma ^ c2;
+        t.absorb_ext(b"binpcs/sumcheck", &[c0, c2]);
+        let r = t.challenge_ext();
+        sigma = c0 ^ (r * (c1 ^ (r * c2)));
+        r_prime.push(r);
+    }
+    t.absorb_ext(b"binpcs/p_eval", &[proof.p_eval]);
+    let mut w_eval = BinExt::ZERO;
+    for ((z, _), &ep) in claims.iter().zip(&eta_pows) {
+        w_eval ^= eval_ring_weight_single(&r_prime, &z[6..], ep, &pows);
+    }
+    if sigma != proof.p_eval * w_eval {
+        return Err(BinPcsError::RingSumcheck);
+    }
+
+    // Replay BaseFold sumcheck and inner commitments.
+    let mut fold_challenges = Vec::with_capacity(total_folds);
+    let mut cur_claim = proof.p_eval;
+    let mut sc_iter = proof.fold_sumcheck.iter();
+    for (stage_idx, &k_fold) in params.fold_schedule.iter().enumerate() {
+        for _ in 0..k_fold {
+            let &[c0, c2] = sc_iter.next().unwrap();
+            let c1 = cur_claim ^ c2;
+            t.absorb_ext(b"binpcs/fold_sc", &[c0, c2]);
+            let r = t.challenge_ext();
+            cur_claim = c0 ^ (r * (c1 ^ (r * c2)));
+            fold_challenges.push(r);
+        }
+        if stage_idx + 1 < n_stages {
+            t.absorb_digest(b"binpcs/inner_root", &proof.inner_roots[stage_idx]);
+        }
+    }
+    t.absorb_ext(b"binpcs/final", &proof.final_coeffs);
+
+    // Check final BaseFold sumcheck claim against `final_coeffs` and `eq(r_prime, (fold_challenges, .))`.
+    let eq_prefix = crate::poly::eq_eval(&r_prime[..total_folds], &fold_challenges);
+    let mut final_hyp = proof.final_coeffs.clone();
+    for half_log in 0..FINAL_VARS {
+        let half = 1usize << half_log;
+        let step_sz = half << 1;
+        for blk in final_hyp.chunks_exact_mut(step_sz) {
+            let (lo, hi) = blk.split_at_mut(half);
+            for (a, b) in lo.iter().zip(hi.iter_mut()) {
+                *b ^= *a;
+            }
+        }
+    }
+    let final_mle = crate::poly::mle_eval(&final_hyp, &r_prime[total_folds..]);
+    if cur_claim != eq_prefix * final_mle {
+        return Err(BinPcsError::BaseFoldSumcheck);
+    }
+
+    // Evaluate `final_coeffs` on its `2^(FINAL_VARS + log_inv_rate)` subspace `U^(total_folds)` to check final queries.
+    let d0 = params.word_vars + params.log_inv_rate;
+    let subs = Subspaces::new(d0, params.word_vars);
+    let d_final = FINAL_VARS + params.log_inv_rate;
+    let final_codeword = {
+        let rep = 1usize << params.log_inv_rate;
+        let mut cur = vec![BinExt::ZERO; 1 << d_final];
+        for blk in 0..(1usize << FINAL_VARS) {
+            let c = proof.final_coeffs[bit_reverse(blk, FINAL_VARS)];
+            cur[blk * rep..(blk + 1) * rep].fill(c);
+        }
+        let mut next = vec![BinExt::ZERO; 1 << d_final];
+        for s_local in (0..FINAL_VARS).rev() {
+            let step_global = total_folds + s_local;
+            let half = 1usize << (d_final - s_local - 1);
+            let block = half << 1;
+            for b in 0..(1 << s_local) {
+                let base = b * block;
+                for j in 0..half {
+                    let tw = subs.twiddle(step_global, j);
+                    let o = cur[base + half + j];
+                    let lo = cur[base + j] ^ o.mul_gf64(tw);
+                    next[base + 2 * j] = lo;
+                    next[base + 2 * j + 1] = lo ^ o;
+                }
+            }
+            core::mem::swap(&mut cur, &mut next);
+        }
+        cur
+    };
+
+    // Sample and verify query chains across all Merkle trees.
+    let top_fiber_bits = d0 - params.fold_schedule[0];
+    let mut queries: Vec<usize> = (0..params.queries).map(|_| t.challenge_index(top_fiber_bits)).collect();
+    queries.sort_unstable();
+    queries.dedup();
+
+    let mut step_offset = 0usize;
+    let mut d_cur = d0;
+    let mut stage_queries = queries;
+    let mut folded_targets: Vec<(usize, BinExt)>;
+
+    for stage_idx in 0..n_stages {
+        let k_fold = params.fold_schedule[stage_idx];
+        let width = 1usize << k_fold;
+        let height = d_cur - k_fold;
+        let op = &proof.openings[stage_idx];
+        let expected_root = if stage_idx == 0 { commitment.root } else { proof.inner_roots[stage_idx - 1] };
+
+        let mut leaf_digests = Vec::with_capacity(stage_queries.len());
+        folded_targets = Vec::with_capacity(stage_queries.len());
+
+        if stage_idx == 0 {
+            if op.base_fibers.len() != stage_queries.len() * width || !op.ext_fibers.is_empty() {
+                return Err(BinPcsError::Shape);
+            }
+            for (idx, &q) in stage_queries.iter().enumerate() {
+                let slice = &op.base_fibers[idx * width..(idx + 1) * width];
+                leaf_digests.push((q, hash_leaf_gf64(slice)));
+                let mut cur: Vec<BinExt> = slice.iter().map(|&x| BinExt::from_gf64(x)).collect();
+                for local in 0..k_fold {
+                    let r = fold_challenges[step_offset + local];
+                    let base_j = q << (k_fold - 1 - local);
+                    cur = (0..cur.len() / 2)
+                        .map(|u| {
+                            let (lo, hi) = (cur[2 * u], cur[2 * u + 1]);
+                            let tw = subs.twiddle(step_offset + local, base_j + u);
+                            lo ^ ((BinExt::from_gf64(tw) ^ r) * (lo ^ hi))
+                        })
+                        .collect();
+                }
+                folded_targets.push((q, cur[0]));
+            }
+        } else {
+            if !op.base_fibers.is_empty() || op.ext_fibers.len() != stage_queries.len() * width {
+                return Err(BinPcsError::Shape);
+            }
+            for (idx, &q) in stage_queries.iter().enumerate() {
+                let slice = &op.ext_fibers[idx * width..(idx + 1) * width];
+                leaf_digests.push((q, hash_leaf_ext(slice)));
+                let mut cur = slice.to_vec();
+                for local in 0..k_fold {
+                    let r = fold_challenges[step_offset + local];
+                    let base_j = q << (k_fold - 1 - local);
+                    cur = (0..cur.len() / 2)
+                        .map(|u| {
+                            let (lo, hi) = (cur[2 * u], cur[2 * u + 1]);
+                            let tw = subs.twiddle(step_offset + local, base_j + u);
+                            lo ^ ((BinExt::from_gf64(tw) ^ r) * (lo ^ hi))
+                        })
+                        .collect();
+                }
+                folded_targets.push((q, cur[0]));
+            }
+        }
+
+        if root_from_opening(height, &leaf_digests, &op.siblings).as_ref() != Some(&expected_root) {
+            return Err(BinPcsError::Merkle { tree: stage_idx });
+        }
+
+        if stage_idx + 1 < n_stages {
+            let next_fold = params.fold_schedule[stage_idx + 1];
+            let next_width = 1usize << next_fold;
+            let mut next_q: Vec<usize> = stage_queries.iter().map(|&q| q >> next_fold).collect();
+            next_q.sort_unstable();
+            next_q.dedup();
+            let next_op = &proof.openings[stage_idx + 1];
+            if next_op.ext_fibers.len() != next_q.len() * next_width {
+                return Err(BinPcsError::Shape);
+            }
+            for &(pos, expected_val) in &folded_targets {
+                let fib = pos >> next_fold;
+                let off = pos & (next_width - 1);
+                let fib_idx = next_q.binary_search(&fib).map_err(|_| BinPcsError::Shape)?;
+                if next_op.ext_fibers[fib_idx * next_width + off] != expected_val {
+                    return Err(BinPcsError::FoldConsistency { tree: stage_idx + 1 });
+                }
+            }
+            stage_queries = next_q;
+        } else {
+            for &(pos, expected_val) in &folded_targets {
+                if final_codeword[pos] != expected_val {
+                    return Err(BinPcsError::FinalPoly);
+                }
+            }
+        }
+        step_offset += k_fold;
+        d_cur -= k_fold;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    /// Every rate `BinPcs` accepts is analysed at the unique-decoding radius: `proximity_radius`
+    /// is exactly `(1 - rho)/2`, strictly inside Johnson, and `BinPcsParams::new` asks for the
+    /// queries that radius needs under both targets; at the Johnson radius it would ask for fewer.
+    /// (A move of the radius too small to change a query count is not detected by the count.)
+    #[test]
+    fn radius_is_unique_decoding_inside_johnson() {
+        for log_inv_rate in 1..=4usize {
+            let rho = 0.5f64.powi(log_inv_rate as i32);
+            let delta = proximity_radius(log_inv_rate);
+            assert_eq!(delta, (1.0 - rho) / 2.0);
+            assert!(delta < 1.0 - rho.sqrt(), "rate 2^-{log_inv_rate}");
+            for target in [BinTarget::Qrom128, BinTarget::Classical128] {
+                let p = BinPcsParams::new(20, log_inv_rate, 4, target).unwrap();
+                let mca = BIN_FIELD_BITS - (p.word_vars + log_inv_rate) as f64;
+                let rounds = 4 + 2 * p.word_vars + p.fold_schedule.len();
+                let level = |rbr: f64| match target {
+                    BinTarget::Qrom128 => qrom_bits_at(rbr, rounds),
+                    BinTarget::Classical128 => classical_bits_at(rbr),
+                };
+                let need = |per_query: f64| (1..).find(|&q| level(sum_bits(q as f64 * per_query, mca)) >= 128.0).unwrap();
+                assert_eq!(p.queries, need(-(1.0 - delta).log2()), "{target:?}");
+                assert!(need(-rho.sqrt().log2()) < p.queries, "{target:?}: Johnson would claim fewer queries");
+            }
+        }
+    }
+
+    use super::*;
+    use crate::poly::mle_eval_bits;
+    use dsig_field::rng::SplitMix64;
+
+    #[test]
+    fn additive_fft_folds_to_multilinear_evaluation() {
+        let mut rng = SplitMix64::new(606);
+        let evals: Vec<GF2_64> = (0..128).map(|_| GF2_64(rng.next_u64())).collect();
+        let mut coeffs = evals.clone();
+        mobius_gf64(&mut coeffs);
+        let subs = Subspaces::new(9, 7);
+        let code0 = additive_fft(&coeffs, 9, &subs);
+        let r: Vec<BinExt> = (0..7).map(|_| BinExt([(); 5].map(|_| GF2_64(rng.next_u64())))).collect();
+        let mut cur = fold_code_gf64(&code0, 0, r[0], &subs);
+        for step in 1..7 {
+            cur = fold_code_ext(&cur, step, r[step], &subs);
+        }
+        assert_eq!(cur.len(), 4);
+        let expected = crate::poly::mle_eval_gf64(&evals, &r);
+        for v in cur {
+            assert_eq!(v, expected);
+        }
+    }
+
+    /// The factored ring weight equals its dense definition
+    /// `sum_y eq(r, y) phi_alpha(eq(z, y) * weight)`.
+    #[test]
+    fn ring_weight_matches_its_dense_sum() {
+        let mut rng = SplitMix64::new(808);
+        let mut ext = || BinExt([(); 5].map(|_| GF2_64(rng.next_u64())));
+        for k in 0..5usize {
+            let (r, z): (Vec<BinExt>, Vec<BinExt>) = ((0..k).map(|_| ext()).collect(), (0..k).map(|_| ext()).collect());
+            let (alpha, weight) = (ext(), ext());
+            let pows = powers_alpha(alpha);
+            let phi = PhiLut::new(&pows);
+            let (er, ez) = (crate::poly::eq_table(&r), crate::poly::eq_table(&z));
+            let dense = er.iter().zip(&ez).fold(BinExt::ZERO, |a, (&x, &y)| a ^ (x * phi.apply(y * weight)));
+            assert_eq!(eval_ring_weight_single(&r, &z, weight, &pows), dense, "k = {k}");
+        }
+    }
+
+    #[test]
+    fn binpcs_round_trips_multi_claim_and_rejects_corruption() {
+        let mut rng = SplitMix64::new(707);
+        for target in [BinTarget::Classical128, BinTarget::Qrom128] {
+            let params = BinPcsParams::new(15, 2, 3, target).unwrap();
+            let words: Vec<u64> = (0..1 << 9).map(|_| rng.next_u64()).collect();
+            let (comm, state) = commit(&params, &words);
+            let z0: Vec<BinExt> = (0..15).map(|_| BinExt([(); 5].map(|_| GF2_64(rng.next_u64())))).collect();
+            let z1: Vec<BinExt> = (0..15).map(|_| BinExt([(); 5].map(|_| GF2_64(rng.next_u64())))).collect();
+            let claims = vec![
+                (z0.clone(), mle_eval_bits(&words, &z0)),
+                (z1.clone(), mle_eval_bits(&words, &z1)),
+            ];
+            let proof = open(&params, &state, &claims, &mut BinTranscript::new(b"pcs-test")).unwrap();
+            let encoded = proof.to_bytes();
+            let decoded = BinPcsProof::from_bytes(&encoded).expect("canonical decode");
+            assert_eq!(decoded, proof);
+            verify(&params, &comm, &claims, &decoded, &mut BinTranscript::new(b"pcs-test")).unwrap();
+
+            // Tampered claim value rejected.
+            let mut bad_claims = claims.clone();
+            bad_claims[0].1 ^= BinExt::ONE;
+            assert!(verify(&params, &comm, &bad_claims, &proof, &mut BinTranscript::new(b"pcs-test")).is_err());
+
+            // Tampered proof byte rejected.
+            let mut bad_bytes = encoded.clone();
+            let mid = bad_bytes.len() / 2;
+            bad_bytes[mid] ^= 1;
+            if let Some(p) = BinPcsProof::from_bytes(&bad_bytes) {
+                assert!(verify(&params, &comm, &claims, &p, &mut BinTranscript::new(b"pcs-test")).is_err());
+            }
+        }
+    }
+
+    /// When `d0 = word_vars + log_inv_rate >= 56`, `[BCIKS20]` correlated-agreement bits
+    /// `320 - d0 <= 264` cannot reach 128-bit QROM soundness at `t = 2^64` queries regardless of
+    /// `queries`; `BinPcsParams::new` must reject immediately with `BinPcsError::Size` rather than
+    /// spinning forever, and the feasible deployed schedules (`13..=59` for QROM, `13..=64` for
+    /// classical) match the query counts certified in `Dsig.Spine.Batch`.
+    #[test]
+    fn extreme_input_dimensions_return_size_errors() {
+        for (bits, rate) in [(13, usize::MAX), (usize::MAX, 4), (usize::MAX, usize::MAX)] {
+            assert_eq!(BinPcsParams::new(bits, rate, 2, BinTarget::Classical128), Err(BinPcsError::Size));
+        }
+    }
+
+    #[test]
+    fn infeasible_mca_domain_returns_size_error_and_deployed_queries_match_lean() {
+        for bit_vars in 13..=59 {
+            let p = BinPcsParams::qrom_128(bit_vars).unwrap();
+            let expected = match bit_vars {
+                13..=55 => 390,
+                56..=58 => 391,
+                59 => 392,
+                _ => unreachable!(),
+            };
+            assert_eq!(p.queries, expected, "qrom_128({bit_vars})");
+            assert!(p.qrom_bits >= 128.0);
+        }
+        for bit_vars in 60..=66 {
+            assert_eq!(BinPcsParams::qrom_128(bit_vars), Err(BinPcsError::Size), "qrom_128({bit_vars})");
+        }
+        for bit_vars in 13..=64 {
+            let p = BinPcsParams::classical_128(bit_vars).unwrap();
+            assert_eq!(p.queries, 284, "classical_128({bit_vars})");
+            assert!(p.classical_bits >= 128.0);
+        }
+        assert_eq!(BinPcsParams::classical_128(65), Err(BinPcsError::Size));
+    }
+}

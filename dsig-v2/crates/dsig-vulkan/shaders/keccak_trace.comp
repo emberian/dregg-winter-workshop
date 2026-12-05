@@ -1,0 +1,145 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Batched Keccak-p[1600] trace for the binary-field Keccak GKR prover.
+// One workgroup = one 64-instance block:
+//   * When only bitsliced output is requested (`flags == 2`, the GKR prover hot path), inputs are
+//     transposed ONCE at layer 0 so thread `t` owns bit position `z = t` across all 64 instances
+//     in registers (`s[25]`), cutting shared-memory reads by 53x and writing coalesced 64-thread
+//     blocks straight to `bits_out`.
+//   * When natural states are also requested (`flags & 1 != 0`), thread `t` steps instance
+//     `64 * block + t` and emits requested outputs.
+
+#include "include/keccak.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Inputs { uint64_t inputs[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer StatesOut { uint64_t states_out[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer BitsOut { uint64_t bits_out[]; };
+
+layout(push_constant) uniform Push {
+    uint count;
+    uint rounds;
+    uint rc_start;
+    uint flags;
+} pc;
+
+shared uint64_t sh[64 * 25];
+
+void emit_both(uint layer, uint t, uint inst, bool live, uint64_t a[25]) {
+    uint layers = pc.rounds + 1u;
+    if ((pc.flags & 1u) != 0u && live) {
+        uint base = (inst * layers + layer) * 25u;
+        for (uint w = 0u; w < 25u; ++w) {
+            states_out[base + w] = a[w];
+        }
+    }
+    if ((pc.flags & 2u) != 0u) {
+        for (uint w = 0u; w < 25u; ++w) {
+            sh[t * 25u + w] = a[w];
+        }
+        barrier();
+        uint block = gl_WorkGroupID.x;
+        uint out_base = (block * layers + layer) * 1600u;
+        for (uint w = 0u; w < 25u; ++w) {
+            uint64_t word = 0ul;
+            for (uint i = 0u; i < 64u; ++i) {
+                word |= ((sh[i * 25u + w] >> t) & 1ul) << i;
+            }
+            bits_out[out_base + 64u * w + t] = word;
+        }
+        barrier();
+    }
+}
+
+void run_bitsliced_only(uint t, uint block, uint inst, bool live) {
+    uint layers = pc.rounds + 1u;
+    for (uint w = 0u; w < 25u; ++w) {
+        sh[t * 25u + w] = live ? inputs[inst * 25u + w] : 0ul;
+    }
+    barrier();
+
+    uint rem = pc.count > block * 64u ? min(64u, pc.count - block * 64u) : 0u;
+    uint64_t active_mask = rem == 64u ? ~0ul : ((1ul << rem) - 1ul);
+
+    // Transpose once at layer 0: thread t owns bit z = t across all 64 instances.
+    uint64_t s[25];
+    uint out0 = (block * layers) * 1600u;
+    for (uint w = 0u; w < 25u; ++w) {
+        uint64_t word = 0ul;
+        for (uint i = 0u; i < 64u; ++i) {
+            word |= ((sh[i * 25u + w] >> t) & 1ul) << i;
+        }
+        s[w] = word;
+        bits_out[out0 + 64u * w + t] = word;
+    }
+    barrier();
+
+    uint tm1 = (t + 63u) & 63u;
+    for (uint l = 1u; l <= pc.rounds; ++l) {
+        uint64_t c[5];
+        [[unroll]] for (uint x = 0u; x < 5u; ++x) {
+            c[x] = s[x] ^ s[x + 5u] ^ s[x + 10u] ^ s[x + 15u] ^ s[x + 20u];
+            sh[x * 64u + t] = c[x];
+        }
+        barrier();
+        [[unroll]] for (uint x = 0u; x < 5u; ++x) {
+            uint64_t d = c[(x + 4u) % 5u] ^ sh[((x + 1u) % 5u) * 64u + tm1];
+            [[unroll]] for (uint y = 0u; y < 5u; ++y) {
+                s[x + 5u * y] ^= d;
+            }
+        }
+        barrier();
+        [[unroll]] for (uint w = 0u; w < 25u; ++w) {
+            sh[w * 64u + t] = s[w];
+        }
+        barrier();
+        uint64_t b[25];
+        [[unroll]] for (uint i = 0u; i < 25u; ++i) {
+            uint x = i % 5u;
+            uint y = i / 5u;
+            uint src = (x + 3u * y) % 5u + 5u * x;
+            uint rot = KECCAK_RHO[src];
+            b[i] = sh[src * 64u + ((t + 64u - rot) & 63u)];
+        }
+        uint64_t rc = KECCAK_RC[pc.rc_start + l - 1u];
+        uint l_base = (block * layers + l) * 1600u;
+        [[unroll]] for (uint y = 0u; y < 5u; ++y) {
+            [[unroll]] for (uint x = 0u; x < 5u; ++x) {
+                uint w = x + 5u * y;
+                uint64_t v = b[w] ^ ((~b[(x + 1u) % 5u + 5u * y]) & b[(x + 2u) % 5u + 5u * y]);
+                if (w == 0u && ((rc >> t) & 1ul) != 0ul) {
+                    v ^= active_mask;
+                }
+                s[w] = v;
+                bits_out[l_base + 64u * w + t] = v;
+            }
+        }
+        barrier();
+    }
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint block = gl_WorkGroupID.x;
+    uint inst = block * 64u + t;
+    bool live = inst < pc.count;
+    if (pc.flags == 2u) {
+        run_bitsliced_only(t, block, inst, live);
+        return;
+    }
+    uint64_t a[25];
+    for (uint w = 0u; w < 25u; ++w) {
+        a[w] = live ? inputs[inst * 25u + w] : 0ul;
+    }
+    emit_both(0u, t, inst, live, a);
+    for (uint l = 1u; l <= pc.rounds; ++l) {
+        if (live) {
+            keccak_round(a, KECCAK_RC[pc.rc_start + l - 1u]);
+        }
+        emit_both(l, t, inst, live, a);
+    }
+}

@@ -1,0 +1,15 @@
+[package]
+name = "dsig-binfield"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+opcount = ["dsig-field/opcount"]
+
+[dependencies]
+dsig-field = { path = "../dsig-field" }
+
+[lints]
+workspace = true

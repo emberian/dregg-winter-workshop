@@ -1,0 +1,152 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Batched WHIR fiber folding (`dsig_whir::domain::fold_fiber`) over E = F_p[X]/(X^5 - X - 5).
+// Folds `leaves = 2^(log_domain - fold_k)` fibers of width `2^fold_k` (`fold_k` in `1..=7`)
+// from either base-field Fp (`flags == 0`, 1 u64 per cell) or extension-field Ext5 (`flags == 1`,
+// 5 u64 per cell) into `leaves` Ext5 values (`5 * leaves` u64 words).
+//
+// Params buffer layout (u64):
+//   params[0] = w_inv      = Fp::two_adic_generator(log_domain).inverse()
+//   params[1] = zeta_inv   = Fp::two_adic_generator(fold_k).inverse()
+//   params[2 + 5*s .. +5]  = r[s] (Ext5, s = 0..fold_k)
+//
+// Cooperative shared-memory layout: `half0 = 2^(fold_k - 1) <= 64`, `fibers_per_wg = 64 / half0`,
+// `fibers_per_wg * 2^fold_k = 128` Ext5 cells (`5 KiB` LDS), keeping per-thread VGPR pressure low
+// and global reads/writes coalesced.
+
+#include "include/ext5.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Fibers { uint64_t fibers[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Params { uint64_t params[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Folded { uint64_t folded[]; };
+layout(std430, set = 0, binding = 3) buffer Err { uint err[]; };
+
+layout(push_constant) uniform Push {
+    uint leaves;
+    uint fold_k;
+    uint flags; // bit 0: 0 = Fp input, 1 = Ext5 input; bit 1: validate canonical < P
+    uint pad;
+} pc;
+
+shared uint64_t sh[128 * 5];
+shared uint64_t zt[64];   // zeta_inv^i for i < half0 (twiddle table; replaces per-stage fp_pow)
+shared uint64_t x0[64];   // w_inv^f for each local fiber f < fibers_per_wg
+shared uint64_t x0g;      // w_inv^wg_first_leaf (group base of the chirp)
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint k = pc.fold_k;
+    uint width = 1u << k;
+    uint half0 = 1u << (k - 1u);
+    uint fibers_per_wg = 64u / half0;
+    uint wg_first_leaf = gl_WorkGroupID.x * fibers_per_wg;
+    if (wg_first_leaf >= pc.leaves) {
+        return;
+    }
+    uint live_fibers = min(fibers_per_wg, pc.leaves - wg_first_leaf);
+    uint total_cells = live_fibers * width;
+    bool is_ext = (pc.flags & 1u) != 0u;
+    bool check_canon = (pc.flags & 2u) != 0u;
+
+    // Coalesced load of `live_fibers * width` cells into `sh` (128 * 5 u64 max).
+    if (!is_ext) {
+        uint word_base = wg_first_leaf * width;
+        for (uint idx = t; idx < total_cells; idx += 64u) {
+            uint gidx = word_base + idx;
+            uint64_t v = fibers[gidx];
+            if (check_canon && v >= FP_P) {
+                atomicAdd(err[0], 1u);
+                atomicMin(err[1], gidx);
+                v = 0ul;
+            }
+            sh[5u * idx] = v;
+            sh[5u * idx + 1u] = 0ul;
+            sh[5u * idx + 2u] = 0ul;
+            sh[5u * idx + 3u] = 0ul;
+            sh[5u * idx + 4u] = 0ul;
+        }
+    } else {
+        uint word_base = wg_first_leaf * width * 5u;
+        uint total_words = total_cells * 5u;
+        for (uint widx = t; widx < total_words; widx += 64u) {
+            uint gidx = word_base + widx;
+            uint64_t v = fibers[gidx];
+            if (check_canon && v >= FP_P) {
+                atomicAdd(err[0], 1u);
+                atomicMin(err[1], gidx);
+                v = 0ul;
+            }
+            sh[widx] = v;
+        }
+    }
+
+    // Per-workgroup constant setup (akapug fulcrum: hoist the repeated per-thread power chains).
+    //   x0[f] = w_inv^(wg_first_leaf + f)  -- one fp_pow for the group base plus one per stride,
+    //                                      instead of a full fp_pow(w_inv, leaf_j) on every thread.
+    //   zt[i] = zeta_inv^i for i < half0    -- stage st needs zeta_inv_st^s = zeta_inv^(s << st),
+    //                                      so one table replaces fp_pow(zeta_inv, s) every stage.
+    // Every entry is the same canonical field element the power chain produced: bit-identical.
+    uint64_t w_inv = params[0];
+    uint64_t zeta0 = params[1];
+    if (t == 0u) {
+        x0g = fp_pow(w_inv, wg_first_leaf);
+    }
+    if (t < fibers_per_wg) {
+        x0[t] = fp_pow(w_inv, t);
+    }
+    if (t < half0) {
+        zt[t] = fp_pow(zeta0, t);
+    }
+    barrier();
+
+    uint f_local = t / half0;
+    uint s = t % half0;
+    bool active_fiber = f_local < live_fibers;
+    uint leaf_j = wg_first_leaf + f_local;
+
+    uint64_t x0_inv = fp_mul(x0g, x0[f_local]);
+
+    for (uint st = 0u; st < k; ++st) {
+        uint cur_half = width >> (st + 1u);
+        uint64_t next_val[5];
+        if (active_fiber && s < cur_half) {
+            uint a_idx = (f_local * width + s) * 5u;
+            uint b_idx = (f_local * width + s + cur_half) * 5u;
+            uint64_t a[5], b[5], sum_ab[5], diff_ab[5], term0[5], scaled_diff[5], term1[5], ri[5];
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                a[c] = sh[a_idx + c];
+                b[c] = sh[b_idx + c];
+                ri[c] = params[2u + 5u * st + c];
+            }
+            ext5_add(a, b, sum_ab);
+            ext5_half(sum_ab, term0);
+            ext5_sub(a, b, diff_ab);
+            uint64_t scale = fp_mul(fp_half(x0_inv), zt[s << st]);
+            ext5_mul_base(diff_ab, scale, scaled_diff);
+            ext5_mul(ri, scaled_diff, term1);
+            ext5_add(term0, term1, next_val);
+        }
+        barrier();
+        if (active_fiber && s < cur_half) {
+            uint dst_idx = (f_local * width + s) * 5u;
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                sh[dst_idx + c] = next_val[c];
+            }
+        }
+        barrier();
+        x0_inv = fp_mul(x0_inv, x0_inv);
+    }
+
+    if (active_fiber && s == 0u) {
+        uint src_idx = (f_local * width) * 5u;
+        uint out_idx = leaf_j * 5u;
+        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            folded[out_idx + c] = sh[src_idx + c];
+        }
+    }
+}
