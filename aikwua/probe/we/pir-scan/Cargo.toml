@@ -1,0 +1,13 @@
+[package]
+name = "pir-scan"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+dark-nonlin = { git = "https://github.com/emberian/hfhss", rev = "d0af4f4289ae843a2373de7a1b8285b6123b33bc" }
+
+[profile.release]
+debug = false
+
+[workspace]
