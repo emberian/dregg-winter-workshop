@@ -1,0 +1,45 @@
+name = "panzk"
+version = "0.1.0"
+defaultTargets = ["PanZk"]
+
+[[lean_lib]]
+name = "PanZk"
+globs = ["PanZk.+"]
+
+[[lean_exe]]
+name = "panzk-art"
+root = "ArtCheck"
+
+[[lean_exe]]
+name = "panzk-emit"
+root = "Emit"
+
+[[lean_exe]]
+name = "panzk-pancake"
+root = "PancakeCheck"
+
+[[lean_exe]]
+name = "panzk-pancake-tooth"
+root = "PancakeTooth"
+
+[[lean_exe]]
+name = "panzk-zkvm-emit"
+root = "ZkvmEmit"
+
+[[lean_exe]]
+name = "panzk-xorand-emit"
+root = "XorAndEmit"
+
+[[lean_exe]]
+name = "panzk-passkey-emit"
+root = "PasskeyEmit"
+
+[[lean_exe]]
+name = "panzk-passkey-dfa-emit"
+root = "PasskeyDfaEmit"
+
+[[require]]
+name = "dsig"
+git = "https://github.com/emberian/dsig-v2"
+rev = "0e813d526ebe78380b6dfb6c3f8735678cf952e9"
+subDir = "lean"
