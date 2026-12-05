@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Zero-alloc `#![no_std]` wire layouts and codecs for `dreggference`, importing cryptographic
+//! primitives directly from `dsig-field` and `hfhss-wire`.
+
+#![cfg_attr(not(feature = "std"), no_std)]
+#![allow(clippy::manual_is_multiple_of, clippy::needless_range_loop)]
+
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
+pub use dsig_field::fp::{Fp, P};
+pub use dsig_field::keccak::turboshake256;
+pub use hfhss_wire::col_dispute;
+pub use hfhss_wire::fp61::{Prime, M61, P61, PRIMES18, Q5};
+pub use hfhss_wire::keccak::{self, ds, merkle_verify, node_hash, Digest, TurboShake256};
+
+#[cfg(feature = "alloc")]
+pub use hfhss_wire::ed25519_strict;
+#[cfg(feature = "alloc")]
+pub use hfhss_wire::erasure;
+#[cfg(feature = "alloc")]
+pub use hfhss_wire::pouw;
+
+pub mod channel;
+pub mod protocol;

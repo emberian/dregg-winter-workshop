@@ -1,0 +1,919 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Zero-alloc instruction processor for `dreggference-program` (`14` opcodes: `0..=13`, `0 B` heap).
+
+use dreggference_wire::channel::{
+    court_width, expected_manifest_depth, ix as chan, manifest_root_from_path_bytes, ManifestEntry,
+};
+use dreggference_wire::col_dispute::{
+    ptq1_block_leaf_hash, COL_DISPUTE_MAX_N, PTQ1_BLOCK_BYTES, TILE,
+};
+use dreggference_wire::protocol::{
+    compute_reputation_weight, compute_slash_split, ix, ptq1_check_defect_noalloc, registry,
+    seeds, BondOperatorArgs, DisputeWinningTileArgs, DreggError, InitConfigArgs, ModelRecord,
+    OperatorBond, ProtocolConfig, RegisterModelArgs, BPS_DENOM, LOADER_ID, MAX_CLEAN_EPOCHS,
+    MAX_MANIFEST_MATRICES, MAX_ROYALTY_BPS, NATIVE_SOL_MINT, TOKEN_2022_PROGRAM_ID,
+};
+use dreggference_wire::{node_hash, Prime, PRIMES18};
+use pinocchio::{
+    cpi::{Seed, Signer},
+    error::ProgramError,
+    sysvars::{clock::Clock, Sysvar},
+    AccountView, Address, ProgramResult,
+};
+use solana_sha256_hasher::hashv;
+
+use crate::channel;
+use crate::cpi::{
+    create_pda_account, err, is_token_2022_program, token_initialize_account3,
+    token_transfer_checked, validate_transfer_mint, verify_pda, writable_data,
+    SPL_TOKEN_ACCOUNT_LEN,
+};
+
+pub fn process_instruction(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    instruction_data: &[u8],
+) -> ProgramResult {
+    let (&op, body) = instruction_data
+        .split_first()
+        .ok_or(err(DreggError::InvalidInstruction))?;
+
+    let system_index = match op {
+        ix::INIT_CONFIG | ix::REGISTER_MODEL => Some(3),
+        ix::BOND_OPERATOR => Some(8),
+        chan::OPEN_CHANNEL => Some(5),
+        chan::DISPUTE_CHANNEL_PROJECTION => Some(8),
+        chan::SLASH_FROM_CHANNEL_DISPUTE => Some(13),
+        _ => None,
+    };
+    if let Some(index) = system_index {
+        let system = accounts
+            .get(index)
+            .ok_or(ProgramError::NotEnoughAccountKeys)?;
+        if system.address() != &pinocchio_system::ID {
+            return Err(ProgramError::IncorrectProgramId);
+        }
+    }
+
+    match op {
+        ix::INIT_CONFIG => handle_init_config(program_id, accounts, body),
+        ix::REGISTER_MODEL => handle_register_model(program_id, accounts, body),
+        ix::BOND_OPERATOR => handle_bond_operator(program_id, accounts, body),
+        ix::REQUEST_UNBOND => handle_request_unbond(program_id, accounts, body),
+        ix::WITHDRAW_UNBOND => handle_withdraw_unbond(program_id, accounts, body),
+        ix::ADVANCE_OPERATOR_EPOCH => handle_advance_operator_epoch(program_id, accounts, body),
+        ix::DISPUTE_WINNING_TILE => handle_dispute_winning_tile(program_id, accounts, body),
+        chan::OPEN_CHANNEL => channel::open(program_id, accounts, body),
+        chan::CHECKPOINT_OR_CLOSE_CHANNEL => {
+            channel::checkpoint_or_close(program_id, accounts, body)
+        }
+        chan::FORCE_CLOSE_INIT => channel::force_close_init(program_id, accounts, body),
+        chan::FORCE_CLOSE_FINALIZE => channel::force_close_finalize(program_id, accounts, body),
+        chan::DISPUTE_CHANNEL_PROJECTION => channel::dispute(program_id, accounts, body),
+        chan::SLASH_FROM_CHANNEL_DISPUTE => channel::slash(program_id, accounts, body),
+        chan::RELEASE_CHANNEL_DISPUTE => channel::release(program_id, accounts, body),
+        _ => Err(err(DreggError::InvalidInstruction)),
+    }
+}
+
+pub(crate) fn require_program_owned(acc: &AccountView, program_id: &Address) -> ProgramResult {
+    if !acc.owned_by(program_id) {
+        return Err(ProgramError::IncorrectProgramId);
+    }
+    Ok(())
+}
+
+fn check_bump(
+    acc: &AccountView,
+    program_id: &Address,
+    seeds: &[&[u8]],
+    stored: u8,
+) -> ProgramResult {
+    if verify_pda(acc.address(), seeds, program_id)? != stored {
+        return Err(err(DreggError::InvalidPda));
+    }
+    Ok(())
+}
+
+pub(crate) fn load_config(
+    account: &AccountView,
+    program_id: &Address,
+) -> Result<ProtocolConfig, ProgramError> {
+    require_program_owned(account, program_id)?;
+    let state = ProtocolConfig::unpack(&account.try_borrow()?)
+        .ok_or(err(DreggError::InvalidAccountData))?;
+    check_bump(account, program_id, &[seeds::CONFIG], state.bump)?;
+    Ok(state)
+}
+
+fn check_registry(account: &AccountView, program_id: &Address) -> Result<(u32, u8), ProgramError> {
+    require_program_owned(account, program_id)?;
+    let (count, bump) =
+        registry::header(&account.try_borrow()?).ok_or(err(DreggError::InvalidAccountData))?;
+    check_bump(account, program_id, &[seeds::REGISTRY], bump)?;
+    Ok((count, bump))
+}
+
+pub(crate) fn load_model(
+    account: &AccountView,
+    program_id: &Address,
+) -> Result<ModelRecord, ProgramError> {
+    require_program_owned(account, program_id)?;
+    let state =
+        ModelRecord::unpack(&account.try_borrow()?).ok_or(err(DreggError::InvalidAccountData))?;
+    check_bump(
+        account,
+        program_id,
+        &[seeds::MODEL, &state.model_id.to_le_bytes()],
+        state.bump,
+    )?;
+    Ok(state)
+}
+
+pub(crate) fn load_bond(
+    account: &AccountView,
+    program_id: &Address,
+) -> Result<OperatorBond, ProgramError> {
+    require_program_owned(account, program_id)?;
+    let state =
+        OperatorBond::unpack(&account.try_borrow()?).ok_or(err(DreggError::InvalidAccountData))?;
+    check_bump(
+        account,
+        program_id,
+        &[seeds::OPERATOR, &state.operator],
+        state.bump,
+    )?;
+    let (vault, bump) =
+        Address::find_program_address(&[seeds::OPERATOR_VAULT, &state.operator], program_id);
+    if vault.as_array() != &state.vault || bump != state.vault_bump {
+        return Err(err(DreggError::InvalidPda));
+    }
+    Ok(state)
+}
+
+pub(crate) fn operator_bond_for(
+    account: &AccountView,
+    program: &Address,
+    expected: &[u8; 32],
+) -> Result<OperatorBond, ProgramError> {
+    let bond = load_bond(account, program)?;
+    if &bond.operator != expected {
+        return Err(err(DreggError::Unauthorized));
+    }
+    Ok(bond)
+}
+
+pub(crate) fn store_bond(account: &mut AccountView, bond: &OperatorBond) -> ProgramResult {
+    bond.pack(&mut writable_data(account)?)
+        .ok_or(err(DreggError::InvalidAccountData))
+}
+
+pub(crate) fn update_registry_weight(
+    account: &mut AccountView,
+    program: &Address,
+    bond: &OperatorBond,
+) -> ProgramResult {
+    if bond.active != 0 {
+        check_registry(account, program)?;
+        let mut dst = writable_data(account)?;
+        registry::insert(&mut dst, &bond.operator, bond.reputation_weight).map_err(err)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn release_challenge(
+    account: &mut AccountView,
+    program: &Address,
+    member: &[u8; 32],
+) -> ProgramResult {
+    let mut bond = operator_bond_for(account, program, member)?;
+    bond.active_challenges = bond
+        .active_challenges
+        .checked_sub(1)
+        .ok_or(ProgramError::InvalidAccountData)?;
+    store_bond(account, &bond)
+}
+
+/// Verify SPL Token / Token-2022 account's `(mint, owner)` fields (bytes `0..32` and `32..64`).
+pub(crate) fn verify_token_account(
+    acc: &AccountView,
+    expected_token_program: &Address,
+    expected_mint: &[u8; 32],
+    expected_owner: &[u8; 32],
+) -> ProgramResult {
+    if !acc.owned_by(expected_token_program) {
+        return Err(ProgramError::IncorrectProgramId);
+    }
+    let data = acc.try_borrow()?;
+    if data.len() < SPL_TOKEN_ACCOUNT_LEN {
+        return Err(err(DreggError::InvalidAccountData));
+    }
+    if &data[0..32] != expected_mint {
+        return Err(err(DreggError::MintMismatch));
+    }
+    if &data[32..64] != expected_owner {
+        return Err(err(DreggError::Unauthorized));
+    }
+    Ok(())
+}
+
+/// Accounts: authority(signer), config, registry, system, program_data, col_dispute_prog, dregg_mint.
+#[inline(never)]
+fn handle_init_config(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    body: &[u8],
+) -> ProgramResult {
+    if accounts.len() != 7 {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    }
+    let loader = Address::new_from_array(LOADER_ID);
+    let (expected, _) = Address::find_program_address(&[program_id.as_ref()], &loader);
+    let authorized = {
+        let bytes = accounts[4].try_borrow()?;
+        accounts[4].address() == &expected
+            && accounts[4].owned_by(&loader)
+            && bytes.get(..4) == Some(&3u32.to_le_bytes())
+            && bytes.get(12) == Some(&1)
+            && bytes.get(13..45) == Some(accounts[0].address().as_ref())
+    };
+    if !authorized {
+        return Err(err(DreggError::Unauthorized));
+    }
+    let args = InitConfigArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
+    let court = &accounts[5];
+    if !court.executable()
+        || court.address().as_array() != &args.col_dispute_program_id
+        || args.col_dispute_program_id == [0; 32]
+        || court.address() == program_id
+    {
+        return Err(ProgramError::IncorrectProgramId);
+    }
+    let dregg_mint_acc = &accounts[6];
+    if dregg_mint_acc.address().as_array() != &args.dregg_mint
+        || !dregg_mint_acc.owned_by(&Address::new_from_array(TOKEN_2022_PROGRAM_ID))
+    {
+        return Err(err(DreggError::MintMismatch));
+    }
+    validate_transfer_mint(&dregg_mint_acc.try_borrow()?, args.dregg_decimals)?;
+    if args.dregg_mint == NATIVE_SOL_MINT
+        || u64::from(args.treasury_bps) > BPS_DENOM
+        || args.slash_bps == 0
+        || u64::from(args.slash_bps) > BPS_DENOM
+        || args.max_bond_cap == 0
+        || args.min_operator_bond == 0
+        || args.min_operator_bond > args.max_bond_cap
+        || args.unbond_slots < args.challenge_window_slots
+    {
+        return Err(err(DreggError::InvalidBpsConfig));
+    }
+    if !accounts[0].is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    if accounts[1].data_len() != 0 || accounts[2].data_len() != 0 {
+        return Err(err(DreggError::AlreadyInitialized));
+    }
+
+    let cfg_bump = verify_pda(accounts[1].address(), &[seeds::CONFIG], program_id)?;
+    let reg_bump = verify_pda(accounts[2].address(), &[seeds::REGISTRY], program_id)?;
+    let authority = *accounts[0].address().as_array();
+    let cfg_bump_s = [cfg_bump];
+    create_pda_account(
+        &accounts[0],
+        &accounts[1],
+        ProtocolConfig::LEN,
+        program_id,
+        &[Seed::from(seeds::CONFIG), Seed::from(&cfg_bump_s)],
+    )?;
+    let reg_bump_s = [reg_bump];
+    create_pda_account(
+        &accounts[0],
+        &accounts[2],
+        registry::LEN,
+        program_id,
+        &[Seed::from(seeds::REGISTRY), Seed::from(&reg_bump_s)],
+    )?;
+
+    let cfg = ProtocolConfig {
+        authority,
+        dregg_mint: args.dregg_mint,
+        builder_treasury: args.builder_treasury,
+        col_dispute_program_id: args.col_dispute_program_id,
+        treasury_bps: args.treasury_bps,
+        slash_bps: args.slash_bps,
+        unbond_slots: args.unbond_slots,
+        challenge_window_slots: args.challenge_window_slots,
+        max_bond_cap: args.max_bond_cap,
+        min_operator_bond: args.min_operator_bond,
+        active_operator_count: 0,
+        dregg_decimals: args.dregg_decimals,
+        bump: cfg_bump,
+    };
+    cfg.pack(&mut writable_data(&mut accounts[1])?)
+        .ok_or(err(DreggError::InvalidAccountData))?;
+    registry::init(&mut writable_data(&mut accounts[2])?, reg_bump)
+        .ok_or(err(DreggError::InvalidAccountData))
+}
+
+#[inline(never)]
+fn handle_register_model(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    body: &[u8],
+) -> ProgramResult {
+    if accounts.len() != 4 {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    }
+    let args = RegisterModelArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
+    if args.royalty_bps > MAX_ROYALTY_BPS || args.dim_r != TILE as u32 {
+        return Err(err(DreggError::InvalidBpsConfig));
+    }
+    if !accounts[0].is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    let cfg = load_config(&accounts[1], program_id)?;
+    if accounts[0].address().as_array() != &cfg.authority {
+        return Err(err(DreggError::Unauthorized));
+    }
+    let dims_valid = if args.num_layers == 1 {
+        court_width(args.dim_k)
+            && args.dim_n > 0
+            && args.dim_n % (TILE as u32) == 0
+            && (args.dim_n as usize) <= COL_DISPUTE_MAX_N
+    } else if args.num_layers > 1 && args.num_layers <= MAX_MANIFEST_MATRICES {
+        (args.dim_k == 0 || court_width(args.dim_k))
+            && (args.dim_n == 0
+                || (args.dim_n % (TILE as u32) == 0 && (args.dim_n as usize) <= COL_DISPUTE_MAX_N))
+    } else {
+        false
+    };
+    if args.block_admissible_flag > 1
+        || args.dim_m == 0
+        || !dims_valid
+        || args.ptq1_merkle_root == [0; 32]
+    {
+        return Err(err(DreggError::InvalidInstruction));
+    }
+    if accounts[2].data_len() != 0 {
+        return Err(err(DreggError::AlreadyInitialized));
+    }
+
+    let id_bytes = args.model_id.to_le_bytes();
+    let bump = verify_pda(
+        accounts[2].address(),
+        &[seeds::MODEL, &id_bytes],
+        program_id,
+    )?;
+    let registrar = *accounts[0].address().as_array();
+    let bump_s = [bump];
+    create_pda_account(
+        &accounts[0],
+        &accounts[2],
+        ModelRecord::LEN,
+        program_id,
+        &[
+            Seed::from(seeds::MODEL),
+            Seed::from(&id_bytes),
+            Seed::from(&bump_s),
+        ],
+    )?;
+
+    let rec = ModelRecord {
+        model_id: args.model_id,
+        registrar,
+        ptq1_merkle_root: args.ptq1_merkle_root,
+        dim_m: args.dim_m,
+        dim_k: args.dim_k,
+        dim_n: args.dim_n,
+        dim_r: args.dim_r,
+        num_layers: args.num_layers,
+        block_admissible_flag: args.block_admissible_flag,
+        creator_royalty_pubkey: args.creator_royalty_pubkey,
+        royalty_bps: args.royalty_bps,
+        bump,
+    };
+    rec.pack(&mut writable_data(&mut accounts[2])?)
+        .ok_or(err(DreggError::InvalidAccountData))
+}
+
+/// Permissionless zero-alloc admissibility dispute against a registered `ModelRecord`:
+/// proves that a `128 x 128` `PTQ1_0` weight block committed under `model.ptq1_merkle_root`
+/// fails the Kronecker / off-diagonal rank admissibility predicate, setting
+/// `model.block_admissible_flag = 0` so no new channels can open on the defective model.
+///
+/// Accounts: `model` (writable), `witness` (readonly, caller-staged buffer containing
+/// `blocks(3584 B) || q(128 B) || merkle_path(path_len * 32 B)` at `args.witness_offset`).
+#[inline(never)]
+fn handle_dispute_winning_tile(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    body: &[u8],
+) -> ProgramResult {
+    let [model_acc, witness_acc] = accounts else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+    let args = DisputeWinningTileArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
+    let mut model = load_model(model_acc, program_id)?;
+    if model.block_admissible_flag != 1
+        || model.dim_r as usize != TILE
+        || model.num_layers == 0
+        || model.num_layers > MAX_MANIFEST_MATRICES
+        || usize::from(args.prime_idx) >= PRIMES18.len()
+        || usize::from(args.path_len) > DisputeWinningTileArgs::MAX_PATH_LEN
+    {
+        return Err(err(DreggError::TileDisputeFailed));
+    }
+    let tile_depth = usize::from(args.path_len);
+    let manifest_depth = expected_manifest_depth(model.num_layers);
+    let manifest_extra = if model.num_layers > 1 {
+        12 + manifest_depth * 32
+    } else {
+        0
+    };
+    let off = args.witness_offset as usize;
+    let total_len = DisputeWinningTileArgs::TILE_WITNESS_PREFIX + tile_depth * 32 + manifest_extra;
+    let verified_inadmissible = {
+        let data = witness_acc.try_borrow()?;
+        let slice = data
+            .get(off..off.saturating_add(total_len))
+            .ok_or(err(DreggError::TileDisputeFailed))?;
+        let blocks = &slice[..TILE * PTQ1_BLOCK_BYTES];
+        let q_bytes = &slice[TILE * PTQ1_BLOCK_BYTES..DisputeWinningTileArgs::TILE_WITNESS_PREFIX];
+        let mut q = [0i8; TILE];
+        for i in 0..TILE {
+            q[i] = q_bytes[i] as i8;
+        }
+        let tile_path_end = DisputeWinningTileArgs::TILE_WITNESS_PREFIX + tile_depth * 32;
+        let path_bytes = &slice[DisputeWinningTileArgs::TILE_WITNESS_PREFIX..tile_path_end];
+
+        let (matrix_idx, dim_k, dim_n, manifest_path) = if model.num_layers > 1 {
+            let tail = &slice[tile_path_end..];
+            let m_idx = u32::from_le_bytes(tail[0..4].try_into().unwrap());
+            let dk = u32::from_le_bytes(tail[4..8].try_into().unwrap());
+            let dn = u32::from_le_bytes(tail[8..12].try_into().unwrap());
+            if !court_width(dk) || dn == 0 || dn % (TILE as u32) != 0 || (dn as usize) > COL_DISPUTE_MAX_N {
+                return Err(err(DreggError::TileDisputeFailed));
+            }
+            (m_idx, dk, dn, &tail[12..])
+        } else {
+            (0u32, model.dim_k, model.dim_n, &[][..])
+        };
+
+        let k_tiles = (dim_k as usize) / TILE;
+        let n_tiles = (dim_n as usize) / TILE;
+        let bl = args.bl as usize;
+        let bj = args.bj as usize;
+        if bl >= k_tiles || bj >= n_tiles {
+            return Err(err(DreggError::TileDisputeFailed));
+        }
+        let total_tiles = k_tiles
+            .checked_mul(n_tiles)
+            .ok_or(err(DreggError::ArithmeticOverflow))?;
+        let expected_depth = total_tiles.next_power_of_two().trailing_zeros() as usize;
+        if tile_depth != expected_depth {
+            return Err(err(DreggError::TileDisputeFailed));
+        }
+        let mut acc = ptq1_block_leaf_hash(bl, bj, blocks, &q);
+        let mut idx = bl * n_tiles + bj;
+        for d in 0..expected_depth {
+            let sib: &[u8; 32] = path_bytes[d * 32..(d + 1) * 32].try_into().unwrap();
+            acc = if idx & 1 == 0 {
+                node_hash(&acc, sib)
+            } else {
+                node_hash(sib, &acc)
+            };
+            idx >>= 1;
+        }
+        if idx != 0 {
+            return Err(err(DreggError::TileDisputeFailed));
+        }
+        if model.num_layers == 1 {
+            if acc != model.ptq1_merkle_root {
+                return Err(err(DreggError::TileDisputeFailed));
+            }
+        } else {
+            let entry = ManifestEntry {
+                matrix_idx,
+                dim_k,
+                dim_n,
+                matrix_ptq1_root: acc,
+            };
+            let sha_fn = |parts: &[&[u8]]| hashv(parts).to_bytes();
+            if manifest_root_from_path_bytes(sha_fn, model.num_layers, &entry, manifest_path)
+                != Some(model.ptq1_merkle_root)
+            {
+                return Err(err(DreggError::TileDisputeFailed));
+            }
+        }
+        let prime = Prime::new(PRIMES18[usize::from(args.prime_idx)]);
+        ptq1_check_defect_noalloc(blocks, &q, &prime, args.off_diag_idx)
+    };
+    if !verified_inadmissible {
+        return Err(err(DreggError::TileDisputeFailed));
+    }
+    model.block_admissible_flag = 0;
+    model
+        .pack(&mut writable_data(model_acc)?)
+        .ok_or(err(DreggError::InvalidAccountData))
+}
+
+#[inline(never)]
+fn handle_bond_operator(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    body: &[u8],
+) -> ProgramResult {
+    if accounts.len() != 9 {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    }
+    let args = BondOperatorArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
+    if args.amount == 0 {
+        return Err(err(DreggError::InsufficientBond));
+    }
+    if !accounts[0].is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    check_registry(&accounts[2], program_id)?;
+    if !is_token_2022_program(accounts[7].address()) {
+        return Err(ProgramError::IncorrectProgramId);
+    }
+
+    let mut cfg = load_config(&accounts[1], program_id)?;
+    if accounts[6].address().as_ref() != &cfg.dregg_mint {
+        return Err(err(DreggError::MintMismatch));
+    }
+
+    let op_pk = *accounts[0].address().as_array();
+    let vault_pk = *accounts[4].address().as_array();
+    let bond_bump = verify_pda(
+        accounts[3].address(),
+        &[seeds::OPERATOR, &op_pk],
+        program_id,
+    )?;
+    let vault_bump = verify_pda(
+        accounts[4].address(),
+        &[seeds::OPERATOR_VAULT, &op_pk],
+        program_id,
+    )?;
+
+    let mut bond = if accounts[3].data_len() == 0 {
+        let bb = [bond_bump];
+        create_pda_account(
+            &accounts[0],
+            &accounts[3],
+            OperatorBond::LEN,
+            program_id,
+            &[
+                Seed::from(seeds::OPERATOR),
+                Seed::from(&op_pk[..]),
+                Seed::from(&bb),
+            ],
+        )?;
+        let vb = [vault_bump];
+        create_pda_account(
+            &accounts[0],
+            &accounts[4],
+            SPL_TOKEN_ACCOUNT_LEN,
+            accounts[7].address(),
+            &[
+                Seed::from(seeds::OPERATOR_VAULT),
+                Seed::from(&op_pk[..]),
+                Seed::from(&vb),
+            ],
+        )?;
+        token_initialize_account3(
+            &accounts[7],
+            &accounts[4],
+            &accounts[6],
+            accounts[3].address(),
+        )?;
+        OperatorBond {
+            operator: op_pk,
+            vault: vault_pk,
+            bonded_amount: 0,
+            unbonding_amount: 0,
+            unbond_ready_slot: 0,
+            withdraw_locked_until_slot: 0,
+            epochs_clean: 0,
+            reputation_weight: 0,
+            slashed_count: 0,
+            active_challenges: 0,
+            auto_compound: args.auto_compound,
+            active: 0,
+            bump: bond_bump,
+            vault_bump,
+            last_clean_epoch: Clock::get()?.epoch,
+        }
+    } else {
+        let b = load_bond(&accounts[3], program_id)?;
+        if b.operator != op_pk || b.vault != vault_pk {
+            return Err(err(DreggError::Unauthorized));
+        }
+        b
+    };
+
+    token_transfer_checked(
+        &accounts[7],
+        &accounts[5],
+        &accounts[6],
+        &accounts[4],
+        &accounts[0],
+        args.amount,
+        cfg.dregg_decimals,
+        &[],
+    )?;
+
+    bond.bonded_amount = bond
+        .bonded_amount
+        .checked_add(args.amount)
+        .ok_or(err(DreggError::ArithmeticOverflow))?;
+    bond.auto_compound = if args.auto_compound != 0 { 1 } else { 0 };
+    if bond.active == 0 {
+        bond.epochs_clean = 0;
+    }
+    bond.reputation_weight =
+        compute_reputation_weight(bond.bonded_amount, cfg.max_bond_cap, bond.epochs_clean);
+
+    if bond.bonded_amount >= cfg.min_operator_bond
+        && (bond.unbonding_amount == 0 || bond.active != 0)
+    {
+        if bond.active == 0 {
+            bond.last_clean_epoch = Clock::get()?.epoch;
+        }
+        bond.active = 1;
+        let count = registry::insert(
+            &mut writable_data(&mut accounts[2])?,
+            &bond.operator,
+            bond.reputation_weight,
+        )
+        .map_err(err)?;
+        cfg.active_operator_count = count;
+    }
+
+    store_bond(&mut accounts[3], &bond)?;
+    cfg.pack(&mut writable_data(&mut accounts[1])?)
+        .ok_or(err(DreggError::InvalidAccountData))
+}
+
+#[inline(never)]
+fn handle_request_unbond(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    body: &[u8],
+) -> ProgramResult {
+    if accounts.len() != 4 || body.len() != 8 {
+        return Err(err(DreggError::InvalidInstruction));
+    }
+    let amount = u64::from_le_bytes(body.try_into().unwrap());
+    if !accounts[0].is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    check_registry(&accounts[2], program_id)?;
+
+    let op_pk = *accounts[0].address().as_array();
+    let mut cfg = load_config(&accounts[1], program_id)?;
+    let mut bond = load_bond(&accounts[3], program_id)?;
+    if bond.operator != op_pk {
+        return Err(err(DreggError::Unauthorized));
+    }
+    if bond.unbonding_amount != 0 {
+        return Err(err(DreggError::UnbondAlreadyPending));
+    }
+    if amount == 0 || amount > bond.bonded_amount {
+        return Err(err(DreggError::InsufficientBond));
+    }
+
+    let clock = Clock::get()?;
+    bond.bonded_amount -= amount;
+    if bond.bonded_amount < cfg.min_operator_bond {
+        bond.epochs_clean = 0;
+    }
+    bond.unbonding_amount = amount;
+    bond.unbond_ready_slot = clock
+        .slot
+        .checked_add(cfg.unbond_slots)
+        .ok_or(err(DreggError::ArithmeticOverflow))?;
+    bond.reputation_weight =
+        compute_reputation_weight(bond.bonded_amount, cfg.max_bond_cap, bond.epochs_clean);
+
+    if bond.active != 0 && bond.bonded_amount >= cfg.min_operator_bond {
+        update_registry_weight(&mut accounts[2], program_id, &bond)?;
+    }
+    if bond.bonded_amount < cfg.min_operator_bond {
+        bond.active = 0;
+        let count =
+            registry::remove(&mut writable_data(&mut accounts[2])?, &bond.operator).map_err(err)?;
+        cfg.active_operator_count = count;
+    }
+
+    cfg.pack(&mut writable_data(&mut accounts[1])?)
+        .ok_or(err(DreggError::InvalidAccountData))?;
+    store_bond(&mut accounts[3], &bond)
+}
+
+#[inline(never)]
+fn handle_withdraw_unbond(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    body: &[u8],
+) -> ProgramResult {
+    if accounts.len() != 7 || !body.is_empty() {
+        return Err(err(DreggError::InvalidInstruction));
+    }
+    if !accounts[0].is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    if !is_token_2022_program(accounts[6].address()) {
+        return Err(ProgramError::IncorrectProgramId);
+    }
+
+    let op_pk = *accounts[0].address().as_array();
+    let cfg = load_config(&accounts[1], program_id)?;
+    let mut bond = load_bond(&accounts[2], program_id)?;
+    if bond.operator != op_pk || bond.vault != *accounts[3].address().as_array() {
+        return Err(err(DreggError::Unauthorized));
+    }
+    if accounts[5].address().as_ref() != cfg.dregg_mint {
+        return Err(err(DreggError::MintMismatch));
+    }
+    if bond.unbonding_amount == 0 {
+        return Err(err(DreggError::NoPendingUnbond));
+    }
+
+    let clock = Clock::get()?;
+    if bond.active_challenges > 0
+        || clock.slot < bond.unbond_ready_slot
+        || clock.slot < bond.withdraw_locked_until_slot
+    {
+        return Err(err(DreggError::UnbondCooldownActive));
+    }
+
+    let amount = bond.unbonding_amount;
+    let bump_s = [bond.bump];
+    let signer_seeds = [
+        Seed::from(seeds::OPERATOR),
+        Seed::from(&op_pk[..]),
+        Seed::from(&bump_s),
+    ];
+    let signers = [Signer::from(&signer_seeds)];
+    token_transfer_checked(
+        &accounts[6],
+        &accounts[3],
+        &accounts[5],
+        &accounts[4],
+        &accounts[2],
+        amount,
+        cfg.dregg_decimals,
+        &signers,
+    )?;
+
+    bond.unbonding_amount = 0;
+    bond.unbond_ready_slot = 0;
+    store_bond(&mut accounts[2], &bond)
+}
+
+#[inline(never)]
+fn handle_advance_operator_epoch(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    body: &[u8],
+) -> ProgramResult {
+    if accounts.len() != 4 || body.len() != 8 {
+        return Err(err(DreggError::InvalidInstruction));
+    }
+    let delta = u64::from_le_bytes(body.try_into().unwrap());
+    if !accounts[0].is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    let cfg = load_config(&accounts[1], program_id)?;
+    if accounts[0].address().as_ref() != &cfg.authority {
+        return Err(err(DreggError::Unauthorized));
+    }
+    let mut bond = load_bond(&accounts[2], program_id)?;
+    let epoch = Clock::get()?.epoch;
+    if delta == 0 || bond.active != 1 || delta > epoch.saturating_sub(bond.last_clean_epoch) {
+        return Err(ProgramError::InvalidArgument);
+    }
+    bond.last_clean_epoch = bond
+        .last_clean_epoch
+        .checked_add(delta)
+        .ok_or(ProgramError::ArithmeticOverflow)?;
+    bond.epochs_clean = bond.epochs_clean.saturating_add(delta).min(MAX_CLEAN_EPOCHS);
+    bond.reputation_weight =
+        compute_reputation_weight(bond.bonded_amount, cfg.max_bond_cap, bond.epochs_clean);
+    update_registry_weight(&mut accounts[3], program_id, &bond)?;
+    store_bond(&mut accounts[2], &bond)
+}
+
+/// Shared `50/50` bond slashing routine operating directly on indexed accounts slice.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(crate) fn slash_operator_bond_indexed(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    challenger_idx: usize,
+    config_idx: usize,
+    registry_idx: usize,
+    offender_bond_idx: usize,
+    offender_vault_idx: usize,
+    challenger_dregg_idx: usize,
+    treasury_dregg_idx: usize,
+    dregg_mint_idx: usize,
+    token_2022_idx: usize,
+    expected_offender: &[u8; 32],
+) -> ProgramResult {
+    check_registry(&accounts[registry_idx], program_id)?;
+    if !is_token_2022_program(accounts[token_2022_idx].address()) {
+        return Err(ProgramError::IncorrectProgramId);
+    }
+
+    let mut cfg = load_config(&accounts[config_idx], program_id)?;
+    if accounts[dregg_mint_idx].address().as_ref() != &cfg.dregg_mint {
+        return Err(err(DreggError::MintMismatch));
+    }
+    let challenger_pk = *accounts[challenger_idx].address().as_array();
+    let tok_prog_addr = accounts[token_2022_idx].address().clone();
+    verify_token_account(
+        &accounts[challenger_dregg_idx],
+        &tok_prog_addr,
+        &cfg.dregg_mint,
+        &challenger_pk,
+    )?;
+    verify_token_account(
+        &accounts[treasury_dregg_idx],
+        &tok_prog_addr,
+        &cfg.dregg_mint,
+        &cfg.builder_treasury,
+    )?;
+
+    let mut bond = load_bond(&accounts[offender_bond_idx], program_id)?;
+    if &bond.operator != expected_offender
+        || bond.vault != *accounts[offender_vault_idx].address().as_array()
+    {
+        return Err(err(DreggError::Unauthorized));
+    }
+
+    let total_at_risk = bond
+        .bonded_amount
+        .checked_add(bond.unbonding_amount)
+        .ok_or(err(DreggError::ArithmeticOverflow))?;
+    let (slash_total, challenger_bounty, treasury_cut) =
+        compute_slash_split(total_at_risk, cfg.slash_bps)
+            .ok_or(err(DreggError::ArithmeticOverflow))?;
+    if slash_total > 0 {
+        let bump_s = [bond.bump];
+        let signer_seeds = [
+            Seed::from(seeds::OPERATOR),
+            Seed::from(&bond.operator[..]),
+            Seed::from(&bump_s),
+        ];
+        let signers = [Signer::from(&signer_seeds)];
+        token_transfer_checked(
+            &accounts[token_2022_idx],
+            &accounts[offender_vault_idx],
+            &accounts[dregg_mint_idx],
+            &accounts[challenger_dregg_idx],
+            &accounts[offender_bond_idx],
+            challenger_bounty,
+            cfg.dregg_decimals,
+            &signers,
+        )?;
+        token_transfer_checked(
+            &accounts[token_2022_idx],
+            &accounts[offender_vault_idx],
+            &accounts[dregg_mint_idx],
+            &accounts[treasury_dregg_idx],
+            &accounts[offender_bond_idx],
+            treasury_cut,
+            cfg.dregg_decimals,
+            &signers,
+        )?;
+
+        let from_bonded = slash_total.min(bond.bonded_amount);
+        bond.bonded_amount -= from_bonded;
+        bond.unbonding_amount = bond
+            .unbonding_amount
+            .saturating_sub(slash_total - from_bonded);
+        if bond.unbonding_amount == 0 {
+            bond.unbond_ready_slot = 0;
+        }
+    }
+    bond.epochs_clean = 0;
+    bond.last_clean_epoch = Clock::get()?.epoch;
+    bond.slashed_count = bond.slashed_count.saturating_add(1);
+    bond.reputation_weight =
+        compute_reputation_weight(bond.bonded_amount, cfg.max_bond_cap, bond.epochs_clean);
+    if bond.active != 0 && bond.bonded_amount >= cfg.min_operator_bond {
+        update_registry_weight(&mut accounts[registry_idx], program_id, &bond)?;
+    }
+    if bond.bonded_amount < cfg.min_operator_bond {
+        bond.active = 0;
+        let count = registry::remove(&mut writable_data(&mut accounts[registry_idx])?, &bond.operator)
+            .map_err(err)?;
+        cfg.active_operator_count = count;
+        cfg.pack(&mut writable_data(&mut accounts[config_idx])?)
+            .ok_or(err(DreggError::InvalidAccountData))?;
+    }
+
+    store_bond(&mut accounts[offender_bond_idx], &bond)
+}

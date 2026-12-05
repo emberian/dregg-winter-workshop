@@ -1,0 +1,31 @@
+[package]
+name = "dreggference-program"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+rust-version = "1.89"
+description = "Zero-alloc Solana SBF program for dreggference: $DREGG Token-2022 operator bonds, PTQ1_0 model registry with admissibility court, and DRGCHN01 inference channels."
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }
+
+[dependencies]
+dreggference-wire = { path = "../dreggference-wire", default-features = false }
+pinocchio = { version = "0.12.0", default-features = false, features = ["cpi"] }
+pinocchio-system = { version = "0.7.1", default-features = false }
+solana-sha256-hasher = { version = "3.1", features = ["sha2"] }
+
+[dev-dependencies]
+solana-address = { version = ">=2.7.0, <2.9", features = ["curve25519", "sha2"] }
+spl-token-2022-interface = "4.0.0"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = 3
+overflow-checks = true
