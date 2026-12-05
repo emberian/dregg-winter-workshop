@@ -1,0 +1,4040 @@
+{
+  "crate": "aeneas/qsag-verified",
+  "format": 1,
+  "functions": [
+    {
+      "defined_at": "aeneas/qsag-verified/src/authenticated_belt.rs:143",
+      "extracted": true,
+      "function": "qsag_verified::authenticated_belt::VerifiedBeltQuorumGuard::ack_bitmap",
+      "lean_definition": "authenticated_belt.VerifiedBeltQuorumGuard.impl.ack_bitmap",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-quorum/src/quorum_jorts.rs:2036 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/authenticated_belt.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/authenticated_belt.rs:140",
+      "extracted": true,
+      "function": "qsag_verified::authenticated_belt::VerifiedBeltQuorumGuard::ack_count",
+      "lean_definition": "authenticated_belt.VerifiedBeltQuorumGuard.ack_count",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-quorum/src/quorum_jorts.rs:2037 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/authenticated_belt.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/authenticated_belt.rs:274",
+      "extracted": true,
+      "function": "qsag_verified::authenticated_belt::VerifiedBeltQuorumGuard::authorize_shares",
+      "lean_definition": "authenticated_belt.VerifiedBeltQuorumGuard.authorize_shares",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/BeltAckProvenance.lean",
+        "aeneas/lean/QsagVerified/Proofs/MultiTurnMediationAndReachability.lean",
+        "aeneas/lean/QsagVerified/Proofs/PantsAndQuorumGuards.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-quorum/src/quorum_jorts.rs:2038 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/authenticated_belt.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/authenticated_belt.rs:161",
+      "extracted": true,
+      "function": "qsag_verified::authenticated_belt::VerifiedBeltQuorumGuard::guard_key_commit",
+      "lean_definition": "authenticated_belt.VerifiedBeltQuorumGuard.impl.guard_key_commit",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-quorum/src/quorum_jorts.rs:1864 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": []
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/authenticated_belt.rs:158",
+      "extracted": true,
+      "function": "qsag_verified::authenticated_belt::VerifiedBeltQuorumGuard::is_poisoned",
+      "lean_definition": "authenticated_belt.VerifiedBeltQuorumGuard.is_poisoned",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-quorum/src/quorum_jorts.rs:1762 (method-lexical)",
+        "crates/qsag-quorum/src/quorum_jorts.rs:1885 (method-lexical)",
+        "crates/qsag-quorum/src/quorum_jorts.rs:2008 (method-lexical)",
+        "crates/qsag-quorum/src/quorum_jorts.rs:2039 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/authenticated_belt.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/authenticated_belt.rs:146",
+      "extracted": true,
+      "function": "qsag_verified::authenticated_belt::VerifiedBeltQuorumGuard::n",
+      "lean_definition": "authenticated_belt.VerifiedBeltQuorumGuard.n",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-quorum/src/quorum_jorts.rs:1949 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": []
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/authenticated_belt.rs:104",
+      "extracted": true,
+      "function": "qsag_verified::authenticated_belt::VerifiedBeltQuorumGuard::new_validated",
+      "lean_definition": "authenticated_belt.VerifiedBeltQuorumGuard.new_validated",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/BeltAckProvenance.lean",
+        "aeneas/lean/QsagVerified/Proofs/MultiTurnMediationAndReachability.lean",
+        "aeneas/lean/QsagVerified/Proofs/PantsAndQuorumGuards.lean"
+      ],
+      "lean_weld_modules": [
+        "aeneas/lean/QsagVerified/Proofs/RealSpecBeltWeld.lean"
+      ],
+      "production_call_sites": [
+        "crates/qsag-quorum/src/quorum_jorts.rs:1633 (assoc)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/authenticated_belt.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/authenticated_belt.rs:152",
+      "extracted": true,
+      "function": "qsag_verified::authenticated_belt::VerifiedBeltQuorumGuard::next_epoch",
+      "lean_definition": "authenticated_belt.VerifiedBeltQuorumGuard.next_epoch",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-quorum/src/quorum_jorts.rs:1068 (method-lexical)",
+        "crates/qsag-quorum/src/quorum_jorts.rs:1098 (method-lexical)",
+        "crates/qsag-quorum/src/quorum_jorts.rs:1304 (method-lexical)",
+        "crates/qsag-quorum/src/quorum_jorts.rs:1316 (method-lexical)",
+        "crates/qsag-quorum/src/quorum_jorts.rs:1710 (method-lexical)",
+        "crates/qsag-quorum/src/quorum_jorts.rs:1742 (method-lexical)",
+        "crates/qsag-quorum/src/quorum_jorts.rs:1745 (method-lexical)",
+        "crates/qsag-quorum/src/quorum_jorts.rs:1810 (method-lexical)",
+        "crates/qsag-quorum/src/quorum_jorts.rs:1840 (method-lexical)",
+        "crates/qsag-quorum/src/quorum_jorts.rs:2311 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [
+        "crates/qsag-quorum/src/quorum_jorts.rs:2636 (method-lexical)"
+      ],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/authenticated_belt.rs:155",
+      "extracted": true,
+      "function": "qsag_verified::authenticated_belt::VerifiedBeltQuorumGuard::phase",
+      "lean_definition": "authenticated_belt.VerifiedBeltQuorumGuard.phase",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-quorum/src/quorum_jorts.rs:2019 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/authenticated_belt.rs:165",
+      "extracted": true,
+      "function": "qsag_verified::authenticated_belt::VerifiedBeltQuorumGuard::propose_or_retry_epoch",
+      "lean_definition": "authenticated_belt.VerifiedBeltQuorumGuard.propose_or_retry_epoch",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/BeltAckProvenance.lean",
+        "aeneas/lean/QsagVerified/Proofs/MultiTurnMediationAndReachability.lean",
+        "aeneas/lean/QsagVerified/Proofs/PantsAndQuorumGuards.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-quorum/src/quorum_jorts.rs:1815 (method-lexical)",
+        "crates/qsag-quorum/src/quorum_jorts.rs:1884 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/authenticated_belt.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/authenticated_belt.rs:149",
+      "extracted": true,
+      "function": "qsag_verified::authenticated_belt::VerifiedBeltQuorumGuard::q",
+      "lean_definition": "authenticated_belt.VerifiedBeltQuorumGuard.q",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-quorum/src/quorum_jorts.rs:1949 (method-lexical)",
+        "crates/qsag-quorum/src/quorum_jorts.rs:1952 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": []
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/authenticated_belt.rs:206",
+      "extracted": true,
+      "function": "qsag_verified::authenticated_belt::VerifiedBeltQuorumGuard::record_custodian_ack",
+      "lean_definition": "authenticated_belt.VerifiedBeltQuorumGuard.record_custodian_ack",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/BeltAckProvenance.lean",
+        "aeneas/lean/QsagVerified/Proofs/MultiTurnMediationAndReachability.lean",
+        "aeneas/lean/QsagVerified/Proofs/PantsAndQuorumGuards.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-quorum/src/quorum_jorts.rs:2005 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/authenticated_belt.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/authenticated_belt.rs:289",
+      "extracted": true,
+      "function": "qsag_verified::authenticated_belt::VerifiedBeltQuorumGuard::step",
+      "lean_definition": "authenticated_belt.VerifiedBeltQuorumGuard.step",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/BeltAckProvenance.lean",
+        "aeneas/lean/QsagVerified/Proofs/MultiTurnMediationAndReachability.lean",
+        "aeneas/lean/QsagVerified/Proofs/PantsAndQuorumGuards.lean"
+      ],
+      "lean_weld_modules": [
+        "aeneas/lean/QsagVerified/Proofs/RealSpecBeltWeld.lean"
+      ],
+      "production_call_sites": [
+        "crates/qsag-quorum/src/quorum_jorts.rs:1661 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/authenticated_belt.rs:32",
+      "extracted": true,
+      "function": "qsag_verified::authenticated_belt::custodian_ack_tag",
+      "lean_definition": "authenticated_belt.custodian_ack_tag",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/BeltAckProvenance.lean",
+        "aeneas/lean/QsagVerified/Proofs/MultiTurnMediationAndReachability.lean",
+        "aeneas/lean/QsagVerified/Proofs/PantsAndQuorumGuards.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-quorum/src/access.rs:480 (path)",
+        "crates/qsag-quorum/src/access.rs:507 (path)",
+        "crates/qsag-quorum/src/quorum_jorts.rs:1920 (path)",
+        "crates/qsag-quorum/src/quorum_jorts.rs:1971 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/authenticated_belt.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/authenticated_belt.rs:51",
+      "extracted": true,
+      "function": "qsag_verified::authenticated_belt::wal_receipt_tag",
+      "lean_definition": "authenticated_belt.wal_receipt_tag",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/MultiTurnMediationAndReachability.lean",
+        "aeneas/lean/QsagVerified/Proofs/PantsAndQuorumGuards.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-quorum/src/quorum_jorts.rs:1653 (path)",
+        "crates/qsag-quorum/src/quorum_jorts.rs:1867 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/authenticated_belt.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/belt_latch_kernel.rs:213",
+      "extracted": true,
+      "function": "qsag_verified::belt_latch_kernel::BeltLatchKernel::bind",
+      "lean_definition": "belt_latch_kernel.BeltLatchKernel.bind",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/belt_latch.rs:1085 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1246 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [
+        "crates/qsag-core/src/belt_latch.rs:1428 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1471 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1478 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1483 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1506 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1509 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1525 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1536 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1540 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1557 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1569 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1575 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1584 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1595 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1603 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1612 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1618 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1624 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1628 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1637 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1651 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1658 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1666 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1670 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1678 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1684 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1689 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1693 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1706 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1710 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1719 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1753 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1795 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1796 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1799 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1854 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1890 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1891 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1896 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1897 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1913 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1914 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1915 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1923 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1930 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1945 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1990 (method-lexical)"
+      ],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/belt_latch_kernel.rs:195",
+      "extracted": true,
+      "function": "qsag_verified::belt_latch_kernel::BeltLatchKernel::capacity_limit",
+      "lean_definition": "belt_latch_kernel.BeltLatchKernel.impl.capacity_limit",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/belt_latch.rs:1078 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1184 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1219 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": []
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/belt_latch_kernel.rs:199",
+      "extracted": true,
+      "function": "qsag_verified::belt_latch_kernel::BeltLatchKernel::has_in_flight",
+      "lean_definition": "belt_latch_kernel.BeltLatchKernel.impl.has_in_flight",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/belt_latch.rs:1171 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1221 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/belt_latch_kernel.rs:203",
+      "extracted": true,
+      "function": "qsag_verified::belt_latch_kernel::BeltLatchKernel::in_flight",
+      "lean_definition": "belt_latch_kernel.BeltLatchKernel.impl.in_flight",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/belt_latch.rs:1222 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [
+        "crates/qsag-core/src/belt_latch.rs:1476 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1515 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1530 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1554 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1607 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1724 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1801 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:2053 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:2144 (method-lexical)"
+      ],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/belt_latch_kernel.rs:207",
+      "extracted": true,
+      "function": "qsag_verified::belt_latch_kernel::BeltLatchKernel::is_wal_poisoned",
+      "lean_definition": "belt_latch_kernel.BeltLatchKernel.is_wal_poisoned",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/belt_latch.rs:1004 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1129 (assoc)",
+        "crates/qsag-core/src/belt_latch.rs:1133 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1224 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [
+        "crates/qsag-core/src/belt_latch.rs:1474 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1512 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1528 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1529 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1553 (method-lexical)"
+      ],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/belt_latch_kernel.rs:142",
+      "extracted": true,
+      "function": "qsag_verified::belt_latch_kernel::BeltLatchKernel::new_empty",
+      "lean_definition": "belt_latch_kernel.BeltLatchKernel.new_empty",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/belt_latch.rs:1101 (assoc)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/belt_latch_kernel.rs:191",
+      "extracted": true,
+      "function": "qsag_verified::belt_latch_kernel::BeltLatchKernel::next_epoch",
+      "lean_definition": "belt_latch_kernel.BeltLatchKernel.impl.next_epoch",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/belt_latch.rs:1181 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1189 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1220 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [
+        "crates/qsag-core/src/belt_latch.rs:1476 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1513 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1516 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1531 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1555 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1606 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1615 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1621 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1640 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1645 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:2052 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:2143 (method-lexical)"
+      ],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/belt_latch_kernel.rs:162",
+      "extracted": true,
+      "function": "qsag_verified::belt_latch_kernel::BeltLatchKernel::recover",
+      "lean_definition": "belt_latch_kernel.BeltLatchKernel.recover",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/belt_latch.rs:1113 (assoc)",
+        "crates/qsag-core/src/belt_latch.rs:1228 (assoc)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/belt_latch_kernel.rs:46",
+      "extracted": true,
+      "function": "qsag_verified::belt_latch_kernel::belt_latch_digits_eq",
+      "lean_definition": "belt_latch_kernel.belt_latch_digits_eq",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::belt_latch_kernel::BeltLatchKernel::bind",
+        "edge": "definite"
+      },
+      "same_named_production_fns": [],
+      "status": "reached",
+      "test_call_sites": [],
+      "verified_crate_tests": []
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/cred_and_hd_guards.rs:354",
+      "extracted": true,
+      "function": "qsag_verified::cred_and_hd_guards::HdCommittedZeroTest::family_quarantined",
+      "lean_definition": "cred_and_hd_guards.HdCommittedZeroTest.impl.family_quarantined",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "same_named_production_fns": [],
+      "status": "test-only",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/cred_and_hd_guards.rs:390",
+      "extracted": true,
+      "function": "qsag_verified::cred_and_hd_guards::HdCommittedZeroTest::freeze_peer_commitment",
+      "lean_definition": "cred_and_hd_guards.HdCommittedZeroTest.freeze_peer_commitment",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/CredAndHdGuards.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "same_named_production_fns": [],
+      "status": "proof-only",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/cred_and_hd_guards.rs:349",
+      "extracted": true,
+      "function": "qsag_verified::cred_and_hd_guards::HdCommittedZeroTest::modulus_q",
+      "lean_definition": "cred_and_hd_guards.HdCommittedZeroTest.impl.modulus_q",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "same_named_production_fns": [],
+      "status": "unreferenced",
+      "test_call_sites": [],
+      "verified_crate_tests": []
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/cred_and_hd_guards.rs:370",
+      "extracted": true,
+      "function": "qsag_verified::cred_and_hd_guards::HdCommittedZeroTest::new_awaiting_peer_commit",
+      "lean_definition": "cred_and_hd_guards.HdCommittedZeroTest.new_awaiting_peer_commit",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/CredAndHdGuards.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "same_named_production_fns": [],
+      "status": "proof-only",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/cred_and_hd_guards.rs:433",
+      "extracted": true,
+      "function": "qsag_verified::cred_and_hd_guards::HdCommittedZeroTest::open_local_residual",
+      "lean_definition": "cred_and_hd_guards.HdCommittedZeroTest.open_local_residual",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/CredAndHdGuards.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "same_named_production_fns": [],
+      "status": "proof-only",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/cred_and_hd_guards.rs:344",
+      "extracted": true,
+      "function": "qsag_verified::cred_and_hd_guards::HdCommittedZeroTest::phase",
+      "lean_definition": "cred_and_hd_guards.HdCommittedZeroTest.impl.phase",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::authenticated_belt::VerifiedBeltQuorumGuard::phase",
+        "edge": "lexical"
+      },
+      "same_named_production_fns": [],
+      "status": "reached",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/cred_and_hd_guards.rs:359",
+      "extracted": true,
+      "function": "qsag_verified::cred_and_hd_guards::HdCommittedZeroTest::quarantine",
+      "lean_definition": "cred_and_hd_guards.HdCommittedZeroTest.quarantine",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "same_named_production_fns": [],
+      "status": "unreferenced",
+      "test_call_sites": [],
+      "verified_crate_tests": []
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/cred_and_hd_guards.rs:339",
+      "extracted": true,
+      "function": "qsag_verified::cred_and_hd_guards::HdCommittedZeroTest::session_id",
+      "lean_definition": "cred_and_hd_guards.HdCommittedZeroTest.impl.session_id",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "same_named_production_fns": [],
+      "status": "test-only",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/opening_guard.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/cred_and_hd_guards.rs:476",
+      "extracted": true,
+      "function": "qsag_verified::cred_and_hd_guards::HdCommittedZeroTest::verify_peer_opening",
+      "lean_definition": "cred_and_hd_guards.HdCommittedZeroTest.verify_peer_opening",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/CredAndHdGuards.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "same_named_production_fns": [],
+      "status": "proof-only",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/cred_and_hd_guards.rs:249",
+      "extracted": true,
+      "function": "qsag_verified::cred_and_hd_guards::MlDsaReleaseGate::abort_in_place",
+      "lean_definition": "cred_and_hd_guards.MlDsaReleaseGate.abort_in_place",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/RealSpecGuardBoundary.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-cred/src/threshold_mldsa.rs:2029 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": []
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/cred_and_hd_guards.rs:150",
+      "extracted": true,
+      "function": "qsag_verified::cred_and_hd_guards::MlDsaReleaseGate::aborted",
+      "lean_definition": "cred_and_hd_guards.MlDsaReleaseGate.impl.aborted",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/RealSpecGuardBoundary.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::cred_and_hd_guards::MlDsaReleaseGate::try_release_z_share_into",
+        "edge": "lexical"
+      },
+      "same_named_production_fns": [],
+      "status": "reached",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/cred_and_hd_guards.rs:140",
+      "extracted": true,
+      "function": "qsag_verified::cred_and_hd_guards::MlDsaReleaseGate::attempt",
+      "lean_definition": "cred_and_hd_guards.MlDsaReleaseGate.impl.attempt",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/RealSpecGuardBoundary.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-cred/src/threshold_mldsa.rs:2085 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": []
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/cred_and_hd_guards.rs:156",
+      "extracted": true,
+      "function": "qsag_verified::cred_and_hd_guards::MlDsaReleaseGate::new_sealed",
+      "lean_definition": "cred_and_hd_guards.MlDsaReleaseGate.new_sealed",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/CallerContracts.lean",
+        "aeneas/lean/QsagVerified/Proofs/CredAndHdGuards.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-cred/src/threshold_mldsa.rs:2050 (assoc)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/cred_and_hd_guards.rs:145",
+      "extracted": true,
+      "function": "qsag_verified::cred_and_hd_guards::MlDsaReleaseGate::released",
+      "lean_definition": "cred_and_hd_guards.MlDsaReleaseGate.impl.released",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/RealSpecGuardBoundary.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::cred_and_hd_guards::MlDsaReleaseGate::try_release_z_share_into",
+        "edge": "lexical"
+      },
+      "same_named_production_fns": [],
+      "status": "reached",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/cred_and_hd_guards.rs:135",
+      "extracted": true,
+      "function": "qsag_verified::cred_and_hd_guards::MlDsaReleaseGate::session_id",
+      "lean_definition": "cred_and_hd_guards.MlDsaReleaseGate.impl.session_id",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-cred/src/threshold_mldsa.rs:2084 (method-lexical)",
+        "crates/qsag-cred/src/threshold_mldsa.rs:2595 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/opening_guard.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/cred_and_hd_guards.rs:173",
+      "extracted": true,
+      "function": "qsag_verified::cred_and_hd_guards::MlDsaReleaseGate::try_release_z_share",
+      "lean_definition": "cred_and_hd_guards.MlDsaReleaseGate.try_release_z_share",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/CallerContracts.lean",
+        "aeneas/lean/QsagVerified/Proofs/CredAndHdGuards.lean",
+        "aeneas/lean/QsagVerified/Proofs/RealSpecGuardBoundary.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::cred_and_hd_guards::MlDsaReleaseGate::try_release_z_share_into",
+        "edge": "lexical"
+      },
+      "same_named_production_fns": [],
+      "status": "reached",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/cred_and_hd_guards.rs:218",
+      "extracted": true,
+      "function": "qsag_verified::cred_and_hd_guards::MlDsaReleaseGate::try_release_z_share_into",
+      "lean_definition": "cred_and_hd_guards.MlDsaReleaseGate.try_release_z_share_into",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/RealSpecGuardBoundary.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-cred/src/threshold_mldsa.rs:2082 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": []
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/cred_and_hd_guards.rs:64",
+      "extracted": true,
+      "function": "qsag_verified::cred_and_hd_guards::check_mldsa44_norm_bounds",
+      "lean_definition": "cred_and_hd_guards.check_mldsa44_norm_bounds",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/CredAndHdGuards.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-cred/src/fips204_ntt.rs:934 (path)",
+        "crates/qsag-cred/src/fips204_ntt.rs:1480 (path)",
+        "crates/qsag-cred/src/fips204_ntt.rs:1507 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/cred_and_hd_guards.rs:80",
+      "extracted": true,
+      "function": "qsag_verified::cred_and_hd_guards::check_mldsa65_norm_bounds",
+      "lean_definition": "cred_and_hd_guards.check_mldsa65_norm_bounds",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/CredAndHdGuards.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-cred/src/fips204_ntt.rs:935 (path)",
+        "crates/qsag-cred/src/fips204_ntt.rs:1481 (path)",
+        "crates/qsag-cred/src/fips204_ntt.rs:1508 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/cred_and_hd_guards.rs:50",
+      "extracted": true,
+      "function": "qsag_verified::cred_and_hd_guards::mldsa44_sample_eta2_nibble_mod_q",
+      "lean_definition": "cred_and_hd_guards.mldsa44_sample_eta2_nibble_mod_q",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/CredAndHdGuards.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-cred/src/fips204_ntt.rs:1135 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [
+        "crates/qsag-cred/src/fips204_ntt.rs:1025 (path)",
+        "crates/qsag-cred/src/fips204_ntt.rs:1930 (path)"
+      ],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/cred_and_hd_guards.rs:263",
+      "extracted": true,
+      "function": "qsag_verified::cred_and_hd_guards::toprf_majority_of_3_goldilocks",
+      "lean_definition": "cred_and_hd_guards.toprf_majority_of_3_goldilocks",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/CredAndHdGuards.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "same_named_production_fns": [],
+      "status": "proof-only",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/fips205.rs:69",
+      "extracted": true,
+      "function": "qsag_verified::fips205::Fips205Adrs::from_tree_u96",
+      "lean_definition": "fips205.Fips205Adrs.from_tree_u96",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/fips205.rs:297 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/fips205.rs:34",
+      "extracted": true,
+      "function": "qsag_verified::fips205::Fips205AdrsType::from_u32",
+      "lean_definition": "fips205.Fips205AdrsType.from_u32",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/Adrs.lean",
+        "aeneas/lean/QsagVerified/Proofs/AdrsConverse.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/fips205.rs:293 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": []
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/fips205.rs:21",
+      "extracted": true,
+      "function": "qsag_verified::fips205::Fips205AdrsType::to_u32",
+      "lean_definition": "fips205.Fips205AdrsType.to_u32",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/Adrs.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::fips205::encode_fips205_adrs",
+        "edge": "lexical"
+      },
+      "same_named_production_fns": [],
+      "status": "reached",
+      "test_call_sites": [],
+      "verified_crate_tests": []
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/fips205.rs:148",
+      "extracted": true,
+      "function": "qsag_verified::fips205::decode_fips205_adrs",
+      "lean_definition": "fips205.decode_fips205_adrs",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/Adrs.lean",
+        "aeneas/lean/QsagVerified/Proofs/AdrsConverse.lean",
+        "aeneas/lean/QsagVerified/Proofs/Epoch.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/fips205.rs:309 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/fips205.rs:92",
+      "extracted": true,
+      "function": "qsag_verified::fips205::encode_fips205_adrs",
+      "lean_definition": "fips205.encode_fips205_adrs",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/Adrs.lean",
+        "aeneas/lean/QsagVerified/Proofs/AdrsConverse.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/fips205.rs:289 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/fips205.rs:288",
+      "extracted": true,
+      "function": "qsag_verified::fips205::fips205_f",
+      "lean_definition": "fips205.fips205_f",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/Hash.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::fips205::fips205_wots_chain",
+        "edge": "definite"
+      },
+      "same_named_production_fns": [
+        "crates/qsag-core/src/fips205.rs:1038"
+      ],
+      "status": "reached",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/fips205.rs:300",
+      "extracted": true,
+      "function": "qsag_verified::fips205::fips205_wots_chain",
+      "lean_definition": "fips205.fips205_wots_chain",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/Hash.lean",
+        "aeneas/lean/QsagVerified/Proofs/Tsw.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/fips205.rs:2065 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/fips205.rs:273",
+      "extracted": true,
+      "function": "qsag_verified::fips205::fips205_wots_checksum",
+      "lean_definition": "fips205.fips205_wots_checksum",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/Wots.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/fips205.rs:1151 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/fips205.rs:323",
+      "extracted": true,
+      "function": "qsag_verified::fips205::tsw_canonical_target_sum",
+      "lean_definition": "fips205.tsw_canonical_target_sum",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/Tsw.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/tsw_baggy.rs:498 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/fips205.rs:333",
+      "extracted": true,
+      "function": "qsag_verified::fips205::tsw_check_target_sum",
+      "lean_definition": "fips205.tsw_check_target_sum",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/Epoch.lean",
+        "aeneas/lean/QsagVerified/Proofs/Tsw.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/tsw_baggy.rs:580 (path)",
+        "crates/qsag-core/src/tsw_baggy.rs:611 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/fips205.rs:226",
+      "extracted": true,
+      "function": "qsag_verified::fips205::wots_checksum_base16",
+      "lean_definition": "fips205.wots_checksum_base16",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/Wots.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::fips205::fips205_wots_checksum",
+        "edge": "definite"
+      },
+      "same_named_production_fns": [],
+      "status": "reached",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/fips205.rs:175",
+      "extracted": true,
+      "function": "qsag_verified::fips205::wots_extract_base16_digits",
+      "lean_definition": "fips205.wots_extract_base16_digits",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/Wots.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::fips205::fips205_wots_checksum",
+        "edge": "definite"
+      },
+      "same_named_production_fns": [],
+      "status": "reached",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/goldilocks.rs:67",
+      "extracted": true,
+      "function": "qsag_verified::goldilocks::goldilocks_add",
+      "lean_definition": "goldilocks.goldilocks_add",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/ElfMirTriangles.lean",
+        "aeneas/lean/QsagVerified/Proofs/Goldilocks.lean"
+      ],
+      "lean_weld_modules": [
+        "aeneas/lean/QsagVerified/Proofs/RealSpecFieldWeld.lean"
+      ],
+      "production_call_sites": [
+        "crates/qsag-core/src/field/goldilocks.rs:202 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/goldilocks.rs:53",
+      "extracted": true,
+      "function": "qsag_verified::goldilocks::goldilocks_canon",
+      "lean_definition": "goldilocks.goldilocks_canon",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/Goldilocks.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/field/goldilocks.rs:111 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/goldilocks.rs:184",
+      "extracted": true,
+      "function": "qsag_verified::goldilocks::goldilocks_ext2_add",
+      "lean_definition": "goldilocks.goldilocks_ext2_add",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/Goldilocks.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/field/goldilocks.rs:459 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/goldilocks.rs:212",
+      "extracted": true,
+      "function": "qsag_verified::goldilocks::goldilocks_ext2_mul",
+      "lean_definition": "goldilocks.goldilocks_ext2_mul",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/Goldilocks.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/field/goldilocks.rs:484 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/goldilocks.rs:202",
+      "extracted": true,
+      "function": "qsag_verified::goldilocks::goldilocks_ext2_neg",
+      "lean_definition": "goldilocks.goldilocks_ext2_neg",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/field/goldilocks.rs:475 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/goldilocks.rs:193",
+      "extracted": true,
+      "function": "qsag_verified::goldilocks::goldilocks_ext2_sub",
+      "lean_definition": "goldilocks.goldilocks_ext2_sub",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/field/goldilocks.rs:467 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/goldilocks.rs:38",
+      "extracted": true,
+      "function": "qsag_verified::goldilocks::goldilocks_from_canonical",
+      "lean_definition": "goldilocks.goldilocks_from_canonical",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/Epoch.lean",
+        "aeneas/lean/QsagVerified/Proofs/Goldilocks.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/field/goldilocks.rs:62 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/goldilocks.rs:177",
+      "extracted": true,
+      "function": "qsag_verified::goldilocks::goldilocks_inv",
+      "lean_definition": "goldilocks.goldilocks_inv",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/Goldilocks.lean"
+      ],
+      "lean_weld_modules": [
+        "aeneas/lean/QsagVerified/Proofs/RealSpecFieldWeld.lean"
+      ],
+      "production_call_sites": [
+        "crates/qsag-core/src/field/goldilocks.rs:286 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/goldilocks.rs:160",
+      "extracted": true,
+      "function": "qsag_verified::goldilocks::goldilocks_inv_or_zero",
+      "lean_definition": "goldilocks.goldilocks_inv_or_zero",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/Goldilocks.lean"
+      ],
+      "lean_weld_modules": [
+        "aeneas/lean/QsagVerified/Proofs/RealSpecFieldWeld.lean"
+      ],
+      "production_call_sites": [
+        "crates/qsag-core/src/field/goldilocks.rs:271 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/goldilocks.rs:114",
+      "extracted": true,
+      "function": "qsag_verified::goldilocks::goldilocks_mul",
+      "lean_definition": "goldilocks.goldilocks_mul",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/ElfMirTriangles.lean",
+        "aeneas/lean/QsagVerified/Proofs/Goldilocks.lean"
+      ],
+      "lean_weld_modules": [
+        "aeneas/lean/QsagVerified/Proofs/RealSpecFieldWeld.lean"
+      ],
+      "production_call_sites": [
+        "crates/qsag-core/src/field/goldilocks.rs:228 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/goldilocks.rs:94",
+      "extracted": true,
+      "function": "qsag_verified::goldilocks::goldilocks_neg",
+      "lean_definition": "goldilocks.goldilocks_neg",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/Goldilocks.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/field/goldilocks.rs:220 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/goldilocks.rs:129",
+      "extracted": true,
+      "function": "qsag_verified::goldilocks::goldilocks_pow7",
+      "lean_definition": "goldilocks.goldilocks_pow7",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/Goldilocks.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-accel/src/poseidon2.rs:84 (path)",
+        "crates/qsag-core/src/field/goldilocks.rs:244 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/goldilocks.rs:102",
+      "extracted": true,
+      "function": "qsag_verified::goldilocks::goldilocks_reduce128",
+      "lean_definition": "goldilocks.goldilocks_reduce128",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/Goldilocks.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/field/goldilocks.rs:131 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/goldilocks.rs:123",
+      "extracted": true,
+      "function": "qsag_verified::goldilocks::goldilocks_square",
+      "lean_definition": "goldilocks.goldilocks_square",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/Goldilocks.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/field/goldilocks.rs:236 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/goldilocks.rs:83",
+      "extracted": true,
+      "function": "qsag_verified::goldilocks::goldilocks_sub",
+      "lean_definition": "goldilocks.goldilocks_sub",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/ElfMirTriangles.lean",
+        "aeneas/lean/QsagVerified/Proofs/Goldilocks.lean"
+      ],
+      "lean_weld_modules": [
+        "aeneas/lean/QsagVerified/Proofs/RealSpecFieldWeld.lean"
+      ],
+      "production_call_sites": [
+        "crates/qsag-core/src/field/goldilocks.rs:211 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/keccak.rs:280",
+      "extracted": true,
+      "function": "qsag_verified::keccak::Shake256Sponge::absorb",
+      "lean_definition": "keccak.Shake256Sponge.absorb",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/MultiTurnMediationAndReachability.lean",
+        "aeneas/lean/QsagVerified/Proofs/PolicyAndAddr.lean",
+        "aeneas/lean/QsagVerified/Proofs/Sponge.lean",
+        "aeneas/lean/QsagVerified/Proofs/SpongeFraming.lean"
+      ],
+      "lean_weld_modules": [
+        "aeneas/lean/QsagVerified/Proofs/RealSpecKeccakWeld.lean"
+      ],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::authenticated_belt::custodian_ack_tag",
+        "edge": "lexical"
+      },
+      "same_named_production_fns": [],
+      "status": "reached",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/keccak.rs:301",
+      "extracted": true,
+      "function": "qsag_verified::keccak::Shake256Sponge::finalize",
+      "lean_definition": "keccak.Shake256Sponge.finalize",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/Sponge.lean",
+        "aeneas/lean/QsagVerified/Proofs/SpongeFraming.lean"
+      ],
+      "lean_weld_modules": [
+        "aeneas/lean/QsagVerified/Proofs/RealSpecKeccakWeld.lean"
+      ],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::keccak::Shake256Sponge::squeeze",
+        "edge": "lexical"
+      },
+      "same_named_production_fns": [],
+      "status": "reached",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/keccak.rs:237",
+      "extracted": true,
+      "function": "qsag_verified::keccak::Shake256Sponge::new_cshake256",
+      "lean_definition": "keccak.Shake256Sponge.new_cshake256",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/SpongeFraming.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::keccak::cshake256_32",
+        "edge": "definite"
+      },
+      "same_named_production_fns": [],
+      "status": "reached",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/keccak.rs:223",
+      "extracted": true,
+      "function": "qsag_verified::keccak::Shake256Sponge::new_shake256",
+      "lean_definition": "keccak.Shake256Sponge.new_shake256",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/Hash.lean",
+        "aeneas/lean/QsagVerified/Proofs/MultiTurnMediationAndReachability.lean",
+        "aeneas/lean/QsagVerified/Proofs/PantsAndQuorumGuards.lean",
+        "aeneas/lean/QsagVerified/Proofs/PolicyAndAddr.lean",
+        "aeneas/lean/QsagVerified/Proofs/RssCutSession.lean",
+        "aeneas/lean/QsagVerified/Proofs/SpongeFraming.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::authenticated_belt::custodian_ack_tag",
+        "edge": "definite"
+      },
+      "same_named_production_fns": [],
+      "status": "reached",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/keccak.rs:324",
+      "extracted": true,
+      "function": "qsag_verified::keccak::Shake256Sponge::squeeze",
+      "lean_definition": "keccak.Shake256Sponge.squeeze",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/MultiTurnMediationAndReachability.lean",
+        "aeneas/lean/QsagVerified/Proofs/PolicyAndAddr.lean",
+        "aeneas/lean/QsagVerified/Proofs/Sponge.lean",
+        "aeneas/lean/QsagVerified/Proofs/SpongeFraming.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::authenticated_belt::custodian_ack_tag",
+        "edge": "lexical"
+      },
+      "same_named_production_fns": [],
+      "status": "reached",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/keccak.rs:352",
+      "extracted": true,
+      "function": "qsag_verified::keccak::cshake256_32",
+      "lean_definition": "keccak.cshake256_32",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/SpongeFraming.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/baggy.rs:1446 (path)"
+      ],
+      "same_named_production_fns": [
+        "crates/qsag-agg/src/sponge.rs:739",
+        "crates/qsag-core/src/sponge/keccak.rs:599"
+      ],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/keccak.rs:139",
+      "extracted": true,
+      "function": "qsag_verified::keccak::keccak_f1600",
+      "lean_definition": "keccak.keccak_f1600",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/ElfMirTriangles.lean",
+        "aeneas/lean/QsagVerified/Proofs/KeccakWitness.lean",
+        "aeneas/lean/QsagVerified/Proofs/Sponge.lean"
+      ],
+      "lean_weld_modules": [
+        "aeneas/lean/QsagVerified/Proofs/RealSpecKeccakWeld.lean"
+      ],
+      "production_call_sites": [
+        "crates/qsag-accel/src/keccak.rs:10 (re-export)",
+        "crates/qsag-accel/src/keccak.rs:222 (call)",
+        "crates/qsag-accel/src/keccak.rs:232 (call)",
+        "crates/qsag-accel/src/keccak.rs:243 (call)",
+        "crates/qsag-accel/src/keccak.rs:252 (call)"
+      ],
+      "same_named_production_fns": [
+        "crates/qsag-migrate/src/hem/hash.rs:1173"
+      ],
+      "status": "direct",
+      "test_call_sites": [
+        "crates/qsag-accel/src/keccak.rs:512 (call)"
+      ],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/keccak.rs:39",
+      "extracted": true,
+      "function": "qsag_verified::keccak::keccak_f1600_round",
+      "lean_definition": "keccak.keccak_f1600_round",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/KeccakWitness/Group0.lean",
+        "aeneas/lean/QsagVerified/Proofs/KeccakWitness/Group1.lean",
+        "aeneas/lean/QsagVerified/Proofs/KeccakWitness/Group2.lean",
+        "aeneas/lean/QsagVerified/Proofs/KeccakWitness/Group3.lean",
+        "aeneas/lean/QsagVerified/Proofs/KeccakWitness/Group4.lean",
+        "aeneas/lean/QsagVerified/Proofs/KeccakWitness/Group5.lean",
+        "aeneas/lean/QsagVerified/Proofs/KeccakWitness/Group6.lean",
+        "aeneas/lean/QsagVerified/Proofs/KeccakWitness/Group7.lean",
+        "aeneas/lean/QsagVerified/Proofs/Sponge.lean"
+      ],
+      "lean_weld_modules": [
+        "aeneas/lean/QsagVerified/Proofs/RealSpecKeccakWeld.lean"
+      ],
+      "production_call_sites": [
+        "crates/qsag-accel/src/keccak.rs:17 (call)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": []
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/keccak.rs:343",
+      "extracted": true,
+      "function": "qsag_verified::keccak::shake256_32",
+      "lean_definition": "keccak.shake256_32",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/SpongeFraming.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-addr/src/lib.rs:1132 (path)"
+      ],
+      "same_named_production_fns": [
+        "crates/qsag-core/src/sponge/keccak.rs:609"
+      ],
+      "status": "direct",
+      "test_call_sites": [
+        "crates/qsag-addr/src/audit_tests.rs:543 (path)",
+        "crates/qsag-addr/src/lib.rs:2032 (path)",
+        "crates/qsag-hd/tests/hybrid_framing.rs:29 (path)"
+      ],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/opening_guard.rs:86",
+      "extracted": true,
+      "function": "qsag_verified::opening_guard::ConsumingOpeningGuard2Lane::absorb_opening",
+      "lean_definition": "opening_guard.ConsumingOpeningGuard2Lane.absorb_opening",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/ConsumingOpening.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-policy/src/guard.rs:722 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/opening_guard.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/opening_guard.rs:79",
+      "extracted": true,
+      "function": "qsag_verified::opening_guard::ConsumingOpeningGuard2Lane::absorbed",
+      "lean_definition": "opening_guard.ConsumingOpeningGuard2Lane.impl.absorbed",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "same_named_production_fns": [],
+      "status": "test-only",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/opening_guard.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/opening_guard.rs:75",
+      "extracted": true,
+      "function": "qsag_verified::opening_guard::ConsumingOpeningGuard2Lane::is_consumed",
+      "lean_definition": "opening_guard.ConsumingOpeningGuard2Lane.is_consumed",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "same_named_production_fns": [],
+      "status": "test-only",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/opening_guard.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/opening_guard.rs:57",
+      "extracted": true,
+      "function": "qsag_verified::opening_guard::ConsumingOpeningGuard2Lane::new",
+      "lean_definition": "opening_guard.ConsumingOpeningGuard2Lane.new",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/ConsumingOpening.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-policy/src/guard.rs:720 (assoc)",
+        "crates/qsag-quorum/src/party_node.rs:1694 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/opening_guard.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/opening_guard.rs:124",
+      "extracted": true,
+      "function": "qsag_verified::opening_guard::ConsumingOpeningGuard2Lane::verify_once",
+      "lean_definition": "opening_guard.ConsumingOpeningGuard2Lane.verify_once",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/ConsumingOpening.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-policy/src/guard.rs:724 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/opening_guard.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/opening_guard.rs:38",
+      "extracted": true,
+      "function": "qsag_verified::opening_guard::OpeningReleasePermit::openings",
+      "lean_definition": "opening_guard.OpeningReleasePermit.impl.openings",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "same_named_production_fns": [],
+      "status": "test-only",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/opening_guard.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/opening_guard.rs:33",
+      "extracted": true,
+      "function": "qsag_verified::opening_guard::OpeningReleasePermit::round_id",
+      "lean_definition": "opening_guard.OpeningReleasePermit.impl.round_id",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "same_named_production_fns": [],
+      "status": "test-only",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/opening_guard.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/opening_guard.rs:29",
+      "extracted": true,
+      "function": "qsag_verified::opening_guard::OpeningReleasePermit::session_id",
+      "lean_definition": "opening_guard.OpeningReleasePermit.impl.session_id",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-policy/src/guard.rs:742 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/opening_guard.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/pants_and_quorum_guards.rs:257",
+      "extracted": true,
+      "function": "qsag_verified::pants_and_quorum_guards::BeltQuorumCore::ack_count",
+      "lean_definition": "pants_and_quorum_guards.BeltQuorumCore.impl.ack_count",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/BeltAckProvenance.lean",
+        "aeneas/lean/QsagVerified/Proofs/MultiTurnMediationAndReachability.lean",
+        "aeneas/lean/QsagVerified/Proofs/PantsAndQuorumGuards.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::authenticated_belt::VerifiedBeltQuorumGuard::ack_count",
+        "edge": "lexical"
+      },
+      "same_named_production_fns": [],
+      "status": "reached",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/authenticated_belt.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/pants_and_quorum_guards.rs:399",
+      "extracted": true,
+      "function": "qsag_verified::pants_and_quorum_guards::BeltQuorumCore::authorize_shares",
+      "lean_definition": "pants_and_quorum_guards.BeltQuorumCore.authorize_shares",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/MultiTurnMediationAndReachability.lean",
+        "aeneas/lean/QsagVerified/Proofs/PantsAndQuorumGuards.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::authenticated_belt::VerifiedBeltQuorumGuard::authorize_shares",
+        "edge": "lexical"
+      },
+      "same_named_production_fns": [],
+      "status": "reached",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/authenticated_belt.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/pants_and_quorum_guards.rs:247",
+      "extracted": true,
+      "function": "qsag_verified::pants_and_quorum_guards::BeltQuorumCore::bound_epoch",
+      "lean_definition": "pants_and_quorum_guards.BeltQuorumCore.impl.bound_epoch",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/BeltAckProvenance.lean",
+        "aeneas/lean/QsagVerified/Proofs/MultiTurnMediationAndReachability.lean",
+        "aeneas/lean/QsagVerified/Proofs/PantsAndQuorumGuards.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::authenticated_belt::VerifiedBeltQuorumGuard::propose_or_retry_epoch",
+        "edge": "lexical"
+      },
+      "same_named_production_fns": [],
+      "status": "reached",
+      "test_call_sites": [],
+      "verified_crate_tests": []
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/pants_and_quorum_guards.rs:252",
+      "extracted": true,
+      "function": "qsag_verified::pants_and_quorum_guards::BeltQuorumCore::bound_msg_tag",
+      "lean_definition": "pants_and_quorum_guards.BeltQuorumCore.impl.bound_msg_tag",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/BeltAckProvenance.lean",
+        "aeneas/lean/QsagVerified/Proofs/MultiTurnMediationAndReachability.lean",
+        "aeneas/lean/QsagVerified/Proofs/PantsAndQuorumGuards.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::authenticated_belt::VerifiedBeltQuorumGuard::record_custodian_ack",
+        "edge": "lexical"
+      },
+      "same_named_production_fns": [],
+      "status": "reached",
+      "test_call_sites": [],
+      "verified_crate_tests": []
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/pants_and_quorum_guards.rs:242",
+      "extracted": true,
+      "function": "qsag_verified::pants_and_quorum_guards::BeltQuorumCore::has_bound_epoch",
+      "lean_definition": "pants_and_quorum_guards.BeltQuorumCore.impl.has_bound_epoch",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/BeltAckProvenance.lean",
+        "aeneas/lean/QsagVerified/Proofs/MultiTurnMediationAndReachability.lean",
+        "aeneas/lean/QsagVerified/Proofs/PantsAndQuorumGuards.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::authenticated_belt::VerifiedBeltQuorumGuard::propose_or_retry_epoch",
+        "edge": "lexical"
+      },
+      "same_named_production_fns": [],
+      "status": "reached",
+      "test_call_sites": [],
+      "verified_crate_tests": []
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/pants_and_quorum_guards.rs:262",
+      "extracted": true,
+      "function": "qsag_verified::pants_and_quorum_guards::BeltQuorumCore::is_poisoned",
+      "lean_definition": "pants_and_quorum_guards.BeltQuorumCore.is_poisoned",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/BeltAckProvenance.lean",
+        "aeneas/lean/QsagVerified/Proofs/MultiTurnMediationAndReachability.lean",
+        "aeneas/lean/QsagVerified/Proofs/PantsAndQuorumGuards.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::authenticated_belt::VerifiedBeltQuorumGuard::authorize_shares",
+        "edge": "lexical"
+      },
+      "same_named_production_fns": [],
+      "status": "reached",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/authenticated_belt.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/pants_and_quorum_guards.rs:222",
+      "extracted": true,
+      "function": "qsag_verified::pants_and_quorum_guards::BeltQuorumCore::n",
+      "lean_definition": "pants_and_quorum_guards.BeltQuorumCore.impl.n",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/BeltAckProvenance.lean",
+        "aeneas/lean/QsagVerified/Proofs/MultiTurnMediationAndReachability.lean",
+        "aeneas/lean/QsagVerified/Proofs/PantsAndQuorumGuards.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::authenticated_belt::VerifiedBeltQuorumGuard::n",
+        "edge": "lexical"
+      },
+      "same_named_production_fns": [],
+      "status": "reached",
+      "test_call_sites": [],
+      "verified_crate_tests": []
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/pants_and_quorum_guards.rs:192",
+      "extracted": true,
+      "function": "qsag_verified::pants_and_quorum_guards::BeltQuorumCore::new_validated",
+      "lean_definition": "pants_and_quorum_guards.BeltQuorumCore.new_validated",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/BeltAckProvenance.lean",
+        "aeneas/lean/QsagVerified/Proofs/MultiTurnMediationAndReachability.lean",
+        "aeneas/lean/QsagVerified/Proofs/PantsAndQuorumGuards.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::authenticated_belt::VerifiedBeltQuorumGuard::new_validated",
+        "edge": "definite"
+      },
+      "same_named_production_fns": [],
+      "status": "reached",
+      "test_call_sites": [],
+      "verified_crate_tests": []
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/pants_and_quorum_guards.rs:232",
+      "extracted": true,
+      "function": "qsag_verified::pants_and_quorum_guards::BeltQuorumCore::next_epoch",
+      "lean_definition": "pants_and_quorum_guards.BeltQuorumCore.impl.next_epoch",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::authenticated_belt::VerifiedBeltQuorumGuard::next_epoch",
+        "edge": "lexical"
+      },
+      "same_named_production_fns": [],
+      "status": "reached",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/pants_and_quorum_guards.rs:237",
+      "extracted": true,
+      "function": "qsag_verified::pants_and_quorum_guards::BeltQuorumCore::phase",
+      "lean_definition": "pants_and_quorum_guards.BeltQuorumCore.impl.phase",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::authenticated_belt::VerifiedBeltQuorumGuard::phase",
+        "edge": "lexical"
+      },
+      "same_named_production_fns": [],
+      "status": "reached",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/pants_and_quorum_guards.rs:269",
+      "extracted": true,
+      "function": "qsag_verified::pants_and_quorum_guards::BeltQuorumCore::propose_or_retry_epoch",
+      "lean_definition": "pants_and_quorum_guards.BeltQuorumCore.propose_or_retry_epoch",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/MultiTurnMediationAndReachability.lean",
+        "aeneas/lean/QsagVerified/Proofs/PantsAndQuorumGuards.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::authenticated_belt::VerifiedBeltQuorumGuard::propose_or_retry_epoch",
+        "edge": "lexical"
+      },
+      "same_named_production_fns": [],
+      "status": "reached",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/authenticated_belt.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/pants_and_quorum_guards.rs:227",
+      "extracted": true,
+      "function": "qsag_verified::pants_and_quorum_guards::BeltQuorumCore::q",
+      "lean_definition": "pants_and_quorum_guards.BeltQuorumCore.impl.q",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::authenticated_belt::VerifiedBeltQuorumGuard::q",
+        "edge": "lexical"
+      },
+      "same_named_production_fns": [],
+      "status": "reached",
+      "test_call_sites": [],
+      "verified_crate_tests": []
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/pants_and_quorum_guards.rs:340",
+      "extracted": true,
+      "function": "qsag_verified::pants_and_quorum_guards::BeltQuorumCore::record_custodian_ack",
+      "lean_definition": "pants_and_quorum_guards.BeltQuorumCore.record_custodian_ack",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/BeltAckProvenance.lean",
+        "aeneas/lean/QsagVerified/Proofs/MultiTurnMediationAndReachability.lean",
+        "aeneas/lean/QsagVerified/Proofs/PantsAndQuorumGuards.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::authenticated_belt::VerifiedBeltQuorumGuard::record_custodian_ack",
+        "edge": "lexical"
+      },
+      "same_named_production_fns": [],
+      "status": "reached",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/authenticated_belt.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/pants_and_quorum_guards.rs:468",
+      "extracted": true,
+      "function": "qsag_verified::pants_and_quorum_guards::BeltQuorumCore::step",
+      "lean_definition": "pants_and_quorum_guards.BeltQuorumCore.step",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/MultiTurnMediationAndReachability.lean",
+        "aeneas/lean/QsagVerified/Proofs/PantsAndQuorumGuards.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "same_named_production_fns": [],
+      "status": "proof-only",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/pants_and_quorum_guards.rs:730",
+      "extracted": true,
+      "function": "qsag_verified::pants_and_quorum_guards::VerifiedRssPoisonLatch::authorize_open",
+      "lean_definition": "pants_and_quorum_guards.VerifiedRssPoisonLatch.authorize_open",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/PantsAndQuorumGuards.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-quorum/src/party_node.rs:1627 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/pants_and_quorum_guards.rs:672",
+      "extracted": true,
+      "function": "qsag_verified::pants_and_quorum_guards::VerifiedRssPoisonLatch::is_poisoned",
+      "lean_definition": "pants_and_quorum_guards.VerifiedRssPoisonLatch.is_poisoned",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/rss256.rs:1677 (method-lexical)",
+        "crates/qsag-core/src/rss256.rs:1682 (method-lexical)",
+        "crates/qsag-core/src/rss256.rs:2740 (method-lexical)",
+        "crates/qsag-quorum/src/party_node.rs:577 (method-lexical)",
+        "crates/qsag-quorum/src/party_node.rs:619 (method-lexical)",
+        "crates/qsag-quorum/src/party_node.rs:993 (method-lexical)",
+        "crates/qsag-quorum/src/party_node.rs:1038 (assoc)",
+        "crates/qsag-quorum/src/party_node.rs:1165 (method-lexical)",
+        "crates/qsag-quorum/src/party_node.rs:1623 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [
+        "crates/qsag-core/src/rss256.rs:3262 (method-lexical)",
+        "crates/qsag-core/src/rss256.rs:3352 (method-lexical)",
+        "crates/qsag-core/src/rss256.rs:3354 (method-lexical)",
+        "crates/qsag-core/src/rss256.rs:3370 (method-lexical)",
+        "crates/qsag-core/src/rss256.rs:3405 (method-lexical)",
+        "crates/qsag-quorum/src/party_node.rs:1999 (method-lexical)",
+        "crates/qsag-quorum/src/party_node.rs:2030 (method-lexical)",
+        "crates/qsag-quorum/src/party_node.rs:2259 (method-lexical)",
+        "crates/qsag-quorum/src/party_node.rs:2297 (method-lexical)",
+        "crates/qsag-quorum/src/party_node.rs:2301 (method-lexical)",
+        "crates/qsag-quorum/src/party_node.rs:2302 (method-lexical)",
+        "crates/qsag-quorum/src/party_node.rs:2350 (method-lexical)",
+        "crates/qsag-quorum/src/party_node.rs:2366 (method-lexical)",
+        "crates/qsag-quorum/src/party_node.rs:2442 (method-lexical)",
+        "crates/qsag-quorum/src/party_node.rs:2453 (method-lexical)"
+      ],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/authenticated_belt.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/pants_and_quorum_guards.rs:667",
+      "extracted": true,
+      "function": "qsag_verified::pants_and_quorum_guards::VerifiedRssPoisonLatch::is_unverified",
+      "lean_definition": "pants_and_quorum_guards.VerifiedRssPoisonLatch.is_unverified",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-quorum/src/party_node.rs:1047 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/pants_and_quorum_guards.rs:653",
+      "extracted": true,
+      "function": "qsag_verified::pants_and_quorum_guards::VerifiedRssPoisonLatch::new_clean",
+      "lean_definition": "pants_and_quorum_guards.VerifiedRssPoisonLatch.new_clean",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/PantsAndQuorumGuards.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/rss256.rs:1614 (assoc)",
+        "crates/qsag-core/src/rss256.rs:1691 (assoc)",
+        "crates/qsag-quorum/src/party_node.rs:998 (assoc)",
+        "crates/qsag-quorum/src/party_node.rs:1002 (assoc)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/pants_and_quorum_guards.rs:662",
+      "extracted": true,
+      "function": "qsag_verified::pants_and_quorum_guards::VerifiedRssPoisonLatch::pending_relations",
+      "lean_definition": "pants_and_quorum_guards.VerifiedRssPoisonLatch.impl.pending_relations",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-quorum/src/party_node.rs:1047 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/pants_and_quorum_guards.rs:707",
+      "extracted": true,
+      "function": "qsag_verified::pants_and_quorum_guards::VerifiedRssPoisonLatch::record_check_result",
+      "lean_definition": "pants_and_quorum_guards.VerifiedRssPoisonLatch.record_check_result",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/PantsAndQuorumGuards.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/rss256.rs:1692 (method-lexical)",
+        "crates/qsag-quorum/src/party_node.rs:999 (method-lexical)",
+        "crates/qsag-quorum/src/party_node.rs:1610 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/pants_and_quorum_guards.rs:677",
+      "extracted": true,
+      "function": "qsag_verified::pants_and_quorum_guards::VerifiedRssPoisonLatch::stage_relations",
+      "lean_definition": "pants_and_quorum_guards.VerifiedRssPoisonLatch.stage_relations",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/PantsAndQuorumGuards.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-quorum/src/party_node.rs:1188 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/pants_and_quorum_guards.rs:751",
+      "extracted": true,
+      "function": "qsag_verified::pants_and_quorum_guards::VerifiedRssPoisonLatch::step",
+      "lean_definition": "pants_and_quorum_guards.VerifiedRssPoisonLatch.step",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/PantsAndQuorumGuards.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/rss256.rs:2749 (method-lexical)",
+        "crates/qsag-quorum/src/party_node.rs:1147 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/pants_and_quorum_guards.rs:895",
+      "extracted": true,
+      "function": "qsag_verified::pants_and_quorum_guards::VerifiedWaistbandRootGuard::authorize_ancestor_derivation",
+      "lean_definition": "pants_and_quorum_guards.VerifiedWaistbandRootGuard.authorize_ancestor_derivation",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/PantsAndQuorumGuards.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/baggy.rs:1492 (method-lexical)",
+        "crates/qsag-core/src/baggy.rs:1512 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/pants_and_quorum_guards.rs:872",
+      "extracted": true,
+      "function": "qsag_verified::pants_and_quorum_guards::VerifiedWaistbandRootGuard::expected_static_child_root",
+      "lean_definition": "pants_and_quorum_guards.VerifiedWaistbandRootGuard.impl.expected_static_child_root",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/baggy.rs:1489 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/pants_and_quorum_guards.rs:877",
+      "extracted": true,
+      "function": "qsag_verified::pants_and_quorum_guards::VerifiedWaistbandRootGuard::has_locked_codeword",
+      "lean_definition": "pants_and_quorum_guards.VerifiedWaistbandRootGuard.impl.has_locked_codeword",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/baggy.rs:1495 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/pants_and_quorum_guards.rs:887",
+      "extracted": true,
+      "function": "qsag_verified::pants_and_quorum_guards::VerifiedWaistbandRootGuard::is_poisoned",
+      "lean_definition": "pants_and_quorum_guards.VerifiedWaistbandRootGuard.is_poisoned",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/baggy.rs:1494 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/authenticated_belt.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/pants_and_quorum_guards.rs:882",
+      "extracted": true,
+      "function": "qsag_verified::pants_and_quorum_guards::VerifiedWaistbandRootGuard::locked_ancestor_codeword_tag",
+      "lean_definition": "pants_and_quorum_guards.VerifiedWaistbandRootGuard.impl.locked_ancestor_codeword_tag",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/baggy.rs:1496 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/pants_and_quorum_guards.rs:850",
+      "extracted": true,
+      "function": "qsag_verified::pants_and_quorum_guards::VerifiedWaistbandRootGuard::new_enrolled",
+      "lean_definition": "pants_and_quorum_guards.VerifiedWaistbandRootGuard.new_enrolled",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/PantsAndQuorumGuards.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/baggy.rs:1474 (assoc)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/pants_and_quorum_guards.rs:592",
+      "extracted": true,
+      "function": "qsag_verified::pants_and_quorum_guards::VerifiedWotsC256Guard::digit_at",
+      "lean_definition": "pants_and_quorum_guards.VerifiedWotsC256Guard.digit_at",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-quorum/src/quorum_jorts.rs:392 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/pants_and_quorum_guards.rs:582",
+      "extracted": true,
+      "function": "qsag_verified::pants_and_quorum_guards::VerifiedWotsC256Guard::digits",
+      "lean_definition": "pants_and_quorum_guards.VerifiedWotsC256Guard.impl.digits",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-quorum/src/quorum_jorts.rs:306 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/pants_and_quorum_guards.rs:562",
+      "extracted": true,
+      "function": "qsag_verified::pants_and_quorum_guards::VerifiedWotsC256Guard::from_digest_verified",
+      "lean_definition": "pants_and_quorum_guards.VerifiedWotsC256Guard.from_digest_verified",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/PantsAndQuorumGuards.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-quorum/src/quorum_jorts.rs:311 (assoc)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/pants_and_quorum_guards.rs:577",
+      "extracted": true,
+      "function": "qsag_verified::pants_and_quorum_guards::VerifiedWotsC256Guard::validated_digest",
+      "lean_definition": "pants_and_quorum_guards.VerifiedWotsC256Guard.impl.validated_digest",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-quorum/src/quorum_jorts.rs:312 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/pants_and_quorum_guards.rs:587",
+      "extracted": true,
+      "function": "qsag_verified::pants_and_quorum_guards::VerifiedWotsC256Guard::verified_sum",
+      "lean_definition": "pants_and_quorum_guards.VerifiedWotsC256Guard.impl.verified_sum",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-quorum/src/quorum_jorts.rs:312 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/pants_and_quorum_guards.rs:123",
+      "extracted": true,
+      "function": "qsag_verified::pants_and_quorum_guards::validate_belt_quorum_config",
+      "lean_definition": "pants_and_quorum_guards.validate_belt_quorum_config",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/PantsAndQuorumGuards.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-quorum/src/quorum_jorts.rs:1400 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [
+        "crates/qsag-quorum/src/quorum_jorts.rs:3330 (path)",
+        "crates/qsag-quorum/src/quorum_jorts.rs:3339 (path)"
+      ],
+      "verified_crate_tests": []
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/pants_and_quorum_guards.rs:528",
+      "extracted": true,
+      "function": "qsag_verified::pants_and_quorum_guards::verified_wotsc256_extract_digits",
+      "lean_definition": "pants_and_quorum_guards.verified_wotsc256_extract_digits",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/PantsAndQuorumGuards.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/wots_c.rs:80 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/pants_and_quorum_guards.rs:539",
+      "extracted": true,
+      "function": "qsag_verified::pants_and_quorum_guards::verified_wotsc256_verify_sum",
+      "lean_definition": "pants_and_quorum_guards.verified_wotsc256_verify_sum",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/PantsAndQuorumGuards.lean"
+      ],
+      "lean_weld_modules": [
+        "aeneas/lean/QsagVerified/Proofs/RealSpecHashWeld.lean"
+      ],
+      "production_call_sites": [
+        "crates/qsag-core/src/wots_c.rs:79 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/pants_and_quorum_guards.rs:517",
+      "extracted": true,
+      "function": "qsag_verified::pants_and_quorum_guards::wotsc256_extract_digit",
+      "lean_definition": "pants_and_quorum_guards.wotsc256_extract_digit",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/PantsAndQuorumGuards.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::pants_and_quorum_guards::verified_wotsc256_extract_digits",
+        "edge": "definite"
+      },
+      "same_named_production_fns": [],
+      "status": "reached",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/policy_and_addr.rs:624",
+      "extracted": true,
+      "function": "qsag_verified::policy_and_addr::HybridRoleTag::to_u8",
+      "lean_definition": "policy_and_addr.HybridRoleTag.to_u8",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/PolicyAndAddr.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::policy_and_addr::check_hybrid_domain_framing",
+        "edge": "lexical"
+      },
+      "same_named_production_fns": [],
+      "status": "reached",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/policy_and_addr.rs:203",
+      "extracted": true,
+      "function": "qsag_verified::policy_and_addr::IntentAddressVersion::from_u8",
+      "lean_definition": "policy_and_addr.IntentAddressVersion.from_u8",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/PolicyAndAddr.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-addr/src/lib.rs:53 (assoc)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": []
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/policy_and_addr.rs:195",
+      "extracted": true,
+      "function": "qsag_verified::policy_and_addr::IntentAddressVersion::to_u8",
+      "lean_definition": "policy_and_addr.IntentAddressVersion.to_u8",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/PolicyAndAddr.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::policy_and_addr::check_hybrid_domain_framing",
+        "edge": "lexical"
+      },
+      "same_named_production_fns": [],
+      "status": "reached",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/policy_and_addr.rs:232",
+      "extracted": true,
+      "function": "qsag_verified::policy_and_addr::IntentIdentityKind::from_u8",
+      "lean_definition": "policy_and_addr.IntentIdentityKind.from_u8",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/PolicyAndAddr.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-addr/src/lib.rs:161 (assoc)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/policy_and_addr.rs:223",
+      "extracted": true,
+      "function": "qsag_verified::policy_and_addr::IntentIdentityKind::to_u8",
+      "lean_definition": "policy_and_addr.IntentIdentityKind.to_u8",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/PolicyAndAddr.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::policy_and_addr::check_hybrid_domain_framing",
+        "edge": "lexical"
+      },
+      "same_named_production_fns": [],
+      "status": "reached",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/policy_and_addr.rs:296",
+      "extracted": true,
+      "function": "qsag_verified::policy_and_addr::IntentSuiteTag::admits_identity_kind",
+      "lean_definition": "policy_and_addr.IntentSuiteTag.admits_identity_kind",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/PolicyAndAddr.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::policy_and_addr::decode_intent_128",
+        "edge": "lexical"
+      },
+      "same_named_production_fns": [],
+      "status": "reached",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/policy_and_addr.rs:283",
+      "extracted": true,
+      "function": "qsag_verified::policy_and_addr::IntentSuiteTag::expected_identity_kind",
+      "lean_definition": "policy_and_addr.IntentSuiteTag.expected_identity_kind",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/PolicyAndAddr.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-addr/src/lib.rs:139 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [
+        "crates/qsag-addr/src/lib.rs:2174 (method-lexical)"
+      ],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/policy_and_addr.rs:268",
+      "extracted": true,
+      "function": "qsag_verified::policy_and_addr::IntentSuiteTag::from_u16",
+      "lean_definition": "policy_and_addr.IntentSuiteTag.from_u16",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/PolicyAndAddr.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-addr/src/lib.rs:88 (assoc)",
+        "crates/qsag-addr/src/lib.rs:230 (assoc)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/policy_and_addr.rs:257",
+      "extracted": true,
+      "function": "qsag_verified::policy_and_addr::IntentSuiteTag::to_u16",
+      "lean_definition": "policy_and_addr.IntentSuiteTag.to_u16",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/PolicyAndAddr.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-addr/src/lib.rs:66 (method-lexical)",
+        "crates/qsag-addr/src/lib.rs:69 (method-lexical)",
+        "crates/qsag-addr/src/lib.rs:77 (method-lexical)",
+        "crates/qsag-addr/src/lib.rs:81 (method-lexical)",
+        "crates/qsag-addr/src/lib.rs:82 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/policy_and_addr.rs:89",
+      "extracted": true,
+      "function": "qsag_verified::policy_and_addr::StatefulVelocityGuard::authority_pin",
+      "lean_definition": "policy_and_addr.StatefulVelocityGuard.impl.authority_pin",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-policy/src/guard.rs:124 (method-lexical)",
+        "crates/qsag-policy/src/guard.rs:134 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [
+        "crates/qsag-policy/src/tests/quorum_ledger.rs:1181 (method-lexical)"
+      ],
+      "verified_crate_tests": []
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/policy_and_addr.rs:123",
+      "extracted": true,
+      "function": "qsag_verified::policy_and_addr::StatefulVelocityGuard::authorize_spend",
+      "lean_definition": "policy_and_addr.StatefulVelocityGuard.authorize_spend",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/MultiTurnMediationAndReachability.lean",
+        "aeneas/lean/QsagVerified/Proofs/PolicyAndAddr.lean",
+        "aeneas/lean/QsagVerified/Proofs/RealSpecGuardBoundary.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-policy/src/durable.rs:686 (method-lexical)",
+        "crates/qsag-policy/src/guard.rs:103 (method-lexical)",
+        "crates/qsag-policy/src/guard.rs:129 (method-lexical)",
+        "crates/qsag-policy/src/guard.rs:508 (method-lexical)",
+        "crates/qsag-policy/src/ledger.rs:226 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/policy_and_addr.rs:79",
+      "extracted": true,
+      "function": "qsag_verified::policy_and_addr::StatefulVelocityGuard::cap_units",
+      "lean_definition": "policy_and_addr.StatefulVelocityGuard.impl.cap_units",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-policy/src/durable.rs:155 (method-lexical)",
+        "crates/qsag-policy/src/durable.rs:682 (method-lexical)",
+        "crates/qsag-policy/src/guard.rs:122 (method-lexical)",
+        "crates/qsag-policy/src/guard.rs:486 (method-lexical)",
+        "crates/qsag-policy/src/ledger.rs:191 (method-lexical)",
+        "crates/qsag-policy/src/ledger.rs:197 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [
+        "crates/qsag-policy/src/durable.rs:744 (method-lexical)",
+        "crates/qsag-policy/src/tests/quorum_ledger.rs:472 (method-lexical)",
+        "crates/qsag-policy/src/tests/quorum_ledger.rs:1179 (method-lexical)"
+      ],
+      "verified_crate_tests": []
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/policy_and_addr.rs:94",
+      "extracted": true,
+      "function": "qsag_verified::policy_and_addr::StatefulVelocityGuard::last_nonce",
+      "lean_definition": "policy_and_addr.StatefulVelocityGuard.impl.last_nonce",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-policy/src/guard.rs:126 (method-lexical)",
+        "crates/qsag-policy/src/guard.rs:131 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [
+        "crates/qsag-policy/src/durable.rs:746 (method-lexical)",
+        "crates/qsag-policy/src/durable.rs:765 (method-lexical)",
+        "crates/qsag-policy/src/tests/quorum_ledger.rs:471 (method-lexical)",
+        "crates/qsag-policy/src/tests/quorum_ledger.rs:1058 (method-lexical)",
+        "crates/qsag-policy/src/tests/quorum_ledger.rs:1065 (method-lexical)",
+        "crates/qsag-policy/src/tests/quorum_ledger.rs:1182 (method-lexical)",
+        "crates/qsag-policy/src/tests/quorum_ledger.rs:1209 (method-lexical)"
+      ],
+      "verified_crate_tests": []
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/policy_and_addr.rs:100",
+      "extracted": true,
+      "function": "qsag_verified::policy_and_addr::StatefulVelocityGuard::new_window",
+      "lean_definition": "policy_and_addr.StatefulVelocityGuard.new_window",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/MultiTurnMediationAndReachability.lean",
+        "aeneas/lean/QsagVerified/Proofs/PolicyAndAddr.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-policy/src/durable.rs:684 (assoc)",
+        "crates/qsag-policy/src/guard.rs:98 (assoc)",
+        "crates/qsag-policy/src/guard.rs:120 (assoc)",
+        "crates/qsag-policy/src/ledger.rs:48 (assoc)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/policy_and_addr.rs:84",
+      "extracted": true,
+      "function": "qsag_verified::policy_and_addr::StatefulVelocityGuard::policy_pin",
+      "lean_definition": "policy_and_addr.StatefulVelocityGuard.impl.policy_pin",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-policy/src/guard.rs:123 (method-lexical)",
+        "crates/qsag-policy/src/guard.rs:133 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [
+        "crates/qsag-policy/src/tests/quorum_ledger.rs:1180 (method-lexical)"
+      ],
+      "verified_crate_tests": []
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/policy_and_addr.rs:159",
+      "extracted": true,
+      "function": "qsag_verified::policy_and_addr::StatefulVelocityGuard::rotate_window",
+      "lean_definition": "policy_and_addr.StatefulVelocityGuard.rotate_window",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/MultiTurnMediationAndReachability.lean",
+        "aeneas/lean/QsagVerified/Proofs/PolicyAndAddr.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-policy/src/guard.rs:301 (method-lexical)",
+        "crates/qsag-policy/src/ledger.rs:144 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/policy_and_addr.rs:74",
+      "extracted": true,
+      "function": "qsag_verified::policy_and_addr::StatefulVelocityGuard::spent_units",
+      "lean_definition": "policy_and_addr.StatefulVelocityGuard.impl.spent_units",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-policy/src/guard.rs:127 (method-lexical)",
+        "crates/qsag-policy/src/guard.rs:132 (method-lexical)",
+        "crates/qsag-policy/src/guard.rs:449 (method-lexical)",
+        "crates/qsag-policy/src/guard.rs:488 (method-lexical)",
+        "crates/qsag-policy/src/ledger.rs:190 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [
+        "crates/qsag-policy/src/durable.rs:745 (method-lexical)",
+        "crates/qsag-policy/src/tests/quorum_ledger.rs:470 (method-lexical)",
+        "crates/qsag-policy/src/tests/quorum_ledger.rs:484 (method-lexical)",
+        "crates/qsag-policy/src/tests/quorum_ledger.rs:1058 (method-lexical)",
+        "crates/qsag-policy/src/tests/quorum_ledger.rs:1065 (method-lexical)",
+        "crates/qsag-policy/src/tests/quorum_ledger.rs:1178 (method-lexical)",
+        "crates/qsag-policy/src/tests/quorum_ledger.rs:1209 (method-lexical)"
+      ],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/policy_and_addr.rs:69",
+      "extracted": true,
+      "function": "qsag_verified::policy_and_addr::StatefulVelocityGuard::window_id",
+      "lean_definition": "policy_and_addr.StatefulVelocityGuard.impl.window_id",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-policy/src/guard.rs:121 (method-lexical)",
+        "crates/qsag-policy/src/guard.rs:130 (method-lexical)",
+        "crates/qsag-policy/src/guard.rs:448 (method-lexical)",
+        "crates/qsag-policy/src/guard.rs:487 (method-lexical)",
+        "crates/qsag-policy/src/ledger.rs:189 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [
+        "crates/qsag-policy/src/tests/quorum_ledger.rs:1177 (method-lexical)"
+      ],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/policy_and_addr.rs:634",
+      "extracted": true,
+      "function": "qsag_verified::policy_and_addr::check_hybrid_domain_framing",
+      "lean_definition": "policy_and_addr.check_hybrid_domain_framing",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/PolicyAndAddr.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-addr/src/lib.rs:689 (call)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [
+        "crates/qsag-addr/src/lib.rs:2033 (call)",
+        "crates/qsag-addr/src/lib.rs:2045 (call)"
+      ],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/policy_and_addr.rs:709",
+      "extracted": true,
+      "function": "qsag_verified::policy_and_addr::checked_velocity_spend",
+      "lean_definition": "policy_and_addr.checked_velocity_spend",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/PolicyAndAddr.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-policy/src/guard.rs:453 (path)",
+        "crates/qsag-policy/src/lib.rs:272 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": []
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/policy_and_addr.rs:588",
+      "extracted": true,
+      "function": "qsag_verified::policy_and_addr::decode_intent_128",
+      "lean_definition": "policy_and_addr.decode_intent_128",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/PolicyAndAddr.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-addr/src/lib.rs:418 (path)"
+      ],
+      "same_named_production_fns": [
+        "crates/qsag-addr/src/lib.rs:293"
+      ],
+      "status": "direct",
+      "test_call_sites": [
+        "crates/qsag-addr/src/audit_tests.rs:404 (path)",
+        "crates/qsag-addr/src/audit_tests.rs:445 (path)"
+      ],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/policy_and_addr.rs:676",
+      "extracted": true,
+      "function": "qsag_verified::policy_and_addr::derive_hybrid_transcript_digest",
+      "lean_definition": "policy_and_addr.derive_hybrid_transcript_digest",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/PolicyAndAddr.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-addr/src/lib.rs:710 (call)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [
+        "crates/qsag-hd/tests/hybrid_framing.rs:21 (call)"
+      ],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/policy_and_addr.rs:574",
+      "extracted": true,
+      "function": "qsag_verified::policy_and_addr::encode_intent_128",
+      "lean_definition": "policy_and_addr.encode_intent_128",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/PolicyAndAddr.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-addr/src/lib.rs:240 (path)"
+      ],
+      "same_named_production_fns": [
+        "crates/qsag-addr/src/lib.rs:229"
+      ],
+      "status": "direct",
+      "test_call_sites": [
+        "crates/qsag-addr/src/audit_tests.rs:395 (path)",
+        "crates/qsag-addr/src/audit_tests.rs:445 (path)",
+        "crates/qsag-addr/src/audit_tests.rs:457 (path)",
+        "crates/qsag-addr/src/audit_tests.rs:464 (path)",
+        "crates/qsag-addr/src/audit_tests.rs:485 (path)"
+      ],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/rss_cut_session.rs:163",
+      "extracted": true,
+      "function": "qsag_verified::rss_cut_session::RssCutGateSession::advance_round2_chi",
+      "lean_definition": "rss_cut_session.RssCutGateSession.advance_round2_chi",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/MultiTurnMediationAndReachability.lean",
+        "aeneas/lean/QsagVerified/Proofs/RssCutSession.lean"
+      ],
+      "lean_weld_modules": [
+        "aeneas/lean/QsagVerified/Proofs/AuthenticatedBeltAndRealSpecWeld.lean"
+      ],
+      "production_call_sites": [
+        "crates/qsag-core/src/rss256.rs:2730 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/rss_cut_session.rs:210",
+      "extracted": true,
+      "function": "qsag_verified::rss_cut_session::RssCutGateSession::advance_round3_verify_consistency",
+      "lean_definition": "rss_cut_session.RssCutGateSession.advance_round3_verify_consistency",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/MultiTurnMediationAndReachability.lean",
+        "aeneas/lean/QsagVerified/Proofs/RssCutSession.lean"
+      ],
+      "lean_weld_modules": [
+        "aeneas/lean/QsagVerified/Proofs/AuthenticatedBeltAndRealSpecWeld.lean"
+      ],
+      "production_call_sites": [
+        "crates/qsag-core/src/rss256.rs:2738 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/rss_cut_session.rs:157",
+      "extracted": true,
+      "function": "qsag_verified::rss_cut_session::RssCutGateSession::is_consistency_verified",
+      "lean_definition": "rss_cut_session.RssCutGateSession.is_consistency_verified",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/rss256.rs:2741 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/rss_cut_session.rs:145",
+      "extracted": true,
+      "function": "qsag_verified::rss_cut_session::RssCutGateSession::is_poisoned",
+      "lean_definition": "rss_cut_session.RssCutGateSession.is_poisoned",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/rss256.rs:1677 (method-lexical)",
+        "crates/qsag-core/src/rss256.rs:1682 (method-lexical)",
+        "crates/qsag-core/src/rss256.rs:2740 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [
+        "crates/qsag-core/src/rss256.rs:3262 (method-lexical)",
+        "crates/qsag-core/src/rss256.rs:3352 (method-lexical)",
+        "crates/qsag-core/src/rss256.rs:3354 (method-lexical)",
+        "crates/qsag-core/src/rss256.rs:3370 (method-lexical)",
+        "crates/qsag-core/src/rss256.rs:3405 (method-lexical)"
+      ],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/authenticated_belt.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/rss_cut_session.rs:129",
+      "extracted": true,
+      "function": "qsag_verified::rss_cut_session::RssCutGateSession::new_round1_committed",
+      "lean_definition": "rss_cut_session.RssCutGateSession.new_round1_committed",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/CallerContracts.lean",
+        "aeneas/lean/QsagVerified/Proofs/MultiTurnMediationAndReachability.lean",
+        "aeneas/lean/QsagVerified/Proofs/RssCutSession.lean"
+      ],
+      "lean_weld_modules": [
+        "aeneas/lean/QsagVerified/Proofs/AuthenticatedBeltAndRealSpecWeld.lean"
+      ],
+      "production_call_sites": [
+        "crates/qsag-core/src/rss256.rs:2703 (assoc)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/rss_cut_session.rs:257",
+      "extracted": true,
+      "function": "qsag_verified::rss_cut_session::RssCutGateSession::open_verified_cut",
+      "lean_definition": "rss_cut_session.RssCutGateSession.open_verified_cut",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/MultiTurnMediationAndReachability.lean",
+        "aeneas/lean/QsagVerified/Proofs/RssCutSession.lean"
+      ],
+      "lean_weld_modules": [
+        "aeneas/lean/QsagVerified/Proofs/AuthenticatedBeltAndRealSpecWeld.lean"
+      ],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::rss_cut_session::RssCutGateSession::step",
+        "edge": "lexical"
+      },
+      "same_named_production_fns": [],
+      "status": "reached",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/rss_cut_session.rs:151",
+      "extracted": true,
+      "function": "qsag_verified::rss_cut_session::RssCutGateSession::phase",
+      "lean_definition": "rss_cut_session.RssCutGateSession.impl.phase",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/rss256.rs:2742 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/rss_cut_session.rs:123",
+      "extracted": true,
+      "function": "qsag_verified::rss_cut_session::RssCutGateSession::session_id",
+      "lean_definition": "rss_cut_session.RssCutGateSession.impl.session_id",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/rss256.rs:2743 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/opening_guard.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/rss_cut_session.rs:301",
+      "extracted": true,
+      "function": "qsag_verified::rss_cut_session::RssCutGateSession::step",
+      "lean_definition": "rss_cut_session.RssCutGateSession.step",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/CallerContracts.lean",
+        "aeneas/lean/QsagVerified/Proofs/MultiTurnMediationAndReachability.lean",
+        "aeneas/lean/QsagVerified/Proofs/RssCutSession.lean"
+      ],
+      "lean_weld_modules": [
+        "aeneas/lean/QsagVerified/Proofs/AuthenticatedBeltAndRealSpecWeld.lean"
+      ],
+      "production_call_sites": [
+        "crates/qsag-core/src/rss256.rs:2749 (method-lexical)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct-lexical",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/rss_cut_session.rs:84",
+      "extracted": true,
+      "function": "qsag_verified::rss_cut_session::compute_rss_mask_commitment",
+      "lean_definition": "rss_cut_session.compute_rss_mask_commitment",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/RssCutSession.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/rss256.rs:2697 (path)",
+        "crates/qsag-core/src/rss256.rs:2724 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/threshold.rs:556",
+      "extracted": true,
+      "function": "qsag_verified::threshold::EpochLatch::acquire_or_retry",
+      "lean_definition": "threshold.EpochLatch.acquire_or_retry",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/Epoch.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/tsw_baggy.rs:984 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/threshold.rs:524",
+      "extracted": true,
+      "function": "qsag_verified::threshold::EpochLatch::from_cursor",
+      "lean_definition": "threshold.EpochLatch.from_cursor",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/Epoch.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/tsw_baggy.rs:982 (path)",
+        "crates/qsag-cred/src/threshold_mldsa.rs:2283 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": []
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/threshold.rs:504",
+      "extracted": true,
+      "function": "qsag_verified::threshold::EpochLatch::key_epoch_id",
+      "lean_definition": "threshold.EpochLatch.impl.key_epoch_id",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-cred/src/threshold_mldsa.rs:2292 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/threshold.rs:507",
+      "extracted": true,
+      "function": "qsag_verified::threshold::EpochLatch::last_bound",
+      "lean_definition": "threshold.EpochLatch.impl.last_bound",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/tsw_baggy.rs:1022 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/threshold.rs:501",
+      "extracted": true,
+      "function": "qsag_verified::threshold::EpochLatch::max_epoch",
+      "lean_definition": "threshold.EpochLatch.impl.max_epoch",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "same_named_production_fns": [],
+      "status": "test-only",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/threshold.rs:513",
+      "extracted": true,
+      "function": "qsag_verified::threshold::EpochLatch::new",
+      "lean_definition": "threshold.EpochLatch.new",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/Epoch.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-cred/src/threshold_mldsa.rs:2281 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/threshold.rs:498",
+      "extracted": true,
+      "function": "qsag_verified::threshold::EpochLatch::next_epoch",
+      "lean_definition": "threshold.EpochLatch.impl.next_epoch",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::authenticated_belt::VerifiedBeltQuorumGuard::next_epoch",
+        "edge": "lexical"
+      },
+      "same_named_production_fns": [],
+      "status": "reached",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/threshold.rs:250",
+      "extracted": true,
+      "function": "qsag_verified::threshold::dkg_beaver_frobenius_eval_gf256",
+      "lean_definition": "threshold.dkg_beaver_frobenius_eval_gf256",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/Gf256.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "same_named_production_fns": [],
+      "status": "proof-only",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/threshold.rs:263",
+      "extracted": true,
+      "function": "qsag_verified::threshold::dkg_beaver_frobenius_share_shamir_gf256",
+      "lean_definition": "threshold.dkg_beaver_frobenius_share_shamir_gf256",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "same_named_production_fns": [],
+      "status": "test-only",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/threshold.rs:286",
+      "extracted": true,
+      "function": "qsag_verified::threshold::dkg_verify_shamir_2of3_key_bit_gf256",
+      "lean_definition": "threshold.dkg_verify_shamir_2of3_key_bit_gf256",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/ShamirDkg.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "same_named_production_fns": [],
+      "status": "proof-only",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/threshold.rs:629",
+      "extracted": true,
+      "function": "qsag_verified::threshold::epoch_latch_advance",
+      "lean_definition": "threshold.epoch_latch_advance",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/Epoch.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-cred/src/threshold_mldsa.rs:2362 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/threshold.rs:393",
+      "extracted": true,
+      "function": "qsag_verified::threshold::rss_and_gate",
+      "lean_definition": "threshold.rss_and_gate",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/TowerArithmetic.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/keccak_mpc/rss_dzk.rs:518 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/threshold.rs:403",
+      "extracted": true,
+      "function": "qsag_verified::threshold::rss_keccak_chi_lane",
+      "lean_definition": "threshold.rss_keccak_chi_lane",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/TowerArithmetic.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "same_named_production_fns": [],
+      "status": "proof-only",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/threshold.rs:368",
+      "extracted": true,
+      "function": "qsag_verified::threshold::rss_not",
+      "lean_definition": "threshold.rss_not",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/TowerArithmetic.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "same_named_production_fns": [],
+      "status": "proof-only",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/threshold.rs:379",
+      "extracted": true,
+      "function": "qsag_verified::threshold::rss_party_and_local",
+      "lean_definition": "threshold.rss_party_and_local",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/keccak_mpc/rss_cluster.rs:142 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": []
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/threshold.rs:352",
+      "extracted": true,
+      "function": "qsag_verified::threshold::rss_reconstruct",
+      "lean_definition": "threshold.rss_reconstruct",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/TowerArithmetic.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/keccak_mpc/rss_custody.rs:528 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/threshold.rs:342",
+      "extracted": true,
+      "function": "qsag_verified::threshold::rss_share_u64",
+      "lean_definition": "threshold.rss_share_u64",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/TowerArithmetic.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "same_named_production_fns": [],
+      "status": "proof-only",
+      "test_call_sites": [],
+      "verified_crate_tests": []
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/threshold.rs:358",
+      "extracted": true,
+      "function": "qsag_verified::threshold::rss_xor",
+      "lean_definition": "threshold.rss_xor",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/TowerArithmetic.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "same_named_production_fns": [],
+      "status": "proof-only",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/threshold.rs:201",
+      "extracted": true,
+      "function": "qsag_verified::threshold::shamir_degree_reduce_2of3_gf256",
+      "lean_definition": "threshold.shamir_degree_reduce_2of3_gf256",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/ShamirDkg.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "same_named_production_fns": [],
+      "status": "proof-only",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/threshold.rs:48",
+      "extracted": true,
+      "function": "qsag_verified::threshold::shamir_eval_poly_gf256",
+      "lean_definition": "threshold.shamir_eval_poly_gf256",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/ShamirDkg.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/field/tower.rs:298 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/threshold.rs:59",
+      "extracted": true,
+      "function": "qsag_verified::threshold::shamir_eval_poly_goldilocks",
+      "lean_definition": "threshold.shamir_eval_poly_goldilocks",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/Goldilocks.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/field/goldilocks.rs:591 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/threshold.rs:108",
+      "extracted": true,
+      "function": "qsag_verified::threshold::shamir_lagrange_at_zero_gf256",
+      "lean_definition": "threshold.shamir_lagrange_at_zero_gf256",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/ShamirDkg.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/preprocessing/coins_and_openings.rs:431 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/threshold.rs:172",
+      "extracted": true,
+      "function": "qsag_verified::threshold::shamir_lagrange_at_zero_goldilocks",
+      "lean_definition": "threshold.shamir_lagrange_at_zero_goldilocks",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/preprocessing/coins_and_openings.rs:576 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/threshold.rs:71",
+      "extracted": true,
+      "function": "qsag_verified::threshold::shamir_lagrange_weight_zero_gf256",
+      "lean_definition": "threshold.shamir_lagrange_weight_zero_gf256",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/ShamirDkg.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/field/tower.rs:323 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/threshold.rs:132",
+      "extracted": true,
+      "function": "qsag_verified::threshold::shamir_lagrange_weight_zero_goldilocks",
+      "lean_definition": "threshold.shamir_lagrange_weight_zero_goldilocks",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/field/goldilocks.rs:629 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/threshold.rs:24",
+      "extracted": true,
+      "function": "qsag_verified::threshold::shamir_validate_points_gf256",
+      "lean_definition": "threshold.shamir_validate_points_gf256",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/Epoch.lean",
+        "aeneas/lean/QsagVerified/Proofs/ShamirDkg.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/preprocessing/coins_and_openings.rs:208 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/tower.rs:25",
+      "extracted": true,
+      "function": "qsag_verified::tower::ct_eq_bytes32",
+      "lean_definition": "tower.ct_eq_bytes32",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/Common.lean",
+        "aeneas/lean/QsagVerified/Proofs/CredAndHdGuards.lean",
+        "aeneas/lean/QsagVerified/Proofs/PantsAndQuorumGuards.lean",
+        "aeneas/lean/QsagVerified/Proofs/PolicyAndAddr.lean",
+        "aeneas/lean/QsagVerified/Proofs/RssCutSession.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-quorum/src/quorum_jorts.rs:405 (path)",
+        "crates/qsag-quorum/src/quorum_jorts.rs:512 (path)",
+        "crates/qsag-quorum/src/quorum_jorts.rs:527 (path)",
+        "crates/qsag-quorum/src/quorum_jorts.rs:560 (path)",
+        "crates/qsag-quorum/src/quorum_jorts.rs:1345 (path)",
+        "crates/qsag-quorum/src/quorum_jorts.rs:1879 (path)",
+        "crates/qsag-quorum/src/quorum_jorts.rs:1978 (path)",
+        "crates/qsag-quorum/src/quorum_jorts.rs:2028 (path)",
+        "crates/qsag-quorum/src/quorum_jorts.rs:2052 (path)",
+        "crates/qsag-quorum/src/quorum_jorts.rs:2340 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/tower.rs:227",
+      "extracted": true,
+      "function": "qsag_verified::tower::embed_gf256_to_tower128",
+      "lean_definition": "tower.embed_gf256_to_tower128",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/field/tower.rs:213 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/tower.rs:155",
+      "extracted": true,
+      "function": "qsag_verified::tower::gf16_add",
+      "lean_definition": "tower.gf16_add",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::tower::gf256_mul",
+        "edge": "definite"
+      },
+      "same_named_production_fns": [],
+      "status": "reached",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/tower.rs:161",
+      "extracted": true,
+      "function": "qsag_verified::tower::gf16_mul",
+      "lean_definition": "tower.gf16_mul",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/field/tower.rs:77 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/tower.rs:167",
+      "extracted": true,
+      "function": "qsag_verified::tower::gf256_add",
+      "lean_definition": "tower.gf256_add",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/Gf256.lean",
+        "aeneas/lean/QsagVerified/Proofs/ShamirDkg.lean"
+      ],
+      "lean_weld_modules": [
+        "aeneas/lean/QsagVerified/Proofs/RealSpecTowerWeld.lean"
+      ],
+      "production_call_sites": [
+        "crates/qsag-core/src/field/tower.rs:169 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/tower.rs:215",
+      "extracted": true,
+      "function": "qsag_verified::tower::gf256_frobenius_residual",
+      "lean_definition": "tower.gf256_frobenius_residual",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/Gf256.lean",
+        "aeneas/lean/QsagVerified/Proofs/ShamirDkg.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::tower::gf256_is_boolean_frobenius",
+        "edge": "definite"
+      },
+      "same_named_production_fns": [],
+      "status": "reached",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/tower.rs:207",
+      "extracted": true,
+      "function": "qsag_verified::tower::gf256_inv",
+      "lean_definition": "tower.gf256_inv",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/Gf256.lean",
+        "aeneas/lean/QsagVerified/Proofs/ShamirDkg.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/field/tower.rs:193 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/tower.rs:190",
+      "extracted": true,
+      "function": "qsag_verified::tower::gf256_inv_or_zero",
+      "lean_definition": "tower.gf256_inv_or_zero",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/Gf256.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/field/tower.rs:121 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/tower.rs:221",
+      "extracted": true,
+      "function": "qsag_verified::tower::gf256_is_boolean_frobenius",
+      "lean_definition": "tower.gf256_is_boolean_frobenius",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/Epoch.lean",
+        "aeneas/lean/QsagVerified/Proofs/Gf256.lean"
+      ],
+      "lean_weld_modules": [],
+      "production_call_sites": [
+        "crates/qsag-core/src/dkg.rs:415 (path)",
+        "crates/qsag-core/src/dkg.rs:1377 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/tower.rs:173",
+      "extracted": true,
+      "function": "qsag_verified::tower::gf256_mul",
+      "lean_definition": "tower.gf256_mul",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/ElfMirTriangles.lean",
+        "aeneas/lean/QsagVerified/Proofs/Gf256.lean"
+      ],
+      "lean_weld_modules": [
+        "aeneas/lean/QsagVerified/Proofs/RealSpecTowerWeld.lean"
+      ],
+      "production_call_sites": [
+        "crates/qsag-core/src/field/tower.rs:42 (path)",
+        "crates/qsag-core/src/field/tower.rs:84 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/tower.rs:233",
+      "extracted": true,
+      "function": "qsag_verified::tower::tower128_add",
+      "lean_definition": "tower.tower128_add",
+      "lean_proof_modules": [],
+      "lean_weld_modules": [
+        "aeneas/lean/QsagVerified/Proofs/RealSpecTowerWeld.lean"
+      ],
+      "production_call_sites": [
+        "crates/qsag-core/src/field/tower.rs:234 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs"
+      ]
+    },
+    {
+      "defined_at": "aeneas/qsag-verified/src/tower.rs:239",
+      "extracted": true,
+      "function": "qsag_verified::tower::tower128_mul",
+      "lean_definition": "tower.tower128_mul",
+      "lean_proof_modules": [
+        "aeneas/lean/QsagVerified/Proofs/ElfMirTriangles.lean",
+        "aeneas/lean/QsagVerified/Proofs/TowerArithmetic.lean"
+      ],
+      "lean_weld_modules": [
+        "aeneas/lean/QsagVerified/Proofs/RealSpecTowerWeld.lean"
+      ],
+      "production_call_sites": [
+        "crates/qsag-core/src/field/tower.rs:53 (path)",
+        "crates/qsag-core/src/field/tower.rs:91 (path)"
+      ],
+      "same_named_production_fns": [],
+      "status": "direct",
+      "test_call_sites": [
+        "crates/qsag-core/src/field/tower.rs:724 (path)"
+      ],
+      "verified_crate_tests": [
+        "aeneas/qsag-verified/tests/parity_qsag_core.rs",
+        "aeneas/qsag-verified/tests/unit_kat.rs"
+      ]
+    }
+  ],
+  "method": "lexical; see scripts/gen_extraction_coverage.py",
+  "summary": {
+    "direct": 82,
+    "direct-lexical": 56,
+    "not_extracted": 0,
+    "proof-only": 13,
+    "reached": 36,
+    "spec-welded": 0,
+    "test-only": 8,
+    "total": 197,
+    "unreferenced": 2
+  }
+}

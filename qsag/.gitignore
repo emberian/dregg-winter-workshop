@@ -1,0 +1,196 @@
+# Local scratch directories
+/scratch/
+# Spice and Synth result/report directories
+hardware/gf180mcu/spice/results/
+
+# Rust build artifacts
+/target/
+**/target/
+**/*.rs.bk
+
+# Lean 4 / Lake build artifacts
+/lean/.lake/
+**/.lake/
+
+# Verification / profiler / binary dump / ephemeral agent scratch artifacts
+/-o
+**/*.log
+**/*.disasm
+**/*.o
+**/*.rlib
+**/*.prof
+**/*.comp
+!crates/qsag-accel/shaders/*.comp
+**/perf.data*
+**/benchmarks/
+aeneas/lean/*-evidence/
+aeneas/lean-whir/*-evidence/
+**/*.llbc
+lean/fixtures/*-elf/
+lean/fixtures/*validation*.json
+lean/Qsag/_Repl_*.lean
+crates/**/VALIDATION*.md
+crates/**/SUMMARY*.md
+crates/**/WAVE*.md
+**/*.last.md
+**/*.summary.md
+**/*.prompt.md
+**/*badword*
+.obb/
+ledger/
+.claude/
+.codex/
+**/*.tmp
+**/*.bak
+**/*.orig
+
+# OS / Editor files
+.DS_Store
+*.swp
+*~
+
+paper/*.pdf
+hardware/gf180mcu/datasheet/*.pdf
+__pycache__/
+**/__pycache__/
+
+# Python bytecode and freshly extracted native fixtures
+*.py[cod]
+/lean/fixtures/current-elf/
+
+# Fuzzing corpora and crash/timeout artifacts
+/fuzz/target/
+/fuzz/corpus/
+/fuzz/artifacts/
+
+# Hardware / RTL / Verilator / Yosys / LibreLane / OpenROAD build & generated outputs
+**/obj_dir/
+**/sim_build/
+**/*.vvp
+**/*.vcd
+**/*.fst
+**/*.ghw
+**/results.xml
+**/generated_defines.svh
+**/*.lyrdb
+**/*.klayout.xml
+**/*.blif
+**/*.edif
+**/*.asc
+**/*.bit
+**/*.fasm
+**/*.spef
+**/*.sdf
+hardware/**/*.smt2
+hardware/**/*.raw
+hardware/**/*.odb
+hardware/**/logs/
+hardware/**/work/
+hardware/**/work_*/
+hardware/**/synth/hier/
+hardware/**/build/
+hardware/**/out/
+hardware/**/runs/
+hardware/**/final/
+hardware/**/img/
+hardware/fpga/tb/fixtures/
+hardware/asic/trace/*.bin
+hardware/asic/trace/*_trace.txt
+hardware/gf180mcu/gf180mcu/
+
+
+# Simulation sweeps: partial checkpoints duplicate the final json; Magic extraction outputs
+**/*.partial.jsonl
+hardware/gf180mcu/physics/**/*.ext
+
+# ---- Checkpoint hygiene: things agents and tools leave behind ----
+
+# Process bookkeeping and shell leftovers
+**/*.pid
+**/nohup.out
+**/*.rc
+**/*.stdout
+**/*.stderr
+**/core.[0-9]*
+
+# Stray root-level search dumps and notes 
+/*.txt
+/*.out
+/*.json
+/*.png
+/*.patch
+/*.diff
+
+# Local worktrees and per-agent state
+.gemini/
+.agy/
+.cursor/
+.worktrees/
+**/.venv/
+**/node_modules/
+
+# Bulk physics sweep data: keep decks, scripts and text summaries; raw sweeps are regenerable
+hardware/gf180mcu/physics/**/results/*.json
+hardware/gf180mcu/physics/**/results/*.jsonl
+hardware/gf180mcu/physics/**/results/*.csv
+hardware/gf180mcu/physics/**/results/*.spice
+hardware/gf180mcu/physics/**/*.npy
+hardware/gf180mcu/physics/**/*.npz
+
+# Physical design outputs (constraints, scripts and proxies are kept)
+hardware/**/results/*.def
+hardware/**/results/*.v
+hardware/**/results/*.rpt
+hardware/**/*.gds
+hardware/**/*.gds.gz
+hardware/**/*.oas
+hardware/**/*.lef.bak
+hardware/**/*.mag
+hardware/**/*.nl.v
+hardware/**/*.pnl.v
+hardware/**/*_synth.v
+hardware/**/*.guide
+hardware/**/*.drc
+hardware/**/*.lvs
+hardware/**/reports/**/*.rpt
+hardware/gf180mcu/v2/phys/results/
+hardware/gf180mcu/v2/**/*.png
+
+# RTL simulation and formal scratch
+hardware/**/*.hex.gen
+hardware/**/*.mem.gen
+hardware/**/*_sby/
+hardware/**/*.sby.d/
+hardware/**/*.btor
+hardware/**/*.aig
+hardware/**/*.yw
+hardware/**/trace*.vcd
+hardware/**/cosim_*.txt
+hardware/**/mutants_out/
+
+# Lean scratch
+lean/**/Scratch*.lean
+lean/**/_scratch*.lean
+lean/**/*.olean
+lean/**/*.ilean
+lean/**/*.c.o
+aeneas/**/*.olean
+
+# Rust scratch
+**/*.profraw
+**/*.profdata
+**/flamegraph*.svg
+**/fuzz-*.log
+**/crash-*
+**/timeout-*
+**/slow-unit-*
+
+# Archives and dumps
+**/*.tar
+**/*.tar.gz
+**/*.tgz
+**/*.zip
+**/*.core
+
+# Template IP that ships as GDS stays tracked
+!hardware/gf180mcu/ip/**
