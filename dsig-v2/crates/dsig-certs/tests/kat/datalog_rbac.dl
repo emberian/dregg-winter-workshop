@@ -1,0 +1,10 @@
+// a user may take an action if one of their roles, or a role it inherits, grants it
+.decl role(user: number, role: number)
+.decl inherits(child: number, parent: number)
+.decl grants(role: number, action: number)
+.decl has_role(user: number, role: number)
+.decl allow(user: number, action: number)
+.circuit log_rows 4 log_range 5
+has_role(u, r) :- role(u, r).
+has_role(u, p) :- has_role(u, r), inherits(r, p).
+allow(u, a) :- has_role(u, r), grants(r, a).

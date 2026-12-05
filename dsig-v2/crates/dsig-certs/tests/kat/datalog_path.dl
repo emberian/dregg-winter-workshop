@@ -1,0 +1,6 @@
+// reachability
+.decl edge(a: number, b: number)
+.decl path(a: number, b: number)
+.circuit log_rows 3 log_range 4
+path(x, y) :- edge(x, y).
+path(x, z) :- path(x, y), edge(y, z).

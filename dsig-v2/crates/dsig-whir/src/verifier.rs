@@ -1,0 +1,586 @@
+//! Verification, and the transcript steps shared with the prover.
+
+use dsig_field::poly::horner;
+use dsig_field::{Ext5, Transcript};
+
+use crate::domain::{fiber_base, fiber_point, fold_fiber, pow_point, recover_folded_leaf};
+use crate::merkle::{Digest, hash_leaf0, hash_leaf_ext, root_from_opening};
+use crate::params::WhirParams;
+use crate::proof::{Commitment, Opening, WhirError, WhirProof};
+use crate::schedule::{MAX_CLAIMS, RoundSpec};
+use crate::sumcheck::{Term, final_weighted_sum, powers_from_one, sumcheck_step};
+
+/// Absorb the parameters, the commitment and the claims; reject malformed claims.
+pub(crate) fn bind_statement(
+    params: &WhirParams,
+    commitment: &Commitment,
+    claims: &[(Vec<Ext5>, Ext5)],
+    t: &mut Transcript,
+) -> Result<(), WhirError> {
+    if claims.is_empty() || claims.len() > MAX_CLAIMS || claims.iter().any(|(z, _)| z.len() != params.num_vars()) {
+        return Err(WhirError::Claims);
+    }
+    if commitment.tree_nonce.is_some() != params.zk() {
+        return Err(WhirError::Shape);
+    }
+    t.absorb(b"whir/params", &params.descriptor());
+    t.absorb(b"whir/commitment", &commitment.to_bytes());
+    t.absorb(b"whir/claims", &(claims.len() as u64).to_le_bytes());
+    for (z, v) in claims {
+        t.absorb_ext(b"whir/claim-point", z);
+        t.absorb_ext(b"whir/claim-value", &[*v]);
+    }
+    Ok(())
+}
+
+/// The weight point of a claim: `z`, followed by zeros for the blinding variables.
+pub(crate) fn claim_point(z: &[Ext5], vars: usize) -> Vec<Ext5> {
+    let mut p = z.to_vec();
+    p.resize(vars, Ext5::ZERO);
+    p
+}
+
+/// The round's fiber queries, sorted and deduplicated.
+/// Test-only: `UNGROUND` makes the prover send nonce `0` without searching, `UNCHECKED` makes
+/// [`check_grinding`] absorb the nonce and squeeze as usual but skip the zero-bits comparison
+/// (a verifier without proof of work).
+#[cfg(test)]
+pub(crate) mod grind_hooks {
+    use std::cell::Cell;
+    thread_local! {
+        pub static UNGROUND: Cell<bool> = const { Cell::new(false) };
+        pub static UNCHECKED: Cell<bool> = const { Cell::new(false) };
+    }
+    pub fn unground() -> bool {
+        UNGROUND.with(|c| c.get())
+    }
+    pub fn unchecked() -> bool {
+        UNCHECKED.with(|c| c.get())
+    }
+}
+
+/// The proof-of-work step of a round's query challenge, run before [`sample_queries`]: without
+/// grinding there is no nonce and the transcript is untouched; with `g = spec.grind_bits` the
+/// nonce is absorbed and the next squeezed word must have its low `g` bits zero (the queries
+/// come from the rest of the same squeeze).
+pub(crate) fn check_grinding(t: &mut Transcript, spec: &RoundSpec, nonce: Option<u64>, round: usize) -> Result<(), WhirError> {
+    match (spec.grind_bits, nonce) {
+        (0, None) => Ok(()),
+        (0, Some(_)) | (_, None) => Err(WhirError::Shape),
+        (g, _) if g > crate::schedule::MAX_GRIND_BITS => Err(WhirError::Shape),
+        (g, Some(n)) => {
+            t.absorb(b"whir/pow", &n.to_le_bytes());
+            let w = t.next_u64();
+            #[cfg(test)]
+            if grind_hooks::unchecked() {
+                return Ok(());
+            }
+            if w & ((1u64 << g) - 1) == 0 { Ok(()) } else { Err(WhirError::ProofOfWork { round }) }
+        }
+    }
+}
+
+/// The smallest nonce passing [`check_grinding`] from transcript state `t`, searched via
+/// multi-way SIMD Keccak on the shared persistent `dsig_field::par` thread pool; `None` without
+/// grinding.
+pub(crate) fn find_grinding_nonce(t: &Transcript, spec: &RoundSpec) -> Option<u64> {
+    let g = spec.grind_bits;
+    if g == 0 {
+        return None;
+    }
+    assert!(g <= crate::schedule::MAX_GRIND_BITS, "grinding bits {g} above MAX_GRIND_BITS");
+    #[cfg(test)]
+    if grind_hooks::unground() {
+        return Some(0);
+    }
+    Some(t.find_pow_nonce(b"whir/pow", g as u32, None))
+}
+
+pub(crate) fn sample_queries(t: &mut Transcript, spec: &RoundSpec) -> Vec<usize> {
+    let bits = spec.log_domain - spec.fold_vars;
+    let mut q: Vec<usize> = (0..spec.queries).map(|_| t.challenge_index(bits)).collect();
+    q.sort_unstable();
+    q.dedup();
+    q
+}
+
+/// Check an opening of round `round` against `root` and return the folded value
+/// of every queried fiber (plus `beta` times its mask value in the zero-knowledge initial round).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn folded_values(
+    params: &WhirParams,
+    round: usize,
+    root: &Digest,
+    nonce: Option<&[u8; 32]>,
+    opening: &Opening,
+    queries: &[usize],
+    r: &[Ext5],
+    beta: Option<Ext5>,
+) -> Result<Vec<Ext5>, WhirError> {
+    folded_values_at(
+        params.schedule.rounds[round],
+        round,
+        round == 0 && params.zk(),
+        root,
+        nonce,
+        opening,
+        queries,
+        r,
+        beta,
+    )
+}
+
+/// [`folded_values`] for an explicit round `spec` (`zk0`: the zero-knowledge initial round, whose
+/// leaves carry base values, a salt and a mask value); `round` labels a Merkle failure.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn folded_values_at(
+    spec: RoundSpec,
+    round: usize,
+    zk0: bool,
+    root: &Digest,
+    nonce: Option<&[u8; 32]>,
+    opening: &Opening,
+    queries: &[usize],
+    r: &[Ext5],
+    beta: Option<Ext5>,
+) -> Result<Vec<Ext5>, WhirError> {
+    let (d, width) = (queries.len(), 1usize << spec.fold_vars);
+    let shape_ok = if round == 0 {
+        opening.base.len() == d * width && opening.ext.len() == d * zk0 as usize && opening.salts.len() == d * zk0 as usize
+    } else {
+        opening.base.is_empty() && opening.ext.len() == d * width && opening.salts.is_empty()
+    };
+    if !shape_ok {
+        return Err(WhirError::Shape);
+    }
+    let mut leaves = Vec::with_capacity(d);
+    let mut values = Vec::with_capacity(d);
+    for (k, &q) in queries.iter().enumerate() {
+        let fiber: Vec<Ext5>;
+        let digest = if round == 0 {
+            let base = &opening.base[k * width..(k + 1) * width];
+            fiber = base.iter().map(|v| Ext5::from_base(*v)).collect();
+            if zk0 {
+                hash_leaf0(nonce, Some(&opening.salts[k]), base, Some(opening.ext[k]))
+            } else {
+                hash_leaf0(None, None, base, None)
+            }
+        } else {
+            fiber = opening.ext[k * width..(k + 1) * width].to_vec();
+            hash_leaf_ext(&fiber)
+        };
+        leaves.push((q, digest));
+        let (x0, zeta) = fiber_base(spec.log_domain, spec.fold_vars, q);
+        let mut v = fold_fiber(&fiber, x0, zeta, r);
+        if let (true, Some(b)) = (zk0, beta) {
+            v += b * opening.ext[k];
+        }
+        values.push(v);
+    }
+    let height = spec.log_domain - spec.fold_vars;
+    if root_from_opening(height, &leaves, &opening.siblings).as_ref() != Some(root) {
+        return Err(WhirError::Merkle { round });
+    }
+    Ok(values)
+}
+
+/// Verify a compressed final-round (`round > 0`, `Ext5` leaves) opening where each queried leaf
+/// omits the canonical pivot entry and the verifier recovers it from `expected_ys[k] = final_poly(y_k)`
+/// before checking the 400-bit Merkle root.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_compressed_final(
+    spec: RoundSpec,
+    round: usize,
+    root: &Digest,
+    opening: &Opening,
+    queries: &[usize],
+    r: &[Ext5],
+    final_poly: &[Ext5],
+) -> Result<(), WhirError> {
+    let (d, width) = (queries.len(), 1usize << spec.fold_vars);
+    let sent = width - 1;
+    if !opening.base.is_empty() || opening.ext.len() != d * sent || !opening.salts.is_empty() {
+        return Err(WhirError::Shape);
+    }
+    let mut leaves = Vec::with_capacity(d);
+    for (k, &q) in queries.iter().enumerate() {
+        let reduced = &opening.ext[k * sent..(k + 1) * sent];
+        let y = Ext5::from_base(fiber_point(spec.log_domain, spec.fold_vars, q));
+        let expected = horner(final_poly, y);
+        let (x0, zeta) = fiber_base(spec.log_domain, spec.fold_vars, q);
+        let full = recover_folded_leaf(reduced, expected, x0, zeta, r);
+        let digest = hash_leaf_ext(&full);
+        leaves.push((q, digest));
+    }
+    let height = spec.log_domain - spec.fold_vars;
+    if root_from_opening(height, &leaves, &opening.siblings).as_ref() != Some(root) {
+        return Err(WhirError::Merkle { round });
+    }
+    Ok(())
+}
+
+/// Verify `proof` for `claims` against `commitment` (see [`crate::open`] for the transcript).
+pub fn verify(
+    params: &WhirParams,
+    commitment: &Commitment,
+    claims: &[(Vec<Ext5>, Ext5)],
+    proof: &WhirProof,
+    transcript: &mut Transcript,
+) -> Result<(), WhirError> {
+    bind_statement(params, commitment, claims, transcript)?;
+    let nonce = commitment.tree_nonce.as_ref();
+    verify_rounds_with_round0(
+        &params.schedule,
+        params.zk(),
+        commitment.root,
+        claims,
+        proof,
+        transcript,
+        |_spec, opening, queries, r, beta, root| {
+            folded_values(params, 0, root, nonce, opening, queries, r, beta)
+        },
+    )
+}
+
+/// Verify the WHIR rounds after the caller has absorbed the schedule descriptor, initial
+/// commitment root and evaluation claims.
+///
+/// `round0_fold` handles round 0's Merkle opening and fiber folding (used by standard single-party
+/// [`verify`] as well as multi-party collaborative WHIR openings).
+pub fn verify_rounds_with_round0(
+    s: &crate::schedule::Schedule,
+    zk: bool,
+    root0: Digest,
+    claims: &[(Vec<Ext5>, Ext5)],
+    proof: &WhirProof,
+    transcript: &mut Transcript,
+    mut round0_fold: impl FnMut(&RoundSpec, &Opening, &[usize], &[Ext5], Option<Ext5>, &Digest) -> Result<Vec<Ext5>, WhirError>,
+) -> Result<(), WhirError> {
+    verify_rounds_with_round0_inner(s, zk, root0, claims, proof, transcript, false, &mut round0_fold)
+}
+
+/// Like [`verify_rounds_with_round0`], when `claims` are NOT yet absorbed by the caller (used by
+/// protocols that bind their own schedule/root header before calling WHIR claims absorption).
+pub fn verify_claims_and_rounds_with_round0(
+    s: &crate::schedule::Schedule,
+    zk: bool,
+    root0: Digest,
+    claims: &[(Vec<Ext5>, Ext5)],
+    proof: &WhirProof,
+    transcript: &mut Transcript,
+    mut round0_fold: impl FnMut(&RoundSpec, &Opening, &[usize], &[Ext5], Option<Ext5>, &Digest) -> Result<Vec<Ext5>, WhirError>,
+) -> Result<(), WhirError> {
+    verify_rounds_with_round0_inner(s, zk, root0, claims, proof, transcript, true, &mut round0_fold)
+}
+
+fn verify_rounds_with_round0_inner(
+    s: &crate::schedule::Schedule,
+    zk: bool,
+    root0: Digest,
+    claims: &[(Vec<Ext5>, Ext5)],
+    proof: &WhirProof,
+    t: &mut Transcript,
+    absorb_claims: bool,
+    round0_fold: &mut impl FnMut(&RoundSpec, &Opening, &[usize], &[Ext5], Option<Ext5>, &Digest) -> Result<Vec<Ext5>, WhirError>,
+) -> Result<(), WhirError> {
+    let first = s.rounds.first().ok_or(WhirError::Shape)?;
+    if zk != s.config.zk || s.rounds.len() > dsig_field::fp::TWO_ADICITY
+        || s.rounds.iter().any(|r| r.grind_bits != first.grind_bits)
+    {
+        return Err(WhirError::Shape);
+    }
+    let domains = s.rounds.iter().map(|r| r.log_domain).collect();
+    let folds = s.rounds.iter().map(|r| r.fold_vars).collect();
+    let canonical = crate::schedule::Schedule::from_plan_with_domains(s.config, domains, folds, first.grind_bits)
+        .map_err(|_| WhirError::Shape)?;
+    if *s != canonical {
+        return Err(WhirError::Shape);
+    }
+    if claims.is_empty() || claims.len() > MAX_CLAIMS || claims.iter().any(|(z, _)| z.len() != s.config.num_vars) {
+        return Err(WhirError::Claims);
+    }
+    let m = s.vars;
+    let grind = first.grind_bits;
+    let nonces = if grind > 0 { s.rounds.len() } else { 0 };
+    if proof.ood.len() != s.ood0
+        || proof.rounds.len() != s.rounds.len()
+        || proof.final_poly.len() != s.final_dim
+        || proof.pow_nonces.len() != nonces
+    {
+        return Err(WhirError::Shape);
+    }
+    if absorb_claims {
+        t.absorb(b"whir/claims", &(claims.len() as u64).to_le_bytes());
+        for (z, v) in claims {
+            t.absorb_ext(b"whir/claim-point", z);
+            t.absorb_ext(b"whir/claim-value", &[*v]);
+        }
+    }
+    let omegas = t.challenge_exts(s.ood0);
+    t.absorb_ext(b"whir/ood", &proof.ood);
+    let gamma = t.challenge_ext();
+    let mut points: Vec<Vec<Ext5>> = claims.iter().map(|(z, _)| claim_point(z, m)).collect();
+    points.extend(omegas.iter().map(|w| pow_point(*w, m)));
+    let values = claims.iter().map(|c| c.1).chain(proof.ood.iter().copied());
+    let mut coef = Ext5::ONE;
+    let mut sigma = Ext5::ZERO;
+    let mut terms = Vec::with_capacity(points.len());
+    for (point, v) in points.into_iter().zip(values) {
+        sigma += coef * v;
+        terms.push(Term { coef, offset: 0, point });
+        coef *= gamma;
+    }
+
+    let mut r_all = Vec::with_capacity(m);
+    let mut root = root0;
+    let last = s.rounds.len() - 1;
+    let fake_params = WhirParams { schedule: s.clone() };
+    for (i, (spec, rp)) in s.rounds.iter().zip(&proof.rounds).enumerate() {
+        if rp.sumcheck.len() != spec.fold_vars
+            || rp.mask_claim.is_some() != (zk && i == 0)
+            || rp.next_root.is_some() != (i < last)
+            || rp.next_ood.len() != spec.ood_next
+        {
+            return Err(WhirError::Shape);
+        }
+        let mut r = Vec::with_capacity(spec.fold_vars);
+        for msg in &rp.sumcheck {
+            let (ri, next) = sumcheck_step(t, sigma, *msg);
+            sigma = next;
+            r.push(ri);
+        }
+        r_all.extend_from_slice(&r);
+        let beta = rp.mask_claim.map(|mu| {
+            t.absorb_ext(b"whir/mask", &[mu]);
+            let beta = t.challenge_ext();
+            sigma += beta * mu;
+            beta
+        });
+        if i < last {
+            let next_root = rp.next_root.expect("shape checked");
+            t.absorb_digest(b"whir/root", &next_root);
+            let omegas = t.challenge_exts(spec.ood_next);
+            t.absorb_ext(b"whir/ood", &rp.next_ood);
+            check_grinding(t, spec, proof.pow_nonces.get(i).copied(), i)?;
+            let queries = sample_queries(t, spec);
+            let shift = if i == 0 {
+                round0_fold(spec, &rp.opening, &queries, &r, beta, &root)?
+            } else {
+                folded_values(&fake_params, i, &root, None, &rp.opening, &queries, &r, beta)?
+            };
+            if shift.len() != queries.len() {
+                return Err(WhirError::Shape);
+            }
+            let gamma = t.challenge_ext();
+            let cs = powers_from_one(gamma, omegas.len() + queries.len());
+            let offset = r_all.len();
+            let ys = queries.iter().map(|&q| Ext5::from_base(fiber_point(spec.log_domain, spec.fold_vars, q)));
+            for ((c, v), y) in cs.iter().zip(rp.next_ood.iter().chain(&shift)).zip(omegas.iter().copied().chain(ys)) {
+                sigma += *c * *v;
+                terms.push(Term { coef: *c, offset, point: pow_point(y, m - offset) });
+            }
+            root = next_root;
+        } else {
+            t.absorb_ext(b"whir/final", &proof.final_poly);
+            check_grinding(t, spec, proof.pow_nonces.get(i).copied(), i)?;
+            let queries = sample_queries(t, spec);
+            if i == 0 {
+                let folded = round0_fold(spec, &rp.opening, &queries, &r, beta, &root)?;
+                if folded.len() != queries.len() {
+                    return Err(WhirError::Shape);
+                }
+                for (&q, v) in queries.iter().zip(&folded) {
+                    let y = Ext5::from_base(fiber_point(spec.log_domain, spec.fold_vars, q));
+                    if horner(&proof.final_poly, y) != *v {
+                        return Err(WhirError::FinalFold);
+                    }
+                }
+            } else {
+                verify_compressed_final(*spec, i, &root, &rp.opening, &queries, &r, &proof.final_poly)?;
+            }
+        }
+    }
+    if final_weighted_sum(&terms, &r_all, &proof.final_poly, s.final_vars) != sigma {
+        return Err(WhirError::FinalClaim);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod grinding_tests {
+    use super::grind_hooks::{UNCHECKED, UNGROUND};
+    use crate::schedule::{Config, DEFAULT_FOLD, DEFAULT_TARGET_BITS};
+    use super::check_grinding;
+    use crate::{Commitment, WhirError, WhirParams, WhirProof, commit, open, verify};
+    use dsig_field::poly::mle_eval_base;
+    use dsig_field::rng::XofRng;
+    use dsig_field::{Ext5, Fp, Transcript};
+
+    type Claims = Vec<(Vec<Ext5>, Ext5)>;
+
+    /// The shipped hiding plan of `2^12` variables with `grind` bits on every query challenge.
+    fn params(grind: usize) -> WhirParams {
+        let n = 12;
+        let p = crate::plans::plan(n, true).unwrap();
+        let cfg = Config { num_vars: n, fold: DEFAULT_FOLD, regime: p.regime, target_bits: DEFAULT_TARGET_BITS, zk: true };
+        WhirParams::with_plan_domains_grinding(cfg, p.log_domains.to_vec(), p.folds.to_vec(), grind).unwrap()
+    }
+
+    fn instance(p: &WhirParams, seed: u8) -> (Commitment, Claims, WhirProof) {
+        let n = p.num_vars();
+        let mut rng = XofRng::from_seed([seed; 32]);
+        let evals: Vec<Fp> = (0..1usize << n).map(|_| rng.fp()).collect();
+        let (c, st) = commit(p, &evals, &mut rng);
+        let claims: Claims = (0..2)
+            .map(|_| {
+                let z: Vec<Ext5> = (0..n).map(|_| rng.ext5()).collect();
+                let v = mle_eval_base(&evals, &z);
+                (z, v)
+            })
+            .collect();
+        let proof = open(p, st, &claims, &mut Transcript::new(b"grind")).unwrap();
+        (c, claims, proof)
+    }
+
+    fn check(p: &WhirParams, c: &Commitment, claims: &Claims, proof: &WhirProof) -> Result<(), WhirError> {
+        verify(p, c, claims, proof, &mut Transcript::new(b"grind"))
+    }
+
+    #[test]
+    fn custom_round_zero_rejects_invalid_schedules_and_claims() {
+        let p = params(0);
+        let (commit, claims, proof) = instance(&p, 63);
+        let check = |s: &crate::schedule::Schedule, zk, claims: &[(Vec<Ext5>, Ext5)]| {
+            super::verify_claims_and_rounds_with_round0(s, zk, commit.root, claims, &proof,
+                &mut Transcript::new(b"check-round-zero"), |_, _, _, _, _, _| panic!("invalid inputs reached round zero"))
+        };
+        let mut wrong = p.schedule.clone();
+        wrong.rounds[1].grind_bits = 1;
+        assert_eq!(check(&wrong, true, &claims), Err(WhirError::Shape));
+        wrong.rounds.clear();
+        assert_eq!(check(&wrong, true, &claims), Err(WhirError::Shape));
+        assert_eq!(check(&p.schedule, false, &claims), Err(WhirError::Shape));
+        assert_eq!(check(&p.schedule, true, &[]), Err(WhirError::Claims));
+        assert_eq!(check(&p.schedule, true, &[(vec![], Ext5::ZERO)]), Err(WhirError::Claims));
+    }
+
+    #[test]
+    fn ground_proof_verifies_round_trips_and_fits_its_bound() {
+        let p = params(10);
+        let (c, claims, proof) = instance(&p, 1);
+        assert_eq!(proof.pow_nonces.len(), p.schedule.rounds.len());
+        assert_eq!(check(&p, &c, &claims, &proof), Ok(()));
+        let bytes = proof.to_bytes();
+        assert!(bytes.len() <= p.schedule.proof_bytes_max);
+        assert_eq!(WhirProof::from_bytes(&bytes).as_ref(), Ok(&proof));
+        // Fewer queries in every round than the same plan without grinding.
+        let plain = params(0);
+        for (g, r) in p.schedule.rounds.iter().zip(&plain.schedule.rounds) {
+            assert!(g.queries < r.queries, "{} !< {}", g.queries, r.queries);
+        }
+    }
+
+    /// A prover that skips the search sends nonce 0 and derives its queries from it, so the
+    /// proof is consistent in every other respect; only the zero-bits check refuses it.
+    #[test]
+    fn unground_nonce_is_refused_and_accepted_without_the_check() {
+        let p = params(10);
+        UNGROUND.with(|c| c.set(true));
+        UNCHECKED.with(|c| c.set(true));
+        let (c, claims, proof) = instance(&p, 2);
+        UNGROUND.with(|c| c.set(false));
+        assert_eq!(check(&p, &c, &claims, &proof), Ok(()), "a verifier without proof of work accepts it");
+        UNCHECKED.with(|c| c.set(false));
+        // Nonce 0 passes 10 zero bits with probability 2^-10 per round; the seed is fixed.
+        assert!(matches!(check(&p, &c, &claims, &proof), Err(WhirError::ProofOfWork { .. })));
+    }
+
+    #[test]
+    fn changed_missing_or_extra_nonce_is_refused() {
+        let p = params(10);
+        let (c, claims, proof) = instance(&p, 3);
+        // A changed nonce is refused at its own round's zero-bits check, before the queries it
+        // moves are looked at (each flip passes the 10 bits with probability 2^-10; the seed is
+        // fixed).
+        for i in 0..proof.pow_nonces.len() {
+            let mut bad = proof.clone();
+            bad.pow_nonces[i] ^= 1;
+            assert_eq!(check(&p, &c, &claims, &bad), Err(WhirError::ProofOfWork { round: i }), "round {i}");
+        }
+        let mut bad = proof.clone();
+        bad.pow_nonces.pop();
+        assert_eq!(check(&p, &c, &claims, &bad), Err(WhirError::Shape));
+        let mut bad = proof.clone();
+        bad.pow_nonces.push(0);
+        assert_eq!(check(&p, &c, &claims, &bad), Err(WhirError::Shape));
+        // A proof made without grinding is refused by the grinding schedule, and the converse.
+        let plain = params(0);
+        let (c0, claims0, proof0) = instance(&plain, 3);
+        assert_eq!(check(&plain, &c0, &claims0, &proof0), Ok(()));
+        let mut stripped = proof.clone();
+        stripped.pow_nonces.clear();
+        assert_eq!(check(&p, &c, &claims, &stripped), Err(WhirError::Shape));
+        let mut added = proof0.clone();
+        added.pow_nonces = vec![0; plain.schedule.rounds.len()];
+        assert_eq!(check(&plain, &c0, &claims0, &added), Err(WhirError::Shape));
+    }
+
+    #[test]
+    fn nonce_section_decodes_strictly() {
+        let p = params(10);
+        let (_, _, proof) = instance(&p, 4);
+        let bytes = proof.to_bytes();
+        // The section is the last 4 + 8 r bytes.
+        let r = proof.pow_nonces.len();
+        let cut = bytes.len() - (4 + 8 * r);
+        let mut empty_section = bytes[..cut].to_vec();
+        empty_section.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(WhirProof::from_bytes(&empty_section), Err(WhirError::Encoding), "a present section must hold a nonce");
+        assert_eq!(WhirProof::from_bytes(&bytes[..bytes.len() - 1]), Err(WhirError::Encoding));
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert_eq!(WhirProof::from_bytes(&trailing), Err(WhirError::Encoding));
+        let none = WhirProof::from_bytes(&bytes[..cut]).unwrap();
+        assert!(none.pow_nonces.is_empty());
+    }
+
+    #[test]
+    fn descriptor_binds_grinding_and_is_unchanged_without_it() {
+        let plain = params(0);
+        let shipped = WhirParams::new(12, true).unwrap();
+        assert_eq!(params(crate::schedule::DEFAULT_GRIND_BITS).descriptor(), shipped.descriptor());
+        assert!(!plain.descriptor().windows(8).any(|w| w == b"whir/pow"));
+        assert_ne!(params(10).descriptor(), params(11).descriptor());
+        assert_ne!(params(10).descriptor(), plain.descriptor());
+        // Every round's bits are bound, not only round 0's.
+        let mut mixed = params(10);
+        mixed.schedule.rounds[1].grind_bits = 11;
+        assert_ne!(mixed.descriptor(), params(10).descriptor());
+        let mut late = params(0);
+        late.schedule.rounds[1].grind_bits = 10;
+        assert_ne!(late.descriptor(), plain.descriptor());
+    }
+
+    #[test]
+    fn nonce_search_is_the_smallest_passing_nonce_for_any_thread_count() {
+        let p = params(12);
+        let spec = p.schedule.rounds[0];
+        let t = Transcript::new(b"search");
+        let passes = |n: u64| {
+            let mut x = t.clone();
+            check_grinding(&mut x, &spec, Some(n), 0).is_ok()
+        };
+        let smallest = (0..).find(|&n| passes(n)).unwrap();
+        assert_eq!(super::find_grinding_nonce(&t, &spec), Some(smallest));
+        for threads in [1usize, 3, 8] {
+            assert_eq!(
+                t.find_pow_nonce(b"whir/pow", spec.grind_bits as u32, Some(threads)),
+                smallest,
+                "{threads} threads"
+            );
+        }
+        let mut over = spec;
+        over.grind_bits = crate::schedule::MAX_GRIND_BITS + 1;
+        assert_eq!(check_grinding(&mut t.clone(), &over, Some(0), 0), Err(WhirError::Shape));
+    }
+}

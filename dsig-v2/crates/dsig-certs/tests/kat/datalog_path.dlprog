@@ -1,0 +1,6 @@
+dlprog v1
+width 2 vars 3 slots 2 log_rows 3 log_range 4
+rel 1 edge 2
+rel 2 path 2
+rule 1 2 2 v0 v1 1 2 v0 v1
+rule 2 2 2 v0 v2 2 2 v0 v1 1 2 v1 v2

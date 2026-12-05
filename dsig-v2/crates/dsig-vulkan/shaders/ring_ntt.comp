@@ -1,0 +1,128 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Batched Ring71 CRT forward transform (70 coefficients -> 144 CRT evaluation slots),
+// bit-identical to dsig_lattice_pcs::ring71::Ring71Coeff::to_ntt (`crt_forward`):
+//   slots 0..128:  a(w_128^i)     via 128-point radix-2 NTT
+//   slots 128..144: a(G w_16^i)   via fold mod (X^16 - C) + G^j twist + 16-point radix-2 NTT.
+// One 64-thread workgroup per Ring71 element (64 butterflies/stage on the 128-pt NTT).
+// Inputs >= p are counted in err[0] and the lowest offending word index is atomicMin'd into
+// err[1]; the output is then unspecified and the host must reject it.
+// Tables layout (u64): c_pow[16] (c_pow[0..5] = C^0..C^4) | g_pow[16] | omega_stages[7][64].
+
+#include "include/fp61.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Inp { uint64_t inp[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer Outp { uint64_t outp[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Tables { uint64_t tables[]; };
+layout(std430, set = 0, binding = 3) buffer Err { uint err[]; };
+
+layout(push_constant) uniform Push {
+    uint rings;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} pc;
+
+shared uint64_t raw[70];
+shared uint64_t lo[128];
+shared uint64_t hi[16];
+
+uint rev7(uint i) {
+    return bitfieldReverse(i) >> 25;
+}
+
+uint rev4(uint i) {
+    return bitfieldReverse(i) >> 28;
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint ring = gl_WorkGroupID.x;
+    if (ring >= pc.rings) {
+        return;
+    }
+
+    uint base_in = ring * 70u;
+    uint64_t v0 = inp[base_in + t];
+    if (v0 >= FP_P) {
+        atomicAdd(err[0], 1u);
+        atomicMin(err[1], base_in + t);
+        v0 = 0ul;
+    }
+    raw[t] = v0;
+    lo[rev7(t)] = v0;
+
+    uint64_t v1 = 0ul;
+    if (t < 6u) {
+        uint idx = base_in + 64u + t;
+        v1 = inp[idx];
+        if (v1 >= FP_P) {
+            atomicAdd(err[0], 1u);
+            atomicMin(err[1], idx);
+            v1 = 0ul;
+        }
+        raw[64u + t] = v1;
+    }
+    lo[rev7(64u + t)] = v1;
+    barrier();
+
+    // 128-point radix-2 NTT (7 stages, 64 butterflies/stage).
+    [[unroll]] for (uint s = 0u; s < 7u; ++s) {
+        uint half_len = 1u << s;
+        uint len = half_len << 1;
+        uint base = (t / half_len) * len;
+        uint j = t % half_len;
+        uint64_t u = lo[base + j];
+        uint64_t v = fp_mul(lo[base + j + half_len], tables[32u + 64u * s + j]);
+        barrier();
+        lo[base + j] = fp_add(u, v);
+        lo[base + j + half_len] = fp_sub(u, v);
+        barrier();
+    }
+
+    // Coset fold mod (X^16 - C) + G^j twist + 16-point radix-2 NTT.
+    if (t < 16u) {
+        uint64_t acc = raw[t];
+        acc = fp_add(acc, fp_mul(raw[16u + t], tables[1u]));
+        acc = fp_add(acc, fp_mul(raw[32u + t], tables[2u]));
+        acc = fp_add(acc, fp_mul(raw[48u + t], tables[3u]));
+        if (t < 6u) {
+            acc = fp_add(acc, fp_mul(raw[64u + t], tables[4u]));
+        }
+        hi[rev4(t)] = fp_mul(acc, tables[16u + t]);
+    }
+    barrier();
+
+    [[unroll]] for (uint s = 0u; s < 4u; ++s) {
+        uint half_len = 1u << s;
+        uint len = half_len << 1;
+        uint64_t u = 0ul;
+        uint64_t v = 0ul;
+        uint base = 0u;
+        uint j = 0u;
+        if (t < 8u) {
+            base = (t / half_len) * len;
+            j = t % half_len;
+            u = hi[base + j];
+            v = fp_mul(hi[base + j + half_len], tables[32u + 64u * s + j]);
+        }
+        barrier();
+        if (t < 8u) {
+            hi[base + j] = fp_add(u, v);
+            hi[base + j + half_len] = fp_sub(u, v);
+        }
+        barrier();
+    }
+
+    uint base_out = ring * 144u;
+    outp[base_out + t] = lo[t];
+    outp[base_out + 64u + t] = lo[64u + t];
+    if (t < 16u) {
+        outp[base_out + 128u + t] = hi[t];
+    }
+}

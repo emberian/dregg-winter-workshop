@@ -1,0 +1,61 @@
+linear v1
+width 5
+vars 7
+slots 1 4 4
+logs 3 3 3 3
+rule
+pers 5 v0 c1 v2 c0 v1
+cons 1 v0
+cons 4 v4
+cons 2 v2 v6
+prod 1 v1
+prod 3 v4 c0
+prod 2 v2 v4
+rule
+pers 5 v0 c2 v2 c0 v1
+cons 1 v0
+cons 2 v2 v4
+cons 3 v4 v5
+prod 1 v1
+prod 2 v2 v4
+prod 4 v4
+rule
+pers 5 v0 c3 v2 v3 v1
+cons 1 v0
+cons 2 v2 v6
+cons 2 v3 v4
+cons 3 v4 v5
+prod 1 v1
+prod 2 v2 v5
+prod 2 v3 v4
+prod 3 v4 v5
+rule
+pers 5 v0 c4 v2 v3 v1
+cons 1 v0
+cons 2 v2 v4
+cons 2 v3 v5
+cons 3 v4 v6
+prod 1 v1
+prod 2 v2 v4
+prod 2 v3 v5
+prod 3 v4 v5
+rule
+pers 5 v0 c5 c0 c0 v1
+cons 1 v0
+prod 1 v1
+rule
+pers 5 v0 c3 v2 v2 v1
+cons 1 v0
+cons 2 v2 v4
+cons 3 v4 v5
+prod 1 v1
+prod 2 v2 v5
+prod 3 v4 v5
+rule
+pers 5 v0 c4 v2 v2 v1
+cons 1 v0
+cons 2 v2 v4
+cons 3 v4 v6
+prod 1 v1
+prod 2 v2 v4
+prod 3 v4 v4

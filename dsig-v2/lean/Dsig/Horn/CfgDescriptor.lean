@@ -1,0 +1,143 @@
+import Dsig.Horn.Basic
+import Dsig.Horn.Cfg
+
+/-! # Parse certificates through the `datalog` descriptor
+
+`cfgCircuit G logRows logRange` is the `datalog` circuit of `cfgProgram G`, with `vars` and
+`slots` computed the way `Dsig.Emit.Datalog.parseDatalog` computes them (`Dsig.Horn.circuitOf`),
+so the `.dl` text `cfgDlText G` that `dsig-emit datalog` compiles is this circuit (`#guard` below
+checks it for the fixture grammar).
+
+`cfgDescriptor_sound` is the only theorem a parse certificate needs, and it has no circuit
+reasoning of its own: `Dsig.Horn.hornDescriptor_sound` turns a satisfying assignment into a
+derivation, and `cfgProgram_sound` turns the derivation into a parse. The verifier sets the
+public EDB rows to the word's encoding and the goal to `(ntRel G.start, [0, |w|, 0])`; the parse
+tree stays in the committed columns.
+
+Negative results (semantic: each names a weakening of the translation or of the verifier and a word outside
+the language that the weakened version accepts):
+
+* `cfg_forged_tok_fact_parses_nonmember`: if the prover chooses the EDB, a forged `tok` fact parses `b` as `a`.
+* `cfg_letterless_terminal_parses_nonmember`: a translation whose terminal atoms forget the letter parses `b`.
+* `cfg_unchained_positions_parse_aabb`: a translation whose body atoms do not share positions parses `aabb`
+  with `S → a b`. -/
+namespace Dsig.Horn.Cfg
+
+open Dsig.Datalog.Positive Dsig.Emit.Datalog Dsig.Ir Dsig.Piop
+
+set_option autoImplicit false
+
+def cfgCircuit (G : Grammar) (logRows logRange : Nat) : DatalogCircuit :=
+  Dsig.Horn.circuitOf (Dsig.Horn.canonProgram (cfgProgram G)) logRows logRange
+
+/-- **Soundness of a parse certificate.** A satisfying assignment of the `datalog` descriptor of
+`cfgProgram G`, whose public EDB rows encode `word` and whose public goal is the start symbol
+over the whole word, means `word ∈ L(G)`. -/
+theorem cfgDescriptor_sound (G : Grammar) (logRows logRange : Nat)
+    (hwf : (cfgCircuit G logRows logRange).wf = true) (pub w : TableAssignment)
+    (h : Sat (compileDatalogDescriptor (cfgCircuit G logRows logRange)) pub w) (word : List Nat)
+    (hedb : ∀ f ∈ edbFacts (cfgCircuit G logRows logRange) pub, f ∈ wordEdb word)
+    (hgoal : goalFact (cfgCircuit G logRows logRange) pub = goalOf G word) :
+    G.Language word := by
+  have hd := Dsig.Horn.hornDescriptor_sound _ logRows logRange hwf pub w h
+  rw [← cfgCircuit, hgoal] at hd
+  exact cfgProgram_sound G word hedb hd
+
+/-! ## The `.dl` text
+
+Relations are declared `tok/3`, `pos/1`, then one binary relation per nonterminal, so the parser
+numbers them `1`, `2`, `A + 3`. -/
+
+def numNonterminals (G : Grammar) : Nat :=
+  G.prods.foldl (fun m p => max m (p.2.foldl (fun m s => match s with
+    | .n B => max m (B + 1) | .t _ => m) (p.1 + 1))) (G.start + 1)
+
+def cfgNames (G : Grammar) : List (String × Nat) :=
+  [("tok", 3), ("pos", 1)] ++ (List.range (numNonterminals G)).map fun A => (s!"n{A}", 2)
+
+def cfgDlText (G : Grammar) (logRows logRange : Nat) : String :=
+  Dsig.Horn.programDlText (cfgNames G) (cfgProgram G) logRows logRange
+
+/-! ## Fixture: balanced brackets with an empty production
+
+`S → ε | ( S ) S` over the letters `( = 1`, `) = 2`. -/
+
+def bracketGrammar : Grammar :=
+  { start := 0, prods := [(0, []), (0, [.t 1, .n 0, .t 2, .n 0])] }
+
+example : (cfgCircuit bracketGrammar 5 5).wf = true := by decide
+
+#guard ((parseDatalog (cfgDlText bracketGrammar 5 5)).toOption.map (·.circuit)) ==
+  some (cfgCircuit bracketGrammar 5 5)
+
+/-! ## Negative results -/
+
+/-- `S → a` with `a = 1`; the word `[2]` is not in its language. -/
+def oneLetter : Grammar := { start := 0, prods := [(0, [.t 1])] }
+
+theorem oneLetter_rejects_two : ¬ oneLetter.Language [2] := by
+  intro h
+  cases h with
+  | prod hp hs =>
+    simp only [oneLetter, List.mem_singleton, Prod.mk.injEq] at hp
+    obtain ⟨-, rfl⟩ := hp
+    cases hs
+
+/-- If the prover chooses the EDB, the fact `tok(0, 1, 1)` parses the word `[2]`. -/
+theorem cfg_forged_tok_fact_parses_nonmember :
+    Derives (cfgProgram oneLetter) [(tokRel, [0, 1, 1])] (goalOf oneLetter [2]) ∧
+      ¬ ((tokRel, [0, 1, 1]) ∈ wordEdb [2]) ∧ ¬ oneLetter.Language [2] :=
+  ⟨Derives.fire (r := prodRule (0, [.t 1])) (fun v => if v = 0 then 0 else 1)
+      List.mem_cons_self (fun a ha => by
+        simp only [prodRule, bodyAtoms, symAtom, List.mem_singleton] at ha
+        subst ha; exact Derives.edb List.mem_cons_self),
+    by decide, oneLetter_rejects_two⟩
+
+/-- A terminal atom that forgets its letter. -/
+def symAtomAnyLetter (m : Nat) : Sym → Atom
+  | .t _ => ⟨tokRel, [.var m, .var 1000, .var (m + 1)]⟩
+  | .n B => ⟨ntRel B, [.var m, .var (m + 1)]⟩
+
+def anyLetterProgram (G : Grammar) : Program :=
+  ⟨3, G.prods.map fun p => ⟨⟨ntRel p.1, [.var 0, .var p.2.length]⟩,
+    p.2.zipIdx.map fun (X, m) => symAtomAnyLetter m X⟩⟩
+
+/-- Forgetting the letter parses `[2]` with `S → 1` from the honest EDB. -/
+theorem cfg_letterless_terminal_parses_nonmember :
+    Derives (anyLetterProgram oneLetter) (wordEdb [2]) (goalOf oneLetter [2]) ∧
+      ¬ Derives (cfgProgram oneLetter) (wordEdb [2]) (goalOf oneLetter [2]) :=
+  ⟨Derives.fire (r := ⟨⟨ntRel 0, [.var 0, .var 1]⟩, [symAtomAnyLetter 0 (.t 1)]⟩)
+      (fun v => if v = 0 then 0 else if v = 1 then 1 else 2) List.mem_cons_self (fun a ha => by
+        simp only [List.mem_singleton] at ha
+        subst ha; exact Derives.edb (by decide)),
+    fun h => oneLetter_rejects_two (cfgProgram_sound _ _ (fun _ hf => hf) h)⟩
+
+/-- `S → a b` with `a = 1`, `b = 2`. -/
+def ab : Grammar := { start := 0, prods := [(0, [.t 1, .t 2])] }
+
+theorem ab_rejects_aabb : ¬ ab.Language [1, 1, 2, 2] := by
+  intro h
+  cases h with
+  | prod hp hs =>
+    simp only [ab, List.mem_singleton, Prod.mk.injEq] at hp
+    obtain ⟨-, rfl⟩ := hp
+    cases hs with
+    | t hs => cases hs
+
+/-- Body atoms with their own positions: `S(v0, v3) :- tok(v0, a, v1), tok(v2, b, v3)`. -/
+def unchainedAb : Program :=
+  ⟨3, [⟨⟨ntRel 0, [.var 0, .var 3]⟩,
+    [⟨tokRel, [.var 0, .const 1, .var 1]⟩, ⟨tokRel, [.var 2, .const 2, .var 3]⟩]⟩]⟩
+
+/-- Unchained positions parse `aabb` with `S → a b` from the honest EDB. -/
+theorem cfg_unchained_positions_parse_aabb :
+    Derives unchainedAb (wordEdb [1, 1, 2, 2]) (goalOf ab [1, 1, 2, 2]) ∧
+      ¬ Derives (cfgProgram ab) (wordEdb [1, 1, 2, 2]) (goalOf ab [1, 1, 2, 2]) :=
+  ⟨Derives.fire (r := unchainedAb.rules[0]) (fun v => [0, 1, 3, 4].getD v 0) List.mem_cons_self
+      (fun a ha => by
+        simp only [unchainedAb, List.getElem_cons_zero, List.mem_cons, List.not_mem_nil,
+          or_false] at ha
+        rcases ha with rfl | rfl <;> exact Derives.edb (by decide)),
+    fun h => ab_rejects_aabb (cfgProgram_sound _ _ (fun _ hf => hf) h)⟩
+
+end Dsig.Horn.Cfg

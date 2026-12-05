@@ -1,0 +1,4 @@
+ctl-nu v1
+log_rows 6
+log_range 6
+formula (and (ag (or (p 0) (p 1))) (and (eg (p 0)) (ax tt)))

@@ -1,0 +1,22 @@
+policy v1
+# an agent may call a tool on a resource if it holds the tool directly or through a team,
+# unless the resource is sensitive and the call is not approved, or the agent is quarantined
+domain 4
+name assistant 1
+name auditor 2
+name read_file 1
+name send_email 2
+name payroll 3
+name ops 1
+request call(agent, tool, resource)
+input grant(agent, tool)
+input member(agent, team)
+input team_grant(team, tool)
+input sensitive(resource)
+input approved(agent, resource)
+input quarantined(agent)
+derive can(a, t) if grant(a, t)
+derive can(a, t) if member(a, g), team_grant(g, t)
+allow if can(agent, tool)
+deny if sensitive(resource), !approved(agent, resource)
+deny if quarantined(agent)

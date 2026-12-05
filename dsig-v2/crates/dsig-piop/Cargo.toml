@@ -1,0 +1,14 @@
+[package]
+name = "dsig-piop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+dsig-field = { path = "../dsig-field" }
+dsig-lattice-pcs = { path = "../dsig-lattice-pcs" }
+dsig-whir = { path = "../dsig-whir" }
+
+[lints]
+workspace = true

@@ -1,0 +1,49 @@
+.decl lab(a0: number, a1: number)
+.decl nlab(a0: number, a1: number)
+.decl edge(a0: number, a1: number, a2: number, a3: number)
+.decl deg(a0: number, a1: number)
+.decl s0(a0: number)
+.decl c0(a0: number, a1: number)
+.decl s1(a0: number)
+.decl c1(a0: number, a1: number)
+.decl s2(a0: number)
+.decl c2(a0: number, a1: number)
+.decl s3(a0: number)
+.decl c3(a0: number, a1: number)
+.decl s4(a0: number)
+.decl c4(a0: number, a1: number)
+.decl s5(a0: number)
+.decl c5(a0: number, a1: number)
+.decl s6(a0: number)
+.decl c6(a0: number, a1: number)
+.decl s7(a0: number)
+.decl c7(a0: number, a1: number)
+.decl s8(a0: number)
+.decl c8(a0: number, a1: number)
+.decl s9(a0: number)
+.decl c9(a0: number, a1: number)
+.decl s10(a0: number)
+.decl c10(a0: number, a1: number)
+.decl s11(a0: number)
+.decl c11(a0: number, a1: number)
+.decl s12(a0: number)
+.decl c12(a0: number, a1: number)
+.circuit log_rows 6 log_range 6
+s0(v0) :- lab(v0, 0).
+s1(v0) :- lab(v0, 1).
+s2(v0) :- s1(v0).
+s2(v0) :- s0(v0), edge(v0, v1, v2, v3), s2(v3).
+s3(v0) :- nlab(v0, 1).
+s4(v0) :- c4(v0, 0).
+c4(v0, v1) :- deg(v0, v1).
+c4(v0, v1) :- edge(v0, v1, v2, v3), s3(v3), c4(v0, v2).
+s5(v0) :- deg(v0, v1).
+s6(v0) :- edge(v0, v1, v2, v3), s5(v3).
+s7(v0) :- s4(v0), s6(v0).
+s8(v0) :- s2(v0), s7(v0).
+s11(v0) :- s1(v0).
+s11(v0) :- s0(v0), edge(v0, 0, v1, v2), c11(v0, 0).
+c11(v0, v1) :- deg(v0, v1).
+c11(v0, v1) :- edge(v0, v1, v2, v3), s11(v3), c11(v0, v2).
+s12(v0) :- s8(v0).
+s12(v0) :- s11(v0).

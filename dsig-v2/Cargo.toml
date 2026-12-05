@@ -1,0 +1,47 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/dsig-field",
+    "crates/dsig-binfield",
+    "crates/dsig-piop",
+    "crates/dsig-keccak-gkr",
+    "crates/dsig-whir",
+    "crates/dsig-agg",
+    "crates/dsig-dark-coord",
+    "crates/dsig-hypergraph",
+    "crates/dsig-lattice-pcs",
+    "crates/dsig-ring-switch",
+    "crates/dsig-vulkan",
+    "crates/dsig-zkstripe",
+    "crates/dsig-certs",
+    "crates/dsig-realcrypto",
+    "crates/dsig-satkat",
+    "crates/dsig-twist",
+    "crates/dsig-spine",
+    "crates/dsig-compress",
+    "crates/dsig-catena",
+    "crates/dsig-circle-p256",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[profile.dev]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+codegen-units = 4
+lto = "thin"
+debug = false
+
+[workspace.lints.rust]
+unknown_lints = "allow"
+
+[workspace.lints.clippy]
+chunks_exact_to_as_chunks = "allow"
+needless_range_loop = "allow"
+too_many_arguments = "allow"

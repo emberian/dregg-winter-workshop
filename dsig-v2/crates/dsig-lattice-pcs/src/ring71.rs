@@ -1,0 +1,1487 @@
+//! `R = Z_{p61}[X] / Phi_71(X)`, `Phi_71 = 1 + X + ... + X^70`: a cyclotomic ring of degree 70
+//! that is a field modulo `p61`.
+//!
+//! `p61` has multiplicative order 70 modulo 71, so `Phi_71` is irreducible over `F_{p61}` and
+//! `R_q = F_{p61^70}`. Every nonzero element is invertible, so a polynomial identity of degree `d`
+//! over `R_q` checked at one challenge drawn from a set `C` of distinct elements errs with
+//! probability at most `d / |C|`, with no assumption on how the challenge distributes over NTT
+//! slots (there is one slot). This is the ring proposed in `notes/compress.md`; the shipped ring
+//! is [`crate::ring64`] (`X^64 + 1`, 64 linear slots).
+//!
+//! **Representation.** [`Ring71Coeff`] is the power basis `c_0 + c_1 X + ... + c_69 X^69`.
+//! Products are computed modulo `X^71 - 1` (a cyclic convolution) and then reduced by
+//! `X^70 = -(1 + X + ... + X^69)`: `c_i = h_i - h_70`. In this basis
+//! `||a b||_inf <= 2 ||a||_1 ||b||_inf` (expansion factor 2).
+//!
+//! **Arithmetic.** A sum of products of reduced elements has degree at most 138. It is exact on
+//! any evaluation domain whose vanishing polynomial has degree at least 139; `p61 - 1 = 2^54 127`,
+//! so the smallest two-adic one is the 144-slot CRT domain of `(X^128 - 1)(X^16 - C)`
+//! ([`CRT71_LEN`], [`crt_forward`], [`crt_reduce`]). [`Ring71Ntt`] is the evaluation of a reduced
+//! element there; [`Ring71Acc`] is the evaluation of a sum of products, reduced once by
+//! [`Ring71Acc::reduce`]. Matrix-vector products therefore cost 144 pointwise multiply-accumulates
+//! per entry and one reduction per output. That the circuit is the product of the field for all
+//! inputs is `Dsig.Crypto.Ring71Crt.crt71_mul`, checked by the kernel on the data of
+//! `lean/Dsig/Crypto/Ring71CrtData.lean`, which `tests::crt_certificate_is_the_lean_data` pins
+//! to these two maps.
+//!
+//! Zero-allocator throughout: every table is a compile-time constant and every buffer a fixed
+//! array; only [`Ring71Coeff::inverse`] (extended Euclid) and [`decompose_balanced71`] need `alloc`.
+
+#[cfg(feature = "alloc")]
+use alloc::vec;
+#[cfg(feature = "alloc")]
+use alloc::vec::Vec;
+
+use dsig_field::fp::{Fp, P};
+use dsig_field::transcript::Transcript;
+
+/// Degree of `Phi_71`: coefficients per ring element.
+pub const DEG71: usize = 70;
+/// `71`: the cyclotomic index.
+pub const IDX71: usize = 71;
+/// Slots of the evaluation domain: [`CRT71_LEN`].
+pub const NTT71_LEN: usize = CRT71_LEN;
+/// Bitpacked wire width: `70 * 61 = 4270` bits, 534 bytes (the two top bits are zero).
+pub const RING71_WIRE_BYTES: usize = 534;
+/// `(p61 - 1) / 2`.
+const HALF_P: u64 = (P - 1) / 2;
+
+/// Centered representative in `(-p61/2, p61/2]`.
+#[inline(always)]
+pub const fn centered_fp(x: Fp) -> i64 {
+    let v = x.value();
+    if v <= HALF_P { v as i64 } else { -((P - v) as i64) }
+}
+
+/// Residue of any `i64`.
+#[inline(always)]
+pub const fn fp_from_signed(x: i64) -> Fp {
+    let m = Fp::new(x.unsigned_abs());
+    if x >= 0 { m } else { Fp::ZERO.sub_c(m) }
+}
+
+/// Residue of `x` with `|x| < p61`: no modular reduction needed.
+#[inline(always)]
+pub fn fp_from_small(x: i64) -> Fp {
+    let m = x.unsigned_abs();
+    debug_assert!(m < P);
+    Fp::from_canonical(if x >= 0 { m } else { P - m }).expect("|x| < p")
+}
+
+/// One balanced base-`2^bits` digit: `(d, (cur - d) >> bits)` with `d in (-2^(bits-1), 2^(bits-1)]`.
+#[inline(always)]
+pub const fn digit_pow2(cur: i64, bits: u32) -> (i64, i64) {
+    let base = 1i64 << bits;
+    let mut rem = cur & (base - 1);
+    if rem > (base >> 1) {
+        rem -= base;
+    }
+    (rem, (cur - rem) >> bits)
+}
+
+/// Fewest balanced base-`2^bits` digits covering every centered `Fp61` residue in `[-(p-1)/2, (p-1)/2]`,
+/// together with the exact worst-case squared sum of a single coefficient's digits.
+pub const fn exact_decomp_params(bits: u32) -> (usize, u128) {
+    let half_p = HALF_P as u128;
+    let base = 1u128 << bits;
+    let digit_max = (base >> 1) - 1;
+    let mut d = 1usize;
+    loop {
+        let pow = 1u128 << (bits as usize * d);
+        let cov = digit_max * (pow - 1) / (base - 1);
+        if cov >= half_p {
+            break;
+        }
+        d += 1;
+    }
+    let half = 1u128 << (bits - 1);
+    let low_sq = (d as u128 - 1) * half * half;
+    let shift = 1u128 << (bits as usize * (d - 1));
+    let rem_max = half_p.div_ceil(shift);
+    let top = if rem_max < half { rem_max } else { half };
+    (d, low_sq + top * top)
+}
+
+/// Decompose a `Ring71Coeff` into `out.len()` balanced base-`2^bits` digits.
+pub fn decompose_balanced71_into(elem: &Ring71Coeff, bits: u32, out: &mut [Ring71Coeff]) {
+    let limbs = out.len();
+    for slot in out.iter_mut() {
+        *slot = Ring71Coeff::ZERO;
+    }
+    for (k, &v) in elem.0.iter().enumerate() {
+        let mut cur = centered_fp(v);
+        for d in out.iter_mut() {
+            let (dig, next) = digit_pow2(cur, bits);
+            d.0[k] = fp_from_small(dig);
+            cur = next;
+        }
+        debug_assert_eq!(cur, 0, "coefficient exceeds {limbs} digits of base 2^{bits}");
+    }
+}
+
+/// Decompose a `Ring71Coeff` into `limbs` balanced base-`2^bits` digits.
+#[cfg(feature = "alloc")]
+pub fn decompose_balanced71(elem: &Ring71Coeff, bits: u32, limbs: usize) -> Vec<Ring71Coeff> {
+    let mut out = vec![Ring71Coeff::ZERO; limbs];
+    decompose_balanced71_into(elem, bits, &mut out);
+    out
+}
+
+/// Power-basis element of `Z_{p61}[X] / Phi_71(X)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ring71Coeff(pub [Fp; DEG71]);
+
+/// Evaluation of a reduced element (degree at most 69) on the CRT domain ([`crt_forward`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ring71Ntt(pub [Fp; NTT71_LEN]);
+
+/// Evaluation of a sum of products of reduced elements (degree at most 138), not yet reduced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ring71Acc(pub [Fp; NTT71_LEN]);
+
+const TWO_P: u64 = P << 1;
+
+#[inline(always)]
+const fn shoup_precomp(w: u64) -> u64 {
+    (((w as u128) << 64) / (P as u128)) as u64
+}
+
+/// Lazy Shoup product `x * w mod P` in `[0, 2 * P)` for any `x < 4 * P < 2^63` and `w < P`.
+#[inline(always)]
+const fn shoup_mul_lazy(x: u64, w: u64, w_shoup: u64) -> u64 {
+    let q = ((x as u128 * w_shoup as u128) >> 64) as u64;
+    x.wrapping_mul(w).wrapping_sub(q.wrapping_mul(P))
+}
+
+/// Canonical Shoup product `x * w mod P` in `[0, P)` for any `x < 4 * P < 2^63` and `w < P`.
+#[inline(always)]
+const fn shoup_mul_exact(x: u64, w: u64, w_shoup: u64) -> u64 {
+    let r = shoup_mul_lazy(x, w, w_shoup);
+    if r >= P { r - P } else { r }
+}
+
+struct Tables {
+    /// Twiddles of stage `s` (butterfly span `2^(s+1)`): `w_{2^(s+1)}^j`, `j < 2^s`.
+    stages: [[u64; 64]; 7],
+    stages_shoup: [[u64; 64]; 7],
+    /// The same for the inverse transform.
+    inv_stages: [[u64; 64]; 7],
+    inv_stages_shoup: [[u64; 64]; 7],
+    bitrev128: [u8; CRT71_LO],
+    bitrev16: [u8; CRT71_HI],
+}
+
+/// Stage twiddles and their Shoup precomputations, forward (`inverse = false`) or inverse.
+const fn make_stages(inverse: bool) -> ([[u64; 64]; 7], [[u64; 64]; 7]) {
+    let mut out = [[1u64; 64]; 7];
+    let mut shoup = [[shoup_precomp(1); 64]; 7];
+    let mut s = 0;
+    while s < 7 {
+        let w = Fp::two_adic_generator(s + 1);
+        let w = if inverse { w.inverse() } else { w };
+        let mut cur = Fp::ONE;
+        let mut j = 0;
+        while j < (1usize << s) {
+            let v = cur.value();
+            out[s][j] = v;
+            shoup[s][j] = shoup_precomp(v);
+            cur = cur.mul_c(w);
+            j += 1;
+        }
+        s += 1;
+    }
+    (out, shoup)
+}
+
+const STAGES: ([[u64; 64]; 7], [[u64; 64]; 7]) = make_stages(false);
+const INV_STAGES: ([[u64; 64]; 7], [[u64; 64]; 7]) = make_stages(true);
+
+const BITREV128: [u8; CRT71_LO] = {
+    let mut t = [0u8; CRT71_LO];
+    let mut i = 0;
+    while i < CRT71_LO {
+        t[i] = (i.reverse_bits() >> (usize::BITS - 7)) as u8;
+        i += 1;
+    }
+    t
+};
+
+const BITREV16: [u8; CRT71_HI] = {
+    let mut t = [0u8; CRT71_HI];
+    let mut i = 0;
+    while i < CRT71_HI {
+        t[i] = (i.reverse_bits() >> (usize::BITS - 4)) as u8;
+        i += 1;
+    }
+    t
+};
+
+/// The NTT tables, computed at compile time.
+const TABLES: Tables = Tables {
+    stages: STAGES.0,
+    stages_shoup: STAGES.1,
+    inv_stages: INV_STAGES.0,
+    inv_stages_shoup: INV_STAGES.1,
+    bitrev128: BITREV128,
+    bitrev16: BITREV16,
+};
+
+impl Ring71Coeff {
+    pub const ZERO: Self = Self([Fp::ZERO; DEG71]);
+
+    pub fn one() -> Self {
+        let mut c = [Fp::ZERO; DEG71];
+        c[0] = Fp::ONE;
+        Self(c)
+    }
+
+    pub fn from_signed(coeffs: &[i64; DEG71]) -> Self {
+        Self(coeffs.map(fp_from_signed))
+    }
+
+    /// Coefficients lifted to `(-p/2, p/2]`.
+    pub fn centered(&self) -> [i64; DEG71] {
+        self.0.map(centered_fp)
+    }
+
+    pub fn norm_inf(&self) -> u64 {
+        self.0.iter().map(|&c| centered_fp(c).unsigned_abs()).max().unwrap_or(0)
+    }
+
+    pub fn norm_l1(&self) -> u128 {
+        self.0.iter().map(|&c| centered_fp(c).unsigned_abs() as u128).sum()
+    }
+
+    pub fn add(&self, rhs: &Self) -> Self {
+        Self(core::array::from_fn(|i| self.0[i] + rhs.0[i]))
+    }
+
+    pub fn sub(&self, rhs: &Self) -> Self {
+        Self(core::array::from_fn(|i| self.0[i] - rhs.0[i]))
+    }
+
+    pub fn to_ntt(&self) -> Ring71Ntt {
+        Ring71Ntt(crt_forward(&self.0))
+    }
+
+    /// The product, by schoolbook convolution modulo `X^71 - 1` and reduction by `Phi_71`.
+    /// Reference for the evaluation path.
+    pub fn mul_schoolbook(&self, rhs: &Self) -> Self {
+        let mut h = [Fp::ZERO; IDX71];
+        for i in 0..DEG71 {
+            for j in 0..DEG71 {
+                h[(i + j) % IDX71] += self.0[i] * rhs.0[j];
+            }
+        }
+        reduce_cyclic(&h)
+    }
+
+    pub fn mul(&self, rhs: &Self) -> Self {
+        self.to_ntt().mul(&rhs.to_ntt()).reduce()
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.0.iter().all(|&c| c == Fp::ZERO)
+    }
+
+    /// The inverse in the field `F_{p61}[X] / Phi_71`, by the extended Euclidean algorithm over
+    /// `F_{p61}[X]`; `None` for zero.
+    #[cfg(feature = "alloc")]
+    pub fn inverse(&self) -> Option<Self> {
+        if self.is_zero() {
+            return None;
+        }
+        // Invariant: s_i * a = r_i (mod Phi_71). Start from (r0, s0) = (Phi_71, 0), (r1, s1) = (a, 1).
+        let mut r0: Vec<Fp> = vec![Fp::ONE; IDX71];
+        let mut r1: Vec<Fp> = trim(self.0.to_vec());
+        let mut s0: Vec<Fp> = Vec::new();
+        let mut s1: Vec<Fp> = vec![Fp::ONE];
+        while !r1.is_empty() {
+            let (q, r) = poly_divmod(&r0, &r1);
+            let s2 = poly_sub(&s0, &poly_mul(&q, &s1));
+            r0 = core::mem::replace(&mut r1, r);
+            s0 = core::mem::replace(&mut s1, s2);
+        }
+        // `r0` is a nonzero constant because `Phi_71` is irreducible and `a != 0`.
+        if r0.len() != 1 {
+            return None;
+        }
+        let c = r0[0].inverse();
+        let mut h = [Fp::ZERO; IDX71];
+        // Reduce `s0 * c` modulo `X^71 - 1`, then by `Phi_71`.
+        for (i, &v) in s0.iter().enumerate() {
+            h[i % IDX71] += v * c;
+        }
+        Some(reduce_cyclic(&h))
+    }
+
+    /// 61-bit little-endian packing of the 70 coefficients.
+    pub fn to_wire_bytes(&self) -> [u8; RING71_WIRE_BYTES] {
+        let mut out = [0u8; RING71_WIRE_BYTES];
+        let mut acc = 0u128;
+        let mut bits = 0u32;
+        let mut pos = 0usize;
+        for c in &self.0 {
+            acc |= (c.value() as u128) << bits;
+            bits += 61;
+            while bits >= 64 {
+                out[pos..pos + 8].copy_from_slice(&(acc as u64).to_le_bytes());
+                pos += 8;
+                acc >>= 64;
+                bits -= 64;
+            }
+        }
+        while bits > 0 {
+            out[pos] = acc as u8;
+            pos += 1;
+            acc >>= 8;
+            bits = bits.saturating_sub(8);
+        }
+        debug_assert_eq!(pos, RING71_WIRE_BYTES);
+        out
+    }
+
+    /// Inverse of [`Self::to_wire_bytes`]; `None` for a coefficient `>= p` or a nonzero pad bit.
+    pub fn from_wire_bytes(bytes: &[u8; RING71_WIRE_BYTES]) -> Option<Self> {
+        if bytes[RING71_WIRE_BYTES - 1] >> 6 != 0 {
+            return None;
+        }
+        const MASK61: u128 = (1u128 << 61) - 1;
+        let mut out = [Fp::ZERO; DEG71];
+        let mut acc = 0u128;
+        let mut bits = 0u32;
+        let mut pos = 0usize;
+        for slot in &mut out {
+            while bits < 61 {
+                if pos + 8 <= RING71_WIRE_BYTES && bits <= 64 {
+                    let w = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
+                    acc |= (w as u128) << bits;
+                    pos += 8;
+                    bits += 64;
+                } else {
+                    acc |= (bytes[pos] as u128) << bits;
+                    pos += 1;
+                    bits += 8;
+                }
+            }
+            let v = (acc & MASK61) as u64;
+            *slot = Fp::from_canonical(v)?;
+            acc >>= 61;
+            bits -= 61;
+        }
+        if acc != 0 {
+            return None;
+        }
+        Some(Self(out))
+    }
+
+    /// `Tr_{R / F_p}(self) = 71 c_0 - sum_{k=0..69} c_k`.
+    #[inline]
+    pub fn trace(&self) -> Fp {
+        let mut sum = 0u128;
+        for &c in &self.0 {
+            sum += c.value() as u128;
+        }
+        self.0[0] * Fp::new(71) - Fp::from_u128(sum)
+    }
+
+    /// The unique element `c` such that `Tr(c * s) = sum_{i < 70} w[i] * s[i]` for every `s`.
+    pub fn coeff_dual(w: &[Fp; DEG71]) -> Self {
+        let (inv, inv_sh) = inv71_shoup();
+        let mut lift = [Fp::ZERO; IDX71];
+        let mut total = 0u128;
+        for (i, &wi) in w.iter().enumerate() {
+            lift[(IDX71 - i) % IDX71] += wi;
+            total += wi.value() as u128;
+        }
+        lift[1] -= Fp::from_u128(total);
+        let top = lift[DEG71].value();
+        Self(core::array::from_fn(|k| {
+            let d = lift[k].value() + P - top; // in [1, 2P) < 4P
+            Fp::from_canonical(shoup_mul_exact(d, inv, inv_sh)).unwrap()
+        }))
+    }
+
+    /// [`Self::coeff_dual`] specialized to 64 nonzero weights (`w[64..70] == 0`).
+    pub fn coeff_dual_64(w: &[Fp; 64]) -> Self {
+        let (inv, inv_sh) = inv71_shoup();
+        let mut lift = [Fp::ZERO; IDX71];
+        let mut total = 0u128;
+        for (i, &wi) in w.iter().enumerate() {
+            lift[(IDX71 - i) % IDX71] += wi;
+            total += wi.value() as u128;
+        }
+        lift[1] -= Fp::from_u128(total);
+        let top = lift[DEG71].value();
+        Self(core::array::from_fn(|k| {
+            let d = lift[k].value() + P - top;
+            Fp::from_canonical(shoup_mul_exact(d, inv, inv_sh)).unwrap()
+        }))
+    }
+}
+
+/// `(71^-1 mod p61, shoup_precomp(71^-1))`, computed at compile time.
+const INV71_SHOUP: (u64, u64) = {
+    let v = Fp::new(71).inverse().value();
+    (v, shoup_precomp(v))
+};
+
+#[inline(always)]
+fn inv71_shoup() -> (u64, u64) {
+    INV71_SHOUP
+}
+
+/// Slots of the CRT evaluation domain on the subgroup of order 128.
+pub const CRT71_LO: usize = 128;
+/// Slots on the coset `G <w_16>`, `G = w_2048`.
+pub const CRT71_HI: usize = 16;
+/// `128 + 16 = 144` slots: the modulus `M = (X^128 - 1)(X^16 - C)`, `C = G^16 = w_128`, has
+/// degree 144, above the degree 138 of any sum of products of reduced elements. The two factors
+/// are coprime because a common root `r` would give `C^8 = r^128 = 1`, and `C^8 = w_16 != 1`.
+/// The bilinear complexity of multiplication in `F_{p^70}` is `2 * 70 - 1 = 139`, so no
+/// evaluation-based product of reduced elements has fewer than 139 slots; a single power-of-two
+/// NTT would need 256.
+pub const CRT71_LEN: usize = CRT71_LO + CRT71_HI;
+
+struct CrtTables {
+    /// `G^j`, `j < 16`.
+    g_pow: [u64; CRT71_HI],
+    g_pow_shoup: [u64; CRT71_HI],
+    /// `G^-j / (16 (C^8 - 1))`, `j < 16`: the coset interpolation and the CRT factor in one.
+    g_inv_pow: [u64; CRT71_HI],
+    g_inv_pow_shoup: [u64; CRT71_HI],
+    /// `C^k`, `k < 8`.
+    c_pow: [Fp; 8],
+    /// `1 / 128`.
+    inv_lo: u64,
+    inv_lo_shoup: u64,
+    /// `1 / (C^8 - 1)`.
+    inv_c8m1: u64,
+    inv_c8m1_shoup: u64,
+}
+
+/// The CRT tables, computed at compile time.
+const CRT_TABLES: CrtTables = {
+    let g = Fp::two_adic_generator(11);
+    let c = g.pow(CRT71_HI as u64);
+    let c8m1 = c.pow(8).sub_c(Fp::ONE);
+    assert!(c8m1.value() != 0, "X^128 - 1 and X^16 - C must be coprime");
+    let inv_c8m1 = c8m1.inverse();
+    let ginv = g.inverse();
+    let inv_hi = Fp::new(CRT71_HI as u64).inverse();
+    let mut g_pow = [0u64; CRT71_HI];
+    let mut g_pow_shoup = [0u64; CRT71_HI];
+    let mut g_inv_pow = [0u64; CRT71_HI];
+    let mut g_inv_pow_shoup = [0u64; CRT71_HI];
+    let mut j = 0;
+    while j < CRT71_HI {
+        let gp = g.pow(j as u64).value();
+        g_pow[j] = gp;
+        g_pow_shoup[j] = shoup_precomp(gp);
+        let gip = ginv.pow(j as u64).mul_c(inv_hi).mul_c(inv_c8m1).value();
+        g_inv_pow[j] = gip;
+        g_inv_pow_shoup[j] = shoup_precomp(gip);
+        j += 1;
+    }
+    let mut c_pow = [Fp::ONE; 8];
+    let mut k = 1;
+    while k < 8 {
+        c_pow[k] = c_pow[k - 1].mul_c(c);
+        k += 1;
+    }
+    let inv_lo = Fp::new(CRT71_LO as u64).inverse().value();
+    let inv_c8m1_v = inv_c8m1.value();
+    CrtTables {
+        g_pow,
+        g_pow_shoup,
+        g_inv_pow,
+        g_inv_pow_shoup,
+        c_pow,
+        inv_lo,
+        inv_lo_shoup: shoup_precomp(inv_lo),
+        inv_c8m1: inv_c8m1_v,
+        inv_c8m1_shoup: shoup_precomp(inv_c8m1_v),
+    }
+};
+
+/// Harvey lazy radix-2 NTT on `128` pre-bit-reversed elements in `[0, P)`.
+/// Leaves every output in `[0, 4 * P) < 2^63` (exact modulo `P`).
+#[inline(always)]
+fn ntt_128_lazy(a: &mut [u64; CRT71_LO], stages: &[[u64; 64]; 7], stages_shoup: &[[u64; 64]; 7]) {
+    // Stage 0 (half = 1, twiddle = 1): inputs in [0, P), outputs in [0, 3P) < 4P.
+    for base in (0..CRT71_LO).step_by(2) {
+        let u = a[base];
+        let v = a[base + 1];
+        a[base] = u + v;
+        a[base + 1] = u + TWO_P - v;
+    }
+    // Stages 1..7: Harvey lazy butterflies maintaining [0, 4P) invariant.
+    for s in 1..7 {
+        let half = 1usize << s;
+        let step = half << 1;
+        let tw = &stages[s];
+        let tw_sh = &stages_shoup[s];
+        for base in (0..CRT71_LO).step_by(step) {
+            let mut u0 = a[base];
+            let mut v0 = a[base + half];
+            if u0 >= TWO_P {
+                u0 -= TWO_P;
+            }
+            if v0 >= TWO_P {
+                v0 -= TWO_P;
+            }
+            a[base] = u0 + v0;
+            a[base + half] = u0 + TWO_P - v0;
+            for j in 1..half {
+                let mut u = a[base + j];
+                if u >= TWO_P {
+                    u -= TWO_P;
+                }
+                let v = shoup_mul_lazy(a[base + j + half], tw[j], tw_sh[j]);
+                a[base + j] = u + v;
+                a[base + j + half] = u + TWO_P - v;
+            }
+        }
+    }
+}
+
+/// Harvey lazy radix-2 NTT on `16` pre-bit-reversed elements in `[0, P)`.
+/// Leaves every output in `[0, 4 * P) < 2^63` (exact modulo `P`).
+#[inline(always)]
+fn ntt_16_lazy(a: &mut [u64; CRT71_HI], stages: &[[u64; 64]; 7], stages_shoup: &[[u64; 64]; 7]) {
+    for base in (0..CRT71_HI).step_by(2) {
+        let u = a[base];
+        let v = a[base + 1];
+        a[base] = u + v;
+        a[base + 1] = u + TWO_P - v;
+    }
+    for s in 1..4 {
+        let half = 1usize << s;
+        let step = half << 1;
+        let tw = &stages[s];
+        let tw_sh = &stages_shoup[s];
+        for base in (0..CRT71_HI).step_by(step) {
+            let mut u0 = a[base];
+            let mut v0 = a[base + half];
+            if u0 >= TWO_P {
+                u0 -= TWO_P;
+            }
+            if v0 >= TWO_P {
+                v0 -= TWO_P;
+            }
+            a[base] = u0 + v0;
+            a[base + half] = u0 + TWO_P - v0;
+            for j in 1..half {
+                let mut u = a[base + j];
+                if u >= TWO_P {
+                    u -= TWO_P;
+                }
+                let v = shoup_mul_lazy(a[base + j + half], tw[j], tw_sh[j]);
+                a[base + j] = u + v;
+                a[base + j + half] = u + TWO_P - v;
+            }
+        }
+    }
+}
+
+#[inline(always)]
+const fn canon_4p(mut x: u64) -> Fp {
+    if x >= TWO_P {
+        x -= TWO_P;
+    }
+    if x >= P {
+        x -= P;
+    }
+    match Fp::from_canonical(x) {
+        Some(v) => v,
+        None => unreachable!(),
+    }
+}
+
+/// The evaluation of a reduced element on the CRT domain: slots `0..128` are `a(w_128^i)`,
+/// slots `128..144` are `a(G w_16^i)`.
+pub fn crt_forward(a: &[Fp; DEG71]) -> [Fp; CRT71_LEN] {
+    let t = &TABLES;
+    let ct = &CRT_TABLES;
+    // Place only the 70 nonzero coefficients directly into bit-reversed positions (zero swaps).
+    let mut lo = [0u64; CRT71_LO];
+    for i in 0..DEG71 {
+        lo[t.bitrev128[i] as usize] = a[i].value();
+    }
+    ntt_128_lazy(&mut lo, &t.stages, &t.stages_shoup);
+
+    let mut hi = [0u64; CRT71_HI];
+    // `a(G Y)` modulo `Y^16 - 1`: coefficient `16k + j` contributes `C^k G^j a_{16k+j}` to `Y^j`.
+    let (c1, c2, c3, c4) = (
+        ct.c_pow[1].value() as u128,
+        ct.c_pow[2].value() as u128,
+        ct.c_pow[3].value() as u128,
+        ct.c_pow[4].value() as u128,
+    );
+    for j in 0..6 {
+        let acc = a[j].value() as u128
+            + a[16 + j].value() as u128 * c1
+            + a[32 + j].value() as u128 * c2
+            + a[48 + j].value() as u128 * c3
+            + a[64 + j].value() as u128 * c4;
+        hi[t.bitrev16[j] as usize] =
+            shoup_mul_exact(Fp::from_u128(acc).value(), ct.g_pow[j], ct.g_pow_shoup[j]);
+    }
+    for j in 6..CRT71_HI {
+        let acc = a[j].value() as u128
+            + a[16 + j].value() as u128 * c1
+            + a[32 + j].value() as u128 * c2
+            + a[48 + j].value() as u128 * c3;
+        hi[t.bitrev16[j] as usize] =
+            shoup_mul_exact(Fp::from_u128(acc).value(), ct.g_pow[j], ct.g_pow_shoup[j]);
+    }
+    ntt_16_lazy(&mut hi, &t.stages, &t.stages_shoup);
+
+    let mut out = [Fp::ZERO; CRT71_LEN];
+    for i in 0..CRT71_LO {
+        out[i] = canon_4p(lo[i]);
+    }
+    for i in 0..CRT71_HI {
+        out[CRT71_LO + i] = canon_4p(hi[i]);
+    }
+    out
+}
+
+/// The unique polynomial `h` of degree below 144 with the evaluations `v` on the CRT domain,
+/// reduced modulo `X^71 - 1` and by `Phi_71`. Exact for any sum of products of reduced elements.
+///
+/// `r1 = h mod (X^128 - 1)` and `r2 = h mod (X^16 - C)` are the two interpolations. Since
+/// `X^128 = C^8` modulo `X^16 - C`, `h = r1 + (X^128 - 1) t` with
+/// `t = (r2 - (r1 mod (X^16 - C))) / (C^8 - 1)`.
+pub fn crt_reduce(v: &[Fp; CRT71_LEN]) -> Ring71Coeff {
+    let tb = &TABLES;
+    let ct = &CRT_TABLES;
+    let mut r1_raw = [0u64; CRT71_LO];
+    for i in 0..CRT71_LO {
+        r1_raw[tb.bitrev128[i] as usize] = v[i].value();
+    }
+    ntt_128_lazy(&mut r1_raw, &tb.inv_stages, &tb.inv_stages_shoup);
+    let mut r1 = [Fp::ZERO; CRT71_LO];
+    for i in 0..CRT71_LO {
+        r1[i] = Fp::from_canonical(shoup_mul_exact(r1_raw[i], ct.inv_lo, ct.inv_lo_shoup)).unwrap();
+    }
+
+    let mut u_raw = [0u64; CRT71_HI];
+    for i in 0..CRT71_HI {
+        u_raw[tb.bitrev16[i] as usize] = v[CRT71_LO + i].value();
+    }
+    ntt_16_lazy(&mut u_raw, &tb.inv_stages, &tb.inv_stages_shoup);
+
+    // `t_j = r2_j / (C^8 - 1) - sum_k C^k r1_{16k+j} / (C^8 - 1)`.
+    let mut t = [Fp::ZERO; CRT71_HI];
+    for j in 0..CRT71_HI {
+        let mut s = r1[j].value() as u128;
+        for k in 1..8 {
+            s += ct.c_pow[k].value() as u128 * r1[CRT71_HI * k + j].value() as u128;
+        }
+        let lhs = Fp::from_canonical(shoup_mul_exact(u_raw[j], ct.g_inv_pow[j], ct.g_inv_pow_shoup[j])).unwrap();
+        let rhs = Fp::from_canonical(shoup_mul_exact(Fp::from_u128(s).value(), ct.inv_c8m1, ct.inv_c8m1_shoup)).unwrap();
+        t[j] = lhs - rhs;
+    }
+    // `h = r1 + X^128 t - t`, folded modulo `X^71 - 1`.
+    let mut h = [Fp::ZERO; IDX71];
+    h[..IDX71].copy_from_slice(&r1[..IDX71]);
+    for k in IDX71..CRT71_LO {
+        h[k - IDX71] += r1[k];
+    }
+    for j in 0..CRT71_HI {
+        let x = t[j];
+        h[j] -= x;
+        let hi_idx = CRT71_LO + j - IDX71;
+        h[if hi_idx >= IDX71 { hi_idx - IDX71 } else { hi_idx }] += x;
+    }
+    reduce_cyclic(&h)
+}
+
+/// `h` modulo `X^71 - 1` (71 coefficients) reduced by `Phi_71`: `c_i = h_i - h_70`.
+#[inline]
+pub(crate) fn reduce_cyclic(h: &[Fp; IDX71]) -> Ring71Coeff {
+    let top = h[DEG71];
+    Ring71Coeff(core::array::from_fn(|i| h[i] - top))
+}
+
+#[cfg(feature = "alloc")]
+fn trim(mut v: Vec<Fp>) -> Vec<Fp> {
+    while v.last() == Some(&Fp::ZERO) {
+        v.pop();
+    }
+    v
+}
+
+#[cfg(feature = "alloc")]
+fn poly_mul(a: &[Fp], b: &[Fp]) -> Vec<Fp> {
+    if a.is_empty() || b.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![Fp::ZERO; a.len() + b.len() - 1];
+    for (i, &x) in a.iter().enumerate() {
+        for (j, &y) in b.iter().enumerate() {
+            out[i + j] += x * y;
+        }
+    }
+    trim(out)
+}
+
+#[cfg(feature = "alloc")]
+fn poly_sub(a: &[Fp], b: &[Fp]) -> Vec<Fp> {
+    let n = a.len().max(b.len());
+    trim((0..n).map(|i| a.get(i).copied().unwrap_or(Fp::ZERO) - b.get(i).copied().unwrap_or(Fp::ZERO)).collect())
+}
+
+/// `a = q b + r` with `deg r < deg b`; `b` nonzero and trimmed.
+#[cfg(feature = "alloc")]
+fn poly_divmod(a: &[Fp], b: &[Fp]) -> (Vec<Fp>, Vec<Fp>) {
+    let mut r = trim(a.to_vec());
+    let lead_inv = b.last().expect("nonzero divisor").inverse();
+    let mut q = vec![Fp::ZERO; r.len().saturating_sub(b.len()) + 1];
+    while r.len() >= b.len() && !r.is_empty() {
+        let shift = r.len() - b.len();
+        let c = *r.last().unwrap() * lead_inv;
+        q[shift] = c;
+        for (i, &y) in b.iter().enumerate() {
+            r[shift + i] -= c * y;
+        }
+        r = trim(r);
+    }
+    (trim(q), r)
+}
+
+impl Ring71Ntt {
+    pub const ZERO: Self = Self([Fp::ZERO; NTT71_LEN]);
+
+    pub fn add(&self, rhs: &Self) -> Self {
+        Self(core::array::from_fn(|i| self.0[i] + rhs.0[i]))
+    }
+
+    pub fn add_assign(&mut self, rhs: &Self) {
+        for (a, b) in self.0.iter_mut().zip(&rhs.0) {
+            *a += *b;
+        }
+    }
+
+    pub fn sub(&self, rhs: &Self) -> Self {
+        Self(core::array::from_fn(|i| self.0[i] - rhs.0[i]))
+    }
+
+    pub fn sub_assign(&mut self, rhs: &Self) {
+        for (a, b) in self.0.iter_mut().zip(&rhs.0) {
+            *a -= *b;
+        }
+    }
+
+    pub fn scale_fp(&self, s: Fp) -> Self {
+        Self(self.0.map(|x| x * s))
+    }
+
+    /// The product of two reduced elements, not yet reduced.
+    pub fn mul(&self, rhs: &Self) -> Ring71Acc {
+        Ring71Acc(core::array::from_fn(|i| self.0[i] * rhs.0[i]))
+    }
+
+    pub fn to_coeff(&self) -> Ring71Coeff {
+        Ring71Acc(self.0).reduce()
+    }
+}
+
+impl Ring71Acc {
+    pub const ZERO: Self = Self([Fp::ZERO; NTT71_LEN]);
+
+    pub fn add(&self, rhs: &Self) -> Self {
+        Self(core::array::from_fn(|i| self.0[i] + rhs.0[i]))
+    }
+
+    pub fn add_assign(&mut self, rhs: &Self) {
+        for (a, b) in self.0.iter_mut().zip(&rhs.0) {
+            *a += *b;
+        }
+    }
+
+    /// Interpolation on the CRT domain, then reduction modulo `X^71 - 1` and by `Phi_71`. Exact
+    /// for any sum of products of reduced elements: their degree is at most 138, below 144.
+    pub fn reduce(&self) -> Ring71Coeff {
+        crt_reduce(&self.0)
+    }
+}
+
+/// `sum_i a_i b_i` over reduced elements, unreduced CRT accumulator (caller reduces once).
+pub fn dot71_acc(a: &[Ring71Ntt], b: &[Ring71Ntt]) -> Ring71Acc {
+    assert_eq!(a.len(), b.len());
+    let mut acc = [0u128; NTT71_LEN];
+    let mut out = Ring71Acc::ZERO;
+    for (k, (x, y)) in a.iter().zip(b).enumerate() {
+        for s in 0..NTT71_LEN {
+            acc[s] += x.0[s].value() as u128 * y.0[s].value() as u128;
+        }
+        // Each product is below `p^2 < 2^122`; folding every 32 keeps the sum below `2^127`.
+        if k % 32 == 31 {
+            for s in 0..NTT71_LEN {
+                out.0[s] += Fp::from_u128(acc[s]);
+                acc[s] = 0;
+            }
+        }
+    }
+    for s in 0..NTT71_LEN {
+        out.0[s] += Fp::from_u128(acc[s]);
+    }
+    out
+}
+
+/// `sum_i a_i b_i` over reduced elements, reduced once.
+pub fn dot71(a: &[Ring71Ntt], b: &[Ring71Ntt]) -> Ring71Coeff {
+    dot71_acc(a, b).reduce()
+}
+
+/// A challenge with exactly `weight` nonzero coefficients, each in `{-2, -1, 1, 2}`, uniform over
+/// the `C(70, weight) 4^weight` such elements. Positions are drawn without replacement (7 bits,
+/// rejected above 69 or repeated), values from 2 bits each.
+pub fn sample_challenge71(tr: &mut Transcript, domain: &[u8], label: &[u8], weight: usize) -> Ring71Coeff {
+    assert!(weight <= DEG71);
+    tr.absorb(domain, label);
+    let mut coeffs = [0i64; DEG71];
+    let mut placed = 0;
+    while placed < weight {
+        let pos = tr.challenge_index(7);
+        if pos >= DEG71 || coeffs[pos] != 0 {
+            continue;
+        }
+        let v = tr.challenge_index(2) as i64;
+        coeffs[pos] = [1, -1, 2, -2][v as usize];
+        placed += 1;
+    }
+    Ring71Coeff::from_signed(&coeffs)
+}
+
+/// Optimal short challenge set `C_{28, 9}` over `Phi_71`:
+/// `28` coefficients in `{-1, +1}` and `9` in `{-2, +2}`.
+/// `|C| = C(70, 28) * C(42, 9) * 2^37 = 2^130.327`, exact `||c||_1 = 46`, `||c||_2^2 = 64`.
+/// - Degree-1 tier fold error: `1 / |C| = 2^-130.33 < 2^-128`.
+/// - Degree-2 quadratic fold error: `2 / |C| = 2^-129.33 < 2^-128`.
+///
+/// NOTE: `CHAL71_L1 = 46` is the cyclic (`X^71 - 1`) `l_1` norm of `c`, NOT the power-basis
+/// `l_2 -> l_2` operator norm modulo `Phi_71(X) = 1 + X + ... + X^70`. For all `Phi_71` `l_2`
+/// norm bounds use [`CHAL71_OP2_CEIL`].
+pub const CHAL71_T1: usize = 28;
+pub const CHAL71_T2: usize = 9;
+pub const CHAL71_L1: u64 = (CHAL71_T1 + 2 * CHAL71_T2) as u64;
+pub const CHAL71_L2_SQ: u64 = (CHAL71_T1 + 4 * CHAL71_T2) as u64;
+/// Proven worst-case `l_2 -> l_2` operator-norm ceiling for power-basis multiplication by any
+/// `c in C_{28, 9}` in `Z[X] / Phi_71(X)`:
+/// reducing `h = c * u (mod X^71 - 1)` by `Phi_71` gives `w_i = h_i - h_70` (`0 <= i < 70`), so
+/// `||w||_2 <= ||h_{0..69}||_2 + sqrt(70) * |h_70| <= (||c||_1 + sqrt(70) * ||c||_2) * ||u||_2`
+/// `= (46 + 8 * sqrt(70)) * ||u||_2 <= 112.933 * ||u||_2 < 113 * ||u||_2`
+/// (in exact integers: `70 * 64 = 4480 <= 4489 = 67^2`, giving `46 + 67 = 113`; mechanized in
+/// `Dsig.Crypto.OuterLabSound.mulPhi71_sq_le_113`).
+pub const CHAL71_OP2_CEIL: u64 = 113;
+
+/// Sample uniformly from `C_{28, 9}` (`28` entries in `{-1, +1}`, `9` entries in `{-2, +2}`).
+pub fn sample_chal71_28_9(tr: &mut Transcript, domain: &[u8], label: &[u8]) -> Ring71Coeff {
+    tr.absorb(domain, label);
+    let mut coeffs = [0i64; DEG71];
+    let mut placed = 0;
+    while placed < CHAL71_T1 {
+        let pos = tr.challenge_index(7);
+        if pos >= DEG71 || coeffs[pos] != 0 {
+            continue;
+        }
+        coeffs[pos] = if tr.challenge_index(1) == 0 { 1 } else { -1 };
+        placed += 1;
+    }
+    let mut placed2 = 0;
+    while placed2 < CHAL71_T2 {
+        let pos = tr.challenge_index(7);
+        if pos >= DEG71 || coeffs[pos] != 0 {
+            continue;
+        }
+        coeffs[pos] = if tr.challenge_index(1) == 0 { 2 } else { -2 };
+        placed2 += 1;
+    }
+    Ring71Coeff::from_signed(&coeffs)
+}
+
+/// `log2(C(70, t1) * C(70 - t1, t2) * 2^(t1 + t2))`.
+#[cfg(feature = "std")]
+pub fn chal71_split_set_log2(t1: usize, t2: usize) -> f64 {
+    let binom = |n: usize, k: usize| -> f64 {
+        let mut c = 1.0f64;
+        for i in 0..k {
+            c *= (n - i) as f64 / (i + 1) as f64;
+        }
+        c
+    };
+    (binom(DEG71, t1) * binom(DEG71 - t1, t2)).log2() + (t1 + t2) as f64
+}
+
+/// Challenge weight of the Akita tier folds: `|C| = C(70, 32) 4^32 ~ 2^130.2`.
+pub const TIER_WEIGHT71: usize = 32;
+/// Challenge weight of the LaBRADOR fold: `|C| = C(70, 34) 4^34 ~ 2^134.6`.
+pub const FOLD_WEIGHT71: usize = 34;
+
+/// A uniform element (70 independent uniform coefficients), for batching linear constraints.
+pub fn sample_uniform71(tr: &mut Transcript, label: &[u8]) -> Ring71Coeff {
+    tr.absorb(b"ring71/uniform", label);
+    Ring71Coeff(core::array::from_fn(|_| tr.challenge_fp()))
+}
+
+/// A uniform degree-2 element `g[0] + g[1] X + g[2] X^2` in `GF(p61^70)`:
+/// `|S_3| = p61^3 ~ 2^182.97`, giving `<= 2^-182.97` batching error while multiplying any
+/// `Ring71Coeff` directly in coefficient domain without an NTT.
+pub fn sample_deg2_71(tr: &mut Transcript, domain: &[u8], label: &[u8]) -> [Fp; 3] {
+    tr.absorb(domain, label);
+    [tr.challenge_fp(), tr.challenge_fp(), tr.challenge_fp()]
+}
+
+/// Accumulate `(g[0] + g[1] X + g[2] X^2) * c (mod Phi_71)` into `acc` (exact in `u128` for up
+/// to `20` terms since each term adds `< 3 p^2 < 2^124`).
+#[inline]
+pub fn add_mul_deg2_acc(acc: &mut [u128; DEG71], c: &Ring71Coeff, g: &[Fp; 3]) {
+    let g0 = g[0].value() as u128;
+    let g1 = g[1].value() as u128;
+    let g2 = g[2].value() as u128;
+    let shift = (Fp::ZERO - g[1] * c.0[DEG71 - 1] - g[2] * c.0[DEG71 - 2]).value() as u128;
+    acc[0] += g0 * c.0[0].value() as u128 + g2 * c.0[DEG71 - 1].value() as u128 + shift;
+    acc[1] += g0 * c.0[1].value() as u128 + g1 * c.0[0].value() as u128 + shift;
+    for k in 2..DEG71 {
+        acc[k] += g0 * c.0[k].value() as u128
+            + g1 * c.0[k - 1].value() as u128
+            + g2 * c.0[k - 2].value() as u128
+            + shift;
+    }
+}
+
+/// Multiply `c` by `g[0] + g[1] X + g[2] X^2` modulo `Phi_71(X)` directly in coefficient domain.
+#[inline]
+pub fn mul_deg2_71(c: &Ring71Coeff, g: &[Fp; 3]) -> Ring71Coeff {
+    let mut acc = [0u128; DEG71];
+    add_mul_deg2_acc(&mut acc, c, g);
+    Ring71Coeff(acc.map(Fp::from_u128))
+}
+
+/// `log2 (C(70, w) 4^w)`: the size of the challenge set of weight `w`.
+#[cfg(feature = "std")]
+pub fn challenge_set_log2(weight: usize) -> f64 {
+    let mut c = 1.0f64;
+    for i in 0..weight {
+        c *= (DEG71 - i) as f64 / (i + 1) as f64;
+    }
+    c.log2() + 2.0 * weight as f64
+}
+
+/// Canonical-embedding geometry factor for `Phi_71` (`71^(1/70) < 1.0629`).
+pub const PHI71_SIS_GEOMETRY_SQ: (u128, u128) = (10_629, 10_000);
+
+/// `ceil(8 * log2(x))` for `x >= 1`, strictly conservative (`ret >= 8 * log2(x)`).
+pub const fn ceil_log2_x8(x: u128) -> u128 {
+    if x <= 1 {
+        return 0;
+    }
+    // `floor(2^(30 + f / 8))` for f = 0..=8.
+    const POW30_8: [u128; 9] = [
+        1_073_741_824,
+        1_170_935_903,
+        1_276_926_165,
+        1_392_512_008,
+        1_518_500_249,
+        1_655_950_055,
+        1_805_841_522,
+        1_969_301_135,
+        2_147_483_648,
+    ];
+    let e = 127 - x.leading_zeros();
+    // Upper-bounded fixed-point `x * 2^(30 - e)`.
+    let scaled = if e <= 30 {
+        x << (30 - e)
+    } else {
+        let sh = e - 30;
+        let rem_mask = (1u128 << sh) - 1;
+        (x >> sh) + if (x & rem_mask) != 0 { 1 } else { 0 }
+    };
+    let mut f = 0usize;
+    while f < 8 && scaled > POW30_8[f] {
+        f += 1;
+    }
+    (e as u128) * 8 + f as u128
+}
+
+/// Scale squared lift norm `beta_sq` by `71^(1/70)` (rounded up) for the `Phi_71` canonical-embedding
+/// lattice volume criterion.
+pub const fn geometry_scaled_71(beta_sq: u128) -> Option<u128> {
+    let Some(prod) = beta_sq.checked_mul(PHI71_SIS_GEOMETRY_SQ.0) else {
+        return None;
+    };
+    Some(prod.div_ceil(PHI71_SIS_GEOMETRY_SQ.1))
+}
+
+/// Security tier governing BKZ Core-SVP Module-SIS rank sizing and QROM soundness budgets.
+///
+/// * [`SecurityTier::Everyday80`] (first-class default): `delta_0 <= 1.0045` (`beta_BKZ = 350` ->
+///   `102.2`-bit classical BDGL16 / `90.0`-bit quantum CL21 Core-SVP, strictly `>= 80`-bit quantum).
+/// * [`SecurityTier::Standard128`] (post-quantum / QROM-128 reference): `delta_0 <= 1.003409`
+///   (`beta_BKZ = 499` -> `145.7`-bit classical BDGL16 / `128.2`-bit quantum CL21 Core-SVP).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum SecurityTier {
+    #[default]
+    Everyday80 = 0,
+    Standard128 = 1,
+}
+
+impl SecurityTier {
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Everyday80),
+            1 => Some(Self::Standard128),
+            _ => None,
+        }
+    }
+
+    /// Conservative integer lower bound on `10^7 * log2(delta_0_max)`:
+    /// * `Everyday80`: `log2(1.0045) = 0.00647759... >= 64_775 / 10^7` (`beta_BKZ = 350`).
+    /// * `Standard128`: `log2(1.0034089) = 0.00490961... >= 49_096 / 10^7` (`beta_BKZ = 499`).
+    pub const fn max_delta0_log2_x10m(self) -> u128 {
+        match self {
+            Self::Everyday80 => 64_775,
+            Self::Standard128 => 49_096,
+        }
+    }
+
+    /// Maximum root-Hermite factor `delta_0` targeted by this tier.
+    pub const fn max_delta0_f64(self) -> f64 {
+        match self {
+            Self::Everyday80 => 1.0045,
+            Self::Standard128 => 1.003409,
+        }
+    }
+
+    /// Minimum BKZ blocksize `beta` certified by this tier's `delta_0` ceiling.
+    pub const fn bkz_blocksize(self) -> u32 {
+        match self {
+            Self::Everyday80 => 350,
+            Self::Standard128 => 499,
+        }
+    }
+
+    /// Classical BDGL16 Core-SVP bits (`0.292 * beta`), scaled by 10.
+    pub const fn classical_core_svp_bits_x10(self) -> u32 {
+        match self {
+            Self::Everyday80 => 1022,
+            Self::Standard128 => 1457,
+        }
+    }
+
+    /// Quantum Chailloux-Loyer '21 Core-SVP bits (`0.257 * beta`), scaled by 10.
+    pub const fn quantum_core_svp_bits_x10(self) -> u32 {
+        match self {
+            Self::Everyday80 => 900,
+            Self::Standard128 => 1282,
+        }
+    }
+}
+
+/// Least Module-SIS rank `kappa >= min_rank` over `Z_{p61}[X] / Phi_71(X)` at which the
+/// geometry-adjusted lift norm `sqrt(beta_sq * 71^(1/70))` satisfies `tier`'s Core-SVP
+/// root-Hermite bound (`delta_0 <= 1.0045` for `Everyday80`, `delta_0 <= 1.003409` for `Standard128`).
+///
+/// Uses a conservative 1/16-bit integer upper bound on `log2(beta)` and `log2(p61) >= 60.98`:
+/// never returns a rank below the real-valued Core-SVP criterion.
+pub const fn sis_rank_ring71_for_tier(beta_sq: u128, min_rank: usize, tier: SecurityTier) -> usize {
+    let geo_sq = match geometry_scaled_71(beta_sq) {
+        Some(v) => v,
+        None => u128::MAX,
+    };
+    let lb8 = ceil_log2_x8(if geo_sq < 1 { 1 } else { geo_sq });
+    // `log2(beta) <= lb8 / 16`, so `(log2 beta)^2 <= lb8^2 / 256`.
+    let num = lb8 * lb8 * 100 * 10_000_000;
+    let den = 256 * 4 * DEG71 as u128 * 6098 * tier.max_delta0_log2_x10m();
+    let k = num.div_ceil(den) as usize;
+    if k > min_rank { k } else { min_rank }
+}
+
+/// Least Module-SIS rank `kappa >= min_rank` over `Z_{p61}[X] / Phi_71(X)` for the default
+/// [`SecurityTier::Everyday80`] profile (`delta_0 <= 1.0045`, `beta = 350` -> `102.2b` cl /
+/// `90.0b` qu Core-SVP). Use [`sis_rank_ring71_for_tier`] with [`SecurityTier::Standard128`] for
+/// `delta_0 <= 1.003409` (`beta = 499` -> `128.2b` quantum CL21 Core-SVP).
+pub const fn sis_rank_ring71(beta_sq: u128, min_rank: usize) -> usize {
+    sis_rank_ring71_for_tier(beta_sq, min_rank, SecurityTier::Everyday80)
+}
+
+/// Least Module-SIS rank `kappa >= min_rank` over a power-of-two cyclotomic ring
+/// `Z_q[X] / (X^degree + 1)` (canonical-embedding geometry factor = `1`, orthogonal scaling)
+/// achieving `tier`'s BKZ Core-SVP bound (`delta_0 <= 1.0045` for `Everyday80`,
+/// `delta_0 <= 1.003409` for `Standard128`). `log2_q_x100` is a conservative lower bound on
+/// `100 * log2(q)` (e.g., `4499` for `q_45 = 2^45 - 591`, `4899` for `q_49 = 2^49 - 2911`).
+pub const fn sis_rank_pow2_for_tier(
+    beta_sq: u128,
+    degree: usize,
+    log2_q_x100: u128,
+    min_rank: usize,
+    tier: SecurityTier,
+) -> usize {
+    let lb8 = ceil_log2_x8(if beta_sq < 1 { 1 } else { beta_sq });
+    let num = lb8 * lb8 * 100 * 10_000_000;
+    let den = 256 * 4 * degree as u128 * log2_q_x100 * tier.max_delta0_log2_x10m();
+    let k = num.div_ceil(den) as usize;
+    if k > min_rank { k } else { min_rank }
+}
+
+/// Exact floating-point root-Hermite factor `delta_0` for `Z_q[X] / (X^degree + 1)` at lift norm
+/// `sqrt(beta_sq)` and Module-SIS rank `kappa`.
+#[cfg(feature = "std")]
+pub fn root_hermite_delta0_pow2(beta_sq: u128, kappa: usize, degree: usize, q: u64) -> f64 {
+    let beta = (beta_sq as f64).sqrt();
+    let lb = beta.max(1.0).log2();
+    2.0f64.powf((lb * lb) / (4.0 * kappa as f64 * degree as f64 * (q as f64).log2()))
+}
+
+/// Exact floating-point root-Hermite factor `delta_0` for `Phi_71` at lift norm `sqrt(beta_sq)`
+/// and Module-SIS rank `kappa` (including the `71^(1/140)` canonical-embedding geometry factor).
+#[cfg(feature = "std")]
+pub fn root_hermite_delta0_ring71(beta_sq: u128, kappa: usize) -> f64 {
+    let geo = 71.0f64.powf(1.0 / 140.0);
+    let beta = (beta_sq as f64).sqrt() * geo;
+    let lb = beta.max(1.0).log2();
+    2.0f64.powf((lb * lb) / (4.0 * kappa as f64 * DEG71 as f64 * (P as f64).log2()))
+}
+
+const _: () = assert!(P % IDX71 as u64 != 1);
+
+#[cfg(all(test, feature = "alloc"))]
+mod tests {
+    use dsig_field::rng::SplitMix64;
+
+    use super::*;
+
+    fn random(rng: &mut SplitMix64) -> Ring71Coeff {
+        Ring71Coeff(core::array::from_fn(|_| rng.fp()))
+    }
+
+    fn short(rng: &mut SplitMix64, bound: i64) -> Ring71Coeff {
+        Ring71Coeff::from_signed(&core::array::from_fn(|_| (rng.next_u64() % (2 * bound as u64 + 1)) as i64 - bound))
+    }
+
+    #[test]
+    fn order_of_p61_mod_71_is_70() {
+        let mut x = 1u64;
+        let p = P % IDX71 as u64;
+        for k in 1..=70u64 {
+            x = x * p % IDX71 as u64;
+            assert_eq!(x == 1, k == 70, "p61^{k} mod 71");
+        }
+    }
+
+    #[test]
+    fn ntt_product_matches_schoolbook_and_ring_laws_hold() {
+        let mut rng = SplitMix64::new(71);
+        for _ in 0..40 {
+            let (a, b, c) = (random(&mut rng), random(&mut rng), random(&mut rng));
+            assert_eq!(a.mul(&b), a.mul_schoolbook(&b));
+            assert_eq!(a.mul(&b), b.mul(&a));
+            assert_eq!(a.mul(&b).mul(&c), a.mul(&b.mul(&c)));
+            assert_eq!(a.mul(&b.add(&c)), a.mul(&b).add(&a.mul(&c)));
+            assert_eq!(a.mul(&Ring71Coeff::one()), a);
+            assert_eq!(a.to_ntt().to_coeff(), a);
+        }
+        // `X^71 = 1` and `1 + X + ... + X^70 = 0` in the ring.
+        let mut x = [Fp::ZERO; DEG71];
+        x[1] = Fp::ONE;
+        let x = Ring71Coeff(x);
+        let mut pw = Ring71Coeff::one();
+        let mut sum = Ring71Coeff::ZERO;
+        for _ in 0..IDX71 {
+            sum = sum.add(&pw);
+            pw = pw.mul(&x);
+        }
+        assert_eq!(pw, Ring71Coeff::one());
+        assert!(sum.is_zero());
+    }
+
+    fn crt_mul(a: &Ring71Coeff, b: &Ring71Coeff) -> Ring71Coeff {
+        let (x, y) = (crt_forward(&a.0), crt_forward(&b.0));
+        crt_reduce(&core::array::from_fn(|i| x[i] * y[i]))
+    }
+
+    #[test]
+    fn crt_product_matches_schoolbook() {
+        let mut rng = SplitMix64::new(171);
+        for _ in 0..40 {
+            let (a, b) = (random(&mut rng), random(&mut rng));
+            assert_eq!(crt_mul(&a, &b), a.mul_schoolbook(&b));
+            assert_eq!(crt_reduce(&crt_forward(&a.0)), a);
+        }
+        // The extreme degrees: `X^69 * X^69 = X^138` and the all-ones element squared.
+        let mut x69 = [Fp::ZERO; DEG71];
+        x69[69] = Fp::ONE;
+        let x69 = Ring71Coeff(x69);
+        assert_eq!(crt_mul(&x69, &x69), x69.mul_schoolbook(&x69));
+        let ones = Ring71Coeff([Fp::ONE; DEG71]);
+        assert_eq!(crt_mul(&ones, &ones), ones.mul_schoolbook(&ones));
+        let neg = Ring71Coeff([-Fp::ONE; DEG71]);
+        assert_eq!(crt_mul(&neg, &ones), neg.mul_schoolbook(&ones));
+    }
+
+    #[test]
+    fn crt_sum_of_products_reduces_once() {
+        let mut rng = SplitMix64::new(172);
+        let mut acc = [Fp::ZERO; CRT71_LEN];
+        let mut want = Ring71Coeff::ZERO;
+        for _ in 0..100 {
+            let (a, b) = (random(&mut rng), random(&mut rng));
+            let (x, y) = (crt_forward(&a.0), crt_forward(&b.0));
+            for i in 0..CRT71_LEN {
+                acc[i] += x[i] * y[i];
+            }
+            want = want.add(&a.mul_schoolbook(&b));
+        }
+        assert_eq!(crt_reduce(&acc), want);
+    }
+
+    /// The coset slots carry the product's top: with them zeroed (only `X^128 - 1`, degree
+    /// 128 < 139), the product `X^69 * X^69 = X^138` wraps to `X^10` and is reduced wrongly.
+    #[test]
+    fn crt_without_the_coset_slots_gets_x69_squared_wrong() {
+        let mut x69 = [Fp::ZERO; DEG71];
+        x69[69] = Fp::ONE;
+        let x = crt_forward(&x69);
+        let mut prod: [Fp; CRT71_LEN] = core::array::from_fn(|i| x[i] * x[i]);
+        let right = crt_reduce(&prod);
+        assert_eq!(right, Ring71Coeff(x69).mul_schoolbook(&Ring71Coeff(x69)));
+        for s in &mut prod[CRT71_LO..] {
+            *s = Fp::ZERO;
+        }
+        assert_ne!(crt_reduce(&prod), right);
+    }
+
+    /// The certificate `lean/Dsig/Crypto/Ring71CrtData.lean` checked by `Dsig.Crypto.Ring71Crt`:
+    /// the points `x_s = crt_forward(X)[s]` and the columns `col_s = crt_reduce(e_s)`.
+    fn crt_certificate() -> (Vec<u64>, Vec<[u64; DEG71]>) {
+        let mut x = [Fp::ZERO; DEG71];
+        x[1] = Fp::ONE;
+        let pts: Vec<Fp> = crt_forward(&x).to_vec();
+        // The slot order the module documents: `w_128^s`, then `w_2048 w_16^(s - 128)`.
+        let (w128, w16, g) = (Fp::two_adic_generator(7), Fp::two_adic_generator(4), Fp::two_adic_generator(11));
+        for s in 0..CRT71_LEN {
+            let want = if s < CRT71_LO { w128.pow(s as u64) } else { g * w16.pow((s - CRT71_LO) as u64) };
+            assert_eq!(pts[s], want, "slot {s}");
+        }
+        // The forward map is the evaluation at the points: on the basis `X^i`, slot `s` is `x_s^i`.
+        for i in 0..DEG71 {
+            let mut e = [Fp::ZERO; DEG71];
+            e[i] = Fp::ONE;
+            let v = crt_forward(&e);
+            for s in 0..CRT71_LEN {
+                assert_eq!(v[s], pts[s].pow(i as u64), "crt_forward(X^{i})[{s}]");
+            }
+        }
+        let cols = (0..CRT71_LEN)
+            .map(|s| {
+                let mut e = [Fp::ZERO; CRT71_LEN];
+                e[s] = Fp::ONE;
+                crt_reduce(&e).0.map(|c| c.value())
+            })
+            .collect();
+        (pts.iter().map(|p| p.value()).collect(), cols)
+    }
+
+    fn crt_certificate_lean() -> String {
+        let (pts, cols) = crt_certificate();
+        let join = |v: &[u64]| v.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+        let mut out = String::from(
+            "/-!\n# `Dsig.Crypto.Ring71CrtData` — the 144-slot evaluation circuit of `ring71.rs`\n\n\
+             Generated by `ring71::tests::crt_certificate_is_the_lean_data` \
+             (`RING71_CRT_WRITE=1` rewrites it).\n\
+             `crt71Pts[s] = crt_forward(X)[s]`; `crt71Cols[s] = crt_reduce(e_s)`, 70 coefficients.\n-/\n\n\
+             namespace Dsig.BinField\n\n",
+        );
+        out += &format!("def crt71Pts : List Nat := [{}]\n\n", join(&pts));
+        // One definition per column: a single 144 x 70 literal nests past the elaborator's
+        // recursion depth.
+        for (s, c) in cols.iter().enumerate() {
+            out += &format!("def crt71Col{s} : List Nat := [{}]\n", join(c));
+        }
+        let names: Vec<String> = (0..cols.len()).map(|s| format!("crt71Col{s}")).collect();
+        out += &format!("\ndef crt71Cols : List (List Nat) := [{}", names.join(", "));
+        out += "]\n\nend Dsig.BinField\n";
+        out
+    }
+
+    /// Pins `crt_forward` and `crt_reduce` to the data the Lean kernel checks. Both maps are
+    /// `F_p`-linear (compositions of NTTs, scalings and sums), so their values on a basis
+    /// determine them: `crt_forward` on `X^i` (in `crt_certificate`) and `crt_reduce` on `e_s`.
+    #[test]
+    fn crt_certificate_is_the_lean_data() {
+        let want = crt_certificate_lean();
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../lean/Dsig/Crypto/Ring71CrtData.lean");
+        if std::env::var_os("RING71_CRT_WRITE").is_some() {
+            std::fs::write(path, &want).unwrap();
+        }
+        let have = std::fs::read_to_string(path).expect("lean/Dsig/Crypto/Ring71CrtData.lean");
+        assert!(have == want, "Ring71CrtData.lean differs from crt_forward / crt_reduce; RING71_CRT_WRITE=1 regenerates");
+    }
+
+    #[test]
+    fn dot_matches_the_sum_of_products() {
+        let mut rng = SplitMix64::new(72);
+        let a: Vec<Ring71Coeff> = (0..100).map(|_| random(&mut rng)).collect();
+        let b: Vec<Ring71Coeff> = (0..100).map(|_| random(&mut rng)).collect();
+        let want = a.iter().zip(&b).fold(Ring71Coeff::ZERO, |acc, (x, y)| acc.add(&x.mul_schoolbook(y)));
+        let an: Vec<Ring71Ntt> = a.iter().map(Ring71Coeff::to_ntt).collect();
+        let bn: Vec<Ring71Ntt> = b.iter().map(Ring71Coeff::to_ntt).collect();
+        assert_eq!(dot71(&an, &bn), want);
+    }
+
+    #[test]
+    fn expansion_factor_two() {
+        let mut rng = SplitMix64::new(73);
+        let mut tr = Transcript::new(b"ring71-test");
+        for i in 0..200u32 {
+            let c = sample_challenge71(&mut tr, b"t", &i.to_le_bytes(), TIER_WEIGHT71);
+            let u = short(&mut rng, 2047);
+            let prod = c.mul(&u);
+            assert!(prod.norm_inf() as u128 <= 2 * c.norm_l1() * u.norm_inf() as u128);
+        }
+    }
+
+    #[test]
+    fn every_nonzero_element_is_invertible() {
+        let mut rng = SplitMix64::new(74);
+        for _ in 0..20 {
+            let a = random(&mut rng);
+            assert_eq!(a.mul(&a.inverse().unwrap()), Ring71Coeff::one());
+        }
+        // Differences of distinct challenges are units, as in any field.
+        let mut tr = Transcript::new(b"ring71-test");
+        for i in 0..20u32 {
+            let c1 = sample_challenge71(&mut tr, b"t", &i.to_le_bytes(), FOLD_WEIGHT71);
+            let c2 = sample_challenge71(&mut tr, b"t", &(i + 100).to_le_bytes(), FOLD_WEIGHT71);
+            let d = c1.sub(&c2);
+            assert!(!d.is_zero());
+            assert_eq!(d.mul(&d.inverse().unwrap()), Ring71Coeff::one());
+        }
+        assert!(Ring71Coeff::ZERO.inverse().is_none());
+    }
+
+    #[test]
+    fn challenges_have_the_stated_shape_and_set_sizes() {
+        let mut tr = Transcript::new(b"ring71-test");
+        for (w, min_bits) in [(TIER_WEIGHT71, 130.0), (FOLD_WEIGHT71, 134.5)] {
+            assert!(challenge_set_log2(w) >= min_bits, "{} < {min_bits}", challenge_set_log2(w));
+            for i in 0..50u32 {
+                let c = sample_challenge71(&mut tr, b"t", &i.to_le_bytes(), w);
+                let cs = c.centered();
+                assert_eq!(cs.iter().filter(|&&v| v != 0).count(), w);
+                assert!(cs.iter().all(|&v| v.abs() <= 2));
+            }
+        }
+    }
+
+    #[test]
+    fn wire_roundtrip_and_non_canonical_encodings() {
+        let mut rng = SplitMix64::new(75);
+        let a = random(&mut rng);
+        let w = a.to_wire_bytes();
+        assert_eq!(Ring71Coeff::from_wire_bytes(&w), Some(a));
+        let mut pad = w;
+        pad[RING71_WIRE_BYTES - 1] |= 0x80;
+        assert!(Ring71Coeff::from_wire_bytes(&pad).is_none());
+        let mut big = [0u8; RING71_WIRE_BYTES];
+        big[..8].copy_from_slice(&((1u64 << 61) - 1).to_le_bytes());
+        assert!(Ring71Coeff::from_wire_bytes(&big).is_none());
+    }
+
+    /// The shipped ring has fold challenges whose difference is a zero divisor; this ring does not.
+    ///
+    /// `D` has 18 coefficients `+-1` and vanishes at one NTT slot of `X^64 + 1` modulo `p61` (found by
+    /// lattice reduction of `{d : d(r) = 0}` for a primitive 128th root `r`, a lattice of
+    /// determinant `p61` in dimension 64, so it has vectors of length about 2). Splitting its
+    /// support between two weight-16 `+-1` challenges `x` and `x'` with seven common coefficients
+    /// gives two valid `LaBRADOR` fold challenges of the shipped ring (`sample_fold_challenge`'s
+    /// set: 16 coefficients `+-1`, units) with `x - x' = D` a zero divisor. A two-transcript
+    /// extractor that divides by `x - x'` fails for that pair, and an error supported on that slot
+    /// is invisible to it. In `Z_p61[X] / Phi_71` every difference of distinct challenges is a unit
+    /// (`every_nonzero_element_is_invertible`; `Dsig.Crypto.Phi71Field` for the field itself).
+    #[test]
+    fn regression_the_shipped_ring_has_challenge_pairs_with_a_zero_divisor_difference() {
+        use crate::ring64::{RING_DIM, Ring64Coeff};
+        const D: [i64; RING_DIM] = [0, 0, 1, -1, 0, -1, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, -1, 0, 1, 0, 0, 1, 0, -1, 1, 0, 1, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, -1, 0, 1, 0, 0, 0, 0, -1, 0, 1, 0];
+        let support: Vec<usize> = (0..RING_DIM).filter(|&k| D[k] != 0).collect();
+        let free: Vec<usize> = (0..RING_DIM).filter(|&k| D[k] == 0).collect();
+        assert_eq!(support.len(), 18);
+        let (mut x, mut y) = ([0i64; RING_DIM], [0i64; RING_DIM]);
+        for (n, &k) in support.iter().enumerate() {
+            if n % 2 == 0 { x[k] = D[k] } else { y[k] = -D[k] }
+        }
+        for &k in &free[..7] {
+            x[k] = 1;
+            y[k] = 1;
+        }
+        let (xr, yr) = (Ring64Coeff::from_signed(x), Ring64Coeff::from_signed(y));
+        for c in [&xr, &yr] {
+            assert_eq!(c.norm_l1(), 16, "weight-16 +-1 challenge");
+            assert_eq!(c.norm_inf(), 1);
+            assert!(c.to_ntt().is_unit(), "in the unit-filtered challenge set");
+        }
+        let diff = xr.to_ntt().sub(&yr.to_ntt());
+        assert_eq!(diff.to_coeff(), Ring64Coeff::from_signed(D));
+        assert!(!diff.is_unit(), "x - x' is a zero divisor");
+        assert!(diff.0.iter().any(|&s| s == Fp::ZERO));
+        assert_ne!(xr, yr);
+
+        // One such pair in Phi_71: two weight-16 elements differ by a unit, as every pair does in a field.
+        let mut a = [0i64; DEG71];
+        let mut b = [0i64; DEG71];
+        for k in 0..16 {
+            a[k] = 1;
+            b[k + 9] = 1;
+        }
+        let d71 = Ring71Coeff::from_signed(&a).sub(&Ring71Coeff::from_signed(&b));
+        assert_eq!(d71.mul(&d71.inverse().unwrap()), Ring71Coeff::one());
+    }
+
+    #[test]
+    fn mul_deg2_matches_schoolbook() {
+        let mut rng = SplitMix64::new(0x5eed_d271);
+        for _ in 0..100 {
+            let c = Ring71Coeff(core::array::from_fn(|_| rng.fp()));
+            let g = [rng.fp(), rng.fp(), rng.fp()];
+            let mut g_full = [Fp::ZERO; DEG71];
+            g_full[..3].copy_from_slice(&g);
+            assert_eq!(mul_deg2_71(&c, &g), c.mul_schoolbook(&Ring71Coeff(g_full)));
+        }
+    }
+
+    #[test]
+    fn phi71_operator_norm_exceeds_l1_and_respects_op2_ceil() {
+        // Exact integer proof check: 70 * ||c||_2^2 = 4480 <= 67^2, and 46 + 67 = 113.
+        let red_ceil = CHAL71_OP2_CEIL - CHAL71_L1;
+        assert_eq!(CHAL71_OP2_CEIL, 113);
+        assert!(DEG71 as u64 * CHAL71_L2_SQ <= red_ceil * red_ceil);
+
+        // For every random c in C_{28, 9}, aligning u_j = c_{70 - j} (j = 1..69) maximizes h_70,
+        // demonstrating ||c * u mod Phi_71||_2 > 46 * ||u||_2 while strictly <= 113 * ||u||_2.
+        let mut tr = Transcript::new(b"phi71-op2-test");
+        for i in 0..32u32 {
+            let c = sample_chal71_28_9(&mut tr, b"chal", &i.to_le_bytes());
+            let cs = c.centered();
+            let mut us = [0i64; DEG71];
+            for j in 1..DEG71 {
+                us[j] = cs[IDX71 - 1 - j];
+            }
+            let u = Ring71Coeff::from_signed(&us);
+            let prod = c.mul(&u).centered();
+            let u_sq: u128 = us.iter().map(|&v| (v * v) as u128).sum();
+            let p_sq: u128 = prod.iter().map(|&v| (v as i128 * v as i128) as u128).sum();
+            assert!(
+                p_sq > (CHAL71_L1 as u128) * (CHAL71_L1 as u128) * u_sq,
+                "expected Phi_71 reduction to exceed cyclic L1=46 bound on challenge {i}"
+            );
+            assert!(
+                p_sq <= (CHAL71_OP2_CEIL as u128) * (CHAL71_OP2_CEIL as u128) * u_sq,
+                "Phi_71 product exceeded proven operator-norm ceiling 113 on challenge {i}"
+            );
+        }
+    }
+}

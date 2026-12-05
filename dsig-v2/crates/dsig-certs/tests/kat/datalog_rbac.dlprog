@@ -1,0 +1,10 @@
+dlprog v1
+width 2 vars 3 slots 2 log_rows 4 log_range 5
+rel 1 role 2
+rel 2 inherits 2
+rel 3 grants 2
+rel 4 has_role 2
+rel 5 allow 2
+rule 1 4 2 v0 v1 1 2 v0 v1
+rule 2 4 2 v0 v2 4 2 v0 v1 2 2 v1 v2
+rule 2 5 2 v0 v2 4 2 v0 v1 3 2 v1 v2

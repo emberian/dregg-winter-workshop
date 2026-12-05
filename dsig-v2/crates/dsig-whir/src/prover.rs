@@ -1,0 +1,540 @@
+//! Commitment and opening.
+
+use dsig_field::ext5::dot_base;
+use dsig_field::poly::{fold, horner};
+use dsig_field::sumcheck::quadratic_message;
+use dsig_field::rng::XofRng;
+use dsig_field::{Ext5, Fp, Transcript, par};
+
+use crate::domain::{
+    bit_reverse, compress_folded_leaf, encode, encode_block, encode_blocks, fiber_base, fiber_point,
+    into_fibers, mobius, mono_entries, mono_table, pow_point, zeta,
+};
+use crate::merkle::{DIGEST_BYTES, Digest, MerkleTree, hash_leaf0, hash_leaves};
+use crate::params::WhirParams;
+use crate::proof::{Commitment, Opening, RoundProof, WhirError, WhirProof};
+use crate::sumcheck::{
+    add_base_pow_terms, add_ext_term, fold_coeffs, inner, powers_from_one, sumcheck_step,
+};
+use crate::verifier::{bind_statement, check_grinding, claim_point, find_grinding_nonce, sample_queries};
+use crate::zk::Blinding;
+
+/// Everything the prover keeps between [`commit`] and [`open`]. With zero knowledge, open a
+/// given state at most once: the blinding covers one opening.
+pub struct ProverState {
+    pub(crate) params: WhirParams,
+    pub(crate) commitment: Commitment,
+    /// Monomial coefficients `c_f || B` of the committed polynomial.
+    coeffs: Vec<Fp>,
+    /// The initial codeword in fiber order.
+    leaves: Vec<Fp>,
+    blinding: Option<Blinding>,
+    /// `R^(y_j)` per initial leaf (zero knowledge only).
+    mask_values: Vec<Ext5>,
+    pub(crate) tree: MerkleTree,
+}
+
+impl ProverState {
+    pub fn commitment(&self) -> &Commitment {
+        &self.commitment
+    }
+}
+
+/// Commit using fresh OS entropy (`XofRng::from_os()`) for zero-knowledge blinding.
+pub fn commit_os(params: &WhirParams, evals: &[Fp]) -> Result<(Commitment, ProverState), std::io::Error> {
+    let mut rng = XofRng::from_os()?;
+    Ok(commit(params, evals, &mut rng))
+}
+
+/// Commit to the multilinear polynomial with hypercube evaluations `evals` (length
+/// `2^num_vars`, little-endian variables). `rng` supplies the blinding in zero-knowledge mode.
+pub fn commit(params: &WhirParams, evals: &[Fp], rng: &mut XofRng) -> (Commitment, ProverState) {
+    let s = &params.schedule;
+    assert_eq!(evals.len(), 1 << params.num_vars(), "evaluation table length");
+    let r0 = s.rounds[0];
+    let mut coeffs = evals.to_vec();
+    mobius(&mut coeffs);
+    let fibers = r0.fibers();
+    let blinding = params.zk().then(|| Blinding::sample(rng, s.blind_cells, s.mask_dim, fibers));
+    if let Some(b) = &blinding {
+        coeffs.extend_from_slice(&b.blinders);
+    }
+    debug_assert_eq!(coeffs.len(), r0.dim);
+    let leaves = into_fibers(encode(&coeffs, r0.log_domain), r0.fold_vars);
+    let mask_values = match &blinding {
+        Some(b) => {
+            let log = r0.log_domain - r0.fold_vars;
+            let code = encode(&b.mask, log);
+            par::map_range(fibers, 1 << 12, |j| code[bit_reverse(j, log)])
+        }
+        None => Vec::new(),
+    };
+    let width = 1 << r0.fold_vars;
+    let digests = hash_leaves(fibers, |j| {
+        let values = &leaves[j * width..(j + 1) * width];
+        match &blinding {
+            Some(b) => hash_leaf0(Some(&b.tree_nonce), Some(&b.salts[j]), values, Some(mask_values[j])),
+            None => hash_leaf0(None, None, values, None),
+        }
+    });
+    let tree = MerkleTree::new(digests);
+    let commitment = Commitment { root: tree.root(), tree_nonce: blinding.as_ref().map(|b| b.tree_nonce) };
+    let state = ProverState { params: params.clone(), commitment, coeffs, leaves, blinding, mask_values, tree };
+    (commitment, state)
+}
+
+/// `out[t] = sum_h mono[h] c[t + 2^k h]`: the `k`-variate residue, monomial coefficients, over
+/// the nonzero monomials `(h, mono[h])` of [`mono_entries`].
+fn residue(coeffs: &[Fp], k: usize, mono: &[(usize, Ext5)]) -> Vec<Ext5> {
+    let width = 1usize << k;
+    let block = 4096usize;
+    let parts = par::map_range(mono.len().div_ceil(block), 1, |ci| {
+        let mut out = vec![Ext5::ZERO; width];
+        let end = ((ci + 1) * block).min(mono.len());
+        let mut e0 = ci * block;
+        while e0 < end {
+            // At most 64 products of two values below 2^61 per limb: the sum fits in a u128.
+            let e1 = (e0 + 64).min(end);
+            let mut acc = vec![[0u128; 5]; width];
+            for &(h, w) in &mono[e0..e1] {
+                let m = w.0.map(|x| x.value() as u128);
+                for (t, a) in acc.iter_mut().enumerate() {
+                    if let Some(c) = coeffs.get(t + width * h) {
+                        let cv = c.value() as u128;
+                        for (al, ml) in a.iter_mut().zip(&m) {
+                            *al += ml * cv;
+                        }
+                    }
+                }
+            }
+            for (o, a) in out.iter_mut().zip(&acc) {
+                *o += Ext5(a.map(Fp::from_u128));
+            }
+            e0 = e1;
+        }
+        out
+    });
+    parts.into_iter().fold(vec![Ext5::ZERO; width], |mut s, p| {
+        s.iter_mut().zip(&p).for_each(|(a, b)| *a += *b);
+        s
+    })
+}
+
+/// `sum_i c_i x^i` at every point: shared parallel chunks, recombined with `x^(chunk start)`.
+fn eval_base_polys(coeffs: &[Fp], xs: &[Ext5]) -> Vec<Ext5> {
+    let chunk = 1usize << 14;
+    let parts = par::map_range(coeffs.len().div_ceil(chunk), 1, |k| {
+        let end = ((k + 1) * chunk).min(coeffs.len());
+        xs.iter()
+            .map(|&x| coeffs[k * chunk..end].iter().rev().fold(Ext5::ZERO, |acc, c| acc * x + *c))
+            .collect::<Vec<_>>()
+    });
+    let steps: Vec<Ext5> = xs.iter().map(|x| x.pow(chunk as u64)).collect();
+    parts.iter().rev().fold(vec![Ext5::ZERO; xs.len()], |mut acc, part| {
+        for ((a, step), p) in acc.iter_mut().zip(&steps).zip(part) {
+            *a = *a * *step + *p;
+        }
+        acc
+    })
+}
+
+fn padded_zeta(coeffs: &[Ext5], vars: usize) -> Vec<Ext5> {
+    let mut v = vec![Ext5::ZERO; 1 << vars];
+    v[..coeffs.len()].copy_from_slice(coeffs);
+    zeta(&mut v);
+    v
+}
+
+/// The oracle being queried in the current round.
+pub(crate) enum Oracle<'a> {
+    Initial(&'a ProverState),
+    Later(Streamed),
+}
+
+/// A later round's oracle, kept as its coefficients and its Merkle tree. The codeword is
+/// recomputed block by block ([`encode_block`]) to hash it and to read the cells a query needs,
+/// so at most a wave of blocks is held at once ([`Streamed::wave`]); a round whose codeword is a
+/// single block holds that block, the whole (small) codeword.
+pub(crate) struct Streamed {
+    coef: Vec<Ext5>,
+    log_domain: usize,
+    fold_vars: usize,
+    pub(crate) tree: MerkleTree,
+}
+
+impl Streamed {
+    /// Blocks of the codeword computed together. With many small blocks (at least 8 per thread)
+    /// a wave of one block per thread runs in parallel, each NTT on one thread, holding at most an
+    /// eighth of the codeword; otherwise blocks go one at a time with their NTT split across
+    /// threads.
+    fn wave(blocks: usize) -> usize {
+        let t = par::threads();
+        if blocks >= 8 * t { t } else { 1 }
+    }
+
+    /// `f(b, block b of the codeword)` for every `b` in `which`, in order, a wave at a time.
+    fn for_blocks<R: Send>(&self, which: &[usize], f: impl Fn(usize, &[Ext5]) -> R + Sync) -> Vec<R> {
+        let (_, s) = encode_blocks(self.coef.len(), self.log_domain);
+        let wave = Self::wave(1 << s);
+        let mut out = Vec::with_capacity(which.len());
+        for part in which.chunks(wave) {
+            if wave == 1 {
+                out.push(f(part[0], &encode_block(&self.coef, self.log_domain, part[0], true)));
+            } else {
+                out.extend(par::map_range(part.len(), 1, |i| f(part[i], &encode_block(&self.coef, self.log_domain, part[i], false))));
+            }
+        }
+        out
+    }
+
+    /// Hash every fiber, `fiber j = code[bitrev(j) 2^k + bitrev(x)]` for `x < 2^k` (the
+    /// [`crate::domain::to_fibers`] order), a few blocks of the codeword at a time, writing 50-byte
+    /// (`400`-bit) leaf digests directly into the heap tree buffer with zero per-leaf allocations.
+    pub(crate) fn new(coef: Vec<Ext5>, log_domain: usize, fold_vars: usize) -> Self {
+        let (block, s) = encode_blocks(coef.len(), log_domain);
+        let width = 1usize << fold_vars;
+        assert!(block % width == 0, "a block holds whole fibers");
+        let bits = log_domain - fold_vars;
+        let num_leaves = 1usize << bits;
+        let fibers_per_block = block / width;
+        let bitrev_x: Vec<usize> = (0..width).map(|x| bit_reverse(x, fold_vars)).collect();
+        let wave = Self::wave(1 << s);
+        let mut nodes: Vec<Digest> = vec![[0u8; DIGEST_BYTES]; 2 * num_leaves];
+        let leaf_base_ptr = nodes[num_leaves..].as_mut_ptr() as usize;
+        let blocks_total = 1usize << s;
+        for b_start in (0..blocks_total).step_by(wave) {
+            let b_end = (b_start + wave).min(blocks_total);
+            if wave == 1 {
+                let blk = encode_block(&coef, log_domain, b_start, true);
+                let out_leaf_digests = par::map_range(fibers_per_block, 256, |t| {
+                    let idx = bit_reverse((b_start * block + t * width) >> fold_vars, bits);
+                    (idx, crate::merkle::hash_leaf_ext_iter(width, |x| blk[t * width + bitrev_x[x]]))
+                });
+                for (idx, d) in out_leaf_digests {
+                    nodes[num_leaves + idx] = d;
+                }
+            } else {
+                par::for_each_worker(b_end - b_start, |off| {
+                    let b = b_start + off;
+                    let blk = encode_block(&coef, log_domain, b, false);
+                    for t in 0..fibers_per_block {
+                        let idx = bit_reverse((b * block + t * width) >> fold_vars, bits);
+                        let d = crate::merkle::hash_leaf_ext_iter(width, |x| blk[t * width + bitrev_x[x]]);
+                        // SAFETY: `(b, t)` maps bijectively to `idx in 0..num_leaves` across
+                        // all blocks in the wave, so each worker writes strictly disjoint slots.
+                        unsafe { *(leaf_base_ptr as *mut Digest).add(idx) = d };
+                    }
+                });
+            }
+        }
+        let tree = MerkleTree::from_heap_nodes(nodes);
+        Self { coef, log_domain, fold_vars, tree }
+    }
+
+    /// The codeword's cells (bit-reversed order) at `positions`, computing each block that holds
+    /// one of them once.
+    pub(crate) fn cells(&self, positions: &[usize]) -> Vec<Ext5> {
+        let (block, _) = encode_blocks(self.coef.len(), self.log_domain);
+        let mut order: Vec<usize> = (0..positions.len()).collect();
+        order.sort_unstable_by_key(|&i| positions[i]);
+        let mut needed: Vec<usize> = order.iter().map(|&i| positions[i] / block).collect();
+        needed.dedup();
+        let found = self.for_blocks(&needed, |b, blk| {
+            // The requests in block `b` are a run of `order`, found by binary search.
+            let lo = order.partition_point(|&i| positions[i] / block < b);
+            let hi = order.partition_point(|&i| positions[i] / block <= b);
+            order[lo..hi].iter().map(|&i| (i, blk[positions[i] % block])).collect::<Vec<_>>()
+        });
+        let mut out = vec![Ext5::ZERO; positions.len()];
+        for (i, v) in found.into_iter().flatten() {
+            out[i] = v;
+        }
+        out
+    }
+
+    pub(crate) fn open_slice(&self, queries: &[usize]) -> Opening {
+        let (k, bits) = (self.fold_vars, self.log_domain - self.fold_vars);
+        let positions: Vec<usize> =
+            queries.iter().flat_map(|&q| (0..1usize << k).map(move |x| (bit_reverse(q, bits) << k) | bit_reverse(x, k))).collect();
+        Opening { siblings: self.tree.open(queries), ext: self.cells(&positions), ..Opening::default() }
+    }
+
+    fn open(&self, queries: &[usize]) -> Opening {
+        self.open_slice(queries)
+    }
+
+    /// Open `queries` with leaf syndrome compression (`Fold(leaf, r) = y` known from `final_poly`):
+    /// omits the canonical nonzero pivot `Ext5` from each queried leaf (`2^k - 1` elements per leaf).
+    pub(crate) fn open_compressed(&self, queries: &[usize], r: &[Ext5]) -> Opening {
+        let (k, bits) = (self.fold_vars, self.log_domain - self.fold_vars);
+        let width = 1usize << k;
+        let positions: Vec<usize> =
+            queries.iter().flat_map(|&q| (0..width).map(move |x| (bit_reverse(q, bits) << k) | bit_reverse(x, k))).collect();
+        let full = self.cells(&positions);
+        let mut ext = Vec::with_capacity(queries.len() * (width - 1));
+        for (idx, &q) in queries.iter().enumerate() {
+            let (x0, zeta) = fiber_base(self.log_domain, k, q);
+            compress_folded_leaf(&full[idx * width..(idx + 1) * width], x0, zeta, r, &mut ext);
+        }
+        Opening { siblings: self.tree.open(queries), ext, ..Opening::default() }
+    }
+}
+
+impl Oracle<'_> {
+    pub(crate) fn open(&self, queries: &[usize]) -> Opening {
+        match self {
+            Oracle::Initial(st) => {
+                let width = 1 << st.params.schedule.rounds[0].fold_vars;
+                let mut o = Opening { siblings: st.tree.open(queries), ..Opening::default() };
+                for &q in queries {
+                    o.base.extend_from_slice(&st.leaves[q * width..(q + 1) * width]);
+                    if let Some(b) = &st.blinding {
+                        o.ext.push(st.mask_values[q]);
+                        o.salts.push(b.salts[q]);
+                    }
+                }
+                o
+            }
+            Oracle::Later(streamed) => streamed.open(queries),
+        }
+    }
+}
+
+/// The opening's round 0 after the statement is bound: out-of-domain answers, the `k0`
+/// sumcheck rounds, and in zero-knowledge mode the mask claim and line. Leaves the folded
+/// polynomial `g` (monomial coefficients and hypercube values), its weights and the running
+/// claim. Shared by [`open`] and [`crate::pair::open_pair`].
+pub(crate) struct Round0 {
+    pub ood: Vec<Ext5>,
+    pub first: RoundProof,
+    pub coef: Vec<Ext5>,
+    pub hyp: Vec<Ext5>,
+    pub w: Vec<Ext5>,
+    pub sigma: Ext5,
+    /// The `k0` sumcheck challenges and, with zero knowledge, the mask-line challenge.
+    pub r: Vec<Ext5>,
+    pub beta: Option<Ext5>,
+    /// The Round-0 weight terms (`claims` then `ood`, weighted by powers of `gamma`).
+    pub terms: Vec<crate::sumcheck::Term>,
+}
+
+pub(crate) fn round0(params: &WhirParams, state: &mut ProverState, claims: &[(Vec<Ext5>, Ext5)], t: &mut Transcript) -> Round0 {
+    let mask = state.blinding.as_ref().map(|b| b.mask.as_slice());
+    round0_with_coeffs(params, &mut state.coeffs, mask, claims, t)
+}
+
+pub(crate) fn round0_with_coeffs(
+    params: &WhirParams,
+    coeffs: &mut Vec<Fp>,
+    mask: Option<&[Ext5]>,
+    claims: &[(Vec<Ext5>, Ext5)],
+    t: &mut Transcript,
+) -> Round0 {
+    let s = &params.schedule;
+    let m = s.vars;
+    let r0 = s.rounds[0];
+    let k0 = r0.fold_vars;
+    let omegas = t.challenge_exts(s.ood0);
+    let ood = eval_base_polys(coeffs, &omegas);
+    t.absorb_ext(b"whir/ood", &ood);
+    let gamma = t.challenge_ext();
+
+    // Initial weight terms: claims, then out-of-domain points.
+    let mut points: Vec<Vec<Ext5>> = claims.iter().map(|(z, _)| claim_point(z, m)).collect();
+    points.extend(omegas.iter().map(|w| pow_point(*w, m)));
+    let values: Vec<Ext5> = claims.iter().map(|c| c.1).chain(ood.iter().copied()).collect();
+    let coefs: Vec<Ext5> = core::iter::successors(Some(Ext5::ONE), |g| Some(*g * gamma)).take(points.len()).collect();
+    let mut sigma: Ext5 = coefs.iter().zip(&values).map(|(c, v)| *c * *v).sum();
+
+    // Round 0 sumcheck, term by term on the k0-variate residues.
+    let mono_len = r0.dim.div_ceil(1 << k0);
+    let mut tables: Vec<(Vec<Ext5>, Vec<Ext5>)> = par::map_range(points.len(), 4, |j| {
+        let p = &points[j];
+        let mut res = residue(coeffs, k0, &mono_entries(&p[k0..], mono_len));
+        zeta(&mut res);
+        (res, dsig_field::poly::eq_table(&p[..k0]))
+    });
+    let mut first = RoundProof { sumcheck: Vec::new(), mask_claim: None, next_root: None, next_ood: Vec::new(), opening: Opening::default() };
+    let mut r_round = Vec::with_capacity(k0);
+    for _ in 0..k0 {
+        let messages = par::map_range(tables.len(), 16, |j| {
+            let [a, b] = quadratic_message(&tables[j].0, &tables[j].1);
+            [coefs[j] * a, coefs[j] * b]
+        });
+        let mut msg = [Ext5::ZERO; 2];
+        for m in messages {
+            msg[0] += m[0];
+            msg[1] += m[1];
+        }
+        let (r, next) = sumcheck_step(t, sigma, msg);
+        first.sumcheck.push(msg);
+        sigma = next;
+        r_round.push(r);
+        par::for_each_chunk_mut(&mut tables, 16, |_, part| {
+            for (tz, te) in part {
+                *tz = fold(tz, r);
+                *te = fold(te, r);
+            }
+        });
+    }
+    let mono_r = mono_table(&r_round, 1 << k0);
+    let rem0 = m - k0;
+    let mut coef: Vec<Ext5> = par::map_range(mono_len, 1 << 10, |h| {
+        let lo = h << k0;
+        let hi = (lo + (1 << k0)).min(coeffs.len());
+        dot_base(&mono_r[..hi - lo], &coeffs[lo..hi])
+    });
+    // The coefficients are read for the last time above; only the initial codeword, its tree
+    // and the blinding are needed to answer the first round's queries.
+    *coeffs = Vec::new();
+    let mut w = vec![Ext5::ZERO; 1 << rem0];
+    for ((p, c), (_, te)) in points.iter().zip(&coefs).zip(&tables) {
+        add_ext_term(&mut w, *c * te[0], &p[k0..]);
+    }
+    let mut beta_used = None;
+    if let Some(mask_slice) = mask {
+        let mu = inner(&padded_zeta(mask_slice, rem0), &w);
+        t.absorb_ext(b"whir/mask", &[mu]);
+        let beta = t.challenge_ext();
+        first.mask_claim = Some(mu);
+        coef.iter_mut().zip(mask_slice).for_each(|(c, r)| *c += beta * *r);
+        sigma += beta * mu;
+        beta_used = Some(beta);
+    }
+    let hyp = padded_zeta(&coef, rem0);
+    let terms = points
+        .into_iter()
+        .zip(coefs)
+        .map(|(point, coef)| crate::sumcheck::Term { coef, offset: 0, point })
+        .collect();
+    Round0 { ood, first, coef, hyp, w, sigma, r: r_round, beta: beta_used, terms }
+}
+
+/// Prove `f(point_i) = value_i` for every claim on the committed polynomial. Consumes `state`
+/// by value (`ProverState` is deliberately `!Clone`) so a zero-knowledge mask `R` can NEVER be
+/// opened twice under distinct challenges `(beta - beta') R`.
+pub fn open(
+    params: &WhirParams,
+    mut state: ProverState,
+    claims: &[(Vec<Ext5>, Ext5)],
+    transcript: &mut Transcript,
+) -> Result<WhirProof, WhirError> {
+    if *params != state.params {
+        return Err(WhirError::Shape);
+    }
+    let t = transcript;
+    bind_statement(params, &state.commitment, claims, t)?;
+    let s = &params.schedule;
+    let rounds = &s.rounds;
+
+    let Round0 { ood, first, mut coef, mut hyp, mut w, mut sigma, r: r0_chal, .. } = round0(params, &mut state, claims, t);
+
+    let mut proofs = Vec::with_capacity(rounds.len());
+    let mut pow_nonces = Vec::new();
+    let mut oracle = Oracle::Initial(&state);
+    let mut pending = Some(first);
+    for (i, spec) in rounds.iter().enumerate() {
+        let mut rp = pending.take().unwrap_or(RoundProof {
+            sumcheck: Vec::new(),
+            mask_claim: None,
+            next_root: None,
+            next_ood: Vec::new(),
+            opening: Opening::default(),
+        });
+        let mut r_round = if i == 0 { r0_chal.clone() } else { Vec::with_capacity(spec.fold_vars) };
+        if i > 0 {
+            for _ in 0..spec.fold_vars {
+                let msg = quadratic_message(&hyp, &w);
+                let (r, next) = sumcheck_step(t, sigma, msg);
+                rp.sumcheck.push(msg);
+                sigma = next;
+                r_round.push(r);
+                hyp = fold(&hyp, r);
+                w = fold(&w, r);
+                coef = fold_coeffs(&coef, r);
+            }
+        }
+        if i + 1 < rounds.len() {
+            let next = rounds[i + 1];
+            let streamed = Streamed::new(coef.clone(), next.log_domain, next.fold_vars);
+            let root: Digest = streamed.tree.root();
+            t.absorb_digest(b"whir/root", &root);
+            rp.next_root = Some(root);
+            let omegas = t.challenge_exts(spec.ood_next);
+            rp.next_ood = omegas.iter().map(|x| horner(&coef, *x)).collect();
+            t.absorb_ext(b"whir/ood", &rp.next_ood);
+            let nonce = find_grinding_nonce(t, spec);
+            check_grinding(t, spec, nonce, i).expect("the nonce was found from this state");
+            pow_nonces.extend(nonce);
+            let queries = sample_queries(t, spec);
+            rp.opening = oracle.open(&queries);
+            let ys: Vec<Fp> = queries.iter().map(|&q| fiber_point(spec.log_domain, spec.fold_vars, q)).collect();
+            let domain_shift = next.log_domain - (spec.log_domain - spec.fold_vars);
+            let shift_at: Vec<usize> = queries.iter().map(|&q| bit_reverse(q << domain_shift, next.log_domain)).collect();
+            let shift = streamed.cells(&shift_at);
+            let gamma = t.challenge_ext();
+            let cs = powers_from_one(gamma, omegas.len() + ys.len());
+            sigma += cs.iter().zip(rp.next_ood.iter().chain(&shift)).map(|(c, v)| *c * *v).sum::<Ext5>();
+            let rem = w.len().trailing_zeros() as usize;
+            for (c, x) in cs.iter().zip(&omegas) {
+                add_ext_term(&mut w, *c, &pow_point(*x, rem));
+            }
+            add_base_pow_terms(&mut w, &cs[omegas.len()..], &ys);
+            oracle = Oracle::Later(streamed);
+        } else {
+            t.absorb_ext(b"whir/final", &coef);
+            let nonce = find_grinding_nonce(t, spec);
+            check_grinding(t, spec, nonce, i).expect("the nonce was found from this state");
+            pow_nonces.extend(nonce);
+            let queries = sample_queries(t, spec);
+            rp.opening = match &oracle {
+                Oracle::Initial(_) => oracle.open(&queries),
+                Oracle::Later(streamed) => streamed.open_compressed(&queries, &r_round),
+            };
+        }
+        proofs.push(rp);
+    }
+    debug_assert_eq!(coef.len(), s.final_dim);
+    Ok(WhirProof { ood, rounds: proofs, final_poly: coef, pow_nonces })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::verify;
+
+    /// A committed word far from the code: half the initial fibers replaced by noise, the tree
+    /// rebuilt over them, everything else honest. The shift queries land on corrupted fibers.
+    #[test]
+    fn far_from_code_word_is_rejected() {
+        for zk in [false, true] {
+            let params = WhirParams::new(10, zk).unwrap();
+            let mut rng = XofRng::from_seed([4; 32]);
+            let evals: Vec<Fp> = (0..1 << 10).map(|_| rng.fp()).collect();
+            let (_, mut st) = commit(&params, &evals, &mut rng);
+            let r0 = params.schedule.rounds[0];
+            let width = 1 << r0.fold_vars;
+            for j in (0..r0.fibers()).step_by(2) {
+                for v in &mut st.leaves[j * width..(j + 1) * width] {
+                    *v = rng.fp();
+                }
+            }
+            let digests = hash_leaves(r0.fibers(), |j| {
+                let values = &st.leaves[j * width..(j + 1) * width];
+                match &st.blinding {
+                    Some(b) => hash_leaf0(Some(&b.tree_nonce), Some(&b.salts[j]), values, Some(st.mask_values[j])),
+                    None => hash_leaf0(None, None, values, None),
+                }
+            });
+            st.tree = MerkleTree::new(digests);
+            st.commitment.root = st.tree.root();
+            let z: Vec<Ext5> = (0..10).map(|_| rng.ext5()).collect();
+            let v = dsig_field::poly::mle_eval_base(&evals, &z);
+            let claims = vec![(z, v)];
+            let commitment = st.commitment;
+            let proof = open(&params, st, &claims, &mut Transcript::new(b"far")).unwrap();
+            let got = verify(&params, &commitment, &claims, &proof, &mut Transcript::new(b"far"));
+            assert!(got.is_err(), "zk={zk}: {got:?}");
+        }
+    }
+}

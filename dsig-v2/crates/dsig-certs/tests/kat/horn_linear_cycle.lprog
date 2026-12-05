@@ -1,0 +1,12 @@
+linear v1
+width 1
+vars 0
+slots 0 1 2
+logs 1 1 1 1
+rule
+cons 1
+prod 2
+rule
+cons 2
+prod 1
+prod 3

@@ -1,0 +1,19 @@
+[package]
+name = "dsig-vulkan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Zero-dependency Vulkan compute runtime (raw dlopen FFI) and bit-exact GPU kernels for dsig-v2: Keccak GKR trace + chi-round reduction, TurboSHAKE256 400-bit and 256-bit salted Merkle trees, Fp61 Ring71 CRT NTT and Akita/Ajtai tier-1 commitments, and WHIR LDE + fold."
+
+[dependencies]
+dsig-field = { path = "../dsig-field" }
+dsig-binfield = { path = "../dsig-binfield" }
+dsig-keccak-gkr = { path = "../dsig-keccak-gkr" }
+
+[dev-dependencies]
+dsig-lattice-pcs = { path = "../dsig-lattice-pcs" }
+dsig-whir = { path = "../dsig-whir" }
+
+[lints]
+workspace = true

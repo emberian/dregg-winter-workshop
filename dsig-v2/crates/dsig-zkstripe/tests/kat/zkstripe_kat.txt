@@ -1,0 +1,283 @@
+# Lean-computed known-answer vectors (written by `lake exe dsig-emit`; do not edit).
+pin zkstripe_json 94242 5c5f9b937a183e608252c2db5067f15932d07fb3a9856feb613bf87a5e46d6df
+pin zkstripe_policy 2444 737e5dd79a987d474cd202104e6c3a72b9df599136a4b2aa63c29464af970bd1
+pin zkstripe_exfil 93137 c63cb659a761f743f866332d537d07023179ff352f08f9262b780fdb83f9a345
+seg_commit email 6a616e652e646f65406578616d706c652e636f6d 11 22 33 44 1643222568139304486 465447834601590251 1249883424955759793 898076708981876771
+seg_commit multi_block_60 303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b 101 202 303 404 1205023134203753384 373074566787917470 124707869654945162 1569621148004707586
+byteclass 0 13
+byteclass 1 13
+byteclass 2 13
+byteclass 3 13
+byteclass 4 13
+byteclass 5 13
+byteclass 6 13
+byteclass 7 13
+byteclass 8 13
+byteclass 9 12
+byteclass 10 12
+byteclass 11 13
+byteclass 12 13
+byteclass 13 12
+byteclass 14 13
+byteclass 15 13
+byteclass 16 13
+byteclass 17 13
+byteclass 18 13
+byteclass 19 13
+byteclass 20 13
+byteclass 21 13
+byteclass 22 13
+byteclass 23 13
+byteclass 24 13
+byteclass 25 13
+byteclass 26 13
+byteclass 27 13
+byteclass 28 13
+byteclass 29 13
+byteclass 30 13
+byteclass 31 13
+byteclass 32 12
+byteclass 33 11
+byteclass 34 5
+byteclass 35 11
+byteclass 36 11
+byteclass 37 11
+byteclass 38 11
+byteclass 39 11
+byteclass 40 11
+byteclass 41 11
+byteclass 42 11
+byteclass 43 11
+byteclass 44 8
+byteclass 45 11
+byteclass 46 11
+byteclass 47 11
+byteclass 48 10
+byteclass 49 10
+byteclass 50 10
+byteclass 51 10
+byteclass 52 10
+byteclass 53 10
+byteclass 54 10
+byteclass 55 10
+byteclass 56 10
+byteclass 57 10
+byteclass 58 9
+byteclass 59 11
+byteclass 60 11
+byteclass 61 11
+byteclass 62 11
+byteclass 63 11
+byteclass 64 11
+byteclass 65 7
+byteclass 66 7
+byteclass 67 7
+byteclass 68 7
+byteclass 69 7
+byteclass 70 7
+byteclass 71 7
+byteclass 72 7
+byteclass 73 7
+byteclass 74 7
+byteclass 75 7
+byteclass 76 7
+byteclass 77 7
+byteclass 78 7
+byteclass 79 7
+byteclass 80 7
+byteclass 81 7
+byteclass 82 7
+byteclass 83 7
+byteclass 84 7
+byteclass 85 7
+byteclass 86 7
+byteclass 87 7
+byteclass 88 7
+byteclass 89 7
+byteclass 90 7
+byteclass 91 3
+byteclass 92 6
+byteclass 93 4
+byteclass 94 11
+byteclass 95 11
+byteclass 96 11
+byteclass 97 7
+byteclass 98 7
+byteclass 99 7
+byteclass 100 7
+byteclass 101 7
+byteclass 102 7
+byteclass 103 7
+byteclass 104 7
+byteclass 105 7
+byteclass 106 7
+byteclass 107 7
+byteclass 108 7
+byteclass 109 7
+byteclass 110 7
+byteclass 111 7
+byteclass 112 7
+byteclass 113 7
+byteclass 114 7
+byteclass 115 7
+byteclass 116 7
+byteclass 117 7
+byteclass 118 7
+byteclass 119 7
+byteclass 120 7
+byteclass 121 7
+byteclass 122 7
+byteclass 123 1
+byteclass 124 11
+byteclass 125 2
+byteclass 126 11
+byteclass 127 13
+byteclass 128 13
+byteclass 129 13
+byteclass 130 13
+byteclass 131 13
+byteclass 132 13
+byteclass 133 13
+byteclass 134 13
+byteclass 135 13
+byteclass 136 13
+byteclass 137 13
+byteclass 138 13
+byteclass 139 13
+byteclass 140 13
+byteclass 141 13
+byteclass 142 13
+byteclass 143 13
+byteclass 144 13
+byteclass 145 13
+byteclass 146 13
+byteclass 147 13
+byteclass 148 13
+byteclass 149 13
+byteclass 150 13
+byteclass 151 13
+byteclass 152 13
+byteclass 153 13
+byteclass 154 13
+byteclass 155 13
+byteclass 156 13
+byteclass 157 13
+byteclass 158 13
+byteclass 159 13
+byteclass 160 13
+byteclass 161 13
+byteclass 162 13
+byteclass 163 13
+byteclass 164 13
+byteclass 165 13
+byteclass 166 13
+byteclass 167 13
+byteclass 168 13
+byteclass 169 13
+byteclass 170 13
+byteclass 171 13
+byteclass 172 13
+byteclass 173 13
+byteclass 174 13
+byteclass 175 13
+byteclass 176 13
+byteclass 177 13
+byteclass 178 13
+byteclass 179 13
+byteclass 180 13
+byteclass 181 13
+byteclass 182 13
+byteclass 183 13
+byteclass 184 13
+byteclass 185 13
+byteclass 186 13
+byteclass 187 13
+byteclass 188 13
+byteclass 189 13
+byteclass 190 13
+byteclass 191 13
+byteclass 192 13
+byteclass 193 13
+byteclass 194 13
+byteclass 195 13
+byteclass 196 13
+byteclass 197 13
+byteclass 198 13
+byteclass 199 13
+byteclass 200 13
+byteclass 201 13
+byteclass 202 13
+byteclass 203 13
+byteclass 204 13
+byteclass 205 13
+byteclass 206 13
+byteclass 207 13
+byteclass 208 13
+byteclass 209 13
+byteclass 210 13
+byteclass 211 13
+byteclass 212 13
+byteclass 213 13
+byteclass 214 13
+byteclass 215 13
+byteclass 216 13
+byteclass 217 13
+byteclass 218 13
+byteclass 219 13
+byteclass 220 13
+byteclass 221 13
+byteclass 222 13
+byteclass 223 13
+byteclass 224 13
+byteclass 225 13
+byteclass 226 13
+byteclass 227 13
+byteclass 228 13
+byteclass 229 13
+byteclass 230 13
+byteclass 231 13
+byteclass 232 13
+byteclass 233 13
+byteclass 234 13
+byteclass 235 13
+byteclass 236 13
+byteclass 237 13
+byteclass 238 13
+byteclass 239 13
+byteclass 240 13
+byteclass 241 13
+byteclass 242 13
+byteclass 243 13
+byteclass 244 13
+byteclass 245 13
+byteclass 246 13
+byteclass 247 13
+byteclass 248 13
+byteclass 249 13
+byteclass 250 13
+byteclass 251 13
+byteclass 252 13
+byteclass 253 13
+byteclass 254 13
+byteclass 255 13
+policy_cbor a461760163636170191388656b696e64738266726566756e6467776562686f6f6b6d73616d655f637573746f6d657201
+policy_op 0 4 0 - - - 0
+policy_op 1 0 1 - - - 1
+policy_op 2 0 9 - - - 9
+policy_op 3 5 0 0 1 2 1
+policy_op 4 0 2 - - - 2
+policy_op 5 0 8 - - - 8
+policy_op 6 5 0 3 4 5 2
+policy_op 7 0 3 - - - 3
+policy_op 8 1 0 - - - 0
+policy_op 9 0 5 - - - 5
+policy_op 10 2 0 8 9 - 1
+policy_op 11 0 6 - - - 6
+policy_op 12 2 0 10 11 - 3
+policy_op 13 3 0 12 - - 11
+policy_op 14 5 0 6 7 13 3
+policy_op 15 0 4 - - - 4
+policy_op 16 0 9 - - - 9
+policy_op 17 5 0 14 15 16 4
+policy_op 18 6 0 17 - - 12
+policy_accepts 1

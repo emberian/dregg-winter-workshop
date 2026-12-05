@@ -1,0 +1,30 @@
+{
+  "scope": "Historical kernel measurements. Ring64 timings predate the Ring71 implementation.",
+  "device": "AMD Radeon RX 6750 XT",
+  "device_type": "discrete_gpu",
+  "api_version": "1.4.313",
+  "driver_version": 8388957,
+  "vendor_id": 4098,
+  "loader": "/usr/lib/x86_64-linux-gnu/libvulkan.so.1",
+  "cpu_threads": 22,
+  "cpu_pclmulqdq": true,
+  "gpu_reps": 5,
+  "cpu_reps": 3,
+  "kernels": [
+    {"kernel": "keccak24_bitsliced_trace", "instances": 4096, "gpu_ms": 9.7190, "gpu_kernel_ms": 3.1954, "cpu_ms": 4.9465, "speedup": 0.5090, "speedup_kernel_only": 1.5480, "match": true},
+    {"kernel": "keccak24_bitsliced_trace", "instances": 16384, "gpu_ms": 56.9365, "gpu_kernel_ms": 6.2261, "cpu_ms": 43.8577, "speedup": 0.7703, "speedup_kernel_only": 7.0442, "match": true},
+    {"kernel": "keccak24_bitsliced_trace", "instances": 65536, "gpu_ms": 214.2976, "gpu_kernel_ms": 6.8702, "cpu_ms": 140.2111, "speedup": 0.6543, "speedup_kernel_only": 20.4085, "match": true},
+    {"kernel": "gkr_chi_round_k0", "instances": 4096, "gpu_ms": 1.1335, "gpu_kernel_ms": 0.5678, "cpu_ms": 1.3707, "speedup": 1.2092, "speedup_kernel_only": 2.4142, "match": true},
+    {"kernel": "gkr_chi_round_k0", "instances": 16384, "gpu_ms": 1.9887, "gpu_kernel_ms": 1.6704, "cpu_ms": 4.3916, "speedup": 2.2083, "speedup_kernel_only": 2.6290, "match": true},
+    {"kernel": "gkr_chi_round_k0", "instances": 65536, "gpu_ms": 5.3767, "gpu_kernel_ms": 5.6505, "cpu_ms": 12.6214, "speedup": 2.3474, "speedup_kernel_only": 2.2337, "match": true},
+    {"kernel": "merkle_turboshake400_16fp_leaves", "leaves": 16384, "gpu_ms": 1.5876, "gpu_kernel_ms": 0.1227, "cpu_ms": 1.7599, "speedup": 1.1085, "speedup_kernel_only": 14.3405, "match": true},
+    {"kernel": "merkle_turboshake400_16fp_leaves", "leaves": 65536, "gpu_ms": 5.4205, "gpu_kernel_ms": 1.1379, "cpu_ms": 5.3300, "speedup": 0.9833, "speedup_kernel_only": 4.6840, "match": true},
+    {"kernel": "merkle_turboshake400_16fp_leaves", "leaves": 262144, "gpu_ms": 18.9266, "gpu_kernel_ms": 3.0953, "cpu_ms": 18.9082, "speedup": 0.9990, "speedup_kernel_only": 6.1087, "match": true},
+    {"kernel": "ring64_ntt_forward", "rings": 4096, "gpu_ms": 1.4920, "gpu_kernel_ms": 0.1071, "cpu_ms": 1.0561, "speedup": 0.7078, "speedup_kernel_only": 9.8628, "match": true},
+    {"kernel": "ring64_ntt_forward", "rings": 16384, "gpu_ms": 4.4868, "gpu_kernel_ms": 0.3672, "cpu_ms": 4.1379, "speedup": 0.9222, "speedup_kernel_only": 11.2675, "match": true},
+    {"kernel": "ring64_ntt_forward", "rings": 65536, "gpu_ms": 35.1231, "gpu_kernel_ms": 1.4167, "cpu_ms": 23.7874, "speedup": 0.6773, "speedup_kernel_only": 16.7910, "match": true},
+    {"kernel": "akita_tier1_commit_fp", "num_vars": 16, "gpu_ms": 2.9099, "gpu_kernel_ms": 0.7392, "cpu_ms": 1.5318, "speedup": 0.5264, "speedup_kernel_only": 2.0723, "match": true},
+    {"kernel": "akita_tier1_commit_fp", "num_vars": 18, "gpu_ms": 4.0695, "gpu_kernel_ms": 0.8288, "cpu_ms": 5.2868, "speedup": 1.2991, "speedup_kernel_only": 6.3791, "match": true},
+    {"kernel": "akita_tier1_commit_fp", "num_vars": 20, "gpu_ms": 6.2922, "gpu_kernel_ms": 1.8106, "cpu_ms": 24.6406, "speedup": 3.9160, "speedup_kernel_only": 13.6091, "match": true}
+  ]
+}

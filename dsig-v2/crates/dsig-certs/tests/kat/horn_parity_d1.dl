@@ -1,0 +1,26 @@
+.decl pos(a0: number, a1: number, a2: number)
+.decl move(a0: number, a1: number, a2: number, a3: number)
+.decl deg(a0: number, a1: number)
+.decl lt(a0: number, a1: number)
+.decl num(a0: number)
+.decl eve_wins(a0: number)
+.decl win(a0: number, a1: number)
+.decl c0(a0: number, a1: number, a2: number)
+.decl c1(a0: number, a1: number, a2: number)
+.decl c2(a0: number, a1: number, a2: number)
+.circuit log_rows 7 log_range 6
+eve_wins(v0) :- win(v0, v4).
+win(v0, v4) :- pos(v0, 1, 0), move(v0, v1, v2, v3), win(v3, v5), lt(v5, v4).
+win(v0, v4) :- pos(v0, 1, 0), move(v0, v1, v2, v3), win(v3, v4).
+win(v0, v4) :- pos(v0, 0, 0), c0(v0, 0, v4).
+c0(v0, v1, v4) :- deg(v0, v1), num(v4).
+c0(v0, v1, v4) :- move(v0, v1, v2, v3), win(v3, v5), lt(v5, v4), c0(v0, v2, v4).
+c0(v0, v1, v4) :- move(v0, v1, v2, v3), win(v3, v4), c0(v0, v2, v4).
+win(v0, v4) :- pos(v0, 1, 1), move(v0, v1, v2, v3), win(v3, v5), lt(v5, v4).
+win(v0, v4) :- pos(v0, 0, 1), c1(v0, 0, v4).
+c1(v0, v1, v4) :- deg(v0, v1), num(v4).
+c1(v0, v1, v4) :- move(v0, v1, v2, v3), win(v3, v5), lt(v5, v4), c1(v0, v2, v4).
+win(v0, v4) :- pos(v0, 1, 2), move(v0, v1, v2, v3), win(v3, v5), num(v4).
+win(v0, v4) :- pos(v0, 0, 2), c2(v0, 0, v4).
+c2(v0, v1, v4) :- deg(v0, v1), num(v4).
+c2(v0, v1, v4) :- move(v0, v1, v2, v3), win(v3, v5), num(v4), c2(v0, v2, v4).

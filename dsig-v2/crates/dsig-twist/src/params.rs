@@ -1,0 +1,245 @@
+//! Parameters, column names, the initial memory and the error type.
+
+use dsig_binfield::poly::mle_eval_gf64;
+use dsig_binfield::{BinExt, BinTranscript, GF2_64};
+
+/// Largest supported one-hot digit width (a digit column has `2^width` bits per cycle).
+pub const MAX_DIGIT_BITS: usize = 12;
+
+/// Lane variables of a word column: a word is `2^6` bits.
+pub const LANE_VARS: usize = 6;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TwistError {
+    /// The parameters are outside the supported range.
+    Params(&'static str),
+    /// A witness, an initial memory or a proof does not have the shape the parameters fix.
+    Shape,
+    /// A trace names a cell outside the memory.
+    Address,
+    /// A round of the address-and-cycle sum-check, or its final evaluation, is inconsistent.
+    MainSumcheck,
+    /// A round of the cycle sum-check, or its final evaluation, is inconsistent.
+    CycleSumcheck,
+    /// The lane reduction is inconsistent.
+    LaneSumcheck,
+    /// The zero-knowledge prover refuses: the blinding functionals of the increment column do
+    /// not span, or a blinding coordinate is zero (`notes/twist.md` 8.3, [`crate::zk`]). This
+    /// costs completeness, never hiding.
+    BlindingSpan,
+}
+
+/// `K = 2^log_k` cells, `T = 2^log_t` cycles, and the split of an address into digits
+/// (`digits[i]` bits each, low digit first, summing to `log_k`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TwistParams {
+    pub log_k: usize,
+    pub log_t: usize,
+    pub digits: Vec<usize>,
+}
+
+/// A committed bit column of the Twist argument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ColumnId {
+    /// Digit `i` of the read address: `log_t` variables (the address bit) for a one-bit digit,
+    /// `digits[i] + log_t` variables (one-hot, digit value in the low variables) otherwise.
+    Ra(usize),
+    /// Digit `i` of the write address, same layout as [`ColumnId::Ra`].
+    Wa(usize),
+    /// Read values, `6 + log_t` variables, bit `u` of the word in the low six.
+    Rv,
+    /// Written values, same layout as [`ColumnId::Rv`].
+    Wv,
+    /// Increments `wv_j + (value of cell wa_j before cycle j)`, same layout as [`ColumnId::Rv`].
+    Inc,
+    /// Bit `b` of the read address, `log_t` variables. Present only for bits of one-hot digits:
+    /// the argument ties each one-hot column to these bits, so the binary address is the one
+    /// the rest of a system constrains. (For a one-bit digit, [`ColumnId::Ra`] is the bit.)
+    RaBit(usize),
+    /// Bit `b` of the write address, as [`ColumnId::RaBit`].
+    WaBit(usize),
+}
+
+/// The claim `column~(point) = value` on the multilinear extension of a committed bit column,
+/// variables in the order of [`ColumnId`]. In the zero-knowledge variant ([`crate::zk`]) the claim
+/// is on the blinded column, whatever the [`ColumnId`]: the point has one more coordinate, last,
+/// for the blinding variable `b`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColumnClaim {
+    pub column: ColumnId,
+    pub point: Vec<BinExt>,
+    pub value: BinExt,
+}
+
+impl TwistParams {
+    /// `d` digits of as equal a width as possible (`d = log_k` gives one-bit digits, which need
+    /// no one-hot columns at all).
+    pub fn new(log_k: usize, log_t: usize, d: usize) -> Result<Self, TwistError> {
+        if d == 0 || d > log_k {
+            return Err(TwistError::Params("digit count must be in 1..=log_k"));
+        }
+        let (base, extra) = (log_k / d, log_k % d);
+        let digits = (0..d).map(|i| base + usize::from(i < extra)).collect();
+        Self::with_digits(log_k, log_t, digits)
+    }
+
+    pub fn with_digits(log_k: usize, log_t: usize, digits: Vec<usize>) -> Result<Self, TwistError> {
+        if !(1..=30).contains(&log_k) || !(1..=30).contains(&log_t) {
+            return Err(TwistError::Params("log_k and log_t must be in 1..=30"));
+        }
+        if digits.iter().sum::<usize>() != log_k {
+            return Err(TwistError::Params("digit widths must sum to log_k"));
+        }
+        if digits.iter().any(|&c| c == 0 || c > MAX_DIGIT_BITS) {
+            return Err(TwistError::Params("digit width out of range"));
+        }
+        Ok(Self { log_k, log_t, digits })
+    }
+
+    /// The checks of [`TwistParams::with_digits`], for parameters built field by field.
+    pub fn check(&self) -> Result<(), TwistError> {
+        Self::with_digits(self.log_k, self.log_t, self.digits.clone()).map(|_| ())
+    }
+
+    pub fn d(&self) -> usize {
+        self.digits.len()
+    }
+
+    /// Index of the lowest address bit of digit `i`.
+    pub fn digit_offset(&self, i: usize) -> usize {
+        self.digits[..i].iter().sum()
+    }
+
+    /// Whether digit `i` is one-hot encoded (more than one bit).
+    pub fn is_wide(&self, i: usize) -> bool {
+        self.digits[i] > 1
+    }
+
+    /// The one-hot columns, in the order every per-column proof vector uses: wide read digits,
+    /// then wide write digits.
+    pub fn wide_columns(&self) -> Vec<ColumnId> {
+        let wide = |i: &usize| self.is_wide(*i);
+        (0..self.d())
+            .filter(wide)
+            .map(ColumnId::Ra)
+            .chain((0..self.d()).filter(wide).map(ColumnId::Wa))
+            .collect()
+    }
+
+    /// Address bits that lie in a one-hot digit, low first.
+    pub fn wide_bits(&self) -> Vec<usize> {
+        (0..self.d()).filter(|&i| self.is_wide(i)).flat_map(|i| self.digit_offset(i)..self.digit_offset(i) + self.digits[i]).collect()
+    }
+
+    /// The binary address bit columns tied to one-hot columns: read bits, then write bits.
+    pub fn bit_columns(&self) -> Vec<ColumnId> {
+        let bits = self.wide_bits();
+        bits.iter().map(|&b| ColumnId::RaBit(b)).chain(bits.iter().map(|&b| ColumnId::WaBit(b))).collect()
+    }
+
+    pub fn columns(&self) -> Vec<ColumnId> {
+        (0..self.d())
+            .map(ColumnId::Ra)
+            .chain((0..self.d()).map(ColumnId::Wa))
+            .chain([ColumnId::Rv, ColumnId::Wv, ColumnId::Inc])
+            .chain(self.bit_columns())
+            .collect()
+    }
+
+    /// Number of variables of a column.
+    pub fn column_vars(&self, column: ColumnId) -> usize {
+        match column {
+            ColumnId::Ra(i) | ColumnId::Wa(i) => {
+                if self.is_wide(i) {
+                    self.digits[i] + self.log_t
+                } else {
+                    self.log_t
+                }
+            }
+            ColumnId::Rv | ColumnId::Wv | ColumnId::Inc => LANE_VARS + self.log_t,
+            ColumnId::RaBit(_) | ColumnId::WaBit(_) => self.log_t,
+        }
+    }
+
+    /// Committed bits per cycle over all columns.
+    pub fn bits_per_cycle(&self) -> usize {
+        self.columns().iter().map(|&c| 1usize << (self.column_vars(c) - self.log_t)).sum()
+    }
+
+    /// Degree of an address round of the first sum-check.
+    pub fn address_round_degree(&self) -> usize {
+        if self.wide_columns().is_empty() { 2 } else { 3 }
+    }
+
+    /// Degree of a cycle round of the first sum-check.
+    pub fn cycle_round_degree(&self) -> usize {
+        self.d() + 2
+    }
+
+    /// Degree of a round of the second sum-check.
+    pub fn second_round_degree(&self) -> usize {
+        if self.wide_columns().is_empty() { self.d() + 2 } else { (self.d() + 2).max(3) }
+    }
+
+    /// Canonical encoding bound into the transcript.
+    pub fn descriptor(&self) -> Vec<u8> {
+        let mut out = b"dsig-twist/v1".to_vec();
+        for v in [self.log_k, self.log_t, self.d()].into_iter().chain(self.digits.iter().copied()) {
+            out.extend_from_slice(&(v as u64).to_le_bytes());
+        }
+        out
+    }
+
+    pub(crate) fn digit_of(&self, i: usize, address: u32) -> usize {
+        (address as usize >> self.digit_offset(i)) & ((1 << self.digits[i]) - 1)
+    }
+}
+
+/// The memory before cycle 0, known to the verifier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Init {
+    /// Every cell is zero.
+    Zero,
+    /// An explicit image of `K` words.
+    Image(Vec<u64>),
+}
+
+impl Init {
+    pub(crate) fn check(&self, params: &TwistParams) -> Result<(), TwistError> {
+        match self {
+            Init::Image(words) if words.len() != 1 << params.log_k => Err(TwistError::Shape),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn cell(&self, k: usize) -> u64 {
+        match self {
+            Init::Zero => 0,
+            Init::Image(words) => words[k],
+        }
+    }
+
+    /// The multilinear extension of the memory image at an address point (`O(K)` for an image).
+    pub fn eval(&self, r_addr: &[BinExt]) -> BinExt {
+        match self {
+            Init::Zero => BinExt::ZERO,
+            Init::Image(words) => {
+                let cells: Vec<GF2_64> = words.iter().map(|&w| GF2_64(w)).collect();
+                mle_eval_gf64(&cells, r_addr)
+            }
+        }
+    }
+
+    pub(crate) fn absorb(&self, t: &mut BinTranscript) {
+        match self {
+            Init::Zero => t.absorb(b"twist/init", b"zero"),
+            Init::Image(words) => {
+                let mut bytes = Vec::with_capacity(8 * words.len());
+                for w in words {
+                    bytes.extend_from_slice(&w.to_le_bytes());
+                }
+                t.absorb(b"twist/init-image", &bytes);
+            }
+        }
+    }
+}

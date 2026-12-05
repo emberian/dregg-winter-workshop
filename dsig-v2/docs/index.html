@@ -1,0 +1,333 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>dsig-v2 — Lean-Verified ZK Coprocessors &amp; 3-Custodian Dark FBA</title>
+<meta name="description" content="Lean-emitted ZK coprocessors, three-process Dark FBA over Unix sockets, and a single-process Ext5 active-MAC simulator with Solana SBF certificate parity.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="#">dsig<span>-v2</span></a>
+  <nav class="nav" aria-label="Primary navigation">
+    <a href="#fba">Dark FBA Lab</a>
+    <a href="#coprocessors">Coprocessors</a>
+    <a href="#benchmarks">Benchmarks</a>
+    <a href="#quickstart">Quickstart</a>
+    <a href="#boundaries">Threat Model</a>
+    <a href="#constellation">Stack</a>
+  </nav>
+</header>
+
+<main class="wrap">
+  <section class="hero">
+    <p class="kicker">Law #1 Lean 4 → dCBOR Coprocessors · Distributed Dark FBA</p>
+    <h1>Verified ZK coprocessors.<br><em>Sealed batch clearing.</em></h1>
+    <p class="lede">
+      <code>dsig-v2</code> runs pinned Lean descriptors for cryptography, automata and certificates. For sealed auctions, <code>evaluate_role</code> connects three processes over <code>UnixRing</code> with statistical cut-and-choose checks. A separate single-process active-MAC simulator, <code>clear_ext5_fba</code>, produces Farkas clearing certificates.
+    </p>
+
+    <div class="stat-grid">
+      <div class="stat">
+        <div class="stat-val">31,178 CU</div>
+        <div class="stat-lbl">256-order Solana SBF Dark FBA</div>
+        <div class="stat-sub">1,014 B single-packet signed tx · 77 B state</div>
+      </div>
+      <div class="stat">
+        <div class="stat-val">8,942</div>
+        <div class="stat-lbl">Lean 4 theorems &amp; lemmas</div>
+        <div class="stat-sub">334 modules · 0 sorry · 400-bit WHIR QROM</div>
+      </div>
+      <div class="stat">
+        <div class="stat-val">304-bit</div>
+        <div class="stat-lbl">Ext5 reference simulator</div>
+        <div class="stat-sub">Single process · batched active-MAC checks</div>
+      </div>
+      <div class="stat">
+        <div class="stat-val">353,608 B</div>
+        <div class="stat-lbl">Joint linked P-256 QROM WHIR opening</div>
+        <div class="stat-sub">Default 400-bit QROM PairProof (ZKU1)</div>
+      </div>
+    </div>
+
+    <div class="cta-row">
+      <a class="btn primary" href="#fba">Run Interactive Farkas FBA Verifier</a>
+      <a class="btn" href="https://github.com/emberian/dsig-v2">GitHub Repository</a>
+      <a class="btn" href="https://github.com/emberian/dsig-v2/blob/main/notes/theorem-chain.md">Theorem-Chain Audit</a>
+    </div>
+  </section>
+
+  <section class="panel-grid two-col" aria-label="Core problems solved">
+    <article class="card">
+      <div class="eyebrow">01 · Law #1 Assurance</div>
+      <h2>Rust never authors the relation.</h2>
+      <p>
+        Hand-written circuit code drifts silently from paper proofs. In <code>dsig-v2</code>, constraint descriptors are authored and proved sound in Lean 4, emitted to canonical RFC 8949 dCBOR (<code>.dsig.cbor</code>), and pinned by TurboSHAKE256 digest. Rust checks the pin and interprets the descriptor—enforced by <code>law1_ast_gate.rs</code> and cross-language <code>dsig-satkat</code> mutation checks.
+      </p>
+    </article>
+    <article class="card">
+      <div class="eyebrow">02 · Dark FBA Without Blind Trust</div>
+      <h2>Sealed orders, mathematical clearing optimality.</h2>
+      <p>
+        The distributed engine shares orders across three processes and checks multiplications before opening the clearing. The Ext5 simulator holds every share and random tape in one process. Its MAC and sacrifice checks detect inconsistencies and report the failing phase. Solana SBF checks the resulting certificate against the revealed order book.
+      </p>
+    </article>
+  </section>
+
+  <section id="fba" class="section">
+    <div class="section-head">
+      <div>
+        <div class="eyebrow">Interactive Cryptographic Explainer</div>
+        <h2>Dark FBA Uniform Clearing &amp; Farkas Optimality Check</h2>
+      </div>
+      <p class="section-note">
+        Runs exact integer uniform-price clearing, complementary slackness, and adversarial MEV tamper rejection right in your browser—mirroring <code>DarkFbaClearingCert::verify()</code> and <code>DarkFbaSound.lean</code>.
+      </p>
+    </div>
+
+    <div class="fba-shell">
+      <div class="fba-controls" role="group" aria-label="Dark FBA scenario presets">
+        <button class="chip active" data-scenario="honest" type="button">Honest Clearing (Max Volume)</button>
+        <button class="chip danger" data-scenario="mev" type="button">Tamper: MEV Underfill (In-the-Money)</button>
+        <button class="chip danger" data-scenario="unbalanced" type="button">Tamper: Unbalanced Buy/Sell Fill</button>
+        <button class="chip danger" data-scenario="bad-dual" type="button">Tamper: Forged Farkas Dual d*</button>
+      </div>
+
+      <div class="fba-grid">
+        <div class="fba-book">
+          <h3>Sealed Order Book (Revealed at Settlement)</h3>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Order</th>
+                  <th>Side</th>
+                  <th>Limit Tick</th>
+                  <th>Qty</th>
+                  <th>Settled Fill</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody id="fba-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="fba-verdict-col">
+          <div class="verdict-box" id="fba-verdict"></div>
+          <dl class="kv-list" id="fba-metrics"></dl>
+          <ul class="check-list" id="fba-checks"></ul>
+        </div>
+      </div>
+
+      <div class="callout warn">
+        <strong>Honest Privacy Boundary — Post-Clear Book Revelation:</strong>
+        Solana settlement reveals the plaintext orders, including unfilled orders, for verification. The 256-order single-packet settlement used 31,178 CU in LiteSVM. The standalone Ext5 simulation offers no process isolation for order contents.
+      </div>
+    </div>
+  </section>
+
+  <section id="coprocessors" class="section">
+    <div class="section-head">
+      <div>
+        <div class="eyebrow">Shared Bit-Table Spine</div>
+        <h2>Coprocessor &amp; Proof Architecture</h2>
+      </div>
+      <p class="section-note">
+        The workspace provers run on the CPU by default (<code>dsig-whir --features vulkan</code> provides optional GPU round-0 acceleration). The standalone <code>dsig-spine</code> library demonstrates shared bit-table openings, and <code>dsig-vulkan</code> exposes GPU kernels for differential tests and benchmarks.
+      </p>
+    </div>
+
+    <div class="arch-flow" role="tablist" aria-label="Architecture layers">
+      <button class="arch-node active" data-layer="realcrypto" role="tab" aria-selected="true" type="button">
+        <span class="tag">dsig-realcrypto</span>
+        <strong>SHA-256 · AES-GCM · P-256 · ML-DSA-65</strong>
+      </button>
+      <button class="arch-node" data-layer="darkcoord" role="tab" aria-selected="false" type="button">
+        <span class="tag">dsig-dark-coord</span>
+        <strong>Ext5 Dark FBA · Dispatch · CCE</strong>
+      </button>
+      <button class="arch-node" data-layer="spine" role="tab" aria-selected="false" type="button">
+        <span class="tag">dsig-spine · dsig-whir</span>
+        <strong>Shared Bit Table · WHIR · Twist</strong>
+      </button>
+      <button class="arch-node" data-layer="certs" role="tab" aria-selected="false" type="button">
+        <span class="tag">dsig-certs · dsig-agg</span>
+        <strong>NFA Guardrails · Farkas · XMSS</strong>
+      </button>
+      <button class="arch-node" data-layer="gpu" role="tab" aria-selected="false" type="button">
+        <span class="tag">dsig-vulkan · dsig-hypergraph</span>
+        <strong>Vulkan SPIR-V · Bonsai Tensors</strong>
+      </button>
+    </div>
+
+    <div class="arch-detail" id="arch-detail" role="tabpanel"></div>
+  </section>
+
+  <section id="benchmarks" class="section">
+    <div class="section-head">
+      <div>
+        <div class="eyebrow">Verified Measurements</div>
+        <h2>Benchmarks &amp; Formal Assurance</h2>
+      </div>
+      <p class="section-note">
+        Every number cites its exact commit, host, and measurement boundary. Unre-measured older runs are marked explicitly.
+      </p>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Workload</th>
+            <th>Config &amp; Commit</th>
+            <th>Latency / Compute</th>
+            <th>Payload / Size</th>
+            <th>Verification Ground Truth</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Ext5 simulator clear (N=64)</strong></td>
+            <td>EPYC <code>--release</code> · <code>b559cd2</code></td>
+            <td><code>712.47 ms</code></td>
+            <td><code>468 B</code> cert · <code>235 B</code> op2 ix</td>
+            <td>27/27 tests · byte-exact SBF match</td>
+          </tr>
+          <tr>
+            <td><strong>Ext5 simulator clear (N=256)</strong></td>
+            <td>EPYC <code>--release</code> · <code>b559cd2</code></td>
+            <td><code>1,023.09 ms</code></td>
+            <td><code>1,428 B</code> cert · <code>811 B</code> op2 ix</td>
+            <td>LiteSVM SBF: <code>24,999 CU</code> (op1) / <code>31,178 CU</code> (op2, <code>1,014 B</code> tx)</td>
+          </tr>
+          <tr>
+            <td><strong>AKIA NFA-Absence + XMSS Guardrail</strong></td>
+            <td><code>keygate</code> broker · <code>71e03b1</code></td>
+            <td><code>16.51 ms</code> median verify</td>
+            <td><code>~198 KiB</code> <code>KGR1</code> receipt</td>
+            <td>Lean-pinned NFA descriptor + XMSS signature</td>
+          </tr>
+          <tr>
+            <td><strong>Lean 4 Proof Library</strong></td>
+            <td><code>lean/</code> + <code>lean-real/</code> + <code>lean-arklib/</code></td>
+            <td><code>334</code> modules · <code>8,942</code> thms/lemmas</td>
+            <td><code>0 sorry</code></td>
+            <td><code>DarkFbaSound.lean</code>, <code>JointP256Opening.lean</code>, &amp; <code>WhirShipped.lean</code> pinned via <code>#guard_msgs</code></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="quickstart" class="section">
+    <div class="section-head">
+      <div>
+        <div class="eyebrow">Reproduce Locally</div>
+        <h2>Run in 3 Commands</h2>
+      </div>
+    </div>
+
+    <div class="code-stack">
+      <div class="code-card">
+        <div class="code-head">
+          <span>1. Benchmark single-process Ext5 Dark FBA + Farkas UNSAT lock (N = 16, 64, 256)</span>
+          <button class="copy-btn" data-copy="cargo run --release -p dsig-dark-coord --example bench_dark_fba_ext5" type="button">Copy</button>
+        </div>
+        <pre><code>cargo run --release -p dsig-dark-coord --example bench_dark_fba_ext5</code></pre>
+      </div>
+      <div class="code-card">
+        <div class="code-head">
+          <span>2. Execute adversarial Dark FBA tamper tests (custodian MAC tamper, MEV underfill, unbalanced fills)</span>
+          <button class="copy-btn" data-copy="cargo test --release -p dsig-dark-coord dark_fba" type="button">Copy</button>
+        </div>
+        <pre><code>cargo test --release -p dsig-dark-coord dark_fba</code></pre>
+      </div>
+      <div class="code-card">
+        <div class="code-head">
+          <span>3. Enforce Law #1 lexical AST gate &amp; cross-language Lean/Rust descriptor KATs</span>
+          <button class="copy-btn" data-copy="cargo test --release -p dsig-piop --test law1_ast_gate && cargo test --release -p dsig-satkat --test sat_kat guardrail" type="button">Copy</button>
+        </div>
+        <pre><code>cargo test --release -p dsig-piop --test law1_ast_gate &amp;&amp; cargo test --release -p dsig-satkat --test sat_kat guardrail</code></pre>
+      </div>
+    </div>
+  </section>
+
+  <section id="boundaries" class="section">
+    <div class="section-head">
+      <div>
+        <div class="eyebrow">Explicit Threat Model · Verified Limits</div>
+        <h2>Honest Threat Model &amp; Open Links</h2>
+      </div>
+    </div>
+
+    <div class="panel-grid two-col">
+      <article class="card">
+        <h3>What IS Proved &amp; Verified</h3>
+        <ul class="plain-list">
+          <li><strong>Dark FBA</strong> covers LP duality, the <code>2N+3</code> integer Farkas refutation, and algebraic checks for MAC and sacrifice failures.</li>
+          <li><strong>Descriptor semantics:</strong> SHA-256 compression, AES-128-GCM tag/plaintext, P-256 ECDSA verify (incl. linked opening), ML-DSA-65 (2-block <code>SampleInBall</code> challenge), and agent receipt checks proved in Lean and byte-pinned into Rust.</li>
+          <li><strong>Cross-language SAT KATs:</strong> The <code>dsig-satkat</code> fixtures compare Lean and Rust on honest and mutated witnesses, including an altered fifth slash-tag coordinate in the Ext5 guardrail.</li>
+        </ul>
+      </article>
+      <article class="card">
+        <h3>What Remains Open</h3>
+        <ul class="plain-list">
+          <li><strong>Hiding verifier refinement.</strong> The ideal-oracle Lean bounds cover validated eval checks through <code>SatEval</code>. Relating the Rust verifier to that model remains open.</li>
+          <li><strong>End-to-end ZK composition:</strong> Component bijections (sumcheck, BitZ masked round) exist, but no single composed simulator covers Merkle salts + Fiat–Shamir on a shipped prover.</li>
+          <li><strong>Custodian setup &amp; remaining Rust circuits:</strong> <code>dsig-dark-coord</code> assumes caller-authenticated pairwise channels for initial tape seeds (no DKG). Only Catena lowering (<code>30/2,495</code> corpus) remains in <code>OPEN_MOVES</code> (<code>notes/law1-inventory.md</code>).</li>
+        </ul>
+      </article>
+    </div>
+  </section>
+
+  <section id="constellation" class="section">
+    <div class="section-head">
+      <div>
+        <div class="eyebrow">Full Stack</div>
+        <h2>The 7-Repo Constellation</h2>
+      </div>
+    </div>
+
+    <div class="constellation-grid">
+      <a class="c-card" href="https://emberian.github.io/dreggference/">
+        <strong>dreggference</strong>
+        <span>Solana SBF dark inference marketplace, FBA1 &amp; PTJ1 fraud court</span>
+      </a>
+      <a class="c-card" href="https://emberian.github.io/hfhss/">
+        <strong>hfhss</strong>
+        <span>Dark-PoUW blind encrypted inference, Ext2 3PC &amp; 1,072 B ErasureReceipts</span>
+      </a>
+      <a class="c-card" href="https://github.com/emberian/llama-dark-pouw/tree/dark-pouw">
+        <strong>llama-dark-pouw</strong>
+        <span>Metal &amp; Vulkan GPU miner/runtime for 27B PTQ1_0 &amp; LPN-PoUW</span>
+      </a>
+      <a class="c-card current" href="#">
+        <strong>dsig-v2</strong>
+        <span>Law #1 Lean ZK coprocessors, shared bit table &amp; Ext5 Dark FBA</span>
+      </a>
+      <a class="c-card" href="https://emberian.github.io/panzk/">
+        <strong>panzk</strong>
+        <span>Pancake semantic zkVM &amp; ZK WebAuthn passkey verifier</span>
+      </a>
+      <a class="c-card" href="https://emberian.github.io/qsag/">
+        <strong>qsag</strong>
+        <span>PQ threshold signing, &lt; 4.1 ms Beam aggregation &amp; 19-chain migration</span>
+      </a>
+      <a class="c-card" href="https://github.com/emberian/keygate">
+        <strong>keygate</strong>
+        <span>Isolated credential &amp; Solana signing broker + &lt; 30 ms PQ guardrails</span>
+      </a>
+    </div>
+  </section>
+</main>
+
+<footer class="footer">
+  <span><code>dsig-v2</code> · Dual-licensed MIT OR Apache-2.0 · Zero external CDN dependencies</span>
+  <span><a href="https://github.com/emberian/dsig-v2">Source</a> · <a href="https://github.com/emberian/dsig-v2/blob/main/GROUNDING.md">Grounding</a> · <a href="https://github.com/emberian/dsig-v2/blob/main/notes/theorem-chain.md">Theorem Chain</a></span>
+</footer>
+
+<script src="app.js"></script>
+</body>
+</html>

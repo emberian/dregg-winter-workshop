@@ -1,0 +1,17 @@
+edb 5 0 1 0 0 1
+edb 5 1 4 0 1 2
+edb 5 2 3 2 0 3
+edb 5 3 2 0 0 4
+edb 5 4 6 0 0 0
+init 1 0 0 0 0 0
+init 2 0 0 0 0 0
+init 2 1 7 0 0 0
+init 2 2 0 0 0 0
+init 4 0 0 0 0 0
+init 4 1 0 0 0 0
+final 1 4 0 0 0 0
+final 2 0 0 0 0 0
+final 2 1 7 0 0 0
+final 2 2 7 0 0 0
+final 4 0 0 0 0 0
+final 4 1 0 0 0 0

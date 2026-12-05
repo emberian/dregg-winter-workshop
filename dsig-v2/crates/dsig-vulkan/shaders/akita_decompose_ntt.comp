@@ -1,0 +1,141 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Ring71 Akita tier-1 leaf witness for a general Fp column (dsig_lattice_pcs::commit::commit_fp):
+// every 64-scalar leaf ring q = row * n_col + col of `evals` (coefficients 64..70 are zero) is
+// split by ring71::decompose_balanced71_into(., 11, 6) into 6 balanced limbs in [-1023, 1024]
+// and each limb is transformed by Ring71Coeff::to_ntt (144 CRT evaluation slots).
+// Limb l of ring q lands at ring index row * (6 * n_col) + l * n_col + col of `limbs`.
+// One 64-thread workgroup per input ring.
+// Inputs >= p: err[0] += 1, err[1] = min(offending word index).
+// Tables layout (u64): c_pow[16] | g_pow[16] | omega_stages[7][64].
+
+#include "include/fp61.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Evals { uint64_t evals[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer Limbs { uint64_t limbs[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Tables { uint64_t tables[]; };
+layout(std430, set = 0, binding = 3) buffer Err { uint err[]; };
+
+layout(push_constant) uniform Push {
+    uint rings;
+    uint n_col;
+    uint pad0;
+    uint pad1;
+} pc;
+
+const uint LIMBS = 6u;
+const int64_t HALF_P = int64_t((FP_P - 1ul) / 2ul);
+
+shared uint64_t raw[64];
+shared uint64_t lo[128];
+shared uint64_t hi[16];
+
+uint rev7(uint i) {
+    return bitfieldReverse(i) >> 25;
+}
+
+uint rev4(uint i) {
+    return bitfieldReverse(i) >> 28;
+}
+
+uint64_t fp_from_signed(int64_t x) {
+    return x >= 0l ? uint64_t(x) : FP_P - uint64_t(-x);
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint q = gl_WorkGroupID.x;
+    if (q >= pc.rings) {
+        return;
+    }
+
+    uint idx = q * 64u + t;
+    uint64_t v = evals[idx];
+    if (v >= FP_P) {
+        atomicAdd(err[0], 1u);
+        atomicMin(err[1], idx);
+        v = 0ul;
+    }
+
+    // Centered lift in (-p/2, p/2] and balanced base-2^11 decomposition into 6 limbs.
+    int64_t cur = v <= uint64_t(HALF_P) ? int64_t(v) : -int64_t(FP_P - v);
+    uint64_t d_limb[LIMBS];
+    [[unroll]] for (uint l = 0u; l < LIMBS; ++l) {
+        int64_t rem = cur & 2047l;
+        if (rem > 1024l) {
+            rem -= 2048l;
+        }
+        cur = (cur - rem) >> 11;
+        d_limb[l] = fp_from_signed(rem);
+    }
+
+    uint row = q / pc.n_col;
+    uint col = q % pc.n_col;
+    uint r7_t = rev7(t);
+    uint r7_t64 = rev7(64u + t);
+
+    for (uint l = 0u; l < LIMBS; ++l) {
+        uint64_t lv = d_limb[l];
+        raw[t] = lv;
+        lo[r7_t] = lv;
+        lo[r7_t64] = 0ul;
+        barrier();
+
+        [[unroll]] for (uint s = 0u; s < 7u; ++s) {
+            uint half_len = 1u << s;
+            uint len = half_len << 1;
+            uint base = (t / half_len) * len;
+            uint j = t % half_len;
+            uint64_t u = lo[base + j];
+            uint64_t wv = fp_mul(lo[base + j + half_len], tables[32u + 64u * s + j]);
+            barrier();
+            lo[base + j] = fp_add(u, wv);
+            lo[base + j + half_len] = fp_sub(u, wv);
+            barrier();
+        }
+
+        if (t < 16u) {
+            uint64_t acc = raw[t];
+            acc = fp_add(acc, fp_mul(raw[16u + t], tables[1u]));
+            acc = fp_add(acc, fp_mul(raw[32u + t], tables[2u]));
+            acc = fp_add(acc, fp_mul(raw[48u + t], tables[3u]));
+            hi[rev4(t)] = fp_mul(acc, tables[16u + t]);
+        }
+        barrier();
+
+        [[unroll]] for (uint s = 0u; s < 4u; ++s) {
+            uint half_len = 1u << s;
+            uint len = half_len << 1;
+            uint64_t u = 0ul;
+            uint64_t wv = 0ul;
+            uint base = 0u;
+            uint j = 0u;
+            if (t < 8u) {
+                base = (t / half_len) * len;
+                j = t % half_len;
+                u = hi[base + j];
+                wv = fp_mul(hi[base + j + half_len], tables[32u + 64u * s + j]);
+            }
+            barrier();
+            if (t < 8u) {
+                hi[base + j] = fp_add(u, wv);
+                hi[base + j + half_len] = fp_sub(u, wv);
+            }
+            barrier();
+        }
+
+        uint out_ring = row * (LIMBS * pc.n_col) + l * pc.n_col + col;
+        uint base_out = out_ring * 144u;
+        limbs[base_out + t] = lo[t];
+        limbs[base_out + 64u + t] = lo[64u + t];
+        if (t < 16u) {
+            limbs[base_out + 128u + t] = hi[t];
+        }
+        barrier();
+    }
+}

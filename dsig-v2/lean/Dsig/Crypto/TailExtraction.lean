@@ -1,0 +1,550 @@
+/-!
+# `Dsig.Crypto.TailExtraction` — the extraction loss of a JL-bounded fold in the exact-l2 tail
+
+The tail of `crates/dsig-lattice-pcs/src/tail.rs` folds `z = sum_b x^(k_b) u_b` without
+decomposing, and bounds the committed input `u` by a JL projection. Given accepting transcripts,
+the extractor has the committed blocks `u_b` (with `||u_b||_2 <= U_b` from the modular JL lemma) and
+the accepted output `z` (with `||z||_2 <= Z`, checked by the verifier or by the next projection).
+Both `z` and `sum_b x^(k_b) u_b` open the folded commitment, so their difference `w` is in the kernel
+of the commitment matrix: it is either zero, or a Module-SIS solution. This file bounds its norm.
+
+Elements are coefficient lifts in `Z[X] / (X^m - eps)`: `eps = -1, m = 64` for the shipped ring,
+`eps = 1, m = 71` for `Phi_71` (the product of lifts in `Z[X] / (X^71 - 1)` reduces to the product in
+`Z[X] / Phi_71`, and the Euclidean norm of a lift bounds the canonical norm of the element). Vectors
+are `Nat → Int`, read on `[0, m)`; norms are kept squared and bounds are integers, so no square
+roots appear.
+
+* `minkowski`: `||a||^2 <= A^2`, `||b||^2 <= B^2` give `||a + b||^2 <= (A + B)^2`.
+* `sq_shift`: a signed cyclic shift (multiplication by `X^j`) preserves the l2 norm.
+* `young`: `||x * v||_2 <= ||x||_1 ||v||_2` for the signed cyclic product.
+* `l1_conv_le`: `||x * y||_1 <= ||x||_1 ||y||_1`, so `||x^k||_1 <= ||x||_1^k`.
+* `fold_residual_bound`: `||z - sum_b x^(k_b) u_b||_2 <= Z + sum_b L_b U_b` when
+  `||x^(k_b)||_1 <= L_b`. With `U_b <= 16 B_in / sqrt 30` (JL) and `L_b = ||x||_1^(k_b)`, this is
+  the norm `tail.rs`'s `sis_bound_sq` charges; the challenge enters only through `||x||_1`.
+* `fold_residual_pow_bound`: the same with the powers computed by `cpow`, `L_b = L^(k_b)`.
+
+What this does not prove: the modular JL lemma (cited: [BS23, Lemma 2.2], from [GHL21]); the
+extractor's rewinding; and the rounds before the tail, which keep the shipped protocol's
+Vandermonde-relaxed extraction (every tail fold, the first included, has a projected input). For
+`Phi_71` the norm here is the lift norm; `tail.rs` prices Module-SIS in that geometry.
+-/
+
+namespace Dsig.Crypto.TailExtraction
+
+set_option autoImplicit false
+
+/-! ## Finite sums -/
+
+/-- `sum_(i < n) f i`. -/
+def sumR : Nat → (Nat → Int) → Int
+  | 0, _ => 0
+  | n + 1, f => sumR n f + f n
+
+@[simp] theorem sumR_zero (f : Nat → Int) : sumR 0 f = 0 := rfl
+@[simp] theorem sumR_succ (n : Nat) (f : Nat → Int) : sumR (n + 1) f = sumR n f + f n := rfl
+
+theorem sumR_const_zero (n : Nat) : sumR n (fun _ => 0) = 0 := by
+  induction n with
+  | zero => rfl
+  | succ n ih => simp [ih]
+
+theorem mul_self_nonneg (a : Int) : 0 ≤ a * a := by
+  rw [← Int.natAbs_mul_self']
+  exact Int.mul_nonneg (Int.natCast_nonneg _) (Int.natCast_nonneg _)
+
+theorem eq_zero_of_mul_self (a : Int) (h : a * a = 0) : a = 0 :=
+  (Int.mul_eq_zero.mp h).elim id id
+
+theorem sumR_congr (n : Nat) (f g : Nat → Int) (h : ∀ i, i < n → f i = g i) : sumR n f = sumR n g := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    simp only [sumR_succ]
+    rw [ih (fun i hi => h i (by omega)), h n (by omega)]
+
+theorem sumR_add (n : Nat) (f g : Nat → Int) : sumR n (fun i => f i + g i) = sumR n f + sumR n g := by
+  induction n with
+  | zero => rfl
+  | succ n ih => simp only [sumR_succ, ih]; omega
+
+theorem sumR_neg (n : Nat) (f : Nat → Int) : sumR n (fun i => -f i) = -sumR n f := by
+  induction n with
+  | zero => rfl
+  | succ n ih => simp only [sumR_succ, ih]; omega
+
+theorem sumR_mul_left (n : Nat) (c : Int) (f : Nat → Int) : sumR n (fun i => c * f i) = c * sumR n f := by
+  induction n with
+  | zero => simp
+  | succ n ih => simp only [sumR_succ, ih, Int.mul_add]
+
+theorem sumR_mul_right (n : Nat) (c : Int) (f : Nat → Int) : sumR n (fun i => f i * c) = sumR n f * c := by
+  induction n with
+  | zero => simp
+  | succ n ih => simp only [sumR_succ, ih, Int.add_mul]
+
+theorem sumR_le (n : Nat) (f g : Nat → Int) (h : ∀ i, i < n → f i ≤ g i) : sumR n f ≤ sumR n g := by
+  induction n with
+  | zero => exact Int.le_refl 0
+  | succ n ih =>
+    simp only [sumR_succ]
+    exact Int.add_le_add (ih (fun i hi => h i (by omega))) (h n (by omega))
+
+theorem sumR_nonneg (n : Nat) (f : Nat → Int) (h : ∀ i, i < n → 0 ≤ f i) : 0 ≤ sumR n f := by
+  have := sumR_le n (fun _ => 0) f h
+  rw [sumR_const_zero] at this
+  exact this
+
+/-- A nonnegative term is at most the sum. -/
+theorem term_le_sumR (n : Nat) (f : Nat → Int) (h : ∀ i, i < n → 0 ≤ f i) (k : Nat) (hk : k < n) :
+    f k ≤ sumR n f := by
+  induction n with
+  | zero => omega
+  | succ n ih =>
+    simp only [sumR_succ]
+    by_cases hkn : k = n
+    · subst hkn
+      have := sumR_nonneg k f (fun i hi => h i (by omega))
+      omega
+    · have := ih (fun i hi => h i (by omega)) (by omega)
+      have := h n (by omega)
+      omega
+
+/-- `sum_(i < a + b) f i = sum_(i < a) f i + sum_(i < b) f (a + i)`. -/
+theorem sumR_split (a b : Nat) (f : Nat → Int) : sumR (a + b) f = sumR a f + sumR b (fun i => f (a + i)) := by
+  induction b with
+  | zero => simp
+  | succ b ih =>
+    rw [← Nat.add_assoc, sumR_succ, ih, sumR_succ]
+    omega
+
+/-- Exchange of a double sum. -/
+theorem sumR_comm (n m : Nat) (f : Nat → Nat → Int) :
+    sumR n (fun i => sumR m (fun j => f i j)) = sumR m (fun j => sumR n (fun i => f i j)) := by
+  induction n with
+  | zero => simp only [sumR_zero]; exact (sumR_const_zero m).symm
+  | succ n ih =>
+    simp only [sumR_succ]
+    rw [ih, sumR_add]
+
+/-! ## Squared norms and inner products -/
+
+/-- `||v||_2^2` over `[0, m)`. -/
+def sq (m : Nat) (v : Nat → Int) : Int := sumR m (fun i => v i * v i)
+
+/-- `<a, b>` over `[0, m)`. -/
+def ip (m : Nat) (a b : Nat → Int) : Int := sumR m (fun i => a i * b i)
+
+theorem sq_nonneg (m : Nat) (v : Nat → Int) : 0 ≤ sq m v :=
+  sumR_nonneg m _ (fun i _ => mul_self_nonneg (v i))
+
+theorem sq_add (m : Nat) (a b : Nat → Int) :
+    sq m (fun i => a i + b i) = sq m a + sq m b + 2 * ip m a b := by
+  unfold sq ip
+  have : ∀ i, (a i + b i) * (a i + b i) = a i * a i + b i * b i + 2 * (a i * b i) := by
+    intro i; simp only [Int.add_mul, Int.mul_add, Int.two_mul, Int.mul_comm (b i) (a i)]; omega
+  rw [sumR_congr m _ _ (fun i _ => this i), sumR_add, sumR_add, sumR_mul_left]
+
+theorem sq_smul (m : Nat) (c : Int) (v : Nat → Int) : sq m (fun i => c * v i) = c * c * sq m v := by
+  unfold sq
+  rw [← sumR_mul_left]
+  apply sumR_congr
+  intro i _
+  simp only [Int.mul_assoc, Int.mul_left_comm (v i) c]
+
+theorem sq_neg (m : Nat) (v : Nat → Int) : sq m (fun i => -v i) = sq m v := by
+  unfold sq
+  apply sumR_congr
+  intro i _
+  simp [Int.neg_mul_neg]
+
+/-- `2 A B <a, b> <= B^2 ||a||^2 + A^2 ||b||^2`, from `||B a - A b||^2 >= 0`. -/
+theorem two_mul_ip_le (m : Nat) (A B : Int) (a b : Nat → Int) :
+    2 * (A * B) * ip m a b ≤ B * B * sq m a + A * A * sq m b := by
+  have h := sq_nonneg m (fun i => B * a i + (-A) * b i)
+  rw [sq_add, sq_smul, sq_smul] at h
+  have hip : ip m (fun i => B * a i) (fun i => -A * b i) = -(A * B) * ip m a b := by
+    unfold ip
+    rw [← sumR_mul_left]
+    apply sumR_congr
+    intro i _
+    simp only [Int.neg_mul, Int.mul_neg, Int.neg_inj]
+    simp only [Int.mul_assoc, Int.mul_left_comm (a i) A, Int.mul_left_comm B A]
+  rw [hip] at h
+  have hAA : -A * -A = A * A := Int.neg_mul_neg A A
+  rw [hAA] at h
+  have e : 2 * (-(A * B) * ip m a b) = -(2 * (A * B) * ip m a b) := by
+    simp only [Int.neg_mul, Int.mul_neg, Int.mul_assoc]
+  omega
+
+/-- If `||a||^2 <= 0` the inner product with anything vanishes. -/
+theorem ip_eq_zero_of_sq_nonpos (m : Nat) (a b : Nat → Int) (h : sq m a ≤ 0) : ip m a b = 0 := by
+  unfold ip
+  have hz : ∀ i, i < m → a i = 0 := by
+    intro i hi
+    have hle := term_le_sumR m (fun i => a i * a i) (fun i _ => mul_self_nonneg (a i)) i hi
+    have h0 : a i * a i = 0 := by
+      have := mul_self_nonneg (a i)
+      unfold sq at h
+      omega
+    exact eq_zero_of_mul_self _ h0
+  have : sumR m (fun i => a i * b i) = sumR m (fun _ => 0) := sumR_congr m _ _ (fun i hi => by simp [hz i hi])
+  rw [this, sumR_const_zero]
+
+/-- `<a, b> <= A B` when `||a|| <= A` and `||b|| <= B`. -/
+theorem ip_le (m : Nat) (A B : Int) (a b : Nat → Int) (hA : 0 ≤ A) (hB : 0 ≤ B)
+    (ha : sq m a ≤ A * A) (hb : sq m b ≤ B * B) : ip m a b ≤ A * B := by
+  by_cases hA0 : A = 0
+  · subst hA0
+    have := ip_eq_zero_of_sq_nonpos m a b (by simpa using ha)
+    simp [this]
+  by_cases hB0 : B = 0
+  · subst hB0
+    have := ip_eq_zero_of_sq_nonpos m b a (by simpa using hb)
+    have hc : ip m a b = ip m b a := by
+      unfold ip; apply sumR_congr; intro i _; exact Int.mul_comm _ _
+    simp [hc, this]
+  have hpos : 0 < A * B := Int.mul_pos (by omega) (by omega)
+  have key := two_mul_ip_le m A B a b
+  have h1 : B * B * sq m a ≤ B * B * (A * A) := Int.mul_le_mul_of_nonneg_left ha (mul_self_nonneg B)
+  have h2 : A * A * sq m b ≤ A * A * (B * B) := Int.mul_le_mul_of_nonneg_left hb (mul_self_nonneg A)
+  have e : B * B * (A * A) + A * A * (B * B) = (2 * (A * B)) * (A * B) := by
+    rw [show B * B * (A * A) = (A * B) * (A * B) by ac_rfl, show A * A * (B * B) = (A * B) * (A * B) by ac_rfl,
+      Int.mul_assoc 2, Int.two_mul]
+  have hlt : 2 * (A * B) * ip m a b ≤ (2 * (A * B)) * (A * B) := by omega
+  exact Int.le_of_mul_le_mul_left hlt (by omega)
+
+/-- Minkowski, squared: `||a + b||^2 <= (A + B)^2`. -/
+theorem minkowski (m : Nat) (A B : Int) (a b : Nat → Int) (hA : 0 ≤ A) (hB : 0 ≤ B)
+    (ha : sq m a ≤ A * A) (hb : sq m b ≤ B * B) : sq m (fun i => a i + b i) ≤ (A + B) * (A + B) := by
+  rw [sq_add]
+  have := ip_le m A B a b hA hB ha hb
+  have e : (A + B) * (A + B) = A * A + B * B + 2 * (A * B) := by
+    simp only [Int.add_mul, Int.mul_add, Int.two_mul, Int.mul_comm B A]; omega
+  rw [e]
+  omega
+
+/-! ## Sums of vectors -/
+
+/-- `sum_(j < n) w_j`, coordinatewise. -/
+def vsum (n : Nat) (w : Nat → Nat → Int) : Nat → Int := fun i => sumR n (fun j => w j i)
+
+theorem minkowski_sum (m n : Nat) (w : Nat → Nat → Int) (A : Nat → Int)
+    (hA : ∀ j, j < n → 0 ≤ A j) (hw : ∀ j, j < n → sq m (w j) ≤ A j * A j) :
+    sq m (vsum n w) ≤ sumR n A * sumR n A := by
+  induction n with
+  | zero =>
+    unfold sq vsum
+    simp only [sumR_zero, Int.mul_zero]
+    exact Int.le_of_eq (sumR_const_zero m)
+  | succ n ih =>
+    have hs : vsum (n + 1) w = fun i => vsum n w i + w n i := by
+      funext i; rfl
+    rw [hs, sumR_succ]
+    exact minkowski m _ _ _ _ (sumR_nonneg n A (fun j hj => hA j (by omega))) (hA n (by omega))
+      (ih (fun j hj => hA j (by omega)) (fun j hj => hw j (by omega))) (hw n (by omega))
+
+/-! ## The signed cyclic product -/
+
+/-- Multiplication by `X^j` in `Z[X] / (X^m - eps)`, for `j < m`: coefficient `i` of `X^j v`. -/
+def shift (m : Nat) (eps : Int) (j : Nat) (v : Nat → Int) : Nat → Int := fun i =>
+  if j ≤ i then v (i - j) else eps * v (i + m - j)
+
+/-- `sum_(i < m) phi (X^j v)_i = sum_(i < m) phi v_i` for an even `phi` and `eps = +-1`. -/
+theorem sumR_shift (m : Nat) (eps : Int) (heps : eps = 1 ∨ eps = -1) (j : Nat) (hj : j < m) (v : Nat → Int)
+    (phi : Int → Int) (hphi : ∀ t, phi (-t) = phi t) :
+    sumR m (fun i => phi (shift m eps j v i)) = sumR m (fun i => phi (v i)) := by
+  have hphi' : ∀ t, phi (eps * t) = phi t := by
+    intro t; rcases heps with h | h <;> simp [h, hphi]
+  have L : sumR m (fun i => phi (shift m eps j v i))
+      = sumR j (fun i => phi (shift m eps j v i)) + sumR (m - j) (fun i => phi (shift m eps j v (j + i))) := by
+    have := sumR_split j (m - j) (fun i => phi (shift m eps j v i))
+    rwa [show j + (m - j) = m by omega] at this
+  have R : sumR m (fun i => phi (v i))
+      = sumR (m - j) (fun i => phi (v i)) + sumR j (fun i => phi (v (m - j + i))) := by
+    have := sumR_split (m - j) j (fun i => phi (v i))
+    rwa [show m - j + j = m by omega] at this
+  -- The first `j` coefficients wrap: `(X^j v)_i = eps v_(i + m - j)` for `i < j`.
+  have h1 : sumR j (fun i => phi (shift m eps j v i)) = sumR j (fun i => phi (v (m - j + i))) := by
+    apply sumR_congr; intro i hi
+    simp only [shift, show ¬ j ≤ i by omega, ite_false, hphi']
+    congr 2; omega
+  have h2 : sumR (m - j) (fun i => phi (shift m eps j v (j + i))) = sumR (m - j) (fun i => phi (v i)) := by
+    apply sumR_congr; intro i _
+    simp only [shift, show j ≤ j + i by omega, ite_true]
+    congr 2; omega
+  rw [L, R, h1, h2]
+  omega
+
+theorem sq_shift (m : Nat) (eps : Int) (heps : eps = 1 ∨ eps = -1) (j : Nat) (hj : j < m) (v : Nat → Int) :
+    sq m (shift m eps j v) = sq m v :=
+  sumR_shift m eps heps j hj v (fun t => t * t) (fun t => Int.neg_mul_neg t t)
+
+/-- The product `x * v` in `Z[X] / (X^m - eps)`: `sum_(j < m) x_j X^j v`. -/
+def conv (m : Nat) (eps : Int) (x v : Nat → Int) : Nat → Int :=
+  vsum m (fun j i => x j * shift m eps j v i)
+
+/-- `||x||_1` over `[0, m)`. -/
+def l1 (m : Nat) (x : Nat → Int) : Int := sumR m (fun i => (x i).natAbs)
+
+theorem l1_nonneg (m : Nat) (x : Nat → Int) : 0 ≤ l1 m x :=
+  sumR_nonneg m _ (fun _ _ => Int.natCast_nonneg _)
+
+/-- Young's inequality, squared: `||x * v||^2 <= (||x||_1 V)^2` when `||v||^2 <= V^2`. -/
+theorem young (m : Nat) (eps : Int) (heps : eps = 1 ∨ eps = -1) (x v : Nat → Int) (V : Int) (hV : 0 ≤ V)
+    (hv : sq m v ≤ V * V) : sq m (conv m eps x v) ≤ (l1 m x * V) * (l1 m x * V) := by
+  have h := minkowski_sum m m (fun j i => x j * shift m eps j v i) (fun j => (x j).natAbs * V)
+    (fun j _ => Int.mul_nonneg (Int.natCast_nonneg _) hV)
+    (fun j hj => by
+      show sq m (fun i => x j * shift m eps j v i) ≤ _
+      rw [sq_smul, sq_shift m eps heps j hj]
+      have ha : ((x j).natAbs : Int) * (x j).natAbs = x j * x j := Int.natAbs_mul_self' (x j)
+      have e : ((x j).natAbs : Int) * V * ((x j).natAbs * V) = x j * x j * (V * V) := by
+        rw [← ha]; simp only [Int.mul_assoc, Int.mul_left_comm V]
+      rw [e]
+      exact Int.mul_le_mul_of_nonneg_left hv (mul_self_nonneg _))
+  unfold conv
+  rw [sumR_mul_right] at h
+  exact h
+
+/-- `|sum f| <= sum |f|`. -/
+theorem natAbs_sumR_le (n : Nat) (f : Nat → Int) : ((sumR n f).natAbs : Int) ≤ sumR n (fun i => (f i).natAbs) := by
+  induction n with
+  | zero => simp
+  | succ n ih =>
+    simp only [sumR_succ]
+    have := Int.natAbs_add_le (sumR n f) (f n)
+    omega
+
+/-- `||x * y||_1 <= ||x||_1 ||y||_1`. -/
+theorem l1_conv_le (m : Nat) (eps : Int) (heps : eps = 1 ∨ eps = -1) (x y : Nat → Int) :
+    l1 m (conv m eps x y) ≤ l1 m x * l1 m y := by
+  unfold l1 conv vsum
+  have step : ∀ i, (((sumR m (fun j => x j * shift m eps j y i))).natAbs : Int)
+      ≤ sumR m (fun j => ((x j).natAbs : Int) * (shift m eps j y i).natAbs) := by
+    intro i
+    refine Int.le_trans (natAbs_sumR_le m _) (Int.le_of_eq ?_)
+    apply sumR_congr; intro j _
+    rw [Int.natAbs_mul]; simp
+  refine Int.le_trans (sumR_le m _ _ (fun i _ => step i)) ?_
+  rw [sumR_comm]
+  refine Int.le_of_eq ?_
+  rw [← sumR_mul_right]
+  apply sumR_congr; intro j hj
+  rw [sumR_mul_left]
+  congr 1
+  exact sumR_shift m eps heps j hj y (fun t => (t.natAbs : Int)) (fun t => by simp)
+
+/-- `x^k` in `Z[X] / (X^m - eps)`. -/
+def cpow (m : Nat) (eps : Int) (x : Nat → Int) : Nat → Nat → Int
+  | 0 => fun i => if i = 0 then 1 else 0
+  | k + 1 => conv m eps x (cpow m eps x k)
+
+theorem l1_cpow_le (m : Nat) (hm : 0 < m) (eps : Int) (heps : eps = 1 ∨ eps = -1) (x : Nat → Int) (L : Int)
+    (hx : l1 m x ≤ L) : ∀ k, l1 m (cpow m eps x k) ≤ L ^ k
+  | 0 => by
+    unfold l1 cpow
+    have : sumR m (fun i => ((if i = 0 then (1 : Int) else 0).natAbs : Int)) = 1 := by
+      obtain ⟨m', rfl⟩ : ∃ m', m = m' + 1 := ⟨m - 1, by omega⟩
+      rw [Nat.add_comm, sumR_split]
+      have h0 : sumR m' (fun i => ((if 1 + i = 0 then (1 : Int) else 0).natAbs : Int)) = 0 := by
+        clear hm hx
+        induction m' with
+        | zero => rfl
+        | succ m' ih => simp only [sumR_succ, ih]; simp
+      rw [h0]; rfl
+    rw [this]; simp
+  | k + 1 => by
+    show l1 m (conv m eps x (cpow m eps x k)) ≤ L ^ (k + 1)
+    refine Int.le_trans (l1_conv_le m eps heps x _) ?_
+    rw [Int.pow_succ, Int.mul_comm (L ^ k) L]
+    exact Int.mul_le_mul hx (l1_cpow_le m hm eps heps x L hx k) (l1_nonneg m _) (Int.le_trans (l1_nonneg m x) hx)
+
+/-! ## The fold residual -/
+
+/-- **The extraction loss of one fold.** If `||z|| <= Z`, `||u_b|| <= U_b` and `||p_b||_1 <= L_b`
+for `b < a`, then `||z - sum_b p_b * u_b||_2 <= Z + sum_b L_b U_b`. Here `p_b = x^(k_b)`, `u_b` the
+committed blocks bound by the JL projection, `z` the accepted fold output: the right-hand side is the
+Module-SIS norm at which the two openings of the folded commitment must agree. -/
+theorem fold_residual_bound (m : Nat) (eps : Int) (heps : eps = 1 ∨ eps = -1) (a : Nat)
+    (z : Nat → Int) (p u : Nat → Nat → Int) (Z : Int) (U L : Nat → Int)
+    (hZ0 : 0 ≤ Z) (hz : sq m z ≤ Z * Z)
+    (hU0 : ∀ b, b < a → 0 ≤ U b) (hu : ∀ b, b < a → sq m (u b) ≤ U b * U b)
+    (hp : ∀ b, b < a → l1 m (p b) ≤ L b) :
+    sq m (fun i => z i - sumR a (fun b => conv m eps (p b) (u b) i))
+      ≤ (Z + sumR a (fun b => L b * U b)) * (Z + sumR a (fun b => L b * U b)) := by
+  -- The residual as one sum of `a + 1` vectors: `z`, then `-(p_b * u_b)`.
+  let w : Nat → Nat → Int := fun j i => if j = 0 then z i else -conv m eps (p (j - 1)) (u (j - 1)) i
+  let A : Nat → Int := fun j => if j = 0 then Z else L (j - 1) * U (j - 1)
+  have hres : (fun i => z i - sumR a (fun b => conv m eps (p b) (u b) i)) = vsum (1 + a) w := by
+    funext i
+    unfold vsum
+    rw [sumR_split]
+    have e0 : sumR 1 (fun j => w j i) = z i := by simp [w]
+    have e1 : sumR a (fun j => w (1 + j) i) = -sumR a (fun b => conv m eps (p b) (u b) i) := by
+      rw [← sumR_neg]; apply sumR_congr; intro j _
+      simp only [w, show 1 + j ≠ 0 by omega, ite_false, show 1 + j - 1 = j by omega]
+    rw [e0, e1]; omega
+  have hsum : sumR (1 + a) A = Z + sumR a (fun b => L b * U b) := by
+    rw [sumR_split]
+    have e0 : sumR 1 A = Z := by simp [A]
+    have e1 : sumR a (fun j => A (1 + j)) = sumR a (fun b => L b * U b) := by
+      apply sumR_congr; intro j _
+      simp only [A, show 1 + j ≠ 0 by omega, ite_false, show 1 + j - 1 = j by omega]
+    rw [e0, e1]
+  rw [hres, ← hsum]
+  apply minkowski_sum
+  · intro j hj
+    by_cases h0 : j = 0
+    · simp [A, h0, hZ0]
+    · simp only [A, h0, ↓reduceIte]
+      have hL : 0 ≤ L (j - 1) := Int.le_trans (l1_nonneg m _) (hp (j - 1) (by omega))
+      exact Int.mul_nonneg hL (hU0 (j - 1) (by omega))
+  · intro j hj
+    by_cases h0 : j = 0
+    · simp only [w, A, h0, ↓reduceIte]
+      exact hz
+    · simp only [w, A, h0, ↓reduceIte]
+      rw [sq_neg]
+      have hb : j - 1 < a := by omega
+      have hy := young m eps heps (p (j - 1)) (u (j - 1)) (U (j - 1)) (hU0 _ hb) (hu _ hb)
+      have hl := hp _ hb
+      have hl0 := l1_nonneg m (p (j - 1))
+      have hU := hU0 _ hb
+      have hmono : l1 m (p (j - 1)) * U (j - 1) ≤ L (j - 1) * U (j - 1) := Int.mul_le_mul_of_nonneg_right hl hU
+      have hn : 0 ≤ l1 m (p (j - 1)) * U (j - 1) := Int.mul_nonneg hl0 hU
+      exact Int.le_trans hy (Int.mul_le_mul hmono hmono hn (Int.le_trans hn hmono))
+
+/-- `fold_residual_bound` for the fold `z = sum_b x^(a-1-b) u_b` of `lab.rs` / `tail.rs`, with the
+powers computed in the ring and `||x||_1 <= L`: the loss is `Z + sum_b L^(a-1-b) U_b`. -/
+theorem fold_residual_pow_bound (m : Nat) (hm : 0 < m) (eps : Int) (heps : eps = 1 ∨ eps = -1) (a : Nat)
+    (x z : Nat → Int) (u : Nat → Nat → Int) (Z L : Int) (U : Nat → Int)
+    (hZ0 : 0 ≤ Z) (hz : sq m z ≤ Z * Z) (hx : l1 m x ≤ L)
+    (hU0 : ∀ b, b < a → 0 ≤ U b) (hu : ∀ b, b < a → sq m (u b) ≤ U b * U b) :
+    sq m (fun i => z i - sumR a (fun b => conv m eps (cpow m eps x (a - 1 - b)) (u b) i))
+      ≤ (Z + sumR a (fun b => L ^ (a - 1 - b) * U b)) * (Z + sumR a (fun b => L ^ (a - 1 - b) * U b)) :=
+  fold_residual_bound m eps heps a z (fun b => cpow m eps x (a - 1 - b)) u Z U (fun b => L ^ (a - 1 - b))
+    hZ0 hz hU0 hu (fun b _ => l1_cpow_le m hm eps heps x L hx (a - 1 - b))
+
+/-! ## The tail's parameters
+
+The arity-2 tail folds of `tail.rs` (`z = x u_0 + u_1`) with every block bound by the projection's
+`U`: the loss is `Z + (L + 1) U`, where `L = 68` for the `Phi_71` challenges (34 coefficients in
+`{+-1, +-2}`) and `L = 16` for the shipped ring's (16 coefficients `+-1`). `tail.rs`'s
+`chal_weight(L, 2) = L + 1` is this factor. -/
+
+theorem arity2_residual_bound (m : Nat) (hm : 0 < m) (eps : Int) (heps : eps = 1 ∨ eps = -1)
+    (x z : Nat → Int) (u : Nat → Nat → Int) (Z L U : Int)
+    (hZ0 : 0 ≤ Z) (hz : sq m z ≤ Z * Z) (hx : l1 m x ≤ L) (hU0 : 0 ≤ U)
+    (hu : ∀ b, b < 2 → sq m (u b) ≤ U * U) :
+    sq m (fun i => z i - sumR 2 (fun b => conv m eps (cpow m eps x (2 - 1 - b)) (u b) i))
+      ≤ (Z + (L + 1) * U) * (Z + (L + 1) * U) := by
+  have h := fold_residual_pow_bound m hm eps heps 2 x z u Z L (fun _ => U) hZ0 hz hx (fun _ _ => hU0) hu
+  have e : sumR 2 (fun b => L ^ (2 - 1 - b) * U) = (L + 1) * U := by
+    simp only [sumR_succ, sumR_zero, show 2 - 1 - 0 = 1 by rfl, show 2 - 1 - 1 = 0 by rfl, Int.pow_succ,
+      Int.pow_zero, Int.one_mul, Int.add_mul]
+    omega
+  rw [e] at h
+  exact h
+
+/-! ## Outer-committed LaBRADOR Cauchy-Schwarz residual & pre-tail relaxed two-transcript binding
+
+1. `outer_lab_fold_residual_bound`: when folding `a` blocks `u_0, ..., u_{a-1}` with `||u_b||_2 <= U_b`,
+   total squared norm `sum_b U_b^2 <= U_tot^2`, and challenge `l_1` bounds `||c_b||_1 <= L_b` with
+   `sum_b L_b^2 <= L_tot^2`, Cauchy-Schwarz (`ip_le`) tightens `fold_residual_bound` to
+   `||z - sum_b c_b u_b||_2 <= Z + L_tot * U_tot` (matching `outer_lab::outer_lab_sis_bound_sq`
+   with `L_0 = 1`, `L_b = 46` for `b >= 1`, `L_tot^2 = 1 + (a - 1) * 46^2`).
+2. `relaxed_two_transcript_binding_bound`: for the 2-tier `Ring71` PCS leaf matrix `A`, two
+   relaxed openings `(d, f)` and `(d', f')` extracted from rewinding row challenge `c_k` satisfy
+   `||d||_1, ||d'||_1 <= 2 L` and `||f||_2, ||f'||_2 <= 2 B_ext`, so their kernel difference
+   `d' * f - d * f'` satisfies `||d' * f - d * f'||_2 <= 8 L B_ext` (matching `params.rs`'s
+   `beta_a_sq = (8 * 46 * b_ext)^2`).
+3. `sisRankOk71`: exact conservative integer criterion matching `ring71::sis_rank_ring71`
+   (`delta_0 <= 1.0045`, `>= 128`-bit Module-SIS security). -/
+
+/-- **Cauchy-Schwarz block-fold residual bound.** If `sum_b L_b^2 <= L_tot^2` and
+`sum_b U_b^2 <= U_tot^2`, then `||z - sum_b c_b u_b||_2^2 <= (Z + L_tot * U_tot)^2`. -/
+theorem outer_lab_fold_residual_bound (m : Nat) (eps : Int) (heps : eps = 1 ∨ eps = -1) (a : Nat)
+    (z : Nat → Int) (c u : Nat → Nat → Int) (Z L_tot U_tot : Int) (U L : Nat → Int)
+    (hZ0 : 0 ≤ Z) (hz : sq m z ≤ Z * Z)
+    (hLtot0 : 0 ≤ L_tot) (hUtot0 : 0 ≤ U_tot)
+    (hL0 : ∀ b, b < a → 0 ≤ L b) (hc : ∀ b, b < a → l1 m (c b) ≤ L b)
+    (hU0 : ∀ b, b < a → 0 ≤ U b) (hu : ∀ b, b < a → sq m (u b) ≤ U b * U b)
+    (hLsq : sq a L ≤ L_tot * L_tot) (hUsq : sq a U ≤ U_tot * U_tot) :
+    sq m (fun i => z i - sumR a (fun b => conv m eps (c b) (u b) i))
+      ≤ (Z + L_tot * U_tot) * (Z + L_tot * U_tot) := by
+  have hres := fold_residual_bound m eps heps a z c u Z U L hZ0 hz hU0 hu hc
+  have hcs : sumR a (fun b => L b * U b) ≤ L_tot * U_tot :=
+    ip_le a L_tot U_tot L U hLtot0 hUtot0 hLsq hUsq
+  have hsum0 : 0 ≤ sumR a (fun b => L b * U b) :=
+    sumR_nonneg a _ (fun b hb => Int.mul_nonneg (hL0 b hb) (hU0 b hb))
+  have hmono : Z + sumR a (fun b => L b * U b) ≤ Z + L_tot * U_tot := by omega
+  have hnn : 0 ≤ Z + sumR a (fun b => L b * U b) := by omega
+  exact Int.le_trans hres (Int.mul_le_mul hmono hmono hnn (Int.le_trans hnn hmono))
+
+/-- **Pre-tail relaxed two-transcript binding bound (`8 L B_ext`).**
+Given two relaxed openings `(d, f)` and `(d', f')` of the same commitment `t_k = A s_k` with
+`||d||_1, ||d'||_1 <= 2 L` and `||f||_2, ||f'||_2 <= 2 B`, their cross-multiplied kernel vector
+`d' * f - d * f'` has squared Euclidean lift norm at most `(8 L B)^2`, independent of row count `m`. -/
+theorem relaxed_two_transcript_binding_bound (m : Nat) (eps : Int) (heps : eps = 1 ∨ eps = -1)
+    (d d' f f' : Nat → Int) (L B : Int)
+    (hL : 0 ≤ L) (hB : 0 ≤ B)
+    (hd : l1 m d ≤ 2 * L) (hd' : l1 m d' ≤ 2 * L)
+    (hf : sq m f ≤ (2 * B) * (2 * B)) (hf' : sq m f' ≤ (2 * B) * (2 * B)) :
+    sq m (fun i => conv m eps d' f i - conv m eps d f' i)
+      ≤ (8 * L * B) * (8 * L * B) := by
+  have h2B : 0 ≤ 2 * B := by omega
+  have h4LB : 0 ≤ 4 * L * B := Int.mul_nonneg (by omega) hB
+  have h1 : sq m (conv m eps d' f) ≤ (4 * L * B) * (4 * L * B) := by
+    have hy := young m eps heps d' f (2 * B) h2B hf
+    have hmul : l1 m d' * (2 * B) ≤ (2 * L) * (2 * B) := Int.mul_le_mul_of_nonneg_right hd' h2B
+    have hnn : 0 ≤ l1 m d' * (2 * B) := Int.mul_nonneg (l1_nonneg m d') h2B
+    have heq : (2 * L) * (2 * B) = 4 * L * B := by
+      rw [← Int.mul_assoc, Int.mul_assoc 2 L 2, Int.mul_comm L 2, ← Int.mul_assoc,
+        show (2 : Int) * 2 = 4 by rfl]
+    rw [heq] at hmul
+    exact Int.le_trans hy (Int.mul_le_mul hmul hmul hnn (Int.le_trans hnn hmul))
+  have h2 : sq m (fun i => -conv m eps d f' i) ≤ (4 * L * B) * (4 * L * B) := by
+    rw [sq_neg]
+    have hy := young m eps heps d f' (2 * B) h2B hf'
+    have hmul : l1 m d * (2 * B) ≤ (2 * L) * (2 * B) := Int.mul_le_mul_of_nonneg_right hd h2B
+    have hnn : 0 ≤ l1 m d * (2 * B) := Int.mul_nonneg (l1_nonneg m d) h2B
+    have heq : (2 * L) * (2 * B) = 4 * L * B := by
+      rw [← Int.mul_assoc, Int.mul_assoc 2 L 2, Int.mul_comm L 2, ← Int.mul_assoc,
+        show (2 : Int) * 2 = 4 by rfl]
+    rw [heq] at hmul
+    exact Int.le_trans hy (Int.mul_le_mul hmul hmul hnn (Int.le_trans hnn hmul))
+  have hm := minkowski m (4 * L * B) (4 * L * B) (conv m eps d' f) (fun i => -conv m eps d f' i) h4LB h4LB h1 h2
+  have hsub : (fun i => conv m eps d' f i - conv m eps d f' i)
+      = (fun i => conv m eps d' f i + -conv m eps d f' i) := by
+    funext i; omega
+  have h8 : 4 * L * B + 4 * L * B = 8 * L * B := by
+    rw [← Int.add_mul, ← Int.add_mul, show (4 : Int) + 4 = 8 by rfl]
+  rw [hsub, ← h8]
+  exact hm
+
+/-- Conservative integer root-Hermite `delta_0 <= 1.0045` check for `Ring71` (`deg = 70`,
+`log2 p61 >= 60.98`, `log2 1.0045 >= 0.0064775`), where `lb8 >= 8 * log2(beta_sq * 71^(1/70))`
+(1/16-bit precision on `log2 beta`), matching `ring71::sis_rank_ring71`. -/
+def sisRankOk71 (lb8 kappa : Nat) : Bool :=
+  decide (lb8 * lb8 * 1_000_000_000 ≤ kappa * (256 * 4 * 70 * 6098 * 64_775))
+
+/-- Verified 128-bit (`delta_0 <= 1.0045`) Module-SIS rank accounting across the `2^20`-bit
+2-tier `Ring71` PCS + 3-round outer-committed `LaBRADOR` tiers:
+- `root` / `u_v` (`kappa_0 = 3`, `log2 beta <= 17.5 -> lb8 <= 280`),
+- leaf matrix `A` (`kappa_1 = 6`, `log2 beta <= 25.0 -> lb8 <= 400`),
+- `OuterLab` round 0 (`k = 5`, `log2 beta <= 23.0 -> lb8 <= 368`),
+- `OuterLab` round 1 (`k = 7`, `log2 beta <= 27.0 -> lb8 <= 432`),
+- `OuterLab` round 2 (`k = 9`, `log2 beta <= 31.0 -> lb8 <= 496`). -/
+theorem sis_rank_ring71_tiers_128bit :
+    sisRankOk71 280 3 = true ∧
+    sisRankOk71 400 6 = true ∧
+    sisRankOk71 368 5 = true ∧
+    sisRankOk71 432 7 = true ∧
+    sisRankOk71 496 9 = true := by decide
+
+/-- The product formula is the ring product: `(1 + X) (1 + X^2) = 1 + X + X^2 + X^3` in
+`Z[X] / (X^3 + 1)` reduces `X^3` to `-1`, giving `X + X^2`. -/
+example : (List.range 3).map (conv 3 (-1) (fun i => if i ≤ 1 then 1 else 0) (fun i => if i = 0 ∨ i = 2 then 1 else 0))
+    = [0, 1, 1] := by decide
+
+end Dsig.Crypto.TailExtraction

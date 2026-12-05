@@ -1,0 +1,6 @@
+.decl tok(a0: number, a1: number, a2: number)
+.decl pos(a0: number)
+.decl n0(a0: number, a1: number)
+.circuit log_rows 6 log_range 6
+n0(v0, v0) :- pos(v0).
+n0(v0, v4) :- tok(v0, 1, v1), n0(v1, v2), tok(v2, 2, v3), n0(v3, v4).

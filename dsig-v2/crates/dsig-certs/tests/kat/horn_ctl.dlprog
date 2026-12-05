@@ -1,0 +1,50 @@
+dlprog v1
+width 4 vars 4 slots 3 log_rows 6 log_range 6
+rel 1 lab 2
+rel 2 nlab 2
+rel 3 edge 4
+rel 4 deg 2
+rel 5 s0 1
+rel 6 c0 2
+rel 7 s1 1
+rel 8 c1 2
+rel 9 s2 1
+rel 10 c2 2
+rel 11 s3 1
+rel 12 c3 2
+rel 13 s4 1
+rel 14 c4 2
+rel 15 s5 1
+rel 16 c5 2
+rel 17 s6 1
+rel 18 c6 2
+rel 19 s7 1
+rel 20 c7 2
+rel 21 s8 1
+rel 22 c8 2
+rel 23 s9 1
+rel 24 c9 2
+rel 25 s10 1
+rel 26 c10 2
+rel 27 s11 1
+rel 28 c11 2
+rel 29 s12 1
+rel 30 c12 2
+rule 1 5 1 v0 1 2 v0 c0
+rule 1 7 1 v0 1 2 v0 c1
+rule 1 9 1 v0 7 1 v0
+rule 3 9 1 v0 5 1 v0 3 4 v0 v1 v2 v3 9 1 v3
+rule 1 11 1 v0 2 2 v0 c1
+rule 1 13 1 v0 14 2 v0 c0
+rule 1 14 2 v0 v1 4 2 v0 v1
+rule 3 14 2 v0 v1 3 4 v0 v1 v2 v3 11 1 v3 14 2 v0 v2
+rule 1 15 1 v0 4 2 v0 v1
+rule 2 17 1 v0 3 4 v0 v1 v2 v3 15 1 v3
+rule 2 19 1 v0 13 1 v0 17 1 v0
+rule 2 21 1 v0 9 1 v0 19 1 v0
+rule 1 27 1 v0 7 1 v0
+rule 3 27 1 v0 5 1 v0 3 4 v0 c0 v1 v2 28 2 v0 c0
+rule 1 28 2 v0 v1 4 2 v0 v1
+rule 3 28 2 v0 v1 3 4 v0 v1 v2 v3 27 1 v3 28 2 v0 v2
+rule 1 29 1 v0 21 1 v0
+rule 1 29 1 v0 27 1 v0

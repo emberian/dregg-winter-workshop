@@ -1,0 +1,189 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+// First instance-variable round (k = 0) of the binary-field Keccak GKR main sumcheck over one
+// bitsliced layer table, i.e. the `k == 0` branch of `prove_main` in dsig-keccak-gkr:
+//
+//   (c0, c1, c2) = XOR_g wg[g] * XOR_{j < 1600} eq_x[j] * L(m_{g,j})
+//
+// Writing j = 32 jh + jl and eq_x[j] = eq_lo[jl] * eq_hi[jh], the inner sum over (jl, i) is
+// XOR-only against R[jl][i] = eq_lo[jl] * eq_sub[i]. Because every lane t < 50 reads the exact
+// same R[jl][i] on each step, R is broadcast directly from the read-only L0/L1/Infinity-cached
+// `params` buffer, keeping workgroup shared memory to 15 KiB (`T[1600] + C[320]`, <= 32 KiB on
+// every Vulkan driver and allowing 4x workgroup occupancy per RDNA2 WGP).
+//
+// Params layout (u64 words): R[1024][5] | eq_hi[64][5] | wg[num_blocks][5].
+// Output: 30 u32 words = (c0, c1, c2) as 3 x 5 u64, XOR-accumulated with atomicXor (zero first).
+
+#include "include/binext.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Trace { uint64_t trace[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Params { uint64_t params[]; };
+layout(std430, set = 0, binding = 2) buffer Out { uint out_words[]; };
+
+layout(push_constant) uniform Push {
+    uint num_blocks;
+    uint layers;
+    uint layer;
+    uint pad;
+} pc;
+
+const uint KECCAK_RHO[25] = uint[25](
+    0u, 1u, 62u, 28u, 27u, 36u, 44u, 6u, 55u, 20u, 3u, 10u, 43u, 25u, 39u,
+    41u, 45u, 15u, 21u, 8u, 18u, 2u, 61u, 56u, 14u
+);
+
+shared uint64_t T[1600];
+shared uint64_t C[320];
+
+// B[j] = pi(rho(T))[j] = T[rho_pi_src[j]].
+uint64_t B(uint j) {
+    uint lane = j >> 6;
+    uint z = j & 63u;
+    uint x = lane % 5u;
+    uint y = lane / 5u;
+    uint src = (x + 3u * y) % 5u + 5u * x;
+    uint rot = KECCAK_RHO[src];
+    return T[64u * src + ((z + 64u - rot) & 63u)];
+}
+
+uint even_bits(uint64_t v) {
+    v &= 0x5555555555555555ul;
+    v = (v | (v >> 1)) & 0x3333333333333333ul;
+    v = (v | (v >> 2)) & 0x0f0f0f0f0f0f0f0ful;
+    v = (v | (v >> 4)) & 0x00ff00ff00ff00fful;
+    v = (v | (v >> 8)) & 0x0000ffff0000fffful;
+    return uint(v | (v >> 16));
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint eh_base = 1024u * 5u;
+    uint wg_base = eh_base + 64u * 5u;
+
+    uint64_t total[5];
+    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        total[c] = 0ul;
+    }
+
+    for (uint g = gl_WorkGroupID.x; g < pc.num_blocks; g += gl_NumWorkGroups.x) {
+        barrier();
+        uint src = (g * pc.layers + pc.layer) * 1600u;
+        for (uint q = t; q < 1600u; q += 64u) {
+            T[q] = trace[src + q];
+        }
+        barrier();
+        // theta: column parities C[x][z].
+        for (uint q = t; q < 320u; q += 64u) {
+            uint x = q >> 6;
+            uint z = q & 63u;
+            C[q] = T[64u * x + z] ^ T[64u * (x + 5u) + z] ^ T[64u * (x + 10u) + z]
+                ^ T[64u * (x + 15u) + z] ^ T[64u * (x + 20u) + z];
+        }
+        barrier();
+        for (uint q = t; q < 1600u; q += 64u) {
+            uint lane = q >> 6;
+            uint z = q & 63u;
+            uint x = lane % 5u;
+            T[q] ^= C[64u * ((x + 4u) % 5u) + z] ^ C[64u * ((x + 1u) % 5u) + ((z + 63u) & 63u)];
+        }
+        barrier();
+
+        uint64_t acc0[5], acc1[5], acc2[5];
+        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            acc0[c] = 0ul; acc1[c] = 0ul; acc2[c] = 0ul;
+        }
+        if (t < 50u) {
+            uint jh = t;
+            for (uint jl = 0u; jl < 32u; ++jl) {
+                uint j = 32u * jh + jl;
+                uint lane = j >> 6;
+                uint z = j & 63u;
+                uint x = lane % 5u;
+                uint y = lane / 5u;
+                uint64_t w0 = B(j);
+                uint64_t w1 = B(64u * ((x + 1u) % 5u + 5u * y) + z);
+                uint64_t w2 = B(64u * ((x + 2u) % 5u + 5u * y) + z);
+                uint w0e = even_bits(w0), w0o = even_bits(w0 >> 1);
+                uint w1e = even_bits(w1), w1o = even_bits(w1 >> 1);
+                uint w2e = even_bits(w2), w2o = even_bits(w2 >> 1);
+                uint m0 = (w0e ^ w2e) ^ (w1e & w2e);
+                uint m2 = (w1e ^ w1o) & (w2e ^ w2o);
+                uint m1 = (w0o ^ w2o) ^ (w1o & w2o);
+                uint m1p = m0 ^ m1 ^ m2;
+                if ((m0 | m1p | m2) == 0u) {
+                    continue;
+                }
+                uint rbase = jl * 32u * 5u;
+                for (uint i = 0u; i < 32u; ++i) {
+                    uint64_t k0 = 0ul - uint64_t((m0 >> i) & 1u);
+                    uint64_t k1 = 0ul - uint64_t((m1p >> i) & 1u);
+                    uint64_t k2 = 0ul - uint64_t((m2 >> i) & 1u);
+                    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                        uint64_t rv = params[rbase + 5u * i + c];
+                        acc0[c] ^= rv & k0;
+                        acc1[c] ^= rv & k1;
+                        acc2[c] ^= rv & k2;
+                    }
+                }
+            }
+            uint64_t eh[5];
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                eh[c] = params[eh_base + 5u * jh + c];
+            }
+            uint64_t tmp[5];
+            binext_mul(acc0, eh, tmp);
+            acc0 = tmp;
+            binext_mul(acc1, eh, tmp);
+            acc1 = tmp;
+            binext_mul(acc2, eh, tmp);
+            acc2 = tmp;
+        }
+
+        uint64_t mine[5];
+        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            mine[c] = 0ul;
+        }
+        for (uint k = 0u; k < 3u; ++k) {
+            barrier();
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                C[5u * t + c] = k == 0u ? acc0[c] : (k == 1u ? acc1[c] : acc2[c]);
+            }
+            barrier();
+            for (uint s = 32u; s > 0u; s >>= 1) {
+                if (t < s) {
+                    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                        C[5u * t + c] ^= C[5u * (t + s) + c];
+                    }
+                }
+                barrier();
+            }
+            if (t == k) {
+                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                    mine[c] = C[c];
+                }
+            }
+        }
+        if (t < 3u) {
+            uint64_t wg[5];
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                wg[c] = params[wg_base + 5u * g + c];
+            }
+            uint64_t prod[5];
+            binext_mul(mine, wg, prod);
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                total[c] ^= prod[c];
+            }
+        }
+    }
+    if (t < 3u) {
+        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            atomicXor(out_words[10u * t + 2u * c], uint(total[c]));
+            atomicXor(out_words[10u * t + 2u * c + 1u], uint(total[c] >> 32));
+        }
+    }
+}

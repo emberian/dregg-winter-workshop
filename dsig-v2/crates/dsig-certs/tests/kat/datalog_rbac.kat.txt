@@ -1,0 +1,40 @@
+edb 1 7 1
+edb 2 1 2
+edb 2 2 3
+edb 3 3 42
+edb 3 1 5
+goal 5 7 42
+pub fact edb 1 1 1 1 1 0 0 0 0 0 0 0 0 0 0 0
+pub fact erel 1 2 2 3 3 0 0 0 0 0 0 0 0 0 0 0
+pub fact ea0 7 1 2 3 1 0 0 0 0 0 0 0 0 0 0 0
+pub fact ea1 1 2 3 42 5 0 0 0 0 0 0 0 0 0 0 0
+pub goal grel 5 0
+pub goal ga0 7 0
+pub goal ga1 42 0
+wit fact r0 0 0 0 0 0 1 0 0 0 0 0 0 0 0 0 0
+wit fact r1 0 0 0 0 0 0 1 1 0 0 0 0 0 0 0 0
+wit fact r2 0 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0
+wit fact x0 0 0 0 0 0 7 7 7 7 0 0 0 0 0 0 0
+wit fact x1 0 0 0 0 0 1 1 2 3 0 0 0 0 0 0 0
+wit fact x2 0 0 0 0 0 0 2 3 42 0 0 0 0 0 0 0
+wit fact hr 1 2 2 3 3 4 4 4 5 0 0 0 0 0 0 0
+wit fact rank 0 0 0 0 0 1 2 3 4 0 0 0 0 0 0 0
+wit fact mg 0 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0
+wit fact h0 7 1 2 3 1 7 7 7 7 0 0 0 0 0 0 0
+wit fact h1 1 2 3 42 5 1 2 3 42 0 0 0 0 0 0 0
+wit fact b0 0 0 0 0 0 1 1 1 1 0 0 0 0 0 0 0
+wit fact br0 0 0 0 0 0 1 4 4 4 0 0 0 0 0 0 0
+wit fact q0 0 0 0 0 0 0 1 2 3 0 0 0 0 0 0 0
+wit fact m0 1 0 0 0 0 1 1 1 0 0 0 0 0 0 0 0
+wit fact ba0_0 0 0 0 0 0 7 7 7 7 0 0 0 0 0 0 0
+wit fact ba0_1 0 0 0 0 0 1 1 2 3 0 0 0 0 0 0 0
+wit fact b1 0 0 0 0 0 0 1 1 1 0 0 0 0 0 0 0
+wit fact br1 0 0 0 0 0 0 2 2 3 0 0 0 0 0 0 0
+wit fact q1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+wit fact m1 0 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0
+wit fact ba1_0 0 0 0 0 0 0 1 2 3 0 0 0 0 0 0 0
+wit fact ba1_1 0 0 0 0 0 0 2 3 42 0 0 0 0 0 0 0
+wit goal inv 457565722140842394 0
+wit rng nr 12 1 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+wit rng nl0 4 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+wit rng nl1 0 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0

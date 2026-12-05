@@ -1,0 +1,10 @@
+// a request is allowed if the user holds a role granting it, unless a deny rule fires
+.decl role(user: number, role: number)
+.decl grants(role: number, action: number)
+.decl blocked(user: number)
+.decl request(user: number, action: number)
+.decl deny(user: number, action: number)
+.decl allow(user: number, action: number)
+.circuit domain 4
+deny(u, a) :- request(u, a), blocked(u).
+allow(u, a) :- request(u, a), role(u, r), grants(r, a), !deny(u, a).

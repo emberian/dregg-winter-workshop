@@ -1,0 +1,85 @@
+//! What Twist adds to the shared sum-check engine ([`dsig_field::sumcheck`]): the fixed
+//! polynomials its verifier evaluates itself (`eq`, less-than, the lane weights) and a line
+//! evaluator that steps along the engine's nodes with `GF(2^64)` scalars.
+//!
+//! Round messages are the engine's: a polynomial of degree at most `deg` travels as its values
+//! at the nodes `0, 2, 3, ..., deg`, the value at node 1 being `claim - s(0)`.
+
+use dsig_binfield::{BinExt, BinTranscript, GF2_64};
+use dsig_field::sumcheck;
+
+pub(crate) type E = BinExt;
+
+/// Absorb a round message, draw the round challenge, and return it with the next claim.
+/// `None` if the message is empty.
+pub(crate) fn round_step(t: &mut BinTranscript, label: &[u8], msg: &[E], claim: E) -> Option<(E, E)> {
+    let (next, r) = sumcheck::verifier_round(t.inner_mut(), label, claim, msg, msg.len())?;
+    Some((r, next))
+}
+
+/// The engine's round message for `sum_x f(tables[0][x], tables[1][x], ...)` in the low
+/// variable, `f` of degree at most `deg`. Node `x` of `BinExt` is the `GF(2^64)` element with
+/// bit pattern `x`, so stepping to a node is a scalar multiplication.
+pub(crate) fn dense_round(tables: &[Vec<E>], deg: usize, f: impl Fn(&[E]) -> E + Sync) -> Vec<E> {
+    let evals = sumcheck::line_round_evals(tables, deg, tables.len(), &|lo: &[E], step: &[E], out: &mut [E], cur: &mut [E]| {
+        out[0] += f(lo);
+        for x in 2..=deg {
+            for ((c, &l), s) in cur.iter_mut().zip(lo).zip(step) {
+                *c = l + s.mul_gf64(GF2_64(x as u64));
+            }
+            out[x] += f(cur);
+        }
+    });
+    sumcheck::encode_round_evals(&evals)
+}
+
+/// `eq(a, b) = prod_i (1 + a_i + b_i)`.
+pub(crate) fn eq_points(a: &[E], b: &[E]) -> E {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).fold(E::ONE, |acc, (&x, &y)| acc * (E::ONE + x + y))
+}
+
+/// The multilinear extension of `[x < y]` (little-endian integers) at field points.
+pub(crate) fn lt_points(x: &[E], y: &[E]) -> E {
+    assert_eq!(x.len(), y.len());
+    x.iter().zip(y).fold(E::ZERO, |lt, (&a, &b)| (E::ONE + a) * b + (E::ONE + a + b) * lt)
+}
+
+/// `LT~(j, y)` for every Boolean `j`.
+pub(crate) fn lt_table_first_boolean(y: &[E]) -> Vec<E> {
+    let mut table = vec![E::ZERO];
+    for (m, &r) in y.iter().enumerate() {
+        let mut next = vec![E::ZERO; 2 << m];
+        for (x, &l) in table.iter().enumerate() {
+            let rl = r * l;
+            next[x] = r + l + rl;
+            next[x | (1 << m)] = rl;
+        }
+        table = next;
+    }
+    table
+}
+
+/// `LT~(x, j)` for every Boolean `j`.
+pub(crate) fn lt_table_second_boolean(x: &[E]) -> Vec<E> {
+    let mut table = vec![E::ZERO];
+    for (m, &r) in x.iter().enumerate() {
+        let mut next = vec![E::ZERO; 2 << m];
+        for (j, &l) in table.iter().enumerate() {
+            let rl = r * l;
+            next[j] = l + rl;
+            next[j | (1 << m)] = E::ONE + r + rl;
+        }
+        table = next;
+    }
+    table
+}
+
+/// The multilinear extension of `u -> X^u` on six lane bits, `prod_i (1 + x_i + x_i X^(2^i))`.
+pub(crate) fn lane_weight(point: &[E]) -> E {
+    assert_eq!(point.len(), 6);
+    point
+        .iter()
+        .enumerate()
+        .fold(E::ONE, |acc, (i, &x)| acc * (E::ONE + x + x.mul_gf64(GF2_64(1u64 << (1 << i)))))
+}

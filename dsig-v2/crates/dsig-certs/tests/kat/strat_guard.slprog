@@ -1,0 +1,10 @@
+slprog v1
+width 2 domain 4 pslots 3 nslots 1 log_h 7 log_g 7 log_range 7
+rel 1 role 2 0
+rel 2 grants 2 0
+rel 3 blocked 1 0
+rel 4 request 2 0
+rel 5 deny 2 0
+rel 6 allow 2 1
+clause 2 2 0 5 2 v0 v1 4 2 v0 v1 3 1 v0
+clause 3 3 1 6 2 v0 v1 4 2 v0 v1 1 2 v0 v2 2 2 v2 v1 5 2 v0 v1

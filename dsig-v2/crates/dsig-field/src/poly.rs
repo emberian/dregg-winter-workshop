@@ -1,0 +1,238 @@
+//! Multilinear and univariate helpers generic over [`Field`], shared by prime and binary
+//! protocols.
+//!
+//! Convention: a multilinear table `v` of length `2^k` is indexed little-endian: variable `i`
+//! is bit `i` of the index. Sumchecks bind variable 0 first, folding adjacent pairs
+//! `(v[2j], v[2j+1])`.
+
+use crate::ext5::Ext5;
+#[cfg(feature = "alloc")]
+use alloc::vec;
+#[cfg(feature = "alloc")]
+use alloc::vec::Vec;
+use crate::field::Field;
+use crate::fp::Fp;
+use crate::par;
+
+/// `eq(point, x)` for every `x` in `{0,1}^k`, little-endian.
+pub fn eq_table<F: Field>(point: &[F]) -> Vec<F> {
+    let mut table = vec![F::ONE];
+    for (i, &r) in point.iter().enumerate() {
+        let mut next = vec![F::ZERO; 2 << i];
+        for (j, &t) in table.iter().enumerate() {
+            let hi = if t == F::ZERO || r == F::ZERO { F::ZERO } else { t * r };
+            next[j] = t - hi;
+            next[j | (1 << i)] = hi;
+        }
+        table = next;
+    }
+    table
+}
+
+/// `eq(a, b) = prod_i (a_i b_i + (1 - a_i)(1 - b_i)) = prod_i (1 - a_i - b_i + 2 a_i b_i)`.
+/// Holds in every characteristic (in characteristic 2, `2 a_i b_i = 0` and `-` is XOR).
+pub fn eq_eval<F: Field>(a: &[F], b: &[F]) -> F {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .map(|(&x, &y)| {
+            let xy = x * y;
+            F::ONE - x - y + xy + xy
+        })
+        .product()
+}
+
+/// `eq(point, idx)` for a single hypercube point `idx`.
+pub fn eq_at_index<F: Field>(point: &[F], idx: usize) -> F {
+    point
+        .iter()
+        .enumerate()
+        .map(|(i, &r)| if (idx >> i) & 1 == 1 { r } else { F::ONE - r })
+        .product()
+}
+
+/// Fold variable 0 of a table at `r`: `v'[j] = v[2j] + r (v[2j+1] - v[2j])`.
+/// Small tables run inline on the calling thread; large tables parallelize across worker threads.
+pub fn fold<F: Field>(v: &[F], r: F) -> Vec<F> {
+    if r == F::ZERO {
+        return v.iter().step_by(2).copied().collect();
+    }
+    if r == F::ONE {
+        return v.iter().skip(1).step_by(2).copied().collect();
+    }
+    let interpolate = |lo, hi| if lo == hi { lo } else { lo + r * (hi - lo) };
+    let half = v.len() / 2;
+    if half < (1 << 13) {
+        v.chunks_exact(2).map(|p| interpolate(p[0], p[1])).collect()
+    } else {
+        par::map_range(half, 1 << 13, |j| interpolate(v[2 * j], v[2 * j + 1]))
+    }
+}
+
+/// [`fold`] into a caller buffer: `dst[j] = src[2j] + r (src[2j+1] - src[2j])` for
+/// `j < src.len() / 2` (`dst` must not alias `src`; ping-pong two buffers across rounds).
+pub fn fold_into<F: Field>(src: &[F], r: F, dst: &mut [F]) {
+    assert_eq!(dst.len(), src.len() / 2);
+    par::for_each_chunk_mut(dst, 1 << 13, |off, part| {
+        for (k, d) in part.iter_mut().enumerate() {
+            let (lo, hi) = (src[2 * (off + k)], src[2 * (off + k) + 1]);
+            *d = if r == F::ZERO || lo == hi { lo } else if r == F::ONE { hi } else { lo + r * (hi - lo) };
+        }
+    });
+}
+
+/// [`fold`] of a base-field `Fp` table into `Ext5`.
+pub fn fold_base(v: &[Fp], r: Ext5) -> Vec<Ext5> {
+    if r == Ext5::ZERO {
+        return v.iter().step_by(2).map(|&x| Ext5::from_base(x)).collect();
+    }
+    if r == Ext5::ONE {
+        return v.iter().skip(1).step_by(2).map(|&x| Ext5::from_base(x)).collect();
+    }
+    v.chunks_exact(2)
+        .map(|p| if p[0] == p[1] { Ext5::from_base(p[0]) } else { r * (p[1] - p[0]) + p[0] })
+        .collect()
+}
+
+/// The multilinear extension of `v` at `point`.
+pub fn mle_eval<F: Field>(v: &[F], point: &[F]) -> F {
+    assert_eq!(v.len(), 1 << point.len());
+    let mut cur = v.to_vec();
+    for &r in point {
+        cur = fold(&cur, r);
+    }
+    cur[0]
+}
+
+/// The multilinear extension of a base-field `Fp` table at `point`.
+pub fn mle_eval_base(v: &[Fp], point: &[Ext5]) -> Ext5 {
+    assert_eq!(v.len(), 1 << point.len());
+    if point.is_empty() {
+        return Ext5::from_base(v[0]);
+    }
+    let mut cur = fold_base(v, point[0]);
+    for &r in &point[1..] {
+        cur = fold(&cur, r);
+    }
+    cur[0]
+}
+
+/// Evaluate the degree-`< evals.len()` polynomial satisfying `p(domain_node(i)) = evals[i]` at `r`,
+/// using `O(n)` prefix/suffix products and a single Montgomery batch inversion.
+pub fn interpolate_at<F: Field>(evals: &[F], r: F) -> F {
+    let n = evals.len();
+    if n == 0 {
+        return F::ZERO;
+    }
+    if n == 1 {
+        return evals[0];
+    }
+    let xs: Vec<F> = (0..n).map(|i| F::domain_node(i as u64)).collect();
+    let mut pref = vec![F::ONE; n];
+    for i in 1..n {
+        pref[i] = pref[i - 1] * (r - xs[i - 1]);
+    }
+    let mut dens = vec![F::ONE; n];
+    for i in 0..n {
+        let mut d = F::ONE;
+        for j in 0..n {
+            if i != j {
+                d *= xs[i] - xs[j];
+            }
+        }
+        dens[i] = d;
+    }
+    // Batch-invert `dens` with a single field inversion.
+    let mut d_pref = vec![F::ONE; n];
+    d_pref[0] = dens[0];
+    for i in 1..n {
+        d_pref[i] = d_pref[i - 1] * dens[i];
+    }
+    let mut inv_acc = d_pref[n - 1].inverse();
+    let mut suff = F::ONE;
+    let mut total = F::ZERO;
+    for i in (0..n).rev() {
+        let d_inv = if i > 0 { inv_acc * d_pref[i - 1] } else { inv_acc };
+        inv_acc *= dens[i];
+        total += evals[i] * d_inv * (pref[i] * suff);
+        suff *= r - xs[i];
+    }
+    total
+}
+
+/// Coefficients (low to high) of the polynomial through `(domain_node(i), evals[i])`, `i = 0..n`.
+pub fn interpolate_coeffs<F: Field>(evals: &[F]) -> Vec<F> {
+    let n = evals.len();
+    let mut coeffs = vec![F::ZERO; n];
+    for i in 0..n {
+        let xi = F::domain_node(i as u64);
+        let mut basis = vec![F::ONE];
+        let mut den = F::ONE;
+        for j in 0..n {
+            if i == j {
+                continue;
+            }
+            let xj = F::domain_node(j as u64);
+            let mut next = vec![F::ZERO; basis.len() + 1];
+            for (k, &b) in basis.iter().enumerate() {
+                next[k + 1] += b;
+                next[k] -= b * xj;
+            }
+            basis = next;
+            den *= xi - xj;
+        }
+        let scale = evals[i] * den.inverse();
+        for (c, &b) in coeffs.iter_mut().zip(&basis) {
+            *c += b * scale;
+        }
+    }
+    coeffs
+}
+
+/// Horner evaluation of coefficients (low to high).
+pub fn horner<F: Field>(coeffs: &[F], x: F) -> F {
+    coeffs.iter().rev().fold(F::ZERO, |acc, &c| acc * x + c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rng::SplitMix64;
+
+    #[test]
+    fn eq_and_mle_agree() {
+        let mut rng = SplitMix64::new(5);
+        let point: Vec<Ext5> = (0..4).map(|_| rng.ext5()).collect();
+        let table = eq_table(&point);
+        let v: Vec<Ext5> = (0..16).map(|_| rng.ext5()).collect();
+        let direct: Ext5 = v.iter().zip(&table).map(|(a, b)| *a * *b).sum();
+        assert_eq!(mle_eval(&v, &point), direct);
+        for (i, t) in table.iter().enumerate() {
+            assert_eq!(*t, eq_at_index(&point, i));
+        }
+        let other: Vec<Ext5> = (0..4).map(|_| rng.ext5()).collect();
+        assert_eq!(eq_eval(&point, &other), mle_eval(&eq_table(&point), &other));
+        let base: Vec<Fp> = (0..16).map(|_| rng.fp()).collect();
+        let lifted: Vec<Ext5> = base.iter().map(|b| Ext5::from_base(*b)).collect();
+        assert_eq!(mle_eval_base(&base, &point), mle_eval(&lifted, &point));
+
+        // Base-field `Fp` generic instantiation agrees with `Ext5` lift.
+        let fp_pt: Vec<Fp> = (0..4).map(|_| rng.fp()).collect();
+        let fp_eq = eq_table(&fp_pt);
+        assert_eq!(mle_eval(&base, &fp_pt), base.iter().zip(&fp_eq).map(|(a, b)| *a * *b).sum());
+    }
+
+    #[test]
+    fn interpolation() {
+        let mut rng = SplitMix64::new(6);
+        let coeffs: Vec<Ext5> = (0..5).map(|_| rng.ext5()).collect();
+        let evals: Vec<Ext5> = (0..5).map(|i| horner(&coeffs, Ext5::from_u64(i))).collect();
+        let r = rng.ext5();
+        assert_eq!(interpolate_at(&evals, r), horner(&coeffs, r));
+        assert_eq!(interpolate_coeffs(&evals), coeffs);
+        // Check evaluation at nodes themselves (`r == domain_node(i)`).
+        for i in 0..5 {
+            assert_eq!(interpolate_at(&evals, Ext5::from_u64(i as u64)), evals[i]);
+        }
+    }
+}

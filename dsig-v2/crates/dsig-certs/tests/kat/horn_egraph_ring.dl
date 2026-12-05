@@ -1,0 +1,13 @@
+.decl leaf(a0: number, a1: number)
+.decl node(a0: number, a1: number, a2: number, a3: number)
+.decl eq(a0: number, a1: number)
+.circuit log_rows 7 log_range 6
+eq(v0, v0) :- leaf(v0, v1).
+eq(v0, v0) :- node(v0, v1, v2, v3).
+eq(v1, v0) :- eq(v0, v1).
+eq(v0, v2) :- eq(v0, v1), eq(v1, v2).
+eq(v0, v4) :- node(v0, v1, v2, v3), node(v4, v1, v5, v6), eq(v2, v5), eq(v3, v6).
+eq(v1, v0) :- node(v1, 1, v0, v2), leaf(v2, 0).
+eq(v1, v0) :- node(v1, 2, v0, v2), leaf(v2, 1).
+eq(v2, v3) :- node(v2, 1, v0, v1), node(v3, 1, v1, v0).
+eq(v3, v5) :- node(v3, 2, v0, v4), node(v4, 1, v1, v2), node(v5, 1, v6, v7), node(v6, 2, v0, v1), node(v7, 2, v0, v2).

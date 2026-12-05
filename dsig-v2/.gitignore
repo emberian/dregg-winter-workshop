@@ -1,0 +1,52 @@
+# Rust / Cargo
+/target/
+**/target/
+**/target-*/
+crates/*/Cargo.lock
+
+# Lean 4 / Lake
+/lean/.lake/
+**/.lake/
+*.olean
+*.olean.server
+*.olean.private
+*.ilean
+*.ilean.private
+*.trace
+*.ltar
+
+# Model weights and large binary fixtures
+*.safetensors
+*.gguf
+*.part
+*.onnx
+*.pt
+*.pth
+
+# Profiling, coverage, and local run artifacts
+*.profraw
+*.profdata
+perf.data*
+flamegraph*.svg
+*.log
+*.pid
+*.tmp
+*.bak
+
+# Python / scratch scripts
+__pycache__/
+*.py[cod]
+.venv/
+
+# Editor and OS metadata
+.cursor/
+.DS_Store
+._*
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+evm/out/
+evm/cache/
