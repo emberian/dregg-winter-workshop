@@ -1,0 +1,16 @@
+[package]
+name = "dragons-breath-core"
+description = "Dragon's Breath: tensor droplet computing over M31 (no_std)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+std = []
+
+[dependencies]
+libm = "0.2"
+sha3 = { version = "0.10", default-features = false }
+ed25519-dalek = { version = "2", default-features = false, features = ["alloc", "rand_core"] }

@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dragon's Breath Studio</title>
+<style>
+  :root { --bg:#0f1115; --panel:#171a21; --line:#272c37; --text:#e7eaf0; --dim:#9aa3b2; --accent:#ff8a3d; --ok:#4cc38a; --bad:#ef5b5b; --warn:#e8b44b; --blue:#5aa9ff; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  header { padding:28px 20px 8px; max-width:1100px; margin:0 auto; }
+  h1 { margin:0 0 4px; font-size:28px; letter-spacing:.2px; }
+  h1 span { color:var(--accent); }
+  p.sub { margin:0; color:var(--dim); max-width:780px; }
+  main { max-width:1100px; margin:0 auto; padding:8px 20px 60px; display:grid; gap:18px; }
+  section { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:18px 20px; }
+  h2 { margin:0 0 4px; font-size:18px; }
+  h2 small { color:var(--dim); font-weight:400; font-size:13px; margin-left:8px; }
+  .row { display:flex; flex-wrap:wrap; gap:18px; align-items:flex-end; margin:12px 0; }
+  label { display:flex; flex-direction:column; gap:4px; font-size:13px; color:var(--dim); }
+  label b { color:var(--text); font-weight:600; }
+  input[type=range] { width:200px; accent-color:var(--accent); }
+  select, button { background:#20242d; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:7px 12px; font:inherit; }
+  button { cursor:pointer; background:var(--accent); color:#1b1006; border:none; font-weight:700; }
+  button:disabled { opacity:.5; cursor:wait; }
+  .grid { display:grid; grid-template-columns:repeat(12,1fr); gap:6px; margin:10px 0; }
+  .dev { border-radius:8px; padding:6px 2px; text-align:center; font-size:11px; border:1px solid var(--line); background:#1c2029; color:var(--dim); }
+  .dev i { display:block; font-style:normal; font-size:18px; }
+  .dev.s0 { border-color:var(--ok); color:var(--text); }
+  .dev.s1 { opacity:.45; border-style:dashed; }
+  .dev.s2 { border-color:var(--bad); background:#2a1b1e; color:var(--text); }
+  .dev.s3 { opacity:.45; border-color:var(--bad); border-style:dashed; }
+  .legend { display:flex; gap:14px; flex-wrap:wrap; font-size:12px; color:var(--dim); }
+  .metrics { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:10px; margin-top:10px; }
+  .m { background:#12151b; border:1px solid var(--line); border-radius:8px; padding:8px 10px; }
+  .m b { display:block; font-size:19px; }
+  .m span { font-size:12px; color:var(--dim); }
+  .verdict { font-weight:700; }
+  .ok { color:var(--ok); } .bad { color:var(--bad); } .warn { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:13px; }
+  th, td { padding:6px 8px; border-bottom:1px solid var(--line); text-align:right; }
+  th:first-child, td:first-child { text-align:left; }
+  th { color:var(--dim); font-weight:600; }
+  .cols { display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:14px; }
+  .card { background:#12151b; border:1px solid var(--line); border-radius:8px; padding:10px 12px; }
+  .card h3 { margin:0 0 4px; font-size:14px; }
+  code { background:#12151b; border:1px solid var(--line); border-radius:5px; padding:1px 5px; font-size:12.5px; word-break:break-all; }
+  a { color:var(--blue); }
+  .note { color:var(--dim); font-size:13px; }
+  blockquote { margin:6px 0; padding:6px 12px; border-left:3px solid var(--accent); background:#12151b; border-radius:0 8px 8px 0; }
+  footer { max-width:1100px; margin:0 auto; padding:0 20px 40px; color:var(--dim); font-size:13px; }
+  #fatal { display:none; background:#2a1b1e; border:1px solid var(--bad); padding:12px; border-radius:8px; margin:10px 20px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Dragon's Breath <span>Studio</span></h1>
+  <p class="sub">Tensor droplet computing over the Mersenne field M31 = 2<sup>31</sup> − 1. Everything below runs the real protocol code, compiled to WebAssembly from the same Rust crate as the command-line tools: spray a private matrix into masked droplets, let a fleet of uneven devices answer, filter poisoned answers, and ignite the clear product.</p>
+</header>
+<div id="fatal"></div>
+<main>
+
+<section id="live">
+  <h2>Live spray → catalyze → ignite <small>DRGBRTH1, in this tab</small></h2>
+  <p class="note">A private <code>X</code> is multiplied by a public weight <code>W</code> across 48 virtual devices. Each device holds one coded output-column strip. Silent devices are stragglers; poisoners add noise to everything they sign. The result is compared with the clear product, entry by entry.</p>
+  <div class="row">
+    <label>Stragglers <b id="lossV">25%</b><input id="loss" type="range" min="0" max="45" value="25"></label>
+    <label>Byzantine <b id="byzV">10%</b><input id="byz" type="range" min="0" max="15" value="10"></label>
+    <label>Tier
+      <select id="tier"><option value="0">Everyday80 (default)</option><option value="1">Standard128</option></select></label>
+    <label>Problem
+      <select id="size">
+        <option value="576,1536,2">576 × 1536 (SmolLM2 MLP), 2 rows</option>
+        <option value="576,576,1">576 × 576 (attention), 1 row</option>
+        <option value="256,1536,4">256 × 1536, 4 rows</option>
+        <option value="1536,576,1">1536 × 576 (down proj), 1 row</option>
+      </select></label>
+    <button id="run">Spray</button>
+  </div>
+  <div class="grid" id="devices"></div>
+  <div class="legend">
+    <span><span class="ok">■</span> answered honestly</span><span>▫ silent (straggler)</span><span><span class="bad">■</span> poisoned answer, caught</span><span>▫ silent poisoner</span>
+  </div>
+  <div class="metrics" id="liveMetrics"></div>
+</section>
+
+<section id="posture">
+  <h2>Security tiers and positive cryptanalysis <small>Everyday80 vs Standard128</small></h2>
+  <p class="note">Each projection query carries a Dual-LPN mask on top of the Cauchy ramp. The table gives the Prange information-set-decoding cost on the full dimensions, the Gilbert–Varshamov floor, a measured upper bound on the RAA dual minimum weight, and the degree below which the low-degree likelihood ratio advantage is exactly zero. LPN hardness itself is an assumption.</p>
+  <div class="row"><label>Inner dimension <b id="kV">576</b><input id="k" type="range" min="64" max="4096" step="64" value="576"></label></div>
+  <table id="postTable"></table>
+  <h3 style="margin:18px 0 4px;font-size:15px">Bandwidth: output-column strips vs inner-K sub-shards</h3>
+  <div class="row">
+    <label>Rows K <b id="bkV">5120</b><input id="bk" type="range" min="256" max="8192" step="256" value="5120"></label>
+    <label>Columns N <b id="bnV">17408</b><input id="bn" type="range" min="1536" max="20480" step="512" value="17408"></label>
+    <label>Strips B <b id="bbV">32</b><input id="bb" type="range" min="4" max="64" step="2" value="32"></label>
+  </div>
+  <table id="bwTable"></table>
+  <p class="note">Strip mode: a device holds one slice of <code>W</code> along the output columns and returns only that slice's columns. Inner-K mode splits the shared dimension instead, so every device answers with the full output width. Weight bytes count 4-byte M31 field elements, which is what a coded strip holds; the quantized source weights take 1 byte per entry or less.</p>
+</section>
+
+<section id="triad">
+  <h2>Rival-silicon TEE triad <small>SEV-SNP ⊕ TDX ⊕ Nitro</small></h2>
+  <p class="note">The condenser seed is the combination of three enclave contributions, one per silicon vendor. The verifier checks each quote's signature against a pinned key, the binary measurement, and the session-nonce binding, and requires three distinct vendors. These quotes are synthetic, signed with test keys in this page; the vendor certificate chains are not walked.</p>
+  <div class="row">
+    <label>Scenario
+      <select id="scenario">
+        <option value="0">Honest triad</option>
+        <option value="1">SNP enclave runs an unapproved binary</option>
+        <option value="2">TDX quote signature corrupted</option>
+        <option value="3">Two SNP quotes, no Nitro</option>
+        <option value="4">TDX quote bound to another session nonce</option>
+      </select></label>
+    <label>Assume compromised vendors
+      <span><input type="checkbox" id="b0"> SEV-SNP &nbsp;<input type="checkbox" id="b1"> TDX &nbsp;<input type="checkbox" id="b2"> Nitro</span></label>
+  </div>
+  <div class="cols" id="triadCards"></div>
+</section>
+
+<section id="llm">
+  <h2>SmolLM2-135M-Instruct, every projection sprayed <small>30 layers, int6 weights</small></h2>
+  <p class="note">Recorded from the <code>dragon_bench</code> run in this repository: each of the 210 linear projections per generated token ran through <code>spray → catalyze → ignite</code> over a 48-device fleet with 25% stragglers and 10% Byzantine poisoners. The sprayed text matched the cleartext quantized model token for token. The quantized model's answer to the strawberry question is wrong (the true count is 3); it is shown because it is the reference the sprayed run had to reproduce.</p>
+  <div id="llmRuns" class="cols"></div>
+  <div class="metrics" id="llmMetrics"></div>
+</section>
+
+<section id="chain">
+  <h2>On-chain anchors <small>Solana devnet</small></h2>
+  <ul>
+    <li><code>dreggference-program</code> — <a href="https://explorer.solana.com/address/Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En?cluster=devnet">Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En</a></li>
+    <li><code>dreggference-col-dispute</code> — single-column <code>PTJ1</code> fraud court, where a <code>SlashCert</code> pinpoints a bad column: <a href="https://explorer.solana.com/address/CRAoVPesiaS7TdLJFNLLfaUFXh4mgnhfcyLiNzYFRuP4?cluster=devnet">CRAoVPesiaS7TdLJFNLLfaUFXh4mgnhfcyLiNzYFRuP4</a></li>
+    <li><code>qsag-solana-sbf</code> — <code>Everyday80-1TX</code> post-quantum custody: <a href="https://explorer.solana.com/address/9heTwnYuQgmCTGm8oaEavYUBZRMtVqRvYPefrerJkThn?cluster=devnet">9heTwnYuQgmCTGm8oaEavYUBZRMtVqRvYPefrerJkThn</a></li>
+  </ul>
+</section>
+</main>
+<footer>Source: <a href="https://github.com/emberian/dragons-breath">github.com/emberian/dragons-breath</a> · MIT OR Apache-2.0</footer>
+
+<script>
+const $ = id => document.getElementById(id);
+const KINDS = [['📱','Phone'],['🗂','Browser tab'],['🍓','Raspberry Pi'],['💻','M2'],['🎮','Homelab GPU']];
+let wasm = null;
+const fmt = n => n >= 1e9 ? (n/1e9).toFixed(2)+' GB' : n >= 1e6 ? (n/1e6).toFixed(2)+' MB' : n >= 1e3 ? (n/1e3).toFixed(1)+' KB' : n+' B';
+const out = () => Array.from(new Float64Array(wasm.memory.buffer, wasm.out_ptr(), wasm.out_len()));
+const metric = (v, l) => `<div class="m"><b>${v}</b><span>${l}</span></div>`;
+
+function fatal(msg) { const f = $('fatal'); f.style.display = 'block'; f.textContent = msg; }
+
+function runSpray() {
+  const [k, n, rows] = $('size').value.split(',').map(Number);
+  const t0 = performance.now();
+  const rc = wasm.spray_run(k, n, rows, 48, +$('loss').value * 10, +$('byz').value * 10, +$('tier').value, (Math.random() * 1e9) >>> 0);
+  const ms = performance.now() - t0;
+  window.__lastSpray = { rc, ms };
+  if (rc < 0) { $('devices').innerHTML = ''; $('liveMetrics').innerHTML = metric(rc === -1 ? 'tier needs a larger inner dimension' : 'fleet too lossy for this problem', 'no run (code ' + rc + ')'); return; }
+  const r = out();
+  const states = r.slice(15, 15 + 48);
+  $('devices').innerHTML = states.map((s, i) => `<div class="dev s${s}"><i>${KINDS[i % 5][0]}</i>${KINDS[i % 5][1]} ${i}</div>`).join('');
+  const match = r[0] === 1;
+  $('liveMetrics').innerHTML =
+    metric(`<span class="verdict ${match ? 'ok' : 'bad'}">${match ? 'byte-exact ✓' : 'MISMATCH'}</span>`, 'ignited X·W vs clear product') +
+    metric(Math.round(ms) + ' ms', 'whole run in WebAssembly') +
+    metric(r[1] + ' strips', `coded strip ${fmt(r[2])} per device`) +
+    metric(fmt(r[3]), 'query upload, all devices') +
+    metric(fmt(r[4]), `signed returns (${(r[4] / r[5]).toFixed(2)}× the clear response)`) +
+    metric(r[6] + ' / ' + r[7], 'SlashCerts issued / honest devices blamed') +
+    metric(r[8] + ' / ' + r[9] + ' / ' + r[10], 'droplets ok / spark-rejected / lost') +
+    metric(r[11] + ' (' + r[12].toFixed(1) + ' PQ bits)', 'RAA noise weight (Prange cost)');
+}
+
+function renderPosture() {
+  const k = +$('k').value; $('kV').textContent = k;
+  const rows = [0, 1].map(t => { const rc = wasm.posture(t, k, 200); return rc < 0 ? null : out(); });
+  const names = ['Everyday80', 'Standard128'];
+  const cell = (f) => rows.map(r => `<td>${r ? f(r) : '—'}</td>`).join('');
+  $('postTable').innerHTML = `<tr><th></th><th>${names[0]}</th><th>${names[1]}</th></tr>` +
+    `<tr><td>RAA noise weight / code length</td>${cell(r => r[0] + ' / ' + r[2])}</tr>` +
+    `<tr><td>Prange ISD, post-quantum bits</td>${cell(r => r[3].toFixed(1))}</tr>` +
+    `<tr><td>Prange ISD, classical bits</td>${cell(r => r[4].toFixed(1))}</tr>` +
+    `<tr><td>GV floor (random-code estimate)</td>${cell(r => r[5])}</tr>` +
+    `<tr><td>Lightest RAA word found (upper bound)</td>${cell(r => r[6] + (r[7] ? '' : ' ⚠'))}</tr>` +
+    `<tr><td>Zero-advantage degree (LDLR)</td>${cell(r => '&lt; ' + (r[8] + 1))}</tr>` +
+    `<tr><td>Walsh bias at that weight</td>${cell(r => '2^' + r[9].toFixed(0))}</tr>` +
+    `<tr><td>T-collusion secrecy (≤ T droplets)</td>${cell(() => '0 bits (unconditional)')}</tr>`;
+  const K = +$('bk').value, N = +$('bn').value, B = +$('bb').value;
+  $('bkV').textContent = K; $('bnV').textContent = N; $('bbV').textContent = B;
+  const n = Math.ceil(B * 1.5) + 4;
+  wasm.bandwidth(K, N - (N % B), B, 2, n, 2);
+  const b = out();
+  const row = (label, i, f) => `<tr><td>${label}</td><td>${f(b[i])}</td><td>${f(b[6 + i])}</td></tr>`;
+  $('bwTable').innerHTML = `<tr><th>${K}×${N - (N % B)}, ${B} slices, ${n} devices, e = 2</th><th>Output-column strips</th><th>Inner-K sub-shards</th></tr>` +
+    row('Weight held per device', 0, fmt) + row('Answers needed', 1, v => v) + row('Answer width (columns)', 2, v => v) +
+    row('Upload, all devices (× clear query)', 3, v => v.toFixed(2) + '×') +
+    row('Return if all answer (× clear result)', 4, v => v.toFixed(2) + '×') +
+    row('Return actually consumed (× clear result)', 5, v => v.toFixed(2) + '×');
+}
+
+const VERDICT = ['accepted', 'parse error', 'bad signature', 'unpinned root', 'unapproved measurement', 'nonce / key binding mismatch', 'duplicate shard key', 'wrong vendor count', 'replayed nonce'];
+function renderTriad() {
+  const broken = ($('b0').checked ? 1 : 0) | ($('b1').checked ? 2 : 0) | ($('b2').checked ? 4 : 0);
+  wasm.triad_verify(+$('scenario').value, broken);
+  const r = out();
+  const card = (name, detail, v) => `<div class="card"><h3>${name}</h3><div>${detail}</div><div class="verdict ${v === 0 ? 'ok' : 'bad'}">${VERDICT[v]}</div></div>`;
+  const priv = r[4];
+  $('triadCards').innerHTML =
+    card('AMD SEV-SNP', '1184-byte report, ECDSA P-384 VCEK', r[0]) +
+    card('Intel TDX', 'v4 quote, ECDSA P-256 attestation key', r[1]) +
+    card('AWS Nitro', 'COSE_Sign1, ES384', r[2]) +
+    card('Triad (distinct_vendors == 3)', 'every quote verified, shard keys distinct', r[3]) +
+    `<div class="card"><h3>Seed privacy</h3><div>assuming the checked vendors are compromised</div><div class="verdict ${priv === 1 ? 'ok' : priv === 0 ? 'bad' : 'warn'}">${priv === 1 ? 'seed stays private' : priv === 0 ? 'all three broken: seed exposed' : 'triad rejected: no seed provisioned'}</div></div>`;
+}
+
+async function renderLLM() {
+  try {
+    const j = await (await fetch('dragons_breath_benchmarks.json')).json();
+    const q = j.programs.tiny_llm_30_layer_sprayed_qa;
+    if (!q) throw new Error('no llm section');
+    $('llmRuns').innerHTML = q.runs.map(r => `<div class="card"><h3>${r.prompt}</h3>
+      <blockquote>${r.sprayed_text}</blockquote>
+      <div class="note">cleartext quantized: <i>${r.clear_text}</i></div>
+      <div class="verdict ${r.token_for_token_equal ? 'ok' : 'bad'}">${r.token_for_token_equal ? 'token-for-token identical' : 'diverged'} (${r.sprayed_ids.length} tokens)</div>
+      <div class="note">sprayed ${r.sprayed_seconds.toFixed(0)} s, clear ${r.clear_seconds.toFixed(2)} s</div></div>`).join('');
+    const s = q.spray;
+    $('llmMetrics').innerHTML = metric(s.projections.toLocaleString(), 'projections sprayed') +
+      metric(fmt(s.max_coded_strip_bytes), 'largest coded strip per device') +
+      metric(s.return_over_clear.toFixed(2) + '×', 'signed return vs clear response') +
+      metric(s.bad_answers_caught.toLocaleString(), 'poisoned answers caught') +
+      metric(String(s.honest_devices_blamed), 'honest devices blamed');
+  } catch (e) { $('llmRuns').innerHTML = '<p class="note">Benchmark results are not available next to this page.</p>'; }
+}
+
+(async () => {
+  try {
+    const res = await fetch('dragons_breath.wasm');
+    const { instance } = await WebAssembly.instantiate(await res.arrayBuffer(), {});
+    wasm = instance.exports;
+    window.__wasmExports = Object.keys(wasm);
+  } catch (e) { fatal('Could not load dragons_breath.wasm: ' + e); return; }
+  for (const id of ['loss', 'byz']) $(id).oninput = () => { $(id + 'V').textContent = $(id).value + '%'; };
+  $('run').onclick = () => { $('run').disabled = true; setTimeout(() => { try { runSpray(); } finally { $('run').disabled = false; } }, 20); };
+  for (const id of ['k', 'bk', 'bn', 'bb']) $(id).oninput = renderPosture;
+  for (const id of ['scenario', 'b0', 'b1', 'b2']) $(id).onchange = renderTriad;
+  renderPosture(); renderTriad(); runSpray(); renderLLM();
+  window.__ready = true;
+})();
+</script>
+</body>
+</html>
