@@ -1,0 +1,66 @@
+{
+ "machine": "shared laptop, 2 threads, other jobs running",
+ "commit": "df6f910",
+ "dims_k_n_t": [
+  6144,
+  5120,
+  96
+ ],
+ "threads": 2,
+ "key_rows": 112,
+ "column_vars": [
+  24,
+  23
+ ],
+ "keygen": {
+  "pcs_setup_ms": 361.8,
+  "commit_s_ms": 1326.8,
+  "prove_ms": 19168.4,
+  "verify_ms": 294.8,
+  "proof_bytes": 518700,
+  "key_share_bytes": 3452357,
+  "witness_dependent_field_elements_outside_pcs": 99,
+  "opening_s": {
+   "total": 260546,
+   "sumcheck_and_tier_evals": 17977,
+   "fold_commitments": 35136,
+   "eval_rings": 4392,
+   "labrador_rounds": 5,
+   "labrador_commitments": 117120,
+   "labrador_cross_terms": 43920,
+   "labrador_final_witness": 42001
+  },
+  "opening_ez": {
+   "total": 253938,
+   "sumcheck_and_tier_evals": 17817,
+   "fold_commitments": 35136,
+   "eval_rings": 4392,
+   "labrador_rounds": 5,
+   "labrador_commitments": 117120,
+   "labrador_cross_terms": 43920,
+   "labrador_final_witness": 35553
+  }
+ },
+ "offline": {
+  "coholder_key_share_half_ms": 685.9,
+  "coholder_fingerprints_ms": 231.5,
+  "fingerprint_bytes": 163840,
+  "owner_hint_ms": 1006.0,
+  "owner_hint_bytes": 41943040,
+  "key_component_bytes": 66355200
+ },
+ "online": {
+  "delta_bits": 16,
+  "flood_bound": 1024,
+  "fail_log2": -84.2,
+  "owner_body_share_ms": 1532.7,
+  "coholder_body_half_ms": 11.9,
+  "coholder_body_tag_ms": 3.8,
+  "owner_partial_decryption_ms": 286.5,
+  "coholder_partial_half_ms": 2.0,
+  "coholder_partial_tag_ms": 1.4,
+  "body_share_bytes": 2949120,
+  "partial_decryption_bytes": 2457600,
+  "half_bytes": 3840
+ }
+}

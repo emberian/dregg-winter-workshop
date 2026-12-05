@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// W-slot transform of the Gaussian-period ring: zero-spill scalarized CRT convolution.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer Data { uint64_t d[]; };
+layout(set = 0, binding = 1) readonly buffer Tab { uint64_t tab[]; };
+#include "slot_point.glsl"
+layout(push_constant) uniform Push {
+    uint plane;
+    uint pb;
+    uint hoff; // pb + TAB_SLOT_FWD or pb + TAB_SLOT_INV
+    uint base;
+    uint gx;
+    uint count; // elements * plane
+} pc;
+
+void main() {
+    uint g = LINEAR_ID(pc.gx, 64u);
+    if (g >= pc.count) {
+        return;
+    }
+    uint e = g / pc.plane, pt = g - e * pc.plane;
+    uint b0 = pc.base + e * 18u * pc.plane + pt;
+    uint64_t p = tab[pc.pb + TAB_P], mu = tab[pc.pb + TAB_MU];
+    uint64_t xs[18];
+    [[unroll]] for (uint w = 0u; w < 18u; w++) {
+        xs[w] = d[b0 + w * pc.plane];
+    }
+    slot_point(xs, pc.hoff, p, mu);
+    [[unroll]] for (uint l = 0u; l < 18u; l++) {
+        d[b0 + l * pc.plane] = xs[l];
+    }
+}

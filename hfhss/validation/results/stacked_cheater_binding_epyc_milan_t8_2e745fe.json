@@ -1,0 +1,10 @@
+{
+  "what": "per-nonce mining time, one plane (p = 251), TurboSHAKE256 ProductTile tickets, min of 5 after one warm-up; each strategy's first winning proof at the mining target, under the root-only and the registered-weight verifier",
+  "cpu": "AMD EPYC-Milan Processor",
+  "threads": 8,
+  "rows": [
+    {"m": 128, "k": 1024, "n": 3584, "r": 128, "subtiles_per_nonce": 14336, "target": 5146971002709138, "honest_mine_ms_per_nonce": 14.958, "honest_reassoc_ms_per_nonce": 11.779, "honest_denoise_ms_once": 17.986, "stacked_zero_job_ms_per_nonce": 7.400, "best_honest_over_stacked": 1.5918, "stacked_proof_root_only_valid": true, "stacked_proof_registered_valid": false, "zero_a_ms_per_nonce": 13.461, "zero_a_reassoc_ms_per_nonce": 11.080, "best_honest_over_best_zero_a": 1.0631, "zero_a_proof_registered_valid": true, "honest_proof_registered_valid": true, "validity_nonces": [2, 1, 1]},
+    {"m": 128, "k": 3584, "n": 1024, "r": 128, "subtiles_per_nonce": 14336, "target": 5146971002709138, "honest_mine_ms_per_nonce": 17.113, "honest_reassoc_ms_per_nonce": 18.343, "honest_denoise_ms_once": 18.341, "stacked_zero_job_ms_per_nonce": 10.743, "best_honest_over_stacked": 1.5929, "stacked_proof_root_only_valid": true, "stacked_proof_registered_valid": false, "zero_a_ms_per_nonce": 17.931, "zero_a_reassoc_ms_per_nonce": 17.688, "best_honest_over_best_zero_a": 0.9675, "zero_a_proof_registered_valid": true, "honest_proof_registered_valid": true, "validity_nonces": [1, 1, 1]},
+    {"m": 16, "k": 1024, "n": 3584, "r": 128, "subtiles_per_nonce": 1792, "target": 41175768021673106, "honest_mine_ms_per_nonce": 13.310, "honest_reassoc_ms_per_nonce": 7.972, "honest_denoise_ms_once": 15.466, "stacked_zero_job_ms_per_nonce": 4.523, "best_honest_over_stacked": 1.7626, "stacked_proof_root_only_valid": true, "stacked_proof_registered_valid": false, "zero_a_ms_per_nonce": 12.352, "zero_a_reassoc_ms_per_nonce": 8.318, "best_honest_over_best_zero_a": 0.9583, "zero_a_proof_registered_valid": true, "honest_proof_registered_valid": true, "validity_nonces": [1, 1, 1]}
+  ]
+}

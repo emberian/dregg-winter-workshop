@@ -1,0 +1,893 @@
+{
+ "cells": [
+  {
+   "dist": "cmlwe_1c",
+   "n": 100,
+   "q": 1021,
+   "m": 107,
+   "tours": 1,
+   "trials": 5,
+   "betas": [
+    28,
+    32,
+    34,
+    39,
+    40
+   ],
+   "median": 34,
+   "beta_pred": 21,
+   "beta_pred_lattice": 22,
+   "gap": 13,
+   "gap_lattice": 12,
+   "float_types": [
+    "long double"
+   ]
+  },
+  {
+   "dist": "cmlwe_1c",
+   "n": 100,
+   "q": 1021,
+   "m": 107,
+   "tours": 4,
+   "trials": 5,
+   "betas": [
+    19,
+    20,
+    21,
+    25,
+    27
+   ],
+   "median": 21,
+   "beta_pred": 21,
+   "beta_pred_lattice": 22,
+   "gap": 0,
+   "gap_lattice": -1,
+   "float_types": [
+    "long double"
+   ]
+  },
+  {
+   "dist": "cmlwe_1c",
+   "n": 110,
+   "q": 1021,
+   "m": 119,
+   "tours": 1,
+   "trials": 5,
+   "betas": [
+    43,
+    43,
+    43,
+    45,
+    46
+   ],
+   "median": 43,
+   "beta_pred": 35,
+   "beta_pred_lattice": 36,
+   "gap": 8,
+   "gap_lattice": 7,
+   "float_types": [
+    "long double"
+   ]
+  },
+  {
+   "dist": "cmlwe_1c",
+   "n": 110,
+   "q": 1021,
+   "m": 119,
+   "tours": 4,
+   "trials": 5,
+   "betas": [
+    25,
+    26,
+    26,
+    33,
+    38
+   ],
+   "median": 26,
+   "beta_pred": 35,
+   "beta_pred_lattice": 36,
+   "gap": -9,
+   "gap_lattice": -10,
+   "float_types": [
+    "long double"
+   ]
+  },
+  {
+   "dist": "cmlwe_1c",
+   "n": 120,
+   "q": 1021,
+   "m": 126,
+   "tours": 1,
+   "trials": 5,
+   "betas": [
+    47,
+    48,
+    52,
+    52,
+    56
+   ],
+   "median": 52,
+   "beta_pred": 46,
+   "beta_pred_lattice": 47,
+   "gap": 6,
+   "gap_lattice": 5,
+   "float_types": [
+    "long double"
+   ]
+  },
+  {
+   "dist": "cmlwe_1c",
+   "n": 120,
+   "q": 1021,
+   "m": 126,
+   "tours": 4,
+   "trials": 5,
+   "betas": [
+    33,
+    48,
+    48,
+    48,
+    50
+   ],
+   "median": 48,
+   "beta_pred": 46,
+   "beta_pred_lattice": 47,
+   "gap": 2,
+   "gap_lattice": 1,
+   "float_types": [
+    "long double"
+   ]
+  },
+  {
+   "dist": "cmlwe_1c",
+   "n": 130,
+   "q": 1021,
+   "m": 130,
+   "tours": 1,
+   "trials": 2,
+   "betas": [
+    54,
+    57
+   ],
+   "median": 55.5,
+   "beta_pred": 57,
+   "beta_pred_lattice": 58,
+   "gap": -1.5,
+   "gap_lattice": -2.5,
+   "float_types": [
+    "long double"
+   ]
+  },
+  {
+   "dist": "cmlwe_2c",
+   "n": 100,
+   "q": 1021,
+   "m": 95,
+   "tours": 1,
+   "trials": 5,
+   "betas": [
+    23,
+    24,
+    25,
+    26,
+    27
+   ],
+   "median": 25,
+   "beta_pred": 10,
+   "beta_pred_lattice": 11,
+   "gap": 15,
+   "gap_lattice": 14,
+   "float_types": [
+    "long double"
+   ]
+  },
+  {
+   "dist": "cmlwe_2c",
+   "n": 100,
+   "q": 1021,
+   "m": 95,
+   "tours": 4,
+   "trials": 5,
+   "betas": [
+    15,
+    16,
+    17,
+    19,
+    20
+   ],
+   "median": 17,
+   "beta_pred": 10,
+   "beta_pred_lattice": 11,
+   "gap": 7,
+   "gap_lattice": 6,
+   "float_types": [
+    "long double"
+   ]
+  },
+  {
+   "dist": "cmlwe_2c",
+   "n": 110,
+   "q": 1021,
+   "m": 117,
+   "tours": 1,
+   "trials": 5,
+   "betas": [
+    27,
+    27,
+    35,
+    37,
+    39
+   ],
+   "median": 35,
+   "beta_pred": 19,
+   "beta_pred_lattice": 20,
+   "gap": 16,
+   "gap_lattice": 15,
+   "float_types": [
+    "long double"
+   ]
+  },
+  {
+   "dist": "cmlwe_2c",
+   "n": 110,
+   "q": 1021,
+   "m": 117,
+   "tours": 4,
+   "trials": 5,
+   "betas": [
+    18,
+    19,
+    23,
+    24,
+    25
+   ],
+   "median": 23,
+   "beta_pred": 19,
+   "beta_pred_lattice": 20,
+   "gap": 4,
+   "gap_lattice": 3,
+   "float_types": [
+    "long double"
+   ]
+  },
+  {
+   "dist": "cmlwe_2c",
+   "n": 120,
+   "q": 1021,
+   "m": 120,
+   "tours": 1,
+   "trials": 5,
+   "betas": [
+    29,
+    39,
+    39,
+    40,
+    44
+   ],
+   "median": 39,
+   "beta_pred": 31,
+   "beta_pred_lattice": 32,
+   "gap": 8,
+   "gap_lattice": 7,
+   "float_types": [
+    "long double"
+   ]
+  },
+  {
+   "dist": "cmlwe_2c",
+   "n": 120,
+   "q": 1021,
+   "m": 120,
+   "tours": 4,
+   "trials": 5,
+   "betas": [
+    27,
+    28,
+    29,
+    29,
+    34
+   ],
+   "median": 29,
+   "beta_pred": 31,
+   "beta_pred_lattice": 32,
+   "gap": -2,
+   "gap_lattice": -3,
+   "float_types": [
+    "long double"
+   ]
+  },
+  {
+   "dist": "cmlwe_2c",
+   "n": 130,
+   "q": 1021,
+   "m": 126,
+   "tours": 1,
+   "trials": 5,
+   "betas": [
+    47,
+    47,
+    51,
+    52,
+    53
+   ],
+   "median": 51,
+   "beta_pred": 42,
+   "beta_pred_lattice": 43,
+   "gap": 9,
+   "gap_lattice": 8,
+   "float_types": [
+    "long double"
+   ]
+  },
+  {
+   "dist": "tier1_1c",
+   "n": 100,
+   "q": 1021,
+   "m": 107,
+   "tours": 1,
+   "trials": 5,
+   "betas": [
+    28,
+    29,
+    30,
+    31,
+    33
+   ],
+   "median": 30,
+   "beta_pred": 17,
+   "beta_pred_lattice": 18,
+   "gap": 13,
+   "gap_lattice": 12,
+   "float_types": [
+    "long double"
+   ]
+  },
+  {
+   "dist": "tier1_1c",
+   "n": 100,
+   "q": 1021,
+   "m": 107,
+   "tours": 4,
+   "trials": 5,
+   "betas": [
+    16,
+    17,
+    18,
+    19,
+    19
+   ],
+   "median": 18,
+   "beta_pred": 17,
+   "beta_pred_lattice": 18,
+   "gap": 1,
+   "gap_lattice": 0,
+   "float_types": [
+    "long double"
+   ]
+  },
+  {
+   "dist": "tier1_1c",
+   "n": 110,
+   "q": 1021,
+   "m": 117,
+   "tours": 1,
+   "trials": 5,
+   "betas": [
+    33,
+    41,
+    44,
+    45,
+    48
+   ],
+   "median": 44,
+   "beta_pred": 29,
+   "beta_pred_lattice": 29,
+   "gap": 15,
+   "gap_lattice": 15,
+   "float_types": [
+    "long double"
+   ]
+  },
+  {
+   "dist": "tier1_1c",
+   "n": 110,
+   "q": 1021,
+   "m": 117,
+   "tours": 4,
+   "trials": 5,
+   "betas": [
+    20,
+    24,
+    33,
+    33,
+    35
+   ],
+   "median": 33,
+   "beta_pred": 29,
+   "beta_pred_lattice": 29,
+   "gap": 4,
+   "gap_lattice": 4,
+   "float_types": [
+    "long double"
+   ]
+  },
+  {
+   "dist": "tier1_1c",
+   "n": 120,
+   "q": 1021,
+   "m": 126,
+   "tours": 1,
+   "trials": 5,
+   "betas": [
+    41,
+    47,
+    47,
+    48,
+    51
+   ],
+   "median": 47,
+   "beta_pred": 41,
+   "beta_pred_lattice": 41,
+   "gap": 6,
+   "gap_lattice": 6,
+   "float_types": [
+    "long double"
+   ]
+  },
+  {
+   "dist": "tier1_1c",
+   "n": 120,
+   "q": 1021,
+   "m": 126,
+   "tours": 4,
+   "trials": 5,
+   "betas": [
+    42,
+    44,
+    44,
+    45,
+    46
+   ],
+   "median": 44,
+   "beta_pred": 41,
+   "beta_pred_lattice": 41,
+   "gap": 3,
+   "gap_lattice": 3,
+   "float_types": [
+    "long double"
+   ]
+  },
+  {
+   "dist": "tier1_1c",
+   "n": 130,
+   "q": 1021,
+   "m": 126,
+   "tours": 1,
+   "trials": 5,
+   "betas": [
+    51,
+    52,
+    54,
+    58,
+    59
+   ],
+   "median": 54,
+   "beta_pred": 53,
+   "beta_pred_lattice": 53,
+   "gap": 1,
+   "gap_lattice": 1,
+   "float_types": [
+    "long double"
+   ]
+  },
+  {
+   "dist": "tier1_1c",
+   "n": 130,
+   "q": 1021,
+   "m": 126,
+   "tours": 4,
+   "trials": 2,
+   "betas": [
+    46,
+    49
+   ],
+   "median": 47.5,
+   "beta_pred": 53,
+   "beta_pred_lattice": 53,
+   "gap": -5.5,
+   "gap_lattice": -5.5,
+   "float_types": [
+    "long double"
+   ]
+  },
+  {
+   "dist": "tier1_2c",
+   "n": 100,
+   "q": 1021,
+   "m": 83,
+   "tours": 1,
+   "trials": 5,
+   "betas": [
+    17,
+    19,
+    20,
+    24,
+    25
+   ],
+   "median": 20,
+   "beta_pred": 9,
+   "beta_pred_lattice": 9,
+   "gap": 11,
+   "gap_lattice": 11,
+   "float_types": [
+    "long double"
+   ]
+  },
+  {
+   "dist": "tier1_2c",
+   "n": 100,
+   "q": 1021,
+   "m": 83,
+   "tours": 4,
+   "trials": 5,
+   "betas": [
+    13,
+    15,
+    15,
+    17,
+    18
+   ],
+   "median": 15,
+   "beta_pred": 9,
+   "beta_pred_lattice": 9,
+   "gap": 6,
+   "gap_lattice": 6,
+   "float_types": [
+    "long double"
+   ]
+  },
+  {
+   "dist": "tier1_2c",
+   "n": 110,
+   "q": 1021,
+   "m": 113,
+   "tours": 1,
+   "trials": 5,
+   "betas": [
+    27,
+    28,
+    29,
+    33,
+    34
+   ],
+   "median": 29,
+   "beta_pred": 15,
+   "beta_pred_lattice": 16,
+   "gap": 14,
+   "gap_lattice": 13,
+   "float_types": [
+    "long double"
+   ]
+  },
+  {
+   "dist": "tier1_2c",
+   "n": 110,
+   "q": 1021,
+   "m": 113,
+   "tours": 4,
+   "trials": 5,
+   "betas": [
+    15,
+    20,
+    22,
+    23,
+    24
+   ],
+   "median": 22,
+   "beta_pred": 15,
+   "beta_pred_lattice": 16,
+   "gap": 7,
+   "gap_lattice": 6,
+   "float_types": [
+    "long double"
+   ]
+  },
+  {
+   "dist": "tier1_2c",
+   "n": 120,
+   "q": 1021,
+   "m": 112,
+   "tours": 1,
+   "trials": 5,
+   "betas": [
+    27,
+    30,
+    33,
+    39,
+    42
+   ],
+   "median": 33,
+   "beta_pred": 25,
+   "beta_pred_lattice": 25,
+   "gap": 8,
+   "gap_lattice": 8,
+   "float_types": [
+    "long double"
+   ]
+  },
+  {
+   "dist": "tier1_2c",
+   "n": 120,
+   "q": 1021,
+   "m": 112,
+   "tours": 4,
+   "trials": 5,
+   "betas": [
+    20,
+    22,
+    24,
+    28,
+    29
+   ],
+   "median": 24,
+   "beta_pred": 25,
+   "beta_pred_lattice": 25,
+   "gap": -1,
+   "gap_lattice": -1,
+   "float_types": [
+    "long double"
+   ]
+  },
+  {
+   "dist": "tier1_2c",
+   "n": 130,
+   "q": 1021,
+   "m": 98,
+   "tours": 1,
+   "trials": 5,
+   "betas": [
+    40,
+    47,
+    47,
+    48,
+    52
+   ],
+   "median": 47,
+   "beta_pred": 41,
+   "beta_pred_lattice": 41,
+   "gap": 6,
+   "gap_lattice": 6,
+   "float_types": [
+    "long double"
+   ]
+  },
+  {
+   "dist": "tier1_2c",
+   "n": 130,
+   "q": 1021,
+   "m": 98,
+   "tours": 4,
+   "trials": 5,
+   "betas": [
+    38,
+    38,
+    41,
+    44,
+    45
+   ],
+   "median": 41,
+   "beta_pred": 41,
+   "beta_pred_lattice": 41,
+   "gap": 0,
+   "gap_lattice": 0,
+   "float_types": [
+    "long double"
+   ]
+  },
+  {
+   "dist": "tmhss",
+   "n": 100,
+   "q": 1021,
+   "m": 107,
+   "tours": 1,
+   "trials": 5,
+   "betas": [
+    29,
+    30,
+    37,
+    37,
+    37
+   ],
+   "median": 37,
+   "beta_pred": 21,
+   "beta_pred_lattice": 22,
+   "gap": 16,
+   "gap_lattice": 15,
+   "float_types": [
+    "long double"
+   ]
+  },
+  {
+   "dist": "tmhss",
+   "n": 100,
+   "q": 1021,
+   "m": 107,
+   "tours": 4,
+   "trials": 5,
+   "betas": [
+    22,
+    22,
+    24,
+    24,
+    25
+   ],
+   "median": 24,
+   "beta_pred": 21,
+   "beta_pred_lattice": 22,
+   "gap": 3,
+   "gap_lattice": 2,
+   "float_types": [
+    "long double"
+   ]
+  },
+  {
+   "dist": "tmhss",
+   "n": 110,
+   "q": 1021,
+   "m": 119,
+   "tours": 1,
+   "trials": 5,
+   "betas": [
+    43,
+    43,
+    46,
+    47,
+    47
+   ],
+   "median": 46,
+   "beta_pred": 35,
+   "beta_pred_lattice": 36,
+   "gap": 11,
+   "gap_lattice": 10,
+   "float_types": [
+    "long double"
+   ]
+  },
+  {
+   "dist": "tmhss",
+   "n": 110,
+   "q": 1021,
+   "m": 119,
+   "tours": 4,
+   "trials": 5,
+   "betas": [
+    25,
+    28,
+    28,
+    30,
+    33
+   ],
+   "median": 28,
+   "beta_pred": 35,
+   "beta_pred_lattice": 36,
+   "gap": -7,
+   "gap_lattice": -8,
+   "float_types": [
+    "long double"
+   ]
+  },
+  {
+   "dist": "tmhss",
+   "n": 120,
+   "q": 1021,
+   "m": 126,
+   "tours": 1,
+   "trials": 5,
+   "betas": [
+    49,
+    51,
+    51,
+    53,
+    54
+   ],
+   "median": 51,
+   "beta_pred": 46,
+   "beta_pred_lattice": 47,
+   "gap": 5,
+   "gap_lattice": 4,
+   "float_types": [
+    "long double"
+   ]
+  },
+  {
+   "dist": "tmhss",
+   "n": 120,
+   "q": 1021,
+   "m": 126,
+   "tours": 4,
+   "trials": 5,
+   "betas": [
+    41,
+    46,
+    47,
+    48,
+    49
+   ],
+   "median": 47,
+   "beta_pred": 46,
+   "beta_pred_lattice": 47,
+   "gap": 1,
+   "gap_lattice": 0,
+   "float_types": [
+    "long double"
+   ]
+  },
+  {
+   "dist": "tmhss",
+   "n": 130,
+   "q": 1021,
+   "m": 130,
+   "tours": 1,
+   "trials": 4,
+   "betas": [
+    55,
+    56,
+    57,
+    62
+   ],
+   "median": 56.5,
+   "beta_pred": 57,
+   "beta_pred_lattice": 58,
+   "gap": -0.5,
+   "gap_lattice": -1.5,
+   "float_types": [
+    "long double"
+   ]
+  },
+  {
+   "dist": "tmhss",
+   "n": 130,
+   "q": 1021,
+   "m": 130,
+   "tours": 4,
+   "trials": 2,
+   "betas": [
+    52,
+    55
+   ],
+   "median": 53.5,
+   "beta_pred": 57,
+   "beta_pred_lattice": 58,
+   "gap": -3.5,
+   "gap_lattice": -4.5,
+   "float_types": [
+    "long double"
+   ]
+  }
+ ],
+ "fits": {
+  "tours1_model": {
+   "intercept": 22.08215877605108,
+   "slope": -0.3830261414287435,
+   "points": 13
+  },
+  "tours1_lattice": {
+   "intercept": 22.05155482815057,
+   "slope": -0.3913373860182371,
+   "points": 13
+  },
+  "tours4_model": {
+   "intercept": 0.05018922328347464,
+   "slope": -0.042259866642638325,
+   "points": 11
+  },
+  "tours4_lattice": {
+   "intercept": 0.34837147887323994,
+   "slope": -0.06254401408450705,
+   "points": 11
+  }
+ },
+ "failed": [],
+ "not_found_within_bmax": [],
+ "note": "gap = median measured success block size minus prediction; negative means the attack succeeded earlier than the criterion predicts"
+}

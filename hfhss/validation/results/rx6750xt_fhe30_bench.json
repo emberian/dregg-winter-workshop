@@ -1,0 +1,3710 @@
+{
+  "hardware": {
+    "gpu": "AMD Radeon RX 6750 XT (RDNA2 Navi 22, 40 CUs, 12 GB GDDR6, 96 MB Infinity Cache)",
+    "cpu": "Intel Core i9-12900 (24 logical threads, AVX2)",
+    "gpu_busy_percent_before_runs": 0,
+    "load_avg_1m_at_lora_sweep": 3.23
+  },
+  "drivers": {
+    "amdvlk": {
+      "icd": "/etc/vulkan/icd.d/amd_icd64.json",
+      "device_string": "AMD Radeon RX 6750 XT (Vulkan 1.4.313)",
+      "rns30": {
+        "device": "AMD Radeon RX 6750 XT",
+        "n": 512,
+        "l_data": 6,
+        "l_special": 2,
+        "gate_ok": true,
+        "gate_checks": [
+          {
+            "name": "ntt32 forward rows vs CPU",
+            "len": 9216,
+            "mismatches": 0
+          },
+          {
+            "name": "ntt32 roundtrip inv(fwd(x)) == x",
+            "len": 9216,
+            "mismatches": 0
+          },
+          {
+            "name": "slot32 forward vs CPU SlotConv",
+            "len": 9216,
+            "mismatches": 0
+          },
+          {
+            "name": "slot32 roundtrip inv(fwd(x)) == x",
+            "len": 9216,
+            "mismatches": 0
+          },
+          {
+            "name": "gemm_pt32 (u7 x i8 + IC swizzle) vs CPU",
+            "len": 1225728,
+            "mismatches": 0
+          },
+          {
+            "name": "gemm_i8_32 (16-dot4 tensor) vs exact reference",
+            "len": 576,
+            "mismatches": 0
+          },
+          {
+            "name": "bconv32 (6 -> 2) vs exact centered CRT",
+            "len": 1026,
+            "mismatches": 0
+          },
+          {
+            "name": "ks32 (6-digit arbitrary-L) vs CPU",
+            "len": 18432,
+            "mismatches": 0
+          },
+          {
+            "name": "xof_a32 on-GPU seed_a expansion vs CPU",
+            "len": 202752,
+            "mismatches": 0
+          }
+        ],
+        "gemm_pt32_5120x5120_9216tok_1limb_noswz_ms": 424.277,
+        "gemm_pt32_5120x5120_9216tok_1limb_swz8_ms": 160.661,
+        "ntt32_r2_rows_ms": 0.293,
+        "slot32_r2_ms": 0.149,
+        "batch6_overlapped_ms": 0.178,
+        "batch6_overlapped_barriers": 1,
+        "batch6_serialized_ms": 0.221,
+        "batch6_serialized_barriers": 12,
+        "pipeline_stats": {}
+      },
+      "rns54_gate": {
+        "comparisons": 199,
+        "words_compared": 644367821,
+        "mismatching_comparisons": 0,
+        "mutations": [
+          {
+            "mutation": "corrupted twiddle (prime 0, index 2, bit 0)",
+            "detected": true,
+            "words_differing": 2359296
+          },
+          {
+            "mutation": "wrong key digit (s_Z key, digit 1, prime 0, one coefficient off by one)",
+            "detected": true,
+            "words_differing": 1
+          },
+          {
+            "mutation": "corrupted inverse slot leaf of P (one Montgomery coefficient off by one), fused ModDown",
+            "detected": true,
+            "words_differing": 55296
+          },
+          {
+            "mutation": "tampered ciphertext coefficient (c_3, prime 1, one point off by one)",
+            "detected": true,
+            "words_differing": 18874368
+          },
+          {
+            "mutation": "wrong resident key a word (k_XZ, digit 1, prime P, one word off by one) through ks_ntt (HybridR2)",
+            "detected": true,
+            "words_differing": 1
+          },
+          {
+            "mutation": "one word of M' off by one (bconv.comp, 64-bit words)",
+            "detected": true,
+            "words_differing": 1000
+          },
+          {
+            "mutation": "low byte of one M' word flipped (bconv_i8.comp, int8 dot products)",
+            "detected": true,
+            "words_differing": 1000
+          },
+          {
+            "mutation": "tampered operand coefficient (right a, prime 1, one point off by one)",
+            "detected": true,
+            "words_differing": 1024
+          },
+          {
+            "mutation": "tampered operand coefficient (right a, prime 1, one point off by one) (int8 dot-product GEMM)",
+            "detected": true,
+            "words_differing": 1024
+          },
+          {
+            "mutation": "one weight off by one (gemm_pt, row 5, column 3)",
+            "detected": true,
+            "words_differing": 36864
+          },
+          {
+            "mutation": "wrong trace key (sigma^9, digit 0, prime 1, one coefficient off by one), seen at the output",
+            "detected": true,
+            "words_differing": 9437184
+          }
+        ]
+      },
+      "rns54_pt5120_phases": [
+        {
+          "phase": "pt matmul, coefficient GEMM, K = 5120, n_out = 5120, 9216 tokens per call",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "batch_gpu": {
+              "ms": 2064.018,
+              "dispatches": 1
+            },
+            "gemm_pt": {
+              "ms": 0.0,
+              "dispatches": 4
+            }
+          }
+        },
+        {
+          "phase": "pt matmul, slot tensor + trace, K = 5130, n_out = 5120, 512 tokens per call (10 blocks)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 0.0,
+              "dispatches": 120
+            },
+            "batch_gpu": {
+              "ms": 640.137,
+              "dispatches": 1
+            },
+            "convert": {
+              "ms": 0.0,
+              "dispatches": 240
+            },
+            "copy": {
+              "ms": 0.0,
+              "dispatches": 180
+            },
+            "gather": {
+              "ms": 0.0,
+              "dispatches": 60
+            },
+            "gemm_i8": {
+              "ms": 0.0,
+              "dispatches": 20
+            },
+            "ks_ip_r": {
+              "ms": 0.0,
+              "dispatches": 150
+            },
+            "md_fin": {
+              "ms": 0.0,
+              "dispatches": 120
+            },
+            "ntt_rows": {
+              "ms": 0.0,
+              "dispatches": 360
+            },
+            "rot_add": {
+              "ms": 0.0,
+              "dispatches": 100
+            },
+            "slot": {
+              "ms": 0.0,
+              "dispatches": 360
+            }
+          }
+        }
+      ],
+      "rns54_lora_phases": [
+        {
+          "phase": "upload two operand ciphertexts (K_1 = 8)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": 4718592,
+          "kernels": {
+            "upload": {
+              "ms": 0.298,
+              "dispatches": 4
+            },
+            "xof_a": {
+              "ms": 9.436,
+              "dispatches": 4
+            }
+          }
+        },
+        {
+          "phase": "tensor (2n x 8 x 2n per prime and slot), native-word GEMM",
+          "cpu_ms": 169.0,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "gather": {
+              "ms": 0.298,
+              "dispatches": 8
+            },
+            "gemm": {
+              "ms": 3.509,
+              "dispatches": 2
+            }
+          }
+        },
+        {
+          "phase": "tensor_rank (2n x 8 x (n + 8) per prime and slot), native-word GEMM",
+          "cpu_ms": 81.443,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "copy": {
+              "ms": 0.121,
+              "dispatches": 2
+            },
+            "gather": {
+              "ms": 0.277,
+              "dispatches": 8
+            },
+            "gemm": {
+              "ms": 1.709,
+              "dispatches": 2
+            },
+            "ntt_rows": {
+              "ms": 0.083,
+              "dispatches": 2
+            }
+          }
+        },
+        {
+          "phase": "tensor (2n x 8 x 2n), int8 dot-product GEMM",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "gather": {
+              "ms": 0.283,
+              "dispatches": 8
+            },
+            "gemm_i8": {
+              "ms": 5.022,
+              "dispatches": 2
+            }
+          }
+        },
+        {
+          "phase": "tensor_rank (2n x 8 x (n + 8)), int8 dot-product GEMM",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "copy": {
+              "ms": 0.094,
+              "dispatches": 2
+            },
+            "gather": {
+              "ms": 0.241,
+              "dispatches": 8
+            },
+            "gemm_i8": {
+              "ms": 2.421,
+              "dispatches": 2
+            },
+            "ntt_rows": {
+              "ms": 0.07,
+              "dispatches": 2
+            }
+          }
+        },
+        {
+          "phase": "GEMM kernel of tensor (K_1 = 8), native 64-bit words, 10 interleaved runs, GPU time (min)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "min": {
+              "ms": 0.0,
+              "dispatches": 2
+            },
+            "median": {
+              "ms": 0.0,
+              "dispatches": 2
+            },
+            "max": {
+              "ms": 0.0,
+              "dispatches": 2
+            }
+          }
+        },
+        {
+          "phase": "GEMM kernel of tensor (K_1 = 8), int8 dot products, 10 interleaved runs, GPU time (min)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "min": {
+              "ms": 0.0,
+              "dispatches": 2
+            },
+            "median": {
+              "ms": 0.0,
+              "dispatches": 2
+            },
+            "max": {
+              "ms": 0.0,
+              "dispatches": 2
+            }
+          }
+        },
+        {
+          "phase": "NTT rows, one R2 component (mean of 16 back to back)",
+          "cpu_ms": 2.063,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {}
+        },
+        {
+          "phase": "NTT columns, one R2 component (mean of 16 back to back)",
+          "cpu_ms": 4.187,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {}
+        },
+        {
+          "phase": "INTT columns, one R2 component (mean of 16 back to back)",
+          "cpu_ms": 4.836,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {}
+        },
+        {
+          "phase": "INTT rows, one R2 component (mean of 16 back to back)",
+          "cpu_ms": 2.486,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {}
+        },
+        {
+          "phase": "slot transform, one R2 component (mean of 16 back to back)",
+          "cpu_ms": 1.981,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {}
+        },
+        {
+          "phase": "fwd_r2 (slot + rows + columns), one R2 component (mean of 16 back to back)",
+          "cpu_ms": 8.664,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {}
+        },
+        {
+          "phase": "inv_r2, one R2 component (mean of 16 back to back)",
+          "cpu_ms": 9.603,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {}
+        },
+        {
+          "phase": "key a-half expansion from seed, one (digit, prime)",
+          "cpu_ms": 3.6,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "xof_a": {
+              "ms": 1.806,
+              "dispatches": 1
+            }
+          }
+        },
+        {
+          "phase": "upload b halves of both R2 keys (once per key set)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": 452984832,
+          "kernels": {}
+        },
+        {
+          "phase": "upload tensor ciphertext (4 components x 2 primes)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": 301989888,
+          "kernels": {
+            "upload": {
+              "ms": 40.354,
+              "dispatches": 8
+            }
+          }
+        },
+        {
+          "phase": "download relinearized ciphertext (2 components x 2 primes)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": 150994944,
+          "kernels": {
+            "download": {
+              "ms": 67.796,
+              "dispatches": 4
+            }
+          }
+        },
+        {
+          "phase": "mod_up of one R2 component pair (2 digits x 3 primes)",
+          "cpu_ms": 139.972,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "convert": {
+              "ms": 0.705,
+              "dispatches": 4
+            },
+            "copy": {
+              "ms": 0.384,
+              "dispatches": 2
+            },
+            "ntt_cols": {
+              "ms": 0.896,
+              "dispatches": 2
+            },
+            "ntt_cols_digit": {
+              "ms": 1.614,
+              "dispatches": 4
+            },
+            "ntt_rows": {
+              "ms": 2.77,
+              "dispatches": 6
+            },
+            "slot": {
+              "ms": 1.516,
+              "dispatches": 6
+            }
+          }
+        },
+        {
+          "phase": "key inner product, one R2 key, a-half streamed from seed (tiles of 9216 rows)",
+          "cpu_ms": 28.619,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "ks_ip": {
+              "ms": 3.047,
+              "dispatches": 3
+            },
+            "xof_a": {
+              "ms": 11.94,
+              "dispatches": 6
+            }
+          }
+        },
+        {
+          "phase": "key inner product, one R2 key, a-half streamed from seed (tiles of 2048 rows)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "ks_ip": {
+              "ms": 2.724,
+              "dispatches": 15
+            },
+            "xof_a": {
+              "ms": 11.999,
+              "dispatches": 30
+            }
+          }
+        },
+        {
+          "phase": "key inner product, one R2 key, a-half streamed from seed (tiles of 256 rows)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "ks_ip": {
+              "ms": 8.836,
+              "dispatches": 108
+            },
+            "xof_a": {
+              "ms": 71.692,
+              "dispatches": 216
+            }
+          }
+        },
+        {
+          "phase": "key inner product, one R2 key, a-half streamed from seed (tiles of 32 rows)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "ks_ip": {
+              "ms": 58.088,
+              "dispatches": 864
+            },
+            "xof_a": {
+              "ms": 371.793,
+              "dispatches": 1728
+            }
+          }
+        },
+        {
+          "phase": "key inner product, one R2 key, a-half resident on the device",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "ks_ip": {
+              "ms": 2.61,
+              "dispatches": 3
+            }
+          }
+        },
+        {
+          "phase": "mod_down of an accumulator pair (2 components x 3 primes)",
+          "cpu_ms": 103.05,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "convert": {
+              "ms": 1.056,
+              "dispatches": 4
+            },
+            "md_fin": {
+              "ms": 0.902,
+              "dispatches": 4
+            },
+            "ntt_cols": {
+              "ms": 2.434,
+              "dispatches": 6
+            },
+            "ntt_rows": {
+              "ms": 2.662,
+              "dispatches": 6
+            },
+            "slot": {
+              "ms": 1.46,
+              "dispatches": 6
+            }
+          }
+        },
+        {
+          "phase": "relin_accumulate (2 mod_up + 2 key inner products)",
+          "cpu_ms": 405.789,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "convert": {
+              "ms": 1.269,
+              "dispatches": 8
+            },
+            "copy": {
+              "ms": 0.851,
+              "dispatches": 4
+            },
+            "ks_ip": {
+              "ms": 6.781,
+              "dispatches": 6
+            },
+            "ntt_cols": {
+              "ms": 1.616,
+              "dispatches": 4
+            },
+            "ntt_cols_digit": {
+              "ms": 3.024,
+              "dispatches": 8
+            },
+            "ntt_rows": {
+              "ms": 5.093,
+              "dispatches": 12
+            },
+            "slot": {
+              "ms": 2.748,
+              "dispatches": 12
+            },
+            "xof_a": {
+              "ms": 26.145,
+              "dispatches": 12
+            }
+          }
+        },
+        {
+          "phase": "relinearize, operands on device, key a-halves streamed from seed",
+          "cpu_ms": 561.806,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 1.579,
+              "dispatches": 4
+            },
+            "convert": {
+              "ms": 2.642,
+              "dispatches": 12
+            },
+            "copy": {
+              "ms": 0.963,
+              "dispatches": 4
+            },
+            "ks_ip": {
+              "ms": 6.729,
+              "dispatches": 6
+            },
+            "md_fin": {
+              "ms": 0.946,
+              "dispatches": 4
+            },
+            "ntt_cols": {
+              "ms": 4.176,
+              "dispatches": 10
+            },
+            "ntt_cols_digit": {
+              "ms": 3.127,
+              "dispatches": 8
+            },
+            "ntt_rows": {
+              "ms": 7.989,
+              "dispatches": 18
+            },
+            "slot": {
+              "ms": 4.596,
+              "dispatches": 18
+            },
+            "xof_a": {
+              "ms": 26.256,
+              "dispatches": 12
+            }
+          }
+        },
+        {
+          "phase": "upload b halves and expand a halves of both R2 keys on the device (once per key set)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": 452984832,
+          "kernels": {
+            "upload": {
+              "ms": 70.403,
+              "dispatches": 12
+            },
+            "xof_a": {
+              "ms": 49.602,
+              "dispatches": 12
+            }
+          }
+        },
+        {
+          "phase": "relinearize, operands on device, key a-halves resident",
+          "cpu_ms": 561.806,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 1.589,
+              "dispatches": 4
+            },
+            "convert": {
+              "ms": 2.659,
+              "dispatches": 12
+            },
+            "copy": {
+              "ms": 0.96,
+              "dispatches": 4
+            },
+            "ks_ip": {
+              "ms": 5.929,
+              "dispatches": 6
+            },
+            "md_fin": {
+              "ms": 0.963,
+              "dispatches": 4
+            },
+            "ntt_cols": {
+              "ms": 4.199,
+              "dispatches": 10
+            },
+            "ntt_cols_digit": {
+              "ms": 3.124,
+              "dispatches": 8
+            },
+            "ntt_rows": {
+              "ms": 8.052,
+              "dispatches": 18
+            },
+            "slot": {
+              "ms": 4.67,
+              "dispatches": 18
+            }
+          }
+        },
+        {
+          "phase": "relinearize, key a-halves resident, one submission, ModUp/ModDown as separate passes",
+          "cpu_ms": 561.806,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 0.0,
+              "dispatches": 4
+            },
+            "batch_gpu": {
+              "ms": 26.078,
+              "dispatches": 1
+            },
+            "convert": {
+              "ms": 0.0,
+              "dispatches": 12
+            },
+            "copy": {
+              "ms": 0.0,
+              "dispatches": 4
+            },
+            "ks_ip": {
+              "ms": 0.0,
+              "dispatches": 6
+            },
+            "md_fin": {
+              "ms": 0.0,
+              "dispatches": 4
+            },
+            "ntt_cols": {
+              "ms": 0.0,
+              "dispatches": 10
+            },
+            "ntt_cols_digit": {
+              "ms": 0.0,
+              "dispatches": 8
+            },
+            "ntt_rows": {
+              "ms": 0.0,
+              "dispatches": 18
+            },
+            "slot": {
+              "ms": 0.0,
+              "dispatches": 18
+            }
+          }
+        },
+        {
+          "phase": "relinearize, key a-halves resident, one submission, fused ModUp/ModDown",
+          "cpu_ms": 561.806,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 0.0,
+              "dispatches": 4
+            },
+            "batch_gpu": {
+              "ms": 26.155,
+              "dispatches": 1
+            },
+            "ks_ip": {
+              "ms": 0.0,
+              "dispatches": 6
+            },
+            "ntt_cols": {
+              "ms": 0.0,
+              "dispatches": 10
+            },
+            "ntt_cols_digit": {
+              "ms": 0.0,
+              "dispatches": 8
+            },
+            "ntt_rows": {
+              "ms": 0.0,
+              "dispatches": 18
+            },
+            "slot_conv": {
+              "ms": 0.0,
+              "dispatches": 6
+            }
+          }
+        },
+        {
+          "phase": "relinearize, key a-halves resident, one submission, key inner product in the digit column NTT (ks_ntt), ModUp/ModDown as separate passes",
+          "cpu_ms": 561.806,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 0.0,
+              "dispatches": 4
+            },
+            "batch_gpu": {
+              "ms": 25.292,
+              "dispatches": 1
+            },
+            "convert": {
+              "ms": 0.0,
+              "dispatches": 12
+            },
+            "copy": {
+              "ms": 0.0,
+              "dispatches": 4
+            },
+            "ks_ntt": {
+              "ms": 0.0,
+              "dispatches": 3
+            },
+            "md_fin": {
+              "ms": 0.0,
+              "dispatches": 4
+            },
+            "ntt_cols": {
+              "ms": 0.0,
+              "dispatches": 10
+            },
+            "ntt_rows": {
+              "ms": 0.0,
+              "dispatches": 18
+            },
+            "slot": {
+              "ms": 0.0,
+              "dispatches": 18
+            }
+          }
+        },
+        {
+          "phase": "relinearize, key a-halves resident, one submission, key inner product in the digit column NTT (ks_ntt), fused ModUp/ModDown",
+          "cpu_ms": 561.806,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 0.0,
+              "dispatches": 4
+            },
+            "batch_gpu": {
+              "ms": 25.301,
+              "dispatches": 1
+            },
+            "ks_ntt": {
+              "ms": 0.0,
+              "dispatches": 3
+            },
+            "ntt_cols": {
+              "ms": 0.0,
+              "dispatches": 10
+            },
+            "ntt_rows": {
+              "ms": 0.0,
+              "dispatches": 18
+            },
+            "slot_conv": {
+              "ms": 0.0,
+              "dispatches": 6
+            }
+          }
+        },
+        {
+          "phase": "relinearize, separate inner product (ks_ip), 10 interleaved runs, sum of GPU kernel intervals (min)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 1.29,
+              "dispatches": 4
+            },
+            "convert": {
+              "ms": 1.826,
+              "dispatches": 12
+            },
+            "copy": {
+              "ms": 0.681,
+              "dispatches": 4
+            },
+            "ks_ip": {
+              "ms": 5.458,
+              "dispatches": 6
+            },
+            "md_fin": {
+              "ms": 0.68,
+              "dispatches": 4
+            },
+            "ntt_cols": {
+              "ms": 3.488,
+              "dispatches": 10
+            },
+            "ntt_cols_digit": {
+              "ms": 2.545,
+              "dispatches": 8
+            },
+            "ntt_rows": {
+              "ms": 6.774,
+              "dispatches": 18
+            },
+            "slot": {
+              "ms": 3.398,
+              "dispatches": 18
+            },
+            "median": {
+              "ms": 26.199,
+              "dispatches": 1
+            },
+            "max": {
+              "ms": 26.22,
+              "dispatches": 1
+            }
+          }
+        },
+        {
+          "phase": "relinearize, inner product in the digit column NTT (ks_ntt), 10 interleaved runs, sum of GPU kernel intervals (min)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 1.299,
+              "dispatches": 4
+            },
+            "convert": {
+              "ms": 1.821,
+              "dispatches": 12
+            },
+            "copy": {
+              "ms": 0.559,
+              "dispatches": 4
+            },
+            "ks_ntt": {
+              "ms": 7.321,
+              "dispatches": 3
+            },
+            "md_fin": {
+              "ms": 0.678,
+              "dispatches": 4
+            },
+            "ntt_cols": {
+              "ms": 3.488,
+              "dispatches": 10
+            },
+            "ntt_rows": {
+              "ms": 6.776,
+              "dispatches": 18
+            },
+            "slot": {
+              "ms": 3.396,
+              "dispatches": 18
+            },
+            "median": {
+              "ms": 25.36,
+              "dispatches": 1
+            },
+            "max": {
+              "ms": 25.374,
+              "dispatches": 1
+            }
+          }
+        },
+        {
+          "phase": "relinearize, Amdahl, separate, ks_ip + the converted digits' column passes not run (the region ks_ntt replaces), 10 interleaved runs, sum of GPU kernel intervals (min)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 1.283,
+              "dispatches": 4
+            },
+            "convert": {
+              "ms": 1.824,
+              "dispatches": 12
+            },
+            "copy": {
+              "ms": 0.558,
+              "dispatches": 4
+            },
+            "md_fin": {
+              "ms": 0.681,
+              "dispatches": 4
+            },
+            "ntt_cols": {
+              "ms": 3.5,
+              "dispatches": 10
+            },
+            "ntt_rows": {
+              "ms": 6.774,
+              "dispatches": 18
+            },
+            "slot": {
+              "ms": 3.394,
+              "dispatches": 18
+            },
+            "median": {
+              "ms": 18.027,
+              "dispatches": 1
+            },
+            "max": {
+              "ms": 18.043,
+              "dispatches": 1
+            }
+          }
+        },
+        {
+          "phase": "relinearize, Amdahl, separate, ks_ip not run, 10 interleaved runs, sum of GPU kernel intervals (min)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 1.287,
+              "dispatches": 4
+            },
+            "convert": {
+              "ms": 1.825,
+              "dispatches": 12
+            },
+            "copy": {
+              "ms": 0.653,
+              "dispatches": 4
+            },
+            "md_fin": {
+              "ms": 0.682,
+              "dispatches": 4
+            },
+            "ntt_cols": {
+              "ms": 3.5,
+              "dispatches": 10
+            },
+            "ntt_cols_digit": {
+              "ms": 2.543,
+              "dispatches": 8
+            },
+            "ntt_rows": {
+              "ms": 6.773,
+              "dispatches": 18
+            },
+            "slot": {
+              "ms": 3.397,
+              "dispatches": 18
+            },
+            "median": {
+              "ms": 20.669,
+              "dispatches": 1
+            },
+            "max": {
+              "ms": 20.68,
+              "dispatches": 1
+            }
+          }
+        },
+        {
+          "phase": "relinearize, Amdahl, separate, every NTT pass and ks_ip not run, 10 interleaved runs, sum of GPU kernel intervals (min)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 1.321,
+              "dispatches": 4
+            },
+            "convert": {
+              "ms": 1.838,
+              "dispatches": 12
+            },
+            "copy": {
+              "ms": 0.667,
+              "dispatches": 4
+            },
+            "md_fin": {
+              "ms": 0.754,
+              "dispatches": 4
+            },
+            "slot": {
+              "ms": 3.418,
+              "dispatches": 18
+            },
+            "median": {
+              "ms": 8.023,
+              "dispatches": 1
+            },
+            "max": {
+              "ms": 8.054,
+              "dispatches": 1
+            }
+          }
+        },
+        {
+          "phase": "relinearize, Amdahl, separate, slot + convert + copy + md_fin not run, 10 interleaved runs, sum of GPU kernel intervals (min)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 1.149,
+              "dispatches": 4
+            },
+            "ks_ip": {
+              "ms": 5.416,
+              "dispatches": 6
+            },
+            "ntt_cols": {
+              "ms": 3.604,
+              "dispatches": 10
+            },
+            "ntt_cols_digit": {
+              "ms": 2.544,
+              "dispatches": 8
+            },
+            "ntt_rows": {
+              "ms": 7.298,
+              "dispatches": 18
+            },
+            "median": {
+              "ms": 20.053,
+              "dispatches": 1
+            },
+            "max": {
+              "ms": 20.09,
+              "dispatches": 1
+            }
+          }
+        },
+        {
+          "phase": "relinearize, Amdahl, ks_ntt, ks_ntt not run, 10 interleaved runs, sum of GPU kernel intervals (min)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 1.281,
+              "dispatches": 4
+            },
+            "convert": {
+              "ms": 1.819,
+              "dispatches": 12
+            },
+            "copy": {
+              "ms": 0.558,
+              "dispatches": 4
+            },
+            "md_fin": {
+              "ms": 0.684,
+              "dispatches": 4
+            },
+            "ntt_cols": {
+              "ms": 3.485,
+              "dispatches": 10
+            },
+            "ntt_rows": {
+              "ms": 6.771,
+              "dispatches": 18
+            },
+            "slot": {
+              "ms": 3.396,
+              "dispatches": 18
+            },
+            "median": {
+              "ms": 18.004,
+              "dispatches": 1
+            },
+            "max": {
+              "ms": 18.015,
+              "dispatches": 1
+            }
+          }
+        },
+        {
+          "phase": "relinearize, Amdahl, ks_ntt, every NTT pass and ks_ntt not run, 10 interleaved runs, sum of GPU kernel intervals (min)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 1.338,
+              "dispatches": 4
+            },
+            "convert": {
+              "ms": 1.839,
+              "dispatches": 12
+            },
+            "copy": {
+              "ms": 0.686,
+              "dispatches": 4
+            },
+            "md_fin": {
+              "ms": 0.761,
+              "dispatches": 4
+            },
+            "slot": {
+              "ms": 3.42,
+              "dispatches": 18
+            },
+            "median": {
+              "ms": 8.061,
+              "dispatches": 1
+            },
+            "max": {
+              "ms": 8.084,
+              "dispatches": 1
+            }
+          }
+        },
+        {
+          "phase": "roofline, key inner product of one relinearization, physical floor: key words read once, 24 components at 432 GB/s",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": 905969664,
+          "kernels": {}
+        },
+        {
+          "phase": "roofline, key inner product of one relinearization, protocol ideal: last column pass of the converted digits + ks_ip (bytes), 70 components at 432 GB/s",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": 2642411520,
+          "kernels": {}
+        },
+        {
+          "phase": "roofline, key inner product of one relinearization, protocol ideal: ks_ntt (bytes), 42 components at 432 GB/s",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": 1585446912,
+          "kernels": {}
+        },
+        {
+          "phase": "upload all evaluation-key b halves, expand a halves on the device (once per key set)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": 455196672,
+          "kernels": {
+            "upload": {
+              "ms": 80.966,
+              "dispatches": 42
+            },
+            "xof_a": {
+              "ms": 63.305,
+              "dispatches": 42
+            }
+          }
+        },
+        {
+          "phase": "upload ct(X), ct(A), ct(B)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": 7077888,
+          "kernels": {
+            "upload": {
+              "ms": 0.823,
+              "dispatches": 6
+            },
+            "xof_a": {
+              "ms": 14.616,
+              "dispatches": 6
+            }
+          }
+        },
+        {
+          "phase": "stage-1 tensor_rank",
+          "cpu_ms": 83.137,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "copy": {
+              "ms": 0.11,
+              "dispatches": 2
+            },
+            "gather": {
+              "ms": 0.375,
+              "dispatches": 8
+            },
+            "gemm_i8": {
+              "ms": 2.469,
+              "dispatches": 2
+            },
+            "ntt_rows": {
+              "ms": 0.116,
+              "dispatches": 2
+            }
+          }
+        },
+        {
+          "phase": "relinearize_extract_rank",
+          "cpu_ms": 483.48,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 0.122,
+              "dispatches": 4
+            },
+            "convert": {
+              "ms": 1.518,
+              "dispatches": 12
+            },
+            "copy": {
+              "ms": 1.825,
+              "dispatches": 10
+            },
+            "extract": {
+              "ms": 0.782,
+              "dispatches": 6
+            },
+            "ks_ip": {
+              "ms": 5.876,
+              "dispatches": 6
+            },
+            "md_fin": {
+              "ms": 0.128,
+              "dispatches": 4
+            },
+            "ntt_cols": {
+              "ms": 1.638,
+              "dispatches": 4
+            },
+            "ntt_cols_digit": {
+              "ms": 3.185,
+              "dispatches": 8
+            },
+            "ntt_rows": {
+              "ms": 8.078,
+              "dispatches": 24
+            },
+            "slot": {
+              "ms": 3.073,
+              "dispatches": 18
+            }
+          }
+        },
+        {
+          "phase": "trace_w_rvec",
+          "cpu_ms": 19.146,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 0.375,
+              "dispatches": 12
+            },
+            "convert": {
+              "ms": 0.794,
+              "dispatches": 24
+            },
+            "copy": {
+              "ms": 0.57,
+              "dispatches": 18
+            },
+            "ks_ip_r": {
+              "ms": 0.555,
+              "dispatches": 15
+            },
+            "md_fin": {
+              "ms": 0.383,
+              "dispatches": 12
+            },
+            "ntt_rows": {
+              "ms": 1.32,
+              "dispatches": 36
+            },
+            "rot_add": {
+              "ms": 0.304,
+              "dispatches": 10
+            },
+            "slot": {
+              "ms": 1.342,
+              "dispatches": 36
+            }
+          }
+        },
+        {
+          "phase": "stage-2 tensor",
+          "cpu_ms": 168.762,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "gather": {
+              "ms": 0.354,
+              "dispatches": 8
+            },
+            "gemm_i8": {
+              "ms": 4.611,
+              "dispatches": 2
+            }
+          }
+        },
+        {
+          "phase": "relin_switch_out",
+          "cpu_ms": 497.374,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 1.421,
+              "dispatches": 4
+            },
+            "convert": {
+              "ms": 1.299,
+              "dispatches": 8
+            },
+            "copy": {
+              "ms": 0.823,
+              "dispatches": 4
+            },
+            "ks_ip": {
+              "ms": 5.843,
+              "dispatches": 6
+            },
+            "md_fin": {
+              "ms": 0.275,
+              "dispatches": 2
+            },
+            "ntt_cols": {
+              "ms": 4.279,
+              "dispatches": 10
+            },
+            "ntt_cols_digit": {
+              "ms": 3.037,
+              "dispatches": 8
+            },
+            "ntt_rows": {
+              "ms": 7.826,
+              "dispatches": 18
+            },
+            "out_switch": {
+              "ms": 1.752,
+              "dispatches": 4
+            },
+            "slot": {
+              "ms": 4.152,
+              "dispatches": 18
+            }
+          }
+        },
+        {
+          "phase": "lora_forward (server side, whole)",
+          "cpu_ms": 1463.542,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 1.884,
+              "dispatches": 20
+            },
+            "convert": {
+              "ms": 3.397,
+              "dispatches": 44
+            },
+            "copy": {
+              "ms": 3.103,
+              "dispatches": 34
+            },
+            "extract": {
+              "ms": 0.738,
+              "dispatches": 6
+            },
+            "gather": {
+              "ms": 0.499,
+              "dispatches": 16
+            },
+            "gemm_i8": {
+              "ms": 6.997,
+              "dispatches": 4
+            },
+            "ks_ip": {
+              "ms": 11.699,
+              "dispatches": 12
+            },
+            "ks_ip_r": {
+              "ms": 0.483,
+              "dispatches": 15
+            },
+            "md_fin": {
+              "ms": 0.754,
+              "dispatches": 18
+            },
+            "ntt_cols": {
+              "ms": 5.964,
+              "dispatches": 14
+            },
+            "ntt_cols_digit": {
+              "ms": 6.052,
+              "dispatches": 16
+            },
+            "ntt_rows": {
+              "ms": 17.017,
+              "dispatches": 80
+            },
+            "out_switch": {
+              "ms": 1.777,
+              "dispatches": 4
+            },
+            "rot_add": {
+              "ms": 0.284,
+              "dispatches": 10
+            },
+            "slot": {
+              "ms": 8.398,
+              "dispatches": 72
+            }
+          }
+        },
+        {
+          "phase": "lora_forward (server side, whole), one submission, ModUp/ModDown as separate passes; kernels are GPU timestamp intervals",
+          "cpu_ms": 1463.542,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 0.0,
+              "dispatches": 20
+            },
+            "batch_gpu": {
+              "ms": 55.739,
+              "dispatches": 1
+            },
+            "convert": {
+              "ms": 0.0,
+              "dispatches": 44
+            },
+            "copy": {
+              "ms": 0.0,
+              "dispatches": 34
+            },
+            "extract": {
+              "ms": 0.0,
+              "dispatches": 6
+            },
+            "gather": {
+              "ms": 0.0,
+              "dispatches": 16
+            },
+            "gemm_i8": {
+              "ms": 0.0,
+              "dispatches": 4
+            },
+            "ks_ip": {
+              "ms": 0.0,
+              "dispatches": 12
+            },
+            "ks_ip_r": {
+              "ms": 0.0,
+              "dispatches": 15
+            },
+            "md_fin": {
+              "ms": 0.0,
+              "dispatches": 18
+            },
+            "ntt_cols": {
+              "ms": 0.0,
+              "dispatches": 14
+            },
+            "ntt_cols_digit": {
+              "ms": 0.0,
+              "dispatches": 16
+            },
+            "ntt_rows": {
+              "ms": 0.0,
+              "dispatches": 80
+            },
+            "out_switch": {
+              "ms": 0.0,
+              "dispatches": 4
+            },
+            "rot_add": {
+              "ms": 0.0,
+              "dispatches": 10
+            },
+            "slot": {
+              "ms": 0.0,
+              "dispatches": 72
+            }
+          }
+        },
+        {
+          "phase": "lora_forward (server side, whole), one submission, fused ModUp/ModDown; kernels are GPU timestamp intervals",
+          "cpu_ms": 1463.542,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 0.0,
+              "dispatches": 20
+            },
+            "batch_gpu": {
+              "ms": 56.97,
+              "dispatches": 1
+            },
+            "copy": {
+              "ms": 0.0,
+              "dispatches": 20
+            },
+            "extract": {
+              "ms": 0.0,
+              "dispatches": 6
+            },
+            "gather": {
+              "ms": 0.0,
+              "dispatches": 16
+            },
+            "gemm_i8": {
+              "ms": 0.0,
+              "dispatches": 4
+            },
+            "ks_ip": {
+              "ms": 0.0,
+              "dispatches": 12
+            },
+            "ks_ip_r": {
+              "ms": 0.0,
+              "dispatches": 15
+            },
+            "md_fin": {
+              "ms": 0.0,
+              "dispatches": 2
+            },
+            "ntt_cols": {
+              "ms": 0.0,
+              "dispatches": 14
+            },
+            "ntt_cols_digit": {
+              "ms": 0.0,
+              "dispatches": 16
+            },
+            "ntt_rows": {
+              "ms": 0.0,
+              "dispatches": 80
+            },
+            "out_switch": {
+              "ms": 0.0,
+              "dispatches": 4
+            },
+            "rot_add": {
+              "ms": 0.0,
+              "dispatches": 10
+            },
+            "slot": {
+              "ms": 0.0,
+              "dispatches": 6
+            },
+            "slot_conv": {
+              "ms": 0.0,
+              "dispatches": 22
+            }
+          }
+        },
+        {
+          "phase": "lora_forward (server side, whole), one submission, separate passes, native-word GEMM",
+          "cpu_ms": 1463.542,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 0.0,
+              "dispatches": 20
+            },
+            "batch_gpu": {
+              "ms": 52.79,
+              "dispatches": 1
+            },
+            "convert": {
+              "ms": 0.0,
+              "dispatches": 44
+            },
+            "copy": {
+              "ms": 0.0,
+              "dispatches": 34
+            },
+            "extract": {
+              "ms": 0.0,
+              "dispatches": 6
+            },
+            "gather": {
+              "ms": 0.0,
+              "dispatches": 16
+            },
+            "gemm": {
+              "ms": 0.0,
+              "dispatches": 4
+            },
+            "ks_ip": {
+              "ms": 0.0,
+              "dispatches": 12
+            },
+            "ks_ip_r": {
+              "ms": 0.0,
+              "dispatches": 15
+            },
+            "md_fin": {
+              "ms": 0.0,
+              "dispatches": 18
+            },
+            "ntt_cols": {
+              "ms": 0.0,
+              "dispatches": 14
+            },
+            "ntt_cols_digit": {
+              "ms": 0.0,
+              "dispatches": 16
+            },
+            "ntt_rows": {
+              "ms": 0.0,
+              "dispatches": 80
+            },
+            "out_switch": {
+              "ms": 0.0,
+              "dispatches": 4
+            },
+            "rot_add": {
+              "ms": 0.0,
+              "dispatches": 10
+            },
+            "slot": {
+              "ms": 0.0,
+              "dispatches": 72
+            }
+          }
+        },
+        {
+          "phase": "download the output ciphertext (2 components, one word per coefficient)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": 75497472,
+          "kernels": {
+            "download": {
+              "ms": 25.786,
+              "dispatches": 2
+            }
+          }
+        }
+      ]
+    },
+    "radv": {
+      "icd": "/usr/share/vulkan/icd.d/radeon_icd.x86_64.json",
+      "device_string": "AMD Radeon RX 6750 XT (RADV NAVI22) (Vulkan 1.3.289)",
+      "rns30": {
+        "device": "AMD Radeon RX 6750 XT (RADV NAVI22)",
+        "n": 512,
+        "l_data": 6,
+        "l_special": 2,
+        "gate_ok": true,
+        "gate_checks": [
+          {
+            "name": "ntt32 forward rows vs CPU",
+            "len": 9216,
+            "mismatches": 0
+          },
+          {
+            "name": "ntt32 roundtrip inv(fwd(x)) == x",
+            "len": 9216,
+            "mismatches": 0
+          },
+          {
+            "name": "slot32 forward vs CPU SlotConv",
+            "len": 9216,
+            "mismatches": 0
+          },
+          {
+            "name": "slot32 roundtrip inv(fwd(x)) == x",
+            "len": 9216,
+            "mismatches": 0
+          },
+          {
+            "name": "gemm_pt32 (u7 x i8 + IC swizzle) vs CPU",
+            "len": 1225728,
+            "mismatches": 0
+          },
+          {
+            "name": "gemm_i8_32 (16-dot4 tensor) vs exact reference",
+            "len": 576,
+            "mismatches": 0
+          },
+          {
+            "name": "bconv32 (6 -> 2) vs exact centered CRT",
+            "len": 1026,
+            "mismatches": 0
+          },
+          {
+            "name": "ks32 (6-digit arbitrary-L) vs CPU",
+            "len": 18432,
+            "mismatches": 0
+          },
+          {
+            "name": "xof_a32 on-GPU seed_a expansion vs CPU",
+            "len": 202752,
+            "mismatches": 0
+          }
+        ],
+        "gemm_pt32_5120x5120_9216tok_1limb_noswz_ms": 398.953,
+        "gemm_pt32_5120x5120_9216tok_1limb_swz8_ms": 266.034,
+        "ntt32_r2_rows_ms": 0.32,
+        "slot32_r2_ms": 0.191,
+        "batch6_overlapped_ms": 0.178,
+        "batch6_overlapped_barriers": 1,
+        "batch6_serialized_ms": 0.226,
+        "batch6_serialized_barriers": 12,
+        "pipeline_stats": {}
+      },
+      "rns54_gate": {
+        "comparisons": 199,
+        "words_compared": 644367821,
+        "mismatching_comparisons": 0,
+        "mutations": [
+          {
+            "mutation": "corrupted twiddle (prime 0, index 2, bit 0)",
+            "detected": true,
+            "words_differing": 2359296
+          },
+          {
+            "mutation": "wrong key digit (s_Z key, digit 1, prime 0, one coefficient off by one)",
+            "detected": true,
+            "words_differing": 1
+          },
+          {
+            "mutation": "corrupted inverse slot leaf of P (one Montgomery coefficient off by one), fused ModDown",
+            "detected": true,
+            "words_differing": 55296
+          },
+          {
+            "mutation": "tampered ciphertext coefficient (c_3, prime 1, one point off by one)",
+            "detected": true,
+            "words_differing": 18874368
+          },
+          {
+            "mutation": "wrong resident key a word (k_XZ, digit 1, prime P, one word off by one) through ks_ntt (HybridR2)",
+            "detected": true,
+            "words_differing": 1
+          },
+          {
+            "mutation": "one word of M' off by one (bconv.comp, 64-bit words)",
+            "detected": true,
+            "words_differing": 1000
+          },
+          {
+            "mutation": "low byte of one M' word flipped (bconv_i8.comp, int8 dot products)",
+            "detected": true,
+            "words_differing": 1000
+          },
+          {
+            "mutation": "tampered operand coefficient (right a, prime 1, one point off by one)",
+            "detected": true,
+            "words_differing": 1024
+          },
+          {
+            "mutation": "tampered operand coefficient (right a, prime 1, one point off by one) (int8 dot-product GEMM)",
+            "detected": true,
+            "words_differing": 1024
+          },
+          {
+            "mutation": "one weight off by one (gemm_pt, row 5, column 3)",
+            "detected": true,
+            "words_differing": 36864
+          },
+          {
+            "mutation": "wrong trace key (sigma^9, digit 0, prime 1, one coefficient off by one), seen at the output",
+            "detected": true,
+            "words_differing": 9437184
+          }
+        ]
+      },
+      "rns54_pt5120_phases": [
+        {
+          "phase": "pt matmul, coefficient GEMM, K = 5120, n_out = 5120, 9216 tokens per call",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "batch_gpu": {
+              "ms": 2412.465,
+              "dispatches": 1
+            },
+            "gemm_pt": {
+              "ms": 0.0,
+              "dispatches": 4
+            }
+          }
+        },
+        {
+          "phase": "pt matmul, slot tensor + trace, K = 5130, n_out = 5120, 512 tokens per call (10 blocks)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 0.0,
+              "dispatches": 120
+            },
+            "batch_gpu": {
+              "ms": 854.182,
+              "dispatches": 1
+            },
+            "convert": {
+              "ms": 0.0,
+              "dispatches": 240
+            },
+            "copy": {
+              "ms": 0.0,
+              "dispatches": 180
+            },
+            "gather": {
+              "ms": 0.0,
+              "dispatches": 60
+            },
+            "gemm_i8": {
+              "ms": 0.0,
+              "dispatches": 20
+            },
+            "ks_ip_r": {
+              "ms": 0.0,
+              "dispatches": 150
+            },
+            "md_fin": {
+              "ms": 0.0,
+              "dispatches": 120
+            },
+            "ntt_rows": {
+              "ms": 0.0,
+              "dispatches": 360
+            },
+            "rot_add": {
+              "ms": 0.0,
+              "dispatches": 100
+            },
+            "slot": {
+              "ms": 0.0,
+              "dispatches": 360
+            }
+          }
+        }
+      ],
+      "rns54_lora_phases": [
+        {
+          "phase": "upload two operand ciphertexts (K_1 = 8)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": 4718592,
+          "kernels": {
+            "upload": {
+              "ms": 0.769,
+              "dispatches": 4
+            },
+            "xof_a": {
+              "ms": 7.948,
+              "dispatches": 4
+            }
+          }
+        },
+        {
+          "phase": "tensor (2n x 8 x 2n per prime and slot), native-word GEMM",
+          "cpu_ms": 185.807,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "gather": {
+              "ms": 0.511,
+              "dispatches": 8
+            },
+            "gemm": {
+              "ms": 9.607,
+              "dispatches": 2
+            }
+          }
+        },
+        {
+          "phase": "tensor_rank (2n x 8 x (n + 8) per prime and slot), native-word GEMM",
+          "cpu_ms": 91.103,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "copy": {
+              "ms": 0.141,
+              "dispatches": 2
+            },
+            "gather": {
+              "ms": 0.279,
+              "dispatches": 8
+            },
+            "gemm": {
+              "ms": 5.546,
+              "dispatches": 2
+            },
+            "ntt_rows": {
+              "ms": 0.13,
+              "dispatches": 2
+            }
+          }
+        },
+        {
+          "phase": "tensor (2n x 8 x 2n), int8 dot-product GEMM",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "gather": {
+              "ms": 0.282,
+              "dispatches": 8
+            },
+            "gemm_i8": {
+              "ms": 4.897,
+              "dispatches": 2
+            }
+          }
+        },
+        {
+          "phase": "tensor_rank (2n x 8 x (n + 8)), int8 dot-product GEMM",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "copy": {
+              "ms": 0.102,
+              "dispatches": 2
+            },
+            "gather": {
+              "ms": 0.268,
+              "dispatches": 8
+            },
+            "gemm_i8": {
+              "ms": 2.592,
+              "dispatches": 2
+            },
+            "ntt_rows": {
+              "ms": 0.119,
+              "dispatches": 2
+            }
+          }
+        },
+        {
+          "phase": "GEMM kernel of tensor (K_1 = 8), native 64-bit words, 10 interleaved runs, GPU time (min)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "min": {
+              "ms": 0.0,
+              "dispatches": 2
+            },
+            "median": {
+              "ms": 0.0,
+              "dispatches": 2
+            },
+            "max": {
+              "ms": 0.0,
+              "dispatches": 2
+            }
+          }
+        },
+        {
+          "phase": "GEMM kernel of tensor (K_1 = 8), int8 dot products, 10 interleaved runs, GPU time (min)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "min": {
+              "ms": 0.0,
+              "dispatches": 2
+            },
+            "median": {
+              "ms": 0.0,
+              "dispatches": 2
+            },
+            "max": {
+              "ms": 0.0,
+              "dispatches": 2
+            }
+          }
+        },
+        {
+          "phase": "NTT rows, one R2 component (mean of 16 back to back)",
+          "cpu_ms": 2.367,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {}
+        },
+        {
+          "phase": "NTT columns, one R2 component (mean of 16 back to back)",
+          "cpu_ms": 4.848,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {}
+        },
+        {
+          "phase": "INTT columns, one R2 component (mean of 16 back to back)",
+          "cpu_ms": 5.913,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {}
+        },
+        {
+          "phase": "INTT rows, one R2 component (mean of 16 back to back)",
+          "cpu_ms": 3.183,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {}
+        },
+        {
+          "phase": "slot transform, one R2 component (mean of 16 back to back)",
+          "cpu_ms": 2.539,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {}
+        },
+        {
+          "phase": "fwd_r2 (slot + rows + columns), one R2 component (mean of 16 back to back)",
+          "cpu_ms": 11.661,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {}
+        },
+        {
+          "phase": "inv_r2, one R2 component (mean of 16 back to back)",
+          "cpu_ms": 12.901,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {}
+        },
+        {
+          "phase": "key a-half expansion from seed, one (digit, prime)",
+          "cpu_ms": 3.198,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "xof_a": {
+              "ms": 1.533,
+              "dispatches": 1
+            }
+          }
+        },
+        {
+          "phase": "upload b halves of both R2 keys (once per key set)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": 452984832,
+          "kernels": {}
+        },
+        {
+          "phase": "upload tensor ciphertext (4 components x 2 primes)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": 301989888,
+          "kernels": {
+            "upload": {
+              "ms": 48.821,
+              "dispatches": 8
+            }
+          }
+        },
+        {
+          "phase": "download relinearized ciphertext (2 components x 2 primes)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": 150994944,
+          "kernels": {
+            "download": {
+              "ms": 64.566,
+              "dispatches": 4
+            }
+          }
+        },
+        {
+          "phase": "mod_up of one R2 component pair (2 digits x 3 primes)",
+          "cpu_ms": 180.787,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "convert": {
+              "ms": 0.961,
+              "dispatches": 4
+            },
+            "copy": {
+              "ms": 0.397,
+              "dispatches": 2
+            },
+            "ntt_cols": {
+              "ms": 1.022,
+              "dispatches": 2
+            },
+            "ntt_cols_digit": {
+              "ms": 1.835,
+              "dispatches": 4
+            },
+            "ntt_rows": {
+              "ms": 4.636,
+              "dispatches": 6
+            },
+            "slot": {
+              "ms": 2.405,
+              "dispatches": 6
+            }
+          }
+        },
+        {
+          "phase": "key inner product, one R2 key, a-half streamed from seed (tiles of 9216 rows)",
+          "cpu_ms": 76.967,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "ks_ip": {
+              "ms": 3.155,
+              "dispatches": 3
+            },
+            "xof_a": {
+              "ms": 10.536,
+              "dispatches": 6
+            }
+          }
+        },
+        {
+          "phase": "key inner product, one R2 key, a-half streamed from seed (tiles of 2048 rows)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "ks_ip": {
+              "ms": 2.939,
+              "dispatches": 15
+            },
+            "xof_a": {
+              "ms": 10.358,
+              "dispatches": 30
+            }
+          }
+        },
+        {
+          "phase": "key inner product, one R2 key, a-half streamed from seed (tiles of 256 rows)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "ks_ip": {
+              "ms": 9.129,
+              "dispatches": 108
+            },
+            "xof_a": {
+              "ms": 56.037,
+              "dispatches": 216
+            }
+          }
+        },
+        {
+          "phase": "key inner product, one R2 key, a-half streamed from seed (tiles of 32 rows)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "ks_ip": {
+              "ms": 66.494,
+              "dispatches": 864
+            },
+            "xof_a": {
+              "ms": 311.079,
+              "dispatches": 1728
+            }
+          }
+        },
+        {
+          "phase": "key inner product, one R2 key, a-half resident on the device",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "ks_ip": {
+              "ms": 2.857,
+              "dispatches": 3
+            }
+          }
+        },
+        {
+          "phase": "mod_down of an accumulator pair (2 components x 3 primes)",
+          "cpu_ms": 131.332,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "convert": {
+              "ms": 1.656,
+              "dispatches": 4
+            },
+            "md_fin": {
+              "ms": 0.947,
+              "dispatches": 4
+            },
+            "ntt_cols": {
+              "ms": 2.824,
+              "dispatches": 6
+            },
+            "ntt_rows": {
+              "ms": 4.578,
+              "dispatches": 6
+            },
+            "slot": {
+              "ms": 2.356,
+              "dispatches": 6
+            }
+          }
+        },
+        {
+          "phase": "relin_accumulate (2 mod_up + 2 key inner products)",
+          "cpu_ms": 505.667,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "convert": {
+              "ms": 1.979,
+              "dispatches": 8
+            },
+            "copy": {
+              "ms": 0.877,
+              "dispatches": 4
+            },
+            "ks_ip": {
+              "ms": 6.453,
+              "dispatches": 6
+            },
+            "ntt_cols": {
+              "ms": 2.005,
+              "dispatches": 4
+            },
+            "ntt_cols_digit": {
+              "ms": 3.663,
+              "dispatches": 8
+            },
+            "ntt_rows": {
+              "ms": 9.29,
+              "dispatches": 12
+            },
+            "slot": {
+              "ms": 4.712,
+              "dispatches": 12
+            },
+            "xof_a": {
+              "ms": 19.004,
+              "dispatches": 12
+            }
+          }
+        },
+        {
+          "phase": "relinearize, operands on device, key a-halves streamed from seed",
+          "cpu_ms": 678.386,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 1.504,
+              "dispatches": 4
+            },
+            "convert": {
+              "ms": 3.565,
+              "dispatches": 12
+            },
+            "copy": {
+              "ms": 0.913,
+              "dispatches": 4
+            },
+            "ks_ip": {
+              "ms": 6.43,
+              "dispatches": 6
+            },
+            "md_fin": {
+              "ms": 0.921,
+              "dispatches": 4
+            },
+            "ntt_cols": {
+              "ms": 4.803,
+              "dispatches": 10
+            },
+            "ntt_cols_digit": {
+              "ms": 3.548,
+              "dispatches": 8
+            },
+            "ntt_rows": {
+              "ms": 13.664,
+              "dispatches": 18
+            },
+            "slot": {
+              "ms": 6.982,
+              "dispatches": 18
+            },
+            "xof_a": {
+              "ms": 20.241,
+              "dispatches": 12
+            }
+          }
+        },
+        {
+          "phase": "upload b halves and expand a halves of both R2 keys on the device (once per key set)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": 452984832,
+          "kernels": {
+            "upload": {
+              "ms": 78.765,
+              "dispatches": 12
+            },
+            "xof_a": {
+              "ms": 45.183,
+              "dispatches": 12
+            }
+          }
+        },
+        {
+          "phase": "relinearize, operands on device, key a-halves resident",
+          "cpu_ms": 678.386,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 1.498,
+              "dispatches": 4
+            },
+            "convert": {
+              "ms": 3.599,
+              "dispatches": 12
+            },
+            "copy": {
+              "ms": 0.965,
+              "dispatches": 4
+            },
+            "ks_ip": {
+              "ms": 5.839,
+              "dispatches": 6
+            },
+            "md_fin": {
+              "ms": 0.905,
+              "dispatches": 4
+            },
+            "ntt_cols": {
+              "ms": 4.847,
+              "dispatches": 10
+            },
+            "ntt_cols_digit": {
+              "ms": 3.662,
+              "dispatches": 8
+            },
+            "ntt_rows": {
+              "ms": 13.658,
+              "dispatches": 18
+            },
+            "slot": {
+              "ms": 7.15,
+              "dispatches": 18
+            }
+          }
+        },
+        {
+          "phase": "relinearize, key a-halves resident, one submission, ModUp/ModDown as separate passes",
+          "cpu_ms": 678.386,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 0.0,
+              "dispatches": 4
+            },
+            "batch_gpu": {
+              "ms": 36.985,
+              "dispatches": 1
+            },
+            "convert": {
+              "ms": 0.0,
+              "dispatches": 12
+            },
+            "copy": {
+              "ms": 0.0,
+              "dispatches": 4
+            },
+            "ks_ip": {
+              "ms": 0.0,
+              "dispatches": 6
+            },
+            "md_fin": {
+              "ms": 0.0,
+              "dispatches": 4
+            },
+            "ntt_cols": {
+              "ms": 0.0,
+              "dispatches": 10
+            },
+            "ntt_cols_digit": {
+              "ms": 0.0,
+              "dispatches": 8
+            },
+            "ntt_rows": {
+              "ms": 0.0,
+              "dispatches": 18
+            },
+            "slot": {
+              "ms": 0.0,
+              "dispatches": 18
+            }
+          }
+        },
+        {
+          "phase": "relinearize, key a-halves resident, one submission, fused ModUp/ModDown",
+          "cpu_ms": 678.386,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 0.0,
+              "dispatches": 4
+            },
+            "batch_gpu": {
+              "ms": 36.797,
+              "dispatches": 1
+            },
+            "ks_ip": {
+              "ms": 0.0,
+              "dispatches": 6
+            },
+            "ntt_cols": {
+              "ms": 0.0,
+              "dispatches": 10
+            },
+            "ntt_cols_digit": {
+              "ms": 0.0,
+              "dispatches": 8
+            },
+            "ntt_rows": {
+              "ms": 0.0,
+              "dispatches": 18
+            },
+            "slot_conv": {
+              "ms": 0.0,
+              "dispatches": 6
+            }
+          }
+        },
+        {
+          "phase": "relinearize, key a-halves resident, one submission, key inner product in the digit column NTT (ks_ntt), ModUp/ModDown as separate passes",
+          "cpu_ms": 678.386,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 0.0,
+              "dispatches": 4
+            },
+            "batch_gpu": {
+              "ms": 36.053,
+              "dispatches": 1
+            },
+            "convert": {
+              "ms": 0.0,
+              "dispatches": 12
+            },
+            "copy": {
+              "ms": 0.0,
+              "dispatches": 4
+            },
+            "ks_ntt": {
+              "ms": 0.0,
+              "dispatches": 3
+            },
+            "md_fin": {
+              "ms": 0.0,
+              "dispatches": 4
+            },
+            "ntt_cols": {
+              "ms": 0.0,
+              "dispatches": 10
+            },
+            "ntt_rows": {
+              "ms": 0.0,
+              "dispatches": 18
+            },
+            "slot": {
+              "ms": 0.0,
+              "dispatches": 18
+            }
+          }
+        },
+        {
+          "phase": "relinearize, key a-halves resident, one submission, key inner product in the digit column NTT (ks_ntt), fused ModUp/ModDown",
+          "cpu_ms": 678.386,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 0.0,
+              "dispatches": 4
+            },
+            "batch_gpu": {
+              "ms": 35.833,
+              "dispatches": 1
+            },
+            "ks_ntt": {
+              "ms": 0.0,
+              "dispatches": 3
+            },
+            "ntt_cols": {
+              "ms": 0.0,
+              "dispatches": 10
+            },
+            "ntt_rows": {
+              "ms": 0.0,
+              "dispatches": 18
+            },
+            "slot_conv": {
+              "ms": 0.0,
+              "dispatches": 6
+            }
+          }
+        },
+        {
+          "phase": "relinearize, separate inner product (ks_ip), 10 interleaved runs, sum of GPU kernel intervals (min)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 1.295,
+              "dispatches": 4
+            },
+            "convert": {
+              "ms": 2.915,
+              "dispatches": 12
+            },
+            "copy": {
+              "ms": 0.694,
+              "dispatches": 4
+            },
+            "ks_ip": {
+              "ms": 5.42,
+              "dispatches": 6
+            },
+            "md_fin": {
+              "ms": 0.698,
+              "dispatches": 4
+            },
+            "ntt_cols": {
+              "ms": 4.264,
+              "dispatches": 10
+            },
+            "ntt_cols_digit": {
+              "ms": 3.114,
+              "dispatches": 8
+            },
+            "ntt_rows": {
+              "ms": 12.66,
+              "dispatches": 18
+            },
+            "slot": {
+              "ms": 6.015,
+              "dispatches": 18
+            },
+            "median": {
+              "ms": 37.102,
+              "dispatches": 1
+            },
+            "max": {
+              "ms": 37.129,
+              "dispatches": 1
+            }
+          }
+        },
+        {
+          "phase": "relinearize, inner product in the digit column NTT (ks_ntt), 10 interleaved runs, sum of GPU kernel intervals (min)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 1.302,
+              "dispatches": 4
+            },
+            "convert": {
+              "ms": 2.91,
+              "dispatches": 12
+            },
+            "copy": {
+              "ms": 0.597,
+              "dispatches": 4
+            },
+            "ks_ntt": {
+              "ms": 7.685,
+              "dispatches": 3
+            },
+            "md_fin": {
+              "ms": 0.699,
+              "dispatches": 4
+            },
+            "ntt_cols": {
+              "ms": 4.269,
+              "dispatches": 10
+            },
+            "ntt_rows": {
+              "ms": 12.667,
+              "dispatches": 18
+            },
+            "slot": {
+              "ms": 6.017,
+              "dispatches": 18
+            },
+            "median": {
+              "ms": 36.174,
+              "dispatches": 1
+            },
+            "max": {
+              "ms": 36.219,
+              "dispatches": 1
+            }
+          }
+        },
+        {
+          "phase": "relinearize, Amdahl, separate, ks_ip + the converted digits' column passes not run (the region ks_ntt replaces), 10 interleaved runs, sum of GPU kernel intervals (min)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 1.291,
+              "dispatches": 4
+            },
+            "convert": {
+              "ms": 2.908,
+              "dispatches": 12
+            },
+            "copy": {
+              "ms": 0.585,
+              "dispatches": 4
+            },
+            "md_fin": {
+              "ms": 0.72,
+              "dispatches": 4
+            },
+            "ntt_cols": {
+              "ms": 4.263,
+              "dispatches": 10
+            },
+            "ntt_rows": {
+              "ms": 12.661,
+              "dispatches": 18
+            },
+            "slot": {
+              "ms": 6.014,
+              "dispatches": 18
+            },
+            "median": {
+              "ms": 28.455,
+              "dispatches": 1
+            },
+            "max": {
+              "ms": 28.47,
+              "dispatches": 1
+            }
+          }
+        },
+        {
+          "phase": "relinearize, Amdahl, separate, ks_ip not run, 10 interleaved runs, sum of GPU kernel intervals (min)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 1.297,
+              "dispatches": 4
+            },
+            "convert": {
+              "ms": 2.9,
+              "dispatches": 12
+            },
+            "copy": {
+              "ms": 0.611,
+              "dispatches": 4
+            },
+            "md_fin": {
+              "ms": 0.705,
+              "dispatches": 4
+            },
+            "ntt_cols": {
+              "ms": 4.269,
+              "dispatches": 10
+            },
+            "ntt_cols_digit": {
+              "ms": 3.115,
+              "dispatches": 8
+            },
+            "ntt_rows": {
+              "ms": 12.659,
+              "dispatches": 18
+            },
+            "slot": {
+              "ms": 6.014,
+              "dispatches": 18
+            },
+            "median": {
+              "ms": 31.627,
+              "dispatches": 1
+            },
+            "max": {
+              "ms": 31.652,
+              "dispatches": 1
+            }
+          }
+        },
+        {
+          "phase": "relinearize, Amdahl, separate, every NTT pass and ks_ip not run, 10 interleaved runs, sum of GPU kernel intervals (min)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 1.287,
+              "dispatches": 4
+            },
+            "convert": {
+              "ms": 2.916,
+              "dispatches": 12
+            },
+            "copy": {
+              "ms": 0.652,
+              "dispatches": 4
+            },
+            "md_fin": {
+              "ms": 0.73,
+              "dispatches": 4
+            },
+            "slot": {
+              "ms": 6.027,
+              "dispatches": 18
+            },
+            "median": {
+              "ms": 11.625,
+              "dispatches": 1
+            },
+            "max": {
+              "ms": 11.634,
+              "dispatches": 1
+            }
+          }
+        },
+        {
+          "phase": "relinearize, Amdahl, separate, slot + convert + copy + md_fin not run, 10 interleaved runs, sum of GPU kernel intervals (min)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 1.152,
+              "dispatches": 4
+            },
+            "ks_ip": {
+              "ms": 5.38,
+              "dispatches": 6
+            },
+            "ntt_cols": {
+              "ms": 4.334,
+              "dispatches": 10
+            },
+            "ntt_cols_digit": {
+              "ms": 3.128,
+              "dispatches": 8
+            },
+            "ntt_rows": {
+              "ms": 12.844,
+              "dispatches": 18
+            },
+            "median": {
+              "ms": 26.863,
+              "dispatches": 1
+            },
+            "max": {
+              "ms": 26.883,
+              "dispatches": 1
+            }
+          }
+        },
+        {
+          "phase": "relinearize, Amdahl, ks_ntt, ks_ntt not run, 10 interleaved runs, sum of GPU kernel intervals (min)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 1.292,
+              "dispatches": 4
+            },
+            "convert": {
+              "ms": 2.912,
+              "dispatches": 12
+            },
+            "copy": {
+              "ms": 0.538,
+              "dispatches": 4
+            },
+            "md_fin": {
+              "ms": 0.734,
+              "dispatches": 4
+            },
+            "ntt_cols": {
+              "ms": 4.267,
+              "dispatches": 10
+            },
+            "ntt_rows": {
+              "ms": 12.66,
+              "dispatches": 18
+            },
+            "slot": {
+              "ms": 6.012,
+              "dispatches": 18
+            },
+            "median": {
+              "ms": 28.441,
+              "dispatches": 1
+            },
+            "max": {
+              "ms": 28.455,
+              "dispatches": 1
+            }
+          }
+        },
+        {
+          "phase": "relinearize, Amdahl, ks_ntt, every NTT pass and ks_ntt not run, 10 interleaved runs, sum of GPU kernel intervals (min)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 1.311,
+              "dispatches": 4
+            },
+            "convert": {
+              "ms": 2.909,
+              "dispatches": 12
+            },
+            "copy": {
+              "ms": 0.626,
+              "dispatches": 4
+            },
+            "md_fin": {
+              "ms": 0.727,
+              "dispatches": 4
+            },
+            "slot": {
+              "ms": 6.029,
+              "dispatches": 18
+            },
+            "median": {
+              "ms": 11.63,
+              "dispatches": 1
+            },
+            "max": {
+              "ms": 11.656,
+              "dispatches": 1
+            }
+          }
+        },
+        {
+          "phase": "roofline, key inner product of one relinearization, physical floor: key words read once, 24 components at 432 GB/s",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": 905969664,
+          "kernels": {}
+        },
+        {
+          "phase": "roofline, key inner product of one relinearization, protocol ideal: last column pass of the converted digits + ks_ip (bytes), 70 components at 432 GB/s",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": 2642411520,
+          "kernels": {}
+        },
+        {
+          "phase": "roofline, key inner product of one relinearization, protocol ideal: ks_ntt (bytes), 42 components at 432 GB/s",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": 1585446912,
+          "kernels": {}
+        },
+        {
+          "phase": "upload all evaluation-key b halves, expand a halves on the device (once per key set)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": 455196672,
+          "kernels": {
+            "upload": {
+              "ms": 63.909,
+              "dispatches": 42
+            },
+            "xof_a": {
+              "ms": 55.696,
+              "dispatches": 42
+            }
+          }
+        },
+        {
+          "phase": "upload ct(X), ct(A), ct(B)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": 7077888,
+          "kernels": {
+            "upload": {
+              "ms": 1.14,
+              "dispatches": 6
+            },
+            "xof_a": {
+              "ms": 12.796,
+              "dispatches": 6
+            }
+          }
+        },
+        {
+          "phase": "stage-1 tensor_rank",
+          "cpu_ms": 113.155,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "copy": {
+              "ms": 0.151,
+              "dispatches": 2
+            },
+            "gather": {
+              "ms": 0.584,
+              "dispatches": 8
+            },
+            "gemm_i8": {
+              "ms": 2.657,
+              "dispatches": 2
+            },
+            "ntt_rows": {
+              "ms": 0.175,
+              "dispatches": 2
+            }
+          }
+        },
+        {
+          "phase": "relinearize_extract_rank",
+          "cpu_ms": 599.564,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 0.277,
+              "dispatches": 4
+            },
+            "convert": {
+              "ms": 2.365,
+              "dispatches": 12
+            },
+            "copy": {
+              "ms": 2.169,
+              "dispatches": 10
+            },
+            "extract": {
+              "ms": 0.964,
+              "dispatches": 6
+            },
+            "ks_ip": {
+              "ms": 5.959,
+              "dispatches": 6
+            },
+            "md_fin": {
+              "ms": 0.274,
+              "dispatches": 4
+            },
+            "ntt_cols": {
+              "ms": 2.076,
+              "dispatches": 4
+            },
+            "ntt_cols_digit": {
+              "ms": 3.718,
+              "dispatches": 8
+            },
+            "ntt_rows": {
+              "ms": 14.766,
+              "dispatches": 24
+            },
+            "slot": {
+              "ms": 5.41,
+              "dispatches": 18
+            }
+          }
+        },
+        {
+          "phase": "trace_w_rvec",
+          "cpu_ms": 26.137,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 0.937,
+              "dispatches": 12
+            },
+            "convert": {
+              "ms": 1.964,
+              "dispatches": 24
+            },
+            "copy": {
+              "ms": 1.7,
+              "dispatches": 18
+            },
+            "ks_ip_r": {
+              "ms": 1.518,
+              "dispatches": 15
+            },
+            "md_fin": {
+              "ms": 0.943,
+              "dispatches": 12
+            },
+            "ntt_rows": {
+              "ms": 3.506,
+              "dispatches": 36
+            },
+            "rot_add": {
+              "ms": 0.819,
+              "dispatches": 10
+            },
+            "slot": {
+              "ms": 3.36,
+              "dispatches": 36
+            }
+          }
+        },
+        {
+          "phase": "stage-2 tensor",
+          "cpu_ms": 192.609,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "gather": {
+              "ms": 0.622,
+              "dispatches": 8
+            },
+            "gemm_i8": {
+              "ms": 8.867,
+              "dispatches": 2
+            }
+          }
+        },
+        {
+          "phase": "relin_switch_out",
+          "cpu_ms": 665.035,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 1.544,
+              "dispatches": 4
+            },
+            "convert": {
+              "ms": 2.088,
+              "dispatches": 8
+            },
+            "copy": {
+              "ms": 0.89,
+              "dispatches": 4
+            },
+            "ks_ip": {
+              "ms": 5.957,
+              "dispatches": 6
+            },
+            "md_fin": {
+              "ms": 0.464,
+              "dispatches": 2
+            },
+            "ntt_cols": {
+              "ms": 5.359,
+              "dispatches": 10
+            },
+            "ntt_cols_digit": {
+              "ms": 3.732,
+              "dispatches": 8
+            },
+            "ntt_rows": {
+              "ms": 14.278,
+              "dispatches": 18
+            },
+            "out_switch": {
+              "ms": 3.077,
+              "dispatches": 4
+            },
+            "slot": {
+              "ms": 7.385,
+              "dispatches": 18
+            }
+          }
+        },
+        {
+          "phase": "lora_forward (server side, whole)",
+          "cpu_ms": 1354.703,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 2.73,
+              "dispatches": 20
+            },
+            "convert": {
+              "ms": 6.46,
+              "dispatches": 44
+            },
+            "copy": {
+              "ms": 4.949,
+              "dispatches": 34
+            },
+            "extract": {
+              "ms": 0.988,
+              "dispatches": 6
+            },
+            "gather": {
+              "ms": 1.236,
+              "dispatches": 16
+            },
+            "gemm_i8": {
+              "ms": 8.339,
+              "dispatches": 4
+            },
+            "ks_ip": {
+              "ms": 11.933,
+              "dispatches": 12
+            },
+            "ks_ip_r": {
+              "ms": 1.26,
+              "dispatches": 15
+            },
+            "md_fin": {
+              "ms": 1.609,
+              "dispatches": 18
+            },
+            "ntt_cols": {
+              "ms": 7.656,
+              "dispatches": 14
+            },
+            "ntt_cols_digit": {
+              "ms": 7.78,
+              "dispatches": 16
+            },
+            "ntt_rows": {
+              "ms": 33.252,
+              "dispatches": 80
+            },
+            "out_switch": {
+              "ms": 3.015,
+              "dispatches": 4
+            },
+            "rot_add": {
+              "ms": 0.76,
+              "dispatches": 10
+            },
+            "slot": {
+              "ms": 16.576,
+              "dispatches": 72
+            }
+          }
+        },
+        {
+          "phase": "lora_forward (server side, whole), one submission, ModUp/ModDown as separate passes; kernels are GPU timestamp intervals",
+          "cpu_ms": 1354.703,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 0.0,
+              "dispatches": 20
+            },
+            "batch_gpu": {
+              "ms": 77.518,
+              "dispatches": 1
+            },
+            "convert": {
+              "ms": 0.0,
+              "dispatches": 44
+            },
+            "copy": {
+              "ms": 0.0,
+              "dispatches": 34
+            },
+            "extract": {
+              "ms": 0.0,
+              "dispatches": 6
+            },
+            "gather": {
+              "ms": 0.0,
+              "dispatches": 16
+            },
+            "gemm_i8": {
+              "ms": 0.0,
+              "dispatches": 4
+            },
+            "ks_ip": {
+              "ms": 0.0,
+              "dispatches": 12
+            },
+            "ks_ip_r": {
+              "ms": 0.0,
+              "dispatches": 15
+            },
+            "md_fin": {
+              "ms": 0.0,
+              "dispatches": 18
+            },
+            "ntt_cols": {
+              "ms": 0.0,
+              "dispatches": 14
+            },
+            "ntt_cols_digit": {
+              "ms": 0.0,
+              "dispatches": 16
+            },
+            "ntt_rows": {
+              "ms": 0.0,
+              "dispatches": 80
+            },
+            "out_switch": {
+              "ms": 0.0,
+              "dispatches": 4
+            },
+            "rot_add": {
+              "ms": 0.0,
+              "dispatches": 10
+            },
+            "slot": {
+              "ms": 0.0,
+              "dispatches": 72
+            }
+          }
+        },
+        {
+          "phase": "lora_forward (server side, whole), one submission, fused ModUp/ModDown; kernels are GPU timestamp intervals",
+          "cpu_ms": 1354.703,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 0.0,
+              "dispatches": 20
+            },
+            "batch_gpu": {
+              "ms": 78.362,
+              "dispatches": 1
+            },
+            "copy": {
+              "ms": 0.0,
+              "dispatches": 20
+            },
+            "extract": {
+              "ms": 0.0,
+              "dispatches": 6
+            },
+            "gather": {
+              "ms": 0.0,
+              "dispatches": 16
+            },
+            "gemm_i8": {
+              "ms": 0.0,
+              "dispatches": 4
+            },
+            "ks_ip": {
+              "ms": 0.0,
+              "dispatches": 12
+            },
+            "ks_ip_r": {
+              "ms": 0.0,
+              "dispatches": 15
+            },
+            "md_fin": {
+              "ms": 0.0,
+              "dispatches": 2
+            },
+            "ntt_cols": {
+              "ms": 0.0,
+              "dispatches": 14
+            },
+            "ntt_cols_digit": {
+              "ms": 0.0,
+              "dispatches": 16
+            },
+            "ntt_rows": {
+              "ms": 0.0,
+              "dispatches": 80
+            },
+            "out_switch": {
+              "ms": 0.0,
+              "dispatches": 4
+            },
+            "rot_add": {
+              "ms": 0.0,
+              "dispatches": 10
+            },
+            "slot": {
+              "ms": 0.0,
+              "dispatches": 6
+            },
+            "slot_conv": {
+              "ms": 0.0,
+              "dispatches": 22
+            }
+          }
+        },
+        {
+          "phase": "lora_forward (server side, whole), one submission, separate passes, native-word GEMM",
+          "cpu_ms": 1354.703,
+          "dev_ms": null,
+          "bytes": null,
+          "kernels": {
+            "add": {
+              "ms": 0.0,
+              "dispatches": 20
+            },
+            "batch_gpu": {
+              "ms": 83.655,
+              "dispatches": 1
+            },
+            "convert": {
+              "ms": 0.0,
+              "dispatches": 44
+            },
+            "copy": {
+              "ms": 0.0,
+              "dispatches": 34
+            },
+            "extract": {
+              "ms": 0.0,
+              "dispatches": 6
+            },
+            "gather": {
+              "ms": 0.0,
+              "dispatches": 16
+            },
+            "gemm": {
+              "ms": 0.0,
+              "dispatches": 4
+            },
+            "ks_ip": {
+              "ms": 0.0,
+              "dispatches": 12
+            },
+            "ks_ip_r": {
+              "ms": 0.0,
+              "dispatches": 15
+            },
+            "md_fin": {
+              "ms": 0.0,
+              "dispatches": 18
+            },
+            "ntt_cols": {
+              "ms": 0.0,
+              "dispatches": 14
+            },
+            "ntt_cols_digit": {
+              "ms": 0.0,
+              "dispatches": 16
+            },
+            "ntt_rows": {
+              "ms": 0.0,
+              "dispatches": 80
+            },
+            "out_switch": {
+              "ms": 0.0,
+              "dispatches": 4
+            },
+            "rot_add": {
+              "ms": 0.0,
+              "dispatches": 10
+            },
+            "slot": {
+              "ms": 0.0,
+              "dispatches": 72
+            }
+          }
+        },
+        {
+          "phase": "download the output ciphertext (2 components, one word per coefficient)",
+          "cpu_ms": null,
+          "dev_ms": null,
+          "bytes": 75497472,
+          "kernels": {
+            "download": {
+              "ms": 25.578,
+              "dispatches": 2
+            }
+          }
+        }
+      ]
+    }
+  },
+  "pipeline_stats": {
+    "amdvlk": {
+      "ntt": {
+        "vgprs": 47,
+        "sgprs": 53,
+        "lds_bytes": 32768,
+        "scratch_bytes": 0
+      },
+      "ks_ip": {
+        "vgprs": 29,
+        "sgprs": 38,
+        "lds_bytes": 0,
+        "scratch_bytes": 0
+      },
+      "ks_ntt": {
+        "vgprs": 92,
+        "sgprs": 100,
+        "lds_bytes": 32768,
+        "scratch_bytes": 0
+      },
+      "slot": {
+        "vgprs": 118,
+        "sgprs": 38,
+        "lds_bytes": 0,
+        "scratch_bytes": 0
+      },
+      "slot_conv": {
+        "vgprs": 119,
+        "sgprs": 50,
+        "lds_bytes": 9216,
+        "scratch_bytes": 160
+      },
+      "ntt_md": {
+        "vgprs": 47,
+        "sgprs": 55,
+        "lds_bytes": 32768,
+        "scratch_bytes": 0
+      },
+      "gemm": {
+        "vgprs": 157,
+        "sgprs": 55,
+        "lds_bytes": 32768,
+        "scratch_bytes": 0
+      },
+      "gemm_pt": {
+        "vgprs": 96,
+        "sgprs": 60,
+        "lds_bytes": 17408,
+        "scratch_bytes": 272
+      },
+      "gemm_i8": {
+        "vgprs": 68,
+        "sgprs": 58,
+        "lds_bytes": 10752,
+        "scratch_bytes": 0
+      },
+      "ntt32": {
+        "vgprs": 19,
+        "sgprs": 45,
+        "lds_bytes": 32768,
+        "scratch_bytes": 0
+      },
+      "slot32": {
+        "vgprs": 53,
+        "sgprs": 21,
+        "lds_bytes": 0,
+        "scratch_bytes": 0
+      },
+      "bconv32": {
+        "vgprs": 9,
+        "sgprs": 30,
+        "lds_bytes": 16384,
+        "scratch_bytes": 0
+      },
+      "ks32": {
+        "vgprs": 7,
+        "sgprs": 26,
+        "lds_bytes": 0,
+        "scratch_bytes": 0
+      },
+      "gemm_pt32": {
+        "vgprs": 70,
+        "sgprs": 40,
+        "lds_bytes": 11264,
+        "scratch_bytes": 0
+      },
+      "gemm_i8_32": {
+        "vgprs": 62,
+        "sgprs": 56,
+        "lds_bytes": 4096,
+        "scratch_bytes": 0
+      }
+    },
+    "radv": {
+      "ntt": {
+        "vgprs": 88,
+        "sgprs": 128,
+        "lds_bytes": 32768,
+        "scratch_bytes": 0,
+        "spilled_vgprs": 0,
+        "spilled_sgprs": 0
+      },
+      "ks_ip": {
+        "vgprs": 32,
+        "sgprs": 128,
+        "lds_bytes": 0,
+        "scratch_bytes": 0,
+        "spilled_vgprs": 0,
+        "spilled_sgprs": 0
+      },
+      "ks_ntt": {
+        "vgprs": 128,
+        "sgprs": 128,
+        "lds_bytes": 32768,
+        "scratch_bytes": 0,
+        "spilled_vgprs": 0,
+        "spilled_sgprs": 0
+      },
+      "slot": {
+        "vgprs": 128,
+        "sgprs": 128,
+        "lds_bytes": 0,
+        "scratch_bytes": 0,
+        "spilled_vgprs": 0,
+        "spilled_sgprs": 0
+      },
+      "slot_conv": {
+        "vgprs": 128,
+        "sgprs": 128,
+        "lds_bytes": 9216,
+        "scratch_bytes": 0,
+        "spilled_vgprs": 0,
+        "spilled_sgprs": 0
+      },
+      "ntt_md": {
+        "vgprs": 88,
+        "sgprs": 128,
+        "lds_bytes": 32768,
+        "scratch_bytes": 0,
+        "spilled_vgprs": 0,
+        "spilled_sgprs": 0
+      },
+      "gemm": {
+        "vgprs": 168,
+        "sgprs": 128,
+        "lds_bytes": 32768,
+        "scratch_bytes": 0,
+        "spilled_vgprs": 0,
+        "spilled_sgprs": 0
+      },
+      "gemm_pt": {
+        "vgprs": 120,
+        "sgprs": 128,
+        "lds_bytes": 17408,
+        "scratch_bytes": 0,
+        "spilled_vgprs": 0,
+        "spilled_sgprs": 0
+      },
+      "gemm_i8": {
+        "vgprs": 56,
+        "sgprs": 128,
+        "lds_bytes": 10752,
+        "scratch_bytes": 0,
+        "spilled_vgprs": 0,
+        "spilled_sgprs": 0
+      },
+      "ntt32": {
+        "vgprs": 32,
+        "sgprs": 128,
+        "lds_bytes": 32768,
+        "scratch_bytes": 0,
+        "spilled_vgprs": 0,
+        "spilled_sgprs": 0
+      },
+      "slot32": {
+        "vgprs": 48,
+        "sgprs": 128,
+        "lds_bytes": 0,
+        "scratch_bytes": 0,
+        "spilled_vgprs": 0,
+        "spilled_sgprs": 0
+      },
+      "bconv32": {
+        "vgprs": 8,
+        "sgprs": 128,
+        "lds_bytes": 16384,
+        "scratch_bytes": 0,
+        "spilled_vgprs": 0,
+        "spilled_sgprs": 0
+      },
+      "ks32": {
+        "vgprs": 16,
+        "sgprs": 128,
+        "lds_bytes": 0,
+        "scratch_bytes": 0,
+        "spilled_vgprs": 0,
+        "spilled_sgprs": 0
+      },
+      "gemm_pt32": {
+        "vgprs": 128,
+        "sgprs": 128,
+        "lds_bytes": 11264,
+        "scratch_bytes": 0,
+        "spilled_vgprs": 0,
+        "spilled_sgprs": 0
+      },
+      "gemm_i8_32": {
+        "vgprs": 96,
+        "sgprs": 128,
+        "lds_bytes": 4096,
+        "scratch_bytes": 0,
+        "spilled_vgprs": 0,
+        "spilled_sgprs": 0
+      }
+    }
+  }
+}

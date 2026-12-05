@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Negacyclic NTT / INTT ending in the ModDown epilogue (see ntt_body.glsl).
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define NTT_EPILOGUE
+#include "common.glsl"
+#include "ntt_body.glsl"

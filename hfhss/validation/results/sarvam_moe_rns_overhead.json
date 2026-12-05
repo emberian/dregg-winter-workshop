@@ -1,0 +1,6563 @@
+{
+ "benchmark": "sarvam_moe_rns_overhead",
+ "what": "Sarvam-30B MoE layer 1 on three custodian processes, two planes (Zm = F_p61 x F_m61: trunc_rns, spline_v2) against --trunc-bits (Fp61, bit-dealt trunc_v and spline_v), same binary, same box, same inputs",
+ "commit": "f2f40b1",
+ "box": "build box, dispatcher timing job (reserved cores), release, -C target-cpu=native",
+ "job": "69604696989c72-rns-sarvam",
+ "runs": {
+  "t8_fp61": {
+   "shape": "4096,1024,128,6,1024",
+   "t": 8,
+   "threads": 1,
+   "reference_selection": [
+    [
+     10,
+     15,
+     100,
+     79,
+     69,
+     34
+    ],
+    [
+     64,
+     45,
+     109,
+     73,
+     122,
+     15
+    ],
+    [
+     71,
+     109,
+     50,
+     73,
+     30,
+     59
+    ],
+    [
+     68,
+     33,
+     10,
+     75,
+     79,
+     69
+    ],
+    [
+     40,
+     119,
+     96,
+     121,
+     73,
+     10
+    ],
+    [
+     40,
+     53,
+     81,
+     73,
+     6,
+     83
+    ],
+    [
+     68,
+     76,
+     79,
+     37,
+     29,
+     75
+    ],
+    [
+     96,
+     121,
+     37,
+     79,
+     24,
+     13
+    ]
+   ],
+   "bounds": "Bounds { logit: 5, gate: 4, up: 3, act: 5, hw: 6, y: 4 }",
+   "bias_spread_q16": 5032,
+   "min_topk_gap": 6.1035e-05,
+   "score_err": 0.0001076,
+   "route_check": {
+    "tokens": 8,
+    "same_set": 8,
+    "differ_within_1e-3_gap": 0
+   },
+   "ref_maxima": [
+    5.817791794863297,
+    5.034960568809765,
+    1.5879094209667528,
+    0.45385982076183057,
+    1.4374303225060245
+   ],
+   "ref_min_route_sum": 0.2924,
+   "runs": [
+    {
+     "strategy": "stub",
+     "ring": "fp61",
+     "t": 8,
+     "max_abs_err": 0.42025,
+     "max_abs_ref": 1.4374,
+     "err_over_bound": 108.4457,
+     "client_mac_ok": true,
+     "wall_ms": 9355.74,
+     "custodians": [
+      {
+       "id": 0,
+       "ring": "fp61",
+       "threads": 1,
+       "strategy": "stub",
+       "rns_truncated": 0,
+       "rns_stat_dist": 0.0,
+       "load_ms": 1203.4,
+       "online_ms": 9355.73,
+       "online_sent": 153936192,
+       "offline_sent": 161784152,
+       "rounds": 1112,
+       "spline_gates": 27504,
+       "freivalds_checked": 0,
+       "opened_experts": [],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "input": {
+         "ms": 1.75,
+         "online_sent": 262152,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output": {
+         "ms": 2157.64,
+         "online_sent": 65273992,
+         "offline_sent": 50593808,
+         "rounds": 6,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 5.38,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 7.86,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 147.21,
+         "online_sent": 4702440,
+         "offline_sent": 6979640,
+         "rounds": 15,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 4301.9,
+         "online_sent": 28053664,
+         "offline_sent": 31460960,
+         "rounds": 743,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 56.98,
+         "online_sent": 1052120,
+         "offline_sent": 922072,
+         "rounds": 320,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 19.58,
+         "online_sent": 0,
+         "offline_sent": 144,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 2677.0,
+         "online_sent": 54591824,
+         "offline_sent": 71827528,
+         "rounds": 27,
+         "calls": 1
+        }
+       }
+      },
+      {
+       "id": 1,
+       "ring": "fp61",
+       "threads": 1,
+       "strategy": "stub",
+       "rns_truncated": 0,
+       "rns_stat_dist": 0.0,
+       "load_ms": 1207.5,
+       "online_ms": 9349.55,
+       "online_sent": 151623776,
+       "offline_sent": 155852080,
+       "rounds": 1114,
+       "spline_gates": 27504,
+       "freivalds_checked": 0,
+       "opened_experts": [],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "input": {
+         "ms": 0.79,
+         "online_sent": 262152,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output": {
+         "ms": 2154.4,
+         "online_sent": 65536136,
+         "offline_sent": 79953936,
+         "rounds": 6,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 0.5,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 4.98,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 150.44,
+         "online_sent": 2654416,
+         "offline_sent": 1998864,
+         "rounds": 16,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 4301.41,
+         "online_sent": 28053664,
+         "offline_sent": 31460960,
+         "rounds": 743,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 57.02,
+         "online_sent": 1049880,
+         "offline_sent": 1150520,
+         "rounds": 321,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 20.73,
+         "online_sent": 0,
+         "offline_sent": 72,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 2680.0,
+         "online_sent": 54067528,
+         "offline_sent": 41287728,
+         "rounds": 27,
+         "calls": 1
+        }
+       }
+      },
+      {
+       "id": 2,
+       "ring": "fp61",
+       "threads": 1,
+       "strategy": "stub",
+       "rns_truncated": 0,
+       "rns_stat_dist": 0.0,
+       "load_ms": 1336.5,
+       "online_ms": 9355.01,
+       "online_sent": 146957616,
+       "offline_sent": 147257752,
+       "rounds": 1164,
+       "spline_gates": 27504,
+       "freivalds_checked": 0,
+       "opened_experts": [],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "input": {
+         "ms": 4.86,
+         "online_sent": 262152,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output": {
+         "ms": 2157.55,
+         "online_sent": 33554560,
+         "offline_sent": 31981576,
+         "rounds": 6,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 4.74,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 4.85,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 147.1,
+         "online_sent": 5718256,
+         "offline_sent": 4784176,
+         "rounds": 15,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 4301.79,
+         "online_sent": 28053664,
+         "offline_sent": 31460960,
+         "rounds": 743,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 60.17,
+         "online_sent": 594352,
+         "offline_sent": 453288,
+         "rounds": 373,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 19.61,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 2673.93,
+         "online_sent": 78774632,
+         "offline_sent": 78577752,
+         "rounds": 26,
+         "calls": 1
+        }
+       }
+      }
+     ]
+    },
+    {
+     "strategy": "leaky",
+     "ring": "fp61",
+     "t": 8,
+     "max_abs_err": 0.00011164,
+     "max_abs_ref": 1.4374,
+     "err_over_bound": 0.0288,
+     "client_mac_ok": true,
+     "wall_ms": 26622.23,
+     "custodians": [
+      {
+       "id": 0,
+       "ring": "fp61",
+       "threads": 1,
+       "strategy": "leaky",
+       "rns_truncated": 0,
+       "rns_stat_dist": 0.0,
+       "load_ms": 1409.8,
+       "online_ms": 26614.69,
+       "online_sent": 525214864,
+       "offline_sent": 628859312,
+       "rounds": 1148,
+       "spline_gates": 76656,
+       "freivalds_checked": 0,
+       "opened_experts": [
+        [
+         10,
+         15,
+         100,
+         79,
+         69,
+         34
+        ],
+        [
+         64,
+         45,
+         109,
+         73,
+         122,
+         15
+        ],
+        [
+         71,
+         109,
+         50,
+         73,
+         30,
+         59
+        ],
+        [
+         68,
+         33,
+         10,
+         75,
+         79,
+         69
+        ],
+        [
+         40,
+         119,
+         96,
+         121,
+         73,
+         10
+        ],
+        [
+         40,
+         53,
+         81,
+         73,
+         6,
+         83
+        ],
+        [
+         68,
+         76,
+         79,
+         37,
+         29,
+         75
+        ],
+        [
+         96,
+         121,
+         37,
+         79,
+         24,
+         13
+        ]
+       ],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "input": {
+         "ms": 4.8,
+         "online_sent": 262152,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "leaky_down": {
+         "ms": 126.69,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "leaky_gate_up": {
+         "ms": 404.38,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "leaky_open": {
+         "ms": 2.08,
+         "online_sent": 147512,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "leaky_swiglu": {
+         "ms": 17185.41,
+         "online_sent": 378667784,
+         "offline_sent": 478937168,
+         "rounds": 34,
+         "calls": 1
+        },
+        "output": {
+         "ms": 1835.5,
+         "online_sent": 33554560,
+         "offline_sent": 31981576,
+         "rounds": 6,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 3.66,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 10.06,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 171.66,
+         "online_sent": 4702440,
+         "offline_sent": 6979640,
+         "rounds": 15,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 4298.02,
+         "online_sent": 28053664,
+         "offline_sent": 31460960,
+         "rounds": 743,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 60.28,
+         "online_sent": 1052120,
+         "offline_sent": 922072,
+         "rounds": 320,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 10.01,
+         "online_sent": 0,
+         "offline_sent": 144,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 2512.15,
+         "online_sent": 78774632,
+         "offline_sent": 78577752,
+         "rounds": 26,
+         "calls": 1
+        }
+       }
+      },
+      {
+       "id": 1,
+       "ring": "fp61",
+       "threads": 1,
+       "strategy": "leaky",
+       "rns_truncated": 0,
+       "rns_stat_dist": 0.0,
+       "load_ms": 1039.0,
+       "online_ms": 26610.96,
+       "online_sent": 575134632,
+       "offline_sent": 480648584,
+       "rounds": 1151,
+       "spline_gates": 76656,
+       "freivalds_checked": 0,
+       "opened_experts": [
+        [
+         10,
+         15,
+         100,
+         79,
+         69,
+         34
+        ],
+        [
+         64,
+         45,
+         109,
+         73,
+         122,
+         15
+        ],
+        [
+         71,
+         109,
+         50,
+         73,
+         30,
+         59
+        ],
+        [
+         68,
+         33,
+         10,
+         75,
+         79,
+         69
+        ],
+        [
+         40,
+         119,
+         96,
+         121,
+         73,
+         10
+        ],
+        [
+         40,
+         53,
+         81,
+         73,
+         6,
+         83
+        ],
+        [
+         68,
+         76,
+         79,
+         37,
+         29,
+         75
+        ],
+        [
+         96,
+         121,
+         37,
+         79,
+         24,
+         13
+        ]
+       ],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "input": {
+         "ms": 0.67,
+         "online_sent": 262152,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "leaky_down": {
+         "ms": 224.0,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "leaky_gate_up": {
+         "ms": 237.27,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "leaky_open": {
+         "ms": 2.06,
+         "online_sent": 147512,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "leaky_swiglu": {
+         "ms": 17350.58,
+         "online_sent": 423101192,
+         "offline_sent": 323616832,
+         "rounds": 33,
+         "calls": 1
+        },
+        "output": {
+         "ms": 1835.62,
+         "online_sent": 65273992,
+         "offline_sent": 50593808,
+         "rounds": 6,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 0.88,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 8.94,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 176.1,
+         "online_sent": 2654416,
+         "offline_sent": 1998864,
+         "rounds": 16,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 4297.68,
+         "online_sent": 28053664,
+         "offline_sent": 31460960,
+         "rounds": 743,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 60.36,
+         "online_sent": 1049880,
+         "offline_sent": 1150520,
+         "rounds": 321,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 11.06,
+         "online_sent": 0,
+         "offline_sent": 72,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 2416.78,
+         "online_sent": 54591824,
+         "offline_sent": 71827528,
+         "rounds": 27,
+         "calls": 1
+        }
+       }
+      },
+      {
+       "id": 2,
+       "ring": "fp61",
+       "threads": 1,
+       "strategy": "leaky",
+       "rns_truncated": 0,
+       "rns_stat_dist": 0.0,
+       "load_ms": 1418.4,
+       "online_ms": 26617.83,
+       "online_sent": 726067744,
+       "offline_sent": 750910312,
+       "rounds": 1201,
+       "spline_gates": 76656,
+       "freivalds_checked": 0,
+       "opened_experts": [
+        [
+         10,
+         15,
+         100,
+         79,
+         69,
+         34
+        ],
+        [
+         64,
+         45,
+         109,
+         73,
+         122,
+         15
+        ],
+        [
+         71,
+         109,
+         50,
+         73,
+         30,
+         59
+        ],
+        [
+         68,
+         33,
+         10,
+         75,
+         79,
+         69
+        ],
+        [
+         40,
+         119,
+         96,
+         121,
+         73,
+         10
+        ],
+        [
+         40,
+         53,
+         81,
+         73,
+         6,
+         83
+        ],
+        [
+         68,
+         76,
+         79,
+         37,
+         29,
+         75
+        ],
+        [
+         96,
+         121,
+         37,
+         79,
+         24,
+         13
+        ]
+       ],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "input": {
+         "ms": 1.74,
+         "online_sent": 262152,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "leaky_down": {
+         "ms": 216.88,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "leaky_gate_up": {
+         "ms": 402.24,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "leaky_open": {
+         "ms": 6.04,
+         "online_sent": 98400,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "leaky_swiglu": {
+         "ms": 17183.58,
+         "online_sent": 571737256,
+         "offline_sent": 592970224,
+         "rounds": 32,
+         "calls": 1
+        },
+        "output": {
+         "ms": 1832.35,
+         "online_sent": 65536136,
+         "offline_sent": 79953936,
+         "rounds": 6,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 6.74,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 10.92,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 174.04,
+         "online_sent": 5718256,
+         "offline_sent": 4784176,
+         "rounds": 15,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 4297.71,
+         "online_sent": 28053664,
+         "offline_sent": 31460960,
+         "rounds": 743,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 60.44,
+         "online_sent": 594352,
+         "offline_sent": 453288,
+         "rounds": 373,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 10.02,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 2425.13,
+         "online_sent": 54067528,
+         "offline_sent": 41287728,
+         "rounds": 27,
+         "calls": 1
+        }
+       }
+      }
+     ]
+    },
+    {
+     "strategy": "dlsn",
+     "ring": "fp61",
+     "t": 8,
+     "max_abs_err": 7.2714e-05,
+     "max_abs_ref": 1.4374,
+     "err_over_bound": 0.0188,
+     "client_mac_ok": true,
+     "wall_ms": 39737.22,
+     "custodians": [
+      {
+       "id": 0,
+       "ring": "fp61",
+       "threads": 1,
+       "strategy": "dlsn",
+       "rns_truncated": 0,
+       "rns_stat_dist": 0.0,
+       "load_ms": 1331.9,
+       "online_ms": 39733.02,
+       "online_sent": 735587752,
+       "offline_sent": 754771592,
+       "rounds": 1159,
+       "spline_gates": 76656,
+       "freivalds_checked": 16,
+       "opened_experts": [],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "dlsn_down": {
+         "ms": 4078.83,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "dlsn_scatter": {
+         "ms": 76.77,
+         "online_sent": 8781920,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "dlsn_scatter_check": {
+         "ms": 9.53,
+         "online_sent": 1648,
+         "offline_sent": 800,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_select": {
+         "ms": 8054.52,
+         "online_sent": 1097832,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_select_check": {
+         "ms": 1001.95,
+         "online_sent": 32904,
+         "offline_sent": 16416,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_swiglu": {
+         "ms": 17157.65,
+         "online_sent": 571737256,
+         "offline_sent": 592970224,
+         "rounds": 32,
+         "calls": 1
+        },
+        "input": {
+         "ms": 8.15,
+         "online_sent": 262152,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output": {
+         "ms": 2001.0,
+         "online_sent": 65273992,
+         "offline_sent": 50593808,
+         "rounds": 6,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 4.98,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 11.92,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 229.96,
+         "online_sent": 4702440,
+         "offline_sent": 6979640,
+         "rounds": 15,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 4281.75,
+         "online_sent": 28053664,
+         "offline_sent": 31460960,
+         "rounds": 743,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 61.21,
+         "online_sent": 1052120,
+         "offline_sent": 922072,
+         "rounds": 320,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 5.42,
+         "online_sent": 0,
+         "offline_sent": 144,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 2754.78,
+         "online_sent": 54591824,
+         "offline_sent": 71827528,
+         "rounds": 27,
+         "calls": 1
+        }
+       }
+      },
+      {
+       "id": 1,
+       "ring": "fp61",
+       "threads": 1,
+       "strategy": "dlsn",
+       "rns_truncated": 0,
+       "rns_stat_dist": 0.0,
+       "load_ms": 1259.3,
+       "online_ms": 39727.64,
+       "online_sent": 540197312,
+       "offline_sent": 634789248,
+       "rounds": 1167,
+       "spline_gates": 76656,
+       "freivalds_checked": 16,
+       "opened_experts": [],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "dlsn_down": {
+         "ms": 4345.49,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "dlsn_scatter": {
+         "ms": 80.12,
+         "online_sent": 8781920,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "dlsn_scatter_check": {
+         "ms": 9.78,
+         "online_sent": 1280,
+         "offline_sent": 0,
+         "rounds": 6,
+         "calls": 1
+        },
+        "dlsn_select": {
+         "ms": 8054.51,
+         "online_sent": 1097832,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_select_check": {
+         "ms": 1005.5,
+         "online_sent": 24720,
+         "offline_sent": 0,
+         "rounds": 6,
+         "calls": 1
+        },
+        "dlsn_swiglu": {
+         "ms": 17154.1,
+         "online_sent": 378667784,
+         "offline_sent": 478937168,
+         "rounds": 34,
+         "calls": 1
+        },
+        "input": {
+         "ms": 1.19,
+         "online_sent": 262152,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output": {
+         "ms": 2001.3,
+         "online_sent": 65536136,
+         "offline_sent": 79953936,
+         "rounds": 6,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 3.76,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 16.11,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 230.54,
+         "online_sent": 2654416,
+         "offline_sent": 1998864,
+         "rounds": 16,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 4282.53,
+         "online_sent": 28053664,
+         "offline_sent": 31460960,
+         "rounds": 743,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 61.55,
+         "online_sent": 1049880,
+         "offline_sent": 1150520,
+         "rounds": 321,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 6.53,
+         "online_sent": 0,
+         "offline_sent": 72,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 2481.14,
+         "online_sent": 54067528,
+         "offline_sent": 41287728,
+         "rounds": 27,
+         "calls": 1
+        }
+       }
+      },
+      {
+       "id": 2,
+       "ring": "fp61",
+       "threads": 1,
+       "strategy": "dlsn",
+       "rns_truncated": 0,
+       "rns_stat_dist": 0.0,
+       "load_ms": 1329.8,
+       "online_ms": 39731.59,
+       "online_sent": 579964584,
+       "offline_sent": 470874584,
+       "rounds": 1211,
+       "spline_gates": 76656,
+       "freivalds_checked": 16,
+       "opened_experts": [],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "dlsn_down": {
+         "ms": 4103.17,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "dlsn_scatter": {
+         "ms": 76.64,
+         "online_sent": 8781920,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "dlsn_scatter_check": {
+         "ms": 10.33,
+         "online_sent": 1280,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "dlsn_select": {
+         "ms": 8054.04,
+         "online_sent": 1097832,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_select_check": {
+         "ms": 1002.93,
+         "online_sent": 24744,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_swiglu": {
+         "ms": 17157.02,
+         "online_sent": 423101192,
+         "offline_sent": 323616832,
+         "rounds": 33,
+         "calls": 1
+        },
+        "input": {
+         "ms": 3.57,
+         "online_sent": 262152,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output": {
+         "ms": 2004.38,
+         "online_sent": 33554560,
+         "offline_sent": 31981576,
+         "rounds": 6,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 5.14,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 8.84,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 234.85,
+         "online_sent": 5718256,
+         "offline_sent": 4784176,
+         "rounds": 15,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 4282.65,
+         "online_sent": 28053664,
+         "offline_sent": 31460960,
+         "rounds": 743,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 61.54,
+         "online_sent": 594352,
+         "offline_sent": 453288,
+         "rounds": 373,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 7.73,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 2726.46,
+         "online_sent": 78774632,
+         "offline_sent": 78577752,
+         "rounds": 26,
+         "calls": 1
+        }
+       }
+      }
+     ]
+    },
+    {
+     "strategy": "union",
+     "ring": "fp61",
+     "t": 8,
+     "max_abs_err": 3.2123e-05,
+     "max_abs_ref": 1.4374,
+     "err_over_bound": 0.0127,
+     "client_mac_ok": true,
+     "wall_ms": 30086.87,
+     "custodians": [
+      {
+       "id": 0,
+       "ring": "fp61",
+       "threads": 1,
+       "strategy": "union",
+       "rns_truncated": 0,
+       "rns_stat_dist": 0.0,
+       "load_ms": 1194.6,
+       "online_ms": 30078.06,
+       "online_sent": 573203992,
+       "offline_sent": 473746544,
+       "rounds": 1167,
+       "spline_gates": 76784,
+       "freivalds_checked": 16,
+       "opened_experts": [
+        [
+         6,
+         10,
+         13,
+         15,
+         24,
+         29,
+         30,
+         33,
+         34,
+         37,
+         40,
+         45,
+         50,
+         53,
+         59,
+         64,
+         68,
+         69,
+         71,
+         73,
+         75,
+         76,
+         79,
+         81,
+         83,
+         96,
+         100,
+         109,
+         119,
+         121,
+         122
+        ]
+       ],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "dlsn_down": {
+         "ms": 1287.23,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "dlsn_scatter": {
+         "ms": 31.39,
+         "online_sent": 2424928,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "dlsn_scatter_check": {
+         "ms": 1.65,
+         "online_sent": 1672,
+         "offline_sent": 800,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_select": {
+         "ms": 1964.91,
+         "online_sent": 1060584,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_select_check": {
+         "ms": 261.57,
+         "online_sent": 8072,
+         "offline_sent": 4000,
+         "rounds": 5,
+         "calls": 1
+        },
+        "dlsn_swiglu": {
+         "ms": 17157.06,
+         "online_sent": 423101192,
+         "offline_sent": 323616832,
+         "rounds": 33,
+         "calls": 1
+        },
+        "input": {
+         "ms": 1.98,
+         "online_sent": 262152,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output": {
+         "ms": 2054.03,
+         "online_sent": 33554560,
+         "offline_sent": 31981576,
+         "rounds": 6,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 0.32,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 5.58,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 171.32,
+         "online_sent": 4702440,
+         "offline_sent": 6979640,
+         "rounds": 15,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 4360.82,
+         "online_sent": 28053664,
+         "offline_sent": 31460960,
+         "rounds": 743,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 53.99,
+         "online_sent": 1052120,
+         "offline_sent": 922072,
+         "rounds": 320,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 8.84,
+         "online_sent": 0,
+         "offline_sent": 144,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 2698.7,
+         "online_sent": 78774632,
+         "offline_sent": 78577752,
+         "rounds": 26,
+         "calls": 1
+        },
+        "union_open": {
+         "ms": 27.5,
+         "online_sent": 207976,
+         "offline_sent": 202768,
+         "rounds": 7,
+         "calls": 1
+        }
+       }
+      },
+      {
+       "id": 1,
+       "ring": "fp61",
+       "threads": 1,
+       "strategy": "union",
+       "rns_truncated": 0,
+       "rns_stat_dist": 0.0,
+       "load_ms": 1351.2,
+       "online_ms": 30076.81,
+       "online_sent": 727195056,
+       "offline_sent": 750233424,
+       "rounds": 1172,
+       "spline_gates": 76784,
+       "freivalds_checked": 16,
+       "opened_experts": [
+        [
+         6,
+         10,
+         13,
+         15,
+         24,
+         29,
+         30,
+         33,
+         34,
+         37,
+         40,
+         45,
+         50,
+         53,
+         59,
+         64,
+         68,
+         69,
+         71,
+         73,
+         75,
+         76,
+         79,
+         81,
+         83,
+         96,
+         100,
+         109,
+         119,
+         121,
+         122
+        ]
+       ],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "dlsn_down": {
+         "ms": 1251.74,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "dlsn_scatter": {
+         "ms": 27.13,
+         "online_sent": 2424928,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "dlsn_scatter_check": {
+         "ms": 9.38,
+         "online_sent": 1296,
+         "offline_sent": 0,
+         "rounds": 6,
+         "calls": 1
+        },
+        "dlsn_select": {
+         "ms": 1965.97,
+         "online_sent": 1060584,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_select_check": {
+         "ms": 263.48,
+         "online_sent": 6120,
+         "offline_sent": 0,
+         "rounds": 5,
+         "calls": 1
+        },
+        "dlsn_swiglu": {
+         "ms": 17153.47,
+         "online_sent": 571737256,
+         "offline_sent": 592970224,
+         "rounds": 32,
+         "calls": 1
+        },
+        "input": {
+         "ms": 0.6,
+         "online_sent": 262152,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output": {
+         "ms": 2050.95,
+         "online_sent": 65273992,
+         "offline_sent": 50593808,
+         "rounds": 6,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 0.51,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 10.53,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 166.87,
+         "online_sent": 2654416,
+         "offline_sent": 1998864,
+         "rounds": 16,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 4360.81,
+         "online_sent": 28053664,
+         "offline_sent": 31460960,
+         "rounds": 743,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 54.48,
+         "online_sent": 1049880,
+         "offline_sent": 1150520,
+         "rounds": 321,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 6.2,
+         "online_sent": 0,
+         "offline_sent": 72,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 2734.3,
+         "online_sent": 54591824,
+         "offline_sent": 71827528,
+         "rounds": 27,
+         "calls": 1
+        },
+        "union_open": {
+         "ms": 26.59,
+         "online_sent": 78944,
+         "offline_sent": 231448,
+         "rounds": 8,
+         "calls": 1
+        }
+       }
+      },
+      {
+       "id": 2,
+       "ring": "fp61",
+       "threads": 1,
+       "strategy": "union",
+       "rns_truncated": 0,
+       "rns_stat_dist": 0.0,
+       "load_ms": 1189.9,
+       "online_ms": 30081.77,
+       "online_sent": 536464608,
+       "offline_sent": 636877256,
+       "rounds": 1223,
+       "spline_gates": 76784,
+       "freivalds_checked": 16,
+       "opened_experts": [
+        [
+         6,
+         10,
+         13,
+         15,
+         24,
+         29,
+         30,
+         33,
+         34,
+         37,
+         40,
+         45,
+         50,
+         53,
+         59,
+         64,
+         68,
+         69,
+         71,
+         73,
+         75,
+         76,
+         79,
+         81,
+         83,
+         96,
+         100,
+         109,
+         119,
+         121,
+         122
+        ]
+       ],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "dlsn_down": {
+         "ms": 932.1,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "dlsn_scatter": {
+         "ms": 31.67,
+         "online_sent": 2424928,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "dlsn_scatter_check": {
+         "ms": 4.84,
+         "online_sent": 1320,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_select": {
+         "ms": 1965.46,
+         "online_sent": 1060584,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_select_check": {
+         "ms": 261.01,
+         "online_sent": 6096,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_swiglu": {
+         "ms": 17156.44,
+         "online_sent": 378667784,
+         "offline_sent": 478937168,
+         "rounds": 34,
+         "calls": 1
+        },
+        "input": {
+         "ms": 4.84,
+         "online_sent": 262152,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output": {
+         "ms": 2050.8,
+         "online_sent": 65536136,
+         "offline_sent": 79953936,
+         "rounds": 6,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 5.13,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 5.58,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 167.57,
+         "online_sent": 5718256,
+         "offline_sent": 4784176,
+         "rounds": 15,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 4360.78,
+         "online_sent": 28053664,
+         "offline_sent": 31460960,
+         "rounds": 743,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 54.02,
+         "online_sent": 594352,
+         "offline_sent": 453288,
+         "rounds": 373,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 5.78,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 3053.94,
+         "online_sent": 54067528,
+         "offline_sent": 41287728,
+         "rounds": 27,
+         "calls": 1
+        },
+        "union_open": {
+         "ms": 27.55,
+         "online_sent": 71808,
+         "offline_sent": 0,
+         "rounds": 9,
+         "calls": 1
+        }
+       }
+      }
+     ]
+    }
+   ]
+  },
+  "t8_zm": {
+   "shape": "4096,1024,128,6,1024",
+   "t": 8,
+   "threads": 1,
+   "reference_selection": [
+    [
+     10,
+     15,
+     100,
+     79,
+     69,
+     34
+    ],
+    [
+     64,
+     45,
+     109,
+     73,
+     122,
+     15
+    ],
+    [
+     71,
+     109,
+     50,
+     73,
+     30,
+     59
+    ],
+    [
+     68,
+     33,
+     10,
+     75,
+     79,
+     69
+    ],
+    [
+     40,
+     119,
+     96,
+     121,
+     73,
+     10
+    ],
+    [
+     40,
+     53,
+     81,
+     73,
+     6,
+     83
+    ],
+    [
+     68,
+     76,
+     79,
+     37,
+     29,
+     75
+    ],
+    [
+     96,
+     121,
+     37,
+     79,
+     24,
+     13
+    ]
+   ],
+   "bounds": "Bounds { logit: 5, gate: 4, up: 3, act: 5, hw: 6, y: 4 }",
+   "bias_spread_q16": 5032,
+   "min_topk_gap": 6.1035e-05,
+   "score_err": 0.0001152,
+   "route_check": {
+    "tokens": 8,
+    "same_set": 8,
+    "differ_within_1e-3_gap": 0
+   },
+   "ref_maxima": [
+    5.817791794863297,
+    5.034960568809765,
+    1.5879094209667528,
+    0.45385982076183057,
+    1.4374303225060245
+   ],
+   "ref_min_route_sum": 0.2924,
+   "runs": [
+    {
+     "strategy": "stub",
+     "ring": "zm",
+     "t": 8,
+     "max_abs_err": 0.42026,
+     "max_abs_ref": 1.4374,
+     "err_over_bound": 98.5075,
+     "client_mac_ok": true,
+     "wall_ms": 6831.55,
+     "custodians": [
+      {
+       "id": 0,
+       "ring": "zm",
+       "threads": 1,
+       "strategy": "stub",
+       "rns_truncated": 74144,
+       "rns_stat_dist": 2.3954e-16,
+       "load_ms": 851.0,
+       "online_ms": 6820.62,
+       "online_sent": 14478888,
+       "offline_sent": 14852000,
+       "rounds": 636,
+       "spline_gates": 27504,
+       "freivalds_checked": 0,
+       "opened_experts": [],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "input": {
+         "ms": 2.58,
+         "online_sent": 524296,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output": {
+         "ms": 4.06,
+         "online_sent": 1572880,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 9.34,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 19.69,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 60.83,
+         "online_sent": 508048,
+         "offline_sent": 2998296,
+         "rounds": 7,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 5994.18,
+         "online_sent": 6907296,
+         "offline_sent": 11842544,
+         "rounds": 491,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 19.12,
+         "online_sent": 247608,
+         "offline_sent": 11016,
+         "rounds": 126,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 19.35,
+         "online_sent": 0,
+         "offline_sent": 144,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 710.82,
+         "online_sent": 4718760,
+         "offline_sent": 0,
+         "rounds": 10,
+         "calls": 1
+        }
+       }
+      },
+      {
+       "id": 1,
+       "ring": "zm",
+       "threads": 1,
+       "strategy": "stub",
+       "rns_truncated": 74144,
+       "rns_stat_dist": 2.3954e-16,
+       "load_ms": 1294.9,
+       "online_ms": 6819.13,
+       "online_sent": 21409208,
+       "offline_sent": 21179360,
+       "rounds": 637,
+       "spline_gates": 27504,
+       "freivalds_checked": 0,
+       "opened_experts": [],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "input": {
+         "ms": 0.94,
+         "online_sent": 524296,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output": {
+         "ms": 15.36,
+         "online_sent": 524336,
+         "offline_sent": 0,
+         "rounds": 2,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 0.52,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 17.69,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 63.06,
+         "online_sent": 475272,
+         "offline_sent": 0,
+         "rounds": 7,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 5994.11,
+         "online_sent": 6907296,
+         "offline_sent": 11842544,
+         "rounds": 491,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 16.0,
+         "online_sent": 263856,
+         "offline_sent": 423832,
+         "rounds": 125,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 20.82,
+         "online_sent": 0,
+         "offline_sent": 72,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 711.43,
+         "online_sent": 12714152,
+         "offline_sent": 8912912,
+         "rounds": 11,
+         "calls": 1
+        }
+       }
+      },
+      {
+       "id": 2,
+       "ring": "zm",
+       "threads": 1,
+       "strategy": "stub",
+       "rns_truncated": 74144,
+       "rns_stat_dist": 2.3954e-16,
+       "load_ms": 1292.6,
+       "online_ms": 6825.32,
+       "online_sent": 14674640,
+       "offline_sent": 36870304,
+       "rounds": 640,
+       "spline_gates": 27504,
+       "freivalds_checked": 0,
+       "opened_experts": [],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "input": {
+         "ms": 4.69,
+         "online_sent": 524296,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output": {
+         "ms": 15.43,
+         "online_sent": 524336,
+         "offline_sent": 0,
+         "rounds": 2,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 6.07,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 18.77,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 58.71,
+         "online_sent": 1491088,
+         "offline_sent": 1032200,
+         "rounds": 8,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 5994.97,
+         "online_sent": 6907296,
+         "offline_sent": 11842544,
+         "rounds": 491,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 16.31,
+         "online_sent": 246712,
+         "offline_sent": 9360,
+         "rounds": 127,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 20.29,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 710.36,
+         "online_sent": 4980912,
+         "offline_sent": 23986200,
+         "rounds": 11,
+         "calls": 1
+        }
+       }
+      }
+     ]
+    },
+    {
+     "strategy": "leaky",
+     "ring": "zm",
+     "t": 8,
+     "max_abs_err": 6.5383e-05,
+     "max_abs_ref": 1.4374,
+     "err_over_bound": 0.0153,
+     "client_mac_ok": true,
+     "wall_ms": 10690.46,
+     "custodians": [
+      {
+       "id": 0,
+       "ring": "zm",
+       "threads": 1,
+       "strategy": "leaky",
+       "rns_truncated": 319904,
+       "rns_stat_dist": 5.8879e-16,
+       "load_ms": 1278.0,
+       "online_ms": 10686.56,
+       "online_sent": 52393272,
+       "offline_sent": 26911416,
+       "rounds": 653,
+       "spline_gates": 76656,
+       "freivalds_checked": 0,
+       "opened_experts": [
+        [
+         10,
+         15,
+         100,
+         79,
+         69,
+         34
+        ],
+        [
+         64,
+         45,
+         109,
+         73,
+         122,
+         15
+        ],
+        [
+         71,
+         109,
+         50,
+         73,
+         30,
+         59
+        ],
+        [
+         68,
+         33,
+         10,
+         75,
+         79,
+         69
+        ],
+        [
+         40,
+         119,
+         96,
+         121,
+         73,
+         10
+        ],
+        [
+         40,
+         53,
+         81,
+         73,
+         6,
+         83
+        ],
+        [
+         68,
+         76,
+         79,
+         37,
+         29,
+         75
+        ],
+        [
+         96,
+         121,
+         37,
+         79,
+         24,
+         13
+        ]
+       ],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "input": {
+         "ms": 1.94,
+         "online_sent": 524296,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "leaky_down": {
+         "ms": 424.93,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "leaky_gate_up": {
+         "ms": 762.35,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "leaky_open": {
+         "ms": 3.59,
+         "online_sent": 294968,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "leaky_swiglu": {
+         "ms": 2919.41,
+         "online_sent": 30672568,
+         "offline_sent": 3146504,
+         "rounds": 12,
+         "calls": 1
+        },
+        "output": {
+         "ms": 10.57,
+         "online_sent": 524336,
+         "offline_sent": 0,
+         "rounds": 2,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 3.52,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 12.47,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 93.39,
+         "online_sent": 508048,
+         "offline_sent": 2998296,
+         "rounds": 7,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 5834.01,
+         "online_sent": 6907296,
+         "offline_sent": 11842544,
+         "rounds": 491,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 15.47,
+         "online_sent": 247608,
+         "offline_sent": 11016,
+         "rounds": 126,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 4.07,
+         "online_sent": 0,
+         "offline_sent": 144,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 604.9,
+         "online_sent": 12714152,
+         "offline_sent": 8912912,
+         "rounds": 11,
+         "calls": 1
+        }
+       }
+      },
+      {
+       "id": 1,
+       "ring": "zm",
+       "threads": 1,
+       "strategy": "leaky",
+       "rns_truncated": 319904,
+       "rns_stat_dist": 5.8879e-16,
+       "load_ms": 1536.1,
+       "online_ms": 10690.17,
+       "online_sent": 94187960,
+       "offline_sent": 89730040,
+       "rounds": 655,
+       "spline_gates": 76656,
+       "freivalds_checked": 0,
+       "opened_experts": [
+        [
+         10,
+         15,
+         100,
+         79,
+         69,
+         34
+        ],
+        [
+         64,
+         45,
+         109,
+         73,
+         122,
+         15
+        ],
+        [
+         71,
+         109,
+         50,
+         73,
+         30,
+         59
+        ],
+        [
+         68,
+         33,
+         10,
+         75,
+         79,
+         69
+        ],
+        [
+         40,
+         119,
+         96,
+         121,
+         73,
+         10
+        ],
+        [
+         40,
+         53,
+         81,
+         73,
+         6,
+         83
+        ],
+        [
+         68,
+         76,
+         79,
+         37,
+         29,
+         75
+        ],
+        [
+         96,
+         121,
+         37,
+         79,
+         24,
+         13
+        ]
+       ],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "input": {
+         "ms": 6.82,
+         "online_sent": 524296,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "leaky_down": {
+         "ms": 314.18,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "leaky_gate_up": {
+         "ms": 555.74,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "leaky_open": {
+         "ms": 5.07,
+         "online_sent": 294968,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "leaky_swiglu": {
+         "ms": 3127.25,
+         "online_sent": 80217024,
+         "offline_sent": 53477392,
+         "rounds": 14,
+         "calls": 1
+        },
+        "output": {
+         "ms": 7.86,
+         "online_sent": 524336,
+         "offline_sent": 0,
+         "rounds": 2,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 7.07,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 15.97,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 85.33,
+         "online_sent": 475272,
+         "offline_sent": 0,
+         "rounds": 7,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 5833.69,
+         "online_sent": 6907296,
+         "offline_sent": 11842544,
+         "rounds": 491,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 15.64,
+         "online_sent": 263856,
+         "offline_sent": 423832,
+         "rounds": 125,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 3.95,
+         "online_sent": 0,
+         "offline_sent": 72,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 715.53,
+         "online_sent": 4980912,
+         "offline_sent": 23986200,
+         "rounds": 11,
+         "calls": 1
+        }
+       }
+      },
+      {
+       "id": 2,
+       "ring": "zm",
+       "threads": 1,
+       "strategy": "leaky",
+       "rns_truncated": 319904,
+       "rns_stat_dist": 5.8879e-16,
+       "load_ms": 1533.9,
+       "online_ms": 10689.71,
+       "online_sent": 47902408,
+       "offline_sent": 156801184,
+       "rounds": 655,
+       "spline_gates": 76656,
+       "freivalds_checked": 0,
+       "opened_experts": [
+        [
+         10,
+         15,
+         100,
+         79,
+         69,
+         34
+        ],
+        [
+         64,
+         45,
+         109,
+         73,
+         122,
+         15
+        ],
+        [
+         71,
+         109,
+         50,
+         73,
+         30,
+         59
+        ],
+        [
+         68,
+         33,
+         10,
+         75,
+         79,
+         69
+        ],
+        [
+         40,
+         119,
+         96,
+         121,
+         73,
+         10
+        ],
+        [
+         40,
+         53,
+         81,
+         73,
+         6,
+         83
+        ],
+        [
+         68,
+         76,
+         79,
+         37,
+         29,
+         75
+        ],
+        [
+         96,
+         121,
+         37,
+         79,
+         24,
+         13
+        ]
+       ],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "input": {
+         "ms": 3.2,
+         "online_sent": 524296,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "leaky_down": {
+         "ms": 434.78,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "leaky_gate_up": {
+         "ms": 667.57,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "leaky_open": {
+         "ms": 5.0,
+         "online_sent": 196704,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "leaky_swiglu": {
+         "ms": 3012.52,
+         "online_sent": 32244672,
+         "offline_sent": 143917080,
+         "rounds": 13,
+         "calls": 1
+        },
+        "output": {
+         "ms": 5.32,
+         "online_sent": 1572880,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 12.69,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 18.76,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 85.07,
+         "online_sent": 1491088,
+         "offline_sent": 1032200,
+         "rounds": 8,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 5834.71,
+         "online_sent": 6907296,
+         "offline_sent": 11842544,
+         "rounds": 491,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 15.05,
+         "online_sent": 246712,
+         "offline_sent": 9360,
+         "rounds": 127,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 4.83,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 595.04,
+         "online_sent": 4718760,
+         "offline_sent": 0,
+         "rounds": 10,
+         "calls": 1
+        }
+       }
+      }
+     ]
+    },
+    {
+     "strategy": "dlsn",
+     "ring": "zm",
+     "t": 8,
+     "max_abs_err": 0.000157,
+     "max_abs_ref": 1.4374,
+     "err_over_bound": 0.0368,
+     "client_mac_ok": true,
+     "wall_ms": 35834.07,
+     "custodians": [
+      {
+       "id": 0,
+       "ring": "zm",
+       "threads": 1,
+       "strategy": "dlsn",
+       "rns_truncated": 319904,
+       "rns_stat_dist": 5.8879e-16,
+       "load_ms": 1289.9,
+       "online_ms": 35824.72,
+       "online_sent": 65765320,
+       "offline_sent": 182789696,
+       "rounds": 666,
+       "spline_gates": 76656,
+       "freivalds_checked": 16,
+       "opened_experts": [],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "dlsn_down": {
+         "ms": 8603.02,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "dlsn_scatter": {
+         "ms": 130.8,
+         "online_sent": 17563744,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "dlsn_scatter_check": {
+         "ms": 8.37,
+         "online_sent": 3192,
+         "offline_sent": 1592,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_select": {
+         "ms": 15767.38,
+         "online_sent": 2195560,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_select_check": {
+         "ms": 1791.64,
+         "online_sent": 65656,
+         "offline_sent": 32824,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_swiglu": {
+         "ms": 2954.52,
+         "online_sent": 32244672,
+         "offline_sent": 143917080,
+         "rounds": 13,
+         "calls": 1
+        },
+        "input": {
+         "ms": 2.89,
+         "online_sent": 524296,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output": {
+         "ms": 7.09,
+         "online_sent": 524336,
+         "offline_sent": 0,
+         "rounds": 2,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 0.73,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 10.11,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 57.83,
+         "online_sent": 508048,
+         "offline_sent": 2998296,
+         "rounds": 7,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 5918.0,
+         "online_sent": 6907296,
+         "offline_sent": 11842544,
+         "rounds": 491,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 17.65,
+         "online_sent": 247608,
+         "offline_sent": 11016,
+         "rounds": 126,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 14.81,
+         "online_sent": 0,
+         "offline_sent": 144,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 554.69,
+         "online_sent": 4980912,
+         "offline_sent": 23986200,
+         "rounds": 11,
+         "calls": 1
+        }
+       }
+      },
+      {
+       "id": 1,
+       "ring": "zm",
+       "threads": 1,
+       "strategy": "dlsn",
+       "rns_truncated": 319904,
+       "rns_stat_dist": 5.8879e-16,
+       "load_ms": 1109.0,
+       "online_ms": 35824.86,
+       "online_sent": 64945944,
+       "offline_sent": 15412952,
+       "rounds": 666,
+       "spline_gates": 76656,
+       "freivalds_checked": 16,
+       "opened_experts": [],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "dlsn_down": {
+         "ms": 7939.95,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "dlsn_scatter": {
+         "ms": 119.15,
+         "online_sent": 17563744,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "dlsn_scatter_check": {
+         "ms": 27.22,
+         "online_sent": 2432,
+         "offline_sent": 0,
+         "rounds": 6,
+         "calls": 1
+        },
+        "dlsn_select": {
+         "ms": 15765.83,
+         "online_sent": 2195560,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_select_check": {
+         "ms": 1966.96,
+         "online_sent": 49280,
+         "offline_sent": 0,
+         "rounds": 6,
+         "calls": 1
+        },
+        "dlsn_swiglu": {
+         "ms": 2780.71,
+         "online_sent": 30672568,
+         "offline_sent": 3146504,
+         "rounds": 12,
+         "calls": 1
+        },
+        "input": {
+         "ms": 6.49,
+         "online_sent": 524296,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output": {
+         "ms": 5.11,
+         "online_sent": 1572880,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 5.47,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 13.14,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 51.18,
+         "online_sent": 475272,
+         "offline_sent": 0,
+         "rounds": 7,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 5917.97,
+         "online_sent": 6907296,
+         "offline_sent": 11842544,
+         "rounds": 491,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 17.64,
+         "online_sent": 263856,
+         "offline_sent": 423832,
+         "rounds": 125,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 14.81,
+         "online_sent": 0,
+         "offline_sent": 72,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 1208.01,
+         "online_sent": 4718760,
+         "offline_sent": 0,
+         "rounds": 10,
+         "calls": 1
+        }
+       }
+      },
+      {
+       "id": 2,
+       "ring": "zm",
+       "threads": 1,
+       "strategy": "dlsn",
+       "rns_truncated": 319904,
+       "rns_stat_dist": 5.8879e-16,
+       "load_ms": 1319.6,
+       "online_ms": 35828.06,
+       "online_sent": 122435920,
+       "offline_sent": 75274408,
+       "rounds": 667,
+       "spline_gates": 76656,
+       "freivalds_checked": 16,
+       "opened_experts": [],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "dlsn_down": {
+         "ms": 8392.32,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "dlsn_scatter": {
+         "ms": 133.16,
+         "online_sent": 17563744,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "dlsn_scatter_check": {
+         "ms": 14.19,
+         "online_sent": 2432,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "dlsn_select": {
+         "ms": 15764.94,
+         "online_sent": 2195560,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_select_check": {
+         "ms": 1967.88,
+         "online_sent": 49280,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "dlsn_swiglu": {
+         "ms": 2780.69,
+         "online_sent": 80217024,
+         "offline_sent": 53477392,
+         "rounds": 14,
+         "calls": 1
+        },
+        "input": {
+         "ms": 2.01,
+         "online_sent": 524296,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output": {
+         "ms": 9.84,
+         "online_sent": 524336,
+         "offline_sent": 0,
+         "rounds": 2,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 5.26,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 14.07,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 53.63,
+         "online_sent": 1491088,
+         "offline_sent": 1032200,
+         "rounds": 8,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 5918.52,
+         "online_sent": 6907296,
+         "offline_sent": 11842544,
+         "rounds": 491,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 16.93,
+         "online_sent": 246712,
+         "offline_sent": 9360,
+         "rounds": 127,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 16.11,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 754.61,
+         "online_sent": 12714152,
+         "offline_sent": 8912912,
+         "rounds": 11,
+         "calls": 1
+        }
+       }
+      }
+     ]
+    },
+    {
+     "strategy": "union",
+     "ring": "zm",
+     "t": 8,
+     "max_abs_err": 7.8086e-05,
+     "max_abs_ref": 1.4374,
+     "err_over_bound": 0.0183,
+     "client_mac_ok": true,
+     "wall_ms": 16439.97,
+     "custodians": [
+      {
+       "id": 0,
+       "ring": "zm",
+       "threads": 1,
+       "strategy": "union",
+       "rns_truncated": 319904,
+       "rns_stat_dist": 5.8879e-16,
+       "load_ms": 1097.4,
+       "online_ms": 16432.18,
+       "online_sent": 52951872,
+       "offline_sent": 182947152,
+       "rounds": 672,
+       "spline_gates": 76784,
+       "freivalds_checked": 16,
+       "opened_experts": [
+        [
+         6,
+         10,
+         13,
+         15,
+         24,
+         29,
+         30,
+         33,
+         34,
+         37,
+         40,
+         45,
+         50,
+         53,
+         59,
+         64,
+         68,
+         69,
+         71,
+         73,
+         75,
+         76,
+         79,
+         81,
+         83,
+         96,
+         100,
+         109,
+         119,
+         121,
+         122
+        ]
+       ],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "dlsn_down": {
+         "ms": 2072.17,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "dlsn_scatter": {
+         "ms": 30.04,
+         "online_sent": 4849760,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "dlsn_scatter_check": {
+         "ms": 6.33,
+         "online_sent": 3192,
+         "offline_sent": 1592,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_select": {
+         "ms": 3823.34,
+         "online_sent": 2121064,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_select_check": {
+         "ms": 468.71,
+         "online_sent": 15992,
+         "offline_sent": 7992,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_swiglu": {
+         "ms": 3162.94,
+         "online_sent": 32244672,
+         "offline_sent": 143917080,
+         "rounds": 13,
+         "calls": 1
+        },
+        "input": {
+         "ms": 6.2,
+         "online_sent": 524296,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output": {
+         "ms": 11.04,
+         "online_sent": 524336,
+         "offline_sent": 0,
+         "rounds": 2,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 0.64,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 17.23,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 60.63,
+         "online_sent": 508048,
+         "offline_sent": 2998296,
+         "rounds": 7,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 6029.47,
+         "online_sent": 6907296,
+         "offline_sent": 11842544,
+         "rounds": 491,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 10.84,
+         "online_sent": 247608,
+         "offline_sent": 11016,
+         "rounds": 126,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 21.58,
+         "online_sent": 0,
+         "offline_sent": 144,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 696.69,
+         "online_sent": 4980912,
+         "offline_sent": 23986200,
+         "rounds": 11,
+         "calls": 1
+        },
+        "union_open": {
+         "ms": 35.89,
+         "online_sent": 24696,
+         "offline_sent": 182288,
+         "rounds": 6,
+         "calls": 1
+        }
+       }
+      },
+      {
+       "id": 1,
+       "ring": "zm",
+       "threads": 1,
+       "strategy": "union",
+       "rns_truncated": 319904,
+       "rns_stat_dist": 5.8879e-16,
+       "load_ms": 1195.1,
+       "online_ms": 16430.84,
+       "online_sent": 52142864,
+       "offline_sent": 15412952,
+       "rounds": 673,
+       "spline_gates": 76784,
+       "freivalds_checked": 16,
+       "opened_experts": [
+        [
+         6,
+         10,
+         13,
+         15,
+         24,
+         29,
+         30,
+         33,
+         34,
+         37,
+         40,
+         45,
+         50,
+         53,
+         59,
+         64,
+         68,
+         69,
+         71,
+         73,
+         75,
+         76,
+         79,
+         81,
+         83,
+         96,
+         100,
+         109,
+         119,
+         121,
+         122
+        ]
+       ],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "dlsn_down": {
+         "ms": 2156.57,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "dlsn_scatter": {
+         "ms": 33.14,
+         "online_sent": 4849760,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "dlsn_scatter_check": {
+         "ms": 6.26,
+         "online_sent": 2432,
+         "offline_sent": 0,
+         "rounds": 6,
+         "calls": 1
+        },
+        "dlsn_select": {
+         "ms": 3823.11,
+         "online_sent": 2121064,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_select_check": {
+         "ms": 536.15,
+         "online_sent": 12032,
+         "offline_sent": 0,
+         "rounds": 6,
+         "calls": 1
+        },
+        "dlsn_swiglu": {
+         "ms": 3095.67,
+         "online_sent": 30672568,
+         "offline_sent": 3146504,
+         "rounds": 12,
+         "calls": 1
+        },
+        "input": {
+         "ms": 1.01,
+         "online_sent": 524296,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output": {
+         "ms": 2.87,
+         "online_sent": 1572880,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 6.11,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 11.25,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 70.36,
+         "online_sent": 475272,
+         "offline_sent": 0,
+         "rounds": 7,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 6029.62,
+         "online_sent": 6907296,
+         "offline_sent": 11842544,
+         "rounds": 491,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 10.63,
+         "online_sent": 263856,
+         "offline_sent": 423832,
+         "rounds": 125,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 23.03,
+         "online_sent": 0,
+         "offline_sent": 72,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 612.11,
+         "online_sent": 4718760,
+         "offline_sent": 0,
+         "rounds": 10,
+         "calls": 1
+        },
+        "union_open": {
+         "ms": 35.96,
+         "online_sent": 22648,
+         "offline_sent": 0,
+         "rounds": 7,
+         "calls": 1
+        }
+       }
+      },
+      {
+       "id": 2,
+       "ring": "zm",
+       "threads": 1,
+       "strategy": "union",
+       "rns_truncated": 319904,
+       "rns_stat_dist": 5.8879e-16,
+       "load_ms": 1415.3,
+       "online_ms": 16435.73,
+       "online_sent": 109671768,
+       "offline_sent": 75311280,
+       "rounds": 675,
+       "spline_gates": 76784,
+       "freivalds_checked": 16,
+       "opened_experts": [
+        [
+         6,
+         10,
+         13,
+         15,
+         24,
+         29,
+         30,
+         33,
+         34,
+         37,
+         40,
+         45,
+         50,
+         53,
+         59,
+         64,
+         68,
+         69,
+         71,
+         73,
+         75,
+         76,
+         79,
+         81,
+         83,
+         96,
+         100,
+         109,
+         119,
+         121,
+         122
+        ]
+       ],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "dlsn_down": {
+         "ms": 1539.59,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "dlsn_scatter": {
+         "ms": 30.0,
+         "online_sent": 4849760,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "dlsn_scatter_check": {
+         "ms": 10.49,
+         "online_sent": 2432,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "dlsn_select": {
+         "ms": 3822.11,
+         "online_sent": 2121064,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_select_check": {
+         "ms": 533.81,
+         "online_sent": 12032,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "dlsn_swiglu": {
+         "ms": 3098.75,
+         "online_sent": 80217024,
+         "offline_sent": 53477392,
+         "rounds": 14,
+         "calls": 1
+        },
+        "input": {
+         "ms": 8.01,
+         "online_sent": 524296,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output": {
+         "ms": 10.98,
+         "online_sent": 524336,
+         "offline_sent": 0,
+         "rounds": 2,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 5.03,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 14.11,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 61.36,
+         "online_sent": 1491088,
+         "offline_sent": 1032200,
+         "rounds": 8,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 6028.67,
+         "online_sent": 6907296,
+         "offline_sent": 11842544,
+         "rounds": 491,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 11.47,
+         "online_sent": 246712,
+         "offline_sent": 9360,
+         "rounds": 127,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 22.37,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 1225.35,
+         "online_sent": 12714152,
+         "offline_sent": 8912912,
+         "rounds": 11,
+         "calls": 1
+        },
+        "union_open": {
+         "ms": 35.99,
+         "online_sent": 61576,
+         "offline_sent": 36872,
+         "rounds": 8,
+         "calls": 1
+        }
+       }
+      }
+     ]
+    }
+   ]
+  },
+  "t1_fp61": {
+   "shape": "4096,1024,128,6,1024",
+   "t": 1,
+   "threads": 1,
+   "reference_selection": [
+    [
+     10,
+     15,
+     100,
+     79,
+     69,
+     34
+    ]
+   ],
+   "bounds": "Bounds { logit: 5, gate: 4, up: 3, act: 5, hw: 6, y: 4 }",
+   "bias_spread_q16": 5032,
+   "min_topk_gap": 0.0011902,
+   "score_err": 0.0001076,
+   "route_check": {
+    "tokens": 1,
+    "same_set": 1,
+    "differ_within_1e-3_gap": 0
+   },
+   "ref_maxima": [
+    4.357532352762064,
+    3.922126005476457,
+    1.0088147319183918,
+    0.45168764658190186,
+    0.8754829059458519
+   ],
+   "ref_min_route_sum": 1.0333,
+   "runs": [
+    {
+     "strategy": "stub",
+     "ring": "fp61",
+     "t": 1,
+     "max_abs_err": 0.10205,
+     "max_abs_ref": 0.8755,
+     "err_over_bound": 83.0735,
+     "client_mac_ok": true,
+     "wall_ms": 1399.52,
+     "custodians": [
+      {
+       "id": 0,
+       "ring": "fp61",
+       "threads": 1,
+       "strategy": "stub",
+       "rns_truncated": 0,
+       "rns_stat_dist": 0.0,
+       "load_ms": 1008.6,
+       "online_ms": 1389.98,
+       "online_sent": 19251544,
+       "offline_sent": 20225784,
+       "rounds": 1112,
+       "spline_gates": 3438,
+       "freivalds_checked": 0,
+       "opened_experts": [],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "input": {
+         "ms": 0.25,
+         "online_sent": 32776,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output": {
+         "ms": 252.04,
+         "online_sent": 8159368,
+         "offline_sent": 6324240,
+         "rounds": 6,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 0.03,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 0.73,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 27.65,
+         "online_sent": 588008,
+         "offline_sent": 872504,
+         "rounds": 15,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 699.62,
+         "online_sent": 3512560,
+         "offline_sent": 3934384,
+         "rounds": 743,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 62.91,
+         "online_sent": 134560,
+         "offline_sent": 116008,
+         "rounds": 320,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 10.06,
+         "online_sent": 0,
+         "offline_sent": 144,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 346.75,
+         "online_sent": 6824272,
+         "offline_sent": 8978504,
+         "rounds": 27,
+         "calls": 1
+        }
+       }
+      },
+      {
+       "id": 1,
+       "ring": "fp61",
+       "threads": 1,
+       "strategy": "stub",
+       "rns_truncated": 0,
+       "rns_stat_dist": 0.0,
+       "load_ms": 1385.5,
+       "online_ms": 1389.99,
+       "online_sent": 18962464,
+       "offline_sent": 19484520,
+       "rounds": 1114,
+       "spline_gates": 3438,
+       "freivalds_checked": 0,
+       "opened_experts": [],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "input": {
+         "ms": 0.13,
+         "online_sent": 32776,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output": {
+         "ms": 252.09,
+         "online_sent": 8192136,
+         "offline_sent": 9994256,
+         "rounds": 6,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 0.02,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 1.06,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 27.52,
+         "online_sent": 331984,
+         "offline_sent": 249872,
+         "rounds": 16,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 699.54,
+         "online_sent": 3512560,
+         "offline_sent": 3934384,
+         "rounds": 743,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 69.01,
+         "online_sent": 134280,
+         "offline_sent": 144928,
+         "rounds": 321,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 6.75,
+         "online_sent": 0,
+         "offline_sent": 72,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 340.61,
+         "online_sent": 6758728,
+         "offline_sent": 5161008,
+         "rounds": 27,
+         "calls": 1
+        }
+       }
+      },
+      {
+       "id": 2,
+       "ring": "fp61",
+       "threads": 1,
+       "strategy": "stub",
+       "rns_truncated": 0,
+       "rns_stat_dist": 0.0,
+       "load_ms": 1278.2,
+       "online_ms": 1394.18,
+       "online_sent": 18378872,
+       "offline_sent": 18409480,
+       "rounds": 1164,
+       "spline_gates": 3438,
+       "freivalds_checked": 0,
+       "opened_experts": [],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "input": {
+         "ms": 0.91,
+         "online_sent": 32776,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output": {
+         "ms": 254.0,
+         "online_sent": 4194432,
+         "offline_sent": 3997704,
+         "rounds": 6,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 0.02,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 0.74,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 26.84,
+         "online_sent": 714992,
+         "offline_sent": 598064,
+         "rounds": 15,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 699.76,
+         "online_sent": 3512560,
+         "offline_sent": 3934384,
+         "rounds": 743,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 65.89,
+         "online_sent": 76968,
+         "offline_sent": 57032,
+         "rounds": 373,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 9.52,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 346.01,
+         "online_sent": 9847144,
+         "offline_sent": 9822296,
+         "rounds": 26,
+         "calls": 1
+        }
+       }
+      }
+     ]
+    },
+    {
+     "strategy": "leaky",
+     "ring": "fp61",
+     "t": 1,
+     "max_abs_err": 1.515e-05,
+     "max_abs_ref": 0.8755,
+     "err_over_bound": 0.006,
+     "client_mac_ok": true,
+     "wall_ms": 3441.79,
+     "custodians": [
+      {
+       "id": 0,
+       "ring": "fp61",
+       "threads": 1,
+       "strategy": "leaky",
+       "rns_truncated": 0,
+       "rns_stat_dist": 0.0,
+       "load_ms": 1263.3,
+       "online_ms": 3438.07,
+       "online_sent": 65661784,
+       "offline_sent": 78610256,
+       "rounds": 1148,
+       "spline_gates": 9582,
+       "freivalds_checked": 0,
+       "opened_experts": [
+        [
+         10,
+         15,
+         100,
+         79,
+         69,
+         34
+        ]
+       ],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "input": {
+         "ms": 1.54,
+         "online_sent": 32776,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "leaky_down": {
+         "ms": 30.37,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "leaky_gate_up": {
+         "ms": 29.87,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "leaky_open": {
+         "ms": 9.99,
+         "online_sent": 18488,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "leaky_swiglu": {
+         "ms": 1894.13,
+         "online_sent": 47333816,
+         "offline_sent": 59867216,
+         "rounds": 34,
+         "calls": 1
+        },
+        "output": {
+         "ms": 216.2,
+         "online_sent": 4194432,
+         "offline_sent": 3997704,
+         "rounds": 6,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 3.39,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 0.73,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 30.68,
+         "online_sent": 588008,
+         "offline_sent": 872504,
+         "rounds": 15,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 845.41,
+         "online_sent": 3512560,
+         "offline_sent": 3934384,
+         "rounds": 743,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 65.64,
+         "online_sent": 134560,
+         "offline_sent": 116008,
+         "rounds": 320,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 6.74,
+         "online_sent": 0,
+         "offline_sent": 144,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 310.13,
+         "online_sent": 9847144,
+         "offline_sent": 9822296,
+         "rounds": 26,
+         "calls": 1
+        }
+       }
+      },
+      {
+       "id": 1,
+       "ring": "fp61",
+       "threads": 1,
+       "strategy": "leaky",
+       "rns_truncated": 0,
+       "rns_stat_dist": 0.0,
+       "load_ms": 1030.0,
+       "online_ms": 3434.65,
+       "online_sent": 71901720,
+       "offline_sent": 60084160,
+       "rounds": 1151,
+       "spline_gates": 9582,
+       "freivalds_checked": 0,
+       "opened_experts": [
+        [
+         10,
+         15,
+         100,
+         79,
+         69,
+         34
+        ]
+       ],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "input": {
+         "ms": 0.1,
+         "online_sent": 32776,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "leaky_down": {
+         "ms": 22.96,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "leaky_gate_up": {
+         "ms": 45.36,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "leaky_open": {
+         "ms": 4.19,
+         "online_sent": 18488,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "leaky_swiglu": {
+         "ms": 1879.96,
+         "online_sent": 52887992,
+         "offline_sent": 40452160,
+         "rounds": 33,
+         "calls": 1
+        },
+        "output": {
+         "ms": 216.26,
+         "online_sent": 8159368,
+         "offline_sent": 6324240,
+         "rounds": 6,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 0.02,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 0.7,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 31.95,
+         "online_sent": 331984,
+         "offline_sent": 249872,
+         "rounds": 16,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 845.44,
+         "online_sent": 3512560,
+         "offline_sent": 3934384,
+         "rounds": 743,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 65.73,
+         "online_sent": 134280,
+         "offline_sent": 144928,
+         "rounds": 321,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 6.8,
+         "online_sent": 0,
+         "offline_sent": 72,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 321.97,
+         "online_sent": 6824272,
+         "offline_sent": 8978504,
+         "rounds": 27,
+         "calls": 1
+        }
+       }
+      },
+      {
+       "id": 2,
+       "ring": "fp61",
+       "threads": 1,
+       "strategy": "leaky",
+       "rns_truncated": 0,
+       "rns_stat_dist": 0.0,
+       "load_ms": 1386.9,
+       "online_ms": 3434.04,
+       "online_sent": 90768072,
+       "offline_sent": 93866120,
+       "rounds": 1201,
+       "spline_gates": 9582,
+       "freivalds_checked": 0,
+       "opened_experts": [
+        [
+         10,
+         15,
+         100,
+         79,
+         69,
+         34
+        ]
+       ],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "input": {
+         "ms": 0.16,
+         "online_sent": 32776,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "leaky_down": {
+         "ms": 27.85,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "leaky_gate_up": {
+         "ms": 43.29,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "leaky_open": {
+         "ms": 7.99,
+         "online_sent": 12384,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "leaky_swiglu": {
+         "ms": 1878.25,
+         "online_sent": 71467528,
+         "offline_sent": 74121376,
+         "rounds": 32,
+         "calls": 1
+        },
+        "output": {
+         "ms": 216.58,
+         "online_sent": 8192136,
+         "offline_sent": 9994256,
+         "rounds": 6,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 0.02,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 0.68,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 31.0,
+         "online_sent": 714992,
+         "offline_sent": 598064,
+         "rounds": 15,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 845.46,
+         "online_sent": 3512560,
+         "offline_sent": 3934384,
+         "rounds": 743,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 65.73,
+         "online_sent": 76968,
+         "offline_sent": 57032,
+         "rounds": 373,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 7.71,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 317.01,
+         "online_sent": 6758728,
+         "offline_sent": 5161008,
+         "rounds": 27,
+         "calls": 1
+        }
+       }
+      }
+     ]
+    },
+    {
+     "strategy": "dlsn",
+     "ring": "fp61",
+     "t": 1,
+     "max_abs_err": 8.7728e-06,
+     "max_abs_ref": 0.8755,
+     "err_over_bound": 0.0063,
+     "client_mac_ok": true,
+     "wall_ms": 6187.79,
+     "custodians": [
+      {
+       "id": 0,
+       "ring": "fp61",
+       "threads": 1,
+       "strategy": "dlsn",
+       "rns_truncated": 0,
+       "rns_stat_dist": 0.0,
+       "load_ms": 1308.4,
+       "online_ms": 6184.47,
+       "online_sent": 91958752,
+       "offline_sent": 94349368,
+       "rounds": 1159,
+       "spline_gates": 9582,
+       "freivalds_checked": 2,
+       "opened_experts": [],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "dlsn_down": {
+         "ms": 352.46,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "dlsn_scatter": {
+         "ms": 9.38,
+         "online_sent": 1097824,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "dlsn_scatter_check": {
+         "ms": 1.42,
+         "online_sent": 304,
+         "offline_sent": 128,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_select": {
+         "ms": 1054.44,
+         "online_sent": 137320,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_select_check": {
+         "ms": 1095.4,
+         "online_sent": 4232,
+         "offline_sent": 2080,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_swiglu": {
+         "ms": 2109.75,
+         "online_sent": 71467528,
+         "offline_sent": 74121376,
+         "rounds": 32,
+         "calls": 1
+        },
+        "input": {
+         "ms": 0.77,
+         "online_sent": 32776,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output": {
+         "ms": 220.01,
+         "online_sent": 8159368,
+         "offline_sent": 6324240,
+         "rounds": 6,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 0.03,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 0.71,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 30.91,
+         "online_sent": 588008,
+         "offline_sent": 872504,
+         "rounds": 15,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 794.15,
+         "online_sent": 3512560,
+         "offline_sent": 3934384,
+         "rounds": 743,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 34.31,
+         "online_sent": 134560,
+         "offline_sent": 116008,
+         "rounds": 320,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 20.24,
+         "online_sent": 0,
+         "offline_sent": 144,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 480.72,
+         "online_sent": 6824272,
+         "offline_sent": 8978504,
+         "rounds": 27,
+         "calls": 1
+        }
+       }
+      },
+      {
+       "id": 1,
+       "ring": "fp61",
+       "threads": 1,
+       "strategy": "dlsn",
+       "rns_truncated": 0,
+       "rns_stat_dist": 0.0,
+       "load_ms": 888.6,
+       "online_ms": 6180.19,
+       "online_sent": 67534912,
+       "offline_sent": 79351736,
+       "rounds": 1167,
+       "spline_gates": 9582,
+       "freivalds_checked": 2,
+       "opened_experts": [],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "dlsn_down": {
+         "ms": 562.87,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "dlsn_scatter": {
+         "ms": 10.27,
+         "online_sent": 1097824,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "dlsn_scatter_check": {
+         "ms": 3.66,
+         "online_sent": 272,
+         "offline_sent": 0,
+         "rounds": 6,
+         "calls": 1
+        },
+        "dlsn_select": {
+         "ms": 1038.59,
+         "online_sent": 137320,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_select_check": {
+         "ms": 1111.27,
+         "online_sent": 3216,
+         "offline_sent": 0,
+         "rounds": 6,
+         "calls": 1
+        },
+        "dlsn_swiglu": {
+         "ms": 2109.77,
+         "online_sent": 47333816,
+         "offline_sent": 59867216,
+         "rounds": 34,
+         "calls": 1
+        },
+        "input": {
+         "ms": 1.24,
+         "online_sent": 32776,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output": {
+         "ms": 219.29,
+         "online_sent": 8192136,
+         "offline_sent": 9994256,
+         "rounds": 6,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 0.02,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 0.71,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 30.64,
+         "online_sent": 331984,
+         "offline_sent": 249872,
+         "rounds": 16,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 793.69,
+         "online_sent": 3512560,
+         "offline_sent": 3934384,
+         "rounds": 743,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 34.34,
+         "online_sent": 134280,
+         "offline_sent": 144928,
+         "rounds": 321,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 20.32,
+         "online_sent": 0,
+         "offline_sent": 72,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 263.82,
+         "online_sent": 6758728,
+         "offline_sent": 5161008,
+         "rounds": 27,
+         "calls": 1
+        }
+       }
+      },
+      {
+       "id": 2,
+       "ring": "fp61",
+       "threads": 1,
+       "strategy": "dlsn",
+       "rns_truncated": 0,
+       "rns_stat_dist": 0.0,
+       "load_ms": 1268.2,
+       "online_ms": 6179.41,
+       "online_sent": 72505520,
+       "offline_sent": 58861640,
+       "rounds": 1211,
+       "spline_gates": 9582,
+       "freivalds_checked": 2,
+       "opened_experts": [],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "dlsn_down": {
+         "ms": 525.43,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "dlsn_scatter": {
+         "ms": 9.9,
+         "online_sent": 1097824,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "dlsn_scatter_check": {
+         "ms": 1.29,
+         "online_sent": 272,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "dlsn_select": {
+         "ms": 1054.51,
+         "online_sent": 137320,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_select_check": {
+         "ms": 1099.0,
+         "online_sent": 3240,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_swiglu": {
+         "ms": 2105.97,
+         "online_sent": 52887992,
+         "offline_sent": 40452160,
+         "rounds": 33,
+         "calls": 1
+        },
+        "input": {
+         "ms": 1.85,
+         "online_sent": 32776,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output": {
+         "ms": 218.75,
+         "online_sent": 4194432,
+         "offline_sent": 3997704,
+         "rounds": 6,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 0.02,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 0.71,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 29.69,
+         "online_sent": 714992,
+         "offline_sent": 598064,
+         "rounds": 15,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 793.73,
+         "online_sent": 3512560,
+         "offline_sent": 3934384,
+         "rounds": 743,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 34.43,
+         "online_sent": 76968,
+         "offline_sent": 57032,
+         "rounds": 373,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 22.52,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 304.12,
+         "online_sent": 9847144,
+         "offline_sent": 9822296,
+         "rounds": 26,
+         "calls": 1
+        }
+       }
+      }
+     ]
+    },
+    {
+     "strategy": "union",
+     "ring": "fp61",
+     "t": 1,
+     "max_abs_err": 1.2349e-05,
+     "max_abs_ref": 0.8755,
+     "err_over_bound": 0.007,
+     "client_mac_ok": true,
+     "wall_ms": 3490.43,
+     "custodians": [
+      {
+       "id": 0,
+       "ring": "fp61",
+       "threads": 1,
+       "strategy": "union",
+       "rns_truncated": 0,
+       "rns_stat_dist": 0.0,
+       "load_ms": 1032.6,
+       "online_ms": 3485.61,
+       "online_sent": 71635968,
+       "offline_sent": 59398224,
+       "rounds": 1167,
+       "spline_gates": 9710,
+       "freivalds_checked": 2,
+       "opened_experts": [
+        [
+         10,
+         15,
+         34,
+         69,
+         79,
+         100
+        ]
+       ],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "dlsn_down": {
+         "ms": 13.84,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "dlsn_scatter": {
+         "ms": 1.04,
+         "online_sent": 98400,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "dlsn_scatter_check": {
+         "ms": 0.36,
+         "online_sent": 328,
+         "offline_sent": 128,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_select": {
+         "ms": 42.43,
+         "online_sent": 131464,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_select_check": {
+         "ms": 45.01,
+         "online_sent": 328,
+         "offline_sent": 128,
+         "rounds": 5,
+         "calls": 1
+        },
+        "dlsn_swiglu": {
+         "ms": 2167.34,
+         "online_sent": 52887992,
+         "offline_sent": 40452160,
+         "rounds": 33,
+         "calls": 1
+        },
+        "input": {
+         "ms": 1.06,
+         "online_sent": 32776,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output": {
+         "ms": 185.0,
+         "online_sent": 4194432,
+         "offline_sent": 3997704,
+         "rounds": 6,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 0.02,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 0.71,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 32.32,
+         "online_sent": 588008,
+         "offline_sent": 872504,
+         "rounds": 15,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 686.27,
+         "online_sent": 3512560,
+         "offline_sent": 3934384,
+         "rounds": 743,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 28.05,
+         "online_sent": 134560,
+         "offline_sent": 116008,
+         "rounds": 320,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 0.34,
+         "online_sent": 0,
+         "offline_sent": 144,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 257.63,
+         "online_sent": 9847144,
+         "offline_sent": 9822296,
+         "rounds": 26,
+         "calls": 1
+        },
+        "union_open": {
+         "ms": 24.51,
+         "online_sent": 207976,
+         "offline_sent": 202768,
+         "rounds": 7,
+         "calls": 1
+        }
+       }
+      },
+      {
+       "id": 1,
+       "ring": "fp61",
+       "threads": 1,
+       "strategy": "union",
+       "rns_truncated": 0,
+       "rns_stat_dist": 0.0,
+       "load_ms": 1221.2,
+       "online_ms": 3481.39,
+       "online_sent": 90772176,
+       "offline_sent": 93984824,
+       "rounds": 1172,
+       "spline_gates": 9710,
+       "freivalds_checked": 2,
+       "opened_experts": [
+        [
+         10,
+         15,
+         34,
+         69,
+         79,
+         100
+        ]
+       ],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "dlsn_down": {
+         "ms": 22.93,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "dlsn_scatter": {
+         "ms": 0.98,
+         "online_sent": 98400,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "dlsn_scatter_check": {
+         "ms": 0.46,
+         "online_sent": 288,
+         "offline_sent": 0,
+         "rounds": 6,
+         "calls": 1
+        },
+        "dlsn_select": {
+         "ms": 44.17,
+         "online_sent": 131464,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_select_check": {
+         "ms": 46.63,
+         "online_sent": 312,
+         "offline_sent": 0,
+         "rounds": 5,
+         "calls": 1
+        },
+        "dlsn_swiglu": {
+         "ms": 2164.05,
+         "online_sent": 71467528,
+         "offline_sent": 74121376,
+         "rounds": 32,
+         "calls": 1
+        },
+        "input": {
+         "ms": 0.19,
+         "online_sent": 32776,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output": {
+         "ms": 181.04,
+         "online_sent": 8159368,
+         "offline_sent": 6324240,
+         "rounds": 6,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 0.02,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 0.72,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 33.19,
+         "online_sent": 331984,
+         "offline_sent": 249872,
+         "rounds": 16,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 686.2,
+         "online_sent": 3512560,
+         "offline_sent": 3934384,
+         "rounds": 743,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 28.12,
+         "online_sent": 134280,
+         "offline_sent": 144928,
+         "rounds": 321,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 0.32,
+         "online_sent": 0,
+         "offline_sent": 72,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 248.27,
+         "online_sent": 6824272,
+         "offline_sent": 8978504,
+         "rounds": 27,
+         "calls": 1
+        },
+        "union_open": {
+         "ms": 24.42,
+         "online_sent": 78944,
+         "offline_sent": 231448,
+         "rounds": 8,
+         "calls": 1
+        }
+       }
+      },
+      {
+       "id": 2,
+       "ring": "fp61",
+       "threads": 1,
+       "strategy": "union",
+       "rns_truncated": 0,
+       "rns_stat_dist": 0.0,
+       "load_ms": 1371.2,
+       "online_ms": 3485.59,
+       "online_sent": 66924248,
+       "offline_sent": 79611960,
+       "rounds": 1223,
+       "spline_gates": 9710,
+       "freivalds_checked": 2,
+       "opened_experts": [
+        [
+         10,
+         15,
+         34,
+         69,
+         79,
+         100
+        ]
+       ],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "dlsn_down": {
+         "ms": 21.21,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "dlsn_scatter": {
+         "ms": 0.87,
+         "online_sent": 98400,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "dlsn_scatter_check": {
+         "ms": 4.86,
+         "online_sent": 312,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_select": {
+         "ms": 44.12,
+         "online_sent": 131464,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_select_check": {
+         "ms": 49.54,
+         "online_sent": 288,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_swiglu": {
+         "ms": 2161.26,
+         "online_sent": 47333816,
+         "offline_sent": 59867216,
+         "rounds": 34,
+         "calls": 1
+        },
+        "input": {
+         "ms": 0.14,
+         "online_sent": 32776,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output": {
+         "ms": 181.98,
+         "online_sent": 8192136,
+         "offline_sent": 9994256,
+         "rounds": 6,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 0.02,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 0.72,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 33.23,
+         "online_sent": 714992,
+         "offline_sent": 598064,
+         "rounds": 15,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 686.18,
+         "online_sent": 3512560,
+         "offline_sent": 3934384,
+         "rounds": 743,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 28.45,
+         "online_sent": 76968,
+         "offline_sent": 57032,
+         "rounds": 373,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 0.35,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 248.83,
+         "online_sent": 6758728,
+         "offline_sent": 5161008,
+         "rounds": 27,
+         "calls": 1
+        },
+        "union_open": {
+         "ms": 24.19,
+         "online_sent": 71808,
+         "offline_sent": 0,
+         "rounds": 9,
+         "calls": 1
+        }
+       }
+      }
+     ]
+    }
+   ]
+  },
+  "t1_zm": {
+   "shape": "4096,1024,128,6,1024",
+   "t": 1,
+   "threads": 1,
+   "reference_selection": [
+    [
+     10,
+     15,
+     100,
+     79,
+     69,
+     34
+    ]
+   ],
+   "bounds": "Bounds { logit: 5, gate: 4, up: 3, act: 5, hw: 6, y: 4 }",
+   "bias_spread_q16": 5032,
+   "min_topk_gap": 0.0011902,
+   "score_err": 0.0001152,
+   "route_check": {
+    "tokens": 1,
+    "same_set": 1,
+    "differ_within_1e-3_gap": 0
+   },
+   "ref_maxima": [
+    4.357532352762064,
+    3.922126005476457,
+    1.0088147319183918,
+    0.45168764658190186,
+    0.8754829059458519
+   ],
+   "ref_min_route_sum": 1.0333,
+   "runs": [
+    {
+     "strategy": "stub",
+     "ring": "zm",
+     "t": 1,
+     "max_abs_err": 0.10204,
+     "max_abs_ref": 0.8755,
+     "err_over_bound": 75.0453,
+     "client_mac_ok": true,
+     "wall_ms": 940.47,
+     "custodians": [
+      {
+       "id": 0,
+       "ring": "zm",
+       "threads": 1,
+       "strategy": "stub",
+       "rns_truncated": 9268,
+       "rns_stat_dist": 2.9942e-17,
+       "load_ms": 883.0,
+       "online_ms": 930.78,
+       "online_sent": 1814600,
+       "offline_sent": 1857648,
+       "rounds": 636,
+       "spline_gates": 3438,
+       "freivalds_checked": 0,
+       "opened_experts": [],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "input": {
+         "ms": 0.74,
+         "online_sent": 65544,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output": {
+         "ms": 0.75,
+         "online_sent": 196624,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 0.05,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 1.92,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 12.05,
+         "online_sent": 63632,
+         "offline_sent": 374808,
+         "rounds": 7,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 816.93,
+         "online_sent": 866912,
+         "offline_sent": 1481200,
+         "rounds": 491,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 9.67,
+         "online_sent": 31896,
+         "offline_sent": 1496,
+         "rounds": 126,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 18.71,
+         "online_sent": 0,
+         "offline_sent": 144,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 88.67,
+         "online_sent": 589992,
+         "offline_sent": 0,
+         "rounds": 10,
+         "calls": 1
+        }
+       }
+      },
+      {
+       "id": 1,
+       "ring": "zm",
+       "threads": 1,
+       "strategy": "stub",
+       "rns_truncated": 9268,
+       "rns_stat_dist": 2.9942e-17,
+       "load_ms": 1335.8,
+       "online_ms": 932.55,
+       "online_sent": 2680904,
+       "offline_sent": 2648512,
+       "rounds": 637,
+       "spline_gates": 3438,
+       "freivalds_checked": 0,
+       "opened_experts": [],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "input": {
+         "ms": 0.17,
+         "online_sent": 65544,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output": {
+         "ms": 1.81,
+         "online_sent": 65584,
+         "offline_sent": 0,
+         "rounds": 2,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 0.03,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 1.45,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 13.07,
+         "online_sent": 59528,
+         "offline_sent": 0,
+         "rounds": 7,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 816.79,
+         "online_sent": 866912,
+         "offline_sent": 1481200,
+         "rounds": 491,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 9.74,
+         "online_sent": 33920,
+         "offline_sent": 53112,
+         "rounds": 125,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 16.68,
+         "online_sent": 0,
+         "offline_sent": 72,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 89.5,
+         "online_sent": 1589416,
+         "offline_sent": 1114128,
+         "rounds": 11,
+         "calls": 1
+        }
+       }
+      },
+      {
+       "id": 2,
+       "ring": "zm",
+       "threads": 1,
+       "strategy": "stub",
+       "rns_truncated": 9268,
+       "rns_stat_dist": 2.9942e-17,
+       "load_ms": 1320.4,
+       "online_ms": 932.26,
+       "online_sent": 1839104,
+       "offline_sent": 4609824,
+       "rounds": 640,
+       "spline_gates": 3438,
+       "freivalds_checked": 0,
+       "opened_experts": [],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "input": {
+         "ms": 2.53,
+         "online_sent": 65544,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output": {
+         "ms": 2.04,
+         "online_sent": 65584,
+         "offline_sent": 0,
+         "rounds": 2,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 0.03,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 1.44,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 10.53,
+         "online_sent": 186512,
+         "offline_sent": 129032,
+         "rounds": 8,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 816.64,
+         "online_sent": 866912,
+         "offline_sent": 1481200,
+         "rounds": 491,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 12.48,
+         "online_sent": 31784,
+         "offline_sent": 1296,
+         "rounds": 127,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 16.83,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 86.56,
+         "online_sent": 622768,
+         "offline_sent": 2998296,
+         "rounds": 11,
+         "calls": 1
+        }
+       }
+      }
+     ]
+    },
+    {
+     "strategy": "leaky",
+     "ring": "zm",
+     "t": 1,
+     "max_abs_err": 7.0565e-06,
+     "max_abs_ref": 0.8755,
+     "err_over_bound": 0.0058,
+     "client_mac_ok": true,
+     "wall_ms": 1510.35,
+     "custodians": [
+      {
+       "id": 0,
+       "ring": "zm",
+       "threads": 1,
+       "strategy": "leaky",
+       "rns_truncated": 39988,
+       "rns_stat_dist": 7.3598e-17,
+       "load_ms": 1106.4,
+       "online_ms": 1507.0,
+       "online_sent": 6554136,
+       "offline_sent": 3365096,
+       "rounds": 653,
+       "spline_gates": 9582,
+       "freivalds_checked": 0,
+       "opened_experts": [
+        [
+         10,
+         15,
+         100,
+         79,
+         69,
+         34
+        ]
+       ],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "input": {
+         "ms": 0.42,
+         "online_sent": 65544,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "leaky_down": {
+         "ms": 49.01,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "leaky_gate_up": {
+         "ms": 80.53,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "leaky_open": {
+         "ms": 3.74,
+         "online_sent": 36920,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "leaky_swiglu": {
+         "ms": 361.24,
+         "online_sent": 3834232,
+         "offline_sent": 393320,
+         "rounds": 12,
+         "calls": 1
+        },
+        "output": {
+         "ms": 5.7,
+         "online_sent": 65584,
+         "offline_sent": 0,
+         "rounds": 2,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 0.04,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 1.43,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 18.0,
+         "online_sent": 63632,
+         "offline_sent": 374808,
+         "rounds": 7,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 896.34,
+         "online_sent": 866912,
+         "offline_sent": 1481200,
+         "rounds": 491,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 8.05,
+         "online_sent": 31896,
+         "offline_sent": 1496,
+         "rounds": 126,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 18.17,
+         "online_sent": 0,
+         "offline_sent": 144,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 82.5,
+         "online_sent": 1589416,
+         "offline_sent": 1114128,
+         "rounds": 11,
+         "calls": 1
+        }
+       }
+      },
+      {
+       "id": 1,
+       "ring": "zm",
+       "threads": 1,
+       "strategy": "leaky",
+       "rns_truncated": 39988,
+       "rns_stat_dist": 7.3598e-17,
+       "load_ms": 1166.1,
+       "online_ms": 1501.09,
+       "online_sent": 11778472,
+       "offline_sent": 11217368,
+       "rounds": 655,
+       "spline_gates": 9582,
+       "freivalds_checked": 0,
+       "opened_experts": [
+        [
+         10,
+         15,
+         100,
+         79,
+         69,
+         34
+        ]
+       ],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "input": {
+         "ms": 0.17,
+         "online_sent": 65544,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "leaky_down": {
+         "ms": 34.9,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "leaky_gate_up": {
+         "ms": 56.79,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "leaky_open": {
+         "ms": 0.39,
+         "online_sent": 36920,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "leaky_swiglu": {
+         "ms": 388.32,
+         "online_sent": 10027296,
+         "offline_sent": 6684688,
+         "rounds": 14,
+         "calls": 1
+        },
+        "output": {
+         "ms": 1.42,
+         "online_sent": 65584,
+         "offline_sent": 0,
+         "rounds": 2,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 0.02,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 1.43,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 16.16,
+         "online_sent": 59528,
+         "offline_sent": 0,
+         "rounds": 7,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 896.53,
+         "online_sent": 866912,
+         "offline_sent": 1481200,
+         "rounds": 491,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 8.05,
+         "online_sent": 33920,
+         "offline_sent": 53112,
+         "rounds": 125,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 19.86,
+         "online_sent": 0,
+         "offline_sent": 72,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 96.92,
+         "online_sent": 622768,
+         "offline_sent": 2998296,
+         "rounds": 11,
+         "calls": 1
+        }
+       }
+      },
+      {
+       "id": 2,
+       "ring": "zm",
+       "threads": 1,
+       "strategy": "leaky",
+       "rns_truncated": 39988,
+       "rns_stat_dist": 7.3598e-17,
+       "load_ms": 1394.7,
+       "online_ms": 1502.42,
+       "online_sent": 5992792,
+       "offline_sent": 19601184,
+       "rounds": 655,
+       "spline_gates": 9582,
+       "freivalds_checked": 0,
+       "opened_experts": [
+        [
+         10,
+         15,
+         100,
+         79,
+         69,
+         34
+        ]
+       ],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "input": {
+         "ms": 3.44,
+         "online_sent": 65544,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "leaky_down": {
+         "ms": 51.53,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "leaky_gate_up": {
+         "ms": 86.07,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "leaky_open": {
+         "ms": 0.39,
+         "online_sent": 24672,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "leaky_swiglu": {
+         "ms": 362.25,
+         "online_sent": 4030752,
+         "offline_sent": 17989656,
+         "rounds": 13,
+         "calls": 1
+        },
+        "output": {
+         "ms": 1.03,
+         "online_sent": 196624,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 0.02,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 1.45,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 14.66,
+         "online_sent": 186512,
+         "offline_sent": 129032,
+         "rounds": 8,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 896.47,
+         "online_sent": 866912,
+         "offline_sent": 1481200,
+         "rounds": 491,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 8.03,
+         "online_sent": 31784,
+         "offline_sent": 1296,
+         "rounds": 127,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 18.17,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 77.07,
+         "online_sent": 589992,
+         "offline_sent": 0,
+         "rounds": 10,
+         "calls": 1
+        }
+       }
+      }
+     ]
+    },
+    {
+     "strategy": "dlsn",
+     "ring": "zm",
+     "t": 1,
+     "max_abs_err": 1.7177e-05,
+     "max_abs_ref": 0.8755,
+     "err_over_bound": 0.0055,
+     "client_mac_ok": true,
+     "wall_ms": 6385.22,
+     "custodians": [
+      {
+       "id": 0,
+       "ring": "zm",
+       "threads": 1,
+       "strategy": "dlsn",
+       "rns_truncated": 39988,
+       "rns_stat_dist": 7.3598e-17,
+       "load_ms": 1160.8,
+       "online_ms": 6380.21,
+       "online_sent": 8225992,
+       "offline_sent": 22850000,
+       "rounds": 666,
+       "spline_gates": 9582,
+       "freivalds_checked": 2,
+       "opened_experts": [],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "dlsn_down": {
+         "ms": 1068.83,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "dlsn_scatter": {
+         "ms": 15.74,
+         "online_sent": 2195552,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "dlsn_scatter_check": {
+         "ms": 1.15,
+         "online_sent": 504,
+         "offline_sent": 248,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_select": {
+         "ms": 1973.64,
+         "online_sent": 274536,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_select_check": {
+         "ms": 1914.06,
+         "online_sent": 8312,
+         "offline_sent": 4152,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_swiglu": {
+         "ms": 380.27,
+         "online_sent": 4030752,
+         "offline_sent": 17989656,
+         "rounds": 13,
+         "calls": 1
+        },
+        "input": {
+         "ms": 2.22,
+         "online_sent": 65544,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output": {
+         "ms": 1.59,
+         "online_sent": 65584,
+         "offline_sent": 0,
+         "rounds": 2,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 3.86,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 1.29,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 13.93,
+         "online_sent": 63632,
+         "offline_sent": 374808,
+         "rounds": 7,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 914.28,
+         "online_sent": 866912,
+         "offline_sent": 1481200,
+         "rounds": 491,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 8.8,
+         "online_sent": 31896,
+         "offline_sent": 1496,
+         "rounds": 126,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 19.4,
+         "online_sent": 0,
+         "offline_sent": 144,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 80.55,
+         "online_sent": 622768,
+         "offline_sent": 2998296,
+         "rounds": 11,
+         "calls": 1
+        }
+       }
+      },
+      {
+       "id": 1,
+       "ring": "zm",
+       "threads": 1,
+       "strategy": "dlsn",
+       "rns_truncated": 39988,
+       "rns_stat_dist": 7.3598e-17,
+       "load_ms": 1434.8,
+       "online_ms": 6374.84,
+       "online_sent": 8123528,
+       "offline_sent": 1927704,
+       "rounds": 666,
+       "spline_gates": 9582,
+       "freivalds_checked": 2,
+       "opened_experts": [],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "dlsn_down": {
+         "ms": 1015.84,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "dlsn_scatter": {
+         "ms": 16.05,
+         "online_sent": 2195552,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "dlsn_scatter_check": {
+         "ms": 4.6,
+         "online_sent": 416,
+         "offline_sent": 0,
+         "rounds": 6,
+         "calls": 1
+        },
+        "dlsn_select": {
+         "ms": 1833.91,
+         "online_sent": 274536,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_select_check": {
+         "ms": 2060.86,
+         "online_sent": 6272,
+         "offline_sent": 0,
+         "rounds": 6,
+         "calls": 1
+        },
+        "dlsn_swiglu": {
+         "ms": 373.31,
+         "online_sent": 3834232,
+         "offline_sent": 393320,
+         "rounds": 12,
+         "calls": 1
+        },
+        "input": {
+         "ms": 0.44,
+         "online_sent": 65544,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output": {
+         "ms": 0.41,
+         "online_sent": 196624,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 0.03,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 1.79,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 15.32,
+         "online_sent": 59528,
+         "offline_sent": 0,
+         "rounds": 7,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 914.21,
+         "online_sent": 866912,
+         "offline_sent": 1481200,
+         "rounds": 491,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 8.73,
+         "online_sent": 33920,
+         "offline_sent": 53112,
+         "rounds": 125,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 14.79,
+         "online_sent": 0,
+         "offline_sent": 72,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 129.34,
+         "online_sent": 589992,
+         "offline_sent": 0,
+         "rounds": 10,
+         "calls": 1
+        }
+       }
+      },
+      {
+       "id": 2,
+       "ring": "zm",
+       "threads": 1,
+       "strategy": "dlsn",
+       "rns_truncated": 39988,
+       "rns_stat_dist": 7.3598e-17,
+       "load_ms": 1212.4,
+       "online_ms": 6376.29,
+       "online_sent": 15309824,
+       "offline_sent": 9410344,
+       "rounds": 667,
+       "spline_gates": 9582,
+       "freivalds_checked": 2,
+       "opened_experts": [],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "dlsn_down": {
+         "ms": 1055.48,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "dlsn_scatter": {
+         "ms": 14.16,
+         "online_sent": 2195552,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "dlsn_scatter_check": {
+         "ms": 3.13,
+         "online_sent": 416,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "dlsn_select": {
+         "ms": 1973.69,
+         "online_sent": 274536,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_select_check": {
+         "ms": 1919.6,
+         "online_sent": 6272,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "dlsn_swiglu": {
+         "ms": 374.72,
+         "online_sent": 10027296,
+         "offline_sent": 6684688,
+         "rounds": 14,
+         "calls": 1
+        },
+        "input": {
+         "ms": 0.18,
+         "online_sent": 65544,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output": {
+         "ms": 1.97,
+         "online_sent": 65584,
+         "offline_sent": 0,
+         "rounds": 2,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 0.02,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 1.3,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 15.9,
+         "online_sent": 186512,
+         "offline_sent": 129032,
+         "rounds": 8,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 914.36,
+         "online_sent": 866912,
+         "offline_sent": 1481200,
+         "rounds": 491,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 8.62,
+         "online_sent": 31784,
+         "offline_sent": 1296,
+         "rounds": 127,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 14.95,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 93.14,
+         "online_sent": 1589416,
+         "offline_sent": 1114128,
+         "rounds": 11,
+         "calls": 1
+        }
+       }
+      }
+     ]
+    },
+    {
+     "strategy": "union",
+     "ring": "zm",
+     "t": 1,
+     "max_abs_err": 6.6054e-06,
+     "max_abs_ref": 0.8755,
+     "err_over_bound": 0.0055,
+     "client_mac_ok": true,
+     "wall_ms": 1737.71,
+     "custodians": [
+      {
+       "id": 0,
+       "ring": "zm",
+       "threads": 1,
+       "strategy": "union",
+       "rns_truncated": 39988,
+       "rns_stat_dist": 7.3598e-17,
+       "load_ms": 816.4,
+       "online_ms": 1732.93,
+       "online_sent": 6232320,
+       "offline_sent": 23028384,
+       "rounds": 672,
+       "spline_gates": 9710,
+       "freivalds_checked": 2,
+       "opened_experts": [
+        [
+         10,
+         15,
+         34,
+         69,
+         79,
+         100
+        ]
+       ],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "dlsn_down": {
+         "ms": 49.72,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "dlsn_scatter": {
+         "ms": 4.62,
+         "online_sent": 196704,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "dlsn_scatter_check": {
+         "ms": 2.12,
+         "online_sent": 504,
+         "offline_sent": 248,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_select": {
+         "ms": 92.24,
+         "online_sent": 262824,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_select_check": {
+         "ms": 84.93,
+         "online_sent": 504,
+         "offline_sent": 248,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_swiglu": {
+         "ms": 395.12,
+         "online_sent": 4030752,
+         "offline_sent": 17989656,
+         "rounds": 13,
+         "calls": 1
+        },
+        "input": {
+         "ms": 0.49,
+         "online_sent": 65544,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output": {
+         "ms": 7.07,
+         "online_sent": 65584,
+         "offline_sent": 0,
+         "rounds": 2,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 0.03,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 1.4,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 14.18,
+         "online_sent": 63632,
+         "offline_sent": 374808,
+         "rounds": 7,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 913.28,
+         "online_sent": 866912,
+         "offline_sent": 1481200,
+         "rounds": 491,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 8.61,
+         "online_sent": 31896,
+         "offline_sent": 1496,
+         "rounds": 126,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 14.45,
+         "online_sent": 0,
+         "offline_sent": 144,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 119.44,
+         "online_sent": 622768,
+         "offline_sent": 2998296,
+         "rounds": 11,
+         "calls": 1
+        },
+        "union_open": {
+         "ms": 39.67,
+         "online_sent": 24696,
+         "offline_sent": 182288,
+         "rounds": 6,
+         "calls": 1
+        }
+       }
+      },
+      {
+       "id": 1,
+       "ring": "zm",
+       "threads": 1,
+       "strategy": "union",
+       "rns_truncated": 39988,
+       "rns_stat_dist": 7.3598e-17,
+       "load_ms": 1262.4,
+       "online_ms": 1728.81,
+       "online_sent": 6129760,
+       "offline_sent": 1927704,
+       "rounds": 673,
+       "spline_gates": 9710,
+       "freivalds_checked": 2,
+       "opened_experts": [
+        [
+         10,
+         15,
+         34,
+         69,
+         79,
+         100
+        ]
+       ],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "dlsn_down": {
+         "ms": 69.33,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "dlsn_scatter": {
+         "ms": 6.45,
+         "online_sent": 196704,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "dlsn_scatter_check": {
+         "ms": 3.55,
+         "online_sent": 416,
+         "offline_sent": 0,
+         "rounds": 6,
+         "calls": 1
+        },
+        "dlsn_select": {
+         "ms": 92.32,
+         "online_sent": 262824,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_select_check": {
+         "ms": 106.34,
+         "online_sent": 416,
+         "offline_sent": 0,
+         "rounds": 6,
+         "calls": 1
+        },
+        "dlsn_swiglu": {
+         "ms": 373.68,
+         "online_sent": 3834232,
+         "offline_sent": 393320,
+         "rounds": 12,
+         "calls": 1
+        },
+        "input": {
+         "ms": 0.16,
+         "online_sent": 65544,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output": {
+         "ms": 2.6,
+         "online_sent": 196624,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 0.03,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 1.4,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 14.39,
+         "online_sent": 59528,
+         "offline_sent": 0,
+         "rounds": 7,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 913.26,
+         "online_sent": 866912,
+         "offline_sent": 1481200,
+         "rounds": 491,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 8.55,
+         "online_sent": 33920,
+         "offline_sent": 53112,
+         "rounds": 125,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 14.26,
+         "online_sent": 0,
+         "offline_sent": 72,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 97.08,
+         "online_sent": 589992,
+         "offline_sent": 0,
+         "rounds": 10,
+         "calls": 1
+        },
+        "union_open": {
+         "ms": 39.66,
+         "online_sent": 22648,
+         "offline_sent": 0,
+         "rounds": 7,
+         "calls": 1
+        }
+       }
+      },
+      {
+       "id": 2,
+       "ring": "zm",
+       "threads": 1,
+       "strategy": "union",
+       "rns_truncated": 39988,
+       "rns_stat_dist": 7.3598e-17,
+       "load_ms": 1260.5,
+       "online_ms": 1729.51,
+       "online_sent": 13354984,
+       "offline_sent": 9447216,
+       "rounds": 675,
+       "spline_gates": 9710,
+       "freivalds_checked": 2,
+       "opened_experts": [
+        [
+         10,
+         15,
+         34,
+         69,
+         79,
+         100
+        ]
+       ],
+       "tamper": "",
+       "tamper_fired": false,
+       "stages": {
+        "dlsn_down": {
+         "ms": 68.03,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "dlsn_scatter": {
+         "ms": 2.55,
+         "online_sent": 196704,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "dlsn_scatter_check": {
+         "ms": 6.39,
+         "online_sent": 416,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "dlsn_select": {
+         "ms": 91.52,
+         "online_sent": 262824,
+         "offline_sent": 0,
+         "rounds": 4,
+         "calls": 1
+        },
+        "dlsn_select_check": {
+         "ms": 107.12,
+         "online_sent": 416,
+         "offline_sent": 0,
+         "rounds": 3,
+         "calls": 1
+        },
+        "dlsn_swiglu": {
+         "ms": 376.73,
+         "online_sent": 10027296,
+         "offline_sent": 6684688,
+         "rounds": 14,
+         "calls": 1
+        },
+        "input": {
+         "ms": 1.98,
+         "online_sent": 65544,
+         "offline_sent": 0,
+         "rounds": 1,
+         "calls": 1
+        },
+        "output": {
+         "ms": 3.6,
+         "online_sent": 65584,
+         "offline_sent": 0,
+         "rounds": 2,
+         "calls": 1
+        },
+        "output_check": {
+         "ms": 0.02,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_logits": {
+         "ms": 1.38,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "router_sigmoid": {
+         "ms": 12.72,
+         "online_sent": 186512,
+         "offline_sent": 129032,
+         "rounds": 8,
+         "calls": 1
+        },
+        "router_topk": {
+         "ms": 913.32,
+         "online_sent": 866912,
+         "offline_sent": 1481200,
+         "rounds": 491,
+         "calls": 1
+        },
+        "router_weights": {
+         "ms": 8.52,
+         "online_sent": 31784,
+         "offline_sent": 1296,
+         "rounds": 127,
+         "calls": 1
+        },
+        "setup": {
+         "ms": 14.46,
+         "online_sent": 0,
+         "offline_sent": 0,
+         "rounds": 0,
+         "calls": 1
+        },
+        "shared": {
+         "ms": 95.96,
+         "online_sent": 1589416,
+         "offline_sent": 1114128,
+         "rounds": 11,
+         "calls": 1
+        },
+        "union_open": {
+         "ms": 39.66,
+         "online_sent": 61576,
+         "offline_sent": 36872,
+         "rounds": 8,
+         "calls": 1
+        }
+       }
+      }
+     ]
+    }
+   ]
+  }
+ }
+}

@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Negacyclic NTT / INTT reading its input from the aux buffer (see ntt_body.glsl).
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define NTT_FROM
+#include "common.glsl"
+#include "ntt_body.glsl"

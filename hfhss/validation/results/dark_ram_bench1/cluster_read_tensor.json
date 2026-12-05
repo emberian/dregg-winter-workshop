@@ -1,0 +1,10 @@
+[
+{"mode":"cluster","tensor_cols":10,"dealer_free":false,"op":"read","n_bits":20,"w":1,"batch":1,"threads":1,"sub":9,"secs":0.002095,"secs_per_access":0.002095,"online_bytes_sent":[27392, 27392, 27392],"rounds":3,"dealer_bytes":[848, 848, 848]},
+{"mode":"cluster","tensor_cols":10,"dealer_free":false,"op":"read","n_bits":20,"w":1,"batch":1,"threads":4,"sub":9,"secs":0.001722,"secs_per_access":0.001722,"online_bytes_sent":[27392, 27392, 27392],"rounds":3,"dealer_bytes":[848, 848, 848]},
+{"mode":"cluster","tensor_cols":10,"dealer_free":false,"op":"read","n_bits":20,"w":1,"batch":8,"threads":1,"sub":9,"secs":0.009148,"secs_per_access":0.001143,"online_bytes_sent":[219136, 219136, 219136],"rounds":3,"dealer_bytes":[6784, 6784, 6784]},
+{"mode":"cluster","tensor_cols":10,"dealer_free":false,"op":"read","n_bits":20,"w":1,"batch":8,"threads":4,"sub":9,"secs":0.007343,"secs_per_access":0.000918,"online_bytes_sent":[219136, 219136, 219136],"rounds":3,"dealer_bytes":[6784, 6784, 6784]},
+{"mode":"cluster","tensor_cols":10,"dealer_free":false,"op":"read","n_bits":24,"w":1,"batch":1,"threads":1,"sub":9,"secs":0.018900,"secs_per_access":0.018900,"online_bytes_sent":[27392, 27392, 27392],"rounds":3,"dealer_bytes":[976, 976, 976]},
+{"mode":"cluster","tensor_cols":10,"dealer_free":false,"op":"read","n_bits":24,"w":1,"batch":1,"threads":4,"sub":9,"secs":0.013610,"secs_per_access":0.013610,"online_bytes_sent":[27392, 27392, 27392],"rounds":3,"dealer_bytes":[976, 976, 976]},
+{"mode":"cluster","tensor_cols":10,"dealer_free":false,"op":"read","n_bits":24,"w":1,"batch":8,"threads":1,"sub":9,"secs":0.126376,"secs_per_access":0.015797,"online_bytes_sent":[219136, 219136, 219136],"rounds":3,"dealer_bytes":[7808, 7808, 7808]},
+{"mode":"cluster","tensor_cols":10,"dealer_free":false,"op":"read","n_bits":24,"w":1,"batch":8,"threads":4,"sub":9,"secs":0.088730,"secs_per_access":0.011091,"online_bytes_sent":[219136, 219136, 219136],"rounds":3,"dealer_bytes":[7808, 7808, 7808]}
+]

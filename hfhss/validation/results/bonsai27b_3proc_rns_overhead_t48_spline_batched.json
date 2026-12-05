@@ -1,0 +1,2055 @@
+{
+ "benchmark": "bonsai27b_3proc_rns_overhead",
+ "what": "Ternary Bonsai 2.5 27B layer 0, Mode A, 48 tokens, three custodian processes x 8 threads: --trunc-bits (bit-dealt trunc_v, spline_v) against the two-plane default with spline_v2's batched checks and one-slot keys (trunc_rns, spline_v2, range_check_rns), same binary, same box. Bytes summed over the three custodians per stage; rounds max custodian per stage. rns_before_batching: the two-plane stage figures of bonsai27b_3proc_rns_overhead_t48.json (274c33c).",
+ "commit": "13023e4",
+ "box": "build box, dispatcher timing job, 8 reserved cores, release, -C target-cpu=native",
+ "tokens": 48,
+ "cos_y_vs_f64_reference": {
+  "bits": 0.9999991,
+  "two_plane": 0.9999992
+ },
+ "max_abs_err_y": {
+  "bits": 0.071411,
+  "two_plane": 0.052799
+ },
+ "client_output_mac_ok": {
+  "bits": true,
+  "two_plane": true
+ },
+ "wall_ms": {
+  "bits": 496956.7,
+  "two_plane": 68354.5
+ },
+ "stages": {
+  "decay_exp": {
+   "bits": {
+    "online": 1651176752,
+    "offline": 1681929504,
+    "rounds": 40
+   },
+   "rns": {
+    "online": 100491936,
+    "offline": 100491384,
+    "rounds": 15
+   },
+   "rns_before_batching": {
+    "online": 138609232,
+    "offline": 199249976,
+    "rounds": 15
+   }
+  },
+  "gated_norm": {
+   "bits": {
+    "online": 7379353864,
+    "offline": 7514894976,
+    "rounds": 384
+   },
+   "rns": {
+    "online": 570215848,
+    "offline": 459584072,
+    "rounds": 131
+   },
+   "rns_before_batching": {
+    "online": 836521224,
+    "offline": 1039749576,
+    "rounds": 131
+   }
+  },
+  "gates_beta_g": {
+   "bits": {
+    "online": 58836064,
+    "offline": 61931760,
+    "rounds": 30
+   },
+   "rns": {
+    "online": 6120064,
+    "offline": 6045872,
+    "rounds": 10
+   },
+   "rns_before_batching": {
+    "online": 10248672,
+    "offline": 15040560,
+    "rounds": 10
+   }
+  },
+  "gdn_forward_sub": {
+   "bits": {
+    "online": 2970362528,
+    "offline": 2943813552,
+    "rounds": 295
+   },
+   "rns": {
+    "online": 84937856,
+    "offline": 36569096,
+    "rounds": 99
+   },
+   "rns_before_batching": {
+    "online": 84937856,
+    "offline": 36569096,
+    "rounds": 99
+   }
+  },
+  "gdn_gram": {
+   "bits": {
+    "online": 380830136,
+    "offline": 369819704,
+    "rounds": 9
+   },
+   "rns": {
+    "online": 27918488,
+    "offline": 8257552,
+    "rounds": 5
+   },
+   "rns_before_batching": {
+    "online": 27918488,
+    "offline": 8257552,
+    "rounds": 5
+   }
+  },
+  "gdn_mix": {
+   "bits": {
+    "online": 2319603640,
+    "offline": 2283964600,
+    "rounds": 26
+   },
+   "rns": {
+    "online": 100645312,
+    "offline": 31076376,
+    "rounds": 10
+   },
+   "rns_before_batching": {
+    "online": 100645312,
+    "offline": 31076376,
+    "rounds": 10
+   }
+  },
+  "input_auth": {
+   "bits": {
+    "online": 5898264,
+    "offline": 0,
+    "rounds": 1
+   },
+   "rns": {
+    "online": 11796504,
+    "offline": 0,
+    "rounds": 1
+   },
+   "rns_before_batching": {
+    "online": 11796504,
+    "offline": 0,
+    "rounds": 1
+   }
+  },
+  "l2norm_qk": {
+   "bits": {
+    "online": 1407366808,
+    "offline": 1384479192,
+    "rounds": 364
+   },
+   "rns": {
+    "online": 71863464,
+    "offline": 32711144,
+    "rounds": 123
+   },
+   "rns_before_batching": {
+    "online": 73239640,
+    "offline": 35709352,
+    "rounds": 123
+   }
+  },
+  "linear_gdn_in": {
+   "bits": {
+    "online": 0,
+    "offline": 0,
+    "rounds": 0
+   },
+   "rns": {
+    "online": 0,
+    "offline": 0,
+    "rounds": 0
+   },
+   "rns_before_batching": {
+    "online": 0,
+    "offline": 0,
+    "rounds": 0
+   }
+  },
+  "linear_mlp_down": {
+   "bits": {
+    "online": 0,
+    "offline": 0,
+    "rounds": 0
+   },
+   "rns": {
+    "online": 0,
+    "offline": 0,
+    "rounds": 0
+   },
+   "rns_before_batching": {
+    "online": 0,
+    "offline": 0,
+    "rounds": 0
+   }
+  },
+  "linear_mlp_gate_up": {
+   "bits": {
+    "online": 0,
+    "offline": 0,
+    "rounds": 0
+   },
+   "rns": {
+    "online": 0,
+    "offline": 0,
+    "rounds": 0
+   },
+   "rns_before_batching": {
+    "online": 0,
+    "offline": 0,
+    "rounds": 0
+   }
+  },
+  "out_proj": {
+   "bits": {
+    "online": 1232732560,
+    "offline": 1218969640,
+    "rounds": 6
+   },
+   "rns": {
+    "online": 19660912,
+    "offline": 0,
+    "rounds": 2
+   },
+   "rns_before_batching": {
+    "online": 19660912,
+    "offline": 0,
+    "rounds": 2
+   }
+  },
+  "residual_out": {
+   "bits": {
+    "online": 1232732560,
+    "offline": 1218969640,
+    "rounds": 6
+   },
+   "rns": {
+    "online": 19660912,
+    "offline": 0,
+    "rounds": 2
+   },
+   "rns_before_batching": {
+    "online": 19660912,
+    "offline": 0,
+    "rounds": 2
+   }
+  },
+  "rmsnorm_in": {
+   "bits": {
+    "online": 1258647016,
+    "offline": 1237021560,
+    "rounds": 70
+   },
+   "rns": {
+    "online": 66981240,
+    "offline": 31542680,
+    "rounds": 25
+   },
+   "rns_before_batching": {
+    "online": 67024168,
+    "offline": 31636312,
+    "rounds": 25
+   }
+  },
+  "rmsnorm_post": {
+   "bits": {
+    "online": 2491379336,
+    "offline": 2455991200,
+    "rounds": 75
+   },
+   "rns": {
+    "online": 86642072,
+    "offline": 31542680,
+    "rounds": 26
+   },
+   "rns_before_batching": {
+    "online": 86685000,
+    "offline": 31636312,
+    "rounds": 26
+   }
+  },
+  "setup": {
+   "bits": {
+    "online": 0,
+    "offline": 120,
+    "rounds": 0
+   },
+   "rns": {
+    "online": 0,
+    "offline": 120,
+    "rounds": 0
+   },
+   "rns_before_batching": {
+    "online": 0,
+    "offline": 120,
+    "rounds": 0
+   }
+  },
+  "silu_conv": {
+   "bits": {
+    "online": 6275728040,
+    "offline": 6606028920,
+    "rounds": 16
+   },
+   "rns": {
+    "online": 652738920,
+    "offline": 644874328,
+    "rounds": 6
+   },
+   "rns_before_batching": {
+    "online": 1093140760,
+    "offline": 1604321304,
+    "rounds": 6
+   }
+  },
+  "silu_mlp": {
+   "bits": {
+    "online": 19118162944,
+    "offline": 19552665808,
+    "rounds": 27
+   },
+   "rns": {
+    "online": 1377042960,
+    "offline": 1163133024,
+    "rounds": 9
+   },
+   "rns_before_batching": {
+    "online": 2125726144,
+    "offline": 2794192928,
+    "rounds": 9
+   }
+  }
+ },
+ "totals": {
+  "bits_bytes": 96313290688,
+  "two_plane_bytes": 5742544816,
+  "two_plane_bytes_before_batching": 10523254288,
+  "ratio": 16.771883158778294,
+  "ratio_two_plane_before_over_after": 1.8325071244859745,
+  "bits_rounds_sum_of_stages": 1349,
+  "two_plane_rounds_sum_of_stages": 464
+ },
+ "bits_run": {
+  "benchmark": "bonsai27b_full_layer0_3proc",
+  "model": "Ternary-Bonsai-2.5-27B layer 0 (Gated-DeltaNet + SwiGLU), real weights",
+  "prompt": "Three custodians each hold a random-looking share of this sentence. Explain in one paragraph why none of them alone can read it, and what the gated delta rule does with each token.",
+  "tokens": 48,
+  "distinct_tokens": 41,
+  "processes": "client + 3 custodian OS processes (self-exec) over UnixStream; mode b adds a miner process",
+  "threads_per_process": 8,
+  "trace_openings_to_client": false,
+  "reference": "f64 forward of the same weights (transformers Qwen3_5GatedDeltaNet semantics, recurrent gated delta rule)",
+  "reference_ms": 1719.4,
+  "spline_correlations": "rotating dealer",
+  "malicious_dealer_onehot_test": {
+   "tokens": 4,
+   "blended_key": "(1-delta) e_alpha + delta e_alpha+1, unit sum preserved",
+   "rejected_by_custodians": true
+  },
+  "modes": [
+   {
+    "mode": "a",
+    "client_output_mac_ok": true,
+    "description": "every projection local on each share (8 u8 x s8 byte-limb planes, 0 B); products and nonlinearities in dealer-assisted 3PC with one-round vector-payload AES-DPF splines and the one-hot check",
+    "wall_ms": 496956.7,
+    "online_wall_ms": 496431.0,
+    "cos_y_vs_f64_reference": 0.9999991,
+    "max_abs_err_y": 0.071411,
+    "stage_cosine": {
+     "y": 0.9999991
+    },
+    "custodians": [
+     {
+      "id": 0,
+      "threads": 8,
+      "secret_weights": false,
+      "fold_norm": false,
+      "norm_weight_products": 0,
+      "secret_weight_setup_ms": 0.0,
+      "offline_ms": 430.7,
+      "online_ms": 496323.2,
+      "spline_gates_as_any_role": 1684704,
+      "spline_gates_dual_checked": 0,
+      "mac_checked_openings": 765639552,
+      "sacrifice_residuals": 10751298,
+      "reauthenticated_elements": 245760,
+      "tamper": "",
+      "tamper_fired": false,
+      "dealer_free": false,
+      "block": "Bits",
+      "trunc": "bits",
+      "rns_truncated_elements": 0,
+      "rns_stat_dist_bound": 0.0,
+      "range_checked_elements": 8582112,
+      "bit_checked_elements": 18794784,
+      "dealt_correlation_elements": 2047446864,
+      "delay_us": [
+       0,
+       0
+      ],
+      "stubs": [],
+      "components_inclusive_ms": {},
+      "masks_used": [
+       0,
+       0,
+       0
+      ],
+      "masks_inline": [
+       0,
+       0,
+       0
+      ],
+      "spline": "bits",
+      "spline_bound_elements": 1684704,
+      "preprocess_ms": 0.0,
+      "dkg_ms": 0.0,
+      "aes_backend": "X86AesNi",
+      "peer_bytes": [
+       {
+        "sent": 0,
+        "recv": 0
+       },
+       {
+        "sent": 9906594184,
+        "recv": 22160710033
+       },
+       {
+        "sent": 22667606560,
+        "recv": 9644955001
+       }
+      ],
+      "client_bytes": {
+       "sent": 7864399,
+       "recv": 1966104
+      },
+      "stages": {
+       "decay_exp": {
+        "ms": 21624.2,
+        "online_sent": 656225736,
+        "offline_sent": 503755872,
+        "rounds": 36,
+        "exchanges": 65
+       },
+       "gated_norm": {
+        "ms": 73940.1,
+        "online_sent": 1914388008,
+        "offline_sent": 1882903792,
+        "rounds": 337,
+        "exchanges": 561
+       },
+       "gates_beta_g": {
+        "ms": 780.4,
+        "online_sent": 16552296,
+        "offline_sent": 20201544,
+        "rounds": 30,
+        "exchanges": 47
+       },
+       "gdn_forward_sub": {
+        "ms": 33067.8,
+        "online_sent": 992480016,
+        "offline_sent": 1297023776,
+        "rounds": 246,
+        "exchanges": 395
+       },
+       "gdn_gram": {
+        "ms": 3947.2,
+        "online_sent": 78643336,
+        "offline_sent": 76087320,
+        "rounds": 7,
+        "exchanges": 12
+       },
+       "gdn_mix": {
+        "ms": 23421.8,
+        "online_sent": 820012360,
+        "offline_sent": 985310272,
+        "rounds": 26,
+        "exchanges": 41
+       },
+       "input_auth": {
+        "ms": 18.5,
+        "online_sent": 1966088,
+        "offline_sent": 0,
+        "rounds": 1,
+        "exchanges": 1
+       },
+       "l2norm_qk": {
+        "ms": 14390.5,
+        "online_sent": 553430352,
+        "offline_sent": 422769456,
+        "rounds": 317,
+        "exchanges": 575
+       },
+       "linear_gdn_in": {
+        "ms": 1719.4,
+        "online_sent": 0,
+        "offline_sent": 0,
+        "rounds": 0,
+        "exchanges": 0
+       },
+       "linear_mlp_down": {
+        "ms": 1820.7,
+        "online_sent": 0,
+        "offline_sent": 0,
+        "rounds": 0,
+        "exchanges": 0
+       },
+       "linear_mlp_gate_up": {
+        "ms": 3303.1,
+        "online_sent": 0,
+        "offline_sent": 0,
+        "rounds": 0,
+        "exchanges": 0
+       },
+       "out_proj": {
+        "ms": 12865.5,
+        "online_sent": 489554056,
+        "offline_sent": 379453456,
+        "rounds": 6,
+        "exchanges": 10
+       },
+       "residual_out": {
+        "ms": 12286.6,
+        "online_sent": 251658368,
+        "offline_sent": 239861768,
+        "rounds": 6,
+        "exchanges": 9
+       },
+       "rmsnorm_in": {
+        "ms": 12635.1,
+        "online_sent": 500333552,
+        "offline_sent": 608574184,
+        "rounds": 63,
+        "exchanges": 107
+       },
+       "rmsnorm_post": {
+        "ms": 24392.5,
+        "online_sent": 751614304,
+        "offline_sent": 848035728,
+        "rounds": 75,
+        "exchanges": 111
+       },
+       "setup": {
+        "ms": 482.1,
+        "online_sent": 0,
+        "offline_sent": 80,
+        "rounds": 0,
+        "exchanges": 2
+       },
+       "silu_conv": {
+        "ms": 65758.6,
+        "online_sent": 1274020048,
+        "offline_sent": 959447056,
+        "rounds": 16,
+        "exchanges": 25
+       },
+       "silu_mlp": {
+        "ms": 190349.4,
+        "online_sent": 8034976104,
+        "offline_sent": 8014921816,
+        "rounds": 26,
+        "exchanges": 45
+       }
+      },
+      "ops": {}
+     },
+     {
+      "id": 1,
+      "threads": 8,
+      "secret_weights": false,
+      "fold_norm": false,
+      "norm_weight_products": 0,
+      "secret_weight_setup_ms": 0.0,
+      "offline_ms": 430.7,
+      "online_ms": 496335.3,
+      "spline_gates_as_any_role": 1684704,
+      "spline_gates_dual_checked": 0,
+      "mac_checked_openings": 811176528,
+      "sacrifice_residuals": 11760744,
+      "reauthenticated_elements": 245760,
+      "tamper": "",
+      "tamper_fired": false,
+      "dealer_free": false,
+      "block": "Bits",
+      "trunc": "bits",
+      "rns_truncated_elements": 0,
+      "rns_stat_dist_bound": 0.0,
+      "range_checked_elements": 8582112,
+      "bit_checked_elements": 18794784,
+      "dealt_correlation_elements": 1895949072,
+      "delay_us": [
+       0,
+       0
+      ],
+      "stubs": [],
+      "components_inclusive_ms": {},
+      "masks_used": [
+       0,
+       0,
+       0
+      ],
+      "masks_inline": [
+       0,
+       0,
+       0
+      ],
+      "spline": "bits",
+      "spline_bound_elements": 1684704,
+      "preprocess_ms": 0.0,
+      "dkg_ms": 0.0,
+      "aes_backend": "X86AesNi",
+      "peer_bytes": [
+       {
+        "sent": 22160710033,
+        "recv": 9906594184
+       },
+       {
+        "sent": 0,
+        "recv": 0
+       },
+       {
+        "sent": 9948022040,
+        "recv": 21985402897
+       }
+      ],
+      "client_bytes": {
+       "sent": 7864399,
+       "recv": 1966104
+      },
+      "stages": {
+       "decay_exp": {
+        "ms": 21624.3,
+        "online_sent": 657092048,
+        "offline_sent": 861106320,
+        "rounds": 36,
+        "exchanges": 59
+       },
+       "gated_norm": {
+        "ms": 73940.0,
+        "online_sent": 2681324728,
+        "offline_sent": 2256335376,
+        "rounds": 384,
+        "exchanges": 560
+       },
+       "gates_beta_g": {
+        "ms": 780.3,
+        "online_sent": 18837872,
+        "offline_sent": 15261760,
+        "rounds": 30,
+        "exchanges": 51
+       },
+       "gdn_forward_sub": {
+        "ms": 33067.8,
+        "online_sent": 703466248,
+        "offline_sent": 535560584,
+        "rounds": 295,
+        "exchanges": 441
+       },
+       "gdn_gram": {
+        "ms": 3947.1,
+        "online_sent": 150798488,
+        "offline_sent": 113836048,
+        "rounds": 9,
+        "exchanges": 13
+       },
+       "gdn_mix": {
+        "ms": 23421.9,
+        "online_sent": 581382456,
+        "offline_sent": 517331000,
+        "rounds": 24,
+        "exchanges": 39
+       },
+       "input_auth": {
+        "ms": 18.1,
+        "online_sent": 1966088,
+        "offline_sent": 0,
+        "rounds": 1,
+        "exchanges": 1
+       },
+       "l2norm_qk": {
+        "ms": 14390.6,
+        "online_sent": 560606576,
+        "offline_sent": 679601368,
+        "rounds": 315,
+        "exchanges": 527
+       },
+       "linear_gdn_in": {
+        "ms": 1690.9,
+        "online_sent": 0,
+        "offline_sent": 0,
+        "rounds": 0,
+        "exchanges": 0
+       },
+       "linear_mlp_down": {
+        "ms": 1726.0,
+        "online_sent": 0,
+        "offline_sent": 0,
+        "rounds": 0,
+        "exchanges": 0
+       },
+       "linear_mlp_gate_up": {
+        "ms": 3539.7,
+        "online_sent": 0,
+        "offline_sent": 0,
+        "rounds": 0,
+        "exchanges": 0
+       },
+       "out_proj": {
+        "ms": 12865.5,
+        "online_sent": 491520136,
+        "offline_sent": 599654416,
+        "rounds": 6,
+        "exchanges": 9
+       },
+       "residual_out": {
+        "ms": 12381.2,
+        "online_sent": 489554056,
+        "offline_sent": 379453456,
+        "rounds": 6,
+        "exchanges": 10
+       },
+       "rmsnorm_in": {
+        "ms": 12634.1,
+        "online_sent": 260094248,
+        "offline_sent": 248381312,
+        "rounds": 70,
+        "exchanges": 103
+       },
+       "rmsnorm_post": {
+        "ms": 24392.5,
+        "online_sent": 749877504,
+        "offline_sent": 619927832,
+        "rounds": 70,
+        "exchanges": 121
+       },
+       "setup": {
+        "ms": 483.7,
+        "online_sent": 0,
+        "offline_sent": 40,
+        "rounds": 0,
+        "exchanges": 2
+       },
+       "silu_conv": {
+        "ms": 65786.8,
+        "online_sent": 2744647920,
+        "offline_sent": 2296381488,
+        "rounds": 15,
+        "exchanges": 27
+       },
+       "silu_mlp": {
+        "ms": 190112.8,
+        "online_sent": 5568332112,
+        "offline_sent": 7326400584,
+        "rounds": 27,
+        "exchanges": 41
+       }
+      },
+      "ops": {}
+     },
+     {
+      "id": 2,
+      "threads": 8,
+      "secret_weights": false,
+      "fold_norm": false,
+      "norm_weight_products": 0,
+      "secret_weight_setup_ms": 0.0,
+      "offline_ms": 430.8,
+      "online_ms": 496336.5,
+      "spline_gates_as_any_role": 1684704,
+      "spline_gates_dual_checked": 0,
+      "mac_checked_openings": 803283504,
+      "sacrifice_residuals": 11816660,
+      "reauthenticated_elements": 245760,
+      "tamper": "",
+      "tamper_fired": false,
+      "dealer_free": false,
+      "block": "Bits",
+      "trunc": "bits",
+      "rns_truncated_elements": 0,
+      "rns_stat_dist_bound": 0.0,
+      "range_checked_elements": 8582112,
+      "bit_checked_elements": 18794784,
+      "dealt_correlation_elements": 1886532288,
+      "delay_us": [
+       0,
+       0
+      ],
+      "stubs": [],
+      "components_inclusive_ms": {},
+      "masks_used": [
+       0,
+       0,
+       0
+      ],
+      "masks_inline": [
+       0,
+       0,
+       0
+      ],
+      "spline": "bits",
+      "spline_bound_elements": 1684704,
+      "preprocess_ms": 0.0,
+      "dkg_ms": 0.0,
+      "aes_backend": "X86AesNi",
+      "peer_bytes": [
+       {
+        "sent": 9644955001,
+        "recv": 22667606560
+       },
+       {
+        "sent": 21985402897,
+        "recv": 9948022040
+       },
+       {
+        "sent": 0,
+        "recv": 0
+       }
+      ],
+      "client_bytes": {
+       "sent": 7864399,
+       "recv": 1966104
+      },
+      "stages": {
+       "decay_exp": {
+        "ms": 21624.3,
+        "online_sent": 337858968,
+        "offline_sent": 317067312,
+        "rounds": 40,
+        "exchanges": 59
+       },
+       "gated_norm": {
+        "ms": 73940.1,
+        "online_sent": 2783641128,
+        "offline_sent": 3375655808,
+        "rounds": 337,
+        "exchanges": 607
+       },
+       "gates_beta_g": {
+        "ms": 780.3,
+        "online_sent": 23445896,
+        "offline_sent": 26468456,
+        "rounds": 29,
+        "exchanges": 49
+       },
+       "gdn_forward_sub": {
+        "ms": 33067.7,
+        "online_sent": 1274416264,
+        "offline_sent": 1111229192,
+        "rounds": 295,
+        "exchanges": 492
+       },
+       "gdn_gram": {
+        "ms": 3947.1,
+        "online_sent": 151388312,
+        "offline_sent": 179896336,
+        "rounds": 8,
+        "exchanges": 13
+       },
+       "gdn_mix": {
+        "ms": 23421.9,
+        "online_sent": 918208824,
+        "offline_sent": 781323328,
+        "rounds": 25,
+        "exchanges": 41
+       },
+       "input_auth": {
+        "ms": 23.9,
+        "online_sent": 1966088,
+        "offline_sent": 0,
+        "rounds": 1,
+        "exchanges": 1
+       },
+       "l2norm_qk": {
+        "ms": 14390.5,
+        "online_sent": 293329880,
+        "offline_sent": 282108368,
+        "rounds": 364,
+        "exchanges": 523
+       },
+       "linear_gdn_in": {
+        "ms": 1708.6,
+        "online_sent": 0,
+        "offline_sent": 0,
+        "rounds": 0,
+        "exchanges": 0
+       },
+       "linear_mlp_down": {
+        "ms": 1775.0,
+        "online_sent": 0,
+        "offline_sent": 0,
+        "rounds": 0,
+        "exchanges": 0
+       },
+       "linear_mlp_gate_up": {
+        "ms": 3591.8,
+        "online_sent": 0,
+        "offline_sent": 0,
+        "rounds": 0,
+        "exchanges": 0
+       },
+       "out_proj": {
+        "ms": 12865.5,
+        "online_sent": 251658368,
+        "offline_sent": 239861768,
+        "rounds": 6,
+        "exchanges": 9
+       },
+       "residual_out": {
+        "ms": 12332.4,
+        "online_sent": 491520136,
+        "offline_sent": 599654416,
+        "rounds": 6,
+        "exchanges": 9
+       },
+       "rmsnorm_in": {
+        "ms": 12632.2,
+        "online_sent": 498219216,
+        "offline_sent": 380066064,
+        "rounds": 65,
+        "exchanges": 113
+       },
+       "rmsnorm_post": {
+        "ms": 24392.5,
+        "online_sent": 989887528,
+        "offline_sent": 988027640,
+        "rounds": 68,
+        "exchanges": 116
+       },
+       "setup": {
+        "ms": 479.8,
+        "online_sent": 0,
+        "offline_sent": 0,
+        "rounds": 0,
+        "exchanges": 2
+       },
+       "silu_conv": {
+        "ms": 65769.2,
+        "online_sent": 2257060072,
+        "offline_sent": 3350200376,
+        "rounds": 15,
+        "exchanges": 23
+       },
+       "silu_mlp": {
+        "ms": 190060.6,
+        "online_sent": 5514854728,
+        "offline_sent": 4211343408,
+        "rounds": 27,
+        "exchanges": 45
+       }
+      },
+      "ops": {}
+     }
+    ]
+   }
+  ]
+ },
+ "two_plane_run": {
+  "benchmark": "bonsai27b_full_layer0_3proc",
+  "model": "Ternary-Bonsai-2.5-27B layer 0 (Gated-DeltaNet + SwiGLU), real weights",
+  "prompt": "Three custodians each hold a random-looking share of this sentence. Explain in one paragraph why none of them alone can read it, and what the gated delta rule does with each token.",
+  "tokens": 48,
+  "distinct_tokens": 41,
+  "processes": "client + 3 custodian OS processes (self-exec) over UnixStream; mode b adds a miner process",
+  "threads_per_process": 8,
+  "trace_openings_to_client": false,
+  "reference": "f64 forward of the same weights (transformers Qwen3_5GatedDeltaNet semantics, recurrent gated delta rule)",
+  "reference_ms": 1941.4,
+  "spline_correlations": "rotating dealer",
+  "malicious_dealer_onehot_test": {
+   "tokens": 4,
+   "blended_key": "(1-delta) e_alpha + delta e_alpha+1, unit sum preserved",
+   "rejected_by_custodians": false
+  },
+  "modes": [
+   {
+    "mode": "a",
+    "client_output_mac_ok": true,
+    "description": "every projection local on each share (8 u8 x s8 byte-limb planes, 0 B); products and nonlinearities in dealer-assisted 3PC with one-round vector-payload AES-DPF splines and the one-hot check",
+    "wall_ms": 68354.5,
+    "online_wall_ms": 67827.0,
+    "cos_y_vs_f64_reference": 0.9999992,
+    "max_abs_err_y": 0.052799,
+    "stage_cosine": {
+     "y": 0.9999992
+    },
+    "custodians": [
+     {
+      "id": 0,
+      "threads": 8,
+      "secret_weights": false,
+      "fold_norm": false,
+      "norm_weight_products": 0,
+      "secret_weight_setup_ms": 0.0,
+      "offline_ms": 458.4,
+      "online_ms": 67700.8,
+      "spline_gates_as_any_role": 1684704,
+      "spline_gates_dual_checked": 0,
+      "mac_checked_openings": 70070558,
+      "sacrifice_residuals": 649813,
+      "reauthenticated_elements": 245760,
+      "tamper": "",
+      "tamper_fired": false,
+      "dealer_free": false,
+      "block": "TwoPlane",
+      "trunc": "bits",
+      "rns_truncated_elements": 6897408,
+      "rns_stat_dist_bound": 4.708091373327076e-13,
+      "range_checked_elements": 54144,
+      "bit_checked_elements": 1684704,
+      "dealt_correlation_elements": 32952830,
+      "delay_us": [
+       0,
+       0
+      ],
+      "stubs": [],
+      "components_inclusive_ms": {},
+      "masks_used": [
+       0,
+       0,
+       0
+      ],
+      "masks_inline": [
+       0,
+       0,
+       0
+      ],
+      "spline": "bits",
+      "spline_bound_elements": 1684704,
+      "preprocess_ms": 0.0,
+      "dkg_ms": 0.0,
+      "aes_backend": "X86AesNi",
+      "peer_bytes": [
+       {
+        "sent": 0,
+        "recv": 0
+       },
+       {
+        "sent": 953641712,
+        "recv": 894507505
+       },
+       {
+        "sent": 797654016,
+        "recv": 1378207793
+       }
+      ],
+      "client_bytes": {
+       "sent": 15728735,
+       "recv": 3932184
+      },
+      "stages": {
+       "decay_exp": {
+        "ms": 10449.6,
+        "online_sent": 37251304,
+        "offline_sent": 18192432,
+        "rounds": 15,
+        "exchanges": 20
+       },
+       "gated_norm": {
+        "ms": 7871.2,
+        "online_sent": 226383000,
+        "offline_sent": 104288472,
+        "rounds": 131,
+        "exchanges": 166
+       },
+       "gates_beta_g": {
+        "ms": 166.2,
+        "online_sent": 2212056,
+        "offline_sent": 3022936,
+        "rounds": 10,
+        "exchanges": 13
+       },
+       "gdn_forward_sub": {
+        "ms": 926.5,
+        "online_sent": 42468880,
+        "offline_sent": 36569096,
+        "rounds": 97,
+        "exchanges": 98
+       },
+       "gdn_gram": {
+        "ms": 166.5,
+        "online_sent": 9830424,
+        "offline_sent": 8257552,
+        "rounds": 2,
+        "exchanges": 4
+       },
+       "gdn_mix": {
+        "ms": 367.5,
+        "online_sent": 51321008,
+        "offline_sent": 0,
+        "rounds": 10,
+        "exchanges": 12
+       },
+       "input_auth": {
+        "ms": 52.7,
+        "online_sent": 3932168,
+        "offline_sent": 0,
+        "rounds": 1,
+        "exchanges": 1
+       },
+       "l2norm_qk": {
+        "ms": 453.0,
+        "online_sent": 21898296,
+        "offline_sent": 1966208,
+        "rounds": 121,
+        "exchanges": 157
+       },
+       "linear_gdn_in": {
+        "ms": 3330.9,
+        "online_sent": 0,
+        "offline_sent": 0,
+        "rounds": 0,
+        "exchanges": 0
+       },
+       "linear_mlp_down": {
+        "ms": 3322.4,
+        "online_sent": 0,
+        "offline_sent": 0,
+        "rounds": 0,
+        "exchanges": 0
+       },
+       "linear_mlp_gate_up": {
+        "ms": 6799.9,
+        "online_sent": 0,
+        "offline_sent": 0,
+        "rounds": 0,
+        "exchanges": 0
+       },
+       "out_proj": {
+        "ms": 1304.0,
+        "online_sent": 3932208,
+        "offline_sent": 0,
+        "rounds": 2,
+        "exchanges": 2
+       },
+       "residual_out": {
+        "ms": 84.3,
+        "online_sent": 11796496,
+        "offline_sent": 0,
+        "rounds": 1,
+        "exchanges": 1
+       },
+       "rmsnorm_in": {
+        "ms": 298.8,
+        "online_sent": 19703336,
+        "offline_sent": 7696,
+        "rounds": 23,
+        "exchanges": 31
+       },
+       "rmsnorm_post": {
+        "ms": 319.0,
+        "online_sent": 23640888,
+        "offline_sent": 31480392,
+        "rounds": 25,
+        "exchanges": 33
+       },
+       "setup": {
+        "ms": 564.2,
+        "online_sent": 0,
+        "offline_sent": 80,
+        "rounds": 0,
+        "exchanges": 2
+       },
+       "silu_conv": {
+        "ms": 11444.0,
+        "online_sent": 212336736,
+        "offline_sent": 479723568,
+        "rounds": 5,
+        "exchanges": 6
+       },
+       "silu_mlp": {
+        "ms": 20283.8,
+        "online_sent": 401080496,
+        "offline_sent": 0,
+        "rounds": 8,
+        "exchanges": 11
+       }
+      },
+      "ops": {
+       "decay_exp": {
+        "spline": [
+         54144,
+         0
+        ],
+        "square": [
+         162432,
+         25989120
+        ],
+        "trunc": [
+         162432,
+         12994560
+        ],
+        "window_check": [
+         54144,
+         32919552
+        ]
+       },
+       "gated_norm": {
+        "mul": [
+         663552,
+         135843840
+        ],
+        "spline": [
+         297216,
+         0
+        ],
+        "square": [
+         331776,
+         53084160
+        ],
+        "trunc": [
+         702720,
+         56217600
+        ]
+       },
+       "gates_beta_g": {
+        "spline": [
+         4608,
+         0
+        ]
+       },
+       "gdn_forward_sub": {
+        "forward_sub": [
+         294912,
+         121503744
+        ]
+       },
+       "gdn_gram": {
+        "matmul": [
+         73728,
+         23986176
+        ],
+        "to_pair": [
+         196608,
+         6291456
+        ],
+        "trunc": [
+         73728,
+         5898240
+        ]
+       },
+       "gdn_mix": {
+        "mul": [
+         457344,
+         82206720
+        ],
+        "to_pair": [
+         403968,
+         12926976
+        ],
+        "trunc": [
+         457344,
+         36587520
+        ]
+       },
+       "l2norm_qk": {
+        "mul": [
+         245760,
+         43376640
+        ],
+        "spline": [
+         1536,
+         0
+        ],
+        "square": [
+         221184,
+         35389440
+        ],
+        "trunc": [
+         271872,
+         21749760
+        ]
+       },
+       "out_proj": {
+        "trunc": [
+         245760,
+         19660800
+        ]
+       },
+       "residual_out": {
+        "trunc": [
+         245760,
+         19660800
+        ]
+       },
+       "rmsnorm_in": {
+        "mul": [
+         245952,
+         39371520
+        ],
+        "spline": [
+         48,
+         0
+        ],
+        "square": [
+         245856,
+         39336960
+        ],
+        "trunc": [
+         246096,
+         19687680
+        ]
+       },
+       "rmsnorm_post": {
+        "mul": [
+         245952,
+         39371520
+        ],
+        "spline": [
+         48,
+         0
+        ],
+        "square": [
+         245856,
+         39336960
+        ],
+        "trunc": [
+         491856,
+         39348480
+        ]
+       },
+       "silu_conv": {
+        "spline": [
+         491520,
+         0
+        ]
+       },
+       "silu_mlp": {
+        "mul": [
+         835584,
+         200540160
+        ],
+        "spline": [
+         835584,
+         0
+        ],
+        "trunc": [
+         1671168,
+         133693440
+        ]
+       }
+      }
+     },
+     {
+      "id": 1,
+      "threads": 8,
+      "secret_weights": false,
+      "fold_norm": false,
+      "norm_weight_products": 0,
+      "secret_weight_setup_ms": 0.0,
+      "offline_ms": 458.5,
+      "online_ms": 67733.7,
+      "spline_gates_as_any_role": 1684704,
+      "spline_gates_dual_checked": 0,
+      "mac_checked_openings": 52721724,
+      "sacrifice_residuals": 83,
+      "reauthenticated_elements": 245760,
+      "tamper": "",
+      "tamper_fired": false,
+      "dealer_free": false,
+      "block": "TwoPlane",
+      "trunc": "bits",
+      "rns_truncated_elements": 6897408,
+      "rns_stat_dist_bound": 4.708091373327076e-13,
+      "range_checked_elements": 54144,
+      "bit_checked_elements": 1684704,
+      "dealt_correlation_elements": 52738046,
+      "delay_us": [
+       0,
+       0
+      ],
+      "stubs": [],
+      "components_inclusive_ms": {},
+      "masks_used": [
+       0,
+       0,
+       0
+      ],
+      "masks_inline": [
+       0,
+       0,
+       0
+      ],
+      "spline": "bits",
+      "spline_bound_elements": 1684704,
+      "preprocess_ms": 0.0,
+      "dkg_ms": 0.0,
+      "aes_backend": "X86AesNi",
+      "peer_bytes": [
+       {
+        "sent": 894507505,
+        "recv": 953641712
+       },
+       {
+        "sent": 0,
+        "recv": 0
+       },
+       {
+        "sent": 969068328,
+        "recv": 749465489
+       }
+      ],
+      "client_bytes": {
+       "sent": 15728735,
+       "recv": 3932184
+      },
+      "stages": {
+       "decay_exp": {
+        "ms": 10449.6,
+        "online_sent": 32919768,
+        "offline_sent": 78833728,
+        "rounds": 14,
+        "exchanges": 18
+       },
+       "gated_norm": {
+        "ms": 7782.9,
+        "online_sent": 179123328,
+        "offline_sent": 290783408,
+        "rounds": 127,
+        "exchanges": 165
+       },
+       "gates_beta_g": {
+        "ms": 166.3,
+        "online_sent": 1843400,
+        "offline_sent": 2248752,
+        "rounds": 9,
+        "exchanges": 12
+       },
+       "gdn_forward_sub": {
+        "ms": 1014.8,
+        "online_sent": 21234488,
+        "offline_sent": 0,
+        "rounds": 99,
+        "exchanges": 99
+       },
+       "gdn_gram": {
+        "ms": 194.8,
+        "online_sent": 9044032,
+        "offline_sent": 0,
+        "rounds": 5,
+        "exchanges": 5
+       },
+       "gdn_mix": {
+        "ms": 339.2,
+        "online_sent": 23832712,
+        "offline_sent": 22413328,
+        "rounds": 9,
+        "exchanges": 12
+       },
+       "input_auth": {
+        "ms": 49.4,
+        "online_sent": 3932168,
+        "offline_sent": 0,
+        "rounds": 1,
+        "exchanges": 1
+       },
+       "l2norm_qk": {
+        "ms": 452.9,
+        "online_sent": 21726272,
+        "offline_sent": 27279544,
+        "rounds": 122,
+        "exchanges": 158
+       },
+       "linear_gdn_in": {
+        "ms": 3350.7,
+        "online_sent": 0,
+        "offline_sent": 0,
+        "rounds": 0,
+        "exchanges": 0
+       },
+       "linear_mlp_down": {
+        "ms": 3375.1,
+        "online_sent": 0,
+        "offline_sent": 0,
+        "rounds": 0,
+        "exchanges": 0
+       },
+       "linear_mlp_gate_up": {
+        "ms": 6776.7,
+        "online_sent": 0,
+        "offline_sent": 0,
+        "rounds": 0,
+        "exchanges": 0
+       },
+       "out_proj": {
+        "ms": 1278.2,
+        "online_sent": 11796496,
+        "offline_sent": 0,
+        "rounds": 1,
+        "exchanges": 1
+       },
+       "residual_out": {
+        "ms": 62.7,
+        "online_sent": 3932208,
+        "offline_sent": 0,
+        "rounds": 2,
+        "exchanges": 2
+       },
+       "rmsnorm_in": {
+        "ms": 296.7,
+        "online_sent": 19708720,
+        "offline_sent": 31480392,
+        "rounds": 24,
+        "exchanges": 32
+       },
+       "rmsnorm_post": {
+        "ms": 344.8,
+        "online_sent": 31501352,
+        "offline_sent": 54592,
+        "rounds": 26,
+        "exchanges": 31
+       },
+       "setup": {
+        "ms": 569.5,
+        "online_sent": 0,
+        "offline_sent": 40,
+        "rounds": 0,
+        "exchanges": 2
+       },
+       "silu_conv": {
+        "ms": 11424.4,
+        "online_sent": 180879504,
+        "offline_sent": 0,
+        "rounds": 5,
+        "exchanges": 7
+       },
+       "silu_mlp": {
+        "ms": 20306.6,
+        "online_sent": 521404600,
+        "offline_sent": 347602992,
+        "rounds": 9,
+        "exchanges": 12
+       }
+      },
+      "ops": {
+       "decay_exp": {
+        "spline": [
+         54144,
+         0
+        ],
+        "square": [
+         162432,
+         25989120
+        ],
+        "trunc": [
+         162432,
+         12994560
+        ],
+        "window_check": [
+         54144,
+         32919552
+        ]
+       },
+       "gated_norm": {
+        "mul": [
+         663552,
+         135843840
+        ],
+        "spline": [
+         297216,
+         0
+        ],
+        "square": [
+         331776,
+         53084160
+        ],
+        "trunc": [
+         702720,
+         56217600
+        ]
+       },
+       "gates_beta_g": {
+        "spline": [
+         4608,
+         0
+        ]
+       },
+       "gdn_forward_sub": {
+        "forward_sub": [
+         294912,
+         121503744
+        ]
+       },
+       "gdn_gram": {
+        "matmul": [
+         73728,
+         23986176
+        ],
+        "to_pair": [
+         196608,
+         6291456
+        ],
+        "trunc": [
+         73728,
+         5898240
+        ]
+       },
+       "gdn_mix": {
+        "mul": [
+         457344,
+         82206720
+        ],
+        "to_pair": [
+         403968,
+         12926976
+        ],
+        "trunc": [
+         457344,
+         36587520
+        ]
+       },
+       "l2norm_qk": {
+        "mul": [
+         245760,
+         43376640
+        ],
+        "spline": [
+         1536,
+         0
+        ],
+        "square": [
+         221184,
+         35389440
+        ],
+        "trunc": [
+         271872,
+         21749760
+        ]
+       },
+       "out_proj": {
+        "trunc": [
+         245760,
+         19660800
+        ]
+       },
+       "residual_out": {
+        "trunc": [
+         245760,
+         19660800
+        ]
+       },
+       "rmsnorm_in": {
+        "mul": [
+         245952,
+         39371520
+        ],
+        "spline": [
+         48,
+         0
+        ],
+        "square": [
+         245856,
+         39336960
+        ],
+        "trunc": [
+         246096,
+         19687680
+        ]
+       },
+       "rmsnorm_post": {
+        "mul": [
+         245952,
+         39371520
+        ],
+        "spline": [
+         48,
+         0
+        ],
+        "square": [
+         245856,
+         39336960
+        ],
+        "trunc": [
+         491856,
+         39348480
+        ]
+       },
+       "silu_conv": {
+        "spline": [
+         491520,
+         0
+        ]
+       },
+       "silu_mlp": {
+        "mul": [
+         835584,
+         200540160
+        ],
+        "spline": [
+         835584,
+         0
+        ],
+        "trunc": [
+         1671168,
+         133693440
+        ]
+       }
+      }
+     },
+     {
+      "id": 2,
+      "threads": 8,
+      "secret_weights": false,
+      "fold_norm": false,
+      "norm_weight_products": 0,
+      "secret_weight_setup_ms": 0.0,
+      "offline_ms": 458.3,
+      "online_ms": 67729.9,
+      "spline_gates_as_any_role": 1684704,
+      "spline_gates_dual_checked": 0,
+      "mac_checked_openings": 64567310,
+      "sacrifice_residuals": 649814,
+      "reauthenticated_elements": 245760,
+      "tamper": "",
+      "tamper_fired": false,
+      "dealer_free": false,
+      "block": "TwoPlane",
+      "trunc": "bits",
+      "rns_truncated_elements": 6897408,
+      "rns_stat_dist_bound": 4.708091373327076e-13,
+      "range_checked_elements": 54144,
+      "bit_checked_elements": 1684704,
+      "dealt_correlation_elements": 50274636,
+      "delay_us": [
+       0,
+       0
+      ],
+      "stubs": [],
+      "components_inclusive_ms": {},
+      "masks_used": [
+       0,
+       0,
+       0
+      ],
+      "masks_inline": [
+       0,
+       0,
+       0
+      ],
+      "spline": "bits",
+      "spline_bound_elements": 1684704,
+      "preprocess_ms": 0.0,
+      "dkg_ms": 0.0,
+      "aes_backend": "X86AesNi",
+      "peer_bytes": [
+       {
+        "sent": 1378207793,
+        "recv": 797654016
+       },
+       {
+        "sent": 749465489,
+        "recv": 969068328
+       },
+       {
+        "sent": 0,
+        "recv": 0
+       }
+      ],
+      "client_bytes": {
+       "sent": 15728735,
+       "recv": 3932184
+      },
+      "stages": {
+       "decay_exp": {
+        "ms": 10449.6,
+        "online_sent": 30320864,
+        "offline_sent": 3465224,
+        "rounds": 14,
+        "exchanges": 18
+       },
+       "gated_norm": {
+        "ms": 7782.7,
+        "online_sent": 164709520,
+        "offline_sent": 64512192,
+        "rounds": 128,
+        "exchanges": 167
+       },
+       "gates_beta_g": {
+        "ms": 166.3,
+        "online_sent": 2064608,
+        "offline_sent": 774184,
+        "rounds": 10,
+        "exchanges": 14
+       },
+       "gdn_forward_sub": {
+        "ms": 1014.8,
+        "online_sent": 21234488,
+        "offline_sent": 0,
+        "rounds": 99,
+        "exchanges": 100
+       },
+       "gdn_gram": {
+        "ms": 194.8,
+        "online_sent": 9044032,
+        "offline_sent": 0,
+        "rounds": 4,
+        "exchanges": 6
+       },
+       "gdn_mix": {
+        "ms": 339.2,
+        "online_sent": 25491592,
+        "offline_sent": 8663048,
+        "rounds": 10,
+        "exchanges": 11
+       },
+       "input_auth": {
+        "ms": 47.5,
+        "online_sent": 3932168,
+        "offline_sent": 0,
+        "rounds": 1,
+        "exchanges": 1
+       },
+       "l2norm_qk": {
+        "ms": 452.9,
+        "online_sent": 28238896,
+        "offline_sent": 3465392,
+        "rounds": 123,
+        "exchanges": 156
+       },
+       "linear_gdn_in": {
+        "ms": 3338.9,
+        "online_sent": 0,
+        "offline_sent": 0,
+        "rounds": 0,
+        "exchanges": 0
+       },
+       "linear_mlp_down": {
+        "ms": 3211.1,
+        "online_sent": 0,
+        "offline_sent": 0,
+        "rounds": 0,
+        "exchanges": 0
+       },
+       "linear_mlp_gate_up": {
+        "ms": 6729.3,
+        "online_sent": 0,
+        "offline_sent": 0,
+        "rounds": 0,
+        "exchanges": 0
+       },
+       "out_proj": {
+        "ms": 1304.1,
+        "online_sent": 3932208,
+        "offline_sent": 0,
+        "rounds": 2,
+        "exchanges": 2
+       },
+       "residual_out": {
+        "ms": 226.4,
+        "online_sent": 3932208,
+        "offline_sent": 0,
+        "rounds": 2,
+        "exchanges": 2
+       },
+       "rmsnorm_in": {
+        "ms": 294.4,
+        "online_sent": 27569184,
+        "offline_sent": 54592,
+        "rounds": 25,
+        "exchanges": 30
+       },
+       "rmsnorm_post": {
+        "ms": 319.1,
+        "online_sent": 31499832,
+        "offline_sent": 7696,
+        "rounds": 24,
+        "exchanges": 32
+       },
+       "setup": {
+        "ms": 573.7,
+        "online_sent": 0,
+        "offline_sent": 0,
+        "rounds": 0,
+        "exchanges": 2
+       },
+       "silu_conv": {
+        "ms": 11436.2,
+        "online_sent": 259522680,
+        "offline_sent": 165150760,
+        "rounds": 6,
+        "exchanges": 8
+       },
+       "silu_mlp": {
+        "ms": 20354.2,
+        "online_sent": 454557864,
+        "offline_sent": 815530032,
+        "rounds": 9,
+        "exchanges": 10
+       }
+      },
+      "ops": {
+       "decay_exp": {
+        "spline": [
+         54144,
+         0
+        ],
+        "square": [
+         162432,
+         25989120
+        ],
+        "trunc": [
+         162432,
+         12994560
+        ],
+        "window_check": [
+         54144,
+         32919552
+        ]
+       },
+       "gated_norm": {
+        "mul": [
+         663552,
+         135843840
+        ],
+        "spline": [
+         297216,
+         0
+        ],
+        "square": [
+         331776,
+         53084160
+        ],
+        "trunc": [
+         702720,
+         56217600
+        ]
+       },
+       "gates_beta_g": {
+        "spline": [
+         4608,
+         0
+        ]
+       },
+       "gdn_forward_sub": {
+        "forward_sub": [
+         294912,
+         121503744
+        ]
+       },
+       "gdn_gram": {
+        "matmul": [
+         73728,
+         23986176
+        ],
+        "to_pair": [
+         196608,
+         6291456
+        ],
+        "trunc": [
+         73728,
+         5898240
+        ]
+       },
+       "gdn_mix": {
+        "mul": [
+         457344,
+         82206720
+        ],
+        "to_pair": [
+         403968,
+         12926976
+        ],
+        "trunc": [
+         457344,
+         36587520
+        ]
+       },
+       "l2norm_qk": {
+        "mul": [
+         245760,
+         43376640
+        ],
+        "spline": [
+         1536,
+         0
+        ],
+        "square": [
+         221184,
+         35389440
+        ],
+        "trunc": [
+         271872,
+         21749760
+        ]
+       },
+       "out_proj": {
+        "trunc": [
+         245760,
+         19660800
+        ]
+       },
+       "residual_out": {
+        "trunc": [
+         245760,
+         19660800
+        ]
+       },
+       "rmsnorm_in": {
+        "mul": [
+         245952,
+         39371520
+        ],
+        "spline": [
+         48,
+         0
+        ],
+        "square": [
+         245856,
+         39336960
+        ],
+        "trunc": [
+         246096,
+         19687680
+        ]
+       },
+       "rmsnorm_post": {
+        "mul": [
+         245952,
+         39371520
+        ],
+        "spline": [
+         48,
+         0
+        ],
+        "square": [
+         245856,
+         39336960
+        ],
+        "trunc": [
+         491856,
+         39348480
+        ]
+       },
+       "silu_conv": {
+        "spline": [
+         491520,
+         0
+        ]
+       },
+       "silu_mlp": {
+        "mul": [
+         835584,
+         200540160
+        ],
+        "spline": [
+         835584,
+         0
+        ],
+        "trunc": [
+         1671168,
+         133693440
+        ]
+       }
+      }
+     }
+    ]
+   }
+  ]
+ }
+}

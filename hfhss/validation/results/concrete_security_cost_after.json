@@ -1,0 +1,611 @@
+[
+ {
+  "file": "Hfhss/ConcreteSecurity/Audit.lean",
+  "rss_mb": 1575.16796875,
+  "wall_s": 0.8,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/CheckerTeeth.lean",
+  "rss_mb": 1063.0703125,
+  "wall_s": 3.3,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Combinatorial.lean",
+  "rss_mb": 1558.9375,
+  "wall_s": 0.7,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Dual.lean",
+  "rss_mb": 530.875,
+  "wall_s": 1.0,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Findings.lean",
+  "rss_mb": 1519.8671875,
+  "wall_s": 0.6,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Guessing.lean",
+  "rss_mb": 516.6171875,
+  "wall_s": 0.3,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Hybrid.lean",
+  "rss_mb": 552.83203125,
+  "wall_s": 0.8,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/HybridFast.lean",
+  "rss_mb": 508.37890625,
+  "wall_s": 0.3,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/LatticeAtoms.lean",
+  "rss_mb": 524.19921875,
+  "wall_s": 0.4,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/LatticeModel.lean",
+  "rss_mb": 480.6953125,
+  "wall_s": 0.3,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Primal.lean",
+  "rss_mb": 613.14453125,
+  "wall_s": 1.6,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/PrimalHybrid.lean",
+  "rss_mb": 517.0859375,
+  "wall_s": 0.7,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/RealLog.lean",
+  "rss_mb": 513.01171875,
+  "wall_s": 0.6,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Rows.lean",
+  "rss_mb": 476.4765625,
+  "wall_s": 0.2,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/SamplerLink.lean",
+  "rss_mb": 462.41796875,
+  "wall_s": 0.2,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Joint.lean",
+  "rss_mb": 453.12890625,
+  "wall_s": 0.2,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Joint/pt6n2560Joint.lean",
+  "rss_mb": 461.60546875,
+  "wall_s": 0.2,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Joint/pt6n2560Joint_classical.lean",
+  "rss_mb": 1327.16015625,
+  "wall_s": 52.0,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Joint/pt6n2560Joint_quantum.lean",
+  "rss_mb": 1658.92578125,
+  "wall_s": 71.7,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Joint/q5n2048Joint.lean",
+  "rss_mb": 461.703125,
+  "wall_s": 0.2,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Joint/q5n2048Joint_classical.lean",
+  "rss_mb": 1267.7734375,
+  "wall_s": 51.8,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Joint/q5n2048Joint_quantum.lean",
+  "rss_mb": 1561.87109375,
+  "wall_s": 58.7,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes1to4.lean",
+  "rss_mb": 453.5859375,
+  "wall_s": 0.2,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes1to4/planes1.lean",
+  "rss_mb": 459.84375,
+  "wall_s": 0.2,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes1to4/planes1_classical.lean",
+  "rss_mb": 1550.0625,
+  "wall_s": 23.2,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes1to4/planes1_quantum.lean",
+  "rss_mb": 1836.796875,
+  "wall_s": 61.9,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes1to4/planes2.lean",
+  "rss_mb": 461.74609375,
+  "wall_s": 0.2,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes1to4/planes2_classical.lean",
+  "rss_mb": 1552.19140625,
+  "wall_s": 23.3,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes1to4/planes2_quantum.lean",
+  "rss_mb": 1836.93359375,
+  "wall_s": 62.2,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes1to4/planes3.lean",
+  "rss_mb": 461.74609375,
+  "wall_s": 0.2,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes1to4/planes3_classical.lean",
+  "rss_mb": 1551.1796875,
+  "wall_s": 22.9,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes1to4/planes3_quantum.lean",
+  "rss_mb": 1835.484375,
+  "wall_s": 63.4,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes1to4/planes4.lean",
+  "rss_mb": 459.73828125,
+  "wall_s": 0.2,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes1to4/planes4_classical.lean",
+  "rss_mb": 1520.91796875,
+  "wall_s": 125.3,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes1to4/planes4_quantum.lean",
+  "rss_mb": 1629.625,
+  "wall_s": 104.9,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes5.lean",
+  "rss_mb": 452.71875,
+  "wall_s": 0.1,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes5/planes5.lean",
+  "rss_mb": 461.67578125,
+  "wall_s": 0.2,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes5/planes5_classical.lean",
+  "rss_mb": 1236.0390625,
+  "wall_s": 56.4,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes5/planes5_quantum.lean",
+  "rss_mb": 1305.90234375,
+  "wall_s": 58.0,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes6.lean",
+  "rss_mb": 452.76953125,
+  "wall_s": 0.2,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes6/planes6.lean",
+  "rss_mb": 461.8671875,
+  "wall_s": 0.2,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes6/planes6_classical.lean",
+  "rss_mb": 1294.96875,
+  "wall_s": 56.9,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes6/planes6_quantum.lean",
+  "rss_mb": 1399.41796875,
+  "wall_s": 63.9,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes7.lean",
+  "rss_mb": 452.48828125,
+  "wall_s": 0.2,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes7/planes7.lean",
+  "rss_mb": 460.07421875,
+  "wall_s": 0.2,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes7/planes7_classical.lean",
+  "rss_mb": 1322.484375,
+  "wall_s": 58.7,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes7/planes7_quantum.lean",
+  "rss_mb": 1510.36328125,
+  "wall_s": 65.3,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes8.lean",
+  "rss_mb": 453.05859375,
+  "wall_s": 0.2,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes8/planes8.lean",
+  "rss_mb": 461.703125,
+  "wall_s": 0.2,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes8/planes8_classical.lean",
+  "rss_mb": 1359.00390625,
+  "wall_s": 60.4,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes8/planes8_quantum.lean",
+  "rss_mb": 1541.546875,
+  "wall_s": 70.2,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes9.lean",
+  "rss_mb": 452.87109375,
+  "wall_s": 0.1,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes9/planes9.lean",
+  "rss_mb": 461.63671875,
+  "wall_s": 0.2,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes9/planes9_classical.lean",
+  "rss_mb": 1391.2421875,
+  "wall_s": 56.8,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes9/planes9_quantum.lean",
+  "rss_mb": 1608.3671875,
+  "wall_s": 72.9,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/PrimalHybridRows.lean",
+  "rss_mb": 1032.5546875,
+  "wall_s": 132.3,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Ring.lean",
+  "rss_mb": 454.51171875,
+  "wall_s": 0.2,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Ring/bonsai4Plane.lean",
+  "rss_mb": 459.7734375,
+  "wall_s": 0.2,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Ring/bonsai4Plane_classical.lean",
+  "rss_mb": 1681.71875,
+  "wall_s": 156.3,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Ring/bonsai4Plane_quantum.lean",
+  "rss_mb": 1680.44921875,
+  "wall_s": 111.5,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Ring/tier2RingFhe.lean",
+  "rss_mb": 503.90625,
+  "wall_s": 0.3,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Ring/tier2RingFhe_classical.lean",
+  "rss_mb": 1849.30078125,
+  "wall_s": 126.3,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Ring/tier2RingFhe_quantum.lean",
+  "rss_mb": 1851.140625,
+  "wall_s": 115.9,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Ring/tmhssN2304.lean",
+  "rss_mb": 459.890625,
+  "wall_s": 0.2,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Ring/tmhssN2304_classical.lean",
+  "rss_mb": 934.16796875,
+  "wall_s": 5.8,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Ring/tmhssN2304_quantum.lean",
+  "rss_mb": 885.984375,
+  "wall_s": 5.5,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Ring/tmhssN4608.lean",
+  "rss_mb": 459.51953125,
+  "wall_s": 0.2,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Ring/tmhssN4608_classical.lean",
+  "rss_mb": 1292.93359375,
+  "wall_s": 35.2,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Ring/tmhssN4608_quantum.lean",
+  "rss_mb": 1311.40234375,
+  "wall_s": 34.5,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Teeth.lean",
+  "rss_mb": 470.38671875,
+  "wall_s": 0.3,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Tier1.lean",
+  "rss_mb": 453.921875,
+  "wall_s": 0.1,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Tier1/tier1Joint.lean",
+  "rss_mb": 461.9140625,
+  "wall_s": 0.2,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Tier1/tier1Joint_classical.lean",
+  "rss_mb": 1270.2578125,
+  "wall_s": 48.1,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Tier1/tier1Joint_quantum.lean",
+  "rss_mb": 1502.6953125,
+  "wall_s": 49.9,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Tier1/tier1OneCorrupt.lean",
+  "rss_mb": 459.98828125,
+  "wall_s": 0.2,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Tier1/tier1OneCorrupt_classical.lean",
+  "rss_mb": 1240.609375,
+  "wall_s": 55.9,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Tier1/tier1OneCorrupt_quantum.lean",
+  "rss_mb": 1522.2578125,
+  "wall_s": 50.1,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Tier1/tier1TwoCorrupt.lean",
+  "rss_mb": 460.0078125,
+  "wall_s": 0.2,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Tier1/tier1TwoCorrupt_classical.lean",
+  "rss_mb": 1176.703125,
+  "wall_s": 85.7,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Tier1/tier1TwoCorrupt_quantum.lean",
+  "rss_mb": 1301.0,
+  "wall_s": 49.1,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/TwoCorrupt.lean",
+  "rss_mb": 453.03515625,
+  "wall_s": 0.2,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/TwoCorrupt/pt6n2560TwoCorrupt.lean",
+  "rss_mb": 459.4609375,
+  "wall_s": 0.2,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/TwoCorrupt/pt6n2560TwoCorrupt_classical.lean",
+  "rss_mb": 1256.17578125,
+  "wall_s": 77.3,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/TwoCorrupt/pt6n2560TwoCorrupt_quantum.lean",
+  "rss_mb": 1306.953125,
+  "wall_s": 52.6,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/TwoCorrupt/q5n2048TwoCorrupt.lean",
+  "rss_mb": 459.86328125,
+  "wall_s": 0.2,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/TwoCorrupt/q5n2048TwoCorrupt_classical.lean",
+  "rss_mb": 1200.0234375,
+  "wall_s": 80.8,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/TwoCorrupt/q5n2048TwoCorrupt_quantum.lean",
+  "rss_mb": 1250.8203125,
+  "wall_s": 51.0,
+  "rc": 0,
+  "error": ""
+ }
+]

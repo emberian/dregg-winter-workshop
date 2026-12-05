@@ -1,0 +1,3 @@
+[
+{"mode":"cluster","tensor_cols":0,"dealer_free":false,"op":"read","n_bits":28,"w":1,"batch":1,"threads":4,"sub":9,"secs":1.565559,"secs_per_access":1.565559,"online_bytes_sent":[40, 40, 40],"rounds":2,"dealer_bytes":[1000, 1000, 1000]}
+]

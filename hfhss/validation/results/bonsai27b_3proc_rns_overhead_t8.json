@@ -1,0 +1,254 @@
+{
+ "benchmark": "bonsai27b_3proc_rns_overhead",
+ "what": "Ternary Bonsai 2.5 27B layer 0, Mode A, 8 tokens, three custodian processes: --trunc-bits (bit-dealt trunc_v, spline_v), --fp61-generic (the ring-generic block at Fp61) and the two-plane default (Zm: trunc_rns, spline_v2, range_check_rns), same binary and box. Bytes summed over the three custodians per stage; rounds max custodian per stage.",
+ "commit": "9d50862",
+ "box": "build box, dispatcher timing job (reserved cores), release, -C target-cpu=native",
+ "tokens": 8,
+ "per_stage_identical_bits_vs_fp61_generic": true,
+ "cos_y_vs_f64_reference": {
+  "bits": 0.9999992,
+  "fp61_generic": 0.9999993,
+  "two_plane": 0.9999992
+ },
+ "max_abs_err_y": {
+  "bits": 0.065126,
+  "fp61_generic": 0.067713,
+  "two_plane": 0.048544
+ },
+ "client_output_mac_ok": [
+  true,
+  true,
+  true
+ ],
+ "rns_stat_dist": 7.34093018215872e-14,
+ "wall_ms": {
+  "bits": 82338,
+  "fp61_generic": 82015,
+  "two_plane": 10594
+ },
+ "stages": {
+  "decay_exp": {
+   "bits": {
+    "online": 40987952,
+    "offline": 41750304,
+    "rounds": 40
+   },
+   "rns": {
+    "online": 3441232,
+    "offline": 4945976,
+    "rounds": 15
+   }
+  },
+  "gated_norm": {
+   "bits": {
+    "online": 1229901064,
+    "offline": 1252484736,
+    "rounds": 384
+   },
+   "rns": {
+    "online": 139422984,
+    "offline": 173291976,
+    "rounds": 131
+   }
+  },
+  "gates_beta_g": {
+   "bits": {
+    "online": 9806944,
+    "offline": 10322160,
+    "rounds": 30
+   },
+   "rns": {
+    "online": 1708512,
+    "offline": 2506800,
+    "rounds": 10
+   }
+  },
+  "gdn_forward_sub": {
+   "bits": {
+    "online": 494077728,
+    "offline": 490389872,
+    "rounds": 55
+   },
+   "rns": {
+    "online": 12190336,
+    "offline": 5603336,
+    "rounds": 19
+   }
+  },
+  "gdn_gram": {
+   "bits": {
+    "online": 12108216,
+    "offline": 10600504,
+    "rounds": 9
+   },
+   "rns": {
+    "online": 3834008,
+    "offline": 884752,
+    "rounds": 5
+   }
+  },
+  "gdn_mix": {
+   "bits": {
+    "online": 269435320,
+    "offline": 265522360,
+    "rounds": 26
+   },
+   "rns": {
+    "online": 11244992,
+    "offline": 3459096,
+    "rounds": 10
+   }
+  },
+  "input_auth": {
+   "bits": {
+    "online": 983064,
+    "offline": 0,
+    "rounds": 1
+   },
+   "rns": {
+    "online": 1966104,
+    "offline": 0,
+    "rounds": 1
+   }
+  },
+  "l2norm_qk": {
+   "bits": {
+    "online": 234569368,
+    "offline": 230748632,
+    "rounds": 364
+   },
+   "rns": {
+    "online": 12209240,
+    "offline": 5951912,
+    "rounds": 123
+   }
+  },
+  "linear_gdn_in": {
+   "bits": {
+    "online": 0,
+    "offline": 0,
+    "rounds": 0
+   },
+   "rns": {
+    "online": 0,
+    "offline": 0,
+    "rounds": 0
+   }
+  },
+  "linear_mlp_down": {
+   "bits": {
+    "online": 0,
+    "offline": 0,
+    "rounds": 0
+   },
+   "rns": {
+    "online": 0,
+    "offline": 0,
+    "rounds": 0
+   }
+  },
+  "linear_mlp_gate_up": {
+   "bits": {
+    "online": 0,
+    "offline": 0,
+    "rounds": 0
+   },
+   "rns": {
+    "online": 0,
+    "offline": 0,
+    "rounds": 0
+   }
+  },
+  "out_proj": {
+   "bits": {
+    "online": 205455760,
+    "offline": 203161640,
+    "rounds": 6
+   },
+   "rns": {
+    "online": 3276912,
+    "offline": 0,
+    "rounds": 2
+   }
+  },
+  "residual_out": {
+   "bits": {
+    "online": 205455760,
+    "offline": 203161640,
+    "rounds": 6
+   },
+   "rns": {
+    "online": 3276912,
+    "offline": 0,
+    "rounds": 2
+   }
+  },
+  "rmsnorm_in": {
+   "bits": {
+    "online": 209776296,
+    "offline": 206170680,
+    "rounds": 70
+   },
+   "rns": {
+    "online": 11171368,
+    "offline": 5272792,
+    "rounds": 25
+   }
+  },
+  "rmsnorm_post": {
+   "bits": {
+    "online": 415231816,
+    "offline": 409332320,
+    "rounds": 75
+   },
+   "rns": {
+    "online": 14448200,
+    "offline": 5272792,
+    "rounds": 26
+   }
+  },
+  "setup": {
+   "bits": {
+    "online": 0,
+    "offline": 120,
+    "rounds": 0
+   },
+   "rns": {
+    "online": 0,
+    "offline": 120,
+    "rounds": 0
+   }
+  },
+  "silu_conv": {
+   "bits": {
+    "online": 1045955240,
+    "offline": 1101004920,
+    "rounds": 16
+   },
+   "rns": {
+    "online": 182190360,
+    "offline": 267386904,
+    "rounds": 6
+   }
+  },
+  "silu_mlp": {
+   "bits": {
+    "online": 3186361344,
+    "offline": 3258777808,
+    "rounds": 27
+   },
+   "rns": {
+    "online": 354288064,
+    "offline": 465698848,
+    "rounds": 9
+   }
+  }
+ },
+ "totals": {
+  "bits_bytes": 15243533568,
+  "two_plane_bytes": 1694944528,
+  "ratio": 8.993529473195833,
+  "bits_rounds_sum_of_stages": 1109,
+  "two_plane_rounds_sum_of_stages": 384
+ }
+}

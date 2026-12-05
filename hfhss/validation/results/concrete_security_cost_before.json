@@ -1,0 +1,184 @@
+[
+ {
+  "file": "Hfhss/ConcreteSecurity/Audit.lean",
+  "rss_mb": 1544.62890625,
+  "wall_s": 1.8,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/CheckerTeeth.lean",
+  "rss_mb": 4318.46484375,
+  "wall_s": 66.9,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Combinatorial.lean",
+  "rss_mb": 1539.51171875,
+  "wall_s": 2.6,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Dual.lean",
+  "rss_mb": 497.43359375,
+  "wall_s": 2.9,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Findings.lean",
+  "rss_mb": 1506.74609375,
+  "wall_s": 1.8,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Guessing.lean",
+  "rss_mb": 487.05859375,
+  "wall_s": 1.2,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Hybrid.lean",
+  "rss_mb": 538.5546875,
+  "wall_s": 2.1,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/HybridFast.lean",
+  "rss_mb": 489.15625,
+  "wall_s": 0.5,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/LatticeAtoms.lean",
+  "rss_mb": 528.3984375,
+  "wall_s": 0.9,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/LatticeModel.lean",
+  "rss_mb": 480.0546875,
+  "wall_s": 0.6,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Primal.lean",
+  "rss_mb": 610.27734375,
+  "wall_s": 3.0,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/PrimalHybrid.lean",
+  "rss_mb": 506.828125,
+  "wall_s": 1.2,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/RealLog.lean",
+  "rss_mb": 520.23046875,
+  "wall_s": 1.0,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Rows.lean",
+  "rss_mb": 471.765625,
+  "wall_s": 0.4,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/SamplerLink.lean",
+  "rss_mb": 193.80078125,
+  "wall_s": 0.2,
+  "rc": 1,
+  "error": "Hfhss/ConcreteSecurity/SamplerLink.lean:1:0: error: object file 'lean/.lake/build/lib/lean/Hfhss/CompactMlweDistributions.olean' of module Hfhss.CompactMlweDistributions does not exist"
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Joint.lean",
+  "rss_mb": 5610.6171875,
+  "wall_s": 256.6,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes1to4.lean",
+  "rss_mb": 3096.87109375,
+  "wall_s": 201.2,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes5.lean",
+  "rss_mb": 5128.328125,
+  "wall_s": 137.8,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes6.lean",
+  "rss_mb": 5034.94921875,
+  "wall_s": 127.4,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes7.lean",
+  "rss_mb": 5188.96484375,
+  "wall_s": 103.8,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes8.lean",
+  "rss_mb": 5363.859375,
+  "wall_s": 100.5,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Planes9.lean",
+  "rss_mb": 5430.23046875,
+  "wall_s": 105.2,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Ring.lean",
+  "rss_mb": 8472.66796875,
+  "wall_s": 349.9,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Teeth.lean",
+  "rss_mb": 478.68359375,
+  "wall_s": 0.3,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/Tier1.lean",
+  "rss_mb": 8040.73046875,
+  "wall_s": 227.3,
+  "rc": 0,
+  "error": ""
+ },
+ {
+  "file": "Hfhss/ConcreteSecurity/Shipped/TwoCorrupt.lean",
+  "rss_mb": 6161.06640625,
+  "wall_s": 165.0,
+  "rc": 0,
+  "error": ""
+ }
+]

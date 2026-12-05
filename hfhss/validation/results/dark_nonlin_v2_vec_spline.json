@@ -1,0 +1,16 @@
+{
+  "aes_backend": "Aarch64Neon",
+  "keccak_x4_backend": "portable",
+  "threads": 12,
+  "gates": 16384,
+  "aes128_ns_per_block_1core": 0.849,
+  "keccak_p1600_12_ns_per_perm_1core": 101.08,
+  "evalfull_256_keccak_payload1_us": 9.613,
+  "evalfull_256_aes_payload_us": {"L1": 1.483, "L3": 3.714, "L4": 4.877},
+  "layer_us_per_gate": {"quad256_scalar_beaver": 3.599, "cubic64_scalar_beaver": 1.452, "quad256_vector_aes_onehot": 3.802, "cubic64_vector_aes_onehot": 2.482},
+  "core_us_per_gate_deal_plus_two_evals": {"quad256_scalar_keccak": 22.267, "quad256_vector_aes": 10.918, "quad256_vector_aes_with_onehot": 13.849, "cubic64_vector_aes": 4.767, "cubic64_vector_aes_with_onehot": 5.742},
+  "vector_key_bytes": {"quad256": 292, "cubic64": 324},
+  "vector_online_bytes_per_gate": {"spline": 12, "one_hot_check": 32},
+  "scalar_online_rounds": 2,
+  "vector_online_rounds": 1
+}

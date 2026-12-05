@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// The middle of ModUp and ModDown, fused and scalarized for 0 scratch VRAM spills on BOTH AMDVLK & RADV.
+// Uses 9 KiB LDS (`sxs[64 * 18]`) to hold centered signed residues across target 0 & 1 so only ONE
+// 18-element array `xs[18]` is live in registers at any time.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer S { uint64_t src[]; };
+layout(set = 0, binding = 1) writeonly buffer O0 { uint64_t out0[]; };
+layout(set = 0, binding = 2) writeonly buffer O1 { uint64_t out1[]; };
+layout(set = 0, binding = 3) readonly buffer Tab { uint64_t tab[]; };
+#include "slot_point.glsl"
+layout(push_constant) uniform Push {
+    uint plane;
+    uint count; // elements * plane
+    uint gx;
+    uint pbi;
+    uint pbj0;
+    uint pbj1;
+    uint targets; // 1 or 2
+    uint pad;
+    uint64_t k0;
+    uint64_t k1_0;
+    uint64_t k1_1;
+} pc;
+
+// Per-invocation stash in LDS (9 KiB < 32 KiB, zero sharing, zero barrier needed).
+shared uint64_t sxs[64u * 18u];
+
+void main() {
+    uint g = LINEAR_ID(pc.gx, 64u);
+    if (g >= pc.count) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint e = g / pc.plane, pt = g - e * pc.plane;
+    uint b0 = e * 18u * pc.plane + pt;
+    uint64_t pi = tab[pc.pbi + TAB_P], mui = tab[pc.pbi + TAB_MU];
+    uint64_t xs[18];
+    [[unroll]] for (uint w = 0u; w < 18u; w++) {
+        xs[w] = src[b0 + w * pc.plane];
+    }
+    slot_point(xs, pc.pbi + TAB_SLOT_INV, pi, mui);
+    [[unroll]] for (uint w = 0u; w < 18u; w++) {
+        bool ng;
+        uint64_t mg;
+        centered(montmul(xs[w], pc.k0, pi, mui), pi, mui, ng, mg);
+        uint64_t enc = mg | (ng ? 0x8000000000000000ul : 0ul);
+        xs[w] = enc;
+        if (pc.targets > 1u) {
+            sxs[w * 64u + tid] = enc;
+        }
+    }
+    // Target 0 (in-place on xs)
+    {
+        uint pbj = pc.pbj0;
+        uint64_t k1 = pc.k1_0;
+        uint64_t pj = tab[pbj + TAB_P], muj = tab[pbj + TAB_MU], r2j = tab[pbj + TAB_R2];
+        [[unroll]] for (uint w = 0u; w < 18u; w++) {
+            uint64_t v = xs[w];
+            xs[w] = montmul(from_signed((v >> 63) != 0ul, v & 0x7FFFFFFFFFFFFFFFul, pj, muj, r2j), k1, pj, muj);
+        }
+        slot_point(xs, pbj + TAB_SLOT_FWD, pj, muj);
+        [[unroll]] for (uint l = 0u; l < 18u; l++) {
+            out0[b0 + l * pc.plane] = xs[l];
+        }
+    }
+    // Target 1 (reload from LDS into xs)
+    if (pc.targets > 1u) {
+        uint pbj = pc.pbj1;
+        uint64_t k1 = pc.k1_1;
+        uint64_t pj = tab[pbj + TAB_P], muj = tab[pbj + TAB_MU], r2j = tab[pbj + TAB_R2];
+        [[unroll]] for (uint w = 0u; w < 18u; w++) {
+            uint64_t v = sxs[w * 64u + tid];
+            xs[w] = montmul(from_signed((v >> 63) != 0ul, v & 0x7FFFFFFFFFFFFFFFul, pj, muj, r2j), k1, pj, muj);
+        }
+        slot_point(xs, pbj + TAB_SLOT_FWD, pj, muj);
+        [[unroll]] for (uint l = 0u; l < 18u; l++) {
+            out1[b0 + l * pc.plane] = xs[l];
+        }
+    }
+}

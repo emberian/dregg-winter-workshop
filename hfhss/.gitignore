@@ -1,0 +1,92 @@
+# Rust / Cargo
+/target/
+**/target/
+validation/target/
+crates/*/Cargo.lock
+!crates/dark-pouw/Cargo.lock
+
+# Lean 4 / Lake
+/lean/.lake/
+**/.lake/
+*.olean
+*.olean.server
+*.olean.private
+*.ilean
+*.ilean.private
+*.trace
+*.ltar
+
+# HOL4 / CakeML build products
+**/.hol/
+**/.HOLMK/
+*Theory.sig
+*Theory.sml
+*Theory.dat
+*.ui
+*.uo
+
+# Compiled GPU shaders (rebuilt from shaders/*.comp and *.metal)
+*.spv
+*.metallib
+*.air
+
+# Model weights, checkpoints, and large binary slices
+*.safetensors
+*.gguf
+*.part
+*.onnx
+*.pt
+*.pth
+*.bin
+*.npy
+*.npz
+
+# Native build / debug artifacts
+*.o
+*.a
+*.so
+*.dylib
+*.dSYM/
+core
+core.*
+
+# Hardware / simulation / profiling / local scratch artifacts
+obj_dir/
+**/obj_dir/
+*.vcd
+*.fst
+*.profraw
+*.profdata
+perf.data*
+flamegraph*.svg
+*.log
+!validation/results/*.log
+*.pid
+*.tmp
+*.bak
+*.orig
+*.rej
+nohup.out
+/out.json
+/scratch/
+**/scratch/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Agent / editor / OS metadata
+.gemini/
+.cursor/
+.aider*
+.DS_Store
+._*
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# SPIR-V embedded with include_bytes! is source: keep it tracked
+!crates/dark-pouw/shaders/**/*.spv

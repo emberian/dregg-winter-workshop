@@ -1,0 +1,21 @@
+[package]
+name = "dark-fhe-active"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0 OR MIT"
+description = "Standalone harness for the actively secure 3-custodian threshold Matrix-LWE: pair-derived keys and fingerprint-checked encryption and partial decryption"
+
+[features]
+fault-injection = ["dark-pouw/fault-injection"]
+
+[dependencies]
+dark-pouw = { path = "../dark-pouw" }
+
+[[bin]]
+name = "fhe_active_3proc"
+path = "src/bin/fhe_active_3proc.rs"
+
+[[bin]]
+name = "bench_fhe_active"
+path = "src/bin/bench_fhe_active.rs"

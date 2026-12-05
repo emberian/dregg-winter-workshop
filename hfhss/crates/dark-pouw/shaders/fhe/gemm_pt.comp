@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Plaintext-weight matrix product over 54-bit ciphertext coefficients (C127CtCt::matmul_plain on GPU):
+//   out[j][i] = sum_k w[k][j] c[k][i] mod p
+//
+// Upgrades:
+//   1. Signed `u7 x i8` packed dot4 (`dotPacked4x8AccSatEXT(int(u7_pack), int(w_i8_pack), acc)`):
+//      each 54-bit residue decomposes into 8 unsigned 7-bit chunks in `[0, 127]` (valid non-negative
+//      signed `int8`), multiplied directly against signed `int8` weights `[-128, 127]`. Eliminates
+//      the `+128` weight offset, the `S128` buffer, and the entire `colsum()` HBM pass!
+//      Up to 132,104 steps fit signed `int32` without saturating (`lean/Hfhss/C127Rescale30.lean`);
+//      we fold every `KFOLD = 65536` steps.
+//   2. 2D Infinity-Cache workgroup swizzling (`SWIZZLE_R = 8` row tiles x all column tiles):
+//      each super-strip keeps `8 * 64 = 512` rows of `src` (~21 MB at K=5120) + `W` (26 MB) = 47 MB
+//      100% resident in RX 6750 XT's 96 MB Infinity Cache instead of evicting 1.51 GB 160 times.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+
+#ifndef BR
+#define BR 4u
+#endif
+#ifndef BC
+#define BC 2u
+#endif
+#define NB (BR * BC)
+#define TR (16u * BR)
+#define TC (16u * BC)
+#ifndef KQ
+#define KQ 8u
+#endif
+#define KC (4u * KQ)
+#define NCHUNK 8u
+#define SWIZZLE_R 8u
+// Steps between folds of signed i32 accumulators (max 132,104: 132,104 * 127 * 128 < 2^31).
+#define KFOLD 65536u
+
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0) readonly buffer Src { uint64_t src[]; };
+layout(set = 0, binding = 1) readonly buffer Wt { uint wp[]; };
+layout(set = 0, binding = 2) writeonly buffer Out { uint64_t outv[]; };
+layout(set = 0, binding = 3) readonly buffer Tab { uint64_t tab[]; };
+layout(push_constant) uniform Push {
+    uint rows;
+    uint kdim;
+    uint nout;
+    uint pb;
+    uint k4;
+    uint swizzle_r; // super-strip height in row tiles (default SWIZZLE_R = 8)
+} pc;
+
+// [point][chunk][k/4] (64 * 8 * 8 * 4 B = 16 KiB) and [output][k/4] (32 * 8 * 4 B = 1 KiB)
+shared uint sl[TR * NCHUNK * KQ];
+shared uint sw[TC * KQ];
+
+void fold(inout uint64_t res, int dacc[NCHUNK], uint64_t p, uint64_t mu) {
+    uint64_t plo = 0ul, phi = 0ul, nlo = 0ul, nhi = 0ul;
+    [[unroll]] for (uint u = 0u; u < NCHUNK; u++) {
+        int dv = dacc[u];
+        uint sh = 7u * u;
+        if (dv >= 0) {
+            uint64_t mag = uint64_t(uint(dv));
+            uint64_t t = mag << sh;
+            plo += t;
+            phi += (sh == 0u ? 0ul : (mag >> (64u - sh))) + (plo < t ? 1ul : 0ul);
+        } else {
+            uint64_t mag = uint64_t(uint(-dv));
+            uint64_t t = mag << sh;
+            nlo += t;
+            nhi += (sh == 0u ? 0ul : (mag >> (64u - sh))) + (nlo < t ? 1ul : 0ul);
+        }
+    }
+    uint64_t pr = redc(phi, plo, p, mu);
+    uint64_t nr = redc(nhi, nlo, p, mu);
+    res = addmod(res, submod(pr, nr, p), p);
+}
+
+void main() {
+    uint swz = pc.swizzle_r == 0u ? 1u : pc.swizzle_r;
+    uint tile_c = gl_WorkGroupID.x / swz;
+    uint tile_r = gl_WorkGroupID.y * swz + (gl_WorkGroupID.x - tile_c * swz);
+    uint rows = pc.rows, K = pc.kdim;
+    uint i0 = tile_r * TR, j0 = tile_c * TC;
+    if (i0 >= rows || j0 >= pc.nout) {
+        return;
+    }
+    uint lr = gl_LocalInvocationID.y, lc = gl_LocalInvocationID.x, lid = lr * 16u + lc;
+    uint64_t p = tab[pc.pb + TAB_P], mu = tab[pc.pb + TAB_MU];
+    uint64_t res[NB];
+    int dacc[NB][NCHUNK];
+    [[unroll]] for (uint q = 0u; q < NB; q++) {
+        res[q] = 0ul;
+        [[unroll]] for (uint u = 0u; u < NCHUNK; u++) {
+            dacc[q][u] = 0;
+        }
+    }
+    uint since = 0u;
+    for (uint k0 = 0u; k0 < K; k0 += KC) {
+        for (uint e = lid; e < TR * KQ; e += 256u) {
+            uint rr = e % TR, kq = e / TR;
+            uint w[NCHUNK];
+            [[unroll]] for (uint u = 0u; u < NCHUNK; u++) {
+                w[u] = 0u;
+            }
+            [[unroll]] for (uint t = 0u; t < 4u; t++) {
+                uint k = k0 + 4u * kq + t;
+                uint64_t v = (k < K && i0 + rr < rows) ? src[k * rows + i0 + rr] : 0ul;
+                [[unroll]] for (uint u = 0u; u < NCHUNK; u++) {
+                    w[u] |= uint((v >> (7u * u)) & 0x7Ful) << (8u * t);
+                }
+            }
+            [[unroll]] for (uint u = 0u; u < NCHUNK; u++) {
+                sl[(rr * NCHUNK + u) * KQ + kq] = w[u];
+            }
+        }
+        for (uint e = lid; e < TC * KQ; e += 256u) {
+            uint cc = e / KQ, kq = e % KQ;
+            uint kw = k0 / 4u + kq;
+            sw[cc * KQ + kq] = (j0 + cc < pc.nout && kw < pc.k4) ? wp[(j0 + cc) * pc.k4 + kw] : 0u;
+        }
+        memoryBarrierShared();
+        barrier();
+        for (uint kq = 0u; kq < KQ; kq++) {
+            uint b[BC];
+            [[unroll]] for (uint s = 0u; s < BC; s++) {
+                b[s] = sw[(BC * lc + s) * KQ + kq];
+            }
+            [[unroll]] for (uint sr = 0u; sr < BR; sr++) {
+                uint base_a = ((BR * lr + sr) * NCHUNK) * KQ + kq;
+                [[unroll]] for (uint u = 0u; u < NCHUNK; u++) {
+                    int av = int(sl[base_a + u * KQ]);
+                    [[unroll]] for (uint sc = 0u; sc < BC; sc++) {
+                        uint q = sr * BC + sc;
+                        dacc[q][u] = dotPacked4x8AccSatEXT(av, int(b[sc]), dacc[q][u]);
+                    }
+                }
+            }
+        }
+        since += KC;
+        if (since + KC > KFOLD || k0 + KC >= K) {
+            since = 0u;
+            [[unroll]] for (uint q = 0u; q < NB; q++) {
+                fold(res[q], dacc[q], p, mu);
+                [[unroll]] for (uint u = 0u; u < NCHUNK; u++) {
+                    dacc[q][u] = 0;
+                }
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+    uint64_t r2 = tab[pc.pb + TAB_R2];
+    [[unroll]] for (uint q = 0u; q < NB; q++) {
+        uint i = i0 + BR * lr + q / BC, j = j0 + BC * lc + q % BC;
+        if (i < rows && j < pc.nout) {
+            outv[j * rows + i] = montmul(res[q], r2, p, mu);
+        }
+    }
+}

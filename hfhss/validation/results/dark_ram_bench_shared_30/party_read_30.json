@@ -1,0 +1,5 @@
+[
+{"mode":"calibrate","threads":8,"read_gbps":75.93,"aes_ns_per_block_1thread":2.819,"backend":"X86AesNi"},
+{"mode":"party","op":"read","role":0,"n_bits":30,"w":1,"batch":1,"threads":8,"sub":9,"secs":2.609682,"ns_per_record_per_access":2.430,"floor_mem_secs":0.226250,"floor_aes_secs":0.567440,"aes_blocks":1610612732,"keys":2},
+{"mode":"party","op":"read","role":0,"n_bits":30,"w":1,"batch":8,"threads":8,"sub":9,"secs":17.421141,"ns_per_record_per_access":2.028,"floor_mem_secs":0.226250,"floor_aes_secs":3.972080,"aes_blocks":11274289124,"keys":14}
+]
