@@ -1,0 +1,60 @@
+fun kv_commit_blake3(1 v0, 1 v1, 1 v2, 1 v3, 1 v4, 1 v5, 1 v6, 1 v7, 1 v8, 1 v9, 1 v10, 1 v11) {
+  var v12 = 0;
+  var v13 = 0;
+  var v14 = 0;
+  var v15 = 0;
+  var v16 = 0;
+  var v17 = 0;
+  var v18 = 0;
+  var v19 = 0;
+  var v20 = 0;
+  var v21 = 0;
+  var v22 = 0;
+  var v23 = 0;
+  var v24 = 0;
+  var v25 = 0;
+  @blake3(v0, 64, (v0 | 64), 32);
+  v13 = lds 1 (v0 | 64);
+  v14 = lds 1 (v0 | 72);
+  v15 = lds 1 (v0 | 80);
+  v16 = lds 1 (v0 | 88);
+  var _t0 = 0;
+  if v11 <+ 8 { _t0 = 1; }
+  v17 = (_t0 ^ 1);
+  v18 = (v11 & 7);
+  v19 = (v0 | (v18 << 3));
+  v20 = lds 1 v19;
+  var _t1 = 0;
+  if v20 <+ v10 { _t1 = 1; }
+  if _t1 != 0 {
+    v21 = (v20 + v9);
+  } else {
+    v21 = (v20 + (v9 << 1));
+  }
+  st v19, v21;
+  @blake3(v0, 64, (v0 | 96), 32);
+  v22 = lds 1 (v0 | 96);
+  v23 = lds 1 (v0 | 104);
+  v24 = lds 1 (v0 | 112);
+  v25 = lds 1 (v0 | 120);
+  v12 = (v17 | ((v13 ^ v1) | ((v14 ^ v2) | ((v15 ^ v3) | ((v16 ^ v4) | ((v22 ^ v5) | ((v23 ^ v6) | ((v24 ^ v7) | (v25 ^ v8)))))))));
+  return v12;
+}
+
+fun main() {
+  var base = @base;
+  var a0 = lds 1 (base + 128);
+  var a1 = lds 1 (base + 136);
+  var a2 = lds 1 (base + 144);
+  var a3 = lds 1 (base + 152);
+  var a4 = lds 1 (base + 160);
+  var a5 = lds 1 (base + 168);
+  var a6 = lds 1 (base + 176);
+  var a7 = lds 1 (base + 184);
+  var a8 = lds 1 (base + 192);
+  var a9 = lds 1 (base + 200);
+  var a10 = lds 1 (base + 208);
+  var res = kv_commit_blake3(base, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10);
+  st (base + 216), res;
+  return 0;
+}

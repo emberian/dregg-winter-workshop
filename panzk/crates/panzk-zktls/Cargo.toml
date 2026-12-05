@@ -1,0 +1,15 @@
+[package]
+name = "panzk-zktls"
+description = "Post-quantum zero-knowledge TLS 1.3 ChaCha20-Poly1305 + BLAKE3 authenticated HTTP/JSON oracle price receipt prover"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+dsig-field = { git = "https://github.com/emberian/dsig-v2", rev = "08775e7003c0dede0801ba725b7eb0659945837d" }
+dsig-binfield = { git = "https://github.com/emberian/dsig-v2", rev = "08775e7003c0dede0801ba725b7eb0659945837d" }
+dsig-spine = { git = "https://github.com/emberian/dsig-v2", rev = "08775e7003c0dede0801ba725b7eb0659945837d" }
+panzk-xorand = { path = "../panzk-xorand" }
+panzk-voleith = { path = "../panzk-voleith" }
+panzk-zkvm = { path = "../panzk-zkvm" }
