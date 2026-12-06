@@ -44,6 +44,9 @@ pub enum FountainError {
     WorkerResponseRejected { reason: String },
     /// Underlying Reed-Solomon decoding error.
     Decode(DecodeError),
+    /// A committee member's cross-check failed (forged King re-deal, malformed peer message, or an opening that
+    /// could not be verified); every party aborts together.
+    CommitteeAbort { stage: &'static str },
 }
 
 /// Backwards-compatible alias for [`FountainError`].
@@ -80,6 +83,7 @@ impl std::fmt::Display for FountainError {
                 write!(f, "worker RLWE/NTT response rejected before decryption: {reason}")
             }
             Self::Decode(e) => write!(f, "{e}"),
+            Self::CommitteeAbort { stage } => write!(f, "committee aborted at {stage}: cross-check failed"),
         }
     }
 }
@@ -364,14 +368,7 @@ impl HighDegreeShare {
         let masked: Vec<u64> = (0..ctx.n)
             .map(|i| mod_add(self.shares[i], mask.shares[i], ctx.q))
             .collect();
-        let slots = if open_deg == ctx.deg_high() && ctx.dl_to_beta.is_some() {
-            ctx.open_high(&masked)
-        } else if open_deg == 2 * ctx.d && ctx.d2_to_beta.is_some() {
-            ctx.open_2d(&masked)
-        } else {
-            let ids: Vec<usize> = (0..=open_deg).collect();
-            ctx.open_from_subset(&ids, &masked[..=open_deg], open_deg)
-        };
+        let slots = ctx.open_verified(&masked, open_deg)?.slots;
         Ok((masked, slots))
     }
 
@@ -416,7 +413,7 @@ impl HighDegreeShare {
                 mask_deg: 2 * ctx.d,
             });
         }
-        Ok(ctx.dik_deg_red(&self.shares, r_d, r_2d))
+        Ok(ctx.dik_deg_red(&self.shares, r_d, r_2d)?.shares)
     }
 }
 
@@ -429,6 +426,8 @@ pub struct DenseCmsbTruncResult {
     pub opened_c: Vec<u64>,
     /// Public `1 - c_{s, msb}` indicator vector (`len = l`).
     pub bar_c_msb_slots: Vec<u64>,
+    /// Holders blamed by the verified opening of `c` (empty when `SCRAPE` passed).
+    pub blamed_holders: Vec<usize>,
 }
 
 /// Execute 1-round Unsigned-Shift `2^{b-f}` Dense `C_msb(X)` Packed Shamir Truncation over `M61` or `M31`.
@@ -474,15 +473,9 @@ pub fn packed_dense_cmsb_trunc(
         .map(|i| mod_add(mod_add(sh_x[i], shift_in, p), pre.sh_r_in[i], p))
         .collect();
 
-    // 2. Round 1 (King opens c = x_tilde + r):
-    let opened_c = if pre.deg_in == ctx.d {
-        ctx.open_d(&sh_c)
-    } else if pre.deg_in == 2 * ctx.d {
-        ctx.open_2d(&sh_c)
-    } else {
-        let ids: Vec<usize> = (0..=pre.deg_in).collect();
-        ctx.open_from_subset(&ids, &sh_c[..=pre.deg_in], pre.deg_in)
-    };
+    // 2. Round 1 (King opens c = x_tilde + r, SCRAPE-verified with Berlekamp-Welch fallback):
+    let opened = ctx.open_verified(&sh_c, pre.deg_in)?;
+    let opened_c = opened.slots;
 
     // 3. King encodes degree-(l-1) public polynomials C_sh(X) and C_bar_msb(X) (2 scalars/party):
     let c_sh_slots: Vec<u64> = opened_c.iter().map(|&c| c >> f).collect();
@@ -509,6 +502,7 @@ pub fn packed_dense_cmsb_trunc(
         output: HighDegreeShare::new(shares_high, ctx.deg_high()),
         opened_c,
         bar_c_msb_slots,
+        blamed_holders: opened.blamed_holders,
     })
 }
 
