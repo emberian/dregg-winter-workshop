@@ -242,8 +242,8 @@ struct state {
     bool stream = false;
     stream_state st;
     std::string worker_endpoint, miner_backend, aborted;
-    digest worker_pubkey{};
-    bool has_worker_pubkey = false;
+    digest worker_pubkey{}, pinned_worker_pubkey{};
+    bool has_worker_pubkey = false, has_pinned_worker_pubkey = false;
     uint64_t worker_last_seq = 0, receipts_verified = 0;
     std::unique_ptr<miner_link> link;
     std::map<std::string, const ggml_tensor *> public_weights; // what an in-process miner may read
@@ -429,9 +429,16 @@ miner_link & miner() {
     const bytes r = S->link->call(MSG_HELLO, o.b);
     wire_in in(r);
     S->miner_backend = in.str();
-    if (in.left >= 32) {
+    if (in.left < 32) {
+        if (S->stream || S->has_pinned_worker_pubkey || in.left > 0) {
+            abort_unsettled("truncated MSG_HELLO missing 32-byte worker_pubkey");
+        }
+    } else {
         S->worker_pubkey = in.dig();
         S->has_worker_pubkey = true;
+        if (S->has_pinned_worker_pubkey && S->worker_pubkey != S->pinned_worker_pubkey) {
+            abort_unsettled("MSG_HELLO worker_pubkey does not match DPW_WORKER_PUBKEY");
+        }
     }
     fprintf(stderr, "dark-pouw: miner %s (%s%s%s)\n", S->worker_endpoint.empty() ? "in process" : S->worker_endpoint.c_str(),
             S->miner_backend.c_str(), S->has_worker_pubkey ? ", pubkey=" : "",
@@ -1782,7 +1789,7 @@ void stream_run_group(std::vector<std::unique_ptr<routed_call>> & g) {
     if (in.left != 0) abort_unsettled("trailing bytes in a stream answer");
     worker_receipt rc;
     if (!worker_receipt::from_bytes(rbuf, sizeof(rbuf), rc)) abort_unsettled("malformed WorkerReceipt in stream answer");
-    if (S->has_worker_pubkey && rc.worker_pubkey != S->worker_pubkey) abort_unsettled("WorkerReceipt pubkey mismatch");
+    if (!S->has_worker_pubkey || rc.worker_pubkey != S->worker_pubkey) abort_unsettled("WorkerReceipt pubkey mismatch");
     if (rc.seq <= S->worker_last_seq) abort_unsettled("non-monotonic WorkerReceipt sequence number");
     if (rc.query_sha256 != sha256_bytes(o.b.data(), o.b.size())) abort_unsettled("WorkerReceipt query_sha256 mismatch");
     if (rc.b_star_sha256 != sha256_bytes(r.data() + b_star_off, b_star_len)) abort_unsettled("WorkerReceipt b_star_sha256 mismatch");
@@ -2589,6 +2596,12 @@ extern "C" __attribute__((visibility("default"))) const llama_mul_mat_hook_i * l
             else if (strcmp(scheme,"mlwe")) GGML_ABORT("DPW_SCHEME must be lpn or mlwe");
         }
         if (const char * v = getenv("DPW_WORKER_ENDPOINT")) S->worker_endpoint = v;
+        if (const char * v = getenv("DPW_WORKER_PUBKEY")) {
+            if (!parse_hex32(v, S->pinned_worker_pubkey)) {
+                GGML_ABORT("dark-pouw: DPW_WORKER_PUBKEY=%s must be 64 hex chars", v);
+            }
+            S->has_pinned_worker_pubkey = true;
+        }
         const char * unmask = getenv("DPW_UNMASK");
         // with a miner behind a link the output head stays here unless asked for
         S->head = env_int("DPW_HEAD", S->worker_endpoint.empty() && !(unmask && !strcmp(unmask, "stream")) ? 1 : 0) != 0;
