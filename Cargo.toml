@@ -61,6 +61,7 @@ members = [
     "hfhss/crates/dark-ram",
     "hfhss/crates/hfhss-wire",
     "hfhss/crates/hfhss-wire-wasm",
+    "hfhss/crates/share-fountain",
     "hfhss/crates/witness-enc",
 
     # dreggference (edition 2021)
@@ -180,6 +181,7 @@ dark-pouw = { path = "hfhss/crates/dark-pouw" }
 dark-ram = { path = "hfhss/crates/dark-ram" }
 hfhss-wire = { path = "hfhss/crates/hfhss-wire", default-features = false }
 hfhss-wire-wasm = { path = "hfhss/crates/hfhss-wire-wasm" }
+share-fountain = { path = "hfhss/crates/share-fountain" }
 witness-enc = { path = "hfhss/crates/witness-enc" }
 
 dreggference-wire = { path = "dreggference/crates/dreggference-wire", default-features = false }

@@ -27,6 +27,8 @@ use dark_3pc_core::mpc::Party;
 
 /// Native Mersenne-31 prime (`2^31 - 1`) used by `dragons-breath` / `dsig-field` droplet fleets.
 pub const M31: u64 = (1u64 << 31) - 1;
+/// Native Mersenne-61 prime (`2^61 - 1`) used by `share-fountain` packed Shamir committees.
+pub const M61: u64 = (1u64 << 61) - 1;
 
 /// Pluggable 3PC linear-projection backend over wire ring `R`.
 ///
@@ -354,6 +356,78 @@ impl<E: DropletFleetExecutor> ProjectionBackend<ZmExt2> for DropletFleetBackend<
         assert_eq!(y_mine.len(), t * desc.out_dim, "DropletFleetExecutor y_mine length mismatch");
         assert_eq!(y_held.len(), t * desc.out_dim, "DropletFleetExecutor y_held length mismatch");
         let y_zm = p.import_from_coheld_mod_checked(&y_mine, &y_held, q, true);
+        let exec_out_frac = desc.in_frac + frot + crate::layer::FQ - act_shift - scale_shift;
+        if exec_out_frac > desc.out_frac {
+            tv(p, &y_zm, desc.out_vb.saturating_sub(act_shift + scale_shift).min(58), exec_out_frac - desc.out_frac)
+        } else if exec_out_frac < desc.out_frac {
+            let up = ZmExt2::from_i128(1i128 << (desc.out_frac - exec_out_frac));
+            y_zm.scale(up)
+        } else {
+            y_zm
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------
+// Share-Fountain Packed Shamir backend seam (Regime A Cross-Token & Regime B Fused Packed StreamReinsPIRe)
+// ------------------------------------------------------------------------------------------------------
+
+/// Operating regime for a [`ShareFountainBackend`] linear projection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ShareFountainRegime {
+    /// Regime A (Distributed GPU Fleet, no FHE): Cross-`(User x MTP-Token)` uniform-share packing
+    /// (`l = min(128, U * T)`), zero GEMM repacking rounds and zero extra bytes.
+    RegimeACrossToken,
+    /// Regime B (Single Cloud GPU + FHE): Fused Algebraic Packed Query + GPU-prepacked `B*_b(alpha_i)` +
+    /// Packed BFV decryption over 58-bit Proth `Q_STREAM` (`93.3x` online reduction at `Batch = 8`).
+    RegimeBPackedStream,
+}
+
+/// Executor trait for `share-fountain` packed Shamir linear projections wired into [`ProjectionBackend`].
+pub trait ShareFountainExecutor {
+    /// Active packing / transport regime (`RegimeACrossToken` or `RegimeBPackedStream`).
+    fn regime(&self) -> ShareFountainRegime;
+
+    /// Working modulus `q` for checked `ZmExt2 <-> Z_q` bridge (`2 <= q < 2^56`, used by `RegimeACrossToken`).
+    fn modulus(&self) -> u64;
+
+    /// Quantization shifts `(act_shift, scale_shift, export_vb)` ensuring outputs stay wrap-free.
+    fn quant_params(&self, desc: ProjDescriptor) -> (u32, u32, u32);
+
+    /// Execute the secret-shared linear projection directly on 3PC authenticated `Aw<ZmExt2>` shares `x`
+    /// (`t x desc.in_dim`, unrotated at `desc.in_frac`), returning authenticated `Aw<ZmExt2>` shares of
+    /// `H_block(signs * x) * W^T` at scale `desc.in_frac + frot + FQ - act_shift - scale_shift` with
+    /// ZERO cleartext openings of `x` or `y`.
+    fn project_shares(
+        &mut self,
+        p: &mut Party,
+        desc: ProjDescriptor,
+        proj: &ProjR,
+        x: &Aw<ZmExt2>,
+        t: usize,
+    ) -> Aw<ZmExt2>;
+}
+
+/// Checked `share-fountain` [`ProjectionBackend`] adapter over `ZmExt2`:
+/// bridges Bonsai trunk/MTP/LM-head projections into either Regime A (Cross-`(User x MTP-Token)` uniform-share
+/// matvec with zero GEMM repacking) or Regime B (Fused Algebraic Packed `StreamReinsPIRe` over 58-bit `Q_STREAM`
+/// with masked `ZmExt2 <-> M61` share conversions and zero cleartext openings).
+pub struct ShareFountainBackend<E> {
+    pub executor: E,
+}
+
+impl<E> ShareFountainBackend<E> {
+    pub fn new(executor: E) -> Self {
+        Self { executor }
+    }
+}
+
+impl<E: ShareFountainExecutor> ProjectionBackend<ZmExt2> for ShareFountainBackend<E> {
+    fn project(&mut self, p: &mut Party, desc: ProjDescriptor, proj: &ProjR, x: &Aw<ZmExt2>, t: usize) -> Aw<ZmExt2> {
+        let frot = desc.hadamard_block.trailing_zeros() / 2;
+        let (act_shift, scale_shift, _export_vb) = self.executor.quant_params(desc);
+        let y_zm = self.executor.project_shares(p, desc, proj, x, t);
+        assert_eq!(y_zm.len(), t * desc.out_dim, "ShareFountainExecutor output length mismatch");
         let exec_out_frac = desc.in_frac + frot + crate::layer::FQ - act_shift - scale_shift;
         if exec_out_frac > desc.out_frac {
             tv(p, &y_zm, desc.out_vb.saturating_sub(act_shift + scale_shift).min(58), exec_out_frac - desc.out_frac)
