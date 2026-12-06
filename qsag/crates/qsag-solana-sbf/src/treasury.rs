@@ -35,7 +35,23 @@ impl Keccak256Oracle for SolKeccak256 {
             ptr: data.as_ptr(),
             len: data.len() as u64,
         };
-        let mut out = [0u8; 32];
+        let mut out = core::mem::MaybeUninit::<[u8; 32]>::uninit();
+        unsafe {
+            pinocchio::syscalls::sol_keccak256(
+                (&slice as *const SolSlice).cast::<u8>(),
+                1,
+                out.as_mut_ptr().cast::<u8>(),
+            );
+            out.assume_init()
+        }
+    }
+
+    #[inline(always)]
+    fn keccak256_into(&self, data: &[u8], out: &mut [u8; 32]) {
+        let slice = SolSlice {
+            ptr: data.as_ptr(),
+            len: data.len() as u64,
+        };
         unsafe {
             pinocchio::syscalls::sol_keccak256(
                 (&slice as *const SolSlice).cast::<u8>(),
@@ -43,7 +59,81 @@ impl Keccak256Oracle for SolKeccak256 {
                 out.as_mut_ptr(),
             );
         }
-        out
+    }
+
+    #[inline(always)]
+    fn keccak256_chain_steps<
+        const BUF_LEN: usize,
+        const NODE_OFF: usize,
+        const NODE_LEN: usize,
+    >(
+        &self,
+        buf0: &mut [u8; BUF_LEN],
+        buf1: &mut [u8; BUF_LEN],
+        start_step: usize,
+        end_step: usize,
+        ep_dst: &mut [u8; NODE_LEN],
+    ) {
+        const {
+            assert!(NODE_OFF >= 16);
+            assert!(NODE_LEN <= 32);
+            assert!(NODE_OFF + 32 <= BUF_LEN);
+        }
+        let input_len = NODE_OFF + NODE_LEN;
+        let s0 = SolSlice {
+            ptr: buf0.as_ptr(),
+            len: input_len as u64,
+        };
+        let s1 = SolSlice {
+            ptr: buf1.as_ptr(),
+            len: input_len as u64,
+        };
+        let s0_ptr = (&s0 as *const SolSlice).cast::<u8>();
+        let s1_ptr = (&s1 as *const SolSlice).cast::<u8>();
+        let mut step = start_step;
+        unsafe {
+            let b0_step = buf0.as_mut_ptr().add(12).cast::<u32>();
+            let b1_step = buf1.as_mut_ptr().add(12).cast::<u32>();
+            let out0 = buf0.as_mut_ptr().add(NODE_OFF);
+            let out1 = buf1.as_mut_ptr().add(NODE_OFF);
+            if NODE_LEN == 32 && step < end_step {
+                while step.wrapping_add(2) < end_step {
+                    core::ptr::write_unaligned(b0_step, step as u32);
+                    pinocchio::syscalls::sol_keccak256(s0_ptr, 1, out1);
+                    let step1 = step.wrapping_add(1);
+                    core::ptr::write_unaligned(b1_step, step1 as u32);
+                    pinocchio::syscalls::sol_keccak256(s1_ptr, 1, out0);
+                    step = step.wrapping_add(2);
+                }
+                if step.wrapping_add(1) == end_step {
+                    core::ptr::write_unaligned(b0_step, step as u32);
+                    pinocchio::syscalls::sol_keccak256(s0_ptr, 1, ep_dst.as_mut_ptr());
+                } else {
+                    core::ptr::write_unaligned(b0_step, step as u32);
+                    pinocchio::syscalls::sol_keccak256(s0_ptr, 1, out1);
+                    let step1 = step.wrapping_add(1);
+                    core::ptr::write_unaligned(b1_step, step1 as u32);
+                    pinocchio::syscalls::sol_keccak256(s1_ptr, 1, ep_dst.as_mut_ptr());
+                }
+                return;
+            }
+            let mut in_buf1 = false;
+            while step.wrapping_add(1) < end_step {
+                core::ptr::write_unaligned(b0_step, step as u32);
+                pinocchio::syscalls::sol_keccak256(s0_ptr, 1, out1);
+                let step1 = step.wrapping_add(1);
+                core::ptr::write_unaligned(b1_step, step1 as u32);
+                pinocchio::syscalls::sol_keccak256(s1_ptr, 1, out0);
+                step = step.wrapping_add(2);
+            }
+            if step < end_step {
+                core::ptr::write_unaligned(b0_step, step as u32);
+                pinocchio::syscalls::sol_keccak256(s0_ptr, 1, out1);
+                in_buf1 = true;
+            }
+            let src = if in_buf1 { out1 } else { out0 };
+            core::ptr::copy_nonoverlapping(src, ep_dst.as_mut_ptr(), NODE_LEN);
+        }
     }
 }
 
@@ -223,19 +313,30 @@ fn spend_atomic_1tx(
     recipient: &mut AccountView,
     data: &[u8],
 ) -> ProgramResult {
-    account(vault, id, VAULT_BYTES, VAULT_MAGIC)?;
+    if !vault.owned_by(id) || vault.data_len() != VAULT_BYTES {
+        return Err(STATE);
+    }
     if recipient.address() == vault.address() {
         return Err(BAD);
     }
-    let profile = vault.try_borrow()?[VAULT_PROFILE];
+    if data.len() < 12 {
+        return Err(BAD);
+    }
+    let vault_addr = *vault.address().as_array();
+    let recipient_addr = *recipient.address().as_array();
+    let vault_lamports = vault.lamports();
+    let mut v = vault.try_borrow_mut()?;
+    if !v.starts_with(VAULT_MAGIC) {
+        return Err(STATE);
+    }
+    let profile = v[VAULT_PROFILE];
     let sig_len = atomic_sig_bytes(profile).ok_or(BAD)?;
     if data.len() != 8 + sig_len {
         return Err(BAD);
     }
 
     let amount = u64::from_le_bytes(*field(data, 0));
-    let remaining = vault
-        .lamports()
+    let remaining = vault_lamports
         .checked_sub(amount)
         .ok_or(ProgramError::InsufficientFunds)?;
     if remaining < Rent::get()?.try_minimum_balance(VAULT_BYTES)? {
@@ -247,10 +348,6 @@ fn spend_atomic_1tx(
     if (leaf as usize) >= MAX_LEAVES {
         return Err(ProgramError::Custom(ERR_LEAF));
     }
-
-    let vault_addr = *vault.address().as_array();
-    let recipient_addr = *recipient.address().as_array();
-    let mut v = vault.try_borrow_mut()?;
     let mut latch = load_latch(&v)?;
     if u64::from(leaf) < latch.next_epoch {
         return Err(ProgramError::Custom(ERR_LEAF));

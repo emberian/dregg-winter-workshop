@@ -58,7 +58,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use qsag_verified::BeltLatchKernel;
 
-use crate::sponge::keccak::{Cshake256Xof, cshake256_32_multi_frame};
+use crate::sponge::keccak::{Cshake256Xof, SHAKE256_RATE_BYTES, cshake256_32_multi_frame};
 use crate::wipe::{ct_eq_bytes32, wipe_bytes32};
 
 /// Largest permitted forward jump in sequential wallet mode.
@@ -122,10 +122,44 @@ pub const BELT_LATCH_MAX_STATE_BYTES: usize = 8 + 8 + 1 + 8 + 32 + 32 + 4 + MAX_
 
 #[inline]
 fn wal_state_tag(body: &[u8]) -> [u8; 32] {
-    let mut xof = Cshake256Xof::from_static_midstate(WAL_STATE_MIDSTATE);
-    xof.absorb(body);
+    // Public WAL integrity tag `cSHAKE256("QSAG.BELT.LATCH.WAL/v1", body)[..32]`.
+    // Absorbs directly into the precomputed midstate in 8-byte lanes with no extra
+    // 136-byte staging buffer or secret-wipe overhead on public framing bytes.
+    let mut state = WAL_STATE_MIDSTATE;
+    let mut rem = body;
+    while rem.len() >= SHAKE256_RATE_BYTES {
+        let (block, rest) = rem.split_at(SHAKE256_RATE_BYTES);
+        let (chunks, _) = block.as_chunks::<8>();
+        let mut i = 0usize;
+        while i < chunks.len() {
+            state[i] ^= u64::from_le_bytes(chunks[i]);
+            i = i.wrapping_add(1);
+        }
+        qsag_accel::keccak::keccak_f1600(&mut state);
+        rem = rest;
+    }
+    let (chunks, tail) = rem.as_chunks::<8>();
+    let mut lane = 0usize;
+    while lane < chunks.len() {
+        state[lane] ^= u64::from_le_bytes(chunks[lane]);
+        lane = lane.wrapping_add(1);
+    }
+    let mut last = [0u8; 8];
+    let mut j = 0usize;
+    while j < tail.len() {
+        last[j] = tail[j];
+        j = j.wrapping_add(1);
+    }
+    last[tail.len()] = 0x04;
+    state[lane] ^= u64::from_le_bytes(last);
+    state[SHAKE256_RATE_BYTES / 8 - 1] ^= 0x8000_0000_0000_0000;
+    qsag_accel::keccak::keccak_f1600(&mut state);
+
     let mut out = [0u8; 32];
-    xof.squeeze(&mut out);
+    out[0..8].copy_from_slice(&state[0].to_le_bytes());
+    out[8..16].copy_from_slice(&state[1].to_le_bytes());
+    out[16..24].copy_from_slice(&state[2].to_le_bytes());
+    out[24..32].copy_from_slice(&state[3].to_le_bytes());
     out
 }
 
@@ -256,12 +290,22 @@ impl BeltLatchFixedState {
             out[25..57].copy_from_slice(&self.record.msg_digest);
             out[57..89].copy_from_slice(&self.record.retry_salt);
             out[89..93].copy_from_slice(&(digits_len as u32).to_be_bytes());
-            let mut flat = [0u8; MAX_TARGET_SUM_DIGITS];
-            flat[0..32].copy_from_slice(&self.record.digits.row0);
-            flat[32..64].copy_from_slice(&self.record.digits.row1);
-            flat[64..96].copy_from_slice(&self.record.digits.row2);
-            flat[96..128].copy_from_slice(&self.record.digits.row3);
-            out[93..93 + digits_len].copy_from_slice(&flat[..digits_len]);
+            if digits_len > 0 {
+                let mut written = 0usize;
+                let rows = [
+                    &self.record.digits.row0,
+                    &self.record.digits.row1,
+                    &self.record.digits.row2,
+                    &self.record.digits.row3,
+                ];
+                let mut r = 0usize;
+                while written < digits_len {
+                    let take = (digits_len - written).min(32);
+                    out[93 + written..93 + written + take].copy_from_slice(&rows[r][..take]);
+                    written = written.wrapping_add(take);
+                    r = r.wrapping_add(1);
+                }
+            }
         }
         let tag = wal_state_tag(&out[..body_len]);
         out[body_len..total_len].copy_from_slice(&tag);
@@ -304,7 +348,11 @@ impl BeltLatchFixedState {
                         epoch,
                         msg_digest,
                         retry_salt,
-                        digits: kernel_digits(&rest[76..]),
+                        digits: if len == 0 {
+                            Self::new_empty().record.digits
+                        } else {
+                            kernel_digits(&rest[76..])
+                        },
                     },
                 })
             }
@@ -350,7 +398,11 @@ impl BeltLatchFixedState {
             BeltLatchKernel::recover(capacity, jump_next, self.has_in_flight, self.record)
                 .map_err(kernel_error)?
         };
-        let digits = kernel_digits(target_sum_digits);
+        let digits = if target_sum_digits.is_empty() {
+            Self::new_empty().record.digits
+        } else {
+            kernel_digits(target_sum_digits)
+        };
         let (committed, outcome) = kernel.bind(qsag_verified::BeltLatchBindRequest {
             epoch: slot,
             msg_digest: *msg_digest,

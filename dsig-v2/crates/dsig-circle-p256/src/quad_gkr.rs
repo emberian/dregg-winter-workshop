@@ -4,20 +4,19 @@
 //!
 //! Each layer `j` defines `V_j[g] = sum_{(g, u, v, c) in entries} c * V_{j+1}[u] * V_{j+1}[v]`.
 //! Layer `0` is the output layer whose entries must all vanish (`V_0 == 0`). Layer `D` is the
-//! committed input layer `V_D` (`2^log_deg` `Fp256` entries), whose low `PAD_SLOTS = 1024` entries
-//! are uniform MDS pads, slot `ONE_WIRE = 1024` is pinned to `1`, followed by witness entries and
+//! committed input layer `V_D` (`2^log_deg` `Fp256` entries), whose low `PAD_SLOTS` entries
+//! are uniform MDS pads, slot `ONE_WIRE` is pinned to `1`, followed by witness entries and
 //! finally the GKR mask entries checked via linear weights in the single `CircleBaseFold` opening.
 
+use dsig_field::par;
 use dsig_field::rng::XofRng;
 use dsig_field::Transcript;
 
 use crate::basefold::PAD_SLOTS;
-use dsig_field::par;
-
-use crate::circle::{PAR_MIN_PAIRS, eq_table, eq_table_scaled, fold_scalar_step};
+use crate::circle::{PAR_MIN_PAIRS, eq_table, eq_table_scaled, fold_scalar_in_place};
 use crate::fp256::{CircleScalar, Fp256};
 
-/// Input-layer index holding the pinned constant `1` (just above the `1024` MDS pad slots).
+/// Input-layer index holding the pinned constant `1` (just above the MDS pad slots).
 pub const ONE_WIRE: usize = PAD_SLOTS;
 
 /// One sparse quadratic term `V_out[out] += coeff * V_in[left] * V_in[right]`.
@@ -53,9 +52,126 @@ impl QuadLayer {
         debug_assert_eq!(v_in.len(), self.in_len());
         let mut out = vec![Fp256::ZERO; self.out_len()];
         for e in &self.entries {
-            out[e.out as usize] += e.coeff * v_in[e.left as usize] * v_in[e.right as usize];
+            let prod = v_in[e.left as usize] * v_in[e.right as usize];
+            if e.coeff == Fp256::ONE {
+                out[e.out as usize] += prod;
+            } else if e.coeff == Fp256::NEG_ONE {
+                out[e.out as usize] -= prod;
+            } else {
+                out[e.out as usize] += e.coeff * prod;
+            }
         }
         out
+    }
+}
+
+/// Internal abstraction allowing precompiled static/parametric circuits to drive Quad-GKR
+/// without materializing `Vec<QuadEntry>` on every prove/verify.
+pub(crate) trait QuadLayerOps {
+    fn log_out(&self) -> usize;
+    fn log_in(&self) -> usize;
+    fn accumulate_phase1<S: CircleScalar>(&self, w_g: &[S], v_next_base: &[Fp256], a_tbl: &mut [S]);
+    fn accumulate_phase2<S: CircleScalar>(&self, w_g: &[S], eq_u: &[S], h_tbl: &mut [S]);
+    fn eval_c_uv<S: CircleScalar>(&self, w_g: &[S], eq_u: &[S], eq_v: &[S]) -> S;
+}
+
+impl QuadLayerOps for QuadLayer {
+    #[inline]
+    fn log_out(&self) -> usize {
+        self.log_out
+    }
+    #[inline]
+    fn log_in(&self) -> usize {
+        self.log_in
+    }
+
+    fn accumulate_phase1<S: CircleScalar>(&self, w_g: &[S], v_next_base: &[Fp256], a_tbl: &mut [S]) {
+        let entries = &self.entries;
+        let mut i = 0;
+        while i < entries.len() {
+            let out = entries[i].out;
+            let wg = w_g[out as usize];
+            while i < entries.len() && entries[i].out == out {
+                let left = entries[i].left;
+                let mut v_sum = Fp256::ZERO;
+                while i < entries.len() && entries[i].out == out && entries[i].left == left {
+                    let e = &entries[i];
+                    let vr = v_next_base[e.right as usize];
+                    if !vr.is_zero() {
+                        if e.coeff == Fp256::ONE {
+                            v_sum += vr;
+                        } else if e.coeff == Fp256::NEG_ONE {
+                            v_sum -= vr;
+                        } else {
+                            v_sum += e.coeff * vr;
+                        }
+                    }
+                    i += 1;
+                }
+                if !v_sum.is_zero() {
+                    if v_sum == Fp256::ONE {
+                        a_tbl[left as usize] += wg;
+                    } else if v_sum == Fp256::NEG_ONE {
+                        a_tbl[left as usize] -= wg;
+                    } else {
+                        a_tbl[left as usize] += wg.mul_base(v_sum);
+                    }
+                }
+            }
+        }
+    }
+
+    fn accumulate_phase2<S: CircleScalar>(&self, w_g: &[S], eq_u: &[S], h_tbl: &mut [S]) {
+        let entries = &self.entries;
+        let mut i = 0;
+        while i < entries.len() {
+            let out = entries[i].out;
+            let wg = w_g[out as usize];
+            while i < entries.len() && entries[i].out == out {
+                let left = entries[i].left;
+                let w_ol = wg * eq_u[left as usize];
+                while i < entries.len() && entries[i].out == out && entries[i].left == left {
+                    let e = &entries[i];
+                    if e.coeff == Fp256::ONE {
+                        h_tbl[e.right as usize] += w_ol;
+                    } else if e.coeff == Fp256::NEG_ONE {
+                        h_tbl[e.right as usize] -= w_ol;
+                    } else {
+                        h_tbl[e.right as usize] += w_ol.mul_base(e.coeff);
+                    }
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    fn eval_c_uv<S: CircleScalar>(&self, w_g: &[S], eq_u: &[S], eq_v: &[S]) -> S {
+        let entries = &self.entries;
+        let mut total = S::wide_zero();
+        let mut i = 0;
+        while i < entries.len() {
+            let out = entries[i].out;
+            let mut out_acc = S::wide_zero();
+            while i < entries.len() && entries[i].out == out {
+                let left = entries[i].left;
+                let mut r_acc = S::ZERO;
+                while i < entries.len() && entries[i].out == out && entries[i].left == left {
+                    let e = &entries[i];
+                    let ev = eq_v[e.right as usize];
+                    if e.coeff == Fp256::ONE {
+                        r_acc += ev;
+                    } else if e.coeff == Fp256::NEG_ONE {
+                        r_acc -= ev;
+                    } else {
+                        r_acc += ev.mul_base(e.coeff);
+                    }
+                    i += 1;
+                }
+                S::wide_add_prod(&mut out_acc, eq_u[left as usize], r_acc);
+            }
+            S::wide_add_prod(&mut total, w_g[out as usize], S::wide_reduce(out_acc));
+        }
+        S::wide_reduce(total)
     }
 }
 
@@ -88,17 +204,14 @@ impl QuadProgram {
         vals
     }
 
-    /// Total number of `S` mask scalars required across all layers:
-    /// * For each internal layer `j = 1..D`: `2` scalars `(a_j, b_j)` for `V'_j`;
-    /// * For each layer `j = 0..D`: Phase-1 mask `M_{j,1}` (`1 + 2*n_in + rand`) and Phase-2 mask
-    ///   `M_{j,2}` (`1 + 2*n_in + rand`), where `rand = (j + 1 < D)`.
+    /// Total number of `S` mask scalars required across all layers.
     pub fn mask_scalar_count(&self) -> usize {
         let d = self.layers.len();
         let mut total = 0usize;
         for (j, layer) in self.layers.iter().enumerate() {
             let has_rand = j + 1 < d;
             if has_rand {
-                total += 2; // (a_{j+1}, b_{j+1})
+                total += 2;
             }
             let per_phase = 1 + 2 * layer.log_in + usize::from(has_rand);
             total += 2 * per_phase;
@@ -118,11 +231,16 @@ pub struct MaskLayout {
 
 impl MaskLayout {
     pub fn compute<S: CircleScalar>(prog: &QuadProgram, base_slot: usize) -> Self {
-        let d = prog.layers.len();
+        let log_ins: Vec<usize> = prog.layers.iter().map(|l| l.log_in).collect();
+        Self::compute_from_log_ins::<S>(&log_ins, base_slot)
+    }
+
+    pub(crate) fn compute_from_log_ins<S: CircleScalar>(log_ins: &[usize], base_slot: usize) -> Self {
+        let d = log_ins.len();
         let stride = S::BASE_SLOTS;
         let mut cur = base_slot;
         let mut layers = Vec::with_capacity(d);
-        for (j, layer) in prog.layers.iter().enumerate() {
+        for (j, &log_in) in log_ins.iter().enumerate() {
             let has_rand = j + 1 < d;
             let rand_slot = if has_rand {
                 let s = cur;
@@ -131,7 +249,7 @@ impl MaskLayout {
             } else {
                 None
             };
-            let per_phase = 1 + 2 * layer.log_in + usize::from(has_rand);
+            let per_phase = 1 + 2 * log_in + usize::from(has_rand);
             let p1 = cur;
             cur += per_phase * stride;
             let p2 = cur;
@@ -263,7 +381,7 @@ impl<S: CircleScalar> LibraMask<S> {
 fn pow2_scalar<S: CircleScalar>(exp: usize) -> S {
     let mut acc = Fp256::ONE;
     for _ in 0..exp {
-        acc = acc.double();
+        acc = acc.double_fast();
     }
     S::from_base(acc)
 }
@@ -286,8 +404,6 @@ fn eval_deg3<S: CircleScalar>(p0: S, p1: S, p2: S, p3: S, r: S) -> S {
     let inv2 = S::from_base(Fp256::INV2);
     const INV6: Fp256 = Fp256::from_u64(6).inverse();
     let inv6 = S::from_base(INV6);
-    // Lagrange basis at {0, 1, 2, 3}:
-    // L0 = -(r-1)(r-2)(r-3)/6, L1 = r(r-2)(r-3)/2, L2 = -r(r-1)(r-3)/2, L3 = r(r-1)(r-2)/6
     let rm1 = r - one;
     let rm2 = r - two;
     let rm3 = r - three;
@@ -314,16 +430,26 @@ impl<S: CircleScalar> QuadGkrMasks<S> {
         input: &mut [Fp256],
         rng: &mut XofRng,
     ) -> Result<Self, GkrError> {
-        let layout = MaskLayout::compute::<S>(prog, base_slot);
+        let log_ins: Vec<usize> = prog.layers.iter().map(|l| l.log_in).collect();
+        Self::sample_and_write_log_ins(&log_ins, base_slot, input, rng)
+    }
+
+    pub(crate) fn sample_and_write_log_ins(
+        log_ins: &[usize],
+        base_slot: usize,
+        input: &mut [Fp256],
+        rng: &mut XofRng,
+    ) -> Result<Self, GkrError> {
+        let layout = MaskLayout::compute_from_log_ins::<S>(log_ins, base_slot);
         if base_slot + layout.total_base_slots > input.len() {
             return Err(GkrError::MaskBudget);
         }
-        let d = prog.layers.len();
+        let d = log_ins.len();
         let stride = S::BASE_SLOTS;
         let mut rand_ab = Vec::with_capacity(d);
         let mut phase1 = Vec::with_capacity(d);
         let mut phase2 = Vec::with_capacity(d);
-        for (j, layer) in prog.layers.iter().enumerate() {
+        for (j, &log_in) in log_ins.iter().enumerate() {
             let has_rand = j + 1 < d;
             let (r_slot, p1_slot, p2_slot) = layout.layers[j];
             if let Some(rs) = r_slot {
@@ -335,8 +461,8 @@ impl<S: CircleScalar> QuadGkrMasks<S> {
             } else {
                 rand_ab.push(None);
             }
-            let m1 = LibraMask::sample(layer.log_in, has_rand, rng);
-            let m2 = LibraMask::sample(layer.log_in, has_rand, rng);
+            let m1 = LibraMask::sample(log_in, has_rand, rng);
+            let m2 = LibraMask::sample(log_in, has_rand, rng);
             m1.write_into(p1_slot, input);
             m2.write_into(p2_slot, input);
             phase1.push(m1);
@@ -399,22 +525,27 @@ impl<S: CircleScalar> QuadGkrProof<S> {
     }
 
     pub fn read_bytes(input: &mut &[u8], prog: &QuadProgram) -> Option<Self> {
+        let log_ins: Vec<usize> = prog.layers.iter().map(|l| l.log_in).collect();
+        Self::read_bytes_log_ins(input, &log_ins)
+    }
+
+    pub(crate) fn read_bytes_log_ins(input: &mut &[u8], log_ins: &[usize]) -> Option<Self> {
         if input.len() < 2 {
             return None;
         }
         let d = u16::from_le_bytes(input[..2].try_into().ok()?) as usize;
         *input = &input[2..];
-        if d != prog.layers.len() {
+        if d != log_ins.len() {
             return None;
         }
         let mut layers = Vec::with_capacity(d);
-        for (j, layer) in prog.layers.iter().enumerate() {
+        for (j, &log_in) in log_ins.iter().enumerate() {
             let has_rand = j + 1 < d;
             let s1 = S::read_bytes(input)?;
-            let phase1 = Self::read_phase(input, layer.log_in, has_rand)?;
+            let phase1 = Self::read_phase(input, log_in, has_rand)?;
             let y_u = S::read_bytes(input)?;
             let s2 = S::read_bytes(input)?;
-            let phase2 = Self::read_phase(input, layer.log_in, has_rand)?;
+            let phase2 = Self::read_phase(input, log_in, has_rand)?;
             let y_v = S::read_bytes(input)?;
             layers.push(QuadLayerProof { s1, phase1, y_u, s2, phase2, y_v });
         }
@@ -451,17 +582,18 @@ pub enum GkrError {
 }
 
 /// Output of `prove` / `verify`: the single combined linear query `<V_D, weights> = claim`
-/// to discharge via `CircleBaseFold` (combining the input-layer evaluation claim, `V_D[ONE_WIRE] = 1`,
-/// and every GKR mask linear relation with powers of a fresh random challenge `eta`).
+/// to discharge via `CircleBaseFold`.
 pub struct FinalLinearClaim<S: CircleScalar> {
     pub weights: Vec<S>,
     pub claim: S,
 }
 
-/// Run one masked sumcheck phase for `sum_x F(x) * V'(x) + M(x) = total_claim`.
+/// Run one masked sumcheck phase for `sum_x F(x) * V'(x) + M(x) = total_claim`, taking
+/// base-field `v_base: &[Fp256]` directly so Round 0 uses `wide_add_prod_base` with zero initial
+/// `Vec<S>` conversion/cloning, and Rounds 1+ fold in-place with lazy `WideAcc`.
 fn prove_phase<S: CircleScalar>(
     mut f_tbl: Vec<S>,
-    mut v_tbl: Vec<S>,
+    v_base: &[Fp256],
     rand_ab: Option<[S; 2]>,
     mask: &LibraMask<S>,
     mut claim: S,
@@ -470,14 +602,14 @@ fn prove_phase<S: CircleScalar>(
 ) -> Result<(PhaseSumcheckProof<S>, Vec<S>, S, S), GkrError> {
     let n = mask.c1.len();
     debug_assert_eq!(f_tbl.len(), 1usize << n);
-    debug_assert_eq!(v_tbl.len(), 1usize << n);
+    debug_assert_eq!(v_base.len(), 1usize << n);
+    debug_assert!(n >= 1 && n <= 24);
 
     let mut deg2_rounds = Vec::with_capacity(n);
     let mut challenges = Vec::with_capacity(n);
     let mut prefix_m = mask.m0;
 
-    // Suffix sums `suffix_sums[k] = sum_{t > k} (c1[t] + c2[t]) (+ c3_last)`, `0` at `k = n - 1`.
-    let mut suffix_sums = vec![S::ZERO; n];
+    let mut suffix_sums = [S::ZERO; 24];
     for k in (0..n).rev() {
         if k == n - 1 {
             suffix_sums[k] = S::ZERO;
@@ -494,6 +626,7 @@ fn prove_phase<S: CircleScalar>(
 
     let mut last_cubic = None;
     let mut final_v_eval = S::ZERO;
+    let mut v_tbl: Vec<S> = Vec::new();
 
     for k in 0..n {
         let rem = n - 1 - k;
@@ -522,17 +655,62 @@ fn prove_phase<S: CircleScalar>(
         let mut p3 = if k == n - 1 && rand_ab.is_some() { m_at(three) } else { S::ZERO };
 
         if k < n - 1 || rand_ab.is_none() {
-            let (s0, s1, s2) = par::fold_range(
-                f_tbl.len() / 2,
-                PAR_MIN_PAIRS,
-                || (S::ZERO, S::ZERO, S::ZERO),
-                |(s0, s1, s2), i| {
-                    let (f0, f1) = (f_tbl[2 * i], f_tbl[2 * i + 1]);
-                    let (v0, v1) = (v_tbl[2 * i], v_tbl[2 * i + 1]);
-                    (s0 + f0 * v0, s1 + f1 * v1, s2 + (f1 + f1 - f0) * (v1 + v1 - v0))
-                },
-                |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2),
-            );
+            let pairs = f_tbl.len() / 2;
+            let (s0, s1, s2) = if k == 0 {
+                // Round 0: base-field `v_base` + lazy `WideAcc`!
+                let (a0, a1, a2) = par::fold_range(
+                    pairs,
+                    PAR_MIN_PAIRS,
+                    || (S::wide_zero(), S::wide_zero(), S::wide_zero()),
+                    |(mut a0, mut a1, mut a2), i| {
+                        let i0 = 2 * i;
+                        let i1 = i0 + 1;
+                        let (f0, f1) = (f_tbl[i0], f_tbl[i1]);
+                        let (v0, v1) = (v_base[i0], v_base[i1]);
+                        if !v0.is_zero() {
+                            S::wide_add_prod_base(&mut a0, f0, v0);
+                        }
+                        if !v1.is_zero() {
+                            S::wide_add_prod_base(&mut a1, f1, v1);
+                        }
+                        let v2 = v1.double_fast() - v0;
+                        if !v2.is_zero() {
+                            S::wide_add_prod_base(&mut a2, f1.double() - f0, v2);
+                        }
+                        (a0, a1, a2)
+                    },
+                    |mut x, y| {
+                        S::wide_merge(&mut x.0, &y.0);
+                        S::wide_merge(&mut x.1, &y.1);
+                        S::wide_merge(&mut x.2, &y.2);
+                        x
+                    },
+                );
+                (S::wide_reduce(a0), S::wide_reduce(a1), S::wide_reduce(a2))
+            } else {
+                let (a0, a1, a2) = par::fold_range(
+                    pairs,
+                    PAR_MIN_PAIRS,
+                    || (S::wide_zero(), S::wide_zero(), S::wide_zero()),
+                    |(mut a0, mut a1, mut a2), i| {
+                        let i0 = 2 * i;
+                        let i1 = i0 + 1;
+                        let (f0, f1) = (f_tbl[i0], f_tbl[i1]);
+                        let (v0, v1) = (v_tbl[i0], v_tbl[i1]);
+                        S::wide_add_prod(&mut a0, f0, v0);
+                        S::wide_add_prod(&mut a1, f1, v1);
+                        S::wide_add_prod(&mut a2, f1.double() - f0, v1.double() - v0);
+                        (a0, a1, a2)
+                    },
+                    |mut x, y| {
+                        S::wide_merge(&mut x.0, &y.0);
+                        S::wide_merge(&mut x.1, &y.1);
+                        S::wide_merge(&mut x.2, &y.2);
+                        x
+                    },
+                );
+                (S::wide_reduce(a0), S::wide_reduce(a1), S::wide_reduce(a2))
+            };
             p0 += s0;
             p1 += s1;
             p2 += s2;
@@ -545,10 +723,24 @@ fn prove_phase<S: CircleScalar>(
             challenges.push(r);
             claim = eval_deg2(p0, p1, p2, r);
             prefix_m += mask.c1[k] * r + mask.c2[k] * r.square();
-            f_tbl = fold_scalar_step(&f_tbl, r);
-            v_tbl = fold_scalar_step(&v_tbl, r);
-            if k == n - 1 {
-                final_v_eval = v_tbl[0];
+            if k == 0 {
+                if n == 1 {
+                    final_v_eval = S::from_base(v_base[0]) + r.mul_base(v_base[1] - v_base[0]);
+                } else {
+                    fold_scalar_in_place(&mut f_tbl, r);
+                    v_tbl = Vec::with_capacity(pairs);
+                    for i in 0..pairs {
+                        let v0 = v_base[2 * i];
+                        let v1 = v_base[2 * i + 1];
+                        v_tbl.push(S::from_base(v0) + r.mul_base(v1 - v0));
+                    }
+                }
+            } else {
+                fold_scalar_in_place(&mut f_tbl, r);
+                fold_scalar_in_place(&mut v_tbl, r);
+                if k == n - 1 {
+                    final_v_eval = v_tbl[0];
+                }
             }
         } else {
             // Final round with randomized layer `V'(X) = v0 + X*(v1 - v0) + X*(1 - X)*R_const`.
@@ -556,7 +748,11 @@ fn prove_phase<S: CircleScalar>(
             let r0_val = if n > 1 { challenges[0] } else { S::ZERO };
             let r_const = a + b * r0_val;
             let (f0, f1) = (f_tbl[0], f_tbl[1]);
-            let (v0, v1) = (v_tbl[0], v_tbl[1]);
+            let (v0, v1) = if k == 0 {
+                (S::from_base(v_base[0]), S::from_base(v_base[1]))
+            } else {
+                (v_tbl[0], v_tbl[1])
+            };
             let df = f1 - f0;
             let dv = v1 - v0;
             let eval_fv = |x: S| -> S {
@@ -642,7 +838,6 @@ impl<S: CircleScalar> LinearBatch<S> {
 
 /// Recorded mask linear relation to fold into the single final `CircleBaseFold` query.
 enum MaskRelation<S: CircleScalar> {
-    /// `sum_u M(u) - rand_offset = s1`
     Phase1Sum {
         layer_idx: usize,
         s1: S,
@@ -650,31 +845,36 @@ enum MaskRelation<S: CircleScalar> {
         prev_rand_coeff_a: S,
         prev_rand_coeff_b: S,
     },
-    /// `sum_v M2(v) - M1(u*) = s2`
     Phase2Sum { layer_idx: usize, u_star: Vec<S>, s2: S },
-    /// `M2(v*) = rhs`
     Phase2Eval { layer_idx: usize, v_star: Vec<S>, rhs: S },
 }
 
-/// Prove all layers of `prog` in zero knowledge, returning `(QuadGkrProof, FinalLinearClaim)`
-/// to be opened against the committed `V_D`.
+/// Prove all layers of `prog` in zero knowledge, returning `(QuadGkrProof, FinalLinearClaim)`.
 pub fn prove<S: CircleScalar>(
     prog: &QuadProgram,
     layer_vals: &[Vec<Fp256>],
     masks: &QuadGkrMasks<S>,
     t: &mut Transcript,
 ) -> Result<(QuadGkrProof<S>, FinalLinearClaim<S>), GkrError> {
-    let d = prog.layers.len();
+    prove_layers(prog.one_wire, &prog.layers, layer_vals, masks, t)
+}
+
+pub(crate) fn prove_layers<S: CircleScalar, L: QuadLayerOps>(
+    one_wire: usize,
+    layers: &[L],
+    layer_vals: &[Vec<Fp256>],
+    masks: &QuadGkrMasks<S>,
+    t: &mut Transcript,
+) -> Result<(QuadGkrProof<S>, FinalLinearClaim<S>), GkrError> {
+    let d = layers.len();
     if layer_vals.len() != d + 1 {
         return Err(GkrError::Shape);
     }
-    // Verify layer 0 is identically zero.
     if layer_vals[0].iter().any(|x| !x.is_zero()) {
         return Err(GkrError::NonZeroOutput);
     }
 
-    // Draw initial random output evaluation point `r_0` (`claim_0 = 0`).
-    let r0: Vec<S> = (0..prog.layers[0].log_out).map(|_| S::sample_transcript(t)).collect();
+    let r0: Vec<S> = (0..layers[0].log_out()).map(|_| S::sample_transcript(t)).collect();
     let mut cur_p = r0;
     let mut cur_q: Option<Vec<S>> = None;
     let mut cur_alpha = S::ONE;
@@ -684,11 +884,10 @@ pub fn prove<S: CircleScalar>(
     let mut layer_proofs = Vec::with_capacity(d);
     let mut relations = Vec::with_capacity(3 * d);
 
-    for (j, layer) in prog.layers.iter().enumerate() {
+    for (j, layer) in layers.iter().enumerate() {
         let v_next_base = &layer_vals[j + 1];
-        let v_next: Vec<S> = v_next_base.iter().copied().map(S::from_base).collect();
+        let in_len = 1usize << layer.log_in();
 
-        // Compute `w_g = alpha * eq(p, g) + beta * eq(q, g)`.
         let mut w_g = eq_table_scaled(&cur_p, cur_alpha);
         if let Some(ref q) = cur_q {
             for (dst, eqv) in w_g.iter_mut().zip(eq_table_scaled(q, cur_beta)) {
@@ -696,11 +895,10 @@ pub fn prove<S: CircleScalar>(
             }
         }
 
-        // Compute `r_j_val` (layer `j` randomization contribution if `j > 0`).
         let (prev_rand_slot, prev_ca, prev_cb, r_j_val) = if j > 0 {
             let prev_slot = masks.layout.layers[j - 1].0;
             let [a_j, b_j] = masks.rand_ab[j - 1].unwrap();
-            let n_out = layer.log_out;
+            let n_out = layer.log_out();
             let zp = cur_p[n_out - 1] * (S::ONE - cur_p[n_out - 1]);
             let p0 = if n_out > 1 { cur_p[0] } else { S::ZERO };
             let mut ca = cur_alpha * zp;
@@ -716,14 +914,9 @@ pub fn prove<S: CircleScalar>(
             (None, S::ZERO, S::ZERO, S::ZERO)
         };
 
-        // Per-entry gate weights `w_g[out] * c`, shared by phase 1, phase 2 and `c_uv`.
-        let wc: Vec<S> = layer.entries.iter().map(|e| w_g[e.out as usize].mul_base(e.coeff)).collect();
-
-        // Phase 1: `A_j[u] = sum_{(g, u, v, c)} (w_g * c) * V_{j+1}[v]`.
-        let mut a_tbl = vec![S::ZERO; layer.in_len()];
-        for (e, &w) in layer.entries.iter().zip(&wc) {
-            a_tbl[e.left as usize] += w.mul_base(v_next_base[e.right as usize]);
-        }
+        // Phase 1: `A_j[u] = sum_{(g, u, v, c)} w_g[g] * c * V_{j+1}[v]`.
+        let mut a_tbl = vec![S::ZERO; in_len];
+        layer.accumulate_phase1(&w_g, v_next_base, &mut a_tbl);
 
         let s1 = masks.phase1[j].hypercube_sum() - r_j_val;
         S::absorb_slice(t, b"gkr/s1", &[s1]);
@@ -737,7 +930,7 @@ pub fn prove<S: CircleScalar>(
 
         let (phase1, u_star, v1, y_u) = prove_phase(
             a_tbl,
-            v_next.clone(),
+            v_next_base,
             masks.rand_ab[j],
             &masks.phase1[j],
             cur_claim + s1,
@@ -746,12 +939,10 @@ pub fn prove<S: CircleScalar>(
         )?;
         S::absorb_slice(t, b"gkr/yu", &[y_u]);
 
-        // Phase 2: `B_j[v] = y_u * H_j[v]`, `H_j[v] = sum_{(g, u, v, c)} w_g * c * eq(u*, u)`.
+        // Phase 2: `B_j[v] = y_u * H_j[v]`, `H_j[v] = sum_{(g, u, v, c)} w_g[g] * c * eq(u*, u)`.
         let eq_u = eq_table(&u_star);
-        let mut h_tbl = vec![S::ZERO; layer.in_len()];
-        for (e, &w) in layer.entries.iter().zip(&wc) {
-            h_tbl[e.right as usize] += w * eq_u[e.left as usize];
-        }
+        let mut h_tbl = vec![S::ZERO; in_len];
+        layer.accumulate_phase2(&w_g, &eq_u, &mut h_tbl);
         let b_tbl: Vec<S> = h_tbl.iter().map(|&h| h * y_u).collect();
 
         let m1_u = masks.phase1[j].eval(&u_star);
@@ -761,7 +952,7 @@ pub fn prove<S: CircleScalar>(
 
         let (phase2, v_star, v2, y_v) = prove_phase(
             b_tbl,
-            v_next,
+            v_next_base,
             masks.rand_ab[j],
             &masks.phase2[j],
             v1 + s2,
@@ -770,20 +961,20 @@ pub fn prove<S: CircleScalar>(
         )?;
         S::absorb_slice(t, b"gkr/yv", &[y_v]);
 
-        // Verifier-computable `c_uv = sum_{(g, u, v, c)} w_g * c * eq(u*, u) * eq(v*, v)
-        // = <H_j, eq(v*, ·)>`.
         let eq_v = eq_table(&v_star);
-        let mut c_uv = S::ZERO;
+        let mut c_uv_acc = S::wide_zero();
         for (&h, &ev) in h_tbl.iter().zip(&eq_v) {
-            c_uv += h * ev;
+            if !h.is_zero() {
+                S::wide_add_prod(&mut c_uv_acc, h, ev);
+            }
         }
+        let c_uv = S::wide_reduce(c_uv_acc);
         let m2_rhs = v2 - y_u * c_uv * y_v;
         debug_assert_eq!(masks.phase2[j].eval(&v_star), m2_rhs, "phase 2 mask eval mismatch at layer {j}");
         relations.push(MaskRelation::Phase2Eval { layer_idx: j, v_star: v_star.clone(), rhs: m2_rhs });
 
         layer_proofs.push(QuadLayerProof { s1, phase1, y_u, s2, phase2, y_v });
 
-        // Combine `(y_u, y_v)` into the next layer's claim (or input layer).
         let next_alpha = S::sample_transcript(t);
         let next_beta = S::sample_transcript(t);
         cur_p = u_star;
@@ -793,8 +984,10 @@ pub fn prove<S: CircleScalar>(
         cur_claim = next_alpha * y_u + next_beta * y_v;
     }
 
+    let log_ins: Vec<usize> = layers.iter().map(|l| l.log_in()).collect();
     let final_claim = build_final_linear_claim(
-        prog,
+        one_wire,
+        &log_ins,
         &masks.layout,
         &cur_p,
         cur_q.as_ref().unwrap(),
@@ -807,25 +1000,35 @@ pub fn prove<S: CircleScalar>(
     Ok((QuadGkrProof { layers: layer_proofs }, final_claim))
 }
 
-/// Verify all layers of `prog`, returning the single `FinalLinearClaim` to verify against the
-/// committed `V_D` via `CircleBaseFold::verify`.
+/// Verify all layers of `prog`, returning the single `FinalLinearClaim`.
 pub fn verify<S: CircleScalar>(
     prog: &QuadProgram,
     mask_base_slot: usize,
     proof: &QuadGkrProof<S>,
     t: &mut Transcript,
 ) -> Result<FinalLinearClaim<S>, GkrError> {
-    let d = prog.layers.len();
+    verify_layers(prog.one_wire, &prog.layers, mask_base_slot, proof, t)
+}
+
+pub(crate) fn verify_layers<S: CircleScalar, L: QuadLayerOps>(
+    one_wire: usize,
+    layers: &[L],
+    mask_base_slot: usize,
+    proof: &QuadGkrProof<S>,
+    t: &mut Transcript,
+) -> Result<FinalLinearClaim<S>, GkrError> {
+    let d = layers.len();
     if proof.layers.len() != d {
         return Err(GkrError::Shape);
     }
-    let layout = MaskLayout::compute::<S>(prog, mask_base_slot);
-    let input_len = 1usize << prog.log_input();
+    let log_ins: Vec<usize> = layers.iter().map(|l| l.log_in()).collect();
+    let layout = MaskLayout::compute_from_log_ins::<S>(&log_ins, mask_base_slot);
+    let input_len = 1usize << *log_ins.last().expect("non-empty layers");
     if mask_base_slot + layout.total_base_slots > input_len {
         return Err(GkrError::MaskBudget);
     }
 
-    let r0: Vec<S> = (0..prog.layers[0].log_out).map(|_| S::sample_transcript(t)).collect();
+    let r0: Vec<S> = (0..layers[0].log_out()).map(|_| S::sample_transcript(t)).collect();
     let mut cur_p = r0;
     let mut cur_q: Option<Vec<S>> = None;
     let mut cur_alpha = S::ONE;
@@ -834,7 +1037,7 @@ pub fn verify<S: CircleScalar>(
 
     let mut relations = Vec::with_capacity(3 * d);
 
-    for (j, (layer, lp)) in prog.layers.iter().zip(proof.layers.iter()).enumerate() {
+    for (j, (layer, lp)) in layers.iter().zip(proof.layers.iter()).enumerate() {
         let has_rand_next = j + 1 < d;
         let mut w_g = eq_table_scaled(&cur_p, cur_alpha);
         if let Some(ref q) = cur_q {
@@ -845,7 +1048,7 @@ pub fn verify<S: CircleScalar>(
 
         let (prev_rand_slot, prev_ca, prev_cb) = if j > 0 {
             let prev_slot = layout.layers[j - 1].0;
-            let n_out = layer.log_out;
+            let n_out = layer.log_out();
             let zp = cur_p[n_out - 1] * (S::ONE - cur_p[n_out - 1]);
             let p0 = if n_out > 1 { cur_p[0] } else { S::ZERO };
             let mut ca = cur_alpha * zp;
@@ -870,21 +1073,18 @@ pub fn verify<S: CircleScalar>(
             prev_rand_coeff_b: prev_cb,
         });
 
-        let (u_star, v1) = verify_phase(&lp.phase1, layer.log_in, has_rand_next, cur_claim + lp.s1, b"gkr/p1", t)?;
+        let (u_star, v1) = verify_phase(&lp.phase1, layer.log_in(), has_rand_next, cur_claim + lp.s1, b"gkr/p1", t)?;
         S::absorb_slice(t, b"gkr/yu", &[lp.y_u]);
 
         S::absorb_slice(t, b"gkr/s2", &[lp.s2]);
         relations.push(MaskRelation::Phase2Sum { layer_idx: j, u_star: u_star.clone(), s2: lp.s2 });
 
-        let (v_star, v2) = verify_phase(&lp.phase2, layer.log_in, has_rand_next, v1 + lp.s2, b"gkr/p2", t)?;
+        let (v_star, v2) = verify_phase(&lp.phase2, layer.log_in(), has_rand_next, v1 + lp.s2, b"gkr/p2", t)?;
         S::absorb_slice(t, b"gkr/yv", &[lp.y_v]);
 
         let eq_u = eq_table(&u_star);
         let eq_v = eq_table(&v_star);
-        let mut c_uv = S::ZERO;
-        for e in &layer.entries {
-            c_uv += w_g[e.out as usize].mul_base(e.coeff) * eq_u[e.left as usize] * eq_v[e.right as usize];
-        }
+        let c_uv = layer.eval_c_uv(&w_g, &eq_u, &eq_v);
         let m2_rhs = v2 - lp.y_u * c_uv * lp.y_v;
         relations.push(MaskRelation::Phase2Eval { layer_idx: j, v_star: v_star.clone(), rhs: m2_rhs });
 
@@ -898,7 +1098,8 @@ pub fn verify<S: CircleScalar>(
     }
 
     Ok(build_final_linear_claim(
-        prog,
+        one_wire,
+        &log_ins,
         &layout,
         &cur_p,
         cur_q.as_ref().unwrap(),
@@ -910,37 +1111,43 @@ pub fn verify<S: CircleScalar>(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_final_linear_claim<S: CircleScalar>(
-    prog: &QuadProgram,
+    one_wire: usize,
+    log_ins: &[usize],
     layout: &MaskLayout,
-    in_p: &[S],
-    in_q: &[S],
-    in_alpha: S,
-    in_beta: S,
-    in_claim: S,
+    p_in: &[S],
+    q_in: &[S],
+    alpha_in: S,
+    beta_in: S,
+    claim_in: S,
     relations: &[MaskRelation<S>],
     t: &mut Transcript,
 ) -> FinalLinearClaim<S> {
-    let d = prog.layers.len();
-    let input_len = 1usize << prog.log_input();
+    let d = log_ins.len();
+    let input_len = 1usize << *log_ins.last().expect("non-empty layers");
     let eta = S::sample_transcript(t);
     let mut batch = LinearBatch::new(input_len, eta);
 
-    // 1. Input-layer claim: `in_alpha * V_D~(in_p) + in_beta * V_D~(in_q) = in_claim` (scale = 1).
-    let sc0 = batch.next_scale();
-    let eq_p = eq_table_scaled(in_p, sc0 * in_alpha);
-    let eq_q = eq_table_scaled(in_q, sc0 * in_beta);
-    for ((w, p), q) in batch.weights.iter_mut().zip(eq_p).zip(eq_q) {
-        *w += p + q;
+    // 1. Input-layer evaluation claim: `<V_D, alpha * eq(p_in) + beta * eq(q_in)> == claim_in`.
+    {
+        let sc = batch.next_scale();
+        let eq_p = eq_table_scaled(p_in, sc * alpha_in);
+        let eq_q = eq_table_scaled(q_in, sc * beta_in);
+        for i in 0..input_len {
+            batch.weights[i] += eq_p[i] + eq_q[i];
+        }
+        batch.claim += sc * claim_in;
     }
-    batch.claim += sc0 * in_claim;
 
-    // 2. Pin `V_D[prog.one_wire] == 1`.
-    let sc1 = batch.next_scale();
-    batch.weights[prog.one_wire] += sc1;
-    batch.claim += sc1;
+    // 2. Pinned constant wire `V_D[one_wire] == 1`.
+    {
+        let sc = batch.next_scale();
+        batch.weights[one_wire] += sc;
+        batch.claim += sc;
+    }
 
-    // 3. All recorded GKR mask linear relations.
+    // 3. All `3 * D` mask linear relations.
     let stride = S::BASE_SLOTS;
     for rel in relations {
         let sc = batch.next_scale();
@@ -952,7 +1159,7 @@ fn build_final_linear_claim<S: CircleScalar>(
                 prev_rand_coeff_a,
                 prev_rand_coeff_b,
             } => {
-                let n = prog.layers[*layer_idx].log_in;
+                let n = log_ins[*layer_idx];
                 let has_rand = *layer_idx + 1 < d;
                 let p1_slot = layout.layers[*layer_idx].1;
                 LibraMask::add_sum_weights(n, has_rand, p1_slot, sc, &mut batch.weights);
@@ -963,9 +1170,10 @@ fn build_final_linear_claim<S: CircleScalar>(
                 batch.claim += sc * *s1;
             }
             MaskRelation::Phase2Sum { layer_idx, u_star, s2 } => {
-                let n = prog.layers[*layer_idx].log_in;
+                let n = log_ins[*layer_idx];
                 let has_rand = *layer_idx + 1 < d;
-                let (_, p1_slot, p2_slot) = layout.layers[*layer_idx];
+                let p1_slot = layout.layers[*layer_idx].1;
+                let p2_slot = layout.layers[*layer_idx].2;
                 LibraMask::add_sum_weights(n, has_rand, p2_slot, sc, &mut batch.weights);
                 LibraMask::add_eval_weights(u_star, has_rand, p1_slot, -sc, &mut batch.weights);
                 batch.claim += sc * *s2;
@@ -989,12 +1197,9 @@ mod tests {
     use crate::fp256::Fp256Ext2;
 
     fn sample_program() -> QuadProgram {
-        // Depth-2 toy check: V_2[1025] = x, V_2[1026] = y, V_2[1027] = z (z = x * y^2).
-        // Layer 1 (V_1 from V_2): V_1[0] = V_2[1024] (const 1), V_1[1] = x * y, V_1[2] = y, V_1[3] = z.
-        // Layer 0 (V_0 from V_1): V_0[0] = V_1[1] * V_1[2] - V_1[0] * V_1[3] == 0.
         let l1 = QuadLayer {
             log_out: 2,
-            log_in: 11, // 2048 inputs
+            log_in: 11,
             entries: vec![
                 QuadEntry { out: 0, left: ONE_WIRE as u32, right: ONE_WIRE as u32, coeff: Fp256::ONE },
                 QuadEntry { out: 1, left: (ONE_WIRE + 1) as u32, right: (ONE_WIRE + 2) as u32, coeff: Fp256::ONE },
@@ -1053,7 +1258,6 @@ mod tests {
         assert_eq!(lin_v.claim, lin_p.claim);
         basefold::verify(&params, &com, &lin_v.weights, lin_v.claim, &pcs_proof, &mut tv).unwrap();
 
-        // Negative: tampering y_u breaks final BaseFold claim check!
         let mut bad_gkr = gkr_dec.clone();
         bad_gkr.layers[0].y_u += S::ONE;
         let mut tv_bad = Transcript::new(b"test-gkr");

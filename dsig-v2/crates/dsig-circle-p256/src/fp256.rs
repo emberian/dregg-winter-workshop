@@ -2,8 +2,8 @@
 //!
 //! `p_256 = 2^256 - 2^224 + 2^192 + 2^96 - 1`:
 //! * `p_256 ≡ 3 (mod 4)`, so `-1` is a quadratic non-residue and `F_{p_256^2} = F[i]/(i^2 + 1)`.
-//! * `p_256 ≡ -1 (mod 2^64)`, so `-p_256^{-1} ≡ 1 (mod 2^64)` — CIOS Montgomery reduction needs
-//!   zero `m`-multiplication (`m = t_0`) and only two `u128` products per limb (`p_2 = 0`).
+//! * `p_256 ≡ -1 (mod 2^64)`, so `-p_256^{-1} ≡ 1 (mod 2^64)` — Montgomery reduction uses
+//!   zero multiplications (`m * p_256` decomposes into pure 32-bit shifts and additions/subtractions).
 //! * `p_256 + 1 = 2^96 * (2^160 - 2^128 + 2^96 + 1)`, so `C(F_{p_256})` has 2-adicity `96`.
 
 use core::fmt;
@@ -69,14 +69,24 @@ pub const P256_GY_LIMBS: [u64; 4] = [
 
 #[inline(always)]
 const fn adc(a: u64, b: u64, carry: u64) -> (u64, u64) {
-    let s = (a as u128) + (b as u128) + (carry as u128);
-    (s as u64, (s >> 64) as u64)
+    let (s1, c1) = a.overflowing_add(b);
+    let (s2, c2) = s1.overflowing_add(carry);
+    (s2, (c1 as u64) | (c2 as u64))
 }
 
 #[inline(always)]
 const fn sbb(a: u64, b: u64, borrow: u64) -> (u64, u64) {
-    let d = (a as u128).wrapping_sub((b as u128) + (borrow as u128));
-    (d as u64, (d >> 127) as u64)
+    let (d1, b1) = a.overflowing_sub(b);
+    let (d2, b2) = d1.overflowing_sub(borrow);
+    (d2, (b1 as u64) | (b2 as u64))
+}
+
+#[inline(always)]
+const fn mac(a: u64, b: u64, c: u64, carry: u64) -> (u64, u64) {
+    let r = (a as u128)
+        .wrapping_add((b as u128).wrapping_mul(c as u128))
+        .wrapping_add(carry as u128);
+    (r as u64, (r >> 64) as u64)
 }
 
 /// Compare two 4-limb little-endian unsigned integers: returns `true` iff `a >= b`.
@@ -102,8 +112,7 @@ const fn sub_p_if_needed(t: [u64; 4], t4: u64) -> [u64; 4] {
     let (d2, b2) = sbb(t[2], P256_MODULUS[2], b1);
     let (d3, b3) = sbb(t[3], P256_MODULUS[3], b2);
     let (_, b4) = sbb(t4, 0, b3);
-    // If b4 == 0, t >= P so return d; else return t.
-    let mask = 0u64.wrapping_sub(b4); // 0 if d, all-1s if t
+    let mask = 0u64.wrapping_sub(b4);
     [
         (d0 & !mask) | (t[0] & mask),
         (d1 & !mask) | (t[1] & mask),
@@ -112,53 +121,867 @@ const fn sub_p_if_needed(t: [u64; 4], t4: u64) -> [u64; 4] {
     ]
 }
 
-/// CIOS Montgomery multiplication `a * b * 2^-256 mod p_256` (`a, b < p_256`).
+/// One zero-multiplication P-256 Montgomery reduction step on 4 limbs:
+/// returns `((x0 + x1*2^64 + x2*2^128 + x3*2^192) + x0 * p_256) / 2^64`.
+#[inline(always)]
+const fn mont_reduce_step(x0: u64, x1: u64, x2: u64, x3: u64) -> (u64, u64, u64, u64) {
+    let lo = x0 << 32;
+    let hi = x0 >> 32;
+    let (d3, b) = x0.overflowing_sub(lo);
+    let d4 = x0.wrapping_sub(hi).wrapping_sub(b as u64);
+    let (r0, c) = adc(x1, lo, 0);
+    let (r1, c) = adc(x2, hi, c);
+    let (r2, c) = adc(x3, d3, c);
+    let r3 = d4.wrapping_add(c);
+    (r0, r1, r2, r3)
+}
+
+/// Zero-multiplication Montgomery reduction of a 512-bit product `t < p_256 * 2^256`:
+/// returns `t * 2^-256 mod p_256` in `[0, p_256)`.
 #[inline]
-const fn mont_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
-    let mut t0 = 0u64;
-    let mut t1 = 0u64;
-    let mut t2 = 0u64;
-    let mut t3 = 0u64;
-    let mut t4 = 0u64;
-    let mut i = 0;
-    while i < 4 {
-        let bi = b[i] as u128;
-        let s0 = (t0 as u128) + (a[0] as u128) * bi;
-        t0 = s0 as u64;
-        let c = s0 >> 64;
-        let s1 = (t1 as u128) + (a[1] as u128) * bi + c;
-        t1 = s1 as u64;
-        let c = s1 >> 64;
-        let s2 = (t2 as u128) + (a[2] as u128) * bi + c;
-        t2 = s2 as u64;
-        let c = s2 >> 64;
-        let s3 = (t3 as u128) + (a[3] as u128) * bi + c;
-        t3 = s3 as u64;
-        let c = s3 >> 64;
-        let s4 = (t4 as u128) + c;
-        t4 = s4 as u64;
-        let t5 = (s4 >> 64) as u64;
+const fn mont_reduce_u512(t: [u64; 8]) -> [u64; 4] {
+    let (q0, q1, q2, q3) = mont_reduce_step(t[0], t[1], t[2], t[3]);
+    let (q0, q1, q2, q3) = mont_reduce_step(q0, q1, q2, q3);
+    let (q0, q1, q2, q3) = mont_reduce_step(q0, q1, q2, q3);
+    let (q0, q1, q2, q3) = mont_reduce_step(q0, q1, q2, q3);
+    let (r0, c) = adc(t[4], q0, 0);
+    let (r1, c) = adc(t[5], q1, c);
+    let (r2, c) = adc(t[6], q2, c);
+    let (r3, c) = adc(t[7], q3, c);
+    sub_p_if_needed([r0, r1, r2, r3], c)
+}
 
-        // m = t0 * (-p^{-1} mod 2^64) = t0.
-        // t0 + m * (2^64 - 1) = m * 2^64 => exact carry m into limb 1.
-        let m = t0 as u128;
-        let r1 = (t1 as u128) + m * 0x0000_0000_ffff_ffffu128 + m;
-        t0 = r1 as u64;
-        let c = r1 >> 64;
-        let r2 = (t2 as u128) + c;
-        t1 = r2 as u64;
-        let c = r2 >> 64;
-        let r3 = (t3 as u128) + m * 0xffff_ffff_0000_0001u128 + c;
-        t2 = r3 as u64;
-        let c = r3 >> 64;
-        let r4 = (t4 as u128) + c;
-        t3 = r4 as u64;
-        let c = (r4 >> 64) as u64;
-        t4 = t5 + c;
+/// Zero-multiplication conversion from Montgomery form (`a * R mod p -> a`), strictly `< p_256`.
+#[inline]
+const fn mont_from_mont(a: [u64; 4]) -> [u64; 4] {
+    let (q0, q1, q2, q3) = mont_reduce_step(a[0], a[1], a[2], a[3]);
+    let (q0, q1, q2, q3) = mont_reduce_step(q0, q1, q2, q3);
+    let (q0, q1, q2, q3) = mont_reduce_step(q0, q1, q2, q3);
+    let (q0, q1, q2, q3) = mont_reduce_step(q0, q1, q2, q3);
+    [q0, q1, q2, q3]
+}
 
-        i += 1;
+/// Full 256×256 -> 512-bit schoolbook product `a * b`.
+#[inline]
+const fn mul_wide_const(a: [u64; 4], b: [u64; 4]) -> [u64; 8] {
+    let (r0, c) = mac(0, a[0], b[0], 0);
+    let (r1, c) = mac(0, a[1], b[0], c);
+    let (r2, c) = mac(0, a[2], b[0], c);
+    let (r3, r4) = mac(0, a[3], b[0], c);
+
+    let (r1, c) = mac(r1, a[0], b[1], 0);
+    let (r2, c) = mac(r2, a[1], b[1], c);
+    let (r3, c) = mac(r3, a[2], b[1], c);
+    let (r4, r5) = mac(r4, a[3], b[1], c);
+
+    let (r2, c) = mac(r2, a[0], b[2], 0);
+    let (r3, c) = mac(r3, a[1], b[2], c);
+    let (r4, c) = mac(r4, a[2], b[2], c);
+    let (r5, r6) = mac(r5, a[3], b[2], c);
+
+    let (r3, c) = mac(r3, a[0], b[3], 0);
+    let (r4, c) = mac(r4, a[1], b[3], c);
+    let (r5, c) = mac(r5, a[2], b[3], c);
+    let (r6, r7) = mac(r6, a[3], b[3], c);
+
+    [r0, r1, r2, r3, r4, r5, r6, r7]
+}
+
+/// Dedicated 256 -> 512-bit squaring `a^2` using 10 multiplications instead of 16.
+#[inline]
+const fn sqr_wide_const(a: [u64; 4]) -> [u64; 8] {
+    let (r1, c) = mac(0, a[0], a[1], 0);
+    let (r2, c) = mac(0, a[0], a[2], c);
+    let (r3, r4) = mac(0, a[0], a[3], c);
+
+    let (r3, c) = mac(r3, a[1], a[2], 0);
+    let (r4, r5) = mac(r4, a[1], a[3], c);
+
+    let (r5, r6) = mac(r5, a[2], a[3], 0);
+
+    let r7 = r6 >> 63;
+    let r6 = (r6 << 1) | (r5 >> 63);
+    let r5 = (r5 << 1) | (r4 >> 63);
+    let r4 = (r4 << 1) | (r3 >> 63);
+    let r3 = (r3 << 1) | (r2 >> 63);
+    let r2 = (r2 << 1) | (r1 >> 63);
+    let r1 = r1 << 1;
+
+    let (r0, c) = mac(0, a[0], a[0], 0);
+    let (r1, c) = adc(r1, c, 0);
+    let (r2, c) = mac(r2, a[1], a[1], c);
+    let (r3, c) = adc(r3, c, 0);
+    let (r4, c) = mac(r4, a[2], a[2], c);
+    let (r5, c) = adc(r5, c, 0);
+    let (r6, c) = mac(r6, a[3], a[3], c);
+    let r7 = r7.wrapping_add(c);
+
+    [r0, r1, r2, r3, r4, r5, r6, r7]
+}
+
+/// Subtract two 512-bit products `a, b < p_256^2` modulo `p_256 * 2^256`.
+#[inline]
+const fn sub_wide_mod_p256(a: [u64; 8], b: [u64; 8]) -> [u64; 8] {
+    let (d0, br) = sbb(a[0], b[0], 0);
+    let (d1, br) = sbb(a[1], b[1], br);
+    let (d2, br) = sbb(a[2], b[2], br);
+    let (d3, br) = sbb(a[3], b[3], br);
+    let (d4, br) = sbb(a[4], b[4], br);
+    let (d5, br) = sbb(a[5], b[5], br);
+    let (d6, br) = sbb(a[6], b[6], br);
+    let (d7, br) = sbb(a[7], b[7], br);
+    let mask = 0u64.wrapping_sub(br);
+    let (d4, c) = adc(d4, P256_MODULUS[0] & mask, 0);
+    let (d5, c) = adc(d5, P256_MODULUS[1] & mask, c);
+    let (d6, c) = adc(d6, P256_MODULUS[2] & mask, c);
+    let (d7, _) = adc(d7, P256_MODULUS[3] & mask, c);
+    [d0, d1, d2, d3, d4, d5, d6, d7]
+}
+
+/// Portable `const fn` Montgomery multiplication `a * b * 2^-256 mod p_256`.
+#[inline]
+const fn mont_mul_const(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    mont_reduce_u512(mul_wide_const(a, b))
+}
+
+/// Portable `const fn` Montgomery squaring `a^2 * 2^-256 mod p_256`.
+#[inline]
+const fn mont_sqr_const(a: [u64; 4]) -> [u64; 4] {
+    mont_reduce_u512(sqr_wide_const(a))
+}
+
+// ------------------------------------------------------------------------------------------------
+// x86_64 assembly kernels: baseline add/sub + runtime-detected BMI2+ADX CIOS Montgomery arithmetic
+// ------------------------------------------------------------------------------------------------
+
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use core::arch::asm;
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    #[inline(always)]
+    pub(crate) fn has_bmi2_adx() -> bool {
+        static CACHED: AtomicU8 = AtomicU8::new(0);
+        let v = CACHED.load(Ordering::Relaxed);
+        if v != 0 {
+            return v == 2;
+        }
+        let has = std::is_x86_feature_detected!("bmi2") && std::is_x86_feature_detected!("adx");
+        CACHED.store(if has { 2 } else { 1 }, Ordering::Relaxed);
+        has
     }
-    sub_p_if_needed([t0, t1, t2, t3], t4)
+
+    #[inline(always)]
+    pub(crate) fn add_p256(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+        let mut a0 = a[0];
+        let mut a1 = a[1];
+        let mut a2 = a[2];
+        let mut a3 = a[3];
+        unsafe {
+            asm!(
+                "add {a0}, {t0}",
+                "adc {a1}, {t1}",
+                "adc {a2}, {t2}",
+                "adc {a3}, {t3}",
+                "mov {c:e}, 0",
+                "adc {c}, 0",
+                "mov {t0}, {a0}",
+                "mov {t1}, {a1}",
+                "mov {t2}, {a2}",
+                "mov {t3}, {a3}",
+                "sub {t0}, -1",
+                "mov {p:e}, 0xffffffff",
+                "sbb {t1}, {p}",
+                "sbb {t2}, 0",
+                "mov {p}, 0xffffffff00000001",
+                "sbb {t3}, {p}",
+                "sbb {c}, 0",
+                "cmovnc {a0}, {t0}",
+                "cmovnc {a1}, {t1}",
+                "cmovnc {a2}, {t2}",
+                "cmovnc {a3}, {t3}",
+                a0 = inout(reg) a0,
+                a1 = inout(reg) a1,
+                a2 = inout(reg) a2,
+                a3 = inout(reg) a3,
+                t0 = inout(reg) b[0] => _,
+                t1 = inout(reg) b[1] => _,
+                t2 = inout(reg) b[2] => _,
+                t3 = inout(reg) b[3] => _,
+                c = out(reg) _,
+                p = out(reg) _,
+                options(pure, nomem, nostack),
+            );
+        }
+        [a0, a1, a2, a3]
+    }
+
+    #[inline(always)]
+    pub(crate) fn sub_p256(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+        let mut a0 = a[0];
+        let mut a1 = a[1];
+        let mut a2 = a[2];
+        let mut a3 = a[3];
+        unsafe {
+            asm!(
+                "sub {a0}, {b0}",
+                "sbb {a1}, {b1}",
+                "sbb {a2}, {b2}",
+                "sbb {a3}, {b3}",
+                "sbb {m}, {m}",
+                "mov {t1:e}, 0xffffffff",
+                "and {t1}, {m}",
+                "mov {t3}, 0xffffffff00000001",
+                "and {t3}, {m}",
+                "add {a0}, {m}",
+                "adc {a1}, {t1}",
+                "adc {a2}, 0",
+                "adc {a3}, {t3}",
+                a0 = inout(reg) a0,
+                a1 = inout(reg) a1,
+                a2 = inout(reg) a2,
+                a3 = inout(reg) a3,
+                b0 = in(reg) b[0],
+                b1 = in(reg) b[1],
+                b2 = in(reg) b[2],
+                b3 = in(reg) b[3],
+                m = out(reg) _,
+                t1 = out(reg) _,
+                t3 = out(reg) _,
+                options(pure, nomem, nostack),
+            );
+        }
+        [a0, a1, a2, a3]
+    }
+
+    /// BMI2+ADX zero-multiplication CIOS Montgomery multiplication `a * b * 2^-256 mod p_256`.
+    /// Uses 16 `mulx`, dual `adcx`/`adox` carry chains, zero stack spills, and constant-time
+    /// conditional subtraction of `p_256`.
+    #[target_feature(enable = "bmi2,adx")]
+    #[inline]
+    pub(crate) unsafe fn mont_mul_adx(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
+        let (r0, r1, r2, r3): (u64, u64, u64, u64);
+        unsafe {
+            asm!(
+                // --- Iteration 0: [t0=r0, t1=r1, t2=r2, t3=r3, t4=r4] = a * b[0] ---
+                "mov rdx, qword ptr [{b}]",
+                "mulx {r1}, {r0}, qword ptr [{a}]",
+                "mulx {r2}, {lo}, qword ptr [{a} + 8]",
+                "add {r1}, {lo}",
+                "mulx {r3}, {lo}, qword ptr [{a} + 16]",
+                "adc {r2}, {lo}",
+                "mulx {r4}, {lo}, qword ptr [{a} + 24]",
+                "adc {r3}, {lo}",
+                "adc {r4}, 0",
+                // Reduce t0=r0 -> rotated [r1, r2, r3, r4, r0]
+                "mov {lo}, {r0}",
+                "mov {hi}, {r0}",
+                "shl {lo}, 32",
+                "shr {hi}, 32",
+                "mov {m}, {r0}",
+                "sub {r0}, {lo}",
+                "sbb {m}, {hi}",
+                "add {r1}, {lo}",
+                "adc {r2}, {hi}",
+                "adc {r3}, {r0}",
+                "adc {r4}, {m}",
+                "mov {r0:e}, 0",
+                "adc {r0}, 0",
+
+                // --- Iteration 1: T = [r1, r2, r3, r4, r0] += a * b[1] ---
+                "mov rdx, qword ptr [{b} + 8]",
+                "xor {lo:e}, {lo:e}",
+                "mulx {hi}, {m}, qword ptr [{a}]",
+                "adcx {r1}, {m}",
+                "adox {r2}, {hi}",
+                "mulx {hi}, {m}, qword ptr [{a} + 8]",
+                "adcx {r2}, {m}",
+                "adox {r3}, {hi}",
+                "mulx {hi}, {m}, qword ptr [{a} + 16]",
+                "adcx {r3}, {m}",
+                "adox {r4}, {hi}",
+                "mulx {hi}, {m}, qword ptr [{a} + 24]",
+                "adcx {r4}, {m}",
+                "adox {r0}, {hi}",
+                "adcx {r0}, {lo}",
+                // Reduce t0=r1 -> rotated [r2, r3, r4, r0, r1]
+                "mov {lo}, {r1}",
+                "mov {hi}, {r1}",
+                "shl {lo}, 32",
+                "shr {hi}, 32",
+                "mov {m}, {r1}",
+                "sub {r1}, {lo}",
+                "sbb {m}, {hi}",
+                "add {r2}, {lo}",
+                "adc {r3}, {hi}",
+                "adc {r4}, {r1}",
+                "adc {r0}, {m}",
+                "mov {r1:e}, 0",
+                "adc {r1}, 0",
+
+                // --- Iteration 2: T = [r2, r3, r4, r0, r1] += a * b[2] ---
+                "mov rdx, qword ptr [{b} + 16]",
+                "xor {lo:e}, {lo:e}",
+                "mulx {hi}, {m}, qword ptr [{a}]",
+                "adcx {r2}, {m}",
+                "adox {r3}, {hi}",
+                "mulx {hi}, {m}, qword ptr [{a} + 8]",
+                "adcx {r3}, {m}",
+                "adox {r4}, {hi}",
+                "mulx {hi}, {m}, qword ptr [{a} + 16]",
+                "adcx {r4}, {m}",
+                "adox {r0}, {hi}",
+                "mulx {hi}, {m}, qword ptr [{a} + 24]",
+                "adcx {r0}, {m}",
+                "adox {r1}, {hi}",
+                "adcx {r1}, {lo}",
+                // Reduce t0=r2 -> rotated [r3, r4, r0, r1, r2]
+                "mov {lo}, {r2}",
+                "mov {hi}, {r2}",
+                "shl {lo}, 32",
+                "shr {hi}, 32",
+                "mov {m}, {r2}",
+                "sub {r2}, {lo}",
+                "sbb {m}, {hi}",
+                "add {r3}, {lo}",
+                "adc {r4}, {hi}",
+                "adc {r0}, {r2}",
+                "adc {r1}, {m}",
+                "mov {r2:e}, 0",
+                "adc {r2}, 0",
+
+                // --- Iteration 3: T = [r3, r4, r0, r1, r2] += a * b[3] ---
+                "mov rdx, qword ptr [{b} + 24]",
+                "xor {lo:e}, {lo:e}",
+                "mulx {hi}, {m}, qword ptr [{a}]",
+                "adcx {r3}, {m}",
+                "adox {r4}, {hi}",
+                "mulx {hi}, {m}, qword ptr [{a} + 8]",
+                "adcx {r4}, {m}",
+                "adox {r0}, {hi}",
+                "mulx {hi}, {m}, qword ptr [{a} + 16]",
+                "adcx {r0}, {m}",
+                "adox {r1}, {hi}",
+                "mulx {hi}, {m}, qword ptr [{a} + 24]",
+                "adcx {r1}, {m}",
+                "adox {r2}, {hi}",
+                "adcx {r2}, {lo}",
+                // Reduce t0=r3 -> final [r4, r0, r1, r2, carry=r3]
+                "mov {lo}, {r3}",
+                "mov {hi}, {r3}",
+                "shl {lo}, 32",
+                "shr {hi}, 32",
+                "mov {m}, {r3}",
+                "sub {r3}, {lo}",
+                "sbb {m}, {hi}",
+                "add {r4}, {lo}",
+                "adc {r0}, {hi}",
+                "adc {r1}, {r3}",
+                "adc {r2}, {m}",
+                "mov {r3:e}, 0",
+                "adc {r3}, 0",
+
+                // --- Final conditional subtract P256_MODULUS from [r4, r0, r1, r2 | carry=r3] ---
+                "mov {lo}, {r4}",
+                "mov {hi}, {r0}",
+                "mov {m}, {r1}",
+                "mov rdx, {r2}",
+                "sub {lo}, -1",
+                "mov {p:e}, 0xffffffff",
+                "sbb {hi}, {p}",
+                "sbb {m}, 0",
+                "mov {p}, 0xffffffff00000001",
+                "sbb rdx, {p}",
+                "sbb {r3}, 0",
+                "cmovnc {r4}, {lo}",
+                "cmovnc {r0}, {hi}",
+                "cmovnc {r1}, {m}",
+                "cmovnc {r2}, rdx",
+                a = in(reg) a.as_ptr(),
+                b = in(reg) b.as_ptr(),
+                r4 = out(reg) r0,
+                r0 = out(reg) r1,
+                r1 = out(reg) r2,
+                r2 = out(reg) r3,
+                r3 = out(reg) _,
+                lo = out(reg) _,
+                hi = out(reg) _,
+                m = out(reg) _,
+                p = lateout(reg) _,
+                out("rdx") _,
+                options(pure, readonly, nostack),
+            );
+        }
+        [r0, r1, r2, r3]
+    }
+
+    /// BMI2+ADX fused multiply-accumulate `acc[0..9] += a * b` (576-bit unsigned accumulator).
+    #[target_feature(enable = "bmi2,adx")]
+    #[inline]
+    pub(crate) unsafe fn wide_mul_add_adx(acc: &mut [u64; 9], a: &[u64; 4], b: &[u64; 4]) {
+        unsafe {
+            asm!(
+                // Row 0: acc[0..5] += a * b[0]
+                "mov rdx, qword ptr [{b}]",
+                "xor {z:e}, {z:e}",
+                "mulx {hi}, {lo}, qword ptr [{a}]",
+                "adcx {lo}, qword ptr [{acc}]",
+                "mov qword ptr [{acc}], {lo}",
+                "mulx {t}, {lo}, qword ptr [{a} + 8]",
+                "adox {lo}, {hi}",
+                "adcx {lo}, qword ptr [{acc} + 8]",
+                "mov qword ptr [{acc} + 8], {lo}",
+                "mulx {hi}, {lo}, qword ptr [{a} + 16]",
+                "adox {lo}, {t}",
+                "adcx {lo}, qword ptr [{acc} + 16]",
+                "mov qword ptr [{acc} + 16], {lo}",
+                "mulx {t}, {lo}, qword ptr [{a} + 24]",
+                "adox {lo}, {hi}",
+                "adcx {lo}, qword ptr [{acc} + 24]",
+                "mov qword ptr [{acc} + 24], {lo}",
+                "adox {t}, {z}",
+                "adcx {t}, qword ptr [{acc} + 32]",
+                "mov qword ptr [{acc} + 32], {t}",
+                "mov {lo}, qword ptr [{acc} + 40]",
+                "adcx {lo}, {z}",
+                "mov qword ptr [{acc} + 40], {lo}",
+                "mov {lo}, qword ptr [{acc} + 48]",
+                "adcx {lo}, {z}",
+                "mov qword ptr [{acc} + 48], {lo}",
+                "mov {lo}, qword ptr [{acc} + 56]",
+                "adcx {lo}, {z}",
+                "mov qword ptr [{acc} + 56], {lo}",
+                "mov {lo}, qword ptr [{acc} + 64]",
+                "adcx {lo}, {z}",
+                "mov qword ptr [{acc} + 64], {lo}",
+
+                // Row 1: acc[1..6] += a * b[1]
+                "mov rdx, qword ptr [{b} + 8]",
+                "xor {z:e}, {z:e}",
+                "mulx {hi}, {lo}, qword ptr [{a}]",
+                "adcx {lo}, qword ptr [{acc} + 8]",
+                "mov qword ptr [{acc} + 8], {lo}",
+                "mulx {t}, {lo}, qword ptr [{a} + 8]",
+                "adox {lo}, {hi}",
+                "adcx {lo}, qword ptr [{acc} + 16]",
+                "mov qword ptr [{acc} + 16], {lo}",
+                "mulx {hi}, {lo}, qword ptr [{a} + 16]",
+                "adox {lo}, {t}",
+                "adcx {lo}, qword ptr [{acc} + 24]",
+                "mov qword ptr [{acc} + 24], {lo}",
+                "mulx {t}, {lo}, qword ptr [{a} + 24]",
+                "adox {lo}, {hi}",
+                "adcx {lo}, qword ptr [{acc} + 32]",
+                "mov qword ptr [{acc} + 32], {lo}",
+                "adox {t}, {z}",
+                "adcx {t}, qword ptr [{acc} + 40]",
+                "mov qword ptr [{acc} + 40], {t}",
+                "mov {lo}, qword ptr [{acc} + 48]",
+                "adcx {lo}, {z}",
+                "mov qword ptr [{acc} + 48], {lo}",
+                "mov {lo}, qword ptr [{acc} + 56]",
+                "adcx {lo}, {z}",
+                "mov qword ptr [{acc} + 56], {lo}",
+                "mov {lo}, qword ptr [{acc} + 64]",
+                "adcx {lo}, {z}",
+                "mov qword ptr [{acc} + 64], {lo}",
+
+                // Row 2: acc[2..7] += a * b[2]
+                "mov rdx, qword ptr [{b} + 16]",
+                "xor {z:e}, {z:e}",
+                "mulx {hi}, {lo}, qword ptr [{a}]",
+                "adcx {lo}, qword ptr [{acc} + 16]",
+                "mov qword ptr [{acc} + 16], {lo}",
+                "mulx {t}, {lo}, qword ptr [{a} + 8]",
+                "adox {lo}, {hi}",
+                "adcx {lo}, qword ptr [{acc} + 24]",
+                "mov qword ptr [{acc} + 24], {lo}",
+                "mulx {hi}, {lo}, qword ptr [{a} + 16]",
+                "adox {lo}, {t}",
+                "adcx {lo}, qword ptr [{acc} + 32]",
+                "mov qword ptr [{acc} + 32], {lo}",
+                "mulx {t}, {lo}, qword ptr [{a} + 24]",
+                "adox {lo}, {hi}",
+                "adcx {lo}, qword ptr [{acc} + 40]",
+                "mov qword ptr [{acc} + 40], {lo}",
+                "adox {t}, {z}",
+                "adcx {t}, qword ptr [{acc} + 48]",
+                "mov qword ptr [{acc} + 48], {t}",
+                "mov {lo}, qword ptr [{acc} + 56]",
+                "adcx {lo}, {z}",
+                "mov qword ptr [{acc} + 56], {lo}",
+                "mov {lo}, qword ptr [{acc} + 64]",
+                "adcx {lo}, {z}",
+                "mov qword ptr [{acc} + 64], {lo}",
+
+                // Row 3: acc[3..8] += a * b[3]
+                "mov rdx, qword ptr [{b} + 24]",
+                "xor {z:e}, {z:e}",
+                "mulx {hi}, {lo}, qword ptr [{a}]",
+                "adcx {lo}, qword ptr [{acc} + 24]",
+                "mov qword ptr [{acc} + 24], {lo}",
+                "mulx {t}, {lo}, qword ptr [{a} + 8]",
+                "adox {lo}, {hi}",
+                "adcx {lo}, qword ptr [{acc} + 32]",
+                "mov qword ptr [{acc} + 32], {lo}",
+                "mulx {hi}, {lo}, qword ptr [{a} + 16]",
+                "adox {lo}, {t}",
+                "adcx {lo}, qword ptr [{acc} + 40]",
+                "mov qword ptr [{acc} + 40], {lo}",
+                "mulx {t}, {lo}, qword ptr [{a} + 24]",
+                "adox {lo}, {hi}",
+                "adcx {lo}, qword ptr [{acc} + 48]",
+                "mov qword ptr [{acc} + 48], {lo}",
+                "adox {t}, {z}",
+                "adcx {t}, qword ptr [{acc} + 56]",
+                "mov qword ptr [{acc} + 56], {t}",
+                "mov {lo}, qword ptr [{acc} + 64]",
+                "adcx {lo}, {z}",
+                "mov qword ptr [{acc} + 64], {lo}",
+
+                acc = in(reg) acc.as_mut_ptr(),
+                a = in(reg) a.as_ptr(),
+                b = in(reg) b.as_ptr(),
+                z = out(reg) _,
+                lo = out(reg) _,
+                hi = out(reg) _,
+                t = out(reg) _,
+                out("rdx") _,
+                options(nostack),
+            );
+        }
+    }
+
+    /// Karatsuba `Fp256Ext2` multiplication inside a single BMI2+ADX target-feature region.
+    #[target_feature(enable = "bmi2,adx")]
+    #[inline]
+    pub(crate) unsafe fn ext2_mul_adx(a: super::Fp256Ext2, b: super::Fp256Ext2) -> super::Fp256Ext2 {
+        let p0 = unsafe { mont_mul_adx(&a.c0.0, &b.c0.0) };
+        let p1 = unsafe { mont_mul_adx(&a.c1.0, &b.c1.0) };
+        let s0 = add_p256(a.c0.0, a.c1.0);
+        let s1 = add_p256(b.c0.0, b.c1.0);
+        let ps = unsafe { mont_mul_adx(&s0, &s1) };
+        let c0 = sub_p256(p0, p1);
+        let c1 = sub_p256(sub_p256(ps, p0), p1);
+        super::Fp256Ext2 { c0: super::Fp256(c0), c1: super::Fp256(c1) }
+    }
+
+    /// `Fp256Ext2 * Fp256` inside a single BMI2+ADX target-feature region.
+    #[target_feature(enable = "bmi2,adx")]
+    #[inline]
+    pub(crate) unsafe fn ext2_mul_base_adx(a: super::Fp256Ext2, s: super::Fp256) -> super::Fp256Ext2 {
+        let c0 = unsafe { mont_mul_adx(&a.c0.0, &s.0) };
+        let c1 = unsafe { mont_mul_adx(&a.c1.0, &s.0) };
+        super::Fp256Ext2 { c0: super::Fp256(c0), c1: super::Fp256(c1) }
+    }
+
+    /// `Fp256Ext2` squaring inside a single BMI2+ADX target-feature region.
+    #[target_feature(enable = "bmi2,adx")]
+    #[inline]
+    pub(crate) unsafe fn ext2_sqr_adx(a: super::Fp256Ext2) -> super::Fp256Ext2 {
+        let sum = add_p256(a.c0.0, a.c1.0);
+        let diff = sub_p256(a.c0.0, a.c1.0);
+        let ab = unsafe { mont_mul_adx(&a.c0.0, &a.c1.0) };
+        let c0 = unsafe { mont_mul_adx(&sum, &diff) };
+        let c1 = add_p256(ab, ab);
+        super::Fp256Ext2 { c0: super::Fp256(c0), c1: super::Fp256(c1) }
+    }
+}
+
+/// Fast runtime butterfly helper for base-field Circle-FFT blocks (dispatches once to BMI2+ADX).
+#[inline]
+pub(crate) fn butterfly_base_block(lo: &mut [Fp256], hi: &mut [Fp256], tw: Fp256) {
+    debug_assert_eq!(lo.len(), hi.len());
+    #[cfg(target_arch = "x86_64")]
+    if x86::has_bmi2_adx() {
+        #[target_feature(enable = "bmi2,adx")]
+        unsafe fn run(lo: &mut [Fp256], hi: &mut [Fp256], tw: Fp256) {
+            for (l, h) in lo.iter_mut().zip(hi.iter_mut()) {
+                let u = l.0;
+                let t = unsafe { x86::mont_mul_adx(&h.0, &tw.0) };
+                l.0 = x86::add_p256(u, t);
+                h.0 = x86::sub_p256(u, t);
+            }
+        }
+        unsafe { run(lo, hi, tw); }
+        return;
+    }
+    for (l, h) in lo.iter_mut().zip(hi.iter_mut()) {
+        let u = *l;
+        let t = *h * tw;
+        *l = u + t;
+        *h = u - t;
+    }
+}
+
+/// Fast runtime butterfly helper for `Fp256Ext2` Circle-FFT blocks.
+#[inline]
+pub(crate) fn butterfly_ext2_block(lo: &mut [Fp256Ext2], hi: &mut [Fp256Ext2], tw: Fp256) {
+    debug_assert_eq!(lo.len(), hi.len());
+    #[cfg(target_arch = "x86_64")]
+    if x86::has_bmi2_adx() {
+        #[target_feature(enable = "bmi2,adx")]
+        unsafe fn run(lo: &mut [Fp256Ext2], hi: &mut [Fp256Ext2], tw: Fp256) {
+            for (l, h) in lo.iter_mut().zip(hi.iter_mut()) {
+                let u = *l;
+                let t = unsafe { x86::ext2_mul_base_adx(*h, tw) };
+                *l = Fp256Ext2 {
+                    c0: Fp256(x86::add_p256(u.c0.0, t.c0.0)),
+                    c1: Fp256(x86::add_p256(u.c1.0, t.c1.0)),
+                };
+                *h = Fp256Ext2 {
+                    c0: Fp256(x86::sub_p256(u.c0.0, t.c0.0)),
+                    c1: Fp256(x86::sub_p256(u.c1.0, t.c1.0)),
+                };
+            }
+        }
+        unsafe { run(lo, hi, tw); }
+        return;
+    }
+    for (l, h) in lo.iter_mut().zip(hi.iter_mut()) {
+        let u = *l;
+        let t = h.mul_base(tw);
+        *l = u + t;
+        *h = u - t;
+    }
+}
+
+/// Run L1-resident multi-layer DIF Circle-FFT bottom `num_layers` inside a single BMI2+ADX region.
+pub(crate) fn fft_tile_base(tile: &mut [Fp256], block_twiddles: &[&[Fp256]], tile_idx: usize) {
+    let num_layers = block_twiddles.len();
+    #[cfg(target_arch = "x86_64")]
+    if x86::has_bmi2_adx() {
+        #[target_feature(enable = "bmi2,adx")]
+        unsafe fn run(tile: &mut [Fp256], block_twiddles: &[&[Fp256]], tile_idx: usize) {
+            let num_layers = block_twiddles.len();
+            for s in (0..num_layers).rev() {
+                let half = 1usize << s;
+                let block_len = half * 2;
+                let sub_blocks = 1usize << (num_layers - 1 - s);
+                let tw_off = tile_idx * sub_blocks;
+                let tws = block_twiddles[s];
+                for (local, block) in tile.chunks_exact_mut(block_len).enumerate() {
+                    let tw = tws[tw_off + local];
+                    let (lo, hi) = block.split_at_mut(half);
+                    for j in 0..half {
+                        let u = lo[j].0;
+                        let t = unsafe { x86::mont_mul_adx(&hi[j].0, &tw.0) };
+                        lo[j].0 = x86::add_p256(u, t);
+                        hi[j].0 = x86::sub_p256(u, t);
+                    }
+                }
+            }
+        }
+        unsafe { run(tile, block_twiddles, tile_idx); }
+        return;
+    }
+    for s in (0..num_layers).rev() {
+        let half = 1usize << s;
+        let block_len = half * 2;
+        let sub_blocks = 1usize << (num_layers - 1 - s);
+        let tw_off = tile_idx * sub_blocks;
+        let tws = block_twiddles[s];
+        for (local, block) in tile.chunks_exact_mut(block_len).enumerate() {
+            let tw = tws[tw_off + local];
+            let (lo, hi) = block.split_at_mut(half);
+            for j in 0..half {
+                let u = lo[j];
+                let t = hi[j] * tw;
+                lo[j] = u + t;
+                hi[j] = u - t;
+            }
+        }
+    }
+}
+
+/// Run L1-resident multi-layer DIF Circle-FFT bottom `num_layers` on `Fp256Ext2` in BMI2+ADX.
+pub(crate) fn fft_tile_ext2(tile: &mut [Fp256Ext2], block_twiddles: &[&[Fp256]], tile_idx: usize) {
+    let num_layers = block_twiddles.len();
+    #[cfg(target_arch = "x86_64")]
+    if x86::has_bmi2_adx() {
+        #[target_feature(enable = "bmi2,adx")]
+        unsafe fn run(tile: &mut [Fp256Ext2], block_twiddles: &[&[Fp256]], tile_idx: usize) {
+            let num_layers = block_twiddles.len();
+            for s in (0..num_layers).rev() {
+                let half = 1usize << s;
+                let block_len = half * 2;
+                let sub_blocks = 1usize << (num_layers - 1 - s);
+                let tw_off = tile_idx * sub_blocks;
+                let tws = block_twiddles[s];
+                for (local, block) in tile.chunks_exact_mut(block_len).enumerate() {
+                    let tw = tws[tw_off + local];
+                    let (lo, hi) = block.split_at_mut(half);
+                    for j in 0..half {
+                        let u = lo[j];
+                        let t = unsafe { x86::ext2_mul_base_adx(hi[j], tw) };
+                        lo[j] = Fp256Ext2 {
+                            c0: Fp256(x86::add_p256(u.c0.0, t.c0.0)),
+                            c1: Fp256(x86::add_p256(u.c1.0, t.c1.0)),
+                        };
+                        hi[j] = Fp256Ext2 {
+                            c0: Fp256(x86::sub_p256(u.c0.0, t.c0.0)),
+                            c1: Fp256(x86::sub_p256(u.c1.0, t.c1.0)),
+                        };
+                    }
+                }
+            }
+        }
+        unsafe { run(tile, block_twiddles, tile_idx); }
+        return;
+    }
+    for s in (0..num_layers).rev() {
+        let half = 1usize << s;
+        let block_len = half * 2;
+        let sub_blocks = 1usize << (num_layers - 1 - s);
+        let tw_off = tile_idx * sub_blocks;
+        let tws = block_twiddles[s];
+        for (local, block) in tile.chunks_exact_mut(block_len).enumerate() {
+            let tw = tws[tw_off + local];
+            let (lo, hi) = block.split_at_mut(half);
+            for j in 0..half {
+                let u = lo[j];
+                let t = hi[j].mul_base(tw);
+                lo[j] = u + t;
+                hi[j] = u - t;
+            }
+        }
+    }
+}
+
+/// Unreduced 576-bit accumulator (`sum_i a_i * b_i`) for lazy Montgomery reduction of dot products
+/// and sumcheck inner loops (handles up to `2^63` products before final reduction).
+#[derive(Clone, Copy, Default)]
+pub struct Fp256WideAcc {
+    limbs: [u64; 9],
+}
+
+impl Fp256WideAcc {
+    pub const ZERO: Self = Self { limbs: [0; 9] };
+
+    #[inline(always)]
+    pub fn add_prod(&mut self, a: Fp256, b: Fp256) {
+        #[cfg(target_arch = "x86_64")]
+        if x86::has_bmi2_adx() {
+            unsafe { x86::wide_mul_add_adx(&mut self.limbs, &a.0, &b.0); }
+            return;
+        }
+        let p = mul_wide_const(a.0, b.0);
+        let (s0, c) = adc(self.limbs[0], p[0], 0);
+        let (s1, c) = adc(self.limbs[1], p[1], c);
+        let (s2, c) = adc(self.limbs[2], p[2], c);
+        let (s3, c) = adc(self.limbs[3], p[3], c);
+        let (s4, c) = adc(self.limbs[4], p[4], c);
+        let (s5, c) = adc(self.limbs[5], p[5], c);
+        let (s6, c) = adc(self.limbs[6], p[6], c);
+        let (s7, c) = adc(self.limbs[7], p[7], c);
+        self.limbs = [s0, s1, s2, s3, s4, s5, s6, s7, self.limbs[8].wrapping_add(c)];
+    }
+
+    #[inline(always)]
+    pub fn add_assign_wide(&mut self, rhs: &Self) {
+        let (s0, c) = adc(self.limbs[0], rhs.limbs[0], 0);
+        let (s1, c) = adc(self.limbs[1], rhs.limbs[1], c);
+        let (s2, c) = adc(self.limbs[2], rhs.limbs[2], c);
+        let (s3, c) = adc(self.limbs[3], rhs.limbs[3], c);
+        let (s4, c) = adc(self.limbs[4], rhs.limbs[4], c);
+        let (s5, c) = adc(self.limbs[5], rhs.limbs[5], c);
+        let (s6, c) = adc(self.limbs[6], rhs.limbs[6], c);
+        let (s7, c) = adc(self.limbs[7], rhs.limbs[7], c);
+        self.limbs = [
+            s0,
+            s1,
+            s2,
+            s3,
+            s4,
+            s5,
+            s6,
+            s7,
+            self.limbs[8].wrapping_add(rhs.limbs[8]).wrapping_add(c),
+        ];
+    }
+
+    /// Reduce `sum_i a_i * b_i * 2^-256 mod p_256` in a single Montgomery pass.
+    #[inline]
+    pub fn reduce(self) -> Fp256 {
+        let (q0, q1, q2, q3) = mont_reduce_step(
+            self.limbs[0],
+            self.limbs[1],
+            self.limbs[2],
+            self.limbs[3],
+        );
+        let (q0, q1, q2, q3) = mont_reduce_step(q0, q1, q2, q3);
+        let (q0, q1, q2, q3) = mont_reduce_step(q0, q1, q2, q3);
+        let (q0, q1, q2, q3) = mont_reduce_step(q0, q1, q2, q3);
+
+        let (u0, c) = adc(self.limbs[4], q0, 0);
+        let (u1, c) = adc(self.limbs[5], q1, c);
+        let (u2, c) = adc(self.limbs[6], q2, c);
+        let (u3, c) = adc(self.limbs[7], q3, c);
+        let u4 = self.limbs[8].wrapping_add(c);
+
+        let lo = Fp256(sub_p_if_needed([u0, u1, u2, u3], 0));
+        if u4 == 0 {
+            lo
+        } else {
+            lo + Fp256::from_u64(u4)
+        }
+    }
+}
+
+/// Karatsuba lazy 576-bit accumulator for `Fp256Ext2` dot products:
+/// `sum (a0 + a1*i)(b0 + b1*i)` costs 3 wide muls per term and only 3 final Montgomery reductions!
+#[derive(Clone, Copy, Default)]
+pub struct Fp256Ext2WideAcc {
+    p00: Fp256WideAcc,
+    p11: Fp256WideAcc,
+    pss: Fp256WideAcc,
+    b0: Fp256WideAcc,
+    b1: Fp256WideAcc,
+}
+
+impl Fp256Ext2WideAcc {
+    pub const ZERO: Self = Self {
+        p00: Fp256WideAcc::ZERO,
+        p11: Fp256WideAcc::ZERO,
+        pss: Fp256WideAcc::ZERO,
+        b0: Fp256WideAcc::ZERO,
+        b1: Fp256WideAcc::ZERO,
+    };
+
+    #[inline(always)]
+    pub fn add_prod(&mut self, a: Fp256Ext2, b: Fp256Ext2) {
+        self.p00.add_prod(a.c0, b.c0);
+        self.p11.add_prod(a.c1, b.c1);
+        self.pss.add_prod(a.c0 + a.c1, b.c0 + b.c1);
+    }
+
+    #[inline(always)]
+    pub fn add_prod_base(&mut self, a: Fp256Ext2, b: Fp256) {
+        self.b0.add_prod(a.c0, b);
+        self.b1.add_prod(a.c1, b);
+    }
+
+    #[inline(always)]
+    pub fn add_assign_wide(&mut self, rhs: &Self) {
+        self.p00.add_assign_wide(&rhs.p00);
+        self.p11.add_assign_wide(&rhs.p11);
+        self.pss.add_assign_wide(&rhs.pss);
+        self.b0.add_assign_wide(&rhs.b0);
+        self.b1.add_assign_wide(&rhs.b1);
+    }
+
+    #[inline]
+    pub fn reduce(self) -> Fp256Ext2 {
+        let p00 = self.p00.reduce();
+        let p11 = self.p11.reduce();
+        let pss = self.pss.reduce();
+        let b0 = self.b0.reduce();
+        let b1 = self.b1.reduce();
+        Fp256Ext2 {
+            c0: (p00 - p11) + b0,
+            c1: ((pss - p00) - p11) + b1,
+        }
+    }
 }
 
 /// An element of `F_{p_256}` stored in Montgomery form (`val * 2^256 mod p_256`).
@@ -168,6 +991,7 @@ pub struct Fp256(pub(crate) [u64; 4]);
 impl Fp256 {
     pub const ZERO: Self = Self([0; 4]);
     pub const ONE: Self = Self(MONT_R);
+    pub const NEG_ONE: Self = Self::ZERO.sub_const(Self::ONE);
     pub const TWO: Self = Self::from_u64(2);
     pub const THREE: Self = Self::from_u64(3);
     pub const INV2: Self = Self::from_limbs([
@@ -186,7 +1010,7 @@ impl Fp256 {
     #[inline]
     pub const fn from_limbs(limbs: [u64; 4]) -> Self {
         let reduced = sub_p_if_needed(limbs, 0);
-        Self(mont_mul(reduced, MONT_R2))
+        Self(mont_mul_const(reduced, MONT_R2))
     }
 
     /// Construct from canonical limbs strictly `< p_256`, returning `None` if `>= p_256`.
@@ -195,21 +1019,25 @@ impl Fp256 {
         if limbs_ge(&limbs, &P256_MODULUS) {
             return None;
         }
-        Some(Self(mont_mul(limbs, MONT_R2)))
+        Some(Self(mont_mul_const(limbs, MONT_R2)))
     }
 
     #[inline]
     pub const fn from_u64(v: u64) -> Self {
-        Self::from_limbs([v, 0, 0, 0])
+        let (r0, c) = mac(0, v, MONT_R2[0], 0);
+        let (r1, c) = mac(0, v, MONT_R2[1], c);
+        let (r2, c) = mac(0, v, MONT_R2[2], c);
+        let (r3, r4) = mac(0, v, MONT_R2[3], c);
+        Self(mont_reduce_u512([r0, r1, r2, r3, r4, 0, 0, 0]))
     }
 
-    /// Extract canonical little-endian limbs in `[0, p_256)`.
+    /// Extract canonical little-endian limbs in `[0, p_256)` using zero multiplications.
     #[inline]
     pub const fn to_limbs(self) -> [u64; 4] {
-        mont_mul(self.0, [1, 0, 0, 0])
+        mont_from_mont(self.0)
     }
 
-    #[inline]
+    #[inline(always)]
     pub const fn is_zero(self) -> bool {
         (self.0[0] | self.0[1] | self.0[2] | self.0[3]) == 0
     }
@@ -223,16 +1051,20 @@ impl Fp256 {
             u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
             u64::from_le_bytes(bytes[24..32].try_into().unwrap()),
         ];
-        Self::from_canonical_limbs(limbs)
+        if limbs_ge(&limbs, &P256_MODULUS) {
+            return None;
+        }
+        Some(Self(limbs) * Self(MONT_R2))
     }
 
     #[inline]
     pub fn to_le_bytes(self) -> [u8; 32] {
         let limbs = self.to_limbs();
         let mut out = [0u8; 32];
-        for i in 0..4 {
-            out[8 * i..8 * (i + 1)].copy_from_slice(&limbs[i].to_le_bytes());
-        }
+        out[0..8].copy_from_slice(&limbs[0].to_le_bytes());
+        out[8..16].copy_from_slice(&limbs[1].to_le_bytes());
+        out[16..24].copy_from_slice(&limbs[2].to_le_bytes());
+        out[24..32].copy_from_slice(&limbs[3].to_le_bytes());
         out
     }
 
@@ -245,7 +1077,8 @@ impl Fp256 {
             u64::from_be_bytes(bytes[8..16].try_into().unwrap()),
             u64::from_be_bytes(bytes[0..8].try_into().unwrap()),
         ];
-        Self::from_limbs(limbs)
+        let reduced = sub_p_if_needed(limbs, 0);
+        Self(reduced) * Self(MONT_R2)
     }
 
     /// Parse a 32-byte big-endian canonical field element (`None` if `>= p_256`).
@@ -257,7 +1090,10 @@ impl Fp256 {
             u64::from_be_bytes(bytes[8..16].try_into().unwrap()),
             u64::from_be_bytes(bytes[0..8].try_into().unwrap()),
         ];
-        Self::from_canonical_limbs(limbs)
+        if limbs_ge(&limbs, &P256_MODULUS) {
+            return None;
+        }
+        Some(Self(limbs) * Self(MONT_R2))
     }
 
     #[inline]
@@ -296,29 +1132,47 @@ impl Fp256 {
 
     #[inline]
     pub const fn neg_const(self) -> Self {
-        if self.is_zero() {
-            return Self::ZERO;
-        }
+        let nz = ((self.0[0] | self.0[1] | self.0[2] | self.0[3]) != 0) as u64;
+        let mask = 0u64.wrapping_sub(nz);
         let (d0, b0) = sbb(P256_MODULUS[0], self.0[0], 0);
         let (d1, b1) = sbb(P256_MODULUS[1], self.0[1], b0);
         let (d2, b2) = sbb(P256_MODULUS[2], self.0[2], b1);
         let (d3, _) = sbb(P256_MODULUS[3], self.0[3], b2);
-        Self([d0, d1, d2, d3])
+        Self([d0 & mask, d1 & mask, d2 & mask, d3 & mask])
     }
 
     #[inline]
     pub const fn mul_const(self, rhs: Self) -> Self {
-        Self(mont_mul(self.0, rhs.0))
+        Self(mont_mul_const(self.0, rhs.0))
     }
 
     #[inline]
     pub const fn square(self) -> Self {
-        Self(mont_mul(self.0, self.0))
+        Self(mont_sqr_const(self.0))
     }
 
     #[inline]
     pub const fn double(self) -> Self {
-        self.add_const(self)
+        let s0 = self.0[0] << 1;
+        let s1 = (self.0[1] << 1) | (self.0[0] >> 63);
+        let s2 = (self.0[2] << 1) | (self.0[1] >> 63);
+        let s3 = (self.0[3] << 1) | (self.0[2] >> 63);
+        let c3 = self.0[3] >> 63;
+        Self(sub_p_if_needed([s0, s1, s2, s3], c3))
+    }
+
+    #[inline(always)]
+    pub fn square_fast(self) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        if x86::has_bmi2_adx() {
+            return Self(unsafe { x86::mont_mul_adx(&self.0, &self.0) });
+        }
+        self.square()
+    }
+
+    #[inline(always)]
+    pub fn double_fast(self) -> Self {
+        self + self
     }
 
     /// Exponentiation by a 256-bit little-endian integer.
@@ -347,8 +1201,6 @@ impl Fp256 {
         if self.is_zero() {
             return Self::ZERO;
         }
-        // p_256 - 2 = 0xffffffff00000001_0000000000000000_00000000ffffffff_fffffffffffffffd
-        //           = (2^32 - 1)*2^224 + 2^192 + (2^96 - 3).
         const fn sq_n(mut x: Fp256, mut n: usize) -> Fp256 {
             while n > 0 {
                 x = x.square();
@@ -363,24 +1215,18 @@ impl Fp256 {
         let x16 = sq_n(x8, 8).mul_const(x8); // 2^16 - 1
         let x32 = sq_n(x16, 16).mul_const(x16); // 2^32 - 1
 
-        // Build high part: ((2^32 - 1) << 32) | 1  (64 bits: ffffffff_00000001)
         let t = sq_n(x32, 32).mul_const(x1);
-        // Shift left by 96 (all zeros in bits 96..191), then add x32 (bits 64..95)
         let t = sq_n(t, 128).mul_const(x32);
-        // Next 32 ones (bits 32..63)
         let t = sq_n(t, 32).mul_const(x32);
-        // Next 30 ones (bits 2..31): x30 = (x16 << 14) | ... wait: build x30 = ((x16 << 8) | x8) << 6 | ...
         let x24 = sq_n(x16, 8).mul_const(x8);
         let x28 = sq_n(x24, 4).mul_const(x4);
         let x30 = sq_n(x28, 2).mul_const(x2);
-        // Append x30 (30 ones), then 0, then 1 (binary ...111101 = 0xd)
         let t = sq_n(t, 30).mul_const(x30);
         sq_n(t, 2).mul_const(x1)
     }
 
     /// Square root in `F_{p_256}` via `self^((p_256 + 1) / 4)` (returns `None` for non-residues).
     pub fn sqrt(self) -> Option<Self> {
-        // (p_256 + 1) / 4 = 0x3fffffffc0000000_4000000000000000_0000000040000000_0000000000000000
         const EXP: [u64; 4] = [
             0x0000_0000_0000_0000,
             0x0000_0000_4000_0000,
@@ -388,7 +1234,7 @@ impl Fp256 {
             0x3fff_ffff_c000_0000,
         ];
         let cand = self.pow_limbs(EXP);
-        (cand.square() == self).then_some(cand)
+        (cand.square_fast() == self).then_some(cand)
     }
 
     /// Batch inversion via Montgomery's trick (`0` maps to `0`).
@@ -418,8 +1264,8 @@ impl Fp256 {
     pub fn sample_transcript(t: &mut Transcript) -> Self {
         loop {
             let limbs = [t.next_u64(), t.next_u64(), t.next_u64(), t.next_u64()];
-            if let Some(x) = Self::from_canonical_limbs(limbs) {
-                return x;
+            if !limbs_ge(&limbs, &P256_MODULUS) {
+                return Self(limbs) * Self(MONT_R2);
             }
         }
     }
@@ -428,8 +1274,8 @@ impl Fp256 {
     pub fn sample_rng(rng: &mut dsig_field::rng::XofRng) -> Self {
         loop {
             let limbs = [rng.next_u64(), rng.next_u64(), rng.next_u64(), rng.next_u64()];
-            if let Some(x) = Self::from_canonical_limbs(limbs) {
-                return x;
+            if !limbs_ge(&limbs, &P256_MODULUS) {
+                return Self(limbs) * Self(MONT_R2);
             }
         }
     }
@@ -446,14 +1292,28 @@ impl Add for Fp256 {
     type Output = Self;
     #[inline(always)]
     fn add(self, rhs: Self) -> Self {
-        self.add_const(rhs)
+        #[cfg(target_arch = "x86_64")]
+        {
+            Self(x86::add_p256(self.0, rhs.0))
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            self.add_const(rhs)
+        }
     }
 }
 impl Sub for Fp256 {
     type Output = Self;
     #[inline(always)]
     fn sub(self, rhs: Self) -> Self {
-        self.sub_const(rhs)
+        #[cfg(target_arch = "x86_64")]
+        {
+            Self(x86::sub_p256(self.0, rhs.0))
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            self.sub_const(rhs)
+        }
     }
 }
 impl Neg for Fp256 {
@@ -467,25 +1327,29 @@ impl Mul for Fp256 {
     type Output = Self;
     #[inline(always)]
     fn mul(self, rhs: Self) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        if x86::has_bmi2_adx() {
+            return Self(unsafe { x86::mont_mul_adx(&self.0, &rhs.0) });
+        }
         self.mul_const(rhs)
     }
 }
 impl AddAssign for Fp256 {
     #[inline(always)]
     fn add_assign(&mut self, rhs: Self) {
-        *self = self.add_const(rhs);
+        *self = *self + rhs;
     }
 }
 impl SubAssign for Fp256 {
     #[inline(always)]
     fn sub_assign(&mut self, rhs: Self) {
-        *self = self.sub_const(rhs);
+        *self = *self - rhs;
     }
 }
 impl MulAssign for Fp256 {
     #[inline(always)]
     fn mul_assign(&mut self, rhs: Self) {
-        *self = self.mul_const(rhs);
+        *self = *self * rhs;
     }
 }
 
@@ -517,29 +1381,46 @@ impl Fp256Ext2 {
     }
 
     #[inline(always)]
-    pub const fn mul_base(self, s: Fp256) -> Self {
-        Self { c0: self.c0.mul_const(s), c1: self.c1.mul_const(s) }
+    pub fn mul_base(self, s: Fp256) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        if x86::has_bmi2_adx() {
+            return unsafe { x86::ext2_mul_base_adx(self, s) };
+        }
+        Self { c0: self.c0 * s, c1: self.c1 * s }
     }
 
-    /// Karatsuba multiplication in `F[i]/(i^2 + 1)` (3 base multiplications).
-    #[inline(always)]
+    /// Lazy 512-bit Karatsuba multiplication in `F[i]/(i^2 + 1)` (portable `const fn`).
+    #[inline]
     pub const fn mul_const(self, rhs: Self) -> Self {
-        let a0b0 = self.c0.mul_const(rhs.c0);
-        let a1b1 = self.c1.mul_const(rhs.c1);
+        let p0 = mul_wide_const(self.c0.0, rhs.c0.0);
+        let p1 = mul_wide_const(self.c1.0, rhs.c1.0);
         let s0 = self.c0.add_const(self.c1);
         let s1 = rhs.c0.add_const(rhs.c1);
-        let c0 = a0b0.sub_const(a1b1);
-        let c1 = s0.mul_const(s1).sub_const(a0b0).sub_const(a1b1);
-        Self { c0, c1 }
+        let ps = mul_wide_const(s0.0, s1.0);
+        let c0_wide = sub_wide_mod_p256(p0, p1);
+        let c1_wide = sub_wide_mod_p256(sub_wide_mod_p256(ps, p0), p1);
+        Self {
+            c0: Fp256(mont_reduce_u512(c0_wide)),
+            c1: Fp256(mont_reduce_u512(c1_wide)),
+        }
     }
 
     /// Squaring in `F[i]/(i^2 + 1)` (2 base multiplications).
-    #[inline(always)]
+    #[inline]
     pub const fn square(self) -> Self {
         let sum = self.c0.add_const(self.c1);
         let diff = self.c0.sub_const(self.c1);
         let ab = self.c0.mul_const(self.c1);
         Self { c0: sum.mul_const(diff), c1: ab.double() }
+    }
+
+    #[inline(always)]
+    pub fn square_fast(self) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        if x86::has_bmi2_adx() {
+            return unsafe { x86::ext2_sqr_adx(self) };
+        }
+        self.square()
     }
 
     /// Multiplicative inverse `(c0 - c1*i) / (c0^2 + c1^2)` (`0^-1 = 0`).
@@ -597,6 +1478,10 @@ impl Mul for Fp256Ext2 {
     type Output = Self;
     #[inline(always)]
     fn mul(self, rhs: Self) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        if x86::has_bmi2_adx() {
+            return unsafe { x86::ext2_mul_adx(self, rhs) };
+        }
         self.mul_const(rhs)
     }
 }
@@ -617,7 +1502,7 @@ impl SubAssign for Fp256Ext2 {
 impl MulAssign for Fp256Ext2 {
     #[inline(always)]
     fn mul_assign(&mut self, rhs: Self) {
-        *self = self.mul_const(rhs);
+        *self = *self * rhs;
     }
 }
 
@@ -644,12 +1529,22 @@ pub trait CircleScalar:
     const BYTES: usize;
     /// Number of `Fp256` base-field slots required to store one scalar (`1` for `Fp256`, `2` for `Fp256Ext2`).
     const BASE_SLOTS: usize;
+    /// Lazy unreduced wide accumulator for inner products and sumchecks.
+    type WideAcc: Copy + Default + Send;
 
     fn from_base(x: Fp256) -> Self;
     fn mul_base(self, x: Fp256) -> Self;
     fn square(self) -> Self;
     fn inverse(self) -> Self;
     fn is_zero(self) -> bool;
+    fn double(self) -> Self;
+    fn wide_zero() -> Self::WideAcc;
+    fn wide_add_prod(acc: &mut Self::WideAcc, a: Self, b: Self);
+    fn wide_add_prod_base(acc: &mut Self::WideAcc, a: Self, b: Fp256);
+    fn wide_merge(dst: &mut Self::WideAcc, src: &Self::WideAcc);
+    fn wide_reduce(acc: Self::WideAcc) -> Self;
+    fn butterfly_block(lo: &mut [Self], hi: &mut [Self], tw: Fp256);
+    fn fft_tile(tile: &mut [Self], block_twiddles: &[&[Fp256]], tile_idx: usize);
     fn write_base_slots(self, dst: &mut [Fp256]);
     fn add_slot_weight(weight: Self, slot: usize, weights: &mut [Self]);
     fn append_bytes(&self, out: &mut Vec<u8>);
@@ -664,6 +1559,7 @@ impl CircleScalar for Fp256 {
     const ONE: Self = Fp256::ONE;
     const BYTES: usize = 32;
     const BASE_SLOTS: usize = 1;
+    type WideAcc = Fp256WideAcc;
 
     #[inline(always)]
     fn from_base(x: Fp256) -> Self {
@@ -675,7 +1571,7 @@ impl CircleScalar for Fp256 {
     }
     #[inline(always)]
     fn square(self) -> Self {
-        Fp256::square(self)
+        self.square_fast()
     }
     #[inline]
     fn inverse(self) -> Self {
@@ -686,6 +1582,38 @@ impl CircleScalar for Fp256 {
         Fp256::is_zero(self)
     }
     #[inline(always)]
+    fn double(self) -> Self {
+        self.double_fast()
+    }
+    #[inline(always)]
+    fn wide_zero() -> Self::WideAcc {
+        Fp256WideAcc::ZERO
+    }
+    #[inline(always)]
+    fn wide_add_prod(acc: &mut Self::WideAcc, a: Self, b: Self) {
+        acc.add_prod(a, b);
+    }
+    #[inline(always)]
+    fn wide_add_prod_base(acc: &mut Self::WideAcc, a: Self, b: Fp256) {
+        acc.add_prod(a, b);
+    }
+    #[inline(always)]
+    fn wide_merge(dst: &mut Self::WideAcc, src: &Self::WideAcc) {
+        dst.add_assign_wide(src);
+    }
+    #[inline(always)]
+    fn wide_reduce(acc: Self::WideAcc) -> Self {
+        acc.reduce()
+    }
+    #[inline(always)]
+    fn butterfly_block(lo: &mut [Self], hi: &mut [Self], tw: Fp256) {
+        butterfly_base_block(lo, hi, tw);
+    }
+    #[inline(always)]
+    fn fft_tile(tile: &mut [Self], block_twiddles: &[&[Fp256]], tile_idx: usize) {
+        fft_tile_base(tile, block_twiddles, tile_idx);
+    }
+    #[inline(always)]
     fn write_base_slots(self, dst: &mut [Fp256]) {
         dst[0] = self;
     }
@@ -693,7 +1621,7 @@ impl CircleScalar for Fp256 {
     fn add_slot_weight(weight: Self, slot: usize, weights: &mut [Self]) {
         weights[slot] += weight;
     }
-    #[inline]
+    #[inline(always)]
     fn append_bytes(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.to_le_bytes());
     }
@@ -715,11 +1643,19 @@ impl CircleScalar for Fp256 {
         Fp256::sample_rng(rng)
     }
     fn absorb_slice(t: &mut Transcript, label: &[u8], vals: &[Self]) {
-        let mut buf = Vec::with_capacity(vals.len() * 32);
-        for v in vals {
-            buf.extend_from_slice(&v.to_le_bytes());
+        if vals.len() <= 8 {
+            let mut stack = [0u8; 256];
+            for (i, v) in vals.iter().enumerate() {
+                stack[i * 32..(i + 1) * 32].copy_from_slice(&v.to_le_bytes());
+            }
+            t.absorb(label, &stack[..vals.len() * 32]);
+        } else {
+            let mut buf = Vec::with_capacity(vals.len() * 32);
+            for v in vals {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            t.absorb(label, &buf);
         }
-        t.absorb(label, &buf);
     }
 }
 
@@ -728,6 +1664,7 @@ impl CircleScalar for Fp256Ext2 {
     const ONE: Self = Fp256Ext2::ONE;
     const BYTES: usize = 64;
     const BASE_SLOTS: usize = 2;
+    type WideAcc = Fp256Ext2WideAcc;
 
     #[inline(always)]
     fn from_base(x: Fp256) -> Self {
@@ -739,7 +1676,7 @@ impl CircleScalar for Fp256Ext2 {
     }
     #[inline(always)]
     fn square(self) -> Self {
-        Fp256Ext2::square(self)
+        self.square_fast()
     }
     #[inline]
     fn inverse(self) -> Self {
@@ -748,6 +1685,38 @@ impl CircleScalar for Fp256Ext2 {
     #[inline(always)]
     fn is_zero(self) -> bool {
         Fp256Ext2::is_zero(self)
+    }
+    #[inline(always)]
+    fn double(self) -> Self {
+        Self { c0: self.c0.double_fast(), c1: self.c1.double_fast() }
+    }
+    #[inline(always)]
+    fn wide_zero() -> Self::WideAcc {
+        Fp256Ext2WideAcc::ZERO
+    }
+    #[inline(always)]
+    fn wide_add_prod(acc: &mut Self::WideAcc, a: Self, b: Self) {
+        acc.add_prod(a, b);
+    }
+    #[inline(always)]
+    fn wide_add_prod_base(acc: &mut Self::WideAcc, a: Self, b: Fp256) {
+        acc.add_prod_base(a, b);
+    }
+    #[inline(always)]
+    fn wide_merge(dst: &mut Self::WideAcc, src: &Self::WideAcc) {
+        dst.add_assign_wide(src);
+    }
+    #[inline(always)]
+    fn wide_reduce(acc: Self::WideAcc) -> Self {
+        acc.reduce()
+    }
+    #[inline(always)]
+    fn butterfly_block(lo: &mut [Self], hi: &mut [Self], tw: Fp256) {
+        butterfly_ext2_block(lo, hi, tw);
+    }
+    #[inline(always)]
+    fn fft_tile(tile: &mut [Self], block_twiddles: &[&[Fp256]], tile_idx: usize) {
+        fft_tile_ext2(tile, block_twiddles, tile_idx);
     }
     #[inline(always)]
     fn write_base_slots(self, dst: &mut [Fp256]) {
@@ -759,7 +1728,7 @@ impl CircleScalar for Fp256Ext2 {
         weights[slot] += weight;
         weights[slot + 1] += Fp256Ext2 { c0: -weight.c1, c1: weight.c0 };
     }
-    #[inline]
+    #[inline(always)]
     fn append_bytes(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.to_le_bytes());
     }
@@ -785,11 +1754,19 @@ impl CircleScalar for Fp256Ext2 {
         Self { c0, c1 }
     }
     fn absorb_slice(t: &mut Transcript, label: &[u8], vals: &[Self]) {
-        let mut buf = Vec::with_capacity(vals.len() * 64);
-        for v in vals {
-            buf.extend_from_slice(&v.to_le_bytes());
+        if vals.len() <= 4 {
+            let mut stack = [0u8; 256];
+            for (i, v) in vals.iter().enumerate() {
+                stack[i * 64..(i + 1) * 64].copy_from_slice(&v.to_le_bytes());
+            }
+            t.absorb(label, &stack[..vals.len() * 64]);
+        } else {
+            let mut buf = Vec::with_capacity(vals.len() * 64);
+            for v in vals {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            t.absorb(label, &buf);
         }
-        t.absorb(label, &buf);
     }
 }
 
@@ -805,6 +1782,62 @@ mod tests {
         assert_eq!(Fp256::ZERO.inverse(), Fp256::ZERO);
         assert_eq!(Fp256::from_canonical_limbs(P256_MODULUS), None);
         assert_eq!(Fp256::from_limbs(P256_MODULUS), Fp256::ZERO);
+        assert_eq!(Fp256::ZERO.to_limbs(), [0, 0, 0, 0]);
+        assert_eq!((-Fp256::ONE).to_limbs(), [
+            P256_MODULUS[0] - 1,
+            P256_MODULUS[1],
+            P256_MODULUS[2],
+            P256_MODULUS[3],
+        ]);
+
+        // Adversarial boundary values near 0, 2^32, 2^64, p_256 - 1.
+        let pm1 = -Fp256::ONE;
+        let edges = [
+            Fp256::ZERO,
+            Fp256::ONE,
+            pm1,
+            pm1 - Fp256::ONE,
+            Fp256::from_u64(u64::MAX),
+            Fp256::from_u64(1u64 << 32),
+            Fp256::from_u64((1u64 << 32) - 1),
+            Fp256::from_limbs([0, 0, 0, 0xffff_ffff_0000_0000]),
+            Fp256::from_limbs([u64::MAX, 0xffff_fffe, 0, 0xffff_ffff_0000_0001]),
+            Fp256([u64::MAX - 1, 0xffff_ffff, 0, 0xffff_ffff_0000_0001]),
+            Fp256([0, 0, 0, 1]),
+            Fp256([1, 0, 0, 0]),
+            Fp256::CURVE_GX,
+            Fp256::CURVE_GY,
+            Fp256::CURVE_B,
+        ];
+        for &a in &edges {
+            for &b in &edges {
+                assert_eq!(a + b, a.add_const(b), "add mismatch: {a:?} + {b:?}");
+                assert_eq!(a - b, a.sub_const(b), "sub mismatch: {a:?} - {b:?}");
+                assert_eq!(a * b, a.mul_const(b), "mul mismatch: {a:?} * {b:?}");
+                let mut w = Fp256WideAcc::ZERO;
+                w.add_prod(a, b);
+                assert_eq!(w.reduce(), a.mul_const(b), "wide single mismatch");
+            }
+            assert_eq!(a.square_fast(), a.square(), "sqr mismatch: {a:?}");
+        }
+        // Max-limb wide accumulator stress (512 copies of max raw limb < p_256).
+        let max_raw = Fp256([
+            P256_MODULUS[0] - 1,
+            P256_MODULUS[1],
+            P256_MODULUS[2],
+            P256_MODULUS[3],
+        ]);
+        let mut w_stress = Fp256WideAcc::ZERO;
+        let mut n_stress = Fp256::ZERO;
+        for _ in 0..512 {
+            w_stress.add_prod(max_raw, max_raw);
+            n_stress = n_stress.add_const(max_raw.mul_const(max_raw));
+        }
+        assert_eq!(w_stress.reduce(), n_stress);
+
+        assert_eq!(pm1.square(), Fp256::ONE);
+        assert_eq!(pm1 * pm1, Fp256::ONE);
+        assert_eq!(Fp256::from_u64(u64::MAX), Fp256::from_limbs([u64::MAX, 0, 0, 0]));
 
         // Generator G is on P-256 curve: y^2 = x^3 - 3x + b.
         let gx = Fp256::CURVE_GX;
@@ -815,20 +1848,35 @@ mod tests {
         assert!((-Fp256::ONE).sqrt().is_none());
 
         let mut rng = XofRng::from_seed([0x42; 32]);
-        for _ in 0..2_000 {
+        let mut wide = Fp256WideAcc::ZERO;
+        let mut naive = Fp256::ZERO;
+        for _ in 0..10_000 {
+            let a = Fp256::sample_rng(&mut rng);
+            let b = Fp256::sample_rng(&mut rng);
+            assert_eq!(a + b, a.add_const(b));
+            assert_eq!(a - b, a.sub_const(b));
+            assert_eq!(a * b, a.mul_const(b));
+            assert_eq!(a.square_fast(), a.square());
+            wide.add_prod(a, b);
+            naive += a * b;
+        }
+        assert_eq!(wide.reduce(), naive);
+
+        for _ in 0..1_000 {
             let a = Fp256::sample_rng(&mut rng);
             let b = Fp256::sample_rng(&mut rng);
             let c = Fp256::sample_rng(&mut rng);
             assert_eq!(a + b, b + a);
             assert_eq!((a + b) - b, a);
             assert_eq!(a + (-a), Fp256::ZERO);
+            assert_eq!(a.double_fast(), a + a);
             assert_eq!(a * (b + c), a * b + a * c);
             assert_eq!((a * b) * c, a * (b * c));
             assert_eq!(a * b, b * a);
-            assert_eq!(a.square(), a * a);
+            assert_eq!(a.square_fast(), a * a);
             if !a.is_zero() {
                 assert_eq!(a * a.inverse(), Fp256::ONE);
-                let sq = a.square();
+                let sq = a.square_fast();
                 let r = sq.sqrt().expect("square has sqrt");
                 assert!(r == a || r == -a);
             }
@@ -840,19 +1888,28 @@ mod tests {
     #[test]
     fn fp256_ext2_axioms_and_inverse() {
         let mut rng = XofRng::from_seed([0x99; 32]);
-        for _ in 0..1_000 {
+        let mut wide = Fp256Ext2WideAcc::ZERO;
+        let mut naive = Fp256Ext2::ZERO;
+        for _ in 0..2_000 {
             let a = Fp256Ext2::sample_rng(&mut rng);
             let b = Fp256Ext2::sample_rng(&mut rng);
             let c = Fp256Ext2::sample_rng(&mut rng);
+            let s = Fp256::sample_rng(&mut rng);
+            assert_eq!(a * b, a.mul_const(b));
+            assert_eq!(a.square_fast(), a.square());
             assert_eq!(a * (b + c), a * b + a * c);
             assert_eq!((a * b) * c, a * (b * c));
             assert_eq!(a * b, b * a);
-            assert_eq!(a.square(), a * a);
+            assert_eq!(a.square_fast(), a * a);
+            wide.add_prod(a, b);
+            wide.add_prod_base(c, s);
+            naive += a * b + c.mul_base(s);
             if !a.is_zero() {
                 assert_eq!(a * a.inverse(), Fp256Ext2::ONE);
             }
             let bytes = a.to_le_bytes();
             assert_eq!(Fp256Ext2::from_le_bytes(&bytes), Some(a));
         }
+        assert_eq!(wide.reduce(), naive);
     }
 }

@@ -8,12 +8,11 @@
 
 use dsig_binfield::clmul::clmul_u64;
 use dsig_field::keccak::{DOMAIN_IDEAL_ORACLE, turboshake256};
+use dsig_field::par;
 use dsig_field::rng::XofRng;
 use dsig_field::Transcript;
 
-use dsig_field::par;
-
-use crate::circle::{PAR_MIN_PAIRS, eq_eval, eq_table, fold_scalar_step};
+use crate::circle::{PAR_MIN_PAIRS, eq_eval, eq_table, fold_scalar_in_place, mle_eval_scalar};
 use crate::fp256::{CircleScalar, Fp256};
 
 pub const SHARED_BITS: usize = 768;
@@ -102,41 +101,49 @@ pub fn build_patterns(a: &[[u128; BLOCKS]; REPS]) -> Vec<[u8; NUM_CHUNKS_6]> {
     let mut pat = vec![[0u8; NUM_CHUNKS_6]; MAC_BITS];
     for r in 0..REPS {
         for j in 0..BLOCKS {
-            let a_rj = a[r][j];
+            let mut col = a[r][j];
             for ell in 0..128 {
-                let col = gf128_mul(a_rj, 1u128 << ell);
                 let bit_idx = 128 * j + ell;
                 let chunk = bit_idx / 6;
-                let sub = (bit_idx % 6) as u8;
-                let mask_bit = 1u8 << sub;
+                let mask_bit = 1u8 << (bit_idx % 6);
                 let mut rem = col;
                 while rem != 0 {
                     let k = rem.trailing_zeros() as usize;
                     pat[128 * r + k][chunk] |= mask_bit;
                     rem &= rem - 1;
                 }
+                let msb = col >> 127;
+                col = (col << 1) ^ (0u128.wrapping_sub(msb) & 0x87);
             }
         }
     }
     pat
 }
 
-#[inline(always)]
-fn sigma_fp(bit: Fp256) -> Fp256 {
-    Fp256::ONE - bit.double()
-}
-
-fn eval_t6_table(x_bits: &[Fp256; SHARED_BITS]) -> Vec<[Fp256; 64]> {
-    let mut out = vec![[Fp256::ONE; 64]; NUM_CHUNKS_6];
-    for c in 0..NUM_CHUNKS_6 {
-        let s: [Fp256; 6] = core::array::from_fn(|b| sigma_fp(x_bits[6 * c + b]));
-        out[c][0] = Fp256::ONE;
-        for p in 1usize..64 {
-            let low = p.trailing_zeros() as usize;
-            out[c][p] = out[c][p & (p - 1)] * s[low];
+/// Chunk-major (`128 × 384`) pattern matrix `pat[chunk][m] in 0..64` for sequential L1-friendly scans.
+fn build_patterns_by_chunk(a: &[[u128; BLOCKS]; REPS]) -> Vec<[u8; MAC_BITS]> {
+    let mut pat = vec![[0u8; MAC_BITS]; NUM_CHUNKS_6];
+    for r in 0..REPS {
+        let m_base = 128 * r;
+        for j in 0..BLOCKS {
+            let mut col = a[r][j];
+            for ell in 0..128 {
+                let bit_idx = 128 * j + ell;
+                let chunk = bit_idx / 6;
+                let mask_bit = 1u8 << (bit_idx % 6);
+                let row = &mut pat[chunk];
+                let mut rem = col;
+                while rem != 0 {
+                    let k = rem.trailing_zeros() as usize;
+                    row[m_base + k] |= mask_bit;
+                    rem &= rem - 1;
+                }
+                let msb = col >> 127;
+                col = (col << 1) ^ (0u128.wrapping_sub(msb) & 0x87);
+            }
         }
     }
-    out
+    pat
 }
 
 /// Largest interpolation degree supported by [`interp_at`].
@@ -161,13 +168,17 @@ const INV_FACT: [Fp256; MAX_INTERP_DEG + 1] = {
 };
 
 /// Evaluate the degree-`d` polynomial with values `vals[0..=d]` on the nodes `0..=d` at `r`
-/// (Lagrange form with weights `(-1)^(d-i) / (i! (d-i)!)` and prefix/suffix products of `r - j`).
+/// using stack-allocated prefix/suffix products (zero heap allocations).
 fn interp_at<S: CircleScalar>(vals: &[S], r: S) -> S {
     let d = vals.len() - 1;
     assert!(d <= MAX_INTERP_DEG, "interpolation degree {d} exceeds {MAX_INTERP_DEG}");
-    let diffs: Vec<S> = (0..=d).map(|j| r - S::from_base(Fp256::from_u64(j as u64))).collect();
-    // suffix[i] = prod_{j > i} (r - j)
-    let mut suffix = vec![S::ONE; d + 1];
+    let mut diffs = [S::ZERO; MAX_INTERP_DEG + 1];
+    let mut cur = r;
+    for slot in diffs.iter_mut().take(d + 1) {
+        *slot = cur;
+        cur -= S::ONE;
+    }
+    let mut suffix = [S::ONE; MAX_INTERP_DEG + 1];
     for i in (0..d).rev() {
         suffix[i] = suffix[i + 1] * diffs[i + 1];
     }
@@ -176,7 +187,7 @@ fn interp_at<S: CircleScalar>(vals: &[S], r: S) -> S {
     for i in 0..=d {
         let w = INV_FACT[i] * INV_FACT[d - i];
         let term = (vals[i] * prefix * suffix[i]).mul_base(w);
-        if (d - i) % 2 == 1 {
+        if (d - i) & 1 == 1 {
             acc -= term;
         } else {
             acc += term;
@@ -190,9 +201,59 @@ fn interp_at<S: CircleScalar>(vals: &[S], r: S) -> S {
 fn pow2_s<S: CircleScalar>(e: usize) -> S {
     let mut v = Fp256::ONE;
     for _ in 0..e {
-        v = v.double();
+        v = v.double_fast();
     }
     S::from_base(v)
+}
+
+/// Sparse linear accumulator `(slot, weight)` eliminating 18 dense `Vec<S>` allocations.
+struct SparseWeights<S: CircleScalar> {
+    terms: Vec<(usize, S)>,
+}
+
+impl<S: CircleScalar> SparseWeights<S> {
+    #[inline]
+    fn with_capacity(cap: usize) -> Self {
+        Self { terms: Vec::with_capacity(cap) }
+    }
+
+    #[inline(always)]
+    fn add(&mut self, slot: usize, weight: S) {
+        if !weight.is_zero() {
+            self.terms.push((slot, weight));
+        }
+    }
+
+    #[inline(always)]
+    fn add_slot_scalar(&mut self, weight: S, slot: usize) {
+        if !weight.is_zero() {
+            if S::BASE_SLOTS == 1 {
+                self.terms.push((slot, weight));
+            } else {
+                // Match `CircleScalar::add_slot_weight` cleanly via a 2-slot mini array.
+                let mut pair = [S::ZERO; 2];
+                S::add_slot_weight(weight, 0, &mut pair);
+                self.terms.push((slot, pair[0]));
+                self.terms.push((slot + 1, pair[1]));
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn add_sigma(&mut self, scale: S, bit_slot: usize, one_wire: usize) {
+        if !scale.is_zero() {
+            self.terms.push((one_wire, scale));
+            self.terms.push((bit_slot, -scale.double()));
+        }
+    }
+
+    fn dot_base(&self, x: &[Fp256]) -> S {
+        let mut acc = S::wide_zero();
+        for &(idx, w) in &self.terms {
+            S::wide_add_prod_base(&mut acc, w, x[idx]);
+        }
+        S::wide_reduce(acc)
+    }
 }
 
 /// Univariate-separable mask of degree `deg` per round (`deg_last` on final round) over `n` vars.
@@ -243,6 +304,7 @@ impl<S: CircleScalar> DegMask<S> {
         pow2_s::<S>(self.n) * self.m0 + pow2_s::<S>(self.n - 1) * s
     }
 
+    #[cfg(debug_assertions)]
     fn eval(&self, pt: &[S]) -> S {
         let mut acc = self.m0;
         for (&x, row) in pt.iter().zip(self.coeffs.iter()) {
@@ -255,32 +317,46 @@ impl<S: CircleScalar> DegMask<S> {
         acc
     }
 
-    fn add_sum_weights(n: usize, deg: usize, deg_last: usize, base_slot: usize, scale: S, weights: &mut [S]) {
+    fn add_sum_weights_sparse(
+        n: usize,
+        deg: usize,
+        deg_last: usize,
+        base_slot: usize,
+        scale: S,
+        out: &mut SparseWeights<S>,
+    ) {
         let stride = S::BASE_SLOTS;
         let mut pos = base_slot;
-        S::add_slot_weight(scale * pow2_s::<S>(n), pos, weights);
+        out.add_slot_scalar(scale * pow2_s::<S>(n), pos);
         pos += stride;
         let pnm1 = scale * pow2_s::<S>(n - 1);
         for k in 0..n {
             let d = if k + 1 == n { deg_last } else { deg };
             for _ in 0..d {
-                S::add_slot_weight(pnm1, pos, weights);
+                out.add_slot_scalar(pnm1, pos);
                 pos += stride;
             }
         }
     }
 
-    fn add_eval_weights(pt: &[S], deg: usize, deg_last: usize, base_slot: usize, scale: S, weights: &mut [S]) {
+    fn add_eval_weights_sparse(
+        pt: &[S],
+        deg: usize,
+        deg_last: usize,
+        base_slot: usize,
+        scale: S,
+        out: &mut SparseWeights<S>,
+    ) {
         let n = pt.len();
         let stride = S::BASE_SLOTS;
         let mut pos = base_slot;
-        S::add_slot_weight(scale, pos, weights);
+        out.add_slot_scalar(scale, pos);
         pos += stride;
         for (k, &x) in pt.iter().enumerate() {
             let d = if k + 1 == n { deg_last } else { deg };
             let mut xp = x;
             for _ in 0..d {
-                S::add_slot_weight(scale * xp, pos, weights);
+                out.add_slot_scalar(scale * xp, pos);
                 pos += stride;
                 xp *= x;
             }
@@ -522,22 +598,45 @@ impl<S: CircleScalar> MacLinkProof<S> {
     }
 }
 
-fn prove_prod_sumcheck<S: CircleScalar, const K: usize>(
+/// Scale `v` by a small signed integer `c` (used in Round-0 bucket epilogue).
+#[inline(always)]
+fn scale_small_i64<S: CircleScalar>(v: S, c: i64) -> S {
+    match c {
+        0 => S::ZERO,
+        1 => v,
+        -1 => -v,
+        2 => v.double(),
+        -2 => -v.double(),
+        3 => v.double() + v,
+        -3 => -(v.double() + v),
+        _ if c > 0 => v.mul_base(Fp256::from_u64(c as u64)),
+        _ => -v.mul_base(Fp256::from_u64((-c) as u64)),
+    }
+}
+
+/// Masked product sumcheck over `K` sign-bit (`0 => +1, 1 => -1`) columns:
+/// * **Round 0:** zero-multiplication `2^(2K)`-bucket accumulation + 4-entry LUT column fold!
+/// * **Rounds 1..n:** stack accumulators with lazy `WideAcc` + in-place folding.
+/// * Returns `(rounds, challenges, final_sc, children, w_eval)` directly (avoiding a separate
+///   `mle_eval_scalar(&w_tbl, &r_ch)` sweep!).
+fn prove_prod_sumcheck_signs<S: CircleScalar, const K: usize, const B: usize>(
     mut w_tbl: Vec<S>,
-    mut cols: [Vec<S>; K],
+    sign_cols: [&[u8]; K],
     rand: [S; K],
     mask: &DegMask<S>,
     mut claim: S,
     label: &[u8],
     t: &mut Transcript,
-) -> Result<(Vec<MaskedRoundPoly<S>>, Vec<S>, S, [S; K]), MacLinkError> {
+) -> Result<(Vec<MaskedRoundPoly<S>>, Vec<S>, S, [S; K], S), MacLinkError> {
     let n = mask.n;
     let deg = K + 1;
     let deg_last = 2 * K + 1;
     debug_assert_eq!(mask.deg, deg);
     debug_assert_eq!(mask.deg_last, deg_last);
+    debug_assert_eq!(B, 1usize << (2 * K));
+    debug_assert!(n >= 2);
 
-    let mut suffix = vec![S::ZERO; n];
+    let mut suffix = [S::ZERO; 16];
     for k in (0..n).rev() {
         if k == n - 1 {
             suffix[k] = S::ZERO;
@@ -553,15 +652,11 @@ fn prove_prod_sumcheck<S: CircleScalar, const K: usize>(
     let mut prefix_m = mask.m0;
     let mut rounds = Vec::with_capacity(n);
     let mut challenges = Vec::with_capacity(n);
-    let mut finals = [S::ZERO; K];
 
-    for k in 0..n {
-        let d = if k + 1 == n { deg_last } else { deg };
+    let add_mask_evals = |k: usize, d: usize, prefix_m: S, evals: &mut [S]| {
         let rem = n - 1 - k;
         let scale = pow2_s::<S>(rem);
         let m_const = scale * prefix_m + if rem > 0 { pow2_s::<S>(rem - 1) * suffix[k] } else { S::ZERO };
-
-        let mut evals = vec![S::ZERO; d + 1];
         for pt in 0..=d {
             let x = S::from_base(Fp256::from_u64(pt as u64));
             let mut mv = m_const;
@@ -572,30 +667,127 @@ fn prove_prod_sumcheck<S: CircleScalar, const K: usize>(
             }
             evals[pt] = mv;
         }
+    };
+
+    // ---- Round 0: Zero-mul 2^(2K)-bucket accumulation + 4-entry LUT fold ----
+    let mut cols: [Vec<S>; K] = {
+        let d = deg;
+        let mut evals = [S::ZERO; 10];
+        add_mask_evals(0, d, prefix_m, &mut evals[..=d]);
+
+        let pairs = w_tbl.len() / 2;
+        let mut sum_w0 = [S::ZERO; B];
+        let mut sum_w1 = [S::ZERO; B];
+        for i in 0..pairs {
+            let i0 = 2 * i;
+            let i1 = i0 + 1;
+            let mut pat = 0usize;
+            for j in 0..K {
+                let bits = ((sign_cols[j][i0] as usize) << 1) | (sign_cols[j][i1] as usize);
+                pat |= bits << (2 * j);
+            }
+            sum_w0[pat] += w_tbl[i0];
+            sum_w1[pat] += w_tbl[i1];
+        }
+
+        for pat in 0..B {
+            let sw0 = sum_w0[pat];
+            let sw1 = sum_w1[pat];
+            if sw0.is_zero() && sw1.is_zero() {
+                continue;
+            }
+            let dw = sw1 - sw0;
+            let mut wx = sw0;
+            for pt in 0..=d {
+                let x_i = pt as i64;
+                let mut prod: i64 = 1;
+                for j in 0..K {
+                    let bits = (pat >> (2 * j)) & 3;
+                    let cj = match bits {
+                        0 => 1,             // (+1, +1) -> +1
+                        1 => 1 - 2 * x_i,   // (+1, -1) -> 1 - 2x
+                        2 => 2 * x_i - 1,   // (-1, +1) -> 2x - 1
+                        _ => -1,            // (-1, -1) -> -1
+                    };
+                    prod *= cj;
+                }
+                evals[pt] += scale_small_i64(wx, prod);
+                wx += dw;
+            }
+        }
+
+        if evals[0] + evals[1] != claim {
+            return Err(MacLinkError::Sumcheck);
+        }
+        let mut msg = [S::ZERO; 10];
+        msg[0] = evals[0];
+        msg[1..d].copy_from_slice(&evals[2..=d]);
+        S::absorb_slice(t, label, &msg[..d]);
+        let r0 = S::sample_transcript(t);
+        rounds.push(MaskedRoundPoly { p0: evals[0], high: evals[2..=d].to_vec() });
+        challenges.push(r0);
+        claim = interp_at(&evals[..=d], r0);
+
+        let mut rp = r0;
+        for &c in &mask.coeffs[0] {
+            prefix_m += c * rp;
+            rp *= r0;
+        }
+
+        // Fold `w_tbl` in-place, and build `cols[0..K]` via 4-entry LUT (ZERO field muls!).
+        fold_scalar_in_place(&mut w_tbl, r0);
+        let two_r0 = r0.double();
+        let lut = [S::ONE, S::ONE - two_r0, two_r0 - S::ONE, -S::ONE];
+        core::array::from_fn(|j| {
+            let sc = sign_cols[j];
+            let mut v = Vec::with_capacity(pairs);
+            for i in 0..pairs {
+                let code = ((sc[2 * i] as usize) << 1) | (sc[2 * i + 1] as usize);
+                v.push(lut[code]);
+            }
+            v
+        })
+    };
+
+    // ---- Rounds 1..n-1: stack WideAcc + in-place folding ----
+    let mut finals = [S::ZERO; K];
+    let mut w_eval = S::ZERO;
+    for k in 1..n {
+        let d = if k + 1 == n { deg_last } else { deg };
+        let mut evals = [S::ZERO; 10];
+        add_mask_evals(k, d, prefix_m, &mut evals[..=d]);
 
         let pairs = w_tbl.len() / 2;
         if k + 1 < n {
             let sums = par::fold_range(
                 pairs,
                 PAR_MIN_PAIRS,
-                || vec![S::ZERO; d + 1],
+                || [S::wide_zero(); 10],
                 |mut acc, i| {
-                    let (w0, w1) = (w_tbl[2 * i], w_tbl[2 * i + 1]);
+                    let i0 = 2 * i;
+                    let i1 = i0 + 1;
+                    let (w0, w1) = (w_tbl[i0], w_tbl[i1]);
                     let dw = w1 - w0;
                     let mut c0 = [S::ZERO; K];
                     let mut dc = [S::ZERO; K];
                     for j in 0..K {
-                        c0[j] = cols[j][2 * i];
-                        dc[j] = cols[j][2 * i + 1] - c0[j];
+                        c0[j] = cols[j][i0];
+                        dc[j] = cols[j][i1] - c0[j];
                     }
+                    // Fast path for `L_0` (`K == 3`): 15/16 of early-round pairs have `l0_c == 1` identically!
+                    let last_is_one = K == 3 && c0[K - 1] == S::ONE && dc[K - 1].is_zero();
                     let mut wx = w0;
                     let mut cx = c0;
-                    for slot in acc.iter_mut() {
-                        let mut prod = wx;
-                        for &c in &cx {
-                            prod *= c;
-                        }
-                        *slot += prod;
+                    for pt in 0..=d {
+                        let prod_c = if K == 2 {
+                            cx[0] * cx[1]
+                        } else if K == 3 {
+                            let p01 = cx[0] * cx[1];
+                            if last_is_one { p01 } else { p01 * cx[2] }
+                        } else {
+                            (cx[0] * cx[1]) * (cx[2] * cx[3])
+                        };
+                        S::wide_add_prod(&mut acc[pt], wx, prod_c);
                         wx += dw;
                         for j in 0..K {
                             cx[j] += dc[j];
@@ -604,14 +796,14 @@ fn prove_prod_sumcheck<S: CircleScalar, const K: usize>(
                     acc
                 },
                 |mut a, b| {
-                    for (x, y) in a.iter_mut().zip(b) {
-                        *x += y;
+                    for pt in 0..=d {
+                        S::wide_merge(&mut a[pt], &b[pt]);
                     }
                     a
                 },
             );
-            for (e, s) in evals.iter_mut().zip(sums) {
-                *e += s;
+            for pt in 0..=d {
+                evals[pt] += S::wide_reduce(sums[pt]);
             }
         } else {
             debug_assert_eq!(pairs, 1);
@@ -632,14 +824,14 @@ fn prove_prod_sumcheck<S: CircleScalar, const K: usize>(
         if evals[0] + evals[1] != claim {
             return Err(MacLinkError::Sumcheck);
         }
-        let mut msg = Vec::with_capacity(d);
-        msg.push(evals[0]);
-        msg.extend_from_slice(&evals[2..]);
-        S::absorb_slice(t, label, &msg);
+        let mut msg = [S::ZERO; 10];
+        msg[0] = evals[0];
+        msg[1..d].copy_from_slice(&evals[2..=d]);
+        S::absorb_slice(t, label, &msg[..d]);
         let r = S::sample_transcript(t);
-        rounds.push(MaskedRoundPoly { p0: evals[0], high: evals[2..].to_vec() });
+        rounds.push(MaskedRoundPoly { p0: evals[0], high: evals[2..=d].to_vec() });
         challenges.push(r);
-        claim = interp_at(&evals, r);
+        claim = interp_at(&evals[..=d], r);
 
         let mut rp = r;
         for &c in &mask.coeffs[k] {
@@ -647,19 +839,20 @@ fn prove_prod_sumcheck<S: CircleScalar, const K: usize>(
             rp *= r;
         }
         if k + 1 < n {
-            w_tbl = fold_scalar_step(&w_tbl, r);
+            fold_scalar_in_place(&mut w_tbl, r);
             for j in 0..K {
-                cols[j] = fold_scalar_step(&cols[j], r);
+                fold_scalar_in_place(&mut cols[j], r);
             }
         } else {
             let zr = r * (S::ONE - r);
             for j in 0..K {
                 finals[j] = cols[j][0] + r * (cols[j][1] - cols[j][0]) + zr * rand[j];
             }
+            w_eval = w_tbl[0] + r * (w_tbl[1] - w_tbl[0]);
         }
     }
 
-    Ok((rounds, challenges, claim, finals))
+    Ok((rounds, challenges, claim, finals, w_eval))
 }
 
 fn verify_prod_sumcheck<S: CircleScalar>(
@@ -680,16 +873,16 @@ fn verify_prod_sumcheck<S: CircleScalar>(
         if rp.high.len() != d - 1 {
             return Err(MacLinkError::Shape);
         }
-        let mut msg = Vec::with_capacity(d);
-        msg.push(rp.p0);
-        msg.extend_from_slice(&rp.high);
-        S::absorb_slice(t, label, &msg);
+        let mut msg = [S::ZERO; 10];
+        msg[0] = rp.p0;
+        msg[1..d].copy_from_slice(&rp.high);
+        S::absorb_slice(t, label, &msg[..d]);
         let r = S::sample_transcript(t);
-        let mut evals = Vec::with_capacity(d + 1);
-        evals.push(rp.p0);
-        evals.push(claim - rp.p0);
-        evals.extend_from_slice(&rp.high);
-        claim = interp_at(&evals, r);
+        let mut evals = [S::ZERO; 11];
+        evals[0] = rp.p0;
+        evals[1] = claim - rp.p0;
+        evals[2..=d].copy_from_slice(&rp.high);
+        claim = interp_at(&evals[..=d], r);
         challenges.push(r);
     }
     Ok((challenges, claim))
@@ -711,55 +904,42 @@ pub struct MacLinkWitnessSlots {
     pub input_len: usize,
 }
 
-/// Add linear weights for `scale * (1 - 2 * input[bit_slot])` into `(weights, const_acc)`.
-#[inline]
-fn add_sigma_weight<S: CircleScalar>(scale: S, bit_slot: usize, one_wire: usize, weights: &mut [S]) {
-    let neg_two = Fp256::ZERO - Fp256::TWO;
-    weights[one_wire] += scale;
-    weights[bit_slot] += scale.mul_base(neg_two);
-}
-
-/// Decompose `alpha_6 * T6_left~(r_t6) + beta_6 * T6_right~(r_t6)` into exact linear weights on
-/// `V_D` (`x_bits`, `one_wire`), `T2_prod` (`256`), and `T3_prod` (`1024`).
+/// Decompose `alpha_6 * T6_left~(r_t6) + beta_6 * T6_right~(r_t6)` into exact sparse linear weights
+/// on `V_D` (`x_bits`, `one_wire`), `T2_prod` (`256`), and `T3_prod` (`1024`).
 fn decompose_t6_children<S: CircleScalar>(
     r_t6: &[S],
     alpha_6: S,
     beta_6: S,
     slots: MacLinkWitnessSlots,
-) -> (Vec<S>, Vec<S>, Vec<S>) {
-    // Index in T6 is `(c << 6) | p`: low 6 bits = `p` (`p_lo = p & 7` = bits 0..3, `p_hi = p >> 3` = bits 3..6),
-    // high 7 bits = `c` (`0..128`).
+) -> (SparseWeights<S>, Vec<S>, Vec<S>) {
     let eq_p_lo = eq_table(&r_t6[0..3]); // len 8
     let eq_p_hi = eq_table(&r_t6[3..6]); // len 8
     let eq_c = eq_table(&r_t6[6..13]);   // len 128
 
-    // Sum over p_hi of eq_p_hi = 1; sum over p_lo of eq_p_lo = 1!
-    let mut w_vd = vec![S::ZERO; slots.input_len];
+    let mut w_vd = SparseWeights::with_capacity(1600);
     let mut w_t2 = vec![S::ZERO; 256];
     let mut w_t3 = vec![S::ZERO; 1024];
 
     for c in 0..NUM_CHUNKS_6 {
         let ec = eq_c[c];
-        // Left: `T3_val(2*c, p_lo)` weighted by `alpha_6 * ec * eq_p_lo[q]`.
         let h_lo = 2 * c;
         let a_ec = alpha_6 * ec;
-        w_vd[slots.one_wire] += a_ec * eq_p_lo[0];
-        add_sigma_weight(a_ec * eq_p_lo[1], slots.x_bits_start + 3 * h_lo, slots.one_wire, &mut w_vd);
-        add_sigma_weight(a_ec * eq_p_lo[2], slots.x_bits_start + 3 * h_lo + 1, slots.one_wire, &mut w_vd);
+        w_vd.add(slots.one_wire, a_ec * eq_p_lo[0]);
+        w_vd.add_sigma(a_ec * eq_p_lo[1], slots.x_bits_start + 3 * h_lo, slots.one_wire);
+        w_vd.add_sigma(a_ec * eq_p_lo[2], slots.x_bits_start + 3 * h_lo + 1, slots.one_wire);
         w_t2[h_lo] += a_ec * eq_p_lo[3];
-        add_sigma_weight(a_ec * eq_p_lo[4], slots.x_bits_start + 3 * h_lo + 2, slots.one_wire, &mut w_vd);
+        w_vd.add_sigma(a_ec * eq_p_lo[4], slots.x_bits_start + 3 * h_lo + 2, slots.one_wire);
         w_t3[h_lo << 2] += a_ec * eq_p_lo[5];
         w_t3[(h_lo << 2) + 1] += a_ec * eq_p_lo[6];
         w_t3[(h_lo << 2) + 2] += a_ec * eq_p_lo[7];
 
-        // Right: `T3_val(2*c + 1, p_hi)` weighted by `beta_6 * ec * eq_p_hi[q]`.
         let h_hi = 2 * c + 1;
         let b_ec = beta_6 * ec;
-        w_vd[slots.one_wire] += b_ec * eq_p_hi[0];
-        add_sigma_weight(b_ec * eq_p_hi[1], slots.x_bits_start + 3 * h_hi, slots.one_wire, &mut w_vd);
-        add_sigma_weight(b_ec * eq_p_hi[2], slots.x_bits_start + 3 * h_hi + 1, slots.one_wire, &mut w_vd);
+        w_vd.add(slots.one_wire, b_ec * eq_p_hi[0]);
+        w_vd.add_sigma(b_ec * eq_p_hi[1], slots.x_bits_start + 3 * h_hi, slots.one_wire);
+        w_vd.add_sigma(b_ec * eq_p_hi[2], slots.x_bits_start + 3 * h_hi + 1, slots.one_wire);
         w_t2[h_hi] += b_ec * eq_p_hi[3];
-        add_sigma_weight(b_ec * eq_p_hi[4], slots.x_bits_start + 3 * h_hi + 2, slots.one_wire, &mut w_vd);
+        w_vd.add_sigma(b_ec * eq_p_hi[4], slots.x_bits_start + 3 * h_hi + 2, slots.one_wire);
         w_t3[h_hi << 2] += b_ec * eq_p_hi[5];
         w_t3[(h_hi << 2) + 1] += b_ec * eq_p_hi[6];
         w_t3[(h_hi << 2) + 2] += b_ec * eq_p_hi[7];
@@ -771,76 +951,80 @@ fn decompose_t6_children<S: CircleScalar>(
 fn decompose_t3_children<S: CircleScalar>(
     r_t3: &[S],
     slots: MacLinkWitnessSlots,
-) -> (Vec<S>, Vec<S>, Vec<S>) {
+) -> (SparseWeights<S>, Vec<S>, SparseWeights<S>) {
     let eq_t = eq_table(&r_t3[0..2]); // len 4
     let eq_h = eq_table(&r_t3[2..10]); // len 256
-    let mut w_vd_left = vec![S::ZERO; slots.input_len];
+    let mut w_vd_left = SparseWeights::with_capacity(1400);
     let mut w_t2_left = vec![S::ZERO; 256];
-    let mut w_vd_right = vec![S::ZERO; slots.input_len];
+    let mut w_vd_right = SparseWeights::with_capacity(800);
     let s2_weight = eq_t[0] + eq_t[1] + eq_t[2];
     for h in 0..256 {
         let eh = eq_h[h];
-        // Left: t=0 -> s0, t=1 -> s1, t=2 -> T2[h], t=3 -> 1.
-        add_sigma_weight(eh * eq_t[0], slots.x_bits_start + 3 * h, slots.one_wire, &mut w_vd_left);
-        add_sigma_weight(eh * eq_t[1], slots.x_bits_start + 3 * h + 1, slots.one_wire, &mut w_vd_left);
+        w_vd_left.add_sigma(eh * eq_t[0], slots.x_bits_start + 3 * h, slots.one_wire);
+        w_vd_left.add_sigma(eh * eq_t[1], slots.x_bits_start + 3 * h + 1, slots.one_wire);
         w_t2_left[h] += eh * eq_t[2];
-        w_vd_left[slots.one_wire] += eh * eq_t[3];
-        // Right: t=0,1,2 -> s2, t=3 -> 1.
-        add_sigma_weight(eh * s2_weight, slots.x_bits_start + 3 * h + 2, slots.one_wire, &mut w_vd_right);
-        w_vd_right[slots.one_wire] += eh * eq_t[3];
+        w_vd_left.add(slots.one_wire, eh * eq_t[3]);
+        w_vd_right.add_sigma(eh * s2_weight, slots.x_bits_start + 3 * h + 2, slots.one_wire);
+        w_vd_right.add(slots.one_wire, eh * eq_t[3]);
     }
     (w_vd_left, w_t2_left, w_vd_right)
 }
 
 /// Decompose `T2_left~(r_t2)` (`s0`) and `T2_right~(r_t2)` (`s1`) (`8` vars: `h in 0..256`).
-fn decompose_t2_children<S: CircleScalar>(r_t2: &[S], slots: MacLinkWitnessSlots) -> (Vec<S>, Vec<S>) {
+fn decompose_t2_children<S: CircleScalar>(
+    r_t2: &[S],
+    slots: MacLinkWitnessSlots,
+) -> (SparseWeights<S>, SparseWeights<S>) {
     let eq_h = eq_table(r_t2);
-    let mut w_l = vec![S::ZERO; slots.input_len];
-    let mut w_r = vec![S::ZERO; slots.input_len];
+    let mut w_l = SparseWeights::with_capacity(520);
+    let mut w_r = SparseWeights::with_capacity(520);
     for h in 0..256 {
         let eh = eq_h[h];
-        add_sigma_weight(eh, slots.x_bits_start + 3 * h, slots.one_wire, &mut w_l);
-        add_sigma_weight(eh, slots.x_bits_start + 3 * h + 1, slots.one_wire, &mut w_r);
+        w_l.add_sigma(eh, slots.x_bits_start + 3 * h, slots.one_wire);
+        w_r.add_sigma(eh, slots.x_bits_start + 3 * h + 1, slots.one_wire);
     }
     (w_l, w_r)
 }
 
-fn dot_base<S: CircleScalar>(w: &[S], x: &[Fp256]) -> S {
+/// Dot product of `w: &[S]` against a sign-bit slice (`0 => +1, 1 => -1`), ZERO field muls!
+fn dot_signs<S: CircleScalar>(w: &[S], signs: &[u8]) -> S {
     let mut acc = S::ZERO;
-    for (&wi, &xi) in w.iter().zip(x.iter()) {
-        if !wi.is_zero() {
-            acc += wi.mul_base(xi);
+    for (&wi, &sb) in w.iter().zip(signs.iter()) {
+        if sb == 0 {
+            acc += wi;
+        } else {
+            acc -= wi;
         }
     }
     acc
 }
 
-/// Build the `8,192`-element linear weight vector on `T6` plus constant offset for `m >= 384`,
-/// corresponding to `alpha_ab * l0_a~(r_leaf) + beta_ab * l0_b~(r_leaf)`.
-fn build_t6_weights<S: CircleScalar>(
-    pat: &[[u8; NUM_CHUNKS_6]],
+/// Factored `8,192`-element `T6` weight builder (6× fewer muls by factoring `eq_c[c]` out of the
+/// `m = 0..384` accumulation loop).
+fn build_t6_weights_factored<S: CircleScalar>(
+    pat_by_chunk: &[[u8; MAC_BITS]],
     r_leaf: &[S],
     alpha_ab: S,
     beta_ab: S,
 ) -> (Vec<S>, S) {
-    // Index in L_0 is `(m << 6) | c` -> low 6 bits = `c`, high 9 bits = `m`.
     let eq_c = eq_table(&r_leaf[0..6]); // len 64
     let eq_m = eq_table(&r_leaf[6..15]); // len 512
     let mut w_t6 = vec![S::ZERO; 8192];
-    for m in 0..MAC_BITS {
-        let em = eq_m[m];
-        let a_em = alpha_ab * em;
-        let b_em = beta_ab * em;
-        let row = &pat[m];
-        for c in 0..NUM_LEAVES {
-            let ec = eq_c[c];
-            let p_even = row[2 * c] as usize;
-            let p_odd = row[2 * c + 1] as usize;
-            w_t6[((2 * c) << 6) | p_even] += a_em * ec;
-            w_t6[((2 * c + 1) << 6) | p_odd] += b_em * ec;
+
+    for chunk in 0..NUM_CHUNKS_6 {
+        let scale = if (chunk & 1) == 0 { alpha_ab } else { beta_ab } * eq_c[chunk >> 1];
+        let pat_col = &pat_by_chunk[chunk];
+        let dst = &mut w_t6[chunk * 64..(chunk + 1) * 64];
+        for m in 0..MAC_BITS {
+            dst[pat_col[m] as usize] += eq_m[m];
+        }
+        for slot in dst.iter_mut() {
+            if !slot.is_zero() {
+                *slot *= scale;
+            }
         }
     }
-    // For m >= 384, l0_a = l0_b = 1, sum_c eq_c[c] = 1 -> constant `(alpha_ab + beta_ab) * sum_{m>=384} eq_m[m]`.
+
     let mut pad_m_sum = S::ZERO;
     for &em in &eq_m[MAC_BITS..512] {
         pad_m_sum += em;
@@ -849,30 +1033,76 @@ fn build_t6_weights<S: CircleScalar>(
     (w_t6, const_off)
 }
 
-/// Build `l0_c~(r_leaf)` linear weights on `V_D`:
-/// `l0_c[m, c] = 1 - 2 * b_m` if `c == 0 && m < 384`, else `1`.
-fn build_l0c_weights<S: CircleScalar>(r_leaf: &[S], slots: MacLinkWitnessSlots) -> Vec<S> {
+/// Direct verifier evaluation of `mle_eval_scalar(&w_t6, &r_t6)` without materializing `w_t6`
+/// (7× fewer muls and 64× fewer Montgomery reductions via stack L1 buckets + `WideAcc`).
+fn eval_t6_weights_direct<S: CircleScalar>(
+    pat_by_chunk: &[[u8; MAC_BITS]],
+    r_leaf: &[S],
+    alpha_ab: S,
+    beta_ab: S,
+    r_t6: &[S],
+) -> S {
+    let eq_c = eq_table(&r_leaf[0..6]); // len 64
+    let eq_m = eq_table(&r_leaf[6..15]); // len 512
+    let eq_p = eq_table(&r_t6[0..6]); // len 64
+    let eq_chunk = eq_table(&r_t6[6..13]); // len 128
+
+    let mut total = S::wide_zero();
+    let mut bucket = [S::ZERO; 64];
+    for chunk in 0..NUM_CHUNKS_6 {
+        bucket.fill(S::ZERO);
+        let pat_col = &pat_by_chunk[chunk];
+        for m in 0..MAC_BITS {
+            bucket[pat_col[m] as usize] += eq_m[m];
+        }
+        let mut inner = S::wide_zero();
+        for p in 0..64 {
+            if !bucket[p].is_zero() {
+                S::wide_add_prod(&mut inner, bucket[p], eq_p[p]);
+            }
+        }
+        let scale = (if (chunk & 1) == 0 { alpha_ab } else { beta_ab } * eq_c[chunk >> 1]) * eq_chunk[chunk];
+        S::wide_add_prod(&mut total, scale, S::wide_reduce(inner));
+    }
+    S::wide_reduce(total)
+}
+
+fn t6_const_offset<S: CircleScalar>(r_leaf: &[S], alpha_ab: S, beta_ab: S) -> S {
+    let eq_m = eq_table(&r_leaf[6..15]);
+    let mut pad_m_sum = S::ZERO;
+    for &em in &eq_m[MAC_BITS..512] {
+        pad_m_sum += em;
+    }
+    (alpha_ab + beta_ab) * pad_m_sum
+}
+
+/// Build `l0_c~(r_leaf)` sparse linear weights on `V_D`.
+fn build_l0c_weights_sparse<S: CircleScalar>(r_leaf: &[S], slots: MacLinkWitnessSlots) -> SparseWeights<S> {
     let eq_c0 = r_leaf[0..6].iter().fold(S::ONE, |acc, &r| acc * (S::ONE - r));
     let eq_m = eq_table(&r_leaf[6..15]);
-    let mut w = vec![S::ZERO; slots.input_len];
-    w[slots.one_wire] += S::ONE;
-    let neg_two = Fp256::ZERO - Fp256::TWO;
+    let mut w = SparseWeights::with_capacity(MAC_BITS + 4);
+    w.add(slots.one_wire, S::ONE);
+    let neg_two_eq_c0 = -eq_c0.double();
     for m in 0..MAC_BITS {
-        w[slots.b_bits_start + m] += (eq_c0 * eq_m[m]).mul_base(neg_two);
+        w.add(slots.b_bits_start + m, neg_two_eq_c0 * eq_m[m]);
     }
     w
 }
 
-/// One recorded linear equation `<V_D, w_i> = target_i` accumulated during `MacLink`.
-struct LinearEq<S: CircleScalar> {
-    weights: Vec<S>,
+struct SparseLinearEq<S: CircleScalar> {
+    weights: SparseWeights<S>,
     target: S,
 }
 
-fn add_rand_weights<S: CircleScalar>(r_slot: usize, coeffs: &[S], scale: S, weights: &mut [S]) {
+fn add_rand_weights_sparse<S: CircleScalar>(
+    r_slot: usize,
+    coeffs: &[S],
+    scale: S,
+    out: &mut SparseWeights<S>,
+) {
     let stride = S::BASE_SLOTS;
     for (k, &c) in coeffs.iter().enumerate() {
-        S::add_slot_weight(scale * c, r_slot + k * stride, weights);
+        out.add_slot_scalar(scale * c, r_slot + k * stride);
     }
 }
 
@@ -885,73 +1115,100 @@ pub fn prove_mac_link<S: CircleScalar>(
     masks: &MacLinkMasks<S>,
     t: &mut Transcript,
 ) -> Result<(MacLinkProof<S>, MacLinkLinearClaim<S>), MacLinkError> {
-    let pat = build_patterns(challenges_a);
-    let x_bits: [Fp256; SHARED_BITS] = core::array::from_fn(|i| input[slots.x_bits_start + i]);
-    let b_bits: [Fp256; MAC_BITS] = core::array::from_fn(|i| input[slots.b_bits_start + i]);
+    let pat_by_chunk = build_patterns_by_chunk(challenges_a);
 
-    let t6 = eval_t6_table(&x_bits);
-
-    // Leaf tables `L_0[m, c]` (`index = (m << 6) | c`): `l0_a * l0_b * l0_c`.
-    let mut l0_a = vec![Fp256::ONE; 512 * 64];
-    let mut l0_b = vec![Fp256::ONE; 512 * 64];
-    let mut l0_c = vec![Fp256::ONE; 512 * 64];
-    let mut l0 = vec![Fp256::ONE; 512 * 64];
-    for m in 0..MAC_BITS {
-        let sb = sigma_fp(b_bits[m]);
-        for c in 0..NUM_LEAVES {
-            let idx = (m << 6) | c;
-            let va = t6[2 * c][pat[m][2 * c] as usize];
-            let vb = t6[2 * c + 1][pat[m][2 * c + 1] as usize];
-            let vc = if c == 0 { sb } else { Fp256::ONE };
-            l0_a[idx] = va;
-            l0_b[idx] = vb;
-            l0_c[idx] = vc;
-            l0[idx] = va * vb * vc;
+    // Extract boolean witness bits (`0 => +1`, `1 => -1`), validating booleanity strictly.
+    let mut x_bits = [0u8; SHARED_BITS];
+    for i in 0..SHARED_BITS {
+        let v = input[slots.x_bits_start + i];
+        if v.is_zero() {
+            x_bits[i] = 0;
+        } else if v == Fp256::ONE {
+            x_bits[i] = 1;
+        } else {
+            return Err(MacLinkError::MacMismatch);
         }
     }
-    let fold_quad = |src: &[Fp256]| -> Vec<Fp256> {
-        let mut dst = Vec::with_capacity(src.len() / 4);
-        for chunk in src.chunks_exact(4) {
-            let mut acc = Fp256::ONE;
-            for &v in chunk {
-                acc *= v;
-            }
-            dst.push(acc);
-        }
-        dst
-    };
-    let l1 = fold_quad(&l0);
-    let l2 = fold_quad(&l1);
-    let p_out = fold_quad(&l2);
-
-    let mut pub_root = vec![Fp256::ONE; 512];
+    let mut b_bits = [0u8; MAC_BITS];
     for m in 0..MAC_BITS {
-        let bit = ((macs[m / 128] >> (m % 128)) & 1) == 1;
-        pub_root[m] = if bit { -Fp256::ONE } else { Fp256::ONE };
-        if p_out[m] != pub_root[m] {
+        let v = input[slots.b_bits_start + m];
+        if v.is_zero() {
+            b_bits[m] = 0;
+        } else if v == Fp256::ONE {
+            b_bits[m] = 1;
+        } else {
             return Err(MacLinkError::MacMismatch);
         }
     }
 
-    // Chunk witness tables: T2 (256), T3 (1024), T6 (8192).
-    let mut t2_left = vec![Fp256::ONE; 256];
-    let mut t2_right = vec![Fp256::ONE; 256];
-    let mut t2_prod = vec![Fp256::ONE; 256];
-    for h in 0..256 {
-        let s0 = sigma_fp(x_bits[3 * h]);
-        let s1 = sigma_fp(x_bits[3 * h + 1]);
-        t2_left[h] = s0;
-        t2_right[h] = s1;
-        t2_prod[h] = s0 * s1;
+    // 6-bit Four-Russians chunk parity tables (`0 => +1`, `1 => -1`, ZERO field muls!).
+    let mut t6_signs = [[0u8; 64]; NUM_CHUNKS_6];
+    for c in 0..NUM_CHUNKS_6 {
+        let s: [u8; 6] = core::array::from_fn(|b| x_bits[6 * c + b]);
+        t6_signs[c][0] = 0;
+        for p in 1usize..64 {
+            let low = p.trailing_zeros() as usize;
+            t6_signs[c][p] = t6_signs[c][p & (p - 1)] ^ s[low];
+        }
     }
 
-    let mut t3_left = vec![Fp256::ONE; 1024];
-    let mut t3_right = vec![Fp256::ONE; 1024];
-    let mut t3_prod = vec![Fp256::ONE; 1024];
+    // Leaf sign tables `L_0[m, c]` (`index = (m << 6) | c`): `l0_a ^ l0_b ^ l0_c`.
+    let mut l0_a = vec![0u8; 512 * 64];
+    let mut l0_b = vec![0u8; 512 * 64];
+    let mut l0_c = vec![0u8; 512 * 64];
+    let mut l0 = vec![0u8; 512 * 64];
+    for c in 0..NUM_LEAVES {
+        let pat_even = &pat_by_chunk[2 * c];
+        let pat_odd = &pat_by_chunk[2 * c + 1];
+        let t6_even = &t6_signs[2 * c];
+        let t6_odd = &t6_signs[2 * c + 1];
+        for m in 0..MAC_BITS {
+            let idx = (m << 6) | c;
+            let va = t6_even[pat_even[m] as usize];
+            let vb = t6_odd[pat_odd[m] as usize];
+            let vc = if c == 0 { b_bits[m] } else { 0 };
+            l0_a[idx] = va;
+            l0_b[idx] = vb;
+            l0_c[idx] = vc;
+            l0[idx] = va ^ vb ^ vc;
+        }
+    }
+
+    let fold_quad_signs = |src: &[u8]| -> Vec<u8> {
+        src.chunks_exact(4).map(|ch| ch[0] ^ ch[1] ^ ch[2] ^ ch[3]).collect()
+    };
+    let l1 = fold_quad_signs(&l0);
+    let l2 = fold_quad_signs(&l1);
+    let p_out = fold_quad_signs(&l2);
+
+    let mut pub_root_signs = [0u8; 512];
+    for m in 0..MAC_BITS {
+        let bit = ((macs[m / 128] >> (m % 128)) & 1) as u8;
+        pub_root_signs[m] = bit;
+        if p_out[m] != bit {
+            return Err(MacLinkError::MacMismatch);
+        }
+    }
+
+    // Chunk sign witness tables: T2 (256), T3 (1024), T6 (8192) — ZERO field muls!
+    let mut t2_left = [0u8; 256];
+    let mut t2_right = [0u8; 256];
+    let mut t2_prod = [0u8; 256];
     for h in 0..256 {
-        let s0 = sigma_fp(x_bits[3 * h]);
-        let s1 = sigma_fp(x_bits[3 * h + 1]);
-        let s2 = sigma_fp(x_bits[3 * h + 2]);
+        let s0 = x_bits[3 * h];
+        let s1 = x_bits[3 * h + 1];
+        t2_left[h] = s0;
+        t2_right[h] = s1;
+        t2_prod[h] = s0 ^ s1;
+    }
+
+    let mut t3_left = [0u8; 1024];
+    let mut t3_right = [0u8; 1024];
+    let mut t3_prod = [0u8; 1024];
+    for h in 0..256 {
+        let s0 = x_bits[3 * h];
+        let s1 = x_bits[3 * h + 1];
+        let s2 = x_bits[3 * h + 2];
         let base = h << 2;
         t3_left[base] = s0;
         t3_right[base] = s2;
@@ -960,64 +1217,71 @@ pub fn prove_mac_link<S: CircleScalar>(
         t3_left[base + 2] = t2_prod[h];
         t3_right[base + 2] = s2;
         for t_i in 0..4 {
-            t3_prod[base + t_i] = t3_left[base + t_i] * t3_right[base + t_i];
+            t3_prod[base + t_i] = t3_left[base + t_i] ^ t3_right[base + t_i];
         }
     }
 
-    let eval_t3_val = |h: usize, q: usize| -> Fp256 {
+    let eval_t3_sign = |h: usize, q: usize| -> u8 {
         match q {
-            0 => Fp256::ONE,
-            1 => sigma_fp(x_bits[3 * h]),
-            2 => sigma_fp(x_bits[3 * h + 1]),
+            0 => 0,
+            1 => x_bits[3 * h],
+            2 => x_bits[3 * h + 1],
             3 => t2_prod[h],
-            4 => sigma_fp(x_bits[3 * h + 2]),
+            4 => x_bits[3 * h + 2],
             5 => t3_prod[h << 2],
             6 => t3_prod[(h << 2) + 1],
             7 => t3_prod[(h << 2) + 2],
             _ => unreachable!(),
         }
     };
-    let mut t6_left = vec![Fp256::ONE; 8192];
-    let mut t6_right = vec![Fp256::ONE; 8192];
+    let mut t6_left = vec![0u8; 8192];
+    let mut t6_right = vec![0u8; 8192];
     for c in 0..NUM_CHUNKS_6 {
         for p in 0..64 {
             let idx = (c << 6) | p;
-            t6_left[idx] = eval_t3_val(2 * c, p & 7);
-            t6_right[idx] = eval_t3_val(2 * c + 1, p >> 3);
+            t6_left[idx] = eval_t3_sign(2 * c, p & 7);
+            t6_right[idx] = eval_t3_sign(2 * c + 1, p >> 3);
         }
     }
 
-    let mut eqs: Vec<LinearEq<S>> = Vec::with_capacity(20);
+    let mut eqs: Vec<SparseLinearEq<S>> = Vec::with_capacity(20);
     let r0: Vec<S> = (0..9).map(|_| S::sample_transcript(t)).collect();
     let eq_r0 = eq_table(&r0);
-    let mut cur_claim = dot_base(&eq_r0, &pub_root);
+    let mut cur_claim = dot_signs(&eq_r0, &pub_root_signs);
     let mut cur_pt = r0;
-    let mut prev_rand: Option<(usize, Vec<S>, S)> = None; // (r_slot, coeffs, actual_val)
+    let mut prev_rand: Option<(usize, Vec<S>, S)> = None;
 
     // ---- 1. Three quartic product layers (`n = 9, 11, 13`) ----
     let mut quartic_proofs = Vec::with_capacity(3);
-    let layers_data = [&l2, &l1, &l0];
-    for (idx, (&n, child_base)) in [9usize, 11, 13].iter().zip(layers_data.iter()).enumerate() {
+    let layers_data: [&[u8]; 3] = [&l2, &l1, &l0];
+    for (idx, (&n, child_signs)) in [9usize, 11, 13].iter().zip(layers_data.iter()).enumerate() {
         let (m_slot, r_slot) = masks.layout.quartic[idx];
         let w_tbl = eq_table(&cur_pt);
         let prev_val = prev_rand.as_ref().map(|p| p.2).unwrap_or(S::ZERO);
         let s_mask = masks.quartic_m[idx].hypercube_sum() - prev_val;
         S::absorb_slice(t, b"ml/q_sm", &[s_mask]);
 
-        let mut w_eq = vec![S::ZERO; slots.input_len];
-        DegMask::<S>::add_sum_weights(n, 5, 9, m_slot, S::ONE, &mut w_eq);
+        let mut w_eq = SparseWeights::with_capacity(160);
+        DegMask::<S>::add_sum_weights_sparse(n, 5, 9, m_slot, S::ONE, &mut w_eq);
         if let Some((pr_slot, ref pr_coeffs, _)) = prev_rand.take() {
-            add_rand_weights(pr_slot, pr_coeffs, -S::ONE, &mut w_eq);
+            add_rand_weights_sparse(pr_slot, pr_coeffs, -S::ONE, &mut w_eq);
         }
-        eqs.push(LinearEq { weights: w_eq, target: s_mask });
+        eqs.push(SparseLinearEq { weights: w_eq, target: s_mask });
 
         let len = 1usize << n;
-        let cols: [Vec<S>; 4] = core::array::from_fn(|q| {
-            (0..len).map(|i| S::from_base(child_base[4 * i + q])).collect()
-        });
-        let (rounds, r_ch, final_sc, children) = prove_prod_sumcheck::<S, 4>(
+        let mut c0 = Vec::with_capacity(len);
+        let mut c1 = Vec::with_capacity(len);
+        let mut c2 = Vec::with_capacity(len);
+        let mut c3 = Vec::with_capacity(len);
+        for ch in child_signs.chunks_exact(4) {
+            c0.push(ch[0]);
+            c1.push(ch[1]);
+            c2.push(ch[2]);
+            c3.push(ch[3]);
+        }
+        let (rounds, r_ch, final_sc, children, _) = prove_prod_sumcheck_signs::<S, 4, 256>(
             w_tbl,
-            cols,
+            [&c0, &c1, &c2, &c3],
             masks.quartic_r[idx],
             &masks.quartic_m[idx],
             cur_claim + s_mask,
@@ -1027,12 +1291,13 @@ pub fn prove_mac_link<S: CircleScalar>(
         S::absorb_slice(t, b"ml/q_ch", &children);
 
         let w_eval = eq_eval(&cur_pt, &r_ch);
-        let prod_ch = children[0] * children[1] * children[2] * children[3];
+        let prod_ch = (children[0] * children[1]) * (children[2] * children[3]);
         let m_eval_rhs = final_sc - w_eval * prod_ch;
+        #[cfg(debug_assertions)]
         debug_assert_eq!(masks.quartic_m[idx].eval(&r_ch), m_eval_rhs);
-        let mut w_ev = vec![S::ZERO; slots.input_len];
-        DegMask::<S>::add_eval_weights(&r_ch, 5, 9, m_slot, S::ONE, &mut w_ev);
-        eqs.push(LinearEq { weights: w_ev, target: m_eval_rhs });
+        let mut w_ev = SparseWeights::with_capacity(160);
+        DegMask::<S>::add_eval_weights_sparse(&r_ch, 5, 9, m_slot, S::ONE, &mut w_ev);
+        eqs.push(SparseLinearEq { weights: w_ev, target: m_eval_rhs });
 
         let u0 = S::sample_transcript(t);
         let u1 = S::sample_transcript(t);
@@ -1059,21 +1324,16 @@ pub fn prove_mac_link<S: CircleScalar>(
         let s_mask = masks.leaf_m.hypercube_sum() - prev_val;
         S::absorb_slice(t, b"ml/l_sm", &[s_mask]);
 
-        let mut w_eq = vec![S::ZERO; slots.input_len];
-        DegMask::<S>::add_sum_weights(n, 4, 7, masks.layout.leaf_mask, S::ONE, &mut w_eq);
+        let mut w_eq = SparseWeights::with_capacity(160);
+        DegMask::<S>::add_sum_weights_sparse(n, 4, 7, masks.layout.leaf_mask, S::ONE, &mut w_eq);
         if let Some((pr_slot, ref pr_coeffs, _)) = prev_rand.take() {
-            add_rand_weights(pr_slot, pr_coeffs, -S::ONE, &mut w_eq);
+            add_rand_weights_sparse(pr_slot, pr_coeffs, -S::ONE, &mut w_eq);
         }
-        eqs.push(LinearEq { weights: w_eq, target: s_mask });
+        eqs.push(SparseLinearEq { weights: w_eq, target: s_mask });
 
-        let cols = [
-            l0_a.iter().copied().map(S::from_base).collect(),
-            l0_b.iter().copied().map(S::from_base).collect(),
-            l0_c.iter().copied().map(S::from_base).collect(),
-        ];
-        let (rounds, r_ch, final_sc, children) = prove_prod_sumcheck::<S, 3>(
+        let (rounds, r_ch, final_sc, children, _) = prove_prod_sumcheck_signs::<S, 3, 64>(
             w_tbl,
-            cols,
+            [&l0_a, &l0_b, &l0_c],
             masks.leaf_r,
             &masks.leaf_m,
             cur_claim + s_mask,
@@ -1083,24 +1343,24 @@ pub fn prove_mac_link<S: CircleScalar>(
         S::absorb_slice(t, b"ml/l_ch", &children);
         let w_eval = eq_eval(&cur_pt, &r_ch);
         let m_eval_rhs = final_sc - w_eval * children[0] * children[1] * children[2];
-        let mut w_ev = vec![S::ZERO; slots.input_len];
-        DegMask::<S>::add_eval_weights(&r_ch, 4, 7, masks.layout.leaf_mask, S::ONE, &mut w_ev);
-        eqs.push(LinearEq { weights: w_ev, target: m_eval_rhs });
+        let mut w_ev = SparseWeights::with_capacity(160);
+        DegMask::<S>::add_eval_weights_sparse(&r_ch, 4, 7, masks.layout.leaf_mask, S::ONE, &mut w_ev);
+        eqs.push(SparseLinearEq { weights: w_ev, target: m_eval_rhs });
         (ProductLayerProof { s_mask, rounds, children }, r_ch, children)
     };
 
-    // Check `l0_c` directly on `V_D`: `<w_l0c, V_D> + z_leaf * leaf_r[2] == leaf_children[2]`.
+    // Check `l0_c` directly on `V_D`.
     let z_leaf = r_leaf[14] * (S::ONE - r_leaf[14]);
     {
-        let mut w_l0c = build_l0c_weights(&r_leaf, slots);
-        add_rand_weights(masks.layout.leaf_rand, &[S::ZERO, S::ZERO, z_leaf], S::ONE, &mut w_l0c);
-        eqs.push(LinearEq { weights: w_l0c, target: leaf_children[2] });
+        let mut w_l0c = build_l0c_weights_sparse(&r_leaf, slots);
+        add_rand_weights_sparse(masks.layout.leaf_rand, &[S::ZERO, S::ZERO, z_leaf], S::ONE, &mut w_l0c);
+        eqs.push(SparseLinearEq { weights: w_l0c, target: leaf_children[2] });
     }
 
     // ---- 3. `T6` reduction (`n = 13`: `<w_t6, T6_left * T6_right>`) ----
     let alpha_ab = S::sample_transcript(t);
     let beta_ab = S::sample_transcript(t);
-    let (w_t6, const_off) = build_t6_weights(&pat, &r_leaf, alpha_ab, beta_ab);
+    let (w_t6, const_off) = build_t6_weights_factored(&pat_by_chunk, &r_leaf, alpha_ab, beta_ab);
     let t6_claim = alpha_ab * leaf_children[0] + beta_ab * leaf_children[1] - const_off;
     let t6_prev_coeffs = [alpha_ab * z_leaf, beta_ab * z_leaf];
     let t6_prev_val = t6_prev_coeffs[0] * masks.leaf_r[0] + t6_prev_coeffs[1] * masks.leaf_r[1];
@@ -1109,18 +1369,14 @@ pub fn prove_mac_link<S: CircleScalar>(
         let (m_slot, n, _) = masks.layout.chunks[0];
         let s_mask = masks.chunk_m[0].hypercube_sum() - t6_prev_val;
         S::absorb_slice(t, b"ml/t6_sm", &[s_mask]);
-        let mut w_eq = vec![S::ZERO; slots.input_len];
-        DegMask::<S>::add_sum_weights(n, 3, 5, m_slot, S::ONE, &mut w_eq);
-        add_rand_weights(masks.layout.leaf_rand, &t6_prev_coeffs, -S::ONE, &mut w_eq);
-        eqs.push(LinearEq { weights: w_eq, target: s_mask });
+        let mut w_eq = SparseWeights::with_capacity(100);
+        DegMask::<S>::add_sum_weights_sparse(n, 3, 5, m_slot, S::ONE, &mut w_eq);
+        add_rand_weights_sparse(masks.layout.leaf_rand, &t6_prev_coeffs, -S::ONE, &mut w_eq);
+        eqs.push(SparseLinearEq { weights: w_eq, target: s_mask });
 
-        let cols = [
-            t6_left.iter().copied().map(S::from_base).collect(),
-            t6_right.iter().copied().map(S::from_base).collect(),
-        ];
-        let (rounds, r_ch, final_sc, children) = prove_prod_sumcheck::<S, 2>(
-            w_t6.clone(),
-            cols,
+        let (rounds, r_ch, final_sc, children, w_eval) = prove_prod_sumcheck_signs::<S, 2, 16>(
+            w_t6,
+            [&t6_left, &t6_right],
             masks.chunk_r[0],
             &masks.chunk_m[0],
             t6_claim + s_mask,
@@ -1128,11 +1384,10 @@ pub fn prove_mac_link<S: CircleScalar>(
             t,
         )?;
         S::absorb_slice(t, b"ml/t6_ch", &children);
-        let w_eval = crate::circle::mle_eval_scalar(&w_t6, &r_ch);
         let m_eval_rhs = final_sc - w_eval * children[0] * children[1];
-        let mut w_ev = vec![S::ZERO; slots.input_len];
-        DegMask::<S>::add_eval_weights(&r_ch, 3, 5, m_slot, S::ONE, &mut w_ev);
-        eqs.push(LinearEq { weights: w_ev, target: m_eval_rhs });
+        let mut w_ev = SparseWeights::with_capacity(100);
+        DegMask::<S>::add_eval_weights_sparse(&r_ch, 3, 5, m_slot, S::ONE, &mut w_ev);
+        eqs.push(SparseLinearEq { weights: w_ev, target: m_eval_rhs });
         (ProductLayerProof { s_mask, rounds, children }, r_ch, children)
     };
 
@@ -1145,23 +1400,16 @@ pub fn prove_mac_link<S: CircleScalar>(
     let t6_rand_val = t6_rand_coeffs[0] * masks.chunk_r[0][0] + t6_rand_coeffs[1] * masks.chunk_r[0][1];
     let t6_combined = alpha_6 * t6_children[0] + beta_6 * t6_children[1];
 
-    // Note: `t6_combined = <w_vd_6, V_D> + <w_t2_6, T2> + <w_t3, T3> + t6_rand_val`.
-    // Set `s_t3 = H(M_t3) - (t6_rand_val + <w_vd_6, V_D> + <w_t2_6, T2>)`, so `t6_combined + s_t3 = <w_t3, T3> + H(M_t3)`.
-    // We defer checking `<w_t2_6, T2>` into step 5 (batched with `w_t2_from_t3`)!
-    let t2_6_val = dot_base(&w_t2_6, &t2_prod);
-    let vd_6_val = dot_base(&w_vd_6, input);
+    let t2_6_val = dot_signs(&w_t2_6, &t2_prod);
+    let vd_6_val = w_vd_6.dot_base(input);
     let s_t3 = masks.chunk_m[1].hypercube_sum() - t6_rand_val - vd_6_val - t2_6_val;
     S::absorb_slice(t, b"ml/t3_sm", &[s_t3]);
 
     let (t3_proof, r_t3, t3_children) = {
         let (m_slot, _n, _) = masks.layout.chunks[1];
-        let cols = [
-            t3_left.iter().copied().map(S::from_base).collect(),
-            t3_right.iter().copied().map(S::from_base).collect(),
-        ];
-        let (rounds, r_ch, final_sc, children) = prove_prod_sumcheck::<S, 2>(
-            w_t3.clone(),
-            cols,
+        let (rounds, r_ch, final_sc, children, w_eval) = prove_prod_sumcheck_signs::<S, 2, 16>(
+            w_t3,
+            [&t3_left, &t3_right],
             masks.chunk_r[1],
             &masks.chunk_m[1],
             t6_combined + s_t3,
@@ -1169,59 +1417,48 @@ pub fn prove_mac_link<S: CircleScalar>(
             t,
         )?;
         S::absorb_slice(t, b"ml/t3_ch", &children);
-        let w_eval = crate::circle::mle_eval_scalar(&w_t3, &r_ch);
         let m_eval_rhs = final_sc - w_eval * children[0] * children[1];
-        let mut w_ev = vec![S::ZERO; slots.input_len];
-        DegMask::<S>::add_eval_weights(&r_ch, 3, 5, m_slot, S::ONE, &mut w_ev);
-        eqs.push(LinearEq { weights: w_ev, target: m_eval_rhs });
+        let mut w_ev = SparseWeights::with_capacity(80);
+        DegMask::<S>::add_eval_weights_sparse(&r_ch, 3, 5, m_slot, S::ONE, &mut w_ev);
+        eqs.push(SparseLinearEq { weights: w_ev, target: m_eval_rhs });
         (ProductLayerProof { s_mask: s_t3, rounds, children }, r_ch, children)
     };
 
-    // Decompose `t3_children`:
-    // * `t3_children[1] == <w_vd_t3r, V_D> + z_t3 * t3_rand[1]` (direct check on `V_D`!)
-    // * `t3_children[0] == <w_vd_t3l, V_D> + <w_t2_t3l, T2> + z_t3 * t3_rand[0]` (batched into `T2`!)
     let (w_vd_t3l, w_t2_t3l, mut w_vd_t3r) = decompose_t3_children(&r_t3, slots);
     let z_t3 = r_t3[9] * (S::ONE - r_t3[9]);
-    add_rand_weights(masks.layout.chunks[1].2, &[S::ZERO, z_t3], S::ONE, &mut w_vd_t3r);
-    eqs.push(LinearEq { weights: w_vd_t3r, target: t3_children[1] });
+    add_rand_weights_sparse(masks.layout.chunks[1].2, &[S::ZERO, z_t3], S::ONE, &mut w_vd_t3r);
+    eqs.push(SparseLinearEq { weights: w_vd_t3r, target: t3_children[1] });
 
     // ---- 5. `T2` reduction (`n = 8`: `<w_t2_total, s0 * s1>`) ----
     let gamma_2 = S::sample_transcript(t);
-    // Combine:
-    //   Eq A: `<w_t2_6, T2> = H(M_t3) - t6_rand - <w_vd_6, V_D> - s_t3`
-    //   Eq B: `<w_t2_t3l, T2> = t3_children[0] - <w_vd_t3l, V_D> - z_t3 * t3_rand[0]`
-    // Target: `<w_t2_6 + gamma_2 * w_t2_t3l, T2> = (-s_t3 + gamma_2 * t3_children[0]) + L_vd`
-    // where `L_vd = H(M_t3) - t6_rand - <w_vd_6, V_D> - gamma_2 * (<w_vd_t3l, V_D> + z_t3 * t3_rand[0])`.
     let w_t2_total: Vec<S> = w_t2_6.iter().zip(w_t2_t3l.iter()).map(|(&a, &b)| a + gamma_2 * b).collect();
-    let mut w_lvd = vec![S::ZERO; slots.input_len];
-    DegMask::<S>::add_sum_weights(10, 3, 5, masks.layout.chunks[1].0, S::ONE, &mut w_lvd);
-    add_rand_weights(masks.layout.chunks[0].2, &t6_rand_coeffs, -S::ONE, &mut w_lvd);
-    for i in 0..slots.input_len {
-        w_lvd[i] -= w_vd_6[i] + gamma_2 * w_vd_t3l[i];
+    let mut w_lvd = SparseWeights::with_capacity(w_vd_6.terms.len() + w_vd_t3l.terms.len() + 120);
+    DegMask::<S>::add_sum_weights_sparse(10, 3, 5, masks.layout.chunks[1].0, S::ONE, &mut w_lvd);
+    add_rand_weights_sparse(masks.layout.chunks[0].2, &t6_rand_coeffs, -S::ONE, &mut w_lvd);
+    for &(idx, w) in &w_vd_6.terms {
+        w_lvd.add(idx, -w);
     }
-    add_rand_weights(masks.layout.chunks[1].2, &[z_t3, S::ZERO], -gamma_2, &mut w_lvd);
+    for &(idx, w) in &w_vd_t3l.terms {
+        w_lvd.add(idx, -(gamma_2 * w));
+    }
+    add_rand_weights_sparse(masks.layout.chunks[1].2, &[z_t3, S::ZERO], -gamma_2, &mut w_lvd);
 
     let t2_public_part = -s_t3 + gamma_2 * t3_children[0];
-    let lvd_val = dot_base(&w_lvd, input);
+    let lvd_val = w_lvd.dot_base(input);
     let s_t2 = masks.chunk_m[2].hypercube_sum() + lvd_val;
     S::absorb_slice(t, b"ml/t2_sm", &[s_t2]);
 
-    // Record `H(M_t2) + <w_lvd, V_D> == s_t2`!
     {
         let mut w_eq = w_lvd;
-        DegMask::<S>::add_sum_weights(8, 3, 5, masks.layout.chunks[2].0, S::ONE, &mut w_eq);
-        eqs.push(LinearEq { weights: w_eq, target: s_t2 });
+        DegMask::<S>::add_sum_weights_sparse(8, 3, 5, masks.layout.chunks[2].0, S::ONE, &mut w_eq);
+        eqs.push(SparseLinearEq { weights: w_eq, target: s_t2 });
     }
 
     let (t2_proof, r_t2, t2_children) = {
         let (m_slot, _n, _) = masks.layout.chunks[2];
-        let cols = [
-            t2_left.iter().copied().map(S::from_base).collect(),
-            t2_right.iter().copied().map(S::from_base).collect(),
-        ];
-        let (rounds, r_ch, final_sc, children) = prove_prod_sumcheck::<S, 2>(
-            w_t2_total.clone(),
-            cols,
+        let (rounds, r_ch, final_sc, children, w_eval) = prove_prod_sumcheck_signs::<S, 2, 16>(
+            w_t2_total,
+            [&t2_left, &t2_right],
             masks.chunk_r[2],
             &masks.chunk_m[2],
             t2_public_part + s_t2,
@@ -1229,23 +1466,21 @@ pub fn prove_mac_link<S: CircleScalar>(
             t,
         )?;
         S::absorb_slice(t, b"ml/t2_ch", &children);
-        let w_eval = crate::circle::mle_eval_scalar(&w_t2_total, &r_ch);
         let m_eval_rhs = final_sc - w_eval * children[0] * children[1];
-        let mut w_ev = vec![S::ZERO; slots.input_len];
-        DegMask::<S>::add_eval_weights(&r_ch, 3, 5, m_slot, S::ONE, &mut w_ev);
-        eqs.push(LinearEq { weights: w_ev, target: m_eval_rhs });
+        let mut w_ev = SparseWeights::with_capacity(80);
+        DegMask::<S>::add_eval_weights_sparse(&r_ch, 3, 5, m_slot, S::ONE, &mut w_ev);
+        eqs.push(SparseLinearEq { weights: w_ev, target: m_eval_rhs });
         (ProductLayerProof { s_mask: s_t2, rounds, children }, r_ch, children)
     };
 
-    // Final leaf checks of `T2` directly on `V_D`:
     let (mut w_t2l, mut w_t2r) = decompose_t2_children(&r_t2, slots);
     let z_t2 = r_t2[7] * (S::ONE - r_t2[7]);
-    add_rand_weights(masks.layout.chunks[2].2, &[z_t2, S::ZERO], S::ONE, &mut w_t2l);
-    add_rand_weights(masks.layout.chunks[2].2, &[S::ZERO, z_t2], S::ONE, &mut w_t2r);
-    eqs.push(LinearEq { weights: w_t2l, target: t2_children[0] });
-    eqs.push(LinearEq { weights: w_t2r, target: t2_children[1] });
+    add_rand_weights_sparse(masks.layout.chunks[2].2, &[z_t2, S::ZERO], S::ONE, &mut w_t2l);
+    add_rand_weights_sparse(masks.layout.chunks[2].2, &[S::ZERO, z_t2], S::ONE, &mut w_t2r);
+    eqs.push(SparseLinearEq { weights: w_t2l, target: t2_children[0] });
+    eqs.push(SparseLinearEq { weights: w_t2r, target: t2_children[1] });
 
-    let claim = batch_linear_eqs(slots.input_len, &eqs, t);
+    let claim = batch_sparse_linear_eqs(slots.input_len, &eqs, t);
     let proof = MacLinkProof {
         quartic: quartic_proofs.try_into().ok().unwrap(),
         leaf: leaf_proof,
@@ -1268,17 +1503,16 @@ pub fn verify_mac_link<S: CircleScalar>(
     if slots.mask_base_slot + layout.total_base_slots > slots.input_len {
         return Err(MacLinkError::MaskBudget);
     }
-    let pat = build_patterns(challenges_a);
-    let mut pub_root = vec![Fp256::ONE; 512];
+    let pat_by_chunk = build_patterns_by_chunk(challenges_a);
+    let mut pub_root_signs = [0u8; 512];
     for m in 0..MAC_BITS {
-        let bit = ((macs[m / 128] >> (m % 128)) & 1) == 1;
-        pub_root[m] = if bit { -Fp256::ONE } else { Fp256::ONE };
+        pub_root_signs[m] = ((macs[m / 128] >> (m % 128)) & 1) as u8;
     }
 
-    let mut eqs: Vec<LinearEq<S>> = Vec::with_capacity(20);
+    let mut eqs: Vec<SparseLinearEq<S>> = Vec::with_capacity(20);
     let r0: Vec<S> = (0..9).map(|_| S::sample_transcript(t)).collect();
     let eq_r0 = eq_table(&r0);
-    let mut cur_claim = dot_base(&eq_r0, &pub_root);
+    let mut cur_claim = dot_signs(&eq_r0, &pub_root_signs);
     let mut cur_pt = r0;
     let mut prev_rand: Option<(usize, Vec<S>)> = None;
 
@@ -1287,21 +1521,21 @@ pub fn verify_mac_link<S: CircleScalar>(
         let (m_slot, r_slot) = layout.quartic[idx];
         S::absorb_slice(t, b"ml/q_sm", &[lp.s_mask]);
 
-        let mut w_eq = vec![S::ZERO; slots.input_len];
-        DegMask::<S>::add_sum_weights(n, 5, 9, m_slot, S::ONE, &mut w_eq);
+        let mut w_eq = SparseWeights::with_capacity(160);
+        DegMask::<S>::add_sum_weights_sparse(n, 5, 9, m_slot, S::ONE, &mut w_eq);
         if let Some((pr_slot, ref pr_coeffs)) = prev_rand.take() {
-            add_rand_weights(pr_slot, pr_coeffs, -S::ONE, &mut w_eq);
+            add_rand_weights_sparse(pr_slot, pr_coeffs, -S::ONE, &mut w_eq);
         }
-        eqs.push(LinearEq { weights: w_eq, target: lp.s_mask });
+        eqs.push(SparseLinearEq { weights: w_eq, target: lp.s_mask });
 
         let (r_ch, final_sc) = verify_prod_sumcheck(&lp.rounds, n, 5, 9, cur_claim + lp.s_mask, b"ml/q_sc", t)?;
         S::absorb_slice(t, b"ml/q_ch", &lp.children);
 
         let w_eval = eq_eval(&cur_pt, &r_ch);
-        let prod_ch = lp.children[0] * lp.children[1] * lp.children[2] * lp.children[3];
-        let mut w_ev = vec![S::ZERO; slots.input_len];
-        DegMask::<S>::add_eval_weights(&r_ch, 5, 9, m_slot, S::ONE, &mut w_ev);
-        eqs.push(LinearEq { weights: w_ev, target: final_sc - w_eval * prod_ch });
+        let prod_ch = (lp.children[0] * lp.children[1]) * (lp.children[2] * lp.children[3]);
+        let mut w_ev = SparseWeights::with_capacity(160);
+        DegMask::<S>::add_eval_weights_sparse(&r_ch, 5, 9, m_slot, S::ONE, &mut w_ev);
+        eqs.push(SparseLinearEq { weights: w_ev, target: final_sc - w_eval * prod_ch });
 
         let u0 = S::sample_transcript(t);
         let u1 = S::sample_transcript(t);
@@ -1320,50 +1554,50 @@ pub fn verify_mac_link<S: CircleScalar>(
     let r_leaf = {
         let lp = &proof.leaf;
         S::absorb_slice(t, b"ml/l_sm", &[lp.s_mask]);
-        let mut w_eq = vec![S::ZERO; slots.input_len];
-        DegMask::<S>::add_sum_weights(15, 4, 7, layout.leaf_mask, S::ONE, &mut w_eq);
+        let mut w_eq = SparseWeights::with_capacity(160);
+        DegMask::<S>::add_sum_weights_sparse(15, 4, 7, layout.leaf_mask, S::ONE, &mut w_eq);
         if let Some((pr_slot, ref pr_coeffs)) = prev_rand.take() {
-            add_rand_weights(pr_slot, pr_coeffs, -S::ONE, &mut w_eq);
+            add_rand_weights_sparse(pr_slot, pr_coeffs, -S::ONE, &mut w_eq);
         }
-        eqs.push(LinearEq { weights: w_eq, target: lp.s_mask });
+        eqs.push(SparseLinearEq { weights: w_eq, target: lp.s_mask });
 
         let (r_ch, final_sc) = verify_prod_sumcheck(&lp.rounds, 15, 4, 7, cur_claim + lp.s_mask, b"ml/l_sc", t)?;
         S::absorb_slice(t, b"ml/l_ch", &lp.children);
         let w_eval = eq_eval(&cur_pt, &r_ch);
-        let mut w_ev = vec![S::ZERO; slots.input_len];
-        DegMask::<S>::add_eval_weights(&r_ch, 4, 7, layout.leaf_mask, S::ONE, &mut w_ev);
-        eqs.push(LinearEq { weights: w_ev, target: final_sc - w_eval * lp.children[0] * lp.children[1] * lp.children[2] });
+        let mut w_ev = SparseWeights::with_capacity(160);
+        DegMask::<S>::add_eval_weights_sparse(&r_ch, 4, 7, layout.leaf_mask, S::ONE, &mut w_ev);
+        eqs.push(SparseLinearEq { weights: w_ev, target: final_sc - w_eval * lp.children[0] * lp.children[1] * lp.children[2] });
         r_ch
     };
 
     let z_leaf = r_leaf[14] * (S::ONE - r_leaf[14]);
     {
-        let mut w_l0c = build_l0c_weights(&r_leaf, slots);
-        add_rand_weights(layout.leaf_rand, &[S::ZERO, S::ZERO, z_leaf], S::ONE, &mut w_l0c);
-        eqs.push(LinearEq { weights: w_l0c, target: proof.leaf.children[2] });
+        let mut w_l0c = build_l0c_weights_sparse(&r_leaf, slots);
+        add_rand_weights_sparse(layout.leaf_rand, &[S::ZERO, S::ZERO, z_leaf], S::ONE, &mut w_l0c);
+        eqs.push(SparseLinearEq { weights: w_l0c, target: proof.leaf.children[2] });
     }
 
-    // T6
+    // T6 (uses direct bucket evaluation — skips materializing 8,192-element `w_t6`!)
     let alpha_ab = S::sample_transcript(t);
     let beta_ab = S::sample_transcript(t);
-    let (w_t6, const_off) = build_t6_weights(&pat, &r_leaf, alpha_ab, beta_ab);
+    let const_off = t6_const_offset(&r_leaf, alpha_ab, beta_ab);
     let t6_claim = alpha_ab * proof.leaf.children[0] + beta_ab * proof.leaf.children[1] - const_off;
     let t6_prev_coeffs = [alpha_ab * z_leaf, beta_ab * z_leaf];
     let r_t6 = {
         let lp = &proof.t6;
         let (m_slot, n, _) = layout.chunks[0];
         S::absorb_slice(t, b"ml/t6_sm", &[lp.s_mask]);
-        let mut w_eq = vec![S::ZERO; slots.input_len];
-        DegMask::<S>::add_sum_weights(n, 3, 5, m_slot, S::ONE, &mut w_eq);
-        add_rand_weights(layout.leaf_rand, &t6_prev_coeffs, -S::ONE, &mut w_eq);
-        eqs.push(LinearEq { weights: w_eq, target: lp.s_mask });
+        let mut w_eq = SparseWeights::with_capacity(100);
+        DegMask::<S>::add_sum_weights_sparse(n, 3, 5, m_slot, S::ONE, &mut w_eq);
+        add_rand_weights_sparse(layout.leaf_rand, &t6_prev_coeffs, -S::ONE, &mut w_eq);
+        eqs.push(SparseLinearEq { weights: w_eq, target: lp.s_mask });
 
         let (r_ch, final_sc) = verify_prod_sumcheck(&lp.rounds, n, 3, 5, t6_claim + lp.s_mask, b"ml/t6_sc", t)?;
         S::absorb_slice(t, b"ml/t6_ch", &lp.children);
-        let w_eval = crate::circle::mle_eval_scalar(&w_t6, &r_ch);
-        let mut w_ev = vec![S::ZERO; slots.input_len];
-        DegMask::<S>::add_eval_weights(&r_ch, 3, 5, m_slot, S::ONE, &mut w_ev);
-        eqs.push(LinearEq { weights: w_ev, target: final_sc - w_eval * lp.children[0] * lp.children[1] });
+        let w_eval = eval_t6_weights_direct(&pat_by_chunk, &r_leaf, alpha_ab, beta_ab, &r_ch);
+        let mut w_ev = SparseWeights::with_capacity(100);
+        DegMask::<S>::add_eval_weights_sparse(&r_ch, 3, 5, m_slot, S::ONE, &mut w_ev);
+        eqs.push(SparseLinearEq { weights: w_ev, target: final_sc - w_eval * lp.children[0] * lp.children[1] });
         r_ch
     };
 
@@ -1381,35 +1615,38 @@ pub fn verify_mac_link<S: CircleScalar>(
         let (m_slot, n, _) = layout.chunks[1];
         let (r_ch, final_sc) = verify_prod_sumcheck(&lp.rounds, n, 3, 5, t6_combined + lp.s_mask, b"ml/t3_sc", t)?;
         S::absorb_slice(t, b"ml/t3_ch", &lp.children);
-        let w_eval = crate::circle::mle_eval_scalar(&w_t3, &r_ch);
-        let mut w_ev = vec![S::ZERO; slots.input_len];
-        DegMask::<S>::add_eval_weights(&r_ch, 3, 5, m_slot, S::ONE, &mut w_ev);
-        eqs.push(LinearEq { weights: w_ev, target: final_sc - w_eval * lp.children[0] * lp.children[1] });
+        let w_eval = mle_eval_scalar(&w_t3, &r_ch);
+        let mut w_ev = SparseWeights::with_capacity(80);
+        DegMask::<S>::add_eval_weights_sparse(&r_ch, 3, 5, m_slot, S::ONE, &mut w_ev);
+        eqs.push(SparseLinearEq { weights: w_ev, target: final_sc - w_eval * lp.children[0] * lp.children[1] });
         r_ch
     };
 
     let (w_vd_t3l, w_t2_t3l, mut w_vd_t3r) = decompose_t3_children(&r_t3, slots);
     let z_t3 = r_t3[9] * (S::ONE - r_t3[9]);
-    add_rand_weights(layout.chunks[1].2, &[S::ZERO, z_t3], S::ONE, &mut w_vd_t3r);
-    eqs.push(LinearEq { weights: w_vd_t3r, target: proof.t3.children[1] });
+    add_rand_weights_sparse(layout.chunks[1].2, &[S::ZERO, z_t3], S::ONE, &mut w_vd_t3r);
+    eqs.push(SparseLinearEq { weights: w_vd_t3r, target: proof.t3.children[1] });
 
     // T2
     let gamma_2 = S::sample_transcript(t);
     let w_t2_total: Vec<S> = w_t2_6.iter().zip(w_t2_t3l.iter()).map(|(&a, &b)| a + gamma_2 * b).collect();
-    let mut w_lvd = vec![S::ZERO; slots.input_len];
-    DegMask::<S>::add_sum_weights(10, 3, 5, layout.chunks[1].0, S::ONE, &mut w_lvd);
-    add_rand_weights(layout.chunks[0].2, &t6_rand_coeffs, -S::ONE, &mut w_lvd);
-    for i in 0..slots.input_len {
-        w_lvd[i] -= w_vd_6[i] + gamma_2 * w_vd_t3l[i];
+    let mut w_lvd = SparseWeights::with_capacity(w_vd_6.terms.len() + w_vd_t3l.terms.len() + 120);
+    DegMask::<S>::add_sum_weights_sparse(10, 3, 5, layout.chunks[1].0, S::ONE, &mut w_lvd);
+    add_rand_weights_sparse(layout.chunks[0].2, &t6_rand_coeffs, -S::ONE, &mut w_lvd);
+    for &(idx, w) in &w_vd_6.terms {
+        w_lvd.add(idx, -w);
     }
-    add_rand_weights(layout.chunks[1].2, &[z_t3, S::ZERO], -gamma_2, &mut w_lvd);
+    for &(idx, w) in &w_vd_t3l.terms {
+        w_lvd.add(idx, -(gamma_2 * w));
+    }
+    add_rand_weights_sparse(layout.chunks[1].2, &[z_t3, S::ZERO], -gamma_2, &mut w_lvd);
 
     let t2_public_part = -proof.t3.s_mask + gamma_2 * proof.t3.children[0];
     S::absorb_slice(t, b"ml/t2_sm", &[proof.t2.s_mask]);
     {
         let mut w_eq = w_lvd;
-        DegMask::<S>::add_sum_weights(8, 3, 5, layout.chunks[2].0, S::ONE, &mut w_eq);
-        eqs.push(LinearEq { weights: w_eq, target: proof.t2.s_mask });
+        DegMask::<S>::add_sum_weights_sparse(8, 3, 5, layout.chunks[2].0, S::ONE, &mut w_eq);
+        eqs.push(SparseLinearEq { weights: w_eq, target: proof.t2.s_mask });
     }
 
     let r_t2 = {
@@ -1417,33 +1654,35 @@ pub fn verify_mac_link<S: CircleScalar>(
         let (m_slot, n, _) = layout.chunks[2];
         let (r_ch, final_sc) = verify_prod_sumcheck(&lp.rounds, n, 3, 5, t2_public_part + lp.s_mask, b"ml/t2_sc", t)?;
         S::absorb_slice(t, b"ml/t2_ch", &lp.children);
-        let w_eval = crate::circle::mle_eval_scalar(&w_t2_total, &r_ch);
-        let mut w_ev = vec![S::ZERO; slots.input_len];
-        DegMask::<S>::add_eval_weights(&r_ch, 3, 5, m_slot, S::ONE, &mut w_ev);
-        eqs.push(LinearEq { weights: w_ev, target: final_sc - w_eval * lp.children[0] * lp.children[1] });
+        let w_eval = mle_eval_scalar(&w_t2_total, &r_ch);
+        let mut w_ev = SparseWeights::with_capacity(80);
+        DegMask::<S>::add_eval_weights_sparse(&r_ch, 3, 5, m_slot, S::ONE, &mut w_ev);
+        eqs.push(SparseLinearEq { weights: w_ev, target: final_sc - w_eval * lp.children[0] * lp.children[1] });
         r_ch
     };
 
     let (mut w_t2l, mut w_t2r) = decompose_t2_children(&r_t2, slots);
     let z_t2 = r_t2[7] * (S::ONE - r_t2[7]);
-    add_rand_weights(layout.chunks[2].2, &[z_t2, S::ZERO], S::ONE, &mut w_t2l);
-    add_rand_weights(layout.chunks[2].2, &[S::ZERO, z_t2], S::ONE, &mut w_t2r);
-    eqs.push(LinearEq { weights: w_t2l, target: proof.t2.children[0] });
-    eqs.push(LinearEq { weights: w_t2r, target: proof.t2.children[1] });
+    add_rand_weights_sparse(layout.chunks[2].2, &[z_t2, S::ZERO], S::ONE, &mut w_t2l);
+    add_rand_weights_sparse(layout.chunks[2].2, &[S::ZERO, z_t2], S::ONE, &mut w_t2r);
+    eqs.push(SparseLinearEq { weights: w_t2l, target: proof.t2.children[0] });
+    eqs.push(SparseLinearEq { weights: w_t2r, target: proof.t2.children[1] });
 
-    Ok(batch_linear_eqs(slots.input_len, &eqs, t))
+    Ok(batch_sparse_linear_eqs(slots.input_len, &eqs, t))
 }
 
-fn batch_linear_eqs<S: CircleScalar>(len: usize, eqs: &[LinearEq<S>], t: &mut Transcript) -> MacLinkLinearClaim<S> {
+fn batch_sparse_linear_eqs<S: CircleScalar>(
+    len: usize,
+    eqs: &[SparseLinearEq<S>],
+    t: &mut Transcript,
+) -> MacLinkLinearClaim<S> {
     let eta = S::sample_transcript(t);
     let mut weights = vec![S::ZERO; len];
     let mut claim = S::ZERO;
     let mut pow = S::ONE;
     for eq in eqs {
-        for (dst, &w) in weights.iter_mut().zip(eq.weights.iter()) {
-            if !w.is_zero() {
-                *dst += pow * w;
-            }
+        for &(idx, w) in &eq.weights.terms {
+            weights[idx] += pow * w;
         }
         claim += pow * eq.target;
         pow *= eta;
@@ -1456,6 +1695,16 @@ mod tests {
     use super::*;
     use crate::basefold::PAD_SLOTS;
     use crate::fp256::Fp256Ext2;
+
+    fn dot_base<S: CircleScalar>(w: &[S], x: &[Fp256]) -> S {
+        let mut acc = S::wide_zero();
+        for (&wi, &xi) in w.iter().zip(x.iter()) {
+            if !wi.is_zero() {
+                S::wide_add_prod_base(&mut acc, wi, xi);
+            }
+        }
+        S::wide_reduce(acc)
+    }
 
     #[test]
     fn interp_at_matches_naive_lagrange() {
