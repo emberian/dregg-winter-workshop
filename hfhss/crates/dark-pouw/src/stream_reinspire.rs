@@ -3090,6 +3090,15 @@ fn dot_q_signed(u: &[u64], b: &[i64]) -> u64 {
     acc
 }
 
+/// `u = W rho mod q` for one live probe (`W` is `k x n_cols`, row-major).
+fn scan_image(w: &IntWeight, rho: &[u64]) -> Vec<u64> {
+    par_map(w.k, |k| {
+        let row = &w.w[k * w.n..(k + 1) * w.n];
+        let s: i128 = row.iter().zip(rho).map(|(&wv, &rv)| wv as i128 * rv as i128).sum();
+        s.rem_euclid(Q_STREAM as i128) as u64
+    })
+}
+
 impl DirectStreamSketch {
     /// Build from `W` by running the adjoint of the packing map once per block. `entropy` picks the probes.
     pub fn build(lp: &StreamLayerParams, w: &IntWeight, entropy: &SeedSource) -> Result<Self, StreamError> {
@@ -3113,17 +3122,39 @@ impl DirectStreamSketch {
     /// Assemble from `c`: derive the live probes from `rho_seed` and `u_t = W rho_t`.
     fn with_probes(p: &StreamParams, rho_seed: Digest, lp: &StreamLayerParams, w: &IntWeight, c: Vec<Vec<Vec<u64>>>) -> Self {
         let rho: Vec<Vec<u64>> = (0..c.len()).map(|t| rho_live(&rho_seed, p, lp.layer, t, lp.n_cols)).collect();
-        let u: Vec<Vec<u64>> = rho
-            .iter()
-            .map(|r| {
-                par_map(w.k, |k| {
-                    let row = &w.w[k * w.n..(k + 1) * w.n];
-                    let s: i128 = row.iter().zip(r).map(|(&wv, &rv)| wv as i128 * rv as i128).sum();
-                    s.rem_euclid(Q_STREAM as i128) as u64
-                })
-            })
-            .collect();
+        let u: Vec<Vec<u64>> = rho.iter().map(|r| scan_image(w, r)).collect();
         Self { params: *p, rho_seed, layer: lp.layer, k: lp.k, n_cols: lp.n_cols, rho, u, c, retired: AtomicBool::new(false) }
+    }
+
+    /// The images `(u_t, c_t)` of explicit live probes `probes[t]` (`n_cols` residues each), with no seed. Both
+    /// maps are `F_q`-linear in the probe, so a holder of a Shamir share of the probes returns a share of the
+    /// images: a threshold of shard enclaves can build a sketch none of them can read.
+    pub fn probe_images(
+        lp: &StreamLayerParams,
+        w: &IntWeight,
+        probes: &[Vec<u64>],
+    ) -> Result<(Vec<Vec<u64>>, Vec<Vec<Vec<u64>>>), StreamError> {
+        let p = &lp.params;
+        p.validate()?;
+        if weight_digest_i8(&w.w, w.k, w.n) != lp.w_digest || w.k != lp.k || w.n != lp.n_cols {
+            return Err(StreamError::Weight);
+        }
+        if probes.is_empty() || probes.iter().any(|r| r.len() != lp.n_cols || r.iter().any(|&v| v >= Q_STREAM)) {
+            return Err(StreamError::Shape);
+        }
+        let eng = Engine::new(p, &lp.seed, lp.layer, w);
+        let c = eng.packing_adjoint(lp.n_cols, probes.len(), |jb| {
+            let (lo, hi) = (jb * p.n, ((jb + 1) * p.n).min(lp.n_cols));
+            probes
+                .iter()
+                .map(|r| {
+                    let mut block = vec![0u64; p.n];
+                    block[..hi - lo].copy_from_slice(&r[lo..hi]);
+                    block
+                })
+                .collect()
+        });
+        Ok((probes.iter().map(|r| scan_image(w, r)).collect(), c))
     }
 
     /// Wire size of the serialized sketch (excluding the layer record): `tau` packing probes and `tau` scan

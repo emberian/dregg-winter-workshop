@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Multi-process system tests over real TCP, driving the `dreggference-node` binary:
 //!
-//! 1. three `shard-serve` processes (SEV-SNP, TDX, Nitro), each presenting vendor-native evidence
-//!    under a synthetic PKI whose root the client pins from disk, and one `serve` worker process on
-//!    real Bonsai `PTQ1_0` tiles; the quorum decrypts to exactly `X * W`;
+//! 1. four `shard-serve` processes (SEV-SNP under two operators, TDX, Nitro) forming a
+//!    `(t = 1, N = 4, e = 1)` quorum, each presenting vendor-native evidence under a synthetic PKI
+//!    whose root the client pins from disk, and one `serve` worker process on real Bonsai `PTQ1_0`
+//!    tiles; the quorum decrypts to exactly `X * W`;
 //! 2. (`--ignored`, needs `$DRGNODE_SMOLLM_DIR`) confidential `SmolLM2-135M-Instruct` text
 //!    generation against a `chat-serve` process, token-for-token equal to the in-process
 //!    reference, through the shard quorum, through a keygate-protocol signer, and under a
@@ -97,6 +98,8 @@ fn keypair_file(dir: &Path, name: &str) -> (String, Keypair) {
 }
 
 const VENDORS: [&str; 3] = ["snp", "tdx", "nitro"];
+/// The quorum's shards: every vendor once, then a second SEV-SNP shard under another operator.
+const SHARDS: [&str; 4] = ["snp", "tdx", "nitro", "snp"];
 
 fn pki_dir(dir: &Path, v: &str) -> String {
     dir.join(format!("{v}.pki")).to_str().unwrap().to_string()
@@ -130,12 +133,12 @@ struct Quorum {
 
 impl Quorum {
     fn spawn(dir: &Path) -> Self {
-        let shards = VENDORS
+        for v in VENDORS {
+            write_pki(dir, v, v);
+        }
+        let shards = SHARDS
             .iter()
-            .map(|v| {
-                write_pki(dir, v, v);
-                Daemon::spawn(&["shard-serve", "--listen", "127.0.0.1:0", "--vendor", v, "--evidence-pki", &pki_dir(dir, v)])
-            })
+            .map(|v| Daemon::spawn(&["shard-serve", "--listen", "127.0.0.1:0", "--vendor", v, "--evidence-pki", &pki_dir(dir, v)]))
             .collect();
         Self { dir: dir.to_path_buf(), shards }
     }
@@ -144,10 +147,14 @@ impl Quorum {
     /// measurement (the executable's SHA-384) as the only allowed one.
     fn flags(&self) -> Vec<String> {
         let mut f = Vec::new();
-        for (v, d) in VENDORS.iter().zip(&self.shards) {
-            f.extend(["--shard".into(), format!("{v}={}", d.field("addr"))]);
-            f.extend(["--pin-anchor".into(), format!("{v}={}", root_file(&self.dir, v))]);
+        for (i, (v, d)) in SHARDS.iter().zip(&self.shards).enumerate() {
+            f.extend(["--shard".into(), format!("{v}/operator{i}={}", d.field("addr"))]);
+            if i < VENDORS.len() {
+                f.extend(["--pin-anchor".into(), format!("{v}={}", root_file(&self.dir, v))]);
+            }
         }
+        // Four shards on three silicon vendors put two on SEV-SNP: say so explicitly.
+        f.extend(["--quorum-max-per-silicon".into(), "2".into()]);
         f.extend(["--allow-binary".into(), self.shards[0].field("measurement")]);
         f
     }
@@ -158,7 +165,7 @@ fn with<'a>(base: &[&'a str], extra: &'a [String]) -> Vec<&'a str> {
 }
 
 #[test]
-fn three_shard_processes_and_a_worker_process_decrypt_exactly() {
+fn four_shard_processes_and_a_worker_process_decrypt_exactly() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let path = |n: &str| d.join(n).to_str().unwrap().to_string();
@@ -184,7 +191,7 @@ fn three_shard_processes_and_a_worker_process_decrypt_exactly() {
     let worker = serve(false);
     let pids: std::collections::BTreeSet<u32> =
         quorum.shards.iter().chain([&worker]).map(|d| d.child.id()).collect();
-    assert_eq!(pids.len(), 4, "three shards and one worker are four processes");
+    assert_eq!(pids.len(), 5, "four shards and one worker are five processes");
 
     let k = PTJ1_K;
     let x: Vec<i8> = (0..2 * k).map(|i| ((i * 31 + i / 7) % 9) as i8 - 4).collect();
@@ -221,7 +228,7 @@ fn three_shard_processes_and_a_worker_process_decrypt_exactly() {
     let refs = |v: &[String]| -> Vec<String> { v.to_vec() };
     let good = refs(&query(&url, &flags));
     let stdout = ok(&good.iter().map(String::as_str).collect::<Vec<_>>());
-    assert!(stdout.contains("quorum attested | shards=3 distinct_vendors=3"), "{stdout}");
+    assert!(stdout.contains("quorum attested | shards=4 live=4 t=1 e=1 round=4 distinct_vendors=3"), "{stdout}");
     assert!(stdout.contains("local_sk_reads=0"), "{stdout}");
     let got: Vec<i64> = std::fs::read(&out)
         .unwrap()
@@ -232,7 +239,8 @@ fn three_shard_processes_and_a_worker_process_decrypt_exactly() {
 
     // A measurement not on the allowlist, a root the client does not pin, a vendor with no
     // pinned root at all, and a vendor floor that two shards cannot meet. Flags are
-    // [--shard V=addr --pin-anchor V=file] x3 then --allow-binary HEX.
+    // [--shard V/op=addr --pin-anchor V=file] x3, --shard snp/op=addr, --quorum-max-per-silicon 2,
+    // then --allow-binary HEX. With N = t + 1 + 2e every shard must attest.
     let foreign = root_file(d, "snp-foreign");
     std::fs::write(&foreign, &synthetic::vendor_pki(TeeVendor::AmdSevSnp, "foreign").root).unwrap();
     let refused = |mutate: &dyn Fn(&mut Vec<String>), why: &str| {
@@ -253,12 +261,8 @@ fn three_shard_processes_and_a_worker_process_decrypt_exactly() {
         },
         "no pinned attestation root for AmdSevSnp",
     );
-    refused(
-        &|f| {
-            f.drain(8..12);
-        },
-        "2 distinct vendors attested, 3 required",
-    );
+    refused(&|f| f.extend(["--min-vendors".into(), "4".into()]), "3 distinct vendors attested, 4 required");
+    refused(&|f| { f.drain(f.len() - 4..f.len() - 2); }, "2 shards on AmdSevSnp silicon, at most 1 allowed");
 
     // A worker that flips one coefficient is refused before payment and before any shard unmasks.
     let cheat = serve(true);
@@ -344,7 +348,7 @@ fn confidential_smollm_chat_equals_the_reference_token_for_token() {
     chat_system(dir.path(), &model, max_new);
 }
 
-/// `chat-serve`, three shards and `chat-query` processes over one model directory.
+/// `chat-serve`, four shards and `chat-query` processes over one model directory.
 fn chat_system(d: &Path, model: &Path, max_new: usize) {
     let model = model.to_str().unwrap();
     let path = |n: &str| d.join(n).to_str().unwrap().to_string();

@@ -1,20 +1,41 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Multi-vendor attested shard quorum for the `StreamReinsPIRe` secret.
+//! Multi-vendor attested `(t, N)` Shamir shard quorum for the `StreamReinsPIRe` secret.
 //!
-//! The client's secret polynomial `s` (`2048` ternary coefficients) is split additively,
-//! `s = sum_v s^(v) mod Q_STREAM`, over `V` shards. With `V >= 3` the shares are ring-replicated:
-//! shard `i` holds `(s^(i), s^(i+1 mod V))`, so for `V = 3` any two shards hold every share and the
-//! quorum decrypts with one shard down, while no single shard holds all three. Each copy carries a
-//! one-time MAC tag ([`ShareMacKey`]) that lets the client tell which of two disagreeing copies is
-//! wrong ([`resolve_replicated`]). Each shard is a CPU enclave from one of
-//! `AMD SEV-SNP`, `Intel TDX`, `AWS Nitro`, attested to run a governance-approved binary, and it
-//! holds only its own share. The untrusted GPU worker scans the `PTQ1_0` weights and holds no key
-//! material. A shard computes its part of the decryption correction,
-//! `d^(v) = A1 * s^(v) + A2 * tau_{-1}(s^(v)) mod Q_STREAM`, and `sum_v d^(v)` is the correction
-//! for `s` itself because the map is linear.
+//! The client's secret polynomial `s` (`2048` ternary coefficients, lifted to `F_Q` with
+//! `Q = Q_STREAM` prime) is Shamir-shared at degree `t` over `N` shards: shard `i` holds
+//! `s(alpha_i)` at `alpha_i = i + 1`, where `s(X) = s + a_1 X + ... + a_t X^t` with uniform `a_k`
+//! per coefficient ([`shamir_split`]). Any `t` shards see values independent of `s` ([`retarget`]
+//! is the simulator), and any `t + 1` honest shares determine it. Each shard is a CPU enclave from
+//! one of `AMD SEV-SNP`, `Intel TDX`, `AWS Nitro`, attested to run a governance-approved binary; the
+//! untrusted GPU worker holds no key material.
 //!
-//! Shares are uniform in `Z_Q`, not ternary: a ternary share cannot hide the secret
-//! information-theoretically. Only the combined `s` is ternary.
+//! Every operation a shard runs on its share is `F_Q`-linear: the decryption correction
+//! `A1 x + A2 tau_{-1}(x)`, the encryption mask `a x`, and the Freivalds sketch images
+//! ([`shard_sketch_images`]). The replies `L(s(alpha_i))` are therefore an exact Reed-Solomon
+//! codeword of degree `t`, and a round needs no particular shard:
+//!
+//! - it goes to every live shard and stops at the fastest `m = t + 1 + 2e` signed replies
+//!   ([`QuorumConfig::round_quorum`]), so up to `N - m` dead, hung or slow shards cost nothing;
+//! - [`decode_robust`] screens every coefficient with one random `SCRAPE` dual codeword. A clean
+//!   batch is interpolated at `X = 0`; a coefficient that fails is Berlekamp-Welch decoded, which
+//!   corrects up to `e` liars in the same round, with no retry and no abort;
+//! - every liar is named, and a [`ShardBlameReceipt`] proves it to a third party: the shard's
+//!   Ed25519 signature (its key is bound into its vendor evidence) over the Merkle root of its
+//!   reply, `t + 1 + e` agreeing signed witnesses, and the signed dealing check
+//!   ([`certify_values`]) that rules out a dealer framing an honest shard with a bad share.
+//!
+//! A receipt opens one Merkle leaf of `t + 2 + e` shares, enough to interpolate it. So every
+//! reply is blinded by a degree-`t` sharing of a mask only the client can remove
+//! ([`reply_mask`]): each dealing carries `MERKLE_LEAF * e` pad scalars, and the at most `e`
+//! receipts of a session see jointly uniform masks on whatever they open. Without the pads a
+//! receipt would hand the worker the correction `d` (or `a s`) on 64 coefficients, and with them
+//! the plaintext there.
+//!
+//! Diversity is a cap, not a vendor count. A [`ShardDomain`] is `(silicon vendor, operator)`, and
+//! no domain may hold more than `max_per_vendor <= t` shards, so a whole broken domain plus
+//! `t - max_per_vendor` further shards learn nothing. `max_per_silicon` caps the shards on one
+//! silicon vendor; the quorum survives a break of a whole vendor only when it is `<= t`
+//! ([`QuorumConfig::silicon_break_safe`]), which with three vendors bounds `N <= 3t`.
 //!
 //! A [`ShardQuote`] is the shard's ephemeral public key plus the vendor's native evidence: an AWS
 //! Nitro `COSE_Sign1` document, an SEV-SNP `ATTESTATION_REPORT` with its `VCEK`/`ASK`/`ARK` chain,
@@ -26,21 +47,22 @@
 //!
 //! The networked shard daemon and its client are in [`crate::quorum_net`].
 //!
-//! `lean/Dreggference/EnclaveQuorum.lean` proves the pinning rules and, for one share per shard,
-//! that when at least one shard has intact silicon and a pinned measurement the shares the
-//! adversary can read are independent of the secret. Under ring replication the same argument
-//! needs one share whose two holders are intact ([`privacy_holds`]).
+//! `lean/Dreggference/EnclaveQuorum.lean` proves the pinning rules and the one-honest-share privacy
+//! argument for an additive split; [`retarget`] is the threshold form of its `reshare`.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use dark_pouw::bonsai_ternary_pouw::IntWeight;
 use dark_pouw::stream_reinspire::{
-    tau, unpack_bits, DirectStreamSketch, KskUpload, SketchBundle, StreamLayerParams, StreamParams,
-    Q_STREAM, STREAM_Q_BITS, STREAM_SKETCH_TAU,
+    tau, DirectStreamSketch, KskUpload, StreamLayerParams, StreamParams, Q_STREAM, STREAM_Q_BITS, STREAM_SKETCH_TAU,
 };
-use dark_pouw::xof::{ds, SeedSource, Ts};
+use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256, Sha384};
+use share_fountain::packed_pss::{
+    barycentric_weights_mod, berlekamp_welch_decode_mod, lagrange_matrix_mod, mod_inv, poly_eval_mod,
+    poly_interp_mod, scrape_dual_weights,
+};
 use thiserror::Error;
 use zeroize::Zeroize;
 
@@ -51,8 +73,22 @@ use crate::ntt_q;
 /// Ring degree of the `Everyday80` `StreamReinsPIRe` profile.
 pub const RING_N: usize = 2048;
 pub const QUOTE_DOMAIN: &[u8] = b"DRGQUORUM/QUOTE/v1";
+/// Binds a shard's X25519 key, ML-KEM key and Ed25519 reply-signing key into one quoted digest.
+pub const SHARD_BIND_DOMAIN: &[u8] = b"DRGQUORUM/BIND/v2";
+const REPLY_DOMAIN: &[u8] = b"DRGQUORUM/REPLY/v1";
+const REQUEST_DOMAIN: &[u8] = b"DRGQUORUM/REQUEST/v1";
+const CERTIFY_DOMAIN: &[u8] = b"DRGQUORUM/CERTIFY/v1";
+/// The most shards one quorum may have (evaluation points `1..=MAX_SHARDS`).
+pub const MAX_SHARDS: usize = 256;
+/// Coefficients per Merkle leaf of a signed reply.
+pub const MERKLE_LEAF: usize = 64;
+/// The wire opcode of the dealing check, which every [`ShardBlameReceipt`] carries.
+pub const OP_CERTIFY: u8 = 10;
+/// Independent random combinations per dealing check: a malformed dealing passes with `<= (t / Q)^2`.
+pub const CERTIFY_PROBES: usize = 2;
+const MASK_DOMAIN: &[u8] = b"DRGQUORUM/MASK/v1";
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum QuorumError {
     #[error("no pinned attestation root for {0:?}")]
     NoRoot(TeeVendor),
@@ -72,22 +108,23 @@ pub enum QuorumError {
     DuplicateShardKey,
     #[error("{have} distinct vendors attested, {need} required")]
     TooFewVendors { have: usize, need: usize },
-    #[error("a share needs {RING_N} coefficients below Q_STREAM")]
+    #[error("a share needs coefficients below Q_STREAM and the agreed length")]
     BadShare,
     #[error("quorum needs at least two shards")]
     TooFewShards,
-    #[error("share {share} has no live holder with a verified reply")]
-    ShareUnavailable { share: usize },
-    #[error("two copies of share {share} both pass the MAC but differ")]
-    ConflictingVerifiedShares { share: usize },
-    #[error("pairwise 2-of-3 sketch tamper detected on edge {edge:?} (seed_idx={seed_idx})")]
-    SketchTamperDetected {
-        seed_idx: usize,
-        edge: (TeeVendor, TeeVendor),
-    },
-    #[error("pairwise 2-of-3 sketch requires 3 distinct-vendor enclaves")]
-    NeedThreeEnclaves,
-    #[error("invalid sketch bundle or layer mismatch: {0}")]
+    #[error("quorum config: {0}")]
+    BadConfig(String),
+    #[error("{have} shards in domain {vendor:?}/{operator}, at most {cap} allowed")]
+    DomainOverCap { vendor: TeeVendor, operator: String, have: usize, cap: usize },
+    #[error("{have} shards on {vendor:?} silicon, at most {cap} allowed")]
+    SiliconOverCap { vendor: TeeVendor, have: usize, cap: usize },
+    #[error("{have} shards attested, {need} required: {reasons}")]
+    TooFewAttested { have: usize, need: usize, reasons: String },
+    #[error("{have} valid shard replies, {need} required")]
+    TooFewReplies { have: usize, need: usize },
+    #[error("coefficient {coordinate}: more than {max} shards lied (beyond the configured bound)")]
+    TooManyLiars { coordinate: usize, max: usize },
+    #[error("invalid sketch: {0}")]
     InvalidSketch(String),
 }
 
@@ -119,6 +156,17 @@ pub fn shard_report_data(nonce: &[u8; 32], pubkey: &[u8; 32]) -> [u8; 64] {
     r[..32].copy_from_slice(nonce);
     r[32..].copy_from_slice(&shard_key_digest(pubkey));
     r
+}
+
+/// The quoted shard key: one digest over the channel keys and the reply-signing key, so the
+/// evidence that admits a shard also vouches for every reply it signs.
+pub fn shard_binding(x25519_pk: &[u8; 32], mlkem_ek_digest: &[u8; 32], sig_pk: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(SHARD_BIND_DOMAIN);
+    h.update(x25519_pk);
+    h.update(mlkem_ek_digest);
+    h.update(sig_pk);
+    h.finalize().into()
 }
 
 /// SHA-384 of a binary, the form the allowlist is keyed by.
@@ -184,23 +232,130 @@ impl QuorumPolicy {
     }
 }
 
-/// Privacy of the key holds unless the shards with broken silicon together hold every share.
-/// With the plain additive split (two shards) that takes every shard. With the ring-replicated
-/// split provisioned for `n >= 3` (shard `i` holds shares `i` and `i + 1`) some share must have
-/// both holders intact: for `n = 3`, two broken vendors already see the whole secret. That is the
-/// price of decrypting with one shard down; three parties cannot have both.
-pub fn privacy_holds(quotes: &[ShardQuote], broken: &BTreeSet<TeeVendor>) -> bool {
-    let n = quotes.len();
-    let intact = |i: usize| !broken.contains(&quotes[i].vendor());
-    if n >= 3 {
-        (0..n).any(|j| ring_holders(j, n).iter().all(|&(i, _)| intact(i)))
-    } else {
-        (0..n).any(intact)
+// ---------------------------------------------------------------------------------------------
+// (t, N) quorum shape and diversity
+// ---------------------------------------------------------------------------------------------
+
+/// The shape of a quorum: Shamir degree `t` (privacy against any `t` shards), `N` shards, up to `e`
+/// Byzantine shards corrected in-band, and the diversity caps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuorumConfig {
+    pub threshold_t: usize,
+    pub total_n: usize,
+    pub max_byzantine_e: usize,
+    /// Shards per [`ShardDomain`] (silicon vendor and operator); at most `t`.
+    pub max_per_vendor: usize,
+    /// Shards per silicon vendor. `<= t` makes a break of the whole vendor harmless.
+    pub max_per_silicon: usize,
+}
+
+impl QuorumConfig {
+    /// `(t, N, e)` with the default caps: `max_per_vendor = max(1, t / 2)`, so a whole domain
+    /// plus as many colluding shards again stay within `t`, and `max_per_silicon = t`.
+    pub fn new(threshold_t: usize, total_n: usize, max_byzantine_e: usize) -> Result<Self, QuorumError> {
+        let cfg = Self {
+            threshold_t,
+            total_n,
+            max_byzantine_e,
+            max_per_vendor: (threshold_t / 2).max(1),
+            max_per_silicon: threshold_t,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<(), QuorumError> {
+        let (t, n, e) = (self.threshold_t, self.total_n, self.max_byzantine_e);
+        let bad = |m: String| Err(QuorumError::BadConfig(m));
+        if t == 0 {
+            return bad("threshold t must be at least 1 (t = 0 hands the secret to every shard)".into());
+        }
+        if e == 0 {
+            return bad("max_byzantine_e must be at least 1: a round with no redundancy cannot catch a liar".into());
+        }
+        if n > MAX_SHARDS {
+            return bad(format!("at most {MAX_SHARDS} shards"));
+        }
+        if n < self.round_quorum() {
+            return bad(format!("N = {n} < t + 1 + 2e = {}", self.round_quorum()));
+        }
+        if self.max_per_vendor == 0 || self.max_per_vendor > t {
+            return bad(format!("max_per_vendor = {} must be in 1..=t = {t}", self.max_per_vendor));
+        }
+        if self.max_per_silicon == 0 {
+            return bad("max_per_silicon must be at least 1".into());
+        }
+        Ok(())
+    }
+
+    /// Replies a round waits for: `t + 1` to interpolate and `2e` to correct `e` liars.
+    pub const fn round_quorum(&self) -> usize {
+        self.threshold_t + 1 + 2 * self.max_byzantine_e
+    }
+
+    /// The fewest replies a round can still decode from: with `t + 1 + e` consistent replies at
+    /// least `t + 1` are honest.
+    pub const fn min_replies(&self) -> usize {
+        self.threshold_t + 1 + self.max_byzantine_e
+    }
+
+    /// Whether a break of an entire silicon vendor leaves the secret hidden.
+    pub const fn silicon_break_safe(&self) -> bool {
+        self.max_per_silicon <= self.threshold_t
     }
 }
 
+/// A failure domain: the shards one silicon vendor and one operator could break together.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ShardDomain {
+    pub vendor: TeeVendor,
+    pub operator: String,
+}
+
+/// Enforce both diversity caps over the shards' domains.
+pub fn check_diversity(cfg: &QuorumConfig, domains: &[ShardDomain]) -> Result<(), QuorumError> {
+    let mut seen = BTreeSet::new();
+    for d in domains {
+        if !seen.insert(d) {
+            continue;
+        }
+        let have = domains.iter().filter(|x| *x == d).count();
+        if have > cfg.max_per_vendor {
+            return Err(QuorumError::DomainOverCap {
+                vendor: d.vendor,
+                operator: d.operator.clone(),
+                have,
+                cap: cfg.max_per_vendor,
+            });
+        }
+        let silicon = domains.iter().filter(|x| x.vendor == d.vendor).count();
+        if silicon > cfg.max_per_silicon {
+            return Err(QuorumError::SiliconOverCap { vendor: d.vendor, have: silicon, cap: cfg.max_per_silicon });
+        }
+    }
+    Ok(())
+}
+
+/// The shards an adversary reads after breaking `silicon` vendors, `domains_broken` domains and
+/// the individual shards in `extra`.
+pub fn exposed_shards(
+    domains: &[ShardDomain],
+    silicon: &BTreeSet<TeeVendor>,
+    domains_broken: &BTreeSet<ShardDomain>,
+    extra: &BTreeSet<usize>,
+) -> BTreeSet<usize> {
+    (0..domains.len())
+        .filter(|i| silicon.contains(&domains[*i].vendor) || domains_broken.contains(&domains[*i]) || extra.contains(i))
+        .collect()
+}
+
+/// The secret stays hidden exactly when at most `t` shares are exposed.
+pub fn privacy_holds(cfg: &QuorumConfig, exposed: &BTreeSet<usize>) -> bool {
+    exposed.len() <= cfg.threshold_t
+}
+
 // ---------------------------------------------------------------------------------------------
-// Additive sharing over Z_Q and the shard-side unmasking
+// Shamir sharing over F_Q
 // ---------------------------------------------------------------------------------------------
 
 fn add_q(a: u64, b: u64) -> u64 {
@@ -210,6 +365,16 @@ fn add_q(a: u64, b: u64) -> u64 {
 
 fn sub_q(a: u64, b: u64) -> u64 {
     if a >= b { a - b } else { a + Q_STREAM - b }
+}
+
+#[inline]
+fn mul_q(a: u64, b: u64) -> u64 {
+    ((a as u128 * b as u128) % Q_STREAM as u128) as u64
+}
+
+/// The evaluation point of shard `i` (`0`-based): `alpha_i = i + 1`, never `0`.
+pub const fn alpha(i: usize) -> u64 {
+    i as u64 + 1
 }
 
 /// Lift a ternary coefficient to `Z_Q`.
@@ -226,7 +391,7 @@ pub const fn stream_q_bits() -> usize {
 }
 
 /// Uniform residue below `Q_STREAM` by rejection from a `STREAM_Q_BITS`-bit mask.
-fn uniform_q(next: &mut impl FnMut() -> u64) -> u64 {
+pub fn uniform_q(next: &mut impl FnMut() -> u64) -> u64 {
     let mask = (1u64 << STREAM_Q_BITS) - 1;
     loop {
         let v = next() & mask;
@@ -236,52 +401,71 @@ fn uniform_q(next: &mut impl FnMut() -> u64) -> u64 {
     }
 }
 
-/// Split `s` into `shards` additive shares: `shards - 1` uniform shares and a last share that
-/// absorbs the difference. `next` supplies uniform 64-bit words (an OS RNG in production).
-pub fn split_secret(
-    s: &[i8],
-    shards: usize,
+/// Shamir-share every coefficient of `secret` at degree `t` over the `N` shards of `cfg`:
+/// `out[i][c] = secret[c] + sum_k a_{k,c} alpha_i^k` with fresh uniform `a_{k,c}` from `next`
+/// (an OS RNG in production).
+pub fn shamir_split(
+    secret: &[u64],
+    cfg: &QuorumConfig,
     next: &mut impl FnMut() -> u64,
 ) -> Result<Vec<Vec<u64>>, QuorumError> {
-    if shards < 2 {
-        return Err(QuorumError::TooFewShards);
+    cfg.validate()?;
+    if secret.iter().any(|&c| c >= Q_STREAM) {
+        return Err(QuorumError::BadShare);
     }
-    let mut last = lift_ternary(s)?;
-    let mut out = Vec::with_capacity(shards);
-    for _ in 0..shards - 1 {
-        let share: Vec<u64> = (0..RING_N).map(|_| uniform_q(next)).collect();
-        for (l, &x) in last.iter_mut().zip(&share) {
-            *l = sub_q(*l, x);
+    let (t, n) = (cfg.threshold_t, cfg.total_n);
+    let mut out = vec![Vec::with_capacity(secret.len()); n];
+    let mut coef = vec![0u64; t];
+    for &s0 in secret {
+        for c in coef.iter_mut() {
+            *c = uniform_q(next);
         }
-        out.push(share);
+        for (i, share) in out.iter_mut().enumerate() {
+            let x = alpha(i);
+            let mut acc = 0u64;
+            for &c in coef.iter().rev() {
+                acc = add_q(mul_q(acc, x), c);
+            }
+            share.push(add_q(mul_q(acc, x), s0));
+        }
     }
-    out.push(last);
+    coef.zeroize();
     Ok(out)
 }
 
-/// `sum_v x^(v) mod Q_STREAM`, coefficient-wise.
-pub fn sum_shares(shares: &[Vec<u64>]) -> Result<Vec<u64>, QuorumError> {
-    let mut acc = vec![0u64; RING_N];
-    for sh in shares {
-        if sh.len() != RING_N || sh.iter().any(|&c| c >= Q_STREAM) {
-            return Err(QuorumError::BadShare);
-        }
-        for (a, &x) in acc.iter_mut().zip(sh) {
-            *a = add_q(*a, x);
-        }
-    }
-    Ok(acc)
+/// `P(0)` coefficient-wise for the degree-`<= len - 1` polynomial through `(xs[j], ys[j])`.
+pub fn interpolate_at_zero(xs: &[u64], ys: &[&[u64]]) -> Vec<u64> {
+    let lambda = &lagrange_matrix_mod(xs, &[0], Q_STREAM)[0];
+    let count = ys.first().map_or(0, |y| y.len());
+    (0..count).map(|c| dot_column(lambda, ys.iter().map(|y| y[c]))).collect()
 }
 
-/// Mirror of `reshare` in `EnclaveQuorum.lean`: re-target a sharing from one secret to another by
-/// changing only shard `h`'s share. Every other share is unchanged, which is why the other
-/// shards' view does not depend on the secret.
-pub fn reshare(shares: &[Vec<u64>], h: usize, from: &[u64], to: &[u64]) -> Vec<Vec<u64>> {
-    let mut out = shares.to_vec();
-    for i in 0..RING_N {
-        out[h][i] = add_q(out[h][i], sub_q(to[i], from[i]));
+/// The threshold form of `reshare` in `EnclaveQuorum.lean`: re-target a sharing from secret `from`
+/// to secret `to` without moving any share in `exposed` (at most `t` shards). It adds
+/// `(to - from) Z(X)` with `Z(0) = 1` and `Z(alpha_j) = 0` on the exposed shards, a polynomial of
+/// degree `|exposed| <= t`, so the result is again a degree-`t` sharing. That a sharing of every
+/// other secret agrees with what the exposed shards hold is why their view is independent of it.
+pub fn retarget(
+    shares: &[Vec<u64>],
+    exposed: &BTreeSet<usize>,
+    t: usize,
+    from: &[u64],
+    to: &[u64],
+) -> Result<Vec<Vec<u64>>, QuorumError> {
+    if exposed.len() > t || exposed.iter().any(|&j| j >= shares.len()) {
+        return Err(QuorumError::BadConfig(format!("{} exposed shards exceed t = {t}", exposed.len())));
     }
-    out
+    let denom = exposed.iter().fold(1u64, |d, &j| mul_q(d, sub_q(0, alpha(j))));
+    let inv = mod_inv(denom, Q_STREAM);
+    let z = |x: u64| mul_q(exposed.iter().fold(1u64, |p, &j| mul_q(p, sub_q(x, alpha(j)))), inv);
+    Ok(shares
+        .iter()
+        .enumerate()
+        .map(|(i, sh)| {
+            let zi = z(alpha(i));
+            sh.iter().zip(from.iter().zip(to)).map(|(&v, (&f, &g))| add_q(v, mul_q(sub_q(g, f), zi))).collect()
+        })
+        .collect())
 }
 
 /// `tau_{-1}`: the automorphism `X -> X^{-1} = X^{2N - 1}`.
@@ -289,7 +473,7 @@ pub fn tau_minus_one(p: &[u64]) -> Vec<u64> {
     tau(2 * p.len() - 1, p)
 }
 
-/// One shard's contribution `A1 * s^(v) + A2 * tau_{-1}(s^(v))`.
+/// One shard's contribution `A1 * x + A2 * tau_{-1}(x)` for its share `x`.
 pub fn shard_unmask(a1: &[u64], a2: &[u64], share: &[u64]) -> Result<Vec<u64>, QuorumError> {
     if [a1, a2, share].iter().any(|p| p.len() != RING_N || p.iter().any(|&c| c >= Q_STREAM)) {
         return Err(QuorumError::BadShare);
@@ -302,444 +486,568 @@ pub fn shard_unmask(a1: &[u64], a2: &[u64], share: &[u64]) -> Result<Vec<u64>, Q
     ))
 }
 
-/// A shard enclave's state after the client has verified its quote and delivered its share. The
-/// share never leaves; [`ShardEnclave::unmask`] returns only `d^(v)`. It holds no model weights.
-pub struct ShardEnclave {
-    pub quote: ShardQuote,
-    share: Vec<u64>,
-}
-
-impl ShardEnclave {
-    pub fn provision(quote: ShardQuote, share: Vec<u64>) -> Result<Self, QuorumError> {
-        if share.len() != RING_N || share.iter().any(|&c| c >= Q_STREAM) {
-            return Err(QuorumError::BadShare);
-        }
-        Ok(Self { quote, share })
-    }
-
-    pub fn unmask(&self, a1: &[u64], a2: &[u64]) -> Result<Vec<u64>, QuorumError> {
-        shard_unmask(a1, a2, &self.share)
-    }
-}
-
-impl Drop for ShardEnclave {
-    fn drop(&mut self) {
-        self.share.zeroize();
-    }
-}
-
-/// Client-side recombination of the shard replies.
-pub fn combine_unmask(parts: &[Vec<u64>]) -> Result<Vec<u64>, QuorumError> {
-    sum_shares(parts)
-}
-
 // ---------------------------------------------------------------------------------------------
-// Ring-replicated 2-of-3 sharing: shard `i` holds shares `(i, i + 1 mod n)`
+// Robust decoding: SCRAPE screen, Berlekamp-Welch on the coefficients that fail
 // ---------------------------------------------------------------------------------------------
 
-/// The two `(shard, slot)` positions that hold share `j` when shard `i` holds shares
-/// `(i, i + 1 mod n)` in slots `(0, 1)`.
-pub fn ring_holders(j: usize, n: usize) -> [(usize, usize); 2] {
-    [(j, 0), ((j + n - 1) % n, 1)]
+/// `sum_j w_j y_j mod Q` for up to [`MAX_SHARDS`] terms (`256 * 2^116 < 2^128`).
+fn dot_column(w: &[u64], ys: impl Iterator<Item = u64>) -> u64 {
+    let s: u128 = w.iter().zip(ys).map(|(&a, b)| a as u128 * b as u128).sum();
+    (s % Q_STREAM as u128) as u64
 }
 
-/// Whether the shards in `live` still hold every share of a ring of `n`.
-pub fn ring_covered(n: usize, live: impl Fn(usize) -> bool) -> bool {
-    (0..n).all(|j| ring_holders(j, n).iter().any(|&(i, _)| live(i)))
+/// A responder (index into the decoder input) whose value at `coordinate` is off the polynomial
+/// at least `t + 1 + e` other responders agree on. Every responder never convicted agrees with it
+/// there, which is where a blame receipt takes its witnesses from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Conviction {
+    pub responder: usize,
+    pub coordinate: usize,
 }
 
-const MAC_BETA_DOMAIN: &[u8] = b"DRGQUORUM/SHARE-MAC/beta/v1";
-
-/// Client-held one-time MAC key over the replicated shares of one session.
-///
-/// Both holders of share `s_j` also hold the tag share `t_j = alpha_j * s_j + beta_j`. Every
-/// shard operation `L` is `Z_Q`-linear, so an honest holder's replies satisfy
-/// `L(t_j) = alpha_j * L(s_j) + L(beta_j)`. `beta_j` is uniform, so `t_j` is independent of
-/// `alpha_j` and of `s`; a holder that shifts `L(s_j)` by `e != 0` must shift its tag by
-/// `alpha_j * e`, which it guesses with probability `1 / (Q - 1)`. The client keeps `alpha` and a
-/// seed for `beta`, nothing about `s`.
-pub struct ShareMacKey {
-    alpha: Vec<u64>,
-    beta_seed: [u8; 32],
-}
-
-impl Drop for ShareMacKey {
-    fn drop(&mut self) {
-        self.alpha.zeroize();
-        self.beta_seed.zeroize();
-    }
-}
-
-impl ShareMacKey {
-    pub fn generate(shares: usize, next: &mut impl FnMut() -> u64) -> Self {
-        let alpha = (0..shares)
-            .map(|_| loop {
-                let a = uniform_q(next);
-                if a != 0 {
-                    break a;
-                }
-            })
-            .collect();
-        let mut beta_seed = [0u8; 32];
-        for chunk in beta_seed.chunks_exact_mut(8) {
-            chunk.copy_from_slice(&next().to_le_bytes());
-        }
-        Self { alpha, beta_seed }
-    }
-
-    pub fn shares(&self) -> usize {
-        self.alpha.len()
-    }
-
-    pub fn alpha(&self, j: usize) -> u64 {
-        self.alpha[j]
-    }
-
-    /// `beta_{j,row}`: `RING_N` uniform residues from SHA-256 in counter mode under the secret seed.
-    pub fn beta(&self, j: usize, row: usize) -> Vec<u64> {
-        let mut ctr = 0u64;
-        let mut buf = [0u64; 4];
-        let mut have = 0usize;
-        let mut next = || {
-            if have == 0 {
-                let mut h = Sha256::new();
-                h.update(MAC_BETA_DOMAIN);
-                h.update(self.beta_seed);
-                h.update((j as u64).to_le_bytes());
-                h.update((row as u64).to_le_bytes());
-                h.update(ctr.to_le_bytes());
-                ctr += 1;
-                let d = h.finalize();
-                for (w, c) in buf.iter_mut().zip(d.chunks_exact(8)) {
-                    *w = u64::from_le_bytes(c.try_into().expect("8"));
-                }
-                have = 4;
-            }
-            have -= 1;
-            buf[have]
-        };
-        (0..RING_N).map(|_| uniform_q(&mut next)).collect()
-    }
-
-    /// The tag share `alpha_j * share + beta_{j,row}` the holders of share `j` receive.
-    pub fn tag_share(&self, j: usize, row: usize, share: &[u64]) -> Vec<u64> {
-        let a = self.alpha[j];
-        share
-            .iter()
-            .zip(self.beta(j, row))
-            .map(|(&s, b)| add_q(mul_q_u128(a, s), b))
-            .collect()
-    }
-
-    /// `tag == alpha_j * value + beta_image` coefficient-wise, where `beta_image = L(beta_j)`.
-    pub fn verifies(&self, j: usize, value: &[u64], beta_image: &[u64], tag: &[u64]) -> bool {
-        let a = self.alpha[j];
-        value.len() == tag.len()
-            && value.len() == beta_image.len()
-            && value
-                .iter()
-                .zip(beta_image)
-                .zip(tag)
-                .all(|((&v, &b), &t)| add_q(mul_q_u128(a, v), b) == t)
-    }
-}
-
-/// How a shard failed one replicated operation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ShardFaultKind {
-    /// No well-formed reply before the deadline.
-    Silent,
-    /// A contribution to `share` that fails its MAC, or contradicts a MAC-verified copy.
-    Lied { share: usize },
-}
-
-/// The combined value of one replicated linear operation and every shard fault it exposed.
 #[derive(Debug)]
-pub struct Resolution {
-    pub combined: Result<Vec<u64>, QuorumError>,
-    pub faults: Vec<(usize, ShardFaultKind)>,
+pub struct Decoded {
+    /// The shared value at `X = 0`, every coordinate.
+    pub value: Vec<u64>,
+    pub convictions: Vec<Conviction>,
 }
 
-/// Combine one ring-replicated linear operation `L` over shares `s_0 .. s_{n-1}`.
+/// Decode `r` replies `(xs[j], ys[j])` of a degree-`t` codeword with up to `e` liars. Needs
+/// `r >= max(t + 1 + e, t + 2)`: the screen needs one redundant reply even when `e = 0`.
 ///
-/// `vals[i]` is shard `i`'s reply `(L(s_i), L(s_{i+1}))`, or `None` if it gave none. A share whose
-/// two live copies agree, neither from a shard already caught, is taken as is: with at most one
-/// faulty shard, agreement implies correctness. Every other share (one live copy, or two that
-/// disagree) is checked against its MAC: `fetch_tag(i, slot)` returns shard `i`'s `L(t_j)` for
-/// that slot and `beta_image(j)` is `L(beta_j)`. A copy that fails, or that differs from a
-/// verified copy, convicts its shard. A share with no verified copy fails the operation, so a
-/// lying shard can stall it only when another shard is already down, and can never make it
-/// return a wrong sum.
-pub fn resolve_replicated(
-    vals: &[Option<[Vec<u64>; 2]>],
-    count: usize,
-    mac: &ShareMacKey,
-    mut beta_image: impl FnMut(usize) -> Vec<u64>,
-    mut fetch_tag: impl FnMut(usize, usize) -> Option<Vec<u64>>,
-) -> Resolution {
-    let n = vals.len();
-    let mut faults: Vec<(usize, ShardFaultKind)> = Vec::new();
-    let mut caught = BTreeSet::new();
-    let mut out = vec![0u64; count];
-    if n < 3 || mac.shares() != n {
-        return Resolution { combined: Err(QuorumError::NeedThreeEnclaves), faults };
+/// One random dual codeword (`SCRAPE`, fresh `rho` from `rho_source`, drawn after every reply is
+/// in) screens all coordinates at `r` multiplications each; a lie escapes it with probability
+/// `<= (r - t - 2) / Q`. The first coordinate that fails is Berlekamp-Welch decoded over the
+/// remaining responders, every disagreeing responder is convicted and dropped, and the screen
+/// resumes there with the smaller set; at most `e` such steps. A decode is accepted only when
+/// at least `t + 1 + e` responders agree, so at least `t + 1` honest ones fix the polynomial
+/// however the liars chose their values. More than `e` liars is [`QuorumError::TooManyLiars`],
+/// never a wrong value.
+pub fn decode_robust(
+    xs: &[u64],
+    ys: &[&[u64]],
+    t: usize,
+    e: usize,
+    rho_source: &mut impl FnMut() -> u64,
+) -> Result<Decoded, QuorumError> {
+    let r = xs.len();
+    let need = t + 1 + e;
+    if ys.len() != r || r < need.max(t + 2) {
+        return Err(QuorumError::TooFewReplies { have: r, need: need.max(t + 2) });
     }
-    for j in 0..n {
-        let cands: Vec<(usize, usize, &[u64])> = ring_holders(j, n)
-            .into_iter()
-            .filter_map(|(i, slot)| vals[i].as_ref().map(|v| (i, slot, v[slot].as_slice())))
-            .filter(|(_, _, v)| v.len() == count)
-            .collect();
-        let agreed = match cands.as_slice() {
-            [a, b] if a.2 == b.2 && !caught.contains(&a.0) && !caught.contains(&b.0) => Some(a.2),
-            _ => None,
-        };
-        let chosen = match agreed {
-            Some(v) => v,
-            None => {
-                if cands.is_empty() {
-                    return Resolution { combined: Err(QuorumError::ShareUnavailable { share: j }), faults };
-                }
-                let image = beta_image(j);
-                let mut verified: Option<&[u64]> = None;
-                for &(i, slot, v) in &cands {
-                    match fetch_tag(i, slot) {
-                        Some(tag) if mac.verifies(j, v, &image, &tag) => {
-                            if verified.is_some_and(|w| w != v) {
-                                return Resolution {
-                                    combined: Err(QuorumError::ConflictingVerifiedShares { share: j }),
-                                    faults,
-                                };
-                            }
-                            verified = Some(v);
-                        }
-                        Some(_) => {
-                            if caught.insert(i) {
-                                faults.push((i, ShardFaultKind::Lied { share: j }));
-                            }
-                        }
-                        None => {
-                            if caught.insert(i) {
-                                faults.push((i, ShardFaultKind::Silent));
-                            }
-                        }
-                    }
-                }
-                let Some(v) = verified else {
-                    return Resolution { combined: Err(QuorumError::ShareUnavailable { share: j }), faults };
-                };
-                for &(i, _, w) in &cands {
-                    if w != v && caught.insert(i) {
-                        faults.push((i, ShardFaultKind::Lied { share: j }));
-                    }
-                }
-                v
+    let count = ys[0].len();
+    if ys.iter().any(|y| y.len() != count) {
+        return Err(QuorumError::BadShare);
+    }
+    let mut live: Vec<usize> = (0..r).collect();
+    let mut convictions: Vec<Conviction> = Vec::new();
+    let mut from = 0usize;
+    loop {
+        let lx: Vec<u64> = live.iter().map(|&j| xs[j]).collect();
+        let bary = barycentric_weights_mod(&lx, Q_STREAM);
+        let rho = loop {
+            let v = uniform_q(rho_source);
+            if v != 0 {
+                break v;
             }
         };
-        for (acc, &x) in out.iter_mut().zip(chosen) {
-            *acc = add_q(*acc, x);
+        let w = scrape_dual_weights(&lx, &bary, t, rho, Q_STREAM);
+        let Some(c) = (from..count).find(|&c| dot_column(&w, live.iter().map(|&j| ys[j][c])) != 0) else {
+            break;
+        };
+        let column: Vec<u64> = live.iter().map(|&j| ys[j][c]).collect();
+        let too_many = QuorumError::TooManyLiars { coordinate: c, max: e };
+        let bw = berlekamp_welch_decode_mod(&lx, &column, t, Q_STREAM).map_err(|_| too_many.clone())?;
+        let liars: BTreeSet<usize> = bw.liar_positions.iter().map(|&p| live[p]).collect();
+        if liars.is_empty() || convictions.len() + liars.len() > e || live.len() - liars.len() < need.max(t + 2) {
+            return Err(too_many);
+        }
+        live.retain(|j| !liars.contains(j));
+        convictions.extend(liars.into_iter().map(|l| Conviction { responder: l, coordinate: c }));
+        from = c;
+    }
+    let x0: Vec<u64> = live[..t + 1].iter().map(|&j| xs[j]).collect();
+    let y0: Vec<&[u64]> = live[..t + 1].iter().map(|&j| ys[j]).collect();
+    Ok(Decoded { value: interpolate_at_zero(&x0, &y0), convictions })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Signed replies: a Merkle root over the coefficients under the shard's attested Ed25519 key
+// ---------------------------------------------------------------------------------------------
+
+fn leaf_hash(idx: usize, chunk: &[u64]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"DRGQUORUM/MERKLE/leaf");
+    h.update(&(idx as u64).to_le_bytes());
+    for v in chunk {
+        h.update(&v.to_le_bytes());
+    }
+    *h.finalize().as_bytes()
+}
+
+fn node_hash(l: &[u8; 32], r: &[u8; 32]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"DRGQUORUM/MERKLE/node");
+    h.update(l);
+    h.update(r);
+    *h.finalize().as_bytes()
+}
+
+/// Every level of the tree, leaves first. An odd node at the end of a level is carried up as is.
+fn merkle_levels(values: &[u64]) -> Vec<Vec<[u8; 32]>> {
+    let mut level: Vec<[u8; 32]> = if values.is_empty() {
+        vec![leaf_hash(0, &[])]
+    } else {
+        values.chunks(MERKLE_LEAF).enumerate().map(|(i, c)| leaf_hash(i, c)).collect()
+    };
+    let mut out = Vec::new();
+    while level.len() > 1 {
+        let next = level.chunks(2).map(|p| if p.len() == 2 { node_hash(&p[0], &p[1]) } else { p[0] }).collect();
+        out.push(std::mem::replace(&mut level, next));
+    }
+    out.push(level);
+    out
+}
+
+/// The root a shard signs over its reply's coefficients.
+pub fn payload_root(values: &[u64]) -> [u8; 32] {
+    merkle_levels(values).last().expect("a root")[0]
+}
+
+/// The siblings from leaf `leaf` up to the root.
+pub fn merkle_path(values: &[u64], leaf: usize) -> Vec<[u8; 32]> {
+    let levels = merkle_levels(values);
+    let mut idx = leaf;
+    let mut path = Vec::new();
+    for lvl in &levels[..levels.len() - 1] {
+        if let Some(s) = lvl.get(idx ^ 1) {
+            path.push(*s);
+        }
+        idx /= 2;
+    }
+    path
+}
+
+/// Whether `chunk` is leaf `leaf` of a `count`-coefficient reply with root `root`.
+pub fn merkle_verify(root: &[u8; 32], count: u64, leaf: usize, chunk: &[u64], path: &[[u8; 32]]) -> bool {
+    let count = count as usize;
+    let leaves = count.div_ceil(MERKLE_LEAF).max(1);
+    if leaf >= leaves {
+        return false;
+    }
+    if chunk.len() != MERKLE_LEAF.min(count.saturating_sub(leaf * MERKLE_LEAF)) {
+        return false;
+    }
+    let (mut h, mut idx, mut width) = (leaf_hash(leaf, chunk), leaf, leaves);
+    let mut p = path.iter();
+    while width > 1 {
+        if (idx ^ 1) < width {
+            let Some(s) = p.next() else { return false };
+            h = if idx & 1 == 0 { node_hash(&h, s) } else { node_hash(s, &h) };
+        }
+        idx /= 2;
+        width = width.div_ceil(2);
+    }
+    p.next().is_none() && h == *root
+}
+
+/// Digest of one request (`op` and its sealed body), the same for every shard addressed.
+pub fn request_digest(op: u8, body: &[u8]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(REQUEST_DOMAIN);
+    h.update(&[op]);
+    h.update(&(body.len() as u64).to_le_bytes());
+    h.update(body);
+    *h.finalize().as_bytes()
+}
+
+/// What a shard signs for every computed reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplyHeader {
+    pub session_nonce: [u8; 32],
+    pub alpha: u64,
+    pub round: u32,
+    pub op: u8,
+    pub request_digest: [u8; 32],
+    pub count: u64,
+    pub payload_root: [u8; 32],
+}
+
+impl ReplyHeader {
+    pub fn message(&self) -> Vec<u8> {
+        let mut m = Vec::with_capacity(REPLY_DOMAIN.len() + 32 + 8 + 4 + 1 + 32 + 8 + 32);
+        m.extend_from_slice(REPLY_DOMAIN);
+        m.extend_from_slice(&self.session_nonce);
+        m.extend_from_slice(&self.alpha.to_le_bytes());
+        m.extend_from_slice(&self.round.to_le_bytes());
+        m.push(self.op);
+        m.extend_from_slice(&self.request_digest);
+        m.extend_from_slice(&self.count.to_le_bytes());
+        m.extend_from_slice(&self.payload_root);
+        m
+    }
+
+    pub fn verify(&self, sig_pk: &[u8; 32], sig: &[u8; 64]) -> bool {
+        VerifyingKey::from_bytes(sig_pk)
+            .is_ok_and(|k| k.verify_strict(&self.message(), &Signature::from_bytes(sig)).is_ok())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The dealing check: shards sign random combinations of their committed shares
+// ---------------------------------------------------------------------------------------------
+
+/// `(alpha, Merkle root of the share)` for every shard dealt to.
+pub type ShareRoots = Vec<(u64, [u8; 32])>;
+
+/// `session_id || count || k || k x (alpha || share root)`: the share roots of one dealing.
+pub fn certify_body(session_id: u32, count: u64, roots: &[(u64, [u8; 32])]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(16 + roots.len() * 40);
+    b.extend_from_slice(&session_id.to_le_bytes());
+    b.extend_from_slice(&count.to_le_bytes());
+    b.extend_from_slice(&(roots.len() as u32).to_le_bytes());
+    for (a, r) in roots {
+        b.extend_from_slice(&a.to_le_bytes());
+        b.extend_from_slice(r);
+    }
+    b
+}
+
+/// The parsed [`certify_body`], or `None` if malformed.
+pub fn parse_certify_body(body: &[u8]) -> Option<(u32, u64, ShareRoots)> {
+    let id = u32::from_le_bytes(body.get(..4)?.try_into().ok()?);
+    let count = u64::from_le_bytes(body.get(4..12)?.try_into().ok()?);
+    let k = u32::from_le_bytes(body.get(12..16)?.try_into().ok()?) as usize;
+    let rest = body.get(16..)?;
+    if k > MAX_SHARDS || rest.len() != k * 40 {
+        return None;
+    }
+    let roots = rest
+        .chunks_exact(40)
+        .map(|c| (u64::from_le_bytes(c[..8].try_into().expect("8")), c[8..].try_into().expect("32")))
+        .collect();
+    Some((id, count, roots))
+}
+
+/// Pad scalars dealt with every share: [`MERKLE_LEAF`]` * e` reply pads, then the
+/// [`CERTIFY_PROBES`] pads of the dealing check.
+pub const fn pad_len(e: usize) -> usize {
+    MERKLE_LEAF * e + CERTIFY_PROBES
+}
+
+/// A shard's answer to the dealing check over its dealt vector `x` (payload, reply pads, then the
+/// [`CERTIFY_PROBES`] check pads `p`): `sum_c gamma_{k,c} x_c + p_k`, with `gamma` expanded from
+/// the session nonce and the request body, which commits to every shard's root. Honest shares of
+/// one degree-`t` dealing give a degree-`t` codeword; a dealer that handed some shard an
+/// off-polynomial vector is caught except with probability `1 / Q` per probe, and could not
+/// choose `gamma` because the shards fixed their roots first. The pads keep the opened value
+/// uniform, so the check says nothing about the secret.
+pub fn certify_values(session_nonce: &[u8; 32], body: &[u8], dealt: &[u64]) -> [u64; CERTIFY_PROBES] {
+    let (share, pads) = dealt.split_at(dealt.len().saturating_sub(CERTIFY_PROBES));
+    let mut h = blake3::Hasher::new();
+    h.update(CERTIFY_DOMAIN);
+    h.update(session_nonce);
+    h.update(body);
+    let mut xof = h.finalize_xof();
+    let mut word = [0u8; 8];
+    let mut next = || {
+        xof.fill(&mut word);
+        u64::from_le_bytes(word)
+    };
+    let mut acc = [0u128; CERTIFY_PROBES];
+    let mut out = [0u64; CERTIFY_PROBES];
+    for (c, &x) in share.iter().enumerate() {
+        for (a, o) in acc.iter_mut().zip(out.iter_mut()) {
+            *a += uniform_q(&mut next) as u128 * x as u128;
+            if c % 1024 == 1023 {
+                *o = add_q(*o, (*a % Q_STREAM as u128) as u64);
+                *a = 0;
+            }
         }
     }
-    Resolution { combined: Ok(out), faults }
-}
-
-// ---------------------------------------------------------------------------------------------
-// Pairwise-Replicated 2-of-3 Multi-Vendor Additive Sketch Service (`DataSeal`-Safe)
-// ---------------------------------------------------------------------------------------------
-
-#[inline]
-fn mul_q_u128(a: u64, b: u64) -> u64 {
-    ((a as u128 * b as u128) % Q_STREAM as u128) as u64
-}
-
-fn dot_q_vec(a: &[u64], b: &[u64]) -> u64 {
-    let mut acc = 0u64;
-    for (ca, cb) in a.chunks(1 << 14).zip(b.chunks(1 << 14)) {
-        let s: u128 = ca.iter().zip(cb).map(|(&x, &y)| x as u128 * y as u128).sum();
-        acc = add_q(acc, (s % Q_STREAM as u128) as u64);
+    for ((a, o), &p) in acc.iter().zip(out.iter_mut()).zip(pads) {
+        *o = add_q(add_q(*o, (*a % Q_STREAM as u128) as u64), p);
     }
-    acc
+    out
 }
 
-fn dot_q_signed_vec(u: &[u64], b: &[i64]) -> u64 {
-    let mut acc = 0u64;
-    for (cu, cb) in u.chunks(1 << 14).zip(b.chunks(1 << 14)) {
-        let s: i128 = cu.iter().zip(cb).map(|(&x, &y)| x as i128 * y as i128).sum();
-        acc = add_q(acc, s.rem_euclid(Q_STREAM as i128) as u64);
-    }
-    acc
+/// The `e` mask coefficients of coordinate `c` of the reply to request `(round, digest)`: 16-byte
+/// words of one BLAKE3 XOF, reduced mod `Q` (bias `< 2^-70`), at a fixed offset per coordinate.
+fn mask_reader(session_nonce: &[u8; 32], round: u32, digest: &[u8; 32]) -> blake3::OutputReader {
+    let mut h = blake3::Hasher::new();
+    h.update(MASK_DOMAIN);
+    h.update(session_nonce);
+    h.update(&round.to_le_bytes());
+    h.update(digest);
+    h.finalize_xof()
 }
 
-/// Reproduces `dark_pouw::stream_reinspire::rho_live` for a given `rho_seed`.
-pub fn derive_sketch_probes(
-    rho_seed: &[u8; 32],
-    p: &StreamParams,
-    layer: u64,
-    n_cols: usize,
-    tau_probes: usize,
-) -> Vec<Vec<u64>> {
-    let blocks = n_cols.div_ceil(p.n);
-    (0..tau_probes)
-        .map(|t| {
-            let mut row = Vec::with_capacity(n_cols);
-            for jb in 0..blocks {
-                let mut h = Ts::new(ds::FREIVALDS);
-                h.absorb(rho_seed)
-                    .absorb(b"dark-pouw/stream-reinspire/probe/v2")
-                    .absorb_u64(layer)
-                    .absorb_u64(t as u64)
-                    .absorb_u64(jb as u64);
-                let mut st = h.reader();
-                let live = p.n.min(n_cols - jb * p.n);
-                for c in 0..p.n {
-                    let v = st.next_below(Q_STREAM);
-                    if c < live {
-                        row.push(v);
-                    }
-                }
-            }
-            row
+fn next_coeff(xof: &mut blake3::OutputReader) -> u64 {
+    let mut w = [0u8; 16];
+    xof.fill(&mut w);
+    (u128::from_le_bytes(w) % Q_STREAM as u128) as u64
+}
+
+/// The coefficients `h_{c,k}` of [`reply_mask`] at coordinate `c`.
+pub fn mask_coefficients(session_nonce: &[u8; 32], round: u32, digest: &[u8; 32], e: usize, c: usize) -> Vec<u64> {
+    let mut xof = mask_reader(session_nonce, round, digest);
+    xof.set_position((c * e * 16) as u64);
+    (0..e).map(|_| next_coeff(&mut xof)).collect()
+}
+
+/// The blinding of one reply: `r[c] = sum_k h_{c,k} w[(c mod MERKLE_LEAF) e + k]` over `count`
+/// coordinates, for reply pads `w` (`MERKLE_LEAF * e` scalars). Linear in `w`: a shard applies it
+/// to its pad shares and adds a share of the mask, the client applies it to the pads it dealt
+/// and subtracts the mask. A receipt opens one leaf, so each pad offset is seen at most once
+/// per receipt; with at most `e` receipts per session and independent `h`, the opened masks are
+/// uniform.
+pub fn reply_mask(session_nonce: &[u8; 32], round: u32, digest: &[u8; 32], pads: &[u64], count: usize) -> Vec<u64> {
+    let e = pads.len() / MERKLE_LEAF;
+    let mut xof = mask_reader(session_nonce, round, digest);
+    (0..count)
+        .map(|c| {
+            let w = &pads[(c % MERKLE_LEAF) * e..(c % MERKLE_LEAF + 1) * e];
+            let s: u128 = w.iter().map(|&x| next_coeff(&mut xof) as u128 * x as u128).sum();
+            (s % Q_STREAM as u128) as u64
         })
         .collect()
 }
 
-/// Three fresh per-session 32-byte seeds `(s_ab, s_bc, s_ca)` distributed pairwise across `{E_a, E_b, E_c}`:
-/// - `E_a`: `(s_ab, s_ca)`
-/// - `E_b`: `(s_ab, s_bc)`
-/// - `E_c`: `(s_bc, s_ca)`
-#[derive(Clone)]
-pub struct PairwiseSketchSeeds {
-    pub s_ab: [u8; 32],
-    pub s_bc: [u8; 32],
-    pub s_ca: [u8; 32],
-}
+// ---------------------------------------------------------------------------------------------
+// Third-party blame receipts
+// ---------------------------------------------------------------------------------------------
 
-impl Drop for PairwiseSketchSeeds {
-    fn drop(&mut self) {
-        self.s_ab.zeroize();
-        self.s_bc.zeroize();
-        self.s_ca.zeroize();
-    }
-}
-
-impl PairwiseSketchSeeds {
-    pub fn enclave_pair(&self, enclave_idx: usize) -> ([u8; 32], [u8; 32]) {
-        match enclave_idx {
-            0 => (self.s_ab, self.s_ca),
-            1 => (self.s_ab, self.s_bc),
-            2 => (self.s_bc, self.s_ca),
-            _ => panic!("enclave_idx out of 0..3"),
-        }
-    }
-
-    pub fn seed_by_index(&self, seed_idx: usize) -> [u8; 32] {
-        match seed_idx {
-            0 => self.s_ab,
-            1 => self.s_bc,
-            2 => self.s_ca,
-            _ => panic!("seed_idx out of 0..3"),
-        }
-    }
-}
-
-/// Decoded single-seed enclave sketch output `(rho_seed, u_t(s), c_t(s))`.
+/// A shard's attested identity: the quote and the key material its quoted digest binds.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SketchPartial {
-    pub rho_seed: [u8; 32],
-    pub tau_probes: usize,
-    /// `u[t][k]` (`tau_probes x dim_k`)
-    pub u: Vec<Vec<u64>>,
-    /// `c[t][l][coeff]` (`tau_probes x ell x n`)
-    pub c: Vec<Vec<Vec<u64>>>,
-    pub wire: Vec<u8>,
+pub struct AttestedSigner {
+    pub quote: ShardQuote,
+    pub x25519_pk: [u8; 32],
+    pub mlkem_ek_digest: [u8; 32],
+    pub sig_pk: [u8; 32],
 }
 
-/// Enclave-side evaluation of one client seed `seed` against public `(StreamLayerParams, IntWeight)`.
-pub fn eval_sketch_seed_on_layer(
-    lp: &StreamLayerParams,
-    w: &IntWeight,
-    seed: &[u8; 32],
-) -> Result<SketchPartial, QuorumError> {
-    let entropy = SeedSource::FixedForBenchmark(seed);
-    let sketch = DirectStreamSketch::build(lp, w, &entropy)
-        .map_err(|e| QuorumError::InvalidSketch(format!("{e:?}")))?;
-    let bundle = SketchBundle::new(lp.clone(), sketch);
-    let wire = bundle.encode();
-    decode_sketch_partial(lp, seed, &wire)
-}
-
-/// Strict client-side parser & canonical residue verifier for a serialized `SketchBundle`.
-pub fn decode_sketch_partial(
-    lp: &StreamLayerParams,
-    expected_client_seed: &[u8; 32],
-    wire: &[u8],
-) -> Result<SketchPartial, QuorumError> {
-    // Verify via authoritative `SketchBundle::decode` first.
-    let decoded = SketchBundle::decode(wire)
-        .map_err(|e| QuorumError::InvalidSketch(format!("SketchBundle::decode: {e:?}")))?;
-    if decoded.layer != *lp {
-        return Err(QuorumError::InvalidSketch("layer mismatch".into()));
-    }
-    let expected_rho_seed =
-        SeedSource::FixedForBenchmark(expected_client_seed).draw(b"dark-pouw/stream-reinspire/sketch");
-    // Layout of `SketchBundle::encode()`:
-    // magic(8) + params(16) + profile_tag(1) + seed(32) + layer_k_ncols(24) + delta_bits(4) +
-    // window_fields(40) + w_digest(32) + mask_digest(32) = 189 B, then rho_seed(32) + tau(4) = 225 B.
-    const HEADER_END: usize = 225;
-    if wire.len() < HEADER_END {
-        return Err(QuorumError::InvalidSketch("short bundle".into()));
-    }
-    let rho_seed: [u8; 32] = wire[189..221].try_into().unwrap();
-    if rho_seed != expected_rho_seed {
-        return Err(QuorumError::InvalidSketch(
-            "enclave substituted rho_seed".into(),
-        ));
-    }
-    let tau_probes = u32::from_le_bytes(wire[221..225].try_into().unwrap()) as usize;
-    if tau_probes != STREAM_SKETCH_TAU {
-        return Err(QuorumError::InvalidSketch("unexpected tau_probes".into()));
-    }
-    let q_bits = stream_q_bits();
-    let c_count = tau_probes * lp.params.ell * lp.params.n;
-    let u_count = tau_probes * lp.k;
-    let c_bytes = (c_count * q_bits).div_ceil(8);
-    let u_bytes = (u_count * q_bits).div_ceil(8);
-    if wire.len() != HEADER_END + c_bytes + u_bytes {
-        return Err(QuorumError::InvalidSketch("bundle payload length mismatch".into()));
-    }
-    let flat_c = unpack_bits(&wire[HEADER_END..HEADER_END + c_bytes], q_bits as u32, c_count)
-        .filter(|v| v.iter().all(|&x| x < Q_STREAM))
-        .ok_or_else(|| QuorumError::InvalidSketch("non-canonical c".into()))?;
-    let flat_u = unpack_bits(&wire[HEADER_END + c_bytes..], q_bits as u32, u_count)
-        .filter(|v| v.iter().all(|&x| x < Q_STREAM))
-        .ok_or_else(|| QuorumError::InvalidSketch("non-canonical u".into()))?;
-
-    let mut c = Vec::with_capacity(tau_probes);
-    let mut c_idx = 0usize;
-    for _ in 0..tau_probes {
-        let mut t_vec = Vec::with_capacity(lp.params.ell);
-        for _ in 0..lp.params.ell {
-            t_vec.push(flat_c[c_idx..c_idx + lp.params.n].to_vec());
-            c_idx += lp.params.n;
+impl AttestedSigner {
+    fn verify(&self, policy: &QuorumPolicy) -> Result<TeeVendor, BlameError> {
+        if shard_binding(&self.x25519_pk, &self.mlkem_ek_digest, &self.sig_pk) != self.quote.ephemeral_shard_pubkey {
+            return Err(BlameError::Attestation(QuorumError::KeyNotBound));
         }
-        c.push(t_vec);
+        policy.verify_quote(&self.quote).map_err(BlameError::Attestation)
     }
-    let u: Vec<Vec<u64>> = (0..tau_probes)
-        .map(|t| flat_u[t * lp.k..(t + 1) * lp.k].to_vec())
-        .collect();
-    Ok(SketchPartial {
-        rho_seed,
-        tau_probes,
-        u,
-        c,
-        wire: wire.to_vec(),
-    })
 }
 
-/// Client-private combined 2-of-3 additive Freivalds sketch (`rho = rho_ab + rho_bc + rho_ca`,
-/// `u = u_ab + u_bc + u_ca`, `c = c_ab + c_bc + c_ca mod Q_STREAM`).
-/// Retires permanently on the first failed check (preventing `ePrint 2026/3039` oracle retries!).
-pub struct PairwiseAdditiveSketch {
+/// One shard's signed evidence in a receipt: its dealing-check answer and one Merkle-proved
+/// coefficient of its reply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlamePoint {
+    pub signer: AttestedSigner,
+    pub alpha: u64,
+    pub certify: [u64; CERTIFY_PROBES],
+    pub certify_sig: [u8; 64],
+    pub reply_root: [u8; 32],
+    pub reply_sig: [u8; 64],
+    /// The Merkle leaf holding the receipt's coordinate, and its path.
+    pub leaf: Vec<u64>,
+    pub path: Vec<[u8; 32]>,
+}
+
+impl BlamePoint {
+    /// Cut the leaf around `coordinate` out of a full signed reply.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        signer: AttestedSigner,
+        alpha: u64,
+        certify: [u64; CERTIFY_PROBES],
+        certify_sig: [u8; 64],
+        reply: &[u64],
+        reply_root: [u8; 32],
+        reply_sig: [u8; 64],
+        coordinate: usize,
+    ) -> Self {
+        let leaf = coordinate / MERKLE_LEAF;
+        let end = ((leaf + 1) * MERKLE_LEAF).min(reply.len());
+        Self {
+            signer,
+            alpha,
+            certify,
+            certify_sig,
+            reply_root,
+            reply_sig,
+            leaf: reply[leaf * MERKLE_LEAF..end].to_vec(),
+            path: merkle_path(reply, leaf),
+        }
+    }
+
+    fn value(&self, coordinate: u64) -> u64 {
+        self.leaf[coordinate as usize % MERKLE_LEAF]
+    }
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum BlameError {
+    #[error("receipt is for (t, e) = ({0}, {1}), not the deployed quorum")]
+    ConfigMismatch(usize, usize),
+    #[error("{have} witnesses, {need} required")]
+    TooFewWitnesses { have: usize, need: usize },
+    #[error("two points from one shard or one evaluation point")]
+    DuplicateShard,
+    #[error("signer attestation: {0}")]
+    Attestation(QuorumError),
+    #[error("signature of the shard at alpha {0} does not verify")]
+    BadSignature(u64),
+    #[error("coefficient proof of the shard at alpha {0} does not verify")]
+    BadMerkleProof(u64),
+    #[error("request and dealing check are for different sessions, or a body is malformed")]
+    SessionMismatch,
+    #[error("the signed dealing check is not one degree-t sharing: the dealer, not the shard, is at fault")]
+    DealingInconsistent,
+    #[error("the witnesses do not agree on one degree-t polynomial")]
+    WitnessesDisagree,
+    #[error("the accused value lies on the witnesses' polynomial")]
+    AccusedConsistent,
+}
+
+/// Proof, checkable by anyone holding the vendor roots and the binary allowlist, that the accused
+/// shard signed a reply coefficient off the polynomial that `t + 1 + e` other attested shards
+/// signed. With at most `e` Byzantine shards, at least `t + 1` witnesses are honest and fix the
+/// correct polynomial; the signed dealing check shows every involved share came from one
+/// degree-`t` dealing, so an honest shard's value would have been on it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShardBlameReceipt {
+    pub session_nonce: [u8; 32],
+    pub threshold_t: usize,
+    pub max_byzantine_e: usize,
+    pub certify_round: u32,
+    pub certify_body: Vec<u8>,
+    pub round: u32,
+    pub op: u8,
+    /// The request body; its first four bytes are the session id.
+    pub request_body: Vec<u8>,
+    pub count: u64,
+    pub coordinate: u64,
+    pub accused: BlamePoint,
+    pub witnesses: Vec<BlamePoint>,
+}
+
+/// Whether every `(xs[j], ys[j])` lies on one polynomial of degree `<= t`; returns it if so.
+fn on_one_poly(xs: &[u64], ys: &[u64], t: usize) -> Option<Vec<u64>> {
+    if xs.len() < t + 1 {
+        return None;
+    }
+    let p = poly_interp_mod(&xs[..=t], &ys[..=t], Q_STREAM);
+    xs.iter().zip(ys).all(|(&x, &y)| poly_eval_mod(&p, x, Q_STREAM) == y).then_some(p)
+}
+
+impl ShardBlameReceipt {
+    /// Check the receipt against the deployed quorum shape and the pinned roots. Returns the
+    /// accused shard's signing key and vendor.
+    pub fn verify(
+        &self,
+        cfg: &QuorumConfig,
+        anchors: &TrustAnchors,
+        allowed_binaries: &BTreeSet<[u8; 48]>,
+        time: VerifyTime,
+    ) -> Result<([u8; 32], TeeVendor), BlameError> {
+        let (t, e) = (cfg.threshold_t, cfg.max_byzantine_e);
+        if (self.threshold_t, self.max_byzantine_e) != (t, e) {
+            return Err(BlameError::ConfigMismatch(self.threshold_t, self.max_byzantine_e));
+        }
+        if self.witnesses.len() < t + 1 + e {
+            return Err(BlameError::TooFewWitnesses { have: self.witnesses.len(), need: t + 1 + e });
+        }
+        let points: Vec<&BlamePoint> = std::iter::once(&self.accused).chain(&self.witnesses).collect();
+        let alphas: BTreeSet<u64> = points.iter().map(|p| p.alpha).collect();
+        let keys: BTreeSet<[u8; 32]> = points.iter().map(|p| p.signer.sig_pk).collect();
+        if alphas.len() != points.len() || keys.len() != points.len() || alphas.contains(&0) {
+            return Err(BlameError::DuplicateShard);
+        }
+        let session = |b: &[u8]| b.get(..4).map(|s| u32::from_le_bytes(s.try_into().expect("4")));
+        match (parse_certify_body(&self.certify_body), session(&self.request_body)) {
+            (Some((id, _, _)), Some(rid)) if id == rid && self.coordinate < self.count => {}
+            _ => return Err(BlameError::SessionMismatch),
+        }
+        let policy = QuorumPolicy {
+            anchors: anchors.clone(),
+            allowed_binaries: allowed_binaries.clone(),
+            min_distinct_vendors: 0,
+            session_nonce: self.session_nonce,
+            time,
+        };
+        let mut accused_vendor = None;
+        let certify_digest = request_digest(OP_CERTIFY, &self.certify_body);
+        let reply_digest = request_digest(self.op, &self.request_body);
+        let leaf = (self.coordinate as usize) / MERKLE_LEAF;
+        for p in &points {
+            let vendor = p.signer.verify(&policy)?;
+            accused_vendor.get_or_insert(vendor);
+            let certify = ReplyHeader {
+                session_nonce: self.session_nonce,
+                alpha: p.alpha,
+                round: self.certify_round,
+                op: OP_CERTIFY,
+                request_digest: certify_digest,
+                count: CERTIFY_PROBES as u64,
+                payload_root: payload_root(&p.certify),
+            };
+            let reply = ReplyHeader {
+                session_nonce: self.session_nonce,
+                alpha: p.alpha,
+                round: self.round,
+                op: self.op,
+                request_digest: reply_digest,
+                count: self.count,
+                payload_root: p.reply_root,
+            };
+            if !certify.verify(&p.signer.sig_pk, &p.certify_sig) || !reply.verify(&p.signer.sig_pk, &p.reply_sig) {
+                return Err(BlameError::BadSignature(p.alpha));
+            }
+            if !merkle_verify(&p.reply_root, self.count, leaf, &p.leaf, &p.path) {
+                return Err(BlameError::BadMerkleProof(p.alpha));
+            }
+        }
+        let xs: Vec<u64> = points.iter().map(|p| p.alpha).collect();
+        for k in 0..CERTIFY_PROBES {
+            let ys: Vec<u64> = points.iter().map(|p| p.certify[k]).collect();
+            if on_one_poly(&xs, &ys, t).is_none() {
+                return Err(BlameError::DealingInconsistent);
+            }
+        }
+        let wy: Vec<u64> = self.witnesses.iter().map(|p| p.value(self.coordinate)).collect();
+        let poly = on_one_poly(&xs[1..], &wy, t).ok_or(BlameError::WitnessesDisagree)?;
+        if poly_eval_mod(&poly, self.accused.alpha, Q_STREAM) == self.accused.value(self.coordinate) {
+            return Err(BlameError::AccusedConsistent);
+        }
+        Ok((self.accused.signer.sig_pk, accused_vendor.expect("the accused point")))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Threshold Freivalds sketch: Shamir-shared probes, one image share per shard
+// ---------------------------------------------------------------------------------------------
+
+/// Residues in one shard's sketch reply: `tau x K` scan images then `tau x ell x n` packing images.
+pub fn sketch_image_len(lp: &StreamLayerParams) -> usize {
+    STREAM_SKETCH_TAU * (lp.k + lp.params.ell * lp.params.n)
+}
+
+/// Enclave side: the images `(u, c)` of the probe share `probes` (`tau x n_cols`, flat), flat in
+/// the [`sketch_image_len`] layout. Linear in the probes, so the replies are a degree-`t` codeword.
+pub fn shard_sketch_images(lp: &StreamLayerParams, w: &IntWeight, probes: &[u64]) -> Result<Vec<u64>, QuorumError> {
+    if probes.len() != STREAM_SKETCH_TAU * lp.n_cols {
+        return Err(QuorumError::InvalidSketch("probe share shape".into()));
+    }
+    let rows: Vec<Vec<u64>> = probes.chunks_exact(lp.n_cols).map(<[u64]>::to_vec).collect();
+    let (u, c) = DirectStreamSketch::probe_images(lp, w, &rows)
+        .map_err(|e| QuorumError::InvalidSketch(format!("{e:?}")))?;
+    let mut out = Vec::with_capacity(sketch_image_len(lp));
+    u.iter().for_each(|r| out.extend_from_slice(r));
+    c.iter().flatten().for_each(|r| out.extend_from_slice(r));
+    Ok(out)
+}
+
+/// Client-private Freivalds sketch assembled from the quorum: probes the client drew and shared,
+/// images decoded from the shards. No coalition of `t` shards knows the probes. Retires on the
+/// first failed check, so a miner gets one blind shot (no oracle retries).
+pub struct QuorumSketch {
     params: StreamParams,
     layer: u64,
     k: usize,
@@ -750,7 +1058,40 @@ pub struct PairwiseAdditiveSketch {
     retired: AtomicBool,
 }
 
-impl PairwiseAdditiveSketch {
+fn dot_q_vec(a: &[u64], b: &[u64]) -> u64 {
+    let mut acc = 0u64;
+    for (ca, cb) in a.chunks(1 << 11).zip(b.chunks(1 << 11)) {
+        let s: u128 = ca.iter().zip(cb).map(|(&x, &y)| x as u128 * y as u128).sum();
+        acc = add_q(acc, (s % Q_STREAM as u128) as u64);
+    }
+    acc
+}
+
+fn dot_q_signed_vec(u: &[u64], b: &[i64]) -> u64 {
+    let mut acc = 0u64;
+    for (cu, cb) in u.chunks(1 << 11).zip(b.chunks(1 << 11)) {
+        let s: i128 = cu.iter().zip(cb).map(|(&x, &y)| x as i128 * y as i128).sum();
+        acc = add_q(acc, s.rem_euclid(Q_STREAM as i128) as u64);
+    }
+    acc
+}
+
+impl QuorumSketch {
+    /// `rho` is `tau x n_cols`, `images` the decoded [`sketch_image_len`] residues.
+    pub fn assemble(lp: &StreamLayerParams, rho: Vec<Vec<u64>>, images: &[u64]) -> Result<Self, QuorumError> {
+        let (k, ell, n) = (lp.k, lp.params.ell, lp.params.n);
+        if rho.len() != STREAM_SKETCH_TAU || rho.iter().any(|r| r.len() != lp.n_cols) || images.len() != sketch_image_len(lp) {
+            return Err(QuorumError::InvalidSketch("shape".into()));
+        }
+        let (u_flat, c_flat) = images.split_at(STREAM_SKETCH_TAU * k);
+        let u = u_flat.chunks_exact(k).map(<[u64]>::to_vec).collect();
+        let c = c_flat
+            .chunks_exact(ell * n)
+            .map(|t| t.chunks_exact(n).map(<[u64]>::to_vec).collect())
+            .collect();
+        Ok(Self { params: lp.params, layer: lp.layer, k, n_cols: lp.n_cols, rho, u, c, retired: AtomicBool::new(false) })
+    }
+
     pub fn is_retired(&self) -> bool {
         self.retired.load(Ordering::SeqCst)
     }
@@ -759,15 +1100,8 @@ impl PairwiseAdditiveSketch {
         &self.rho
     }
 
-    /// Exact pre-decrypt verification `<rho_t, b*> == <u_t, B_in> + <c_t, ksk_b> mod Q_STREAM`
-    /// across `tau = 2` additive probes (`2^{-2 * q_bits}` forgery floor even if 1 vendor leaks its 2 seeds!).
-    pub fn verify_row(
-        &self,
-        lp: &StreamLayerParams,
-        b_in: &[i64],
-        b_star: &[u64],
-        ksk: &KskUpload,
-    ) -> bool {
+    /// `<rho_t, b*> == <u_t, B_in> + <c_t, ksk_b> mod Q_STREAM` for every probe, on one row.
+    pub fn verify_row(&self, lp: &StreamLayerParams, b_in: &[i64], b_star: &[u64], ksk: &KskUpload) -> bool {
         let (p, n) = (&self.params, self.params.n);
         if lp.layer != self.layer
             || lp.params != *p
@@ -796,117 +1130,6 @@ impl PairwiseAdditiveSketch {
             self.retired.store(true, Ordering::SeqCst);
         }
         ok
-    }
-}
-
-/// The `(enclave, slot)` positions holding sketch seed `j` (`0 = s_ab, 1 = s_bc, 2 = s_ca`) in the
-/// [`PairwiseSketchSeeds::enclave_pair`] layout.
-pub fn sketch_seed_holders(j: usize) -> [(usize, usize); 2] {
-    match j {
-        0 => [(0, 0), (1, 0)],
-        1 => [(1, 1), (2, 0)],
-        _ => [(2, 1), (0, 1)],
-    }
-}
-
-/// Combine the enclaves' sketch replies, `replies[i] = Some((out(first seed), out(second seed)))`
-/// for enclave `E_i` in the [`PairwiseSketchSeeds::enclave_pair`] layout, or `None` for an enclave
-/// that gave none. Every seed has two holders. Two copies that differ are a
-/// `SketchTamperDetected` naming the seed and the disputed edge; a seed with no copy is
-/// `ShareUnavailable`. One live copy is accepted, since no single enclave knows all three seeds.
-pub fn verify_and_combine_pairwise_sketch(
-    lp: &StreamLayerParams,
-    seeds: &PairwiseSketchSeeds,
-    vendors: &[TeeVendor; 3],
-    replies: &[Option<(&[u8], &[u8])>; 3],
-) -> Result<PairwiseAdditiveSketch, QuorumError> {
-    if vendors[0] == vendors[1] && vendors[1] == vendors[2] {
-        return Err(QuorumError::TooFewVendors { have: 1, need: 2 });
-    }
-    let mut by_seed: [&[u8]; 3] = [&[]; 3];
-    for (j, slot) in by_seed.iter_mut().enumerate() {
-        let copies: Vec<(usize, &[u8])> = sketch_seed_holders(j)
-            .into_iter()
-            .filter_map(|(e, k)| replies[e].map(|(a, b)| (e, if k == 0 { a } else { b })))
-            .collect();
-        *slot = match copies.as_slice() {
-            [] => return Err(QuorumError::ShareUnavailable { share: j }),
-            [(_, a)] => a,
-            [(e0, a), (e1, b)] => {
-                if a != b {
-                    return Err(QuorumError::SketchTamperDetected { seed_idx: j, edge: (vendors[*e0], vendors[*e1]) });
-                }
-                a
-            }
-            _ => unreachable!("a seed has two holders"),
-        };
-    }
-    let [ab_a, bc_b, ca_c] = by_seed;
-
-    let p_ab = decode_sketch_partial(lp, &seeds.s_ab, ab_a)?;
-    let p_bc = decode_sketch_partial(lp, &seeds.s_bc, bc_b)?;
-    let p_ca = decode_sketch_partial(lp, &seeds.s_ca, ca_c)?;
-
-    let rho_ab = derive_sketch_probes(&p_ab.rho_seed, &lp.params, lp.layer, lp.n_cols, STREAM_SKETCH_TAU);
-    let rho_bc = derive_sketch_probes(&p_bc.rho_seed, &lp.params, lp.layer, lp.n_cols, STREAM_SKETCH_TAU);
-    let rho_ca = derive_sketch_probes(&p_ca.rho_seed, &lp.params, lp.layer, lp.n_cols, STREAM_SKETCH_TAU);
-
-    let mut rho = vec![vec![0u64; lp.n_cols]; STREAM_SKETCH_TAU];
-    let mut u = vec![vec![0u64; lp.k]; STREAM_SKETCH_TAU];
-    let mut c = vec![vec![vec![0u64; lp.params.n]; lp.params.ell]; STREAM_SKETCH_TAU];
-    for t in 0..STREAM_SKETCH_TAU {
-        for j in 0..lp.n_cols {
-            rho[t][j] = add_q(add_q(rho_ab[t][j], rho_bc[t][j]), rho_ca[t][j]);
-        }
-        for k in 0..lp.k {
-            u[t][k] = add_q(add_q(p_ab.u[t][k], p_bc.u[t][k]), p_ca.u[t][k]);
-        }
-        for l in 0..lp.params.ell {
-            for coeff in 0..lp.params.n {
-                c[t][l][coeff] = add_q(
-                    add_q(p_ab.c[t][l][coeff], p_bc.c[t][l][coeff]),
-                    p_ca.c[t][l][coeff],
-                );
-            }
-        }
-    }
-    Ok(PairwiseAdditiveSketch {
-        params: lp.params,
-        layer: lp.layer,
-        k: lp.k,
-        n_cols: lp.n_cols,
-        rho,
-        u,
-        c,
-        retired: AtomicBool::new(false),
-    })
-}
-
-/// Given a disputed `seed_idx in {0=s_ab, 1=s_bc, 2=s_ca}` where `(left_bytes != right_bytes)`,
-/// compare against the 3rd independent vendor enclave's `tiebreaker_bytes` to deterministically
-/// identify the exact lying `(enclave_idx, TeeVendor)`!
-pub fn identify_lying_sketch_enclave(
-    seed_idx: usize,
-    vendors: &[TeeVendor; 3],
-    left_bytes: &[u8],
-    right_bytes: &[u8],
-    tiebreaker_bytes: &[u8],
-) -> Option<(usize, TeeVendor)> {
-    let (left_idx, right_idx) = match seed_idx {
-        0 => (0usize, 1usize),
-        1 => (1usize, 2usize),
-        2 => (2usize, 0usize),
-        _ => return None,
-    };
-    if left_bytes == right_bytes {
-        return None;
-    }
-    if tiebreaker_bytes == right_bytes {
-        Some((left_idx, vendors[left_idx]))
-    } else if tiebreaker_bytes == left_bytes {
-        Some((right_idx, vendors[right_idx]))
-    } else {
-        None
     }
 }
 
@@ -1022,6 +1245,7 @@ pub(crate) mod test_rig {
 mod tests {
     use super::test_rig::Rig;
     use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
 
     fn three(r: &Rig) -> Vec<ShardQuote> {
         vec![
@@ -1059,8 +1283,6 @@ mod tests {
             assert_eq!(r.policy(min).verify_quorum(&one), Err(QuorumError::TooFewVendors { have: 1, need: min }));
         }
         assert!(r.policy(1).verify_quorum(&one).is_ok());
-        let two = vec![r.quote(TeeVendor::AmdSevSnp, r.binary, 1), r.quote(TeeVendor::IntelTdx, r.binary, 2)];
-        assert_eq!(r.policy(3).verify_quorum(&two), Err(QuorumError::TooFewVendors { have: 2, need: 3 }));
     }
 
     #[test]
@@ -1095,6 +1317,8 @@ mod tests {
         );
     }
 
+    const VENDORS3: [TeeVendor; 3] = [TeeVendor::AmdSevSnp, TeeVendor::IntelTdx, TeeVendor::AwsNitro];
+
     fn ternary(seed: u8) -> Vec<i8> {
         let mut next = seeded_words(&[seed]);
         (0..RING_N).map(|_| (next() % 3) as i8 - 1).collect()
@@ -1105,209 +1329,332 @@ mod tests {
         (0..RING_N).map(|_| uniform_q(&mut next)).collect()
     }
 
-    #[test]
-    fn shards_hold_a_split_secret_and_unmask_to_the_same_correction_as_the_whole_key() {
-        let s = ternary(1);
-        let (a1, a2) = (poly(1), poly(2));
-        let mut next = seeded_words(b"deal");
-        let shares = split_secret(&s, 3, &mut next).unwrap();
-        assert_eq!(sum_shares(&shares).unwrap(), lift_ternary(&s).unwrap());
-        assert!(shares[0].iter().any(|&c| c > 1), "shares are uniform, not ternary");
-
-        let r = Rig::new();
-        let quotes = three(&r);
-        let t0 = std::time::Instant::now();
-        let parts: Vec<_> = shares
-            .iter()
-            .zip(&quotes)
-            .map(|(sh, q)| ShardEnclave::provision(q.clone(), sh.clone()).unwrap().unmask(&a1, &a2).unwrap())
-            .collect();
-        eprintln!("3 shard unmasks: {:?}", t0.elapsed());
-        let whole = shard_unmask(&a1, &a2, &lift_ternary(&s).unwrap()).unwrap();
-        assert_eq!(combine_unmask(&parts).unwrap(), whole);
-        // Missing a shard gives the wrong correction.
-        assert_ne!(combine_unmask(&parts[..2]).unwrap(), whole);
+    /// `N` domains round-robin over the three vendors, `per` shards per operator.
+    fn domains(n: usize, per: usize) -> Vec<ShardDomain> {
+        (0..n).map(|i| ShardDomain { vendor: VENDORS3[i % 3], operator: format!("op{}", i / (3 * per)) }).collect()
     }
 
     #[test]
-    fn changing_the_secret_moves_only_the_honest_shard() {
-        let (s1, s2) = (ternary(1), ternary(2));
-        let mut next = seeded_words(b"deal");
-        let shares = split_secret(&s1, 3, &mut next).unwrap();
-        let (l1, l2) = (lift_ternary(&s1).unwrap(), lift_ternary(&s2).unwrap());
-        for honest in 0..3 {
-            let other = reshare(&shares, honest, &l1, &l2);
-            assert_eq!(sum_shares(&other).unwrap(), l2);
-            for i in (0..3).filter(|&i| i != honest) {
-                assert_eq!(other[i], shares[i], "shard {i} view must not change");
+    fn config_requires_redundancy_and_caps_within_the_threshold() {
+        assert!(QuorumConfig::new(1, 4, 1).is_ok(), "(t = 1, N = 4)");
+        assert!(QuorumConfig::new(1, 5, 1).is_ok(), "(t = 1, N = 5)");
+        let big = QuorumConfig::new(7, 20, 4).unwrap();
+        assert_eq!((big.round_quorum(), big.min_replies(), big.max_per_vendor), (16, 12, 3));
+        assert!(matches!(QuorumConfig::new(1, 3, 1), Err(QuorumError::BadConfig(_))), "N < t + 1 + 2e");
+        assert!(matches!(QuorumConfig::new(2, 9, 0), Err(QuorumError::BadConfig(_))), "e = 0 cannot catch a liar");
+        assert!(matches!(QuorumConfig::new(0, 9, 1), Err(QuorumError::BadConfig(_))));
+        let mut c = QuorumConfig::new(4, 13, 3).unwrap();
+        assert_eq!(c.max_per_vendor, 2);
+        c.max_per_vendor = 5;
+        assert!(c.validate().is_err(), "a domain may never hold more than t shares");
+    }
+
+    #[test]
+    fn diversity_caps_domains_and_silicon_and_says_when_a_vendor_break_is_fatal() {
+        let mut cfg = QuorumConfig::new(4, 13, 3).unwrap();
+        // Thirteen shards on three silicon vendors put five on one of them.
+        assert!(matches!(check_diversity(&cfg, &domains(13, 1)), Err(QuorumError::SiliconOverCap { have: 5, cap: 4, .. })));
+        cfg.max_per_silicon = 5;
+        assert!(!cfg.silicon_break_safe());
+        check_diversity(&cfg, &domains(13, 1)).unwrap();
+        let mut crowded = domains(13, 1);
+        crowded[3].operator = "op0".into();
+        crowded[6].operator = "op0".into();
+        assert!(matches!(check_diversity(&cfg, &crowded), Err(QuorumError::DomainOverCap { have: 3, cap: 2, .. })));
+        let safe = QuorumConfig::new(4, 12, 3).map(|c| QuorumConfig { max_per_silicon: 4, ..c }).unwrap();
+        assert!(safe.silicon_break_safe());
+        check_diversity(&safe, &domains(12, 1)).unwrap();
+    }
+
+    #[test]
+    fn any_t_plus_one_shares_open_and_any_t_shards_learn_nothing() {
+        let cfg = QuorumConfig { max_per_silicon: 5, ..QuorumConfig::new(4, 13, 3).unwrap() };
+        let s = lift_ternary(&ternary(1)).unwrap();
+        let shares = shamir_split(&s, &cfg, &mut seeded_words(b"deal")).unwrap();
+        assert!(shares[0].iter().filter(|&&c| c > 1 && c < Q_STREAM - 1).count() > RING_N - 8, "shares are uniform");
+        for pick in [[0usize, 1, 2, 3, 4], [8, 9, 10, 11, 12], [0, 3, 6, 9, 12]] {
+            let xs: Vec<u64> = pick.iter().map(|&i| alpha(i)).collect();
+            let ys: Vec<&[u64]> = pick.iter().map(|&i| shares[i].as_slice()).collect();
+            assert_eq!(interpolate_at_zero(&xs, &ys), s);
+        }
+        let xs: Vec<u64> = (0..4).map(alpha).collect();
+        let ys: Vec<&[u64]> = (0..4).map(|i| shares[i].as_slice()).collect();
+        assert_ne!(interpolate_at_zero(&xs, &ys), s, "t shares do not open");
+
+        // A whole domain (two shards) plus two more: four exposed shares, a perfect simulator.
+        let dom = domains(13, 1);
+        let broken = BTreeSet::from([dom[0].clone()]);
+        let exposed = exposed_shards(&dom, &BTreeSet::new(), &broken, &BTreeSet::from([1, 2]));
+        assert_eq!(exposed.len(), 3);
+        let exposed = exposed_shards(&dom, &BTreeSet::new(), &broken, &BTreeSet::from([1, 2, 4]));
+        assert_eq!(exposed, BTreeSet::from([0, 1, 2, 4]));
+        assert!(privacy_holds(&cfg, &exposed));
+        let other = lift_ternary(&ternary(2)).unwrap();
+        let moved = retarget(&shares, &exposed, cfg.threshold_t, &s, &other).unwrap();
+        for i in 0..13 {
+            assert_eq!(moved[i] == shares[i], exposed.contains(&i), "shard {i}");
+        }
+        let xs: Vec<u64> = (5..10).map(alpha).collect();
+        let ys: Vec<&[u64]> = (5..10).map(|i| moved[i].as_slice()).collect();
+        assert_eq!(interpolate_at_zero(&xs, &ys), other, "the exposed view is a sharing of either secret");
+        // A whole silicon vendor (five shards) is past the threshold.
+        let silicon = exposed_shards(&dom, &BTreeSet::from([TeeVendor::AmdSevSnp]), &BTreeSet::new(), &BTreeSet::new());
+        assert_eq!(silicon.len(), 5);
+        assert!(!privacy_holds(&cfg, &silicon));
+        assert!(retarget(&shares, &silicon, cfg.threshold_t, &s, &other).is_err());
+    }
+
+    /// Shares of `s` under `L`, with chosen liars adding `1` on chosen coordinates.
+    fn replies(cfg: &QuorumConfig, s: &[u64], lies: &[(usize, Vec<usize>)]) -> Vec<Vec<u64>> {
+        let mut sh = shamir_split(s, cfg, &mut seeded_words(b"replies")).unwrap();
+        for (who, coords) in lies {
+            for &c in coords {
+                sh[*who][c] = add_q(sh[*who][c], 1 + *who as u64);
             }
-            assert_ne!(other[honest], shares[honest]);
-            // and it is invertible
-            assert_eq!(reshare(&other, honest, &l2, &l1), shares);
+        }
+        sh
+    }
+
+    fn decode(cfg: &QuorumConfig, ys: &[Vec<u64>], who: &[usize]) -> Result<Decoded, QuorumError> {
+        let xs: Vec<u64> = who.iter().map(|&i| alpha(i)).collect();
+        let ys: Vec<&[u64]> = who.iter().map(|&i| ys[i].as_slice()).collect();
+        decode_robust(&xs, &ys, cfg.threshold_t, cfg.max_byzantine_e, &mut seeded_words(b"rho"))
+    }
+
+    #[test]
+    fn robust_decode_corrects_and_names_every_liar_in_one_pass() {
+        let cfg = QuorumConfig { max_per_silicon: 5, ..QuorumConfig::new(4, 13, 3).unwrap() };
+        let s = poly(9);
+        let honest = replies(&cfg, &s, &[]);
+        let all: Vec<usize> = (0..13).collect();
+        let d = decode(&cfg, &honest, &all).unwrap();
+        assert_eq!(d.value, s);
+        assert!(d.convictions.is_empty());
+
+        // Two dead (5, 11), three liars on disjoint, overlapping and full coordinate sets.
+        let lies = vec![(2, vec![7]), (7, vec![7, 900, 2047]), (12, (0..RING_N).collect())];
+        let ys = replies(&cfg, &s, &lies);
+        let live: Vec<usize> = (0..13).filter(|i| ![5, 11].contains(i)).collect();
+        assert_eq!(live.len(), cfg.round_quorum());
+        let d = decode(&cfg, &ys, &live).unwrap();
+        assert_eq!(d.value, s, "bit-exact through 2 dead and 3 liars");
+        let named: BTreeSet<usize> = d.convictions.iter().map(|c| live[c.responder]).collect();
+        assert_eq!(named, BTreeSet::from([2, 7, 12]));
+        for c in &d.convictions {
+            assert!(lies.iter().any(|(who, cs)| *who == live[c.responder] && cs.contains(&c.coordinate)));
+        }
+
+        // A fourth liar is past the bound: an error, never a wrong value.
+        let ys = replies(&cfg, &s, &[(0, vec![3]), (1, vec![3]), (2, vec![3]), (3, vec![3])]);
+        assert!(matches!(decode(&cfg, &ys, &live), Err(QuorumError::TooManyLiars { .. })));
+        // Fewer than t + 1 + e replies cannot be trusted at all.
+        assert!(matches!(decode(&cfg, &honest, &live[..7]), Err(QuorumError::TooFewReplies { have: 7, need: 8 })));
+        // Between t + 1 + e and m replies a clean batch still opens.
+        assert_eq!(decode(&cfg, &honest, &live[..8]).unwrap().value, s);
+    }
+
+    #[test]
+    fn merkle_paths_prove_every_leaf_and_nothing_else() {
+        for count in [0usize, 1, 63, 64, 65, 200, 1000] {
+            let v: Vec<u64> = (0..count as u64).map(|x| x * 7 + 1).collect();
+            let root = payload_root(&v);
+            for leaf in 0..count.div_ceil(MERKLE_LEAF).max(1) {
+                let chunk = &v[(leaf * MERKLE_LEAF).min(count)..((leaf + 1) * MERKLE_LEAF).min(count)];
+                let path = merkle_path(&v, leaf);
+                assert!(merkle_verify(&root, count as u64, leaf, chunk, &path), "{count} {leaf}");
+                if !chunk.is_empty() {
+                    let mut bad = chunk.to_vec();
+                    bad[0] ^= 1;
+                    assert!(!merkle_verify(&root, count as u64, leaf, &bad, &path));
+                }
+                assert!(!merkle_verify(&root, count as u64 + 64, leaf, chunk, &path));
+            }
         }
     }
 
-    const VENDORS3: [TeeVendor; 3] = [TeeVendor::AmdSevSnp, TeeVendor::IntelTdx, TeeVendor::AwsNitro];
+    struct Shard {
+        signer: AttestedSigner,
+        key: SigningKey,
+        alpha: u64,
+    }
+
+    fn shards(r: &Rig, n: usize) -> Vec<Shard> {
+        (0..n)
+            .map(|i| {
+                let key = SigningKey::from_bytes(&[i as u8 + 1; 32]);
+                let (x, ek) = ([i as u8; 32], [0xEE; 32]);
+                let sig_pk = key.verifying_key().to_bytes();
+                let bind = shard_binding(&x, &ek, &sig_pk);
+                let v = VENDORS3[i % 3];
+                let quote = ShardQuote {
+                    ephemeral_shard_pubkey: bind,
+                    evidence: r.evidence(v, r.binary, shard_report_data(&r.nonce, &bind)),
+                };
+                Shard { signer: AttestedSigner { quote, x25519_pk: x, mlkem_ek_digest: ek, sig_pk }, key, alpha: alpha(i) }
+            })
+            .collect()
+    }
+
+    fn sign(r: &Rig, sh: &Shard, round: u32, op: u8, body: &[u8], values: &[u64]) -> ([u8; 32], [u8; 64]) {
+        let root = payload_root(values);
+        let h = ReplyHeader {
+            session_nonce: r.nonce,
+            alpha: sh.alpha,
+            round,
+            op,
+            request_digest: request_digest(op, body),
+            count: values.len() as u64,
+            payload_root: root,
+        };
+        (root, sh.key.sign(&h.message()).to_bytes())
+    }
+
+    /// A dealing of `s` to `n` shards, the dealing check, one `UNMASK`-like reply round with
+    /// `liar` adding `1` at `coord`, and the receipt the client builds from it.
+    fn receipt_fixture(r: &Rig, cfg: &QuorumConfig, liar: usize, coord: usize, frame: bool) -> ShardBlameReceipt {
+        let n = cfg.total_n;
+        let s = poly(4);
+        let mut shares = shamir_split(&s, cfg, &mut seeded_words(b"rcpt")).unwrap();
+        if frame {
+            // A dealer that hands the accused a share off the polynomial; the shard commits to it.
+            shares[liar][coord] = add_q(shares[liar][coord], 1);
+        }
+        let roots: Vec<(u64, [u8; 32])> = (0..n).map(|i| (alpha(i), payload_root(&shares[i]))).collect();
+        let cbody = certify_body(77, RING_N as u64, &roots);
+        let sh = shards(r, n);
+        let certs: Vec<([u64; 2], [u8; 64])> = (0..n)
+            .map(|i| {
+                let v = certify_values(&r.nonce, &cbody, &shares[i]);
+                (v, sign(r, &sh[i], 3, OP_CERTIFY, &cbody, &v).1)
+            })
+            .collect();
+        let body = [77u32.to_le_bytes().as_slice(), &[9; 32]].concat();
+        let mut out = shares;
+        if !frame {
+            out[liar][coord] = add_q(out[liar][coord], 5);
+        }
+        let signed: Vec<([u8; 32], [u8; 64])> = (0..n).map(|i| sign(r, &sh[i], 4, 5, &body, &out[i])).collect();
+        let point = |i: usize| {
+            BlamePoint::new(sh[i].signer.clone(), sh[i].alpha, certs[i].0, certs[i].1, &out[i], signed[i].0, signed[i].1, coord)
+        };
+        ShardBlameReceipt {
+            session_nonce: r.nonce,
+            threshold_t: cfg.threshold_t,
+            max_byzantine_e: cfg.max_byzantine_e,
+            certify_round: 3,
+            certify_body: cbody,
+            round: 4,
+            op: 5,
+            request_body: body,
+            count: RING_N as u64,
+            coordinate: coord as u64,
+            accused: point(liar),
+            witnesses: (0..n).filter(|&i| i != liar).take(cfg.min_replies()).map(point).collect(),
+        }
+    }
 
     #[test]
-    fn privacy_needs_one_share_with_both_holders_intact() {
+    fn blame_receipts_convince_a_third_party_and_cannot_frame_an_honest_shard() {
         let r = Rig::new();
-        let q = three(&r);
-        let broken = |v: &[TeeVendor]| v.iter().copied().collect::<BTreeSet<_>>();
-        for v in VENDORS3 {
-            assert!(privacy_holds(&q, &broken(&[v])), "one broken vendor holds two of three shares");
+        let cfg = QuorumConfig { max_per_silicon: 5, ..QuorumConfig::new(4, 13, 3).unwrap() };
+        let (anchors, allow, at) = (r.anchors(), BTreeSet::from([r.binary]), VerifyTime::at(test_rig::NOW));
+        let rc = receipt_fixture(&r, &cfg, 6, 130, false);
+        let (pk, vendor) = rc.verify(&cfg, &anchors, &allow, at).unwrap();
+        assert_eq!((pk, vendor), (rc.accused.signer.sig_pk, VENDORS3[6 % 3]));
+
+        // An honest shard swapped in as the accused is on the polynomial.
+        let mut honest = rc.clone();
+        std::mem::swap(&mut honest.accused, &mut honest.witnesses[0]);
+        assert!(matches!(
+            honest.verify(&cfg, &anchors, &allow, at),
+            Err(BlameError::AccusedConsistent | BlameError::WitnessesDisagree)
+        ));
+        // A dealer that framed a shard with a bad share fails its own dealing check.
+        let framed = receipt_fixture(&r, &cfg, 6, 130, true);
+        assert_eq!(framed.verify(&cfg, &anchors, &allow, at), Err(BlameError::DealingInconsistent));
+
+        let mut t = rc.clone();
+        t.witnesses.pop();
+        assert!(matches!(t.verify(&cfg, &anchors, &allow, at), Err(BlameError::TooFewWitnesses { .. })));
+        let mut t = rc.clone();
+        t.accused.leaf[130 % MERKLE_LEAF] ^= 1;
+        assert_eq!(t.verify(&cfg, &anchors, &allow, at), Err(BlameError::BadMerkleProof(rc.accused.alpha)));
+        let mut t = rc.clone();
+        t.accused.alpha = 99;
+        assert_eq!(t.verify(&cfg, &anchors, &allow, at), Err(BlameError::BadSignature(99)), "alpha is signed");
+        let mut t = rc.clone();
+        t.round += 1;
+        assert!(matches!(t.verify(&cfg, &anchors, &allow, at), Err(BlameError::BadSignature(_))));
+        let mut t = rc.clone();
+        t.witnesses[2] = t.witnesses[1].clone();
+        assert_eq!(t.verify(&cfg, &anchors, &allow, at), Err(BlameError::DuplicateShard));
+        let mut t = rc.clone();
+        t.accused.signer.sig_pk = t.witnesses[0].signer.sig_pk;
+        assert!(t.verify(&cfg, &anchors, &allow, at).is_err());
+        let mut t = rc.clone();
+        t.witnesses[0].signer.mlkem_ek_digest[0] ^= 1;
+        assert_eq!(t.verify(&cfg, &anchors, &allow, at), Err(BlameError::Attestation(QuorumError::KeyNotBound)));
+        assert!(matches!(
+            rc.verify(&cfg, &Rig::new().anchors(), &allow, at),
+            Err(BlameError::Attestation(QuorumError::Evidence { .. }))
+        ));
+        let other = QuorumConfig::new(3, 13, 3).unwrap();
+        assert_eq!(rc.verify(&other, &anchors, &allow, at), Err(BlameError::ConfigMismatch(4, 3)));
+    }
+
+    #[test]
+    fn reply_masks_are_shares_of_the_client_mask_and_hide_what_receipts_open() {
+        let e = 3;
+        let cfg = QuorumConfig::new(2, 9, e).unwrap();
+        let mut next = seeded_words(b"pads");
+        let pads: Vec<u64> = (0..MERKLE_LEAF * e).map(|_| uniform_q(&mut next)).collect();
+        let shares = shamir_split(&pads, &cfg, &mut next).unwrap();
+        let (nonce, digest) = ([1u8; 32], [2u8; 32]);
+        let masks: Vec<Vec<u64>> = shares.iter().map(|w| reply_mask(&nonce, 7, &digest, w, 300)).collect();
+        let xs: Vec<u64> = (0..3).map(alpha).collect();
+        let ys: Vec<&[u64]> = (0..3).map(|i| masks[i].as_slice()).collect();
+        let client = reply_mask(&nonce, 7, &digest, &pads, 300);
+        assert_eq!(interpolate_at_zero(&xs, &ys), client, "shard masks are a degree-t sharing of the client's");
+        for c in [0usize, 65, 299] {
+            let h = mask_coefficients(&nonce, 7, &digest, e, c);
+            let w = &pads[(c % MERKLE_LEAF) * e..][..e];
+            let direct = h.iter().zip(w).fold(0u64, |a, (&x, &y)| add_q(a, mul_q(x, y)));
+            assert_eq!(direct, client[c]);
         }
-        assert!(!privacy_holds(&q, &broken(&[TeeVendor::AmdSevSnp, TeeVendor::IntelTdx])), "two cover the ring");
-        assert!(!privacy_holds(&q, &broken(&VENDORS3)));
-        assert!(privacy_holds(&q[..2], &broken(&[q[0].vendor()])), "plain two-shard split");
-        assert!(!privacy_holds(&q[..2], &broken(&[q[0].vendor(), q[1].vendor()])));
+        // e receipts (three requests) opening the same offset: the e x e coefficient matrix is
+        // invertible, so the e opened masks are uniform and independent of the secret.
+        let rows: Vec<Vec<u64>> = (0..e as u32).map(|q| mask_coefficients(&nonce, q, &digest, e, 5 + 64 * q as usize)).collect();
+        let det = {
+            let m = &rows;
+            let minor = |a: usize, b: usize, c: usize, d: usize| sub_q(mul_q(m[1][a], m[2][b]), mul_q(m[1][c], m[2][d]));
+            let t0 = mul_q(m[0][0], minor(1, 2, 2, 1));
+            let t1 = mul_q(m[0][1], minor(0, 2, 2, 0));
+            let t2 = mul_q(m[0][2], minor(0, 1, 1, 0));
+            add_q(sub_q(t0, t1), t2)
+        };
+        assert_ne!(det, 0);
     }
 
     #[test]
     fn malformed_shares_are_refused() {
         assert_eq!(lift_ternary(&vec![2i8; RING_N]), Err(QuorumError::BadShare));
         assert!(shard_unmask(&poly(1), &poly(2), &vec![Q_STREAM; RING_N]).is_err());
-        assert!(split_secret(&ternary(1), 1, &mut seeded_words(b"x")).is_err());
+        let cfg = QuorumConfig::new(1, 4, 1).unwrap();
+        assert_eq!(shamir_split(&[Q_STREAM], &cfg, &mut seeded_words(b"x")), Err(QuorumError::BadShare));
     }
 
     #[test]
-    fn uniform_58bit_shares_span_full_q_stream() {
-        // Regression test for 58-bit Q_STREAM share uniformity (must NOT truncate to 54 bits!).
+    fn shamir_shares_span_the_full_58_bit_field_and_unmask_linearly() {
         assert_eq!(stream_q_bits(), 58);
-        assert!(Q_STREAM > (1u64 << 57) && Q_STREAM < (1u64 << 58));
-        let s = ternary(7);
-        let mut next = seeded_words(b"uniform-58bit-q-stream");
-        let shares = split_secret(&s, 3, &mut next).unwrap();
-        let mut above_54 = 0usize;
-        let mut above_57 = 0usize;
-        for sh in &shares {
-            for &c in sh {
-                assert!(c < Q_STREAM);
-                if c >= (1u64 << 54) {
-                    above_54 += 1;
-                }
-                if c >= (1u64 << 57) {
-                    above_57 += 1;
-                }
-            }
-        }
-        // Across 3 * 2048 = 6144 uniform 58-bit coefficients, > 90% exceed 2^54 and ~50% exceed 2^57.
-        assert!(above_54 > 5000, "expected >5000 coeffs >= 2^54, got {above_54}");
-        assert!(above_57 > 2000, "expected >2000 coeffs >= 2^57, got {above_57}");
-        assert_eq!(sum_shares(&shares).unwrap(), lift_ternary(&s).unwrap());
-    }
-
-    /// `L = identity`: shard `i` answers `(s_i, s_{i+1})`, the tag of share `j` is its tag share and
-    /// `L(beta_j) = beta_j`. The resolver logic is the same for every linear `L`.
-    struct RingFixture {
-        shares: Vec<Vec<u64>>,
-        tags: Vec<Vec<u64>>,
-        mac: ShareMacKey,
-        total: Vec<u64>,
-    }
-
-    impl RingFixture {
-        fn new(seed: &[u8]) -> Self {
-            let mut next = seeded_words(seed);
-            let shares = split_secret(&ternary(seed[0]), 3, &mut next).unwrap();
-            let mac = ShareMacKey::generate(3, &mut next);
-            let tags = (0..3).map(|j| mac.tag_share(j, 0, &shares[j])).collect();
-            let total = sum_shares(&shares).unwrap();
-            Self { shares, tags, mac, total }
-        }
-
-        fn honest(&self) -> Vec<Option<[Vec<u64>; 2]>> {
-            (0..3).map(|i| Some([self.shares[i].clone(), self.shares[(i + 1) % 3].clone()])).collect()
-        }
-
-        fn resolve(&self, vals: &[Option<[Vec<u64>; 2]>], answers: impl Fn(usize) -> bool) -> (Resolution, usize) {
-            let fetched = std::cell::Cell::new(0usize);
-            let r = resolve_replicated(vals, RING_N, &self.mac, |j| self.mac.beta(j, 0), |i, slot| {
-                fetched.set(fetched.get() + 1);
-                answers(i).then(|| self.tags[(i + slot) % 3].clone())
-            });
-            (r, fetched.get())
-        }
-    }
-
-    #[test]
-    fn ring_resolver_completes_through_one_silent_shard_and_names_one_liar() {
-        let f = RingFixture::new(b"\x05ring-resolver");
-        let (r, fetched) = f.resolve(&f.honest(), |_| true);
-        assert_eq!(r.combined.unwrap(), f.total);
-        assert!(r.faults.is_empty());
-        assert_eq!(fetched, 0, "agreeing copies need no tags");
-
-        for dead in 0..3 {
-            let mut vals = f.honest();
-            vals[dead] = None;
-            let (r, fetched) = f.resolve(&vals, |i| i != dead);
-            assert_eq!(r.combined.unwrap(), f.total, "shard {dead} down");
-            assert!(r.faults.is_empty());
-            assert_eq!(fetched, 2, "the two single-copy shares are MAC-checked");
-        }
-
-        for liar in 0..3 {
-            for (own, next) in [(true, false), (false, true), (true, true)] {
-                let mut vals = f.honest();
-                let v = vals[liar].as_mut().unwrap();
-                if own {
-                    v[0][9] = (v[0][9] + 1) % Q_STREAM;
-                }
-                if next {
-                    v[1][3] = (v[1][3] + 5) % Q_STREAM;
-                }
-                let (r, _) = f.resolve(&vals, |_| true);
-                assert_eq!(r.combined.unwrap(), f.total, "liar {liar} ({own}, {next})");
-                assert_eq!(r.faults.len(), 1);
-                assert!(matches!(r.faults[0], (i, ShardFaultKind::Lied { .. }) if i == liar));
-            }
-        }
-    }
-
-    #[test]
-    fn ring_resolver_never_returns_a_wrong_sum_with_a_dead_shard_and_a_liar() {
-        let f = RingFixture::new(b"\x09ring-resolver-2");
-        for dead in 0..3 {
-            let liar = (dead + 1) % 3;
-            let mut vals = f.honest();
-            vals[dead] = None;
-            let v = vals[liar].as_mut().unwrap();
-            v[0][0] = (v[0][0] + 1) % Q_STREAM;
-            v[1][0] = (v[1][0] + 1) % Q_STREAM;
-            let (r, _) = f.resolve(&vals, |i| i != dead);
-            assert!(matches!(r.combined, Err(QuorumError::ShareUnavailable { .. })), "dead {dead}");
-            assert!(r.faults.iter().any(|&(i, k)| i == liar && matches!(k, ShardFaultKind::Lied { .. })));
-            assert!(r.faults.iter().all(|&(i, _)| i == liar));
-        }
-        // A liar who shifts its tag by the same error it adds to the value still fails: matching
-        // `alpha * e` needs the client's MAC key.
-        let mut vals = f.honest();
-        vals[1] = None;
-        let e = 77u64;
-        vals[2].as_mut().unwrap()[0][4] = (f.shares[2][4] + e) % Q_STREAM;
-        let shifted = |i: usize, slot: usize| {
-            let mut t = f.tags[(i + slot) % 3].clone();
-            if i == 2 && slot == 0 {
-                t[4] = (t[4] + e) % Q_STREAM;
-            }
-            Some(t)
-        };
-        let r = resolve_replicated(&vals, RING_N, &f.mac, |j| f.mac.beta(j, 0), shifted);
-        assert!(r.combined.is_err());
-        assert_eq!(r.faults, vec![(2, ShardFaultKind::Lied { share: 2 })]);
-    }
-
-    #[test]
-    fn tag_shares_are_independent_of_the_share_and_alpha() {
-        // Same share, two MAC keys: the tags differ everywhere a fresh uniform pad would.
-        let s = poly(3);
-        let k1 = ShareMacKey::generate(3, &mut seeded_words(b"k1"));
-        let k2 = ShareMacKey::generate(3, &mut seeded_words(b"k2"));
-        let (t1, t2) = (k1.tag_share(0, 0, &s), k2.tag_share(0, 0, &s));
-        assert!(t1.iter().zip(&t2).filter(|(a, b)| a == b).count() < 4);
-        assert!(t1.iter().all(|&c| c < Q_STREAM));
-        assert_ne!(k1.beta(0, 0), k1.beta(1, 0));
-        assert_ne!(k1.beta(0, 0), k1.beta(0, 1));
+        let cfg = QuorumConfig::new(2, 7, 2).unwrap();
+        let s = lift_ternary(&ternary(7)).unwrap();
+        let shares = shamir_split(&s, &cfg, &mut seeded_words(b"uniform-58bit-q-stream")).unwrap();
+        let above_57 = shares.iter().flatten().filter(|&&c| c >= 1 << 57).count();
+        assert!(above_57 > 6000, "about half of 7 * 2048 coefficients exceed 2^57: {above_57}");
+        let (a1, a2) = (poly(1), poly(2));
+        let parts: Vec<Vec<u64>> = shares.iter().map(|sh| shard_unmask(&a1, &a2, sh).unwrap()).collect();
+        let xs: Vec<u64> = (2..5).map(alpha).collect();
+        let ys: Vec<&[u64]> = (2..5).map(|i| parts[i].as_slice()).collect();
+        assert_eq!(interpolate_at_zero(&xs, &ys), shard_unmask(&a1, &a2, &s).unwrap());
     }
 }

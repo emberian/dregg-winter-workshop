@@ -25,7 +25,7 @@ use crate::chat_pipeline::{
     confidential_chat, export_client, reference_chat, ChatChannel, ChatRequest, ChatWorkerConfig,
     ChatWorkerServer, DelegationPolicy,
 };
-use crate::enclave_quorum::TeeVendor;
+use crate::enclave_quorum::{QuorumConfig, TeeVendor};
 use crate::gguf_import::ScaleQuantMode;
 use crate::http_node::{HttpWorkerClient, SettleChannelRequest, STREAM_CRS};
 use crate::inference::{ModelSketchBundle, SecurityTier};
@@ -65,9 +65,13 @@ against pinned X.509 roots):
                          the measurement defaults to the SHA-384 of this executable)
   quorum-query           --worker URL --channel PDA --keypair KP --sketch model.sketch --deposit-cap N
                          [--input FILE] [--out FILE] QUORUM
-  QUORUM = --shard snp=H:P --shard tdx=H:P --shard nitro=H:P --pin-anchor snp=ROOT --pin-anchor tdx=ROOT
-           --pin-anchor nitro=ROOT --allow-binary SHA384 [--min-vendors 3]
-           (ROOT is the vendor's root certificate, PEM or DER; repeat --pin-anchor to add roots)
+  QUORUM = --shard VENDOR[/OPERATOR]=H:P (repeat, one per shard) --pin-anchor VENDOR=ROOT
+           --allow-binary SHA384 [--min-vendors 3] [--quorum-max-byzantine E (1)]
+           [--quorum-threshold T (N - 1 - 2E)] [--quorum-max-per-vendor V (max(1, T/2))]
+           [--quorum-max-per-silicon S (T)]
+           (VENDOR = snp|tdx|nitro; OPERATOR defaults to the host, so shards on one host share a
+           failure domain; a round needs N >= T + 1 + 2E, returns at the fastest T + 1 + 2E signed
+           replies and corrects E liars; ROOT is the vendor's root certificate, PEM or DER)
 
 LEGACY COMPATIBILITY (SmolLM2-135M fast test pipeline):
   chat-export            --model-dir DIR --out-dir CLIENT --sign-keypair KP [--max-rows 64] [--model-id 1]
@@ -144,14 +148,23 @@ struct QuorumFlags {
     anchors: TrustAnchors,
     binaries: BTreeSet<[u8; 48]>,
     min: Option<usize>,
+    threshold: Option<usize>,
+    byzantine: Option<usize>,
+    per_vendor: Option<usize>,
+    per_silicon: Option<usize>,
 }
 
 impl QuorumFlags {
     fn take(&mut self, flag: &str, args: &mut Flags) -> Result<bool, String> {
         match flag {
             "--shard" => {
-                let (vendor, addr) = keyed(&args.value(flag)?, flag)?;
-                self.shards.push(ShardEndpoint { vendor, addr });
+                let v = args.value(flag)?;
+                let (domain, addr) = v.split_once('=').ok_or_else(|| format!("{flag} expects vendor[/operator]=host:port"))?;
+                let (v, operator) = match domain.split_once('/') {
+                    Some((v, op)) => (v, op.to_string()),
+                    None => (domain, addr.rsplit_once(':').map_or(addr, |(h, _)| h).to_string()),
+                };
+                self.shards.push(ShardEndpoint { vendor: vendor(v)?, operator, addr: addr.to_string() });
             }
             "--pin-anchor" => {
                 let (v, path) = keyed(&args.value(flag)?, flag)?;
@@ -163,6 +176,10 @@ impl QuorumFlags {
                 self.binaries.insert(hex_decode_fixed::<48>(&args.value(flag)?)?);
             }
             "--min-vendors" => self.min = Some(args.parsed(flag)?),
+            "--quorum-threshold" => self.threshold = Some(args.parsed(flag)?),
+            "--quorum-max-byzantine" => self.byzantine = Some(args.parsed(flag)?),
+            "--quorum-max-per-vendor" => self.per_vendor = Some(args.parsed(flag)?),
+            "--quorum-max-per-silicon" => self.per_silicon = Some(args.parsed(flag)?),
             _ => return Ok(false),
         }
         Ok(true)
@@ -178,8 +195,23 @@ impl QuorumFlags {
             min_distinct_vendors: self.min.unwrap_or(3),
             time: VerifyTime::at(now_unix()),
         };
-        let q = QuorumClient::connect(&self.shards, &pins).map_err(|e| e.to_string())?;
-        println!("quorum attested | shards={} distinct_vendors={}", q.shard_count(), q.vendors.len());
+        let n = self.shards.len();
+        let e = self.byzantine.unwrap_or(1);
+        let t = match self.threshold {
+            Some(t) => t,
+            None => n.checked_sub(1 + 2 * e).filter(|&t| t > 0).ok_or(format!("{n} shards cannot tolerate {e} liars"))?,
+        };
+        let mut cfg = QuorumConfig::new(t, n, e).map_err(|e| e.to_string())?;
+        cfg.max_per_vendor = self.per_vendor.unwrap_or(cfg.max_per_vendor);
+        cfg.max_per_silicon = self.per_silicon.unwrap_or(cfg.max_per_silicon);
+        let q = QuorumClient::connect(&self.shards, &pins, &cfg).map_err(|e| e.to_string())?;
+        let live = q.live_shards().iter().filter(|&&b| b).count();
+        println!(
+            "quorum attested | shards={n} live={live} t={t} e={e} round={} distinct_vendors={} silicon_break_safe={}",
+            cfg.round_quorum(),
+            q.vendors.len(),
+            cfg.silicon_break_safe()
+        );
         Ok(Some(q))
     }
 }
