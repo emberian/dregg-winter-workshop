@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// One workgroup per column i of block jb: the slot spectrum of the mask polynomial,
+//   f'_i^ = n^-1 sum_b a_b^ . NTT(w~_{b, jb N + i}),   w~(X) = sum_c W[b N + c] X^-c,  X^-c = -X^(N - c),
+// written transposed (V[r N + i]); zero for columns past the weight. Weights are the packed int8 matrix
+// wp[k / 4][col] (byte k % 4); ahat holds the Shoup pair of NTT(a_b)[r] at word 2 (b N + r).
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "ntt_q.glsl"
+
+layout(local_size_x = WGS) in;
+layout(set = 0, binding = 1) writeonly buffer VB { uint64_t V[]; };
+layout(set = 0, binding = 2) readonly buffer WB { uint wp[]; };
+layout(set = 0, binding = 3) readonly buffer AB { uint64_t ahat[]; };
+layout(push_constant) uniform Push {
+    uint jb;
+    uint ncols;
+    uint kdim;
+    uint pad;
+} pc;
+
+int wval(uint col, uint k) {
+    if (k >= pc.kdim) {
+        return 0;
+    }
+    return bitfieldExtract(int(wp[(k >> 2) * pc.ncols + col]), int((k & 3u) * 8u), 8);
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint i = gl_WorkGroupID.x;
+    uint col = pc.jb * N + i;
+    uint64_t acc[EPC];
+    [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+        acc[q] = 0ul;
+    }
+    if (col < pc.ncols) {
+        uint nb = (pc.kdim + N - 1u) / N;
+        for (uint b = 0u; b < nb; ++b) {
+            memoryBarrierShared();
+            barrier();
+            [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+                uint idx = t + WG * q;
+                int v = wval(col, b * N + (idx == 0u ? 0u : N - idx));
+                sh[idx] = res_small(idx == 0u ? v : -v);
+            }
+            ntt_fwd(t);
+            [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+                uint r = t + WG * q;
+                uint a = 2u * (b * N + r);
+                acc[q] = addq(acc[q], mul_shoup(sh[rev(r)], ahat[a], ahat[a + 1u]));
+            }
+        }
+        [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+            acc[q] = mul_shoup(acc[q], tab[TAB_NINV], tab[TAB_NINV + 1u]);
+        }
+    }
+    [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+        V[(t + WG * q) * N + i] = acc[q];
+    }
+}

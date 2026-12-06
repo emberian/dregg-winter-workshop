@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// One workgroup per NTT slot r: the negacyclic transform over the column index of row r of the transposed mask
+// spectra, D_r[j] = sum_i f'_i^[r] psi^((2j + 1) i), gathered straight into the slot spectra of the chain inputs
+// (rows 0 .. N/2 of O are W+_k^, rows N/2 .. N are W-_k^):
+//   W+_k^[r] = D_r[j],   W-_k^[N - 1 - r] = D_r[N - 1 - j],   2j + 1 = (2r + 1) 5^-k mod 2N.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "ntt_q.glsl"
+
+layout(local_size_x = WGS) in;
+layout(set = 0, binding = 1) readonly buffer VB { uint64_t V[]; };
+layout(set = 0, binding = 2) writeonly buffer OB { uint64_t O[]; };
+layout(push_constant) uniform Push {
+    uint a;
+    uint b;
+    uint c;
+    uint d;
+} pc;
+
+#define KPT ((N) >= 2u * WG ? (N) / (2u * WG) : 1u)
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint r = gl_WorkGroupID.x;
+    [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+        uint i = t + WG * q;
+        sh[i] = V[r * N + i];
+    }
+    ntt_fwd(t);
+    [[unroll]] for (uint q = 0u; q < KPT; ++q) {
+        uint k = t + WG * q;
+        if (k < N / 2u) {
+            uint j = (((2u * r + 1u) * uint(tab[TAB_HK + k])) & (2u * N - 1u)) >> 1;
+            O[k * N + r] = sh[rev(j)];
+            O[(N / 2u + k) * N + (N - 1u - r)] = sh[rev(N - 1u - j)];
+        }
+    }
+}
