@@ -246,7 +246,7 @@ struct state {
     bool stream = false;
     stream_state st;
     std::string worker_endpoint, miner_backend, aborted;
-    digest worker_pubkey{}, pinned_worker_pubkey{};
+    ed448_pub worker_pubkey{}, pinned_worker_pubkey{};
     bool has_worker_pubkey = false, has_pinned_worker_pubkey = false;
     uint64_t worker_last_seq = 0, receipts_verified = 0;
     std::unique_ptr<miner_link> link;
@@ -433,12 +433,12 @@ miner_link & miner() {
     const bytes r = S->link->call(MSG_HELLO, o.b);
     wire_in in(r);
     S->miner_backend = in.str();
-    if (in.left < 32) {
+    if (in.left < S->worker_pubkey.size()) {
         if (S->stream || S->has_pinned_worker_pubkey || in.left > 0) {
-            abort_unsettled("truncated MSG_HELLO missing 32-byte worker_pubkey");
+            abort_unsettled("truncated MSG_HELLO missing 57-byte Ed448 worker_pubkey");
         }
     } else {
-        S->worker_pubkey = in.dig();
+        S->worker_pubkey = in.pk();
         S->has_worker_pubkey = true;
         if (S->has_pinned_worker_pubkey && S->worker_pubkey != S->pinned_worker_pubkey) {
             abort_unsettled("MSG_HELLO worker_pubkey does not match DPW_WORKER_PUBKEY");
@@ -1797,7 +1797,7 @@ void stream_run_group(std::vector<std::unique_ptr<routed_call>> & g) {
     if (rc.seq <= S->worker_last_seq) abort_unsettled("non-monotonic WorkerReceipt sequence number");
     if (rc.query_sha256 != sha256_bytes(o.b.data(), o.b.size())) abort_unsettled("WorkerReceipt query_sha256 mismatch");
     if (rc.b_star_sha256 != sha256_bytes(r.data() + b_star_off, b_star_len)) abort_unsettled("WorkerReceipt b_star_sha256 mismatch");
-    if (!rc.verify_strict()) abort_unsettled("WorkerReceipt Ed25519 signature verification failed");
+    if (!rc.verify_strict()) abort_unsettled("WorkerReceipt Ed448 signature verification failed");
     S->worker_last_seq = rc.seq;
     ++S->receipts_verified;
     size_t u_idx = 0;
@@ -2571,8 +2571,8 @@ extern "C" __attribute__((visibility("default"))) const llama_mul_mat_hook_i * l
         }
         if (const char * v = getenv("DPW_WORKER_ENDPOINT")) S->worker_endpoint = v;
         if (const char * v = getenv("DPW_WORKER_PUBKEY")) {
-            if (!parse_hex32(v, S->pinned_worker_pubkey)) {
-                GGML_ABORT("dark-pouw: DPW_WORKER_PUBKEY=%s must be 64 hex chars", v);
+            if (!parse_hex(v, S->pinned_worker_pubkey.data(), S->pinned_worker_pubkey.size())) {
+                GGML_ABORT("dark-pouw: DPW_WORKER_PUBKEY=%s must be 114 hex chars (57-byte Ed448 key)", v);
             }
             S->has_pinned_worker_pubkey = true;
         }

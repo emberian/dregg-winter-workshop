@@ -4,7 +4,7 @@
 //! Every communication round of the native cluster path goes through [`ClusterSession::open_round`], which
 //! opens a whole batch of sharings (every block / channel of a layer step) in ONE round:
 //!
-//! 1. **Signed contributions, straggler hedging.** Every live holder signs (ed25519) one message carrying its
+//! 1. **Signed contributions, straggler hedging.** Every live holder signs (Ed448) one message carrying its
 //!    share of every sharing in the batch and sends it to each King of the round's hedge set. A King starts
 //!    decoding as soon as the fastest `max_deg + 1 + 2 e_rem` contributions arrived (`e_rem` = Byzantine budget
 //!    not yet spent on convicted holders), so up to `N - (deg_budget + 2e + 1)` dead or slow holders never stall a
@@ -35,12 +35,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use dregg_id::ed448::{Ed448Signature, Ed448SigningKey, SECRET_KEY_LEN, SIGNATURE_LEN};
+use dregg_id::node::{EpochDirectory, ROLE_FOUNTAIN_HOLDER, ROLE_FOUNTAIN_KING};
+use dregg_id::slash::{FraudKind, FraudProofEnvelope, FraudStatement};
 
 use crate::packed_pss::{
     barycentric_weights_mod, berlekamp_welch_decode_mod, lagrange_matrix_mod, m61_add, m61_batch_inv, m61_reduce128,
     m61_sqrt, mod_batch_inv, mod_dot, mod_mul, mod_pow, mod_sub, poly_eval_mod, DecodeError, PssContext, M61,
 };
+use crate::roster::{HolderRoster, SimulatedCommittee};
 
 const DOMAIN: &[u8] = b"DRG-SF-CLUSTER-v1";
 
@@ -201,6 +204,8 @@ pub enum ClusterError {
     KingsExhausted,
     /// A protocol step was called with inconsistent inputs (lengths, degrees, empty preprocessing pool).
     Usage(String),
+    /// Slash evidence is malformed or does not match the roster.
+    Evidence(String),
 }
 
 impl fmt::Display for ClusterError {
@@ -216,6 +221,7 @@ impl fmt::Display for ClusterError {
             Self::BudgetExceeded(e) => write!(f, "Byzantine budget exceeded: {e}"),
             Self::KingsExhausted => write!(f, "no King left in the rotation"),
             Self::Usage(s) => write!(f, "cluster usage error: {s}"),
+            Self::Evidence(s) => write!(f, "invalid slash evidence: {s}"),
         }
     }
 }
@@ -330,6 +336,10 @@ pub struct OpenJob<'a> {
 }
 
 /// A holder's signed contribution to one round: its share of every sharing in the batch.
+///
+/// `sig` is the holder's Ed448 signature over [`Self::statement`]: a `FraudKind::OffCodewordShare` statement for
+/// `round` whose payload digest commits to `(session, round, holder, specs_digest, values)`. One honest holder
+/// signs one contribution per round, so two signed contributions with different digests are an equivocation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedContribution {
     pub holder: usize,
@@ -337,10 +347,26 @@ pub struct SignedContribution {
     /// [`specs_digest`] of the round's job list: a receipt cannot re-interpret the values under other degrees.
     pub specs_digest: [u8; 32],
     pub values: Vec<u64>,
-    pub sig: Signature,
+    pub sig: Ed448Signature,
+}
+
+impl SignedContribution {
+    /// The canonical statement `sig` signs (`None` if `holder` is not in `roster`).
+    pub fn statement(&self, session_id: &[u8; 32], roster: &HolderRoster) -> Option<FraudStatement> {
+        let digest = contribution_digest(session_id, self.round, self.holder, &self.specs_digest, &self.values);
+        roster.statement(self.holder, FraudKind::OffCodewordShare, session_id, self.round, digest)
+    }
+
+    fn verify(&self, session_id: &[u8; 32], roster: &HolderRoster) -> bool {
+        self.statement(session_id, roster)
+            .is_some_and(|st| roster.verify_member(self.holder, ROLE_FOUNTAIN_HOLDER, &st, &self.sig))
+    }
 }
 
 /// A King's signed Merkle root over its broadcast for one round.
+///
+/// `sig` signs [`Self::statement`]: a `FraudKind::ForgedKingRoot` statement for `round` over
+/// `(session, round, king, specs_digest, root)`. A King signs one root per round.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedRoot {
     pub king: usize,
@@ -348,19 +374,48 @@ pub struct SignedRoot {
     /// [`specs_digest`] of the job list the King decoded under.
     pub specs_digest: [u8; 32],
     pub root: [u8; 32],
-    pub sig: Signature,
+    pub sig: Ed448Signature,
+}
+
+impl SignedRoot {
+    /// The canonical statement `sig` signs (`None` if `king` is not in `roster`).
+    pub fn statement(&self, session_id: &[u8; 32], roster: &HolderRoster) -> Option<FraudStatement> {
+        let digest = root_digest(session_id, self.round, self.king, &self.specs_digest, &self.root);
+        roster.statement(self.king, FraudKind::ForgedKingRoot, session_id, self.round, digest)
+    }
+
+    fn verify(&self, session_id: &[u8; 32], roster: &HolderRoster) -> bool {
+        self.statement(session_id, roster)
+            .is_some_and(|st| roster.verify_member(self.king, ROLE_FOUNTAIN_KING, &st, &self.sig))
+    }
 }
 
 /// A King's signed accusation against a holder.
+///
+/// `sig` signs [`Self::statement`]: a `FraudKind::FalseAccusation` statement over the canonical receipt bytes.
+/// A King may sign many accusations per round, so the statement's `round_or_step` is the first 8 bytes (LE) of
+/// the payload digest: distinct accusations never share an equivocation context.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedAccusation {
     pub king: usize,
     pub receipt: Box<SlashReceipt>,
-    pub sig: Signature,
+    pub sig: Ed448Signature,
 }
 
-/// Publicly verifiable conviction. [`Self::verify`] needs only the session id, the context, the holder public
-/// keys and the Byzantine budget; it never trusts the party that produced the receipt.
+impl SignedAccusation {
+    /// The canonical statement `sig` signs (`None` if `king` is not in `roster`).
+    pub fn statement(&self, session_id: &[u8; 32], roster: &HolderRoster) -> Option<FraudStatement> {
+        accusation_statement(session_id, roster, self.king, &self.receipt)
+    }
+
+    fn verify(&self, session_id: &[u8; 32], roster: &HolderRoster) -> bool {
+        self.statement(session_id, roster)
+            .is_some_and(|st| roster.verify_member(self.king, ROLE_FOUNTAIN_KING, &st, &self.sig))
+    }
+}
+
+/// Publicly verifiable conviction. [`Self::verify`] needs only the session id, the context, the roster and the
+/// Byzantine budget; it never trusts the party that produced the receipt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SlashReceipt {
     /// `contribution` is off the codeword fixed by the signed `arrivals` for sharing `job`.
@@ -383,6 +438,9 @@ pub enum SlashReceipt {
 }
 
 impl SlashReceipt {
+    /// Magic header of [`Self::to_bytes`].
+    pub const MAGIC: [u8; 8] = *b"DRGSFRC1";
+
     pub fn offender(&self) -> usize {
         match self {
             Self::HolderOffCodeword { contribution, .. } => contribution.holder,
@@ -396,15 +454,15 @@ impl SlashReceipt {
     pub const MAX_VERIFY_DEPTH: usize = 4;
 
     /// Verify the conviction from public data. `e_budget` bounds the liars any arrival set may contain.
-    pub fn verify(&self, ctx: &PssContext, session_id: &[u8; 32], pubkeys: &[VerifyingKey], e_budget: usize) -> bool {
-        self.verify_with_depth(ctx, session_id, pubkeys, e_budget, 0)
+    pub fn verify(&self, ctx: &PssContext, session_id: &[u8; 32], roster: &HolderRoster, e_budget: usize) -> bool {
+        self.verify_with_depth(ctx, session_id, roster, e_budget, 0)
     }
 
     fn verify_with_depth(
         &self,
         ctx: &PssContext,
         session_id: &[u8; 32],
-        pubkeys: &[VerifyingKey],
+        roster: &HolderRoster,
         e_budget: usize,
         depth: usize,
     ) -> bool {
@@ -420,7 +478,7 @@ impl SlashReceipt {
             } => {
                 if *job >= specs.len()
                     || contribution.holder >= ctx.n
-                    || !verify_contribution(session_id, pubkeys, contribution, Some(specs))
+                    || !verify_contribution(session_id, roster, contribution, Some(specs))
                 {
                     return false;
                 }
@@ -428,7 +486,7 @@ impl SlashReceipt {
                 if arrivals.is_empty() || contribution.round != arrivals[0].round {
                     return false;
                 }
-                if !verify_arrivals_set(ctx, session_id, pubkeys, specs, arrivals, e_budget) {
+                if !verify_arrivals_set(ctx, session_id, roster, specs, arrivals, e_budget) {
                     return false;
                 }
                 let Some(poly) = decode_job_poly(ctx, specs[*job].deg, arrivals, *job) else {
@@ -443,15 +501,12 @@ impl SlashReceipt {
                     && a.holder == b.holder
                     && a.round == b.round
                     && (a.values != b.values || a.specs_digest != b.specs_digest)
-                    && verify_contribution(session_id, pubkeys, a, None)
-                    && verify_contribution(session_id, pubkeys, b, None)
+                    && verify_contribution(session_id, roster, a, None)
+                    && verify_contribution(session_id, roster, b, None)
             }
             Self::KingForgedRoot { root, specs, arrivals } => {
-                if root.king >= pubkeys.len() || root.king >= ctx.n {
-                    return false;
-                }
-                let msg = root_msg(session_id, root.round, root.king, &root.specs_digest, &root.root);
-                if pubkeys[root.king].verify(&msg, &root.sig).is_err()
+                if root.king >= ctx.n
+                    || !root.verify(session_id, roster)
                     || root.specs_digest != specs_digest(session_id, root.round, specs)
                 {
                     return false;
@@ -459,23 +514,294 @@ impl SlashReceipt {
                 if arrivals.is_empty() || arrivals.iter().any(|c| c.round != root.round) {
                     return false;
                 }
-                let Some(slots) = decode_valid_arrivals(ctx, session_id, pubkeys, specs, arrivals, e_budget) else {
+                let Some(slots) = decode_valid_arrivals(ctx, session_id, roster, specs, arrivals, e_budget) else {
                     return false;
                 };
                 Broadcast::build(ctx, session_id, root.round, specs, &slots).root != root.root
             }
             Self::KingFalseAccusation { accusation } => {
-                if accusation.king >= pubkeys.len() || accusation.king >= ctx.n {
+                if accusation.king >= ctx.n {
                     return false;
                 }
                 if receipt_depth(&accusation.receipt) + depth + 1 > Self::MAX_VERIFY_DEPTH {
                     return false;
                 }
-                let msg = accusation_msg(session_id, accusation.king, &accusation.receipt);
-                pubkeys[accusation.king].verify(&msg, &accusation.sig).is_ok()
-                    && !accusation.receipt.verify_with_depth(ctx, session_id, pubkeys, e_budget, depth + 1)
+                accusation.verify(session_id, roster)
+                    && !accusation.receipt.verify_with_depth(ctx, session_id, roster, e_budget, depth + 1)
             }
         }
+    }
+
+    /// Export as a `dregg_id` [`FraudProofEnvelope`] whose `aux_evidence` is [`Self::to_bytes`].
+    ///
+    /// `stmt_a` / `sig_a` is the offender's own signed statement: the accused contribution (`OffCodewordShare`),
+    /// the forged root (`ForgedKingRoot`) or the accusation (`FalseAccusation`); for
+    /// [`Self::HolderEquivocation`] `equivocation_b` carries the second contribution. `FraudProofEnvelope::verify`
+    /// therefore proves attribution only (the directory key signed that exact payload), and honest members sign
+    /// statements of these kinds every round. Equivocation is the one self-contained conviction
+    /// (`verify_equivocation`); every other variant convicts only through [`Self::from_fraud_envelope`] followed
+    /// by [`Self::verify`] against the session context, the roster and the Byzantine budget.
+    pub fn to_fraud_envelope(
+        &self,
+        session_id: &[u8; 32],
+        roster: &HolderRoster,
+    ) -> Result<FraudProofEnvelope, ClusterError> {
+        let offender = self.offender();
+        let missing = || ClusterError::Evidence(format!("offender {offender} is not in the roster"));
+        let (stmt_a, sig_a, b) = match self {
+            Self::HolderOffCodeword { contribution: c, .. } => (c.statement(session_id, roster), c.sig, None),
+            Self::HolderEquivocation { a, b } => {
+                if a.holder != b.holder {
+                    return Err(ClusterError::Evidence("equivocation pair from two holders".into()));
+                }
+                let stmt_b = b.statement(session_id, roster).ok_or_else(missing)?;
+                (a.statement(session_id, roster), a.sig, Some((stmt_b, b.sig)))
+            }
+            Self::KingForgedRoot { root, .. } => (root.statement(session_id, roster), root.sig, None),
+            Self::KingFalseAccusation { accusation } => (accusation.statement(session_id, roster), accusation.sig, None),
+        };
+        let stmt_a = stmt_a.ok_or_else(missing)?;
+        roster.envelope(offender, stmt_a, sig_a, b, self.to_bytes()).ok_or_else(missing)
+    }
+
+    /// Recover the receipt from `env.aux_evidence`, requiring `env` to be exactly the envelope
+    /// [`Self::to_fraud_envelope`] produces for it. The caller still runs [`Self::verify`] to convict.
+    pub fn from_fraud_envelope(
+        env: &FraudProofEnvelope,
+        session_id: &[u8; 32],
+        roster: &HolderRoster,
+    ) -> Result<Self, ClusterError> {
+        let receipt = Self::from_bytes(&env.aux_evidence)?;
+        if receipt.to_fraud_envelope(session_id, roster)? != *env {
+            return Err(ClusterError::Evidence("envelope statements do not match its aux_evidence".into()));
+        }
+        Ok(receipt)
+    }
+
+    /// Canonical, injective byte encoding (also the preimage of every accusation digest).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Self::MAGIC.to_vec();
+        self.encode(&mut out);
+        out
+    }
+
+    /// Strict inverse of [`Self::to_bytes`]: rejects trailing bytes, unknown tags and nesting deeper than
+    /// [`Self::MAX_VERIFY_DEPTH`] + 1.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ClusterError> {
+        let mut r = Reader { bytes, pos: 0 };
+        if r.take(8)? != Self::MAGIC {
+            return Err(ClusterError::Evidence("bad slash receipt magic".into()));
+        }
+        let receipt = Self::decode(&mut r, 0)?;
+        if r.pos != bytes.len() {
+            return Err(ClusterError::Evidence("trailing bytes after slash receipt".into()));
+        }
+        Ok(receipt)
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::HolderOffCodeword {
+                job,
+                specs,
+                contribution,
+                arrivals,
+            } => {
+                out.push(1);
+                out.extend_from_slice(&(*job as u64).to_le_bytes());
+                encode_specs(out, specs);
+                encode_contribution(out, contribution);
+                encode_arrivals(out, arrivals);
+            }
+            Self::HolderEquivocation { a, b } => {
+                out.push(2);
+                encode_contribution(out, a);
+                encode_contribution(out, b);
+            }
+            Self::KingForgedRoot { root, specs, arrivals } => {
+                out.push(3);
+                out.extend_from_slice(&(root.king as u64).to_le_bytes());
+                out.extend_from_slice(&root.round.to_le_bytes());
+                out.extend_from_slice(&root.specs_digest);
+                out.extend_from_slice(&root.root);
+                out.extend_from_slice(&root.sig.0);
+                encode_specs(out, specs);
+                encode_arrivals(out, arrivals);
+            }
+            Self::KingFalseAccusation { accusation } => {
+                out.push(4);
+                out.extend_from_slice(&(accusation.king as u64).to_le_bytes());
+                out.extend_from_slice(&accusation.sig.0);
+                accusation.receipt.encode(out);
+            }
+        }
+    }
+
+    fn decode(r: &mut Reader<'_>, depth: usize) -> Result<Self, ClusterError> {
+        if depth > Self::MAX_VERIFY_DEPTH + 1 {
+            return Err(ClusterError::Evidence("slash receipt nesting too deep".into()));
+        }
+        match r.u8()? {
+            1 => {
+                let job = r.usize()?;
+                let specs = r.specs()?;
+                let contribution = r.contribution()?;
+                let arrivals = r.arrivals()?;
+                Ok(Self::HolderOffCodeword {
+                    job,
+                    specs,
+                    contribution,
+                    arrivals,
+                })
+            }
+            2 => Ok(Self::HolderEquivocation {
+                a: r.contribution()?,
+                b: r.contribution()?,
+            }),
+            3 => {
+                let root = SignedRoot {
+                    king: r.usize()?,
+                    round: r.u64()?,
+                    specs_digest: r.arr32()?,
+                    root: r.arr32()?,
+                    sig: r.sig()?,
+                };
+                Ok(Self::KingForgedRoot {
+                    root,
+                    specs: r.specs()?,
+                    arrivals: r.arrivals()?,
+                })
+            }
+            4 => {
+                let king = r.usize()?;
+                let sig = r.sig()?;
+                let receipt = Box::new(Self::decode(r, depth + 1)?);
+                Ok(Self::KingFalseAccusation {
+                    accusation: SignedAccusation { king, receipt, sig },
+                })
+            }
+            _ => Err(ClusterError::Evidence("unknown slash receipt tag".into())),
+        }
+    }
+}
+
+fn encode_specs(out: &mut Vec<u8>, specs: &[JobSpec]) {
+    out.extend_from_slice(&(specs.len() as u32).to_le_bytes());
+    for spec in specs {
+        out.extend_from_slice(&(spec.deg as u64).to_le_bytes());
+        match spec.delivery {
+            Delivery::Slots => out.push(0),
+            Delivery::Evals(Derive::Identity) => out.push(1),
+            Delivery::Evals(Derive::TruncCmsb { shift_f }) => {
+                out.push(2);
+                out.extend_from_slice(&shift_f.to_le_bytes());
+            }
+            Delivery::Evals(Derive::DamgardInvSqrt) => out.push(3),
+        }
+    }
+}
+
+fn encode_contribution(out: &mut Vec<u8>, c: &SignedContribution) {
+    out.extend_from_slice(&(c.holder as u64).to_le_bytes());
+    out.extend_from_slice(&c.round.to_le_bytes());
+    out.extend_from_slice(&c.specs_digest);
+    out.extend_from_slice(&(c.values.len() as u32).to_le_bytes());
+    for v in &c.values {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend_from_slice(&c.sig.0);
+}
+
+fn encode_arrivals(out: &mut Vec<u8>, arrivals: &[SignedContribution]) {
+    out.extend_from_slice(&(arrivals.len() as u32).to_le_bytes());
+    for c in arrivals {
+        encode_contribution(out, c);
+    }
+}
+
+/// Bounds-checked cursor for [`SlashReceipt::from_bytes`].
+struct Reader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], ClusterError> {
+        let end = self.pos.checked_add(n).filter(|&e| e <= self.bytes.len());
+        let end = end.ok_or_else(|| ClusterError::Evidence("truncated slash receipt".into()))?;
+        let s = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(s)
+    }
+
+    fn u8(&mut self) -> Result<u8, ClusterError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u32(&mut self) -> Result<u32, ClusterError> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+
+    fn u64(&mut self) -> Result<u64, ClusterError> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+
+    fn usize(&mut self) -> Result<usize, ClusterError> {
+        usize::try_from(self.u64()?).map_err(|_| ClusterError::Evidence("index exceeds usize".into()))
+    }
+
+    fn arr32(&mut self) -> Result<[u8; 32], ClusterError> {
+        Ok(self.take(32)?.try_into().unwrap())
+    }
+
+    fn sig(&mut self) -> Result<Ed448Signature, ClusterError> {
+        Ok(Ed448Signature(self.take(SIGNATURE_LEN)?.try_into().unwrap()))
+    }
+
+    /// Length prefix of a list whose elements take at least `min_len` bytes each (caps allocation by input size).
+    fn count(&mut self, min_len: usize) -> Result<usize, ClusterError> {
+        let n = self.u32()? as usize;
+        if n.saturating_mul(min_len) > self.bytes.len() - self.pos {
+            return Err(ClusterError::Evidence("slash receipt list longer than its input".into()));
+        }
+        Ok(n)
+    }
+
+    fn specs(&mut self) -> Result<Vec<JobSpec>, ClusterError> {
+        let n = self.count(9)?;
+        (0..n)
+            .map(|_| {
+                let deg = self.usize()?;
+                let delivery = match self.u8()? {
+                    0 => Delivery::Slots,
+                    1 => Delivery::Evals(Derive::Identity),
+                    2 => Delivery::Evals(Derive::TruncCmsb { shift_f: self.u32()? }),
+                    3 => Delivery::Evals(Derive::DamgardInvSqrt),
+                    _ => return Err(ClusterError::Evidence("unknown delivery tag".into())),
+                };
+                Ok(JobSpec { deg, delivery })
+            })
+            .collect()
+    }
+
+    fn contribution(&mut self) -> Result<SignedContribution, ClusterError> {
+        let holder = self.usize()?;
+        let round = self.u64()?;
+        let specs_digest = self.arr32()?;
+        let n = self.count(8)?;
+        let values = (0..n).map(|_| self.u64()).collect::<Result<_, _>>()?;
+        Ok(SignedContribution {
+            holder,
+            round,
+            specs_digest,
+            values,
+            sig: self.sig()?,
+        })
+    }
+
+    fn arrivals(&mut self) -> Result<Vec<SignedContribution>, ClusterError> {
+        let n = self.count(8 + 8 + 32 + 4 + SIGNATURE_LEN)?;
+        (0..n).map(|_| self.contribution()).collect()
     }
 }
 
@@ -484,14 +810,14 @@ impl SlashReceipt {
 pub fn verify_slash_sequence(
     ctx: &PssContext,
     session_id: &[u8; 32],
-    pubkeys: &[VerifyingKey],
+    roster: &HolderRoster,
     initial_e: usize,
     receipts: &[SlashReceipt],
 ) -> bool {
     let mut convicted: BTreeSet<usize> = BTreeSet::new();
     for receipt in receipts {
         let e_rem = initial_e.saturating_sub(convicted.len());
-        if !receipt.verify(ctx, session_id, pubkeys, e_rem) {
+        if !receipt.verify(ctx, session_id, roster, e_rem) {
             return false;
         }
         convicted.insert(receipt.offender());
@@ -519,7 +845,7 @@ pub fn specs_digest(session_id: &[u8; 32], round: u64, specs: &[JobSpec]) -> [u8
     *h.finalize().as_bytes()
 }
 
-fn contribution_msg(session_id: &[u8; 32], round: u64, holder: usize, specs: &[u8; 32], values: &[u64]) -> [u8; 32] {
+fn contribution_digest(session_id: &[u8; 32], round: u64, holder: usize, specs: &[u8; 32], values: &[u64]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(DOMAIN);
     h.update(b"/contribution");
@@ -534,7 +860,7 @@ fn contribution_msg(session_id: &[u8; 32], round: u64, holder: usize, specs: &[u
     *h.finalize().as_bytes()
 }
 
-fn root_msg(session_id: &[u8; 32], round: u64, king: usize, specs: &[u8; 32], root: &[u8; 32]) -> [u8; 32] {
+fn root_digest(session_id: &[u8; 32], round: u64, king: usize, specs: &[u8; 32], root: &[u8; 32]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(DOMAIN);
     h.update(b"/root");
@@ -553,92 +879,26 @@ fn receipt_depth(receipt: &SlashReceipt) -> usize {
     }
 }
 
-fn hash_specs(h: &mut blake3::Hasher, specs: &[JobSpec]) {
-    h.update(&(specs.len() as u64).to_le_bytes());
-    for spec in specs {
-        h.update(&(spec.deg as u64).to_le_bytes());
-        match spec.delivery {
-            Delivery::Slots => h.update(&[0]),
-            Delivery::Evals(Derive::Identity) => h.update(&[1]),
-            Delivery::Evals(Derive::TruncCmsb { shift_f }) => h.update(&[2]).update(&shift_f.to_le_bytes()),
-            Delivery::Evals(Derive::DamgardInvSqrt) => h.update(&[3]),
-        };
-    }
-}
-
-fn hash_contribution(h: &mut blake3::Hasher, c: &SignedContribution) {
-    h.update(&c.round.to_le_bytes());
-    h.update(&(c.holder as u64).to_le_bytes());
-    h.update(&c.specs_digest);
-    h.update(&(c.values.len() as u64).to_le_bytes());
-    for &v in &c.values {
-        h.update(&v.to_le_bytes());
-    }
-    h.update(&c.sig.to_bytes());
-}
-
-fn hash_root(h: &mut blake3::Hasher, r: &SignedRoot) {
-    h.update(&(r.king as u64).to_le_bytes());
-    h.update(&r.round.to_le_bytes());
-    h.update(&r.specs_digest);
-    h.update(&r.root);
-    h.update(&r.sig.to_bytes());
-}
-
-fn hash_receipt_canonical(h: &mut blake3::Hasher, receipt: &SlashReceipt, depth: usize) {
-    assert!(depth <= SlashReceipt::MAX_VERIFY_DEPTH + 1, "slash receipt nesting depth exceeded");
-    match receipt {
-        SlashReceipt::HolderOffCodeword {
-            job,
-            specs,
-            contribution,
-            arrivals,
-        } => {
-            h.update(&[1u8]);
-            h.update(&(*job as u64).to_le_bytes());
-            hash_specs(h, specs);
-            hash_contribution(h, contribution);
-            h.update(&(arrivals.len() as u64).to_le_bytes());
-            for a in arrivals {
-                hash_contribution(h, a);
-            }
-        }
-        SlashReceipt::HolderEquivocation { a, b } => {
-            h.update(&[2u8]);
-            hash_contribution(h, a);
-            hash_contribution(h, b);
-        }
-        SlashReceipt::KingForgedRoot { root, specs, arrivals } => {
-            h.update(&[3u8]);
-            hash_root(h, root);
-            hash_specs(h, specs);
-            h.update(&(arrivals.len() as u64).to_le_bytes());
-            for a in arrivals {
-                hash_contribution(h, a);
-            }
-        }
-        SlashReceipt::KingFalseAccusation { accusation } => {
-            h.update(&[4u8]);
-            h.update(&(accusation.king as u64).to_le_bytes());
-            h.update(&accusation.sig.to_bytes());
-            hash_receipt_canonical(h, &accusation.receipt, depth + 1);
-        }
-    }
-}
-
-fn accusation_msg(session_id: &[u8; 32], king: usize, receipt: &SlashReceipt) -> [u8; 32] {
+fn accusation_statement(
+    session_id: &[u8; 32],
+    roster: &HolderRoster,
+    king: usize,
+    receipt: &SlashReceipt,
+) -> Option<FraudStatement> {
     let mut h = blake3::Hasher::new();
     h.update(DOMAIN);
-    h.update(b"/accusation/v2");
+    h.update(b"/accusation/v3");
     h.update(session_id);
     h.update(&(king as u64).to_le_bytes());
-    hash_receipt_canonical(&mut h, receipt, 0);
-    *h.finalize().as_bytes()
+    h.update(&receipt.to_bytes());
+    let digest = *h.finalize().as_bytes();
+    let step = u64::from_le_bytes(digest[..8].try_into().unwrap());
+    roster.statement(king, FraudKind::FalseAccusation, session_id, step, digest)
 }
 
 fn verify_contribution(
     session_id: &[u8; 32],
-    pubkeys: &[VerifyingKey],
+    roster: &HolderRoster,
     c: &SignedContribution,
     specs: Option<&[JobSpec]>,
 ) -> bool {
@@ -647,13 +907,7 @@ fn verify_contribution(
             return false;
         }
     }
-    c.holder < pubkeys.len()
-        && pubkeys[c.holder]
-            .verify(
-                &contribution_msg(session_id, c.round, c.holder, &c.specs_digest, &c.values),
-                &c.sig,
-            )
-            .is_ok()
+    c.verify(session_id, roster)
 }
 
 /// Fast canonical dot product mod `q` (lazy wrapping `u128` Mersenne fold for `M61`, else `mod_dot`).
@@ -675,11 +929,11 @@ fn fast_dot_mod(a: &[u64], b: &[u64], q: u64) -> u64 {
 }
 
 /// Verify arrival set header invariants: non-empty, large enough for `max_deg + 1 + 2 * e_budget`,
-/// single round, distinct in-bounds holders `< ctx.n`, and valid Ed25519 signatures binding `specs`.
+/// single round, distinct in-bounds holders `< ctx.n`, and valid Ed448 contribution signatures binding `specs`.
 fn verify_arrivals_set(
     ctx: &PssContext,
     session_id: &[u8; 32],
-    pubkeys: &[VerifyingKey],
+    roster: &HolderRoster,
     specs: &[JobSpec],
     arrivals: &[SignedContribution],
     e_budget: usize,
@@ -696,13 +950,10 @@ fn verify_arrivals_set(
     for c in arrivals {
         if c.round != round
             || c.holder >= ctx.n
-            || c.holder >= pubkeys.len()
             || c.values.len() != specs.len()
             || c.specs_digest != sd
             || !seen.insert(c.holder)
-            || pubkeys[c.holder]
-                .verify(&contribution_msg(session_id, c.round, c.holder, &c.specs_digest, &c.values), &c.sig)
-                .is_err()
+            || !c.verify(session_id, roster)
         {
             return false;
         }
@@ -715,12 +966,12 @@ fn verify_arrivals_set(
 fn decode_valid_arrivals(
     ctx: &PssContext,
     session_id: &[u8; 32],
-    pubkeys: &[VerifyingKey],
+    roster: &HolderRoster,
     specs: &[JobSpec],
     arrivals: &[SignedContribution],
     e_budget: usize,
 ) -> Option<Vec<Vec<u64>>> {
-    if !verify_arrivals_set(ctx, session_id, pubkeys, specs, arrivals, e_budget) {
+    if !verify_arrivals_set(ctx, session_id, roster, specs, arrivals, e_budget) {
         return None;
     }
     let (slots, _) = king_decode(ctx, arrivals[0].round, specs, arrivals).ok()?;
@@ -1215,7 +1466,7 @@ struct KingView {
     signed: Option<SignedRoot>,
 }
 
-/// A cluster session: holder keys, King rotation, fault model, and the log.
+/// A cluster session: the Ed448 committee and its directory, King rotation, fault model, and the log.
 pub struct ClusterSession {
     pub ctx: PssContext,
     pub geo: ClusterGeometry,
@@ -1226,8 +1477,9 @@ pub struct ClusterSession {
     /// Preprocessing rounds, traffic and convictions.
     pub offline_log: ClusterLog,
     session_id: [u8; 32],
-    keys: Vec<SigningKey>,
-    pubkeys: Vec<VerifyingKey>,
+    keys: Vec<Ed448SigningKey>,
+    directory: EpochDirectory,
+    roster: HolderRoster,
     schedule: KingSchedule,
     /// Convicted nodes: their shares are erasures and they are never King again.
     convicted: BTreeSet<usize>,
@@ -1247,22 +1499,32 @@ impl fmt::Debug for ClusterSession {
 }
 
 impl ClusterSession {
-    /// New `M61` session. Holder signing keys are derived from `session_seed` for simulation; a deployment
-    /// registers each holder's own key instead.
+    /// New `M61` session. Member `i`'s 57-byte Ed448 seed is derived from `session_seed` for simulation and
+    /// bound into an [`EpochDirectory`] (epoch `0`, ASN = vendor) whose descriptors carry both
+    /// `ROLE_FOUNTAIN_HOLDER` and `ROLE_FOUNTAIN_KING`; a deployment draws the roster from the live directory
+    /// instead.
     pub fn new_m61(geo: ClusterGeometry, vendors: VendorDiversity, session_seed: [u8; 32]) -> Result<Self, ClusterError> {
         geo.validate()?;
         vendors.check(&geo)?;
         let ctx = PssContext::new_m61(geo.n, geo.l, geo.t);
         let session_id = *blake3::keyed_hash(&session_seed, b"DRG-SF-CLUSTER-session-id").as_bytes();
-        let keys: Vec<SigningKey> = (0..geo.n)
+        let seeds = (0..geo.n)
             .map(|i| {
                 let mut h = blake3::Hasher::new_keyed(&session_seed);
                 h.update(b"DRG-SF-CLUSTER-holder-key");
                 h.update(&(i as u64).to_le_bytes());
-                SigningKey::from_bytes(h.finalize().as_bytes())
+                let mut seed = [0u8; SECRET_KEY_LEN];
+                h.finalize_xof().fill(&mut seed);
+                seed
             })
             .collect();
-        let pubkeys = keys.iter().map(SigningKey::verifying_key).collect();
+        let committee = SimulatedCommittee::derive(
+            0,
+            seeds,
+            |i| vendors.vendor_of[i],
+            ROLE_FOUNTAIN_HOLDER | ROLE_FOUNTAIN_KING,
+        )
+        .map_err(|e| ClusterError::Geometry(format!("committee directory: {e}")))?;
         Ok(Self {
             ctx,
             geo,
@@ -1271,8 +1533,9 @@ impl ClusterSession {
             log: ClusterLog::default(),
             offline_log: ClusterLog::default(),
             session_id,
-            keys,
-            pubkeys,
+            keys: committee.keys,
+            directory: committee.directory,
+            roster: committee.roster,
             schedule: KingSchedule::new(&session_id, geo.n),
             convicted: BTreeSet::new(),
             round: 0,
@@ -1297,8 +1560,14 @@ impl ClusterSession {
         &self.session_id
     }
 
-    pub fn pubkeys(&self) -> &[VerifyingKey] {
-        &self.pubkeys
+    /// Index-ordered Ed448 roster every receipt verifies against.
+    pub fn roster(&self) -> &HolderRoster {
+        &self.roster
+    }
+
+    /// The epoch directory the roster is drawn from.
+    pub fn directory(&self) -> &EpochDirectory {
+        &self.directory
     }
 
     pub fn convicted(&self) -> &BTreeSet<usize> {
@@ -1331,15 +1600,25 @@ impl ClusterSession {
         }
     }
 
+    fn sign_accusation(&self, king: usize, receipt: SlashReceipt) -> SignedAccusation {
+        let stmt = accusation_statement(&self.session_id, &self.roster, king, &receipt).expect("King in roster");
+        SignedAccusation {
+            king,
+            sig: stmt.sign(&self.keys[king]),
+            receipt: Box::new(receipt),
+        }
+    }
+
     fn sign_contribution(&self, round: u64, holder: usize, specs: [u8; 32], values: Vec<u64>) -> SignedContribution {
-        let sig = self.keys[holder].sign(&contribution_msg(&self.session_id, round, holder, &specs, &values));
-        SignedContribution {
+        let mut c = SignedContribution {
             holder,
             round,
             specs_digest: specs,
             values,
-            sig,
-        }
+            sig: Ed448Signature([0; SIGNATURE_LEN]),
+        };
+        c.sig = c.statement(&self.session_id, &self.roster).expect("holder in roster").sign(&self.keys[holder]);
+        c
     }
 
     /// What holder `i` signs for the King at hedge position `pos`.
@@ -1375,7 +1654,7 @@ impl ClusterSession {
     }
 
     /// Run King `king` (hedge position `pos`) on its fastest sufficient arrival set, reusing `base_contribs`
-    /// for all non-equivocating holders so Ed25519 signing runs once per live holder per round instead of `hedge` times.
+    /// for all non-equivocating holders so Ed448 signing runs once per live holder per round instead of `hedge` times.
     #[allow(clippy::too_many_arguments)]
     fn run_king(
         &self,
@@ -1420,14 +1699,14 @@ impl ClusterSession {
             slots[0][0] = (slots[0][0] + delta % self.ctx.q) % self.ctx.q;
         }
         let broadcast = Broadcast::build(&self.ctx, &self.session_id, round, specs, &slots);
-        let sig = self.keys[king].sign(&root_msg(&self.session_id, round, king, &sd, &broadcast.root));
-        let signed = SignedRoot {
+        let mut signed = SignedRoot {
             king,
             round,
             specs_digest: sd,
             root: broadcast.root,
-            sig,
+            sig: Ed448Signature([0; SIGNATURE_LEN]),
         };
+        signed.sig = signed.statement(&self.session_id, &self.roster).expect("King in roster").sign(&self.keys[king]);
         Ok(KingView {
             king,
             arrivals,
@@ -1519,7 +1798,7 @@ impl ClusterSession {
         self.log.rounds += 1;
         self.log.openings += jobs.len();
         self.log.words_up_per_holder += words_per_round * self.geo.hedge;
-        self.log.overhead_bytes_per_holder += 64 * self.geo.hedge;
+        self.log.overhead_bytes_per_holder += SIGNATURE_LEN * self.geo.hedge;
 
         // Agreement loop: replace unresponsive Kings, resolve disagreements by public recomputation.
         let accepted: Broadcast = loop {
@@ -1536,7 +1815,7 @@ impl ClusterSession {
                         | KingBehavior::EquivocateDelivery { .. }
                         | KingBehavior::FalseBlame { .. }))
                     .find_map(|v| {
-                        decode_valid_arrivals(&self.ctx, &self.session_id, &self.pubkeys, &specs, &v.arrivals, e_rem)
+                        decode_valid_arrivals(&self.ctx, &self.session_id, &self.roster, &specs, &v.arrivals, e_rem)
                             .map(|slots| (slots, v.arrivals.clone()))
                     });
                 self.log.rounds += 1;
@@ -1557,7 +1836,7 @@ impl ClusterSession {
                         }
                     }
                     for receipt in forgers {
-                        debug_assert!(receipt.verify(&self.ctx, &self.session_id, &self.pubkeys, e_rem));
+                        debug_assert!(receipt.verify(&self.ctx, &self.session_id, &self.roster, e_rem));
                         self.convict(receipt);
                     }
                     views.retain(|v| v.signed.as_ref().is_some_and(|s| s.root == canon.root));
@@ -1598,7 +1877,7 @@ impl ClusterSession {
             self.log.rounds += 1;
             self.log.failover_rounds += 1;
             self.log.words_up_per_holder += words_per_round * fresh.len();
-            self.log.overhead_bytes_per_holder += 64 * fresh.len();
+            self.log.overhead_bytes_per_holder += SIGNATURE_LEN * fresh.len();
             for k in fresh {
                 let pos = views.len();
                 views.push(self.run_king(round, k, pos, sd, &specs, &honest, &base_contribs, need)?);
@@ -1725,21 +2004,16 @@ impl ClusterSession {
             if self.convicted.contains(&receipt.offender()) && seen_offenders.contains(&receipt.offender()) {
                 continue;
             }
-            if receipt.verify(&self.ctx, &self.session_id, &self.pubkeys, e_rem) {
+            if receipt.verify(&self.ctx, &self.session_id, &self.roster, e_rem) {
                 seen_offenders.insert(receipt.offender());
                 if !self.convicted.contains(&receipt.offender()) {
                     self.convict(receipt);
                 }
             } else {
                 self.log.rejected_accusations += 1;
-                let msg = accusation_msg(&self.session_id, king, &receipt);
-                let accusation = SignedAccusation {
-                    king,
-                    sig: self.keys[king].sign(&msg),
-                    receipt: Box::new(receipt),
-                };
+                let accusation = self.sign_accusation(king, receipt);
                 let counter = SlashReceipt::KingFalseAccusation { accusation };
-                if counter.verify(&self.ctx, &self.session_id, &self.pubkeys, e_rem) && !self.convicted.contains(&king) {
+                if counter.verify(&self.ctx, &self.session_id, &self.roster, e_rem) && !self.convicted.contains(&king) {
                     self.convict(counter);
                 }
             }
@@ -1856,7 +2130,7 @@ mod tests {
         assert!(convicted.contains(&4) && convicted.contains(&11), "liars convicted: {convicted:?}");
         assert!(convicted.contains(&20), "equivocator convicted: {convicted:?}");
         for r in &s.log.slashes {
-            assert!(r.verify(&s.ctx, s.session_id(), s.pubkeys(), g.e));
+            assert!(r.verify(&s.ctx, s.session_id(), s.roster(), g.e));
         }
         assert_eq!(s.log.failover_rounds, 0);
 
@@ -1897,7 +2171,7 @@ mod tests {
                     KingBehavior::Forge { .. } => {
                         assert_eq!(s.log.convicted(), vec![bad], "forger convicted");
                         assert!(matches!(s.log.slashes[0], SlashReceipt::KingForgedRoot { .. }));
-                        assert!(s.log.slashes[0].verify(&s.ctx, s.session_id(), s.pubkeys(), g.e));
+                        assert!(s.log.slashes[0].verify(&s.ctx, s.session_id(), s.roster(), g.e));
                         assert!(s.evicted_kings().contains(&bad));
                         // Re-interpreting the round under another job list does not verify: the signed root
                         // binds the specs digest.
@@ -1909,7 +2183,7 @@ mod tests {
                                 specs: fake.clone(),
                                 arrivals: arrivals.clone(),
                             };
-                            assert!(!framed.verify(&s.ctx, s.session_id(), s.pubkeys(), g.e));
+                            assert!(!framed.verify(&s.ctx, s.session_id(), s.roster(), g.e));
                             let honest_holder = arrivals[0].clone();
                             let framed_holder = SlashReceipt::HolderOffCodeword {
                                 job: 0,
@@ -1917,14 +2191,14 @@ mod tests {
                                 contribution: honest_holder.clone(),
                                 arrivals: arrivals.clone(),
                             };
-                            assert!(!framed_holder.verify(&s.ctx, s.session_id(), s.pubkeys(), g.e));
+                            assert!(!framed_holder.verify(&s.ctx, s.session_id(), s.roster(), g.e));
                             let honest_specs = SlashReceipt::HolderOffCodeword {
                                 job: 0,
                                 specs: specs.clone(),
                                 contribution: honest_holder,
                                 arrivals: arrivals.clone(),
                             };
-                            assert!(!honest_specs.verify(&s.ctx, s.session_id(), s.pubkeys(), g.e), "honest holder");
+                            assert!(!honest_specs.verify(&s.ctx, s.session_id(), s.roster(), g.e), "honest holder");
                         }
                     }
                     KingBehavior::Withhold => {
@@ -2043,7 +2317,7 @@ mod tests {
             arrivals: r1_contribs.clone(),
         };
         assert!(
-            !forged_cross_round.verify(&s.ctx, &s.session_id, &s.pubkeys, g.e),
+            !forged_cross_round.verify(&s.ctx, &s.session_id, &s.roster, g.e),
             "cross-round framing receipt MUST NOT verify!"
         );
         let honest_same_round = SlashReceipt::HolderOffCodeword {
@@ -2052,7 +2326,7 @@ mod tests {
             contribution: r1_contribs[0].clone(),
             arrivals: r1_contribs.clone(),
         };
-        assert!(!honest_same_round.verify(&s.ctx, &s.session_id, &s.pubkeys, g.e));
+        assert!(!honest_same_round.verify(&s.ctx, &s.session_id, &s.roster, g.e));
 
         // Out-of-range (>= M61) Byzantine contribution in round 1 MUST be blamed cleanly without corrupting decode.
         let mut oob_arrivals = r1_contribs.clone();
@@ -2068,21 +2342,146 @@ mod tests {
             arrivals: oob_arrivals.clone(),
         };
         assert!(
-            oob_receipt.verify(&s.ctx, &s.session_id, &s.pubkeys, g.e),
+            oob_receipt.verify(&s.ctx, &s.session_id, &s.roster, g.e),
             "OOB >= M61 contribution must verify as a valid HolderOffCodeword slash receipt"
         );
 
         // Verify KingFalseAccusation with canonical binary accusation digest catches the cross-round framer.
         let bad_king = 1usize;
-        let msg = accusation_msg(&s.session_id, bad_king, &forged_cross_round);
-        let acc = SignedAccusation {
-            king: bad_king,
-            sig: s.keys[bad_king].sign(&msg),
-            receipt: Box::new(forged_cross_round),
-        };
+        let acc = s.sign_accusation(bad_king, forged_cross_round);
         let counter = SlashReceipt::KingFalseAccusation { accusation: acc };
-        assert!(counter.verify(&s.ctx, &s.session_id, &s.pubkeys, g.e));
-        assert!(verify_slash_sequence(&s.ctx, &s.session_id, &s.pubkeys, g.e, &[oob_receipt, counter]));
+        assert!(counter.verify(&s.ctx, &s.session_id, &s.roster, g.e));
+        assert!(verify_slash_sequence(&s.ctx, &s.session_id, &s.roster, g.e, &[oob_receipt, counter]));
         let _ = (sec0, deg1);
+    }
+
+    /// Round-trip `receipt` through its `FraudProofEnvelope` wire bytes and check that every tamper fails.
+    fn check_envelope(s: &ClusterSession, receipt: &SlashReceipt, kind: FraudKind, e: usize) {
+        let (sid, roster) = (s.session_id(), s.roster());
+        assert!(receipt.verify(&s.ctx, sid, roster, e), "{receipt:?}");
+        let env = receipt.to_fraud_envelope(sid, roster).unwrap();
+        let env = FraudProofEnvelope::from_bytes(&env.to_bytes()).unwrap();
+        env.verify().unwrap_or_else(|err| panic!("{kind:?} envelope: {err}"));
+        assert_eq!(env.stmt_a.kind, kind);
+        assert_eq!(env.stmt_a.session_id, *sid);
+        assert_eq!(env.stmt_a.epoch, roster.epoch());
+        assert_eq!(env.stmt_a.accused_operator, roster.member(receipt.offender()).unwrap().operator);
+        let back = SlashReceipt::from_fraud_envelope(&env, sid, roster).unwrap();
+        assert_eq!(&back, receipt);
+        assert!(back.verify(&s.ctx, sid, roster, e));
+
+        let mut t = env.clone();
+        t.stmt_a.payload_digest[3] ^= 1;
+        assert!(t.verify().is_err(), "payload digest tamper");
+        assert!(SlashReceipt::from_fraud_envelope(&t, sid, roster).is_err());
+        let mut t = env.clone();
+        t.sig_a.0[60] ^= 1;
+        assert!(t.verify().is_err(), "signature tamper");
+        let other = (receipt.offender() + 1) % roster.len();
+        let t = FraudProofEnvelope {
+            accused_pk: roster.member(other).unwrap().pk,
+            ..env.clone()
+        };
+        assert!(t.verify().is_err(), "accused pk swap");
+        let t = FraudProofEnvelope {
+            pq_root: roster.member(other).unwrap().pq_root,
+            ..env.clone()
+        };
+        assert!(t.verify().is_err(), "pq root swap");
+        // Every sampled aux byte flip either breaks the envelope binding or the in-protocol conviction.
+        let len = env.aux_evidence.len();
+        for pos in (0..len).step_by(len / 48 + 1).chain([len - 1]) {
+            let mut t = env.clone();
+            t.aux_evidence[pos] ^= 0x10;
+            let r = SlashReceipt::from_fraud_envelope(&t, sid, roster);
+            assert!(r.map_or(true, |r| !r.verify(&s.ctx, sid, roster, e)), "aux flip at {pos} of {len}");
+        }
+    }
+
+    #[test]
+    fn cluster_slash_receipts_export_verifying_ed448_fraud_envelopes() {
+        let g = geo();
+        let s = session(g, g.n as u32, 0xE4);
+        let mut rng = FountainRng::new(0xE448);
+        let (_, sh, degs) = random_jobs(&s.ctx, 2, &mut rng);
+        let specs: Vec<JobSpec> = degs.iter().map(|&deg| JobSpec { deg, delivery: Delivery::Slots }).collect();
+        let need = degs.iter().copied().max().unwrap() + 1 + 2 * g.e;
+        let sd = specs_digest(&s.session_id, 3, &specs);
+        let honest = |i: usize| vec![sh[0][i], sh[1][i]];
+        let mut arrivals: Vec<SignedContribution> = (0..need).map(|i| s.sign_contribution(3, i, sd, honest(i))).collect();
+        let lie = s.sign_contribution(3, 0, sd, vec![m61_add(sh[0][0], 1), sh[1][0]]);
+        let truthful = arrivals[0].clone();
+        arrivals[0] = lie.clone();
+
+        // HolderOffCodeword: attribution in the envelope, conviction from aux_evidence.
+        let off = SlashReceipt::HolderOffCodeword {
+            job: 0,
+            specs: specs.clone(),
+            contribution: lie.clone(),
+            arrivals: arrivals.clone(),
+        };
+        check_envelope(&s, &off, FraudKind::OffCodewordShare, g.e);
+
+        // HolderEquivocation: self-contained `verify_equivocation` over the two signed contributions.
+        let eq = SlashReceipt::HolderEquivocation { a: truthful.clone(), b: lie.clone() };
+        check_envelope(&s, &eq, FraudKind::OffCodewordShare, g.e);
+        let env = eq.to_fraud_envelope(&s.session_id, &s.roster).unwrap();
+        let (stmt_b, sig_b) = env.equivocation_b.unwrap();
+        let pk = s.roster.member(0).unwrap().pk;
+        assert!(dregg_id::slash::verify_equivocation(&pk, &env.stmt_a, &env.sig_a, &stmt_b, &sig_b).is_ok());
+        let mut t = env.clone();
+        t.equivocation_b = Some((env.stmt_a, env.sig_a));
+        assert!(t.verify().is_err(), "same digest is not an equivocation");
+        let mut t = env.clone();
+        t.equivocation_b.as_mut().unwrap().1 .0[7] ^= 1;
+        assert!(t.verify().is_err(), "second signature tamper");
+        let mut t = env.clone();
+        t.equivocation_b = None;
+        assert!(t.verify().is_ok(), "one statement alone is only attribution");
+        assert!(SlashReceipt::from_fraud_envelope(&t, &s.session_id, &s.roster).is_err());
+        // An honest holder's contributions to two rounds never pair up as an equivocation.
+        let sd4 = specs_digest(&s.session_id, 4, &specs);
+        let next = s.sign_contribution(4, 0, sd4, honest(0));
+        let cross = SlashReceipt::HolderEquivocation { a: truthful.clone(), b: next.clone() };
+        assert!(!cross.verify(&s.ctx, &s.session_id, &s.roster, g.e));
+        let cross_env = cross.to_fraud_envelope(&s.session_id, &s.roster).unwrap();
+        assert_eq!(cross_env.verify(), Err(dregg_id::IdError::EquivocationContextMismatch));
+
+        // KingFalseAccusation over a framing receipt against honest holder 1.
+        let framed = SlashReceipt::HolderOffCodeword {
+            job: 0,
+            specs: specs.clone(),
+            contribution: arrivals[1].clone(),
+            arrivals: arrivals.clone(),
+        };
+        assert!(!framed.verify(&s.ctx, &s.session_id, &s.roster, g.e));
+        let false_acc = SlashReceipt::KingFalseAccusation { accusation: s.sign_accusation(5, framed) };
+        check_envelope(&s, &false_acc, FraudKind::FalseAccusation, g.e);
+        // Two honest accusations by one King in one round are distinct statements, never an equivocation.
+        let a1 = s.sign_accusation(5, off.clone());
+        let a2 = s.sign_accusation(5, eq.clone());
+        let (st1, st2) = (a1.statement(&s.session_id, &s.roster).unwrap(), a2.statement(&s.session_id, &s.roster).unwrap());
+        let pk5 = s.roster.member(5).unwrap().pk;
+        assert!(dregg_id::slash::verify_equivocation(&pk5, &st1, &a1.sig, &st2, &a2.sig).is_err());
+
+        // KingForgedRoot from a live forging King.
+        let mut s2 = session(g, 11, 3);
+        let kings = s2.schedule.hedge_set(0, 2, &s2.vendors, &BTreeSet::new());
+        s2.faults[kings[0]].king = KingBehavior::Forge { delta: 1 << 40 };
+        let (_, shares, degs2) = random_jobs(&s2.ctx, 3, &mut rng);
+        open_all(&mut s2, &shares, &degs2).unwrap();
+        let forged = s2.log.slashes.iter().find(|r| matches!(r, SlashReceipt::KingForgedRoot { .. })).unwrap().clone();
+        check_envelope(&s2, &forged, FraudKind::ForgedKingRoot, g.e);
+        // A receipt exported under one session does not decode against another session's roster.
+        let env = forged.to_fraud_envelope(s2.session_id(), s2.roster()).unwrap();
+        assert!(SlashReceipt::from_fraud_envelope(&env, s.session_id(), s.roster()).is_err());
+
+        // Codec rejects truncation and trailing bytes.
+        let bytes = off.to_bytes();
+        assert_eq!(SlashReceipt::from_bytes(&bytes).unwrap(), off);
+        assert!(SlashReceipt::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+        let mut long = bytes.clone();
+        long.push(0);
+        assert!(SlashReceipt::from_bytes(&long).is_err());
     }
 }

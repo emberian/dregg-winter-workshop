@@ -12,11 +12,11 @@ use core::slice;
 use sha2::{Digest as Sha2Digest, Sha256, Sha512};
 
 use crate::col_dispute::{ptq1_0_encode, ptq1_0_trit, ptq1_block_leaf_hash, PTQ1_BLOCK_BYTES, TILE};
-use crate::ed25519_strict::{
-    ed25519_is_on_curve, ed25519_keypair_from_seed, ed25519_pk_to_montgomery, ed25519_sign,
-    verify_ed25519_strict, x25519_mul, x25519_public_key,
+use crate::ed448_strict::{
+    ed448_is_valid_pk, ed448_pubkey_from_seed, ed448_sign, verify_ed448_strict, x448_mul,
+    x448_public_key, PUBLIC_KEY_LEN, SECRET_KEY_LEN, SIGNATURE_LEN, X448_LEN,
 };
-use crate::erasure::{ErasureReceipt, ErasureReject, ErasureScope};
+use crate::erasure::{ErasureReceipt, ErasureReject, ErasureScope, MAX_CUSTODIANS, MIN_CUSTODIANS};
 use crate::fp61::Prime;
 use crate::keccak::{
     keccak_p12, keccak_perm_count, node_hash, reset_keccak_perm_count, turboshake256, Digest,
@@ -238,121 +238,100 @@ pub unsafe extern "C" fn wasm_field_stream_draws(
 }
 
 // -------------------------------------------------------------------------------------------------
-// Ed25519 / X25519 / ErasureReceipt
+// Ed448 / X448 / ErasureReceipt
 // -------------------------------------------------------------------------------------------------
 
-#[no_mangle]
-pub unsafe extern "C" fn wasm_ed25519_is_on_curve(pk32: *const u8) -> u32 {
-    let b: &[u8; 32] = slice::from_raw_parts(pk32, 32).try_into().unwrap();
-    u32::from(ed25519_is_on_curve(b))
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn wasm_ed25519_keypair_from_seed(
-    seed32: *const u8,
-    pk32_out: *mut u8,
-    x25519_sk32_out: *mut u8,
-) {
-    let seed: &[u8; 32] = slice::from_raw_parts(seed32, 32).try_into().unwrap();
-    let (pk, sk) = ed25519_keypair_from_seed(seed);
-    slice::from_raw_parts_mut(pk32_out, 32).copy_from_slice(&pk);
-    slice::from_raw_parts_mut(x25519_sk32_out, 32).copy_from_slice(&sk);
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn wasm_ed25519_sign(
-    seed32: *const u8,
-    msg_ptr: *const u8,
-    msg_len: usize,
-    sig64_out: *mut u8,
-) {
-    let seed: &[u8; 32] = slice::from_raw_parts(seed32, 32).try_into().unwrap();
-    let msg = if msg_len == 0 {
+#[inline]
+unsafe fn msg_slice<'a>(msg_ptr: *const u8, msg_len: usize) -> &'a [u8] {
+    if msg_len == 0 {
         &[]
     } else {
         slice::from_raw_parts(msg_ptr, msg_len)
-    };
-    let sig = ed25519_sign(seed, msg);
-    slice::from_raw_parts_mut(sig64_out, 64).copy_from_slice(&sig);
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn wasm_ed25519_verify_strict(
-    pk32: *const u8,
-    msg_ptr: *const u8,
-    msg_len: usize,
-    sig64: *const u8,
-) -> u32 {
-    let pk: &[u8; 32] = slice::from_raw_parts(pk32, 32).try_into().unwrap();
-    let msg = if msg_len == 0 {
-        &[]
-    } else {
-        slice::from_raw_parts(msg_ptr, msg_len)
-    };
-    let sig: &[u8; 64] = slice::from_raw_parts(sig64, 64).try_into().unwrap();
-    u32::from(verify_ed25519_strict(pk, msg, sig).is_ok())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn wasm_ed25519_pk_to_montgomery(pk32: *const u8, u32_out: *mut u8) -> u32 {
-    let pk: &[u8; 32] = slice::from_raw_parts(pk32, 32).try_into().unwrap();
-    match ed25519_pk_to_montgomery(pk) {
-        Some(u) => {
-            slice::from_raw_parts_mut(u32_out, 32).copy_from_slice(&u);
-            1
-        }
-        None => 0,
     }
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn wasm_x25519_public_key(sk32: *const u8, pk32_out: *mut u8) {
-    let sk: &[u8; 32] = slice::from_raw_parts(sk32, 32).try_into().unwrap();
-    let pk = x25519_public_key(sk);
-    slice::from_raw_parts_mut(pk32_out, 32).copy_from_slice(&pk);
+pub unsafe extern "C" fn wasm_ed448_is_valid_pk(pk57: *const u8) -> u32 {
+    let pk: &[u8; PUBLIC_KEY_LEN] = slice::from_raw_parts(pk57, PUBLIC_KEY_LEN).try_into().unwrap();
+    u32::from(ed448_is_valid_pk(pk))
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn wasm_x25519_mul(
-    sk32: *const u8,
-    u32_in: *const u8,
-    shared32_out: *mut u8,
+pub unsafe extern "C" fn wasm_ed448_pubkey_from_seed(seed57: *const u8, pk57_out: *mut u8) {
+    let seed: &[u8; SECRET_KEY_LEN] = slice::from_raw_parts(seed57, SECRET_KEY_LEN).try_into().unwrap();
+    slice::from_raw_parts_mut(pk57_out, PUBLIC_KEY_LEN).copy_from_slice(&ed448_pubkey_from_seed(seed));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_ed448_sign(
+    seed57: *const u8,
+    msg_ptr: *const u8,
+    msg_len: usize,
+    sig114_out: *mut u8,
+) {
+    let seed: &[u8; SECRET_KEY_LEN] = slice::from_raw_parts(seed57, SECRET_KEY_LEN).try_into().unwrap();
+    let sig = ed448_sign(seed, msg_slice(msg_ptr, msg_len));
+    slice::from_raw_parts_mut(sig114_out, SIGNATURE_LEN).copy_from_slice(&sig);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_ed448_verify_strict(
+    pk57: *const u8,
+    msg_ptr: *const u8,
+    msg_len: usize,
+    sig114: *const u8,
 ) -> u32 {
-    let sk: &[u8; 32] = slice::from_raw_parts(sk32, 32).try_into().unwrap();
-    let u: &[u8; 32] = slice::from_raw_parts(u32_in, 32).try_into().unwrap();
-    match x25519_mul(sk, u) {
+    let pk: &[u8; PUBLIC_KEY_LEN] = slice::from_raw_parts(pk57, PUBLIC_KEY_LEN).try_into().unwrap();
+    let sig: &[u8; SIGNATURE_LEN] = slice::from_raw_parts(sig114, SIGNATURE_LEN).try_into().unwrap();
+    u32::from(verify_ed448_strict(pk, msg_slice(msg_ptr, msg_len), sig).is_ok())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_x448_public_key(sk56: *const u8, pk56_out: *mut u8) {
+    let sk: &[u8; X448_LEN] = slice::from_raw_parts(sk56, X448_LEN).try_into().unwrap();
+    slice::from_raw_parts_mut(pk56_out, X448_LEN).copy_from_slice(&x448_public_key(sk));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_x448_mul(sk56: *const u8, u56_in: *const u8, shared56_out: *mut u8) -> u32 {
+    let sk: &[u8; X448_LEN] = slice::from_raw_parts(sk56, X448_LEN).try_into().unwrap();
+    let u: &[u8; X448_LEN] = slice::from_raw_parts(u56_in, X448_LEN).try_into().unwrap();
+    match x448_mul(sk, u) {
         Some(sh) => {
-            slice::from_raw_parts_mut(shared32_out, 32).copy_from_slice(&sh);
+            slice::from_raw_parts_mut(shared56_out, X448_LEN).copy_from_slice(&sh);
             1
         }
         None => 0,
     }
 }
 
+/// Verifies an `N`-custodian attested erasure receipt. `cust_ptr` holds `n_custodians` 57-byte
+/// Ed448 keys and `prev_ptr` holds `n_custodians` 32-byte previous state commits; `n_custodians`
+/// must equal the receipt's encoded `N`.
 #[no_mangle]
 pub unsafe extern "C" fn wasm_verify_erasure_receipt(
     receipt_ptr: *const u8,
     receipt_len: usize,
     program32: *const u8,
     job_id: u64,
-    cust96: *const u8,
-    prev96: *const u8,
+    n_custodians: usize,
+    cust_ptr: *const u8,
+    prev_ptr: *const u8,
     settlement_bind: u8,
 ) -> u32 {
+    if !(MIN_CUSTODIANS..=MAX_CUSTODIANS).contains(&n_custodians) {
+        return 1;
+    }
     let raw = slice::from_raw_parts(receipt_ptr, receipt_len);
     let program: [u8; 32] = slice::from_raw_parts(program32, 32).try_into().unwrap();
-    let cust_raw = slice::from_raw_parts(cust96, 96);
-    let prev_raw = slice::from_raw_parts(prev96, 96);
-    let cust: [[u8; 32]; 3] = [
-        cust_raw[0..32].try_into().unwrap(),
-        cust_raw[32..64].try_into().unwrap(),
-        cust_raw[64..96].try_into().unwrap(),
-    ];
-    let prev: [[u8; 32]; 3] = [
-        prev_raw[0..32].try_into().unwrap(),
-        prev_raw[32..64].try_into().unwrap(),
-        prev_raw[64..96].try_into().unwrap(),
-    ];
+    let cust: Vec<[u8; PUBLIC_KEY_LEN]> = slice::from_raw_parts(cust_ptr, n_custodians * PUBLIC_KEY_LEN)
+        .chunks_exact(PUBLIC_KEY_LEN)
+        .map(|c| c.try_into().unwrap())
+        .collect();
+    let prev: Vec<[u8; 32]> = slice::from_raw_parts(prev_ptr, n_custodians * 32)
+        .chunks_exact(32)
+        .map(|c| c.try_into().unwrap())
+        .collect();
     let scope = ErasureScope { program, job_id };
     let res = ErasureReceipt::from_bytes(raw).and_then(|r| {
         if settlement_bind != 0 {

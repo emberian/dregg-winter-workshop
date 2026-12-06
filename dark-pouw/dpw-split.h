@@ -57,6 +57,7 @@ struct wire_out {
     void u64(uint64_t v) { raw(&v, 8); }
     void f64(double v) { raw(&v, 8); }
     void dig(const digest & d) { raw(d.data(), d.size()); }
+    void pk(const ed448_pub & k) { raw(k.data(), k.size()); }
     void str(const std::string & s) { u32((uint32_t) s.size()); raw(s.data(), s.size()); }
     // n values of `bits` bits each, LSB first (two's complement values are truncated to `bits`)
     void packed(const uint64_t * v, size_t n, int bits);
@@ -73,6 +74,7 @@ struct wire_in {
     uint64_t u64() { uint64_t v = 0; raw(&v, 8); return v; }
     double f64() { double v = 0; raw(&v, 8); return v; }
     digest dig() { digest d{}; raw(d.data(), d.size()); return d; }
+    ed448_pub pk() { ed448_pub k{}; raw(k.data(), k.size()); return k; }
     std::string str();
     bool packed(uint64_t * out, size_t n, int bits);
 };
@@ -155,7 +157,7 @@ struct miner_options {
     bool verbose = false;
     dead_drop_store * drop = nullptr; // serve the dead-drop messages from this board
     // Worker identity & accountability (signed WorkerReceipt + bounded Y ring buffer).
-    std::shared_ptr<worker_identity> identity;       // null -> generate an ephemeral Ed25519 keypair
+    std::shared_ptr<worker_identity> identity;       // null -> generate an ephemeral Ed448 keypair
     bool has_manifest_root = false;                  // when true, embed manifest_root in every receipt
     digest manifest_root{};
     size_t y_ring_size = 64;                         // last N Y matrices retained for MSG_OPEN_Y_COL (0 disables)

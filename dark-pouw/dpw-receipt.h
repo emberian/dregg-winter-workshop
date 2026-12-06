@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-// Ed25519 worker identity, canonical signed WorkerReceipt, column-oriented SHA-256
+// Ed448 worker identity, canonical signed WorkerReceipt, column-oriented SHA-256
 // Merkle commitments over Y = B_in W mod q, and bounded ring-buffer retention of
 // recent Y matrices for challenge openings.
 //
 // Wire layout and cryptographic semantics match hfhss/crates/dark-pouw/src/stream_reinspire.rs
-// and ed25519-dalek::VerifyingKey::verify_strict byte-for-byte.
+// and dregg_id::ed448 (strict RFC 8032 Ed448, empty context) byte-for-byte.
 #pragma once
 
 #include "stream-reinspire.h"
@@ -19,11 +19,15 @@
 
 namespace dpw {
 
-using ed25519_sig = std::array<uint8_t, 64>;
+using ed448_pub = std::array<uint8_t, 57>;
+using ed448_sig = std::array<uint8_t, 114>;
+using ed448_seed = std::array<uint8_t, 57>;
 
-// SHA-256 and SHA-512 primitives (OpenSSL EVP on Linux/POSIX, CommonCrypto on Apple).
+// SHA-256 (OpenSSL EVP on Linux/POSIX, CommonCrypto on Apple).
 digest sha256_bytes(const void * data, size_t len);
-std::array<uint8_t, 64> sha512_bytes(const void * data, size_t len);
+
+// SHAKE256 (FIPS 202) extendable output.
+void shake256(const void * data, size_t len, uint8_t * out, size_t out_len);
 
 // Incremental SHA-256 helper for structured domain-separated hashes.
 class sha256_hasher {
@@ -45,16 +49,17 @@ class sha256_hasher {
     state * st = nullptr;
 };
 
-// Strict RFC 8032 Ed25519 primitives (matching ed25519-dalek::VerifyingKey::verify_strict:
-// rejects non-canonical point encodings, small-order A or R, and non-canonical S >= L).
-digest ed25519_pubkey_from_seed(const digest & seed);
-ed25519_sig ed25519_sign(const digest & seed, const void * msg, size_t msg_len);
-bool ed25519_verify_strict(const digest & pubkey, const void * msg, size_t msg_len, const ed25519_sig & sig);
+// Strict RFC 8032 Ed448 with the empty context, matching dregg_id::ed448::Ed448VerifyingKey::verify_strict:
+// rejects S >= L (and a nonzero sig[113]), non-canonical point encodings (y >= p, nonzero low seven bits of byte 56,
+// x = 0 with the sign bit set), and small-order A or R ([4] P = identity); accepts iff [4] S B = [4] R + [4 k] A.
+ed448_pub ed448_pubkey_from_seed(const ed448_seed & seed);
+ed448_sig ed448_sign(const ed448_seed & seed, const void * msg, size_t msg_len);
+bool ed448_verify_strict(const ed448_pub & pubkey, const void * msg, size_t msg_len, const ed448_sig & sig);
 
-// Worker Ed25519 keypair. Secret seed is volatile-zeroized on destruction.
+// Worker Ed448 keypair. Secret seed is volatile-zeroized on destruction.
 struct worker_identity {
-    digest seed{};
-    digest pubkey{};
+    ed448_seed seed{};
+    ed448_pub pubkey{};
 
     worker_identity() = default;
     worker_identity(const worker_identity &) = default;
@@ -63,13 +68,13 @@ struct worker_identity {
     worker_identity & operator=(worker_identity &&) noexcept = default;
     ~worker_identity();
 
-    static worker_identity from_seed(const digest & s);
+    static worker_identity from_seed(const ed448_seed & s);
     static bool generate(worker_identity & out, std::string & err);
-    // Loads a 32-byte raw or 64-hex-char seed from `path`, or generates and atomically writes
-    // a new 32-byte seed file with mode 0600 if `path` does not exist.
+    // Loads a 57-byte raw or 114-hex-char seed from `path`, or generates and atomically writes
+    // a new 57-byte seed file with mode 0600 if `path` does not exist.
     static bool load_or_create(const std::string & path, worker_identity & out, std::string & err);
 
-    ed25519_sig sign(const void * msg, size_t len) const;
+    ed448_sig sign(const void * msg, size_t len) const;
 };
 
 // Canonical signed execution receipt attached to worker responses.
@@ -80,12 +85,12 @@ struct worker_receipt {
     digest b_star_sha256{};
     digest y_col_merkle_root{};
     uint64_t seq = 0;
-    digest worker_pubkey{};
-    ed25519_sig signature{};
+    ed448_pub worker_pubkey{};
+    ed448_sig signature{};
 
     // 158-byte canonical signing payload ("DPW/RECEIPT/v1" || fields LE).
     std::array<uint8_t, WORKER_RECEIPT_SIGNING_BYTES> signing_bytes() const;
-    // 240-byte canonical wire encoding (fields LE || worker_pubkey || signature).
+    // 315-byte canonical wire encoding (fields LE || worker_pubkey || signature).
     std::array<uint8_t, WORKER_RECEIPT_WIRE_BYTES> to_bytes() const;
     static bool from_bytes(const uint8_t * data, size_t len, worker_receipt & out);
 
@@ -156,6 +161,8 @@ class y_ring_buffer {
 
 // Hex encoding / decoding helpers for CLI flags and logging.
 std::string hex_encode(const uint8_t * data, size_t len);
+// Exactly 2 n hex digits (optionally 0x-prefixed) into out[0..n).
+bool parse_hex(const std::string & hex, uint8_t * out, size_t n);
 bool parse_hex32(const std::string & hex, digest & out);
 
 } // namespace dpw

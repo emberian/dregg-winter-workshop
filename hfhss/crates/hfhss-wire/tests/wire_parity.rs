@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use hfhss_wire::col_dispute::{
     col_dispute_cache_size_ext, dot_ptq1_column_mod_q5, ptq1_0_encode, ptq1_0_trit,
     valid_col_dispute_dims,
 };
-use hfhss_wire::ed25519_strict::{
-    ed25519_is_on_curve, ed25519_keypair_from_seed, ed25519_pk_to_montgomery, ed25519_sign,
-    verify_ed25519_strict, x25519_mul, x25519_public_key,
+use hfhss_wire::ed448_strict::{
+    ed448_is_valid_pk, ed448_pubkey_from_seed, ed448_sign, verify_ed448_strict, x448_mul,
+    x448_public_key, Ed448SigningKey, IdError,
 };
-use hfhss_wire::fp61::{Prime, H5, Q5};
+use hfhss_wire::erasure::{
+    erasure_receipt_bytes, erasure_sign, erasure_transcript_tag, ErasureReceipt, ErasureReject,
+    ErasureScope,
+};
+use hfhss_wire::fp61::{ext5_from_raw_u64s, Ext5, Prime, H5, Q5};
 use hfhss_wire::pouw::{
     block_admissible_detailed, decode_ptq1_block_mod_p, TileDisputeBundle, TileOpeningKind,
 };
@@ -16,48 +19,193 @@ use hfhss_wire::zc::{
     add_q, exact_int_gemm_seq, ZcHintNttCore, ZcLayerParams, ZcParams, ZcReject, ZcSessionCore,
 };
 
+fn unhex<const N: usize>(h: &str) -> [u8; N] {
+    assert_eq!(h.len(), 2 * N);
+    core::array::from_fn(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap())
+}
+
+/// RFC 8032 section 7.4 Ed448 vectors (empty context): (secret, public, message, signature).
+const RFC8032_ED448: [(&str, &str, &[u8], &str); 2] = [
+    (
+        "6c82a562cb808d10d632be89c8513ebf6c929f34ddfa8c9f63c9960ef6e348a3528c8a3fcc2f044e39a3fc5b94492f8f032e7549a20098f95b",
+        "5fd7449b59b461fd2ce787ec616ad46a1da1342485a70e1f8a0ea75d80e96778edf124769b46c7061bd6783df1e50f6cd1fa1abeafe8256180",
+        b"",
+        "533a37f6bbe457251f023c0d88f976ae2dfb504a843e34d2074fd823d41a591f2b233f034f628281f2fd7a22ddd47d7828c59bd0a21bfd3980ff0d2028d4b18a9df63e006c5d1c2d345b925d8dc00b4104852db99ac5c7cdda8530a113a0f4dbb61149f05a7363268c71d95808ff2e652600",
+    ),
+    (
+        "c4eab05d357007c632f3dbb48489924d552b08fe0c353a0d4a1f00acda2c463afbea67c5e8d2877c5e3bc397a659949ef8021e954e0a12274e",
+        "43ba28f430cdff456ae531545f7ecd0ac834a55d9358c0372bfa0c6c6798c0866aea01eb00742802b8438ea4cb82169c235160627b4c3a9480",
+        b"\x03",
+        "26b8f91727bd62897af15e41eb43c377efb9c610d48f2335cb0bd0087810f4352541b143c4b981b7e18f62de8ccdf633fc1bf037ab7cd779805e0dbcc0aae1cbcee1afb2e027df36bc04dcecbf154336c19f0af7e0a6472905e799f1953d2a0ff3348ab21aa4adafd1d234441cf807c03a00",
+    ),
+];
+
 #[test]
-fn ed25519_sign_and_strict_verify_match_dalek() {
-    for seed_byte in [1u8, 7, 42, 0xA5] {
-        let seed = [seed_byte; 32];
-        let sk = SigningKey::from_bytes(&seed);
-        let expected_pk = sk.verifying_key().to_bytes();
-        let (pk, _) = ed25519_keypair_from_seed(&seed);
-        assert_eq!(pk, expected_pk);
-        assert!(ed25519_is_on_curve(&pk));
+fn ed448_strict_matches_rfc8032_and_rejects_malleability() {
+    for (sk_hex, pk_hex, msg, sig_hex) in RFC8032_ED448 {
+        let seed: [u8; 57] = unhex(sk_hex);
+        let pk: [u8; 57] = unhex(pk_hex);
+        let sig: [u8; 114] = unhex(sig_hex);
+        assert_eq!(ed448_pubkey_from_seed(&seed), pk);
+        assert!(ed448_is_valid_pk(&pk));
+        assert_eq!(ed448_sign(&seed, msg), sig, "RFC 8032 deterministic signature mismatch");
+        assert_eq!(verify_ed448_strict(&pk, msg, &sig), Ok(()));
 
-        let msg = b"hfhss-wire ed25519 strict parity test";
-        let sig_wire = ed25519_sign(&seed, msg);
-        let sig_dalek = sk.sign(msg).to_bytes();
-        assert_eq!(sig_wire, sig_dalek, "RFC 8032 deterministic signature mismatch");
+        let mut bad = sig;
+        bad[3] ^= 1;
+        assert!(verify_ed448_strict(&pk, msg, &bad).is_err());
+        assert!(verify_ed448_strict(&pk, b"other message", &sig).is_err());
 
-        let vk = VerifyingKey::from_bytes(&pk).unwrap();
-        assert!(vk.verify_strict(msg, &ed25519_dalek::Signature::from_bytes(&sig_wire)).is_ok());
-        assert!(verify_ed25519_strict(&pk, msg, &sig_wire).is_ok());
-
-        let mut bad_sig = sig_wire;
-        bad_sig[63] ^= 1;
-        assert_eq!(verify_ed25519_strict(&pk, msg, &bad_sig), Err(true));
+        // S + L (non-canonical scalar) must be rejected even though it satisfies the group equation.
+        const L: [u8; 57] = {
+            let mut l = [0u8; 57];
+            let le = [
+                0xf3u8, 0x44, 0x58, 0xab, 0x92, 0xc2, 0x78, 0x23, 0x55, 0x8f, 0xc5, 0x8d, 0x72, 0xc2,
+                0x6c, 0x21, 0x90, 0x36, 0xd6, 0xae, 0x49, 0xdb, 0x4e, 0xc4, 0xe9, 0x23, 0xca, 0x7c,
+            ];
+            let mut i = 0;
+            while i < 28 {
+                l[i] = le[i];
+                i += 1;
+            }
+            while i < 55 {
+                l[i] = 0xff;
+                i += 1;
+            }
+            l[55] = 0x3f;
+            l
+        };
+        let mut s_plus_l = sig;
+        let mut carry = 0u16;
+        for i in 0..57 {
+            let v = s_plus_l[57 + i] as u16 + L[i] as u16 + carry;
+            s_plus_l[57 + i] = v as u8;
+            carry = v >> 8;
+        }
+        assert_eq!(
+            verify_ed448_strict(&pk, msg, &s_plus_l),
+            Err(IdError::NonCanonicalScalar)
+        );
     }
-    let mut id_pk = [0u8; 32];
-    id_pk[0] = 1;
-    let (_, _) = ed25519_keypair_from_seed(&[1u8; 32]);
-    let sample_sig = ed25519_sign(&[1u8; 32], b"m");
-    assert_eq!(verify_ed25519_strict(&id_pk, b"m", &sample_sig), Err(false));
+    // Identity (y = 1) is small-order and the all-ones y is non-canonical.
+    let mut identity = [0u8; 57];
+    identity[0] = 1;
+    assert!(!ed448_is_valid_pk(&identity));
+    assert!(!ed448_is_valid_pk(&[0xff; 57]));
+    let sig = ed448_sign(&[7u8; 57], b"m");
+    assert!(verify_ed448_strict(&identity, b"m", &sig).is_err());
 }
 
 #[test]
-fn x25519_diffie_hellman_and_ed25519_conversion_agree() {
-    let (_, sk_a) = ed25519_keypair_from_seed(&[0x11; 32]);
-    let (pk_b_ed, sk_b) = ed25519_keypair_from_seed(&[0x22; 32]);
-    let pk_a_x = x25519_public_key(&sk_a);
-    let pk_b_x = ed25519_pk_to_montgomery(&pk_b_ed).expect("valid Edwards pk");
-    assert_eq!(pk_b_x, x25519_public_key(&sk_b));
-    let sh_ab = x25519_mul(&sk_a, &pk_b_x).expect("non-zero shared");
-    let sh_ba = x25519_mul(&sk_b, &pk_a_x).expect("non-zero shared");
+fn x448_diffie_hellman_agrees_and_rejects_low_order() {
+    let (a, b) = ([0x11u8; 56], [0x22u8; 56]);
+    let (pa, pb) = (x448_public_key(&a), x448_public_key(&b));
+    let sh_ab = x448_mul(&a, &pb).expect("non-zero shared");
+    let sh_ba = x448_mul(&b, &pa).expect("non-zero shared");
     assert_eq!(sh_ab, sh_ba);
-    // Low-order all-zero input must be rejected.
-    assert!(x25519_mul(&sk_a, &[0u8; 32]).is_none());
+    assert_ne!(pa, pb);
+    assert!(x448_mul(&a, &[0u8; 56]).is_none());
+}
+
+fn ext5(seed: u64) -> Ext5 {
+    let mut s = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let limbs = core::array::from_fn(|_| {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        s % ((1u64 << 61) - 1)
+    });
+    ext5_from_raw_u64s(limbs).unwrap()
+}
+
+/// Honest `n`-custodian receipt: additive shares of zero in pi columns 0, 1, 3, a non-zero
+/// opened fingerprint in column 2, distinct chained commits, Ed448 custodian signatures.
+fn honest_receipt(n: usize, scope: &ErasureScope) -> (ErasureReceipt, Vec<[u8; 57]>) {
+    let keys: Vec<Ed448SigningKey> = (0..n)
+        .map(|i| Ed448SigningKey::from_seed([0x40 + i as u8; 57]))
+        .collect();
+    let pks: Vec<[u8; 57]> = keys.iter().map(|k| k.verifying_key().0).collect();
+    let mut pi: Vec<[Ext5; 4]> = (0..n)
+        .map(|i| core::array::from_fn(|k| ext5((i * 4 + k + 1) as u64)))
+        .collect();
+    for k in [0usize, 1, 3] {
+        let rest = pi[..n - 1].iter().fold(Ext5::ZERO, |acc, row| acc + row[k]);
+        pi[n - 1][k] = Ext5::ZERO - rest;
+    }
+    let prev_commits: Vec<[u8; 32]> = (0..n).map(|i| [0x10 + i as u8; 32]).collect();
+    let commits: Vec<[u8; 32]> = (0..n).map(|i| [0x80 + i as u8; 32]).collect();
+    let (realm, target) = (scope.job_id, scope.job_id);
+    let transcript_tags = (0..n)
+        .map(|i| erasure_transcript_tag(i, realm, target, &prev_commits, &commits, &pi))
+        .collect();
+    let mut r = ErasureReceipt {
+        realm,
+        target,
+        prev_commits,
+        commits,
+        pi,
+        transcript_tags,
+        custodian_pks: pks.clone(),
+        signatures: vec![[0u8; 114]; n],
+    };
+    let digest = r.attestation_digest(scope);
+    r.signatures = keys.iter().map(|k| erasure_sign(k, &digest)).collect();
+    (r, pks)
+}
+
+#[test]
+fn erasure_receipt_n_custodian_ed448_roundtrip_and_tamper_rejection() {
+    let scope = ErasureScope { program: [0xAB; 32], job_id: 77 };
+    for n in [2usize, 3, 5] {
+        let (r, pks) = honest_receipt(n, &scope);
+        let bytes = r.to_bytes();
+        assert_eq!(bytes.len(), erasure_receipt_bytes(n));
+        assert_eq!(bytes[16] as usize, n);
+        let parsed = ErasureReceipt::from_bytes(&bytes).unwrap();
+        assert_eq!(parsed, r);
+        let prev = r.prev_commits.clone();
+        assert_eq!(ErasureReceipt::verify_bytes(&bytes, &scope, &pks, &prev).map(|_| ()), Ok(()));
+
+        // Each custodian signature is load-bearing.
+        for i in 0..n {
+            let mut bad = r.clone();
+            bad.signatures[i][5] ^= 1;
+            assert_eq!(bad.verify(&scope, &pks, &prev), Err(ErasureReject::InvalidSignature));
+        }
+        // Scope binding.
+        let other = ErasureScope { program: [0xAC; 32], ..scope };
+        assert_eq!(r.verify(&other, &pks, &prev), Err(ErasureReject::InvalidSignature));
+        // Committee order, size and identity binding.
+        let mut swapped = pks.clone();
+        swapped.swap(0, n - 1);
+        assert_eq!(r.verify(&scope, &swapped, &prev), Err(ErasureReject::CustodianMismatch));
+        assert_eq!(r.verify(&scope, &pks[..n - 1], &prev), Err(ErasureReject::CustodianMismatch));
+        // Every share sums to zero: perturbing one custodian row breaks the transcript tags.
+        let mut bad = r.clone();
+        bad.pi[n - 1][0] = bad.pi[n - 1][0] + ext5(999);
+        assert_eq!(bad.verify(&scope, &pks, &prev), Err(ErasureReject::TranscriptBinding));
+        // Chain binding.
+        let mut wrong_prev = prev.clone();
+        wrong_prev[0][0] ^= 1;
+        assert_eq!(r.verify(&scope, &pks, &wrong_prev), Err(ErasureReject::PrevCommitMismatch));
+        // Length / header strictness.
+        assert_eq!(ErasureReceipt::from_bytes(&bytes[..bytes.len() - 1]), Err(ErasureReject::MalformedEncoding));
+        let mut longer = bytes.clone();
+        longer.push(0);
+        assert_eq!(ErasureReceipt::from_bytes(&longer), Err(ErasureReject::MalformedEncoding));
+        let mut wrong_n = bytes.clone();
+        wrong_n[16] = (n + 1) as u8;
+        assert_eq!(ErasureReceipt::from_bytes(&wrong_n), Err(ErasureReject::MalformedEncoding));
+    }
+    // N = 1 is not a committee.
+    let (mut r, _) = honest_receipt(2, &scope);
+    for v in [&mut r.prev_commits, &mut r.commits, &mut r.transcript_tags] {
+        v.truncate(1);
+    }
+    r.pi.truncate(1);
+    r.custodian_pks.truncate(1);
+    r.signatures.truncate(1);
+    assert_eq!(r.verify_algebraic_core_only(), Err(ErasureReject::MalformedEncoding));
 }
 
 #[test]

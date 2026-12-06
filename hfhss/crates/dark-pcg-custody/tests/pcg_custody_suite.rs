@@ -2,12 +2,14 @@
 use dark_pcg_custody::entropy::OsEntropy;
 use dark_pcg_custody::field::{self, Ext5, P61};
 use dark_pcg_custody::ggm::{self, GgmKey};
-use dark_pcg_custody::verifiable_unlearn::{ErasureReceipt, ERASURE_RECEIPT_BYTES};
+use dark_pcg_custody::verifiable_unlearn::{erasure_receipt_bytes, ErasureReceipt};
 
 #[test]
 fn erasure_receipt_rejects_unreduced_coordinates() {
-    let mut bytes = [0u8; ERASURE_RECEIPT_BYTES];
-    bytes[48..56].copy_from_slice(&17u64.wrapping_neg().to_le_bytes());
+    let mut bytes = vec![0u8; erasure_receipt_bytes(3)];
+    bytes[16] = 3;
+    // First limb of custodian 0's pi value (after realm, target, N and its 32-byte commit).
+    bytes[49..57].copy_from_slice(&17u64.wrapping_neg().to_le_bytes());
     assert_eq!(ErasureReceipt::try_from_bytes(&bytes), Err(field::DecodeError::UnreducedElement));
 }
 use dark_pcg_custody::silent_pcg::*;

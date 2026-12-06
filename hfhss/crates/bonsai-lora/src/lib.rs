@@ -70,6 +70,7 @@ pub use vjp::{
 mod tests {
     use super::*;
     use bonsai_model::BonsaiConfig;
+    use dregg_id::slash::{FraudKind, FraudProofEnvelope};
     use dark_pouw::stream_reinspire::StreamParams;
 
     /// Fast 2-layer hybrid GDN (3:1 value:key heads) + GQA (2:1 heads + partial RoPE) + SwiGLU config.
@@ -2072,10 +2073,10 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------------------------------------
-    // T16: Third-party Ed25519 + BLAKE3 Merkle SlashReceipt verification & exhaustive tamper rejection
+    // T16: Third-party Ed448 + BLAKE3 Merkle SlashReceipt verification, FraudProofEnvelope export & tamper rejection
     // -----------------------------------------------------------------------------------------------------
     #[test]
-    fn falsifier_slash_receipt_third_party_ed25519_merkle_verify_and_tamper_reject() {
+    fn falsifier_slash_receipt_third_party_ed448_merkle_verify_and_tamper_reject() {
         // 1. (3, 13, 2) with 2 liars across BOTH prime (M61, P31_A, P31_B) and binary (GF(2^4)) openings, no eviction.
         let committee = Committee::new(3, 13, 2).unwrap();
         let faults = FaultPlan {
@@ -2096,17 +2097,17 @@ mod tests {
         let limbs = ctx.convert_m61_to_mod_qs_slice(&xs[..48], &[P31_A as u64, P31_B as u64]);
         let _ = ctx.convert_crt2_to_m61_slice(&limbs[0], P31_A as u64, &limbs[1], P31_B as u64, INV_P31_A_MOD_P31_B);
 
-        let pks = ctx.holder_verifying_keys().to_vec();
+        let roster = ctx.holder_roster().clone();
         let sid = *ctx.session_id();
         let receipts = ctx.byzantine_audit().slash_receipts.clone();
         assert!(receipts.len() >= 8, "expected prime + binary slash receipts, got {}", receipts.len());
         let mut saw_prime = false;
         let mut saw_bin = false;
         for r in &receipts {
-            r.verify(&committee, &pks, &sid, &[]).unwrap_or_else(|e| panic!("valid receipt failed verify: {e}"));
+            r.verify(&committee, &roster, &sid, &[]).unwrap_or_else(|e| panic!("valid receipt failed verify: {e}"));
             // JSON round-trip check
             let rt: SlashReceipt = serde_json::from_str(&serde_json::to_string(r).unwrap()).unwrap();
-            rt.verify(&committee, &pks, &sid, &[]).unwrap();
+            rt.verify(&committee, &roster, &sid, &[]).unwrap();
             if r.field_modulus != 0 {
                 saw_prime = true;
             } else {
@@ -2123,68 +2124,111 @@ mod tests {
             // (a) Tampered `sent`
             let mut t = base_r.clone();
             t.sent ^= 1;
-            assert!(t.verify(&committee, &pks, &sid, &[]).is_err(), "tampered sent must fail");
+            assert!(t.verify(&committee, &roster, &sid, &[]).is_err(), "tampered sent must fail");
 
             // (b) Tampered `expected`
             let mut t = base_r.clone();
             t.expected ^= 1;
-            assert!(t.verify(&committee, &pks, &sid, &[]).is_err(), "tampered expected must fail");
+            assert!(t.verify(&committee, &roster, &sid, &[]).is_err(), "tampered expected must fail");
 
             // (c) Framing an honest holder
             let mut t = base_r.clone();
             t.holder = 1;
-            assert!(t.verify(&committee, &pks, &sid, &[]).is_err(), "framed honest holder must fail");
+            assert!(t.verify(&committee, &roster, &sid, &[]).is_err(), "framed honest holder must fail");
 
             // (d) Cross-session replay
             let mut bad_sid = sid;
             bad_sid[0] ^= 0xFF;
-            assert!(base_r.verify(&committee, &pks, &bad_sid, &[]).is_err(), "cross-session replay must fail");
+            assert!(base_r.verify(&committee, &roster, &bad_sid, &[]).is_err(), "cross-session replay must fail");
 
             // (e) Cross-opening replay
             let mut t = base_r.clone();
             t.opening_seq += 1;
-            assert!(t.verify(&committee, &pks, &sid, &[]).is_err(), "cross-opening replay must fail");
+            assert!(t.verify(&committee, &roster, &sid, &[]).is_err(), "cross-opening replay must fail");
 
-            // (f) Forged liar Ed25519 signature
+            // (f) Forged liar Ed448 signature
             let mut t = base_r.clone();
             t.liar_attestation.signature[0] ^= 0x80;
-            assert!(t.verify(&committee, &pks, &sid, &[]).is_err(), "forged liar sig must fail");
+            assert!(t.verify(&committee, &roster, &sid, &[]).is_err(), "forged liar sig must fail");
 
-            // (g) Forged corroborator Ed25519 signature
+            // (g) Forged corroborator Ed448 signature
             let mut t = base_r.clone();
             t.corroborators[0].signature[10] ^= 0x01;
-            assert!(t.verify(&committee, &pks, &sid, &[]).is_err(), "forged corroborator sig must fail");
+            assert!(t.verify(&committee, &roster, &sid, &[]).is_err(), "forged corroborator sig must fail");
 
             // (h) Forged Merkle sibling hash
             if !base_r.liar_attestation.merkle_proof.is_empty() {
                 let mut t = base_r.clone();
                 t.liar_attestation.merkle_proof[0].sibling[0] ^= 0x40;
-                assert!(t.verify(&committee, &pks, &sid, &[]).is_err(), "forged merkle sibling must fail");
+                assert!(t.verify(&committee, &roster, &sid, &[]).is_err(), "forged merkle sibling must fail");
 
                 let mut t = base_r.clone();
                 t.corroborators[0].merkle_proof[0].sibling_is_right = !t.corroborators[0].merkle_proof[0].sibling_is_right;
-                assert!(t.verify(&committee, &pks, &sid, &[]).is_err(), "forged merkle direction must fail");
+                assert!(t.verify(&committee, &roster, &sid, &[]).is_err(), "forged merkle direction must fail");
             }
 
             // (i) Insufficient corroborators (t + e_live < t + 1 + e_live)
             let mut t = base_r.clone();
             t.corroborators.truncate(committee.t + committee.e);
-            assert!(t.verify(&committee, &pks, &sid, &[]).is_err(), "insufficient corroborators must fail");
+            assert!(t.verify(&committee, &roster, &sid, &[]).is_err(), "insufficient corroborators must fail");
 
             // (j) Duplicate corroborator holder
             let mut t = base_r.clone();
             t.corroborators[1] = t.corroborators[0].clone();
-            assert!(t.verify(&committee, &pks, &sid, &[]).is_err(), "duplicate corroborator must fail");
+            assert!(t.verify(&committee, &roster, &sid, &[]).is_err(), "duplicate corroborator must fail");
 
             // (k) Already-evicted holder cannot corroborate
             let corr_h = base_r.corroborators[0].holder;
-            assert!(base_r.verify(&committee, &pks, &sid, &[corr_h]).is_err(), "evicted corroborator must fail");
+            assert!(base_r.verify(&committee, &roster, &sid, &[corr_h]).is_err(), "evicted corroborator must fail");
         }
 
         // (l) Wrong bit_lane on binary receipt
         let mut t = bin_r.clone();
         t.bit_lane = (t.bit_lane + 1) % 64;
-        assert!(t.verify(&committee, &pks, &sid, &[]).is_err(), "wrong bit_lane must fail");
+        assert!(t.verify(&committee, &roster, &sid, &[]).is_err(), "wrong bit_lane must fail");
+
+        // (m) FraudProofEnvelope export: the liar's signed attestation is `stmt_a`, the receipt rides in aux_evidence.
+        let others = MpcCtx::with_committee(0xF163, 18, committee.clone(), FaultPlan::default()).unwrap().holder_roster().clone();
+        for base_r in [&prime_r, &bin_r] {
+            let env = base_r.to_fraud_envelope(&roster).unwrap();
+            let env = FraudProofEnvelope::from_bytes(&env.to_bytes()).unwrap();
+            env.verify().unwrap_or_else(|e| panic!("envelope must verify: {e}"));
+            assert_eq!(env.stmt_a.kind, FraudKind::OffCodewordShare);
+            assert_eq!(env.stmt_a.round_or_step, base_r.opening_seq);
+            assert_eq!(env.stmt_a.session_id, sid);
+            assert_eq!(env.stmt_a.accused_operator, roster.member(base_r.holder).unwrap().operator);
+            assert!(env.equivocation_b.is_none());
+            let back = SlashReceipt::from_fraud_envelope(&env, &roster).unwrap();
+            assert_eq!(&back, base_r);
+            back.verify(&committee, &roster, &sid, &[]).unwrap();
+
+            let mut t = env.clone();
+            t.stmt_a.payload_digest[0] ^= 1;
+            assert!(t.verify().is_err(), "tampered payload digest must fail");
+            assert!(SlashReceipt::from_fraud_envelope(&t, &roster).is_err());
+            let mut t = env.clone();
+            t.sig_a.0[100] ^= 1;
+            assert!(t.verify().is_err(), "tampered envelope signature must fail");
+            let honest = roster.member((base_r.holder + 1) % committee.n).unwrap();
+            let t = FraudProofEnvelope { accused_pk: honest.pk, ..env.clone() };
+            assert!(t.verify().is_err(), "swapped accused pk must fail");
+            let t = FraudProofEnvelope { pq_root: honest.pq_root, ..env.clone() };
+            assert!(t.verify().is_err(), "swapped pq root must fail");
+            // Rewriting the receipt inside aux_evidence (forged corroborator signature) breaks the conviction.
+            let mut forged = base_r.clone();
+            forged.corroborators[0].signature[5] ^= 1;
+            let t = FraudProofEnvelope { aux_evidence: serde_json::to_vec(&forged).unwrap(), ..env.clone() };
+            assert!(t.verify().is_ok(), "aux_evidence is outside the signed statement");
+            let r = SlashReceipt::from_fraud_envelope(&t, &roster).unwrap();
+            assert!(r.verify(&committee, &roster, &sid, &[]).is_err(), "forged aux evidence must not convict");
+            // Re-pointing aux_evidence at another liar's valid receipt fails the envelope binding.
+            let other_liar = receipts.iter().find(|r| r.holder != base_r.holder).unwrap();
+            let t = FraudProofEnvelope { aux_evidence: serde_json::to_vec(other_liar).unwrap(), ..env.clone() };
+            assert!(SlashReceipt::from_fraud_envelope(&t, &roster).is_err(), "aux of another liar must not bind");
+            // The same receipt does not export under a roster from another directory.
+            assert!(SlashReceipt::from_fraud_envelope(&env, &others).is_err());
+            assert!(back.verify(&committee, &others, &sid, &[]).is_err());
+        }
 
         // 2. Eviction replay: chronological verification as liars are evicted one by one.
         let mut ev_faults = faults;
@@ -2194,7 +2238,7 @@ mod tests {
         let xs_ev: Vec<Sh> = (0..32).map(|i| ctx_ev.share_int(i + 1)).collect();
         let _ = ctx_ev.mul_raw_slice(&xs_ev, &xs_ev);
         let _ = ctx_ev.trunc_slice(&xs_ev, 4);
-        let ev_pks = ctx_ev.holder_verifying_keys().to_vec();
+        let ev_roster = ctx_ev.holder_roster().clone();
         let ev_sid = *ctx_ev.session_id();
         let mut ev_receipts = ctx_ev.byzantine_audit().slash_receipts.clone();
         ev_receipts.sort_by_key(|r| r.opening_seq);
@@ -2204,7 +2248,7 @@ mod tests {
             let seq = ev_receipts[i].opening_seq;
             let mut newly = Vec::new();
             while i < ev_receipts.len() && ev_receipts[i].opening_seq == seq {
-                ev_receipts[i].verify(&committee, &ev_pks, &ev_sid, &evicted_prior).unwrap();
+                ev_receipts[i].verify(&committee, &ev_roster, &ev_sid, &evicted_prior).unwrap();
                 newly.push(ev_receipts[i].holder);
                 i += 1;
             }
@@ -2441,11 +2485,11 @@ mod tests {
         assert_eq!(a.dead_skipped, 4 * a.openings);
         assert_eq!(a.stragglers_skipped, 10 * a.openings, "27 live holders, quorum 17 => 10 stragglers skipped");
         assert_eq!(a.checked_openings, a.openings);
-        let pks = ctx31.holder_verifying_keys();
+        let roster = ctx31.holder_roster();
         let sid = ctx31.session_id();
         assert!(!a.slash_receipts.is_empty());
         for r in &a.slash_receipts {
-            r.verify(&committee, pks, sid, &[]).unwrap_or_else(|e| panic!("(8,31,4) receipt verify failed: {e}"));
+            r.verify(&committee, roster, sid, &[]).unwrap_or_else(|e| panic!("(8,31,4) receipt verify failed: {e}"));
         }
         println!(
             "[T20 (8,31,4)] loss={loss31:.5} bit-identical to (1,3,0) | openings={} corrected={} lies={} receipts={}",

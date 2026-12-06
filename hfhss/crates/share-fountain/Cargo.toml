@@ -12,7 +12,7 @@ bonsai-model = { path = "../bonsai-model" }
 dark-3pc-core = { path = "../dark-3pc-core" }
 dark-nonlin = { path = "../dark-nonlin" }
 dark-pouw = { path = "../dark-pouw" }
-ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
+dregg-id = { path = "../../../identity/crates/dregg-id" }
 getrandom = { workspace = true }
 serde = { workspace = true }
 sha2 = { workspace = true }

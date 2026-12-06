@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-// Ed25519 worker identity, signed WorkerReceipt, column-oriented Y Merkle trees,
+// Ed448 worker identity, signed WorkerReceipt, column-oriented Y Merkle trees,
 // and bounded Y ring buffer (see dpw-receipt.h).
 #include "dpw-receipt.h"
 
@@ -50,468 +50,533 @@ inline void secure_zero(void * ptr, size_t len) {
     for (size_t i = 0; i < len; ++i) p[i] = 0;
 }
 
-// ---------------------------------------------------------------- Strict RFC 8032 Ed25519
-// Direct port of hfhss-wire/src/ed25519_strict.rs (radix-2^51 GF(2^255 - 19)).
+// ---------------------------------------------------------------- SHAKE256 (FIPS 202)
 
-constexpr uint64_t MASK51 = (1ull << 51) - 1ull;
-
-struct fe {
-    uint64_t l[5];
+constexpr uint64_t KECCAK_RC[24] = {
+    0x0000000000000001ull, 0x0000000000008082ull, 0x800000000000808aull, 0x8000000080008000ull,
+    0x000000000000808bull, 0x0000000080000001ull, 0x8000000080008081ull, 0x8000000000008009ull,
+    0x000000000000008aull, 0x0000000000000088ull, 0x0000000080008009ull, 0x000000008000000aull,
+    0x000000008000808bull, 0x800000000000008bull, 0x8000000000008089ull, 0x8000000000008003ull,
+    0x8000000000008002ull, 0x8000000000000080ull, 0x000000000000800aull, 0x800000008000000aull,
+    0x8000000080008081ull, 0x8000000000008080ull, 0x0000000080000001ull, 0x8000000080008008ull,
 };
+constexpr int KECCAK_ROTC[24] = {1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44};
+constexpr int KECCAK_PILN[24] = {10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1};
 
-constexpr fe FE_ZERO = {{0, 0, 0, 0, 0}};
-constexpr fe FE_ONE = {{1, 0, 0, 0, 0}};
-
-constexpr fe FE_D = {{
-    0x00034dca135978a3ull,
-    0x0001a8283b156ebdull,
-    0x0005e7a26001c029ull,
-    0x000739c663a03cbbull,
-    0x00052036cee2b6ffull,
-}};
-
-constexpr fe FE_2D = {{
-    0x00069b9426b2f159ull,
-    0x00035050762add7aull,
-    0x0003cf44c0038052ull,
-    0x0006738cc7407977ull,
-    0x0002406d9dc56dffull,
-}};
-
-constexpr fe FE_SQRT_M1 = {{
-    0x00061b274a0ea0b0ull,
-    0x0000d5a5fc8f189dull,
-    0x0007ef5e9cbd0c60ull,
-    0x00078595a6804c9eull,
-    0x0002b8324804fc1dull,
-}};
-
-constexpr uint8_t BASEPOINT_X_LE[32] = {
-    0x1a, 0xd5, 0x25, 0x8f, 0x60, 0x2d, 0x56, 0xc9, 0xb2, 0xa7, 0x25, 0x95, 0x60, 0xc7, 0x2c, 0x69,
-    0x5c, 0xdc, 0xd6, 0xfd, 0x31, 0xe2, 0xa4, 0xc0, 0xfe, 0x53, 0x6e, 0xcd, 0xd3, 0x36, 0x69, 0x21,
-};
-
-constexpr uint8_t BASEPOINT_Y_LE[32] = {
-    0x58, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
-    0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
-};
-
-// Group order L = 2^252 + 27742317777372353535851937790883648493 in little-endian u64 limbs.
-constexpr uint64_t ORDER_L[4] = {
-    0x5812631a5cf5d3edull,
-    0x14def9dea2f79cd6ull,
-    0x0000000000000000ull,
-    0x1000000000000000ull,
-};
-
-fe fe_from_le_unchecked(const uint8_t bytes[32]) {
-    const uint64_t w0 = read_u64_le(bytes + 0);
-    const uint64_t w1 = read_u64_le(bytes + 8);
-    const uint64_t w2 = read_u64_le(bytes + 16);
-    const uint64_t w3 = read_u64_le(bytes + 24);
-    return {{
-        w0 & MASK51,
-        ((w0 >> 51) | (w1 << 13)) & MASK51,
-        ((w1 >> 38) | (w2 << 26)) & MASK51,
-        ((w2 >> 25) | (w3 << 39)) & MASK51,
-        (w3 >> 12) & MASK51,
-    }};
+inline uint64_t rotl64(uint64_t x, int n) {
+    return (x << n) | (x >> (64 - n));
 }
 
-inline fe fe_add(fe a, fe b) {
-    return {{a.l[0] + b.l[0], a.l[1] + b.l[1], a.l[2] + b.l[2], a.l[3] + b.l[3], a.l[4] + b.l[4]}};
-}
-
-inline fe fe_sub(fe a, fe b) {
-    constexpr uint64_t BIAS0 = 8ull * ((1ull << 51) - 19ull);
-    constexpr uint64_t BIAS  = 8ull * ((1ull << 51) - 1ull);
-    uint64_t t0 = (a.l[0] + BIAS0) - b.l[0];
-    uint64_t t1 = (a.l[1] + BIAS) - b.l[1];
-    uint64_t t2 = (a.l[2] + BIAS) - b.l[2];
-    uint64_t t3 = (a.l[3] + BIAS) - b.l[3];
-    uint64_t t4 = (a.l[4] + BIAS) - b.l[4];
-    t1 += t0 >> 51; t0 &= MASK51;
-    t2 += t1 >> 51; t1 &= MASK51;
-    t3 += t2 >> 51; t2 &= MASK51;
-    t4 += t3 >> 51; t3 &= MASK51;
-    t0 += 19ull * (t4 >> 51); t4 &= MASK51;
-    t1 += t0 >> 51; t0 &= MASK51;
-    return {{t0, t1, t2, t3, t4}};
-}
-
-inline fe fe_neg(fe a) { return fe_sub(FE_ZERO, a); }
-
-fe fe_mul(fe a, fe b) {
-    const u128 b1_19 = (u128) b.l[1] * 19;
-    const u128 b2_19 = (u128) b.l[2] * 19;
-    const u128 b3_19 = (u128) b.l[3] * 19;
-    const u128 b4_19 = (u128) b.l[4] * 19;
-
-    const u128 c0 = (u128) a.l[0] * b.l[0] + (u128) a.l[1] * b4_19 + (u128) a.l[2] * b3_19 + (u128) a.l[3] * b2_19 + (u128) a.l[4] * b1_19;
-    u128 c1       = (u128) a.l[0] * b.l[1] + (u128) a.l[1] * b.l[0] + (u128) a.l[2] * b4_19 + (u128) a.l[3] * b3_19 + (u128) a.l[4] * b2_19;
-    u128 c2       = (u128) a.l[0] * b.l[2] + (u128) a.l[1] * b.l[1] + (u128) a.l[2] * b.l[0] + (u128) a.l[3] * b4_19 + (u128) a.l[4] * b3_19;
-    u128 c3       = (u128) a.l[0] * b.l[3] + (u128) a.l[1] * b.l[2] + (u128) a.l[2] * b.l[1] + (u128) a.l[3] * b.l[0] + (u128) a.l[4] * b4_19;
-    u128 c4       = (u128) a.l[0] * b.l[4] + (u128) a.l[1] * b.l[3] + (u128) a.l[2] * b.l[2] + (u128) a.l[3] * b.l[1] + (u128) a.l[4] * b.l[0];
-
-    c1 += c0 >> 51;
-    const uint64_t r0_pre = (uint64_t) c0 & MASK51;
-    c2 += c1 >> 51;
-    uint64_t r1 = (uint64_t) c1 & MASK51;
-    c3 += c2 >> 51;
-    uint64_t r2 = (uint64_t) c2 & MASK51;
-    c4 += c3 >> 51;
-    const uint64_t r3 = (uint64_t) c3 & MASK51;
-    const uint64_t carry = (uint64_t) (c4 >> 51);
-    const uint64_t r4 = (uint64_t) c4 & MASK51;
-
-    const uint64_t r0_wide = r0_pre + carry * 19ull;
-    const uint64_t r0 = r0_wide & MASK51;
-    const uint64_t r1_wide = r1 + (r0_wide >> 51);
-    r1 = r1_wide & MASK51;
-    r2 += r1_wide >> 51;
-    return {{r0, r1, r2, r3, r4}};
-}
-
-fe fe_sq(fe a) {
-    const u128 a0_2  = (u128) a.l[0] << 1;
-    const u128 a1_2  = (u128) a.l[1] << 1;
-    const u128 a1_38 = (u128) a.l[1] * 38;
-    const u128 a2_38 = (u128) a.l[2] * 38;
-    const u128 a3_38 = (u128) a.l[3] * 38;
-    const u128 a3_19 = (u128) a.l[3] * 19;
-    const u128 a4_19 = (u128) a.l[4] * 19;
-
-    const u128 c0 = (u128) a.l[0] * a.l[0] + a1_38 * a.l[4] + a2_38 * a.l[3];
-    u128 c1       = a0_2 * a.l[1] + a2_38 * a.l[4] + a3_19 * a.l[3];
-    u128 c2       = a0_2 * a.l[2] + (u128) a.l[1] * a.l[1] + a3_38 * a.l[4];
-    u128 c3       = a0_2 * a.l[3] + a1_2 * a.l[2] + a4_19 * a.l[4];
-    u128 c4       = a0_2 * a.l[4] + a1_2 * a.l[3] + (u128) a.l[2] * a.l[2];
-
-    c1 += c0 >> 51;
-    const uint64_t r0_pre = (uint64_t) c0 & MASK51;
-    c2 += c1 >> 51;
-    uint64_t r1 = (uint64_t) c1 & MASK51;
-    c3 += c2 >> 51;
-    uint64_t r2 = (uint64_t) c2 & MASK51;
-    c4 += c3 >> 51;
-    const uint64_t r3 = (uint64_t) c3 & MASK51;
-    const uint64_t carry = (uint64_t) (c4 >> 51);
-    const uint64_t r4 = (uint64_t) c4 & MASK51;
-
-    const uint64_t r0_wide = r0_pre + carry * 19ull;
-    const uint64_t r0 = r0_wide & MASK51;
-    const uint64_t r1_wide = r1 + (r0_wide >> 51);
-    r1 = r1_wide & MASK51;
-    r2 += r1_wide >> 51;
-    return {{r0, r1, r2, r3, r4}};
-}
-
-fe fe_sq_n(fe x, int n) {
-    for (int i = 0; i < n; ++i) x = fe_sq(x);
-    return x;
-}
-
-fe fe_pow_p58(fe x) {
-    const fe x2   = fe_mul(fe_sq_n(x, 1), x);
-    const fe x4   = fe_mul(fe_sq_n(x2, 2), x2);
-    const fe x5   = fe_mul(fe_sq_n(x4, 1), x);
-    const fe x10  = fe_mul(fe_sq_n(x5, 5), x5);
-    const fe x20  = fe_mul(fe_sq_n(x10, 10), x10);
-    const fe x25  = fe_mul(fe_sq_n(x20, 5), x5);
-    const fe x50  = fe_mul(fe_sq_n(x25, 25), x25);
-    const fe x100 = fe_mul(fe_sq_n(x50, 50), x50);
-    const fe x200 = fe_mul(fe_sq_n(x100, 100), x100);
-    const fe x250 = fe_mul(fe_sq_n(x200, 50), x50);
-    return fe_mul(fe_sq_n(x250, 2), x);
-}
-
-fe fe_inv(fe x) {
-    const fe x3 = fe_mul(fe_sq(x), x);
-    return fe_mul(fe_sq_n(fe_pow_p58(x), 3), x3);
-}
-
-digest fe_to_bytes(fe a) {
-    uint64_t l[5] = {a.l[0], a.l[1], a.l[2], a.l[3], a.l[4]};
-    for (int pass = 0; pass < 2; ++pass) {
-        l[1] += l[0] >> 51; l[0] &= MASK51;
-        l[2] += l[1] >> 51; l[1] &= MASK51;
-        l[3] += l[2] >> 51; l[2] &= MASK51;
-        l[4] += l[3] >> 51; l[3] &= MASK51;
-        l[0] += 19ull * (l[4] >> 51); l[4] &= MASK51;
+void keccak_f1600(uint64_t st[25]) {
+    uint64_t bc[5];
+    for (int round = 0; round < 24; ++round) {
+        for (int i = 0; i < 5; ++i) bc[i] = st[i] ^ st[i + 5] ^ st[i + 10] ^ st[i + 15] ^ st[i + 20];
+        for (int i = 0; i < 5; ++i) {
+            const uint64_t t = bc[(i + 4) % 5] ^ rotl64(bc[(i + 1) % 5], 1);
+            for (int j = 0; j < 25; j += 5) st[j + i] ^= t;
+        }
+        uint64_t t = st[1];
+        for (int i = 0; i < 24; ++i) {
+            const int j = KECCAK_PILN[i];
+            const uint64_t next = st[j];
+            st[j] = rotl64(t, KECCAK_ROTC[i]);
+            t = next;
+        }
+        for (int j = 0; j < 25; j += 5) {
+            for (int i = 0; i < 5; ++i) bc[i] = st[j + i];
+            for (int i = 0; i < 5; ++i) st[j + i] ^= (~bc[(i + 1) % 5]) & bc[(i + 2) % 5];
+        }
+        st[0] ^= KECCAK_RC[round];
     }
-    uint64_t q = (l[0] + 19ull) >> 51;
-    q = (l[1] + q) >> 51;
-    q = (l[2] + q) >> 51;
-    q = (l[3] + q) >> 51;
-    q = (l[4] + q) >> 51;
-
-    l[0] += 19ull * q;
-    l[1] += l[0] >> 51; l[0] &= MASK51;
-    l[2] += l[1] >> 51; l[1] &= MASK51;
-    l[3] += l[2] >> 51; l[2] &= MASK51;
-    l[4] += l[3] >> 51; l[3] &= MASK51;
-    l[4] &= MASK51;
-
-    digest out{};
-    const uint64_t w0 = l[0] | (l[1] << 51);
-    const uint64_t w1 = (l[1] >> 13) | (l[2] << 38);
-    const uint64_t w2 = (l[2] >> 26) | (l[3] << 25);
-    const uint64_t w3 = (l[3] >> 39) | (l[4] << 12);
-    write_u64_le(out.data() + 0, w0);
-    write_u64_le(out.data() + 8, w1);
-    write_u64_le(out.data() + 16, w2);
-    write_u64_le(out.data() + 24, w3);
-    return out;
 }
 
-bool fe_from_canonical_bytes(const uint8_t bytes[32], fe & out) {
-    if ((bytes[31] >> 7) != 0) return false;
-    const fe candidate = fe_from_le_unchecked(bytes);
-    const digest back = fe_to_bytes(candidate);
-    if (memcmp(back.data(), bytes, 32) != 0) return false;
-    out = candidate;
-    return true;
+// SHAKE256 sponge: rate 136 bytes, domain padding 0x1f || ... || 0x80. The state is zeroized on destruction.
+class shake256_xof {
+  public:
+    ~shake256_xof() { secure_zero(st, sizeof(st)); }
+
+    shake256_xof & absorb(const void * data, size_t len) {
+        const uint8_t * p = (const uint8_t *) data;
+        for (size_t i = 0; i < len; ++i) {
+            xor_byte(pos++, p[i]);
+            if (pos == RATE) {
+                keccak_f1600(st);
+                pos = 0;
+            }
+        }
+        return *this;
+    }
+
+    void squeeze(uint8_t * out, size_t len) {
+        if (!squeezing) {
+            xor_byte(pos, 0x1f);
+            xor_byte(RATE - 1, 0x80);
+            keccak_f1600(st);
+            pos = 0;
+            squeezing = true;
+        }
+        for (size_t i = 0; i < len; ++i) {
+            if (pos == RATE) {
+                keccak_f1600(st);
+                pos = 0;
+            }
+            out[i] = (uint8_t) (st[pos / 8] >> (8 * (pos % 8)));
+            ++pos;
+        }
+    }
+
+  private:
+    static constexpr size_t RATE = 136;
+    uint64_t st[25] = {};
+    size_t pos = 0;
+    bool squeezing = false;
+
+    void xor_byte(size_t i, uint8_t b) { st[i / 8] ^= (uint64_t) b << (8 * (i % 8)); }
+};
+
+// ---------------------------------------------------------------- GF(p), p = 2^448 - 2^224 - 1
+// Eight 56-bit limbs, value = sum l[i] 2^(56 i). 2^448 = 2^224 + 1 (mod p) folds the high half of a product into
+// limbs (k - 8) and (k - 4). Every operation returns limbs <= 2^56; fe_to_bytes produces the canonical residue.
+
+constexpr uint64_t M56 = (1ull << 56) - 1ull;
+
+struct fe448 {
+    uint64_t l[8];
+};
+
+constexpr fe448 FE_ZERO = {{0, 0, 0, 0, 0, 0, 0, 0}};
+constexpr fe448 FE_ONE = {{1, 0, 0, 0, 0, 0, 0, 0}};
+
+// Two carry passes with the 2^448 fold; input limbs < 2^63, output limbs <= 2^56.
+inline void fe_carry(uint64_t l[8]) {
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int i = 0; i < 7; ++i) {
+            l[i + 1] += l[i] >> 56;
+            l[i] &= M56;
+        }
+        const uint64_t top = l[7] >> 56;
+        l[7] &= M56;
+        l[0] += top;
+        l[4] += top;
+    }
 }
 
-bool fe_is_zero(fe a) {
-    const digest b = fe_to_bytes(a);
+inline fe448 fe_add(const fe448 & a, const fe448 & b) {
+    fe448 r;
+    for (int i = 0; i < 8; ++i) r.l[i] = a.l[i] + b.l[i];
+    fe_carry(r.l);
+    return r;
+}
+
+// a - b + 4p, limbwise non-negative for limbs <= 2^56.
+inline fe448 fe_sub(const fe448 & a, const fe448 & b) {
+    fe448 r;
+    for (int i = 0; i < 8; ++i) {
+        const uint64_t four_p = i == 4 ? 4 * (M56 - 1) : 4 * M56;
+        r.l[i] = a.l[i] + four_p - b.l[i];
+    }
+    fe_carry(r.l);
+    return r;
+}
+
+inline fe448 fe_neg(const fe448 & a) {
+    return fe_sub(FE_ZERO, a);
+}
+
+fe448 fe_reduce_wide(u128 c[15]) {
+    for (int k = 14; k >= 8; --k) {
+        c[k - 8] += c[k];
+        c[k - 4] += c[k];
+    }
+    for (int i = 0; i < 7; ++i) {
+        c[i + 1] += c[i] >> 56;
+        c[i] &= M56;
+    }
+    const u128 top = c[7] >> 56;
+    c[7] &= M56;
+    c[0] += top;
+    c[4] += top;
+    fe448 r;
+    for (int i = 0; i < 8; ++i) r.l[i] = (uint64_t) c[i];
+    fe_carry(r.l);
+    return r;
+}
+
+fe448 fe_mul(const fe448 & a, const fe448 & b) {
+    u128 c[15] = {};
+    for (int i = 0; i < 8; ++i) {
+        for (int j = 0; j < 8; ++j) c[i + j] += (u128) a.l[i] * (u128) b.l[j];
+    }
+    return fe_reduce_wide(c);
+}
+
+inline fe448 fe_sq(const fe448 & a) {
+    return fe_mul(a, a);
+}
+
+fe448 fe_mul_small(const fe448 & a, uint64_t s) {
+    u128 c[15] = {};
+    for (int i = 0; i < 8; ++i) c[i] = (u128) a.l[i] * (u128) s;
+    return fe_reduce_wide(c);
+}
+
+// Canonical 56-byte little-endian encoding of the residue in [0, p).
+void fe_to_bytes(const fe448 & a, uint8_t out[56]) {
+    uint64_t l[8];
+    memcpy(l, a.l, sizeof(l));
+    // Three exact carry-and-fold rounds: the first leaves an overflow of at most one, after which the low part is
+    // below 2^233, so the third round cannot overflow and every limb ends below 2^56.
+    for (int round = 0; round < 3; ++round) {
+        for (int i = 0; i < 7; ++i) {
+            l[i + 1] += l[i] >> 56;
+            l[i] &= M56;
+        }
+        const uint64_t top = l[7] >> 56;
+        l[7] &= M56;
+        l[0] += top;
+        l[4] += top;
+    }
+    for (int i = 0; i < 7; ++i) {
+        l[i + 1] += l[i] >> 56;
+        l[i] &= M56;
+    }
+    // l < 2^448 < 2 p; subtract p once when l >= p.
+    uint64_t t[8];
+    uint64_t borrow = 0;
+    for (int i = 0; i < 8; ++i) {
+        const uint64_t pi = i == 4 ? M56 - 1 : M56;
+        const uint64_t d = l[i] - pi - borrow;
+        borrow = d >> 63;
+        t[i] = d & M56;
+    }
+    const uint64_t keep_t = borrow - 1; // all ones when l >= p
+    for (int i = 0; i < 8; ++i) l[i] = (t[i] & keep_t) | (l[i] & ~keep_t);
+    for (int i = 0; i < 8; ++i) {
+        for (int b = 0; b < 7; ++b) out[7 * i + b] = (uint8_t) (l[i] >> (8 * b));
+    }
+}
+
+// Decodes 56 little-endian bytes; false when the value is not below p.
+bool fe_from_bytes_canonical(const uint8_t in[56], fe448 & out) {
+    uint64_t borrow = 0;
+    for (int i = 0; i < 8; ++i) {
+        uint64_t v = 0;
+        for (int b = 0; b < 7; ++b) v |= (uint64_t) in[7 * i + b] << (8 * b);
+        out.l[i] = v;
+        const uint64_t pi = i == 4 ? M56 - 1 : M56;
+        borrow = (v - pi - borrow) >> 63;
+    }
+    return borrow == 1;
+}
+
+bool fe_is_zero(const fe448 & a) {
+    uint8_t b[56];
+    fe_to_bytes(a, b);
     uint8_t acc = 0;
     for (uint8_t v : b) acc |= v;
     return acc == 0;
 }
 
-bool fe_eq(fe a, fe b) { return fe_is_zero(fe_sub(a, b)); }
-
-struct ext_point {
-    fe x, y, z, t;
-};
-
-struct cached_point {
-    fe y_plus_x, y_minus_x, z2, t2d;
-};
-
-constexpr ext_point EXT_IDENTITY = {FE_ZERO, FE_ONE, FE_ONE, FE_ZERO};
-
-ext_point ext_basepoint() {
-    const fe bx = fe_from_le_unchecked(BASEPOINT_X_LE);
-    const fe by = fe_from_le_unchecked(BASEPOINT_Y_LE);
-    return {bx, by, FE_ONE, fe_mul(bx, by)};
+bool fe_eq(const fe448 & a, const fe448 & b) {
+    return fe_is_zero(fe_sub(a, b));
 }
 
-ext_point ext_neg(const ext_point & p) { return {fe_neg(p.x), p.y, p.z, fe_neg(p.t)}; }
-
-cached_point ext_to_cached(const ext_point & p) {
-    return {fe_add(p.y, p.x), fe_sub(p.y, p.x), fe_add(p.z, p.z), fe_mul(p.t, FE_2D)};
+uint8_t fe_parity(const fe448 & a) {
+    uint8_t b[56];
+    fe_to_bytes(a, b);
+    return b[0] & 1u;
 }
 
-ext_point ext_add_cached(const ext_point & p, const cached_point & rhs) {
-    const fe a = fe_mul(fe_sub(p.y, p.x), rhs.y_minus_x);
-    const fe b = fe_mul(fe_add(p.y, p.x), rhs.y_plus_x);
-    const fe c = fe_mul(p.t, rhs.t2d);
-    const fe d = fe_mul(p.z, rhs.z2);
-    const fe e = fe_sub(b, a);
-    const fe f = fe_sub(d, c);
-    const fe g = fe_add(d, c);
-    const fe h = fe_add(b, a);
-    return {fe_mul(e, f), fe_mul(g, h), fe_mul(f, g), fe_mul(e, h)};
+// a^e for a public little-endian 448-bit exponent (fixed square-and-multiply schedule per exponent).
+fe448 fe_pow(const fe448 & a, const uint8_t e[56]) {
+    fe448 r = FE_ONE;
+    for (int i = 447; i >= 0; --i) {
+        r = fe_sq(r);
+        if ((e[i >> 3] >> (i & 7)) & 1u) r = fe_mul(r, a);
+    }
+    return r;
 }
 
-ext_point ext_add(const ext_point & p, const ext_point & q) {
-    return ext_add_cached(p, ext_to_cached(q));
-}
-
-ext_point ext_double(const ext_point & p) {
-    const fe a   = fe_sq(p.x);
-    const fe b   = fe_sq(p.y);
-    const fe c   = fe_sq(p.z);
-    const fe c2  = fe_add(c, c);
-    const fe xpy = fe_sq(fe_add(p.x, p.y));
-    const fe ab  = fe_add(a, b);
-    const fe e   = fe_sub(xpy, ab);
-    const fe g   = fe_sub(b, a);
-    const fe f   = fe_sub(g, c2);
-    const fe h   = fe_sub(FE_ZERO, ab);
-    return {fe_mul(e, f), fe_mul(g, h), fe_mul(f, g), fe_mul(e, h)};
-}
-
-ext_point ext_double_no_t(const ext_point & p) {
-    const fe a   = fe_sq(p.x);
-    const fe b   = fe_sq(p.y);
-    const fe c   = fe_sq(p.z);
-    const fe c2  = fe_add(c, c);
-    const fe xpy = fe_sq(fe_add(p.x, p.y));
-    const fe ab  = fe_add(a, b);
-    const fe e   = fe_sub(xpy, ab);
-    const fe g   = fe_sub(b, a);
-    const fe f   = fe_sub(g, c2);
-    const fe h   = fe_sub(FE_ZERO, ab);
-    return {fe_mul(e, f), fe_mul(g, h), fe_mul(f, g), FE_ZERO};
-}
-
-bool ext_is_identity(const ext_point & p) { return fe_is_zero(p.x) && fe_eq(p.y, p.z); }
-
-bool ext_is_small_order(const ext_point & p) {
-    return ext_is_identity(ext_double_no_t(ext_double_no_t(ext_double_no_t(p))));
-}
-
-bool ext_eq_point(const ext_point & a, const ext_point & b) {
-    return fe_eq(fe_mul(a.x, b.z), fe_mul(b.x, a.z)) && fe_eq(fe_mul(a.y, b.z), fe_mul(b.y, a.z));
-}
-
-digest ext_compress(const ext_point & p) {
-    const fe z_inv = fe_inv(p.z);
-    const digest x = fe_to_bytes(fe_mul(p.x, z_inv));
-    digest y = fe_to_bytes(fe_mul(p.y, z_inv));
-    y[31] |= (uint8_t) ((x[0] & 1u) << 7);
-    return y;
-}
-
-bool ext_decompress_canonical(const uint8_t bytes[32], ext_point & out) {
-    const uint8_t sign = (bytes[31] >> 7) & 1u;
-    uint8_t y_bytes[32];
-    memcpy(y_bytes, bytes, 32);
-    y_bytes[31] &= 0x7fu;
-    fe y;
-    if (!fe_from_canonical_bytes(y_bytes, y)) return false;
-
-    const fe y2  = fe_sq(y);
-    const fe u   = fe_sub(y2, FE_ONE);
-    const fe v   = fe_add(fe_mul(y2, FE_D), FE_ONE);
-    const fe v3  = fe_mul(fe_sq(v), v);
-    const fe v7  = fe_mul(fe_sq(v3), v);
-    const fe uv7 = fe_mul(u, v7);
-    fe x         = fe_mul(fe_mul(u, v3), fe_pow_p58(uv7));
-
-    const fe vx2 = fe_mul(v, fe_sq(x));
-    if (!fe_eq(vx2, u)) {
-        if (fe_eq(vx2, fe_neg(u))) {
-            x = fe_mul(x, FE_SQRT_M1);
-        } else {
-            return false;
+// p - 2 and (p - 3) / 4 as little-endian bytes. p = 2^448 - 2^224 - 1: every bit set except bit 224.
+struct fe_exponents {
+    uint8_t p_minus_2[56];
+    uint8_t p_minus_3_div_4[56];
+    fe_exponents() {
+        uint8_t p[56];
+        memset(p, 0xff, sizeof(p));
+        p[28] = 0xfe;
+        memcpy(p_minus_2, p, 56);
+        p_minus_2[0] = 0xfd;
+        uint8_t pm3[56];
+        memcpy(pm3, p, 56);
+        pm3[0] = 0xfc;
+        for (int i = 0; i < 56; ++i) {
+            const uint8_t hi = i + 1 < 56 ? pm3[i + 1] : 0;
+            p_minus_3_div_4[i] = (uint8_t) ((pm3[i] >> 2) | (hi << 6));
         }
     }
-    const digest xb = fe_to_bytes(x);
-    uint8_t any = 0;
-    for (uint8_t b : xb) any |= b;
-    if (any == 0 && sign == 1) return false;
-    if ((xb[0] & 1u) != sign) x = fe_neg(x);
-    out = {x, y, FE_ONE, fe_mul(x, y)};
+};
+
+const fe_exponents & exponents() {
+    static const fe_exponents e;
+    return e;
+}
+
+inline fe448 fe_inv(const fe448 & a) {
+    return fe_pow(a, exponents().p_minus_2);
+}
+
+// ---------------------------------------------------------------- Edwards448: x^2 + y^2 = 1 + d x^2 y^2, d = -39081
+// Projective (X : Y : Z) with the RFC 8032 section 5.2.4 formulas, complete because d is not a square.
+
+constexpr uint64_t ED448_NEG_D = 39081;
+
+struct pt448 {
+    fe448 X, Y, Z;
+};
+
+constexpr pt448 PT_IDENTITY = {FE_ZERO, FE_ONE, FE_ONE};
+
+pt448 pt_add(const pt448 & p, const pt448 & q) {
+    const fe448 a = fe_mul(p.Z, q.Z);
+    const fe448 b = fe_sq(a);
+    const fe448 c = fe_mul(p.X, q.X);
+    const fe448 d = fe_mul(p.Y, q.Y);
+    const fe448 e = fe_neg(fe_mul_small(fe_mul(c, d), ED448_NEG_D));
+    const fe448 f = fe_sub(b, e);
+    const fe448 g = fe_add(b, e);
+    const fe448 h = fe_mul(fe_add(p.X, p.Y), fe_add(q.X, q.Y));
+    pt448 r;
+    r.X = fe_mul(fe_mul(a, f), fe_sub(fe_sub(h, c), d));
+    r.Y = fe_mul(fe_mul(a, g), fe_sub(d, c));
+    r.Z = fe_mul(f, g);
+    return r;
+}
+
+pt448 pt_double(const pt448 & p) {
+    const fe448 b = fe_sq(fe_add(p.X, p.Y));
+    const fe448 c = fe_sq(p.X);
+    const fe448 d = fe_sq(p.Y);
+    const fe448 e = fe_add(c, d);
+    const fe448 h = fe_sq(p.Z);
+    const fe448 j = fe_sub(e, fe_add(h, h));
+    pt448 r;
+    r.X = fe_mul(fe_sub(b, e), j);
+    r.Y = fe_mul(e, fe_sub(c, d));
+    r.Z = fe_mul(e, j);
+    return r;
+}
+
+inline void fe_cswap(fe448 & a, fe448 & b, uint64_t mask) {
+    for (int i = 0; i < 8; ++i) {
+        const uint64_t t = mask & (a.l[i] ^ b.l[i]);
+        a.l[i] ^= t;
+        b.l[i] ^= t;
+    }
+}
+
+inline void pt_cswap(pt448 & a, pt448 & b, uint64_t mask) {
+    fe_cswap(a.X, b.X, mask);
+    fe_cswap(a.Y, b.Y, mask);
+    fe_cswap(a.Z, b.Z, mask);
+}
+
+// [k] P for a 448-bit little-endian scalar: Montgomery ladder over complete additions with masked swaps, so the
+// sequence of field operations does not depend on k.
+pt448 pt_mul(const pt448 & p, const uint8_t k[56]) {
+    pt448 r0 = PT_IDENTITY, r1 = p;
+    for (int i = 447; i >= 0; --i) {
+        const uint64_t mask = 0ull - (uint64_t) ((k[i >> 3] >> (i & 7)) & 1u);
+        pt_cswap(r0, r1, mask);
+        r1 = pt_add(r0, r1);
+        r0 = pt_double(r0);
+        pt_cswap(r0, r1, mask);
+    }
+    secure_zero(&r1, sizeof(r1));
+    return r0;
+}
+
+void pt_encode(const pt448 & p, uint8_t out[57]) {
+    const fe448 zi = fe_inv(p.Z);
+    const fe448 x = fe_mul(p.X, zi);
+    const fe448 y = fe_mul(p.Y, zi);
+    fe_to_bytes(y, out);
+    out[56] = (uint8_t) (fe_parity(x) << 7);
+}
+
+// RFC 8032 section 5.2.3 decoding, strict: the low seven bits of byte 56 must be zero, y < p, and x = 0 with the sign
+// bit set is refused.
+bool pt_decode_strict(const uint8_t in[57], pt448 & out) {
+    if (in[56] & 0x7fu) return false;
+    const uint8_t sign = in[56] >> 7;
+    fe448 y;
+    if (!fe_from_bytes_canonical(in, y)) return false;
+    const fe448 yy = fe_sq(y);
+    const fe448 u = fe_sub(FE_ONE, yy);                               // 1 - y^2
+    const fe448 v = fe_add(FE_ONE, fe_mul_small(yy, ED448_NEG_D));   // 1 - d y^2
+    // x = u^3 v (u^5 v^3)^((p - 3) / 4)
+    const fe448 u2 = fe_sq(u);
+    const fe448 u3 = fe_mul(u2, u);
+    const fe448 u5 = fe_mul(u3, u2);
+    const fe448 v3 = fe_mul(fe_sq(v), v);
+    fe448 x = fe_mul(fe_mul(u3, v), fe_pow(fe_mul(u5, v3), exponents().p_minus_3_div_4));
+    if (!fe_eq(fe_mul(v, fe_sq(x)), u)) return false;
+    if (fe_is_zero(x)) {
+        if (sign) return false;
+    } else if (fe_parity(x) != sign) {
+        x = fe_neg(x);
+    }
+    out.X = x;
+    out.Y = y;
+    out.Z = FE_ONE;
     return true;
 }
 
-bool scalar_is_canonical(const uint8_t s[32]) {
-    const uint64_t w[4] = {
-        read_u64_le(s + 0), read_u64_le(s + 8), read_u64_le(s + 16), read_u64_le(s + 24),
-    };
-    for (int i = 3; i >= 0; --i) {
-        if (w[i] < ORDER_L[i]) return true;
-        if (w[i] > ORDER_L[i]) return false;
-    }
-    return false;
+bool pt_eq(const pt448 & a, const pt448 & b) {
+    return fe_eq(fe_mul(a.X, b.Z), fe_mul(b.X, a.Z)) && fe_eq(fe_mul(a.Y, b.Z), fe_mul(b.Y, a.Z));
 }
 
-digest reduce_512_mod_l(const uint8_t wide[64]) {
-    uint64_t rem[5] = {0, 0, 0, 0, 0};
-    for (int byte_idx = 63; byte_idx >= 0; --byte_idx) {
-        uint64_t carry = wide[byte_idx];
-        for (int i = 0; i < 5; ++i) {
-            const uint64_t next_carry = rem[i] >> 56;
-            rem[i] = (rem[i] << 8) | carry;
-            carry = next_carry;
-        }
-        const u128 top = ((u128) rem[4] << 64) | (u128) rem[3];
-        const u128 q = top / (((u128) 1 << 60) + 1);
-        if (q > 0) {
-            const u128 p0 = q * (u128) ORDER_L[0];
-            const u128 p1 = q * (u128) ORDER_L[1] + (p0 >> 64);
-            const u128 p2 = p1 >> 64;
-            const u128 p3 = q * (u128) ORDER_L[3] + (p2 >> 64);
-            const uint64_t sub_limbs[5] = {
-                (uint64_t) p0, (uint64_t) p1, (uint64_t) p2, (uint64_t) p3, (uint64_t) (p3 >> 64),
-            };
-            u128 borrow = 0;
-            for (int i = 0; i < 5; ++i) {
-                const u128 s = (u128) sub_limbs[i] + borrow;
-                if ((u128) rem[i] >= s) {
-                    rem[i] = (uint64_t) ((u128) rem[i] - s);
-                    borrow = 0;
-                } else {
-                    rem[i] = (uint64_t) (((u128) 1 << 64) + (u128) rem[i] - s);
-                    borrow = 1;
-                }
-            }
-        }
-        auto ge_l = [&]() -> bool {
-            if (rem[4] > 0) return true;
-            for (int i = 3; i >= 0; --i) {
-                if (rem[i] > ORDER_L[i]) return true;
-                if (rem[i] < ORDER_L[i]) return false;
-            }
-            return true;
-        };
-        if (ge_l()) {
-            u128 borrow = 0;
-            for (int i = 0; i < 4; ++i) {
-                const u128 s = (u128) ORDER_L[i] + borrow;
-                if ((u128) rem[i] >= s) {
-                    rem[i] = (uint64_t) ((u128) rem[i] - s);
-                    borrow = 0;
-                } else {
-                    rem[i] = (uint64_t) (((u128) 1 << 64) + (u128) rem[i] - s);
-                    borrow = 1;
-                }
-            }
-            rem[4] -= (uint64_t) borrow;
-        }
-    }
-    digest out{};
-    for (int i = 0; i < 4; ++i) write_u64_le(out.data() + 8 * i, rem[i]);
-    return out;
+inline pt448 pt_times4(const pt448 & p) {
+    return pt_double(pt_double(p));
 }
 
-inline unsigned two_bits_at(const uint8_t scalar[32], int win_idx) {
-    const int bit_pos = 2 * win_idx;
-    return (unsigned) ((scalar[bit_pos / 8] >> (bit_pos % 8)) & 0x03u);
+// [4] P == identity, i.e. P lies in the 4-torsion E[4].
+bool pt_is_small_order(const pt448 & p) {
+    const pt448 q = pt_times4(p);
+    return fe_is_zero(q.X) && fe_eq(q.Y, q.Z);
 }
 
-ext_point shamir_mul2(const uint8_t s[32], const ext_point & b_pt, const uint8_t k[32], const ext_point & q_pt) {
-    cached_point table[4][4];
-    const ext_point b2 = ext_double(b_pt);
-    const ext_point b3 = ext_add(b2, b_pt);
-    const ext_point bs[4] = {EXT_IDENTITY, b_pt, b2, b3};
+// RFC 8032 Ed448 base point B (canonical encoding).
+constexpr uint8_t ED448_BASE_ENC[57] = {
+    0x14, 0xfa, 0x30, 0xf2, 0x5b, 0x79, 0x08, 0x98, 0xad, 0xc8, 0xd7, 0x4e, 0x2c, 0x13, 0xbd, 0xfd, 0xc4, 0x39, 0x7c,
+    0xe6, 0x1c, 0xff, 0xd3, 0x3a, 0xd7, 0xc2, 0xa0, 0x05, 0x1e, 0x9c, 0x78, 0x87, 0x40, 0x98, 0xa3, 0x6c, 0x73, 0x73,
+    0xea, 0x4b, 0x62, 0xc7, 0xc9, 0x56, 0x37, 0x20, 0x76, 0x88, 0x24, 0xbc, 0xb6, 0x6e, 0x71, 0x46, 0x3f, 0x69, 0x00,
+};
 
-    const ext_point q2 = ext_double(q_pt);
-    const ext_point q3 = ext_add(q2, q_pt);
-    const ext_point qs[4] = {EXT_IDENTITY, q_pt, q2, q3};
-
-    for (int i = 0; i < 4; ++i) {
-        for (int j = 0; j < 4; ++j) {
-            ext_point pt = (i == 0) ? qs[j] : (j == 0 ? bs[i] : ext_add(bs[i], qs[j]));
-            table[i][j] = ext_to_cached(pt);
-        }
-    }
-
-    ext_point acc = EXT_IDENTITY;
-    for (int win = 127; win >= 0; --win) {
-        const unsigned si = two_bits_at(s, win);
-        const unsigned ki = two_bits_at(k, win);
-        if (si != 0 || ki != 0) {
-            acc = ext_add_cached(ext_double(ext_double_no_t(acc)), table[si][ki]);
-        } else {
-            acc = ext_double_no_t(ext_double_no_t(acc));
-        }
-    }
-    return acc;
+const pt448 & pt_base() {
+    static const pt448 b = [] {
+        pt448 p{};
+        const bool ok = pt_decode_strict(ED448_BASE_ENC, p);
+        (void) ok;
+        return p;
+    }();
+    return b;
 }
 
-ext_point scalar_mul_base(const uint8_t scalar[32]) {
-    const uint8_t zero[32] = {};
-    return shamir_mul2(scalar, ext_basepoint(), zero, EXT_IDENTITY);
+// ---------------------------------------------------------------- scalars mod L = 2^446 - 13818066809895115352007386748515426880336692474882178609894547503885
+
+constexpr uint64_t ED448_L[7] = {
+    0x2378c292ab5844f3ull, 0x216cc2728dc58f55ull, 0xc44edb49aed63690ull, 0xffffffff7cca23e9ull,
+    0xffffffffffffffffull, 0xffffffffffffffffull, 0x3fffffffffffffffull,
+};
+
+// r = (little-endian integer in[0..len)) mod L, bit-serial with a masked conditional subtraction per bit.
+void sc_reduce(const uint8_t * in, size_t len, uint64_t r[7]) {
+    for (int i = 0; i < 7; ++i) r[i] = 0;
+    for (size_t bit = len * 8; bit-- > 0;) {
+        // r < L < 2^446, so 2 r + 1 < 2^447 fits in seven words.
+        for (int i = 6; i > 0; --i) r[i] = (r[i] << 1) | (r[i - 1] >> 63);
+        r[0] = (r[0] << 1) | (uint64_t) ((in[bit >> 3] >> (bit & 7)) & 1u);
+        uint64_t t[7];
+        uint64_t borrow = 0;
+        for (int i = 0; i < 7; ++i) {
+            const u128 d = (u128) r[i] - (u128) ED448_L[i] - (u128) borrow;
+            t[i] = (uint64_t) d;
+            borrow = (uint64_t) (d >> 64) & 1u;
+        }
+        const uint64_t keep_t = borrow - 1; // all ones when r >= L
+        for (int i = 0; i < 7; ++i) r[i] = (t[i] & keep_t) | (r[i] & ~keep_t);
+        secure_zero(t, sizeof(t));
+    }
+}
+
+void sc_to_bytes(const uint64_t s[7], uint8_t out[57]) {
+    for (int i = 0; i < 7; ++i) write_u64_le(out + 8 * i, s[i]);
+    out[56] = 0;
+}
+
+// S < L for the 57-byte little-endian S of a signature (byte 56 must be zero).
+bool sc_is_canonical(const uint8_t s[57]) {
+    if (s[56] != 0) return false;
+    uint64_t borrow = 0;
+    for (int i = 0; i < 7; ++i) {
+        const u128 d = (u128) read_u64_le(s + 8 * i) - (u128) ED448_L[i] - (u128) borrow;
+        borrow = (uint64_t) (d >> 64) & 1u;
+    }
+    return borrow == 1;
+}
+
+// (r + k a) mod L for 56-byte little-endian k, a and r.
+void sc_muladd(const uint8_t k[56], const uint8_t a[56], const uint8_t r[56], uint64_t out[7]) {
+    uint64_t kw[7], aw[7], prod[15] = {};
+    for (int i = 0; i < 7; ++i) {
+        kw[i] = read_u64_le(k + 8 * i);
+        aw[i] = read_u64_le(a + 8 * i);
+    }
+    for (int i = 0; i < 7; ++i) {
+        u128 carry = 0;
+        for (int j = 0; j < 7; ++j) {
+            const u128 acc = (u128) prod[i + j] + (u128) kw[i] * (u128) aw[j] + carry;
+            prod[i + j] = (uint64_t) acc;
+            carry = acc >> 64;
+        }
+        prod[i + 7] = (uint64_t) carry;
+    }
+    u128 carry = 0;
+    for (int i = 0; i < 15; ++i) {
+        const u128 acc = (u128) prod[i] + (u128) (i < 7 ? read_u64_le(r + 8 * i) : 0) + carry;
+        prod[i] = (uint64_t) acc;
+        carry = acc >> 64;
+    }
+    uint8_t wide[120];
+    for (int i = 0; i < 15; ++i) write_u64_le(wide + 8 * i, prod[i]);
+    sc_reduce(wide, sizeof(wide), out);
+    secure_zero(wide, sizeof(wide));
+    secure_zero(prod, sizeof(prod));
+    secure_zero(aw, sizeof(aw));
+}
+
+// ---------------------------------------------------------------- RFC 8032 Ed448 (empty context)
+
+constexpr uint8_t ED448_DOM4_EMPTY[10] = {'S', 'i', 'g', 'E', 'd', '4', '4', '8', 0x00, 0x00};
+
+struct ed448_expanded {
+    uint8_t a[57];      // clamped secret scalar, byte 56 zero
+    uint8_t prefix[57]; // nonce prefix
+    ~ed448_expanded() {
+        secure_zero(a, sizeof(a));
+        secure_zero(prefix, sizeof(prefix));
+    }
+};
+
+void ed448_expand(const ed448_seed & seed, ed448_expanded & out) {
+    uint8_t h[114];
+    shake256_xof().absorb(seed.data(), seed.size()).squeeze(h, sizeof(h));
+    memcpy(out.a, h, 57);
+    out.a[0] &= 0xfcu;
+    out.a[55] |= 0x80u;
+    out.a[56] = 0;
+    memcpy(out.prefix, h + 57, 57);
+    secure_zero(h, sizeof(h));
+}
+
+// SHAKE256(dom4(0, "") || parts... , 114) mod L, as 56 little-endian bytes.
+void ed448_hash_mod_l(const uint8_t * p0, size_t n0, const uint8_t * p1, size_t n1, const void * msg, size_t msg_len,
+                      uint8_t out[56]) {
+    shake256_xof x;
+    x.absorb(ED448_DOM4_EMPTY, sizeof(ED448_DOM4_EMPTY)).absorb(p0, n0).absorb(p1, n1).absorb(msg, msg_len);
+    uint8_t wide[114];
+    x.squeeze(wide, sizeof(wide));
+    uint64_t r[7];
+    sc_reduce(wide, sizeof(wide), r);
+    for (int i = 0; i < 7; ++i) write_u64_le(out + 8 * i, r[i]);
+    secure_zero(wide, sizeof(wide));
+    secure_zero(r, sizeof(r));
 }
 
 } // namespace
 
-// ---------------------------------------------------------------- SHA-256 / SHA-512
+// ---------------------------------------------------------------- SHA-256
 
 struct sha256_hasher::state {
 #if defined(__APPLE__)
@@ -581,121 +646,64 @@ digest sha256_bytes(const void * data, size_t len) {
     return h.finalize();
 }
 
-std::array<uint8_t, 64> sha512_bytes(const void * data, size_t len) {
-    std::array<uint8_t, 64> out{};
-#if defined(__APPLE__)
-    CC_SHA512(data, (CC_LONG) len, out.data());
-#else
-    unsigned int olen = 0;
-    EVP_Digest(data, len, out.data(), &olen, EVP_sha512(), nullptr);
-#endif
-    return out;
+// ---------------------------------------------------------------- SHAKE256 / Ed448 API
+
+void shake256(const void * data, size_t len, uint8_t * out, size_t out_len) {
+    shake256_xof().absorb(data, len).squeeze(out, out_len);
 }
 
-// ---------------------------------------------------------------- Ed25519 API
-
-digest ed25519_pubkey_from_seed(const digest & seed) {
-    auto h = sha512_bytes(seed.data(), seed.size());
-    uint8_t scalar[32];
-    memcpy(scalar, h.data(), 32);
-    scalar[0] &= 248u;
-    scalar[31] &= 127u;
-    scalar[31] |= 64u;
-    const digest pk = ext_compress(scalar_mul_base(scalar));
-    secure_zero(scalar, sizeof(scalar));
-    secure_zero(h.data(), h.size());
+ed448_pub ed448_pubkey_from_seed(const ed448_seed & seed) {
+    ed448_expanded ex;
+    ed448_expand(seed, ex);
+    pt448 a_pt = pt_mul(pt_base(), ex.a);
+    ed448_pub pk{};
+    pt_encode(a_pt, pk.data());
+    secure_zero(&a_pt, sizeof(a_pt));
     return pk;
 }
 
-ed25519_sig ed25519_sign(const digest & seed, const void * msg, size_t msg_len) {
-    auto h = sha512_bytes(seed.data(), seed.size());
-    uint8_t a[32];
-    memcpy(a, h.data(), 32);
-    a[0] &= 248u;
-    a[31] &= 127u;
-    a[31] |= 64u;
-    const digest pk = ext_compress(scalar_mul_base(a));
+ed448_sig ed448_sign(const ed448_seed & seed, const void * msg, size_t msg_len) {
+    ed448_expanded ex;
+    ed448_expand(seed, ex);
+    pt448 a_pt = pt_mul(pt_base(), ex.a);
+    uint8_t a_enc[57];
+    pt_encode(a_pt, a_enc);
 
-    // r = SHA-512(prefix || msg) mod L
-    std::vector<uint8_t> buf(32 + msg_len);
-    memcpy(buf.data(), h.data() + 32, 32);
-    if (msg_len) memcpy(buf.data() + 32, msg, msg_len);
-    auto r_wide = sha512_bytes(buf.data(), buf.size());
-    secure_zero(buf.data(), buf.size());
-    const digest r_scalar = reduce_512_mod_l(r_wide.data());
-    const digest r_enc = ext_compress(scalar_mul_base(r_scalar.data()));
+    // r = SHAKE256(dom4 || prefix || M, 114) mod L, R = [r] B
+    uint8_t r[56];
+    ed448_hash_mod_l(ex.prefix, sizeof(ex.prefix), nullptr, 0, msg, msg_len, r);
+    pt448 r_pt = pt_mul(pt_base(), r);
+    ed448_sig sig{};
+    pt_encode(r_pt, sig.data());
 
-    // k = SHA-512(R || A || msg) mod L
-    std::vector<uint8_t> kbuf(64 + msg_len);
-    memcpy(kbuf.data(), r_enc.data(), 32);
-    memcpy(kbuf.data() + 32, pk.data(), 32);
-    if (msg_len) memcpy(kbuf.data() + 64, msg, msg_len);
-    const auto k_wide = sha512_bytes(kbuf.data(), kbuf.size());
-    const digest k_scalar = reduce_512_mod_l(k_wide.data());
+    // k = SHAKE256(dom4 || R || A || M, 114) mod L, S = (r + k a) mod L
+    uint8_t k[56];
+    ed448_hash_mod_l(sig.data(), 57, a_enc, 57, msg, msg_len, k);
+    uint64_t s[7];
+    sc_muladd(k, ex.a, r, s);
+    sc_to_bytes(s, sig.data() + 57);
 
-    // s = (r + k * a) mod L
-    uint64_t prod[8] = {};
-    uint64_t kw[4], aw[4], rw[4];
-    for (int i = 0; i < 4; ++i) {
-        kw[i] = read_u64_le(k_scalar.data() + 8 * i);
-        aw[i] = read_u64_le(a + 8 * i);
-        rw[i] = read_u64_le(r_scalar.data() + 8 * i);
-    }
-    for (int i = 0; i < 4; ++i) {
-        u128 carry = 0;
-        for (int j = 0; j < 4; ++j) {
-            const u128 acc = (u128) prod[i + j] + (u128) kw[i] * (u128) aw[j] + carry;
-            prod[i + j] = (uint64_t) acc;
-            carry = acc >> 64;
-        }
-        prod[i + 4] += (uint64_t) carry;
-    }
-    u128 carry = 0;
-    for (int i = 0; i < 4; ++i) {
-        const u128 acc = (u128) prod[i] + (u128) rw[i] + carry;
-        prod[i] = (uint64_t) acc;
-        carry = acc >> 64;
-    }
-    for (int i = 4; i < 8; ++i) {
-        const u128 acc = (u128) prod[i] + carry;
-        prod[i] = (uint64_t) acc;
-        carry = acc >> 64;
-    }
-    uint8_t s_wide[64];
-    for (int i = 0; i < 8; ++i) write_u64_le(s_wide + 8 * i, prod[i]);
-    const digest s_scalar = reduce_512_mod_l(s_wide);
-
-    secure_zero(a, sizeof(a));
-    secure_zero(aw, sizeof(aw));
-    secure_zero(h.data(), h.size());
-    secure_zero(r_wide.data(), r_wide.size());
-
-    ed25519_sig sig{};
-    memcpy(sig.data(), r_enc.data(), 32);
-    memcpy(sig.data() + 32, s_scalar.data(), 32);
+    secure_zero(r, sizeof(r));
+    secure_zero(s, sizeof(s));
+    secure_zero(&a_pt, sizeof(a_pt));
+    secure_zero(&r_pt, sizeof(r_pt));
     return sig;
 }
 
-bool ed25519_verify_strict(const digest & pubkey, const void * msg, size_t msg_len, const ed25519_sig & sig) {
-    ext_point a_pt;
-    if (!ext_decompress_canonical(pubkey.data(), a_pt) || ext_is_small_order(a_pt)) return false;
-
+bool ed448_verify_strict(const ed448_pub & pubkey, const void * msg, size_t msg_len, const ed448_sig & sig) {
     const uint8_t * r_bytes = sig.data();
-    const uint8_t * s_bytes = sig.data() + 32;
-    if (!scalar_is_canonical(s_bytes)) return false;
+    const uint8_t * s_bytes = sig.data() + 57;
+    if (!sc_is_canonical(s_bytes)) return false;
+    pt448 a_pt, r_pt;
+    if (!pt_decode_strict(pubkey.data(), a_pt) || pt_is_small_order(a_pt)) return false;
+    if (!pt_decode_strict(r_bytes, r_pt) || pt_is_small_order(r_pt)) return false;
 
-    ext_point r_pt;
-    if (!ext_decompress_canonical(r_bytes, r_pt) || ext_is_small_order(r_pt)) return false;
-
-    std::vector<uint8_t> kbuf(64 + msg_len);
-    memcpy(kbuf.data(), r_bytes, 32);
-    memcpy(kbuf.data() + 32, pubkey.data(), 32);
-    if (msg_len) memcpy(kbuf.data() + 64, msg, msg_len);
-    const auto k_wide = sha512_bytes(kbuf.data(), kbuf.size());
-    const digest k_scalar = reduce_512_mod_l(k_wide.data());
-
-    const ext_point check_pt = shamir_mul2(s_bytes, ext_basepoint(), k_scalar.data(), ext_neg(a_pt));
-    return ext_eq_point(check_pt, r_pt);
+    uint8_t k[56];
+    ed448_hash_mod_l(r_bytes, 57, pubkey.data(), 57, msg, msg_len, k);
+    // [4] S B == [4] R + [4 k] A
+    const pt448 lhs = pt_times4(pt_mul(pt_base(), s_bytes));
+    const pt448 rhs = pt_times4(pt_add(r_pt, pt_mul(a_pt, k)));
+    return pt_eq(lhs, rhs);
 }
 
 // ---------------------------------------------------------------- worker_identity
@@ -704,15 +712,15 @@ worker_identity::~worker_identity() {
     secure_zero(seed.data(), seed.size());
 }
 
-worker_identity worker_identity::from_seed(const digest & s) {
+worker_identity worker_identity::from_seed(const ed448_seed & s) {
     worker_identity id;
     id.seed = s;
-    id.pubkey = ed25519_pubkey_from_seed(s);
+    id.pubkey = ed448_pubkey_from_seed(s);
     return id;
 }
 
 bool worker_identity::generate(worker_identity & out, std::string & err) {
-    digest s{};
+    ed448_seed s{};
     FILE * f = fopen("/dev/urandom", "rb");
     if (!f) {
         err = "cannot open /dev/urandom";
@@ -747,16 +755,19 @@ bool worker_identity::load_or_create(const std::string & path, worker_identity &
             if (raw.size() > 256) break;
         }
         ::close(fd);
-        digest s{};
-        if (raw.size() == 32) {
-            memcpy(s.data(), raw.data(), 32);
+        ed448_seed s{};
+        if (raw.size() == s.size()) {
+            memcpy(s.data(), raw.data(), s.size());
         } else {
             std::string trimmed((const char *) raw.data(), raw.size());
             while (!trimmed.empty() && (trimmed.back() == '\n' || trimmed.back() == '\r' || trimmed.back() == ' ' || trimmed.back() == '\t')) {
                 trimmed.pop_back();
             }
-            if (!parse_hex32(trimmed, s)) {
-                err = "key file must be 32 raw bytes or 64 hex chars: " + path;
+            const bool ok = parse_hex(trimmed, s.data(), s.size());
+            secure_zero(&trimmed[0], trimmed.size());
+            if (!ok) {
+                secure_zero(raw.data(), raw.size());
+                err = "key file must be 57 raw bytes or 114 hex chars: " + path;
                 return false;
             }
         }
@@ -786,8 +797,8 @@ bool worker_identity::load_or_create(const std::string & path, worker_identity &
     return true;
 }
 
-ed25519_sig worker_identity::sign(const void * msg, size_t len) const {
-    return ed25519_sign(seed, msg, len);
+ed448_sig worker_identity::sign(const void * msg, size_t len) const {
+    return ed448_sign(seed, msg, len);
 }
 
 // ---------------------------------------------------------------- worker_receipt
@@ -814,8 +825,8 @@ std::array<uint8_t, WORKER_RECEIPT_WIRE_BYTES> worker_receipt::to_bytes() const 
     memcpy(out.data() + off, b_star_sha256.data(), 32); off += 32;
     memcpy(out.data() + off, y_col_merkle_root.data(), 32); off += 32;
     write_u64_le(out.data() + off, seq); off += 8;
-    memcpy(out.data() + off, worker_pubkey.data(), 32); off += 32;
-    memcpy(out.data() + off, signature.data(), 64); off += 64;
+    memcpy(out.data() + off, worker_pubkey.data(), worker_pubkey.size()); off += worker_pubkey.size();
+    memcpy(out.data() + off, signature.data(), signature.size());
     return out;
 }
 
@@ -828,8 +839,8 @@ bool worker_receipt::from_bytes(const uint8_t * data, size_t len, worker_receipt
     memcpy(out.b_star_sha256.data(), data + off, 32); off += 32;
     memcpy(out.y_col_merkle_root.data(), data + off, 32); off += 32;
     out.seq = read_u64_le(data + off); off += 8;
-    memcpy(out.worker_pubkey.data(), data + off, 32); off += 32;
-    memcpy(out.signature.data(), data + off, 64); off += 64;
+    memcpy(out.worker_pubkey.data(), data + off, out.worker_pubkey.size()); off += out.worker_pubkey.size();
+    memcpy(out.signature.data(), data + off, out.signature.size());
     return true;
 }
 
@@ -841,7 +852,7 @@ void worker_receipt::sign_with(const worker_identity & id) {
 
 bool worker_receipt::verify_strict() const {
     const auto payload = signing_bytes();
-    return ed25519_verify_strict(worker_pubkey, payload.data(), payload.size(), signature);
+    return ed448_verify_strict(worker_pubkey, payload.data(), payload.size(), signature);
 }
 
 // ---------------------------------------------------------------- y_col_tree
@@ -989,23 +1000,27 @@ std::string hex_encode(const uint8_t * data, size_t len) {
     return out;
 }
 
-bool parse_hex32(const std::string & hex, digest & out) {
+bool parse_hex(const std::string & hex, uint8_t * out, size_t n) {
     size_t start = 0;
-    if (hex.size() == 66 && hex[0] == '0' && (hex[1] == 'x' || hex[1] == 'X')) start = 2;
-    if (hex.size() - start != 64) return false;
+    if (hex.size() == 2 * n + 2 && hex[0] == '0' && (hex[1] == 'x' || hex[1] == 'X')) start = 2;
+    if (hex.size() - start != 2 * n) return false;
     auto nib = [](char c) -> int {
         if (c >= '0' && c <= '9') return c - '0';
         if (c >= 'a' && c <= 'f') return c - 'a' + 10;
         if (c >= 'A' && c <= 'F') return c - 'A' + 10;
         return -1;
     };
-    for (size_t i = 0; i < 32; ++i) {
+    for (size_t i = 0; i < n; ++i) {
         const int hi = nib(hex[start + 2 * i]);
         const int lo = nib(hex[start + 2 * i + 1]);
         if (hi < 0 || lo < 0) return false;
         out[i] = (uint8_t) ((hi << 4) | lo);
     }
     return true;
+}
+
+bool parse_hex32(const std::string & hex, digest & out) {
+    return parse_hex(hex, out.data(), out.size());
 }
 
 } // namespace dpw
