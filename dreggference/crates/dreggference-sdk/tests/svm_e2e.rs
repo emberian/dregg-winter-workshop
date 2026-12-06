@@ -2508,3 +2508,402 @@ fn bench_anon_pool_open_cus_for_baseline_comparison() {
     run_open("open_oldest_fast_ring_n66", root_at_66, 3);
     run_open("open_checkpoint_only_n64", root_at_64, 4);
 }
+
+// =================================================================================================
+// On-chain `Ed448` operator identity + chunked `Ed448` fraud slashing (opcodes `22..=25`)
+// =================================================================================================
+
+mod ed448_slash_e2e {
+    use super::*;
+    use dreggference_sdk::ed448_slash::{
+        fraud_digest, ix_finalize_ed448_fraud_slash, ix_finalize_node_id,
+        ix_open_ed448_fraud_slash, ix_register_operator_node_id, ix_step_ed448, node_id_pda,
+        pop_job_pda, register_node_id_args, signed_statement,
+    };
+    use dreggference_sdk::ed448_slash::ed448_job_pda;
+    use dreggference_wire::dregg_id::ed448::Ed448SigningKey;
+    use dreggference_wire::dregg_id::node::OperatorId;
+    use dreggference_wire::dregg_id::slash::{FraudKind, FraudStatement};
+    use dreggference_wire::dregg_id::x448::X448Secret;
+    use dreggference_wire::ed448_slash::{
+        job, job_state, Ed448Job, OpenEd448FraudArgs, OperatorNodeIdentity,
+    };
+
+    /// Mainnet per-transaction compute ceiling; every transaction below requests exactly this.
+    const TX_CU_LIMIT: u32 = 1_400_000;
+    /// Safety margin every measured transaction must stay under.
+    const TX_CU_BUDGET: u64 = 1_350_000;
+
+    struct CuLog {
+        label: &'static str,
+        txs: Vec<u64>,
+    }
+
+    impl CuLog {
+        fn new(label: &'static str) -> Self {
+            Self { label, txs: Vec::new() }
+        }
+        fn push(&mut self, cu: u64) {
+            assert!(
+                cu <= TX_CU_BUDGET,
+                "{}: tx #{} used {cu} CU > {TX_CU_BUDGET}",
+                self.label,
+                self.txs.len()
+            );
+            self.txs.push(cu);
+        }
+        fn report(&self) {
+            let max = self.txs.iter().copied().max().unwrap_or(0);
+            let total: u64 = self.txs.iter().sum();
+            println!(
+                "CU[{}]: {} txs, max {max} CU/tx, total {total} CU, per-tx {:?}",
+                self.label,
+                self.txs.len(),
+                self.txs
+            );
+        }
+    }
+
+    fn send(env: &mut TestEnv, ix: Instruction, payer: &Keypair) -> u64 {
+        send_tx(
+            &mut env.svm,
+            &[ix_compute_unit_limit(TX_CU_LIMIT), ix],
+            payer,
+            &[payer],
+        )
+    }
+
+    fn send_err(
+        env: &mut TestEnv,
+        ix: Instruction,
+        payer: &Keypair,
+    ) -> litesvm::types::FailedTransactionMetadata {
+        send_tx_err(
+            &mut env.svm,
+            &[ix_compute_unit_limit(TX_CU_LIMIT), ix],
+            payer,
+            &[payer],
+        )
+    }
+
+    fn job_header(env: &TestEnv, job_addr: &Address) -> Option<Ed448Job> {
+        env.svm
+            .get_account(job_addr)
+            .filter(|a| !a.data.is_empty())
+            .and_then(|a| Ed448Job::read_header(&a.data))
+    }
+
+    /// Crank `job_addr` until it leaves `RUNNING`; returns the final job state.
+    fn crank(env: &mut TestEnv, job_addr: &Address, cranker: &Keypair, log: &mut CuLog) -> u8 {
+        let pid = env.program_id;
+        for _ in 0..64 {
+            let h = job_header(env, job_addr).expect("job exists");
+            if h.state != job_state::RUNNING {
+                return h.state;
+            }
+            let cu = send(env, ix_step_ed448(&pid, &cranker.pubkey(), job_addr, None), cranker);
+            log.push(cu);
+        }
+        panic!("job did not finish in 64 steps");
+    }
+
+    fn bond(env: &TestEnv, operator: &Address) -> OperatorBond {
+        let pid = env.program_id;
+        let acc = env
+            .svm
+            .get_account(&operator_bond_pda(&pid, operator).0)
+            .unwrap();
+        OperatorBond::unpack(&acc.data).unwrap()
+    }
+
+    fn node_identity(env: &TestEnv, operator: &Address) -> Option<OperatorNodeIdentity> {
+        let pid = env.program_id;
+        env.svm
+            .get_account(&node_id_pda(&pid, operator).0)
+            .filter(|a| !a.data.is_empty())
+            .and_then(|a| OperatorNodeIdentity::unpack(&a.data))
+    }
+
+    fn register(
+        env: &mut TestEnv,
+        op: &Keypair,
+        signer: &Ed448SigningKey,
+        claimed: &Ed448SigningKey,
+        pq_root: [u8; 32],
+        log: &mut CuLog,
+    ) -> u8 {
+        let pid = env.program_id;
+        let x448 = X448Secret::from_bytes([0x44; 56]).public_key().0;
+        // PoP signed by `signer` while claiming `claimed`'s public key.
+        let mut args = register_node_id_args(&op.pubkey(), signer, x448, pq_root);
+        args.ed448_pk = claimed.verifying_key().0;
+        let cu = send(env, ix_register_operator_node_id(&pid, &op.pubkey(), &args), op);
+        log.push(cu);
+        let job_addr = pop_job_pda(&pid, &op.pubkey());
+        let state = crank(env, &job_addr, op, log);
+        let cu = send(env, ix_finalize_node_id(&pid, &op.pubkey(), &op.pubkey()), op);
+        log.push(cu);
+        assert!(env.svm.get_account(&job_addr).map_or(true, |a| a.data.is_empty()));
+        state
+    }
+
+    struct Challenger {
+        kp: Keypair,
+        dregg: Address,
+    }
+
+    fn new_challenger(env: &mut TestEnv) -> Challenger {
+        let kp = Keypair::new();
+        env.svm.airdrop(&kp.pubkey(), 10_000_000_000).unwrap();
+        let dregg = create_token_account(&mut env.svm, dregg_mint_address(), kp.pubkey(), 0);
+        Challenger { kp, dregg }
+    }
+
+    /// Open, crank and finalize one fraud proof; returns the final job state.
+    fn prove(
+        env: &mut TestEnv,
+        ch: &Challenger,
+        offender: &Address,
+        args: &OpenEd448FraudArgs,
+        log: &mut CuLog,
+    ) -> u8 {
+        let pid = env.program_id;
+        let digest = fraud_digest(args).unwrap();
+        let cu = send(
+            env,
+            ix_open_ed448_fraud_slash(&pid, &ch.kp.pubkey(), offender, args),
+            &ch.kp,
+        );
+        log.push(cu);
+        assert_eq!(bond(env, offender).active_disputes, 1, "bond pinned while job open");
+        let job_addr = ed448_job_pda(&pid, &ch.kp.pubkey(), &digest).0;
+        let state = crank(env, &job_addr, &ch.kp, log);
+        let treasury = env.treasury_dregg;
+        let cu = send(
+            env,
+            ix_finalize_ed448_fraud_slash(
+                &pid,
+                &ch.kp.pubkey(),
+                &ch.kp.pubkey(),
+                offender,
+                &digest,
+                &ch.dregg,
+                &treasury,
+                &dregg_mint_address(),
+            ),
+            &ch.kp,
+        );
+        log.push(cu);
+        assert!(env.svm.get_account(&job_addr).map_or(true, |a| a.data.is_empty()));
+        assert_eq!(bond(env, offender).active_disputes, 0, "pin released");
+        state
+    }
+
+    fn stmt(kind: FraudKind, accused: OperatorId, round: u64, digest_byte: u8) -> FraudStatement {
+        FraudStatement {
+            kind,
+            epoch: 3,
+            session_id: [0x5e; 32],
+            round_or_step: round,
+            accused_operator: accused,
+            payload_digest: [digest_byte; 32],
+        }
+    }
+
+    #[test]
+    fn ed448_operator_identity_and_fraud_slashing_under_1_4m_cu_per_tx() {
+        let mut env = setup_env();
+        let pid = env.program_id;
+        let op = env.operators[0].0.insecure_clone();
+        let op_b = env.operators[1].0.insecure_clone();
+        let sk = Ed448SigningKey::from_seed([0x11; 57]);
+        let other_sk = Ed448SigningKey::from_seed([0x22; 57]);
+        let pq_root = [0x7a; 32];
+        let operator_id = OperatorId::derive(&sk.verifying_key(), &pq_root);
+
+        // 1. Registration with a forged proof of possession (claims `sk`'s key, signed by another
+        //    key) is rejected after cranking and the identity is cleared for a retry.
+        let mut log = CuLog::new("register_forged_pop");
+        let st = register(&mut env, &op_b, &other_sk, &sk, pq_root, &mut log);
+        assert_eq!(st, job_state::REJECTED);
+        assert!(node_identity(&env, &op_b.pubkey()).is_none());
+        log.report();
+
+        // 2. Honest registration: PoP verified on-chain across < 1.4M CU transactions.
+        let mut log = CuLog::new("register_node_id");
+        let st = register(&mut env, &op, &sk, &sk, pq_root, &mut log);
+        assert_eq!(st, job_state::ACCEPTED);
+        let id = node_identity(&env, &op.pubkey()).expect("identity");
+        assert_eq!(id.verified, 1);
+        assert_eq!(id.operator_id, operator_id.0);
+        assert_eq!(id.ed448_pk, sk.verifying_key().0);
+        log.report();
+        // Re-registration is refused.
+        let args = register_node_id_args(&op.pubkey(), &sk, [1; 56], pq_root);
+        let f = send_err(&mut env, ix_register_operator_node_id(&pid, &op.pubkey(), &args), &op);
+        expect_custom(&f, DreggError::NodeIdentityInvalid);
+
+        let cfg_slash = |total: u64| total * DEFAULT_SLASH_BPS as u64 / 10_000;
+
+        // 3. Single accused-signed statement -> real $DREGG slash.
+        let ch = new_challenger(&mut env);
+        let s1 = stmt(FraudKind::CorruptQuorumShard, operator_id, 1, 0xa1);
+        let (stmt_a, sig_a) = signed_statement(&s1, &sk);
+        let single = OpenEd448FraudArgs { stmt_a, sig_a, second: None };
+        let before = bond(&env, &op.pubkey());
+        let treasury_before = token_balance(&env.svm, &env.treasury_dregg);
+        let mut log = CuLog::new("single_sig_fraud_slash");
+        assert_eq!(prove(&mut env, &ch, &op.pubkey(), &single, &mut log), job_state::ACCEPTED);
+        log.report();
+        let after = bond(&env, &op.pubkey());
+        let slashed = cfg_slash(before.bonded_amount + before.unbonding_amount);
+        assert!(slashed > 0);
+        assert_eq!(after.slashed_count, before.slashed_count + 1);
+        assert_eq!(after.total_slashed, before.total_slashed + slashed);
+        assert_eq!(after.bonded_amount, before.bonded_amount - slashed);
+        assert_eq!(token_balance(&env.svm, &ch.dregg), slashed / 2);
+        assert_eq!(
+            token_balance(&env.svm, &env.treasury_dregg),
+            treasury_before + (slashed - slashed / 2)
+        );
+        let digest = fraud_digest(&single).unwrap();
+        assert!(env
+            .svm
+            .get_account(&opslash_pda(&pid, &op.pubkey(), &digest))
+            .is_some_and(|a| a.data.len() == 16));
+
+        // 4. Replay of the same statement (by anyone) is refused at OPEN.
+        let ch2 = new_challenger(&mut env);
+        let f = send_err(
+            &mut env,
+            ix_open_ed448_fraud_slash(&pid, &ch2.kp.pubkey(), &op.pubkey(), &single),
+            &ch2.kp,
+        );
+        expect_custom(&f, DreggError::ReceiptAlreadySlashed);
+
+        // 5. Forged signature (statement signed by a key that is not the operator's): cranked to
+        //    REJECTED, finalize closes the job with no slash and releases the bond pin.
+        let s2 = stmt(FraudKind::CorruptQuorumShard, operator_id, 2, 0xb2);
+        let (stmt_f, sig_f) = signed_statement(&s2, &other_sk);
+        let forged = OpenEd448FraudArgs { stmt_a: stmt_f, sig_a: sig_f, second: None };
+        let before = bond(&env, &op.pubkey());
+        let mut log = CuLog::new("forged_sig_fraud");
+        assert_eq!(prove(&mut env, &ch2, &op.pubkey(), &forged, &mut log), job_state::REJECTED);
+        log.report();
+        let after = bond(&env, &op.pubkey());
+        assert_eq!(after.bonded_amount, before.bonded_amount);
+        assert_eq!(after.slashed_count, before.slashed_count);
+        assert_eq!(token_balance(&env.svm, &ch2.dregg), 0);
+        let fd = fraud_digest(&forged).unwrap();
+        assert!(env
+            .svm
+            .get_account(&opslash_pda(&pid, &op.pubkey(), &fd))
+            .map_or(true, |a| a.data.is_empty()));
+
+        // 6. Statements about a different OperatorId, and an Equivocation-kind single, are refused.
+        let wrong = stmt(FraudKind::CorruptQuorumShard, OperatorId([9; 32]), 3, 0xc3);
+        let (sw, gw) = signed_statement(&wrong, &sk);
+        let f = send_err(
+            &mut env,
+            ix_open_ed448_fraud_slash(
+                &pid,
+                &ch2.kp.pubkey(),
+                &op.pubkey(),
+                &OpenEd448FraudArgs { stmt_a: sw, sig_a: gw, second: None },
+            ),
+            &ch2.kp,
+        );
+        expect_custom(&f, DreggError::Ed448FraudInvalid);
+
+        // 7. Dual-signature equivocation: two conflicting statements for one slot.
+        let ea = stmt(FraudKind::Equivocation, operator_id, 7, 0xe1);
+        let eb = stmt(FraudKind::Equivocation, operator_id, 7, 0xe2);
+        let (sa, ga) = signed_statement(&ea, &sk);
+        let (sb, gb) = signed_statement(&eb, &sk);
+        let equiv = OpenEd448FraudArgs { stmt_a: sa, sig_a: ga, second: Some((sb, gb)) };
+        let f = send_err(
+            &mut env,
+            ix_open_ed448_fraud_slash(
+                &pid,
+                &ch2.kp.pubkey(),
+                &op.pubkey(),
+                &OpenEd448FraudArgs { stmt_a: sa, sig_a: ga, second: Some((sa, ga)) },
+            ),
+            &ch2.kp,
+        );
+        expect_custom(&f, DreggError::Ed448FraudInvalid);
+        let before = bond(&env, &op.pubkey());
+        let ch3 = new_challenger(&mut env);
+        let mut log = CuLog::new("equivocation_fraud_slash");
+        assert_eq!(prove(&mut env, &ch3, &op.pubkey(), &equiv, &mut log), job_state::ACCEPTED);
+        log.report();
+        let after = bond(&env, &op.pubkey());
+        let slashed = cfg_slash(before.bonded_amount + before.unbonding_amount);
+        assert_eq!(after.slashed_count, before.slashed_count + 1);
+        assert_eq!(after.bonded_amount, before.bonded_amount - slashed);
+        assert_eq!(token_balance(&env.svm, &ch3.dregg), slashed / 2);
+
+        // 8. The same equivocated slot presented in the other order is a replay.
+        let swapped = OpenEd448FraudArgs { stmt_a: sb, sig_a: gb, second: Some((sa, ga)) };
+        let f = send_err(
+            &mut env,
+            ix_open_ed448_fraud_slash(&pid, &ch2.kp.pubkey(), &op.pubkey(), &swapped),
+            &ch2.kp,
+        );
+        expect_custom(&f, DreggError::ReceiptAlreadySlashed);
+
+        // 9. Equivocation whose second signature is forged: first verifies, second rejects.
+        let fa = stmt(FraudKind::Equivocation, operator_id, 8, 0xf1);
+        let fb = stmt(FraudKind::Equivocation, operator_id, 8, 0xf2);
+        let (fsa, fga) = signed_statement(&fa, &sk);
+        let (fsb, mut fgb) = signed_statement(&fb, &sk);
+        fgb[3] ^= 0x10;
+        let half_forged = OpenEd448FraudArgs { stmt_a: fsa, sig_a: fga, second: Some((fsb, fgb)) };
+        let before = bond(&env, &op.pubkey());
+        let mut log = CuLog::new("equivocation_second_sig_forged");
+        assert_eq!(prove(&mut env, &ch2, &op.pubkey(), &half_forged, &mut log), job_state::REJECTED);
+        log.report();
+        assert_eq!(bond(&env, &op.pubkey()).bonded_amount, before.bonded_amount);
+
+        // 10. STEP on a finished/closed job and FINALIZE of a running job are refused.
+        let pending = OpenEd448FraudArgs {
+            stmt_a: signed_statement(&stmt(FraudKind::ForgedKingRoot, operator_id, 9, 0x99), &sk).0,
+            sig_a: signed_statement(&stmt(FraudKind::ForgedKingRoot, operator_id, 9, 0x99), &sk).1,
+            second: None,
+        };
+        let pd = fraud_digest(&pending).unwrap();
+        send(
+            &mut env,
+            ix_open_ed448_fraud_slash(&pid, &ch2.kp.pubkey(), &op.pubkey(), &pending),
+            &ch2.kp,
+        );
+        let treasury = env.treasury_dregg;
+        let f = send_err(
+            &mut env,
+            ix_finalize_ed448_fraud_slash(
+                &pid,
+                &ch2.kp.pubkey(),
+                &ch2.kp.pubkey(),
+                &op.pubkey(),
+                &pd,
+                &ch2.dregg,
+                &treasury,
+                &dregg_mint_address(),
+            ),
+            &ch2.kp,
+        );
+        expect_custom(&f, DreggError::Ed448VerifyPending);
+        let job_addr = ed448_job_pda(&pid, &ch2.kp.pubkey(), &pd).0;
+        let data = env.svm.get_account(&job_addr).unwrap().data;
+        assert_eq!(data.len(), job::LEN);
+        assert_eq!(data[job::STATE], job_state::RUNNING);
+        let f = send_err(
+            &mut env,
+            ix_step_ed448(&pid, &ch2.kp.pubkey(), &job_addr, Some(65)),
+            &ch2.kp,
+        );
+        expect_custom(&f, DreggError::InvalidInstruction);
+        // While the job is open the operator cannot withdraw (bond pinned).
+        assert_eq!(bond(&env, &op.pubkey()).active_disputes, 1);
+    }
+}

@@ -5,7 +5,7 @@
 //!
 //! Hashing and strict Ed25519 point checks are passed in as function pointers so the
 //! zero-alloc SBF program uses native `sol_sha256` and `sol_curve_group_op` syscalls while
-//! host code uses `sha2` and `hfhss_wire::ed25519_strict`.
+//! host code uses `sha2` and `crate::ed25519_strict`.
 
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
@@ -1967,10 +1967,10 @@ pub fn ed25519_ix_covers_with(
     })
 }
 
-/// Host helper verifying `Ed25519SigVerify` instruction data against `hfhss_wire::ed25519_strict::strict_point`.
+/// Host helper verifying `Ed25519SigVerify` instruction data against `crate::ed25519_strict::strict_point`.
 #[cfg(feature = "alloc")]
 pub fn ed25519_ix_covers(data: &[u8], expected: &[(&[u8; 32], &[u8])]) -> bool {
-    ed25519_ix_covers_with(data, expected, hfhss_wire::ed25519_strict::strict_point)
+    ed25519_ix_covers_with(data, expected, crate::ed25519_strict::strict_point)
 }
 
 /// Build `Ed25519SigVerify` instruction data over `(pubkey, signature, message)` entries;
