@@ -15,11 +15,25 @@
 //! ([`GpuStream::upload_layer`]), a block is `n` workgroups per kernel.
 
 use crate::bonsai_ternary_pouw::IntWeight;
-use crate::c127_gpu::{as_bytes, as_bytes_mut, spv_words};
 use crate::stream_reinspire::{inv5_powers, mulp, powq, Ctx, Q_STREAM, P_AUX};
 use crate::vulkan_ffi::{GpuBuffer, PipeId, VkCompute};
 use std::collections::HashMap;
 use std::time::Instant;
+
+fn spv_words(bytes: &[u8]) -> Vec<u32> {
+    assert_eq!(bytes.len() % 4, 0);
+    bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+}
+
+fn as_bytes(v: &[u64]) -> &[u8] {
+    // SAFETY: `u64` has no padding and any alignment suits `u8`; the device is little-endian like the host.
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+}
+
+fn as_bytes_mut(v: &mut [u64]) -> &mut [u8] {
+    // SAFETY: as above; every bit pattern is a valid `u64`.
+    unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, std::mem::size_of_val(v)) }
+}
 
 const SPV_COL: [(usize, &[u8]); 3] = [
     (256, include_bytes!("../shaders/stream/aux_col_n256.spv")),
