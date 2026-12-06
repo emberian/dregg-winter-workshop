@@ -24,6 +24,15 @@ pub const OID_RSA_PKCS1_SHA384: &str = "1.2.840.113549.1.1.12";
 /// `sha512WithRSAEncryption` (`1.2.840.113549.1.1.13`).
 pub const OID_RSA_PKCS1_SHA512: &str = "1.2.840.113549.1.1.13";
 
+/// Maximum X.509 certificate chain depth accepted (bounds DoS amplification).
+pub const MAX_CHAIN_LEN: usize = 8;
+/// Minimum RSA modulus length accepted for X.509 signatures (2048 bits).
+const MIN_RSA_MODULUS_BYTES: usize = 256;
+/// RFC 5280 `deltaCRLIndicator` extension OID (`2.5.29.27`).
+const OID_DELTA_CRL_INDICATOR: &str = "2.5.29.27";
+/// RFC 5280 `issuingDistributionPoint` extension OID (`2.5.29.28`).
+const OID_ISSUING_DISTRIBUTION_POINT: &str = "2.5.29.28";
+
 /// Errors returned when validating X.509 CRLs against a verified certificate path.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CrlError {
@@ -120,6 +129,13 @@ pub fn verify_rsa_pss_sha384(
 
     let pk = rsa::RsaPublicKey::from_pkcs1_der(issuer_spki)
         .map_err(|e| format!("issuer RSA public key (PKCS#1) decode: {e}"))?;
+    if rsa::traits::PublicKeyParts::size(&pk) < MIN_RSA_MODULUS_BYTES {
+        return Err(format!(
+            "RSA modulus too small ({} bits, minimum {})",
+            rsa::traits::PublicKeyParts::size(&pk) * 8,
+            MIN_RSA_MODULUS_BYTES * 8
+        ));
+    }
     let vk = VerifyingKey::<Sha384>::new(pk);
     let sig =
         PssSignature::try_from(signature).map_err(|e| format!("PSS signature decode: {e}"))?;
@@ -164,6 +180,9 @@ pub fn verify_tbs_signature(
             let pk =
                 rsa::RsaPublicKey::from_pkcs1_der(issuer.public_key().subject_public_key.data.as_ref())
                     .map_err(|e| format!("issuer RSA key decode: {e}"))?;
+            if rsa::traits::PublicKeyParts::size(&pk) < MIN_RSA_MODULUS_BYTES {
+                return Err("issuer RSA key modulus below 2048 bits".into());
+            }
             let sig = Signature::try_from(signature)
                 .map_err(|e| format!("RSA-SHA256 signature decode: {e}"))?;
             VerifyingKey::<Sha256>::new(pk)
@@ -177,6 +196,9 @@ pub fn verify_tbs_signature(
             let pk =
                 rsa::RsaPublicKey::from_pkcs1_der(issuer.public_key().subject_public_key.data.as_ref())
                     .map_err(|e| format!("issuer RSA key decode: {e}"))?;
+            if rsa::traits::PublicKeyParts::size(&pk) < MIN_RSA_MODULUS_BYTES {
+                return Err("issuer RSA key modulus below 2048 bits".into());
+            }
             let sig = Signature::try_from(signature)
                 .map_err(|e| format!("RSA-SHA384 signature decode: {e}"))?;
             VerifyingKey::<Sha384>::new(pk)
@@ -190,6 +212,9 @@ pub fn verify_tbs_signature(
             let pk =
                 rsa::RsaPublicKey::from_pkcs1_der(issuer.public_key().subject_public_key.data.as_ref())
                     .map_err(|e| format!("issuer RSA key decode: {e}"))?;
+            if rsa::traits::PublicKeyParts::size(&pk) < MIN_RSA_MODULUS_BYTES {
+                return Err("issuer RSA key modulus below 2048 bits".into());
+            }
             let sig = Signature::try_from(signature)
                 .map_err(|e| format!("RSA-SHA512 signature decode: {e}"))?;
             VerifyingKey::<Sha512>::new(pk)
@@ -200,14 +225,77 @@ pub fn verify_tbs_signature(
     }
 }
 
-/// Verify one certificate-chain link: `child.issuer() == issuer.subject()` and `child`'s
-/// signature verifies under `issuer`'s public key.
+/// Verify that an X.509 certificate is permitted to act as an end-entity signing leaf:
+/// `BasicConstraints.cA` MUST be `false` (not a CA), and if a `KeyUsage` extension is present it
+/// MUST permit `digitalSignature`.
+pub fn check_end_entity_signing_leaf(cert: &X509Certificate<'_>) -> Result<(), String> {
+    if cert.is_ca() {
+        return Err("leaf certificate must not be a CA".into());
+    }
+    match cert.key_usage() {
+        Ok(Some(ku)) if !ku.value.digital_signature() => {
+            Err("leaf certificate KeyUsage does not permit digitalSignature".into())
+        }
+        Err(e) => Err(format!("malformed leaf KeyUsage extension: {e}")),
+        _ => Ok(()),
+    }
+}
+
+/// Verify that a CA certificate satisfies `BasicConstraints` (`cA = true`, `pathLenConstraint`
+/// respected for `sub_ca_count` intermediate CAs below it) and, when `KeyUsage` is present,
+/// permits `keyCertSign`.
+pub fn check_ca_constraints(
+    ca: &X509Certificate<'_>,
+    sub_ca_count: usize,
+) -> Result<(), String> {
+    match ca.basic_constraints() {
+        Ok(Some(bc)) => {
+            if !bc.value.ca {
+                return Err("issuer is not a CA".into());
+            }
+            if let Some(max_len) = bc.value.path_len_constraint {
+                if sub_ca_count > max_len as usize {
+                    return Err(format!(
+                        "CA pathLenConstraint exceeded ({sub_ca_count} intermediate CAs > limit {max_len})"
+                    ));
+                }
+            }
+        }
+        Ok(None) => return Err("issuer lacks BasicConstraints CA=true".into()),
+        Err(e) => return Err(format!("malformed CA BasicConstraints extension: {e}")),
+    }
+    match ca.key_usage() {
+        Ok(Some(ku)) if !ku.value.key_cert_sign() => {
+            Err("CA KeyUsage does not permit keyCertSign".into())
+        }
+        Err(e) => Err(format!("malformed CA KeyUsage extension: {e}")),
+        _ => Ok(()),
+    }
+}
+
+/// Verify one certificate-chain link:
+/// 1. `child.issuer() == issuer.subject()`.
+/// 2. RFC 5280 §4.1.1.2: outer `signatureAlgorithm` equals `tbsCertificate.signature`.
+/// 3. If `issuer` carries `KeyUsage`, it permits `keyCertSign`.
+/// 4. `child`'s signature verifies under `issuer`'s public key.
 pub fn verify_cert_link(
     child: &X509Certificate<'_>,
     issuer: &X509Certificate<'_>,
 ) -> Result<(), String> {
     if child.issuer() != issuer.subject() {
         return Err("issuer name does not match the next certificate's subject".into());
+    }
+    if child.signature_algorithm != child.tbs_certificate.signature {
+        return Err(
+            "certificate outer signatureAlgorithm does not match tbsCertificate.signature".into(),
+        );
+    }
+    match issuer.key_usage() {
+        Ok(Some(ku)) if !ku.value.key_cert_sign() => {
+            return Err("issuer KeyUsage does not permit keyCertSign".into());
+        }
+        Err(e) => return Err(format!("malformed issuer KeyUsage extension: {e}")),
+        _ => {}
     }
     let oid = child.signature_algorithm.algorithm.to_id_string();
     verify_tbs_signature(
@@ -218,33 +306,69 @@ pub fn verify_cert_link(
     )
 }
 
-/// Walk `chain` (leaf first, root last):
-/// 1. Root (`chain.last()`) MUST be byte-identical to one of `anchors`.
-/// 2. Every certificate MUST parse strictly and be valid at `at_unix`.
-/// 3. Every issuer (root and intermediates) MUST have `BasicConstraints` `cA = true`.
-/// 4. Every link (including root self-signature) MUST match issuer/subject DN and verify
-///    cryptographically.
-pub fn verify_chain(chain: &[&[u8]], anchors: &[Vec<u8>], at_unix: i64) -> Result<(), String> {
+/// Walk `chain` (leaf first, root last) once, verifying every link signature once and checking
+/// certificate validity at every timestamp in `at_unix_times`:
+/// 1. `1 <= chain.len() <= MAX_CHAIN_LEN` and root (`chain.last()`) is byte-identical to an anchor.
+/// 2. Every certificate parses strictly and is valid at every `(label, unix_time)` in `at_unix_times`.
+/// 3. Every issuer (root and intermediates) has `BasicConstraints` `cA = true`, respects
+///    `pathLenConstraint`, and (when `KeyUsage` is present) sets `keyCertSign`.
+/// 4. Every link (including root self-signature) matches issuer/subject DN, matches inner/outer
+///    signature algorithms, and verifies cryptographically.
+pub fn verify_chain_at_times(
+    chain: &[&[u8]],
+    anchors: &[Vec<u8>],
+    at_unix_times: &[(Option<&str>, i64)],
+) -> Result<(), String> {
+    if chain.is_empty() {
+        return Err("empty certificate chain".into());
+    }
+    if chain.len() > MAX_CHAIN_LEN {
+        return Err(format!(
+            "certificate chain length {} exceeds maximum {MAX_CHAIN_LEN}",
+            chain.len()
+        ));
+    }
     let root = chain.last().ok_or("empty certificate chain")?;
     if !anchors.iter().any(|a| a.as_slice() == *root) {
         return Err("chain does not end at a pinned root".into());
     }
-    let at = ASN1Time::from_timestamp(at_unix).map_err(|e| format!("verification time: {e}"))?;
+    let times: Vec<(Option<&str>, ASN1Time)> = at_unix_times
+        .iter()
+        .map(|&(label, ts)| {
+            ASN1Time::from_timestamp(ts)
+                .map(|t| (label, t))
+                .map_err(|e| format!("verification time: {e}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let parsed: Vec<X509Certificate<'_>> = chain
         .iter()
         .map(|d| parse_cert(d))
         .collect::<Result<Vec<_>, _>>()?;
     for (i, cert) in parsed.iter().enumerate() {
-        if !cert.validity().is_valid_at(at) {
-            return Err(format!("certificate {i} is not valid at the verification time"));
+        for &(label, at) in &times {
+            if !cert.validity().is_valid_at(at) {
+                return Err(match label {
+                    Some(lbl) => {
+                        format!("{lbl}: certificate {i} is not valid at the verification time")
+                    }
+                    None => format!("certificate {i} is not valid at the verification time"),
+                });
+            }
         }
-        let issuer = parsed.get(i + 1).unwrap_or(cert);
-        if !issuer.is_ca() {
-            return Err(format!("issuer of certificate {i} is not a CA"));
-        }
+        let issuer_idx = if i + 1 < parsed.len() { i + 1 } else { i };
+        let issuer = &parsed[issuer_idx];
+        // Number of intermediate CA certificates strictly below `issuer` in the chain.
+        let sub_ca_count = if i + 1 < parsed.len() { i } else { i.saturating_sub(1) };
+        check_ca_constraints(issuer, sub_ca_count)
+            .map_err(|e| format!("issuer of certificate {i}: {e}"))?;
         verify_cert_link(cert, issuer).map_err(|e| format!("chain link {i}: {e}"))?;
     }
     Ok(())
+}
+
+/// Walk `chain` (leaf first, root last) at a single timestamp `at_unix`.
+pub fn verify_chain(chain: &[&[u8]], anchors: &[Vec<u8>], at_unix: i64) -> Result<(), String> {
+    verify_chain_at_times(chain, anchors, &[(None, at_unix)])
 }
 
 /// Read one DER TLV with a single-byte tag: `(tag, contents, rest)`. Definite lengths only
@@ -309,20 +433,25 @@ pub fn verify_crl_against_chain(
         return Err(CrlError::Parse("trailing bytes after CRL".into()));
     }
 
-    // Match the CRL's issuer against any CA certificate in chain[1..], identifying its direct child.
-    let mut matched = None;
-    for i in 1..chain.len() {
-        if crl.issuer() == chain[i].1.subject() {
-            matched = Some((chain[i].1, chain[i - 1].1, chain[i - 1].0));
-            break;
+    // RFC 5280 §5.1.1.2: outer CRL signatureAlgorithm must match tbsCertList.signature.
+    if crl.signature_algorithm != crl.tbs_cert_list.signature {
+        return Err(CrlError::Signature(
+            "CRL outer signatureAlgorithm does not match tbsCertList.signature".into(),
+        ));
+    }
+    // Fail closed on Delta CRLs and partitioned/indirect IssuingDistributionPoint CRLs, which
+    // only cover a subset of revoked serials and must not silently clear revocation checks.
+    for ext in crl.extensions() {
+        let oid = ext.oid.to_id_string();
+        if oid == OID_DELTA_CRL_INDICATOR {
+            return Err(CrlError::Parse("delta CRLs are not supported".into()));
+        }
+        if oid == OID_ISSUING_DISTRIBUTION_POINT && ext.critical {
+            return Err(CrlError::Parse(
+                "critical IssuingDistributionPoint partitioned/indirect CRL is not supported".into(),
+            ));
         }
     }
-    let (issuer, subject, subject_name) = matched.ok_or(CrlError::IssuerUnknown)?;
-
-    let tbs = crl_tbs_der(crl_der).map_err(CrlError::Signature)?;
-    let oid = crl.signature_algorithm.algorithm.to_id_string();
-    verify_tbs_signature(&oid, issuer, tbs, crl.signature_value.data.as_ref())
-        .map_err(CrlError::Signature)?;
 
     if crl.last_update() > at {
         return Err(CrlError::NotCurrent("thisUpdate is in the future".into()));
@@ -335,11 +464,52 @@ pub fn verify_crl_against_chain(
         Some(_) => {}
     }
 
-    if crl
-        .iter_revoked_certificates()
-        .any(|r| r.user_certificate == subject.serial)
-    {
-        return Err(CrlError::Revoked { cert: subject_name });
+    let tbs = crl_tbs_der(crl_der).map_err(CrlError::Signature)?;
+    let oid = crl.signature_algorithm.algorithm.to_id_string();
+
+    // Check every CA in chain[1..] whose subject equals crl.issuer() (not just the first DN hit).
+    let mut matched_any = false;
+    let mut last_sig_err: Option<String> = None;
+    for i in 1..chain.len() {
+        if crl.issuer() != chain[i].1.subject() {
+            continue;
+        }
+        let issuer = chain[i].1;
+        let subject = chain[i - 1].1;
+        let subject_name = chain[i - 1].0;
+        match issuer.key_usage() {
+            Ok(Some(ku)) if !ku.value.crl_sign() => {
+                return Err(CrlError::Signature(
+                    "CRL issuer KeyUsage does not permit cRLSign".into(),
+                ));
+            }
+            Err(e) => {
+                return Err(CrlError::Signature(format!(
+                    "malformed CRL issuer KeyUsage extension: {e}"
+                )));
+            }
+            _ => {}
+        }
+        match verify_tbs_signature(&oid, issuer, tbs, crl.signature_value.data.as_ref()) {
+            Ok(()) => {
+                matched_any = true;
+                if crl
+                    .iter_revoked_certificates()
+                    .any(|r| r.user_certificate == subject.serial)
+                {
+                    return Err(CrlError::Revoked { cert: subject_name });
+                }
+            }
+            Err(e) => {
+                last_sig_err = Some(e);
+            }
+        }
+    }
+    if !matched_any {
+        return match last_sig_err {
+            Some(e) => Err(CrlError::Signature(e)),
+            None => Err(CrlError::IssuerUnknown),
+        };
     }
     Ok(())
 }

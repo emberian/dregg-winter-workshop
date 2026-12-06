@@ -436,6 +436,10 @@ impl PolicyEngine {
         self.epoch_spent_usd
     }
 
+    pub fn window_log(&self) -> &VecDeque<(u64, u64)> {
+        &self.window_log
+    }
+
     pub fn is_paused(&self) -> bool {
         self.paused
     }
@@ -777,8 +781,17 @@ impl PolicyEngine {
             }
         }
         if prepared.notional_usd > 0 {
-            self.window_log
-                .push_back((prepared.next_slot, prepared.notional_usd));
+            match self.window_log.back_mut() {
+                Some((last_slot, last_usd)) if *last_slot == prepared.next_slot => {
+                    *last_usd = last_usd
+                        .checked_add(prepared.notional_usd)
+                        .ok_or(PolicyError::ArithmeticOverflow)?;
+                }
+                _ => {
+                    self.window_log
+                        .push_back((prepared.next_slot, prepared.notional_usd));
+                }
+            }
         }
         Ok(())
     }

@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! PDA derivation and instruction builders for `DRGCHN01` channels.
 
+use solana_message::Hash;
+use solana_message::{v0, AddressLookupTableAccount, VersionedMessage};
+use solana_signer::Signer;
+use solana_transaction::versioned::VersionedTransaction;
+
 use crate::{
-    anon_pool_pda, anon_pool_vault_pda, config_pda, dispute58_pda, dregg_mint_address,
+    anon_pool_pda, anon_pool_vault_pda, config_pda, dispute58_program_pda, dregg_mint_address,
     ed25519_program_address, instructions_sysvar_address, model_pda, operator_bond_pda,
     operator_vault_pda, pool_nullifier_pda, registry_pda, token_2022_program_address,
 };
@@ -225,6 +230,104 @@ pub fn anon_pool_open_lookup_addresses(
         operator_bond_pda(program_id, worker).0,
         system_program::ID,
     ]
+}
+
+/// Canonical Solana Address Lookup Table program address (`AddressLookupTab1e1111111111111111111111111`).
+pub const ADDRESS_LOOKUP_TABLE_PROGRAM_ID: Address = Address::new_from_array([
+    2, 119, 166, 175, 151, 51, 155, 122, 200, 141, 24, 146, 201, 4, 70, 245, 0, 2, 48, 146, 102,
+    246, 46, 83, 193, 24, 36, 73, 130, 0, 0, 0,
+]);
+
+/// Byte length of the Solana Address Lookup Table on-chain metadata header before the packed
+/// `32 * N` address array.
+pub const ALT_METADATA_LEN: usize = 56;
+
+/// Maximum serialized Solana transaction packet size (`1,232 B` IPv6 UDP MTU).
+pub const SOLANA_PACKET_MTU: usize = 1_232;
+
+/// Decode the packed address list from an on-chain Solana Address Lookup Table account buffer.
+pub fn decode_address_lookup_table_addresses(account_data: &[u8]) -> Result<Vec<Address>, String> {
+    if account_data.len() < ALT_METADATA_LEN {
+        return Err(format!(
+            "lookup table account too short ({} B < {ALT_METADATA_LEN} B)",
+            account_data.len()
+        ));
+    }
+    let state_tag = u32::from_le_bytes(account_data[0..4].try_into().unwrap());
+    if state_tag != 1 {
+        return Err(format!(
+            "lookup table account is not initialized (tag {state_tag})"
+        ));
+    }
+    let body = &account_data[ALT_METADATA_LEN..];
+    if body.len() % 32 != 0 {
+        return Err(format!(
+            "lookup table address section length {} is not a multiple of 32",
+            body.len()
+        ));
+    }
+    Ok(body
+        .chunks_exact(32)
+        .map(|chunk| Address::new_from_array(chunk.try_into().unwrap()))
+        .collect())
+}
+
+/// Encode an active on-chain Solana Address Lookup Table account buffer containing `addresses`
+/// (immutable authority = None, `deactivation_slot = u64::MAX`, active from slot 0).
+pub fn encode_address_lookup_table_account(addresses: &[Address]) -> Vec<u8> {
+    let mut data = vec![0u8; ALT_METADATA_LEN + addresses.len() * 32];
+    data[0..4].copy_from_slice(&1u32.to_le_bytes()); // LookupTableState::LookupTable
+    data[4..12].copy_from_slice(&u64::MAX.to_le_bytes()); // deactivation_slot = active
+    data[12..20].copy_from_slice(&0u64.to_le_bytes()); // last_extended_slot
+    data[20] = 0; // last_extended_slot_start_index
+    data[21] = 0; // has_authority = None
+    for (i, addr) in addresses.iter().enumerate() {
+        let off = ALT_METADATA_LEN + i * 32;
+        data[off..off + 32].copy_from_slice(addr.as_ref());
+    }
+    data
+}
+
+/// Compile and sign a Solana `v0` transaction for `[Ed25519SigVerify(VERIFIED_OPEN), OPEN_ANON_POOL_CHANNEL]`
+/// using `lookup_table` (required for `k = 4..=5` to fit inside the `1,232 B` packet MTU).
+/// Returns `(VersionedTransaction, bincode_wire_bytes)` after enforcing `wire.len() <= 1,232`.
+pub fn build_open_anon_pool_v0_tx(
+    payer: &dyn Signer,
+    att_ix: Instruction,
+    open_ix: Instruction,
+    recent_blockhash: Hash,
+    lookup_table: Option<AddressLookupTableAccount>,
+) -> Result<(VersionedTransaction, Vec<u8>), String> {
+    let alts: Vec<AddressLookupTableAccount> = lookup_table.into_iter().collect();
+    let msg = v0::Message::try_compile(&payer.pubkey(), &[att_ix, open_ix], &alts, recent_blockhash)
+        .map_err(|e| format!("compile v0 open_anon_pool message: {e}"))?;
+    let tx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &[payer])
+        .map_err(|e| format!("sign v0 open_anon_pool tx: {e}"))?;
+    let msg_bytes = tx.message.serialize();
+    let mut wire = Vec::with_capacity(3 + tx.signatures.len() * 64 + msg_bytes.len());
+    // Canonical Solana `short_u16` length prefix for the signature vector.
+    let mut rem = tx.signatures.len();
+    loop {
+        let mut elem = (rem & 0x7f) as u8;
+        rem >>= 7;
+        if rem == 0 {
+            wire.push(elem);
+            break;
+        }
+        elem |= 0x80;
+        wire.push(elem);
+    }
+    for sig in &tx.signatures {
+        wire.extend_from_slice(sig.as_ref());
+    }
+    wire.extend_from_slice(&msg_bytes);
+    if wire.len() > SOLANA_PACKET_MTU {
+        return Err(format!(
+            "v0 open_anon_pool transaction is {} B, exceeding the {SOLANA_PACKET_MTU} B packet MTU",
+            wire.len()
+        ));
+    }
+    Ok((tx, wire))
 }
 
 /// The Ed25519 precompile instruction carrying both signatures of a state. It
@@ -481,7 +584,7 @@ pub fn ix_open_bond_dispute(
 ) -> Instruction {
     let worker = Address::new_from_array(args.receipt.worker);
     let receipt_digest = args.receipt.digest(sha256);
-    let (d58_pda, _) = dispute58_pda(court, &worker, &receipt_digest);
+    let (d58_pda, _) = dispute58_program_pda(court, program, &worker, &receipt_digest, challenger);
     let bondcase = bond_dispute_record_pda(program, &d58_pda);
     Instruction {
         program_id: *program,

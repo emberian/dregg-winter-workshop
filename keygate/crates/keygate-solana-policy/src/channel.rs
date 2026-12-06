@@ -431,13 +431,15 @@ impl ChannelPolicyEngine {
         let old_width = bucket_width(self.signed.policy.window_secs);
         let new_width = bucket_width(next.policy.window_secs);
         if old_width != new_width {
+            let now = self.ledger.last_unix_s;
+            let oldest = now.saturating_sub(self.signed.policy.window_secs);
             let spent = self
                 .ledger
                 .window
                 .iter()
+                .filter(|&&(start, _)| start.saturating_add(old_width - 1) >= oldest)
                 .try_fold(0u64, |sum, &(_, fee)| sum.checked_add(fee))
                 .ok_or(ChannelError::ArithmeticOverflow)?;
-            let now = self.ledger.last_unix_s;
             self.ledger.window = if spent == 0 {
                 Vec::new()
             } else {

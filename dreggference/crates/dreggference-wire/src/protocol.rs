@@ -94,7 +94,7 @@ pub mod disc {
     pub const POOL_NULLIFIER: [u8; 8] = crate::anon_pool::POOL_NULLIFIER_DISC;
 }
 
-/// Instruction opcodes for `dreggference-program` (`0..=6`, channels `7..=16`, anon pool `17..=20`).
+/// Instruction opcodes for `dreggference-program` (`0..=6`, channels `7..=16`, anon pool `17..=21`).
 pub mod ix {
     pub const INIT_CONFIG: u8 = 0;
     pub const REGISTER_MODEL: u8 = 1;
@@ -107,6 +107,7 @@ pub mod ix {
     pub const DEPOSIT_ANON_POOL_LEAF: u8 = 18;
     pub const OPEN_ANON_POOL_CHANNEL: u8 = 19;
     pub const APPEND_POOL_ATTESTERS: u8 = 20;
+    pub const ROTATE_POOL_ATTESTER: u8 = 21;
 }
 
 /// Custom Solana program error codes (`ProgramError::Custom(code)`).

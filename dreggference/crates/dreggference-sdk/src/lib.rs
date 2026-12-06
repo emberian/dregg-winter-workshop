@@ -7,9 +7,10 @@ pub use channel::ix_open_anon_pool_channel;
 
 use dreggference_wire::anon_pool::{
     encode_qsag_spend_atomic_1tx, AppendPoolAttestersArgs, DepositAnonPoolLeafArgs,
-    InitAnonPoolArgs, APPEND_POOL_ATTESTERS_MAX_ATTESTERS, DEPOSIT_MODE_DIRECT_SIGNER,
-    DEPOSIT_MODE_QSAG_ATOMIC_1TX, INIT_ANON_POOL_MAX_ATTESTERS, POOL_ATTESTER_ENTRY_BYTES,
-    QSAG_EV80_SPEND_IX_BYTES, SEED_ANON_POOL, SEED_ANON_POOL_VAULT, SEED_POOL_NULLIFIER,
+    InitAnonPoolArgs, RotatePoolAttesterArgs, APPEND_POOL_ATTESTERS_MAX_ATTESTERS,
+    DEPOSIT_MODE_DIRECT_SIGNER, DEPOSIT_MODE_QSAG_ATOMIC_1TX, INIT_ANON_POOL_MAX_ATTESTERS,
+    POOL_ATTESTER_ENTRY_BYTES, QSAG_EV80_SPEND_IX_BYTES, SEED_ANON_POOL, SEED_ANON_POOL_VAULT,
+    SEED_POOL_NULLIFIER,
 };
 use dreggference_wire::col_dispute::dispute58::{
     op as d58_op, CaseKind, ScaleMode, FINE_STEPS, MAX_COARSE_CHUNKS, PACKED58_SUB16_BYTES,
@@ -354,6 +355,27 @@ pub fn ix_append_pool_attesters(
     }
 }
 
+/// `ROTATE_POOL_ATTESTER` (opcode `21`): replace one pinned attester in a complete
+/// `[b"anonpool_vault", pool_id]` roster (config authority only), preserving strict Ed25519
+/// validity, uniqueness, and multi-vendor liveness.
+pub fn ix_rotate_pool_attester(
+    program_id: &Address,
+    authority: &Address,
+    args: &RotatePoolAttesterArgs,
+) -> Instruction {
+    let (cfg, _) = config_pda(program_id);
+    let (vault, _) = anon_pool_vault_pda(program_id, &args.pool_id);
+    Instruction {
+        program_id: *program_id,
+        accounts: vec![
+            AccountMeta::new_readonly(*authority, true),
+            AccountMeta::new_readonly(cfg, false),
+            AccountMeta::new(vault, false),
+        ],
+        data: args.encode(),
+    }
+}
+
 /// `DEPOSIT_ANON_POOL_LEAF` (opcode `18`, direct signer SOL transfer): transfers `denomination`
 /// lamports from `depositor` into `[b"anonpool_vault", pool_id]` and inserts `id_leaf`.
 pub fn ix_deposit_anon_pool_leaf(
@@ -489,13 +511,35 @@ pub fn ix_loader_close_buffer(
 // `dreggference-col-dispute` (`Dispute58` Zero-Heap 2-Round `(Coarse, Fine)` Court) Builders
 // -----------------------------------------------------------------------------------------------
 
-/// Canonical `Dispute58` PDA seeded strictly by `(b"dispute58", worker, receipt_digest)` (`1` dispute per receipt).
+/// Standalone `Dispute58` PDA seeded by `(b"dispute58", worker, receipt_digest)` (`OP_OPEN_DISPUTE`).
 pub fn dispute58_pda(
     court: &Address,
     worker: &Address,
     receipt_digest: &[u8; 32],
 ) -> (Address, u8) {
     Address::find_program_address(&[SEED_DISPUTE58, worker.as_ref(), receipt_digest], court)
+}
+
+/// Program-namespaced, challenger-isolated `Dispute58` CPI PDA for `OP_OPEN_FROM_PROGRAM`
+/// (`OPEN_BOND_DISPUTE` and `DISPUTE_CHANNEL_PROJECTION`):
+/// `(b"dispute58", source_program, worker, receipt_digest, challenger)`.
+pub fn dispute58_program_pda(
+    court: &Address,
+    source_program: &Address,
+    worker: &Address,
+    receipt_digest: &[u8; 32],
+    challenger: &Address,
+) -> (Address, u8) {
+    Address::find_program_address(
+        &[
+            SEED_DISPUTE58,
+            source_program.as_ref(),
+            worker.as_ref(),
+            receipt_digest,
+            challenger.as_ref(),
+        ],
+        court,
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -1166,6 +1210,45 @@ mod tests {
                         + ci.data.len()
                 })
                 .sum::<usize>()
+    }
+
+    #[test]
+    fn sdk_dispute58_cpi_pda_rotation_and_v0_alt_helpers_match_wire_layout() {
+        let program = Address::new_from_array([0x11; 32]);
+        let court = Address::new_from_array([0x22; 32]);
+        let worker = Address::new_from_array([0x33; 32]);
+        let chal_a = Address::new_from_array([0x44; 32]);
+        let chal_b = Address::new_from_array([0x55; 32]);
+        let digest = [0x66; 32];
+        let (standalone, _) = dispute58_pda(&court, &worker, &digest);
+        let (cpi_a, _) = dispute58_program_pda(&court, &program, &worker, &digest, &chal_a);
+        let (cpi_b, _) = dispute58_program_pda(&court, &program, &worker, &digest, &chal_b);
+        assert_ne!(standalone, cpi_a);
+        assert_ne!(cpi_a, cpi_b);
+
+        let pool_id = [0x77; 32];
+        let auth = Address::new_from_array([0x88; 32]);
+        let rot = RotatePoolAttesterArgs {
+            pool_id,
+            old_attester: [0x99; 32],
+            new_attester: dreggference_wire::anon_pool::PoolAttester {
+                key: [0xAA; 32],
+                vendor: 2,
+            },
+        };
+        let rot_ix = ix_rotate_pool_attester(&program, &auth, &rot);
+        assert_eq!(rot_ix.accounts.len(), 3);
+        assert_eq!(rot_ix.data[0], dreggference_wire::protocol::ix::ROTATE_POOL_ATTESTER);
+        assert_eq!(
+            RotatePoolAttesterArgs::decode(&rot_ix.data[1..]),
+            Some(rot)
+        );
+
+        let addrs = crate::channel::anon_pool_open_lookup_addresses(&program, &pool_id, 1, &worker);
+        let raw = crate::channel::encode_address_lookup_table_account(&addrs);
+        let decoded = crate::channel::decode_address_lookup_table_addresses(&raw).unwrap();
+        assert_eq!(decoded, addrs);
+        assert!(crate::channel::decode_address_lookup_table_addresses(&raw[..20]).is_err());
     }
 
     /// Wire size of a signed legacy transaction carrying `ixs`.

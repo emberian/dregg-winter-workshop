@@ -92,10 +92,18 @@ fn check_owner(owner: &AccountView, nonce: &[u8; 32]) -> ProgramResult {
 
 /// The instruction immediately before this one must be an `Ed25519SigVerify` precompile
 /// proving exactly `expected`.
-fn require_signed(sysvar: &AccountView, expected: &[(&[u8; 32], &[u8])]) -> ProgramResult {
+fn require_signed(
+    program: &Address,
+    sysvar: &AccountView,
+    expected: &[(&[u8; 32], &[u8])],
+) -> ProgramResult {
     let instructions = Instructions::try_from(sysvar)?;
-    let previous = instructions
-        .load_current_index()
+    let current = instructions.load_current_index();
+    let cur_ix = instructions.load_instruction_at(usize::from(current))?;
+    if cur_ix.get_program_id() != program {
+        return Err(err(DreggError::Unauthorized));
+    }
+    let previous = current
         .checked_sub(1)
         .ok_or(err(DreggError::Unauthorized))?;
     let precompile = instructions.load_instruction_at(usize::from(previous))?;
@@ -116,17 +124,21 @@ fn require_signed(sysvar: &AccountView, expected: &[(&[u8; 32], &[u8])]) -> Prog
 /// claim this instruction carries in place (`check_verified_open_attestation`).
 #[inline(never)]
 fn require_verified_open(
+    program: &Address,
     sysvar: &AccountView,
     vault: &PoolVaultState<&[u8]>,
     claim: &PoolOpenClaim,
 ) -> ProgramResult {
     let instructions = Instructions::try_from(sysvar)?;
     let current = instructions.load_current_index();
+    let open = instructions.load_instruction_at(usize::from(current))?;
+    if open.get_program_id() != program {
+        return Err(err(DreggError::AnonPoolUnattestedOpen));
+    }
     let previous = current
         .checked_sub(1)
         .ok_or(err(DreggError::AnonPoolUnattestedOpen))?;
     let precompile = instructions.load_instruction_at(usize::from(previous))?;
-    let open = instructions.load_instruction_at(usize::from(current))?;
     let attestation = OpenAttestation {
         ed25519_program_id: precompile.get_program_id().as_array(),
         ed25519_ix_data: precompile.get_instruction_data(),
@@ -167,6 +179,7 @@ fn apply_state(
     }
     let message = state.message(accounts[0].address().as_array());
     require_signed(
+        program,
         &accounts[at + 1],
         &[(&channel.user, &message), (&channel.worker, &message)],
     )?;
@@ -857,7 +870,7 @@ pub(crate) fn dispute(
                 return Err(err(DreggError::ChannelDisputeInvalid));
             }
             let message = attest_message(accounts[2].address().as_array(), seq, &leaf);
-            require_signed(&accounts[9], &[(&channel.worker, &message)])?;
+            require_signed(program, &accounts[9], &[(&channel.worker, &message)])?;
         }
         ReceiptSourceRef::Settled {
             count,
@@ -1061,9 +1074,10 @@ pub(crate) fn release(
     let already_slashed = accounts[6].owned_by(program);
     if !already_slashed {
         let is_exon = exonerated(&accounts[2], &cfg.col_dispute_program_id)?;
+        let now = Clock::get()?.slot;
         if !is_exon
-            && (Clock::get()?.slot < record.deadline_slot
-                || proven(&accounts[2], &cfg.col_dispute_program_id)?)
+            && (now < record.deadline_slot
+                || dispute58_blocks_release(&accounts[2], &cfg.col_dispute_program_id, now)?)
         {
             return Err(err(DreggError::ChallengeWindowActive));
         }
@@ -1105,6 +1119,44 @@ fn exonerated(case: &AccountView, court: &[u8; 32]) -> Result<bool, ProgramError
     Ok(v.len() == DISPUTE58_STATE_LEN
         && v[..8] == DISPUTE58_MAGIC
         && v[d58_off::STATUS] == Dispute58Status::ExonerateWorker as u8)
+}
+
+/// Returns `true` if the `Dispute58` court state MUST block `release` / `release_bond_dispute`
+/// even when `now >= record.deadline_slot`:
+/// - `SlashWorker`: worker is already convicted and must be slashed, never released.
+/// - Any worker turn (`WaitingWorkerY | WaitingWorkerCoarse | WaitingWorkerFine`): a guilty
+///   worker must never evade slashing by stalling past `record.deadline_slot` on their own turn.
+/// - Any challenger turn while `now <= dispute58.deadline_slot`: challenger is still within
+///   their legal interactive court turn (cannot be cut off mid-dispute).
+fn dispute58_blocks_release(
+    case: &AccountView,
+    court: &[u8; 32],
+    now_slot: u64,
+) -> Result<bool, ProgramError> {
+    if !case.owned_by(&Address::new_from_array(*court)) {
+        return Ok(false);
+    }
+    let v = case.try_borrow()?;
+    if v.len() != DISPUTE58_STATE_LEN || v[..8] != DISPUTE58_MAGIC {
+        return Ok(false);
+    }
+    let status = v[d58_off::STATUS];
+    if status == Dispute58Status::ExonerateWorker as u8 {
+        return Ok(false);
+    }
+    if status == Dispute58Status::SlashWorker as u8
+        || status == Dispute58Status::WaitingWorkerY as u8
+        || status == Dispute58Status::WaitingWorkerCoarse as u8
+        || status == Dispute58Status::WaitingWorkerFine as u8
+    {
+        return Ok(true);
+    }
+    let turn_deadline = u64::from_le_bytes(
+        v[d58_off::DEADLINE_SLOT..d58_off::DEADLINE_SLOT + 8]
+            .try_into()
+            .unwrap(),
+    );
+    Ok(now_slot <= turn_deadline)
 }
 
 /// Accounts (`9`, zero `Channel` PDA!):
@@ -1154,6 +1206,7 @@ pub(crate) fn open_bond_dispute(
     let attest_msg = stream_attest_message(&receipt_digest);
     let qauth_msg = args.qauth_message();
     require_signed(
+        program,
         &accounts[8],
         &[
             (&bond.operator, &attest_msg),
@@ -1408,9 +1461,10 @@ pub(crate) fn release_bond_dispute(
     let already_slashed = accounts[5].owned_by(program);
     if !already_slashed {
         let is_exon = exonerated(&accounts[2], &cfg.col_dispute_program_id)?;
+        let now = Clock::get()?.slot;
         if !is_exon
-            && (Clock::get()?.slot < record.deadline_slot
-                || proven(&accounts[2], &cfg.col_dispute_program_id)?)
+            && (now < record.deadline_slot
+                || dispute58_blocks_release(&accounts[2], &cfg.col_dispute_program_id, now)?)
         {
             return Err(err(DreggError::ChallengeWindowActive));
         }
@@ -1473,7 +1527,7 @@ fn validate_open_anon_pool_channel(
         (*pool.pool_id(), *pool.qsag_vault())
     };
     let vault_liability = read_pool_vault(&accounts[3], program, &pool_id, |vault| {
-        require_verified_open(&accounts[1], vault, &claim)?;
+        require_verified_open(program, &accounts[1], vault, &claim)?;
         Ok(vault.liability_lamports())
     })?;
     let nullifier_bump = verify_pda(
