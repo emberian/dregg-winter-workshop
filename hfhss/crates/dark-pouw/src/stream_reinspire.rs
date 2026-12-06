@@ -2054,65 +2054,77 @@ impl NttQ {
     }
 }
 
-/// Extracts all `n` rows of the linear packing operator `H'_W` for column block `jb` (columns
-/// `jb * n .. jb * n + n`) in `O(ell * n^2 log n)` via the simply-transitive action `<5> U -<5> = Z_{2n}^*`
-/// in the native `Z_{Q_STREAM}` negacyclic NTT domain.
-///
-/// Row `j_local` of the returned `Vec<Vec<u64>>` has length `p.ell * p.n` (gadget-major, matching
-/// [`KskUpload::to_bytes`]) and satisfies `b*_{t, jb * n + j_local} - Y_{t, jb * n + j_local} == <row, ksk_b[t]> mod Q_STREAM`.
-pub fn extract_h_prime_block_ntt(
-    p: &StreamParams,
-    seed: &Digest,
-    layer: u64,
-    w: &IntWeight,
+/// Extracts all `n` rows of the linear packing operator `H'_W` for column block `jb` using an
+/// already-initialized layer [`Ctx`] and [`NttQ`], running the `+` and `-` Horner chains in
+/// parallel and streaming one `n x n` gadget plane `l` at a time to bound peak memory.
+fn extract_h_prime_block_ntt_with_ctx(
+    ctx: &Ctx<'_>,
+    ntt: &NttQ,
     jb: usize,
-) -> Result<Vec<Vec<u64>>, StreamError> {
-    p.validate()?;
-    if w.k == 0 || w.n == 0 || jb >= p.blocks(w.n) {
-        return Err(StreamError::Shape);
-    }
+) -> Vec<Vec<u64>> {
+    let p = &ctx.p;
     let (n, m, two_n) = (p.n, p.chain_len(), 2 * p.n);
-    let ctx = Ctx::new(p, seed, layer, w);
-    let f = mask_polys(&ctx.aux, p, &ctx.a_specs, w, jb);
+    let f = mask_polys(&ctx.aux, p, &ctx.a_specs, ctx.w, jb);
     let (wp, wm) = chain_inputs(&ctx.aux, p, &f);
     drop(f);
-    let ntt = NttQ::for_degree(n);
     let hk = inv5_powers(n, m);
 
-    // Column-major NTT-domain operator `A_l[r, s]` stored as `a_col_major[l][s * n + r]`.
-    let mut a_col_major: Vec<Vec<u64>> = vec![vec![0u64; n * n]; p.ell];
-    for (ch, w_k) in [wp, wm].iter().enumerate() {
+    // Run both Horner chains (`+` and `-`) concurrently; each produces `ell` flat `m x n` NTT tables
+    // (`ell * (n/2) * n` residues each, matching the exact memory footprint of `A_l` with zero aliasing).
+    let mut chain_hats: Vec<Vec<Vec<u64>>> = par_map(2, |ch| {
+        let w_k = if ch == 0 { &wp } else { &wm };
         let a_specs = if ch == 0 { &ctx.ksk_a.plus } else { &ctx.ksk_a.minus };
-        let mut r_of_s = vec![0usize; n];
+        let mut d_hats_chain: Vec<Vec<u64>> = vec![vec![0u64; m * n]; p.ell];
+        let mut scratch = vec![0u64; n];
         let mut visit = |k: usize, digits: &[Vec<i64>], _dspec: &[Vec<u64>]| {
-            let hk_k = hk[k];
-            for (s, slot) in r_of_s.iter_mut().enumerate() {
-                *slot = (((2 * s + 1) * hk_k) % two_n) >> 1;
-            }
-            let d_hats: Vec<Vec<u64>> = par_map(p.ell, |l| {
-                let mut v: Vec<u64> = digits[l].iter().map(|&d| res_q(d as i128)).collect();
-                ntt.fwd(&mut v);
-                v
-            });
-            for (l, d_hat) in d_hats.iter().enumerate() {
-                let mat = &mut a_col_major[l];
-                if ch == 0 {
-                    for s in 0..n {
-                        mat[s * n + r_of_s[s]] = d_hat[s];
-                    }
-                } else {
-                    for s in 0..n {
-                        mat[(n - 1 - s) * n + r_of_s[s]] = d_hat[s];
-                    }
+            let off = k * n;
+            for (l, d_poly) in digits.iter().enumerate() {
+                for (dst, &d) in scratch.iter_mut().zip(d_poly.iter()) {
+                    *dst = res_q(d as i128);
                 }
+                ntt.fwd(&mut scratch);
+                d_hats_chain[l][off..off + n].copy_from_slice(&scratch);
             }
         };
         run_chain(&ctx.aux, p, w_k, a_specs, &mut visit);
-    }
+        d_hats_chain
+    });
+    let minus_hats = chain_hats.pop().expect("minus chain");
+    let plus_hats = chain_hats.pop().expect("plus chain");
+    drop(wp);
+    drop(wm);
 
-    // H'_{W, l} = INTT * A_l * NTT: column INTTs followed by row NTT^T, freeing each A_l immediately.
+    // Precompute `r_of_s[k][s] = (((2s + 1) * hk[k]) % 2n) >> 1` once across all `ell` planes.
+    let r_table: Vec<u32> = {
+        let mut tbl = vec![0u32; m * n];
+        for k in 0..m {
+            let hk_k = hk[k];
+            let row = &mut tbl[k * n..(k + 1) * n];
+            for (s, slot) in row.iter_mut().enumerate() {
+                *slot = ((((2 * s + 1) * hk_k) % two_n) >> 1) as u32;
+            }
+        }
+        tbl
+    };
+
+    // H'_{W, l} = INTT * A_l * NTT: scatter one `n x n` plane `l` at a time, then column INTTs and row NTT^T.
     let mut rows: Vec<Vec<u64>> = vec![vec![0u64; p.ell * n]; n];
-    for (l, col_buf) in a_col_major.into_iter().enumerate() {
+    for (l, (plus_l, minus_l)) in plus_hats.into_iter().zip(minus_hats.into_iter()).enumerate() {
+        let mut col_buf = vec![0u64; n * n];
+        for k in 0..m {
+            let off = k * n;
+            let r_row = &r_table[off..off + n];
+            let p_row = &plus_l[off..off + n];
+            let m_row = &minus_l[off..off + n];
+            for s in 0..n {
+                let r = r_row[s] as usize;
+                col_buf[s * n + r] = p_row[s];
+                col_buf[(n - 1 - s) * n + r] = m_row[s];
+            }
+        }
+        drop(plus_l);
+        drop(minus_l);
+
         let m_cols: Vec<Vec<u64>> = par_map(n, |s| {
             let mut col = col_buf[s * n..(s + 1) * n].to_vec();
             ntt.inv(&mut col);
@@ -2132,7 +2144,158 @@ pub fn extract_h_prime_block_ntt(
             rows[j][l * n..(l + 1) * n].copy_from_slice(&h_row);
         }
     }
-    Ok(rows)
+    rows
+}
+
+/// Extracts all `n` rows of the linear packing operator `H'_W` for column block `jb` (columns
+/// `jb * n .. jb * n + n`) in `O(ell * n^2 log n)` via the simply-transitive action `<5> U -<5> = Z_{2n}^*`
+/// in the native `Z_{Q_STREAM}` negacyclic NTT domain.
+///
+/// Row `j_local` of the returned `Vec<Vec<u64>>` has length `p.ell * p.n` (gadget-major, matching
+/// [`KskUpload::to_bytes`]) and satisfies `b*_{t, jb * n + j_local} - Y_{t, jb * n + j_local} == <row, ksk_b[t]> mod Q_STREAM`.
+pub fn extract_h_prime_block_ntt(
+    p: &StreamParams,
+    seed: &Digest,
+    layer: u64,
+    w: &IntWeight,
+    jb: usize,
+) -> Result<Vec<Vec<u64>>, StreamError> {
+    p.validate()?;
+    if w.k == 0 || w.n == 0 || jb >= p.blocks(w.n) {
+        return Err(StreamError::Shape);
+    }
+    let ctx = Ctx::new(p, seed, layer, w);
+    let ntt = NttQ::for_degree(p.n);
+    Ok(extract_h_prime_block_ntt_with_ctx(&ctx, &ntt, jb))
+}
+
+/// Computes all `w.n` column roots `h_col_root[0..w.n]` and the Level-2 matrix root `h_matrix_root`
+/// for `w` using the blockwise `O(ell * n^2 log n)` NTT extractor ([`extract_h_prime_block_ntt`]),
+/// sharing `Ctx` and `NttQ` across all column blocks and parallelizing Horner chains, NTTs, and
+/// SHA-256 column Merkle trees across CPU cores with bounded peak memory.
+pub fn h_matrix_root_ntt(
+    p: &StreamParams,
+    seed: &Digest,
+    layer: u64,
+    w: &IntWeight,
+) -> Result<([u8; 32], Vec<[u8; 32]>), StreamError> {
+    p.validate()?;
+    if w.k == 0 || w.n == 0 {
+        return Err(StreamError::Shape);
+    }
+    let (n, m, two_n) = (p.n, p.chain_len(), 2 * p.n);
+    let blocks = p.blocks(w.n);
+    let ctx = Ctx::new(p, seed, layer, w);
+    let ntt = NttQ::for_degree(n);
+    let hk = inv5_powers(n, m);
+
+    let r_table: Vec<u32> = {
+        let mut tbl = vec![0u32; m * n];
+        for k in 0..m {
+            let hk_k = hk[k];
+            let row = &mut tbl[k * n..(k + 1) * n];
+            for (s, slot) in row.iter_mut().enumerate() {
+                *slot = ((((2 * s + 1) * hk_k) % two_n) >> 1) as u32;
+            }
+        }
+        tbl
+    };
+
+    // Bound simultaneous blocks in flight so peak RAM stays tight even at n = 4096.
+    let batch_blocks = if n >= 4096 { 2 } else if n >= 2048 { 4 } else { 8 };
+    let mut col_roots = Vec::with_capacity(w.n);
+
+    for batch_start in (0..blocks).step_by(batch_blocks) {
+        let batch_end = (batch_start + batch_blocks).min(blocks);
+        let b_cnt = batch_end - batch_start;
+
+        // 1. Build chain inputs `(wp, wm)` for the batch (each block's `mask_polys` saturates cores).
+        let mut chain_inputs_batch: Vec<(Vec<Vec<u64>>, Vec<Vec<u64>>)> = Vec::with_capacity(b_cnt);
+        for jb in batch_start..batch_end {
+            let f = mask_polys(&ctx.aux, p, &ctx.a_specs, ctx.w, jb);
+            let pair = chain_inputs(&ctx.aux, p, &f);
+            drop(f);
+            chain_inputs_batch.push(pair);
+        }
+
+        // 2. Run all `2 * b_cnt` Horner chains concurrently across CPU cores with zero lock contention.
+        let chain_results: Vec<Vec<Vec<u64>>> = par_map(2 * b_cnt, |idx| {
+            let bi = idx / 2;
+            let ch = idx & 1;
+            let w_k = if ch == 0 { &chain_inputs_batch[bi].0 } else { &chain_inputs_batch[bi].1 };
+            let a_specs = if ch == 0 { &ctx.ksk_a.plus } else { &ctx.ksk_a.minus };
+            let mut d_hats_chain: Vec<Vec<u64>> = vec![vec![0u64; m * n]; p.ell];
+            let mut scratch = vec![0u64; n];
+            let mut visit = |k: usize, digits: &[Vec<i64>], _dspec: &[Vec<u64>]| {
+                let off = k * n;
+                for (l, d_poly) in digits.iter().enumerate() {
+                    for (dst, &d) in scratch.iter_mut().zip(d_poly.iter()) {
+                        *dst = res_q(d as i128);
+                    }
+                    ntt.fwd(&mut scratch);
+                    d_hats_chain[l][off..off + n].copy_from_slice(&scratch);
+                }
+            };
+            run_chain(&ctx.aux, p, w_k, a_specs, &mut visit);
+            d_hats_chain
+        });
+        drop(chain_inputs_batch);
+
+        // 3. Transform each block's `ell` planes and hash its live column roots in parallel.
+        let mut chain_iter = chain_results.into_iter();
+        for jb in batch_start..batch_end {
+            let plus_hats = chain_iter.next().expect("plus chain");
+            let minus_hats = chain_iter.next().expect("minus chain");
+            let live_cols = (w.n - jb * n).min(n);
+            let mut rows: Vec<Vec<u64>> = vec![vec![0u64; p.ell * n]; live_cols];
+
+            for (l, (plus_l, minus_l)) in plus_hats.into_iter().zip(minus_hats.into_iter()).enumerate() {
+                let mut col_buf = vec![0u64; n * n];
+                for k in 0..m {
+                    let off = k * n;
+                    let r_row = &r_table[off..off + n];
+                    let p_row = &plus_l[off..off + n];
+                    let m_row = &minus_l[off..off + n];
+                    for s in 0..n {
+                        let r = r_row[s] as usize;
+                        col_buf[s * n + r] = p_row[s];
+                        col_buf[(n - 1 - s) * n + r] = m_row[s];
+                    }
+                }
+                drop(plus_l);
+                drop(minus_l);
+
+                let m_cols: Vec<Vec<u64>> = par_map(n, |s| {
+                    let mut col = col_buf[s * n..(s + 1) * n].to_vec();
+                    ntt.inv(&mut col);
+                    col
+                });
+                drop(col_buf);
+                let h_rows_l: Vec<Vec<u64>> = par_map(live_cols, |j| {
+                    let mut row = Vec::with_capacity(n);
+                    for col in &m_cols {
+                        row.push(col[j]);
+                    }
+                    ntt.fwd_transpose(&mut row);
+                    row
+                });
+                drop(m_cols);
+                for (j, h_row) in h_rows_l.into_iter().enumerate() {
+                    rows[j][l * n..(l + 1) * n].copy_from_slice(&h_row);
+                }
+            }
+
+            let blk_roots: Vec<Result<[u8; 32], StreamError>> =
+                par_map(live_cols, |j| h_col_root(&rows[j]));
+            drop(rows);
+            for r in blk_roots {
+                col_roots.push(r?);
+            }
+        }
+    }
+
+    let mat_root = h_matrix_root(&col_roots);
+    Ok((mat_root, col_roots))
 }
 
 /// Extracts a single column `col < w.n`'s row `h_{col}` (`p.ell * p.n` canonical residues mod `Q_STREAM`,
@@ -2225,8 +2388,38 @@ pub fn try_pack_h_col_chunk(chunk: &[u64]) -> Option<[u8; H_COL_CHUNK_BYTES]> {
 
 /// Packs up to `H_COL_CHUNK_ELEMS` (`16`) canonical 58-bit residues LSB-first into `H_COL_CHUNK_BYTES`
 /// (`116 B`), zero-padding any tail shorter than 16. Byte-identical to [`pack_bits`] at 58 bits.
-pub fn pack_h_col_chunk(chunk: &[u64]) -> [u8; H_COL_CHUNK_BYTES] {
-    try_pack_h_col_chunk(chunk).expect("H'_W chunk exceeds 16 elements or contains entry >= Q_STREAM")
+///
+/// Returns `Err(StreamError::Shape)` if `chunk.len() > H_COL_CHUNK_ELEMS` and
+/// `Err(StreamError::MessageRange)` if any entry is non-canonical (`>= Q_STREAM`) — never panics.
+pub fn pack_h_col_chunk(chunk: &[u64]) -> Result<[u8; H_COL_CHUNK_BYTES], StreamError> {
+    if chunk.len() > H_COL_CHUNK_ELEMS {
+        return Err(StreamError::Shape);
+    }
+    let mut out = [0u8; H_COL_CHUNK_BYTES];
+    let mut acc: u128 = 0;
+    let mut have: u32 = 0;
+    let mut pos: usize = 0;
+    for i in 0..H_COL_CHUNK_ELEMS {
+        let v = if i < chunk.len() {
+            if chunk[i] >= Q_STREAM {
+                return Err(StreamError::MessageRange);
+            }
+            chunk[i]
+        } else {
+            0
+        };
+        acc |= (v as u128) << have;
+        have += STREAM_Q_BITS;
+        while have >= 8 {
+            out[pos] = acc as u8;
+            pos += 1;
+            acc >>= 8;
+            have -= 8;
+        }
+    }
+    debug_assert_eq!(have, 0);
+    debug_assert_eq!(pos, H_COL_CHUNK_BYTES);
+    Ok(out)
 }
 
 pub fn h_col_leaf_digest(chunk_idx: u32, packed_116: &[u8; H_COL_CHUNK_BYTES]) -> [u8; 32] {
@@ -2248,11 +2441,12 @@ pub fn h_col_node_digest(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
 }
 
 /// Level-1 SHA-256 Merkle commitment over one row `h_row` of `H'_W` split into `S = 16` (`116 B` packed
-/// 58-bit) chunks, zero-padded to the next power of two.
-pub fn h_col_root(h_row: &[u64]) -> [u8; 32] {
+/// 58-bit) chunks, zero-padded to the next power of two. Returns `Err(StreamError::MessageRange)` on
+/// any non-canonical residue (`>= Q_STREAM`) instead of panicking.
+pub fn h_col_root(h_row: &[u64]) -> Result<[u8; 32], StreamError> {
     use sha2::{Digest as _, Sha256};
     if h_row.is_empty() {
-        return Sha256::digest(H_COL_NODE_DOMAIN).into();
+        return Ok(Sha256::digest(H_COL_NODE_DOMAIN).into());
     }
     let n_chunks = h_row.len().div_ceil(H_COL_CHUNK_ELEMS);
     let sz = n_chunks.next_power_of_two();
@@ -2260,16 +2454,17 @@ pub fn h_col_root(h_row: &[u64]) -> [u8; 32] {
     for ci in 0..n_chunks {
         let lo = ci * H_COL_CHUNK_ELEMS;
         let hi = (lo + H_COL_CHUNK_ELEMS).min(h_row.len());
-        let packed = pack_h_col_chunk(&h_row[lo..hi]);
+        let packed = pack_h_col_chunk(&h_row[lo..hi])?;
         nodes[sz + ci] = h_col_leaf_digest(ci as u32, &packed);
     }
     for i in (1..sz).rev() {
         nodes[i] = h_col_node_digest(&nodes[2 * i], &nodes[2 * i + 1]);
     }
-    nodes[1]
+    Ok(nodes[1])
 }
 
 /// Opens chunk `chunk_idx` of `h_row`, returning `(packed_116B, merkle_siblings)` against [`h_col_root`].
+/// Returns `None` if `chunk_idx` is out of range or any residue in `h_row` is `>= Q_STREAM`.
 pub fn h_col_open_chunk(h_row: &[u64], chunk_idx: u32) -> Option<([u8; H_COL_CHUNK_BYTES], Vec<[u8; 32]>)> {
     if h_row.is_empty() {
         return None;
@@ -2285,7 +2480,7 @@ pub fn h_col_open_chunk(h_row: &[u64], chunk_idx: u32) -> Option<([u8; H_COL_CHU
     for c in 0..n_chunks {
         let lo = c * H_COL_CHUNK_ELEMS;
         let hi = (lo + H_COL_CHUNK_ELEMS).min(h_row.len());
-        let packed = pack_h_col_chunk(&h_row[lo..hi]);
+        let packed = pack_h_col_chunk(&h_row[lo..hi]).ok()?;
         if c == ci {
             target_packed = packed;
         }
@@ -3798,9 +3993,15 @@ mod tests {
         let mut rng = SplitMix64::new(0x484D_4552);
         // Check 116-byte chunk packing matches `pack_bits(..., 58)` byte-for-byte.
         let chunk: Vec<u64> = (0..H_COL_CHUNK_ELEMS).map(|_| rng.next_u64() % Q_STREAM).collect();
-        let packed = pack_h_col_chunk(&chunk);
+        let packed = pack_h_col_chunk(&chunk).expect("canonical chunk packs");
         assert_eq!(packed.len(), 116);
         assert_eq!(packed.as_slice(), pack_bits(&chunk, STREAM_Q_BITS).as_slice());
+
+        // Non-canonical residues & oversized chunks must return Err/None without panicking.
+        assert_eq!(pack_h_col_chunk(&[Q_STREAM]).err(), Some(StreamError::MessageRange));
+        assert_eq!(pack_h_col_chunk(&[0u64; H_COL_CHUNK_ELEMS + 1]).err(), Some(StreamError::Shape));
+        assert_eq!(h_col_root(&[0u64, Q_STREAM]).err(), Some(StreamError::MessageRange));
+        assert!(h_col_open_chunk(&[0u64, Q_STREAM], 0).is_none());
 
         // Level-1 h_col_root + chunk openings (ell=8, n=32 => 256 residues => 16 chunks, depth 4).
         let n_cols = 37usize;
@@ -3809,7 +4010,7 @@ mod tests {
         let mut col_roots = Vec::with_capacity(n_cols);
         for c in 0..n_cols {
             let h_row: Vec<u64> = (0..row_len).map(|_| rng.next_u64() % Q_STREAM).collect();
-            let croot = h_col_root(&h_row);
+            let croot = h_col_root(&h_row).expect("canonical h_row");
             if c < 3 || c == n_cols - 1 {
                 for ci in [0u32, 7, total_chunks - 1] {
                     let (p116, sibs) = h_col_open_chunk(&h_row, ci).expect("open chunk");
@@ -3837,5 +4038,22 @@ mod tests {
             assert!(!h_matrix_verify_col(&mroot, n_cols as u32, (col + 1) % n_cols as u32, &cr, &sibs));
         }
         assert!(h_matrix_open_col(&col_roots, n_cols as u32).is_none());
+
+        // Blockwise parallel `h_matrix_root_ntt` matches manual per-block extraction on multi-block ragged N.
+        let p = StreamParams::insecure_test(32);
+        let mut wrng = SplitMix64::new(0xABCD_1234);
+        let w = small_weight(64, 75, 5, &mut wrng); // 3 column blocks (32 + 32 + 11)
+        let (fast_root, fast_cols) = h_matrix_root_ntt(&p, &CRS, 9, &w).expect("h_matrix_root_ntt");
+        assert_eq!(fast_cols.len(), 75);
+        let mut ref_cols = Vec::with_capacity(75);
+        for jb in 0..p.blocks(w.n) {
+            let blk = extract_h_prime_block_ntt(&p, &CRS, 9, &w, jb).expect("block");
+            let live = (w.n - jb * p.n).min(p.n);
+            for row in blk.into_iter().take(live) {
+                ref_cols.push(h_col_root(&row).expect("col root"));
+            }
+        }
+        assert_eq!(fast_cols, ref_cols);
+        assert_eq!(fast_root, h_matrix_root(&ref_cols));
     }
 }

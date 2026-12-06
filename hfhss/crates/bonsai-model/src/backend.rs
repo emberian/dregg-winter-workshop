@@ -21,8 +21,8 @@
 use crate::config::{ProjDescriptor, ProjKind};
 use crate::hadamard::{signed_fwht_ring, GROUP};
 use crate::layer_rns::{tv, ProjR};
-use dark_3pc_core::mpc::ring::linear::Codes;
-use dark_3pc_core::mpc::ring::{Arith, AuthRing, Aw, ZmExt2};
+use dark_3pc_core::mpc::ring::linear::{self, Codes};
+use dark_3pc_core::mpc::ring::{Arith, AuthRing, Aw, Fm61, Fp61, ZmExt2};
 use dark_3pc_core::mpc::Party;
 
 /// Native Mersenne-31 prime (`2^31 - 1`) used by `dragons-breath` / `dsig-field` droplet fleets.
@@ -263,6 +263,17 @@ pub trait StreamReinsPIReExecutor {
     /// Execute the linear projection on this party's mod-`q` activation share `x_q` (`t x desc.in_dim`),
     /// returning this party's mod-`q` output share (`t x desc.out_dim`).
     fn matvec_mod_q(&mut self, desc: ProjDescriptor, proj: &ProjR, x_q: &[u64], t: usize) -> Vec<u64>;
+
+    /// Optional public per-column fixed-point multipliers `(col_scales_fp, extra_frac_bits)` applied
+    /// locally to the imported `ZmExt2` output share (preserving MAC2 with 0 communication rounds).
+    ///
+    /// Used by per-column `ColMaxNorm7` executors so weight columns of arbitrary dynamic range
+    /// (`0.001..4.0`) keep full 7-bit intra-column precision inside the ring (`m_{g,j} in [-127, 127]`,
+    /// `scale_shift = 0`) and apply `col_scale[j]` at `2^(FQ + extra_frac_bits)` cleanly on the
+    /// imported `ZmExt2` share before truncating to `desc.out_frac`.
+    fn post_col_scales(&self, _desc: ProjDescriptor, _proj: &ProjR) -> Option<(Vec<i128>, u32)> {
+        None
+    }
 }
 
 /// Checked `dreggference` StreamReinsPIRe [`ProjectionBackend`] over `ZmExt2`:
@@ -270,7 +281,7 @@ pub trait StreamReinsPIReExecutor {
 /// 2. Checked export to mod-`q` shares via [`Party::convert_to_mod_checked`],
 /// 3. External StreamReinsPIRe evaluation via [`StreamReinsPIReExecutor::matvec_mod_q`],
 /// 4. Checked import back into `ZmExt2` via [`Party::import_from_mod_checked`],
-/// 5. Exact rescaling to `desc.out_frac`.
+/// 5. Optional MAC2-preserving per-column public rescale (`post_col_scales`) + verified truncation to `desc.out_frac`.
 pub struct StreamReinsPIReBackend<E> {
     pub executor: E,
 }
@@ -296,14 +307,32 @@ impl<E: StreamReinsPIReExecutor> ProjectionBackend<ZmExt2> for StreamReinsPIReBa
         let y_q = self.executor.matvec_mod_q(desc, proj, &x_q, t);
         assert_eq!(y_q.len(), t * desc.out_dim, "StreamReinsPIReExecutor output length mismatch");
         let y_zm = p.import_from_mod_checked(&y_q, q, true);
-        let exec_out_frac = desc.in_frac + frot + crate::layer::FQ - act_shift - scale_shift;
+        let (y_scaled, extra_frac) = match self.executor.post_col_scales(desc, proj) {
+            Some((col_scales_fp, f_col)) => {
+                assert_eq!(
+                    col_scales_fp.len(),
+                    desc.out_dim,
+                    "StreamReinsPIReExecutor post_col_scales length mismatch"
+                );
+                let scaled = y_zm.lin(
+                    |v| linear::scale_cols::<Fp61>(v, &col_scales_fp),
+                    |v| linear::scale_cols::<Fm61>(v, &col_scales_fp),
+                );
+                (scaled, f_col)
+            }
+            None => (y_zm, 0),
+        };
+        let exec_out_frac = desc.in_frac + frot + crate::layer::FQ + extra_frac - act_shift - scale_shift;
         if exec_out_frac > desc.out_frac {
-            tv(p, &y_zm, desc.out_vb.saturating_sub(act_shift + scale_shift).min(58), exec_out_frac - desc.out_frac)
+            let vb = (desc.out_vb + extra_frac + u32::from(extra_frac > 0))
+                .saturating_sub(act_shift + scale_shift)
+                .min(58);
+            tv(p, &y_scaled, vb, exec_out_frac - desc.out_frac)
         } else if exec_out_frac < desc.out_frac {
             let up = ZmExt2::from_i128(1i128 << (desc.out_frac - exec_out_frac));
-            y_zm.scale(up)
+            y_scaled.scale(up)
         } else {
-            y_zm
+            y_scaled
         }
     }
 }

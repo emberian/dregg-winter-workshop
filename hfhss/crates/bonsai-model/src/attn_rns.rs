@@ -108,7 +108,7 @@ use crate::config::{BonsaiConfig, ProjDescriptor, ProjKind};
 use crate::hadamard::{signed_fwht_f32, GROUP};
 use crate::layer::{RsqrtSite, FX};
 use crate::layer_rns::{rsqrt_wide_r, ProjR};
-use crate::model::{f32s, sigmoid, PackedTernary, EPS};
+use crate::model::{f32s, sigmoid, PackedTernary};
 use dark_3pc_core::mpc::ring::linear::{self, Codes};
 use dark_3pc_core::mpc::ring::{Arith, AuthRing, Aw, Fm61, Fp61, Plane, ZmExt2};
 use dark_3pc_core::mpc::ringmpc::MaskedOperand;
@@ -314,8 +314,8 @@ pub fn rope_f64(x: &mut [f64], pos: usize) {
     rope_f64_cfg(x, pos, ROT, THETA);
 }
 
-fn rms_head(x: &[f64], w: &[f32]) -> Vec<f64> {
-    let inv = 1.0 / (x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64 + EPS).sqrt();
+fn rms_head(x: &[f64], w: &[f32], eps: f64) -> Vec<f64> {
+    let inv = 1.0 / (x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64 + eps).sqrt();
     x.iter().zip(w).map(|(&v, &g)| v * inv * g as f64).collect()
 }
 
@@ -356,13 +356,13 @@ pub fn attn_core_f64_cfg(cfg: &BonsaiConfig, q_raw: &[f64], k_raw: &[f64], v: &[
     for r in 0..t {
         for h in 0..nh {
             let o = (r * nh + h) * ahd;
-            let mut row = rms_head(&q_raw[o..o + ahd], qn);
+            let mut row = rms_head(&q_raw[o..o + ahd], qn, cfg.rms_norm_eps);
             rope_f64_cfg(&mut row, r, rot, theta);
             q[o..o + ahd].copy_from_slice(&row);
         }
         for g in 0..nkv {
             let o = (r * nkv + g) * ahd;
-            let mut row = rms_head(&k_raw[o..o + ahd], kn);
+            let mut row = rms_head(&k_raw[o..o + ahd], kn, cfg.rms_norm_eps);
             rope_f64_cfg(&mut row, r, rot, theta);
             k[o..o + ahd].copy_from_slice(&row);
         }
@@ -1017,11 +1017,12 @@ pub fn run_attn_mixer_with_backend<B: ProjectionBackend<ZmExt2> + ?Sized>(
 
     // ---- input RMSNorm ----
     p.stage("attn_rmsnorm_in");
+    let eps = w.cfg.rms_norm_eps;
     let fxn = pl.fxn;
     let xs = tv(p, x0, FX + 7, FX - fxn);
     let sq = p.square_r(&xs); // 2^(2 fxn)
     let ss = row_sums_w(&sq, d);
-    let wv = p.add_const_r(&ss, ZmExt2::from_i128(qi(d as f64 * EPS, 2 * fxn)));
+    let wv = p.add_const_r(&ss, ZmExt2::from_i128(qi(d as f64 * eps, 2 * fxn)));
     let y = rsqrt_wide_r(p, &pl.rs_in, &wv); // 2^(fy + in_c)
     let fxy = fxn + pl.rs_in.fy + pl.in_c;
     let prd = p.mul_rows_r(&xs, &y, d); // 2^fxy
@@ -1093,7 +1094,7 @@ pub fn run_attn_mixer_with_backend<B: ProjectionBackend<ZmExt2> + ?Sized>(
     let v16 = qkv16.range(nq + nk..nq + 2 * nk);
     let sq = p.square_r(&qk16); // 2^32
     let ss = row_sums_w(&sq, ahd);
-    let wv = p.add_const_r(&ss, ZmExt2::from_i128(qi(ahd as f64 * EPS, 2 * FQK)));
+    let wv = p.add_const_r(&ss, ZmExt2::from_i128(qi(ahd as f64 * eps, 2 * FQK)));
     let y = rsqrt_wide_r(p, &pl.rs_qk, &wv); // 2^(fy + qk_c)
     let prd = p.mul_rows_r(&qk16, &y, ahd); // 2^(16 + fy + qk_c)
     let fp = 16 + pl.rs_qk.fy + pl.qk_c + pl.fc;

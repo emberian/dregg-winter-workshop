@@ -225,6 +225,7 @@ impl Sites {
 pub struct MlpR {
     pub layer: usize,
     pub hadamard_block: usize,
+    pub rms_norm_eps: f64,
     pub gate: ProjR,
     pub up: ProjR,
     pub down: ProjR,
@@ -281,6 +282,7 @@ impl PlanR {
         let ints = |v: &[u64]| -> Vec<i128> { v.iter().map(|&x| fp_signed(x)).collect() };
         mlp.layer = layer;
         mlp.hadamard_block = cfg.hadamard_block;
+        mlp.rms_norm_eps = cfg.rms_norm_eps;
         Self { layer, cfg, qkv, z, out, mlp, ln_in: ints(&plan.ln_in), norm_w: ints(&plan.norm_w), sites }
     }
 
@@ -292,6 +294,7 @@ impl PlanR {
         let mlp = MlpR {
             layer,
             hadamard_block: cfg.hadamard_block,
+            rms_norm_eps: cfg.rms_norm_eps,
             gate,
             up,
             down,
@@ -470,20 +473,25 @@ fn trc<R: BlockRing>(p: &mut Party, trace: bool, name: &str, frac: u32, v: &Aw<R
     }
 }
 
-/// A token RMSNorm (`layer.rs`'s input and post norms): `x` at `2^24` (`t x dim`), weights `g` (`dim`) at `2^FNW`,
-/// output at `2^FN` ([`NormSite`]). Works for any `dim` (`2048` on 2B, `5120` on 27B, or synthetic test widths).
-pub fn rmsnorm_r<R: BlockRing>(p: &mut Party, rs: &RsqrtSite, site: &NormSite, x: &Aw<R>, g: &[i128]) -> Aw<R> {
+/// A token RMSNorm (`layer.rs`'s input and post norms) with explicit `eps`: `x` at `2^24` (`t x dim`),
+/// weights `g` (`dim`) at `2^FNW`, output at `2^FN` ([`NormSite`]). Works for any `dim`.
+pub fn rmsnorm_r_eps<R: BlockRing>(p: &mut Party, rs: &RsqrtSite, site: &NormSite, x: &Aw<R>, g: &[i128], eps: f64) -> Aw<R> {
     let dim = g.len();
     let fx = FX - site.pre;
     assert_eq!(rs.fw, 2 * fx, "rsqrt site reads the squares at 2^{} but the norm makes them at 2^{}", rs.fw, 2 * fx);
     let xs = tv(p, x, site.vb_x, site.pre);
     let sq = square(p, &xs);
     let ss = row_sums_r(&sq, dim);
-    let w = p.add_const_r(&ss, R::from_i128(qi(dim as f64 * EPS, 2 * fx)));
+    let w = p.add_const_r(&ss, R::from_i128(qi(dim as f64 * eps, 2 * fx)));
     let y = rsqrt_wide_r(p, rs, &w); // 2^fy
     let prd = mul_rows(p, &xs, &y, dim); // 2^(fx + fy)
     let prd = scale_cols_r(&prd, g); // 2^(fx + fy + FNW)
     tv(p, &prd, site.vb_out, fx + rs.fy + FNW - FN)
+}
+
+/// Token RMSNorm using default [`EPS`] (`1e-6`); prefer [`rmsnorm_r_eps`] with `cfg.rms_norm_eps`.
+pub fn rmsnorm_r<R: BlockRing>(p: &mut Party, rs: &RsqrtSite, site: &NormSite, x: &Aw<R>, g: &[i128]) -> Aw<R> {
+    rmsnorm_r_eps(p, rs, site, x, g, EPS)
 }
 
 /// The GDN mixer's per-token front: input norm, projections, conv (`conv` maps the pre-conv `qkv` rows to the conv
@@ -517,7 +525,7 @@ fn gdn_front_with_backend<R: BlockRing, B: ProjectionBackend<R> + ?Sized>(
 
     // ---- input RMSNorm ----
     p.stage("rmsnorm_in");
-    let xn1 = rmsnorm_r(p, &plan.rs_in, &st.norm_in, x0, &pr.ln_in);
+    let xn1 = rmsnorm_r_eps(p, &plan.rs_in, &st.norm_in, x0, &pr.ln_in, cfg.rms_norm_eps);
     trc(p, trace, "xn1", FN, &xn1);
 
     // ---- projections through ProjectionBackend seam ----
@@ -566,7 +574,7 @@ fn gdn_front_with_backend<R: BlockRing, B: ProjectionBackend<R> + ?Sized>(
     p.stage("l2norm_qk");
     let sq = square(p, &qk); // 2^32
     let ss = row_sums_r(&sq, hd); // t x (2 * NK) heads
-    let w = p.add_const_r(&ss, R::from_i128(qi(EPS, 32)));
+    let w = p.add_const_r(&ss, R::from_i128(qi(cfg.rms_norm_eps, 32)));
     let y = rsqrt_wide_r(p, &plan.rs_qk, &w); // 2^20
     let prd = mul_rows(p, &qk, &y, hd); // 2^36
     let qkn = if unit_norm_q {
@@ -650,13 +658,13 @@ fn gdn_back_with_backend<R: BlockRing, B: ProjectionBackend<R> + ?Sized>(
         let cs = tv(p, core, 22 + 7, st.core_pre); // o_tilde = sqrt(hd) * o at 2^fc
         let sq = square(p, &cs); // hd * o_i^2 at 2^(2 fc)
         let ss = row_sums_r(&sq, hd); // hd * sum o_i^2 at 2^(2 fc)
-        // Absorb `eps_scaled = hd * EPS` into the variance: w_tilde = hd * (sum o_i^2 + hd * EPS).
-        let eps_scaled = (hd as f64) * EPS;
+        // Absorb `eps_scaled = hd * cfg.rms_norm_eps` into the variance: w_tilde = hd * (sum o_i^2 + hd * eps).
+        let eps_scaled = (hd as f64) * cfg.rms_norm_eps;
         let w_tilde = p.add_const_r(&ss, R::from_i128(qi((hd as f64) * eps_scaled, 2 * fc)));
-        // Exact power-of-two shift by `log2(hd)` maps `w_tilde` back to `plan.rs_g`'s calibrated window `sum o_i^2 + hd * EPS`.
+        // Exact power-of-two shift by `log2(hd)` maps `w_tilde` back to `plan.rs_g`'s calibrated window `sum o_i^2 + hd * eps`.
         let w = tv(p, &w_tilde, (plan.rs_g.w_val_bits + log_hd).min(58), log_hd);
-        let y = rsqrt_wide_r(p, &plan.rs_g, &w); // 1 / sqrt(sum o_i^2 + hd * EPS) at 2^fy
-        // `cs * y = (sqrt(hd) * o) / sqrt(sum o_i^2 + hd * EPS)` already carries the `sqrt(hd)` RMSNorm factor,
+        let y = rsqrt_wide_r(p, &plan.rs_g, &w); // 1 / sqrt(sum o_i^2 + hd * eps) at 2^fy
+        // `cs * y = (sqrt(hd) * o) / sqrt(sum o_i^2 + hd * eps)` already carries the `sqrt(hd)` RMSNorm factor,
         // so scale by `w_plain = norm_w / sqrt(hd)` at `2^FGW`.
         let o = mul_rows(p, &cs, &y, hd); // 2^(fc + fy)
         let inv_sqrt_hd = 1.0 / (hd as f64).sqrt();
@@ -667,7 +675,7 @@ fn gdn_back_with_backend<R: BlockRing, B: ProjectionBackend<R> + ?Sized>(
         let cs = tv(p, core, 22 + 3, st.core_pre);
         let sq = square(p, &cs); // 2^(2 fc)
         let ss = row_sums_r(&sq, hd);
-        let w = p.add_const_r(&ss, R::from_i128(qi(hd as f64 * EPS, 2 * fc)));
+        let w = p.add_const_r(&ss, R::from_i128(qi(hd as f64 * cfg.rms_norm_eps, 2 * fc)));
         let y = rsqrt_wide_r(p, &plan.rs_g, &w); // 2^fy
         let o = mul_rows(p, &cs, &y, hd); // 2^(fc + fy)
         let o = scale_cols_r(&o, &pr.norm_w); // 2^(fc + fy + FGW)
@@ -699,12 +707,14 @@ fn gdn_back_with_backend<R: BlockRing, B: ProjectionBackend<R> + ?Sized>(
     h1
 }
 
-/// The shared post-norm + SwiGLU MLP of every layer routed through `backend`: `h1 -> y = h1 + down(SiLU(gate) up)` at `2^24`.
-pub fn mlp_with_backend<R: BlockRing, B: ProjectionBackend<R> + ?Sized>(
+/// The shared post-norm + SwiGLU MLP of every layer routed through `backend` using explicit `rms_norm_eps`:
+/// `h1 -> y = h1 + down(SiLU(gate) up)` at `2^24`.
+pub fn mlp_with_backend_eps<R: BlockRing, B: ProjectionBackend<R> + ?Sized>(
     p: &mut Party,
     m: &MlpR,
     h1: &Aw<R>,
     t: usize,
+    rms_norm_eps: f64,
     trace: bool,
     backend: &mut B,
 ) -> Aw<R> {
@@ -714,7 +724,7 @@ pub fn mlp_with_backend<R: BlockRing, B: ProjectionBackend<R> + ?Sized>(
     let f_down_raw = 20 + frot + FQ;
     // ---- post RMSNorm ----
     p.stage("rmsnorm_post");
-    let xn2 = rmsnorm_r(p, &m.rs_post, &m.norm_post, h1, &m.ln_post);
+    let xn2 = rmsnorm_r_eps(p, &m.rs_post, &m.norm_post, h1, &m.ln_post, rms_norm_eps);
     trc(p, trace, "xn2", FN, &xn2);
 
     // ---- SwiGLU MLP ----
@@ -768,6 +778,18 @@ pub fn mlp_with_backend<R: BlockRing, B: ProjectionBackend<R> + ?Sized>(
     let y = h1.add(&dn24);
     p.stage("done");
     y
+}
+
+/// The shared post-norm + SwiGLU MLP of every layer routed through `backend`, using `m.rms_norm_eps`.
+pub fn mlp_with_backend<R: BlockRing, B: ProjectionBackend<R> + ?Sized>(
+    p: &mut Party,
+    m: &MlpR,
+    h1: &Aw<R>,
+    t: usize,
+    trace: bool,
+    backend: &mut B,
+) -> Aw<R> {
+    mlp_with_backend_eps(p, m, h1, t, m.rms_norm_eps, trace, backend)
 }
 
 /// Default local-matmul wrapper around [`mlp_with_backend`].
@@ -974,7 +996,7 @@ pub struct ChunkBufConfig {
 
 impl Default for ChunkBufConfig {
     fn default() -> Self {
-        Self { chunk_size: CHUNKBUF_DEFAULT_W, decayed_ef: false }
+        Self { chunk_size: CHUNKBUF_DEFAULT_W, decayed_ef: true }
     }
 }
 
@@ -984,7 +1006,7 @@ impl ChunkBufConfig {
             matches!(chunk_size, 8 | 16 | 32),
             "ChunkBufConfig::chunk_size must be in {{8, 16, 32}}, got {chunk_size}"
         );
-        Self { chunk_size, decayed_ef: false }
+        Self { chunk_size, decayed_ef: true }
     }
 
     pub fn with_decayed_ef(mut self, decayed_ef: bool) -> Self {

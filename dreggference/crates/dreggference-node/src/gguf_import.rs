@@ -47,11 +47,16 @@ use std::path::{Path, PathBuf};
 
 use bonsai_model::{BonsaiConfig, MtpConfig};
 use dark_pouw::bonsai_ternary_pouw::IntWeight;
+use dark_pouw::stream_reinspire::{h_matrix_root_ntt, StreamParams};
+use dark_pouw::xof::Digest;
 use dreggference_wire::channel::{manifest_root, sha256, ManifestEntry};
 use dreggference_wire::col_dispute::{PTQ1_BLOCK_BYTES, TILE};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as Sha2Digest, Sha256};
 
-use crate::inference::{InferenceError, Ptq1MatrixWorker, PTJ1_TILE_BYTES};
+use crate::http_node::STREAM_CRS;
+use crate::inference::{InferenceError, Ptq1MatrixWorker, SecurityTier, PTJ1_TILE_BYTES};
 
 /// `ggml_type` of `F32`.
 pub const GGML_TYPE_F32: u32 = 0;
@@ -592,6 +597,9 @@ impl GgufHeader {
             .block_count
             .map(|v| v as usize)
             .unwrap_or_else(|| if hidden_size <= 2048 { 24 } else { 64 });
+        if num_layers == 0 || num_layers > 1024 {
+            return Err(bad(format!("implausible block_count {num_layers} (must be in 1..=1024)")));
+        }
         let intermediate_size = m
             .feed_forward_length
             .map(|v| v as usize)
@@ -1520,6 +1528,201 @@ pub fn recombine_balanced_radix_i128(
 }
 
 // -----------------------------------------------------------------------------------------------
+// Dispute58 2-Level Court Commitments: `(w_mat_root, h_mat_root)` via Parallel Blockwise NTT
+// -----------------------------------------------------------------------------------------------
+
+/// SHA-256 domain separation tags matching `hfhss_wire::col_dispute` `Dispute58` `W` matrix tree.
+pub const W_COL_LEAF_DOMAIN: &[u8] = b"DPW/WCOL/CHUNK/v1";
+pub const W_COL_NODE_DOMAIN: &[u8] = b"DPW/WCOL/NODE/v1";
+pub const W_MAT_LEAF_DOMAIN: &[u8] = b"DPW/WMAT/COL/v1";
+pub const W_MAT_NODE_DOMAIN: &[u8] = b"DPW/WMAT/NODE/v1";
+
+#[inline]
+pub fn w_col_leaf_digest(group_idx: u32, block_28: &[u8; PTQ1_0_BLOCK_BYTES]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(W_COL_LEAF_DOMAIN);
+    h.update(group_idx.to_le_bytes());
+    h.update(block_28);
+    h.finalize().into()
+}
+
+#[inline]
+pub fn w_col_node_digest(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(W_COL_NODE_DOMAIN);
+    h.update(left);
+    h.update(right);
+    h.finalize().into()
+}
+
+#[inline]
+pub fn w_matrix_leaf_digest(col: u32, col_root: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(W_MAT_LEAF_DOMAIN);
+    h.update(col.to_le_bytes());
+    h.update(col_root);
+    h.finalize().into()
+}
+
+#[inline]
+pub fn w_matrix_node_digest(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(W_MAT_NODE_DOMAIN);
+    h.update(left);
+    h.update(right);
+    h.finalize().into()
+}
+
+/// Level-1 SHA-256 Merkle root over one column's `K / 128` 28-byte `PTQ1_0` blocks (zero-padded
+/// to the next power of two), byte-identical to `Dispute58` `DOM_WCOL_LEAF` / `DOM_WCOL_NODE`.
+pub fn w_col_root(blocks: &[[u8; PTQ1_0_BLOCK_BYTES]]) -> [u8; 32] {
+    if blocks.is_empty() {
+        return Sha256::digest(W_COL_NODE_DOMAIN).into();
+    }
+    let sz = blocks.len().next_power_of_two();
+    let mut nodes = vec![[0u8; 32]; 2 * sz];
+    for (g, blk) in blocks.iter().enumerate() {
+        nodes[sz + g] = w_col_leaf_digest(g as u32, blk);
+    }
+    for i in (1..sz).rev() {
+        nodes[i] = w_col_node_digest(&nodes[2 * i], &nodes[2 * i + 1]);
+    }
+    nodes[1]
+}
+
+/// Level-2 SHA-256 Merkle root over all `N` column roots `w_col_root[0..N]` (zero-padded to the
+/// next power of two), byte-identical to `Dispute58` `DOM_WMAT_LEAF` / `DOM_WMAT_NODE`.
+pub fn w_matrix_root(col_roots: &[[u8; 32]]) -> [u8; 32] {
+    if col_roots.is_empty() {
+        return Sha256::digest(W_MAT_NODE_DOMAIN).into();
+    }
+    let sz = col_roots.len().next_power_of_two();
+    let mut nodes = vec![[0u8; 32]; 2 * sz];
+    for (col, root) in col_roots.iter().enumerate() {
+        nodes[sz + col] = w_matrix_leaf_digest(col as u32, root);
+    }
+    for i in (1..sz).rev() {
+        nodes[i] = w_matrix_node_digest(&nodes[2 * i], &nodes[2 * i + 1]);
+    }
+    nodes[1]
+}
+
+/// Compute the 2-level `Dispute58` `(w_mat_root, w_col_roots)` directly from transcoded `.ptq1`
+/// column tiles (`128 x 128` tiles, each block carrying its exact integer `f16` `ColMaxNorm7` scale
+/// in bytes `26..28`), parallelized across all `dim_n` columns with `rayon`.
+pub fn w_matrix_root_from_ptq1_tiles(
+    tiles: &[u8],
+    dim_k: usize,
+    dim_n: usize,
+) -> Result<([u8; 32], Vec<[u8; 32]>), InferenceError> {
+    if dim_k < TILE || dim_n == 0 || dim_k % TILE != 0 || dim_n % TILE != 0 {
+        return Err(bad(format!("w_matrix_root: shape {dim_k}x{dim_n} is not a multiple of {TILE}")));
+    }
+    let groups = dim_k / TILE;
+    let tile_cols = dim_n / TILE;
+    let expected = groups * tile_cols * PTJ1_TILE_BYTES;
+    if tiles.len() != expected {
+        return Err(bad(format!(
+            "w_matrix_root: tile byte len {} != expected {expected}",
+            tiles.len()
+        )));
+    }
+    let col_roots: Vec<[u8; 32]> = (0..dim_n)
+        .into_par_iter()
+        .map(|col| {
+            let bj = col / TILE;
+            let c = col % TILE;
+            let mut col_blocks = Vec::with_capacity(groups);
+            for bl in 0..groups {
+                let tile_off = (bl * tile_cols + bj) * PTJ1_TILE_BYTES;
+                let blk_off = tile_off + c * PTQ1_0_BLOCK_BYTES;
+                let blk: [u8; PTQ1_0_BLOCK_BYTES] =
+                    tiles[blk_off..blk_off + PTQ1_0_BLOCK_BYTES].try_into().unwrap();
+                col_blocks.push(blk);
+            }
+            w_col_root(&col_blocks)
+        })
+        .collect();
+    let root = w_matrix_root(&col_roots);
+    Ok((root, col_roots))
+}
+
+/// Complete `Dispute58` model-registration commitments for one matrix: both the 2-level `PTQ1_0`
+/// weight commitment (`w_mat_root`) and the 2-level NTT-extracted `H'_W` packing operator
+/// commitment (`h_mat_root`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatrixCourtRoots {
+    pub w_mat_root: [u8; 32],
+    pub h_mat_root: [u8; 32],
+    pub w_col_roots: Vec<[u8; 32]>,
+    pub h_col_roots: Vec<[u8; 32]>,
+    pub case_a_len: u32,
+    pub ring_n: u32,
+    pub ell: u32,
+    pub z_bits: u32,
+}
+
+/// Compute `(w_mat_root, h_mat_root)` for one matrix using parallel `rayon` column hashing for
+/// `w_mat_root` and blockwise `O(ell * n^2 log n)` NTT extraction ([`h_matrix_root_ntt`], backed
+/// by `extract_h_prime_block_ntt`, never the `O(ell * n^2)` per-row extractor) for `h_mat_root`.
+pub fn compute_matrix_court_roots(
+    tiles: &[u8],
+    iw: &IntWeight,
+    params: &StreamParams,
+    crs_seed: &Digest,
+    layer_id: u64,
+) -> Result<MatrixCourtRoots, InferenceError> {
+    let (w_res, h_res) = rayon::join(
+        || w_matrix_root_from_ptq1_tiles(tiles, iw.k, iw.n),
+        || h_matrix_root_ntt(params, crs_seed, layer_id, iw),
+    );
+    let (w_mat_root, w_col_roots) = w_res?;
+    let (h_mat_root, h_col_roots) = h_res?;
+    Ok(MatrixCourtRoots {
+        w_mat_root,
+        h_mat_root,
+        w_col_roots,
+        h_col_roots,
+        case_a_len: (params.ell * params.n) as u32,
+        ring_n: params.n as u32,
+        ell: params.ell as u32,
+        z_bits: params.z_bits,
+    })
+}
+
+/// Options controlling GGUF import and optional `Dispute58` court root generation.
+#[derive(Clone, Copy, Debug)]
+pub struct ImportOptions {
+    /// When `true`, compute 2-level SHA-256 `Dispute58` `(w_mat_root, h_mat_root)` commitments
+    /// using parallel blockwise NTT extraction (`h_matrix_root_ntt`).
+    pub compute_court_roots: bool,
+    /// Lattice security profile for `h_mat_root` generation (`Everyday80` default).
+    pub security: SecurityTier,
+    /// Optional test-only `StreamParams` override (`None` in production).
+    pub stream_params_override: Option<StreamParams>,
+    /// Public CRS seed (`STREAM_CRS` default).
+    pub crs_seed: Digest,
+}
+
+impl Default for ImportOptions {
+    fn default() -> Self {
+        Self {
+            compute_court_roots: false,
+            security: SecurityTier::Everyday80,
+            stream_params_override: None,
+            crs_seed: STREAM_CRS,
+        }
+    }
+}
+
+impl ImportOptions {
+    pub fn stream_params(&self) -> StreamParams {
+        self.stream_params_override
+            .unwrap_or_else(|| self.security.stream_profile().params())
+    }
+}
+
+// -----------------------------------------------------------------------------------------------
 // Manifest Types & Importer
 // -----------------------------------------------------------------------------------------------
 
@@ -1533,6 +1736,15 @@ pub struct ImportedMatrix {
     /// File name relative to the output directory.
     pub file: String,
     pub weight_root: String,
+    /// Optional 2-level SHA-256 `Dispute58` `W` matrix root (`DPW/WMAT/COL/v1`, hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub w_mat_root: Option<String>,
+    /// Optional 2-level SHA-256 `Dispute58` `H'_W` packing operator root (`DPW/HMAT/COL/v1`, hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h_mat_root: Option<String>,
+    /// Length of each `H'_W` row (`ell * n`) committed under `h_mat_root`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_a_len: Option<u32>,
     /// Summary maximum per-column step (`max_j col_scales[j]`).
     pub scale_step: f32,
     /// Scale quantization mode used when transcoding this matrix.
@@ -1626,6 +1838,18 @@ pub fn import_gguf(
     out_dir: &Path,
     layers: Option<Range<u32>>,
 ) -> Result<ImportManifest, InferenceError> {
+    import_gguf_with_options(gguf, out_dir, layers, ImportOptions::default())
+}
+
+/// Import the `PTQ1_0` projection tensors of `gguf` with explicit [`ImportOptions`], optionally
+/// computing 2-level `Dispute58` `(w_mat_root, h_mat_root)` court commitments via parallel
+/// blockwise NTT extraction (`--compute-court-roots`).
+pub fn import_gguf_with_options(
+    gguf: &Path,
+    out_dir: &Path,
+    layers: Option<Range<u32>>,
+    opts: ImportOptions,
+) -> Result<ImportManifest, InferenceError> {
     let mut f = BufReader::new(File::open(gguf)?);
     let header = GgufHeader::read(&mut f)?;
     std::fs::create_dir_all(out_dir)?;
@@ -1645,6 +1869,7 @@ pub fn import_gguf(
             picked.len()
         )));
     }
+    let stream_params = opts.stream_params();
     let mut matrices = Vec::with_capacity(picked.len());
     let mut entries = Vec::with_capacity(picked.len());
     for (idx, t) in picked.iter().enumerate() {
@@ -1680,6 +1905,28 @@ pub fn import_gguf(
         w.persist(&path).map_err(|e| e.error)?;
         let worker = Ptq1MatrixWorker::from_mmap(1, k as u32, n as u32, &path)?;
         let root = worker.weight_root()?;
+        let (w_mat_root, h_mat_root, case_a_len) = if opts.compute_court_roots {
+            let iw = worker_to_int_weight_with_col_scales(
+                &worker,
+                &t.name,
+                &stats.col_scales,
+                stats.rms_rel_err,
+            )?;
+            let court = compute_matrix_court_roots(
+                &tiles,
+                &iw,
+                &stream_params,
+                &opts.crs_seed,
+                idx as u64,
+            )?;
+            (
+                Some(hex(&court.w_mat_root)),
+                Some(hex(&court.h_mat_root)),
+                Some(court.case_a_len),
+            )
+        } else {
+            (None, None, None)
+        };
         entries.push(ManifestEntry {
             matrix_idx: idx as u32,
             dim_k: k as u32,
@@ -1693,6 +1940,9 @@ pub fn import_gguf(
             dim_n: n as u32,
             file,
             weight_root: hex(&root),
+            w_mat_root,
+            h_mat_root,
+            case_a_len,
             scale_step: stats.step,
             scale_mode: stats.mode,
             col_scales: stats.col_scales,
@@ -2178,5 +2428,129 @@ mod tests {
         hdr.arch_meta.rms_norm_eps = Some(1e-6);
         hdr.arch_meta.rope_freq_base = Some(-10.0);
         assert!(hdr.to_bonsai_config().is_err(), "negative rope_freq_base must return Err");
+
+        hdr.arch_meta.rope_freq_base = Some(1e7);
+        hdr.arch_meta.block_count = Some(u32::MAX);
+        assert!(hdr.to_bonsai_config().is_err(), "implausible u32::MAX block_count must return Err");
+    }
+
+    #[test]
+    fn compute_matrix_court_roots_produces_verifiable_w_and_h_merkle_trees() {
+        use dark_pouw::stream_reinspire::{
+            extract_h_prime_block_ntt, h_col_open_chunk, h_col_verify_chunk, h_matrix_open_col,
+            h_matrix_verify_col, H_COL_CHUNK_ELEMS,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut seed = 0xC007_5858u64;
+        let specs = [("blk.0.attn_qkv.weight", 256usize, 128usize)];
+        let rows = vec![gguf_rows_with_wide_col_dr(256, 128, &mut seed).0];
+        let gguf = dir.path().join("court.gguf");
+        write_gguf_with_meta(&gguf, &[], 0, &specs, &rows);
+
+        let out = dir.path().join("out");
+        let params = StreamParams::insecure_test(64);
+        let opts = ImportOptions {
+            compute_court_roots: true,
+            stream_params_override: Some(params),
+            ..ImportOptions::default()
+        };
+        let m = import_gguf_with_options(&gguf, &out, None, opts).unwrap();
+        let im = &m.matrices[0];
+        assert!(im.w_mat_root.is_some());
+        assert!(im.h_mat_root.is_some());
+        assert_eq!(im.case_a_len, Some((params.ell * params.n) as u32));
+
+        // Independently recompute via compute_matrix_court_roots and verify openings on col 0 & 127.
+        let tiles = std::fs::read(out.join(&im.file)).unwrap();
+        let worker = Ptq1MatrixWorker::from_mmap(1, 256, 128, &out.join(&im.file)).unwrap();
+        let iw = worker_to_int_weight_with_col_scales(&worker, &im.tensor, &im.col_scales, im.rms_scale_rel_err).unwrap();
+        let roots = compute_matrix_court_roots(&tiles, &iw, &params, &STREAM_CRS, 0).unwrap();
+        assert_eq!(hex(&roots.w_mat_root), im.w_mat_root.clone().unwrap());
+        assert_eq!(hex(&roots.h_mat_root), im.h_mat_root.clone().unwrap());
+        assert_eq!(roots.w_col_roots.len(), 128);
+        assert_eq!(roots.h_col_roots.len(), 128);
+
+        let blk0 = extract_h_prime_block_ntt(&params, &STREAM_CRS, 0, &iw, 0).unwrap();
+        let total_chunks = (params.ell * params.n / H_COL_CHUNK_ELEMS) as u32;
+        for col in [0u32, 31, 63] {
+            let (col_root, col_sibs) = h_matrix_open_col(&roots.h_col_roots, col).unwrap();
+            assert!(h_matrix_verify_col(&roots.h_mat_root, 128, col, &col_root, &col_sibs));
+            let (p116, chunk_sibs) = h_col_open_chunk(&blk0[col as usize], 0).unwrap();
+            assert!(h_col_verify_chunk(&col_root, total_chunks, 0, &p116, &chunk_sibs));
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmarks parallel blockwise NTT h_matrix_root + w_matrix_root on real Ternary-Bonsai-2-2B-PTQ1_0.gguf"]
+    fn bench_real_bonsai_2b_ntt_court_roots() {
+        use std::time::Instant;
+        use dark_pouw::stream_reinspire::{
+            extract_h_prime_block_ntt, h_col_root, h_matrix_open_col, h_matrix_verify_col,
+            StreamServerLayer, StreamSession, Q_STREAM,
+        };
+        use dark_pouw::xof::SeedSource;
+
+        let gguf = std::env::var("DREGG_BONSAI_GGUF")
+            .expect("set DREGG_BONSAI_GGUF=<path to Ternary-Bonsai-2-2B-PTQ1_0.gguf>");
+        let mut f = BufReader::new(File::open(&gguf).expect("open gguf"));
+        let hdr = GgufHeader::read(&mut f).expect("read header");
+        let params = SecurityTier::Everyday80.stream_profile().params();
+        assert_eq!((params.n, params.q_bits, params.ell, params.z_bits), (2048, 58, 8, 8));
+
+        let targets = [
+            "blk.0.attn_gate.weight", // 2048 x 2048 (1 block)
+            "blk.0.attn_qkv.weight",  // 2048 x 6144 (3 blocks)
+            "blk.0.ffn_down.weight",  // 6144 x 2048 (1 block)
+            "blk.0.ffn_gate.weight",  // 2048 x 6144 (3 blocks)
+        ];
+
+        for (idx, name) in targets.iter().enumerate() {
+            let (k, n, raw) = hdr.read_ptq1_bytes(&mut f, name).expect("read tensor");
+            let (tiles, stats) = transcode_tensor(&raw, k, n).expect("transcode");
+            let qm = quantize_ptq1_columns(&raw, k, n, ScaleQuantMode::ColMaxNorm7).expect("quant");
+            let iw = qm.to_int_weight(name).expect("int weight");
+
+            let t0 = Instant::now();
+            let roots = compute_matrix_court_roots(&tiles, &iw, &params, &STREAM_CRS, idx as u64)
+                .expect("compute_matrix_court_roots");
+            let dt = t0.elapsed().as_secs_f64();
+            let cols_per_s = (n as f64) / dt;
+            let h_mib = ((n * params.ell * params.n * 58) / 8) as f64 / (1024.0 * 1024.0);
+            eprintln!(
+                "NTT_BENCH | {name:24} | {k:4}x{n:4} ({} blk) | wall={dt:.3}s | {cols_per_s:7.1} cols/s | H'_W={h_mib:6.1} MiB ({:.1} MiB/s) | w_mat_root={}.. h_mat_root={}..",
+                params.blocks(n),
+                h_mib / dt,
+                &hex(&roots.w_mat_root)[..16],
+                &hex(&roots.h_mat_root)[..16],
+            );
+            assert_eq!(roots.w_col_roots.len(), n);
+            assert_eq!(roots.h_col_roots.len(), n);
+            assert_eq!(roots.case_a_len, (params.ell * params.n) as u32);
+            let (cr0, sibs0) = h_matrix_open_col(&roots.h_col_roots, 0).unwrap();
+            assert!(h_matrix_verify_col(&roots.h_mat_root, n as u32, 0, &cr0, &sibs0));
+
+            // Spot-verify real live StreamServerLayer::respond packing relation on blk.0.attn_gate.weight!
+            if idx == 0 {
+                let (srv, _mask) =
+                    StreamServerLayer::setup(&params, &STREAM_CRS, 0, &iw, 1).expect("setup");
+                let sess = StreamSession::new(&params, &STREAM_CRS, 1, &SeedSource::OsEntropy).expect("sess");
+                let x = vec![1i8; k];
+                let (q, _pend) = sess.encrypt(&srv.public, &x).expect("enc");
+                let (resp, rec, _) = srv.respond(&iw, &q, sess.upload()).expect("respond");
+                let blk0 = extract_h_prime_block_ntt(&params, &STREAM_CRS, 0, &iw, 0).expect("blk0");
+                let ksk_flat: Vec<u64> = sess.upload()[0].b.iter().flatten().copied().collect();
+                for col in [0usize, 511, 2047] {
+                    let want = (resp.b_star[col] + Q_STREAM - rec.y()[col]) % Q_STREAM;
+                    let mut got = 0u128;
+                    for (&h, &kb) in blk0[col].iter().zip(ksk_flat.iter()) {
+                        got = (got + (h as u128) * (kb as u128)) % (Q_STREAM as u128);
+                    }
+                    assert_eq!(got as u64, want, "real Bonsai-2-2B H'_W packing mismatch col={col}");
+                    assert_eq!(h_col_root(&blk0[col]).unwrap(), roots.h_col_roots[col]);
+                }
+            }
+            let _ = stats;
+        }
     }
 }

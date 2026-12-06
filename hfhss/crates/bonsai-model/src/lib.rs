@@ -37,9 +37,10 @@ pub use backend::{
 };
 pub use config::{BonsaiConfig, LayerKind, MtpConfig, ProjDescriptor, ProjKind};
 pub use layer_rns::{
-    gdn_mixer_chunkbuf_r, gdn_mixer_chunkbuf_with_backend, ChunkBufClear, ChunkBufConfig, ChunkBufRns,
-    ClearTruncMode, GdnChunkBufState, GdnPast, GdnState, MlpR, NormSite, PlanR, ProjR, Sites,
-    CHUNKBUF_DEFAULT_W, CHUNKBUF_F_A, CHUNKBUF_F_D, CHUNKBUF_F_K, CHUNKBUF_F_S,
+    gdn_mixer_chunkbuf_r, gdn_mixer_chunkbuf_with_backend, mlp_with_backend_eps, rmsnorm_r_eps,
+    ChunkBufClear, ChunkBufConfig, ChunkBufRns, ClearTruncMode, GdnChunkBufState, GdnPast,
+    GdnState, MlpR, NormSite, PlanR, ProjR, Sites, CHUNKBUF_DEFAULT_W, CHUNKBUF_F_A, CHUNKBUF_F_D,
+    CHUNKBUF_F_K, CHUNKBUF_F_S,
 };
 pub use model_rns::{step, step_with_backend, step_with_hidden_and_backend, AttnMixer, AttnRns, HeadR, LayerR, ModelR, ModelState};
 pub use mtp::{run_mtp_clear, run_mtp_r, run_mtp_with_backend, MtpLayer, MtpLayerR};
@@ -209,6 +210,7 @@ mod tests {
         let mlp = MlpR {
             layer,
             hadamard_block: cfg.hadamard_block,
+            rms_norm_eps: cfg.rms_norm_eps,
             gate: synth_proj_r(cfg, 100 + layer as u64 * 10, i_dim, d, 0.02),
             up: synth_proj_r(cfg, 101 + layer as u64 * 10, i_dim, d, 0.02),
             down: synth_proj_r(cfg, 102 + layer as u64 * 10, d, i_dim, 0.02),
@@ -892,5 +894,47 @@ mod tests {
             p.row_codes(r, &mut tproj.codes[r * cfg.hidden_size..(r + 1) * cfg.hidden_size]);
         }
         assert_eq!(backend.project_clear(desc, &tproj, &x, 1), y);
+    }
+
+    #[test]
+    fn chunkbuf_default_enables_decayed_ef_and_3pc_rmsnorm_uses_cfg_eps() {
+        // 1. Default ChunkBufConfig enables Decayed Error Feedback (aligned across bonsai-model & node).
+        assert!(ChunkBufConfig::default().decayed_ef);
+        assert!(ChunkBufConfig::with_chunk_size(32).decayed_ef);
+        assert!(!ChunkBufConfig::with_chunk_size(32).with_decayed_ef(false).decayed_ef);
+
+        // 2. 3PC `rmsnorm_r_eps` uses the configured `cfg.rms_norm_eps` rather than hardcoded `1e-6`.
+        let dim = 16usize;
+        let rs = RsqrtSite::new(256.0, 2 * FX, 56, 20, 3, 2, 30);
+        let site = NormSite { pre: 0, vb_x: FX + 4, vb_out: 56 };
+        let g = vec![((dim as f64).sqrt() * (1u64 << FNW) as f64).round() as i128; dim];
+        let x_real: Vec<f64> = (0..dim).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect(); // sum(x^2) = 16.0
+        let x_fp: Vec<i128> = x_real.iter().map(|&v| (v * (1u64 << FX) as f64).round() as i128).collect();
+
+        let run_eps = |eps: f64| -> Vec<f64> {
+            let x_c = x_fp.clone();
+            let g_c = g.clone();
+            let rs_c = rs.clone();
+            let res = run_three(move |mut p| {
+                let x_aw = Aw::<ZmExt2>::from(&p.pair_value_ext2(0, 1, &x_c));
+                let y = rmsnorm_r_eps(&mut p, &rs_c, &site, &x_aw, &g_c, eps);
+                let (v, m) = p.open_any_r::<ZmExt2>(2, &y, "rmsnorm_eps");
+                if p.id != 2 {
+                    p.record_r::<ZmExt2>(2, &v, &m);
+                }
+                p.flush();
+                v
+            });
+            res[0]
+                .iter()
+                .map(|&(a, _)| dark_3pc_core::mpc::fp_signed(a) as f64 / (1u64 << FN) as f64)
+                .collect()
+        };
+
+        let y_small = run_eps(1e-6);
+        let y_large = run_eps(3.0);
+        // sum(x^2) = 16: eps=1e-6 -> 1 / sqrt(1 + 1e-6) ~= 1.0; eps=3.0 -> 1 / sqrt(1 + 3) = 0.5
+        assert!((y_small[0] - 1.0).abs() < 0.01, "eps=1e-6 expected ~1.0, got {}", y_small[0]);
+        assert!((y_large[0] - 0.5).abs() < 0.01, "eps=3.0 expected ~0.5, got {}", y_large[0]);
     }
 }
