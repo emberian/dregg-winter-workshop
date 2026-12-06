@@ -2787,6 +2787,203 @@ mod tests {
         }
     }
 
+    /// A real GGUF `PTQ1_0` tensor (wide per-column `f16` group scales) transcoded by
+    /// [`crate::gguf_import::transcode_tensor`]: the manifest's registered `w_mat_root` must commit
+    /// the integer scale `q` the worker multiplies into `Y`, so `ScaleMode::ColMaxNorm7Int` neither
+    /// frames an honest worker at `row_t >= 1` nor lets a cheating one escape.
+    #[test]
+    fn gguf_transcoded_w_root_binds_integer_scales_on_multi_row_court() {
+        use crate::gguf_import::{compute_matrix_court_roots, transcode_tensor};
+        use dreggference_wire::col_dispute::dispute58::host::build_w_mat_tree_from_ptq1_tiles;
+
+        let (ring_n, dim_k, dim_n, m_rows) = (128usize, 512usize, 128usize, 4usize);
+        let params = StreamParams::insecure_test(ring_n);
+        let crs = [0x5Au8; 32];
+        let layer_idx = 0u64;
+        let kb = dim_k / TILE;
+
+        // GGUF rows: column `c` has group scales around `2^(e_c - 15)`, `e_c` in `6..=24` (`~2^18x` range).
+        let mut s = 0x6_6F0F_u64;
+        let mut next = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s >> 11
+        };
+        let mut raw = Vec::with_capacity(dim_n * kb * PTQ1_BLOCK_BYTES);
+        for col in 0..dim_n {
+            let e_c = 6 + (next() % 19) as u16;
+            for bl in 0..kb {
+                let mut trits = [0i8; 128];
+                for t in &mut trits {
+                    *t = (next() % 3) as i8 - 1;
+                }
+                let d = if (col, bl) == (3, 1) {
+                    0
+                } else {
+                    ((e_c - (next() % 2) as u16) << 10) | (next() % 1024) as u16
+                };
+                raw.extend_from_slice(&ptq1_0_encode(&trits, d));
+            }
+        }
+        let (tiles, stats) = transcode_tensor(&raw, dim_k, dim_n).unwrap();
+        assert_eq!(stats.zero_columns, 0);
+
+        let ptq_worker = Ptq1MatrixWorker::new_with_k(m_rows as u32, dim_k as u32, dim_n as u32)
+            .unwrap()
+            .with_weight_tiles(tiles.clone())
+            .unwrap();
+        let srv = StreamReinsPireServer::setup(&params, &crs, layer_idx, &ptq_worker, m_rows).unwrap();
+        let h_cols = extract_h_prime_block_ntt(&params, &crs, layer_idx, &srv.weight, 0).unwrap();
+        let model = StreamModelCommitments::from_ptq1_and_h_cols(&tiles, dim_k, dim_n, h_cols).unwrap();
+
+        // The `.ptq1` blocks carry `f16(q)`, which `ColMaxNorm7Int` would read as a different integer.
+        let (f16_tree, _, f16_blocks) = build_w_mat_tree_from_ptq1_tiles(&tiles, dim_k, dim_n, false).unwrap();
+        let q_max_f16 = u16::from_le_bytes([f16_blocks[0][0][26], f16_blocks[0][0][27]]);
+        assert_ne!(i16::from_le_bytes([model.w_col_blocks[0][0][26], model.w_col_blocks[0][0][27]]) as u16, q_max_f16);
+
+        // The registrar's roots (import manifest) equal the court model the challenger drives.
+        let registered = compute_matrix_court_roots(&tiles, &srv.weight, &params, &crs, layer_idx).unwrap();
+        assert_eq!(registered.w_mat_root, model.w_mat_root());
+        assert_eq!(registered.h_mat_root, model.h_mat_root());
+        assert_ne!(registered.w_mat_root, f16_tree.root());
+
+        // Real 4-row session; honest response decrypts.
+        let entropy = SeedSource::FixedForBenchmark(b"gguf-w-root-i16-scale-parity");
+        let session = StreamSession::new(&params, &crs, m_rows, &entropy).unwrap();
+        let sketch = srv.build_direct_sketch().unwrap();
+        let amp = srv.layer.public.x_abs_max().clamp(1, 3);
+        let x: Vec<i8> = (0..m_rows * dim_k).map(|i| (((i as i64 * 29 + 5) % (2 * amp + 1)) - amp) as i8).collect();
+        let (query, pending) = session.encrypt(&srv.layer.public, &x).unwrap();
+        let prestaged = srv.prestage(session.upload()).unwrap();
+        let (honest_resp, honest_scan) = srv.respond(&query, &prestaged).unwrap();
+        session
+            .verify_and_decrypt(pending, &srv.layer.public, &honest_resp, &srv.mask_public, &sketch)
+            .expect("honest response decrypts");
+
+        let worker_sk = SigningKey::from_bytes(&[0x71; 32]);
+        let receipt = |resp: &StreamResponse, y: &[u64]| {
+            produce_signed_stream_receipt([0xC6; 32], 1, 0, 1, 10_002, 5_000, &query, session.upload(), resp, y, &worker_sk)
+                .unwrap()
+        };
+        let open = |signed: &SignedStreamReceipt, chal: &StreamDisputeChallenger, row_t: usize, col_j: usize, slot: u64| {
+            let (b_val, b_path) = chal.open_b_star(row_t, col_j);
+            verify_b_star_opening(sha256v, &signed.receipt.b_star_root, m_rows as u32, dim_n as u32, row_t as u32, col_j as u32, b_val, &b_path)
+                .unwrap();
+            let mut st = vec![0u8; DISPUTE58_STATE_LEN];
+            let p = OpenDisputeParams {
+                bump: 255,
+                scale_mode: ScaleMode::ColMaxNorm7Int,
+                scale_shift_s: 0,
+                receipt_digest: signed.digest(),
+                worker: signed.receipt.worker,
+                challenger: [0x22; 32],
+                source_record: [0u8; 32],
+                w_matrix_root: registered.w_mat_root,
+                h_matrix_root: registered.h_mat_root,
+                query_root: signed.receipt.query_root,
+                ksk_root: signed.receipt.ksk_root,
+                y_root: signed.receipt.y_root,
+                b_star_root: signed.receipt.b_star_root,
+                m_rows: m_rows as u32,
+                dim_k: dim_k as u32,
+                dim_n: dim_n as u32,
+                case_a_len: registered.case_a_len,
+            };
+            init_dispute_state(&mut st, &p, Some((row_t as u32, col_j as u32, b_val)), slot).unwrap();
+            st
+        };
+
+        let (honest_signed, honest_defense) = receipt(&honest_resp, honest_scan.y());
+        let honest_chal = StreamDisputeChallenger::new(&model, &query, session.upload(), &honest_resp).unwrap();
+        assert_eq!(honest_chal.locate_bad_cell(), None);
+        let (row_t, col_j) = (2usize, 7usize);
+
+        // Framing attempt: the f16-byte column decodes to a different Y, but no longer opens
+        // against the registered root.
+        {
+            let f16_dots = honest_defense
+                .case_b_dots(row_t, &f16_blocks[col_j], ScaleMode::ColMaxNorm7Int, 0)
+                .unwrap();
+            let honest_dots = honest_defense
+                .case_b_dots(row_t, &model.w_col_blocks[col_j], ScaleMode::ColMaxNorm7Int, 0)
+                .unwrap();
+            assert_ne!(f16_dots, honest_dots);
+            let mut st = open(&honest_signed, &honest_chal, row_t, col_j, 1_000);
+            let (_, y_args) = honest_defense.open_y_args(row_t, col_j).unwrap();
+            apply_worker_open_y(sha256v, &mut st, &y_args, 1_001).unwrap();
+            let f16_col = build_w_mat_tree_from_ptq1_tiles(&tiles, dim_k, dim_n, false).unwrap().1;
+            let mut sel = vec![CaseKind::CaseBMatmul as u8];
+            sel.extend_from_slice(&f16_col[col_j].root());
+            sel.extend_from_slice(&f16_tree.prove_bytes(col_j));
+            assert_eq!(apply_select_case(sha256v, &mut st, &sel, 1_002), Err(Dispute58Error::InvalidColumnRootProof));
+        }
+
+        // Honest worker at row 2: every step of both cases matches the registered commitments.
+        for forced in [CaseKind::CaseBMatmul, CaseKind::CaseAPacking] {
+            let mut st = open(&honest_signed, &honest_chal, row_t, col_j, 2_000);
+            let (y_val, y_args) = honest_defense.open_y_args(row_t, col_j).unwrap();
+            apply_worker_open_y(sha256v, &mut st, &y_args, 2_001).unwrap();
+            let (case, sel) = honest_chal.select_case_args(row_t, col_j, y_val, Some(forced)).unwrap();
+            apply_select_case(sha256v, &mut st, &sel, 2_002).unwrap();
+            let dots = match case {
+                CaseKind::CaseBMatmul => honest_defense
+                    .case_b_dots(row_t, &model.w_col_blocks[col_j], model.scale_mode, model.scale_shift_s)
+                    .unwrap(),
+                _ => honest_defense.case_a_dots(row_t, &model.h_cols[col_j]).unwrap(),
+            };
+            let (prefix, _, coarse) = StreamWorkerDefense::post_coarse_args(&dots);
+            apply_worker_post_coarse(&mut st, &coarse, 2_003).unwrap();
+            assert_eq!(st[off::STATUS], Dispute58Status::WaitingPickChunk as u8);
+            let chunks = dots.len().div_ceil(FINE_STEPS);
+            for c_star in 0..chunks {
+                let mut sc = st.clone();
+                apply_challenger_pick_chunk(&mut sc, &(c_star as u32).to_le_bytes(), 2_004).unwrap();
+                let (fine, fine_args) = StreamWorkerDefense::post_fine_args(&prefix, dots.len(), c_star);
+                apply_worker_post_fine(&mut sc, &fine_args, 2_005).unwrap();
+                for s_local in 0..fine.len() {
+                    let args = honest_chal.resolve_step_args_at(case, row_t, col_j, c_star, s_local).unwrap();
+                    let r = match case {
+                        CaseKind::CaseBMatmul => apply_resolve_case_b_step(sha256v, &mut sc, &args, 2_006),
+                        _ => apply_resolve_case_a_step(sha256v, &mut sc, &args, 2_006),
+                    };
+                    assert_eq!(r, Err(Dispute58Error::StepMatchesHonest), "{case:?} chunk {c_star} step {s_local}");
+                }
+            }
+        }
+
+        // Cheating worker at row 2 (`Y + 1`, hidden at step 13) is convicted in Case B.
+        {
+            let mut bad_y = honest_scan.y().to_vec();
+            let mut bad_resp = honest_resp.clone();
+            let cell = row_t * dim_n + col_j;
+            bad_y[cell] = addq58(bad_y[cell], 1);
+            bad_resp.b_star[cell] = addq58(bad_resp.b_star[cell], 1);
+            let (bad_signed, bad_defense) = receipt(&bad_resp, &bad_y);
+            let chal = StreamDisputeChallenger::new(&model, &query, session.upload(), &bad_resp).unwrap();
+            assert_eq!(chal.locate_bad_cell(), Some((row_t, col_j)));
+            let mut st = open(&bad_signed, &chal, row_t, col_j, 3_000);
+            let (y_val, y_args) = bad_defense.open_y_args(row_t, col_j).unwrap();
+            apply_worker_open_y(sha256v, &mut st, &y_args, 3_001).unwrap();
+            let (case, sel) = chal.select_case_args(row_t, col_j, y_val, None).unwrap();
+            assert_eq!(case, CaseKind::CaseBMatmul);
+            apply_select_case(sha256v, &mut st, &sel, 3_002).unwrap();
+            let mut fake = bad_defense
+                .case_b_dots(row_t, &model.w_col_blocks[col_j], model.scale_mode, model.scale_shift_s)
+                .unwrap();
+            fake[13] = addq58(fake[13], 1);
+            let (prefix, _, coarse) = StreamWorkerDefense::post_coarse_args(&fake);
+            apply_worker_post_coarse(&mut st, &coarse, 3_003).unwrap();
+            let (c_star, pick) = chal.pick_bad_chunk_args(&st, case, row_t, col_j).unwrap();
+            apply_challenger_pick_chunk(&mut st, &pick, 3_004).unwrap();
+            let (_, fine_args) = StreamWorkerDefense::post_fine_args(&prefix, fake.len(), c_star);
+            apply_worker_post_fine(&mut st, &fine_args, 3_005).unwrap();
+            let (s_local, res) = chal.resolve_bad_step_args(&st, case, row_t, col_j, c_star).unwrap();
+            assert_eq!(c_star * FINE_STEPS + s_local, 13);
+            apply_resolve_case_b_step(sha256v, &mut st, &res, 3_006).unwrap();
+            assert_eq!(st[off::STATUS], Dispute58Status::SlashWorker as u8);
+            assert_eq!(st[off::FAULT_KIND], FaultKind::CaseBStepFault as u8);
+        }
+    }
+
     #[test]
     fn qauth_and_stream_receipt_wire_roundtrip_and_court_processor_role_gates() {
         let client_sk = SigningKey::from_bytes(&[0x41; 32]);
