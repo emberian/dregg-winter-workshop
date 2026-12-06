@@ -186,6 +186,8 @@ pub struct BonsaiProjStats {
     pub projections: usize,
     pub stream_queries: usize,
     pub total_limbs: usize,
+    /// Encrypted activation query bytes sent (session key uploads excluded).
+    pub query_bytes: usize,
     pub sk_reads: u64,
     pub verified_receipts: usize,
     pub verified_stream_receipts: usize,
@@ -240,7 +242,10 @@ impl BonsaiPtq1Weight {
         })
     }
 
-    /// Exact FP32 reference matrix product `Y = X * W^T` (`rows x n`), parallelized over output rows.
+    /// Exact FP32 reference matrix product `Y = X * W^T` (`rows x n`), parallelized over output columns.
+    ///
+    /// Each group sum adds `t * x` for every trit in order, which for `t in {-1, 0, +1}` and finite `x` is
+    /// bit-identical to adding, subtracting or skipping `x`, without a data-dependent branch per weight.
     pub fn apply_fp32_rows(&self, x: &[f32], rows: usize) -> Result<Vec<f32>, InferenceError> {
         if x.len() != rows * self.k {
             return Err(engine_err(format!(
@@ -253,50 +258,33 @@ impl BonsaiPtq1Weight {
         }
         let kb = self.k / 128;
         let row_stride = kb * 28;
-        let n = self.n;
         let k = self.k;
         let raw = &self.raw_blocks;
 
-        // Compute columns in parallel (each column decodes its own 28B blocks in L1 cache).
-        let cols: Vec<Vec<f32>> = (0..n)
-            .into_par_iter()
-            .map(|col| {
-                let mut col_out = vec![0f32; rows];
-                let mut trits = [0i8; 128];
-                let base = col * row_stride;
-                for bl in 0..kb {
-                    let blk = &raw[base + bl * 28..base + (bl + 1) * 28];
-                    let d = crate::gguf_import::f16_to_f32(u16::from_le_bytes([blk[26], blk[27]]));
-                    if d == 0.0 {
-                        continue;
-                    }
-                    crate::gguf_import::decode_ptq1_trit_block(&blk[..26], &mut trits);
-                    let k0 = bl * 128;
-                    for r in 0..rows {
-                        let xr = &x[r * k + k0..r * k + k0 + 128];
-                        let mut gsum = 0f32;
-                        for i in 0..128 {
-                            let t = trits[i];
-                            if t > 0 {
-                                gsum += xr[i];
-                            } else if t < 0 {
-                                gsum -= xr[i];
-                            }
-                        }
-                        col_out[r] += d * gsum;
-                    }
+        // Column-major output: each parallel task owns one column's `rows` contiguous slots.
+        let mut col_major = vec![0f32; self.n * rows];
+        col_major.par_chunks_mut(rows).enumerate().for_each(|(col, col_out)| {
+            let mut trits = [0i8; 128];
+            let base = col * row_stride;
+            for bl in 0..kb {
+                let blk = &raw[base + bl * 28..base + (bl + 1) * 28];
+                let d = crate::gguf_import::f16_to_f32(u16::from_le_bytes([blk[26], blk[27]]));
+                if d == 0.0 {
+                    continue;
                 }
-                col_out
-            })
-            .collect();
-
-        let mut out = vec![0f32; rows * n];
-        for (col, col_vals) in cols.into_iter().enumerate() {
-            for r in 0..rows {
-                out[r * n + col] = col_vals[r];
+                crate::gguf_import::decode_ptq1_trit_block(&blk[..26], &mut trits);
+                let k0 = bl * 128;
+                for (r, acc) in col_out.iter_mut().enumerate() {
+                    let xr = &x[r * k + k0..r * k + k0 + 128];
+                    let mut gsum = 0f32;
+                    for (&t, &xv) in trits.iter().zip(xr) {
+                        gsum += f32::from(t) * xv;
+                    }
+                    *acc += d * gsum;
+                }
             }
-        }
-        Ok(out)
+        });
+        Ok(columns_to_rows(col_major, rows, self.n))
     }
 
     /// Local per-column `ColMaxNorm7` + exact `absmax` (`b_act`) matmul (used for client-local
@@ -311,31 +299,24 @@ impl BonsaiPtq1Weight {
         let qa = quantize_activations_absmax(x, rows, self.k, b_act)?;
         let kb = self.k / 128;
         let row_stride = kb * 28;
-        let n = self.n;
         let k = self.k;
         let raw = &self.raw_blocks;
+        let scale_of = |blk: &[u8]| crate::gguf_import::f16_to_f32(u16::from_le_bytes([blk[26], blk[27]]));
 
-        let cols: Result<Vec<Vec<f32>>, InferenceError> = (0..n)
-            .into_par_iter()
-            .map(|col| {
-                let base = col * row_stride;
-                let mut scales = vec![0f32; kb];
-                let mut s_max = 0f32;
-                for bl in 0..kb {
-                    let blk = &raw[base + bl * 28..base + (bl + 1) * 28];
-                    let d = crate::gguf_import::f16_to_f32(u16::from_le_bytes([blk[26], blk[27]]));
-                    scales[bl] = d;
-                    s_max = s_max.max(d);
-                }
-                let mut col_out = vec![0f32; rows];
+        let mut col_major = vec![0f32; self.n * rows];
+        col_major.par_chunks_mut(rows).enumerate().try_for_each_init(
+            || vec![0i64; rows],
+            |acc_i64, (col, col_out)| -> Result<(), InferenceError> {
+                let col_raw = &raw[col * row_stride..(col + 1) * row_stride];
+                let s_max = col_raw.chunks_exact(28).map(scale_of).fold(0f32, f32::max);
                 if s_max == 0.0 {
-                    return Ok(col_out);
+                    return Ok(());
                 }
                 let (step, q_max) = mode.column_step(s_max)?;
                 let mut trits = [0i8; 128];
-                let mut acc_i64 = vec![0i64; rows];
-                for bl in 0..kb {
-                    let d = scales[bl];
+                acc_i64.fill(0);
+                for (bl, blk) in col_raw.chunks_exact(28).enumerate() {
+                    let d = scale_of(blk);
                     if d == 0.0 {
                         continue;
                     }
@@ -343,38 +324,25 @@ impl BonsaiPtq1Weight {
                     if m == 0 {
                         continue;
                     }
-                    let blk = &raw[base + bl * 28..base + (bl + 1) * 28];
                     crate::gguf_import::decode_ptq1_trit_block(&blk[..26], &mut trits);
                     let k0 = bl * 128;
-                    for r in 0..rows {
+                    for (r, acc) in acc_i64.iter_mut().enumerate() {
                         let xr = &qa.data[r * k + k0..r * k + k0 + 128];
-                        let mut gsum = 0i64;
-                        for i in 0..128 {
-                            let t = trits[i];
-                            if t > 0 {
-                                gsum += i64::from(xr[i]);
-                            } else if t < 0 {
-                                gsum -= i64::from(xr[i]);
-                            }
+                        // |x| <= 2^14 over 128 trits: the group sum fits an i32 lane.
+                        let mut gsum = 0i32;
+                        for (&t, &xv) in trits.iter().zip(xr) {
+                            gsum += i32::from(t) * i32::from(xv);
                         }
-                        acc_i64[r] += m * gsum;
+                        *acc += m * i64::from(gsum);
                     }
                 }
-                for r in 0..rows {
-                    col_out[r] =
-                        (acc_i64[r] as f64 * f64::from(qa.act_scales[r]) * f64::from(step)) as f32;
+                for (r, out) in col_out.iter_mut().enumerate() {
+                    *out = (acc_i64[r] as f64 * f64::from(qa.act_scales[r]) * f64::from(step)) as f32;
                 }
-                Ok(col_out)
-            })
-            .collect();
-        let cols = cols?;
-        let mut out = vec![0f32; rows * n];
-        for (col, col_vals) in cols.into_iter().enumerate() {
-            for r in 0..rows {
-                out[r * n + col] = col_vals[r];
-            }
-        }
-        Ok(out)
+                Ok(())
+            },
+        )?;
+        Ok(columns_to_rows(col_major, rows, self.n))
     }
 
     /// Build a `ColMaxNorm7` `IntWeight` (per-column `m_{g,j} in [0..=127]`, `col_scale[j] = s_{max,j}/127`).
@@ -384,11 +352,94 @@ impl BonsaiPtq1Weight {
     }
 }
 
+/// Transpose a column-major `n x rows` buffer into row-major `rows x n` (a no-op for one row).
+fn columns_to_rows(col_major: Vec<f32>, rows: usize, n: usize) -> Vec<f32> {
+    if rows == 1 {
+        return col_major;
+    }
+    let mut out = vec![0f32; rows * n];
+    for (col, vals) in col_major.chunks_exact(rows).enumerate() {
+        for (r, &v) in vals.iter().enumerate() {
+            out[r * n + col] = v;
+        }
+    }
+    out
+}
+
+/// Same-input `PTQ1_0` projections fused column-wise into one weight, so the shared input is rotated,
+/// quantized, encrypted and sent once per step instead of once per projection.
+///
+/// `PTQ1_0` stores every output column as its own stream of `k / 128` blocks, `ColMaxNorm7` normalizes
+/// every column on its own, and activation quantization depends only on the input: the fused product is
+/// the parts' products side by side, bit for bit. The fused name joins the part names with `+`, which is
+/// how a `DPW1` worker resolves the matrix from its own GGUF.
+#[derive(Clone, Debug)]
+pub struct BonsaiFusedProj {
+    pub weight: BonsaiPtq1Weight,
+    /// Output widths of the parts, in column order.
+    pub widths: Vec<usize>,
+}
+
+impl BonsaiFusedProj {
+    /// Concatenate the column streams of `parts`, which must share `k` and their Hadamard rotation.
+    pub fn fuse(parts: Vec<BonsaiPtq1Weight>) -> Result<Self, InferenceError> {
+        let first = parts.first().ok_or_else(|| engine_err("cannot fuse an empty projection list"))?;
+        let (k, rotated) = (first.k, first.rotated);
+        for p in &parts[1..] {
+            if p.k != k || p.rotated != rotated {
+                return Err(engine_err(format!(
+                    "cannot fuse {} (K={}, rotated={}) with {} (K={k}, rotated={rotated}): \
+                     fused projections need one shared input",
+                    p.name, p.k, p.rotated, first.name
+                )));
+            }
+        }
+        let name = parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join("+");
+        let widths: Vec<usize> = parts.iter().map(|p| p.n).collect();
+        let mut raw_blocks = Vec::with_capacity(parts.iter().map(|p| p.raw_blocks.len()).sum());
+        for p in &parts {
+            raw_blocks.extend_from_slice(&p.raw_blocks);
+        }
+        Ok(Self {
+            weight: BonsaiPtq1Weight {
+                name,
+                k,
+                n: widths.iter().sum(),
+                rotated,
+                raw_blocks,
+            },
+            widths,
+        })
+    }
+
+    /// Split a fused `rows x n` output into each part's `rows x width` output.
+    pub fn split_rows<const P: usize>(&self, y: &[f32], rows: usize) -> Result<[Vec<f32>; P], InferenceError> {
+        let n = self.weight.n;
+        if self.widths.len() != P || y.len() != rows * n {
+            return Err(engine_err(format!(
+                "{}: cannot split {} values of {} parts into {P} parts of {rows} rows",
+                self.weight.name,
+                y.len(),
+                self.widths.len()
+            )));
+        }
+        let mut outs: [Vec<f32>; P] = std::array::from_fn(|i| Vec::with_capacity(rows * self.widths[i]));
+        for row in y.chunks_exact(n) {
+            let mut off = 0;
+            for (out, &w) in outs.iter_mut().zip(&self.widths) {
+                out.extend_from_slice(&row[off..off + w]);
+                off += w;
+            }
+        }
+        Ok(outs)
+    }
+}
+
 /// Gated-DeltaNet mixer weights for one GDN layer (`blk.{l}.*`).
 #[derive(Clone, Debug)]
 pub struct BonsaiGdnWeights {
-    pub attn_qkv: BonsaiPtq1Weight,
-    pub attn_gate: BonsaiPtq1Weight,
+    /// `[attn_qkv | attn_gate]`: the `qkv` and output-gate `z` projections of `xn1`.
+    pub in_proj: BonsaiFusedProj,
     pub ssm_out: BonsaiPtq1Weight,
     /// `F32` `[qkv_dim, conv_kernel]` causal depthwise conv1d weights (tap `j` multiplies `t - (K-1) + j`).
     pub ssm_conv1d: Vec<f32>,
@@ -407,9 +458,8 @@ pub struct BonsaiGdnWeights {
 /// Full GQA attention mixer weights for one attention layer (`blk.{l}.*`).
 #[derive(Clone, Debug)]
 pub struct BonsaiAttnWeights {
-    pub attn_q: BonsaiPtq1Weight,
-    pub attn_k: BonsaiPtq1Weight,
-    pub attn_v: BonsaiPtq1Weight,
+    /// `[attn_q | attn_k | attn_v]`: query (with its fused output gate), key and value projections of `xn1`.
+    pub in_proj: BonsaiFusedProj,
     pub attn_output: BonsaiPtq1Weight,
     pub attn_q_norm: Vec<f32>,
     pub attn_k_norm: Vec<f32>,
@@ -429,8 +479,8 @@ pub struct BonsaiLayerWeights {
     pub attn_norm: Vec<f32>,
     pub mixer: BonsaiMixerWeights,
     pub post_attention_norm: Vec<f32>,
-    pub ffn_gate: BonsaiPtq1Weight,
-    pub ffn_up: BonsaiPtq1Weight,
+    /// `[ffn_gate | ffn_up]` of the SwiGLU MLP.
+    pub ffn_gate_up: BonsaiFusedProj,
     pub ffn_down: BonsaiPtq1Weight,
 }
 
@@ -497,6 +547,21 @@ impl BonsaiGgufModel {
             )));
         }
         Ok(w)
+    }
+
+    /// Load the SwiGLU `[ffn_gate | ffn_up]` pair of layer `l` as one fused projection.
+    fn load_ffn_gate_up<R: Read + std::io::Seek>(
+        header: &GgufHeader,
+        r: &mut R,
+        cfg: &BonsaiConfig,
+        hadamard: &PrismHadamardMeta,
+        l: usize,
+    ) -> Result<BonsaiFusedProj, InferenceError> {
+        let (d, inter) = (cfg.hidden_size, cfg.intermediate_size);
+        BonsaiFusedProj::fuse(vec![
+            Self::load_ptq1_checked(header, r, &format!("blk.{l}.ffn_gate.weight"), hadamard, d, inter)?,
+            Self::load_ptq1_checked(header, r, &format!("blk.{l}.ffn_up.weight"), hadamard, d, inter)?,
+        ])
     }
 
     /// Load a complete Bonsai `PTQ1_0` GGUF (`2B`, `27B` + `blk.64` MTP, or synthetic test GGUF).
@@ -608,30 +673,11 @@ impl BonsaiGgufModel {
         let ahd = cfg.head_dim;
 
         let attn_norm = Self::read_f32_checked(header, r, &format!("blk.{l}.attn_norm.weight"), d)?;
-        let attn_q = Self::load_ptq1_checked(
-            header,
-            r,
-            &format!("blk.{l}.attn_q.weight"),
-            hadamard,
-            d,
-            2 * nh * ahd,
-        )?;
-        let attn_k = Self::load_ptq1_checked(
-            header,
-            r,
-            &format!("blk.{l}.attn_k.weight"),
-            hadamard,
-            d,
-            nkv * ahd,
-        )?;
-        let attn_v = Self::load_ptq1_checked(
-            header,
-            r,
-            &format!("blk.{l}.attn_v.weight"),
-            hadamard,
-            d,
-            nkv * ahd,
-        )?;
+        let in_proj = BonsaiFusedProj::fuse(vec![
+            Self::load_ptq1_checked(header, r, &format!("blk.{l}.attn_q.weight"), hadamard, d, 2 * nh * ahd)?,
+            Self::load_ptq1_checked(header, r, &format!("blk.{l}.attn_k.weight"), hadamard, d, nkv * ahd)?,
+            Self::load_ptq1_checked(header, r, &format!("blk.{l}.attn_v.weight"), hadamard, d, nkv * ahd)?,
+        ])?;
         let attn_output = Self::load_ptq1_checked(
             header,
             r,
@@ -646,22 +692,7 @@ impl BonsaiGgufModel {
             Self::read_f32_checked(header, r, &format!("blk.{l}.attn_k_norm.weight"), ahd)?;
         let post_attention_norm =
             Self::read_f32_checked(header, r, &format!("blk.{l}.post_attention_norm.weight"), d)?;
-        let ffn_gate = Self::load_ptq1_checked(
-            header,
-            r,
-            &format!("blk.{l}.ffn_gate.weight"),
-            hadamard,
-            d,
-            inter,
-        )?;
-        let ffn_up = Self::load_ptq1_checked(
-            header,
-            r,
-            &format!("blk.{l}.ffn_up.weight"),
-            hadamard,
-            d,
-            inter,
-        )?;
+        let ffn_gate_up = Self::load_ffn_gate_up(header, r, cfg, hadamard, l)?;
         let ffn_down = Self::load_ptq1_checked(
             header,
             r,
@@ -674,16 +705,13 @@ impl BonsaiGgufModel {
             layer_idx: l,
             attn_norm,
             mixer: BonsaiMixerWeights::FullAttn(BonsaiAttnWeights {
-                attn_q,
-                attn_k,
-                attn_v,
+                in_proj,
                 attn_output,
                 attn_q_norm,
                 attn_k_norm,
             }),
             post_attention_norm,
-            ffn_gate,
-            ffn_up,
+            ffn_gate_up,
             ffn_down,
         })
     }
@@ -707,22 +735,10 @@ impl BonsaiGgufModel {
         let ck = cfg.linear_conv_kernel_dim;
 
         let attn_norm = Self::read_f32_checked(header, r, &format!("blk.{l}.attn_norm.weight"), d)?;
-        let attn_qkv = Self::load_ptq1_checked(
-            header,
-            r,
-            &format!("blk.{l}.attn_qkv.weight"),
-            hadamard,
-            d,
-            qkv_dim,
-        )?;
-        let attn_gate = Self::load_ptq1_checked(
-            header,
-            r,
-            &format!("blk.{l}.attn_gate.weight"),
-            hadamard,
-            d,
-            val_dim,
-        )?;
+        let in_proj = BonsaiFusedProj::fuse(vec![
+            Self::load_ptq1_checked(header, r, &format!("blk.{l}.attn_qkv.weight"), hadamard, d, qkv_dim)?,
+            Self::load_ptq1_checked(header, r, &format!("blk.{l}.attn_gate.weight"), hadamard, d, val_dim)?,
+        ])?;
         let ssm_out = Self::load_ptq1_checked(
             header,
             r,
@@ -746,22 +762,7 @@ impl BonsaiGgufModel {
         let ssm_norm = Self::read_f32_checked(header, r, &format!("blk.{l}.ssm_norm.weight"), hd)?;
         let post_attention_norm =
             Self::read_f32_checked(header, r, &format!("blk.{l}.post_attention_norm.weight"), d)?;
-        let ffn_gate = Self::load_ptq1_checked(
-            header,
-            r,
-            &format!("blk.{l}.ffn_gate.weight"),
-            hadamard,
-            d,
-            inter,
-        )?;
-        let ffn_up = Self::load_ptq1_checked(
-            header,
-            r,
-            &format!("blk.{l}.ffn_up.weight"),
-            hadamard,
-            d,
-            inter,
-        )?;
+        let ffn_gate_up = Self::load_ffn_gate_up(header, r, cfg, hadamard, l)?;
         let ffn_down = Self::load_ptq1_checked(
             header,
             r,
@@ -774,8 +775,7 @@ impl BonsaiGgufModel {
             layer_idx: l,
             attn_norm,
             mixer: BonsaiMixerWeights::Gdn(BonsaiGdnWeights {
-                attn_qkv,
-                attn_gate,
+                in_proj,
                 ssm_out,
                 ssm_conv1d,
                 ssm_a,
@@ -785,44 +785,31 @@ impl BonsaiGgufModel {
                 ssm_norm,
             }),
             post_attention_norm,
-            ffn_gate,
-            ffn_up,
+            ffn_gate_up,
             ffn_down,
         })
     }
 
-    /// Collect references to every trunk (and optional `blk.64` MTP) `PTQ1_0` projection.
+    /// Collect references to every trunk (and optional `blk.64` MTP) projection as the backends see it:
+    /// one weight per fused group, so 4 per layer.
     pub fn trunk_weights(&self) -> Vec<&BonsaiPtq1Weight> {
-        let mut out = Vec::with_capacity(self.layers.len() * 7 + 8);
-        for lw in &self.layers {
+        let mut out = Vec::with_capacity(self.layers.len() * 4 + 5);
+        for lw in self.layers.iter().chain(self.mtp.as_ref().map(|m| &m.block)) {
             match &lw.mixer {
                 BonsaiMixerWeights::Gdn(g) => {
-                    out.push(&g.attn_qkv);
-                    out.push(&g.attn_gate);
+                    out.push(&g.in_proj.weight);
                     out.push(&g.ssm_out);
                 }
                 BonsaiMixerWeights::FullAttn(a) => {
-                    out.push(&a.attn_q);
-                    out.push(&a.attn_k);
-                    out.push(&a.attn_v);
+                    out.push(&a.in_proj.weight);
                     out.push(&a.attn_output);
                 }
             }
-            out.push(&lw.ffn_gate);
-            out.push(&lw.ffn_up);
+            out.push(&lw.ffn_gate_up.weight);
             out.push(&lw.ffn_down);
         }
         if let Some(ref mtp) = self.mtp {
             out.push(&mtp.eh_proj);
-            if let BonsaiMixerWeights::FullAttn(ref a) = mtp.block.mixer {
-                out.push(&a.attn_q);
-                out.push(&a.attn_k);
-                out.push(&a.attn_v);
-                out.push(&a.attn_output);
-            }
-            out.push(&mtp.block.ffn_gate);
-            out.push(&mtp.block.ffn_up);
-            out.push(&mtp.block.ffn_down);
         }
         out
     }
@@ -1881,6 +1868,7 @@ impl BonsaiProjectionBackend for InProcessStreamReinsPireBackend {
                 choose_balanced_radix_limbs(lp, &qa, Some(st.n_limbs))?;
             let before_reads = st.session.sk_reads();
             let (query, pending) = st.session.encrypt(lp, &limbs)?;
+            self.stats.query_bytes += query.wire_bytes();
             let upload = st.session.upload();
             let auth_and_mat = match self.dispute.as_mut() {
                 Some(hook) => {
@@ -2009,6 +1997,7 @@ impl BonsaiProjectionBackend for InProcessStreamReinsPireBackend {
             )?;
             let before_reads = sess.sk_reads();
             let (query, pending) = sess.encrypt(lp, &limbs)?;
+            self.stats.query_bytes += query.wire_bytes();
             let upload = sess.upload();
             let auth_and_mat = match self.dispute.as_mut() {
                 Some(hook) => {
@@ -2788,6 +2777,7 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
         q_payload.extend_from_slice(&(sess_rows as u32).to_le_bytes());
         q_payload.extend_from_slice(&pack_bits(&b_mod_q, q_bits));
         let query_sha256: [u8; 32] = Sha256::digest(&q_payload).into();
+        self.stats.query_bytes += q_payload.len();
 
         dpw_write_frame(&mut self.stream, DPW_MSG_STREAM_QUERY, &q_payload)?;
         let (rtype, reply) = dpw_read_frame(&mut self.stream)?;
@@ -3996,6 +3986,9 @@ impl<W: BonsaiStreamWorker + ?Sized + 'static> BonsaiProjectionBackend for Grief
         self.stats.projections += 1;
         self.stats.stream_queries += proj.attempts.len();
         self.stats.total_limbs += n_limbs;
+        self.stats.query_bytes += after_stats
+            .query_bytes
+            .saturating_sub(before_stats.query_bytes) as usize;
         self.stats.rejected_queries += failed_attempts;
         self.stats.sk_reads += after_stats.sk_reads.saturating_sub(before_stats.sk_reads);
         self.stats.rejected_sk_reads += after_stats
@@ -4034,6 +4027,27 @@ pub struct Node3pcStreamReinsPireExecutor {
     pub col_scale_frac: u32,
     pub queries_run: usize,
     pub sk_reads: u64,
+    /// Layers set up so far (`StreamServerLayer::setup` + `DirectStreamSketch::build` runs).
+    pub layer_setups: usize,
+    /// Prepared layers keyed by projection: a `ProjDescriptor` names one projection of the model this
+    /// executor serves, so every token after the first reuses its layer setup and sketch.
+    prepared: HashMap<(usize, bonsai_model::ProjKind), Prepared3pcLayer>,
+    next_layer_id: u64,
+}
+
+/// One projection's `ColMaxNorm7` weight, server layer, sketch and public balanced-radix plan.
+struct Prepared3pcLayer {
+    k: usize,
+    n: usize,
+    f_col: u32,
+    int_weight: IntWeight,
+    col_scale_fp: Vec<i128>,
+    server: StreamServerLayer,
+    mask_public: StreamMaskPublic,
+    sketch: DirectStreamSketch,
+    limb_max: i64,
+    base: i64,
+    n_limbs: usize,
 }
 
 impl Node3pcStreamReinsPireExecutor {
@@ -4047,6 +4061,9 @@ impl Node3pcStreamReinsPireExecutor {
             col_scale_frac: 12,
             queries_run: 0,
             sk_reads: 0,
+            layer_setups: 0,
+            prepared: HashMap::new(),
+            next_layer_id: 1,
         }
     }
 
@@ -4055,6 +4072,73 @@ impl Node3pcStreamReinsPireExecutor {
         let headroom = 57u32.saturating_sub(desc.out_vb.saturating_sub(self.act_shift));
         self.col_scale_frac.min(headroom)
     }
+
+    /// The prepared layer for `desc`, set up on first use (or again when `proj`'s shape, the column-scale
+    /// precision, or the needed session rows outgrow the cached one).
+    fn prepared_layer(&mut self, desc: ProjDescriptor, proj: &ProjR, t: usize) -> &Prepared3pcLayer {
+        let f_col = self.effective_col_scale_frac(desc);
+        let max_rows = (t * 32).max(32);
+        let key = (desc.layer, desc.kind);
+        let fresh = self.prepared.get(&key).is_some_and(|p| {
+            p.k == proj.k && p.n == proj.n && p.f_col == f_col && t * p.n_limbs <= p.server.public.max_rows
+        });
+        if !fresh {
+            let (iw, col_scale_fp) =
+                proj_r_to_col_max_norm7(proj, f_col, &format!("l{}_{:?}", desc.layer, desc.kind));
+            let layer_id = self.next_layer_id;
+            self.next_layer_id += 1;
+            let (server, mask_public) =
+                StreamServerLayer::setup(&self.params, &self.crs_seed, layer_id, &iw, max_rows)
+                    .expect("Node3pcStreamReinsPireExecutor: StreamServerLayer::setup");
+            let sketch = DirectStreamSketch::build(&server.public, &iw, &SeedSource::OsEntropy)
+                .expect("Node3pcStreamReinsPireExecutor: DirectStreamSketch::build");
+            // Strictly public worst-case limb count from (lp, modulus / 2): never depends on the secret share.
+            let (limb_max, base, n_limbs) = public_mod_q_limb_plan(&server.public, self.modulus / 2);
+            self.layer_setups += 1;
+            self.prepared.insert(
+                key,
+                Prepared3pcLayer {
+                    k: proj.k,
+                    n: proj.n,
+                    f_col,
+                    int_weight: iw,
+                    col_scale_fp,
+                    server,
+                    mask_public,
+                    sketch,
+                    limb_max,
+                    base,
+                    n_limbs,
+                },
+            );
+        }
+        &self.prepared[&key]
+    }
+}
+
+/// Balanced-radix `(limb_max, base, n_limbs)` covering every `|x| <= max_abs_x` inside `lp`'s window.
+fn public_mod_q_limb_plan(lp: &StreamLayerParams, max_abs_x: u64) -> (i64, i64, usize) {
+    let window = u128::try_from(lp.msg_abs_max).unwrap_or(0);
+    let k_u = lp.k as u128;
+    let l1_u = u128::from(lp.col_l1_max);
+    let l2_u = u128::from(lp.col_l2sq_max);
+    let w2 = window.saturating_mul(window);
+    let lmax = (1..=127i8)
+        .rev()
+        .find(|&cand| {
+            let c = cand as u128;
+            c.saturating_mul(l1_u) <= window || k_u.saturating_mul(c * c).saturating_mul(l2_u) <= w2
+        })
+        .expect("balanced-radix public limb bound fits StreamReinsPIRe");
+    let lm = i64::from(lmax);
+    let base = 2 * lm + 1;
+    let mut n_limbs = 1usize;
+    let mut cap = lm as u64;
+    while cap < max_abs_x {
+        n_limbs += 1;
+        cap = cap.saturating_mul(base as u64).saturating_add(lm as u64);
+    }
+    (lm, base, n_limbs)
 }
 
 /// Normalize a `bonsai-model` `ProjR` (`proj.q` at `2^FQ`) per output column into a single
@@ -4161,6 +4245,11 @@ impl StreamReinsPIReExecutor for Node3pcStreamReinsPireExecutor {
 
     fn post_col_scales(&self, desc: ProjDescriptor, proj: &ProjR) -> Option<(Vec<i128>, u32)> {
         let f_col = self.effective_col_scale_frac(desc);
+        if let Some(p) = self.prepared.get(&(desc.layer, desc.kind)) {
+            if p.k == proj.k && p.n == proj.n && p.f_col == f_col {
+                return Some((p.col_scale_fp.clone(), f_col));
+            }
+        }
         let ng = proj.k / GROUP;
         let f_col_scale = (1u64 << f_col) as f64;
         let mut scales = vec![0i128; proj.n];
@@ -4185,52 +4274,17 @@ impl StreamReinsPIReExecutor for Node3pcStreamReinsPireExecutor {
     ) -> Vec<u64> {
         let (k, n) = (proj.k, proj.n);
         let qi = self.modulus as i128;
-        let f_col = self.effective_col_scale_frac(desc);
-        let (iw, _col_scale_fp) =
-            proj_r_to_col_max_norm7(proj, f_col, &format!("l{}_{:?}", desc.layer, desc.kind));
-
-        let layer_id = ((desc.layer as u64 + 1) << 16) | (self.queries_run as u64);
-        let half_q = (self.modulus / 2) as i64;
+        let (modulus, params, crs_seed) = (self.modulus, self.params, self.crs_seed);
+        let half_q = (modulus / 2) as i64;
         let x_centered: Vec<i64> = x_q
             .iter()
-            .map(|&v| if v as i64 > half_q { v as i64 - self.modulus as i64 } else { v as i64 })
+            .map(|&v| if v as i64 > half_q { v as i64 - modulus as i64 } else { v as i64 })
             .collect();
 
-        let (server, mask_public) = StreamServerLayer::setup(
-            &self.params,
-            &self.crs_seed,
-            layer_id,
-            &iw,
-            (t * 32).max(32),
-        )
-        .expect("Node3pcStreamReinsPireExecutor: StreamServerLayer::setup");
+        let prep = self.prepared_layer(desc, proj, t);
+        let (server, mask_public, sketch, iw) = (&prep.server, &prep.mask_public, &prep.sketch, &prep.int_weight);
         let lp = &server.public;
-        let sketch = DirectStreamSketch::build(lp, &iw, &SeedSource::OsEntropy)
-            .expect("Node3pcStreamReinsPireExecutor: DirectStreamSketch::build");
-
-        // Strictly public worst-case limb count from (lp, modulus / 2) — never depends on secret share x_q!
-        let max_abs_x = self.modulus / 2;
-        let window = u128::try_from(lp.msg_abs_max).unwrap_or(0);
-        let k_u = lp.k as u128;
-        let l1_u = u128::from(lp.col_l1_max);
-        let l2_u = u128::from(lp.col_l2sq_max);
-        let w2 = window.saturating_mul(window);
-        let lmax = (1..=127i8)
-            .rev()
-            .find(|&cand| {
-                let c = cand as u128;
-                c.saturating_mul(l1_u) <= window
-                    || k_u.saturating_mul(c * c).saturating_mul(l2_u) <= w2
-            })
-            .expect("balanced-radix public limb bound fits StreamReinsPIRe");
-        let lm = i64::from(lmax);
-        let base = 2 * lm + 1;
-        let mut n_limbs = 1usize;
-        let mut cap = lm as u64;
-        while cap < max_abs_x {
-            n_limbs += 1;
-            cap = cap.saturating_mul(base as u64).saturating_add(lm as u64);
-        }
+        let (lm, base, n_limbs) = (prep.limb_max, prep.base, prep.n_limbs);
         assert!(
             t * n_limbs <= lp.max_rows,
             "3PC StreamReinsPIRe session rows {} exceed max_rows {}",
@@ -4251,19 +4305,14 @@ impl StreamReinsPIReExecutor for Node3pcStreamReinsPireExecutor {
             }
         }
         lp.check_window(&limbs).expect("public balanced-radix bound satisfies check_window");
-        let session = StreamSession::new(
-            &self.params,
-            &self.crs_seed,
-            t * n_limbs,
-            &SeedSource::OsEntropy,
-        )
-        .expect("StreamSession::new");
+        let session = StreamSession::new(&params, &crs_seed, t * n_limbs, &SeedSource::OsEntropy)
+            .expect("StreamSession::new");
         let (query, pending) = session.encrypt(lp, &limbs).expect("StreamSession::encrypt");
         let (resp, _rec, _mask) = server
-            .respond(&iw, &query, session.upload())
+            .respond(iw, &query, session.upload())
             .expect("StreamServerLayer::respond");
         let y_limbs = session
-            .verify_and_decrypt(pending, lp, &resp, &mask_public, &sketch)
+            .verify_and_decrypt(pending, lp, &resp, mask_public, sketch)
             .expect("DirectStreamSketch + verify_and_decrypt");
         self.queries_run += 1;
         self.sk_reads += session.sk_reads();
@@ -4291,6 +4340,19 @@ fn run_projection<B: BonsaiProjectionBackend>(
     } else {
         backend.project_rotated(weight, x, rows)
     }
+}
+
+/// Execute a fused same-input projection group as ONE backend projection and split its columns back
+/// into the `P` parts' outputs.
+fn run_fused_projection<B: BonsaiProjectionBackend, const P: usize>(
+    model: &BonsaiGgufModel,
+    backend: &mut B,
+    fused: &BonsaiFusedProj,
+    x: &[f32],
+    rows: usize,
+) -> Result<[Vec<f32>; P], InferenceError> {
+    let y = run_projection(model, backend, &fused.weight, x, rows)?;
+    fused.split_rows(&y, rows)
 }
 
 /// Evaluate an unrotated F32 linear layer `x * W^T` where `W` is row-major `[out_dim, in_dim]`.
@@ -4339,9 +4401,7 @@ fn run_full_attention_mixer<B: BonsaiProjectionBackend>(
     let ahd = cfg.head_dim;
     let gqa = cfg.attn_gqa_ratio();
 
-    let qg = run_projection(model, backend, &attn.attn_q, xn1, rows)?;
-    let k_raw = run_projection(model, backend, &attn.attn_k, xn1, rows)?;
-    let v_att = run_projection(model, backend, &attn.attn_v, xn1, rows)?;
+    let [qg, k_raw, v_att] = run_fused_projection(model, backend, &attn.in_proj, xn1, rows)?;
 
     // Split fused `[rows, nh, 2, ahd]` into `q_raw` and `gate`.
     let mut q_raw = vec![0f32; rows * nh * ahd];
@@ -4431,8 +4491,7 @@ fn run_layer<B: BonsaiProjectionBackend>(
             let vdim = cfg.val_dim();
             let qkv_dim = cfg.qkv_dim();
 
-            let qkv = run_projection(model, backend, &gdn.attn_qkv, &xn1, rows)?;
-            let z = run_projection(model, backend, &gdn.attn_gate, &xn1, rows)?;
+            let [qkv, z] = run_fused_projection(model, backend, &gdn.in_proj, &xn1, rows)?;
             let a_raw = f32_linear_rows(&xn1, &gdn.ssm_alpha, rows, d, nv)?;
             let b_raw = f32_linear_rows(&xn1, &gdn.ssm_beta, rows, d, nv)?;
 
@@ -4514,8 +4573,7 @@ fn run_layer<B: BonsaiProjectionBackend>(
     }
 
     let xn2 = rmsnorm_rows(&h1, &lw.post_attention_norm, rows, d, cfg.rms_norm_eps)?;
-    let gt = run_projection(model, backend, &lw.ffn_gate, &xn2, rows)?;
-    let up = run_projection(model, backend, &lw.ffn_up, &xn2, rows)?;
+    let [gt, up] = run_fused_projection(model, backend, &lw.ffn_gate_up, &xn2, rows)?;
     let act: Vec<f32> = gt
         .iter()
         .zip(up.iter())
@@ -4615,8 +4673,7 @@ pub fn forward_mtp<B: BonsaiProjectionBackend>(
     let h1: Vec<f32> = fused.iter().zip(attn_out.iter()).map(|(&a, &b)| a + b).collect();
 
     let xn2 = rmsnorm_rows(&h1, &mtp.block.post_attention_norm, rows, d, cfg.rms_norm_eps)?;
-    let gt = run_projection(model, backend, &mtp.block.ffn_gate, &xn2, rows)?;
-    let up = run_projection(model, backend, &mtp.block.ffn_up, &xn2, rows)?;
+    let [gt, up] = run_fused_projection(model, backend, &mtp.block.ffn_gate_up, &xn2, rows)?;
     let act: Vec<f32> = gt
         .iter()
         .zip(up.iter())
@@ -4746,7 +4803,7 @@ mod tests {
     use dark_3pc_core::mpc::ring::{Aw, ZmExt2};
     use dark_3pc_core::mpc::Party;
     use dark_3pc_core::net::Mesh;
-    use dark_pouw::stream_reinspire::y_col_merkle_root;
+    use dark_pouw::stream_reinspire::{open_y_col, verify_y_col_opening, y_col_merkle_root};
     use dreggference_wire::col_dispute::dispute58::{
         addq58, Dispute58Status, FaultKind, DISPUTE58_CLOSED_MAGIC,
     };
@@ -4838,6 +4895,37 @@ mod tests {
         if !with_mtp {
             cfg.mtp = None;
         }
+        synth_bonsai_model_with(cfg, seed, synth_ptq1_weight)
+    }
+
+    type SynthWeight = fn(&str, usize, usize, f32, bool, &mut u64) -> BonsaiPtq1Weight;
+
+    /// Synthetic `PTQ1_0` weight from uniformly random packed trit bytes (no per-byte inversion search),
+    /// for model-sized benchmarks.
+    fn synth_ptq1_weight_fast(name: &str, k: usize, n: usize, scale: f32, rotated: bool, seed: &mut u64) -> BonsaiPtq1Weight {
+        let kb = k / 128;
+        let mut raw = Vec::with_capacity(n * kb * 28);
+        for col in 0..n {
+            let col_mult = 0.5 + ((col % 7) as f32) * 0.25;
+            for _bl in 0..kb {
+                for _ in 0..13 {
+                    raw.extend_from_slice(&(lcg(seed) as u16).to_le_bytes());
+                }
+                let jitter = 0.8 + 0.4 * ((lcg(seed) % 100) as f32 / 100.0);
+                raw.extend_from_slice(&f32_to_f16_pos(scale * col_mult * jitter).to_le_bytes());
+            }
+        }
+        BonsaiPtq1Weight {
+            name: name.to_string(),
+            k,
+            n,
+            rotated,
+            raw_blocks: raw,
+        }
+    }
+
+    fn synth_bonsai_model_with(cfg: BonsaiConfig, seed: &mut u64, synth_ptq1_weight: SynthWeight) -> BonsaiGgufModel {
+        let with_mtp = cfg.mtp.is_some();
         let d = cfg.hidden_size;
         let inter = cfg.intermediate_size;
         let qkv_d = cfg.qkv_dim();
@@ -4871,16 +4959,22 @@ mod tests {
                 layer_idx: l,
                 attn_norm: vec![1.0; d],
                 mixer: BonsaiMixerWeights::FullAttn(BonsaiAttnWeights {
-                    attn_q: synth_ptq1_weight(&format!("blk.{l}.attn_q.weight"), d, 2 * nh * ahd, 0.04, true, seed),
-                    attn_k: synth_ptq1_weight(&format!("blk.{l}.attn_k.weight"), d, nkv * ahd, 0.04, true, seed),
-                    attn_v: synth_ptq1_weight(&format!("blk.{l}.attn_v.weight"), d, nkv * ahd, 0.04, true, seed),
+                    in_proj: BonsaiFusedProj::fuse(vec![
+                        synth_ptq1_weight(&format!("blk.{l}.attn_q.weight"), d, 2 * nh * ahd, 0.04, true, seed),
+                        synth_ptq1_weight(&format!("blk.{l}.attn_k.weight"), d, nkv * ahd, 0.04, true, seed),
+                        synth_ptq1_weight(&format!("blk.{l}.attn_v.weight"), d, nkv * ahd, 0.04, true, seed),
+                    ])
+                    .unwrap(),
                     attn_output: synth_ptq1_weight(&format!("blk.{l}.attn_output.weight"), nh * ahd, d, 0.04, true, seed),
                     attn_q_norm: vec![1.0; ahd],
                     attn_k_norm: vec![1.0; ahd],
                 }),
                 post_attention_norm: vec![1.0; d],
-                ffn_gate: synth_ptq1_weight(&format!("blk.{l}.ffn_gate.weight"), d, inter, 0.04, true, seed),
-                ffn_up: synth_ptq1_weight(&format!("blk.{l}.ffn_up.weight"), d, inter, 0.04, true, seed),
+                ffn_gate_up: BonsaiFusedProj::fuse(vec![
+                    synth_ptq1_weight(&format!("blk.{l}.ffn_gate.weight"), d, inter, 0.04, true, seed),
+                    synth_ptq1_weight(&format!("blk.{l}.ffn_up.weight"), d, inter, 0.04, true, seed),
+                ])
+                .unwrap(),
                 ffn_down: synth_ptq1_weight(&format!("blk.{l}.ffn_down.weight"), inter, d, 0.03, true, seed),
             }
         };
@@ -4894,8 +4988,11 @@ mod tests {
                     layer_idx: l,
                     attn_norm: vec![1.0; d],
                     mixer: BonsaiMixerWeights::Gdn(BonsaiGdnWeights {
-                        attn_qkv: synth_ptq1_weight(&format!("blk.{l}.attn_qkv.weight"), d, qkv_d, 0.04, true, seed),
-                        attn_gate: synth_ptq1_weight(&format!("blk.{l}.attn_gate.weight"), d, v_d, 0.04, true, seed),
+                        in_proj: BonsaiFusedProj::fuse(vec![
+                            synth_ptq1_weight(&format!("blk.{l}.attn_qkv.weight"), d, qkv_d, 0.04, true, seed),
+                            synth_ptq1_weight(&format!("blk.{l}.attn_gate.weight"), d, v_d, 0.04, true, seed),
+                        ])
+                        .unwrap(),
                         ssm_out: synth_ptq1_weight(&format!("blk.{l}.ssm_out.weight"), v_d, d, 0.04, true, seed),
                         ssm_conv1d: synth_f32_vec(qkv_d * cfg.linear_conv_kernel_dim, -0.3, 0.3, seed),
                         ssm_a: vec![-0.4; nv],
@@ -4905,8 +5002,11 @@ mod tests {
                         ssm_norm: vec![1.0; hd],
                     }),
                     post_attention_norm: vec![1.0; d],
-                    ffn_gate: synth_ptq1_weight(&format!("blk.{l}.ffn_gate.weight"), d, inter, 0.04, true, seed),
-                    ffn_up: synth_ptq1_weight(&format!("blk.{l}.ffn_up.weight"), d, inter, 0.04, true, seed),
+                    ffn_gate_up: BonsaiFusedProj::fuse(vec![
+                        synth_ptq1_weight(&format!("blk.{l}.ffn_gate.weight"), d, inter, 0.04, true, seed),
+                        synth_ptq1_weight(&format!("blk.{l}.ffn_up.weight"), d, inter, 0.04, true, seed),
+                    ])
+                    .unwrap(),
                     ffn_down: synth_ptq1_weight(&format!("blk.{l}.ffn_down.weight"), inter, d, 0.03, true, seed),
                 });
             }
@@ -4963,6 +5063,7 @@ mod tests {
         // 2. Confidential StreamReinsPIRe + ColMaxNorm7 + absmax B_act=10 + ChunkBuf(W=8)
         let mut stream_backend = InProcessStreamReinsPireBackend::new(run_cfg.clone());
         let mut all_w = model.trunk_weights();
+        assert_eq!(all_w.len(), 16, "4-layer fused trunk has 16 projections (down from 25)");
         all_w.push(&model.lm_head);
         stream_backend.prepare_all_parallel(&all_w).unwrap();
         let conf_res = generate_greedy(
@@ -4984,13 +5085,14 @@ mod tests {
             conf_res.generated_tokens, ref_res.generated_tokens
         );
         assert!(conf_res.stats.sk_reads > 0);
-        assert!(conf_res.stats.stream_queries > 0);
+        assert_eq!(conf_res.stats.stream_queries, 4 * (16 + 1));
+        assert!(conf_res.stats.query_bytes > 0);
 
         // 3. Tamper rejection MUST abort pre-decrypt with sk_reads == 0!
         let mut tampered_backend = InProcessStreamReinsPireBackend::new(run_cfg.clone());
         tampered_backend.set_fault_injection_for_test(Some(1));
         let err = tampered_backend
-            .project_rotated(&model.layers[0].ffn_gate, &vec![0.25f32; model.config.hidden_size], 1)
+            .project_rotated(&model.layers[0].ffn_gate_up.weight, &vec![0.25f32; model.config.hidden_size], 1)
             .expect_err("corrupted b* must be rejected by DirectStreamSketch");
         assert!(
             matches!(err, InferenceError::StreamRejected(StreamReject::Direct)),
@@ -5158,6 +5260,7 @@ mod tests {
         let cos = cosine_f32(&y_ref, &y_tcp);
         assert!(cos > 0.9999, "TCP DPW1 worker cosine={cos:.6}");
         assert_eq!(client.stats().verified_receipts, 1);
+        assert!(client.stats().query_bytes > 0);
         assert!(client.last_receipt.unwrap().verify_strict());
         let (pk, last_seq, cap, sz) = client.receipt_info().unwrap();
         assert_eq!((pk, last_seq, cap, sz), (worker_pk, 1, 64, 1));
@@ -5236,14 +5339,19 @@ mod tests {
                 let exec = Node3pcStreamReinsPireExecutor::new(params);
                 let mut stream_be = StreamReinsPIReBackend::new(exec);
                 let y_stream = stream_be.project(&mut p, desc, &proj, &x_aw, t);
+                // A second token through the same projection reuses the prepared layer and sketch.
+                let y_stream2 = stream_be.project(&mut p, desc, &proj, &x_aw, t);
                 let (zl, mzl) = p.open_any_r::<ZmExt2>(2, &y_local, "local");
                 let (zs, mzs) = p.open_any_r::<ZmExt2>(2, &y_stream, "stream");
+                let (zs2, mzs2) = p.open_any_r::<ZmExt2>(2, &y_stream2, "stream2");
                 if p.id != 2 {
                     p.record_r::<ZmExt2>(2, &zl, &mzl);
                     p.record_r::<ZmExt2>(2, &zs, &mzs);
+                    p.record_r::<ZmExt2>(2, &zs2, &mzs2);
                 }
                 p.flush();
-                (p.id, zl, zs, stream_be.executor.queries_run, stream_be.executor.sk_reads)
+                let ex = &stream_be.executor;
+                (p.id, zl, zs, zs2, ex.queries_run, ex.layer_setups, ex.sk_reads)
             }));
         }
         let mut results = Vec::new();
@@ -5258,19 +5366,23 @@ mod tests {
             };
             (s as f64 / (1u64 << 24) as f64) as f32
         };
-        for (pid, zl, zs, q_run, sk_reads) in results {
-            assert_eq!(q_run, 1, "ColMaxNorm7 executes in a single IntWeight plane");
-            assert!(sk_reads >= 1);
+        for (pid, zl, zs, zs2, q_run, layer_setups, sk_reads) in results {
+            assert_eq!(q_run, 2, "ColMaxNorm7 executes in a single IntWeight plane per token");
+            assert_eq!(layer_setups, 1, "the second token reuses the prepared layer");
+            assert!(sk_reads >= 2);
             if pid != 2 {
                 assert_eq!(zl.len(), t * n);
                 assert_eq!(zs.len(), t * n);
                 let rl: Vec<f32> = zl.iter().map(|&(a, _)| to_real(a)).collect();
                 let rs: Vec<f32> = zs.iter().map(|&(a, _)| to_real(a)).collect();
+                let rs2: Vec<f32> = zs2.iter().map(|&(a, _)| to_real(a)).collect();
                 let cos = cosine_f32(&rl, &rs);
                 assert!(
                     cos > 0.9999,
                     "party {pid}: realistic 0.003..0.05 ColMaxNorm7 3PC cosine={cos:.6} too low"
                 );
+                let cos2 = cosine_f32(&rl, &rs2);
+                assert!(cos2 > 0.9999, "party {pid}: cached-layer token cosine={cos2:.6} too low");
                 // Specifically verify the tiniest 0.0031 scale columns (row % 6 == 0) stay accurate!
                 let mut tiny_l = Vec::new();
                 let mut tiny_s = Vec::new();
@@ -5349,6 +5461,328 @@ mod tests {
         write_minimal(&nan_norm, 128, f32::NAN);
         let err2 = BonsaiGgufModel::load(&nan_norm, false).expect_err("NaN F32 norm must return Err");
         assert!(err2.to_string().contains("non-finite"), "got: {err2}");
+    }
+
+    fn median_ms(mut v: Vec<f64>) -> f64 {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    }
+
+    #[test]
+    #[ignore = "benchmark: 2B-shaped 4-layer in-process StreamReinsPIRe (Everyday80) decode"]
+    fn bench_2b_shaped_inprocess_decode() {
+        let mut cfg = BonsaiConfig::bonsai_2b();
+        cfg.num_layers = 4;
+        cfg.vocab_size = 4096;
+        cfg.mtp = None;
+        let mut seed = 0xBE4C_0001u64;
+        let model = synth_bonsai_model_with(cfg, &mut seed, synth_ptq1_weight_fast);
+        let run_cfg = BonsaiRunConfig::default();
+        let mut be = InProcessStreamReinsPireBackend::new(run_cfg.clone());
+        let t0 = Instant::now();
+        let trunk = model.trunk_weights();
+        be.prepare_all_parallel(&trunk).unwrap();
+        let setup_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let mut st = BonsaiModelState::new_chunkbuf(&model.config, run_cfg.chunk_buf_config());
+        let lmq = Some((ScaleQuantMode::ColMaxNorm7, 10));
+        let (_, mut logits) = forward_tokens(&model, &mut be, &mut st, &[11, 7, 3, 5], false, lmq).unwrap();
+        let s0 = be.stats();
+        let steps = 6;
+        let mut wall = Vec::new();
+        for _ in 0..steps {
+            let tok = argmax_f32(&logits);
+            let t = Instant::now();
+            logits = forward_tokens(&model, &mut be, &mut st, &[tok], false, lmq).unwrap().1;
+            wall.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        let s1 = be.stats();
+        let per = |a: usize, b: usize| (b - a) as f64 / steps as f64;
+        println!(
+            "BENCH decode2b4l: matrices={} setup_ms={setup_ms:.0} queries/tok={} limbs/tok={} query_bytes/tok={} prestage_ms/tok={:.1} infer_ms/tok={:.1} wall_ms/tok_median={:.1} last_token={}",
+            trunk.len(),
+            per(s0.stream_queries, s1.stream_queries),
+            per(s0.total_limbs, s1.total_limbs),
+            per(s0.query_bytes, s1.query_bytes),
+            (s1.prestage_ms - s0.prestage_ms) / steps as f64,
+            (s1.infer_ms - s0.infer_ms) / steps as f64,
+            median_ms(wall),
+            argmax_f32(&logits),
+        );
+    }
+
+    #[test]
+    #[ignore = "benchmark: Node3pcStreamReinsPireExecutor::matvec_mod_q per-token cost (Everyday80)"]
+    fn bench_3pc_executor_matvec_per_token() {
+        for (k, n) in [(2048usize, 2048usize), (2048, 6144)] {
+            let ng = k / GROUP;
+            let mut seed = 0xBE4C_0003u64;
+            let codes: Vec<i8> = (0..n * k).map(|_| (lcg(&mut seed) % 3) as i8 - 1).collect();
+            let q: Vec<i128> = (0..n * ng).map(|_| (lcg(&mut seed) % 4000) as i128 + 100).collect();
+            let proj = ProjR { n, k, codes: Codes::I8(codes), q, signs: vec![1i8; k] };
+            let desc = ProjDescriptor {
+                layer: 0,
+                kind: ProjKind::GdnOut,
+                in_dim: k,
+                out_dim: n,
+                hadamard_block: 512,
+                in_frac: 16,
+                out_frac: 24,
+                out_vb: 50,
+                out_shift: 8,
+            };
+            let mut ex = Node3pcStreamReinsPireExecutor::new(SecurityTier::Everyday80.stream_profile().params());
+            let x: Vec<u64> = (0..k).map(|_| lcg(&mut seed) % ex.modulus).collect();
+            let mut ms = Vec::new();
+            for _ in 0..4 {
+                let t = Instant::now();
+                let y = ex.matvec_mod_q(desc, &proj, &x, 1);
+                ms.push(t.elapsed().as_secs_f64() * 1e3);
+                assert_eq!(y.len(), n);
+            }
+            println!("BENCH 3pc_matvec k={k} n={n}: per-call ms = {:?}", ms.iter().map(|v| v.round()).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark: client-local lm_head (2048 x 248320), FWHT, PTQ1_0 trit decode"]
+    fn bench_local_lm_head_fwht_and_decode() {
+        let mut seed = 0xBE4C_0004u64;
+        let lm = synth_ptq1_weight_fast("output.weight", 2048, 248_320, 0.05, true, &mut seed);
+        let x = synth_f32_vec(2048, -3.0, 3.0, &mut seed);
+        let mut cq = Vec::new();
+        let mut fp = Vec::new();
+        let mut sink = 0f32;
+        for _ in 0..5 {
+            let t = Instant::now();
+            sink += lm.apply_col_quant_rows(&x, 1, ScaleQuantMode::ColMaxNorm7, 10).unwrap()[17];
+            cq.push(t.elapsed().as_secs_f64() * 1e3);
+            let t = Instant::now();
+            sink += lm.apply_fp32_rows(&x, 1).unwrap()[17];
+            fp.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        println!("BENCH lm_head col_quant_ms_median={:.1} fp32_ms_median={:.1} (sink {sink})", median_ms(cq), median_ms(fp));
+
+        for (width, block) in [(2048usize, 512usize), (5120, 1024)] {
+            let signs: Vec<i8> = (0..width).map(|i| if (i * 7 + 3) % 5 < 2 { -1 } else { 1 }).collect();
+            let mut v = synth_f32_vec(width, -1.0, 1.0, &mut seed);
+            let iters = 20_000;
+            let t = Instant::now();
+            for _ in 0..iters {
+                signed_fwht_f32(std::hint::black_box(&mut v), &signs, block);
+            }
+            let us = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            println!("BENCH fwht width={width} block={block}: {us:.2} us/row (v0 {})", v[0]);
+        }
+
+        let blocks = &lm.raw_blocks[..28 * 1_000_000];
+        let mut trits = [0i8; 128];
+        let mut acc = 0i64;
+        let t = Instant::now();
+        for blk in blocks.chunks_exact(28) {
+            crate::gguf_import::decode_ptq1_trit_block(std::hint::black_box(&blk[..26]), &mut trits);
+            acc += i64::from(std::hint::black_box(&trits)[blk[0] as usize % 128]);
+        }
+        let ns = t.elapsed().as_secs_f64() * 1e9 / 1e6;
+        println!("BENCH trit_decode: {ns:.1} ns/block (acc {acc})");
+    }
+
+    /// Three same-input parts with distinct widths and per-column scale ranges, and their fusion.
+    fn synth_fused_qkv(seed: &mut u64) -> (Vec<BonsaiPtq1Weight>, BonsaiFusedProj) {
+        let parts = vec![
+            synth_ptq1_weight("blk.3.attn_q.weight", 256, 96, 0.04, true, seed),
+            synth_ptq1_weight("blk.3.attn_k.weight", 256, 32, 0.011, true, seed),
+            synth_ptq1_weight("blk.3.attn_v.weight", 256, 40, 0.07, true, seed),
+        ];
+        let fused = BonsaiFusedProj::fuse(parts.clone()).unwrap();
+        (parts, fused)
+    }
+
+    fn bits(v: &[f32]) -> Vec<u32> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    #[test]
+    fn fused_projection_is_bit_exact_on_every_backend_with_one_query() {
+        let mut seed = 0xF05E_0001u64;
+        let (parts, fused) = synth_fused_qkv(&mut seed);
+        assert_eq!(fused.weight.name, "blk.3.attn_q.weight+blk.3.attn_k.weight+blk.3.attn_v.weight");
+        assert_eq!((fused.weight.k, fused.weight.n), (256, 168));
+        let rows = 3;
+        let x = synth_f32_vec(rows * 256, -2.0, 2.0, &mut seed);
+
+        // Clear FP32 and local ColMaxNorm7 x absmax: fused columns == parts side by side, bit for bit.
+        let [q, k, v] = fused.split_rows(&fused.weight.apply_fp32_rows(&x, rows).unwrap(), rows).unwrap();
+        for (part, got) in parts.iter().zip([&q, &k, &v]) {
+            assert_eq!(bits(got), bits(&part.apply_fp32_rows(&x, rows).unwrap()), "fp32 {}", part.name);
+        }
+        let mode = ScaleQuantMode::ColMaxNorm7;
+        let yq = fused.weight.apply_col_quant_rows(&x, rows, mode, 10).unwrap();
+        let [q, k, v] = fused.split_rows(&yq, rows).unwrap();
+        for (part, got) in parts.iter().zip([&q, &k, &v]) {
+            let want = part.apply_col_quant_rows(&x, rows, mode, 10).unwrap();
+            assert_eq!(bits(got), bits(&want), "col-quant {}", part.name);
+        }
+
+        // The ColMaxNorm7 IntWeight (what W commitments, digests and Dispute58 column trees are built from)
+        // is the parts' columns side by side: same codes, same per-column scales and norms.
+        let fiw = fused.weight.to_col_max_norm7_int_weight().unwrap();
+        let mut off = 0;
+        for part in &parts {
+            let piw = part.to_col_max_norm7_int_weight().unwrap();
+            for kk in 0..piw.k {
+                assert_eq!(&fiw.w[kk * fiw.n + off..kk * fiw.n + off + piw.n], &piw.w[kk * piw.n..(kk + 1) * piw.n]);
+            }
+            assert_eq!(&fiw.col_scale[off..off + piw.n], &piw.col_scale[..]);
+            assert!(piw.col_l1_max <= fiw.col_l1_max && piw.col_l2sq_max <= fiw.col_l2sq_max);
+            off += piw.n;
+        }
+
+        // Confidential StreamReinsPIRe: one query for the group, decrypting to the exact same outputs.
+        let run_cfg = BonsaiRunConfig {
+            stream_params_override: Some(StreamParams::insecure_test(128)),
+            act_bits: 10,
+            max_session_rows: 64,
+            ..BonsaiRunConfig::default()
+        };
+        let mut fused_be = InProcessStreamReinsPireBackend::new(run_cfg.clone());
+        let y_fused = fused_be.project_rotated(&fused.weight, &x, rows).unwrap();
+        assert_eq!(fused_be.stats().stream_queries, 1);
+        let mut parts_be = InProcessStreamReinsPireBackend::new(run_cfg.clone());
+        let [q, k, v] = fused.split_rows(&y_fused, rows).unwrap();
+        for (part, got) in parts.iter().zip([&q, &k, &v]) {
+            let want = parts_be.project_rotated(part, &x, rows).unwrap();
+            assert_eq!(bits(got), bits(&want), "StreamReinsPIRe {}", part.name);
+        }
+        assert_eq!(parts_be.stats().stream_queries, 3);
+        assert!(fused_be.stats().query_bytes > 0);
+        assert!(fused_be.stats().query_bytes < parts_be.stats().query_bytes);
+
+        // Wavefront path: the fused group is prestaged and served like any other matrix.
+        let mut wave_be = InProcessStreamReinsPireBackend::new(run_cfg.clone());
+        wave_be.prepare_all_parallel(&[&fused.weight]).unwrap();
+        wave_be.begin_step(rows).unwrap();
+        let y_wave = wave_be.project_rotated(&fused.weight, &x, rows).unwrap();
+        assert_eq!(bits(&y_wave), bits(&y_fused));
+        assert_eq!(wave_be.stats().query_bytes, fused_be.stats().query_bytes);
+
+        // DisputeBackedStreamBackend: fused group registers, attests, and matches bit-for-bit in 1 query.
+        let dispute_cfg = StreamDisputeConfig {
+            channel: [0xD1; 32],
+            model_id: 77,
+            fee_per_query: 100,
+            client_sk: SigningKey::from_bytes(&[0x33; 32]),
+            current_slot: 1000,
+            max_slot_skew: 16,
+            retain_honest_evidence: false,
+        };
+        let mut dispute_be = DisputeBackedStreamBackend::new(
+            run_cfg.clone(),
+            dispute_cfg,
+            SigningKey::from_bytes(&[0x44; 32]),
+        );
+        dispute_be.prepare_all_parallel(&[&fused.weight]).unwrap();
+        dispute_be.begin_step(rows).unwrap();
+        let y_disp = dispute_be.project_rotated(&fused.weight, &x, rows).unwrap();
+        assert_eq!(bits(&y_disp), bits(&y_fused));
+        assert_eq!(dispute_be.stats().stream_queries, 1);
+        assert_eq!(dispute_be.stats().verified_stream_receipts, 1);
+        assert_eq!(dispute_be.stats().query_bytes, fused_be.stats().query_bytes);
+
+        // GrieflessBonsaiBackend: fused group registers, prestages, and matches bit-for-bit in 1 query.
+        let worker = InProcessBonsaiStreamWorker::new(SigningKey::from_bytes(&[0x55; 32]), 77);
+        let failover_cfg = FailoverConfig {
+            params: run_cfg.stream_params(),
+            crs: run_cfg.crs_seed,
+            rows: 1,
+            channel: [0xD2; 32],
+            model_id: 77,
+            fee: 100,
+            max_skew: 16,
+            deadline: Duration::from_secs(30),
+            hedge_after: None,
+        };
+        let mut pool_be = GrieflessBonsaiBackend::new(
+            run_cfg,
+            failover_cfg,
+            SigningKey::from_bytes(&[0x33; 32]),
+            vec![worker],
+            1000,
+        )
+        .unwrap();
+        pool_be.prepare_all_parallel(&[&fused.weight]).unwrap();
+        pool_be.begin_step(rows).unwrap();
+        let y_pool = pool_be.project_rotated(&fused.weight, &x, rows).unwrap();
+        assert_eq!(bits(&y_pool), bits(&y_fused));
+        assert_eq!(pool_be.stats().stream_queries, 1);
+        assert_eq!(pool_be.stats().query_bytes, fused_be.stats().query_bytes);
+    }
+
+    #[test]
+    fn fused_response_y_columns_open_against_one_receipt_root() {
+        // A slashing dispute opens single Y columns of a receipt: on a fused group the opening of fused
+        // column `off + j` carries part `i`'s column `j`, under the one root the worker signed.
+        let mut seed = 0xF05E_0002u64;
+        let (parts, fused) = synth_fused_qkv(&mut seed);
+        let params = StreamParams::insecure_test(128);
+        let iw = fused.weight.to_col_max_norm7_int_weight().unwrap();
+        let (server, mask_public) = StreamServerLayer::setup(&params, &STREAM_CRS, 7, &iw, 8).unwrap();
+        let lp = server.public;
+        let sketch = DirectStreamSketch::build(&lp, &iw, &SeedSource::OsEntropy).unwrap();
+        let rows = 2;
+        let amp = lp.x_abs_max().clamp(1, 5);
+        let x: Vec<i8> = (0..rows * iw.k).map(|_| ((lcg(&mut seed) % (2 * amp as u64 + 1)) as i64 - amp) as i8).collect();
+        let session = StreamSession::new(&params, &STREAM_CRS, rows, &SeedSource::OsEntropy).unwrap();
+        let (query, pending) = session.encrypt(&lp, &x).unwrap();
+        let (resp, rec, _) = server.respond(&iw, &query, session.upload()).unwrap();
+        let root = y_col_merkle_root(rows, iw.n, rec.y());
+        let y = session.verify_and_decrypt(pending, &lp, &resp, &mask_public, &sketch).unwrap();
+
+        let mut off = 0;
+        for part in &parts {
+            let piw = part.to_col_max_norm7_int_weight().unwrap();
+            for j in [0, piw.n / 2, piw.n - 1] {
+                let col = off + j;
+                let op = open_y_col(1, rows, iw.n, rec.y(), col as u32).unwrap();
+                assert!(verify_y_col_opening(&root, &op), "{} column {j}", part.name);
+                for r in 0..rows {
+                    let exact: i64 = (0..piw.k).map(|kk| i64::from(x[r * piw.k + kk]) * i64::from(piw.w[kk * piw.n + j])).sum();
+                    assert_eq!(y[r * iw.n + col], exact, "{} row {r} column {j}", part.name);
+                }
+            }
+            off += piw.n;
+        }
+    }
+
+    #[test]
+    fn fusing_mismatched_inputs_is_refused() {
+        let mut seed = 0xF05E_0003u64;
+        let a = synth_ptq1_weight("blk.0.ffn_gate.weight", 256, 32, 0.04, true, &mut seed);
+        let b = synth_ptq1_weight("blk.0.ffn_up.weight", 256, 32, 0.04, false, &mut seed);
+        let c = synth_ptq1_weight("blk.0.ffn_down.weight", 128, 32, 0.04, true, &mut seed);
+        assert!(BonsaiFusedProj::fuse(vec![a.clone(), b]).is_err());
+        assert!(BonsaiFusedProj::fuse(vec![a, c]).is_err());
+        assert!(BonsaiFusedProj::fuse(Vec::new()).is_err());
+    }
+
+    #[test]
+    fn trunk_issues_four_queries_per_layer() {
+        let mut seed = 0xF05E_0004u64;
+        let model = synth_bonsai_model(true, &mut seed);
+        let layers = model.config.num_layers;
+        assert_eq!(model.trunk_weights().len(), 4 * (layers + 1) + 1);
+        let run_cfg = BonsaiRunConfig {
+            stream_params_override: Some(StreamParams::insecure_test(128)),
+            act_bits: 10,
+            stream_lm_head: false,
+            max_session_rows: 64,
+            ..BonsaiRunConfig::default()
+        };
+        let mut be = InProcessStreamReinsPireBackend::new(run_cfg.clone());
+        be.prepare_all_parallel(&model.trunk_weights()).unwrap();
+        let mut st = BonsaiModelState::new_chunkbuf(&model.config, run_cfg.chunk_buf_config());
+        forward_tokens(&model, &mut be, &mut st, &[3, 1, 4], false, None).unwrap();
+        assert_eq!(be.stats().stream_queries, 4 * layers);
+        assert!(be.stats().query_bytes > 0);
     }
 
     /// Independent stock cleartext `llama.cpp` (`llama-dark-pouw`, CPU, Prism `PTQ1_0` + Hadamard)
@@ -5902,6 +6336,7 @@ mod tests {
             retain_honest_evidence: retain_honest,
         };
         let trunk = model.trunk_weights();
+        assert_eq!(trunk.len(), 16, "4-layer fused trunk has 16 projections");
 
         // -----------------------------------------------------------------------------------------
         // 1. Mid-layer Case B (`Y` matmul corruption) on `blk.2.ffn_down.weight` (k=512, n=256)
@@ -5929,11 +6364,12 @@ mod tests {
             );
 
             let stats = backend.stats();
-            assert!(
-                stats.verified_stream_receipts >= 14,
-                "earlier trunk layers must execute and verify SignedStreamReceipts before blk.2.ffn_down (got {})",
+            assert_eq!(
+                stats.verified_stream_receipts, 11,
+                "earlier fused trunk layers (4 + 4 + 3) must verify SignedStreamReceipts before blk.2.ffn_down (got {})",
                 stats.verified_stream_receipts
             );
+            assert!(stats.query_bytes > 0);
             assert_eq!(stats.rejected_queries, 1);
             assert_eq!(stats.rejected_sk_reads, 0, "rejected projection must perform ZERO secret-key reads");
 
@@ -6038,18 +6474,18 @@ mod tests {
         }
 
         // -----------------------------------------------------------------------------------------
-        // 2. Mid-layer Case A (`b*` packing corruption) on `blk.2.ffn_gate.weight` (k=256, n=512)
+        // 2. Mid-layer Case A (`b*` packing corruption) on fused `blk.2.ffn_gate.weight+blk.2.ffn_up.weight` (k=256, n=1024)
         // -----------------------------------------------------------------------------------------
         {
             let mut backend =
                 DisputeBackedStreamBackend::new(run_cfg.clone(), base_dispute_cfg(false), worker_sk.clone());
             backend.prepare_all_parallel(&trunk).unwrap();
             backend.set_detailed_fault_for_test(Some(InProcessFaultInjection {
-                target_weight: Some("blk.2.ffn_gate.weight".into()),
+                target_weight: Some("blk.2.ffn_gate.weight+blk.2.ffn_up.weight".into()),
                 target_query_1based: None,
                 mode: InProcessFaultMode::CorruptBStarPacking {
                     row: 1,
-                    col: 389, // column 389 sits in ring block #3 of 4!
+                    col: 389, // column 389 sits in ring block #3 of 8!
                     delta: 7,
                 },
             }));
@@ -6062,13 +6498,13 @@ mod tests {
 
             assert_eq!(backend.pending_disputes().len(), 1);
             let ev = backend.pending_disputes()[0].clone();
-            assert_eq!(ev.weight_name, "blk.2.ffn_gate.weight");
+            assert_eq!(ev.weight_name, "blk.2.ffn_gate.weight+blk.2.ffn_up.weight");
             assert_eq!(ev.sk_reads_at_capture, 0);
             ev.verify_admissibility(50_002, 16).unwrap();
 
             // Case A has case_a_len = ell * n = 8 * 128 = 1024 -> 64 steps = 2 coarse chunks!
             // Hiding the +7 delta at global step 43 places it in chunk 1, local step 11.
-            let target_w = &model.layers[2].ffn_gate;
+            let target_w = &model.layers[2].ffn_gate_up.weight;
             let outcome = backend
                 .adjudicate_evidence(
                     target_w,
@@ -6129,7 +6565,7 @@ mod tests {
                 DisputeBackedStreamBackend::new(run_cfg.clone(), base_dispute_cfg(false), worker_sk.clone());
             backend.prepare_all_parallel(&trunk).unwrap();
             backend.set_detailed_fault_for_test(Some(InProcessFaultInjection {
-                target_weight: Some("blk.0.attn_qkv.weight".into()),
+                target_weight: Some("blk.0.attn_qkv.weight+blk.0.attn_gate.weight".into()),
                 target_query_1based: Some(1),
                 mode: InProcessFaultMode::CorruptY {
                     row: 0,
@@ -6150,7 +6586,7 @@ mod tests {
             };
             let outcome = backend
                 .adjudicate_evidence(
-                    &gdn0.attn_qkv,
+                    &gdn0.in_proj.weight,
                     &ev,
                     court_id,
                     program_id,
@@ -6229,6 +6665,7 @@ mod tests {
             let cos = cosine_f32(&ref_logits, &conf_logits);
             assert!(cos > 0.9995, "honest DisputeBackedStreamBackend cosine={cos:.6}");
             assert_eq!(backend.stats().verified_stream_receipts, trunk.len());
+            assert!(backend.stats().query_bytes > 0);
             assert_eq!(backend.stats().rejected_queries, 0);
             assert!(backend.pending_disputes().is_empty());
 
@@ -6445,6 +6882,7 @@ mod tests {
         let y_ref = w.apply_fp32_rows(&x1, 2).unwrap();
         assert!(cosine_f32(&y_ref, &y_tcp) > 0.9999);
         assert_eq!(client.stats().verified_stream_receipts, 1);
+        assert!(client.stats().query_bytes > 0);
         let reads_after_q1 = client.stats().sk_reads;
 
         // Query #2: worker lies in Y + b* -> rejected at sk_reads delta == 0, evidence captured!
@@ -6535,6 +6973,7 @@ mod tests {
         let prompt = [1u32, 5, 11];
         let local_lm = Some((ScaleQuantMode::ColMaxNorm7, run_cfg.act_bits));
         let trunk = model.trunk_weights();
+        assert_eq!(trunk.len(), 16, "4-layer fused trunk has 16 projections");
 
         // Exact honest reference via batched `InProcessStreamReinsPireBackend` (`setup_layers` + `prestage_masks`).
         let mut honest_backend = InProcessStreamReinsPireBackend::new(run_cfg.clone());
@@ -6600,6 +7039,7 @@ mod tests {
             let _ = backend.judge().unwrap();
 
             assert_eq!(gen.generated_tokens, ref_gen.generated_tokens);
+            assert!(gen.stats.query_bytes > 0);
             let cos = cosine_f32(&ref_gen.final_logits, &gen.final_logits);
             assert!(cos > 0.999999, "failover final logits must match honest reference (cos={cos:.8})");
 
@@ -6675,7 +7115,8 @@ mod tests {
         }
 
         // -----------------------------------------------------------------------------------------
-        // 2. Primary #0 injects Case A (`CorruptBStarPacking`) mid-generation on `blk.2.ffn_gate.weight`
+        // 2. Primary #0 injects Case A (`CorruptBStarPacking`) mid-generation on fused
+        //    `blk.2.ffn_gate.weight+blk.2.ffn_up.weight` (k=256, n=1024, col 645 inside ffn_up half)
         //    -> 0 user-visible aborts, exact token generation, Dispute58Bundle -> CaseAStepFault!
         // -----------------------------------------------------------------------------------------
         {
@@ -6684,11 +7125,11 @@ mod tests {
             let standby =
                 InProcessBonsaiStreamWorker::new(SigningKey::from_bytes(&[0xD4; 32]), model_id);
             primary.set_fault_for_test(Some(InProcessPoolFault {
-                target_weight: Some("blk.2.ffn_gate.weight".into()),
+                target_weight: Some("blk.2.ffn_gate.weight+blk.2.ffn_up.weight".into()),
                 target_query_1based: None,
                 mode: InProcessPoolFaultMode::CorruptBStarPacking {
                     row: 1,
-                    col: 389, // column 389 sits in ring block #3 of 4!
+                    col: 645, // column 645 sits in ring block #5 of 8 (inside fused ffn_up half)!
                     delta: 7,
                 },
             }));
@@ -6707,11 +7148,12 @@ mod tests {
             let gen = generate_greedy(&model, &mut backend, &prompt, 1, &run_cfg, false, local_lm)
                 .expect("Case A failover must complete generation with 0 user-visible aborts");
             assert_eq!(gen.generated_tokens[0], ref_gen.generated_tokens[0]);
+            assert!(gen.stats.query_bytes > 0);
             let verdicts = backend.judge().unwrap();
             assert_eq!(verdicts.len(), 1);
             assert_eq!(
                 verdicts[0].verdict,
-                PoolVerdict::Convicted { row: 1, col: 389 }
+                PoolVerdict::Convicted { row: 1, col: 645 }
             );
 
             let fstats = backend.failover_stats();
@@ -6721,11 +7163,11 @@ mod tests {
 
             let slash_ev = backend.outbox_mut().drain().pop().expect("Case A slash evidence");
             assert_eq!(slash_ev.worker, primary.worker_key());
-            assert_eq!((slash_ev.row, slash_ev.col), (1, 389));
-            let target_w = &model.layers[2].ffn_gate;
+            assert_eq!((slash_ev.row, slash_ev.col), (1, 645));
+            let target_w = &model.layers[2].ffn_gate_up.weight;
             let commits = backend.commitments_for(target_w).unwrap();
             let bundle = slash_ev.package(&commits).expect("package Case A Dispute58Bundle");
-            assert_eq!((bundle.row, bundle.col), (1, 389));
+            assert_eq!((bundle.row, bundle.col), (1, 645));
             let defense = primary.take_defense(slash_ev.auth.seq).expect("primary Case A defense");
             let pending_ev = backend.slash_evidence_to_pending(&slash_ev, Some(defense));
             let chal = slash_ev.challenger(&commits).unwrap();
@@ -6746,7 +7188,7 @@ mod tests {
             assert_eq!(outcome.verdict, Verdict::SlashWorker);
             assert_eq!(outcome.case_kind, CaseKind::CaseAPacking);
             assert_eq!(outcome.fault_kind, FaultKind::CaseAStepFault);
-            assert_eq!((outcome.row_t, outcome.col_j), (1, 389));
+            assert_eq!((outcome.row_t, outcome.col_j), (1, 645));
             assert_eq!(outcome.resolved_step_global, Some(43));
         }
 
@@ -6937,6 +7379,7 @@ mod tests {
             let y_pool = backend.project_rotated(&w, &x, 2).expect("TCP failover succeeds");
             let y_ref = w.apply_fp32_rows(&x, 2).unwrap();
             assert!(cosine_f32(&y_ref, &y_pool) > 0.9999);
+            assert!(backend.stats().query_bytes > 0);
 
             let verdicts = backend.judge().unwrap();
             assert_eq!(verdicts.len(), 1);
