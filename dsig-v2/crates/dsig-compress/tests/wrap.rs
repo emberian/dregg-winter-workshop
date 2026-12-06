@@ -163,9 +163,8 @@ fn regression_forged_inner_proofs_are_rejected() {
         for at in [region.start, region.start + region.len() / 2, region.end - 1] {
             let mut bad = bytes.clone();
             bad[at] ^= 1;
-            match WrappedProof::from_bytes(&params, sizes.gkr, &bad) {
-                Some(p) => assert!(verify(&params, &p).is_err(), "flipped byte {at} accepted"),
-                None => {}
+            if let Some(p) = WrappedProof::from_bytes(&params, sizes.gkr, &bad) {
+                assert!(verify(&params, &p).is_err(), "flipped byte {at} accepted");
             }
         }
     }
@@ -330,7 +329,7 @@ fn checkpointed_wrap_verifies_with_half_the_gkr() {
         verify_wrapped(&half, Variant::Keccak24, &proof, &mut BinTranscript::new(b"wrap-test"), no_extra),
         Err(WrapError::Shape)
     );
-    assert!(WrapParams::for_variant(Variant::TurboShake12, INSTANCES, 1).is_none());
+    assert!(WrapParams::for_variant(Variant::TurboShake12, INSTANCES, 1).is_some());
 
     let mut forged = WrapParams::checkpointed(INSTANCES).unwrap();
     forged.bit_vars = forged.io_vars;
@@ -436,4 +435,315 @@ fn regression_a_wrong_midpoint_is_rejected() {
         vt.inner_mut(),
     )
     .unwrap();
+}
+
+
+#[test]
+fn turboshake12_wrap_verifies_round_trips_and_rejects_cross_variant_and_tamper() {
+    let ts_params = WrapParams::turboshake12(INSTANCES).unwrap();
+    let k24_params = WrapParams::new(INSTANCES).unwrap();
+    let ck_params = WrapParams::checkpointed(INSTANCES).unwrap();
+    assert_eq!(ts_params.io_vars, k24_params.io_vars);
+    assert_eq!(ts_params.bit_vars, k24_params.io_vars);
+    assert_eq!(ts_params.variant, Variant::TurboShake12);
+    assert_ne!(ts_params.descriptor(), ck_params.descriptor());
+    assert_ne!(ts_params.descriptor(), k24_params.descriptor());
+
+    let ins = inputs(17);
+    let mut t = BinTranscript::new(b"ts12-wrap-test");
+    let (outputs, proof, ()) = prove_wrapped(&ts_params, Variant::TurboShake12, &ins, &mut t, |_, _, _| {
+        Ok::<_, WrapError>((Vec::new(), ()))
+    })
+    .unwrap();
+    for (i, o) in ins.iter().zip(&outputs) {
+        let mut s = *i;
+        for &rc in &dsig_field::keccak::RC[12..24] {
+            dsig_field::keccak::round(&mut s, rc);
+        }
+        assert_eq!(s, *o);
+    }
+
+    verify_wrapped(&ts_params, Variant::TurboShake12, &proof, &mut BinTranscript::new(b"ts12-wrap-test"), no_extra)
+        .unwrap();
+
+    let sizes = proof.bytes(&ts_params);
+    assert_eq!(sizes.gkr, gkr_proof_len(Variant::TurboShake12, INSTANCES));
+    assert!(sizes.gkr < gkr_proof_len(Variant::Keccak24, INSTANCES));
+    let bytes = proof.to_bytes(&ts_params);
+    assert_eq!(bytes.len(), sizes.total());
+    let back = WrappedProof::from_bytes(&ts_params, sizes.gkr, &bytes).unwrap();
+    assert_eq!(back, proof);
+    verify_wrapped(&ts_params, Variant::TurboShake12, &back, &mut BinTranscript::new(b"ts12-wrap-test"), no_extra)
+        .unwrap();
+
+    // Cross-variant & parameter tamper rejection.
+    assert_eq!(
+        verify_wrapped(&ts_params, Variant::Keccak24, &proof, &mut BinTranscript::new(b"ts12-wrap-test"), no_extra),
+        Err(WrapError::Shape)
+    );
+    assert!(
+        verify_wrapped(&k24_params, Variant::Keccak24, &proof, &mut BinTranscript::new(b"ts12-wrap-test"), no_extra)
+            .is_err()
+    );
+    let mut bad = proof.clone();
+    bad.root.0[0] = bad.root.0[0].add(&Ring71Coeff::one());
+    assert!(
+        verify_wrapped(&ts_params, Variant::TurboShake12, &bad, &mut BinTranscript::new(b"ts12-wrap-test"), no_extra)
+            .is_err()
+    );
+}
+
+#[test]
+fn spine_akita_multi_coprocessor_simd_self_shout_channel_compresses_opening() {
+    use dsig_compress::{
+        SPINE_AKITA_MAGIC, SpineAkitaParams, SpineAkitaProof, SpineAkitaProver, SpineAkitaVerifier,
+        bind_spine_akita, commit_spine_akita, prove_spine_akita, verify_spine_akita,
+    };
+    use dsig_spine::channel::{ChannelCo, ChannelPort};
+    use dsig_spine::layout::Layout;
+    use dsig_spine::self_shout::SelfShoutCo;
+    use dsig_spine::shout::ShoutDigitBase;
+    use dsig_spine::spine::{Bits, CoProver, CoVerifier};
+    use dsig_spine::word_ops::{ShiftOp, SimdWordAndCo, WordLin, WordSystem};
+
+    // 1. WordSystem for 16 parallel lanes (6 words/lane -> word_vars = 3, lane_vars = 4 -> 13 bits):
+    //    w0 = en (0/1), w1 = a, w2 = b, w3 = a & rotl64(b, 7), w4 = (w3 ^ (a >> 3)) & (b ^ 0x55..55), w5 = tag
+    let mut sys = WordSystem::new(6);
+    sys.push_lin(
+        &WordLin::word(1),
+        &WordLin::shifted(2, ShiftOp::Rotr64(7)),
+        &WordLin::word(3),
+    );
+    sys.push_lin(
+        &WordLin::word(3).xor_with(&WordLin::shifted(1, ShiftOp::Srl(3))),
+        &WordLin::word(2).xor_with(&WordLin::from_const(0x5555_5555_5555_5555)),
+        &WordLin::word(4),
+    );
+    let lane_vars = 7usize; // 128 lanes (nv = 18 -> real Akita compression over BinPcs)
+    let simd_vars = SimdWordAndCo::segment_vars(&sys, lane_vars);
+
+    // 2. SelfShoutCo: 16-entry write-once 64-bit arena, 16 Base4 queries.
+    let log_k = 4usize;
+    let log_n = 4usize;
+    let val_bit_vars = 6usize;
+    let arena_vars = SelfShoutCo::arena_vars(log_k, val_bit_vars);
+    let query_vars = SelfShoutCo::query_vars(log_k, log_n, val_bit_vars, ShoutDigitBase::Base4);
+
+    // 3. Receive segment for ChannelCo (16 rows * 8 words/row -> 13 bits) + inactive segment.
+    let recv_vars = simd_vars;
+
+    let layout = Layout::new(&[
+        ("simd", simd_vars),
+        ("arena", arena_vars),
+        ("reads", query_vars),
+        ("recv", recv_vars),
+        ("idle", 6),
+    ])
+    .unwrap();
+    let simd_co = SimdWordAndCo::new(&layout, "simd", &sys, lane_vars).unwrap();
+    let shout_co = SelfShoutCo::new(&layout, "arena", "reads", log_k, log_n, val_bit_vars, ShoutDigitBase::Base4).unwrap();
+    let emit_port = ChannelPort::from_word_layout(layout.id("simd").unwrap(), 128, 3, 0, 0, &[1, 3, 4]).unwrap();
+    let recv_port = ChannelPort::from_word_layout(layout.id("recv").unwrap(), 128, 3, 0, 0, &[1, 3, 4]).unwrap();
+    let idle_port = ChannelPort::inactive(layout.id("idle").unwrap());
+    let chan_co = ChannelCo::new(vec![emit_port, idle_port], vec![recv_port]).unwrap();
+
+    // Populate witness table.
+    let mut table = vec![0u64; layout.words()];
+    let mut lanes = Vec::with_capacity(128);
+    for l in 0..128usize {
+        let en = u64::from(l % 3 != 0);
+        let a = 0x1020_3040_5060_7080u64.wrapping_mul(l as u64 + 1).wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let b = 0xfedc_ba98_7654_3210u64.wrapping_mul(l as u64 + 3) ^ ((l as u64) << 17);
+        let w3 = a & b.rotate_right(7);
+        let w4 = (w3 ^ (a >> 3)) & (b ^ 0x5555_5555_5555_5555);
+        let tag = l as u64;
+        lanes.push([en, a, b, w3, w4, tag]);
+    }
+    simd_co.fill(&layout, &lanes, &mut table);
+
+    // Fill permuted receive lanes (cyclic shift by 5 mod 16).
+    let recv_seg = layout.id("recv").unwrap();
+    let recv_base = layout.word_range(recv_seg).start;
+    for l in 0..128usize {
+        let dst = (l + 37) % 128;
+        let row = recv_base + (dst << 3);
+        table[row] = lanes[l][0];
+        table[row + 1] = lanes[l][1];
+        table[row + 3] = lanes[l][3];
+        table[row + 4] = lanes[l][4];
+    }
+
+    // Fill SelfShout arena & queries.
+    let arena: Vec<u64> = (0..16usize).map(|k| lanes[k][4] ^ (k as u64).wrapping_mul(0x1111_2222_3333_4444)).collect();
+    let queries: Vec<(usize, u64)> = (0..16usize).map(|i| {
+        let addr = (i * 7 + 3) & 15;
+        (addr, arena[addr])
+    }).collect();
+    shout_co.fill_arena(&layout, &arena, &mut table);
+    shout_co.fill_queries(&layout, &queries, &mut table);
+
+    // Build SpineAkitaParams (`DEFAULT_SPINE_BRIDGE_L2 = 0`).
+    let params = SpineAkitaParams::for_layout(&layout).unwrap();
+    assert_eq!(params.bit_vars, layout.bit_vars());
+    assert_eq!(params.bridge_l2(), 0);
+    assert!(Arc::ptr_eq(&params.akita, &SpineAkitaParams::for_layout(&layout).unwrap().akita));
+
+    // Prove via SpineAkitaProver + verify via SpineAkitaVerifier.
+    let mut rng = XofRng::from_seed([0x5A; 32]);
+    let mut tp = BinTranscript::new(b"spine-akita-multi");
+    let mut sp =
+        SpineAkitaProver::commit(params.clone(), layout.clone(), table.clone(), b"multi-co", &mut rng, &mut tp)
+            .unwrap();
+    let p_simd = sp.run(&simd_co, &mut rng, &mut tp).unwrap();
+    let p_shout = sp.run(&shout_co, &mut rng, &mut tp).unwrap();
+    let p_chan = sp.run(&chan_co, &mut rng, &mut tp).unwrap();
+    let opening = sp.open(&mut tp).unwrap();
+
+    let sizes = opening.bytes(&params);
+    let wire = opening.to_bytes(&params);
+    eprintln!("SpineAkitaProof bytes = {} ({sizes:?})", wire.len());
+    assert_eq!(&wire[..4], &SPINE_AKITA_MAGIC);
+    assert_eq!(wire.len(), sizes.total());
+    // Compare directly against reference `BinPcs` (`SpineProver`) opening on the identical table.
+    let mut ref_rng = XofRng::from_seed([0x5A; 32]);
+    let mut ref_tp = BinTranscript::new(b"spine-binpcs-ref");
+    let mut ref_sp = dsig_spine::SpineProver::commit(
+        layout.clone(),
+        table.clone(),
+        dsig_binfield::BinTarget::Qrom128,
+        b"multi-co",
+        &mut ref_tp,
+    )
+    .unwrap();
+    let _ = ref_sp.run(&simd_co, &mut ref_rng, &mut ref_tp).unwrap();
+    let _ = ref_sp.run(&shout_co, &mut ref_rng, &mut ref_tp).unwrap();
+    let _ = ref_sp.run(&chan_co, &mut ref_rng, &mut ref_tp).unwrap();
+    let ref_open = ref_sp.open(&mut ref_tp).unwrap();
+    let ref_pcs_bytes = ref_open.pcs.to_bytes().len();
+    eprintln!(
+        "SpineAkitaProof = {} B ({:.2} KiB) vs BinPcs(Qrom128) opening = {} B ({:.2} KiB) | overhead (magic+root+batch+bridge) = {} B",
+        wire.len(),
+        wire.len() as f64 / 1024.0,
+        ref_pcs_bytes,
+        ref_pcs_bytes as f64 / 1024.0,
+        sizes.magic + sizes.root + sizes.batch + sizes.bridge,
+    );
+    assert!(
+        sizes.magic + sizes.root + sizes.batch + sizes.bridge < 5 * 1024,
+        "SpineAkita non-Akita overhead must stay < 5 KiB, got {:?}",
+        sizes
+    );
+    assert!(
+        wire.len() * 2 < ref_pcs_bytes && wire.len() < 64 * 1024,
+        "SpineAkitaProof ({} B) must compress >2x below BinPcs ({ref_pcs_bytes} B) and < 64 KiB ({sizes:?})",
+        wire.len()
+    );
+
+    // Canonical codec roundtrip + malformed rejection.
+    let decoded = SpineAkitaProof::from_bytes(&params, &wire).unwrap();
+    assert_eq!(decoded, opening);
+    assert!(SpineAkitaProof::from_bytes(&params, &wire[..wire.len() - 1]).is_none());
+    let mut trailing = wire.clone();
+    trailing.push(0);
+    assert!(SpineAkitaProof::from_bytes(&params, &trailing).is_none());
+    let mut bad_magic = wire;
+    bad_magic[0] ^= 1;
+    assert!(SpineAkitaProof::from_bytes(&params, &bad_magic).is_none());
+
+    // Honest verification succeeds.
+    let mut tv = BinTranscript::new(b"spine-akita-multi");
+    let mut sv = SpineAkitaVerifier::new(params.clone(), layout.clone(), &decoded.root, b"multi-co", &mut tv).unwrap();
+    sv.run(&simd_co, &p_simd, &mut tv).unwrap();
+    sv.run(&shout_co, &p_shout, &mut tv).unwrap();
+    sv.run(&chan_co, &p_chan, &mut tv).unwrap();
+    sv.finish(&decoded, &mut tv).unwrap();
+
+    // Direct low-level commit_spine_akita / prove_spine_akita / verify_spine_akita roundtrip.
+    let bits = Bits { layout: &layout, words: &table };
+    let mut tp2 = BinTranscript::new(b"spine-akita-direct");
+    let cstate = commit_spine_akita(&params, &bits, &mut rng, &mut tp2).unwrap();
+    let (pr_s, mut claims) = simd_co.prove(&bits, &mut rng, &mut tp2).unwrap();
+    let (pr_sh, c_sh) = shout_co.prove(&bits, &mut rng, &mut tp2).unwrap();
+    let (pr_ch, c_ch) = chan_co.prove(&bits, &mut rng, &mut tp2).unwrap();
+    claims.extend(c_sh);
+    claims.extend(c_ch);
+    let direct_open = prove_spine_akita(&params, &bits, &cstate, &claims, &mut tp2).unwrap();
+    assert!(direct_open.to_bytes(&params).len() * 2 < ref_pcs_bytes && direct_open.to_bytes(&params).len() < 64 * 1024);
+
+    let mut tv2 = BinTranscript::new(b"spine-akita-direct");
+    bind_spine_akita(&params, &direct_open.root, &mut tv2).unwrap();
+    let mut vclaims = simd_co.verify(&layout, &pr_s, &mut tv2).unwrap();
+    vclaims.extend(shout_co.verify(&layout, &pr_sh, &mut tv2).unwrap());
+    vclaims.extend(chan_co.verify(&layout, &pr_ch, &mut tv2).unwrap());
+    verify_spine_akita(&params, &vclaims, &direct_open, &mut tv2).unwrap();
+
+    // Tamper 1: 1-bit witness flip on a SIMD word -> rejected by SimdWordAndCo or opening!
+    let mut bad_table = table.clone();
+    bad_table[layout.word_range(layout.id("simd").unwrap()).start + 3] ^= 1 << 9;
+    let mut tp_bad = BinTranscript::new(b"spine-akita-bad-wit");
+    let mut sp_bad =
+        SpineAkitaProver::commit(params.clone(), layout.clone(), bad_table, b"multi-co", &mut rng, &mut tp_bad)
+            .unwrap();
+    let p_simd_bad = sp_bad.run(&simd_co, &mut rng, &mut tp_bad).unwrap();
+    let p_shout_bad = sp_bad.run(&shout_co, &mut rng, &mut tp_bad).unwrap();
+    let p_chan_res = sp_bad.run(&chan_co, &mut rng, &mut tp_bad);
+    if let Ok(p_chan_bad) = p_chan_res {
+        let open_bad = sp_bad.open(&mut tp_bad).unwrap();
+        let mut tv_bad = BinTranscript::new(b"spine-akita-bad-wit");
+        let mut sv_bad =
+            SpineAkitaVerifier::new(params.clone(), layout.clone(), &open_bad.root, b"multi-co", &mut tv_bad).unwrap();
+        let ok = sv_bad
+            .run(&simd_co, &p_simd_bad, &mut tv_bad)
+            .is_ok()
+            && sv_bad.run(&shout_co, &p_shout_bad, &mut tv_bad).is_ok()
+            && sv_bad.run(&chan_co, &p_chan_bad, &mut tv_bad).is_ok()
+            && sv_bad.finish(&open_bad, &mut tv_bad).is_ok();
+        assert!(!ok, "1-bit witness tamper must be rejected");
+    }
+
+    // Tamper 2: mutate SpineAkitaProof fields (batch, bridge parity, bridge count+2, opening, root) -> rejected!
+    let check_tampered = |mutated: &SpineAkitaProof| -> Result<(), WrapError> {
+        let mut tv_m = BinTranscript::new(b"spine-akita-multi");
+        let mut sv_m =
+            SpineAkitaVerifier::new(params.clone(), layout.clone(), &mutated.root, b"multi-co", &mut tv_m).unwrap();
+        sv_m.run(&simd_co, &p_simd, &mut tv_m).map_err(|_| WrapError::Shape)?;
+        sv_m.run(&shout_co, &p_shout, &mut tv_m).map_err(|_| WrapError::Shape)?;
+        sv_m.run(&chan_co, &p_chan, &mut tv_m).map_err(|_| WrapError::Shape)?;
+        sv_m.finish(mutated, &mut tv_m)
+    };
+
+    let mut bad_batch = opening.clone();
+    bad_batch.batch.value ^= BinExt::ONE;
+    assert!(matches!(check_tampered(&bad_batch), Err(WrapError::Batch(_))));
+
+    let mut bad_parity = opening.clone();
+    bad_parity.bridge.counts[0] += 1;
+    assert_eq!(check_tampered(&bad_parity), Err(WrapError::Bridge(BridgeError::Parity)));
+
+    let max_c = (1i64 << params.bridge_l1) + 2 * BRIDGE_MASK_MAX;
+    let slot = opening.bridge.counts.iter().position(|&c| c + 2 <= max_c).unwrap();
+    let mut bad_even = opening.clone();
+    bad_even.bridge.counts[slot] += 2;
+    assert!(matches!(
+        check_tampered(&bad_even),
+        Err(WrapError::Opening(AkitaVerifyError::SumcheckFinalMismatch))
+    ));
+
+    let mut bad_uv = opening.clone();
+    bad_uv.opening.u_v[0] = bad_uv.opening.u_v[0].add(&Ring71Coeff::one());
+    assert!(matches!(check_tampered(&bad_uv), Err(WrapError::Opening(_))));
+
+    let mut bad_root = opening.clone();
+    bad_root.root.0[0] = bad_root.root.0[0].add(&Ring71Coeff::one());
+    assert!(check_tampered(&bad_root).is_err());
+
+    // Tamper 3: forge a claim value directly into verify_spine_akita -> rejected!
+    let mut bad_claims = vclaims.clone();
+    bad_claims[0].1 ^= BinExt::ONE;
+    let mut tv_fc = BinTranscript::new(b"spine-akita-direct");
+    bind_spine_akita(&params, &direct_open.root, &mut tv_fc).unwrap();
+    let _ = simd_co.verify(&layout, &pr_s, &mut tv_fc).unwrap();
+    let _ = shout_co.verify(&layout, &pr_sh, &mut tv_fc).unwrap();
+    let _ = chan_co.verify(&layout, &pr_ch, &mut tv_fc).unwrap();
+    assert!(matches!(verify_spine_akita(&params, &bad_claims, &direct_open, &mut tv_fc), Err(WrapError::Batch(_))));
 }

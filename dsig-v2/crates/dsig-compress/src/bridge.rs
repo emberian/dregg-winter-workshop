@@ -809,7 +809,7 @@ mod tests {
         for tbit in 0..BIN_BITS {
             if delta.bit(tbit) == 1 {
                 let c = &mut forged.counts[tbit];
-                *c = if *c + 1 <= max_c { *c + 1 } else { *c - 1 };
+                *c = if *c < max_c { *c + 1 } else { *c - 1 };
             }
         }
         let claim = verify_bridge(&r, wrong, l1, &forged, &mut BinTranscript::new(b"bridge-test")).unwrap();

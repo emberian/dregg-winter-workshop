@@ -6,20 +6,22 @@
 //! proof. [`wrap`] commits the same table as an `Akita` bit column instead and replaces the
 //! opening by three steps on one transcript:
 //!
-//! * [`batch`]: the `GF(2^320)` claims on the table (two GKR boundaries and the wiring claim)
-//!   become one claim at a fresh point, by a degree-2 sumcheck;
+//! * [`batch`]: the `GF(2^320)` claims on the table (two GKR boundaries and the wiring claim, or
+//!   arbitrary `dsig-spine` coprocessor claims via [`SpineAkitaProof`]) become one claim at a fresh
+//!   point, by a degree-2 sumcheck;
 //! * [`bridge`]: that claim crosses to `Fp61` as integer counts whose parities are checked in
 //!   `GF(2^320)` and whose values are bound by one linear form on the committed bits;
 //! * the linear form is opened on the `Akita` commitment by
-//!   [`dsig_lattice_pcs::prover::prove_open_linear`], which also proves the column is boolean.
+//!   [`dsig_lattice_pcs::prover::prove_open_linear_with_mask`], which also proves the column is
+//!   boolean.
 //!
 //! [`leanxmss`] is the leanXMSS aggregate over this wrap.
 //!
 //! # What this is and is not
 //!
-//! The inner `Keccak-GKR` and wiring transcripts are shipped as they are: the wrap replaces the
-//! table's polynomial commitment and opening, and does not verify the inner transcript inside
-//! another proof. It is not zero knowledge (see [`wrap`]).
+//! The inner `Keccak-GKR`, coprocessor, and wiring transcripts are shipped as they are: the wrap
+//! replaces the table's polynomial commitment and opening, and does not verify the inner
+//! transcript inside another proof. It is not zero knowledge (see [`wrap`]).
 
 #![deny(warnings)]
 
@@ -34,6 +36,9 @@ pub use bridge::{
     sample_bridge_masks, verify_bridge,
 };
 pub use wrap::{
-    WrapError, WrapParams, WrappedBytes, WrappedProof, prove_wrapped, prove_wrapped_with_rng,
-    verify_wrapped,
+    DEFAULT_SPINE_BRIDGE_L2, SPINE_AKITA_MAGIC, SpineAkitaBytes, SpineAkitaCommitState,
+    SpineAkitaParams, SpineAkitaProof, SpineAkitaProver, SpineAkitaVerifier, WrapError,
+    WrapParams, WrappedBytes, WrappedProof, bind_spine_akita, commit_spine_akita,
+    commit_spine_akita_os, prove_spine_akita, prove_wrapped, prove_wrapped_with_rng,
+    verify_spine_akita, verify_wrapped,
 };

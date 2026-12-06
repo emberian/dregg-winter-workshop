@@ -1,5 +1,5 @@
-//! A committed `Keccak-GKR` whose table opening is one `Ring71` + Outer-Committed `LaBRADOR` +
-//! Exact-`l_2` Tail proof.
+//! A committed `Keccak-GKR` or general `dsig-spine` proof whose table opening is one `Ring71` +
+//! Outer-Committed `LaBRADOR` + Exact-`l_2` Tail proof.
 //!
 //! 1. [`crate::batch`]: all `GF(2^320)` claims on the table become one claim `T~(r) = v`;
 //! 2. [`crate::bridge`]: that claim crosses to `Fp61` via **blinded parity counts**
@@ -19,11 +19,12 @@ use dsig_binfield::{BinExt, BinTranscript};
 use dsig_field::keccak::{RC, State, keccak_f, round};
 use dsig_field::rng::XofRng;
 use dsig_keccak_gkr::{Boundary, GkrError, GkrProof, ROW_VARS, Variant, boundary_words, stacked_boundary_words};
-use dsig_lattice_pcs::commit::{AkitaCommitment, commit_bits_packed_with_mask};
+use dsig_lattice_pcs::commit::{AkitaCommitment, AkitaProverState, commit_bits_packed_with_mask};
 use dsig_lattice_pcs::fold_rel::BridgeMaskClaim;
 use dsig_lattice_pcs::params::{AkitaParams, ColumnKind};
 use dsig_lattice_pcs::prover::{AkitaProof, prove_open_linear_with_mask};
 use dsig_lattice_pcs::verifier::{AkitaVerifyError, verify_open_linear_with_mask};
+use dsig_spine::{Bits, Claim, CoProver, CoVerifier, Layout};
 
 use crate::batch::{BatchError, BatchProof, BinClaim, prove_batch, verify_batch};
 use crate::bridge::{
@@ -39,8 +40,23 @@ pub const CRS_SEED: [u8; 32] = *b"dsig-compress/ring71-crs/v2\0\0\0\0\0";
 /// while halving `bridge::weight_at` (`2^(n - 2)`) so total verification stays `<= 15 ms`.
 pub const DEFAULT_BRIDGE_L2: usize = 2;
 
+/// Default bridge high-bit split for [`SpineAkitaParams::new`]: `l2 = 0` (`320` blinded counts =
+/// `1.40 KiB`), minimizing bridge overhead so `root + batch + bridge` stays `~4.2 KiB` alongside
+/// the `Ring71` `AkitaProof` opening (`~31–36 KiB`, well below `BinPcs`).
+pub const DEFAULT_SPINE_BRIDGE_L2: usize = 0;
+
+/// Canonical 4-byte magic prefix for [`SpineAkitaProof::to_bytes`].
+pub const SPINE_AKITA_MAGIC: [u8; 4] = *b"SPA1";
+
+const LABEL_SPINE_PARAMS: &[u8] = b"dsig-compress/spine-akita/params";
+const LABEL_SPINE_ROOT: &[u8] = b"dsig-compress/spine-akita/root";
+const LABEL_SPINE_OPEN: &[u8] = b"dsig-compress/spine-akita/open";
+const LABEL_SPINE_STATEMENT: &[u8] = b"dsig-compress/spine-akita/statement";
+const LABEL_SPINE_RUN: &[u8] = b"dsig-compress/spine-akita/run";
+
 fn cached_akita(bit_vars: usize, mask_counts: usize) -> Option<Arc<AkitaParams>> {
-    static CACHE: OnceLock<Mutex<HashMap<(usize, usize), Arc<AkitaParams>>>> = OnceLock::new();
+    type AkitaCache = Mutex<HashMap<(usize, usize), Arc<AkitaParams>>>;
+    static CACHE: OnceLock<AkitaCache> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(existing) = cache.lock().unwrap().get(&(bit_vars, mask_counts)).cloned() {
         return Some(existing);
@@ -76,6 +92,11 @@ impl WrapParams {
         Self::for_variant(Variant::Keccak24Checkpointed, instances, DEFAULT_BRIDGE_L2)
     }
 
+    /// Parameters with the default bridge split, for the 12-round `TurboSHAKE` GKR (`RC[12..24]`).
+    pub fn turboshake12(instances: usize) -> Option<Self> {
+        Self::for_variant(Variant::TurboShake12, instances, DEFAULT_BRIDGE_L2)
+    }
+
     /// Parameters for the 24-layer GKR with the bridge sending blinded counts for `2^l2` slices.
     pub fn with_bridge_l2(instances: usize, l2: usize) -> Option<Self> {
         Self::for_variant(Variant::Keccak24, instances, l2)
@@ -88,9 +109,8 @@ impl WrapParams {
         }
         let io_vars = ROW_VARS + instances.trailing_zeros() as usize + 1;
         let bit_vars = match variant {
-            Variant::Keccak24 => io_vars,
+            Variant::Keccak24 | Variant::TurboShake12 => io_vars,
             Variant::Keccak24Checkpointed => io_vars + 1,
-            Variant::TurboShake12 => return None,
         };
         if l2 > bit_vars || crate::bridge::check_split(bit_vars, bit_vars - l2).is_err() {
             return None;
@@ -114,8 +134,10 @@ impl WrapParams {
         } else {
             return Err(WrapError::Shape);
         };
-        let ok = matches!(self.variant, Variant::Keccak24 | Variant::Keccak24Checkpointed)
-            && self.instances.is_power_of_two()
+        let ok = matches!(
+            self.variant,
+            Variant::Keccak24 | Variant::Keccak24Checkpointed | Variant::TurboShake12
+        ) && self.instances.is_power_of_two()
             && self.instances >= 2
             && self.io_vars == io_vars
             && self.bit_vars == bit_vars
@@ -133,7 +155,12 @@ impl WrapParams {
 
     /// Transcript encoding of the parameters.
     pub fn descriptor(&self) -> Vec<u8> {
-        let mut out = vec![self.variant.gkr_rounds() as u8];
+        let variant_tag: u8 = match self.variant {
+            Variant::Keccak24 => 24,
+            Variant::Keccak24Checkpointed => 12,
+            Variant::TurboShake12 => 0x8C,
+        };
+        let mut out = vec![variant_tag];
         for v in [self.instances, self.bit_vars, self.bridge_l1] {
             out.extend_from_slice(&(v as u64).to_le_bytes());
         }
@@ -268,9 +295,8 @@ fn boundary_claims(
 ) -> Result<Vec<BinClaim>, WrapError> {
     let claims = dsig_keccak_gkr::verify(params.variant, params.instances, root_bytes, gkr, t)?;
     let expected: &[Boundary] = match params.variant {
-        Variant::Keccak24 => &[Boundary::Output, Boundary::Input],
+        Variant::Keccak24 | Variant::TurboShake12 => &[Boundary::Output, Boundary::Input],
         Variant::Keccak24Checkpointed => &[Boundary::Output, Boundary::Midpoint, Boundary::Midpoint, Boundary::Input],
-        Variant::TurboShake12 => return Err(WrapError::Shape),
     };
     if claims.len() != expected.len()
         || claims.iter().zip(expected).any(|(c, b)| c.table != *b || c.point.len() + 1 != params.io_vars)
@@ -297,7 +323,14 @@ fn lift_extra(params: &WrapParams, more: Vec<BinClaim>) -> Result<Vec<BinClaim>,
 fn committed_table(params: &WrapParams, inputs: &[State]) -> (Vec<u64>, usize, Vec<State>) {
     let outputs: Vec<State> = dsig_field::par::map_range(inputs.len(), 64, |i| {
         let mut s = inputs[i];
-        keccak_f(&mut s);
+        match params.variant {
+            Variant::TurboShake12 => {
+                for &rc in &RC[12..24] {
+                    round(&mut s, rc);
+                }
+            }
+            Variant::Keccak24 | Variant::Keccak24Checkpointed => keccak_f(&mut s),
+        }
         s
     });
     let mut table = stacked_boundary_words(inputs, &outputs);
@@ -316,8 +349,9 @@ fn committed_table(params: &WrapParams, inputs: &[State]) -> (Vec<u64>, usize, V
     (table, io_words, outputs)
 }
 
-/// Prove `Keccak-f[1600]` on `inputs` using fresh cryptographic randomness from the OS CSPRNG
-/// (`XofRng::from_os()`) for both commitment blinders and blinded bridge parity masks.
+/// Prove `Keccak-f[1600]` (or 12-round `TurboSHAKE`) on `inputs` using fresh cryptographic
+/// randomness from the OS CSPRNG (`XofRng::from_os()`) for both commitment blinders and blinded
+/// bridge parity masks.
 pub fn prove_wrapped<X, E: From<WrapError>>(
     params: &WrapParams,
     variant: Variant,
@@ -361,9 +395,9 @@ pub fn prove_wrapped_with_rng<X, E: From<WrapError>>(
     let (more, x) = extra(t, &stacked[..io_words], &outputs)?;
     claims.extend(lift_extra(params, more).map_err(E::from)?);
 
-    let (batch, point) = prove_batch(&stacked, &claims, t).map_err(|e| WrapError::from(e).into())?;
+    let (batch, point) = prove_batch(&stacked, &claims, t).map_err(WrapError::from)?;
     let (bridge, form) = prove_bridge_with_masks(&stacked, &point, params.bridge_l1, &state.mask_raw, t)
-        .map_err(|e| WrapError::from(e).into())?;
+        .map_err(WrapError::from)?;
     let mc = BridgeMaskClaim { eta_powers: &form.eta_powers, mask_eval: form.mask_eval };
     let (value, opening) = prove_open_linear_with_mask(&params.akita, &state, &form, Some(mc), t.inner_mut())
         .map_err(|e| E::from(WrapError::Proving(e)))?;
@@ -388,9 +422,9 @@ pub fn verify_wrapped<E: From<WrapError>>(
     let mut claims = boundary_claims(params, &root_bytes, &proof.gkr, t).map_err(E::from)?;
     claims.extend(lift_extra(params, extra(t)?).map_err(E::from)?);
 
-    let (point, value) = verify_batch(&claims, &proof.batch, t).map_err(|e| WrapError::from(e).into())?;
+    let (point, value) = verify_batch(&claims, &proof.batch, t).map_err(WrapError::from)?;
     let form =
-        verify_bridge(&point, value, params.bridge_l1, &proof.bridge, t).map_err(|e| WrapError::from(e).into())?;
+        verify_bridge(&point, value, params.bridge_l1, &proof.bridge, t).map_err(WrapError::from)?;
     let mc = BridgeMaskClaim { eta_powers: &form.eta_powers, mask_eval: form.mask_eval };
     verify_open_linear_with_mask(
         &params.akita,
@@ -404,4 +438,360 @@ pub fn verify_wrapped<E: From<WrapError>>(
         t.inner_mut(),
     )
     .map_err(|e| WrapError::Opening(e).into())
+}
+
+// ------------------------------------------------------------------------------------------------
+// Generalized `dsig-spine` outer Akita wrap (`SpineAkitaParams` / `SpineAkitaProof`)
+// ------------------------------------------------------------------------------------------------
+
+/// Public parameters for compressing arbitrary `dsig-spine` multilinear claims on a `2^bit_vars`-bit
+/// table into one `Ring71` `AkitaProof` opening.
+#[derive(Clone)]
+pub struct SpineAkitaParams {
+    pub bit_vars: usize,
+    /// Low index bits summed over by the parity bridge (`bridge_l2 = bit_vars - bridge_l1`).
+    pub bridge_l1: usize,
+    /// Cached transparent `Ring71` PCS parameters (shared across calls via `OnceLock`).
+    pub akita: Arc<AkitaParams>,
+}
+
+impl SpineAkitaParams {
+    /// Build parameters for a `2^bit_vars`-bit table using [`DEFAULT_SPINE_BRIDGE_L2`] (`l2 = 0`).
+    pub fn new(bit_vars: usize) -> Option<Self> {
+        Self::with_bridge_l2(bit_vars, DEFAULT_SPINE_BRIDGE_L2)
+    }
+
+    /// Build parameters directly from a `dsig-spine` [`Layout`].
+    pub fn for_layout(layout: &Layout) -> Option<Self> {
+        Self::new(layout.bit_vars())
+    }
+
+    /// Build parameters with explicit bridge slice count `2^l2` (`320 * 2^l2` blinded counts).
+    pub fn with_bridge_l2(bit_vars: usize, l2: usize) -> Option<Self> {
+        if l2 > bit_vars || crate::bridge::check_split(bit_vars, bit_vars - l2).is_err() {
+            return None;
+        }
+        let mask_counts = BIN_BITS << l2;
+        let akita = cached_akita(bit_vars, mask_counts)?;
+        Some(Self { bit_vars, bridge_l1: bit_vars - l2, akita })
+    }
+
+    pub fn bridge_l2(&self) -> usize {
+        self.bit_vars - self.bridge_l1
+    }
+
+    /// Check that all public fields are consistent with [`Self::with_bridge_l2`].
+    pub fn check(&self) -> Result<(), WrapError> {
+        let expected_masks =
+            if self.bridge_l1 <= self.bit_vars && self.bit_vars - self.bridge_l1 <= crate::bridge::MAX_BRIDGE_L2 {
+                BIN_BITS << (self.bit_vars - self.bridge_l1)
+            } else {
+                return Err(WrapError::Shape);
+            };
+        let ok = crate::bridge::check_split(self.bit_vars, self.bridge_l1).is_ok()
+            && self.akita.shape.num_vars == self.bit_vars
+            && self.akita.shape.leaf_limbs == 1
+            && self.akita.shape.mask_counts == expected_masks
+            && self.akita.crs_seed == CRS_SEED;
+        if ok { Ok(()) } else { Err(WrapError::Shape) }
+    }
+
+    /// Canonical transcript encoding of the spine Akita parameters.
+    pub fn descriptor(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + 16 + 64);
+        out.extend_from_slice(&SPINE_AKITA_MAGIC);
+        out.extend_from_slice(&(self.bit_vars as u64).to_le_bytes());
+        out.extend_from_slice(&(self.bridge_l1 as u64).to_le_bytes());
+        out.extend_from_slice(&self.akita.transcript_descriptor());
+        out
+    }
+}
+
+/// Prover commitment state returned by [`commit_spine_akita`] and consumed by [`prove_spine_akita`].
+pub struct SpineAkitaCommitState {
+    pub state: AkitaProverState,
+}
+
+impl SpineAkitaCommitState {
+    pub fn root(&self) -> &AkitaCommitment {
+        &self.state.root
+    }
+}
+
+/// Byte breakdown of a serialized [`SpineAkitaProof`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpineAkitaBytes {
+    pub magic: usize,
+    pub root: usize,
+    pub batch: usize,
+    pub bridge: usize,
+    pub opening: usize,
+}
+
+impl SpineAkitaBytes {
+    pub fn total(&self) -> usize {
+        self.magic + self.root + self.batch + self.bridge + self.opening
+    }
+}
+
+/// Compressed `Ring71` Akita opening discharging an arbitrary slice of `dsig-spine` [`Claim`]s.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpineAkitaProof {
+    pub root: AkitaCommitment,
+    pub batch: BatchProof,
+    pub bridge: BridgeProof,
+    pub opening: AkitaProof,
+}
+
+impl SpineAkitaProof {
+    pub fn bytes(&self, params: &SpineAkitaParams) -> SpineAkitaBytes {
+        SpineAkitaBytes {
+            magic: SPINE_AKITA_MAGIC.len(),
+            root: params.akita.commit_wire_bytes(),
+            batch: self.batch.byte_len(),
+            bridge: BridgeProof::byte_len_for(params.bridge_l1, params.bridge_l2()),
+            opening: self.opening.wire_bytes(),
+        }
+    }
+
+    /// Canonical binary encoding: `b"SPA1" | root | batch | bridge | opening`.
+    pub fn to_bytes(&self, params: &SpineAkitaParams) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.bytes(params).total());
+        out.extend_from_slice(&SPINE_AKITA_MAGIC);
+        out.extend_from_slice(&self.root.to_wire_bytes());
+        out.extend_from_slice(&self.batch.to_bytes());
+        out.extend_from_slice(&self.bridge.to_bytes(params.bridge_l1));
+        out.extend_from_slice(&self.opening.to_bytes());
+        out
+    }
+
+    /// Decode a canonical [`SpineAkitaProof`]; returns `None` on bad magic, invalid params,
+    /// truncation, or trailing bytes.
+    pub fn from_bytes(params: &SpineAkitaParams, bytes: &[u8]) -> Option<Self> {
+        params.check().ok()?;
+        let (magic, rest) = bytes.split_at_checked(SPINE_AKITA_MAGIC.len())?;
+        if magic != SPINE_AKITA_MAGIC {
+            return None;
+        }
+        let (root, rest) = rest.split_at_checked(params.akita.commit_wire_bytes())?;
+        let root = AkitaCommitment::from_wire_bytes(params.akita.shape.kappa_0, root)?;
+        let (batch, rest) = rest.split_at_checked((2 * params.bit_vars + 1) * dsig_binfield::BIN_EXT_BYTES)?;
+        let batch = BatchProof::from_bytes(params.bit_vars, batch)?;
+        let (bridge, rest) = rest.split_at_checked(BridgeProof::byte_len_for(params.bridge_l1, params.bridge_l2()))?;
+        let bridge = BridgeProof::from_bytes(params.bridge_l1, params.bridge_l2(), bridge)?;
+        let opening = AkitaProof::from_bytes(&params.akita, ColumnKind::Bit, rest)?;
+        Some(Self { root, batch, bridge, opening })
+    }
+}
+
+/// Commit a `dsig-spine` [`Bits`] table under [`SpineAkitaParams`] using `rng` and bind the
+/// parameters and commitment root into `t` before any coprocessor runs.
+pub fn commit_spine_akita(
+    params: &SpineAkitaParams,
+    table: &Bits<'_>,
+    rng: &mut XofRng,
+    t: &mut BinTranscript,
+) -> Result<SpineAkitaCommitState, WrapError> {
+    params.check()?;
+    if table.layout.bit_vars() != params.bit_vars || table.words.len() != table.layout.words() {
+        return Err(WrapError::Shape);
+    }
+    let mut blinder_seed = [0u8; 32];
+    rng.fill(&mut blinder_seed);
+    let masks = sample_bridge_masks(params.bridge_l2(), rng);
+    let state = commit_bits_packed_with_mask(&params.akita, table.words, masks, blinder_seed);
+    t.absorb(LABEL_SPINE_PARAMS, &params.descriptor());
+    t.absorb(LABEL_SPINE_ROOT, &state.root.to_wire_bytes());
+    Ok(SpineAkitaCommitState { state })
+}
+
+/// [`commit_spine_akita`] seeded from the OS CSPRNG (`XofRng::from_os()`).
+pub fn commit_spine_akita_os(
+    params: &SpineAkitaParams,
+    table: &Bits<'_>,
+    t: &mut BinTranscript,
+) -> Result<SpineAkitaCommitState, WrapError> {
+    let mut rng = XofRng::from_os().expect("OS CSPRNG unavailable");
+    commit_spine_akita(params, table, &mut rng, t)
+}
+
+/// Verifier-side binding matching [`commit_spine_akita`]: call before running coprocessor verifiers.
+pub fn bind_spine_akita(
+    params: &SpineAkitaParams,
+    root: &AkitaCommitment,
+    t: &mut BinTranscript,
+) -> Result<(), WrapError> {
+    params.check()?;
+    if root.0.len() != params.akita.shape.kappa_0 {
+        return Err(WrapError::Shape);
+    }
+    t.absorb(LABEL_SPINE_PARAMS, &params.descriptor());
+    t.absorb(LABEL_SPINE_ROOT, &root.to_wire_bytes());
+    Ok(())
+}
+
+/// Discharge an arbitrary non-empty slice of `dsig-spine` [`Claim`]s against a committed
+/// [`SpineAkitaCommitState`] on the shared [`BinTranscript`].
+pub fn prove_spine_akita(
+    params: &SpineAkitaParams,
+    table: &Bits<'_>,
+    commit: &SpineAkitaCommitState,
+    claims: &[Claim],
+    t: &mut BinTranscript,
+) -> Result<SpineAkitaProof, WrapError> {
+    params.check()?;
+    if table.layout.bit_vars() != params.bit_vars
+        || table.words.len() != table.layout.words()
+        || commit.state.root.0.len() != params.akita.shape.kappa_0
+        || claims.is_empty()
+        || claims.iter().any(|(z, _)| z.len() != params.bit_vars)
+    {
+        return Err(WrapError::Shape);
+    }
+    t.absorb(LABEL_SPINE_OPEN, &params.descriptor());
+    t.absorb(LABEL_SPINE_OPEN, &commit.state.root.to_wire_bytes());
+    let (batch, point) = prove_batch(table.words, claims, t)?;
+    let (bridge, form) = prove_bridge_with_masks(table.words, &point, params.bridge_l1, &commit.state.mask_raw, t)?;
+    let mc = BridgeMaskClaim { eta_powers: &form.eta_powers, mask_eval: form.mask_eval };
+    let (value, opening) = prove_open_linear_with_mask(&params.akita, &commit.state, &form, Some(mc), t.inner_mut())
+        .map_err(WrapError::Proving)?;
+    debug_assert_eq!(value, form.value);
+    Ok(SpineAkitaProof { root: commit.state.root.clone(), batch, bridge, opening })
+}
+
+/// Verify a [`SpineAkitaProof`] discharging `claims` on the shared [`BinTranscript`].
+pub fn verify_spine_akita(
+    params: &SpineAkitaParams,
+    claims: &[Claim],
+    proof: &SpineAkitaProof,
+    t: &mut BinTranscript,
+) -> Result<(), WrapError> {
+    params.check()?;
+    if claims.is_empty()
+        || proof.root.0.len() != params.akita.shape.kappa_0
+        || claims.iter().any(|(z, _)| z.len() != params.bit_vars)
+    {
+        return Err(WrapError::Shape);
+    }
+    t.absorb(LABEL_SPINE_OPEN, &params.descriptor());
+    t.absorb(LABEL_SPINE_OPEN, &proof.root.to_wire_bytes());
+    let (point, value) = verify_batch(claims, &proof.batch, t)?;
+    let form = verify_bridge(&point, value, params.bridge_l1, &proof.bridge, t)?;
+    let mc = BridgeMaskClaim { eta_powers: &form.eta_powers, mask_eval: form.mask_eval };
+    verify_open_linear_with_mask(
+        &params.akita,
+        &proof.root,
+        &form,
+        form.value,
+        ColumnKind::Bit,
+        None,
+        Some(mc),
+        &proof.opening,
+        t.inner_mut(),
+    )
+    .map_err(WrapError::Opening)
+}
+
+/// High-level `dsig-spine` prover driver backed by [`SpineAkitaProof`] instead of `BinPcs`.
+pub struct SpineAkitaProver {
+    params: SpineAkitaParams,
+    layout: Layout,
+    words: Vec<u64>,
+    commit: SpineAkitaCommitState,
+    claims: Vec<Claim>,
+    runs: usize,
+}
+
+impl SpineAkitaProver {
+    /// Commit `words` (length `layout.words()`), bind `statement` and the Akita root into `t`.
+    pub fn commit(
+        params: SpineAkitaParams,
+        layout: Layout,
+        words: Vec<u64>,
+        statement: &[u8],
+        rng: &mut XofRng,
+        t: &mut BinTranscript,
+    ) -> Result<Self, WrapError> {
+        if layout.bit_vars() != params.bit_vars || words.len() != layout.words() {
+            return Err(WrapError::Shape);
+        }
+        t.absorb(LABEL_SPINE_STATEMENT, statement);
+        let bits = Bits { layout: &layout, words: &words };
+        let commit = commit_spine_akita(&params, &bits, rng, t)?;
+        Ok(Self { params, layout, words, commit, claims: Vec::new(), runs: 0 })
+    }
+
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    pub fn root(&self) -> &AkitaCommitment {
+        self.commit.root()
+    }
+
+    /// Run a transparent `dsig-spine` coprocessor on the shared table and record its claims.
+    pub fn run<C: CoProver>(&mut self, co: &C, rng: &mut XofRng, t: &mut BinTranscript) -> Result<C::Proof, C::Error> {
+        t.absorb(LABEL_SPINE_RUN, &(self.runs as u64).to_le_bytes());
+        self.runs += 1;
+        let bits = Bits { layout: &self.layout, words: &self.words };
+        let (proof, claims) = co.prove(&bits, rng, t)?;
+        self.claims.extend(claims);
+        Ok(proof)
+    }
+
+    /// Append additional externally produced claims (for example from a wiring check).
+    pub fn push_claims(&mut self, claims: impl IntoIterator<Item = Claim>) {
+        self.claims.extend(claims);
+    }
+
+    /// Discharge all collected claims into one compressed [`SpineAkitaProof`].
+    pub fn open(self, t: &mut BinTranscript) -> Result<SpineAkitaProof, WrapError> {
+        let bits = Bits { layout: &self.layout, words: &self.words };
+        prove_spine_akita(&self.params, &bits, &self.commit, &self.claims, t)
+    }
+}
+
+/// High-level `dsig-spine` verifier driver matching [`SpineAkitaProver`].
+pub struct SpineAkitaVerifier {
+    params: SpineAkitaParams,
+    layout: Layout,
+    claims: Vec<Claim>,
+    runs: usize,
+}
+
+impl SpineAkitaVerifier {
+    /// Bind `statement` and `root` into `t` before running coprocessor verifiers.
+    pub fn new(
+        params: SpineAkitaParams,
+        layout: Layout,
+        root: &AkitaCommitment,
+        statement: &[u8],
+        t: &mut BinTranscript,
+    ) -> Result<Self, WrapError> {
+        if layout.bit_vars() != params.bit_vars {
+            return Err(WrapError::Shape);
+        }
+        t.absorb(LABEL_SPINE_STATEMENT, statement);
+        bind_spine_akita(&params, root, t)?;
+        Ok(Self { params, layout, claims: Vec::new(), runs: 0 })
+    }
+
+    /// Verify one transparent coprocessor proof and record its returned claims.
+    pub fn run<C: CoVerifier>(&mut self, co: &C, proof: &C::Proof, t: &mut BinTranscript) -> Result<(), C::Error> {
+        t.absorb(LABEL_SPINE_RUN, &(self.runs as u64).to_le_bytes());
+        self.runs += 1;
+        let claims = co.verify(&self.layout, proof, t)?;
+        self.claims.extend(claims);
+        Ok(())
+    }
+
+    /// Append additional externally verified claims.
+    pub fn push_claims(&mut self, claims: impl IntoIterator<Item = Claim>) {
+        self.claims.extend(claims);
+    }
+
+    /// Verify `opening` against every recorded claim.
+    pub fn finish(self, opening: &SpineAkitaProof, t: &mut BinTranscript) -> Result<(), WrapError> {
+        verify_spine_akita(&self.params, &self.claims, opening, t)
+    }
 }
