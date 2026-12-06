@@ -1217,8 +1217,8 @@ mod tests {
                 inputs[control + 64] = true; // The checked input state has ok = 1.
                 let (a, b) = (actual.eval(&inputs), expected.eval(&inputs));
                 // Both lowerings copy the output port words into the last input-width wires.
-                let aw = a[a.len() - inputs.len()..].chunks_exact(64);
-                let bw = b[b.len() - inputs.len()..].chunks_exact(64);
+                let aw = a[a.len() - inputs.len()..].as_chunks::<64>().0.iter();
+                let bw = b[b.len() - inputs.len()..].as_chunks::<64>().0.iter();
                 for (i, (aw, bw)) in aw.zip(bw).enumerate() {
                     if i == Shape::new(len, 131).unwrap().v_result() {
                         // The glue collapses a nonzero Lean mismatch word to one bit.

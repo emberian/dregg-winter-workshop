@@ -235,6 +235,9 @@ struct PoolCircuitMeta {
 
 /// The binary half for one statement shape, public prefix, and RP ID hash (either pinned-key
 /// `SHA-256(COSE_Key || blind)` mode or anonymous `D`-level `sol_blake3` Merkle-pool mode).
+/// `(fixed_wires, output_claims, shared_p256_forms)` for one passkey statement instance.
+pub type VoleInstance = (Vec<(u32, bool)>, Vec<(Lin, bool)>, Vec<Lin>);
+
 pub struct VoleSystem {
     sched: Schedule,
     prefix: Vec<u8>,
@@ -544,14 +547,12 @@ impl VoleSystem {
         // 5. Collect constant claims and P-256 shared `(qx, qy, e)` forms.
         let reads_p256: Vec<Word> = sched.reads(CALL_P256).into_iter().map(|(_, e)| mem[e.cell()].clone()).collect();
         let mut const_claims = Vec::new();
-        for d in 0..(64 * cdj_skip_blocks) {
-            let byte = prefix[d];
+        for (d, &byte) in prefix.iter().enumerate().take(64 * cdj_skip_blocks) {
             for j in 0..8 {
                 const_claims.push((Self::read_bit(&reads_cdj, d, j).clone(), (byte >> j) & 1 == 1));
             }
         }
-        for d in 0..sh.prefix_len {
-            let byte = prefix[d];
+        for (d, &byte) in prefix.iter().enumerate().take(sh.prefix_len) {
             for j in 0..8 {
                 const_claims.push((Self::read_bit(&reads_json, d, j).clone(), (byte >> j) & 1 == 1));
             }
@@ -859,7 +860,7 @@ impl VoleSystem {
     pub fn try_instance(
         &self,
         stmt: &Statement,
-    ) -> Result<(Vec<(u32, bool)>, Vec<(Lin, bool)>, Vec<Lin>), PasskeyError> {
+    ) -> Result<VoleInstance, PasskeyError> {
         if self.pool.is_some() {
             return Err(PasskeyError::Rejected {
                 coprocessor: "mode",
@@ -879,7 +880,7 @@ impl VoleSystem {
 
     /// The fixed wires and claims of `stmt` in pinned-key mode, and the forms of the bits shared
     /// with P-256: `x`, `y`, `e`, each [`SHARED_NUMBER_BITS`] bits, least significant first.
-    pub fn instance(&self, stmt: &Statement) -> (Vec<(u32, bool)>, Vec<(Lin, bool)>, Vec<Lin>) {
+    pub fn instance(&self, stmt: &Statement) -> VoleInstance {
         self.try_instance(stmt)
             .expect("use instance_pool for anonymous-pool VoleSystem")
     }
@@ -890,7 +891,7 @@ impl VoleSystem {
         &self,
         stmt: &Statement,
         pool_stmt: &PoolStatement,
-    ) -> Result<(Vec<(u32, bool)>, Vec<(Lin, bool)>, Vec<Lin>), PasskeyError> {
+    ) -> Result<VoleInstance, PasskeyError> {
         let Some(pm) = &self.pool else {
             return Err(PasskeyError::Rejected {
                 coprocessor: "pool-statement",

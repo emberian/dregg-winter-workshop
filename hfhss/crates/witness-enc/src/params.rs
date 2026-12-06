@@ -84,10 +84,10 @@ impl Params {
 
     pub fn validate(&self) -> Result<()> {
         let d = self.ring_degree;
-        ensure!(d.is_power_of_two() && d >= 2 && d <= 1 << 12, "ring degree must be a power of two in [2, 4096]");
+        ensure!(d.is_power_of_two() && (2..=1 << 12).contains(&d), "ring degree must be a power of two in [2, 4096]");
         ensure!(self.rows >= 1 && self.rows <= 1 << 12, "rows");
         let n = self.n();
-        ensure!(n % 2 == 0, "n must be even");
+        ensure!(n.is_multiple_of(2), "n must be even");
         ensure!(self.left_legs >= 1 && self.right_legs >= 1, "legs");
         ensure!(self.left_legs.checked_mul(self.right_legs) == Some(n / 2), "K1 K2 must equal n / 2");
         ensure!(qm1_div(2 * d as u64).1 && qm1_div(n as u64).1, "2 d_R and n must divide q - 1");
@@ -100,9 +100,9 @@ impl Params {
         let mut m = n;
         let mut r = 2;
         while m > 1 {
-            if m % r == 0 {
+            if m.is_multiple_of(r) {
                 ensure!(c0.pow(qm1_div(r as u64).0) != Fr::one(), "T^n - c0 is reducible: c0 is a {r}-th power");
-                while m % r == 0 {
+                while m.is_multiple_of(r) {
                     m /= r;
                 }
             }

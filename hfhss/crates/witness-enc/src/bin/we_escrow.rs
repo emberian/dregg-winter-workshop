@@ -21,7 +21,9 @@ use witness_enc::escrow::{batch_bytes, build, leaf_hash, levels, path, Evidence,
 use witness_enc::params::{ciphertext_bytes, Params};
 use witness_enc::scheme::{decrypt, decrypt_forced, encrypt, DecryptOptions, Outcome};
 
-fn tree(node: NodeHash, depth: usize, samples: usize, bad: u64) -> (Statement, Vec<Vec<Sample>>, Vec<Vec<[u8; 32]>>) {
+type EscrowTree = (Statement, Vec<Vec<Sample>>, Vec<Vec<[u8; 32]>>);
+
+fn tree(node: NodeHash, depth: usize, samples: usize, bad: u64) -> EscrowTree {
     let mut rng = OsRng;
     let mut batches: Vec<Vec<Sample>> = (0..1u64 << depth)
         .map(|_| {

@@ -52,7 +52,8 @@ pub const BLAKE3_KEYED_ROOT_FLAGS: u32 = CHUNK_START | CHUNK_END | ROOT | KEYED_
 /// * `id_leaf = BLAKE3_KEYED(K_IDLEAF, pk_hash || nk)`,
 /// * `chan_nym = BLAKE3_KEYED(K_CHANYM, nk || channel_pda)`,
 /// * `nullifier = BLAKE3_KEYED(K_NULLIF, nk || ticket_nonce)`,
-/// bound to `pool_id` and `depth`.
+///
+/// Bound to `pool_id` and `depth`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PoolStatement {
     /// Merkle tree depth `D` (`1..=MAX_POOL_DEPTH`; production default `20`, fast `10`).

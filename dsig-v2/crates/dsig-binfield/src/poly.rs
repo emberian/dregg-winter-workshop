@@ -11,15 +11,17 @@ pub use dsig_field::poly::{
 
 use dsig_field::par;
 
-use crate::ext::{BinExt, mul_add_slice};
+use crate::ext::{BinExt, dot, fold_gf64_slice, mul_add_slice};
 use crate::gf64::GF2_64;
 
 /// Fold variable 0 of a `GF2_64` table into `BinExt` at `r`.
 pub fn fold_gf64(v: &[GF2_64], r: BinExt) -> Vec<BinExt> {
-    par::map_range(v.len() / 2, 1 << 13, |j| {
-        let (lo, hi) = (v[2 * j], v[2 * j + 1]);
-        BinExt::from_gf64(lo) ^ r.mul_gf64(lo ^ hi)
-    })
+    let half = v.len() / 2;
+    let mut out = vec![BinExt::ZERO; half];
+    par::for_each_chunk_mut(&mut out, 1 << 13, |off, chunk| {
+        fold_gf64_slice(&v[2 * off..2 * (off + chunk.len())], r, chunk);
+    });
+    out
 }
 
 /// Multilinear extension of a `GF2_64` table at `point`.
@@ -57,39 +59,40 @@ pub fn mle_eval_bits(words: &[u64], point: &[BinExt]) -> BinExt {
         }
     }
     let eq_hi = eq_table(&point[6..]);
+    const CHUNK: usize = 64;
+    let blocks = words.len().div_ceil(CHUNK);
     par::fold_range(
-        words.len(),
-        1 << 11,
+        blocks,
+        32,
         || BinExt::ZERO,
-        |acc, idx| {
-            let w = words[idx];
-            if w == 0 {
-                return acc;
+        |acc, blk| {
+            let lo = blk * CHUNK;
+            let hi = (lo + CHUNK).min(words.len());
+            let mut s_buf = [BinExt::ZERO; CHUNK];
+            let mut e_buf = [BinExt::ZERO; CHUNK];
+            let mut count = 0usize;
+            for idx in lo..hi {
+                let w = words[idx];
+                if w == 0 {
+                    continue;
+                }
+                let bytes = w.to_le_bytes();
+                let mut v = lut[0][bytes[0] as usize];
+                for b in 1..8 {
+                    v ^= lut[b][bytes[b] as usize];
+                }
+                s_buf[count] = v;
+                e_buf[count] = eq_hi[idx];
+                count += 1;
             }
-            let bytes = w.to_le_bytes();
-            let mut s = BinExt::ZERO;
-            for b in 0..8 {
-                s ^= lut[b][bytes[b] as usize];
-            }
-            acc ^ (s * eq_hi[idx])
+            if count == 0 { acc } else { acc ^ dot(&s_buf[..count], &e_buf[..count]) }
         },
         |a, b| a ^ b,
     )
 }
 
 fn for_each_block_mut<T: Send>(data: &mut [T], block: usize, min_len: usize, f: impl Fn(&mut [T]) + Sync) {
-    let blocks = data.len() / block;
-    let per = blocks.div_ceil(par::threads()).max(min_len.div_ceil(block)).max(1);
-    if per >= blocks {
-        f(data);
-        return;
-    }
-    std::thread::scope(|s| {
-        for part in data.chunks_mut(per * block) {
-            let f = &f;
-            s.spawn(move || f(part));
-        }
-    });
+    par::for_each_aligned_chunk_mut(data, block, min_len.div_ceil(block).max(1), |_, part| f(part));
 }
 
 /// In-place binary Möbius (= zeta) transform over `{0, 1}^k`: pure `u64` XORs.

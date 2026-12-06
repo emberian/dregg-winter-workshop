@@ -16,8 +16,8 @@
 
 use dsig_binfield::{BinExt, BinTranscript};
 use dsig_field::rng::XofRng;
-use dsig_binfield::poly::{eq_eval, eq_table};
-use dsig_field::sumcheck::{prove_multivariate_with, transcript_channel, verify_rounds};
+use dsig_binfield::poly::{eq_eval, eq_table, fold};
+use dsig_field::sumcheck::verify_rounds;
 use dsig_keccak_gkr::{Boundary, ROW_VARS, WORDS_PER_STATE};
 pub use dsig_keccak_gkr::{GkrError, GkrProof, State, Variant};
 
@@ -57,7 +57,7 @@ impl KeccakCo {
     }
 
     fn claims(&self, layout: &Layout, proof: &GkrProof, t: &mut BinTranscript) -> Result<Vec<Claim>, GkrError> {
-        if !self.instances.is_power_of_two() || layout.segment(self.seg).vars != Self::vars(self.instances) {
+        if !self.instances.is_power_of_two() || layout.segments().get(self.seg.0).is_none_or(|s| s.vars != Self::vars(self.instances)) {
             return Err(GkrError::InstanceCount);
         }
         let boundary = dsig_keccak_gkr::verify(self.variant, self.instances, STATEMENT, proof, t)?;
@@ -73,7 +73,7 @@ impl CoProver for KeccakCo {
     /// derives, so an `Output` half that is not the permutation of the inputs yields a claim
     /// that is false of the table.
     fn prove(&self, table: &Bits<'_>, _rng: &mut XofRng, t: &mut BinTranscript) -> Result<(GkrProof, Vec<Claim>), GkrError> {
-        if !self.instances.is_power_of_two() || table.layout.segment(self.seg).vars != Self::vars(self.instances) {
+        if !self.instances.is_power_of_two() || table.layout.segments().get(self.seg.0).is_none_or(|s| s.vars != Self::vars(self.instances)) {
             return Err(GkrError::InstanceCount);
         }
         if self.variant == Variant::Keccak24Checkpointed {
@@ -306,17 +306,62 @@ impl CoProver for KeccakSponge1BlockCo {
         let et_i = eq_table(&tau_i);
         let mut w = Vec::with_capacity(input.len() * 64);
         for &ei in &et_i {
-            w.extend(wb.iter().map(|&x| ei * x));
+            let start = w.len();
+            w.resize(start + wb.len(), BinExt::ZERO);
+            dsig_binfield::ext::scale_slice(ei, &wb, &mut w[start..]);
         }
-        let bits = input.iter().flat_map(|&word| (0..64).map(move |j| BinExt::from_bit((word >> j) & 1 == 1))).collect();
-        let mut pad_rounds = Vec::with_capacity(ROW_VARS + self.log_instances());
-        let (rho, fin) = prove_multivariate_with(
-            vec![w, bits],
-            2,
-            |v: &[BinExt]| v[0] * v[1],
-            transcript_channel(t.inner_mut(), LABEL_PAD_ROUND, &mut pad_rounds),
-        );
-        let pad_value = fin[1];
+        // Bit-packed round 0 + SIMD `pair_products_c02` for rounds `1..vars` (avoids 40x bit expansion).
+        let vars = ROW_VARS + self.log_instances();
+        let mut pad_rounds = Vec::with_capacity(vars);
+        let mut rho = Vec::with_capacity(vars);
+        let mut claim = self.pad_target(&wb);
+        // Round 0 directly over packed `u64` words of `input`:
+        let (mut c0, mut c2) = (BinExt::ZERO, BinExt::ZERO);
+        for (wi, &word) in input.iter().enumerate() {
+            let base = wi * 64;
+            for p in 0..32usize {
+                let b0 = (word >> (2 * p)) & 1;
+                let b1 = (word >> (2 * p + 1)) & 1;
+                if b0 != 0 {
+                    c0 ^= w[base + 2 * p];
+                }
+                if (b0 ^ b1) != 0 {
+                    c2 ^= w[base + 2 * p] ^ w[base + 2 * p + 1];
+                }
+            }
+        }
+        let send_round = |c0: BinExt, c2: BinExt, claim: &mut BinExt, tr: &mut BinTranscript, out: &mut Vec<Vec<BinExt>>| -> BinExt {
+            let c1 = *claim ^ c2;
+            let g2 = c0 ^ (c1 ^ c2.mul_x()).mul_x();
+            let msg = vec![c0, g2];
+            tr.absorb_ext(LABEL_PAD_ROUND, &msg);
+            let r = tr.challenge_ext();
+            *claim = c0 ^ (r * (c1 ^ (r * c2)));
+            out.push(msg);
+            r
+        };
+        let r0 = send_round(c0, c2, &mut claim, t, &mut pad_rounds);
+        rho.push(r0);
+        let folded = [BinExt::ZERO, BinExt::ONE ^ r0, r0, BinExt::ONE];
+        let mut m: Vec<BinExt> = Vec::with_capacity(input.len() * 32);
+        for &word in input {
+            for p in 0..32usize {
+                m.push(folded[((word >> (2 * p)) & 3) as usize]);
+            }
+        }
+        w = fold(&w, r0);
+        for _ in 1..vars {
+            let [rc0, rc2] = if w.len() >= 1 << 12 {
+                dsig_field::sumcheck::quadratic_message(&w, &m)
+            } else {
+                dsig_binfield::ext::pair_products_c02(&w, &m)
+            };
+            let rk = send_round(rc0, rc2, &mut claim, t, &mut pad_rounds);
+            rho.push(rk);
+            w = fold(&w, rk);
+            m = fold(&m, rk);
+        }
+        let pad_value = m[0];
         t.absorb_ext(LABEL_PAD_VALUE, &[pad_value]);
         claims.push(self.pad_claim(table.layout, &rho, pad_value));
         Ok((SpongeProof { gkr, pad_rounds, pad_value }, claims))

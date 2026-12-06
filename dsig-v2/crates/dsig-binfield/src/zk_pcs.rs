@@ -62,7 +62,7 @@ use dsig_field::par;
 use crate::ext::BinExt;
 use crate::gf64::GF2_64;
 use crate::merkle::{MerkleTree, hash_leaf_ext, hash_leaves, root_from_opening};
-use crate::pcs::{BinPcsError, BinPcsParams, FINAL_VARS, PhiLut, powers_alpha, ring_tensor};
+use crate::pcs::{BinPcsError, BinPcsParams, FINAL_VARS, PhiLut, RingFrobCoeffs, powers_alpha, ring_tensor};
 use crate::poly::{StreamingEq, eq_at_index, eq_eval, eq_table, fold, xor_transform_ext};
 use crate::transcript::BinTranscript;
 
@@ -439,8 +439,8 @@ impl Weight<'_> {
                 let mut out = vec![BinExt::ZERO; 1 << (l - m)];
                 if k <= m {
                     // The region's variables are all folded; its selector bits are folded up to `m`.
-                    let tensor = ring_tensor(&r[..k], z_hi, BinExt::ONE);
-                    let ring = tensor.iter().zip(&pows).fold(BinExt::ZERO, |s, (&a, &p)| s ^ (a * p));
+                    let frob = RingFrobCoeffs::new(&pows);
+                    let ring = frob.eval(&r[..k], z_hi, BinExt::ONE);
                     let low = m - k;
                     out[sel >> low] = ring * eq_at_index(&r[k..], sel & ((1 << low) - 1));
                 } else {
