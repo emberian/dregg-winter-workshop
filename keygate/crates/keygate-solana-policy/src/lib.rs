@@ -586,4 +586,48 @@ mod tests {
         assert_eq!(compute_notional_usd(999_999, 1), Some(1));
         assert_eq!(compute_notional_usd(1_000_001, 1), Some(2));
     }
+
+    #[test]
+    fn same_slot_trades_coalesce_window_log_without_unbounded_growth() {
+        let (mut engine, _owner, balances, prices) = fixture_engine();
+        let mut ctx = EvaluationContext {
+            current_slot: 100,
+            current_epoch: 1,
+            pre_balances: balances,
+            oracle_prices: prices,
+            executed_amount_out: 10_000_000,
+        };
+        for nonce in 1..=10u64 {
+            let action = AgentVaultAction::SwapPinned {
+                pool_idx: 0,
+                in_asset: 0,
+                out_asset: 1,
+                amount_in: 1_000_000_000,
+                min_amount_out: 10_000_000,
+                max_slippage_bps: 50,
+                deadline_slot: 200,
+                nonce,
+            };
+            engine.evaluate_and_commit(action, &ctx).unwrap();
+        }
+        assert_eq!(
+            engine.window_log().len(),
+            1,
+            "10 trades in the same slot must coalesce into 1 window_log entry"
+        );
+        assert_eq!(engine.window_log()[0], (100, 10_000_000_000));
+        ctx.current_slot = 101;
+        let action = AgentVaultAction::SwapPinned {
+            pool_idx: 0,
+            in_asset: 0,
+            out_asset: 1,
+            amount_in: 1_000_000_000,
+            min_amount_out: 10_000_000,
+            max_slippage_bps: 50,
+            deadline_slot: 200,
+            nonce: 11,
+        };
+        engine.evaluate_and_commit(action, &ctx).unwrap();
+        assert_eq!(engine.window_log().len(), 2);
+    }
 }

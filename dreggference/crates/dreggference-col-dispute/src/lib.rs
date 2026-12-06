@@ -65,6 +65,34 @@ fn verify_dispute58_pda(
     Ok(bump)
 }
 
+/// Program-namespaced, challenger-isolated CPI PDA for `OP_OPEN_FROM_PROGRAM`:
+/// `[SEED_DISPUTE58, source_program, worker, receipt_digest, challenger]`.
+/// Prevents standalone `OP_OPEN_DISPUTE` squatting, rogue-program CPI collisions, and
+/// guilty-worker sybil front-running/lockout of honest victims.
+fn verify_dispute58_program_pda(
+    pda: &Address,
+    source_program: &[u8; 32],
+    worker: &[u8; 32],
+    receipt_digest: &[u8; 32],
+    challenger: &[u8; 32],
+    program_id: &Address,
+) -> Result<u8, ProgramError> {
+    let (derived, bump) = Address::find_program_address(
+        &[
+            SEED_DISPUTE58,
+            source_program,
+            worker,
+            receipt_digest,
+            challenger,
+        ],
+        program_id,
+    );
+    if &derived != pda {
+        return Err(ProgramError::InvalidSeeds);
+    }
+    Ok(bump)
+}
+
 /// Shared open logic for standalone `OP_OPEN_DISPUTE` (`source_record = [0; 32]`) and
 /// CPI `OP_OPEN_FROM_PROGRAM` (`source_record = record_pda`).
 ///
@@ -86,11 +114,13 @@ fn verify_dispute58_pda(
 /// - `271..275`: `case_a_len: u32`
 /// - if `has_b_star == 1`: `275..279 row_t | 279..283 col_j | 283..291 b_star_val | 291.. b_star_path`
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn handle_open(
     program_id: &Address,
     challenger: &AccountView,
     pda: &mut AccountView,
     system_prog: &AccountView,
+    source_program: Option<&[u8; 32]>,
     source_record: [u8; 32],
     require_b_star: bool,
     args: &[u8],
@@ -159,14 +189,25 @@ fn handle_open(
         None
     };
 
-    let bump = verify_dispute58_pda(pda.address(), &worker, &receipt_digest, program_id)?;
+    let challenger_pk = *challenger.address().as_array();
+    let bump = match source_program {
+        Some(src_prog) => verify_dispute58_program_pda(
+            pda.address(),
+            src_prog,
+            &worker,
+            &receipt_digest,
+            &challenger_pk,
+            program_id,
+        )?,
+        None => verify_dispute58_pda(pda.address(), &worker, &receipt_digest, program_id)?,
+    };
     let params = OpenDisputeParams {
         bump,
         scale_mode,
         scale_shift_s,
         receipt_digest,
         worker,
-        challenger: *challenger.address().as_array(),
+        challenger: challenger_pk,
         source_record,
         w_matrix_root,
         h_matrix_root,
@@ -182,20 +223,32 @@ fn handle_open(
     // Reject malformed roots/dims before paying for `CreateAccount` and the bond transfer.
     validate_open_params(&params).map_err(map_err)?;
     let bump_s = [bump];
-    let seeds = [
-        Seed::from(SEED_DISPUTE58),
-        Seed::from(&worker[..]),
-        Seed::from(&receipt_digest[..]),
-        Seed::from(&bump_s),
-    ];
-    CreateAccountAllowPrefund::with_minimum_balance(
+    let create = CreateAccountAllowPrefund::with_minimum_balance(
         challenger,
         pda,
         DISPUTE58_STATE_LEN as u64,
         program_id,
         None,
-    )?
-    .invoke_signed(&[Signer::from(&seeds)])?;
+    )?;
+    if let Some(src_prog) = source_program {
+        let seeds = [
+            Seed::from(SEED_DISPUTE58),
+            Seed::from(&src_prog[..]),
+            Seed::from(&worker[..]),
+            Seed::from(&receipt_digest[..]),
+            Seed::from(&challenger_pk[..]),
+            Seed::from(&bump_s),
+        ];
+        create.invoke_signed(&[Signer::from(&seeds)])?;
+    } else {
+        let seeds = [
+            Seed::from(SEED_DISPUTE58),
+            Seed::from(&worker[..]),
+            Seed::from(&receipt_digest[..]),
+            Seed::from(&bump_s),
+        ];
+        create.invoke_signed(&[Signer::from(&seeds)])?;
+    }
 
     // Escrow anti-griefing bond on top of PDA rent-exemption.
     Transfer {
@@ -261,20 +314,26 @@ fn handle_close(id: &Address, accounts: &mut [AccountView], args: &[u8]) -> Prog
         return Err(ProgramError::InvalidInstructionData);
     }
 
-    // Write permanent 16-byte tombstone and shrink account data in place so this
-    // `(worker, receipt_digest)` PDA stays program-owned and cannot be reopened.
-    {
-        let mut dst = accounts[0].try_borrow_mut()?;
-        dst[..8].copy_from_slice(&DISPUTE58_CLOSED_MAGIC);
-        dst[8] = status as u8;
-        dst[9] = fault_kind;
-        dst[10..16].fill(0);
-    }
-    accounts[0].resize(DISPUTE58_TOMBSTONE_LEN)?;
-
-    let min_rent = Rent::get()?.try_minimum_balance(DISPUTE58_TOMBSTONE_LEN)?;
+    // For CPI-opened disputes that end in `ExonerateWorker`, fully close the PDA (paying the
+    // forfeited bond to `worker` and returning 100% of rent to `challenger`) rather than leaving
+    // a permanent tombstone: global slash-once enforcement lives in `OPSLASH`/`SLASHED` PDAs, and
+    // closing cleanly prevents sybil/honest-cell exoneration from permanently blocking a victim.
+    let close_fully = source_record != [0u8; 32] && status == Dispute58Status::ExonerateWorker;
     let total_lamports = accounts[0].lamports();
-    let keep = total_lamports.min(min_rent);
+    let keep = if close_fully {
+        0u64
+    } else {
+        {
+            let mut dst = accounts[0].try_borrow_mut()?;
+            dst[..8].copy_from_slice(&DISPUTE58_CLOSED_MAGIC);
+            dst[8] = status as u8;
+            dst[9] = fault_kind;
+            dst[10..16].fill(0);
+        }
+        accounts[0].resize(DISPUTE58_TOMBSTONE_LEN)?;
+        let min_rent = Rent::get()?.try_minimum_balance(DISPUTE58_TOMBSTONE_LEN)?;
+        total_lamports.min(min_rent)
+    };
     let distributable = total_lamports - keep;
     match status {
         Dispute58Status::SlashWorker => {
@@ -303,6 +362,9 @@ fn handle_close(id: &Address, accounts: &mut [AccountView], args: &[u8]) -> Prog
         _ => unreachable!(),
     }
     accounts[0].set_lamports(keep);
+    if close_fully {
+        accounts[0].close()?;
+    }
     Ok(())
 }
 
@@ -336,7 +398,7 @@ fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramRe
             let [challenger, pda, system_prog] = accounts else {
                 return Err(ProgramError::NotEnoughAccountKeys);
             };
-            handle_open(id, challenger, pda, system_prog, [0u8; 32], true, args)
+            handle_open(id, challenger, pda, system_prog, None, [0u8; 32], true, args)
         }
         op::OPEN_FROM_PROGRAM => {
             let [challenger, pda, source_rec, system_prog] = accounts else {
@@ -371,8 +433,18 @@ fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramRe
             if source_rec.address() != &expected_pda {
                 return Err(ProgramError::MissingRequiredSignature);
             }
+            let src_owner_pk = *src_owner.as_array();
             let src_pk = *source_rec.address().as_array();
-            handle_open(id, challenger, pda, system_prog, src_pk, false, args)
+            handle_open(
+                id,
+                challenger,
+                pda,
+                system_prog,
+                Some(&src_owner_pk),
+                src_pk,
+                false,
+                args,
+            )
         }
         op::OPEN_BSTAR => {
             let [pda, challenger] = accounts else {

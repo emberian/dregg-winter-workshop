@@ -4,6 +4,7 @@
 use dreggference_wire::anon_pool::{
     decode_qsag_spend_atomic_1tx, AnonPoolHeader, AnonPoolParams, AnonPoolState,
     AppendPoolAttestersArgs, DepositAnonPoolLeafArgs, InitAnonPoolArgs, PoolVaultState,
+    RotatePoolAttesterArgs,
     ANON_POOL_DEPTH, ANON_POOL_STATE_LEN, DEPOSIT_MODE_DIRECT_SIGNER, DEPOSIT_MODE_QSAG_ATOMIC_1TX,
     POOL_VAULT_STATE_LEN, QSAG_PROFILE_CAT1_1TX, QSAG_PROFILE_EV80_1TX, QSAG_VAULT_BYTES,
     QSAG_VAULT_MAGIC, QSAG_VAULT_PROFILE_OFFSET, SEED_ANON_POOL, SEED_ANON_POOL_VAULT,
@@ -92,6 +93,7 @@ pub fn process_instruction(
         ix::DEPOSIT_ANON_POOL_LEAF => handle_deposit_anon_pool_leaf(program_id, accounts, body),
         ix::OPEN_ANON_POOL_CHANNEL => channel::open_anon_pool_channel(program_id, accounts, body),
         ix::APPEND_POOL_ATTESTERS => handle_append_pool_attesters(program_id, accounts, body),
+        ix::ROTATE_POOL_ATTESTER => handle_rotate_pool_attester(program_id, accounts, body),
         _ => Err(err(DreggError::InvalidInstruction)),
     }
 }
@@ -1002,34 +1004,13 @@ pub(crate) fn slash_operator_bond_indexed(
 // `DRGPOOL2` Anonymous `sol_blake3` Merkle Pool (`INIT_ANON_POOL`, `DEPOSIT_ANON_POOL_LEAF`)
 // =================================================================================================
 
-/// Two-input 64-byte BLAKE3 compression (`BLAKE3(left || right)`): native `sol_blake3` syscall
-/// on Solana SBF, bit-identical `#![no_std]` `blake3_compress_pair` on host targets.
-#[cfg(any(target_os = "solana", target_arch = "bpf"))]
-pub(crate) fn blake3_pair_onchain(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
-    #[repr(C)]
-    struct SolSlice {
-        ptr: *const u8,
-        len: u64,
-    }
-    let mut block = [0u8; 64];
-    block[..32].copy_from_slice(left);
-    block[32..].copy_from_slice(right);
-    let slice = SolSlice {
-        ptr: block.as_ptr(),
-        len: 64,
-    };
-    let mut out = [0u8; 32];
-    unsafe {
-        pinocchio::syscalls::sol_blake3(
-            (&slice as *const SolSlice).cast::<u8>(),
-            1,
-            out.as_mut_ptr(),
-        );
-    }
-    out
-}
-
-#[cfg(not(any(target_os = "solana", target_arch = "bpf")))]
+/// Two-input 64-byte BLAKE3 compression (`BLAKE3(left || right)`).
+///
+/// Uses the zero-alloc `#![no_std]` [`dreggference_wire::anon_pool::blake3_compress_pair`]
+/// compression directly rather than `sol_blake3` because `blake3_syscall_enabled`
+/// (`HTW2pSyErTj4BV6KBM9NZ9VBUJVxt7sacNWcf76wtzb3`) is not activated on Solana mainnet-beta and
+/// causes `EbpfError::UnsupportedInstruction` on live clusters.
+#[inline(always)]
 pub(crate) fn blake3_pair_onchain(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     dreggference_wire::anon_pool::blake3_compress_pair(left, right)
 }
@@ -1231,6 +1212,38 @@ pub(crate) fn handle_append_pool_attesters(
     })
 }
 
+/// Replace one pinned attester key/vendor in a complete pool vault roster, preserving strict
+/// Ed25519 point validity, uniqueness, and multi-vendor outage liveness.
+///
+/// Accounts (`3`): `0: authority(s) | 1: config(ro) | 2: pool_vault(w)`.
+#[inline(never)]
+pub(crate) fn handle_rotate_pool_attester(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    body: &[u8],
+) -> ProgramResult {
+    if accounts.len() != 3 {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    }
+    let args = RotatePoolAttesterArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
+    if !accounts[0].is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    let cfg = load_config(&accounts[1], program_id)?;
+    if accounts[0].address().as_array() != &cfg.authority {
+        return Err(err(DreggError::Unauthorized));
+    }
+    read_pool_vault(&accounts[2], program_id, &args.pool_id, |_| Ok(()))?;
+    update_pool_vault(&mut accounts[2], |v| {
+        v.rotate_attester(
+            &args.old_attester,
+            args.new_attester,
+            crate::cpi::strict_ed25519_point,
+        )
+        .map_err(|e| err(DreggError::from(e)))
+    })
+}
+
 /// Verify atomic co-execution with an immediately preceding `qsag` `PQVAULT2` `SPEND_ATOMIC_1TX`
 /// instruction (`Ev80-1TX` or `Cat1-1TX`) transferring exactly `pool_hdr.denomination` lamports
 /// from `pool_hdr.qsag_vault` to `pool_vault_addr`.
@@ -1264,8 +1277,14 @@ pub(crate) fn verify_qsag_spend_atomic_1tx_ix(
         p
     };
     let instructions = Instructions::try_from(instructions_sysvar)?;
-    let prev_idx = instructions
-        .load_current_index()
+    let cur_idx = instructions.load_current_index();
+    let cur_ix = instructions.load_instruction_at(usize::from(cur_idx))?;
+    // Require top-level invocation so a malicious CPI wrapper cannot replay one `qsag` spend
+    // in a loop to drain surplus/donated lamports from `pool_vault`.
+    if cur_ix.get_program_id() != program_id {
+        return Err(err(DreggError::Unauthorized));
+    }
+    let prev_idx = cur_idx
         .checked_sub(1)
         .ok_or(err(DreggError::AnonPoolInvalidFunding))?;
     let prev = instructions.load_instruction_at(usize::from(prev_idx))?;

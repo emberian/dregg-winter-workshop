@@ -15,8 +15,8 @@ use thiserror::Error;
 use x509_parser::prelude::*;
 
 use crate::x509_chain::{
-    der_tlv, p384_key, parse_cert, pem_cert_to_der, pem_certs, verify_cert_link,
-    verify_crl_against_chain, CrlError,
+    check_ca_constraints, check_end_entity_signing_leaf, der_tlv, p384_key, parse_cert,
+    pem_cert_to_der, pem_certs, verify_cert_link, verify_crl_against_chain, CrlError,
 };
 
 pub use crate::x509_chain::verify_rsa_pss_sha384;
@@ -379,12 +379,12 @@ pub fn verify_snp_cert_chain_at(
             return Err(SnpChainError::NotValidAtTime { cert: name });
         }
     }
-    if !ark.is_ca() {
-        return Err(SnpChainError::NotACa { cert: "ARK" });
-    }
-    if !ask.is_ca() {
-        return Err(SnpChainError::NotACa { cert: "ASK" });
-    }
+    check_ca_constraints(&ark, 1).map_err(|_| SnpChainError::NotACa { cert: "ARK" })?;
+    check_ca_constraints(&ask, 0).map_err(|_| SnpChainError::NotACa { cert: "ASK" })?;
+    check_end_entity_signing_leaf(&vcek).map_err(|detail| SnpChainError::LinkSignature {
+        link: "VCEK",
+        detail,
+    })?;
 
     let link = |link: &'static str, r: Result<(), String>| {
         r.map_err(|detail| SnpChainError::LinkSignature { link, detail })
