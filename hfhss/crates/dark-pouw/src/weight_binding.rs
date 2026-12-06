@@ -32,36 +32,6 @@ pub use hfhss_wire::pouw::{
     RegisteredWeight, WeightOpening, KRON_UNFOLD_MIN_RANK, OFF_DIAG_SUB_MIN_RANK_128, RANK_SLACK,
 };
 
-/// Sketch the full 16 × (r/4)^2 unfolding. Each inner coordinate gets an
-/// independent row of the right projection, shared across the 16 sub-blocks.
-/// The two disjoint halves also test whether rank comes from a few edits.
-/// For a rank-one unfolding with at most 13 edits, one half has rank at most 7.
-pub(crate) fn unfolded_ranks<T: Copy>(
-    block: &[T], r: usize, mut draw: impl FnMut() -> u32,
-    value: impl Fn(T) -> u32, add: impl Fn(u32, u32) -> u32,
-    mul: impl Fn(u32, u32) -> u32, rank: impl Fn(&[u32]) -> usize,
-) -> (usize, usize) {
-    let sub = r / 4;
-    let mut halves = [[0; 256]; 2];
-    for c in 0..sub {
-        for d in 0..sub {
-            let row: [u32; 16] = std::array::from_fn(|_| draw());
-            let half = &mut halves[(c * sub + d) % 2];
-            for a in 0..4 {
-                for b in 0..4 {
-                    let w = value(block[(a * sub + c) * r + b * sub + d]);
-                    let offset = (a * 4 + b) * 16;
-                    for j in 0..16 { half[offset + j] = add(half[offset + j], mul(w, row[j])); }
-                }
-            }
-        }
-    }
-    let full: [u32; 256] = std::array::from_fn(|i| add(halves[0][i], halves[1][i]));
-    let projected = rank(&full);
-    let supported = if sub * sub >= 32 { rank(&halves[0]).min(rank(&halves[1])) } else { projected };
-    (projected, supported)
-}
-
 /// The `r x r` block `W_{l,j}` of a `K x N` plane, row-major.
 pub fn weight_block(plane: &[u8], n: usize, r: usize, bl: usize, bj: usize) -> Vec<u8> {
     let mut block = vec![0u8; r * r];

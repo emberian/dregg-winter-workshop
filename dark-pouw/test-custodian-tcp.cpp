@@ -501,8 +501,9 @@ static void test_dpd2(int argc, char ** argv) {
         (void) sum;
     }
 
-    // the remote round trip through the three stub processes
+    // the remote round trip through the three stub processes (requires explicit client-owned hook ack)
     {
+        setenv("DPW_NONLIN_CLIENT_OWNED_HOOK", "1", 1);
         dnl_client cl(eps, test_key(0x42));
         const uint64_t gen = 77;
         cl.dpd2_keygen(gen, K, d, cp, security_level::everyday_80, kg_seed);
@@ -591,7 +592,91 @@ int main(int argc, char ** argv) {
     // (1)+(2)+(4) full client session over TCP
     const std::vector<std::string> eps = {"127.0.0.1:" + std::to_string(ports[0]), "127.0.0.1:" + std::to_string(ports[1]), "127.0.0.1:" + std::to_string(ports[2])};
     {
+        // Fail-closed check: without DPW_NONLIN_CLIENT_OWNED_HOOK=1, constructing dnl_client MUST abort.
+        auto expect_abort = [](auto && fn, std::string * stderr_out) -> bool {
+            int pfd[2];
+            if (pipe(pfd) != 0) return false;
+            fflush(stdout);
+            fflush(stderr);
+            pid_t c = fork();
+            if (c == 0) {
+                close(pfd[0]);
+                dup2(pfd[1], STDERR_FILENO);
+                close(pfd[1]);
+                fn();
+                _exit(0);
+            }
+            close(pfd[1]);
+            std::string cap;
+            char buf[512];
+            for (ssize_t r; (r = read(pfd[0], buf, sizeof(buf))) > 0;) cap.append(buf, (size_t) r);
+            close(pfd[0]);
+            int st = 0;
+            waitpid(c, &st, 0);
+            if (stderr_out) *stderr_out = cap;
+            return WIFSIGNALED(st) || (WIFEXITED(st) && WEXITSTATUS(st) != 0);
+        };
+
+        // Strict boolean & integer env parsing (never fail open via atoi).
+        unsetenv("DPW_TEST_BOOL");
+        CHECK(env_bool_strict("DPW_TEST_BOOL", false) == false);
+        CHECK(env_bool_strict("DPW_TEST_BOOL", true) == true);
+        for (const char * v : {"0", "false", "FALSE", "off", "Off", "no", "NO"}) {
+            setenv("DPW_TEST_BOOL", v, 1);
+            CHECK(env_bool_strict("DPW_TEST_BOOL", true) == false);
+        }
+        for (const char * v : {"1", "true", "TRUE", "on", "On", "yes", "YES"}) {
+            setenv("DPW_TEST_BOOL", v, 1);
+            CHECK(env_bool_strict("DPW_TEST_BOOL", false) == true);
+        }
+        for (const char * bad : {"", "3pc", "2", "maybe", " 1"}) {
+            CHECK(expect_abort([&]() {
+                setenv("DPW_TEST_BOOL", bad, 1);
+                (void) env_bool_strict("DPW_TEST_BOOL", false);
+            }, nullptr));
+        }
+        unsetenv("DPW_TEST_BOOL");
+        setenv("DPW_TEST_INT", "42", 1);
+        CHECK(env_int_strict("DPW_TEST_INT", 0) == 42);
+        for (const char * bad : {"", "true", "12abc", " 42"}) {
+            CHECK(expect_abort([&]() {
+                setenv("DPW_TEST_INT", bad, 1);
+                (void) env_int_strict("DPW_TEST_INT", 1);
+            }, nullptr));
+        }
+        unsetenv("DPW_TEST_INT");
+
+        // dnl_client refuses both unset and "0" DPW_NONLIN_CLIENT_OWNED_HOOK fail-closed.
+        CHECK(expect_abort([&]() {
+            unsetenv("DPW_NONLIN_CLIENT_OWNED_HOOK");
+            dnl_client refused(eps, test_key(0x42));
+        }, nullptr));
+        CHECK(expect_abort([&]() {
+            setenv("DPW_NONLIN_CLIENT_OWNED_HOOK", "0", 1);
+            dnl_client refused(eps, test_key(0x42));
+        }, nullptr));
+
+        // Now explicitly acknowledge client-owned hook mode and run the session + redaction checks.
+        setenv("DPW_NONLIN_CLIENT_OWNED_HOOK", "1", 1);
         dnl_client cl(eps, test_key(0x42));
+
+        // Secret activation values MUST NOT leak into abort messages on out-of-range SILU / SWIGLU inputs.
+        {
+            std::string err_silu;
+            const float secret_g = 73.125f;
+            CHECK(expect_abort([&]() { cl.silu(&secret_g, 1, nullptr, nullptr); }, &err_silu));
+            CHECK(err_silu.find("73.125") == std::string::npos);
+
+            std::string err_swg_g;
+            const float ok_u = 1.0f;
+            CHECK(expect_abort([&]() { cl.swiglu(&secret_g, &ok_u, 1, nullptr, nullptr); }, &err_swg_g));
+            CHECK(err_swg_g.find("73.125") == std::string::npos);
+
+            std::string err_swg_u;
+            const float ok_g = 1.0f, secret_u = 314.5f;
+            CHECK(expect_abort([&]() { cl.swiglu(&ok_g, &secret_u, 1, nullptr, nullptr); }, &err_swg_u));
+            CHECK(err_swg_u.find("314.5") == std::string::npos);
+        }
         // a sealed SiLU call frame per party, as the hook would send; the stub replies with 5 bytes so call_shares'
         // frame check would abort, hence drive the frames directly through the public encoder instead
         std::array<std::vector<uint64_t>, 3> sh;
