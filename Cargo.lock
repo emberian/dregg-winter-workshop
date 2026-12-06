@@ -4357,6 +4357,7 @@ name = "panzk-zkvm"
 version = "0.1.0"
 dependencies = [
  "dsig-binfield",
+ "dsig-compress",
  "dsig-field",
  "dsig-piop",
  "dsig-realcrypto",
