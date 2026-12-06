@@ -6,7 +6,9 @@ use crate::{
     ed25519_program_address, instructions_sysvar_address, model_pda, operator_bond_pda,
     operator_vault_pda, pool_nullifier_pda, registry_pda, token_2022_program_address,
 };
-use dreggference_wire::anon_pool::OpenAnonPoolChannelArgs;
+use dreggference_wire::anon_pool::{
+    encode_verified_open_attestation, OpenAnonPoolChannelArgs, POOL_ATTEST_QUORUM,
+};
 use dreggference_wire::channel::{
     channel_nonce, ed25519_ix_data, ix, qauth_message, sha256, stream_attest_message, ChannelState,
     DisputeArgs, OpenBondDisputeArgs, ReceiptSource, StreamReceipt, SEED_BONDCASE, SEED_CASE,
@@ -151,10 +153,12 @@ pub fn ix_open_channel(
 /// the `[b"poolnull", pool_id, nullifier]` [`PoolNullifierRecord`] PDA, and opens/funds the
 /// `DRGCHN01` inference channel bound to `keys.user` (`pk_chan`) and `args.chan_nym` directly from
 /// `[b"anonpool_vault", pool_id]`.
+///
+/// It must immediately follow [`ix_verified_open_attestation`] carrying two pinned attesters'
+/// signatures over `args.to_open_claim().verified_open_message()`.
 pub fn ix_open_anon_pool_channel(
     program_id: &Address,
     payer: &Address,
-    verifier_authority: &Address,
     keys: &ChannelKeys,
     args: &OpenAnonPoolChannelArgs,
 ) -> Instruction {
@@ -170,7 +174,7 @@ pub fn ix_open_anon_pool_channel(
         program_id: *program_id,
         accounts: vec![
             AccountMeta::new(*payer, true),
-            AccountMeta::new_readonly(*verifier_authority, true),
+            AccountMeta::new_readonly(instructions_sysvar_address(), false),
             AccountMeta::new_readonly(pool, false),
             AccountMeta::new(vault, false),
             AccountMeta::new(nullifier, false),
@@ -181,6 +185,21 @@ pub fn ix_open_anon_pool_channel(
             AccountMeta::new_readonly(system_program::ID, false),
         ],
         data: args.encode_bytes().to_vec(),
+    }
+}
+
+/// The Ed25519 precompile instruction carrying two attesters' `(pubkey, signature)` over the
+/// `VERIFIED_OPEN` message of the `OPEN_ANON_POOL_CHANNEL` instruction at transaction index
+/// `open_ix_index` (`222 B`: the message is read in place from that instruction). It must
+/// immediately precede the open.
+pub fn ix_verified_open_attestation(
+    signers: &[([u8; 32], [u8; 64]); POOL_ATTEST_QUORUM],
+    open_ix_index: u16,
+) -> Instruction {
+    Instruction {
+        program_id: ed25519_program_address(),
+        accounts: vec![],
+        data: encode_verified_open_attestation(signers, open_ix_index).to_vec(),
     }
 }
 

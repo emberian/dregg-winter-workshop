@@ -998,7 +998,7 @@ pub(crate) fn slash_operator_bond_indexed(
 }
 
 // =================================================================================================
-// `DRGPOOL1` Anonymous `sol_blake3` Merkle Pool (`INIT_ANON_POOL`, `DEPOSIT_ANON_POOL_LEAF`)
+// `DRGPOOL2` Anonymous `sol_blake3` Merkle Pool (`INIT_ANON_POOL`, `DEPOSIT_ANON_POOL_LEAF`)
 // =================================================================================================
 
 /// Two-input 64-byte BLAKE3 compression (`BLAKE3(left || right)`): native `sol_blake3` syscall
@@ -1099,7 +1099,7 @@ pub(crate) fn init_anon_pool_accounts_in_place(
     }
     let vault = PoolVaultState {
         pool_id: args.pool_id,
-        verifier_authority: args.verifier_authority,
+        attesters: args.attesters,
         liability_lamports: 0,
         total_deposits: 0,
         total_opens: 0,
@@ -1130,8 +1130,10 @@ fn handle_init_anon_pool(
     if args.payment_mint != NATIVE_SOL_MINT {
         return Err(err(DreggError::MintMismatch));
     }
+    args.attesters
+        .validate_with(crate::cpi::strict_ed25519_point)
+        .map_err(|e| err(DreggError::from(e)))?;
     if args.pool_id == [0u8; 32]
-        || args.verifier_authority == [0u8; 32]
         || args.denomination == 0
         || args.depth == 0
         || usize::from(args.depth) > ANON_POOL_DEPTH

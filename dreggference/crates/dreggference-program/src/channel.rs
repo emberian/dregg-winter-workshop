@@ -2,7 +2,8 @@
 //! Zero-alloc `DRGCHN01` inference payment channels (instructions `7..=16`, `19`, `0 B` heap).
 
 use dreggference_wire::anon_pool::{
-    AnonPoolState, OpenAnonPoolChannelArgs, PoolNullifierRecord, PoolVaultState, SEED_ANON_POOL,
+    check_verified_open_attestation, AnonPoolState, OpenAnonPoolChannelArgs, OpenAttestation,
+    PoolAttesters, PoolNullifierRecord, PoolOpenClaim, PoolVaultState, SEED_ANON_POOL,
     SEED_POOL_NULLIFIER,
 };
 use dreggference_wire::channel::{
@@ -107,6 +108,33 @@ fn require_signed(sysvar: &AccountView, expected: &[(&[u8; 32], &[u8])]) -> Prog
     {
         return Err(err(DreggError::Unauthorized));
     }
+    Ok(())
+}
+
+/// The instruction immediately before this one must be the `Ed25519SigVerify` precompile
+/// carrying two distinct pinned attesters' `VERIFIED_OPEN` signatures over the claim this
+/// instruction carries in place (`check_verified_open_attestation`).
+#[inline(never)]
+fn require_verified_open(
+    sysvar: &AccountView,
+    attesters: &PoolAttesters,
+    claim: &PoolOpenClaim,
+) -> ProgramResult {
+    let instructions = Instructions::try_from(sysvar)?;
+    let current = instructions.load_current_index();
+    let previous = current
+        .checked_sub(1)
+        .ok_or(err(DreggError::AnonPoolUnattestedOpen))?;
+    let precompile = instructions.load_instruction_at(usize::from(previous))?;
+    let open = instructions.load_instruction_at(usize::from(current))?;
+    let attestation = OpenAttestation {
+        ed25519_program_id: precompile.get_program_id().as_array(),
+        ed25519_ix_data: precompile.get_instruction_data(),
+        open_ix_index: current,
+        open_ix_data: open.get_instruction_data(),
+    };
+    check_verified_open_attestation(attesters, claim, &attestation, strict_ed25519_point)
+        .map_err(|e| err(DreggError::from(e)))?;
     Ok(())
 }
 
@@ -1393,7 +1421,7 @@ pub(crate) fn release_bond_dispute(
 }
 
 // =================================================================================================
-// `DRGPOOL1` Unlinkable Channel Opening (`OPEN_ANON_POOL_CHANNEL`, opcode `19`)
+// `DRGPOOL2` Unlinkable Channel Opening (`OPEN_ANON_POOL_CHANNEL`, opcode `19`)
 // =================================================================================================
 
 struct ValidatedAnonPoolOpen {
@@ -1420,7 +1448,7 @@ fn validate_open_anon_pool_channel(
         return Err(ProgramError::IncorrectProgramId);
     }
     let args = OpenAnonPoolChannelArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
-    if !accounts[0].is_signer() || !accounts[1].is_signer() {
+    if !accounts[0].is_signer() {
         return Err(ProgramError::MissingRequiredSignature);
     }
 
@@ -1441,13 +1469,11 @@ fn validate_open_anon_pool_channel(
             return Err(err(DreggError::MintMismatch));
         }
         let vault = load_pool_vault(&accounts[3], program, pool.pool_id())?;
-        if accounts[1].address().as_array() != &vault.verifier_authority {
-            return Err(err(DreggError::Unauthorized));
-        }
         pool.verify_open_claim(&claim, nullifier_spent)
             .map_err(|e| err(DreggError::from(e)))?;
         (*pool.pool_id(), *pool.qsag_vault(), vault)
     };
+    require_verified_open(&accounts[1], &vault.attesters, &claim)?;
     let nullifier_bump = verify_pda(
         accounts[4].address(),
         &[SEED_POOL_NULLIFIER, &pool_id, &args.nullifier],
@@ -1593,12 +1619,12 @@ fn finalize_open_anon_pool_channel(
     store_pool_vault(&mut accounts[3], &updated_vault)
 }
 
-/// Open an unlinkable SOL `DRGCHN01` channel directly from a `DRGPOOL1` anonymous pool vault,
+/// Open an unlinkable SOL `DRGCHN01` channel directly from a `DRGPOOL2` anonymous pool vault,
 /// creating the `[b"poolnull", pool_id, nullifier]` [`PoolNullifierRecord`] PDA and funding
 /// `channel` with `pool.denomination` lamports (zero link between depositor/qsag and `channel`).
 ///
 /// Accounts (`10`):
-/// `0: payer(s,w) | 1: verifier_authority(s,ro) | 2: anon_pool(ro) | 3: pool_vault(w) |`
+/// `0: payer(s,w) | 1: instructions_sysvar(ro) | 2: anon_pool(ro) | 3: pool_vault(w) |`
 /// `4: pool_nullifier(w) | 5: channel(w) | 6: config(ro) | 7: model(ro) | 8: operator_bond(ro) |`
 /// `9: system_program(ro)`.
 #[inline(never)]
@@ -1647,11 +1673,12 @@ pub(crate) fn open_anon_pool_channel(
 mod tests {
     use super::*;
     use dreggference_wire::anon_pool::{
-        blake3_compress_pair, encode_qsag_spend_atomic_1tx, redelegation_ticket_nonce,
-        spend_ticket_nonce, InitAnonPoolArgs, PoolOpenClaim, ANON_POOL_FAST_DEPTH,
-        ANON_POOL_STATE_LEN, QSAG_CAT1_SIG_BYTES, QSAG_CAT1_SPEND_IX_BYTES, QSAG_EV80_SIG_BYTES,
-        QSAG_EV80_SPEND_IX_BYTES, QSAG_PROFILE_CAT1_1TX, QSAG_PROFILE_EV80_1TX, QSAG_VAULT_BYTES,
-        QSAG_VAULT_MAGIC, QSAG_VAULT_PROFILE_OFFSET, SEED_ANON_POOL, SEED_ANON_POOL_VAULT,
+        blake3_compress_pair, encode_qsag_spend_atomic_1tx, encode_verified_open_attestation,
+        redelegation_ticket_nonce, spend_ticket_nonce, InitAnonPoolArgs, PoolAttesters,
+        PoolOpenClaim, ANON_POOL_FAST_DEPTH, ANON_POOL_STATE_LEN, QSAG_CAT1_SIG_BYTES,
+        QSAG_CAT1_SPEND_IX_BYTES, QSAG_EV80_SIG_BYTES, QSAG_EV80_SPEND_IX_BYTES,
+        QSAG_PROFILE_CAT1_1TX, QSAG_PROFILE_EV80_1TX, QSAG_VAULT_BYTES, QSAG_VAULT_MAGIC,
+        QSAG_VAULT_PROFILE_OFFSET, SEED_ANON_POOL, SEED_ANON_POOL_VAULT,
     };
     use dreggference_wire::protocol::{
         seeds as proto_seeds, ModelRecord, OperatorBond, DEFAULT_SLASH_BPS, DEFAULT_TREASURY_BPS,
@@ -1757,7 +1784,13 @@ mod tests {
         let qsag_program_id = Address::new_from_array([0xB3; 32]);
         let dregg_mint = Address::new_from_array([0xD4; 32]);
         let authority = Address::new_from_array([0x11; 32]);
-        let verifier = Address::new_from_array([0x22; 32]);
+        // Attester keys and signature nonce points need only be strict points here: the
+        // runtime's precompile verifies the signatures before the program runs.
+        let attesters = PoolAttesters {
+            keys: [[0x22; 32], [0x24; 32], [0x26; 32]],
+            vendors: [1, 2, 3],
+        };
+        assert_eq!(attesters.validate_with(strict_ed25519_point), Ok(()));
         let relayer = Address::new_from_array([0x33; 32]);
         let worker = Address::new_from_array([0x44; 32]);
         let qsag_vault_addr = Address::new_from_array([0x55; 32]);
@@ -1856,7 +1889,7 @@ mod tests {
             payment_mint: NATIVE_SOL_MINT,
             denomination,
             qsag_vault: *qsag_vault_addr.as_array(),
-            verifier_authority: *verifier.as_array(),
+            attesters,
             depth,
         };
         let mut pool_buf = HostAccountBuf::new(
@@ -2100,8 +2133,25 @@ mod tests {
 
         let mut payer_buf =
             HostAccountBuf::new(relayer, pinocchio_system::ID, 1_000_000_000, &[], true, true, false);
-        let mut verifier_buf =
-            HostAccountBuf::new(verifier, pinocchio_system::ID, 1, &[], true, false, false);
+        // `Sysvar1nstructions` for `[Ed25519SigVerify attestation, this open]` with slots `signers`.
+        let ed25519_id = Address::new_from_array(dreggference_wire::protocol::ED25519_PROGRAM_ID);
+        let sysvar_id = Address::new_from_array(INSTRUCTIONS_SYSVAR_ID);
+        let attested = |args: &OpenAnonPoolChannelArgs, signers: [usize; 2], precompile: Address| {
+            let sig = |slot: usize| {
+                let mut s = [0u8; 64];
+                s[..32].copy_from_slice(&attesters.keys[(slot + 1) % 3]);
+                s[32] = slot as u8 + 1;
+                (attesters.keys[slot], s)
+            };
+            let pre = encode_verified_open_attestation(&[sig(signers[0]), sig(signers[1])], 1);
+            let open = args.encode_bytes();
+            let sysvar = build_instructions_sysvar(
+                &[(precompile, &[], &pre[..]), (program_id, &[], &open[..])],
+                1,
+            );
+            HostAccountBuf::new(sysvar_id, sysvar_id, 1, &sysvar, false, false, false)
+        };
+        let mut verifier_buf = attested(&open_args, [0, 2], ed25519_id);
         let mut null_fresh_buf = HostAccountBuf::new(
             nullifier_pda,
             pinocchio_system::ID,
@@ -2186,6 +2236,42 @@ mod tests {
             .err(),
             Some(err(DreggError::AnonPoolInvalidSpendNonce))
         );
+
+        // (d0) Unattested opens fail closed: no precompile before the open, one attester signing
+        //      twice, or an attestation over a different claim.
+        for (mut sysvar_buf, why) in [
+            (
+                attested(&open_args, [0, 2], program_id),
+                "previous instruction is not the precompile",
+            ),
+            (attested(&open_args, [1, 1], ed25519_id), "one attester twice"),
+            (
+                attested(
+                    &OpenAnonPoolChannelArgs {
+                        chan_nym: [0x89; 32],
+                        ..open_args
+                    },
+                    [0, 1],
+                    ed25519_id,
+                ),
+                "other claim",
+            ),
+        ] {
+            open_views[1] = sysvar_buf.view();
+            assert_eq!(
+                validate_open_anon_pool_channel(
+                    &program_id,
+                    &open_views,
+                    &open_args.encode_bytes()[1..],
+                    current_slot,
+                    vault_rent_min,
+                )
+                .err(),
+                Some(err(DreggError::AnonPoolUnattestedOpen)),
+                "{why}"
+            );
+        }
+        open_views[1] = verifier_buf.view();
 
         // (d) Honest open validates and finalizes cleanly!
         let validated = validate_open_anon_pool_channel(

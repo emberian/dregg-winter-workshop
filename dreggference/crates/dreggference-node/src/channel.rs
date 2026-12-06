@@ -17,7 +17,7 @@ use dreggference_sdk::{
 };
 use dreggference_wire::anon_pool::{
     decode_qsag_spend_atomic_1tx, spend_ticket_nonce, AnonPoolError, AnonPoolParams, AnonPoolState,
-    OpenAnonPoolChannelArgs, PoolNullifierRecord, PoolOpenClaim, PoolVaultState,
+    OpenAnonPoolChannelArgs, PoolAttesters, PoolNullifierRecord, PoolOpenClaim, PoolVaultState,
     SparseAnonPoolTree,
 };
 use dreggference_wire::channel::{
@@ -1160,13 +1160,13 @@ impl ColumnWatcher {
 }
 
 // -----------------------------------------------------------------------------------------------
-// `DRGPOOL1` Anonymous Merkle Pool Coordinator (`AnonPoolState` + `PoolNullifierRecord` + `panzk-passkey`)
+// `DRGPOOL2` Anonymous Merkle Pool Coordinator (`AnonPoolState` + `PoolNullifierRecord` + `panzk-passkey`)
 // -----------------------------------------------------------------------------------------------
 
 /// Maximum serialized `DRGDEL02` v3 [`PoolDelegationBundle`] accepted over HTTP (`768 KiB`).
 pub const MAX_POOL_BUNDLE_BYTES: usize = 768 << 10;
 
-/// Configuration for hosting a `DRGPOOL1` anonymous Merkle pool on a `dreggference-node`.
+/// Configuration for hosting a `DRGPOOL2` anonymous Merkle pool on a `dreggference-node`.
 #[derive(Clone, Debug)]
 pub struct AnonPoolPolicyConfig {
     pub pool_id: [u8; 32],
@@ -1178,9 +1178,11 @@ pub struct AnonPoolPolicyConfig {
     pub origin: String,
     pub require_uv: bool,
     pub min_epoch: u64,
+    /// The pool's pinned `VERIFIED_OPEN` attesters (mirrors the on-chain `DRGPVLT2` vault).
+    pub attesters: PoolAttesters,
 }
 
-/// Verified channel binding opened from a `DRGPOOL1` anonymous pool.
+/// Verified channel binding opened from a `DRGPOOL2` anonymous pool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AnonPoolChannelBinding {
     pub pool_id: [u8; 32],
@@ -1201,7 +1203,7 @@ pub enum AnonPoolOpenError {
     NullifierAlreadySpent,
     #[error("DepthMismatch: pool bundle depth {got} does not match expected {expected}")]
     DepthMismatch { expected: u8, got: usize },
-    #[error("UnknownRoot: pool_root is not in the DRGPOOL1 recent-root ring buffer")]
+    #[error("UnknownRoot: pool_root is not held in the DRGPOOL2 root rings")]
     UnknownRoot,
     #[error("PoolIdMismatch: bundle pool_id does not match pinned pool")]
     PoolIdMismatch,
@@ -1241,7 +1243,9 @@ impl AnonPoolOpenError {
     }
 }
 
-/// Prepared, verified `OPEN_ANON_POOL_CHANNEL` transition ready to commit locally and/or submit on-chain.
+/// Prepared, verified `OPEN_ANON_POOL_CHANNEL` transition ready to commit locally and/or submit
+/// on-chain after [`ix_verified_open_attestation`](dreggference_sdk::channel::ix_verified_open_attestation)
+/// carrying two pinned attesters' signatures over `claim.verified_open_message()`.
 #[derive(Clone, Debug)]
 pub struct PreparedAnonPoolOpen {
     pub claim: PoolOpenClaim,
@@ -1251,13 +1255,26 @@ pub struct PreparedAnonPoolOpen {
     pub open_ix: Instruction,
 }
 
-/// Authoritative off-chain `DRGPOOL1` pool mirror paired with `SparseAnonPoolTree`,
+/// Inclusion proof returned by [`AnonPoolLedger::merkle_proof_detailed`], automatically targeting
+/// [`AnonPoolState::checkpoint_root_covering`] once available (`4,096`-deposit eviction protection)
+/// and falling back to [`AnonPoolState::current_root`] before the next `64`-deposit checkpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnonPoolMerkleProof {
+    pub merkle_sibs: Vec<[u8; 32]>,
+    pub merkle_dirs: Vec<bool>,
+    pub pool_root: [u8; 32],
+    pub is_checkpoint_root: bool,
+    pub checkpoint_root: Option<[u8; 32]>,
+    pub current_root: [u8; 32],
+}
+
+/// Authoritative off-chain `DRGPOOL2` pool mirror paired with `SparseAnonPoolTree`,
 /// `PoolVaultState` conservation tracking, and `PoolNullifierRecord` double-spend protection.
 pub struct AnonPoolLedger {
     program_id: Address,
     worker: Address,
     model_id: u64,
-    verifier_authority: Address,
+    payer: Address,
     policy: AnonPoolPolicyConfig,
     rp_id_hash: [u8; 32],
     state: AnonPoolState<Box<[u8]>>,
@@ -1272,7 +1289,7 @@ impl AnonPoolLedger {
         program_id: Address,
         worker: Address,
         model_id: u64,
-        verifier_authority: Address,
+        payer: Address,
         policy: AnonPoolPolicyConfig,
     ) -> Result<Self, AnonPoolError> {
         let (_, pool_bump) = anon_pool_pda(&program_id, &policy.pool_id);
@@ -1285,11 +1302,14 @@ impl AnonPoolLedger {
             depth: policy.depth,
             bump: pool_bump,
         })?;
+        policy
+            .attesters
+            .validate_with(hfhss_wire::ed25519_strict::strict_point)?;
         let tree = SparseAnonPoolTree::new(usize::from(policy.depth))?;
         debug_assert_eq!(state.current_root(), tree.root());
         let vault = PoolVaultState {
             pool_id: policy.pool_id,
-            verifier_authority: verifier_authority.to_bytes(),
+            attesters: policy.attesters,
             liability_lamports: 0,
             total_deposits: 0,
             total_opens: 0,
@@ -1300,7 +1320,7 @@ impl AnonPoolLedger {
             program_id,
             worker,
             model_id,
-            verifier_authority,
+            payer,
             policy,
             rp_id_hash,
             state,
@@ -1380,7 +1400,7 @@ impl AnonPoolLedger {
             }
             None => ix_deposit_anon_pool_leaf(
                 &self.program_id,
-                &self.verifier_authority,
+                &self.payer,
                 &pool_id,
                 id_leaf,
             ),
@@ -1405,11 +1425,45 @@ impl AnonPoolLedger {
         Ok((idx_p, root_p, deposit_ix))
     }
 
+    /// Generate the `O(D)` `sol_blake3` Merkle inclusion proof for `leaf_index`, automatically
+    /// targeting [`AnonPoolState::checkpoint_root_covering`] once a checkpoint covers `leaf_index`
+    /// (`4,096`-deposit eviction resistance) and falling back to [`AnonPoolState::current_root`]
+    /// before the next `64`-deposit checkpoint.
+    pub fn merkle_proof_detailed(&self, leaf_index: u32) -> Option<AnonPoolMerkleProof> {
+        let current_root = self.state.current_root();
+        if let (Some(ckpt_n), Some(ckpt_root)) = (
+            self.state.checkpoint_deposit_count_covering(leaf_index),
+            self.state.checkpoint_root_covering(leaf_index),
+        ) {
+            let (merkle_sibs, merkle_dirs, opened_root) =
+                self.tree.opening_at(leaf_index, ckpt_n)?;
+            debug_assert_eq!(opened_root, ckpt_root);
+            Some(AnonPoolMerkleProof {
+                merkle_sibs,
+                merkle_dirs,
+                pool_root: ckpt_root,
+                is_checkpoint_root: true,
+                checkpoint_root: Some(ckpt_root),
+                current_root,
+            })
+        } else {
+            let (merkle_sibs, merkle_dirs) = self.tree.opening(leaf_index)?;
+            Some(AnonPoolMerkleProof {
+                merkle_sibs,
+                merkle_dirs,
+                pool_root: current_root,
+                is_checkpoint_root: false,
+                checkpoint_root: None,
+                current_root,
+            })
+        }
+    }
+
     /// Generate the `O(D)` `sol_blake3` Merkle inclusion proof `(merkle_sibs, merkle_dirs, root)`
-    /// for `leaf_index`.
+    /// for `leaf_index` (preferring `checkpoint_root_covering(leaf_index)` once available).
     pub fn merkle_proof(&self, leaf_index: u32) -> Option<(Vec<[u8; 32]>, Vec<bool>, [u8; 32])> {
-        let (sibs, dirs) = self.tree.opening(leaf_index)?;
-        Some((sibs, dirs, self.state.current_root()))
+        let p = self.merkle_proof_detailed(leaf_index)?;
+        Some((p.merkle_sibs, p.merkle_dirs, p.pool_root))
     }
 
     /// Verify a `panzk-passkey` `DRGDEL02` v3 [`PoolDelegationBundle`] + [`AnonPoolState::verify_open_claim`]
@@ -1598,13 +1652,7 @@ impl AnonPoolLedger {
             bundle.pk_chan,
             refund_owner_arr,
         );
-        let open_ix = ix_open_anon_pool_channel(
-            &self.program_id,
-            &self.verifier_authority,
-            &self.verifier_authority,
-            &keys,
-            &open_args,
-        );
+        let open_ix = ix_open_anon_pool_channel(&self.program_id, &self.payer, &keys, &open_args);
         let binding = AnonPoolChannelBinding {
             pool_id,
             chan_nym: claim.chan_nym,
