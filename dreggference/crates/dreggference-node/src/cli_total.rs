@@ -31,7 +31,9 @@ use crate::http_node::{HttpWorkerClient, SettleChannelRequest, STREAM_CRS};
 use crate::inference::{ModelSketchBundle, SecurityTier};
 use crate::passkey::{PasskeyPin, PinnedPasskey};
 #[cfg(feature = "insecure-synthetic-pki")]
-use crate::quorum_net::{own_binary_sha384, PkiEvidenceSource, ShardConfig, ShardServer};
+use dregg_id::ed448::Ed448SigningKey;
+#[cfg(feature = "insecure-synthetic-pki")]
+use crate::quorum_net::{own_binary_sha384, PkiEvidenceSource, ShardConfig, ShardOperator, ShardServer};
 use crate::quorum_net::{QuorumClient, QuorumPins, ShardEndpoint};
 use crate::stream_failover::FailoverConfig;
 use tee_verify_core::{root_certificate, TrustAnchors, VerifyTime};
@@ -61,6 +63,7 @@ CONFIDENTIAL TERNARY BONSAI 2.5 (PRIMARY ARCHITECTURE, PTQ1_0 GGUF, ChunkBuf W=3
 SHARD QUORUM (one OS process per shard, no weights; evidence is vendor-native and verified
 against pinned X.509 roots):
   shard-serve            --listen HOST:PORT --vendor snp|tdx|nitro --evidence-pki DIR
+                         --operator-key FILE --pq-root HEX [--epoch N]
                          [--measurement SHA384]   (DIR = root.der int.der leaf.der leaf_key.pkcs8;
                          the measurement defaults to the SHA-384 of this executable)
   quorum-query           --worker URL --channel PDA --keypair KP --sketch model.sketch --deposit-cap N
@@ -719,16 +722,28 @@ fn now_unix() -> i64 {
 #[cfg(feature = "insecure-synthetic-pki")]
 fn shard_serve(mut args: Flags) -> Result<(), String> {
     let (mut listen, mut v, mut pki, mut measurement) = ("127.0.0.1:0".to_string(), None, None, None);
+    let (mut op_key, mut pq_root, mut epoch) = (None, None, 0u64);
     while let Some(f) = args.next() {
         match f.as_str() {
             "--listen" => listen = args.value(&f)?,
             "--vendor" => v = Some(vendor(&args.value(&f)?)?),
             "--evidence-pki" => pki = Some(PathBuf::from(args.value(&f)?)),
             "--measurement" => measurement = Some(hex_decode_fixed::<48>(&args.value(&f)?)?),
+            "--operator-key" => op_key = Some(PathBuf::from(args.value(&f)?)),
+            "--pq-root" => pq_root = Some(hex_decode_fixed::<32>(&args.value(&f)?)?),
+            "--epoch" => epoch = args.value(&f)?.parse().map_err(|e| format!("--epoch: {e}"))?,
             other => return Err(format!("unknown flag for shard-serve: {other}")),
         }
     }
     let v = need(v, "--vendor")?;
+    let op_key = need(op_key, "--operator-key")?;
+    let seed = std::fs::read(&op_key).map_err(|e| format!("--operator-key {}: {e}", op_key.display()))?;
+    let seed: [u8; 57] = match seed.len() {
+        57 => seed.try_into().expect("57"),
+        _ => hex_decode_fixed::<57>(String::from_utf8_lossy(&seed).trim())
+            .map_err(|e| format!("--operator-key {}: 57 raw bytes or 114 hex digits: {e}", op_key.display()))?,
+    };
+    let operator = ShardOperator::new(Ed448SigningKey::from_seed(seed), need(pq_root, "--pq-root")?, epoch);
     let dir: PathBuf = need(pki, "--evidence-pki")?;
     let measurement = match measurement {
         Some(m) => m,
@@ -737,11 +752,14 @@ fn shard_serve(mut args: Flags) -> Result<(), String> {
     let evidence = PkiEvidenceSource::load(v, dir.as_path(), measurement, now_unix())
         .map_err(|e| format!("--evidence-pki {}: {e}", dir.display()))?;
     let root = evidence.root_digest();
-    let server = ShardServer::start(&listen, ShardConfig { evidence: Box::new(evidence) }).map_err(|e| e.to_string())?;
+    let operator_id = operator.operator_id();
+    let server = ShardServer::start(&listen, ShardConfig { evidence: Box::new(evidence), operator })
+        .map_err(|e| e.to_string())?;
     println!(
-        "shard serving | addr={} pid={} vendor={v:?} measurement={} pki_root_sha256={}",
+        "shard serving | addr={} pid={} operator={} vendor={v:?} measurement={} pki_root_sha256={}",
         server.local_addr(),
         std::process::id(),
+        hex_encode(operator_id.as_bytes()),
         hex_encode(&measurement),
         hex_encode(&root)
     );

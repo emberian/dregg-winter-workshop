@@ -32,6 +32,7 @@ bonsai-model = { workspace = true }
 bs58 = "0.5"
 dark-3pc-core = { workspace = true }
 dark-pouw = { workspace = true }
+dregg-id = { path = "../../../identity/crates/dregg-id" }
 dreggference-sdk = { path = "../dreggference-sdk" }
 dreggference-wire = { path = "../dreggference-wire", features = ["std"] }
 dsig-field = { workspace = true, features = ["std"] }
@@ -39,8 +40,6 @@ ed25519-dalek = "2.2"
 hfhss-wire = { workspace = true, features = ["std"] }
 libc = "0.2"
 libcrux-chacha20poly1305 = "0.0.11"
-libcrux-curve25519 = "0.0.10"
-libcrux-ml-kem = { version = "0.0.12", default-features = false, features = ["mlkem768", "std"] }
 litesvm = "0.18.3"
 panzk-passkey = { workspace = true }
 rand_core = { version = "0.6", features = ["getrandom"] }

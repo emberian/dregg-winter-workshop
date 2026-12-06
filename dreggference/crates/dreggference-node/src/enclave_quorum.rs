@@ -20,8 +20,8 @@
 //!   batch is interpolated at `X = 0`; a coefficient that fails is Berlekamp-Welch decoded, which
 //!   corrects up to `e` liars in the same round, with no retry and no abort;
 //! - every liar is named, and a [`ShardBlameReceipt`] proves it to a third party: the shard's
-//!   Ed25519 signature (its key is bound into its vendor evidence) over the Merkle root of its
-//!   reply, `t + 1 + e` agreeing signed witnesses, and the signed dealing check
+//!   Ed448 signature, under the staked operator key its vendor evidence binds to its
+//!   [`OperatorId`], over the Merkle root of its reply, `t + 1 + e` agreeing signed witnesses, and the signed dealing check
 //!   ([`certify_values`]) that rules out a dealer framing an honest shard with a bad share.
 //!
 //! A receipt opens one Merkle leaf of `t + 2 + e` shares, enough to interpolate it. So every
@@ -58,7 +58,10 @@ use dark_pouw::stream_reinspire::{
     tau, DirectStreamSketch, KskUpload, StreamLayerParams, StreamParams, Q_STREAM, STREAM_Q_BITS, STREAM_Q_FOLD,
     STREAM_SKETCH_TAU,
 };
-use ed25519_dalek::{Signature, VerifyingKey};
+use dregg_id::ed448::{Ed448Signature, Ed448SigningKey, Ed448VerifyingKey};
+use dregg_id::node::OperatorId;
+use dregg_id::slash::{verify_signed_statement, FraudKind, FraudProofEnvelope, FraudStatement};
+use dregg_id::x448::X448Public;
 use sha2::{Digest, Sha256, Sha384};
 use share_fountain::packed_pss::{
     barycentric_weights_mod, berlekamp_welch_decode_mod, lagrange_matrix_mod, mod_inv, poly_eval_mod,
@@ -74,8 +77,9 @@ use crate::ntt_q;
 /// Ring degree of the `Everyday80` `StreamReinsPIRe` profile.
 pub const RING_N: usize = 2048;
 pub const QUOTE_DOMAIN: &[u8] = b"DRGQUORUM/QUOTE/v1";
-/// Binds a shard's X25519 key, ML-KEM key and Ed25519 reply-signing key into one quoted digest.
-pub const SHARD_BIND_DOMAIN: &[u8] = b"DRGQUORUM/BIND/v2";
+/// Binds a shard's staked `OperatorId`, epoch, X448 key, ML-KEM-768 key hash and Ed448
+/// reply-signing key into one quoted digest.
+pub const SHARD_BIND_DOMAIN: &[u8] = b"DRGQUORUM/BIND/v3";
 const REPLY_DOMAIN: &[u8] = b"DRGQUORUM/REPLY/v1";
 const REQUEST_DOMAIN: &[u8] = b"DRGQUORUM/REQUEST/v1";
 const CERTIFY_DOMAIN: &[u8] = b"DRGQUORUM/CERTIFY/v1";
@@ -107,6 +111,8 @@ pub enum QuorumError {
     StaleNonce,
     #[error("quote does not bind the claimed shard key")]
     KeyNotBound,
+    #[error("claimed operator id is not derived from the shard's signing key and pq root")]
+    OperatorNotBound,
     #[error("two quotes carry the same shard key")]
     DuplicateShardKey,
     #[error("{have} distinct vendors attested, {need} required")]
@@ -161,14 +167,26 @@ pub fn shard_report_data(nonce: &[u8; 32], pubkey: &[u8; 32]) -> [u8; 64] {
     r
 }
 
-/// The quoted shard key: one digest over the channel keys and the reply-signing key, so the
-/// evidence that admits a shard also vouches for every reply it signs.
-pub fn shard_binding(x25519_pk: &[u8; 32], mlkem_ek_digest: &[u8; 32], sig_pk: &[u8; 32]) -> [u8; 32] {
+/// The quoted shard key: one digest over the staked operator, the session's channel keys and the
+/// operator's reply-signing key, so the evidence that admits a shard also vouches for every reply
+/// it signs and names the bond that answers for it.
+///
+/// `SHA-256(SHARD_BIND_DOMAIN || operator || epoch (8 B LE) || x448_pk (56 B) || mlkem_ek_hash
+/// (BLAKE3 of the 1184-byte encapsulation key) || ed448_pk (57 B))`.
+pub fn shard_binding(
+    operator: &OperatorId,
+    epoch: u64,
+    x448_pk: &X448Public,
+    mlkem_ek_hash: &[u8; 32],
+    sig_pk: &Ed448VerifyingKey,
+) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(SHARD_BIND_DOMAIN);
-    h.update(x25519_pk);
-    h.update(mlkem_ek_digest);
-    h.update(sig_pk);
+    h.update(operator.as_bytes());
+    h.update(epoch.to_le_bytes());
+    h.update(x448_pk.as_bytes());
+    h.update(mlkem_ek_hash);
+    h.update(sig_pk.as_bytes());
     h.finalize().into()
 }
 
@@ -606,7 +624,7 @@ pub fn decode_robust(
 }
 
 // ---------------------------------------------------------------------------------------------
-// Signed replies: a Merkle root over the coefficients under the shard's attested Ed25519 key
+// Signed replies: a Merkle root over the coefficients under the shard's attested Ed448 key
 // ---------------------------------------------------------------------------------------------
 
 fn leaf_hash(idx: usize, chunk: &[u64]) -> [u8; 32] {
@@ -696,6 +714,13 @@ pub fn request_digest(op: u8, body: &[u8]) -> [u8; 32] {
 }
 
 /// What a shard signs for every computed reply.
+///
+/// The signature is an Ed448 signature, under the shard operator's staked key, over the
+/// [`FraudStatement`] of [`ReplyHeader::statement`]: `kind = CorruptQuorumShard`, the operator's
+/// epoch, `session_id = session_nonce`, `round_or_step = op << 32 | round`, the operator id, and
+/// `payload_digest = BLAKE3(message())`. Every reply is thereby already a slashable commitment:
+/// it is harmless while the reply is on the codeword, and it is the `stmt_a` of the
+/// [`FraudProofEnvelope`] that [`ShardBlameReceipt::to_fraud_envelope`] builds once it is not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReplyHeader {
     pub session_nonce: [u8; 32],
@@ -721,9 +746,26 @@ impl ReplyHeader {
         m
     }
 
-    pub fn verify(&self, sig_pk: &[u8; 32], sig: &[u8; 64]) -> bool {
-        VerifyingKey::from_bytes(sig_pk)
-            .is_ok_and(|k| k.verify_strict(&self.message(), &Signature::from_bytes(sig)).is_ok())
+    /// The slashable statement this header is signed as, for the operator `operator` at `epoch`.
+    pub fn statement(&self, epoch: u64, operator: &OperatorId) -> FraudStatement {
+        FraudStatement {
+            kind: FraudKind::CorruptQuorumShard,
+            epoch,
+            session_id: self.session_nonce,
+            round_or_step: (u64::from(self.op) << 32) | u64::from(self.round),
+            accused_operator: *operator,
+            payload_digest: *blake3::hash(&self.message()).as_bytes(),
+        }
+    }
+
+    /// Sign as the operator `operator` at `epoch` holding `key`.
+    pub fn sign(&self, key: &Ed448SigningKey, epoch: u64, operator: &OperatorId) -> Ed448Signature {
+        self.statement(epoch, operator).sign(key)
+    }
+
+    /// Whether `sig` is `signer`'s signature over this header.
+    pub fn verify(&self, signer: &AttestedSigner, sig: &Ed448Signature) -> bool {
+        verify_signed_statement(&signer.sig_pk, &self.statement(signer.epoch, &signer.operator), sig).is_ok()
     }
 }
 
@@ -907,21 +949,38 @@ pub fn reply_mask(session_nonce: &[u8; 32], round: u32, digest: &[u8; 32], pads:
 // Third-party blame receipts
 // ---------------------------------------------------------------------------------------------
 
-/// A shard's attested identity: the quote and the key material its quoted digest binds.
+/// A shard's attested identity: the quote, the staked operator it claims, and the key material
+/// its quoted digest binds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttestedSigner {
     pub quote: ShardQuote,
-    pub x25519_pk: [u8; 32],
-    pub mlkem_ek_digest: [u8; 32],
-    pub sig_pk: [u8; 32],
+    /// `OperatorId::derive(&sig_pk, &pq_root)`: the bonded operator that answers for this shard.
+    pub operator: OperatorId,
+    pub pq_root: [u8; 32],
+    /// The staking epoch the operator signs its replies under.
+    pub epoch: u64,
+    pub x448_pk: X448Public,
+    /// BLAKE3 of the shard's ML-KEM-768 encapsulation key.
+    pub mlkem_ek_hash: [u8; 32],
+    pub sig_pk: Ed448VerifyingKey,
 }
 
 impl AttestedSigner {
-    fn verify(&self, policy: &QuorumPolicy) -> Result<TeeVendor, BlameError> {
-        if shard_binding(&self.x25519_pk, &self.mlkem_ek_digest, &self.sig_pk) != self.quote.ephemeral_shard_pubkey {
-            return Err(BlameError::Attestation(QuorumError::KeyNotBound));
+    /// The quoted digest these keys must match ([`shard_binding`]).
+    pub fn binding(&self) -> [u8; 32] {
+        shard_binding(&self.operator, self.epoch, &self.x448_pk, &self.mlkem_ek_hash, &self.sig_pk)
+    }
+
+    /// Check that the claimed operator is the one the signing key and `pq_root` derive, that the
+    /// quote binds exactly these keys, and that the quote verifies under `policy`.
+    pub fn verify(&self, policy: &QuorumPolicy) -> Result<TeeVendor, QuorumError> {
+        if OperatorId::derive(&self.sig_pk, &self.pq_root) != self.operator {
+            return Err(QuorumError::OperatorNotBound);
         }
-        policy.verify_quote(&self.quote).map_err(BlameError::Attestation)
+        if self.binding() != self.quote.ephemeral_shard_pubkey {
+            return Err(QuorumError::KeyNotBound);
+        }
+        policy.verify_quote(&self.quote)
     }
 }
 
@@ -932,9 +991,9 @@ pub struct BlamePoint {
     pub signer: AttestedSigner,
     pub alpha: u64,
     pub certify: [u64; CERTIFY_PROBES],
-    pub certify_sig: [u8; 64],
+    pub certify_sig: Ed448Signature,
     pub reply_root: [u8; 32],
-    pub reply_sig: [u8; 64],
+    pub reply_sig: Ed448Signature,
     /// The Merkle leaf holding the receipt's coordinate, and its path.
     pub leaf: Vec<u64>,
     pub path: Vec<[u8; 32]>,
@@ -947,10 +1006,10 @@ impl BlamePoint {
         signer: AttestedSigner,
         alpha: u64,
         certify: [u64; CERTIFY_PROBES],
-        certify_sig: [u8; 64],
+        certify_sig: Ed448Signature,
         reply: &[u64],
         reply_root: [u8; 32],
-        reply_sig: [u8; 64],
+        reply_sig: Ed448Signature,
         coordinate: usize,
     ) -> Self {
         let leaf = coordinate / MERKLE_LEAF;
@@ -1029,14 +1088,14 @@ fn on_one_poly(xs: &[u64], ys: &[u64], t: usize) -> Option<Vec<u64>> {
 
 impl ShardBlameReceipt {
     /// Check the receipt against the deployed quorum shape and the pinned roots. Returns the
-    /// accused shard's signing key and vendor.
+    /// accused shard's staked operator and vendor.
     pub fn verify(
         &self,
         cfg: &QuorumConfig,
         anchors: &TrustAnchors,
         allowed_binaries: &BTreeSet<[u8; 48]>,
         time: VerifyTime,
-    ) -> Result<([u8; 32], TeeVendor), BlameError> {
+    ) -> Result<(OperatorId, TeeVendor), BlameError> {
         cfg.validate().map_err(BlameError::Attestation)?;
         let (t, e) = (cfg.threshold_t, cfg.max_byzantine_e);
         if (self.threshold_t, self.max_byzantine_e) != (t, e) {
@@ -1050,9 +1109,11 @@ impl ShardBlameReceipt {
         }
         let points: Vec<&BlamePoint> = std::iter::once(&self.accused).chain(&self.witnesses).collect();
         let alphas: BTreeSet<u64> = points.iter().map(|p| p.alpha).collect();
-        let keys: BTreeSet<[u8; 32]> = points.iter().map(|p| p.signer.sig_pk).collect();
+        let keys: BTreeSet<Ed448VerifyingKey> = points.iter().map(|p| p.signer.sig_pk).collect();
+        let operators: BTreeSet<OperatorId> = points.iter().map(|p| p.signer.operator).collect();
         if alphas.len() != points.len()
             || keys.len() != points.len()
+            || operators.len() != points.len()
             || alphas.iter().any(|&a| a == 0 || a >= Q_STREAM)
         {
             return Err(BlameError::DuplicateShard);
@@ -1084,7 +1145,7 @@ impl ShardBlameReceipt {
         let leaf = (self.coordinate as usize) / MERKLE_LEAF;
         let leaf_offset = (self.coordinate as usize) % MERKLE_LEAF;
         for p in &points {
-            let vendor = p.signer.verify(&policy)?;
+            let vendor = p.signer.verify(&policy).map_err(BlameError::Attestation)?;
             accused_vendor.get_or_insert(vendor);
             let have = per_silicon.entry(vendor).and_modify(|c| *c += 1).or_insert(1);
             if *have > cfg.max_per_silicon {
@@ -1112,7 +1173,7 @@ impl ShardBlameReceipt {
                 count: self.count,
                 payload_root: p.reply_root,
             };
-            if !certify.verify(&p.signer.sig_pk, &p.certify_sig) || !reply.verify(&p.signer.sig_pk, &p.reply_sig) {
+            if !certify.verify(&p.signer, &p.certify_sig) || !reply.verify(&p.signer, &p.reply_sig) {
                 return Err(BlameError::BadSignature(p.alpha));
             }
             if p.leaf.len() <= leaf_offset
@@ -1137,8 +1198,300 @@ impl ShardBlameReceipt {
         if poly_eval_mod(&poly, self.accused.alpha, Q_STREAM) == self.accused.value(self.coordinate) {
             return Err(BlameError::AccusedConsistent);
         }
-        Ok((self.accused.signer.sig_pk, accused_vendor.expect("the accused point")))
+        Ok((self.accused.signer.operator, accused_vendor.expect("the accused point")))
     }
+}
+
+/// Magic of a [`ShardBlameReceipt`]'s canonical encoding (the `aux_evidence` of its envelope).
+pub const BLAME_RECEIPT_MAGIC: [u8; 8] = *b"DRGQBLM1";
+/// The largest evidence part accepted in a shard quote or receipt. Real documents are a few KiB.
+pub const MAX_EVIDENCE_PART: usize = 64 * 1024;
+/// The longest Merkle path a receipt may carry.
+const MAX_RECEIPT_PATH: usize = 64;
+
+/// `vendor tag || (u32 LE length || part)*`: the vendor-native evidence of a shard quote.
+pub fn encode_evidence(e: &Evidence, out: &mut Vec<u8>) {
+    let part = |out: &mut Vec<u8>, b: &[u8]| {
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(b);
+    };
+    match e {
+        Evidence::Nitro(doc) => {
+            out.push(TeeVendor::AwsNitro as u8);
+            part(out, doc);
+        }
+        Evidence::SevSnp { report, vcek, ask, ark } => {
+            out.push(TeeVendor::AmdSevSnp as u8);
+            for p in [report, vcek, ask, ark] {
+                part(out, p);
+            }
+        }
+        Evidence::Tdx(q) => {
+            out.push(TeeVendor::IntelTdx as u8);
+            part(out, q);
+        }
+    }
+}
+
+/// A bounds-checked cursor over untrusted bytes.
+pub(crate) struct Cursor<'a>(pub(crate) &'a [u8]);
+
+impl<'a> Cursor<'a> {
+    pub(crate) fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if self.0.len() < n {
+            return None;
+        }
+        let (h, t) = self.0.split_at(n);
+        self.0 = t;
+        Some(h)
+    }
+
+    pub(crate) fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
+        self.take(N).map(|b| b.try_into().expect("N"))
+    }
+
+    pub(crate) fn u32(&mut self) -> Option<u32> {
+        self.array().map(u32::from_le_bytes)
+    }
+
+    pub(crate) fn u64(&mut self) -> Option<u64> {
+        self.array().map(u64::from_le_bytes)
+    }
+
+    fn bytes(&mut self, max: usize) -> Option<Vec<u8>> {
+        let n = self.u32()? as usize;
+        (n <= max).then_some(())?;
+        self.take(n).map(<[u8]>::to_vec)
+    }
+}
+
+/// Inverse of [`encode_evidence`]; rejects unknown vendors and parts over [`MAX_EVIDENCE_PART`].
+pub(crate) fn decode_evidence(src: &mut Cursor<'_>) -> Option<Evidence> {
+    let vendor = src.take(1)?[0];
+    Some(match vendor {
+        1 => Evidence::SevSnp {
+            report: src.bytes(MAX_EVIDENCE_PART)?,
+            vcek: src.bytes(MAX_EVIDENCE_PART)?,
+            ask: src.bytes(MAX_EVIDENCE_PART)?,
+            ark: src.bytes(MAX_EVIDENCE_PART)?,
+        },
+        2 => Evidence::Tdx(src.bytes(MAX_EVIDENCE_PART)?),
+        3 => Evidence::Nitro(src.bytes(MAX_EVIDENCE_PART)?),
+        _ => return None,
+    })
+}
+
+impl AttestedSigner {
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(self.operator.as_bytes());
+        out.extend_from_slice(&self.pq_root);
+        out.extend_from_slice(&self.epoch.to_le_bytes());
+        out.extend_from_slice(self.x448_pk.as_bytes());
+        out.extend_from_slice(&self.mlkem_ek_hash);
+        out.extend_from_slice(self.sig_pk.as_bytes());
+        out.extend_from_slice(&self.quote.ephemeral_shard_pubkey);
+        encode_evidence(&self.quote.evidence, out);
+    }
+
+    fn decode(src: &mut Cursor<'_>) -> Option<Self> {
+        let operator = OperatorId(src.array()?);
+        let pq_root = src.array()?;
+        let epoch = src.u64()?;
+        let x448_pk = X448Public(src.array()?);
+        let mlkem_ek_hash = src.array()?;
+        let sig_pk = Ed448VerifyingKey::from_bytes(src.array()?).ok()?;
+        let ephemeral_shard_pubkey = src.array()?;
+        let evidence = decode_evidence(src)?;
+        Some(Self {
+            quote: ShardQuote { ephemeral_shard_pubkey, evidence },
+            operator,
+            pq_root,
+            epoch,
+            x448_pk,
+            mlkem_ek_hash,
+            sig_pk,
+        })
+    }
+}
+
+impl BlamePoint {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.signer.encode(out);
+        out.extend_from_slice(&self.alpha.to_le_bytes());
+        for v in self.certify {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(self.certify_sig.as_bytes());
+        out.extend_from_slice(&self.reply_root);
+        out.extend_from_slice(self.reply_sig.as_bytes());
+        out.extend_from_slice(&(self.leaf.len() as u32).to_le_bytes());
+        for v in &self.leaf {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.path.len() as u32).to_le_bytes());
+        for h in &self.path {
+            out.extend_from_slice(h);
+        }
+    }
+
+    fn decode(src: &mut Cursor<'_>) -> Option<Self> {
+        let signer = AttestedSigner::decode(src)?;
+        let alpha = src.u64()?;
+        let mut certify = [0u64; CERTIFY_PROBES];
+        for c in &mut certify {
+            *c = src.u64()?;
+        }
+        let certify_sig = Ed448Signature(src.array()?);
+        let reply_root = src.array()?;
+        let reply_sig = Ed448Signature(src.array()?);
+        let leaf_len = src.u32()? as usize;
+        (leaf_len <= MERKLE_LEAF).then_some(())?;
+        let leaf = (0..leaf_len).map(|_| src.u64()).collect::<Option<Vec<_>>>()?;
+        let path_len = src.u32()? as usize;
+        (path_len <= MAX_RECEIPT_PATH).then_some(())?;
+        let path = (0..path_len).map(|_| src.array()).collect::<Option<Vec<_>>>()?;
+        Some(Self { signer, alpha, certify, certify_sig, reply_root, reply_sig, leaf, path })
+    }
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum FraudEnvelopeError {
+    #[error("envelope signature or operator binding: {0:?}")]
+    Envelope(dregg_id::IdError),
+    #[error("envelope is not a single CorruptQuorumShard statement")]
+    WrongKind,
+    #[error("aux evidence is not a canonical shard blame receipt")]
+    MalformedReceipt,
+    #[error("envelope statement, key or signature is not the receipt's accused reply")]
+    NotTheAccusedReply,
+    #[error("blame receipt: {0}")]
+    Receipt(BlameError),
+}
+
+impl ShardBlameReceipt {
+    /// Canonical encoding: [`BLAME_RECEIPT_MAGIC`], the session fields, then the accused point
+    /// followed by every witness point.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&BLAME_RECEIPT_MAGIC);
+        out.extend_from_slice(&self.session_nonce);
+        out.extend_from_slice(&(self.threshold_t as u32).to_le_bytes());
+        out.extend_from_slice(&(self.max_byzantine_e as u32).to_le_bytes());
+        out.extend_from_slice(&self.certify_round.to_le_bytes());
+        out.extend_from_slice(&(self.certify_body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.certify_body);
+        out.extend_from_slice(&self.round.to_le_bytes());
+        out.push(self.op);
+        out.extend_from_slice(&(self.request_body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.request_body);
+        out.extend_from_slice(&self.count.to_le_bytes());
+        out.extend_from_slice(&self.coordinate.to_le_bytes());
+        out.extend_from_slice(&((self.witnesses.len() + 1) as u32).to_le_bytes());
+        for p in std::iter::once(&self.accused).chain(&self.witnesses) {
+            p.encode(&mut out);
+        }
+        out
+    }
+
+    /// Inverse of [`Self::to_bytes`]; rejects trailing bytes and oversized fields.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let mut src = Cursor(bytes);
+        (src.array()? == BLAME_RECEIPT_MAGIC).then_some(())?;
+        let session_nonce = src.array()?;
+        let threshold_t = src.u32()? as usize;
+        let max_byzantine_e = src.u32()? as usize;
+        let certify_round = src.u32()?;
+        let certify_body = src.bytes(bytes.len())?;
+        let round = src.u32()?;
+        let op = src.take(1)?[0];
+        let request_body = src.bytes(bytes.len())?;
+        let count = src.u64()?;
+        let coordinate = src.u64()?;
+        let n = src.u32()? as usize;
+        (1..=MAX_SHARDS).contains(&n).then_some(())?;
+        let accused = BlamePoint::decode(&mut src)?;
+        let witnesses = (1..n).map(|_| BlamePoint::decode(&mut src)).collect::<Option<Vec<_>>>()?;
+        src.0.is_empty().then_some(Self {
+            session_nonce,
+            threshold_t,
+            max_byzantine_e,
+            certify_round,
+            certify_body,
+            round,
+            op,
+            request_body,
+            count,
+            coordinate,
+            accused,
+            witnesses,
+        })
+    }
+
+    /// The accused shard's signed reply, as the slashable statement it was signed as.
+    pub fn accused_statement(&self) -> FraudStatement {
+        ReplyHeader {
+            session_nonce: self.session_nonce,
+            alpha: self.accused.alpha,
+            round: self.round,
+            op: self.op,
+            request_digest: request_digest(self.op, &self.request_body),
+            count: self.count,
+            payload_root: self.accused.reply_root,
+        }
+        .statement(self.accused.signer.epoch, &self.accused.signer.operator)
+    }
+
+    /// The `CorruptQuorumShard` fraud proof that slashes the accused shard's operator.
+    ///
+    /// Who signs what: the accused never signs an admission. Every computed reply a shard returns
+    /// is already signed, under its staked Ed448 key, as a `CorruptQuorumShard` [`FraudStatement`]
+    /// committing to that reply ([`ReplyHeader::statement`]). The envelope's `stmt_a` / `sig_a`
+    /// is that commitment for the reply the receipt convicts, so [`FraudProofEnvelope::verify`]
+    /// establishes attribution: the bonded operator `stmt_a.accused_operator` signed exactly this
+    /// reply. It does not establish guilt, because an honest reply carries an equally valid
+    /// statement. Guilt is the receipt itself, carried in `aux_evidence`: `t + 1 + e` attested
+    /// witnesses fix the codeword, the signed dealing check clears the dealer, and the accused's
+    /// Merkle-opened coefficient is off it. A slasher must therefore accept a `CorruptQuorumShard`
+    /// envelope only through [`verify_quorum_shard_fraud`], never on `FraudProofEnvelope::verify`
+    /// alone. Equivocation is not used: an honest client never sees two replies for one round,
+    /// and a lying shard need not equivocate to lie.
+    pub fn to_fraud_envelope(&self) -> FraudProofEnvelope {
+        FraudProofEnvelope {
+            accused_pk: self.accused.signer.sig_pk,
+            pq_root: self.accused.signer.pq_root,
+            stmt_a: self.accused_statement(),
+            sig_a: self.accused.reply_sig,
+            equivocation_b: None,
+            aux_evidence: self.to_bytes(),
+        }
+    }
+}
+
+/// Full check of a `CorruptQuorumShard` envelope: the envelope's attribution
+/// ([`FraudProofEnvelope::verify`]), that its `aux_evidence` is a [`ShardBlameReceipt`] whose
+/// accused reply is exactly the envelope's signed statement, and that the receipt convicts under
+/// the deployed quorum shape and pins. Returns the slashed operator and its vendor.
+pub fn verify_quorum_shard_fraud(
+    env: &FraudProofEnvelope,
+    cfg: &QuorumConfig,
+    anchors: &TrustAnchors,
+    allowed_binaries: &BTreeSet<[u8; 48]>,
+    time: VerifyTime,
+) -> Result<(OperatorId, TeeVendor), FraudEnvelopeError> {
+    env.verify().map_err(FraudEnvelopeError::Envelope)?;
+    if env.stmt_a.kind != FraudKind::CorruptQuorumShard || env.equivocation_b.is_some() {
+        return Err(FraudEnvelopeError::WrongKind);
+    }
+    let rc = ShardBlameReceipt::from_bytes(&env.aux_evidence).ok_or(FraudEnvelopeError::MalformedReceipt)?;
+    let accused = &rc.accused.signer;
+    if env.accused_pk != accused.sig_pk
+        || env.pq_root != accused.pq_root
+        || env.stmt_a != rc.accused_statement()
+        || env.sig_a != rc.accused.reply_sig
+    {
+        return Err(FraudEnvelopeError::NotTheAccusedReply);
+    }
+    rc.verify(cfg, anchors, allowed_binaries, time).map_err(FraudEnvelopeError::Receipt)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1366,7 +1719,6 @@ pub(crate) mod test_rig {
 mod tests {
     use super::test_rig::Rig;
     use super::*;
-    use ed25519_dalek::{Signer, SigningKey};
 
     fn three(r: &Rig) -> Vec<ShardQuote> {
         vec![
@@ -1595,28 +1947,37 @@ mod tests {
 
     struct Shard {
         signer: AttestedSigner,
-        key: SigningKey,
+        key: Ed448SigningKey,
         alpha: u64,
+    }
+
+    const EPOCH: u64 = 17;
+
+    /// A shard of operator `key` (with `pq_root = [pq; 32]`) on vendor `v`, quoted over its keys.
+    fn attested(r: &Rig, v: TeeVendor, key: &Ed448SigningKey, pq: u8, x: [u8; 56], ek: [u8; 32]) -> AttestedSigner {
+        let sig_pk = key.verifying_key();
+        let pq_root = [pq; 32];
+        let operator = OperatorId::derive(&sig_pk, &pq_root);
+        let x448_pk = X448Public(x);
+        let bind = shard_binding(&operator, EPOCH, &x448_pk, &ek, &sig_pk);
+        let quote = ShardQuote {
+            ephemeral_shard_pubkey: bind,
+            evidence: r.evidence(v, r.binary, shard_report_data(&r.nonce, &bind)),
+        };
+        AttestedSigner { quote, operator, pq_root, epoch: EPOCH, x448_pk, mlkem_ek_hash: ek, sig_pk }
     }
 
     fn shards(r: &Rig, n: usize) -> Vec<Shard> {
         (0..n)
             .map(|i| {
-                let key = SigningKey::from_bytes(&[i as u8 + 1; 32]);
-                let (x, ek) = ([i as u8; 32], [0xEE; 32]);
-                let sig_pk = key.verifying_key().to_bytes();
-                let bind = shard_binding(&x, &ek, &sig_pk);
-                let v = VENDORS3[i % 3];
-                let quote = ShardQuote {
-                    ephemeral_shard_pubkey: bind,
-                    evidence: r.evidence(v, r.binary, shard_report_data(&r.nonce, &bind)),
-                };
-                Shard { signer: AttestedSigner { quote, x25519_pk: x, mlkem_ek_digest: ek, sig_pk }, key, alpha: alpha(i) }
+                let key = Ed448SigningKey::from_seed([i as u8 + 1; 57]);
+                let signer = attested(r, VENDORS3[i % 3], &key, i as u8 + 100, [i as u8; 56], [0xEE; 32]);
+                Shard { signer, key, alpha: alpha(i) }
             })
             .collect()
     }
 
-    fn sign(r: &Rig, sh: &Shard, round: u32, op: u8, body: &[u8], values: &[u64]) -> ([u8; 32], [u8; 64]) {
+    fn sign(r: &Rig, sh: &Shard, round: u32, op: u8, body: &[u8], values: &[u64]) -> ([u8; 32], Ed448Signature) {
         let root = payload_root(values);
         let h = ReplyHeader {
             session_nonce: r.nonce,
@@ -1627,7 +1988,7 @@ mod tests {
             count: values.len() as u64,
             payload_root: root,
         };
-        (root, sh.key.sign(&h.message()).to_bytes())
+        (root, h.sign(&sh.key, sh.signer.epoch, &sh.signer.operator))
     }
 
     /// A dealing of `s` to `n` shards, the dealing check, one `UNMASK`-like reply round with
@@ -1644,7 +2005,7 @@ mod tests {
         let cfg_digest = deal_config_digest(cfg.max_byzantine_e, b"fixture-header");
         let cbody = certify_body(77, RING_N as u64, &cfg_digest, &roots);
         let sh = shards(r, n);
-        let certs: Vec<([u64; 2], [u8; 64])> = (0..n)
+        let certs: Vec<([u64; 2], Ed448Signature)> = (0..n)
             .map(|i| {
                 let v = certify_values(&r.nonce, &cbody, &shares[i]);
                 (v, sign(r, &sh[i], 3, OP_CERTIFY, &cbody, &v).1)
@@ -1655,7 +2016,7 @@ mod tests {
         if !frame {
             out[liar][coord] = add_q(out[liar][coord], 5);
         }
-        let signed: Vec<([u8; 32], [u8; 64])> = (0..n).map(|i| sign(r, &sh[i], 4, 5, &body, &out[i])).collect();
+        let signed: Vec<([u8; 32], Ed448Signature)> = (0..n).map(|i| sign(r, &sh[i], 4, 5, &body, &out[i])).collect();
         let point = |i: usize| {
             BlamePoint::new(sh[i].signer.clone(), sh[i].alpha, certs[i].0, certs[i].1, &out[i], signed[i].0, signed[i].1, coord)
         };
@@ -1676,13 +2037,68 @@ mod tests {
     }
 
     #[test]
+    fn blame_receipt_is_a_corrupt_quorum_shard_fraud_proof() {
+        let r = Rig::new();
+        let cfg = QuorumConfig { max_per_silicon: 5, ..QuorumConfig::new(4, 13, 3).unwrap() };
+        let (anchors, allow, at) = (r.anchors(), BTreeSet::from([r.binary]), VerifyTime::at(test_rig::NOW));
+        let rc = receipt_fixture(&r, &cfg, 6, 130, false);
+        assert_eq!(ShardBlameReceipt::from_bytes(&rc.to_bytes()).as_ref(), Some(&rc));
+
+        let env = rc.to_fraud_envelope();
+        env.verify().unwrap();
+        assert_eq!(env.stmt_a.kind, FraudKind::CorruptQuorumShard);
+        assert_eq!(env.stmt_a.accused_operator, rc.accused.signer.operator);
+        assert_eq!(env.stmt_a.epoch, EPOCH);
+        assert_eq!(env.stmt_a.session_id, r.nonce);
+        let env = FraudProofEnvelope::from_bytes(&env.to_bytes()).unwrap();
+        let slashed = verify_quorum_shard_fraud(&env, &cfg, &anchors, &allow, at).unwrap();
+        assert_eq!(slashed, (rc.accused.signer.operator, VENDORS3[6 % 3]));
+
+        // An honest shard's reply is just as validly signed: the envelope alone is attribution,
+        // and only the receipt in `aux_evidence` convicts.
+        let mut honest = rc.clone();
+        std::mem::swap(&mut honest.accused, &mut honest.witnesses[0]);
+        let framed = honest.to_fraud_envelope();
+        framed.verify().unwrap();
+        assert!(matches!(
+            verify_quorum_shard_fraud(&framed, &cfg, &anchors, &allow, at),
+            Err(FraudEnvelopeError::Receipt(BlameError::AccusedConsistent | BlameError::WitnessesDisagree))
+        ));
+        // The liar's signed statement cannot ride on a receipt about someone else's reply.
+        let mut t = env.clone();
+        t.aux_evidence = honest.to_bytes();
+        assert_eq!(
+            verify_quorum_shard_fraud(&t, &cfg, &anchors, &allow, at),
+            Err(FraudEnvelopeError::NotTheAccusedReply)
+        );
+        let mut t = env.clone();
+        t.aux_evidence.pop();
+        assert_eq!(
+            verify_quorum_shard_fraud(&t, &cfg, &anchors, &allow, at),
+            Err(FraudEnvelopeError::MalformedReceipt)
+        );
+        let mut t = env.clone();
+        t.sig_a.0[3] ^= 1;
+        assert!(matches!(
+            verify_quorum_shard_fraud(&t, &cfg, &anchors, &allow, at),
+            Err(FraudEnvelopeError::Envelope(_))
+        ));
+        let mut t = env.clone();
+        t.pq_root[0] ^= 1;
+        assert!(matches!(
+            verify_quorum_shard_fraud(&t, &cfg, &anchors, &allow, at),
+            Err(FraudEnvelopeError::Envelope(_))
+        ));
+    }
+
+    #[test]
     fn blame_receipts_convince_a_third_party_and_cannot_frame_an_honest_shard() {
         let r = Rig::new();
         let cfg = QuorumConfig { max_per_silicon: 5, ..QuorumConfig::new(4, 13, 3).unwrap() };
         let (anchors, allow, at) = (r.anchors(), BTreeSet::from([r.binary]), VerifyTime::at(test_rig::NOW));
         let rc = receipt_fixture(&r, &cfg, 6, 130, false);
-        let (pk, vendor) = rc.verify(&cfg, &anchors, &allow, at).unwrap();
-        assert_eq!((pk, vendor), (rc.accused.signer.sig_pk, VENDORS3[6 % 3]));
+        let (op, vendor) = rc.verify(&cfg, &anchors, &allow, at).unwrap();
+        assert_eq!((op, vendor), (rc.accused.signer.operator, VENDORS3[6 % 3]));
 
         // An honest shard swapped in as the accused is on the polynomial.
         let mut honest = rc.clone();
@@ -1714,8 +2130,22 @@ mod tests {
         t.accused.signer.sig_pk = t.witnesses[0].signer.sig_pk;
         assert!(t.verify(&cfg, &anchors, &allow, at).is_err());
         let mut t = rc.clone();
-        t.witnesses[0].signer.mlkem_ek_digest[0] ^= 1;
+        t.witnesses[0].signer.mlkem_ek_hash[0] ^= 1;
         assert_eq!(t.verify(&cfg, &anchors, &allow, at), Err(BlameError::Attestation(QuorumError::KeyNotBound)));
+        // Each bound field is load-bearing: another operator, epoch or X448 key breaks the quote.
+        let mut t = rc.clone();
+        t.witnesses[0].signer.x448_pk.0[0] ^= 1;
+        assert_eq!(t.verify(&cfg, &anchors, &allow, at), Err(BlameError::Attestation(QuorumError::KeyNotBound)));
+        let mut t = rc.clone();
+        t.witnesses[0].signer.epoch += 1;
+        assert!(t.verify(&cfg, &anchors, &allow, at).is_err());
+        // Claiming an operator id the key and pq root do not derive is refused.
+        let mut t = rc.clone();
+        t.accused.signer.operator = OperatorId([0xAB; 32]);
+        assert_eq!(t.verify(&cfg, &anchors, &allow, at), Err(BlameError::Attestation(QuorumError::OperatorNotBound)));
+        let mut t = rc.clone();
+        t.accused.signer.pq_root[0] ^= 1;
+        assert_eq!(t.verify(&cfg, &anchors, &allow, at), Err(BlameError::Attestation(QuorumError::OperatorNotBound)));
         assert!(matches!(
             rc.verify(&cfg, &Rig::new().anchors(), &allow, at),
             Err(BlameError::Attestation(QuorumError::Evidence { .. }))
@@ -1845,21 +2275,15 @@ mod tests {
         let mut next = seeded_words(b"stuff-keys");
         for i in 0..n {
             let v = if i == 0 { TeeVendor::AmdSevSnp } else { TeeVendor::AwsNitro };
-            let mut seed = [0u8; 32];
-            for ch in seed.chunks_exact_mut(8) {
-                ch.copy_from_slice(&next().to_le_bytes());
+            let mut seed = [0u8; 57];
+            for ch in seed.chunks_mut(8) {
+                ch.copy_from_slice(&next().to_le_bytes()[..ch.len()]);
             }
-            let key = SigningKey::from_bytes(&seed);
-            let sig_pk = key.verifying_key().to_bytes();
-            let (x, ek) = ([i as u8 + 10; 32], [i as u8 + 80; 32]);
-            let bind = shard_binding(&x, &ek, &sig_pk);
-            let quote = ShardQuote {
-                ephemeral_shard_pubkey: bind,
-                evidence: r.evidence(v, r.binary, shard_report_data(&r.nonce, &bind)),
-            };
-            sh.push(Shard { signer: AttestedSigner { quote, x25519_pk: x, mlkem_ek_digest: ek, sig_pk }, key, alpha: alpha(i) });
+            let key = Ed448SigningKey::from_seed(seed);
+            let signer = attested(&r, v, &key, i as u8, [i as u8 + 10; 56], [i as u8 + 80; 32]);
+            sh.push(Shard { signer, key, alpha: alpha(i) });
         }
-        let certs: Vec<([u64; 2], [u8; 64])> = (0..n)
+        let certs: Vec<([u64; 2], Ed448Signature)> = (0..n)
             .map(|i| {
                 let v = certify_values(&r.nonce, &cbody, &shares[i]);
                 (v, sign(&r, &sh[i], 3, OP_CERTIFY, &cbody, &v).1)
@@ -1870,7 +2294,7 @@ mod tests {
         for i in 1..n {
             out[i][10] = add_q(out[i][10], 42);
         }
-        let signed: Vec<([u8; 32], [u8; 64])> = (0..n).map(|i| sign(&r, &sh[i], 4, 5, &body, &out[i])).collect();
+        let signed: Vec<([u8; 32], Ed448Signature)> = (0..n).map(|i| sign(&r, &sh[i], 4, 5, &body, &out[i])).collect();
         let pt = |i: usize| {
             BlamePoint::new(sh[i].signer.clone(), sh[i].alpha, certs[i].0, certs[i].1, &out[i], signed[i].0, signed[i].1, 10)
         };

@@ -138,7 +138,26 @@ impl Quorum {
         }
         let shards = SHARDS
             .iter()
-            .map(|v| Daemon::spawn(&["shard-serve", "--listen", "127.0.0.1:0", "--vendor", v, "--evidence-pki", &pki_dir(dir, v)]))
+            .enumerate()
+            .map(|(i, v)| {
+                // Each shard answers as its own staked operator (57-byte Ed448 seed, 114 hex digits).
+                let key = dir.join(format!("operator{i}.key"));
+                std::fs::write(&key, format!("{:02x}", i + 1).repeat(57)).unwrap();
+                let pq_root = format!("{:02x}", 0x40 + i).repeat(32);
+                Daemon::spawn(&[
+                    "shard-serve",
+                    "--listen",
+                    "127.0.0.1:0",
+                    "--vendor",
+                    v,
+                    "--evidence-pki",
+                    &pki_dir(dir, v),
+                    "--operator-key",
+                    key.to_str().unwrap(),
+                    "--pq-root",
+                    &pq_root,
+                ])
+            })
             .collect();
         Self { dir: dir.to_path_buf(), shards }
     }
