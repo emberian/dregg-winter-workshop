@@ -1234,16 +1234,9 @@ pub mod dispute58 {
         Ok(())
     }
 
-    /// Initialize `Dispute58State` in-place on `dst` (`1,248 B`).
-    pub fn init_dispute_state(
-        dst: &mut [u8],
-        p: &OpenDisputeParams,
-        b_star_opening: Option<(u32, u32, u64)>,
-        now_slot: u64,
-    ) -> Result<(), Dispute58Error> {
-        if dst.len() != DISPUTE58_STATE_LEN || dst[..8] != [0u8; 8] {
-            return Err(Dispute58Error::MalformedData);
-        }
+    /// Parameter checks of [`init_dispute_state`], callable before any account is created so a
+    /// malformed open fails before the program spends CU on `CreateAccount` and the bond transfer.
+    pub fn validate_open_params(p: &OpenDisputeParams) -> Result<(), Dispute58Error> {
         if !valid_dispute58_dims(p.m_rows, p.dim_k, p.dim_n, p.case_a_len) {
             return Err(Dispute58Error::InvalidDimensions);
         }
@@ -1258,6 +1251,20 @@ pub mod dispute58 {
         {
             return Err(Dispute58Error::MalformedData);
         }
+        Ok(())
+    }
+
+    /// Initialize `Dispute58State` in-place on `dst` (`1,248 B`).
+    pub fn init_dispute_state(
+        dst: &mut [u8],
+        p: &OpenDisputeParams,
+        b_star_opening: Option<(u32, u32, u64)>,
+        now_slot: u64,
+    ) -> Result<(), Dispute58Error> {
+        if dst.len() != DISPUTE58_STATE_LEN || dst[..8] != [0u8; 8] {
+            return Err(Dispute58Error::MalformedData);
+        }
+        validate_open_params(p)?;
         dst.fill(0);
         dst[off::MAGIC..off::MAGIC + 8].copy_from_slice(&DISPUTE58_MAGIC);
         dst[off::SCALE_MODE] = p.scale_mode as u8;

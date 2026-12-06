@@ -9,7 +9,8 @@
 use hfhss_wire::col_dispute::dispute58::{
     apply_challenger_pick_chunk, apply_claim_timeout, apply_open_b_star, apply_resolve_case_a_step,
     apply_resolve_case_b_step, apply_select_case, apply_worker_open_y, apply_worker_post_coarse,
-    apply_worker_post_fine, check_state_magic, init_dispute_state, off, op, verify_b_star_opening,
+    apply_worker_post_fine, check_state_magic, init_dispute_state, off, op, validate_open_params,
+    verify_b_star_opening,
     Dispute58Error, Dispute58Status, OpenDisputeParams, ScaleMode, CHALLENGER_BOND_LAMPORTS,
     DISPUTE58_CLOSED_MAGIC, DISPUTE58_STATE_LEN, DISPUTE58_TOMBSTONE_LEN, SEED_DISPUTE58,
 };
@@ -159,6 +160,27 @@ fn handle_open(
     };
 
     let bump = verify_dispute58_pda(pda.address(), &worker, &receipt_digest, program_id)?;
+    let params = OpenDisputeParams {
+        bump,
+        scale_mode,
+        scale_shift_s,
+        receipt_digest,
+        worker,
+        challenger: *challenger.address().as_array(),
+        source_record,
+        w_matrix_root,
+        h_matrix_root,
+        query_root,
+        ksk_root,
+        y_root,
+        b_star_root,
+        m_rows,
+        dim_k,
+        dim_n,
+        case_a_len,
+    };
+    // Reject malformed roots/dims before paying for `CreateAccount` and the bond transfer.
+    validate_open_params(&params).map_err(map_err)?;
     let bump_s = [bump];
     let seeds = [
         Seed::from(SEED_DISPUTE58),
@@ -184,25 +206,6 @@ fn handle_open(
     .invoke()?;
 
     let now_slot = Clock::get()?.slot;
-    let params = OpenDisputeParams {
-        bump,
-        scale_mode,
-        scale_shift_s,
-        receipt_digest,
-        worker,
-        challenger: *challenger.address().as_array(),
-        source_record,
-        w_matrix_root,
-        h_matrix_root,
-        query_root,
-        ksk_root,
-        y_root,
-        b_star_root,
-        m_rows,
-        dim_k,
-        dim_n,
-        case_a_len,
-    };
     let mut dst = pda.try_borrow_mut()?;
     init_dispute_state(&mut dst, &params, b_star_opening, now_slot).map_err(map_err)
 }

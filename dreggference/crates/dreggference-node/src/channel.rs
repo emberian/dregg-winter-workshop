@@ -16,7 +16,7 @@ use dreggference_sdk::{
     ix_deposit_anon_pool_leaf_qsag_1tx, pool_nullifier_pda,
 };
 use dreggference_wire::anon_pool::{
-    decode_qsag_spend_atomic_1tx, spend_ticket_nonce, AnonPoolError, AnonPoolState,
+    decode_qsag_spend_atomic_1tx, spend_ticket_nonce, AnonPoolError, AnonPoolParams, AnonPoolState,
     OpenAnonPoolChannelArgs, PoolNullifierRecord, PoolOpenClaim, PoolVaultState,
     SparseAnonPoolTree,
 };
@@ -1260,7 +1260,7 @@ pub struct AnonPoolLedger {
     verifier_authority: Address,
     policy: AnonPoolPolicyConfig,
     rp_id_hash: [u8; 32],
-    state: AnonPoolState,
+    state: AnonPoolState<Box<[u8]>>,
     vault: PoolVaultState,
     tree: SparseAnonPoolTree,
     spent_nullifiers: BTreeMap<[u8; 32], PoolNullifierRecord>,
@@ -1277,14 +1277,14 @@ impl AnonPoolLedger {
     ) -> Result<Self, AnonPoolError> {
         let (_, pool_bump) = anon_pool_pda(&program_id, &policy.pool_id);
         let (_, vault_bump) = anon_pool_vault_pda(&program_id, &policy.pool_id);
-        let state = AnonPoolState::new(
-            policy.pool_id,
-            NATIVE_SOL_MINT,
-            policy.denomination,
-            policy.qsag_vault,
-            policy.depth,
-            pool_bump,
-        )?;
+        let state = AnonPoolState::new_boxed(&AnonPoolParams {
+            pool_id: policy.pool_id,
+            payment_mint: NATIVE_SOL_MINT,
+            denomination: policy.denomination,
+            qsag_vault: policy.qsag_vault,
+            depth: policy.depth,
+            bump: pool_bump,
+        })?;
         let tree = SparseAnonPoolTree::new(usize::from(policy.depth))?;
         debug_assert_eq!(state.current_root(), tree.root());
         let vault = PoolVaultState {
@@ -1312,10 +1312,10 @@ impl AnonPoolLedger {
     }
 
     pub fn pool_id(&self) -> [u8; 32] {
-        self.state.pool_id
+        *self.state.pool_id()
     }
 
-    pub fn state(&self) -> &AnonPoolState {
+    pub fn state(&self) -> &AnonPoolState<Box<[u8]>> {
         &self.state
     }
 
@@ -1339,15 +1339,18 @@ impl AnonPoolLedger {
         amount: u64,
         qsag_funding: Option<(u8, &[u8])>,
     ) -> Result<(u32, [u8; 32], Instruction), AnonPoolOpenError> {
-        if amount != self.state.denomination {
+        let denomination = self.state.denomination();
+        let pool_id = *self.state.pool_id();
+        let qsag_vault = *self.state.qsag_vault();
+        if amount != denomination {
             return Err(AnonPoolOpenError::DenominationMismatch {
-                expected: self.state.denomination,
+                expected: denomination,
                 got: amount,
             });
         }
         let deposit_ix = match qsag_funding {
             Some((profile, ix_bytes)) => {
-                if self.state.qsag_vault == [0u8; 32] {
+                if qsag_vault == [0u8; 32] {
                     return Err(AnonPoolOpenError::InvalidFunding(
                         "pool has no configured qsag_vault".into(),
                     ));
@@ -1357,28 +1360,28 @@ impl AnonPoolLedger {
                         "invalid qsag SPEND_ATOMIC_1TX instruction payload".into(),
                     )
                 })?;
-                if decoded.amount != self.state.denomination {
+                if decoded.amount != denomination {
                     return Err(AnonPoolOpenError::DenominationMismatch {
-                        expected: self.state.denomination,
+                        expected: denomination,
                         got: decoded.amount,
                     });
                 }
                 let qsag_prog = self
                     .policy
                     .qsag_program_id
-                    .unwrap_or_else(|| Address::new_from_array(self.state.qsag_vault));
+                    .unwrap_or_else(|| Address::new_from_array(qsag_vault));
                 ix_deposit_anon_pool_leaf_qsag_1tx(
                     &self.program_id,
-                    &self.state.pool_id,
+                    &pool_id,
                     &qsag_prog,
-                    &Address::new_from_array(self.state.qsag_vault),
+                    &Address::new_from_array(qsag_vault),
                     id_leaf,
                 )
             }
             None => ix_deposit_anon_pool_leaf(
                 &self.program_id,
                 &self.verifier_authority,
-                &self.state.pool_id,
+                &pool_id,
                 id_leaf,
             ),
         };
@@ -1396,7 +1399,7 @@ impl AnonPoolLedger {
         self.vault.liability_lamports = self
             .vault
             .liability_lamports
-            .checked_add(self.state.denomination)
+            .checked_add(denomination)
             .ok_or_else(|| AnonPoolOpenError::InvalidBundle("vault liability overflow".into()))?;
         self.vault.total_deposits = self.vault.total_deposits.saturating_add(1);
         Ok((idx_p, root_p, deposit_ix))
@@ -1477,16 +1480,20 @@ impl AnonPoolLedger {
             .map_err(|e| AnonPoolOpenError::InvalidBundle(format!("{e:?}")))?;
 
         // Fail-closed pool pinning checks BEFORE expensive proof verification.
-        if bundle.pool.pool_id != self.state.pool_id {
+        let pool_id = *self.state.pool_id();
+        let depth = self.state.depth();
+        let denomination = self.state.denomination();
+        let qsag_vault = *self.state.qsag_vault();
+        if bundle.pool.pool_id != pool_id {
             return Err(AnonPoolOpenError::PoolIdMismatch);
         }
-        if bundle.pool.depth != usize::from(self.state.depth) {
+        if bundle.pool.depth != usize::from(depth) {
             return Err(AnonPoolOpenError::DepthMismatch {
-                expected: self.state.depth,
+                expected: depth,
                 got: bundle.pool.depth,
             });
         }
-        let expected_spend_nonce = spend_ticket_nonce(&self.state.pool_id);
+        let expected_spend_nonce = spend_ticket_nonce(&pool_id);
         if bundle.pool.ticket_nonce != expected_spend_nonce
             || bundle.pool.ticket_nonce == bundle.pool.channel_pda
         {
@@ -1498,9 +1505,9 @@ impl AnonPoolLedger {
         if self.spent_nullifiers.contains_key(&bundle.pool.nullifier) {
             return Err(AnonPoolOpenError::NullifierAlreadySpent);
         }
-        if bundle.scope.spend_cap == 0 || bundle.scope.spend_cap > self.state.denomination {
+        if bundle.scope.spend_cap == 0 || bundle.scope.spend_cap > denomination {
             return Err(AnonPoolOpenError::DenominationMismatch {
-                expected: self.state.denomination,
+                expected: denomination,
                 got: bundle.scope.spend_cap,
             });
         }
@@ -1510,7 +1517,7 @@ impl AnonPoolLedger {
             || bundle.pk_chan == self.worker.to_bytes()
             || VerifyingKey::from_bytes(&bundle.pk_chan).is_err()
             || refund_owner_arr == [0u8; 32]
-            || (self.state.qsag_vault != [0u8; 32] && refund_owner_arr == self.state.qsag_vault)
+            || (qsag_vault != [0u8; 32] && refund_owner_arr == qsag_vault)
         {
             return Err(AnonPoolOpenError::InvalidBundle(
                 "invalid pk_chan or refund_owner".into(),
@@ -1536,28 +1543,28 @@ impl AnonPoolLedger {
         // Full zero-knowledge `panzk-passkey` proof verification (P-256 + WebAuthn + D-level BLAKE3 Merkle + nym + nullifier).
         bundle
             .verify_with(
-                usize::from(self.state.depth),
-                &self.state.pool_id,
+                usize::from(depth),
+                &pool_id,
                 |pk, msg, sig| verify(pk, msg, sig).is_some(),
             )
             .map_err(|e| AnonPoolOpenError::ZkProofRejected(format!("{e:?}")))?;
 
         let claim = PoolOpenClaim {
-            pool_id: self.state.pool_id,
+            pool_id,
             depth: bundle.pool.depth as u8,
             pool_root: bundle.pool.pool_root,
             ticket_nonce: bundle.pool.ticket_nonce,
             nullifier: bundle.pool.nullifier,
             chan_nym: bundle.pool.chan_nym,
             channel_pda,
-            amount: self.state.denomination,
+            amount: denomination,
         };
         self.state
             .verify_open_claim(&claim, self.spent_nullifiers.contains_key(&claim.nullifier))
             .map_err(|e| match e {
                 AnonPoolError::NullifierAlreadySpent => AnonPoolOpenError::NullifierAlreadySpent,
                 AnonPoolError::DepthMismatch => AnonPoolOpenError::DepthMismatch {
-                    expected: self.state.depth,
+                    expected: depth,
                     got: usize::from(claim.depth),
                 },
                 AnonPoolError::UnknownRoot => AnonPoolOpenError::UnknownRoot,
@@ -1566,20 +1573,19 @@ impl AnonPoolLedger {
                     AnonPoolOpenError::InvalidSpendTicketNonce
                 }
                 AnonPoolError::DenominationMismatch => AnonPoolOpenError::DenominationMismatch {
-                    expected: self.state.denomination,
+                    expected: denomination,
                     got: claim.amount,
                 },
                 other => AnonPoolOpenError::Pool(other),
             })?;
 
-        if self.vault.liability_lamports < self.state.denomination {
+        if self.vault.liability_lamports < denomination {
             return Err(AnonPoolOpenError::InsufficientVaultFunds);
         }
 
-        let (_, null_bump) =
-            pool_nullifier_pda(&self.program_id, &self.state.pool_id, &claim.nullifier);
+        let (_, null_bump) = pool_nullifier_pda(&self.program_id, &pool_id, &claim.nullifier);
         let nullifier_record = PoolNullifierRecord {
-            pool_id: self.state.pool_id,
+            pool_id,
             nullifier: claim.nullifier,
             chan_nym: claim.chan_nym,
             channel_pda,
@@ -1600,7 +1606,7 @@ impl AnonPoolLedger {
             &open_args,
         );
         let binding = AnonPoolChannelBinding {
-            pool_id: self.state.pool_id,
+            pool_id,
             chan_nym: claim.chan_nym,
             nullifier: claim.nullifier,
             channel_pda,
@@ -1608,7 +1614,7 @@ impl AnonPoolLedger {
             pk_chan: bundle.pk_chan,
             refund_owner: refund_owner_arr,
             epoch: bundle.epoch,
-            denomination: self.state.denomination,
+            denomination,
             spent_slot: current_slot,
         };
         Ok(PreparedAnonPoolOpen {

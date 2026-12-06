@@ -1087,10 +1087,10 @@ impl WorkerHttpServer {
         Ok(pda)
     }
 
-    pub fn anon_pool_state(&self, pool_id: &[u8; 32]) -> Option<AnonPoolState> {
+    pub fn anon_pool_state(&self, pool_id: &[u8; 32]) -> Option<AnonPoolState<Box<[u8]>>> {
         let ledger = self.state.anon_pools.lock().unwrap().get(pool_id).cloned()?;
         let guard = ledger.lock().unwrap();
-        Some(*guard.state())
+        Some(guard.state().clone())
     }
 
     pub fn anon_pool_nullifier(
@@ -1656,7 +1656,9 @@ fn handle_pool_deposit(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u
             Ok(v) => v,
             Err(e) => return (e.http_status(), err_json(e)),
         };
-    let st = *guard.state();
+    let depth = guard.state().depth();
+    let denomination = guard.state().denomination();
+    let next_leaf_index = guard.state().next_leaf_index();
     drop(guard);
 
     let (pool_pda, _) = anon_pool_pda(&state.program_id, &pool_id);
@@ -1665,11 +1667,11 @@ fn handle_pool_deposit(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u
         pool_id_hex: hex_encode(&pool_id),
         pool_pda: pool_pda.to_string(),
         pool_vault_pda: pool_vault_pda.to_string(),
-        depth: st.depth,
-        denomination: st.denomination,
+        depth,
+        denomination,
         leaf_index,
         pool_root_hex: hex_encode(&pool_root),
-        next_leaf_index: st.next_leaf_index,
+        next_leaf_index,
         deposit_ix_data_b64: BASE64.encode(&deposit_ix.data),
     };
     ("200 OK", serde_json::to_vec(&resp).unwrap())
@@ -1691,13 +1693,14 @@ fn respond_pool_merkle_proof(
             err_json(format!("leaf_index {leaf_index} out of range")),
         );
     };
-    let st = *guard.state();
+    let depth = guard.state().depth();
+    let denomination = guard.state().denomination();
     drop(guard);
 
     let resp = PoolMerkleProofResponse {
         pool_id_hex: hex_encode(&pool_id),
-        depth: st.depth,
-        denomination: st.denomination,
+        depth,
+        denomination,
         leaf_index,
         pool_root_hex: hex_encode(&pool_root),
         spend_ticket_nonce_hex: hex_encode(&spend_ticket_nonce(&pool_id)),
