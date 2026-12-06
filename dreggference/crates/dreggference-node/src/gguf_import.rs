@@ -1,47 +1,72 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! GGUF v3 importer: transcodes native `PTQ1_0` projection tensors into the column-tile `.ptq1`
-//! files that [`Ptq1MatrixWorker`] maps, plus a `ModelManifest` over the imported matrices.
+//! GGUF v3 importer for Ternary Bonsai (`PTQ1_0`, `2B` & `27B` + `blk.64` MTP):
+//! transcodes native `PTQ1_0` projection tensors into column-tile `.ptq1` files
+//! mapped by [`Ptq1MatrixWorker`], parses `prism.hadamard.*` and Qwen3.5/Bonsai
+//! architecture metadata, and produces an [`ImportManifest`] carrying exact
+//! per-column requantization scales.
 //!
-//! The reader seeks over the GGUF header and each tensor in turn; it never loads the whole file.
+//! The reader seeks over the GGUF header and each tensor in turn; it never loads
+//! the whole file at once.
 //!
 //! # Layout
 //!
-//! A GGUF `PTQ1_0` tensor with dims `[K, N]` stores `N` output rows, each `K / 128` blocks of
-//! `28` bytes: `26` bytes of base-3 packed trits for `128` weights followed by an `f16` group
-//! scale `d`. A `.ptq1` file is a sequence of `128 x 128` tiles in `(k-block, column-tile)` order;
-//! tile `(bl, bj)` holds the `128` blocks of columns `bj*128 .. bj*128+128` at k-block `bl`
-//! followed by one `i8` integer scale `q` per column.
+//! A GGUF `PTQ1_0` tensor with dims `[K, N]` stores `N` output rows, each `K / 128`
+//! blocks of `28` bytes: `26` bytes of base-3 packed trits for `128` weights
+//! followed by an `f16` group scale `d`. A `.ptq1` file is a sequence of `128 x 128`
+//! tiles in `(k-block, column-tile)` order; tile `(bl, bj)` holds the `128` blocks
+//! of columns `bj*128 .. bj*128+128` at k-block `bl` followed by one `i8` integer
+//! scale `q` per column.
 //!
-//! # Scale requantization
+//! # Per-Column Scale Requantization
 //!
-//! The court and the `StreamReinsPIRe` scan work over integer weights `trit * q` with
-//! `1 <= q <= 127`, while GGUF scales are real `f16` values. The importer picks one step per
-//! tensor, `step = max(d) / 127`, and sets `q = clamp(round(d / step), 1, 127)`. The trits are
-//! copied byte for byte. The block's `f16` tail is rewritten to `q` so the block dequantizes to
-//! the integer weight exactly. A matrix's real-valued output is `step * (integer output)`; the
-//! step and the relative error of the requantized scales are recorded per matrix in the import
-//! manifest.
+//! Real Bonsai `PTQ1_0` projection tensors exhibit large cross-column dynamic range
+//! (up to `8,880x` across output channels on `27B`), whereas within any single output
+//! column `j` the `K / 128` group scales `s_{g,j}` stay tightly clustered (median
+//! `1.12x` ratio). Per-tensor quantization `step = max_{g,j}(s_{g,j}) / 127` destroys
+//! narrow columns; instead we normalize **each column independently**:
+//!
+//! - [`ScaleQuantMode::ColMaxNorm7`] (`M = 7`, `[0..=127]`, `.ptq1` `i8` compatible):
+//!   `col_scale[j] = s_{max,j} / 127`, `m_{g,j} = round((s_{g,j} / s_{max,j}) * 127)`.
+//!   Groups with `m_{g,j} == 0` (including all-zero columns) emit zero trits with
+//!   `q = 1` so `trit * q == 0` while preserving court admissibility `1 <= q <= 127`.
+//! - [`ScaleQuantMode::ColMaxNorm8`] (`M = 8`, `u8` `[0..=255]`):
+//!   `col_scale[j] = s_{max,j} / 255`, `m_{g,j} = round((s_{g,j} / s_{max,j}) * 255)`.
+//! - [`ScaleQuantMode::ColSharedExp`] (`M in 11..=14`, lossless `u16` mode):
+//!   `e_{max,j} = floor(log2(s_{max,j}))`, `col_scale[j] = 2^{e_{max,j} - (M - 1)}`,
+//!   `m_{g,j} = round(s_{g,j} / col_scale[j]) in [0..=2^M - 1]`. At `M = 14`, every
+//!   `f16` group scale within 4 octaves (`16x`) of `s_{max,j}` is represented with
+//!   **exact zero rounding error**.
+//!
+//! Post-Hadamard activations are quantized via **exact per-token symmetric `absmax`**
+//! ([`quantize_activations_absmax`], `B_act = 10` or `8`), with **zero sigma-clamping**.
 
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use bonsai_model::{BonsaiConfig, MtpConfig};
+use dark_pouw::bonsai_ternary_pouw::IntWeight;
 use dreggference_wire::channel::{manifest_root, sha256, ManifestEntry};
 use dreggference_wire::col_dispute::{PTQ1_BLOCK_BYTES, TILE};
 use serde::{Deserialize, Serialize};
 
 use crate::inference::{InferenceError, Ptq1MatrixWorker, PTJ1_TILE_BYTES};
 
+/// `ggml_type` of `F32`.
+pub const GGML_TYPE_F32: u32 = 0;
+/// `ggml_type` of `F16`.
+pub const GGML_TYPE_F16: u32 = 1;
 /// `ggml_type` of `PTQ1_0`.
 pub const GGML_TYPE_PTQ1_0: u32 = 143;
 /// Bytes per `128`-weight `PTQ1_0` block: `26` packed trit bytes and an `f16` scale.
 pub const PTQ1_0_BLOCK_BYTES: usize = PTQ1_BLOCK_BYTES;
+
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 const DEFAULT_ALIGNMENT: u64 = 32;
 const MAX_STRING: u64 = 1 << 24;
 const MAX_COUNT: u64 = 1 << 22;
-const MAX_TENSOR_BYTES: u64 = 1 << 31;
+const MAX_TENSOR_BYTES: u64 = 1 << 32;
 
 fn bad(msg: impl Into<String>) -> InferenceError {
     InferenceError::Gguf(msg.into())
@@ -57,10 +82,105 @@ pub struct TensorInfo {
     pub offset: u64,
 }
 
-/// Parsed GGUF header: the tensor table and the architecture string.
+/// Parsed `prism.hadamard.*` rotation metadata from a Bonsai GGUF header.
+///
+/// - Version `1` (`Ternary-Bonsai-2.5-27B`): unsigned Sylvester Walsh-Hadamard `H_1024`.
+/// - Version `2` (`Ternary-Bonsai-2-2B` / `2.5-2B`): explicit-sign `H_512` with `sign_widths`,
+///   `sign_values` (`{-1, +1}`), `inverse_weight_names` (e.g. `["token_embd.weight"]`), and
+///   `tied_output`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrismHadamardMeta {
+    pub version: u32,
+    pub block_size: u32,
+    pub transform: String,
+    pub axis: String,
+    #[serde(default)]
+    pub sign_mode: Option<String>,
+    #[serde(default)]
+    pub tied_output: bool,
+    #[serde(default)]
+    pub weight_names: Vec<String>,
+    #[serde(default)]
+    pub inverse_weight_names: Vec<String>,
+    #[serde(default)]
+    pub sign_widths: Vec<u32>,
+    #[serde(default)]
+    pub sign_values: Vec<i8>,
+}
+
+impl PrismHadamardMeta {
+    /// Return the explicit `{-1, +1}` sign vector for input width `width`, if present.
+    pub fn signs_for_width(&self, width: usize) -> Option<&[i8]> {
+        if self.sign_widths.is_empty() || self.sign_values.is_empty() {
+            return None;
+        }
+        let mut off = 0usize;
+        for &w in &self.sign_widths {
+            let wu = w as usize;
+            let end = off.checked_add(wu)?;
+            if end > self.sign_values.len() {
+                return None;
+            }
+            if wu == width {
+                return Some(&self.sign_values[off..end]);
+            }
+            off = end;
+        }
+        None
+    }
+
+    /// Whether explicit per-width signs are configured (`version >= 2` / `sign_mode == "explicit"`).
+    pub fn has_explicit_signs(&self) -> bool {
+        !self.sign_widths.is_empty() && !self.sign_values.is_empty()
+    }
+
+    /// Whether `tensor_name` expects forward-rotated inputs `H(signs * x) / sqrt(block_size)`.
+    pub fn is_rotated(&self, tensor_name: &str) -> bool {
+        if self.weight_names.is_empty() {
+            tensor_name.starts_with("blk.") || tensor_name.starts_with("mtp.")
+        } else {
+            self.weight_names.iter().any(|n| n == tensor_name)
+        }
+    }
+
+    /// Whether `tensor_name` stores inverse-rotated rows (e.g. `token_embd.weight` on tied 2B).
+    pub fn is_inverse_rotated(&self, tensor_name: &str) -> bool {
+        self.inverse_weight_names.iter().any(|n| n == tensor_name)
+    }
+}
+
+/// Architecture hyperparameters extracted from `<arch>.*` GGUF metadata keys.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GgufArchMeta {
+    pub block_count: Option<u32>,
+    pub embedding_length: Option<u32>,
+    pub feed_forward_length: Option<u32>,
+    pub attention_head_count: Option<u32>,
+    pub attention_head_count_kv: Option<u32>,
+    pub attention_key_length: Option<u32>,
+    pub attention_value_length: Option<u32>,
+    pub rms_norm_eps: Option<f32>,
+    pub rope_freq_base: Option<f32>,
+    pub rope_dimension_count: Option<u32>,
+    pub ssm_conv_kernel: Option<u32>,
+    pub ssm_state_size: Option<u32>,
+    pub ssm_group_count: Option<u32>,
+    pub ssm_time_step_rank: Option<u32>,
+    pub ssm_inner_size: Option<u32>,
+    pub full_attention_interval: Option<u32>,
+    pub context_length: Option<u32>,
+    pub vocab_size: Option<u32>,
+    pub mtp_block_count: Option<u32>,
+}
+
+/// Parsed GGUF header: architecture metadata, optional `prism.hadamard.*` rotation metadata,
+/// and the full tensor table.
 #[derive(Clone, Debug)]
 pub struct GgufHeader {
     pub architecture: Option<String>,
+    pub model_name: Option<String>,
+    pub arch_meta: GgufArchMeta,
+    pub hadamard: Option<PrismHadamardMeta>,
     pub tensors: Vec<TensorInfo>,
     /// Absolute file offset of the tensor-data section.
     pub data_start: u64,
@@ -72,11 +192,35 @@ fn read_exact<R: Read, const N: usize>(r: &mut R) -> Result<[u8; N], InferenceEr
     r.read_exact(&mut b)?;
     Ok(b)
 }
+fn rd_u8<R: Read>(r: &mut R) -> Result<u8, InferenceError> {
+    Ok(read_exact::<_, 1>(r)?[0])
+}
+fn rd_i8<R: Read>(r: &mut R) -> Result<i8, InferenceError> {
+    Ok(read_exact::<_, 1>(r)?[0] as i8)
+}
+fn rd_u16<R: Read>(r: &mut R) -> Result<u16, InferenceError> {
+    Ok(u16::from_le_bytes(read_exact(r)?))
+}
+fn rd_i16<R: Read>(r: &mut R) -> Result<i16, InferenceError> {
+    Ok(i16::from_le_bytes(read_exact(r)?))
+}
 fn rd_u32<R: Read>(r: &mut R) -> Result<u32, InferenceError> {
     Ok(u32::from_le_bytes(read_exact(r)?))
 }
+fn rd_i32<R: Read>(r: &mut R) -> Result<i32, InferenceError> {
+    Ok(i32::from_le_bytes(read_exact(r)?))
+}
+fn rd_f32<R: Read>(r: &mut R) -> Result<f32, InferenceError> {
+    Ok(f32::from_le_bytes(read_exact(r)?))
+}
 fn rd_u64<R: Read>(r: &mut R) -> Result<u64, InferenceError> {
     Ok(u64::from_le_bytes(read_exact(r)?))
+}
+fn rd_i64<R: Read>(r: &mut R) -> Result<i64, InferenceError> {
+    Ok(i64::from_le_bytes(read_exact(r)?))
+}
+fn rd_f64<R: Read>(r: &mut R) -> Result<f64, InferenceError> {
+    Ok(f64::from_le_bytes(read_exact(r)?))
 }
 
 fn rd_string<R: Read>(r: &mut R) -> Result<String, InferenceError> {
@@ -89,8 +233,93 @@ fn rd_string<R: Read>(r: &mut R) -> Result<String, InferenceError> {
     String::from_utf8(v).map_err(|_| bad("string is not UTF-8"))
 }
 
+fn rd_u32_compat<R: Read>(r: &mut R, ty: u32) -> Result<u32, InferenceError> {
+    match ty {
+        0 => Ok(u32::from(rd_u8(r)?)),
+        2 => Ok(u32::from(rd_u16(r)?)),
+        4 => rd_u32(r),
+        5 => u32::try_from(rd_i32(r)?).map_err(|_| bad("negative integer metadata where u32 expected")),
+        10 => u32::try_from(rd_u64(r)?).map_err(|_| bad("u64 metadata overflows u32")),
+        11 => u32::try_from(rd_i64(r)?).map_err(|_| bad("i64 metadata overflows u32")),
+        other => Err(bad(format!("expected integer metadata, got GGUF type {other}"))),
+    }
+}
+
+fn rd_f32_compat<R: Read>(r: &mut R, ty: u32) -> Result<f32, InferenceError> {
+    match ty {
+        6 => rd_f32(r),
+        12 => Ok(rd_f64(r)? as f32),
+        other => Err(bad(format!("expected float metadata, got GGUF type {other}"))),
+    }
+}
+
+fn rd_bool_compat<R: Read>(r: &mut R, ty: u32) -> Result<bool, InferenceError> {
+    match ty {
+        7 => Ok(rd_u8(r)? != 0),
+        0 => Ok(rd_u8(r)? != 0),
+        4 => Ok(rd_u32(r)? != 0),
+        other => Err(bad(format!("expected bool metadata, got GGUF type {other}"))),
+    }
+}
+
+fn rd_string_array<R: Read>(r: &mut R) -> Result<Vec<String>, InferenceError> {
+    let item = rd_u32(r)?;
+    let n = rd_u64(r)?;
+    if item != 8 {
+        return Err(bad(format!("expected string array (elem type 8), got {item}")));
+    }
+    if n > MAX_COUNT {
+        return Err(bad("metadata string array too large"));
+    }
+    let mut out = Vec::with_capacity(n as usize);
+    for _ in 0..n {
+        out.push(rd_string(r)?);
+    }
+    Ok(out)
+}
+
+fn rd_u32_array<R: Read>(r: &mut R) -> Result<Vec<u32>, InferenceError> {
+    let item = rd_u32(r)?;
+    let n = rd_u64(r)?;
+    if n > MAX_COUNT {
+        return Err(bad("metadata u32 array too large"));
+    }
+    let mut out = Vec::with_capacity(n as usize);
+    for _ in 0..n {
+        out.push(rd_u32_compat(r, item)?);
+    }
+    Ok(out)
+}
+
+fn rd_sign_i8_array<R: Read>(r: &mut R) -> Result<Vec<i8>, InferenceError> {
+    let item = rd_u32(r)?;
+    let n = rd_u64(r)?;
+    if n > MAX_COUNT {
+        return Err(bad("metadata sign array too large"));
+    }
+    let mut out = Vec::with_capacity(n as usize);
+    for _ in 0..n {
+        let v: i64 = match item {
+            1 => i64::from(rd_i8(r)?),
+            3 => i64::from(rd_i16(r)?),
+            5 => i64::from(rd_i32(r)?),
+            11 => rd_i64(r)?,
+            6 => rd_f32(r)?.round() as i64,
+            12 => rd_f64(r)?.round() as i64,
+            other => return Err(bad(format!("unsupported prism.hadamard.sign_values elem type {other}"))),
+        };
+        if v != -1 && v != 1 {
+            return Err(bad(format!("invalid Hadamard sign value {v} (expected -1 or +1)")));
+        }
+        out.push(v as i8);
+    }
+    Ok(out)
+}
+
 fn skip<R: Seek>(r: &mut R, n: u64) -> Result<(), InferenceError> {
-    r.seek(SeekFrom::Current(i64::try_from(n).map_err(|_| bad("skip overflow"))?))?;
+    r.seek(SeekFrom::Current(
+        i64::try_from(n).map_err(|_| bad("skip overflow"))?,
+    ))?;
     Ok(())
 }
 
@@ -121,7 +350,10 @@ fn skip_value<R: Read + Seek>(r: &mut R, ty: u32, depth: u32) -> Result<(), Infe
             let item = rd_u32(r)?;
             let n = rd_u64(r)?;
             match (scalar_size(item), item) {
-                (Some(sz), _) => skip(r, n.checked_mul(sz).ok_or_else(|| bad("array size overflow"))?),
+                (Some(sz), _) => skip(
+                    r,
+                    n.checked_mul(sz).ok_or_else(|| bad("array size overflow"))?,
+                ),
                 (None, 8) => {
                     for _ in 0..n {
                         let l = rd_u64(r)?;
@@ -136,6 +368,34 @@ fn skip_value<R: Read + Seek>(r: &mut R, ty: u32, depth: u32) -> Result<(), Infe
     }
 }
 
+/// Strip the leading `<arch>.` namespace from a GGUF key if it belongs to a known model field.
+fn arch_suffix(key: &str) -> Option<&str> {
+    let (_, rest) = key.split_once('.')?;
+    match rest {
+        "block_count"
+        | "embedding_length"
+        | "feed_forward_length"
+        | "attention.head_count"
+        | "attention.head_count_kv"
+        | "attention.key_length"
+        | "attention.value_length"
+        | "attention.layer_norm_rms_epsilon"
+        | "rope.freq_base"
+        | "rope.dimension_count"
+        | "ssm.conv_kernel"
+        | "ssm.state_size"
+        | "ssm.group_count"
+        | "ssm.time_step_rank"
+        | "ssm.inner_size"
+        | "full_attention_interval"
+        | "context_length"
+        | "vocab_size"
+        | "mtp_block_count"
+        | "mtp_num_hidden_layers" => Some(rest),
+        _ => None,
+    }
+}
+
 impl GgufHeader {
     /// Parse the header of a GGUF v3 file, leaving `r` positioned arbitrarily.
     pub fn read<R: Read + Seek>(r: &mut R) -> Result<Self, InferenceError> {
@@ -146,26 +406,114 @@ impl GgufHeader {
         }
         let version = rd_u32(r)?;
         if version != 3 {
-            return Err(bad(format!("GGUF version {version} is not supported (need 3)")));
+            return Err(bad(format!(
+                "GGUF version {version} is not supported (need 3)"
+            )));
         }
         let n_tensors = rd_u64(r)?;
         let n_kv = rd_u64(r)?;
         if n_tensors > MAX_COUNT || n_kv > MAX_COUNT {
             return Err(bad("implausible tensor or metadata count"));
         }
-        let (mut alignment, mut architecture) = (DEFAULT_ALIGNMENT, None);
+
+        let mut alignment = DEFAULT_ALIGNMENT;
+        let mut architecture = None;
+        let mut model_name = None;
+        let mut arch_meta = GgufArchMeta::default();
+        let mut hadamard_acc: Option<PrismHadamardMeta> = None;
+
         for _ in 0..n_kv {
             let key = rd_string(r)?;
             let ty = rd_u32(r)?;
-            match (key.as_str(), ty) {
-                ("general.alignment", 4) => alignment = u64::from(rd_u32(r)?),
-                ("general.architecture", 8) => architecture = Some(rd_string(r)?),
-                _ => skip_value(r, ty, 0)?,
+            if key == "general.alignment" {
+                alignment = u64::from(rd_u32_compat(r, ty)?);
+            } else if key == "general.architecture" && ty == 8 {
+                architecture = Some(rd_string(r)?);
+            } else if key == "general.name" && ty == 8 {
+                model_name = Some(rd_string(r)?);
+            } else if let Some(hkey) = key.strip_prefix("prism.hadamard.") {
+                let hm = hadamard_acc.get_or_insert_with(PrismHadamardMeta::default);
+                match (hkey, ty) {
+                    ("version", _) => hm.version = rd_u32_compat(r, ty)?,
+                    ("block_size", _) => hm.block_size = rd_u32_compat(r, ty)?,
+                    ("transform", 8) => hm.transform = rd_string(r)?,
+                    ("axis", 8) => hm.axis = rd_string(r)?,
+                    ("sign_mode", 8) => hm.sign_mode = Some(rd_string(r)?),
+                    ("tied_output", _) => hm.tied_output = rd_bool_compat(r, ty)?,
+                    ("weight_names", 9) => hm.weight_names = rd_string_array(r)?,
+                    ("inverse_weight_names", 9) => hm.inverse_weight_names = rd_string_array(r)?,
+                    ("sign_widths", 9) => hm.sign_widths = rd_u32_array(r)?,
+                    ("sign_values", 9) => hm.sign_values = rd_sign_i8_array(r)?,
+                    _ => skip_value(r, ty, 0)?,
+                }
+            } else if let Some(suf) = arch_suffix(&key) {
+                match suf {
+                    "block_count" => arch_meta.block_count = Some(rd_u32_compat(r, ty)?),
+                    "embedding_length" => arch_meta.embedding_length = Some(rd_u32_compat(r, ty)?),
+                    "feed_forward_length" => {
+                        arch_meta.feed_forward_length = Some(rd_u32_compat(r, ty)?)
+                    }
+                    "attention.head_count" => {
+                        arch_meta.attention_head_count = Some(rd_u32_compat(r, ty)?)
+                    }
+                    "attention.head_count_kv" => {
+                        arch_meta.attention_head_count_kv = Some(rd_u32_compat(r, ty)?)
+                    }
+                    "attention.key_length" => {
+                        arch_meta.attention_key_length = Some(rd_u32_compat(r, ty)?)
+                    }
+                    "attention.value_length" => {
+                        arch_meta.attention_value_length = Some(rd_u32_compat(r, ty)?)
+                    }
+                    "attention.layer_norm_rms_epsilon" => {
+                        arch_meta.rms_norm_eps = Some(rd_f32_compat(r, ty)?)
+                    }
+                    "rope.freq_base" => arch_meta.rope_freq_base = Some(rd_f32_compat(r, ty)?),
+                    "rope.dimension_count" => {
+                        arch_meta.rope_dimension_count = Some(rd_u32_compat(r, ty)?)
+                    }
+                    "ssm.conv_kernel" => arch_meta.ssm_conv_kernel = Some(rd_u32_compat(r, ty)?),
+                    "ssm.state_size" => arch_meta.ssm_state_size = Some(rd_u32_compat(r, ty)?),
+                    "ssm.group_count" => arch_meta.ssm_group_count = Some(rd_u32_compat(r, ty)?),
+                    "ssm.time_step_rank" => {
+                        arch_meta.ssm_time_step_rank = Some(rd_u32_compat(r, ty)?)
+                    }
+                    "ssm.inner_size" => arch_meta.ssm_inner_size = Some(rd_u32_compat(r, ty)?),
+                    "full_attention_interval" => {
+                        arch_meta.full_attention_interval = Some(rd_u32_compat(r, ty)?)
+                    }
+                    "context_length" => arch_meta.context_length = Some(rd_u32_compat(r, ty)?),
+                    "vocab_size" => arch_meta.vocab_size = Some(rd_u32_compat(r, ty)?),
+                    "mtp_block_count" | "mtp_num_hidden_layers" => {
+                        arch_meta.mtp_block_count = Some(rd_u32_compat(r, ty)?)
+                    }
+                    _ => skip_value(r, ty, 0)?,
+                }
+            } else {
+                skip_value(r, ty, 0)?
             }
         }
         if alignment == 0 || !alignment.is_power_of_two() {
             return Err(bad("alignment is not a power of two"));
         }
+        if let Some(ref hm) = hadamard_acc {
+            if hm.block_size == 0 || !hm.block_size.is_power_of_two() {
+                return Err(bad(format!(
+                    "prism.hadamard.block_size {} must be a power of two",
+                    hm.block_size
+                )));
+            }
+            if !hm.sign_widths.is_empty() {
+                let total: usize = hm.sign_widths.iter().map(|&w| w as usize).sum();
+                if total != hm.sign_values.len() {
+                    return Err(bad(format!(
+                        "prism.hadamard.sign_values len {} != sum(sign_widths) {total}",
+                        hm.sign_values.len()
+                    )));
+                }
+            }
+        }
+
         let mut tensors = Vec::with_capacity(n_tensors as usize);
         for _ in 0..n_tensors {
             let name = rd_string(r)?;
@@ -173,22 +521,374 @@ impl GgufHeader {
             if n_dims == 0 || n_dims > 4 {
                 return Err(bad(format!("tensor {name}: {n_dims} dimensions")));
             }
-            let dims = (0..n_dims).map(|_| rd_u64(r)).collect::<Result<Vec<_>, _>>()?;
+            let dims = (0..n_dims)
+                .map(|_| rd_u64(r))
+                .collect::<Result<Vec<_>, _>>()?;
             let ggml_type = rd_u32(r)?;
             let offset = rd_u64(r)?;
-            tensors.push(TensorInfo { name, dims, ggml_type, offset });
+            tensors.push(TensorInfo {
+                name,
+                dims,
+                ggml_type,
+                offset,
+            });
         }
         let pos = r.stream_position()?;
         let data_start = pos.div_ceil(alignment) * alignment;
         if data_start > file_len {
             return Err(bad("tensor data section starts past the end of the file"));
         }
-        Ok(Self { architecture, tensors, data_start, file_len })
+        Ok(Self {
+            architecture,
+            model_name,
+            arch_meta,
+            hadamard: hadamard_acc,
+            tensors,
+            data_start,
+            file_len,
+        })
+    }
+
+    /// Look up a tensor descriptor by exact GGUF name.
+    pub fn find_tensor(&self, name: &str) -> Option<&TensorInfo> {
+        self.tensors.iter().find(|t| t.name == name)
+    }
+
+    /// Whether the GGUF includes a `blk.<num_layers>` / `mtp.*` Multi-Token Prediction head.
+    pub fn has_mtp(&self) -> bool {
+        if self.arch_meta.mtp_block_count.unwrap_or(0) > 0 {
+            return true;
+        }
+        if self.find_tensor("mtp.eh_proj.weight").is_some() {
+            return true;
+        }
+        if let Some(bc) = self.arch_meta.block_count {
+            let probe = format!("blk.{bc}.attn_q.weight");
+            if self.find_tensor(&probe).is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Return all `blk.<layer>.ssm_*` per-head GDN gate / norm / conv / out tensors.
+    pub fn ssm_gate_tensors(&self, layer: u32) -> Vec<&TensorInfo> {
+        let prefix = format!("blk.{layer}.ssm_");
+        self.tensors
+            .iter()
+            .filter(|t| t.name.starts_with(&prefix))
+            .collect()
+    }
+
+    /// Derive a [`BonsaiConfig`] from this GGUF header's metadata and tensor shapes.
+    pub fn to_bonsai_config(&self) -> Result<BonsaiConfig, InferenceError> {
+        let m = &self.arch_meta;
+        let hidden_size = m
+            .embedding_length
+            .map(|v| v as usize)
+            .or_else(|| self.find_tensor("output_norm.weight").map(|t| t.dims[0] as usize))
+            .ok_or_else(|| bad("missing embedding_length / output_norm.weight"))?;
+        let num_layers = m
+            .block_count
+            .map(|v| v as usize)
+            .unwrap_or_else(|| if hidden_size <= 2048 { 24 } else { 64 });
+        let intermediate_size = m
+            .feed_forward_length
+            .map(|v| v as usize)
+            .or_else(|| {
+                self.find_tensor("blk.0.ffn_gate.weight")
+                    .and_then(|t| t.dims.get(1).copied())
+                    .map(|v| v as usize)
+            })
+            .unwrap_or(if hidden_size <= 2048 { 6144 } else { 17_408 });
+        let vocab_size = m
+            .vocab_size
+            .map(|v| v as usize)
+            .or_else(|| {
+                self.find_tensor("token_embd.weight")
+                    .and_then(|t| t.dims.get(1).copied())
+                    .map(|v| v as usize)
+            })
+            .or_else(|| {
+                self.find_tensor("output.weight")
+                    .and_then(|t| t.dims.get(1).copied())
+                    .map(|v| v as usize)
+            })
+            .unwrap_or(248_320);
+        let hadamard_block = self
+            .hadamard
+            .as_ref()
+            .map(|h| h.block_size as usize)
+            .unwrap_or(if hidden_size <= 2048 { 512 } else { 1024 });
+        let tie_word_embeddings = self
+            .hadamard
+            .as_ref()
+            .map(|h| h.tied_output)
+            .unwrap_or_else(|| self.find_tensor("output.weight").is_none());
+        let linear_head_dim = m.ssm_state_size.unwrap_or(128) as usize;
+        if linear_head_dim == 0 {
+            return Err(bad("ssm.state_size must be > 0"));
+        }
+        let linear_num_key_heads = m.ssm_group_count.unwrap_or(16) as usize;
+        if linear_num_key_heads == 0 {
+            return Err(bad("ssm.group_count must be > 0"));
+        }
+        let linear_num_value_heads = if let Some(v) = m.ssm_time_step_rank {
+            v as usize
+        } else if let Some(inner) = m.ssm_inner_size {
+            let iu = inner as usize;
+            if iu == 0 || iu % linear_head_dim != 0 {
+                return Err(bad(format!(
+                    "ssm.inner_size {iu} must be a positive multiple of ssm.state_size {linear_head_dim}"
+                )));
+            }
+            iu / linear_head_dim
+        } else if hidden_size <= 2048 {
+            16
+        } else {
+            48
+        };
+        if linear_num_value_heads == 0 {
+            return Err(bad("ssm.time_step_rank / linear_num_value_heads must be > 0"));
+        }
+        let full_attention_interval = m.full_attention_interval.unwrap_or(4) as usize;
+        let head_dim = m.attention_key_length.unwrap_or(256) as usize;
+        let num_attention_heads = m
+            .attention_head_count
+            .map(|v| v as usize)
+            .unwrap_or(if hidden_size <= 2048 { 8 } else { 24 });
+        let num_key_value_heads = m
+            .attention_head_count_kv
+            .map(|v| v as usize)
+            .unwrap_or(if hidden_size <= 2048 { 2 } else { 4 });
+        if hidden_size == 0
+            || num_layers == 0
+            || intermediate_size == 0
+            || vocab_size == 0
+            || head_dim == 0
+            || num_attention_heads == 0
+            || num_key_value_heads == 0
+            || full_attention_interval == 0
+        {
+            return Err(bad("GGUF architecture dimensions must all be > 0"));
+        }
+        let linear_conv_kernel_dim = m.ssm_conv_kernel.unwrap_or(4) as usize;
+        if linear_conv_kernel_dim == 0 {
+            return Err(bad("ssm.conv_kernel must be > 0"));
+        }
+        let rotary_dim = m.rope_dimension_count.unwrap_or(64) as usize;
+        let rope_theta = f64::from(m.rope_freq_base.unwrap_or(1e7));
+        if !rope_theta.is_finite() || rope_theta <= 0.0 {
+            return Err(bad(format!("rope.freq_base {rope_theta} must be finite and > 0")));
+        }
+        let rms_norm_eps = f64::from(m.rms_norm_eps.unwrap_or(1e-6));
+        if !rms_norm_eps.is_finite() || rms_norm_eps <= 0.0 {
+            return Err(bad(format!(
+                "attention.layer_norm_rms_epsilon {rms_norm_eps} must be finite and > 0"
+            )));
+        }
+        let mtp = if self.has_mtp() {
+            Some(MtpConfig {
+                num_mtp_layers: m.mtp_block_count.unwrap_or(1) as usize,
+                layer_index: num_layers,
+                eh_in_dim: 2 * hidden_size,
+                eh_out_dim: hidden_size,
+                uses_full_attention: true,
+                hadamard_block,
+            })
+        } else {
+            None
+        };
+        let cfg = BonsaiConfig {
+            name: self
+                .model_name
+                .clone()
+                .or_else(|| self.architecture.clone())
+                .unwrap_or_else(|| "bonsai".into()),
+            num_layers,
+            full_attention_interval,
+            hidden_size,
+            intermediate_size,
+            vocab_size,
+            tie_word_embeddings,
+            rms_norm_eps,
+            hadamard_block,
+            group_size: TILE,
+            linear_num_key_heads,
+            linear_num_value_heads,
+            linear_head_dim,
+            linear_conv_kernel_dim,
+            num_attention_heads,
+            num_key_value_heads,
+            head_dim,
+            rotary_dim,
+            rope_theta,
+            mtp,
+        };
+        cfg.validate().map_err(bad)?;
+        Ok(cfg)
+    }
+
+    /// Read an `F32` or `F16` tensor from the GGUF file as a flat `Vec<f32>`.
+    pub fn read_f32_tensor<R: Read + Seek>(
+        &self,
+        r: &mut R,
+        name: &str,
+    ) -> Result<Vec<f32>, InferenceError> {
+        let t = self
+            .find_tensor(name)
+            .ok_or_else(|| bad(format!("missing tensor '{name}'")))?;
+        let nelem: u64 = t
+            .dims
+            .iter()
+            .try_fold(1u64, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| bad(format!("tensor {name}: element count overflow")))?;
+        let start = self
+            .data_start
+            .checked_add(t.offset)
+            .ok_or_else(|| bad("tensor offset overflow"))?;
+        match t.ggml_type {
+            GGML_TYPE_F32 => {
+                let bytes = nelem
+                    .checked_mul(4)
+                    .ok_or_else(|| bad(format!("tensor {name}: byte size overflow")))?;
+                if start.checked_add(bytes).is_none_or(|end| end > self.file_len) {
+                    return Err(bad(format!("tensor {name} extends past EOF")));
+                }
+                r.seek(SeekFrom::Start(start))?;
+                let mut raw = vec![0u8; bytes as usize];
+                r.read_exact(&mut raw)?;
+                Ok(raw
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect())
+            }
+            GGML_TYPE_F16 => {
+                let bytes = nelem
+                    .checked_mul(2)
+                    .ok_or_else(|| bad(format!("tensor {name}: byte size overflow")))?;
+                if start.checked_add(bytes).is_none_or(|end| end > self.file_len) {
+                    return Err(bad(format!("tensor {name} extends past EOF")));
+                }
+                r.seek(SeekFrom::Start(start))?;
+                let mut raw = vec![0u8; bytes as usize];
+                r.read_exact(&mut raw)?;
+                Ok(raw
+                    .chunks_exact(2)
+                    .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                    .collect())
+            }
+            other => Err(bad(format!(
+                "tensor {name}: expected F32/F16, got ggml_type {other}"
+            ))),
+        }
+    }
+
+    /// Read raw `PTQ1_0` block bytes for a 2-D tensor `name`, returning `(k, n, raw_rows)`.
+    pub fn read_ptq1_bytes<R: Read + Seek>(
+        &self,
+        r: &mut R,
+        name: &str,
+    ) -> Result<(usize, usize, Vec<u8>), InferenceError> {
+        let t = self
+            .find_tensor(name)
+            .ok_or_else(|| bad(format!("missing tensor '{name}'")))?;
+        if t.ggml_type != GGML_TYPE_PTQ1_0 || t.dims.len() != 2 {
+            return Err(bad(format!(
+                "tensor {name}: expected 2-D PTQ1_0, got type={} dims={:?}",
+                t.ggml_type, t.dims
+            )));
+        }
+        let (k, n) = (t.dims[0], t.dims[1]);
+        if k < TILE as u64 || k % TILE as u64 != 0 || n == 0 {
+            return Err(bad(format!("tensor {name}: invalid PTQ1_0 shape {k}x{n}")));
+        }
+        let bytes = (k / TILE as u64)
+            .checked_mul(n)
+            .and_then(|b| b.checked_mul(PTQ1_0_BLOCK_BYTES as u64))
+            .filter(|&b| b <= MAX_TENSOR_BYTES)
+            .ok_or_else(|| bad(format!("tensor {name}: implausible size")))?;
+        let start = self
+            .data_start
+            .checked_add(t.offset)
+            .ok_or_else(|| bad("tensor offset overflow"))?;
+        if start.checked_add(bytes).is_none_or(|end| end > self.file_len) {
+            return Err(bad(format!("tensor {name} extends past the end of the file")));
+        }
+        r.seek(SeekFrom::Start(start))?;
+        let mut rows = vec![0u8; bytes as usize];
+        r.read_exact(&mut rows)?;
+        Ok((k as usize, n as usize, rows))
+    }
+
+    /// Read a single row `row_idx` from a 2-D `PTQ1_0` tensor (e.g. one token embedding row).
+    pub fn read_ptq1_row<R: Read + Seek>(
+        &self,
+        r: &mut R,
+        name: &str,
+        row_idx: usize,
+    ) -> Result<(usize, Vec<u8>), InferenceError> {
+        let t = self
+            .find_tensor(name)
+            .ok_or_else(|| bad(format!("missing tensor '{name}'")))?;
+        if t.ggml_type != GGML_TYPE_PTQ1_0 || t.dims.len() != 2 {
+            return Err(bad(format!("tensor {name}: expected 2-D PTQ1_0")));
+        }
+        let (k, n) = (t.dims[0] as usize, t.dims[1] as usize);
+        if row_idx >= n || k < TILE || k % TILE != 0 {
+            return Err(bad(format!(
+                "tensor {name}: row {row_idx} out of bounds for {k}x{n}"
+            )));
+        }
+        let row_bytes = (k / TILE) * PTQ1_0_BLOCK_BYTES;
+        let off = self
+            .data_start
+            .checked_add(t.offset)
+            .and_then(|base| base.checked_add((row_idx * row_bytes) as u64))
+            .ok_or_else(|| bad("row offset overflow"))?;
+        if off
+            .checked_add(row_bytes as u64)
+            .is_none_or(|end| end > self.file_len)
+        {
+            return Err(bad(format!("tensor {name} row {row_idx} extends past EOF")));
+        }
+        r.seek(SeekFrom::Start(off))?;
+        let mut buf = vec![0u8; row_bytes];
+        r.read_exact(&mut buf)?;
+        Ok((k, buf))
+    }
+
+    /// Read `tokenizer.ggml.tokens` string table on demand (skipped during normal header parsing).
+    pub fn read_tokenizer_tokens<R: Read + Seek>(
+        r: &mut R,
+    ) -> Result<Option<Vec<String>>, InferenceError> {
+        r.seek(SeekFrom::Start(0))?;
+        if &read_exact::<_, 4>(r)? != GGUF_MAGIC {
+            return Err(bad("missing GGUF magic"));
+        }
+        let version = rd_u32(r)?;
+        if version != 3 {
+            return Err(bad(format!("unsupported GGUF version {version}")));
+        }
+        let _n_tensors = rd_u64(r)?;
+        let n_kv = rd_u64(r)?;
+        if n_kv > MAX_COUNT {
+            return Err(bad("implausible metadata count"));
+        }
+        for _ in 0..n_kv {
+            let key = rd_string(r)?;
+            let ty = rd_u32(r)?;
+            if key == "tokenizer.ggml.tokens" && ty == 9 {
+                return Ok(Some(rd_string_array(r)?));
+            }
+            skip_value(r, ty, 0)?;
+        }
+        Ok(None)
     }
 }
 
 /// `f16` bits to `f32`.
-fn f16_to_f32(h: u16) -> f32 {
+pub fn f16_to_f32(h: u16) -> f32 {
     let (s, e, m) = ((h >> 15) & 1, (h >> 10) & 0x1f, u32::from(h & 0x3ff));
     let sign = if s == 1 { -1.0f32 } else { 1.0 };
     match e {
@@ -211,7 +911,11 @@ fn zero_block() -> [u8; 26] {
     let powers = [1u8, 3, 9, 27, 81];
     let byte_for = |planes: usize| {
         (0..=255u8)
-            .find(|&b| powers[..planes].iter().all(|&p| (86..=170).contains(&b.wrapping_mul(p))))
+            .find(|&b| {
+                powers[..planes]
+                    .iter()
+                    .all(|&p| (86..=170).contains(&b.wrapping_mul(p)))
+            })
             .expect("a zero-trit byte exists")
     };
     let mut z = [0u8; 26];
@@ -220,71 +924,604 @@ fn zero_block() -> [u8; 26] {
     z
 }
 
-/// Per-matrix result of a scale requantization; the error statistics cover non-zero groups.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Decode one 26-byte packed `PTQ1_0` trit block into 128 signed trits in `{-1, 0, +1}`.
+#[inline]
+pub fn decode_ptq1_trit_block(packed: &[u8], out: &mut [i8; 128]) {
+    let powers = [1u8, 3, 9, 27, 81];
+    let mut idx = 0usize;
+    for (strip, planes) in [(&packed[..16], 5usize), (&packed[16..24], 5), (&packed[24..26], 4)] {
+        for &power in &powers[..planes] {
+            for &b in strip {
+                let digit = b.wrapping_mul(power);
+                out[idx] = (((u16::from(digit) * 3) >> 8) as i16 - 1) as i8;
+                idx += 1;
+            }
+        }
+    }
+    debug_assert_eq!(idx, 128);
+}
+
+/// Decode raw GGUF `PTQ1_0` bytes (`N` rows of `K / 128` blocks) into exact trits (`N x K` row-major)
+/// and exact `f32` group scales (`N x (K / 128)` row-major).
+pub fn decode_ptq1_f32_blocks(
+    rows: &[u8],
+    k: usize,
+    n: usize,
+) -> Result<(Vec<i8>, Vec<f32>), InferenceError> {
+    if k < TILE || k % TILE != 0 || n == 0 {
+        return Err(bad(format!("shape {k} x {n} is invalid for PTQ1_0")));
+    }
+    let kb = k / TILE;
+    let need = n * kb * PTQ1_0_BLOCK_BYTES;
+    if rows.len() != need {
+        return Err(bad(format!(
+            "tensor holds {} bytes, expected {need}",
+            rows.len()
+        )));
+    }
+    let mut trits = vec![0i8; n * k];
+    let mut scales = vec![0f32; n * kb];
+    for col in 0..n {
+        for bl in 0..kb {
+            let blk = &rows[(col * kb + bl) * PTQ1_0_BLOCK_BYTES..][..PTQ1_0_BLOCK_BYTES];
+            let d = f16_to_f32(u16::from_le_bytes([blk[26], blk[27]]));
+            if !d.is_finite() || d < 0.0 {
+                return Err(bad(format!(
+                    "column {col} group {bl}: scale {d} is not finite non-negative"
+                )));
+            }
+            scales[col * kb + bl] = d;
+            let dst = &mut trits[col * k + bl * TILE..col * k + (bl + 1) * TILE];
+            decode_ptq1_trit_block(&blk[..26], dst.try_into().unwrap());
+        }
+    }
+    Ok((trits, scales))
+}
+
+/// Per-column scale quantization mode for `PTQ1_0` weights.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScaleQuantMode {
+    /// Per-column max-normalized `M = 7` integer scales `m_{g,j} in [0..=127]` (`i8` `.ptq1` compatible).
+    #[default]
+    ColMaxNorm7,
+    /// Per-column max-normalized `M = 8` unsigned integer scales `m_{g,j} in [0..=255]` (`u8`).
+    ColMaxNorm8,
+    /// Per-column shared-exponent `M`-bit integer scales (`M in 11..=14`; exact/lossless for `f16` at `M = 14`).
+    ColSharedExp(u8),
+}
+
+impl ScaleQuantMode {
+    /// Scale mantissa bit width `M`.
+    pub fn bits(self) -> u8 {
+        match self {
+            Self::ColMaxNorm7 => 7,
+            Self::ColMaxNorm8 => 8,
+            Self::ColSharedExp(m) => m,
+        }
+    }
+
+    /// Maximum quantized integer scale `2^M - 1`.
+    pub fn q_max(self) -> Result<u32, InferenceError> {
+        match self {
+            Self::ColMaxNorm7 => Ok(127),
+            Self::ColMaxNorm8 => Ok(255),
+            Self::ColSharedExp(m) if (11..=14).contains(&m) => Ok((1u32 << m) - 1),
+            Self::ColSharedExp(m) => Err(bad(format!(
+                "ColSharedExp bit width {m} out of supported range 11..=14"
+            ))),
+        }
+    }
+
+    /// Compute `(col_scale_j, q_max)` for a column whose maximum group scale is `s_max`.
+    #[inline]
+    pub fn column_step(self, s_max: f32) -> Result<(f32, u32), InferenceError> {
+        let q_max = self.q_max()?;
+        if s_max == 0.0 {
+            return Ok((0.0, q_max));
+        }
+        let step = match self {
+            Self::ColMaxNorm7 | Self::ColMaxNorm8 => s_max / (q_max as f32),
+            Self::ColSharedExp(m) => {
+                // e_max_j = floor(log2(s_max)), col_scale[j] = 2^{e_max_j - (M - 1)}.
+                let e_max = s_max.log2().floor() as i32;
+                2f32.powi(e_max - (i32::from(m) - 1))
+            }
+        };
+        Ok((step, q_max))
+    }
+
+    /// Quantize one non-negative group scale `d` in a column with maximum `s_max` and step `step`.
+    /// Uses `f64` ratio `(d * q_max / s_max).round()` for max-normalized modes so `d == s_max`
+    /// maps to `q_max` without intermediate `f32` division drift and aligns bit-for-bit with C++
+    /// `tern_weight_set_scales`.
+    #[inline]
+    pub fn quantize_group(self, d: f32, s_max: f32, step: f32, q_max: u32) -> u32 {
+        if d <= 0.0 || s_max <= 0.0 || step <= 0.0 {
+            return 0;
+        }
+        let qm_f = f64::from(q_max);
+        match self {
+            Self::ColMaxNorm7 | Self::ColMaxNorm8 => {
+                ((f64::from(d) * qm_f) / f64::from(s_max))
+                    .round()
+                    .clamp(0.0, qm_f) as u32
+            }
+            Self::ColSharedExp(_) => (f64::from(d) / f64::from(step))
+                .round()
+                .clamp(0.0, qm_f) as u32,
+        }
+    }
+}
+
+/// Per-matrix result of per-column scale requantization; error statistics cover non-zero groups.
+#[derive(Clone, Debug, PartialEq)]
 pub struct ScaleStats {
-    /// Real value of one integer scale unit.
+    pub mode: ScaleQuantMode,
+    /// Per-column scale `col_scales[j]` (length `N`). Real output is `col_scales[j] * y_int[j]`.
+    pub col_scales: Vec<f32>,
+    /// Summary maximum column step `max_j col_scales[j]`.
     pub step: f32,
     pub max_rel_err: f32,
     pub mean_rel_err: f32,
+    pub rms_rel_err: f32,
+    pub zero_columns: usize,
 }
 
-/// Transcode `n` GGUF rows of `k / 128` blocks into `.ptq1` tiles, returning the tile bytes.
-pub fn transcode_tensor(rows: &[u8], k: usize, n: usize) -> Result<(Vec<u8>, ScaleStats), InferenceError> {
+/// Per-column integer-quantized `PTQ1_0` weight matrix supporting `M = 7`, `M = 8` (`u8`),
+/// and `M = 11..=14` (`u16` shared-exponent lossless) scales.
+#[derive(Clone, Debug)]
+pub struct QuantizedPtq1Matrix {
+    pub k: usize,
+    pub n: usize,
+    pub mode: ScaleQuantMode,
+    /// Row-major `N x K` signed trits in `{-1, 0, +1}`.
+    pub trits: Vec<i8>,
+    /// Row-major `N x (K / 128)` integer group scales `m_{g,j}` in `[0..=2^M - 1]`.
+    pub group_scales: Vec<u16>,
+    /// Per-column scale `col_scales[j]` (`N`), so `W_approx[j, i] = col_scales[j] * group_scales[j, i/128] * trits[j, i]`.
+    pub col_scales: Vec<f32>,
+    pub stats: ScaleStats,
+}
+
+impl QuantizedPtq1Matrix {
+    /// Convert a `ColMaxNorm7` (`M = 7`, `|trit * q| <= 127`) matrix into a `dark_pouw::IntWeight`
+    /// carrying the exact per-column `col_scales`.
+    pub fn to_int_weight(&self, name: &str) -> Result<IntWeight, InferenceError> {
+        if self.mode != ScaleQuantMode::ColMaxNorm7 {
+            return Err(bad(format!(
+                "to_int_weight requires ColMaxNorm7 (i8 entries in [-127, 127]), got {:?}",
+                self.mode
+            )));
+        }
+        let kb = self.k / TILE;
+        let mut w = vec![0i8; self.k * self.n];
+        let mut col_l2sq_max = 0u64;
+        let mut col_l1_max = 0u64;
+        let mut wmax = 0u32;
+        for col in 0..self.n {
+            let mut l2 = 0u64;
+            let mut l1 = 0u64;
+            for bl in 0..kb {
+                let q = self.group_scales[col * kb + bl] as i16;
+                let base_src = col * self.k + bl * TILE;
+                for e in 0..TILE {
+                    let kk = bl * TILE + e;
+                    let v = i16::from(self.trits[base_src + e]) * q;
+                    debug_assert!((-127..=127).contains(&v));
+                    let vi = v as i8;
+                    w[kk * self.n + col] = vi;
+                    let a = vi.unsigned_abs() as u64;
+                    l2 += a * a;
+                    l1 += a;
+                    wmax = wmax.max(a as u32);
+                }
+            }
+            col_l2sq_max = col_l2sq_max.max(l2);
+            col_l1_max = col_l1_max.max(l1);
+        }
+        Ok(IntWeight {
+            name: name.to_string(),
+            k: self.k,
+            n: self.n,
+            w,
+            col_scale: self.col_scales.clone(),
+            lq: 7,
+            col_l2sq_max,
+            wmax,
+            col_l1_max,
+            scale_rel_err_rms: f64::from(self.stats.rms_rel_err),
+        })
+    }
+
+    /// Exact integer matmul `Y_int = X_int * W_int^T` over `i64` for any mode (`M = 7, 8, 11..=14`).
+    pub fn matmul_i64(&self, x_int: &[i16], rows: usize) -> Vec<i64> {
+        assert_eq!(x_int.len(), rows * self.k);
+        let kb = self.k / TILE;
+        let mut out = vec![0i64; rows * self.n];
+        for r in 0..rows {
+            let xr = &x_int[r * self.k..(r + 1) * self.k];
+            for col in 0..self.n {
+                let mut acc = 0i64;
+                for bl in 0..kb {
+                    let q = i64::from(self.group_scales[col * kb + bl]);
+                    if q == 0 {
+                        continue;
+                    }
+                    let base_t = col * self.k + bl * TILE;
+                    let base_x = bl * TILE;
+                    let mut gsum = 0i64;
+                    for e in 0..TILE {
+                        let t = self.trits[base_t + e];
+                        if t > 0 {
+                            gsum += i64::from(xr[base_x + e]);
+                        } else if t < 0 {
+                            gsum -= i64::from(xr[base_x + e]);
+                        }
+                    }
+                    acc += q * gsum;
+                }
+                out[r * self.n + col] = acc;
+            }
+        }
+        out
+    }
+
+    /// Evaluate quantized matmul with per-token `absmax` activations and per-column dequantization.
+    pub fn apply_quantized_f32(&self, x: &[f32], rows: usize, b_act: u8) -> Result<Vec<f32>, InferenceError> {
+        let qa = quantize_activations_absmax(x, rows, self.k, b_act)?;
+        let y_int = self.matmul_i64(&qa.data, rows);
+        let mut out = vec![0f32; rows * self.n];
+        for r in 0..rows {
+            let asc = f64::from(qa.act_scales[r]);
+            for col in 0..self.n {
+                out[r * self.n + col] =
+                    (y_int[r * self.n + col] as f64 * asc * f64::from(self.col_scales[col])) as f32;
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Quantize raw GGUF `PTQ1_0` bytes (`N` rows of `K / 128` blocks) using per-column scales in `mode`.
+pub fn quantize_ptq1_columns(
+    rows: &[u8],
+    k: usize,
+    n: usize,
+    mode: ScaleQuantMode,
+) -> Result<QuantizedPtq1Matrix, InferenceError> {
+    let (trits, scales) = decode_ptq1_f32_blocks(rows, k, n)?;
+    let kb = k / TILE;
+    let mut group_scales = vec![0u16; n * kb];
+    let mut col_scales = vec![0f32; n];
+    let mut nonzero_groups = 0usize;
+    let mut zero_columns = 0usize;
+    let (mut max_rel, mut sum_rel, mut sum_rel_sq) = (0f32, 0f64, 0f64);
+    let mut max_step = 0f32;
+
+    for col in 0..n {
+        let mut s_max = 0f32;
+        for bl in 0..kb {
+            s_max = s_max.max(scales[col * kb + bl]);
+        }
+        if s_max == 0.0 {
+            zero_columns += 1;
+            col_scales[col] = 0.0;
+            continue;
+        }
+        let (step, q_max) = mode.column_step(s_max)?;
+        col_scales[col] = step;
+        max_step = max_step.max(step);
+        for bl in 0..kb {
+            let d = scales[col * kb + bl];
+            if d == 0.0 {
+                group_scales[col * kb + bl] = 0;
+            } else {
+                let m = mode.quantize_group(d, s_max, step, q_max);
+                group_scales[col * kb + bl] = m as u16;
+                let rel = ((m as f32 * step - d) / d).abs();
+                max_rel = max_rel.max(rel);
+                sum_rel += f64::from(rel);
+                sum_rel_sq += f64::from(rel) * f64::from(rel);
+                nonzero_groups += 1;
+            }
+        }
+    }
+
+    let denom = nonzero_groups.max(1) as f64;
+    let stats = ScaleStats {
+        mode,
+        col_scales: col_scales.clone(),
+        step: max_step,
+        max_rel_err: max_rel,
+        mean_rel_err: (sum_rel / denom) as f32,
+        rms_rel_err: (sum_rel_sq / denom).sqrt() as f32,
+        zero_columns,
+    };
+    Ok(QuantizedPtq1Matrix {
+        k,
+        n,
+        mode,
+        trits,
+        group_scales,
+        col_scales,
+        stats,
+    })
+}
+
+/// Transcode `n` GGUF rows of `k / 128` blocks into `.ptq1` column tiles using **per-column
+/// max-normalized 7-bit scales** ([`ScaleQuantMode::ColMaxNorm7`], `m_{g,j} in [0..=127]`).
+///
+/// Groups whose quantized scale rounds to `0` (including all-zero columns such as dead channels
+/// in `blk.0.attn_qkv.weight`) emit an all-zero trit block with `q = 1` so `trit * q == 0`
+/// while preserving the court invariant `1 <= q <= 127`.
+pub fn transcode_tensor(
+    rows: &[u8],
+    k: usize,
+    n: usize,
+) -> Result<(Vec<u8>, ScaleStats), InferenceError> {
     if k < TILE || k % TILE != 0 || n == 0 || n % TILE != 0 {
         return Err(bad(format!("shape {k} x {n} is not a multiple of {TILE}")));
     }
     let kb = k / TILE;
     if rows.len() != n * kb * PTQ1_0_BLOCK_BYTES {
-        return Err(bad(format!("tensor holds {} bytes, expected {}", rows.len(), n * kb * PTQ1_0_BLOCK_BYTES)));
+        return Err(bad(format!(
+            "tensor holds {} bytes, expected {}",
+            rows.len(),
+            n * kb * PTQ1_0_BLOCK_BYTES
+        )));
     }
-    let block = |col: usize, bl: usize| &rows[(col * kb + bl) * PTQ1_0_BLOCK_BYTES..][..PTQ1_0_BLOCK_BYTES];
+    let block = |col: usize, bl: usize| {
+        &rows[(col * kb + bl) * PTQ1_0_BLOCK_BYTES..][..PTQ1_0_BLOCK_BYTES]
+    };
     let scale = |b: &[u8]| f16_to_f32(u16::from_le_bytes([b[26], b[27]]));
-    let mut dmax = 0f32;
+
+    let mut col_scales = vec![0f32; n];
+    let mut col_smax = vec![0f32; n];
+    let mut zero_columns = 0usize;
+    let mut max_step = 0f32;
     for col in 0..n {
+        let mut s_max = 0f32;
         for bl in 0..kb {
             let d = scale(block(col, bl));
             if !d.is_finite() || d < 0.0 {
-                return Err(bad(format!("column {col} group {bl}: scale {d} is not a finite non-negative value")));
+                return Err(bad(format!(
+                    "column {col} group {bl}: scale {d} is not a finite non-negative value"
+                )));
             }
-            dmax = dmax.max(d);
+            s_max = s_max.max(d);
+        }
+        col_smax[col] = s_max;
+        if s_max == 0.0 {
+            zero_columns += 1;
+            col_scales[col] = 0.0;
+        } else {
+            let cs = s_max / 127.0;
+            col_scales[col] = cs;
+            max_step = max_step.max(cs);
         }
     }
-    if dmax == 0.0 {
+    if zero_columns == n {
         return Err(bad("every group scale is zero"));
     }
-    let step = dmax / 127.0;
+
     let zero = zero_block();
     let mut nonzero_groups = 0usize;
-    let (mut max_rel, mut sum_rel) = (0f32, 0f64);
+    let (mut max_rel, mut sum_rel, mut sum_rel_sq) = (0f32, 0f64, 0f64);
     let tile_cols = n / TILE;
     let mut out = Vec::with_capacity(kb * tile_cols * PTJ1_TILE_BYTES);
+
     for bl in 0..kb {
         for bj in 0..tile_cols {
             let mut qs = [0u8; TILE];
             for (c, q_out) in qs.iter_mut().enumerate() {
-                let b = block(bj * TILE + c, bl);
+                let col = bj * TILE + c;
+                let b = block(col, bl);
                 let d = scale(b);
-                let q = (d / step).round().clamp(1.0, 127.0) as u32;
-                if d == 0.0 {
-                    // A zero scale is an all-zero group: keep it zero under the minimum integer scale.
-                    out.extend_from_slice(&zero);
-                } else {
-                    let rel = ((q as f32 * step - d) / d).abs();
+                let cs = col_scales[col];
+                let m = ScaleQuantMode::ColMaxNorm7.quantize_group(d, col_smax[col], cs, 127);
+                if d > 0.0 {
+                    let rel = ((m as f32 * cs - d) / d).abs();
                     max_rel = max_rel.max(rel);
                     sum_rel += f64::from(rel);
+                    sum_rel_sq += f64::from(rel) * f64::from(rel);
                     nonzero_groups += 1;
-                    out.extend_from_slice(&b[..26]);
                 }
-                out.extend_from_slice(&f16_of_small_int(q).to_le_bytes());
-                *q_out = q as u8;
+                let q_tile = if m == 0 {
+                    // Represent exact zero group while preserving court invariant 1 <= q <= 127.
+                    out.extend_from_slice(&zero);
+                    1u32
+                } else {
+                    out.extend_from_slice(&b[..26]);
+                    m
+                };
+                out.extend_from_slice(&f16_of_small_int(q_tile).to_le_bytes());
+                *q_out = q_tile as u8;
             }
             out.extend_from_slice(&qs);
         }
     }
-    let mean_rel_err = (sum_rel / nonzero_groups.max(1) as f64) as f32;
-    Ok((out, ScaleStats { step, max_rel_err: max_rel, mean_rel_err }))
+
+    let denom = nonzero_groups.max(1) as f64;
+    Ok((
+        out,
+        ScaleStats {
+            mode: ScaleQuantMode::ColMaxNorm7,
+            col_scales,
+            step: max_step,
+            max_rel_err: max_rel,
+            mean_rel_err: (sum_rel / denom) as f32,
+            rms_rel_err: (sum_rel_sq / denom).sqrt() as f32,
+            zero_columns,
+        },
+    ))
 }
+
+/// Build an [`IntWeight`] from a [`Ptq1MatrixWorker`] attached to explicit per-column scales.
+pub fn worker_to_int_weight_with_col_scales(
+    worker: &Ptq1MatrixWorker,
+    name: &str,
+    col_scales: &[f32],
+    rms_rel_err: f32,
+) -> Result<IntWeight, InferenceError> {
+    if col_scales.len() != worker.n_cols as usize {
+        return Err(bad(format!(
+            "col_scales len {} != n_cols {}",
+            col_scales.len(),
+            worker.n_cols
+        )));
+    }
+    let mut iw = worker.to_int_weight(name)?;
+    iw.col_scale = col_scales.to_vec();
+    iw.lq = 7;
+    iw.scale_rel_err_rms = f64::from(rms_rel_err);
+    Ok(iw)
+}
+
+// -----------------------------------------------------------------------------------------------
+// Exact Per-Token Symmetric `absmax` Activation Quantization (NO sigma-clamping!)
+// & Exact Balanced-Radix Limb Decomposition for Arbitrary `StreamReinsPIRe` Headroom
+// -----------------------------------------------------------------------------------------------
+
+/// Result of exact per-token symmetric `absmax` quantization (no outlier / sigma clamping).
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuantizedActivations {
+    pub rows: usize,
+    pub k: usize,
+    pub b_act: u8,
+    pub q_max: i32,
+    /// Quantized integer activations (`rows * k`), each in `[-q_max, q_max]`.
+    pub data: Vec<i16>,
+    /// Per-token dequantization scales (`rows`): `x[r, i] ~= act_scales[r] * data[r * k + i]`.
+    pub act_scales: Vec<f32>,
+}
+
+/// Quantize post-Hadamard activations `x` (`rows x k`) via **exact per-token symmetric `absmax`**
+/// at `b_act` signed bits (`b_act in 2..=15`, recommended `10` (`[-511, 511]`) or `8` (`[-127, 127]`)).
+///
+/// Never applies sigma-clamping (which clips legitimate large post-Hadamard components and
+/// severely degrades cosine parity on Bonsai-2B/27B).
+pub fn quantize_activations_absmax(
+    x: &[f32],
+    rows: usize,
+    k: usize,
+    b_act: u8,
+) -> Result<QuantizedActivations, InferenceError> {
+    if rows == 0 || k == 0 || x.len() != rows * k {
+        return Err(bad(format!(
+            "quantize_activations_absmax: bad shape rows={rows} k={k} len={}",
+            x.len()
+        )));
+    }
+    if !(2..=15).contains(&b_act) {
+        return Err(bad(format!(
+            "quantize_activations_absmax: b_act={b_act} outside 2..=15"
+        )));
+    }
+    let q_max = (1i32 << (b_act - 1)) - 1;
+    let q_max_f = q_max as f32;
+    let mut data = vec![0i16; rows * k];
+    let mut act_scales = vec![0f32; rows];
+    for r in 0..rows {
+        let src = &x[r * k..(r + 1) * k];
+        let dst = &mut data[r * k..(r + 1) * k];
+        let mut amax = 0f32;
+        for &v in src {
+            if !v.is_finite() {
+                return Err(bad("non-finite activation in quantize_activations_absmax"));
+            }
+            amax = amax.max(v.abs());
+        }
+        if amax == 0.0 {
+            act_scales[r] = 0.0;
+            continue;
+        }
+        let scale = amax / q_max_f;
+        let inv = q_max_f / amax;
+        act_scales[r] = scale;
+        for (o, &v) in dst.iter_mut().zip(src.iter()) {
+            *o = (v * inv).round().clamp(-q_max_f, q_max_f) as i16;
+        }
+    }
+    Ok(QuantizedActivations {
+        rows,
+        k,
+        b_act,
+        q_max,
+        data,
+        act_scales,
+    })
+}
+
+/// Exact balanced-radix decomposition of `rows x k` signed integers in `[-q_max, q_max]` into
+/// `n_limbs` limb matrices stacked vertically (`(n_limbs * rows) x k`), each entry in
+/// `[-limb_max, limb_max]` with odd base `B = 2 * limb_max + 1`:
+/// `data[r, j] == sum_{p=0}^{n_limbs - 1} B^p * limbs[p * rows + r, j]` with **zero error**.
+pub fn split_balanced_radix_i8(
+    data: &[i16],
+    rows: usize,
+    k: usize,
+    q_max: i32,
+    limb_max: i8,
+) -> Result<(Vec<i8>, usize, i64), InferenceError> {
+    if limb_max <= 0 {
+        return Err(bad("limb_max must be in 1..=127"));
+    }
+    if data.len() != rows * k {
+        return Err(bad("split_balanced_radix_i8: length mismatch"));
+    }
+    let lmax = i64::from(limb_max);
+    let base = 2 * lmax + 1;
+    let mut n_limbs = 1usize;
+    let mut cap = lmax;
+    while cap < i64::from(q_max) {
+        n_limbs += 1;
+        cap = cap
+            .checked_mul(base)
+            .and_then(|v| v.checked_add(lmax))
+            .ok_or_else(|| bad("balanced-radix capacity overflow"))?;
+    }
+    let mut limbs = vec![0i8; n_limbs * rows * k];
+    for r in 0..rows {
+        for j in 0..k {
+            let mut v = i64::from(data[r * k + j]);
+            for p in 0..n_limbs {
+                let rem = v.rem_euclid(base);
+                let d = if rem > lmax { rem - base } else { rem };
+                debug_assert!((-lmax..=lmax).contains(&d));
+                limbs[(p * rows + r) * k + j] = d as i8;
+                v = (v - d) / base;
+            }
+            debug_assert_eq!(v, 0, "balanced-radix decomposition did not terminate at 0");
+        }
+    }
+    Ok((limbs, n_limbs, base))
+}
+
+/// Recombine `n_limbs` balanced-radix output matrices (`(n_limbs * rows) x n`) back into
+/// exact `rows x n` signed `i128` dot products.
+pub fn recombine_balanced_radix_i128(
+    limb_outputs: &[i64],
+    rows: usize,
+    n: usize,
+    n_limbs: usize,
+    base: i64,
+) -> Vec<i128> {
+    assert_eq!(limb_outputs.len(), n_limbs * rows * n);
+    let mut out = vec![0i128; rows * n];
+    let mut weight = 1i128;
+    for p in 0..n_limbs {
+        let slice = &limb_outputs[p * rows * n..(p + 1) * rows * n];
+        for (acc, &v) in out.iter_mut().zip(slice.iter()) {
+            *acc += weight * i128::from(v);
+        }
+        weight *= i128::from(base);
+    }
+    out
+}
+
+// -----------------------------------------------------------------------------------------------
+// Manifest Types & Importer
+// -----------------------------------------------------------------------------------------------
 
 /// One matrix written by [`import_gguf`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -296,15 +1533,30 @@ pub struct ImportedMatrix {
     /// File name relative to the output directory.
     pub file: String,
     pub weight_root: String,
+    /// Summary maximum per-column step (`max_j col_scales[j]`).
     pub scale_step: f32,
+    /// Scale quantization mode used when transcoding this matrix.
+    #[serde(default)]
+    pub scale_mode: ScaleQuantMode,
+    /// Per-column dequantization scales `col_scales[j] = s_{max,j} / (2^M - 1)` (length `dim_n`).
+    #[serde(default)]
+    pub col_scales: Vec<f32>,
     pub max_scale_rel_err: f32,
     pub mean_scale_rel_err: f32,
+    #[serde(default)]
+    pub rms_scale_rel_err: f32,
 }
 
 /// The import manifest written next to the `.ptq1` files.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ImportManifest {
     pub architecture: Option<String>,
+    #[serde(default)]
+    pub model_name: Option<String>,
+    #[serde(default)]
+    pub hadamard: Option<PrismHadamardMeta>,
+    #[serde(default)]
+    pub has_mtp: bool,
     pub manifest_root: String,
     pub matrices: Vec<ImportedMatrix>,
 }
@@ -319,7 +1571,10 @@ impl ImportManifest {
 
     /// `(K, N, path)` of every matrix in `matrix_idx` order.
     pub fn matrix_specs(&self, dir: &Path) -> Vec<(u32, u32, PathBuf)> {
-        self.matrices.iter().map(|m| (m.dim_k, m.dim_n, dir.join(&m.file))).collect()
+        self.matrices
+            .iter()
+            .map(|m| (m.dim_k, m.dim_n, dir.join(&m.file)))
+            .collect()
     }
 }
 
@@ -332,29 +1587,63 @@ fn layer_of(name: &str) -> Option<u32> {
     name.strip_prefix("blk.")?.split('.').next()?.parse().ok()
 }
 
-/// Whether to import `t`: a 2-D `PTQ1_0` projection of a transformer block in `layers`.
-fn selected(t: &TensorInfo, layers: &Option<Range<u32>>) -> bool {
-    t.ggml_type == GGML_TYPE_PTQ1_0
-        && t.dims.len() == 2
-        && layer_of(&t.name).is_some_and(|l| layers.as_ref().is_none_or(|r| r.contains(&l)))
+/// Whether to import `t`: a 2-D `PTQ1_0` projection of a transformer block (including `blk.64` MTP)
+/// or an `mtp.*` projection (`mtp.eh_proj.weight`) in `layers`.
+fn selected(t: &TensorInfo, layers: &Option<Range<u32>>, mtp_layer: Option<u32>) -> bool {
+    if t.ggml_type != GGML_TYPE_PTQ1_0 || t.dims.len() != 2 {
+        return false;
+    }
+    if let Some(l) = layer_of(&t.name) {
+        return layers.as_ref().is_none_or(|r| r.contains(&l));
+    }
+    if t.name.starts_with("mtp.") {
+        return match (layers, mtp_layer) {
+            (None, _) => true,
+            (Some(r), Some(ml)) => r.contains(&ml),
+            (Some(_), None) => false,
+        };
+    }
+    false
 }
 
 fn file_stem(name: &str) -> String {
-    name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '_' { c } else { '_' }).collect()
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
-/// Import the `PTQ1_0` projection tensors of `gguf` (blocks in `layers`, or all) into `out_dir`.
-/// Matrices are indexed in file order. Returns the manifest, also written as `import.json`.
-pub fn import_gguf(gguf: &Path, out_dir: &Path, layers: Option<Range<u32>>) -> Result<ImportManifest, InferenceError> {
+/// Import the `PTQ1_0` projection tensors of `gguf` (blocks in `layers`, or all including `blk.64`
+/// / `mtp.*`) into `out_dir`. Matrices are indexed in file order. Returns the manifest, also
+/// written as `import.json`.
+pub fn import_gguf(
+    gguf: &Path,
+    out_dir: &Path,
+    layers: Option<Range<u32>>,
+) -> Result<ImportManifest, InferenceError> {
     let mut f = BufReader::new(File::open(gguf)?);
     let header = GgufHeader::read(&mut f)?;
     std::fs::create_dir_all(out_dir)?;
-    let picked: Vec<&TensorInfo> = header.tensors.iter().filter(|t| selected(t, &layers)).collect();
+    let mtp_layer = header.arch_meta.block_count;
+    let has_mtp = header.has_mtp();
+    let picked: Vec<&TensorInfo> = header
+        .tensors
+        .iter()
+        .filter(|t| selected(t, &layers, mtp_layer))
+        .collect();
     if picked.is_empty() {
         return Err(bad("no PTQ1_0 projection tensors selected"));
     }
     if picked.len() > dreggference_wire::protocol::MAX_MANIFEST_MATRICES as usize {
-        return Err(bad(format!("{} matrices exceed the manifest limit; narrow --layers", picked.len())));
+        return Err(bad(format!(
+            "{} matrices exceed the manifest limit; narrow --layers",
+            picked.len()
+        )));
     }
     let mut matrices = Vec::with_capacity(picked.len());
     let mut entries = Vec::with_capacity(picked.len());
@@ -365,9 +1654,18 @@ pub fn import_gguf(gguf: &Path, out_dir: &Path, layers: Option<Range<u32>>) -> R
             .and_then(|b| b.checked_mul(PTQ1_0_BLOCK_BYTES as u64))
             .filter(|&b| b <= MAX_TENSOR_BYTES)
             .ok_or_else(|| bad(format!("tensor {}: implausible size", t.name)))?;
-        let start = header.data_start.checked_add(t.offset).ok_or_else(|| bad("tensor offset overflow"))?;
-        if start.checked_add(bytes).is_none_or(|end| end > header.file_len) {
-            return Err(bad(format!("tensor {} extends past the end of the file", t.name)));
+        let start = header
+            .data_start
+            .checked_add(t.offset)
+            .ok_or_else(|| bad("tensor offset overflow"))?;
+        if start
+            .checked_add(bytes)
+            .is_none_or(|end| end > header.file_len)
+        {
+            return Err(bad(format!(
+                "tensor {} extends past the end of the file",
+                t.name
+            )));
         }
         f.seek(SeekFrom::Start(start))?;
         let mut rows = vec![0u8; bytes as usize];
@@ -382,7 +1680,12 @@ pub fn import_gguf(gguf: &Path, out_dir: &Path, layers: Option<Range<u32>>) -> R
         w.persist(&path).map_err(|e| e.error)?;
         let worker = Ptq1MatrixWorker::from_mmap(1, k as u32, n as u32, &path)?;
         let root = worker.weight_root()?;
-        entries.push(ManifestEntry { matrix_idx: idx as u32, dim_k: k as u32, dim_n: n as u32, matrix_ptq1_root: root });
+        entries.push(ManifestEntry {
+            matrix_idx: idx as u32,
+            dim_k: k as u32,
+            dim_n: n as u32,
+            matrix_ptq1_root: root,
+        });
         matrices.push(ImportedMatrix {
             matrix_idx: idx as u32,
             tensor: t.name.clone(),
@@ -391,12 +1694,23 @@ pub fn import_gguf(gguf: &Path, out_dir: &Path, layers: Option<Range<u32>>) -> R
             file,
             weight_root: hex(&root),
             scale_step: stats.step,
+            scale_mode: stats.mode,
+            col_scales: stats.col_scales,
             max_scale_rel_err: stats.max_rel_err,
             mean_scale_rel_err: stats.mean_rel_err,
+            rms_scale_rel_err: stats.rms_rel_err,
         });
     }
-    let root = manifest_root(sha256, &entries).ok_or_else(|| bad("failed to compute the ModelManifest root"))?;
-    let manifest = ImportManifest { architecture: header.architecture, manifest_root: hex(&root), matrices };
+    let root = manifest_root(sha256, &entries)
+        .ok_or_else(|| bad("failed to compute the ModelManifest root"))?;
+    let manifest = ImportManifest {
+        architecture: header.architecture,
+        model_name: header.model_name,
+        hadamard: header.hadamard,
+        has_mtp,
+        manifest_root: hex(&root),
+        matrices,
+    };
     let json = serde_json::to_vec_pretty(&manifest).map_err(|e| bad(e.to_string()))?;
     std::fs::write(out_dir.join(IMPORT_MANIFEST_FILE), json)?;
     Ok(manifest)
@@ -415,7 +1729,6 @@ mod tests {
         for (lo, hi, planes) in strips {
             let width = hi - lo;
             for i in 0..width {
-                // Find the byte whose decoded planes equal this lane's trits.
                 let want: Vec<i8> = (0..planes).map(|p| trits[row + p * width + i]).collect();
                 let found = (0..=255u8).find(|&b| {
                     (0..planes).all(|p| {
@@ -431,26 +1744,66 @@ mod tests {
         out
     }
 
+    /// Encode a positive finite `f32` into nearest `f16` bits (helper for tests).
+    fn f32_to_f16_pos(val: f32) -> u16 {
+        assert!(val >= 0.0 && val.is_finite());
+        if val == 0.0 {
+            return 0;
+        }
+        let bits = val.to_bits();
+        let exp = ((bits >> 23) & 0xff) as i32 - 127;
+        let mant = bits & 0x7fffff;
+        let e16 = exp + 15;
+        if e16 <= 0 {
+            // Subnormal
+            let shift = 1 - e16;
+            let sig = (0x800000 | mant) >> (shift + 13);
+            sig.min(0x3ff) as u16
+        } else if e16 >= 31 {
+            0x7bff
+        } else {
+            (((e16 as u32) << 10) | ((mant + (1 << 12)) >> 13)) as u16
+        }
+    }
+
     fn lcg(seed: &mut u64) -> u64 {
-        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         *seed >> 33
     }
 
-    /// `n` rows x `kb` blocks of random trits with random positive f16 scales.
-    fn gguf_rows(k: usize, n: usize, seed: &mut u64) -> (Vec<u8>, Vec<i8>, Vec<f32>) {
+    /// `n` rows x `kb` blocks of random trits with per-column varying positive f16 scales,
+    /// including an all-zero column and a single zero-scale group.
+    fn gguf_rows_with_wide_col_dr(k: usize, n: usize, seed: &mut u64) -> (Vec<u8>, Vec<i8>, Vec<f32>) {
         let kb = k / 128;
         let mut rows = Vec::new();
         let mut trits_all = vec![0i8; k * n]; // input-major K x N
         let mut scales = vec![0f32; n * kb];
         for col in 0..n {
+            // Span ~4,000x across columns (simulating Bonsai-27B's 8,880x cross-column DR!)
+            // while keeping within-column ratio ~1.0x..2.0x.
+            let col_base: f32 = if col == n - 1 {
+                0.0 // all-zero dead column (as in real blk.0.attn_qkv.weight)
+            } else if col % 7 == 0 {
+                0.001 // tiny channel
+            } else if col % 7 == 1 {
+                4.0 // huge channel (4,000x larger!)
+            } else {
+                0.05 * (1.0 + (col % 5) as f32 * 0.2)
+            };
             for bl in 0..kb {
                 let mut t = [0i8; 128];
                 for (e, v) in t.iter_mut().enumerate() {
                     *v = (lcg(seed) % 3) as i8 - 1;
                     trits_all[(bl * 128 + e) * n + col] = *v;
                 }
-                // Halving the exponent makes the scale a non-integer in general.
-                let mut d_bits = f16_of_small_int(100 + (lcg(seed) % 100) as u32) - (1 << 10);
+                let mut d_bits = if col_base == 0.0 {
+                    0u16
+                } else {
+                    let jitter = 0.75 + 0.5 * ((lcg(seed) % 100) as f32 / 100.0);
+                    f32_to_f16_pos(col_base * jitter)
+                };
                 if col % 5 == 3 && bl == 0 {
                     d_bits = 0; // a zero-scale group whose trits are non-zero
                 }
@@ -467,20 +1820,24 @@ mod tests {
         v.extend_from_slice(s.as_bytes());
     }
 
-    /// A small GGUF v3: arch + a big string + a string array + a u32 array of metadata, a PTQ1_0
-    /// tensor per `(name, k, n)`, and a float norm tensor between them.
-    fn write_gguf(path: &Path, tensors: &[(&str, usize, usize)], rows: &[Vec<u8>]) {
+    fn write_gguf_with_meta(
+        path: &Path,
+        extra_kv: &[u8],
+        extra_kv_count: u64,
+        tensors: &[(&str, usize, usize)],
+        rows: &[Vec<u8>],
+    ) {
         let mut h = Vec::new();
         h.extend_from_slice(b"GGUF");
         h.extend_from_slice(&3u32.to_le_bytes());
         h.extend_from_slice(&((tensors.len() + 1) as u64).to_le_bytes());
-        h.extend_from_slice(&4u64.to_le_bytes());
+        h.extend_from_slice(&(4u64 + extra_kv_count).to_le_bytes());
         put_string(&mut h, "general.architecture");
         h.extend_from_slice(&8u32.to_le_bytes());
         put_string(&mut h, "qwen35");
         put_string(&mut h, "tokenizer.chat_template");
         h.extend_from_slice(&8u32.to_le_bytes());
-        put_string(&mut h, &"x".repeat(100_000));
+        put_string(&mut h, &"x".repeat(10_000));
         put_string(&mut h, "tokenizer.tokens");
         h.extend_from_slice(&9u32.to_le_bytes());
         h.extend_from_slice(&8u32.to_le_bytes());
@@ -493,7 +1850,8 @@ mod tests {
         h.extend_from_slice(&6u32.to_le_bytes());
         h.extend_from_slice(&5u64.to_le_bytes());
         h.extend_from_slice(&[0u8; 20]);
-        // Tensor table: a norm vector first, then the projections.
+        h.extend_from_slice(extra_kv);
+
         let mut data = vec![0u8; 512];
         let mut infos = Vec::new();
         put_string(&mut infos, "output_norm.weight");
@@ -522,34 +1880,214 @@ mod tests {
     }
 
     #[test]
-    fn imports_projection_tensors_into_tiles_that_decode_to_trit_times_scale() {
+    fn imports_projection_tensors_with_per_column_scales_under_4000x_tensor_dr() {
         let dir = tempfile::tempdir().unwrap();
         let mut seed = 7;
-        let specs = [("blk.0.attn_qkv.weight", 256usize, 128usize), ("blk.1.ffn_down.weight", 384, 256)];
-        let src: Vec<_> = specs.iter().map(|&(_, k, n)| gguf_rows(k, n, &mut seed)).collect();
+        let specs = [
+            ("blk.0.attn_qkv.weight", 256usize, 128usize),
+            ("blk.1.ffn_down.weight", 384, 256),
+        ];
+        let src: Vec<_> = specs
+            .iter()
+            .map(|&(_, k, n)| gguf_rows_with_wide_col_dr(k, n, &mut seed))
+            .collect();
         let gguf = dir.path().join("m.gguf");
-        write_gguf(&gguf, &specs, &src.iter().map(|s| s.0.clone()).collect::<Vec<_>>());
+        write_gguf_with_meta(
+            &gguf,
+            &[],
+            0,
+            &specs,
+            &src.iter().map(|s| s.0.clone()).collect::<Vec<_>>(),
+        );
 
         let out = dir.path().join("out");
         let m = import_gguf(&gguf, &out, None).unwrap();
         assert_eq!(m.architecture.as_deref(), Some("qwen35"));
         assert_eq!(m.matrices.len(), 2);
         assert_eq!(m, ImportManifest::load(&out).unwrap());
+
         for (i, ((_, k, n), (_, trits, scales))) in specs.iter().zip(&src).enumerate() {
             let im = &m.matrices[i];
             assert_eq!((im.dim_k as usize, im.dim_n as usize), (*k, *n));
-            let w = Ptq1MatrixWorker::from_mmap(1, *k as u32, *n as u32, &out.join(&im.file)).unwrap();
+            assert_eq!(im.scale_mode, ScaleQuantMode::ColMaxNorm7);
+            assert_eq!(im.col_scales.len(), *n);
+            assert_eq!(im.col_scales[*n - 1], 0.0, "dead zero column has col_scale == 0");
+
+            let w = Ptq1MatrixWorker::from_mmap(1, *k as u32, *n as u32, &out.join(&im.file))
+                .unwrap();
             let int_w = w.decode_int_weights().unwrap();
             let kb = k / 128;
             for kk in 0..*k {
                 for c in 0..*n {
                     let d = scales[c * kb + kk / 128];
-                    let q = if d == 0.0 { 0 } else { (d / im.scale_step).round().clamp(1.0, 127.0) as i16 };
-                    assert_eq!(int_w[kk * n + c], i16::from(trits[kk * n + c]) * q, "k={kk} col={c}");
+                    let s_max = (0..kb).map(|bl| scales[c * kb + bl]).fold(0f32, f32::max);
+                    let q = ScaleQuantMode::ColMaxNorm7.quantize_group(d, s_max, im.col_scales[c], 127) as i16;
+                    assert_eq!(
+                        int_w[kk * n + c],
+                        i16::from(trits[kk * n + c]) * q,
+                        "k={kk} col={c}"
+                    );
                 }
             }
-            assert!(im.max_scale_rel_err < 0.01, "scales span under 2x, so q >= 64 and the error is under 1%");
+            // Under 4,000x cross-column DR, old per-tensor quantization had >3000% error!
+            // Per-column ColMaxNorm7 keeps max_rel_err < 1.5% across every single non-zero group!
+            assert!(
+                im.max_scale_rel_err < 0.015,
+                "per-column max_rel_err={} too high",
+                im.max_scale_rel_err
+            );
+            assert!(
+                im.rms_scale_rel_err < 0.006,
+                "per-column rms_rel_err={} too high",
+                im.rms_scale_rel_err
+            );
             assert_eq!(im.weight_root, hex(&w.weight_root().unwrap()));
+        }
+    }
+
+    #[test]
+    fn col_max_norm_8_and_shared_exp_14_lossless_scale_modes() {
+        let mut seed = 19;
+        let (rows, _, _) = gguf_rows_with_wide_col_dr(512, 128, &mut seed);
+        let q7 = quantize_ptq1_columns(&rows, 512, 128, ScaleQuantMode::ColMaxNorm7).unwrap();
+        let q8 = quantize_ptq1_columns(&rows, 512, 128, ScaleQuantMode::ColMaxNorm8).unwrap();
+        let q12 = quantize_ptq1_columns(&rows, 512, 128, ScaleQuantMode::ColSharedExp(12)).unwrap();
+        let q14 = quantize_ptq1_columns(&rows, 512, 128, ScaleQuantMode::ColSharedExp(14)).unwrap();
+
+        assert_eq!(q7.stats.zero_columns, 1);
+        assert!(q8.stats.rms_rel_err < q7.stats.rms_rel_err * 0.6);
+        assert!(q12.stats.max_rel_err < 1e-3);
+        // At M = 14, all within-column ratios <= 2x (< 16x = 4 octaves) are bit-exact f16!
+        assert_eq!(
+            q14.stats.max_rel_err, 0.0,
+            "ColSharedExp(14) must be exact (0.0 error) for <=16x within-column f16 ratios"
+        );
+        // Verify IntWeight bridge on ColMaxNorm7
+        let iw = q7.to_int_weight("test_w").unwrap();
+        assert_eq!(iw.col_scale, q7.col_scales);
+        assert_eq!((iw.k, iw.n), (512, 128));
+    }
+
+    #[test]
+    fn parses_prism_hadamard_v2_and_mtp_blk64_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut seed = 11;
+        let mut kv = Vec::new();
+        let mut kv_cnt = 0u64;
+        // Arch fields for 2B-like layout with MTP block
+        for (k, v) in [
+            ("qwen35.block_count", 4u32),
+            ("qwen35.embedding_length", 256),
+            ("qwen35.feed_forward_length", 512),
+            ("qwen35.attention.head_count", 4),
+            ("qwen35.attention.head_count_kv", 2),
+            ("qwen35.attention.key_length", 64),
+            ("qwen35.rope.dimension_count", 16),
+            ("qwen35.ssm.state_size", 128),
+            ("qwen35.ssm.group_count", 2),
+            ("qwen35.ssm.time_step_rank", 2),
+            ("qwen35.full_attention_interval", 4),
+            ("prism.hadamard.version", 2),
+            ("prism.hadamard.block_size", 128),
+        ] {
+            put_string(&mut kv, k);
+            kv.extend_from_slice(&4u32.to_le_bytes());
+            kv.extend_from_slice(&v.to_le_bytes());
+            kv_cnt += 1;
+        }
+        // prism.hadamard.tied_output = true
+        put_string(&mut kv, "prism.hadamard.tied_output");
+        kv.extend_from_slice(&7u32.to_le_bytes());
+        kv.push(1u8);
+        kv_cnt += 1;
+        // prism.hadamard.sign_mode = "explicit"
+        put_string(&mut kv, "prism.hadamard.sign_mode");
+        kv.extend_from_slice(&8u32.to_le_bytes());
+        put_string(&mut kv, "explicit");
+        kv_cnt += 1;
+        // prism.hadamard.inverse_weight_names = ["token_embd.weight"]
+        put_string(&mut kv, "prism.hadamard.inverse_weight_names");
+        kv.extend_from_slice(&9u32.to_le_bytes());
+        kv.extend_from_slice(&8u32.to_le_bytes());
+        kv.extend_from_slice(&1u64.to_le_bytes());
+        put_string(&mut kv, "token_embd.weight");
+        kv_cnt += 1;
+        // prism.hadamard.sign_widths = [256, 512] (i32 array, type 5, matching real GGUF!)
+        put_string(&mut kv, "prism.hadamard.sign_widths");
+        kv.extend_from_slice(&9u32.to_le_bytes());
+        kv.extend_from_slice(&5u32.to_le_bytes());
+        kv.extend_from_slice(&2u64.to_le_bytes());
+        kv.extend_from_slice(&256i32.to_le_bytes());
+        kv.extend_from_slice(&512i32.to_le_bytes());
+        kv_cnt += 1;
+        // prism.hadamard.sign_values = 768 alternating +/-1 (i32 array, type 5)
+        put_string(&mut kv, "prism.hadamard.sign_values");
+        kv.extend_from_slice(&9u32.to_le_bytes());
+        kv.extend_from_slice(&5u32.to_le_bytes());
+        kv.extend_from_slice(&768u64.to_le_bytes());
+        for i in 0..768 {
+            let s: i32 = if i % 2 == 0 { 1 } else { -1 };
+            kv.extend_from_slice(&s.to_le_bytes());
+        }
+        kv_cnt += 1;
+
+        let specs = [
+            ("blk.0.attn_qkv.weight", 256usize, 128usize),
+            ("mtp.eh_proj.weight", 512, 256),
+            ("blk.4.attn_q.weight", 256, 256),
+        ];
+        let rows: Vec<_> = specs
+            .iter()
+            .map(|&(_, k, n)| gguf_rows_with_wide_col_dr(k, n, &mut seed).0)
+            .collect();
+        let gguf = dir.path().join("bonsai_mtp.gguf");
+        write_gguf_with_meta(&gguf, &kv, kv_cnt, &specs, &rows);
+
+        let mut f = File::open(&gguf).unwrap();
+        let hdr = GgufHeader::read(&mut f).unwrap();
+        let hm = hdr.hadamard.as_ref().expect("prism.hadamard parsed");
+        assert_eq!(hm.version, 2);
+        assert_eq!(hm.block_size, 128);
+        assert!(hm.tied_output);
+        assert!(hm.is_inverse_rotated("token_embd.weight"));
+        assert_eq!(hm.signs_for_width(256).unwrap().len(), 256);
+        assert_eq!(hm.signs_for_width(512).unwrap().len(), 512);
+        assert!(hdr.has_mtp());
+
+        let cfg = hdr.to_bonsai_config().unwrap();
+        assert_eq!(cfg.num_layers, 4);
+        assert_eq!(cfg.hidden_size, 256);
+        assert_eq!(cfg.hadamard_block, 128);
+        assert!(cfg.mtp.is_some());
+        assert_eq!(cfg.mtp.as_ref().unwrap().layer_index, 4);
+
+        // import_gguf imports blk.0, mtp.eh_proj, and blk.4 MTP tensors!
+        let m = import_gguf(&gguf, &dir.path().join("imp"), None).unwrap();
+        assert!(m.has_mtp);
+        assert_eq!(m.matrices.len(), 3);
+        assert!(m.matrices.iter().any(|x| x.tensor == "mtp.eh_proj.weight"));
+    }
+
+    #[test]
+    fn absmax_activation_quantization_and_balanced_radix_are_exact() {
+        // Deliberately include a 12-sigma post-Hadamard spike: absmax preserves it cleanly (NO sigma-clamping!).
+        let mut x = vec![0.1f32; 256];
+        x[17] = 25.0;
+        x[200] = -18.5;
+        let qa = quantize_activations_absmax(&x, 2, 128, 10).unwrap();
+        assert_eq!(qa.q_max, 511);
+        assert_eq!(qa.data[17], 511, "peak must map to +q_max without clipping");
+        assert_eq!(qa.data[200], -511, "row-1 peak maps to -q_max independently");
+
+        // Exact balanced-radix split + recombine across tight limb_max (e.g., limb_max = 4 -> base 9)
+        for limb_max in [4i8, 16, 127] {
+            let (limbs, n_limbs, base) =
+                split_balanced_radix_i8(&qa.data, 2, 128, qa.q_max, limb_max).unwrap();
+            let limb_i64: Vec<i64> = limbs.iter().map(|&v| i64::from(v)).collect();
+            let rec = recombine_balanced_radix_i128(&limb_i64, 2, 128, n_limbs, base);
+            for (i, (&orig, &r)) in qa.data.iter().zip(rec.iter()).enumerate() {
+                assert_eq!(r, i128::from(orig), "mismatch at {i} for limb_max={limb_max}");
+            }
         }
     }
 
@@ -557,12 +2095,25 @@ mod tests {
     fn layer_filter_selects_blocks_and_skips_non_projections() {
         let dir = tempfile::tempdir().unwrap();
         let mut seed = 9;
-        let specs = [("blk.0.attn_qkv.weight", 128usize, 128usize), ("blk.1.ffn_up.weight", 128, 128), ("blk.2.ffn_up.weight", 128, 128)];
-        let rows: Vec<_> = specs.iter().map(|&(_, k, n)| gguf_rows(k, n, &mut seed).0).collect();
+        let specs = [
+            ("blk.0.attn_qkv.weight", 128usize, 128usize),
+            ("blk.1.ffn_up.weight", 128, 128),
+            ("blk.2.ffn_up.weight", 128, 128),
+        ];
+        let rows: Vec<_> = specs
+            .iter()
+            .map(|&(_, k, n)| gguf_rows_with_wide_col_dr(k, n, &mut seed).0)
+            .collect();
         let gguf = dir.path().join("m.gguf");
-        write_gguf(&gguf, &specs, &rows);
+        write_gguf_with_meta(&gguf, &[], 0, &specs, &rows);
         let m = import_gguf(&gguf, &dir.path().join("o"), Some(1..3)).unwrap();
-        assert_eq!(m.matrices.iter().map(|x| x.tensor.as_str()).collect::<Vec<_>>(), ["blk.1.ffn_up.weight", "blk.2.ffn_up.weight"]);
+        assert_eq!(
+            m.matrices
+                .iter()
+                .map(|x| x.tensor.as_str())
+                .collect::<Vec<_>>(),
+            ["blk.1.ffn_up.weight", "blk.2.ffn_up.weight"]
+        );
         assert!(import_gguf(&gguf, &dir.path().join("o2"), Some(7..9)).is_err());
     }
 
@@ -571,9 +2122,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut seed = 3;
         let specs = [("blk.0.attn_qkv.weight", 256usize, 128usize)];
-        let rows = vec![gguf_rows(256, 128, &mut seed).0];
+        let rows = vec![gguf_rows_with_wide_col_dr(256, 128, &mut seed).0];
         let gguf = dir.path().join("m.gguf");
-        write_gguf(&gguf, &specs, &rows);
+        write_gguf_with_meta(&gguf, &[], 0, &specs, &rows);
         let good = std::fs::read(&gguf).unwrap();
         let try_bytes = |b: &[u8]| {
             let p = dir.path().join("x.gguf");
@@ -588,10 +2139,44 @@ mod tests {
         let mut v = good.clone();
         v[0] = b'X';
         assert!(try_bytes(&v), "wrong magic");
-        // A negative scale in one block.
         let mut neg_rows = rows[0].clone();
         neg_rows[26..28].copy_from_slice(&0xBC00u16.to_le_bytes()); // f16 -1.0
-        write_gguf(&gguf, &specs, &[neg_rows]);
+        write_gguf_with_meta(&gguf, &[], 0, &specs, &[neg_rows]);
         assert!(import_gguf(&gguf, &dir.path().join("neg"), None).is_err());
+    }
+
+    #[test]
+    fn malformed_arch_hyperparameters_return_err_without_panicking() {
+        let mut hdr = GgufHeader {
+            architecture: Some("qwen35".into()),
+            model_name: Some("bad".into()),
+            arch_meta: GgufArchMeta {
+                block_count: Some(4),
+                embedding_length: Some(256),
+                feed_forward_length: Some(512),
+                ssm_state_size: Some(0),
+                ssm_inner_size: Some(256),
+                ..GgufArchMeta::default()
+            },
+            hadamard: None,
+            tensors: Vec::new(),
+            data_start: 0,
+            file_len: 0,
+        };
+        assert!(hdr.to_bonsai_config().is_err(), "ssm.state_size == 0 must return Err");
+
+        hdr.arch_meta.ssm_state_size = Some(128);
+        hdr.arch_meta.rms_norm_eps = Some(f32::NAN);
+        assert!(hdr.to_bonsai_config().is_err(), "NaN rms_norm_eps must return Err");
+
+        hdr.arch_meta.rms_norm_eps = Some(0.0);
+        assert!(hdr.to_bonsai_config().is_err(), "zero rms_norm_eps must return Err");
+
+        hdr.arch_meta.rms_norm_eps = Some(-1e-6);
+        assert!(hdr.to_bonsai_config().is_err(), "negative rms_norm_eps must return Err");
+
+        hdr.arch_meta.rms_norm_eps = Some(1e-6);
+        hdr.arch_meta.rope_freq_base = Some(-10.0);
+        assert!(hdr.to_bonsai_config().is_err(), "negative rope_freq_base must return Err");
     }
 }
