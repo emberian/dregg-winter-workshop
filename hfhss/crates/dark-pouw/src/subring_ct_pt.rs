@@ -22,7 +22,7 @@ use std::sync::Arc;
 use hfhss_benches::row_ledger::RowLedger;
 #[cfg(test)]
 use hfhss_benches::add_p61;
-use hfhss_benches::{mul_p61, reduce_p61_u128, NegacyclicNtt, C127_DEG, P61};
+use hfhss_benches::{mul_p61, reduce_p61_u128, NegacyclicNtt, C127_DEG, C127_OMEGA_P61, P61};
 
 pub const PRIMES6_PT: [u32; 6] = [251, 241, 239, 233, 229, 227];
 pub const Q_PT6: u64 = 251 * 241 * 239 * 233 * 229 * 227; // 175,107,974,924,611 (~2^47.315)
@@ -104,9 +104,44 @@ impl Default for SubringPt6Ctx {
     }
 }
 
+fn c127_slot_matrices() -> ([[u64; C127_DEG]; C127_DEG], [[u64; C127_DEG]; C127_DEG]) {
+    let mut fwd = [[0u64; C127_DEG]; C127_DEG];
+    for (l, row) in fwd.iter_mut().enumerate() {
+        for (w, x) in row.iter_mut().enumerate() {
+            *x = C127_OMEGA_P61[(l + w) % C127_DEG];
+        }
+    }
+    let mut a = fwd;
+    let mut inv = [[0u64; C127_DEG]; C127_DEG];
+    for (i, row) in inv.iter_mut().enumerate() {
+        row[i] = 1;
+    }
+    let mulm = |x: u64, y: u64| ((x as u128 * y as u128) % (P61 as u128)) as u64;
+    for col in 0..C127_DEG {
+        let piv = (col..C127_DEG).find(|&r| a[r][col] != 0).expect("C127 slot matrix invertible");
+        a.swap(piv, col);
+        inv.swap(piv, col);
+        let pinv = powmod_p61(a[col][col], P61 - 2);
+        for k in 0..C127_DEG {
+            a[col][k] = mulm(a[col][k], pinv);
+            inv[col][k] = mulm(inv[col][k], pinv);
+        }
+        for r in 0..C127_DEG {
+            if r != col && a[r][col] != 0 {
+                let f = a[r][col];
+                for k in 0..C127_DEG {
+                    a[r][k] = (a[r][k] + P61 - mulm(f, a[col][k])) % P61;
+                    inv[r][k] = (inv[r][k] + P61 - mulm(f, inv[col][k])) % P61;
+                }
+            }
+        }
+    }
+    (fwd, inv)
+}
+
 impl SubringPt6Ctx {
     pub fn new() -> Self {
-        let ring_full = crate::ring_fhe::RingCtx::new();
+        let (fwd, inv) = c127_slot_matrices();
         let primes = PRIMES6_PT.map(Prime::new);
         let mut garner_inv = [[0u32; 6]; 6];
         for k in 0..6 {
@@ -114,7 +149,7 @@ impl SubringPt6Ctx {
                 garner_inv[j][k] = primes[k].inv(PRIMES6_PT[j] % PRIMES6_PT[k]);
             }
         }
-        Self { fwd: ring_full.fwd, inv: ring_full.inv, ntt: NegacyclicNtt::new(NY_PT, P61), garner_inv, primes }
+        Self { fwd, inv, ntt: NegacyclicNtt::new(NY_PT, P61), garner_inv, primes }
     }
 
     pub fn primes_vec(&self) -> Vec<Prime> {

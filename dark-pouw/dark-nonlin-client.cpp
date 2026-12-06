@@ -1,11 +1,14 @@
 // Client of the three-custodian nonlinear-op service; protocol in dark_custodiand.rs of the dark-pouw reference crate.
-// Keeps 3-custodian F_p61 shares sealed per custodian across linear -> nonlinear boundaries without client cleartext Z/amax/row-max.
+// Terminates all 3 custodian pipes in this sovereign data-owner client hook process (requires DPW_NONLIN_CLIENT_OWNED_HOOK=1);
+// forwards per-custodian F_p61 shares on input and reconstructs MAC2-verified outputs into *y_opt when requested.
 #include "dark-nonlin-client.h"
 #include "dark-pouw.h"
 #include "ggml.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -95,6 +98,43 @@ void add_output_mask(const uint8_t * seed, uint64_t opening, std::vector<uint64_
 }
 
 } // namespace
+
+bool env_bool_strict(const char * key, bool def) {
+    const char * v = getenv(key);
+    if (!v) return def;
+    std::string s;
+    for (const unsigned char * p = (const unsigned char *) v; *p; ++p) {
+        s.push_back((char) std::tolower(*p));
+    }
+    if (s == "0" || s == "false" || s == "off" || s == "no") return false;
+    if (s == "1" || s == "true" || s == "on" || s == "yes") return true;
+    GGML_ABORT("dark-pouw: invalid boolean env %s='%s' (expected 0|1|false|true|off|on|no|yes)", key, v);
+}
+
+int env_int_strict(const char * key, int def) {
+    const char * v = getenv(key);
+    if (!v) return def;
+    if (v[0] == '\0' || std::isspace((unsigned char) v[0])) {
+        GGML_ABORT("dark-pouw: invalid integer env %s='%s'", key, v);
+    }
+    errno = 0;
+    char * end = nullptr;
+    const long val = std::strtol(v, &end, 10);
+    if (errno != 0 || end == v || *end != '\0' || val < INT_MIN || val > INT_MAX) {
+        GGML_ABORT("dark-pouw: invalid integer env %s='%s'", key, v);
+    }
+    return (int) val;
+}
+
+static void require_client_owned_hook(const char * where) {
+    if (!env_bool_strict("DPW_NONLIN_CLIENT_OWNED_HOOK", false)) {
+        GGML_ABORT(
+            "dark-nonlin: %s terminates all 3 custodian share pipes in this local process "
+            "(sovereign data-owner client hook, NOT multi-host oblivious custody); "
+            "set DPW_NONLIN_CLIENT_OWNED_HOOK=1 only when this host is the data owner",
+            where);
+    }
+}
 
 void dnl_scale_int_shares(const std::array<std::vector<uint64_t>, 3> & z_int, int64_t rows, int64_t cols,
                           const float * row_scale_x, const float * col_scale_w, int frac_bits, int shift_exp,
@@ -225,6 +265,7 @@ static int peer_pid(int fd) {
 }
 
 dnl_client::dnl_client(const std::string & bin, int threads) {
+    require_client_owned_hook("local 3-custodian spawn (dnl_client)");
     char tmpl[] = "/tmp/dnl-XXXXXX";
     if (!mkdtemp(tmpl)) GGML_ABORT("dark-nonlin: mkdtemp failed");
     dir = tmpl;
@@ -276,6 +317,7 @@ dnl_client::dnl_client(const std::string & bin, int threads) {
 }
 
 dnl_client::dnl_client(const std::vector<std::string> & endpoints, const chan_key & psk) : remote(true) {
+    require_client_owned_hook("3-custodian endpoint aggregation (dnl_client)");
     if (endpoints.size() != 3) GGML_ABORT("dark-nonlin: DPW_CUSTODIAN_ENDPOINTS needs exactly 3 host:port entries, got %zu", endpoints.size());
     {
         FILE * f = fopen("/dev/urandom", "rb");
@@ -368,6 +410,7 @@ void dnl_client::call_shares(dnl_op op, int64_t rows, int64_t cols,
                              const std::vector<const std::array<std::vector<uint64_t>, 3> *> & share_arrays,
                              const std::vector<uint8_t> * mask_bits,
                              std::array<std::vector<uint64_t>, 3> * out_shares, float * y_opt) {
+    require_client_owned_hook("call_shares");
     const double t0 = now_ms();
     for (int p = 0; p < 3; ++p) {
         links[p]->send(dnl_encode_shares_frame(op, rows, cols, p, share_arrays, mask_bits));
@@ -491,7 +534,9 @@ void dnl_client::rms_norm(const float * x, int64_t rows, int64_t d, float eps,
 void dnl_client::silu(const float * g, int64_t n, std::array<std::vector<uint64_t>, 3> * out_shares, float * y_opt) {
     std::vector<uint64_t> gs((size_t) n);
     for (int64_t i = 0; i < n; ++i) {
-        if (!(std::fabs(g[i]) < DNL_GATE_ABS)) GGML_ABORT("dark-nonlin: SILU input %g outside (-63.5, 63.5)", (double) g[i]);
+        if (!(std::fabs(g[i]) < DNL_GATE_ABS)) {
+            GGML_ABORT("dark-nonlin: SILU input outside (-63.5, 63.5) [activation value redacted]");
+        }
         gs[(size_t) i] = fp_of(g[i], DNL_GATE_FRAC);
     }
     std::array<std::vector<uint64_t>, 3> g_sh;
@@ -503,8 +548,12 @@ void dnl_client::swiglu(const float * g, const float * u, int64_t n,
                         std::array<std::vector<uint64_t>, 3> * out_shares, float * y_opt) {
     std::vector<uint64_t> gs((size_t) n), us((size_t) n);
     for (int64_t i = 0; i < n; ++i) {
-        if (!(std::fabs(g[i]) < DNL_GATE_ABS)) GGML_ABORT("dark-nonlin: SWIGLU gate %g outside (-63.5, 63.5)", (double) g[i]);
-        if (!(std::fabs(u[i]) < DNL_UP_ABS)) GGML_ABORT("dark-nonlin: SWIGLU up %g outside (-256, 256)", (double) u[i]);
+        if (!(std::fabs(g[i]) < DNL_GATE_ABS)) {
+            GGML_ABORT("dark-nonlin: SWIGLU gate outside (-63.5, 63.5) [activation value redacted]");
+        }
+        if (!(std::fabs(u[i]) < DNL_UP_ABS)) {
+            GGML_ABORT("dark-nonlin: SWIGLU up outside (-256, 256) [activation value redacted]");
+        }
         gs[(size_t) i] = fp_of(g[i], DNL_GATE_FRAC);
         us[(size_t) i] = fp_of(u[i], DNL_UP_FRAC);
     }
