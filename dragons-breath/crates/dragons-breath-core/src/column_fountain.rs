@@ -18,7 +18,7 @@
 //! output column, checkable offline by re-running bounded-distance decoding. See its docs for what
 //! that does and does not establish.
 
-use crate::field::{fadd, finv, fmul, fpow, fred, fsub, matmul, Mat, Xof, P};
+use crate::field::{batch_finv, dot, fadd, finv, fmul, fpow, fsub, le_blocks, lincomb, matmul, powers, Mat, Xof, P};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -107,19 +107,6 @@ fn berlekamp_massey(s: &[u32]) -> (Vec<u32>, usize) {
     (c, l)
 }
 
-/// Dot product of two equal-length slices with lazy reduction.
-#[inline]
-fn dot(a: &[u32], b: &[u32]) -> u32 {
-    let mut acc = 0u64;
-    for (&x, &y) in a.iter().zip(b) {
-        acc += x as u64 * y as u64;
-        if acc >= 1 << 63 {
-            acc = fred(acc) as u64;
-        }
-    }
-    fred(acc)
-}
-
 /// Inverse-Vandermonde style interpolation operator for a fixed set of `dim` points:
 /// `rows[i]` are the coefficients of the Lagrange basis polynomial of point `i`.
 struct Interp {
@@ -140,17 +127,24 @@ impl Interp {
             }
         }
         let mut by_degree = vec![0u32; d * d];
+        let mut den = vec![0u32; d];
+        let mut q = vec![0u32; d];
         for (i, &xi) in xs.iter().enumerate() {
             // q = M / (x - xi) by synthetic division.
-            let mut q = vec![0u32; d];
             let mut carry = 0u32;
             for deg in (0..d).rev() {
                 carry = fadd(m[deg + 1], fmul(carry, xi));
                 q[deg] = carry;
             }
-            let w = finv(eval_poly(&q, xi));
+            den[i] = eval_poly(&q, xi);
             for deg in 0..d {
-                by_degree[deg * d + i] = fmul(q[deg], w);
+                by_degree[deg * d + i] = q[deg];
+            }
+        }
+        batch_finv(&mut den);
+        for row in by_degree.chunks_exact_mut(d) {
+            for (v, &w) in row.iter_mut().zip(&den) {
+                *v = fmul(*v, w);
             }
         }
         Interp { by_degree }
@@ -165,17 +159,12 @@ impl Interp {
         debug_assert_eq!(strips * width, n_cols);
         let interp = Interp::new(xs);
         let mut product = Mat::zeros(r, n_cols);
-        let mut col_vals = vec![0u32; strips];
-        for row in 0..r {
-            let out_row = product.row_mut(row);
-            for c in 0..width {
-                let flat = row * width + c;
-                for u in 0..strips {
-                    col_vals[u] = responses[u].d[flat];
-                }
-                for s in 0..strips {
-                    out_row[s * width + c] = dot(&interp.by_degree[s * strips..(s + 1) * strips], &col_vals);
-                }
+        let mut plane = vec![0u32; r * width];
+        for (s, coeffs) in interp.by_degree.chunks_exact(strips).enumerate() {
+            let terms: Vec<(u32, &[u32])> = coeffs.iter().zip(responses).map(|(&c, m)| (c, &m.d[..])).collect();
+            lincomb(&mut plane, &terms);
+            for (row, src) in plane.chunks_exact(width).enumerate() {
+                product.row_mut(row)[s * width..(s + 1) * width].copy_from_slice(src);
             }
         }
         product
@@ -185,22 +174,26 @@ impl Interp {
 /// Barycentric Lagrange weights `lambda_u(gamma) = prod_{v != u} (gamma - xs[v]) / (xs[u] - xs[v])`
 /// for distinct `xs` and `gamma` not in `xs`.
 pub fn lagrange_eval_weights(xs: &[u32], gamma: u32) -> Vec<u32> {
-    let d = xs.len();
     let mut num_all = 1u32;
     for &x in xs {
         num_all = fmul(num_all, fsub(gamma, x));
     }
-    (0..d)
-        .map(|u| {
-            let mut den = fsub(gamma, xs[u]);
+    let mut den: Vec<u32> = xs
+        .iter()
+        .enumerate()
+        .map(|(u, &xu)| {
+            let mut den = fsub(gamma, xu);
             for (v, &xv) in xs.iter().enumerate() {
                 if u != v {
-                    den = fmul(den, fsub(xs[u], xv));
+                    den = fmul(den, fsub(xu, xv));
                 }
             }
-            fmul(num_all, finv(den))
+            den
         })
-        .collect()
+        .collect();
+    batch_finv(&mut den);
+    den.iter_mut().for_each(|v| *v = fmul(num_all, *v));
+    den
 }
 
 /// A Reed-Solomon code of dimension `dim` over the received evaluation points, with a decoding
@@ -237,7 +230,8 @@ impl RsCode {
         if unique.len() != n {
             return Err(DecodeError::DuplicatePoint);
         }
-        let mut inv_node = vec![0u32; n];
+        // One batch inversion covers the `n` node products and the `n` points.
+        let mut inv = vec![0u32; 2 * n];
         for i in 0..n {
             let mut node = 1u32;
             for j in 0..n {
@@ -245,8 +239,11 @@ impl RsCode {
                     node = fmul(node, fsub(points[i], points[j]));
                 }
             }
-            inv_node[i] = finv(node);
+            inv[i] = node;
+            inv[n + i] = points[i];
         }
+        batch_finv(&mut inv);
+        let (inv_node, inv_points) = inv.split_at(n);
         let mut syndrome_map = vec![0u32; 2 * max_errors * n];
         let mut powers = vec![1u32; n];
         for r in 0..2 * max_errors {
@@ -255,8 +252,7 @@ impl RsCode {
                 powers[i] = fmul(powers[i], points[i]);
             }
         }
-        let inv_points = points.iter().map(|&a| finv(a)).collect();
-        Ok(RsCode { points: points.to_vec(), inv_points, dim, max_errors, syndrome_map })
+        Ok(RsCode { points: points.to_vec(), inv_points: inv_points.to_vec(), dim, max_errors, syndrome_map })
     }
 
     pub fn dim(&self) -> usize {
@@ -457,28 +453,7 @@ impl ColumnFountain {
 
     /// The coded strip `C_a = sum_s a^s W_s` for a task.
     pub fn strip_for(&self, w: &Mat, task: u32) -> Mat {
-        assert_eq!((w.r, w.c), (self.k, self.n_cols));
-        let a = task_point(task);
-        let width = self.width();
-        let pows: Vec<u32> = (0..self.strips).map(|s| fpow(a, s as u64)).collect();
-        let mut out = Mat::zeros(self.k, width);
-        let mut acc = vec![0u64; width];
-        for i in 0..self.k {
-            acc.iter_mut().for_each(|v| *v = 0);
-            let row = w.row(i);
-            for (s, &p) in pows.iter().enumerate() {
-                for (slot, &wv) in acc.iter_mut().zip(&row[s * width..(s + 1) * width]) {
-                    *slot += p as u64 * wv as u64;
-                    if *slot >= 1 << 63 {
-                        *slot = fred(*slot) as u64;
-                    }
-                }
-            }
-            for (o, &v) in out.row_mut(i).iter_mut().zip(&acc) {
-                *o = fred(v);
-            }
-        }
-        out
+        self.strip_at_point(w, task_point(task))
     }
 
     /// What a worker computes: `q C_a`.
@@ -530,23 +505,12 @@ impl ColumnFountain {
     pub fn strip_at_point(&self, w: &Mat, gamma: u32) -> Mat {
         assert_eq!((w.r, w.c), (self.k, self.n_cols));
         let width = self.width();
-        let pows: Vec<u32> = (0..self.strips).map(|s| fpow(gamma, s as u64)).collect();
+        let pows = powers(gamma, self.strips);
         let mut out = Mat::zeros(self.k, width);
-        let mut acc = vec![0u64; width];
         for i in 0..self.k {
-            acc.iter_mut().for_each(|v| *v = 0);
             let row = w.row(i);
-            for (s, &p) in pows.iter().enumerate() {
-                for (slot, &wv) in acc.iter_mut().zip(&row[s * width..(s + 1) * width]) {
-                    *slot += p as u64 * wv as u64;
-                    if *slot >= 1 << 63 {
-                        *slot = fred(*slot) as u64;
-                    }
-                }
-            }
-            for (o, &v) in out.row_mut(i).iter_mut().zip(&acc) {
-                *o = fred(v);
-            }
+            let terms: Vec<(u32, &[u32])> = pows.iter().zip(row.chunks_exact(width)).map(|(&p, ws)| (p, ws)).collect();
+            lincomb(out.row_mut(i), &terms);
         }
         out
     }
@@ -607,111 +571,43 @@ impl ColumnFountain {
             &points,
         );
         let trials = alphas.len();
+        let alpha = Mat::from_vec(trials, rows, alphas.concat());
 
-        // Compute `z[p] = alpha[p]^T * Q` (`1 x k`) for each fresh trial `p in 0..trials`.
-        let mut z = vec![vec![0u32; self.k]; trials];
-        for p in 0..trials {
-            let mut acc = vec![0u64; self.k];
-            for row in 0..rows {
-                let a = alphas[p][row] as u64;
-                let q_row = query.row(row);
-                for (slot, &qv) in acc.iter_mut().zip(q_row) {
-                    *slot += a * qv as u64;
-                    if *slot >= 1 << 63 {
-                        *slot = fred(*slot) as u64;
-                    }
-                }
-            }
-            for (dst, &v) in z[p].iter_mut().zip(&acc) {
-                *dst = fred(v);
-            }
-        }
-
-        // Compute full-width expected strip rows `u_strip[p] = z[p] * W` (`1 x n_cols`) in one
-        // sequential pass over `W`: `u_strip[p][s * width + c] == (alpha[p]^T * Q * W_s)[c]`.
-        let mut u_acc = vec![vec![0u64; self.n_cols]; trials];
-        for i in 0..self.k {
-            let w_row = w.row(i);
-            for p in 0..trials {
-                let zp = z[p][i] as u64;
-                if zp == 0 {
-                    continue;
-                }
-                let acc_row = &mut u_acc[p];
-                for (slot, &wv) in acc_row.iter_mut().zip(w_row) {
-                    *slot += zp * wv as u64;
-                    if *slot >= 1 << 63 {
-                        *slot = fred(*slot) as u64;
-                    }
-                }
-            }
-        }
-        let u_strip: Vec<Vec<u32>> = u_acc
-            .into_iter()
-            .map(|row| row.into_iter().map(fred).collect())
-            .collect();
+        // `u_strip = (alpha Q) W` (`trials x n_cols`): row `p`, columns `s * width..`, is
+        // `alpha[p]^T Q W_s`.
+        let u_strip = matmul(&matmul(&alpha, query), w);
+        // Row `p` of `u_strip`, combined over its strips with the powers of `point`: `alpha[p]^T Q C_point`.
+        let expected = |p: usize, pows: &[u32], out: &mut [u32]| {
+            let terms: Vec<(u32, &[u32])> =
+                pows.iter().zip(u_strip.row(p).chunks_exact(width)).map(|(&c, us)| (c, us)).collect();
+            lincomb(out, &terms);
+        };
 
         let mut verified_pts = Vec::with_capacity(responses.len());
         let mut verified_mats = Vec::with_capacity(responses.len());
-        let mut verified_lhs: Vec<Vec<Vec<u32>>> = Vec::with_capacity(responses.len());
+        // `alpha Y_i` (`trials x width`) of each verified response.
+        let mut verified_lhs: Vec<Mat> = Vec::with_capacity(responses.len());
         let mut bad_candidates: Vec<(u32, usize, usize)> = Vec::new();
-        let mut beta_pows = vec![0u32; self.strips];
-        let mut lhs_acc = vec![0u64; width];
-        let mut rhs_acc = vec![0u64; width];
+        let mut rhs = vec![0u32; width];
 
         for (idx, (resp, &beta)) in responses.iter().zip(&points).enumerate() {
             let mat = resp.to_mat();
-            let mut bp = 1u32;
-            for slot in &mut beta_pows {
-                *slot = bp;
-                bp = fmul(bp, beta);
-            }
+            let beta_pows = powers(beta, self.strips);
+            let lhs = matmul(&alpha, &mat);
             let mut failed_col = None;
-            let mut worker_lhs = Vec::with_capacity(trials);
             for p in 0..trials {
-                lhs_acc.fill(0);
-                for row in 0..rows {
-                    let a = alphas[p][row] as u64;
-                    let y_row = mat.row(row);
-                    for (slot, &yv) in lhs_acc.iter_mut().zip(y_row) {
-                        *slot += a * yv as u64;
-                        if *slot >= 1 << 63 {
-                            *slot = fred(*slot) as u64;
-                        }
-                    }
-                }
-                rhs_acc.fill(0);
-                let up = &u_strip[p];
-                for s in 0..self.strips {
-                    let bp_s = beta_pows[s] as u64;
-                    let slice = &up[s * width..(s + 1) * width];
-                    for (slot, &uv) in rhs_acc.iter_mut().zip(slice) {
-                        *slot += bp_s * uv as u64;
-                        if *slot >= 1 << 63 {
-                            *slot = fred(*slot) as u64;
-                        }
-                    }
-                }
-                let mut lhs_p = vec![0u32; width];
-                for c in 0..width {
-                    let l = fred(lhs_acc[c]);
-                    let r = fred(rhs_acc[c]);
-                    lhs_p[c] = l;
-                    if l != r && failed_col.is_none() {
-                        failed_col = Some(c);
-                    }
-                }
-                if failed_col.is_some() {
+                expected(p, &beta_pows, &mut rhs);
+                if let Some(c) = lhs.row(p).iter().zip(&rhs).position(|(l, r)| l != r) {
+                    failed_col = Some(c);
                     break;
                 }
-                worker_lhs.push(lhs_p);
             }
             if let Some(col) = failed_col {
                 bad_candidates.push((resp.task, idx, col));
             } else {
                 verified_pts.push(beta);
                 verified_mats.push(mat);
-                verified_lhs.push(worker_lhs);
+                verified_lhs.push(lhs);
             }
         }
 
@@ -721,24 +617,16 @@ impl ColumnFountain {
             let mut bad = Vec::with_capacity(bad_candidates.len());
             for (task, index, failed_col) in bad_candidates {
                 let resp = &responses[index];
-                let beta = task_point(task);
-                let mut bp = 1u32;
-                for slot in &mut beta_pows {
-                    *slot = bp;
-                    bp = fmul(bp, beta);
-                }
-                let mut strip_col = vec![0u32; self.k];
-                for i in 0..self.k {
-                    let w_row = w.row(i);
-                    let mut acc = 0u64;
-                    for s in 0..self.strips {
-                        acc += beta_pows[s] as u64 * w_row[s * width + failed_col] as u64;
-                        if acc >= 1 << 63 {
-                            acc = fred(acc) as u64;
+                let beta_pows = powers(task_point(task), self.strips);
+                let mut w_col = vec![0u32; self.strips];
+                let strip_col: Vec<u32> = (0..self.k)
+                    .map(|i| {
+                        for (s, v) in w_col.iter_mut().enumerate() {
+                            *v = w.at(i, s * width + failed_col);
                         }
-                    }
-                    strip_col[i] = fred(acc);
-                }
+                        dot(&beta_pows, &w_col)
+                    })
+                    .collect();
                 let mut exact_flat = None;
                 for row in 0..rows {
                     let honest_val = dot(query.row(row), &strip_col);
@@ -765,42 +653,17 @@ impl ColumnFountain {
         // Full-width post-commitment 4-`gamma` Lagrange cross-strip consistency check over the
         // chosen `B` verified responses across ALL `width` columns.
         let chosen_pts = &verified_pts[..self.strips];
-        let mut gamma_pows = vec![0u32; self.strips];
+        let mut lhs = vec![0u32; width];
         for &gamma in &gammas {
             let lambdas = lagrange_eval_weights(chosen_pts, gamma);
-            let mut gp = 1u32;
-            for slot in &mut gamma_pows {
-                *slot = gp;
-                gp = fmul(gp, gamma);
-            }
+            let gamma_pows = powers(gamma, self.strips);
             for p in 0..trials {
-                lhs_acc.fill(0);
-                for u in 0..self.strips {
-                    let lam = lambdas[u] as u64;
-                    let yl = &verified_lhs[u][p];
-                    for (slot, &yv) in lhs_acc.iter_mut().zip(yl) {
-                        *slot += lam * yv as u64;
-                        if *slot >= 1 << 63 {
-                            *slot = fred(*slot) as u64;
-                        }
-                    }
-                }
-                rhs_acc.fill(0);
-                let up = &u_strip[p];
-                for s in 0..self.strips {
-                    let gp_s = gamma_pows[s] as u64;
-                    let slice = &up[s * width..(s + 1) * width];
-                    for (slot, &uv) in rhs_acc.iter_mut().zip(slice) {
-                        *slot += gp_s * uv as u64;
-                        if *slot >= 1 << 63 {
-                            *slot = fred(*slot) as u64;
-                        }
-                    }
-                }
-                for c in 0..width {
-                    if fred(lhs_acc[c]) != fred(rhs_acc[c]) {
-                        return Err(FountainError::PostCommitCheckFailed);
-                    }
+                let terms: Vec<(u32, &[u32])> =
+                    lambdas.iter().zip(&verified_lhs).map(|(&l, m)| (l, m.row(p))).collect();
+                lincomb(&mut lhs, &terms);
+                expected(p, &gamma_pows, &mut rhs);
+                if lhs != rhs {
+                    return Err(FountainError::PostCommitCheckFailed);
                 }
             }
         }
@@ -1008,73 +871,6 @@ impl ColumnFountain {
         let product = Interp::decode_strips(chosen_pts, &refs, self.n_cols);
         Ok(StripDecode { product, bad })
     }
-
-    /// Direct `SRPM3 Remark 2` post-commitment 4-`gamma` full-width coordinator check (`BLAKE3`
-    /// Fiat-Shamir over all committed `responses`, checking full-width `<alpha, Y> == <alpha * Q, C>`
-    /// and 4 fresh post-commitment `gamma` points with ZERO static probe bank).
-    pub fn verify_srpm3_postcommit_gammas(
-        &self,
-        query: &Mat,
-        w: &Mat,
-        context: &[u8; 32],
-        post_commit_entropy: &[u8; 32],
-        responses: &[SignedResponse],
-    ) -> Result<StripDecode, FountainError> {
-        let width = self.width();
-        if query.r == 0 || query.c != self.k || (w.r, w.c) != (self.k, self.n_cols) {
-            return Err(FountainError::Shape);
-        }
-        if responses.len() < self.strips {
-            return Err(FountainError::Stall { have: responses.len(), need: self.strips });
-        }
-        let rows = query.r;
-        let mut points = Vec::with_capacity(responses.len());
-        let mut seen = BTreeSet::new();
-        for r in responses {
-            if r.rows as usize != rows
-                || r.cols as usize != width
-                || r.values.len() != rows * width
-                || r.task >= P - 1
-                || !seen.insert(r.task)
-                || r.values.iter().any(|&v| v >= P)
-            {
-                return Err(FountainError::Shape);
-            }
-            points.push(task_point(r.task));
-        }
-
-        let (gammas, _) =
-            post_commit_fullwidth_challenges(context, post_commit_entropy, query, responses, &points);
-        let mats: Vec<Mat> = responses.iter().map(SignedResponse::to_mat).collect();
-
-        // Fast happy-path check at 4 fresh post-commitment `gamma`s across full strip width on exact `B` responses.
-        if responses.len() == self.strips {
-            let mut happy_ok = true;
-            let first_pts = &points[..self.strips];
-            for &gamma in &gammas {
-                let lambdas = lagrange_eval_weights(first_pts, gamma);
-                let want = matmul(query, &self.strip_at_point(w, gamma));
-                let mut got = Mat::zeros(rows, width);
-                for u in 0..self.strips {
-                    got.axpy(lambdas[u], &mats[u]);
-                }
-                if got != want {
-                    happy_ok = false;
-                    break;
-                }
-            }
-            if happy_ok {
-                let refs: Vec<&Mat> = mats.iter().collect();
-                return Ok(StripDecode {
-                    product: Interp::decode_strips(first_pts, &refs, self.n_cols),
-                    bad: Vec::new(),
-                });
-            }
-        }
-
-        // Full-width fresh post-commit Freivalds verification + exact blame localization (0 static bank!).
-        self.decode_postcommit_fullwidth_freivalds(query, w, context, post_commit_entropy, responses)
-    }
 }
 
 /// Number of independent fresh post-commit `F_{M31}` Freivalds challenge rounds (`(4 / M31)^4 < 2^-116`,
@@ -1248,9 +1044,9 @@ pub fn post_commit_challenges(
         h.update(&r.rows.to_le_bytes());
         h.update(&r.cols.to_le_bytes());
         h.update(&r.signature);
-        for &v in &r.values {
-            h.update(&v.to_le_bytes());
-        }
+        le_blocks(&r.values, |b| {
+            h.update(b);
+        });
     }
     let mut xof = h.finalize_xof();
     let mut mix_seed = [0u8; 32];
@@ -1292,9 +1088,9 @@ pub fn post_commit_fullwidth_challenges(
     h.update(post_commit_entropy);
     h.update(&(query.r as u64).to_le_bytes());
     h.update(&(query.c as u64).to_le_bytes());
-    for &v in &query.d {
-        h.update(&v.to_le_bytes());
-    }
+    le_blocks(&query.d, |b| {
+        h.update(b);
+    });
     h.update(&(responses.len() as u64).to_le_bytes());
     for r in responses {
         h.update(&r.task.to_le_bytes());
@@ -1302,9 +1098,9 @@ pub fn post_commit_fullwidth_challenges(
         h.update(&r.rows.to_le_bytes());
         h.update(&r.cols.to_le_bytes());
         h.update(&r.signature);
-        for &v in &r.values {
-            h.update(&v.to_le_bytes());
-        }
+        le_blocks(&r.values, |b| {
+            h.update(b);
+        });
     }
     let mut xof = h.finalize_xof();
 
@@ -1362,9 +1158,9 @@ pub fn strip_digest(strip: &Mat) -> [u8; 32] {
     h.update(b"dragons-breath/column-fountain/strip/v1");
     h.update(&(strip.r as u64).to_le_bytes());
     h.update(&(strip.c as u64).to_le_bytes());
-    for &v in &strip.d {
-        h.update(&v.to_le_bytes());
-    }
+    le_blocks(&strip.d, |b| {
+        h.update(b);
+    });
     *h.finalize().as_bytes()
 }
 
@@ -1425,9 +1221,9 @@ impl SignedResponse {
         m.extend_from_slice(&self.strip_digest);
         m.extend_from_slice(&self.rows.to_le_bytes());
         m.extend_from_slice(&self.cols.to_le_bytes());
-        for &v in &self.values {
-            m.extend_from_slice(&v.to_le_bytes());
-        }
+        le_blocks(&self.values, |b| {
+            m.extend_from_slice(b);
+        });
         m
     }
 
@@ -1453,9 +1249,9 @@ pub fn query_context(id: u64, query: &Mat) -> [u8; 32] {
     h.update(&id.to_le_bytes());
     h.update(&(query.r as u64).to_le_bytes());
     h.update(&(query.c as u64).to_le_bytes());
-    for v in &query.d {
-        h.update(&v.to_le_bytes());
-    }
+    le_blocks(&query.d, |b| {
+        h.update(b);
+    });
     let mut out = [0u8; 32];
     h.finalize_xof().read(&mut out);
     out

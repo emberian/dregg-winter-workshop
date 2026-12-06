@@ -12,6 +12,8 @@
 //! a worker that learned the probe bank could forge responses that pass the check.
 
 use crate::field::{fadd, matmul, Mat, Xof};
+#[cfg(test)]
+use crate::field::dot;
 use crate::security::Params;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -188,23 +190,6 @@ impl WeightHint {
 
 fn probe_bank(n: usize, width: usize, seed: &[u8; 32]) -> Mat {
     Mat::rand(n, width, &mut Xof::new(&[b"DRGBRTH1/BANK", seed]))
-}
-
-/// `sum_i a_i b_i` over `M31`, lazily reduced: three products always fit a `u64`.
-pub fn dot(a: &[u32], b: &[u32]) -> u32 {
-    debug_assert_eq!(a.len(), b.len());
-    let mut acc = 0u64;
-    let (ca, cb) = (a.chunks_exact(3), b.chunks_exact(3));
-    let (ra, rb) = (ca.remainder(), cb.remainder());
-    for (x, y) in ca.zip(cb) {
-        acc += x[0] as u64 * y[0] as u64 + x[1] as u64 * y[1] as u64 + x[2] as u64 * y[2] as u64;
-        acc = (acc & crate::field::P as u64) + (acc >> 31);
-    }
-    for (&x, &y) in ra.iter().zip(rb) {
-        acc += x as u64 * y as u64;
-        acc = (acc & crate::field::P as u64) + (acc >> 31);
-    }
-    crate::field::fred(acc)
 }
 
 #[cfg(test)]
