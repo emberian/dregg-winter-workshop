@@ -23,7 +23,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
+#include <mutex>
+#include <string>
 #include <vector>
 #include <fcntl.h>
 #include <netdb.h>
@@ -61,14 +64,45 @@ struct model_file {
         return true;
     }
 
+    // '+'-joined names: same-K tensors fused column-wise, built once and kept for the worker's lifetime
+    // (a registered group holds the pointer).
+    mutable std::mutex fused_mu;
+    mutable std::map<std::string, std::vector<uint8_t>> fused;
+
     const uint8_t * ptq1(const std::string & name, int64_t k, int64_t n) const {
         if (!g) return nullptr;
+        if (name.find('+') != std::string::npos) return fused_ptq1(name, k, n);
         const int64_t idx = gguf_find_tensor(g, name.c_str());
         const ggml_tensor * t = ggml_get_tensor(meta, name.c_str());
         if (idx < 0 || !t || t->type != GGML_TYPE_PTQ1_0 || t->ne[0] != k || t->ne[1] != n) return nullptr;
         const size_t off = gguf_get_data_offset(g) + gguf_get_tensor_offset(g, idx);
         if (off + ggml_nbytes(t) > size) return nullptr;
         return base + off;
+    }
+
+    // A client fuses projections of one shared input (e.g. ffn_gate+ffn_up) into a single matrix. PTQ1_0 stores
+    // each output column as its own block stream, so the fused tensor is the parts' bytes back to back.
+    const uint8_t * fused_ptq1(const std::string & name, int64_t k, int64_t n) const {
+        const size_t want = ggml_row_size(GGML_TYPE_PTQ1_0, k) * (size_t) n;
+        std::lock_guard<std::mutex> lk(fused_mu);
+        const auto it = fused.find(name);
+        if (it != fused.end()) return it->second.size() == want ? it->second.data() : nullptr;
+        std::vector<uint8_t> bytes;
+        bytes.reserve(want);
+        int64_t cols = 0;
+        for (size_t start = 0;;) {
+            const size_t end = name.find('+', start);
+            const std::string part = name.substr(start, end == std::string::npos ? std::string::npos : end - start);
+            const ggml_tensor * t = part.empty() ? nullptr : ggml_get_tensor(meta, part.c_str());
+            const uint8_t * p = t ? ptq1(part, k, t->ne[1]) : nullptr;
+            if (!p) return nullptr;
+            bytes.insert(bytes.end(), p, p + ggml_nbytes(t));
+            cols += t->ne[1];
+            if (end == std::string::npos) break;
+            start = end + 1;
+        }
+        if (cols != n || bytes.size() != want) return nullptr;
+        return fused.emplace(name, std::move(bytes)).first->second.data();
     }
 };
 
