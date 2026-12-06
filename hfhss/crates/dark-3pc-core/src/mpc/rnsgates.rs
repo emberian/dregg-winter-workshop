@@ -116,16 +116,16 @@ pub(super) fn check_layout(v: &[u64], runs: &[(usize, u64)], what: &str) {
     }
 }
 
-fn qadd(a: &[u64], b: &[u64]) -> Vec<u64> {
+pub(super) fn qadd(a: &[u64], b: &[u64]) -> Vec<u64> {
     a.iter().zip(b).map(|(&x, &y)| m61_add(x, y)).collect()
 }
 
-fn qsub(a: &[u64], b: &[u64]) -> Vec<u64> {
+pub(super) fn qsub(a: &[u64], b: &[u64]) -> Vec<u64> {
     a.iter().zip(b).map(|(&x, &y)| m61_sub(x, y)).collect()
 }
 
 /// Uniform `m61` elements from a stream (bias `< 2^-67`).
-fn qrand(s: &mut Stream, n: usize) -> Vec<u64> {
+pub(super) fn qrand(s: &mut Stream, n: usize) -> Vec<u64> {
     (0..n).map(|_| m61_reduce128(s.u128())).collect()
 }
 
@@ -492,14 +492,15 @@ impl Fld for FQ {
     }
 }
 
-/// Integer coefficients `c_0..c_K` of `prod_r (x - r)`.
-fn root_poly_int(roots: &[i64]) -> Vec<i128> {
-    let mut c: Vec<i128> = vec![1];
+/// Field coefficients `c_0..c_K` of `prod_r (x - r)` directly in `F` (avoids `i128` overflow for large roots).
+fn root_poly_fld<F: Fld>(roots: &[i64]) -> Vec<u64> {
+    let mut c: Vec<u64> = vec![1];
     for &r in roots {
-        let mut n = vec![0i128; c.len() + 1];
+        let rf = F::from_i128(r as i128);
+        let mut n = vec![0u64; c.len() + 1];
         for (i, &v) in c.iter().enumerate() {
-            n[i + 1] += v;
-            n[i] -= v * r as i128;
+            n[i + 1] = F::add(n[i + 1], v);
+            n[i] = F::sub(n[i], F::mul(v, rf));
         }
         c = n;
     }
@@ -668,8 +669,9 @@ impl Party {
             }
             return;
         }
-        let ci = root_poly_int(roots);
-        let kk = ci.len() - 1;
+        let cp = root_poly_fld::<FP>(roots);
+        let cq = root_poly_fld::<FQ>(roots);
+        let kk = roots.len();
         assert!(kk >= 2);
         let (c, d, a, b) = self.begin(Some(dealer));
         let me = self.id;
@@ -709,8 +711,8 @@ impl Party {
         self.record_q(d, &eq, &meq);
         let rho_p = FP::vadd(&rho_p, &ex[..n]);
         let rho_q = FQ::vadd(&rho_q, &ex[n..]);
-        let (zp, sp) = self.poly_plane::<FP>(d, &ci.iter().map(|&v| FP::from_i128(v)).collect::<Vec<_>>(), &ep, &rho_p, tp, &pp);
-        let (zq, sq) = self.poly_plane::<FQ>(d, &ci.iter().map(|&v| FQ::from_i128(v)).collect::<Vec<_>>(), &eq, &rho_q, tq, &pq);
+        let (zp, sp) = self.poly_plane::<FP>(d, &cp, &ep, &rho_p, tp, &pp);
+        let (zq, sq) = self.poly_plane::<FQ>(d, &cq, &eq, &rho_q, tq, &pq);
         if self.checks.sacrifice {
             self.record_test_f::<FP>(d, &sp);
             self.record_test_f::<FQ>(d, &sq);
@@ -1341,8 +1343,9 @@ impl Party {
             }
             return;
         }
-        let ci = root_poly_int(roots);
-        let kk = ci.len() - 1;
+        let cp = root_poly_fld::<FP>(roots);
+        let cq = root_poly_fld::<FQ>(roots);
+        let kk = roots.len();
         assert!(kk >= 2);
         let (c, d, a, b) = self.begin(Some(dealer));
         let me = self.id;
@@ -1384,8 +1387,8 @@ impl Party {
         self.record_q_ext2(d, &eq, &meq0, &meq1);
         let rho_p = FP::vadd(&rho_p, &ex[..n]);
         let rho_q = FQ::vadd(&rho_q, &ex[n..]);
-        let (zp0, zp1, sp0, sp1) = self.poly_plane_ext2::<FP>(d, &ci.iter().map(|&v| FP::from_i128(v)).collect::<Vec<_>>(), &ep, &rho_p, tp, &pp);
-        let (zq0, zq1, sq0, sq1) = self.poly_plane_ext2::<FQ>(d, &ci.iter().map(|&v| FQ::from_i128(v)).collect::<Vec<_>>(), &eq, &rho_q, tq, &pq);
+        let (zp0, zp1, sp0, sp1) = self.poly_plane_ext2::<FP>(d, &cp, &ep, &rho_p, tp, &pp);
+        let (zq0, zq1, sq0, sq1) = self.poly_plane_ext2::<FQ>(d, &cq, &eq, &rho_q, tq, &pq);
         if self.checks.sacrifice {
             self.record_test_f_ext2::<FP>(d, &sp0, &sp1);
             self.record_test_f_ext2::<FQ>(d, &sq0, &sq1);

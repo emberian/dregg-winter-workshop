@@ -5,13 +5,13 @@
 //! local on each custodian's value and MAC shares (zero bytes); every product or nonlinearity goes through
 //! [`Party`]. Each stage ends with the batched MAC check of its openings ([`Party::stage`]).
 
-use super::model::*;
-use super::mpc::rss::{RssBatch, RssDeal, RssWeight};
-use super::mpc::*;
+use crate::hadamard::{signed_fwht_fp61, GROUP, HADAMARD_BLOCK};
+use crate::model::*;
+use dark_3pc_core::mpc::rss::{RssBatch, RssDeal, RssWeight};
+use dark_3pc_core::mpc::*;
+use dark_3pc_core::par::par_map;
 use dark_nonlin::field61::{fp61_add, fp61_mul, fp61_sub, P61};
 use dark_nonlin::vec_spline3pc::VecSplineTable;
-use dark_pouw::bonsai_ternary_pouw::{signed_fwht_fp61, GROUP, HADAMARD_BLOCK};
-use dark_pouw::par::par_map;
 
 pub const FX: u32 = 24;
 pub const FN: u32 = 16;
@@ -979,12 +979,12 @@ pub fn spline_schedule_tree(plan: &Plan, anc: &Ancestry) -> Vec<(dark_nonlin::dp
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::mpc::rss::gemm2_nt;
+    use dark_3pc_core::mpc::rss::gemm2_nt;
 
     #[test]
     fn folded_weight_times_x_equals_gemm_of_rotated_x() {
         let (n, k, t) = (5, 2 * HADAMARD_BLOCK, 3);
-        let mut s = super::super::net::Stream::new(&[3u8; 32], "test/fold", 0);
+        let mut s = dark_3pc_core::net::Stream::new(&[3u8; 32], "test/fold", 0);
         let proj = IntProj {
             codes: (0..n * k).map(|_| s.below(3) as i8 - 1).collect(),
             q: (0..n * k / GROUP).map(|_| s.below(1 << 16)).collect(),
