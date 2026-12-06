@@ -67,6 +67,17 @@ pub trait BlockRing: AuthRing {
     /// The decay window's lower side on `dlt` at `2^20`: abort unless `dlt > -8188` (the exp table covers `dlt / 8` on
     /// `[-1023.5, 0.5)`); honest sums above `-4092` pass. `layer.rs`'s check at `Fp61`, its two-plane form at `ZmExt2`.
     fn decay_window(p: &mut Party, dlt: &Aw<Self>);
+    /// Evaluate `SiLU(gt)` (at `2^20`) and truncate `upv` (from `2^fproj` to `2^24`). On `ZmExt2`, batches the spline's
+    /// output truncation with `upv`'s truncation into a single online `TruncBatch` round (-1 round/MLP layer).
+    fn silu_and_up_trunc(
+        p: &mut Party,
+        spec: &SplineSpec,
+        gt: &Aw<Self>,
+        gate_out: u32,
+        upv: &Aw<Self>,
+        vb_up: u32,
+        up_shift: u32,
+    ) -> (Aw<Self>, Aw<Self>);
 }
 
 impl BlockRing for Fp61 {
@@ -91,6 +102,19 @@ impl BlockRing for Fp61 {
             let w = p.add_const(&dlt.to_au(), (4092u64 << 20) - 1);
             p.range_check(&w, 32);
         }
+    }
+    fn silu_and_up_trunc(
+        p: &mut Party,
+        spec: &SplineSpec,
+        gt: &Aw<Self>,
+        gate_out: u32,
+        upv: &Aw<Self>,
+        vb_up: u32,
+        up_shift: u32,
+    ) -> (Aw<Self>, Aw<Self>) {
+        let sg = spline_to(p, spec, gt, 20, gate_out);
+        let up24 = tv(p, upv, vb_up, up_shift);
+        (sg, up24)
     }
 }
 
@@ -143,6 +167,31 @@ impl BlockRing for ZmExt2 {
             let w = p.add_const_r::<ZmExt2>(dlt, ZmExt2::from_i128((4092i128 << 20) - 1));
             p.range_check_rns_split_ext2(&w, 32, 2);
         }
+    }
+    fn silu_and_up_trunc(
+        p: &mut Party,
+        spec: &SplineSpec,
+        gt: &Aw<Self>,
+        gate_out: u32,
+        upv: &Aw<Self>,
+        vb_up: u32,
+        up_shift: u32,
+    ) -> (Aw<Self>, Aw<Self>) {
+        let ob = spec.tables[0].out_bits;
+        tally::<ZmExt2>(p, "spline", gt.len(), 0);
+        let sg_raw: Aw<ZmExt2> = (&p.spline_v2_ext2(spec, &gt.to_au2_ext())).into();
+        let sg_shift = ob - 20;
+        let sg_vb = ob + gate_out;
+        if up_shift == 0 && sg_shift == 0 {
+            return (sg_raw, upv.clone());
+        }
+        let mut tb = TruncBatch::with_capacity(sg_raw.len() + upv.len());
+        let sg_at = if sg_shift > 0 { Some(tb.push(&sg_raw, sg_vb, sg_shift)) } else { None };
+        let up_at = if up_shift > 0 { Some(tb.push(upv, vb_up, up_shift)) } else { None };
+        let tr = tb.run(p, None);
+        let sg = sg_at.map_or(sg_raw, |at| tr.range(at));
+        let up24 = up_at.map_or_else(|| upv.clone(), |at| tr.range(at));
+        (sg, up24)
     }
 }
 
@@ -830,8 +879,15 @@ pub fn mlp_with_backend_eps<R: BlockRing, B: ProjectionBackend<R> + ?Sized>(
     trc(p, trace, "gate", fproj, &gt);
     p.stage("silu_mlp");
     let t16 = [m.silu16.clone()];
-    let sg = spline_to(p, &SplineSpec { tables: &t16, tab_of: None, in_frac: fproj, val_bits: st.gate_vb }, &gt, 20, st.gate_out);
-    let up24 = tv(p, &upv, st.vb_up, fproj - 24);
+    let (sg, up24) = R::silu_and_up_trunc(
+        p,
+        &SplineSpec { tables: &t16, tab_of: None, in_frac: fproj, val_bits: st.gate_vb },
+        &gt,
+        st.gate_out,
+        &upv,
+        st.vb_up,
+        fproj - 24,
+    );
     let act = mul(p, &sg, &up24); // 2^44
     let act = tv(p, &act, st.vb_act, 24); // 2^20
     trc(p, trace, "act", 20, &act);
@@ -951,12 +1007,27 @@ pub fn run_block_tree_with_backend<R: BlockRing, B: ProjectionBackend<R> + ?Size
         }
         m
     };
-    let lb = mul_map(p, &pk, &beta, &bmap); // 2^48
-    let lb = tvd(p, &lb, 49, 24, Some(D0)); // L at 2^24
-    let pq = tvd(p, &pq, 49, 20, Some(D0)); // P off-diagonal at 2^28
     let vmap: Vec<u32> = (0..t * val_dim).map(|i| ((i / val_dim) * nv + (i % val_dim) / hd) as u32).collect();
-    let bv = mul_map(p, &v, &beta, &vmap); // 2^40
-    let bv = tvd(p, &bv, 46, 18, Some(D0)); // 2^22
+    let (lb, pq, bv) = if R::BYTES == 16 {
+        let mut mb = MulBatch::<R>::new();
+        let beta_y = mb.rhs(&beta);
+        let lb_at = mb.lhs(&pk, |i| beta_y + bmap[i]);
+        let bv_at = mb.lhs(&v, |i| beta_y + vmap[i]);
+        let mb_out = mb.run(p);
+        let mut tb = TruncBatch::with_capacity(mb_out.len() + pq.len());
+        let lb_t = tb.push(&mb_out.range(lb_at), 49, 24);
+        let pq_t = tb.push(&pq, 49, 20);
+        let bv_t = tb.push(&mb_out.range(bv_at), 46, 18);
+        let tr = tb.run(p, Some(D0));
+        (tr.range(lb_t), tr.range(pq_t), tr.range(bv_t))
+    } else {
+        let lb = mul_map(p, &pk, &beta, &bmap); // 2^48
+        let lb = tvd(p, &lb, 49, 24, Some(D0)); // L at 2^24
+        let pq = tvd(p, &pq, 49, 20, Some(D0)); // P off-diagonal at 2^28
+        let bv = mul_map(p, &v, &beta, &vmap); // 2^40
+        let bv = tvd(p, &bv, 46, 18, Some(D0)); // 2^22
+        (lb, pq, bv)
+    };
     let diag_idx: Vec<usize> = (0..nk).flat_map(|kh_| (0..t).map(move |ti| kh_ * t * t + ti * t + ti)).collect();
     let mut cat = lb.clone();
     for x in [&pq, &bv, &qk24.gather(&diag_idx)] {
@@ -1280,13 +1351,19 @@ impl ChunkBufClear {
             let gam_h = self.gamma_base[h] as i128;
             let mut u_acc = vec![0i128; hd];
             if self.flushes > 0 {
-                for j in 0..hd {
-                    let mut mk = 0i128;
-                    for i in 0..hd {
-                        mk += self.m0[h][i * hd + j] as i128 * k_int[kh][i] as i128;
+                let mut mk = vec![0i128; hd];
+                let m0h = &self.m0[h];
+                let kvec = &k_int[kh];
+                for i in 0..hd {
+                    let ki = kvec[i] as i128;
+                    let row = &m0h[i * hd..(i + 1) * hd];
+                    for j in 0..hd {
+                        mk[j] = mk[j].wrapping_add((row[j] as i128).wrapping_mul(ki));
                     }
-                    let u_base_hat = self.trunc(mk, CHUNKBUF_M0_K_SHIFT) as i128;
-                    u_acc[j] = u_base_hat * gam_h;
+                }
+                for j in 0..hd {
+                    let u_base_hat = self.trunc(mk[j], CHUNKBUF_M0_K_SHIFT) as i128;
+                    u_acc[j] = u_base_hat.wrapping_mul(gam_h);
                 }
             }
             for s in 0..tau {
@@ -1332,13 +1409,19 @@ impl ChunkBufClear {
             let gam_h = self.gamma_base[h] as i128;
             let mut o_acc = vec![0i128; hd];
             if self.flushes > 0 {
-                for j in 0..hd {
-                    let mut mq = 0i128;
-                    for i in 0..hd {
-                        mq += self.m0[h][i * hd + j] as i128 * q_int[kh][i] as i128;
+                let mut mq = vec![0i128; hd];
+                let m0h = &self.m0[h];
+                let qvec = &q_int[kh];
+                for i in 0..hd {
+                    let qi = qvec[i] as i128;
+                    let row = &m0h[i * hd..(i + 1) * hd];
+                    for j in 0..hd {
+                        mq[j] = mq[j].wrapping_add((row[j] as i128).wrapping_mul(qi));
                     }
-                    let o_base_hat = self.trunc(mq, CHUNKBUF_M0_K_SHIFT) as i128;
-                    o_acc[j] = o_base_hat * gam_h;
+                }
+                for j in 0..hd {
+                    let o_base_hat = self.trunc(mq[j], CHUNKBUF_M0_K_SHIFT) as i128;
+                    o_acc[j] = o_base_hat.wrapping_mul(gam_h);
                 }
             }
             for s in 0..tau_next {
@@ -1409,24 +1492,30 @@ impl ChunkBufClear {
                     d_tilde.push(self.d_buf[h][s].clone());
                 }
             }
+            let mut upd_row = vec![0i128; hd];
             for i in 0..hd {
-                for j in 0..hd {
-                    let idx = i * hd + j;
-                    let mut upd = 0i128;
-                    for s in 0..w {
-                        upd += self.k_buf[kh][s][i] as i128 * d_tilde[s][j] as i128;
+                upd_row.fill(0);
+                for s in 0..w {
+                    let ksi = self.k_buf[kh][s][i] as i128;
+                    let dts = &d_tilde[s];
+                    for j in 0..hd {
+                        upd_row[j] = upd_row[j].wrapping_add(ksi.wrapping_mul(dts[j] as i128));
                     }
-                    let mut m_raw = upd << CHUNKBUF_FLUSH_LSHIFT;
+                }
+                let row_off = i * hd;
+                for j in 0..hd {
+                    let idx = row_off + j;
+                    let mut m_raw = upd_row[j] << CHUNKBUF_FLUSH_LSHIFT;
                     if had_m0 {
-                        m_raw += self.m0[h][idx] as i128 * gam_h;
+                        m_raw = m_raw.wrapping_add((self.m0[h][idx] as i128).wrapping_mul(gam_h));
                         if use_ef {
-                            let r_dec = self.trunc(self.r_ef[h][idx] as i128 * gam_h, CHUNKBUF_F_A) as i128;
-                            m_raw += r_dec;
+                            let r_dec = self.trunc((self.r_ef[h][idx] as i128).wrapping_mul(gam_h), CHUNKBUF_F_A) as i128;
+                            m_raw = m_raw.wrapping_add(r_dec);
                         }
                     }
                     let m_next = self.trunc(m_raw, CHUNKBUF_F_A);
                     if use_ef {
-                        self.r_ef[h][idx] = (m_raw - ((m_next as i128) << CHUNKBUF_F_A)) as i64;
+                        self.r_ef[h][idx] = m_raw.wrapping_sub((m_next as i128) << CHUNKBUF_F_A) as i64;
                     }
                     self.m0[h][idx] = m_next;
                 }
@@ -2139,7 +2228,8 @@ pub fn gdn_mixer_with_backend<R: BlockRing, B: ProjectionBackend<R> + ?Sized>(
             bmap.push((r * nv + h) as u32);
         }
     }
-    let (lb, pq) = if npairs > 0 {
+    let vmap: Vec<u32> = (0..t * val_dim).map(|i| ((i / val_dim) * nv + (i % val_dim) / hd) as u32).collect();
+    let (lb, pq, bv) = if npairs > 0 {
         let mut gk = kk24.gather(&gidx);
         gk.extend(&qk24.gather(&gidx));
         let mut gg = gam.clone();
@@ -2147,14 +2237,31 @@ pub fn gdn_mixer_with_backend<R: BlockRing, B: ProjectionBackend<R> + ?Sized>(
         let prod = mul(p, &gg, &gk); // 2^48
         let (pk, pq) = (prod.range(0..npairs), prod.range(npairs..2 * npairs));
         let pk = tv(p, &pk, 49, 24);
-        let lb = mul_map(p, &pk, &beta, &bmap); // 2^48
-        (tvd(p, &lb, 49, 24, Some(D0)), tvd(p, &pq, 49, 20, Some(D0)))
+        if R::BYTES == 16 {
+            let mut mb = MulBatch::<R>::new();
+            let beta_y = mb.rhs(&beta);
+            let lb_at = mb.lhs(&pk, |i| beta_y + bmap[i]);
+            let bv_at = mb.lhs(&v, |i| beta_y + vmap[i]);
+            let mb_out = mb.run(p);
+            let mut tb = TruncBatch::with_capacity(mb_out.len() + pq.len());
+            let lb_t = tb.push(&mb_out.range(lb_at), 49, 24);
+            let pq_t = tb.push(&pq, 49, 20);
+            let bv_t = tb.push(&mb_out.range(bv_at), 46, 18);
+            let tr = tb.run(p, Some(D0));
+            (tr.range(lb_t), tr.range(pq_t), tr.range(bv_t))
+        } else {
+            let lb = mul_map(p, &pk, &beta, &bmap); // 2^48
+            let lb = tvd(p, &lb, 49, 24, Some(D0));
+            let pq = tvd(p, &pq, 49, 20, Some(D0));
+            let bv = mul_map(p, &v, &beta, &vmap); // 2^40
+            let bv = tvd(p, &bv, 46, 18, Some(D0)); // 2^22
+            (lb, pq, bv)
+        }
     } else {
-        (Aw::zeros(0), Aw::zeros(0))
+        let bv = mul_map(p, &v, &beta, &vmap); // 2^40
+        let bv = tvd(p, &bv, 46, 18, Some(D0)); // 2^22
+        (Aw::zeros(0), Aw::zeros(0), bv)
     };
-    let vmap: Vec<u32> = (0..t * val_dim).map(|i| ((i / val_dim) * nv + (i % val_dim) / hd) as u32).collect();
-    let bv = mul_map(p, &v, &beta, &vmap); // 2^40
-    let bv = tvd(p, &bv, 46, 18, Some(D0)); // 2^22
     let diag_idx: Vec<usize> = (0..nk).flat_map(|kh_| (0..t).map(move |r| kh_ * t * tn + r * tn + pn + r)).collect();
     let mut cat = lb.clone();
     for x in [&pq, &bv, &qk24.gather(&diag_idx)] {

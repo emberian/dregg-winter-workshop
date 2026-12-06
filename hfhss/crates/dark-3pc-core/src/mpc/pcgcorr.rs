@@ -543,21 +543,17 @@ impl Party {
         let cur = pcg.cursor();
         let xs: Vec<(Vec<R::E>, Vec<R::E>)> = prods.iter().map(|p| R::pcg_take_w(pcg, p.nx)).collect();
         let y_own;
-        let y_given;
-        let yr: &(Vec<R::E>, Vec<R::E>) = match (&given, ny) {
-            (Some(g), _) => {
-                y_given = (g.own.to_vec(), g.prev.to_vec());
-                &y_given
-            }
+        let (yr0, yr1): (&[R::E], &[R::E]) = match (&given, ny) {
+            (Some(g), _) => (g.own, g.prev),
             (None, Some(n)) => {
                 y_own = R::pcg_take_w(pcg, n);
-                &y_own
+                (&y_own.0, &y_own.1)
             }
-            (None, None) => &xs[0],
+            (None, None) => (&xs[0].0, &xs[0].1),
         };
         let (mut y, mut my) = match &given {
-            Some(g) => (Vec::new(), g.my.to_vec()),
-            None => (yr.0.clone(), self.rep_mac_r::<R>(c, cur, "y", &yr.0, &yr.1)),
+            Some(_) => (Vec::new(), Vec::new()),
+            None => (yr0.to_vec(), self.rep_mac_r::<R>(c, cur, "y", yr0, yr1)),
         };
         let mut out: Vec<PairProdR<R>> = Vec::with_capacity(prods.len());
         let mut reshare_to: Vec<R::E> = Vec::new();
@@ -575,9 +571,10 @@ impl Party {
         let scaled_mac = |v: &[R::E], k: R::Mac| -> Vec<R::Mac> { v.iter().map(|&x| R::mac_scale(x, k)).collect() };
         for (k, p) in prods.iter().enumerate() {
             let xr = &xs[k];
-            let mut z = (p.f)(&xr.0, &yr.0);
-            add_into_r(&mut z, &(p.f)(&xr.1, &yr.0));
-            add_into_r(&mut z, &(p.f)(&xr.0, &yr.1));
+            // f is bilinear: f(x0, y0) + f(x1, y0) + f(x0, y1) == f(x0 + x1, y0) + f(x0, y1).
+            let x01 = R::vadd(&xr.0, &xr.1);
+            let mut z = (p.f)(&x01, yr0);
+            add_into_r(&mut z, &(p.f)(&xr.0, yr1));
             assert_eq!(z.len(), p.nz);
             add_into_r(&mut z, &self.zero_share_r::<R>(c, cur, &format!("z{k}"), p.nz));
             let rho = R::rands(&mut Stream::new(&self.pair[(me + 1) % 3], &format!("pcg/rho{k}"), c), p.nz);
@@ -666,7 +663,11 @@ impl Party {
             assert_eq!(bo, raw.len(), "PCG hand-off length");
         }
         if self.checks.pcg_verify {
-            self.pcg_sacrifice_r::<R>(c, d, prods, &my, &out);
+            let my_ref: &[R::Mac] = match &given {
+                Some(g) => g.my,
+                None => &my,
+            };
+            self.pcg_sacrifice_r::<R>(c, d, prods, my_ref, &out);
         }
         Some(PairCorrR { y, my, prods: out })
     }
@@ -741,6 +742,8 @@ impl Party {
         }
         let th = wire_value(R::dec(&self.net.exchange(vec![(other, R::enc(&rho_sh))], &[other], Traffic::Offline).pop().unwrap()));
         assert_eq!(th.len(), rho_sh.len(), "PCG sacrifice opening length");
+        // Split MAC coordinates ONCE outside the check loop without byte serialization.
+        let (my0, my1) = if checks.is_empty() { (Vec::new(), None) } else { R::mac_split_coords(my) };
         let mut off = 0;
         for (s, k, t) in checks {
             let p = &prods[s];
@@ -749,30 +752,9 @@ impl Party {
             let mrho: Vec<R::Mac> = (0..p.nx).map(|i| R::mac_sub(R::mac_scale(t, xk.mx[i]), xs.mx[i])).collect();
             off += p.nx;
             self.record_a::<R>(d, &rho, &mrho);
-            // Apply bilinear `f(rho, my)` componentwise over the MAC coordinates:
-            // for scalar MACs (`MAC_BYTES == BYTES`), `my` is a single `R::E` slice; for `ZmExt2` (`MAC_BYTES == 32`),
-            // apply `f` once to `m0` and once to `m1`.
-            let f_my: Vec<R::Mac> = if R::MAC_BYTES == R::BYTES {
-                let my_e = wire_value(R::dec(&R::mac_enc(my)));
-                wire_value(R::mac_dec(&R::enc(&(p.f)(&rho, &my_e))))
-            } else {
-                // Ext2 MAC: `my` encodes `[m0 (16B), m1 (16B)]` per entry.
-                let raw = R::mac_enc(my);
-                let mut m0_b = Vec::with_capacity(my.len() * R::BYTES);
-                let mut m1_b = Vec::with_capacity(my.len() * R::BYTES);
-                for ch in raw.chunks_exact(R::MAC_BYTES) {
-                    m0_b.extend_from_slice(&ch[..R::BYTES]);
-                    m1_b.extend_from_slice(&ch[R::BYTES..]);
-                }
-                let f0 = R::enc(&(p.f)(&rho, &wire_value(R::dec(&m0_b))));
-                let f1 = R::enc(&(p.f)(&rho, &wire_value(R::dec(&m1_b))));
-                let mut combined = Vec::with_capacity(p.nz * R::MAC_BYTES);
-                for (c0, c1) in f0.chunks_exact(R::BYTES).zip(f1.chunks_exact(R::BYTES)) {
-                    combined.extend_from_slice(c0);
-                    combined.extend_from_slice(c1);
-                }
-                wire_value(R::mac_dec(&combined))
-            };
+            let f0 = (p.f)(&rho, &my0);
+            let f1 = my1.as_ref().map(|m1| (p.f)(&rho, m1));
+            let f_my = R::mac_join_coords(f0, f1);
             let mut residuals = Vec::with_capacity(p.nz);
             for e in 0..p.nz {
                 let r = R::mac_sub(R::mac_sub(R::mac_scale(t, xk.mz[e]), xs.mz[e]), f_my[e]);

@@ -305,7 +305,7 @@ impl Arith for Fp61 {
     }
     #[inline]
     fn acc(acc: u128, a: u64, b: u64) -> u128 {
-        acc + a as u128 * b as u128
+        acc.wrapping_add((a as u128).wrapping_mul(b as u128))
     }
     #[inline]
     fn fold(acc: u128) -> u64 {
@@ -341,7 +341,7 @@ impl Arith for Fm61 {
     }
     #[inline]
     fn acc(acc: u128, a: u64, b: u64) -> u128 {
-        acc + a as u128 * b as u128
+        acc.wrapping_add((a as u128).wrapping_mul(b as u128))
     }
     #[inline]
     fn fold(acc: u128) -> u64 {
@@ -379,7 +379,10 @@ impl Arith for Zm {
     }
     #[inline]
     fn acc(acc: (u128, u128), a: (u64, u64), b: (u64, u64)) -> (u128, u128) {
-        (acc.0 + a.0 as u128 * b.0 as u128, acc.1 + a.1 as u128 * b.1 as u128)
+        (
+            acc.0.wrapping_add((a.0 as u128).wrapping_mul(b.0 as u128)),
+            acc.1.wrapping_add((a.1 as u128).wrapping_mul(b.1 as u128)),
+        )
     }
     #[inline]
     fn fold(acc: (u128, u128)) -> (u64, u64) {
@@ -790,6 +793,10 @@ pub trait AuthRing: Arith {
     fn matmul_fast_w(x: &[Self::E], y: &[Self::E], m: usize, k: usize, n: usize, ytrans: bool) -> Vec<Self::E>;
     fn mac_matmul_right(x: &[Self::E], my: &[Self::Mac], m: usize, k: usize, n: usize, ytrans: bool) -> Vec<Self::Mac>;
     fn mac_matmul_left(mx: &[Self::Mac], y: &[Self::E], m: usize, k: usize, n: usize, ytrans: bool) -> Vec<Self::Mac>;
+    /// Split MAC shares into 1 (scalar MAC) or 2 (`Ext2` MAC) base-ring coordinate vectors without byte encoding.
+    fn mac_split_coords(m: &[Self::Mac]) -> (Vec<Self::E>, Option<Vec<Self::E>>);
+    /// Recombine 1 or 2 base-ring coordinate vectors into MAC shares without byte decoding.
+    fn mac_join_coords(c0: Vec<Self::E>, c1: Option<Vec<Self::E>>) -> Vec<Self::Mac>;
     fn pcg_take_w(pcg: &mut super::pcgcorr::Pcg, len: usize) -> (Vec<Self::E>, Vec<Self::E>);
 }
 
@@ -908,6 +915,12 @@ impl<R: Ring> AuthRing for R {
     fn mac_matmul_left(mx: &[Self::Mac], y: &[Self::E], m: usize, k: usize, n: usize, ytrans: bool) -> Vec<Self::Mac> {
         <R as Ring>::matmul_fast(mx, y, m, k, n, ytrans)
     }
+    fn mac_split_coords(m: &[Self::Mac]) -> (Vec<Self::E>, Option<Vec<Self::E>>) {
+        (m.to_vec(), None)
+    }
+    fn mac_join_coords(c0: Vec<Self::E>, _c1: Option<Vec<Self::E>>) -> Vec<Self::Mac> {
+        c0
+    }
     fn pcg_take_w(pcg: &mut super::pcgcorr::Pcg, len: usize) -> (Vec<Self::E>, Vec<Self::E>) {
         <R as Ring>::pcg_take(pcg, len)
     }
@@ -962,9 +975,33 @@ impl AuthRing for ZmExt2 {
         a.is_zero()
     }
     fn wire_lin(a: &AwExt2, fp: impl Fn(&[u64]) -> Vec<u64>, fq: impl Fn(&[u64]) -> Vec<u64>) -> AwExt2 {
-        let v = Zm::lin(&a.v, &fp, &fq);
-        let (m0, m1): (Vec<_>, Vec<_>) = a.m.iter().copied().unzip();
-        let m = Zm::lin(&m0, &fp, &fq).into_iter().zip(Zm::lin(&m1, &fp, &fq)).collect();
+        let n = a.v.len();
+        let (mut vp, mut vq) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        for &(p, q) in &a.v {
+            vp.push(p);
+            vq.push(q);
+        }
+        let (vp, vq) = (fp(&vp), fq(&vq));
+        let v: Vec<(u64, u64)> = vp.into_iter().zip(vq).collect();
+
+        let (mut m0p, mut m0q, mut m1p, mut m1q) = (
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+        );
+        for &((p0, q0), (p1, q1)) in &a.m {
+            m0p.push(p0);
+            m0q.push(q0);
+            m1p.push(p1);
+            m1q.push(q1);
+        }
+        let (r0p, r0q, r1p, r1q) = (fp(&m0p), fq(&m0q), fp(&m1p), fq(&m1q));
+        let out_n = r0p.len();
+        let mut m = Vec::with_capacity(out_n);
+        for i in 0..out_n {
+            m.push(((r0p[i], r0q[i]), (r1p[i], r1q[i])));
+        }
         Aw { v, m }
     }
     fn enc(v: &[(u64, u64)]) -> Vec<u8> {
@@ -1031,16 +1068,76 @@ impl AuthRing for ZmExt2 {
         <Zm as Ring>::matmul_fast(x, y, m, k, n, ytrans)
     }
     fn mac_matmul_right(x: &[(u64, u64)], my: &[ZmExt2Mac], m: usize, k: usize, n: usize, ytrans: bool) -> Vec<ZmExt2Mac> {
-        let (my0, my1): (Vec<(u64, u64)>, Vec<(u64, u64)>) = my.iter().copied().unzip();
-        let r0 = <Zm as Ring>::matmul_fast(x, &my0, m, k, n, ytrans);
-        let r1 = <Zm as Ring>::matmul_fast(x, &my1, m, k, n, ytrans);
-        r0.into_iter().zip(r1).collect()
+        let (mut xp, mut xq) = (Vec::with_capacity(x.len()), Vec::with_capacity(x.len()));
+        for &(p, q) in x {
+            xp.push(p);
+            xq.push(q);
+        }
+        let (mut y0p, mut y0q, mut y1p, mut y1q) = (
+            Vec::with_capacity(my.len()),
+            Vec::with_capacity(my.len()),
+            Vec::with_capacity(my.len()),
+            Vec::with_capacity(my.len()),
+        );
+        for &((p0, q0), (p1, q1)) in my {
+            y0p.push(p0);
+            y0q.push(q0);
+            y1p.push(p1);
+            y1q.push(q1);
+        }
+        let r0p = linear::matmul_plane::<Fp61>(&xp, &y0p, m, k, n, ytrans);
+        let r0q = linear::matmul_plane::<Fm61>(&xq, &y0q, m, k, n, ytrans);
+        let r1p = linear::matmul_plane::<Fp61>(&xp, &y1p, m, k, n, ytrans);
+        let r1q = linear::matmul_plane::<Fm61>(&xq, &y1q, m, k, n, ytrans);
+        let out_n = r0p.len();
+        let mut out = Vec::with_capacity(out_n);
+        for i in 0..out_n {
+            out.push(((r0p[i], r0q[i]), (r1p[i], r1q[i])));
+        }
+        out
     }
     fn mac_matmul_left(mx: &[ZmExt2Mac], y: &[(u64, u64)], m: usize, k: usize, n: usize, ytrans: bool) -> Vec<ZmExt2Mac> {
-        let (mx0, mx1): (Vec<(u64, u64)>, Vec<(u64, u64)>) = mx.iter().copied().unzip();
-        let r0 = <Zm as Ring>::matmul_fast(&mx0, y, m, k, n, ytrans);
-        let r1 = <Zm as Ring>::matmul_fast(&mx1, y, m, k, n, ytrans);
-        r0.into_iter().zip(r1).collect()
+        let (mut x0p, mut x0q, mut x1p, mut x1q) = (
+            Vec::with_capacity(mx.len()),
+            Vec::with_capacity(mx.len()),
+            Vec::with_capacity(mx.len()),
+            Vec::with_capacity(mx.len()),
+        );
+        for &((p0, q0), (p1, q1)) in mx {
+            x0p.push(p0);
+            x0q.push(q0);
+            x1p.push(p1);
+            x1q.push(q1);
+        }
+        let (mut yp, mut yq) = (Vec::with_capacity(y.len()), Vec::with_capacity(y.len()));
+        for &(p, q) in y {
+            yp.push(p);
+            yq.push(q);
+        }
+        let r0p = linear::matmul_plane::<Fp61>(&x0p, &yp, m, k, n, ytrans);
+        let r0q = linear::matmul_plane::<Fm61>(&x0q, &yq, m, k, n, ytrans);
+        let r1p = linear::matmul_plane::<Fp61>(&x1p, &yp, m, k, n, ytrans);
+        let r1q = linear::matmul_plane::<Fm61>(&x1q, &yq, m, k, n, ytrans);
+        let out_n = r0p.len();
+        let mut out = Vec::with_capacity(out_n);
+        for i in 0..out_n {
+            out.push(((r0p[i], r0q[i]), (r1p[i], r1q[i])));
+        }
+        out
+    }
+    fn mac_split_coords(m: &[ZmExt2Mac]) -> (Vec<(u64, u64)>, Option<Vec<(u64, u64)>>) {
+        let mut c0 = Vec::with_capacity(m.len());
+        let mut c1 = Vec::with_capacity(m.len());
+        for &(a, b) in m {
+            c0.push(a);
+            c1.push(b);
+        }
+        (c0, Some(c1))
+    }
+    fn mac_join_coords(c0: Vec<(u64, u64)>, c1: Option<Vec<(u64, u64)>>) -> Vec<ZmExt2Mac> {
+        let c1 = c1.expect("ZmExt2 MAC requires both extension coordinates");
+        debug_assert_eq!(c0.len(), c1.len());
+        c0.into_iter().zip(c1).collect()
     }
     fn pcg_take_w(pcg: &mut super::pcgcorr::Pcg, len: usize) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
         <Zm as Ring>::pcg_take(pcg, len)
@@ -1055,6 +1152,7 @@ pub mod linear {
     pub const GROUP: usize = 128;
 
     /// [`dark_pouw::bonsai_ternary_pouw::signed_fwht_fp61`] over the plane `F`: `x <- H_block (signs * x)` per block.
+    /// Uses fused radix-4 butterflies to halve cache traffic (exact bit-for-bit match to radix-2).
     pub fn signed_fwht<F: Plane>(x: &mut [u64], signs: &[i8], block: usize) {
         assert!(block.is_power_of_two() && x.len() % block == 0 && signs.len() == x.len());
         for (v, &s) in x.iter_mut().zip(signs) {
@@ -1063,16 +1161,41 @@ pub mod linear {
             }
         }
         for blk in x.chunks_exact_mut(block) {
-            let mut h = 1;
-            while h < block {
-                for base in (0..block).step_by(2 * h) {
+            let mut h = 1usize;
+            while h * 4 <= block {
+                let h2 = 2 * h;
+                let h3 = 3 * h;
+                let step = 4 * h;
+                let mut base = 0;
+                while base < block {
+                    for i in base..base + h {
+                        let x0 = blk[i];
+                        let x1 = blk[i + h];
+                        let x2 = blk[i + h2];
+                        let x3 = blk[i + h3];
+                        let a0 = F::add(x0, x1);
+                        let a1 = F::sub(x0, x1);
+                        let a2 = F::add(x2, x3);
+                        let a3 = F::sub(x2, x3);
+                        blk[i] = F::add(a0, a2);
+                        blk[i + h] = F::add(a1, a3);
+                        blk[i + h2] = F::sub(a0, a2);
+                        blk[i + h3] = F::sub(a1, a3);
+                    }
+                    base += step;
+                }
+                h = step;
+            }
+            if h < block {
+                let mut base = 0;
+                while base < block {
                     for i in base..base + h {
                         let (a, b) = (blk[i], blk[i + h]);
                         blk[i] = F::add(a, b);
                         blk[i + h] = F::sub(a, b);
                     }
+                    base += 2 * h;
                 }
-                h *= 2;
             }
         }
     }
@@ -1134,60 +1257,18 @@ pub mod linear {
         }
     }
 
-    /// `IntProj::gemm` over the plane `F`: `codes` (`n x k`, ternary), integer group scales `q` (`n x k / GROUP`). Each
-    /// 61-bit share entry is split into 8 unsigned byte planes; per `(row, group)` the eight `u8 x s8` dot products
-    /// accumulate exactly in `i32`, recombine into an `i128`, reduce once into `F` and take the group scale.
+    /// `IntProj::gemm` over the plane `F`: `codes` (`n x k`, ternary), integer group scales `q` (`n x k / GROUP`).
+    /// Dispatches through the 4x15-bit signed-limb AVX2 `vpmaddwd` kernel (`S = 1`).
     pub fn gemm<F: Plane>(codes: &Codes, q: &[i128], n: usize, k: usize, x: &[u64], t: usize) -> Vec<u64> {
-        let g = k / GROUP;
         assert_eq!(x.len(), t * k);
         assert_eq!(codes.len(k), n * k);
-        let qf: Vec<u64> = q.iter().map(|&v| F::from_i128(v)).collect();
-        let mut planes = vec![0u8; t * 8 * k];
-        for r in 0..t {
-            for c in 0..k {
-                let v = x[r * k + c];
-                for l in 0..8 {
-                    planes[(r * 8 + l) * k + c] = (v >> (8 * l)) as u8;
-                }
-            }
-        }
-        const NB: usize = 32;
-        let blocks = par_map(n.div_ceil(NB), |cb| {
-            let (n0, n1) = (cb * NB, ((cb + 1) * NB).min(n));
-            let mut out = vec![0u64; t * (n1 - n0)];
-            let mut row = vec![0i8; k];
-            for j in n0..n1 {
-                codes.row(j, k, &mut row);
-                let cr = &row[..];
-                let qr = &qf[j * g..(j + 1) * g];
-                for r in 0..t {
-                    let mut acc = 0u64;
-                    for gi in 0..g {
-                        let cs = &cr[gi * GROUP..(gi + 1) * GROUP];
-                        let mut p: i128 = 0;
-                        for l in 0..8 {
-                            let pl = &planes[(r * 8 + l) * k + gi * GROUP..(r * 8 + l) * k + (gi + 1) * GROUP];
-                            let mut s = 0i32;
-                            for c in 0..GROUP {
-                                s += cs[c] as i32 * pl[c] as i32;
-                            }
-                            p += (s as i128) << (8 * l);
-                        }
-                        acc = F::add(acc, F::mul(F::from_i128(p), qr[gi]));
-                    }
-                    out[r * (n1 - n0) + (j - n0)] = acc;
-                }
-            }
-            out
-        });
-        let mut y = vec![0u64; t * n];
-        for (cb, blk) in blocks.into_iter().enumerate() {
-            let (n0, n1) = (cb * NB, ((cb + 1) * NB).min(n));
-            for r in 0..t {
-                y[r * n + n0..r * n + n1].copy_from_slice(&blk[r * (n1 - n0)..(r + 1) * (n1 - n0)]);
-            }
-        }
-        y
+        let xs: Vec<[u64; 1]> = x.iter().map(|&v| [v]).collect();
+        let y = if F::NAME == "m61" {
+            gemm_streams::<1, 0b1>(q, n, k, &xs, t, CodeSource::from_codes(codes))
+        } else {
+            gemm_streams::<1, 0b0>(q, n, k, &xs, t, CodeSource::from_codes(codes))
+        };
+        y.into_iter().map(|o| o[0]).collect()
     }
 
     /// `layer::dense` over the plane `F`: integer weights `w` (`rows x cols`), exact `i128` accumulation.
@@ -1197,7 +1278,7 @@ pub mod linear {
             for o in 0..rows {
                 let mut acc: i128 = 0;
                 for c in 0..cols {
-                    acc += w[o * cols + c] as i128 * x[r * cols + c] as i128;
+                    acc = acc.wrapping_add((w[o * cols + c] as i128).wrapping_mul(x[r * cols + c] as i128));
                 }
                 y[r * rows + o] = F::from_i128(acc);
             }
@@ -1222,7 +1303,7 @@ pub mod linear {
         assert_eq!(codes.len(k), n * k);
         assert_eq!(x.len(), t * k);
         let xs: Vec<[u64; 2]> = x.v.iter().zip(&x.m).map(|(&v, &m)| [v, m]).collect();
-        let y = gemm_streams(q, n, k, &xs, t, [false, false], |j, row| codes.row(j, k, row));
+        let y = gemm_streams::<2, 0b00>(q, n, k, &xs, t, CodeSource::from_codes(codes));
         Aw { v: y.iter().map(|o| o[0]).collect(), m: y.iter().map(|o| o[1]).collect() }
     }
 
@@ -1241,72 +1322,146 @@ pub mod linear {
     /// Single-unpack 4-stream ternary GEMM over `Zm` from borrowed packed words (zero clone of weight storage).
     pub fn gemm_zm_packed(words: &[u32], q: &[i128], n: usize, k: usize, x: &Aw<Zm>, t: usize) -> Aw<Zm> {
         assert_eq!(16 * words.len(), n * k);
-        gemm_zm_with(q, n, k, x, t, |j, row| unpack_packed_row(words, j, k, row))
+        gemm_zm_with(q, n, k, x, t, CodeSource::Packed(words))
     }
 
     /// Single-unpack 4-stream ternary GEMM over `Zm` (`v.p, v.q, m.p, m.q`), [`gemm_streams`].
     pub fn gemm_zm_aw(codes: &Codes, q: &[i128], n: usize, k: usize, x: &Aw<Zm>, t: usize) -> Aw<Zm> {
         assert_eq!(codes.len(k), n * k);
-        gemm_zm_with(q, n, k, x, t, |j, row| codes.row(j, k, row))
+        gemm_zm_with(q, n, k, x, t, CodeSource::from_codes(codes))
     }
 
-    fn gemm_zm_with(q: &[i128], n: usize, k: usize, x: &Aw<Zm>, t: usize, row_fn: impl Fn(usize, &mut [i32]) + Sync) -> Aw<Zm> {
+    fn gemm_zm_with(q: &[i128], n: usize, k: usize, x: &Aw<Zm>, t: usize, codes: CodeSource<'_>) -> Aw<Zm> {
         assert_eq!(x.len(), t * k);
         let xs: Vec<[u64; 4]> = x.v.iter().zip(&x.m).map(|(&(vp, vq), &(mp, mq))| [vp, vq, mp, mq]).collect();
-        let y = gemm_streams(q, n, k, &xs, t, [false, true, false, true], row_fn);
+        let y = gemm_streams::<4, 0b1010>(q, n, k, &xs, t, codes);
         Aw { v: y.iter().map(|o| (o[0], o[1])).collect(), m: y.iter().map(|o| (o[2], o[3])).collect() }
     }
 
     /// Single-unpack 6-stream ternary GEMM over `ZmExt2` from borrowed packed words (zero clone of weight storage).
     pub fn gemm_zm_ext2_packed(words: &[u32], q: &[i128], n: usize, k: usize, x: &AwExt2, t: usize) -> AwExt2 {
         assert_eq!(16 * words.len(), n * k);
-        gemm_zm_ext2_with(q, n, k, x, t, |j, row| unpack_packed_row(words, j, k, row))
+        gemm_zm_ext2_with(q, n, k, x, t, CodeSource::Packed(words))
     }
 
     /// Single-unpack 6-stream ternary GEMM over `ZmExt2` (`v.p, v.q, m0.p, m0.q, m1.p, m1.q`), [`gemm_streams`].
     pub fn gemm_zm_ext2_aw(codes: &Codes, q: &[i128], n: usize, k: usize, x: &AwExt2, t: usize) -> AwExt2 {
         assert_eq!(codes.len(k), n * k);
-        gemm_zm_ext2_with(q, n, k, x, t, |j, row| codes.row(j, k, row))
+        gemm_zm_ext2_with(q, n, k, x, t, CodeSource::from_codes(codes))
     }
 
-    fn gemm_zm_ext2_with(q: &[i128], n: usize, k: usize, x: &AwExt2, t: usize, row_fn: impl Fn(usize, &mut [i32]) + Sync) -> AwExt2 {
+    fn gemm_zm_ext2_with(q: &[i128], n: usize, k: usize, x: &AwExt2, t: usize, codes: CodeSource<'_>) -> AwExt2 {
         assert_eq!(x.len(), t * k);
         let xs: Vec<[u64; 6]> = x.v.iter().zip(&x.m).map(|(&(vp, vq), &((mp0, mq0), (mp1, mq1)))| [vp, vq, mp0, mq0, mp1, mq1]).collect();
-        let y = gemm_streams(q, n, k, &xs, t, [false, true, false, true, false, true], row_fn);
+        let y = gemm_streams::<6, 0b101010>(q, n, k, &xs, t, codes);
         AwExt2 { v: y.iter().map(|o| (o[0], o[1])).collect(), m: y.iter().map(|o| ((o[2], o[3]), (o[4], o[5]))).collect() }
     }
 
-    /// The single-unpack ternary GEMM over `S` streams of 61-bit words (the value and MAC planes of a wire), `codes`
-    /// `n x k` row by row from `row_fn`, integer group scales `q` (`n x k / GROUP`): each row of codes is unpacked
-    /// ONCE and applied to every stream. Per `(row, group)` each stream splits into three 21-bit `i32` limbs whose dot
-    /// products with the codes are exact (`|sum_{c<128} code * limb| <= 2^28`); they recombine into an `i128`, reduce
-    /// once into the stream's plane (`F_m61` where `in_m61[s]`, else `F_p61`) and multiply the group scale, and those
-    /// products accumulate lazily in `u128` (each `< 2^122`), folding once per 32 groups. The limbs are stored group by
-    /// group, so one group's `3 S x 128` limbs are one contiguous run that every row streams through in order.
-    fn gemm_streams<const S: usize>(q: &[i128], n: usize, k: usize, x: &[[u64; S]], t: usize, in_m61: [bool; S], row_fn: impl Fn(usize, &mut [i32]) + Sync) -> Vec<[u64; S]> {
+    /// Borrowed view over row-major ternary codes (`I8` or MLX-packed 2-bit `u32`).
+    #[derive(Clone, Copy)]
+    enum CodeSource<'a> {
+        I8(&'a [i8]),
+        Packed(&'a [u32]),
+    }
+
+    impl<'a> CodeSource<'a> {
+        #[inline]
+        fn from_codes(c: &'a Codes) -> Self {
+            match c {
+                Codes::I8(v) => CodeSource::I8(v),
+                Codes::Packed(w) => CodeSource::Packed(w),
+            }
+        }
+
+        /// Unpack group `gi` of row `j` (`GROUP = 128` codes) into a stack `[i16; GROUP]`.
+        #[inline(always)]
+        fn unpack_group_i16(&self, j: usize, g: usize, gi: usize, out: &mut [i16; GROUP]) {
+            match *self {
+                CodeSource::I8(v) => {
+                    let base = (j * g + gi) * GROUP;
+                    let src = &v[base..base + GROUP];
+                    for c in 0..GROUP {
+                        out[c] = src[c] as i16;
+                    }
+                }
+                CodeSource::Packed(words) => {
+                    let base = (j * g + gi) * (GROUP / 16);
+                    for w_idx in 0..(GROUP / 16) {
+                        let word = words[base + w_idx];
+                        let o = &mut out[w_idx * 16..(w_idx + 1) * 16];
+                        for l in 0..16 {
+                            o[l] = (((word >> (2 * l)) & 3) as i16).wrapping_sub(1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Single-unpack ternary GEMM over `S` streams of 61-bit words (value and MAC planes of a wire), with compile-time
+    /// plane bitmask `M61_MASK` (bit `s` set iff stream `s` lives in `F_m61`, else `F_p61`).
+    ///
+    /// Each canonical 61-bit entry is centered modulo its prime into `[-2^60 + 1, 2^60 - 1]` and split into four signed
+    /// 15-bit `i16` limbs (`l0, l1, l2 in [0, 32767]`, `l3 in [-32768, 32767]`) satisfying
+    /// `l0 + (l1 << 15) + (l2 << 30) + (l3 << 45) == v_centered` identically over `Z`. On AVX2 CPUs each group's 128
+    /// ternary codes are unpacked directly into 8 `ymm` `i16` registers ONCE and kept live across every token tile and
+    /// stream via `vpmaddwd` (`|sum_{c<128} code * limb| <= 2^22`, exact in `i32`), followed by branchless 67-bit
+    /// prime reductions (`O(1)` shift/add, zero divisions, zero sign branches) and group-outer L1/L2-resident `limbs`.
+    fn gemm_streams<const S: usize, const M61_MASK: u8>(
+        q: &[i128],
+        n: usize,
+        k: usize,
+        x: &[[u64; S]],
+        t: usize,
+        codes: CodeSource<'_>,
+    ) -> Vec<[u64; S]> {
         assert_eq!(k % GROUP, 0);
         assert_eq!(x.len(), t * k);
         let g = k / GROUP;
         assert_eq!(q.len(), n * g);
+        if n == 0 || t == 0 {
+            return Vec::new();
+        }
+        if k == 0 {
+            return vec![[0u64; S]; t * n];
+        }
         let qp: Vec<u64> = q.iter().map(|&v| Fp61::from_i128(v)).collect();
-        let qq: Vec<u64> = if in_m61.contains(&true) { q.iter().map(|&v| Fm61::from_i128(v)).collect() } else { Vec::new() };
-        // Limb `l` of stream `s` of token `r` in group `gi` is the run of `GROUP` entries at `limb_at(r, gi, s, l)`.
-        let mut limbs = vec![0i32; t * S * 3 * k];
-        const M21: u64 = (1u64 << 21) - 1;
-        for r in 0..t {
-            for c in 0..k {
-                let (gi, cc) = (c / GROUP, c % GROUP);
-                for (s, &v) in x[r * k + c].iter().enumerate() {
-                    let at = limb_at::<S>(g, r, gi, s) + cc;
-                    limbs[at] = (v & M21) as i32;
-                    limbs[at + GROUP] = ((v >> 21) & M21) as i32;
-                    limbs[at + 2 * GROUP] = (v >> 42) as i32;
+        let qq: Vec<u64> = if M61_MASK != 0 { q.iter().map(|&v| Fm61::from_i128(v)).collect() } else { Vec::new() };
+
+        // Group-outer limb layout: for fixed `gi`, all `t * S * 4 * GROUP` `i16` limbs form one contiguous slab
+        // (`6 KB` for `t=1, S=6`, `49 KB` for `t=8, S=6`), staying resident in L1/L2 across all `NB` rows in a block.
+        let mut limbs = vec![0i16; g * t * S * 4 * GROUP];
+        const HALF61: u64 = 1u64 << 60;
+        for gi in 0..g {
+            let go = gi * GROUP;
+            for r in 0..t {
+                let xr = &x[r * k + go..r * k + go + GROUP];
+                for s in 0..S {
+                    let at = limb_at::<S>(t, gi, r, s);
+                    let dst = &mut limbs[at..at + 4 * GROUP];
+                    let is_m61 = ((M61_MASK >> s) & 1) != 0;
+                    let p_mod = if is_m61 { M61 } else { P61 };
+                    for cc in 0..GROUP {
+                        let mut v = xr[cc][s];
+                        if v >= p_mod {
+                            v = if is_m61 { Fm61::fold(v as u128) } else { Fp61::fold(v as u128) };
+                        }
+                        let vc: i64 = if v >= HALF61 {
+                            (v as i64).wrapping_sub(p_mod as i64)
+                        } else {
+                            v as i64
+                        };
+                        dst[cc] = (vc & 0x7FFF) as i16;
+                        dst[GROUP + cc] = ((vc >> 15) & 0x7FFF) as i16;
+                        dst[2 * GROUP + cc] = ((vc >> 30) & 0x7FFF) as i16;
+                        dst[3 * GROUP + cc] = (vc >> 45) as i16;
+                    }
                 }
             }
         }
         const NB: usize = 32;
-        let ctx = StreamGemm { k, t, g, limbs: &limbs, qp: &qp, qq: &qq, in_m61 };
-        let blocks = par_map(n.div_ceil(NB), |cb| ctx.rows(cb * NB..((cb + 1) * NB).min(n), &row_fn));
+        let ctx = StreamGemm::<S, M61_MASK> { t, g, limbs: &limbs, qp: &qp, qq: &qq, codes };
+        let blocks = par_map(n.div_ceil(NB), |cb| ctx.rows(cb * NB..((cb + 1) * NB).min(n)));
         let mut y = vec![[0u64; S]; t * n];
         for (cb, blk) in blocks.into_iter().enumerate() {
             let (n0, n1) = (cb * NB, ((cb + 1) * NB).min(n));
@@ -1317,111 +1472,298 @@ pub mod linear {
         y
     }
 
-    /// Start of limb 0 of stream `s` of token `r` in group `gi` (limbs 1 and 2 follow, `GROUP` entries each).
+    /// Start of limb 0 of stream `s` of token `r` in group `gi` (limbs 1..3 follow, `GROUP` `i16` entries each).
     #[inline(always)]
-    fn limb_at<const S: usize>(g: usize, r: usize, gi: usize, s: usize) -> usize {
-        ((r * g + gi) * S + s) * 3 * GROUP
+    fn limb_at<const S: usize>(t: usize, gi: usize, r: usize, s: usize) -> usize {
+        ((gi * t + r) * S + s) * 4 * GROUP
     }
 
-    /// `v mod p61` (`m61` if `in_m61`) of a signed group sum, inlined into the vector kernel.
+    /// Branchless exact reduction of a signed group sum `p` (`|p| <= 128 * 2^60 = 2^67`) modulo `M61 = 2^61 - 1`.
+    /// Adding `128 * M61` makes `u in [2^67 - 128, 3*2^67 - 128] < 2^69`, so a single Mersenne fold + cmov is exact.
     #[inline(always)]
-    fn plane_from_i128(v: i128, in_m61: bool) -> u64 {
-        let a = v.unsigned_abs();
-        if in_m61 {
-            let r = Fm61::fold(a);
-            if v < 0 { Fm61::sub(0, r) } else { r }
-        } else {
-            let r = Fp61::fold(a);
-            if v < 0 { Fp61::sub(0, r) } else { r }
+    fn reduce_group_m61(p: i128) -> u64 {
+        const BIAS_M61: i128 = 128 * (M61 as i128);
+        let u = p.wrapping_add(BIAS_M61) as u128;
+        let lo = (u as u64) & M61;
+        let hi = (u >> 61) as u64;
+        let s = lo.wrapping_add(hi);
+        if s >= M61 { s.wrapping_sub(M61) } else { s }
+    }
+
+    /// Branchless exact reduction of a signed group sum `p` (`|p| <= 128 * 2^60 = 2^67`) modulo `P61 = 2^61 - 2^54 + 1`.
+    /// Adding `128 * P61` guarantees `hi = (u >> 61) in [63, 191]`; two `2^61 = 2^54 - 1 (mod P61)` folds land strictly
+    /// in `[0, 2 * P61)` with zero underflow and zero overflow, leaving a single cmov subtract.
+    #[inline(always)]
+    fn reduce_group_p61(p: i128) -> u64 {
+        const BIAS_P61: i128 = 128 * (P61 as i128);
+        let u = p.wrapping_add(BIAS_P61) as u128;
+        let lo = (u as u64) & M61;
+        let hi = (u >> 61) as u64;
+        let t = lo.wrapping_add(hi << 54).wrapping_sub(hi);
+        let t_hi = t >> 61;
+        let r = (t & M61).wrapping_add(t_hi << 54).wrapping_sub(t_hi);
+        if r >= P61 { r.wrapping_sub(P61) } else { r }
+    }
+
+    /// Scalar/portable 4-limb `i16` dot product for one group (`GROUP = 128`).
+    #[inline(always)]
+    fn dot4_scalar(cs: &[i16; GROUP], limbs: &[i16]) -> [i32; 4] {
+        let (l0, rest) = limbs.split_at(GROUP);
+        let (l1, rest) = rest.split_at(GROUP);
+        let (l2, l3) = rest.split_at(GROUP);
+        let (mut s0, mut s1, mut s2, mut s3) = (0i32, 0i32, 0i32, 0i32);
+        for c in 0..GROUP {
+            let w = cs[c] as i32;
+            s0 = s0.wrapping_add(w.wrapping_mul(l0[c] as i32));
+            s1 = s1.wrapping_add(w.wrapping_mul(l1[c] as i32));
+            s2 = s2.wrapping_add(w.wrapping_mul(l2[c] as i32));
+            s3 = s3.wrapping_add(w.wrapping_mul(l3[c] as i32));
         }
+        [s0, s1, s2, s3]
     }
 
-    /// The `GROUP` entries of `x` from `at`, as a fixed-size array so the dot products below have a static trip count.
-    #[inline(always)]
-    fn group(x: &[i32], at: usize) -> &[i32; GROUP] {
-        x[at..at + GROUP].try_into().unwrap()
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn unpack_packed_group_avx2(words: *const u32) -> [std::arch::x86_64::__m256i; 8] {
+        use std::arch::x86_64::*;
+        let shuf = _mm256_setr_epi8(
+            0, -1, 0, -1, 0, -1, 0, -1, 1, -1, 1, -1, 1, -1, 1, -1,
+            2, -1, 2, -1, 2, -1, 2, -1, 3, -1, 3, -1, 3, -1, 3, -1,
+        );
+        let mul_shift = _mm256_setr_epi16(
+            16384, 4096, 1024, 256, 16384, 4096, 1024, 256,
+            16384, 4096, 1024, 256, 16384, 4096, 1024, 256,
+        );
+        let ones = _mm256_set1_epi16(1);
+        let unpack1 = |w: u32| -> __m256i {
+            let b = _mm256_shuffle_epi8(_mm256_set1_epi32(w as i32), shuf);
+            let shifted = _mm256_mullo_epi16(b, mul_shift);
+            _mm256_sub_epi16(_mm256_srli_epi16(shifted, 14), ones)
+        };
+        [
+            unpack1(*words.add(0)),
+            unpack1(*words.add(1)),
+            unpack1(*words.add(2)),
+            unpack1(*words.add(3)),
+            unpack1(*words.add(4)),
+            unpack1(*words.add(5)),
+            unpack1(*words.add(6)),
+            unpack1(*words.add(7)),
+        ]
     }
 
-    /// The three limb dot products with one group's codes: exact, `|sum_{c<128} code * limb| <= 2^28`.
-    #[inline(always)]
-    fn dot3(cs: &[i32; GROUP], l: [&[i32; GROUP]; 3]) -> [i32; 3] {
-        let mut acc = [0i32; 3];
-        for (a, li) in acc.iter_mut().zip(l) {
-            *a = cs.iter().zip(li).fold(0i32, |s, (&w, &x)| s.wrapping_add(w.wrapping_mul(x)));
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn unpack_i8_group_avx2(ptr: *const i8) -> [std::arch::x86_64::__m256i; 8] {
+        use std::arch::x86_64::*;
+        [
+            _mm256_cvtepi8_epi16(_mm_loadu_si128(ptr.add(0) as *const __m128i)),
+            _mm256_cvtepi8_epi16(_mm_loadu_si128(ptr.add(16) as *const __m128i)),
+            _mm256_cvtepi8_epi16(_mm_loadu_si128(ptr.add(32) as *const __m128i)),
+            _mm256_cvtepi8_epi16(_mm_loadu_si128(ptr.add(48) as *const __m128i)),
+            _mm256_cvtepi8_epi16(_mm_loadu_si128(ptr.add(64) as *const __m128i)),
+            _mm256_cvtepi8_epi16(_mm_loadu_si128(ptr.add(80) as *const __m128i)),
+            _mm256_cvtepi8_epi16(_mm_loadu_si128(ptr.add(96) as *const __m128i)),
+            _mm256_cvtepi8_epi16(_mm_loadu_si128(ptr.add(112) as *const __m128i)),
+        ]
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn dot4_avx2(c: &[std::arch::x86_64::__m256i; 8], ptr: *const i16) -> [i32; 4] {
+        use std::arch::x86_64::*;
+        let p0 = ptr;
+        let p1 = ptr.add(GROUP);
+        let p2 = ptr.add(2 * GROUP);
+        let p3 = ptr.add(3 * GROUP);
+
+        let mut a0 = _mm256_madd_epi16(c[0], _mm256_loadu_si256(p0 as *const __m256i));
+        let mut a1 = _mm256_madd_epi16(c[0], _mm256_loadu_si256(p1 as *const __m256i));
+        let mut a2 = _mm256_madd_epi16(c[0], _mm256_loadu_si256(p2 as *const __m256i));
+        let mut a3 = _mm256_madd_epi16(c[0], _mm256_loadu_si256(p3 as *const __m256i));
+
+        macro_rules! madd_step {
+            ($u:expr) => {{
+                let off = $u * 16;
+                let cu = c[$u];
+                a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(cu, _mm256_loadu_si256(p0.add(off) as *const __m256i)));
+                a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(cu, _mm256_loadu_si256(p1.add(off) as *const __m256i)));
+                a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(cu, _mm256_loadu_si256(p2.add(off) as *const __m256i)));
+                a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(cu, _mm256_loadu_si256(p3.add(off) as *const __m256i)));
+            }};
         }
-        acc
+        madd_step!(1);
+        madd_step!(2);
+        madd_step!(3);
+        madd_step!(4);
+        madd_step!(5);
+        madd_step!(6);
+        madd_step!(7);
+
+        let t01 = _mm256_hadd_epi32(a0, a1);
+        let t23 = _mm256_hadd_epi32(a2, a3);
+        let u0123 = _mm256_hadd_epi32(t01, t23);
+        let sum4 = _mm_add_epi32(_mm256_castsi256_si128(u0123), _mm256_extracti128_si256(u0123, 1));
+        let mut out = [0i32; 4];
+        _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, sum4);
+        out
     }
 
     /// The read-only inputs of [`gemm_streams`]' row blocks.
-    struct StreamGemm<'a, const S: usize> {
-        k: usize,
+    struct StreamGemm<'a, const S: usize, const M61_MASK: u8> {
         t: usize,
         g: usize,
-        limbs: &'a [i32],
+        limbs: &'a [i16],
         qp: &'a [u64],
         qq: &'a [u64],
-        in_m61: [bool; S],
+        codes: CodeSource<'a>,
     }
 
-    impl<const S: usize> StreamGemm<'_, S> {
-        /// Rows `rows` for every token (`t x |rows|`, token-major), on the widest vector unit the CPU has.
-        fn rows(&self, rows: std::ops::Range<usize>, row_fn: &(impl Fn(usize, &mut [i32]) + Sync)) -> Vec<[u64; S]> {
+    impl<const S: usize, const M61_MASK: u8> StreamGemm<'_, S, M61_MASK> {
+        /// Rows `rows` for every token (`t x |rows|`, token-major), dispatching to AVX2 `vpmaddwd` when available.
+        fn rows(&self, rows: std::ops::Range<usize>) -> Vec<[u64; S]> {
             #[cfg(target_arch = "x86_64")]
             {
-                if std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx512bw") {
-                    // SAFETY: the running CPU supports AVX-512 F and BW (checked just above).
-                    return unsafe { self.rows_avx512(rows, row_fn) };
-                }
                 if std::arch::is_x86_feature_detected!("avx2") {
-                    // SAFETY: the running CPU supports AVX2 (checked just above).
-                    return unsafe { self.rows_avx2(rows, row_fn) };
+                    // SAFETY: AVX2 is verified present on the running CPU.
+                    return unsafe { self.rows_avx2(rows) };
                 }
             }
-            self.rows_body(rows, row_fn)
-        }
-
-        #[cfg(target_arch = "x86_64")]
-        #[target_feature(enable = "avx512f,avx512bw")]
-        fn rows_avx512(&self, rows: std::ops::Range<usize>, row_fn: &(impl Fn(usize, &mut [i32]) + Sync)) -> Vec<[u64; S]> {
-            self.rows_body(rows, row_fn)
+            self.rows_scalar(rows)
         }
 
         #[cfg(target_arch = "x86_64")]
         #[target_feature(enable = "avx2")]
-        fn rows_avx2(&self, rows: std::ops::Range<usize>, row_fn: &(impl Fn(usize, &mut [i32]) + Sync)) -> Vec<[u64; S]> {
-            self.rows_body(rows, row_fn)
-        }
-
-        #[inline(always)]
-        fn rows_body(&self, rows: std::ops::Range<usize>, row_fn: &(impl Fn(usize, &mut [i32]) + Sync)) -> Vec<[u64; S]> {
-            let (k, t, g) = (self.k, self.t, self.g);
+        unsafe fn rows_avx2(&self, rows: std::ops::Range<usize>) -> Vec<[u64; S]> {
+            const T_TILE: usize = 8;
+            let (t, g) = (self.t, self.g);
             let nb = rows.len();
+            let r_start = rows.start;
             let mut out = vec![[0u64; S]; t * nb];
-            let mut row = vec![0i32; k];
-            for (jj, j) in rows.enumerate() {
-                row_fn(j, &mut row);
-                for r in 0..t {
-                    let mut acc = [0u128; S];
-                    let mut res = [0u64; S];
-                    for gi in 0..g {
-                        let go = gi * GROUP;
-                        let cs = group(&row, go);
-                        for s in 0..S {
-                            let at = limb_at::<S>(g, r, gi, s);
-                            let [s0, s1, s2] = dot3(cs, [group(self.limbs, at), group(self.limbs, at + GROUP), group(self.limbs, at + 2 * GROUP)]);
-                            let p = (s0 as i128) + ((s1 as i128) << 21) + ((s2 as i128) << 42);
-                            let qf = if self.in_m61[s] { self.qq[j * g + gi] } else { self.qp[j * g + gi] };
-                            acc[s] += plane_from_i128(p, self.in_m61[s]) as u128 * qf as u128;
-                        }
-                        if gi % 32 == 31 || gi + 1 == g {
+            let limbs_ptr = self.limbs.as_ptr();
+            let mut acc = vec![[0u128; S]; T_TILE.min(t) * nb];
+
+            let mut r0 = 0usize;
+            while r0 < t {
+                let r1 = (r0 + T_TILE).min(t);
+                let rt = r1 - r0;
+                for a in &mut acc[..rt * nb] {
+                    *a = [0u128; S];
+                }
+                for gi in 0..g {
+                    for jj in 0..nb {
+                        let j = r_start + jj;
+                        let c_regs = match self.codes {
+                            CodeSource::Packed(words) => unpack_packed_group_avx2(words.as_ptr().add((j * g + gi) * (GROUP / 16))),
+                            CodeSource::I8(v) => unpack_i8_group_avx2(v.as_ptr().add((j * g + gi) * GROUP)),
+                        };
+                        let qpj = *self.qp.get_unchecked(j * g + gi) as u128;
+                        let qqj = if M61_MASK != 0 { *self.qq.get_unchecked(j * g + gi) as u128 } else { 0 };
+                        for r in r0..r1 {
+                            let acc_row = acc.get_unchecked_mut((r - r0) * nb + jj);
+                            let base_ptr = limbs_ptr.add(limb_at::<S>(t, gi, r, 0));
                             for s in 0..S {
-                                res[s] = if self.in_m61[s] { Fm61::add(res[s], Fm61::fold(acc[s])) } else { Fp61::add(res[s], Fp61::fold(acc[s])) };
-                                acc[s] = 0;
+                                let [s0, s1, s2, s3] = dot4_avx2(&c_regs, base_ptr.add(s * 4 * GROUP));
+                                let p = (s0 as i128)
+                                    .wrapping_add((s1 as i128) << 15)
+                                    .wrapping_add((s2 as i128) << 30)
+                                    .wrapping_add((s3 as i128) << 45);
+                                if ((M61_MASK >> s) & 1) != 0 {
+                                    let pf = reduce_group_m61(p) as u128;
+                                    acc_row[s] = acc_row[s].wrapping_add(pf.wrapping_mul(qqj));
+                                } else {
+                                    let pf = reduce_group_p61(p) as u128;
+                                    acc_row[s] = acc_row[s].wrapping_add(pf.wrapping_mul(qpj));
+                                }
                             }
                         }
                     }
-                    out[r * nb + jj] = res;
+                    if gi % 32 == 31 || gi + 1 == g {
+                        for dr in 0..rt {
+                            let r = r0 + dr;
+                            for jj in 0..nb {
+                                let a = &mut acc[dr * nb + jj];
+                                let res = &mut out[r * nb + jj];
+                                for s in 0..S {
+                                    res[s] = if ((M61_MASK >> s) & 1) != 0 {
+                                        Fm61::add(res[s], Fm61::fold(a[s]))
+                                    } else {
+                                        Fp61::add(res[s], Fp61::fold(a[s]))
+                                    };
+                                    a[s] = 0;
+                                }
+                            }
+                        }
+                    }
                 }
+                r0 = r1;
+            }
+            out
+        }
+
+        fn rows_scalar(&self, rows: std::ops::Range<usize>) -> Vec<[u64; S]> {
+            const T_TILE: usize = 8;
+            let (t, g) = (self.t, self.g);
+            let nb = rows.len();
+            let r_start = rows.start;
+            let mut out = vec![[0u64; S]; t * nb];
+            let mut acc = vec![[0u128; S]; T_TILE.min(t) * nb];
+            let mut cs = [0i16; GROUP];
+
+            let mut r0 = 0usize;
+            while r0 < t {
+                let r1 = (r0 + T_TILE).min(t);
+                let rt = r1 - r0;
+                for a in &mut acc[..rt * nb] {
+                    *a = [0u128; S];
+                }
+                for gi in 0..g {
+                    for jj in 0..nb {
+                        let j = r_start + jj;
+                        self.codes.unpack_group_i16(j, g, gi, &mut cs);
+                        let qpj = self.qp[j * g + gi] as u128;
+                        let qqj = if M61_MASK != 0 { self.qq[j * g + gi] as u128 } else { 0 };
+                        for r in r0..r1 {
+                            let acc_row = &mut acc[(r - r0) * nb + jj];
+                            for s in 0..S {
+                                let at = limb_at::<S>(t, gi, r, s);
+                                let [s0, s1, s2, s3] = dot4_scalar(&cs, &self.limbs[at..at + 4 * GROUP]);
+                                let p = (s0 as i128)
+                                    .wrapping_add((s1 as i128) << 15)
+                                    .wrapping_add((s2 as i128) << 30)
+                                    .wrapping_add((s3 as i128) << 45);
+                                if ((M61_MASK >> s) & 1) != 0 {
+                                    let pf = reduce_group_m61(p) as u128;
+                                    acc_row[s] = acc_row[s].wrapping_add(pf.wrapping_mul(qqj));
+                                } else {
+                                    let pf = reduce_group_p61(p) as u128;
+                                    acc_row[s] = acc_row[s].wrapping_add(pf.wrapping_mul(qpj));
+                                }
+                            }
+                        }
+                    }
+                    if gi % 32 == 31 || gi + 1 == g {
+                        for dr in 0..rt {
+                            let r = r0 + dr;
+                            for jj in 0..nb {
+                                let a = &mut acc[dr * nb + jj];
+                                let res = &mut out[r * nb + jj];
+                                for s in 0..S {
+                                    res[s] = if ((M61_MASK >> s) & 1) != 0 {
+                                        Fm61::add(res[s], Fm61::fold(a[s]))
+                                    } else {
+                                        Fp61::add(res[s], Fp61::fold(a[s]))
+                                    };
+                                    a[s] = 0;
+                                }
+                            }
+                        }
+                    }
+                }
+                r0 = r1;
             }
             out
         }
@@ -1458,7 +1800,7 @@ pub mod linear {
                                 let xv = x[i * k + t] as u128;
                                 let yr = &y[t * n..(t + 1) * n];
                                 for j in 0..n {
-                                    acc[j] += xv * yr[j] as u128;
+                                    acc[j] = acc[j].wrapping_add(xv.wrapping_mul(yr[j] as u128));
                                 }
                             }
                             for j in 0..n {
@@ -1478,7 +1820,7 @@ pub mod linear {
                                 let t1 = (t0 + 32).min(k1);
                                 let mut acc = 0u128;
                                 for t in t0..t1 {
-                                    acc += xr[t] as u128 * yr[t] as u128;
+                                    acc = acc.wrapping_add((xr[t] as u128).wrapping_mul(yr[t] as u128));
                                 }
                                 res = F::add(res, F::fold(acc));
                                 t0 = t1;
@@ -1527,10 +1869,10 @@ pub mod linear {
                             let yr = &y[t * n + j0..t * n + j1];
                             for jj in 0..ln {
                                 let yv = yr[jj] as u128;
-                                a0[jj] += x0 * yv;
-                                a1[jj] += x1 * yv;
-                                a2[jj] += x2 * yv;
-                                a3[jj] += x3 * yv;
+                                a0[jj] = a0[jj].wrapping_add(x0.wrapping_mul(yv));
+                                a1[jj] = a1[jj].wrapping_add(x1.wrapping_mul(yv));
+                                a2[jj] = a2[jj].wrapping_add(x2.wrapping_mul(yv));
+                                a3[jj] = a3[jj].wrapping_add(x3.wrapping_mul(yv));
                             }
                         }
                         for jj in 0..ln {
@@ -1556,7 +1898,7 @@ pub mod linear {
                             let x0 = x[r0 + t] as u128;
                             let yr = &y[t * n + j0..t * n + j1];
                             for jj in 0..ln {
-                                a0[jj] += x0 * yr[jj] as u128;
+                                a0[jj] = a0[jj].wrapping_add(x0.wrapping_mul(yr[jj] as u128));
                             }
                         }
                         for jj in 0..ln {
@@ -1574,31 +1916,63 @@ pub mod linear {
                     while jj < ln {
                         let jn = (ln - jj).min(4);
                         let mut res = [[0u64; 4]; 4];
-                        let mut t0 = 0;
-                        while t0 < k {
-                            let t1 = (t0 + 32).min(k);
-                            let mut acc = [[0u128; 4]; 4];
-                            for t in t0..t1 {
-                                let mut xv = [0u128; 4];
-                                let mut yv = [0u128; 4];
-                                for a in 0..im {
-                                    xv[a] = x[(i0 + ii + a) * k + t] as u128;
+                        if im == 4 && jn == 4 {
+                            let xr0 = &x[(i0 + ii) * k..(i0 + ii + 1) * k];
+                            let xr1 = &x[(i0 + ii + 1) * k..(i0 + ii + 2) * k];
+                            let xr2 = &x[(i0 + ii + 2) * k..(i0 + ii + 3) * k];
+                            let xr3 = &x[(i0 + ii + 3) * k..(i0 + ii + 4) * k];
+                            let yr0 = &y[(j0 + jj) * k..(j0 + jj + 1) * k];
+                            let yr1 = &y[(j0 + jj + 1) * k..(j0 + jj + 2) * k];
+                            let yr2 = &y[(j0 + jj + 2) * k..(j0 + jj + 3) * k];
+                            let yr3 = &y[(j0 + jj + 3) * k..(j0 + jj + 4) * k];
+                            let mut t0 = 0;
+                            while t0 < k {
+                                let t1 = (t0 + 32).min(k);
+                                let mut acc = [[0u128; 4]; 4];
+                                for t in t0..t1 {
+                                    let xv = [xr0[t] as u128, xr1[t] as u128, xr2[t] as u128, xr3[t] as u128];
+                                    let yv = [yr0[t] as u128, yr1[t] as u128, yr2[t] as u128, yr3[t] as u128];
+                                    for a in 0..4 {
+                                        let xa = xv[a];
+                                        for b in 0..4 {
+                                            acc[a][b] = acc[a][b].wrapping_add(xa.wrapping_mul(yv[b]));
+                                        }
+                                    }
                                 }
-                                for b in 0..jn {
-                                    yv[b] = y[(j0 + jj + b) * k + t] as u128;
+                                for a in 0..4 {
+                                    for b in 0..4 {
+                                        res[a][b] = F::add(res[a][b], F::fold(acc[a][b]));
+                                    }
+                                }
+                                t0 = t1;
+                            }
+                        } else {
+                            let mut t0 = 0;
+                            while t0 < k {
+                                let t1 = (t0 + 32).min(k);
+                                let mut acc = [[0u128; 4]; 4];
+                                for t in t0..t1 {
+                                    let mut xv = [0u128; 4];
+                                    let mut yv = [0u128; 4];
+                                    for a in 0..im {
+                                        xv[a] = x[(i0 + ii + a) * k + t] as u128;
+                                    }
+                                    for b in 0..jn {
+                                        yv[b] = y[(j0 + jj + b) * k + t] as u128;
+                                    }
+                                    for a in 0..im {
+                                        for b in 0..jn {
+                                            acc[a][b] = acc[a][b].wrapping_add(xv[a].wrapping_mul(yv[b]));
+                                        }
+                                    }
                                 }
                                 for a in 0..im {
                                     for b in 0..jn {
-                                        acc[a][b] += xv[a] * yv[b];
+                                        res[a][b] = F::add(res[a][b], F::fold(acc[a][b]));
                                     }
                                 }
+                                t0 = t1;
                             }
-                            for a in 0..im {
-                                for b in 0..jn {
-                                    res[a][b] = F::add(res[a][b], F::fold(acc[a][b]));
-                                }
-                            }
-                            t0 = t1;
                         }
                         for a in 0..im {
                             for b in 0..jn {
@@ -1612,7 +1986,7 @@ pub mod linear {
             }
             out
         };
-        let blocks: Vec<Vec<u64>> = if tiles > 1 && m * k * n >= 16_384 && nth > 1 {
+        let blocks: Vec<Vec<u64>> = if tiles > 1 && m * k * n >= 131_072 && nth > 1 {
             par_map(tiles, eval_tile)
         } else {
             (0..tiles).map(eval_tile).collect()

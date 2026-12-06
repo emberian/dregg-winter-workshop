@@ -64,34 +64,40 @@ pub const Q_BRIDGE_54: u64 = 18_014_398_508_400_641;
 // 1. Fast 58-bit Proth `Q_STREAM` Arithmetic & Native Negacyclic NTT (`n <= 4096`, `2^28 | Q_STREAM - 1`)
 // =========================================================================================================
 
-/// Exact division-free `(a * b) mod Q_STREAM` matching `dark-pouw::stream_reinspire::Q_STREAM`.
+/// Exact division-free `(a * b) mod Q_STREAM` matching `dark-pouw::stream_reinspire::Q_STREAM`
+/// (explicit wrapping ops avoid overflow-check branches inside hot NTT butterflies).
 #[inline(always)]
 pub fn mul_qstream(a: u64, b: u64) -> u64 {
     debug_assert!(a < Q_STREAM && b < Q_STREAM);
-    let prod = (a as u128) * (b as u128);
+    let prod = (a as u128).wrapping_mul(b as u128);
     let x1 = (prod >> STREAM_Q_BITS) as u64;
     let x0 = (prod as u64) & STREAM_M58;
-    let y = (x1 as u128) * (STREAM_Q_FOLD as u128);
+    let y = (x1 as u128).wrapping_mul(STREAM_Q_FOLD as u128);
     let y_hi = (y >> STREAM_Q_BITS) as u64;
-    let t = y_hi * STREAM_Q_FOLD + ((y as u64) & STREAM_M58) + x0;
-    let t2 = (t >> STREAM_Q_BITS) * STREAM_Q_FOLD + (t & STREAM_M58);
-    if t2 >= Q_STREAM { t2 - Q_STREAM } else { t2 }
+    let t = y_hi
+        .wrapping_mul(STREAM_Q_FOLD)
+        .wrapping_add((y as u64) & STREAM_M58)
+        .wrapping_add(x0);
+    let t2 = (t >> STREAM_Q_BITS)
+        .wrapping_mul(STREAM_Q_FOLD)
+        .wrapping_add(t & STREAM_M58);
+    if t2 >= Q_STREAM { t2.wrapping_sub(Q_STREAM) } else { t2 }
 }
 
 #[inline(always)]
 pub fn add_qstream(a: u64, b: u64) -> u64 {
-    let s = a + b;
-    if s >= Q_STREAM { s - Q_STREAM } else { s }
+    let s = a.wrapping_add(b);
+    if s >= Q_STREAM { s.wrapping_sub(Q_STREAM) } else { s }
 }
 
 #[inline(always)]
 pub fn sub_qstream(a: u64, b: u64) -> u64 {
-    if a >= b { a - b } else { a + Q_STREAM - b }
+    if a >= b { a.wrapping_sub(b) } else { a.wrapping_add(Q_STREAM).wrapping_sub(b) }
 }
 
 #[inline(always)]
 pub fn neg_qstream(a: u64) -> u64 {
-    if a == 0 { 0 } else { Q_STREAM - a }
+    if a == 0 { 0 } else { Q_STREAM.wrapping_sub(a) }
 }
 
 pub fn pow_qstream(mut base: u64, mut exp: u64) -> u64 {
@@ -112,12 +118,13 @@ pub fn inv_qstream(a: u64) -> u64 {
     pow_qstream(a, Q_STREAM - 2)
 }
 
-/// Native radix-2 negacyclic NTT in `Z_{Q_STREAM}[X] / (X^n + 1)` exploiting `2^28 | (Q_STREAM - 1)`.
+/// Fused Cooley-Tukey (DIF) / Gentleman-Sande (DIT) negacyclic NTT in `Z_{Q_STREAM}[X] / (X^n + 1)`
+/// exploiting `2^28 | (Q_STREAM - 1)`: zero bit-reversal passes, zero separate twist loops, twiddle hoisted per block.
 #[derive(Clone, Debug)]
 pub struct ProthNtt {
     pub n: usize,
-    psi_pow: Vec<u64>,
-    psi_inv_pow: Vec<u64>,
+    psi_br: Vec<u64>,
+    psi_inv_br: Vec<u64>,
     n_inv: u64,
 }
 
@@ -129,79 +136,105 @@ impl ProthNtt {
             .map(|g| pow_qstream(g, exp))
             .find(|&r| pow_qstream(r, n as u64) == Q_STREAM - 1)
             .expect("primitive 2n-th root of unity mod Q_STREAM");
-        let mut psi_pow = vec![1u64; 2 * n];
-        for i in 1..2 * n {
-            psi_pow[i] = mul_qstream(psi_pow[i - 1], psi);
-        }
         let psi_inv = inv_qstream(psi);
-        let mut psi_inv_pow = vec![1u64; 2 * n];
-        for i in 1..2 * n {
+        let mut psi_pow = vec![1u64; n];
+        let mut psi_inv_pow = vec![1u64; n];
+        for i in 1..n {
+            psi_pow[i] = mul_qstream(psi_pow[i - 1], psi);
             psi_inv_pow[i] = mul_qstream(psi_inv_pow[i - 1], psi_inv);
+        }
+        let bits = n.trailing_zeros();
+        let mut psi_br = vec![1u64; n];
+        let mut psi_inv_br = vec![1u64; n];
+        for k in 0..n {
+            let br = k.reverse_bits() >> (usize::BITS - bits);
+            psi_br[k] = psi_pow[br];
+            psi_inv_br[k] = psi_inv_pow[br];
         }
         Self {
             n,
-            psi_pow,
-            psi_inv_pow,
+            psi_br,
+            psi_inv_br,
             n_inv: inv_qstream(n as u64),
         }
     }
 
+    /// Forward fused negacyclic Cooley-Tukey NTT (natural order -> bit-reversed evaluation order).
+    /// Note that Galois conjugation `tau_{-1}` maps `u_hat[i] -> u_hat[n - 1 - i]` identically in this order.
     pub fn fwd(&self, a: &mut [u64]) {
-        let len = self.n;
-        assert_eq!(a.len(), len);
-        for i in 0..len {
-            a[i] = mul_qstream(a[i], self.psi_pow[i]);
-        }
-        let bits = len.trailing_zeros();
-        for i in 0..len {
-            let j = i.reverse_bits() >> (usize::BITS - bits);
-            if i < j {
-                a.swap(i, j);
-            }
-        }
-        let mut step = 1;
-        while step < len {
-            let stride = len / step;
-            for base in (0..len).step_by(2 * step) {
-                for k in 0..step {
-                    let w = self.psi_pow[k * stride];
-                    let u = a[base + k];
-                    let v = mul_qstream(a[base + k + step], w);
-                    a[base + k] = add_qstream(u, v);
-                    a[base + k + step] = sub_qstream(u, v);
+        let n = self.n;
+        assert_eq!(a.len(), n);
+        let mut m = 1usize;
+        let mut len = n >> 1;
+        while len >= 1 {
+            let mut k = 0usize;
+            let mut start = 0usize;
+            while start < n {
+                let zeta = self.psi_br[m + k];
+                k += 1;
+                let (lo, hi) = a[start..start + (len << 1)].split_at_mut(len);
+                for j in 0..len {
+                    let u = lo[j];
+                    let v = mul_qstream(hi[j], zeta);
+                    lo[j] = add_qstream(u, v);
+                    hi[j] = sub_qstream(u, v);
                 }
+                start += len << 1;
             }
-            step <<= 1;
+            m <<= 1;
+            len >>= 1;
         }
     }
 
+    /// Inverse fused negacyclic Gentleman-Sande NTT (bit-reversed evaluation order -> natural coefficient order).
     pub fn inv(&self, a: &mut [u64]) {
-        let len = self.n;
-        assert_eq!(a.len(), len);
-        let bits = len.trailing_zeros();
-        for i in 0..len {
-            let j = i.reverse_bits() >> (usize::BITS - bits);
-            if i < j {
-                a.swap(i, j);
-            }
-        }
-        let mut step = 1;
-        while step < len {
-            let stride = len / step;
-            for base in (0..len).step_by(2 * step) {
-                for k in 0..step {
-                    let w = self.psi_inv_pow[k * stride];
-                    let u = a[base + k];
-                    let v = mul_qstream(a[base + k + step], w);
-                    a[base + k] = add_qstream(u, v);
-                    a[base + k + step] = sub_qstream(u, v);
+        let n = self.n;
+        assert_eq!(a.len(), n);
+        let mut m = n >> 1;
+        let mut len = 1usize;
+        while len < n {
+            let mut k = 0usize;
+            let mut start = 0usize;
+            while start < n {
+                let zeta_inv = self.psi_inv_br[m + k];
+                k += 1;
+                let (lo, hi) = a[start..start + (len << 1)].split_at_mut(len);
+                for j in 0..len {
+                    let u = lo[j];
+                    let v = hi[j];
+                    lo[j] = add_qstream(u, v);
+                    hi[j] = mul_qstream(sub_qstream(u, v), zeta_inv);
                 }
+                start += len << 1;
             }
-            step <<= 1;
+            m >>= 1;
+            len <<= 1;
         }
-        for i in 0..len {
-            a[i] = mul_qstream(mul_qstream(a[i], self.psi_inv_pow[i]), self.n_inv);
+        let n_inv = self.n_inv;
+        for x in a.iter_mut() {
+            *x = mul_qstream(*x, n_inv);
         }
+    }
+
+    /// Negacyclic product `a * b mod (X^n + 1, Q_STREAM)` where both operands are already in NTT domain.
+    pub fn mul_ntt_pair(&self, a_ntt: &[u64], b_ntt: &[u64]) -> Vec<u64> {
+        let mut prod: Vec<u64> = a_ntt.iter().zip(b_ntt).map(|(&x, &y)| mul_qstream(x, y)).collect();
+        self.inv(&mut prod);
+        prod
+    }
+
+    /// Fused RLWE decryption phase `a1 * u + a2 * tau_{-1}(u) mod (X^n + 1, Q_STREAM)` in ONE inverse NTT,
+    /// using `u_hat` already in NTT domain (`tau_{-1}(u)_hat[i] == u_hat[n - 1 - i]`).
+    pub fn decrypt_phase_pair(&self, a1_ntt: &[u64], a2_ntt: &[u64], u_hat: &[u64]) -> Vec<u64> {
+        let n = self.n;
+        let mut acc = vec![0u64; n];
+        for i in 0..n {
+            let p1 = mul_qstream(a1_ntt[i], u_hat[i]);
+            let p2 = mul_qstream(a2_ntt[i], u_hat[n - 1 - i]);
+            acc[i] = add_qstream(p1, p2);
+        }
+        self.inv(&mut acc);
+        acc
     }
 
     /// Negacyclic product `a * b mod (X^n + 1, Q_STREAM)` where `a_ntt` is already in NTT domain.
@@ -772,14 +805,12 @@ impl RegimeBSessionMaterial {
 
         // 1. Holder local phase share + smudged mask mod Q_STREAM (1 scalar up to King!)
         let mut to_king = vec![0u64; n];
+        let mut u_hat = vec![0u64; n_rlwe];
         for i in 0..n {
-            let p1 = self.ntt.mul_with_ntt(&a1_ntt, &self.holder_u[i]);
-            let u_conj = tau_neg1_qstream(&self.holder_u[i]);
-            let p2 = self.ntt.mul_with_ntt(&a2_ntt, &u_conj);
-            let p_sum: Vec<u64> = (0..l)
-                .map(|s| add_qstream(p1[coeff_offset + s], p2[coeff_offset + s]))
-                .collect();
-            let p_packed = mod_dot(&self.ctx_q.l_to_alpha[i], &p_sum, Q_STREAM);
+            u_hat.copy_from_slice(&self.holder_u[i]);
+            self.ntt.fwd(&mut u_hat);
+            let p_total = self.ntt.decrypt_phase_pair(&a1_ntt, &a2_ntt, &u_hat);
+            let p_packed = dot_qstream(&self.ctx_q.l_to_alpha[i], &p_total[coeff_offset..coeff_offset + l]);
             let phase_i = add_qstream(b_star_packed[i], p_packed);
             to_king[i] = add_qstream(phase_i, pre.sh_mask_q_high[i]);
         }
@@ -872,15 +903,15 @@ impl RegimeBSessionMaterial {
         self.ntt.fwd(&mut a2_ntt);
 
         let mut to_king_all = vec![vec![0u64; n]; n_sub];
+        let mut u_hat = vec![0u64; n_rlwe];
         for i in 0..n {
-            let p1 = self.ntt.mul_with_ntt(&a1_ntt, &self.holder_u[i]);
-            let u_conj = tau_neg1_qstream(&self.holder_u[i]);
-            let p2 = self.ntt.mul_with_ntt(&a2_ntt, &u_conj);
+            u_hat.copy_from_slice(&self.holder_u[i]);
+            self.ntt.fwd(&mut u_hat);
+            let p_total = self.ntt.decrypt_phase_pair(&a1_ntt, &a2_ntt, &u_hat);
             let ell_i = &self.ctx_q.l_to_alpha[i];
             for sb in 0..n_sub {
                 let coeff_off = sb * l;
-                let p_sum: Vec<u64> = (0..l).map(|s| add_qstream(p1[coeff_off + s], p2[coeff_off + s])).collect();
-                let p_packed = mod_dot(ell_i, &p_sum, Q_STREAM);
+                let p_packed = dot_qstream(ell_i, &p_total[coeff_off..coeff_off + l]);
                 let phase_i = add_qstream(b_star_packed_blocks[sb][i], p_packed);
                 to_king_all[sb][i] = add_qstream(phase_i, pre_blocks[sb].sh_mask_q_high[i]);
             }
@@ -1256,12 +1287,31 @@ fn enc_u64_slice(v: &[u64]) -> Vec<u8> {
     out
 }
 
+/// Fast dot product mod `Q_STREAM` (zero 128-bit division).
+#[inline]
+fn dot_qstream(a: &[u64], b: &[u64]) -> u64 {
+    debug_assert_eq!(a.len(), b.len());
+    let mut acc = 0u64;
+    for (&x, &y) in a.iter().zip(b) {
+        acc = add_qstream(acc, mul_qstream(x, y));
+    }
+    acc
+}
+
 /// Non-panicking decode for messages a malicious peer controls.
 fn try_dec_u64_slice(bytes: &[u8], expected: usize) -> Option<Vec<u64>> {
     if bytes.len() != expected * 8 {
         return None;
     }
     Some(dec_u64_slice(bytes, expected))
+}
+
+/// Non-panicking decode for Zm slices received from a peer.
+fn try_dec_zm_slice(bytes: &[u8], expected: usize) -> Option<Vec<(u64, u64)>> {
+    if bytes.len() != expected * 16 {
+        return None;
+    }
+    Some(dec_zm_slice(bytes, expected))
 }
 
 /// One all-to-all round in which every party announces whether its local checks passed; returns `true` only if
@@ -1719,11 +1769,9 @@ impl ShareFountainBonsaiExecutor {
         } else {
             let rx_z = p.net.exchange(vec![], &[0, 1], Traffic::Online);
             if blake3::hash(&rx_z[0]).as_bytes() != rx_z[1].as_slice() {
-                return Err(FountainError::WorkerResponseRejected {
-                    reason: "masked input digest mismatch between evaluators".into(),
-                });
+                return Err(FountainError::CommitteeAbort { stage: "masked input digest mismatch between evaluators" });
             }
-            dec_u64_slice(&rx_z[0], total_in)
+            try_dec_u64_slice(&rx_z[0], total_in).ok_or_else(|| FountainError::CommitteeAbort { stage: "malformed masked input frame length" })?
         };
         self.audit.masked_input_conversions += 1;
         for &s in z_m61.iter().take(4) {
@@ -1752,8 +1800,8 @@ impl ShareFountainBonsaiExecutor {
             &[nx, pv],
             Traffic::Online,
         );
-        let rx_m_nx = dec_u64_slice(&rx_m[0], slice_m_elems);
-        let rx_m_pv = dec_u64_slice(&rx_m[1], slice_m_elems);
+        let rx_m_nx = try_dec_u64_slice(&rx_m[0], slice_m_elems).ok_or_else(|| FountainError::CommitteeAbort { stage: "malformed pair-mask share frame from next custodian" })?;
+        let rx_m_pv = try_dec_u64_slice(&rx_m[1], slice_m_elems).ok_or_else(|| FountainError::CommitteeAbort { stage: "malformed pair-mask share frame from previous custodian" })?;
 
         // Assemble this party's `t_eff` holders' packed M61 shares `[[x_in]]_{M61, d}`!
         let mut sh_x_m61 = vec![vec![vec![0u64; t_eff]; blocks_k]; t];
@@ -1818,7 +1866,7 @@ impl ShareFountainBonsaiExecutor {
             );
         } else {
             let rx_l = p.net.exchange(vec![], &[2], Traffic::Online);
-            let lf = dec_u64_slice(&rx_l[0], lift_slice_len);
+            let lf = try_dec_u64_slice(&rx_l[0], lift_slice_len).ok_or_else(|| FountainError::CommitteeAbort { stage: "malformed input lift frame from dealer" })?;
             let mut cur = 0usize;
             for r in 0..t {
                 for b in 0..blocks_k {
@@ -2029,9 +2077,11 @@ impl ShareFountainBonsaiExecutor {
             }
             // Partial Galois key `ksk_b_me[ell] = -ksk_a[ell] * s_me + e_ell + z^ell * tau_5(s_me)`
             let s_t5 = tau_stream(5, &s_me_q);
+            let mut s_me_hat = s_me_q.clone();
+            ntt.fwd(&mut s_me_hat);
             let mut g_pow = 1u64;
             for ell_idx in 0..stream_params.ell {
-                let prod = ntt.mul_with_ntt(&ksk_a_ntt[ell_idx], &s_me_q);
+                let prod = ntt.mul_ntt_pair(&ksk_a_ntt[ell_idx], &s_me_hat);
                 for c in 0..n_rlwe {
                     let e_c = mod_from_i128(rng.next_cbd(4) as i128, Q_STREAM);
                     let val = add_qstream(
@@ -2051,8 +2101,8 @@ impl ShareFountainBonsaiExecutor {
             &[nx, pv],
             Traffic::Online,
         );
-        let rx_uk_nx = dec_u64_slice(&rx_uk[0], u_slice_len + ksk_len);
-        let rx_uk_pv = dec_u64_slice(&rx_uk[1], u_slice_len + ksk_len);
+        let rx_uk_nx = try_dec_u64_slice(&rx_uk[0], u_slice_len + ksk_len).ok_or_else(|| FountainError::CommitteeAbort { stage: "malformed RLWE secret/KSK share frame from next custodian" })?;
+        let rx_uk_pv = try_dec_u64_slice(&rx_uk[1], u_slice_len + ksk_len).ok_or_else(|| FountainError::CommitteeAbort { stage: "malformed RLWE secret/KSK share frame from previous custodian" })?;
 
         let mut u_cur = 0usize;
         for r in 0..t {
@@ -2130,8 +2180,8 @@ impl ShareFountainBonsaiExecutor {
             &[nx, pv],
             Traffic::Online,
         );
-        let rx_pre_nx = dec_u64_slice(&rx_pre[0], pre_slice_len);
-        let rx_pre_pv = dec_u64_slice(&rx_pre[1], pre_slice_len);
+        let rx_pre_nx = try_dec_u64_slice(&rx_pre[0], pre_slice_len).ok_or_else(|| FountainError::CommitteeAbort { stage: "malformed query preproc share frame from next custodian" })?;
+        let rx_pre_pv = try_dec_u64_slice(&rx_pre[1], pre_slice_len).ok_or_else(|| FountainError::CommitteeAbort { stage: "malformed query preproc share frame from previous custodian" })?;
 
         let mut p_cur = 0usize;
         for r in 0..t {
@@ -2164,7 +2214,7 @@ impl ShareFountainBonsaiExecutor {
                 let neg_sa_linv = apply_l_inv_qstream(&neg_sa, &proj.signs, &gain_one, desc.hadamard_block);
                 let ell_h = &ctx_q.l_to_alpha[h];
                 for b in 0..blocks_k {
-                    let q_bh = mod_dot(ell_h, &neg_sa_linv[b * l_pack..(b + 1) * l_pack], Q_STREAM);
+                    let q_bh = dot_qstream(ell_h, &neg_sa_linv[b * l_pack..(b + 1) * l_pack]);
                     let term = add_qstream(
                         add_qstream(mul_qstream(delta_q, sh_x_q[r][b][lh]), q_bh),
                         add_qstream(my_e_d[r][b][lh], my_z_2d[r][b][lh]),
@@ -2183,8 +2233,8 @@ impl ShareFountainBonsaiExecutor {
             &[nx, pv],
             Traffic::Online,
         );
-        let q_nx = dec_u64_slice(&rx_q[0], qmsg_len);
-        let q_pv = dec_u64_slice(&rx_q[1], qmsg_len);
+        let q_nx = try_dec_u64_slice(&rx_q[0], qmsg_len).ok_or_else(|| FountainError::CommitteeAbort { stage: "malformed fused query share frame from next custodian" })?;
+        let q_pv = try_dec_u64_slice(&rx_q[1], qmsg_len).ok_or_else(|| FountainError::CommitteeAbort { stage: "malformed fused query share frame from previous custodian" })?;
         let mut party_q: [Vec<u64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
         party_q[me] = my_qmsgs;
         party_q[nx] = q_nx;
@@ -2317,7 +2367,7 @@ impl ShareFountainBonsaiExecutor {
             );
         } else {
             let rx_dec = p.net.exchange(vec![], &[2], Traffic::Online);
-            let dec_flat = dec_u64_slice(&rx_dec[0], dec_slice_len);
+            let dec_flat = try_dec_u64_slice(&rx_dec[0], dec_slice_len).ok_or_else(|| FountainError::CommitteeAbort { stage: "malformed BFV decrypt mask frame from dealer" })?;
             let mut cur = 0usize;
             for r in 0..t {
                 for blk in 0..blocks_out {
@@ -2345,27 +2395,30 @@ impl ShareFountainBonsaiExecutor {
         let shift_bstar = mul_qstream(delta_q, 1u64 << (bfv.k_msg - 2));
         let king_len = t * blocks_out * t_eff;
         let mut my_to_king = vec![0u64; king_len];
+        let mut u_hat = vec![0u64; n_rlwe];
         for r in 0..t {
             for lh in 0..t_eff {
                 let h = my_start + lh;
-                let u_conj = tau_neg1_qstream(&holder_u[r][lh]);
+                // Compute forward NTT of holder_u ONCE outside the RLWE block loop; tau_{-1} is reverse in NTT domain!
+                u_hat.copy_from_slice(&holder_u[r][lh]);
+                ntt.fwd(&mut u_hat);
+                let ell_h = &ctx_q.l_to_alpha[h];
                 for jb in 0..n_rlwe_blocks {
-                    let p1 = ntt.mul_with_ntt(&a1_ntt[jb], &holder_u[r][lh]);
-                    let p2 = ntt.mul_with_ntt(&a2_ntt[jb], &u_conj);
+                    let p_total = ntt.decrypt_phase_pair(&a1_ntt[jb], &a2_ntt[jb], &u_hat);
                     let blk_start = (jb * n_rlwe) / l_pack;
                     let blk_end = ((jb + 1) * n_rlwe / l_pack).min(blocks_out);
                     for blk in blk_start..blk_end {
                         let coeff_off = (blk * l_pack) - jb * n_rlwe;
                         let col_off = r * n_cols + blk * l_pack;
-                        let b_shifted: Vec<u64> = (0..l_pack)
-                            .map(|s| add_qstream(resp.b_star[col_off + s], shift_bstar))
-                            .collect();
-                        let b_packed_h = mod_dot(&ctx_q.l_to_alpha[h], &b_shifted, Q_STREAM);
-                        let p_sum: Vec<u64> = (0..l_pack)
-                            .map(|s| add_qstream(p1[coeff_off + s], p2[coeff_off + s]))
-                            .collect();
-                        let p_packed_h = mod_dot(&ctx_q.l_to_alpha[h], &p_sum, Q_STREAM);
-                        let phase_h = add_qstream(b_packed_h, p_packed_h);
+                        // Fused zero-allocation linear dot product of `b_star + shift_bstar + p_total`.
+                        let mut phase_h = 0u64;
+                        for s in 0..l_pack {
+                            let val = add_qstream(
+                                add_qstream(resp.b_star[col_off + s], shift_bstar),
+                                p_total[coeff_off + s],
+                            );
+                            phase_h = add_qstream(phase_h, mul_qstream(ell_h[s], val));
+                        }
                         let idx = (r * blocks_out + blk) * t_eff + lh;
                         my_to_king[idx] = add_qstream(phase_h, sh_mask_q[r][blk][lh]);
                     }
@@ -2589,9 +2642,13 @@ impl ShareFountainBonsaiExecutor {
         } else {
             let rx_u = p.net.exchange(vec![], &[2], Traffic::Online);
             let zm_bytes = out_len * 16;
-            let got_u = dec_zm_slice(&rx_u[0][0..zm_bytes], out_len);
-            let got_um = dec_zm_slice(&rx_u[0][zm_bytes..2 * zm_bytes], out_len);
-            m2_share = dec_u64_slice(&rx_u[0][2 * zm_bytes..], out_len);
+            let expect_bytes = 2 * zm_bytes + out_len * 8;
+            if rx_u[0].len() != expect_bytes {
+                return Err(FountainError::CommitteeAbort { stage: "malformed output conversion mask frame from dealer" });
+            }
+            let got_u = try_dec_zm_slice(&rx_u[0][0..zm_bytes], out_len).ok_or_else(|| FountainError::CommitteeAbort { stage: "malformed output Zm mask slice" })?;
+            let got_um = try_dec_zm_slice(&rx_u[0][zm_bytes..2 * zm_bytes], out_len).ok_or_else(|| FountainError::CommitteeAbort { stage: "malformed output Zm msb mask slice" })?;
+            m2_share = try_dec_u64_slice(&rx_u[0][2 * zm_bytes..], out_len).ok_or_else(|| FountainError::CommitteeAbort { stage: "malformed output M61 mask slice" })?;
             if me == 0 {
                 u_a_zm = got_u;
                 um_a_zm = got_um;
@@ -2613,7 +2670,7 @@ impl ShareFountainBonsaiExecutor {
                 .map(|i| m61_add(m61_add(y_out_m61[i], 1u64 << 59), m2_share[i]))
                 .collect();
             let rx = p.net.exchange(vec![(1, enc_u64_slice(&v0))], &[1], Traffic::Online);
-            let v1 = dec_u64_slice(&rx[0], out_len);
+            let v1 = try_dec_u64_slice(&rx[0], out_len).ok_or_else(|| FountainError::CommitteeAbort { stage: "malformed output opening frame from evaluator 1" })?;
             let v: Vec<u64> = (0..out_len).map(|i| m61_add(v0[i], v1[i])).collect();
             let vi: Vec<i128> = v.iter().map(|&x| x as i128).collect();
             let vbmi: Vec<i128> = v.iter().map(|&x| (1 - ((x >> 60) & 1)) as i128).collect();
@@ -2623,7 +2680,7 @@ impl ShareFountainBonsaiExecutor {
                 .map(|i| m61_add(y_out_m61[i], m2_share[i]))
                 .collect();
             let rx = p.net.exchange(vec![(0, enc_u64_slice(&v1))], &[0], Traffic::Online);
-            let v0 = dec_u64_slice(&rx[0], out_len);
+            let v0 = try_dec_u64_slice(&rx[0], out_len).ok_or_else(|| FountainError::CommitteeAbort { stage: "malformed output opening frame from evaluator 0" })?;
             let v: Vec<u64> = (0..out_len).map(|i| m61_add(v0[i], v1[i])).collect();
             let vi: Vec<i128> = v.iter().map(|&x| x as i128).collect();
             let vbmi: Vec<i128> = v.iter().map(|&x| (1 - ((x >> 60) & 1)) as i128).collect();

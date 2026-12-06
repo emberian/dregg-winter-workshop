@@ -195,14 +195,19 @@ where
 /// `scale_shift` right-shifts each `proj.q` group scale (rounding to nearest) before reduction mod `q` so the
 /// accumulated signed product fits strictly inside `(-q/2, q/2)` for smaller moduli such as `M31`.
 pub fn ternary_matvec_mod_q(proj: &ProjR, x_q: &[u64], t: usize, q: u64, scale_shift: u32) -> Vec<u64> {
+    const M61_MOD: u64 = (1u64 << 61) - 1;
     let (n, k) = (proj.n, proj.k);
     assert_eq!(x_q.len(), t * k);
     assert_eq!(k % GROUP, 0);
     let ng = k / GROUP;
     let qi = q as i128;
+    let qu = q as u128;
     let half = if scale_shift > 0 { 1i128 << (scale_shift - 1) } else { 0 };
+    let is_m61 = q == M61_MOD;
+    let can_lazy_u128 = q < (1u64 << 61);
     let mut out = vec![0u64; t * n];
     let mut row_codes = vec![0i8; k];
+    let mut qs_mod = vec![0u64; ng];
     for row in 0..n {
         match &proj.codes {
             Codes::I8(c) => row_codes.copy_from_slice(&c[row * k..(row + 1) * k]),
@@ -210,37 +215,88 @@ pub fn ternary_matvec_mod_q(proj: &ProjR, x_q: &[u64], t: usize, q: u64, scale_s
                 let wpr = k / 16;
                 let rw = &words[row * wpr..(row + 1) * wpr];
                 for (wi, &w) in rw.iter().enumerate() {
+                    let base = wi * 16;
                     for s in 0..16 {
-                        row_codes[wi * 16 + s] = ((w >> (2 * s)) & 3) as i8 - 1;
+                        row_codes[base + s] = (((w >> (2 * s)) & 3) as i8).wrapping_sub(1);
                     }
                 }
             }
         }
+        // Hoist group-scale reduction out of the token loop.
+        for g in 0..ng {
+            let qraw = proj.q[row * ng + g];
+            let qs = if scale_shift == 0 {
+                qraw
+            } else if qraw >= 0 {
+                (qraw + half) >> scale_shift
+            } else {
+                -((-qraw + half) >> scale_shift)
+            };
+            qs_mod[g] = qs.rem_euclid(qi) as u64;
+        }
         for r in 0..t {
             let xr = &x_q[r * k..(r + 1) * k];
-            let mut acc: i128 = 0;
-            for g in 0..ng {
-                let qraw = proj.q[row * ng + g];
-                let qs = if scale_shift == 0 {
-                    qraw
-                } else if qraw >= 0 {
-                    (qraw + half) >> scale_shift
-                } else {
-                    -((-qraw + half) >> scale_shift)
-                };
-                let mut gsum: i128 = 0;
-                let base = g * GROUP;
-                for j in 0..GROUP {
-                    let c = row_codes[base + j];
-                    if c > 0 {
-                        gsum += xr[base + j] as i128;
-                    } else if c < 0 {
-                        gsum -= xr[base + j] as i128;
+            if is_m61 {
+                let mut acc = 0u128;
+                let mut res = 0u64;
+                for g in 0..ng {
+                    let base = g * GROUP;
+                    let mut gsum = 0i128;
+                    for j in 0..GROUP {
+                        gsum = gsum.wrapping_add((row_codes[base + j] as i128).wrapping_mul(xr[base + j] as i128));
+                    }
+                    // Branchless reduction mod M61 for |gsum| <= 128 * M61 < 2^68.
+                    let u = gsum.wrapping_add(128 * (M61_MOD as i128)) as u128;
+                    let lo = (u as u64) & M61_MOD;
+                    let hi = (u >> 61) as u64;
+                    let s = lo.wrapping_add(hi);
+                    let gm = if s >= M61_MOD { s.wrapping_sub(M61_MOD) } else { s };
+                    acc = acc.wrapping_add((qs_mod[g] as u128).wrapping_mul(gm as u128));
+                    if g % 32 == 31 || g + 1 == ng {
+                        // Fold u128 (< 2^127) mod M61
+                        let a0 = (acc as u64) & M61_MOD;
+                        let mid = ((acc >> 61) as u64) & M61_MOD;
+                        let top = (acc >> 122) as u64;
+                        let mut f = a0.wrapping_add(mid).wrapping_add(top);
+                        f = (f & M61_MOD).wrapping_add(f >> 61);
+                        if f >= M61_MOD {
+                            f = f.wrapping_sub(M61_MOD);
+                        }
+                        let sum = res.wrapping_add(f);
+                        res = if sum >= M61_MOD { sum.wrapping_sub(M61_MOD) } else { sum };
+                        acc = 0;
                     }
                 }
-                acc = (acc + qs.rem_euclid(qi) * gsum.rem_euclid(qi)).rem_euclid(qi);
+                out[r * n + row] = res;
+            } else if can_lazy_u128 {
+                let mut acc = 0u128;
+                let mut res = 0u128;
+                for g in 0..ng {
+                    let base = g * GROUP;
+                    let mut gsum = 0i128;
+                    for j in 0..GROUP {
+                        gsum = gsum.wrapping_add((row_codes[base + j] as i128).wrapping_mul(xr[base + j] as i128));
+                    }
+                    let gm = gsum.rem_euclid(qi) as u128;
+                    acc = acc.wrapping_add((qs_mod[g] as u128).wrapping_mul(gm));
+                    if g % 32 == 31 || g + 1 == ng {
+                        res = (res + (acc % qu)) % qu;
+                        acc = 0;
+                    }
+                }
+                out[r * n + row] = res as u64;
+            } else {
+                let mut acc: i128 = 0;
+                for g in 0..ng {
+                    let base = g * GROUP;
+                    let mut gsum = 0i128;
+                    for j in 0..GROUP {
+                        gsum = gsum.wrapping_add((row_codes[base + j] as i128).wrapping_mul(xr[base + j] as i128));
+                    }
+                    acc = (acc + (qs_mod[g] as i128) * gsum.rem_euclid(qi)).rem_euclid(qi);
+                }
+                out[r * n + row] = acc.rem_euclid(qi) as u64;
             }
-            out[r * n + row] = acc.rem_euclid(qi) as u64;
         }
     }
     out
