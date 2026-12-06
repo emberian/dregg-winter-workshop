@@ -25,8 +25,10 @@ pub struct SprayedBackend<'a> {
 }
 
 impl<'a> SprayedBackend<'a> {
-    pub fn new(weights: &'a QuantWeights, cfg: SprayConfig) -> Self {
-        SprayedBackend { weights, engine: SprayEngine::new(cfg) }
+    /// Construct a **simulated** in-process sprayed backend (client-derived worker keys).
+    /// Production deployments MUST use [`SprayedBackend::with_provider`].
+    pub fn new_simulated(weights: &'a QuantWeights, cfg: SprayConfig) -> Self {
+        SprayedBackend { weights, engine: SprayEngine::new_simulated(cfg) }
     }
     /// Run the strips on the fleet behind `provider` (for instance a `TcpStripPool`).
     pub fn with_provider(weights: &'a QuantWeights, cfg: SprayConfig, provider: Box<dyn FleetProvider>) -> Self {
@@ -63,10 +65,21 @@ pub struct SprayOutsourcer {
 }
 
 impl SprayOutsourcer {
-    /// Holds every `Public` leaf of `prog` (taken from `leaves`) as a weight of the fleet.
-    pub fn from_leaves(prog: &TensorProgram, leaves: &HashMap<NodeId, IMat>, cfg: SprayConfig) -> Result<Self, ProgramError> {
+    /// Holds every `Public` leaf of `prog` (taken from `leaves`) and executes contractions on `provider`.
+    pub fn from_leaves_with_provider(
+        prog: &TensorProgram,
+        leaves: &HashMap<NodeId, IMat>,
+        cfg: SprayConfig,
+        provider: Box<dyn FleetProvider>,
+    ) -> Result<Self, ProgramError> {
         let clear = ClearOutsourcer::from_leaves(prog, leaves)?;
-        Ok(SprayOutsourcer { engine: SprayEngine::new(cfg), weights: clear.into_weights() })
+        Ok(SprayOutsourcer { engine: SprayEngine::with_provider(cfg, provider), weights: clear.into_weights() })
+    }
+
+    /// Holds every `Public` leaf of `prog` (taken from `leaves`) on an in-process **simulated** fleet.
+    pub fn from_leaves_simulated(prog: &TensorProgram, leaves: &HashMap<NodeId, IMat>, cfg: SprayConfig) -> Result<Self, ProgramError> {
+        let clear = ClearOutsourcer::from_leaves(prog, leaves)?;
+        Ok(SprayOutsourcer { engine: SprayEngine::new_simulated(cfg), weights: clear.into_weights() })
     }
 }
 

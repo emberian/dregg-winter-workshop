@@ -39,7 +39,6 @@
 
 pub mod chained_training;
 pub mod coeffects;
-pub mod condenser_slash;
 pub mod dsigc;
 pub mod open_hypergraph;
 pub mod optic_adjoint;
@@ -56,11 +55,6 @@ pub mod zero_copy_parser;
 pub use coeffects::{
     Coeffect, CoeffectError, Usage, WidthGrade, check_hg_coeffects, check_hg_coeffects_default,
     check_region_coeffects, fanout,
-};
-pub use condenser_slash::{
-    CondenserError, CondenserFunction, CondenserProver, CondenserSpec, CondenserStep,
-    CondenserStepProof, CondenserStepReceipt, CondenserStepStatement, Conviction,
-    prove_condenser_step, verify_condenser_step,
 };
 pub use dsigc::{DsigcError, compile_cert};
 pub use optic_shout::{

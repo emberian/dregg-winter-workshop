@@ -139,7 +139,9 @@ fn run() -> Result<(), String> {
             eprintln!("  {:<10} {:>3} strips/layer x {layers} layers, max strip {max} B, {total} B/layer", p.name(), strips);
         }
         if a.backend == "spray" {
-            let cfg = SprayConfig { loss: a.loss, byzantine: a.byzantine, ..SprayConfig::default() };
+            let mut cfg = SprayConfig::default();
+            cfg.loss = a.loss;
+            cfg.byzantine = a.byzantine;
             // Keep the child processes alive until the run is over; dropping kills them.
             let mut _local = None;
             let backend = if a.spawn_local > 0 {
@@ -166,7 +168,7 @@ fn run() -> Result<(), String> {
                 eprintln!("connected to {} workers", pool.len());
                 SprayedBackend::with_provider(&qw, cfg, Box::new(pool))
             } else {
-                SprayedBackend::new(&qw, cfg)
+                SprayedBackend::new_simulated(&qw, cfg)
             };
             let mut lin = QuantLinear { weights: &qw, backend };
             let r = if a.spec_draft > 0 {

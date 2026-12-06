@@ -165,7 +165,11 @@ mod tests {
     use dragons_breath_core::security::SecurityTier;
 
     fn cfg() -> SprayConfig {
-        SprayConfig { tier: SecurityTier::TestFast, loss: 0.25, byzantine: 0.10, ..Default::default() }
+        let mut c = SprayConfig::default();
+        c.tier = SecurityTier::TestFast;
+        c.loss = 0.25;
+        c.byzantine = 0.10;
+        c
     }
 
     #[test]
@@ -232,7 +236,7 @@ mod tests {
         let want = reference(&core, &qw, &prompt, n);
 
         // Token-by-token through the sprayed fleet.
-        let mut seq = QuantLinear { weights: &qw, backend: SprayedBackend::new(&qw, cfg()) };
+        let mut seq = QuantLinear { weights: &qw, backend: SprayedBackend::new_simulated(&qw, cfg()) };
         let seq_ids = core.generate(&mut seq, &prompt, n, &[], |_, _| {}).unwrap();
         assert_eq!(seq_ids, want);
         let seq_calls = seq.backend.stats().calls;
@@ -241,7 +245,7 @@ mod tests {
         let mut script = want.clone();
         let wrong_at = 6;
         script[wrong_at] = (want[wrong_at] + 1) % core.cfg.vocab as u32;
-        let mut spec = QuantLinear { weights: &qw, backend: SprayedBackend::new(&qw, cfg()) };
+        let mut spec = QuantLinear { weights: &qw, backend: SprayedBackend::new_simulated(&qw, cfg()) };
         let mut drafter = ScriptedDrafter { prompt_len: prompt.len(), script };
         let (ids, st) = speculative_sprayed_generate(&core, &mut spec, &prompt, n, &[], 8, &mut drafter, |_| {}).unwrap();
         assert_eq!(ids, want, "the wrong draft token was replaced by the target token");

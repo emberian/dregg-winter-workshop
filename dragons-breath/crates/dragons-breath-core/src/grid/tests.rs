@@ -52,6 +52,7 @@ impl RowCode for ClearRows {
 /// fixed set poisons whatever it signs.
 struct Fleet {
     strips: Vec<Mat>,
+    strip_digests: Vec<[u8; 32]>,
     keys: Vec<SigningKey>,
     byzantine: BTreeSet<u32>,
     straggle_permille: u64,
@@ -63,6 +64,7 @@ struct Fleet {
 impl Fleet {
     fn new(w: &Mat, fountain: &ColumnFountain, n: usize, straggle_permille: u64, byz: &[u32]) -> (Fleet, BTreeMap<u32, VerifyingKey>) {
         let strips: Vec<Mat> = (0..n as u32).map(|t| fountain.strip_for(w, t)).collect();
+        let strip_digests: Vec<[u8; 32]> = strips.iter().map(strip_digest).collect();
         let keys: Vec<SigningKey> = (0..n)
             .map(|i| {
                 let mut seed = [0x42u8; 32];
@@ -73,6 +75,7 @@ impl Fleet {
         let workers = keys.iter().enumerate().map(|(i, k)| (i as u32, k.verifying_key())).collect();
         let fleet = Fleet {
             strips,
+            strip_digests,
             keys,
             byzantine: byz.iter().copied().collect(),
             straggle_permille,
@@ -106,7 +109,13 @@ impl StripDevice for Fleet {
                 *v = fadd(*v, self.rng.m31_nonzero());
             }
         }
-        let signed = SignedResponse::sign(task, context, &a, &self.keys[task as usize]);
+        let signed = SignedResponse::sign(
+            task,
+            context,
+            self.strip_digests[task as usize],
+            &a,
+            &self.keys[task as usize],
+        );
         self.busy += t0.elapsed();
         Some(signed)
     }
@@ -265,4 +274,95 @@ fn grid_with_real_sprayer_everyday80() {
     let out = grid.run(&mut sp, &ids, &mut fleet).expect("grid run");
     assert_eq!(out.output, matmul(&xin, &w));
     assert!(out.failed.is_empty());
+}
+
+#[test]
+fn disjoint_cluster_routing_gives_full_shannon_entropy_and_blocks_over_budget_leak() {
+    use crate::column_fountain::StripSparkHint;
+    use crate::field::{finv, fmul, fsub};
+    use crate::raa::WeightHint;
+    use crate::security::{Params, SecurityTier};
+    use crate::spray::Sprayer;
+
+    // `k_rows = 4, ramp_t = 2`, weightless Cauchy ramp over `M31`:
+    // - Broadcasting all `6` droplets to 1 worker leaks `4/4` rows (`collusion_leak_dims == 4`).
+    // - Disjoint cluster routing (`6` clusters of `4` workers = `24` tasks, `1` droplet/worker) leaks `0/4`
+    //   and admits an explicit 1-to-1 mask bijection mapping `X_1` to ANY candidate `X_2`!
+    let (k_in, n_cols, strips, k_rows, ramp_t) = (16usize, 16usize, 2usize, 4usize, 2usize);
+    let mut rng = Xof::new(&[b"grid-shannon-entropy"]);
+    let w = Mat::rand(k_in, n_cols, &mut rng);
+    let x1 = Mat::rand(k_rows, k_in, &mut rng);
+    let x2 = Mat::rand(k_rows, k_in, &mut rng);
+    assert_ne!(x1, x2);
+
+    let mut params = Params::new(SecurityTier::TestFast, k_in, k_rows, ramp_t).unwrap();
+    params.noise_weight = 0;
+    let hint = WeightHint::new(w.clone(), &params, &[0x21u8; 32]);
+    let fountain = ColumnFountain::new(k_in, n_cols, strips).unwrap();
+    let spark = StripSparkHint::new(&w, &fountain, &[0x22u8; 32]);
+
+    let n_workers = 24;
+    let (mut fleet, workers) = Fleet::new(&w, &fountain, n_workers, 0, &[5, 19]);
+    let clusters = Grid2D::partition_disjoint_clusters(n_workers, 6);
+    let grid = Grid2D::new_clustered(fountain, clusters, 1, ramp_t, spark, workers).unwrap();
+
+    // 1. Refuse over-budget droplet batch (`6 * 2 + 1 = 13` droplets across `6` clusters -> `3 > ramp_t = 2`).
+    let mut sp_over = Sprayer::new(&params, &hint, &[0x31u8; 32], &x1, b"over");
+    let over_ids: Vec<u64> = (0..13).collect();
+    assert!(matches!(
+        grid.run(&mut sp_over, &over_ids, &mut fleet),
+        Err(GridError::PrivacyBudgetExceeded { per_cluster: 3, limit: 2 })
+    ));
+
+    // 2. Disjoint cluster run (`ids = 0..6`, `1` droplet per cluster -> `1 < ramp_t = 2`):
+    let ids: Vec<u64> = (0..6).collect();
+    let mut sp = Sprayer::new(&params, &hint, &[0x41u8; 32], &x1, b"disjoint");
+
+    // Contrast: broadcasting all `6` droplets to one worker leaks ALL `4` blocks (`collusion_leak_dims == 4`)!
+    assert_eq!(sp.collusion_leak_dims(&ids), k_rows);
+
+    let views = grid.worker_droplet_views(&ids);
+    for (&worker, w_ids) in &views {
+        assert_eq!(w_ids.len(), 1, "worker {worker} receives strictly 1 droplet");
+        assert_eq!(sp.collusion_leak_dims(w_ids), 0, "worker {worker} has full Shannon entropy over X");
+    }
+
+    // Explicit adversarial reconstruction test: given Worker 0's observed query `q_0 = X_0 + c_{0,0} R_0 + c_{0,1} R_1`
+    // (and even colluding with Worker 1's `q_1 = X_1 + c_{1,0} R_0 + c_{1,1} R_1`, `2 == ramp_t` droplets!),
+    // construct exact masks `(R'_0, R'_1)` under alternative secret `x2` that produce the IDENTICAL queries `(q_0, q_1)`!
+    let mut sp_probe = Sprayer::new(&params, &hint, &[0x41u8; 32], &x1, b"disjoint");
+    let (_, c0) = sp_probe.coefficients(0);
+    let (_, c1) = sp_probe.coefficients(1);
+    let q0 = sp_probe.droplet(0).query;
+    let q1 = sp_probe.droplet(1).query;
+    // Invert the 2x2 Cauchy block `[c0; c1]` to solve `c_{0,0} R'_0 + c_{0,1} R'_1 = q_0 - x2[0]`
+    // and `c_{1,0} R'_0 + c_{1,1} R'_1 = q_1 - x2[1]`:
+    let det = fsub(fmul(c0[0], c1[1]), fmul(c0[1], c1[0]));
+    assert_ne!(det, 0, "Cauchy 2x2 submatrix is invertible");
+    let inv_det = finv(det);
+    let mut rhs0 = q0.clone();
+    rhs0.sub_assign(&x2.rows(0, 1));
+    let mut rhs1 = q1.clone();
+    rhs1.sub_assign(&x2.rows(1, 2));
+    let mut r0_alt = Mat::zeros(1, k_in);
+    let mut r1_alt = Mat::zeros(1, k_in);
+    for j in 0..k_in {
+        r0_alt.d[j] = fmul(fsub(fmul(c1[1], rhs0.d[j]), fmul(c0[1], rhs1.d[j])), inv_det);
+        r1_alt.d[j] = fmul(fsub(fmul(c0[0], rhs1.d[j]), fmul(c1[0], rhs0.d[j])), inv_det);
+    }
+    let mut recon_q0 = x2.rows(0, 1);
+    recon_q0.axpy(c0[0], &r0_alt);
+    recon_q0.axpy(c0[1], &r1_alt);
+    let mut recon_q1 = x2.rows(1, 2);
+    recon_q1.axpy(c1[0], &r0_alt);
+    recon_q1.axpy(c1[1], &r1_alt);
+    assert_eq!(recon_q0, q0, "any candidate X_2 explains Worker 0's query with equal probability p^(-2K)");
+    assert_eq!(recon_q1, q1, "any candidate X_2 explains colluding Workers {{0,1}}'s joint view");
+
+    // And the full grid run recovers `x1 * w` bit-exactly while convicting the 2 Byzantine tasks (`5, 19`).
+    let out = grid.run(&mut sp, &ids, &mut fleet).expect("clustered grid run");
+    assert_eq!(out.output, matmul(&x1, &w));
+    assert!(out.failed.is_empty());
+    let blamed: BTreeSet<u32> = out.droplets.iter().flat_map(|d| d.bad.iter().map(|b| b.task)).collect();
+    assert_eq!(blamed, BTreeSet::from([5, 19]));
 }

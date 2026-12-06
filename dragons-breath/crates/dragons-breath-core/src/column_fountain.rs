@@ -25,6 +25,7 @@ use alloc::vec::Vec;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha3::digest::{ExtendableOutput, Update, XofReader};
 use sha3::Shake256;
+use zeroize::Zeroize;
 
 // ---------------------------------------------------------------------------------------------
 // Reed-Solomon decoding over arbitrary distinct nonzero points
@@ -154,6 +155,52 @@ impl Interp {
         }
         Interp { by_degree }
     }
+
+    /// Direct Lagrange erasure interpolation of `strips` matrix coefficients from `strips` verified
+    /// worker responses at `xs` (`xs.len() == strips == responses.len()`).
+    fn decode_strips(xs: &[u32], responses: &[&Mat], n_cols: usize) -> Mat {
+        let strips = xs.len();
+        debug_assert_eq!(responses.len(), strips);
+        let (r, width) = (responses[0].r, responses[0].c);
+        debug_assert_eq!(strips * width, n_cols);
+        let interp = Interp::new(xs);
+        let mut product = Mat::zeros(r, n_cols);
+        let mut col_vals = vec![0u32; strips];
+        for row in 0..r {
+            let out_row = product.row_mut(row);
+            for c in 0..width {
+                let flat = row * width + c;
+                for u in 0..strips {
+                    col_vals[u] = responses[u].d[flat];
+                }
+                for s in 0..strips {
+                    out_row[s * width + c] = dot(&interp.by_degree[s * strips..(s + 1) * strips], &col_vals);
+                }
+            }
+        }
+        product
+    }
+}
+
+/// Barycentric Lagrange weights `lambda_u(gamma) = prod_{v != u} (gamma - xs[v]) / (xs[u] - xs[v])`
+/// for distinct `xs` and `gamma` not in `xs`.
+pub fn lagrange_eval_weights(xs: &[u32], gamma: u32) -> Vec<u32> {
+    let d = xs.len();
+    let mut num_all = 1u32;
+    for &x in xs {
+        num_all = fmul(num_all, fsub(gamma, x));
+    }
+    (0..d)
+        .map(|u| {
+            let mut den = fsub(gamma, xs[u]);
+            for (v, &xv) in xs.iter().enumerate() {
+                if u != v {
+                    den = fmul(den, fsub(xs[u], xv));
+                }
+            }
+            fmul(num_all, finv(den))
+        })
+        .collect()
 }
 
 /// A Reed-Solomon code of dimension `dim` over the received evaluation points, with a decoding
@@ -354,8 +401,14 @@ pub fn task_point(task: u32) -> u32 {
 pub enum FountainError {
     /// `n_cols` is not a multiple of the strip count, or a dimension is zero.
     Shape,
-    /// Fewer answers than `strips + 2 * e`.
+    /// Fewer answers than `strips + 2 * e` (or fewer than `strips` verified honest answers).
     Stall { have: usize, need: usize },
+    /// Post-commitment Freivalds convicted `bad` liars, leaving fewer than `strips` honest answers.
+    StallAfterBlame { have: usize, need: usize, bad: Vec<Blame> },
+    /// Post-commitment `SRPM3 Remark 2` 2-gamma evaluation check failed without localized blame.
+    PostCommitCheckFailed,
+    /// A generated blame certificate failed direct `verify_against_strip` verification.
+    InvalidBlame,
     Decode(ColumnFailure),
 }
 
@@ -472,18 +525,476 @@ impl ColumnFountain {
             .collect();
         Ok(StripDecode { product, bad })
     }
+
+    /// Evaluate the coded strip `C_gamma = sum_{s=0}^{B-1} gamma^s W_s` at an arbitrary field point `gamma`.
+    pub fn strip_at_point(&self, w: &Mat, gamma: u32) -> Mat {
+        assert_eq!((w.r, w.c), (self.k, self.n_cols));
+        let width = self.width();
+        let pows: Vec<u32> = (0..self.strips).map(|s| fpow(gamma, s as u64)).collect();
+        let mut out = Mat::zeros(self.k, width);
+        let mut acc = vec![0u64; width];
+        for i in 0..self.k {
+            acc.iter_mut().for_each(|v| *v = 0);
+            let row = w.row(i);
+            for (s, &p) in pows.iter().enumerate() {
+                for (slot, &wv) in acc.iter_mut().zip(&row[s * width..(s + 1) * width]) {
+                    *slot += p as u64 * wv as u64;
+                    if *slot >= 1 << 63 {
+                        *slot = fred(*slot) as u64;
+                    }
+                }
+            }
+            for (o, &v) in out.row_mut(i).iter_mut().zip(&acc) {
+                *o = fred(v);
+            }
+        }
+        out
+    }
+
+    /// `SRPM3 Remark 2` post-commitment 2-`gamma` + 2-probe Freivalds verification and beyond-Singleton
+    /// erasure interpolation against a client-private [`StripSparkHint`] (`W_s * bank`).
+    ///
+    /// * Draws `gamma_1, gamma_2 <- F_{M31}^*` and 2 fresh bank-mixed probes `nu_1, nu_2` via `BLAKE3`
+    ///   **strictly AFTER** all worker `SignedResponse`s are collected and committed.
+    /// * Verifies each worker individually with `2^-62` soundness (`0` honest workers EVER framed!).
+    /// * Drops all `a` convicted liars and interpolates directly from any `B = K_deg + 1` remaining
+    ///   honest responses (`n_resp - a >= B`, `2x` beyond the half-distance Singleton bound!).
+    pub fn decode_postcommit_freivalds(
+        &self,
+        query: &Mat,
+        spark: &StripSparkHint,
+        context: &[u8; 32],
+        post_commit_entropy: &[u8; 32],
+        responses: &[SignedResponse],
+    ) -> Result<StripDecode, FountainError> {
+        let width = self.width();
+        if query.c != self.k
+            || spark.k != self.k
+            || spark.strips != self.strips
+            || spark.width != width
+        {
+            return Err(FountainError::Shape);
+        }
+        if responses.len() < self.strips {
+            return Err(FountainError::Stall { have: responses.len(), need: self.strips });
+        }
+        let rows = query.r;
+        let mut seen = BTreeSet::new();
+        let mut points = Vec::with_capacity(responses.len());
+        for r in responses {
+            if r.rows as usize != rows
+                || r.cols as usize != width
+                || r.values.len() != rows * width
+                || r.task >= P - 1
+                || !seen.insert(r.task)
+                || r.values.iter().any(|&v| v >= P)
+            {
+                return Err(FountainError::Shape);
+            }
+            points.push(task_point(r.task));
+        }
+
+        let (gammas, mix_seed) =
+            post_commit_challenges(context, post_commit_entropy, &spark.probe_seed, responses, &points);
+        let ([nu0, nu1], [u0, u1]) = spark.sample_two_probes(&mix_seed);
+
+        // Precompute expected strip probe scalars `v[p][row * B + s] = <q_row, W_s * nu_p>`.
+        let mut v0 = vec![0u32; rows * self.strips];
+        let mut v1 = vec![0u32; rows * self.strips];
+        for row in 0..rows {
+            let q_row = query.row(row);
+            for s in 0..self.strips {
+                v0[row * self.strips + s] = dot(q_row, &u0[s]);
+                v1[row * self.strips + s] = dot(q_row, &u1[s]);
+            }
+        }
+
+        let mut verified_pts = Vec::with_capacity(responses.len());
+        let mut verified_mats = Vec::with_capacity(responses.len());
+        let mut bad_candidates: Vec<(u32, usize, usize)> = Vec::new();
+
+        for (idx, (resp, &beta)) in responses.iter().zip(&points).enumerate() {
+            let mat = resp.to_mat();
+            let mut failed_row = None;
+            for row in 0..rows {
+                let y_row = mat.row(row);
+                let lhs0 = dot(y_row, &nu0);
+                let rhs0 = eval_poly(&v0[row * self.strips..(row + 1) * self.strips], beta);
+                if lhs0 != rhs0 {
+                    failed_row = Some(row);
+                    break;
+                }
+                let lhs1 = dot(y_row, &nu1);
+                let rhs1 = eval_poly(&v1[row * self.strips..(row + 1) * self.strips], beta);
+                if lhs1 != rhs1 {
+                    failed_row = Some(row);
+                    break;
+                }
+            }
+            if let Some(row) = failed_row {
+                bad_candidates.push((resp.task, idx, row));
+            } else {
+                verified_pts.push(beta);
+                verified_mats.push(mat);
+            }
+        }
+
+        if verified_mats.len() < self.strips {
+            let bad = bad_candidates
+                .into_iter()
+                .map(|(task, index, row)| Blame { task, index, flat: row * width })
+                .collect();
+            return Err(FountainError::StallAfterBlame {
+                have: verified_mats.len(),
+                need: self.strips,
+                bad,
+            });
+        }
+
+        // `SRPM3 Remark 2` post-commitment 2-gamma check over the chosen `B` interpolation responses.
+        let chosen_pts = &verified_pts[..self.strips];
+        for (probe_idx, &gamma) in gammas.iter().enumerate() {
+            let (nu, v_exp) = if probe_idx == 0 { (&nu0, &v0) } else { (&nu1, &v1) };
+            let lambdas = lagrange_eval_weights(chosen_pts, gamma);
+            for row in 0..rows {
+                let mut interp_gamma = 0u32;
+                for u in 0..self.strips {
+                    let y_nu = dot(verified_mats[u].row(row), nu);
+                    interp_gamma = fadd(interp_gamma, fmul(lambdas[u], y_nu));
+                }
+                let want_gamma = eval_poly(&v_exp[row * self.strips..(row + 1) * self.strips], gamma);
+                if interp_gamma != want_gamma {
+                    return Err(FountainError::PostCommitCheckFailed);
+                }
+            }
+        }
+
+        // Pinpoint the exact corrupted flattened entry `(row * width + col)` for every convicted
+        // worker by interpolating the verified honest strip response at `beta = task_point(task)`.
+        let mut bad = Vec::with_capacity(bad_candidates.len());
+        for (task, index, failed_row) in bad_candidates {
+            let resp = &responses[index];
+            let beta = task_point(task);
+            let lambdas = lagrange_eval_weights(chosen_pts, beta);
+            let mut exact_flat = None;
+            for col in 0..width {
+                let mut honest_val = 0u32;
+                for u in 0..self.strips {
+                    honest_val = fadd(honest_val, fmul(lambdas[u], verified_mats[u].at(failed_row, col)));
+                }
+                let flat = failed_row * width + col;
+                if resp.values[flat] != honest_val {
+                    exact_flat = Some(flat);
+                    break;
+                }
+            }
+            if exact_flat.is_none() {
+                'scan: for row in 0..rows {
+                    for col in 0..width {
+                        let mut honest_val = 0u32;
+                        for u in 0..self.strips {
+                            honest_val = fadd(honest_val, fmul(lambdas[u], verified_mats[u].at(row, col)));
+                        }
+                        let flat = row * width + col;
+                        if resp.values[flat] != honest_val {
+                            exact_flat = Some(flat);
+                            break 'scan;
+                        }
+                    }
+                }
+            }
+            let flat = exact_flat.ok_or(FountainError::InvalidBlame)?;
+            bad.push(Blame { task, index, flat });
+        }
+
+        let refs: Vec<&Mat> = verified_mats[..self.strips].iter().collect();
+        let product = Interp::decode_strips(chosen_pts, &refs, self.n_cols);
+        Ok(StripDecode { product, bad })
+    }
+
+    /// Direct `SRPM3 Remark 2` post-commitment 2-`gamma` coordinator check (`BLAKE3` Fiat-Shamir over
+    /// all committed `responses`, evaluating `q * C_{gamma_1}` and `q * C_{gamma_2}` strictly post-commitment
+    /// without a precomputed hint).
+    pub fn verify_srpm3_postcommit_gammas(
+        &self,
+        query: &Mat,
+        w: &Mat,
+        context: &[u8; 32],
+        post_commit_entropy: &[u8; 32],
+        responses: &[SignedResponse],
+    ) -> Result<StripDecode, FountainError> {
+        let width = self.width();
+        if query.c != self.k || (w.r, w.c) != (self.k, self.n_cols) {
+            return Err(FountainError::Shape);
+        }
+        if responses.len() < self.strips {
+            return Err(FountainError::Stall { have: responses.len(), need: self.strips });
+        }
+        let rows = query.r;
+        let mut points = Vec::with_capacity(responses.len());
+        let mut seen = BTreeSet::new();
+        for r in responses {
+            if r.rows as usize != rows
+                || r.cols as usize != width
+                || r.values.len() != rows * width
+                || r.task >= P - 1
+                || !seen.insert(r.task)
+                || r.values.iter().any(|&v| v >= P)
+            {
+                return Err(FountainError::Shape);
+            }
+            points.push(task_point(r.task));
+        }
+
+        let (gammas, mix_seed) =
+            post_commit_challenges(context, post_commit_entropy, &[0u8; 32], responses, &points);
+        let mats: Vec<Mat> = responses.iter().map(SignedResponse::to_mat).collect();
+
+        // Fast happy-path check at post-commitment `gamma_1, gamma_2` on the first `B` responses.
+        let mut happy_ok = true;
+        let first_pts = &points[..self.strips];
+        for &gamma in &gammas {
+            let lambdas = lagrange_eval_weights(first_pts, gamma);
+            let want = matmul(query, &self.strip_at_point(w, gamma));
+            let mut got = Mat::zeros(rows, width);
+            for u in 0..self.strips {
+                got.axpy(lambdas[u], &mats[u]);
+            }
+            if got != want {
+                happy_ok = false;
+                break;
+            }
+        }
+        if happy_ok && responses.len() == self.strips {
+            let refs: Vec<&Mat> = mats.iter().collect();
+            return Ok(StripDecode {
+                product: Interp::decode_strips(first_pts, &refs, self.n_cols),
+                bad: Vec::new(),
+            });
+        }
+
+        // Localize exact liars via post-commitment 2-probe Freivalds (`0` honest workers framed!).
+        let spark = StripSparkHint::new(w, self, &mix_seed);
+        self.decode_postcommit_freivalds(query, &spark, context, post_commit_entropy, responses)
+    }
+}
+
+/// Number of client-private right-probe columns per strip in [`StripSparkHint`].
+pub const STRIP_PROBE_BANK: usize = 4;
+
+/// Client-private precomputed strip probe images `W_s * bank` (`~2.6 MB` for `5120 x 4096, B = 32`,
+/// `~10 MB` across a full layer's projections), enabling `2^-62` post-commitment individual worker
+/// verification without holding `W` at runtime.
+#[derive(Clone, Debug)]
+pub struct StripSparkHint {
+    pub k: usize,
+    pub strips: usize,
+    pub width: usize,
+    probe_seed: [u8; 32],
+    bank: Mat,
+    w_bank: Vec<Mat>,
+}
+
+impl Drop for StripSparkHint {
+    fn drop(&mut self) {
+        self.probe_seed.zeroize();
+    }
+}
+
+impl StripSparkHint {
+    pub fn new(w: &Mat, fountain: &ColumnFountain, probe_seed: &[u8; 32]) -> StripSparkHint {
+        assert_eq!((w.r, w.c), (fountain.k, fountain.n_cols));
+        let width = fountain.width();
+        let bank_m = if width <= 1 { 1 } else { STRIP_PROBE_BANK };
+        let mut h = blake3::Hasher::new();
+        h.update(b"dragons-breath/strip-spark-bank/v1");
+        h.update(probe_seed);
+        h.update(&(fountain.k as u64).to_le_bytes());
+        h.update(&(fountain.n_cols as u64).to_le_bytes());
+        h.update(&(fountain.strips as u64).to_le_bytes());
+        let mut xof = h.finalize_xof();
+
+        let mut draw_m31_nonzero = || -> u32 {
+            loop {
+                let mut b = [0u8; 4];
+                xof.fill(&mut b);
+                let v = u32::from_le_bytes(b) & P;
+                if v > 0 && v < P {
+                    return v;
+                }
+            }
+        };
+
+        let mut bank = Mat::zeros(width, bank_m);
+        if width == 1 {
+            bank.d[0] = draw_m31_nonzero();
+        } else {
+            loop {
+                for v in bank.d.iter_mut() {
+                    *v = draw_m31_nonzero();
+                }
+                // Ensure the first two bank columns are linearly independent over M31.
+                let mut indep = false;
+                let r0 = bank.at(0, 0);
+                let r1 = bank.at(0, 1);
+                let ratio = fmul(r1, finv(r0));
+                for r in 1..width {
+                    if fmul(bank.at(r, 0), ratio) != bank.at(r, 1) {
+                        indep = true;
+                        break;
+                    }
+                }
+                if indep {
+                    break;
+                }
+            }
+        }
+
+        let mut w_bank = Vec::with_capacity(fountain.strips);
+        for s in 0..fountain.strips {
+            let ws = w.cols(s * width, (s + 1) * width);
+            w_bank.push(matmul(&ws, &bank));
+        }
+        StripSparkHint {
+            k: fountain.k,
+            strips: fountain.strips,
+            width,
+            probe_seed: *probe_seed,
+            bank,
+            w_bank,
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        32 + 4 * self.bank.d.len() + self.w_bank.iter().map(|m| 4 * m.d.len()).sum::<usize>()
+    }
+
+    /// Derive two independent post-commitment right-probes `nu_0, nu_1 in F_{M31}^width` and their
+    /// per-strip weight images `u_p[s] = W_s * nu_p in F_{M31}^k`.
+    fn sample_two_probes(&self, mix_seed: &[u8; 32]) -> ([Vec<u32>; 2], [Vec<Vec<u32>>; 2]) {
+        if self.width == 1 {
+            let c0 = self.bank.d[0];
+            let nu0 = vec![c0];
+            let nu1 = vec![c0];
+            let u0: Vec<Vec<u32>> = self.w_bank.iter().map(|m| m.d.clone()).collect();
+            let u1 = u0.clone();
+            return ([nu0, nu1], [u0, u1]);
+        }
+        let mut h = blake3::Hasher::new();
+        h.update(b"dragons-breath/strip-spark-mix/v1");
+        h.update(&self.probe_seed);
+        h.update(mix_seed);
+        let mut xof = h.finalize_xof();
+        let mut draw_nz = || -> u32 {
+            loop {
+                let mut b = [0u8; 4];
+                xof.fill(&mut b);
+                let v = u32::from_le_bytes(b) & P;
+                if v > 0 && v < P {
+                    return v;
+                }
+            }
+        };
+
+        let m = self.bank.c;
+        // Full-rank 2 x m combination: row 0 = (a0, 0, c0_2, ...), row 1 = (0, a1, c1_2, ...) with a0, a1 != 0.
+        let mut coef0 = vec![0u32; m];
+        let mut coef1 = vec![0u32; m];
+        coef0[0] = draw_nz();
+        coef1[1] = draw_nz();
+        for j in 2..m {
+            coef0[j] = draw_nz();
+            coef1[j] = draw_nz();
+        }
+
+        let nu0: Vec<u32> = (0..self.width).map(|r| dot(self.bank.row(r), &coef0)).collect();
+        let nu1: Vec<u32> = (0..self.width).map(|r| dot(self.bank.row(r), &coef1)).collect();
+        let u0: Vec<Vec<u32>> = self
+            .w_bank
+            .iter()
+            .map(|wb| (0..self.k).map(|r| dot(wb.row(r), &coef0)).collect())
+            .collect();
+        let u1: Vec<Vec<u32>> = self
+            .w_bank
+            .iter()
+            .map(|wb| (0..self.k).map(|r| dot(wb.row(r), &coef1)).collect())
+            .collect();
+        ([nu0, nu1], [u0, u1])
+    }
+}
+
+/// `BLAKE3` Fiat-Shamir post-commitment challenge derivation over ALL committed worker responses
+/// plus cluster context and post-collection secret entropy.
+pub fn post_commit_challenges(
+    context: &[u8; 32],
+    post_commit_entropy: &[u8; 32],
+    secret_salt: &[u8; 32],
+    responses: &[SignedResponse],
+    forbidden_points: &[u32],
+) -> ([u32; 2], [u8; 32]) {
+    let mut h = blake3::Hasher::new();
+    h.update(b"dragons-breath/srpm3-remark2/postcommit/v1");
+    h.update(context);
+    h.update(post_commit_entropy);
+    h.update(secret_salt);
+    h.update(&(responses.len() as u64).to_le_bytes());
+    for r in responses {
+        h.update(&r.task.to_le_bytes());
+        h.update(&r.strip_digest);
+        h.update(&r.rows.to_le_bytes());
+        h.update(&r.cols.to_le_bytes());
+        h.update(&r.signature);
+        for &v in &r.values {
+            h.update(&v.to_le_bytes());
+        }
+    }
+    let mut xof = h.finalize_xof();
+    let mut mix_seed = [0u8; 32];
+    xof.fill(&mut mix_seed);
+
+    let mut draw_gamma = |avoid_extra: Option<u32>| -> u32 {
+        loop {
+            let mut b = [0u8; 4];
+            xof.fill(&mut b);
+            let g = u32::from_le_bytes(b) & P;
+            if g > 0
+                && g < P
+                && !forbidden_points.contains(&g)
+                && avoid_extra != Some(g)
+            {
+                return g;
+            }
+        }
+    };
+    let g1 = draw_gamma(None);
+    let g2 = draw_gamma(Some(g1));
+    ([g1, g2], mix_seed)
 }
 
 // ---------------------------------------------------------------------------------------------
 // Signed answers and the slash certificate
 // ---------------------------------------------------------------------------------------------
 
+/// Canonical `BLAKE3` commitment to a coded strip matrix, bound into every [`SignedResponse`].
+pub fn strip_digest(strip: &Mat) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"dragons-breath/column-fountain/strip/v1");
+    h.update(&(strip.r as u64).to_le_bytes());
+    h.update(&(strip.c as u64).to_le_bytes());
+    for &v in &strip.d {
+        h.update(&v.to_le_bytes());
+    }
+    *h.finalize().as_bytes()
+}
+
 /// An answer matrix signed by the worker that produced it. The signature covers the task, a
-/// caller-chosen 32-byte context (for instance a digest of the query), the shape and the values.
+/// caller-chosen 32-byte query context, the 32-byte [`strip_digest`] of the strip evaluated,
+/// the shape, and the values.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedResponse {
     pub task: u32,
     pub context: [u8; 32],
+    pub strip_digest: [u8; 32],
     pub rows: u32,
     pub cols: u32,
     pub values: Vec<u32>,
@@ -494,6 +1005,7 @@ pub struct SignedResponse {
 pub enum CertError {
     Shape,
     Context,
+    StripDigest,
     UnknownWorker,
     Signature,
     /// The accused task is not among the answers.
@@ -504,10 +1016,17 @@ pub enum CertError {
 }
 
 impl SignedResponse {
-    pub fn sign(task: u32, context: [u8; 32], response: &Mat, key: &SigningKey) -> SignedResponse {
+    pub fn sign(
+        task: u32,
+        context: [u8; 32],
+        strip_digest: [u8; 32],
+        response: &Mat,
+        key: &SigningKey,
+    ) -> SignedResponse {
         let mut out = SignedResponse {
             task,
             context,
+            strip_digest,
             rows: response.r as u32,
             cols: response.c as u32,
             values: response.d.clone(),
@@ -518,10 +1037,11 @@ impl SignedResponse {
     }
 
     fn message(&self) -> Vec<u8> {
-        let mut m = Vec::with_capacity(64 + 4 * self.values.len());
-        m.extend_from_slice(b"dragons-breath/column-fountain/response/v1");
+        let mut m = Vec::with_capacity(96 + 4 * self.values.len());
+        m.extend_from_slice(b"dragons-breath/column-fountain/response/v2");
         m.extend_from_slice(&self.task.to_le_bytes());
         m.extend_from_slice(&self.context);
+        m.extend_from_slice(&self.strip_digest);
         m.extend_from_slice(&self.rows.to_le_bytes());
         m.extend_from_slice(&self.cols.to_le_bytes());
         for &v in &self.values {
@@ -541,7 +1061,7 @@ impl SignedResponse {
 
     /// Wire size in bytes.
     pub fn bytes(&self) -> usize {
-        4 + 32 + 4 + 4 + 4 * self.values.len() + 64
+        4 + 32 + 32 + 4 + 4 + 4 * self.values.len() + 64
     }
 }
 
@@ -640,6 +1160,53 @@ impl SlashCert {
         let values: Vec<u32> = self.responses.iter().map(|r| r.values[self.column as usize]).collect();
         let dec = code.decode(&values).map_err(CertError::Decode)?;
         if dec.errors.contains(&accused) { Ok(()) } else { Err(CertError::NotBlamed) }
+    }
+
+    /// Direct public-strip blame verification (`Y_accused[column] != (query * C_accused)[column]`),
+    /// recomputing `query_context(id, query)` and `strip_digest(strip)` directly from the supplied
+    /// inputs so no honest worker can ever be framed with a substituted query, strip, or column.
+    pub fn verify_against_strip(
+        &self,
+        id: u64,
+        query: &Mat,
+        strip: &Mat,
+        workers: &BTreeMap<u32, VerifyingKey>,
+    ) -> Result<(), CertError> {
+        let expected_ctx = query_context(id, query);
+        if self.context != expected_ctx {
+            return Err(CertError::Context);
+        }
+        let resp = self
+            .responses
+            .iter()
+            .find(|r| r.task == self.accused_task)
+            .ok_or(CertError::NoSuchTask)?;
+        if resp.context != expected_ctx {
+            return Err(CertError::Context);
+        }
+        if resp.task >= P - 1
+            || resp.rows as usize != query.r
+            || resp.cols as usize != strip.c
+            || query.c != strip.r
+            || resp.values.len() != query.r * strip.c
+            || resp.values.iter().any(|&v| v >= P)
+        {
+            return Err(CertError::Shape);
+        }
+        if self.column >= resp.values.len() as u64 {
+            return Err(CertError::Shape);
+        }
+        let expected_strip = strip_digest(strip);
+        if resp.strip_digest != expected_strip {
+            return Err(CertError::StripDigest);
+        }
+        resp.verify(workers.get(&resp.task).ok_or(CertError::UnknownWorker)?)?;
+        let honest = ColumnFountain::respond(strip, query);
+        if resp.values[self.column as usize] != honest.d[self.column as usize] {
+            Ok(())
+        } else {
+            Err(CertError::NotBlamed)
+        }
     }
 
     /// Wire size in bytes.

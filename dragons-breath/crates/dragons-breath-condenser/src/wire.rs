@@ -136,6 +136,10 @@ impl Sealer {
         self.counter += 1;
         write_frame(&mut self.stream, &ct)
     }
+
+    pub fn try_clone_stream(&self) -> io::Result<TcpStream> {
+        self.stream.try_clone()
+    }
 }
 
 pub struct Opener {
