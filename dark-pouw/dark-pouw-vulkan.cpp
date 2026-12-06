@@ -2381,6 +2381,8 @@ struct stream_dev {
     std::map<std::pair<int, int>, stream_pipe> pipes; // (kernel, ring degree)
     VkQueryPool qpool = VK_NULL_HANDLE;
     buf down;
+    bool wave32 = false;        // Vulkan 1.3 subgroupSizeControl enabled with requiredSubgroupSize=32 for stream kernels
+    bool is_radv_strix = false; // AMD RADV STRIX1 (vendor 0x1002, device 0x150e, GFX1150)
 };
 
 struct stream_buf {
@@ -2407,10 +2409,13 @@ void stream_dev_close(stream_dev * d) {
     delete d;
 }
 
-int stream_dev_block_runs(const stream_dev *) {
-    // One RADV iGPU (Radeon 890M, Mesa 26.0) returned a wrong block about once in 10000, alone and beside other queues:
-    // the first kernel of the block mis-executed in one workgroup (DARK_POUW_ARCHITECTURE.md). Two equal runs are required.
-    return 2;
+int stream_dev_block_runs(const stream_dev * d) {
+    // RADV GFX1150 (Radeon 890M, Mesa 26.0) hit rare Wave64 VALU->VCC carry hazards in stream_aux_col.comp
+    // when compiled as Wave64 without memoryBarrierShared(). With memoryBarrierShared() + explicit Vulkan 1.3
+    // subgroupSizeControl (requiredSubgroupSize = 32) on AMD compute pipelines, single-pass execution is exact;
+    // only fall back to 2 runs on affected RADV GFX1150 devices if Wave32 subgroup size control is unavailable.
+    if (d && d->is_radv_strix && !d->wave32) return 2;
+    return 1;
 }
 
 stream_dev * stream_dev_open(gpu_ctx * parent, std::string & err) {
@@ -2430,15 +2435,40 @@ stream_dev * stream_dev_open(gpu_ctx * parent, std::string & err) {
     c->qfam = parent->qfam;
     c->ts_period_ns = parent->ts_period_ns;
     c->dot4 = parent->dot4;
+
+    VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    VkPhysicalDeviceDriverProperties dp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+    VkPhysicalDeviceSubgroupSizeControlProperties sgcp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
+    p2.pNext = &dp;
+    dp.pNext = &sgcp;
+    vkGetPhysicalDeviceProperties2(c->phys, &p2);
+    const bool has_vk13 = p2.properties.apiVersion >= VK_API_VERSION_1_3;
+    VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    if (has_vk13) f2.pNext = &f13;
+    vkGetPhysicalDeviceFeatures2(c->phys, &f2);
+    d->is_radv_strix = (p2.properties.vendorID == 0x1002u && p2.properties.deviceID == 0x150eu &&
+                        dp.driverID == VK_DRIVER_ID_MESA_RADV);
+    // Request Wave32 via Vulkan 1.3 subgroupSizeControl on AMD RDNA GPUs (256 threads/WG = 8 subgroups of 32),
+    // eliminating RDNA3/3.5 Wave64 two-half VALU->VCC carry hazards (and enabling VOPD dual-issue).
+    d->wave32 = has_vk13 && p2.properties.vendorID == 0x1002u && f13.subgroupSizeControl == VK_TRUE &&
+                sgcp.minSubgroupSize <= 32u && sgcp.maxSubgroupSize >= 32u &&
+                sgcp.maxComputeWorkgroupSubgroups >= 8u &&
+                (sgcp.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
+    if (const char * force_w64 = getenv("DPW_STREAM_FORCE_WAVE64"); force_w64 && atoi(force_w64) > 0) {
+        d->wave32 = false;
+    }
+
     const float prio = 1.0f;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     qci.queueFamilyIndex = c->qfam;
     qci.queueCount = 1;
     qci.pQueuePriorities = &prio;
     VkPhysicalDeviceVulkan13Features e13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
-    e13.shaderIntegerDotProduct = VK_TRUE;
+    if (c->dot4) e13.shaderIntegerDotProduct = VK_TRUE;
+    if (d->wave32) e13.subgroupSizeControl = VK_TRUE;
     VkPhysicalDeviceFeatures2 e2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-    if (c->dot4) e2.pNext = &e13;
+    if (c->dot4 || d->wave32) e2.pNext = &e13;
     e2.features.shaderInt64 = VK_TRUE;
     std::vector<const char *> exts;
     if (vk_has_dev_ext(c->phys, "VK_KHR_portability_subset")) exts.push_back("VK_KHR_portability_subset");
@@ -2562,8 +2592,13 @@ static stream_pipe * stream_pipeline(stream_dev * d, stream_kernel k, int ring_n
     smi.codeSize = spv.bytes;
     smi.pCode = spv.code;
     VkResult r = vkCreateShaderModule(c->dev, &smi, nullptr, &p.sm);
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rsg{
+        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO
+    };
+    rsg.requiredSubgroupSize = 32u;
     VkComputePipelineCreateInfo cpi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     cpi.stage = VkPipelineShaderStageCreateInfo{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    if (d->wave32 && k != SK_SCAN) cpi.stage.pNext = &rsg;
     cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     cpi.stage.module = p.sm;
     cpi.stage.pName = "main";

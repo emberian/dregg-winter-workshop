@@ -7,11 +7,13 @@
 // Frame: magic u32 | type u32 | length u64 | payload. All integers little endian; residues are bit packed.
 #pragma once
 
+#include "dpw-receipt.h"
 #include "stream-reinspire.h"
 #ifdef DPW_HAVE_GPU
 #include "dark-pouw-gpu.h"
 #endif
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <string>
@@ -37,6 +39,8 @@ enum msg_type : uint32_t {
     MSG_DROP_PUT = 8,     // epoch, slot, sealed record -> OK
     MSG_DROP_SEAL = 9,    // epoch -> board digest, setup ms
     MSG_DROP_QUERY = 10,  // epoch, ksk, b -> scan ms, pack ms, b*, A1, A2
+    MSG_OPEN_Y_COL = 11,  // seq, col -> canonical Y column opening + Merkle proof
+    MSG_RECEIPT_INFO = 12,// -> worker_pubkey, manifest_root, last_seq, ring capacity/size
     MSG_OK = 100,
     MSG_ERROR = 101,
 };
@@ -132,6 +136,9 @@ struct group_desc {
     bool read(wire_in & in);
 };
 
+// Deterministic SHA-256 manifest commitment over a registered group description.
+digest compute_group_manifest_root(const group_desc & d);
+
 // ---------------------------------------------------------------- miner
 
 class dead_drop_store;
@@ -147,6 +154,14 @@ struct miner_options {
     int weight_cache_mb = 2048; // device copies of public weights kept between packs
     bool verbose = false;
     dead_drop_store * drop = nullptr; // serve the dead-drop messages from this board
+    // Worker identity & accountability (signed WorkerReceipt + bounded Y ring buffer).
+    std::shared_ptr<worker_identity> identity;       // null -> generate an ephemeral Ed25519 keypair
+    bool has_manifest_root = false;                  // when true, embed manifest_root in every receipt
+    digest manifest_root{};
+    size_t y_ring_size = 64;                         // last N Y matrices retained for MSG_OPEN_Y_COL (0 disables)
+    std::shared_ptr<y_ring_buffer> y_ring;           // optional ring buffer shared across connections
+    std::shared_ptr<std::atomic<uint64_t>> seq_counter; // optional monotonic receipt sequence shared across connections
+    bool verify_gpu_twice = false;                   // opt-in double execution of GPU packing blocks
 };
 
 // PTQ1_0 blocks of a public weight by tensor name; nullptr when unknown or the shape differs. The pointer must stay

@@ -1012,6 +1012,12 @@ pub struct StreamMaskPublic {
     pub a2: Vec<Vec<u64>>,
 }
 
+impl StreamMaskPublic {
+    pub fn digest(&self, p: &StreamParams, seed: &Digest, layer: u64, w_digest: &Digest) -> Digest {
+        mask_public_digest(p, seed, layer, w_digest, &self.a1, &self.a2)
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // Client
 // ---------------------------------------------------------------------------------------------------------
@@ -1025,6 +1031,27 @@ pub struct KskUpload {
 impl KskUpload {
     pub fn wire_bytes(&self, p: &StreamParams) -> usize {
         p.upload_bytes_per_row()
+    }
+
+    /// Canonical little-endian 54-bit packed encoding (`ell * n` residues mod `Q_STREAM`).
+    pub fn to_bytes(&self, p: &StreamParams) -> Vec<u8> {
+        let mut flat = Vec::with_capacity(p.ell * p.n);
+        for poly in &self.b {
+            flat.extend_from_slice(poly);
+        }
+        pack_bits(&flat, 54)
+    }
+
+    /// Inverse of [`Self::to_bytes`]: enforces exact byte length, zero padding bits, and residues `< Q_STREAM`.
+    pub fn from_bytes(bytes: &[u8], p: &StreamParams) -> Option<Self> {
+        p.validate().ok()?;
+        let count = p.ell.checked_mul(p.n)?;
+        let flat = unpack_bits(bytes, 54, count)?;
+        if flat.iter().any(|&v| v >= Q_STREAM) {
+            return None;
+        }
+        let b = flat.chunks_exact(p.n).map(|c| c.to_vec()).collect();
+        Some(Self { b })
     }
 }
 
@@ -1124,6 +1151,42 @@ impl StreamQuery {
     /// `q_bits` bits per entry.
     pub fn wire_bytes(&self) -> usize {
         8 + (self.b.len() * 54).div_ceil(8)
+    }
+
+    /// Canonical 54-bit packed non-negative residues `B_in mod Q_STREAM` (length `rows * k`).
+    pub fn to_packed_residues(&self) -> Vec<u8> {
+        let mod_q: Vec<u64> = self.b.iter().map(|&v| res_q(v as i128)).collect();
+        pack_bits(&mod_q, 54)
+    }
+
+    /// Canonical framed wire encoding: `layer: u64 LE | rows: u32 LE | k: u32 LE | pack_bits(b_mod_q, 54)`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let packed = self.to_packed_residues();
+        let mut out = Vec::with_capacity(16 + packed.len());
+        out.extend_from_slice(&self.layer.to_le_bytes());
+        out.extend_from_slice(&(self.rows as u32).to_le_bytes());
+        out.extend_from_slice(&(self.k as u32).to_le_bytes());
+        out.extend_from_slice(&packed);
+        out
+    }
+
+    /// Inverse of [`Self::to_bytes`]: enforces exact byte length, zero padding bits, and residues `< Q_STREAM`.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 16 {
+            return None;
+        }
+        let layer = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
+        let rows = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
+        let k = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
+        if rows == 0 || k == 0 {
+            return None;
+        }
+        let mod_q = unpack_bits(&bytes[16..], 54, rows.checked_mul(k)?)?;
+        if mod_q.iter().any(|&v| v >= Q_STREAM) {
+            return None;
+        }
+        let b = mod_q.into_iter().map(center_q).collect();
+        Some(Self { layer, rows, k, b })
     }
 }
 
@@ -1551,6 +1614,205 @@ impl ScanRecord {
             && opening.values.iter().all(|&v| v < Q_STREAM)
             && merkle_verify(root, y_leaf(context, opening.index, &opening.values), opening.index, &opening.path, leaves)
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Signed WorkerReceipt & Column-Oriented SHA-256 Y Merkle Tree (byte-exact with C++ dpw-receipt)
+// ---------------------------------------------------------------------------------------------------------
+
+pub const WORKER_RECEIPT_DOMAIN: &[u8] = b"DPW/RECEIPT/v1";
+pub const WORKER_YCOL_LEAF_DOMAIN: &[u8] = b"DPW/YCOL/LEAF/v1";
+pub const WORKER_YCOL_NODE_DOMAIN: &[u8] = b"DPW/YCOL/NODE/v1";
+pub const WORKER_MANIFEST_DOMAIN: &[u8] = b"DPW/MANIFEST/v1";
+pub const WORKER_RECEIPT_SIGNING_BYTES: usize = 14 + 32 + 8 + 32 + 32 + 32 + 8;
+pub const WORKER_RECEIPT_WIRE_BYTES: usize = 32 + 8 + 32 + 32 + 32 + 8 + 32 + 64;
+
+/// Canonical signed worker execution receipt matching `dark-pouw/dpw-receipt.{h,cpp}` byte-for-byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkerReceipt {
+    pub manifest_root: [u8; 32],
+    pub layer_idx: u64,
+    pub query_sha256: [u8; 32],
+    pub b_star_sha256: [u8; 32],
+    pub y_col_merkle_root: [u8; 32],
+    pub seq: u64,
+    pub worker_pubkey: [u8; 32],
+    pub signature: [u8; 64],
+}
+
+impl WorkerReceipt {
+    /// 158-byte canonical signing payload (`"DPW/RECEIPT/v1" || fields LE`).
+    pub fn signing_bytes(&self) -> [u8; WORKER_RECEIPT_SIGNING_BYTES] {
+        let mut out = [0u8; WORKER_RECEIPT_SIGNING_BYTES];
+        let mut off = 0usize;
+        out[off..off + 14].copy_from_slice(WORKER_RECEIPT_DOMAIN); off += 14;
+        out[off..off + 32].copy_from_slice(&self.manifest_root); off += 32;
+        out[off..off + 8].copy_from_slice(&self.layer_idx.to_le_bytes()); off += 8;
+        out[off..off + 32].copy_from_slice(&self.query_sha256); off += 32;
+        out[off..off + 32].copy_from_slice(&self.b_star_sha256); off += 32;
+        out[off..off + 32].copy_from_slice(&self.y_col_merkle_root); off += 32;
+        out[off..off + 8].copy_from_slice(&self.seq.to_le_bytes());
+        out
+    }
+
+    /// 240-byte canonical wire encoding (`fields LE || worker_pubkey || signature`).
+    pub fn to_bytes(&self) -> [u8; WORKER_RECEIPT_WIRE_BYTES] {
+        let mut out = [0u8; WORKER_RECEIPT_WIRE_BYTES];
+        let mut off = 0usize;
+        out[off..off + 32].copy_from_slice(&self.manifest_root); off += 32;
+        out[off..off + 8].copy_from_slice(&self.layer_idx.to_le_bytes()); off += 8;
+        out[off..off + 32].copy_from_slice(&self.query_sha256); off += 32;
+        out[off..off + 32].copy_from_slice(&self.b_star_sha256); off += 32;
+        out[off..off + 32].copy_from_slice(&self.y_col_merkle_root); off += 32;
+        out[off..off + 8].copy_from_slice(&self.seq.to_le_bytes()); off += 8;
+        out[off..off + 32].copy_from_slice(&self.worker_pubkey); off += 32;
+        out[off..off + 64].copy_from_slice(&self.signature);
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != WORKER_RECEIPT_WIRE_BYTES {
+            return None;
+        }
+        let mut off = 0usize;
+        let manifest_root: [u8; 32] = bytes[off..off + 32].try_into().ok()?; off += 32;
+        let layer_idx = u64::from_le_bytes(bytes[off..off + 8].try_into().ok()?); off += 8;
+        let query_sha256: [u8; 32] = bytes[off..off + 32].try_into().ok()?; off += 32;
+        let b_star_sha256: [u8; 32] = bytes[off..off + 32].try_into().ok()?; off += 32;
+        let y_col_merkle_root: [u8; 32] = bytes[off..off + 32].try_into().ok()?; off += 32;
+        let seq = u64::from_le_bytes(bytes[off..off + 8].try_into().ok()?); off += 8;
+        let worker_pubkey: [u8; 32] = bytes[off..off + 32].try_into().ok()?; off += 32;
+        let signature: [u8; 64] = bytes[off..off + 64].try_into().ok()?;
+        Some(Self {
+            manifest_root,
+            layer_idx,
+            query_sha256,
+            b_star_sha256,
+            y_col_merkle_root,
+            seq,
+            worker_pubkey,
+            signature,
+        })
+    }
+
+    /// Sign the canonical receipt fields with an RFC 8032 Ed25519 32-byte seed.
+    pub fn sign_with_seed(&mut self, seed: &[u8; 32]) {
+        use ed25519_dalek::{Signer, SigningKey};
+        let sk = SigningKey::from_bytes(seed);
+        self.worker_pubkey = sk.verifying_key().to_bytes();
+        let sig = sk.sign(&self.signing_bytes());
+        self.signature = sig.to_bytes();
+    }
+
+    /// Verify using `ed25519-dalek::VerifyingKey::verify_strict`.
+    pub fn verify_strict(&self) -> bool {
+        let Ok(vk) = ed25519_dalek::VerifyingKey::from_bytes(&self.worker_pubkey) else {
+            return false;
+        };
+        let sig = ed25519_dalek::Signature::from_bytes(&self.signature);
+        vk.verify_strict(&self.signing_bytes(), &sig).is_ok()
+    }
+}
+
+/// Column opening proof against [`WorkerReceipt::y_col_merkle_root`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct YColOpening {
+    pub seq: u64,
+    pub col: u32,
+    pub rows: u32,
+    pub total_cols: u32,
+    pub values: Vec<u64>,
+    pub siblings: Vec<[u8; 32]>,
+}
+
+pub fn y_col_leaf_digest(col: u32, rows: u32, col_vals: &[u64]) -> [u8; 32] {
+    use sha2::{Digest as _, Sha256};
+    let mut h = Sha256::new();
+    h.update(WORKER_YCOL_LEAF_DOMAIN);
+    h.update(col.to_le_bytes());
+    h.update(rows.to_le_bytes());
+    for &v in col_vals {
+        h.update(v.to_le_bytes());
+    }
+    h.finalize().into()
+}
+
+pub fn y_col_node_digest(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    use sha2::{Digest as _, Sha256};
+    let mut h = Sha256::new();
+    h.update(WORKER_YCOL_NODE_DOMAIN);
+    h.update(left);
+    h.update(right);
+    h.finalize().into()
+}
+
+/// Column-oriented SHA-256 Merkle root over row-major canonical `Y` (`rows * total_cols`, entries `< Q_STREAM`).
+pub fn y_col_merkle_root(rows: usize, total_cols: usize, y_row_major: &[u64]) -> [u8; 32] {
+    use sha2::{Digest as _, Sha256};
+    if total_cols == 0 {
+        return Sha256::digest(WORKER_YCOL_NODE_DOMAIN).into();
+    }
+    assert_eq!(y_row_major.len(), rows * total_cols);
+    let sz = total_cols.next_power_of_two();
+    let mut nodes = vec![[0u8; 32]; 2 * sz];
+    let mut col_buf = vec![0u64; rows];
+    for c in 0..total_cols {
+        for r in 0..rows {
+            col_buf[r] = y_row_major[r * total_cols + c];
+        }
+        nodes[sz + c] = y_col_leaf_digest(c as u32, rows as u32, &col_buf);
+    }
+    for i in (1..sz).rev() {
+        nodes[i] = y_col_node_digest(&nodes[2 * i], &nodes[2 * i + 1]);
+    }
+    nodes[1]
+}
+
+pub fn open_y_col(seq: u64, rows: usize, total_cols: usize, y_row_major: &[u64], col: u32) -> Option<YColOpening> {
+    if total_cols == 0 || (col as usize) >= total_cols || y_row_major.len() != rows * total_cols {
+        return None;
+    }
+    let sz = total_cols.next_power_of_two();
+    let mut nodes = vec![[0u8; 32]; 2 * sz];
+    let mut col_buf = vec![0u64; rows];
+    for c in 0..total_cols {
+        for r in 0..rows {
+            col_buf[r] = y_row_major[r * total_cols + c];
+        }
+        nodes[sz + c] = y_col_leaf_digest(c as u32, rows as u32, &col_buf);
+    }
+    for i in (1..sz).rev() {
+        nodes[i] = y_col_node_digest(&nodes[2 * i], &nodes[2 * i + 1]);
+    }
+    let values: Vec<u64> = (0..rows).map(|r| y_row_major[r * total_cols + col as usize]).collect();
+    let mut siblings = Vec::new();
+    let mut idx = sz + col as usize;
+    while idx > 1 {
+        siblings.push(nodes[idx ^ 1]);
+        idx >>= 1;
+    }
+    Some(YColOpening { seq, col, rows: rows as u32, total_cols: total_cols as u32, values, siblings })
+}
+
+pub fn verify_y_col_opening(root: &[u8; 32], op: &YColOpening) -> bool {
+    if op.total_cols == 0 || op.col >= op.total_cols || op.rows == 0 || op.values.len() != op.rows as usize {
+        return false;
+    }
+    if op.values.iter().any(|&v| v >= Q_STREAM) {
+        return false;
+    }
+    let sz = (op.total_cols as usize).next_power_of_two();
+    let depth = sz.trailing_zeros() as usize;
+    if op.siblings.len() != depth {
+        return false;
+    }
+    let mut cur = y_col_leaf_digest(op.col, op.rows, &op.values);
+    let mut idx = op.col;
+    for sib in &op.siblings {
+        cur = if (idx & 1) == 0 { y_col_node_digest(&cur, sib) } else { y_col_node_digest(sib, &cur) };
+        idx >>= 1;
+    }
+    &cur == root
 }
 
 /// The input-independent half of a response: `M_sess = H' vec(ksk_b) mod q` for every row (live coefficients
@@ -2540,6 +2802,112 @@ mod tests {
             let lp = StreamLayerParams::derive(&p, &CRS, 0, &iw, 8, [0; 32]).expect("derive");
             assert!(lp.delta_bits >= 20 && lp.delta_bits <= 40, "{} delta_bits {}", profile.name(), lp.delta_bits);
             assert!(lp.msg_abs_max > 1 << 16, "{} window {}", profile.name(), lp.msg_abs_max);
+        }
+    }
+
+    #[test]
+    fn ksk_and_query_wire_round_trip() {
+        let mut rng = SplitMix64::new(101);
+        let s = setup(16, 40, 37, 2, 7, &mut rng);
+        let lp = &s.server.public;
+        for u in s.session.upload() {
+            let bytes = u.to_bytes(&lp.params);
+            assert_eq!(bytes.len(), lp.params.upload_bytes_per_row());
+            let back = KskUpload::from_bytes(&bytes, &lp.params).expect("ksk decode");
+            assert!(back == *u);
+            assert!(KskUpload::from_bytes(&bytes[..bytes.len() - 1], &lp.params).is_none());
+            let mut extra = bytes.clone();
+            extra.push(0);
+            assert!(KskUpload::from_bytes(&extra, &lp.params).is_none());
+        }
+        let x = activations(lp, 2, &mut rng);
+        let (query, _pending) = s.session.encrypt(lp, &x).unwrap();
+        let qbytes = query.to_bytes();
+        let qback = StreamQuery::from_bytes(&qbytes).expect("query decode");
+        assert_eq!(qback.layer, query.layer);
+        assert_eq!(qback.rows, query.rows);
+        assert_eq!(qback.k, query.k);
+        assert_eq!(qback.b, query.b);
+        assert!(StreamQuery::from_bytes(&qbytes[..15]).is_none());
+        assert!(StreamQuery::from_bytes(&qbytes[..qbytes.len() - 1]).is_none());
+    }
+
+    #[test]
+    fn worker_receipt_and_y_col_merkle_verify_and_reject_tamper() {
+        let seed = [0x42u8; 32];
+        let rows = 3usize;
+        let total_cols = 5usize;
+        let y: Vec<u64> = (0..rows * total_cols).map(|i| (i as u64 * 1234567 + 99) % Q_STREAM).collect();
+        let y_root = y_col_merkle_root(rows, total_cols, &y);
+        for c in 0..total_cols as u32 {
+            let op = open_y_col(7, rows, total_cols, &y, c).expect("open");
+            assert!(verify_y_col_opening(&y_root, &op));
+            let mut bad = op.clone();
+            bad.values[0] = addq(bad.values[0], 1);
+            assert!(!verify_y_col_opening(&y_root, &bad));
+            let mut bad_col = op.clone();
+            bad_col.col = (c + 1) % total_cols as u32;
+            assert!(!verify_y_col_opening(&y_root, &bad_col));
+        }
+        assert!(open_y_col(7, rows, total_cols, &y, total_cols as u32).is_none());
+
+        let mut rc = WorkerReceipt {
+            manifest_root: [0x11; 32],
+            layer_idx: 42,
+            query_sha256: [0x22; 32],
+            b_star_sha256: [0x33; 32],
+            y_col_merkle_root: y_root,
+            seq: 7,
+            worker_pubkey: [0; 32],
+            signature: [0; 64],
+        };
+        rc.sign_with_seed(&seed);
+        assert!(rc.verify_strict());
+        let wire = rc.to_bytes();
+        assert_eq!(wire.len(), WORKER_RECEIPT_WIRE_BYTES);
+        let back = WorkerReceipt::from_bytes(&wire).expect("decode receipt");
+        assert_eq!(back, rc);
+        assert!(back.verify_strict());
+
+        // Flip any byte in the wire encoding -> strict verification must reject.
+        for pos in [0usize, 32, 40, 72, 104, 136, 144, 176, 239] {
+            let mut bad_wire = wire;
+            bad_wire[pos] ^= 1;
+            let bad_rc = WorkerReceipt::from_bytes(&bad_wire).expect("still 240 B");
+            assert!(!bad_rc.verify_strict(), "tamper at byte {pos} must fail verify_strict");
+        }
+    }
+
+    #[test]
+    fn cpp_constants_header_matches_rust() {
+        let header_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dark-pouw/stream_reinspire_constants.h");
+        if !header_path.exists() {
+            return;
+        }
+        let src = std::fs::read_to_string(&header_path).expect("read shared constants header");
+        let must_contain = [
+            format!("STREAM_Q_CONST = {Q_STREAM}ull"),
+            format!("STREAM_P_AUX_CONST = {P_AUX}ull"),
+            format!("STREAM_CBD_ETA_CONST = {STREAM_CBD_ETA};"),
+            format!("STREAM_SKETCH_TAU_CONST = {STREAM_SKETCH_TAU};"),
+            format!("STREAM_Y_CHUNK_CONST = {Y_CHUNK};"),
+            "\"dark-pouw/stream-reinspire/a-block/v1\"".to_string(),
+            "\"dark-pouw/stream-reinspire/ksk-a/v1\"".to_string(),
+            "\"dark-pouw/stream-reinspire/client/v1\"".to_string(),
+            "\"dark-pouw/stream-reinspire/layer/v1\"".to_string(),
+            "\"dark-pouw/stream-reinspire/query/v1\"".to_string(),
+            "\"dark-pouw/stream-reinspire/mask/v1\"".to_string(),
+            "\"dark-pouw/stream-reinspire/y-leaf/v1\"".to_string(),
+            "\"dark-pouw/stream-reinspire/probe/v2\"".to_string(),
+            "\"dark-pouw/operand-leaf/v1\"".to_string(),
+            "\"dark-pouw/operand/v1\"".to_string(),
+            "\"DPW/RECEIPT/v1\"".to_string(),
+            "\"DPW/YCOL/LEAF/v1\"".to_string(),
+            "\"DPW/YCOL/NODE/v1\"".to_string(),
+            "\"DPW/MANIFEST/v1\"".to_string(),
+        ];
+        for pat in must_contain {
+            assert!(src.contains(&pat), "shared header missing canonical constant/tag: {pat}");
         }
     }
 }

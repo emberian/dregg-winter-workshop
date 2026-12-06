@@ -145,6 +145,31 @@ bool group_desc::read(wire_in & in) {
     return in.ok && L >= 1 && L <= 127;
 }
 
+digest compute_group_manifest_root(const group_desc & d) {
+    sha256_hasher h;
+    h.update_str(WORKER_MANIFEST_DOMAIN);
+    h.update_u8((uint8_t) d.scheme);
+    h.update_u64(d.id);
+    h.update_u32(d.L);
+    h.update(d.seed.data(), d.seed.size());
+    h.update_u32(d.n);
+    h.update_u32(d.z_bits);
+    h.update_u32(d.ell);
+    h.update_u8(d.production ? 1 : 0);
+    h.update_u32((uint32_t) d.layers.size());
+    for (uint64_t l : d.layers) h.update_u64(l);
+    h.update_u32((uint32_t) d.members.size());
+    for (const auto & m : d.members) {
+        h.update_u32((uint32_t) m.name.size());
+        h.update(m.name.data(), m.name.size());
+        h.update_u64((uint64_t) m.k);
+        h.update_u64((uint64_t) m.n);
+        h.update_u32(m.gain);
+        for (const auto & dg : m.chunk_digests) h.update(dg.data(), dg.size());
+    }
+    return h.finalize();
+}
+
 // ---------------------------------------------------------------- public weights
 
 void tern_weight_from_ptq1(const uint8_t * blocks, int64_t k, int64_t n, int L, tern_weight & w) {
@@ -335,6 +360,9 @@ struct miner_service::impl {
     std::unique_ptr<stream_block_engine> pack_engine, scan_engine;
     bool engines_tried = false;
     int64_t cached_bytes = 0;
+    std::shared_ptr<worker_identity> identity;
+    std::shared_ptr<y_ring_buffer> y_ring;
+    std::shared_ptr<std::atomic<uint64_t>> seq_counter;
 
     ~impl() {
         {
@@ -386,8 +414,8 @@ struct miner_service::impl {
 #ifdef DPW_HAVE_GPU
         if (!g || !opt.stream_gpu) return;
         std::string err;
-        pack_engine = stream_gpu::open(g, err);
-        if (pack_engine) scan_engine = stream_gpu::open(g, err);
+        pack_engine = stream_gpu::open(g, err, opt.verify_gpu_twice);
+        if (pack_engine) scan_engine = stream_gpu::open(g, err, opt.verify_gpu_twice);
         if (!pack_engine || !scan_engine) fprintf(stderr, "dark-pouw miner: stream kernels unavailable, packing on the CPU: %s\n", err.c_str());
 #endif
     }
@@ -534,7 +562,8 @@ struct miner_service::impl {
 
     bool take_fault() { return ++queries == opt.fault_call; }
 
-    std::string do_stream_query(wire_in & in, wire_out & out) {
+    std::string do_stream_query(const bytes & raw_payload, wire_in & in, wire_out & out) {
+        const digest query_sha256 = sha256_bytes(raw_payload.data(), raw_payload.size());
         const uint64_t sid = in.u64(), gid = in.u64();
         const size_t rows = in.u32();
         std::shared_ptr<miner_session> s;
@@ -600,9 +629,14 @@ struct miner_service::impl {
         out.f64(t1 - t0);
         out.f64(t2 - t1);
         out.f64(ps.ms);
+        const size_t b_star_begin = out.b.size();
+        std::vector<size_t> unit_cols(ps.jobs.size(), 0);
+        std::vector<std::vector<uint64_t>> unit_y(ps.jobs.size());
         for (size_t u = 0; u < ps.jobs.size(); ++u) {
             const stream_weight & w = ps.jobs[u].w;
             const size_t blocks = (size_t) s->p.blocks(w.n);
+            unit_cols[u] = (size_t) w.n;
+            unit_y[u].resize(rows * (size_t) w.n);
             std::vector<uint64_t> bs(rows * blocks * n);
             for (size_t t = 0; t < rows; ++t) {
                 for (size_t i = 0; i < blocks * n; ++i) {
@@ -610,6 +644,7 @@ struct miner_service::impl {
                     if (i < (size_t) w.n) {
                         __int128 r = y[u][t * w.n + i] % (__int128) STREAM_Q;
                         if (r < 0) r += STREAM_Q;
+                        unit_y[u][t * (size_t) w.n + i] = (uint64_t) r;
                         v = (v + (uint64_t) r) % STREAM_Q;
                     }
                     bs[t * blocks * n + i] = v;
@@ -621,8 +656,38 @@ struct miner_service::impl {
             }
             out.packed(bs.data(), bs.size(), STREAM_Q_BITS);
         }
+        const digest b_star_sha256 = sha256_bytes(out.b.data() + b_star_begin, out.b.size() - b_star_begin);
+        y_col_tree ytree = y_col_tree::build_units(rows, unit_cols, unit_y);
+        const uint64_t seq = seq_counter->fetch_add(1, std::memory_order_relaxed) + 1;
+        worker_receipt rc;
+        rc.manifest_root = opt.has_manifest_root ? opt.manifest_root : compute_group_manifest_root(gr->desc);
+        rc.layer_idx = gr->desc.layers[0];
+        rc.query_sha256 = query_sha256;
+        rc.b_star_sha256 = b_star_sha256;
+        rc.y_col_merkle_root = ytree.root();
+        rc.seq = seq;
+        rc.sign_with(*identity);
+        y_ring->push(seq, std::move(ytree));
+        const auto rbytes = rc.to_bytes();
+        out.raw(rbytes.data(), rbytes.size());
         // the answer for these rows is spent: a (row, layer) pair is queried once
         std::vector<stream_pack_job>().swap(ps.jobs);
+        return {};
+    }
+
+    std::string do_open_y_col(wire_in & in, wire_out & out) {
+        const uint64_t seq = in.u64();
+        const uint32_t col = in.u32();
+        if (!in.ok || in.left != 0) return "malformed open_y_col request";
+        y_col_opening op;
+        if (!y_ring->open(seq, col, op)) return "requested Y column opening unavailable";
+        out.u64(op.seq);
+        out.u32(op.col);
+        out.u32(op.rows);
+        out.u32(op.total_cols);
+        for (uint64_t v : op.values) out.u64(v);
+        out.u32((uint32_t) op.siblings.size());
+        for (const digest & d : op.siblings) out.dig(d);
         return {};
     }
 
@@ -729,6 +794,16 @@ miner_service::miner_service(gpu_ctx * g, const std::string & backend, weight_pr
     m->backend = backend;
     m->provider = std::move(provider);
     m->opt = opt;
+    if (m->opt.identity) {
+        m->identity = m->opt.identity;
+    } else {
+        auto id = std::make_shared<worker_identity>();
+        std::string err;
+        GGML_ASSERT(worker_identity::generate(*id, err));
+        m->identity = std::move(id);
+    }
+    m->y_ring = m->opt.y_ring ? m->opt.y_ring : std::make_shared<y_ring_buffer>(m->opt.y_ring_size);
+    m->seq_counter = m->opt.seq_counter ? m->opt.seq_counter : std::make_shared<std::atomic<uint64_t>>(0);
 }
 
 miner_service::~miner_service() = default;
@@ -741,6 +816,8 @@ bool miner_service::handle(uint32_t type, const bytes & payload, uint32_t & repl
         case MSG_HELLO:
             if (in.u32() != WIRE_VERSION) err = "wire version mismatch";
             out.str(m->backend);
+            out.dig(m->identity->pubkey);
+            out.dig(m->opt.has_manifest_root ? m->opt.manifest_root : digest{});
             break;
         case MSG_REGISTER: {
             const double t0 = now_ms();
@@ -755,7 +832,16 @@ bool miner_service::handle(uint32_t type, const bytes & payload, uint32_t & repl
             // a refused session has no reply of its own: its first query reports it
             fprintf(stderr, "dark-pouw miner: %s\n", err.c_str());
             return false;
-        case MSG_STREAM_QUERY: err = m->do_stream_query(in, out); break;
+        case MSG_STREAM_QUERY: err = m->do_stream_query(payload, in, out); break;
+        case MSG_OPEN_Y_COL: err = m->do_open_y_col(in, out); break;
+        case MSG_RECEIPT_INFO:
+            out.dig(m->identity->pubkey);
+            out.u8(m->opt.has_manifest_root ? 1 : 0);
+            out.dig(m->opt.manifest_root);
+            out.u64(m->seq_counter->load(std::memory_order_relaxed));
+            out.u32((uint32_t) m->y_ring->capacity());
+            out.u32((uint32_t) m->y_ring->size());
+            break;
         case MSG_ZC_QUERY: err = m->do_zc_query(in, out); break;
         case MSG_LPN_QUERY: err = m->do_lpn_query(in, out); break;
         case MSG_DROP_OPEN:

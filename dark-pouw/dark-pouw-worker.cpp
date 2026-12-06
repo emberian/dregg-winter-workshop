@@ -3,6 +3,7 @@
 // connection at a time. It never receives a secret key or a plaintext activation.
 //
 //   llama-dark-pouw-worker --model m.gguf [--host 127.0.0.1] [--port 0] [--port-file path] [--mode any|stream|zc|lpn]
+//                          [--key-file path] [--manifest-root hex64] [--y-ring-size n] [--verify-gpu-twice]
 //                          [--no-prestage] [--no-gpu] [--no-gpu-pack] [--pack-batch-rows n] [--weight-cache-mb n] [--threads n]
 //                          [--inject-fault-call n] [--once] [--verbose] [--dead-drop]
 //
@@ -73,6 +74,7 @@ struct model_file {
 
 [[noreturn]] void usage() {
     fprintf(stderr, "usage: llama-dark-pouw-worker --model m.gguf [--host h] [--port p] [--port-file f] [--mode any|stream|zc|lpn]\n"
+                    "       [--key-file path] [--manifest-root hex64] [--y-ring-size n] [--verify-gpu-twice]\n"
                     "       [--no-prestage] [--no-gpu] [--no-gpu-pack] [--pack-batch-rows n] [--weight-cache-mb n] [--threads n]\n"
                     "       [--inject-fault-call n] [--once] [--verbose] [--dead-drop]\n");
     exit(2);
@@ -81,7 +83,7 @@ struct model_file {
 } // namespace
 
 int main(int argc, char ** argv) {
-    std::string model, host = "127.0.0.1", port = "0", port_file;
+    std::string model, host = "127.0.0.1", port = "0", port_file, key_file, manifest_root_hex;
     miner_options opt;
     bool use_gpu = true, once = false, drop = false;
     for (int i = 1; i < argc; ++i) {
@@ -94,6 +96,10 @@ int main(int argc, char ** argv) {
         else if (a == "--host") host = value();
         else if (a == "--port") port = value();
         else if (a == "--port-file") port_file = value();
+        else if (a == "--key-file") key_file = value();
+        else if (a == "--manifest-root") manifest_root_hex = value();
+        else if (a == "--y-ring-size") opt.y_ring_size = (size_t) std::max(0, atoi(value().c_str()));
+        else if (a == "--verify-gpu-twice") opt.verify_gpu_twice = true;
         else if (a == "--mode") opt.mode = value();
         else if (a == "--no-prestage") opt.prestage = false;
         else if (a == "--no-gpu") use_gpu = false;
@@ -110,6 +116,26 @@ int main(int argc, char ** argv) {
     }
     if ((model.empty() && !drop) || (opt.mode != "any" && opt.mode != "stream" && opt.mode != "zc" && opt.mode != "lpn")) usage();
     signal(SIGPIPE, SIG_IGN);
+
+    auto id = std::make_shared<worker_identity>();
+    {
+        std::string id_err;
+        const bool ok = key_file.empty() ? worker_identity::generate(*id, id_err) : worker_identity::load_or_create(key_file, *id, id_err);
+        if (!ok) {
+            fprintf(stderr, "dark-pouw worker: identity error: %s\n", id_err.c_str());
+            return 1;
+        }
+    }
+    opt.identity = id;
+    if (!manifest_root_hex.empty()) {
+        if (!parse_hex32(manifest_root_hex, opt.manifest_root)) {
+            fprintf(stderr, "dark-pouw worker: --manifest-root must be 64 hex chars\n");
+            return 2;
+        }
+        opt.has_manifest_root = true;
+    }
+    opt.y_ring = std::make_shared<y_ring_buffer>(opt.y_ring_size);
+    opt.seq_counter = std::make_shared<std::atomic<uint64_t>>(0);
 
     model_file mf;
     if (!model.empty() && !mf.open(model.c_str())) {
@@ -153,8 +179,10 @@ int main(int argc, char ** argv) {
     getsockname(ls, (sockaddr *) &ss, &sl);
     char svc[16] = {};
     getnameinfo((sockaddr *) &ss, sl, nullptr, 0, svc, sizeof(svc), NI_NUMERICSERV);
-    fprintf(stderr, "dark-pouw worker: %s, mode %s, prestage %d, stream packing on the %s, listening on %s:%s\n", backend.c_str(), opt.mode.c_str(),
-            opt.prestage ? 1 : 0, g && opt.stream_gpu ? "GPU" : "CPU", host.c_str(), svc);
+    const std::string pk_hex = hex_encode(id->pubkey.data(), id->pubkey.size());
+    fprintf(stderr, "dark-pouw worker: %s, mode %s, prestage %d, stream packing on the %s, verify_twice %d, y_ring %zu, worker_pubkey=%s, listening on %s:%s\n",
+            backend.c_str(), opt.mode.c_str(), opt.prestage ? 1 : 0, g && opt.stream_gpu ? "GPU" : "CPU",
+            opt.verify_gpu_twice ? 1 : 0, opt.y_ring_size, pk_hex.c_str(), host.c_str(), svc);
     if (!port_file.empty()) {
         const std::string tmp = port_file + ".tmp";
         FILE * f = fopen(tmp.c_str(), "w");
