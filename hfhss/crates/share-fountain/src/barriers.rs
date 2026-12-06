@@ -219,6 +219,17 @@ pub struct OneHotQuadPreproc {
     pub sh_rg2u: Vec<Vec<u64>>,
 }
 
+/// Offline one-hot correlations for 1 packed block of the gate-only `SwiGLU` evaluation
+/// ([`OneHotQuadSwiGlu::eval_gate_local`]): `3 * ring_buckets` sharings (`e_j`, `e_j * r_g`, `e_j * r_g^2`).
+#[derive(Clone, Debug)]
+pub struct OneHotGatePreproc {
+    /// Degree-`d` packed sharing of uniform `r_g` for opening `c_g = g + x_min_ticks + r_g`.
+    pub sh_rg_open: Vec<u64>,
+    pub sh_one: Vec<Vec<u64>>,
+    pub sh_rg: Vec<Vec<u64>>,
+    pub sh_rg2: Vec<Vec<u64>>,
+}
+
 impl OneHotQuadSwiGlu {
     /// Build a `K = 32` or `K = 64` Overlap-Quad 1-hop `SwiGLU` table on `[-16, 16)`,
     /// storing all `K + 1` overlap spline segments (including the `K`-th carry segment).
@@ -367,6 +378,92 @@ impl OneHotQuadSwiGlu {
         }
     }
 
+    /// Fraction bits of [`Self::eval_gate_local`]'s output `SiLU(g)` (`f_a + 2 f_g`).
+    #[inline]
+    pub fn gate_frac_bits(&self) -> u32 {
+        self.f_a + 2 * self.f_g
+    }
+
+    /// Offline preprocessing for the gate-only evaluation: half the payloads of [`Self::preprocess_block`],
+    /// because `u` is never opened.
+    pub fn preprocess_gate_block(&self, ctx: &PssContext, rng: &mut FountainRng) -> OneHotGatePreproc {
+        assert_eq!(ctx.q, M61);
+        let l = ctx.l;
+        let rg: Vec<u64> = (0..l).map(|_| rng.next_m61()).collect();
+        let rg_top: Vec<usize> = rg.iter().map(|&v| ((v % self.ring_mod) >> self.fb) as usize).collect();
+        let sh_rg_open = ctx.share_d(&rg, rng);
+        let m = self.ring_buckets;
+        let mut sh_one = Vec::with_capacity(m);
+        let mut sh_rg = Vec::with_capacity(m);
+        let mut sh_rg2 = Vec::with_capacity(m);
+        for j in 0..m {
+            let mut v1 = vec![0u64; l];
+            let mut vg = vec![0u64; l];
+            let mut vg2 = vec![0u64; l];
+            for i in 0..l {
+                if rg_top[i] == j {
+                    v1[i] = 1;
+                    vg[i] = rg[i];
+                    vg2[i] = m61_mul(rg[i], rg[i]);
+                }
+            }
+            sh_one.push(ctx.share_d(&v1, rng));
+            sh_rg.push(ctx.share_d(&vg, rng));
+            sh_rg2.push(ctx.share_d(&vg2, rng));
+        }
+        OneHotGatePreproc {
+            sh_rg_open,
+            sh_one,
+            sh_rg,
+            sh_rg2,
+        }
+    }
+
+    /// Local (`0`-round) evaluation of `[[SiLU(g)]]` at scale `2^{f_a + 2 f_g}` from the opened
+    /// `cg_sh = g + x_min_ticks + r_g` alone: `f(c_g - r_g) = f(c_g) - f'(c_g) r_g + a_2 r_g^2` against the
+    /// one-hot payloads. Returns a degree-`(d + l - 1)` sharing; multiplying it by `[[u]]` and truncating gives
+    /// `SwiGLU` with only `c_g` on the wire.
+    pub fn eval_gate_local(
+        &self,
+        ctx: &PssContext,
+        cg_sh: &[u64],
+        pre: &OneHotGatePreproc,
+    ) -> Result<HighDegreeShare, FountainError> {
+        if ctx.q != M61 {
+            return Err(FountainError::UnsupportedModulus { q: ctx.q });
+        }
+        if cg_sh.len() != ctx.l {
+            return Err(FountainError::ShareLengthMismatch { got: cg_sh.len(), expected: ctx.l });
+        }
+        let cg: Vec<u64> = cg_sh.iter().map(|&v| m61_sub(v, self.x_min_ticks)).collect();
+        let c_top: Vec<usize> = cg_sh.iter().map(|&v| ((v % self.ring_mod) >> self.fb) as usize).collect();
+        let m = self.ring_buckets;
+        let l = ctx.l;
+        let mut out_shares = vec![0u64; ctx.n];
+        let mut t0 = vec![0u64; l];
+        let mut t1 = vec![0u64; l];
+        let mut t2 = vec![0u64; l];
+        for j in 0..m {
+            for i in 0..l {
+                let b_idx = self.segment_of_ring((c_top[i] + m - j) % m);
+                let (a2, a1, a0) = (self.c2[b_idx], self.c1[b_idx], self.c0[b_idx]);
+                let cgi = cg[i];
+                t0[i] = m61_add(m61_add(m61_mul(a2, m61_mul(cgi, cgi)), m61_mul(a1, cgi)), a0);
+                t1[i] = m61_neg(m61_add(m61_mul(m61_add(a2, a2), cgi), a1));
+                t2[i] = a2;
+            }
+            for p in 0..ctx.n {
+                let w = &ctx.l_to_alpha[p];
+                let mut sum = 0u128;
+                sum += (m61_dot(w, &t0) as u128) * (pre.sh_one[j][p] as u128);
+                sum += (m61_dot(w, &t1) as u128) * (pre.sh_rg[j][p] as u128);
+                sum += (m61_dot(w, &t2) as u128) * (pre.sh_rg2[j][p] as u128);
+                out_shares[p] = m61_add(out_shares[p], m61_reduce128(sum));
+            }
+        }
+        Ok(HighDegreeShare::new(out_shares, ctx.deg_high()))
+    }
+
     /// Execute **1-Hop** Fused Overlap-Quad One-Hot `SwiGLU(g, u)` on degree-`d` packed shares `(sh_g, sh_u)`.
     ///
     /// - **Online Round 1 (ONLY 1 HOP!):** Open `(c_g_sh, c_u) = (g + x_min_ticks + r_g, u + r_u)`, both
@@ -407,6 +504,22 @@ impl OneHotQuadSwiGlu {
 
         let cg_sh = ctx.open_d(&sh_cg_sh)?.slots;
         let cu = ctx.open_d(&sh_cu)?.slots;
+        self.eval_local(ctx, &cg_sh, &cu, pre)
+    }
+
+    /// Local (`0`-round) half of [`Self::eval_one_hop`]: given the opened public slot vectors
+    /// `cg_sh = g + x_min_ticks + r_g` and `cu = u + r_u`, evaluate the one-hot quadratic at every holder.
+    /// Returns a degree-`(d + l - 1)` sharing at scale `2^{out_frac_bits}`.
+    pub fn eval_local(
+        &self,
+        ctx: &PssContext,
+        cg_sh: &[u64],
+        cu: &[u64],
+        pre: &OneHotQuadPreproc,
+    ) -> Result<HighDegreeShare, FountainError> {
+        if cg_sh.len() != ctx.l || cu.len() != ctx.l {
+            return Err(FountainError::ShareLengthMismatch { got: cg_sh.len().min(cu.len()), expected: ctx.l });
+        }
         let cg: Vec<u64> = cg_sh.iter().map(|&v| m61_sub(v, self.x_min_ticks)).collect();
         let cg2: Vec<u64> = cg.iter().map(|&v| m61_mul(v, v)).collect();
         let c_top: Vec<usize> = cg_sh.iter().map(|&v| ((v % self.ring_mod) >> self.fb) as usize).collect();
