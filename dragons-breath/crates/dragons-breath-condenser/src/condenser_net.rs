@@ -1,51 +1,55 @@
-//! The condenser as three OS processes talking TCP: one shard per rival vendor, each holding one additive
-//! share of every private value of a [`TensorProgram`].
+//! The condenser as three OS processes talking TCP: one shard per rival vendor, each holding one share
+//! of every private value of a [`TensorProgram`] and evaluating all barriers through the shared
+//! active-malicious 3PC engine [`dark_3pc_core`] (`ZmExt2` = `F_p61 x F_m61` with `Ext2` SPDZ MACs).
 //!
 //! ## Roles
 //! * **Shards** (`dragon_condenser_shard`, indices 0 = AMD SEV-SNP, 1 = Intel TDX, 2 = AWS Nitro). Each
 //!   generates an ephemeral X25519 key per session, presents vendor evidence bound to it, verifies the whole
 //!   [`TriadPolicy`] triad itself, and links to its two peers over channels only the attested key holders can
-//!   use. The joint seed comes from a commit-reveal of one contribution per shard through
-//!   [`TriadSeed::provision`].
+//!   use. Pairwise `dark-3pc-core` seeds are negotiated exclusively inside each pairwise attested channel so
+//!   no third shard ever observes a pair's seed, while the joint public-coin seed comes from a commit-reveal
+//!   of one contribution per shard through [`TriadSeed::provision`].
 //! * **Client** ([`run_session`]): the owner of the data. It verifies the triad, shares the private leaves,
-//!   deals the correlations ([`crate::mpc3::deal`]) and relays droplets to the miner [`Pool`].
+//!   and relays droplets to the miner [`Pool`]. No client-dealt Beaver/daBit correlation tape is needed:
+//!   [`dark_3pc_core::Party`] generates, sacrifices, and MAC-checks all correlations between the shards.
 //!
 //! ## A contraction `Y = A W`
-//! Each shard sprays its share of `A` with [`Sprayer::new_share`]: common LT draws and probes, private mask
-//! blocks and noise. The pool receives the three query shares of droplet `m`, multiplies their sum by `W`
-//! once, and returns the product as three fresh additive shares. The shards open only the sum of their spark
-//! check residuals, drop the droplets whose residual is not zero, and each decodes its share of `A W`. Since
-//! `W` is public a shard could also multiply its own share locally; the spraying is what moves that work to
-//! the pool.
-//!
-//! Requantization, `Clip`, private products and SGD steps then run between the shards ([`crate::mpc3`]), and
-//! the next contraction sprays the resulting shares. No process holds a cleartext intermediate.
+//! Each shard exports its authenticated `ZmExt2` share of `A` to co-held 3-party `M31` shares
+//! `(x_mine, x_held)` via [`Party::convert_to_coheld_mod_checked`], then sprays both shares with
+//! pairwise-seeded [`Sprayer::new_share`] so adjacent shards derive identical droplets, residuals,
+//! and peeled output shares. The pool receives the three `mine` query shares of droplet `m`, multiplies
+//! their sum by `W` once, and returns co-held additive shares `(y_mine, y_held)` to each shard. The
+//! shards import and open the spark check residuals via [`Party::import_from_coheld_mod_checked`], drop
+//! droplets whose residual is nonzero, peel both `(y_share_mine, y_share_held)` of `A W`, import back
+//! into `ZmExt2` via [`Party::import_from_coheld_mod_checked`] (binding every shard against any single-party
+//! `Delta` injection across the `M31` boundary), and apply exact rounded right-shift requantization.
 //!
 //! ## Trust
-//! Semi-honest shards, any two of which may pool their views. The client is trusted as dealer (it owns the
-//! data). The pool sees droplets, protected by the `T`-collusion ramp and, past `T`, by the dual-LPN noise of
-//! whichever shard it has not corrupted. Shards authenticate one another and the client authenticates them;
-//! nothing authenticates shares, so a deviating shard can corrupt a result. Real hardware attestation plugs
-//! in behind [`Attestor`]; synthetic PKI testing (`PkiAttestor`) is strictly gated behind the non-default
+//! Active-malicious security with abort under at most one corrupt shard (`Pr[forge] < 2^-121.97` via `Ext2`
+//! MACs and sacrificed Beaver/bit checks in [`dark_3pc_core`]). Real hardware attestation plugs in behind
+//! [`Attestor`]; synthetic PKI testing (`PkiAttestor`) is strictly gated behind the non-default
 //! `insecure-synthetic-pki` feature.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 #[cfg(any(test, feature = "insecure-synthetic-pki"))]
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 #[cfg(any(test, feature = "insecure-synthetic-pki"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use dragons_breath_core::field::{fadd, Mat, Xof};
+use dark_3pc_core::{Arith, Aw, Mesh, Party, Zm, ZmExt2};
+use dragons_breath_core::field::{fadd, Mat, Xof, P};
 use dragons_breath_core::raa::WeightHint;
 use dragons_breath_core::security::{Params, SecurityTier};
 use dragons_breath_core::spray::{catalyze, decode_response, encode_response, Droplet, SprayError, Sprayer};
 
-use crate::mpc3::{self, CorrShare, Correlations, DaBits, Env, MatTriple, MpcError, Triple};
-use crate::program::{IMat, NodeId, Op, TensorProgram};
+use crate::program::{IMat, NodeId, Op, TensorProgram, FRAC, RANGE};
 #[cfg(any(test, feature = "insecure-synthetic-pki"))]
 use crate::tee_triad::{report_data_binding, sha384, TrustAnchors, VerifyPolicy, VerifyTime};
 use crate::tee_triad::{EnclaveOffer, Evidence, NonceLedger, QuoteEnvelope, TriadPolicy, TriadSeed, Vendor};
@@ -62,11 +66,19 @@ const DONE: u8 = 13;
 const FAILED: u8 = 14;
 const COMMIT: u8 = 20;
 const REVEAL: u8 = 21;
-const OPEN_XOR: u8 = 22;
-const OPEN_ADD: u8 = 23;
+const PAIR_SEED: u8 = 24;
+const MPC_FRAME: u8 = 25;
+const MPC_EOF: u8 = 26;
 
 /// Droplet batches a stage may request before giving up.
 const MAX_BATCHES: usize = 8;
+
+/// `P61 = 2^61 - 2^54 + 1` and `M61 = 2^61 - 1` constants for exact `2^-k` scaling in `Zm`.
+const P61_CONST: u64 = (1u64 << 61) - (1u64 << 54) + 1;
+const M61_CONST: u64 = (1u64 << 61) - 1;
+const M31_Q: u64 = P as u64;
+
+static MESH_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug)]
 pub enum NetError {
@@ -88,11 +100,6 @@ impl From<io::Error> for NetError {
         NetError::Io(e)
     }
 }
-impl From<MpcError> for NetError {
-    fn from(e: MpcError) -> Self {
-        NetError::Protocol(e.0)
-    }
-}
 
 fn proto<T>(m: impl Into<String>) -> Result<T, NetError> {
     Err(NetError::Protocol(m.into()))
@@ -100,10 +107,6 @@ fn proto<T>(m: impl Into<String>) -> Result<T, NetError> {
 
 fn debug_err<E: std::fmt::Debug>(e: E) -> NetError {
     NetError::Protocol(format!("{e:?}"))
-}
-
-fn mpc_err<E: std::fmt::Display>(e: E) -> MpcError {
-    MpcError(e.to_string())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -275,11 +278,42 @@ fn get_offer(r: &mut Reader) -> io::Result<EnclaveOffer> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Program codec
+// Program validation & codec
 // ---------------------------------------------------------------------------------------------
 
+fn clip_limits(lo: i64, hi: i64) -> Result<(i64, i64), NetError> {
+    if lo > hi || lo > RANGE || hi < -RANGE {
+        return proto("clip range lies outside the representable values");
+    }
+    Ok((lo.max(-RANGE), hi.min(RANGE)))
+}
+
+/// Whether every node of `prog` has an exact 3PC shared-evaluation rule.
+pub fn check_supported(prog: &TensorProgram) -> Result<(), NetError> {
+    for (i, op) in prog.ops.iter().enumerate() {
+        match op {
+            Op::Input { .. }
+            | Op::Param { .. }
+            | Op::Public { .. }
+            | Op::Contract { .. }
+            | Op::MatMulPriv { .. }
+            | Op::BatchedEinsum { .. }
+            | Op::Add { .. }
+            | Op::Sub { .. }
+            | Op::Neg { .. }
+            | Op::ClipVjp { .. }
+            | Op::SgdUpdate { .. } => {}
+            Op::Clip { lo, hi, .. } => {
+                clip_limits(*lo, *hi)?;
+            }
+            other => return proto(format!("node {i}: {other:?} has no shared evaluation")),
+        }
+    }
+    Ok(())
+}
+
 fn put_program(w: &mut Writer, p: &TensorProgram) -> Result<(), NetError> {
-    mpc3::check_supported(p)?;
+    check_supported(p)?;
     w.u64(p.ops.len() as u64);
     for op in &p.ops {
         let (tag, f): (u8, Vec<u64>) = match *op {
@@ -288,13 +322,17 @@ fn put_program(w: &mut Writer, p: &TensorProgram) -> Result<(), NetError> {
             Op::Public { r, c, bound } => (2, vec![r as u64, c as u64, bound as u64]),
             Op::Contract { a, w, trans_w } => (3, vec![a as u64, w as u64, trans_w as u64]),
             Op::MatMulPriv { a, b, ta, tb } => (4, vec![a as u64, b as u64, ta as u64, tb as u64]),
-            Op::BatchedEinsum { a, b, batch, ta, tb } => (5, vec![a as u64, b as u64, batch as u64, ta as u64, tb as u64]),
+            Op::BatchedEinsum { a, b, batch, ta, tb } => {
+                (5, vec![a as u64, b as u64, batch as u64, ta as u64, tb as u64])
+            }
             Op::Add { a, b } => (6, vec![a as u64, b as u64]),
             Op::Sub { a, b } => (7, vec![a as u64, b as u64]),
             Op::Neg { a } => (8, vec![a as u64]),
             Op::Clip { a, lo, hi } => (9, vec![a as u64, lo as u64, hi as u64]),
             Op::ClipVjp { x, dy, lo, hi } => (10, vec![x as u64, dy as u64, lo as u64, hi as u64]),
-            Op::SgdUpdate { param, grad, lr_shift } => (11, vec![param as u64, grad as u64, lr_shift as u64]),
+            Op::SgdUpdate { param, grad, lr_shift } => {
+                (11, vec![param as u64, grad as u64, lr_shift as u64])
+            }
             _ => return proto("unsupported node"),
         };
         w.u8(tag);
@@ -339,13 +377,23 @@ fn get_program(r: &mut Reader) -> Result<TensorProgram, NetError> {
             2 => Op::Public { r: dim(0)?, c: dim(1)?, bound: f[2] as i64 },
             3 => Op::Contract { a: id(0)?, w: id(1)?, trans_w: f[2] != 0 },
             4 => Op::MatMulPriv { a: id(0)?, b: id(1)?, ta: f[2] != 0, tb: f[3] != 0 },
-            5 => Op::BatchedEinsum { a: id(0)?, b: id(1)?, batch: dim(2)?, ta: f[3] != 0, tb: f[4] != 0 },
+            5 => Op::BatchedEinsum {
+                a: id(0)?,
+                b: id(1)?,
+                batch: dim(2)?,
+                ta: f[3] != 0,
+                tb: f[4] != 0,
+            },
             6 => Op::Add { a: id(0)?, b: id(1)? },
             7 => Op::Sub { a: id(0)?, b: id(1)? },
             8 => Op::Neg { a: id(0)? },
             9 => Op::Clip { a: id(0)?, lo: f[1] as i64, hi: f[2] as i64 },
             10 => Op::ClipVjp { x: id(0)?, dy: id(1)?, lo: f[2] as i64, hi: f[3] as i64 },
-            _ => Op::SgdUpdate { param: id(0)?, grad: id(1)?, lr_shift: f[2].min(u32::MAX as u64) as u32 },
+            _ => Op::SgdUpdate {
+                param: id(0)?,
+                grad: id(1)?,
+                lr_shift: f[2].min(u32::MAX as u64) as u32,
+            },
         };
         p.add(op).map_err(debug_err)?;
     }
@@ -379,6 +427,26 @@ fn tier_code(t: SecurityTier) -> u8 {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Additive M31 boundary share helpers (client <-> shards; internal MPC uses dark-3pc-core ZmExt2)
+// ---------------------------------------------------------------------------------------------
+
+fn split_m31(m: &Mat, rng: &mut Xof) -> [Mat; 3] {
+    let a = Mat::rand(m.r, m.c, rng);
+    let b = Mat::rand(m.r, m.c, rng);
+    let mut c = m.clone();
+    c.sub_assign(&a);
+    c.sub_assign(&b);
+    [a, b, c]
+}
+
+fn reconstruct_m31(s: [&Mat; 3]) -> Mat {
+    let mut m = s[0].clone();
+    m.add_assign(s[1]);
+    m.add_assign(s[2]);
+    m
+}
+
+// ---------------------------------------------------------------------------------------------
 // Transcript
 // ---------------------------------------------------------------------------------------------
 
@@ -388,9 +456,9 @@ pub mod record {
     pub const LEAF: u8 = 1;
     /// Its share of an evaluated node.
     pub const NODE: u8 = 2;
-    /// A peer's share of an XOR opening, as `u32` halves.
+    /// A peer's `dark-3pc-core` protocol message words (low 32-bit halves).
     pub const PEER_XOR: u8 = 3;
-    /// A peer's share of a masked additive opening.
+    /// A peer's `dark-3pc-core` full-width `Fp61` / `Fm61` masked opening words (high 31 bits).
     pub const PEER_ADD: u8 = 4;
     /// Its share of a pool response.
     pub const RESPONSE: u8 = 5;
@@ -431,6 +499,318 @@ impl Transcript {
         w.u32s(words);
         f.write_all(&w.0)
     }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if let Some(f) = &mut self.0 {
+            f.flush()?;
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Exact `dark-3pc-core` (`ZmExt2`) evaluation of `TensorProgram`
+// ---------------------------------------------------------------------------------------------
+
+fn inv_pow2_zm(k: u32) -> (u64, u64) {
+    let half = ((P61_CONST + 1) / 2, (M61_CONST + 1) / 2);
+    (0..k).fold((1u64, 1u64), |acc, _| Zm::mul(acc, half))
+}
+
+fn transpose_aw(x: &Aw<ZmExt2>, r: usize, c: usize) -> Aw<ZmExt2> {
+    let mut idx = Vec::with_capacity(r * c);
+    for j in 0..c {
+        for i in 0..r {
+            idx.push(i * c + j);
+        }
+    }
+    x.gather(&idx)
+}
+
+/// Active-malicious exact Euclidean rounded right-shift `floor((x + 2^(k-1)) / 2^k)` via `dark-3pc-core`.
+fn shift_round_zm(party: &mut Party, x: &Aw<ZmExt2>, k: u32) -> Result<Aw<ZmExt2>, String> {
+    if k == 0 {
+        return Err("shift by zero".into());
+    }
+    if k > 30 {
+        return Ok(Aw::zeros(x.len()));
+    }
+    let a = party.add_const_a::<ZmExt2>(x, Zm::from_i128(1i128 << (k - 1)));
+    let (rem_mine, rem_held) = party.convert_to_coheld_mod_checked(&a, 1u64 << k, 32);
+    let rem = party.import_from_coheld_mod_checked(&rem_mine, &rem_held, 1u64 << k, false);
+    Ok(a.sub(&rem).scale(inv_pow2_zm(k)))
+}
+
+/// Active-malicious exact indicator `[x >= v]` in `{0, 1}` for `|x| <= RANGE` and `|v| <= RANGE + 1`.
+fn ge_pub_zm(party: &mut Party, x: &Aw<ZmExt2>, v: i64) -> Aw<ZmExt2> {
+    let u = party.add_const_a::<ZmExt2>(x, Zm::from_i128((1i128 << 31) - v as i128));
+    let (rem_mine, rem_held) = party.convert_to_coheld_mod_checked(&u, 1u64 << 31, 33);
+    let rem = party.import_from_coheld_mod_checked(&rem_mine, &rem_held, 1u64 << 31, false);
+    u.sub(&rem).scale(inv_pow2_zm(31))
+}
+
+fn not_bit_zm(party: &Party, b: &Aw<ZmExt2>) -> Aw<ZmExt2> {
+    party.add_const_a::<ZmExt2>(&b.neg(), Zm::from_i128(1))
+}
+
+fn clip_zm(party: &mut Party, x: &Aw<ZmExt2>, lo: i64, hi: i64) -> Result<Aw<ZmExt2>, NetError> {
+    let (lo, hi) = clip_limits(lo, hi)?;
+    let n = x.len();
+    let ge_lo = ge_pub_zm(party, x, lo);
+    let below = not_bit_zm(party, &ge_lo);
+    let above = ge_pub_zm(party, x, hi + 1);
+    let lo_diff = party.add_const_a::<ZmExt2>(&x.neg(), Zm::from_i128(lo as i128));
+    let hi_diff = party.add_const_a::<ZmExt2>(&x.neg(), Zm::from_i128(hi as i128));
+    let mut lhs = below;
+    lhs.extend(&above);
+    let mut rhs = lo_diff;
+    rhs.extend(&hi_diff);
+    let prod = party.mul_a::<ZmExt2>(&lhs, &rhs);
+    Ok(x.add(&prod.range(0..n)).add(&prod.range(n..2 * n)))
+}
+
+fn clip_vjp_zm(party: &mut Party, x: &Aw<ZmExt2>, dy: &Aw<ZmExt2>, lo: i64, hi: i64) -> Aw<ZmExt2> {
+    let n = x.len();
+    let gt = if lo < -RANGE {
+        party.add_const_a::<ZmExt2>(&Aw::zeros(n), Zm::from_i128(1))
+    } else {
+        ge_pub_zm(party, x, lo.min(RANGE) + 1)
+    };
+    let lt = if hi > RANGE {
+        party.add_const_a::<ZmExt2>(&Aw::zeros(n), Zm::from_i128(1))
+    } else {
+        let ge = ge_pub_zm(party, x, hi.max(-RANGE));
+        not_bit_zm(party, &ge)
+    };
+    let inside = party.mul_a::<ZmExt2>(&gt, &lt);
+    party.mul_a::<ZmExt2>(&inside, dy)
+}
+
+/// MAC-checked opening of an `Aw<ZmExt2>` wire to all three custodians (`0, 1, 2`).
+fn open_all_zm(party: &mut Party, w: &Aw<ZmExt2>) -> Vec<(u64, u64)> {
+    let (o0, m0) = party.open_any_a::<ZmExt2>(0, w, "condenser_open0");
+    if party.id != 0 {
+        party.record_a::<ZmExt2>(0, &o0, &m0);
+    }
+    let (o1, m1) = party.open_any_a::<ZmExt2>(1, w, "condenser_open1");
+    if party.id != 1 {
+        party.record_a::<ZmExt2>(1, &o1, &m1);
+    }
+    party.flush();
+    if party.id != 0 { o0 } else { o1 }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Attested TCP <-> `dark_3pc_core::Mesh` bridge
+// ---------------------------------------------------------------------------------------------
+
+struct MeshBridge {
+    unix_controls: Vec<UnixStream>,
+    tcp_controls: Vec<TcpStream>,
+    handles: Vec<std::thread::JoinHandle<io::Result<()>>>,
+    aborted: Arc<AtomicBool>,
+}
+
+impl MeshBridge {
+    fn abort_and_join(self) -> io::Result<()> {
+        self.aborted.store(true, Ordering::SeqCst);
+        for ctl in &self.unix_controls {
+            let _ = ctl.shutdown(std::net::Shutdown::Both);
+        }
+        for ctl in &self.tcp_controls {
+            let _ = ctl.shutdown(std::net::Shutdown::Both);
+        }
+        let mut first_err = None;
+        for h in self.handles {
+            if let Ok(Err(e)) = h.join() {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    fn join_clean(self) -> io::Result<()> {
+        for h in self.handles {
+            h.join().map_err(|_| io::Error::other("bridge thread panicked"))??;
+        }
+        Ok(())
+    }
+}
+
+fn write_unix_framed(w: &mut UnixStream, payload: &[u8]) -> io::Result<()> {
+    w.write_all(&(payload.len() as u64).to_le_bytes())?;
+    w.write_all(payload)
+}
+
+fn read_unix_framed(r: &mut UnixStream) -> io::Result<Option<Vec<u8>>> {
+    let mut len_buf = [0u8; 8];
+    match r.read_exact(&mut len_buf) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let len = u64::from_le_bytes(len_buf) as usize;
+    if len > dark_3pc_core::MAX_FRAME {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "oversized 3PC frame"));
+    }
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf)?;
+    Ok(Some(buf))
+}
+
+/// Build a `dark_3pc_core::Mesh` backed by local anonymous `AF_UNIX` streams bridged onto the
+/// attested X25519 + ChaCha20-Poly1305 peer TCP [`Channel`]s.
+fn start_mesh_over_channels(
+    me: usize,
+    peers: Vec<(usize, Channel)>,
+    transcript: Arc<Mutex<Transcript>>,
+    node_cursor: Arc<AtomicU64>,
+    corrupt_frame: Option<usize>,
+) -> io::Result<(Mesh, UnixStream, MeshBridge)> {
+    let seq = MESH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("dbc-{}-{me}-{seq}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+
+    let client_l = UnixListener::bind(dir.join("client.sock"))?;
+    let mut lower_ls: Vec<(usize, UnixListener)> = Vec::new();
+    for &(j, _) in &peers {
+        if j < me {
+            lower_ls.push((j, UnixListener::bind(dir.join(format!("peer{j}.sock")))?));
+        }
+    }
+    let higher_ids: Vec<usize> = peers.iter().map(|&(j, _)| j).filter(|&j| j > me).collect();
+
+    let handshake = std::thread::scope(|s| -> io::Result<(Mesh, BTreeMap<usize, UnixStream>, UnixStream)> {
+        let dir_ref = &dir;
+        let mesh_h = s.spawn(move || Mesh::start(me, dir_ref, false));
+
+        let mut bridged: BTreeMap<usize, UnixStream> = BTreeMap::new();
+        for (j, l) in lower_ls {
+            let (mut sock, _) = l.accept()?;
+            let mut hdr = [0u8; 9];
+            sock.read_exact(&mut hdr)?;
+            bridged.insert(j, sock);
+        }
+        for j in higher_ids {
+            let path = dir.join(format!("peer{me}.sock"));
+            let mut sock = loop {
+                match UnixStream::connect(&path) {
+                    Ok(st) => break st,
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(1)),
+                }
+            };
+            write_unix_framed(&mut sock, &[j as u8])?;
+            bridged.insert(j, sock);
+        }
+        let (mut client_sock, _) = client_l.accept()?;
+        let mut chdr = [0u8; 9];
+        client_sock.read_exact(&mut chdr)?;
+
+        let mesh = mesh_h.join().map_err(|_| io::Error::other("Mesh::start panicked"))??;
+        Ok((mesh, bridged, client_sock))
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let (mesh, mut bridged, client_sock) = handshake?;
+
+    let aborted = Arc::new(AtomicBool::new(false));
+    let mut unix_controls = Vec::new();
+    let mut tcp_controls = Vec::new();
+    let mut handles = Vec::new();
+
+    for (idx, (j, ch)) in peers.into_iter().enumerate() {
+        let usock = bridged.remove(&j).expect("peer unix socket");
+        let mut uread = usock.try_clone()?;
+        let mut uwrite = usock.try_clone()?;
+        unix_controls.push(usock);
+        tcp_controls.push(ch.tx.try_clone_stream()?);
+        let Channel { mut tx, mut rx } = ch;
+
+        let ab_tx = aborted.clone();
+        let tamper_this_link = corrupt_frame.filter(|_| idx == 0);
+        handles.push(std::thread::spawn(move || -> io::Result<()> {
+            let mut frame_idx = 0usize;
+            while let Some(mut payload) = read_unix_framed(&mut uread)? {
+                if ab_tx.load(Ordering::Relaxed) {
+                    break;
+                }
+                if tamper_this_link == Some(frame_idx) && payload.len() >= 8 {
+                    // Flip LSB of first 64-bit word on the wire (stays canonical `< P61`) to test active MAC abort.
+                    payload[0] ^= 1;
+                }
+                frame_idx += 1;
+                let mut m = Writer::tagged(MPC_FRAME);
+                m.raw(&payload);
+                tx.send(&m.0)?;
+            }
+            let _ = tx.send(&[MPC_EOF]);
+            Ok(())
+        }));
+
+        let ab_rx = aborted.clone();
+        let tr = transcript.clone();
+        let nc = node_cursor.clone();
+        handles.push(std::thread::spawn(move || -> io::Result<()> {
+            loop {
+                let msg = match rx.recv() {
+                    Ok(m) => m,
+                    Err(e) if ab_rx.load(Ordering::Relaxed) => {
+                        let _ = uwrite.shutdown(std::net::Shutdown::Both);
+                        let _ = e;
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        let _ = uwrite.shutdown(std::net::Shutdown::Both);
+                        return Err(e);
+                    }
+                };
+                match msg.first().copied() {
+                    Some(MPC_EOF) => {
+                        let _ = uwrite.shutdown(std::net::Shutdown::Both);
+                        return Ok(());
+                    }
+                    Some(MPC_FRAME) => {
+                        let body = &msg[1..];
+                        if body.len() >= 8 && body.len() % 8 == 0 {
+                            let cur_node = nc.load(Ordering::Relaxed) as usize;
+                            let mut halves = Vec::with_capacity(body.len() / 4);
+                            let mut highs = Vec::new();
+                            for chunk in body.chunks_exact(8) {
+                                let w = u64::from_le_bytes(chunk.try_into().unwrap());
+                                halves.push(w as u32);
+                                halves.push((w >> 32) as u32);
+                                // Both `P61 = 127 * 2^54 + 1` and `M61 = 128 * 2^54 - 1` are exact
+                                // multiples of `2^54` (±1), so bits `23..54` (31 bits, top nibble
+                                // bits `50..54`) are uniform to `2^-61` across both planes without
+                                // the `P61` top-nibble (`2^54`) notch.
+                                if (w >> 32) != 0 && w < M61_CONST {
+                                    highs.push(((w >> 23) as u32) & P);
+                                }
+                            }
+                            let mut g = tr.lock().unwrap();
+                            g.record(record::PEER_XOR, cur_node, &halves)?;
+                            if !highs.is_empty() {
+                                g.record(record::PEER_ADD, cur_node, &highs)?;
+                            }
+                        }
+                        if let Err(e) = write_unix_framed(&mut uwrite, body) {
+                            if ab_rx.load(Ordering::Relaxed) {
+                                return Ok(());
+                            }
+                            return Err(e);
+                        }
+                    }
+                    _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected MPC bridge tag")),
+                }
+            }
+        }));
+    }
+
+    Ok((mesh, client_sock, MeshBridge { unix_controls, tcp_controls, handles, aborted }))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -442,6 +822,24 @@ fn broadcast(peers: &mut [(usize, Channel)], body: &[u8]) -> io::Result<Vec<Vec<
     let (txs, rxs): (Vec<_>, Vec<_>) = peers.iter_mut().map(|(_, c)| (&mut c.tx, &mut c.rx)).unzip();
     std::thread::scope(|s| {
         let senders: Vec<_> = txs.into_iter().map(|t| s.spawn(move || t.send(body))).collect();
+        let got: io::Result<Vec<Vec<u8>>> = rxs.into_iter().map(|r| r.recv()).collect();
+        for h in senders {
+            h.join().expect("sender thread")?;
+        }
+        got
+    })
+}
+
+/// Send an independent `bodies[k]` to `peers[k]` concurrently while receiving each peer's message.
+fn exchange_each(peers: &mut [(usize, Channel)], bodies: &[Vec<u8>]) -> io::Result<Vec<Vec<u8>>> {
+    assert_eq!(peers.len(), bodies.len());
+    let (txs, rxs): (Vec<_>, Vec<_>) = peers.iter_mut().map(|(_, c)| (&mut c.tx, &mut c.rx)).unzip();
+    std::thread::scope(|s| {
+        let senders: Vec<_> = txs
+            .into_iter()
+            .zip(bodies)
+            .map(|(t, b)| s.spawn(move || t.send(b)))
+            .collect();
         let got: io::Result<Vec<Vec<u8>>> = rxs.into_iter().map(|r| r.recv()).collect();
         for h in senders {
             h.join().expect("sender thread")?;
@@ -463,107 +861,109 @@ struct Stage {
     hint: WeightHint,
 }
 
-struct ShardEnv {
-    me: usize,
-    peers: Vec<(usize, Channel)>,
+struct ShardRunner {
+    party: Party,
+    pair_seeds: [[u8; 32]; 3],
     client: Channel,
-    corr: Correlations,
     cfg: SessionConfig,
     seed: TriadSeed,
     weights: HashMap<NodeId, Mat>,
     stages: HashMap<(NodeId, bool, usize), Arc<Stage>>,
-    transcript: Transcript,
-    node: NodeId,
+    transcript: Arc<Mutex<Transcript>>,
+    node_cursor: Arc<AtomicU64>,
     rejected: u64,
+    corrupt_contract_import: bool,
 }
 
-impl ShardEnv {
-    fn stage(&mut self, w: NodeId, trans: bool, rows: usize) -> Result<Arc<Stage>, MpcError> {
+impl ShardRunner {
+    fn stage(&mut self, w: NodeId, trans: bool, rows: usize) -> Result<Arc<Stage>, NetError> {
         let k = self.cfg.k_rows.min(rows).max(1);
         if let Some(s) = self.stages.get(&(w, trans, k)) {
             return Ok(s.clone());
         }
-        let wm = self.weights.get(&w).ok_or_else(|| MpcError(format!("weight {w} was not supplied")))?;
+        let wm = self
+            .weights
+            .get(&w)
+            .ok_or_else(|| NetError::Protocol(format!("weight {w} was not supplied")))?;
         let wm = if trans { wm.transpose() } else { wm.clone() };
-        let params = Params::new(self.cfg.tier, wm.r, k, self.cfg.ramp_t).map_err(|e| MpcError(format!("{e:?}")))?;
-        // the same probe bank and RAA generator at every shard, unknown to the pool
+        let params = Params::new(self.cfg.tier, wm.r, k, self.cfg.ramp_t).map_err(debug_err)?;
+        // Same probe bank and RAA generator at every shard, unknown to the pool.
         let mut hs = [0u8; 32];
-        self.seed.xof(&[b"hint", &(w as u64).to_le_bytes(), &[trans as u8]]).bytes(&mut hs);
+        self.seed
+            .xof(&[b"hint", &(w as u64).to_le_bytes(), &[trans as u8]])
+            .bytes(&mut hs);
         let hint = WeightHint::new(wm, &params, &hs);
         let s = Arc::new(Stage { params, hint });
         self.stages.insert((w, trans, k), s.clone());
         Ok(s)
     }
 
-    fn open(&mut self, tag: u8, mine: &[u8]) -> Result<Vec<Vec<u8>>, MpcError> {
-        let mut m = Writer::tagged(tag);
-        m.raw(mine);
-        let got = broadcast(&mut self.peers, &m.0).map_err(mpc_err)?;
-        got.into_iter()
-            .map(|g| {
-                if g.first() == Some(&tag) && g.len() == mine.len() + 1 {
-                    Ok(g[1..].to_vec())
-                } else {
-                    Err(MpcError("peer sent a mismatched opening".into()))
-                }
-            })
-            .collect()
+    fn record_words(&self, kind: u8, node: usize, words: &[u32]) -> Result<(), NetError> {
+        self.transcript.lock().unwrap().record(kind, node, words)?;
+        Ok(())
     }
 
-    /// Additive opening; `kind` is the transcript record for the peers' shares.
-    fn sum(&mut self, mine: &[u32], kind: u8) -> Result<Vec<u32>, MpcError> {
-        let bytes: Vec<u8> = mine.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let mut acc = mine.to_vec();
-        for g in self.open(OPEN_ADD, &bytes)? {
-            let theirs: Vec<u32> = g.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-            if theirs.iter().any(|&v| v >= dragons_breath_core::field::P) {
-                return Err(MpcError("peer share outside the field".into()));
-            }
-            self.transcript.record(kind, self.node, &theirs).map_err(mpc_err)?;
-            acc.iter_mut().zip(theirs).for_each(|(a, b)| *a = fadd(*a, b));
-        }
-        Ok(acc)
-    }
-}
+    fn contract(
+        &mut self,
+        node: NodeId,
+        x_zm: &Aw<ZmExt2>,
+        x_rows: usize,
+        x_cols: usize,
+        w: NodeId,
+        trans: bool,
+    ) -> Result<Aw<ZmExt2>, NetError> {
+        self.node_cursor.store(node as u64, Ordering::Relaxed);
+        let (x_mine_u64, x_held_u64) = self.party.convert_to_coheld_mod_checked(x_zm, M31_Q, 31);
+        let x_mine = Mat::from_vec(x_rows, x_cols, x_mine_u64.into_iter().map(|v| v as u32).collect());
+        let x_held = Mat::from_vec(x_rows, x_cols, x_held_u64.into_iter().map(|v| v as u32).collect());
 
-impl Env for ShardEnv {
-    fn party(&self) -> usize {
-        self.me
-    }
-
-    fn open_xor(&mut self, mine: &[u64]) -> Result<Vec<u64>, MpcError> {
-        let bytes: Vec<u8> = mine.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let mut acc = mine.to_vec();
-        for g in self.open(OPEN_XOR, &bytes)? {
-            let halves: Vec<u32> = g.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-            self.transcript.record(record::PEER_XOR, self.node, &halves).map_err(mpc_err)?;
-            acc.iter_mut().zip(g.chunks_exact(8)).for_each(|(a, c)| *a ^= u64::from_le_bytes(c.try_into().unwrap()));
-        }
-        Ok(acc)
-    }
-
-    fn open_add(&mut self, mine: &[u32]) -> Result<Vec<u32>, MpcError> {
-        self.sum(mine, record::PEER_ADD)
-    }
-
-    fn triple(&mut self, words: usize) -> Result<Triple, MpcError> {
-        self.corr.triple(words)
-    }
-    fn dabits(&mut self, n: usize) -> Result<DaBits, MpcError> {
-        self.corr.dabits(n)
-    }
-    fn matrix(&mut self, m: usize, k: usize, n: usize) -> Result<MatTriple, MpcError> {
-        self.corr.matrix(m, k, n)
-    }
-
-    fn contract(&mut self, node: NodeId, x: &Mat, w: NodeId, trans: bool) -> Result<Mat, MpcError> {
-        self.node = node;
-        let stage = self.stage(w, trans, x.r)?;
+        let stage = self.stage(w, trans, x_mine.r)?;
         let mut joint = [0u8; 32];
-        self.seed.xof(&[b"stage", &(node as u64).to_le_bytes()]).bytes(&mut joint);
-        let mut sp = Sprayer::new_share(&stage.params, &stage.hint, &joint, &os_random(), x, &(node as u64).to_le_bytes());
-        let batch = sp.needed() + self.cfg.spare;
-        let mut accepted: Vec<(u64, Mat)> = Vec::new();
+        self.seed
+            .xof(&[b"stage", &(node as u64).to_le_bytes()])
+            .bytes(&mut joint);
+
+        let me = self.party.id;
+        let nx = (me + 1) % 3;
+        let pv = (me + 2) % 3;
+        let mut secret_mine = [0u8; 32];
+        Xof::new(&[
+            b"DRAGONSBREATH/CONDENSER/COHELD_SPRAY/v1",
+            &self.pair_seeds[nx],
+            &(node as u64).to_le_bytes(),
+            &[me as u8],
+        ])
+        .bytes(&mut secret_mine);
+        let mut secret_held = [0u8; 32];
+        Xof::new(&[
+            b"DRAGONSBREATH/CONDENSER/COHELD_SPRAY/v1",
+            &self.pair_seeds[pv],
+            &(node as u64).to_le_bytes(),
+            &[pv as u8],
+        ])
+        .bytes(&mut secret_held);
+
+        let label = (node as u64).to_le_bytes();
+        let mut sp_mine = Sprayer::new_share(
+            &stage.params,
+            &stage.hint,
+            &joint,
+            &secret_mine,
+            &x_mine,
+            &label,
+        );
+        let mut sp_held = Sprayer::new_share(
+            &stage.params,
+            &stage.hint,
+            &joint,
+            &secret_held,
+            &x_held,
+            &label,
+        );
+
+        let batch = sp_mine.needed() + self.cfg.spare;
+        let mut accepted_mine: Vec<(u64, Mat)> = Vec::new();
+        let mut accepted_held: Vec<(u64, Mat)> = Vec::new();
         let mut next = 0u64;
         for _ in 0..MAX_BATCHES {
             let ids: Vec<u64> = (next..next + batch as u64).collect();
@@ -574,54 +974,190 @@ impl Env for ShardEnv {
             m.u8(trans as u8);
             m.u64(ids.len() as u64);
             for &id in &ids {
-                let d = sp.droplet(id);
-                self.transcript.record(record::QUERY, node, &d.query.d).map_err(mpc_err)?;
-                m.bytes(&d.encode());
+                let d_mine = sp_mine.droplet(id);
+                let _ = sp_held.droplet(id);
+                self.record_words(record::QUERY, node, &d_mine.query.d)?;
+                m.bytes(&d_mine.encode());
             }
-            self.client.send(&m.0).map_err(mpc_err)?;
+            self.client.send(&m.0)?;
 
-            let msg = self.client.recv().map_err(mpc_err)?;
-            let mut r = expect_tag(&msg, RESPONSES).map_err(mpc_err)?;
-            if r.u64().map_err(mpc_err)? != node as u64 || r.size().map_err(mpc_err)? != ids.len() {
-                return Err(MpcError("responses do not match the batch".into()));
+            let msg = self.client.recv()?;
+            let mut r = expect_tag(&msg, RESPONSES)?;
+            if r.u64()? != node as u64 || r.size()? != ids.len() {
+                return proto("responses do not match the batch");
             }
-            let mut responses = Vec::with_capacity(ids.len());
-            let mut residuals = Vec::new();
+            let mut responses_mine = Vec::with_capacity(ids.len());
+            let mut responses_held = Vec::with_capacity(ids.len());
+            let mut res_mine_u64 = Vec::new();
+            let mut res_held_u64 = Vec::new();
             for &id in &ids {
-                let (got, y) = decode_response(r.bytes().map_err(mpc_err)?).map_err(|e| MpcError(format!("{e:?}")))?;
-                if got != id {
-                    return Err(MpcError("response id out of order".into()));
+                let (got_m, y_mine) = decode_response(r.bytes()?).map_err(debug_err)?;
+                let (got_h, y_held) = decode_response(r.bytes()?).map_err(debug_err)?;
+                if got_m != id || got_h != id {
+                    return proto("response id out of order");
                 }
-                let res = sp.residual(id, &y).ok_or_else(|| MpcError("response has the wrong shape".into()))?;
-                self.transcript.record(record::RESPONSE, node, &y.d).map_err(mpc_err)?;
-                residuals.extend(res);
-                responses.push((id, y));
+                let rm = sp_mine
+                    .residual(id, &y_mine)
+                    .ok_or_else(|| NetError::Protocol("response has the wrong shape".into()))?;
+                let rh = sp_held
+                    .residual(id, &y_held)
+                    .ok_or_else(|| NetError::Protocol("co-held response has the wrong shape".into()))?;
+                self.record_words(record::RESPONSE, node, &y_mine.d)?;
+                res_mine_u64.extend(rm.into_iter().map(|v| v as u64));
+                res_held_u64.extend(rh.into_iter().map(|v| v as u64));
+                responses_mine.push((id, y_mine));
+                responses_held.push((id, y_held));
             }
-            let opened = self.sum(&residuals, record::PEER_ADD)?;
-            self.transcript.record(record::RESIDUAL, node, &opened).map_err(mpc_err)?;
+            // Co-held import of spark-check residuals into `dark-3pc-core` (`ZmExt2`, unsigned `[0, M31)`):
+            // enforces pair MAC agreement on every shard's residual before opening!
+            let res_zm = self
+                .party
+                .import_from_coheld_mod_checked(&res_mine_u64, &res_held_u64, M31_Q, false);
+            let opened_zm = open_all_zm(&mut self.party, &res_zm);
+            let opened: Vec<u32> = opened_zm.into_iter().map(|(vp, _)| vp as u32).collect();
+            self.record_words(record::RESIDUAL, node, &opened)?;
+
             let per = opened.len() / ids.len();
-            for (y, res) in responses.into_iter().zip(opened.chunks(per)) {
+            for ((ym, yh), res) in responses_mine
+                .into_iter()
+                .zip(responses_held)
+                .zip(opened.chunks(per))
+            {
                 if res.iter().all(|&v| v == 0) {
-                    accepted.push(y);
+                    accepted_mine.push(ym);
+                    accepted_held.push(yh);
                 } else {
                     self.rejected += 1;
                 }
             }
-            if accepted.len() >= sp.needed() {
-                match sp.ignite_prechecked(&accepted) {
-                    Ok(y) => return Ok(y),
-                    Err(SprayError::Stall { .. }) => {}
-                    Err(e) => return Err(MpcError(format!("{e:?}"))),
+            if accepted_mine.len() >= sp_mine.needed() {
+                match (
+                    sp_mine.ignite_prechecked(&accepted_mine),
+                    sp_held.ignite_prechecked(&accepted_held),
+                ) {
+                    (Ok(y_share_mine), Ok(y_share_held)) => {
+                        let mut acc_mine: Vec<u64> =
+                            y_share_mine.d.into_iter().map(|v| v as u64).collect();
+                        let acc_held: Vec<u64> =
+                            y_share_held.d.into_iter().map(|v| v as u64).collect();
+                        if self.corrupt_contract_import && !acc_mine.is_empty() {
+                            acc_mine[0] = (acc_mine[0] + 1) % M31_Q;
+                        }
+                        return Ok(self
+                            .party
+                            .import_from_coheld_mod_checked(&acc_mine, &acc_held, M31_Q, true));
+                    }
+                    (Err(SprayError::Stall { .. }), _) | (_, Err(SprayError::Stall { .. })) => {}
+                    (Err(e), _) | (_, Err(e)) => return Err(debug_err(e)),
                 }
             }
         }
-        Err(MpcError(format!("contraction {node} did not decode within {MAX_BATCHES} batches")))
+        proto(format!("contraction {node} did not decode within {MAX_BATCHES} batches"))
     }
 
-    fn observe(&mut self, node: NodeId, share: &Mat) {
-        // a transcript write error surfaces at the final flush
-        let _ = self.transcript.record(record::NODE, node, &share.d);
-        self.node = node + 1;
+    fn evaluate(
+        &mut self,
+        prog: &TensorProgram,
+        leaves: &HashMap<NodeId, (Mat, Mat)>,
+    ) -> Result<HashMap<NodeId, (Mat, Mat)>, NetError> {
+        check_supported(prog)?;
+        let mut wires: Vec<Aw<ZmExt2>> = Vec::with_capacity(prog.ops.len());
+        let mut exported_m31: HashMap<NodeId, (Mat, Mat)> = HashMap::new();
+
+        for (i, op) in prog.ops.iter().enumerate() {
+            self.node_cursor.store(i as u64, Ordering::Relaxed);
+            let (r, c) = prog.shapes[i];
+            let val = match op {
+                Op::Public { .. } => Aw::zeros(r * c),
+                Op::Input { .. } | Op::Param { .. } => {
+                    let (m_mine, m_held) = match leaves.get(&i) {
+                        Some((mm, mh)) if (mm.r, mm.c) == (r, c) && (mh.r, mh.c) == (r, c) => (mm, mh),
+                        _ => return proto(format!("leaf share {i} is missing or misshapen")),
+                    };
+                    let xq_mine: Vec<u64> = m_mine.d.iter().map(|&v| v as u64).collect();
+                    let xq_held: Vec<u64> = m_held.d.iter().map(|&v| v as u64).collect();
+                    self.party
+                        .import_from_coheld_mod_checked(&xq_mine, &xq_held, M31_Q, true)
+                }
+                Op::Contract { a, w, trans_w } => {
+                    let (ar, ac) = prog.shapes[*a];
+                    let acc = self.contract(i, &wires[*a], ar, ac, *w, *trans_w)?;
+                    if acc.len() != r * c {
+                        return proto(format!("contraction {i} returned {} entries, expected {}", acc.len(), r * c));
+                    }
+                    shift_round_zm(&mut self.party, &acc, FRAC).map_err(NetError::Protocol)?
+                }
+                Op::MatMulPriv { a, b, ta, tb } => {
+                    let (ar, ac) = prog.shapes[*a];
+                    let (br, bc) = prog.shapes[*b];
+                    let (x, m, k) = if *ta {
+                        (transpose_aw(&wires[*a], ar, ac), ac, ar)
+                    } else {
+                        (wires[*a].clone(), ar, ac)
+                    };
+                    let (y, n) = if *tb {
+                        (transpose_aw(&wires[*b], br, bc), br)
+                    } else {
+                        (wires[*b].clone(), bc)
+                    };
+                    let d = (self.party.call_counter() % 3) as usize;
+                    let xp = self.party.to_pair_a::<ZmExt2>(&x, d);
+                    let yp = self.party.to_pair_a::<ZmExt2>(&y, d);
+                    let acc = self
+                        .party
+                        .matmul_pair_a::<ZmExt2>(d, &[xp], &[yp], m, k, n, false)
+                        .pop()
+                        .unwrap();
+                    shift_round_zm(&mut self.party, &acc, FRAC).map_err(NetError::Protocol)?
+                }
+                Op::BatchedEinsum { a, b, batch, ta, tb } => {
+                    let (ar_tot, ac) = prog.shapes[*a];
+                    let (br_tot, bc) = prog.shapes[*b];
+                    let (ar, br) = (ar_tot / *batch, br_tot / *batch);
+                    let (m, k) = if *ta { (ac, ar) } else { (ar, ac) };
+                    let n = if *tb { br } else { bc };
+                    let d = (self.party.call_counter() % 3) as usize;
+                    let mut xs = Vec::with_capacity(*batch);
+                    let mut ys = Vec::with_capacity(*batch);
+                    for j in 0..*batch {
+                        let x_slice = wires[*a].range(j * ar * ac..(j + 1) * ar * ac);
+                        let y_slice = wires[*b].range(j * br * bc..(j + 1) * br * bc);
+                        let x_eff = if *ta { transpose_aw(&x_slice, ar, ac) } else { x_slice };
+                        let y_eff = if *tb { transpose_aw(&y_slice, br, bc) } else { y_slice };
+                        xs.push(self.party.to_pair_a::<ZmExt2>(&x_eff, d));
+                        ys.push(self.party.to_pair_a::<ZmExt2>(&y_eff, d));
+                    }
+                    let outs = self.party.matmul_pair_a::<ZmExt2>(d, &xs, &ys, m, k, n, false);
+                    let mut acc = Aw::zeros(0);
+                    for o in outs {
+                        acc.extend(&o);
+                    }
+                    shift_round_zm(&mut self.party, &acc, FRAC).map_err(NetError::Protocol)?
+                }
+                Op::Add { a, b } => wires[*a].add(&wires[*b]),
+                Op::Sub { a, b } => wires[*a].sub(&wires[*b]),
+                Op::Neg { a } => wires[*a].neg(),
+                Op::Clip { a, lo, hi } => clip_zm(&mut self.party, &wires[*a], *lo, *hi)?,
+                Op::ClipVjp { x, dy, lo, hi } => clip_vjp_zm(&mut self.party, &wires[*x], &wires[*dy], *lo, *hi),
+                Op::SgdUpdate { param, grad, lr_shift } => {
+                    let step = shift_round_zm(&mut self.party, &wires[*grad], *lr_shift)
+                        .map_err(NetError::Protocol)?;
+                    wires[*param].sub(&step)
+                }
+                _ => return proto("unsupported node"),
+            };
+
+            if !matches!(op, Op::Public { .. }) {
+                let (m31_mine, m31_held) = self.party.convert_to_coheld_mod_checked(&val, M31_Q, 31);
+                let mat_mine = Mat::from_vec(r, c, m31_mine.into_iter().map(|v| v as u32).collect());
+                let mat_held = Mat::from_vec(r, c, m31_held.into_iter().map(|v| v as u32).collect());
+                self.record_words(record::NODE, i, &mat_mine.d)?;
+                exported_m31.insert(i, (mat_mine, mat_held));
+            }
+            wires.push(val);
+        }
+        self.party.flush();
+        Ok(exported_m31)
     }
 }
 
@@ -630,17 +1166,49 @@ pub struct Shard<A: Attestor> {
     listener: TcpListener,
     attestor: A,
     ledger: NonceLedger,
+    corrupt_frame: Option<usize>,
+    corrupt_contract_import: bool,
 }
 
 impl<A: Attestor> Shard<A> {
     pub fn new(listener: TcpListener, attestor: A) -> Self {
-        Shard { listener, attestor, ledger: NonceLedger::new() }
+        Shard {
+            listener,
+            attestor,
+            ledger: NonceLedger::new(),
+            corrupt_frame: None,
+            corrupt_contract_import: false,
+        }
+    }
+
+    /// Construct a shard that flips 1 bit of outgoing `MPC_FRAME` `frame_idx` on the real TCP wire
+    /// (used in adversarial integration tests to prove `dark-3pc-core` active MAC abort).
+    pub fn with_wire_corruption(listener: TcpListener, attestor: A, frame_idx: usize) -> Self {
+        Shard {
+            listener,
+            attestor,
+            ledger: NonceLedger::new(),
+            corrupt_frame: Some(frame_idx),
+            corrupt_contract_import: false,
+        }
+    }
+
+    /// Construct a shard that injects a `+1` additive error `Delta` on its peeled `Contract` share
+    /// right before re-importing across the `M31 -> ZmExt2` boundary (proving co-held MAC abort).
+    #[cfg(test)]
+    pub fn with_contract_delta_injection(listener: TcpListener, attestor: A) -> Self {
+        Shard {
+            listener,
+            attestor,
+            ledger: NonceLedger::new(),
+            corrupt_frame: None,
+            corrupt_contract_import: true,
+        }
     }
 
     /// Serve one session end to end. `transcript` receives every share this shard holds or is sent.
     pub fn serve_session(&mut self, transcript: Option<File>) -> Result<(), NetError> {
         let me = vendor_index(self.attestor.vendor());
-        // waiting for a client is not bounded; everything after it is
         let (mut stream, _) = self.listener.accept()?;
         wire::configure(&stream)?;
         let hello = wire::read_frame(&mut stream)?;
@@ -678,33 +1246,104 @@ impl<A: Attestor> Shard<A> {
         setup: &[u8],
         transcript: Option<File>,
     ) -> Result<(), (NetError, Option<Channel>)> {
-        let (mut env, prog, leaves, outputs) = match self.join(me, nonce, keys, setup, transcript) {
-            Ok(j) => j.finish(client),
+        let joined = match self.join(me, nonce, keys, setup, transcript) {
+            Ok(j) => j,
             Err(e) => return Err((e, Some(client))),
         };
-        let done = (|| -> Result<(), NetError> {
-            for (&i, m) in &leaves {
-                env.transcript.record(record::LEAF, i, &m.d)?;
+
+        let transcript_arc = Arc::new(Mutex::new(joined.transcript));
+        let node_cursor = Arc::new(AtomicU64::new(0));
+        let (mesh, _unused_client_sock, bridge) = match start_mesh_over_channels(
+            me,
+            joined.peers,
+            transcript_arc.clone(),
+            node_cursor.clone(),
+            self.corrupt_frame,
+        ) {
+            Ok(b) => b,
+            Err(e) => return Err((NetError::Io(e), Some(client))),
+        };
+
+        let party = Party::new(mesh, joined.pair_seeds, os_random());
+        let prog = joined.prog;
+        let leaves = joined.leaves;
+        let outputs = joined.outputs;
+        let mut runner = ShardRunner {
+            party,
+            pair_seeds: joined.pair_seeds,
+            client,
+            cfg: joined.cfg,
+            seed: joined.seed,
+            weights: joined.weights,
+            stages: HashMap::new(),
+            transcript: transcript_arc.clone(),
+            node_cursor,
+            rejected: 0,
+            corrupt_contract_import: self.corrupt_contract_import,
+        };
+
+        for (&i, (m_mine, _)) in &leaves {
+            if let Err(e) = runner.record_words(record::LEAF, i, &m_mine.d) {
+                let _ = bridge.abort_and_join();
+                return Err((e, Some(runner.client)));
             }
-            let values = mpc3::evaluate(&mut env, &prog, &leaves)?;
-            if let Some(f) = &mut env.transcript.0 {
-                f.flush()?;
+        }
+
+        let eval_res = catch_unwind(AssertUnwindSafe(|| runner.evaluate(&prog, &leaves)));
+        let ShardRunner {
+            party,
+            mut client,
+            rejected,
+            ..
+        } = runner;
+        drop(party);
+
+        match eval_res {
+            Ok(Ok(values)) => {
+                if let Err(e) = bridge.join_clean() {
+                    return Err((NetError::Io(e), Some(client)));
+                }
+                if let Err(e) = transcript_arc.lock().unwrap().flush() {
+                    return Err((NetError::Io(e), Some(client)));
+                }
+                let mut m = Writer::tagged(DONE);
+                m.u64(rejected);
+                m.u64(outputs.len() as u64);
+                for &o in &outputs {
+                    m.u64(o as u64);
+                    m.mat(&values[&o].0);
+                    m.mat(&values[&o].1);
+                }
+                if let Err(e) = client.send(&m.0) {
+                    return Err((NetError::Io(e), Some(client)));
+                }
+                Ok(())
             }
-            let mut m = Writer::tagged(DONE);
-            m.u64(env.rejected);
-            m.u64(outputs.len() as u64);
-            for &o in &outputs {
-                m.u64(o as u64);
-                m.mat(&values[o]);
+            Ok(Err(e)) => {
+                let _ = bridge.abort_and_join();
+                Err((e, Some(client)))
             }
-            env.client.send(&m.0)?;
-            Ok(())
-        })();
-        done.map_err(|e| (e, Some(env.client)))
+            Err(payload) => {
+                let _ = bridge.abort_and_join();
+                let reason = payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
+                    .unwrap_or_else(|| "active 3PC MAC or consistency check aborted".into());
+                Err((NetError::Protocol(format!("3PC abort: {reason}")), Some(client)))
+            }
+        }
     }
 
-    /// Verify the triad, link to the peers and agree on the joint seed.
-    fn join(&mut self, me: usize, nonce: [u8; 32], keys: &Keypair, setup: &[u8], transcript: Option<File>) -> Result<Joined, NetError> {
+    /// Verify the triad, link to the peers, agree on the joint seed AND private pairwise 3PC seeds.
+    fn join(
+        &mut self,
+        me: usize,
+        nonce: [u8; 32],
+        keys: &Keypair,
+        setup: &[u8],
+        transcript: Option<File>,
+    ) -> Result<Joined, NetError> {
         let mut r = expect_tag(setup, SETUP)?;
         if r.u8()? as usize != me {
             return proto("setup is addressed to another shard");
@@ -742,7 +1381,7 @@ impl<A: Attestor> Shard<A> {
         }
         peers.sort_by_key(|p| p.0);
 
-        // commit, then reveal, one seed contribution per shard
+        // 1. Commit-reveal of joint seed (for common Sprayer LT draws and spark probes).
         let commit = |j: usize, c: &[u8]| -> [u8; 32] {
             let mut out = [0u8; 32];
             Xof::new(&[b"DRAGONSBREATH/CONDENSER/COMMIT/v1", &nonce, &[j as u8], c]).bytes(&mut out);
@@ -767,6 +1406,32 @@ impl<A: Attestor> Shard<A> {
         }
         let seed = TriadSeed::provision(&policy, &mut self.ledger, &offers, contributions).map_err(debug_err)?;
 
+        // 2. Pairwise secret seeds for `dark-3pc-core::Party` negotiated strictly over each attested 1-to-1 channel.
+        let my_pair_nonces: Vec<[u8; 32]> = (0..peers.len()).map(|_| os_random()).collect();
+        let out_msgs: Vec<Vec<u8>> = my_pair_nonces
+            .iter()
+            .map(|n| {
+                let mut w = Writer::tagged(PAIR_SEED);
+                w.raw(n);
+                w.0
+            })
+            .collect();
+        let in_msgs = exchange_each(&mut peers, &out_msgs)?;
+        let mut pair_seeds = [[0u8; 32]; 3];
+        for (((j, _), my_n), raw_in) in peers.iter().zip(&my_pair_nonces).zip(&in_msgs) {
+            let their_n: [u8; 32] = expect_tag(raw_in, PAIR_SEED)?.array()?;
+            let (lo, hi) = (me.min(*j), me.max(*j));
+            let (n_lo, n_hi) = if me < *j { (my_n, &their_n) } else { (&their_n, my_n) };
+            Xof::new(&[
+                b"DRAGONSBREATH/DARK3PC/PAIR/v1",
+                &nonce,
+                &[lo as u8, hi as u8],
+                n_lo,
+                n_hi,
+            ])
+            .bytes(&mut pair_seeds[*j]);
+        }
+
         let tier = match r.u8()? {
             0 => SecurityTier::Everyday80,
             1 => SecurityTier::Standard128,
@@ -778,7 +1443,7 @@ impl<A: Attestor> Shard<A> {
             return proto("spray settings out of range");
         }
         let prog = get_program(&mut r)?;
-        mpc3::check_supported(&prog)?;
+        check_supported(&prog)?;
         let mut weights = HashMap::new();
         let mut leaves = HashMap::new();
         for (i, op) in prog.ops.iter().enumerate() {
@@ -791,7 +1456,9 @@ impl<A: Attestor> Shard<A> {
                     weights.insert(i, m);
                 }
                 Op::Input { .. } | Op::Param { .. } => {
-                    leaves.insert(i, r.mat()?);
+                    let mine = r.mat()?;
+                    let held = r.mat()?;
+                    leaves.insert(i, (mine, held));
                 }
                 _ => {}
             }
@@ -805,43 +1472,24 @@ impl<A: Attestor> Shard<A> {
             }
             outputs.push(o);
         }
-        let corr = Correlations::new(me, CorrShare { seed: r.array()?, corrections: r.bytes()?.to_vec() });
         r.end()?;
         let transcript = Transcript(transcript.map(BufWriter::new));
-        Ok(Joined { me, peers, corr, cfg, seed, weights, transcript, prog, leaves, outputs })
+        Ok(Joined { me, peers, pair_seeds, cfg, seed, weights, transcript, prog, leaves, outputs })
     }
 }
 
 struct Joined {
+    #[allow(dead_code)]
     me: usize,
     peers: Vec<(usize, Channel)>,
-    corr: Correlations,
+    pair_seeds: [[u8; 32]; 3],
     cfg: SessionConfig,
     seed: TriadSeed,
     weights: HashMap<NodeId, Mat>,
     transcript: Transcript,
     prog: TensorProgram,
-    leaves: HashMap<NodeId, Mat>,
+    leaves: HashMap<NodeId, (Mat, Mat)>,
     outputs: Vec<NodeId>,
-}
-
-impl Joined {
-    fn finish(self, client: Channel) -> (ShardEnv, TensorProgram, HashMap<NodeId, Mat>, Vec<NodeId>) {
-        let env = ShardEnv {
-            me: self.me,
-            peers: self.peers,
-            client,
-            corr: self.corr,
-            cfg: self.cfg,
-            seed: self.seed,
-            weights: self.weights,
-            stages: HashMap::new(),
-            transcript: self.transcript,
-            node: 0,
-            rejected: 0,
-        };
-        (env, self.prog, self.leaves, self.outputs)
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -920,15 +1568,14 @@ pub fn run_session(
     let mut leaf_shares: [BTreeMap<NodeId, Mat>; 3] = Default::default();
     for (i, op) in prog.ops.iter().enumerate() {
         if matches!(op, Op::Input { .. } | Op::Param { .. }) {
-            for (p, s) in mpc3::split(&leaves[&i].to_field(), &mut rng).into_iter().enumerate() {
+            for (p, s) in split_m31(&leaves[&i].to_field(), &mut rng).into_iter().enumerate() {
                 leaf_shares[p].insert(i, s);
             }
         }
     }
-    let corr = mpc3::deal(&mpc3::plan(prog)?, &os_random());
 
     let mut links = Vec::new();
-    for (i, (mut s, c)) in streams.into_iter().zip(corr).enumerate() {
+    for (i, mut s) in streams.into_iter().enumerate() {
         let keys = Keypair::generate();
         let mut m = Writer::tagged(CLIENT_KEY);
         m.raw(&keys.public);
@@ -946,23 +1593,28 @@ pub fn run_session(
         for (n, op) in prog.ops.iter().enumerate() {
             match op {
                 Op::Public { .. } => m.mat(&leaves[&n].to_field()),
-                Op::Input { .. } | Op::Param { .. } => m.mat(&leaf_shares[i][&n]),
+                Op::Input { .. } | Op::Param { .. } => {
+                    m.mat(&leaf_shares[i][&n]);
+                    m.mat(&leaf_shares[(i + 2) % 3][&n]);
+                }
                 _ => {}
             }
         }
         m.u64(outputs.len() as u64);
         outputs.iter().for_each(|&o| m.u64(o as u64));
-        m.raw(&c.seed);
-        m.bytes(&c.corrections);
         ch.send(&m.0)?;
         links.push(ch);
     }
 
     let mut sent = 0u64;
     loop {
-        let mut msgs = Vec::new();
-        for (i, l) in links.iter_mut().enumerate() {
-            let m = l.recv()?;
+        let recv_results: Vec<io::Result<Vec<u8>>> = std::thread::scope(|s| {
+            let hs: Vec<_> = links.iter_mut().map(|l| s.spawn(move || l.recv())).collect();
+            hs.into_iter().map(|h| h.join().expect("client recv thread")).collect()
+        });
+        let mut msgs = Vec::with_capacity(3);
+        for (i, res) in recv_results.into_iter().enumerate() {
+            let m = res?;
             if m.first() == Some(&FAILED) {
                 return proto(format!("shard {i} failed: {}", String::from_utf8_lossy(&m[1..])));
             }
@@ -988,7 +1640,9 @@ pub fn run_session(
                         let d = Droplet::decode(r.bytes()?).map_err(debug_err)?;
                         match &mut sum {
                             None => sum = Some(d),
-                            Some(s) if s.id == d.id && (s.query.r, s.query.c) == (d.query.r, d.query.c) => s.query.add_assign(&d.query),
+                            Some(s) if s.id == d.id && (s.query.r, s.query.c) == (d.query.r, d.query.c) => {
+                                s.query.add_assign(&d.query)
+                            }
                             Some(_) => return proto("droplet shares do not line up"),
                         }
                     }
@@ -1007,8 +1661,10 @@ pub fn run_session(
                     m.u64(answers.len() as u64);
                 }
                 for (id, y) in answers {
-                    for (m, s) in out.iter_mut().zip(mpc3::split(&y, &mut rng)) {
-                        m.bytes(&encode_response(id, &s));
+                    let s = split_m31(&y, &mut rng);
+                    for (i, m) in out.iter_mut().enumerate() {
+                        m.bytes(&encode_response(id, &s[i]));
+                        m.bytes(&encode_response(id, &s[(i + 2) % 3]));
                     }
                 }
                 for (l, m) in links.iter_mut().zip(out) {
@@ -1017,31 +1673,49 @@ pub fn run_session(
             }
             Some(&DONE) => {
                 let mut rejected = Vec::new();
-                let mut shares: Vec<Vec<Mat>> = Vec::new();
+                let mut shares_mine: Vec<Vec<Mat>> = Vec::new();
+                let mut shares_held: Vec<Vec<Mat>> = Vec::new();
                 for m in &msgs {
                     let mut r = expect_tag(m, DONE)?;
                     rejected.push(r.u64()?);
                     if r.size()? != outputs.len() {
                         return proto("wrong output count");
                     }
-                    let mut v = Vec::new();
+                    let mut vm = Vec::new();
+                    let mut vh = Vec::new();
                     for &o in outputs {
                         if r.size()? != o {
                             return proto("wrong output node");
                         }
-                        let m = r.mat()?;
-                        if (m.r, m.c) != prog.shapes[o] {
+                        let mm = r.mat()?;
+                        let mh = r.mat()?;
+                        if (mm.r, mm.c) != prog.shapes[o] || (mh.r, mh.c) != prog.shapes[o] {
                             return proto("output share is misshapen");
                         }
-                        v.push(m);
+                        vm.push(mm);
+                        vh.push(mh);
                     }
-                    shares.push(v);
+                    shares_mine.push(vm);
+                    shares_held.push(vh);
                 }
                 if rejected.iter().any(|&x| x != rejected[0]) {
                     return proto("shards disagree about rejected droplets");
                 }
+                for k in 0..outputs.len() {
+                    for i in 0..3 {
+                        if shares_mine[i][k] != shares_held[(i + 1) % 3][k] {
+                            return proto("co-held final output share mismatch across shards");
+                        }
+                    }
+                }
                 let outputs = (0..outputs.len())
-                    .map(|k| IMat::from_field(&mpc3::reconstruct([&shares[0][k], &shares[1][k], &shares[2][k]])))
+                    .map(|k| {
+                        IMat::from_field(&reconstruct_m31([
+                            &shares_mine[0][k],
+                            &shares_mine[1][k],
+                            &shares_mine[2][k],
+                        ]))
+                    })
                     .collect();
                 return Ok(SessionOutput { outputs, envelopes, droplets: sent, rejected: rejected[0] });
             }
@@ -1060,5 +1734,333 @@ impl Pool for PoisonPool {
             y.d[0] = fadd(y.d[0], 1);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::program::{lora_step, run_clear, stencil};
+    use dragons_breath_core::field::matmul;
+    use std::collections::BTreeSet;
+
+    fn run_dark3pc_local(prog: &TensorProgram, leaves: &HashMap<NodeId, IMat>) -> Vec<IMat> {
+        let mut rng = Xof::new(&[b"dark3pc-condenser-test"]);
+        let mut shares: [HashMap<NodeId, Mat>; 3] = Default::default();
+        let mut weights = HashMap::new();
+        for (i, op) in prog.ops.iter().enumerate() {
+            match op {
+                Op::Input { .. } | Op::Param { .. } => {
+                    for (p, s) in split_m31(&leaves[&i].to_field(), &mut rng).into_iter().enumerate() {
+                        shares[p].insert(i, s);
+                    }
+                }
+                Op::Public { .. } => {
+                    weights.insert(i, leaves[&i].to_field());
+                }
+                _ => {}
+            }
+        }
+        let (meshes, _clients) = Mesh::local_three().expect("local_three");
+        let out: Vec<HashMap<NodeId, Mat>> = std::thread::scope(|s| {
+            let hs: Vec<_> = meshes
+                .into_iter()
+                .zip(&shares)
+                .map(|(mesh, my_leaves)| {
+                    let weights = weights.clone();
+                    s.spawn(move || {
+                        let id = mesh.id;
+                        let pair: [[u8; 32]; 3] = std::array::from_fn(|j| {
+                            if j == id {
+                                [0u8; 32]
+                            } else {
+                                [(id.min(j) * 7 + id.max(j)) as u8 + 29; 32]
+                            }
+                        });
+                        let party = Party::new(mesh, pair, [id as u8 + 91; 32]);
+                        // Evaluate with local contraction on shares (`x_share * W` mod M31) for pure barrier testing.
+                        check_supported(prog).unwrap();
+                        let mut p = party;
+                        let mut wires: Vec<Aw<ZmExt2>> = Vec::with_capacity(prog.ops.len());
+                        let mut exported: HashMap<NodeId, Mat> = HashMap::new();
+                        for (i, op) in prog.ops.iter().enumerate() {
+                            let (r, c) = prog.shapes[i];
+                            let val = match op {
+                                Op::Public { .. } => Aw::zeros(r * c),
+                                Op::Input { .. } | Op::Param { .. } => {
+                                    let m = &my_leaves[&i];
+                                    let xq: Vec<u64> = m.d.iter().map(|&v| v as u64).collect();
+                                    p.import_from_mod_checked(&xq, M31_Q, true)
+                                }
+                                Op::Contract { a, w, trans_w } => {
+                                    let (ar, ac) = prog.shapes[*a];
+                                    let (xm_mine, xm_held) = p.convert_to_coheld_mod_checked(&wires[*a], M31_Q, 31);
+                                    let xmat_m = Mat::from_vec(ar, ac, xm_mine.into_iter().map(|v| v as u32).collect());
+                                    let xmat_h = Mat::from_vec(ar, ac, xm_held.into_iter().map(|v| v as u32).collect());
+                                    let wmat = if *trans_w { weights[w].transpose() } else { weights[w].clone() };
+                                    let ymat_m = matmul(&xmat_m, &wmat);
+                                    let ymat_h = matmul(&xmat_h, &wmat);
+                                    let yu_m: Vec<u64> = ymat_m.d.into_iter().map(|v| v as u64).collect();
+                                    let yu_h: Vec<u64> = ymat_h.d.into_iter().map(|v| v as u64).collect();
+                                    let acc = p.import_from_coheld_mod_checked(&yu_m, &yu_h, M31_Q, true);
+                                    shift_round_zm(&mut p, &acc, FRAC).unwrap()
+                                }
+                                Op::MatMulPriv { a, b, ta, tb } => {
+                                    let (ar, ac) = prog.shapes[*a];
+                                    let (br, bc) = prog.shapes[*b];
+                                    let (x, m, k) = if *ta {
+                                        (transpose_aw(&wires[*a], ar, ac), ac, ar)
+                                    } else {
+                                        (wires[*a].clone(), ar, ac)
+                                    };
+                                    let (y, n) = if *tb {
+                                        (transpose_aw(&wires[*b], br, bc), br)
+                                    } else {
+                                        (wires[*b].clone(), bc)
+                                    };
+                                    let d = (p.call_counter() % 3) as usize;
+                                    let xp = p.to_pair_a::<ZmExt2>(&x, d);
+                                    let yp = p.to_pair_a::<ZmExt2>(&y, d);
+                                    let acc = p.matmul_pair_a::<ZmExt2>(d, &[xp], &[yp], m, k, n, false).pop().unwrap();
+                                    shift_round_zm(&mut p, &acc, FRAC).unwrap()
+                                }
+                                Op::BatchedEinsum { a, b, batch, ta, tb } => {
+                                    let (ar_tot, ac) = prog.shapes[*a];
+                                    let (br_tot, bc) = prog.shapes[*b];
+                                    let (ar, br) = (ar_tot / *batch, br_tot / *batch);
+                                    let (m, k) = if *ta { (ac, ar) } else { (ar, ac) };
+                                    let n = if *tb { br } else { bc };
+                                    let d = (p.call_counter() % 3) as usize;
+                                    let mut xs = Vec::new();
+                                    let mut ys = Vec::new();
+                                    for j in 0..*batch {
+                                        let xs_j = wires[*a].range(j * ar * ac..(j + 1) * ar * ac);
+                                        let ys_j = wires[*b].range(j * br * bc..(j + 1) * br * bc);
+                                        xs.push(p.to_pair_a::<ZmExt2>(&if *ta { transpose_aw(&xs_j, ar, ac) } else { xs_j }, d));
+                                        ys.push(p.to_pair_a::<ZmExt2>(&if *tb { transpose_aw(&ys_j, br, bc) } else { ys_j }, d));
+                                    }
+                                    let outs = p.matmul_pair_a::<ZmExt2>(d, &xs, &ys, m, k, n, false);
+                                    let mut acc = Aw::zeros(0);
+                                    for o in outs {
+                                        acc.extend(&o);
+                                    }
+                                    shift_round_zm(&mut p, &acc, FRAC).unwrap()
+                                }
+                                Op::Add { a, b } => wires[*a].add(&wires[*b]),
+                                Op::Sub { a, b } => wires[*a].sub(&wires[*b]),
+                                Op::Neg { a } => wires[*a].neg(),
+                                Op::Clip { a, lo, hi } => clip_zm(&mut p, &wires[*a], *lo, *hi).unwrap(),
+                                Op::ClipVjp { x, dy, lo, hi } => clip_vjp_zm(&mut p, &wires[*x], &wires[*dy], *lo, *hi),
+                                Op::SgdUpdate { param, grad, lr_shift } => {
+                                    let step = shift_round_zm(&mut p, &wires[*grad], *lr_shift).unwrap();
+                                    wires[*param].sub(&step)
+                                }
+                                _ => unreachable!(),
+                            };
+                            if !matches!(op, Op::Public { .. }) {
+                                let m31_u64 = p.convert_to_mod_checked(&val, M31_Q, 31);
+                                exported.insert(i, Mat::from_vec(r, c, m31_u64.into_iter().map(|v| v as u32).collect()));
+                            }
+                            wires.push(val);
+                        }
+                        p.flush();
+                        exported
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        (0..prog.ops.len())
+            .map(|i| {
+                if matches!(prog.ops[i], Op::Public { .. }) {
+                    IMat::zeros(prog.shapes[i].0, prog.shapes[i].1)
+                } else {
+                    IMat::from_field(&reconstruct_m31([&out[0][&i], &out[1][&i], &out[2][&i]]))
+                }
+            })
+            .collect()
+    }
+
+    fn probe_values(bound: i64, n: usize, tag: &str) -> Vec<i64> {
+        let mut x = Xof::new(&[b"probe", tag.as_bytes()]);
+        let mut v = vec![0, 1, -1, bound, -bound, bound - 1, 1 - bound, 127, 128, -128, -129, 255, 256, -256, -257];
+        v.retain(|a| a.abs() <= bound);
+        while v.len() < n {
+            let small = x.below(2) == 0;
+            let b = if small { bound.min(5000) } else { bound };
+            v.push(x.below(2 * b as u64 + 1) as i64 - b);
+        }
+        v
+    }
+
+    #[test]
+    fn dark3pc_shifts_clips_and_lora_are_bit_exact_over_whole_range() {
+        let n = 64;
+        let mut p = TensorProgram::new();
+        let x = p.add(Op::Param { r: 1, c: n, bound: RANGE }).unwrap();
+        for (lo, hi) in [(0, 1024), (-256, 256), (-RANGE, RANGE), (-5, -5), (i64::MIN / 2, 0), (0, i64::MAX / 2)] {
+            p.add(Op::Clip { a: x, lo, hi }).unwrap();
+        }
+        let dy = p.add(Op::Input { r: 1, c: n, bound: RANGE }).unwrap();
+        for (lo, hi) in [(-256, 256), (0, 1), (i64::MIN / 2, 100), (-100, i64::MAX / 2), (-RANGE, RANGE)] {
+            p.add(Op::ClipVjp { x, dy, lo, hi }).unwrap();
+        }
+        let mut leaves = HashMap::new();
+        let mut xs = probe_values(RANGE, n, "x");
+        xs[20..32].copy_from_slice(&[-6, -5, -4, 99, 100, -100, -101, 1023, 1024, 1025, 2, -2]);
+        leaves.insert(x, IMat { r: 1, c: n, d: xs });
+        leaves.insert(dy, IMat { r: 1, c: n, d: probe_values(RANGE, n, "dy") });
+        let clear = run_clear(&p, &leaves).unwrap();
+        let got = run_dark3pc_local(&p, &leaves);
+        for (i, op) in p.ops.iter().enumerate() {
+            if !matches!(op, Op::Public { .. }) {
+                assert_eq!(got[i], clear[i], "node {i} {op:?}");
+            }
+        }
+
+        let d = lora_step(4, 12, 3, 6).unwrap();
+        let clear_d = run_clear(&d.prog, &d.leaves).unwrap();
+        let got_d = run_dark3pc_local(&d.prog, &d.leaves);
+        for (i, op) in d.prog.ops.iter().enumerate() {
+            if !matches!(op, Op::Public { .. }) {
+                assert_eq!(got_d[i], clear_d[i], "lora node {i}");
+            }
+        }
+        let st = stencil(3, 4, 4, 3).unwrap();
+        let clear_s = run_clear(&st.prog, &st.leaves).unwrap();
+        let got_s = run_dark3pc_local(&st.prog, &st.leaves);
+        for (i, op) in st.prog.ops.iter().enumerate() {
+            if !matches!(op, Op::Public { .. }) {
+                assert_eq!(got_s[i], clear_s[i], "stencil node {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn corrupt_shard_wire_tampering_aborts_via_dark3pc_mac_check() {
+        let demo = lora_step(4, 12, 3, 6).unwrap();
+        let snp_pki = tee_verify_core::synthetic::vendor_pki(Vendor::AmdSevSnp, "corrupt-snp");
+        let tdx_pki = tee_verify_core::synthetic::vendor_pki(Vendor::IntelTdx, "honest-tdx");
+        let nitro_pki = tee_verify_core::synthetic::vendor_pki(Vendor::AwsNitro, "honest-nitro");
+
+        let anchors = TrustAnchors {
+            amd_ark: vec![snp_pki.root.clone()],
+            intel_root: vec![tdx_pki.root.clone()],
+            aws_nitro: vec![nitro_pki.root.clone()],
+            ..Default::default()
+        };
+        let mut allowed = BTreeMap::new();
+        allowed.insert(Vendor::AmdSevSnp, BTreeSet::from([sha384(TEST_BINS[0])]));
+        allowed.insert(Vendor::IntelTdx, BTreeSet::from([sha384(TEST_BINS[1])]));
+        allowed.insert(Vendor::AwsNitro, BTreeSet::from([sha384(TEST_BINS[2])]));
+
+        let specs = [
+            (Vendor::AmdSevSnp, snp_pki, sha384(TEST_BINS[0]), Some(0usize)),
+            (Vendor::IntelTdx, tdx_pki, sha384(TEST_BINS[1]), None),
+            (Vendor::AwsNitro, nitro_pki, sha384(TEST_BINS[2]), None),
+        ];
+        let mut addrs = Vec::with_capacity(3);
+        let mut handles = Vec::with_capacity(3);
+        for (vendor, pki, measurement, corrupt) in specs {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            addrs.push(listener.local_addr().unwrap());
+            let att = PkiAttestor::new(vendor, pki, measurement, anchors.clone(), allowed.clone()).unwrap();
+            handles.push(std::thread::spawn(move || {
+                let mut shard = match corrupt {
+                    Some(idx) => Shard::with_wire_corruption(listener, att, idx),
+                    None => Shard::new(listener, att),
+                };
+                shard.serve_session(None)
+            }));
+        }
+
+        let cfg = SessionConfig { tier: SecurityTier::TestFast, ..SessionConfig::default() };
+        let res = run_session(
+            [addrs[0], addrs[1], addrs[2]],
+            |nonce| TriadPolicy {
+                anchors: anchors.clone(),
+                verify_policy: VerifyPolicy::default(),
+                time: VerifyTime::at(unix_now()),
+                allowed_measurements: allowed.clone(),
+                session_nonce: nonce,
+            },
+            &demo.prog,
+            &demo.leaves,
+            &demo.outputs,
+            &cfg,
+            &mut LocalPool,
+        );
+        assert!(res.is_err(), "active-malicious 3PC must abort when shard 0 tampers on wire");
+        let shard_results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(
+            shard_results[1].is_err() || shard_results[2].is_err(),
+            "at least one honest shard must detect the 3PC MAC/consistency violation: {shard_results:?}"
+        );
+    }
+
+    #[test]
+    fn corrupt_shard_contract_delta_injection_aborts_via_coheld_mac_check() {
+        let demo = lora_step(4, 12, 3, 6).unwrap();
+        let snp_pki = tee_verify_core::synthetic::vendor_pki(Vendor::AmdSevSnp, "delta-snp");
+        let tdx_pki = tee_verify_core::synthetic::vendor_pki(Vendor::IntelTdx, "delta-tdx");
+        let nitro_pki = tee_verify_core::synthetic::vendor_pki(Vendor::AwsNitro, "delta-nitro");
+
+        let anchors = TrustAnchors {
+            amd_ark: vec![snp_pki.root.clone()],
+            intel_root: vec![tdx_pki.root.clone()],
+            aws_nitro: vec![nitro_pki.root.clone()],
+            ..Default::default()
+        };
+        let mut allowed = BTreeMap::new();
+        allowed.insert(Vendor::AmdSevSnp, BTreeSet::from([sha384(TEST_BINS[0])]));
+        allowed.insert(Vendor::IntelTdx, BTreeSet::from([sha384(TEST_BINS[1])]));
+        allowed.insert(Vendor::AwsNitro, BTreeSet::from([sha384(TEST_BINS[2])]));
+
+        let specs = [
+            (Vendor::AmdSevSnp, snp_pki, sha384(TEST_BINS[0]), true),
+            (Vendor::IntelTdx, tdx_pki, sha384(TEST_BINS[1]), false),
+            (Vendor::AwsNitro, nitro_pki, sha384(TEST_BINS[2]), false),
+        ];
+        let mut addrs = Vec::with_capacity(3);
+        let mut handles = Vec::with_capacity(3);
+        for (vendor, pki, measurement, inject_delta) in specs {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            addrs.push(listener.local_addr().unwrap());
+            let att = PkiAttestor::new(vendor, pki, measurement, anchors.clone(), allowed.clone()).unwrap();
+            handles.push(std::thread::spawn(move || {
+                let mut shard = if inject_delta {
+                    Shard::with_contract_delta_injection(listener, att)
+                } else {
+                    Shard::new(listener, att)
+                };
+                shard.serve_session(None)
+            }));
+        }
+
+        let cfg = SessionConfig { tier: SecurityTier::TestFast, ..SessionConfig::default() };
+        let res = run_session(
+            [addrs[0], addrs[1], addrs[2]],
+            |nonce| TriadPolicy {
+                anchors: anchors.clone(),
+                verify_policy: VerifyPolicy::default(),
+                time: VerifyTime::at(unix_now()),
+                allowed_measurements: allowed.clone(),
+                session_nonce: nonce,
+            },
+            &demo.prog,
+            &demo.leaves,
+            &demo.outputs,
+            &cfg,
+            &mut LocalPool,
+        );
+        assert!(
+            res.is_err(),
+            "co-held M31 boundary must abort when corrupt shard 0 injects +1 Delta before Contract import"
+        );
+        let shard_results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(
+            shard_results[1].is_err() || shard_results[2].is_err(),
+            "honest shards must detect the co-held Contract share tampering: {shard_results:?}"
+        );
     }
 }

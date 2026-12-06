@@ -46,7 +46,7 @@ fn llm(max_new: usize, cfg: &SprayConfig, pool: Option<TcpStripPool>) -> Result<
     let mut clear = QuantLinear { weights: &qw, backend: ClearBackend::new(&qw) };
     let backend = match pool {
         Some(p) => SprayedBackend::with_provider(&qw, cfg.clone(), Box::new(p)),
-        None => SprayedBackend::new(&qw, cfg.clone()),
+        None => SprayedBackend::new_simulated(&qw, cfg.clone()),
     };
     let mut spray = QuantLinear { weights: &qw, backend };
     let mut runs = Vec::new();
@@ -71,7 +71,7 @@ fn llm(max_new: usize, cfg: &SprayConfig, pool: Option<TcpStripPool>) -> Result<
 /// Run `steps` iterations of a demo clear and sprayed, comparing every node value.
 fn demo(name: &str, d: Demo, steps: usize, cfg: &SprayConfig) -> Result<Value, String> {
     let mut leaves: HashMap<_, IMat> = d.leaves.clone();
-    let mut out = SprayOutsourcer::from_leaves(&d.prog, &leaves, cfg.clone()).map_err(|e| e.to_string())?;
+    let mut out = SprayOutsourcer::from_leaves_simulated(&d.prog, &leaves, cfg.clone()).map_err(|e| e.to_string())?;
     let (contracts, barriers) = d.prog.counts();
     let (mut clear_s, mut spray_s) = (0.0, 0.0);
     let mut losses = Vec::new();
@@ -113,7 +113,7 @@ fn biometric(cfg: &SprayConfig) -> Result<Value, String> {
     let q = quantize_embeddings(&queries);
     let b = BiometricSearch::new(batch, dim, gallery).map_err(|e| e.to_string())?;
     let leaves = HashMap::from([(b.queries, q.clone()), (b.gallery.0, gt)]);
-    let mut out = SprayOutsourcer::from_leaves(&b.prog, &leaves, cfg.clone()).map_err(|e| e.to_string())?;
+    let mut out = SprayOutsourcer::from_leaves_simulated(&b.prog, &leaves, cfg.clone()).map_err(|e| e.to_string())?;
     let t = Instant::now();
     let matches: Vec<Match> = b.search(&mut out, &q, 0, 128).map_err(|e| e.to_string())?;
     let search_s = t.elapsed().as_secs_f64();

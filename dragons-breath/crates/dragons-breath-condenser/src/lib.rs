@@ -9,7 +9,6 @@ pub mod hypergraph_bridge;
 pub mod sparse_moe;
 pub mod net_pool;
 pub mod spec_verify;
-pub mod mpc3;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod wire;
 #[cfg(not(target_arch = "wasm32"))]

@@ -57,8 +57,78 @@ use alloc::vec::Vec;
 use sha3::digest::{ExtendableOutput, Update, XofReader};
 use sha3::Shake256;
 
-use crate::cohomology::linalg;
 use crate::field::{fadd, fmul, fneg, fred, fsub, finv, matmul, Mat, Xof};
+
+/// Minimal dense `M31` linear-algebra helpers for commutant / ideal dimension checks.
+mod linalg {
+    use super::*;
+
+    pub fn rref(m: &mut [Vec<u32>], cols: usize) -> Vec<usize> {
+        let mut pivots = Vec::new();
+        let mut r = 0;
+        for c in 0..cols {
+            if r == m.len() {
+                break;
+            }
+            let Some(p) = (r..m.len()).find(|&i| m[i][c] != 0) else { continue };
+            m.swap(r, p);
+            let inv = finv(m[r][c]);
+            for v in m[r][c..].iter_mut() {
+                *v = fmul(*v, inv);
+            }
+            let pivot_row = m[r].clone();
+            for (i, row) in m.iter_mut().enumerate() {
+                let f = row[c];
+                if i == r || f == 0 {
+                    continue;
+                }
+                for (x, &y) in row[c..].iter_mut().zip(&pivot_row[c..]) {
+                    *x = fsub(*x, fmul(f, y));
+                }
+            }
+            pivots.push(c);
+            r += 1;
+        }
+        pivots
+    }
+
+    pub fn rank(rows: &[Vec<u32>], cols: usize) -> usize {
+        let mut m = rows.to_vec();
+        rref(&mut m, cols).len()
+    }
+
+    pub struct RowSpace {
+        cols: usize,
+        rows: Vec<(usize, Vec<u32>)>,
+    }
+
+    impl RowSpace {
+        pub fn new(cols: usize) -> Self {
+            RowSpace { cols, rows: Vec::new() }
+        }
+        pub fn rank(&self) -> usize {
+            self.rows.len()
+        }
+        pub fn insert(&mut self, mut v: Vec<u32>) -> bool {
+            debug_assert_eq!(v.len(), self.cols);
+            for (p, row) in &self.rows {
+                let f = v[*p];
+                if f != 0 {
+                    for (x, &y) in v.iter_mut().zip(row) {
+                        *x = fsub(*x, fmul(f, y));
+                    }
+                }
+            }
+            let Some(p) = v.iter().position(|&x| x != 0) else { return false };
+            let inv = finv(v[p]);
+            for x in v.iter_mut() {
+                *x = fmul(*x, inv);
+            }
+            self.rows.push((p, v));
+            true
+        }
+    }
+}
 
 const NEG1: u32 = crate::field::P - 1;
 

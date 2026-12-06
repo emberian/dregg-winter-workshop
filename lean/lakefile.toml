@@ -1,0 +1,7 @@
+name = "dww-spec"
+version = "0.1.0"
+defaultTargets = ["Spec"]
+
+[[lean_lib]]
+name = "Spec"
+globs = ["Spec", "Spec.+"]

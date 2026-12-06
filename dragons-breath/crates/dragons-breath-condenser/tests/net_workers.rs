@@ -13,7 +13,11 @@ fn opts() -> PoolOptions {
 }
 
 fn cfg(loss: f64, byzantine: f64) -> SprayConfig {
-    SprayConfig { tier: SecurityTier::TestFast, loss, byzantine, ..Default::default() }
+    let mut c = SprayConfig::default();
+    c.tier = SecurityTier::TestFast;
+    c.loss = loss;
+    c.byzantine = byzantine;
+    c
 }
 
 fn spawn(faults: &[WorkerFaults]) -> (LocalWorkers, TcpStripPool) {

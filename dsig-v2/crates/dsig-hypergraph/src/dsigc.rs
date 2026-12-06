@@ -23,7 +23,6 @@ pub const CMD_LOWER_CATENA_REGION: u8 = 10;
 pub const CMD_LOWER_CATENA_WREGION: u8 = 11;
 pub const CMD_EVAL_CATENA: u8 = 12;
 pub const CMD_EVAL_WREGION: u8 = 13;
-pub const CMD_CONDENSER_STEP: u8 = 14;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DsigcError {
