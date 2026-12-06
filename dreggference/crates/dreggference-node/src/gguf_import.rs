@@ -1613,8 +1613,14 @@ pub fn w_matrix_root(col_roots: &[[u8; 32]]) -> [u8; 32] {
 }
 
 /// Compute the 2-level `Dispute58` `(w_mat_root, w_col_roots)` directly from transcoded `.ptq1`
-/// column tiles (`128 x 128` tiles, each block carrying its exact integer `f16` `ColMaxNorm7` scale
-/// in bytes `26..28`), parallelized across all `dim_n` columns with `rayon`.
+/// column tiles (`128 x 128` tiles), parallelized across all `dim_n` columns with `rayon`.
+///
+/// Each committed 28-byte block carries the tile's integer scale `q` (the `i8` trailer
+/// `tile[3584 + c]` that [`Ptq1MatrixWorker`] multiplies into `Y`) as `i16` LE in bytes `26..28`,
+/// which is how `ScaleMode::ColMaxNorm7Int` decodes it. The `.ptq1` block itself stores
+/// `f16_of_small_int(q)` there; committing those bytes would make the court read
+/// `q = 127` as `0x57F0 = 22512`. Byte-identical to
+/// `dispute58::host::build_w_mat_tree_from_ptq1_tiles(tiles, k, n, true)`.
 pub fn w_matrix_root_from_ptq1_tiles(
     tiles: &[u8],
     dim_k: usize,
@@ -1641,8 +1647,10 @@ pub fn w_matrix_root_from_ptq1_tiles(
             for bl in 0..groups {
                 let tile_off = (bl * tile_cols + bj) * PTJ1_TILE_BYTES;
                 let blk_off = tile_off + c * PTQ1_0_BLOCK_BYTES;
-                let blk: [u8; PTQ1_0_BLOCK_BYTES] =
+                let mut blk: [u8; PTQ1_0_BLOCK_BYTES] =
                     tiles[blk_off..blk_off + PTQ1_0_BLOCK_BYTES].try_into().unwrap();
+                let q = tiles[tile_off + TILE * PTQ1_0_BLOCK_BYTES + c] as i8;
+                blk[26..28].copy_from_slice(&i16::from(q).to_le_bytes());
                 col_blocks.push(blk);
             }
             w_col_root(&col_blocks)

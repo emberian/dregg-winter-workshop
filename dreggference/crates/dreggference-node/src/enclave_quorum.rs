@@ -2187,6 +2187,103 @@ mod tests {
         assert_ne!(det, 0);
     }
 
+    /// Solve `M x = b` over `F_Q` for square invertible `M`, or `None` if singular.
+    fn solve_q(mut m: Vec<Vec<u64>>, mut b: Vec<u64>) -> Option<Vec<u64>> {
+        let n = b.len();
+        for col in 0..n {
+            let piv = (col..n).find(|&r| m[r][col] != 0)?;
+            m.swap(col, piv);
+            b.swap(col, piv);
+            let inv = mod_inv(m[col][col], Q_STREAM);
+            for v in m[col].iter_mut() {
+                *v = mul_q(*v, inv);
+            }
+            b[col] = mul_q(b[col], inv);
+            for r in 0..n {
+                if r != col && m[r][col] != 0 {
+                    let f = m[r][col];
+                    for k in 0..n {
+                        m[r][k] = sub_q(m[r][k], mul_q(f, m[col][k]));
+                    }
+                    b[r] = sub_q(b[r], mul_q(f, b[col]));
+                }
+            }
+        }
+        Some(b)
+    }
+
+    /// The pad budget is exact. Receipts `(round, leaf)` open `P + reply_mask` on one leaf of 64
+    /// coordinates, each on a different `e`-scalar pad block. With `e` receipts (across rounds,
+    /// leaves and requests) every transcript is explained by any other plaintext under some pads,
+    /// so it says nothing about `P`. One more receipt on the same blocks hands out a fixed linear
+    /// combination of plaintexts, which is why the client stops emitting receipts at `pad_e`. A
+    /// liar corrupting every leaf of a reply is convicted once per round, so it spends one unit.
+    #[test]
+    fn pad_budget_hides_e_receipts_across_rounds_and_e_plus_one_leaks() {
+        let e = 3;
+        let mut next = seeded_words(b"pad-budget");
+        let pads: Vec<u64> = (0..MERKLE_LEAF * e).map(|_| uniform_q(&mut next)).collect();
+        let nonce = [9u8; 32];
+        let count = 4 * MERKLE_LEAF;
+        // (round, request digest, opened leaf): two leaves of one round, then later rounds.
+        let receipts: Vec<(u32, [u8; 32], usize)> =
+            vec![(5, [1; 32], 0), (5, [1; 32], 3), (9, [2; 32], 1), (12, [3; 32], 2)];
+        let plain: Vec<Vec<u64>> = receipts.iter().map(|_| (0..count).map(|_| uniform_q(&mut next)).collect()).collect();
+        let opened: Vec<Vec<u64>> = receipts
+            .iter()
+            .zip(&plain)
+            .map(|(&(r, d, leaf), p)| {
+                let m = reply_mask(&nonce, r, &d, &pads, count);
+                (leaf * MERKLE_LEAF..(leaf + 1) * MERKLE_LEAF).map(|c| add_q(p[c], m[c])).collect()
+            })
+            .collect();
+        let h_of = |j: usize, off: usize| {
+            let (r, d, leaf) = receipts[j];
+            mask_coefficients(&nonce, r, &d, e, leaf * MERKLE_LEAF + off)
+        };
+
+        // e receipts: for an unrelated plaintext guess, solve every block's pads and re-derive the
+        // exact transcript.
+        let guess: Vec<Vec<u64>> = (0..e).map(|_| (0..count).map(|_| uniform_q(&mut next)).collect()).collect();
+        let mut alt = vec![0u64; MERKLE_LEAF * e];
+        for off in 0..MERKLE_LEAF {
+            let hm: Vec<Vec<u64>> = (0..e).map(|j| h_of(j, off)).collect();
+            let rhs: Vec<u64> =
+                (0..e).map(|j| sub_q(opened[j][off], guess[j][receipts[j].2 * MERKLE_LEAF + off])).collect();
+            let w = solve_q(hm, rhs).expect("e independent mask rows");
+            alt[off * e..(off + 1) * e].copy_from_slice(&w);
+        }
+        assert_ne!(alt, pads);
+        for j in 0..e {
+            let (r, d, leaf) = receipts[j];
+            let m = reply_mask(&nonce, r, &d, &alt, count);
+            for off in 0..MERKLE_LEAF {
+                let c = leaf * MERKLE_LEAF + off;
+                assert_eq!(add_q(guess[j][c], m[c]), opened[j][off], "receipt {j} coefficient {c}");
+            }
+        }
+
+        // e + 1 receipts: lambda with sum_j lambda_j h_j = 0 cancels the pads on every block.
+        for off in [0usize, 17, 63] {
+            let ht: Vec<Vec<u64>> = (0..e).map(|k| (0..e).map(|j| h_of(j, off)[k]).collect()).collect();
+            let last = h_of(e, off);
+            let mu = solve_q(ht, last.iter().map(|&v| sub_q(0, v)).collect()).unwrap();
+            let lam: Vec<u64> = mu.into_iter().chain([1]).collect();
+            let comb = |vals: &dyn Fn(usize) -> u64| (0..=e).fold(0u64, |a, j| add_q(a, mul_q(lam[j], vals(j))));
+            let from_receipts = comb(&|j| opened[j][off]);
+            let from_plain = comb(&|j| plain[j][receipts[j].2 * MERKLE_LEAF + off]);
+            assert_eq!(from_receipts, from_plain, "e + 1 receipts reveal a plaintext combination at offset {off}");
+        }
+
+        // One liar on every coordinate of a reply: one conviction, one unit of budget.
+        let cfg = QuorumConfig::new(2, 7, 2).unwrap();
+        let s: Vec<u64> = (0..count).map(|_| uniform_q(&mut next)).collect();
+        let ys = replies(&cfg, &s, &[(4, (0..count).collect())]);
+        let d = decode(&cfg, &ys, &[0, 1, 2, 3, 4, 5, 6]).unwrap();
+        assert_eq!(d.value, s);
+        assert_eq!(d.convictions, vec![Conviction { responder: 4, coordinate: 0 }]);
+    }
+
     #[test]
     fn malformed_shares_are_refused() {
         assert_eq!(lift_ternary(&vec![2i8; RING_N]), Err(QuorumError::BadShare));
