@@ -98,3 +98,6 @@ import PanZk.Passkey.DfaXorAndSound
 import PanZk.Passkey.ZkPasskeySound
 import PanZk.Passkey.Delegation
 import PanZk.Zkvm.ZeroCopyParser
+import PanZk.Zkvm.WordCompile
+import PanZk.Zkvm.TotalFuel
+import PanZk.Zkvm.ActivationChannel

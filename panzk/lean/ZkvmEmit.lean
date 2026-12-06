@@ -1,12 +1,13 @@
 import PanZk.Zkvm.Slice
 import PanZk.Zkvm.BinaryCircuit
+import PanZk.Zkvm.WordCompile
 import PanZk.Zkvm.GatesXorAnd
 import PanZk.Zkvm.ProgramBundle
 import PanZk.Zkvm.ProgramSexp
 import PanZk.Compile.Recognize
 import PanZk.Pancake.Codec
 
-open PanZk.Pancake PanZk.Compile PanZk.Zkvm PanZk.Zkvm.BinaryCircuit
+open PanZk.Pancake PanZk.Compile PanZk.Zkvm PanZk.Zkvm.BinaryCircuit PanZk.Zkvm.WordCompile
 open PanZk.Zkvm.ProgramBundle PanZk.Zkvm.ProgramSexp
 open Dsig.Compiler.RegionDescriptor
 
@@ -23,6 +24,13 @@ open Dsig.Compiler.RegionDescriptor
   `wiringSpec_xorand_sound`), and emit `<name>.{wiring,gates,xorand,pnk}` into `OUT_DIR`.
 * `panzk-zkvm-emit check-bundle PROGRAM.sexp OUT_DIR`:
   verify byte-for-byte that `<OUT_DIR>/<name>.{wiring,gates,xorand,pnk}` matches what Lean emits.
+* `panzk-zkvm-emit wprog VECTOR OUT.wprog`:
+  compile a `crep-eval` vector directly into a 64-bit `WordCircuit`, write deterministic binary
+  `WPRG` v1 bytes to `OUT.wprog`, and print row reduction stats versus `regionGatesBit`.
+* `panzk-zkvm-emit bundle-wprog PROGRAM.sexp OUT.wprog`:
+  parse a `.sexp` `ZkvmProgram`, verify `P.wfB = true`, compile directly into a 64-bit
+  `WordCircuit`, write binary `WPRG` v1 bytes to `OUT.wprog`, and print row reduction stats versus
+  `regionGatesBit`.
 * `panzk-zkvm-emit (bundle-wiring | bundle-gates | bundle-xorand | bundle-pancake) PROGRAM.sexp`:
   print a single bundle artifact to stdout. -/
 
@@ -55,6 +63,30 @@ def gatesOf (text : String) : Except String String := do
     let gs := regionGatesBit (fragRegion L p)
     let header := s!"gates {gs.length} inputs {64 * nPorts L} outputs {64 * nPorts L}"
     return String.intercalate "\n" (header :: (rows gs).map renderRow) ++ "\n"
+  | .ok _ => throw "expected a crep-eval vector"
+
+def formatRatio (num den : Nat) : String :=
+  if den = 0 then "inf"
+  else
+    let scaled := (num * 100) / den
+    let whole := scaled / 100
+    let frac := scaled % 100
+    let fracStr := if frac < 10 then s!"0{frac}" else toString frac
+    s!"{whole}.{fracStr}x"
+
+def wprogOf (text : String) : Except String (WordCircuit × Nat) := do
+  let forms ← (Sexp.parse text).mapError toString
+  let [form] := forms | throw "expected exactly one vector"
+  match decodeVector form with
+  | .error e => throw (toString e)
+  | .ok (.crepEval _ prog initial _ _) =>
+    let some p := FStmt.ofCrep initial.clock prog | throw "program is outside the compiled fragment"
+    let some (base, sIn) := MSt.ofCrep initial | throw "initial state is outside the compiled fragment"
+    let L := layoutOf base sIn
+    let r := fragRegion L p
+    let wc := compileWordRegion r
+    let bitGates := (regionGatesBitFast r).length
+    return (wc, bitGates)
   | .ok _ => throw "expected a crep-eval vector"
 
 def loadCheckedProgram (path : String) : IO (Except String ZkvmProgram) := do
@@ -119,6 +151,28 @@ def main (args : List String) : IO UInt32 := do
     match gatesOf (← IO.FS.readFile path) with
     | .ok s => IO.print s; return 0
     | .error e => IO.eprintln e; return 1
+  | ["wprog", path, outPath] =>
+    match wprogOf (← IO.FS.readFile path) with
+    | .ok (wc, bitGates) =>
+      let bytes := encodeWordCircuitWprg wc
+      IO.FS.writeBinFile outPath bytes
+      let totalRows := wc.andRows.length + wc.mulRows.length
+      IO.println s!"WPROG {path} -> {outPath} (words={wc.numWords}, inputs={wc.inputWords}, outputs={wc.outputWords}, andRows={wc.andRows.length}, mulRows={wc.mulRows.length}, totalRows={totalRows}, bitGates={bitGates}, reduction={formatRatio bitGates totalRows}, bytes={bytes.size})"
+      return 0
+    | .error e => IO.eprintln e; return 1
+  | ["bundle-wprog", path, outPath] =>
+    match ← loadCheckedProgram path with
+    | .ok P =>
+      let L := P.extLayout0
+      let r := fragRegion L P.externalize
+      let wc := compileWordRegion r
+      let bitGates := (regionGatesBitFast r).length
+      let bytes := encodeWordCircuitWprg wc
+      IO.FS.writeBinFile outPath bytes
+      let totalRows := wc.andRows.length + wc.mulRows.length
+      IO.println s!"BUNDLE-WPROG {P.name} -> {outPath} (words={wc.numWords}, inputs={wc.inputWords}, outputs={wc.outputWords}, andRows={wc.andRows.length}, mulRows={wc.mulRows.length}, totalRows={totalRows}, bitGates={bitGates}, reduction={formatRatio bitGates totalRows}, bytes={bytes.size})"
+      return 0
+    | .error e => IO.eprintln e; return 1
   | ["dump-sexp", name] =>
     match builtinProgram? name with
     | some P =>
@@ -181,5 +235,5 @@ def main (args : List String) : IO UInt32 := do
         let ok4 ← checkFileExact s!"{outDir}/{P.name}.pnk" pnk
         return if ok1 && ok2 && ok3 && ok4 then 0 else 1
   | _ =>
-    IO.eprintln "usage: panzk-zkvm-emit program [K] | gates VECTOR | xorand VECTOR | dump-sexp NAME | emit-bundle PROG.sexp OUT_DIR | check-bundle PROG.sexp OUT_DIR | bundle-{wiring,gates,xorand,pancake} PROG.sexp"
+    IO.eprintln "usage: panzk-zkvm-emit program [K] | gates VECTOR | xorand VECTOR | wprog VECTOR OUT.wprog | dump-sexp NAME | emit-bundle PROG.sexp OUT_DIR | check-bundle PROG.sexp OUT_DIR | bundle-{wiring,gates,xorand,pancake} PROG.sexp | bundle-wprog PROG.sexp OUT.wprog"
     return 2
