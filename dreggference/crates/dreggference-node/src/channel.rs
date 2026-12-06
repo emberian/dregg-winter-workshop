@@ -1375,7 +1375,7 @@ impl AnonPoolLedger {
             vault_bump,
             &policy.quorum,
             &policy.attesters,
-            hfhss_wire::ed25519_strict::strict_point,
+            dreggference_wire::ed25519_strict::strict_point,
         )?;
         let tree = SparseAnonPoolTree::new(usize::from(policy.depth))?;
         debug_assert_eq!(state.current_root(), tree.root());
@@ -1404,7 +1404,7 @@ impl AnonPoolLedger {
         new_entry: PoolAttester,
     ) -> Result<(), AnonPoolOpenError> {
         self.vault
-            .rotate_attester(old_key, new_entry, hfhss_wire::ed25519_strict::strict_point)
+            .rotate_attester(old_key, new_entry, dreggference_wire::ed25519_strict::strict_point)
             .map_err(AnonPoolOpenError::Pool)?;
         if let Some(slot) = self.policy.attesters.iter_mut().find(|a| &a.key == old_key) {
             *slot = new_entry;

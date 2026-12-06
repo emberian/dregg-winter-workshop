@@ -2386,7 +2386,7 @@ pub fn collect_quorum_attestations_pinned<D: AsRef<[u8]>>(
         VerifyingKey::from_bytes(pk)
             .is_ok_and(|vk| vk.verify_strict(msg, &Signature::from_bytes(sig)).is_ok())
     };
-    let strict = hfhss_wire::ed25519_strict::strict_point;
+    let strict = dreggference_wire::ed25519_strict::strict_point;
     let claim_msg = claim.verified_open_message();
     let own_pk = own.map(|(pk, _)| pk);
     let mut out = QuorumCollection {
@@ -3717,7 +3717,7 @@ mod tests {
             0,
             &quorum,
             &attesters,
-            hfhss_wire::ed25519_strict::strict_point,
+            dreggference_wire::ed25519_strict::strict_point,
         )
         .unwrap();
         let pre = encode_verified_open_attestation(&signers, 1).unwrap();
@@ -3731,7 +3731,7 @@ mod tests {
                     open_ix_index: 1,
                     open_ix_data: &open_ix,
                 },
-                hfhss_wire::ed25519_strict::strict_point,
+                dreggference_wire::ed25519_strict::strict_point,
             )
             .map(|m| m.count_ones()),
             Ok(3)
@@ -4592,7 +4592,7 @@ mod tests {
                 max_per_vendor: 1,
             },
             &attesters,
-            hfhss_wire::ed25519_strict::strict_point,
+            dreggference_wire::ed25519_strict::strict_point,
         )
         .unwrap();
         let claim = PoolOpenClaim {
