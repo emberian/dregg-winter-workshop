@@ -30,8 +30,8 @@
 //! the system over the unknowns `X_j W` (sparse in the LT rows) and `R_t W` (dense, inactivated up front)
 //! by peeling with further inactivation; the inactive unknowns are solved by dense Gaussian elimination.
 
-use crate::field::{fadd, finv, fmul, fneg, fred, fsub, matmul, Mat, Xof, P};
-use crate::raa::{dot, WeightHint};
+use crate::field::{batch_finv, dot, fadd, finv, fmul, fneg, fsub, le_blocks, lincomb, matmul, Mat, Xof, P};
+use crate::raa::WeightHint;
 use crate::security::Params;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
@@ -76,9 +76,9 @@ fn put_frame(kind: u8, id: u64, m: &Mat) -> Vec<u8> {
     out.extend_from_slice(&id.to_le_bytes());
     out.extend_from_slice(&(m.r as u32).to_le_bytes());
     out.extend_from_slice(&(m.c as u32).to_le_bytes());
-    for &v in &m.d {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
+    le_blocks(&m.d, |b| {
+        out.extend_from_slice(b);
+    });
     out
 }
 
@@ -102,13 +102,9 @@ fn take_frame(kind: u8, b: &[u8]) -> Result<(u64, Mat), WireError> {
     if b.len() - HEADER_BYTES != want {
         return Err(if b.len() - HEADER_BYTES < want { WireError::Short } else { WireError::BadShape });
     }
-    let mut d = Vec::with_capacity(r * c);
-    for w in b[HEADER_BYTES..].chunks_exact(4) {
-        let v = u32::from_le_bytes(w.try_into().unwrap());
-        if v >= P {
-            return Err(WireError::OutOfField);
-        }
-        d.push(v);
+    let d: Vec<u32> = b[HEADER_BYTES..].chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+    if d.iter().fold(0, |m, &v| m.max(v)) >= P {
+        return Err(WireError::OutOfField);
     }
     Ok((id, Mat { r, c, d }))
 }
@@ -349,7 +345,8 @@ impl<'a> Sprayer<'a> {
         assert!(id <= self.max_id(), "droplet id out of range");
         let t = self.params.t;
         let beta = (t as u64 + 1 + id) as u32;
-        let mask = (0..t).map(|j| finv(fsub(beta, j as u32))).collect();
+        let mut mask: Vec<u32> = (0..t).map(|j| fsub(beta, j as u32)).collect();
+        batch_finv(&mut mask);
         let k = self.params.k_rows;
         if id < k as u64 {
             return Desc { data: vec![(id as usize, 1)], mask };
@@ -357,11 +354,8 @@ impl<'a> Sprayer<'a> {
         let mut x = Xof::new(&[b"DRGBRTH1/LT", &self.entropy, &self.label, &id.to_le_bytes()]);
         let u = x.unit_f64();
         let degree = self.cdf.iter().position(|&c| u < c).map_or(k, |i| i + 1);
-        let mut sup = BTreeSet::new();
-        while sup.len() < degree {
-            sup.insert(x.below(k as u64) as usize);
-        }
-        Desc { data: sup.into_iter().map(|j| (j, x.m31_nonzero())).collect(), mask }
+        let sup = distinct_sorted(&mut x, degree, k as u64);
+        Desc { data: sup.into_iter().map(|j| (j as usize, x.m31_nonzero())).collect(), mask }
     }
 
     /// Dense data row (length `k`) and mask row (length `T`) of droplet `id` over the blocks and masks.
@@ -382,10 +376,7 @@ impl<'a> Sprayer<'a> {
         let mut x = Xof::new(&[b"DRGBRTH1/E", &self.secret, &self.label, &id.to_le_bytes()]);
         (0..self.rb)
             .map(|_| {
-                let mut pos = BTreeSet::new();
-                while pos.len() < w {
-                    pos.insert(x.below(n as u64) as u32);
-                }
+                let pos = distinct_sorted(&mut x, w, n as u64);
                 pos.into_iter().map(|p| (p, x.m31_nonzero())).collect()
             })
             .collect()
@@ -396,12 +387,8 @@ impl<'a> Sprayer<'a> {
         let n = self.hint.cols;
         let mut m = Mat::zeros(self.rb, n);
         for (l, row) in self.noise(id).iter().enumerate() {
-            let out = m.row_mut(l);
-            for &(pos, v) in row {
-                for (o, &h) in out.iter_mut().zip(self.hint.hw.row(pos as usize)) {
-                    *o = fred(*o as u64 + v as u64 * h as u64);
-                }
-            }
+            let terms: Vec<(u32, &[u32])> = row.iter().map(|&(pos, v)| (v, self.hint.hw.row(pos as usize))).collect();
+            lincomb(m.row_mut(l), &terms);
         }
         m
     }
@@ -410,12 +397,13 @@ impl<'a> Sprayer<'a> {
     pub fn droplet(&mut self, id: u64) -> Droplet {
         let d = self.desc(id);
         let mut q = Mat::zeros(self.rb, self.hint.rows);
-        for &(j, a) in &d.data {
-            q.axpy(a, &self.blocks[j]);
-        }
-        for (t, &c) in d.mask.iter().enumerate() {
-            q.axpy(c, &self.masks[t]);
-        }
+        let terms: Vec<(u32, &[u32])> = d
+            .data
+            .iter()
+            .map(|&(j, a)| (a, &self.blocks[j].d[..]))
+            .chain(d.mask.iter().zip(&self.masks).map(|(&c, m)| (c, &m.d[..])))
+            .collect();
+        lincomb(&mut q.d, &terms);
         if self.params.noise_weight > 0 {
             let big_n = self.hint.raa.n();
             for (l, row) in self.noise(id).iter().enumerate() {
@@ -484,13 +472,13 @@ impl<'a> Sprayer<'a> {
             .iter()
             .map(|(id, y)| {
                 let d = self.desc(*id);
-                let mut coef = BTreeMap::new();
-                for (j, a) in d.data {
-                    coef.insert(j as u32, a);
-                }
-                for (t, c) in d.mask.into_iter().enumerate() {
-                    coef.insert((k + t) as u32, c);
-                }
+                // Data unknowns ascending, then the mask unknowns `k..k + T`: already sorted.
+                let coef: Vec<(u32, u32)> = d
+                    .data
+                    .into_iter()
+                    .map(|(j, a)| (j as u32, a))
+                    .chain(d.mask.into_iter().enumerate().map(|(t, c)| ((k + t) as u32, c)))
+                    .collect();
                 let mut rhs = y.clone();
                 if self.params.noise_weight > 0 {
                     rhs.sub_assign(&self.correction(*id));
@@ -498,7 +486,7 @@ impl<'a> Sprayer<'a> {
                 EqRow { coef, rhs }
             })
             .collect();
-        let solved = solve(k, self.params.t, eqs, self.rb, self.hint.cols, consistent);
+        let solved = solve(k, self.params.t, eqs, consistent);
         let (blocks, peeled, inactivated) = match solved {
             Ok(s) => s,
             Err(e) => {
@@ -585,11 +573,65 @@ pub fn droplets_for_no_stall(need: usize, fail: f64, target: f64) -> usize {
 // Peeling with inactivation
 // ---------------------------------------------------------------------------------------------
 
+/// `count` distinct values of `x.below(bound)` in ascending order: draws repeat until `count` distinct
+/// ones are seen.
+fn distinct_sorted(x: &mut Xof, count: usize, bound: u64) -> Vec<u32> {
+    let mut v: Vec<u32> = Vec::with_capacity(count);
+    while v.len() < count {
+        let d = x.below(bound) as u32;
+        if let Err(i) = v.binary_search(&d) {
+            v.insert(i, d);
+        }
+    }
+    v
+}
+
 /// One equation `sum_c coef[c] U_c = rhs` over the symbol unknowns `U_0..U_{k-1}` (data) and
 /// `U_k..U_{k+T-1}` (masks).
 struct EqRow {
-    coef: BTreeMap<u32, u32>,
+    /// `(unknown, coefficient)` ascending by unknown, every coefficient nonzero.
+    coef: Vec<(u32, u32)>,
     rhs: Mat,
+}
+
+impl EqRow {
+    fn get(&self, c: u32) -> Option<u32> {
+        self.coef.binary_search_by_key(&c, |e| e.0).ok().map(|i| self.coef[i].1)
+    }
+    fn placeholder() -> EqRow {
+        EqRow { coef: Vec::new(), rhs: Mat::zeros(0, 0) }
+    }
+}
+
+/// `dst - f * src` with unknown `j` dropped from both, entries that cancel removed; written to `out`.
+fn eliminate(dst: &[(u32, u32)], f: u32, src: &[(u32, u32)], j: u32, out: &mut Vec<(u32, u32)>) {
+    out.clear();
+    let (mut a, mut b) = (dst.iter().copied().peekable(), src.iter().copied().filter(|e| e.0 != j).peekable());
+    loop {
+        let (c, v) = match (a.peek().copied(), b.peek().copied()) {
+            (None, None) => break,
+            (Some((ca, va)), Some((cb, vb))) if ca == cb => {
+                a.next();
+                b.next();
+                (ca, fsub(va, fmul(f, vb)))
+            }
+            (Some((ca, va)), Some((cb, _))) if ca < cb => {
+                a.next();
+                (ca, va)
+            }
+            (Some(e), None) => {
+                a.next();
+                e
+            }
+            (_, Some((cb, vb))) => {
+                b.next();
+                (cb, fneg(fmul(f, vb)))
+            }
+        };
+        if c != j && v != 0 {
+            out.push((c, v));
+        }
+    }
 }
 
 const ACTIVE: u8 = 0;
@@ -600,7 +642,7 @@ const PIVOT: u8 = 2;
 /// one active unknown is a pivot for it (peeling), and when none exists the active unknown that occurs in
 /// the most rows is inactivated. The inactive unknowns are then solved by dense Gaussian elimination on the
 /// rows that remain. Returns `(data unknowns, peeled, inactivated)`.
-fn solve(k: usize, t: usize, mut rows: Vec<EqRow>, rb: usize, n: usize, consistent: bool) -> Result<(Vec<Mat>, usize, usize), SprayError> {
+fn solve(k: usize, t: usize, mut rows: Vec<EqRow>, consistent: bool) -> Result<(Vec<Mat>, usize, usize), SprayError> {
     let total = k + t;
     let mut state = vec![ACTIVE; total];
     for s in state.iter_mut().skip(k) {
@@ -609,7 +651,7 @@ fn solve(k: usize, t: usize, mut rows: Vec<EqRow>, rb: usize, n: usize, consiste
     let mut col_rows: Vec<Vec<usize>> = vec![Vec::new(); k];
     let mut adeg = vec![0usize; rows.len()];
     for (r, row) in rows.iter().enumerate() {
-        for &c in row.coef.keys() {
+        for &(c, _) in &row.coef {
             if (c as usize) < k {
                 col_rows[c as usize].push(r);
                 adeg[r] += 1;
@@ -620,15 +662,17 @@ fn solve(k: usize, t: usize, mut rows: Vec<EqRow>, rb: usize, n: usize, consiste
     let mut queue: Vec<usize> = (0..rows.len()).filter(|&r| adeg[r] == 1).collect();
     let mut pivots: Vec<(usize, usize)> = Vec::new(); // (row, unknown)
     let mut active_left = k;
+    let mut scratch: Vec<(u32, u32)> = Vec::new();
     loop {
         while let Some(r) = queue.pop() {
             if used[r] || adeg[r] != 1 {
                 continue;
             }
-            let j = *rows[r].coef.keys().find(|&&c| state[c as usize] == ACTIVE).unwrap() as usize;
-            let inv = finv(rows[r].coef[&(j as u32)]);
-            for v in rows[r].coef.values_mut() {
-                *v = fmul(*v, inv);
+            let (j, a) = *rows[r].coef.iter().find(|e| state[e.0 as usize] == ACTIVE).unwrap();
+            let j = j as usize;
+            let inv = finv(a);
+            for e in rows[r].coef.iter_mut() {
+                e.1 = fmul(e.1, inv);
             }
             for v in rows[r].rhs.d.iter_mut() {
                 *v = fmul(*v, inv);
@@ -637,28 +681,22 @@ fn solve(k: usize, t: usize, mut rows: Vec<EqRow>, rb: usize, n: usize, consiste
             state[j] = PIVOT;
             active_left -= 1;
             pivots.push((r, j));
-            let (prow, prhs) = (rows[r].coef.clone(), rows[r].rhs.clone());
+            // Every row eliminated against the pivot is unused, so never the pivot row itself.
+            let pivot = core::mem::replace(&mut rows[r], EqRow::placeholder());
             for &r2 in &col_rows[j] {
                 if used[r2] {
                     continue;
                 }
-                let Some(f) = rows[r2].coef.remove(&(j as u32)) else { continue };
-                for (&c, &v) in &prow {
-                    if c as usize == j {
-                        continue;
-                    }
-                    let e = rows[r2].coef.entry(c).or_insert(0);
-                    *e = fsub(*e, fmul(f, v));
-                    if *e == 0 {
-                        rows[r2].coef.remove(&c);
-                    }
-                }
-                rows[r2].rhs.axpy(fneg(f), &prhs);
+                let Some(f) = rows[r2].get(j as u32) else { continue };
+                eliminate(&rows[r2].coef, f, &pivot.coef, j as u32, &mut scratch);
+                core::mem::swap(&mut rows[r2].coef, &mut scratch);
+                rows[r2].rhs.axpy(fneg(f), &pivot.rhs);
                 adeg[r2] -= 1;
                 if adeg[r2] == 1 {
                     queue.push(r2);
                 }
             }
+            rows[r] = pivot;
         }
         if active_left == 0 {
             break;
@@ -674,18 +712,18 @@ fn solve(k: usize, t: usize, mut rows: Vec<EqRow>, rb: usize, n: usize, consiste
             }
             break;
         };
-        let live = |c: usize| col_rows[c].iter().filter(|&&r| !used[r] && rows[r].coef.contains_key(&(c as u32))).count();
+        let live = |c: usize| col_rows[c].iter().filter(|&&r| !used[r] && rows[r].get(c as u32).is_some()).count();
         let c = rows[r0]
             .coef
-            .keys()
-            .map(|&c| c as usize)
+            .iter()
+            .map(|e| e.0 as usize)
             .filter(|&c| state[c] == ACTIVE)
             .max_by_key(|&c| live(c))
             .unwrap();
         state[c] = INACTIVE;
         active_left -= 1;
         for &r2 in &col_rows[c] {
-            if !used[r2] && rows[r2].coef.contains_key(&(c as u32)) {
+            if !used[r2] && rows[r2].get(c as u32).is_some() {
                 adeg[r2] -= 1;
                 if adeg[r2] == 1 {
                     queue.push(r2);
@@ -704,7 +742,7 @@ fn solve(k: usize, t: usize, mut rows: Vec<EqRow>, rb: usize, n: usize, consiste
         .filter(|&r| !used[r])
         .map(|r| {
             let mut v = vec![0u32; m];
-            for (&c, &a) in &rows[r].coef {
+            for &(c, a) in &rows[r].coef {
                 v[col_of[c as usize]] = a;
             }
             (v, core::mem::replace(&mut rows[r].rhs, Mat::zeros(0, 0)))
@@ -723,7 +761,8 @@ fn solve(k: usize, t: usize, mut rows: Vec<EqRow>, rb: usize, n: usize, consiste
         for v in dense[rk].1.d.iter_mut() {
             *v = fmul(*v, inv);
         }
-        let (pv, pm) = dense[rk].clone();
+        // Rows reduced against the pivot skip `rk`, so it can step out of the table meanwhile.
+        let (pv, pm) = core::mem::replace(&mut dense[rk], (Vec::new(), Mat::zeros(0, 0)));
         for (r, (v, mat)) in dense.iter_mut().enumerate() {
             if r == rk || v[col] == 0 {
                 continue;
@@ -734,27 +773,30 @@ fn solve(k: usize, t: usize, mut rows: Vec<EqRow>, rb: usize, n: usize, consiste
             }
             mat.axpy(fneg(f), &pm);
         }
+        dense[rk] = (pv, pm);
         rk += 1;
     }
     if consistent && dense[rk..].iter().any(|(_, mat)| mat.d.iter().any(|&v| v != 0)) {
         return Err(SprayError::Inconsistent);
     }
     // Back-substitution: each pivot row holds one data unknown plus inactive unknowns only.
-    let mut out = vec![Mat::zeros(rb, n); k];
-    for (c, &u) in inactive.iter().enumerate() {
-        if u < k {
-            out[u] = dense[c].1.clone();
-        }
-    }
+    let mut out: Vec<Option<Mat>> = vec![None; k];
     for &(r, j) in &pivots {
-        let mut v = rows[r].rhs.clone();
-        for (&c, &a) in &rows[r].coef {
+        let mut v = core::mem::replace(&mut rows[r].rhs, Mat::zeros(0, 0));
+        for &(c, a) in &rows[r].coef {
             if c as usize != j {
                 v.axpy(fneg(a), &dense[col_of[c as usize]].1);
             }
         }
-        out[j] = v;
+        out[j] = Some(v);
     }
+    for (c, &u) in inactive.iter().enumerate() {
+        if u < k {
+            out[u] = Some(core::mem::replace(&mut dense[c].1, Mat::zeros(0, 0)));
+        }
+    }
+    // Every data unknown was either peeled or inactivated and then solved densely.
+    let out = out.into_iter().map(|m| m.expect("data unknown left unsolved")).collect();
     Ok((out, pivots.len(), m))
 }
 
