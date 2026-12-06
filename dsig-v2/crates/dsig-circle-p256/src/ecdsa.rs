@@ -25,7 +25,9 @@ use crate::mac_link::{
     self, BLOCKS, MAC_BITS, MacLinkError, MacLinkMaskLayout, MacLinkMasks, MacLinkProof,
     MacLinkWitnessSlots, REPS, SHARED_BITS,
 };
-use crate::quad_gkr::{self, GkrError, MaskLayout, QuadEntry, QuadGkrMasks, QuadGkrProof, QuadLayer, QuadProgram};
+use crate::quad_gkr::{
+    self, GkrError, MaskLayout, QuadEntry, QuadGkrMasks, QuadGkrProof, QuadLayerOps,
+};
 
 const DEPTH: usize = 9;
 const NUM_CHUNKS: usize = 128; // 128 chunks × 2 bits = 256 bits
@@ -79,7 +81,7 @@ impl ProjPt {
     }
 
     pub fn is_on_curve_affine(x: Fp256, y: Fp256) -> bool {
-        y.square() == x * x * x - Fp256::THREE * x + Fp256::CURVE_B
+        y.square_fast() == x * x * x - Fp256::THREE * x + Fp256::CURVE_B
     }
 
     /// Normalize to `(x/z, y/z, 1)` when finite or `(0, 1, 0)` when infinite.
@@ -95,12 +97,12 @@ impl ProjPt {
     /// Complete Renes–Costello–Batina doubling (`a = -3`, depth 2).
     pub fn rcb_dbl(self) -> Self {
         let (x, y, z) = (self.x, self.y, self.z);
-        let t0 = x.square();
-        let t1 = y.square();
-        let t2 = z.square();
-        let t3 = (x * y).double();
-        let z3_0 = (x * z).double();
-        let t4 = (y * z).double();
+        let t0 = x.square_fast();
+        let t1 = y.square_fast();
+        let t2 = z.square_fast();
+        let t3 = (x * y).double_fast();
+        let z3_0 = (x * z).double_fast();
+        let t4 = (y * z).double_fast();
 
         let y3_0 = Fp256::THREE * (Fp256::CURVE_B * t2 - z3_0);
         let x3_l = t1 - y3_0;
@@ -110,7 +112,7 @@ impl ProjPt {
 
         let y_out = x3_l * y3_l + t0_l * z3_l;
         let x_out = x3_l * t3 - t4 * z3_l;
-        let z_out = (t4 * t1).double().double();
+        let z_out = (t4 * t1).double_fast().double_fast();
         Self { x: x_out, y: y_out, z: z_out }
     }
 
@@ -147,9 +149,34 @@ impl ProjPt {
         }
         acc
     }
+
+    /// Projective 2-MSM `e * p + r * q` via Shamir/Straus trick (256 doublings instead of 512).
+    fn msm2_be(p: Self, e: &[u8; 32], q: Self, r: &[u8; 32]) -> Self {
+        let pq = p.rcb_add(q);
+        let mut acc = Self::IDENTITY;
+        for k in (0..256).rev() {
+            acc = acc.rcb_dbl();
+            match (be_bit(e, k), be_bit(r, k)) {
+                (false, false) => {}
+                (true, false) => acc = acc.rcb_add(p),
+                (false, true) => acc = acc.rcb_add(q),
+                (true, true) => acc = acc.rcb_add(pq),
+            }
+        }
+        acc
+    }
+
+    /// Exact projective equality check without field inversion.
+    #[inline]
+    fn proj_eq(self, other: Self) -> bool {
+        if self.z.is_zero() || other.z.is_zero() {
+            return self.z.is_zero() && other.z.is_zero();
+        }
+        self.x * other.z == other.x * self.z && self.y * other.z == other.y * self.z
+    }
 }
 
-#[inline]
+#[inline(always)]
 fn be_bit(bytes: &[u8; 32], k: usize) -> bool {
     (bytes[31 - k / 8] >> (k % 8)) & 1 == 1
 }
@@ -199,14 +226,17 @@ pub fn recover_ecdsa_point_r(
     let rhs = r_f * r_f * r_f - Fp256::THREE * r_f + Fp256::CURVE_B;
     let y_cand = rhs.sqrt()?;
 
-    // Compute `lhs = e*G + r*Q` and check which of `±y_cand` gives `s * (r, y_R) == lhs`.
+    // Compute `lhs = e*G + r*Q` via 2-MSM and `s_r = s * (r, y_cand)` once (0 inversions!).
+    // Since `s * (r, -y_cand) = (s_r.x : -s_r.y : s_r.z)`, one scalar mul tests both signs!
     let q_pt = ProjPt::affine(qx_f, qy_f);
-    let lhs = ProjPt::GENERATOR.scalar_mul_be(e).rcb_add(q_pt.scalar_mul_be(r)).normalize();
-    for y_try in [y_cand, -y_cand] {
-        let s_r = ProjPt::affine(r_f, y_try).scalar_mul_be(s).normalize();
-        if s_r == lhs {
-            return Some((r_f, y_try));
-        }
+    let lhs = ProjPt::msm2_be(ProjPt::GENERATOR, e, q_pt, r);
+    let s_r = ProjPt::affine(r_f, y_cand).scalar_mul_be(s);
+    if s_r.proj_eq(lhs) {
+        return Some((r_f, y_cand));
+    }
+    let neg_s_r = ProjPt { x: s_r.x, y: -s_r.y, z: s_r.z };
+    if neg_s_r.proj_eq(lhs) {
+        return Some((r_f, -y_cand));
     }
     None
 }
@@ -285,15 +315,447 @@ impl WitnessSlots {
     }
 
     fn ckpt(&self, idx: usize) -> [usize; 3] {
-        // idx in 1..NUM_CHUNKS
         let base = self.ckpts + (idx - 1) * 3;
         [base, base + 1, base + 2]
     }
 }
 
 // ------------------------------------------------------------------------------------------------
-// Depth-9 Layered Quadratic Assembler (Law #1 clean domain types)
+// Precompiled Depth-9 Layered Quadratic Template (compiled once per `(params, linked)`!)
 // ------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Coeff {
+    One,
+    NegOne,
+    Other(Fp256),
+}
+
+impl Coeff {
+    #[inline(always)]
+    fn from_fp(c: Fp256) -> Self {
+        if c == Fp256::ONE {
+            Self::One
+        } else if c == Fp256::NEG_ONE {
+            Self::NegOne
+        } else {
+            Self::Other(c)
+        }
+    }
+
+    #[inline(always)]
+    fn scale_fp(self, v: Fp256) -> Fp256 {
+        match self {
+            Self::One => v,
+            Self::NegOne => -v,
+            Self::Other(c) => c * v,
+        }
+    }
+
+    #[inline(always)]
+    fn scale_s<S: CircleScalar>(self, v: S) -> S {
+        match self {
+            Self::One => v,
+            Self::NegOne => -v,
+            Self::Other(c) => v.mul_base(c),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StaticEntry {
+    out: u32,
+    left: u32,
+    right: u32,
+    coeff: Coeff,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ZeroTerm {
+    left: u32,
+    right: u32,
+    coeff: Coeff,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ZeroCheck {
+    check_idx: u16,
+    terms_start: u32,
+    terms_len: u16,
+}
+
+struct StaticLayerTemplate {
+    log_out: usize,
+    log_in: usize,
+    o1: u32,
+    o2: u32,
+    one_wire_in: u32,
+    static_entries: Vec<StaticEntry>,
+    zero_checks: Vec<ZeroCheck>,
+    zero_terms: Vec<ZeroTerm>,
+    /// Only populated on layer 8 in standalone mode: `(check_idx, bit_wire)` for `qx || qy || e`.
+    pub_bit_checks: Vec<(u16, u32)>,
+}
+
+struct CompiledEcdsaTemplate {
+    one_wire: usize,
+    num_checks: usize,
+    log_ins: [usize; DEPTH],
+    layers: [StaticLayerTemplate; DEPTH],
+}
+
+/// Runtime view of one precompiled layer instantiated with `(z1_pows, z2_pows, pub_bits)`.
+/// Zero allocations, zero sorting, zero HashMaps!
+struct CompiledLayerView<'a> {
+    tmpl: &'a StaticLayerTemplate,
+    z1_pows: &'a [Fp256],
+    z2_pows: &'a [Fp256],
+    pub_bits: Option<&'a [bool; SHARED_BITS]>,
+}
+
+impl<'a> CompiledLayerView<'a> {
+    fn eval_base(&self, v_in: &[Fp256]) -> Vec<Fp256> {
+        let tmpl = self.tmpl;
+        let mut out = vec![Fp256::ZERO; 1usize << tmpl.log_out];
+        for e in &tmpl.static_entries {
+            let vl = v_in[e.left as usize];
+            let vr = v_in[e.right as usize];
+            if !vl.is_zero() && !vr.is_zero() {
+                let prod = if vl == Fp256::ONE {
+                    vr
+                } else if vr == Fp256::ONE {
+                    vl
+                } else {
+                    vl * vr
+                };
+                out[e.out as usize] += e.coeff.scale_fp(prod);
+            }
+        }
+        let o1 = tmpl.o1 as usize;
+        let o2 = tmpl.o2 as usize;
+        for zc in &tmpl.zero_checks {
+            let start = zc.terms_start as usize;
+            let terms = &tmpl.zero_terms[start..start + zc.terms_len as usize];
+            let mut val = Fp256::ZERO;
+            for t in terms {
+                let vl = v_in[t.left as usize];
+                let vr = v_in[t.right as usize];
+                if !vl.is_zero() && !vr.is_zero() {
+                    let prod = if vl == Fp256::ONE {
+                        vr
+                    } else if vr == Fp256::ONE {
+                        vl
+                    } else {
+                        vl * vr
+                    };
+                    val += t.coeff.scale_fp(prod);
+                }
+            }
+            if !val.is_zero() {
+                let k = zc.check_idx as usize;
+                out[o1] += self.z1_pows[k] * val;
+                out[o2] += self.z2_pows[k] * val;
+            }
+        }
+        if let Some(pbits) = self.pub_bits {
+            if !tmpl.pub_bit_checks.is_empty() {
+                let v_one = v_in[tmpl.one_wire_in as usize];
+                for (i, &(k, bw)) in tmpl.pub_bit_checks.iter().enumerate() {
+                    let diff = if pbits[i] { v_in[bw as usize] - v_one } else { v_in[bw as usize] };
+                    if !diff.is_zero() && !v_one.is_zero() {
+                        let val = v_one * diff;
+                        out[o1] += self.z1_pows[k as usize] * val;
+                        out[o2] += self.z2_pows[k as usize] * val;
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+impl<'a> QuadLayerOps for CompiledLayerView<'a> {
+    #[inline]
+    fn log_out(&self) -> usize {
+        self.tmpl.log_out
+    }
+    #[inline]
+    fn log_in(&self) -> usize {
+        self.tmpl.log_in
+    }
+
+    fn accumulate_phase1<S: CircleScalar>(&self, w_g: &[S], v_next_base: &[Fp256], a_tbl: &mut [S]) {
+        let tmpl = self.tmpl;
+        // 1. Static entries grouped by `(out, left)` — sums `v` in base field `Fp256`!
+        let entries = &tmpl.static_entries;
+        let mut i = 0;
+        while i < entries.len() {
+            let out = entries[i].out;
+            let wg = w_g[out as usize];
+            while i < entries.len() && entries[i].out == out {
+                let left = entries[i].left;
+                let mut v_sum = Fp256::ZERO;
+                while i < entries.len() && entries[i].out == out && entries[i].left == left {
+                    let e = &entries[i];
+                    let vr = v_next_base[e.right as usize];
+                    if !vr.is_zero() {
+                        v_sum += e.coeff.scale_fp(vr);
+                    }
+                    i += 1;
+                }
+                if !v_sum.is_zero() {
+                    if v_sum == Fp256::ONE {
+                        a_tbl[left as usize] += wg;
+                    } else if v_sum == Fp256::NEG_ONE {
+                        a_tbl[left as usize] -= wg;
+                    } else {
+                        a_tbl[left as usize] += wg.mul_base(v_sum);
+                    }
+                }
+            }
+        }
+
+        // 2. Parametric zero checks: combine `w_comb = w_g[o1]*z1^k + w_g[o2]*z2^k` ONCE per check!
+        let w1 = w_g[tmpl.o1 as usize];
+        let w2 = w_g[tmpl.o2 as usize];
+        for zc in &tmpl.zero_checks {
+            let start = zc.terms_start as usize;
+            let terms = &tmpl.zero_terms[start..start + zc.terms_len as usize];
+            let k = zc.check_idx as usize;
+            let mut w_comb_opt: Option<S> = None;
+            let mut ti = 0;
+            while ti < terms.len() {
+                let left = terms[ti].left;
+                let mut v_sum = Fp256::ZERO;
+                while ti < terms.len() && terms[ti].left == left {
+                    let t = &terms[ti];
+                    let vr = v_next_base[t.right as usize];
+                    if !vr.is_zero() {
+                        v_sum += t.coeff.scale_fp(vr);
+                    }
+                    ti += 1;
+                }
+                if !v_sum.is_zero() {
+                    let w_comb = *w_comb_opt.get_or_insert_with(|| {
+                        w1.mul_base(self.z1_pows[k]) + w2.mul_base(self.z2_pows[k])
+                    });
+                    if v_sum == Fp256::ONE {
+                        a_tbl[left as usize] += w_comb;
+                    } else if v_sum == Fp256::NEG_ONE {
+                        a_tbl[left as usize] -= w_comb;
+                    } else {
+                        a_tbl[left as usize] += w_comb.mul_base(v_sum);
+                    }
+                }
+            }
+        }
+
+        // 3. Standalone public bit pinning (on honest witness every `diff == 0` -> ZERO muls!).
+        if let Some(pbits) = self.pub_bits {
+            if !tmpl.pub_bit_checks.is_empty() {
+                let one_in = tmpl.one_wire_in as usize;
+                let v_one = v_next_base[one_in];
+                let mut sum_z1 = Fp256::ZERO;
+                let mut sum_z2 = Fp256::ZERO;
+                for (i, &(k, bw)) in tmpl.pub_bit_checks.iter().enumerate() {
+                    let diff = if pbits[i] { v_next_base[bw as usize] - v_one } else { v_next_base[bw as usize] };
+                    if !diff.is_zero() {
+                        sum_z1 += self.z1_pows[k as usize] * diff;
+                        sum_z2 += self.z2_pows[k as usize] * diff;
+                    }
+                }
+                if !sum_z1.is_zero() {
+                    a_tbl[one_in] += w1.mul_base(sum_z1);
+                }
+                if !sum_z2.is_zero() {
+                    a_tbl[one_in] += w2.mul_base(sum_z2);
+                }
+            }
+        }
+    }
+
+    fn accumulate_phase2<S: CircleScalar>(&self, w_g: &[S], eq_u: &[S], h_tbl: &mut [S]) {
+        let tmpl = self.tmpl;
+        // 1. Static entries grouped by `(out, left)` — 1 `S*S` mul per `(out, left)` subgroup!
+        let entries = &tmpl.static_entries;
+        let mut i = 0;
+        while i < entries.len() {
+            let out = entries[i].out;
+            let wg = w_g[out as usize];
+            while i < entries.len() && entries[i].out == out {
+                let left = entries[i].left;
+                let w_ol = wg * eq_u[left as usize];
+                while i < entries.len() && entries[i].out == out && entries[i].left == left {
+                    let e = &entries[i];
+                    h_tbl[e.right as usize] += e.coeff.scale_s(w_ol);
+                    i += 1;
+                }
+            }
+        }
+
+        // 2. Parametric zero checks.
+        let w1 = w_g[tmpl.o1 as usize];
+        let w2 = w_g[tmpl.o2 as usize];
+        for zc in &tmpl.zero_checks {
+            let start = zc.terms_start as usize;
+            let terms = &tmpl.zero_terms[start..start + zc.terms_len as usize];
+            let k = zc.check_idx as usize;
+            let w_comb = w1.mul_base(self.z1_pows[k]) + w2.mul_base(self.z2_pows[k]);
+            let mut ti = 0;
+            while ti < terms.len() {
+                let left = terms[ti].left;
+                let w_u = w_comb * eq_u[left as usize];
+                while ti < terms.len() && terms[ti].left == left {
+                    let t = &terms[ti];
+                    h_tbl[t.right as usize] += t.coeff.scale_s(w_u);
+                    ti += 1;
+                }
+            }
+        }
+
+        // 3. Standalone public bit pinning.
+        if let Some(pbits) = self.pub_bits {
+            if !tmpl.pub_bit_checks.is_empty() {
+                let one_in = tmpl.one_wire_in as usize;
+                let eu_one = eq_u[one_in];
+                let w1_eu = w1 * eu_one;
+                let w2_eu = w2 * eu_one;
+                let mut sum_z1_bits = Fp256::ZERO;
+                let mut sum_z2_bits = Fp256::ZERO;
+                for (i, &(k, bw)) in tmpl.pub_bit_checks.iter().enumerate() {
+                    let z1k = self.z1_pows[k as usize];
+                    let z2k = self.z2_pows[k as usize];
+                    h_tbl[bw as usize] += w1_eu.mul_base(z1k) + w2_eu.mul_base(z2k);
+                    if pbits[i] {
+                        sum_z1_bits += z1k;
+                        sum_z2_bits += z2k;
+                    }
+                }
+                h_tbl[one_in] -= w1_eu.mul_base(sum_z1_bits) + w2_eu.mul_base(sum_z2_bits);
+            }
+        }
+    }
+
+    fn eval_c_uv<S: CircleScalar>(&self, w_g: &[S], eq_u: &[S], eq_v: &[S]) -> S {
+        let tmpl = self.tmpl;
+        let mut total = S::wide_zero();
+
+        // 1. Static entries grouped by `(out, left)` with lazy `WideAcc`.
+        let entries = &tmpl.static_entries;
+        let mut i = 0;
+        while i < entries.len() {
+            let out = entries[i].out;
+            let mut out_acc = S::wide_zero();
+            while i < entries.len() && entries[i].out == out {
+                let left = entries[i].left;
+                let mut r_acc = S::ZERO;
+                while i < entries.len() && entries[i].out == out && entries[i].left == left {
+                    let e = &entries[i];
+                    r_acc += e.coeff.scale_s(eq_v[e.right as usize]);
+                    i += 1;
+                }
+                S::wide_add_prod(&mut out_acc, eq_u[left as usize], r_acc);
+            }
+            S::wide_add_prod(&mut total, w_g[out as usize], S::wide_reduce(out_acc));
+        }
+
+        // 2. Parametric zero checks: accumulate `acc1 += chk_val * z1^k`, `acc2 += chk_val * z2^k`
+        //    in two `WideAcc`s, reducing ONCE for the entire layer!
+        let mut acc1 = S::wide_zero();
+        let mut acc2 = S::wide_zero();
+        for zc in &tmpl.zero_checks {
+            let start = zc.terms_start as usize;
+            let terms = &tmpl.zero_terms[start..start + zc.terms_len as usize];
+            let mut chk_val = S::ZERO;
+            let mut ti = 0;
+            while ti < terms.len() {
+                let left = terms[ti].left;
+                let mut r_acc = S::ZERO;
+                while ti < terms.len() && terms[ti].left == left {
+                    let t = &terms[ti];
+                    r_acc += t.coeff.scale_s(eq_v[t.right as usize]);
+                    ti += 1;
+                }
+                chk_val += eq_u[left as usize] * r_acc;
+            }
+            let k = zc.check_idx as usize;
+            S::wide_add_prod_base(&mut acc1, chk_val, self.z1_pows[k]);
+            S::wide_add_prod_base(&mut acc2, chk_val, self.z2_pows[k]);
+        }
+
+        // 3. Standalone public bit pinning folded into the same `w_g[o1]` / `w_g[o2]` totals.
+        if let Some(pbits) = self.pub_bits {
+            if !tmpl.pub_bit_checks.is_empty() {
+                let one_in = tmpl.one_wire_in as usize;
+                let mut w1_ev = S::wide_zero();
+                let mut w2_ev = S::wide_zero();
+                let mut b1_sum = Fp256::ZERO;
+                let mut b2_sum = Fp256::ZERO;
+                for (i, &(k, bw)) in tmpl.pub_bit_checks.iter().enumerate() {
+                    let z1k = self.z1_pows[k as usize];
+                    let z2k = self.z2_pows[k as usize];
+                    let ev = eq_v[bw as usize];
+                    S::wide_add_prod_base(&mut w1_ev, ev, z1k);
+                    S::wide_add_prod_base(&mut w2_ev, ev, z2k);
+                    if pbits[i] {
+                        b1_sum += z1k;
+                        b2_sum += z2k;
+                    }
+                }
+                let ev_one = eq_v[one_in];
+                let eu_one = eq_u[one_in];
+                let p1 = S::wide_reduce(w1_ev) - ev_one.mul_base(b1_sum);
+                let p2 = S::wide_reduce(w2_ev) - ev_one.mul_base(b2_sum);
+                S::wide_add_prod(&mut total, w_g[tmpl.o1 as usize] * eu_one, p1);
+                S::wide_add_prod(&mut total, w_g[tmpl.o2 as usize] * eu_one, p2);
+            }
+        }
+
+        if !tmpl.zero_checks.is_empty() {
+            S::wide_add_prod(&mut total, w_g[tmpl.o1 as usize], S::wide_reduce(acc1));
+            S::wide_add_prod(&mut total, w_g[tmpl.o2 as usize], S::wide_reduce(acc2));
+        }
+
+        S::wide_reduce(total)
+    }
+}
+
+fn eval_all_compiled(layers: &[CompiledLayerView<'_>; DEPTH], input: Vec<Fp256>) -> Vec<Vec<Fp256>> {
+    let mut vals = vec![Vec::new(); DEPTH + 1];
+    vals[DEPTH] = input;
+    for j in (0..DEPTH).rev() {
+        vals[j] = layers[j].eval_base(&vals[j + 1]);
+    }
+    vals
+}
+
+fn build_z_powers(num_checks: usize, z1: Fp256, z2: Fp256) -> (Vec<Fp256>, Vec<Fp256>) {
+    let mut p1 = Vec::with_capacity(num_checks);
+    let mut p2 = Vec::with_capacity(num_checks);
+    let mut c1 = Fp256::ONE;
+    let mut c2 = Fp256::ONE;
+    for _ in 0..num_checks {
+        p1.push(c1);
+        p2.push(c2);
+        c1 *= z1;
+        c2 *= z2;
+    }
+    (p1, p2)
+}
+
+fn make_layer_views<'a>(
+    tmpl: &'a CompiledEcdsaTemplate,
+    z1_pows: &'a [Fp256],
+    z2_pows: &'a [Fp256],
+    pub_bits: Option<&'a [bool; SHARED_BITS]>,
+) -> [CompiledLayerView<'a>; DEPTH] {
+    core::array::from_fn(|l| CompiledLayerView {
+        tmpl: &tmpl.layers[l],
+        z1_pows,
+        z2_pows,
+        pub_bits: if l == 8 { pub_bits } else { None },
+    })
+}
 
 /// One linear combination of wires at a given layer level `level` (`sum coeff * V[wire]`).
 #[derive(Clone, Debug)]
@@ -331,52 +793,44 @@ impl LinRef {
     }
 }
 
-/// Depth-9 layered quadratic stage tape (`level 9` = committed `V_9`, `level 0` = output `V_0`).
-struct StageTape {
+/// Depth-9 layered quadratic stage tape building a reusable [`CompiledEcdsaTemplate`].
+struct TemplateBuilder {
     one_wire_input: usize,
     log_input: usize,
-    /// `next_wire[level]` for `level in 0..DEPTH` (wire 0 = ONE on `1..DEPTH`, wire 1 = Z1, wire 2 = Z2).
     next_wire: [u32; DEPTH],
-    /// `entries[level]` defines `V[level]` from `V[level + 1]`.
-    entries: [Vec<QuadEntry>; DEPTH],
-    /// Relay cache: `(level, src_wire_at_level_plus_1) -> wire_at_level`.
+    static_entries: [Vec<QuadEntry>; DEPTH],
+    zero_checks: [Vec<(u16, Vec<(u32, u32, Fp256)>)>; DEPTH],
+    pub_bit_checks: Vec<(u16, u32)>,
     relays: [HashMap<u32, u32>; DEPTH],
-    z1: Fp256,
-    z2: Fp256,
-    z1_pow: Fp256,
-    z2_pow: Fp256,
+    next_check_idx: u16,
 }
 
-impl StageTape {
-    fn init(one_wire_input: usize, log_input: usize, z1: Fp256, z2: Fp256) -> Self {
+impl TemplateBuilder {
+    fn init(one_wire_input: usize, log_input: usize) -> Self {
         let mut next_wire = [0u32; DEPTH];
-        let mut entries: [Vec<QuadEntry>; DEPTH] = core::array::from_fn(|_| Vec::new());
-        // Level 0 has wires 0 = Z1_total, 1 = Z2_total.
+        let mut static_entries: [Vec<QuadEntry>; DEPTH] = core::array::from_fn(|_| Vec::new());
         next_wire[0] = 2;
-        // Levels 1..DEPTH have wire 0 = ONE, wire 1 = Z1_acc, wire 2 = Z2_acc.
         for l in 1..DEPTH {
             next_wire[l] = 3;
             let one_below = if l + 1 == DEPTH { one_wire_input as u32 } else { 0u32 };
-            entries[l].push(QuadEntry { out: 0, left: one_below, right: one_below, coeff: Fp256::ONE });
+            static_entries[l].push(QuadEntry { out: 0, left: one_below, right: one_below, coeff: Fp256::ONE });
             if l + 1 < DEPTH {
-                entries[l].push(QuadEntry { out: 1, left: one_below, right: 1, coeff: Fp256::ONE });
-                entries[l].push(QuadEntry { out: 2, left: one_below, right: 2, coeff: Fp256::ONE });
+                static_entries[l].push(QuadEntry { out: 1, left: one_below, right: 1, coeff: Fp256::ONE });
+                static_entries[l].push(QuadEntry { out: 2, left: one_below, right: 2, coeff: Fp256::ONE });
             }
         }
-        // Carry level 1's Z1 (wire 1) and Z2 (wire 2) into level 0's wires 0 and 1.
-        entries[0].push(QuadEntry { out: 0, left: 0, right: 1, coeff: Fp256::ONE });
-        entries[0].push(QuadEntry { out: 1, left: 0, right: 2, coeff: Fp256::ONE });
+        static_entries[0].push(QuadEntry { out: 0, left: 0, right: 1, coeff: Fp256::ONE });
+        static_entries[0].push(QuadEntry { out: 1, left: 0, right: 2, coeff: Fp256::ONE });
 
         Self {
             one_wire_input,
             log_input,
             next_wire,
-            entries,
+            static_entries,
+            zero_checks: core::array::from_fn(|_| Vec::new()),
+            pub_bit_checks: Vec::new(),
             relays: core::array::from_fn(|_| HashMap::new()),
-            z1,
-            z2,
-            z1_pow: Fp256::ONE,
-            z2_pow: Fp256::ONE,
+            next_check_idx: 0,
         }
     }
 
@@ -392,7 +846,6 @@ impl StageTape {
         w
     }
 
-    /// Relay wire `w` from `src_level` up to `dst_level` (`dst_level <= src_level`).
     fn relay(&mut self, mut src_level: usize, mut w: u32, dst_level: usize) -> u32 {
         debug_assert!(dst_level <= src_level);
         while src_level > dst_level {
@@ -402,7 +855,7 @@ impl StageTape {
             } else {
                 let nw = self.alloc(target);
                 let one_b = self.one_at(src_level);
-                self.entries[target].push(QuadEntry { out: nw, left: one_b, right: w, coeff: Fp256::ONE });
+                self.static_entries[target].push(QuadEntry { out: nw, left: one_b, right: w, coeff: Fp256::ONE });
                 self.relays[target].insert(w, nw);
                 w = nw;
             }
@@ -411,18 +864,16 @@ impl StageTape {
         w
     }
 
-    /// Allocate a wire at `level` computing `a * b` where `a, b` are linear forms at `level + 1`.
     fn mul_lin(&mut self, level: usize, a: &LinRef, b: &LinRef) -> u32 {
         let out = self.alloc(level);
         for &(u, cu) in &a.terms {
             for &(v, cv) in &b.terms {
-                self.entries[level].push(QuadEntry { out, left: u, right: v, coeff: cu * cv });
+                self.static_entries[level].push(QuadEntry { out, left: u, right: v, coeff: cu * cv });
             }
         }
         out
     }
 
-    /// Allocate a wire at `level` computing a sum of products `sum_k a_k * b_k` from `level + 1`.
     fn sum_mul_lin(&mut self, level: usize, pairs: &[(&LinRef, &LinRef, Fp256)]) -> u32 {
         let out = self.alloc(level);
         for &(a, b, sc) in pairs {
@@ -431,42 +882,42 @@ impl StageTape {
             }
             for &(u, cu) in &a.terms {
                 for &(v, cv) in &b.terms {
-                    self.entries[level].push(QuadEntry { out, left: u, right: v, coeff: sc * cu * cv });
+                    self.static_entries[level].push(QuadEntry { out, left: u, right: v, coeff: sc * cu * cv });
                 }
             }
         }
         out
     }
 
-    /// Fold one quadratic zero check `sum_k sc_k * a_k * b_k == 0` (inputs at `level + 1`) into
-    /// `(Z1, Z2)` at `level` with random powers `(z1_pow, z2_pow)`.
     fn record_zero_sum(&mut self, level: usize, pairs: &[(&LinRef, &LinRef, Fp256)]) {
-        let (o1, o2) = if level == 0 { (0u32, 1u32) } else { (1u32, 2u32) };
-        let p1 = self.z1_pow;
-        let p2 = self.z2_pow;
-        self.z1_pow *= self.z1;
-        self.z2_pow *= self.z2;
+        let idx = self.next_check_idx;
+        self.next_check_idx += 1;
+        let mut terms = Vec::new();
         for &(a, b, sc) in pairs {
             if sc.is_zero() {
                 continue;
             }
             for &(u, cu) in &a.terms {
                 for &(v, cv) in &b.terms {
-                    let c = sc * cu * cv;
-                    self.entries[level].push(QuadEntry { out: o1, left: u, right: v, coeff: p1 * c });
-                    self.entries[level].push(QuadEntry { out: o2, left: u, right: v, coeff: p2 * c });
+                    let (l, r) = if u <= v { (u, v) } else { (v, u) };
+                    terms.push((l, r, sc * cu * cv));
                 }
             }
         }
+        self.zero_checks[level].push((idx, terms));
     }
 
-    /// Fold one linear zero check `a == 0` (input at `level + 1`) into `(Z1, Z2)` at `level`.
     fn record_zero_lin(&mut self, level: usize, a: &LinRef) {
         let one_b = LinRef::wire(self.one_at(level + 1));
         self.record_zero_sum(level, &[(a, &one_b, Fp256::ONE)]);
     }
 
-    /// Complete depth-2 RCB doubling from `in_level` -> `in_level - 2` (`[X, Y, Z]` wires).
+    fn record_pub_bit_check(&mut self, bit_wire: u32) {
+        let idx = self.next_check_idx;
+        self.next_check_idx += 1;
+        self.pub_bit_checks.push((idx, bit_wire));
+    }
+
     fn emit_rcb_dbl(&mut self, in_level: usize, pt: [u32; 3]) -> [u32; 3] {
         let mid = in_level - 1;
         let out = in_level - 2;
@@ -480,20 +931,15 @@ impl StageTape {
 
         let b3 = Fp256::THREE * Fp256::CURVE_B;
         let neg3 = -Fp256::THREE;
-        // y3_0 = 3b*t2 - 3*z3_0
-        // x3_l = t1 - 3b*t2 + 3*z3_0
         let mut x3_l = LinRef::wire(t1);
         x3_l.add_term(t2, -b3);
         x3_l.add_term(z3_0, Fp256::THREE);
-        // y3_l = t1 + 3b*t2 - 3*z3_0
         let mut y3_l = LinRef::wire(t1);
         y3_l.add_term(t2, b3);
         y3_l.add_term(z3_0, neg3);
-        // z3_l = 3b*z3_0 - 9*t2 - 3*t0
         let mut z3_l = LinRef::scaled(z3_0, b3);
         z3_l.add_term(t2, -Fp256::from_u64(9));
         z3_l.add_term(t0, neg3);
-        // t0_l = 3*t0 - 3*t2
         let mut t0_l = LinRef::scaled(t0, Fp256::THREE);
         t0_l.add_term(t2, neg3);
 
@@ -507,7 +953,6 @@ impl StageTape {
         [x_out, y_out, z_out]
     }
 
-    /// Complete depth-2 RCB addition from `in_level` -> `in_level - 2`.
     fn emit_rcb_add(&mut self, in_level: usize, p: [u32; 3], q: [u32; 3]) -> [u32; 3] {
         let mid = in_level - 1;
         let out = in_level - 2;
@@ -541,20 +986,15 @@ impl StageTape {
 
         let b3 = Fp256::THREE * Fp256::CURVE_B;
         let neg3 = -Fp256::THREE;
-        // y3_0 = 3b*t2 - 3*t5
-        // z3_a = t1 - y3_0 = t1 - 3b*t2 + 3*t5
         let mut z3_a = LinRef::combine(&[(&t5, Fp256::THREE)]);
         z3_a.add_term(t1, Fp256::ONE);
         z3_a.add_term(t2, -b3);
-        // y3_a = t1 + y3_0 = t1 + 3b*t2 - 3*t5
         let mut y3_a = LinRef::combine(&[(&t5, neg3)]);
         y3_a.add_term(t1, Fp256::ONE);
         y3_a.add_term(t2, b3);
-        // x3_a = 3b*t5 - 9*t2 - 3*t0
         let mut x3_a = LinRef::combine(&[(&t5, b3)]);
         x3_a.add_term(t2, -Fp256::from_u64(9));
         x3_a.add_term(t0, neg3);
-        // t0_a = 3*t0 - 3*t2
         let mut t0_a = LinRef::scaled(t0, Fp256::THREE);
         t0_a.add_term(t2, neg3);
 
@@ -564,7 +1004,6 @@ impl StageTape {
         [x_out, y_out, z_out]
     }
 
-    /// Depth-2 8-entry Straus table mux `T[e + 2*r + 4*s]` from `in_level` -> `in_level - 2`.
     fn emit_select8(
         &mut self,
         in_level: usize,
@@ -585,7 +1024,6 @@ impl StageTape {
         let e_mid = self.relay(in_level, e_w, mid);
         let r_mid = self.relay(in_level, r_w, mid);
 
-        // P_k = T[k] + s * (T[k+4] - T[k]) for k = 0..4 (each 3 coordinates) at `mid`.
         let mut p_mid = [[0u32; 3]; 4];
         for k in 0..4 {
             for coord in 0..3 {
@@ -599,8 +1037,6 @@ impl StageTape {
             }
         }
 
-        // Selectors at `mid`:
-        // sel00 = 1 - e - r + er, sel10 = e - er, sel01 = r - er, sel11 = er.
         let mut sel00 = LinRef::wire(one_mid);
         sel00.add_term(e_mid, -Fp256::ONE);
         sel00.add_term(r_mid, -Fp256::ONE);
@@ -630,11 +1066,6 @@ impl StageTape {
         res
     }
 
-    /// Record the 3 degree-2 projective match checks `out_pt ~ target_pt` at `check_level`
-    /// (both `out_pt` and `target_pt` live at `check_level + 1`):
-    /// * `Xo - Xn * Zo = 0`
-    /// * `Zn * Yo - Yn * Zo = 0`
-    /// * `(1 - Zn) * Zo = 0`
     fn record_proj_match(&mut self, check_level: usize, out_pt: [u32; 3], target_pt: [u32; 3]) {
         let one_b = LinRef::wire(self.one_at(check_level + 1));
         let (xo, yo, zo) = (LinRef::wire(out_pt[0]), LinRef::wire(out_pt[1]), LinRef::wire(out_pt[2]));
@@ -647,21 +1078,16 @@ impl StageTape {
         self.record_zero_sum(check_level, &[(&one_minus_zn, &zo, Fp256::ONE)]);
     }
 
-    /// Depth-8 binary comparison tree proving `bit_vec[0..256] < bound_limbs` (`bit 0` is LSB),
-    /// starting at `V_9`, reducing to `(eq, lt)` at `V_1`, and checking `lt - 1 == 0` at `V_0`.
     fn emit_strict_lt_tree(&mut self, bits_start: usize, bound: &[u64; 4]) {
         let one_in = self.one_at(DEPTH);
-        // Step 0 (`V_9 -> V_8`): merge pairs `(2*i, 2*i + 1)` (`hi = 2*i + 1`, `lo = 2*i`).
         let bit_eq_lt = |idx: usize| -> (LinRef, LinRef) {
             let bw = (bits_start + idx) as u32;
             if limbs_bit(bound, idx) {
-                // c = 1: eq = a, lt = 1 - a
                 let eq = LinRef::wire(bw);
                 let mut lt = LinRef::wire(one_in);
                 lt.add_term(bw, -Fp256::ONE);
                 (eq, lt)
             } else {
-                // c = 0: eq = 1 - a, lt = 0
                 let mut eq = LinRef::wire(one_in);
                 eq.add_term(bw, -Fp256::ONE);
                 (eq, LinRef { terms: Vec::new() })
@@ -681,9 +1107,8 @@ impl StageTape {
             cur_pairs.push((eq, lt));
         }
 
-        // Steps 1..7 (`V_8 -> V_1`): 7 more merges (`128 -> 64 -> 32 -> 16 -> 8 -> 4 -> 2 -> 1`).
         for step in 1..8 {
-            let dst_level = DEPTH - 1 - step; // 7 down to 1
+            let dst_level = DEPTH - 1 - step;
             let l_one = LinRef::wire(self.one_at(dst_level + 1));
             let mut next = Vec::with_capacity(cur_pairs.len() / 2);
             for i in 0..(cur_pairs.len() / 2) {
@@ -703,66 +1128,97 @@ impl StageTape {
             cur_pairs = next;
         }
         debug_assert_eq!(cur_pairs.len(), 1);
-        // Check `lt - 1 == 0` at level 0 (`V_1 -> V_0`).
         let (_, lt_root) = cur_pairs[0];
         let mut check = LinRef::wire(lt_root);
         check.add_term(self.one_at(1), -Fp256::ONE);
         self.record_zero_lin(0, &check);
     }
 
-    fn finish(self) -> QuadProgram {
-        let mut layers = Vec::with_capacity(DEPTH);
+    fn finish(mut self) -> CompiledEcdsaTemplate {
         let mut log_sizes = [0usize; DEPTH + 1];
         log_sizes[DEPTH] = self.log_input;
         for l in 0..DEPTH {
             let sz = (self.next_wire[l] as usize).max(2).next_power_of_two();
             log_sizes[l] = sz.trailing_zeros() as usize;
         }
-        for l in 0..DEPTH {
-            // Coalesce duplicate `(out, left, right)` terms (canonicalizing `left <= right` since
-            // multiplication is commutative!) — cuts sparse GKR entries ~3x for both prover and verifier!
-            let mut raw = self.entries[l].clone();
+        let log_ins: [usize; DEPTH] = core::array::from_fn(|l| log_sizes[l + 1]);
+
+        let pub_bits_l8 = core::mem::take(&mut self.pub_bit_checks);
+        let layers: [StaticLayerTemplate; DEPTH] = core::array::from_fn(|l| {
+            let mut raw = core::mem::take(&mut self.static_entries[l]);
             for e in &mut raw {
                 if e.left > e.right {
                     core::mem::swap(&mut e.left, &mut e.right);
                 }
             }
             raw.sort_unstable_by_key(|e| (e.out, e.left, e.right));
-            let mut merged: Vec<QuadEntry> = Vec::with_capacity(raw.len());
-            for e in raw {
-                if let Some(last) = merged.last_mut() {
-                    if last.out == e.out && last.left == e.left && last.right == e.right {
-                        last.coeff += e.coeff;
-                        continue;
+            let mut merged: Vec<StaticEntry> = Vec::with_capacity(raw.len());
+            let mut i = 0;
+            while i < raw.len() {
+                let (out, left, right) = (raw[i].out, raw[i].left, raw[i].right);
+                let mut acc = raw[i].coeff;
+                i += 1;
+                while i < raw.len() && raw[i].out == out && raw[i].left == left && raw[i].right == right {
+                    acc += raw[i].coeff;
+                    i += 1;
+                }
+                if !acc.is_zero() {
+                    merged.push(StaticEntry { out, left, right, coeff: Coeff::from_fp(acc) });
+                }
+            }
+
+            let raw_zc = core::mem::take(&mut self.zero_checks[l]);
+            let mut zero_checks = Vec::with_capacity(raw_zc.len());
+            let mut zero_terms = Vec::new();
+            for (check_idx, mut terms) in raw_zc {
+                terms.sort_unstable_by_key(|&(u, v, _)| (u, v));
+                let start = zero_terms.len() as u32;
+                let mut ti = 0;
+                while ti < terms.len() {
+                    let (u, v) = (terms[ti].0, terms[ti].1);
+                    let mut acc = terms[ti].2;
+                    ti += 1;
+                    while ti < terms.len() && terms[ti].0 == u && terms[ti].1 == v {
+                        acc += terms[ti].2;
+                        ti += 1;
+                    }
+                    if !acc.is_zero() {
+                        zero_terms.push(ZeroTerm { left: u, right: v, coeff: Coeff::from_fp(acc) });
                     }
                 }
-                merged.push(e);
+                let len = (zero_terms.len() as u32 - start) as u16;
+                if len > 0 {
+                    zero_checks.push(ZeroCheck { check_idx, terms_start: start, terms_len: len });
+                }
             }
-            merged.retain(|e| !e.coeff.is_zero());
-            layers.push(QuadLayer {
+
+            let (o1, o2) = if l == 0 { (0u32, 1u32) } else { (1u32, 2u32) };
+            let one_wire_in = if l + 1 == DEPTH { self.one_wire_input as u32 } else { 0u32 };
+            StaticLayerTemplate {
                 log_out: log_sizes[l],
                 log_in: log_sizes[l + 1],
-                entries: merged,
-            });
+                o1,
+                o2,
+                one_wire_in,
+                static_entries: merged,
+                zero_checks,
+                zero_terms,
+                pub_bit_checks: if l == 8 { pub_bits_l8.clone() } else { Vec::new() },
+            }
+        });
+
+        CompiledEcdsaTemplate {
+            one_wire: self.one_wire_input,
+            num_checks: self.next_check_idx as usize,
+            log_ins,
+            layers,
         }
-        QuadProgram { one_wire: self.one_wire_input, layers }
     }
 }
 
-/// Public statement passed into the ECDSA `QuadProgram` builder.
-enum EcdsaPublic<'a> {
-    Standalone { qx: &'a [u8; 32], qy: &'a [u8; 32], e: &'a [u8; 32] },
-    Linked,
-}
-
-/// Compile the complete depth-9 NIST P-256 ECDSA `QuadProgram` for `(slots, public, z1, z2)`.
-fn assemble_ecdsa_program(
-    slots: &WitnessSlots,
-    public: EcdsaPublic<'_>,
-    z1: Fp256,
-    z2: Fp256,
-) -> QuadProgram {
-    let mut tape = StageTape::init(slots.one_wire, slots.log_deg, z1, z2);
+/// Compile the static depth-9 NIST P-256 ECDSA template for `(slots, linked)` ONCE.
+fn build_ecdsa_template(slots: &WitnessSlots, linked: bool) -> CompiledEcdsaTemplate {
+    let mut tape = TemplateBuilder::init(slots.one_wire, slots.log_deg);
     let one9 = slots.one_wire as u32;
 
     // 1. Booleanity of all bit inputs and Z flags at level 8 (`V_9 -> V_8`).
@@ -819,20 +1275,16 @@ fn assemble_ecdsa_program(
         let mut pow2 = Fp256::ONE;
         for k in 0..256 {
             lin.add_term((bits_base + k) as u32, pow2);
-            pow2 = pow2.double();
+            pow2 = pow2.double_fast();
         }
         tape.record_zero_lin(8, &lin);
     }
 
-    // Standalone public pinning: `qx_bits == pub_qx`, `qy_bits == pub_qy`, `e_bits == pub_e`.
-    if let EcdsaPublic::Standalone { qx, qy, e } = public {
-        for (bits_base, bytes) in [(slots.qx_bits, qx), (slots.qy_bits, qy), (slots.e_bits, e)] {
+    // Standalone public pinning (`qx_bits`, `qy_bits`, `e_bits` -> 768 parametric checks).
+    if !linked {
+        for bits_base in [slots.qx_bits, slots.qy_bits, slots.e_bits] {
             for k in 0..256 {
-                let mut lin = LinRef::wire((bits_base + k) as u32);
-                if be_bit(bytes, k) {
-                    lin.add_term(one9, -Fp256::ONE);
-                }
-                tape.record_zero_lin(8, &lin);
+                tape.record_pub_bit_check((bits_base + k) as u32);
             }
         }
     }
@@ -854,7 +1306,7 @@ fn assemble_ecdsa_program(
     tape.emit_strict_lt_tree(slots.r_bits, &P256_ORDER_N);
     tape.emit_strict_lt_tree(slots.s_bits, &P256_ORDER_N);
 
-    // 6. On-curve checks for `Q = (qx, qy)` and `R = (r, y_r)` (`y^2 = x^3 - 3x + b`, depth 2: V_9 -> V_8 -> V_7).
+    // 6. On-curve checks for `Q = (qx, qy)` and `R = (r, y_r)`.
     for (xw, yw) in [(slots.qx as u32, slots.qy as u32), (slots.r as u32, slots.y_r as u32)] {
         let lx = LinRef::wire(xw);
         let ly = LinRef::wire(yw);
@@ -877,15 +1329,7 @@ fn assemble_ecdsa_program(
         );
     }
 
-    // Build constant wires at V_8 for `0`, `GX`, `GY`, `-y_r` (and Straus table at V_8 and V_5!).
-    // Wait: to keep V_9 -> V_8 super clean, construct T[0..8] at V_8 directly? Wait: `T[0..8]`
-    // for step 1 starts at V_9 -> V_8 -> V_7!
-    // At V_9, we need wire representations of T[0] = (0, 1, 0), T[1] = (GX, GY, 1), T[2] = (qx, qy, 1),
-    // T[4] = (r, -y_r, 1), plus T[3, 5, 6, 7] from `slots.t_pts`!
-    // Note: in `emit_select8` at `in_level = 9`, `T[0], T[1], T[4]` use linear combinations of `ONE_WIRE`
-    // and `y_r`, so let's materialize a helper `emit_select8_from_lin` (just accepts `[LinRef; 3]`!)
-    // OR check Straus table `T[3]=G+Q, T[5]=G-R, T[6]=Q-R, T[7]=T[3]-R` cleanly at V_8 -> V_6 -> V_5!
-    let zero_w8 = tape.alloc(8); // 0 entries => always 0!
+    let zero_w8 = tape.alloc(8);
     let gx_w8 = {
         let l = LinRef::scaled(one9, Fp256::CURVE_GX);
         let lo = LinRef::wire(one9);
@@ -933,7 +1377,7 @@ fn assemble_ecdsa_program(
         ],
     ];
 
-    // 7. Verify Straus table points `T[3]=G+Q, T[5]=G-R, T[6]=Q-R, T[7]=T[3]-R` (`V_8 -> V_6`, checked at `V_5`).
+    // 7. Verify Straus table points `T[3]=G+Q, T[5]=G-R, T[6]=Q-R, T[7]=T[3]-R`.
     for (a_idx, b_idx, dst_idx) in [(1usize, 2usize, 3usize), (1, 4, 5), (2, 4, 6), (3, 4, 7)] {
         let sum6 = tape.emit_rcb_add(8, t8[a_idx], t8[b_idx]);
         let tgt6 = [
@@ -944,7 +1388,6 @@ fn assemble_ecdsa_program(
         tape.record_proj_match(5, sum6, tgt6);
     }
 
-    // Relay Straus table `t8` up to level 5 (for Step 2 mux at `5 -> 3`).
     let t5: [[u32; 3]; 8] = core::array::from_fn(|k| {
         [
             tape.relay(8, t8[k][0], 5),
@@ -953,20 +1396,6 @@ fn assemble_ecdsa_program(
         ]
     });
 
-    // Wait: for Step 1 (`c = 0..128`), `T_hi` can start from `t8` at level 8 -> level 6!
-    // Check total depth if Step 1 starts at level 8:
-    //   - `dbl1`: starts at V_9 -> V_7, relay to V_6 (Wait: or start `dbl1` at V_8 -> V_6, `select8` at V_8 -> V_6!)
-    //   - Then `add1`: V_6 -> V_4!
-    //   - Then `dbl2`: V_4 -> V_2, `select8(lo)`: V_5 -> V_3 -> relay to V_2 (OR start `select8(lo)` at V_4 -> V_2!!)!
-    //   - Then `add2`: V_2 -> V_0? Wait: `add2` finishes at V_0, then boundary match needs 1 MORE layer!
-    //   AHA!! Look at that 1-layer shift:
-    //   If `select8(hi)` runs from `V_9 -> V_7` (in parallel with `dbl1` `V_9 -> V_7`!), then:
-    //     - `V_9 -> V_7`: `dbl1` AND `select8(hi)`!
-    //     - `V_7 -> V_5`: `add1(D1, T_hi)` -> `M1` at `V_5`!
-    //     - `V_5 -> V_3`: `dbl2(M1)` AND `select8(lo)` (using `t5`!) -> `D2, T_lo` at `V_3`!
-    //     - `V_3 -> V_1`: `add2(D2, T_lo)` -> `M2` at `V_1`!
-    //     - `V_1 -> V_0`: `record_proj_match(0, M2, Target)` -> EXACTLY LEVEL 0!!
-    //   All we need for `select8(hi)` at `V_9 -> V_7` is linear `[LinRef; 3]` for `T[0..8]` at `V_9`!
     let t9_lin: [[LinRef; 3]; 8] = [
         [LinRef { terms: Vec::new() }, LinRef::wire(one9), LinRef { terms: Vec::new() }],
         [LinRef::scaled(one9, Fp256::CURVE_GX), LinRef::scaled(one9, Fp256::CURVE_GY), LinRef::wire(one9)],
@@ -994,7 +1423,6 @@ fn assemble_ecdsa_program(
         ],
     ];
 
-    // Zero wire at V_1 for final target `O = (0, 1, 0)`.
     let zero_w1 = tape.relay(8, zero_w8, 1);
     let one1 = tape.one_at(1);
 
@@ -1009,8 +1437,6 @@ fn assemble_ecdsa_program(
         let r_lo = (slots.r_bits + bit_lo) as u32;
         let s_lo = (slots.s_bits + bit_lo) as u32;
 
-        // Step 1: `D1 = rcb_dbl(start)` at `V_9 -> V_7`.
-        // For `c == 0`, `start = O = (0, 1, 0)`, and `dbl(O) = O` -> skip doubling!
         let d1_at7 = if c == 0 {
             let z7 = tape.relay(8, zero_w8, 7);
             [z7, tape.one_at(7), z7]
@@ -1019,7 +1445,6 @@ fn assemble_ecdsa_program(
             tape.emit_rcb_dbl(9, [ck[0] as u32, ck[1] as u32, ck[2] as u32])
         };
 
-        // Step 1 mux: `T_hi = select8(e_hi, r_hi, s_hi, t9_lin)` at `V_9 -> V_7`.
         let t_hi_at7 = {
             let le = LinRef::wire(e_hi);
             let lr = LinRef::wire(r_hi);
@@ -1069,20 +1494,14 @@ fn assemble_ecdsa_program(
             res
         };
 
-        // Step 1 add: `M1 = rcb_add(D1, T_hi)` at `V_7 -> V_5`.
         let m1_at5 = tape.emit_rcb_add(7, d1_at7, t_hi_at7);
-
-        // Step 2: `D2 = rcb_dbl(M1)` at `V_5 -> V_3`, in parallel with `T_lo = select8` at `V_5 -> V_3`.
         let d2_at3 = tape.emit_rcb_dbl(5, m1_at5);
         let e_lo5 = tape.relay(9, e_lo, 5);
         let r_lo5 = tape.relay(9, r_lo, 5);
         let s_lo5 = tape.relay(9, s_lo, 5);
         let t_lo_at3 = tape.emit_select8(5, e_lo5, r_lo5, s_lo5, &t5);
-
-        // Step 2 add: `M2 = rcb_add(D2, T_lo)` at `V_3 -> V_1`.
         let m2_at1 = tape.emit_rcb_add(3, d2_at3, t_lo_at3);
 
-        // Boundary check at `V_1 -> V_0`: `M2 ~ C[c + 1]` (or `O` for `c == 127`).
         let target_at1 = if c + 1 < NUM_CHUNKS {
             let ck = slots.ckpt(c + 1);
             [
@@ -1099,8 +1518,42 @@ fn assemble_ecdsa_program(
     tape.finish()
 }
 
-/// Populate the base-field input vector `V_9` (excluding GKR/MacLink masks, which are sampled
-/// right after). Returns `None` if `(qx, qy, e, r, s)` is not a valid NIST P-256 ECDSA signature.
+/// Cached `&'static CompiledEcdsaTemplate` per `(params, linked)` (zero mutex overhead on the
+/// 4 production `(profile, linked)` configurations).
+fn compiled_ecdsa_template(params: &CircleBaseFoldParams, linked: bool) -> &'static CompiledEcdsaTemplate {
+    static E80_S: OnceLock<CompiledEcdsaTemplate> = OnceLock::new();
+    static E80_L: OnceLock<CompiledEcdsaTemplate> = OnceLock::new();
+    static S128_S: OnceLock<CompiledEcdsaTemplate> = OnceLock::new();
+    static S128_L: OnceLock<CompiledEcdsaTemplate> = OnceLock::new();
+
+    if !linked && *params == CircleBaseFoldParams::for_profile(CircleP256Profile::Everyday80, 12) {
+        return E80_S.get_or_init(|| build_ecdsa_template(&WitnessSlots::new(params, false), false));
+    }
+    if linked && *params == CircleBaseFoldParams::for_profile(CircleP256Profile::Everyday80, 12) {
+        return E80_L.get_or_init(|| build_ecdsa_template(&WitnessSlots::new(params, true), true));
+    }
+    if !linked && *params == CircleBaseFoldParams::for_profile(CircleP256Profile::Standard128, 12) {
+        return S128_S.get_or_init(|| build_ecdsa_template(&WitnessSlots::new(params, false), false));
+    }
+    if linked && *params == CircleBaseFoldParams::for_profile(CircleP256Profile::Standard128, 13) {
+        return S128_L.get_or_init(|| build_ecdsa_template(&WitnessSlots::new(params, true), true));
+    }
+
+    type Cache = Mutex<Vec<((CircleBaseFoldParams, bool), &'static CompiledEcdsaTemplate)>>;
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    let mut list = CACHE.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap();
+    if let Some(&(_, tmpl)) = list.iter().find(|(key, _)| *key == (*params, linked)) {
+        return tmpl;
+    }
+    let slots = WitnessSlots::new(params, linked);
+    let leaked: &'static CompiledEcdsaTemplate = Box::leak(Box::new(build_ecdsa_template(&slots, linked)));
+    list.push(((*params, linked), leaked));
+    leaked
+}
+
+/// Populate the base-field input vector `V_9` (excluding GKR/MacLink masks), using a single
+/// Montgomery batch inversion across `r_f, s_f`, the 4 Straus table points, and all 127
+/// intermediate checkpoints (1 inversion instead of 133!).
 fn populate_ecdsa_witness(
     slots: &WitnessSlots,
     qx: &[u8; 32],
@@ -1144,24 +1597,19 @@ fn populate_ecdsa_witness(
     input[slots.r] = r_f;
     input[slots.s] = s_f;
     input[slots.y_r] = y_r;
-    input[slots.r_inv] = r_f.inverse();
-    input[slots.s_inv] = s_f.inverse();
 
     let pt_g = ProjPt::GENERATOR;
     let pt_q = ProjPt::affine(qx_f, qy_f);
     let pt_neg_r = ProjPt::affine(r_f, -y_r);
-    let t3 = pt_g.rcb_add(pt_q).normalize();
-    let t5 = pt_g.rcb_add(pt_neg_r).normalize();
-    let t6 = pt_q.rcb_add(pt_neg_r).normalize();
-    let t7 = t3.rcb_add(pt_neg_r).normalize();
-    for (slot_idx, pt) in [t3, t5, t6, t7].iter().enumerate() {
-        let b = slots.t_pts[slot_idx];
-        input[b] = pt.x;
-        input[b + 1] = pt.y;
-        input[b + 2] = pt.z;
-    }
+    let t3_raw = pt_g.rcb_add(pt_q);
+    let t5_raw = pt_g.rcb_add(pt_neg_r);
+    let t6_raw = pt_q.rcb_add(pt_neg_r);
+    let t7_raw = t3_raw.rcb_add(pt_neg_r);
 
-    let table = [ProjPt::IDENTITY, pt_g, pt_q, t3, pt_neg_r, t5, t6, t7];
+    // Run projective 3-MSM with raw (un-normalized) `table` & `acc`, saving 127 checkpoints,
+    // then normalize `r_f, s_f, t3..t7, ckpts[1..128]` in ONE single `Fp256::batch_inverse`!
+    let table = [ProjPt::IDENTITY, pt_g, pt_q, t3_raw, pt_neg_r, t5_raw, t6_raw, t7_raw];
+    let mut raw_ckpts = [ProjPt::IDENTITY; NUM_CHUNKS - 1];
     let mut acc = ProjPt::IDENTITY;
     for c in 0..NUM_CHUNKS {
         for off in 0..2 {
@@ -1172,40 +1620,56 @@ fn populate_ecdsa_witness(
                 | ((be_bit(s, bit) as usize) << 2);
             acc = acc.rcb_add(table[idx]);
         }
-        acc = acc.normalize();
         if c + 1 < NUM_CHUNKS {
-            let ck = slots.ckpt(c + 1);
-            input[ck[0]] = acc.x;
-            input[ck[1]] = acc.y;
-            input[ck[2]] = acc.z;
+            raw_ckpts[c] = acc;
         }
     }
-    if acc != ProjPt::IDENTITY {
+    if !acc.z.is_zero() {
         return None;
     }
-    Some(input)
-}
 
-/// The `QuadProgram` layer dimensions (identical for all `(z1, z2)` and public inputs, so the
-/// prover knows the exact `mask_base_slot` before Phase-1 `CircleBaseFold::commit`), assembled
-/// once per `(params, linked)` and shared for the life of the process.
-fn program_shape_template(params: &CircleBaseFoldParams, linked: bool) -> &'static QuadProgram {
-    type Cache = Mutex<Vec<((CircleBaseFoldParams, bool), &'static QuadProgram)>>;
-    static CACHE: OnceLock<Cache> = OnceLock::new();
-    let mut list = CACHE.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap();
-    if let Some(&(_, prog)) = list.iter().find(|(key, _)| *key == (*params, linked)) {
-        return prog;
+    // Batch invert: [r_f, s_f, t3.z, t5.z, t6.z, t7.z, raw_ckpts[0..127].z] (133 items -> 1 inv!).
+    let mut invs = [Fp256::ZERO; 6 + (NUM_CHUNKS - 1)];
+    invs[0] = r_f;
+    invs[1] = s_f;
+    let t_raw = [t3_raw, t5_raw, t6_raw, t7_raw];
+    for i in 0..4 {
+        invs[2 + i] = t_raw[i].z;
     }
-    let dummy_pub = if linked {
-        EcdsaPublic::Linked
-    } else {
-        EcdsaPublic::Standalone { qx: &[0u8; 32], qy: &[0u8; 32], e: &[0u8; 32] }
-    };
-    let slots = WitnessSlots::new(params, linked);
-    let prog: &'static QuadProgram =
-        Box::leak(Box::new(assemble_ecdsa_program(&slots, dummy_pub, Fp256::TWO, Fp256::THREE)));
-    list.push(((*params, linked), prog));
-    prog
+    for i in 0..(NUM_CHUNKS - 1) {
+        invs[6 + i] = raw_ckpts[i].z;
+    }
+    Fp256::batch_inverse(&mut invs);
+
+    input[slots.r_inv] = invs[0];
+    input[slots.s_inv] = invs[1];
+    for i in 0..4 {
+        let pt = t_raw[i];
+        let norm = if pt.z.is_zero() {
+            ProjPt::IDENTITY
+        } else {
+            let zi = invs[2 + i];
+            ProjPt { x: pt.x * zi, y: pt.y * zi, z: Fp256::ONE }
+        };
+        let b = slots.t_pts[i];
+        input[b] = norm.x;
+        input[b + 1] = norm.y;
+        input[b + 2] = norm.z;
+    }
+    for i in 0..(NUM_CHUNKS - 1) {
+        let pt = raw_ckpts[i];
+        let norm = if pt.z.is_zero() {
+            ProjPt::IDENTITY
+        } else {
+            let zi = invs[6 + i];
+            ProjPt { x: pt.x * zi, y: pt.y * zi, z: Fp256::ONE }
+        };
+        let ck = slots.ckpt(i + 1);
+        input[ck[0]] = norm.x;
+        input[ck[1]] = norm.y;
+        input[ck[2]] = norm.z;
+    }
+    Some(input)
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1265,7 +1729,7 @@ impl CircleEcdsaProof {
         }
         let profile = CircleP256Profile::from_tag(bytes[4])?;
         let params = CircleBaseFoldParams::for_profile(profile, 12);
-        let tmpl = program_shape_template(&params, false);
+        let tmpl = compiled_ecdsa_template(&params, false);
 
         let mut rest = &bytes[5..];
         if rest.len() < params.digest_bytes + 4 {
@@ -1284,7 +1748,7 @@ impl CircleEcdsaProof {
 
         match profile {
             CircleP256Profile::Everyday80 => {
-                let gkr = QuadGkrProof::<Fp256>::read_bytes(&mut gkr_slice, &tmpl)?;
+                let gkr = QuadGkrProof::<Fp256>::read_bytes_log_ins(&mut gkr_slice, &tmpl.log_ins)?;
                 if !gkr_slice.is_empty() {
                     return None;
                 }
@@ -1292,7 +1756,7 @@ impl CircleEcdsaProof {
                 Some(Self::Everyday80 { commitment, gkr, basefold })
             }
             CircleP256Profile::Standard128 => {
-                let gkr = QuadGkrProof::<Fp256Ext2>::read_bytes(&mut gkr_slice, &tmpl)?;
+                let gkr = QuadGkrProof::<Fp256Ext2>::read_bytes_log_ins(&mut gkr_slice, &tmpl.log_ins)?;
                 if !gkr_slice.is_empty() {
                     return None;
                 }
@@ -1319,8 +1783,8 @@ fn prove_standalone_inner<S: CircleScalar>(
     let slots = WitnessSlots::new(params, false);
     let mut input = populate_ecdsa_witness(&slots, qx, qy, e, r, s, None, rng)
         .ok_or(CircleEcdsaError::InvalidWitness("invalid P-256 ECDSA signature"))?;
-    let tmpl = program_shape_template(params, false);
-    let masks = QuadGkrMasks::<S>::sample_and_write(&tmpl, slots.gkr_mask_base, &mut input, rng)?;
+    let tmpl = compiled_ecdsa_template(params, false);
+    let masks = QuadGkrMasks::<S>::sample_and_write_log_ins(&tmpl.log_ins, slots.gkr_mask_base, &mut input, rng)?;
     let (com, state) = basefold::commit::<S>(params, input.clone(), rng)?;
 
     let mut t = Transcript::with_domain(b"dsig-circle-p256/ecdsa/v1", params.profile.name().as_bytes());
@@ -1331,9 +1795,11 @@ fn prove_standalone_inner<S: CircleScalar>(
     let z1 = Fp256::sample_transcript(&mut t);
     let z2 = Fp256::sample_transcript(&mut t);
 
-    let prog = assemble_ecdsa_program(&slots, EcdsaPublic::Standalone { qx, qy, e }, z1, z2);
-    let vals = prog.eval_all(input);
-    let (gkr_proof, lin) = quad_gkr::prove(&prog, &vals, &masks, &mut t)?;
+    let (z1_pows, z2_pows) = build_z_powers(tmpl.num_checks, z1, z2);
+    let pub_bits = mac_link::shared_bits(qx, qy, e);
+    let layers = make_layer_views(tmpl, &z1_pows, &z2_pows, Some(&pub_bits));
+    let vals = eval_all_compiled(&layers, input);
+    let (gkr_proof, lin) = quad_gkr::prove_layers(tmpl.one_wire, &layers, &vals, &masks, &mut t)?;
     let bf_proof = basefold::open(&state, &lin.weights, lin.claim, &mut t)?;
     Ok((com, gkr_proof, bf_proof))
 }
@@ -1355,6 +1821,7 @@ fn verify_standalone_inner<S: CircleScalar>(
         return Err(CircleEcdsaError::InvalidPublicInput("Q not on P-256"));
     }
     let slots = WitnessSlots::new(params, false);
+    let tmpl = compiled_ecdsa_template(params, false);
     let mut t = Transcript::with_domain(b"dsig-circle-p256/ecdsa/v1", params.profile.name().as_bytes());
     t.absorb(b"stmt/qx", qx);
     t.absorb(b"stmt/qy", qy);
@@ -1363,8 +1830,10 @@ fn verify_standalone_inner<S: CircleScalar>(
     let z1 = Fp256::sample_transcript(&mut t);
     let z2 = Fp256::sample_transcript(&mut t);
 
-    let prog = assemble_ecdsa_program(&slots, EcdsaPublic::Standalone { qx, qy, e }, z1, z2);
-    let lin = quad_gkr::verify(&prog, slots.gkr_mask_base, gkr_proof, &mut t)?;
+    let (z1_pows, z2_pows) = build_z_powers(tmpl.num_checks, z1, z2);
+    let pub_bits = mac_link::shared_bits(qx, qy, e);
+    let layers = make_layer_views(tmpl, &z1_pows, &z2_pows, Some(&pub_bits));
+    let lin = quad_gkr::verify_layers(tmpl.one_wire, &layers, slots.gkr_mask_base, gkr_proof, &mut t)?;
     basefold::verify(params, com, &lin.weights, lin.claim, bf_proof, &mut t)?;
     Ok(())
 }
@@ -1404,8 +1873,7 @@ pub fn prove_ecdsa_with_profile(
     }
 }
 
-/// Verify a standalone NIST P-256 ECDSA proof, enforcing the expected `profile` (never allows
-/// an untrusted proof to downgrade from `Standard128` to `Everyday80`).
+/// Verify a standalone NIST P-256 ECDSA proof, enforcing the expected `profile`.
 pub fn verify_ecdsa_with_profile(
     qx: &[u8; 32],
     qy: &[u8; 32],
@@ -1509,7 +1977,7 @@ impl CircleLinkedProof {
         }
         let profile = CircleP256Profile::from_tag(bytes[4])?;
         let params = CircleBaseFoldParams::for_profile(profile, linked_log_deg(profile));
-        let tmpl = program_shape_template(&params, true);
+        let tmpl = compiled_ecdsa_template(&params, true);
 
         let mut rest = &bytes[5..];
         if rest.len() < params.digest_bytes + 4 {
@@ -1537,7 +2005,7 @@ impl CircleLinkedProof {
 
         match profile {
             CircleP256Profile::Everyday80 => {
-                let gkr = QuadGkrProof::<Fp256>::read_bytes(&mut gkr_sl, &tmpl)?;
+                let gkr = QuadGkrProof::<Fp256>::read_bytes_log_ins(&mut gkr_sl, &tmpl.log_ins)?;
                 let mac_link = MacLinkProof::<Fp256>::read_bytes(&mut ml_sl)?;
                 if !gkr_sl.is_empty() || !ml_sl.is_empty() {
                     return None;
@@ -1546,7 +2014,7 @@ impl CircleLinkedProof {
                 Some(Self::Everyday80 { commitment, gkr, mac_link, basefold })
             }
             CircleP256Profile::Standard128 => {
-                let gkr = QuadGkrProof::<Fp256Ext2>::read_bytes(&mut gkr_sl, &tmpl)?;
+                let gkr = QuadGkrProof::<Fp256Ext2>::read_bytes_log_ins(&mut gkr_sl, &tmpl.log_ins)?;
                 let mac_link = MacLinkProof::<Fp256Ext2>::read_bytes(&mut ml_sl)?;
                 if !gkr_sl.is_empty() || !ml_sl.is_empty() {
                     return None;
@@ -1562,8 +2030,7 @@ impl CircleLinkedProof {
     }
 }
 
-/// Phase-1 committed state of a linked Circle-P256 proof (holds ONE single Circle-BaseFold tree
-/// committing `(qx, qy, e, r, s, b_bits, checkpoints, masks)` BEFORE `external` is known!).
+/// Phase-1 committed state of a linked Circle-P256 proof.
 pub enum CircleLinkedCommitted {
     Everyday80(Box<LinkedCommittedInner<Fp256>>),
     Standard128(Box<LinkedCommittedInner<Fp256Ext2>>),
@@ -1571,7 +2038,6 @@ pub enum CircleLinkedCommitted {
 
 pub struct LinkedCommittedInner<S: CircleScalar> {
     params: CircleBaseFoldParams,
-    slots: WitnessSlots,
     ml_slots: MacLinkWitnessSlots,
     input: Vec<Fp256>,
     shared: [bool; SHARED_BITS],
@@ -1582,7 +2048,7 @@ pub struct LinkedCommittedInner<S: CircleScalar> {
     state: CircleProverState<S>,
 }
 
-/// Phase-2 state after absorbing `external` and squeezing the joint 40-byte MAC challenge `link_challenge`.
+/// Phase-2 state after absorbing `external` and squeezing the joint 40-byte MAC challenge.
 pub enum CircleLinkedPhase2 {
     Everyday80(Box<LinkedPhase2Inner<Fp256>>),
     Standard128(Box<LinkedPhase2Inner<Fp256Ext2>>),
@@ -1617,8 +2083,8 @@ fn commit_linked_inner<S: CircleScalar>(
     let slots = WitnessSlots::new(&params, true);
     let mut input = populate_ecdsa_witness(&slots, qx, qy, e, r, s, Some(mac_masks), rng)
         .ok_or(CircleEcdsaError::InvalidWitness("invalid P-256 ECDSA signature"))?;
-    let tmpl = program_shape_template(&params, true);
-    let gkr_masks = QuadGkrMasks::<S>::sample_and_write(&tmpl, slots.gkr_mask_base, &mut input, rng)?;
+    let tmpl = compiled_ecdsa_template(&params, true);
+    let gkr_masks = QuadGkrMasks::<S>::sample_and_write_log_ins(&tmpl.log_ins, slots.gkr_mask_base, &mut input, rng)?;
     let ml_mask_base = slots.gkr_mask_base + gkr_masks.layout.total_base_slots;
     let ml_masks = MacLinkMasks::<S>::sample_and_write(ml_mask_base, &mut input, rng)?;
     let ml_slots = MacLinkWitnessSlots {
@@ -1632,7 +2098,6 @@ fn commit_linked_inner<S: CircleScalar>(
     let shared = mac_link::shared_bits(qx, qy, e);
     Ok(LinkedCommittedInner {
         params,
-        slots,
         ml_slots,
         input,
         shared,
@@ -1665,10 +2130,13 @@ fn finish_linked_inner<S: CircleScalar>(
 ) -> Result<(CircleCommitment, QuadGkrProof<S>, MacLinkProof<S>, CircleBaseFoldProof<S>), CircleEcdsaError> {
     let z1 = Fp256::sample_transcript(&mut p2.transcript);
     let z2 = Fp256::sample_transcript(&mut p2.transcript);
-    let prog = assemble_ecdsa_program(&p2.committed.slots, EcdsaPublic::Linked, z1, z2);
-    let vals = prog.eval_all(p2.committed.input.clone());
+    let tmpl = compiled_ecdsa_template(&p2.committed.params, true);
+    let (z1_pows, z2_pows) = build_z_powers(tmpl.num_checks, z1, z2);
+    let layers = make_layer_views(tmpl, &z1_pows, &z2_pows, None);
+    let vals = eval_all_compiled(&layers, p2.committed.input.clone());
 
-    let (gkr_proof, lin_gkr) = quad_gkr::prove(&prog, &vals, &p2.committed.gkr_masks, &mut p2.transcript)?;
+    let (gkr_proof, lin_gkr) =
+        quad_gkr::prove_layers(tmpl.one_wire, &layers, &vals, &p2.committed.gkr_masks, &mut p2.transcript)?;
     let (ml_proof, lin_ml) = mac_link::prove_mac_link(
         p2.committed.ml_slots,
         &p2.committed.input,
@@ -1678,11 +2146,12 @@ fn finish_linked_inner<S: CircleScalar>(
         &mut p2.transcript,
     )?;
 
-    // Merge ECDSA + MacLink linear claims on `V_D` with a fresh random scalar `gamma_merge`.
     let gamma = S::sample_transcript(&mut p2.transcript);
     let mut weights = lin_gkr.weights;
     for (dst, &w) in weights.iter_mut().zip(lin_ml.weights.iter()) {
-        *dst += gamma * w;
+        if !w.is_zero() {
+            *dst += gamma * w;
+        }
     }
     let claim = lin_gkr.claim + gamma * lin_ml.claim;
     let bf_proof = basefold::open(&p2.committed.state, &weights, claim, &mut p2.transcript)?;
@@ -1702,8 +2171,8 @@ fn verify_linked_inner<S: CircleScalar>(
         return Err(CircleEcdsaError::BaseFold(BaseFoldError::Shape));
     }
     let slots = WitnessSlots::new(params, true);
-    let tmpl = program_shape_template(params, true);
-    let gkr_layout = MaskLayout::compute::<S>(&tmpl, slots.gkr_mask_base);
+    let tmpl = compiled_ecdsa_template(params, true);
+    let gkr_layout = MaskLayout::compute_from_log_ins::<S>(&tmpl.log_ins, slots.gkr_mask_base);
     let ml_mask_base = slots.gkr_mask_base + gkr_layout.total_base_slots;
     let ml_slots = MacLinkWitnessSlots {
         x_bits_start: slots.qx_bits,
@@ -1725,14 +2194,17 @@ fn verify_linked_inner<S: CircleScalar>(
 
     let z1 = Fp256::sample_transcript(&mut t);
     let z2 = Fp256::sample_transcript(&mut t);
-    let prog = assemble_ecdsa_program(&slots, EcdsaPublic::Linked, z1, z2);
-    let lin_gkr = quad_gkr::verify(&prog, slots.gkr_mask_base, gkr_proof, &mut t)?;
+    let (z1_pows, z2_pows) = build_z_powers(tmpl.num_checks, z1, z2);
+    let layers = make_layer_views(tmpl, &z1_pows, &z2_pows, None);
+    let lin_gkr = quad_gkr::verify_layers(tmpl.one_wire, &layers, slots.gkr_mask_base, gkr_proof, &mut t)?;
     let lin_ml = mac_link::verify_mac_link(ml_slots, &challenges_a, macs, ml_proof, &mut t)?;
 
     let gamma = S::sample_transcript(&mut t);
     let mut weights = lin_gkr.weights;
     for (dst, &w) in weights.iter_mut().zip(lin_ml.weights.iter()) {
-        *dst += gamma * w;
+        if !w.is_zero() {
+            *dst += gamma * w;
+        }
     }
     let claim = lin_gkr.claim + gamma * lin_ml.claim;
     basefold::verify(params, com, &weights, claim, bf_proof, &mut t)?;
@@ -1743,7 +2215,6 @@ fn verify_linked_inner<S: CircleScalar>(
 pub struct CircleEcdsaLinked;
 
 impl CircleEcdsaLinked {
-    /// Phase 1: commit hidden `(qx, qy, e, r, s, mac_masks)` at `profile` before `external` is known.
     pub fn commit_linked(
         qx: &[u8; 32],
         qy: &[u8; 32],
@@ -1765,7 +2236,6 @@ impl CircleEcdsaLinked {
         }
     }
 
-    /// One-shot prove helper (default `Everyday80`).
     pub fn prove_linked(
         qx: &[u8; 32],
         qy: &[u8; 32],
@@ -1785,8 +2255,6 @@ impl CircleEcdsaLinked {
         Ok((proof, macs, ch))
     }
 
-    /// Verify a linked proof at expected `profile`, returning the 40-byte joint `link_challenge`
-    /// that binds the binary passkey half's 3-rep `GF(2^128)` MACs.
     pub fn verify_linked(
         external: &[u8],
         macs: &[u128; REPS],
@@ -1809,8 +2277,6 @@ impl CircleEcdsaLinked {
 }
 
 impl CircleLinkedCommitted {
-    /// Phase 1 -> Phase 2: absorb `external` commitment and squeeze the 40-byte joint challenge
-    /// + compute the 3 revealed `GF(2^128)` MACs.
     pub fn draw_phase2(self, external: &[u8]) -> CircleLinkedPhase2 {
         match self {
             Self::Everyday80(inner) => CircleLinkedPhase2::Everyday80(Box::new(draw_phase2_inner(*inner, external))),
@@ -1878,32 +2344,28 @@ mod tests {
         let slots = WitnessSlots::new(&params, false);
         let mut rng = XofRng::from_seed([0x12; 32]);
         let input = populate_ecdsa_witness(&slots, &qx, &qy, &e, &r, &s, None, &mut rng).expect("valid sig");
-        let prog = assemble_ecdsa_program(
-            &slots,
-            EcdsaPublic::Standalone { qx: &qx, qy: &qy, e: &e },
-            Fp256::from_u64(7),
-            Fp256::from_u64(11),
-        );
-        let vals = prog.eval_all(input.clone());
+        let tmpl = compiled_ecdsa_template(&params, false);
+        let (z1_pows, z2_pows) = build_z_powers(tmpl.num_checks, Fp256::from_u64(7), Fp256::from_u64(11));
+        let pub_bits = mac_link::shared_bits(&qx, &qy, &e);
+        let layers = make_layer_views(tmpl, &z1_pows, &z2_pows, Some(&pub_bits));
+
+        let vals = eval_all_compiled(&layers, input.clone());
         assert_eq!(vals[0][0], Fp256::ZERO, "Z1 must vanish");
         assert_eq!(vals[0][1], Fp256::ZERO, "Z2 must vanish");
 
-        // Negative: flipping 1 bit of `r_bits` must make output nonzero!
         let mut bad_r = input.clone();
         bad_r[slots.r_bits] = Fp256::ONE - bad_r[slots.r_bits];
-        let v_bad = prog.eval_all(bad_r);
+        let v_bad = eval_all_compiled(&layers, bad_r);
         assert!(v_bad[0][0] != Fp256::ZERO || v_bad[0][1] != Fp256::ZERO);
 
-        // Negative: corrupting an intermediate checkpoint must fail!
         let mut bad_ck = input.clone();
         bad_ck[slots.ckpt(64)[0]] += Fp256::ONE;
-        let v_ck = prog.eval_all(bad_ck);
+        let v_ck = eval_all_compiled(&layers, bad_ck);
         assert!(v_ck[0][0] != Fp256::ZERO || v_ck[0][1] != Fp256::ZERO);
 
-        // Negative: non-boolean bit must fail!
         let mut non_bool = input;
         non_bool[slots.s_bits + 3] = Fp256::TWO;
-        let v_nb = prog.eval_all(non_bool);
+        let v_nb = eval_all_compiled(&layers, non_bool);
         assert!(v_nb[0][0] != Fp256::ZERO || v_nb[0][1] != Fp256::ZERO);
     }
 
@@ -1919,12 +2381,10 @@ mod tests {
             assert_eq!(decoded, proof);
             verify_ecdsa_with_profile(&qx, &qy, &e, profile, &decoded).unwrap();
 
-            // Negative: wrong message digest rejected.
             let mut wrong_e = e;
             wrong_e[0] ^= 1;
             assert!(verify_ecdsa_with_profile(&qx, &qy, &wrong_e, profile, &decoded).is_err());
 
-            // Negative: profile downgrade rejected.
             let other = match profile {
                 CircleP256Profile::Everyday80 => CircleP256Profile::Standard128,
                 CircleP256Profile::Standard128 => CircleP256Profile::Everyday80,
@@ -1951,12 +2411,10 @@ mod tests {
             let ch_v = CircleEcdsaLinked::verify_linked(external, &macs, profile, &decoded).unwrap();
             assert_eq!(ch_v, ch);
 
-            // Negative: flipped MAC bit rejected.
             let mut bad_macs = macs;
             bad_macs[2] ^= 1 << 17;
             assert!(CircleEcdsaLinked::verify_linked(external, &bad_macs, profile, &decoded).is_err());
 
-            // Negative: different external commitment rejected.
             assert!(CircleEcdsaLinked::verify_linked(b"other-external", &macs, profile, &decoded).is_err());
         }
     }

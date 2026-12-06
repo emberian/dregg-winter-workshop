@@ -41,7 +41,7 @@ use crate::rss256::{
     LANES, Plane, Rss256Engine, Rss256Error, SharedDigest256, SharedState256, active_lane_mask,
 };
 use crate::sponge::keccak::{SHAKE256_RATE_BYTES, cshake256_32_multi_frame};
-use crate::wipe::{SecretBuffer, ct_eq_bytes, wipe_bytes, wipe_bytes32};
+use crate::wipe::{SecretBuffer, ct_eq_bytes, ct_eq_bytes32, wipe_bytes, wipe_bytes32};
 
 // ============================================================================
 // 1. Profile Constants & Wire Sizes
@@ -273,6 +273,97 @@ pub const fn encode_keccak_adrs(
 /// `pinocchio::syscalls::sol_keccak256` with `k = 1` contiguous slice (`85 + max(10, L/2)` CU).
 pub trait Keccak256Oracle {
     fn keccak256(&self, data: &[u8]) -> [u8; 32];
+
+    /// Write `Keccak-256(data)` directly into `out` (`out` must be disjoint from `data`).
+    #[inline(always)]
+    fn keccak256_into(&self, data: &[u8], out: &mut [u8; 32]) {
+        *out = self.keccak256(data);
+    }
+
+    /// Advance a WOTS+C chain from `start_step` to `end_step` across two disjoint fixed-size
+    /// ping-pong buffers `buf0`/`buf1` (`[adrs(16) | pk_seed(N) | node(32)]`), storing the
+    /// `NODE_LEN`-byte endpoint directly into `ep_dst`.
+    #[inline(always)]
+    fn keccak256_chain_steps<
+        const BUF_LEN: usize,
+        const NODE_OFF: usize,
+        const NODE_LEN: usize,
+    >(
+        &self,
+        buf0: &mut [u8; BUF_LEN],
+        buf1: &mut [u8; BUF_LEN],
+        start_step: usize,
+        end_step: usize,
+        ep_dst: &mut [u8; NODE_LEN],
+    ) {
+        const {
+            assert!(NODE_OFF >= 16);
+            assert!(NODE_LEN <= 32);
+            assert!(NODE_OFF + 32 <= BUF_LEN);
+        }
+        let input_len = NODE_OFF + NODE_LEN;
+        let mut step = start_step;
+        if NODE_LEN == 32 && step < end_step {
+            while step.wrapping_add(2) < end_step {
+                buf0[12..16].copy_from_slice(&(step as u32).to_le_bytes());
+                self.keccak256_into(
+                    &buf0[..input_len],
+                    (&mut buf1[NODE_OFF..NODE_OFF + 32]).try_into().unwrap(),
+                );
+                let step1 = step.wrapping_add(1);
+                buf1[12..16].copy_from_slice(&(step1 as u32).to_le_bytes());
+                self.keccak256_into(
+                    &buf1[..input_len],
+                    (&mut buf0[NODE_OFF..NODE_OFF + 32]).try_into().unwrap(),
+                );
+                step = step.wrapping_add(2);
+            }
+            let dst32: &mut [u8; 32] = ep_dst.as_mut_slice().try_into().unwrap();
+            if step.wrapping_add(1) == end_step {
+                buf0[12..16].copy_from_slice(&(step as u32).to_le_bytes());
+                self.keccak256_into(&buf0[..input_len], dst32);
+            } else {
+                buf0[12..16].copy_from_slice(&(step as u32).to_le_bytes());
+                self.keccak256_into(
+                    &buf0[..input_len],
+                    (&mut buf1[NODE_OFF..NODE_OFF + 32]).try_into().unwrap(),
+                );
+                let step1 = step.wrapping_add(1);
+                buf1[12..16].copy_from_slice(&(step1 as u32).to_le_bytes());
+                self.keccak256_into(&buf1[..input_len], dst32);
+            }
+            return;
+        }
+        let mut in_buf1 = false;
+        while step.wrapping_add(1) < end_step {
+            buf0[12..16].copy_from_slice(&(step as u32).to_le_bytes());
+            self.keccak256_into(
+                &buf0[..input_len],
+                (&mut buf1[NODE_OFF..NODE_OFF + 32]).try_into().unwrap(),
+            );
+            let step1 = step.wrapping_add(1);
+            buf1[12..16].copy_from_slice(&(step1 as u32).to_le_bytes());
+            self.keccak256_into(
+                &buf1[..input_len],
+                (&mut buf0[NODE_OFF..NODE_OFF + 32]).try_into().unwrap(),
+            );
+            step = step.wrapping_add(2);
+        }
+        if step < end_step {
+            buf0[12..16].copy_from_slice(&(step as u32).to_le_bytes());
+            self.keccak256_into(
+                &buf0[..input_len],
+                (&mut buf1[NODE_OFF..NODE_OFF + 32]).try_into().unwrap(),
+            );
+            in_buf1 = true;
+        }
+        let src = if in_buf1 {
+            &buf1[NODE_OFF..input_len]
+        } else {
+            &buf0[NODE_OFF..input_len]
+        };
+        ep_dst.copy_from_slice(src);
+    }
 }
 
 /// Pure-Rust `Keccak-256` (`0x01` pad) matching Agave `sol_keccak256` bit-for-bit.
@@ -296,7 +387,7 @@ pub fn extract_digits_ev80(digest: &[u8; EV80_N], out: &mut [u8; EV80_V]) -> boo
     let mut sum = 0usize;
     let mut g = 0usize;
     while g < 4 {
-        let base = 5 * g;
+        let base = g.wrapping_mul(5);
         let bits = u64::from_le_bytes([
             digest[base],
             digest[base + 1],
@@ -307,14 +398,15 @@ pub fn extract_digits_ev80(digest: &[u8; EV80_N], out: &mut [u8; EV80_V]) -> boo
             0,
             0,
         ]);
+        let dst = g << 3;
         let mut k = 0usize;
         while k < 8 {
-            let d = ((bits >> (5 * k)) & 0x1F) as u8;
-            out[8 * g + k] = d;
-            sum += d as usize;
-            k += 1;
+            let d = ((bits >> k.wrapping_mul(5)) & 0x1F) as u8;
+            out[dst | k] = d;
+            sum = sum.wrapping_add(d as usize);
+            k = k.wrapping_add(1);
         }
-        g += 1;
+        g = g.wrapping_add(1);
     }
     sum == EV80_TARGET_SUM
 }
@@ -328,10 +420,10 @@ pub fn extract_digits_std128(digest: &[u8; STD128_N], out: &mut [u8; STD128_V]) 
         let byte = digest[i];
         let lo = byte & 0x0F;
         let hi = byte >> 4;
-        out[2 * i] = lo;
-        out[2 * i + 1] = hi;
-        sum += (lo as usize) + (hi as usize);
-        i += 1;
+        out[i << 1] = lo;
+        out[(i << 1) | 1] = hi;
+        sum = sum.wrapping_add((lo as usize).wrapping_add(hi as usize));
+        i = i.wrapping_add(1);
     }
     sum == STD128_TARGET_SUM
 }
@@ -345,17 +437,19 @@ pub fn extract_digits_cat1(digest: &[u8; CAT1_N], out: &mut [u8; CAT1_V]) -> boo
         let byte = digest[i];
         let lo = byte & 0x0F;
         let hi = byte >> 4;
-        out[2 * i] = lo;
-        out[2 * i + 1] = hi;
-        sum += (lo as usize) + (hi as usize);
-        i += 1;
+        out[i << 1] = lo;
+        out[(i << 1) | 1] = hi;
+        sum = sum.wrapping_add((lo as usize).wrapping_add(hi as usize));
+        i = i.wrapping_add(1);
     }
     sum == CAT1_TARGET_SUM
 }
 
 /// Zero-heap `Everyday80-1TX` verifier (`n=20, w=32, v=32, T=640, h=10`).
 ///
-/// Stack frame is kept strictly below 1,200 bytes for Solana SBF. Returns `Some(leaf)` on accept.
+/// Reuses `leaf_buf` for `MsgBind`/`MerkleTree` and 2x-unrolled disjoint ping-pong chain buffers
+/// so each WOTS step writes its digest directly into the opposite buffer without intermediate
+/// copies or zero-initialization. Stack frame stays `< 1,000 B` on Solana SBF.
 #[inline(never)]
 pub fn verify_jorts_ev80_wire<H: Keccak256Oracle>(
     oracle: &H,
@@ -371,114 +465,106 @@ pub fn verify_jorts_ev80_wire<H: Keccak256Oracle>(
     }
     let salt = &sig[8..8 + EV80_N];
 
-    // 1. Bind message digest + root + salt -> 32-byte intermediate bind digest.
-    let mut bind_buf = [0u8; 16 + 3 * EV80_N + 32]; // 108 B
-    bind_buf[..16].copy_from_slice(&encode_keccak_adrs(
+    // Single primary workspace (`676 B`) reused for MsgBind (108 B), WotsLeafPk (676 B), Merkle (76 B).
+    let mut leaf_buf = [0u8; 16 + EV80_N + EV80_V * EV80_N];
+    leaf_buf[..16].copy_from_slice(&encode_keccak_adrs(
         JortsKeccakProfile::Ev80_1TX,
         KeccakRole::MsgBind,
         leaf,
         0,
         0,
     ));
-    bind_buf[16..16 + EV80_N].copy_from_slice(pk_seed);
-    bind_buf[16 + EV80_N..16 + 2 * EV80_N].copy_from_slice(pk_root);
-    bind_buf[16 + 2 * EV80_N..16 + 3 * EV80_N].copy_from_slice(salt);
-    bind_buf[16 + 3 * EV80_N..].copy_from_slice(msg_digest);
-    let bind = oracle.keccak256(&bind_buf);
+    leaf_buf[16..16 + EV80_N].copy_from_slice(pk_seed);
+    leaf_buf[16 + EV80_N..16 + 2 * EV80_N].copy_from_slice(pk_root);
+    leaf_buf[16 + 2 * EV80_N..16 + 3 * EV80_N].copy_from_slice(salt);
+    leaf_buf[16 + 3 * EV80_N..16 + 3 * EV80_N + 32].copy_from_slice(msg_digest);
 
-    // 2. Evaluate codeword hash at `ctr` and verify target sum `T = 640`.
-    let mut grind_buf = [0u8; 16 + EV80_N + 32]; // 68 B
-    grind_buf[..16].copy_from_slice(&encode_keccak_adrs(
+    // Disjoint ping-pong buffers (`68 B` = `16 + N + 32`); `buf0` starts as `DigestGrind`.
+    let mut buf0 = [0u8; 16 + EV80_N + 32];
+    let mut buf1 = [0u8; 16 + EV80_N + 32];
+    buf0[..16].copy_from_slice(&encode_keccak_adrs(
         JortsKeccakProfile::Ev80_1TX,
         KeccakRole::DigestGrind,
         leaf,
         0,
         ctr,
     ));
-    grind_buf[16..16 + EV80_N].copy_from_slice(pk_seed);
-    grind_buf[16 + EV80_N..].copy_from_slice(&bind);
-    let full_cw = oracle.keccak256(&grind_buf);
-    let mut cw = [0u8; EV80_N];
-    cw.copy_from_slice(&full_cw[..EV80_N]);
+    buf0[16..16 + EV80_N].copy_from_slice(pk_seed);
+    oracle.keccak256_into(
+        &leaf_buf[..16 + 3 * EV80_N + 32],
+        (&mut buf0[16 + EV80_N..16 + EV80_N + 32]).try_into().unwrap(),
+    );
+
+    // 2. Evaluate codeword hash at `ctr` and verify target sum `T = 640`.
+    oracle.keccak256_into(&buf0, (&mut buf1[..32]).try_into().unwrap());
+    let cw: &[u8; EV80_N] = (&buf1[..EV80_N]).try_into().unwrap();
     let mut digits = [0u8; EV80_V];
-    if !extract_digits_ev80(&cw, &mut digits) {
+    if !extract_digits_ev80(cw, &mut digits) {
         return None;
     }
 
-    // 3. Complete all 32 chains in place inside one 56-byte contiguous buffer (`k = 1` slice).
-    let mut leaf_buf = [0u8; 16 + EV80_N + EV80_V * EV80_N]; // 676 B
-    leaf_buf[..16].copy_from_slice(&encode_keccak_adrs(
-        JortsKeccakProfile::Ev80_1TX,
-        KeccakRole::WotsLeafPk,
-        leaf,
-        0,
-        0,
-    ));
-    leaf_buf[16..16 + EV80_N].copy_from_slice(pk_seed);
-
-    let mut chain_buf = [0u8; 16 + 2 * EV80_N]; // 56 B
-    chain_buf[..16].copy_from_slice(&encode_keccak_adrs(
-        JortsKeccakProfile::Ev80_1TX,
-        KeccakRole::WotsChainF,
-        leaf,
-        0,
-        0,
-    ));
-    chain_buf[16..16 + EV80_N].copy_from_slice(pk_seed);
+    // 3. Complete all 32 chains via 2x-unrolled disjoint ping-pong (`buf0 <-> buf1`).
+    leaf_buf[1] = KeccakRole::WotsLeafPk as u8;
+    buf0[1] = KeccakRole::WotsChainF as u8;
+    buf1[..16].copy_from_slice(&buf0[..16]);
+    buf1[16..16 + EV80_N].copy_from_slice(pk_seed);
 
     let chains_off = 8 + EV80_N;
     let mut c = 0usize;
+    let mut sig_node_off = chains_off;
+    let mut ep_off = 16 + EV80_N;
     while c < EV80_V {
-        let sig_node_off = chains_off + c * EV80_N;
-        chain_buf[8..12].copy_from_slice(&(c as u32).to_le_bytes());
-        chain_buf[16 + EV80_N..].copy_from_slice(&sig[sig_node_off..sig_node_off + EV80_N]);
-        let mut step = digits[c] as u32;
-        while step < EV80_W_STEPS as u32 {
-            chain_buf[12..16].copy_from_slice(&step.to_le_bytes());
-            let h = oracle.keccak256(&chain_buf);
-            chain_buf[16 + EV80_N..].copy_from_slice(&h[..EV80_N]);
-            step += 1;
+        let step0 = digits[c] as usize;
+        if step0 == EV80_W_STEPS {
+            leaf_buf[ep_off..ep_off + EV80_N]
+                .copy_from_slice(&sig[sig_node_off..sig_node_off + EV80_N]);
+        } else {
+            let c_le = (c as u32).to_le_bytes();
+            buf0[8..12].copy_from_slice(&c_le);
+            buf1[8..12].copy_from_slice(&c_le);
+            buf0[16 + EV80_N..16 + 2 * EV80_N]
+                .copy_from_slice(&sig[sig_node_off..sig_node_off + EV80_N]);
+            oracle.keccak256_chain_steps::<{ 16 + EV80_N + 32 }, { 16 + EV80_N }, EV80_N>(
+                &mut buf0,
+                &mut buf1,
+                step0,
+                EV80_W_STEPS,
+                (&mut leaf_buf[ep_off..ep_off + EV80_N]).try_into().unwrap(),
+            );
         }
-        let ep_off = 16 + EV80_N + c * EV80_N;
-        leaf_buf[ep_off..ep_off + EV80_N].copy_from_slice(&chain_buf[16 + EV80_N..]);
-        c += 1;
+        sig_node_off = sig_node_off.wrapping_add(EV80_N);
+        ep_off = ep_off.wrapping_add(EV80_N);
+        c = c.wrapping_add(1);
     }
 
-    // 4. Single-syscall leaf compression + 10 Merkle tree levels.
-    let leaf_hash = oracle.keccak256(&leaf_buf);
-    let mut cur = [0u8; EV80_N];
-    cur.copy_from_slice(&leaf_hash[..EV80_N]);
+    // 4. Single-syscall leaf compression + 10 Merkle tree levels reusing `leaf_buf` prefix.
+    let mut cur32 = [0u8; 32];
+    oracle.keccak256_into(&leaf_buf, &mut cur32);
 
-    let mut merkle_buf = [0u8; 16 + 3 * EV80_N]; // 76 B
-    merkle_buf[..16].copy_from_slice(&encode_keccak_adrs(
-        JortsKeccakProfile::Ev80_1TX,
-        KeccakRole::MerkleTree,
-        0,
-        0,
-        0,
-    ));
-    merkle_buf[16..16 + EV80_N].copy_from_slice(pk_seed);
+    let merkle_buf = &mut leaf_buf[..16 + 3 * EV80_N];
+    merkle_buf[1] = KeccakRole::MerkleTree as u8;
+    merkle_buf[4..8].copy_from_slice(&0u32.to_le_bytes());
 
-    let auth_off = chains_off + EV80_V * EV80_N;
+    let mut auth_off = chains_off + EV80_V * EV80_N;
     let mut level = 0usize;
     while level < JORTS_KECCAK_TREE_HEIGHT {
-        let sib = &sig[auth_off + level * EV80_N..auth_off + (level + 1) * EV80_N];
-        let parent_idx = leaf >> (level + 1);
+        let sib = &sig[auth_off..auth_off + EV80_N];
+        let parent_idx = leaf >> level.wrapping_add(1);
         merkle_buf[8..12].copy_from_slice(&(level as u32).to_le_bytes());
         merkle_buf[12..16].copy_from_slice(&parent_idx.to_le_bytes());
         if ((leaf >> level) & 1) == 0 {
-            merkle_buf[16 + EV80_N..16 + 2 * EV80_N].copy_from_slice(&cur);
+            merkle_buf[16 + EV80_N..16 + 2 * EV80_N].copy_from_slice(&cur32[..EV80_N]);
             merkle_buf[16 + 2 * EV80_N..].copy_from_slice(sib);
         } else {
             merkle_buf[16 + EV80_N..16 + 2 * EV80_N].copy_from_slice(sib);
-            merkle_buf[16 + 2 * EV80_N..].copy_from_slice(&cur);
+            merkle_buf[16 + 2 * EV80_N..].copy_from_slice(&cur32[..EV80_N]);
         }
-        let h = oracle.keccak256(&merkle_buf);
-        cur.copy_from_slice(&h[..EV80_N]);
-        level += 1;
+        oracle.keccak256_into(merkle_buf, &mut cur32);
+        auth_off = auth_off.wrapping_add(EV80_N);
+        level = level.wrapping_add(1);
     }
 
-    if ct_eq_bytes(&cur, pk_root) {
+    if ct_eq_bytes(&cur32[..EV80_N], pk_root) {
         Some(leaf)
     } else {
         None
@@ -487,7 +573,7 @@ pub fn verify_jorts_ev80_wire<H: Keccak256Oracle>(
 
 /// Zero-heap `Standard128` primary quorum verifier (`n=32, w=16, v=64, T=560, h=10`).
 ///
-/// Stack frame is kept below 2,600 bytes (`< 4,096 B` SBF stack frame limit). Returns `Some(leaf)`.
+/// Stack frame is kept below 2,500 bytes (`< 4,096 B` SBF stack frame limit). Returns `Some(leaf)`.
 #[inline(never)]
 pub fn verify_jorts_std128_wire<H: Keccak256Oracle>(
     oracle: &H,
@@ -503,83 +589,90 @@ pub fn verify_jorts_std128_wire<H: Keccak256Oracle>(
     }
     let salt = &sig[8..8 + STD128_N];
 
-    let mut bind_buf = [0u8; 16 + 3 * STD128_N + 32]; // 144 B
-    bind_buf[..16].copy_from_slice(&encode_keccak_adrs(
+    // Reuse `leaf_buf` (`2,096 B`) for MsgBind (144 B), WotsLeafPk (2,096 B), and Merkle (112 B).
+    let mut leaf_buf = [0u8; 16 + STD128_N + STD128_V * STD128_N];
+    leaf_buf[..16].copy_from_slice(&encode_keccak_adrs(
         JortsKeccakProfile::Std128Jorts,
         KeccakRole::MsgBind,
         leaf,
         0,
         0,
     ));
-    bind_buf[16..16 + STD128_N].copy_from_slice(pk_seed);
-    bind_buf[16 + STD128_N..16 + 2 * STD128_N].copy_from_slice(pk_root);
-    bind_buf[16 + 2 * STD128_N..16 + 3 * STD128_N].copy_from_slice(salt);
-    bind_buf[16 + 3 * STD128_N..].copy_from_slice(msg_digest);
-    let bind = oracle.keccak256(&bind_buf);
+    leaf_buf[16..16 + STD128_N].copy_from_slice(pk_seed);
+    leaf_buf[16 + STD128_N..16 + 2 * STD128_N].copy_from_slice(pk_root);
+    leaf_buf[16 + 2 * STD128_N..16 + 3 * STD128_N].copy_from_slice(salt);
+    leaf_buf[16 + 3 * STD128_N..16 + 3 * STD128_N + 32].copy_from_slice(msg_digest);
 
-    let mut chain_buf = [0u8; 16 + 2 * STD128_N]; // 80 B (reused for grind + chain steps!)
-    chain_buf[..16].copy_from_slice(&encode_keccak_adrs(
+    // Disjoint ping-pong buffers (`80 B` each); `buf0` starts as `DigestGrind`.
+    let mut buf0 = [0u8; 16 + 2 * STD128_N];
+    let mut buf1 = [0u8; 16 + 2 * STD128_N];
+    buf0[..16].copy_from_slice(&encode_keccak_adrs(
         JortsKeccakProfile::Std128Jorts,
         KeccakRole::DigestGrind,
         leaf,
         0,
         ctr,
     ));
-    chain_buf[16..16 + STD128_N].copy_from_slice(pk_seed);
-    chain_buf[16 + STD128_N..].copy_from_slice(&bind);
-    let cw = oracle.keccak256(&chain_buf);
+    buf0[16..16 + STD128_N].copy_from_slice(pk_seed);
+    oracle.keccak256_into(
+        &leaf_buf[..16 + 3 * STD128_N + 32],
+        (&mut buf0[16 + STD128_N..]).try_into().unwrap(),
+    );
+
+    oracle.keccak256_into(&buf0, (&mut buf1[..32]).try_into().unwrap());
+    let cw: &[u8; STD128_N] = (&buf1[..STD128_N]).try_into().unwrap();
     let mut digits = [0u8; STD128_V];
-    if !extract_digits_std128(&cw, &mut digits) {
+    if !extract_digits_std128(cw, &mut digits) {
         return None;
     }
 
-    let mut leaf_buf = [0u8; 16 + STD128_N + STD128_V * STD128_N]; // 2,096 B
-    leaf_buf[..16].copy_from_slice(&encode_keccak_adrs(
-        JortsKeccakProfile::Std128Jorts,
-        KeccakRole::WotsLeafPk,
-        leaf,
-        0,
-        0,
-    ));
-    leaf_buf[16..16 + STD128_N].copy_from_slice(pk_seed);
+    leaf_buf[1] = KeccakRole::WotsLeafPk as u8;
+    buf0[1] = KeccakRole::WotsChainF as u8;
+    buf1[..16].copy_from_slice(&buf0[..16]);
+    buf1[16..16 + STD128_N].copy_from_slice(pk_seed);
 
-    chain_buf[1] = KeccakRole::WotsChainF as u8;
     let chains_off = 8 + STD128_N;
     let mut c = 0usize;
+    let mut sig_node_off = chains_off;
+    let mut ep_off = 16 + STD128_N;
     while c < STD128_V {
-        let sig_node_off = chains_off + c * STD128_N;
-        chain_buf[8..12].copy_from_slice(&(c as u32).to_le_bytes());
-        chain_buf[16 + STD128_N..].copy_from_slice(&sig[sig_node_off..sig_node_off + STD128_N]);
-        let mut step = digits[c] as u32;
-        while step < STD128_W_STEPS as u32 {
-            chain_buf[12..16].copy_from_slice(&step.to_le_bytes());
-            let h = oracle.keccak256(&chain_buf);
-            chain_buf[16 + STD128_N..].copy_from_slice(&h);
-            step += 1;
+        let step0 = digits[c] as usize;
+        if step0 == STD128_W_STEPS {
+            leaf_buf[ep_off..ep_off + STD128_N]
+                .copy_from_slice(&sig[sig_node_off..sig_node_off + STD128_N]);
+        } else {
+            let c_le = (c as u32).to_le_bytes();
+            buf0[8..12].copy_from_slice(&c_le);
+            buf1[8..12].copy_from_slice(&c_le);
+            buf0[16 + STD128_N..].copy_from_slice(&sig[sig_node_off..sig_node_off + STD128_N]);
+            oracle.keccak256_chain_steps::<{ 16 + 2 * STD128_N }, { 16 + STD128_N }, STD128_N>(
+                &mut buf0,
+                &mut buf1,
+                step0,
+                STD128_W_STEPS,
+                (&mut leaf_buf[ep_off..ep_off + STD128_N])
+                    .try_into()
+                    .unwrap(),
+            );
         }
-        let ep_off = 16 + STD128_N + c * STD128_N;
-        leaf_buf[ep_off..ep_off + STD128_N].copy_from_slice(&chain_buf[16 + STD128_N..]);
-        c += 1;
+        sig_node_off = sig_node_off.wrapping_add(STD128_N);
+        ep_off = ep_off.wrapping_add(STD128_N);
+        c = c.wrapping_add(1);
     }
 
-    let mut cur = oracle.keccak256(&leaf_buf);
+    let mut cur = [0u8; 32];
+    oracle.keccak256_into(&leaf_buf, &mut cur);
 
-    // Reuse prefix of `leaf_buf` as the 112-byte Merkle buffer to keep stack frame small!
+    // Reuse prefix of `leaf_buf` as the 112-byte Merkle buffer (`pk_seed` already in `[16..48]`).
     let merkle_buf = &mut leaf_buf[..16 + 3 * STD128_N];
-    merkle_buf[..16].copy_from_slice(&encode_keccak_adrs(
-        JortsKeccakProfile::Std128Jorts,
-        KeccakRole::MerkleTree,
-        0,
-        0,
-        0,
-    ));
-    merkle_buf[16..16 + STD128_N].copy_from_slice(pk_seed);
+    merkle_buf[1] = KeccakRole::MerkleTree as u8;
+    merkle_buf[4..8].copy_from_slice(&0u32.to_le_bytes());
 
-    let auth_off = chains_off + STD128_V * STD128_N;
+    let mut auth_off = chains_off + STD128_V * STD128_N;
     let mut level = 0usize;
     while level < JORTS_KECCAK_TREE_HEIGHT {
-        let sib = &sig[auth_off + level * STD128_N..auth_off + (level + 1) * STD128_N];
-        let parent_idx = leaf >> (level + 1);
+        let sib = &sig[auth_off..auth_off + STD128_N];
+        let parent_idx = leaf >> level.wrapping_add(1);
         merkle_buf[8..12].copy_from_slice(&(level as u32).to_le_bytes());
         merkle_buf[12..16].copy_from_slice(&parent_idx.to_le_bytes());
         if ((leaf >> level) & 1) == 0 {
@@ -589,8 +682,9 @@ pub fn verify_jorts_std128_wire<H: Keccak256Oracle>(
             merkle_buf[16 + STD128_N..16 + 2 * STD128_N].copy_from_slice(sib);
             merkle_buf[16 + 2 * STD128_N..].copy_from_slice(&cur);
         }
-        cur = oracle.keccak256(merkle_buf);
-        level += 1;
+        oracle.keccak256_into(merkle_buf, &mut cur);
+        auth_off = auth_off.wrapping_add(STD128_N);
+        level = level.wrapping_add(1);
     }
 
     if ct_eq_bytes(&cur, pk_root) {
@@ -618,63 +712,74 @@ pub fn verify_guard_std128_wire<H: Keccak256Oracle>(
     }
     let salt = &sig[4..4 + STD128_N];
 
-    let mut bind_buf = [0u8; 16 + 3 * STD128_N + 32]; // 144 B
-    bind_buf[..16].copy_from_slice(&encode_keccak_adrs(
+    // Reuse `leaf_buf` (`2,096 B`) for MsgBind (144 B) and WotsLeafPk (2,096 B).
+    let mut leaf_buf = [0u8; 16 + STD128_N + STD128_V * STD128_N];
+    leaf_buf[..16].copy_from_slice(&encode_keccak_adrs(
         JortsKeccakProfile::Std128Guard,
         KeccakRole::MsgBind,
         0,
         0,
         0,
     ));
-    bind_buf[16..16 + STD128_N].copy_from_slice(pk_seed);
-    bind_buf[16 + STD128_N..16 + 2 * STD128_N].copy_from_slice(pk_root);
-    bind_buf[16 + 2 * STD128_N..16 + 3 * STD128_N].copy_from_slice(salt);
-    bind_buf[16 + 3 * STD128_N..].copy_from_slice(msg_digest);
-    let bind = oracle.keccak256(&bind_buf);
+    leaf_buf[16..16 + STD128_N].copy_from_slice(pk_seed);
+    leaf_buf[16 + STD128_N..16 + 2 * STD128_N].copy_from_slice(pk_root);
+    leaf_buf[16 + 2 * STD128_N..16 + 3 * STD128_N].copy_from_slice(salt);
+    leaf_buf[16 + 3 * STD128_N..16 + 3 * STD128_N + 32].copy_from_slice(msg_digest);
 
-    let mut chain_buf = [0u8; 16 + 2 * STD128_N]; // 80 B
-    chain_buf[..16].copy_from_slice(&encode_keccak_adrs(
+    let mut buf0 = [0u8; 16 + 2 * STD128_N];
+    let mut buf1 = [0u8; 16 + 2 * STD128_N];
+    buf0[..16].copy_from_slice(&encode_keccak_adrs(
         JortsKeccakProfile::Std128Guard,
         KeccakRole::DigestGrind,
         0,
         0,
         ctr,
     ));
-    chain_buf[16..16 + STD128_N].copy_from_slice(pk_seed);
-    chain_buf[16 + STD128_N..].copy_from_slice(&bind);
-    let cw = oracle.keccak256(&chain_buf);
+    buf0[16..16 + STD128_N].copy_from_slice(pk_seed);
+    oracle.keccak256_into(
+        &leaf_buf[..16 + 3 * STD128_N + 32],
+        (&mut buf0[16 + STD128_N..]).try_into().unwrap(),
+    );
+
+    oracle.keccak256_into(&buf0, (&mut buf1[..32]).try_into().unwrap());
+    let cw: &[u8; STD128_N] = (&buf1[..STD128_N]).try_into().unwrap();
     let mut digits = [0u8; STD128_V];
-    if !extract_digits_std128(&cw, &mut digits) {
+    if !extract_digits_std128(cw, &mut digits) {
         return false;
     }
 
-    let mut leaf_buf = [0u8; 16 + STD128_N + STD128_V * STD128_N]; // 2,096 B
-    leaf_buf[..16].copy_from_slice(&encode_keccak_adrs(
-        JortsKeccakProfile::Std128Guard,
-        KeccakRole::WotsLeafPk,
-        0,
-        0,
-        0,
-    ));
-    leaf_buf[16..16 + STD128_N].copy_from_slice(pk_seed);
+    leaf_buf[1] = KeccakRole::WotsLeafPk as u8;
+    buf0[1] = KeccakRole::WotsChainF as u8;
+    buf1[..16].copy_from_slice(&buf0[..16]);
+    buf1[16..16 + STD128_N].copy_from_slice(pk_seed);
 
-    chain_buf[1] = KeccakRole::WotsChainF as u8;
     let chains_off = 4 + STD128_N;
     let mut c = 0usize;
+    let mut sig_node_off = chains_off;
+    let mut ep_off = 16 + STD128_N;
     while c < STD128_V {
-        let sig_node_off = chains_off + c * STD128_N;
-        chain_buf[8..12].copy_from_slice(&(c as u32).to_le_bytes());
-        chain_buf[16 + STD128_N..].copy_from_slice(&sig[sig_node_off..sig_node_off + STD128_N]);
-        let mut step = digits[c] as u32;
-        while step < STD128_W_STEPS as u32 {
-            chain_buf[12..16].copy_from_slice(&step.to_le_bytes());
-            let h = oracle.keccak256(&chain_buf);
-            chain_buf[16 + STD128_N..].copy_from_slice(&h);
-            step += 1;
+        let step0 = digits[c] as usize;
+        if step0 == STD128_W_STEPS {
+            leaf_buf[ep_off..ep_off + STD128_N]
+                .copy_from_slice(&sig[sig_node_off..sig_node_off + STD128_N]);
+        } else {
+            let c_le = (c as u32).to_le_bytes();
+            buf0[8..12].copy_from_slice(&c_le);
+            buf1[8..12].copy_from_slice(&c_le);
+            buf0[16 + STD128_N..].copy_from_slice(&sig[sig_node_off..sig_node_off + STD128_N]);
+            oracle.keccak256_chain_steps::<{ 16 + 2 * STD128_N }, { 16 + STD128_N }, STD128_N>(
+                &mut buf0,
+                &mut buf1,
+                step0,
+                STD128_W_STEPS,
+                (&mut leaf_buf[ep_off..ep_off + STD128_N])
+                    .try_into()
+                    .unwrap(),
+            );
         }
-        let ep_off = 16 + STD128_N + c * STD128_N;
-        leaf_buf[ep_off..ep_off + STD128_N].copy_from_slice(&chain_buf[16 + STD128_N..]);
-        c += 1;
+        sig_node_off = sig_node_off.wrapping_add(STD128_N);
+        ep_off = ep_off.wrapping_add(STD128_N);
+        c = c.wrapping_add(1);
     }
 
     let root = oracle.keccak256(&leaf_buf);
@@ -697,110 +802,103 @@ pub fn verify_jorts_cat1_wire<H: Keccak256Oracle>(
     }
     let salt = &sig[8..8 + CAT1_N];
 
-    let mut bind_buf = [0u8; 16 + 3 * CAT1_N + 32]; // 96 B
-    bind_buf[..16].copy_from_slice(&encode_keccak_adrs(
+    // Single primary workspace (`544 B`) reused for MsgBind (96 B), WotsLeafPk (544 B), Merkle (64 B).
+    let mut leaf_buf = [0u8; 16 + CAT1_N + CAT1_V * CAT1_N];
+    leaf_buf[..16].copy_from_slice(&encode_keccak_adrs(
         JortsKeccakProfile::Cat1_1TX,
         KeccakRole::MsgBind,
         leaf,
         0,
         0,
     ));
-    bind_buf[16..16 + CAT1_N].copy_from_slice(pk_seed);
-    bind_buf[16 + CAT1_N..16 + 2 * CAT1_N].copy_from_slice(pk_root);
-    bind_buf[16 + 2 * CAT1_N..16 + 3 * CAT1_N].copy_from_slice(salt);
-    bind_buf[16 + 3 * CAT1_N..].copy_from_slice(msg_digest);
-    let bind = oracle.keccak256(&bind_buf);
+    leaf_buf[16..16 + CAT1_N].copy_from_slice(pk_seed);
+    leaf_buf[16 + CAT1_N..16 + 2 * CAT1_N].copy_from_slice(pk_root);
+    leaf_buf[16 + 2 * CAT1_N..16 + 3 * CAT1_N].copy_from_slice(salt);
+    leaf_buf[16 + 3 * CAT1_N..16 + 3 * CAT1_N + 32].copy_from_slice(msg_digest);
 
-    let mut grind_buf = [0u8; 16 + CAT1_N + 32]; // 64 B
-    grind_buf[..16].copy_from_slice(&encode_keccak_adrs(
+    // Disjoint ping-pong buffers (`64 B` = `16 + N + 32`); `buf0` starts as `DigestGrind`.
+    let mut buf0 = [0u8; 16 + CAT1_N + 32];
+    let mut buf1 = [0u8; 16 + CAT1_N + 32];
+    buf0[..16].copy_from_slice(&encode_keccak_adrs(
         JortsKeccakProfile::Cat1_1TX,
         KeccakRole::DigestGrind,
         leaf,
         0,
         ctr,
     ));
-    grind_buf[16..16 + CAT1_N].copy_from_slice(pk_seed);
-    grind_buf[16 + CAT1_N..].copy_from_slice(&bind);
-    let full_cw = oracle.keccak256(&grind_buf);
-    let mut cw = [0u8; CAT1_N];
-    cw.copy_from_slice(&full_cw[..CAT1_N]);
+    buf0[16..16 + CAT1_N].copy_from_slice(pk_seed);
+    oracle.keccak256_into(
+        &leaf_buf[..16 + 3 * CAT1_N + 32],
+        (&mut buf0[16 + CAT1_N..16 + CAT1_N + 32]).try_into().unwrap(),
+    );
+
+    oracle.keccak256_into(&buf0, (&mut buf1[..32]).try_into().unwrap());
+    let cw: &[u8; CAT1_N] = (&buf1[..CAT1_N]).try_into().unwrap();
     let mut digits = [0u8; CAT1_V];
-    if !extract_digits_cat1(&cw, &mut digits) {
+    if !extract_digits_cat1(cw, &mut digits) {
         return None;
     }
 
-    let mut leaf_buf = [0u8; 16 + CAT1_N + CAT1_V * CAT1_N]; // 544 B
-    leaf_buf[..16].copy_from_slice(&encode_keccak_adrs(
-        JortsKeccakProfile::Cat1_1TX,
-        KeccakRole::WotsLeafPk,
-        leaf,
-        0,
-        0,
-    ));
-    leaf_buf[16..16 + CAT1_N].copy_from_slice(pk_seed);
-
-    let mut chain_buf = [0u8; 16 + 2 * CAT1_N]; // 48 B
-    chain_buf[..16].copy_from_slice(&encode_keccak_adrs(
-        JortsKeccakProfile::Cat1_1TX,
-        KeccakRole::WotsChainF,
-        leaf,
-        0,
-        0,
-    ));
-    chain_buf[16..16 + CAT1_N].copy_from_slice(pk_seed);
+    leaf_buf[1] = KeccakRole::WotsLeafPk as u8;
+    buf0[1] = KeccakRole::WotsChainF as u8;
+    buf1[..16].copy_from_slice(&buf0[..16]);
+    buf1[16..16 + CAT1_N].copy_from_slice(pk_seed);
 
     let chains_off = 8 + CAT1_N;
     let mut c = 0usize;
+    let mut sig_node_off = chains_off;
+    let mut ep_off = 16 + CAT1_N;
     while c < CAT1_V {
-        let sig_node_off = chains_off + c * CAT1_N;
-        chain_buf[8..12].copy_from_slice(&(c as u32).to_le_bytes());
-        chain_buf[16 + CAT1_N..].copy_from_slice(&sig[sig_node_off..sig_node_off + CAT1_N]);
-        let mut step = digits[c] as u32;
-        while step < CAT1_W_STEPS as u32 {
-            chain_buf[12..16].copy_from_slice(&step.to_le_bytes());
-            let h = oracle.keccak256(&chain_buf);
-            chain_buf[16 + CAT1_N..].copy_from_slice(&h[..CAT1_N]);
-            step += 1;
+        let step0 = digits[c] as usize;
+        if step0 == CAT1_W_STEPS {
+            leaf_buf[ep_off..ep_off + CAT1_N]
+                .copy_from_slice(&sig[sig_node_off..sig_node_off + CAT1_N]);
+        } else {
+            let c_le = (c as u32).to_le_bytes();
+            buf0[8..12].copy_from_slice(&c_le);
+            buf1[8..12].copy_from_slice(&c_le);
+            buf0[16 + CAT1_N..16 + 2 * CAT1_N]
+                .copy_from_slice(&sig[sig_node_off..sig_node_off + CAT1_N]);
+            oracle.keccak256_chain_steps::<{ 16 + CAT1_N + 32 }, { 16 + CAT1_N }, CAT1_N>(
+                &mut buf0,
+                &mut buf1,
+                step0,
+                CAT1_W_STEPS,
+                (&mut leaf_buf[ep_off..ep_off + CAT1_N]).try_into().unwrap(),
+            );
         }
-        let ep_off = 16 + CAT1_N + c * CAT1_N;
-        leaf_buf[ep_off..ep_off + CAT1_N].copy_from_slice(&chain_buf[16 + CAT1_N..]);
-        c += 1;
+        sig_node_off = sig_node_off.wrapping_add(CAT1_N);
+        ep_off = ep_off.wrapping_add(CAT1_N);
+        c = c.wrapping_add(1);
     }
 
-    let leaf_hash = oracle.keccak256(&leaf_buf);
-    let mut cur = [0u8; CAT1_N];
-    cur.copy_from_slice(&leaf_hash[..CAT1_N]);
+    let mut cur32 = [0u8; 32];
+    oracle.keccak256_into(&leaf_buf, &mut cur32);
 
-    let mut merkle_buf = [0u8; 16 + 3 * CAT1_N]; // 64 B
-    merkle_buf[..16].copy_from_slice(&encode_keccak_adrs(
-        JortsKeccakProfile::Cat1_1TX,
-        KeccakRole::MerkleTree,
-        0,
-        0,
-        0,
-    ));
-    merkle_buf[16..16 + CAT1_N].copy_from_slice(pk_seed);
+    let merkle_buf = &mut leaf_buf[..16 + 3 * CAT1_N];
+    merkle_buf[1] = KeccakRole::MerkleTree as u8;
+    merkle_buf[4..8].copy_from_slice(&0u32.to_le_bytes());
 
-    let auth_off = chains_off + CAT1_V * CAT1_N;
+    let mut auth_off = chains_off + CAT1_V * CAT1_N;
     let mut level = 0usize;
     while level < JORTS_KECCAK_TREE_HEIGHT {
-        let sib = &sig[auth_off + level * CAT1_N..auth_off + (level + 1) * CAT1_N];
-        let parent_idx = leaf >> (level + 1);
+        let sib = &sig[auth_off..auth_off + CAT1_N];
+        let parent_idx = leaf >> level.wrapping_add(1);
         merkle_buf[8..12].copy_from_slice(&(level as u32).to_le_bytes());
         merkle_buf[12..16].copy_from_slice(&parent_idx.to_le_bytes());
         if ((leaf >> level) & 1) == 0 {
-            merkle_buf[16 + CAT1_N..16 + 2 * CAT1_N].copy_from_slice(&cur);
+            merkle_buf[16 + CAT1_N..16 + 2 * CAT1_N].copy_from_slice(&cur32[..CAT1_N]);
             merkle_buf[16 + 2 * CAT1_N..].copy_from_slice(sib);
         } else {
             merkle_buf[16 + CAT1_N..16 + 2 * CAT1_N].copy_from_slice(sib);
-            merkle_buf[16 + 2 * CAT1_N..].copy_from_slice(&cur);
+            merkle_buf[16 + 2 * CAT1_N..].copy_from_slice(&cur32[..CAT1_N]);
         }
-        let h = oracle.keccak256(&merkle_buf);
-        cur.copy_from_slice(&h[..CAT1_N]);
-        level += 1;
+        oracle.keccak256_into(merkle_buf, &mut cur32);
+        auth_off = auth_off.wrapping_add(CAT1_N);
+        level = level.wrapping_add(1);
     }
 
-    if ct_eq_bytes(&cur, pk_root) {
+    if ct_eq_bytes(&cur32[..CAT1_N], pk_root) {
         Some(leaf)
     } else {
         None
@@ -952,6 +1050,10 @@ pub enum JortsKeccakError {
     PartyOutOfRange(usize),
     QuorumTooSmall { q: usize, n: usize, f: usize },
     EndpointMismatch { chain: usize },
+    /// One or more signers presented share openings that failed per-share commitment
+    /// verification, leaving fewer than `t` honest signers. `blamed` contains the sorted
+    /// zero-based party IDs that submitted corrupted shares.
+    CorruptedShares { blamed: Vec<usize> },
     GuardAlreadyUsed,
 }
 
@@ -1795,12 +1897,87 @@ impl<W: DurableWal> JortsKeccakRssSigner<W> {
 /// Shamir-shared prepared chain states for `t`-of-`n` quorum-switching `JortsKeccak256`
 /// (`2-of-3`, `3-of-4`, etc.) with BFT `BeltLatch` intersection (`2q > n + (t - 1)`) and
 /// forward-hash endpoint verification against any tampered signer share.
+/// Domain-separated 256-bit commitment to one custodian's Shamir share for `(leaf, chain, step)`.
+///
+/// The 16-byte prefix `b"QSAG.JK.SHCOM.V1"` (leading byte `0x51`) is structurally disjoint from
+/// all `encode_keccak_adrs` hashes (whose leading byte is `profile_id in 1..=4`), and the entire
+/// preimage fits within a single 136-byte Keccak-256 rate block (`<= 94 B`).
+pub fn jorts_keccak_share_commitment(
+    profile: JortsKeccakProfile,
+    pk_seed: &[u8],
+    party: usize,
+    leaf: u32,
+    chain: u32,
+    step: u32,
+    share: &[u8],
+) -> [u8; 32] {
+    let n = profile.n();
+    debug_assert!(party <= u8::MAX as usize);
+    debug_assert!(pk_seed.len() >= n && share.len() >= n);
+    let mut buf = [0u8; 30 + 2 * STD128_N];
+    buf[..16].copy_from_slice(b"QSAG.JK.SHCOM.V1");
+    buf[16] = profile.id();
+    buf[17] = party as u8;
+    buf[18..22].copy_from_slice(&leaf.to_le_bytes());
+    buf[22..26].copy_from_slice(&chain.to_le_bytes());
+    buf[26..30].copy_from_slice(&step.to_le_bytes());
+    buf[30..30 + n].copy_from_slice(&pk_seed[..n]);
+    buf[30 + n..30 + 2 * n].copy_from_slice(&share[..n]);
+    let digest = host_keccak256(&buf[..30 + 2 * n]);
+    wipe_bytes(&mut buf[30 + n..30 + 2 * n]);
+    digest
+}
+
+/// Latched leaf session bound to one `(leaf, ctr, retry_salt, digits, msg_digest)` tuple.
+///
+/// Created by [`JortsKeccakShamirQuorum::begin_quorum_session`] after a BFT ack quorum latches
+/// `leaf`, allowing incremental collection of isolated party openings without burning another leaf
+/// when an initial subset contains corrupted shares.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JortsKeccakPendingSession {
+    pub leaf: u32,
+    pub ctr: u32,
+    pub retry_salt: Vec<u8>,
+    pub digits: Vec<u8>,
+    pub msg_digest: [u8; 32],
+}
+
+/// Isolated single-party share opening for a [`JortsKeccakPendingSession`], zeroized on drop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JortsKeccakShareOpening {
+    pub party: usize,
+    pub leaf: u32,
+    pub nodes: Vec<Vec<u8>>,
+}
+
+impl Drop for JortsKeccakShareOpening {
+    fn drop(&mut self) {
+        for node in &mut self.nodes {
+            wipe_bytes(node);
+        }
+    }
+}
+
+/// Result of a grief-repellent threshold signature combining `>= t` honest share openings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JortsKeccakRobustOutcome {
+    pub leaf: u64,
+    pub sig: JortsKeccakSig,
+    /// Exact `t` honest zero-based party IDs used in Lagrange interpolation.
+    pub used_signers: Vec<usize>,
+    /// Sorted zero-based party IDs whose openings failed per-share commitment verification.
+    pub blamed: Vec<usize>,
+}
+
 pub struct JortsKeccakShamirQuorum {
     t: usize,
     n: usize,
     key: JortsKeccakKeyMaterial,
     /// Public chain endpoints `[leaf][chain]` (`n` bytes) for verifying every reconstructed node.
     endpoints: Vec<Vec<Vec<u8>>>,
+    /// Public per-share commitments `[party][leaf][chain][step]` for cheater attribution &
+    /// grief-repellent honest-subset selection.
+    share_commitments: Vec<Vec<Vec<Vec<[u8; 32]>>>>,
     /// Per-party Shamir shares `[party][leaf][chain][step]` (`step in 0..w_steps`, `n` bytes).
     /// Evaluation point for party `p` is `TowerGf256::from_u8((p + 1) as u8)`.
     shares: Vec<Vec<Vec<Vec<Vec<u8>>>>>,
@@ -1867,11 +2044,13 @@ impl JortsKeccakShamirQuorum {
         let mut leaf_digests = Vec::with_capacity(active_leaves);
         let mut endpoints = Vec::with_capacity(active_leaves);
         let mut shares = vec![Vec::with_capacity(active_leaves); n];
+        let mut share_commitments = vec![Vec::with_capacity(active_leaves); n];
 
         for leaf in 0..active_leaves {
             let mut leaf_eps = Vec::with_capacity(chains);
-            for p_leaves in &mut shares {
-                p_leaves.push(Vec::with_capacity(chains));
+            for p in 0..n {
+                shares[p].push(Vec::with_capacity(chains));
+                share_commitments[p].push(Vec::with_capacity(chains));
             }
             for c in 0..chains {
                 let mut cur = ref_wots_base(profile, &pk_seed, &sk_seed, leaf as u32, c as u32);
@@ -1885,6 +2064,7 @@ impl JortsKeccakShamirQuorum {
                 // Share each secret state `y^(0) .. y^(w-2)` bytewise over GF(2^8) with degree `t - 1`.
                 for p in 0..n {
                     shares[p][leaf].push(vec![vec![0u8; hash_n]; w_steps]);
+                    share_commitments[p][leaf].push(vec![[0u8; 32]; w_steps]);
                 }
                 for (s, secret_node) in states.iter().enumerate() {
                     let mut coeffs = vec![vec![0u8; hash_n]; t];
@@ -1913,6 +2093,15 @@ impl JortsKeccakShamirQuorum {
                             }
                             shares[p][leaf][c][s][byte_idx] = acc.0;
                         }
+                        share_commitments[p][leaf][c][s] = jorts_keccak_share_commitment(
+                            profile,
+                            &pk_seed,
+                            p,
+                            leaf as u32,
+                            c as u32,
+                            s as u32,
+                            &shares[p][leaf][c][s],
+                        );
                     }
                     for coeff in &mut coeffs {
                         wipe_bytes(coeff);
@@ -1933,6 +2122,7 @@ impl JortsKeccakShamirQuorum {
             n,
             key,
             endpoints,
+            share_commitments,
             shares,
             high_water: vec![0; n],
             next_leaf: 0,
@@ -1953,6 +2143,35 @@ impl JortsKeccakShamirQuorum {
         self.next_leaf
     }
 
+    /// Public commitment to party `party`'s share at `(leaf, chain, step)`.
+    pub fn share_commitment(
+        &self,
+        party: usize,
+        leaf: usize,
+        chain: usize,
+        step: usize,
+    ) -> Option<[u8; 32]> {
+        self.share_commitments
+            .get(party)?
+            .get(leaf)?
+            .get(chain)?
+            .get(step)
+            .copied()
+    }
+
+    fn wipe_leaf_shares(&mut self, leaf: usize) {
+        if leaf >= self.key.active_leaves {
+            return;
+        }
+        for p in 0..self.n {
+            for chain in &mut self.shares[p][leaf] {
+                for step in chain {
+                    wipe_bytes(step);
+                }
+            }
+        }
+    }
+
     fn validate_subset(&self, subset: &[usize]) -> Result<(), JortsKeccakError> {
         for (i, &p) in subset.iter().enumerate() {
             if p >= self.n {
@@ -1965,22 +2184,18 @@ impl JortsKeccakShamirQuorum {
         Ok(())
     }
 
-    /// Sign `msg_digest` using `signers` (`>= t` custodians) after `ackers` (`2q > n + (t - 1)`)
-    /// monotonically latch the leaf index. Returns `(leaf, signature)`.
-    pub fn sign_quorum(
+    /// Latch the next leaf across `ackers` (`2q > n + (t - 1)`) for `msg_digest` and return a
+    /// [`JortsKeccakPendingSession`] bound to `(leaf, ctr, retry_salt, digits, msg_digest)`.
+    ///
+    /// Once latched, `leaf` is permanently bound to this message and digit vector so it can never
+    /// be reused on another message, while callers can incrementally fetch openings from additional
+    /// honest custodians if an initial subset contains corrupted shares.
+    pub fn begin_quorum_session(
         &mut self,
-        signers: &[usize],
         ackers: &[usize],
         msg_digest: &[u8; 32],
-    ) -> Result<(u64, JortsKeccakSig), JortsKeccakError> {
-        self.validate_subset(signers)?;
+    ) -> Result<JortsKeccakPendingSession, JortsKeccakError> {
         self.validate_subset(ackers)?;
-        if signers.len() < self.t {
-            return Err(JortsKeccakError::NotEnoughSigners {
-                have: signers.len(),
-                need: self.t,
-            });
-        }
         let f = self.t - 1;
         if 2 * ackers.len() <= self.n + f {
             return Err(JortsKeccakError::QuorumTooSmall {
@@ -2001,7 +2216,6 @@ impl JortsKeccakShamirQuorum {
 
         let profile = self.key.pk.profile;
         let hash_n = profile.n();
-        let w_steps = profile.w_steps();
         let salt_full = cshake256_32_multi_frame(
             b"QSAG.JK.SHAMIR.SALT/v1",
             &[
@@ -2025,16 +2239,165 @@ impl JortsKeccakShamirQuorum {
         }
         self.next_leaf = (leaf as u64) + 1;
 
-        let active_signers = &signers[..self.t];
-        let xs: Vec<TowerGf256> = active_signers
+        Ok(JortsKeccakPendingSession {
+            leaf: leaf as u32,
+            ctr,
+            retry_salt,
+            digits,
+            msg_digest: *msg_digest,
+        })
+    }
+
+    /// Produce isolated party `party`'s share opening for `session`.
+    pub fn open_party_share(
+        &self,
+        session: &JortsKeccakPendingSession,
+        party: usize,
+    ) -> Result<JortsKeccakShareOpening, JortsKeccakError> {
+        if party >= self.n {
+            return Err(JortsKeccakError::PartyOutOfRange(party));
+        }
+        let leaf = session.leaf as usize;
+        if leaf >= self.key.active_leaves {
+            return Err(JortsKeccakError::EpochOutOfRange);
+        }
+        let profile = self.key.pk.profile;
+        let w_steps = profile.w_steps();
+        if session.digits.len() != profile.chains() {
+            return Err(JortsKeccakError::InvalidParameters);
+        }
+        let mut nodes = Vec::with_capacity(profile.chains());
+        for (c, &d) in session.digits.iter().enumerate() {
+            let d_usize = usize::from(d);
+            if d_usize > w_steps {
+                return Err(JortsKeccakError::InvalidParameters);
+            }
+            if d_usize == w_steps {
+                nodes.push(self.endpoints[leaf][c].clone());
+            } else {
+                nodes.push(self.shares[party][leaf][c][d_usize].clone());
+            }
+        }
+        Ok(JortsKeccakShareOpening {
+            party,
+            leaf: session.leaf,
+            nodes,
+        })
+    }
+
+    /// Verify every share in `opening` against the public per-share commitments and endpoints.
+    pub fn verify_share_opening(
+        &self,
+        session: &JortsKeccakPendingSession,
+        opening: &JortsKeccakShareOpening,
+    ) -> bool {
+        let leaf = session.leaf as usize;
+        let profile = self.key.pk.profile;
+        let hash_n = profile.n();
+        let w_steps = profile.w_steps();
+        if opening.party >= self.n
+            || opening.leaf != session.leaf
+            || leaf >= self.key.active_leaves
+            || session.digits.len() != profile.chains()
+            || opening.nodes.len() != profile.chains()
+        {
+            return false;
+        }
+        for (c, &d) in session.digits.iter().enumerate() {
+            let d_usize = usize::from(d);
+            if d_usize > w_steps || opening.nodes[c].len() != hash_n {
+                return false;
+            }
+            if d_usize == w_steps {
+                if !ct_eq_bytes(&opening.nodes[c], &self.endpoints[leaf][c]) {
+                    return false;
+                }
+            } else {
+                let expected = self.share_commitments[opening.party][leaf][c][d_usize];
+                let got = jorts_keccak_share_commitment(
+                    profile,
+                    &self.key.pk.pk_seed,
+                    opening.party,
+                    session.leaf,
+                    c as u32,
+                    d_usize as u32,
+                    &opening.nodes[c],
+                );
+                if !ct_eq_bytes32(&got, &expected) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Explicitly wipe all secret shares for an abandoned pending session's leaf.
+    pub fn abort_session(&mut self, session: &JortsKeccakPendingSession) {
+        self.wipe_leaf_shares(session.leaf as usize);
+    }
+
+    /// Combine party openings for `session`, filtering out any corrupted openings with exact
+    /// cheater blame.
+    ///
+    /// If at least `t` honest openings are present, interpolates from the first `t` honest parties,
+    /// verifies every endpoint and the serialized wire signature, wipes all secret shares for
+    /// `session.leaf`, and returns the signature alongside `used_signers` and `blamed`.
+    ///
+    /// If fewer than `t` honest openings are present, returns `CorruptedShares { blamed }` (or
+    /// `NotEnoughSigners`) **without** wiping the remaining parties' shares for `session.leaf` so
+    /// the caller can fetch additional openings for the exact same bound session or call
+    /// [`Self::abort_session`].
+    pub fn combine_openings_robust(
+        &mut self,
+        session: &JortsKeccakPendingSession,
+        openings: &[JortsKeccakShareOpening],
+    ) -> Result<JortsKeccakRobustOutcome, JortsKeccakError> {
+        let leaf = session.leaf as usize;
+        let profile = self.key.pk.profile;
+        if leaf >= self.key.active_leaves || session.digits.len() != profile.chains() {
+            return Err(JortsKeccakError::InvalidParameters);
+        }
+        let mut seen = vec![false; self.n];
+        let mut honest: Vec<&JortsKeccakShareOpening> = Vec::with_capacity(openings.len());
+        let mut blamed: Vec<usize> = Vec::new();
+        for opening in openings {
+            if opening.party >= self.n {
+                return Err(JortsKeccakError::PartyOutOfRange(opening.party));
+            }
+            if seen[opening.party] {
+                return Err(JortsKeccakError::DuplicateParty(opening.party));
+            }
+            seen[opening.party] = true;
+            if self.verify_share_opening(session, opening) {
+                honest.push(opening);
+            } else {
+                blamed.push(opening.party);
+            }
+        }
+        blamed.sort_unstable();
+        if honest.len() < self.t {
+            if !blamed.is_empty() {
+                return Err(JortsKeccakError::CorruptedShares { blamed });
+            }
+            return Err(JortsKeccakError::NotEnoughSigners {
+                have: honest.len(),
+                need: self.t,
+            });
+        }
+
+        let active = &honest[..self.t];
+        let used_signers: Vec<usize> = active.iter().map(|o| o.party).collect();
+        let xs: Vec<TowerGf256> = used_signers
             .iter()
             .map(|&p| TowerGf256((p + 1) as u8))
             .collect();
         let lambdas =
             lagrange_weights_zero_gf256(&xs).ok_or(JortsKeccakError::InvalidParameters)?;
 
+        let hash_n = profile.n();
+        let w_steps = profile.w_steps();
         let mut sig_chains = Vec::with_capacity(profile.chains());
-        for (c, &d) in digits.iter().enumerate() {
+        for (c, &d) in session.digits.iter().enumerate() {
             let d_usize = usize::from(d);
             let node = if d_usize == w_steps {
                 self.endpoints[leaf][c].clone()
@@ -2042,22 +2405,23 @@ impl JortsKeccakShamirQuorum {
                 let mut reconstructed = vec![0u8; hash_n];
                 for byte_idx in 0..hash_n {
                     let mut acc = TowerGf256::ZERO;
-                    for (idx, &p) in active_signers.iter().enumerate() {
-                        let y = TowerGf256(self.shares[p][leaf][c][d_usize][byte_idx]);
-                        acc = acc.add(lambdas[idx].mul(y));
+                    for (idx, opening) in active.iter().enumerate() {
+                        acc = acc.add(lambdas[idx].mul(TowerGf256(opening.nodes[c][byte_idx])));
                     }
                     reconstructed[byte_idx] = acc.0;
                 }
                 let check_ep = keccak_chain_steps(
                     profile,
                     &self.key.pk.pk_seed,
-                    leaf as u32,
+                    session.leaf,
                     c as u32,
                     d_usize,
                     w_steps - d_usize,
                     &reconstructed,
                 );
                 if !ct_eq_bytes(&check_ep, &self.endpoints[leaf][c]) {
+                    wipe_bytes(&mut reconstructed);
+                    self.wipe_leaf_shares(leaf);
                     return Err(JortsKeccakError::EndpointMismatch { chain: c });
                 }
                 reconstructed
@@ -2065,20 +2429,13 @@ impl JortsKeccakShamirQuorum {
             sig_chains.push(node);
         }
 
-        // Wipe spent leaf's secret shares across all parties.
-        for p in 0..self.n {
-            for chain in &mut self.shares[p][leaf] {
-                for step in chain {
-                    wipe_bytes(step);
-                }
-            }
-        }
+        self.wipe_leaf_shares(leaf);
 
         let sig = JortsKeccakSig {
             profile,
-            leaf: leaf as u32,
-            ctr,
-            retry_salt,
+            leaf: session.leaf,
+            ctr: session.ctr,
+            retry_salt: session.retry_salt.clone(),
             chains: sig_chains,
             auth: self.key.auth_path(leaf),
         };
@@ -2087,13 +2444,75 @@ impl JortsKeccakShamirQuorum {
             &HostKeccak256,
             profile,
             &self.key.pk.to_bytes(),
-            msg_digest,
+            &session.msg_digest,
             &raw,
         ) != Some(sig.leaf)
         {
             return Err(JortsKeccakError::SelfCheckFailed);
         }
-        Ok((leaf as u64, sig))
+        Ok(JortsKeccakRobustOutcome {
+            leaf: u64::from(session.leaf),
+            sig,
+            used_signers,
+            blamed,
+        })
+    }
+
+    /// Grief-repellent threshold signing: latches `ackers` (`2q > n + (t - 1)`), opens shares for
+    /// all `signers` (`>= t`), verifies every party's share against its per-share commitment,
+    /// recovers automatically from any `t` honest signers when up to `signers.len() - t` signers
+    /// are corrupted, reports exact blamed party IDs, and unconditionally wipes the leaf's secret
+    /// shares on both success and failure.
+    pub fn sign_quorum_robust(
+        &mut self,
+        signers: &[usize],
+        ackers: &[usize],
+        msg_digest: &[u8; 32],
+    ) -> Result<JortsKeccakRobustOutcome, JortsKeccakError> {
+        self.validate_subset(signers)?;
+        if signers.len() < self.t {
+            return Err(JortsKeccakError::NotEnoughSigners {
+                have: signers.len(),
+                need: self.t,
+            });
+        }
+        let session = self.begin_quorum_session(ackers, msg_digest)?;
+        let mut openings = Vec::with_capacity(signers.len());
+        for &p in signers {
+            openings.push(self.open_party_share(&session, p)?);
+        }
+        let res = self.combine_openings_robust(&session, &openings);
+        if res.is_err() {
+            self.wipe_leaf_shares(session.leaf as usize);
+        }
+        res
+    }
+
+    /// Sign `msg_digest` using `signers` (`>= t` custodians) after `ackers` (`2q > n + (t - 1)`)
+    /// monotonically latch the leaf index. Automatically recovers from corrupted signers when
+    /// `signers` contains at least `t` honest custodians. Returns `(leaf, signature)`.
+    pub fn sign_quorum(
+        &mut self,
+        signers: &[usize],
+        ackers: &[usize],
+        msg_digest: &[u8; 32],
+    ) -> Result<(u64, JortsKeccakSig), JortsKeccakError> {
+        let outcome = self.sign_quorum_robust(signers, ackers, msg_digest)?;
+        Ok((outcome.leaf, outcome.sig))
+    }
+
+    #[cfg(test)]
+    fn corrupt_party_share(&mut self, party: usize, leaf: usize, chain: usize, step: usize) {
+        self.shares[party][leaf][chain][step][0] ^= 0x5A;
+    }
+
+    #[cfg(test)]
+    fn leaf_shares_all_zero(&self, leaf: usize) -> bool {
+        self.shares.iter().all(|party| {
+            party[leaf]
+                .iter()
+                .all(|chain| chain.iter().all(|step| step.iter().all(|&b| b == 0)))
+        })
     }
 }
 
@@ -2242,6 +2661,113 @@ mod tests {
         assert_eq!(
             guard.sign_once(&msg, [14; 32]),
             Err(JortsKeccakError::GuardAlreadyUsed)
+        );
+    }
+
+    #[test]
+    fn shamir_quorum_repels_griefing_blames_exact_cheaters_and_wipes_on_abort() {
+        // 1. 2-of-3 with 1 corrupted signer in `signers = [0, 1, 2]`: recovers automatically via [1, 2] and blames [0].
+        let mut q23 = JortsKeccakShamirQuorum::stage(JortsKeccakProfile::Ev80_1TX, [71; 32], 2, 3, 3)
+            .unwrap();
+        // Corrupt every step of chain 0 for party 0 on leaf 0 so any digit < w_steps triggers blame.
+        for c in 0..JortsKeccakProfile::Ev80_1TX.chains() {
+            for s in 0..JortsKeccakProfile::Ev80_1TX.w_steps() {
+                q23.corrupt_party_share(0, 0, c, s);
+            }
+        }
+        let msg0 = host_keccak256(b"grief-repellent 2of3 leaf 0");
+        let outcome0 = q23.sign_quorum_robust(&[0, 1, 2], &[0, 1, 2], &msg0).unwrap();
+        assert_eq!(outcome0.leaf, 0);
+        assert_eq!(outcome0.used_signers, vec![1, 2]);
+        assert_eq!(outcome0.blamed, vec![0]);
+        assert!(q23.leaf_shares_all_zero(0));
+        assert_eq!(
+            verify_jorts_keccak_wire(
+                &HostKeccak256,
+                JortsKeccakProfile::Ev80_1TX,
+                &q23.public_key().to_bytes(),
+                &msg0,
+                &outcome0.sig.to_bytes(),
+            ),
+            Some(0)
+        );
+
+        // 2. Insufficient honest signers (`[0, 1]` where party 1 is corrupted on leaf 1):
+        //    must return exact blame `[1]` AND wipe all leaf-1 shares (zero RAM leak on error).
+        for c in 0..JortsKeccakProfile::Ev80_1TX.chains() {
+            for s in 0..JortsKeccakProfile::Ev80_1TX.w_steps() {
+                q23.corrupt_party_share(1, 1, c, s);
+            }
+        }
+        let msg1 = host_keccak256(b"abort-and-wipe 2of3 leaf 1");
+        let err1 = q23.sign_quorum_robust(&[0, 1], &[0, 1, 2], &msg1).unwrap_err();
+        assert_eq!(err1, JortsKeccakError::CorruptedShares { blamed: vec![1] });
+        assert!(q23.leaf_shares_all_zero(1), "aborted leaf shares must be wiped");
+        assert_eq!(q23.high_water_leaf(), 2, "latched leaf must not be reused on a different message");
+
+        // 3. Resumable incremental session on leaf 2: corrupted opening from party 1 is caught
+        //    with exact blame, then party 2's honest opening finishes the SAME leaf without burning!
+        let msg2 = host_keccak256(b"resumable-session 2of3 leaf 2");
+        let session2 = q23.begin_quorum_session(&[0, 1, 2], &msg2).unwrap();
+        assert_eq!(session2.leaf, 2);
+        let open0 = q23.open_party_share(&session2, 0).unwrap();
+        let mut bad_open1 = q23.open_party_share(&session2, 1).unwrap();
+        let corrupt_chain = session2
+            .digits
+            .iter()
+            .position(|&d| usize::from(d) < JortsKeccakProfile::Ev80_1TX.w_steps())
+            .unwrap();
+        bad_open1.nodes[corrupt_chain][0] ^= 0xFF;
+        assert!(!q23.verify_share_opening(&session2, &bad_open1));
+        assert_eq!(
+            q23.combine_openings_robust(&session2, &[open0.clone(), bad_open1.clone()]),
+            Err(JortsKeccakError::CorruptedShares { blamed: vec![1] })
+        );
+        // Fetch party 2's honest opening for the same bound session and finish leaf 2 cleanly.
+        let open2 = q23.open_party_share(&session2, 2).unwrap();
+        let outcome2 = q23
+            .combine_openings_robust(&session2, &[open0, bad_open1, open2])
+            .unwrap();
+        assert_eq!(outcome2.leaf, 2);
+        assert_eq!(outcome2.used_signers, vec![0, 2]);
+        assert_eq!(outcome2.blamed, vec![1]);
+        assert!(q23.leaf_shares_all_zero(2));
+        assert_eq!(
+            verify_jorts_keccak_wire(
+                &HostKeccak256,
+                JortsKeccakProfile::Ev80_1TX,
+                &q23.public_key().to_bytes(),
+                &msg2,
+                &outcome2.sig.to_bytes(),
+            ),
+            Some(2)
+        );
+
+        // 4. 3-of-5 with TWO simultaneous corrupted signers (parties 0 and 2): recovers via [1, 3, 4].
+        let mut q35 = JortsKeccakShamirQuorum::stage(JortsKeccakProfile::Cat1_1TX, [72; 32], 3, 5, 1)
+            .unwrap();
+        for c in 0..JortsKeccakProfile::Cat1_1TX.chains() {
+            for s in 0..JortsKeccakProfile::Cat1_1TX.w_steps() {
+                q35.corrupt_party_share(0, 0, c, s);
+                q35.corrupt_party_share(2, 0, c, s);
+            }
+        }
+        let msg35 = host_keccak256(b"grief-repellent 3of5 two cheaters");
+        let out35 = q35
+            .sign_quorum_robust(&[0, 1, 2, 3, 4], &[0, 1, 2, 3, 4], &msg35)
+            .unwrap();
+        assert_eq!(out35.used_signers, vec![1, 3, 4]);
+        assert_eq!(out35.blamed, vec![0, 2]);
+        assert!(q35.leaf_shares_all_zero(0));
+        assert_eq!(
+            verify_jorts_keccak_wire(
+                &HostKeccak256,
+                JortsKeccakProfile::Cat1_1TX,
+                &q35.public_key().to_bytes(),
+                &msg35,
+                &out35.sig.to_bytes(),
+            ),
+            Some(0)
         );
     }
 }

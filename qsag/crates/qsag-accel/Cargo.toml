@@ -19,3 +19,6 @@ qsag-whir-verified = { path = "../../aeneas/qsag-whir-verified", default-feature
 qsag-verified = { path = "../../aeneas/qsag-verified", default-features = false }
 # Strictly zero external crates.io dependencies.
 qsag-asm = { path = "../qsag-asm", default-features = false }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

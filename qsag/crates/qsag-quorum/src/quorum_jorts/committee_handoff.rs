@@ -1,5 +1,5 @@
-//! Range allocation for a single 3-of-5 Shamir tree. A vote burns through
-//! the exclusive upper bound before its tag leaves the voter. A second WAL
+//! Range allocation for an arbitrary `t`-of-`n` Shamir tree (`2 <= t <= n <= 64`). A vote
+//! burns through the exclusive upper bound before its tag leaves the voter. A second WAL
 //! binds each opened leaf to one message. Lease voters may then go offline.
 //! Both WALs must be unique to the key, deployment, fault model and party,
 //! and provisioned outside the same rollback threat as the signing process.
@@ -36,48 +36,54 @@ fn burn_gap<W: DurableWal>(
     Ok(())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LeaseVoters {
-    /// All voters enforce their durable non-equivocation locks.
+    /// All voters enforce their durable non-equivocation locks (`q = floor(n / 2) + 1`).
     NonEquivocating,
-    /// Up to two voters can equivocate. Acquisition needs four responses.
+    /// Up to `f = t - 1` voters can equivocate (`q = floor((n + t - 1) / 2) + 1`, so any two
+    /// lease quorums intersect in at least `f + 1 = t` voters, guaranteeing >= 1 honest voter).
     Byzantine,
 }
 
 impl LeaseVoters {
-    fn required(self) -> usize {
+    /// Minimal safe voter quorum size for a `threshold`-of-`parties` committee.
+    pub const fn required(self, threshold: usize, parties: usize) -> usize {
         match self {
-            Self::NonEquivocating => 3,
-            Self::Byzantine => 4,
+            Self::NonEquivocating => parties / 2 + 1,
+            Self::Byzantine => (parties + threshold - 1) / 2 + 1,
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EpochLease {
     pub lo: u64,
     pub hi: u64,
-    /// Sorted, distinct zero-based Shamir party ids.
-    pub members: [u8; 3],
+    /// Sorted, strictly increasing zero-based Shamir party ids of length `t`.
+    pub members: Vec<u8>,
 }
 
-/// Receiver-specific MACs. A vote is locally verifiable by a custodian.
+/// Receiver-specific MACs (one tag per party `0..n`). A vote is locally verifiable by a custodian.
 /// Transferable public blame requires a separate signature from the voter.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HandoffVote {
     pub from: u8,
-    pub tags: [Node; 5],
+    pub tags: Vec<Node>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EpochLeaseCertificate {
     pub lease: EpochLease,
     pub votes: Vec<HandoffVote>,
 }
 
-/// One party's single share of every leaf. The same layout is used across leases.
+/// One party's single share of every leaf for an arbitrary `t`-of-`n` Shamir committee.
+/// The same share layout is used across leases.
 pub struct CommitteeHandoffJorts<W: DurableWal> {
     deployment: Node,
     model: LeaseVoters,
+    threshold: usize,
+    parties: usize,
     tree: Arc<QuorumTree>,
     material: ShamirPartyMaterial,
     lease_lock: BeltLatch<W>,
@@ -95,26 +101,39 @@ impl<W: DurableWal> CommitteeHandoffJorts<W> {
         leaf_wal: W,
     ) -> Result<Self, QuorumError> {
         let h = usize::from(tree.public_key().height);
-        if cfg.threshold() != 3
-            || cfg.parties() != 5
-            || material.party >= 5
-            || material.mac_keys.len() != 5
+        let t = cfg.threshold();
+        let n = cfg.parties();
+        if t < 2
+            || t > n
+            || n > MAX_SHAMIR_QUORUM_PARTIES
+            || material.party >= n
+            || material.mac_keys.len() != n
             || !(1..=10).contains(&h)
             || material.leaves.len() != 1usize << h
             || material.leaves.iter().any(|l| l.len() != LEAF_SHARE_NODES)
         {
             return Err(QuorumError::InvalidConfig(
-                "handoff requires a full 3-of-5 Shamir tree",
+                "handoff requires a full t-of-n Shamir tree (2 <= t <= n <= 64)",
             ));
         }
         Ok(Self {
             deployment,
             model,
+            threshold: t,
+            parties: n,
             tree,
             material,
             lease_lock: BeltLatch::recover(lease_wal, h)?,
             leaf_lock: BeltLatch::recover(leaf_wal, h)?,
         })
+    }
+
+    pub fn threshold_and_parties(&self) -> (usize, usize) {
+        (self.threshold, self.parties)
+    }
+
+    pub fn required_lease_votes(&self) -> usize {
+        self.model.required(self.threshold, self.parties)
     }
 
     pub fn high_water_mark(&self) -> u64 {
@@ -124,7 +143,8 @@ impl<W: DurableWal> CommitteeHandoffJorts<W> {
     fn binding(&self, l: &EpochLease) -> Result<Node, QuorumError> {
         if l.lo >= l.hi
             || l.hi > self.material.leaves.len() as u64
-            || l.members[2] >= 5
+            || l.members.len() != self.threshold
+            || l.members.iter().any(|&m| usize::from(m) >= self.parties)
             || l.members.windows(2).any(|w| w[0] >= w[1])
         {
             return Err(QuorumError::InvalidConfig(
@@ -138,7 +158,12 @@ impl<W: DurableWal> CommitteeHandoffJorts<W> {
                 &self.deployment,
                 &pk.root,
                 &pk.pk_seed,
-                &[pk.height, self.model.required() as u8],
+                &[
+                    pk.height,
+                    self.threshold as u8,
+                    self.parties as u8,
+                    self.required_lease_votes() as u8,
+                ],
                 &l.lo.to_be_bytes(),
                 &l.hi.to_be_bytes(),
                 &l.members,
@@ -162,16 +187,16 @@ impl<W: DurableWal> CommitteeHandoffJorts<W> {
 
     fn vote(&self, domain: &[u8], binding: &Node) -> HandoffVote {
         let from = self.material.party as u8;
-        HandoffVote {
-            from,
-            tags: core::array::from_fn(|to| {
+        let tags = (0..self.parties)
+            .map(|to| {
                 mac32(
                     &self.material.mac_keys[to],
                     domain,
                     &[binding, &[from, to as u8]],
                 )
-            }),
-        }
+            })
+            .collect();
+        HandoffVote { from, tags }
     }
 
     pub fn vote_lease(&mut self, l: &EpochLease) -> Result<HandoffVote, QuorumError> {
@@ -185,16 +210,20 @@ impl<W: DurableWal> CommitteeHandoffJorts<W> {
         domain: &[u8],
         binding: &Node,
         votes: &[HandoffVote],
-        allowed: &[u8],
+        allowed: Option<&[u8]>,
         required: usize,
     ) -> Result<(), QuorumError> {
-        let mut seen = [false; 5];
+        let mut seen = vec![false; self.parties];
+        let me = self.material.party;
         for vote in votes {
             let p = usize::from(vote.from);
-            if !allowed.contains(&vote.from) || seen[p] {
+            if p >= self.parties
+                || vote.tags.len() != self.parties
+                || allowed.is_some_and(|set| !set.contains(&vote.from))
+                || seen[p]
+            {
                 return Err(QuorumError::BadOpeningSet);
             }
-            let me = self.material.party;
             if !mac32_verify(
                 &self.material.mac_keys[p],
                 domain,
@@ -229,8 +258,8 @@ impl<W: DurableWal> CommitteeHandoffJorts<W> {
             b"QSAG.JORTS.LEASE.VOTE/v1",
             &binding,
             &cert.votes,
-            &[0, 1, 2, 3, 4],
-            self.model.required(),
+            None,
+            self.required_lease_votes(),
         )?;
         self.lock(l, &binding)?;
         let record = LeafRecord::derive(self.tree.public_key(), leaf, msg)
@@ -273,8 +302,8 @@ impl<W: DurableWal> CommitteeHandoffJorts<W> {
             b"QSAG.JORTS.LEASE.ECHO/v1",
             &intent,
             echoes,
-            &cert.lease.members,
-            3,
+            Some(&cert.lease.members),
+            self.threshold,
         )?;
         let bound = self.pending_leaf().ok_or(QuorumError::PermitMismatch)?;
         self.leaf_lock
@@ -361,15 +390,13 @@ mod tests {
         let lease = EpochLease {
             lo: 0,
             hi: 2,
-            members: [0, 1, 2],
+            members: vec![0, 1, 2],
         };
-        let cert = EpochLeaseCertificate {
-            lease,
-            votes: nodes
-                .iter_mut()
-                .map(|p| p.vote_lease(&lease).unwrap())
-                .collect(),
-        };
+        let votes = nodes
+            .iter_mut()
+            .map(|p| p.vote_lease(&lease).unwrap())
+            .collect();
+        let cert = EpochLeaseCertificate { lease, votes };
         let echoes: Vec<_> = nodes
             .iter_mut()
             .map(|p| p.acknowledge(&cert, 0, b"settle").unwrap())
@@ -429,14 +456,17 @@ mod tests {
                 .unwrap()
             })
             .collect();
-        let old = EpochLease {
+        let old_lease = EpochLease {
             lo: 0,
             hi: 4,
-            members: [0, 1, 2],
+            members: vec![0, 1, 2],
         };
+        let old_votes = (0..3)
+            .map(|i| nodes[i].vote_lease(&old_lease).unwrap())
+            .collect();
         let old = EpochLeaseCertificate {
-            lease: old,
-            votes: (0..3).map(|i| nodes[i].vote_lease(&old).unwrap()).collect(),
+            lease: old_lease,
+            votes: old_votes,
         };
         let mut node = nodes.remove(2);
         node.acknowledge(&old, 0, b"m").unwrap();
@@ -456,7 +486,7 @@ mod tests {
                 .vote_lease(&EpochLease {
                     lo: 3,
                     hi: 6,
-                    members: [2, 3, 4]
+                    members: vec![2, 3, 4]
                 })
                 .is_err()
         );
@@ -464,7 +494,7 @@ mod tests {
             .vote_lease(&EpochLease {
                 lo: 4,
                 hi: 7,
-                members: [2, 3, 4],
+                members: vec![2, 3, 4],
             })
             .unwrap();
         assert!(recovered.acknowledge(&old, 2, b"m").is_err());
@@ -519,22 +549,20 @@ mod tests {
                 .collect();
             let mut reference = BftShamirJorts::stage(cfg, 2, &seed).unwrap();
             for (epoch, members) in [
-                (0, [0, 1, 2]),
-                (1, [2, 3, 4]),
-                (2, [0, 2, 4]),
-                (3, [1, 2, 3]),
+                (0, vec![0, 1, 2]),
+                (1, vec![2, 3, 4]),
+                (2, vec![0, 2, 4]),
+                (3, vec![1, 2, 3]),
             ] {
                 let l = EpochLease {
                     lo: epoch,
                     hi: epoch + 1,
-                    members,
+                    members: members.clone(),
                 };
-                let mut cert = EpochLeaseCertificate {
-                    lease: l,
-                    votes: (0..model.required())
-                        .map(|p| nodes[p].vote_lease(&l).unwrap())
-                        .collect(),
-                };
+                let votes = (0..model.required(3, 5))
+                    .map(|p| nodes[p].vote_lease(&l).unwrap())
+                    .collect();
+                let mut cert = EpochLeaseCertificate { lease: l, votes };
                 let last = cert.votes.pop().unwrap();
                 assert!(
                     nodes[members[0] as usize]
@@ -569,10 +597,126 @@ mod tests {
                         .vote_lease(&EpochLease {
                             lo: 0,
                             hi: epoch + 1,
-                            members: [0, 1, 4]
+                            members: vec![0, 1, 4]
                         })
                         .is_err()
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn arbitrary_threshold_committees_2of3_2of4_and_4of7_handoff_and_reject_malformed_votes() {
+        for (cfg, seed, committees) in [
+            (
+                QuorumConfig::new(2, 3, 0).unwrap(),
+                [21u8; 32],
+                vec![vec![0u8, 1], vec![1, 2]],
+            ),
+            (
+                QuorumConfig::new(2, 4, 1).unwrap(),
+                [22u8; 32],
+                vec![vec![0u8, 2], vec![1, 3]],
+            ),
+            (
+                QuorumConfig::new(4, 7, 2).unwrap(),
+                [23u8; 32],
+                vec![vec![0u8, 1, 2, 3], vec![3, 4, 5, 6]],
+            ),
+        ] {
+            let t = cfg.threshold();
+            let n = cfg.parties();
+            for model in [LeaseVoters::NonEquivocating, LeaseVoters::Byzantine] {
+                let req = model.required(t, n);
+                let keys = stage_bft_shamir(cfg, 2, &seed).unwrap();
+                let tree = keys.tree;
+                let mut nodes: Vec<_> = keys
+                    .parties
+                    .into_iter()
+                    .map(|k| {
+                        CommitteeHandoffJorts::new(
+                            [9; 32],
+                            model,
+                            cfg,
+                            tree.clone(),
+                            k,
+                            MemoryWal::new(),
+                            MemoryWal::new(),
+                        )
+                        .unwrap()
+                    })
+                    .collect();
+                assert_eq!(nodes[0].threshold_and_parties(), (t, n));
+                assert_eq!(nodes[0].required_lease_votes(), req);
+
+                for (epoch, members) in committees.iter().enumerate() {
+                    let epoch = epoch as u64;
+                    let l = EpochLease {
+                        lo: epoch,
+                        hi: epoch + 1,
+                        members: members.clone(),
+                    };
+                    let votes: Vec<_> = (0..req)
+                        .map(|p| nodes[p].vote_lease(&l).unwrap())
+                        .collect();
+
+                    // Truncated tags in a HandoffVote must cleanly error (never panic!).
+                    let mut truncated_votes = votes.clone();
+                    truncated_votes[0].tags.pop();
+                    let bad_cert = EpochLeaseCertificate {
+                        lease: l.clone(),
+                        votes: truncated_votes,
+                    };
+                    assert!(matches!(
+                        nodes[members[0] as usize].acknowledge(&bad_cert, epoch, b"tx"),
+                        Err(QuorumError::BadOpeningSet)
+                    ));
+
+                    // Out-of-range voter ID must cleanly error (never panic!).
+                    let mut oor_votes = votes.clone();
+                    oor_votes[0].from = n as u8;
+                    let oor_cert = EpochLeaseCertificate {
+                        lease: l.clone(),
+                        votes: oor_votes,
+                    };
+                    assert!(matches!(
+                        nodes[members[0] as usize].acknowledge(&oor_cert, epoch, b"tx"),
+                        Err(QuorumError::BadOpeningSet)
+                    ));
+
+                    // Too few lease votes must be rejected.
+                    let short_cert = EpochLeaseCertificate {
+                        lease: l.clone(),
+                        votes: votes[..req - 1].to_vec(),
+                    };
+                    assert!(matches!(
+                        nodes[members[0] as usize].acknowledge(&short_cert, epoch, b"tx"),
+                        Err(QuorumError::CertificateTooSmall { .. })
+                    ));
+
+                    // Wrong committee member count must be rejected.
+                    let mut wrong_len = l.clone();
+                    wrong_len.members.pop();
+                    assert!(nodes[0].vote_lease(&wrong_len).is_err());
+
+                    let cert = EpochLeaseCertificate { lease: l, votes };
+                    let echoes: Vec<_> = members
+                        .iter()
+                        .map(|&p| nodes[p as usize].acknowledge(&cert, epoch, b"tx").unwrap())
+                        .collect();
+                    // Fewer than `t` echoes must be rejected.
+                    assert!(matches!(
+                        nodes[members[0] as usize].open(&cert, epoch, b"tx", &echoes[..t - 1]),
+                        Err(QuorumError::CertificateTooSmall { .. })
+                    ));
+                    let shares: Vec<_> = members
+                        .iter()
+                        .map(|&p| nodes[p as usize].open(&cert, epoch, b"tx", &echoes).unwrap())
+                        .collect();
+                    let record = LeafRecord::derive(tree.public_key(), epoch, b"tx").unwrap();
+                    let sig = combine_shamir(&cfg, &tree, &record, &shares).unwrap();
+                    assert!(quorum_jorts_verify(tree.public_key(), b"tx", &sig));
+                }
             }
         }
     }
