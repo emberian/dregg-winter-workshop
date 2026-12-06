@@ -27,10 +27,12 @@ use dsig_realcrypto::sha256::sha256;
 
 use crate::PasskeyError;
 pub use crate::statement::{
-    DEFAULT_POOL_DEPTH, FAST_POOL_DEPTH, MAX_POOL_DEPTH, POOL_NK_DOMAIN,
-    POOL_REDELEGATE_NONCE_DOMAIN, PoolStatement, PoolWitness, blake3_pair, derive_nullifier_key,
+    BLAKE3_KEYED_ROOT_FLAGS, BLAKE3_UNKEYED_ROOT_FLAGS, DEFAULT_POOL_DEPTH, FAST_POOL_DEPTH,
+    MAX_POOL_DEPTH, POOL_DOM_CHANYM, POOL_DOM_IDLEAF, POOL_DOM_NULLIF, POOL_DOM_PKHASH,
+    POOL_NK_DOMAIN, POOL_REDELEGATE_NONCE_DOMAIN, POOL_SCOPED_NK_DOMAIN, POOL_SPEND_NONCE_DOMAIN,
+    PoolStatement, PoolWitness, blake3_pair, derive_nullifier_key, derive_pool_nullifier_key,
     pool_chan_nym, pool_id_leaf, pool_merkle_root, pool_nullifier, pool_pk_hash,
-    redelegation_ticket_nonce,
+    redelegation_ticket_nonce, spend_ticket_nonce,
 };
 use crate::statement::{Assertion, COSE_CONSTANTS, COSE_KEY_LEN, COSE_X, COSE_Y, Statement};
 use crate::zk_passkey::{PasskeyProfile, ZkPasskeySystem, ZkSpinePasskeyProof};
@@ -511,6 +513,7 @@ impl PoolDelegationBundle {
         pk_chan: [u8; 32],
         epoch: u64,
         scope: ChannelDelegationScope,
+        pool_id: [u8; 32],
         pool_root: [u8; 32],
         ticket_nonce: [u8; 32],
         assertion: &Assertion,
@@ -519,15 +522,22 @@ impl PoolDelegationBundle {
         voucher: Option<SignedChannelVoucher>,
     ) -> Result<Self, PasskeyError> {
         scope.validate(epoch)?;
+        if pool_id == [0u8; 32] {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "pool-statement",
+                reason: "pool_id must be non-zero".into(),
+            });
+        }
         if let Some(v) = &voucher {
             scope.admits_voucher(&v.payload)?;
         }
         let depth = pool_witness.merkle_sibs.len();
-        if depth > MAX_POOL_DEPTH || pool_witness.merkle_dirs.len() != depth {
+        if depth == 0 || depth > MAX_POOL_DEPTH || pool_witness.merkle_dirs.len() != depth {
             return Err(PasskeyError::Witness("invalid pool witness Merkle depth".into()));
         }
         let pool = PoolStatement {
             depth,
+            pool_id,
             pool_root,
             channel_pda: scope.channel_id,
             ticket_nonce,
@@ -591,6 +601,7 @@ impl PoolDelegationBundle {
         out.extend_from_slice(&self.scope.spend_cap.to_le_bytes());
         out.extend_from_slice(&self.scope.expiry_epoch.to_le_bytes());
         out.push(self.pool.depth as u8);
+        out.extend_from_slice(&self.pool.pool_id);
         out.extend_from_slice(&self.pool.pool_root);
         out.extend_from_slice(&self.pool.channel_pda);
         out.extend_from_slice(&self.pool.ticket_nonce);
@@ -647,8 +658,12 @@ impl PoolDelegationBundle {
 
         let [depth_u8] = take_fixed::<1>(&mut rest, "pool.depth")?;
         let depth = usize::from(depth_u8);
-        if depth > MAX_POOL_DEPTH {
-            return Err(err("pool depth exceeds MAX_POOL_DEPTH"));
+        if depth == 0 || depth > MAX_POOL_DEPTH {
+            return Err(err("pool depth out of range (1..=MAX_POOL_DEPTH)"));
+        }
+        let pool_id = take_fixed::<32>(&mut rest, "pool.pool_id")?;
+        if pool_id == [0u8; 32] {
+            return Err(err("pool.pool_id must be non-zero"));
         }
         let pool_root = take_fixed::<32>(&mut rest, "pool.pool_root")?;
         let channel_pda = take_fixed::<32>(&mut rest, "pool.channel_pda")?;
@@ -660,6 +675,7 @@ impl PoolDelegationBundle {
         let nullifier = take_fixed::<32>(&mut rest, "pool.nullifier")?;
         let pool = PoolStatement {
             depth,
+            pool_id,
             pool_root,
             channel_pda,
             ticket_nonce,
@@ -705,23 +721,62 @@ impl PoolDelegationBundle {
         })
     }
 
-    /// Verify the anonymous Merkle-pool ZK passkey delegation proof and any attached
-    /// `DRGCHN/STATE/v1` voucher under `pk_chan`.
-    pub fn verify_with<F>(&self, verify_ed25519: F) -> Result<Option<ChannelVoucherPayload>, PasskeyError>
+    /// Verify the anonymous Merkle-pool ZK passkey delegation proof against pinned
+    /// `(expected_depth, expected_pool_id)` and verify any attached `DRGCHN/STATE/v1` voucher
+    /// under `pk_chan`.
+    pub fn verify_with<F>(
+        &self,
+        expected_depth: usize,
+        expected_pool_id: &[u8; 32],
+        verify_ed25519: F,
+    ) -> Result<Option<ChannelVoucherPayload>, PasskeyError>
     where
         F: FnOnce(&[u8; 32], &[u8], &[u8; 64]) -> bool,
     {
         self.scope.validate(self.epoch)?;
-        if self.pool.depth > MAX_POOL_DEPTH {
+        if expected_depth == 0 || expected_depth > MAX_POOL_DEPTH {
             return Err(PasskeyError::Rejected {
                 coprocessor: "pool-statement",
-                reason: "pool depth exceeds MAX_POOL_DEPTH".into(),
+                reason: "expected_depth out of range (1..=MAX_POOL_DEPTH)".into(),
+            });
+        }
+        if *expected_pool_id == [0u8; 32] {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "pool-statement",
+                reason: "expected_pool_id must be non-zero".into(),
+            });
+        }
+        if self.pool.depth != expected_depth {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "pool-statement",
+                reason: format!(
+                    "pool depth {} does not match pinned expected_depth {expected_depth}",
+                    self.pool.depth
+                ),
+            });
+        }
+        if self.pool.pool_id != *expected_pool_id {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "pool-statement",
+                reason: "pool.pool_id does not match pinned expected_pool_id".into(),
             });
         }
         if self.pool.channel_pda != self.scope.channel_id {
             return Err(PasskeyError::Rejected {
                 coprocessor: "pool-statement",
                 reason: "pool.channel_pda does not match scope.channel_id".into(),
+            });
+        }
+        if self.pool.chan_nym == [0u8; 32] || self.pool.nullifier == [0u8; 32] {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "pool-statement",
+                reason: "pool.chan_nym and pool.nullifier must be non-zero".into(),
+            });
+        }
+        if self.cdj_len == 0 || self.cdj_len > crate::glue_gen::MAX_CDJ_LEN {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "statement",
+                reason: format!("cdj_len {} exceeds MAX_CDJ_LEN", self.cdj_len),
             });
         }
         if self.proof.profile != self.profile {
@@ -731,7 +786,7 @@ impl PoolDelegationBundle {
             });
         }
         let stmt = self.statement();
-        let sys = ZkPasskeySystem::new_pool(&stmt, self.pool.depth)?;
+        let sys = ZkPasskeySystem::new_pool(&stmt, expected_depth)?;
         sys.verify_pool_spine_with_profile(&stmt, &self.pool, self.profile, &self.proof)?;
         match &self.voucher {
             None => Ok(None),
@@ -783,13 +838,25 @@ impl UnifiedDelegationBundle {
         }
     }
 
-    pub fn verify_with<F>(&self, verify_ed25519: F) -> Result<Option<ChannelVoucherPayload>, PasskeyError>
+    pub fn verify_with<F>(
+        &self,
+        expected_pool: Option<(usize, &[u8; 32])>,
+        verify_ed25519: F,
+    ) -> Result<Option<ChannelVoucherPayload>, PasskeyError>
     where
         F: FnOnce(&[u8; 32], &[u8], &[u8; 64]) -> bool,
     {
         match self {
             Self::Pinned(b) => b.verify_with(verify_ed25519),
-            Self::AnonPool(b) => b.verify_with(verify_ed25519),
+            Self::AnonPool(b) => {
+                let Some((depth, pool_id)) = expected_pool else {
+                    return Err(PasskeyError::Rejected {
+                        coprocessor: "pool-statement",
+                        reason: "anonymous-pool bundle requires pinned (expected_depth, expected_pool_id)".into(),
+                    });
+                };
+                b.verify_with(depth, pool_id, verify_ed25519)
+            }
         }
     }
 

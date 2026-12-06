@@ -516,8 +516,9 @@ async fn pin_and_enroll_zk_drgdel02_over_the_socket_then_the_agent_signs() {
 #[test]
 fn anon_pool_enrollment_and_fs_belt_wal_crash_safe_retry_and_anti_rollback() {
     use keygate_broker::solana_policy::{
-        derive_nullifier_key, pool_chan_nym, pool_id_leaf, pool_merkle_root, pool_nullifier,
-        AnonPoolPolicy, PoolWitness, FAST_POOL_DEPTH, SINGLE_CHANNEL_POOL_TICKET_NONCE,
+        derive_pool_nullifier_key, pool_chan_nym, pool_id_leaf, pool_merkle_root, pool_nullifier,
+        redelegation_ticket_nonce, spend_ticket_nonce, AnonPoolPolicy, PoolWitness,
+        FAST_POOL_DEPTH,
     };
     use keygate_broker::{AnonPoolEnrollment, BELT_LATCH_IDLE_BYTES, BELT_LATCH_LATCHED_BYTES};
     use ring::digest;
@@ -527,32 +528,53 @@ fn anon_pool_enrollment_and_fs_belt_wal_crash_safe_retry_and_anti_rollback() {
     let broker = open(&state);
     let pk = SoftPasskey::generate();
     let (qx, qy) = pk.pubkey_xy();
-    let nk = derive_nullifier_key(&[0x55; 32]);
-    let id_leaf = pool_id_leaf(&qx, &qy, &nk);
+    let prf = [0x55; 32];
+    let pool_id_a = [0xA1; 32];
+    let pool_id_b = [0xB2; 32];
+    let nk_a = derive_pool_nullifier_key(&prf, &pool_id_a);
+    let nk_b = derive_pool_nullifier_key(&prf, &pool_id_b);
+    let id_leaf_a = pool_id_leaf(&qx, &qy, &nk_a);
+    let id_leaf_b = pool_id_leaf(&qx, &qy, &nk_b);
+    assert_ne!(id_leaf_a, id_leaf_b);
 
     let depth = FAST_POOL_DEPTH;
     let sibs: Vec<[u8; 32]> = (0..depth)
         .map(|lvl| *blake3::hash(&[0x91, lvl as u8]).as_bytes())
         .collect();
     let dirs: Vec<bool> = (0..depth).map(|lvl| (lvl % 2) == 1).collect();
-    let pool_root = pool_merkle_root(&id_leaf, &sibs, &dirs);
-    let pw = PoolWitness {
-        nk,
+    let pool_root_a = pool_merkle_root(&id_leaf_a, &sibs, &dirs);
+    let pool_root_b = pool_merkle_root(&id_leaf_b, &sibs, &dirs);
+    let pw_a = PoolWitness {
+        nk: nk_a,
+        merkle_sibs: sibs.clone(),
+        merkle_dirs: dirs.clone(),
+    };
+    let pw_b = PoolWitness {
+        nk: nk_b,
         merkle_sibs: sibs,
         merkle_dirs: dirs,
     };
 
-    let policy = AnonPoolPolicy {
-        pool_id: [0xA1; 32],
-        valid_pool_roots: vec![pool_root],
+    let rp_hash: [u8; 32] = digest::digest(
+        &digest::SHA256,
+        keygate_broker::solana_policy::passkey::testing::RP_ID.as_bytes(),
+    )
+    .as_ref()
+    .try_into()
+    .unwrap();
+    let policy_a = AnonPoolPolicy {
+        pool_id: pool_id_a,
+        valid_pool_roots: vec![pool_root_a],
         expected_depth: depth,
-        rp_id_hash: digest::digest(
-            &digest::SHA256,
-            keygate_broker::solana_policy::passkey::testing::RP_ID.as_bytes(),
-        )
-        .as_ref()
-        .try_into()
-        .unwrap(),
+        rp_id_hash: rp_hash,
+        origin: keygate_broker::solana_policy::passkey::testing::ORIGIN.into(),
+        ceilings: CEIL,
+    };
+    let policy_b = AnonPoolPolicy {
+        pool_id: pool_id_b,
+        valid_pool_roots: vec![pool_root_b],
+        expected_depth: depth,
+        rp_id_hash: rp_hash,
         origin: keygate_broker::solana_policy::passkey::testing::ORIGIN.into(),
         ceilings: CEIL,
     };
@@ -563,19 +585,20 @@ fn anon_pool_enrollment_and_fs_belt_wal_crash_safe_retry_and_anti_rollback() {
         spend_cap: 800_000,
         expiry_epoch: EXPIRY_EPOCH,
     };
-    let ticket_nonce = SINGLE_CHANNEL_POOL_TICKET_NONCE;
+    let spend_nonce_a = spend_ticket_nonce(&pool_id_a);
     let bundle = pk.delegate_anon_pool_zk(
         &pk_chan,
         1,
         &scope,
-        pool_root,
-        ticket_nonce,
-        &pw,
+        pool_id_a,
+        pool_root_a,
+        spend_nonce_a,
+        &pw_a,
         [0x12; 32],
     );
 
     let enroll_req = AnonPoolEnrollment {
-        policy: policy.clone(),
+        pool_id: pool_id_a,
         channel_id: CHANNEL,
         key_id: KEY_ID,
         agent_uid: AGENT,
@@ -585,42 +608,56 @@ fn anon_pool_enrollment_and_fs_belt_wal_crash_safe_retry_and_anti_rollback() {
         max_fee_per_prompt: 100,
         window_secs: 3_600,
         window_fee_cap: 500,
-        expected_ticket_nonce: ticket_nonce,
         bundle_bytes: bundle.to_bytes(),
     };
+    // Enrolling against an unpinned pool MUST fail closed (B-P2-5)!
+    assert!(matches!(
+        broker.enroll_anon_pool_channel(enroll_req.clone(), operator()),
+        Err(ChannelVaultError::UnknownAnonPool)
+    ));
+
+    // Pin Pool A and Pool B durably on the broker!
+    assert_eq!(broker.pin_anon_pool(policy_a.clone(), operator()).unwrap(), pool_id_a);
+    assert_eq!(broker.pin_anon_pool(policy_b.clone(), operator()).unwrap(), pool_id_b);
+
     let verified = broker
         .enroll_anon_pool_channel(enroll_req.clone(), operator())
         .expect("anonymous pool enrollment");
-    assert_eq!(verified.chan_nym, pool_chan_nym(&nk, &CHANNEL));
-    assert_eq!(verified.nullifier, pool_nullifier(&nk, &ticket_nonce));
+    assert_eq!(verified.pool_id, pool_id_a);
+    assert_eq!(verified.chan_nym, pool_chan_nym(&nk_a, &CHANNEL));
+    assert_eq!(verified.nullifier, pool_nullifier(&nk_a, &spend_nonce_a));
+    let floor_after_1 = broker.nullifier_log_floor();
+    assert_eq!(floor_after_1.count, 1);
 
-    // Double-spending the exact same nullifier is rejected immediately!
+    // Replaying the spend bundle against an existing channel is rejected immediately because
+    // existing channels require a pool+channel+epoch redelegation nonce!
     assert!(matches!(
         broker.enroll_anon_pool_channel(enroll_req.clone(), operator()),
-        Err(ChannelVaultError::SpentNullifier)
+        Err(ChannelVaultError::Passkey(PasskeyError::TicketNonceMismatch))
     ));
 
-    // Negative test: attempting a SECOND enrollment from the SAME deposited leaf by altering
-    // `ticket_nonce` to mint a fresh `(chan_nym, nullifier)` against the broker's pinned
-    // `SINGLE_CHANNEL_POOL_TICKET_NONCE` MUST BE REJECTED!
+    // Negative test (B-P0-1): attempting a SECOND new channel from the SAME deposited leaf in Pool A
+    // using a redelegation/altered ticket_nonce MUST BE REJECTED because the broker itself pins
+    // `spend_ticket_nonce(&pool_id_a)` for new channels!
     let pk_chan_2 = broker.channel_public_key(&KEY_ID_2).unwrap();
     let scope_2 = ChannelDelegationScope {
         channel_id: CHANNEL_2,
         spend_cap: 800_000,
         expiry_epoch: EXPIRY_EPOCH,
     };
-    let altered_ticket = [0x99; 32];
+    let redel_nonce = redelegation_ticket_nonce(&pool_id_a, &CHANNEL_2, 1);
     let second_bundle = pk.delegate_anon_pool_zk(
         &pk_chan_2,
         1,
         &scope_2,
-        pool_root,
-        altered_ticket,
-        &pw,
+        pool_id_a,
+        pool_root_a,
+        redel_nonce,
+        &pw_a,
         [0x13; 32],
     );
     let second_enroll = AnonPoolEnrollment {
-        policy: policy.clone(),
+        pool_id: pool_id_a,
         channel_id: CHANNEL_2,
         key_id: KEY_ID_2,
         agent_uid: AGENT,
@@ -630,25 +667,25 @@ fn anon_pool_enrollment_and_fs_belt_wal_crash_safe_retry_and_anti_rollback() {
         max_fee_per_prompt: 100,
         window_secs: 3_600,
         window_fee_cap: 500,
-        expected_ticket_nonce: ticket_nonce, // broker pins mandatory expected_ticket_nonce!
         bundle_bytes: second_bundle.to_bytes(),
     };
     assert!(matches!(
         broker.enroll_anon_pool_channel(second_enroll, operator()),
         Err(ChannelVaultError::Passkey(PasskeyError::TicketNonceMismatch))
     ));
-    // And trying CHANNEL_2 with the pinned `ticket_nonce` produces the already-spent nullifier!
+    // And trying CHANNEL_2 with the canonical `spend_ticket_nonce(&pool_id_a)` hits SpentNullifier!
     let same_nonce_ch2 = pk.delegate_anon_pool_zk(
         &pk_chan_2,
         1,
         &scope_2,
-        pool_root,
-        ticket_nonce,
-        &pw,
+        pool_id_a,
+        pool_root_a,
+        spend_nonce_a,
+        &pw_a,
         [0x14; 32],
     );
     let same_nonce_enroll = AnonPoolEnrollment {
-        policy: policy.clone(),
+        pool_id: pool_id_a,
         channel_id: CHANNEL_2,
         key_id: KEY_ID_2,
         agent_uid: AGENT,
@@ -658,13 +695,75 @@ fn anon_pool_enrollment_and_fs_belt_wal_crash_safe_retry_and_anti_rollback() {
         max_fee_per_prompt: 100,
         window_secs: 3_600,
         window_fee_cap: 500,
-        expected_ticket_nonce: ticket_nonce,
         bundle_bytes: same_nonce_ch2.to_bytes(),
     };
     assert!(matches!(
         broker.enroll_anon_pool_channel(same_nonce_enroll, operator()),
         Err(ChannelVaultError::SpentNullifier)
     ));
+
+    // Cross-pool independence (A-P1-2 / B-P1-2): the EXACT SAME passkey spending a deposit in
+    // Pool B (`pool_id_b`) succeeds cleanly with a distinct pool-scoped nullifier (zero lockout)!
+    let spend_nonce_b = spend_ticket_nonce(&pool_id_b);
+    let pool_b_bundle = pk.delegate_anon_pool_zk(
+        &pk_chan_2,
+        1,
+        &scope_2,
+        pool_id_b,
+        pool_root_b,
+        spend_nonce_b,
+        &pw_b,
+        [0x19; 32],
+    );
+    let pool_b_enroll = AnonPoolEnrollment {
+        pool_id: pool_id_b,
+        channel_id: CHANNEL_2,
+        key_id: KEY_ID_2,
+        agent_uid: AGENT,
+        epoch: 1,
+        expiry_epoch: EXPIRY_EPOCH,
+        deposit_cap: 800_000,
+        max_fee_per_prompt: 100,
+        window_secs: 3_600,
+        window_fee_cap: 500,
+        bundle_bytes: pool_b_bundle.to_bytes(),
+    };
+    let verified_b = broker
+        .enroll_anon_pool_channel(pool_b_enroll, operator())
+        .expect("second pool deposit from same passkey must succeed without lockout");
+    assert_ne!(verified_b.nullifier, verified.nullifier);
+    assert_ne!(verified_b.chan_nym, verified.chan_nym);
+
+    // Re-delegating EXISTING `CHANNEL` to epoch 2 using `redelegation_ticket_nonce` succeeds!
+    let redel_ep2_nonce = redelegation_ticket_nonce(&pool_id_a, &CHANNEL, 2);
+    let redel_ep2_bundle = pk.delegate_anon_pool_zk(
+        &pk_chan,
+        2,
+        &scope,
+        pool_id_a,
+        pool_root_a,
+        redel_ep2_nonce,
+        &pw_a,
+        [0x1A; 32],
+    );
+    let redel_ep2_enroll = AnonPoolEnrollment {
+        pool_id: pool_id_a,
+        channel_id: CHANNEL,
+        key_id: KEY_ID,
+        agent_uid: AGENT,
+        epoch: 2,
+        expiry_epoch: EXPIRY_EPOCH,
+        deposit_cap: 800_000,
+        max_fee_per_prompt: 100,
+        window_secs: 3_600,
+        window_fee_cap: 500,
+        bundle_bytes: redel_ep2_bundle.to_bytes(),
+    };
+    let verified_ep2 = broker
+        .enroll_anon_pool_channel(redel_ep2_enroll, operator())
+        .expect("re-delegating existing channel to epoch 2 succeeds");
+    assert_eq!(verified_ep2.chan_nym, verified.chan_nym);
+    assert_ne!(verified_ep2.nullifier, verified.nullifier);
 
     // Verify initial FsBeltWal QSAGBLT1 state is exact 49 B idle!
     let (belt0, raw0) = broker.channel_belt_state(&CHANNEL).unwrap();
@@ -674,6 +773,8 @@ fn anon_pool_enrollment_and_fs_belt_wal_crash_safe_retry_and_anti_rollback() {
 
     // Arm Phase 1 (`begin_channel_sign_latched`): produces exact 125 B latched QSAGBLT1 record!
     let agent = Caller { uid: Some(AGENT) };
+    let stranger = Caller { uid: Some(AGENT + 1) };
+    let no_cred = Caller { uid: None };
     let u1 = update(1, 50, 50);
     // External monotone floor above seq=1 is rejected!
     assert!(matches!(
@@ -689,9 +790,32 @@ fn anon_pool_enrollment_and_fs_belt_wal_crash_safe_retry_and_anti_rollback() {
     assert_eq!(&attempt1.qsagblt1_latched[..8], b"QSAGBLT1");
     assert!(attempt1.signed.verify());
     let ckpt_latched = attempt1.wal_checkpoint;
+    let nf_floor_before_restart = broker.nullifier_log_floor();
+    assert_eq!(nf_floor_before_restart.count, 3);
 
-    // Simulate mid-crash restart BEFORE Phase 2 commit!
+    // A-P1-3 authentication check on `commit_channel_sign_latched`:
+    // missing peer creds and wrong agent uid MUST BE REJECTED!
+    assert!(matches!(
+        broker.commit_channel_sign_latched(no_cred, &CHANNEL, 1, &attempt1.msg_digest),
+        Err(ChannelVaultError::CallerDenied(_))
+    ));
+    assert!(matches!(
+        broker.commit_channel_sign_latched(stranger, &CHANNEL, 1, &attempt1.msg_digest),
+        Err(ChannelVaultError::NotYourChannel)
+    ));
+
+    // Simulate mid-crash restart BEFORE Phase 2 commit, AND simulate crash between WAL persist
+    // and JSON persist (`json` still at `last_seq = 0`, `.belt.wal` armed at `seq = 1`) (A-P1-3)!
+    let json_path = state.join("channels").join(format!("{}.json", hex::encode(CHANNEL)));
+    let json_at_seq1 = std::fs::read(&json_path).unwrap();
+    let mut json_val: serde_json::Value = serde_json::from_slice(&json_at_seq1).unwrap();
+    json_val["last_seq"] = serde_json::json!(0);
+    json_val["last_cum_fee"] = serde_json::json!(0);
+    json_val["last_unix_s"] = serde_json::json!(0);
+    json_val["window"] = serde_json::json!([]);
     drop(broker);
+    std::fs::write(&json_path, serde_json::to_vec(&json_val).unwrap()).unwrap();
+
     let mut floors = BTreeMap::new();
     floors.insert(CHANNEL, ckpt_latched);
     let broker = Broker::open(
@@ -699,14 +823,61 @@ fn anon_pool_enrollment_and_fs_belt_wal_crash_safe_retry_and_anti_rollback() {
         config(),
         BrokerOptions {
             channel_belt_floors: floors.clone(),
+            nullifier_log_floor: Some(nf_floor_before_restart),
             ..BrokerOptions::default()
         },
     )
-    .expect("reopen at latched checkpoint");
+    .expect("reopen at latched checkpoint with lagging JSON");
 
-    // Spent nullifier persists across restart!
+    // A-P1-3 guard: calling `commit_channel_sign_latched` or `abandon_channel_belt_latch` while
+    // JSON `last_seq (0) < seq (1)` MUST BE REFUSED so `.belt.wal` can NEVER advance ahead of `.json`!
+    assert!(matches!(
+        broker.commit_channel_sign_latched(agent, &CHANNEL, 1, &attempt1.msg_digest),
+        Err(ChannelVaultError::BeltLatchConflict { seq: 1 })
+    ));
+    assert!(matches!(
+        broker.abandon_channel_belt_latch(agent, &CHANNEL, 1),
+        Err(ChannelVaultError::BeltLatchConflict { seq: 1 })
+    ));
+
+    // Spent nullifier persists across restart: a fresh new channel `CHANNEL_3` attempting to
+    // spend the same Pool A deposit hits `SpentNullifier`, and replaying `enroll_req` against
+    // existing `CHANNEL` hits `TicketNonceMismatch`!
     assert!(matches!(
         broker.enroll_anon_pool_channel(enroll_req, operator()),
+        Err(ChannelVaultError::Passkey(PasskeyError::TicketNonceMismatch))
+    ));
+    let channel_3 = [0xE6u8; 32];
+    let scope_3 = ChannelDelegationScope {
+        channel_id: channel_3,
+        spend_cap: 800_000,
+        expiry_epoch: EXPIRY_EPOCH,
+    };
+    let replay_ch3_bundle = pk.delegate_anon_pool_zk(
+        &pk_chan_2,
+        1,
+        &scope_3,
+        pool_id_a,
+        pool_root_a,
+        spend_nonce_a,
+        &pw_a,
+        [0x17; 32],
+    );
+    let replay_ch3_enroll = AnonPoolEnrollment {
+        pool_id: pool_id_a,
+        channel_id: channel_3,
+        key_id: KEY_ID_2,
+        agent_uid: AGENT,
+        epoch: 1,
+        expiry_epoch: EXPIRY_EPOCH,
+        deposit_cap: 800_000,
+        max_fee_per_prompt: 100,
+        window_secs: 3_600,
+        window_fee_cap: 500,
+        bundle_bytes: replay_ch3_bundle.to_bytes(),
+    };
+    assert!(matches!(
+        broker.enroll_anon_pool_channel(replay_ch3_enroll, operator()),
         Err(ChannelVaultError::SpentNullifier)
     ));
 
@@ -718,7 +889,8 @@ fn anon_pool_enrollment_and_fs_belt_wal_crash_safe_retry_and_anti_rollback() {
         Err(ChannelVaultError::BeltLatchConflict { seq: 1 })
     ));
 
-    // Idempotent retry of the EXACT same seq=1 update returns IDENTICAL retry_salt, aead_nonce, and signature!
+    // Idempotent retry of the EXACT same seq=1 update brings `.json` to `last_seq = 1` and returns
+    // IDENTICAL retry_salt, aead_nonce, and signature!
     let retry1 = broker
         .begin_channel_sign_latched(agent, &u1.to_dcbor_bytes(), Some(1))
         .expect("idempotent retry after crash");
@@ -728,26 +900,44 @@ fn anon_pool_enrollment_and_fs_belt_wal_crash_safe_retry_and_anti_rollback() {
     assert_eq!(retry1.signed.signature, attempt1.signed.signature);
     assert_eq!(retry1.qsagblt1_latched, attempt1.qsagblt1_latched);
 
-    // Phase 2 commit transitions QSAGBLT1 back to 49 B idle and advances checkpoint!
+    // Phase 2 commit now succeeds cleanly (because `.json` reached `last_seq == 1`)!
     let (idle_bytes, ckpt_committed) = broker
-        .commit_channel_sign_latched(&CHANNEL, 1, &retry1.msg_digest)
+        .commit_channel_sign_latched(agent, &CHANNEL, 1, &retry1.msg_digest)
         .expect("commit latch to idle");
     assert_eq!(idle_bytes.len(), BELT_LATCH_IDLE_BYTES);
     assert_eq!(&idle_bytes[..8], b"QSAGBLT1");
     assert!(ckpt_committed.generation > ckpt_latched.generation);
 
-    // Snapshot-rollback test: save the current WAL + JSON, advance to seq=2, then restore the old
+    // B-P2-4 safe abandon path: arm seq=2, reject unauthorized abandon, abandon as agent ->
+    // seq=2 stays permanently burned while seq=3 proceeds cleanly!
+    let u2 = update(2, 100, 50);
+    let _attempt2 = broker
+        .begin_channel_sign_latched(agent, &u2.to_dcbor_bytes(), Some(2))
+        .expect("arm seq=2");
+    assert!(matches!(
+        broker.abandon_channel_belt_latch(stranger, &CHANNEL, 2),
+        Err(ChannelVaultError::NotYourChannel)
+    ));
+    let (idle_abandoned, ckpt_abandoned) = broker
+        .abandon_channel_belt_latch(agent, &CHANNEL, 2)
+        .expect("agent abandons stuck seq=2 latch safely");
+    assert_eq!(idle_abandoned.len(), BELT_LATCH_IDLE_BYTES);
+    assert!(ckpt_abandoned.generation > ckpt_committed.generation);
+    assert!(broker
+        .begin_channel_sign_latched(agent, &u2.to_dcbor_bytes(), Some(2))
+        .is_err());
+
+    // Snapshot-rollback test: save the current WAL + JSON, advance to seq=3, then restore the old
     // WAL bytes while keeping the higher external `LedgerCheckpoint` floor -> Broker::open MUST FAIL!
     let wal_path = state.join("channels").join(format!("{}.belt.wal", hex::encode(CHANNEL)));
-    let json_path = state.join("channels").join(format!("{}.json", hex::encode(CHANNEL)));
     let old_wal = std::fs::read(&wal_path).unwrap();
     let old_json = std::fs::read(&json_path).unwrap();
 
     broker
-        .sign_channel_state(agent, &update(2, 100, 50).to_dcbor_bytes())
-        .expect("advance to seq 2");
+        .sign_channel_state(agent, &update(3, 150, 50).to_dcbor_bytes())
+        .expect("advance to seq 3");
     let ckpt_seq2 = broker.channel_belt_checkpoint(&CHANNEL).unwrap();
-    assert!(ckpt_seq2.generation > ckpt_committed.generation);
+    assert!(ckpt_seq2.generation > ckpt_abandoned.generation);
     drop(broker);
 
     // Roll back disk files to seq 1 while external monotone anchor holds seq 2's checkpoint!
@@ -768,24 +958,29 @@ fn anon_pool_enrollment_and_fs_belt_wal_crash_safe_retry_and_anti_rollback() {
         "disk rollback below FsBeltWal external LedgerCheckpoint floor MUST be rejected!"
     );
 
-    // Crash-replay order test: if persisting the channel policy/WAL fails AFTER the nullifier
-    // append (simulated by making `channels/` read-only), the nullifier is ALREADY durably written
-    // first so restarting and replaying the bundle fails with `SpentNullifier` (zero replay window).
+    // Crash-recovery & idempotent-retry test (B-P1-4 + A-P1-4):
+    // If persisting the channel policy/WAL fails AFTER the nullifier append (read-only `channels/`),
+    // the nullifier is durably recorded for `(pool_id_a, nullifier, CHANNEL)`:
+    //   1. Trying to claim the burned nullifier for a DIFFERENT `CHANNEL_2` MUST fail (`SpentNullifier`).
+    //   2. Retrying the EXACT same `(pool_id_a, nullifier, CHANNEL)` after fixing `channels/` MUST
+    //      succeed idempotently (no stranded user deposit!).
+    //   3. Replaying it a SECOND time after channel creation MUST fail (`SpentNullifier`).
     let (_dir2, state2) = init();
     let broker2 = open(&state2);
+    broker2.pin_anon_pool(policy_a.clone(), operator()).unwrap();
     let pk_chan_c = broker2.channel_public_key(&KEY_ID).unwrap();
-    let crash_ticket = [0xAA; 32];
     let crash_bundle = pk.delegate_anon_pool_zk(
         &pk_chan_c,
         1,
         &scope,
-        pool_root,
-        crash_ticket,
-        &pw,
+        pool_id_a,
+        pool_root_a,
+        spend_nonce_a,
+        &pw_a,
         [0x15; 32],
     );
     let crash_enroll = AnonPoolEnrollment {
-        policy,
+        pool_id: pool_id_a,
         channel_id: CHANNEL,
         key_id: KEY_ID,
         agent_uid: AGENT,
@@ -795,7 +990,6 @@ fn anon_pool_enrollment_and_fs_belt_wal_crash_safe_retry_and_anti_rollback() {
         max_fee_per_prompt: 100,
         window_secs: 3_600,
         window_fee_cap: 500,
-        expected_ticket_nonce: crash_ticket,
         bundle_bytes: crash_bundle.to_bytes(),
     };
     let channels_dir = state2.join("channels");
@@ -807,9 +1001,77 @@ fn anon_pool_enrollment_and_fs_belt_wal_crash_safe_retry_and_anti_rollback() {
         "expected PersistFailed when channels dir is read-only, got {persist_err:?}"
     );
     drop(broker2);
+
+    // Also test A-P1-4: plant an orphaned pure-genesis `.belt.wal` for `CHANNEL` (simulating a
+    // crash AFTER `provision_genesis` and BEFORE `persist(json)`), restart, and prove retry adopts it!
     let broker2 = open(&state2);
+    // Claiming the burned nullifier for a DIFFERENT channel_id (`CHANNEL_2`) MUST FAIL!
+    let pk_chan_c2 = broker2.channel_public_key(&KEY_ID_2).unwrap();
+    let hijack_bundle = pk.delegate_anon_pool_zk(
+        &pk_chan_c2,
+        1,
+        &scope_2,
+        pool_id_a,
+        pool_root_a,
+        spend_nonce_a,
+        &pw_a,
+        [0x16; 32],
+    );
+    let hijack_enroll = AnonPoolEnrollment {
+        pool_id: pool_id_a,
+        channel_id: CHANNEL_2,
+        key_id: KEY_ID_2,
+        agent_uid: AGENT,
+        epoch: 1,
+        expiry_epoch: EXPIRY_EPOCH,
+        deposit_cap: 800_000,
+        max_fee_per_prompt: 100,
+        window_secs: 3_600,
+        window_fee_cap: 500,
+        bundle_bytes: hijack_bundle.to_bytes(),
+    };
     assert!(matches!(
-        broker2.enroll_anon_pool_channel(crash_enroll, operator()),
+        broker2.enroll_anon_pool_channel(hijack_enroll.clone(), operator()),
         Err(ChannelVaultError::SpentNullifier)
     ));
+    // Exact same `(pool_id, nullifier, CHANNEL)` retries idempotently and succeeds!
+    broker2
+        .enroll_anon_pool_channel(crash_enroll.clone(), operator())
+        .expect("idempotent retry of exact same (pool_id, nullifier, channel_id) must recover deposit");
+    // Replaying `crash_enroll` AFTER channel exists fails (`TicketNonceMismatch`), and
+    // attempting `hijack_enroll` for `CHANNEL_2` STILL fails with `SpentNullifier`!
+    assert!(matches!(
+        broker2.enroll_anon_pool_channel(crash_enroll, operator()),
+        Err(ChannelVaultError::Passkey(PasskeyError::TicketNonceMismatch))
+    ));
+    assert!(matches!(
+        broker2.enroll_anon_pool_channel(hijack_enroll, operator()),
+        Err(ChannelVaultError::SpentNullifier)
+    ));
+    // Verify orphan genesis `.belt.wal` adoption (A-P1-4): delete `CHANNEL`'s `.json` while its
+    // `.belt.wal` is still pure genesis (`generation == 0`), reopen broker, and re-enroll via
+    // `set_channel_policy` (or re-create channel) — must adopt pure genesis WAL without O_EXCL wedge!
+    let ch_json = state2.join("channels").join(format!("{}.json", hex::encode(CHANNEL)));
+    let ch_wal = state2.join("channels").join(format!("{}.belt.wal", hex::encode(CHANNEL)));
+    assert!(ch_wal.exists());
+    drop(broker2);
+    std::fs::remove_file(&ch_json).unwrap();
+    let broker3 = open(&state2);
+    // Re-enrolling `CHANNEL` with a fresh policy succeeds cleanly by adopting the pure-genesis `.belt.wal`!
+    let owner_kp = Ed25519KeyPair::from_seed_unchecked(&[0x88; 32]).unwrap();
+    let pol_orphan = ChannelPolicy {
+        channel_id: CHANNEL,
+        key_id: KEY_ID,
+        owner_pubkey: owner_kp.public_key().as_ref().try_into().unwrap(),
+        broker_pubkey: broker3.channel_public_key(&KEY_ID).unwrap(),
+        policy_version: 1,
+        deposit_cap: 800_000,
+        max_fee_per_prompt: 100,
+        window_secs: 3_600,
+        window_fee_cap: 500,
+        agent_uid: AGENT,
+    };
+    broker3
+        .set_channel_policy(SignedChannelPolicy::sign(pol_orphan, &owner_kp).unwrap(), operator())
+        .expect("pure-genesis orphaned .belt.wal must be adopted instead of wedging set_policy");
 }

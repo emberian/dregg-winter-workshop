@@ -387,10 +387,10 @@ fn passkey_statement_bytes(stmt: &Statement) -> Vec<u8> {
 }
 
 /// Canonical length-framed statement bytes absorbed into Round 0 of the binary spine transcript
-/// (anonymous Merkle-pool mode).
+/// (anonymous Merkle-pool mode, binding `pool_id` and `depth`).
 fn passkey_pool_statement_bytes(stmt: &Statement, pool: &PoolStatement) -> Vec<u8> {
-    let mut out = Vec::with_capacity(288 + stmt.rp_id.len() + stmt.challenge.len() + stmt.origin.len());
-    out.extend_from_slice(b"panzk-passkey/pool-statement/v1");
+    let mut out = Vec::with_capacity(320 + stmt.rp_id.len() + stmt.challenge.len() + stmt.origin.len());
+    out.extend_from_slice(b"panzk-passkey/pool-statement/v2");
     out.extend_from_slice(&stmt.base.to_le_bytes());
     out.extend_from_slice(&(stmt.rp_id.len() as u64).to_le_bytes());
     out.extend_from_slice(&stmt.rp_id);
@@ -402,6 +402,7 @@ fn passkey_pool_statement_bytes(stmt: &Statement, pool: &PoolStatement) -> Vec<u
     out.push(u8::from(stmt.require_uv));
     out.extend_from_slice(&(stmt.cdj_len as u64).to_le_bytes());
     out.extend_from_slice(&(pool.depth as u32).to_le_bytes());
+    out.extend_from_slice(&pool.pool_id);
     out.extend_from_slice(&pool.pool_root);
     out.extend_from_slice(&pool.channel_pda);
     out.extend_from_slice(&pool.ticket_nonce);
@@ -676,6 +677,7 @@ impl ZkPasskeySystem {
         let vole = VoleSystem::new_pool(stmt, depth)?;
         let dummy = PoolStatement {
             depth,
+            pool_id: [0; 32],
             pool_root: [0; 32],
             channel_pda: [0; 32],
             ticket_nonce: [0; 32],
@@ -764,7 +766,7 @@ impl ZkPasskeySystem {
         link_challenge: [u8; 40],
         macs: [u128; mac::REPS],
     ) -> Result<PasskeyLinearCo, PasskeyError> {
-        let (fixed_wires, claims, shared) = self.vole.instance(stmt);
+        let (fixed_wires, claims, shared) = self.vole.try_instance(stmt)?;
         self.build_linear_co_from_instance(fixed_wires, claims, shared, co, link_challenge, macs)
     }
 
@@ -1091,6 +1093,12 @@ impl ZkPasskeySystem {
         params: &panzk_voleith::Params,
         seed: [u8; 32],
     ) -> Result<ZkPasskeyProof, PasskeyError> {
+        if self.pool_depth().is_some() {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "mode",
+                reason: "VOLEitH prove is unsupported on anonymous-pool systems; use prove_pool_spine_with_profile".into(),
+            });
+        }
         self.vole.check_statement(stmt)?;
         params.check_linked(LINK_RBR_BITS).map_err(|e| PasskeyError::Prove(format!("{e:?}")))?;
         let (qx, qy, e) = Self::interface_inputs(assertion)?;
@@ -1172,6 +1180,12 @@ impl ZkPasskeySystem {
         params: &panzk_voleith::Params,
         proof: &ZkPasskeyProof,
     ) -> Result<(), PasskeyError> {
+        if self.pool_depth().is_some() {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "mode",
+                reason: "VOLEitH verify is unsupported on anonymous-pool systems; use verify_pool_spine_with_profile".into(),
+            });
+        }
         self.vole.check_statement(stmt)?;
         params
             .check_linked(LINK_RBR_BITS)
