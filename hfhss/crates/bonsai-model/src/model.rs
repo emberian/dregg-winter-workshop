@@ -6,8 +6,8 @@
 //! weights of this pack (already `1 + w`), and the pack's Hadamard folding: every rotated projection reads
 //! `H_1024 (signs * x) / 32`, the embedding rows are inverse-rotated (`runtime/runtime.py`).
 
-use dark_pouw::bonsai_ternary_pouw::{f16_to_f32, signed_fwht_f32, BonsaiPacked, GROUP, HADAMARD_BLOCK};
-use dark_pouw::par::par_map;
+use crate::hadamard::{f16_to_f32, signed_fwht_f32, BonsaiPacked, GROUP, HADAMARD_BLOCK};
+use dark_3pc_core::par::par_map;
 use hfhss_benches::qwen35_bridge::SafetensorsShard;
 use std::path::Path;
 
@@ -223,27 +223,66 @@ impl PackedTernary {
     }
 }
 
+/// Object-safe dynamic projection interface for [`crate::backend::ClearProjectionBackend`].
+pub trait DynProj: Sync {
+    fn rows_dyn(&self) -> usize;
+    fn cols_dyn(&self) -> usize;
+    fn signs_dyn(&self) -> &[i8];
+    fn apply_rows_dyn(&self, x: &[f32], t: usize) -> Vec<f32>;
+    fn apply_rotated_block_dyn(&self, x: &[f32], t: usize, block: usize) -> Vec<f32> {
+        let k = self.cols_dyn();
+        let mut xr = x.to_vec();
+        for r in 0..t {
+            signed_fwht_f32(&mut xr[r * k..(r + 1) * k], self.signs_dyn(), block);
+        }
+        self.apply_rows_dyn(&xr, t)
+    }
+}
+
 /// A rotated ternary projection as the full-model reference holds it: [`TernaryProj`] (one `i8` per weight) or
 /// [`PackedTernary`] (two bits per weight); both compute the same `f32` outputs.
 pub trait Proj: Sync + Sized {
     fn load_named(sh: &SafetensorsShard, stem: &str, rows: usize, cols: usize) -> Result<Self, String>;
+    fn rows(&self) -> usize;
     fn cols(&self) -> usize;
     fn signs(&self) -> &[i8];
     fn apply(&self, x: &[f32], t: usize) -> Vec<f32>;
-    /// Rotate (`H_1024 (signs * x) / 32` per row), then apply.
-    fn apply_rotated(&self, x: &[f32], t: usize) -> Vec<f32> {
+    /// Rotate with an explicit Hadamard block size (`512` for 2B, `1024` for 27B), then apply.
+    fn apply_rotated_block(&self, x: &[f32], t: usize, block: usize) -> Vec<f32> {
         let k = self.cols();
         let mut xr = x.to_vec();
         for r in 0..t {
-            signed_fwht_f32(&mut xr[r * k..(r + 1) * k], self.signs(), HADAMARD_BLOCK);
+            signed_fwht_f32(&mut xr[r * k..(r + 1) * k], self.signs(), block);
         }
         self.apply(&xr, t)
+    }
+    /// Rotate (`H_1024 (signs * x) / 32` per row), then apply.
+    fn apply_rotated(&self, x: &[f32], t: usize) -> Vec<f32> {
+        self.apply_rotated_block(x, t, HADAMARD_BLOCK)
+    }
+}
+
+impl<P: Proj> DynProj for P {
+    fn rows_dyn(&self) -> usize {
+        self.rows()
+    }
+    fn cols_dyn(&self) -> usize {
+        self.cols()
+    }
+    fn signs_dyn(&self) -> &[i8] {
+        self.signs()
+    }
+    fn apply_rows_dyn(&self, x: &[f32], t: usize) -> Vec<f32> {
+        self.apply(x, t)
     }
 }
 
 impl Proj for TernaryProj {
     fn load_named(sh: &SafetensorsShard, stem: &str, rows: usize, cols: usize) -> Result<Self, String> {
         TernaryProj::load_named(sh, stem, rows, cols)
+    }
+    fn rows(&self) -> usize {
+        self.rows
     }
     fn cols(&self) -> usize {
         self.cols
@@ -259,6 +298,9 @@ impl Proj for TernaryProj {
 impl Proj for PackedTernary {
     fn load_named(sh: &SafetensorsShard, stem: &str, rows: usize, cols: usize) -> Result<Self, String> {
         PackedTernary::load_named(sh, stem, rows, cols)
+    }
+    fn rows(&self) -> usize {
+        self.rows
     }
     fn cols(&self) -> usize {
         self.cols

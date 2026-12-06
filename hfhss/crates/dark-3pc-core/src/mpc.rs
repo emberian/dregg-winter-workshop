@@ -50,6 +50,7 @@ mod dealerfree;
 pub mod vgates;
 pub mod rnsgates;
 pub mod rnsspline;
+pub mod modconv;
 pub mod ring;
 pub mod ringmpc;
 pub use ringmpc::{client_masked_input_r, client_verify_output_macs_r};
@@ -257,6 +258,10 @@ pub struct Party {
     /// Test only: per `open_masked` this custodian evaluated, its own share of `x` plus `d`'s message to it.
     #[cfg(test)]
     pub views: Vec<Vec<u64>>,
+    /// Test only: per `unwrap_core` with `mx = Some(...)` this custodian evaluated as `a`,
+    /// `(x_a + fd_val, mx_a + fd_mac)` — used by the unpadded-handover privacy falsifier.
+    #[cfg(test)]
+    pub unwrap_views: Vec<(Vec<u64>, Vec<u64>)>,
     /// Test only: per [`Party::zero_test`] this custodian took as `a`, the dealer's MAC-share message to it.
     #[cfg(test)]
     pub zero_test_seen: Vec<Vec<u64>>,
@@ -348,6 +353,8 @@ impl Party {
             raw_handover: false,
             #[cfg(test)]
             views: Vec::new(),
+            #[cfg(test)]
+            unwrap_views: Vec::new(),
             #[cfg(test)]
             zero_test_seen: Vec::new(),
             #[cfg(test)]
@@ -660,22 +667,28 @@ impl Party {
     // Conversion core: shares mod q of V in [0, H_q) -> 2-of-2 shares mod 2^128 of V (held by a, b)
     // --------------------------------------------------------------------------------------------------
 
-    /// Returns `(call, d, a, b, Some(shares mod 2^128 of V))` for `a`/`b`, `None` for `d`. `offset` is added by
-    /// `a` to the reconstructed value before unwrapping. With MAC shares `mx` (`q = p61`), the dealer hands its
-    /// share to `a`, `a` forwards its share of `z` to `b`, and the opening `z = x + u` is MAC-checked against the
-    /// dealt MAC of `u`.
+    /// Returns `(call, d, a, b, Some(shares mod 2^128 of V))` for `a`/`b`, `None` for `d`. `offset` is added to
+    /// the reconstructed value before unwrapping. With MAC shares `mx` (`q = p61`), the dealer hands its share
+    /// and MAC share over with pairwise pads (`unwrap/k`, `unwrap/kappa`) so neither evaluator learns `x` even
+    /// when `x` is 2-of-2 held by `(d, a)`; both `a` and `b` reconstruct `z = x + u` in one online round, check
+    /// the MAC against the dealt MAC of `u`, and derive the wrap bit locally.
     fn unwrap_core(&mut self, x: &[u64], mx: Option<&[u64]>, q: u64, offset: u64, dealer: Option<usize>) -> (u64, usize, usize, usize, Option<Vec<u128>>) {
         let n = x.len();
         let mac = mx.is_some();
         assert!(!mac || q == P61);
         let (c, d, a, b) = self.begin(dealer);
+        let hc = if mac { self.next_hand() } else { 0 };
         let hq = (q - 1) / 2;
         let me = self.id;
+        #[cfg(test)]
+        let raw = self.raw_handover;
+        #[cfg(not(test))]
+        let raw = false;
         if me == d {
             let mut own = self.os("unwrap/u", c);
             let mut sa = self.ps(a, "unwrap/a", c);
             let mut corr = Vec::with_capacity(48 * n);
-            let mut zd = Vec::with_capacity(n);
+            let mut zd = Vec::with_capacity(if mac { 0 } else { n });
             let mut us = Vec::with_capacity(if mac { n } else { 0 });
             for i in 0..n {
                 let u = own.below(q);
@@ -690,9 +703,10 @@ impl Party {
                 corr.extend_from_slice(&pad_b.to_le_bytes());
                 corr.extend_from_slice(&rb.to_le_bytes());
                 corr.extend_from_slice(&bb.to_le_bytes());
-                zd.push(((x[i] as u128 + pad_d as u128) % q as u128) as u64);
                 if mac {
                     us.push(u);
+                } else {
+                    zd.push(((x[i] as u128 + pad_d as u128) % q as u128) as u64);
                 }
             }
             if mac {
@@ -700,12 +714,16 @@ impl Party {
                 corr.extend(enc_u64(&self.mac_corr(a, b, &us, &mu)));
                 self.net.exchange(vec![(b, corr)], &[], Traffic::Offline);
                 let mut xd = x.to_vec();
-                if self.fire("unwrap_open") {
+                if self.fire("unwrap_open") && !xd.is_empty() {
                     xd[0] = fp61_add(xd[0], TAMPER_DELTA);
                 }
-                let mut msg = enc_u64(&xd);
-                msg.extend(enc_u64(mx.unwrap()));
-                self.net.exchange(vec![(a, msg)], &[], Traffic::Online);
+                let ka = if raw { vec![0u64; n] } else { Stream::new(&self.pair[a], "unwrap/k", hc).fps(n) };
+                let kb = if raw { vec![0u64; n] } else { Stream::new(&self.pair[b], "unwrap/k", hc).fps(n) };
+                let kappa = if raw { vec![0u64; n] } else { Stream::new(&self.pair[b], "unwrap/kappa", hc).fps(n) };
+                let mut to_a = enc_u64(&vsub(&xd, &kb));
+                to_a.extend(enc_u64(&vsub(mx.unwrap(), &kappa)));
+                let to_b = enc_u64(&vsub(&xd, &ka));
+                self.net.exchange(vec![(a, to_a), (b, to_b)], &[], Traffic::Online);
             } else {
                 self.net.exchange(vec![(b, corr)], &[], Traffic::Offline);
                 self.net.exchange(vec![(a, enc_u64(&zd))], &[], Traffic::Online);
@@ -713,76 +731,129 @@ impl Party {
             (c, d, a, b, None)
         } else if me == a {
             let mut sd = self.ps(d, "unwrap/a", c);
-            let r = self.net.exchange(Vec::new(), &[d, b], Traffic::Online);
-            let (rd, zb) = (wire_value(dec_u64(&r[0])), wire_value(dec_u64(&r[1])));
-            let mut kz = Vec::with_capacity(n);
-            let mut out = Vec::with_capacity(n);
-            let mut za = Vec::with_capacity(if mac { n } else { 0 });
-            let mut zraw = Vec::with_capacity(if mac { n } else { 0 });
-            let mut pads = Vec::with_capacity(if mac { n } else { 0 });
-            for i in 0..n {
-                let pad_a = sd.below(q);
-                let (ra, ba) = (sd.u128(), sd.u128());
-                let mine = if mac { (x[i] as u128 + rd[i] as u128 + pad_a as u128) % q as u128 } else { (x[i] as u128 + pad_a as u128 + rd[i] as u128) % q as u128 };
-                let zr = ((mine + zb[i] as u128) % q as u128) as u64;
-                if mac {
-                    za.push(mine as u64);
-                    zraw.push(zr);
+            if mac {
+                let mut pads = Vec::with_capacity(n);
+                let mut ras = Vec::with_capacity(n);
+                let mut bas = Vec::with_capacity(n);
+                let mut mine = Vec::with_capacity(n);
+                for &xi in x {
+                    let pad_a = sd.below(P61);
+                    let (ra, ba) = (sd.u128(), sd.u128());
                     pads.push(pad_a);
+                    ras.push(ra);
+                    bas.push(ba);
+                    mine.push(fp61_add(xi, pad_a));
                 }
-                let z = ((zr as u128 + offset as u128) % q as u128) as u64;
-                let wrap = z >= hq;
-                let k: u128 = if wrap { (hq as u128 + 1).wrapping_neg() } else { hq as u128 };
-                kz.push(wrap);
-                out.push((z as u128).wrapping_sub(ra).wrapping_add(ba.wrapping_mul(k)));
-            }
-            let mut msg = enc_bits(&kz);
-            if mac {
-                msg.extend(enc_u64(&za));
-            }
-            self.net.exchange(vec![(b, msg)], &[], Traffic::Online);
-            if mac {
+                let ka = if raw { vec![0u64; n] } else { Stream::new(&self.pair[d], "unwrap/k", hc).fps(n) };
+                let send_a = vadd(&mine, &ka);
+                let r = self.net.exchange(vec![(b, enc_u64(&send_a))], &[d, b], Traffic::Online);
+                let (fd, th) = (wire_value(dec_u64(&r[0])), wire_value(dec_u64(&r[1])));
+                if fd.len() != 2 * n || th.len() != n {
+                    wire_value(Err::<(), _>(WireError::InvalidLength));
+                }
+                let mxv = mx.unwrap();
+                #[cfg(test)]
+                self.unwrap_views.push((vadd(x, &fd[..n]), vadd(mxv, &fd[n..2 * n])));
+                let mut zraw = Vec::with_capacity(n);
+                let mut out = Vec::with_capacity(n);
+                for i in 0..n {
+                    let zr = fp61_add(fp61_add(mine[i], th[i]), fd[i]);
+                    zraw.push(zr);
+                    let z = fp61_add(zr, offset);
+                    let wrap = z >= hq;
+                    let k: u128 = if wrap { (hq as u128 + 1).wrapping_neg() } else { hq as u128 };
+                    out.push((z as u128).wrapping_sub(ras[i]).wrapping_add(bas[i].wrapping_mul(k)));
+                }
                 let mu = self.ps(d, "unwrap/mac", c).fps(n);
                 let mux = self.mac_of(d, &mu, &pads);
-                let mxv = mx.unwrap();
-                let mz: Vec<u64> = (0..n).map(|i| fp61_add(fp61_add(mxv[i], rd[n + i]), mux[i])).collect();
+                let mz: Vec<u64> = (0..n).map(|i| fp61_add(fp61_add(mxv[i], fd[n + i]), mux[i])).collect();
                 self.record(d, &zraw, &mz);
+                (c, d, a, b, Some(out))
+            } else {
+                let r = self.net.exchange(Vec::new(), &[d, b], Traffic::Online);
+                let (rd, zb) = (wire_value(dec_words(&r[0])), wire_value(dec_words(&r[1])));
+                if rd.len() != n || zb.len() != n {
+                    wire_value(Err::<(), _>(WireError::InvalidLength));
+                }
+                if rd.iter().any(|&v| v >= q) || zb.iter().any(|&v| v >= q) {
+                    wire_value(Err::<(), _>(WireError::UnreducedElement));
+                }
+                let mut kz = Vec::with_capacity(n);
+                let mut out = Vec::with_capacity(n);
+                for i in 0..n {
+                    let pad_a = sd.below(q);
+                    let (ra, ba) = (sd.u128(), sd.u128());
+                    let mine = (x[i] as u128 + pad_a as u128 + rd[i] as u128) % q as u128;
+                    let zr = ((mine + zb[i] as u128) % q as u128) as u64;
+                    let z = ((zr as u128 + offset as u128) % q as u128) as u64;
+                    let wrap = z >= hq;
+                    let k: u128 = if wrap { (hq as u128 + 1).wrapping_neg() } else { hq as u128 };
+                    kz.push(wrap);
+                    out.push((z as u128).wrapping_sub(ra).wrapping_add(ba.wrapping_mul(k)));
+                }
+                self.net.exchange(vec![(b, enc_bits(&kz))], &[], Traffic::Online);
+                (c, d, a, b, Some(out))
             }
-            (c, d, a, b, Some(out))
         } else {
             let corr = self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap();
+            let expected_corr = if mac { 48 * n } else { 40 * n };
+            if corr.len() != expected_corr {
+                wire_value(Err::<(), _>(WireError::InvalidLength));
+            }
             let mut zb = Vec::with_capacity(n);
             let mut rb = Vec::with_capacity(n);
             let mut bb = Vec::with_capacity(n);
             let mut pads = Vec::with_capacity(n);
             for i in 0..n {
                 let o = 40 * i;
-                let pad_b = wire_value(dec_u64(&corr[o..o + 8]))[0];
+                let pad_b = wire_value(dec_words(&corr[o..o + 8]))[0];
+                if pad_b >= q {
+                    wire_value(Err::<(), _>(WireError::UnreducedElement));
+                }
                 rb.push(u128::from_le_bytes(corr[o + 8..o + 24].try_into().unwrap()));
                 bb.push(u128::from_le_bytes(corr[o + 24..o + 40].try_into().unwrap()));
                 zb.push(((x[i] as u128 + pad_b as u128) % q as u128) as u64);
                 pads.push(pad_b);
             }
-            self.net.exchange(vec![(a, enc_u64(&zb))], &[], Traffic::Online);
-            let msg = self.net.exchange(Vec::new(), &[a], Traffic::Online).pop().unwrap();
-            let nb = n.div_ceil(8);
-            let kz = dec_bits(wire_value(msg.get(..nb).ok_or(WireError::InvalidLength)), n);
             if mac {
-                let za = wire_value(dec_u64(&msg[nb..]));
+                let kb = if raw { vec![0u64; n] } else { Stream::new(&self.pair[d], "unwrap/k", hc).fps(n) };
+                let kappa = if raw { vec![0u64; n] } else { Stream::new(&self.pair[d], "unwrap/kappa", hc).fps(n) };
+                let send_b = vadd(&zb, &kb);
+                let r = self.net.exchange(vec![(a, enc_u64(&send_b))], &[d, a], Traffic::Online);
+                let (fd, th) = (wire_value(dec_u64(&r[0])), wire_value(dec_u64(&r[1])));
+                if fd.len() != n || th.len() != n {
+                    wire_value(Err::<(), _>(WireError::InvalidLength));
+                }
                 let cmu = wire_value(dec_u64(&corr[40 * n..]));
                 let mux = self.mac_of(d, &cmu, &pads);
                 let mxv = mx.unwrap();
-                let zraw: Vec<u64> = (0..n).map(|i| fp61_add(za[i], zb[i])).collect();
-                let mz: Vec<u64> = (0..n).map(|i| fp61_add(mxv[i], mux[i])).collect();
+                let mut zraw = Vec::with_capacity(n);
+                let mut mz = Vec::with_capacity(n);
+                let mut out = Vec::with_capacity(n);
+                for i in 0..n {
+                    let zr = fp61_add(fp61_add(zb[i], th[i]), fd[i]);
+                    zraw.push(zr);
+                    mz.push(fp61_add(fp61_add(mxv[i], kappa[i]), mux[i]));
+                    let z = fp61_add(zr, offset);
+                    let wrap = z >= hq;
+                    let k: u128 = if wrap { (hq as u128 + 1).wrapping_neg() } else { hq as u128 };
+                    out.push(rb[i].wrapping_neg().wrapping_add(bb[i].wrapping_mul(k)));
+                }
                 self.record(d, &zraw, &mz);
+                (c, d, a, b, Some(out))
+            } else {
+                self.net.exchange(vec![(a, enc_u64(&zb))], &[], Traffic::Online);
+                let msg = self.net.exchange(Vec::new(), &[a], Traffic::Online).pop().unwrap();
+                let nb = n.div_ceil(8);
+                let kz = dec_bits(wire_value(msg.get(..nb).ok_or(WireError::InvalidLength)), n);
+                let out = (0..n)
+                    .map(|i| {
+                        let k: u128 = if kz[i] { (hq as u128 + 1).wrapping_neg() } else { hq as u128 };
+                        rb[i].wrapping_neg().wrapping_add(bb[i].wrapping_mul(k))
+                    })
+                    .collect();
+                (c, d, a, b, Some(out))
             }
-            let out = (0..n)
-                .map(|i| {
-                    let k: u128 = if kz[i] { (hq as u128 + 1).wrapping_neg() } else { hq as u128 };
-                    rb[i].wrapping_neg().wrapping_add(bb[i].wrapping_mul(k))
-                })
-                .collect();
-            (c, d, a, b, Some(out))
         }
     }
 
@@ -1592,5 +1663,129 @@ impl Party {
     /// verification ([`Party::send_output_macs_r`]) so global `(Delta_0, Delta_1, Delta_2)` stays 100% secret forever.
     pub fn send_output_macs(&mut self, y: &Au) {
         self.send_output_macs_r::<ring::Fp61>(&y.clone().into());
+    }
+}
+
+#[cfg(test)]
+mod unwrap_tests {
+    use super::*;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    /// Privacy falsifier for `unwrap_core` with `mx = Some(...)`:
+    /// Feed a fresh `Party::mul` output (which is 2-of-2 held by the previous call's evaluators `(d_next, a_next)`,
+    /// with `b_next` holding zero!) straight into `Party::trunc_mod_core(..., Some(&prod.m), P61, ..., None, P61)`
+    /// under the rotating dealer.
+    /// - Under the old raw handover (`raw_handover = true`), evaluator `a` recovers BOTH plaintext `prod` AND
+    ///   `Delta * prod` (leaking both the secret activation and the global MAC key `Delta`).
+    /// - Under the fixed padded handover (`raw_handover = false`), evaluator `a` sees uniformly masked value and
+    ///   MAC shares revealing zero information about `prod` or `Delta`, while the truncated output is exact.
+    #[test]
+    fn falsifier_unwrap_core_mac_handover_privacy() {
+        const XS: [i64; 4] = [13_579, -24_680, 99_991, 4_096];
+        const YS: [i64; 4] = [8_192, 16_384, -7_777, 12_345];
+        const SHIFT: u32 = 8;
+        const VB: u32 = 36;
+        const OFFSET: u64 = 1u64 << VB;
+        const SUB_AFTER: u64 = OFFSET >> SHIFT;
+
+        let expected_prod: Vec<u64> = XS.iter().zip(YS.iter()).map(|(&x, &y)| fp_from_i128(x as i128 * y as i128)).collect();
+        let expected_trunc: Vec<i128> = XS.iter().zip(YS.iter()).map(|(&x, &y)| (x as i128 * y as i128 + (1 << (SHIFT - 1))) >> SHIFT).collect();
+
+        for raw in [true, false] {
+            let (meshes, _clients) = Mesh::local_three().expect("local_three");
+            let hs: Vec<_> = meshes
+                .into_iter()
+                .map(|mesh| {
+                    std::thread::spawn(move || {
+                        let id = mesh.id;
+                        let pair: [[u8; 32]; 3] = std::array::from_fn(|j| if j == id { [0u8; 32] } else { [(id.min(j) * 5 + id.max(j)) as u8 + 19; 32] });
+                        let own = [id as u8 + 73; 32];
+                        let mut p = Party::new(mesh, pair, own);
+                        p.raw_handover = raw;
+                        let xv: Vec<u64> = XS.iter().map(|&v| if id == 0 { fp_from_i128(v as i128) } else { 0 }).collect();
+                        let yv: Vec<u64> = YS.iter().map(|&v| if id == 1 { fp_from_i128(v as i128) } else { 0 }).collect();
+                        let xa = p.auth3(&xv);
+                        let xb = p.auth3(&yv);
+                        // Rotating dealer: `mul` output is pair-held by `(d_trunc, a_trunc)` so `b_trunc` holds 0!
+                        let prod = p.mul(&xa, &xb);
+                        let prod_zero = prod.is_zero();
+                        let (out, d_trunc) = p.trunc_mod_core(&prod.v, Some(&prod.m), P61, OFFSET, SHIFT, true, VB - SHIFT + 1, SUB_AFTER, None, P61);
+                        p.flush();
+                        (id, d_trunc, prod_zero, out, p.dk, std::mem::take(&mut p.unwrap_views))
+                    })
+                })
+                .collect();
+
+            let res: Vec<_> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+            let d_trunc = res[0].1;
+            let a_trunc = (d_trunc + 1) % 3;
+            let b_trunc = (d_trunc + 2) % 3;
+            assert!(res[b_trunc].2, "precondition: fresh mul output must be zero at b_trunc={b_trunc} (2-of-2 held by d={d_trunc}, a={a_trunc})");
+
+            // Reconstruct global MAC key Delta = Delta_0 + Delta_1 + Delta_2 (only in test oracle).
+            let delta_part = |i: usize| res[(i + 1) % 3].4[i];
+            let delta = fp61_add(fp61_add(delta_part(0), delta_part(1)), delta_part(2));
+            let expected_mac: Vec<u64> = expected_prod.iter().map(|&v| fp61_mul(delta, v)).collect();
+
+            // Check evaluator `a`'s view of `d`'s handover.
+            assert_eq!(res[a_trunc].5.len(), 1, "evaluator a={a_trunc} must record exactly one unwrap view");
+            let (seen_v, seen_m) = &res[a_trunc].5[0];
+            let leaks_x = seen_v == &expected_prod;
+            let leaks_mac = seen_m == &expected_mac;
+            assert_eq!(leaks_x, raw, "raw={raw}: evaluator a leaks plaintext mul output x: {leaks_x}");
+            assert_eq!(leaks_mac, raw, "raw={raw}: evaluator a leaks Delta * x: {leaks_mac}");
+            if !raw {
+                // Verify zero elements accidentally match plaintext or MAC.
+                for i in 0..XS.len() {
+                    assert_ne!(seen_v[i], expected_prod[i], "padded view element {i} leaked plaintext");
+                    assert_ne!(seen_m[i], expected_mac[i], "padded view element {i} leaked MAC");
+                }
+            }
+
+            // Reconstruct truncated output shares and verify exactness (within 1 ULP probabilistic truncation).
+            for i in 0..XS.len() {
+                let sum = fp61_add(fp61_add(res[0].3[i], res[1].3[i]), res[2].3[i]);
+                let got = fp_signed(sum);
+                assert!((got - expected_trunc[i]).abs() <= 1, "raw={raw} elem {i}: got {got}, expected {}", expected_trunc[i]);
+            }
+        }
+    }
+
+    /// Tampering with the dealer's share in `unwrap_core` (`unwrap_open`) must be caught by the MAC check at `flush()`.
+    #[test]
+    fn unwrap_core_mac_rejects_tamper() {
+        const SHIFT: u32 = 8;
+        const VB: u32 = 30;
+        const OFFSET: u64 = 1u64 << VB;
+        const SUB_AFTER: u64 = OFFSET >> SHIFT;
+        let (meshes, _clients) = Mesh::local_three().expect("local_three");
+        let hs: Vec<_> = meshes
+            .into_iter()
+            .map(|mesh| {
+                std::thread::spawn(move || {
+                    let id = mesh.id;
+                    let pair: [[u8; 32]; 3] = std::array::from_fn(|j| if j == id { [0u8; 32] } else { [(id.min(j) * 7 + id.max(j)) as u8 + 31; 32] });
+                    let own = [id as u8 + 91; 32];
+                    let mut p = Party::new(mesh, pair, own);
+                    if id == 0 {
+                        p.tamper = Some("unwrap_open".into());
+                    }
+                    catch_unwind(AssertUnwindSafe(|| {
+                        let xv = if id == 0 { vec![fp_from_i128(123_456)] } else { vec![0] };
+                        let yv = if id == 1 { vec![fp_from_i128(65_432)] } else { vec![0] };
+                        let xa = p.auth3(&xv);
+                        let xb = p.auth3(&yv);
+                        let prod = p.mul(&xa, &xb);
+                        // call 3 -> dealer 0 fires `unwrap_open`
+                        let _ = p.trunc_mod_core(&prod.v, Some(&prod.m), P61, OFFSET, SHIFT, true, VB - SHIFT + 1, SUB_AFTER, None, P61);
+                        p.flush();
+                    }))
+                    .is_err()
+                })
+            })
+            .collect();
+        let aborted: Vec<bool> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+        // Both honest evaluators (1 and 2) MUST abort!
+        assert!(aborted[1] && aborted[2], "honest evaluators must abort on unwrap_open tamper: {aborted:?}");
     }
 }

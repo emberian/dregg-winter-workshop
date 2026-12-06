@@ -1,0 +1,19 @@
+[package]
+name = "bonsai-model"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0 OR MIT"
+description = "Reusable Ternary Bonsai 2.5 (2B/27B + MTP) model library with pluggable ProjectionBackend seam and constant-size recurrent GDN state"
+
+[dependencies]
+dark-3pc-core = { path = "../dark-3pc-core" }
+dark-nonlin = { path = "../dark-nonlin" }
+hfhss-benches = { path = "../../benches" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[features]
+default = []
+fault-injection = ["dark-3pc-core/fault-injection"]
+measure_stubs = ["dark-3pc-core/measure_stubs"]
