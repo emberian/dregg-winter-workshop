@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Confidential Ternary Bonsai 2.5 (`2B` / `27B`) rank-`r` LoRA fine-tuning engine:
-//! - [`m61`]: Mersenne-61 (`p = 2^61 - 1`) 3-party additive sharing, fixed-point precision contract
+//! - [`m61`]: Mersenne-61 (`p = 2^61 - 1`) `(t, N, e)` Shamir sharing with grief-repellent openings (hedged
+//!   quorum, `SCRAPE`, Berlekamp-Welch, blame / eviction), fixed-point precision contract
 //!   (`F = 18, S = 12, F_master = 30`), shared-mask matrix Beaver triples, and overflow-audited nonlinearities.
 //! - [`public_bwd`]: Self-adjoint Walsh-Hadamard (`H_512` / `H_1024`) + `g128` public-transpose GEMM backends:
 //!   [`ClearRefTrainBackend`], [`SprayedDropletTrainBackend`] (`DRGBRTH1` `M31` + `INT12` dynamic scaling +
@@ -36,15 +37,16 @@ pub use lora_optic::{
     MaskedAdapterPair,
 };
 pub use m61::{
-    m61_add, m61_dot, m61_inv, m61_mul, m61_reduce128, m61_sub, BitVecSh3, DetRng, MaskedMatrix, MpcCtx, MpcStats,
-    PartyState, PrecisionContract, Sh3, DEFAULT_FRAC_ACT, DEFAULT_FRAC_MASTER, DEFAULT_LOSS_SCALE_SHIFT, M61,
+    m61_add, m61_dot, m61_inv, m61_mul, m61_reduce128, m61_sub, BitWords, ByzantineAudit, Committee, DetRng,
+    FaultPlan, MaskedMatrix, MpcCtx, MpcStats, OpenKind, PrecisionContract, Sh, ShQ, SlashReceipt, MAX_HOLDERS,
+    DEFAULT_FRAC_ACT, DEFAULT_FRAC_MASTER, DEFAULT_LOSS_SCALE_SHIFT, M61,
     SIGNED_OFFSET,
 };
 pub use optim::{
     AdapterGradF64, AdapterGradM61, AdamWOracleF64, M61LoraOptimizer, M61OptimizerConfig,
 };
 pub use public_bwd::{
-    signed_fwht_adjoint_f64, signed_fwht_sh3, stacked_pair_bwd_m61, stacked_pair_fwd_m61, stacked_triple_bwd_m61,
+    signed_fwht_adjoint_f64, signed_fwht_sh, stacked_pair_bwd_m61, stacked_pair_fwd_m61, stacked_triple_bwd_m61,
     stacked_triple_fwd_m61, ClearRefTrainBackend, PackedFountainAudit, PackedFountainConfig,
     PackedFountainTrainBackend, PublicBackendStats, PublicDenseProj, PublicGemmTrainBackend, PublicTernaryProj,
     SingleKskMultiAStreamTrainBackend, SprayedConfig, SprayedDropletTrainBackend, StreamTamperMode,
@@ -550,8 +552,8 @@ mod tests {
         for scale_x in [1e-4, 1e-5, 0.0] {
             let x_f64: Vec<f64> = (0..d).map(|i| if i % 2 == 0 { scale_x } else { -scale_x }).collect();
             let dy_f64: Vec<f64> = (0..d).map(|i| ((i as f64) * 0.13 - 2.0) * 16.0).collect(); // loss-scaled cotangent!
-            let x_sh: Vec<Sh3> = x_f64.iter().map(|&v| ctx.share_f64(v, prec.frac_act)).collect();
-            let dy_sh: Vec<Sh3> = dy_f64.iter().map(|&v| ctx.share_f64(v, prec.frac_act)).collect();
+            let x_sh: Vec<Sh> = x_f64.iter().map(|&v| ctx.share_f64(v, prec.frac_act)).collect();
+            let dy_sh: Vec<Sh> = dy_f64.iter().map(|&v| ctx.share_f64(v, prec.frac_act)).collect();
 
             let (_, inv_sh) = rmsnorm_fwd_m61(&x_sh, &w, 1, d, eps, &mut ctx, prec.frac_act);
             let nonlin_before = ctx.stats.nonlin_evals;
@@ -641,13 +643,13 @@ mod tests {
         assert!(max_wy_s < 1e-12, "WY parallel state mismatch: {max_wy_s}");
 
         // Same alpha_t == 0 test in M61 shares: 0 overflows, 0 backward nonlinearities!
-        let q_sh: Vec<Sh3> = q.iter().map(|&x| ctx.share_f64(x, prec.frac_act)).collect();
-        let k_sh: Vec<Sh3> = k.iter().map(|&x| ctx.share_f64(x, prec.frac_act)).collect();
-        let v_sh: Vec<Sh3> = v.iter().map(|&x| ctx.share_f64(x, prec.frac_act)).collect();
-        let b_sh: Vec<Sh3> = beta.iter().map(|&x| ctx.share_f64(x, prec.frac_act)).collect();
-        let a_sh: Vec<Sh3> = alpha.iter().map(|&x| ctx.share_f64(x, prec.frac_act)).collect();
-        let sa_sh: Vec<Sh3> = sig_a.iter().map(|&x| ctx.share_f64(x, prec.frac_act)).collect();
-        let dc_sh: Vec<Sh3> = d_core.iter().map(|&x| ctx.share_f64(x, prec.frac_act)).collect();
+        let q_sh: Vec<Sh> = q.iter().map(|&x| ctx.share_f64(x, prec.frac_act)).collect();
+        let k_sh: Vec<Sh> = k.iter().map(|&x| ctx.share_f64(x, prec.frac_act)).collect();
+        let v_sh: Vec<Sh> = v.iter().map(|&x| ctx.share_f64(x, prec.frac_act)).collect();
+        let b_sh: Vec<Sh> = beta.iter().map(|&x| ctx.share_f64(x, prec.frac_act)).collect();
+        let a_sh: Vec<Sh> = alpha.iter().map(|&x| ctx.share_f64(x, prec.frac_act)).collect();
+        let sa_sh: Vec<Sh> = sig_a.iter().map(|&x| ctx.share_f64(x, prec.frac_act)).collect();
+        let dc_sh: Vec<Sh> = d_core.iter().map(|&x| ctx.share_f64(x, prec.frac_act)).collect();
         let (core_sh, cache_sh) = gdn_recurrence_fwd_m61(&q_sh, &k_sh, &v_sh, &b_sh, &a_sh, &sa_sh, g, &mut ctx, prec.frac_act);
         let nl0 = ctx.stats.nonlin_evals;
         let vjp_sh = gdn_recurrence_vjp_m61(&q_sh, &k_sh, &v_sh, &cache_sh, &a_log, &dc_sh, g, &mut ctx, prec.frac_act);
@@ -683,8 +685,8 @@ mod tests {
             // Also verify M61 ClearRef matches f64 oracle for H_512 & H_1024!
             let mut ctx = MpcCtx::new(0xD00D + hb as u64, 18);
             let mut backend = ClearRefTrainBackend::new();
-            let x_sh: Vec<Sh3> = x.iter().map(|&v| ctx.share_f64(v, 18)).collect();
-            let g_sh: Vec<Sh3> = g.iter().map(|&v| ctx.share_f64(v, 18)).collect();
+            let x_sh: Vec<Sh> = x.iter().map(|&v| ctx.share_f64(v, 18)).collect();
+            let g_sh: Vec<Sh> = g.iter().map(|&v| ctx.share_f64(v, 18)).collect();
             let y_sh = proj.fwd_m61(&x_sh, b, &mut ctx, 18, &mut backend).unwrap();
             let dx_sh = proj.bwd_m61(&g_sh, b, &mut ctx, 18, 0, &mut backend).unwrap();
             let y_got: Vec<f64> = y_sh.iter().map(|&s| ctx.open_f64(s, 18)).collect();
@@ -990,17 +992,17 @@ mod tests {
             assert!((ex - want_ex).abs() < 5e-4, "exp_neg({z}): {ex} vs {want_ex}");
         }
 
-        // 4. Share-domain M61 -> 3-party M31 -> per-party DRGBRTH1 spray -> M61 exact integer roundtrip!
+        // 4. Share-domain M61 -> Shamir (P31_A, P31_B) -> per-holder DRGBRTH1 spray -> M61 exact integer roundtrip!
         let (b, k, n) = (4usize, 16usize, 8usize);
         let x_int: Vec<i64> = (0..b * k).map(|i| ((i * 13) % 41) as i64 - 20).collect();
         let w_int: Vec<i32> = (0..k * n).map(|i| ((i * 7) % 3) as i32 - 1).collect();
-        let x_sh: Vec<Sh3> = x_int.iter().map(|&v| ctx.share_int(v as i128)).collect();
+        let x_sh: Vec<Sh> = x_int.iter().map(|&v| ctx.share_int(v as i128)).collect();
         let mut spray_cfg = SprayedConfig::deterministic_for_test(0xABCD);
         spray_cfg.ramp_t = 2;
         spray_cfg.drop_rate = 0.2;
         spray_cfg.byzantine_rate = 0.1;
         let mut spray = SprayedDropletTrainBackend::new(spray_cfg);
-        // 2-prime CRT achieves pub_shift = 0 => exact integer recovery through 3-party (P31_A, P31_B) spray!
+        // 2-prime CRT achieves pub_shift = 0 => exact integer recovery through per-holder (P31_A, P31_B) spray!
         let y_sh = spray.public_gemm_m61(7, &x_sh, &w_int, b, k, n, &mut ctx, 18, 8).unwrap();
         assert_eq!(spray.last_pub_shift, 0);
         for r in 0..b {
@@ -1011,7 +1013,7 @@ mod tests {
             }
         }
         assert_eq!(ctx.audit_overflow_count(), 0);
-        println!("[T8 Primitives] exact masked trunc, bit_decompose, oblivious splines/NR, and 3-party M61<->CRT2 spray verified!");
+        println!("[T8 Primitives] exact masked trunc, bit_decompose, oblivious splines/NR, and per-holder M61<->CRT2 spray verified!");
     }
 
     // -----------------------------------------------------------------------------------------------------
@@ -1029,7 +1031,7 @@ mod tests {
         let x_int: Vec<i64> = (0..b * k).map(|i| ((i * 7) % 19) as i64 - 9).collect();
         let w_int: Vec<i32> = (0..k * n_cols).map(|i| ((i * 11) % 3) as i32 - 1).collect();
         let mut ctx = MpcCtx::new(0x9002, 18);
-        let x_sh: Vec<Sh3> = x_int.iter().map(|&v| ctx.share_int(v as i128)).collect();
+        let x_sh: Vec<Sh> = x_int.iter().map(|&v| ctx.share_int(v as i128)).collect();
 
         for mode in [
             StreamTamperMode::OracleA1OneZeroRest,
@@ -1114,7 +1116,7 @@ mod tests {
         let xm: Vec<i64> = (0..bm * km).map(|_| rng.below(4096) as i64 - 2048).collect();
         let wm: Vec<i32> = (0..km * nm).map(|_| (rng.below(3) as i32 - 1) * 127).collect();
         let mut ctx2048 = MpcCtx::new(0x2048_1111, 18);
-        let xm_sh: Vec<Sh3> = xm.iter().map(|&v| ctx2048.share_int(v as i128)).collect();
+        let xm_sh: Vec<Sh> = xm.iter().map(|&v| ctx2048.share_int(v as i128)).collect();
         let ym_sh = be2048.public_gemm_m61(2050, &xm_sh, &wm, bm, km, nm, &mut ctx2048, 18, 12).unwrap();
         assert!(be2048.last_delta_bits >= 25);
         for j in 0..nm {
@@ -1126,10 +1128,8 @@ mod tests {
         let half_qs = ((Q_STREAM - 1) / 2) as i64;
         for &z_edge in &[0i64, 1, -1, half_qs, -half_qs, half_qs - 1, -half_qs + 1] {
             let zq = (z_edge as i128).rem_euclid(Q_STREAM as i128) as u64;
-            let s0 = rng.below(Q_STREAM);
-            let s1 = rng.below(Q_STREAM);
-            let s2 = (zq + 2 * Q_STREAM - s0 - s1) % Q_STREAM;
-            let lifted = ctx2048.convert_q_stream_to_m61([s0, s1, s2], Q_STREAM);
+            let z_sh = ctx2048.share_mod_q(zq, Q_STREAM);
+            let lifted = ctx2048.convert_q_stream_to_m61(z_sh, Q_STREAM);
             assert_eq!(ctx2048.open_raw(lifted), z_edge);
         }
         assert_eq!(ctx2048.audit_overflow_count(), 0);
@@ -1163,12 +1163,12 @@ mod tests {
         cfg.byzantine_rate = 0.10;
         let mut spray = SprayedDropletTrainBackend::new(cfg);
         let mut ctx = MpcCtx::new(0xC27B_0001, 18);
-        let x_sh: Vec<Sh3> = x_int.iter().map(|&v| ctx.share_int(v as i128)).collect();
+        let x_sh: Vec<Sh> = x_int.iter().map(|&v| ctx.share_int(v as i128)).collect();
 
         // pub_mag_bits = 26 <= avail_bits (35) => pub_shift == 0 (ZERO input pre-truncation loss!)
         let y_sh = spray.public_gemm_m61(34816, &x_sh, &w_int, b, k, n, &mut ctx, 18, 26).unwrap();
         assert_eq!(spray.last_pub_shift, 0, "2-prime CRT must run 27B K=34816 g128 lq=127 at pub_shift == 0!");
-        assert_eq!(spray.fleet_ids_dispatched, [1, 2, 3], "custodians must spray to strictly disjoint worker fleets");
+        assert_eq!(spray.fleet_ids_dispatched, vec![1, 2, 3], "holders must spray to strictly disjoint worker fleets");
         assert_eq!(spray.stats.spray_honest_blamed, 0);
         for r in 0..b {
             for j in 0..n {
@@ -1215,8 +1215,8 @@ mod tests {
                 let dx_ref = rmsnorm_vjp_f64(&x_f64, &w, &inv_ref, &dy_f64, 1, d);
 
                 let mut ctx = MpcCtx::new(0x5120 + (rms * 10.0) as u64, fa);
-                let x_sh: Vec<Sh3> = x_f64.iter().map(|&v| ctx.share_f64(v, fa)).collect();
-                let dy_sh: Vec<Sh3> = dy_f64.iter().map(|&v| ctx.share_f64(v, fa)).collect();
+                let x_sh: Vec<Sh> = x_f64.iter().map(|&v| ctx.share_f64(v, fa)).collect();
+                let dy_sh: Vec<Sh> = dy_f64.iter().map(|&v| ctx.share_f64(v, fa)).collect();
                 let (y_sh, inv_sh) = rmsnorm_fwd_m61(&x_sh, &w, 1, d, 1e-5, &mut ctx, fa);
                 let dx_sh = rmsnorm_vjp_m61(&x_sh, &w, &inv_sh, &dy_sh, 1, d, &mut ctx, fa);
 
@@ -1342,13 +1342,13 @@ mod tests {
             let vjp_ref = gdn_recurrence_vjp_f64(&q, &k, &v, &cache_ref, &a_log, &d_core, g);
 
             let mut ctx = MpcCtx::new(0x6D128, fa);
-            let q_sh: Vec<Sh3> = q.iter().map(|&x| ctx.share_f64(x, fa)).collect();
-            let k_sh: Vec<Sh3> = k.iter().map(|&x| ctx.share_f64(x, fa)).collect();
-            let v_sh: Vec<Sh3> = v.iter().map(|&x| ctx.share_f64(x, fa)).collect();
-            let b_sh: Vec<Sh3> = beta.iter().map(|&x| ctx.share_f64(x, fa)).collect();
-            let a_sh: Vec<Sh3> = alpha.iter().map(|&x| ctx.share_f64(x, fa)).collect();
-            let sa_sh: Vec<Sh3> = sig_a.iter().map(|&x| ctx.share_f64(x, fa)).collect();
-            let dc_sh: Vec<Sh3> = d_core.iter().map(|&x| ctx.share_f64(x, fa)).collect();
+            let q_sh: Vec<Sh> = q.iter().map(|&x| ctx.share_f64(x, fa)).collect();
+            let k_sh: Vec<Sh> = k.iter().map(|&x| ctx.share_f64(x, fa)).collect();
+            let v_sh: Vec<Sh> = v.iter().map(|&x| ctx.share_f64(x, fa)).collect();
+            let b_sh: Vec<Sh> = beta.iter().map(|&x| ctx.share_f64(x, fa)).collect();
+            let a_sh: Vec<Sh> = alpha.iter().map(|&x| ctx.share_f64(x, fa)).collect();
+            let sa_sh: Vec<Sh> = sig_a.iter().map(|&x| ctx.share_f64(x, fa)).collect();
+            let dc_sh: Vec<Sh> = d_core.iter().map(|&x| ctx.share_f64(x, fa)).collect();
             let (_core_sh, cache_sh) = gdn_recurrence_fwd_m61(&q_sh, &k_sh, &v_sh, &b_sh, &a_sh, &sa_sh, g, &mut ctx, fa);
             let vjp_sh = gdn_recurrence_vjp_m61(&q_sh, &k_sh, &v_sh, &cache_sh, &a_log, &dc_sh, g, &mut ctx, fa);
             assert_eq!(ctx.audit_overflow_count(), 0, "27B GDN VJP hd=128 must have 0 overflows");
@@ -1373,7 +1373,7 @@ mod tests {
             let logits_f64: Vec<f64> = (0..vocab).map(|v| ((v % 97) as f64 - 48.0) * 0.005).collect();
             let targets = [12_345usize];
             let (loss_ref, dlog_ref) = cross_entropy_fwd_bwd_f64(&logits_f64, &targets, vocab, prec.loss_scale_f64());
-            let logits_sh: Vec<Sh3> = logits_f64.iter().map(|&x| ctx.share_f64(x, fa)).collect();
+            let logits_sh: Vec<Sh> = logits_f64.iter().map(|&x| ctx.share_f64(x, fa)).collect();
             let (loss_sh, dlog_sh) =
                 cross_entropy_fwd_bwd_m61(&logits_sh, &targets, vocab, prec.loss_scale_f64(), &mut ctx, fa);
             assert_eq!(ctx.audit_overflow_count(), 0, "V=248,320 cross-entropy must have 0 overflows");
@@ -1427,7 +1427,7 @@ mod tests {
                 let sh = ctx.share_int(x);
                 for q in [P31_A as u64, P31_B as u64, Q_STREAM] {
                     let shares_q = ctx.convert_m61_to_mod_q(sh, q);
-                    let sum_q = ((shares_q[0] as u128 + shares_q[1] as u128 + shares_q[2] as u128) % q as u128) as u64;
+                    let sum_q = ctx.open_mod_q_client(&shares_q, q);
                     let want_q = x.rem_euclid(q as i128) as u64;
                     assert_eq!(sum_q, want_q, "convert_m61_to_mod_q mismatch x={x} q={q}");
                 }
@@ -1437,10 +1437,8 @@ mod tests {
             let max31 = (1i64 << 30) - 1;
             for &y in &[0i64, 1, -1, max31, -max31] {
                 let yq = (y as i128).rem_euclid(P31_A as i128) as u64;
-                let s0 = rng.below(P31_A as u64);
-                let s1 = rng.below(P31_A as u64);
-                let s2 = (yq + 2 * P31_A as u64 - s0 - s1) % P31_A as u64;
-                let lifted = ctx.convert_m31_to_m61([s0, s1, s2]);
+                let y_sh = ctx.share_mod_q(yq, P31_A as u64);
+                let lifted = ctx.convert_m31_to_m61(y_sh);
                 assert_eq!(ctx.open_raw(lifted), y, "convert_m31_to_m61 sign flip at y={y}");
             }
             assert_eq!(ctx.audit_overflow_count(), 0);
@@ -1528,8 +1526,8 @@ mod tests {
                 let dx_ref = proj.bwd_f64(&g, b);
 
                 let mut ctx = MpcCtx::new(0xF002 + hb as u64, 18);
-                let x_sh: Vec<Sh3> = x.iter().map(|&v| ctx.share_f64(v, 18)).collect();
-                let g_sh: Vec<Sh3> = g.iter().map(|&v| ctx.share_f64(v, 18)).collect();
+                let x_sh: Vec<Sh> = x.iter().map(|&v| ctx.share_f64(v, 18)).collect();
+                let g_sh: Vec<Sh> = g.iter().map(|&v| ctx.share_f64(v, 18)).collect();
 
                 let y_sh = proj.fwd_m61(&x_sh, b, &mut ctx, 18, &mut pf_be).unwrap();
                 let dx_sh = proj.bwd_m61(&g_sh, b, &mut ctx, 18, 0, &mut pf_be).unwrap();
@@ -1552,7 +1550,7 @@ mod tests {
             let x_int: Vec<i64> = (0..bw * kw).map(|i| ((i as i64) * 37 % 4096) - 2048).collect();
             let w_int: Vec<i32> = (0..kw * nw).map(|i| (((i % 3) as i32) - 1) * 200).collect(); // |w| = 200 > 127!
             let mut ctx_ex = MpcCtx::new(0xF003, 18);
-            let x_ex_sh: Vec<Sh3> = x_int.iter().map(|&v| ctx_ex.share_int(v as i128)).collect();
+            let x_ex_sh: Vec<Sh> = x_int.iter().map(|&v| ctx_ex.share_int(v as i128)).collect();
             let mut clear_be = ClearRefTrainBackend::new();
             let y_clear = clear_be.public_gemm_m61(777, &x_ex_sh, &w_int, bw, kw, nw, &mut ctx_ex, 18, 12).unwrap();
             let y_pf = pf_be.public_gemm_m61(777, &x_ex_sh, &w_int, bw, kw, nw, &mut ctx_ex, 18, 12).unwrap();
@@ -1733,7 +1731,7 @@ mod tests {
                 if i % 2 == 0 { v } else { -v }
             })
             .collect();
-        let sh: Vec<Sh3> = vals.iter().map(|&v| ctx.share_int(v as i128)).collect();
+        let sh: Vec<Sh> = vals.iter().map(|&v| ctx.share_int(v as i128)).collect();
 
         // 1. Exact batched truncation: 9 rounds and 202 B/element/party for the WHOLE batch.
         for &shift in &[1u32, 18, 30, 56] {
@@ -1760,8 +1758,8 @@ mod tests {
             }
         }
         let small: Vec<i64> = vals.iter().map(|&v| v >> 2).collect();
-        let a: Vec<Sh3> = small[..n / 2].iter().map(|&v| ctx.share_int(v as i128)).collect();
-        let b: Vec<Sh3> = small[n / 2..].iter().map(|&v| ctx.share_int(v as i128)).collect();
+        let a: Vec<Sh> = small[..n / 2].iter().map(|&v| ctx.share_int(v as i128)).collect();
+        let b: Vec<Sh> = small[n / 2..].iter().map(|&v| ctx.share_int(v as i128)).collect();
         let before = ctx.stats.clone();
         let mx = ctx.max_m61_slice(&a, &b);
         assert_eq!(ctx.stats.delta_since(&before).rounds, 10);
@@ -1770,7 +1768,7 @@ mod tests {
         }
         // Ragged row maxima: ceil(log2(max_len)) batched max levels for ALL rows together.
         let row_lens = [1usize, 2, 3, 7, 64, 100, 300, 23];
-        let flat: Vec<Sh3> = small[..row_lens.iter().sum::<usize>()].iter().map(|&v| ctx.share_int(v as i128)).collect();
+        let flat: Vec<Sh> = small[..row_lens.iter().sum::<usize>()].iter().map(|&v| ctx.share_int(v as i128)).collect();
         let before = ctx.stats.clone();
         let row_mx = ctx.max_rows_m61(&flat, &row_lens);
         assert_eq!(ctx.stats.delta_since(&before).rounds, 10 * 9, "300-wide rows need 9 tournament levels");
@@ -1803,19 +1801,13 @@ mod tests {
 
         // 4. Unsigned Z_q -> M61 lift: 1 opening + ceil(log2(32)) = 5 Kogge-Stone + 1 B2A = 7 rounds per batch.
         let q = (1u64 << 31) - 1;
-        let us: Vec<[u64; 3]> = (0..256)
-            .map(|_| {
-                let u = rng.below(q);
-                let s0 = rng.below(q);
-                let s1 = rng.below(q);
-                [s0, s1, (u + 2 * q - s0 - s1) % q]
-            })
-            .collect();
+        let u_vals: Vec<u64> = (0..256).map(|_| rng.below(q)).collect();
+        let us: Vec<ShQ> = u_vals.iter().map(|&u| ctx.share_mod_q(u, q)).collect();
         let before = ctx.stats.clone();
         let lifted = ctx.convert_unsigned_mod_q_to_m61_slice(&us, q);
         assert_eq!(ctx.stats.delta_since(&before).rounds, 7);
-        for (u, &l) in us.iter().zip(&lifted) {
-            assert_eq!(ctx.open_u64(l), (u[0] + u[1] + u[2]) % q);
+        for (&u, &l) in u_vals.iter().zip(&lifted) {
+            assert_eq!(ctx.open_u64(l), u);
         }
 
         // 5. Round depth of a batched layer is independent of its width (D = 320 vs 27B D = 5120, both 5 * 2^k).
@@ -1823,7 +1815,7 @@ mod tests {
             let mut c = MpcCtx::new(0x5120, 18);
             let mut r = DetRng::new(d as u64);
             let w: Vec<f64> = (0..d).map(|i| 0.8 + 0.4 * ((i % 17) as f64 / 16.0)).collect();
-            let x: Vec<Sh3> = (0..2 * d).map(|_| c.share_f64(r.normal_f64(), 18)).collect();
+            let x: Vec<Sh> = (0..2 * d).map(|_| c.share_f64(r.normal_f64(), 18)).collect();
             let before = c.stats.rounds;
             let _ = rmsnorm_fwd_m61(&x, &w, 2, d, 1e-5, &mut c, 18);
             assert_eq!(c.audit_overflow_count(), 0);
@@ -1833,5 +1825,249 @@ mod tests {
         assert_eq!(r320, r5120, "RMSNorm round depth must not grow with width");
         assert!(r5120 < 260, "RMSNorm forward rounds {r5120}");
         println!("[T13 Packed] trunc 9 rounds/202 B, decomp 9, max 10, 1-round trunc mean {mean:.4} vs {exact:.4}, RMSNorm fwd {r5120} rounds at D=320 and D=5120");
+    }
+    // -----------------------------------------------------------------------------------------------------
+    // Test 14: (t, N, e) = (3, 13, 2) Native Fountain LoRA Training Under 2 Liars + 2 Dead + 2 Stragglers
+    // -----------------------------------------------------------------------------------------------------
+    #[test]
+    fn native_fountain_t3_n13_e2_liars_dead_stragglers_lora_adamw_bit_identical() {
+        let cfg = hybrid_micro_config();
+        let base = BonsaiBaseTrunk::random(cfg.clone(), 4, 0xA131);
+        let loras_init = init_loras_f64(&cfg, LoraProfile::AllLinear, 4, 0xA132);
+        let ds = synth_dataset(cfg.vocab_size, 1, 1, 8, 0xA133);
+        let mbs: Vec<(&[usize], &[usize])> = ds.iter().map(|(x, y)| (x.as_slice(), y.as_slice())).collect();
+        let steps = 10usize;
+        let prec = PrecisionContract::default();
+
+        let mut loras_oracle = loras_init.clone();
+        let mut opt_oracle = {
+            let refs: Vec<&LoraAdapterF64> = loras_oracle.iter().flat_map(|l| l.active_refs()).collect();
+            AdamWOracleF64::new(&refs, 8e-3, 0.01)
+        };
+        let mut losses_f64 = Vec::with_capacity(steps);
+        for _ in 0..steps {
+            let (loss, grads) = forward_backward_f64(&base, &loras_oracle, &mbs, 1, 8, 4);
+            losses_f64.push(loss);
+            let mut muts: Vec<&mut LoraAdapterF64> = loras_oracle.iter_mut().flat_map(|l| l.active_muts()).collect();
+            let grefs: Vec<&AdapterGradF64> = grads.iter().flat_map(|g| g.active_refs()).collect();
+            opt_oracle.step_adapters(&mut muts, &grefs);
+        }
+
+        let pf_backend = || {
+            let mut pf_cfg = PackedFountainConfig::deterministic_for_test(0xA134, StreamParams::insecure_test(64), 32, 8, 4);
+            pf_cfg.shamir_dropouts = 2;
+            pf_cfg.shamir_liars = 2;
+            pf_cfg.shamir_liar_stride = 31;
+            PackedFountainTrainBackend::new(pf_cfg).unwrap()
+        };
+        let train = |ctx: &mut MpcCtx, steps: usize| -> (Vec<f64>, PackedFountainTrainBackend) {
+            let mut be = pf_backend();
+            let mut loras: Vec<LayerLoraM61> =
+                loras_init.iter().map(|ll| LayerLoraM61::from_f64(ll, ctx, prec.frac_master)).collect();
+            let mut opt = {
+                let refs: Vec<&LoraAdapterM61> = loras.iter().flat_map(|l| l.active_refs()).collect();
+                M61LoraOptimizer::new(M61OptimizerConfig::adamw(8e-3, 0.01), prec, &refs, ctx)
+            };
+            let mut losses = Vec::with_capacity(steps);
+            for _ in 0..steps {
+                let out = forward_backward_m61(
+                    &base,
+                    &loras,
+                    &mbs,
+                    1,
+                    8,
+                    4,
+                    prec,
+                    CheckpointStrategy::ResidualPairB2,
+                    ctx,
+                    &mut be,
+                )
+                .unwrap();
+                losses.push(ctx.open_f64(out.loss_sh, prec.frac_act));
+                let mut muts: Vec<&mut LoraAdapterM61> = loras.iter_mut().flat_map(|l| l.active_muts()).collect();
+                let grefs: Vec<&AdapterGradM61> = out.grads.iter().flat_map(|g| g.active_refs()).collect();
+                opt.step_adapters(&mut muts, &grefs, ctx);
+            }
+            (losses, be)
+        };
+
+        // Clean (1, 3, 0) reference run.
+        let mut ctx3 = MpcCtx::new(0xA135, prec.frac_act);
+        let (losses3, _) = train(&mut ctx3, steps);
+        assert_eq!(ctx3.byzantine_audit().values_corrected, 0);
+
+        // (3, 13, 2): 7 vendors (<= 2 holders each, so a whole vendor turning Byzantine is still corrected in-band),
+        // holders 4 and 9 dead, 0 and 7 ten times slower, 2 and 11 lying on 3% of EVERY kind of value they send.
+        let vendors = vec![0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6];
+        let committee = Committee::new(3, 13, 2).unwrap().with_vendors(vendors, 2).unwrap();
+        assert!(committee.vendor_compromise_corrected());
+        assert_eq!(committee.max_stragglers(), 5);
+        assert!(Committee::new(3, 13, 2).unwrap().with_vendors(vec![0; 13], 3).is_err(), "one vendor > t holders");
+        assert!(Committee::new(3, 10, 4).is_err(), "N < t + 1 + 2e");
+        let faults = FaultPlan {
+            dead: vec![4, 9],
+            slow: vec![0, 7],
+            liars: vec![2, 11],
+            lie_per_mille: 30,
+            lie_kinds: OpenKind::ALL,
+            evict_blamed: false,
+            seed: 0xA136,
+        };
+        let mut bad_faults = faults.clone();
+        bad_faults.liars = vec![1, 2, 11];
+        assert!(MpcCtx::with_committee(1, prec.frac_act, committee.clone(), bad_faults).is_err(), "3 liars > e");
+        let mut ctx13 = MpcCtx::with_committee(0xA137, prec.frac_act, committee.clone(), faults.clone()).unwrap();
+        let (losses13, be13) = train(&mut ctx13, steps);
+
+        // Every opened loss is bit-identical to the clean 3-party run: zero aborts, zero retries, zero drift.
+        assert_eq!(losses13, losses3, "(3, 13, 2) Byzantine training must be bit-identical to the clean (1, 3, 0) run");
+        let gap = (losses13[steps - 1] - losses_f64[steps - 1]).abs();
+        assert!(gap < 0.002, "final loss {:.5} vs f64 oracle {:.5} (gap {gap:.6})", losses13[steps - 1], losses_f64[steps - 1]);
+        assert!(losses13[steps - 1] < losses13[0] - 0.2, "loss must converge: {:.4} -> {:.4}", losses13[0], losses13[steps - 1]);
+        assert_eq!(ctx13.audit_overflow_count(), 0);
+
+        let a = ctx13.byzantine_audit().clone();
+        assert_eq!(a.blamed_holders, vec![2, 11], "exactly the two liars are blamed");
+        assert!(a.evicted.is_empty());
+        for kind in [OpenKind::Beaver, OpenKind::MatrixMask, OpenKind::MaskedSum, OpenKind::BinaryAnd, OpenKind::B2a, OpenKind::Conversion] {
+            assert!(a.lies_by_kind[kind as usize] > 0, "liars must strike {kind:?} openings");
+            assert!(a.corrected_by_kind[kind as usize] > 0, "{kind:?} openings must be corrected in-band");
+        }
+        assert!(a.values_corrected > 0 && a.values_corrected <= a.lies_injected);
+        assert!(a.slash_receipts.iter().all(|r| r.holder == 2 || r.holder == 11));
+        assert!(a.slash_receipts.iter().all(|r| r.sent != r.expected));
+        assert_eq!(a.dead_skipped, 2 * a.openings, "both dead holders skipped on every opening");
+        assert_eq!(a.stragglers_skipped, 3 * a.openings, "11 live holders, quorum t + 1 + 2e = 8");
+        assert!(a.hedged_latency_us * 3 < a.wait_all_latency_us, "hedged quorum must not wait on the 10x stragglers");
+        assert_eq!(a.checked_openings, a.openings, "every opening runs SCRAPE / syndrome checks");
+        assert_eq!(be13.audit.shamir_honest_blamed, 0);
+        assert!(be13.audit.masked_input_conversions > 0 && be13.audit.masked_output_conversions > 0);
+
+        // Eviction: liars lying on every value are blamed on their first opening, slashed, and excluded; the quorum
+        // then shrinks to t + 1 + 2 (e - evicted) and the step still matches the clean run bit for bit.
+        let mut evict_faults = faults;
+        evict_faults.lie_per_mille = 1000;
+        evict_faults.evict_blamed = true;
+        let mut ctx_ev = MpcCtx::with_committee(0xA138, prec.frac_act, committee, evict_faults).unwrap();
+        let (losses_ev, _) = train(&mut ctx_ev, 1);
+        assert_eq!(losses_ev[0], losses3[0]);
+        let ev = ctx_ev.byzantine_audit();
+        assert_eq!(ev.blamed_holders, vec![2, 11]);
+        assert_eq!(ev.evicted, vec![2, 11]);
+        assert!(ev.slash_receipts.iter().any(|r| r.holder == 2) && ev.slash_receipts.iter().any(|r| r.holder == 11));
+        println!(
+            "[T14 (3,13,2)] loss {:.4}->{:.4} (f64 {:.4}, gap {gap:.6}) bit-identical to (1,3,0) | openings={} corrected={} lies={} by_kind={:?} | stragglers_skipped={} dead_skipped={} hedged/wait-all latency={}/{} us | receipts={}",
+            losses13[0],
+            losses13[steps - 1],
+            losses_f64[steps - 1],
+            a.openings,
+            a.values_corrected,
+            a.lies_injected,
+            a.corrected_by_kind,
+            a.stragglers_skipped,
+            a.dead_skipped,
+            a.hedged_latency_us,
+            a.wait_all_latency_us,
+            a.slash_receipts.len(),
+        );
+    }
+    // -----------------------------------------------------------------------------------------------------
+    // Test 15: (3, 13, 2) Primitives, Z_q Conversions, Sprayed & Split-Key RLWE Backends Under Heavy Lying
+    // -----------------------------------------------------------------------------------------------------
+    #[test]
+    fn tn_e_primitives_and_backends_exact_under_liars_on_every_kind() {
+        let committee = Committee::new(3, 13, 2).unwrap();
+        let faults = FaultPlan {
+            dead: vec![5],
+            slow: vec![1],
+            liars: vec![3, 12],
+            lie_per_mille: 300,
+            lie_kinds: OpenKind::ALL,
+            evict_blamed: false,
+            seed: 0xB0B,
+        };
+        let mut ctx = MpcCtx::with_committee(0xB0C, 18, committee.clone(), faults).unwrap();
+        let mut ctx3 = MpcCtx::new(0xB0D, 18);
+        let mut rng = DetRng::new(0xB0E);
+        let vals: Vec<i64> = (0..400).map(|i| {
+            let v = (rng.next_u64() >> (64 - 40)) as i64;
+            if i % 2 == 0 { v } else { -v }
+        }).collect();
+        let xs: Vec<Sh> = vals.iter().map(|&v| ctx.share_int(v as i128)).collect();
+        let xs3: Vec<Sh> = vals.iter().map(|&v| ctx3.share_int(v as i128)).collect();
+
+        let tr = ctx.trunc_slice(&xs, 13);
+        for (&v, &t) in vals.iter().zip(&tr) {
+            assert_eq!(ctx.open_raw(t), (v + (1 << 12)).div_euclid(1 << 13));
+        }
+        let ys: Vec<Sh> = xs.iter().rev().copied().collect();
+        let lt = ctx.lt_m61_slice(&xs, &ys);
+        for (i, &l) in lt.iter().enumerate() {
+            assert_eq!(ctx.open_raw(l), (vals[i] < vals[vals.len() - 1 - i]) as i64);
+        }
+        let bits = ctx.bit_decompose_slice(&xs[..8], SIGNED_OFFSET, 61);
+        for (e, &v) in vals[..8].iter().enumerate() {
+            let off = (v as i128 + SIGNED_OFFSET as i128) as u64;
+            for j in 0..61 {
+                assert_eq!(ctx.open_raw(bits[e * 61 + j]) as u64, (off >> j) & 1);
+            }
+        }
+        // Nonlinearities are deterministic exact protocols: bit-identical to the clean 3-party committee.
+        let pos: Vec<Sh> = (0..64).map(|i| ctx.share_f64(0.05 + i as f64 * 0.37, 18)).collect();
+        let pos3: Vec<Sh> = (0..64).map(|i| ctx3.share_f64(0.05 + i as f64 * 0.37, 18)).collect();
+        let sig: Vec<Sh> = (0..64).map(|i| ctx.share_f64(-9.0 + i as f64 * 0.29, 18)).collect();
+        let sig3: Vec<Sh> = (0..64).map(|i| ctx3.share_f64(-9.0 + i as f64 * 0.29, 18)).collect();
+        let open_all = |c: &MpcCtx, v: &[Sh]| -> Vec<i64> { v.iter().map(|&s| c.open_raw(s)).collect() };
+        let r13 = ctx.inv_sqrt_m61_scaled_slice(&pos, 18, 18);
+        let r3 = ctx3.inv_sqrt_m61_scaled_slice(&pos3, 18, 18);
+        assert_eq!(open_all(&ctx, &r13), open_all(&ctx3, &r3));
+        let r13 = ctx.recip_m61_scaled_slice(&pos, 18, 18);
+        let r3 = ctx3.recip_m61_scaled_slice(&pos3, 18, 18);
+        assert_eq!(open_all(&ctx, &r13), open_all(&ctx3, &r3));
+        let r13 = ctx.sigmoid_m61_slice(&sig, 18);
+        let r3 = ctx3.sigmoid_m61_slice(&sig3, 18);
+        assert_eq!(open_all(&ctx, &r13), open_all(&ctx3, &r3));
+        let r13 = ctx.max_rows_m61(&xs[..60], &[20, 25, 15]);
+        let r3 = ctx3.max_rows_m61(&xs3[..60], &[20, 25, 15]);
+        assert_eq!(open_all(&ctx, &r13), open_all(&ctx3, &r3));
+
+        // M61 <-> Z_q conversions (ModQ openings) and the 2-prime CRT lift.
+        let small: Vec<Sh> = vals.iter().take(64).map(|&v| ctx.share_int((v >> 12) as i128)).collect();
+        let limbs = ctx.convert_m61_to_mod_qs_slice(&small, &[P31_A as u64, P31_B as u64]);
+        for (i, &v) in vals.iter().take(64).enumerate() {
+            let y = (v >> 12) as i128;
+            assert_eq!(ctx.open_mod_q_client(&limbs[0][i], P31_A as u64), y.rem_euclid(P31_A as i128) as u64);
+        }
+        let back = ctx.convert_crt2_to_m61_slice(&limbs[0], P31_A as u64, &limbs[1], P31_B as u64, INV_P31_A_MOD_P31_B);
+        for (i, &v) in vals.iter().take(64).enumerate() {
+            assert_eq!(ctx.open_raw(back[i]), v >> 12);
+        }
+
+        // Public GEMM backends over the 13-holder committee: per-holder sprays and Shamir-shared RLWE split key.
+        let (b, k, n) = (2usize, 64usize, 16usize);
+        let x_int: Vec<i64> = (0..b * k).map(|i| ((i * 29) % 301) as i64 - 150).collect();
+        let w_int: Vec<i32> = (0..k * n).map(|i| ((i * 7) % 3) as i32 - 1).collect();
+        let x_sh: Vec<Sh> = x_int.iter().map(|&v| ctx.share_int(v as i128)).collect();
+        let want: Vec<i64> =
+            (0..b * n).map(|idx| (0..k).map(|c| x_int[(idx / n) * k + c] * w_int[c * n + idx % n] as i64).sum()).collect();
+        let mut spray = SprayedDropletTrainBackend::new(SprayedConfig::deterministic_for_test(0xB0F));
+        let y = spray.public_gemm_m61(1, &x_sh, &w_int, b, k, n, &mut ctx, 18, 9).unwrap();
+        assert_eq!(open_all(&ctx, &y), want);
+        assert_eq!(spray.fleet_ids_dispatched, (1..=13).collect::<Vec<u64>>(), "13 holders, 13 disjoint fleets");
+        let mut stream = SingleKskMultiAStreamTrainBackend::new_for_committee(StreamParams::insecure_test(64), 0xB10, &committee);
+        let y = stream.public_gemm_m61(2, &x_sh, &w_int, b, k, n, &mut ctx, 18, 9).unwrap();
+        assert_eq!(open_all(&ctx, &y), want);
+        let mut stream3 = SingleKskMultiAStreamTrainBackend::new(StreamParams::insecure_test(64), 0xB11);
+        assert!(stream3.public_gemm_m61(3, &x_sh, &w_int, b, k, n, &mut ctx, 18, 9).is_err(), "key/committee mismatch");
+
+        assert_eq!(ctx.audit_overflow_count(), 0);
+        let a = ctx.byzantine_audit();
+        assert_eq!(a.blamed_holders, vec![3, 12]);
+        for kind in [OpenKind::Beaver, OpenKind::MaskedSum, OpenKind::BinaryAnd, OpenKind::B2a, OpenKind::ModQ] {
+            assert!(a.corrected_by_kind[kind as usize] > 0, "{kind:?} openings must be corrected in-band");
+        }
+        assert_eq!(a.dead_skipped, a.openings);
+        assert_eq!(a.stragglers_skipped, 4 * a.openings, "12 live holders, quorum 8");
+        println!("[T15 (3,13,2) primitives] openings={} corrected={} lies={} by_kind={:?}", a.openings, a.values_corrected, a.lies_injected, a.corrected_by_kind);
     }
 }

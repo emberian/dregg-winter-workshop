@@ -21,7 +21,7 @@
 //! **zero division by `alpha_t`** even on hard memory resets (`alpha_t == 0`)!
 //! Caching `sig_a = sigmoid(a_raw + dt_bias)` during forward also guarantees **zero backward splines**!
 
-use crate::m61::{quant_m61, to_m61, MpcCtx, Sh3};
+use crate::m61::{quant_m61, to_m61, MpcCtx, Sh};
 
 /// Geometry for a `Gated-DeltaNet` recurrent block.
 #[derive(Clone, Copy, Debug)]
@@ -426,36 +426,36 @@ pub fn gdn_wy_chunk_parallel_head_f64(
 #[derive(Clone, Debug)]
 pub struct GdnRecurrentCacheM61 {
     /// Only chunk-boundary states `S_{cW}` (`batch_seqs x num_chunks x (nv * hd * hd)`).
-    pub s_chunks: Vec<Vec<Vec<Sh3>>>,
-    pub beta: Vec<Sh3>,
-    pub alpha: Vec<Sh3>,
+    pub s_chunks: Vec<Vec<Vec<Sh>>>,
+    pub beta: Vec<Sh>,
+    pub alpha: Vec<Sh>,
     /// Forward-computed `sigmoid(a_raw + dt_bias)` so backward has ZERO transcendental splines!
-    pub sig_a: Vec<Sh3>,
+    pub sig_a: Vec<Sh>,
 }
 
 /// Backward gradients produced by `M61` GDN recurrence VJP (after `0`-round `NV -> NK` local reduction).
 #[derive(Clone, Debug)]
 pub struct GdnVjpOutM61 {
-    pub d_q: Vec<Sh3>,
-    pub d_k: Vec<Sh3>,
-    pub d_v: Vec<Sh3>,
-    pub d_a: Vec<Sh3>,
-    pub d_b: Vec<Sh3>,
+    pub d_q: Vec<Sh>,
+    pub d_k: Vec<Sh>,
+    pub d_v: Vec<Sh>,
+    pub d_a: Vec<Sh>,
+    pub d_b: Vec<Sh>,
 }
 
 /// Compute `M61` GDN gates `beta`, `alpha`, and `sig_a = sigmoid(a_raw + dt_bias)` during forward (batched).
 pub fn gdn_gates_fwd_m61(
-    a_raw: &[Sh3],
-    b_raw: &[Sh3],
+    a_raw: &[Sh],
+    b_raw: &[Sh],
     a_log: &[f64],
     dt_bias: &[f64],
     b_tok: usize,
     nv: usize,
     ctx: &mut MpcCtx,
     frac: u32,
-) -> (Vec<Sh3>, Vec<Sh3>, Vec<Sh3>) {
+) -> (Vec<Sh>, Vec<Sh>, Vec<Sh>) {
     let n = b_tok * nv;
-    let a_shifted: Vec<Sh3> =
+    let a_shifted: Vec<Sh> =
         (0..n).map(|idx| MpcCtx::add_pub(a_raw[idx], quant_m61(dt_bias[idx % nv], frac))).collect();
     // sigmoid(b_raw) and sigmoid(a_shifted) share one spline batch.
     let mut sig_in = b_raw[..n].to_vec();
@@ -463,7 +463,7 @@ pub fn gdn_gates_fwd_m61(
     let mut beta = ctx.sigmoid_m61_slice(&sig_in, frac);
     let sig_a = beta.split_off(n);
     let sp = ctx.softplus_m61_slice(&a_shifted, frac);
-    let scaled: Vec<Sh3> =
+    let scaled: Vec<Sh> =
         sp.iter().enumerate().map(|(idx, &v)| MpcCtx::mul_pub(v, quant_m61(-a_log[idx % nv].exp(), frac))).collect();
     let g_val = ctx.trunc_slice(&scaled, frac);
     let alpha = ctx.exp_neg_m61_slice(&g_val, frac);
@@ -472,13 +472,13 @@ pub fn gdn_gates_fwd_m61(
 
 /// Per-lane inputs of one GDN time step, gathered for every `(seq, head)` lane (`lane = seq * nv + head`).
 struct GdnStepInputs {
-    k: Vec<Sh3>,
-    v: Vec<Sh3>,
-    dec: Vec<Sh3>,
-    bt: Vec<Sh3>,
+    k: Vec<Sh>,
+    v: Vec<Sh>,
+    dec: Vec<Sh>,
+    bt: Vec<Sh>,
 }
 
-fn gdn_gather_step(k: &[Sh3], v: &[Sh3], alpha: &[Sh3], beta: &[Sh3], g: GdnGeom, t: usize) -> GdnStepInputs {
+fn gdn_gather_step(k: &[Sh], v: &[Sh], alpha: &[Sh], beta: &[Sh], g: GdnGeom, t: usize) -> GdnStepInputs {
     let (key_dim, val_dim, hd, ratio) = (g.key_dim(), g.val_dim(), g.hd, g.ratio());
     let lanes = g.batch_seqs * g.nv;
     let mut inp = GdnStepInputs {
@@ -504,15 +504,15 @@ fn gdn_gather_step(k: &[Sh3], v: &[Sh3], alpha: &[Sh3], beta: &[Sh3], g: GdnGeom
 /// forward AND intra-chunk backward recomputation to guarantee `0.000e0` bit-exact `M61` gradient parity.
 /// `st` holds `lanes * hd * hd` states. Returns `(S_tilde = alpha * S, v - S_tilde^T k, delta)`.
 fn gdn_step_m61(
-    st: &mut [Sh3],
+    st: &mut [Sh],
     inp: &GdnStepInputs,
     hd: usize,
     ctx: &mut MpcCtx,
     frac: u32,
-) -> (Vec<Sh3>, Vec<Sh3>, Vec<Sh3>) {
+) -> (Vec<Sh>, Vec<Sh>, Vec<Sh>) {
     let lanes = inp.dec.len();
     let hh = hd * hd;
-    let dec_rep: Vec<Sh3> = (0..lanes * hh).map(|i| inp.dec[i / hh]).collect();
+    let dec_rep: Vec<Sh> = (0..lanes * hh).map(|i| inp.dec[i / hh]).collect();
     let st_til = ctx.fmul_slice(st, &dec_rep, frac);
     let (mut ax, mut ay) = (Vec::with_capacity(lanes * hh), Vec::with_capacity(lanes * hh));
     for l in 0..lanes {
@@ -524,10 +524,10 @@ fn gdn_step_m61(
         }
     }
     let prods = ctx.mul_raw_slice(&ax, &ay);
-    let kv_raw: Vec<Sh3> = prods.chunks(hd).map(sum_sh).collect();
+    let kv_raw: Vec<Sh> = prods.chunks(hd).map(sum_sh).collect();
     let kv = ctx.trunc_slice(&kv_raw, frac);
-    let diff: Vec<Sh3> = inp.v.iter().zip(&kv).map(|(&a, &b)| MpcCtx::sub(a, b)).collect();
-    let bt_rep: Vec<Sh3> = (0..lanes * hd).map(|i| inp.bt[i / hd]).collect();
+    let diff: Vec<Sh> = inp.v.iter().zip(&kv).map(|(&a, &b)| MpcCtx::sub(a, b)).collect();
+    let bt_rep: Vec<Sh> = (0..lanes * hd).map(|i| inp.bt[i / hd]).collect();
     let delta = ctx.fmul_slice(&diff, &bt_rep, frac);
     let (mut kx, mut dy) = (Vec::with_capacity(lanes * hh), Vec::with_capacity(lanes * hh));
     for l in 0..lanes {
@@ -547,22 +547,22 @@ fn gdn_step_m61(
 
 /// `M61` chunked GDN forward recurrence storing ONLY chunk-start states `S_{cW}`.
 pub fn gdn_recurrence_fwd_m61(
-    q: &[Sh3],
-    k: &[Sh3],
-    v: &[Sh3],
-    beta: &[Sh3],
-    alpha: &[Sh3],
-    sig_a: &[Sh3],
+    q: &[Sh],
+    k: &[Sh],
+    v: &[Sh],
+    beta: &[Sh],
+    alpha: &[Sh],
+    sig_a: &[Sh],
     g: GdnGeom,
     ctx: &mut MpcCtx,
     frac: u32,
-) -> (Vec<Sh3>, GdnRecurrentCacheM61) {
+) -> (Vec<Sh>, GdnRecurrentCacheM61) {
     let (key_dim, val_dim, hd, ratio) = (g.key_dim(), g.val_dim(), g.hd, g.ratio());
     let n_chunks = g.num_chunks();
     let hh = hd * hd;
     let seq_state = g.nv * hh;
-    let mut core = vec![Sh3::default(); g.b_tok() * val_dim];
-    let mut s_chunks = vec![vec![vec![Sh3::default(); seq_state]; n_chunks]; g.batch_seqs];
+    let mut core = vec![Sh::default(); g.b_tok() * val_dim];
+    let mut s_chunks = vec![vec![vec![Sh::default(); seq_state]; n_chunks]; g.batch_seqs];
 
     let mut st = Vec::with_capacity(g.batch_seqs * seq_state);
     for _ in 0..g.batch_seqs {
@@ -593,7 +593,7 @@ pub fn gdn_recurrence_fwd_m61(
             }
         }
         let prods = ctx.mul_raw_slice(&ax, &ay);
-        let sums: Vec<Sh3> = prods.chunks(hd).map(sum_sh).collect();
+        let sums: Vec<Sh> = prods.chunks(hd).map(sum_sh).collect();
         let out = ctx.trunc_slice(&sums, frac);
         for s in 0..g.batch_seqs {
             let r = s * g.seq_len + t;
@@ -620,12 +620,12 @@ pub fn gdn_recurrence_fwd_m61(
 /// - Local `0`-round `NV -> NK` (`3:1`) key-head gradient reduction;
 /// - Uses the exact same [`gdn_step_m61`] for intra-chunk state recomputation (`0.000e0` bit-exact parity!).
 pub fn gdn_recurrence_vjp_m61(
-    q: &[Sh3],
-    k: &[Sh3],
-    v: &[Sh3],
+    q: &[Sh],
+    k: &[Sh],
+    v: &[Sh],
     cache: &GdnRecurrentCacheM61,
     a_log: &[f64],
-    d_core: &[Sh3],
+    d_core: &[Sh],
     g: GdnGeom,
     ctx: &mut MpcCtx,
     frac: u32,
@@ -638,11 +638,11 @@ pub fn gdn_recurrence_vjp_m61(
     let one_sh = MpcCtx::pub_const(to_m61(1i128 << frac));
     let neg_ea_q: Vec<u64> = a_log.iter().map(|&al| quant_m61(-al.exp(), frac)).collect();
 
-    let mut d_q = vec![Sh3::default(); b_tok * key_dim];
-    let mut d_k = vec![Sh3::default(); b_tok * key_dim];
-    let mut d_v = vec![Sh3::default(); b_tok * val_dim];
-    let mut d_a = vec![Sh3::default(); b_tok * g.nv];
-    let mut d_b = vec![Sh3::default(); b_tok * g.nv];
+    let mut d_q = vec![Sh::default(); b_tok * key_dim];
+    let mut d_k = vec![Sh::default(); b_tok * key_dim];
+    let mut d_v = vec![Sh::default(); b_tok * val_dim];
+    let mut d_a = vec![Sh::default(); b_tok * g.nv];
+    let mut d_b = vec![Sh::default(); b_tok * g.nv];
 
     let mut g_state = Vec::with_capacity(lanes * hh);
     for _ in 0..g.batch_seqs {
@@ -655,7 +655,7 @@ pub fn gdn_recurrence_vjp_m61(
     for ch_idx in (0..n_chunks).rev() {
         let t_start = ch_idx * g.chunk_w;
         let len = (g.seq_len - t_start).min(g.chunk_w);
-        let mut st: Vec<Sh3> = Vec::with_capacity(lanes * hh);
+        let mut st: Vec<Sh> = Vec::with_capacity(lanes * hh);
         for s in 0..g.batch_seqs {
             st.extend_from_slice(&cache.s_chunks[s][ch_idx]);
         }
@@ -743,7 +743,7 @@ pub fn gdn_recurrence_vjp_m61(
                 }
             }
             let prods = ctx.mul_raw_slice(&mx, &my);
-            let sums: Vec<Sh3> = prods.chunks(hd).map(sum_sh).collect();
+            let sums: Vec<Sh> = prods.chunks(hd).map(sum_sh).collect();
             let tr = ctx.trunc_slice(&sums, frac);
             let (d_delta, dk_h) = tr.split_at(lanes * hd);
 
@@ -766,7 +766,7 @@ pub fn gdn_recurrence_vjp_m61(
                 my.push(MpcCtx::sub(one_sh, bt));
             }
             let prods = ctx.mul_raw_slice(&mx, &my);
-            let mut pre: Vec<Sh3> = prods[..lanes * hd].chunks(hd).map(sum_sh).collect();
+            let mut pre: Vec<Sh> = prods[..lanes * hd].chunks(hd).map(sum_sh).collect();
             pre.extend_from_slice(&prods[lanes * hd..]);
             let tr = ctx.trunc_slice(&pre, frac);
             let d_bt_t = &tr[..lanes];
@@ -806,7 +806,7 @@ pub fn gdn_recurrence_vjp_m61(
             }
             let tr = ctx.trunc_slice(&pre, frac);
             let (kdv, sub_k) = tr.split_at(lanes * hh);
-            let gt: Vec<Sh3> = g_state.iter().zip(kdv).map(|(&gs, &v)| MpcCtx::sub(gs, v)).collect();
+            let gt: Vec<Sh> = g_state.iter().zip(kdv).map(|(&gs, &v)| MpcCtx::sub(gs, v)).collect();
             let (mut mx, mut my) = (Vec::with_capacity(2 * lanes * hh), Vec::with_capacity(2 * lanes * hh));
             mx.extend_from_slice(&gt);
             my.extend_from_slice(&st_til[off]);
@@ -817,12 +817,12 @@ pub fn gdn_recurrence_vjp_m61(
                 my.extend(std::iter::repeat_n(dec, hh));
             }
             let prods = ctx.mul_raw_slice(&mx, &my);
-            let mut pre: Vec<Sh3> = prods[..lanes * hh].chunks(hd).map(sum_sh).collect();
+            let mut pre: Vec<Sh> = prods[..lanes * hh].chunks(hd).map(sum_sh).collect();
             pre.extend_from_slice(&prods[lanes * hh..]);
             let tr = ctx.trunc_slice(&pre, frac);
             let dg_rows = &tr[..lanes * hd];
             g_state.copy_from_slice(&tr[lanes * hd..]);
-            let dg_t: Vec<Sh3> = dg_rows.chunks(hd).map(sum_sh).collect();
+            let dg_t: Vec<Sh> = dg_rows.chunks(hd).map(sum_sh).collect();
             for l in 0..lanes {
                 let (s, _, kh, _) = lane_geo[l];
                 for i in 0..hd {
@@ -841,7 +841,7 @@ pub fn gdn_recurrence_vjp_m61(
                 fy.push(dg_t[l]);
             }
             let f = ctx.fmul_slice(&fx, &fy, frac);
-            let scaled: Vec<Sh3> =
+            let scaled: Vec<Sh> =
                 (0..lanes).map(|l| MpcCtx::mul_pub(f[lanes + l], neg_ea_q[lane_geo[l].1])).collect();
             let da = ctx.trunc_slice(&scaled, frac);
             for l in 0..lanes {
@@ -855,6 +855,6 @@ pub fn gdn_recurrence_vjp_m61(
 }
 
 /// Sum of shares (local).
-fn sum_sh(xs: &[Sh3]) -> Sh3 {
-    xs.iter().fold(Sh3::default(), |a, &v| MpcCtx::add(a, v))
+fn sum_sh(xs: &[Sh]) -> Sh {
+    xs.iter().fold(Sh::default(), |a, &v| MpcCtx::add(a, v))
 }

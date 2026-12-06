@@ -9,7 +9,7 @@
 //!    matrices — `0` overflows, `875x-69,000x` fewer `InvSqrt`s than `AdamW`).
 
 use crate::lora_optic::{LoraAdapterF64, LoraAdapterM61};
-use crate::m61::{quant_m61, to_m61, MpcCtx, PrecisionContract, Sh3};
+use crate::m61::{quant_m61, to_m61, MpcCtx, PrecisionContract, Sh};
 use serde::{Deserialize, Serialize};
 
 /// Selector and hyperparameters for the three confidential `M61` LoRA optimizers.
@@ -58,8 +58,8 @@ impl M61OptimizerConfig {
 /// Paired gradient buffers `(dA, dB)` for one LoRA adapter in `M61` shares.
 #[derive(Clone, Debug)]
 pub struct AdapterGradM61 {
-    pub da: Vec<Sh3>,
-    pub db: Vec<Sh3>,
+    pub da: Vec<Sh>,
+    pub db: Vec<Sh>,
 }
 
 impl AdapterGradM61 {
@@ -71,10 +71,10 @@ impl AdapterGradM61 {
 /// Per-adapter optimizer state in `M61` shares (`m` for all optimizers; `v` allocated only for `AdamW`).
 #[derive(Clone, Debug)]
 struct AdapterOptStateM61 {
-    m_a: Vec<Sh3>,
-    m_b: Vec<Sh3>,
-    v_a: Vec<Sh3>,
-    v_b: Vec<Sh3>,
+    m_a: Vec<Sh>,
+    m_b: Vec<Sh>,
+    v_a: Vec<Sh>,
+    v_b: Vec<Sh>,
 }
 
 /// Confidential `M61` LoRA optimizer managing a flat list of trainable [`LoraAdapterM61`] modules.
@@ -167,7 +167,7 @@ impl M61LoraOptimizer {
                         shifts.extend(std::iter::repeat_n(g_sq_shift, n));
                         shifts.extend(std::iter::repeat_n(fa, n));
                         let t = ctx.trunc_mixed_slice(&pre, &shifts);
-                        let mi: Vec<Sh3> = (0..n).map(|i| MpcCtx::add(t[i], t[n + i])).collect();
+                        let mi: Vec<Sh> = (0..n).map(|i| MpcCtx::add(t[i], t[n + i])).collect();
                         let g_s = &t[2 * n..3 * n];
                         let decayed = &t[3 * n..];
                         let g2 = ctx.fmul_slice(g_s, g_s, v_trunc);
@@ -178,14 +178,14 @@ impl M61LoraOptimizer {
                         let mut shifts = vec![fa; n];
                         shifts.extend(std::iter::repeat_n(g_sq_shift, n));
                         let t2 = ctx.trunc_mixed_slice(&pre, &shifts);
-                        let vi: Vec<Sh3> = (0..n).map(|i| MpcCtx::add(v_vec[i], t2[i])).collect();
+                        let vi: Vec<Sh> = (0..n).map(|i| MpcCtx::add(v_vec[i], t2[i])).collect();
                         let m_s = &t2[n..];
                         m_vec.copy_from_slice(&mi);
                         v_vec.copy_from_slice(&vi);
-                        let v_eps: Vec<Sh3> = vi.iter().map(|&v| MpcCtx::add_pub(v, eps_q)).collect();
+                        let v_eps: Vec<Sh> = vi.iter().map(|&v| MpcCtx::add_pub(v, eps_q)).collect();
                         let inv_sv = ctx.inv_sqrt_m61_scaled_slice(&v_eps, fa + v_extra, fa);
                         let u_step = ctx.fmul_slice(m_s, &inv_sv, fa);
-                        let lr_scaled: Vec<Sh3> = u_step.iter().map(|&u| MpcCtx::mul_pub(u, lr_master_q)).collect();
+                        let lr_scaled: Vec<Sh> = u_step.iter().map(|&u| MpcCtx::mul_pub(u, lr_master_q)).collect();
                         let delta = ctx.trunc_slice(&lr_scaled, fa);
                         for i in 0..n {
                             w[i] = MpcCtx::sub(decayed[i], delta[i]);
@@ -223,13 +223,13 @@ impl M61LoraOptimizer {
                         (&mut ad.b_master, &g.db, &mut st.m_b, lr_b_q, sh_b, wd_b_q),
                     ] {
                         let n = w.len();
-                        let mut pre: Vec<Sh3> = m_vec.iter().map(|&m| MpcCtx::mul_pub(m, mom_q)).collect();
+                        let mut pre: Vec<Sh> = m_vec.iter().map(|&m| MpcCtx::mul_pub(m, mom_q)).collect();
                         pre.extend(w.iter().map(|&wi| MpcCtx::mul_pub(wi, wd_q)));
                         let t = ctx.trunc_slice(&pre, fa);
                         for i in 0..n {
                             m_vec[i] = MpcCtx::add(t[i], g_vec[i]);
                         }
-                        let lr_scaled: Vec<Sh3> = m_vec.iter().map(|&m| MpcCtx::mul_pub(m, lr_q)).collect();
+                        let lr_scaled: Vec<Sh> = m_vec.iter().map(|&m| MpcCtx::mul_pub(m, lr_q)).collect();
                         let delta = ctx.trunc_slice(&lr_scaled, sh_lr);
                         for i in 0..n {
                             w[i] = MpcCtx::sub(t[n + i], delta[i]);
@@ -265,7 +265,7 @@ impl M61LoraOptimizer {
                     // --- Tall A (k_dim x r_dim): right-multiplied r x r Newton-Schulz ---
                     {
                         let len_a = k_dim * r_dim;
-                        let mut pre: Vec<Sh3> = st.m_a.iter().map(|&m| MpcCtx::mul_pub(m, beta_q)).collect();
+                        let mut pre: Vec<Sh> = st.m_a.iter().map(|&m| MpcCtx::mul_pub(m, beta_q)).collect();
                         pre.extend(g.da.iter().map(|&gi| MpcCtx::mul_pub(gi, omb_q)));
                         let t = ctx.trunc_slice(&pre, fa);
                         for i in 0..len_a {
@@ -273,15 +273,15 @@ impl M61LoraOptimizer {
                         }
                         let ms_u = ctx.trunc_slice(&st.m_a, pre_shift);
                         let sq = ctx.mul_raw_slice(&ms_u, &ms_u);
-                        let blocks: Vec<Sh3> = sq
+                        let blocks: Vec<Sh> = sq
                             .chunks(NORM_BLOCK)
-                            .map(|c| c.iter().fold(Sh3::default(), |a, &v| MpcCtx::add(a, v)))
+                            .map(|c| c.iter().fold(Sh::default(), |a, &v| MpcCtx::add(a, v)))
                             .collect();
-                        let norm_sq_t = ctx.trunc_slice(&blocks, fa).iter().fold(Sh3::default(), |a, &v| MpcCtx::add(a, v));
+                        let norm_sq_t = ctx.trunc_slice(&blocks, fa).iter().fold(Sh::default(), |a, &v| MpcCtx::add(a, v));
                         let inv_n = ctx.inv_sqrt_m61(MpcCtx::add_pub(norm_sq_t, eps_q), fa);
-                        let mut xk: Vec<Sh3> = ctx.fmul_slice(&ms_u, &vec![inv_n; len_a], fa);
+                        let mut xk: Vec<Sh> = ctx.fmul_slice(&ms_u, &vec![inv_n; len_a], fa);
                         for _ in 0..ns_steps {
-                            let mut xkt = vec![Sh3::default(); r_dim * k_dim];
+                            let mut xkt = vec![Sh::default(); r_dim * k_dim];
                             for c in 0..k_dim {
                                 for j in 0..r_dim {
                                     xkt[j * k_dim + c] = xk[c * r_dim + j];
@@ -293,7 +293,7 @@ impl M61LoraOptimizer {
                             xk = ctx.matmul_sec(&xk, &a_mat, k_dim, r_dim, r_dim, fa);
                         }
                         let n = ad.a_master.len();
-                        let mut pre: Vec<Sh3> = xk[..n].iter().map(|&v| MpcCtx::mul_pub(v, lr_a_q)).collect();
+                        let mut pre: Vec<Sh> = xk[..n].iter().map(|&v| MpcCtx::mul_pub(v, lr_a_q)).collect();
                         pre.extend(ad.a_master.iter().map(|&v| MpcCtx::mul_pub(v, wd_a_q)));
                         let t = ctx.trunc_slice(&pre, fa);
                         for i in 0..n {
@@ -304,7 +304,7 @@ impl M61LoraOptimizer {
                     // --- Wide B (r_dim x n_dim): left-multiplied r x r Newton-Schulz ---
                     {
                         let len_b = r_dim * n_dim;
-                        let mut pre: Vec<Sh3> = st.m_b.iter().map(|&m| MpcCtx::mul_pub(m, beta_q)).collect();
+                        let mut pre: Vec<Sh> = st.m_b.iter().map(|&m| MpcCtx::mul_pub(m, beta_q)).collect();
                         pre.extend(g.db.iter().map(|&gi| MpcCtx::mul_pub(gi, omb_q)));
                         let t = ctx.trunc_slice(&pre, fa);
                         for i in 0..len_b {
@@ -312,15 +312,15 @@ impl M61LoraOptimizer {
                         }
                         let ms_u = ctx.trunc_slice(&st.m_b, pre_shift);
                         let sq = ctx.mul_raw_slice(&ms_u, &ms_u);
-                        let blocks: Vec<Sh3> = sq
+                        let blocks: Vec<Sh> = sq
                             .chunks(NORM_BLOCK)
-                            .map(|c| c.iter().fold(Sh3::default(), |a, &v| MpcCtx::add(a, v)))
+                            .map(|c| c.iter().fold(Sh::default(), |a, &v| MpcCtx::add(a, v)))
                             .collect();
-                        let norm_sq_t = ctx.trunc_slice(&blocks, fa).iter().fold(Sh3::default(), |a, &v| MpcCtx::add(a, v));
+                        let norm_sq_t = ctx.trunc_slice(&blocks, fa).iter().fold(Sh::default(), |a, &v| MpcCtx::add(a, v));
                         let inv_n = ctx.inv_sqrt_m61(MpcCtx::add_pub(norm_sq_t, eps_q), fa);
-                        let mut xk: Vec<Sh3> = ctx.fmul_slice(&ms_u, &vec![inv_n; len_b], fa);
+                        let mut xk: Vec<Sh> = ctx.fmul_slice(&ms_u, &vec![inv_n; len_b], fa);
                         for _ in 0..ns_steps {
-                            let mut xkt = vec![Sh3::default(); n_dim * r_dim];
+                            let mut xkt = vec![Sh::default(); n_dim * r_dim];
                             for i in 0..r_dim {
                                 for j in 0..n_dim {
                                     xkt[j * r_dim + i] = xk[i * n_dim + j];
@@ -332,7 +332,7 @@ impl M61LoraOptimizer {
                             xk = ctx.matmul_sec(&a_mat, &xk, r_dim, r_dim, n_dim, fa);
                         }
                         let n = ad.b_master.len();
-                        let mut pre: Vec<Sh3> = xk[..n].iter().map(|&v| MpcCtx::mul_pub(v, lr_b_q)).collect();
+                        let mut pre: Vec<Sh> = xk[..n].iter().map(|&v| MpcCtx::mul_pub(v, lr_b_q)).collect();
                         pre.extend(ad.b_master.iter().map(|&v| MpcCtx::mul_pub(v, wd_b_q)));
                         let t = ctx.trunc_slice(&pre, fa);
                         for i in 0..n {
@@ -418,9 +418,9 @@ impl AdamWOracleF64 {
 }
 
 /// Newton-Schulz quintic coefficient matrix `a * I + b * G + c * G^2` (`r x r`) with one batched truncation.
-fn ns_poly_m61(ctx: &mut MpcCtx, g_mat: &[Sh3], g2: &[Sh3], r_dim: usize, (ns_a, ns_b, ns_c): (u64, u64, u64), fa: u32) -> Vec<Sh3> {
+fn ns_poly_m61(ctx: &mut MpcCtx, g_mat: &[Sh], g2: &[Sh], r_dim: usize, (ns_a, ns_b, ns_c): (u64, u64, u64), fa: u32) -> Vec<Sh> {
     let n = r_dim * r_dim;
-    let mut pre: Vec<Sh3> = g_mat.iter().map(|&v| MpcCtx::mul_pub(v, ns_b)).collect();
+    let mut pre: Vec<Sh> = g_mat.iter().map(|&v| MpcCtx::mul_pub(v, ns_b)).collect();
     pre.extend(g2.iter().map(|&v| MpcCtx::mul_pub(v, ns_c)));
     let t = ctx.trunc_slice(&pre, fa);
     (0..n)
