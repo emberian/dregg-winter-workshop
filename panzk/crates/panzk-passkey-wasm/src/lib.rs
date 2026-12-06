@@ -55,8 +55,8 @@ use panzk_passkey::statement::{Assertion, COSE_CONSTANTS, COSE_KEY_LEN, COSE_X, 
 use panzk_passkey::zk_passkey::{PasskeyProfile, ZkPasskeySystem, ZkSpinePasskeyProof};
 
 use crate::chan::{
-    CHECKPOINT_ENCODED_LEN, KV_ENTRY_ENCODED_LEN, KvPrefixEntry, SNAPSHOT_LATCH_ANCHOR_LEN,
-    SnapshotLatchAnchor, SteeringVector,
+    BeltLatchFixedState, CHECKPOINT_ENCODED_LEN, KV_ENTRY_ENCODED_LEN, KvPrefixEntry,
+    SNAPSHOT_LATCH_ANCHOR_LEN, SnapshotLatchAnchor, SteeringVector,
 };
 
 /// Where the program's memory starts in every statement this module builds.
@@ -421,6 +421,9 @@ static SESSION: Mutex<Option<chan::Session>> = Mutex::new(None);
 /// back to an earlier epoch.
 static SNAPSHOT_LATCHES: Mutex<BTreeMap<[u8; 32], SnapshotLatchAnchor>> =
     Mutex::new(BTreeMap::new());
+/// Module-level monotonic `DRGSNAP2` `QSAGBLT1` belt latch cache keyed by `chan_nym` so
+/// `chan_clear` never wipes monotonic belt state inside the same WASM instance.
+static BELT_LATCHES: Mutex<BTreeMap<[u8; 32], BeltLatchFixedState>> = Mutex::new(BTreeMap::new());
 
 fn record_module_latch(pk_chan: [u8; 32], anchor: SnapshotLatchAnchor) {
     let mut map = SNAPSHOT_LATCHES.lock().expect("snapshot latches");
@@ -431,6 +434,29 @@ fn record_module_latch(pk_chan: [u8; 32], anchor: SnapshotLatchAnchor) {
 
 fn lookup_module_latch(pk_chan: [u8; 32]) -> Option<SnapshotLatchAnchor> {
     SNAPSHOT_LATCHES.lock().expect("snapshot latches").get(&pk_chan).copied()
+}
+
+fn record_module_belt(chan_nym: [u8; 32], state: BeltLatchFixedState) {
+    let mut map = BELT_LATCHES.lock().expect("belt latches");
+    let replace = match map.get(&chan_nym) {
+        None => true,
+        Some(cur) => {
+            state.next_epoch > cur.next_epoch
+                || (state.next_epoch == cur.next_epoch && cur.has_in_flight && !state.has_in_flight)
+                || (*cur == BeltLatchFixedState::new_empty() && state != BeltLatchFixedState::new_empty())
+        }
+    };
+    if replace {
+        map.insert(chan_nym, state);
+    }
+}
+
+fn sync_session_belt(s: &mut chan::Session, channel_pda: &[u8; 32]) -> Option<[u8; 32]> {
+    let nym = s.chan_nym(channel_pda)?;
+    if let Some(&mod_state) = BELT_LATCHES.lock().expect("belt latches").get(&nym) {
+        s.sync_belt_floor(nym, mod_state);
+    }
+    Some(nym)
 }
 
 fn session<T>(f: impl FnOnce(&mut chan::Session) -> Result<(i32, Vec<u8>), String>) -> Result<(i32, Vec<u8>), String>
@@ -1026,6 +1052,12 @@ pub fn verify_delegation_bundle(req: &[u8]) -> Result<Result<Vec<u8>, String>, S
         Ok(b) => b,
         Err(e) => return Ok(Err(format!("{e:?}"))),
     };
+    if bundle.base != BASE {
+        return Ok(Err("bundle base does not match pinned statement base".into()));
+    }
+    if bundle.cdj_len == 0 || bundle.cdj_len > panzk_passkey::glue_gen::MAX_CDJ_LEN {
+        return Ok(Err("bundle cdj_len out of supported bounds".into()));
+    }
     match bundle.verify_with(chan::verify_state) {
         Ok(voucher_opt) => {
             let ptag = [bundle.profile.tag()];
@@ -1079,8 +1111,9 @@ pub unsafe extern "C" fn pool_chan_nym_for(ptr: *const u8, len: usize) -> i32 {
     })
 }
 
-/// No fields: export the active session's `QSAGBLT1` [`qsag_core::belt_latch::BeltLatchFixedState`]
-/// bytes (`49 B` idle or `125 B` latched) for IndexedDB WAL persistence.
+/// `channel_pda (32)`: export the active session's authenticated `DRGBLT2` sealed `QSAGBLT1`
+/// [`qsag_core::belt_latch::BeltLatchFixedState`] bytes (`117 B` idle or `193 B` latched) for
+/// IndexedDB WAL persistence.
 ///
 /// # Safety
 /// `ptr..ptr + len` must be readable linear memory.
@@ -1089,13 +1122,19 @@ pub unsafe extern "C" fn belt_export_state(ptr: *const u8, len: usize) -> i32 {
     // SAFETY: forwarded from this function's contract.
     let req = unsafe { request(ptr, len) };
     run(|| {
-        Fields(req).finish()?;
-        session::<()>(|s| Ok((0, s.belt_state_bytes()?)))
+        let mut f = Fields(req);
+        let channel_pda = f.array::<32>("channel_pda")?;
+        f.finish()?;
+        session::<()>(|s| {
+            let _ = sync_session_belt(s, &channel_pda);
+            Ok((0, s.belt_state_bytes(&channel_pda)?))
+        })
     })
 }
 
-/// `qsagblt1_bytes`: restore a persisted `QSAGBLT1` [`qsag_core::belt_latch::BeltLatchFixedState`]
-/// record into the active session (refusing tampered tags or rollbacks).
+/// `channel_pda (32)`, `sealed_belt_bytes`: restore an authenticated `DRGBLT2` sealed `QSAGBLT1`
+/// record into the active session (refusing raw unkeyed `QSAGBLT1`, wrong `chan_nym`, tampered
+/// MAC/ciphertext, rollbacks, or unauthorized latch transitions).
 ///
 /// # Safety
 /// `ptr..ptr + len` must be readable linear memory.
@@ -1105,11 +1144,118 @@ pub unsafe extern "C" fn belt_restore_state(ptr: *const u8, len: usize) -> i32 {
     let req = unsafe { request(ptr, len) };
     run(|| {
         let mut f = Fields(req);
+        let channel_pda = f.array::<32>("channel_pda")?;
         let raw = f.next()?;
         f.finish()?;
-        session::<()>(|s| match s.restore_belt_state(raw) {
-            Ok(st) => Ok((0, st.next_epoch.to_le_bytes().to_vec())),
+        session::<()>(|s| {
+            let nym = sync_session_belt(s, &channel_pda);
+            match s.restore_belt_state(&channel_pda, raw) {
+                Ok(st) => {
+                    if let Some(n) = nym {
+                        record_module_belt(n, st);
+                    }
+                    Ok((0, st.next_epoch.to_le_bytes().to_vec()))
+                }
+                Err(why) => Ok((1, why.into_bytes())),
+            }
+        })
+    })
+}
+
+/// Pin trusted distinct-vendor TEE quorum enclaves on the active session once at init.
+/// Fields: `trusted_enclaves (N * 33 B)`. Answers `0` (empty) or `1` with UTF-8 reason.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn snap2_pin_enclaves(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        let mut f = Fields(req);
+        let enclaves = decode_quorum_enclaves(f.next()?)?;
+        f.finish()?;
+        session::<()>(|s| match s.pin_quorum_enclaves(enclaves) {
+            Ok(()) => Ok((0, Vec::new())),
             Err(why) => Ok((1, why.into_bytes())),
+        })
+    })
+}
+
+/// Mint a fresh vault-tracked single-use floor challenge nonce for `channel_pda`.
+/// Fields: `channel_pda (32)`, `host_entropy (32)`. Answers `0` with `challenge_nonce (32)` or `1`.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn snap2_mint_floor_challenge(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        let mut f = Fields(req);
+        let channel_pda = f.array::<32>("channel_pda")?;
+        let host_entropy = f.array::<32>("host_entropy")?;
+        f.finish()?;
+        session::<()>(|s| match s.mint_floor_challenge(&channel_pda, host_entropy) {
+            Ok(nonce) => Ok((0, nonce.to_vec())),
+            Err(why) => Ok((1, why.into_bytes())),
+        })
+    })
+}
+
+/// Mint a fresh vault-tracked single-use commit challenge nonce for the armed `(channel_pda, epoch, msg_digest)`.
+/// Fields: `channel_pda (32)`, `epoch (8 LE)`, `msg_digest (32)`, `host_entropy (32)`.
+/// Answers `0` with `challenge_nonce (32)` or `1`.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn snap2_mint_commit_challenge(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        let mut f = Fields(req);
+        let channel_pda = f.array::<32>("channel_pda")?;
+        let epoch = le64(f.next()?, "epoch")?;
+        let msg_digest = f.array::<32>("msg_digest")?;
+        let host_entropy = f.array::<32>("host_entropy")?;
+        f.finish()?;
+        session::<()>(|s| {
+            let _ = sync_session_belt(s, &channel_pda);
+            match s.mint_commit_challenge(&channel_pda, epoch, &msg_digest, host_entropy) {
+                Ok(nonce) => Ok((0, nonce.to_vec())),
+                Err(why) => Ok((1, why.into_bytes())),
+            }
+        })
+    })
+}
+
+/// Advance a local armed in-flight latch that has been superseded by another device (`floor_quorum >= epoch`).
+/// Fields: `channel_pda (32)`, `floor_quotes (M * 201 B)`.
+/// Answers `0` with authenticated `DRGBLT2` idle bytes (`117 B`) or `1`.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn snap2_sync_superseded_belt(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        let mut f = Fields(req);
+        let channel_pda = f.array::<32>("channel_pda")?;
+        let floor_quotes = decode_quorum_attestations(f.next()?)?;
+        f.finish()?;
+        session::<()>(|s| {
+            let nym = sync_session_belt(s, &channel_pda);
+            match s.sync_superseded_belt(&channel_pda, &floor_quotes) {
+                Ok(idle) => {
+                    if let Some(n) = nym {
+                        record_module_belt(n, s.belt_state_by_nym(&n));
+                    }
+                    Ok((0, idle))
+                }
+                Err(why) => Ok((1, why.into_bytes())),
+            }
         })
     })
 }
@@ -1179,13 +1325,13 @@ pub fn verify_snap2_quorum_floor(req: &[u8]) -> Result<Result<u64, String>, Stri
     ))
 }
 
-/// Phase 1 of `BeltLatch`-sealed `DRGSNAP2` on the active WASM session.
+/// Phase 1 of `BeltLatch`-sealed `DRGSNAP2` on the active WASM session (using pinned enclaves and
+/// vault-minted single-use floor challenge nonce).
 /// Fields: `channel_pda (32)`, `epoch (8 LE)`, `seq (8 LE)`, `cum_fee (8 LE)`, `mmr_root (32)`,
-/// `steering_hash (32)`, `kv_hash (32)`, `prev_tag (32)`, `floor_challenge_nonce (32)`,
-/// `trusted_enclaves (N * 33 B)`, `floor_quotes (M * 201 B)`, `floor_chain_settled_seq (8 LE)`,
-/// `fresh_retry_salt (32)`.
+/// `steering_hash (32)`, `kv_hash (32)`, `prev_tag (32)`, `floor_quotes (M * 201 B)`,
+/// `floor_chain_settled_seq (8 LE)`, `fresh_retry_salt (32)`.
 /// Answers `0` with packed fields `chan_nym (32)`, `epoch (8 LE)`, `msg_digest (32)`,
-/// `retry_salt (32)`, `aead_nonce (12)`, `qsagblt1_latched (125)`, `floor_quorum (8 LE)`,
+/// `retry_salt (32)`, `aead_nonce (12)`, `sealed_belt_latched (193)`, `floor_quorum (8 LE)`,
 /// `was_idempotent_retry (1)`, or `1` with UTF-8 rejection reason.
 ///
 /// # Safety
@@ -1196,7 +1342,10 @@ pub unsafe extern "C" fn snap2_begin_attempt(ptr: *const u8, len: usize) -> i32 
     let req = unsafe { request(ptr, len) };
     run(|| {
         session::<()>(|s| match begin_snap2_attempt_req(s, req)? {
-            Ok(out) => Ok((0, out)),
+            Ok((chan_nym, out)) => {
+                record_module_belt(chan_nym, s.belt_state_by_nym(&chan_nym));
+                Ok((0, out))
+            }
             Err(why) => Ok((1, why.into_bytes())),
         })
     })
@@ -1206,7 +1355,7 @@ pub unsafe extern "C" fn snap2_begin_attempt(ptr: *const u8, len: usize) -> i32 
 pub fn begin_snap2_attempt_req(
     s: &mut chan::Session,
     req: &[u8],
-) -> Result<Result<Vec<u8>, String>, String> {
+) -> Result<Result<([u8; 32], Vec<u8>), String>, String> {
     let mut f = Fields(req);
     let channel_pda = f.array::<32>("channel_pda")?;
     let epoch = le64(f.next()?, "epoch")?;
@@ -1216,12 +1365,11 @@ pub fn begin_snap2_attempt_req(
     let steering_hash = f.array::<32>("steering_hash")?;
     let kv_hash = f.array::<32>("kv_hash")?;
     let prev_tag = f.array::<32>("prev_tag")?;
-    let floor_challenge_nonce = f.array::<32>("floor_challenge_nonce")?;
-    let enclaves = decode_quorum_enclaves(f.next()?)?;
     let floor_quotes = decode_quorum_attestations(f.next()?)?;
     let floor_chain_settled_seq = le64(f.next()?, "floor_chain_settled_seq")?;
     let fresh_retry_salt = f.array::<32>("fresh_retry_salt")?;
     f.finish()?;
+    let _ = sync_session_belt(s, &channel_pda);
     Ok(s.begin_snap2_attempt(
         &channel_pda,
         epoch,
@@ -1231,8 +1379,6 @@ pub fn begin_snap2_attempt_req(
         &steering_hash,
         &kv_hash,
         &prev_tag,
-        &floor_challenge_nonce,
-        &enclaves,
         &floor_quotes,
         floor_chain_settled_seq,
         fresh_retry_salt,
@@ -1241,23 +1387,26 @@ pub fn begin_snap2_attempt_req(
         let ep_b = att.epoch.to_le_bytes();
         let fl_b = att.floor_quorum.to_le_bytes();
         let retry_b = [u8::from(att.was_idempotent_retry)];
-        pack_fields(&[
-            &att.chan_nym,
-            &ep_b,
-            &att.msg_digest,
-            &att.retry_salt,
-            &att.aead_nonce,
-            &att.qsagblt1_latched,
-            &fl_b,
-            &retry_b,
-        ])
+        (
+            att.chan_nym,
+            pack_fields(&[
+                &att.chan_nym,
+                &ep_b,
+                &att.msg_digest,
+                &att.retry_salt,
+                &att.aead_nonce,
+                &att.qsagblt1_latched,
+                &fl_b,
+                &retry_b,
+            ]),
+        )
     }))
 }
 
-/// Phase 2 of `BeltLatch`-sealed `DRGSNAP2` on the active WASM session.
-/// Fields: `channel_pda (32)`, `epoch (8 LE)`, `msg_digest (32)`, `commit_challenge_nonce (32)`,
-/// `trusted_enclaves (N * 33 B)`, `commit_quotes (M * 201 B)`.
-/// Answers `0` with `qsagblt1_idle (49 B)` or `1` with UTF-8 rejection reason.
+/// Phase 2 of `BeltLatch`-sealed `DRGSNAP2` on the active WASM session (using pinned enclaves and
+/// vault-minted single-use commit challenge nonce).
+/// Fields: `channel_pda (32)`, `epoch (8 LE)`, `msg_digest (32)`, `commit_quotes (M * 201 B)`.
+/// Answers `0` with authenticated `DRGBLT2` idle bytes (`117 B`) or `1` with UTF-8 rejection reason.
 ///
 /// # Safety
 /// `ptr..ptr + len` must be readable linear memory.
@@ -1267,7 +1416,10 @@ pub unsafe extern "C" fn snap2_commit_attempt(ptr: *const u8, len: usize) -> i32
     let req = unsafe { request(ptr, len) };
     run(|| {
         session::<()>(|s| match commit_snap2_attempt_req(s, req)? {
-            Ok(idle) => Ok((0, idle)),
+            Ok((chan_nym, idle)) => {
+                record_module_belt(chan_nym, s.belt_state_by_nym(&chan_nym));
+                Ok((0, idle))
+            }
             Err(why) => Ok((1, why.into_bytes())),
         })
     })
@@ -1277,27 +1429,22 @@ pub unsafe extern "C" fn snap2_commit_attempt(ptr: *const u8, len: usize) -> i32
 pub fn commit_snap2_attempt_req(
     s: &mut chan::Session,
     req: &[u8],
-) -> Result<Result<Vec<u8>, String>, String> {
+) -> Result<Result<([u8; 32], Vec<u8>), String>, String> {
     let mut f = Fields(req);
     let channel_pda = f.array::<32>("channel_pda")?;
     let epoch = le64(f.next()?, "epoch")?;
     let msg_digest = f.array::<32>("msg_digest")?;
-    let commit_challenge_nonce = f.array::<32>("commit_challenge_nonce")?;
-    let enclaves = decode_quorum_enclaves(f.next()?)?;
     let commit_quotes = decode_quorum_attestations(f.next()?)?;
     f.finish()?;
-    Ok(s.commit_snap2_attempt(
-        &channel_pda,
-        epoch,
-        &msg_digest,
-        &commit_challenge_nonce,
-        &enclaves,
-        &commit_quotes,
-    ))
+    let nym = sync_session_belt(s, &channel_pda);
+    Ok(s.commit_snap2_attempt(&channel_pda, epoch, &msg_digest, &commit_quotes)
+        .map(|idle| (nym.unwrap_or([0u8; 32]), idle)))
 }
 
-/// Verify a serialized anonymous Merkle-pool `DRGDEL02` v3 [`PoolDelegationBundle`].
-/// `bundle`: answers `0` with packed fields `tier (1)`, `rp_id`, `origin`, `depth (1)`,
+/// Verify a serialized anonymous Merkle-pool `DRGDEL02` v3 [`PoolDelegationBundle`] against
+/// pinned `(expected_depth, expected_pool_id)`.
+/// Fields: `expected_depth (1)`, `expected_pool_id (32)`, `bundle`.
+/// Answers `0` with packed fields `tier (1)`, `rp_id`, `origin`, `depth (1)`, `pool_id (32)`,
 /// `pool_root (32)`, `channel_pda (32)`, `ticket_nonce (32)`, `chan_nym (32)`, `nullifier (32)`,
 /// `pk_chan (32)`, `epoch (8, LE)`, `spend_cap (8, LE)`, `expiry_epoch (8, LE)`, `voucher (112 or empty)`,
 /// or `1` with a UTF-8 rejection reason.
@@ -1317,13 +1464,22 @@ pub unsafe extern "C" fn pool_delegation_bundle_verify(ptr: *const u8, len: usiz
 /// Rust twin of [`pool_delegation_bundle_verify`]: `Ok(Err(reason))` when verification fails.
 pub fn verify_pool_delegation_bundle(req: &[u8]) -> Result<Result<Vec<u8>, String>, String> {
     let mut f = Fields(req);
+    let [depth_byte] = f.array::<1>("expected_depth")?;
+    let expected_depth = usize::from(depth_byte);
+    let expected_pool_id = f.array::<32>("expected_pool_id")?;
     let raw_bundle = f.next()?;
     f.finish()?;
     let bundle = match PoolDelegationBundle::from_bytes(raw_bundle) {
         Ok(b) => b,
         Err(e) => return Ok(Err(format!("{e:?}"))),
     };
-    match bundle.verify_with(chan::verify_state) {
+    if bundle.base != BASE {
+        return Ok(Err("pool bundle base does not match pinned statement base".into()));
+    }
+    if bundle.cdj_len == 0 || bundle.cdj_len > panzk_passkey::glue_gen::MAX_CDJ_LEN {
+        return Ok(Err("pool bundle cdj_len out of supported bounds".into()));
+    }
+    match bundle.verify_with(expected_depth, &expected_pool_id, chan::verify_state) {
         Ok(voucher_opt) => {
             let ptag = [bundle.profile.tag()];
             let depth_b = [bundle.pool.depth as u8];
@@ -1343,6 +1499,7 @@ pub fn verify_pool_delegation_bundle(req: &[u8]) -> Result<Result<Vec<u8>, Strin
                 &bundle.rp_id,
                 bundle.origin.as_bytes(),
                 &depth_b,
+                &bundle.pool.pool_id,
                 &bundle.pool.pool_root,
                 &bundle.pool.channel_pda,
                 &bundle.pool.ticket_nonce,

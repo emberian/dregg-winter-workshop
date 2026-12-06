@@ -755,12 +755,14 @@ fn unlinkable_drgdel02_bundles_verify_share_zero_commitment_bytes_and_reject_tam
 #[test]
 fn belt_latch_qsagblt1_and_chan_nym_2of3_quorum_block_rollback_and_preserve_idempotent_nonce() {
     use panzk_passkey_wasm::chan::{
-        BELT_LATCH_IDLE_LEN, BELT_LATCH_LATCHED_LEN, QuorumEnclaveKey, QuorumFloorAttestation,
-        TeeVendor, quorum_floor_message, verify_quorum_floor,
+        BELT_SEALED_IDLE_LEN, BELT_SEALED_LATCHED_LEN, BELT_WAL_ENVELOPE_MAGIC,
+        BeltLatchFixedState, QuorumEnclaveKey, QuorumFloorAttestation, TeeVendor,
+        quorum_commit_message, quorum_floor_message, verify_quorum_commit, verify_quorum_floor,
     };
     use panzk_passkey_wasm::{
         belt_export_state, belt_restore_state, pool_chan_nym_for, snap2_begin_attempt,
-        snap2_commit_attempt, snap2_verify_quorum_floor,
+        snap2_commit_attempt, snap2_mint_commit_challenge, snap2_mint_floor_challenge,
+        snap2_pin_enclaves, snap2_sync_superseded_belt, snap2_verify_quorum_floor,
     };
 
     let prf = [0x9Au8; 32];
@@ -785,12 +787,12 @@ fn belt_latch_qsagblt1_and_chan_nym_2of3_quorum_block_rollback_and_preserve_idem
         QuorumEnclaveKey { vendor: TeeVendor::IntelTdx, pubkey: sk_tdx.verifying_key().to_bytes() },
         QuorumEnclaveKey { vendor: TeeVendor::AwsNitro, pubkey: sk_nitro.verifying_key().to_bytes() },
     ];
-    let sign_att = |sk: &SigningKey,
-                    vendor: TeeVendor,
-                    chan_nym: [u8; 32],
-                    ep: u64,
-                    dig: [u8; 32],
-                    challenge_nonce: [u8; 32]| {
+    let sign_floor = |sk: &SigningKey,
+                      vendor: TeeVendor,
+                      chan_nym: [u8; 32],
+                      ep: u64,
+                      dig: [u8; 32],
+                      challenge_nonce: [u8; 32]| {
         let msg = quorum_floor_message(&chan_nym, ep, &dig, &challenge_nonce, vendor);
         QuorumFloorAttestation {
             vendor,
@@ -802,119 +804,192 @@ fn belt_latch_qsagblt1_and_chan_nym_2of3_quorum_block_rollback_and_preserve_idem
             signature: sk.sign(&msg).to_bytes(),
         }
     };
+    let sign_commit = |sk: &SigningKey,
+                       vendor: TeeVendor,
+                       chan_nym: [u8; 32],
+                       ep: u64,
+                       dig: [u8; 32],
+                       challenge_nonce: [u8; 32]| {
+        let msg = quorum_commit_message(&chan_nym, ep, &dig, &challenge_nonce, vendor);
+        QuorumFloorAttestation {
+            vendor,
+            enclave_pubkey: sk.verifying_key().to_bytes(),
+            chan_nym,
+            epoch: ep,
+            msg_digest: dig,
+            challenge_nonce,
+            signature: sk.sign(&msg).to_bytes(),
+        }
+    };
 
-    let floor_nonce = [0xE1u8; 32];
-    let stale_floor_nonce = [0xE0u8; 32];
-    let commit_nonce = [0xE2u8; 32];
+    // Pin trusted enclaves on session once; swapping enclaves mid-session MUST fail (B-P1-5)!
+    assert!(
+        sess.begin_snap2_attempt(
+            &channel_pda, 6, 10, 5_000, &[0x11; 32], &[0x22; 32], &[0x33; 32], &[0x44; 32],
+            &[], 8, [0x71; 32],
+        )
+        .unwrap_err()
+        .contains("not pinned")
+    );
+    sess.pin_quorum_enclaves(trusted.to_vec()).unwrap();
+    // Idempotent re-pin succeeds; swapping to a rogue enclave set fails!
+    sess.pin_quorum_enclaves(trusted.to_vec()).unwrap();
+    let rogue_sk = SigningKey::from_bytes(&[0xEE; 32]);
+    let rogue_trusted = vec![
+        QuorumEnclaveKey { vendor: TeeVendor::AmdSevSnp, pubkey: rogue_sk.verifying_key().to_bytes() },
+        trusted[1],
+    ];
+    assert!(sess.pin_quorum_enclaves(rogue_trusted).is_err());
 
-    // Initial QSAGBLT1 state is exact 49 B idle!
-    let idle0 = sess.belt_state_bytes().unwrap();
-    assert_eq!(idle0.len(), BELT_LATCH_IDLE_LEN);
-    assert_eq!(&idle0[..8], b"QSAGBLT1");
+    // Initial sealed DRGBLT2 state is exact 117 B idle (NOT raw unkeyed 49 B QSAGBLT1)!
+    let idle0 = sess.belt_state_bytes(&channel_pda).unwrap();
+    assert_eq!(idle0.len(), BELT_SEALED_IDLE_LEN);
+    assert_eq!(&idle0[..8], BELT_WAL_ENVELOPE_MAGIC);
+    // Raw unkeyed 49 B QSAGBLT1 bytes MUST be rejected by restore_belt_state (A-P0-2 / B-P1-6)!
+    let mut raw_unkeyed = [0u8; 256];
+    let raw_len = BeltLatchFixedState::new_empty().encode_into(&mut raw_unkeyed).unwrap();
+    assert!(
+        sess.restore_belt_state(&channel_pda, &raw_unkeyed[..raw_len]).is_err(),
+        "raw unkeyed QSAGBLT1 must never be trusted from IndexedDB"
+    );
+    // Cross-channel DRGBLT2 swap MUST fail!
+    assert!(sess.restore_belt_state(&channel_pda_2, &idle0).is_err());
+
+    // 0. Hostile A-P0-3 regression: `seen_keys` poisoning attack!
+    //    Prepend garbage-sig quote claiming honest Intel TDX (epoch 0), followed by honest Intel TDX
+    //    valid epoch 10 quote, lagging AMD SEV-SNP valid epoch 9 quote, and lying AWS Nitro epoch 0.
+    //    Honest Intel TDX's valid epoch 10 quote MUST still win (`Ok(10)`, NOT `Ok(9)`)!
+    let poison_nonce = [0xD1u8; 32];
+    let mut junk_tdx = sign_floor(&sk_tdx, TeeVendor::IntelTdx, nym, 0, [0x00; 32], poison_nonce);
+    junk_tdx.signature[0] ^= 0xFF; // garbage signature
+    let poisoned_floor_quotes = [
+        junk_tdx,
+        sign_floor(&sk_tdx, TeeVendor::IntelTdx, nym, 10, [0xAA; 32], poison_nonce),
+        sign_floor(&sk_sev, TeeVendor::AmdSevSnp, nym, 9, [0x99; 32], poison_nonce),
+        sign_floor(&sk_nitro, TeeVendor::AwsNitro, nym, 0, [0x00; 32], poison_nonce),
+    ];
+    assert_eq!(
+        verify_quorum_floor(&nym, &poison_nonce, &trusted, &poisoned_floor_quotes),
+        Ok(10),
+        "garbage-sig quote for honest Enclave A must NOT poison seen_keys"
+    );
+    // Same seen_keys poisoning resistance on `verify_quorum_commit`:
+    let mut junk_commit_tdx = sign_commit(&sk_tdx, TeeVendor::IntelTdx, nym, 10, [0xAA; 32], poison_nonce);
+    junk_commit_tdx.signature[17] ^= 0x80;
+    let poisoned_commit_quotes = [
+        junk_commit_tdx,
+        sign_commit(&sk_tdx, TeeVendor::IntelTdx, nym, 10, [0xAA; 32], poison_nonce),
+        sign_commit(&sk_nitro, TeeVendor::AwsNitro, nym, 10, [0xAA; 32], poison_nonce),
+    ];
+    assert!(verify_quorum_commit(&nym, 10, &[0xAA; 32], &poison_nonce, &trusted, &poisoned_commit_quotes).is_ok());
+
+    // Domain separation (A-P0-3 / B-P1-5): FLOOR quote cannot verify as COMMIT quote, and vice versa!
+    let floor_as_commit = [
+        sign_floor(&sk_tdx, TeeVendor::IntelTdx, nym, 10, [0xAA; 32], poison_nonce),
+        sign_floor(&sk_nitro, TeeVendor::AwsNitro, nym, 10, [0xAA; 32], poison_nonce),
+    ];
+    assert!(
+        verify_quorum_commit(&nym, 10, &[0xAA; 32], &poison_nonce, &trusted, &floor_as_commit).is_err(),
+        "DRGSNAP2/FLOOR/v1 quotes must NEVER pass verify_quorum_commit"
+    );
+    assert!(
+        verify_quorum_floor(&nym, &poison_nonce, &trusted, &poisoned_commit_quotes[1..]).is_err(),
+        "DRGSNAP2/COMMIT/v1 quotes must NEVER pass verify_quorum_floor"
+    );
 
     // 1. Rollback attack: 1 lying enclave (SEV-SNP) claims floor = 0, while honest TDX & Nitro report floor = 5!
-    let floor_quotes_with_liar = [
-        sign_att(&sk_sev, TeeVendor::AmdSevSnp, nym, 0, [0x00; 32], floor_nonce),
-        sign_att(&sk_tdx, TeeVendor::IntelTdx, nym, 5, [0x55; 32], floor_nonce),
-        sign_att(&sk_nitro, TeeVendor::AwsNitro, nym, 5, [0x55; 32], floor_nonce),
+    let floor_nonce_1 = sess.mint_floor_challenge(&channel_pda, [0x01; 32]).unwrap();
+    let stale_floor_nonce = [0xE0u8; 32];
+    let floor_quotes_1 = [
+        sign_floor(&sk_sev, TeeVendor::AmdSevSnp, nym, 0, [0x00; 32], floor_nonce_1),
+        sign_floor(&sk_tdx, TeeVendor::IntelTdx, nym, 5, [0x55; 32], floor_nonce_1),
+        sign_floor(&sk_nitro, TeeVendor::AwsNitro, nym, 5, [0x55; 32], floor_nonce_1),
     ];
-    // Replaying a historical floor response signed under an earlier `stale_floor_nonce` against
-    // the fresh `floor_nonce` (e.g. if local WAL was lost) MUST BE REJECTED!
     let stale_historical_quotes = [
-        sign_att(&sk_tdx, TeeVendor::IntelTdx, nym, 1, [0x11; 32], stale_floor_nonce),
-        sign_att(&sk_nitro, TeeVendor::AwsNitro, nym, 1, [0x11; 32], stale_floor_nonce),
+        sign_floor(&sk_tdx, TeeVendor::IntelTdx, nym, 1, [0x11; 32], stale_floor_nonce),
+        sign_floor(&sk_nitro, TeeVendor::AwsNitro, nym, 1, [0x11; 32], stale_floor_nonce),
     ];
-    assert!(
-        verify_quorum_floor(&nym, &floor_nonce, &trusted, &stale_historical_quotes).is_err(),
-        "replayed historical floor quotes with mismatched challenge_nonce must fail"
-    );
-    assert!(
-        verify_quorum_floor(&nym, &[0u8; 32], &trusted, &floor_quotes_with_liar).is_err(),
-        "all-zero challenge_nonce must fail closed"
-    );
+    assert!(verify_quorum_floor(&nym, &floor_nonce_1, &trusted, &stale_historical_quotes).is_err());
+    assert!(verify_quorum_floor(&nym, &[0u8; 32], &trusted, &floor_quotes_1).is_err());
 
-    // Attempting to seal/restore epoch 3 against floor 5 MUST FAIL despite the lying enclave!
+    // Attempting epoch 3 against floor 5 MUST FAIL despite the lying enclave!
     let err_rb = sess
         .begin_snap2_attempt(
-            &channel_pda,
-            3,
-            10,
-            5_000,
-            &[0x11; 32],
-            &[0x22; 32],
-            &[0x33; 32],
-            &[0x44; 32],
-            &floor_nonce,
-            &trusted,
-            &floor_quotes_with_liar,
-            8,
-            [0x71; 32],
+            &channel_pda, 3, 10, 5_000, &[0x11; 32], &[0x22; 32], &[0x33; 32], &[0x44; 32],
+            &floor_quotes_1, 8, [0x71; 32],
         )
         .unwrap_err();
     assert!(err_rb.contains("quorum rollback refused"), "{err_rb}");
+    // Floor challenge was consumed (single-use!): calling begin_snap2_attempt again without minting fails!
+    assert!(
+        sess.begin_snap2_attempt(
+            &channel_pda, 6, 10, 5_000, &[0x11; 32], &[0x22; 32], &[0x33; 32], &[0x44; 32],
+            &floor_quotes_1, 8, [0x71; 32],
+        )
+        .unwrap_err()
+        .contains("no pending vault-minted floor challenge")
+    );
 
-    // Single-vendor attestation alone (even two copies of same vendor) MUST FAIL!
+    // Single-vendor attestation alone MUST FAIL!
+    let floor_nonce_sv = sess.mint_floor_challenge(&channel_pda, [0x02; 32]).unwrap();
+    let single_quote = [sign_floor(&sk_sev, TeeVendor::AmdSevSnp, nym, 0, [0x00; 32], floor_nonce_sv)];
     let err_single = sess
         .begin_snap2_attempt(
-            &channel_pda,
-            6,
-            10,
-            5_000,
-            &[0x11; 32],
-            &[0x22; 32],
-            &[0x33; 32],
-            &[0x44; 32],
-            &floor_nonce,
-            &trusted,
-            &[floor_quotes_with_liar[0]],
-            8,
-            [0x71; 32],
+            &channel_pda, 6, 10, 5_000, &[0x11; 32], &[0x22; 32], &[0x33; 32], &[0x44; 32],
+            &single_quote, 8, [0x71; 32],
         )
         .unwrap_err();
     assert!(err_single.contains("distinct TEE vendors"), "{err_single}");
 
     // 2. On-chain Channel.settled_seq floor blocks stale seq = 7 < settled_seq = 8!
+    let floor_nonce_2 = sess.mint_floor_challenge(&channel_pda, [0x03; 32]).unwrap();
+    let floor_quotes_2 = [
+        sign_floor(&sk_sev, TeeVendor::AmdSevSnp, nym, 0, [0x00; 32], floor_nonce_2),
+        sign_floor(&sk_tdx, TeeVendor::IntelTdx, nym, 5, [0x55; 32], floor_nonce_2),
+        sign_floor(&sk_nitro, TeeVendor::AwsNitro, nym, 5, [0x55; 32], floor_nonce_2),
+    ];
     let err_chain = sess
         .begin_snap2_attempt(
-            &channel_pda,
-            6,
-            7,
-            5_000,
-            &[0x11; 32],
-            &[0x22; 32],
-            &[0x33; 32],
-            &[0x44; 32],
-            &floor_nonce,
-            &trusted,
-            &floor_quotes_with_liar,
-            8,
-            [0x71; 32],
+            &channel_pda, 6, 7, 5_000, &[0x11; 32], &[0x22; 32], &[0x33; 32], &[0x44; 32],
+            &floor_quotes_2, 8, [0x71; 32],
         )
         .unwrap_err();
     assert!(err_chain.contains("Channel.settled_seq"), "{err_chain}");
 
-    // 3. Honest epoch 6 > floor 5 & seq 10 >= 8 arms 125 B latched QSAGBLT1 record!
+    // 3. Honest epoch 6 > floor 5 & seq 10 >= 8 arms 193 B sealed DRGBLT2 record!
+    let floor_nonce_3 = sess.mint_floor_challenge(&channel_pda, [0x04; 32]).unwrap();
+    let floor_quotes_3 = [
+        sign_floor(&sk_sev, TeeVendor::AmdSevSnp, nym, 0, [0x00; 32], floor_nonce_3),
+        sign_floor(&sk_tdx, TeeVendor::IntelTdx, nym, 5, [0x55; 32], floor_nonce_3),
+        sign_floor(&sk_nitro, TeeVendor::AwsNitro, nym, 5, [0x55; 32], floor_nonce_3),
+    ];
     let attempt = sess
         .begin_snap2_attempt(
-            &channel_pda,
-            6,
-            10,
-            5_000,
-            &[0x11; 32],
-            &[0x22; 32],
-            &[0x33; 32],
-            &[0x44; 32],
-            &floor_nonce,
-            &trusted,
-            &floor_quotes_with_liar,
-            8,
-            [0x71; 32],
+            &channel_pda, 6, 10, 5_000, &[0x11; 32], &[0x22; 32], &[0x33; 32], &[0x44; 32],
+            &floor_quotes_3, 8, [0x71; 32],
         )
         .unwrap();
     assert!(!attempt.was_idempotent_retry);
     assert_eq!(attempt.floor_quorum, 5);
-    assert_eq!(attempt.qsagblt1_latched.len(), BELT_LATCH_LATCHED_LEN);
-    assert_eq!(&attempt.qsagblt1_latched[..8], b"QSAGBLT1");
+    assert_eq!(attempt.qsagblt1_latched.len(), BELT_SEALED_LATCHED_LEN);
+    assert_eq!(&attempt.qsagblt1_latched[..8], BELT_WAL_ENVELOPE_MAGIC);
+    // retry_salt is encrypted inside DRGBLT2, never leaked in cleartext!
+    assert!(
+        !attempt.qsagblt1_latched.windows(32).any(|w| w == attempt.retry_salt),
+        "retry_salt must not appear in cleartext inside DRGBLT2"
+    );
+    // Context-bound nonce (A-P0-2): reusing exact same retry_salt for epoch 7 or channel 2 yields a different nonce!
+    let nonce_ep7 = sess.derive_snap2_nonce(&nym, 7, &attempt.msg_digest, &attempt.retry_salt).unwrap();
+    let nonce_ch2 = sess.derive_snap2_nonce(&nym_2, 6, &attempt.msg_digest, &attempt.retry_salt).unwrap();
+    let nonce_dig2 = sess.derive_snap2_nonce(&nym, 6, &[0x99; 32], &attempt.retry_salt).unwrap();
+    assert_ne!(attempt.aead_nonce, nonce_ep7);
+    assert_ne!(attempt.aead_nonce, nonce_ch2);
+    assert_ne!(attempt.aead_nonce, nonce_dig2);
+
+    // Per-chan_nym belt isolation: channel_pda_2 is still idle at next_epoch = 0!
+    assert!(!sess.belt_state(&channel_pda_2).unwrap().has_in_flight);
+    assert_eq!(sess.belt_state(&channel_pda_2).unwrap().next_epoch, 0);
+
     let ct_before_crash = sess
         .vault_seal(attempt.aead_nonce, b"DRGSNAP2", b"state-epoch-6")
         .unwrap();
@@ -925,103 +1000,114 @@ fn belt_latch_qsagblt1_and_chan_nym_2of3_quorum_block_rollback_and_preserve_idem
         .unwrap();
     let anchor = sess.latch_anchor().unwrap();
     let mut unsynced = Session::restore_at_least(&prf, 1, &pk_chan, &wrapped, anchor).unwrap();
+    unsynced.pin_quorum_enclaves(trusted.to_vec()).unwrap();
     assert!(unsynced.is_awaiting_anchor_sync());
-    unsynced.restore_belt_state(&attempt.qsagblt1_latched).unwrap();
+    unsynced.restore_belt_state(&channel_pda, &attempt.qsagblt1_latched).unwrap();
+    let un_floor_nonce = unsynced.mint_floor_challenge(&channel_pda, [0x05; 32]).unwrap();
+    let un_floor_quotes = [
+        sign_floor(&sk_tdx, TeeVendor::IntelTdx, nym, 5, [0x55; 32], un_floor_nonce),
+        sign_floor(&sk_nitro, TeeVendor::AwsNitro, nym, 5, [0x55; 32], un_floor_nonce),
+    ];
     let err_anchor_begin = unsynced
         .begin_snap2_attempt(
-            &channel_pda,
-            6,
-            10,
-            5_000,
-            &[0x11; 32],
-            &[0x22; 32],
-            &[0x33; 32],
-            &[0x44; 32],
-            &floor_nonce,
-            &trusted,
-            &floor_quotes_with_liar,
-            8,
-            [0x71; 32],
+            &channel_pda, 6, 10, 5_000, &[0x11; 32], &[0x22; 32], &[0x33; 32], &[0x44; 32],
+            &un_floor_quotes, 8, [0x71; 32],
         )
         .unwrap_err();
     assert!(err_anchor_begin.contains("DRGSNAP1 recovery latch armed"), "{err_anchor_begin}");
-    let commit_quotes_check = [
-        sign_att(&sk_tdx, TeeVendor::IntelTdx, nym, 6, attempt.msg_digest, commit_nonce),
-        sign_att(&sk_nitro, TeeVendor::AwsNitro, nym, 6, attempt.msg_digest, commit_nonce),
+    let un_commit_nonce = unsynced
+        .mint_commit_challenge(&channel_pda, 6, &attempt.msg_digest, [0x06; 32])
+        .unwrap();
+    let un_commit_quotes = [
+        sign_commit(&sk_tdx, TeeVendor::IntelTdx, nym, 6, attempt.msg_digest, un_commit_nonce),
+        sign_commit(&sk_nitro, TeeVendor::AwsNitro, nym, 6, attempt.msg_digest, un_commit_nonce),
     ];
     let err_anchor_commit = unsynced
-        .commit_snap2_attempt(
-            &channel_pda,
-            6,
-            &attempt.msg_digest,
-            &commit_nonce,
-            &trusted,
-            &commit_quotes_check,
-        )
+        .commit_snap2_attempt(&channel_pda, 6, &attempt.msg_digest, &un_commit_quotes)
         .unwrap_err();
     assert!(err_anchor_commit.contains("DRGSNAP1 recovery latch armed"), "{err_anchor_commit}");
-    // Once `snapshot_open` catches up to `anchor`, `awaiting_anchor_sync` clears and commit succeeds!
     unsynced.snapshot_open(&snap_blob).unwrap();
     assert!(!unsynced.is_awaiting_anchor_sync());
-    assert_eq!(
+    let committed_idle = unsynced
+        .commit_snap2_attempt(&channel_pda, 6, &attempt.msg_digest, &un_commit_quotes)
+        .unwrap();
+    assert_eq!(committed_idle.len(), BELT_SEALED_IDLE_LEN);
+
+    // 3c. Equal-next_epoch state transition guards (A-P0-2 / B-P1-6):
+    //     - Restoring latched record into idle session at equal next_epoch=7 (`false -> true`) MUST FAIL!
+    assert!(
         unsynced
-            .commit_snap2_attempt(
-                &channel_pda,
-                6,
-                &attempt.msg_digest,
-                &commit_nonce,
-                &trusted,
-                &commit_quotes_check,
-            )
-            .unwrap()
-            .len(),
-        BELT_LATCH_IDLE_LEN
+            .restore_belt_state(&channel_pda, &attempt.qsagblt1_latched)
+            .unwrap_err()
+            .contains("false -> true")
+    );
+    //     - Restoring idle record into armed session at equal next_epoch=7 (`true -> false`) MUST FAIL!
+    assert!(
+        sess.restore_belt_state(&channel_pda, &committed_idle)
+            .unwrap_err()
+            .contains("true -> false")
     );
 
-    // Simulate browser tab crash & reload: restore session and persisted 125 B QSAGBLT1 from IndexedDB!
+    // 3d. Superseded retry check (A-P0-3): if quorum floor has already reached >= 6 on another device,
+    //     idempotent retry at epoch 6 MUST be rejected cleanly, and `sync_superseded_belt` advances to idle!
+    let mut sup_sess = Session::restore_genesis(&prf, 1, &pk_chan, &wrapped).unwrap();
+    sup_sess.pin_quorum_enclaves(trusted.to_vec()).unwrap();
+    sup_sess.restore_belt_state(&channel_pda, &attempt.qsagblt1_latched).unwrap();
+    let sup_nonce = sup_sess.mint_floor_challenge(&channel_pda, [0x07; 32]).unwrap();
+    let sup_quotes = [
+        sign_floor(&sk_tdx, TeeVendor::IntelTdx, nym, 7, [0x77; 32], sup_nonce),
+        sign_floor(&sk_nitro, TeeVendor::AwsNitro, nym, 7, [0x77; 32], sup_nonce),
+    ];
+    let err_sup = sup_sess
+        .begin_snap2_attempt(
+            &channel_pda, 6, 10, 5_000, &[0x11; 32], &[0x22; 32], &[0x33; 32], &[0x44; 32],
+            &sup_quotes, 8, [0x71; 32],
+        )
+        .unwrap_err();
+    assert!(err_sup.contains("superseded retry"), "{err_sup}");
+    let sup_nonce2 = sup_sess.mint_floor_challenge(&channel_pda, [0x08; 32]).unwrap();
+    let sup_quotes2 = [
+        sign_floor(&sk_tdx, TeeVendor::IntelTdx, nym, 7, [0x77; 32], sup_nonce2),
+        sign_floor(&sk_nitro, TeeVendor::AwsNitro, nym, 7, [0x77; 32], sup_nonce2),
+    ];
+    let sup_idle = sup_sess.sync_superseded_belt(&channel_pda, &sup_quotes2).unwrap();
+    assert_eq!(sup_idle.len(), BELT_SEALED_IDLE_LEN);
+    assert!(!sup_sess.belt_state(&channel_pda).unwrap().has_in_flight);
+    assert_eq!(sup_sess.belt_state(&channel_pda).unwrap().next_epoch, 8);
+
+    // Simulate browser tab crash & reload: restore session and persisted 193 B DRGBLT2 from IndexedDB!
     let mut crashed = Session::restore_genesis(&prf, 1, &pk_chan, &wrapped).unwrap();
+    crashed.pin_quorum_enclaves(trusted.to_vec()).unwrap();
     let mut tampered = attempt.qsagblt1_latched.clone();
-    tampered[20] ^= 1;
-    assert!(crashed.restore_belt_state(&tampered).is_err(), "tampered QSAGBLT1 MAC must fail");
-    crashed.restore_belt_state(&attempt.qsagblt1_latched).unwrap();
+    tampered[60] ^= 1;
+    assert!(crashed.restore_belt_state(&channel_pda, &tampered).is_err(), "tampered DRGBLT2 AEAD must fail");
+    crashed.restore_belt_state(&channel_pda, &attempt.qsagblt1_latched).unwrap();
 
     // Conflicting equivocating retry at epoch 6 (different mmr_root) MUST FAIL!
+    let cr_nonce_eq = crashed.mint_floor_challenge(&channel_pda, [0x09; 32]).unwrap();
+    let cr_quotes_eq = [
+        sign_floor(&sk_tdx, TeeVendor::IntelTdx, nym, 5, [0x55; 32], cr_nonce_eq),
+        sign_floor(&sk_nitro, TeeVendor::AwsNitro, nym, 5, [0x55; 32], cr_nonce_eq),
+    ];
     let err_equiv = crashed
         .begin_snap2_attempt(
-            &channel_pda,
-            6,
-            10,
-            5_000,
-            &[0x99; 32],
-            &[0x22; 32],
-            &[0x33; 32],
-            &[0x44; 32],
-            &floor_nonce,
-            &trusted,
-            &floor_quotes_with_liar,
-            8,
-            [0x88; 32],
+            &channel_pda, 6, 10, 5_000, &[0x99; 32], &[0x22; 32], &[0x33; 32], &[0x44; 32],
+            &cr_quotes_eq, 8, [0x88; 32],
         )
         .unwrap_err();
     assert!(err_equiv.contains("ConflictingRetry"), "{err_equiv}");
 
     // Idempotent retry of the EXACT same epoch-6 state returns IDENTICAL retry_salt, aead_nonce,
     // and bit-identical AES-256-GCM ciphertext (even if caller passes a different fresh_retry_salt)!
+    let cr_nonce_ok = crashed.mint_floor_challenge(&channel_pda, [0x0A; 32]).unwrap();
+    let cr_quotes_ok = [
+        sign_floor(&sk_tdx, TeeVendor::IntelTdx, nym, 5, [0x55; 32], cr_nonce_ok),
+        sign_floor(&sk_nitro, TeeVendor::AwsNitro, nym, 5, [0x55; 32], cr_nonce_ok),
+    ];
     let retry = crashed
         .begin_snap2_attempt(
-            &channel_pda,
-            6,
-            10,
-            5_000,
-            &[0x11; 32],
-            &[0x22; 32],
-            &[0x33; 32],
-            &[0x44; 32],
-            &floor_nonce,
-            &trusted,
-            &floor_quotes_with_liar,
-            8,
-            [0xFF; 32], // ignored because latched salt MUST be replayed!
+            &channel_pda, 6, 10, 5_000, &[0x11; 32], &[0x22; 32], &[0x33; 32], &[0x44; 32],
+            &cr_quotes_ok, 8, [0xFF; 32],
         )
         .unwrap();
     assert!(retry.was_idempotent_retry);
@@ -1032,51 +1118,42 @@ fn belt_latch_qsagblt1_and_chan_nym_2of3_quorum_block_rollback_and_preserve_idem
         .unwrap();
     assert_eq!(ct_after_crash, ct_before_crash);
 
-    // 4. Commit with 2-of-3 distinct-vendor quorum countersignatures -> exact 49 B idle QSAGBLT1!
-    let commit_quotes = [
-        sign_att(&sk_tdx, TeeVendor::IntelTdx, nym, 6, attempt.msg_digest, commit_nonce),
-        sign_att(&sk_nitro, TeeVendor::AwsNitro, nym, 6, attempt.msg_digest, commit_nonce),
+    // 4. Commit with 2-of-3 distinct-vendor DRGSNAP2/COMMIT/v1 countersignatures -> exact 117 B idle DRGBLT2!
+    let commit_nonce = crashed
+        .mint_commit_challenge(&channel_pda, 6, &attempt.msg_digest, [0x0B; 32])
+        .unwrap();
+    let wrong_nonce_commit_quotes = [
+        sign_commit(&sk_tdx, TeeVendor::IntelTdx, nym, 6, attempt.msg_digest, stale_floor_nonce),
+        sign_commit(&sk_nitro, TeeVendor::AwsNitro, nym, 6, attempt.msg_digest, stale_floor_nonce),
     ];
-    // Replaying commit quotes signed under the wrong nonce MUST FAIL!
     assert!(
         crashed
-            .commit_snap2_attempt(
-                &channel_pda,
-                6,
-                &attempt.msg_digest,
-                &stale_floor_nonce,
-                &trusted,
-                &commit_quotes,
-            )
+            .commit_snap2_attempt(&channel_pda, 6, &attempt.msg_digest, &wrong_nonce_commit_quotes)
             .is_err()
     );
+    let commit_quotes = [
+        sign_commit(&sk_tdx, TeeVendor::IntelTdx, nym, 6, attempt.msg_digest, commit_nonce),
+        sign_commit(&sk_nitro, TeeVendor::AwsNitro, nym, 6, attempt.msg_digest, commit_nonce),
+    ];
     let idle_after = crashed
-        .commit_snap2_attempt(
-            &channel_pda,
-            6,
-            &attempt.msg_digest,
-            &commit_nonce,
-            &trusted,
-            &commit_quotes,
-        )
+        .commit_snap2_attempt(&channel_pda, 6, &attempt.msg_digest, &commit_quotes)
         .unwrap();
-    assert_eq!(idle_after.len(), BELT_LATCH_IDLE_LEN);
-    assert_eq!(&idle_after[..8], b"QSAGBLT1");
-    assert!(!crashed.belt_state().has_in_flight);
-    assert_eq!(crashed.belt_state().next_epoch, 7);
+    assert_eq!(idle_after.len(), BELT_SEALED_IDLE_LEN);
+    assert_eq!(&idle_after[..8], BELT_WAL_ENVELOPE_MAGIC);
+    assert!(!crashed.belt_state(&channel_pda).unwrap().has_in_flight);
+    assert_eq!(crashed.belt_state(&channel_pda).unwrap().next_epoch, 7);
 
-    // Rolling back the restored belt to the older 49 B idle state (next_epoch 0 < 7) fails!
-    assert!(crashed.restore_belt_state(&idle0).is_err());
+    // Rolling back the restored belt to the older 117 B idle state (next_epoch 0 < 7) fails!
+    assert!(crashed.restore_belt_state(&channel_pda, &idle0).is_err());
 
-    // 5. Verify ALL WASM C-ABI entrypoints (`pool_chan_nym_for`, `belt_export_state`,
-    //    `belt_restore_state`, `snap2_verify_quorum_floor`, `snap2_begin_attempt`, `snap2_commit_attempt`).
+    // 5. Verify ALL WASM C-ABI entrypoints + module-level BELT_LATCHES persistence across `chan_clear`!
     let mut enc_trusted = Vec::new();
     for k in &trusted {
         enc_trusted.extend_from_slice(&k.encode());
     }
-    let mut enc_floor = Vec::new();
-    for a in &floor_quotes_with_liar {
-        enc_floor.extend_from_slice(&a.encode());
+    let mut enc_floor_1 = Vec::new();
+    for a in &floor_quotes_1 {
+        enc_floor_1.extend_from_slice(&a.encode());
     }
     let mut enc_stale = Vec::new();
     for a in &stale_historical_quotes {
@@ -1087,6 +1164,7 @@ fn belt_latch_qsagblt1_and_chan_nym_2of3_quorum_block_rollback_and_preserve_idem
     let _ = call_wasm(chan_clear, &[]);
     assert_eq!(call_wasm(chan_new, &pack(&[&1u64.to_le_bytes(), &[0x41; 32]])).0, 0);
     assert_eq!(call_wasm(session_open, &pack(&[&prf, &[7; 12]])).0, 0);
+    assert_eq!(call_wasm(snap2_pin_enclaves, &pack(&[&enc_trusted])).0, 0);
     let (rc_nym, nym_out) = call_wasm(pool_chan_nym_for, &pack(&[&channel_pda]));
     assert_eq!(rc_nym, 0);
     assert_eq!(nym_out, nym);
@@ -1094,20 +1172,36 @@ fn belt_latch_qsagblt1_and_chan_nym_2of3_quorum_block_rollback_and_preserve_idem
     // WASM `snap2_verify_quorum_floor` accepts fresh nonce (returns max_epoch = 5) and rejects stale replay!
     let (rc_vf, vf_out) = call_wasm(
         snap2_verify_quorum_floor,
-        &pack(&[&nym, &floor_nonce, &enc_trusted, &enc_floor]),
+        &pack(&[&nym, &floor_nonce_1, &enc_trusted, &enc_floor_1]),
     );
     assert_eq!(rc_vf, 0);
     assert_eq!(vf_out, 5u64.to_le_bytes());
     assert_eq!(
         call_wasm(
             snap2_verify_quorum_floor,
-            &pack(&[&nym, &floor_nonce, &enc_trusted, &enc_stale]),
+            &pack(&[&nym, &floor_nonce_1, &enc_trusted, &enc_stale]),
         )
         .0,
         1
     );
 
-    // WASM `snap2_begin_attempt` arms 125 B latched QSAGBLT1, then `snap2_commit_attempt` returns 49 B idle!
+    // Mint floor challenge inside WASM vault, arm epoch 6, then commit!
+    let (rc_mf, mf_nonce_vec) = call_wasm(
+        snap2_mint_floor_challenge,
+        &pack(&[&channel_pda, &[0x21; 32]]),
+    );
+    assert_eq!(rc_mf, 0);
+    let mf_nonce: [u8; 32] = mf_nonce_vec.try_into().unwrap();
+    let wasm_floor_quotes = [
+        sign_floor(&sk_sev, TeeVendor::AmdSevSnp, nym, 0, [0x00; 32], mf_nonce),
+        sign_floor(&sk_tdx, TeeVendor::IntelTdx, nym, 5, [0x55; 32], mf_nonce),
+        sign_floor(&sk_nitro, TeeVendor::AwsNitro, nym, 5, [0x55; 32], mf_nonce),
+    ];
+    let mut enc_wasm_floor = Vec::new();
+    for a in &wasm_floor_quotes {
+        enc_wasm_floor.extend_from_slice(&a.encode());
+    }
+
     let (rc_beg, beg_out) = call_wasm(
         snap2_begin_attempt,
         &pack(&[
@@ -1119,9 +1213,7 @@ fn belt_latch_qsagblt1_and_chan_nym_2of3_quorum_block_rollback_and_preserve_idem
             &[0x22; 32],
             &[0x33; 32],
             &[0x44; 32],
-            &floor_nonce,
-            &enc_trusted,
-            &enc_floor,
+            &enc_wasm_floor,
             &8u64.to_le_bytes(),
             &[0x71; 32],
         ]),
@@ -1131,11 +1223,21 @@ fn belt_latch_qsagblt1_and_chan_nym_2of3_quorum_block_rollback_and_preserve_idem
     assert_eq!(beg_fields.len(), 8);
     assert_eq!(beg_fields[0], nym);
     assert_eq!(beg_fields[2], attempt.msg_digest);
-    assert_eq!(beg_fields[5].len(), BELT_LATCH_LATCHED_LEN);
+    assert_eq!(beg_fields[5].len(), BELT_SEALED_LATCHED_LEN);
 
-    let mut enc_commit = Vec::new();
-    for a in &commit_quotes {
-        enc_commit.extend_from_slice(&a.encode());
+    let (rc_mc, mc_nonce_vec) = call_wasm(
+        snap2_mint_commit_challenge,
+        &pack(&[&channel_pda, &6u64.to_le_bytes(), &attempt.msg_digest, &[0x22; 32]]),
+    );
+    assert_eq!(rc_mc, 0);
+    let mc_nonce: [u8; 32] = mc_nonce_vec.try_into().unwrap();
+    let wasm_commit_quotes = [
+        sign_commit(&sk_tdx, TeeVendor::IntelTdx, nym, 6, attempt.msg_digest, mc_nonce),
+        sign_commit(&sk_nitro, TeeVendor::AwsNitro, nym, 6, attempt.msg_digest, mc_nonce),
+    ];
+    let mut enc_wasm_commit = Vec::new();
+    for a in &wasm_commit_quotes {
+        enc_wasm_commit.extend_from_slice(&a.encode());
     }
     let (rc_com, com_out) = call_wasm(
         snap2_commit_attempt,
@@ -1143,21 +1245,204 @@ fn belt_latch_qsagblt1_and_chan_nym_2of3_quorum_block_rollback_and_preserve_idem
             &channel_pda,
             &6u64.to_le_bytes(),
             &attempt.msg_digest,
-            &commit_nonce,
-            &enc_trusted,
-            &enc_commit,
+            &enc_wasm_commit,
         ]),
     );
     assert_eq!(rc_com, 0);
-    assert_eq!(com_out.len(), BELT_LATCH_IDLE_LEN);
+    assert_eq!(com_out.len(), BELT_SEALED_IDLE_LEN);
 
-    let (rc_exp, exp_out) = call_wasm(belt_export_state, &[]);
+    let (rc_exp, exp_out) = call_wasm(belt_export_state, &pack(&[&channel_pda]));
     assert_eq!(rc_exp, 0);
-    assert_eq!(exp_out.len(), BELT_LATCH_IDLE_LEN);
-    let (rc_res, next_ep_out) = call_wasm(belt_restore_state, &pack(&[&idle_after]));
+    assert_eq!(exp_out.len(), BELT_SEALED_IDLE_LEN);
+    let (rc_res, next_ep_out) = call_wasm(belt_restore_state, &pack(&[&channel_pda, &idle_after]));
     assert_eq!(rc_res, 0);
     assert_eq!(next_ep_out, 7u64.to_le_bytes());
-    let (rc_rb, _) = call_wasm(belt_restore_state, &pack(&[&idle0]));
-    assert_eq!(rc_rb, 1, "WASM belt_restore_state must reject rollback");
+
+    // `chan_clear` MUST NOT wipe module-level `BELT_LATCHES` (A-P0-2)!
+    assert_eq!(call_wasm(chan_clear, &[]).0, 0);
+    assert_eq!(call_wasm(chan_new, &pack(&[&1u64.to_le_bytes(), &[0x41; 32]])).0, 0);
+    assert_eq!(call_wasm(session_open, &pack(&[&prf, &[7; 12]])).0, 0);
+    assert_eq!(call_wasm(snap2_pin_enclaves, &pack(&[&enc_trusted])).0, 0);
+    // Attempting to roll back to `idle0` (next_epoch 0 < 7) OR re-inject `beg_fields[5]` (false -> true at next_epoch 7)
+    // AFTER `chan_clear` MUST BOTH FAIL!
+    let (rc_rb, _) = call_wasm(belt_restore_state, &pack(&[&channel_pda, &idle0]));
+    assert_eq!(rc_rb, 1, "WASM belt_restore_state must reject rollback across chan_clear");
+    let (rc_inj, _) = call_wasm(belt_restore_state, &pack(&[&channel_pda, &beg_fields[5]]));
+    assert_eq!(rc_inj, 1, "WASM belt_restore_state must reject false->true injection across chan_clear");
+
+    // Also smoke-test WASM `snap2_sync_superseded_belt` on `channel_pda_2`!
+    let (rc_mf2, mf2_vec) = call_wasm(snap2_mint_floor_challenge, &pack(&[&channel_pda_2, &[0x31; 32]]));
+    assert_eq!(rc_mf2, 0);
+    let mf2: [u8; 32] = mf2_vec.try_into().unwrap();
+    let mut enc_f2 = Vec::new();
+    for a in &[
+        sign_floor(&sk_tdx, TeeVendor::IntelTdx, nym_2, 2, [0x22; 32], mf2),
+        sign_floor(&sk_nitro, TeeVendor::AwsNitro, nym_2, 2, [0x22; 32], mf2),
+    ] {
+        enc_f2.extend_from_slice(&a.encode());
+    }
+    let (rc_beg2, _) = call_wasm(
+        snap2_begin_attempt,
+        &pack(&[
+            &channel_pda_2, &3u64.to_le_bytes(), &1u64.to_le_bytes(), &100u64.to_le_bytes(),
+            &[0x11; 32], &[0x22; 32], &[0x33; 32], &[0x44; 32],
+            &enc_f2, &0u64.to_le_bytes(), &[0x72; 32],
+        ]),
+    );
+    assert_eq!(rc_beg2, 0);
+    let (rc_mf3, mf3_vec) = call_wasm(snap2_mint_floor_challenge, &pack(&[&channel_pda_2, &[0x32; 32]]));
+    assert_eq!(rc_mf3, 0);
+    let mf3: [u8; 32] = mf3_vec.try_into().unwrap();
+    let mut enc_f3 = Vec::new();
+    for a in &[
+        sign_floor(&sk_tdx, TeeVendor::IntelTdx, nym_2, 4, [0x44; 32], mf3),
+        sign_floor(&sk_nitro, TeeVendor::AwsNitro, nym_2, 4, [0x44; 32], mf3),
+    ] {
+        enc_f3.extend_from_slice(&a.encode());
+    }
+    let (rc_sup, sup_out) = call_wasm(snap2_sync_superseded_belt, &pack(&[&channel_pda_2, &enc_f3]));
+    assert_eq!(rc_sup, 0);
+    assert_eq!(sup_out.len(), BELT_SEALED_IDLE_LEN);
     let _ = call_wasm(chan_clear, &[]);
+}
+
+#[test]
+fn wasm_pool_delegation_bundle_verify_enforces_pinned_depth_pool_id_and_base() {
+    use panzk_passkey::delegation::{
+        DEFAULT_STATEMENT_BASE, PoolDelegationBundle, derive_pool_nullifier_key, es256_cose_key,
+        pool_id_leaf, pool_merkle_root, spend_ticket_nonce,
+    };
+    use panzk_passkey::statement::{Assertion, PoolWitness};
+    use panzk_passkey::zk_passkey::PasskeyProfile;
+    use panzk_passkey_wasm::{pool_delegation_bundle_verify, verify_pool_delegation_bundle};
+
+    let p256_sk = P256SigningKey::from_slice(&[0x33u8; 32]).unwrap();
+    let point = p256_sk.verifying_key().to_sec1_point(false);
+    let xy: [u8; 64] = point.as_bytes()[1..].try_into().unwrap();
+    let qx: [u8; 32] = xy[..32].try_into().unwrap();
+    let qy: [u8; 32] = xy[32..].try_into().unwrap();
+    let rp_id = "localhost";
+    let origin = "http://localhost:8080";
+    let pool_id = [0x61u8; 32];
+    let wrong_pool_id = [0x62u8; 32];
+    let depth = 2usize;
+
+    let mut sess = Session::new(1, [0x44; 32]);
+    let prf = [0x55u8; 32];
+    sess.open(&prf, [3; 12]);
+    let pk_chan = sess.public();
+    let scope = ChannelDelegationScope {
+        channel_id: [0xC1; 32],
+        spend_cap: 500_000,
+        expiry_epoch: 10,
+    };
+    let challenge = sess.challenge(&scope);
+    let cdj = format!(
+        "{{\"type\":\"webauthn.get\",\"challenge\":\"{}\",\"origin\":\"{origin}\",\"crossOrigin\":false}}",
+        b64url(&challenge)
+    )
+    .into_bytes();
+    let mut auth_data = Sha256::digest(rp_id).to_vec();
+    auth_data.extend_from_slice(&[0x05, 0, 0, 0, 1]);
+    let digest = Sha256::digest([auth_data.as_slice(), &Sha256::digest(&cdj)].concat());
+    let sig: P256Sig = p256_sk.sign_prehash(&digest).unwrap();
+    let sig_bytes = sig.to_bytes();
+    let sig_r: [u8; 32] = sig_bytes[..32].try_into().unwrap();
+    let sig_s: [u8; 32] = sig_bytes[32..64].try_into().unwrap();
+    let assertion = Assertion {
+        auth_data,
+        client_data_json: cdj,
+        cose_key: es256_cose_key(&qx, &qy).to_vec(),
+        blind: [0u8; 32],
+        sig_r,
+        sig_s,
+    };
+
+    let nk = derive_pool_nullifier_key(&prf, &pool_id);
+    let leaf = pool_id_leaf(&qx, &qy, &nk);
+    let sibs = vec![[0x11u8; 32], [0x22u8; 32]];
+    let dirs = vec![false, true];
+    let pool_root = pool_merkle_root(&leaf, &sibs, &dirs);
+    let pw = PoolWitness {
+        nk,
+        merkle_sibs: sibs,
+        merkle_dirs: dirs,
+    };
+    let ticket_nonce = spend_ticket_nonce(&pool_id);
+
+    let bundle = PoolDelegationBundle::prove(
+        PasskeyProfile::Everyday80,
+        DEFAULT_STATEMENT_BASE,
+        rp_id.as_bytes().to_vec(),
+        origin.to_string(),
+        true,
+        0,
+        pk_chan,
+        1,
+        scope,
+        pool_id,
+        pool_root,
+        ticket_nonce,
+        &assertion,
+        &pw,
+        [0x88; 32],
+        None,
+    )
+    .expect("prove D=2 pool bundle");
+    let raw = bundle.to_bytes();
+
+    // Matching pinned (depth = 2, pool_id) passes through both Rust twin and WASM C-ABI!
+    assert!(
+        verify_pool_delegation_bundle(&pack(&[&[depth as u8], &pool_id, &raw]))
+            .unwrap()
+            .is_ok()
+    );
+    let _guard = WASM_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let (rc_ok, out_ok) = call_wasm(
+        pool_delegation_bundle_verify,
+        &pack(&[&[depth as u8], &pool_id, &raw]),
+    );
+    assert_eq!(rc_ok, 0);
+    let fields = unpack(&out_ok);
+    assert_eq!(fields[3], &[depth as u8]);
+    assert_eq!(fields[4], &pool_id);
+    assert_eq!(fields[5], &pool_root);
+
+    // Wrong pinned expected_depth (D=1 or D=3) MUST be rejected (A-P0-1)!
+    assert_eq!(
+        call_wasm(
+            pool_delegation_bundle_verify,
+            &pack(&[&[(depth - 1) as u8], &pool_id, &raw]),
+        )
+        .0,
+        1
+    );
+    assert_eq!(
+        call_wasm(
+            pool_delegation_bundle_verify,
+            &pack(&[&[(depth + 1) as u8], &pool_id, &raw]),
+        )
+        .0,
+        1
+    );
+    // Wrong pinned expected_pool_id MUST be rejected (B-P1-2)!
+    assert_eq!(
+        call_wasm(
+            pool_delegation_bundle_verify,
+            &pack(&[&[depth as u8], &wrong_pool_id, &raw]),
+        )
+        .0,
+        1
+    );
+    // Non-pinned `base` MUST be rejected (B-P2-6)!
+    let mut bad_base = bundle.clone();
+    bad_base.base = DEFAULT_STATEMENT_BASE + 8;
+    assert_eq!(
+        call_wasm(
+            pool_delegation_bundle_verify,
+            &pack(&[&[depth as u8], &pool_id, &bad_base.to_bytes()]),
+        )
+        .0,
+        1
+    );
 }

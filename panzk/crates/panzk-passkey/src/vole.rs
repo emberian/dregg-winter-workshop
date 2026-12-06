@@ -23,16 +23,16 @@ use std::sync::{Mutex, OnceLock};
 
 use dsig_realcrypto::sha256::{H0, compress, pad, sha256 as native_sha256};
 use panzk_xorand::blake3::{
-    BLAKE3_INPUT_BITS, BLOCK_LEN as BLAKE3_BLOCK_LEN, CHUNK_END, CHUNK_START, IV as BLAKE3_IV,
-    ROOT, blake3_block_len_wire, blake3_block_wire, blake3_compress, blake3_cv_wire,
-    blake3_flags_wire,
+    BLAKE3_INPUT_BITS, BLOCK_LEN as BLAKE3_BLOCK_LEN, IV as BLAKE3_IV, blake3_block_len_wire,
+    blake3_block_wire, blake3_compress, blake3_cv_wire, blake3_flags_wire,
 };
 use panzk_xorand::{Circuit, Lin, Row, sha256, sha256_block_wire, sha256_hin_wire};
 
 use crate::schedule::{Event, Schedule};
 use crate::statement::{
-    AUTH_DATA_LEN, Assertion, COSE_KEY_LEN, MAX_POOL_DEPTH, PoolStatement, PoolWitness, Statement,
-    le_words,
+    AUTH_DATA_LEN, Assertion, BLAKE3_KEYED_ROOT_FLAGS, BLAKE3_UNKEYED_ROOT_FLAGS, COSE_KEY_LEN,
+    MAX_POOL_DEPTH, PoolStatement, PoolWitness, Statement, le_words, pool_cv_channym,
+    pool_cv_idleaf, pool_cv_nullif, pool_cv_pkhash,
 };
 use crate::PasskeyError;
 use crate::schedule::{CALL_JSON, CALL_P256, CALL_SHA_CDJ, CALL_SHA_KEY, CALL_SHA_MSG, public_words};
@@ -113,24 +113,35 @@ fn subst_lin(l: &Lin, map_wire: impl Fn(usize) -> Lin) -> Lin {
 /// A 64-bit word as forms, bit `i` first.
 type Word = Vec<Lin>;
 
-/// Inline one 64-byte single-chunk root BLAKE3 compression (`cv = IV, counter = 0, block_len = 64,
-/// flags = CHUNK_START | CHUNK_END | ROOT = 0x0b`), emitting exactly `10,752` ARX rows (omitting
-/// the `512` pin rows of `blake3_compress()`) and returning the `256` little-endian digest bit forms
-/// (`state[i] ^ state[i + 8]`). Bit-identical to `blake3::hash` and Solana `sol_blake3::hashv`.
+/// Inline one 64-byte single-chunk BLAKE3 compression parameterized by constant `(cv_words, flags)`
+/// (`counter = 0, block_len = 64`), emitting exactly `10,752` ARX rows (omitting the `512` pin rows
+/// of `blake3_compress()`) and returning the `256` little-endian digest bit forms
+/// (`state[i] ^ state[i + 8]`).
+///
+/// * `(BLAKE3_IV, BLAKE3_UNKEYED_ROOT_FLAGS = 0x0b)` is used exclusively for `sol_blake3`-exact
+///   Merkle internal nodes `H(L || R)`.
+/// * `(pool_cv_*(), BLAKE3_KEYED_ROOT_FLAGS = 0x1b)` is used for domain-separated `pk_hash`,
+///   `id_leaf`, `chan_nym`, and `nullifier` at zero extra ARX rows.
 fn emit_blake3_64(
+    cv_words: &[u32; 8],
+    flags: u32,
     left: &[Lin; 256],
     right: &[Lin; 256],
     inputs: usize,
     combined: &mut Vec<Row>,
 ) -> [Lin; 256] {
     let b3 = blake3_compress();
-    debug_assert_eq!(b3.inputs(), BLAKE3_INPUT_BITS);
-    debug_assert_eq!(b3.rows().len(), BLAKE3_ARX_ROWS + 512);
+    assert_eq!(b3.inputs(), BLAKE3_INPUT_BITS, "blake3_compress input width mismatch");
+    assert_eq!(
+        b3.rows().len(),
+        BLAKE3_ARX_ROWS + 512,
+        "blake3_compress template row count mismatch"
+    );
 
     let mut in_forms = vec![konst(false); BLAKE3_INPUT_BITS];
     for i in 0..8 {
         for j in 0..32 {
-            in_forms[blake3_cv_wire(i, j)] = konst(((BLAKE3_IV[i] >> j) & 1) == 1);
+            in_forms[blake3_cv_wire(i, j)] = konst(((cv_words[i] >> j) & 1) == 1);
         }
     }
     for t in 0..8 {
@@ -141,7 +152,6 @@ fn emit_blake3_64(
     }
     // `counter` wires remain `false` (counter = 0).
     let block_len = BLAKE3_BLOCK_LEN as u32;
-    let flags = CHUNK_START | CHUNK_END | ROOT;
     for j in 0..32 {
         in_forms[blake3_block_len_wire(j)] = konst(((block_len >> j) & 1) == 1);
         in_forms[blake3_flags_wire(j)] = konst(((flags >> j) & 1) == 1);
@@ -163,12 +173,17 @@ fn emit_blake3_64(
             c: subst_lin(&r.c, &map_bw),
         });
     }
-    debug_assert_eq!(inputs + combined.len(), blk_row0 + BLAKE3_ARX_ROWS);
+    assert_eq!(
+        inputs + combined.len(),
+        blk_row0 + BLAKE3_ARX_ROWS,
+        "blake3 ARX row count mismatch"
+    );
 
     core::array::from_fn(|k| {
         let pin_row = &b3.rows()[BLAKE3_ARX_ROWS + k];
-        debug_assert!(
-            pin_row.a.ws.is_empty() && !pin_row.a.c && pin_row.b.ws.is_empty() && !pin_row.b.c
+        assert!(
+            pin_row.a.ws.is_empty() && !pin_row.a.c && pin_row.b.ws.is_empty() && !pin_row.b.c,
+            "blake3_compress output pin row {k} is not linear-only"
         );
         subst_lin(&pin_row.c, &map_bw)
     })
@@ -554,10 +569,43 @@ impl VoleSystem {
             let chan_pda_bits: [Lin; 256] = core::array::from_fn(|k| wire(channel_pda0 + k));
             let nonce_bits: [Lin; 256] = core::array::from_fn(|k| wire(ticket_nonce0 + k));
 
-            let pk_hash = emit_blake3_64(&qx_bits, &qy_bits, inputs, &mut combined);
-            let id_leaf = emit_blake3_64(&pk_hash, &nk_bits, inputs, &mut combined);
-            let chan_nym = emit_blake3_64(&nk_bits, &chan_pda_bits, inputs, &mut combined);
-            let nullifier = emit_blake3_64(&nk_bits, &nonce_bits, inputs, &mut combined);
+            let cv_pk = pool_cv_pkhash();
+            let cv_leaf = pool_cv_idleaf();
+            let cv_nym = pool_cv_channym();
+            let cv_null = pool_cv_nullif();
+
+            let pk_hash = emit_blake3_64(
+                &cv_pk,
+                BLAKE3_KEYED_ROOT_FLAGS,
+                &qx_bits,
+                &qy_bits,
+                inputs,
+                &mut combined,
+            );
+            let id_leaf = emit_blake3_64(
+                &cv_leaf,
+                BLAKE3_KEYED_ROOT_FLAGS,
+                &pk_hash,
+                &nk_bits,
+                inputs,
+                &mut combined,
+            );
+            let chan_nym = emit_blake3_64(
+                &cv_nym,
+                BLAKE3_KEYED_ROOT_FLAGS,
+                &nk_bits,
+                &chan_pda_bits,
+                inputs,
+                &mut combined,
+            );
+            let nullifier = emit_blake3_64(
+                &cv_null,
+                BLAKE3_KEYED_ROOT_FLAGS,
+                &nk_bits,
+                &nonce_bits,
+                inputs,
+                &mut combined,
+            );
 
             let mut cur = id_leaf;
             for lvl in 0..depth {
@@ -578,7 +626,14 @@ impl VoleSystem {
                     left[k] = cur[k].xor(&t);
                     right[k] = sib[k].xor(&t);
                 }
-                cur = emit_blake3_64(&left, &right, inputs, &mut combined);
+                cur = emit_blake3_64(
+                    &BLAKE3_IV,
+                    BLAKE3_UNKEYED_ROOT_FLAGS,
+                    &left,
+                    &right,
+                    inputs,
+                    &mut combined,
+                );
             }
 
             PoolCircuitMeta {
@@ -735,12 +790,20 @@ impl VoleSystem {
                 ),
             });
         }
+        if pool_stmt.pool_id == [0u8; 32] {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "pool-statement",
+                reason: "pool_id must be non-zero".into(),
+            });
+        }
         Ok(())
     }
 
     /// Whether `w` satisfies every row, fixed wire and claim of `stmt`'s pinned-key instance.
     pub fn holds(&self, stmt: &Statement, w: &[bool]) -> bool {
-        let (fixed, claims, _) = self.instance(stmt);
+        let Ok((fixed, claims, _)) = self.try_instance(stmt) else {
+            return false;
+        };
         self.circuit.sat(w) && fixed.iter().all(|&(i, b)| w[i as usize] == b) && claims.iter().all(|(l, b)| l.eval(w) == *b)
     }
 
@@ -807,10 +870,18 @@ impl VoleSystem {
         claims
     }
 
-    /// The fixed wires and claims of `stmt` in pinned-key mode, and the forms of the bits shared
-    /// with P-256: `x`, `y`, `e`, each [`SHARED_NUMBER_BITS`] bits, least significant first.
-    pub fn instance(&self, stmt: &Statement) -> (Vec<(u32, bool)>, Vec<(Lin, bool)>, Vec<Lin>) {
-        assert!(self.pool.is_none(), "use instance_pool for anonymous-pool VoleSystem");
+    /// Fallible version of [`Self::instance`] that returns `Err` instead of panicking when called
+    /// on an anonymous-pool `VoleSystem`.
+    pub fn try_instance(
+        &self,
+        stmt: &Statement,
+    ) -> Result<(Vec<(u32, bool)>, Vec<(Lin, bool)>, Vec<Lin>), PasskeyError> {
+        if self.pool.is_some() {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "mode",
+                reason: "VoleSystem is in anonymous-pool mode; use instance_pool".into(),
+            });
+        }
         let mut fixed = Vec::with_capacity(64 * STMT_INPUT_WORDS + 2048);
         for (slot, val) in self.stmt_input_words(stmt).into_iter().enumerate() {
             for i in 0..64 {
@@ -819,7 +890,14 @@ impl VoleSystem {
         }
         fixed.extend(self.invariant_fixed());
         let claims = self.base_claims(stmt);
-        (fixed, claims, self.shared.clone())
+        Ok((fixed, claims, self.shared.clone()))
+    }
+
+    /// The fixed wires and claims of `stmt` in pinned-key mode, and the forms of the bits shared
+    /// with P-256: `x`, `y`, `e`, each [`SHARED_NUMBER_BITS`] bits, least significant first.
+    pub fn instance(&self, stmt: &Statement) -> (Vec<(u32, bool)>, Vec<(Lin, bool)>, Vec<Lin>) {
+        self.try_instance(stmt)
+            .expect("use instance_pool for anonymous-pool VoleSystem")
     }
 
     /// The fixed wires, claims, and 768 shared P-256 forms `(qx, qy, e)` of `(stmt, pool_stmt)`
@@ -973,7 +1051,7 @@ impl VoleSystem {
     ) -> Result<VoleLinked<'s>, PasskeyError> {
         self.check_statement(stmt)?;
         params.check_linked(128 * crate::mac::REPS).map_err(|e| PasskeyError::Prove(format!("{e:?}")))?;
-        let (fixed, claims, shared) = self.instance(stmt);
+        let (fixed, claims, shared) = self.try_instance(stmt)?;
         let w = self.witness_masked(stmt, a, mask)?;
         let inst = panzk_voleith::Instance { circuit: &self.circuit, fixed, claims };
         let prover = panzk_voleith::commit_linked(inst, params, w.clone(), seed).map_err(|e| PasskeyError::Prove(format!("{e:?}")))?;
@@ -1006,7 +1084,7 @@ impl VoleSystem {
     ) -> Result<(), PasskeyError> {
         self.check_statement(stmt)?;
         params.check_linked(128 * crate::mac::REPS).map_err(|e| PasskeyError::Rejected { coprocessor: "vole", reason: format!("{e:?}") })?;
-        let (fixed, claims, shared) = self.instance(stmt);
+        let (fixed, claims, shared) = self.try_instance(stmt)?;
         let inst = panzk_voleith::Instance { circuit: &self.circuit, fixed, claims };
         let ch = panzk_voleith::link_challenge(&inst, params, proof, ext).map_err(|e| PasskeyError::Rejected { coprocessor: "vole", reason: format!("{e:?}") })?;
         let a = crate::mac::challenges(&ch[..]);
@@ -1024,7 +1102,7 @@ impl VoleSystem {
     ) -> Result<panzk_voleith::ro::Digest, PasskeyError> {
         self.check_statement(stmt)?;
         params.check_linked(128 * crate::mac::REPS).map_err(|e| PasskeyError::Rejected { coprocessor: "vole", reason: format!("{e:?}") })?;
-        let (fixed, claims, _) = self.instance(stmt);
+        let (fixed, claims, _) = self.try_instance(stmt)?;
         let inst = panzk_voleith::Instance { circuit: &self.circuit, fixed, claims };
         panzk_voleith::linked_commitment(&inst, params, proof)
             .map_err(|e| PasskeyError::Rejected { coprocessor: "vole", reason: format!("{e:?}") })
@@ -1042,7 +1120,7 @@ impl VoleSystem {
     ) -> Result<(), PasskeyError> {
         self.check_statement(stmt)?;
         params.check_linked(128 * crate::mac::REPS).map_err(|e| PasskeyError::Rejected { coprocessor: "vole", reason: format!("{e:?}") })?;
-        let (fixed, claims, shared) = self.instance(stmt);
+        let (fixed, claims, shared) = self.try_instance(stmt)?;
         let inst = panzk_voleith::Instance { circuit: &self.circuit, fixed, claims };
         let a = crate::mac::challenges(mac_link);
         let late: Vec<(Lin, bool)> =
@@ -1053,7 +1131,7 @@ impl VoleSystem {
 
     /// The VOLE shape for `stmt` (for proof byte-length accounting).
     pub fn shape(&self, stmt: &Statement, params: &panzk_voleith::Params) -> Result<panzk_voleith::Shape, PasskeyError> {
-        let (fixed, claims, _) = self.instance(stmt);
+        let (fixed, claims, _) = self.try_instance(stmt)?;
         let inst = panzk_voleith::Instance { circuit: &self.circuit, fixed, claims };
         panzk_voleith::Shape::new(&inst, params).map_err(|e| PasskeyError::Prove(format!("{e:?}")))
     }

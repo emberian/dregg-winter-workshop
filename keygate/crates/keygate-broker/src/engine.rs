@@ -126,6 +126,9 @@ pub struct BrokerOptions {
     /// Externally retained per-channel `FsBeltWal` monotonic anti-rollback floors
     /// (`FsBeltWal::open_existing_at_least`) checked on broker boot.
     pub channel_belt_floors: BTreeMap<[u8; 32], qsag_core::LedgerCheckpoint>,
+    /// Externally retained authenticated floor for the hash-chained `DRGPNFS2` anonymous-pool
+    /// nullifier log, defeating deletion or whole-record truncation rollbacks across restarts.
+    pub nullifier_log_floor: Option<crate::channel_vault::NullifierLogFloor>,
     /// Storage fault injection for the ticket journal (tests only).
     #[doc(hidden)]
     pub journal_faults: Option<Arc<JournalFaults>>,
@@ -140,6 +143,7 @@ impl Default for BrokerOptions {
             audit: None,
             guardrail_verifier: Some(Arc::new(crate::guardrail::PqGuardrailVerifier::new())),
             channel_belt_floors: BTreeMap::new(),
+            nullifier_log_floor: None,
             journal_faults: None,
             audit_faults: None,
         }
@@ -466,6 +470,7 @@ impl Broker {
             &master,
             broker_uid,
             &options.channel_belt_floors,
+            options.nullifier_log_floor,
         )?;
         let operator_uids = if config.broker.operator_uids.is_empty() {
             vec![std::fs::metadata(state_dir)?.uid()]
@@ -686,8 +691,38 @@ impl Broker {
             .enroll_passkey_channel(enrollment, &self.inner.audit, by.uid)
     }
 
+    /// Durably pin an anonymous Merkle-pool policy (`pool_id`, `expected_depth`, `rp_id_hash`,
+    /// `origin`, `ceilings`, and recent roots). Operator surface.
+    pub fn pin_anon_pool(
+        &self,
+        policy: keygate_solana_policy::AnonPoolPolicy,
+        by: Caller,
+    ) -> Result<[u8; 32], crate::channel_vault::ChannelVaultError> {
+        self.inner
+            .channels
+            .pin_anon_pool(policy, &self.inner.audit, by.uid)
+    }
+
+    /// Advance the rolling recent-root ring buffer of a pinned anonymous Merkle pool.
+    pub fn update_anon_pool_roots(
+        &self,
+        pool_id: [u8; 32],
+        valid_pool_roots: Vec<[u8; 32]>,
+        by: Caller,
+    ) -> Result<(), crate::channel_vault::ChannelVaultError> {
+        self.inner
+            .channels
+            .update_anon_pool_roots(pool_id, valid_pool_roots, &self.inner.audit, by.uid)
+    }
+
+    /// Current authenticated monotone floor of the hash-chained `DRGPNFS2` anonymous-pool
+    /// nullifier log for external anti-rollback pinning (`BrokerOptions::nullifier_log_floor`).
+    pub fn nullifier_log_floor(&self) -> crate::channel_vault::NullifierLogFloor {
+        self.inner.channels.nullifier_log_floor()
+    }
+
     /// Enroll an unlinkable anonymous-pool channel from a `DRGDEL02` v3 `PoolDelegationBundle`
-    /// (`chan_nym` + single-use `nullifier`), durably consuming `nullifier`.
+    /// against a durably pinned anonymous Merkle pool (`pool_id`).
     pub fn enroll_anon_pool_channel(
         &self,
         enrollment: crate::channel_vault::AnonPoolEnrollment,
@@ -751,16 +786,57 @@ impl Broker {
     }
 
     /// Phase 2 of crash-safe channel signing: clears the in-flight `125 B` `QSAGBLT1` latch back
-    /// to `49 B` idle in `FsBeltWal`.
+    /// to `49 B` idle in `FsBeltWal`. Requires authenticated peer `Caller` matching the channel's
+    /// `agent_uid`, refuses during broker shutdown, and requires `ledger().last_seq >= seq`.
     pub fn commit_channel_sign_latched(
         &self,
+        caller: Caller,
         channel_id: &[u8; 32],
         seq: u64,
         msg_digest: &[u8; 32],
     ) -> Result<(Vec<u8>, qsag_core::LedgerCheckpoint), crate::channel_vault::ChannelVaultError> {
+        use crate::channel_vault::ChannelVaultError;
+        if *self.inner.shutdown.borrow() {
+            return Err(ChannelVaultError::ShuttingDown);
+        }
+        let Some(uid) = caller.uid else {
+            return Err(ChannelVaultError::CallerDenied(
+                "this transport has no peer credentials".into(),
+            ));
+        };
+        if !self.inner.channels.is_agent(channel_id, uid) {
+            return Err(ChannelVaultError::NotYourChannel);
+        }
         self.inner
             .channels
-            .commit_sign_latched(channel_id, seq, msg_digest)
+            .commit_sign_latched(channel_id, seq, msg_digest, uid)
+    }
+
+    /// Safely abandon a stuck in-flight `125 B` `QSAGBLT1` belt latch (e.g., if the agent lost
+    /// its copy of the signed update) once `ledger().last_seq >= seq`. Permanently burns `seq`
+    /// (`next_epoch = seq + 1`, zero equivocation) and clears the latch back to `49 B` idle so
+    /// `seq + 1` can proceed.
+    pub fn abandon_channel_belt_latch(
+        &self,
+        caller: Caller,
+        channel_id: &[u8; 32],
+        seq: u64,
+    ) -> Result<(Vec<u8>, qsag_core::LedgerCheckpoint), crate::channel_vault::ChannelVaultError> {
+        use crate::channel_vault::ChannelVaultError;
+        if *self.inner.shutdown.borrow() {
+            return Err(ChannelVaultError::ShuttingDown);
+        }
+        let Some(uid) = caller.uid else {
+            return Err(ChannelVaultError::CallerDenied(
+                "this transport has no peer credentials".into(),
+            ));
+        };
+        if !self.inner.channels.is_agent(channel_id, uid) {
+            return Err(ChannelVaultError::NotYourChannel);
+        }
+        self.inner
+            .channels
+            .abandon_in_flight_latch(channel_id, seq, &self.inner.audit, uid)
     }
 
     /// Decode a canonical `TAG_SIGN_CHANNEL_STATE` action, check it against
