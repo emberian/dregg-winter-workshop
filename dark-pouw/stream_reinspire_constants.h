@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Shared canonical constants and domain-separation tags for StreamReinsPIRe-PTQ1
+// and signed WorkerReceipt interoperability between Rust (hfhss/crates/dark-pouw)
+// and C++ (dark-pouw).
+//
+// Every constant in this header is checked byte-for-byte against
+// hfhss/crates/dark-pouw/src/stream_reinspire.rs by unit tests and
+// `stream_reinspire_interop --check-header`.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace dpw {
+
+// Ciphertext and auxiliary moduli.
+constexpr uint64_t STREAM_Q_CONST = 18014398508400641ull;          // largest prime < 2^54 with q = 1 mod 16384
+constexpr int      STREAM_Q_BITS_CONST = 54;
+constexpr uint64_t STREAM_P_AUX_CONST = 2104331932528386049ull;    // 1 + 8192 * 333 * Q5
+constexpr int      STREAM_RING_N_MAX_CONST = 4096;
+constexpr int      STREAM_LIMB_BITS_CONST = 27;
+constexpr int      STREAM_CBD_ETA_CONST = 20;
+constexpr double   STREAM_FAIL_LOG2_MAX_CONST = -64.0;
+constexpr int      STREAM_SKETCH_TAU_CONST = 2;
+constexpr size_t   STREAM_Y_CHUNK_CONST = 64;
+constexpr size_t   STREAM_OPERAND_LEAF_ENTRIES_CONST = 65536;      // 1 << 16
+
+// Shipping profile ring & gadget parameters.
+constexpr int      STREAM_EVERYDAY80_N = 2048;
+constexpr int      STREAM_STANDARD128_N = 4096;
+constexpr int      STREAM_DEFAULT_Z_BITS = 14;
+constexpr int      STREAM_DEFAULT_ELL = 4;
+
+// RFC 9861 TurboSHAKE256 domain separation bytes (matching hfhss_wire::keccak::ds).
+constexpr uint8_t  STREAM_TS_LEAF = 0x10;
+constexpr uint8_t  STREAM_TS_NODE = 0x11;
+constexpr uint8_t  STREAM_TS_NOISE = 0x12;
+constexpr uint8_t  STREAM_TS_FREIVALDS = 0x14;
+constexpr uint8_t  STREAM_TS_KEYGEN = 0x15;
+constexpr uint8_t  STREAM_TS_SEED = 0x17;
+
+// StreamReinsPIRe TurboSHAKE256 transcript tags (absorbed without NUL terminator).
+inline constexpr char STREAM_TAG_A_BLOCK[]           = "dark-pouw/stream-reinspire/a-block/v1";
+inline constexpr char STREAM_TAG_KSK_A[]             = "dark-pouw/stream-reinspire/ksk-a/v1";
+inline constexpr char STREAM_TAG_CLIENT[]            = "dark-pouw/stream-reinspire/client/v1";
+inline constexpr char STREAM_TAG_CLIENT_SECRET[]     = "secret";
+inline constexpr char STREAM_TAG_CLIENT_KSK_NOISE[]  = "ksk-noise";
+inline constexpr char STREAM_TAG_CLIENT_QUERY_NOISE[]= "query-noise";
+inline constexpr char STREAM_TAG_LAYER[]             = "dark-pouw/stream-reinspire/layer/v1";
+inline constexpr char STREAM_TAG_QUERY[]             = "dark-pouw/stream-reinspire/query/v1";
+inline constexpr char STREAM_TAG_MASK[]              = "dark-pouw/stream-reinspire/mask/v1";
+inline constexpr char STREAM_TAG_Y_LEAF[]            = "dark-pouw/stream-reinspire/y-leaf/v1";
+inline constexpr char STREAM_TAG_PROBE[]             = "dark-pouw/stream-reinspire/probe/v2";
+inline constexpr char STREAM_TAG_OPERAND_LEAF[]      = "dark-pouw/operand-leaf/v1";
+inline constexpr char STREAM_TAG_OPERAND[]           = "dark-pouw/operand/v1";
+
+// Canonical WorkerReceipt and column-Merkle SHA-256 domain tags (without NUL terminator).
+inline constexpr char WORKER_RECEIPT_DOMAIN[]        = "DPW/RECEIPT/v1";
+inline constexpr char WORKER_YCOL_LEAF_DOMAIN[]      = "DPW/YCOL/LEAF/v1";
+inline constexpr char WORKER_YCOL_NODE_DOMAIN[]      = "DPW/YCOL/NODE/v1";
+inline constexpr char WORKER_MANIFEST_DOMAIN[]       = "DPW/MANIFEST/v1";
+
+// Fixed byte sizes of canonical WorkerReceipt encodings.
+constexpr size_t WORKER_RECEIPT_SIGNING_BYTES = 14 + 32 + 8 + 32 + 32 + 32 + 8; // 158 B
+constexpr size_t WORKER_RECEIPT_WIRE_BYTES    = 32 + 8 + 32 + 32 + 32 + 8 + 32 + 64; // 240 B
+
+} // namespace dpw

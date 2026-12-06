@@ -1,6 +1,6 @@
 # Dark-PoUW miner (CPU reference + NEON/AVX2, optional Metal or Vulkan kernel) and tools. Opt-in: -DLLAMA_DARK_POUW=ON
 
-set(DPW_SOURCES dark-pouw.cpp dark-nonlin-client.cpp dark-custodian-channel.cpp zero-custodian.cpp stream-reinspire.cpp dpw-split.cpp dead-drop.cpp)
+set(DPW_SOURCES dark-pouw.cpp dark-nonlin-client.cpp dark-custodian-channel.cpp zero-custodian.cpp stream-reinspire.cpp dpw-receipt.cpp dpw-split.cpp dead-drop.cpp)
 set(DPW_GPU "")
 if (APPLE AND GGML_METAL)
     set(DPW_GPU metal)
