@@ -223,18 +223,35 @@ pub fn product_message<F: Field>(factors: &[Vec<F>], degree: usize) -> Vec<F> {
 /// `[c0, c2]` of `h(X) = c0 + c1 X + c2 X^2`, with `c1` left to the verifier
 /// ([`quadratic_step`]). WHIR and the BitZ bridge send their rounds this way.
 pub fn quadratic_message<F: Field>(a: &[F], b: &[F]) -> [F; 2] {
-    assert_eq!(a.len(), b.len());
-    let (c0, c2) = par::fold_range(
-        a.len() / 2,
-        1 << 12,
-        || (F::ZERO, F::ZERO),
-        |(c0, c2), j| {
-            let (a0, a1, b0, b1) = (a[2 * j], a[2 * j + 1], b[2 * j], b[2 * j + 1]);
-            (c0 + a0 * b0, c2 + (a1 - a0) * (b1 - b0))
-        },
-        |x, y| (x.0 + y.0, x.1 + y.1),
-    );
+    let [c0, _, c2] = pair_products(a, b);
     [c0, c2]
+}
+
+/// [`Field::pair_products`] of two whole tables, split across the thread pool:
+/// `[sum a_{2j} b_{2j}, sum a_{2j+1} b_{2j+1}, sum (a_{2j+1} - a_{2j}) (b_{2j+1} - b_{2j})]`.
+pub fn pair_products<F: Field>(a: &[F], b: &[F]) -> [F; 3] {
+    const PAIRS: usize = 1 << 10;
+    assert!(a.len() == b.len() && a.len() % 2 == 0);
+    let n = a.len();
+    par::fold_range(
+        (n / 2).div_ceil(PAIRS),
+        4,
+        || [F::ZERO; 3],
+        |mut acc, c| {
+            let range = 2 * PAIRS * c..(2 * PAIRS * (c + 1)).min(n);
+            let part = F::pair_products(&a[range.clone()], &b[range]);
+            for (x, y) in acc.iter_mut().zip(part) {
+                *x += y;
+            }
+            acc
+        },
+        |mut x, y| {
+            for (u, v) in x.iter_mut().zip(y) {
+                *u += v;
+            }
+            x
+        },
+    )
 }
 
 /// The verifier's step for a [`quadratic_message`]: `c1 = claim - 2 c0 - c2` (so that

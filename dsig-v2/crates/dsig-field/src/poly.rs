@@ -16,15 +16,22 @@ use crate::par;
 
 /// `eq(point, x)` for every `x` in `{0,1}^k`, little-endian.
 pub fn eq_table<F: Field>(point: &[F]) -> Vec<F> {
-    let mut table = vec![F::ONE];
+    const CHUNK: usize = 1 << 12;
+    let mut table = vec![F::ZERO; 1 << point.len()];
+    table[0] = F::ONE;
     for (i, &r) in point.iter().enumerate() {
-        let mut next = vec![F::ZERO; 2 << i];
-        for (j, &t) in table.iter().enumerate() {
-            let hi = if t == F::ZERO || r == F::ZERO { F::ZERO } else { t * r };
-            next[j] = t - hi;
-            next[j | (1 << i)] = hi;
+        if r == F::ZERO {
+            continue;
         }
-        table = next;
+        // `t` splits into `t (1 - r)` at `j` and `t r` at `j + 2^i`.
+        let (lo, hi) = table[..2 << i].split_at_mut(1 << i);
+        par::for_each_chunk_mut(hi, CHUNK, |off, h| F::scale_into(r, &lo[off..off + h.len()], h));
+        let hi = &*hi;
+        par::for_each_chunk_mut(lo, CHUNK, |off, l| {
+            for (t, &h) in l.iter_mut().zip(&hi[off..]) {
+                *t -= h;
+            }
+        });
     }
     table
 }
@@ -60,13 +67,9 @@ pub fn fold<F: Field>(v: &[F], r: F) -> Vec<F> {
     if r == F::ONE {
         return v.iter().skip(1).step_by(2).copied().collect();
     }
-    let interpolate = |lo, hi| if lo == hi { lo } else { lo + r * (hi - lo) };
-    let half = v.len() / 2;
-    if half < (1 << 13) {
-        v.chunks_exact(2).map(|p| interpolate(p[0], p[1])).collect()
-    } else {
-        par::map_range(half, 1 << 13, |j| interpolate(v[2 * j], v[2 * j + 1]))
-    }
+    let mut out = vec![F::ZERO; v.len() / 2];
+    fold_into(v, r, &mut out);
+    out
 }
 
 /// [`fold`] into a caller buffer: `dst[j] = src[2j] + r (src[2j+1] - src[2j])` for
@@ -74,9 +77,14 @@ pub fn fold<F: Field>(v: &[F], r: F) -> Vec<F> {
 pub fn fold_into<F: Field>(src: &[F], r: F, dst: &mut [F]) {
     assert_eq!(dst.len(), src.len() / 2);
     par::for_each_chunk_mut(dst, 1 << 13, |off, part| {
-        for (k, d) in part.iter_mut().enumerate() {
-            let (lo, hi) = (src[2 * (off + k)], src[2 * (off + k) + 1]);
-            *d = if r == F::ZERO || lo == hi { lo } else if r == F::ONE { hi } else { lo + r * (hi - lo) };
+        let src = &src[2 * off..2 * (off + part.len())];
+        if r == F::ZERO || r == F::ONE {
+            let at = (r == F::ONE) as usize;
+            for (d, p) in part.iter_mut().zip(src.chunks_exact(2)) {
+                *d = p[at];
+            }
+        } else {
+            F::fold_pairs(src, r, part);
         }
     });
 }

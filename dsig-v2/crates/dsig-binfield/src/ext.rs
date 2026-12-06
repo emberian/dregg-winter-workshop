@@ -42,19 +42,14 @@ fn fold_y5_unreduced(c: [u128; 9]) -> [u128; 5] {
     ]
 }
 
+/// The 15-product Karatsuba over `GF(2^64)[Y]/(Y^5+Y^2+1)` on 64-bit words, folded, unreduced.
 #[inline(always)]
-fn mul_unreduced_portable(a: &[GF2_64; 5], b: &[GF2_64; 5]) -> [u128; 5] {
+fn karatsuba5(a: &[GF2_64; 5], b: &[GF2_64; 5], clmul: impl Fn(u64, u64) -> u128) -> [u128; 5] {
     let a = [a[0].0, a[1].0, a[2].0, a[3].0, a[4].0];
     let b = [b[0].0, b[1].0, b[2].0, b[3].0, b[4].0];
-    let d = [
-        clmul_window(a[0], b[0]),
-        clmul_window(a[1], b[1]),
-        clmul_window(a[2], b[2]),
-        clmul_window(a[3], b[3]),
-        clmul_window(a[4], b[4]),
-    ];
-    let k = |i: usize, j: usize| clmul_window(a[i] ^ a[j], b[i] ^ b[j]) ^ d[i] ^ d[j];
-    let c = [
+    let d = [clmul(a[0], b[0]), clmul(a[1], b[1]), clmul(a[2], b[2]), clmul(a[3], b[3]), clmul(a[4], b[4])];
+    let k = |i: usize, j: usize| clmul(a[i] ^ a[j], b[i] ^ b[j]) ^ d[i] ^ d[j];
+    fold_y5_unreduced([
         d[0],
         k(0, 1),
         k(0, 2) ^ d[1],
@@ -64,24 +59,260 @@ fn mul_unreduced_portable(a: &[GF2_64; 5], b: &[GF2_64; 5]) -> [u128; 5] {
         k(2, 4) ^ d[3],
         k(3, 4),
         d[4],
-    ];
-    fold_y5_unreduced(c)
+    ])
 }
 
 // ================================================================================================
-// Whole-function / whole-loop SIMD kernels (`vpclmulqdq+avx2`, `pclmulqdq`, `aarch64 pmull`)
+// Carryless backends, and the element and slice kernels written once over them
 // ================================================================================================
+
+/// A carryless-multiply backend. `Acc` holds the five unreduced 128-bit coefficients of a product
+/// after folding `Y^5 = Y^2 + 1`, or an XOR-sum of such products: products are added unreduced and
+/// [`Backend::reduce`] reduces each coefficient once. The methods are `#[inline(always)]` and run
+/// only inside the backend's `#[target_feature]` entry points (`kernels!`), which supply the ISA.
+trait Backend {
+    type Acc: Copy;
+    unsafe fn zero() -> Self::Acc;
+    unsafe fn add(x: Self::Acc, y: Self::Acc) -> Self::Acc;
+    /// `a * b` (15 carryless products).
+    unsafe fn mul(a: &BinExt, b: &BinExt) -> Self::Acc;
+    /// `a * s` for `s` in `GF(2^64)` (5 carryless products).
+    unsafe fn mul_gf64(a: &BinExt, s: u64) -> Self::Acc;
+    /// `a^2` (5 carryless squares; the cross terms vanish in characteristic two).
+    unsafe fn square(a: &BinExt) -> Self::Acc;
+    /// Each coefficient modulo `X^64 + X^4 + X^3 + X + 1`.
+    unsafe fn reduce(x: Self::Acc) -> BinExt;
+}
+
+#[inline(always)]
+fn xor_limbs(a: &BinExt, b: &BinExt) -> BinExt {
+    BinExt(core::array::from_fn(|k| GF2_64(a.0[k].0 ^ b.0[k].0)))
+}
+
+#[inline(always)]
+unsafe fn mul_with<K: Backend>(a: &BinExt, b: &BinExt) -> BinExt {
+    unsafe { K::reduce(K::mul(a, b)) }
+}
+
+#[inline(always)]
+unsafe fn mul_gf64_with<K: Backend>(a: &BinExt, s: GF2_64) -> BinExt {
+    unsafe { K::reduce(K::mul_gf64(a, s.0)) }
+}
+
+#[inline(always)]
+unsafe fn square_with<K: Backend>(a: &BinExt) -> BinExt {
+    unsafe { K::reduce(K::square(a)) }
+}
+
+#[inline(always)]
+unsafe fn dot_with<K: Backend>(a: &[BinExt], b: &[BinExt]) -> BinExt {
+    unsafe {
+        let mut acc = K::zero();
+        for (x, y) in a.iter().zip(b) {
+            acc = K::add(acc, K::mul(x, y));
+        }
+        K::reduce(acc)
+    }
+}
+
+#[inline(always)]
+unsafe fn dot_gf64_with<K: Backend>(a: &[BinExt], b: &[GF2_64]) -> BinExt {
+    unsafe {
+        let mut acc = K::zero();
+        for (x, y) in a.iter().zip(b) {
+            acc = K::add(acc, K::mul_gf64(x, y.0));
+        }
+        K::reduce(acc)
+    }
+}
+
+#[inline(always)]
+unsafe fn pair_products_with<K: Backend>(a: &[BinExt], b: &[BinExt]) -> [BinExt; 3] {
+    unsafe {
+        let (mut c0, mut c1, mut c2) = (K::zero(), K::zero(), K::zero());
+        for (p, q) in a.chunks_exact(2).zip(b.chunks_exact(2)) {
+            c0 = K::add(c0, K::mul(&p[0], &q[0]));
+            c1 = K::add(c1, K::mul(&p[1], &q[1]));
+            c2 = K::add(c2, K::mul(&xor_limbs(&p[0], &p[1]), &xor_limbs(&q[0], &q[1])));
+        }
+        [K::reduce(c0), K::reduce(c1), K::reduce(c2)]
+    }
+}
+
+#[inline(always)]
+unsafe fn fold_with<K: Backend>(src: &[BinExt], r: BinExt, dst: &mut [BinExt]) {
+    unsafe {
+        for (out, p) in dst.iter_mut().zip(src.chunks_exact(2)) {
+            *out = xor_limbs(&p[0], &K::reduce(K::mul(&r, &xor_limbs(&p[0], &p[1]))));
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn scale_with<K: Backend>(s: BinExt, src: &[BinExt], dst: &mut [BinExt]) {
+    unsafe {
+        for (out, x) in dst.iter_mut().zip(src) {
+            *out = K::reduce(K::mul(&s, x));
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn mul_add_with<K: Backend>(s: BinExt, src: &[BinExt], dst: &mut [BinExt]) {
+    unsafe {
+        for (out, x) in dst.iter_mut().zip(src) {
+            *out = xor_limbs(out, &K::reduce(K::mul(&s, x)));
+        }
+    }
+}
+
+/// The entry points of one backend: every kernel instantiated under its `#[target_feature]`.
+macro_rules! kernels {
+    ($m:ident, $backend:ty $(, $feature:literal)?) => {
+        mod $m {
+            use super::*;
+
+            $(#[target_feature(enable = $feature)])?
+            pub(super) unsafe fn mul(a: &BinExt, b: &BinExt) -> BinExt {
+                unsafe { mul_with::<$backend>(a, b) }
+            }
+            $(#[target_feature(enable = $feature)])?
+            pub(super) unsafe fn mul_gf64(a: &BinExt, s: GF2_64) -> BinExt {
+                unsafe { mul_gf64_with::<$backend>(a, s) }
+            }
+            $(#[target_feature(enable = $feature)])?
+            pub(super) unsafe fn square(a: &BinExt) -> BinExt {
+                unsafe { square_with::<$backend>(a) }
+            }
+            $(#[target_feature(enable = $feature)])?
+            pub(super) unsafe fn dot(a: &[BinExt], b: &[BinExt]) -> BinExt {
+                unsafe { dot_with::<$backend>(a, b) }
+            }
+            $(#[target_feature(enable = $feature)])?
+            pub(super) unsafe fn dot_gf64(a: &[BinExt], b: &[GF2_64]) -> BinExt {
+                unsafe { dot_gf64_with::<$backend>(a, b) }
+            }
+            $(#[target_feature(enable = $feature)])?
+            pub(super) unsafe fn pair_products(a: &[BinExt], b: &[BinExt]) -> [BinExt; 3] {
+                unsafe { pair_products_with::<$backend>(a, b) }
+            }
+            $(#[target_feature(enable = $feature)])?
+            pub(super) unsafe fn fold(src: &[BinExt], r: BinExt, dst: &mut [BinExt]) {
+                unsafe { fold_with::<$backend>(src, r, dst) }
+            }
+            $(#[target_feature(enable = $feature)])?
+            pub(super) unsafe fn scale(s: BinExt, src: &[BinExt], dst: &mut [BinExt]) {
+                unsafe { scale_with::<$backend>(s, src, dst) }
+            }
+            $(#[target_feature(enable = $feature)])?
+            pub(super) unsafe fn mul_add(s: BinExt, src: &[BinExt], dst: &mut [BinExt]) {
+                unsafe { mul_add_with::<$backend>(s, src, dst) }
+            }
+        }
+    };
+}
+
+/// Run a kernel on the best backend of this CPU (detected once, see [`simd_level`]).
+macro_rules! dispatch {
+    ($f:ident($($arg:expr),*)) => {{
+        #[cfg(target_arch = "x86_64")]
+        match simd_level() {
+            // SAFETY: VPCLMULQDQ and AVX2 were detected.
+            SimdLevel::VpclmulAvx2 => return unsafe { vpclmul::$f($($arg),*) },
+            // SAFETY: PCLMULQDQ was detected.
+            SimdLevel::PclmulAvx2 | SimdLevel::Pclmul => return unsafe { pclmul::$f($($arg),*) },
+            SimdLevel::Portable => {}
+        }
+        #[cfg(target_arch = "aarch64")]
+        if simd_level() == SimdLevel::ArmPmull {
+            // SAFETY: PMULL was detected.
+            return unsafe { pmull::$f($($arg),*) };
+        }
+        // SAFETY: the portable backend needs no CPU feature.
+        unsafe { portable::$f($($arg),*) }
+    }};
+}
+
+/// Software carryless products ([`clmul_window`]) and reductions ([`reduce128`]).
+struct Portable;
+
+impl Backend for Portable {
+    type Acc = [u128; 5];
+    #[inline(always)]
+    unsafe fn zero() -> Self::Acc {
+        [0; 5]
+    }
+    #[inline(always)]
+    unsafe fn add(x: Self::Acc, y: Self::Acc) -> Self::Acc {
+        core::array::from_fn(|k| x[k] ^ y[k])
+    }
+    #[inline(always)]
+    unsafe fn mul(a: &BinExt, b: &BinExt) -> Self::Acc {
+        karatsuba5(&a.0, &b.0, clmul_window)
+    }
+    #[inline(always)]
+    unsafe fn mul_gf64(a: &BinExt, s: u64) -> Self::Acc {
+        a.0.map(|c| clmul_window(c.0, s))
+    }
+    #[inline(always)]
+    unsafe fn square(a: &BinExt) -> Self::Acc {
+        let s = a.0.map(|c| clmul_window(c.0, c.0));
+        [s[0] ^ s[4], s[3], s[1] ^ s[4], s[3] ^ s[4], s[2]]
+    }
+    #[inline(always)]
+    unsafe fn reduce(x: Self::Acc) -> BinExt {
+        BinExt(x.map(|v| GF2_64(reduce128(v))))
+    }
+}
+
+kernels!(portable, Portable);
 
 #[cfg(target_arch = "x86_64")]
 mod x86_simd {
     use core::arch::x86_64::*;
 
-    use super::{BinExt, GF2_64};
+    use super::{Backend, BinExt, GF2_64};
     use crate::gf64::MOD_POLY_LOW;
+
+    /// Two coefficients `a = (h_a X^64 + l_a)` and `b` reduced by shifts, with no carryless
+    /// multiply: `h X^64 = g (X^4 + X^3 + X + 1)` with `g = h + (h >> 63) + (h >> 61) + (h >> 60)`
+    /// (the bits `h (X^4 + X^3 + X)` pushes past `X^63`, folded once more; they stay below `X^8`).
+    /// Returns `[r_a, r_b]`.
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    fn reduce_pair_shifts(a: __m128i, b: __m128i) -> __m128i {
+        let l = _mm_unpacklo_epi64(a, b);
+        let h = _mm_unpackhi_epi64(a, b);
+        let g = _mm_xor_si128(
+            _mm_xor_si128(h, _mm_srli_epi64::<63>(h)),
+            _mm_xor_si128(_mm_srli_epi64::<61>(h), _mm_srli_epi64::<60>(h)),
+        );
+        let lg = _mm_xor_si128(l, g);
+        let g1 = _mm_xor_si128(_mm_slli_epi64::<1>(g), _mm_slli_epi64::<3>(g));
+        _mm_xor_si128(_mm_xor_si128(lg, g1), _mm_slli_epi64::<4>(g))
+    }
+
+    /// The five coefficients of an `Acc` reduced by [`reduce_pair_shifts`].
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    fn reduce5_shifts(x: &[__m128i; 5]) -> BinExt {
+        let r01 = reduce_pair_shifts(x[0], x[1]);
+        let r23 = reduce_pair_shifts(x[2], x[3]);
+        let r4 = reduce_pair_shifts(x[4], x[4]);
+        let mut out = [0u64; 6];
+        // SAFETY: three 16-byte stores at lanes 0, 2 and 4 of a 6-lane array.
+        unsafe {
+            _mm_storeu_si128(out.as_mut_ptr().cast(), r01);
+            _mm_storeu_si128(out.as_mut_ptr().add(2).cast(), r23);
+            _mm_storeu_si128(out.as_mut_ptr().add(4).cast(), r4);
+        }
+        BinExt([GF2_64(out[0]), GF2_64(out[1]), GF2_64(out[2]), GF2_64(out[3]), GF2_64(out[4])])
+    }
 
     #[inline]
     #[target_feature(enable = "pclmulqdq")]
-    fn reduce_xmm(x: __m128i, poly: __m128i) -> GF2_64 {
+    fn reduce_xmm(x: __m128i) -> GF2_64 {
+        let poly = _mm_set_epi64x(0, MOD_POLY_LOW as i64);
         let t1 = _mm_clmulepi64_si128::<0x01>(x, poly);
         let t2 = _mm_clmulepi64_si128::<0x01>(t1, poly);
         GF2_64(_mm_cvtsi128_si64(_mm_xor_si128(_mm_xor_si128(x, t1), t2)) as u64)
@@ -146,127 +377,71 @@ mod x86_simd {
         ]
     }
 
-    #[target_feature(enable = "pclmulqdq")]
-    pub unsafe fn mul_pclmul(a: BinExt, b: BinExt) -> BinExt {
-        let u = mul_unreduced_xmm(&a.0, &b.0);
-        let poly = _mm_set_epi64x(0, MOD_POLY_LOW as i64);
-        BinExt([
-            reduce_xmm(u[0], poly),
-            reduce_xmm(u[1], poly),
-            reduce_xmm(u[2], poly),
-            reduce_xmm(u[3], poly),
-            reduce_xmm(u[4], poly),
-        ])
-    }
+    /// `PCLMULQDQ` on 128-bit registers: one coefficient per register.
+    pub(super) struct Pclmul;
 
-    #[target_feature(enable = "pclmulqdq")]
-    pub unsafe fn square_pclmul(a: BinExt) -> BinExt {
-        let a01 = _mm_set_epi64x(a.0[1].0 as i64, a.0[0].0 as i64);
-        let a23 = _mm_set_epi64x(a.0[3].0 as i64, a.0[2].0 as i64);
-        let a4 = _mm_set_epi64x(0, a.0[4].0 as i64);
-        let s0 = _mm_clmulepi64_si128::<0x00>(a01, a01);
-        let s1 = _mm_clmulepi64_si128::<0x11>(a01, a01);
-        let s2 = _mm_clmulepi64_si128::<0x00>(a23, a23);
-        let s3 = _mm_clmulepi64_si128::<0x11>(a23, a23);
-        let s4 = _mm_clmulepi64_si128::<0x00>(a4, a4);
-        let poly = _mm_set_epi64x(0, MOD_POLY_LOW as i64);
-        BinExt([
-            reduce_xmm(_mm_xor_si128(s0, s4), poly),
-            reduce_xmm(s3, poly),
-            reduce_xmm(_mm_xor_si128(s1, s4), poly),
-            reduce_xmm(_mm_xor_si128(s3, s4), poly),
-            reduce_xmm(s2, poly),
-        ])
-    }
-
-    #[target_feature(enable = "pclmulqdq")]
-    pub unsafe fn mul_gf64_pclmul(a: BinExt, s: GF2_64) -> BinExt {
-        let vs = _mm_set_epi64x(s.0 as i64, s.0 as i64);
-        let a01 = _mm_set_epi64x(a.0[1].0 as i64, a.0[0].0 as i64);
-        let a23 = _mm_set_epi64x(a.0[3].0 as i64, a.0[2].0 as i64);
-        let a4 = _mm_set_epi64x(0, a.0[4].0 as i64);
-        let poly = _mm_set_epi64x(0, MOD_POLY_LOW as i64);
-        BinExt([
-            reduce_xmm(_mm_clmulepi64_si128::<0x00>(a01, vs), poly),
-            reduce_xmm(_mm_clmulepi64_si128::<0x11>(a01, vs), poly),
-            reduce_xmm(_mm_clmulepi64_si128::<0x00>(a23, vs), poly),
-            reduce_xmm(_mm_clmulepi64_si128::<0x11>(a23, vs), poly),
-            reduce_xmm(_mm_clmulepi64_si128::<0x00>(a4, vs), poly),
-        ])
-    }
-
-    #[target_feature(enable = "pclmulqdq")]
-    pub unsafe fn dot_pclmul(a: &[BinExt], b: &[BinExt]) -> BinExt {
-        let mut acc = [_mm_setzero_si128(); 5];
-        for (x, y) in a.iter().zip(b) {
-            let u = mul_unreduced_xmm(&x.0, &y.0);
-            for k in 0..5 {
-                acc[k] = _mm_xor_si128(acc[k], u[k]);
+    impl Backend for Pclmul {
+        type Acc = [__m128i; 5];
+        #[inline(always)]
+        unsafe fn zero() -> Self::Acc {
+            unsafe { [_mm_setzero_si128(); 5] }
+        }
+        #[inline(always)]
+        unsafe fn add(x: Self::Acc, y: Self::Acc) -> Self::Acc {
+            unsafe {
+                [
+                    _mm_xor_si128(x[0], y[0]),
+                    _mm_xor_si128(x[1], y[1]),
+                    _mm_xor_si128(x[2], y[2]),
+                    _mm_xor_si128(x[3], y[3]),
+                    _mm_xor_si128(x[4], y[4]),
+                ]
             }
         }
-        let poly = _mm_set_epi64x(0, MOD_POLY_LOW as i64);
-        BinExt([
-            reduce_xmm(acc[0], poly),
-            reduce_xmm(acc[1], poly),
-            reduce_xmm(acc[2], poly),
-            reduce_xmm(acc[3], poly),
-            reduce_xmm(acc[4], poly),
-        ])
-    }
-
-    #[target_feature(enable = "pclmulqdq")]
-    pub unsafe fn dot_gf64_pclmul(a: &[BinExt], b: &[GF2_64]) -> BinExt {
-        let mut acc = [_mm_setzero_si128(); 5];
-        for (x, y) in a.iter().zip(b) {
-            let vy = _mm_set_epi64x(y.0 as i64, y.0 as i64);
-            let x01 = _mm_set_epi64x(x.0[1].0 as i64, x.0[0].0 as i64);
-            let x23 = _mm_set_epi64x(x.0[3].0 as i64, x.0[2].0 as i64);
-            let x4 = _mm_set_epi64x(0, x.0[4].0 as i64);
-            acc[0] = _mm_xor_si128(acc[0], _mm_clmulepi64_si128::<0x00>(x01, vy));
-            acc[1] = _mm_xor_si128(acc[1], _mm_clmulepi64_si128::<0x11>(x01, vy));
-            acc[2] = _mm_xor_si128(acc[2], _mm_clmulepi64_si128::<0x00>(x23, vy));
-            acc[3] = _mm_xor_si128(acc[3], _mm_clmulepi64_si128::<0x11>(x23, vy));
-            acc[4] = _mm_xor_si128(acc[4], _mm_clmulepi64_si128::<0x00>(x4, vy));
+        #[inline(always)]
+        unsafe fn mul(a: &BinExt, b: &BinExt) -> Self::Acc {
+            unsafe { mul_unreduced_xmm(&a.0, &b.0) }
         }
-        let poly = _mm_set_epi64x(0, MOD_POLY_LOW as i64);
-        BinExt([
-            reduce_xmm(acc[0], poly),
-            reduce_xmm(acc[1], poly),
-            reduce_xmm(acc[2], poly),
-            reduce_xmm(acc[3], poly),
-            reduce_xmm(acc[4], poly),
-        ])
-    }
-
-    #[target_feature(enable = "pclmulqdq")]
-    pub unsafe fn fold_slice_pclmul(src: &[BinExt], r: BinExt, dst: &mut [BinExt]) {
-        let poly = _mm_set_epi64x(0, MOD_POLY_LOW as i64);
-        for (j, out) in dst.iter_mut().enumerate() {
-            let lo = src[2 * j];
-            let hi = src[2 * j + 1];
-            let diff = BinExt([
-                GF2_64(lo.0[0].0 ^ hi.0[0].0),
-                GF2_64(lo.0[1].0 ^ hi.0[1].0),
-                GF2_64(lo.0[2].0 ^ hi.0[2].0),
-                GF2_64(lo.0[3].0 ^ hi.0[3].0),
-                GF2_64(lo.0[4].0 ^ hi.0[4].0),
-            ]);
-            let u = mul_unreduced_xmm(&r.0, &diff.0);
-            *out = BinExt([
-                GF2_64(lo.0[0].0 ^ reduce_xmm(u[0], poly).0),
-                GF2_64(lo.0[1].0 ^ reduce_xmm(u[1], poly).0),
-                GF2_64(lo.0[2].0 ^ reduce_xmm(u[2], poly).0),
-                GF2_64(lo.0[3].0 ^ reduce_xmm(u[3], poly).0),
-                GF2_64(lo.0[4].0 ^ reduce_xmm(u[4], poly).0),
-            ]);
+        #[inline(always)]
+        unsafe fn mul_gf64(a: &BinExt, s: u64) -> Self::Acc {
+            unsafe {
+                let vs = _mm_set1_epi64x(s as i64);
+                let a01 = _mm_set_epi64x(a.0[1].0 as i64, a.0[0].0 as i64);
+                let a23 = _mm_set_epi64x(a.0[3].0 as i64, a.0[2].0 as i64);
+                let a4 = _mm_set_epi64x(0, a.0[4].0 as i64);
+                [
+                    _mm_clmulepi64_si128::<0x00>(a01, vs),
+                    _mm_clmulepi64_si128::<0x11>(a01, vs),
+                    _mm_clmulepi64_si128::<0x00>(a23, vs),
+                    _mm_clmulepi64_si128::<0x11>(a23, vs),
+                    _mm_clmulepi64_si128::<0x00>(a4, vs),
+                ]
+            }
+        }
+        #[inline(always)]
+        unsafe fn square(a: &BinExt) -> Self::Acc {
+            unsafe {
+                let a01 = _mm_set_epi64x(a.0[1].0 as i64, a.0[0].0 as i64);
+                let a23 = _mm_set_epi64x(a.0[3].0 as i64, a.0[2].0 as i64);
+                let a4 = _mm_set_epi64x(0, a.0[4].0 as i64);
+                let s0 = _mm_clmulepi64_si128::<0x00>(a01, a01);
+                let s1 = _mm_clmulepi64_si128::<0x11>(a01, a01);
+                let s2 = _mm_clmulepi64_si128::<0x00>(a23, a23);
+                let s3 = _mm_clmulepi64_si128::<0x11>(a23, a23);
+                let s4 = _mm_clmulepi64_si128::<0x00>(a4, a4);
+                [_mm_xor_si128(s0, s4), s3, _mm_xor_si128(s1, s4), _mm_xor_si128(s3, s4), s2]
+            }
+        }
+        #[inline(always)]
+        unsafe fn reduce(x: Self::Acc) -> BinExt {
+            unsafe { reduce5_shifts(&x) }
         }
     }
-
-    // ---- 256-bit VPCLMULQDQ + AVX2 kernels (2 carryless muls per instruction!) ----
 
     #[inline]
     #[target_feature(enable = "vpclmulqdq,avx2")]
-    fn reduce_ymm(v: __m256i, poly2: __m256i) -> (GF2_64, GF2_64) {
+    fn reduce_ymm(v: __m256i) -> (GF2_64, GF2_64) {
+        let poly2 = _mm256_set_epi64x(0, MOD_POLY_LOW as i64, 0, MOD_POLY_LOW as i64);
         let t1 = _mm256_clmulepi64_epi128::<0x01>(v, poly2);
         let t2 = _mm256_clmulepi64_epi128::<0x01>(t1, poly2);
         let red = _mm256_xor_si256(_mm256_xor_si256(v, t1), t2);
@@ -331,232 +506,114 @@ mod x86_simd {
         (_mm256_set_m128i(u1, u0), _mm256_set_m128i(u3, u2), u4)
     }
 
-    #[target_feature(enable = "vpclmulqdq,avx2")]
-    pub unsafe fn mul_vpclmul(a: BinExt, b: BinExt) -> BinExt {
-        let (u01, u23, u4) = mul_unreduced_ymm(&a.0, &b.0);
-        let poly2 = _mm256_set_epi64x(0, MOD_POLY_LOW as i64, 0, MOD_POLY_LOW as i64);
-        let poly = _mm256_castsi256_si128(poly2);
-        let (r0, r1) = reduce_ymm(u01, poly2);
-        let (r2, r3) = reduce_ymm(u23, poly2);
-        let r4 = reduce_xmm(u4, poly);
-        BinExt([r0, r1, r2, r3, r4])
-    }
+    /// `VPCLMULQDQ` on 256-bit registers: coefficients `(0, 1)` and `(2, 3)` paired, 4 alone.
+    pub(super) struct Vpclmul;
 
-    #[target_feature(enable = "vpclmulqdq,avx2")]
-    pub unsafe fn square_vpclmul(a: BinExt) -> BinExt {
-        let v01 = _mm256_set_epi64x(0, a.0[1].0 as i64, 0, a.0[0].0 as i64);
-        let v23 = _mm256_set_epi64x(0, a.0[3].0 as i64, 0, a.0[2].0 as i64);
-        let s01 = _mm256_clmulepi64_epi128::<0x00>(v01, v01);
-        let s23 = _mm256_clmulepi64_epi128::<0x00>(v23, v23);
-        let a4 = _mm_set_epi64x(0, a.0[4].0 as i64);
-        let s4 = _mm_clmulepi64_si128::<0x00>(a4, a4);
-        let s0 = _mm256_castsi256_si128(s01);
-        let s1 = _mm256_extracti128_si256::<1>(s01);
-        let s2 = _mm256_castsi256_si128(s23);
-        let s3 = _mm256_extracti128_si256::<1>(s23);
-        let u01 = _mm256_set_m128i(s3, _mm_xor_si128(s0, s4));
-        let u23 = _mm256_set_m128i(_mm_xor_si128(s3, s4), _mm_xor_si128(s1, s4));
-        let poly2 = _mm256_set_epi64x(0, MOD_POLY_LOW as i64, 0, MOD_POLY_LOW as i64);
-        let poly = _mm256_castsi256_si128(poly2);
-        let (r0, r1) = reduce_ymm(u01, poly2);
-        let (r2, r3) = reduce_ymm(u23, poly2);
-        let r4 = reduce_xmm(s2, poly);
-        BinExt([r0, r1, r2, r3, r4])
-    }
-
-    #[target_feature(enable = "vpclmulqdq,avx2")]
-    pub unsafe fn mul_gf64_vpclmul(a: BinExt, s: GF2_64) -> BinExt {
-        let sv = _mm256_set_epi64x(0, s.0 as i64, 0, s.0 as i64);
-        let p01 = _mm256_clmulepi64_epi128::<0x00>(_mm256_set_epi64x(0, a.0[1].0 as i64, 0, a.0[0].0 as i64), sv);
-        let p23 = _mm256_clmulepi64_epi128::<0x00>(_mm256_set_epi64x(0, a.0[3].0 as i64, 0, a.0[2].0 as i64), sv);
-        let p4 = _mm_clmulepi64_si128::<0x00>(_mm_set_epi64x(0, a.0[4].0 as i64), _mm256_castsi256_si128(sv));
-        let poly2 = _mm256_set_epi64x(0, MOD_POLY_LOW as i64, 0, MOD_POLY_LOW as i64);
-        let poly = _mm256_castsi256_si128(poly2);
-        let (r0, r1) = reduce_ymm(p01, poly2);
-        let (r2, r3) = reduce_ymm(p23, poly2);
-        let r4 = reduce_xmm(p4, poly);
-        BinExt([r0, r1, r2, r3, r4])
-    }
-
-    #[target_feature(enable = "vpclmulqdq,avx2")]
-    pub unsafe fn dot_vpclmul(a: &[BinExt], b: &[BinExt]) -> BinExt {
-        let mut acc01 = _mm256_setzero_si256();
-        let mut acc23 = _mm256_setzero_si256();
-        let mut acc4 = _mm_setzero_si128();
-        for (x, y) in a.iter().zip(b) {
-            let (u01, u23, u4) = mul_unreduced_ymm(&x.0, &y.0);
-            acc01 = _mm256_xor_si256(acc01, u01);
-            acc23 = _mm256_xor_si256(acc23, u23);
-            acc4 = _mm_xor_si128(acc4, u4);
+    impl Backend for Vpclmul {
+        type Acc = (__m256i, __m256i, __m128i);
+        #[inline(always)]
+        unsafe fn zero() -> Self::Acc {
+            unsafe { (_mm256_setzero_si256(), _mm256_setzero_si256(), _mm_setzero_si128()) }
         }
-        let poly2 = _mm256_set_epi64x(0, MOD_POLY_LOW as i64, 0, MOD_POLY_LOW as i64);
-        let poly = _mm256_castsi256_si128(poly2);
-        let (r0, r1) = reduce_ymm(acc01, poly2);
-        let (r2, r3) = reduce_ymm(acc23, poly2);
-        let r4 = reduce_xmm(acc4, poly);
-        BinExt([r0, r1, r2, r3, r4])
-    }
-
-    #[target_feature(enable = "vpclmulqdq,avx2")]
-    pub unsafe fn dot_gf64_vpclmul(a: &[BinExt], b: &[GF2_64]) -> BinExt {
-        let mut acc01 = _mm256_setzero_si256();
-        let mut acc23 = _mm256_setzero_si256();
-        let mut acc4 = _mm_setzero_si128();
-        for (x, y) in a.iter().zip(b) {
-            let yv = _mm256_set_epi64x(0, y.0 as i64, 0, y.0 as i64);
-            acc01 = _mm256_xor_si256(
-                acc01,
-                _mm256_clmulepi64_epi128::<0x00>(_mm256_set_epi64x(0, x.0[1].0 as i64, 0, x.0[0].0 as i64), yv),
-            );
-            acc23 = _mm256_xor_si256(
-                acc23,
-                _mm256_clmulepi64_epi128::<0x00>(_mm256_set_epi64x(0, x.0[3].0 as i64, 0, x.0[2].0 as i64), yv),
-            );
-            acc4 = _mm_xor_si128(
-                acc4,
-                _mm_clmulepi64_si128::<0x00>(_mm_set_epi64x(0, x.0[4].0 as i64), _mm256_castsi256_si128(yv)),
-            );
+        #[inline(always)]
+        unsafe fn add(x: Self::Acc, y: Self::Acc) -> Self::Acc {
+            unsafe { (_mm256_xor_si256(x.0, y.0), _mm256_xor_si256(x.1, y.1), _mm_xor_si128(x.2, y.2)) }
         }
-        let poly2 = _mm256_set_epi64x(0, MOD_POLY_LOW as i64, 0, MOD_POLY_LOW as i64);
-        let poly = _mm256_castsi256_si128(poly2);
-        let (r0, r1) = reduce_ymm(acc01, poly2);
-        let (r2, r3) = reduce_ymm(acc23, poly2);
-        let r4 = reduce_xmm(acc4, poly);
-        BinExt([r0, r1, r2, r3, r4])
-    }
-
-    #[target_feature(enable = "vpclmulqdq,avx2")]
-    pub unsafe fn fold_slice_vpclmul(src: &[BinExt], r: BinExt, dst: &mut [BinExt]) {
-        let poly2 = _mm256_set_epi64x(0, MOD_POLY_LOW as i64, 0, MOD_POLY_LOW as i64);
-        let poly = _mm256_castsi256_si128(poly2);
-        for (j, out) in dst.iter_mut().enumerate() {
-            let lo = src[2 * j];
-            let hi = src[2 * j + 1];
-            let diff = BinExt([
-                GF2_64(lo.0[0].0 ^ hi.0[0].0),
-                GF2_64(lo.0[1].0 ^ hi.0[1].0),
-                GF2_64(lo.0[2].0 ^ hi.0[2].0),
-                GF2_64(lo.0[3].0 ^ hi.0[3].0),
-                GF2_64(lo.0[4].0 ^ hi.0[4].0),
-            ]);
-            let (u01, u23, u4) = mul_unreduced_ymm(&r.0, &diff.0);
-            let (r0, r1) = reduce_ymm(u01, poly2);
-            let (r2, r3) = reduce_ymm(u23, poly2);
-            let r4 = reduce_xmm(u4, poly);
-            *out = BinExt([
-                GF2_64(lo.0[0].0 ^ r0.0),
-                GF2_64(lo.0[1].0 ^ r1.0),
-                GF2_64(lo.0[2].0 ^ r2.0),
-                GF2_64(lo.0[3].0 ^ r3.0),
-                GF2_64(lo.0[4].0 ^ r4.0),
-            ]);
+        #[inline(always)]
+        unsafe fn mul(a: &BinExt, b: &BinExt) -> Self::Acc {
+            unsafe { mul_unreduced_ymm(&a.0, &b.0) }
+        }
+        #[inline(always)]
+        unsafe fn mul_gf64(a: &BinExt, s: u64) -> Self::Acc {
+            unsafe {
+                let sv = _mm256_set_epi64x(0, s as i64, 0, s as i64);
+                let a01 = _mm256_set_epi64x(0, a.0[1].0 as i64, 0, a.0[0].0 as i64);
+                let a23 = _mm256_set_epi64x(0, a.0[3].0 as i64, 0, a.0[2].0 as i64);
+                (
+                    _mm256_clmulepi64_epi128::<0x00>(a01, sv),
+                    _mm256_clmulepi64_epi128::<0x00>(a23, sv),
+                    _mm_clmulepi64_si128::<0x00>(_mm_set_epi64x(0, a.0[4].0 as i64), _mm256_castsi256_si128(sv)),
+                )
+            }
+        }
+        #[inline(always)]
+        unsafe fn square(a: &BinExt) -> Self::Acc {
+            unsafe {
+                let v01 = _mm256_set_epi64x(0, a.0[1].0 as i64, 0, a.0[0].0 as i64);
+                let v23 = _mm256_set_epi64x(0, a.0[3].0 as i64, 0, a.0[2].0 as i64);
+                let s01 = _mm256_clmulepi64_epi128::<0x00>(v01, v01);
+                let s23 = _mm256_clmulepi64_epi128::<0x00>(v23, v23);
+                let a4 = _mm_set_epi64x(0, a.0[4].0 as i64);
+                let s4 = _mm_clmulepi64_si128::<0x00>(a4, a4);
+                let s0 = _mm256_castsi256_si128(s01);
+                let s1 = _mm256_extracti128_si256::<1>(s01);
+                let s2 = _mm256_castsi256_si128(s23);
+                let s3 = _mm256_extracti128_si256::<1>(s23);
+                (
+                    _mm256_set_m128i(s3, _mm_xor_si128(s0, s4)),
+                    _mm256_set_m128i(_mm_xor_si128(s3, s4), _mm_xor_si128(s1, s4)),
+                    s2,
+                )
+            }
+        }
+        #[inline(always)]
+        unsafe fn reduce(x: Self::Acc) -> BinExt {
+            unsafe {
+                let (r0, r1) = reduce_ymm(x.0);
+                let (r2, r3) = reduce_ymm(x.1);
+                BinExt([r0, r1, r2, r3, reduce_xmm(x.2)])
+            }
         }
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+kernels!(pclmul, x86_simd::Pclmul, "pclmulqdq");
+#[cfg(target_arch = "x86_64")]
+kernels!(vpclmul, x86_simd::Vpclmul, "vpclmulqdq,avx2");
 
 #[cfg(target_arch = "aarch64")]
 mod arm_simd {
     use core::arch::aarch64::vmull_p64;
 
-    use super::{BinExt, GF2_64, fold_y5_unreduced};
+    use super::{Backend, BinExt, GF2_64, karatsuba5};
     use crate::gf64::reduce128;
 
-    #[inline(always)]
-    unsafe fn mul_unreduced_arm(a: &[GF2_64; 5], b: &[GF2_64; 5]) -> [u128; 5] {
-        let a = [a[0].0, a[1].0, a[2].0, a[3].0, a[4].0];
-        let b = [b[0].0, b[1].0, b[2].0, b[3].0, b[4].0];
-        unsafe {
-            let d = [
-                vmull_p64(a[0], b[0]),
-                vmull_p64(a[1], b[1]),
-                vmull_p64(a[2], b[2]),
-                vmull_p64(a[3], b[3]),
-                vmull_p64(a[4], b[4]),
-            ];
-            let k = |i: usize, j: usize| vmull_p64(a[i] ^ a[j], b[i] ^ b[j]) ^ d[i] ^ d[j];
-            fold_y5_unreduced([
-                d[0],
-                k(0, 1),
-                k(0, 2) ^ d[1],
-                k(0, 3) ^ k(1, 2),
-                k(0, 4) ^ k(1, 3) ^ d[2],
-                k(1, 4) ^ k(2, 3),
-                k(2, 4) ^ d[3],
-                k(3, 4),
-                d[4],
-            ])
+    /// `PMULL` (`vmull_p64`) products with scalar reductions.
+    pub(super) struct Pmull;
+
+    impl Backend for Pmull {
+        type Acc = [u128; 5];
+        #[inline(always)]
+        unsafe fn zero() -> Self::Acc {
+            [0; 5]
         }
-    }
-
-    #[target_feature(enable = "aes")]
-    pub unsafe fn mul_arm(a: BinExt, b: BinExt) -> BinExt {
-        let u = unsafe { mul_unreduced_arm(&a.0, &b.0) };
-        BinExt(u.map(|v| GF2_64(reduce128(v))))
-    }
-
-    #[target_feature(enable = "aes")]
-    pub unsafe fn square_arm(a: BinExt) -> BinExt {
-        let s0 = vmull_p64(a.0[0].0, a.0[0].0);
-        let s1 = vmull_p64(a.0[1].0, a.0[1].0);
-        let s2 = vmull_p64(a.0[2].0, a.0[2].0);
-        let s3 = vmull_p64(a.0[3].0, a.0[3].0);
-        let s4 = vmull_p64(a.0[4].0, a.0[4].0);
-        BinExt([s0 ^ s4, s3, s1 ^ s4, s3 ^ s4, s2].map(|v| GF2_64(reduce128(v))))
-    }
-
-    #[target_feature(enable = "aes")]
-    pub unsafe fn mul_gf64_arm(a: BinExt, s: GF2_64) -> BinExt {
-        let sr = s.0;
-        BinExt(a.0.map(|c| GF2_64(reduce128(vmull_p64(c.0, sr)))))
-    }
-
-    #[target_feature(enable = "aes")]
-    pub unsafe fn dot_arm(a: &[BinExt], b: &[BinExt]) -> BinExt {
-        let mut acc = [0u128; 5];
-        for (x, y) in a.iter().zip(b) {
-            let u = unsafe { mul_unreduced_arm(&x.0, &y.0) };
-            for k in 0..5 {
-                acc[k] ^= u[k];
-            }
+        #[inline(always)]
+        unsafe fn add(x: Self::Acc, y: Self::Acc) -> Self::Acc {
+            core::array::from_fn(|k| x[k] ^ y[k])
         }
-        BinExt(acc.map(|v| GF2_64(reduce128(v))))
-    }
-
-    #[target_feature(enable = "aes")]
-    pub unsafe fn dot_gf64_arm(a: &[BinExt], b: &[GF2_64]) -> BinExt {
-        let mut acc = [0u128; 5];
-        for (x, y) in a.iter().zip(b) {
-            let yr = y.0;
-            for k in 0..5 {
-                acc[k] ^= vmull_p64(x.0[k].0, yr);
-            }
+        #[inline(always)]
+        unsafe fn mul(a: &BinExt, b: &BinExt) -> Self::Acc {
+            karatsuba5(&a.0, &b.0, |x, y| unsafe { vmull_p64(x, y) })
         }
-        BinExt(acc.map(|v| GF2_64(reduce128(v))))
-    }
-
-    #[target_feature(enable = "aes")]
-    pub unsafe fn fold_slice_arm(src: &[BinExt], r: BinExt, dst: &mut [BinExt]) {
-        for (j, out) in dst.iter_mut().enumerate() {
-            let lo = src[2 * j];
-            let hi = src[2 * j + 1];
-            let diff = BinExt([
-                GF2_64(lo.0[0].0 ^ hi.0[0].0),
-                GF2_64(lo.0[1].0 ^ hi.0[1].0),
-                GF2_64(lo.0[2].0 ^ hi.0[2].0),
-                GF2_64(lo.0[3].0 ^ hi.0[3].0),
-                GF2_64(lo.0[4].0 ^ hi.0[4].0),
-            ]);
-            let u = unsafe { mul_unreduced_arm(&r.0, &diff.0) };
-            *out = BinExt([
-                GF2_64(lo.0[0].0 ^ reduce128(u[0])),
-                GF2_64(lo.0[1].0 ^ reduce128(u[1])),
-                GF2_64(lo.0[2].0 ^ reduce128(u[2])),
-                GF2_64(lo.0[3].0 ^ reduce128(u[3])),
-                GF2_64(lo.0[4].0 ^ reduce128(u[4])),
-            ]);
+        #[inline(always)]
+        unsafe fn mul_gf64(a: &BinExt, s: u64) -> Self::Acc {
+            a.0.map(|c| unsafe { vmull_p64(c.0, s) })
+        }
+        #[inline(always)]
+        unsafe fn square(a: &BinExt) -> Self::Acc {
+            let s = a.0.map(|c| unsafe { vmull_p64(c.0, c.0) });
+            [s[0] ^ s[4], s[3], s[1] ^ s[4], s[3] ^ s[4], s[2]]
+        }
+        #[inline(always)]
+        unsafe fn reduce(x: Self::Acc) -> BinExt {
+            BinExt(x.map(|v| GF2_64(reduce128(v))))
         }
     }
 }
+
+#[cfg(target_arch = "aarch64")]
+kernels!(pmull, arm_simd::Pmull, "aes");
 
 impl BinExt {
     pub const ZERO: Self = Self([GF2_64::ZERO; 5]);
@@ -585,46 +642,40 @@ impl BinExt {
         if bit { Self::ONE } else { Self::ZERO }
     }
 
-    /// Multiply by a `GF(2^64)` scalar (5 carryless muls, whole-function SIMD).
+    /// Multiply by a `GF(2^64)` scalar (5 carryless muls).
     #[inline(always)]
     pub fn mul_gf64(self, s: GF2_64) -> Self {
         dsig_field::opcount::count(dsig_field::opcount::Op::ExtScalarMul, 1);
         dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 5);
-        #[cfg(target_arch = "x86_64")]
-        match simd_level() {
-            SimdLevel::VpclmulAvx2 => return unsafe { x86_simd::mul_gf64_vpclmul(self, s) },
-            SimdLevel::PclmulAvx2 | SimdLevel::Pclmul => return unsafe { x86_simd::mul_gf64_pclmul(self, s) },
-            SimdLevel::Portable => {}
+        dispatch!(mul_gf64(&self, s))
+    }
+
+    /// `self * c` for a polynomial `c` in `GF(2)[X]` of degree below 8 (a small evaluation node):
+    /// shifted copies of each limb, with the at most seven bits above `X^63` folded back by
+    /// `X^64 = X^4 + X^3 + X + 1`. No carryless multiply.
+    #[inline(always)]
+    fn mul_small(self, c: u64) -> Self {
+        debug_assert!(c < 1 << 8);
+        let (mut lo, mut hi) = ([0u64; 5], [0u64; 5]);
+        let mut m = c;
+        while m != 0 {
+            let k = m.trailing_zeros();
+            for l in 0..5 {
+                lo[l] ^= self.0[l].0 << k;
+                if k != 0 {
+                    hi[l] ^= self.0[l].0 >> (64 - k);
+                }
+            }
+            m &= m - 1;
         }
-        #[cfg(target_arch = "aarch64")]
-        if simd_level() == SimdLevel::ArmPmull {
-            return unsafe { arm_simd::mul_gf64_arm(self, s) };
-        }
-        let sr = s.0;
-        Self(self.0.map(|c| GF2_64(reduce128(clmul_window(c.0, sr)))))
+        Self(core::array::from_fn(|l| GF2_64(lo[l] ^ hi[l] ^ (hi[l] << 1) ^ (hi[l] << 3) ^ (hi[l] << 4))))
     }
 
     #[inline(always)]
     pub fn square(self) -> Self {
         dsig_field::opcount::count(dsig_field::opcount::Op::ExtSquare, 1);
         dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 5);
-        #[cfg(target_arch = "x86_64")]
-        match simd_level() {
-            SimdLevel::VpclmulAvx2 => return unsafe { x86_simd::square_vpclmul(self) },
-            SimdLevel::PclmulAvx2 | SimdLevel::Pclmul => return unsafe { x86_simd::square_pclmul(self) },
-            SimdLevel::Portable => {}
-        }
-        #[cfg(target_arch = "aarch64")]
-        if simd_level() == SimdLevel::ArmPmull {
-            return unsafe { arm_simd::square_arm(self) };
-        }
-        let s0 = clmul_window(self.0[0].0, self.0[0].0);
-        let s1 = clmul_window(self.0[1].0, self.0[1].0);
-        let s2 = clmul_window(self.0[2].0, self.0[2].0);
-        let s3 = clmul_window(self.0[3].0, self.0[3].0);
-        let s4 = clmul_window(self.0[4].0, self.0[4].0);
-        let c = [s0 ^ s4, s3, s1 ^ s4, s3 ^ s4, s2];
-        Self(c.map(|v| GF2_64(reduce128(v))))
+        dispatch!(square(&self))
     }
 
     /// `self^(2^(64 * k))`, the Frobenius automorphism over `GF(2^64)`.
@@ -759,17 +810,7 @@ impl Mul for BinExt {
     fn mul(self, rhs: Self) -> Self {
         dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, 1);
         dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 15);
-        #[cfg(target_arch = "x86_64")]
-        match simd_level() {
-            SimdLevel::VpclmulAvx2 => return unsafe { x86_simd::mul_vpclmul(self, rhs) },
-            SimdLevel::PclmulAvx2 | SimdLevel::Pclmul => return unsafe { x86_simd::mul_pclmul(self, rhs) },
-            SimdLevel::Portable => {}
-        }
-        #[cfg(target_arch = "aarch64")]
-        if simd_level() == SimdLevel::ArmPmull {
-            return unsafe { arm_simd::mul_arm(self, rhs) };
-        }
-        Self(mul_unreduced_portable(&self.0, &rhs.0).map(|v| GF2_64(reduce128(v))))
+        dispatch!(mul(&self, &rhs))
     }
 }
 
@@ -836,7 +877,27 @@ impl dsig_field::Field for BinExt {
 
     #[inline(always)]
     fn mul_node(self, i: u64) -> Self {
-        self.mul_gf64(GF2_64(i))
+        if i < 1 << 8 { self.mul_small(i) } else { self.mul_gf64(GF2_64(i)) }
+    }
+
+    #[inline]
+    fn fold_pairs(src: &[Self], r: Self, dst: &mut [Self]) {
+        fold_slice(src, r, dst);
+    }
+
+    #[inline]
+    fn pair_products(a: &[Self], b: &[Self]) -> [Self; 3] {
+        pair_products(a, b)
+    }
+
+    #[inline]
+    fn scale_into(s: Self, src: &[Self], dst: &mut [Self]) {
+        scale_slice(s, src, dst);
+    }
+
+    #[inline]
+    fn mul_add_into(s: Self, src: &[Self], dst: &mut [Self]) {
+        mul_add_slice(s, src, dst);
     }
 
     #[inline(always)]
@@ -857,84 +918,51 @@ impl dsig_field::FromXof for BinExt {
     }
 }
 
-/// Lazy-reduced dot product `sum_i a_i * b_i` in `BinExt`: keeps unreduced SIMD accumulators in
-/// registers across the entire slice and reduces modulo `X^64 + X^4 + X^3 + X + 1` once at the end.
+/// `sum_i a_i b_i`, products added unreduced and reduced once at the end.
 pub fn dot(a: &[BinExt], b: &[BinExt]) -> BinExt {
     assert_eq!(a.len(), b.len());
     dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 15 * a.len() as u64);
-    #[cfg(target_arch = "x86_64")]
-    match simd_level() {
-        SimdLevel::VpclmulAvx2 => return unsafe { x86_simd::dot_vpclmul(a, b) },
-        SimdLevel::PclmulAvx2 | SimdLevel::Pclmul => return unsafe { x86_simd::dot_pclmul(a, b) },
-        SimdLevel::Portable => {}
-    }
-    #[cfg(target_arch = "aarch64")]
-    if simd_level() == SimdLevel::ArmPmull {
-        return unsafe { arm_simd::dot_arm(a, b) };
-    }
-    let mut acc = [0u128; 5];
-    for (x, y) in a.iter().zip(b) {
-        let u = mul_unreduced_portable(&x.0, &y.0);
-        for k in 0..5 {
-            acc[k] ^= u[k];
-        }
-    }
-    BinExt(acc.map(|v| GF2_64(reduce128(v))))
+    dispatch!(dot(a, b))
 }
 
-/// Lazy-reduced dot product `sum_i a_i * b_i` with `GF2_64` scalars `b_i`: whole-loop SIMD with
-/// 5 carryless muls per element and 5 reductions total at the end.
+/// `sum_i a_i b_i` with `GF(2^64)` scalars `b_i`: 5 carryless products per element, reduced once.
 pub fn dot_gf64(a: &[BinExt], b: &[GF2_64]) -> BinExt {
     assert_eq!(a.len(), b.len());
     dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 5 * a.len() as u64);
-    #[cfg(target_arch = "x86_64")]
-    match simd_level() {
-        SimdLevel::VpclmulAvx2 => return unsafe { x86_simd::dot_gf64_vpclmul(a, b) },
-        SimdLevel::PclmulAvx2 | SimdLevel::Pclmul => return unsafe { x86_simd::dot_gf64_pclmul(a, b) },
-        SimdLevel::Portable => {}
-    }
-    #[cfg(target_arch = "aarch64")]
-    if simd_level() == SimdLevel::ArmPmull {
-        return unsafe { arm_simd::dot_gf64_arm(a, b) };
-    }
-    let mut acc = [0u128; 5];
-    for (x, y) in a.iter().zip(b) {
-        let yr = y.0;
-        for k in 0..5 {
-            acc[k] ^= clmul_window(x.0[k].0, yr);
-        }
-    }
-    BinExt(acc.map(|v| GF2_64(reduce128(v))))
+    dispatch!(dot_gf64(a, b))
 }
 
-/// Whole-loop SIMD multilinear fold `dst[j] = src[2j] ^ r * (src[2j] ^ src[2j + 1])`.
+/// `[sum a_{2j} b_{2j}, sum a_{2j+1} b_{2j+1}, sum (a_{2j} + a_{2j+1}) (b_{2j} + b_{2j+1})]` in one
+/// pass, each sum reduced once ([`dsig_field::Field::pair_products`]).
+pub fn pair_products(a: &[BinExt], b: &[BinExt]) -> [BinExt; 3] {
+    assert!(a.len() == b.len() && a.len() % 2 == 0);
+    dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, 3 * (a.len() / 2) as u64);
+    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 45 * (a.len() / 2) as u64);
+    dispatch!(pair_products(a, b))
+}
+
+/// Multilinear fold `dst[j] = src[2j] + r (src[2j] + src[2j + 1])`.
 pub fn fold_slice(src: &[BinExt], r: BinExt, dst: &mut [BinExt]) {
     assert_eq!(src.len(), 2 * dst.len());
     dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, dst.len() as u64);
     dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 15 * dst.len() as u64);
-    #[cfg(target_arch = "x86_64")]
-    match simd_level() {
-        SimdLevel::VpclmulAvx2 => {
-            unsafe { x86_simd::fold_slice_vpclmul(src, r, dst) };
-            return;
-        }
-        SimdLevel::PclmulAvx2 | SimdLevel::Pclmul => {
-            unsafe { x86_simd::fold_slice_pclmul(src, r, dst) };
-            return;
-        }
-        SimdLevel::Portable => {}
-    }
-    #[cfg(target_arch = "aarch64")]
-    if simd_level() == SimdLevel::ArmPmull {
-        unsafe { arm_simd::fold_slice_arm(src, r, dst) };
-        return;
-    }
-    for (j, out) in dst.iter_mut().enumerate() {
-        let lo = src[2 * j];
-        let hi = src[2 * j + 1];
-        let u = mul_unreduced_portable(&r.0, &(lo ^ hi).0);
-        *out = lo ^ BinExt(u.map(|v| GF2_64(reduce128(v))));
-    }
+    dispatch!(fold(src, r, dst))
+}
+
+/// `dst[i] = s src[i]`.
+pub fn scale_slice(s: BinExt, src: &[BinExt], dst: &mut [BinExt]) {
+    assert_eq!(src.len(), dst.len());
+    dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, dst.len() as u64);
+    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 15 * dst.len() as u64);
+    dispatch!(scale(s, src, dst))
+}
+
+/// `dst[i] += s src[i]`.
+pub fn mul_add_slice(s: BinExt, src: &[BinExt], dst: &mut [BinExt]) {
+    assert_eq!(src.len(), dst.len());
+    dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, dst.len() as u64);
+    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 15 * dst.len() as u64);
+    dispatch!(mul_add(s, src, dst))
 }
 
 #[cfg(test)]
@@ -993,6 +1021,88 @@ mod tests {
         fold_slice(&src, r, &mut folded);
         for j in 0..64 {
             assert_eq!(folded[j], src[2 * j] + r * (src[2 * j] + src[2 * j + 1]));
+        }
+    }
+
+    /// Every kernel of every backend this CPU runs, against schoolbook products.
+    #[test]
+    fn every_backend_kernel_matches_schoolbook() {
+        let mut rng = SplitMix64::new(4242);
+        let n = 66;
+        let a: Vec<BinExt> = (0..n).map(|_| rand_ext(&mut rng)).collect();
+        let b: Vec<BinExt> = (0..n).map(|_| rand_ext(&mut rng)).collect();
+        let g: Vec<GF2_64> = (0..n).map(|_| GF2_64(rng.next_u64())).collect();
+        let s = rand_ext(&mut rng);
+        let sum = |it: &mut dyn Iterator<Item = BinExt>| it.fold(BinExt::ZERO, |x, y| x + y);
+        let want_dot = sum(&mut a.iter().zip(&b).map(|(x, y)| schoolbook_mul(*x, *y)));
+        let want_dot_gf64 = sum(&mut a.iter().zip(&g).map(|(x, y)| schoolbook_mul(*x, BinExt::from_gf64(*y))));
+        let want_pairs = [
+            sum(&mut (0..n / 2).map(|j| schoolbook_mul(a[2 * j], b[2 * j]))),
+            sum(&mut (0..n / 2).map(|j| schoolbook_mul(a[2 * j + 1], b[2 * j + 1]))),
+            sum(&mut (0..n / 2).map(|j| schoolbook_mul(a[2 * j] + a[2 * j + 1], b[2 * j] + b[2 * j + 1]))),
+        ];
+        let want_fold: Vec<BinExt> = (0..n / 2).map(|j| a[2 * j] + schoolbook_mul(s, a[2 * j] + a[2 * j + 1])).collect();
+        let want_scale: Vec<BinExt> = b.iter().map(|x| schoolbook_mul(s, *x)).collect();
+        let want_mul_add: Vec<BinExt> = a.iter().zip(&want_scale).map(|(x, y)| *x + *y).collect();
+        macro_rules! check {
+            ($m:ident) => {{
+                let name = stringify!($m);
+                unsafe {
+                    for k in 0..n {
+                        assert_eq!($m::mul(&a[k], &b[k]), schoolbook_mul(a[k], b[k]), "{name} mul");
+                        assert_eq!($m::mul_gf64(&a[k], g[k]), schoolbook_mul(a[k], BinExt::from_gf64(g[k])), "{name} mul_gf64");
+                        assert_eq!($m::square(&a[k]), schoolbook_mul(a[k], a[k]), "{name} square");
+                    }
+                    assert_eq!($m::dot(&a, &b), want_dot, "{name} dot");
+                    assert_eq!($m::dot_gf64(&a, &g), want_dot_gf64, "{name} dot_gf64");
+                    assert_eq!($m::pair_products(&a, &b), want_pairs, "{name} pair_products");
+                    let mut out = vec![BinExt::ZERO; n / 2];
+                    $m::fold(&a, s, &mut out);
+                    assert_eq!(out, want_fold, "{name} fold");
+                    let mut out = vec![BinExt::ZERO; n];
+                    $m::scale(s, &b, &mut out);
+                    assert_eq!(out, want_scale, "{name} scale");
+                    let mut out = a.clone();
+                    $m::mul_add(s, &b, &mut out);
+                    assert_eq!(out, want_mul_add, "{name} mul_add");
+                }
+            }};
+        }
+        check!(portable);
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("pclmulqdq") {
+                check!(pclmul);
+            }
+            if std::arch::is_x86_feature_detected!("vpclmulqdq") && std::arch::is_x86_feature_detected!("avx2") {
+                check!(vpclmul);
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        if simd_level() == SimdLevel::ArmPmull {
+            check!(pmull);
+        }
+        // The dispatched public functions and the field's slice methods.
+        assert_eq!(pair_products(&a, &b), want_pairs);
+        assert_eq!(<BinExt as dsig_field::Field>::pair_products(&a, &b), want_pairs);
+        let mut out = a.clone();
+        mul_add_slice(s, &b, &mut out);
+        assert_eq!(out, want_mul_add);
+    }
+
+    #[test]
+    fn small_nodes_multiply_by_shifts() {
+        use dsig_field::Field;
+        let mut rng = SplitMix64::new(77);
+        for _ in 0..200 {
+            let v = rand_ext(&mut rng);
+            for i in (0u64..256).chain([256, 257, 1 << 40, u64::MAX]) {
+                assert_eq!(v.mul_node(i), schoolbook_mul(v, BinExt::domain_node(i)), "node {i}");
+            }
+        }
+        let top = BinExt([GF2_64(u64::MAX); 5]);
+        for i in 0u64..256 {
+            assert_eq!(top.mul_node(i), schoolbook_mul(top, BinExt::domain_node(i)), "node {i}");
         }
     }
 
