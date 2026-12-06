@@ -1056,6 +1056,17 @@ pub struct KskUpload {
 }
 
 impl KskUpload {
+    /// Flatten this row's `ell` key-switch polynomials gadget-major (`ell * n` residues `< Q_STREAM`),
+    /// matching [`extract_h_prime_block_ntt`] and [`Self::to_bytes`].
+    pub fn flatten_gadget_major(&self) -> Vec<u64> {
+        let total: usize = self.b.iter().map(Vec::len).sum();
+        let mut flat = Vec::with_capacity(total);
+        for poly in &self.b {
+            flat.extend_from_slice(poly);
+        }
+        flat
+    }
+
     pub fn wire_bytes(&self, p: &StreamParams) -> usize {
         p.upload_bytes_per_row()
     }
@@ -1179,6 +1190,21 @@ pub struct StreamQuery {
 }
 
 impl StreamQuery {
+    /// Build canonical `Dispute58` query chunk Merkle tree (`DPW/Q58/CHUNK/v1` / `DPW/Q58/NODE/v1`).
+    pub fn dispute58_query_tree(
+        &self,
+    ) -> Option<(
+        hfhss_wire::col_dispute::dispute58::host::MerkleTree58,
+        Vec<[u8; hfhss_wire::col_dispute::dispute58::PACKED58_SUB16_BYTES]>,
+    )> {
+        hfhss_wire::col_dispute::dispute58::host::build_q58_tree(&self.b, self.rows, self.k)
+    }
+
+    /// Canonical `Dispute58` `query_root` (`DPW/Q58/CHUNK/v1`).
+    pub fn dispute58_query_root(&self) -> Option<[u8; 32]> {
+        self.dispute58_query_tree().map(|(t, _)| t.root())
+    }
+
     /// `q_bits` bits per entry.
     pub fn wire_bytes(&self) -> usize {
         8 + (self.b.len() * STREAM_Q_BITS as usize).div_ceil(8)
@@ -1550,6 +1576,18 @@ pub struct StreamResponse {
 }
 
 impl StreamResponse {
+    /// Build canonical `Dispute58` `b*` cell Merkle tree (`DPW/B58/CELL/v1` / `DPW/B58/NODE/v1`).
+    pub fn dispute58_b_star_tree(
+        &self,
+    ) -> Option<hfhss_wire::col_dispute::dispute58::host::MerkleTree58> {
+        hfhss_wire::col_dispute::dispute58::host::build_b58_tree(&self.b_star)
+    }
+
+    /// Canonical `Dispute58` `b_star_root` (`DPW/B58/CELL/v1`).
+    pub fn dispute58_b_star_root(&self) -> Option<[u8; 32]> {
+        self.dispute58_b_star_tree().map(|t| t.root())
+    }
+
     /// `b*` at `STREAM_Q_BITS` (58) bits per coefficient, the `32` byte root and an `8` byte shape.
     pub fn wire_bytes(&self) -> usize {
         8 + (self.b_star.len() * STREAM_Q_BITS as usize).div_ceil(8) + 32
@@ -1628,6 +1666,28 @@ impl ScanRecord {
 
     pub fn y(&self) -> &[u64] {
         &self.y
+    }
+
+    /// Build canonical `Dispute58` `Y` cell Merkle tree (`DPW/Y58/CELL/v1` / `DPW/Y58/NODE/v1`).
+    pub fn dispute58_y_tree(
+        &self,
+    ) -> Option<hfhss_wire::col_dispute::dispute58::host::MerkleTree58> {
+        hfhss_wire::col_dispute::dispute58::host::build_y58_tree(&self.y)
+    }
+
+    /// Canonical `Dispute58` `y_root` (`DPW/Y58/CELL/v1`).
+    pub fn dispute58_y_root(&self) -> Option<[u8; 32]> {
+        self.dispute58_y_tree().map(|t| t.root())
+    }
+
+    /// Open cell `(row_t, col_j)` under `DPW/Y58/CELL/v1` for `OP_WORKER_OPEN_Y`.
+    pub fn open_dispute58_y_cell(&self, row_t: usize, col_j: usize) -> Option<(u64, Vec<u8>)> {
+        if row_t >= self.rows || col_j >= self.n_cols {
+            return None;
+        }
+        let cell_idx = row_t * self.n_cols + col_j;
+        let tree = self.dispute58_y_tree()?;
+        Some((self.y[cell_idx], tree.prove_bytes(cell_idx)))
     }
 
     pub fn open(&self, index: usize) -> Option<YOpening> {
@@ -2124,33 +2184,26 @@ pub fn extract_h_prime_row_ntt(
     Ok(out)
 }
 
+/// Non-panicking 58-bit chunk packer (`S = 16` canonical residues `< Q_STREAM` into `116 B` LSB-first),
+/// zero-padding any tail shorter than 16 and returning `None` on oversized slice or non-canonical residue.
+pub fn try_pack_h_col_chunk(chunk: &[u64]) -> Option<[u8; H_COL_CHUNK_BYTES]> {
+    if chunk.len() > H_COL_CHUNK_ELEMS {
+        return None;
+    }
+    let mut vals = [0u64; H_COL_CHUNK_ELEMS];
+    for (i, &v) in chunk.iter().enumerate() {
+        if v >= Q_STREAM {
+            return None;
+        }
+        vals[i] = v;
+    }
+    hfhss_wire::col_dispute::dispute58::pack58_sub16(&vals)
+}
+
 /// Packs up to `H_COL_CHUNK_ELEMS` (`16`) canonical 58-bit residues LSB-first into `H_COL_CHUNK_BYTES`
 /// (`116 B`), zero-padding any tail shorter than 16. Byte-identical to [`pack_bits`] at 58 bits.
 pub fn pack_h_col_chunk(chunk: &[u64]) -> [u8; H_COL_CHUNK_BYTES] {
-    assert!(chunk.len() <= H_COL_CHUNK_ELEMS, "H'_W chunk exceeds {H_COL_CHUNK_ELEMS} elements");
-    let mut out = [0u8; H_COL_CHUNK_BYTES];
-    let mut acc: u128 = 0;
-    let mut have: u32 = 0;
-    let mut pos: usize = 0;
-    for i in 0..H_COL_CHUNK_ELEMS {
-        let v = if i < chunk.len() {
-            assert!(chunk[i] < Q_STREAM, "H'_W entry >= Q_STREAM");
-            chunk[i]
-        } else {
-            0
-        };
-        acc |= (v as u128) << have;
-        have += STREAM_Q_BITS;
-        while have >= 8 {
-            out[pos] = acc as u8;
-            pos += 1;
-            acc >>= 8;
-            have -= 8;
-        }
-    }
-    debug_assert_eq!(have, 0);
-    debug_assert_eq!(pos, H_COL_CHUNK_BYTES);
-    out
+    try_pack_h_col_chunk(chunk).expect("H'_W chunk exceeds 16 elements or contains entry >= Q_STREAM")
 }
 
 pub fn h_col_leaf_digest(chunk_idx: u32, packed_116: &[u8; H_COL_CHUNK_BYTES]) -> [u8; 32] {
@@ -2332,6 +2385,24 @@ pub fn h_matrix_verify_col(
         idx >>= 1;
     }
     &cur == matrix_root
+}
+
+/// Build canonical 2-level per-row `Dispute58` KSK Merkle tree (`DPW/KROW/ROW/v1` over `DPW/KSK58/CHUNK/v1`)
+/// directly from a batch `StreamSession::upload()` (`m_rows` rows of `ell * n` residues).
+pub fn ksk_upload_dispute58_tree(
+    upload: &[KskUpload],
+) -> Option<(
+    hfhss_wire::col_dispute::dispute58::host::MerkleTree58,
+    Vec<hfhss_wire::col_dispute::dispute58::host::MerkleTree58>,
+    Vec<Vec<[u8; hfhss_wire::col_dispute::dispute58::PACKED58_SUB16_BYTES]>>,
+)> {
+    let rows: Vec<Vec<u64>> = upload.iter().map(KskUpload::flatten_gadget_major).collect();
+    hfhss_wire::col_dispute::dispute58::host::build_ksk58_tree(&rows)
+}
+
+/// Canonical 2-level per-row `Dispute58` `ksk_root` over `upload[0..m_rows]`.
+pub fn ksk_upload_dispute58_root(upload: &[KskUpload]) -> Option<[u8; 32]> {
+    ksk_upload_dispute58_tree(upload).map(|(t, _, _)| t.root())
 }
 
 /// The input-independent half of a response: `M_sess = H' vec(ksk_b) mod q` for every row (live coefficients

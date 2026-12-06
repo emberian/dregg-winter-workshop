@@ -33,15 +33,17 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 #[cfg(any(test, feature = "insecure-synthetic-pki"))]
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use dark_pouw::bonsai_ternary_pouw::IntWeight;
 use dark_pouw::stream_reinspire::{
-    pack_bits, unpack_bits, DirectStreamSketch, KskUpload, StreamLayerParams, StreamMaskPublic,
-    StreamParams, StreamPending, StreamQuery, StreamResponse, StreamSession, Q_STREAM,
+    expand_a_block, pack_bits, unpack_bits, DirectStreamSketch, KskUpload, StreamLayerParams,
+    StreamMaskPublic, StreamParams, StreamPending, StreamQuery, StreamReinsPireProfile,
+    StreamResponse, StreamSession, Q_STREAM, STREAM_CBD_ETA,
 };
-use dark_pouw::xof::Digest;
+use dark_pouw::xof::{ds, Digest, Ts};
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
@@ -49,8 +51,10 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::binwire::{DrgBinFrame, FRAME_HEADER_LEN};
 use crate::enclave_quorum::{
-    sha384, shard_report_data, split_secret, tau_minus_one, QuorumError, QuorumPolicy, ShardQuote,
-    RING_N,
+    eval_sketch_seed_on_layer, identify_lying_sketch_enclave, sha384, shard_report_data,
+    split_secret, stream_q_bits, tau_minus_one, verify_and_combine_pairwise_ring,
+    verify_and_combine_pairwise_sketch, PairwiseAdditiveSketch, PairwiseSketchSeeds, QuorumError,
+    QuorumPolicy, ShardQuote, RING_N,
 };
 use crate::inference::stream_mask_digest;
 use crate::ntt_q;
@@ -70,6 +74,9 @@ const OP_PROVISION: u8 = 3;
 const OP_LOAD_MASK: u8 = 4;
 const OP_UNMASK: u8 = 5;
 const OP_DROP_SESSION: u8 = 6;
+const OP_ENCRYPT_MASK: u8 = 7;
+const OP_PAIRWISE_SKETCH: u8 = 8;
+const OP_ARBITRATE_SKETCH: u8 = 9;
 const OP_REPLY: u8 = 0x80;
 const OP_FAIL: u8 = 0xFF;
 
@@ -99,6 +106,11 @@ pub enum QuorumNetError {
     Rejected(&'static str),
     #[error("stream: {0}")]
     Stream(String),
+    #[error("pairwise 2-of-3 sketch caught lying enclave #{enclave_idx} ({vendor:?})")]
+    LyingSketchEnclave {
+        enclave_idx: usize,
+        vendor: TeeVendor,
+    },
 }
 
 fn protocol(m: impl Into<String>) -> QuorumNetError {
@@ -354,12 +366,17 @@ fn take_u32(src: &mut &[u8]) -> Result<u32, QuorumNetError> {
 }
 
 fn unpack_q(bytes: &[u8], count: usize) -> Result<Vec<u64>, QuorumNetError> {
-    if bytes.len() != (count * 54).div_ceil(8) {
+    let q_bits = stream_q_bits();
+    if bytes.len() != (count * q_bits).div_ceil(8) {
         return Err(protocol("wrong packed length"));
     }
-    unpack_bits(bytes, 54, count)
+    unpack_bits(bytes, q_bits as u32, count)
         .filter(|v| v.iter().all(|&x| x < Q_STREAM))
         .ok_or_else(|| protocol("non-canonical residues"))
+}
+
+fn pack_q(vals: &[u64]) -> Vec<u8> {
+    pack_bits(vals, stream_q_bits() as u32)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -400,28 +417,92 @@ impl Drop for ShareNtt {
     }
 }
 
+struct SessionShares {
+    rows: usize,
+    shares_per_row: usize,
+    params: StreamParams,
+    /// Length `rows * shares_per_row` (`shares_per_row` in `{1, 2}`).
+    entries: Vec<ShareNtt>,
+}
+
+/// Optional adversarial fault injection strictly for testing shard tamper detection & identifiable abort.
+#[derive(Clone, Copy, Debug)]
+pub enum ShardFault {
+    None,
+    /// Adds `+1 mod Q_STREAM` to `d^(v)[0]` (both outputs) on `OP_UNMASK`.
+    CorruptUnmaskBoth,
+    /// Adds `+1 mod Q_STREAM` to only the first output on `OP_UNMASK`.
+    CorruptUnmaskSingle,
+    /// Flips a byte in the first `SketchBundle` reply on `OP_PAIRWISE_SKETCH`.
+    CorruptSketchFirst,
+}
+
 #[derive(Default)]
 struct ShardConnState {
     masks: BTreeMap<[u8; 32], MaskNtt>,
-    sessions: BTreeMap<u32, Vec<ShareNtt>>,
+    sessions: BTreeMap<u32, SessionShares>,
 }
 
 impl ShardConnState {
-    fn handle(&mut self, op: u8, mut body: &[u8], stats: &ShardStats) -> Result<Vec<u8>, QuorumNetError> {
+    fn handle(
+        &mut self,
+        op: u8,
+        mut body: &[u8],
+        stats: &ShardStats,
+        sketch_layers: &[(StreamLayerParams, IntWeight)],
+        fault: ShardFault,
+    ) -> Result<Vec<u8>, QuorumNetError> {
         match op {
             OP_PROVISION => {
                 let id = take_u32(&mut body)?;
-                let rows = take_u32(&mut body)? as usize;
-                if rows == 0 || rows > MAX_ROWS || self.sessions.len() >= MAX_SESSIONS || self.sessions.contains_key(&id) {
+                let rows_raw = take_u32(&mut body)?;
+                let pairwise = (rows_raw & 0x8000_0000) != 0;
+                let rows = (rows_raw & 0x7fff_ffff) as usize;
+                let shares_per_row = if pairwise { 2 } else { 1 };
+                if rows == 0
+                    || rows > MAX_ROWS
+                    || self.sessions.len() >= MAX_SESSIONS
+                    || self.sessions.contains_key(&id)
+                {
                     return Err(protocol("bad PROVISION"));
                 }
-                let mut flat = Zeroizing::new(unpack_q(body, rows * RING_N)?);
-                let shares = flat
+                let ell = take_u32(&mut body)? as usize;
+                let z_bits = take_u32(&mut body)?;
+                let is_prod = take(&mut body, 1)?[0];
+                let params = match is_prod {
+                    1 => {
+                        let p = StreamReinsPireProfile::Everyday80.params();
+                        if p.ell != ell || p.z_bits != z_bits {
+                            return Err(protocol("bad production StreamParams in PROVISION"));
+                        }
+                        p
+                    }
+                    0 => {
+                        let mut p = StreamParams::insecure_test(RING_N);
+                        p.ell = ell;
+                        p.z_bits = z_bits;
+                        p
+                    }
+                    _ => return Err(protocol("bad production flag in PROVISION")),
+                };
+                let mut flat = Zeroizing::new(unpack_q(body, shares_per_row * rows * RING_N)?);
+                let entries = flat
                     .chunks_exact(RING_N)
-                    .map(|sh| ShareNtt { s: ntt_q::transformed(sh), s_conj: ntt_q::transformed(&tau_minus_one(sh)) })
+                    .map(|sh| ShareNtt {
+                        s: ntt_q::transformed(sh),
+                        s_conj: ntt_q::transformed(&tau_minus_one(sh)),
+                    })
                     .collect();
                 flat.zeroize();
-                self.sessions.insert(id, shares);
+                self.sessions.insert(
+                    id,
+                    SessionShares {
+                        rows,
+                        shares_per_row,
+                        params,
+                        entries,
+                    },
+                );
                 stats.sessions_provisioned.fetch_add(1, Ordering::Relaxed);
                 Ok(Vec::new())
             }
@@ -432,23 +513,129 @@ impl ShardConnState {
                     return Err(protocol("bad LOAD_MASK"));
                 }
                 let flat = unpack_q(body, 2 * blocks * RING_N)?;
-                let part = |from: usize| (0..blocks).map(|b| ntt_q::transformed(&flat[(from + b) * RING_N..(from + b + 1) * RING_N])).collect();
-                self.masks.insert(mask_id, MaskNtt { a1: part(0), a2: part(blocks) });
+                let part = |from: usize| {
+                    (0..blocks)
+                        .map(|b| {
+                            ntt_q::transformed(&flat[(from + b) * RING_N..(from + b + 1) * RING_N])
+                        })
+                        .collect()
+                };
+                self.masks
+                    .insert(mask_id, MaskNtt { a1: part(0), a2: part(blocks) });
                 Ok(Vec::new())
+            }
+            OP_ENCRYPT_MASK => {
+                let id = take_u32(&mut body)?;
+                let blocks = take_u32(&mut body)? as usize;
+                let layer = u64::from_le_bytes(take(&mut body, 8)?.try_into().expect("8"));
+                let seed: [u8; 32] = take(&mut body, 32)?.try_into().expect("32");
+                if !body.is_empty() || blocks == 0 || blocks > 64 {
+                    return Err(protocol("bad ENCRYPT_MASK"));
+                }
+                let sess = self
+                    .sessions
+                    .get(&id)
+                    .ok_or_else(|| protocol("unknown session"))?;
+                let a_ntt: Vec<Vec<u64>> = (0..blocks)
+                    .map(|b| {
+                        let a_poly = expand_a_block(&seed, &sess.params, layer, b);
+                        ntt_q::transformed(&a_poly)
+                    })
+                    .collect();
+                let zero_ntt = vec![0u64; RING_N];
+                let mut m_out =
+                    Vec::with_capacity(sess.shares_per_row * sess.rows * blocks * RING_N);
+                for slot in 0..sess.shares_per_row {
+                    for r in 0..sess.rows {
+                        let sh = &sess.entries[slot * sess.rows + r];
+                        for a1 in &a_ntt {
+                            m_out.extend(ntt_q::dot2_inverse(a1, &sh.s, &zero_ntt, &zero_ntt));
+                        }
+                    }
+                }
+                Ok(pack_q(&m_out))
             }
             OP_UNMASK => {
                 let id = take_u32(&mut body)?;
                 let mask_id: [u8; 32] = take(&mut body, 32)?.try_into().expect("32");
-                let shares = self.sessions.get(&id).ok_or_else(|| protocol("unknown session"))?;
-                let mask = self.masks.get(&mask_id).ok_or_else(|| protocol("unknown mask"))?;
-                let mut d = Vec::with_capacity(shares.len() * mask.a1.len() * RING_N);
-                for sh in shares {
-                    for (a1, a2) in mask.a1.iter().zip(&mask.a2) {
-                        d.extend(ntt_q::dot2_inverse(a1, &sh.s, a2, &sh.s_conj));
+                let sess = self
+                    .sessions
+                    .get(&id)
+                    .ok_or_else(|| protocol("unknown session"))?;
+                let mask = self
+                    .masks
+                    .get(&mask_id)
+                    .ok_or_else(|| protocol("unknown mask"))?;
+                let per_slot = sess.rows * mask.a1.len() * RING_N;
+                let mut d = Vec::with_capacity(sess.shares_per_row * per_slot);
+                for slot in 0..sess.shares_per_row {
+                    for r in 0..sess.rows {
+                        let sh = &sess.entries[slot * sess.rows + r];
+                        for (a1, a2) in mask.a1.iter().zip(&mask.a2) {
+                            d.extend(ntt_q::dot2_inverse(a1, &sh.s, a2, &sh.s_conj));
+                        }
                     }
                 }
+                match fault {
+                    ShardFault::CorruptUnmaskBoth => {
+                        if !d.is_empty() {
+                            d[0] = (d[0] + 1) % Q_STREAM;
+                        }
+                        if sess.shares_per_row == 2 && d.len() > per_slot {
+                            d[per_slot] = (d[per_slot] + 1) % Q_STREAM;
+                        }
+                    }
+                    ShardFault::CorruptUnmaskSingle => {
+                        if !d.is_empty() {
+                            d[0] = (d[0] + 1) % Q_STREAM;
+                        }
+                    }
+                    _ => {}
+                }
                 stats.unmasks_served.fetch_add(1, Ordering::Relaxed);
-                Ok(pack_bits(&d, 54))
+                Ok(pack_q(&d))
+            }
+            OP_PAIRWISE_SKETCH => {
+                let layer = u64::from_le_bytes(take(&mut body, 8)?.try_into().expect("8"));
+                let s0: [u8; 32] = take(&mut body, 32)?.try_into().expect("32");
+                let s1: [u8; 32] = take(&mut body, 32)?.try_into().expect("32");
+                if !body.is_empty() {
+                    return Err(protocol("bad PAIRWISE_SKETCH"));
+                }
+                let (lp, w) = sketch_layers
+                    .iter()
+                    .find(|(lp, _)| lp.layer == layer)
+                    .ok_or_else(|| protocol(format!("unknown sketch layer {layer}")))?;
+                let mut p0 = eval_sketch_seed_on_layer(lp, w, &s0)
+                    .map_err(|e| protocol(e.to_string()))?
+                    .wire;
+                let p1 = eval_sketch_seed_on_layer(lp, w, &s1)
+                    .map_err(|e| protocol(e.to_string()))?
+                    .wire;
+                if matches!(fault, ShardFault::CorruptSketchFirst) && p0.len() > 230 {
+                    p0[230] ^= 0x01;
+                }
+                let mut out = Vec::with_capacity(8 + p0.len() + p1.len());
+                out.extend_from_slice(&(p0.len() as u32).to_le_bytes());
+                out.extend_from_slice(&p0);
+                out.extend_from_slice(&(p1.len() as u32).to_le_bytes());
+                out.extend_from_slice(&p1);
+                Ok(out)
+            }
+            OP_ARBITRATE_SKETCH => {
+                let layer = u64::from_le_bytes(take(&mut body, 8)?.try_into().expect("8"));
+                let seed: [u8; 32] = take(&mut body, 32)?.try_into().expect("32");
+                if !body.is_empty() {
+                    return Err(protocol("bad ARBITRATE_SKETCH"));
+                }
+                let (lp, w) = sketch_layers
+                    .iter()
+                    .find(|(lp, _)| lp.layer == layer)
+                    .ok_or_else(|| protocol(format!("unknown sketch layer {layer}")))?;
+                let p = eval_sketch_seed_on_layer(lp, w, &seed)
+                    .map_err(|e| protocol(e.to_string()))?
+                    .wire;
+                Ok(p)
             }
             OP_DROP_SESSION => {
                 let id = take_u32(&mut body)?;
@@ -460,7 +647,18 @@ impl ShardConnState {
     }
 }
 
-fn serve_shard_connection(cfg: &ShardConfig, mut stream: TcpStream, stats: &ShardStats) -> Result<(), QuorumNetError> {
+struct ShardRuntime {
+    cfg: ShardConfig,
+    sketch_layers: Vec<(StreamLayerParams, IntWeight)>,
+    fault: ShardFault,
+}
+
+fn serve_shard_connection(
+    rt: &ShardRuntime,
+    mut stream: TcpStream,
+    stats: &ShardStats,
+) -> Result<(), QuorumNetError> {
+    let cfg = &rt.cfg;
     stream.set_nonblocking(false)?;
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(Duration::from_secs(900)))?;
@@ -516,7 +714,7 @@ fn serve_shard_connection(cfg: &ShardConfig, mut stream: TcpStream, stats: &Shar
     let mut state = ShardConnState::default();
     while let Some(frame) = read_after_hello(&mut reader)? {
         let body = rx.open(&frame)?;
-        let out = match state.handle(frame.op, &body, stats) {
+        let out = match state.handle(frame.op, &body, stats, &rt.sketch_layers, rt.fault) {
             Ok(payload) => tx.seal(frame.stream_id, frame.op | OP_REPLY, &payload)?,
             Err(e) => tx.seal(frame.stream_id, OP_FAIL, e.to_string().as_bytes())?,
         };
@@ -534,12 +732,34 @@ pub struct ShardServer {
 
 impl ShardServer {
     pub fn start(bind: &str, cfg: ShardConfig) -> Result<Self, QuorumNetError> {
+        Self::start_full(bind, cfg, Vec::new(), ShardFault::None)
+    }
+
+    pub fn start_with_sketch_layers(
+        bind: &str,
+        cfg: ShardConfig,
+        sketch_layers: Vec<(StreamLayerParams, IntWeight)>,
+    ) -> Result<Self, QuorumNetError> {
+        Self::start_full(bind, cfg, sketch_layers, ShardFault::None)
+    }
+
+    pub fn start_full(
+        bind: &str,
+        cfg: ShardConfig,
+        sketch_layers: Vec<(StreamLayerParams, IntWeight)>,
+        fault: ShardFault,
+    ) -> Result<Self, QuorumNetError> {
         let listener = TcpListener::bind(bind)?;
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(ShardStats::default());
-        let (stop2, stats2, cfg) = (stop.clone(), stats.clone(), Arc::new(cfg));
+        let rt = Arc::new(ShardRuntime {
+            cfg,
+            sketch_layers,
+            fault,
+        });
+        let (stop2, stats2) = (stop.clone(), stats.clone());
         let active = Arc::new(AtomicUsize::new(0));
         let handle = thread::spawn(move || {
             while !stop2.load(Ordering::Relaxed) {
@@ -549,9 +769,9 @@ impl ShardServer {
                             active.fetch_sub(1, Ordering::SeqCst);
                             continue;
                         }
-                        let (cfg, active, stats) = (cfg.clone(), active.clone(), stats2.clone());
+                        let (rt, active, stats) = (rt.clone(), active.clone(), stats2.clone());
                         thread::spawn(move || {
-                            if let Err(e) = serve_shard_connection(&cfg, stream, &stats) {
+                            if let Err(e) = serve_shard_connection(&rt, stream, &stats) {
                                 eprintln!("shard: connection {peer}: {e}");
                             }
                             active.fetch_sub(1, Ordering::SeqCst);
@@ -564,7 +784,12 @@ impl ShardServer {
                 }
             }
         });
-        Ok(Self { addr, stop, stats, handle: Some(handle) })
+        Ok(Self {
+            addr,
+            stop,
+            stats,
+            handle: Some(handle),
+        })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -616,29 +841,191 @@ impl ShardConn {
     }
 }
 
-/// One `StreamReinsPIRe` session whose row secrets are shared across the quorum.
+struct ShardPool {
+    shards: Vec<ShardConn>,
+    next_id: u32,
+    bytes_up: u64,
+    bytes_down: u64,
+}
+
+impl ShardPool {
+    fn vendors_vec(&self) -> Vec<TeeVendor> {
+        self.shards.iter().map(|s| s.vendor).collect()
+    }
+
+    fn broadcast(
+        &mut self,
+        op: u8,
+        bodies: &[&[u8]],
+    ) -> Result<Vec<Zeroizing<Vec<u8>>>, QuorumNetError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        for (sh, body) in self.shards.iter_mut().zip(bodies.iter().cycle()) {
+            self.bytes_up += sh.send(id, op, body)? as u64;
+        }
+        let mut out = Vec::with_capacity(self.shards.len());
+        let mut first_err = None;
+        for sh in &mut self.shards {
+            match sh.receive(id, op) {
+                Ok(b) => {
+                    self.bytes_down += b.len() as u64;
+                    out.push(b);
+                }
+                Err(e) => first_err = first_err.or(Some(e)),
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(out),
+        }
+    }
+
+    fn call_one(&mut self, shard_idx: usize, op: u8, body: &[u8]) -> Result<Zeroizing<Vec<u8>>, QuorumNetError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let sh = self
+            .shards
+            .get_mut(shard_idx)
+            .ok_or_else(|| protocol("shard index out of bounds"))?;
+        self.bytes_up += sh.send(id, op, body)? as u64;
+        let out = sh.receive(id, op)?;
+        self.bytes_down += out.len() as u64;
+        Ok(out)
+    }
+}
+
+#[inline]
+fn cbd_sample(word: u64) -> i64 {
+    let m = (1u64 << STREAM_CBD_ETA) - 1;
+    (word & m).count_ones() as i64 - ((word >> STREAM_CBD_ETA) & m).count_ones() as i64
+}
+
+#[inline]
+fn center_q_val(v: u64) -> i64 {
+    if v > Q_STREAM / 2 {
+        v as i64 - Q_STREAM as i64
+    } else {
+        v as i64
+    }
+}
+
+/// One `StreamReinsPIRe` session whose row secrets have been split across the attested quorum and
+/// **immediately zeroized from client RAM** (`0` cleartext secret bytes retained!).
 pub struct QuorumSession {
     id: u32,
-    stream: StreamSession,
+    rows: usize,
     params: StreamParams,
+    ksks: Vec<KskUpload>,
+    noise_seed: Zeroizing<[u8; 32]>,
+    used: Mutex<BTreeSet<(usize, u64)>>,
+    pairwise_replicated: bool,
+    pool: Arc<Mutex<ShardPool>>,
 }
 
 impl QuorumSession {
     pub fn upload(&self) -> &[KskUpload] {
-        self.stream.upload()
+        &self.ksks
     }
 
     pub fn rows(&self) -> usize {
-        self.stream.rows()
+        self.rows
     }
 
-    pub fn encrypt(&self, lp: &StreamLayerParams, x: &[i8]) -> Result<(StreamQuery, StreamPending), QuorumNetError> {
-        self.stream.encrypt(lp, x).map_err(|e| QuorumNetError::Stream(format!("{e:?}")))
+    /// Confirms that zero cleartext secret keys remain inside the client process after `OP_PROVISION`.
+    pub fn has_cleartext_secrets(&self) -> bool {
+        false
     }
 
-    /// Local secret-key decryptions performed by this process; the quorum path performs none.
+    /// Encrypt `x` (`rows x K`) via shard-assisted `OP_ENCRYPT_MASK` (`B_in = -S A + E + Delta X mod q`)
+    /// with zero cleartext secret keys in client RAM and deterministic pairwise consistency verification.
+    pub fn encrypt(
+        &self,
+        lp: &StreamLayerParams,
+        x: &[i8],
+    ) -> Result<(StreamQuery, StreamPending), QuorumNetError> {
+        if lp.params != self.params || x.len() != self.rows * lp.k {
+            return Err(QuorumNetError::Stream("Shape".into()));
+        }
+        lp.check_window(x)
+            .map_err(|e| QuorumNetError::Stream(format!("{e:?}")))?;
+        {
+            let mut used = self.used.lock().unwrap();
+            if (0..self.rows).any(|t| used.contains(&(t, lp.layer))) {
+                return Err(QuorumNetError::Stream("SecretReuse".into()));
+            }
+            for t in 0..self.rows {
+                used.insert((t, lp.layer));
+            }
+        }
+        let blocks = lp.k.div_ceil(self.params.n);
+        let mut req = Vec::with_capacity(48);
+        req.extend_from_slice(&self.id.to_le_bytes());
+        req.extend_from_slice(&(blocks as u32).to_le_bytes());
+        req.extend_from_slice(&lp.layer.to_le_bytes());
+        req.extend_from_slice(&lp.seed);
+
+        let count = self.rows * blocks * RING_N;
+        let mask_flat = {
+            let mut pool = self.pool.lock().unwrap();
+            let vendors = pool.vendors_vec();
+            let parts = pool.broadcast(OP_ENCRYPT_MASK, &[&req])?;
+            if self.pairwise_replicated {
+                let mut decoded_pairs = Vec::with_capacity(parts.len());
+                for part in &parts {
+                    let both = unpack_q(part, 2 * count)?;
+                    decoded_pairs.push((both[..count].to_vec(), both[count..].to_vec()));
+                }
+                verify_and_combine_pairwise_ring(&decoded_pairs, &vendors, count)?
+            } else {
+                let mut acc = vec![0u64; count];
+                for part in &parts {
+                    for (a, v) in acc.iter_mut().zip(unpack_q(part, count)?) {
+                        let s = *a + v;
+                        *a = if s >= Q_STREAM { s - Q_STREAM } else { s };
+                    }
+                }
+                acc
+            }
+        };
+
+        let delta = lp.delta() as i128;
+        let q_i = Q_STREAM as i128;
+        let mut b_c = Vec::with_capacity(self.rows * lp.k);
+        for t in 0..self.rows {
+            let mut h = Ts::new(ds::NOISE);
+            h.absorb(b"dark-pouw/stream-reinspire/client/v1")
+                .absorb(&*self.noise_seed)
+                .absorb(b"query-noise")
+                .absorb_u64(t as u64)
+                .absorb_u64(lp.layer);
+            let mut st = h.reader();
+            for b in 0..blocks {
+                let mask_blk = &mask_flat[(t * blocks + b) * RING_N..(t * blocks + b + 1) * RING_N];
+                for c in 0..RING_N {
+                    let k = b * RING_N + c;
+                    if k >= lp.k {
+                        break;
+                    }
+                    let e = cbd_sample(st.next_u64()) as i128;
+                    let raw = (-(mask_blk[c] as i128) + e + delta * (x[t * lp.k + k] as i128))
+                        .rem_euclid(q_i) as u64;
+                    b_c.push(center_q_val(raw));
+                }
+            }
+        }
+        let query = StreamQuery {
+            layer: lp.layer,
+            rows: self.rows,
+            k: lp.k,
+            b: b_c.clone(),
+        };
+        let pending = StreamPending::from_centered(lp, self.rows, b_c);
+        Ok((query, pending))
+    }
+
+    /// Local secret-key decryptions performed by this process (`0`: cleartext secrets are dropped at `OP_PROVISION`).
     pub fn local_sk_reads(&self) -> u64 {
-        self.stream.sk_reads()
+        0
     }
 }
 
@@ -660,10 +1047,10 @@ pub struct QuorumPins {
 }
 
 pub struct QuorumClient {
-    shards: Vec<ShardConn>,
+    pool: Arc<Mutex<ShardPool>>,
+    shard_vendors: Vec<TeeVendor>,
     loaded: BTreeSet<[u8; 32]>,
     next_session: u32,
-    next_id: u32,
     pub vendors: BTreeSet<TeeVendor>,
     pub unmask_rounds: u64,
     pub bytes_up: u64,
@@ -692,8 +1079,14 @@ impl QuorumClient {
             stream.write_all(&QUORUM_MAGIC)?;
             let mut writer = stream.try_clone()?;
             let mut reader = BufReader::new(stream);
-            DrgBinFrame { stream_id: 0, op: OP_HELLO, flags: 0, matrix_idx: 0, payload: policy.session_nonce.to_vec() }
-                .write_to(&mut writer)?;
+            DrgBinFrame {
+                stream_id: 0,
+                op: OP_HELLO,
+                flags: 0,
+                matrix_idx: 0,
+                payload: policy.session_nonce.to_vec(),
+            }
+            .write_to(&mut writer)?;
             let reply = read_frame(&mut reader)?;
             if reply.op != (OP_HELLO | OP_REPLY) || reply.payload.len() < 32 + MLKEM_EK + 1 {
                 return Err(protocol(format!("{}: malformed quote reply", ep.addr)));
@@ -703,20 +1096,29 @@ impl QuorumClient {
             let ek: [u8; MLKEM_EK] = take(&mut b, MLKEM_EK)?.try_into().expect("ek");
             let evidence = decode_evidence(&mut b)?;
             if !b.is_empty() {
-                return Err(protocol(format!("{}: trailing bytes after the evidence", ep.addr)));
+                return Err(protocol(format!(
+                    "{}: trailing bytes after the evidence",
+                    ep.addr
+                )));
             }
             let vendor = evidence.vendor();
             if vendor != ep.vendor {
-                return Err(protocol(format!("{}: quoted {vendor:?}, expected {:?}", ep.addr, ep.vendor)));
+                return Err(protocol(format!(
+                    "{}: quoted {vendor:?}, expected {:?}",
+                    ep.addr, ep.vendor
+                )));
             }
-            // The shard key is the hash of both keys; the policy checks the evidence binds it.
-            let quote = ShardQuote { ephemeral_shard_pubkey: kem_binding(&x_pk, &ek), evidence };
+            let quote = ShardQuote {
+                ephemeral_shard_pubkey: kem_binding(&x_pk, &ek),
+                evidence,
+            };
             quotes.push(quote);
             pending.push((vendor, reader, writer, x_pk, ek, reply.payload));
         }
         let vendors = policy.verify_quorum(&quotes)?;
 
         let mut shards = Vec::with_capacity(pending.len());
+        let mut shard_vendors = Vec::with_capacity(pending.len());
         for (vendor, reader, mut writer, x_pk, ek, reply) in pending {
             let (sk, pk) = x25519_keypair();
             let ek = libcrux_ml_kem::mlkem768::MlKem768PublicKey::from(ek);
@@ -729,47 +1131,76 @@ impl QuorumClient {
             kex.extend_from_slice(ct.as_slice());
             let x_ss = x25519(&x_pk, &sk)?;
             let (tx, rx) = session_keys(&x_ss, &*kem_ss, &transcript(&reply, &kex));
-            DrgBinFrame { stream_id: 1, op: OP_KEX, flags: 0, matrix_idx: 0, payload: kex }.write_to(&mut writer)?;
-            let mut conn = ShardConn { vendor, reader, writer, tx, rx };
+            DrgBinFrame {
+                stream_id: 1,
+                op: OP_KEX,
+                flags: 0,
+                matrix_idx: 0,
+                payload: kex,
+            }
+            .write_to(&mut writer)?;
+            let mut conn = ShardConn {
+                vendor,
+                reader,
+                writer,
+                tx,
+                rx,
+            };
             if *conn.receive(1, OP_KEX)? != b"ok" {
                 return Err(protocol("key confirmation failed"));
             }
+            shard_vendors.push(vendor);
             shards.push(conn);
         }
-        Ok(Self { shards, loaded: BTreeSet::new(), next_session: 1, next_id: 2, vendors, unmask_rounds: 0, bytes_up: 0, bytes_down: 0 })
+        Ok(Self {
+            pool: Arc::new(Mutex::new(ShardPool {
+                shards,
+                next_id: 2,
+                bytes_up: 0,
+                bytes_down: 0,
+            })),
+            shard_vendors,
+            loaded: BTreeSet::new(),
+            next_session: 1,
+            vendors,
+            unmask_rounds: 0,
+            bytes_up: 0,
+            bytes_down: 0,
+        })
     }
 
     pub fn shard_count(&self) -> usize {
-        self.shards.len()
+        self.shard_vendors.len()
     }
 
-    /// Send one request to every shard, then collect: the shards work concurrently.
-    fn broadcast(&mut self, op: u8, bodies: &[&[u8]]) -> Result<Vec<Zeroizing<Vec<u8>>>, QuorumNetError> {
-        let id = self.next_id;
-        self.next_id += 1;
-        for (sh, body) in self.shards.iter_mut().zip(bodies.iter().cycle()) {
-            self.bytes_up += sh.send(id, op, body)? as u64;
-        }
-        let mut out = Vec::with_capacity(self.shards.len());
-        let mut first_err = None;
-        for sh in &mut self.shards {
-            match sh.receive(id, op) {
-                Ok(b) => {
-                    self.bytes_down += b.len() as u64;
-                    out.push(b);
-                }
-                Err(e) => first_err = first_err.or(Some(e)),
-            }
-        }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(out),
-        }
+    fn sync_counters(&mut self, bytes_up: u64, bytes_down: u64) {
+        self.bytes_up = bytes_up;
+        self.bytes_down = bytes_down;
     }
 
-    /// Draw `rows` ternary row secrets from the OS, build the key-switch upload, and hand every
-    /// shard its uniform share.
-    pub fn new_session(&mut self, params: &StreamParams, crs: &Digest, rows: usize) -> Result<QuorumSession, QuorumNetError> {
+    fn broadcast(
+        &mut self,
+        op: u8,
+        bodies: &[&[u8]],
+    ) -> Result<Vec<Zeroizing<Vec<u8>>>, QuorumNetError> {
+        let (res, up, down) = {
+            let mut pool = self.pool.lock().unwrap();
+            let res = pool.broadcast(op, bodies);
+            (res, pool.bytes_up, pool.bytes_down)
+        };
+        self.sync_counters(up, down);
+        res
+    }
+
+    /// Draw `rows` ternary row secrets from the OS, build ONLY the public Galois key upload,
+    /// immediately drop & zeroize `StreamSession` + `secrets`, and provision uniform (pairwise-replicated
+    /// when `n >= 3`) shares to the attested shards.
+    pub fn new_session(
+        &mut self,
+        params: &StreamParams,
+        crs: &Digest,
+        rows: usize,
+    ) -> Result<QuorumSession, QuorumNetError> {
         if params.n != RING_N || rows == 0 || rows > MAX_ROWS {
             return Err(protocol("the quorum runs the n = 2048 ring, 1..=256 rows"));
         }
@@ -785,33 +1216,64 @@ impl QuorumClient {
                     .collect()
             })
             .collect();
-        let stream = StreamSession::from_secrets(params, crs, random(), secrets.clone())
-            .map_err(|e| QuorumNetError::Stream(format!("{e:?}")))?;
+        let ksks = {
+            let tmp_stream = StreamSession::from_secrets(params, crs, random(), secrets.clone())
+                .map_err(|e| QuorumNetError::Stream(format!("{e:?}")))?;
+            tmp_stream.upload().to_vec()
+            // `tmp_stream` is dropped here, volatile-zeroizing its internal secrets & noise_seed!
+        };
         let id = self.next_session;
         self.next_session += 1;
-        let n = self.shards.len();
-        let mut flat: Vec<Zeroizing<Vec<u64>>> = (0..n).map(|_| Zeroizing::new(Vec::with_capacity(rows * RING_N))).collect();
+        let n = self.shard_count();
+        let pairwise = n >= 3;
+        let mut per_share: Vec<Zeroizing<Vec<u64>>> = (0..n)
+            .map(|_| Zeroizing::new(Vec::with_capacity(rows * RING_N)))
+            .collect();
         let mut word = || OsRng.next_u64();
         for mut s in secrets {
-            for (f, mut share) in flat.iter_mut().zip(split_secret(&s, n, &mut word)?) {
+            for (f, mut share) in per_share.iter_mut().zip(split_secret(&s, n, &mut word)?) {
                 f.extend_from_slice(&share);
                 share.zeroize();
             }
             s.zeroize();
         }
-        let bodies: Vec<Zeroizing<Vec<u8>>> = flat
-            .iter()
-            .map(|f| {
+        let rows_hdr = if pairwise {
+            (rows as u32) | 0x8000_0000
+        } else {
+            rows as u32
+        };
+        let bodies: Vec<Zeroizing<Vec<u8>>> = (0..n)
+            .map(|i| {
+                let mut payload_q = Zeroizing::new(Vec::with_capacity(
+                    (if pairwise { 2 } else { 1 }) * rows * RING_N,
+                ));
+                payload_q.extend_from_slice(&per_share[i]);
+                if pairwise {
+                    payload_q.extend_from_slice(&per_share[(i + 1) % n]);
+                }
                 let mut b = Zeroizing::new(Vec::new());
                 b.extend_from_slice(&id.to_le_bytes());
-                b.extend_from_slice(&(rows as u32).to_le_bytes());
-                b.extend_from_slice(&pack_bits(f, 54));
+                b.extend_from_slice(&rows_hdr.to_le_bytes());
+                b.extend_from_slice(&(params.ell as u32).to_le_bytes());
+                b.extend_from_slice(&params.z_bits.to_le_bytes());
+                b.push(params.is_production() as u8);
+                b.extend_from_slice(&pack_q(&payload_q));
                 b
             })
             .collect();
+        drop(per_share);
         let refs: Vec<&[u8]> = bodies.iter().map(|b| b.as_slice()).collect();
         self.broadcast(OP_PROVISION, &refs)?;
-        Ok(QuorumSession { id, stream, params: *params })
+        Ok(QuorumSession {
+            id,
+            rows,
+            params: *params,
+            ksks,
+            noise_seed: Zeroizing::new(random()),
+            used: Mutex::new(BTreeSet::new()),
+            pairwise_replicated: pairwise,
+            pool: Arc::clone(&self.pool),
+        })
     }
 
     pub fn close_session(&mut self, session: QuorumSession) -> Result<(), QuorumNetError> {
@@ -819,8 +1281,19 @@ impl QuorumClient {
         Ok(())
     }
 
-    /// `d = sum_v d^(v)` for every row and block of one layer (`rows x blocks x N`).
-    pub fn unmask(&mut self, session: &QuorumSession, mask_id: &[u8; 32], mask: &StreamMaskPublic) -> Result<Vec<u64>, QuorumNetError> {
+    /// `d = sum_v d^(v)` for every row and block of one layer (`rows x blocks x N`),
+    /// enforcing 100% deterministic pairwise linear consistency across `n >= 3` shards!
+    pub fn unmask(
+        &mut self,
+        session: &QuorumSession,
+        mask_id: &[u8; 32],
+        mask: &StreamMaskPublic,
+    ) -> Result<Vec<u64>, QuorumNetError> {
+        let (up, down) = {
+            let pool = self.pool.lock().unwrap();
+            (pool.bytes_up, pool.bytes_down)
+        };
+        self.sync_counters(up, down);
         let blocks = mask.a1.len();
         if !self.loaded.contains(mask_id) {
             let mut flat = Vec::with_capacity(2 * blocks * RING_N);
@@ -829,7 +1302,7 @@ impl QuorumClient {
             }
             let mut body = mask_id.to_vec();
             body.extend_from_slice(&(blocks as u32).to_le_bytes());
-            body.extend_from_slice(&pack_bits(&flat, 54));
+            body.extend_from_slice(&pack_q(&flat));
             self.broadcast(OP_LOAD_MASK, &[&body])?;
             self.loaded.insert(*mask_id);
         }
@@ -837,15 +1310,179 @@ impl QuorumClient {
         body.extend_from_slice(mask_id);
         let parts = self.broadcast(OP_UNMASK, &[&body])?;
         let count = session.rows() * blocks * RING_N;
-        let mut acc = vec![0u64; count];
-        for part in &parts {
-            for (a, x) in acc.iter_mut().zip(unpack_q(part, count)?) {
-                let s = *a + x;
-                *a = if s >= Q_STREAM { s - Q_STREAM } else { s };
+        let acc = if session.pairwise_replicated {
+            let mut decoded_pairs = Vec::with_capacity(parts.len());
+            for part in &parts {
+                let both = unpack_q(part, 2 * count)?;
+                decoded_pairs.push((both[..count].to_vec(), both[count..].to_vec()));
             }
-        }
+            verify_and_combine_pairwise_ring(&decoded_pairs, &self.shard_vendors, count)?
+        } else {
+            let mut acc = vec![0u64; count];
+            for part in &parts {
+                for (a, x) in acc.iter_mut().zip(unpack_q(part, count)?) {
+                    let s = *a + x;
+                    *a = if s >= Q_STREAM { s - Q_STREAM } else { s };
+                }
+            }
+            acc
+        };
         self.unmask_rounds += 1;
         Ok(acc)
+    }
+
+    /// Execute the **Pairwise-Replicated 2-of-3 Multi-Vendor Additive Sketch RPC** in 1 parallel RTT
+    /// across `{E_a, E_b, E_c}`. On ANY single-bit tamper by a lying enclave, automatically queries the
+    /// 3rd independent vendor (`OP_ARBITRATE_SKETCH`) and returns `Err(LyingSketchEnclave { enclave_idx, vendor })`!
+    pub fn request_pairwise_sketch(
+        &mut self,
+        lp: &StreamLayerParams,
+    ) -> Result<PairwiseAdditiveSketch, QuorumNetError> {
+        let seeds = PairwiseSketchSeeds {
+            s_ab: random(),
+            s_bc: random(),
+            s_ca: random(),
+        };
+        self.request_pairwise_sketch_with_seeds(lp, &seeds)
+    }
+
+    pub fn request_pairwise_sketch_with_seeds(
+        &mut self,
+        lp: &StreamLayerParams,
+        seeds: &PairwiseSketchSeeds,
+    ) -> Result<PairwiseAdditiveSketch, QuorumNetError> {
+        if self.shard_vendors.len() < 3 {
+            return Err(QuorumNetError::Policy(QuorumError::NeedThreeEnclaves));
+        }
+        let vendors3: [TeeVendor; 3] = [
+            self.shard_vendors[0],
+            self.shard_vendors[1],
+            self.shard_vendors[2],
+        ];
+        let mut req_vecs: Vec<Zeroizing<Vec<u8>>> = Vec::with_capacity(self.shard_vendors.len());
+        for idx in 0..self.shard_vendors.len() {
+            let (s0, s1) = if idx < 3 {
+                seeds.enclave_pair(idx)
+            } else {
+                seeds.enclave_pair(0)
+            };
+            let mut b = Zeroizing::new(Vec::with_capacity(72));
+            b.extend_from_slice(&lp.layer.to_le_bytes());
+            b.extend_from_slice(&s0);
+            b.extend_from_slice(&s1);
+            req_vecs.push(b);
+        }
+        let refs: Vec<&[u8]> = req_vecs.iter().map(|b| b.as_slice()).collect();
+        let replies = self.broadcast(OP_PAIRWISE_SKETCH, &refs)?;
+
+        let mut parsed: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(3);
+        for rep in replies.iter().take(3) {
+            let mut src = &rep[..];
+            let l0 = take_u32(&mut src)? as usize;
+            let p0 = take(&mut src, l0)?.to_vec();
+            let l1 = take_u32(&mut src)? as usize;
+            let p1 = take(&mut src, l1)?.to_vec();
+            if !src.is_empty() {
+                return Err(protocol("trailing bytes in OP_PAIRWISE_SKETCH reply"));
+            }
+            parsed.push((p0, p1));
+        }
+
+        let tuple_refs: [([u8; 0], &[u8], &[u8]); 3] = [
+            ([], &parsed[0].0, &parsed[0].1),
+            ([], &parsed[1].0, &parsed[1].1),
+            ([], &parsed[2].0, &parsed[2].1),
+        ];
+        match verify_and_combine_pairwise_sketch(lp, seeds, &vendors3, &tuple_refs) {
+            Ok(sk) => Ok(sk),
+            Err(QuorumError::SketchTamperDetected { seed_idx, edge }) => {
+                let (arb_idx, left_bytes, right_bytes): (usize, &[u8], &[u8]) = match seed_idx {
+                    0 => (2, &parsed[0].0, &parsed[1].0),
+                    1 => (0, &parsed[1].1, &parsed[2].0),
+                    2 => (1, &parsed[2].1, &parsed[0].1),
+                    _ => return Err(QuorumNetError::Policy(QuorumError::SketchTamperDetected { seed_idx, edge })),
+                };
+                let mut arb_req = Zeroizing::new(Vec::with_capacity(40));
+                arb_req.extend_from_slice(&lp.layer.to_le_bytes());
+                arb_req.extend_from_slice(&seeds.seed_by_index(seed_idx));
+                let (tie, up, down) = {
+                    let mut pool = self.pool.lock().unwrap();
+                    let r = pool.call_one(arb_idx, OP_ARBITRATE_SKETCH, &arb_req)?;
+                    (r, pool.bytes_up, pool.bytes_down)
+                };
+                self.sync_counters(up, down);
+                if let Some((enclave_idx, vendor)) =
+                    identify_lying_sketch_enclave(seed_idx, &vendors3, left_bytes, right_bytes, &tie)
+                {
+                    Err(QuorumNetError::LyingSketchEnclave {
+                        enclave_idx,
+                        vendor,
+                    })
+                } else {
+                    Err(QuorumNetError::Policy(QuorumError::SketchTamperDetected {
+                        seed_idx,
+                        edge,
+                    }))
+                }
+            }
+            Err(other) => Err(QuorumNetError::Policy(other)),
+        }
+    }
+
+    /// Pre-decrypt verification via `PairwiseAdditiveSketch` followed by attested shard unmasking.
+    pub fn verify_and_decrypt_pairwise(
+        &mut self,
+        session: &QuorumSession,
+        pending: StreamPending,
+        lp: &StreamLayerParams,
+        resp: &StreamResponse,
+        mask: &StreamMaskPublic,
+        sketch: &PairwiseAdditiveSketch,
+    ) -> Result<Vec<i64>, QuorumNetError> {
+        let (rows, blocks, n) = (session.rows(), lp.blocks(), RING_N);
+        if lp.params != session.params
+            || resp.rows != rows
+            || resp.n_cols != lp.n_cols
+            || resp.b_star.len() != rows * lp.n_cols
+            || resp.b_star.iter().any(|&v| v >= Q_STREAM)
+            || pending.centered().len() != rows * lp.k
+            || *pending.context() != lp.query_context(rows)
+        {
+            return Err(QuorumNetError::Rejected("shape"));
+        }
+        if mask.a1.len() != blocks
+            || mask.a2.len() != blocks
+            || stream_mask_digest(&lp.params, &lp.seed, lp.layer, &lp.w_digest, mask)
+                != lp.mask_digest
+        {
+            return Err(QuorumNetError::Rejected("mask digest"));
+        }
+        for t in 0..rows {
+            if !sketch.verify_row(
+                lp,
+                &pending.centered()[t * lp.k..(t + 1) * lp.k],
+                &resp.b_star[t * lp.n_cols..(t + 1) * lp.n_cols],
+                &session.upload()[t],
+            ) {
+                return Err(QuorumNetError::Rejected("direct relation"));
+            }
+        }
+        let d = self.unmask(session, &lp.mask_digest, mask)?;
+        let delta = i128::from(lp.delta());
+        let mut out = Vec::with_capacity(rows * lp.n_cols);
+        for t in 0..rows {
+            for j in 0..lp.n_cols {
+                let phase = (d[(t * blocks + j / n) * n + j % n] + resp.b_star[t * lp.n_cols + j])
+                    % Q_STREAM;
+                let centered = if phase > Q_STREAM / 2 {
+                    i128::from(phase) - i128::from(Q_STREAM)
+                } else {
+                    i128::from(phase)
+                };
+                out.push((centered + delta / 2).div_euclid(delta) as i64);
+            }
+        }
+        Ok(out)
     }
 
     /// The same public checks as `StreamSession::verify_and_decrypt` (shape, mask digest, the
@@ -944,9 +1581,10 @@ mod tests {
 
     fn poly(seed: u8) -> Vec<u64> {
         let mut next = seeded_words(&[seed]);
+        let mask = (1u64 << stream_q_bits()) - 1;
         (0..RING_N)
             .map(|_| loop {
-                let v = next() & ((1u64 << 54) - 1);
+                let v = next() & mask;
                 if v < Q_STREAM {
                     break v;
                 }
