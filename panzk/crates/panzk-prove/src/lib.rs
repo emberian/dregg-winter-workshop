@@ -141,6 +141,369 @@ impl Ports {
     }
 }
 
+/// Canonical 4-byte magic prefix for binary `.wwit` witness files.
+pub const WWIT_MAGIC: [u8; 4] = *b"WWIT";
+/// Binary `.wwit` codec format version.
+pub const WWIT_VERSION: u32 = 1;
+/// Canonical 4-byte magic prefix for binary `.wports` port-map files.
+pub const WPRT_MAGIC: [u8; 4] = *b"WPRT";
+/// Binary `.wports` codec format version.
+pub const WPRT_VERSION: u32 = 1;
+
+const WWIT_HEADER_BYTES: usize = 44;
+const WPRT_HEADER_BYTES: usize = 16;
+
+struct BinWriter(Vec<u8>);
+
+impl BinWriter {
+    fn with_capacity(cap: usize) -> Self {
+        Self(Vec::with_capacity(cap))
+    }
+
+    fn bytes(&mut self, b: &[u8]) {
+        self.0.extend_from_slice(b);
+    }
+
+    fn u32(&mut self, v: usize) {
+        let v32 = u32::try_from(v).expect("binary codec count fits u32");
+        self.0.extend_from_slice(&v32.to_le_bytes());
+    }
+
+    fn u32_raw(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn usize_as_u64(&mut self, v: usize) {
+        self.u64(v as u64);
+    }
+
+    fn str(&mut self, s: &str) {
+        self.u32(s.len());
+        self.bytes(s.as_bytes());
+    }
+}
+
+struct BinReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BinReader<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| "binary codec offset overflow".to_string())?;
+        if end > self.buf.len() {
+            return Err("unexpected end of binary input".into());
+        }
+        let slice = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn u32(&mut self) -> Result<u32, String> {
+        let b: [u8; 4] = self.take(4)?.try_into().unwrap();
+        Ok(u32::from_le_bytes(b))
+    }
+
+    fn u64(&mut self) -> Result<u64, String> {
+        let b: [u8; 8] = self.take(8)?.try_into().unwrap();
+        Ok(u64::from_le_bytes(b))
+    }
+
+    fn usize_u64(&mut self, what: &str) -> Result<usize, String> {
+        let v = self.u64()?;
+        usize::try_from(v).map_err(|_| format!("{what} overflows usize: {v}"))
+    }
+
+    fn usize_u32(&mut self, what: &str) -> Result<usize, String> {
+        let v = self.u32()?;
+        usize::try_from(v).map_err(|_| format!("{what} overflows usize: {v}"))
+    }
+
+    fn check_min_bytes(&self, count: usize, min_per_item: usize, what: &str) -> Result<(), String> {
+        let need = count
+            .checked_mul(min_per_item)
+            .ok_or_else(|| format!("{what} byte length overflow"))?;
+        if need > self.remaining() {
+            return Err(format!("{what} count {count} exceeds remaining input bytes"));
+        }
+        Ok(())
+    }
+
+    fn ident(&mut self, what: &str) -> Result<String, String> {
+        let len = self.usize_u32(what)?;
+        if len == 0 {
+            return Err(format!("{what} must not be empty"));
+        }
+        let raw = self.take(len)?;
+        let s = std::str::from_utf8(raw).map_err(|e| format!("invalid UTF-8 in {what}: {e}"))?;
+        if s.chars().any(char::is_whitespace) {
+            return Err(format!("{what} must not contain whitespace: {s}"));
+        }
+        Ok(s.to_owned())
+    }
+
+    fn finish(self) -> Result<(), String> {
+        if self.pos != self.buf.len() {
+            return Err(format!(
+                "trailing {} byte(s) after binary payload",
+                self.buf.len() - self.pos
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Columns {
+    /// Canonical little-endian binary `.wwit` serialization (`b"WWIT"` magic, version `1`),
+    /// eliminating ASCII decimal integer parsing for large witness tables.
+    ///
+    /// Layout:
+    /// * `[0..4]`: `b"WWIT"`
+    /// * `[4..8]`: version `1u32` (LE)
+    /// * `[8..32]`: `rows`, `gates`, `ports` (`3 x u64` LE)
+    /// * `[32..44]`: `num_public`, `num_committed`, `num_sparse` (`3 x u32` LE)
+    /// * `public` columns: `(table, column, num_values: u64, values: [u64; num_values])`
+    /// * `committed` columns: `(table, column, num_values: u64, values: [u64; num_values])`
+    /// * `sparse` columns: `(table, column, num_entries: u64, entries: [(row: u64, value: u64)])`
+    pub fn to_wwit_bytes(&self) -> Vec<u8> {
+        let est_dense: usize = self
+            .public
+            .iter()
+            .chain(self.committed.iter())
+            .map(|c| 16 + c.table.len() + c.column.len() + c.values.len().saturating_mul(8))
+            .sum();
+        let est_sparse: usize = self
+            .sparse
+            .iter()
+            .map(|c| 16 + c.table.len() + c.column.len() + c.entries.len().saturating_mul(16))
+            .sum();
+        let mut w = BinWriter::with_capacity(WWIT_HEADER_BYTES + est_dense + est_sparse);
+        w.bytes(&WWIT_MAGIC);
+        w.u32_raw(WWIT_VERSION);
+        w.usize_as_u64(self.rows);
+        w.usize_as_u64(self.gates);
+        w.usize_as_u64(self.ports);
+        w.u32(self.public.len());
+        w.u32(self.committed.len());
+        w.u32(self.sparse.len());
+
+        for col in self.public.iter().chain(self.committed.iter()) {
+            w.str(&col.table);
+            w.str(&col.column);
+            w.usize_as_u64(col.values.len());
+            for &v in &col.values {
+                w.u64(v);
+            }
+        }
+        for col in &self.sparse {
+            w.str(&col.table);
+            w.str(&col.column);
+            w.usize_as_u64(col.entries.len());
+            for &(row, val) in &col.entries {
+                w.usize_as_u64(row);
+                w.u64(val);
+            }
+        }
+        w.0
+    }
+
+    /// Decode a canonical binary `.wwit` witness payload with strict overflow-safe bounds checks.
+    ///
+    /// Enforces every structural invariant of [`parse_columns`]: exact magic/version, consistent
+    /// header counts (`gates <= rows`, `2 * ports <= gates`), no fixed columns, no duplicate
+    /// `(table, column)` names, nonzero strictly increasing sparse rows, and no trailing bytes.
+    pub fn from_wwit_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let mut r = BinReader::new(bytes);
+        if r.remaining() < WWIT_HEADER_BYTES {
+            return Err("truncated WWIT header".into());
+        }
+        let magic = r.take(4)?;
+        if magic != WWIT_MAGIC {
+            return Err("invalid WWIT magic".into());
+        }
+        let version = r.u32()?;
+        if version != WWIT_VERSION {
+            return Err(format!("unsupported WWIT version {version}"));
+        }
+        let rows = r.usize_u64("rows")?;
+        let gates = r.usize_u64("gates")?;
+        let ports = r.usize_u64("ports")?;
+        if gates > rows || ports.checked_mul(2).is_none_or(|p| p > gates) {
+            return Err("inconsistent header counts".into());
+        }
+        let num_public = r.usize_u32("num_public")?;
+        let num_committed = r.usize_u32("num_committed")?;
+        let num_sparse = r.usize_u32("num_sparse")?;
+
+        // Every column record requires at least two 1-byte strings (5+5 B) + an 8-byte count = 18 B.
+        let total_cols = num_public
+            .checked_add(num_committed)
+            .and_then(|v| v.checked_add(num_sparse))
+            .ok_or_else(|| "column count overflow".to_string())?;
+        r.check_min_bytes(total_cols, 18, "columns")?;
+
+        let mut seen = std::collections::BTreeSet::new();
+        let mut read_dense = |count: usize| -> Result<Vec<Column>, String> {
+            let mut out = Vec::with_capacity(count);
+            for _ in 0..count {
+                let table = r.ident("table name")?;
+                let column = r.ident("column name")?;
+                if is_fixed(&table, &column) {
+                    return Err(format!(
+                        "{table}.{column} is fixed by the row index; the file may not supply it"
+                    ));
+                }
+                if !seen.insert((table.clone(), column.clone())) {
+                    return Err(format!("{table}.{column} has two entries"));
+                }
+                let n = r.usize_u64("column values length")?;
+                r.check_min_bytes(n, 8, "column values")?;
+                let raw = r.take(n.checked_mul(8).ok_or_else(|| "column byte length overflow".to_string())?)?;
+                let mut values = Vec::with_capacity(n);
+                for chunk in raw.chunks_exact(8) {
+                    values.push(u64::from_le_bytes(chunk.try_into().unwrap()));
+                }
+                out.push(Column { table, column, values });
+            }
+            Ok(out)
+        };
+
+        let public = read_dense(num_public)?;
+        let committed = read_dense(num_committed)?;
+
+        let mut sparse = Vec::with_capacity(num_sparse);
+        for _ in 0..num_sparse {
+            let table = r.ident("sparse table name")?;
+            let column = r.ident("sparse column name")?;
+            if is_fixed(&table, &column) {
+                return Err(format!(
+                    "{table}.{column} is fixed by the row index; the file may not supply it"
+                ));
+            }
+            if !seen.insert((table.clone(), column.clone())) {
+                return Err(format!("{table}.{column} has two entries"));
+            }
+            let n = r.usize_u64("sparse entry count")?;
+            r.check_min_bytes(n, 16, "sparse entries")?;
+            let mut entries = Vec::with_capacity(n);
+            let mut prev_row: Option<usize> = None;
+            for _ in 0..n {
+                let row = r.usize_u64("sparse row")?;
+                let val = r.u64()?;
+                if val == 0 {
+                    return Err(format!("{table}.{column}: a sparse entry is 0"));
+                }
+                if let Some(prev) = prev_row && prev >= row {
+                    return Err(format!(
+                        "{table}.{column}: sparse rows are not strictly increasing"
+                    ));
+                }
+                prev_row = Some(row);
+                entries.push((row, val));
+            }
+            sparse.push(SparseColumn { table, column, entries });
+        }
+
+        r.finish()?;
+        Ok(Self { rows, gates, ports, public, committed, sparse })
+    }
+}
+
+impl Ports {
+    /// Canonical little-endian binary `.wports` serialization (`b"WPRT"` magic, version `1`).
+    ///
+    /// Layout:
+    /// * `[0..4]`: `b"WPRT"`
+    /// * `[4..8]`: version `1u32` (LE)
+    /// * `[8..12]`: `num_inputs: u32` (LE)
+    /// * `[12..16]`: `num_outputs: u32` (LE)
+    /// * `inputs`, then `outputs`: `(index: u64, name: str, num_cells: u32, cells: [(table, column, row: u64)])`
+    pub fn to_wprt_bytes(&self) -> Vec<u8> {
+        let mut w = BinWriter::with_capacity(
+            WPRT_HEADER_BYTES + (self.inputs.len() + self.outputs.len()).saturating_mul(64),
+        );
+        w.bytes(&WPRT_MAGIC);
+        w.u32_raw(WPRT_VERSION);
+        w.u32(self.inputs.len());
+        w.u32(self.outputs.len());
+        for port in self.inputs.iter().chain(self.outputs.iter()) {
+            w.usize_as_u64(port.index);
+            w.str(&port.name);
+            w.u32(port.cells.len());
+            for cell in &port.cells {
+                w.str(&cell.table);
+                w.str(&cell.column);
+                w.usize_as_u64(cell.row);
+            }
+        }
+        w.0
+    }
+
+    /// Decode a canonical binary `.wports` port map with strict overflow-safe bounds checks.
+    pub fn from_wprt_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let mut r = BinReader::new(bytes);
+        if r.remaining() < WPRT_HEADER_BYTES {
+            return Err("truncated WPRT header".into());
+        }
+        let magic = r.take(4)?;
+        if magic != WPRT_MAGIC {
+            return Err("invalid WPRT magic".into());
+        }
+        let version = r.u32()?;
+        if version != WPRT_VERSION {
+            return Err(format!("unsupported WPRT version {version}"));
+        }
+        let num_inputs = r.usize_u32("num_inputs")?;
+        let num_outputs = r.usize_u32("num_outputs")?;
+        // Each port takes at least 8 (index) + 5 (non-empty name) + 4 (num_cells) = 17 B.
+        let total_ports = num_inputs
+            .checked_add(num_outputs)
+            .ok_or_else(|| "port count overflow".to_string())?;
+        r.check_min_bytes(total_ports, 17, "ports")?;
+
+        let mut read_ports = |count: usize| -> Result<Vec<Port>, String> {
+            let mut out = Vec::with_capacity(count);
+            for _ in 0..count {
+                let index = r.usize_u64("port index")?;
+                let name = r.ident("port name")?;
+                let num_cells = r.usize_u32("port cell count")?;
+                // Each cell takes at least 5 (table) + 5 (column) + 8 (row) = 18 B.
+                r.check_min_bytes(num_cells, 18, "port cells")?;
+                let mut cells = Vec::with_capacity(num_cells);
+                for _ in 0..num_cells {
+                    let table = r.ident("cell table")?;
+                    let column = r.ident("cell column")?;
+                    let row = r.usize_u64("cell row")?;
+                    cells.push(Cell { table, column, row });
+                }
+                out.push(Port { index, name, cells });
+            }
+            Ok(out)
+        };
+
+        let inputs = read_ports(num_inputs)?;
+        let outputs = read_ports(num_outputs)?;
+        r.finish()?;
+        Ok(Self { inputs, outputs })
+    }
+}
+
+
 /// Decode a 64-digit hex pin.
 pub fn parse_pin(hex: &str) -> Result<[u8; 32], String> {
     let hex = hex.trim();
@@ -504,4 +867,158 @@ pub fn prove(w: &Witness, seed: [u8; 32]) -> ZkPiopProof {
 /// so a proof that leaves a Keccak obligation is refused (`verify_zk_closed`).
 pub fn verify(public: &PublicInputs, proof: &ZkPiopProof) -> Result<(), ZkVerifyError> {
     verify_zk_closed(public, proof, &mut Transcript::new(PROTOCOL))
+}
+
+
+#[cfg(test)]
+mod binary_codec_tests {
+    use super::*;
+
+    #[test]
+    fn wwit_roundtrip_and_tamper_rejection() {
+        // Real compiled witness fixture roundtrip (ASCII .wit -> binary WWIT -> Columns).
+        let fixture_wit = include_str!("../tests/fixtures/legacy_while.wit");
+        let parsed = parse_columns(fixture_wit).expect("fixture .wit parses");
+        let bin = parsed.to_wwit_bytes();
+        assert_eq!(&bin[..4], &WWIT_MAGIC);
+        let decoded = Columns::from_wwit_bytes(&bin).expect("binary WWIT decodes");
+        assert_eq!(decoded, parsed);
+
+        // Structured synthetic Columns with public, committed, and sparse columns.
+        let synthetic = Columns {
+            rows: 8,
+            gates: 6,
+            ports: 2,
+            public: vec![Column { table: "w".into(), column: "plo".into(), values: vec![1, 2, 3, 4, 5, 6, 0, 0] }],
+            committed: vec![Column {
+                table: "w".into(),
+                column: "o0".into(),
+                values: vec![10, 20, 30, 40, 50, 60, 0, 0],
+            }],
+            sparse: vec![SparseColumn {
+                table: "r".into(),
+                column: "mo0l".into(),
+                entries: vec![(0, 3), (7, 1), (255, 2)],
+            }],
+        };
+        let sbin = synthetic.to_wwit_bytes();
+        assert_eq!(Columns::from_wwit_bytes(&sbin).unwrap(), synthetic);
+
+        // Bad magic, bad version, truncation, trailing bytes.
+        let mut bad_magic = sbin.clone();
+        bad_magic[0] ^= 1;
+        assert!(Columns::from_wwit_bytes(&bad_magic).is_err());
+
+        let mut bad_ver = sbin.clone();
+        bad_ver[4] = 99;
+        assert!(Columns::from_wwit_bytes(&bad_ver).is_err());
+
+        assert!(Columns::from_wwit_bytes(&sbin[..sbin.len() - 1]).is_err());
+        assert!(Columns::from_wwit_bytes(&sbin[..12]).is_err());
+
+        let mut trailing = sbin.clone();
+        trailing.push(0);
+        assert!(Columns::from_wwit_bytes(&trailing).is_err());
+
+        // Header invariants (`gates > rows`, `2 * ports > gates`).
+        let mut bad_gates = sbin.clone();
+        bad_gates[16..24].copy_from_slice(&9u64.to_le_bytes());
+        assert!(Columns::from_wwit_bytes(&bad_gates).is_err());
+
+        let mut bad_ports = sbin.clone();
+        bad_ports[24..32].copy_from_slice(&4u64.to_le_bytes());
+        assert!(Columns::from_wwit_bytes(&bad_ports).is_err());
+
+        // Overflow / OOM count headers rejected prior to allocation.
+        for huge in [u32::MAX, 1u32 << 28] {
+            let mut oom = sbin.clone();
+            oom[32..36].copy_from_slice(&huge.to_le_bytes());
+            assert!(Columns::from_wwit_bytes(&oom).is_err());
+        }
+
+        // Fixed column supplied -> rejected.
+        let bad_fixed = Columns {
+            rows: 4,
+            gates: 4,
+            ports: 1,
+            public: vec![],
+            committed: vec![Column { table: "r".into(), column: "b0".into(), values: vec![0; 4] }],
+            sparse: vec![],
+        };
+        assert!(Columns::from_wwit_bytes(&bad_fixed.to_wwit_bytes()).is_err());
+
+        // Duplicate column -> rejected.
+        let bad_dup = Columns {
+            rows: 4,
+            gates: 4,
+            ports: 1,
+            public: vec![
+                Column { table: "w".into(), column: "plo".into(), values: vec![0; 4] },
+                Column { table: "w".into(), column: "plo".into(), values: vec![0; 4] },
+            ],
+            committed: vec![],
+            sparse: vec![],
+        };
+        assert!(Columns::from_wwit_bytes(&bad_dup.to_wwit_bytes()).is_err());
+
+        // Zero sparse value and non-strictly-increasing sparse rows -> rejected.
+        let bad_sparse_zero = Columns {
+            rows: 4,
+            gates: 4,
+            ports: 1,
+            public: vec![],
+            committed: vec![],
+            sparse: vec![SparseColumn { table: "r".into(), column: "m0".into(), entries: vec![(1, 0)] }],
+        };
+        assert!(Columns::from_wwit_bytes(&bad_sparse_zero.to_wwit_bytes()).is_err());
+
+        let bad_sparse_order = Columns {
+            rows: 4,
+            gates: 4,
+            ports: 1,
+            public: vec![],
+            committed: vec![],
+            sparse: vec![SparseColumn {
+                table: "r".into(),
+                column: "m0".into(),
+                entries: vec![(5, 1), (5, 2)],
+            }],
+        };
+        assert!(Columns::from_wwit_bytes(&bad_sparse_order.to_wwit_bytes()).is_err());
+    }
+
+    #[test]
+    fn wprt_roundtrip_and_tamper_rejection() {
+        let text = "in 0 a w plo 0 w phi 0\nin 1 b w plo 1 w phi 1\nout 0 res w plo 4 w phi 4\n";
+        let ports = parse_ports(text).unwrap();
+        let bin = ports.to_wprt_bytes();
+        assert_eq!(&bin[..4], &WPRT_MAGIC);
+        let decoded = Ports::from_wprt_bytes(&bin).unwrap();
+        assert_eq!(decoded, ports);
+
+        // Bad magic, bad version, truncated, trailing, OOM header, invalid UTF-8.
+        let mut bad_magic = bin.clone();
+        bad_magic[3] ^= 0xFF;
+        assert!(Ports::from_wprt_bytes(&bad_magic).is_err());
+
+        let mut bad_ver = bin.clone();
+        bad_ver[4] = 2;
+        assert!(Ports::from_wprt_bytes(&bad_ver).is_err());
+
+        assert!(Ports::from_wprt_bytes(&bin[..bin.len() - 1]).is_err());
+        assert!(Ports::from_wprt_bytes(&bin[..8]).is_err());
+
+        let mut trailing = bin.clone();
+        trailing.push(0x42);
+        assert!(Ports::from_wprt_bytes(&trailing).is_err());
+
+        let mut oom = bin.clone();
+        oom[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(Ports::from_wprt_bytes(&oom).is_err());
+
+        let mut bad_utf8 = bin.clone();
+        // First input port name starts at header(16) + index(8) + len(4) = byte 28 ("a").
+        bad_utf8[28] = 0xFF;
+        assert!(Ports::from_wprt_bytes(&bad_utf8).is_err());
+    }
 }

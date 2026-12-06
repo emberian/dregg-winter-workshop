@@ -17,7 +17,11 @@ use dsig_binfield::{BinTarget, BinTranscript};
 use dsig_field::rng::XofRng;
 use dsig_realcrypto::sha256::{H0 as SHA256_H0, hash_trace as sha256_hash_trace, pad as sha256_pad, sha256};
 use dsig_spine::circuit::CircuitTable;
+use dsig_spine::intmul::{
+    IntMulCo, IntMulInstance, IntMulMode, IntMulProof, IntMulZkCo, IntMulZkProof, mul_u64_to_u128,
+};
 use dsig_spine::twist::{self, TwistCo, TwistZkCo};
+use dsig_spine::word_ops::{WordAndCo, WordAndProof, WordAndZkCo, WordAndZkProof, WordSystem};
 use dsig_spine::wiring::{Wiring, WiringProof, WiringZk, WiringZkProof};
 use dsig_spine::zk::{ZkCoProver, ZkOpening, ZkSpineProver, ZkSpineVerifier};
 use dsig_spine::{Bits, Layout, SpineOpening, SpineProver, SpineVerifier};
@@ -33,6 +37,7 @@ use panzk_xorand::{
 };
 
 use crate::program::ZK_LOG_CYCLES;
+use crate::simd_jit::CompiledWordWitness;
 use crate::{le_words, lowering_mismatch};
 
 const PROTOCOL_PLAIN: &[u8] = b"panzk-zkvm/bundle/plain/v1";
@@ -1391,6 +1396,786 @@ impl CompiledZkvmProgram {
     }
 }
 
+
+// ------------------------------------------------------------------------------------------------
+// Binary `WPRG` 64-bit word bundles (`WordAndCo`/`WordAndZkCo` + `IntMulCo`/`IntMulZkCo`)
+// ------------------------------------------------------------------------------------------------
+
+const PROTOCOL_WORD_PLAIN: &[u8] = b"panzk-zkvm/word-bundle/plain/v1";
+const PROTOCOL_WORD_ZK: &[u8] = b"panzk-zkvm/word-bundle/zk/v1";
+const WORD_BUNDLE_PROOF_MAGIC: &[u8; 4] = b"WBP1";
+
+/// Bit offset of operand `a` (`0..130`) inside an `IntMul` 1024-bit instance slot.
+pub const INTMUL_OFF_A: usize = 0;
+/// Bit offset of operand `b` (`0..130`) inside an `IntMul` 1024-bit instance slot.
+pub const INTMUL_OFF_B: usize = 130;
+/// Bit offset of product `c` (`0..260`) inside an `IntMul` 1024-bit instance slot.
+pub const INTMUL_OFF_C: usize = 260;
+
+/// One 64x64->128 unsigned integer multiplication binding inside a [`WordBundle`].
+///
+/// Enforces `(lo_word as u128) | ((hi_word as u128) << 64) == (a_word as u128) * (b_word as u128)`
+/// via [`IntMulCo`] (transparent) or [`IntMulZkCo`] (hiding ZK), with upper bits `64..130` of
+/// `a, b` and `128..260` of `c` pinned to `0` by [`Wiring`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WordMulBinding {
+    pub a_word: usize,
+    pub b_word: usize,
+    pub lo_word: usize,
+    pub hi_word: usize,
+}
+
+/// Interface and multiplication metadata accompanying a binary `b"WPRG"` [`WordSystem`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WordBundleSpec {
+    pub name: String,
+    pub pub_input_words: Vec<usize>,
+    pub sec_input_words: Vec<usize>,
+    pub pub_output_words: Vec<usize>,
+    pub muls: Vec<WordMulBinding>,
+}
+
+/// Public statement for a binary `WPRG` [`WordBundle`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WordBundleStatement {
+    pub pub_inputs: Vec<u64>,
+    pub pub_outputs: Vec<u64>,
+}
+
+/// Prover witness for a binary `WPRG` [`WordBundle`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WordBundleWitness {
+    pub words: Vec<u64>,
+    pub muls: Vec<IntMulInstance>,
+}
+
+/// Transparent binary-table proof of a [`WordBundle`] over `WordAndCo` (+ optional `IntMulCo`) + `Wiring`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WordBundleProof {
+    pub opening: SpineOpening,
+    pub word: WordAndProof,
+    pub intmul: Option<IntMulProof>,
+    pub wiring: WiringProof,
+}
+
+impl WordBundleProof {
+    pub fn byte_len(&self) -> usize {
+        self.opening.byte_len()
+            + self.word.byte_len()
+            + self.intmul.as_ref().map_or(0, IntMulProof::byte_len)
+            + self.wiring.byte_len()
+    }
+
+    /// Canonical little-endian binary encoding (`b"WBP1"` magic).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let opening = self.opening.to_bytes();
+        let word = self.word.to_bytes();
+        let intmul = self.intmul.as_ref().map(IntMulProof::to_bytes);
+        let wiring = self.wiring.to_bytes();
+        let mut out = Vec::with_capacity(
+            4 + 16 + opening.len() + word.len() + intmul.as_ref().map_or(0, Vec::len) + wiring.len(),
+        );
+        out.extend_from_slice(WORD_BUNDLE_PROOF_MAGIC);
+        let push_blob = |dst: &mut Vec<u8>, b: &[u8]| {
+            let len = u32::try_from(b.len()).expect("proof blob fits u32");
+            dst.extend_from_slice(&len.to_le_bytes());
+            dst.extend_from_slice(b);
+        };
+        push_blob(&mut out, &opening);
+        push_blob(&mut out, &word);
+        match intmul {
+            None => out.push(0),
+            Some(ref b) => {
+                out.push(1);
+                push_blob(&mut out, b);
+            }
+        }
+        push_blob(&mut out, &wiring);
+        out
+    }
+
+    /// Decode a canonical [`WordBundleProof`]; returns `None` on bad magic, truncation, or trailing bytes.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let rest = bytes.strip_prefix(WORD_BUNDLE_PROOF_MAGIC.as_slice())?;
+        fn take_blob(slice: &[u8]) -> Option<(&[u8], &[u8])> {
+            let (len_b, rem) = slice.split_at_checked(4)?;
+            let len = u32::from_le_bytes(len_b.try_into().ok()?) as usize;
+            rem.split_at_checked(len)
+        }
+        let (opening_b, rest) = take_blob(rest)?;
+        let opening = SpineOpening::from_bytes(opening_b)?;
+        let (word_b, rest) = take_blob(rest)?;
+        let word = WordAndProof::from_bytes(word_b)?;
+        let (&has_mul, rest) = rest.split_first()?;
+        let (intmul, rest) = match has_mul {
+            0 => (None, rest),
+            1 => {
+                let (mul_b, rem) = take_blob(rest)?;
+                (Some(IntMulProof::from_bytes(mul_b)?), rem)
+            }
+            _ => return None,
+        };
+        let (wiring_b, rest) = take_blob(rest)?;
+        if !rest.is_empty() {
+            return None;
+        }
+        let wiring = WiringProof::from_bytes(wiring_b)?;
+        Some(Self { opening, word, intmul, wiring })
+    }
+}
+
+/// Zero-knowledge hiding proof of a [`WordBundle`] over `WordAndZkCo` (+ optional `IntMulZkCo`) + `WiringZk`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WordBundleZkProof {
+    pub opening: ZkOpening,
+    pub word: WordAndZkProof,
+    pub intmul: Option<IntMulZkProof>,
+    pub wiring: WiringZkProof,
+}
+
+impl WordBundleZkProof {
+    /// `(total, [opening, word, intmul, wiring])` in bytes.
+    pub fn byte_len(&self) -> (usize, [usize; 4]) {
+        let parts = [
+            self.opening.byte_len(),
+            self.word.byte_len(),
+            self.intmul.as_ref().map_or(0, IntMulZkProof::byte_len),
+            self.wiring.byte_len(),
+        ];
+        (parts.iter().sum(), parts)
+    }
+}
+
+/// A compiled 64-bit word-level program bundle loaded directly from binary `b"WPRG"` bytes.
+#[derive(Clone, Debug)]
+pub struct WordBundle {
+    pub spec: WordBundleSpec,
+    pub system: WordSystem,
+    /// Optional 1-pass SIMD witness schedule (present when every non-input, non-mul-output word is
+    /// straight-line derivable from `WordSystem`).
+    jit: Option<CompiledWordWitness>,
+}
+
+impl WordBundle {
+    /// Load and validate a binary `b"WPRG"` word program together with its [`WordBundleSpec`].
+    pub fn from_wprg_bytes(spec: WordBundleSpec, wprg_bytes: &[u8]) -> Result<Self, BundleError> {
+        let system = WordSystem::from_bytes(wprg_bytes)
+            .map_err(|e| BundleError::Parse(format!("invalid WPRG binary program: {e:?}")))?;
+        Self::from_system(spec, system)
+    }
+
+    /// Construct a [`WordBundle`] from an already-built [`WordSystem`].
+    pub fn from_system(spec: WordBundleSpec, system: WordSystem) -> Result<Self, BundleError> {
+        system
+            .validate()
+            .map_err(|e| BundleError::Artifact(format!("invalid WordSystem: {e:?}")))?;
+        let wc = system.word_count;
+        if wc == 0 {
+            return Err(BundleError::Artifact("WordSystem must have at least 1 word".into()));
+        }
+        let mut input_seen = std::collections::BTreeSet::new();
+        for &w in spec.pub_input_words.iter().chain(&spec.sec_input_words) {
+            if w >= wc {
+                return Err(BundleError::Artifact(format!("input word {w} >= word_count {wc}")));
+            }
+            if !input_seen.insert(w) {
+                return Err(BundleError::Artifact(format!("duplicate input word {w}")));
+            }
+        }
+        for &w in &spec.pub_output_words {
+            if w >= wc {
+                return Err(BundleError::Artifact(format!("output word {w} >= word_count {wc}")));
+            }
+        }
+        for (i, m) in spec.muls.iter().enumerate() {
+            if m.a_word >= wc || m.b_word >= wc || m.lo_word >= wc || m.hi_word >= wc {
+                return Err(BundleError::Artifact(format!("mul binding {i} word index >= word_count {wc}")));
+            }
+            if m.lo_word == m.hi_word {
+                return Err(BundleError::Artifact(format!("mul binding {i} aliases lo_word and hi_word")));
+            }
+            input_seen.insert(m.lo_word);
+            input_seen.insert(m.hi_word);
+        }
+        let all_base_inputs: Vec<usize> = input_seen.into_iter().collect();
+        let jit = CompiledWordWitness::compile(&system, &all_base_inputs).ok();
+        Ok(Self { spec, system, jit })
+    }
+
+    /// Serialize the underlying [`WordSystem`] into canonical `b"WPRG"` bytes.
+    pub fn to_wprg_bytes(&self) -> Vec<u8> {
+        self.system.to_bytes()
+    }
+
+    /// Access the compiled 1-pass SIMD witness schedule, if available.
+    pub fn compiled_witness(&self) -> Option<&CompiledWordWitness> {
+        self.jit.as_ref()
+    }
+
+    fn intmul_mode(&self, zk: bool) -> Option<IntMulMode> {
+        if self.spec.muls.is_empty() {
+            return None;
+        }
+        let min_log = if zk { 2 } else { 0 };
+        let log_n = (self.spec.muls.len().next_power_of_two().trailing_zeros() as usize).max(min_log);
+        Some(IntMulMode::General { log_n })
+    }
+
+    /// Build the transparent spine [`Layout`] for this word bundle.
+    pub fn plain_layout(&self) -> Result<Layout, BundleError> {
+        let mut specs: Vec<(&str, usize)> = vec![("word", WordAndCo::segment_vars(&self.system))];
+        if let Some(mode) = self.intmul_mode(false) {
+            specs.push(("intmul", IntMulCo::segment_vars(mode)));
+        }
+        Layout::new(&specs).map_err(|e| BundleError::Artifact(format!("layout: {e:?}")))
+    }
+
+    /// Build the hiding-ZK spine [`Layout`] for this word bundle.
+    pub fn zk_layout(&self) -> Result<Layout, BundleError> {
+        let mut specs: Vec<(&str, usize)> = vec![("word", self.system.segment_vars())];
+        if let Some(mode) = self.intmul_mode(true) {
+            specs.push(("intmul", mode.segment_vars()));
+        }
+        Layout::new(&specs).map_err(|e| BundleError::Artifact(format!("zk layout: {e:?}")))
+    }
+
+    fn check_statement(&self, stmt: &WordBundleStatement) -> Result<(), BundleError> {
+        if stmt.pub_inputs.len() != self.spec.pub_input_words.len() {
+            return Err(BundleError::Statement(format!(
+                "expected {} pub_inputs, got {}",
+                self.spec.pub_input_words.len(),
+                stmt.pub_inputs.len()
+            )));
+        }
+        if stmt.pub_outputs.len() != self.spec.pub_output_words.len() {
+            return Err(BundleError::Statement(format!(
+                "expected {} pub_outputs, got {}",
+                self.spec.pub_output_words.len(),
+                stmt.pub_outputs.len()
+            )));
+        }
+        Ok(())
+    }
+
+    fn statement_bytes(&self, stmt: &WordBundleStatement) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(self.spec.name.len() as u64).to_le_bytes());
+        out.extend_from_slice(self.spec.name.as_bytes());
+        out.extend_from_slice(&(stmt.pub_inputs.len() as u64).to_le_bytes());
+        for &v in &stmt.pub_inputs {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&(stmt.pub_outputs.len() as u64).to_le_bytes());
+        for &v in &stmt.pub_outputs {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    fn build_wiring(
+        &self,
+        layout: &Layout,
+        stmt: &WordBundleStatement,
+        zk: bool,
+    ) -> Result<Wiring, BundleError> {
+        self.check_statement(stmt)?;
+        let mut w = Wiring::default();
+        let word_pos = |word_idx: usize, bit_idx: usize| -> usize {
+            if zk {
+                let co = WordAndZkCo::new(layout, "word", &self.system).expect("word zk seg");
+                co.bit_position(layout, word_idx, bit_idx)
+            } else {
+                let co = WordAndCo::new(layout, "word", &self.system).expect("word seg");
+                co.bit_position(layout, word_idx, bit_idx)
+            }
+        };
+        for (&w_idx, &val) in self.spec.pub_input_words.iter().zip(&stmt.pub_inputs) {
+            w.fix_word(word_pos(w_idx, 0), val, 64);
+        }
+        for (&w_idx, &val) in self.spec.pub_output_words.iter().zip(&stmt.pub_outputs) {
+            w.fix_word(word_pos(w_idx, 0), val, 64);
+        }
+        if let Some(mode) = self.intmul_mode(zk) {
+            let mul_pos = |slot: usize, off: usize, bit: usize| -> usize {
+                if zk {
+                    let co = IntMulZkCo::new(layout, "intmul", mode).expect("intmul zk seg");
+                    co.bit_position(layout, slot, off, bit)
+                } else {
+                    let co = IntMulCo::new(layout, "intmul", mode).expect("intmul seg");
+                    co.bit_position(layout, slot, off, bit)
+                }
+            };
+            for (slot, m) in self.spec.muls.iter().enumerate() {
+                w.equal_run(word_pos(m.a_word, 0), mul_pos(slot, INTMUL_OFF_A, 0), 64);
+                w.fix_word(mul_pos(slot, INTMUL_OFF_A, 64), 0, 64);
+                w.fix_word(mul_pos(slot, INTMUL_OFF_A, 128), 0, 2);
+
+                w.equal_run(word_pos(m.b_word, 0), mul_pos(slot, INTMUL_OFF_B, 0), 64);
+                w.fix_word(mul_pos(slot, INTMUL_OFF_B, 64), 0, 64);
+                w.fix_word(mul_pos(slot, INTMUL_OFF_B, 128), 0, 2);
+
+                w.equal_run(word_pos(m.lo_word, 0), mul_pos(slot, INTMUL_OFF_C, 0), 64);
+                w.equal_run(word_pos(m.hi_word, 0), mul_pos(slot, INTMUL_OFF_C, 64), 64);
+                w.fix_word(mul_pos(slot, INTMUL_OFF_C, 128), 0, 64);
+                w.fix_word(mul_pos(slot, INTMUL_OFF_C, 192), 0, 64);
+                w.fix_word(mul_pos(slot, INTMUL_OFF_C, 256), 0, 4);
+            }
+        }
+        Ok(w)
+    }
+
+    /// Evaluate the word bundle forward on `(pub_inputs, sec_inputs)` to compute the full
+    /// [`WordBundleWitness`] and public output words, handling interleaved `WordSystem` rows
+    /// and 64x64->128 [`WordMulBinding`] multiplications in topological order.
+    pub fn evaluate(
+        &self,
+        pub_inputs: &[u64],
+        sec_inputs: &[u64],
+    ) -> Result<(WordBundleWitness, Vec<u64>), BundleError> {
+        if pub_inputs.len() != self.spec.pub_input_words.len() {
+            return Err(BundleError::Statement(format!(
+                "expected {} pub_inputs, got {}",
+                self.spec.pub_input_words.len(),
+                pub_inputs.len()
+            )));
+        }
+        if sec_inputs.len() != self.spec.sec_input_words.len() {
+            return Err(BundleError::WitnessMismatch(format!(
+                "expected {} sec_inputs, got {}",
+                self.spec.sec_input_words.len(),
+                sec_inputs.len()
+            )));
+        }
+
+        let wc = self.system.word_count;
+        let mut words = vec![0u64; wc];
+
+        // Fast path: pure WordSystem with no IntMul bindings uses compiled 1-pass SIMD JIT directly.
+        if self.spec.muls.is_empty() {
+            if let Some(jit) = &self.jit {
+                let mut input_map = vec![0u64; wc];
+                for (&w, &v) in self.spec.pub_input_words.iter().zip(pub_inputs) {
+                    input_map[w] = v;
+                }
+                for (&w, &v) in self.spec.sec_input_words.iter().zip(sec_inputs) {
+                    input_map[w] = v;
+                }
+                let ordered_in: Vec<u64> = jit.input_words().iter().map(|&w| input_map[w as usize]).collect();
+                jit.eval_1(&ordered_in, &mut words);
+                if !self.system.eval_check(&words) {
+                    return Err(BundleError::WitnessMismatch("WordSystem constraints failed".into()));
+                }
+                let outputs = self.spec.pub_output_words.iter().map(|&w| words[w]).collect();
+                return Ok((WordBundleWitness { words, muls: Vec::new() }, outputs));
+            }
+        }
+
+        // General topological evaluation supporting interleaved WordSystem rows + 64x64->128 muls.
+        let mut defined = vec![false; wc];
+        for (&w, &v) in self.spec.pub_input_words.iter().zip(pub_inputs) {
+            words[w] = v;
+            defined[w] = true;
+        }
+        for (&w, &v) in self.spec.sec_input_words.iter().zip(sec_inputs) {
+            words[w] = v;
+            defined[w] = true;
+        }
+
+        let mut mul_done = vec![false; self.spec.muls.len()];
+        let mut mul_insts = vec![IntMulInstance::from_u64(0, 0); self.spec.muls.len()];
+        let num_rows = self.system.num_rows();
+        let mut row_done = vec![false; num_rows];
+
+        loop {
+            let mut progress = false;
+            // Resolve any ready 64x64->128 multiplications.
+            for (idx, m) in self.spec.muls.iter().enumerate() {
+                if !mul_done[idx] && defined[m.a_word] && defined[m.b_word] {
+                    let a = words[m.a_word];
+                    let b = words[m.b_word];
+                    let prod = mul_u64_to_u128(a, b);
+                    words[m.lo_word] = prod as u64;
+                    words[m.hi_word] = (prod >> 64) as u64;
+                    defined[m.lo_word] = true;
+                    defined[m.hi_word] = true;
+                    mul_insts[idx] = IntMulInstance::from_u64(a, b);
+                    mul_done[idx] = true;
+                    progress = true;
+                }
+            }
+            // Resolve any ready WordSystem rows.
+            for r in 0..num_rows {
+                if row_done[r] {
+                    continue;
+                }
+                let ta = self.system.row_terms(r, 0);
+                let tb = self.system.row_terms(r, 1);
+                let tc = self.system.row_terms(r, 2);
+                let mut undef: Option<usize> = None;
+                let mut multi = false;
+                for &t in ta.iter().chain(tb).chain(tc) {
+                    let w = t.word_index();
+                    if !defined[w] {
+                        match undef {
+                            None => undef = Some(w),
+                            Some(prev) if prev == w => {}
+                            Some(_) => {
+                                multi = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if multi {
+                    continue;
+                }
+                let Some(dst) = undef else {
+                    row_done[r] = true;
+                    continue;
+                };
+                // Compile a 1-row sub-system or evaluate directly if straight-line / upward recurrence.
+                let mut single = WordSystem::new(wc);
+                let id_packed = dsig_spine::word_ops::ShiftOp::Id.pack();
+                let mut dst_in_ab = false;
+                for &t in ta.iter().chain(tb) {
+                    if t.word_index() == dst {
+                        dst_in_ab = true;
+                    }
+                }
+                let mut dst_c_id = 0usize;
+                let mut dst_c_other = false;
+                for &t in tc {
+                    if t.word_index() == dst {
+                        if t.op == id_packed {
+                            dst_c_id ^= 1;
+                        } else {
+                            dst_c_other = true;
+                        }
+                    }
+                }
+                if dst_c_id != 1 {
+                    continue;
+                }
+                if !dst_in_ab && !dst_c_other {
+                    let [ca, cb, cc] = self.system.consts[r];
+                    let mut va = ca;
+                    for &t in ta {
+                        va ^= t.shift_op().apply(words[t.word_index()]);
+                    }
+                    let mut vb = cb;
+                    for &t in tb {
+                        vb ^= t.shift_op().apply(words[t.word_index()]);
+                    }
+                    let mut vc = cc;
+                    for &t in tc {
+                        if t.word_index() != dst || t.op != id_packed {
+                            vc ^= t.shift_op().apply(words[t.word_index()]);
+                        }
+                    }
+                    words[dst] = (va & vb) ^ vc;
+                    defined[dst] = true;
+                    row_done[r] = true;
+                    progress = true;
+                } else {
+                    // Build a tiny 1-row WordSystem so `CompiledWordWitness` solves Add64/Add32/BitRecur.
+                    single.terms.extend_from_slice(ta);
+                    let o1 = single.terms.len() as u32;
+                    single.terms.extend_from_slice(tb);
+                    let o2 = single.terms.len() as u32;
+                    single.terms.extend_from_slice(tc);
+                    let o3 = single.terms.len() as u32;
+                    single.row_offs = vec![0, o1, o2, o3];
+                    single.consts.push(self.system.consts[r]);
+                    let known: Vec<usize> = (0..wc).filter(|&w| w != dst).collect();
+                    if let Ok(step_jit) = CompiledWordWitness::compile(&single, &known) {
+                        let step_in: Vec<u64> = known.iter().map(|&w| words[w]).collect();
+                        let mut tmp = words.clone();
+                        step_jit.eval_1(&step_in, &mut tmp);
+                        words[dst] = tmp[dst];
+                        defined[dst] = true;
+                        row_done[r] = true;
+                        progress = true;
+                    }
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+
+        if defined.iter().any(|&d| !d) || mul_done.iter().any(|&d| !d) {
+            return Err(BundleError::WitnessMismatch("could not resolve all word bundle witness words".into()));
+        }
+        if !self.system.eval_check(&words) {
+            return Err(BundleError::WitnessMismatch("WordSystem constraints failed".into()));
+        }
+        if mul_insts.iter().any(|m| !m.holds()) {
+            return Err(BundleError::WitnessMismatch("IntMul constraint failed".into()));
+        }
+        let outputs = self.spec.pub_output_words.iter().map(|&w| words[w]).collect();
+        Ok((WordBundleWitness { words, muls: mul_insts }, outputs))
+    }
+
+    /// Fill a transparent spine table for `(wit)` (exposed for adversarial tamper testing).
+    pub fn plain_table(&self, wit: &WordBundleWitness) -> Result<(Layout, Vec<u64>), BundleError> {
+        if wit.words.len() != self.system.word_count {
+            return Err(BundleError::WitnessMismatch("wrong witness word count".into()));
+        }
+        if wit.muls.len() != self.spec.muls.len() {
+            return Err(BundleError::WitnessMismatch("wrong IntMul witness count".into()));
+        }
+        let layout = self.plain_layout()?;
+        let mut table = vec![0u64; layout.words()];
+        let word_co = WordAndCo::new(&layout, "word", &self.system)
+            .map_err(|e| BundleError::Prove(format!("word co: {e:?}")))?;
+        word_co.fill(&layout, &wit.words, &mut table);
+        if let Some(mode) = self.intmul_mode(false) {
+            let mul_co = IntMulCo::new(&layout, "intmul", mode)
+                .map_err(|e| BundleError::Prove(format!("intmul co: {e:?}")))?;
+            let mut padded = wit.muls.clone();
+            padded.resize(mode.count(), IntMulInstance::from_u64(0, 0));
+            mul_co.fill(&layout, &padded, &mut table);
+        }
+        Ok((layout, table))
+    }
+
+    /// Run transparent word-bundle provers on an arbitrary table (allows adversarial tamper tests).
+    pub fn prove_plain_table(
+        &self,
+        stmt: &WordBundleStatement,
+        layout: Layout,
+        table: Vec<u64>,
+        seed: [u8; 32],
+    ) -> Result<WordBundleProof, BundleError> {
+        self.check_statement(stmt)?;
+        let word_co = WordAndCo::new(&layout, "word", &self.system)
+            .map_err(|e| BundleError::Prove(format!("word co: {e:?}")))?;
+        let mul_co = self
+            .intmul_mode(false)
+            .map(|mode| IntMulCo::new(&layout, "intmul", mode))
+            .transpose()
+            .map_err(|e| BundleError::Prove(format!("intmul co: {e:?}")))?;
+        let wiring = self.build_wiring(&layout, stmt, false)?;
+
+        let mut rng = XofRng::from_seed(seed);
+        let mut t = BinTranscript::new(PROTOCOL_WORD_PLAIN);
+        let mut sp = SpineProver::commit(layout, table, TARGET, &self.statement_bytes(stmt), &mut t)
+            .map_err(|e| BundleError::Prove(format!("commit: {e:?}")))?;
+        let word = sp
+            .run(&word_co, &mut rng, &mut t)
+            .map_err(|e| BundleError::Prove(format!("word: {e:?}")))?;
+        let intmul = mul_co
+            .as_ref()
+            .map(|co| sp.run(co, &mut rng, &mut t).map_err(|e| BundleError::Prove(format!("intmul: {e:?}"))))
+            .transpose()?;
+        let wiring_proof = sp
+            .run(&wiring, &mut rng, &mut t)
+            .map_err(|e| BundleError::Prove(format!("wiring: {e:?}")))?;
+        let opening = sp
+            .open(&mut t)
+            .map_err(|e| BundleError::Prove(format!("open: {e:?}")))?;
+        Ok(WordBundleProof { opening, word, intmul, wiring: wiring_proof })
+    }
+}
+
+/// Prove a binary `WPRG` [`WordBundle`] on the transparent spine (`WordAndCo` + optional `IntMulCo` + `Wiring`).
+pub fn prove_word_bundle(
+    bundle: &WordBundle,
+    stmt: &WordBundleStatement,
+    wit: &WordBundleWitness,
+    seed: [u8; 32],
+) -> Result<WordBundleProof, BundleError> {
+    let (layout, table) = bundle.plain_table(wit)?;
+    let wiring = bundle.build_wiring(&layout, stmt, false)?;
+    if !bundle.system.eval_check(&wit.words)
+        || wit.muls.iter().any(|m| !m.holds())
+        || !wiring.holds(&Bits { layout: &layout, words: &table })
+    {
+        return Err(BundleError::WitnessMismatch("word bundle witness does not satisfy statement".into()));
+    }
+    bundle.prove_plain_table(stmt, layout, table, seed)
+}
+
+/// Verify a transparent [`WordBundleProof`] against `(bundle, stmt)`.
+pub fn verify_word_bundle(
+    bundle: &WordBundle,
+    stmt: &WordBundleStatement,
+    proof: &WordBundleProof,
+) -> Result<(), BundleError> {
+    bundle.check_statement(stmt)?;
+    let layout = bundle.plain_layout()?;
+    let word_co = WordAndCo::new(&layout, "word", &bundle.system)
+        .map_err(|e| BundleError::Artifact(format!("word co: {e:?}")))?;
+    let mul_co = bundle
+        .intmul_mode(false)
+        .map(|mode| IntMulCo::new(&layout, "intmul", mode))
+        .transpose()
+        .map_err(|e| BundleError::Artifact(format!("intmul co: {e:?}")))?;
+    if mul_co.is_some() != proof.intmul.is_some() {
+        return Err(BundleError::Rejected {
+            coprocessor: "intmul".into(),
+            reason: "presence mismatch".into(),
+        });
+    }
+    let wiring = bundle.build_wiring(&layout, stmt, false)?;
+
+    let mut t = BinTranscript::new(PROTOCOL_WORD_PLAIN);
+    let mut sv = SpineVerifier::new(
+        layout,
+        &proof.opening.commitment,
+        TARGET,
+        &bundle.statement_bytes(stmt),
+        &mut t,
+    )
+    .map_err(|e| BundleError::Opening(format!("{e:?}")))?;
+    sv.run(&word_co, &proof.word, &mut t).map_err(|e| BundleError::Rejected {
+        coprocessor: "word".into(),
+        reason: format!("{e:?}"),
+    })?;
+    if let (Some(co), Some(mp)) = (&mul_co, &proof.intmul) {
+        sv.run(co, mp, &mut t).map_err(|e| BundleError::Rejected {
+            coprocessor: "intmul".into(),
+            reason: format!("{e:?}"),
+        })?;
+    }
+    sv.run(&wiring, &proof.wiring, &mut t).map_err(|e| BundleError::Rejected {
+        coprocessor: "wiring".into(),
+        reason: format!("{e:?}"),
+    })?;
+    sv.finish(&proof.opening.pcs, &mut t)
+        .map_err(|e| BundleError::Opening(format!("{e:?}")))
+}
+
+/// Prove a binary `WPRG` [`WordBundle`] in zero knowledge (`WordAndZkCo` + optional `IntMulZkCo` + `WiringZk`).
+pub fn prove_word_bundle_zk(
+    bundle: &WordBundle,
+    stmt: &WordBundleStatement,
+    wit: &WordBundleWitness,
+    profile: BinZkProfile,
+    seed: [u8; 32],
+) -> Result<WordBundleZkProof, BundleError> {
+    bundle.check_statement(stmt)?;
+    if wit.words.len() != bundle.system.word_count || wit.muls.len() != bundle.spec.muls.len() {
+        return Err(BundleError::WitnessMismatch("word/mul witness length mismatch".into()));
+    }
+    let layout = bundle.zk_layout()?;
+    let word_co = WordAndZkCo::new(&layout, "word", &bundle.system)
+        .map_err(|e| BundleError::Prove(format!("word zk co: {e:?}")))?;
+    let mul_co = bundle
+        .intmul_mode(true)
+        .map(|mode| IntMulZkCo::new(&layout, "intmul", mode))
+        .transpose()
+        .map_err(|e| BundleError::Prove(format!("intmul zk co: {e:?}")))?;
+    let wiring = bundle.build_wiring(&layout, stmt, true)?;
+    let wz = WiringZk(&wiring);
+
+    let mut rng = XofRng::from_seed(seed);
+    let mut data_words = vec![0u64; layout.words()];
+    word_co.fill(&layout, &wit.words, &mut data_words, &mut rng);
+    if let Some(co) = &mul_co {
+        let mut padded = wit.muls.clone();
+        padded.resize(co.mode.count(), IntMulInstance::from_u64(0, 0));
+        co.fill(&layout, &padded, &mut data_words, &mut rng);
+    }
+    if !bundle.system.eval_check(&wit.words)
+        || wit.muls.iter().any(|m| !m.holds())
+        || !wiring.holds(&Bits { layout: &layout, words: &data_words })
+    {
+        return Err(BundleError::WitnessMismatch("word bundle ZK witness does not satisfy statement".into()));
+    }
+
+    let mut shapes = vec![word_co.mask_degrees(&layout)];
+    if let Some(co) = &mul_co {
+        shapes.push(co.mask_degrees(&layout));
+    }
+    shapes.push(ZkCoProver::mask_degrees(&wz, &layout));
+
+    let mut t = BinTranscript::new(PROTOCOL_WORD_ZK);
+    let mut sp = ZkSpineProver::commit_with_profile(
+        layout,
+        &data_words,
+        &shapes,
+        &bundle.statement_bytes(stmt),
+        profile,
+        &mut rng,
+        &mut t,
+    )
+    .map_err(|e| BundleError::Prove(format!("zk commit: {e:?}")))?;
+    let word = sp
+        .run(&word_co, &mut rng, &mut t)
+        .map_err(|e| BundleError::Prove(format!("word zk: {e:?}")))?;
+    let intmul = mul_co
+        .as_ref()
+        .map(|co| sp.run(co, &mut rng, &mut t).map_err(|e| BundleError::Prove(format!("intmul zk: {e:?}"))))
+        .transpose()?;
+    let wiring_proof = sp
+        .run(&wz, &mut rng, &mut t)
+        .map_err(|e| BundleError::Prove(format!("wiring zk: {e:?}")))?;
+    let opening = sp
+        .open(&mut t)
+        .map_err(|e| BundleError::Prove(format!("zk open: {e:?}")))?;
+    Ok(WordBundleZkProof { opening, word, intmul, wiring: wiring_proof })
+}
+
+/// Verify a zero-knowledge [`WordBundleZkProof`] enforcing `profile`.
+pub fn verify_word_bundle_zk(
+    bundle: &WordBundle,
+    stmt: &WordBundleStatement,
+    profile: BinZkProfile,
+    proof: &WordBundleZkProof,
+) -> Result<(), BundleError> {
+    bundle.check_statement(stmt)?;
+    let layout = bundle.zk_layout()?;
+    let word_co = WordAndZkCo::new(&layout, "word", &bundle.system)
+        .map_err(|e| BundleError::Artifact(format!("word zk co: {e:?}")))?;
+    let mul_co = bundle
+        .intmul_mode(true)
+        .map(|mode| IntMulZkCo::new(&layout, "intmul", mode))
+        .transpose()
+        .map_err(|e| BundleError::Artifact(format!("intmul zk co: {e:?}")))?;
+    if mul_co.is_some() != proof.intmul.is_some() {
+        return Err(BundleError::Rejected {
+            coprocessor: "intmul".into(),
+            reason: "presence mismatch".into(),
+        });
+    }
+    let wiring = bundle.build_wiring(&layout, stmt, true)?;
+    let wz = WiringZk(&wiring);
+
+    let mut shapes = vec![word_co.mask_degrees(&layout)];
+    if let Some(co) = &mul_co {
+        shapes.push(co.mask_degrees(&layout));
+    }
+    shapes.push(ZkCoProver::mask_degrees(&wz, &layout));
+
+    let mut t = BinTranscript::new(PROTOCOL_WORD_ZK);
+    let mut sv = ZkSpineVerifier::new_with_profile(
+        layout,
+        &shapes,
+        &proof.opening,
+        &bundle.statement_bytes(stmt),
+        profile,
+        &mut t,
+    )
+    .map_err(|e| BundleError::Opening(format!("{e:?}")))?;
+    sv.run(&word_co, &proof.word, &mut t).map_err(|e| BundleError::Rejected {
+        coprocessor: "word".into(),
+        reason: format!("{e:?}"),
+    })?;
+    if let (Some(co), Some(mp)) = (&mul_co, &proof.intmul) {
+        sv.run(co, mp, &mut t).map_err(|e| BundleError::Rejected {
+            coprocessor: "intmul".into(),
+            reason: format!("{e:?}"),
+        })?;
+    }
+    sv.run(&wz, &proof.wiring, &mut t).map_err(|e| BundleError::Rejected {
+        coprocessor: "wiring".into(),
+        reason: format!("{e:?}"),
+    })?;
+    sv.finish(&proof.opening, &mut t)
+        .map_err(|e| BundleError::Opening(format!("{e:?}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1418,4 +2203,75 @@ mod tests {
         assert!(zk.zk_verify_with_profile(&stmt, BinZkProfile::Standard128, &p80).is_err());
         assert!(zk.zk_verify_with_profile(&stmt, BinZkProfile::Everyday80, &p128).is_err());
     }
+
+    #[test]
+    fn wprg_word_bundle_plain_zk_intmul_and_tamper_falsifiers() {
+        use dsig_spine::word_ops::{ShiftOp, WordLin};
+
+        // Build a 64-bit word circuit with 64x64->128 IntMul + bitwise shift/XOR/AND:
+        //   w0 = pub_in a, w1 = sec_in b, w2 = lo(a*b), w3 = hi(a*b),
+        //   w4 = (w2 & Rotr64(7)(w3)) ^ (w0 >> 3) ^ 0xCAFE_BABE_1234_5678
+        //   pub_out = [w4, w3]
+        let mut sys = WordSystem::new(5);
+        sys.push_lin(
+            &WordLin::word(2),
+            &WordLin::shifted(3, ShiftOp::Rotr64(7)),
+            &WordLin::word(4)
+                .xor_with(&WordLin::shifted(0, ShiftOp::Srl(3)))
+                .xor_with(&WordLin::from_const(0xCAFE_BABE_1234_5678)),
+        );
+        let wprg_bytes = sys.to_bytes();
+        assert_eq!(&wprg_bytes[..4], b"WPRG");
+
+        let spec = WordBundleSpec {
+            name: "mul_mix_64".into(),
+            pub_input_words: vec![0],
+            sec_input_words: vec![1],
+            pub_output_words: vec![4, 3],
+            muls: vec![WordMulBinding { a_word: 0, b_word: 1, lo_word: 2, hi_word: 3 }],
+        };
+        let bundle = WordBundle::from_wprg_bytes(spec, &wprg_bytes).unwrap();
+        assert_eq!(bundle.to_wprg_bytes(), wprg_bytes);
+
+        let a = 0xF123_4567_89AB_CDEFu64;
+        let b = 0x9876_5432_10FE_DCBAu64;
+        let (wit, outputs) = bundle.evaluate(&[a], &[b]).unwrap();
+        let prod = mul_u64_to_u128(a, b);
+        assert_eq!(wit.words[2], prod as u64);
+        assert_eq!(wit.words[3], (prod >> 64) as u64);
+        let expected_w4 = (wit.words[2] & wit.words[3].rotate_right(7)) ^ (a >> 3) ^ 0xCAFE_BABE_1234_5678;
+        assert_eq!(outputs, vec![expected_w4, wit.words[3]]);
+
+        let stmt = WordBundleStatement { pub_inputs: vec![a], pub_outputs: outputs.clone() };
+
+        // 1. Transparent WordAndCo + IntMulCo proof + binary codec roundtrip.
+        let proof = prove_word_bundle(&bundle, &stmt, &wit, [0x41; 32]).unwrap();
+        verify_word_bundle(&bundle, &stmt, &proof).unwrap();
+        let pbytes = proof.to_bytes();
+        let decoded = WordBundleProof::from_bytes(&pbytes).unwrap();
+        assert_eq!(decoded, proof);
+        verify_word_bundle(&bundle, &stmt, &decoded).unwrap();
+        assert!(WordBundleProof::from_bytes(&pbytes[..pbytes.len() - 1]).is_none());
+
+        // Wrong public output rejected.
+        let bad_stmt = WordBundleStatement { pub_inputs: vec![a], pub_outputs: vec![outputs[0] ^ 1, outputs[1]] };
+        assert!(verify_word_bundle(&bundle, &bad_stmt, &proof).is_err());
+
+        // Adversarial tamper: forge a 1-bit high limb in IntMul operand `a` (bit 64) -> rejected by Wiring!
+        let (layout, mut bad_table) = bundle.plain_table(&wit).unwrap();
+        let mul_co = IntMulCo::new(&layout, "intmul", IntMulMode::General { log_n: 0 }).unwrap();
+        let smuggle_bit = mul_co.bit_position(&layout, 0, INTMUL_OFF_A, 64);
+        bad_table[smuggle_bit / 64] ^= 1u64 << (smuggle_bit % 64);
+        let bad_proof_res = bundle.prove_plain_table(&stmt, layout, bad_table, [0x42; 32]);
+        if let Ok(bp) = bad_proof_res {
+            assert!(verify_word_bundle(&bundle, &stmt, &bp).is_err(), "smuggled bit 64 must be rejected");
+        }
+
+        // 2. Zero-knowledge hiding WordAndZkCo + IntMulZkCo proof.
+        let zk_proof = prove_word_bundle_zk(&bundle, &stmt, &wit, BinZkProfile::Everyday80, [0x43; 32]).unwrap();
+        verify_word_bundle_zk(&bundle, &stmt, BinZkProfile::Everyday80, &zk_proof).unwrap();
+        assert!(verify_word_bundle_zk(&bundle, &bad_stmt, BinZkProfile::Everyday80, &zk_proof).is_err());
+        assert!(verify_word_bundle_zk(&bundle, &stmt, BinZkProfile::Standard128, &zk_proof).is_err());
+    }
+
 }

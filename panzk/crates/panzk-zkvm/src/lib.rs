@@ -67,6 +67,8 @@ pub mod angelic_cert;
 pub mod app_glue;
 pub mod bundle;
 pub mod program;
+pub mod sem_vm;
+pub mod simd_jit;
 pub mod target_a;
 pub mod zero_copy_parser;
 pub mod zk;
