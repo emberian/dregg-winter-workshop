@@ -20,14 +20,31 @@ pub type Blake3PairFn = fn(&[u8; 32], &[u8; 32]) -> [u8; 32];
 
 /// Account discriminator for [`AnonPoolState`] (`8` bytes).
 pub const POOL_DISC: [u8; 8] = *b"DRGPOOL1";
+/// Account discriminator for [`PoolVaultState`] (`8` bytes).
+pub const POOL_VAULT_DISC: [u8; 8] = *b"DRGPVLT1";
 /// Account discriminator for [`PoolNullifierRecord`] (`8` bytes).
 pub const POOL_NULLIFIER_DISC: [u8; 8] = *b"DRGPNUL1";
 
 /// PDA seed prefix for an anonymous pool account: `[SEED_ANON_POOL, pool_id]`.
 pub const SEED_ANON_POOL: &[u8] = b"anonpool";
+/// PDA seed prefix for an anonymous pool SOL vault account: `[SEED_ANON_POOL_VAULT, pool_id]`.
+pub const SEED_ANON_POOL_VAULT: &[u8] = b"anonpool_vault";
 /// PDA seed prefix for a pool-scoped spent nullifier guard:
 /// `[SEED_POOL_NULLIFIER, pool_id, nullifier]`.
 pub const SEED_POOL_NULLIFIER: &[u8] = b"poolnull";
+
+/// `DEPOSIT_ANON_POOL_LEAF` funding mode: direct signer System Program lamport transfer.
+pub const DEPOSIT_MODE_DIRECT_SIGNER: u8 = 0;
+/// `DEPOSIT_ANON_POOL_LEAF` funding mode: atomic co-execution with immediately preceding
+/// `qsag` `PQVAULT2` `SPEND_ATOMIC_1TX` instruction in the same Solana transaction.
+pub const DEPOSIT_MODE_QSAG_ATOMIC_1TX: u8 = 1;
+
+/// `qsag` `PQVAULT2` account discriminator (`8` bytes).
+pub const QSAG_VAULT_MAGIC: [u8; 8] = *b"PQVAULT2";
+/// Byte offset of vault profile tag inside a `qsag` `PQVAULT2` account.
+pub const QSAG_VAULT_PROFILE_OFFSET: usize = 8;
+/// Exact byte length of a `qsag` `PQVAULT2` account (`360 B`).
+pub const QSAG_VAULT_BYTES: usize = 360;
 
 /// Domain tag for deriving the canonical single-spend `ticket_nonce` for a pool (`pool_id`).
 pub const POOL_SPEND_NONCE_DOMAIN: &[u8] = b"DRGDEL02/SPEND-TICKET/v1";
@@ -267,8 +284,29 @@ pub struct PoolOpenClaim {
     pub amount: u64,
 }
 
-/// On-chain `DRGPOOL1` incremental `sol_blake3` Merkle pool account (`2,808 B`, `#![no_std]`,
-/// zero heap) holding a `D`-level (`D <= 20`) frontier and a `64`-entry recent-root ring buffer.
+/// Compact header view of an on-chain `DRGPOOL1` [`AnonPoolState`] (`120 B`, safe on SBF stack).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnonPoolHeader {
+    pub pool_id: [u8; 32],
+    pub payment_mint: [u8; 32],
+    pub denomination: u64,
+    pub qsag_vault: [u8; 32],
+    pub depth: u8,
+    pub root_cursor: u8,
+    pub root_count: u8,
+    pub bump: u8,
+    pub next_leaf_index: u32,
+}
+
+impl AnonPoolHeader {
+    #[inline]
+    pub const fn capacity(&self) -> u32 {
+        1u32 << self.depth
+    }
+}
+
+/// On-chain `DRGPOOL1` incremental `sol_blake3` Merkle pool account (`8,920 B`, `#![no_std]`,
+/// zero heap) holding a `D`-level (`D <= 20`) frontier and a `255`-entry recent-root ring buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AnonPoolState {
     pub pool_id: [u8; 32],
@@ -297,6 +335,197 @@ impl AnonPoolState {
     /// Exact packed account size in bytes (`8,920 B` at `RECENT_ROOTS_CAP = 255`).
     pub const LEN: usize =
         8 + 32 + 32 + 8 + 32 + 1 + 1 + 1 + 1 + 4 + ANON_POOL_DEPTH * 32 + RECENT_ROOTS_CAP * 32;
+    const FRONTIER_OFF: usize = 120;
+    const ROOTS_OFF: usize = Self::FRONTIER_OFF + ANON_POOL_DEPTH * 32;
+
+    /// Zero-stack in-place initializer for Solana SBF (`0 B` heap, `< 256 B` stack): writes an
+    /// empty `DRGPOOL1` account directly into `dst` and returns its initial empty Merkle root.
+    #[allow(clippy::too_many_arguments)]
+    pub fn init_in_place(
+        dst: &mut [u8],
+        pool_id: [u8; 32],
+        payment_mint: [u8; 32],
+        denomination: u64,
+        qsag_vault: [u8; 32],
+        depth: u8,
+        bump: u8,
+        hash_pair: Blake3PairFn,
+    ) -> Result<[u8; 32], AnonPoolError> {
+        if dst.len() != Self::LEN || is_zero_32(&pool_id) {
+            return Err(AnonPoolError::ZeroPoolId);
+        }
+        if depth == 0 || usize::from(depth) > ANON_POOL_DEPTH {
+            return Err(AnonPoolError::InvalidDepth);
+        }
+        if denomination == 0 {
+            return Err(AnonPoolError::InvalidDenomination);
+        }
+        let mut empty_root = [0u8; 32];
+        for _ in 0..usize::from(depth) {
+            empty_root = hash_pair(&empty_root, &empty_root);
+        }
+        dst.fill(0);
+        dst[0..8].copy_from_slice(&POOL_DISC);
+        dst[8..40].copy_from_slice(&pool_id);
+        dst[40..72].copy_from_slice(&payment_mint);
+        dst[72..80].copy_from_slice(&denomination.to_le_bytes());
+        dst[80..112].copy_from_slice(&qsag_vault);
+        dst[112] = depth;
+        dst[113] = 0; // root_cursor
+        dst[114] = 1; // root_count
+        dst[115] = bump;
+        dst[116..120].copy_from_slice(&0u32.to_le_bytes());
+        dst[Self::ROOTS_OFF..Self::ROOTS_OFF + 32].copy_from_slice(&empty_root);
+        Ok(empty_root)
+    }
+
+    /// Parse and validate the `120`-byte header of a packed `DRGPOOL1` account without copying the
+    /// `8,920`-byte account onto the SBF stack.
+    pub fn header_from_bytes(src: &[u8]) -> Option<AnonPoolHeader> {
+        if src.len() != Self::LEN || src[0..8] != POOL_DISC {
+            return None;
+        }
+        let pool_id: [u8; 32] = src[8..40].try_into().ok()?;
+        if is_zero_32(&pool_id) {
+            return None;
+        }
+        let depth = src[112];
+        let root_cursor = src[113];
+        let root_count = src[114];
+        let bump = src[115];
+        if depth == 0
+            || usize::from(depth) > ANON_POOL_DEPTH
+            || root_count == 0
+            || usize::from(root_count) > RECENT_ROOTS_CAP
+            || root_cursor >= root_count
+        {
+            return None;
+        }
+        let denomination = u64::from_le_bytes(src[72..80].try_into().ok()?);
+        if denomination == 0 {
+            return None;
+        }
+        let next_leaf_index = u32::from_le_bytes(src[116..120].try_into().ok()?);
+        if next_leaf_index > (1u32 << depth) {
+            return None;
+        }
+        Some(AnonPoolHeader {
+            pool_id,
+            payment_mint: src[40..72].try_into().ok()?,
+            denomination,
+            qsag_vault: src[80..112].try_into().ok()?,
+            depth,
+            root_cursor,
+            root_count,
+            bump,
+            next_leaf_index,
+        })
+    }
+
+    /// Read the most recent Merkle root directly from a packed `DRGPOOL1` account buffer.
+    pub fn current_root_from_bytes(src: &[u8]) -> Option<[u8; 32]> {
+        let hdr = Self::header_from_bytes(src)?;
+        let off = Self::ROOTS_OFF + usize::from(hdr.root_cursor) * 32;
+        src[off..off + 32].try_into().ok()
+    }
+
+    /// Constant-time membership check of `root` in a packed `DRGPOOL1` buffer's `255`-root ring
+    /// buffer with zero heap and minimal SBF stack.
+    pub fn is_known_root_in_bytes(src: &[u8], root: &[u8; 32]) -> Option<bool> {
+        let hdr = Self::header_from_bytes(src)?;
+        let count = usize::from(hdr.root_count).min(RECENT_ROOTS_CAP);
+        let mut found = false;
+        for i in 0..count {
+            let off = Self::ROOTS_OFF + i * 32;
+            let slot: &[u8; 32] = src[off..off + 32].try_into().ok()?;
+            found |= ct_eq_32(slot, root);
+        }
+        Some(found)
+    }
+
+    /// Zero-stack in-place leaf insertion into a packed `DRGPOOL1` buffer (`0 B` heap, `< 256 B`
+    /// SBF stack). Produces bit-identical bytes to [`Self::insert_leaf_with`].
+    pub fn insert_leaf_in_place_with(
+        dst: &mut [u8],
+        id_leaf: [u8; 32],
+        hash_pair: Blake3PairFn,
+    ) -> Result<(u32, [u8; 32]), AnonPoolError> {
+        if is_zero_32(&id_leaf) {
+            return Err(AnonPoolError::ZeroLeaf);
+        }
+        let hdr = Self::header_from_bytes(dst).ok_or(AnonPoolError::ZeroPoolId)?;
+        if hdr.next_leaf_index >= hdr.capacity() {
+            return Err(AnonPoolError::PoolFull);
+        }
+        let idx = hdr.next_leaf_index;
+        let mut cur = id_leaf;
+        let mut zero = [0u8; 32];
+        let mut pos = idx;
+        for lvl in 0..usize::from(hdr.depth) {
+            let f_off = Self::FRONTIER_OFF + lvl * 32;
+            if (pos & 1) == 0 {
+                dst[f_off..f_off + 32].copy_from_slice(&cur);
+                cur = hash_pair(&cur, &zero);
+            } else {
+                let mut left = [0u8; 32];
+                left.copy_from_slice(&dst[f_off..f_off + 32]);
+                cur = hash_pair(&left, &cur);
+            }
+            if lvl + 1 < usize::from(hdr.depth) {
+                zero = hash_pair(&zero, &zero);
+            }
+            pos >>= 1;
+        }
+        let next_idx = idx + 1;
+        dst[116..120].copy_from_slice(&next_idx.to_le_bytes());
+        let next_cursor = (usize::from(hdr.root_cursor) + 1) % RECENT_ROOTS_CAP;
+        dst[113] = next_cursor as u8;
+        if usize::from(hdr.root_count) < RECENT_ROOTS_CAP {
+            dst[114] = hdr.root_count + 1;
+        }
+        let r_off = Self::ROOTS_OFF + next_cursor * 32;
+        dst[r_off..r_off + 32].copy_from_slice(&cur);
+        Ok((idx, cur))
+    }
+
+    /// Zero-stack in-place equivalent of [`Self::verify_open_claim`] operating directly on a packed
+    /// `DRGPOOL1` account buffer.
+    pub fn verify_open_claim_in_place(
+        src: &[u8],
+        claim: &PoolOpenClaim,
+        nullifier_spent: bool,
+    ) -> Result<AnonPoolHeader, AnonPoolError> {
+        let hdr = Self::header_from_bytes(src).ok_or(AnonPoolError::ZeroPoolId)?;
+        if is_zero_32(&claim.pool_id) || !ct_eq_32(&claim.pool_id, &hdr.pool_id) {
+            return Err(AnonPoolError::PoolIdMismatch);
+        }
+        if claim.depth != hdr.depth {
+            return Err(AnonPoolError::DepthMismatch);
+        }
+        let expected_spend_nonce = spend_ticket_nonce(&hdr.pool_id);
+        if !ct_eq_32(&claim.ticket_nonce, &expected_spend_nonce) {
+            return Err(AnonPoolError::InvalidSpendTicketNonce);
+        }
+        if is_zero_32(&claim.nullifier) {
+            return Err(AnonPoolError::ZeroNullifier);
+        }
+        if is_zero_32(&claim.chan_nym) {
+            return Err(AnonPoolError::ZeroChanNym);
+        }
+        if is_zero_32(&claim.channel_pda) {
+            return Err(AnonPoolError::ZeroChannelPda);
+        }
+        if claim.amount != hdr.denomination {
+            return Err(AnonPoolError::DenominationMismatch);
+        }
+        if !Self::is_known_root_in_bytes(src, &claim.pool_root).unwrap_or(false) {
+            return Err(AnonPoolError::UnknownRoot);
+        }
+        if nullifier_spent {
+            return Err(AnonPoolError::NullifierAlreadySpent);
+        }
+        Ok(hdr)
+    }
 
     /// Initialize an empty `DRGPOOL1` pool of depth `depth` (`1..=20`) using `hash_pair`.
     pub fn new_with(
@@ -422,7 +651,7 @@ impl AnonPoolState {
     /// * `claim.pool_id == self.pool_id` (non-zero) and `claim.depth == self.depth`;
     /// * `claim.ticket_nonce == spend_ticket_nonce(&self.pool_id)` (a re-delegation proof can
     ///   never open a new funded channel from the pool);
-    /// * `claim.pool_root` is in the `64`-root ring buffer;
+    /// * `claim.pool_root` is in the `255`-root ring buffer;
     /// * `[b"poolnull", self.pool_id, claim.nullifier]` has NOT been spent (`!nullifier_spent`);
     /// * `claim.nullifier`, `claim.chan_nym`, and `claim.channel_pda` are non-zero;
     /// * `claim.amount == self.denomination`.
@@ -462,7 +691,7 @@ impl AnonPoolState {
         Ok(())
     }
 
-    /// Pack into an exact `2,808`-byte account buffer.
+    /// Pack into an exact `8,920`-byte account buffer.
     pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
         if dst.len() != Self::LEN {
             return None;
@@ -490,7 +719,7 @@ impl AnonPoolState {
         Some(())
     }
 
-    /// Strictly unpack from an exact `2,808`-byte account buffer.
+    /// Strictly unpack from an exact `8,920`-byte account buffer.
     pub fn unpack(src: &[u8]) -> Option<Self> {
         if src.len() != Self::LEN || src[0..8] != POOL_DISC {
             return None;
@@ -546,6 +775,70 @@ impl AnonPoolState {
     }
 }
 
+/// On-chain `[b"anonpool_vault", pool_id]` SOL escrow & accounting PDA (`104 B`, `#![no_std]`).
+///
+/// Tracks `liability_lamports` across every `DEPOSIT_ANON_POOL_LEAF` (`+denomination`) and
+/// `OPEN_ANON_POOL_CHANNEL` (`-denomination`) so neither a malformed `qsag` co-execution nor a
+/// rent-draining debit can violate pool SOL conservation, and pins `verifier_authority` for
+/// authenticating off-chain `panzk-passkey` `PoolDelegationBundle` openings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolVaultState {
+    pub pool_id: [u8; 32],
+    pub verifier_authority: [u8; 32],
+    pub liability_lamports: u64,
+    pub total_deposits: u64,
+    pub total_opens: u64,
+    pub bump: u8,
+}
+
+impl PoolVaultState {
+    /// Exact packed account size in bytes (`104 B`, 8-byte aligned).
+    pub const LEN: usize = 8 + 32 + 32 + 8 + 8 + 8 + 1 + 7;
+
+    /// Canonical PDA seeds `[b"anonpool_vault", pool_id]`.
+    #[inline]
+    pub const fn pda_seeds<'a>(pool_id: &'a [u8; 32]) -> [&'a [u8]; 2] {
+        [SEED_ANON_POOL_VAULT, pool_id]
+    }
+
+    pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
+        if dst.len() != Self::LEN
+            || is_zero_32(&self.pool_id)
+            || is_zero_32(&self.verifier_authority)
+        {
+            return None;
+        }
+        dst[0..8].copy_from_slice(&POOL_VAULT_DISC);
+        dst[8..40].copy_from_slice(&self.pool_id);
+        dst[40..72].copy_from_slice(&self.verifier_authority);
+        dst[72..80].copy_from_slice(&self.liability_lamports.to_le_bytes());
+        dst[80..88].copy_from_slice(&self.total_deposits.to_le_bytes());
+        dst[88..96].copy_from_slice(&self.total_opens.to_le_bytes());
+        dst[96] = self.bump;
+        dst[97..104].fill(0);
+        Some(())
+    }
+
+    pub fn unpack(src: &[u8]) -> Option<Self> {
+        if src.len() != Self::LEN || src[0..8] != POOL_VAULT_DISC {
+            return None;
+        }
+        let pool_id: [u8; 32] = src[8..40].try_into().ok()?;
+        let verifier_authority: [u8; 32] = src[40..72].try_into().ok()?;
+        if is_zero_32(&pool_id) || is_zero_32(&verifier_authority) {
+            return None;
+        }
+        Some(Self {
+            pool_id,
+            verifier_authority,
+            liability_lamports: u64::from_le_bytes(src[72..80].try_into().ok()?),
+            total_deposits: u64::from_le_bytes(src[80..88].try_into().ok()?),
+            total_opens: u64::from_le_bytes(src[88..96].try_into().ok()?),
+            bump: src[96],
+        })
+    }
+}
+
 /// On-chain `[b"poolnull", pool_id, nullifier]` spent-nullifier PDA record (`152 B`, `#![no_std]`).
 /// Allocating this pool-scoped PDA atomically prevents double-spending a deposit within `pool_id`
 /// while allowing the same passkey to participate independently in distinct pools.
@@ -595,6 +888,212 @@ impl PoolNullifierRecord {
             channel_pda: src[104..136].try_into().ok()?,
             spent_slot: u64::from_le_bytes(src[136..144].try_into().ok()?),
             bump: src[144],
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// On-Chain Instruction Payloads (`INIT_ANON_POOL`, `DEPOSIT_ANON_POOL_LEAF`, `OPEN_ANON_POOL_CHANNEL`)
+// ---------------------------------------------------------------------------
+
+/// Instruction payload for `INIT_ANON_POOL` (opcode `17`, `137 B` body).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InitAnonPoolArgs {
+    pub pool_id: [u8; 32],
+    pub payment_mint: [u8; 32],
+    pub denomination: u64,
+    pub qsag_vault: [u8; 32],
+    pub verifier_authority: [u8; 32],
+    pub depth: u8,
+}
+
+impl InitAnonPoolArgs {
+    pub const BODY_LEN: usize = 32 + 32 + 8 + 32 + 32 + 1;
+
+    pub fn encode_bytes(&self) -> [u8; 1 + Self::BODY_LEN] {
+        let mut out = [0u8; 1 + Self::BODY_LEN];
+        out[0] = crate::protocol::ix::INIT_ANON_POOL;
+        out[1..33].copy_from_slice(&self.pool_id);
+        out[33..65].copy_from_slice(&self.payment_mint);
+        out[65..73].copy_from_slice(&self.denomination.to_le_bytes());
+        out[73..105].copy_from_slice(&self.qsag_vault);
+        out[105..137].copy_from_slice(&self.verifier_authority);
+        out[137] = self.depth;
+        out
+    }
+
+    pub fn decode(body: &[u8]) -> Option<Self> {
+        if body.len() != Self::BODY_LEN {
+            return None;
+        }
+        Some(Self {
+            pool_id: body[0..32].try_into().ok()?,
+            payment_mint: body[32..64].try_into().ok()?,
+            denomination: u64::from_le_bytes(body[64..72].try_into().ok()?),
+            qsag_vault: body[72..104].try_into().ok()?,
+            verifier_authority: body[104..136].try_into().ok()?,
+            depth: body[136],
+        })
+    }
+}
+
+/// Instruction payload for `DEPOSIT_ANON_POOL_LEAF` (opcode `18`, `33 B` body).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DepositAnonPoolLeafArgs {
+    /// [`DEPOSIT_MODE_DIRECT_SIGNER`] (`0`) or [`DEPOSIT_MODE_QSAG_ATOMIC_1TX`] (`1`).
+    pub funding_mode: u8,
+    pub id_leaf: [u8; 32],
+}
+
+impl DepositAnonPoolLeafArgs {
+    pub const BODY_LEN: usize = 1 + 32;
+
+    pub fn encode_bytes(&self) -> [u8; 1 + Self::BODY_LEN] {
+        let mut out = [0u8; 1 + Self::BODY_LEN];
+        out[0] = crate::protocol::ix::DEPOSIT_ANON_POOL_LEAF;
+        out[1] = self.funding_mode;
+        out[2..34].copy_from_slice(&self.id_leaf);
+        out
+    }
+
+    pub fn decode(body: &[u8]) -> Option<Self> {
+        if body.len() != Self::BODY_LEN {
+            return None;
+        }
+        let funding_mode = body[0];
+        if funding_mode != DEPOSIT_MODE_DIRECT_SIGNER
+            && funding_mode != DEPOSIT_MODE_QSAG_ATOMIC_1TX
+        {
+            return None;
+        }
+        Some(Self {
+            funding_mode,
+            id_leaf: body[1..33].try_into().ok()?,
+        })
+    }
+}
+
+/// Instruction payload for `OPEN_ANON_POOL_CHANNEL` (opcode `19`, `297 B` body).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenAnonPoolChannelArgs {
+    pub pool_id: [u8; 32],
+    pub depth: u8,
+    pub pool_root: [u8; 32],
+    pub ticket_nonce: [u8; 32],
+    pub nullifier: [u8; 32],
+    pub chan_nym: [u8; 32],
+    pub channel_pda: [u8; 32],
+    pub amount: u64,
+    pub channel_nonce: [u8; 32],
+    pub pk_chan: [u8; 32],
+    pub refund_owner: [u8; 32],
+}
+
+impl OpenAnonPoolChannelArgs {
+    pub const BODY_LEN: usize = 32 + 1 + 32 * 5 + 8 + 32 * 3;
+
+    #[inline]
+    pub const fn to_open_claim(&self) -> PoolOpenClaim {
+        PoolOpenClaim {
+            pool_id: self.pool_id,
+            depth: self.depth,
+            pool_root: self.pool_root,
+            ticket_nonce: self.ticket_nonce,
+            nullifier: self.nullifier,
+            chan_nym: self.chan_nym,
+            channel_pda: self.channel_pda,
+            amount: self.amount,
+        }
+    }
+
+    #[inline]
+    pub const fn from_claim_and_channel(
+        claim: &PoolOpenClaim,
+        channel_nonce: [u8; 32],
+        pk_chan: [u8; 32],
+        refund_owner: [u8; 32],
+    ) -> Self {
+        Self {
+            pool_id: claim.pool_id,
+            depth: claim.depth,
+            pool_root: claim.pool_root,
+            ticket_nonce: claim.ticket_nonce,
+            nullifier: claim.nullifier,
+            chan_nym: claim.chan_nym,
+            channel_pda: claim.channel_pda,
+            amount: claim.amount,
+            channel_nonce,
+            pk_chan,
+            refund_owner,
+        }
+    }
+
+    pub fn encode_bytes(&self) -> [u8; 1 + Self::BODY_LEN] {
+        let mut out = [0u8; 1 + Self::BODY_LEN];
+        out[0] = crate::protocol::ix::OPEN_ANON_POOL_CHANNEL;
+        let mut o = 1;
+        out[o..o + 32].copy_from_slice(&self.pool_id);
+        o += 32;
+        out[o] = self.depth;
+        o += 1;
+        out[o..o + 32].copy_from_slice(&self.pool_root);
+        o += 32;
+        out[o..o + 32].copy_from_slice(&self.ticket_nonce);
+        o += 32;
+        out[o..o + 32].copy_from_slice(&self.nullifier);
+        o += 32;
+        out[o..o + 32].copy_from_slice(&self.chan_nym);
+        o += 32;
+        out[o..o + 32].copy_from_slice(&self.channel_pda);
+        o += 32;
+        out[o..o + 8].copy_from_slice(&self.amount.to_le_bytes());
+        o += 8;
+        out[o..o + 32].copy_from_slice(&self.channel_nonce);
+        o += 32;
+        out[o..o + 32].copy_from_slice(&self.pk_chan);
+        o += 32;
+        out[o..o + 32].copy_from_slice(&self.refund_owner);
+        out
+    }
+
+    pub fn decode(body: &[u8]) -> Option<Self> {
+        if body.len() != Self::BODY_LEN {
+            return None;
+        }
+        let mut o = 0;
+        let pool_id: [u8; 32] = body[o..o + 32].try_into().ok()?;
+        o += 32;
+        let depth = body[o];
+        o += 1;
+        let pool_root: [u8; 32] = body[o..o + 32].try_into().ok()?;
+        o += 32;
+        let ticket_nonce: [u8; 32] = body[o..o + 32].try_into().ok()?;
+        o += 32;
+        let nullifier: [u8; 32] = body[o..o + 32].try_into().ok()?;
+        o += 32;
+        let chan_nym: [u8; 32] = body[o..o + 32].try_into().ok()?;
+        o += 32;
+        let channel_pda: [u8; 32] = body[o..o + 32].try_into().ok()?;
+        o += 32;
+        let amount = u64::from_le_bytes(body[o..o + 8].try_into().ok()?);
+        o += 8;
+        let channel_nonce: [u8; 32] = body[o..o + 32].try_into().ok()?;
+        o += 32;
+        let pk_chan: [u8; 32] = body[o..o + 32].try_into().ok()?;
+        o += 32;
+        let refund_owner: [u8; 32] = body[o..o + 32].try_into().ok()?;
+        Some(Self {
+            pool_id,
+            depth,
+            pool_root,
+            ticket_nonce,
+            nullifier,
+            chan_nym,
+            channel_pda,
+            amount,
+            channel_nonce,
+            pk_chan,
+            refund_owner,
         })
     }
 }
@@ -1259,5 +1758,158 @@ mod tests {
             pool.verify_open_claim(&claim, true),
             Err(AnonPoolError::NullifierAlreadySpent)
         );
+    }
+
+    #[test]
+    fn zero_stack_in_place_pool_ops_match_struct_byte_for_byte_and_codecs_roundtrip() {
+        let pool_id = [0x42u8; 32];
+        let qsag_vault = [0x24u8; 32];
+        let verifier = [0x91u8; 32];
+        let denom = 50_000_000u64;
+
+        let mut struct_pool = AnonPoolState::new(
+            pool_id,
+            [0u8; 32],
+            denom,
+            qsag_vault,
+            ANON_POOL_FAST_DEPTH as u8,
+            251,
+        )
+        .unwrap();
+        let mut raw_buf = [0xFFu8; AnonPoolState::LEN];
+        let init_root = AnonPoolState::init_in_place(
+            &mut raw_buf,
+            pool_id,
+            [0u8; 32],
+            denom,
+            qsag_vault,
+            ANON_POOL_FAST_DEPTH as u8,
+            251,
+            blake3_compress_pair,
+        )
+        .unwrap();
+        assert_eq!(init_root, struct_pool.current_root());
+        assert_eq!(
+            AnonPoolState::current_root_from_bytes(&raw_buf),
+            Some(init_root)
+        );
+
+        let mut struct_buf = [0u8; AnonPoolState::LEN];
+        struct_pool.pack(&mut struct_buf).unwrap();
+        assert_eq!(raw_buf, struct_buf);
+
+        // Insert > RECENT_ROOTS_CAP leaves to exercise frontier & ring-buffer wraparound!
+        let mut roots = Vec::new();
+        roots.push(init_root);
+        for i in 0u32..(RECENT_ROOTS_CAP as u32 + 12) {
+            let mut leaf = [0u8; 32];
+            leaf[..4].copy_from_slice(&(i + 1).to_le_bytes());
+            leaf[31] = 0x5C;
+            let (idx_s, root_s) = struct_pool.insert_leaf(leaf).unwrap();
+            let (idx_r, root_r) = AnonPoolState::insert_leaf_in_place_with(
+                &mut raw_buf,
+                leaf,
+                blake3_compress_pair,
+            )
+            .unwrap();
+            assert_eq!(idx_s, idx_r);
+            assert_eq!(root_s, root_r);
+            roots.push(root_r);
+        }
+        struct_pool.pack(&mut struct_buf).unwrap();
+        assert_eq!(raw_buf, struct_buf);
+
+        let claim = PoolOpenClaim {
+            pool_id,
+            depth: ANON_POOL_FAST_DEPTH as u8,
+            pool_root: roots[roots.len() - 5],
+            ticket_nonce: spend_ticket_nonce(&pool_id),
+            nullifier: [0xA1; 32],
+            chan_nym: [0xB2; 32],
+            channel_pda: [0xC3; 32],
+            amount: denom,
+        };
+        let hdr = AnonPoolState::verify_open_claim_in_place(&raw_buf, &claim, false).unwrap();
+        assert_eq!(hdr.pool_id, pool_id);
+        assert_eq!(hdr.depth, ANON_POOL_FAST_DEPTH as u8);
+        assert_eq!(
+            AnonPoolState::verify_open_claim_in_place(&raw_buf, &claim, true),
+            Err(AnonPoolError::NullifierAlreadySpent)
+        );
+        assert_eq!(
+            AnonPoolState::verify_open_claim_in_place(
+                &raw_buf,
+                &PoolOpenClaim {
+                    depth: ANON_POOL_FAST_DEPTH as u8 - 1,
+                    ..claim
+                },
+                false,
+            ),
+            Err(AnonPoolError::DepthMismatch)
+        );
+        assert_eq!(
+            AnonPoolState::verify_open_claim_in_place(
+                &raw_buf,
+                &PoolOpenClaim {
+                    pool_root: init_root,
+                    ..claim
+                },
+                false,
+            ),
+            Err(AnonPoolError::UnknownRoot)
+        );
+
+        // PoolVaultState pack/unpack + zero guards.
+        let vault = PoolVaultState {
+            pool_id,
+            verifier_authority: verifier,
+            liability_lamports: denom * 3,
+            total_deposits: 5,
+            total_opens: 2,
+            bump: 249,
+        };
+        let mut vbuf = [0u8; PoolVaultState::LEN];
+        vault.pack(&mut vbuf).unwrap();
+        assert_eq!(PoolVaultState::unpack(&vbuf), Some(vault));
+        assert!(PoolVaultState {
+            verifier_authority: [0; 32],
+            ..vault
+        }
+        .pack(&mut vbuf)
+        .is_none());
+
+        // Instruction argument codecs roundtrip.
+        let init_args = InitAnonPoolArgs {
+            pool_id,
+            payment_mint: [0u8; 32],
+            denomination: denom,
+            qsag_vault,
+            verifier_authority: verifier,
+            depth: ANON_POOL_DEPTH as u8,
+        };
+        let enc_init = init_args.encode_bytes();
+        assert_eq!(enc_init[0], crate::protocol::ix::INIT_ANON_POOL);
+        assert_eq!(InitAnonPoolArgs::decode(&enc_init[1..]), Some(init_args));
+
+        let dep_args = DepositAnonPoolLeafArgs {
+            funding_mode: DEPOSIT_MODE_QSAG_ATOMIC_1TX,
+            id_leaf: [0x77; 32],
+        };
+        let enc_dep = dep_args.encode_bytes();
+        assert_eq!(enc_dep[0], crate::protocol::ix::DEPOSIT_ANON_POOL_LEAF);
+        assert_eq!(DepositAnonPoolLeafArgs::decode(&enc_dep[1..]), Some(dep_args));
+        assert!(DepositAnonPoolLeafArgs::decode(&[2u8; 33]).is_none());
+
+        let open_args = OpenAnonPoolChannelArgs::from_claim_and_channel(
+            &claim,
+            [0xD4; 32],
+            [0xE5; 32],
+            [0xF6; 32],
+        );
+        let enc_open = open_args.encode_bytes();
+        assert_eq!(enc_open[0], crate::protocol::ix::OPEN_ANON_POOL_CHANNEL);
+        let dec_open = OpenAnonPoolChannelArgs::decode(&enc_open[1..]).unwrap();
+        assert_eq!(dec_open, open_args);
+        assert_eq!(dec_open.to_open_claim(), claim);
     }
 }
