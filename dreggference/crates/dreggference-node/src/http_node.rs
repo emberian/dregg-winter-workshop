@@ -24,25 +24,18 @@ use dark_pouw::stream_reinspire::{
     KskUpload, PrestagedMask, StreamLayerParams, StreamMaskPublic, StreamParams, StreamResponse,
 };
 use dreggference_sdk::channel::{
-    dispute_record_pda, ix_channel_signatures, ix_checkpoint_channel, ix_dispute_channel,
-    ix_ed25519, ix_slash_channel_dispute, ChannelKeys, ChannelToken, Payees,
-};
-use dreggference_sdk::{
-    ix_col_close, ix_col_import_tile, ix_col_init_cache, ix_col_resolve_cell,
-    ix_compute_unit_limit, LOADER_BUFFER_HEADER,
+    ix_channel_signatures, ix_checkpoint_channel, ChannelKeys, ChannelToken, Payees,
 };
 use dreggference_wire::channel::{
-    case_len, manifest_aux_tag, manifest_root, nonce_open_slot, sha256, statement_digest,
-    ChannelState, ManifestEntry, Projection, OPEN_WINDOW_SLOTS,
+    manifest_aux_tag, manifest_root, nonce_open_slot, sha256, ChannelState, ManifestEntry,
+    Projection, OPEN_WINDOW_SLOTS,
 };
-use dreggference_wire::col_dispute::col_dispute_cache_size;
 use dreggference_wire::protocol::NATIVE_SOL_MINT;
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use solana_address::Address;
 use solana_keypair::Keypair;
 use solana_signer::Signer;
-use solana_system_interface::instruction as system_ix;
 
 use crate::binwire::{
     decode_ack_bin_req, decode_cosigned_bin, decode_evidence_row_req, encode_ack_bin_req,
@@ -1766,181 +1759,30 @@ fn handle_watcher_req(
     }
 }
 
-/// Execute the full live on-chain fraud court sequence for a [`Conviction`]:
-/// `DISPUTE_CHANNEL_PROJECTION -> PTC1 (K/128 tiles) -> PTJ1 resolve -> SLASH_FROM_CHANNEL_DISPUTE`,
-/// reclaiming all temporary buffer, cache, and case rent on completion.
+/// Legacy Q5 `PTJ1` on-chain conviction entry point.
+///
+/// The legacy 40-bit `PTJ1` court has been replaced in-place by the 58-bit 2-round `(Coarse, Fine)`
+/// `Dispute58` court (`dreggference_node::stream_dispute` + `OPEN_BOND_DISPUTE` / `ix_d58_*`).
+/// Calling this entry point with a legacy Q5 [`Conviction`] returns an explicit error instead of
+/// falling back to retired instructions.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_onchain_conviction<C: ChainClient>(
-    chain: &mut C,
-    program_id: &Address,
-    court_id: &Address,
-    watcher_kp: &Keypair,
-    channel: &Address,
-    worker: &Address,
-    dim_k: u32,
-    dim_n: u32,
-    weight_root: [u8; 32],
-    conv: &Conviction,
-    watcher_dregg_ata: Option<Address>,
-    treasury_dregg_ata: Option<Address>,
+    _chain: &mut C,
+    _program_id: &Address,
+    _court_id: &Address,
+    _watcher_kp: &Keypair,
+    _channel: &Address,
+    _worker: &Address,
+    _dim_k: u32,
+    _dim_n: u32,
+    _weight_root: [u8; 32],
+    _conv: &Conviction,
+    _watcher_dregg_ata: Option<Address>,
+    _treasury_dregg_ata: Option<Address>,
 ) -> Result<WatcherEvidenceResponse, NodeError> {
-    let cfg = chain.fetch_config(program_id)?;
-    let dregg_mint = Address::new_from_array(cfg.dregg_mint);
-    let token_2022 = dreggference_sdk::token_2022_program_address();
-    let watcher_ata = watcher_dregg_ata
-        .unwrap_or_else(|| derive_ata(&watcher_kp.pubkey(), &dregg_mint, &token_2022));
-    let treasury_ata = treasury_dregg_ata.unwrap_or_else(|| {
-        derive_ata(
-            &Address::new_from_array(cfg.builder_treasury),
-            &dregg_mint,
-            &token_2022,
-        )
-    });
-
-    // 1. Allocate PTJ1 case account and open dispute via DISPUTE_CHANNEL_PROJECTION.
-    let case_kp = Keypair::new();
-    let csize = case_len(dim_k);
-    let case_rent = chain.minimum_balance_for_rent_exemption(csize)?;
-    let create_case = system_ix::create_account(
-        &watcher_kp.pubkey(),
-        &case_kp.pubkey(),
-        case_rent,
-        csize as u64,
-        court_id,
-    );
-    let ed_ix = ix_ed25519(&[(
-        worker.as_array(),
-        &conv.attestation,
-        &conv.attest_message,
-    )]);
-    let dispute_ix = ix_dispute_channel(
-        program_id,
-        &watcher_kp.pubkey(),
-        channel,
-        worker,
-        court_id,
-        &case_kp.pubkey(),
-        &conv.dispute,
-    );
-    let dispute_tx = chain.send_and_confirm(
-        &[create_case, ed_ix, dispute_ix],
-        watcher_kp,
-        &[watcher_kp, &case_kp],
-    )?;
-
-    // 2. Upload column tile witness buffer, create PTC1 cache, and import all K/128 tiles.
-    let col_buf = chain.upload_loader_buffer(watcher_kp, &conv.column_witness)?;
-    let cache_kp = Keypair::new();
-    let cache_len = col_dispute_cache_size(dim_k as usize);
-    let cache_rent = chain.minimum_balance_for_rent_exemption(cache_len)?;
-    let create_cache = system_ix::create_account(
-        &watcher_kp.pubkey(),
-        &cache_kp.pubkey(),
-        cache_rent,
-        cache_len as u64,
-        court_id,
-    );
-    let init_cache = ix_col_init_cache(court_id, &cache_kp.pubkey(), &weight_root, dim_n, conv.col);
-    chain.send_and_confirm(
-        &[create_cache, init_cache],
-        watcher_kp,
-        &[watcher_kp, &cache_kp],
-    )?;
-    let groups = (dim_k as usize) / 128;
-    // Batch up to 5 sequential PTC1 tile imports per Solana tx (~201k CU/tile -> ~1.005M CU <= 1.2M CU limit).
-    const TILES_PER_TX: usize = 5;
-    let mut g = 0;
-    while g < groups {
-        let end = (g + TILES_PER_TX).min(groups);
-        let mut ixs = Vec::with_capacity(1 + (end - g));
-        ixs.push(ix_compute_unit_limit(1_200_000));
-        for tile_idx in g..end {
-            let off = (LOADER_BUFFER_HEADER + tile_idx * conv.column_record_len) as u32;
-            ixs.push(ix_col_import_tile(
-                court_id,
-                &cache_kp.pubkey(),
-                &col_buf.pubkey(),
-                off,
-            ));
-        }
-        chain.send_and_confirm(&ixs, watcher_kp, &[watcher_kp])?;
-        g = end;
-    }
-
-    // 3. Upload resolve witness and judge the forged cell via PTJ1 op 4.
-    let res_buf = chain.upload_loader_buffer(watcher_kp, &conv.resolve_witness)?;
-    let resolve_ix = ix_col_resolve_cell(
-        court_id,
-        &case_kp.pubkey(),
-        &cache_kp.pubkey(),
-        &res_buf.pubkey(),
-        LOADER_BUFFER_HEADER as u32,
-        conv.row,
-    );
-    let resolve_cu_budget = if dim_k > 10_240 { 1_000_000 } else { 400_000 };
-    let resolve_tx = chain.send_and_confirm(
-        &[ix_compute_unit_limit(resolve_cu_budget), resolve_ix],
-        watcher_kp,
-        &[watcher_kp],
-    )?;
-
-    // 4. Slash the cheating worker's $DREGG bond 50/50 via SLASH_FROM_CHANNEL_DISPUTE.
-    let proj = conv.dispute.receipt.projection();
-    let stmt = statement_digest(
-        dreggference_wire::channel::sha256,
-        &weight_root,
-        proj.n,
-        proj.m,
-        &proj.prompt_root,
-        &proj.response_root,
-        dim_k,
-    );
-    let mut slash_ix = ix_slash_channel_dispute(
-        program_id,
-        &watcher_kp.pubkey(),
-        channel,
-        worker,
-        &case_kp.pubkey(),
-        &stmt,
-        &watcher_kp.pubkey(),
-        &watcher_ata,
-        &treasury_ata,
-    );
-    // Replace default DREGG_MINT with the cluster's configured dregg_mint.
-    slash_ix.accounts[8].pubkey = dregg_mint;
-    let slash_tx = chain.send_and_confirm(&[slash_ix], watcher_kp, &[watcher_kp])?;
-
-    // 5. Reclaim 100% rent from buffers, PTC1 cache, and PTJ1 case (DisputeRecord is now closed).
-    let record_pda = dispute_record_pda(program_id, &case_kp.pubkey());
-    chain.close_loader_buffer(watcher_kp, &col_buf.pubkey())?;
-    chain.close_loader_buffer(watcher_kp, &res_buf.pubkey())?;
-    let close_cache = ix_col_close(court_id, &cache_kp.pubkey(), &watcher_kp.pubkey(), None);
-    let close_case = ix_col_close(
-        court_id,
-        &case_kp.pubkey(),
-        &watcher_kp.pubkey(),
-        Some(&record_pda),
-    );
-    let close_tx = chain.send_and_confirm(
-        &[close_cache, close_case],
-        watcher_kp,
-        &[watcher_kp, &cache_kp, &case_kp],
-    )?;
-
-    Ok(WatcherEvidenceResponse {
-        convicted: true,
-        row: conv.row,
-        col: conv.col,
-        claimed: conv.claimed,
-        actual: conv.actual,
-        dispute_sig: Some(dispute_tx.signature),
-        resolve_sig: Some(resolve_tx.signature),
-        slash_sig: Some(slash_tx.signature),
-        close_sig: Some(close_tx.signature),
-        dispute_cu: Some(dispute_tx.compute_units),
-        resolve_cu: Some(resolve_tx.compute_units),
-        slash_cu: Some(slash_tx.compute_units),
-    })
+    Err(NodeError::Dispute(
+        "legacy Q5 PTJ1 on-chain court was replaced by 58-bit Dispute58; submit StreamReceipt + QAUTH disputes via dreggference_node::stream_dispute and OPEN_BOND_DISPUTE / ix_d58_*".into(),
+    ))
 }
 
 // -----------------------------------------------------------------------------------------------
