@@ -5,14 +5,14 @@
 //! dragon_worker --task N [--listen ADDR] [--key-seed S] [--drop-prob P] [--corrupt-prob P]
 //!               [--delay-ms MS] [--exit-on-stdin-eof]
 //! ```
-//! Prints `LISTENING <addr>` on stdout once bound. The fault flags make the worker stay silent, sign
-//! corrupted answers or answer late, for adversarial tests.
+//! Prints `LISTENING <addr> <hex-verifying-key>` on stdout once bound. The fault flags make the
+//! worker stay silent, sign corrupted answers or answer late, for adversarial tests.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::time::Duration;
 
-use dragons_breath_condenser::net_pool::{serve, WorkerConfig};
+use dragons_breath_condenser::net_pool::{encode_verifying_key_hex, serve, WorkerConfig};
 use ed25519_dalek::SigningKey;
 
 fn run() -> Result<(), String> {
@@ -55,7 +55,8 @@ fn run() -> Result<(), String> {
         delay: Duration::from_millis(delay_ms),
     };
     let listener = TcpListener::bind(&listen).map_err(|e| format!("bind {listen}: {e}"))?;
-    println!("LISTENING {}", listener.local_addr().map_err(|e| e.to_string())?);
+    let vk_hex = encode_verifying_key_hex(&cfg.key.verifying_key());
+    println!("LISTENING {} {}", listener.local_addr().map_err(|e| e.to_string())?, vk_hex);
     std::io::stdout().flush().map_err(|e| e.to_string())?;
     if exit_on_eof {
         // The spawning client holds our stdin; when it goes away, so do we.
