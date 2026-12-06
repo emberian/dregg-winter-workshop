@@ -31,7 +31,9 @@ use crate::snp::{
 };
 use crate::tdx::{
     CERT_TYPE_PCK_CHAIN, CERT_TYPE_QE_REPORT, QE_REPORT_LEN, QE_REPORT_OFF_REPORTDATA,
-    TDX_BODY_OFF_MRTD, TDX_BODY_OFF_REPORTDATA, TDX_HEADER_LEN, TDX_SIGNED_LEN, TEE_TYPE_TDX,
+    QE_REPORT_OFF_ISVPRODID, QE_REPORT_OFF_MRSIGNER, TDX_BODY_OFF_MRTD,
+    TDX_BODY_OFF_REPORTDATA, TDX_HEADER_LEN, TDX_SIGNED_LEN, TD_QE_ISVPRODID, TD_QE_MRSIGNER,
+    TEE_TYPE_TDX,
 };
 use crate::types::{Evidence, TeeVendor};
 use crate::x509_chain::parse_cert;
@@ -518,6 +520,9 @@ pub fn tdx_quote(pck: &Pki, mrtd: [u8; 48], report_data: [u8; 64]) -> Vec<u8> {
 
     let auth = b"qe-auth".to_vec();
     let mut qe = vec![0u8; QE_REPORT_LEN];
+    qe[QE_REPORT_OFF_MRSIGNER..QE_REPORT_OFF_MRSIGNER + 32].copy_from_slice(&TD_QE_MRSIGNER);
+    qe[QE_REPORT_OFF_ISVPRODID..QE_REPORT_OFF_ISVPRODID + 2]
+        .copy_from_slice(&TD_QE_ISVPRODID.to_le_bytes());
     let mut h = Sha256::new();
     h.update(ak_xy);
     h.update(&auth);

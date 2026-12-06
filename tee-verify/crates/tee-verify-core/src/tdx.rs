@@ -18,9 +18,14 @@
 //!    - Used when verifying against custom/test anchors or offline real quotes without PCCS
 //!      collateral (refused if [`crate::VerifyPolicy::require_tdx_collateral`] is set).
 //!    - Verifies quote header, TD debug bit, PCK X.509 chain to pinned anchors, any configured
-//!      Intel DER CRLs, PCK leaf ECDSA-P256 signature over the 384-byte QE report, SHA-256
+//!      Intel DER CRLs, PCK leaf ECDSA-P256 signature over the 384-byte QE report, the QE's
+//!      identity (Intel `TD_QE` `MRSIGNER`, `ISVPRODID = 2`, `ATTRIBUTES.DEBUG` clear), SHA-256
 //!      binding of `AK || qe_auth` in `QE_REPORT.REPORTDATA`, and AK ECDSA-P256 signature over
 //!      `header || TD_body`.
+//!    - The QE identity pin matters: the PCE signs a report for any enclave holding
+//!      `PROVISIONKEY`, so without it a host-chosen (or debug-mode) enclave could certify its own
+//!      attestation key and forge TD quotes. Full collateral mode gets the same check from
+//!      Intel's signed QE identity.
 //!    - Extracts FMSPC from the PCK leaf SGX extension when present and honestly reports
 //!      `TcbStatus::CollateralNotProvided`.
 
@@ -68,6 +73,19 @@ pub(crate) const TDX_BODY_OFF_RTMR3: usize = 472;
 pub(crate) const TDX_BODY_OFF_REPORTDATA: usize = 520;
 pub(crate) const QE_REPORT_LEN: usize = 384;
 pub(crate) const QE_REPORT_OFF_REPORTDATA: usize = 320;
+pub(crate) const QE_REPORT_OFF_ATTRIBUTES: usize = 48;
+pub(crate) const QE_REPORT_OFF_MRSIGNER: usize = 128;
+pub(crate) const QE_REPORT_OFF_ISVPRODID: usize = 256;
+/// SGX `ATTRIBUTES.FLAGS` bit 1: the enclave runs in debug mode (host can read its memory).
+const SGX_ATTR_DEBUG: u8 = 0x02;
+
+/// `MRSIGNER` of Intel's TDX Quoting Enclave (`TD_QE` QE identity, Intel PCS).
+pub const TD_QE_MRSIGNER: [u8; 32] = [
+    0xDC, 0x9E, 0x2A, 0x7C, 0x6F, 0x94, 0x8F, 0x17, 0x47, 0x4E, 0x34, 0xA7, 0xFC, 0x43, 0xED, 0x03,
+    0x0F, 0x7C, 0x15, 0x63, 0xF1, 0xBA, 0xBD, 0xDF, 0x63, 0x40, 0xC8, 0x2E, 0x0E, 0x54, 0xA8, 0xC5,
+];
+/// `ISVPRODID` of Intel's TDX Quoting Enclave (`TD_QE` QE identity, Intel PCS).
+pub const TD_QE_ISVPRODID: u16 = 2;
 pub(crate) const CERT_TYPE_QE_REPORT: u16 = 6;
 pub(crate) const CERT_TYPE_PCK_CHAIN: u16 = 5;
 
@@ -96,6 +114,32 @@ pub enum TdxError {
     UnpinnedServiceTd(String),
     #[error("DCAP collateral verification failed: {0}")]
     DcapVerify(String),
+    #[error("QE report is not from Intel's TDX Quoting Enclave: {0}")]
+    UntrustedQe(String),
+}
+
+/// Refuse a PCK-signed QE report unless it comes from a production (non-debug) Intel `TD_QE`.
+fn check_td_qe_identity(qe_report: &[u8]) -> Result<(), TdxError> {
+    if qe_report[QE_REPORT_OFF_ATTRIBUTES] & SGX_ATTR_DEBUG != 0 {
+        return Err(TdxError::UntrustedQe("QE runs in debug mode".into()));
+    }
+    let mrsigner = &qe_report[QE_REPORT_OFF_MRSIGNER..QE_REPORT_OFF_MRSIGNER + 32];
+    if mrsigner != TD_QE_MRSIGNER {
+        return Err(TdxError::UntrustedQe(format!(
+            "MRSIGNER {} is not Intel TD_QE",
+            hex::encode(mrsigner)
+        )));
+    }
+    let prod = u16::from_le_bytes([
+        qe_report[QE_REPORT_OFF_ISVPRODID],
+        qe_report[QE_REPORT_OFF_ISVPRODID + 1],
+    ]);
+    if prod != TD_QE_ISVPRODID {
+        return Err(TdxError::UntrustedQe(format!(
+            "ISVPRODID {prod} is not {TD_QE_ISVPRODID}"
+        )));
+    }
+    Ok(())
 }
 
 /// Verified Intel TDX quote registers, `report_data`, FMSPC, and TCB verdict.
@@ -487,6 +531,7 @@ pub fn verify_tdx_chain_only(
         .map_err(TdxError::Signature)?
         .verify(qe_report, &qe_sig)
         .map_err(|e| TdxError::Signature(format!("QE report signature: {e}")))?;
+    check_td_qe_identity(qe_report)?;
 
     let mut h = Sha256::new();
     h.update(ak);
@@ -588,6 +633,40 @@ mod tests {
         strict.insert(migration_td);
         assert!(service_td_ok(&strict, Some(&migration_td)));
         assert!(!service_td_ok(&strict, Some(&[0x11u8; MR_LEN])));
+    }
+
+    /// Chain-only mode must refuse a PCK-signed QE report from a debug-mode QE or from any
+    /// enclave that is not Intel's `TD_QE`, since such an enclave can certify an attacker key.
+    #[test]
+    fn chain_only_refuses_untrusted_or_debug_quoting_enclave() {
+        use crate::synthetic;
+        use p256::ecdsa::signature::Signer;
+        use p256::pkcs8::DecodePrivateKey;
+
+        let pki = synthetic::pki(&rcgen::PKCS_ECDSA_P256_SHA256, "tdx-qe", false);
+        let anchors = vec![pki.root.clone()];
+        let quote = synthetic::tdx_quote(&pki, [3u8; 48], [4u8; 64]);
+        let now = 1_800_000_000i64;
+        verify_tdx_chain_only(&quote, &anchors, &[], false, now).expect("honest TD_QE verifies");
+
+        let qe_off = TDX_SIGNED_LEN + 4 + 64 + 64 + 2 + 4;
+        let pck = p256::ecdsa::SigningKey::from_pkcs8_der(&pki.leaf_key).unwrap();
+        let resign = |edit: &dyn Fn(&mut [u8])| {
+            let mut q = quote.clone();
+            edit(&mut q[qe_off..qe_off + QE_REPORT_LEN]);
+            let sig: p256::ecdsa::Signature = pck.sign(&q[qe_off..qe_off + QE_REPORT_LEN]);
+            q[qe_off + QE_REPORT_LEN..qe_off + QE_REPORT_LEN + 64].copy_from_slice(&sig.to_bytes());
+            q
+        };
+        let debug_qe = resign(&|r| r[QE_REPORT_OFF_ATTRIBUTES] |= SGX_ATTR_DEBUG);
+        let rogue_signer = resign(&|r| r[QE_REPORT_OFF_MRSIGNER] ^= 0xFF);
+        let sgx_qe = resign(&|r| r[QE_REPORT_OFF_ISVPRODID] = 1);
+        for bad in [debug_qe, rogue_signer, sgx_qe] {
+            assert!(matches!(
+                verify_tdx_chain_only(&bad, &anchors, &[], false, now),
+                Err(TdxError::UntrustedQe(_))
+            ));
+        }
     }
 
     #[test]
