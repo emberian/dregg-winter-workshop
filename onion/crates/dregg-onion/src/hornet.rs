@@ -1,0 +1,1545 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! `DRGHOR01`: Active-tagging-immune HORNET onion data plane.
+//!
+//! ## Protocol Summary
+//! - **1-RTT Cofactor-Free `Ristretto255` Sphinx 3-Hop Setup:**
+//!   Each relay holds a static Ristretto255 keypair `(sk_i, pk_i)` and **two rotating local
+//!   symmetric keys `(SV_e, SV_{e-1})` (`64 B` total RAM, `0 B` per-flow relay state!)**.
+//!   Optional Mode A `DRGSTMP1` [`EpochPass`] credentials are verified once during setup and
+//!   bound into the sealed forwarding segment's `[t_start, t_end)` tick cap.
+//! - **Active-Tagging-Immune Forward Onion (`AHDR_fwd = 336 B`):**
+//!   Three `112 B` slots (`92 B` `ChaCha20-Poly1305(SV_i)` `FSHeader` + `16 B` RFC 8439 Poly1305
+//!   tag `tau_i` + `4 B` authenticated flags). Each hop chains an unlinkable IV
+//!   `iv_{i+1} = BLAKE3_keyed(k_i, "IV" || iv_i)[..12]` and appends backward-precomputed
+//!   deterministic padding `pad_i = BLAKE3_XOF(k_i, "PAD112" || tick_id || iv_i)[..112]`.
+//!   Any 1-bit tamper in the header, flags, or payload is rejected at the next honest hop with
+//!   forgery probability `2^{-128}` *before* burning the slot's per-tick deduplication entry.
+//! - **Return Onion (`SURB-AHDR = 288 B`):**
+//!   Three `96 B` slots (`92 B` `FSHeader^{bwd}` + `4 B` flags) carrying an end-to-end
+//!   `ChaCha20-Poly1305` sealed worker reply back through `R_3 -> R_2 -> R_1 -> Client`.
+
+use std::fmt;
+
+use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
+use chacha20::ChaCha20;
+use chacha20poly1305::{AeadInPlace, ChaCha20Poly1305, KeyInit, Nonce, Tag};
+use curve25519_dalek::constants::RISTRETTO_BASEPOINT_POINT;
+use curve25519_dalek::ristretto::{CompressedRistretto, RistrettoPoint};
+use curve25519_dalek::scalar::Scalar;
+use curve25519_dalek::traits::IsIdentity;
+use rand::rngs::OsRng;
+use rand::RngCore;
+use zeroize::Zeroize;
+
+use crate::stamps::{EpochPass, RelayStampVerifier, StampError, EPOCH_PASS_WIRE_BYTES};
+
+/// Protocol identifier for the HORNET data plane.
+pub const PROTOCOL_TAG: &[u8] = b"DRGHOR01";
+/// Fixed number of onion relay hops (`R_1 -> R_2 -> R_3`).
+pub const HOPS: usize = 3;
+/// Plaintext forwarding segment size (`64 B`).
+pub const FS_PT_LEN: usize = 64;
+/// Sealed `FSHeader` size: `12 B` nonce + `64 B` ciphertext + `16 B` Poly1305 tag = `92 B`.
+pub const FS_SEALED_LEN: usize = 12 + FS_PT_LEN + 16;
+/// Forward `AHDR` slot size: `92 B` `FSHeader` + `16 B` Poly1305 tag `tau_i` + `4 B` flags = `112 B`.
+pub const FWD_SLOT_LEN: usize = 112;
+/// Total forward `AHDR_fwd` size: `3 * 112 B = 336 B`.
+pub const FWD_AHDR_LEN: usize = HOPS * FWD_SLOT_LEN;
+/// Backward `SURB-AHDR` slot size: `92 B` `FSHeader` + `4 B` flags = `96 B`.
+pub const BWD_SLOT_LEN: usize = 96;
+/// Total backward `SURB-AHDR` size: `3 * 96 B = 288 B`.
+pub const BWD_AHDR_LEN: usize = HOPS * BWD_SLOT_LEN;
+/// Wire header length of [`ForwardPacket`]: `tick_id(8) + cohort_id(4) + iv(12) + ahdr(336) = 360 B`.
+pub const FWD_WIRE_HDR_LEN: usize = 8 + 4 + 12 + FWD_AHDR_LEN;
+/// Wire header length of [`BackwardPacket`]: `tick_id(8) + cohort_id(4) + iv(12) + ahdr(288) = 312 B`.
+pub const BWD_WIRE_HDR_LEN: usize = 8 + 4 + 12 + BWD_AHDR_LEN;
+/// Wire size of an embedded [`SurbEnvelope`]: `288 B` `SURB-AHDR` + `12 B` `iv_2` + `32 B` E2E reply key = `332 B`.
+pub const SURB_ENVELOPE_LEN: usize = BWD_AHDR_LEN + 12 + 32;
+/// End-to-end reply AEAD tag overhead (`16 B` Poly1305 tag; nonce derived from `(tick_id, surb_iv)`).
+pub const SURB_E2E_TAG_LEN: usize = 16;
+/// Length of an encrypted `(fs_fwd || fs_bwd)` 1-RTT Sphinx setup reply: `12 + 184 + 16 = 212 B`.
+pub const SETUP_REPLY_SEALED_LEN: usize = 12 + 2 * FS_SEALED_LEN + 16;
+/// Plaintext [`SetupMeta`] byte length (`20 B`).
+const SETUP_META_LEN: usize = 20;
+
+/// Errors returned by `DRGHOR01` setup, forward unwrapping, backward wrapping, or E2E sealing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HornetError {
+    InvalidAlphaPoint,
+    SetupMetaTruncated,
+    SetupMetaAuthFailed,
+    SetupReplyAuthFailed,
+    InvalidTickRange { t_start: u32, t_end: u32 },
+    MissingEpochPass,
+    Stamp(StampError),
+    FsLengthMismatch,
+    FsAuthFailed,
+    CohortMismatch { have: u32, want: u32 },
+    TickOutOfRange { tick: u64, t_start: u32, t_end: u32 },
+    DuplicateSlotInTick,
+    ActiveTaggingRejected,
+    TruncatedWirePacket { have: usize, min: usize },
+    SurbReplyAuthFailed,
+    WorkerPayloadAuthFailed,
+}
+
+impl From<StampError> for HornetError {
+    fn from(e: StampError) -> Self {
+        Self::Stamp(e)
+    }
+}
+
+impl fmt::Display for HornetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for HornetError {}
+
+// ============================================================================
+// Per-Tick O(1)-Reset Exact 128-Bit Slot Deduplication Set
+// ============================================================================
+
+/// Exact 128-bit per-tick `slot_token_id` deduplication table with `O(1)` tick rollover
+/// (generation-tagged open addressing; zero per-tick allocations or memory zeroing).
+#[derive(Clone, Debug)]
+pub struct TickDedupSet {
+    entries: Vec<(u64, u128)>,
+    mask: usize,
+    generation: u64,
+    len_in_tick: usize,
+}
+
+impl TickDedupSet {
+    /// Allocate a dedup table sized for at least `expected_slots_per_tick` concurrent cohort slots.
+    pub fn with_capacity(expected_slots_per_tick: usize) -> Self {
+        let cap = (expected_slots_per_tick * 4).max(64).next_power_of_two();
+        Self {
+            entries: vec![(0, 0); cap],
+            mask: cap - 1,
+            generation: 1,
+            len_in_tick: 0,
+        }
+    }
+
+    /// Advance to the next conveyor tick in `O(1)` time.
+    #[inline]
+    pub fn reset_tick(&mut self) {
+        self.len_in_tick = 0;
+        if self.generation == u64::MAX {
+            self.entries.fill((0, 0));
+            self.generation = 1;
+        } else {
+            self.generation += 1;
+        }
+    }
+
+    #[inline(always)]
+    fn token_key(token: &[u8; 16]) -> u128 {
+        let v = u128::from_le_bytes(*token);
+        if v == 0 { 1 } else { v }
+    }
+
+    #[inline(always)]
+    fn bucket(key: u128, mask: usize) -> usize {
+        let mixed = key.wrapping_mul(0x9E37_79B9_7F4A_7C15_D1B5_4A32_D192_ED03u128);
+        ((mixed ^ (mixed >> 64)) as usize) & mask
+    }
+
+    /// Returns `true` if `token` has already been accepted in the current tick.
+    #[inline]
+    pub fn contains(&self, token: &[u8; 16]) -> bool {
+        let key = Self::token_key(token);
+        let mut idx = Self::bucket(key, self.mask);
+        loop {
+            let (eg, ek) = self.entries[idx];
+            if eg != self.generation {
+                return false;
+            }
+            if ek == key {
+                return true;
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+
+    fn grow(&mut self) {
+        let new_cap = self.entries.len() * 2;
+        let new_mask = new_cap - 1;
+        let mut new_entries = vec![(0u64, 0u128); new_cap];
+        let g = self.generation;
+        for &(eg, ek) in &self.entries {
+            if eg == g {
+                let mut idx = Self::bucket(ek, new_mask);
+                while new_entries[idx].0 == g {
+                    idx = (idx + 1) & new_mask;
+                }
+                new_entries[idx] = (g, ek);
+            }
+        }
+        self.entries = new_entries;
+        self.mask = new_mask;
+    }
+
+    /// Record `token` in the current tick. Returns `true` if newly inserted, `false` if duplicate.
+    #[inline]
+    pub fn insert(&mut self, token: &[u8; 16]) -> bool {
+        if (self.len_in_tick + 1) * 2 > self.entries.len() {
+            self.grow();
+        }
+        let key = Self::token_key(token);
+        let mut idx = Self::bucket(key, self.mask);
+        loop {
+            let (eg, ek) = self.entries[idx];
+            if eg != self.generation {
+                self.entries[idx] = (self.generation, key);
+                self.len_in_tick += 1;
+                return true;
+            }
+            if ek == key {
+                return false;
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+
+    pub fn len_in_tick(&self) -> usize {
+        self.len_in_tick
+    }
+}
+
+// ============================================================================
+// Relay State (0 B Per-Flow RAM; 64 B Rotating SV_e, SV_{e-1})
+// ============================================================================
+
+/// A HORNET relay holding a static Ristretto255 identity keypair and rotating local symmetric
+/// keys `(sv_current, sv_prev)` (`64 B` total symmetric state, `0 B` per-flow RAM!).
+#[derive(Clone)]
+pub struct RelayNode {
+    pub id: u32,
+    sk: Scalar,
+    pub pk: RistrettoPoint,
+    /// Current epoch local secret key `SV_e` sealing/opening `FSHeader` segments.
+    sv_current: [u8; 32],
+    /// Previous epoch local secret key `SV_{e-1}` accepted during epoch rollover grace.
+    sv_prev: [u8; 32],
+}
+
+impl Drop for RelayNode {
+    fn drop(&mut self) {
+        self.sv_current.zeroize();
+        self.sv_prev.zeroize();
+    }
+}
+
+impl RelayNode {
+    /// Generate a fresh relay with OS-random Ristretto255 keypair and rotating `SV_e, SV_{e-1}`.
+    pub fn new(id: u32) -> Self {
+        let mut rng = OsRng;
+        let sk = Scalar::random(&mut rng);
+        let pk = sk * RISTRETTO_BASEPOINT_POINT;
+        let mut sv_current = [0u8; 32];
+        let mut sv_prev = [0u8; 32];
+        rng.fill_bytes(&mut sv_current);
+        rng.fill_bytes(&mut sv_prev);
+        Self {
+            id,
+            sk,
+            pk,
+            sv_current,
+            sv_prev,
+        }
+    }
+
+    /// Rotate `SV`: moves `SV_e -> SV_{e-1}` and draws a fresh `SV_{e+1}` (`64 B` total state).
+    pub fn rotate_sv(&mut self) {
+        self.sv_prev = self.sv_current;
+        OsRng.fill_bytes(&mut self.sv_current);
+    }
+
+    /// Total local symmetric key bytes retained across all flows (`64 B`).
+    pub const fn symmetric_state_bytes() -> usize {
+        64
+    }
+
+    #[inline]
+    fn fs_aad(&self, dir: u8) -> [u8; 16] {
+        let mut aad = [0u8; 16];
+        aad[0..11].copy_from_slice(b"DRGHOR01/FS");
+        aad[11] = dir;
+        aad[12..16].copy_from_slice(&self.id.to_le_bytes());
+        aad
+    }
+
+    fn seal_fs(&self, fs_pt: &[u8; FS_PT_LEN], dir: u8) -> [u8; FS_SEALED_LEN] {
+        let mut nonce_bytes = [0u8; 12];
+        OsRng.fill_bytes(&mut nonce_bytes);
+        let mut buf = *fs_pt;
+        let cipher = ChaCha20Poly1305::new((&self.sv_current).into());
+        let aad = self.fs_aad(dir);
+        let tag = cipher
+            .encrypt_in_place_detached(Nonce::from_slice(&nonce_bytes), &aad, &mut buf)
+            .expect("seal_fs");
+        let mut out = [0u8; FS_SEALED_LEN];
+        out[..12].copy_from_slice(&nonce_bytes);
+        out[12..12 + FS_PT_LEN].copy_from_slice(&buf);
+        out[12 + FS_PT_LEN..].copy_from_slice(tag.as_slice());
+        out
+    }
+
+    fn open_fs(&self, sealed: &[u8], dir: u8) -> Result<FsPlain, HornetError> {
+        if sealed.len() != FS_SEALED_LEN {
+            return Err(HornetError::FsLengthMismatch);
+        }
+        let nonce = Nonce::from_slice(&sealed[..12]);
+        let tag = Tag::from_slice(&sealed[12 + FS_PT_LEN..]);
+        let aad = self.fs_aad(dir);
+
+        // Try current SV_e first; fall back to SV_{e-1} during epoch rollover grace.
+        for key in [&self.sv_current, &self.sv_prev] {
+            let mut buf = [0u8; FS_PT_LEN];
+            buf.copy_from_slice(&sealed[12..12 + FS_PT_LEN]);
+            let cipher = ChaCha20Poly1305::new(key.into());
+            if cipher
+                .decrypt_in_place_detached(nonce, &aad, &mut buf, tag)
+                .is_ok()
+            {
+                return Ok(FsPlain::decode(&buf));
+            }
+        }
+        Err(HornetError::FsAuthFailed)
+    }
+
+    /// Mint a single-hop sealed forward `FSHeader` + symmetric key for cover-frame injection.
+    /// Used by honest middle relay `R_2` (which obtains cover tokens from `R_3` at epoch setup)
+    /// so injected cover frames pass `R_3`'s AEAD check identically to real cohort frames.
+    pub fn issue_cover_fs_fwd(
+        &self,
+        cohort_id: u32,
+        t_start: u32,
+        t_end: u32,
+        next_hop_id: u32,
+    ) -> Result<([u8; 32], [u8; FS_SEALED_LEN]), HornetError> {
+        if t_end <= t_start {
+            return Err(HornetError::InvalidTickRange { t_start, t_end });
+        }
+        let mut k_cover = [0u8; 32];
+        let mut slot_token_id = [0u8; 16];
+        OsRng.fill_bytes(&mut k_cover);
+        OsRng.fill_bytes(&mut slot_token_id);
+        let fs = FsPlain {
+            k_i: k_cover,
+            slot_token_id,
+            cohort_id,
+            t_start,
+            t_end,
+            next_hop_id,
+        };
+        let sealed = self.seal_fs(&fs.encode(), 0);
+        Ok((k_cover, sealed))
+    }
+
+    /// Process 1 hop of the 3-hop Ristretto255 Sphinx setup packet without an EpochPass.
+    pub fn process_sphinx_setup(
+        &self,
+        alpha_bytes: &[u8; 32],
+        enc_meta: &[u8],
+    ) -> Result<SphinxHopOutput, HornetError> {
+        self.process_sphinx_setup_inner(alpha_bytes, enc_meta, None)
+    }
+
+    /// Process 1 hop of the 3-hop Ristretto255 Sphinx setup packet, requiring and verifying a
+    /// relay-bound Mode A `DRGSTMP1` [`EpochPass`] whose `authorized_ticks >= t_end - t_start`.
+    pub fn process_sphinx_setup_with_pass(
+        &self,
+        alpha_bytes: &[u8; 32],
+        enc_meta: &[u8],
+        verifier: &mut RelayStampVerifier,
+    ) -> Result<SphinxHopOutput, HornetError> {
+        self.process_sphinx_setup_inner(alpha_bytes, enc_meta, Some(verifier))
+    }
+
+    fn process_sphinx_setup_inner(
+        &self,
+        alpha_bytes: &[u8; 32],
+        enc_meta: &[u8],
+        verifier: Option<&mut RelayStampVerifier>,
+    ) -> Result<SphinxHopOutput, HornetError> {
+        let alpha = CompressedRistretto(*alpha_bytes)
+            .decompress()
+            .ok_or(HornetError::InvalidAlphaPoint)?;
+        if alpha.is_identity() {
+            return Err(HornetError::InvalidAlphaPoint);
+        }
+        let shared = self.sk * alpha;
+        let k_i = derive_setup_key(&shared, alpha_bytes);
+        let blind = derive_blind_scalar(alpha_bytes, &shared);
+        let next_alpha = (blind * alpha).compress().to_bytes();
+
+        if enc_meta.len() < 12 + SETUP_META_LEN + 16 {
+            return Err(HornetError::SetupMetaTruncated);
+        }
+        let nonce = Nonce::from_slice(&enc_meta[..12]);
+        let mut pt = enc_meta[12..enc_meta.len() - 16].to_vec();
+        let tag = Tag::from_slice(&enc_meta[enc_meta.len() - 16..]);
+        let cipher = ChaCha20Poly1305::new((&k_i).into());
+        let aad = setup_aad(b"DRGHOR01/SETUP", self.id);
+        cipher
+            .decrypt_in_place_detached(nonce, &aad, &mut pt, tag)
+            .map_err(|_| HornetError::SetupMetaAuthFailed)?;
+
+        let meta = SetupMeta::decode(&pt[..SETUP_META_LEN])?;
+        if meta.t_end <= meta.t_start {
+            return Err(HornetError::InvalidTickRange {
+                t_start: meta.t_start,
+                t_end: meta.t_end,
+            });
+        }
+        let requested_ticks = meta.t_end - meta.t_start;
+
+        // Enforce Mode A EpochPass tick-cap if a stamp verifier is attached.
+        let rest = &pt[SETUP_META_LEN..];
+        if let Some(v) = verifier {
+            if rest.len() != EPOCH_PASS_WIRE_BYTES {
+                return Err(HornetError::MissingEpochPass);
+            }
+            let pass = EpochPass::from_bytes(rest)?;
+            v.verify_and_spend_epoch_pass(&pass, requested_ticks)?;
+        } else if !rest.is_empty() && rest.len() != EPOCH_PASS_WIRE_BYTES {
+            return Err(HornetError::SetupMetaTruncated);
+        }
+
+        let mut slot_token_id = [0u8; 16];
+        OsRng.fill_bytes(&mut slot_token_id);
+
+        let fs_fwd = FsPlain {
+            k_i,
+            slot_token_id,
+            cohort_id: meta.cohort_id,
+            t_start: meta.t_start,
+            t_end: meta.t_end,
+            next_hop_id: meta.next_hop_id,
+        };
+        let fs_bwd = FsPlain {
+            k_i,
+            slot_token_id,
+            cohort_id: meta.cohort_id,
+            t_start: meta.t_start,
+            t_end: meta.t_end,
+            next_hop_id: meta.prev_hop_id,
+        };
+        let sealed_fwd = self.seal_fs(&fs_fwd.encode(), 0);
+        let sealed_bwd = self.seal_fs(&fs_bwd.encode(), 1);
+
+        // Encrypt (fs_fwd || fs_bwd) back to Alice under k_i so setup replies stay confidential.
+        let mut reply_nonce = [0u8; 12];
+        OsRng.fill_bytes(&mut reply_nonce);
+        let mut reply_pt = [0u8; 2 * FS_SEALED_LEN];
+        reply_pt[..FS_SEALED_LEN].copy_from_slice(&sealed_fwd);
+        reply_pt[FS_SEALED_LEN..].copy_from_slice(&sealed_bwd);
+        let reply_aad = setup_aad(b"DRGHOR01/REPLY", self.id);
+        let reply_tag = cipher
+            .encrypt_in_place_detached(Nonce::from_slice(&reply_nonce), &reply_aad, &mut reply_pt)
+            .expect("seal setup reply");
+        let mut encrypted_reply = [0u8; SETUP_REPLY_SEALED_LEN];
+        encrypted_reply[..12].copy_from_slice(&reply_nonce);
+        encrypted_reply[12..12 + 2 * FS_SEALED_LEN].copy_from_slice(&reply_pt);
+        encrypted_reply[12 + 2 * FS_SEALED_LEN..].copy_from_slice(reply_tag.as_slice());
+
+        Ok(SphinxHopOutput {
+            next_alpha,
+            encrypted_reply,
+            meta,
+        })
+    }
+
+    /// Process one forward packet in place (allocates a temporary scratch buffer).
+    #[inline]
+    pub fn process_forward_in_place(
+        &self,
+        pkt: &mut ForwardPacket,
+        tick_seen: &mut TickDedupSet,
+    ) -> Result<u32, HornetError> {
+        let mut work = Vec::with_capacity((FWD_AHDR_LEN - FWD_SLOT_LEN) + pkt.payload.len());
+        self.process_forward_scratch(pkt, tick_seen, &mut work)
+    }
+
+    /// Zero-allocation relay hot-loop forward unwrap with RFC 8439 Poly1305 active-tagging check.
+    ///
+    /// Security invariants enforced in strict order:
+    /// 1. Open local `FS_i` (`SV_e` or `SV_{e-1}`) -> `(k_i, slot_token_id, cohort_id, t_start, t_end, next_hop_id)`.
+    /// 2. Check `pkt.cohort_id == cohort_id`, `t_start <= tick_id < t_end`, and that `slot_token_id`
+    ///    was not already used in this tick.
+    /// 3. Verify RFC 8439 Poly1305 tag `tau_i` over `[AHDR[112..336] || payload]` with AAD binding
+    ///    `(dir=0, tick_id, cohort_id, flags)`. Any 1-bit tamper rejects BEFORE inserting into `tick_seen`!
+    /// 4. Insert `slot_token_id` into `tick_seen`, shift `AHDR` left, append deterministic `pad_i`,
+    ///    and chain `iv <- BLAKE3_keyed(k_i, "IV" || iv)[..12]`.
+    #[inline]
+    pub fn process_forward_scratch(
+        &self,
+        pkt: &mut ForwardPacket,
+        tick_seen: &mut TickDedupSet,
+        work: &mut Vec<u8>,
+    ) -> Result<u32, HornetError> {
+        let fs = self.open_fs(&pkt.ahdr[..FS_SEALED_LEN], 0)?;
+        if pkt.cohort_id != fs.cohort_id {
+            return Err(HornetError::CohortMismatch {
+                have: pkt.cohort_id,
+                want: fs.cohort_id,
+            });
+        }
+        if pkt.tick_id < fs.t_start as u64 || pkt.tick_id >= fs.t_end as u64 {
+            return Err(HornetError::TickOutOfRange {
+                tick: pkt.tick_id,
+                t_start: fs.t_start,
+                t_end: fs.t_end,
+            });
+        }
+        if tick_seen.contains(&fs.slot_token_id) {
+            return Err(HornetError::DuplicateSlotInTick);
+        }
+
+        let tag_bytes: [u8; 16] = pkt.ahdr[FS_SEALED_LEN..FS_SEALED_LEN + 16]
+            .try_into()
+            .unwrap();
+        let flags: [u8; 4] = pkt.ahdr[FS_SEALED_LEN + 16..FWD_SLOT_LEN]
+            .try_into()
+            .unwrap();
+        let nonce = fwd_nonce(pkt.tick_id, &pkt.iv);
+        let aad = packet_aad(0, pkt.tick_id, pkt.cohort_id, flags);
+
+        let rest_len = FWD_AHDR_LEN - FWD_SLOT_LEN; // 224 B
+        work.clear();
+        work.extend_from_slice(&pkt.ahdr[FWD_SLOT_LEN..]);
+        work.extend_from_slice(&pkt.payload);
+
+        let cipher = ChaCha20Poly1305::new((&fs.k_i).into());
+        cipher
+            .decrypt_in_place_detached(
+                Nonce::from_slice(&nonce),
+                &aad,
+                work,
+                Tag::from_slice(&tag_bytes),
+            )
+            .map_err(|_| HornetError::ActiveTaggingRejected)?;
+
+        // Only burn the slot's per-tick dedup token AFTER authenticating the hop AEAD tag!
+        if !tick_seen.insert(&fs.slot_token_id) {
+            return Err(HornetError::DuplicateSlotInTick);
+        }
+
+        let pad = prg_pad_112(&fs.k_i, pkt.tick_id, &pkt.iv);
+        pkt.ahdr[..rest_len].copy_from_slice(&work[..rest_len]);
+        pkt.ahdr[rest_len..].copy_from_slice(&pad);
+        pkt.payload.copy_from_slice(&work[rest_len..]);
+        pkt.iv = derive_next_iv(&fs.k_i, &pkt.iv);
+
+        Ok(fs.next_hop_id)
+    }
+
+    /// Process one backward `SURB-AHDR` return frame in place (`W -> R_3 -> R_2 -> R_1 -> Client`).
+    #[inline]
+    pub fn process_backward_in_place(&self, pkt: &mut BackwardPacket) -> Result<u32, HornetError> {
+        let fs = self.open_fs(&pkt.ahdr[..FS_SEALED_LEN], 1)?;
+        if pkt.cohort_id != fs.cohort_id {
+            return Err(HornetError::CohortMismatch {
+                have: pkt.cohort_id,
+                want: fs.cohort_id,
+            });
+        }
+        if pkt.tick_id < fs.t_start as u64 || pkt.tick_id >= fs.t_end as u64 {
+            return Err(HornetError::TickOutOfRange {
+                tick: pkt.tick_id,
+                t_start: fs.t_start,
+                t_end: fs.t_end,
+            });
+        }
+        let nonce = bwd_nonce(pkt.tick_id, &pkt.iv);
+        let mut cipher = ChaCha20::new((&fs.k_i).into(), (&nonce).into());
+        cipher.apply_keystream(&mut pkt.ahdr[BWD_SLOT_LEN..]);
+        cipher.apply_keystream(&mut pkt.payload);
+
+        let rest_len = BWD_AHDR_LEN - BWD_SLOT_LEN; // 192 B
+        pkt.ahdr.copy_within(BWD_SLOT_LEN.., 0);
+        let pad = prg_pad_96(&fs.k_i, pkt.tick_id, &pkt.iv);
+        pkt.ahdr[rest_len..].copy_from_slice(&pad);
+        pkt.iv = derive_next_iv(&fs.k_i, &pkt.iv);
+        Ok(fs.next_hop_id)
+    }
+}
+
+/// Output produced by one relay hop during 1-RTT Sphinx setup.
+#[derive(Clone, Debug)]
+pub struct SphinxHopOutput {
+    pub next_alpha: [u8; 32],
+    pub encrypted_reply: [u8; SETUP_REPLY_SEALED_LEN],
+    pub meta: SetupMeta,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FsPlain {
+    k_i: [u8; 32],
+    slot_token_id: [u8; 16],
+    cohort_id: u32,
+    t_start: u32,
+    t_end: u32,
+    next_hop_id: u32,
+}
+
+impl FsPlain {
+    fn encode(&self) -> [u8; FS_PT_LEN] {
+        let mut b = [0u8; FS_PT_LEN];
+        b[0..32].copy_from_slice(&self.k_i);
+        b[32..48].copy_from_slice(&self.slot_token_id);
+        b[48..52].copy_from_slice(&self.cohort_id.to_le_bytes());
+        b[52..56].copy_from_slice(&self.t_start.to_le_bytes());
+        b[56..60].copy_from_slice(&self.t_end.to_le_bytes());
+        b[60..64].copy_from_slice(&self.next_hop_id.to_le_bytes());
+        b
+    }
+
+    fn decode(b: &[u8; FS_PT_LEN]) -> Self {
+        Self {
+            k_i: b[0..32].try_into().unwrap(),
+            slot_token_id: b[32..48].try_into().unwrap(),
+            cohort_id: u32::from_le_bytes(b[48..52].try_into().unwrap()),
+            t_start: u32::from_le_bytes(b[52..56].try_into().unwrap()),
+            t_end: u32::from_le_bytes(b[56..60].try_into().unwrap()),
+            next_hop_id: u32::from_le_bytes(b[60..64].try_into().unwrap()),
+        }
+    }
+}
+
+/// Routing and epoch metadata sealed inside each hop's Sphinx setup envelope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SetupMeta {
+    pub cohort_id: u32,
+    pub t_start: u32,
+    pub t_end: u32,
+    pub next_hop_id: u32,
+    pub prev_hop_id: u32,
+}
+
+impl SetupMeta {
+    fn encode(&self) -> [u8; SETUP_META_LEN] {
+        let mut b = [0u8; SETUP_META_LEN];
+        b[0..4].copy_from_slice(&self.cohort_id.to_le_bytes());
+        b[4..8].copy_from_slice(&self.t_start.to_le_bytes());
+        b[8..12].copy_from_slice(&self.t_end.to_le_bytes());
+        b[12..16].copy_from_slice(&self.next_hop_id.to_le_bytes());
+        b[16..20].copy_from_slice(&self.prev_hop_id.to_le_bytes());
+        b
+    }
+
+    fn decode(b: &[u8]) -> Result<Self, HornetError> {
+        if b.len() != SETUP_META_LEN {
+            return Err(HornetError::SetupMetaTruncated);
+        }
+        Ok(Self {
+            cohort_id: u32::from_le_bytes(b[0..4].try_into().unwrap()),
+            t_start: u32::from_le_bytes(b[4..8].try_into().unwrap()),
+            t_end: u32::from_le_bytes(b[8..12].try_into().unwrap()),
+            next_hop_id: u32::from_le_bytes(b[12..16].try_into().unwrap()),
+            prev_hop_id: u32::from_le_bytes(b[16..20].try_into().unwrap()),
+        })
+    }
+}
+
+/// Forward onion packet (`360 B` header + fixed-size cell payload).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForwardPacket {
+    pub tick_id: u64,
+    pub cohort_id: u32,
+    pub iv: [u8; 12],
+    pub ahdr: [u8; FWD_AHDR_LEN],
+    pub payload: Vec<u8>,
+}
+
+impl ForwardPacket {
+    pub fn to_wire(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(FWD_WIRE_HDR_LEN + self.payload.len());
+        out.extend_from_slice(&self.tick_id.to_le_bytes());
+        out.extend_from_slice(&self.cohort_id.to_le_bytes());
+        out.extend_from_slice(&self.iv);
+        out.extend_from_slice(&self.ahdr);
+        out.extend_from_slice(&self.payload);
+        out
+    }
+
+    pub fn from_wire(buf: &[u8]) -> Result<Self, HornetError> {
+        if buf.len() < FWD_WIRE_HDR_LEN {
+            return Err(HornetError::TruncatedWirePacket {
+                have: buf.len(),
+                min: FWD_WIRE_HDR_LEN,
+            });
+        }
+        Ok(Self {
+            tick_id: u64::from_le_bytes(buf[0..8].try_into().unwrap()),
+            cohort_id: u32::from_le_bytes(buf[8..12].try_into().unwrap()),
+            iv: buf[12..24].try_into().unwrap(),
+            ahdr: buf[24..24 + FWD_AHDR_LEN].try_into().unwrap(),
+            payload: buf[FWD_WIRE_HDR_LEN..].to_vec(),
+        })
+    }
+
+    /// Build a single-hop cover packet targeted directly at exit relay `R_3` using a cover
+    /// `(k_cover, fs_cover)` pair minted by `R_3`. Passes `R_3`'s `process_forward_scratch`
+    /// identically to real client frames (closing any drop-timing oracle on `R_1` tamper!).
+    pub fn build_exit_cover(
+        tick_id: u64,
+        cohort_id: u32,
+        k_cover: &[u8; 32],
+        fs_cover: &[u8; FS_SEALED_LEN],
+        cover_payload: &[u8],
+    ) -> Self {
+        let mut iv = [0u8; 12];
+        OsRng.fill_bytes(&mut iv);
+        let nonce = fwd_nonce(tick_id, &iv);
+        let flags = [0u8; 4];
+        let aad = packet_aad(0, tick_id, cohort_id, flags);
+
+        let rest_len = FWD_AHDR_LEN - FWD_SLOT_LEN; // 224 B
+        let mut work = vec![0u8; rest_len + cover_payload.len()];
+        OsRng.fill_bytes(&mut work[..rest_len]);
+        work[rest_len..].copy_from_slice(cover_payload);
+
+        let cipher = ChaCha20Poly1305::new(k_cover.into());
+        let tag = cipher
+            .encrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut work)
+            .expect("enc exit cover");
+
+        let mut ahdr = [0u8; FWD_AHDR_LEN];
+        ahdr[..FS_SEALED_LEN].copy_from_slice(fs_cover);
+        ahdr[FS_SEALED_LEN..FS_SEALED_LEN + 16].copy_from_slice(tag.as_slice());
+        ahdr[FS_SEALED_LEN + 16..FWD_SLOT_LEN].copy_from_slice(&flags);
+        ahdr[FWD_SLOT_LEN..].copy_from_slice(&work[..rest_len]);
+
+        Self {
+            tick_id,
+            cohort_id,
+            iv,
+            ahdr,
+            payload: work[rest_len..].to_vec(),
+        }
+    }
+}
+
+/// Backward `SURB-AHDR` return packet (`312 B` header + fixed-size cell payload).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackwardPacket {
+    pub tick_id: u64,
+    pub cohort_id: u32,
+    pub iv: [u8; 12],
+    pub ahdr: [u8; BWD_AHDR_LEN],
+    pub payload: Vec<u8>,
+}
+
+impl BackwardPacket {
+    pub fn to_wire(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(BWD_WIRE_HDR_LEN + self.payload.len());
+        out.extend_from_slice(&self.tick_id.to_le_bytes());
+        out.extend_from_slice(&self.cohort_id.to_le_bytes());
+        out.extend_from_slice(&self.iv);
+        out.extend_from_slice(&self.ahdr);
+        out.extend_from_slice(&self.payload);
+        out
+    }
+
+    pub fn from_wire(buf: &[u8]) -> Result<Self, HornetError> {
+        if buf.len() < BWD_WIRE_HDR_LEN {
+            return Err(HornetError::TruncatedWirePacket {
+                have: buf.len(),
+                min: BWD_WIRE_HDR_LEN,
+            });
+        }
+        Ok(Self {
+            tick_id: u64::from_le_bytes(buf[0..8].try_into().unwrap()),
+            cohort_id: u32::from_le_bytes(buf[8..12].try_into().unwrap()),
+            iv: buf[12..24].try_into().unwrap(),
+            ahdr: buf[24..24 + BWD_AHDR_LEN].try_into().unwrap(),
+            payload: buf[BWD_WIRE_HDR_LEN..].to_vec(),
+        })
+    }
+}
+
+/// Self-contained `SURB-AHDR` return envelope (`332 B`) embedded inside a forward request so a
+/// worker or dead-drop replica can seal and route its anonymous reply back to the client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SurbEnvelope {
+    pub ahdr_bwd: [u8; BWD_AHDR_LEN],
+    pub iv_2: [u8; 12],
+    pub reply_key: [u8; 32],
+}
+
+impl SurbEnvelope {
+    pub fn to_bytes(&self) -> [u8; SURB_ENVELOPE_LEN] {
+        let mut out = [0u8; SURB_ENVELOPE_LEN];
+        out[..BWD_AHDR_LEN].copy_from_slice(&self.ahdr_bwd);
+        out[BWD_AHDR_LEN..BWD_AHDR_LEN + 12].copy_from_slice(&self.iv_2);
+        out[BWD_AHDR_LEN + 12..].copy_from_slice(&self.reply_key);
+        out
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Result<Self, HornetError> {
+        if b.len() != SURB_ENVELOPE_LEN {
+            return Err(HornetError::TruncatedWirePacket {
+                have: b.len(),
+                min: SURB_ENVELOPE_LEN,
+            });
+        }
+        Ok(Self {
+            ahdr_bwd: b[..BWD_AHDR_LEN].try_into().unwrap(),
+            iv_2: b[BWD_AHDR_LEN..BWD_AHDR_LEN + 12].try_into().unwrap(),
+            reply_key: b[BWD_AHDR_LEN + 12..].try_into().unwrap(),
+        })
+    }
+
+    /// Seal `plaintext_reply` end-to-end under `reply_key` and wrap into a [`BackwardPacket`]
+    /// ready to be handed to exit relay `R_3`.
+    pub fn seal_reply(
+        &self,
+        tick_id: u64,
+        cohort_id: u32,
+        plaintext_reply: &[u8],
+    ) -> BackwardPacket {
+        let nonce = surb_e2e_nonce(tick_id, &self.iv_2);
+        let aad = surb_e2e_aad(tick_id, cohort_id);
+        let mut buf = plaintext_reply.to_vec();
+        let cipher = ChaCha20Poly1305::new((&self.reply_key).into());
+        let tag = cipher
+            .encrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut buf)
+            .expect("seal SURB E2E reply");
+        buf.extend_from_slice(tag.as_slice());
+        BackwardPacket {
+            tick_id,
+            cohort_id,
+            iv: self.iv_2,
+            ahdr: self.ahdr_bwd,
+            payload: buf,
+        }
+    }
+}
+
+/// Client-retained state for unwrapping one `SURB-AHDR` reply.
+#[derive(Clone)]
+pub struct SurbState {
+    pub tick_id: u64,
+    pub iv_2: [u8; 12],
+    reply_key: [u8; 32],
+}
+
+impl Drop for SurbState {
+    fn drop(&mut self) {
+        self.reply_key.zeroize();
+    }
+}
+
+/// Pending client Sphinx setup state waiting for the 3 relays' encrypted setup replies.
+pub struct PendingSphinxSetup {
+    pub cohort_id: u32,
+    pub t_start: u32,
+    pub t_end: u32,
+    pub relay_ids: [u32; HOPS],
+    pub alpha_0: [u8; 32],
+    pub enc_metas: [Vec<u8>; HOPS],
+    keys: [[u8; 32]; HOPS],
+}
+
+impl Drop for PendingSphinxSetup {
+    fn drop(&mut self) {
+        for k in &mut self.keys {
+            k.zeroize();
+        }
+    }
+}
+
+impl PendingSphinxSetup {
+    /// Finalize the 1-RTT Sphinx circuit from the 3 relays' encrypted setup replies.
+    pub fn finalize(
+        self,
+        replies: &[[u8; SETUP_REPLY_SEALED_LEN]; HOPS],
+    ) -> Result<ClientCircuit, HornetError> {
+        let mut fs_fwd = [[0u8; FS_SEALED_LEN]; HOPS];
+        let mut fs_bwd = [[0u8; FS_SEALED_LEN]; HOPS];
+        for i in 0..HOPS {
+            let enc = &replies[i];
+            let nonce = Nonce::from_slice(&enc[..12]);
+            let mut pt = [0u8; 2 * FS_SEALED_LEN];
+            pt.copy_from_slice(&enc[12..12 + 2 * FS_SEALED_LEN]);
+            let tag = Tag::from_slice(&enc[12 + 2 * FS_SEALED_LEN..]);
+            let cipher = ChaCha20Poly1305::new((&self.keys[i]).into());
+            let aad = setup_aad(b"DRGHOR01/REPLY", self.relay_ids[i]);
+            cipher
+                .decrypt_in_place_detached(nonce, &aad, &mut pt, tag)
+                .map_err(|_| HornetError::SetupReplyAuthFailed)?;
+            fs_fwd[i].copy_from_slice(&pt[..FS_SEALED_LEN]);
+            fs_bwd[i].copy_from_slice(&pt[FS_SEALED_LEN..]);
+        }
+        let mut worker_key = [0u8; 32];
+        OsRng.fill_bytes(&mut worker_key);
+        Ok(ClientCircuit {
+            cohort_id: self.cohort_id,
+            t_start: self.t_start,
+            t_end: self.t_end,
+            keys: self.keys,
+            fs_fwd,
+            fs_bwd,
+            worker_key,
+        })
+    }
+}
+
+/// Established 3-hop HORNET client circuit for an epoch `[t_start, t_end)`.
+#[derive(Clone)]
+pub struct ClientCircuit {
+    pub cohort_id: u32,
+    pub t_start: u32,
+    pub t_end: u32,
+    keys: [[u8; 32]; HOPS],
+    pub fs_fwd: [[u8; FS_SEALED_LEN]; HOPS],
+    pub fs_bwd: [[u8; FS_SEALED_LEN]; HOPS],
+    pub worker_key: [u8; 32],
+}
+
+impl Drop for ClientCircuit {
+    fn drop(&mut self) {
+        for k in &mut self.keys {
+            k.zeroize();
+        }
+        self.worker_key.zeroize();
+    }
+}
+
+impl ClientCircuit {
+    /// Construct a 1-RTT Ristretto255 Sphinx setup request for 3 relays' public keys, optionally
+    /// embedding one relay-bound Mode A `DRGSTMP1` [`EpochPass`] inside each hop's encrypted envelope.
+    pub fn build_sphinx_setup(
+        relay_ids: [u32; HOPS],
+        relay_pks: &[RistrettoPoint; HOPS],
+        worker_id: u32,
+        cohort_id: u32,
+        t_start: u32,
+        t_end: u32,
+        epoch_passes: Option<&[EpochPass; HOPS]>,
+    ) -> Result<PendingSphinxSetup, HornetError> {
+        if t_end <= t_start {
+            return Err(HornetError::InvalidTickRange { t_start, t_end });
+        }
+        let mut rng = OsRng;
+        let x = Scalar::random(&mut rng);
+        let mut x_run = x;
+        let mut alpha = (x * RISTRETTO_BASEPOINT_POINT).compress().to_bytes();
+        let alpha_0 = alpha;
+
+        let mut keys = [[0u8; 32]; HOPS];
+        let mut enc_metas: [Vec<u8>; HOPS] = Default::default();
+
+        for i in 0..HOPS {
+            let shared = x_run * relay_pks[i];
+            let k_i = derive_setup_key(&shared, &alpha);
+            keys[i] = k_i;
+            let blind = derive_blind_scalar(&alpha, &shared);
+            x_run *= blind;
+            alpha = (x_run * RISTRETTO_BASEPOINT_POINT).compress().to_bytes();
+
+            let next_hop_id = if i + 1 < HOPS {
+                relay_ids[i + 1]
+            } else {
+                worker_id
+            };
+            let prev_hop_id = if i == 0 { 0 } else { relay_ids[i - 1] };
+            let meta = SetupMeta {
+                cohort_id,
+                t_start,
+                t_end,
+                next_hop_id,
+                prev_hop_id,
+            };
+            let mut pt = Vec::with_capacity(
+                SETUP_META_LEN + if epoch_passes.is_some() { EPOCH_PASS_WIRE_BYTES } else { 0 },
+            );
+            pt.extend_from_slice(&meta.encode());
+            if let Some(passes) = epoch_passes {
+                pt.extend_from_slice(&passes[i].to_bytes());
+            }
+
+            let mut nonce = [0u8; 12];
+            rng.fill_bytes(&mut nonce);
+            let cipher = ChaCha20Poly1305::new((&k_i).into());
+            let aad = setup_aad(b"DRGHOR01/SETUP", relay_ids[i]);
+            let tag = cipher
+                .encrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut pt)
+                .expect("encrypt Sphinx setup meta");
+            let mut wire = Vec::with_capacity(12 + pt.len() + 16);
+            wire.extend_from_slice(&nonce);
+            wire.extend_from_slice(&pt);
+            wire.extend_from_slice(tag.as_slice());
+            enc_metas[i] = wire;
+        }
+
+        Ok(PendingSphinxSetup {
+            cohort_id,
+            t_start,
+            t_end,
+            relay_ids,
+            alpha_0,
+            enc_metas,
+            keys,
+        })
+    }
+
+    /// Complete 1-RTT Sphinx setup directly against 3 in-process [`RelayNode`]s (without stamps).
+    pub fn setup(
+        relays: &[RelayNode; HOPS],
+        worker_id: u32,
+        cohort_id: u32,
+        t_start: u32,
+        t_end: u32,
+    ) -> Result<Self, HornetError> {
+        let ids = [relays[0].id, relays[1].id, relays[2].id];
+        let pks = [relays[0].pk, relays[1].pk, relays[2].pk];
+        let pending = Self::build_sphinx_setup(ids, &pks, worker_id, cohort_id, t_start, t_end, None)?;
+        let mut cur_alpha = pending.alpha_0;
+        let mut replies = [[0u8; SETUP_REPLY_SEALED_LEN]; HOPS];
+        for i in 0..HOPS {
+            let out = relays[i].process_sphinx_setup(&cur_alpha, &pending.enc_metas[i])?;
+            cur_alpha = out.next_alpha;
+            replies[i] = out.encrypted_reply;
+        }
+        pending.finalize(&replies)
+    }
+
+    /// Complete 1-RTT Sphinx setup with per-hop Mode A `DRGSTMP1` [`EpochPass`] verification.
+    pub fn setup_with_epoch_passes(
+        relays: &[RelayNode; HOPS],
+        verifiers: &mut [&mut RelayStampVerifier; HOPS],
+        passes: &[EpochPass; HOPS],
+        worker_id: u32,
+        cohort_id: u32,
+        t_start: u32,
+        t_end: u32,
+    ) -> Result<Self, HornetError> {
+        let ids = [relays[0].id, relays[1].id, relays[2].id];
+        let pks = [relays[0].pk, relays[1].pk, relays[2].pk];
+        let pending = Self::build_sphinx_setup(
+            ids,
+            &pks,
+            worker_id,
+            cohort_id,
+            t_start,
+            t_end,
+            Some(passes),
+        )?;
+        let mut cur_alpha = pending.alpha_0;
+        let mut replies = [[0u8; SETUP_REPLY_SEALED_LEN]; HOPS];
+        for i in 0..HOPS {
+            let out = relays[i].process_sphinx_setup_with_pass(
+                &cur_alpha,
+                &pending.enc_metas[i],
+                verifiers[i],
+            )?;
+            cur_alpha = out.next_alpha;
+            replies[i] = out.encrypted_reply;
+        }
+        pending.finalize(&replies)
+    }
+
+    /// Build a 3-hop active-tagging-immune forward packet for `tick_id`.
+    /// Precomputes RFC 8439 Poly1305 padding backwards so every hop verifies standard AEAD.
+    pub fn build_forward(&self, tick_id: u64, payload_final: &[u8]) -> ForwardPacket {
+        let mut iv_0 = [0u8; 12];
+        OsRng.fill_bytes(&mut iv_0);
+        let iv_1 = derive_next_iv(&self.keys[0], &iv_0);
+        let iv_2 = derive_next_iv(&self.keys[1], &iv_1);
+
+        let n0 = fwd_nonce(tick_id, &iv_0);
+        let n1 = fwd_nonce(tick_id, &iv_1);
+        let n2 = fwd_nonce(tick_id, &iv_2);
+        let flags = [0u8; 4];
+        let aad = packet_aad(0, tick_id, self.cohort_id, flags);
+
+        let pad_0 = prg_pad_112(&self.keys[0], tick_id, &iv_0);
+        let pad_1 = prg_pad_112(&self.keys[1], tick_id, &iv_1);
+
+        let mut pad_0_dec = pad_0;
+        chacha_aead_ks(&self.keys[1], &n1, 112, &mut pad_0_dec);
+
+        // Layer 2 (R_3)
+        let mut pt2 = Vec::with_capacity(224 + payload_final.len());
+        let mut p0_pre = pad_0_dec;
+        chacha_aead_ks(&self.keys[2], &n2, 0, &mut p0_pre);
+        let mut p1_pre = pad_1;
+        chacha_aead_ks(&self.keys[2], &n2, 112, &mut p1_pre);
+        pt2.extend_from_slice(&p0_pre);
+        pt2.extend_from_slice(&p1_pre);
+        pt2.extend_from_slice(payload_final);
+
+        let c2 = ChaCha20Poly1305::new((&self.keys[2]).into());
+        let tau_2 = c2
+            .encrypt_in_place_detached(Nonce::from_slice(&n2), &aad, &mut pt2)
+            .expect("enc L2");
+        let ct_2 = &pt2[224..];
+
+        let mut slot_2 = [0u8; FWD_SLOT_LEN];
+        slot_2[..FS_SEALED_LEN].copy_from_slice(&self.fs_fwd[2]);
+        slot_2[FS_SEALED_LEN..FS_SEALED_LEN + 16].copy_from_slice(tau_2.as_slice());
+        slot_2[FS_SEALED_LEN + 16..].copy_from_slice(&flags);
+
+        // Layer 1 (R_2)
+        let mut pt1 = Vec::with_capacity(224 + payload_final.len());
+        pt1.extend_from_slice(&slot_2);
+        pt1.extend_from_slice(&pad_0_dec);
+        pt1.extend_from_slice(ct_2);
+
+        let c1 = ChaCha20Poly1305::new((&self.keys[1]).into());
+        let tau_1 = c1
+            .encrypt_in_place_detached(Nonce::from_slice(&n1), &aad, &mut pt1)
+            .expect("enc L1");
+        let enc_slot_2 = &pt1[0..112];
+        let ct_1 = &pt1[224..];
+
+        let mut slot_1 = [0u8; FWD_SLOT_LEN];
+        slot_1[..FS_SEALED_LEN].copy_from_slice(&self.fs_fwd[1]);
+        slot_1[FS_SEALED_LEN..FS_SEALED_LEN + 16].copy_from_slice(tau_1.as_slice());
+        slot_1[FS_SEALED_LEN + 16..].copy_from_slice(&flags);
+
+        // Layer 0 (R_1)
+        let mut pt0 = Vec::with_capacity(224 + payload_final.len());
+        pt0.extend_from_slice(&slot_1);
+        pt0.extend_from_slice(enc_slot_2);
+        pt0.extend_from_slice(ct_1);
+
+        let c0 = ChaCha20Poly1305::new((&self.keys[0]).into());
+        let tau_0 = c0
+            .encrypt_in_place_detached(Nonce::from_slice(&n0), &aad, &mut pt0)
+            .expect("enc L0");
+
+        let mut ahdr = [0u8; FWD_AHDR_LEN];
+        ahdr[..FS_SEALED_LEN].copy_from_slice(&self.fs_fwd[0]);
+        ahdr[FS_SEALED_LEN..FS_SEALED_LEN + 16].copy_from_slice(tau_0.as_slice());
+        ahdr[FS_SEALED_LEN + 16..FWD_SLOT_LEN].copy_from_slice(&flags);
+        ahdr[FWD_SLOT_LEN..].copy_from_slice(&pt0[..224]);
+
+        ForwardPacket {
+            tick_id,
+            cohort_id: self.cohort_id,
+            iv: iv_0,
+            ahdr,
+            payload: pt0[224..].to_vec(),
+        }
+    }
+
+    /// Build a raw `288 B` `SURB-AHDR` return onion header and its starting IV `iv_2`.
+    pub fn build_surb(&self, tick_id: u64) -> ([u8; BWD_AHDR_LEN], [u8; 12]) {
+        let mut iv_2 = [0u8; 12];
+        OsRng.fill_bytes(&mut iv_2);
+        let iv_1 = derive_next_iv(&self.keys[2], &iv_2);
+
+        let n2 = bwd_nonce(tick_id, &iv_2);
+        let n1 = bwd_nonce(tick_id, &iv_1);
+
+        let mut slot0_for_r1 = [0u8; BWD_SLOT_LEN];
+        slot0_for_r1[..FS_SEALED_LEN].copy_from_slice(&self.fs_bwd[0]);
+        {
+            let mut c1 = ChaCha20::new((&self.keys[1]).into(), (&n1).into());
+            c1.apply_keystream(&mut slot0_for_r1);
+        }
+
+        let mut rest_for_r2 = [0u8; 2 * BWD_SLOT_LEN];
+        rest_for_r2[..FS_SEALED_LEN].copy_from_slice(&self.fs_bwd[1]);
+        rest_for_r2[BWD_SLOT_LEN..].copy_from_slice(&slot0_for_r1);
+        {
+            let mut c2 = ChaCha20::new((&self.keys[2]).into(), (&n2).into());
+            c2.apply_keystream(&mut rest_for_r2);
+        }
+
+        let mut ahdr = [0u8; BWD_AHDR_LEN];
+        ahdr[..FS_SEALED_LEN].copy_from_slice(&self.fs_bwd[2]);
+        ahdr[BWD_SLOT_LEN..].copy_from_slice(&rest_for_r2);
+        (ahdr, iv_2)
+    }
+
+    /// Build a self-contained [`SurbEnvelope`] (`332 B`) with a fresh ephemeral end-to-end
+    /// `ChaCha20-Poly1305` reply key and return `(envelope_for_worker, local_state)`.
+    pub fn build_surb_envelope(&self, tick_id: u64) -> (SurbEnvelope, SurbState) {
+        let (ahdr_bwd, iv_2) = self.build_surb(tick_id);
+        let mut reply_key = [0u8; 32];
+        OsRng.fill_bytes(&mut reply_key);
+        let env = SurbEnvelope {
+            ahdr_bwd,
+            iv_2,
+            reply_key,
+        };
+        let state = SurbState {
+            tick_id,
+            iv_2,
+            reply_key,
+        };
+        (env, state)
+    }
+
+    /// Strip the 3 backward relay ChaCha20 layers from a raw `BackwardPacket` payload in place.
+    pub fn unwrap_backward_raw(&self, tick_id: u64, iv_start: [u8; 12], payload: &mut [u8]) {
+        let iv_2 = iv_start;
+        let iv_1 = derive_next_iv(&self.keys[2], &iv_2);
+        let iv_0 = derive_next_iv(&self.keys[1], &iv_1);
+        for (k, iv) in [
+            (&self.keys[0], iv_0),
+            (&self.keys[1], iv_1),
+            (&self.keys[2], iv_2),
+        ] {
+            let n = bwd_nonce(tick_id, &iv);
+            let mut c = ChaCha20::new(k.into(), (&n).into());
+            c.seek(192u32);
+            c.apply_keystream(payload);
+        }
+    }
+
+    /// Strip the 3 backward relay layers AND verify + decrypt the worker's end-to-end AEAD reply.
+    pub fn open_surb_reply(
+        &self,
+        state: &SurbState,
+        bwd: &BackwardPacket,
+    ) -> Result<Vec<u8>, HornetError> {
+        if bwd.tick_id != state.tick_id || bwd.cohort_id != self.cohort_id {
+            return Err(HornetError::SurbReplyAuthFailed);
+        }
+        if bwd.payload.len() < SURB_E2E_TAG_LEN {
+            return Err(HornetError::SurbReplyAuthFailed);
+        }
+        let mut buf = bwd.payload.clone();
+        self.unwrap_backward_raw(state.tick_id, state.iv_2, &mut buf);
+        let split = buf.len() - SURB_E2E_TAG_LEN;
+        let tag = *Tag::from_slice(&buf[split..]);
+        buf.truncate(split);
+        let nonce = surb_e2e_nonce(state.tick_id, &state.iv_2);
+        let aad = surb_e2e_aad(state.tick_id, self.cohort_id);
+        let cipher = ChaCha20Poly1305::new((&state.reply_key).into());
+        cipher
+            .decrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut buf, &tag)
+            .map_err(|_| HornetError::SurbReplyAuthFailed)?;
+        Ok(buf)
+    }
+}
+
+// ============================================================================
+// KDF, Nonce Derivation & RFC 8439 Keystream Helpers
+// ============================================================================
+
+fn derive_setup_key(shared: &RistrettoPoint, alpha: &[u8; 32]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"DRGHOR01/SETUP_KEY");
+    h.update(shared.compress().as_bytes());
+    h.update(alpha);
+    *h.finalize().as_bytes()
+}
+
+fn derive_blind_scalar(alpha: &[u8; 32], shared: &RistrettoPoint) -> Scalar {
+    let mut h = blake3::Hasher::new();
+    h.update(b"DRGHOR01/BLIND");
+    h.update(alpha);
+    h.update(shared.compress().as_bytes());
+    let mut wide = [0u8; 64];
+    h.finalize_xof().fill(&mut wide);
+    Scalar::from_bytes_mod_order_wide(&wide)
+}
+
+#[inline]
+fn setup_aad(tag: &[u8; 14], relay_id: u32) -> [u8; 18] {
+    let mut out = [0u8; 18];
+    out[..14].copy_from_slice(tag);
+    out[14..18].copy_from_slice(&relay_id.to_le_bytes());
+    out
+}
+
+#[inline]
+fn derive_next_iv(k: &[u8; 32], iv: &[u8; 12]) -> [u8; 12] {
+    let mut h = blake3::Hasher::new_keyed(k);
+    h.update(b"IV");
+    h.update(iv);
+    let out = h.finalize();
+    out.as_bytes()[..12].try_into().unwrap()
+}
+
+#[inline]
+fn fwd_nonce(tick_id: u64, iv: &[u8; 12]) -> [u8; 12] {
+    let mut n = *iv;
+    let tb = tick_id.to_le_bytes();
+    for i in 0..8 {
+        n[i] ^= tb[i];
+    }
+    n[11] &= 0x7f;
+    n
+}
+
+#[inline]
+fn bwd_nonce(tick_id: u64, iv: &[u8; 12]) -> [u8; 12] {
+    let mut n = *iv;
+    let tb = tick_id.to_le_bytes();
+    for i in 0..8 {
+        n[i] ^= tb[i];
+    }
+    n[11] |= 0x80;
+    n
+}
+
+#[inline]
+fn surb_e2e_nonce(tick_id: u64, iv_2: &[u8; 12]) -> [u8; 12] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"DRGHOR01/SURB_E2E_NONCE");
+    h.update(&tick_id.to_le_bytes());
+    h.update(iv_2);
+    h.finalize().as_bytes()[..12].try_into().unwrap()
+}
+
+#[inline]
+fn surb_e2e_aad(tick_id: u64, cohort_id: u32) -> [u8; 28] {
+    let mut out = [0u8; 28];
+    out[..16].copy_from_slice(b"DRGHOR01/SURBE2E");
+    out[16..24].copy_from_slice(&tick_id.to_le_bytes());
+    out[24..28].copy_from_slice(&cohort_id.to_le_bytes());
+    out
+}
+
+#[inline]
+fn packet_aad(dir: u8, tick_id: u64, cohort_id: u32, flags: [u8; 4]) -> [u8; 17] {
+    let mut a = [0u8; 17];
+    a[0] = dir;
+    a[1..9].copy_from_slice(&tick_id.to_le_bytes());
+    a[9..13].copy_from_slice(&cohort_id.to_le_bytes());
+    a[13..17].copy_from_slice(&flags);
+    a
+}
+
+#[inline]
+fn prg_pad_112(k: &[u8; 32], tick_id: u64, iv: &[u8; 12]) -> [u8; FWD_SLOT_LEN] {
+    let mut h = blake3::Hasher::new_keyed(k);
+    h.update(b"PAD112");
+    h.update(&tick_id.to_le_bytes());
+    h.update(iv);
+    let mut out = [0u8; FWD_SLOT_LEN];
+    h.finalize_xof().fill(&mut out);
+    out
+}
+
+#[inline]
+fn prg_pad_96(k: &[u8; 32], tick_id: u64, iv: &[u8; 12]) -> [u8; BWD_SLOT_LEN] {
+    let mut h = blake3::Hasher::new_keyed(k);
+    h.update(b"PAD96");
+    h.update(&tick_id.to_le_bytes());
+    h.update(iv);
+    let mut out = [0u8; BWD_SLOT_LEN];
+    h.finalize_xof().fill(&mut out);
+    out
+}
+
+#[inline]
+fn chacha_aead_ks(k: &[u8; 32], nonce: &[u8; 12], byte_offset: u32, buf: &mut [u8]) {
+    let mut c = ChaCha20::new(k.into(), nonce.into());
+    // RFC 8439 ChaCha20-Poly1305 reserves block 0 (64 B) for the Poly1305 one-time key.
+    c.seek(64u32 + byte_offset);
+    c.apply_keystream(buf);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stamps::{BlindRsaMint, StampMsg, StampTier};
+
+    #[test]
+    fn three_hop_forward_backward_surb_and_sv_rotation() {
+        let mut relays = [RelayNode::new(1), RelayNode::new(2), RelayNode::new(3)];
+        let worker_id = 999u32;
+        let circuit = ClientCircuit::setup(&relays, worker_id, 42, 0, 1024).unwrap();
+
+        let msg: Vec<u8> = (0..4096).map(|i| ((i * 37) % 251) as u8).collect();
+        let mut pkt = circuit.build_forward(10, &msg);
+        let iv0 = pkt.iv;
+        let mut seen = [
+            TickDedupSet::with_capacity(64),
+            TickDedupSet::with_capacity(64),
+            TickDedupSet::with_capacity(64),
+        ];
+
+        assert_eq!(relays[0].process_forward_in_place(&mut pkt, &mut seen[0]).unwrap(), 2);
+        let iv1 = pkt.iv;
+        assert_ne!(iv0, iv1, "IV must unlink across hops");
+        assert_eq!(relays[1].process_forward_in_place(&mut pkt, &mut seen[1]).unwrap(), 3);
+        let iv2 = pkt.iv;
+        assert_ne!(iv1, iv2);
+        assert_eq!(relays[2].process_forward_in_place(&mut pkt, &mut seen[2]).unwrap(), worker_id);
+        assert_eq!(pkt.payload, msg);
+
+        // Rotate SV_e -> SV_{e-1} on all relays: existing circuit MUST still work during grace window!
+        for r in &mut relays {
+            r.rotate_sv();
+        }
+        let mut pkt_grace = circuit.build_forward(11, &msg);
+        for (i, r) in relays.iter().enumerate() {
+            seen[i].reset_tick();
+            r.process_forward_in_place(&mut pkt_grace, &mut seen[i]).unwrap();
+        }
+        assert_eq!(pkt_grace.payload, msg);
+
+        // A second SV rotation drops SV_{e-1}: old FS must now be rejected.
+        relays[0].rotate_sv();
+        let mut pkt_old = circuit.build_forward(12, &msg);
+        seen[0].reset_tick();
+        assert_eq!(
+            relays[0].process_forward_in_place(&mut pkt_old, &mut seen[0]),
+            Err(HornetError::FsAuthFailed)
+        );
+    }
+
+    #[test]
+    fn active_tagging_tamper_rejected_without_burning_slot_and_flood_rejected() {
+        let relays = [RelayNode::new(1), RelayNode::new(2), RelayNode::new(3)];
+        let circuit = ClientCircuit::setup(&relays, 999, 7, 10, 50).unwrap();
+        let msg = vec![0x55u8; 4096];
+
+        // 1-bit payload flip by colluding R_1 is caught deterministically at honest R_2
+        // AND does NOT burn Alice's slot_token_id for tick 15!
+        let mut tagged = circuit.build_forward(15, &msg);
+        let mut seen = [
+            TickDedupSet::with_capacity(32),
+            TickDedupSet::with_capacity(32),
+            TickDedupSet::with_capacity(32),
+        ];
+        relays[0].process_forward_in_place(&mut tagged, &mut seen[0]).unwrap();
+        tagged.payload[1337] ^= 0x01;
+        assert_eq!(
+            relays[1].process_forward_in_place(&mut tagged, &mut seen[1]),
+            Err(HornetError::ActiveTaggingRejected)
+        );
+        assert_eq!(seen[1].len_in_tick(), 0, "failed AEAD must not burn dedup token");
+
+        // 1-bit flags flip is ALSO caught by authenticated flags AAD.
+        let mut flag_flip = circuit.build_forward(15, &msg);
+        flag_flip.ahdr[FS_SEALED_LEN + 16] ^= 0x80;
+        let mut seen_f = TickDedupSet::with_capacity(32);
+        assert_eq!(
+            relays[0].process_forward_in_place(&mut flag_flip, &mut seen_f),
+            Err(HornetError::ActiveTaggingRejected)
+        );
+
+        // Honest packet at tick 15 STILL succeeds at R_2 (since tagged did not burn slot)!
+        let mut honest = circuit.build_forward(15, &msg);
+        let mut seen_r0_fresh = TickDedupSet::with_capacity(32);
+        relays[0].process_forward_in_place(&mut honest, &mut seen_r0_fresh).unwrap();
+        relays[1].process_forward_in_place(&mut honest, &mut seen[1]).unwrap();
+        relays[2].process_forward_in_place(&mut honest, &mut seen[2]).unwrap();
+        assert_eq!(honest.payload, msg);
+
+        // Same-tick duplicate slot flood MUST be rejected.
+        let mut flood = circuit.build_forward(15, &msg);
+        assert_eq!(
+            relays[0].process_forward_in_place(&mut flood, &mut seen_r0_fresh),
+            Err(HornetError::DuplicateSlotInTick)
+        );
+
+        // Out-of-range ticks (< t_start and >= t_end) rejected.
+        let mut early = circuit.build_forward(9, &msg);
+        let mut s_e = TickDedupSet::with_capacity(16);
+        assert!(matches!(
+            relays[0].process_forward_in_place(&mut early, &mut s_e),
+            Err(HornetError::TickOutOfRange { .. })
+        ));
+        let mut expired = circuit.build_forward(50, &msg);
+        assert!(matches!(
+            relays[0].process_forward_in_place(&mut expired, &mut s_e),
+            Err(HornetError::TickOutOfRange { .. })
+        ));
+    }
+
+    #[test]
+    fn surb_envelope_end_to_end_reply_and_tamper_rejection() {
+        let relays = [RelayNode::new(10), RelayNode::new(20), RelayNode::new(30)];
+        let circuit = ClientCircuit::setup(&relays, 999, 3, 0, 100).unwrap();
+        let (surb, state) = circuit.build_surb_envelope(12);
+        let surb_rt = SurbEnvelope::from_bytes(&surb.to_bytes()).unwrap();
+        assert_eq!(surb_rt.to_bytes().len(), SURB_ENVELOPE_LEN);
+
+        let reply_plain = b"private dead-drop slot payload".to_vec();
+        let mut bwd = surb_rt.seal_reply(12, 3, &reply_plain);
+        assert_eq!(relays[2].process_backward_in_place(&mut bwd).unwrap(), 20);
+        assert_eq!(relays[1].process_backward_in_place(&mut bwd).unwrap(), 10);
+        assert_eq!(relays[0].process_backward_in_place(&mut bwd).unwrap(), 0);
+
+        let got = circuit.open_surb_reply(&state, &bwd).unwrap();
+        assert_eq!(got, reply_plain);
+
+        // 1-bit tamper on return path caught by E2E Poly1305 tag!
+        let mut bad_bwd = bwd;
+        bad_bwd.payload[0] ^= 0x01;
+        assert_eq!(
+            circuit.open_surb_reply(&state, &bad_bwd),
+            Err(HornetError::SurbReplyAuthFailed)
+        );
+    }
+
+    #[test]
+    fn sphinx_setup_enforces_mode_a_epoch_passes() {
+        let mint = BlindRsaMint::keygen_from_seed([0x99u8; 32]);
+        let pk = mint.public_key().clone();
+        let relays = [RelayNode::new(1), RelayNode::new(2), RelayNode::new(3)];
+        let mut v0 = RelayStampVerifier::new(1, 50, pk.clone(), 64, 1024);
+        let mut v1 = RelayStampVerifier::new(2, 50, pk.clone(), 64, 1024);
+        let mut v2 = RelayStampVerifier::new(3, 50, pk.clone(), 64, 1024);
+
+        let mk_pass = |rid: u32, ticks: u32| EpochPass {
+            envelope: mint
+                .issue_blind_stamp(&StampMsg::random(50, rid, StampTier::ConveyorEpochPass))
+                .unwrap(),
+            authorized_ticks: ticks,
+        };
+        let passes = [mk_pass(1, 256), mk_pass(2, 256), mk_pass(3, 256)];
+
+        // Requesting 512 ticks with 256-tick pass MUST fail before burning passes!
+        assert!(matches!(
+            ClientCircuit::setup_with_epoch_passes(
+                &relays,
+                &mut [&mut v0, &mut v1, &mut v2],
+                &passes,
+                999,
+                1,
+                0,
+                512,
+            ),
+            Err(HornetError::Stamp(StampError::TickCapExceeded {
+                requested: 512,
+                authorized: 256
+            }))
+        ));
+        assert_eq!((v0.spent_count(), v1.spent_count(), v2.spent_count()), (0, 0, 0));
+
+        // Requesting 256 ticks succeeds and spends each relay's pass exactly once.
+        let circuit = ClientCircuit::setup_with_epoch_passes(
+            &relays,
+            &mut [&mut v0, &mut v1, &mut v2],
+            &passes,
+            999,
+            1,
+            0,
+            256,
+        )
+        .unwrap();
+        assert_eq!((v0.spent_count(), v1.spent_count(), v2.spent_count()), (1, 1, 1));
+        assert_eq!((circuit.t_start, circuit.t_end), (0, 256));
+
+        // Reusing the same passes fails with DoubleSpend at R_1.
+        assert_eq!(
+            ClientCircuit::setup_with_epoch_passes(
+                &relays,
+                &mut [&mut v0, &mut v1, &mut v2],
+                &passes,
+                999,
+                1,
+                0,
+                256,
+            )
+            .err(),
+            Some(HornetError::Stamp(StampError::DoubleSpend))
+        );
+    }
+}

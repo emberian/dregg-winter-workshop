@@ -6,7 +6,10 @@
 //! `dragon_dead_drop submit --replica A --replica B --out-dir DIR --result FILE...` seals each file, posts it
 //! to both replicas and writes `DIR/ticket-<i>`.
 //!
-//! `dragon_dead_drop pickup --replica A [--replica B] --mode xor|lwe --ticket FILE --out FILE`
+//! `dragon_dead_drop rollover --replica A [--replica B]` freezes the active epoch immutably for PIR pickup
+//! and opens the next epoch for new `/post`s.
+//!
+//! `dragon_dead_drop pickup --replica A [--replica B] --mode dpf|rlwe|xor|lwe --ticket FILE --out FILE`
 
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener};
@@ -14,7 +17,10 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use dragons_breath_condenser::dead_drop::{os_rng, Board};
-use dragons_breath_condenser::dead_drop_net::{pickup_lwe_tcp, pickup_xor_tcp, submit, unseal, Replica, Ticket};
+use dragons_breath_condenser::dead_drop_net::{
+    pickup_dpf_tcp, pickup_lwe_tcp, pickup_rlwe_tcp, pickup_xor_tcp, rollover_replicated,
+    rollover_tcp, submit, unseal, Replica, Ticket,
+};
 
 struct Args(Vec<(String, String)>);
 
@@ -38,7 +44,7 @@ impl Args {
 
 fn run() -> Result<(), String> {
     let mut raw = std::env::args().skip(1);
-    let command = raw.next().ok_or("usage: dragon_dead_drop serve|submit|pickup ...")?;
+    let command = raw.next().ok_or("usage: dragon_dead_drop serve|submit|rollover|pickup ...")?;
     let mut args = Vec::new();
     while let Some(f) = raw.next() {
         let v = raw.next().ok_or_else(|| format!("{f} needs a value"))?;
@@ -77,15 +83,28 @@ fn run() -> Result<(), String> {
             }
             Ok(())
         }
+        "rollover" => {
+            let r = args.replicas()?;
+            let meta = match r.as_slice() {
+                [a] => rollover_tcp(*a),
+                [a, b] => rollover_replicated([*a, *b]),
+                _ => return Err("rollover needs one or two --replica".into()),
+            }
+            .map_err(|e| e.to_string())?;
+            println!("FROZEN {} ACTIVE {} DIGEST {}", meta.frozen_epoch, meta.active_epoch, meta.digest);
+            Ok(())
+        }
         "pickup" => {
             let r = args.replicas()?;
             let t = args.need("--ticket")?;
             let ticket = Ticket::from_bytes(&std::fs::read(t).map_err(|e| io(t, e))?).ok_or("not a ticket")?;
             let mut rng = os_rng();
             let sealed = match (args.need("--mode")?, r.as_slice()) {
+                ("dpf", [a, b]) => pickup_dpf_tcp([*a, *b], &ticket.receipt, &mut rng),
+                ("rlwe", [a, ..]) => pickup_rlwe_tcp(*a, &ticket.receipt, &mut rng),
                 ("xor", [a, b]) => pickup_xor_tcp([*a, *b], &ticket.receipt, &mut rng),
                 ("lwe", [a, ..]) => pickup_lwe_tcp(*a, &ticket.receipt, &mut rng),
-                _ => return Err("--mode xor needs two --replica, --mode lwe one".into()),
+                _ => return Err("--mode dpf|xor needs two --replica, --mode rlwe|lwe one".into()),
             }
             .map_err(|e| e.to_string())?;
             let plain = unseal(&ticket.key, ticket.receipt.epoch, &sealed).map_err(|e| e.to_string())?;
