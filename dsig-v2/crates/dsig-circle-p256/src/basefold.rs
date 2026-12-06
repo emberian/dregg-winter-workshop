@@ -19,8 +19,8 @@
 //!   `2^(log_deg - fold0)` polynomial `R` masks the revealed folded polynomial `g = Fold_r(f_0) + beta * R`.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU64, Ordering};
 
+use dsig_field::keccak::pow::{grind_pow, pow_ok};
 use dsig_field::keccak::{DOMAIN_IDEAL_ORACLE, RATE, State, keccak_p12_batch, turboshake256};
 use dsig_field::par;
 use dsig_field::rng::XofRng;
@@ -437,84 +437,12 @@ impl VarMerkleTree {
 }
 
 // ------------------------------------------------------------------------------------------------
-// PoW grinding (parallel multi-core TurboSHAKE256)
+// PoW grinding (`dsig_field::keccak::pow`)
 // ------------------------------------------------------------------------------------------------
 
-fn pow_state(challenge_seed: &[u8; 32], nonce: u64) -> State {
-    // 40-byte input = 4 seed lanes + 1 nonce lane + domain byte at byte 40 (lane 5) + 0x80 at byte 135 (lane 16).
-    let mut s = [0u64; 25];
-    s[0] = u64::from_le_bytes(challenge_seed[0..8].try_into().unwrap());
-    s[1] = u64::from_le_bytes(challenge_seed[8..16].try_into().unwrap());
-    s[2] = u64::from_le_bytes(challenge_seed[16..24].try_into().unwrap());
-    s[3] = u64::from_le_bytes(challenge_seed[24..32].try_into().unwrap());
-    s[4] = nonce;
-    s[5] = DOMAIN_IDEAL_ORACLE as u64;
-    s[16] = 0x8000_0000_0000_0000;
-    s
-}
-
-fn pow_digest_ok(challenge_seed: &[u8; 32], nonce: u64, grind_bits: u32) -> bool {
-    if grind_bits == 0 {
-        return true;
-    }
-    let mut s = [pow_state(challenge_seed, nonce)];
-    keccak_p12_batch(&mut s);
-    s[0][0].trailing_zeros() >= grind_bits
-}
-
-/// Smallest nonce whose PoW digest has `>= grind_bits` trailing zero bits.
-///
-/// Workers claim fixed-size nonce chunks in increasing order on the shared pool and stop once
-/// every unclaimed chunk lies above the best hit, so the result is the sequential minimum at every
-/// thread count and the proof bytes do not depend on scheduling.
-fn grind_pow(challenge_seed: &[u8; 32], grind_bits: u32) -> u64 {
-    const CHUNK: u64 = 1 << 14;
-    if grind_bits == 0 {
-        return 0;
-    }
-    let base = pow_state(challenge_seed, 0);
-    let scan_chunk = |start: u64| -> Option<u64> {
-        let mut batch = [base; 8];
-        for n in (start..start + CHUNK).step_by(batch.len()) {
-            for (k, st) in batch.iter_mut().enumerate() {
-                *st = base;
-                st[4] = n + k as u64;
-            }
-            keccak_p12_batch(&mut batch);
-            if let Some(k) = batch.iter().position(|st| st[0].trailing_zeros() >= grind_bits) {
-                return Some(n + k as u64);
-            }
-        }
-        None
-    };
-
-    let threads = par::threads();
-    if threads <= 1 || grind_bits <= 14 {
-        return (0u64..).step_by(CHUNK as usize).find_map(scan_chunk).expect("nonce space exhausted");
-    }
-    let best = AtomicU64::new(u64::MAX);
-    let next_chunk = AtomicU64::new(0);
-    par::for_each_worker(threads, |_| {
-        loop {
-            let start = next_chunk.fetch_add(CHUNK, Ordering::Relaxed);
-            if start >= best.load(Ordering::Acquire) {
-                return;
-            }
-            if let Some(hit) = scan_chunk(start) {
-                best.fetch_min(hit, Ordering::AcqRel);
-                return;
-            }
-        }
-    });
-    best.into_inner()
-}
-
-fn squeeze_pow_seed(t: &mut Transcript) -> [u8; 32] {
-    let mut seed = [0u8; 32];
-    for chunk in seed.chunks_exact_mut(8) {
-        chunk.copy_from_slice(&t.next_u64().to_le_bytes());
-    }
-    seed
+/// The PoW seed: four transcript words, the 32 little-endian bytes ahead of the nonce.
+fn squeeze_pow_seed(t: &mut Transcript) -> [u64; 4] {
+    [t.next_u64(), t.next_u64(), t.next_u64(), t.next_u64()]
 }
 
 /// Sample `count` sorted unique leaf indices in `0..num_leaves` from `t`.
@@ -905,7 +833,7 @@ pub fn verify<S: CircleScalar>(
 
     // Verify PoW nonce.
     let pow_seed = squeeze_pow_seed(t);
-    if !pow_digest_ok(&pow_seed, proof.pow_nonce, params.grind_bits) {
+    if !pow_ok(&pow_seed, proof.pow_nonce, params.grind_bits) {
         return Err(BaseFoldError::ProofOfWork);
     }
     t.absorb(b"cbf/pow_nonce", &proof.pow_nonce.to_le_bytes());
@@ -973,9 +901,9 @@ mod tests {
     #[test]
     fn grind_pow_returns_the_sequential_minimum_nonce() {
         for seed_byte in [0x01u8, 0x5a, 0xc3] {
-            let seed = [seed_byte; 32];
+            let seed = [u64::from_le_bytes([seed_byte; 8]); 4];
             let bits = 16;
-            let want = (0u64..).find(|&n| pow_digest_ok(&seed, n, bits)).unwrap();
+            let want = (0u64..).find(|&n| pow_ok(&seed, n, bits)).unwrap();
             assert_eq!(grind_pow(&seed, bits), want, "seed byte {seed_byte:#x}");
         }
     }
