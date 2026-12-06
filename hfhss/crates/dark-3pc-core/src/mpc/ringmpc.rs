@@ -1215,7 +1215,18 @@ impl Party {
         let pcg = if use_pcg {
             let f = |xv: &[E<R>], yv: &[E<R>]| -> Vec<E<R>> {
                 let yk = if gram { m * k } else { k * n };
-                (0..h).flat_map(|hh| R::matmul_fast_w(&xv[hh * m * k..(hh + 1) * m * k], &yv[hh * yk..(hh + 1) * yk], m, k, n, gram)).collect()
+                if h > 1 {
+                    let parts = par_map(h, |hh| {
+                        R::matmul_fast_w(&xv[hh * m * k..(hh + 1) * m * k], &yv[hh * yk..(hh + 1) * yk], m, k, n, gram)
+                    });
+                    let mut out = Vec::with_capacity(h * m * n);
+                    for p in parts {
+                        out.extend_from_slice(&p);
+                    }
+                    out
+                } else {
+                    (0..h).flat_map(|hh| R::matmul_fast_w(&xv[hh * m * k..(hh + 1) * m * k], &yv[hh * yk..(hh + 1) * yk], m, k, n, gram)).collect()
+                }
             };
             let specs = [
                 pcgcorr::ProdSpecR { nx: h * m * k, nz: h * m * n, checks: None, f: &f },
@@ -1501,7 +1512,18 @@ impl Party {
         let prev_cat: Vec<E<R>> = ys.iter().flat_map(|y| y.prev.iter().copied()).collect();
         let my_cat: Vec<M<R>> = ys.iter().flat_map(|y| y.mb.iter().copied()).collect();
         let f = |xv: &[E<R>], yv: &[E<R>]| -> Vec<E<R>> {
-            (0..h).flat_map(|hh| R::matmul_fast_w(&xv[hh * m * k..(hh + 1) * m * k], &yv[hh * yk..(hh + 1) * yk], m, k, n, ytrans)).collect()
+            if h > 1 {
+                let parts = par_map(h, |hh| {
+                    R::matmul_fast_w(&xv[hh * m * k..(hh + 1) * m * k], &yv[hh * yk..(hh + 1) * yk], m, k, n, ytrans)
+                });
+                let mut out = Vec::with_capacity(h * m * n);
+                for p in parts {
+                    out.extend_from_slice(&p);
+                }
+                out
+            } else {
+                (0..h).flat_map(|hh| R::matmul_fast_w(&xv[hh * m * k..(hh + 1) * m * k], &yv[hh * yk..(hh + 1) * yk], m, k, n, ytrans)).collect()
+            }
         };
         let specs = [
             pcgcorr::ProdSpecR { nx: h * m * k, nz: h * m * n, checks: None, f: &f },
@@ -1879,7 +1901,18 @@ impl Party {
         let use_pcg = self.dealer_free || R::MAC_BYTES > R::BYTES;
         let pcg = if use_pcg {
             let f = |xv: &[E<R>], yv: &[E<R>]| -> Vec<E<R>> {
-                (0..h).flat_map(|hh| R::matmul_fast_w(&xv[hh * mk..(hh + 1) * mk], &yv[hh * kn..(hh + 1) * kn], m, k, n, false)).collect()
+                if h > 1 {
+                    let parts = par_map(h, |hh| {
+                        R::matmul_fast_w(&xv[hh * mk..(hh + 1) * mk], &yv[hh * kn..(hh + 1) * kn], m, k, n, false)
+                    });
+                    let mut out = Vec::with_capacity(h * mn);
+                    for p in parts {
+                        out.extend_from_slice(&p);
+                    }
+                    out
+                } else {
+                    (0..h).flat_map(|hh| R::matmul_fast_w(&xv[hh * mk..(hh + 1) * mk], &yv[hh * kn..(hh + 1) * kn], m, k, n, false)).collect()
+                }
             };
             let specs = [
                 pcgcorr::ProdSpecR { nx: h * mk, nz: h * mn, checks: None, f: &f },

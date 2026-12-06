@@ -40,7 +40,7 @@
 //! values in both planes. See `notes/rns-truncation.md`.
 
 use super::*;
-use dark_nonlin::rns_trunc::{crt_centered, m61_add, m61_from_i128, m61_mul, m61_reduce128, m61_sub, output_public, p61_inv_mod_m61, pair_mask, PairMask, RnsTruncParams};
+use dark_nonlin::rns_trunc::{crt_centered, m61_add, m61_from_i128, m61_mul, m61_reduce128, m61_sub, output_public, p61_inv_mod_m61, pair_mask, RnsTruncParams};
 use dark_nonlin::field61::fp61_sub;
 use dark_nonlin::rns_trunc::M61;
 
@@ -423,44 +423,67 @@ impl Party {
     pub fn trunc_rns_segs(&mut self, x: &Au2, segs: &[TruncSeg], dealer: Option<usize>) -> Au2 {
         let n = x.len();
         let prms = TruncSeg::params(segs, n, "trunc_rns");
-        let (c, d, _a, _b) = self.begin(dealer);
+        let (c, d, a, _b) = self.begin(dealer);
         let me = self.id;
-        // Both of this custodian's pairs expand their masks for call `c`; the pair it is not in contributes zeros.
-        let mut rsum = Au2::zeros(n);
-        let mut qsum = Au2::zeros(n);
+        // Fuse both active pairs' mask expansion, x + R, and -Q directly in-place (skipping the non-member pair).
+        let mut xhat = x.clone();
+        let mut out = Au2::zeros(n);
         for (i, j) in [(0usize, 1usize), (1, 2), (0, 2)] {
-            let masks: Vec<PairMask> = if me == i || me == j {
-                let peer = if me == i { j } else { i };
-                let mut st = Stream::new(&self.pair[peer], "rns/mask", c);
-                prms.iter().map(|prm| pair_mask(st.u128(), prm)).collect()
-            } else {
-                vec![PairMask { r: 0, q: 0 }; n]
-            };
-            let mut rs: Vec<i128> = masks.iter().map(|m| m.r).collect();
-            // A pair member that uses `r + 2^(s + 8)` for the pair's mask, `q` unchanged: as the value holder (`i`) the
-            // opening moves by `2^(s + 8)` and the output by `TAMPER_DELTA`; as the MAC-term holder (`j`) only its MAC
-            // term changes. Either leaves the MAC error `Delta_i 2^(s + 8)`.
-            if n > 0 && ((me == i && self.fire("rns_pair_mask")) || (me == j && self.fire("rns_pair_mac"))) {
-                rs[0] += (TAMPER_DELTA as i128) << prms[0].shift;
+            if me != i && me != j {
+                continue;
             }
-            let qs: Vec<i128> = masks.iter().map(|m| m.q).collect();
-            rsum = rsum.add(&self.pair_value(i, j, &rs));
-            qsum = qsum.add(&self.pair_value(i, j, &qs));
+            let k = 3 - i - j;
+            let peer = if me == i { j } else { i };
+            let (cp, cq) = if me == i {
+                (fp61_add(self.dk[j], self.dk[k]), m61_add(self.dk_q[j], self.dk_q[k]))
+            } else {
+                (self.dk[i], self.dk_q[i])
+            };
+            let is_val_holder = me == i;
+            let tamper_r = n > 0 && ((me == i && self.fire("rns_pair_mask")) || (me == j && self.fire("rns_pair_mac")));
+            let mut st = Stream::new(&self.pair[peer], "rns/mask", c);
+            for (idx, prm) in prms.iter().enumerate() {
+                let mut m = pair_mask(st.u128(), prm);
+                if idx == 0 && tamper_r {
+                    m.r += (TAMPER_DELTA as i128) << prm.shift;
+                }
+                let (rp, rq) = (fp_from_i128(m.r), m61_from_i128(m.r));
+                let (qp, qq) = (fp_from_i128(m.q), m61_from_i128(m.q));
+                if is_val_holder {
+                    xhat.p.v[idx] = fp61_add(xhat.p.v[idx], rp);
+                    xhat.q.v[idx] = m61_add(xhat.q.v[idx], rq);
+                    out.p.v[idx] = fp61_sub(out.p.v[idx], qp);
+                    out.q.v[idx] = m61_sub(out.q.v[idx], qq);
+                }
+                xhat.p.m[idx] = fp61_add(xhat.p.m[idx], fp61_mul(cp, rp));
+                xhat.q.m[idx] = m61_add(xhat.q.m[idx], m61_mul(cq, rq));
+                out.p.m[idx] = fp61_sub(out.p.m[idx], fp61_mul(cp, qp));
+                out.q.m[idx] = m61_sub(out.q.m[idx], m61_mul(cq, qq));
+            }
         }
-        let xhat = x.add(&rsum);
         let (zp, mzp, zq, mzq) = self.open2(d, &xhat);
         self.rns_truncated += n as u64;
         // Union bound over this run's openings: each adds `2^(vb + 1 - K)` for its declared `vb` (`opening_stat_dist`).
         self.rns_stat_dist += TruncSeg::stat_dist(segs);
-        let negq = Au2 { p: Au { v: vsub(&vec![0; n], &qsum.p.v), m: vsub(&vec![0; n], &qsum.p.m) }, q: Au { v: qsub(&vec![0; n], &qsum.q.v), m: qsub(&vec![0; n], &qsum.q.m) } };
         if me == d {
-            return negq;
+            return out;
         }
         self.record(d, &zp, &mzp);
         self.record_q(d, &zq, &mzq);
         let pinv = p61_inv_mod_m61();
-        let cpub: Vec<i128> = (0..n).map(|i| output_public(crt_centered(zp[i], zq[i], pinv), prms[i].shift)).collect();
-        self.add_pair_public(d, &negq, &cpub)
+        let lead = me == a;
+        let (kp, kq) = (self.kp(d), self.kp_q(d));
+        for idx in 0..n {
+            let ci = output_public(crt_centered(zp[idx], zq[idx], pinv), prms[idx].shift);
+            let (cp, cq) = (fp_from_i128(ci), m61_from_i128(ci));
+            if lead {
+                out.p.v[idx] = fp61_add(out.p.v[idx], cp);
+                out.q.v[idx] = m61_add(out.q.v[idx], cq);
+            }
+            out.p.m[idx] = fp61_add(out.p.m[idx], fp61_mul(kp, cp));
+            out.q.m[idx] = m61_add(out.q.m[idx], m61_mul(kq, cq));
+        }
+        out
     }
 }
 
@@ -644,25 +667,48 @@ impl Party {
     fn poly_plane<F: Fld>(&self, d: usize, coef: &[u64], e: &[u64], rho: &[u64], t: u64, pw: &Powers) -> (Vec<u64>, Vec<u64>) {
         let n = e.len();
         let kk = coef.len() - 1;
+        let stride = kk + 1;
         let k = self.kpf::<F>(d);
-        let pm = |i: usize, idx: usize, m: &Vec<Vec<u64>>| -> u64 { if i == 0 { k } else { m[i - 1][idx] } };
+        let pm = |i: usize, idx: usize, m: &[Vec<u64>]| -> u64 { if i == 0 { k } else { m[i - 1][idx] } };
+        // Hoist binomial coefficients, weighted polynomial coefficients, and powers of `t` outside the element loop.
+        let mut bin_f = vec![0u64; stride * stride];
+        let mut c_bin = vec![0u64; stride * stride];
+        for (j, &cj) in coef.iter().enumerate() {
+            for i in 0..=j {
+                let bf = F::from_i128(binom(j, i) as i128);
+                bin_f[j * stride + i] = bf;
+                c_bin[j * stride + i] = F::mul(cj, bf);
+            }
+        }
+        let mut t_pows = vec![1u64; stride];
+        for j in 1..=kk {
+            t_pows[j] = F::mul(t_pows[j - 1], t);
+        }
+        let mut ep = vec![1u64; stride];
+        let mut rp = vec![1u64; stride];
         let mut zm = Vec::with_capacity(n);
         let mut sac = Vec::with_capacity(n * (kk - 1));
         for idx in 0..n {
-            let ep: Vec<u64> = (0..=kk).map(|j| F::pow(e[idx], j)).collect();
+            let ei = e[idx];
+            let ri = rho[idx];
+            for j in 1..=kk {
+                ep[j] = F::mul(ep[j - 1], ei);
+                rp[j] = F::mul(rp[j - 1], ri);
+            }
             let mut acc = 0u64;
-            for (j, &cj) in coef.iter().enumerate() {
-                for i in 0..=j {
-                    let w = F::mul(cj, F::mul(F::from_i128(binom(j, i) as i128), ep[j - i]));
-                    acc = F::add(acc, F::mul(w, pm(i, idx, &pw.mpw)));
+            for i in 0..=kk {
+                let mut wi = 0u64;
+                for j in i..=kk {
+                    wi = F::add(wi, F::mul(c_bin[j * stride + i], ep[j - i]));
                 }
+                acc = F::add(acc, F::mul(wi, pm(i, idx, &pw.mpw)));
             }
             zm.push(acc);
-            let rp: Vec<u64> = (0..=kk).map(|j| F::pow(rho[idx], j)).collect();
             for j in 2..=kk {
-                let mut m = F::mul(F::pow(t, j), pw.mpw[j - 1][idx]);
+                let mut m = F::mul(t_pows[j], pw.mpw[j - 1][idx]);
+                let row = &bin_f[j * stride..j * stride + j + 1];
                 for i in 0..=j {
-                    m = F::sub(m, F::mul(F::mul(F::from_i128(binom(j, i) as i128), rp[j - i]), pm(i, idx, &pw.mpw2)));
+                    m = F::sub(m, F::mul(F::mul(row[i], rp[j - i]), pm(i, idx, &pw.mpw2)));
                 }
                 sac.push(m);
             }
@@ -1186,44 +1232,77 @@ impl Party {
     pub fn trunc_rns_ext2_segs(&mut self, x: &Au2Ext, segs: &[TruncSeg], dealer: Option<usize>) -> Au2Ext {
         let n = x.len();
         let prms = TruncSeg::params(segs, n, "trunc_rns_ext2");
-        let (c, d, _a, _b) = self.begin(dealer);
+        let (c, d, a, _b) = self.begin(dealer);
         let me = self.id;
-        let mut rsum = Au2Ext::zeros(n);
-        let mut qsum = Au2Ext::zeros(n);
+        // Fuse both active pairs' mask expansion, x + R, and -Q directly in-place (skipping the non-member pair).
+        let mut xhat = x.clone();
+        let mut out = Au2Ext::zeros(n);
         for (i, j) in [(0usize, 1usize), (1, 2), (0, 2)] {
-            let masks: Vec<PairMask> = if me == i || me == j {
-                let peer = if me == i { j } else { i };
-                let mut st = Stream::new(&self.pair[peer], "rns/mask", c);
-                prms.iter().map(|prm| pair_mask(st.u128(), prm)).collect()
-            } else {
-                vec![PairMask { r: 0, q: 0 }; n]
-            };
-            let mut rs: Vec<i128> = masks.iter().map(|m| m.r).collect();
-            if n > 0 && ((me == i && self.fire("rns_pair_mask")) || (me == j && self.fire("rns_pair_mac"))) {
-                rs[0] += (TAMPER_DELTA as i128) << prms[0].shift;
+            if me != i && me != j {
+                continue;
             }
-            let qs: Vec<i128> = masks.iter().map(|m| m.q).collect();
-            rsum = rsum.add(&self.pair_value_ext2(i, j, &rs));
-            qsum = qsum.add(&self.pair_value_ext2(i, j, &qs));
+            let k = 3 - i - j;
+            let peer = if me == i { j } else { i };
+            let (cp0, cq0, cp1, cq1) = if me == i {
+                (
+                    fp61_add(self.dk[j], self.dk[k]),
+                    m61_add(self.dk_q[j], self.dk_q[k]),
+                    fp61_add(self.dk1[j], self.dk1[k]),
+                    m61_add(self.dk1_q[j], self.dk1_q[k]),
+                )
+            } else {
+                (self.dk[i], self.dk_q[i], self.dk1[i], self.dk1_q[i])
+            };
+            let is_val_holder = me == i;
+            let tamper_r = n > 0 && ((me == i && self.fire("rns_pair_mask")) || (me == j && self.fire("rns_pair_mac")));
+            let mut st = Stream::new(&self.pair[peer], "rns/mask", c);
+            for (idx, prm) in prms.iter().enumerate() {
+                let mut m = pair_mask(st.u128(), prm);
+                if idx == 0 && tamper_r {
+                    m.r += (TAMPER_DELTA as i128) << prm.shift;
+                }
+                let (rp, rq) = (fp_from_i128(m.r), m61_from_i128(m.r));
+                let (qp, qq) = (fp_from_i128(m.q), m61_from_i128(m.q));
+                if is_val_holder {
+                    xhat.p.v[idx] = fp61_add(xhat.p.v[idx], rp);
+                    xhat.q.v[idx] = m61_add(xhat.q.v[idx], rq);
+                    out.p.v[idx] = fp61_sub(out.p.v[idx], qp);
+                    out.q.v[idx] = m61_sub(out.q.v[idx], qq);
+                }
+                xhat.p.m[idx] = fp61_add(xhat.p.m[idx], fp61_mul(cp0, rp));
+                xhat.q.m[idx] = m61_add(xhat.q.m[idx], m61_mul(cq0, rq));
+                xhat.p_m1[idx] = fp61_add(xhat.p_m1[idx], fp61_mul(cp1, rp));
+                xhat.q_m1[idx] = m61_add(xhat.q_m1[idx], m61_mul(cq1, rq));
+                out.p.m[idx] = fp61_sub(out.p.m[idx], fp61_mul(cp0, qp));
+                out.q.m[idx] = m61_sub(out.q.m[idx], m61_mul(cq0, qq));
+                out.p_m1[idx] = fp61_sub(out.p_m1[idx], fp61_mul(cp1, qp));
+                out.q_m1[idx] = m61_sub(out.q_m1[idx], m61_mul(cq1, qq));
+            }
         }
-        let xhat = x.add(&rsum);
         let (zp, mzp0, mzp1, zq, mzq0, mzq1) = self.open2_ext2(d, &xhat);
         self.rns_truncated += n as u64;
         self.rns_stat_dist += TruncSeg::stat_dist(segs);
-        let negq = Au2Ext {
-            p: Au { v: vsub(&vec![0; n], &qsum.p.v), m: vsub(&vec![0; n], &qsum.p.m) },
-            q: Au { v: qsub(&vec![0; n], &qsum.q.v), m: qsub(&vec![0; n], &qsum.q.m) },
-            p_m1: vsub(&vec![0; n], &qsum.p_m1),
-            q_m1: qsub(&vec![0; n], &qsum.q_m1),
-        };
         if me == d {
-            return negq;
+            return out;
         }
         self.record_p_ext2(d, &zp, &mzp0, &mzp1);
         self.record_q_ext2(d, &zq, &mzq0, &mzq1);
         let pinv = p61_inv_mod_m61();
-        let cpub: Vec<i128> = (0..n).map(|i| output_public(crt_centered(zp[i], zq[i], pinv), prms[i].shift)).collect();
-        self.add_pair_public_ext2(d, &negq, &cpub)
+        let lead = me == a;
+        let (kp0, kq0, kp1, kq1) = (self.kp(d), self.kp_q(d), self.kp1(d), self.kp1_q(d));
+        for idx in 0..n {
+            let ci = output_public(crt_centered(zp[idx], zq[idx], pinv), prms[idx].shift);
+            let (cp, cq) = (fp_from_i128(ci), m61_from_i128(ci));
+            if lead {
+                out.p.v[idx] = fp61_add(out.p.v[idx], cp);
+                out.q.v[idx] = m61_add(out.q.v[idx], cq);
+            }
+            out.p.m[idx] = fp61_add(out.p.m[idx], fp61_mul(kp0, cp));
+            out.q.m[idx] = m61_add(out.q.m[idx], m61_mul(kq0, cq));
+            out.p_m1[idx] = fp61_add(out.p_m1[idx], fp61_mul(kp1, cp));
+            out.q_m1[idx] = m61_add(out.q_m1[idx], m61_mul(kq1, cq));
+        }
+        out
     }
 
     fn deal_powers_ext2<F: Fld>(&self, a: usize, b: usize, c: u64, n: usize, kk: usize, bad: bool, off: &mut Vec<u64>) {
@@ -1319,29 +1398,51 @@ impl Party {
     ) -> (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) {
         let n = e.len();
         let kk = coef.len() - 1;
+        let stride = kk + 1;
         let (k0, k1) = (self.kpf::<F>(d), self.kpf1::<F>(d));
         let pm = |i: usize, idx: usize, k: u64, m: &[Vec<u64>]| -> u64 { if i == 0 { k } else { m[i - 1][idx] } };
+        let mut bin_f = vec![0u64; stride * stride];
+        let mut c_bin = vec![0u64; stride * stride];
+        for (j, &cj) in coef.iter().enumerate() {
+            for i in 0..=j {
+                let bf = F::from_i128(binom(j, i) as i128);
+                bin_f[j * stride + i] = bf;
+                c_bin[j * stride + i] = F::mul(cj, bf);
+            }
+        }
+        let mut t_pows = vec![1u64; stride];
+        for j in 1..=kk {
+            t_pows[j] = F::mul(t_pows[j - 1], t);
+        }
+        let mut ep = vec![1u64; stride];
+        let mut rp = vec![1u64; stride];
         let (mut zm0, mut zm1) = (Vec::with_capacity(n), Vec::with_capacity(n));
         let (mut sac0, mut sac1) = (Vec::with_capacity(n * (kk - 1)), Vec::with_capacity(n * (kk - 1)));
         for idx in 0..n {
-            let ep: Vec<u64> = (0..=kk).map(|j| F::pow(e[idx], j)).collect();
+            let ei = e[idx];
+            let ri = rho[idx];
+            for j in 1..=kk {
+                ep[j] = F::mul(ep[j - 1], ei);
+                rp[j] = F::mul(rp[j - 1], ri);
+            }
             let (mut a0, mut a1) = (0u64, 0u64);
-            for (j, &cj) in coef.iter().enumerate() {
-                for i in 0..=j {
-                    let w = F::mul(cj, F::mul(F::from_i128(binom(j, i) as i128), ep[j - i]));
-                    a0 = F::add(a0, F::mul(w, pm(i, idx, k0, &pw.mpw0)));
-                    a1 = F::add(a1, F::mul(w, pm(i, idx, k1, &pw.mpw1)));
+            for i in 0..=kk {
+                let mut wi = 0u64;
+                for j in i..=kk {
+                    wi = F::add(wi, F::mul(c_bin[j * stride + i], ep[j - i]));
                 }
+                a0 = F::add(a0, F::mul(wi, pm(i, idx, k0, &pw.mpw0)));
+                a1 = F::add(a1, F::mul(wi, pm(i, idx, k1, &pw.mpw1)));
             }
             zm0.push(a0);
             zm1.push(a1);
-            let rp: Vec<u64> = (0..=kk).map(|j| F::pow(rho[idx], j)).collect();
             for j in 2..=kk {
-                let tj = F::pow(t, j);
+                let tj = t_pows[j];
                 let mut m0 = F::mul(tj, pw.mpw0[j - 1][idx]);
                 let mut m1 = F::mul(tj, pw.mpw1[j - 1][idx]);
+                let row = &bin_f[j * stride..j * stride + j + 1];
                 for i in 0..=j {
-                    let w = F::mul(F::from_i128(binom(j, i) as i128), rp[j - i]);
+                    let w = F::mul(row[i], rp[j - i]);
                     m0 = F::sub(m0, F::mul(w, pm(i, idx, k0, &pw.mpw2_0)));
                     m1 = F::sub(m1, F::mul(w, pm(i, idx, k1, &pw.mpw2_1)));
                 }
@@ -1451,6 +1552,7 @@ impl Party {
 
 #[cfg(test)]
 mod tests {
+    use dark_nonlin::rns_trunc::PairMask;
     use super::*;
     use dark_nonlin::rns_trunc::{m61_add, M61};
     use std::panic::{catch_unwind, AssertUnwindSafe};

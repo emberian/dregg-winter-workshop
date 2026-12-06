@@ -44,7 +44,8 @@ pub mod stream_bridge;
 pub mod trunc_m61;
 
 pub use barriers::{
-    local_lagrange_expand_and_fwht_m61, rmsnorm_correlated_sum_pair_fold, rmsnorm_mpc_m61, signed_fwht_m61, silu,
+    local_lagrange_expand_and_fwht_m61, relu, rmsnorm_correlated_sum_pair_fold, rmsnorm_mpc_m61, sigmoid,
+    signed_fwht_m61, silu, softplus,
     BlindedNormFoldResult, CorrelatedSumPair, LogBucketRsqrt, MpcRoundLog, OneHotGatePreproc, OneHotQuadPreproc,
     OneHotQuadSwiGlu,
     RmsNormMpcResult, RsqrtMpcResult, UniformOverlapSpline, RSQRT_INPUT_BITS,
@@ -71,11 +72,12 @@ pub use packed_pss::{
 pub use cluster::{
     ClusterError, ClusterGeometry, ClusterLog, ClusterSession, Delivery, Derive, HolderBehavior, JobSpec,
     KingBehavior, KingSchedule, NodeFault, OpenJob, RoundOutput, SignedAccusation, SignedContribution, SignedRoot,
-    SlashReceipt, VendorDiversity, specs_digest,
+    SlashReceipt, VendorDiversity, specs_digest, verify_slash_sequence,
 };
 pub use cluster_layer::{
-    ClusterEngine, ClusterFfnBandwidth, ClusterFfnWeights, ClusterPreproc, FfnOutput, StageCost, TernaryProj,
-    CLUSTER_F_W, CLUSTER_F_X,
+    AttnOutput, ClusterAttnWeights, ClusterEngine, ClusterFfnBandwidth, ClusterFfnWeights, ClusterGdnState,
+    ClusterGdnWeights, ClusterKvCache, ClusterModelBandwidth, ClusterPreproc, DenseProj, FfnOutput, GdnOutput,
+    StageCost, TernaryProj, CLUSTER_F_W, CLUSTER_F_X,
 };
 pub use stream_bridge::{
     apply_l_inv_qstream, apply_l_qstream, tau_neg1_qstream, BfvWrapLiftParams, CommitteeFaultInjection,
@@ -1319,7 +1321,7 @@ mod tests {
             let s_fp = (s_val * (1u64 << f_s) as f64).round() as u64;
             let sh_s = ctx.share_replicated(s_fp, &mut rng);
             let res = rsqrt.eval_mpc_m61(&ctx, &sh_s, f_s, f_out, RSQRT_INPUT_BITS, &mut rng).unwrap();
-            assert_eq!(res.log.rounds, 26, "Kogge-Stone rsqrt must take 26 rounds at 60 bits + 1 Newton step");
+            assert_eq!(res.log.rounds, 23, "Kogge-Stone rsqrt with adj_and & parallel pow_scale must take 23 rounds at 60 bits + 1 Newton step");
             assert!(res.log.rounds < 2 * RSQRT_INPUT_BITS - 1);
             assert!(res.log.blamed_holders.is_empty());
             let v = ctx.open_d(&res.sh_rsqrt_rep_d).unwrap().slots[0];
