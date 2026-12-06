@@ -1,0 +1,432 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Off-chain Ed448 frames between the client and a TCP `dark-pouw-worker`: the client's
+//! [`WorkerQueryAuth`] (`QAUTH`, 291 B) and the worker's [`WorkerStreamReceipt`] (371 B).
+//!
+//! Both sign exactly the messages of their Solana L1 counterparts in
+//! [`crate::stream_dispute`] (`DRGCHN/QAUTH/v1` over the 120-byte body; `DRGCHN/SATTS/v1` over
+//! `SHA-256(DRGCHN/SRCPT/v1 || body)`), with strict RFC 8032 Ed448 under the empty context. The
+//! L1 forms (`SignedStreamQueryAuth`, `SignedStreamReceipt`) stay Ed25519 because the Solana
+//! `Ed25519SigVerify` precompile checks them.
+//!
+//! # Slashing
+//!
+//! A receipt signature is not a fraud statement: it is made under a different message scheme, and
+//! reusing it as one would be a cross-protocol signature. A worker that wants its receipts to be
+//! slashable against its staked [`OperatorId`] additionally signs
+//! [`WorkerStreamReceipt::commitment`], a `CorruptStreamColumn` [`FraudStatement`] whose
+//! `session_id` is the channel, `round_or_step` the receipt `seq` and `payload_digest` the receipt
+//! digest. That commitment is harmless while the projection is honest. With it,
+//! [`WorkerStreamReceipt::to_fraud_envelope`] builds the envelope; two commitments to different
+//! receipts for one `(channel, seq)` are a self-contained equivocation proof; and
+//! [`verify_stream_column_envelope`] checks that an envelope's `aux_evidence` opens with the
+//! signed receipt it commits to. Whether the committed column is actually wrong is decided by the
+//! column-dispute evidence that follows the receipt in `aux_evidence`, not by the envelope.
+
+use dregg_id::ed448::{Ed448Signature, Ed448SigningKey, Ed448VerifyingKey, PUBLIC_KEY_LEN, SIGNATURE_LEN};
+use dregg_id::node::OperatorId;
+use dregg_id::slash::{FraudKind, FraudProofEnvelope, FraudStatement};
+use dreggference_wire::channel::{qauth_message, sha256, stream_attest_message, QAUTH_MESSAGE_LEN, STREAM_RECEIPT_DOMAIN};
+use thiserror::Error;
+
+/// Shared `QAUTH` body: `channel || seq || query_root || ksk_root || min_slot || fee`.
+const QAUTH_BODY_BYTES: usize = 32 + 8 + 32 + 32 + 8 + 8;
+/// `QAUTH` wire size: 120-byte body, Ed448 client key at 120, signature at 177.
+pub const WORKER_QAUTH_WIRE_BYTES: usize = QAUTH_BODY_BYTES + PUBLIC_KEY_LEN + SIGNATURE_LEN;
+/// Worker stream receipt body size.
+pub const WORKER_STREAM_RECEIPT_BODY_BYTES: usize = 32 + PUBLIC_KEY_LEN + 8 + 4 + 4 + 8 + 8 + 32 * 4 + 8;
+/// Worker stream receipt wire size: body then the Ed448 signature.
+pub const WORKER_STREAM_RECEIPT_WIRE_BYTES: usize = WORKER_STREAM_RECEIPT_BODY_BYTES + SIGNATURE_LEN;
+
+fn arr<const N: usize>(src: &[u8], off: usize) -> [u8; N] {
+    src[off..off + N].try_into().expect("in bounds")
+}
+
+fn word(src: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes(arr(src, off))
+}
+
+fn half(src: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(arr(src, off))
+}
+
+/// Client-signed pre-execution authorization of one stream query (Ed448 `DRGCHN/QAUTH/v1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkerQueryAuth {
+    pub channel: [u8; 32],
+    pub seq: u64,
+    pub query_root: [u8; 32],
+    pub ksk_root: [u8; 32],
+    pub min_slot: u64,
+    pub fee: u64,
+    pub client_pubkey: Ed448VerifyingKey,
+    pub signature: Ed448Signature,
+}
+
+impl WorkerQueryAuth {
+    pub fn sign(
+        channel: [u8; 32],
+        seq: u64,
+        query_root: [u8; 32],
+        ksk_root: [u8; 32],
+        min_slot: u64,
+        fee: u64,
+        client_sk: &Ed448SigningKey,
+    ) -> Self {
+        let msg = qauth_message(&channel, seq, &query_root, &ksk_root, min_slot, fee);
+        Self {
+            channel,
+            seq,
+            query_root,
+            ksk_root,
+            min_slot,
+            fee,
+            client_pubkey: client_sk.verifying_key(),
+            signature: client_sk.sign(&msg),
+        }
+    }
+
+    pub fn message(&self) -> [u8; QAUTH_MESSAGE_LEN] {
+        qauth_message(&self.channel, self.seq, &self.query_root, &self.ksk_root, self.min_slot, self.fee)
+    }
+
+    pub fn verify(&self) -> bool {
+        self.client_pubkey.verify_strict(&self.message(), &self.signature).is_ok()
+    }
+
+    pub fn to_bytes(&self) -> [u8; WORKER_QAUTH_WIRE_BYTES] {
+        let mut out = [0u8; WORKER_QAUTH_WIRE_BYTES];
+        out[0..32].copy_from_slice(&self.channel);
+        out[32..40].copy_from_slice(&self.seq.to_le_bytes());
+        out[40..72].copy_from_slice(&self.query_root);
+        out[72..104].copy_from_slice(&self.ksk_root);
+        out[104..112].copy_from_slice(&self.min_slot.to_le_bytes());
+        out[112..120].copy_from_slice(&self.fee.to_le_bytes());
+        out[120..177].copy_from_slice(self.client_pubkey.as_bytes());
+        out[177..].copy_from_slice(self.signature.as_bytes());
+        out
+    }
+
+    /// Decode, rejecting a wrong length and a non-canonical or small-order client key.
+    pub fn from_bytes(src: &[u8]) -> Option<Self> {
+        if src.len() != WORKER_QAUTH_WIRE_BYTES {
+            return None;
+        }
+        Some(Self {
+            channel: arr(src, 0),
+            seq: word(src, 32),
+            query_root: arr(src, 40),
+            ksk_root: arr(src, 72),
+            min_slot: word(src, 104),
+            fee: word(src, 112),
+            client_pubkey: Ed448VerifyingKey::from_bytes(arr(src, 120)).ok()?,
+            signature: Ed448Signature(arr(src, 177)),
+        })
+    }
+}
+
+/// Worker-signed off-chain stream receipt (Ed448 `DRGCHN/SRCPT/v1` + `DRGCHN/SATTS/v1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkerStreamReceipt {
+    pub channel: [u8; 32],
+    pub worker: Ed448VerifyingKey,
+    pub model_id: u64,
+    pub matrix_idx: u32,
+    pub m_rows: u32,
+    pub seq: u64,
+    pub issued_slot: u64,
+    pub query_root: [u8; 32],
+    pub ksk_root: [u8; 32],
+    pub y_root: [u8; 32],
+    pub b_star_root: [u8; 32],
+    pub fee: u64,
+    pub signature: Ed448Signature,
+}
+
+/// Why an off-chain worker receipt or its envelope is refused.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+pub enum WorkerReceiptError {
+    #[error("worker Ed448 signature does not verify")]
+    BadSignature,
+    #[error("client QAUTH signature does not verify")]
+    BadAuth,
+    #[error("receipt does not bind the client's QAUTH")]
+    AuthMismatch,
+    #[error("y_root and b_star_root must be distinct and non-zero")]
+    DegenerateRoots,
+    #[error("b_star_root does not match the response")]
+    BStarMismatch,
+    #[error("issued_slot is outside the accepted window")]
+    StaleSlot,
+    #[error("envelope: {0:?}")]
+    Envelope(dregg_id::IdError),
+    #[error("envelope is not one CorruptStreamColumn statement over a signed receipt")]
+    NotAReceiptCommitment,
+}
+
+impl WorkerStreamReceipt {
+    pub fn body(&self) -> [u8; WORKER_STREAM_RECEIPT_BODY_BYTES] {
+        let mut out = [0u8; WORKER_STREAM_RECEIPT_BODY_BYTES];
+        out[0..32].copy_from_slice(&self.channel);
+        out[32..89].copy_from_slice(self.worker.as_bytes());
+        out[89..97].copy_from_slice(&self.model_id.to_le_bytes());
+        out[97..101].copy_from_slice(&self.matrix_idx.to_le_bytes());
+        out[101..105].copy_from_slice(&self.m_rows.to_le_bytes());
+        out[105..113].copy_from_slice(&self.seq.to_le_bytes());
+        out[113..121].copy_from_slice(&self.issued_slot.to_le_bytes());
+        out[121..153].copy_from_slice(&self.query_root);
+        out[153..185].copy_from_slice(&self.ksk_root);
+        out[185..217].copy_from_slice(&self.y_root);
+        out[217..249].copy_from_slice(&self.b_star_root);
+        out[249..257].copy_from_slice(&self.fee.to_le_bytes());
+        out
+    }
+
+    /// `SHA-256(DRGCHN/SRCPT/v1 || body)`.
+    pub fn digest(&self) -> [u8; 32] {
+        sha256(&[STREAM_RECEIPT_DOMAIN, &self.body()])
+    }
+
+    /// Fill in `worker` from `worker_sk` and sign `DRGCHN/SATTS/v1 || digest`.
+    pub fn sign(mut self, worker_sk: &Ed448SigningKey) -> Self {
+        self.worker = worker_sk.verifying_key();
+        self.signature = worker_sk.sign(&stream_attest_message(&self.digest()));
+        self
+    }
+
+    pub fn verify_worker_sig(&self) -> bool {
+        self.worker.verify_strict(&stream_attest_message(&self.digest()), &self.signature).is_ok()
+    }
+
+    /// Client acceptance before paying or decrypting: worker signature, client `QAUTH`, the
+    /// `QAUTH` binding, distinct non-zero roots, `b*` parity with the response, and slot freshness.
+    pub fn verify_against_client_auth(
+        &self,
+        auth: &WorkerQueryAuth,
+        response_b_star_root: &[u8; 32],
+        observed_slot: u64,
+        max_skew: u64,
+    ) -> Result<(), WorkerReceiptError> {
+        if !self.verify_worker_sig() {
+            return Err(WorkerReceiptError::BadSignature);
+        }
+        if !auth.verify() {
+            return Err(WorkerReceiptError::BadAuth);
+        }
+        if (self.channel, self.seq, self.fee, self.query_root, self.ksk_root)
+            != (auth.channel, auth.seq, auth.fee, auth.query_root, auth.ksk_root)
+        {
+            return Err(WorkerReceiptError::AuthMismatch);
+        }
+        if self.y_root == [0u8; 32] || self.b_star_root == [0u8; 32] || self.y_root == self.b_star_root {
+            return Err(WorkerReceiptError::DegenerateRoots);
+        }
+        if &self.b_star_root != response_b_star_root {
+            return Err(WorkerReceiptError::BStarMismatch);
+        }
+        if self.issued_slot < auth.min_slot
+            || observed_slot > self.issued_slot.saturating_add(max_skew)
+            || self.issued_slot > observed_slot.saturating_add(max_skew)
+        {
+            return Err(WorkerReceiptError::StaleSlot);
+        }
+        Ok(())
+    }
+
+    pub fn to_bytes(&self) -> [u8; WORKER_STREAM_RECEIPT_WIRE_BYTES] {
+        let mut out = [0u8; WORKER_STREAM_RECEIPT_WIRE_BYTES];
+        out[..WORKER_STREAM_RECEIPT_BODY_BYTES].copy_from_slice(&self.body());
+        out[WORKER_STREAM_RECEIPT_BODY_BYTES..].copy_from_slice(self.signature.as_bytes());
+        out
+    }
+
+    /// Decode, rejecting a wrong length and a non-canonical or small-order worker key.
+    pub fn from_bytes(src: &[u8]) -> Option<Self> {
+        if src.len() != WORKER_STREAM_RECEIPT_WIRE_BYTES {
+            return None;
+        }
+        Some(Self {
+            channel: arr(src, 0),
+            worker: Ed448VerifyingKey::from_bytes(arr(src, 32)).ok()?,
+            model_id: word(src, 89),
+            matrix_idx: half(src, 97),
+            m_rows: half(src, 101),
+            seq: word(src, 105),
+            issued_slot: word(src, 113),
+            query_root: arr(src, 121),
+            ksk_root: arr(src, 153),
+            y_root: arr(src, 185),
+            b_star_root: arr(src, 217),
+            fee: word(src, 249),
+            signature: Ed448Signature(arr(src, WORKER_STREAM_RECEIPT_BODY_BYTES)),
+        })
+    }
+
+    /// The `CorruptStreamColumn` statement committing the worker's staked operator
+    /// (`OperatorId::derive(worker, pq_root)`) to this receipt at `epoch`.
+    pub fn commitment(&self, epoch: u64, pq_root: &[u8; 32]) -> FraudStatement {
+        FraudStatement {
+            kind: FraudKind::CorruptStreamColumn,
+            epoch,
+            session_id: self.channel,
+            round_or_step: self.seq,
+            accused_operator: OperatorId::derive(&self.worker, pq_root),
+            payload_digest: self.digest(),
+        }
+    }
+
+    /// The worker's slashable commitment signature over [`Self::commitment`].
+    pub fn sign_commitment(&self, worker_sk: &Ed448SigningKey, epoch: u64, pq_root: &[u8; 32]) -> Ed448Signature {
+        self.commitment(epoch, pq_root).sign(worker_sk)
+    }
+
+    /// The fraud envelope accusing this receipt's worker: `stmt_a` is its commitment and
+    /// `aux_evidence` is the signed receipt followed by `fault_evidence` (the column-dispute
+    /// evidence that the committed projection is wrong).
+    pub fn to_fraud_envelope(
+        &self,
+        epoch: u64,
+        pq_root: [u8; 32],
+        commitment_sig: Ed448Signature,
+        fault_evidence: &[u8],
+    ) -> FraudProofEnvelope {
+        let mut aux_evidence = self.to_bytes().to_vec();
+        aux_evidence.extend_from_slice(fault_evidence);
+        FraudProofEnvelope {
+            accused_pk: self.worker,
+            pq_root,
+            stmt_a: self.commitment(epoch, &pq_root),
+            sig_a: commitment_sig,
+            equivocation_b: None,
+            aux_evidence,
+        }
+    }
+}
+
+/// Check a `CorruptStreamColumn` envelope's attribution: it verifies, and its `aux_evidence`
+/// opens with a worker-signed receipt by the accused key that `stmt_a` commits to. Returns the
+/// receipt and the remaining fault evidence for the column court.
+pub fn verify_stream_column_envelope(
+    env: &FraudProofEnvelope,
+) -> Result<(WorkerStreamReceipt, &[u8]), WorkerReceiptError> {
+    env.verify().map_err(WorkerReceiptError::Envelope)?;
+    if env.stmt_a.kind != FraudKind::CorruptStreamColumn || env.equivocation_b.is_some() {
+        return Err(WorkerReceiptError::NotAReceiptCommitment);
+    }
+    let (head, rest) = env
+        .aux_evidence
+        .split_at_checked(WORKER_STREAM_RECEIPT_WIRE_BYTES)
+        .ok_or(WorkerReceiptError::NotAReceiptCommitment)?;
+    let receipt = WorkerStreamReceipt::from_bytes(head).ok_or(WorkerReceiptError::NotAReceiptCommitment)?;
+    if !receipt.verify_worker_sig() {
+        return Err(WorkerReceiptError::BadSignature);
+    }
+    if receipt.worker != env.accused_pk || receipt.commitment(env.stmt_a.epoch, &env.pq_root) != env.stmt_a {
+        return Err(WorkerReceiptError::NotAReceiptCommitment);
+    }
+    Ok((receipt, rest))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dregg_id::slash::verify_equivocation;
+
+    fn receipt(worker: &Ed448SigningKey, auth: &WorkerQueryAuth) -> WorkerStreamReceipt {
+        WorkerStreamReceipt {
+            channel: auth.channel,
+            worker: worker.verifying_key(),
+            model_id: 77,
+            matrix_idx: 3,
+            m_rows: 4,
+            seq: auth.seq,
+            issued_slot: 1_000,
+            query_root: auth.query_root,
+            ksk_root: auth.ksk_root,
+            y_root: [0x11; 32],
+            b_star_root: [0x22; 32],
+            fee: auth.fee,
+            signature: Ed448Signature([0; SIGNATURE_LEN]),
+        }
+        .sign(worker)
+    }
+
+    fn fixture() -> (Ed448SigningKey, Ed448SigningKey, WorkerQueryAuth, WorkerStreamReceipt) {
+        let client = Ed448SigningKey::from_seed([0x31; 57]);
+        let worker = Ed448SigningKey::from_seed([0x42; 57]);
+        let auth = WorkerQueryAuth::sign([0xC1; 32], 9, [0xA1; 32], [0xA2; 32], 990, 5_000, &client);
+        let rc = receipt(&worker, &auth);
+        (client, worker, auth, rc)
+    }
+
+    #[test]
+    fn qauth_and_receipt_have_the_locked_wire_layout_and_round_trip() {
+        let (client, _, auth, rc) = fixture();
+        assert_eq!((WORKER_QAUTH_WIRE_BYTES, WORKER_STREAM_RECEIPT_BODY_BYTES, WORKER_STREAM_RECEIPT_WIRE_BYTES), (291, 257, 371));
+        let qa = auth.to_bytes();
+        assert_eq!(&qa[120..177], client.verifying_key().as_bytes());
+        assert_eq!(&qa[..120], &auth.message()[15..], "the wire body is the signed QAUTH body");
+        assert_eq!(WorkerQueryAuth::from_bytes(&qa), Some(auth));
+        assert!(auth.verify());
+        let wire = rc.to_bytes();
+        assert_eq!(&wire[32..89], rc.worker.as_bytes());
+        assert_eq!(word(&wire, 89), 77);
+        assert_eq!((half(&wire, 97), half(&wire, 101)), (3, 4));
+        assert_eq!((word(&wire, 105), word(&wire, 113), word(&wire, 249)), (9, 1_000, 5_000));
+        assert_eq!((&wire[185..217], &wire[217..249]), (&[0x11; 32][..], &[0x22; 32][..]));
+        assert_eq!(WorkerStreamReceipt::from_bytes(&wire), Some(rc));
+        assert!(WorkerStreamReceipt::from_bytes(&wire[1..]).is_none());
+        assert_eq!(rc.verify_against_client_auth(&auth, &[0x22; 32], 1_001, 32), Ok(()));
+    }
+
+    #[test]
+    fn tampered_or_foreign_frames_are_refused() {
+        let (_, worker, auth, rc) = fixture();
+        let mut wire = auth.to_bytes();
+        wire[40] ^= 1;
+        assert!(!WorkerQueryAuth::from_bytes(&wire).unwrap().verify(), "query_root is signed");
+        let mut wire = rc.to_bytes();
+        wire[200] ^= 1;
+        let bad = WorkerStreamReceipt::from_bytes(&wire).unwrap();
+        assert_eq!(bad.verify_against_client_auth(&auth, &[0x22; 32], 1_001, 32), Err(WorkerReceiptError::BadSignature));
+        let mut other = rc;
+        other.worker = Ed448SigningKey::from_seed([0x43; 57]).verifying_key();
+        assert!(!other.verify_worker_sig(), "a receipt does not verify under another worker key");
+        let foreign = WorkerQueryAuth::sign(auth.channel, 10, auth.query_root, auth.ksk_root, 990, 5_000, &worker);
+        assert_eq!(rc.verify_against_client_auth(&foreign, &[0x22; 32], 1_001, 32), Err(WorkerReceiptError::AuthMismatch));
+        assert_eq!(rc.verify_against_client_auth(&auth, &[0x23; 32], 1_001, 32), Err(WorkerReceiptError::BStarMismatch));
+        assert_eq!(rc.verify_against_client_auth(&auth, &[0x22; 32], 2_000, 32), Err(WorkerReceiptError::StaleSlot));
+    }
+
+    #[test]
+    fn committed_receipt_becomes_a_corrupt_stream_column_envelope() {
+        let (_, worker, _, rc) = fixture();
+        let (epoch, pq_root) = (4u64, [0x77; 32]);
+        let sig = rc.sign_commitment(&worker, epoch, &pq_root);
+        let env = rc.to_fraud_envelope(epoch, pq_root, sig, b"column evidence");
+        env.verify().unwrap();
+        assert_eq!(env.stmt_a.kind, FraudKind::CorruptStreamColumn);
+        assert_eq!(env.stmt_a.accused_operator, OperatorId::derive(&worker.verifying_key(), &pq_root));
+        let env = FraudProofEnvelope::from_bytes(&env.to_bytes()).unwrap();
+        assert_eq!(verify_stream_column_envelope(&env), Ok((rc, &b"column evidence"[..])));
+
+        // The receipt's own signature is a different message scheme and is no commitment.
+        let reused = rc.to_fraud_envelope(epoch, pq_root, rc.signature, &[]);
+        assert!(matches!(verify_stream_column_envelope(&reused), Err(WorkerReceiptError::Envelope(_))));
+        // A commitment by another key does not slash this worker.
+        let stranger = Ed448SigningKey::from_seed([0x99; 57]);
+        let forged = rc.to_fraud_envelope(epoch, pq_root, rc.sign_commitment(&stranger, epoch, &pq_root), &[]);
+        assert!(matches!(verify_stream_column_envelope(&forged), Err(WorkerReceiptError::Envelope(_))));
+        // The commitment must be to the receipt the evidence carries.
+        let mut swapped = env.clone();
+        let mut other = rc;
+        other.y_root = [0x33; 32];
+        swapped.aux_evidence[..WORKER_STREAM_RECEIPT_WIRE_BYTES].copy_from_slice(&other.sign(&worker).to_bytes());
+        assert_eq!(verify_stream_column_envelope(&swapped), Err(WorkerReceiptError::NotAReceiptCommitment));
+
+        // Two commitments to different receipts for one (channel, seq) are an equivocation proof.
+        let other = other.sign(&worker);
+        let sig_b = other.sign_commitment(&worker, epoch, &pq_root);
+        verify_equivocation(&worker.verifying_key(), &rc.commitment(epoch, &pq_root), &sig, &other.commitment(epoch, &pq_root), &sig_b)
+            .unwrap();
+    }
+}
