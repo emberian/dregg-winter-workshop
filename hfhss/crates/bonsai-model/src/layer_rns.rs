@@ -41,12 +41,14 @@
 //!   sacrificed per plane, so a dealer whose planes disagree breaks a per-plane relation, not the integer the planes
 //!   name. The client's input mask `rho` is random per plane and checked per plane by the client.
 
-use super::layer::{Ancestry, IntProj, Plan, RsqrtSite, FCW, FDW, FN, FNW, FQ, FROT, FX, TREE_ROOT};
-use super::mpc::ring::linear::Codes;
-use super::model::*;
-use super::mpc::ring::{linear, Arith, Aw, Fm61, Fp61, AuthRing, ZmExt2};
-use super::mpc::*;
-use dark_pouw::bonsai_ternary_pouw::HADAMARD_BLOCK;
+use crate::backend::{LocalShareMatmul, OverrideProjection, ProjectionBackend};
+use crate::config::{BonsaiConfig, ProjDescriptor, ProjKind};
+use crate::hadamard::{signed_fwht_ring, HADAMARD_BLOCK};
+use crate::layer::{Ancestry, IntProj, Plan, RsqrtSite, FCW, FDW, FGW, FN, FNW, FQ, FROT, FX, TREE_ROOT};
+use crate::model::*;
+use dark_3pc_core::mpc::ring::linear::Codes;
+use dark_3pc_core::mpc::ring::{linear, Arith, AuthRing, Aw, Fm61, Fp61, ZmExt2};
+use dark_3pc_core::mpc::*;
 
 /// The operations of the block whose construction depends on the ring beyond [`Ring`].
 pub trait BlockRing: AuthRing {
@@ -69,9 +71,10 @@ impl BlockRing for Fp61 {
         p.spline_to_v(spec, &x.to_au(), out_frac, out_int_bits).into()
     }
     fn gates_beta_g(p: &mut Party, plan: &Plan, b: &Aw<Self>, a: &Aw<Self>, t: usize, st: &Sites) -> (Aw<Self>, Aw<Self>) {
+        let nv = plan.gtabs.len();
         let tsg = [plan.sigmoid.clone()];
         let beta = spline_to(p, &SplineSpec { tables: &tsg, tab_of: None, in_frac: FN + FDW, val_bits: st.ab_vb }, b, 24, st.beta_out);
-        let tab_of: Vec<u16> = (0..t * NV).map(|i| (i % NV) as u16).collect();
+        let tab_of: Vec<u16> = (0..t * nv).map(|i| (i % nv) as u16).collect();
         let g = spline_to(p, &SplineSpec { tables: &plan.gtabs, tab_of: Some(&tab_of), in_frac: FN + FDW, val_bits: st.ab_vb }, a, 20, st.g_out);
         (beta, g)
     }
@@ -95,13 +98,14 @@ impl BlockRing for ZmExt2 {
         (&p.spline_to_v2_ext2(spec, &x.to_au2_ext(), out_frac, out_int_bits)).into()
     }
     fn gates_beta_g(p: &mut Party, plan: &Plan, b: &Aw<Self>, a: &Aw<Self>, t: usize, st: &Sites) -> (Aw<Self>, Aw<Self>) {
-        let n = t * NV;
-        let mut tables = Vec::with_capacity(NV + 1);
+        let nv = plan.gtabs.len();
+        let n = t * nv;
+        let mut tables = Vec::with_capacity(nv + 1);
         tables.push(plan.sigmoid.clone());
         tables.extend(plan.gtabs.iter().cloned());
         let mut tab_of = vec![0u16; 2 * n];
         for i in 0..n {
-            tab_of[n + i] = (i % NV + 1) as u16;
+            tab_of[n + i] = (i % nv + 1) as u16;
         }
         let mut ba = b.clone();
         ba.extend(a);
@@ -218,6 +222,8 @@ impl Sites {
 /// Every layer's post-norm + SwiGLU MLP (GDN and full-attention layers alike): projections, post-norm weight and site,
 /// the SiLU table and its input bound.
 pub struct MlpR {
+    pub layer: usize,
+    pub hadamard_block: usize,
     pub gate: ProjR,
     pub up: ProjR,
     pub down: ProjR,
@@ -227,36 +233,37 @@ pub struct MlpR {
     pub norm_post: NormSite,
     pub gate_vb: u32,
     pub gate_out: u32,
-    /// Declared bounds (bits, at their scales) of `up` (`2^37`), `act` (`2^44`) and `down` (`2^41`): `vb` of their
-    /// truncations (at `ZmExt2` the privacy bound's size, at `Fp61` `trunc_v`'s range).
+    /// Declared bounds (bits, at their scales) of `up` (`2^(FN + frot + FQ)`), `act` (`2^44`) and `down` (`2^(20 + frot + FQ)`).
     pub vb_up: u32,
     pub vb_act: u32,
     pub vb_down: u32,
 }
 
-/// The plan's projections and field constants in plane-wise form, and its sites.
+/// The plan's projections and field constants in plane-wise form, its architecture config, and its sites.
 pub struct PlanR {
+    pub layer: usize,
+    pub cfg: BonsaiConfig,
     pub qkv: ProjR,
     pub z: ProjR,
     pub out: ProjR,
     pub mlp: MlpR,
-    ln_in: Vec<i128>,
-    norm_w: Vec<i128>,
+    pub ln_in: Vec<i128>,
+    pub norm_w: Vec<i128>,
     pub sites: Sites,
 }
 
 impl PlanR {
-    /// From `plan` (byte codes copied), with layer 0's sites.
+    /// From `plan` (byte codes copied), with layer 0's sites (27B defaults).
     pub fn new(plan: &Plan) -> Self {
         assert!(plan.secret.is_none(), "the ring-generic block takes public weights (mode a)");
-        Self::build(plan, [&plan.qkv, &plan.z, &plan.out, &plan.gate, &plan.up, &plan.down].map(ProjR::of))
+        Self::build(0, BonsaiConfig::bonsai_27b(), plan, [&plan.qkv, &plan.z, &plan.out, &plan.gate, &plan.up, &plan.down].map(ProjR::of))
     }
 
     /// From `plan`, packing its projections' codes and releasing the byte codes (the full model's form).
     pub fn packed(plan: &mut Plan, sites: Sites) -> Self {
         assert!(plan.secret.is_none(), "the ring-generic block takes public weights (mode a)");
         let ps = [ProjR::packed(&mut plan.qkv), ProjR::packed(&mut plan.z), ProjR::packed(&mut plan.out), ProjR::packed(&mut plan.gate), ProjR::packed(&mut plan.up), ProjR::packed(&mut plan.down)];
-        let mut r = Self::build(plan, ps);
+        let mut r = Self::build(0, BonsaiConfig::bonsai_27b(), plan, ps);
         r.sites = sites;
         r
     }
@@ -264,20 +271,49 @@ impl PlanR {
     /// From the GDN projections and the MLP built elsewhere (the full model's packed loader); `plan` supplies the norm
     /// weights.
     pub fn from_parts(plan: &Plan, qkv: ProjR, z: ProjR, out: ProjR, mlp: MlpR, sites: Sites) -> Self {
-        let ints = |v: &[u64]| -> Vec<i128> { v.iter().map(|&x| fp_signed(x)).collect() };
-        Self { qkv, z, out, mlp, ln_in: ints(&plan.ln_in), norm_w: ints(&plan.norm_w), sites }
+        Self::from_parts_cfg(mlp.layer, BonsaiConfig::bonsai_27b(), plan, qkv, z, out, mlp, sites)
     }
 
-    fn build(plan: &Plan, ps: [ProjR; 6]) -> Self {
+    /// Config-driven constructor supporting 27B (`H_1024`), 2B (`H_512`), or synthetic configs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts_cfg(layer: usize, cfg: BonsaiConfig, plan: &Plan, qkv: ProjR, z: ProjR, out: ProjR, mut mlp: MlpR, sites: Sites) -> Self {
+        let ints = |v: &[u64]| -> Vec<i128> { v.iter().map(|&x| fp_signed(x)).collect() };
+        mlp.layer = layer;
+        mlp.hadamard_block = cfg.hadamard_block;
+        Self { layer, cfg, qkv, z, out, mlp, ln_in: ints(&plan.ln_in), norm_w: ints(&plan.norm_w), sites }
+    }
+
+    fn build(layer: usize, cfg: BonsaiConfig, plan: &Plan, ps: [ProjR; 6]) -> Self {
         let ints = |v: &[u64]| -> Vec<i128> { v.iter().map(|&x| fp_signed(x)).collect() };
         let [qkv, z, out, gate, up, down] = ps;
-        let mlp = MlpR { gate, up, down, ln_post: ints(&plan.ln_post), rs_post: plan.rs_post.clone(), silu16: plan.silu16.clone(), norm_post: NormSite { pre: 4, vb_x: 30, vb_out: 55 }, gate_vb: FN + FROT + FQ + 4, gate_out: 5, vb_up: 37 + 5, vb_act: 49, vb_down: 47 };
-        Self { qkv, z, out, mlp, ln_in: ints(&plan.ln_in), norm_w: ints(&plan.norm_w), sites: Sites::layer0() }
+        let frot = cfg.hadamard_frot();
+        let fproj = FN + frot + FQ;
+        let mlp = MlpR {
+            layer,
+            hadamard_block: cfg.hadamard_block,
+            gate,
+            up,
+            down,
+            ln_post: ints(&plan.ln_post),
+            rs_post: plan.rs_post.clone(),
+            silu16: plan.silu16.clone(),
+            norm_post: NormSite { pre: 4, vb_x: 30, vb_out: 55 },
+            gate_vb: fproj + 4,
+            gate_out: 5,
+            vb_up: fproj + 5,
+            vb_act: 49,
+            vb_down: 20 + frot + FQ + 6,
+        };
+        Self { layer, cfg, qkv, z, out, mlp, ln_in: ints(&plan.ln_in), norm_w: ints(&plan.norm_w), sites: Sites::layer0() }
     }
 }
 
 pub fn rotate_r<R: AuthRing>(x: &Aw<R>, t: usize, signs: &[i8]) -> Aw<R> {
-    x.lin(|v| linear::rotate::<Fp61>(v, t, signs, HADAMARD_BLOCK), |v| linear::rotate::<Fm61>(v, t, signs, HADAMARD_BLOCK))
+    signed_fwht_ring(x, t, signs, HADAMARD_BLOCK)
+}
+
+pub fn rotate_r_block<R: AuthRing>(x: &Aw<R>, t: usize, signs: &[i8], block: usize) -> Aw<R> {
+    signed_fwht_ring(x, t, signs, block)
 }
 
 pub fn gemm_r<R: AuthRing>(proj: &ProjR, x: &Aw<R>, t: usize) -> Aw<R> {
@@ -296,36 +332,36 @@ fn row_sums_r<R: AuthRing>(x: &Aw<R>, group: usize) -> Aw<R> {
     x.lin(|v| linear::row_sums::<Fp61>(v, group), |v| linear::row_sums::<Fm61>(v, group))
 }
 
-/// Causal depthwise conv over the token forest (`layer.rs`'s conv1d) in plane `F`.
-fn conv1d<F: super::mpc::ring::Plane>(qkv: &[u64], t: usize, taps: &[i64], anc: &Ancestry) -> Vec<u64> {
-    let mut conv = vec![0u64; t * QKV];
+/// Causal depthwise conv over the token forest in plane `F` (parameterized by `qkv_dim` and `conv_k`).
+fn conv1d_cfg<F: dark_3pc_core::mpc::ring::Plane>(qkv: &[u64], t: usize, taps: &[i64], anc: &Ancestry, qkv_dim: usize, conv_k: usize) -> Vec<u64> {
+    let mut conv = vec![0u64; t * qkv_dim];
     for r in 0..t {
-        for ch in 0..QKV {
+        for ch in 0..qkv_dim {
             let mut acc: i128 = 0;
-            for j in 0..CONV_K {
+            for j in 0..conv_k {
                 if let Some(src) = anc.conv_src(r, j) {
-                    acc += taps[ch * CONV_K + j] as i128 * qkv[src * QKV + ch] as i128;
+                    acc += taps[ch * conv_k + j] as i128 * qkv[src * qkv_dim + ch] as i128;
                 }
             }
-            conv[r * QKV + ch] = F::from_i128(acc);
+            conv[r * qkv_dim + ch] = F::from_i128(acc);
         }
     }
     conv
 }
 
 /// The decay prefix sums in plane `F`: `dlt[h, (ti, si)] = c_ti - c_si`, `c` the gate sums along each root path.
-fn decay_dlt<F: super::mpc::ring::Plane>(g: &[u64], t: usize, anc: &Ancestry) -> Vec<u64> {
-    let mut cum = vec![0u64; t * NV];
+fn decay_dlt_cfg<F: dark_3pc_core::mpc::ring::Plane>(g: &[u64], t: usize, anc: &Ancestry, nv: usize) -> Vec<u64> {
+    let mut cum = vec![0u64; t * nv];
     for r in 0..t {
         let pa = anc.parents[r];
-        for h in 0..NV {
-            cum[r * NV + h] = if pa == TREE_ROOT { g[r * NV + h] } else { F::add(cum[pa as usize * NV + h], g[r * NV + h]) };
+        for h in 0..nv {
+            cum[r * nv + h] = if pa == TREE_ROOT { g[r * nv + h] } else { F::add(cum[pa as usize * nv + h], g[r * nv + h]) };
         }
     }
-    let mut dlt = Vec::with_capacity(NV * anc.pairs.len());
-    for h in 0..NV {
+    let mut dlt = Vec::with_capacity(nv * anc.pairs.len());
+    for h in 0..nv {
         for &(ti, si) in &anc.pairs {
-            dlt.push(F::sub(cum[ti * NV + h], cum[si * NV + h]));
+            dlt.push(F::sub(cum[ti * nv + h], cum[si * nv + h]));
         }
     }
     dlt
@@ -433,17 +469,18 @@ fn trc<R: BlockRing>(p: &mut Party, trace: bool, name: &str, frac: u32, v: &Aw<R
     }
 }
 
-/// A token RMSNorm (`layer.rs`'s input and post norms): `x` at `2^24` (`t x D`), weights `g` at `2^FNW`, output at
-/// `2^FN` ([`NormSite`]).
+/// A token RMSNorm (`layer.rs`'s input and post norms): `x` at `2^24` (`t x dim`), weights `g` (`dim`) at `2^FNW`,
+/// output at `2^FN` ([`NormSite`]). Works for any `dim` (`2048` on 2B, `5120` on 27B, or synthetic test widths).
 pub fn rmsnorm_r<R: BlockRing>(p: &mut Party, rs: &RsqrtSite, site: &NormSite, x: &Aw<R>, g: &[i128]) -> Aw<R> {
+    let dim = g.len();
     let fx = FX - site.pre;
     assert_eq!(rs.fw, 2 * fx, "rsqrt site reads the squares at 2^{} but the norm makes them at 2^{}", rs.fw, 2 * fx);
     let xs = tv(p, x, site.vb_x, site.pre);
     let sq = square(p, &xs);
-    let ss = row_sums_r(&sq, D);
-    let w = p.add_const_r(&ss, R::from_i128(qi(D as f64 * EPS, 2 * fx)));
+    let ss = row_sums_r(&sq, dim);
+    let w = p.add_const_r(&ss, R::from_i128(qi(dim as f64 * EPS, 2 * fx)));
     let y = rsqrt_wide_r(p, rs, &w); // 2^fy
-    let prd = mul_rows(p, &xs, &y, D); // 2^(fx + fy)
+    let prd = mul_rows(p, &xs, &y, dim); // 2^(fx + fy)
     let prd = scale_cols_r(&prd, g); // 2^(fx + fy + FNW)
     tv(p, &prd, site.vb_out, fx + rs.fy + FNW - FN)
 }
@@ -459,47 +496,81 @@ pub struct GdnFront<R: AuthRing> {
     pub g: Aw<R>,
 }
 
-fn gdn_front_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0: &Aw<R>, t: usize, conv: &dyn Fn(&Aw<R>) -> Aw<R>, trace: bool) -> GdnFront<R> {
+fn gdn_front_with_backend<R: BlockRing, B: ProjectionBackend<R> + ?Sized>(
+    p: &mut Party,
+    plan: &Plan,
+    pr: &PlanR,
+    x0: &Aw<R>,
+    t: usize,
+    conv: &dyn Fn(&Aw<R>) -> Aw<R>,
+    trace: bool,
+    backend: &mut B,
+) -> GdnFront<R> {
+    let cfg = &pr.cfg;
+    let (d_model, nv, hd) = (cfg.hidden_size, cfg.linear_num_value_heads, cfg.linear_head_dim);
+    let (key_dim, qkv_dim) = (cfg.key_dim(), cfg.qkv_dim());
+    let frot = cfg.hadamard_frot();
+    let fproj = FN + frot + FQ;
     let st = &pr.sites;
+
     // ---- input RMSNorm ----
     p.stage("rmsnorm_in");
     let xn1 = rmsnorm_r(p, &plan.rs_in, &st.norm_in, x0, &pr.ln_in);
     trc(p, trace, "xn1", FN, &xn1);
 
-    // ---- projections (local) ----
+    // ---- projections through ProjectionBackend seam ----
     p.stage("linear_gdn_in");
-    let xr = rotate_r(&xn1, t, &pr.qkv.signs);
-    let mut qkv = gemm_r(&pr.qkv, &xr, t); // 2^37
+    let desc_qkv = ProjDescriptor {
+        layer: pr.layer,
+        kind: ProjKind::GdnQkv,
+        in_dim: d_model,
+        out_dim: qkv_dim,
+        hadamard_block: cfg.hadamard_block,
+        in_frac: FN,
+        out_frac: fproj,
+        out_vb: fproj + 6,
+        out_shift: 0,
+    };
+    let desc_z = ProjDescriptor {
+        layer: pr.layer,
+        kind: ProjKind::GdnZ,
+        in_dim: d_model,
+        out_dim: cfg.val_dim(),
+        hadamard_block: cfg.hadamard_block,
+        in_frac: FN,
+        out_frac: fproj,
+        out_vb: st.z_vb,
+        out_shift: 0,
+    };
+    let (mut qkv, z) = backend.project_pair(p, desc_qkv, &pr.qkv, desc_z, &pr.z, &xn1, t);
     if p.fire("linear") {
         qkv.v[0] = R::add(qkv.v[0], R::from_i128(TAMPER_DELTA as i128));
     }
-    let xz = if pr.z.signs == pr.qkv.signs { xr } else { rotate_r(&xn1, t, &pr.z.signs) };
-    let z = gemm_r(&pr.z, &xz, t);
-    let a = dense_r(&xn1, t, &plan.wa, NV, D); // 2^32
-    let b = dense_r(&xn1, t, &plan.wb, NV, D);
-    trc(p, trace, "qkv", FN + FROT + FQ, &qkv);
-    // conv1d (causal, depthwise), 2^49
+    let a = dense_r(&xn1, t, &plan.wa, nv, d_model); // 2^32
+    let b = dense_r(&xn1, t, &plan.wb, nv, d_model);
+    trc(p, trace, "qkv", fproj, &qkv);
+    // conv1d (causal, depthwise), 2^(fproj + FCW)
     let cv = conv(&qkv);
     p.stage("silu_conv");
     let t64 = [plan.silu64.clone()];
-    let cfrac = FN + FROT + FQ + FCW;
+    let cfrac = fproj + FCW;
     let conv_act = spline_to(p, &SplineSpec { tables: &t64, tab_of: None, in_frac: cfrac, val_bits: st.conv_vb }, &cv, 16, st.conv_out);
     trc(p, trace, "conv_act", 16, &conv_act);
-    let qk_idx: Vec<usize> = (0..t).flat_map(|r| r * QKV..r * QKV + 2 * KEY_DIM).collect();
-    let v_idx: Vec<usize> = (0..t).flat_map(|r| r * QKV + 2 * KEY_DIM..(r + 1) * QKV).collect();
+    let qk_idx: Vec<usize> = (0..t).flat_map(|r| r * qkv_dim..r * qkv_dim + 2 * key_dim).collect();
+    let v_idx: Vec<usize> = (0..t).flat_map(|r| r * qkv_dim + 2 * key_dim..(r + 1) * qkv_dim).collect();
     let (qk, v) = (conv_act.gather(&qk_idx), conv_act.gather(&v_idx));
 
     // ---- q/k L2 norms ----
     p.stage("l2norm_qk");
     let sq = square(p, &qk); // 2^32
-    let ss = row_sums_r(&sq, HD); // t x 32 heads
+    let ss = row_sums_r(&sq, hd); // t x (2 * NK) heads
     let w = p.add_const_r(&ss, R::from_i128(qi(EPS, 32)));
     let y = rsqrt_wide_r(p, &plan.rs_qk, &w); // 2^20
-    let prd = mul_rows(p, &qk, &y, HD); // 2^36
-    let (qscale, kscale) = (R::from_i128(qi(1.0 / (HD as f64).sqrt(), 12)), R::from_i128(1 << 12));
+    let prd = mul_rows(p, &qk, &y, hd); // 2^36
+    let (qscale, kscale) = (R::from_i128(qi(1.0 / (hd as f64).sqrt(), 12)), R::from_i128(1 << 12));
     let prd = Aw::<R> {
-        v: prd.v.iter().enumerate().map(|(i, &e)| R::mul(e, if (i % (2 * KEY_DIM)) < KEY_DIM { qscale } else { kscale })).collect(),
-        m: prd.m.iter().enumerate().map(|(i, &m)| R::mac_scale(if (i % (2 * KEY_DIM)) < KEY_DIM { qscale } else { kscale }, m)).collect(),
+        v: prd.v.iter().enumerate().map(|(i, &e)| R::mul(e, if (i % (2 * key_dim)) < key_dim { qscale } else { kscale })).collect(),
+        m: prd.m.iter().enumerate().map(|(i, &m)| R::mac_scale(if (i % (2 * key_dim)) < key_dim { qscale } else { kscale }, m)).collect(),
     }; // 2^48
     let qkn = tv(p, &prd, 49, 24);
     trc(p, trace, "qkn", 24, &qkn);
@@ -531,49 +602,81 @@ fn decay_r<R: BlockRing>(p: &mut Party, plan: &Plan, dlt: &Aw<R>) -> Aw<R> {
     gam
 }
 
-/// Optional outsourced `out_proj` hook (Mode B): takes rotated `gated` at `2^25` (`t x K`) and returns `attn` at `2^24`.
+/// Optional outsourced `out_proj` hook (Mode B): takes rotated `gated` at `2^(20 + frot)` (`t x K`) and returns `attn` at `2^24`.
 pub type OutProjHookR<'a, R> = Option<&'a mut dyn FnMut(&mut Party, &Aw<R>, usize) -> Aw<R>>;
 
-/// The GDN mixer's per-token back: gated RMSNorm against `SiLU(z)`, out_proj, residual. Returns `h1 = x0 + attn`.
-fn gdn_back_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, core: &Aw<R>, z: &Aw<R>, x0: &Aw<R>, t: usize, trace: bool, out_hook: OutProjHookR<'_, R>) -> Aw<R> {
+/// The GDN mixer's per-token back: gated RMSNorm against `SiLU(z)`, `out_proj` through `backend`, residual.
+/// Returns `h1 = x0 + attn`.
+#[allow(clippy::too_many_arguments)]
+fn gdn_back_with_backend<R: BlockRing, B: ProjectionBackend<R> + ?Sized>(
+    p: &mut Party,
+    plan: &Plan,
+    pr: &PlanR,
+    core: &Aw<R>,
+    z: &Aw<R>,
+    x0: &Aw<R>,
+    t: usize,
+    trace: bool,
+    backend: &mut B,
+) -> Aw<R> {
+    let cfg = &pr.cfg;
+    let hd = cfg.linear_head_dim;
+    let frot = cfg.hadamard_frot();
+    let fproj = FN + frot + FQ;
+    let f_out_raw = 20 + frot + FQ;
     let st = &pr.sites;
+
     // ---- gated RMSNorm ----
     p.stage("gated_norm");
     let fc = 22 - st.core_pre;
     assert_eq!(plan.rs_g.fw, 2 * fc, "gated-norm rsqrt site scale");
     let cs = tv(p, core, 22 + 3, st.core_pre);
     let sq = square(p, &cs); // 2^(2 fc)
-    let ss = row_sums_r(&sq, HD);
-    let w = p.add_const_r(&ss, R::from_i128(qi(HD as f64 * EPS, 2 * fc)));
+    let ss = row_sums_r(&sq, hd);
+    let w = p.add_const_r(&ss, R::from_i128(qi(hd as f64 * EPS, 2 * fc)));
     let y = rsqrt_wide_r(p, &plan.rs_g, &w); // 2^fy
-    let o = mul_rows(p, &cs, &y, HD); // 2^(fc + fy)
+    let o = mul_rows(p, &cs, &y, hd); // 2^(fc + fy)
     let o = scale_cols_r(&o, &pr.norm_w); // 2^(fc + fy + FGW)
-    let o = tv(p, &o, 56, fc + plan.rs_g.fy + super::layer::FGW - 20); // 2^20
+    let o = tv(p, &o, 56, fc + plan.rs_g.fy + FGW - 20); // 2^20
     let t64 = [plan.silu64.clone()];
-    let sz = spline_to(p, &SplineSpec { tables: &t64, tab_of: None, in_frac: FN + FROT + FQ, val_bits: st.z_vb }, z, 20, st.z_out);
+    let sz = spline_to(p, &SplineSpec { tables: &t64, tab_of: None, in_frac: fproj, val_bits: st.z_vb }, z, 20, st.z_out);
     let gated = mul(p, &o, &sz); // 2^40
     let gated = tv(p, &gated, 49, 20);
     trc(p, trace, "gated", 20, &gated);
 
-    // ---- out_proj + residual ----
+    // ---- out_proj (via ProjectionBackend) + residual ----
     p.stage("out_proj");
-    let gr = rotate_r(&gated, t, &pr.out.signs); // 2^25
-    let attn24 = match out_hook {
-        Some(h) => h(p, &gr, t),
-        None => {
-            let attn = gemm_r(&pr.out, &gr, t); // 2^41
-            tv(p, &attn, st.vb_attn, 17)
-        }
+    let desc_out = ProjDescriptor {
+        layer: pr.layer,
+        kind: ProjKind::GdnOut,
+        in_dim: cfg.val_dim(),
+        out_dim: cfg.hidden_size,
+        hadamard_block: cfg.hadamard_block,
+        in_frac: 20,
+        out_frac: FX,
+        out_vb: st.vb_attn,
+        out_shift: f_out_raw - FX,
     };
+    let attn24 = backend.project(p, desc_out, &pr.out, &gated, t);
     let h1 = x0.add(&attn24);
-    trc(p, trace, "attn", 24, &attn24);
-    trc(p, trace, "h1", 24, &h1);
+    trc(p, trace, "attn", FX, &attn24);
+    trc(p, trace, "h1", FX, &h1);
     h1
 }
 
-/// The shared post-norm + SwiGLU MLP of every layer: `h1 -> y = h1 + down(SiLU(gate) up)`, at `2^24`.
-pub fn mlp_r<R: BlockRing>(p: &mut Party, m: &MlpR, h1: &Aw<R>, t: usize, trace: bool) -> Aw<R> {
+/// The shared post-norm + SwiGLU MLP of every layer routed through `backend`: `h1 -> y = h1 + down(SiLU(gate) up)` at `2^24`.
+pub fn mlp_with_backend<R: BlockRing, B: ProjectionBackend<R> + ?Sized>(
+    p: &mut Party,
+    m: &MlpR,
+    h1: &Aw<R>,
+    t: usize,
+    trace: bool,
+    backend: &mut B,
+) -> Aw<R> {
     let st = m;
+    let frot = m.hadamard_block.trailing_zeros() / 2;
+    let fproj = FN + frot + FQ;
+    let f_down_raw = 20 + frot + FQ;
     // ---- post RMSNorm ----
     p.stage("rmsnorm_post");
     let xn2 = rmsnorm_r(p, &m.rs_post, &m.norm_post, h1, &m.ln_post);
@@ -581,41 +684,92 @@ pub fn mlp_r<R: BlockRing>(p: &mut Party, m: &MlpR, h1: &Aw<R>, t: usize, trace:
 
     // ---- SwiGLU MLP ----
     p.stage("linear_mlp_gate_up");
-    let xr2 = rotate_r(&xn2, t, &m.gate.signs);
-    let gt = gemm_r(&m.gate, &xr2, t); // 2^37
-    let upv = gemm_r(&m.up, &xr2, t);
-    trc(p, trace, "gate", FN + FROT + FQ, &gt);
+    let desc_gate = ProjDescriptor {
+        layer: m.layer,
+        kind: ProjKind::MlpGate,
+        in_dim: m.gate.k,
+        out_dim: m.gate.n,
+        hadamard_block: m.hadamard_block,
+        in_frac: FN,
+        out_frac: fproj,
+        out_vb: st.gate_vb,
+        out_shift: 0,
+    };
+    let desc_up = ProjDescriptor {
+        layer: m.layer,
+        kind: ProjKind::MlpUp,
+        in_dim: m.up.k,
+        out_dim: m.up.n,
+        hadamard_block: m.hadamard_block,
+        in_frac: FN,
+        out_frac: fproj,
+        out_vb: st.vb_up,
+        out_shift: 0,
+    };
+    let (gt, upv) = backend.project_pair(p, desc_gate, &m.gate, desc_up, &m.up, &xn2, t);
+    trc(p, trace, "gate", fproj, &gt);
     p.stage("silu_mlp");
     let t16 = [m.silu16.clone()];
-    let sg = spline_to(p, &SplineSpec { tables: &t16, tab_of: None, in_frac: FN + FROT + FQ, val_bits: st.gate_vb }, &gt, 20, st.gate_out);
-    let up24 = tv(p, &upv, st.vb_up, 13);
+    let sg = spline_to(p, &SplineSpec { tables: &t16, tab_of: None, in_frac: fproj, val_bits: st.gate_vb }, &gt, 20, st.gate_out);
+    let up24 = tv(p, &upv, st.vb_up, fproj - 24);
     let act = mul(p, &sg, &up24); // 2^44
     let act = tv(p, &act, st.vb_act, 24); // 2^20
     trc(p, trace, "act", 20, &act);
     p.stage("linear_mlp_down");
-    let ar = rotate_r(&act, t, &m.down.signs); // 2^25
-    let dn = gemm_r(&m.down, &ar, t); // 2^41
+    let desc_down = ProjDescriptor {
+        layer: m.layer,
+        kind: ProjKind::MlpDown,
+        in_dim: m.down.k,
+        out_dim: m.down.n,
+        hadamard_block: m.hadamard_block,
+        in_frac: 20,
+        out_frac: FX,
+        out_vb: st.vb_down,
+        out_shift: f_down_raw - FX,
+    };
+    let dn24 = backend.project(p, desc_down, &m.down, &act, t);
     p.stage("residual_out");
-    let dn24 = tv(p, &dn, st.vb_down, 17);
-    trc(p, trace, "down", 24, &dn24);
+    trc(p, trace, "down", FX, &dn24);
     let y = h1.add(&dn24);
     p.stage("done");
     y
 }
 
-/// [`super::layer::run_block_tree`]'s Mode A/B path over ring `R` (module doc): `x0` at `2^24` (`t x D`), `trace`
-/// opens the named intermediates to the client in `R`'s encoding.
-pub fn run_block_tree_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0: &Aw<R>, anc: &Ancestry, trace: bool, out_hook: OutProjHookR<'_, R>) -> Aw<R> {
+/// Default local-matmul wrapper around [`mlp_with_backend`].
+pub fn mlp_r<R: BlockRing>(p: &mut Party, m: &MlpR, h1: &Aw<R>, t: usize, trace: bool) -> Aw<R> {
+    mlp_with_backend(p, m, h1, t, trace, &mut LocalShareMatmul)
+}
+
+/// [`crate::layer::run_block_tree`]'s Mode A/B path over ring `R` routed through any [`ProjectionBackend`].
+pub fn run_block_tree_with_backend<R: BlockRing, B: ProjectionBackend<R> + ?Sized>(
+    p: &mut Party,
+    plan: &Plan,
+    pr: &PlanR,
+    x0: &Aw<R>,
+    anc: &Ancestry,
+    trace: bool,
+    backend: &mut B,
+) -> Aw<R> {
     assert!(plan.secret.is_none() && !plan.fold_norm && plan.norm_defer_in.is_none(), "the ring-generic block covers mode a without --fold-norm and --norm-defer-in");
+    let cfg = &pr.cfg;
+    let (d_model, nk, nv, hd, qkv_dim, conv_k) = (
+        cfg.hidden_size,
+        cfg.linear_num_key_heads,
+        cfg.linear_num_value_heads,
+        cfg.linear_head_dim,
+        cfg.qkv_dim(),
+        cfg.linear_conv_kernel_dim,
+    );
+    let (key_dim, val_dim) = (cfg.key_dim(), cfg.val_dim());
     let t = anc.parents.len();
-    assert_eq!(x0.len(), t * D);
-    let conv = |qkv: &Aw<R>| qkv.lin(|v| conv1d::<Fp61>(v, t, &plan.conv, anc), |v| conv1d::<Fm61>(v, t, &plan.conv, anc));
-    let GdnFront { qkv: _, z, qkn, v, beta, g } = gdn_front_r(p, plan, pr, x0, t, &conv, trace);
+    assert_eq!(x0.len(), t * d_model);
+    let conv = |qkv: &Aw<R>| qkv.lin(|v| conv1d_cfg::<Fp61>(v, t, &plan.conv, anc, qkv_dim, conv_k), |v| conv1d_cfg::<Fm61>(v, t, &plan.conv, anc, qkv_dim, conv_k));
+    let GdnFront { qkv: _, z, qkn, v, beta, g } = gdn_front_with_backend(p, plan, pr, x0, t, &conv, trace, backend);
 
     // ---- decay matrix Gamma_ts = exp(c_t - c_s), s a strict ancestor of t ----
     p.stage("decay_exp");
     let np = anc.pairs.len();
-    let dlt = g.lin(|v| decay_dlt::<Fp61>(v, t, anc), |v| decay_dlt::<Fm61>(v, t, anc));
+    let dlt = g.lin(|v| decay_dlt_cfg::<Fp61>(v, t, anc, nv), |v| decay_dlt_cfg::<Fm61>(v, t, anc, nv));
     let gam = decay_r(p, plan, &dlt);
     let pair_idx = |h: usize, ti: usize, si: usize| h * np + anc.pidx[ti * t + si];
 
@@ -624,27 +778,27 @@ pub fn run_block_tree_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0
     tally::<R>(p, "to_pair", qkn.len(), 2 * qkn.len());
     let qkp = p.to_pair_r(&qkn, D0);
     let heads = |off: usize| -> Vec<Aw<R>> {
-        (0..NK).map(|h| qkp.gather(&(0..t).flat_map(|r| r * 2 * KEY_DIM + off + h * HD..r * 2 * KEY_DIM + off + (h + 1) * HD).collect::<Vec<_>>())).collect()
+        (0..nk).map(|h| qkp.gather(&(0..t).flat_map(|r| r * 2 * key_dim + off + h * hd..r * 2 * key_dim + off + (h + 1) * hd).collect::<Vec<_>>())).collect()
     };
-    let (qh, kh) = (heads(0), heads(KEY_DIM));
-    let kt: Vec<Aw<R>> = kh.iter().map(|m| m.gather(&(0..HD * t).map(|i| (i % t) * HD + i / t).collect::<Vec<_>>())).collect();
-    tally::<R>(p, "matmul", NK * t * t, mm_words(NK, t, HD, t, true));
-    let kk = p.matmul_pair_r(D0, &kh, &kh, t, HD, t, true);
-    tally::<R>(p, "matmul", NK * t * t, mm_words(NK, t, HD, t, false));
-    let qkm = p.matmul_pair_r(D0, &qh, &kt, t, HD, t, false);
+    let (qh, kh) = (heads(0), heads(key_dim));
+    let kt: Vec<Aw<R>> = kh.iter().map(|m| m.gather(&(0..hd * t).map(|i| (i % t) * hd + i / t).collect::<Vec<_>>())).collect();
+    tally::<R>(p, "matmul", nk * t * t, mm_words(nk, t, hd, t, true));
+    let kk = p.matmul_pair_r(D0, &kh, &kh, t, hd, t, true);
+    tally::<R>(p, "matmul", nk * t * t, mm_words(nk, t, hd, t, false));
+    let qkm = p.matmul_pair_r(D0, &qh, &kt, t, hd, t, false);
     let mut flat = Aw::<R>::default();
     for x in kk.iter().chain(qkm.iter()) {
         flat.extend(x);
     }
     let flat = tvd(p, &flat, 49, 24, Some(D0)); // 2^24
-    let (kk24, qk24) = (flat.range(0..NK * t * t), flat.range(NK * t * t..flat.len()));
+    let (kk24, qk24) = (flat.range(0..nk * t * t), flat.range(nk * t * t..flat.len()));
     trc(p, trace, "qk24", 24, &qk24);
 
     p.stage("gdn_mix");
     let npairs = gam.len();
     let mut gidx = Vec::with_capacity(npairs);
-    for h in 0..NV {
-        let kh_ = h / (NV / NK);
+    for h in 0..nv {
+        let kh_ = h / (nv / nk);
         for &(ti, si) in &anc.pairs {
             gidx.push(kh_ * t * t + ti * t + si);
         }
@@ -658,9 +812,9 @@ pub fn run_block_tree_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0
     let pk = tv(p, &pk, 49, 24);
     let bmap: Vec<u32> = {
         let mut m = Vec::with_capacity(npairs);
-        for h in 0..NV {
+        for h in 0..nv {
             for &(ti, _si) in &anc.pairs {
-                m.push((ti * NV + h) as u32);
+                m.push((ti * nv + h) as u32);
             }
         }
         m
@@ -668,12 +822,10 @@ pub fn run_block_tree_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0
     let lb = mul_map(p, &pk, &beta, &bmap); // 2^48
     let lb = tvd(p, &lb, 49, 24, Some(D0)); // L at 2^24
     let pq = tvd(p, &pq, 49, 20, Some(D0)); // P off-diagonal at 2^28
-    let vmap: Vec<u32> = (0..t * VAL_DIM).map(|i| ((i / VAL_DIM) * NV + (i % VAL_DIM) / HD) as u32).collect();
+    let vmap: Vec<u32> = (0..t * val_dim).map(|i| ((i / val_dim) * nv + (i % val_dim) / hd) as u32).collect();
     let bv = mul_map(p, &v, &beta, &vmap); // 2^40
     let bv = tvd(p, &bv, 46, 18, Some(D0)); // 2^22
-    // The forward substitution reads pair-held inputs. At Fp61 the truncations above already are (dealer D0); at ZmExt2 their
-    // outputs are three-way and D0 hands its shares of all four over in one message.
-    let diag_idx: Vec<usize> = (0..NK).flat_map(|kh_| (0..t).map(move |ti| kh_ * t * t + ti * t + ti)).collect();
+    let diag_idx: Vec<usize> = (0..nk).flat_map(|kh_| (0..t).map(move |ti| kh_ * t * t + ti * t + ti)).collect();
     let mut cat = lb.clone();
     for x in [&pq, &bv, &qk24.gather(&diag_idx)] {
         cat.extend(x);
@@ -683,13 +835,11 @@ pub fn run_block_tree_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0
     let (o1, o2, o3) = (lb.len(), lb.len() + pq.len(), lb.len() + pq.len() + bv.len());
     let (lb, pq, bv, qkd) = (cat.range(0..o1), cat.range(o1..o2), cat.range(o2..o3), cat.range(o3..cat.len()));
     let sixteen = R::from_i128(1 << 4);
-    let mut lmat = vec![Aw::<R>::zeros(t * t); NV];
-    let mut pmat = vec![Aw::<R>::zeros(t * t); NV];
-    let mut bvh = vec![Aw::<R>::zeros(t * HD); NV];
-    // L and P off the token's root path stay an authenticated 0: the forward substitution for token ti then reads only
-    // its ancestors' rows, which read only theirs, i.e. the chain over its path.
-    for h in 0..NV {
-        let kh_ = h / (NV / NK);
+    let mut lmat = vec![Aw::<R>::zeros(t * t); nv];
+    let mut pmat = vec![Aw::<R>::zeros(t * t); nv];
+    let mut bvh = vec![Aw::<R>::zeros(t * hd); nv];
+    for h in 0..nv {
+        let kh_ = h / (nv / nk);
         for &(ti, si) in &anc.pairs {
             let pi = pair_idx(h, ti, si);
             (lmat[h].v[ti * t + si], lmat[h].m[ti * t + si]) = (lb.v[pi], lb.m[pi]);
@@ -698,56 +848,282 @@ pub fn run_block_tree_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0
         for ti in 0..t {
             let di = kh_ * t + ti;
             (pmat[h].v[ti * t + ti], pmat[h].m[ti * t + ti]) = (R::mul(qkd.v[di], sixteen), R::mac_scale(sixteen, qkd.m[di]));
-            for j in 0..HD {
-                let bi = ti * VAL_DIM + h * HD + j;
-                (bvh[h].v[ti * HD + j], bvh[h].m[ti * HD + j]) = (bv.v[bi], bv.m[bi]);
+            for j in 0..hd {
+                let bi = ti * val_dim + h * hd + j;
+                (bvh[h].v[ti * hd + j], bvh[h].m[ti * hd + j]) = (bv.v[bi], bv.m[bi]);
             }
         }
     }
     p.stage("gdn_forward_sub");
-    tally::<R>(p, "forward_sub", NV * t * HD, fs_words(t));
-    let core_h = p.gdn_forward_sub_r(D0, &lmat, &pmat, &bvh, t, HD, 24, 28, 22, 22, 6, 3);
-    let core = heads_to_rows(&core_h, t);
+    tally::<R>(p, "forward_sub", nv * t * hd, fs_words_cfg(t, nv, hd));
+    let core_h = p.gdn_forward_sub_r(D0, &lmat, &pmat, &bvh, t, hd, 24, 28, 22, 22, 6, 3);
+    let core = heads_to_rows_cfg(&core_h, t, nv, hd);
     trc(p, trace, "core", 22, &core);
-    let h1 = gdn_back_r(p, plan, pr, &core, &z, x0, t, trace, out_hook);
-    mlp_r(p, &pr.mlp, &h1, t, trace)
+    let h1 = gdn_back_with_backend(p, plan, pr, &core, &z, x0, t, trace, backend);
+    mlp_with_backend(p, &pr.mlp, &h1, t, trace, backend)
+}
+
+/// [`crate::layer::run_block_tree`]'s Mode A/B path over ring `R` (`LocalShareMatmul`, or [`OverrideProjection`] on
+/// `(pr.layer, ProjKind::GdnOut)` when `out_hook` is supplied).
+pub fn run_block_tree_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0: &Aw<R>, anc: &Ancestry, trace: bool, out_hook: OutProjHookR<'_, R>) -> Aw<R> {
+    match out_hook {
+        Some(h) => {
+            let mut backend = OverrideProjection::new(
+                LocalShareMatmul,
+                pr.layer,
+                ProjKind::GdnOut,
+                |p: &mut Party, _desc: ProjDescriptor, gr: &Aw<R>, t: usize| h(p, gr, t),
+            );
+            run_block_tree_with_backend(p, plan, pr, x0, anc, trace, &mut backend)
+        }
+        None => run_block_tree_with_backend(p, plan, pr, x0, anc, trace, &mut LocalShareMatmul),
+    }
 }
 
 /// Dealer of the pair-held matrix work of every GDN core.
 const D0: usize = 0;
 
-/// Ideal words of a batch of `h` pair-held matrix products `m x k` by `k x n` (dealt `C`, sacrifice `C'` and the MACs of
-/// `A`, `B`, `C`; the opened `E`, `F` and sacrifice mask each way).
+/// Ideal words of a batch of `h` pair-held matrix products `m x k` by `k x n`.
 fn mm_words(h: usize, m: usize, k: usize, n: usize, gram: bool) -> usize {
     let b = if gram { 0 } else { k * n };
     h * (2 * m * n + m * k + b + m * n + 2 * (2 * m * k + b))
 }
 
-/// Ideal words of the forward substitution over `t` tokens (dealt C, C' and MACs of A, A', B, C, C'; the four opened
-/// blocks each way; per step a truncation and a three-way opening of `NV HD` elements; the core's truncation).
-fn fs_words(t: usize) -> usize {
-    let (tt, thd) = (t * t, t * HD);
-    NV * (7 * thd + 2 * tt) + 8 * NV * tt + t * 10 * NV * HD + 5 * NV * thd
+fn fs_words_cfg(t: usize, nv: usize, hd: usize) -> usize {
+    let (tt, thd) = (t * t, t * hd);
+    nv * (7 * thd + 2 * tt) + 8 * nv * tt + t * 10 * nv * hd + 5 * nv * thd
 }
 
-/// Per-head `t x HD` blocks to `t x VAL_DIM` rows.
-fn heads_to_rows<R: AuthRing>(hs: &[Aw<R>], t: usize) -> Aw<R> {
-    let mut core = Aw::<R>::zeros(t * VAL_DIM);
+/// Per-head `t x hd` blocks to `t x (nv * hd)` rows.
+fn heads_to_rows_cfg<R: AuthRing>(hs: &[Aw<R>], t: usize, nv: usize, hd: usize) -> Aw<R> {
+    let val_dim = nv * hd;
+    let mut core = Aw::<R>::zeros(t * val_dim);
     for (h, ch) in hs.iter().enumerate() {
         for ti in 0..t {
-            core.v[ti * VAL_DIM + h * HD..ti * VAL_DIM + (h + 1) * HD].copy_from_slice(&ch.v[ti * HD..(ti + 1) * HD]);
-            core.m[ti * VAL_DIM + h * HD..ti * VAL_DIM + (h + 1) * HD].copy_from_slice(&ch.m[ti * HD..(ti + 1) * HD]);
+            core.v[ti * val_dim + h * hd..ti * val_dim + (h + 1) * hd].copy_from_slice(&ch.v[ti * hd..(ti + 1) * hd]);
+            core.m[ti * val_dim + h * hd..ti * val_dim + (h + 1) * hd].copy_from_slice(&ch.m[ti * hd..(ti + 1) * hd]);
         }
     }
     core
 }
 
-/// The secret state one GDN layer carries from token to token (decode): for every past token, its normalized key and
-/// its `delta` (pair-held by `D0`'s evaluators, ready for the next step's matrix products), its cumulative gate sum,
-/// and the last `CONV_K - 1` pre-conv `qkv` rows. With it a step of `t` new tokens computes only their rows: the Gram
-/// and query rows against every key, the decay of every (new token, earlier token) pair, one Beaver matrix product
-/// with the carried deltas, and the forward substitution among the new tokens. Cost per new token
-/// `O(n NV HD)` for `n` carried tokens, against the recurrent state's `O(NV HD^2)` (below it for `n < HD = 128`).
+/// Constant-size recurrent GDN state per layer: `NV` matrices of `HD x HD` (`128 x 128`) at `2^22`, pair-held by
+/// `D0`'s evaluators, plus at most `CONV_K - 1 = 3` pre-conv `qkv` rows.
+///
+/// Memory and per-decode-step cost are strictly **`O(NV * HD^2)` independent of sequence length `T`** — no unbounded
+/// history growth!
+pub struct GdnRecurrentState<R: AuthRing> {
+    pub nv: usize,
+    pub hd: usize,
+    pub qkv_dim: usize,
+    pub conv_k: usize,
+    pub tokens: usize,
+    /// Per value head `h in 0..nv`: `hd x hd` state matrix `S_h` (row = key dim `i`, col = val dim `j`) at `2^22`,
+    /// pair-held by `D0`'s evaluators (`d = D0` holds zero).
+    pub s: Vec<Aw<R>>,
+    /// The last `min(tokens, conv_k - 1)` pre-conv `qkv` rows, oldest first.
+    pub qkv_tail: Aw<R>,
+}
+
+impl<R: AuthRing> GdnRecurrentState<R> {
+    pub fn for_config(cfg: &BonsaiConfig) -> Self {
+        let (nv, hd) = (cfg.linear_num_value_heads, cfg.linear_head_dim);
+        Self {
+            nv,
+            hd,
+            qkv_dim: cfg.qkv_dim(),
+            conv_k: cfg.linear_conv_kernel_dim,
+            tokens: 0,
+            s: vec![Aw::zeros(hd * hd); nv],
+            qkv_tail: Aw::default(),
+        }
+    }
+
+    pub fn new() -> Self {
+        Self::for_config(&BonsaiConfig::bonsai_27b())
+    }
+
+    /// Total authenticated matrix elements stored in `s` (`nv * hd * hd`, strictly constant for all `tokens`).
+    pub fn state_matrix_elems(&self) -> usize {
+        self.s.iter().map(|m| m.len()).sum()
+    }
+}
+
+impl<R: AuthRing> Default for GdnRecurrentState<R> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// One GDN layer's mixer using the **constant-size `NV x HD x HD` recurrent state** ([`GdnRecurrentState`]),
+/// routing every projection through `backend`. Returns `h1 = x0 + attn(x0)` at `2^24`.
+pub fn gdn_mixer_recurrent_with_backend<R: BlockRing, B: ProjectionBackend<R> + ?Sized>(
+    p: &mut Party,
+    plan: &Plan,
+    pr: &PlanR,
+    x0: &Aw<R>,
+    state: &mut GdnRecurrentState<R>,
+    trace: bool,
+    backend: &mut B,
+) -> Aw<R> {
+    let cfg = &pr.cfg;
+    let (d_model, nk, nv, hd, qkv_dim, conv_k) = (
+        cfg.hidden_size,
+        cfg.linear_num_key_heads,
+        cfg.linear_num_value_heads,
+        cfg.linear_head_dim,
+        cfg.qkv_dim(),
+        cfg.linear_conv_kernel_dim,
+    );
+    let (key_dim, val_dim) = (cfg.key_dim(), cfg.val_dim());
+    let gqa = nv / nk;
+    assert_eq!(state.nv, nv);
+    assert_eq!(state.hd, hd);
+    let t = x0.len() / d_model;
+    assert!(t >= 1 && x0.len() == t * d_model);
+
+    // Causal depthwise conv over `[qkv_tail, new_qkv]`.
+    let tail_rows = state.qkv_tail.len() / qkv_dim;
+    let tail = state.qkv_tail.clone();
+    let anc_c = Ancestry::new(&crate::layer::chain(tail_rows + t)).expect("chain");
+    let conv = |qkv: &Aw<R>| {
+        let mut all = tail.clone();
+        all.extend(qkv);
+        let c = all.lin(
+            |v| conv1d_cfg::<Fp61>(v, tail_rows + t, &plan.conv, &anc_c, qkv_dim, conv_k),
+            |v| conv1d_cfg::<Fm61>(v, tail_rows + t, &plan.conv, &anc_c, qkv_dim, conv_k),
+        );
+        c.range(tail_rows * qkv_dim..c.len())
+    };
+    let GdnFront { qkv, z, qkn, v, beta, g } = gdn_front_with_backend(p, plan, pr, x0, t, &conv, trace, backend);
+
+    // ---- per-token decay factors `dec_r = exp(g_r)` at `2^24` (one batched spline call for the whole chunk) ----
+    p.stage("decay_exp");
+    let dec = decay_r(p, plan, &g); // t * nv at 2^24
+
+    // ---- constant-size `NV x HD x HD` recurrent gated delta rule ----
+    p.stage("gdn_recurrent");
+    tally::<R>(p, "to_pair", qkn.len(), 2 * qkn.len());
+    let qkp = p.to_pair_r(&qkn, D0);
+    let hh = hd * hd;
+    let mut core_all = Aw::<R>::default();
+
+    for r in 0..t {
+        let dec_r = dec.range(r * nv..(r + 1) * nv); // nv at 2^24
+        let beta_r = beta.range(r * nv..(r + 1) * nv); // nv at 2^24
+        let v_r = v.range(r * val_dim..(r + 1) * val_dim); // nv * hd at 2^16
+        let q_vh: Vec<Aw<R>> = (0..nv)
+            .map(|h| {
+                let kh_ = h / gqa;
+                let off = r * 2 * key_dim + kh_ * hd;
+                qkp.range(off..off + hd)
+            })
+            .collect();
+        let k_vh: Vec<Aw<R>> = (0..nv)
+            .map(|h| {
+                let kh_ = h / gqa;
+                let off = r * 2 * key_dim + key_dim + kh_ * hd;
+                qkp.range(off..off + hd)
+            })
+            .collect();
+
+        // 1 & 2: Decay state `S <- exp(g_r) * S` and read `kv = k_r^T S` (skipped when state is identically zero).
+        let diff = if state.tokens > 0 {
+            let mut flat_s = Aw::<R>::default();
+            for sh in &state.s {
+                flat_s.extend(sh);
+            }
+            let decayed = mul_rows(p, &flat_s, &dec_r, hh); // 2^(22 + 24) = 2^46
+            let decayed = tvd(p, &decayed, 46 + 6, 24, Some(D0)); // 2^22
+            let decayed = R::pair_held_w(p, &decayed, D0);
+            for h in 0..nv {
+                state.s[h] = decayed.range(h * hh..(h + 1) * hh);
+            }
+            tally::<R>(p, "matmul", nv * hd, mm_words(nv, 1, hd, hd, false));
+            let kv_h = p.matmul_pair_r(D0, &k_vh, &state.s, 1, hd, hd, false); // 2^(24 + 22) = 2^46
+            let mut kv_cat = Aw::<R>::default();
+            for kh_ in &kv_h {
+                kv_cat.extend(kh_);
+            }
+            let kv16 = tv(p, &kv_cat, 46 + 6, 30); // 2^16
+            v_r.sub(&kv16)
+        } else {
+            v_r
+        };
+
+        // 3: Delta `delta_r = (v_r - kv) * beta_r` at `2^22`, pair-held by `D0`.
+        let d40 = mul_rows(p, &diff, &beta_r, hd); // 2^(16 + 24) = 2^40
+        let d22 = tvd(p, &d40, 46, 18, Some(D0)); // 2^22
+        let d_pair = R::pair_held_w(p, &d22, D0);
+        let delta_vh: Vec<Aw<R>> = (0..nv).map(|h| d_pair.range(h * hd..(h + 1) * hd)).collect();
+
+        // 4: Rank-1 state update `S <- S + k_r * delta_r^T` (`hd x 1` by `1 x hd` -> `hd x hd` at `2^22`).
+        tally::<R>(p, "matmul", nv * hh, mm_words(nv, hd, 1, hd, false));
+        let upd_h = p.matmul_pair_r(D0, &k_vh, &delta_vh, hd, 1, hd, false); // 2^(24 + 22) = 2^46
+        let mut upd_cat = Aw::<R>::default();
+        for u in &upd_h {
+            upd_cat.extend(u);
+        }
+        let upd22 = tvd(p, &upd_cat, 46 + 6, 24, Some(D0)); // 2^22
+        let upd22 = R::pair_held_w(p, &upd22, D0);
+        for h in 0..nv {
+            let uh = upd22.range(h * hh..(h + 1) * hh);
+            state.s[h] = if state.tokens > 0 { state.s[h].add(&uh) } else { uh };
+        }
+
+        // 5: Query readout `core_r = q_r^T S` (`1 x hd` by `hd x hd` -> `1 x hd` at `2^22`).
+        tally::<R>(p, "matmul", nv * hd, mm_words(nv, 1, hd, hd, false));
+        let core_h = p.matmul_pair_r(D0, &q_vh, &state.s, 1, hd, hd, false); // 2^(24 + 22) = 2^46
+        let mut core_cat = Aw::<R>::default();
+        for ch in &core_h {
+            core_cat.extend(ch);
+        }
+        let core22 = tv(p, &core_cat, 46 + 6, 24); // 2^22
+        core_all.extend(&core22);
+        state.tokens += 1;
+    }
+
+    trc(p, trace, "core", 22, &core_all);
+
+    // Keep strictly at most `conv_k - 1` trailing pre-conv rows (constant size).
+    let mut tl = tail;
+    tl.extend(&qkv);
+    let keep = (tail_rows + t).min(conv_k.saturating_sub(1));
+    state.qkv_tail = tl.range((tail_rows + t - keep) * qkv_dim..tl.len());
+
+    gdn_back_with_backend(p, plan, pr, &core_all, &z, x0, t, trace, backend)
+}
+
+/// Default local-matmul wrapper around [`gdn_mixer_recurrent_with_backend`].
+pub fn gdn_mixer_recurrent_r<R: BlockRing>(
+    p: &mut Party,
+    plan: &Plan,
+    pr: &PlanR,
+    x0: &Aw<R>,
+    state: &mut GdnRecurrentState<R>,
+    trace: bool,
+) -> Aw<R> {
+    gdn_mixer_recurrent_with_backend(p, plan, pr, x0, state, trace, &mut LocalShareMatmul)
+}
+
+/// Unified GDN carried state: constant-size recurrent `NV x 128 x 128` matrix (default!) or history-backed `GdnPast`.
+pub enum GdnState<R: AuthRing> {
+    Recurrent(GdnRecurrentState<R>),
+    Past(GdnPast<R>),
+}
+
+impl<R: AuthRing> GdnState<R> {
+    pub fn recurrent(cfg: &BonsaiConfig) -> Self {
+        Self::Recurrent(GdnRecurrentState::for_config(cfg))
+    }
+
+    pub fn past(cfg: &BonsaiConfig) -> Self {
+        Self::Past(GdnPast::for_config(cfg))
+    }
+}
+
+/// The secret state one GDN layer carries in history-backed chunk mode (`O(n NV HD)`).
+/// Prefer [`GdnRecurrentState`] for constant-size `NV x 128 x 128` decode!
 pub struct GdnPast<R: AuthRing> {
     pub n: usize,
     /// Per key head: `n x HD` at `2^24`, pair-held.
@@ -756,13 +1132,23 @@ pub struct GdnPast<R: AuthRing> {
     pub delta: Vec<Aw<R>>,
     /// `n x NV` cumulative gate sums `c_s` at `2^20`.
     pub cum: Aw<R>,
-    /// The last `min(n, CONV_K - 1)` tokens' pre-conv `qkv` rows (`QKV` each), oldest first, at `2^37`.
+    /// The last `min(n, CONV_K - 1)` tokens' pre-conv `qkv` rows (`QKV` each), oldest first.
     pub qkv_tail: Aw<R>,
 }
 
 impl<R: AuthRing> GdnPast<R> {
+    pub fn for_config(cfg: &BonsaiConfig) -> Self {
+        Self {
+            n: 0,
+            k: vec![Aw::default(); cfg.linear_num_key_heads],
+            delta: vec![Aw::default(); cfg.linear_num_value_heads],
+            cum: Aw::default(),
+            qkv_tail: Aw::default(),
+        }
+    }
+
     pub fn new() -> Self {
-        Self { n: 0, k: vec![Aw::default(); NK], delta: vec![Aw::default(); NV], cum: Aw::default(), qkv_tail: Aw::default() }
+        Self::for_config(&BonsaiConfig::bonsai_27b())
     }
 }
 
@@ -777,46 +1163,64 @@ fn transpose<R: AuthRing>(x: &Aw<R>, rows: usize, w: usize) -> Aw<R> {
     x.gather(&(0..w * rows).map(|i| (i % rows) * w + i / rows).collect::<Vec<_>>())
 }
 
-/// One GDN layer's mixer on `t` new tokens of a chain, after the `past.n` tokens `past` carries (prefill: `past` empty;
-/// decode: one token), updating `past`. Returns `h1 = x0 + attn(x0)` at `2^24`.
-pub fn gdn_mixer_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0: &Aw<R>, past: &mut GdnPast<R>, trace: bool) -> Aw<R> {
-    let t = x0.len() / D;
-    assert!(t >= 1 && x0.len() == t * D);
+/// History-backed GDN mixer routed through `backend` (retained for short-context comparison / tree verification).
+pub fn gdn_mixer_with_backend<R: BlockRing, B: ProjectionBackend<R> + ?Sized>(
+    p: &mut Party,
+    plan: &Plan,
+    pr: &PlanR,
+    x0: &Aw<R>,
+    past: &mut GdnPast<R>,
+    trace: bool,
+    backend: &mut B,
+) -> Aw<R> {
+    let cfg = &pr.cfg;
+    let (d_model, nk, nv, hd, qkv_dim, conv_k) = (
+        cfg.hidden_size,
+        cfg.linear_num_key_heads,
+        cfg.linear_num_value_heads,
+        cfg.linear_head_dim,
+        cfg.qkv_dim(),
+        cfg.linear_conv_kernel_dim,
+    );
+    let (key_dim, val_dim) = (cfg.key_dim(), cfg.val_dim());
+    let t = x0.len() / d_model;
+    assert!(t >= 1 && x0.len() == t * d_model);
     let pn = past.n;
     let tn = pn + t;
-    // conv over [tail, new] as a chain; only the new rows are kept
-    let tail_rows = past.qkv_tail.len() / QKV;
+    let tail_rows = past.qkv_tail.len() / qkv_dim;
     let tail = past.qkv_tail.clone();
-    let anc_c = Ancestry::new(&super::layer::chain(tail_rows + t)).expect("a chain is a forest");
+    let anc_c = Ancestry::new(&crate::layer::chain(tail_rows + t)).expect("a chain is a forest");
     let conv = |qkv: &Aw<R>| {
         let mut all = tail.clone();
         all.extend(qkv);
-        let c = all.lin(|v| conv1d::<Fp61>(v, tail_rows + t, &plan.conv, &anc_c), |v| conv1d::<Fm61>(v, tail_rows + t, &plan.conv, &anc_c));
-        c.range(tail_rows * QKV..c.len())
+        let c = all.lin(
+            |v| conv1d_cfg::<Fp61>(v, tail_rows + t, &plan.conv, &anc_c, qkv_dim, conv_k),
+            |v| conv1d_cfg::<Fm61>(v, tail_rows + t, &plan.conv, &anc_c, qkv_dim, conv_k),
+        );
+        c.range(tail_rows * qkv_dim..c.len())
     };
-    let GdnFront { qkv, z, qkn, v, beta, g } = gdn_front_r(p, plan, pr, x0, t, &conv, trace);
+    let GdnFront { qkv, z, qkn, v, beta, g } = gdn_front_with_backend(p, plan, pr, x0, t, &conv, trace, backend);
 
     // ---- decay over (new token, earlier token) pairs ----
     p.stage("decay_exp");
-    // c_t = c_(t-1) + g_t along the chain
-    let last: Vec<usize> = if pn > 0 { ((pn - 1) * NV..pn * NV).collect() } else { Vec::new() };
-    let c_prev = if pn > 0 { past.cum.gather(&last) } else { Aw::zeros(NV) };
-    let mut cum_new = Aw::<R>::zeros(t * NV);
+    let last: Vec<usize> = if pn > 0 { ((pn - 1) * nv..pn * nv).collect() } else { Vec::new() };
+    let c_prev = if pn > 0 { past.cum.gather(&last) } else { Aw::zeros(nv) };
+    let mut cum_new = Aw::<R>::zeros(t * nv);
     for r in 0..t {
-        for h in 0..NV {
-            let (pv, pm) = if r == 0 { (c_prev.v[h], c_prev.m[h]) } else { (cum_new.v[(r - 1) * NV + h], cum_new.m[(r - 1) * NV + h]) };
-            cum_new.v[r * NV + h] = R::add(pv, g.v[r * NV + h]);
-            cum_new.m[r * NV + h] = R::mac_add(pm, g.m[r * NV + h]);
+        for h in 0..nv {
+            let (pv, pm) = if r == 0 { (c_prev.v[h], c_prev.m[h]) } else { (cum_new.v[(r - 1) * nv + h], cum_new.m[(r - 1) * nv + h]) };
+            cum_new.v[r * nv + h] = R::add(pv, g.v[r * nv + h]);
+            cum_new.m[r * nv + h] = R::mac_add(pm, g.m[r * nv + h]);
         }
     }
     let mut c_all = past.cum.clone();
     c_all.extend(&cum_new);
     let pairs: Vec<(usize, usize)> = (0..t).flat_map(|r| (0..pn + r).map(move |s| (r, s))).collect();
     let np = pairs.len();
-    let mut dlt = Aw::<R>::zeros(NV * np);
-    for h in 0..NV {
+    let mut dlt = Aw::<R>::zeros(nv * np);
+    for h in 0..nv {
         for (k, &(r, s)) in pairs.iter().enumerate() {
-            let (ti, si) = ((pn + r) * NV + h, s * NV + h);
+            let (ti, si) = ((pn + r) * nv + h, s * nv + h);
             dlt.v[h * np + k] = R::sub(c_all.v[ti], c_all.v[si]);
             dlt.m[h * np + k] = R::mac_sub(c_all.m[ti], c_all.m[si]);
         }
@@ -828,29 +1232,29 @@ pub fn gdn_mixer_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0: &Aw
     tally::<R>(p, "to_pair", qkn.len(), 2 * qkn.len());
     let qkp = p.to_pair_r(&qkn, D0);
     let heads = |off: usize| -> Vec<Aw<R>> {
-        (0..NK).map(|h| qkp.gather(&(0..t).flat_map(|r| r * 2 * KEY_DIM + off + h * HD..r * 2 * KEY_DIM + off + (h + 1) * HD).collect::<Vec<_>>())).collect()
+        (0..nk).map(|h| qkp.gather(&(0..t).flat_map(|r| r * 2 * key_dim + off + h * hd..r * 2 * key_dim + off + (h + 1) * hd).collect::<Vec<_>>())).collect()
     };
-    let (qh, kh) = (heads(0), heads(KEY_DIM));
-    let k_all: Vec<Aw<R>> = (0..NK)
+    let (qh, kh) = (heads(0), heads(key_dim));
+    let k_all: Vec<Aw<R>> = (0..nk)
         .map(|h| {
             let mut a = past.k[h].clone();
             a.extend(&kh[h]);
             a
         })
         .collect();
-    let kt_all: Vec<Aw<R>> = k_all.iter().map(|m| transpose(m, tn, HD)).collect();
+    let kt_all: Vec<Aw<R>> = k_all.iter().map(|m| transpose(m, tn, hd)).collect();
     let mut lhs = kh.clone();
     lhs.extend(qh.iter().cloned());
     let mut rhs = kt_all.clone();
     rhs.extend(kt_all.iter().cloned());
-    tally::<R>(p, "matmul", 2 * NK * t * tn, mm_words(2 * NK, t, HD, tn, false));
-    let mm = p.matmul_pair_r(D0, &lhs, &rhs, t, HD, tn, false);
+    tally::<R>(p, "matmul", 2 * nk * t * tn, mm_words(2 * nk, t, hd, tn, false));
+    let mm = p.matmul_pair_r(D0, &lhs, &rhs, t, hd, tn, false);
     let mut flat = Aw::<R>::default();
     for x in &mm {
         flat.extend(x);
     }
     let flat = tvd(p, &flat, 49, 24, Some(D0)); // 2^24
-    let ntt = NK * t * tn;
+    let ntt = nk * t * tn;
     let (kk24, qk24) = (flat.range(0..ntt), flat.range(ntt..2 * ntt));
 
     // ---- L, P rows ----
@@ -858,11 +1262,11 @@ pub fn gdn_mixer_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0: &Aw
     let npairs = gam.len();
     let mut gidx = Vec::with_capacity(npairs);
     let mut bmap: Vec<u32> = Vec::with_capacity(npairs);
-    for h in 0..NV {
-        let kh_ = h / (NV / NK);
+    for h in 0..nv {
+        let kh_ = h / (nv / nk);
         for &(r, s) in &pairs {
             gidx.push(kh_ * t * tn + r * tn + s);
-            bmap.push((r * NV + h) as u32);
+            bmap.push((r * nv + h) as u32);
         }
     }
     let (lb, pq) = if npairs > 0 {
@@ -874,14 +1278,14 @@ pub fn gdn_mixer_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0: &Aw
         let (pk, pq) = (prod.range(0..npairs), prod.range(npairs..2 * npairs));
         let pk = tv(p, &pk, 49, 24);
         let lb = mul_map(p, &pk, &beta, &bmap); // 2^48
-        (tvd(p, &lb, 49, 24, Some(D0)), tvd(p, &pq, 49, 20, Some(D0))) // L at 2^24, P off-diagonal at 2^28
+        (tvd(p, &lb, 49, 24, Some(D0)), tvd(p, &pq, 49, 20, Some(D0)))
     } else {
         (Aw::zeros(0), Aw::zeros(0))
     };
-    let vmap: Vec<u32> = (0..t * VAL_DIM).map(|i| ((i / VAL_DIM) * NV + (i % VAL_DIM) / HD) as u32).collect();
+    let vmap: Vec<u32> = (0..t * val_dim).map(|i| ((i / val_dim) * nv + (i % val_dim) / hd) as u32).collect();
     let bv = mul_map(p, &v, &beta, &vmap); // 2^40
     let bv = tvd(p, &bv, 46, 18, Some(D0)); // 2^22
-    let diag_idx: Vec<usize> = (0..NK).flat_map(|kh_| (0..t).map(move |r| kh_ * t * tn + r * tn + pn + r)).collect();
+    let diag_idx: Vec<usize> = (0..nk).flat_map(|kh_| (0..t).map(move |r| kh_ * t * tn + r * tn + pn + r)).collect();
     let mut cat = lb.clone();
     for x in [&pq, &bv, &qk24.gather(&diag_idx)] {
         cat.extend(x);
@@ -891,14 +1295,13 @@ pub fn gdn_mixer_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0: &Aw
     let (o1, o2, o3) = (lb.len(), lb.len() + pq.len(), lb.len() + pq.len() + bv.len());
     let (lb, pq, bv, qkd) = (cat.range(0..o1), cat.range(o1..o2), cat.range(o2..o3), cat.range(o3..cat.len()));
     let sixteen = R::from_i128(1 << 4);
-    // Per value head: L and P among the new tokens (t x t), against the carried tokens (t x pn), bv (t x HD).
-    let mut lnn = vec![Aw::<R>::zeros(t * t); NV];
-    let mut pnn = vec![Aw::<R>::zeros(t * t); NV];
-    let mut lnp = vec![Aw::<R>::zeros(t * pn); NV];
-    let mut pnp = vec![Aw::<R>::zeros(t * pn); NV];
-    let mut bvh = vec![Aw::<R>::zeros(t * HD); NV];
-    for h in 0..NV {
-        let kh_ = h / (NV / NK);
+    let mut lnn = vec![Aw::<R>::zeros(t * t); nv];
+    let mut pnn = vec![Aw::<R>::zeros(t * t); nv];
+    let mut lnp = vec![Aw::<R>::zeros(t * pn); nv];
+    let mut pnp = vec![Aw::<R>::zeros(t * pn); nv];
+    let mut bvh = vec![Aw::<R>::zeros(t * hd); nv];
+    for h in 0..nv {
+        let kh_ = h / (nv / nk);
         for (k, &(r, s)) in pairs.iter().enumerate() {
             let pi = h * np + k;
             if s >= pn {
@@ -914,28 +1317,27 @@ pub fn gdn_mixer_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0: &Aw
         for r in 0..t {
             let di = kh_ * t + r;
             (pnn[h].v[r * t + r], pnn[h].m[r * t + r]) = (R::mul(qkd.v[di], sixteen), R::mac_scale(sixteen, qkd.m[di]));
-            for j in 0..HD {
-                let bi = r * VAL_DIM + h * HD + j;
-                (bvh[h].v[r * HD + j], bvh[h].m[r * HD + j]) = (bv.v[bi], bv.m[bi]);
+            for j in 0..hd {
+                let bi = r * val_dim + h * hd + j;
+                (bvh[h].v[r * hd + j], bvh[h].m[r * hd + j]) = (bv.v[bi], bv.m[bi]);
             }
         }
     }
-    // The carried tokens' contribution: X = L_np Delta_past (2^46), Y = P_np Delta_past (2^50), one batched product.
     let ypast = if pn > 0 {
         p.stage("gdn_carry");
         let mut l2 = lnp.clone();
         l2.extend(pnp.iter().cloned());
         let mut d2 = past.delta.clone();
         d2.extend(past.delta.iter().cloned());
-        tally::<R>(p, "matmul", 2 * NV * t * HD, mm_words(2 * NV, t, pn, HD, false));
-        let xy = p.matmul_pair_r(D0, &l2, &d2, t, pn, HD, false);
+        tally::<R>(p, "matmul", 2 * nv * t * hd, mm_words(2 * nv, t, pn, hd, false));
+        let xy = p.matmul_pair_r(D0, &l2, &d2, t, pn, hd, false);
         let mut xs = Aw::<R>::default();
         let mut ys = Aw::<R>::default();
         for (h, m) in xy.iter().enumerate() {
-            if h < NV { xs.extend(m) } else { ys.extend(m) }
+            if h < nv { xs.extend(m) } else { ys.extend(m) }
         }
-        let xs = tvd(p, &xs, 24 + 22 + 6, 24, Some(D0)); // 2^22
-        let ys = tvd(p, &ys, 28 + 22 + 3, 28, Some(D0)); // 2^22
+        let xs = tvd(p, &xs, 24 + 22 + 6, 24, Some(D0));
+        let ys = tvd(p, &ys, 28 + 22 + 3, 28, Some(D0));
         let mut bcat = Aw::<R>::default();
         for x in &bvh {
             bcat.extend(x);
@@ -943,15 +1345,15 @@ pub fn gdn_mixer_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0: &Aw
         let bcat = R::pair_held_w(p, &bcat.sub(&xs), D0);
         tally::<R>(p, "to_pair", bcat.len(), if R::BYTES == 16 { 2 * bcat.len() } else { 0 });
         for (h, b) in bvh.iter_mut().enumerate() {
-            *b = bcat.range(h * t * HD..(h + 1) * t * HD);
+            *b = bcat.range(h * t * hd..(h + 1) * t * hd);
         }
         Some(ys)
     } else {
         None
     };
     p.stage("gdn_forward_sub");
-    tally::<R>(p, "forward_sub", NV * t * HD, fs_words(t));
-    let (core_h, deltas) = p.gdn_forward_sub_deltas_r(D0, &lnn, &pnn, &bvh, t, HD, 24, 28, 22, 22, 6, 3);
+    tally::<R>(p, "forward_sub", nv * t * hd, fs_words_cfg(t, nv, hd));
+    let (core_h, deltas) = p.gdn_forward_sub_deltas_r(D0, &lnn, &pnn, &bvh, t, hd, 24, 28, 22, 22, 6, 3);
     let mut core_cat = Aw::<R>::default();
     for c in &core_h {
         core_cat.extend(c);
@@ -959,51 +1361,52 @@ pub fn gdn_mixer_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0: &Aw
     if let Some(ys) = ypast {
         core_cat = core_cat.add(&ys);
     }
-    let core_h: Vec<Aw<R>> = (0..NV).map(|h| core_cat.range(h * t * HD..(h + 1) * t * HD)).collect();
-    let core = heads_to_rows(&core_h, t);
+    let core_h: Vec<Aw<R>> = (0..nv).map(|h| core_cat.range(h * t * hd..(h + 1) * t * hd)).collect();
+    let core = heads_to_rows_cfg(&core_h, t, nv, hd);
     trc(p, trace, "core", 22, &core);
 
-    // ---- carry: keys, deltas (pair-held for the next step's products), gate sums, conv tail ----
     let mut dcat = Aw::<R>::default();
     for d in &deltas {
         dcat.extend(d);
     }
     tally::<R>(p, "to_pair", dcat.len(), if R::BYTES == 16 { 2 * dcat.len() } else { 0 });
-    let dcat = R::pair_held_w(p, &dcat, D0); // step-major: step r holds NV x HD
-    for h in 0..NV {
-        let rows: Vec<usize> = (0..t).flat_map(|r| (r * NV * HD + h * HD)..(r * NV * HD + (h + 1) * HD)).collect();
+    let dcat = R::pair_held_w(p, &dcat, D0);
+    for h in 0..nv {
+        let rows: Vec<usize> = (0..t).flat_map(|r| (r * nv * hd + h * hd)..(r * nv * hd + (h + 1) * hd)).collect();
         past.delta[h].extend(&dcat.gather(&rows));
     }
-    for h in 0..NK {
+    for h in 0..nk {
         past.k[h].extend(&kh[h]);
     }
     past.cum = c_all;
     let mut tl = tail;
     tl.extend(&qkv);
-    let keep = (tail_rows + t).min(CONV_K - 1);
-    past.qkv_tail = tl.range((tail_rows + t - keep) * QKV..tl.len());
+    let keep = (tail_rows + t).min(conv_k.saturating_sub(1));
+    past.qkv_tail = tl.range((tail_rows + t - keep) * qkv_dim..tl.len());
     past.n = tn;
-    gdn_back_r(p, plan, pr, &core, &z, x0, t, trace, None)
+    gdn_back_with_backend(p, plan, pr, &core, &z, x0, t, trace, backend)
+}
+
+/// Default local-matmul wrapper around [`gdn_mixer_with_backend`].
+pub fn gdn_mixer_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0: &Aw<R>, past: &mut GdnPast<R>, trace: bool) -> Aw<R> {
+    gdn_mixer_with_backend(p, plan, pr, x0, past, trace, &mut LocalShareMatmul)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::net::Stream;
+    use dark_3pc_core::net::Stream;
 
-    /// The plane-generic GEMM at `Fp61` is `IntProj::gemm`, on random field shares (not small integers: every share entry
-    /// uses all eight byte planes), with signed group scales.
     #[test]
     fn plane_gemm_at_fp61_is_intproj_gemm() {
         let (n, k, t) = (37, 2 * HADAMARD_BLOCK, 3);
         let mut s = Stream::new(&[5u8; 32], "test/gemm", 0);
-        let qint: Vec<i128> = (0..n * k / dark_pouw::bonsai_ternary_pouw::GROUP).map(|_| s.below(1 << 17) as i128 - (1 << 16)).collect();
+        let qint: Vec<i128> = (0..n * k / crate::hadamard::GROUP).map(|_| s.below(1 << 17) as i128 - (1 << 16)).collect();
         let proj = IntProj { codes: (0..n * k).map(|_| s.below(3) as i8 - 1).collect(), q: qint.iter().map(|&v| fp_from_i128(v)).collect(), signs: vec![1; k], n, k };
         let x = s.fps(t * k);
         assert_eq!(linear::gemm::<Fp61>(&Codes::I8(proj.codes.clone()), &qint, n, k, &x, t), proj.gemm(&x, t));
-        // Packed codes give the same products.
         assert_eq!(linear::gemm::<Fp61>(&Codes::pack(&proj.codes), &qint, n, k, &x, t), proj.gemm(&x, t));
         let signs: Vec<i8> = (0..k).map(|_| if s.below(2) == 0 { -1 } else { 1 }).collect();
-        assert_eq!(linear::rotate::<Fp61>(&x, t, &signs, HADAMARD_BLOCK), super::super::layer::rotate(&x, t, &signs));
+        assert_eq!(linear::rotate::<Fp61>(&x, t, &signs, HADAMARD_BLOCK), crate::layer::rotate(&x, t, &signs));
     }
 }
