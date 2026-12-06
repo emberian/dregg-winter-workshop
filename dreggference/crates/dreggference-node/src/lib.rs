@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `dreggference-node`: Real HTTP/TCP confidential AI worker, `Everyday80` `StreamReinsPIRe`/`TCH1`
-//! client, zero-leakage Bounty Watcher, and Solana RPC / LiteSVM drivers.
+//! `dreggference-node`: Real HTTP/TCP confidential Ternary Bonsai 2.5 (`PTQ1_0` GGUF) inference
+//! node, `Everyday80` `StreamReinsPIRe`/`TCH1` client, zero-leakage Bounty Watcher, and Solana RPC /
+//! LiteSVM drivers.
 
 pub mod admissibility;
 pub mod audit;
 pub mod binwire;
+pub mod bonsai_engine;
 pub mod chain;
 pub mod channel;
 pub mod chat_pipeline;

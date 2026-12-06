@@ -8,8 +8,8 @@ use crate::backend::{LocalShareMatmul, ProjectionBackend};
 use crate::config::{BonsaiConfig, ProjDescriptor, ProjKind};
 use crate::layer::{Plan, RsqrtSite, FN, FQ, FX};
 use crate::layer_rns::{
-    gdn_mixer_recurrent_with_backend, gdn_mixer_with_backend, mlp_with_backend, rmsnorm_r, tv, GdnPast,
-    GdnRecurrentState, GdnState, MlpR, NormSite, PlanR, ProjR,
+    gdn_mixer_chunkbuf_with_backend, gdn_mixer_with_backend, mlp_with_backend, rmsnorm_r, tv,
+    ChunkBufConfig, GdnChunkBufState, GdnPast, GdnState, MlpR, NormSite, PlanR, ProjR,
 };
 use crate::mtp::MtpLayerR;
 use dark_3pc_core::mpc::ring::{Aw, ZmExt2};
@@ -82,8 +82,8 @@ pub struct ModelR {
     pub mtp: Option<MtpLayerR>,
 }
 
-/// The secret state of a generation: per GDN layer its carried [`GdnState`] (**constant-size `NV x 128 x 128`
-/// [`GdnRecurrentState`]** by default!), per attention layer its mixer with its KV cache, and optional MTP KV cache.
+/// The secret state of a generation: per GDN layer its carried [`GdnState`] (**`ChunkBuf(W = 32)` reciprocal-free
+/// lazy-flush [`GdnChunkBufState`]** by default!), per attention layer its mixer with its KV cache, and optional MTP KV cache.
 pub struct ModelState {
     pub gdn: Vec<GdnState<ZmExt2>>,
     pub attn: Vec<Box<dyn AttnMixer>>,
@@ -97,11 +97,16 @@ pub struct ModelState {
 }
 
 impl ModelState {
-    /// Construct generation state using **constant-size `NV x HD x HD` recurrent GDN states** (recommended).
-    pub fn new_recurrent(cfg: &BonsaiConfig, nlayers: usize, attn: Vec<Box<dyn AttnMixer>>) -> Self {
-        let gdn = (0..nlayers).map(|_| GdnState::Recurrent(GdnRecurrentState::for_config(cfg))).collect();
+    /// Construct generation state using **`ChunkBuf(W = 32)` reciprocal-free lazy-flush GDN states** (default!).
+    pub fn new_chunkbuf(cfg: &BonsaiConfig, nlayers: usize, attn: Vec<Box<dyn AttnMixer>>, cb_cfg: ChunkBufConfig) -> Self {
+        let gdn = (0..nlayers).map(|_| GdnState::ChunkBuf(GdnChunkBufState::for_config_with(cfg, cb_cfg))).collect();
         let mtp_cache = cfg.mtp.as_ref().map(|_| KvCache2::for_config(cfg));
         Self { gdn, attn, mtp_cache, tokens: 0, tamper_layer: None, debug: false }
+    }
+
+    /// Construct generation state using default **`ChunkBuf(W = 32)`** constant-size GDN states (recommended).
+    pub fn new_recurrent(cfg: &BonsaiConfig, nlayers: usize, attn: Vec<Box<dyn AttnMixer>>) -> Self {
+        Self::new_chunkbuf(cfg, nlayers, attn, ChunkBufConfig::default())
     }
 
     /// Construct generation state using history-backed [`GdnPast`] (for short-prefill comparison).
@@ -137,7 +142,7 @@ pub fn step_with_hidden_and_backend(
     let t = x0.len() / d;
     assert!(t >= 1 && x0.len() == t * d);
     if st.gdn.len() < m.layers.len() {
-        st.gdn.resize_with(m.layers.len(), || GdnState::Recurrent(GdnRecurrentState::for_config(&m.cfg)));
+        st.gdn.resize_with(m.layers.len(), || GdnState::ChunkBuf(GdnChunkBufState::for_config(&m.cfg)));
     }
     let mut x = x0.clone();
     for (i, l) in m.layers.iter().enumerate() {
@@ -148,7 +153,7 @@ pub fn step_with_hidden_and_backend(
         }
         let h1 = match l {
             LayerR::Gdn { plan, pr } => match &mut st.gdn[i] {
-                GdnState::Recurrent(rec) => gdn_mixer_recurrent_with_backend(p, plan, pr, &x, rec, false, backend),
+                GdnState::ChunkBuf(cb) => gdn_mixer_chunkbuf_with_backend(p, plan, pr, &x, cb, false, backend),
                 GdnState::Past(past) => gdn_mixer_with_backend(p, plan, pr, &x, past, false, backend),
             },
             LayerR::Attn { slot, .. } => st.attn[*slot].mix_with_backend(p, &x, backend),

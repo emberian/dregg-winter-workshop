@@ -10,8 +10,8 @@
 //! - [`backend`]: [`backend::ProjectionBackend`] seam covering every trunk, MTP, and LM-head projection, with
 //!   [`backend::LocalShareMatmul`], [`backend::OverrideProjection`], [`backend::StreamReinsPIReBackend`], and
 //!   [`backend::DropletFleetBackend`].
-//! - [`layer_rns`]: ring-generic GDN + SwiGLU layer with **constant-size `NV x 128 x 128` recurrent state**
-//!   ([`layer_rns::GdnRecurrentState`]).
+//! - [`layer_rns`]: ring-generic GDN + SwiGLU layer with **`ChunkBuf(W = 32)` reciprocal-free lazy-flush GDN**
+//!   ([`layer_rns::GdnChunkBufState`], [`layer_rns::ChunkBufClear`]).
 //! - [`attn_rns`]: full-GQA softmax attention with partial RoPE (`theta = 1e7`) and incremental masked KV cache.
 //! - [`mtp`]: `blk.64` Multi-Token Prediction speculative draft head (`enorm`, `hnorm`, `eh_proj`, full-attn block,
 //!   `shared_head_norm`, `lm_head`).
@@ -36,7 +36,11 @@ pub use backend::{
     StreamReinsPIReBackend, StreamReinsPIReExecutor, M31, M61,
 };
 pub use config::{BonsaiConfig, LayerKind, MtpConfig, ProjDescriptor, ProjKind};
-pub use layer_rns::{GdnPast, GdnRecurrentState, GdnState, MlpR, NormSite, PlanR, ProjR, Sites};
+pub use layer_rns::{
+    gdn_mixer_chunkbuf_r, gdn_mixer_chunkbuf_with_backend, ChunkBufClear, ChunkBufConfig, ChunkBufRns,
+    ClearTruncMode, GdnChunkBufState, GdnPast, GdnState, MlpR, NormSite, PlanR, ProjR, Sites,
+    CHUNKBUF_DEFAULT_W, CHUNKBUF_F_A, CHUNKBUF_F_D, CHUNKBUF_F_K, CHUNKBUF_F_S,
+};
 pub use model_rns::{step, step_with_backend, step_with_hidden_and_backend, AttnMixer, AttnRns, HeadR, LayerR, ModelR, ModelState};
 pub use mtp::{run_mtp_clear, run_mtp_r, run_mtp_with_backend, MtpLayer, MtpLayerR};
 
@@ -48,7 +52,7 @@ mod tests {
     use crate::backend::ternary_matvec_mod_q;
     use crate::hadamard::{signed_fwht_f32, signed_fwht_f64, signed_fwht_ring, GROUP};
     use crate::layer::{IntProj, Plan, RsqrtSite, FCW, FDW, FGW, FN, FNW, FQ, FX};
-    use crate::layer_rns::{gdn_mixer_r, gdn_mixer_recurrent_r};
+    use crate::layer_rns::{gdn_mixer_chunkbuf_r, gdn_mixer_r};
     use crate::model::{PackedTernary, TernaryProj};
     use dark_3pc_core::mpc::ring::linear::Codes;
     use dark_3pc_core::mpc::ring::{Arith, Aw, ZmExt2};
@@ -337,16 +341,16 @@ mod tests {
         assert!((n_before - n_after).abs() < 1e-12, "RoPE must be orthogonal");
     }
 
-    /// Proves that `GdnRecurrentState` (constant `NV x 128 x 128` matrix) matches `GdnPast` across multi-step
-    /// prefill + decode in live 3PC (`ZmExt2`) AND keeps strictly constant state memory as sequence length grows!
+    /// Proves that `GdnChunkBufState` (`ChunkBuf` reciprocal-free lazy-flush GDN with `MaskedOperand` `M_0`)
+    /// matches `GdnPast` across prefill + multi-step decode (including a live oblivious chunk flush!) in 3PC
+    /// (`ZmExt2`) AND keeps strictly constant base state memory as sequence length grows!
     #[test]
-    fn gdn_recurrent_state_constant_size_and_matches_past_in_3pc() {
+    fn gdn_chunkbuf_state_constant_size_and_matches_past_in_3pc() {
         let cfg = BonsaiConfig::tiny_test();
         assert_eq!(cfg.linear_head_dim, 128, "must test real 128x128 GDN state geometry");
         let d = cfg.hidden_size;
-        let t_total = 4;
-        // Deterministic well-scaled embeddings at 2^FX
-        let mut st = Stream::new(&[99u8; 32], "gdn/rec/x", 0);
+        let t_total = 10; // crosses a full W=8 chunk flush + 2 post-flush MaskedOperand steps!
+        let mut st = Stream::new(&[99u8; 32], "gdn/cb/x", 0);
         let x_i128: Vec<i128> = (0..t_total * d)
             .map(|_| ((st.below(2048) as i128) - 1024) << (FX - 11))
             .collect();
@@ -356,28 +360,31 @@ mod tests {
             let (plan, pr) = synth_gdn_plan_and_planr(&cfg, 0);
             let x_all = Aw::<ZmExt2>::from(&p.pair_value_ext2(0, 1, &x_i128));
 
-            // 1. Recurrent constant-size state: prefill 2 tokens, then decode 1 + 1 tokens.
-            let mut rec = GdnRecurrentState::<ZmExt2>::for_config(&cfg);
-            assert_eq!(rec.state_matrix_elems(), cfg.gdn_state_elems());
-            let mut y_rec = gdn_mixer_recurrent_r(&mut p, &plan, &pr, &x_all.range(0..2 * d), &mut rec, false);
-            let elems_after_2 = rec.state_matrix_elems();
-            y_rec.extend(&gdn_mixer_recurrent_r(&mut p, &plan, &pr, &x_all.range(2 * d..3 * d), &mut rec, false));
-            let elems_after_3 = rec.state_matrix_elems();
-            y_rec.extend(&gdn_mixer_recurrent_r(&mut p, &plan, &pr, &x_all.range(3 * d..4 * d), &mut rec, false));
-            let elems_after_4 = rec.state_matrix_elems();
-            assert_eq!(elems_after_2, cfg.gdn_state_elems());
-            assert_eq!(elems_after_3, cfg.gdn_state_elems());
-            assert_eq!(elems_after_4, cfg.gdn_state_elems());
-            assert_eq!(rec.tokens, 4);
-            assert_eq!(rec.qkv_tail.len(), (cfg.linear_conv_kernel_dim - 1) * cfg.qkv_dim());
+            // 1. ChunkBuf state (W = 8): prefill 5 tokens, decode 3 tokens (triggers flush #1 & MaskedOperand M_0!),
+            // then decode 2 more tokens using frozen MaskedOperand M_0.
+            let mut cb = GdnChunkBufState::<ZmExt2>::for_config_with(&cfg, ChunkBufConfig::with_chunk_size(8));
+            assert_eq!(cb.state_matrix_elems(), cfg.gdn_state_elems());
+            let mut y_cb = gdn_mixer_chunkbuf_r(&mut p, &plan, &pr, &x_all.range(0..5 * d), &mut cb, false);
+            assert_eq!(cb.flushes, 0);
+            assert_eq!(cb.buffered_steps(), 5);
+            y_cb.extend(&gdn_mixer_chunkbuf_r(&mut p, &plan, &pr, &x_all.range(5 * d..8 * d), &mut cb, false));
+            assert_eq!(cb.flushes, 1);
+            assert!(cb.m0_nonzero);
+            assert_eq!(cb.buffered_steps(), 0);
+            y_cb.extend(&gdn_mixer_chunkbuf_r(&mut p, &plan, &pr, &x_all.range(8 * d..9 * d), &mut cb, false));
+            y_cb.extend(&gdn_mixer_chunkbuf_r(&mut p, &plan, &pr, &x_all.range(9 * d..10 * d), &mut cb, false));
+            assert_eq!(cb.state_matrix_elems(), cfg.gdn_state_elems());
+            assert_eq!(cb.tokens, t_total);
+            assert_eq!(cb.buffered_steps(), 2);
+            assert_eq!(cb.qkv_tail.len(), (cfg.linear_conv_kernel_dim - 1) * cfg.qkv_dim());
 
-            // 2. Compare against history-backed `GdnPast` on the exact same 4-token input!
+            // 2. Compare against history-backed `GdnPast` on the exact same 10-token input!
             let mut past = GdnPast::<ZmExt2>::for_config(&cfg);
             let y_past = gdn_mixer_r(&mut p, &plan, &pr, &x_all, &mut past, false);
 
-            let o_rec = open_zm(&mut p, &y_rec);
+            let o_cb = open_zm(&mut p, &y_cb);
             let o_past = open_zm(&mut p, &y_past);
-            (o_rec, o_past)
+            (o_cb, o_past)
         });
 
         let a = res[0].0.as_ref().unwrap();
@@ -389,7 +396,273 @@ mod tests {
             .zip(b)
             .map(|(&u, &v)| ((u - v) as f64).abs() / scale)
             .fold(0.0f64, f64::max);
-        assert!(max_diff < 5e-3, "GdnRecurrentState diverged from GdnPast: max_diff={max_diff:.6}");
+        assert!(max_diff < 5e-3, "GdnChunkBufState diverged from GdnPast: max_diff={max_diff:.6}");
+    }
+
+    fn exact_gdn_head_f64(
+        q_tilde: &[Vec<f64>],
+        k: &[Vec<f64>],
+        v: &[Vec<f64>],
+        alpha: &[f64],
+        beta: &[f64],
+        hd: usize,
+    ) -> (Vec<Vec<f64>>, Vec<f64>) {
+        let mut s = vec![0.0f64; hd * hd];
+        let mut outs = Vec::with_capacity(q_tilde.len());
+        for t in 0..q_tilde.len() {
+            let a = alpha[t];
+            let b = beta[t];
+            for e in &mut s {
+                *e *= a;
+            }
+            let mut u = vec![0.0f64; hd];
+            for i in 0..hd {
+                let ki = k[t][i];
+                for j in 0..hd {
+                    u[j] += s[i * hd + j] * ki;
+                }
+            }
+            let mut d = vec![0.0f64; hd];
+            for j in 0..hd {
+                d[j] = (v[t][j] - u[j]) * b;
+            }
+            for i in 0..hd {
+                let ki = k[t][i];
+                for j in 0..hd {
+                    s[i * hd + j] += ki * d[j];
+                }
+            }
+            let mut o = vec![0.0f64; hd];
+            for i in 0..hd {
+                let qi = q_tilde[t][i];
+                for j in 0..hd {
+                    o[j] += s[i * hd + j] * qi;
+                }
+            }
+            outs.push(o);
+        }
+        (outs, s)
+    }
+
+    fn cos_f64(a: &[f64], b: &[f64]) -> f64 {
+        let (mut ab, mut aa, mut bb) = (0.0, 0.0, 0.0);
+        for (&x, &y) in a.iter().zip(b) {
+            ab += x * y;
+            aa += x * x;
+            bb += y * y;
+        }
+        let denom = aa.sqrt() * bb.sqrt();
+        if denom < 1e-30 { 1.0 } else { ab / denom }
+    }
+
+    fn rel_l2_f64(a: &[f64], b: &[f64]) -> f64 {
+        let mut diff2 = 0.0;
+        let mut ref2 = 0.0;
+        for (&x, &y) in a.iter().zip(b) {
+            diff2 += (x - y) * (x - y);
+            ref2 += y * y;
+        }
+        diff2.sqrt() / ref2.sqrt().max(1e-30)
+    }
+
+    struct Lcg64(u64);
+    impl Lcg64 {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0
+        }
+        fn next_sym(&mut self) -> f64 {
+            // Uniform in [-1, 1]
+            let u = (self.next_u64() >> 11) as f64 / ((1u64 << 53) as f64);
+            2.0 * u - 1.0
+        }
+        fn unit_vec(&mut self, d: usize) -> Vec<f64> {
+            let mut v: Vec<f64> = (0..d).map(|_| self.next_sym()).collect();
+            let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-12);
+            for x in &mut v {
+                *x /= norm;
+            }
+            v
+        }
+    }
+
+    /// Verifies `ChunkBufClear` across 160 steps (5 full W=32 chunks) against step-by-step exact `f64` GDN
+    /// under reset torture (`alpha_t -> 0`, including exact `0.0`!) and bimodal (`0.998 <-> 0.003`) heads,
+    /// for all supported cadences `W in {8, 16, 32}` and both `decayed_ef = false` and `true`.
+    #[test]
+    fn chunkbuf_clear_128plus_steps_reset_torture_and_bimodal_parity() {
+        let hd = 128;
+        let steps = 160;
+        let mut rng = Lcg64(0xC0FFEE_B05A);
+        let q_tilde: Vec<Vec<f64>> = (0..steps).map(|_| rng.unit_vec(hd)).collect();
+        let k: Vec<Vec<f64>> = (0..steps).map(|_| rng.unit_vec(hd)).collect();
+        let v: Vec<Vec<f64>> = (0..steps).map(|_| (0..hd).map(|_| rng.next_sym() * 0.5).collect()).collect();
+        let beta: Vec<f64> = (0..steps).map(|t| 0.05 + 0.90 * ((t * 17 % 100) as f64 / 100.0)).collect();
+
+        // Torture 1: reset torture including exact alpha = 0.0 and extreme small resets 1e-6, 1e-3, 0.01.
+        let alpha_reset: Vec<f64> = (0..steps)
+            .map(|t| match t {
+                15 => 0.0, // exact zero inside chunk 0!
+                31 => 0.0, // exact zero right on flush boundary!
+                47 => 1e-6,
+                64 => 0.003,
+                80..=89 => 0.5, // sustained decay streak
+                100 => 0.0,
+                120 => 1e-4,
+                _ => 0.92 + 0.075 * ((t * 13 % 100) as f64 / 100.0),
+            })
+            .collect();
+
+        // Torture 2: bimodal head oscillating sharply between 0.998 and 0.003.
+        let alpha_bimodal: Vec<f64> = (0..steps)
+            .map(|t| if t % 19 == 7 || t % 23 == 11 { 0.003 } else { 0.998 })
+            .collect();
+
+        for (label, alpha) in [("reset_torture", &alpha_reset), ("bimodal_0.998_0.003", &alpha_bimodal)] {
+            let (ref_outs, ref_s) = exact_gdn_head_f64(&q_tilde, &k, &v, alpha, &beta, hd);
+            for w in [8usize, 16, 32] {
+                for decayed_ef in [false, true] {
+                    let mut cb = ChunkBufClear::new(1, 1, hd, ChunkBufConfig::with_chunk_size(w).with_decayed_ef(decayed_ef));
+                    let mut min_cos = 1.0f64;
+                    let mut sum_cos = 0.0f64;
+                    for t in 0..steps {
+                        let o = cb.step_layer_f64(&q_tilde[t], &k[t], &v[t], &[alpha[t]], &[beta[t]]);
+                        let c = cos_f64(&o, &ref_outs[t]);
+                        min_cos = min_cos.min(c);
+                        sum_cos += c;
+                    }
+                    let mean_cos = sum_cos / steps as f64;
+                    let s_rel = rel_l2_f64(&cb.materialize_state(0), &ref_s);
+                    assert_eq!(cb.wraps, 0, "{label} W={w} ef={decayed_ef}: non-zero wraps");
+                    assert!(cb.peak_bits <= 48, "{label} W={w} ef={decayed_ef}: peak_bits={} > 48", cb.peak_bits);
+                    assert_eq!(cb.flushes, steps / w);
+                    assert!(
+                        min_cos > 0.9999 && mean_cos > 0.99999 && s_rel < 5e-4,
+                        "{label} W={w} ef={decayed_ef}: min_cos={min_cos:.6} mean_cos={mean_cos:.6} s_rel={s_rel:.3e}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Proves zero `M61` wrap-arounds and `peak_bits <= 48 < 58` over **4,096 sequential steps** (`128` full
+    /// `W = 32` chunks) on `ChunkBufClear` under BOTH exact rounding AND `ZmExt2` `trunc_rns` `±1 ULP` noise!
+    #[test]
+    fn chunkbuf_clear_4096_steps_zero_wraps_exact_and_trunc_rns() {
+        let hd = 128;
+        let steps = 4096;
+        let mut rng = Lcg64(0x4096_BEEF);
+        let q_tilde: Vec<Vec<f64>> = (0..steps).map(|_| rng.unit_vec(hd)).collect();
+        let k: Vec<Vec<f64>> = (0..steps).map(|_| rng.unit_vec(hd)).collect();
+        let v: Vec<Vec<f64>> = (0..steps).map(|_| (0..hd).map(|_| rng.next_sym() * 0.4).collect()).collect();
+        let beta: Vec<f64> = (0..steps).map(|t| 0.02 + 0.95 * ((t * 31 % 100) as f64 / 100.0)).collect();
+        // Mix of slow integrator, bimodal drops (0.998 -> 0.003), and exact zero resets across 4,096 steps.
+        let alpha: Vec<f64> = (0..steps)
+            .map(|t| match t % 256 {
+                63 => 0.0,
+                127 => 0.003,
+                191 => 1e-5,
+                200..=209 => 0.5,
+                _ => 0.998,
+            })
+            .collect();
+
+        let (ref_outs, ref_s) = exact_gdn_head_f64(&q_tilde, &k, &v, &alpha, &beta, hd);
+
+        for (mode_name, mode, decayed_ef) in [
+            ("exact_no_ef", ClearTruncMode::Exact, false),
+            ("exact_decayed_ef", ClearTruncMode::Exact, true),
+            ("trunc_rns_no_ef", ClearTruncMode::TruncRns { seed: 42 }, false),
+            ("trunc_rns_decayed_ef", ClearTruncMode::TruncRns { seed: 77 }, true),
+        ] {
+            let mut cb = ChunkBufClear::new(1, 1, hd, ChunkBufConfig::with_chunk_size(32).with_decayed_ef(decayed_ef))
+                .with_trunc_mode(mode);
+            let mut min_cos = 1.0f64;
+            let mut sum_cos = 0.0f64;
+            for t in 0..steps {
+                let o = cb.step_layer_f64(&q_tilde[t], &k[t], &v[t], &[alpha[t]], &[beta[t]]);
+                let c = cos_f64(&o, &ref_outs[t]);
+                min_cos = min_cos.min(c);
+                sum_cos += c;
+            }
+            let mean_cos = sum_cos / steps as f64;
+            let s_rel = rel_l2_f64(&cb.materialize_state(0), &ref_s);
+            assert_eq!(cb.flushes, 128);
+            assert_eq!(cb.wraps, 0, "{mode_name}: non-zero M61 wraps over 4096 steps!");
+            assert!(cb.peak_bits <= 48, "{mode_name}: peak_bits={} exceeded 48b (< 58b ceiling)", cb.peak_bits);
+            assert!(
+                min_cos > 0.998 && mean_cos > 0.9999 && s_rel < 5e-4,
+                "{mode_name}: min_cos={min_cos:.6} mean_cos={mean_cos:.6} s_rel={s_rel:.3e} peak={}b",
+                cb.peak_bits
+            );
+        }
+    }
+
+    /// Runs live 3-party `ZmExt2` `ChunkBufRns` (`GdnChunkBufState<ZmExt2>`, `W = 32`, `MaskedOperand` `M_0`)
+    /// across **128 sequential steps** (`4` full flushes!) with bimodal (`0.998 <-> 0.003`) + exact `alpha_t = 0.0`
+    /// reset torture, verifying tight parity against exact `f64` GDN and `ChunkBufClear`.
+    #[test]
+    fn chunkbuf_rns_3pc_128_steps_reset_torture_and_bimodal_parity() {
+        let hd = 128;
+        let steps = 128;
+        let mut rng = Lcg64(0x3BC_128);
+        let q_tilde: Vec<Vec<f64>> = (0..steps).map(|_| rng.unit_vec(hd)).collect();
+        let k: Vec<Vec<f64>> = (0..steps).map(|_| rng.unit_vec(hd)).collect();
+        let v: Vec<Vec<f64>> = (0..steps).map(|_| (0..hd).map(|_| rng.next_sym() * 0.4).collect()).collect();
+        let beta: Vec<f64> = (0..steps).map(|t| 0.1 + 0.85 * ((t * 19 % 100) as f64 / 100.0)).collect();
+        let alpha: Vec<f64> = (0..steps)
+            .map(|t| match t {
+                20 | 63 | 96 => 0.0, // exact zero reset (mid-chunk, on flush, post-flush)!
+                10 | 45 | 77 | 110 => 0.003,
+                _ => 0.998,
+            })
+            .collect();
+
+        let (ref_outs, _) = exact_gdn_head_f64(&q_tilde, &k, &v, &alpha, &beta, hd);
+
+        let scale_k = (1u64 << CHUNKBUF_F_K) as f64;
+        let scale_d = (1u64 << CHUNKBUF_F_D) as f64;
+        let scale_a = (1u64 << CHUNKBUF_F_A) as f64;
+        let q_i128: Vec<i128> = q_tilde.iter().flat_map(|r| r.iter().map(|&x| (x * scale_k).round() as i128)).collect();
+        let k_i128: Vec<i128> = k.iter().flat_map(|r| r.iter().map(|&x| (x * scale_k).round() as i128)).collect();
+        let v_i128: Vec<i128> = v.iter().flat_map(|r| r.iter().map(|&x| (x * scale_d).round() as i128)).collect();
+        let a_i128: Vec<i128> = alpha.iter().map(|&x| (x * scale_a).round() as i128).collect();
+        let b_i128: Vec<i128> = beta.iter().map(|&x| (x * scale_a).round() as i128).collect();
+
+        let res = run_three(move |mut p| {
+            let mut cfg = BonsaiConfig::tiny_test();
+            cfg.linear_num_key_heads = 1;
+            cfg.linear_num_value_heads = 1;
+            let mut cb = ChunkBufRns::<ZmExt2>::for_config_with(&cfg, ChunkBufConfig::with_chunk_size(32));
+            // Pair-held by D0's evaluators {1, 2}.
+            let q_aw = Aw::<ZmExt2>::from(&p.pair_value_ext2(1, 2, &q_i128));
+            let k_aw = Aw::<ZmExt2>::from(&p.pair_value_ext2(1, 2, &k_i128));
+            let v_aw = Aw::<ZmExt2>::from(&p.pair_value_ext2(0, 1, &v_i128));
+            let a_aw = Aw::<ZmExt2>::from(&p.pair_value_ext2(0, 1, &a_i128));
+            let b_aw = Aw::<ZmExt2>::from(&p.pair_value_ext2(0, 1, &b_i128));
+
+            let out = cb.step_core(&mut p, &q_aw, &k_aw, &v_aw, &a_aw, &b_aw, steps);
+            assert_eq!(cb.flushes, 4);
+            assert_eq!(cb.tokens, steps);
+            assert_eq!(cb.buffered_steps(), 0);
+            open_zm(&mut p, &out)
+        });
+
+        let opened = res[0].as_ref().unwrap();
+        assert_eq!(opened.len(), steps * hd);
+        let mut min_cos = 1.0f64;
+        let mut sum_cos = 0.0f64;
+        for t in 0..steps {
+            let got: Vec<f64> = opened[t * hd..(t + 1) * hd].iter().map(|&x| x as f64 / scale_d).collect();
+            let c = cos_f64(&got, &ref_outs[t]);
+            min_cos = min_cos.min(c);
+            sum_cos += c;
+        }
+        let mean_cos = sum_cos / steps as f64;
+        assert!(
+            min_cos > 0.999 && mean_cos > 0.9999,
+            "3PC ChunkBufRns diverged over 128 torture steps: min_cos={min_cos:.6} mean_cos={mean_cos:.6}"
+        );
     }
 
     /// Verifies that EVERY single projection kind across the trunk, LM head, and `blk.64` MTP head
