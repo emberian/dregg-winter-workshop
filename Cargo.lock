@@ -776,6 +776,7 @@ dependencies = [
  "dark-pouw",
  "dragons-breath-core",
  "getrandom 0.2.17",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",

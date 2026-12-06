@@ -12,6 +12,7 @@ bonsai-model = { path = "../bonsai-model" }
 dark-pouw = { path = "../dark-pouw" }
 dragons-breath-core = { path = "../../../dragons-breath/crates/dragons-breath-core", features = ["std"] }
 getrandom = { workspace = true }
+ring = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
