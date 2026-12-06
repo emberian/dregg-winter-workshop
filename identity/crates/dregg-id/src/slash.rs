@@ -1,0 +1,354 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Unified `#![no_std]` zero-alloc fraud statements, SBPFv3-callable Ed448 fraud and
+//! equivocation verifiers, and `alloc`-backed `FraudProofEnvelope` codecs.
+
+#[cfg(feature = "alloc")]
+use alloc::vec::Vec;
+
+use crate::ed448::{Ed448Signature, Ed448SigningKey, Ed448VerifyingKey};
+#[cfg(feature = "alloc")]
+use crate::ed448::{PUBLIC_KEY_LEN, SIGNATURE_LEN};
+use crate::error::IdError;
+use crate::node::OperatorId;
+
+/// RFC 8032 Ed448 signing context for all `FraudStatement` signatures.
+pub const SIGN_CONTEXT: &[u8] = b"DRGSLSH1";
+
+/// Maximum accepted `aux_evidence` byte length in `FraudProofEnvelope::from_bytes` (`16 MiB`).
+#[cfg(feature = "alloc")]
+pub const MAX_AUX_EVIDENCE_LEN: usize = 16 * 1024 * 1024;
+
+/// Slashable fault classification shared across all protocol lanes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum FraudKind {
+    OffCodewordShare = 1,
+    Equivocation = 2,
+    ForgedKingRoot = 3,
+    FalseAccusation = 4,
+    CorruptDropletStrip = 5,
+    CorruptStreamColumn = 6,
+    CorruptQuorumShard = 7,
+}
+
+impl FraudKind {
+    #[inline]
+    pub const fn from_u8(v: u8) -> Result<Self, IdError> {
+        match v {
+            1 => Ok(Self::OffCodewordShare),
+            2 => Ok(Self::Equivocation),
+            3 => Ok(Self::ForgedKingRoot),
+            4 => Ok(Self::FalseAccusation),
+            5 => Ok(Self::CorruptDropletStrip),
+            6 => Ok(Self::CorruptStreamColumn),
+            7 => Ok(Self::CorruptQuorumShard),
+            _ => Err(IdError::InvalidFraudKind),
+        }
+    }
+}
+
+/// Canonical fixed-size fraud statement signed under context [`SIGN_CONTEXT`] (`b"DRGSLSH1"`).
+///
+/// Canonical wire encoding (`WIRE_LEN = 121` bytes):
+/// `magic (8 B) || kind (1 B) || epoch (8 B LE) || session_id (32 B) || round_or_step (8 B LE) || accused_operator (32 B) || payload_digest (32 B)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FraudStatement {
+    pub kind: FraudKind,
+    pub epoch: u64,
+    pub session_id: [u8; 32],
+    pub round_or_step: u64,
+    pub accused_operator: OperatorId,
+    pub payload_digest: [u8; 32],
+}
+
+impl FraudStatement {
+    /// Magic header (`b"DRGSLSH1"`).
+    pub const MAGIC: [u8; 8] = *b"DRGSLSH1";
+    /// Exact canonical wire length in bytes (`8 + 1 + 8 + 32 + 8 + 32 + 32 = 121`).
+    pub const WIRE_LEN: usize = 8 + 1 + 8 + 32 + 8 + 32 + 32;
+
+    /// Serialize into fixed 121-byte zero-alloc canonical form.
+    pub fn to_bytes(&self) -> [u8; Self::WIRE_LEN] {
+        let mut out = [0u8; Self::WIRE_LEN];
+        let mut o = 0usize;
+        out[o..o + 8].copy_from_slice(&Self::MAGIC);
+        o += 8;
+        out[o] = self.kind as u8;
+        o += 1;
+        out[o..o + 8].copy_from_slice(&self.epoch.to_le_bytes());
+        o += 8;
+        out[o..o + 32].copy_from_slice(&self.session_id);
+        o += 32;
+        out[o..o + 8].copy_from_slice(&self.round_or_step.to_le_bytes());
+        o += 8;
+        out[o..o + 32].copy_from_slice(&self.accused_operator.0);
+        o += 32;
+        out[o..o + 32].copy_from_slice(&self.payload_digest);
+        out
+    }
+
+    /// Deserialize from fixed 121-byte canonical form.
+    pub fn from_bytes(bytes: &[u8; Self::WIRE_LEN]) -> Result<Self, IdError> {
+        let mut o = 0usize;
+        if bytes[o..o + 8] != Self::MAGIC {
+            return Err(IdError::InvalidMagic);
+        }
+        o += 8;
+        let kind = FraudKind::from_u8(bytes[o])?;
+        o += 1;
+        let epoch = u64::from_le_bytes([
+            bytes[o],
+            bytes[o + 1],
+            bytes[o + 2],
+            bytes[o + 3],
+            bytes[o + 4],
+            bytes[o + 5],
+            bytes[o + 6],
+            bytes[o + 7],
+        ]);
+        o += 8;
+        let mut session_id = [0u8; 32];
+        session_id.copy_from_slice(&bytes[o..o + 32]);
+        o += 32;
+        let round_or_step = u64::from_le_bytes([
+            bytes[o],
+            bytes[o + 1],
+            bytes[o + 2],
+            bytes[o + 3],
+            bytes[o + 4],
+            bytes[o + 5],
+            bytes[o + 6],
+            bytes[o + 7],
+        ]);
+        o += 8;
+        let mut op = [0u8; 32];
+        op.copy_from_slice(&bytes[o..o + 32]);
+        o += 32;
+        let mut payload_digest = [0u8; 32];
+        payload_digest.copy_from_slice(&bytes[o..o + 32]);
+
+        Ok(Self {
+            kind,
+            epoch,
+            session_id,
+            round_or_step,
+            accused_operator: OperatorId(op),
+            payload_digest,
+        })
+    }
+
+    /// Sign this canonical fraud statement under [`SIGN_CONTEXT`] (`b"DRGSLSH1"`).
+    pub fn sign(&self, signing_key: &Ed448SigningKey) -> Ed448Signature {
+        let encoded = self.to_bytes();
+        match signing_key.sign_ctx(SIGN_CONTEXT, &encoded) {
+            Ok(sig) => sig,
+            Err(_) => unreachable!(),
+        }
+    }
+}
+
+/// Zero-alloc, SBPFv3-callable strict Ed448 verification of a single [`FraudStatement`].
+#[cfg_attr(target_os = "solana", inline(never))]
+pub fn verify_signed_statement(
+    pk: &Ed448VerifyingKey,
+    stmt: &FraudStatement,
+    sig: &Ed448Signature,
+) -> Result<(), IdError> {
+    let encoded = stmt.to_bytes();
+    pk.verify_ctx_strict(SIGN_CONTEXT, &encoded, sig)
+}
+
+/// Zero-alloc, SBPFv3-callable strict Ed448 verification of an equivocation pair.
+///
+/// Verifies that `stmt_a` and `stmt_b` match on `(kind, epoch, session_id, round_or_step, accused_operator)`,
+/// differ on `payload_digest`, and carry two strictly valid Ed448 signatures from `pk`.
+#[cfg_attr(target_os = "solana", inline(never))]
+pub fn verify_equivocation(
+    pk: &Ed448VerifyingKey,
+    stmt_a: &FraudStatement,
+    sig_a: &Ed448Signature,
+    stmt_b: &FraudStatement,
+    sig_b: &Ed448Signature,
+) -> Result<(), IdError> {
+    if stmt_a.kind != stmt_b.kind
+        || stmt_a.epoch != stmt_b.epoch
+        || stmt_a.session_id != stmt_b.session_id
+        || stmt_a.round_or_step != stmt_b.round_or_step
+        || stmt_a.accused_operator != stmt_b.accused_operator
+    {
+        return Err(IdError::EquivocationContextMismatch);
+    }
+    if stmt_a.payload_digest == stmt_b.payload_digest {
+        return Err(IdError::EquivocationSameDigest);
+    }
+    verify_signed_statement(pk, stmt_a, sig_a)?;
+    verify_signed_statement(pk, stmt_b, sig_b)?;
+    Ok(())
+}
+
+/// Zero-alloc helper verifying both `OperatorId::derive(pk, pq_root) == stmt.accused_operator`
+/// and the strict Ed448 signature on `stmt`.
+#[cfg_attr(target_os = "solana", inline(never))]
+pub fn verify_accused_signed_statement(
+    pk: &Ed448VerifyingKey,
+    pq_root: &[u8; 32],
+    stmt: &FraudStatement,
+    sig: &Ed448Signature,
+) -> Result<(), IdError> {
+    if OperatorId::derive(pk, pq_root) != stmt.accused_operator {
+        return Err(IdError::OperatorIdMismatch);
+    }
+    verify_signed_statement(pk, stmt, sig)
+}
+
+/// Self-contained variable-length fraud proof envelope for off-chain relaying and on-chain submission.
+#[cfg(feature = "alloc")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FraudProofEnvelope {
+    pub accused_pk: Ed448VerifyingKey,
+    pub pq_root: [u8; 32],
+    pub stmt_a: FraudStatement,
+    pub sig_a: Ed448Signature,
+    pub equivocation_b: Option<(FraudStatement, Ed448Signature)>,
+    pub aux_evidence: Vec<u8>,
+}
+
+#[cfg(feature = "alloc")]
+impl FraudProofEnvelope {
+    /// Wire magic header (`b"DRGENV01"`).
+    pub const MAGIC: [u8; 8] = *b"DRGENV01";
+
+    /// Verify `OperatorId` binding and strict Ed448 signature(s) (enforcing conflicting
+    /// double-statement verification whenever `equivocation_b` is present or `kind == Equivocation`).
+    pub fn verify(&self) -> Result<(), IdError> {
+        let derived = OperatorId::derive(&self.accused_pk, &self.pq_root);
+        if derived != self.stmt_a.accused_operator {
+            return Err(IdError::OperatorIdMismatch);
+        }
+        match &self.equivocation_b {
+            Some((stmt_b, sig_b)) => {
+                verify_equivocation(&self.accused_pk, &self.stmt_a, &self.sig_a, stmt_b, sig_b)
+            }
+            None => {
+                if self.stmt_a.kind == FraudKind::Equivocation {
+                    return Err(IdError::EquivocationContextMismatch);
+                }
+                verify_signed_statement(&self.accused_pk, &self.stmt_a, &self.sig_a)
+            }
+        }
+    }
+
+    /// Encode into canonical wire bytes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let has_b = self.equivocation_b.is_some();
+        let extra_b = if has_b {
+            FraudStatement::WIRE_LEN + SIGNATURE_LEN
+        } else {
+            0
+        };
+        let cap = 8
+            + PUBLIC_KEY_LEN
+            + 32
+            + FraudStatement::WIRE_LEN
+            + SIGNATURE_LEN
+            + 1
+            + extra_b
+            + 4
+            + self.aux_evidence.len();
+        let mut out = Vec::with_capacity(cap);
+        out.extend_from_slice(&Self::MAGIC);
+        out.extend_from_slice(&self.accused_pk.0);
+        out.extend_from_slice(&self.pq_root);
+        out.extend_from_slice(&self.stmt_a.to_bytes());
+        out.extend_from_slice(&self.sig_a.0);
+        if let Some((stmt_b, sig_b)) = &self.equivocation_b {
+            out.push(1u8);
+            out.extend_from_slice(&stmt_b.to_bytes());
+            out.extend_from_slice(&sig_b.0);
+        } else {
+            out.push(0u8);
+        }
+        out.extend_from_slice(&(self.aux_evidence.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.aux_evidence);
+        out
+    }
+
+    /// Decode from canonical wire bytes, rejecting trailing garbage, invalid flags,
+    /// non-canonical/small-order public keys, and oversized auxiliary payloads.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, IdError> {
+        let min_fixed = 8 + PUBLIC_KEY_LEN + 32 + FraudStatement::WIRE_LEN + SIGNATURE_LEN + 1 + 4;
+        if bytes.len() < min_fixed {
+            return Err(IdError::InvalidLength);
+        }
+        let mut o = 0usize;
+        if bytes[o..o + 8] != Self::MAGIC {
+            return Err(IdError::InvalidMagic);
+        }
+        o += 8;
+
+        let mut pk_raw = [0u8; PUBLIC_KEY_LEN];
+        pk_raw.copy_from_slice(&bytes[o..o + PUBLIC_KEY_LEN]);
+        let accused_pk = Ed448VerifyingKey::from_bytes(pk_raw)?;
+        o += PUBLIC_KEY_LEN;
+
+        let mut pq_root = [0u8; 32];
+        pq_root.copy_from_slice(&bytes[o..o + 32]);
+        o += 32;
+
+        let mut stmt_a_raw = [0u8; FraudStatement::WIRE_LEN];
+        stmt_a_raw.copy_from_slice(&bytes[o..o + FraudStatement::WIRE_LEN]);
+        let stmt_a = FraudStatement::from_bytes(&stmt_a_raw)?;
+        o += FraudStatement::WIRE_LEN;
+
+        let mut sig_a_raw = [0u8; SIGNATURE_LEN];
+        sig_a_raw.copy_from_slice(&bytes[o..o + SIGNATURE_LEN]);
+        let sig_a = Ed448Signature(sig_a_raw);
+        o += SIGNATURE_LEN;
+
+        let has_b = bytes[o];
+        o += 1;
+        let equivocation_b = match has_b {
+            0 => None,
+            1 => {
+                if bytes.len() < o + FraudStatement::WIRE_LEN + SIGNATURE_LEN + 4 {
+                    return Err(IdError::InvalidLength);
+                }
+                let mut stmt_b_raw = [0u8; FraudStatement::WIRE_LEN];
+                stmt_b_raw.copy_from_slice(&bytes[o..o + FraudStatement::WIRE_LEN]);
+                let stmt_b = FraudStatement::from_bytes(&stmt_b_raw)?;
+                o += FraudStatement::WIRE_LEN;
+
+                let mut sig_b_raw = [0u8; SIGNATURE_LEN];
+                sig_b_raw.copy_from_slice(&bytes[o..o + SIGNATURE_LEN]);
+                let sig_b = Ed448Signature(sig_b_raw);
+                o += SIGNATURE_LEN;
+
+                Some((stmt_b, sig_b))
+            }
+            _ => return Err(IdError::InvalidEncoding),
+        };
+
+        if bytes.len() < o + 4 {
+            return Err(IdError::InvalidLength);
+        }
+        let aux_len =
+            u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]) as usize;
+        o += 4;
+        if aux_len > MAX_AUX_EVIDENCE_LEN {
+            return Err(IdError::FrameTooLarge);
+        }
+        if bytes.len() != o + aux_len {
+            return Err(IdError::InvalidLength);
+        }
+        let aux_evidence = bytes[o..o + aux_len].to_vec();
+
+        Ok(Self {
+            accused_pk,
+            pq_root,
+            stmt_a,
+            sig_a,
+            equivocation_b,
+            aux_evidence,
+        })
+    }
+}

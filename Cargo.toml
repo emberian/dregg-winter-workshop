@@ -85,6 +85,9 @@ members = [
 
     # onion (edition 2024)
     "onion/crates/dregg-onion",
+
+    # identity (edition 2021)
+    "identity/crates/dregg-id",
 ]
 
 # Standalone #![no_std] Solana SBF programs, Charon/Aeneas extraction roots,
