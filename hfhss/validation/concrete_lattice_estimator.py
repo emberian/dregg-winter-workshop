@@ -52,10 +52,12 @@ from compact_mlwe_lwe_estimate import ordered_guess_curve  # noqa: E402
 
 LN2 = math.log(2.0)
 P61 = (1 << 61) - (1 << 54) + 1
+Q_STREAM58 = (1 << 58) - 9 * (1 << 28) + 1
 Q_PT6 = 251 * 241 * 239 * 233 * 229 * 227
 Q_BONSAI4 = 257 * 251 * 241 * 239
 Q_TMHSS = (1 << 27) * P61
 Q5 = 251 * 241 * 239 * 233 * 229
+P_AUX_STREAM = 1 + 8192 * 333 * Q5
 CMLWE_SAMPLE_CAP = 1 << 16
 PT6_SINGLE_KEY_ROW_CAP = 1 << 24  # crates/dark-pouw/src/subring_ct_pt.rs: entries SeededPt6ActCt::encrypt may produce per key
 PT6_JOINT_KEY_ROW_CAP = 1 << 24  # same file: entries the 3-custodian encryption may produce per joint key
@@ -320,6 +322,34 @@ def param_sets() -> list[dict]:
             plaintext=dict(t=None, delta=1 << 16), threshold_decryption=True,
             note="Everyday80 one-corrupt threat model (>= 80b opt-in)",
         ))
+    # StreamReinsPIRe-PTQ1 over Z[X]/(X^n + 1) (`|Aut| = 2n` via Z_{2n}^* Galois group):
+    # 58-bit canonical prime Q_STREAM58 = 2^58 - 9*2^28 + 1 (`Ev80` n=2048 & `Std128` n=4096) with
+    # shipped `STREAM_CBD_ETA = 256` (`Var = 128`, `sigma = sqrt(128) ~ 11.31`), flooded `eta = 512`
+    # variant, historical `eta = 20` baseline, `Std128L127` (`q = P_AUX`), and `(N - 1)`-corrupt
+    # split-key view (`1` honest ternary share + `CBD(1)` remaining).
+    for label, n, q_val, eta, delta_bits, thresh, note in (
+        ("stream_reinspire_ev80_58b", 2048, Q_STREAM58, 256, 27, False,
+         "StreamReinsPIRe Everyday80 58b shipped (n = 2048, q = 2^58 - 9*2^28 + 1, CBD(256), |Aut| = 4096; >= 80.2b quantum hybrid)"),
+        ("stream_reinspire_ev80_58b_eta512", 2048, Q_STREAM58, 512, 28, False,
+         "StreamReinsPIRe Everyday80 58b flooded-noise variant (CBD(512), >= 80.1b even under Lean conservative hybrid bound)"),
+        ("stream_reinspire_ev80_58b_eta20", 2048, Q_STREAM58, 20, 25, False,
+         "StreamReinsPIRe Everyday80 58b historical baseline (CBD(20); 76.6b quantum hybrid < 80b, superseded by CBD(256))"),
+        ("stream_reinspire_std128_58b", 4096, Q_STREAM58, 256, 28, False,
+         "StreamReinsPIRe Standard128 58b shipped (n = 4096, q = 2^58 - 9*2^28 + 1, CBD(256), |Aut| = 8192)"),
+        ("stream_reinspire_std128_l127", 4096, P_AUX_STREAM, 256, 28, False,
+         "StreamReinsPIRe Std128L127 sizing row (n = 4096, q = P_AUX ~ 2^60.87, CBD(256), |Aut| = 8192)"),
+        ("stream_reinspire_std128_58b_split_one_honest", 4096, Q_STREAM58, 1, 24, True,
+         "StreamReinsPIRe Standard128 58b (N - 1)-corrupt split-key view (1 honest ternary share + CBD(1) remaining)"),
+    ):
+        sets.append(dict(
+            name=f"darkpouw_{label}",
+            source="crates/dark-pouw/src/stream_reinspire.rs (StreamParams, Q_STREAM = 2^58 - 9*2^28 + 1, STREAM_CBD_ETA = 256)",
+            ring=f"Z[X]/(X^{n}+1)", ny=None, aut_order=2 * n, n=n, q=q_val, sample_cap=1 << 24,
+            secret=dict(kind="uniform_ternary", var=2.0 / 3.0, p_nonzero=2.0 / 3.0, pmf=UNIFORM_TERNARY_PMF),
+            error=dict(kind=f"cbd{eta}", var=eta / 2.0, support=2 * eta + 1),
+            plaintext=dict(t=None, delta=1 << delta_bits), threshold_decryption=thresh,
+            note=note,
+        ))
     return sets
 
 
@@ -577,6 +607,22 @@ def arora_ge(n: int, support: int, sample_cap: int | None = None) -> dict:
 
 
 def henbane(ps: dict) -> dict:
+    aut_override = ps.get("aut_order")
+    if aut_override is not None:
+        n = ps["n"]
+        sec = ps["secret"]
+        pnz = sec["p_nonzero"]
+        coll = (1 - pnz) ** 2 + 2 * (pnz / 2) ** 2
+        fixed = {"order_2": (n // 2) * math.log2(coll)}
+        return dict(
+            applicable=True,
+            aut_order=aut_override, aut_bits=math.log2(aut_override),
+            lattice_rank=n, ambient_rank=n,
+            rank_matches_n=True,
+            log2_prob_secret_in_proper_fixed_subring=fixed,
+            note=("power-of-two cyclotomic ring Z[X]/(X^n + 1) with |Aut(R)| = 2n (Galois group Z_{2n}*); "
+                  "orbit-reduced search credits log2(2n) bits to every exhaustive component"),
+        )
     ny = ps.get("ny")
     if ny is None:
         return dict(applicable=False, reason="plain LWE: no ring automorphisms")
@@ -613,7 +659,7 @@ def cks26(ps: dict) -> dict:
                    residue_bits=math.log2(q % delta) if q % delta else None)
     else:
         out.update(divisible=None,
-                   prime_modulus=(q == P61),
+                   prime_modulus=(q in (P61, Q_STREAM58, P_AUX_STREAM)),
                    note="no Delta fixed at the parameter level; a prime q admits no Delta in (1, q) with Delta | q")
     if out.get("divisible") is False and ps["threshold_decryption"]:
         out["flag"] = "IND-CPA-D imperfect-scaling bias nonzero under threshold decryption"
