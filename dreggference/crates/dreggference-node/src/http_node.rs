@@ -278,7 +278,7 @@ pub struct QueryRequest {
     pub seq: u64,
     pub fee: u64,
     pub m_rows: u32,
-    /// With a `session_id`: the 54-bit packed stream query. Without: `PTJ1` signed-`i40` rows.
+    /// With a `session_id`: the `STREAM_Q_BITS`-packed stream query. Without: `PTJ1` signed-`i40` rows.
     pub query_b64: String,
     #[serde(default)]
     pub session_id: Option<String>,
@@ -301,7 +301,7 @@ pub struct QueryResponse {
     #[serde(default)]
     pub z_wrap_b64: String,
     pub attestation_hex: String,
-    /// Stream queries: the `StreamResponse` (`b*` at 54 bits and the `y_root`).
+    /// Stream queries: the `StreamResponse` (`b*` at `STREAM_Q_BITS` bits and the `y_root`).
     #[serde(default)]
     pub stream_b64: Option<String>,
 }
@@ -2639,7 +2639,7 @@ impl HttpWorkerClient {
     }
 
     /// Pre-stage session `ksk` over persistent `DRGBIN01` (`54.0 KiB` `Everyday80` / `108.0 KiB` `Standard128`,
-    /// exact 54-bit packing, triggers immediate background wavefront `H' * vec(ksk)` on the worker!).
+    /// exact `STREAM_Q_BITS` packing, triggers immediate background wavefront `H' * vec(ksk)` on the worker!).
     pub fn stage_ksk_bin(
         &self,
         matrix_idx: u16,

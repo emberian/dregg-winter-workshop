@@ -3,7 +3,7 @@
 //!
 //! Eliminates Base64/JSON serialization overhead across 256–401 layer calls per session and
 //! powers:
-//! - Exact 54-bit packed `KskUpload` pre-staging (`54.0 KiB` `Everyday80`, `108.0 KiB` `Standard128`),
+//! - Exact `STREAM_Q_BITS` (58-bit) packed `KskUpload` pre-staging (`58.0 KiB` `Everyday80`, `116.0 KiB` `Standard128`),
 //! - `b*` + `y_root` stream downlink (`OP_QUERY_COMPACT`: `0 B` of `Y`),
 //! - `/evidence/row` for `PTJ1` (`Y_q5`) challenges (`OP_EVIDENCE_ROW`),
 //! - Works identically over raw persistent `TCP_NODELAY` `DRGBIN01` sockets AND HTTP/1.1 `Keep-Alive`
@@ -11,7 +11,7 @@
 
 use std::io::{Read, Write};
 
-use dark_pouw::stream_reinspire::{pack_bits, unpack_bits, KskUpload, StreamResponse, Q_STREAM};
+use dark_pouw::stream_reinspire::{pack_bits, unpack_bits, KskUpload, StreamResponse, Q_STREAM, STREAM_Q_BITS};
 use dreggference_wire::channel::{ChannelState, Projection};
 
 use crate::channel::{Acknowledgement, AttestedResponse, BatchAttest, CoSigned};
@@ -152,7 +152,7 @@ impl DrgBinFrame {
 }
 
 // -----------------------------------------------------------------------------------------------
-// Flat Little-Endian Payload Codecs (`0` Base64, exact 54-bit `Q_STREAM` packing)
+// Flat Little-Endian Payload Codecs (`0` Base64, exact `STREAM_Q_BITS` `Q_STREAM` packing)
 // -----------------------------------------------------------------------------------------------
 
 fn take<'a>(src: &mut &'a [u8], n: usize) -> Result<&'a [u8], NodeError> {
@@ -182,11 +182,11 @@ fn read_u64(s: &mut &[u8]) -> Result<u64, NodeError> {
 fn read_i64(s: &mut &[u8]) -> Result<i64, NodeError> {
     Ok(i64::from_le_bytes(take(s, 8)?.try_into().unwrap()))
 }
-/// `count` canonical residues mod `Q_STREAM` from their exact 54-bit packing.
-fn unpack_q54(src: &[u8], count: usize) -> Result<Vec<u64>, NodeError> {
-    unpack_bits(src, 54, count)
+/// `count` canonical residues mod `Q_STREAM` from their exact `STREAM_Q_BITS` packing.
+fn unpack_q(src: &[u8], count: usize) -> Result<Vec<u64>, NodeError> {
+    unpack_bits(src, STREAM_Q_BITS, count)
         .filter(|v| v.iter().all(|&x| x < Q_STREAM))
-        .ok_or_else(|| NodeError::Serialization("non-canonical 54-bit residues".into()))
+        .ok_or_else(|| NodeError::Serialization("non-canonical Q_STREAM residues".into()))
 }
 
 fn read_arr<const N: usize>(s: &mut &[u8]) -> Result<[u8; N], NodeError> {
@@ -218,7 +218,7 @@ impl StageKskBin {
                 flat.extend_from_slice(poly);
             }
         }
-        let packed = pack_bits(&flat, 54);
+        let packed = pack_bits(&flat, STREAM_Q_BITS);
         let mut out = Vec::with_capacity(2 + sid.len() + 2 + 1 + 4 + packed.len());
         out.extend_from_slice(&(sid.len() as u16).to_le_bytes());
         out.extend_from_slice(sid);
@@ -244,7 +244,7 @@ impl StageKskBin {
             .checked_mul(ell)
             .and_then(|v| v.checked_mul(ring_n))
             .ok_or_else(|| NodeError::Serialization("KSK count overflow".into()))?;
-        let flat = unpack_q54(src, count)?;
+        let flat = unpack_q(src, count)?;
         let mut uploads = Vec::with_capacity(rows);
         let mut idx = 0usize;
         for _ in 0..rows {
@@ -270,7 +270,7 @@ pub struct QueryBinReq {
     pub fee: u64,
     pub m_rows: u32,
     pub session_id: Option<String>,
-    /// With a `session_id`: the 54-bit packed stream query. Without: `PTJ1` signed-`i40` rows.
+    /// With a `session_id`: the `STREAM_Q_BITS`-packed stream query. Without: `PTJ1` signed-`i40` rows.
     pub query: Vec<u8>,
 }
 
@@ -326,7 +326,7 @@ impl QueryBinReq {
     }
 }
 
-/// **Stream query response**: the attested receipt, then `b*` at 54 bits per coefficient and the
+/// **Stream query response**: the attested receipt, then `b*` at `STREAM_Q_BITS` bits per coefficient and the
 /// `32`-byte `y_root` (`0 B` of `Y`).
 pub struct QueryCompactBinResp {
     pub attested: AttestedResponse,
