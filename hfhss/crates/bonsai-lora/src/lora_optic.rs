@@ -333,8 +333,9 @@ impl LoraAdapterM61 {
         let b_act: Vec<Sh3> = self.b_master.iter().map(|&v| ctx.trunc(v, sh)).collect();
         let a = ctx.mask_matrix(&a_act, self.k, self.r);
         let b = ctx.mask_matrix(&b_act, self.r, self.n);
-        // Opening A and B happens in parallel in 1 online round.
+        // Opening A and B happens in parallel in 1 online matrix-masking round.
         ctx.stats.rounds = ctx.stats.rounds.saturating_sub(1);
+        ctx.stats.mask_matrix_rounds = ctx.stats.mask_matrix_rounds.saturating_sub(1);
         let a_t = a.transpose();
         let b_t = b.transpose();
         MaskedAdapterPair {
@@ -399,7 +400,7 @@ impl LoraAdapterM61 {
         };
 
         // Round 1: mask g_sc ONCE -> compute dB = u^T g_sc and du = g_sc B^T in parallel!
-        let r0 = ctx.stats.rounds;
+        let r0 = ctx.stats.mask_matrix_rounds;
         let g_masked = ctx.mask_matrix(&g_sc, b_tok, masks.n);
         let u_t = res.u_masked.transpose();
         let db = ctx.matmul_masked(&u_t, &g_masked, frac_act);
@@ -410,8 +411,8 @@ impl LoraAdapterM61 {
         let x_t = res.x_masked.transpose();
         let da = ctx.matmul_masked(&x_t, &du_masked, frac_act);
         let dx = ctx.matmul_masked(&du_masked, &masks.a_t, frac_act);
-        let online_rounds = ctx.stats.rounds - r0;
-        debug_assert_eq!(online_rounds, 2, "LoRA optic VJP must take exactly 2 online rounds");
+        let online_rounds = ctx.stats.mask_matrix_rounds - r0;
+        debug_assert_eq!(online_rounds, 2, "LoRA optic VJP must take exactly 2 matrix-masking rounds");
         masks.bwd_uses += 1;
 
         LoraVjpOutput { dx, da, db, online_rounds }

@@ -123,22 +123,31 @@ impl M61LoraOptimizer {
         let fa = self.precision.frac_act;
         let fm = self.precision.frac_master;
         let s_shift = self.precision.loss_scale_shift;
-        let one_fa = (1u64 << fa) as f64;
         let one_fm = (1u64 << fm) as f64;
 
         match self.cfg {
             M61OptimizerConfig::AdamW { lr, beta1, beta2, eps, weight_decay } => {
-                // Scale-invariant AdamW: keep 2^S loss scale intact inside m_t and v_t so g^2 never underflows!
+                // Overflow-safe scale-invariant AdamW preserving FULL 2^42 second-moment resolution:
+                // 1. Shift gi by g_sq_shift = S.saturating_sub(8) (= 4 for S=12 -> s_rem = 8) before squaring
+                //    so raw g_s * g_s stays <= 2^56 << 2^58 even at |g| = 4.0 (and < 2^58 at |g| = 7.0)!
+                // 2. Store v_t at scale 2^(fa + v_extra + 2*s_rem) (= 2^42 at F=18, S=12) via the identity
+                //    v_new = v + (1 - beta2) * (g2 - v): multiplying by (1 - beta2) = 0.001 instead of beta2 = 0.999
+                //    gives 10 extra bits of overflow headroom while preserving full 18-bit beta2 accuracy AND
+                //    avoiding Step-2 B_0 = 0 tiny-gradient underflow (< 0.14% rel err down to |g| = 1e-4)!
                 let bc1 = 1.0 - beta1.powi(self.step as i32);
                 let bc2 = 1.0 - beta2.powi(self.step as i32);
                 let step_lr = lr * bc2.sqrt() / bc1;
+                let g_sq_shift = s_shift.saturating_sub(8);
+                let s_rem = s_shift - g_sq_shift;
+                let v_extra = (fa / 2).min(8);
+                let v_trunc = fa.saturating_sub(v_extra);
+
                 let b1_q = quant_m61(beta1, fa);
                 let omb1_q = quant_m61(1.0 - beta1, fa);
-                let b2_q = quant_m61(beta2, fa);
                 let omb2_q = quant_m61(1.0 - beta2, fa);
                 let wd_q = quant_m61(1.0 - lr * weight_decay, fa);
-                let eps_eff = ((1u64 << s_shift) as f64 * eps).powi(2);
-                let eps_q = to_m61((eps_eff * one_fa).round().max(1.0) as i128);
+                let eps_eff = ((1u64 << s_rem) as f64 * eps).powi(2);
+                let eps_q = to_m61((eps_eff * ((1u64 << (fa + v_extra)) as f64)).round().max(1.0) as i128);
                 let lr_master_q = to_m61((step_lr * one_fm).round() as i128);
 
                 for ((ad, g), st) in adapters.iter_mut().zip(grads).zip(&mut self.states) {
@@ -153,70 +162,81 @@ impl M61LoraOptimizer {
                                 ctx.trunc(MpcCtx::mul_pub(m_vec[i], b1_q), fa),
                                 ctx.trunc(MpcCtx::mul_pub(gi, omb1_q), fa),
                             );
-                            let g2 = ctx.fmul(gi, gi, fa);
-                            let vi = MpcCtx::add(
-                                ctx.trunc(MpcCtx::mul_pub(v_vec[i], b2_q), fa),
-                                ctx.trunc(MpcCtx::mul_pub(g2, omb2_q), fa),
-                            );
+                            let g_s = if g_sq_shift == 0 { gi } else { ctx.trunc(gi, g_sq_shift) };
+                            let g2 = ctx.fmul(g_s, g_s, v_trunc);
+                            let v_diff = MpcCtx::sub(g2, v_vec[i]);
+                            let vi = MpcCtx::add(v_vec[i], ctx.trunc(MpcCtx::mul_pub(v_diff, omb2_q), fa));
                             m_vec[i] = mi;
                             v_vec[i] = vi;
-                            let inv_sv = ctx.inv_sqrt_m61(MpcCtx::add_pub(vi, eps_q), fa);
-                            let u_step = ctx.fmul(mi, inv_sv, fa);
+                            let inv_sv = ctx.inv_sqrt_m61_scaled(MpcCtx::add_pub(vi, eps_q), fa + v_extra, fa);
+                            let m_s = if g_sq_shift == 0 { mi } else { ctx.trunc(mi, g_sq_shift) };
+                            let u_step = ctx.fmul(m_s, inv_sv, fa);
                             let delta = ctx.trunc(MpcCtx::mul_pub(u_step, lr_master_q), fa);
                             let decayed = ctx.trunc(MpcCtx::mul_pub(w[i], wd_q), fa);
                             w[i] = MpcCtx::sub(decayed, delta);
                         }
                     }
                 }
-                ctx.stats.rounds += 18;
             }
 
             M61OptimizerConfig::SgdMomentumLoraPlus { lr_a, lora_plus_ratio, momentum, weight_decay } => {
-                // 1 online round, 0 InvSqrts! Unscale 2^S directly inside the F_master LR factor.
+                // 1 online round, 0 InvSqrts! Adaptive LR mantissa scaling avoids BOTH low-LR underflow
+                // (e.g. lr_a <= 1.9e-6 during cosine decay tails) AND high-LR overflow!
                 let lr_b = lr_a * lora_plus_ratio;
                 let mom_q = quant_m61(momentum, fa);
                 let wd_a_q = quant_m61(1.0 - lr_a * weight_decay, fa);
                 let wd_b_q = quant_m61(1.0 - lr_b * weight_decay, fa);
-                let inv_loss_scale = 1.0 / ((1u64 << s_shift) as f64);
-                let lr_a_master_q = to_m61((lr_a * inv_loss_scale * one_fm).round() as i128);
-                let lr_b_master_q = to_m61((lr_b * inv_loss_scale * one_fm).round() as i128);
+                let quant_lr_shift = |lr_val: f64| -> (u64, u32) {
+                    if lr_val <= 0.0 || !lr_val.is_finite() {
+                        return (0, fa);
+                    }
+                    let min_sf = fm.saturating_sub(fa + s_shift);
+                    let max_sf = (56 + fm).saturating_sub(fa + s_shift).min(48);
+                    let exp = lr_val.log2().ceil() as i32;
+                    let sf = (20 - exp).clamp(min_sf as i32, max_sf as i32) as u32;
+                    let lr_q = to_m61((lr_val * ((1u64 << sf) as f64)).round() as i128);
+                    let sh = fa + s_shift + sf - fm;
+                    (lr_q, sh)
+                };
+                let (lr_a_q, sh_a) = quant_lr_shift(lr_a);
+                let (lr_b_q, sh_b) = quant_lr_shift(lr_b);
 
                 for ((ad, g), st) in adapters.iter_mut().zip(grads).zip(&mut self.states) {
                     debug_assert_eq!(ad.frac_master, fm);
-                    for (w, g_vec, m_vec, lr_q, wd_q) in [
-                        (&mut ad.a_master, &g.da, &mut st.m_a, lr_a_master_q, wd_a_q),
-                        (&mut ad.b_master, &g.db, &mut st.m_b, lr_b_master_q, wd_b_q),
+                    for (w, g_vec, m_vec, lr_q, sh_lr, wd_q) in [
+                        (&mut ad.a_master, &g.da, &mut st.m_a, lr_a_q, sh_a, wd_a_q),
+                        (&mut ad.b_master, &g.db, &mut st.m_b, lr_b_q, sh_b, wd_b_q),
                     ] {
                         for i in 0..w.len() {
                             let mi = MpcCtx::add(ctx.trunc(MpcCtx::mul_pub(m_vec[i], mom_q), fa), g_vec[i]);
                             m_vec[i] = mi;
-                            let delta = ctx.trunc(MpcCtx::mul_pub(mi, lr_q), fa);
+                            let delta = ctx.trunc(MpcCtx::mul_pub(mi, lr_q), sh_lr);
                             let decayed = ctx.trunc(MpcCtx::mul_pub(w[i], wd_q), fa);
                             w[i] = MpcCtx::sub(decayed, delta);
                         }
                     }
                 }
-                ctx.stats.rounds += 1;
             }
 
             M61OptimizerConfig::ThinLoraMuon { lr_a, lr_b, momentum, weight_decay, ns_steps } => {
-                // Unscaled Direct Thin r x r LoRA-Muon:
-                // 1. Right-shift momentum by (S - 4) BEFORE ||.||_F^2 to kill 2^(2S) Gram wrap-around!
-                // 2. 1 scalar inv_sqrt_m61 per matrix -> unit spectral ball X_0.
-                // 3. 5-step direct right-multiplied (for tall K x r A) or left-multiplied (for wide r x N B)
-                //    quintic Newton-Schulz X_{k+1} = X_k (aI + b G_k + c G_k^2) with (3.4445, -4.7750, 2.0315).
+                // Overflow-free Unscaled Direct Thin r x r LoRA-Muon:
+                // 1. Convex EMA momentum: m <- beta * m + (1 - beta) * g (prevents 1/(1 - beta) = 20x blowup);
+                // 2. Full S right-shift BEFORE squaring so u is at exact unscaled 2^fa;
+                // 3. Block-truncated u^2 accumulation (64 elements/block -> truncated by fa) so summing across
+                //    27B I * r = 17408 * 16 = 278,528 elements stays << 2^58 even at ||m||_F = 10,000;
+                // 4. 1 scalar inv_sqrt_m61 per matrix -> unit spectral ball X_0 + 5-step thin r x r Newton-Schulz.
                 let beta_q = quant_m61(momentum, fa);
+                let omb_q = quant_m61(1.0 - momentum, fa);
                 let wd_a_q = quant_m61(1.0 - lr_a * weight_decay, fa);
                 let wd_b_q = quant_m61(1.0 - lr_b * weight_decay, fa);
                 let ns_a = quant_m61(3.4445, fa);
                 let ns_b = quant_m61(-4.7750, fa);
                 let ns_c = quant_m61(2.0315, fa);
                 let eps_q = to_m61(1);
-                // Critical overflow prevention: shift momentum by S - 4 before squaring!
-                let pre_shift_a = s_shift.saturating_sub(4);
-                let pre_shift_b = s_shift.saturating_sub(4);
+                let pre_shift = s_shift;
                 let lr_a_q = to_m61((lr_a * one_fm).round() as i128);
                 let lr_b_q = to_m61((lr_b * one_fm).round() as i128);
+                const NORM_BLOCK: usize = 64;
 
                 for ((ad, g), st) in adapters.iter_mut().zip(grads).zip(&mut self.states) {
                     debug_assert_eq!(ad.frac_master, fm);
@@ -224,15 +244,23 @@ impl M61LoraOptimizer {
 
                     // --- Tall A (k_dim x r_dim): right-multiplied r x r Newton-Schulz ---
                     {
-                        let mut ms_u = vec![Sh3::default(); k_dim * r_dim];
-                        let mut norm_sq = Sh3::default();
-                        for i in 0..k_dim * r_dim {
-                            st.m_a[i] = MpcCtx::add(ctx.trunc(MpcCtx::mul_pub(st.m_a[i], beta_q), fa), g.da[i]);
-                            let u = ctx.trunc(st.m_a[i], pre_shift_a);
+                        let len_a = k_dim * r_dim;
+                        let mut ms_u = vec![Sh3::default(); len_a];
+                        let mut norm_sq_t = Sh3::default();
+                        let mut blk_acc = Sh3::default();
+                        for i in 0..len_a {
+                            st.m_a[i] = MpcCtx::add(
+                                ctx.trunc(MpcCtx::mul_pub(st.m_a[i], beta_q), fa),
+                                ctx.trunc(MpcCtx::mul_pub(g.da[i], omb_q), fa),
+                            );
+                            let u = ctx.trunc(st.m_a[i], pre_shift);
                             ms_u[i] = u;
-                            norm_sq = MpcCtx::add(norm_sq, ctx.mul_raw(u, u));
+                            blk_acc = MpcCtx::add(blk_acc, ctx.mul_raw(u, u));
+                            if (i + 1) % NORM_BLOCK == 0 || i + 1 == len_a {
+                                norm_sq_t = MpcCtx::add(norm_sq_t, ctx.trunc(blk_acc, fa));
+                                blk_acc = Sh3::default();
+                            }
                         }
-                        let norm_sq_t = ctx.trunc(norm_sq, fa);
                         let inv_n = ctx.inv_sqrt_m61(MpcCtx::add_pub(norm_sq_t, eps_q), fa);
                         let mut xk: Vec<Sh3> = ms_u.iter().map(|&v| ctx.fmul(v, inv_n, fa)).collect();
                         for _ in 0..ns_steps {
@@ -268,15 +296,23 @@ impl M61LoraOptimizer {
 
                     // --- Wide B (r_dim x n_dim): left-multiplied r x r Newton-Schulz ---
                     {
-                        let mut ms_u = vec![Sh3::default(); r_dim * n_dim];
-                        let mut norm_sq = Sh3::default();
-                        for i in 0..r_dim * n_dim {
-                            st.m_b[i] = MpcCtx::add(ctx.trunc(MpcCtx::mul_pub(st.m_b[i], beta_q), fa), g.db[i]);
-                            let u = ctx.trunc(st.m_b[i], pre_shift_b);
+                        let len_b = r_dim * n_dim;
+                        let mut ms_u = vec![Sh3::default(); len_b];
+                        let mut norm_sq_t = Sh3::default();
+                        let mut blk_acc = Sh3::default();
+                        for i in 0..len_b {
+                            st.m_b[i] = MpcCtx::add(
+                                ctx.trunc(MpcCtx::mul_pub(st.m_b[i], beta_q), fa),
+                                ctx.trunc(MpcCtx::mul_pub(g.db[i], omb_q), fa),
+                            );
+                            let u = ctx.trunc(st.m_b[i], pre_shift);
                             ms_u[i] = u;
-                            norm_sq = MpcCtx::add(norm_sq, ctx.mul_raw(u, u));
+                            blk_acc = MpcCtx::add(blk_acc, ctx.mul_raw(u, u));
+                            if (i + 1) % NORM_BLOCK == 0 || i + 1 == len_b {
+                                norm_sq_t = MpcCtx::add(norm_sq_t, ctx.trunc(blk_acc, fa));
+                                blk_acc = Sh3::default();
+                            }
                         }
-                        let norm_sq_t = ctx.trunc(norm_sq, fa);
                         let inv_n = ctx.inv_sqrt_m61(MpcCtx::add_pub(norm_sq_t, eps_q), fa);
                         let mut xk: Vec<Sh3> = ms_u.iter().map(|&v| ctx.fmul(v, inv_n, fa)).collect();
                         for _ in 0..ns_steps {
@@ -310,7 +346,6 @@ impl M61LoraOptimizer {
                         }
                     }
                 }
-                ctx.stats.rounds += 22;
             }
         }
     }

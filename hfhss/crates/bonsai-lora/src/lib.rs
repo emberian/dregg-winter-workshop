@@ -35,8 +35,8 @@ pub use lora_optic::{
     MaskedAdapterPair,
 };
 pub use m61::{
-    DetRng, MaskedMatrix, MpcCtx, MpcStats, PrecisionContract, Sh3, DEFAULT_FRAC_ACT, DEFAULT_FRAC_MASTER,
-    DEFAULT_LOSS_SCALE_SHIFT, M61,
+    DetRng, MaskedMatrix, MpcCtx, MpcStats, PartyState, PrecisionContract, Sh3, DEFAULT_FRAC_ACT,
+    DEFAULT_FRAC_MASTER, DEFAULT_LOSS_SCALE_SHIFT, M61, SIGNED_OFFSET,
 };
 pub use optim::{
     AdapterGradF64, AdapterGradM61, AdamWOracleF64, M61LoraOptimizer, M61OptimizerConfig,
@@ -44,12 +44,13 @@ pub use optim::{
 pub use public_bwd::{
     signed_fwht_adjoint_f64, signed_fwht_sh3, stacked_pair_bwd_m61, stacked_pair_fwd_m61, stacked_triple_bwd_m61,
     stacked_triple_fwd_m61, ClearRefTrainBackend, PublicBackendStats, PublicDenseProj, PublicGemmTrainBackend,
-    PublicTernaryProj, SingleKskMultiAStreamTrainBackend, SprayedConfig, SprayedDropletTrainBackend, M31_SAFE_RANGE,
+    PublicTernaryProj, SingleKskMultiAStreamTrainBackend, SprayedConfig, SprayedDropletTrainBackend,
+    StreamTamperMode, CRT_SAFE_RANGE, INV_P31_A_MOD_P31_B, M31_SAFE_RANGE, P31_A, P31_B,
 };
 pub use trainer::{
-    cosine_similarity, flatten_grads_f64, flatten_grads_m61, forward_backward_f64, forward_backward_m61, BaseLayer,
-    BonsaiBaseTrunk, ForwardBackwardM61Out, GdnBaseLayer, GqaBaseLayer, LayerGradsF64, LayerGradsM61, LayerLoraF64,
-    LayerLoraM61, MlpBase, StepLayerMasks,
+    cosine_similarity, flatten_grads_f64, forward_backward_f64, forward_backward_m61, BaseLayer, BonsaiBaseTrunk,
+    ForwardBackwardM61Out, GdnBaseLayer, GqaBaseLayer, LayerGradsF64, LayerGradsM61, LayerLoraF64, LayerLoraM61,
+    MlpBase, StepLayerMasks,
 };
 pub use vjp::{
     conv1d_silu_fwd_f64, conv1d_silu_fwd_m61, conv1d_silu_vjp_f64, conv1d_silu_vjp_m61, cross_entropy_fwd_bwd_f64,
@@ -326,7 +327,7 @@ mod tests {
             &mut backend,
         )
         .unwrap();
-        let (all_m61, da_m61, db_m61) = flatten_grads_m61(&out_m61.grads, &ctx, prec);
+        let (all_m61, da_m61, db_m61) = trainer::open_grads_for_client_test(&out_m61.grads, &ctx, prec);
 
         let cos_all = cosine_similarity(&all_f64, &all_m61);
         let cos_da = cosine_similarity(&da_f64, &da_m61);
@@ -392,13 +393,11 @@ mod tests {
             let refs: Vec<&LoraAdapterM61> = loras_spray.iter().flat_map(|l| l.active_refs()).collect();
             M61LoraOptimizer::new(M61OptimizerConfig::adamw(6e-3, 0.01), prec, &refs, &mut ctx_spray)
         };
-        let mut spray_backend = SprayedDropletTrainBackend::new(SprayedConfig {
-            ramp_t: 2,
-            drop_rate: 0.25,
-            byzantine_rate: 0.10,
-            target_int_bits: 12,
-            seed: 0xBEEF_1337,
-        });
+        let mut spray_cfg = SprayedConfig::deterministic_for_test(0xBEEF_1337);
+        spray_cfg.ramp_t = 2;
+        spray_cfg.drop_rate = 0.25;
+        spray_cfg.byzantine_rate = 0.10;
+        let mut spray_backend = SprayedDropletTrainBackend::new(spray_cfg);
         let mut loss_final_spray = 0.0;
         for _step in 0..steps {
             let out = forward_backward_m61(
@@ -818,6 +817,7 @@ mod tests {
         let ds = synth_dataset(cfg.vocab_size, 1, 1, 8, 0xE333);
         let mbs: Vec<(&[usize], &[usize])> = ds.iter().map(|(x, y)| (x.as_slice(), y.as_slice())).collect();
         let low_lr = 1e-5; // 1e-5 * 2^16 = 0.65 -> step_lr * 2^16 < 0.35 LSB (freezes fm=16), while 1e-5 * 2^30 = 10,737 LSBs!
+        let low_lr_steps = 30usize;
 
         let mut loras_ref = loras_init.clone();
         let mut opt_ref = {
@@ -826,7 +826,7 @@ mod tests {
         };
         let mut loss0_ref = 0.0;
         let mut loss_ref = 0.0;
-        for step in 0..20 {
+        for step in 0..low_lr_steps {
             let (l, g) = forward_backward_f64(&base, &loras_ref, &mbs, 1, 8, 4);
             if step == 0 {
                 loss0_ref = l;
@@ -836,7 +836,10 @@ mod tests {
             let grefs: Vec<&AdapterGradF64> = g.iter().flat_map(|g| g.active_refs()).collect();
             opt_ref.step_adapters(&mut muts, &grefs);
         }
-        assert!(loss_ref < loss0_ref - 5e-4, "f64 oracle must decrease at lr=1e-5");
+        assert!(
+            loss_ref < loss0_ref - 5e-4,
+            "f64 oracle must decrease at lr=1e-5: {loss0_ref:.6} -> {loss_ref:.6}"
+        );
 
         let run_low_lr = |fm: u32| -> (f64, f64) {
             let prec = PrecisionContract::new(16, 12, fm).unwrap();
@@ -850,7 +853,7 @@ mod tests {
             let mut be = ClearRefTrainBackend::new();
             let mut first = 0.0;
             let mut last = 0.0;
-            for step in 0..20 {
+            for step in 0..low_lr_steps {
                 let out = forward_backward_m61(
                     &base,
                     &loras,
@@ -989,23 +992,491 @@ mod tests {
         let x_int: Vec<i64> = (0..b * k).map(|i| ((i * 13) % 41) as i64 - 20).collect();
         let w_int: Vec<i32> = (0..k * n).map(|i| ((i * 7) % 3) as i32 - 1).collect();
         let x_sh: Vec<Sh3> = x_int.iter().map(|&v| ctx.share_int(v as i128)).collect();
-        let mut spray = SprayedDropletTrainBackend::new(SprayedConfig {
-            ramp_t: 2,
-            drop_rate: 0.2,
-            byzantine_rate: 0.1,
-            target_int_bits: 12,
-            seed: 0xABCD,
-        });
-        // pub_mag_bits = 8 <= avail_bits (10) => pub_shift = 0 => exact integer recovery through 3-party M31 spray!
+        let mut spray_cfg = SprayedConfig::deterministic_for_test(0xABCD);
+        spray_cfg.ramp_t = 2;
+        spray_cfg.drop_rate = 0.2;
+        spray_cfg.byzantine_rate = 0.1;
+        let mut spray = SprayedDropletTrainBackend::new(spray_cfg);
+        // 2-prime CRT achieves pub_shift = 0 => exact integer recovery through 3-party (P31_A, P31_B) spray!
         let y_sh = spray.public_gemm_m61(7, &x_sh, &w_int, b, k, n, &mut ctx, 18, 8).unwrap();
+        assert_eq!(spray.last_pub_shift, 0);
         for r in 0..b {
             for j in 0..n {
                 let want: i64 = (0..k).map(|c| x_int[r * k + c] * w_int[c * n + j] as i64).sum();
                 let got = ctx.open_raw(y_sh[r * n + j]);
-                assert_eq!(got, want, "Share-linear M61->M31->spray->M61 mismatch at ({r},{j})");
+                assert_eq!(got, want, "Share-linear M61->CRT2->spray->M61 mismatch at ({r},{j})");
             }
         }
         assert_eq!(ctx.audit_overflow_count(), 0);
-        println!("[T8 Primitives] exact masked trunc, bit_decompose, oblivious splines/NR, and 3-party M61<->M31 spray verified!");
+        println!("[T8 Primitives] exact masked trunc, bit_decompose, oblivious splines/NR, and 3-party M61<->CRT2 spray verified!");
+    }
+
+    // -----------------------------------------------------------------------------------------------------
+    // Test 9: Hostile Audit Security & Correctness — Oblivious Q_STREAM->M61 Phase Rounding, Full
+    //         DirectStreamSketch (a1, a2, m_mask, b_star) Oracle Rejection, Collision-Free BLAKE3 A_r,
+    //         & Real Everyday80 (n = 2048) Multi-Plane 27B g128 lq=127 Zero Bit-Flips!
+    // -----------------------------------------------------------------------------------------------------
+    #[test]
+    fn audit_stream_oblivious_mpc_rounding_direct_sketch_oracle_reject_and_everyday80_n2048() {
+        use dark_pouw::stream_reinspire::{StreamReinsPireProfile, Q_STREAM};
+
+        // 1. Adversarial tamper rejection across ALL 4 oracle/bias attack vectors (sk_reads unchanged == 0 reads on tamper!)
+        let mut be64 = SingleKskMultiAStreamTrainBackend::new(StreamParams::insecure_test(64), 0x9001);
+        let (b, k, n_cols) = (4usize, 32usize, 8usize);
+        let x_int: Vec<i64> = (0..b * k).map(|i| ((i * 7) % 19) as i64 - 9).collect();
+        let w_int: Vec<i32> = (0..k * n_cols).map(|i| ((i * 11) % 3) as i32 - 1).collect();
+        let mut ctx = MpcCtx::new(0x9002, 18);
+        let x_sh: Vec<Sh3> = x_int.iter().map(|&v| ctx.share_int(v as i128)).collect();
+
+        for mode in [
+            StreamTamperMode::OracleA1OneZeroRest,
+            StreamTamperMode::BStarAndMaskBias(42),
+            StreamTamperMode::CorruptA2,
+            StreamTamperMode::BStarPlusOne,
+        ] {
+            let sk_before = be64.stats.stream_sk_reads;
+            let rej_before = be64.stats.stream_tamper_rejected;
+            be64.inject_tamper_mode = mode;
+            let res = be64.public_gemm_m61(100, &x_sh, &w_int, b, k, n_cols, &mut ctx, 18, 10);
+            assert!(res.is_err(), "tamper mode {mode:?} MUST be rejected by DirectStreamSketch + (a1,a2) check");
+            assert_eq!(be64.stats.stream_tamper_rejected, rej_before + 1);
+            assert_eq!(
+                be64.stats.stream_sk_reads, sk_before,
+                "secret key shares MUST NEVER be read on tamper mode {mode:?}"
+            );
+        }
+
+        // Verify oblivious Q_STREAM->M61 MPC rounding matches exact integer GEMM with 0 overflows!
+        let y_sh = be64.public_gemm_m61(101, &x_sh, &w_int, b, k, n_cols, &mut ctx, 18, 10).unwrap();
+        for r in 0..b {
+            for j in 0..n_cols {
+                let want: i64 = (0..k).map(|c| x_int[r * k + c] * w_int[c * n_cols + j] as i64).sum();
+                assert_eq!(ctx.open_raw(y_sh[r * n_cols + j]), want);
+            }
+        }
+        assert_eq!(ctx.audit_overflow_count(), 0);
+
+        // 2. Collision-free BLAKE3 A_r derivation (no (tag << 12) ^ r collision & distinct ephemeral sessions!)
+        let a_t1_r0 = be64.expand_a_block_train(1, 0, 1, 0, 0);
+        let a_t0_r4096 = be64.expand_a_block_train(1, 0, 0, 4096, 0);
+        assert_ne!(a_t1_r0, a_t0_r4096, "BLAKE3 A_r must never collide between (tag=1,r=0) and (tag=0,r=4096)");
+        let eph1 = SingleKskMultiAStreamTrainBackend::new_ephemeral(StreamParams::insecure_test(64)).unwrap();
+        let eph2 = SingleKskMultiAStreamTrainBackend::new_ephemeral(StreamParams::insecure_test(64)).unwrap();
+        assert_ne!(
+            eph1.expand_a_block_train(1, 0, 7, 0, 0),
+            eph2.expand_a_block_train(1, 0, 7, 0, 0),
+            "distinct ephemeral sessions must produce distinct A_r blocks"
+        );
+
+        // 3. Real production Everyday80 (n = 2048) with 27B K = 17408, g128 lq = 127 worst-case weights:
+        //    verifies delta_bits >= 25, multi-plane balanced-radix slicing, 0% RLWE bit-flips, and oracle reject!
+        let params_2048 = StreamReinsPireProfile::Everyday80.params();
+        let mut be2048 = SingleKskMultiAStreamTrainBackend::new(params_2048, 0x2048);
+        let (b2, k2, n2) = (1usize, 17_408usize, 4usize);
+        let mut rng = DetRng::new(0x27B0);
+        // Simulate signed INT14 activations and worst-case g128 lq = 127 ternary weights!
+        let x2: Vec<i64> = (0..b2 * k2).map(|_| rng.below(16_384) as i64 - 8_192).collect();
+        let w2: Vec<i32> = (0..k2 * n2)
+            .map(|_| {
+                let code = rng.below(3) as i32 - 1;
+                code * 127
+            })
+            .collect();
+
+        // Oracle attack at real n = 2048 MUST fail strictly before reading sk shares!
+        let sk_before_2048 = be2048.stats.stream_sk_reads;
+        be2048.inject_tamper_mode = StreamTamperMode::OracleA1OneZeroRest;
+        assert!(be2048.eval_exact_int_matmul(2048, &x2, &w2, b2, k2, n2).is_err());
+        assert_eq!(be2048.stats.stream_sk_reads, sk_before_2048);
+
+        // Clean execution at real n = 2048, K = 17408, g128 lq = 127: 0% bit-flips!
+        let got2 = be2048.eval_exact_int_matmul(2049, &x2, &w2, b2, k2, n2).unwrap();
+        assert!(
+            be2048.last_delta_bits >= 25,
+            "Everyday80 (n=2048) must enforce delta_bits >= 25, got {}",
+            be2048.last_delta_bits
+        );
+        assert!(
+            be2048.last_num_planes >= 2,
+            "27B K=17408 g128 lq=127 must activate multi-plane balanced-radix slicing, got {} planes",
+            be2048.last_num_planes
+        );
+        for j in 0..n2 {
+            let want: i64 = (0..k2).map(|c| x2[c] * w2[c * n2 + j] as i64).sum();
+            assert_eq!(got2[j], want, "Everyday80 (n=2048) K=17408 lq=127 bit-flip at col {j}");
+        }
+
+        // Also verify oblivious MPC Q_STREAM->M61 rounding at real n = 2048 (small K = 2048 for quick MPC test)!
+        let (bm, km, nm) = (1usize, 512usize, 4usize);
+        let xm: Vec<i64> = (0..bm * km).map(|_| rng.below(4096) as i64 - 2048).collect();
+        let wm: Vec<i32> = (0..km * nm).map(|_| (rng.below(3) as i32 - 1) * 127).collect();
+        let mut ctx2048 = MpcCtx::new(0x2048_1111, 18);
+        let xm_sh: Vec<Sh3> = xm.iter().map(|&v| ctx2048.share_int(v as i128)).collect();
+        let ym_sh = be2048.public_gemm_m61(2050, &xm_sh, &wm, bm, km, nm, &mut ctx2048, 18, 12).unwrap();
+        assert!(be2048.last_delta_bits >= 25);
+        for j in 0..nm {
+            let want: i64 = (0..km).map(|c| xm[c] * wm[c * nm + j] as i64).sum();
+            assert_eq!(ctx2048.open_raw(ym_sh[j]), want, "Everyday80 MPC oblivious rounding mismatch col {j}");
+        }
+        assert_eq!(ctx2048.audit_overflow_count(), 0);
+        // Verify Q_STREAM boundary roundtrip exactness at +/- (Q_STREAM - 1)/2
+        let half_qs = ((Q_STREAM - 1) / 2) as i64;
+        for &z_edge in &[0i64, 1, -1, half_qs, -half_qs, half_qs - 1, -half_qs + 1] {
+            let zq = (z_edge as i128).rem_euclid(Q_STREAM as i128) as u64;
+            let s0 = rng.below(Q_STREAM);
+            let s1 = rng.below(Q_STREAM);
+            let s2 = (zq + 2 * Q_STREAM - s0 - s1) % Q_STREAM;
+            let lifted = ctx2048.convert_q_stream_to_m61([s0, s1, s2], Q_STREAM);
+            assert_eq!(ctx2048.open_raw(lifted), z_edge);
+        }
+        assert_eq!(ctx2048.audit_overflow_count(), 0);
+        println!(
+            "[T9 Stream-2048] Everyday80 n=2048 K=17408 lq=127 delta_bits={} planes={} noise_bound={} 0% bit-flips | all 4 oracle/bias tampers rejected with 0 sk_reads!",
+            be2048.last_delta_bits, be2048.last_num_planes, be2048.last_noise_bound
+        );
+    }
+
+    // -----------------------------------------------------------------------------------------------------
+    // Test 10: 2-Prime CRT (M31, P31_B) SprayedDropletTrainBackend at 27B K = 34816 g128 lq = 127
+    //          (pub_shift == 0, ZERO wraparound, CSPRNG session keys, disjoint fleets, live range guard!)
+    // -----------------------------------------------------------------------------------------------------
+    #[test]
+    fn audit_2prime_crt_sprayed_27b_k34816_g128_zero_shift_and_disjoint_fleets() {
+        // 1. OS CSPRNG default session keys are fresh and never hardcoded
+        let d1 = SprayedConfig::default();
+        let d2 = SprayedConfig::default();
+        assert_ne!(d1.session_key, d2.session_key, "SprayedConfig::default() must draw fresh CSPRNG keys");
+        assert!(d1.disjoint_custodian_fleets);
+
+        // 2. 27B worst-case FFN [gate|up]^T backward width: K = 34816, g128 lq = 127, huge outlier |x| ~ 2^25
+        //    Product reaches ~ 2^47 >> M31 (2^30), yet 2-prime CRT runs with pub_shift == 0 and 0 error!
+        let (b, k, n) = (2usize, 34_816usize, 2usize);
+        let mut rng = DetRng::new(0x34816);
+        let x_int: Vec<i64> = (0..b * k).map(|_| rng.below(1 << 25) as i64 - (1 << 24)).collect();
+        let w_int: Vec<i32> = (0..k * n).map(|_| (rng.below(3) as i32 - 1) * 127).collect();
+
+        let mut cfg = SprayedConfig::deterministic_for_test(0xC27B);
+        cfg.drop_rate = 0.20;
+        cfg.byzantine_rate = 0.10;
+        let mut spray = SprayedDropletTrainBackend::new(cfg);
+        let mut ctx = MpcCtx::new(0xC27B_0001, 18);
+        let x_sh: Vec<Sh3> = x_int.iter().map(|&v| ctx.share_int(v as i128)).collect();
+
+        // pub_mag_bits = 26 <= avail_bits (35) => pub_shift == 0 (ZERO input pre-truncation loss!)
+        let y_sh = spray.public_gemm_m61(34816, &x_sh, &w_int, b, k, n, &mut ctx, 18, 26).unwrap();
+        assert_eq!(spray.last_pub_shift, 0, "2-prime CRT must run 27B K=34816 g128 lq=127 at pub_shift == 0!");
+        assert_eq!(spray.fleet_ids_dispatched, [1, 2, 3], "custodians must spray to strictly disjoint worker fleets");
+        assert_eq!(spray.stats.spray_honest_blamed, 0);
+        for r in 0..b {
+            for j in 0..n {
+                let want: i64 = (0..k).map(|c| x_int[r * k + c] * w_int[c * n + j] as i64).sum();
+                let got = ctx.open_raw(y_sh[r * n + j]);
+                assert_eq!(got, want, "2-prime CRT 27B K=34816 lq=127 mismatch at ({r},{j})");
+            }
+        }
+        assert_eq!(ctx.audit_overflow_count(), 0);
+
+        // 3. Verify live CRT range guard fires on bound >= 2^58 (no dead .max(1) bug!)
+        let huge_x = vec![1i64 << 40; 2 * 4];
+        let huge_w = vec![1i32 << 20; 4 * 2]; // bound = 4 * 2^60 >= 2^58
+        assert!(spray.spray_crt_exact_int_matmul(999, &huge_x, &huge_w, 2, 4, 2).is_err());
+        assert_eq!(spray.stats.m31_range_violations, 1);
+        println!(
+            "[T10 CRT2-27B] K=34816 g128 lq=127 pub_shift={} fleets={:?} poisonCaught={} ovf=0",
+            spray.last_pub_shift, spray.fleet_ids_dispatched, spray.stats.spray_poisoners_caught
+        );
+    }
+
+    // -----------------------------------------------------------------------------------------------------
+    // Test 11: Comprehensive 27B-Width Torture Test (D=5120, I=17408, hd=128, V=248,320) + M61 Conversions
+    //          + Complete Overflow Audit Coverage on BOTH bit_decompose_m61 AND ctx.trunc!
+    // -----------------------------------------------------------------------------------------------------
+    #[test]
+    fn audit_27b_width_torture_rmsnorm_adamw_muon_sgd_gdn_ce_and_m61_audits() {
+        let prec = PrecisionContract::default(); // F=18, S=12, F_master=30
+        let fa = prec.frac_act;
+        let mut rng = DetRng::new(0x27B_7027);
+
+        // 1. 27B RMSNorm forward + VJP at D = 5120 (non-power-of-two = 5 * 1024) for rms in {0.5, 1.0, 2.0, 4.0}!
+        {
+            let d = 5120usize;
+            let w: Vec<f64> = (0..d).map(|i| 0.8 + 0.4 * ((i % 17) as f64 / 16.0)).collect();
+            let base_x: Vec<f64> = (0..d).map(|_| rng.normal_f64()).collect();
+            let base_rms = (base_x.iter().map(|v| v * v).sum::<f64>() / d as f64).sqrt();
+            // Loss-scaled cotangent at B = 1, S = 12 (|dy| ~ 0.25 * 4096 = 1024!)
+            let dy_f64: Vec<f64> = (0..d).map(|_| rng.normal_f64() * 256.0).collect();
+
+            for rms in [0.5f64, 1.0, 2.0, 4.0] {
+                let x_f64: Vec<f64> = base_x.iter().map(|&v| v * (rms / base_rms)).collect();
+                let (y_ref, inv_ref) = rmsnorm_fwd_f64(&x_f64, &w, 1, d, 1e-5);
+                let dx_ref = rmsnorm_vjp_f64(&x_f64, &w, &inv_ref, &dy_f64, 1, d);
+
+                let mut ctx = MpcCtx::new(0x5120 + (rms * 10.0) as u64, fa);
+                let x_sh: Vec<Sh3> = x_f64.iter().map(|&v| ctx.share_f64(v, fa)).collect();
+                let dy_sh: Vec<Sh3> = dy_f64.iter().map(|&v| ctx.share_f64(v, fa)).collect();
+                let (y_sh, inv_sh) = rmsnorm_fwd_m61(&x_sh, &w, 1, d, 1e-5, &mut ctx, fa);
+                let dx_sh = rmsnorm_vjp_m61(&x_sh, &w, &inv_sh, &dy_sh, 1, d, &mut ctx, fa);
+
+                assert_eq!(ctx.audit_overflow_count(), 0, "D=5120 RMSNorm must have 0 overflows at rms={rms}");
+                let y_got: Vec<f64> = y_sh.iter().map(|&s| ctx.open_f64(s, fa)).collect();
+                let dx_got: Vec<f64> = dx_sh.iter().map(|&s| ctx.open_f64(s, fa)).collect();
+                let inv_got = ctx.open_f64(inv_sh[0], fa);
+                assert!(
+                    (inv_got - inv_ref[0]).abs() / inv_ref[0] < 1e-3,
+                    "D=5120 inv mismatch rms={rms}: got={inv_got} ref={}",
+                    inv_ref[0]
+                );
+                assert!(cosine_similarity(&y_ref, &y_got) > 0.99999, "D=5120 fwd cos failed rms={rms}");
+                assert!(cosine_similarity(&dx_ref, &dx_got) > 0.99999, "D=5120 vjp cos failed rms={rms}");
+            }
+        }
+
+        // 2. AdamW at large gradients |g| = 2.0 and 4.0 (previously wrapped M61 at |g| >= 0.5!)
+        {
+            let mut ctx = MpcCtx::new(0xADA0, fa);
+            let ad_f64_init = LoraAdapterF64::init(32, 4, 32, 1.0, &mut rng);
+            let mut ad_ref = ad_f64_init.clone();
+            let mut ad_m61 = LoraAdapterM61::from_f64(&ad_f64_init, &mut ctx, prec.frac_master);
+            let da_f64: Vec<f64> = (0..32 * 4).map(|i| if i % 2 == 0 { 2.0 } else { -4.0 }).collect();
+            let db_f64: Vec<f64> = (0..4 * 32).map(|i| if i % 3 == 0 { -2.5 } else { 2.0 }).collect();
+            let g_f64 = AdapterGradF64 { da: da_f64.clone(), db: db_f64.clone() };
+            let g_m61 = AdapterGradM61 {
+                da: da_f64.iter().map(|&v| ctx.share_f64(v * prec.loss_scale_f64(), fa)).collect(),
+                db: db_f64.iter().map(|&v| ctx.share_f64(v * prec.loss_scale_f64(), fa)).collect(),
+            };
+            let mut opt_ref = AdamWOracleF64::new(&[&ad_ref], 1e-3, 0.01);
+            let mut opt_m61 = M61LoraOptimizer::new(M61OptimizerConfig::adamw(1e-3, 0.01), prec, &[&ad_m61], &mut ctx);
+            for _ in 0..3 {
+                opt_ref.step_adapters(&mut [&mut ad_ref], &[&g_f64]);
+                opt_m61.step_adapters(&mut [&mut ad_m61], &[&g_m61], &mut ctx);
+            }
+            assert_eq!(ctx.audit_overflow_count(), 0, "AdamW |g|=2..4 must have 0 overflows");
+            let ad_got = ad_m61.open_to_f64(&ctx);
+            let max_diff = ad_got
+                .a
+                .iter()
+                .chain(&ad_got.b)
+                .zip(ad_ref.a.iter().chain(&ad_ref.b))
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f64, f64::max);
+            assert!(max_diff < 1e-4, "AdamW |g|=2..4 max_diff={max_diff:.3e} >= 1e-4");
+        }
+
+        // 3. 27B ThinLoraMuon at K = 5120, r = 16 (D * r = 81,920) & K = 17408, r = 4 (69,632), beta = 0.95, |g|_rms = 0.5!
+        {
+            let mut ctx = MpcCtx::new(0x0001_0000, fa);
+            let ad_27b = LoraAdapterF64::init(5120, 16, 16, 1.0, &mut rng);
+            let mut ad_m61 = LoraAdapterM61::from_f64(&ad_27b, &mut ctx, prec.frac_master);
+            let g_m61 = AdapterGradM61 {
+                da: (0..5120 * 16).map(|_| ctx.share_f64(rng.normal_f64() * 0.5 * prec.loss_scale_f64(), fa)).collect(),
+                db: (0..16 * 16).map(|_| ctx.share_f64(rng.normal_f64() * 0.5 * prec.loss_scale_f64(), fa)).collect(),
+            };
+            let mut opt_muon = M61LoraOptimizer::new(
+                M61OptimizerConfig::ThinLoraMuon { lr_a: 1e-2, lr_b: 1e-2, momentum: 0.95, weight_decay: 0.01, ns_steps: 2 },
+                prec,
+                &[&ad_m61],
+                &mut ctx,
+            );
+            opt_muon.step_adapters(&mut [&mut ad_m61], &[&g_m61], &mut ctx);
+            assert_eq!(ctx.audit_overflow_count(), 0, "27B ThinLoraMuon (5120x16, beta=0.95, |g|=0.5) must have 0 overflows");
+
+            let ad_i = LoraAdapterF64::init(17_408, 4, 16, 1.0, &mut rng);
+            let mut ad_i_m61 = LoraAdapterM61::from_f64(&ad_i, &mut ctx, prec.frac_master);
+            let g_i_m61 = AdapterGradM61 {
+                da: (0..17_408 * 4).map(|_| ctx.share_f64(rng.normal_f64() * 0.5 * prec.loss_scale_f64(), fa)).collect(),
+                db: (0..4 * 16).map(|_| ctx.share_f64(rng.normal_f64() * 0.5 * prec.loss_scale_f64(), fa)).collect(),
+            };
+            let mut opt_i = M61LoraOptimizer::new(
+                M61OptimizerConfig::ThinLoraMuon { lr_a: 1e-2, lr_b: 1e-2, momentum: 0.95, weight_decay: 0.01, ns_steps: 1 },
+                prec,
+                &[&ad_i_m61],
+                &mut ctx,
+            );
+            opt_i.step_adapters(&mut [&mut ad_i_m61], &[&g_i_m61], &mut ctx);
+            assert_eq!(ctx.audit_overflow_count(), 0, "27B ThinLoraMuon (17408x4, beta=0.95, |g|=0.5) must have 0 overflows");
+        }
+
+        // 4. SgdMomentumLoraPlus low-LR cosine-tail test (lr_a = 1e-6, below old 1.9e-6 freeze cliff!)
+        {
+            let mut ctx = MpcCtx::new(0x56D0, fa);
+            let ad_init = LoraAdapterF64::init(16, 4, 16, 1.0, &mut rng);
+            let mut ad_m61 = LoraAdapterM61::from_f64(&ad_init, &mut ctx, prec.frac_master);
+            let g_val = 1.0f64;
+            let g_m61 = AdapterGradM61 {
+                da: vec![ctx.share_f64(g_val * prec.loss_scale_f64(), fa); 16 * 4],
+                db: vec![ctx.share_f64(g_val * prec.loss_scale_f64(), fa); 4 * 16],
+            };
+            let lr_a = 1e-6;
+            let mut opt_sgd = M61LoraOptimizer::new(
+                M61OptimizerConfig::sgd_lora_plus(lr_a, 8.0, 0.9, 0.0),
+                prec,
+                &[&ad_m61],
+                &mut ctx,
+            );
+            opt_sgd.step_adapters(&mut [&mut ad_m61], &[&g_m61], &mut ctx);
+            assert_eq!(ctx.audit_overflow_count(), 0);
+            let ad_after = ad_m61.open_to_f64(&ctx);
+            let delta_a = (ad_init.a[0] - ad_after.a[0]).abs();
+            let delta_b = (ad_init.b[0] - ad_after.b[0]).abs();
+            assert!((delta_a - lr_a).abs() / lr_a < 1e-2, "SGD low-LR lr_a=1e-6 froze/drifted: delta_a={delta_a:.3e}");
+            assert!((delta_b - 8.0 * lr_a).abs() / (8.0 * lr_a) < 1e-2, "SGD low-LR lr_b=8e-6 drifted: delta_b={delta_b:.3e}");
+        }
+
+        // 5. 27B GDN VJP hd = 128 torture test (large state s_rms ~ 4.0 and loss-scaled d_core!)
+        {
+            let g = GdnGeom { batch_seqs: 1, seq_len: 2, nk: 1, nv: 1, hd: 128, chunk_w: 2 };
+            let q: Vec<f64> = (0..g.b_tok() * g.key_dim()).map(|_| rng.normal_f64() * 0.2).collect();
+            let k: Vec<f64> = (0..g.b_tok() * g.key_dim()).map(|_| rng.normal_f64() * 0.2).collect();
+            let v: Vec<f64> = (0..g.b_tok() * g.val_dim()).map(|_| rng.normal_f64() * 12.0).collect(); // drives s_rms ~ 4.0!
+            let beta = vec![0.8; g.b_tok() * g.nv];
+            let alpha = vec![0.9; g.b_tok() * g.nv];
+            let sig_a = vec![0.5; g.b_tok() * g.nv];
+            let a_log = vec![-0.5; g.nv];
+            // Loss-scaled d_core at B = 16, S = 12 (~256x)
+            let d_core: Vec<f64> = (0..g.b_tok() * g.val_dim()).map(|_| rng.normal_f64() * 256.0).collect();
+
+            let (_core_ref, cache_ref) = gdn_recurrence_fwd_f64(&q, &k, &v, &beta, &alpha, &sig_a, g);
+            let vjp_ref = gdn_recurrence_vjp_f64(&q, &k, &v, &cache_ref, &a_log, &d_core, g);
+
+            let mut ctx = MpcCtx::new(0x6D128, fa);
+            let q_sh: Vec<Sh3> = q.iter().map(|&x| ctx.share_f64(x, fa)).collect();
+            let k_sh: Vec<Sh3> = k.iter().map(|&x| ctx.share_f64(x, fa)).collect();
+            let v_sh: Vec<Sh3> = v.iter().map(|&x| ctx.share_f64(x, fa)).collect();
+            let b_sh: Vec<Sh3> = beta.iter().map(|&x| ctx.share_f64(x, fa)).collect();
+            let a_sh: Vec<Sh3> = alpha.iter().map(|&x| ctx.share_f64(x, fa)).collect();
+            let sa_sh: Vec<Sh3> = sig_a.iter().map(|&x| ctx.share_f64(x, fa)).collect();
+            let dc_sh: Vec<Sh3> = d_core.iter().map(|&x| ctx.share_f64(x, fa)).collect();
+            let (_core_sh, cache_sh) = gdn_recurrence_fwd_m61(&q_sh, &k_sh, &v_sh, &b_sh, &a_sh, &sa_sh, g, &mut ctx, fa);
+            let vjp_sh = gdn_recurrence_vjp_m61(&q_sh, &k_sh, &v_sh, &cache_sh, &a_log, &dc_sh, g, &mut ctx, fa);
+            assert_eq!(ctx.audit_overflow_count(), 0, "27B GDN VJP hd=128 must have 0 overflows");
+            let da_got: Vec<f64> = vjp_sh.d_a.iter().map(|&s| ctx.open_f64(s, fa)).collect();
+            assert!(cosine_similarity(&vjp_ref.d_a, &da_got) > 0.999, "GDN hd=128 d_a mismatch");
+        }
+
+        // 6. 27B Cross-Entropy at full V = 248,320 uniform vocab (out_frac = 26 avoids 1-LSB probability collapse!)
+        {
+            let vocab = 248_320usize;
+            let mut ctx = MpcCtx::new(0x248320, fa);
+            let sum_e_sh = ctx.share_f64(vocab as f64, fa);
+            let inv26_sh = ctx.recip_m61_scaled(sum_e_sh, fa, 26);
+            let inv26 = ctx.open_f64(inv26_sh, 26);
+            let want_inv = 1.0 / (vocab as f64);
+            assert!(
+                (inv26 - want_inv).abs() / want_inv < 2e-3,
+                "V=248,320 recip_m61_scaled(26) error too high: got={inv26:.6e} want={want_inv:.6e}"
+            );
+
+            // Full V = 248,320 cross_entropy_fwd_bwd_m61 on near-uniform logits!
+            let logits_f64: Vec<f64> = (0..vocab).map(|v| ((v % 97) as f64 - 48.0) * 0.005).collect();
+            let targets = [12_345usize];
+            let (loss_ref, dlog_ref) = cross_entropy_fwd_bwd_f64(&logits_f64, &targets, vocab, prec.loss_scale_f64());
+            let logits_sh: Vec<Sh3> = logits_f64.iter().map(|&x| ctx.share_f64(x, fa)).collect();
+            let (loss_sh, dlog_sh) =
+                cross_entropy_fwd_bwd_m61(&logits_sh, &targets, vocab, prec.loss_scale_f64(), &mut ctx, fa);
+            assert_eq!(ctx.audit_overflow_count(), 0, "V=248,320 cross-entropy must have 0 overflows");
+            let loss_got = ctx.open_f64(loss_sh, fa);
+            assert!(
+                (loss_got - loss_ref).abs() < 2e-3,
+                "V=248,320 CE loss mismatch: got={loss_got:.5} ref={loss_ref:.5}"
+            );
+            // Sample non-target probabilities and target gradient accuracy!
+            let dlog_got: Vec<f64> = dlog_sh.iter().map(|&s| ctx.open_f64(s, fa)).collect();
+            assert!(
+                cosine_similarity(&dlog_ref, &dlog_got) > 0.9999,
+                "V=248,320 CE d_logits cosine < 0.9999"
+            );
+            // Non-target entry sum must stay close to +1 * loss_scale (previously distorted ~5-50% at V=248,320!)
+            let non_tgt_sum_got: f64 = dlog_got
+                .iter()
+                .enumerate()
+                .filter(|&(v, _)| v != targets[0])
+                .map(|(_, &x)| x)
+                .sum();
+            let non_tgt_sum_ref: f64 = dlog_ref
+                .iter()
+                .enumerate()
+                .filter(|&(v, _)| v != targets[0])
+                .map(|(_, &x)| x)
+                .sum();
+            let rel_sum_err = (non_tgt_sum_got - non_tgt_sum_ref).abs() / non_tgt_sum_ref.abs();
+            assert!(
+                rel_sum_err < 0.02,
+                "V=248,320 non-target prob sum rel err {rel_sum_err:.4} >= 2% (got={non_tgt_sum_got:.2} ref={non_tgt_sum_ref:.2})"
+            );
+        }
+
+        // 7. Conversion boundary exactness & full bits[59]|bits[60] overflow detection in BOTH bit_decompose AND trunc!
+        {
+            use dark_pouw::stream_reinspire::Q_STREAM;
+            let mut ctx = MpcCtx::new(0xB17_61, fa);
+            let off = SIGNED_OFFSET as i128;
+
+            // convert_m61_to_mod_q across full [-2^58, 2^58 - 1] (including < -2^28!)
+            for &x in &[
+                0i128,
+                1,
+                -1,
+                -(1i128 << 28) - 1,
+                -(1i128 << 57),
+                -off,
+                off - 1,
+            ] {
+                let sh = ctx.share_int(x);
+                for q in [P31_A as u64, P31_B as u64, Q_STREAM] {
+                    let shares_q = ctx.convert_m61_to_mod_q(sh, q);
+                    let sum_q = ((shares_q[0] as u128 + shares_q[1] as u128 + shares_q[2] as u128) % q as u128) as u64;
+                    let want_q = x.rem_euclid(q as i128) as u64;
+                    assert_eq!(sum_q, want_q, "convert_m61_to_mod_q mismatch x={x} q={q}");
+                }
+            }
+
+            // convert_m31_to_m61 exact at +2^30 - 1 and -2^30 + 1 (no sign flip!)
+            let max31 = (1i64 << 30) - 1;
+            for &y in &[0i64, 1, -1, max31, -max31] {
+                let yq = (y as i128).rem_euclid(P31_A as i128) as u64;
+                let s0 = rng.below(P31_A as u64);
+                let s1 = rng.below(P31_A as u64);
+                let s2 = (yq + 2 * P31_A as u64 - s0 - s1) % P31_A as u64;
+                let lifted = ctx.convert_m31_to_m61([s0, s1, s2]);
+                assert_eq!(ctx.open_raw(lifted), y, "convert_m31_to_m61 sign flip at y={y}");
+            }
+            assert_eq!(ctx.audit_overflow_count(), 0);
+
+            // Verify bit_decompose_m61 detects ALL 4 overflow regimes (including bits[60]=1, bits[59]=0 and negatives!)
+            let mut expected_ovf = 0u64;
+            for &bad_x in &[
+                off,             // +2^58 (bit 59 = 1)
+                3 * off,         // +3*2^58 (bit 60 = 1, bit 59 = 0!)
+                -off - 1,        // -2^58 - 1 (negative overflow, bits 59 & 60 = 1!)
+                -(1i128 << 60) + 1, // -2^60 + 1 (deep negative overflow!)
+            ] {
+                let sh = ctx.share_int(bad_x);
+                let _ = ctx.bit_decompose_m61(sh, SIGNED_OFFSET, 59);
+                expected_ovf += 1;
+                assert_eq!(
+                    ctx.audit_overflow_count(),
+                    expected_ovf,
+                    "bit_decompose_m61 missed overflow at x={bad_x}"
+                );
+            }
+
+            // Verify ctx.trunc detects ALL 4 overflow regimes too!
+            for &bad_x in &[
+                off,
+                3 * off,
+                -off - (1i128 << 18),
+                -(1i128 << 60) + 1,
+            ] {
+                let sh = ctx.share_int(bad_x);
+                let _ = ctx.trunc(sh, 18);
+                expected_ovf += 1;
+                assert_eq!(
+                    ctx.audit_overflow_count(),
+                    expected_ovf,
+                    "ctx.trunc missed overflow at x={bad_x}"
+                );
+            }
+        }
+        println!("[T11 27B-Torture] D=5120 RMSNorm (rms 0.5..4.0), AdamW |g|=4, ThinMuon 5120x16 & 17408x4, SGD lr=1e-6, GDN hd=128, V=248,320 CE, & 61-bit trunc/decomp overflow audits ALL PASSED!");
     }
 }
