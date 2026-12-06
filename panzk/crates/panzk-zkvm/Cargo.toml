@@ -12,6 +12,7 @@ dsig-binfield = { workspace = true }
 dsig-piop = { workspace = true }
 dsig-realcrypto = { workspace = true }
 dsig-spine = { workspace = true }
+dsig-compress = { workspace = true }
 dsig-twist = { workspace = true }
 panzk-xorand = { path = "../panzk-xorand" }
 panzk-voleith = { path = "../panzk-voleith" }
