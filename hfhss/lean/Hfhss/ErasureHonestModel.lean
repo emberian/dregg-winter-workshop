@@ -2,76 +2,77 @@ import Hfhss.SilentPcgAndRevocation
 import Hfhss.WeightRandomizer
 
 /-!
-# Honest Cryptographic Security Model of `ErasureReceipt` (`ErasureHonestModel.lean`)
+# Honest Cryptographic Security Model of `N`-Custodian `ErasureReceipt` (`ErasureHonestModel.lean`)
 
-`crates/dark-pcg-custody/src/verifiable_unlearn.rs` implements the 3-of-3 additive secret-sharing
-and independent hidden-key model mechanized below: episode factors `(U_e, V_e)` are split into
-genuine 3-of-3 OS-entropy shares delivered privately per custodian, each custodian holds an
+`crates/hfhss-wire/src/erasure.rs` and `crates/dark-pcg-custody/src/verifiable_unlearn.rs`
+implement the `N`-of-`N` (`2 ≤ N ≤ 64`) additive secret-sharing and independent hidden-key
+erasure protocol mechanized below: episode factors `(U_e, V_e)` are split into genuine `N`-of-`N`
+OS-entropy shares delivered privately per custodian, each custodian `i : Fin n` holds an
 independent OS-entropy MAC key share `alpha_i : Fp61Ext5` authenticated via pairwise post-quantum
 RLWE + forward-ratcheted IKNP COPEe (`crates/dark-pcg-custody/src/ole.rs`, zero pair seeds), and
-revocation applies an interactive 3-party OS-entropy zero-sum refresh `rho_0 + rho_1 + rho_2 = 0`
-before overwriting pre-erasure shares. Standalone `silent_pcg.rs::CustodianPcg` (2-of-3 replicated
-pair seeds, not used by `verifiable_unlearn.rs`) tolerates at most one corrupt custodian, matching
-`replicated_cnf_two_corrupt_recovers_target` below.
+revocation applies an interactive `N`-party OS-entropy zero-sum refresh `∑_{i : Fin n} rho_i = 0`
+before overwriting pre-erasure shares. Every custodian signs the `(program, job_id)`-bound `v5`
+attestation digest under **RFC 8032 `Ed448`** (`57 B` public key, `114 B` strict signature, context
+`b"DRGERAS1"`, wire size `erasure_receipt_bytes(n) = 17 + 427 * n` B = `(17 + 224 * n)` B algebraic
+core + `203 * n` B attestation; `1,298 B` at `n = 3`, `2,152 B` at `n = 5`). Standalone
+`silent_pcg.rs::CustodianPcg` (2-of-3 replicated pair seeds, not used by `verifiable_unlearn.rs`)
+tolerates at most one corrupt custodian, matching `replicated_cnf_two_corrupt_recovers_target`.
 
 1. **Constructive `FinFieldSpec Fp61Ext5` (`fp61Ext5Field`, `|Ext5| = p61^5 > 2^304`)**:
    - Proves `mulFp61Ext5_assoc` and builds an explicit 5-step polynomial Euclidean GCD inverter
      over `Fp61[X]`, discharging irreducibility of `X^5 - X - 5` via `SilentPcg.x5_x_5_irreducible_fp61`
      to instantiate `FinFieldSpec Fp61Ext5` with `card = p61 ^ 5 > 2 ^ 304` (`0` custom axioms).
-2. **Constructive Forgery Falsifier on Unsigned Receipts (`unsigned_erasure_receipt_forgeable`)**:
-   - Models every check of `ErasureReceipt::verify_algebraic_core_only` (`verifiable_unlearn.rs:794-819`:
-     non-zero pairwise-distinct `commits`, `sum(y) ≠ 0`, unkeyed `erasure_transcript_tag`, and
-     `sum(pi_val) = sum(pi_mac) = sum(sigma) = 0` in `Fp61Ext5`).
-   - Explicitly constructs an offline forgery for ANY `(realm, target)`, ANY 3 distinct non-zero
-     `commits`, and ANY `pi[0], pi[1]` by setting `pi[2][k] := -(pi[0][k] + pi[1][k])` for
-     `k ∈ {0, 1, 3}` and `pi[2][2] := 1 - (pi[0][2] + pi[1][2])` — proving custodian signatures
+2. **Constructive Forgery Falsifier on Unsigned `N`-Custodian Receipts (`unsigned_erasure_receipt_forgeable`)**:
+   - Models every check of `ErasureReceipt::verify_algebraic_core_only` (`hfhss-wire/src/erasure.rs`:
+     `2 ≤ n`, non-zero pairwise-distinct `commits`, `ext5Sum n (pi · 2) ≠ 0`, unkeyed
+     `erasure_transcript_tag`, and `ext5Sum n (pi · k) = 0` for `k ∈ {0, 1, 3}` in `Fp61Ext5`).
+   - Explicitly constructs an offline forgery for ANY `n ≥ 2`, ANY `(realm, target)`, ANY `n`
+     pairwise-distinct non-zero `commits`, and ANY `n - 1` rows by balancing the final custodian's
+     row `pi[n - 1][k] := - ∑_{i ≠ n - 1} pi[i][k]` for `k ∈ {0, 1, 3}` and setting
+     `pi[n - 1][2] := 1 - ∑_{i ≠ n - 1} pi[i][2]` — proving strict `Ed448` committee signatures
      and `prev_commits` chaining are mathematically mandatory.
-3. **Ideal independent additive sharing: what refresh hides, what honest deletion hides**:
-   - Physical boundaries: `three_corrupt_snapshots_recover_target` (3-of-3 RAM snapshots
+3. **Ideal `N`-of-`N` independent additive sharing (`2 ≤ n`): what refresh hides, what honest deletion hides**:
+   - Physical boundaries: `all_corrupt_snapshots_recover_target` (`n`-of-`n` RAM snapshots
      reconstruct `tgt`), `replicated_cnf_two_corrupt_recovers_target` (unpunctured 2-of-3 CNF
-     shares allow 2 colluding parties to reconstruct `tgt`), and `all_three_pre_and_post_determine_target`
-     (`recon oldLive - recon postLive = recon t` whenever all 3 pre- and post-revocation shares
-     are observed).
-   - Revocation maps the live share vector `oldLive : Fin 3 → R` to
-     `postLive i := oldLive i - t i + rho i` with a zero-sum refresh `rho`. Two views are modelled:
-     - `TwoCorruptViewR` (`buildTwoCorruptViewR`): everything corrupt custodians `h + 1`, `h + 2`
-       hold (their target shares, pre- and post-revocation live shares, refresh shares), all three
-       refresh shares, and a post-erasure snapshot of honest `h`'s live share. The only quantity it
-       omits is honest `h`'s pre-erasure live share `oldLive h`.
-     - `OneCorruptPrePostViewR` (`buildOneCorruptPrePostViewR`): a SINGLE corrupt custodian `h + 1`
-       (its target share, post-revocation live share and refresh share) who additionally obtained
-       a pre-erasure snapshot of all three live shares and a post-erasure snapshot of honest `h`.
-       Custodian `h + 2` is honest here, so `t (h + 2)`, `rho (h + 2)`, `postLive (h + 2)` are absent.
-   - One corrupt custodian, hiding by refresh:
+     shares allow 2 colluding parties to reconstruct `tgt`), and `all_pre_and_post_determine_target`
+     (`reconN n oldLive - reconN n postLive = reconN n t` whenever all `n` pre- and post-revocation
+     shares are observed).
+   - Revocation maps `oldLive : Fin n → R` to `postLive i := oldLive i - t i + rho i` under a
+     zero-sum refresh `reconN n rho = 0`. Two adversary views are modelled for arbitrary `n`:
+     - `CorruptExceptOneViewR n R` (`buildCorruptExceptOneViewR`): everything `n - 1` colluding
+       corrupt custodians `{i : Fin n | i ≠ h}` hold (all `n - 1` corrupt target shares, pre- and
+       post-revocation live shares, all `n` refresh shares, and a post-erasure snapshot of honest
+       `h`'s `postLive h`). The ONLY quantity omitted is honest `h`'s deleted `oldLive h`.
+     - `PrePostCorruptExceptTwoViewR n R` (`buildPrePostCorruptExceptTwoViewR`): `n - 2` corrupt
+       custodians `{i : Fin n | i ≠ h ∧ i ≠ hPeer}` (`2 ≤ n`, `hPeer ≠ h` both honest) who also
+       obtain a pre-erasure snapshot of ALL `n` live shares `oldLive` and honest `h`'s `postLive h`,
+       while honest `hPeer`'s `(t hPeer, rho hPeer, postLive hPeer)` remain unobserved.
+   - `(n - 2)` corrupt custodians (`0` at `n = 2`, `1` at `n = 3`, ...), hiding by zero-sum refresh:
      - `no_refresh_leaks_honest_target_share`: at `rho = 0`, `oldLive h - postLive h = t h`.
-     - `uniform_zero_sum_refresh_hides_target_share`: over the `p61^2` zero-sum refreshes, the
-       distribution of the 1-corrupt view is the same for any two target sharings that agree on
-       `t (h + 1)` (`finCount (p61 * p61)` equal for every distinguisher).
-     - `one_corrupt_view_plus_third_post_share_determines_target_sum` (tightness): adding the third
-       post-revocation share `postLive (h + 2)` to the 1-corrupt view determines `recon t`.
-   - Two corrupt custodians, hiding by honest deletion only:
-     - `two_corrupt_view_plus_honest_pre_share_determines_target` (tightness): the 2-corrupt view
-       together with `oldLive h` yields `t h = oldLive h - postLive h + rho h` and `recon t`, for
-       every `rho`. The refresh gives no protection against two corrupt custodians; security rests
-       on honest `h` having overwritten `oldLive h`.
-     - `two_corrupt_full_view_hides_erased_target`: with `oldLive = rest + t` and `t` a 3-of-3
-       sharing of the target whose corrupt shares are `(u1, u2)`, the full 2-corrupt view is the
-       same function of `(rest, rho, u1, u2)` for every target.
-     - `one_honest_custodian_erasure_it_unrecoverable`: the same view is invariant under shifting
-       `t h` and the unobserved `oldLive h` together (`retargetSharing`, `retargetOldLive`).
-4. **Signed & State-Chained `ErasureReceipt` Live-State Unlearning Soundness
+     - `uniform_zero_sum_refresh_hides_target_share`: over the `p61 ^ (n - 1)` zero-sum refreshes,
+       the distribution of `PrePostCorruptExceptTwoView n` is identical for any two target sharings
+       agreeing on the `n - 2` corrupt custodians (`finCount (p61 ^ (n - 1))` equal for every `D`).
+     - `corrupt_except_two_view_plus_peer_post_share_determines_target_sum` (tightness): adding
+       `postLive hPeer` determines `reconN n t`.
+   - `(n - 1)` corrupt custodians (`1` honest custodian `h : Fin n`), hiding by honest deletion:
+     - `corrupt_except_one_view_plus_honest_pre_share_determines_target` (tightness): adding
+       `oldLive h` yields `t h = oldLive h - postLive h + rho h` and `reconN n t` for every `rho`.
+     - `corrupt_except_one_full_view_hides_erased_target`: with `oldLive = rest + t` and `t` dealt
+       from `(n - 1)` corrupt shares, `CorruptExceptOneErasureView n` is independent of `tgt` across
+       all `p61 ^ (n - 1)` corrupt share tuples.
+     - `one_honest_custodian_erasure_it_unrecoverable`: shifting `t h` and unobserved `oldLive h`
+       together by `tgt' - tgt` moves `reconN n t` from `tgt` to `tgt'` while leaving the full
+       `(n - 1)`-corrupt view pointwise identical.
+4. **Signed & State-Chained `N`-Custodian `ErasureReceipt` Live-State Unlearning Soundness
    (`receipt_pi3_sum_eq_live_mac_residual`, `signed_chained_erasure_blocks_lazy_and_stale`)**:
-   - Links the receipt payload `r.pi` (`r.pi · 2` masked live values and `r.pi · 3` SPDZ
-     MAC check shares) to `ext5StateMacResidual` via `LiveStateMacExecution` (`verifiable_unlearn.rs:1945-1990`):
-     `ext5Sum3 (fun i => r.pi i 3) = ext5StateMacResidual K valErr macErr (alpha h)`.
-   - Part (1) lists three rejection conditions. Two of them, `r.prevCommits ≠ expectedPrevCommits`
-     and `∃ i, r.commits i = expectedPrevCommits i`, are definitional consequences of the
-     verifier's own equality checks (`r.prevCommits i = expectedPrevCommits i` and
-     `r.commits i ≠ r.prevCommits i` are conjuncts of `signedChainedErasureVerify`). Only
-     `r.commits h ≠ honestNewCommit` uses the signature-unforgeability hypothesis on honest `h`.
-   - Parts (4) and (5) bound the `finCount` of honest key shares `D` (`≤ 1` of `p61^5`, `< 2^-304`)
-     and of pairs `(c, D)` (`≤ 2 * p61^5` of `(p61^5)^2`) for which a receipt carrying a non-zero
-     live-state discrepancy passes `signedChainedErasureVerify`.
+   - Models the `17 + 427 * n` B `Ed448`-attested (`b"DRGERAS1"`) `SignedChainedErasureReceipt n`
+     and `signedChainedErasureVerify` (`hfhss-wire/src/erasure.rs`: non-zero pairwise-distinct
+     `expectedCommittee` and `expectedPrevCommits`, state transition `r.commits i ≠ r.prevCommits i`,
+     all `n` strict `Ed448` signatures on `ErasureAttestMsg n`, and `unsignedErasureVerify`).
+   - Proves `ext5Sum n (fun i => r.pi i 3) = ext5StateMacResidual K valErr macErr (alpha h)` for
+     arbitrary `n` (`receipt_pi3_sum_eq_live_mac_residual`), rejecting stale/non-transitioning or
+     unauthorized commits and bounding live-state MAC forgery to `≤ 1 / p61^5 < 2^-304` (and joint
+     `(c, D)` forgery to `≤ 2 * p61^5` of `(p61^5)^2`) for ANY `n`-custodian committee (`2 ≤ n`).
 -/
 
 namespace Hfhss.ErasureHonestModel
@@ -1134,53 +1135,239 @@ theorem fp61Ext5Field_card : fp61Ext5Field.card = p61 ^ 5 := by
 
 end Ext5Field
 
-/-! ## 2. Constructive Forgery Falsifier on Unsigned `ErasureReceipt` -/
+/-! ## 2. `N`-Custodian Finite Sum Infrastructure & Unsigned `ErasureReceipt` Forgery Falsifier -/
+
+section FinSumAlgebra
+
+variable {R : Type} [CommRing R]
+
+/-- Sum of an `n`-custodian share vector `v : Fin n → R` (`∑_{i : Fin n} v i`). -/
+def reconN : (n : Nat) → (Fin n → R) → R
+  | 0, _ => 0
+  | n + 1, v => reconN n (fun i => v i.castSucc) + v (Fin.last n)
+
+theorem reconN_zero_fn : ∀ (n : Nat), reconN n (fun _ : Fin n => (0 : R)) = 0
+  | 0 => rfl
+  | n + 1 => by
+    simp only [reconN, reconN_zero_fn n]
+    grind
+
+theorem reconN_congr {n : Nat} {f g : Fin n → R} (hfg : ∀ i : Fin n, f i = g i) :
+    reconN n f = reconN n g := by
+  congr 1; funext i; exact hfg i
+
+theorem reconN_add : ∀ {n : Nat} (f g : Fin n → R),
+    reconN n (fun i => f i + g i) = reconN n f + reconN n g
+  | 0, _, _ => by simp only [reconN]; grind
+  | n + 1, f, g => by
+    simp only [reconN, reconN_add (n := n)]
+    grind
+
+theorem reconN_sub : ∀ {n : Nat} (f g : Fin n → R),
+    reconN n (fun i => f i - g i) = reconN n f - reconN n g
+  | 0, _, _ => by simp only [reconN]; grind
+  | n + 1, f, g => by
+    simp only [reconN, reconN_sub (n := n)]
+    grind
+
+theorem reconN_mul_right (c : R) : ∀ {n : Nat} (f : Fin n → R),
+    reconN n (fun i => f i * c) = reconN n f * c
+  | 0, _ => by simp only [reconN]; grind
+  | n + 1, f => by
+    simp only [reconN, reconN_mul_right c (n := n)]
+    grind
+
+/-- Single-coordinate indicator taking `x` at `h` and `0` elsewhere. -/
+def pointAt {n : Nat} (h : Fin n) (x : R) : Fin n → R :=
+  fun i => if i = h then x else 0
+
+theorem reconN_pointAt : ∀ {n : Nat} (h : Fin n) (x : R), reconN n (pointAt h x) = x
+  | 0, h, _ => Fin.elim0 h
+  | n + 1, h, x => by
+    by_cases hlast : h = Fin.last n
+    · subst hlast
+      have hpre : (fun i : Fin n => pointAt (Fin.last n) x i.castSucc) = (fun _ => 0) := by
+        funext i
+        unfold pointAt
+        have hne : i.castSucc ≠ Fin.last n := by
+          intro heq
+          have hv := congrArg Fin.val heq
+          dsimp at hv
+          exact Nat.ne_of_lt i.isLt hv
+        simp [hne]
+      rw [reconN, hpre, reconN_zero_fn]
+      unfold pointAt
+      simp only [↓reduceIte]
+      grind
+    · have hlt : h.val < n := by
+        have := h.isLt
+        have hne : h.val ≠ n := fun hv => hlast (Fin.ext hv)
+        omega
+      let h' : Fin n := ⟨h.val, hlt⟩
+      have hpre : (fun i : Fin n => pointAt h x i.castSucc) = pointAt h' x := by
+        funext i
+        unfold pointAt
+        by_cases hi : i = h'
+        · subst hi
+          have hic : h'.castSucc = h := Fin.ext rfl
+          simp [hic]
+        · have hic : i.castSucc ≠ h := fun hc => hi (Fin.ext (congrArg (fun z : Fin (n + 1) => z.val) hc))
+          simp [hi, hic]
+      have htail : pointAt h x (Fin.last n) = 0 := by
+        unfold pointAt
+        have hne : Fin.last n ≠ h := fun he => hlast he.symm
+        simp [hne]
+      rw [reconN, hpre, reconN_pointAt h' x, htail]
+      grind
+
+/-- Sum of `v i` over all custodians `i ≠ h` (`∑_{i ≠ h} v i`). -/
+def sumExceptN (n : Nat) (h : Fin n) (v : Fin n → R) : R :=
+  reconN n (fun i => if i = h then 0 else v i)
+
+theorem reconN_split {n : Nat} (h : Fin n) (v : Fin n → R) :
+    reconN n v = v h + sumExceptN n h v := by
+  have hdecomp : v = (fun i => pointAt h (v h) i + (if i = h then 0 else v i)) := by
+    funext i
+    unfold pointAt
+    by_cases hi : i = h
+    · subst hi; simp; grind
+    · simp [hi]; grind
+  conv => lhs; rw [hdecomp]
+  rw [reconN_add, reconN_pointAt]
+  rfl
+
+theorem sumExceptN_congr {n : Nat} {h : Fin n} {f g : Fin n → R}
+    (hfg : ∀ i : Fin n, i ≠ h → f i = g i) :
+    sumExceptN n h f = sumExceptN n h g := by
+  unfold sumExceptN
+  apply reconN_congr
+  intro i
+  by_cases hi : i = h
+  · simp [hi]
+  · simp [hi, hfg i hi]
+
+theorem sumExceptN_add {n : Nat} (h : Fin n) (f g : Fin n → R) :
+    sumExceptN n h (fun i => f i + g i) = sumExceptN n h f + sumExceptN n h g := by
+  unfold sumExceptN
+  rw [← reconN_add]
+  apply reconN_congr
+  intro i
+  by_cases hi : i = h <;> simp [hi] <;> grind
+
+theorem sumExceptN_sub {n : Nat} (h : Fin n) (f g : Fin n → R) :
+    sumExceptN n h (fun i => f i - g i) = sumExceptN n h f - sumExceptN n h g := by
+  unfold sumExceptN
+  rw [← reconN_sub]
+  apply reconN_congr
+  intro i
+  by_cases hi : i = h <;> simp [hi] <;> grind
+
+theorem sumExceptN_mul_right {n : Nat} (h : Fin n) (c : R) (f : Fin n → R) :
+    sumExceptN n h (fun i => f i * c) = sumExceptN n h f * c := by
+  unfold sumExceptN
+  rw [← reconN_mul_right]
+  apply reconN_congr
+  intro i
+  by_cases hi : i = h <;> simp [hi] <;> grind
+
+/-- Sum of `v i` over all custodians `i ∉ {h, hPeer}` (`n - 2` corrupt parties when `h ≠ hPeer` are honest). -/
+def sumExceptTwoN (n : Nat) (h hPeer : Fin n) (v : Fin n → R) : R :=
+  reconN n (fun i => if i = h ∨ i = hPeer then 0 else v i)
+
+theorem sumExceptTwoN_congr {n : Nat} {h hPeer : Fin n} {f g : Fin n → R}
+    (hfg : ∀ i : Fin n, i ≠ h → i ≠ hPeer → f i = g i) :
+    sumExceptTwoN n h hPeer f = sumExceptTwoN n h hPeer g := by
+  unfold sumExceptTwoN
+  apply reconN_congr
+  intro i
+  by_cases h1 : i = h
+  · simp [h1]
+  · by_cases h2 : i = hPeer
+    · simp [h2]
+    · simp [h1, h2, hfg i h1 h2]
+
+theorem reconN_split_two {n : Nat} {h hPeer : Fin n} (hne : hPeer ≠ h) (v : Fin n → R) :
+    reconN n v = v h + v hPeer + sumExceptTwoN n h hPeer v := by
+  rw [reconN_split h v]
+  unfold sumExceptN
+  rw [reconN_split hPeer (fun i => if i = h then 0 else v i)]
+  have hp : (if hPeer = h then 0 else v hPeer) = v hPeer := by simp [hne]
+  have hrest : sumExceptN n hPeer (fun i => if i = h then 0 else v i) =
+      sumExceptTwoN n h hPeer v := by
+    unfold sumExceptN sumExceptTwoN
+    apply reconN_congr
+    intro i
+    by_cases h1 : i = h <;> by_cases h2 : i = hPeer <;> simp [h1, h2]
+  rw [hp, hrest]
+  grind
+
+end FinSumAlgebra
 
 section UnsignedForgery
 
 attribute [local instance] ext5CommRing
 
-/-- Sum of 3 `Fp61Ext5` elements (`ErasureReceipt::sum` in `verifiable_unlearn.rs:780-782`). -/
-def ext5Sum3 (v : Fin 3 → Fp61Ext5) : Fp61Ext5 :=
-  addFp61Ext5 (addFp61Ext5 (v 0) (v 1)) (v 2)
+/-- Wire byte length of the `n`-custodian algebraic core (`17 + 224 * n` B; `689 B` at `n = 3`). -/
+def erasureReceiptCoreBytes (n : Nat) : Nat := 17 + 224 * n
 
-/-- Standalone unsigned `ErasureReceipt` layout (`688 B` algebraic core in `verifiable_unlearn.rs`). -/
-structure UnsignedErasureReceipt (Commit Tag : Type) where
+/-- Wire byte length of the `n`-custodian `Ed448`-attested receipt (`17 + 427 * n` B =
+    `core + 32 * n` `prev_commits` + `57 * n` `Ed448` pubkeys + `114 * n` `Ed448` signatures
+    under RFC 8032 context `b"DRGERAS1"`; `1,298 B` at `n = 3`, `2,152 B` at `n = 5`). -/
+def erasureReceiptBytes (n : Nat) : Nat := erasureReceiptCoreBytes n + (32 + 57 + 114) * n
+
+theorem erasureReceiptBytes_formula (n : Nat) :
+    erasureReceiptBytes n = 17 + 427 * n ∧ erasureReceiptBytes 3 = 1298 := by
+  unfold erasureReceiptBytes erasureReceiptCoreBytes
+  omega
+
+/-- Pairwise distinctness of an `n`-custodian vector (`distinct_nonzero` in `hfhss-wire/src/erasure.rs`). -/
+def PairwiseDistinct {α : Type} {n : Nat} (f : Fin n → α) : Prop :=
+  ∀ i j : Fin n, i ≠ j → f i ≠ f j
+
+/-- Sum of `n` `Fp61Ext5` elements (`ErasureReceipt::sum` in `hfhss-wire/src/erasure.rs`). -/
+def ext5Sum (n : Nat) (v : Fin n → Fp61Ext5) : Fp61Ext5 :=
+  reconN n v
+
+/-- Standalone unsigned `n`-custodian `ErasureReceipt` layout (`17 + 224 * n` B algebraic core
+    in `hfhss-wire/src/erasure.rs`). -/
+structure UnsignedErasureReceipt (n : Nat) (Commit Tag : Type) where
   realm : Nat
   target : Nat
-  commits : Fin 3 → Commit
-  pi : Fin 3 → Fin 4 → Fp61Ext5
-  transcriptTags : Fin 3 → Tag
+  commits : Fin n → Commit
+  pi : Fin n → Fin 4 → Fp61Ext5
+  transcriptTags : Fin n → Tag
 
 /-- Exact predicate of standalone unsigned `ErasureReceipt::verify_algebraic_core_only`
-    (`verifiable_unlearn.rs:794-819`, formerly `ErasureReceipt::verify` at lines 706-731). -/
-def unsignedErasureVerify {Commit Tag : Type}
+    (`hfhss-wire/src/erasure.rs`) for an `n`-custodian committee (`2 ≤ n`). -/
+def unsignedErasureVerify {n : Nat} {Commit Tag : Type}
     (zeroCommit : Commit)
-    (tagFn : Fin 3 → Nat → Nat → (Fin 3 → Commit) → (Fin 3 → Fin 4 → Fp61Ext5) → Tag)
-    (r : UnsignedErasureReceipt Commit Tag) : Prop :=
-  (∀ i : Fin 3, r.commits i ≠ zeroCommit) ∧
-  (r.commits 0 ≠ r.commits 1 ∧ r.commits 1 ≠ r.commits 2 ∧ r.commits 0 ≠ r.commits 2) ∧
-  (ext5Sum3 (fun i => r.pi i 2) ≠ zeroFp61Ext5 ∧ ∃ i : Fin 3, r.pi i 2 ≠ zeroFp61Ext5) ∧
-  (∀ i : Fin 3, r.transcriptTags i = tagFn i r.realm r.target r.commits r.pi) ∧
-  ext5Sum3 (fun i => r.pi i 0) = zeroFp61Ext5 ∧
-  ext5Sum3 (fun i => r.pi i 1) = zeroFp61Ext5 ∧
-  ext5Sum3 (fun i => r.pi i 3) = zeroFp61Ext5
+    (tagFn : Fin n → Nat → Nat → (Fin n → Commit) → (Fin n → Fin 4 → Fp61Ext5) → Tag)
+    (r : UnsignedErasureReceipt n Commit Tag) : Prop :=
+  2 ≤ n ∧
+  (∀ i : Fin n, r.commits i ≠ zeroCommit) ∧
+  PairwiseDistinct r.commits ∧
+  (ext5Sum n (fun i => r.pi i 2) ≠ zeroFp61Ext5 ∧ ∃ i : Fin n, r.pi i 2 ≠ zeroFp61Ext5) ∧
+  (∀ i : Fin n, r.transcriptTags i = tagFn i r.realm r.target r.commits r.pi) ∧
+  ext5Sum n (fun i => r.pi i 0) = zeroFp61Ext5 ∧
+  ext5Sum n (fun i => r.pi i 1) = zeroFp61Ext5 ∧
+  ext5Sum n (fun i => r.pi i 3) = zeroFp61Ext5
 
-/-- Offline algebraic receipt forger: given ANY `(realm, target)`, ANY 3 distinct non-zero `commits`,
-    ANY arbitrary rows `pi0, pi1` for custodians `0, 1`, and `y2` (e.g. `1 - (pi0[2] + pi1[2])`),
-    sets `pi[2][k] := -(pi0[k] + pi1[k])` for `k ∈ {0, 1, 3}` and computes unkeyed `tagFn`. -/
-def forgeUnsignedErasureReceipt {Commit Tag : Type}
-    (tagFn : Fin 3 → Nat → Nat → (Fin 3 → Commit) → (Fin 3 → Fin 4 → Fp61Ext5) → Tag)
+/-- Offline algebraic receipt forger for arbitrary `n ≥ 2`: given ANY `(realm, target)`, ANY `n`
+    pairwise-distinct non-zero `commits`, ANY arbitrary rows `piInit` for custodians `0 .. n - 2`,
+    and `yLast` (e.g. `1 - ∑_{i ≠ last} piInit[i][2]`), balances custodian `n - 1`'s row
+    `pi[n - 1][k] := - ∑_{i ≠ last} piInit[i][k]` for `k ∈ {0, 1, 3}` and evaluates unkeyed `tagFn`. -/
+def forgeUnsignedErasureReceipt {n : Nat} (hn : 2 ≤ n) {Commit Tag : Type}
+    (tagFn : Fin n → Nat → Nat → (Fin n → Commit) → (Fin n → Fin 4 → Fp61Ext5) → Tag)
     (realm target : Nat)
-    (commits : Fin 3 → Commit)
-    (pi0 pi1 : Fin 4 → Fp61Ext5)
-    (y2 : Fp61Ext5) : UnsignedErasureReceipt Commit Tag :=
-  let pi : Fin 3 → Fin 4 → Fp61Ext5 := fun i k =>
-    if i = 0 then pi0 k
-    else if i = 1 then pi1 k
-    else
-      if k = 2 then y2
-      else negFp61Ext5 (addFp61Ext5 (pi0 k) (pi1 k))
+    (commits : Fin n → Commit)
+    (piInit : Fin n → Fin 4 → Fp61Ext5)
+    (yLast : Fp61Ext5) : UnsignedErasureReceipt n Commit Tag :=
+  let lastIdx : Fin n := ⟨n - 1, by omega⟩
+  let pi : Fin n → Fin 4 → Fp61Ext5 := fun i k =>
+    if i = lastIdx then
+      if k = 2 then yLast
+      else negFp61Ext5 (sumExceptN n lastIdx (fun j => piInit j k))
+    else piInit i k
   { realm := realm
     target := target
     commits := commits
@@ -1188,358 +1375,476 @@ def forgeUnsignedErasureReceipt {Commit Tag : Type}
     transcriptTags := fun i => tagFn i realm target commits pi }
 
 /-- **Constructive Forgery Falsifier (`unsigned_erasure_receipt_forgeable`)**:
-    For ANY `(realm, target)`, ANY 3 pairwise-distinct non-zero `commits`, ANY arbitrary `pi0, pi1`,
-    and ANY `y2` with `pi0[2] + pi1[2] + y2 ≠ 0` (and unconditionally at `y2 := 1 - (pi0[2] + pi1[2])`),
-    `forgeUnsignedErasureReceipt` satisfies EVERY check of `unsignedErasureVerify` with zero custodian
-    secret keys and zero `prev_commits` binding! -/
-theorem unsigned_erasure_receipt_forgeable {Commit Tag : Type}
+    For ANY `n ≥ 2`, ANY `(realm, target)`, ANY `n` pairwise-distinct non-zero `commits`, ANY
+    arbitrary `piInit`, and ANY `yLast` with `∑_{i ≠ n - 1} piInit[i][2] + yLast ≠ 0` (and
+    unconditionally at `yLast := 1 - ∑_{i ≠ n - 1} piInit[i][2]`), `forgeUnsignedErasureReceipt`
+    satisfies EVERY check of `unsignedErasureVerify` with zero custodian `Ed448` secret keys and
+    zero `prev_commits` chaining! -/
+theorem unsigned_erasure_receipt_forgeable {n : Nat} (hn : 2 ≤ n) {Commit Tag : Type}
     (zeroCommit : Commit)
-    (tagFn : Fin 3 → Nat → Nat → (Fin 3 → Commit) → (Fin 3 → Fin 4 → Fp61Ext5) → Tag)
+    (tagFn : Fin n → Nat → Nat → (Fin n → Commit) → (Fin n → Fin 4 → Fp61Ext5) → Tag)
     (realm target : Nat)
-    (commits : Fin 3 → Commit)
-    (hnonZero : ∀ i : Fin 3, commits i ≠ zeroCommit)
-    (hdist : commits 0 ≠ commits 1 ∧ commits 1 ≠ commits 2 ∧ commits 0 ≠ commits 2)
-    (pi0 pi1 : Fin 4 → Fp61Ext5) :
-    (∀ y2 : Fp61Ext5,
-      addFp61Ext5 (addFp61Ext5 (pi0 2) (pi1 2)) y2 ≠ zeroFp61Ext5 →
+    (commits : Fin n → Commit)
+    (hnonZero : ∀ i : Fin n, commits i ≠ zeroCommit)
+    (hdist : PairwiseDistinct commits)
+    (piInit : Fin n → Fin 4 → Fp61Ext5) :
+    let lastIdx : Fin n := ⟨n - 1, by omega⟩
+    let s2 : Fp61Ext5 := sumExceptN n lastIdx (fun j => piInit j 2)
+    (∀ yLast : Fp61Ext5,
+      addFp61Ext5 s2 yLast ≠ zeroFp61Ext5 →
       unsignedErasureVerify zeroCommit tagFn
-        (forgeUnsignedErasureReceipt tagFn realm target commits pi0 pi1 y2)) ∧
+        (forgeUnsignedErasureReceipt hn tagFn realm target commits piInit yLast)) ∧
     unsignedErasureVerify zeroCommit tagFn
-      (forgeUnsignedErasureReceipt tagFn realm target commits pi0 pi1
-        (subFp61Ext5 oneFp61Ext5 (addFp61Ext5 (pi0 2) (pi1 2)))) := by
-  have hgen : ∀ y2 : Fp61Ext5,
-      addFp61Ext5 (addFp61Ext5 (pi0 2) (pi1 2)) y2 ≠ zeroFp61Ext5 →
+      (forgeUnsignedErasureReceipt hn tagFn realm target commits piInit
+        (subFp61Ext5 oneFp61Ext5 s2)) := by
+  intro lastIdx s2
+  have hgen : ∀ yLast : Fp61Ext5,
+      addFp61Ext5 s2 yLast ≠ zeroFp61Ext5 →
       unsignedErasureVerify zeroCommit tagFn
-        (forgeUnsignedErasureReceipt tagFn realm target commits pi0 pi1 y2) := by
-    intro y2 hsum_nz
-    have h10 : (1 : Fin 3) ≠ 0 := by decide
-    have h20 : (2 : Fin 3) ≠ 0 := by decide
-    have h21 : (2 : Fin 3) ≠ 1 := by decide
-    have hk02 : (0 : Fin 4) ≠ 2 := by decide
-    have hk12 : (1 : Fin 4) ≠ 2 := by decide
-    have hk32 : (3 : Fin 4) ≠ 2 := by decide
-    refine ⟨hnonZero, hdist, ⟨?_, ?_⟩, fun _ => rfl, ?_, ?_, ?_⟩
-    · dsimp only [forgeUnsignedErasureReceipt, ext5Sum3]
-      simp only [Fin.isValue, ↓reduceIte, h10, h20, h21]
-      exact hsum_nz
-    · by_cases hp0 : pi0 2 = zeroFp61Ext5
-      · by_cases hp1 : pi1 2 = zeroFp61Ext5
-        · refine ⟨2, ?_⟩
-          dsimp only [forgeUnsignedErasureReceipt]
-          simp only [Fin.isValue, h20, h21, ↓reduceIte]
-          intro hy2
-          rw [hp0, hp1, hy2, addFp61Ext5_zero, addFp61Ext5_zero] at hsum_nz
-          exact hsum_nz rfl
-        · refine ⟨1, ?_⟩
-          dsimp only [forgeUnsignedErasureReceipt]
-          simp only [Fin.isValue, h10, ↓reduceIte]
-          exact hp1
-      · refine ⟨0, ?_⟩
+        (forgeUnsignedErasureReceipt hn tagFn realm target commits piInit yLast) := by
+    intro yLast hsum_nz
+    have hbal : ∀ (k : Fin 4), k ≠ 2 →
+        ext5Sum n (fun i => (forgeUnsignedErasureReceipt hn tagFn realm target commits piInit yLast).pi i k) =
+          zeroFp61Ext5 := by
+      intro k hk
+      unfold ext5Sum
+      rw [reconN_split lastIdx]
+      have hhead : (forgeUnsignedErasureReceipt hn tagFn realm target commits piInit yLast).pi lastIdx k =
+          negFp61Ext5 (sumExceptN n lastIdx (fun j => piInit j k)) := by
         dsimp only [forgeUnsignedErasureReceipt]
-        simp only [Fin.isValue, ↓reduceIte]
-        exact hp0
-    · dsimp only [forgeUnsignedErasureReceipt, ext5Sum3]
-      simp only [Fin.isValue, ↓reduceIte, h10, h20, h21, hk02]
-      exact addFp61Ext5_neg _
-    · dsimp only [forgeUnsignedErasureReceipt, ext5Sum3]
-      simp only [Fin.isValue, ↓reduceIte, h10, h20, h21, hk12]
-      exact addFp61Ext5_neg _
-    · dsimp only [forgeUnsignedErasureReceipt, ext5Sum3]
-      simp only [Fin.isValue, ↓reduceIte, h10, h20, h21, hk32]
-      exact addFp61Ext5_neg _
+        simp [lastIdx, hk]
+      have hrest : sumExceptN n lastIdx
+          (fun i => (forgeUnsignedErasureReceipt hn tagFn realm target commits piInit yLast).pi i k) =
+          sumExceptN n lastIdx (fun j => piInit j k) := by
+        apply sumExceptN_congr
+        intro i hi
+        dsimp only [forgeUnsignedErasureReceipt]
+        simp [lastIdx, hi]
+      rw [hhead, hrest]
+      show -(sumExceptN n lastIdx (fun j => piInit j k)) +
+        sumExceptN n lastIdx (fun j => piInit j k) = (0 : Fp61Ext5)
+      grind
+    have hsum2 : ext5Sum n
+        (fun i => (forgeUnsignedErasureReceipt hn tagFn realm target commits piInit yLast).pi i 2) =
+        addFp61Ext5 s2 yLast := by
+      unfold ext5Sum
+      rw [reconN_split lastIdx]
+      have hhead : (forgeUnsignedErasureReceipt hn tagFn realm target commits piInit yLast).pi lastIdx 2 =
+          yLast := by
+        dsimp only [forgeUnsignedErasureReceipt]
+        simp [lastIdx]
+      have hrest : sumExceptN n lastIdx
+          (fun i => (forgeUnsignedErasureReceipt hn tagFn realm target commits piInit yLast).pi i 2) = s2 := by
+        apply sumExceptN_congr
+        intro i hi
+        dsimp only [forgeUnsignedErasureReceipt]
+        simp [lastIdx, hi]
+      rw [hhead, hrest]
+      exact addFp61Ext5_comm yLast s2
+    refine ⟨hn, hnonZero, hdist, ⟨?_, ?_⟩, fun _ => rfl,
+      hbal 0 (by decide), hbal 1 (by decide), hbal 3 (by decide)⟩
+    · rw [hsum2]; exact hsum_nz
+    · apply Classical.byContradiction
+      intro hnone
+      have hall0 : ∀ i : Fin n,
+          (forgeUnsignedErasureReceipt hn tagFn realm target commits piInit yLast).pi i 2 =
+            zeroFp61Ext5 := by
+        intro i
+        apply Classical.byContradiction
+        intro hne
+        exact hnone ⟨i, hne⟩
+      have hz : ext5Sum n
+          (fun i => (forgeUnsignedErasureReceipt hn tagFn realm target commits piInit yLast).pi i 2) =
+          zeroFp61Ext5 := by
+        unfold ext5Sum
+        rw [reconN_congr hall0]
+        exact reconN_zero_fn n
+      rw [hsum2] at hz
+      exact hsum_nz hz
   refine ⟨hgen, hgen _ ?_⟩
-  show (pi0 2 + pi1 2) + (oneFp61Ext5 - (pi0 2 + pi1 2)) ≠ zeroFp61Ext5
+  show s2 + (oneFp61Ext5 - s2) ≠ zeroFp61Ext5
   rw [ext5_one_eq]
-  have h1 : (pi0 2 + pi1 2) + ((1 : Fp61Ext5) - (pi0 2 + pi1 2)) = (1 : Fp61Ext5) := by grind
+  have h1 : s2 + ((1 : Fp61Ext5) - s2) = (1 : Fp61Ext5) := by grind
   rw [h1, ← ext5_one_eq]
   exact oneFp61Ext5_ne_zero
 
 end UnsignedForgery
 
-/-! ## 3. Ideal additive model: 1-of-3 honest deletion Information-Theoretic Unrecoverability & RAM-Snapshot Boundaries -/
+/-! ## 3. Ideal `N`-of-`N` Additive Model: `(N - 1)`-Corrupt Honest Deletion IT Unrecoverability & Zero-Sum Refresh -/
 
 section GenericRingErasure
 
 variable {R : Type} [CommRing R]
 
-/-- View of corrupt custodians `h + 1` and `h + 2` who also obtain a post-erasure snapshot of
-    honest custodian `h`, for pre-revocation live shares `oldLive`, refresh `rho` and target
-    sharing `t` (`buildTwoCorruptViewR`):
-    - `snapTargetC1`, `snapTargetC2`: the corrupt target shares `t (h + 1)`, `t (h + 2)`;
-    - `snapAggC1`, `snapAggC2`: the corrupt pre-revocation live shares `oldLive (h + 1)`, `oldLive (h + 2)`;
-    - `postLive i = oldLive i - t i + rho i` for all three custodians, including honest `h`;
-    - `receiptDelta i = (postLive i - oldLive i) + t i`, which equals `rho i`, for all three custodians.
-    This is everything the two corrupt custodians hold plus honest `h`'s post-erasure state. The
-    one quantity it omits is honest `h`'s pre-erasure live share `oldLive h`
-    (see `two_corrupt_view_plus_honest_pre_share_determines_target`). -/
-structure TwoCorruptViewR (R : Type) where
-  snapTargetC1 : R
-  snapTargetC2 : R
-  snapAggC1    : R
-  snapAggC2    : R
-  postLive     : Fin 3 → R
-  receiptDelta : Fin 3 → R
-
-def buildTwoCorruptViewR (h : Fin 3) (oldLive rho t : Fin 3 → R) : TwoCorruptViewR R where
-  snapTargetC1 := t (h + 1)
-  snapTargetC2 := t (h + 2)
-  snapAggC1    := oldLive (h + 1)
-  snapAggC2    := oldLive (h + 2)
-  postLive     := fun i => oldLive i - t i + rho i
-  receiptDelta := fun i => ((oldLive i - t i + rho i) - oldLive i) + t i
-
-/-- View of a SINGLE corrupt custodian `h + 1` who additionally obtained a pre-erasure snapshot
-    of all three live shares and a post-erasure snapshot of honest custodian `h`
-    (`buildOneCorruptPrePostViewR`):
-    - `oldLive`: all three pre-revocation live shares;
-    - `snapTargetC1 = t (h + 1)`: the corrupt custodian's target share;
-    - `postLiveH = oldLive h - t h + rho h`: honest `h`'s post-revocation live share;
-    - `postLiveC1 = oldLive (h + 1) - t (h + 1) + rho (h + 1)`: the corrupt custodian's own
-      post-revocation live share;
-    - `rhoC1 = rho (h + 1)`: the corrupt custodian's own refresh share.
-    It contains everything custodian `h + 1` holds. Custodian `h + 2` is honest in this view, so
-    `t (h + 2)`, `rho (h + 2)` and `postLive (h + 2)` are not in it. This is a 1-corrupt view; the
-    view of two corrupt custodians is `TwoCorruptViewR`. -/
-structure OneCorruptPrePostViewR (R : Type) where
-  oldLive      : Fin 3 → R
-  snapTargetC1 : R
-  postLiveH    : R
-  postLiveC1   : R
-  rhoC1        : R
-
-def buildOneCorruptPrePostViewR (h : Fin 3) (oldLive rho t : Fin 3 → R) :
-    OneCorruptPrePostViewR R where
-  oldLive      := oldLive
-  snapTargetC1 := t (h + 1)
-  postLiveH    := oldLive h - t h + rho h
-  postLiveC1   := oldLive (h + 1) - t (h + 1) + rho (h + 1)
-  rhoC1        := rho (h + 1)
-
-/-- Zero-sum refresh vector determined by `(rhoH, rhoC1)` with `rho (h + 2) = -(rhoH + rhoC1)`. -/
-def zeroSumFromPairR (h : Fin 3) (rhoH rhoC1 : R) : Fin 3 → R :=
+/-- Embed `(n - 1)` values on `{i : Fin n | i ≠ h}` into `Fin n → R` with `0` at `h`. -/
+def expandCorrupt {n : Nat} (h : Fin n) (w : Fin (n - 1) → R) : Fin n → R :=
   fun i =>
-    if i = h then rhoH
-    else if i = h + 1 then rhoC1
-    else -(rhoH + rhoC1)
+    if hlt : i.val < h.val then
+      w ⟨i.val, by have := h.isLt; omega⟩
+    else if hgt : h.val < i.val then
+      w ⟨i.val - 1, by have := i.isLt; omega⟩
+    else
+      0
 
-def retargetSharingR (h : Fin 3) (tgt tgt' : R) (t : Fin 3 → R) : Fin 3 → R :=
+/-- Position of `h ≠ hPeer` inside the `(n - 1)`-element index list skipping `hPeer`. -/
+def slotOfOther {n : Nat} (hPeer h : Fin n) (hne : hPeer ≠ h) : Fin (n - 1) :=
+  if hlt : h.val < hPeer.val then
+    ⟨h.val, by have := hPeer.isLt; omega⟩
+  else
+    ⟨h.val - 1, by
+      have := h.isLt
+      have hval_ne : hPeer.val ≠ h.val := fun hv => hne (Fin.ext hv)
+      omega⟩
+
+/-- Shift coordinate `s : Fin k` of `w` by `delta`. -/
+def shiftSlot {k : Nat} (s : Fin k) (delta : R) (w : Fin k → R) : Fin k → R :=
+  fun j => if j = s then w j + delta else w j
+
+private theorem expandCorrupt_at_self {n : Nat} (h : Fin n) (w : Fin (n - 1) → R) :
+    expandCorrupt h w h = 0 := by
+  unfold expandCorrupt
+  simp
+
+private theorem expandCorrupt_shiftSlot_at_target {n : Nat} {hPeer h : Fin n} (hne : hPeer ≠ h)
+    (delta : R) (w : Fin (n - 1) → R) :
+    expandCorrupt hPeer (shiftSlot (slotOfOther hPeer h hne) delta w) h =
+      expandCorrupt hPeer w h + delta := by
+  have hp_ne : hPeer.val ≠ h.val := fun hv => hne (Fin.ext hv)
+  unfold expandCorrupt slotOfOther shiftSlot
+  by_cases hlt : h.val < hPeer.val
+  · simp [hlt]
+  · have hgt : hPeer.val < h.val := by omega
+    simp [hlt, hgt]
+
+private theorem expandCorrupt_shiftSlot_at_other {n : Nat} {hPeer h : Fin n} (hne : hPeer ≠ h)
+    (delta : R) (w : Fin (n - 1) → R) {i : Fin n} (hi_h : i ≠ h) (hi_p : i ≠ hPeer) :
+    expandCorrupt hPeer (shiftSlot (slotOfOther hPeer h hne) delta w) i =
+      expandCorrupt hPeer w i := by
+  have hi_h_val : i.val ≠ h.val := fun hv => hi_h (Fin.ext hv)
+  have hi_p_val : i.val ≠ hPeer.val := fun hv => hi_p (Fin.ext hv)
+  have hp_h_val : hPeer.val ≠ h.val := fun hv => hne (Fin.ext hv)
+  unfold expandCorrupt slotOfOther shiftSlot
+  by_cases ilt : i.val < hPeer.val
+  · by_cases hlt : h.val < hPeer.val
+    · have hne_fin : (⟨i.val, by have := hPeer.isLt; omega⟩ : Fin (n - 1)) ≠
+          ⟨h.val, by have := hPeer.isLt; omega⟩ := by
+        intro he; exact hi_h_val (congrArg (fun z : Fin (n - 1) => z.val) he)
+      simp [ilt, hlt, hne_fin]
+    · have hne_fin : (⟨i.val, by have := hPeer.isLt; omega⟩ : Fin (n - 1)) ≠
+          ⟨h.val - 1, by have := h.isLt; omega⟩ := by
+        intro he; have hv := congrArg (fun z : Fin (n - 1) => z.val) he; dsimp at hv; omega
+      simp [ilt, hlt, hne_fin]
+  · have igt : hPeer.val < i.val := by omega
+    by_cases hlt : h.val < hPeer.val
+    · have hne_fin : (⟨i.val - 1, by have := i.isLt; omega⟩ : Fin (n - 1)) ≠
+          ⟨h.val, by have := hPeer.isLt; omega⟩ := by
+        intro he; have hv := congrArg (fun z : Fin (n - 1) => z.val) he; dsimp at hv; omega
+      simp [ilt, igt, hlt, hne_fin]
+    · have hne_fin : (⟨i.val - 1, by have := i.isLt; omega⟩ : Fin (n - 1)) ≠
+          ⟨h.val - 1, by have := h.isLt; omega⟩ := by
+        intro he; have hv := congrArg (fun z : Fin (n - 1) => z.val) he; dsimp at hv; omega
+      simp [ilt, igt, hlt, hne_fin]
+
+/-- View of all `n - 1` colluding corrupt custodians `{i : Fin n | i ≠ h}` who also obtain a
+    post-erasure snapshot of honest custodian `h` (`buildCorruptExceptOneViewR`):
+    - `snapTargetCorrupt`: `t i` for every corrupt `i ≠ h` (`0` at `i = h`, omitting `t h`);
+    - `snapAggCorrupt`: `oldLive i` for every corrupt `i ≠ h` (`0` at `i = h`, omitting `oldLive h`);
+    - `postLive i = oldLive i - t i + rho i` for all `n` custodians (including honest `h`);
+    - `receiptDelta i = (postLive i - oldLive i) + t i` (`= rho i`) for all `n` custodians.
+    The ONLY quantity omitted from this `(n - 1)`-corrupt view is honest `h`'s pre-erasure
+    live share `oldLive h`. -/
+structure CorruptExceptOneViewR (n : Nat) (R : Type) where
+  snapTargetCorrupt : Fin n → R
+  snapAggCorrupt    : Fin n → R
+  postLive          : Fin n → R
+  receiptDelta      : Fin n → R
+
+def buildCorruptExceptOneViewR {n : Nat} (h : Fin n) (oldLive rho t : Fin n → R) :
+    CorruptExceptOneViewR n R where
+  snapTargetCorrupt := fun i => if i = h then 0 else t i
+  snapAggCorrupt    := fun i => if i = h then 0 else oldLive i
+  postLive          := fun i => oldLive i - t i + rho i
+  receiptDelta      := fun i => ((oldLive i - t i + rho i) - oldLive i) + t i
+
+/-- View of `n - 2` colluding corrupt custodians `{i : Fin n | i ≠ h ∧ i ≠ hPeer}` (`0` corrupt at
+    `n = 2`, `1` corrupt at `n = 3`, `n - 2` in general) who additionally obtained a pre-erasure
+    snapshot of ALL `n` live shares `oldLive` and honest `h`'s post-revocation share `postLiveH`,
+    while honest `hPeer` (`hPeer ≠ h`) keeps `(t hPeer, rho hPeer, postLive hPeer)` unobserved. -/
+structure PrePostCorruptExceptTwoViewR (n : Nat) (R : Type) where
+  oldLive           : Fin n → R
+  snapTargetCorrupt : Fin n → R
+  postLiveH         : R
+  postLiveCorrupt   : Fin n → R
+  rhoCorrupt        : Fin n → R
+
+def buildPrePostCorruptExceptTwoViewR {n : Nat} (h hPeer : Fin n) (oldLive rho t : Fin n → R) :
+    PrePostCorruptExceptTwoViewR n R where
+  oldLive           := oldLive
+  snapTargetCorrupt := fun i => if i = h ∨ i = hPeer then 0 else t i
+  postLiveH         := oldLive h - t h + rho h
+  postLiveCorrupt   := fun i => if i = h ∨ i = hPeer then 0 else oldLive i - t i + rho i
+  rhoCorrupt        := fun i => if i = h ∨ i = hPeer then 0 else rho i
+
+/-- Zero-sum refresh vector on `Fin n` parameterized by the `n - 1` refresh shares `free` at
+    `{i : Fin n | i ≠ hPeer}`, setting `rho hPeer := - ∑_{i ≠ hPeer} rho i`. -/
+def zeroSumFromFreeR {n : Nat} (hPeer : Fin n) (free : Fin (n - 1) → R) : Fin n → R :=
+  let u := expandCorrupt hPeer free
+  fun i => if i = hPeer then - sumExceptN n hPeer u else u i
+
+def retargetSharingR {n : Nat} (h : Fin n) (tgt tgt' : R) (t : Fin n → R) : Fin n → R :=
   fun i => if i = h then t h + (tgt' - tgt) else t i
 
 /-- Shift honest custodian `h`'s unobserved pre-revocation live share `oldLive h` by `tgt' - tgt`
-    (keeping corrupt shares `oldLive (h + 1), oldLive (h + 2)` and post-revocation `oldLive - t` fixed). -/
-def retargetOldLiveR (h : Fin 3) (tgt tgt' : R) (oldLive : Fin 3 → R) : Fin 3 → R :=
+    (keeping all `n - 1` corrupt shares `oldLive i` (`i ≠ h`) and `oldLive - t` fixed). -/
+def retargetOldLiveR {n : Nat} (h : Fin n) (tgt tgt' : R) (oldLive : Fin n → R) : Fin n → R :=
   fun i => if i = h then oldLive h + (tgt' - tgt) else oldLive i
 
-def sharingFromCorruptPairR (h : Fin 3) (tgt u1 u2 : R) : Fin 3 → R :=
-  fun i =>
-    if i = h then tgt - u1 - u2
-    else if i = h + 1 then u1
-    else u2
+/-- `n`-of-`n` additive sharing of `tgt` dealt from corrupt share vector `u` on `{i ≠ h}`, setting
+    the single honest share `t h := tgt - ∑_{i ≠ h} u i`. -/
+def sharingFromCorruptR {n : Nat} (h : Fin n) (tgt : R) (u : Fin n → R) : Fin n → R :=
+  fun i => if i = h then tgt - sumExceptN n h u else u i
 
-private theorem fin3_add1_ne (h : Fin 3) : h + 1 ≠ h := by
-  revert h; decide
-
-private theorem fin3_add2_ne (h : Fin 3) : h + 2 ≠ h := by
-  revert h; decide
-
-private theorem fin3_add2_ne_add1 (h : Fin 3) : h + 2 ≠ h + 1 := by
-  revert h; decide
-
-private theorem fin3_sum_perm_ring (h : Fin 3) (f : Fin 3 → R) :
-    recon f = f h + f (h + 1) + f (h + 2) := by
-  unfold recon
-  match h with
-  | ⟨0, _⟩ => rfl
-  | ⟨1, _⟩ => show f 0 + f 1 + f 2 = f 1 + f 2 + f 0; grind
-  | ⟨2, _⟩ => show f 0 + f 1 + f 2 = f 2 + f 0 + f 1; grind
-
-private theorem recon_dealt (h : Fin 3) (tgt u1 u2 : R) :
-    recon (sharingFromCorruptPairR h tgt u1 u2) = tgt := by
-  rw [fin3_sum_perm_ring h]
-  unfold sharingFromCorruptPairR
-  simp only [↓reduceIte, fin3_add1_ne h, fin3_add2_ne h, fin3_add2_ne_add1 h]
+private theorem reconN_dealt {n : Nat} (h : Fin n) (tgt : R) (u : Fin n → R) :
+    reconN n (sharingFromCorruptR h tgt u) = tgt := by
+  rw [reconN_split h]
+  have hhead : sharingFromCorruptR h tgt u h = tgt - sumExceptN n h u := by
+    unfold sharingFromCorruptR; simp
+  have hrest : sumExceptN n h (sharingFromCorruptR h tgt u) = sumExceptN n h u := by
+    apply sumExceptN_congr
+    intro i hi
+    unfold sharingFromCorruptR; simp [hi]
+  rw [hhead, hrest]
   grind
 
-theorem recon_zeroSumFromPairR (h : Fin 3) (rhoH rhoC1 : R) :
-    recon (zeroSumFromPairR h rhoH rhoC1) = 0 := by
-  rw [fin3_sum_perm_ring h]
-  unfold zeroSumFromPairR
-  simp only [↓reduceIte, fin3_add1_ne h, fin3_add2_ne h, fin3_add2_ne_add1 h]
+theorem reconN_zeroSumFromFreeR {n : Nat} (hPeer : Fin n) (free : Fin (n - 1) → R) :
+    reconN n (zeroSumFromFreeR hPeer free) = 0 := by
+  rw [reconN_split hPeer]
+  have hhead : zeroSumFromFreeR hPeer free hPeer = - sumExceptN n hPeer (expandCorrupt hPeer free) := by
+    unfold zeroSumFromFreeR; simp
+  have hrest : sumExceptN n hPeer (zeroSumFromFreeR hPeer free) =
+      sumExceptN n hPeer (expandCorrupt hPeer free) := by
+    apply sumExceptN_congr
+    intro i hi
+    unfold zeroSumFromFreeR; simp [hi]
+  rw [hhead, hrest]
   grind
 
 /-- **Refresh Necessity (`no_refresh_leaks_honest_target_share`)**:
     With `rho = 0`, `postLive i = oldLive i - t i`, so `oldLive i - postLive i = t i` for every
-    custodian. In particular the 1-corrupt view `sv` yields honest `h`'s erased share as
-    `sv.oldLive h - sv.postLiveH = t h`, a second corrupt custodian's share `v.snapTargetC2`
-    completes it to `recon t`, and two sharings that differ at `h` give different `postLive h`. -/
-theorem no_refresh_leaks_honest_target_share (h : Fin 3) (oldLive t : Fin 3 → R) :
-    let zeroRho : Fin 3 → R := fun _ => 0
-    let v := buildTwoCorruptViewR h oldLive zeroRho t
-    let sv := buildOneCorruptPrePostViewR h oldLive zeroRho t
-    (∀ i : Fin 3, oldLive i - v.postLive i = t i) ∧
+    custodian `i : Fin n`. In particular `sv.oldLive h - sv.postLiveH = t h`, adding the corrupt
+    target shares completes `reconN n t`, and any `t' h ≠ t h` yields a distinct `postLive h`. -/
+theorem no_refresh_leaks_honest_target_share {n : Nat} (h hPeer : Fin n) (oldLive t : Fin n → R) :
+    let zeroRho : Fin n → R := fun _ => 0
+    let v := buildCorruptExceptOneViewR h oldLive zeroRho t
+    let sv := buildPrePostCorruptExceptTwoViewR h hPeer oldLive zeroRho t
+    (∀ i : Fin n, oldLive i - v.postLive i = t i) ∧
     (sv.oldLive h - sv.postLiveH = t h) ∧
-    ((sv.oldLive h - sv.postLiveH) + sv.snapTargetC1 + v.snapTargetC2 = recon t) ∧
-    (∀ t' : Fin 3 → R, t' h ≠ t h →
-      (buildTwoCorruptViewR h oldLive zeroRho t').postLive h ≠ v.postLive h) := by
+    ((sv.oldLive h - sv.postLiveH) + sumExceptN n h v.snapTargetCorrupt = reconN n t) ∧
+    (∀ t' : Fin n → R, t' h ≠ t h →
+      (buildCorruptExceptOneViewR h oldLive zeroRho t').postLive h ≠ v.postLive h) := by
   intro zeroRho v sv
   refine ⟨?_, ?_, ?_, ?_⟩
   · intro i
-    dsimp only [v, buildTwoCorruptViewR, zeroRho]
+    dsimp only [v, buildCorruptExceptOneViewR, zeroRho]
     grind
-  · dsimp only [sv, buildOneCorruptPrePostViewR, zeroRho]
+  · dsimp only [sv, buildPrePostCorruptExceptTwoViewR, zeroRho]
     grind
-  · rw [fin3_sum_perm_ring h]
-    dsimp only [sv, v, buildOneCorruptPrePostViewR, buildTwoCorruptViewR, zeroRho]
+  · rw [reconN_split h t]
+    have hsnap : sumExceptN n h v.snapTargetCorrupt = sumExceptN n h t := by
+      apply sumExceptN_congr
+      intro i hi
+      dsimp only [v, buildCorruptExceptOneViewR]
+      simp [hi]
+    rw [hsnap]
+    dsimp only [sv, buildPrePostCorruptExceptTwoViewR, zeroRho]
     grind
   · intro t' hne heq
-    dsimp only [v, buildTwoCorruptViewR, zeroRho] at heq
+    dsimp only [v, buildCorruptExceptOneViewR, zeroRho] at heq
     apply hne
     grind
 
-/-- **Honest Pre+Post Full-Aggregate Boundary (`all_three_pre_and_post_determine_target`)**:
-    For EVERY zero-sum refresh `rho` (`recon rho = 0`), an observer who simultaneously obtains ALL
-    THREE pre-revocation shares (`recon oldLive`) AND ALL THREE post-revocation shares
-    (`recon postLive`) always recovers `recon oldLive - recon postLive = recon t` (the public
-    difference between the pre- and post-unlearning model weights). -/
-theorem all_three_pre_and_post_determine_target (h : Fin 3) (oldLive rho t : Fin 3 → R)
-    (hρ : recon rho = 0) :
-    recon oldLive - recon (buildTwoCorruptViewR h oldLive rho t).postLive = recon t := by
-  unfold buildTwoCorruptViewR
-  unfold recon at hρ ⊢
-  dsimp only
+/-- **Honest Pre+Post Full-Aggregate Boundary (`all_pre_and_post_determine_target`)**:
+    For EVERY zero-sum refresh `rho` (`reconN n rho = 0`), an observer who simultaneously obtains
+    ALL `n` pre-revocation shares AND ALL `n` post-revocation shares always recovers
+    `reconN n oldLive - reconN n postLive = reconN n t`. -/
+theorem all_pre_and_post_determine_target {n : Nat} (h : Fin n) (oldLive rho t : Fin n → R)
+    (hρ : reconN n rho = 0) :
+    reconN n oldLive - reconN n (buildCorruptExceptOneViewR h oldLive rho t).postLive = reconN n t := by
+  have hpost : reconN n (buildCorruptExceptOneViewR h oldLive rho t).postLive =
+      (reconN n oldLive - reconN n t) + reconN n rho := by
+    dsimp only [buildCorruptExceptOneViewR]
+    rw [reconN_add, reconN_sub]
+  rw [hpost, hρ]
   grind
 
-/-- Refresh re-randomization of the 1-corrupt view: if `t1` and `t2` agree on the corrupt share
-    `t (h + 1)`, then shifting honest `h`'s refresh share `rhoH ↦ rhoH + (t2 h - t1 h)` (the
-    compensation lands in the unobserved honest share `rho (h + 2)`, keeping `recon rho = 0`) maps
-    `buildOneCorruptPrePostViewR` under `t2` onto `buildOneCorruptPrePostViewR` under `t1`.
-    `t1 (h + 2)` and `t2 (h + 2)` are unconstrained. -/
-theorem oneCorruptPrePostViewR_refresh_bijection
-    (h : Fin 3) (oldLive t1 t2 : Fin 3 → R)
-    (hc1 : t1 (h + 1) = t2 (h + 1))
-    (rhoH rhoC1 : R) :
-    buildOneCorruptPrePostViewR h oldLive (zeroSumFromPairR h (rhoH + (t2 h - t1 h)) rhoC1) t2 =
-      buildOneCorruptPrePostViewR h oldLive (zeroSumFromPairR h rhoH rhoC1) t1 := by
-  have h1ne := fin3_add1_ne h
-  unfold buildOneCorruptPrePostViewR zeroSumFromPairR
-  simp only [↓reduceIte, h1ne]
-  rw [← hc1]
+/-- Refresh re-randomization of the `(n - 2)`-corrupt pre+post view (`2 ≤ n`, honest `h ≠ hPeer`):
+    if `t1` and `t2` agree on all `n - 2` corrupt custodians `i ∉ {h, hPeer}`, shifting honest `h`'s
+    refresh slot by `t2 h - t1 h` (whose zero-sum compensation lands in unobserved honest `rho hPeer`)
+    maps `buildPrePostCorruptExceptTwoViewR` under `t2` identically onto `t1`. -/
+theorem prePostCorruptExceptTwoViewR_refresh_bijection {n : Nat}
+    (h hPeer : Fin n) (hne : hPeer ≠ h) (oldLive t1 t2 : Fin n → R)
+    (hc : ∀ i : Fin n, i ≠ h → i ≠ hPeer → t1 i = t2 i)
+    (free : Fin (n - 1) → R) :
+    buildPrePostCorruptExceptTwoViewR h hPeer oldLive
+        (zeroSumFromFreeR hPeer (shiftSlot (slotOfOther hPeer h hne) (t2 h - t1 h) free)) t2 =
+      buildPrePostCorruptExceptTwoViewR h hPeer oldLive (zeroSumFromFreeR hPeer free) t1 := by
+  have hh_ne_p : h ≠ hPeer := fun he => hne he.symm
+  have hrho_h : zeroSumFromFreeR hPeer (shiftSlot (slotOfOther hPeer h hne) (t2 h - t1 h) free) h =
+      zeroSumFromFreeR hPeer free h + (t2 h - t1 h) := by
+    unfold zeroSumFromFreeR
+    simp only [hh_ne_p, ↓reduceIte]
+    exact expandCorrupt_shiftSlot_at_target hne (t2 h - t1 h) free
+  have hrho_other : ∀ i : Fin n, i ≠ h → i ≠ hPeer →
+      zeroSumFromFreeR hPeer (shiftSlot (slotOfOther hPeer h hne) (t2 h - t1 h) free) i =
+        zeroSumFromFreeR hPeer free i := by
+    intro i hi_h hi_p
+    unfold zeroSumFromFreeR
+    simp only [hi_p, ↓reduceIte]
+    exact expandCorrupt_shiftSlot_at_other hne (t2 h - t1 h) free hi_h hi_p
+  unfold buildPrePostCorruptExceptTwoViewR
   congr 1
-  grind
+  · funext i
+    by_cases h1 : i = h
+    · simp [h1]
+    · by_cases h2 : i = hPeer
+      · simp [h2]
+      · simp [h1, h2, hc i h1 h2]
+  · rw [hrho_h]; grind
+  · funext i
+    by_cases h1 : i = h
+    · simp [h1]
+    · by_cases h2 : i = hPeer
+      · simp [h2]
+      · simp [h1, h2, hc i h1 h2, hrho_other i h1 h2]
+  · funext i
+    by_cases h1 : i = h
+    · simp [h1]
+    · by_cases h2 : i = hPeer
+      · simp [h2]
+      · simp [h1, h2, hrho_other i h1 h2]
 
-/-- **Tightness of the 1-corrupt statement
-    (`one_corrupt_view_plus_third_post_share_determines_target_sum`)**:
-    for every zero-sum refresh, the 1-corrupt view `sv` together with the third post-revocation
-    live share `postLive (h + 2) = oldLive (h + 2) - t (h + 2) + rho (h + 2)` determines the erased
-    target: `recon sv.oldLive - (sv.postLiveH + sv.postLiveC1 + postLive (h + 2)) = recon t`. -/
-theorem one_corrupt_view_plus_third_post_share_determines_target_sum
-    (h : Fin 3) (oldLive rho t : Fin 3 → R) (hρ : recon rho = 0) :
-    let sv := buildOneCorruptPrePostViewR h oldLive rho t
-    recon sv.oldLive -
-        (sv.postLiveH + sv.postLiveC1 + (oldLive (h + 2) - t (h + 2) + rho (h + 2))) =
-      recon t := by
+/-- **Tightness of the `(n - 2)`-corrupt refresh hiding statement
+    (`corrupt_except_two_view_plus_peer_post_share_determines_target_sum`)**:
+    for every zero-sum refresh (`reconN n rho = 0`), `PrePostCorruptExceptTwoViewR` together with
+    the single unobserved honest post-revocation share `postLive hPeer` determines `reconN n t`. -/
+theorem corrupt_except_two_view_plus_peer_post_share_determines_target_sum {n : Nat}
+    (h hPeer : Fin n) (hne : hPeer ≠ h) (oldLive rho t : Fin n → R) (hρ : reconN n rho = 0) :
+    let sv := buildPrePostCorruptExceptTwoViewR h hPeer oldLive rho t
+    reconN n sv.oldLive -
+        (sv.postLiveH + (oldLive hPeer - t hPeer + rho hPeer) +
+          sumExceptTwoN n h hPeer sv.postLiveCorrupt) =
+      reconN n t := by
   intro sv
-  rw [fin3_sum_perm_ring h rho] at hρ
-  rw [fin3_sum_perm_ring h sv.oldLive, fin3_sum_perm_ring h t]
-  dsimp only [sv, buildOneCorruptPrePostViewR]
+  have hpost_eq : sv.postLiveH + (oldLive hPeer - t hPeer + rho hPeer) +
+      sumExceptTwoN n h hPeer sv.postLiveCorrupt =
+      reconN n (fun i => oldLive i - t i + rho i) := by
+    rw [reconN_split_two hne (fun i => oldLive i - t i + rho i)]
+    have hrest : sumExceptTwoN n h hPeer sv.postLiveCorrupt =
+        sumExceptTwoN n h hPeer (fun i => oldLive i - t i + rho i) := by
+      apply sumExceptTwoN_congr
+      intro i h1 h2
+      dsimp only [sv, buildPrePostCorruptExceptTwoViewR]
+      simp [h1, h2]
+    rw [hrest]
+    dsimp only [sv, buildPrePostCorruptExceptTwoViewR]
+  rw [hpost_eq, reconN_add, reconN_sub, hρ]
+  dsimp only [sv, buildPrePostCorruptExceptTwoViewR]
   grind
 
-/-- **Refresh does not protect against two corrupt custodians who hold `oldLive h`
-    (`two_corrupt_view_plus_honest_pre_share_determines_target`)**:
-    for EVERY refresh `rho` (zero-sum or not), the 2-corrupt view `v` together with honest `h`'s
-    pre-erasure live share `oldLive h` yields honest `h`'s erased target share as
-    `oldLive h - v.postLive h + v.receiptDelta h = t h`, and with the corrupt target shares the
-    whole erased target `recon t`. Security against two corrupt custodians therefore rests on
-    honest `h` having deleted `oldLive h` before its state is exposed. -/
-theorem two_corrupt_view_plus_honest_pre_share_determines_target
-    (h : Fin 3) (oldLive rho t : Fin 3 → R) :
-    let v := buildTwoCorruptViewR h oldLive rho t
+/-- **Refresh does not protect against `n - 1` corrupt custodians who also obtain `oldLive h`
+    (`corrupt_except_one_view_plus_honest_pre_share_determines_target`)**:
+    for EVERY refresh `rho` (zero-sum or not), `CorruptExceptOneViewR` together with honest `h`'s
+    pre-erasure live share `oldLive h` yields `t h = oldLive h - v.postLive h + v.receiptDelta h`
+    and `reconN n t`. Security against `n - 1` corrupt custodians rests on honest `h` having
+    overwritten `oldLive h`. -/
+theorem corrupt_except_one_view_plus_honest_pre_share_determines_target {n : Nat}
+    (h : Fin n) (oldLive rho t : Fin n → R) :
+    let v := buildCorruptExceptOneViewR h oldLive rho t
     (oldLive h - v.postLive h + v.receiptDelta h = t h) ∧
-    ((oldLive h - v.postLive h + v.receiptDelta h) + v.snapTargetC1 + v.snapTargetC2 = recon t) := by
+    ((oldLive h - v.postLive h + v.receiptDelta h) + sumExceptN n h v.snapTargetCorrupt = reconN n t) := by
   intro v
   refine ⟨?_, ?_⟩
-  · dsimp only [v, buildTwoCorruptViewR]
+  · dsimp only [v, buildCorruptExceptOneViewR]
     grind
-  · rw [fin3_sum_perm_ring h t]
-    dsimp only [v, buildTwoCorruptViewR]
+  · rw [reconN_split h t]
+    have hsnap : sumExceptN n h v.snapTargetCorrupt = sumExceptN n h t := by
+      apply sumExceptN_congr
+      intro i hi
+      dsimp only [v, buildCorruptExceptOneViewR]
+      simp [hi]
+    rw [hsnap]
+    dsimp only [v, buildCorruptExceptOneViewR]
     grind
 
-/-- The full 2-corrupt view, when the live shares are `oldLive i = rest i + t i` and `t` is the
-    sharing of `tgt` with corrupt shares `(u1, u2)`, written out: it is a function of
-    `(rest, rho, u1, u2)` only. -/
-theorem twoCorruptViewR_of_dealt_sharing (h : Fin 3) (rest rho : Fin 3 → R) (tgt u1 u2 : R) :
-    buildTwoCorruptViewR h (fun i => rest i + sharingFromCorruptPairR h tgt u1 u2 i) rho
-        (sharingFromCorruptPairR h tgt u1 u2) =
-      { snapTargetC1 := u1
-        snapTargetC2 := u2
-        snapAggC1    := rest (h + 1) + u1
-        snapAggC2    := rest (h + 2) + u2
-        postLive     := fun i => rest i + rho i
-        receiptDelta := rho } := by
-  have h1ne := fin3_add1_ne h
-  have h2ne := fin3_add2_ne h
-  have h21ne := fin3_add2_ne_add1 h
-  unfold buildTwoCorruptViewR sharingFromCorruptPairR
-  simp only [h1ne, h2ne, h21ne, ↓reduceIte]
-  congr 1 <;> funext i <;> grind
+/-- When `oldLive i = rest i + t i` and `t = sharingFromCorruptR h tgt u`, the `(n - 1)`-corrupt
+    view is a function of `(rest, rho, u|_{i ≠ h})` alone, completely independent of `tgt`. -/
+theorem corruptExceptOneViewR_of_dealt_sharing {n : Nat} (h : Fin n)
+    (rest rho u : Fin n → R) (tgt : R) :
+    buildCorruptExceptOneViewR h (fun i => rest i + sharingFromCorruptR h tgt u i) rho
+        (sharingFromCorruptR h tgt u) =
+      { snapTargetCorrupt := fun i => if i = h then 0 else u i
+        snapAggCorrupt    := fun i => if i = h then 0 else rest i + u i
+        postLive          := fun i => rest i + rho i
+        receiptDelta      := rho } := by
+  unfold buildCorruptExceptOneViewR sharingFromCorruptR
+  congr 1
+  · funext i; by_cases hi : i = h <;> simp [hi]
+  · funext i; by_cases hi : i = h <;> simp [hi]
+  · funext i; by_cases hi : i = h <;> simp [hi] <;> grind
+  · funext i; by_cases hi : i = h <;> simp [hi] <;> grind
 
-theorem generic_one_honest_erasure_algebra
-    (h : Fin 3) (oldLive rho : Fin 3 → R) (hρ : recon rho = 0) (tgt tgt' : R) :
-    (∀ t : Fin 3 → R, recon (buildTwoCorruptViewR h oldLive rho t).postLive = recon oldLive - recon t) ∧
-    (∀ t : Fin 3 → R,
+theorem generic_one_honest_erasure_algebra {n : Nat}
+    (h : Fin n) (oldLive rho : Fin n → R) (hρ : reconN n rho = 0) (tgt tgt' : R) :
+    (∀ t : Fin n → R, reconN n (buildCorruptExceptOneViewR h oldLive rho t).postLive =
+      reconN n oldLive - reconN n t) ∧
+    (∀ t : Fin n → R,
       retargetSharingR h tgt' tgt (retargetSharingR h tgt tgt' t) = t ∧
       retargetOldLiveR h tgt' tgt (retargetOldLiveR h tgt tgt' oldLive) = oldLive ∧
-      (recon t = tgt → recon (retargetSharingR h tgt tgt' t) = tgt') ∧
-      buildTwoCorruptViewR h (retargetOldLiveR h tgt tgt' oldLive) rho (retargetSharingR h tgt tgt' t) =
-        buildTwoCorruptViewR h oldLive rho t) ∧
-    (∀ (u1 u2 : R),
-      recon (sharingFromCorruptPairR h tgt u1 u2) = tgt ∧
-      buildTwoCorruptViewR h (retargetOldLiveR h tgt tgt' oldLive) rho (sharingFromCorruptPairR h tgt' u1 u2) =
-        buildTwoCorruptViewR h oldLive rho (sharingFromCorruptPairR h tgt u1 u2)) ∧
-    (∀ u1 u2 cand : R,
-      (cand - u1 - u2) + u1 + u2 = cand ∧
-      ∀ th : R, th + u1 + u2 = cand → th = cand - u1 - u2) := by
-  have h1ne := fin3_add1_ne h
-  have h2ne := fin3_add2_ne h
-  have h21ne := fin3_add2_ne_add1 h
+      (reconN n t = tgt → reconN n (retargetSharingR h tgt tgt' t) = tgt') ∧
+      buildCorruptExceptOneViewR h (retargetOldLiveR h tgt tgt' oldLive) rho
+          (retargetSharingR h tgt tgt' t) =
+        buildCorruptExceptOneViewR h oldLive rho t) ∧
+    (∀ u : Fin n → R,
+      reconN n (sharingFromCorruptR h tgt u) = tgt ∧
+      buildCorruptExceptOneViewR h (retargetOldLiveR h tgt tgt' oldLive) rho
+          (sharingFromCorruptR h tgt' u) =
+        buildCorruptExceptOneViewR h oldLive rho (sharingFromCorruptR h tgt u)) ∧
+    (∀ (corruptSum cand : R),
+      (cand - corruptSum) + corruptSum = cand ∧
+      ∀ th : R, th + corruptSum = cand → th = cand - corruptSum) := by
   refine ⟨?_, ?_, ?_, ?_⟩
   · intro t
-    unfold buildTwoCorruptViewR
-    unfold recon at hρ ⊢
-    dsimp only
+    dsimp only [buildCorruptExceptOneViewR]
+    rw [reconN_add, reconN_sub, hρ]
     grind
   · intro t
     refine ⟨?_, ?_, ?_, ?_⟩
-    · funext i
-      unfold retargetSharingR
-      by_cases hi : i = h <;> simp only [hi, ↓reduceIte] <;> grind
-    · funext i
-      unfold retargetOldLiveR
-      by_cases hi : i = h <;> simp only [hi, ↓reduceIte] <;> grind
+    · funext i; unfold retargetSharingR; by_cases hi : i = h <;> simp [hi] <;> grind
+    · funext i; unfold retargetOldLiveR; by_cases hi : i = h <;> simp [hi] <;> grind
     · intro ht
-      rw [fin3_sum_perm_ring h] at ht ⊢
-      unfold retargetSharingR
-      simp only [↓reduceIte, h1ne, h2ne]
+      rw [reconN_split h] at ht ⊢
+      have hhead : retargetSharingR h tgt tgt' t h = t h + (tgt' - tgt) := by
+        unfold retargetSharingR; simp
+      have hrest : sumExceptN n h (retargetSharingR h tgt tgt' t) = sumExceptN n h t := by
+        apply sumExceptN_congr
+        intro i hi; unfold retargetSharingR; simp [hi]
+      rw [hhead, hrest]
       grind
-    · unfold buildTwoCorruptViewR retargetOldLiveR retargetSharingR
-      simp only [h1ne, h2ne, ↓reduceIte]
+    · unfold buildCorruptExceptOneViewR retargetOldLiveR retargetSharingR
       congr 1
-      · funext i; by_cases hi : i = h <;> simp only [hi, ↓reduceIte] <;> grind
-      · funext i; by_cases hi : i = h <;> simp only [hi, ↓reduceIte] <;> grind
-  · intro u1 u2
-    refine ⟨recon_dealt h tgt u1 u2, ?_⟩
-    unfold buildTwoCorruptViewR retargetOldLiveR sharingFromCorruptPairR
-    simp only [h1ne, h2ne, h21ne, ↓reduceIte]
+      · funext i; by_cases hi : i = h <;> simp [hi]
+      · funext i; by_cases hi : i = h <;> simp [hi]
+      · funext i; by_cases hi : i = h <;> simp [hi] <;> grind
+      · funext i; by_cases hi : i = h <;> simp [hi] <;> grind
+  · intro u
+    refine ⟨reconN_dealt h tgt u, ?_⟩
+    unfold buildCorruptExceptOneViewR retargetOldLiveR sharingFromCorruptR
     congr 1
-    · funext i
-      by_cases hi : i = h
-      · simp only [hi, ↓reduceIte]; grind
-      · by_cases hi1 : i = h + 1 <;> simp only [hi, hi1, ↓reduceIte] <;> grind
-    · funext i
-      by_cases hi : i = h
-      · simp only [hi, ↓reduceIte]; grind
-      · by_cases hi1 : i = h + 1 <;> simp only [hi, hi1, ↓reduceIte] <;> grind
-  · intro u1 u2 cand
+    · funext i; by_cases hi : i = h <;> simp [hi]
+    · funext i; by_cases hi : i = h <;> simp [hi]
+    · funext i; by_cases hi : i = h <;> simp [hi] <;> grind
+    · funext i; by_cases hi : i = h <;> simp [hi] <;> grind
+  · intro corruptSum cand
     exact ⟨by grind, fun th hth => by grind⟩
 
 end GenericRingErasure
@@ -1548,28 +1853,30 @@ section HonestDeletionUnrecoverability
 
 local instance fp61CommRing : CommRing Fp61 := SilentPcg.toCommRing fp61Field
 
-abbrev TwoCorruptErasureView := TwoCorruptViewR Fp61
-abbrev OneCorruptPrePostView := OneCorruptPrePostViewR Fp61
-abbrev buildTwoCorruptView := @buildTwoCorruptViewR Fp61 fp61CommRing
-abbrev buildOneCorruptPrePostView := @buildOneCorruptPrePostViewR Fp61 fp61CommRing
-abbrev zeroSumFromPair := @zeroSumFromPairR Fp61 fp61CommRing
-abbrev retargetSharing := @retargetSharingR Fp61 fp61CommRing
-abbrev retargetOldLive := @retargetOldLiveR Fp61 fp61CommRing
-abbrev sharingFromCorruptPair := @sharingFromCorruptPairR Fp61 fp61CommRing
+abbrev CorruptExceptOneErasureView (n : Nat) := CorruptExceptOneViewR n Fp61
+abbrev PrePostCorruptExceptTwoView (n : Nat) := PrePostCorruptExceptTwoViewR n Fp61
+abbrev buildCorruptExceptOneView {n : Nat} := @buildCorruptExceptOneViewR Fp61 fp61CommRing n
+abbrev buildPrePostCorruptExceptTwoView {n : Nat} := @buildPrePostCorruptExceptTwoViewR Fp61 fp61CommRing n
+abbrev zeroSumFromFree {n : Nat} := @zeroSumFromFreeR Fp61 fp61CommRing n
+abbrev retargetSharing {n : Nat} := @retargetSharingR Fp61 fp61CommRing n
+abbrev retargetOldLive {n : Nat} := @retargetOldLiveR Fp61 fp61CommRing n
+abbrev sharingFromCorrupt {n : Nat} := @sharingFromCorruptR Fp61 fp61CommRing n
+abbrev expandCorruptFp61 {n : Nat} := @expandCorrupt Fp61 fp61CommRing n
+abbrev shiftSlotFp61 {k : Nat} := @shiftSlot Fp61 fp61CommRing k
 
-/-- **Honest Boundary 1 (`three_corrupt_snapshots_recover_target`)**:
-    No cryptographic receipt can prevent 3-of-3 colluding malicious custodians who ALL snapshot
-    their pre-revocation RAM shares `(t 0, t 1, t 2)` from reconstructing `tgt = t 0 + t 1 + t 2`. -/
-theorem three_corrupt_snapshots_recover_target (h : Fin 3) (tgt u1 u2 : Fp61) :
-    recon (sharingFromCorruptPair h tgt u1 u2) = tgt := by
-  exact recon_dealt h tgt u1 u2
+/-- **Honest Boundary 1 (`all_corrupt_snapshots_recover_target`)**:
+    No cryptographic receipt can prevent `n`-of-`n` colluding malicious custodians who ALL snapshot
+    their pre-revocation RAM shares `t : Fin n → Fp61` from reconstructing `tgt = reconN n t`. -/
+theorem all_corrupt_snapshots_recover_target {n : Nat} (h : Fin n) (tgt : Fp61) (u : Fin n → Fp61) :
+    @reconN Fp61 fp61CommRing n (sharingFromCorrupt h tgt u) = tgt :=
+  @reconN_dealt Fp61 fp61CommRing n h tgt u
 
 /-- **Honest Boundary 2 (`replicated_cnf_two_corrupt_recovers_target`)**:
     In unpunctured 2-of-3 replicated (CNF) sharing (`silent_pcg.rs`), custodian `i` holds pair
     components `(x i, x (i + 2))`, so two colluding custodians `0` and `1` jointly hold
-    `(x 0, x 2)` and `(x 1, x 0)` and recover `x 0 + x 1 + x 2 = tgt`. Hence 2-corrupt RAM-snapshot
-    immunity specifically requires **3-of-3 additive secret sharing** (or GGM puncturing prior to
-    corruption). -/
+    `(x 0, x 2)` and `(x 1, x 0)` and recover `x 0 + x 1 + x 2 = tgt`. Hence `(n - 1)`-corrupt
+    RAM-snapshot immunity specifically requires **`n`-of-`n` additive secret sharing** (or GGM
+    puncturing prior to corruption). -/
 theorem replicated_cnf_two_corrupt_recovers_target (x : Fin 3 → Fp61) (tgt : Fp61)
     (hshare : recon x = tgt) :
     let view0 := (x 0, x (0 + 2))
@@ -1581,42 +1888,102 @@ theorem replicated_cnf_two_corrupt_recovers_target (x : Fin 3 → Fp61) (tgt : F
   rw [h02]
   exact hshare
 
-theorem div_lt_of_lt_mul {x N : Nat} (hx : x < N * N) : x / N < N := by
-  by_cases hge : N ≤ x / N
+theorem div_lt_of_lt_mul_right {x M N : Nat} (hx : x < M * N) : x / N < M := by
+  by_cases hge : M ≤ x / N
   · have hm := Nat.mul_le_mul_left N hge
     have hd := Nat.div_add_mod x N
+    rw [Nat.mul_comm N M] at hm
     omega
   · omega
 
-/-- Bijection `Fin (p61 * p61) ≃ Fp61 × Fp61` for exact uniform `finCount` counting over `Fp61^2`. -/
-def decodeFp61Pair (idx : Fin (p61 * p61)) : Fp61 × Fp61 :=
-  (⟨idx.val % p61, Nat.mod_lt _ p61_pos⟩, ⟨idx.val / p61, div_lt_of_lt_mul idx.isLt⟩)
+theorem div_lt_of_lt_mul {x N : Nat} (hx : x < N * N) : x / N < N :=
+  div_lt_of_lt_mul_right hx
 
-def encodeFp61Pair (a b : Fp61) : Fin (p61 * p61) :=
-  ⟨b.val * p61 + a.val, by
-    have ha := a.isLt
-    have hb := b.isLt
-    have hmul : (b.val + 1) * p61 ≤ p61 * p61 := Nat.mul_le_mul_right p61 (by omega)
-    rw [Nat.add_mul, Nat.one_mul] at hmul
-    omega⟩
+/-- Bijection `Fin (p61 ^ k) → (Fin k → Fp61)` for exact uniform `finCount` counting over `Fp61^k`. -/
+private theorem pow_succ_mul (b k : Nat) : b ^ (k + 1) = b ^ k * b := rfl
 
-private theorem decode_encode_fp61Pair (a b : Fp61) :
-    decodeFp61Pair (encodeFp61Pair a b) = (a, b) := by
-  unfold decodeFp61Pair encodeFp61Pair
-  ext
-  · dsimp only
-    rw [Nat.add_comm, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt a.isLt]
-  · dsimp only
-    rw [Nat.add_comm, Nat.add_mul_div_right _ _ p61_pos, Nat.div_eq_of_lt a.isLt, Nat.zero_add]
+private theorem lt_pow_mul {b k x : Nat} (hx : x < b ^ (k + 1)) : x < b ^ k * b := by
+  rw [← pow_succ_mul b k]; exact hx
 
-private theorem encode_decode_fp61Pair (idx : Fin (p61 * p61)) :
-    encodeFp61Pair (decodeFp61Pair idx).1 (decodeFp61Pair idx).2 = idx := by
-  unfold decodeFp61Pair encodeFp61Pair
-  apply Fin.ext
-  dsimp only
-  have hd := Nat.div_add_mod idx.val p61
-  rw [Nat.mul_comm] at hd
-  exact hd
+def decodeFp61Tuple : (k : Nat) → Fin (p61 ^ k) → (Fin k → Fp61)
+  | 0, _, i => Fin.elim0 i
+  | k + 1, idx, i =>
+    if hlast : i = Fin.last k then
+      ⟨idx.val % p61, Nat.mod_lt _ p61_pos⟩
+    else
+      have ilt : i.val < k := by
+        have := i.isLt
+        have hne : i.val ≠ k := fun hv => hlast (Fin.ext hv)
+        omega
+      decodeFp61Tuple k ⟨idx.val / p61, div_lt_of_lt_mul_right (lt_pow_mul idx.isLt)⟩ ⟨i.val, ilt⟩
+
+def encodeFp61Tuple : (k : Nat) → (Fin k → Fp61) → Fin (p61 ^ k)
+  | 0, _ => ⟨0, by decide⟩
+  | k + 1, v =>
+    let hi := encodeFp61Tuple k (fun j => v j.castSucc)
+    let lo := v (Fin.last k)
+    ⟨hi.val * p61 + lo.val, by
+      rw [pow_succ_mul p61 k]
+      have hhi := hi.isLt
+      have hlo := lo.isLt
+      have hmul : (hi.val + 1) * p61 ≤ p61 ^ k * p61 := Nat.mul_le_mul_right p61 (by omega)
+      rw [Nat.add_mul, Nat.one_mul] at hmul
+      omega⟩
+
+private theorem decode_encode_fp61Tuple : ∀ (k : Nat) (v : Fin k → Fp61),
+    decodeFp61Tuple k (encodeFp61Tuple k v) = v
+  | 0, v => by funext i; exact Fin.elim0 i
+  | k + 1, v => by
+    funext i
+    rw [decodeFp61Tuple]
+    by_cases hlast : i = Fin.last k
+    · subst hlast
+      simp only [↓reduceDIte, encodeFp61Tuple]
+      apply Fin.ext
+      dsimp only
+      rw [Nat.add_comm, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt (v (Fin.last k)).isLt]
+    · simp only [hlast, ↓reduceDIte]
+      have hq : (⟨(encodeFp61Tuple (k + 1) v).val / p61,
+          div_lt_of_lt_mul_right (lt_pow_mul (encodeFp61Tuple (k + 1) v).isLt)⟩ : Fin (p61 ^ k)) =
+          encodeFp61Tuple k (fun j => v j.castSucc) := by
+        apply Fin.ext
+        simp only [encodeFp61Tuple]
+        rw [Nat.add_comm, Nat.add_mul_div_right _ _ p61_pos,
+            Nat.div_eq_of_lt (v (Fin.last k)).isLt, Nat.zero_add]
+      rw [hq, decode_encode_fp61Tuple k]
+      rfl
+
+private theorem encode_decode_fp61Tuple : ∀ (k : Nat) (idx : Fin (p61 ^ k)),
+    encodeFp61Tuple k (decodeFp61Tuple k idx) = idx
+  | 0, idx => by
+    apply Fin.ext
+    have hlt : idx.val < 1 := idx.isLt
+    dsimp [encodeFp61Tuple]
+    omega
+  | k + 1, idx => by
+    rw [encodeFp61Tuple]
+    have hpre : (fun j : Fin k => decodeFp61Tuple (k + 1) idx j.castSucc) =
+        decodeFp61Tuple k ⟨idx.val / p61, div_lt_of_lt_mul_right (lt_pow_mul idx.isLt)⟩ := by
+      funext j
+      rw [decodeFp61Tuple]
+      have hne : j.castSucc ≠ Fin.last k := by
+        intro he
+        have hv := congrArg (fun z : Fin (k + 1) => z.val) he
+        dsimp at hv
+        exact Nat.ne_of_lt j.isLt hv
+      simp only [hne, ↓reduceDIte]
+      rfl
+    have hlast : decodeFp61Tuple (k + 1) idx (Fin.last k) =
+        ⟨idx.val % p61, Nat.mod_lt _ p61_pos⟩ := by
+      rw [decodeFp61Tuple]
+      simp only [↓reduceDIte]
+    apply Fin.ext
+    dsimp only
+    rw [hpre, encode_decode_fp61Tuple k, hlast]
+    dsimp only
+    have hd := Nat.div_add_mod idx.val p61
+    rw [Nat.mul_comm] at hd
+    exact hd
 
 private theorem finCount_eq_finRange_countP : ∀ (N : Nat) (P : Fin N → Bool),
     finCount N P = (List.finRange N).countP P
@@ -1636,279 +2003,282 @@ private theorem finCount_comp_bijection {N : Nat} (f g : Fin N → Fin N)
   exact Hfhss.DarkPouw.WeightRandomizer.countP_comp_bijection f g hgf hfg
     (List.finRange N) (List.nodup_finRange N) (fun x => List.mem_finRange x) P
 
-/-- **Uniform zero-sum refresh hides `t h` from ONE corrupt custodian
-    (`uniform_zero_sum_refresh_hides_target_share`)**:
-    This is a 1-corrupt statement. The adversary is custodian `h + 1`, who holds its target share
-    `t (h + 1)`, its post-revocation live share and its refresh share `rho (h + 1)`, and who also
-    obtained all three pre-revocation live shares `oldLive` (held FIXED here, including honest
-    `h`'s `oldLive h`) and honest `h`'s post-revocation live share (`OneCorruptPrePostView`). It
-    does not see `t (h + 2)`, `rho (h + 2)` or `postLive (h + 2)`: custodian `h + 2` is honest.
-    1. **Without refresh (`rho = 0`)**: `oldLive h - postLiveH = t h`, and `t1 h ≠ t2 h` gives
-       different `postLiveH`.
-    2. **With a uniform zero-sum refresh** (`recon rho = 0`, indexed by `(rho h, rho (h + 1))`,
-       `p61^2` triples): for any two target sharings `t1`, `t2` with `t1 (h + 1) = t2 (h + 1)` and
-       every distinguisher `D : OneCorruptPrePostView → Bool`, the number of refreshes on which
-       `D` accepts is the same under `t1` and `t2`.
-    Against two corrupt custodians the refresh hides nothing
-    (`two_corrupt_view_plus_honest_pre_share_determines_target`); and this view plus
-    `postLive (h + 2)` determines `recon t`
-    (`one_corrupt_view_plus_third_post_share_determines_target_sum`). -/
-theorem uniform_zero_sum_refresh_hides_target_share
-    (h : Fin 3) (oldLive t1 t2 : Fin 3 → Fp61)
-    (hc1 : t1 (h + 1) = t2 (h + 1)) :
-    -- (1) Without refresh (`rho = 0`), `oldLive h - postLiveH = t h`
-    (let zeroRho : Fin 3 → Fp61 := fun _ => fp61Field.zero
-     fp61Field.sub ((buildOneCorruptPrePostView h oldLive zeroRho t1).oldLive h)
-       (buildOneCorruptPrePostView h oldLive zeroRho t1).postLiveH = t1 h ∧
+/-- **Uniform zero-sum refresh hides `t h` from `n - 2` corrupt custodians across ANY `n`-custodian
+    committee (`2 ≤ n`, `uniform_zero_sum_refresh_hides_target_share`)**:
+    Custodians `h` and `hPeer` (`hPeer ≠ h`) are honest; all remaining `n - 2` custodians
+    `{i : Fin n | i ≠ h ∧ i ≠ hPeer}` (`0` at `n = 2`, `1` at `n = 3`, `n - 2` in general) are
+    corrupt, and the adversary additionally holds all `n` pre-revocation live shares `oldLive` and
+    honest `h`'s post-revocation share `postLiveH` (`PrePostCorruptExceptTwoView n`).
+    1. **Without refresh (`rho = 0`)**: `oldLive h - postLiveH = t1 h`, and `t1 h ≠ t2 h` yields
+       distinct `postLiveH`.
+    2. **With a uniform zero-sum refresh** (`reconN n rho = 0`, indexed bijectively by
+       `Fin (p61 ^ (n - 1))`): for any two target sharings `t1`, `t2` agreeing on the `n - 2`
+       corrupt custodians (`∀ i, i ≠ h → i ≠ hPeer → t1 i = t2 i`) and every distinguisher
+       `D : PrePostCorruptExceptTwoView n → Bool`, the number of accepting refreshes out of
+       `p61 ^ (n - 1)` is identical under `t1` and `t2`. -/
+theorem uniform_zero_sum_refresh_hides_target_share {n : Nat}
+    (h hPeer : Fin n) (hne : hPeer ≠ h) (oldLive t1 t2 : Fin n → Fp61)
+    (hc : ∀ i : Fin n, i ≠ h → i ≠ hPeer → t1 i = t2 i) :
+    (let zeroRho : Fin n → Fp61 := fun _ => fp61Field.zero
+     fp61Field.sub ((buildPrePostCorruptExceptTwoView h hPeer oldLive zeroRho t1).oldLive h)
+       (buildPrePostCorruptExceptTwoView h hPeer oldLive zeroRho t1).postLiveH = t1 h ∧
      (t1 h ≠ t2 h →
-       (buildOneCorruptPrePostView h oldLive zeroRho t1).postLiveH ≠
-         (buildOneCorruptPrePostView h oldLive zeroRho t2).postLiveH)) ∧
-    -- (2) Under a uniform zero-sum refresh the 1-corrupt view has the same distribution for `t1`, `t2`
-    ((∀ idx : Fin (p61 * p61),
-        let p := decodeFp61Pair idx
-        recon (zeroSumFromPair h p.1 p.2) = fp61Field.zero) ∧
-     (∀ D : OneCorruptPrePostView → Bool,
-        finCount (p61 * p61) (fun idx =>
-          let p := decodeFp61Pair idx
-          D (buildOneCorruptPrePostView h oldLive (zeroSumFromPair h p.1 p.2) t1)) =
-        finCount (p61 * p61) (fun idx =>
-          let p := decodeFp61Pair idx
-          D (buildOneCorruptPrePostView h oldLive (zeroSumFromPair h p.1 p.2) t2)))) := by
+       (buildPrePostCorruptExceptTwoView h hPeer oldLive zeroRho t1).postLiveH ≠
+         (buildPrePostCorruptExceptTwoView h hPeer oldLive zeroRho t2).postLiveH)) ∧
+    ((∀ idx : Fin (p61 ^ (n - 1)),
+        @reconN Fp61 fp61CommRing n (zeroSumFromFree hPeer (decodeFp61Tuple (n - 1) idx)) =
+          fp61Field.zero) ∧
+     (∀ D : PrePostCorruptExceptTwoView n → Bool,
+        finCount (p61 ^ (n - 1)) (fun idx =>
+          D (buildPrePostCorruptExceptTwoView h hPeer oldLive
+              (zeroSumFromFree hPeer (decodeFp61Tuple (n - 1) idx)) t1)) =
+        finCount (p61 ^ (n - 1)) (fun idx =>
+          D (buildPrePostCorruptExceptTwoView h hPeer oldLive
+              (zeroSumFromFree hPeer (decodeFp61Tuple (n - 1) idx)) t2)))) := by
   refine ⟨?_, ?_, ?_⟩
   · dsimp only
-    have hleak := @no_refresh_leaks_honest_target_share Fp61 fp61CommRing h oldLive t1
-    refine ⟨hleak.2.1, fun hne heq => ?_⟩
-    exact hleak.2.2.2 t2 hne.symm heq.symm
+    have hleak := @no_refresh_leaks_honest_target_share Fp61 fp61CommRing n h hPeer oldLive t1
+    refine ⟨hleak.2.1, fun hne_t heq => ?_⟩
+    exact hleak.2.2.2 t2 hne_t.symm heq.symm
   · intro idx
-    exact @recon_zeroSumFromPairR Fp61 fp61CommRing h (decodeFp61Pair idx).1 (decodeFp61Pair idx).2
+    exact @reconN_zeroSumFromFreeR Fp61 fp61CommRing n hPeer (decodeFp61Tuple (n - 1) idx)
   · intro D
+    let s := slotOfOther hPeer h hne
     let delta : Fp61 := fp61Field.sub (t2 h) (t1 h)
-    let fwd : Fin (p61 * p61) → Fin (p61 * p61) := fun idx =>
-      let p := decodeFp61Pair idx
-      encodeFp61Pair (fp61Field.add p.1 delta) p.2
-    let bwd : Fin (p61 * p61) → Fin (p61 * p61) := fun idx =>
-      let p := decodeFp61Pair idx
-      encodeFp61Pair (fp61Field.sub p.1 delta) p.2
-    have hadd_sub : ∀ x : Fp61, fp61Field.sub (fp61Field.add x delta) delta = x := by
-      intro x
-      rw [fp61Field.sub_eq_add_neg, fp61Field.add_assoc, fp61Field.add_neg, fp61Field.add_zero]
-    have hsub_add : ∀ y : Fp61, fp61Field.add (fp61Field.sub y delta) delta = y := by
-      intro y
-      rw [fp61Field.sub_eq_add_neg, fp61Field.add_assoc, fp61Field.add_comm (fp61Field.neg delta),
-          fp61Field.add_neg, fp61Field.add_zero]
+    let fwd : Fin (p61 ^ (n - 1)) → Fin (p61 ^ (n - 1)) := fun idx =>
+      encodeFp61Tuple (n - 1) (shiftSlotFp61 s delta (decodeFp61Tuple (n - 1) idx))
+    let bwd : Fin (p61 ^ (n - 1)) → Fin (p61 ^ (n - 1)) := fun idx =>
+      encodeFp61Tuple (n - 1) (shiftSlotFp61 s (fp61Field.neg delta) (decodeFp61Tuple (n - 1) idx))
+    have hshift_cancel1 : ∀ w : Fin (n - 1) → Fp61,
+        shiftSlotFp61 s (fp61Field.neg delta) (shiftSlotFp61 s delta w) = w := by
+      intro w; funext j; unfold shiftSlotFp61 shiftSlot
+      by_cases hj : j = s
+      · subst hj; simp only [↓reduceIte]
+        change fp61Field.add (fp61Field.add (w s) delta) (fp61Field.neg delta) = w s
+        rw [fp61Field.add_assoc, fp61Field.add_neg, fp61Field.add_zero]
+      · simp [hj]
+    have hshift_cancel2 : ∀ w : Fin (n - 1) → Fp61,
+        shiftSlotFp61 s delta (shiftSlotFp61 s (fp61Field.neg delta) w) = w := by
+      intro w; funext j; unfold shiftSlotFp61 shiftSlot
+      by_cases hj : j = s
+      · subst hj; simp only [↓reduceIte]
+        change fp61Field.add (fp61Field.add (w s) (fp61Field.neg delta)) delta = w s
+        rw [fp61Field.add_assoc, fp61Field.add_comm (fp61Field.neg delta) delta,
+            fp61Field.add_neg, fp61Field.add_zero]
+      · simp [hj]
     have hgf : ∀ x, bwd (fwd x) = x := by
       intro x
       dsimp only [fwd, bwd]
-      rw [decode_encode_fp61Pair, hadd_sub, encode_decode_fp61Pair]
+      rw [decode_encode_fp61Tuple, hshift_cancel1, encode_decode_fp61Tuple]
     have hfg : ∀ y, fwd (bwd y) = y := by
       intro y
       dsimp only [fwd, bwd]
-      rw [decode_encode_fp61Pair, hsub_add, encode_decode_fp61Pair]
-    have hpt : ∀ idx : Fin (p61 * p61),
-        D (buildOneCorruptPrePostView h oldLive (zeroSumFromPair h (decodeFp61Pair idx).1 (decodeFp61Pair idx).2) t1) =
-        D (buildOneCorruptPrePostView h oldLive (zeroSumFromPair h (decodeFp61Pair (fwd idx)).1 (decodeFp61Pair (fwd idx)).2) t2) := by
+      rw [decode_encode_fp61Tuple, hshift_cancel2, encode_decode_fp61Tuple]
+    have hpt : ∀ idx : Fin (p61 ^ (n - 1)),
+        D (buildPrePostCorruptExceptTwoView h hPeer oldLive
+            (zeroSumFromFree hPeer (decodeFp61Tuple (n - 1) idx)) t1) =
+        D (buildPrePostCorruptExceptTwoView h hPeer oldLive
+            (zeroSumFromFree hPeer (decodeFp61Tuple (n - 1) (fwd idx))) t2) := by
       intro idx
       dsimp only [fwd]
-      rw [decode_encode_fp61Pair]
+      rw [decode_encode_fp61Tuple]
       congr 1
-      exact (@oneCorruptPrePostViewR_refresh_bijection Fp61 fp61CommRing h oldLive t1 t2 hc1
-        (decodeFp61Pair idx).1 (decodeFp61Pair idx).2).symm
+      exact (@prePostCorruptExceptTwoViewR_refresh_bijection Fp61 fp61CommRing n h hPeer hne
+        oldLive t1 t2 hc (decodeFp61Tuple (n - 1) idx)).symm
     calc
-      finCount (p61 * p61) (fun idx =>
-          let p := decodeFp61Pair idx
-          D (buildOneCorruptPrePostView h oldLive (zeroSumFromPair h p.1 p.2) t1))
-        = finCount (p61 * p61) (fun idx =>
-            let p := decodeFp61Pair (fwd idx)
-            D (buildOneCorruptPrePostView h oldLive (zeroSumFromPair h p.1 p.2) t2)) := by
+      finCount (p61 ^ (n - 1)) (fun idx =>
+          D (buildPrePostCorruptExceptTwoView h hPeer oldLive
+              (zeroSumFromFree hPeer (decodeFp61Tuple (n - 1) idx)) t1))
+        = finCount (p61 ^ (n - 1)) (fun idx =>
+            D (buildPrePostCorruptExceptTwoView h hPeer oldLive
+                (zeroSumFromFree hPeer (decodeFp61Tuple (n - 1) (fwd idx))) t2)) := by
             congr 1; funext idx; exact hpt idx
-      _ = finCount (p61 * p61) (fun idx =>
-            let p := decodeFp61Pair idx
-            D (buildOneCorruptPrePostView h oldLive (zeroSumFromPair h p.1 p.2) t2)) :=
+      _ = finCount (p61 ^ (n - 1)) (fun idx =>
+            D (buildPrePostCorruptExceptTwoView h hPeer oldLive
+                (zeroSumFromFree hPeer (decodeFp61Tuple (n - 1) idx)) t2)) :=
           finCount_comp_bijection fwd bwd hgf hfg (fun idx =>
-            let p := decodeFp61Pair idx
-            D (buildOneCorruptPrePostView h oldLive (zeroSumFromPair h p.1 p.2) t2))
+            D (buildPrePostCorruptExceptTwoView h hPeer oldLive
+                (zeroSumFromFree hPeer (decodeFp61Tuple (n - 1) idx)) t2))
 
-/-- **Two corrupt custodians: the full view is independent of the erased target once honest `h`
-    has deleted `oldLive h` (`two_corrupt_full_view_hides_erased_target`)**:
-    Honest `h`'s live share before revocation is `oldLive h = rest h + t h`, where `rest` is the sum
-    of the surviving episodes' shares and `t = sharingFromCorruptPair h tgt u1 u2` is the 3-of-3
-    sharing of the erased target with corrupt shares `t (h + 1) = u1`, `t (h + 2) = u2` and honest
-    share `t h = tgt - u1 - u2`. For every `rest`, every refresh `rho` (zero-sum or not) and every
-    two targets `tgt`, `tgt'`:
-    1. for all corrupt shares `(u1, u2)`, the two sharings reconstruct to `tgt` and `tgt'`
-       respectively, and the full 2-corrupt view (`buildTwoCorruptView`: both corrupt custodians'
-       target, pre- and post-revocation live and refresh shares, plus honest `h`'s post-revocation
-       live share and refresh share) is IDENTICAL in the two worlds;
-    2. hence for every distinguisher `D : TwoCorruptErasureView → Bool` the number of `(u1, u2)`
-       in `Fp61^2` on which `D` accepts is the same for `tgt` and `tgt'`.
-    The only place `tgt` enters is `oldLive h`, which is not in the view; if it were, the target
-    would be determined (`two_corrupt_view_plus_honest_pre_share_determines_target`). -/
-theorem two_corrupt_full_view_hides_erased_target
-    (h : Fin 3) (rest rho : Fin 3 → Fp61) (tgt tgt' : Fp61) :
-    (∀ u1 u2 : Fp61,
-      recon (sharingFromCorruptPair h tgt u1 u2) = tgt ∧
-      recon (sharingFromCorruptPair h tgt' u1 u2) = tgt' ∧
-      buildTwoCorruptView h
-          (fun i => fp61Field.add (rest i) (sharingFromCorruptPair h tgt u1 u2 i)) rho
-          (sharingFromCorruptPair h tgt u1 u2) =
-        buildTwoCorruptView h
-          (fun i => fp61Field.add (rest i) (sharingFromCorruptPair h tgt' u1 u2 i)) rho
-          (sharingFromCorruptPair h tgt' u1 u2)) ∧
-    (∀ D : TwoCorruptErasureView → Bool,
-      finCount (p61 * p61) (fun idx =>
-        let p := decodeFp61Pair idx
-        D (buildTwoCorruptView h
-            (fun i => fp61Field.add (rest i) (sharingFromCorruptPair h tgt p.1 p.2 i)) rho
-            (sharingFromCorruptPair h tgt p.1 p.2))) =
-      finCount (p61 * p61) (fun idx =>
-        let p := decodeFp61Pair idx
-        D (buildTwoCorruptView h
-            (fun i => fp61Field.add (rest i) (sharingFromCorruptPair h tgt' p.1 p.2 i)) rho
-            (sharingFromCorruptPair h tgt' p.1 p.2)))) := by
-  have hpt : ∀ u1 u2 : Fp61,
-      buildTwoCorruptView h
-          (fun i => fp61Field.add (rest i) (sharingFromCorruptPair h tgt u1 u2 i)) rho
-          (sharingFromCorruptPair h tgt u1 u2) =
-        buildTwoCorruptView h
-          (fun i => fp61Field.add (rest i) (sharingFromCorruptPair h tgt' u1 u2 i)) rho
-          (sharingFromCorruptPair h tgt' u1 u2) := by
-    intro u1 u2
-    exact (@twoCorruptViewR_of_dealt_sharing Fp61 fp61CommRing h rest rho tgt u1 u2).trans
-      (@twoCorruptViewR_of_dealt_sharing Fp61 fp61CommRing h rest rho tgt' u1 u2).symm
-  refine ⟨fun u1 u2 => ⟨recon_dealt h tgt u1 u2, recon_dealt h tgt' u1 u2, hpt u1 u2⟩, ?_⟩
+/-- **`(n - 1)` corrupt custodians: the full view is independent of the erased target once honest `h`
+    has deleted `oldLive h` (`corrupt_except_one_full_view_hides_erased_target`)**:
+    For ANY `n`-custodian committee, honest `h : Fin n`, residual live shares `rest`, ANY refresh
+    `rho` (zero-sum or not), and ANY two targets `tgt, tgt' : Fp61`:
+    1. for every corrupt share vector `u`, the dealt sharings reconstruct to `tgt` and `tgt'` while
+       producing POINTWISE IDENTICAL `CorruptExceptOneErasureView n`;
+    2. hence for every distinguisher `D : CorruptExceptOneErasureView n → Bool`, the accepting count
+       over all `p61 ^ (n - 1)` corrupt share tuples `(u_i)_{i ≠ h} ∈ Fp61^{n - 1}` is identical
+       under `tgt` and `tgt'`. -/
+theorem corrupt_except_one_full_view_hides_erased_target {n : Nat}
+    (h : Fin n) (rest rho : Fin n → Fp61) (tgt tgt' : Fp61) :
+    (∀ u : Fin n → Fp61,
+      @reconN Fp61 fp61CommRing n (sharingFromCorrupt h tgt u) = tgt ∧
+      @reconN Fp61 fp61CommRing n (sharingFromCorrupt h tgt' u) = tgt' ∧
+      buildCorruptExceptOneView h
+          (fun i => fp61Field.add (rest i) (sharingFromCorrupt h tgt u i)) rho
+          (sharingFromCorrupt h tgt u) =
+        buildCorruptExceptOneView h
+          (fun i => fp61Field.add (rest i) (sharingFromCorrupt h tgt' u i)) rho
+          (sharingFromCorrupt h tgt' u)) ∧
+    (∀ D : CorruptExceptOneErasureView n → Bool,
+      finCount (p61 ^ (n - 1)) (fun idx =>
+        let u := expandCorruptFp61 h (decodeFp61Tuple (n - 1) idx)
+        D (buildCorruptExceptOneView h
+            (fun i => fp61Field.add (rest i) (sharingFromCorrupt h tgt u i)) rho
+            (sharingFromCorrupt h tgt u))) =
+      finCount (p61 ^ (n - 1)) (fun idx =>
+        let u := expandCorruptFp61 h (decodeFp61Tuple (n - 1) idx)
+        D (buildCorruptExceptOneView h
+            (fun i => fp61Field.add (rest i) (sharingFromCorrupt h tgt' u i)) rho
+            (sharingFromCorrupt h tgt' u)))) := by
+  have hpt : ∀ u : Fin n → Fp61,
+      buildCorruptExceptOneView h
+          (fun i => fp61Field.add (rest i) (sharingFromCorrupt h tgt u i)) rho
+          (sharingFromCorrupt h tgt u) =
+        buildCorruptExceptOneView h
+          (fun i => fp61Field.add (rest i) (sharingFromCorrupt h tgt' u i)) rho
+          (sharingFromCorrupt h tgt' u) := by
+    intro u
+    exact (@corruptExceptOneViewR_of_dealt_sharing Fp61 fp61CommRing n h rest rho u tgt).trans
+      (@corruptExceptOneViewR_of_dealt_sharing Fp61 fp61CommRing n h rest rho u tgt').symm
+  refine ⟨fun u => ⟨@reconN_dealt Fp61 fp61CommRing n h tgt u,
+    @reconN_dealt Fp61 fp61CommRing n h tgt' u, hpt u⟩, ?_⟩
   intro D
   congr 1; funext idx
-  exact congrArg D (hpt (decodeFp61Pair idx).1 (decodeFp61Pair idx).2)
+  exact congrArg D (hpt (expandCorruptFp61 h (decodeFp61Tuple (n - 1) idx)))
 
-/-- **1-of-3 Honest Deletion Information-Theoretic Unrecoverability
+/-- **`1`-of-`n` Honest Deletion Information-Theoretic Unrecoverability
     (`one_honest_custodian_erasure_it_unrecoverable`)**:
-    3-of-3 additive sharing over `Fp61`, pre-revocation live shares `oldLive`,
-    `postLive i = oldLive i - t i + rho i`, zero-sum refresh `recon rho = 0`. The view is the full
-    2-corrupt view `buildTwoCorruptView`, which does not contain honest `h`'s pre-erasure live share
-    `oldLive h`. For ANY two candidate erased values `tgt, tgt' : Fp61`:
-    1. `recon postLive = recon oldLive - recon t`;
-    2. shifting BOTH `t h` and the unobserved `oldLive h` by `tgt' - tgt` (`retargetSharing`,
-       `retargetOldLive`) is an involutive pair of maps that moves the reconstructed target from
-       `tgt` to `tgt'` and leaves `buildTwoCorruptView` pointwise identical;
-    3. the same for dealt sharings `sharingFromCorruptPair h tgt u1 u2`, and consequently for every
-       distinguisher `D : TwoCorruptErasureView → Bool` the accepting count over `(u1, u2) ∈ Fp61^2`
-       under `(oldLive, tgt)` equals the count under `(retargetOldLive h tgt tgt' oldLive, tgt')`;
-    4. given corrupt shares `(u1, u2)`, every candidate `cand ∈ Fp61` is explained by exactly one
-       honest share `th = cand - u1 - u2`.
-    The two worlds compared differ in `oldLive h`; the statement is about an adversary that never
-    sees it. `two_corrupt_view_plus_honest_pre_share_determines_target` is the converse. -/
-theorem one_honest_custodian_erasure_it_unrecoverable
-    (h : Fin 3) (oldLive rho : Fin 3 → Fp61) (hρ : recon rho = fp61Field.zero)
+    In an `n`-of-`n` additive sharing over `Fp61` (`2 ≤ n` in committees, valid for any `n` with
+    honest `h : Fin n`), `postLive i = oldLive i - t i + rho i` with `reconN n rho = 0`. Even when
+    all `n - 1` corrupt custodians `{i ≠ h}` collude and observe `CorruptExceptOneErasureView n`:
+    1. `reconN n postLive = reconN n oldLive - reconN n t`;
+    2. shifting BOTH `t h` and unobserved `oldLive h` by `tgt' - tgt` (`retargetSharing`,
+       `retargetOldLive`) is an involutive pair moving `reconN n t` from `tgt` to `tgt'` while
+       leaving `buildCorruptExceptOneView` pointwise identical;
+    3. the same holds for dealt sharings `sharingFromCorrupt h tgt u`, so for every distinguisher
+       `D : CorruptExceptOneErasureView n → Bool` the accepting count over all `p61 ^ (n - 1)`
+       corrupt share tuples `(u_i)_{i ≠ h} ∈ Fp61^{n - 1}` under `(oldLive, tgt)` equals that under
+       `(retargetOldLive h tgt tgt' oldLive, tgt')`;
+    4. given any corrupt share sum `corruptSum`, every candidate `cand ∈ Fp61` is explained by
+       a unique honest share `th = cand - corruptSum`. -/
+theorem one_honest_custodian_erasure_it_unrecoverable {n : Nat}
+    (h : Fin n) (oldLive rho : Fin n → Fp61)
+    (hρ : @reconN Fp61 fp61CommRing n rho = fp61Field.zero)
     (tgt tgt' : Fp61) :
-    (∀ t : Fin 3 → Fp61,
-      recon (buildTwoCorruptView h oldLive rho t).postLive =
-        fp61Field.sub (recon oldLive) (recon t)) ∧
-    (∀ t : Fin 3 → Fp61,
+    (∀ t : Fin n → Fp61,
+      @reconN Fp61 fp61CommRing n (buildCorruptExceptOneView h oldLive rho t).postLive =
+        fp61Field.sub (@reconN Fp61 fp61CommRing n oldLive) (@reconN Fp61 fp61CommRing n t)) ∧
+    (∀ t : Fin n → Fp61,
       retargetSharing h tgt' tgt (retargetSharing h tgt tgt' t) = t ∧
       retargetOldLive h tgt' tgt (retargetOldLive h tgt tgt' oldLive) = oldLive ∧
-      (recon t = tgt → recon (retargetSharing h tgt tgt' t) = tgt') ∧
-      buildTwoCorruptView h (retargetOldLive h tgt tgt' oldLive) rho (retargetSharing h tgt tgt' t) =
-        buildTwoCorruptView h oldLive rho t) ∧
-    (∀ (u1 u2 : Fp61),
-      recon (sharingFromCorruptPair h tgt u1 u2) = tgt ∧
-      buildTwoCorruptView h (retargetOldLive h tgt tgt' oldLive) rho (sharingFromCorruptPair h tgt' u1 u2) =
-        buildTwoCorruptView h oldLive rho (sharingFromCorruptPair h tgt u1 u2)) ∧
-    (∀ D : TwoCorruptErasureView → Bool,
-      finCount (p61 * p61) (fun idx =>
-        let p := decodeFp61Pair idx
-        D (buildTwoCorruptView h oldLive rho (sharingFromCorruptPair h tgt p.1 p.2))) =
-      finCount (p61 * p61) (fun idx =>
-        let p := decodeFp61Pair idx
-        D (buildTwoCorruptView h (retargetOldLive h tgt tgt' oldLive) rho (sharingFromCorruptPair h tgt' p.1 p.2)))) ∧
-    (∀ u1 u2 cand : Fp61,
-      fp61Field.add (fp61Field.add (fp61Field.sub (fp61Field.sub cand u1) u2) u1) u2 = cand ∧
-      ∀ th : Fp61, fp61Field.add (fp61Field.add th u1) u2 = cand →
-        th = fp61Field.sub (fp61Field.sub cand u1) u2) := by
-  obtain ⟨h1, h2, h3, h4⟩ := @generic_one_honest_erasure_algebra Fp61 fp61CommRing h oldLive rho hρ tgt tgt'
+      (@reconN Fp61 fp61CommRing n t = tgt →
+        @reconN Fp61 fp61CommRing n (retargetSharing h tgt tgt' t) = tgt') ∧
+      buildCorruptExceptOneView h (retargetOldLive h tgt tgt' oldLive) rho
+          (retargetSharing h tgt tgt' t) =
+        buildCorruptExceptOneView h oldLive rho t) ∧
+    (∀ u : Fin n → Fp61,
+      @reconN Fp61 fp61CommRing n (sharingFromCorrupt h tgt u) = tgt ∧
+      buildCorruptExceptOneView h (retargetOldLive h tgt tgt' oldLive) rho
+          (sharingFromCorrupt h tgt' u) =
+        buildCorruptExceptOneView h oldLive rho (sharingFromCorrupt h tgt u)) ∧
+    (∀ D : CorruptExceptOneErasureView n → Bool,
+      finCount (p61 ^ (n - 1)) (fun idx =>
+        let u := expandCorruptFp61 h (decodeFp61Tuple (n - 1) idx)
+        D (buildCorruptExceptOneView h oldLive rho (sharingFromCorrupt h tgt u))) =
+      finCount (p61 ^ (n - 1)) (fun idx =>
+        let u := expandCorruptFp61 h (decodeFp61Tuple (n - 1) idx)
+        D (buildCorruptExceptOneView h (retargetOldLive h tgt tgt' oldLive) rho
+            (sharingFromCorrupt h tgt' u)))) ∧
+    (∀ corruptSum cand : Fp61,
+      fp61Field.add (fp61Field.sub cand corruptSum) corruptSum = cand ∧
+      ∀ th : Fp61, fp61Field.add th corruptSum = cand →
+        th = fp61Field.sub cand corruptSum) := by
+  obtain ⟨h1, h2, h3, h4⟩ :=
+    @generic_one_honest_erasure_algebra Fp61 fp61CommRing n h oldLive rho hρ tgt tgt'
   refine ⟨h1, h2, h3, ?_, h4⟩
   intro D
   congr 1; funext idx
   dsimp only
-  unfold buildTwoCorruptView retargetOldLive sharingFromCorruptPair
-  rw [(h3 (decodeFp61Pair idx).1 (decodeFp61Pair idx).2).2]
+  unfold buildCorruptExceptOneView retargetOldLive sharingFromCorrupt
+  rw [(h3 (expandCorruptFp61 h (decodeFp61Tuple (n - 1) idx))).2]
 
 end HonestDeletionUnrecoverability
 
-/-! ## 4. Signed & State-Chained `ErasureReceipt` Live-State Unlearning Soundness -/
+/-! ## 4. Signed & State-Chained `N`-Custodian `ErasureReceipt` (`Ed448`) Live-State Unlearning Soundness -/
 
 section SignedChainedSoundness
 
 attribute [local instance] ext5CommRing
 
-/-- Canonical attestation message signed by all 3 custodians (`erasure_attestation_digest`
-    in `verifiable_unlearn.rs:693-712`). -/
-structure ErasureAttestMsg (Commit Digest : Type) where
+/-- Canonical `v5` attestation message signed by all `n` custodians under RFC 8032 `Ed448`
+    context `b"DRGERAS1"` (`erasure_attestation_digest` in `hfhss-wire/src/erasure.rs`). -/
+structure ErasureAttestMsg (n : Nat) (Commit Digest : Type) where
   realm : Nat
   target : Nat
-  prevCommits : Fin 3 → Commit
-  commits : Fin 3 → Commit
+  prevCommits : Fin n → Commit
+  commits : Fin n → Commit
   receiptDigest : Digest
 
-/-- Messages the honest role can sign after comparing the proposed vector with its
-    pinned chain and its locally computed, refreshed state commitment. -/
-def authorizedErasureMessages {Commit Digest : Type} [DecidableEq Commit]
-    (prev : Fin 3 → Commit) (h : Fin 3) (fresh : Commit)
-    (proposals : List (ErasureAttestMsg Commit Digest)) : List (ErasureAttestMsg Commit Digest) :=
-  proposals.filter fun m => decide (m.commits h = fresh ∧ fresh ≠ prev h ∧
-    m.prevCommits 0 = prev 0 ∧ m.prevCommits 1 = prev 1 ∧ m.prevCommits 2 = prev 2)
+/-- Messages honest custodian `h : Fin n` can sign after checking its refreshed state commitment
+    `fresh ≠ prev h` and the full `n`-custodian `prevCommits` chain. -/
+def authorizedErasureMessages {n : Nat} {Commit Digest : Type} [DecidableEq Commit]
+    (prev : Fin n → Commit) (h : Fin n) (fresh : Commit)
+    (proposals : List (ErasureAttestMsg n Commit Digest)) : List (ErasureAttestMsg n Commit Digest) :=
+  proposals.filter fun m =>
+    decide (m.commits h = fresh ∧ fresh ≠ prev h) &&
+    (List.finRange n).all fun i => decide (m.prevCommits i = prev i)
 
-/-- Custodian-attested, state-chained `ErasureReceipt` (`1,072 B` layout in `verifiable_unlearn.rs:750-759`). -/
-structure SignedChainedErasureReceipt (Commit Tag PubKey Sig : Type) where
+/-- `N`-custodian (`2 ≤ N ≤ 64`) attested, state-chained `ErasureReceipt` (`17 + 427 * n` B wire
+    layout in `hfhss-wire/src/erasure.rs`: `17 + 224 * n` B core + `32 * n` B `prev_commits` +
+    `57 * n` B `Ed448` public keys + `114 * n` B strict `Ed448` signatures under `b"DRGERAS1"`;
+    `1,298 B` at `n = 3`). -/
+structure SignedChainedErasureReceipt (n : Nat) (Commit Tag PubKey Sig : Type) where
   realm : Nat
   target : Nat
-  prevCommits : Fin 3 → Commit
-  commits : Fin 3 → Commit
-  pi : Fin 3 → Fin 4 → Fp61Ext5
-  transcriptTags : Fin 3 → Tag
-  custodianPks : Fin 3 → PubKey
-  signatures : Fin 3 → Sig
+  prevCommits : Fin n → Commit
+  commits : Fin n → Commit
+  pi : Fin n → Fin 4 → Fp61Ext5
+  transcriptTags : Fin n → Tag
+  custodianPks : Fin n → PubKey
+  signatures : Fin n → Sig
 
-/-- Verifier for `SignedChainedErasureReceipt` matching EVERY guard of `ErasureReceipt::verify`
-    (`verifiable_unlearn.rs:828-860`):
-    1. Non-zero, pairwise-distinct `expectedCommittee` matching `r.custodianPks`;
+/-- Verifier for `SignedChainedErasureReceipt n` matching EVERY guard of `ErasureReceipt::verify`
+    (`hfhss-wire/src/erasure.rs`):
+    1. Non-zero, pairwise-distinct `expectedCommittee` (`57 B` `Ed448` pubkeys) matching `r.custodianPks`;
     2. Non-zero, pairwise-distinct `expectedPrevCommits` matching `r.prevCommits`;
     3. Every custodian's state commitment transitions (`r.commits i ≠ r.prevCommits i`);
-    4. All 3 strict Ed25519 signatures verify on `(realm, target, prevCommits, commits, digestFn core)`;
-    5. Full algebraic core (`unsignedErasureVerify`: non-zero distinct `commits`, `sum(y) ≠ 0`,
-       `transcriptTags`, `sum(pi_val) = sum(pi_mac) = sum(sigma) = 0`). -/
-def signedChainedErasureVerify {Commit Tag PubKey Sig Digest : Type}
+    4. All `n` strict RFC 8032 `Ed448` (`b"DRGERAS1"`, `114 B`) signatures verify on `ErasureAttestMsg n`;
+    5. Full algebraic core (`unsignedErasureVerify`: `2 ≤ n`, non-zero pairwise-distinct `commits`,
+       `ext5Sum n (pi · 2) ≠ 0`, `transcriptTags`, `ext5Sum n (pi · k) = 0` for `k ∈ {0, 1, 3}`). -/
+def signedChainedErasureVerify {n : Nat} {Commit Tag PubKey Sig Digest : Type}
     (zeroCommit : Commit)
     (zeroPubKey : PubKey)
-    (tagFn : (Fin 3 → Commit) → Fin 3 → Nat → Nat → (Fin 3 → Commit) → (Fin 3 → Fin 4 → Fp61Ext5) → Tag)
-    (digestFn : UnsignedErasureReceipt Commit Tag → Digest)
-    (sigVerify : PubKey → ErasureAttestMsg Commit Digest → Sig → Bool)
-    (expectedCommittee : Fin 3 → PubKey)
-    (expectedPrevCommits : Fin 3 → Commit)
-    (r : SignedChainedErasureReceipt Commit Tag PubKey Sig) : Prop :=
-  let core : UnsignedErasureReceipt Commit Tag :=
+    (tagFn : (Fin n → Commit) → Fin n → Nat → Nat → (Fin n → Commit) → (Fin n → Fin 4 → Fp61Ext5) → Tag)
+    (digestFn : UnsignedErasureReceipt n Commit Tag → Digest)
+    (sigVerify : PubKey → ErasureAttestMsg n Commit Digest → Sig → Bool)
+    (expectedCommittee : Fin n → PubKey)
+    (expectedPrevCommits : Fin n → Commit)
+    (r : SignedChainedErasureReceipt n Commit Tag PubKey Sig) : Prop :=
+  let core : UnsignedErasureReceipt n Commit Tag :=
     ⟨r.realm, r.target, r.commits, r.pi, r.transcriptTags⟩
-  let msg : ErasureAttestMsg Commit Digest :=
+  let msg : ErasureAttestMsg n Commit Digest :=
     ⟨r.realm, r.target, r.prevCommits, r.commits, digestFn core⟩
-  (∀ i : Fin 3, expectedCommittee i ≠ zeroPubKey) ∧
-  (expectedCommittee 0 ≠ expectedCommittee 1 ∧
-   expectedCommittee 1 ≠ expectedCommittee 2 ∧
-   expectedCommittee 0 ≠ expectedCommittee 2) ∧
-  (∀ i : Fin 3, r.custodianPks i = expectedCommittee i) ∧
-  (∀ i : Fin 3, expectedPrevCommits i ≠ zeroCommit) ∧
-  (expectedPrevCommits 0 ≠ expectedPrevCommits 1 ∧
-   expectedPrevCommits 1 ≠ expectedPrevCommits 2 ∧
-   expectedPrevCommits 0 ≠ expectedPrevCommits 2) ∧
-  (∀ i : Fin 3, r.prevCommits i = expectedPrevCommits i) ∧
-  (∀ i : Fin 3, r.commits i ≠ r.prevCommits i) ∧
-  (∀ i : Fin 3, sigVerify (expectedCommittee i) msg (r.signatures i) = true) ∧
+  (∀ i : Fin n, expectedCommittee i ≠ zeroPubKey) ∧
+  PairwiseDistinct expectedCommittee ∧
+  (∀ i : Fin n, r.custodianPks i = expectedCommittee i) ∧
+  (∀ i : Fin n, expectedPrevCommits i ≠ zeroCommit) ∧
+  PairwiseDistinct expectedPrevCommits ∧
+  (∀ i : Fin n, r.prevCommits i = expectedPrevCommits i) ∧
+  (∀ i : Fin n, r.commits i ≠ r.prevCommits i) ∧
+  (∀ i : Fin n, sigVerify (expectedCommittee i) msg (r.signatures i) = true) ∧
   unsignedErasureVerify zeroCommit (tagFn r.prevCommits) core
 
 /-- Single-coordinate linear fingerprint residual `delta * c + rest` in `Fp61Ext5`. -/
 def ext5CoordResidual (delta rest c : Fp61Ext5) : Fp61Ext5 :=
   addFp61Ext5 (mulFp61Ext5 delta c) rest
 
-/-- Live-state SPDZ MAC check residual `∑ sigma_i = mac_err - (K + D) * val_err` over `Fp61Ext5`
-    (`verifiable_unlearn.rs:1870`). -/
+/-- Live-state SPDZ MAC check residual `∑ sigma_i = mac_err - (K + D) * val_err` over `Fp61Ext5`. -/
 def ext5StateMacResidual (K valErr macErr D : Fp61Ext5) : Fp61Ext5 :=
   subFp61Ext5 macErr (mulFp61Ext5 (addFp61Ext5 K D) valErr)
 
@@ -1998,114 +2368,110 @@ private theorem finCount_quot_eq {N : Nat} (hN : 0 < N) (bad : Nat → Bool) :
     rw [htail]
     simp only [finCount, Nat.add_mul]
 
-/-- Live-state SPDZ MAC check execution binding `r.pi` to authentic post-revocation live shares
-    `(honestVal, honestMac)` and MAC key shares `alpha` (`verifiable_unlearn.rs:1945-1990`):
-    - Authentic post-revocation live shares (including the authenticated mask) satisfy the global
-      SPDZ MAC invariant `ext5Sum3 honestMac = (ext5Sum3 alpha) * (ext5Sum3 honestVal)`;
-    - Honest custodian `h` honestly submits `pi h 2 = honestVal h` and
-      `pi h 3 = honestMac h - alpha h * ext5Sum3 (fun i => pi i 2)`. -/
-def LiveStateMacExecution (h : Fin 3) (honestVal honestMac alpha : Fin 3 → Fp61Ext5)
-    (pi : Fin 3 → Fin 4 → Fp61Ext5) : Prop :=
-  ext5Sum3 honestMac = mulFp61Ext5 (ext5Sum3 alpha) (ext5Sum3 honestVal) ∧
+/-- Live-state SPDZ MAC check execution across an `n`-custodian committee binding `r.pi` to
+    authentic post-revocation live shares `(honestVal, honestMac)` and MAC key shares `alpha`
+    (`dark-pcg-custody/src/verifiable_unlearn.rs`):
+    - Authentic post-revocation live shares satisfy `ext5Sum n honestMac = (ext5Sum n alpha) * (ext5Sum n honestVal)`;
+    - Honest custodian `h : Fin n` submits `pi h 2 = honestVal h` and
+      `pi h 3 = honestMac h - alpha h * ext5Sum n (fun i => pi i 2)`. -/
+def LiveStateMacExecution {n : Nat} (h : Fin n) (honestVal honestMac alpha : Fin n → Fp61Ext5)
+    (pi : Fin n → Fin 4 → Fp61Ext5) : Prop :=
+  ext5Sum n honestMac = mulFp61Ext5 (ext5Sum n alpha) (ext5Sum n honestVal) ∧
   pi h 2 = honestVal h ∧
-  pi h 3 = subFp61Ext5 (honestMac h) (mulFp61Ext5 (alpha h) (ext5Sum3 (fun i => pi i 2)))
+  pi h 3 = subFp61Ext5 (honestMac h) (mulFp61Ext5 (alpha h) (ext5Sum n (fun i => pi i 2)))
 
-/-- Combined MAC key share `K = alpha (h + 1) + alpha (h + 2)` known to the corrupt pair `{h+1, h+2}`. -/
-def corruptAlphaSum (h : Fin 3) (alpha : Fin 3 → Fp61Ext5) : Fp61Ext5 :=
-  addFp61Ext5 (alpha (h + 1)) (alpha (h + 2))
+/-- Combined MAC key share `K = ∑_{i ≠ h} alpha i` held by the `n - 1` corrupt custodians. -/
+def corruptAlphaSum {n : Nat} (h : Fin n) (alpha : Fin n → Fp61Ext5) : Fp61Ext5 :=
+  sumExceptN n h alpha
 
-/-- Total live-state value discrepancy submitted by `{h + 1, h + 2}` in `pi · 2`. -/
-def corruptValErr (h : Fin 3) (honestVal : Fin 3 → Fp61Ext5) (pi : Fin 3 → Fin 4 → Fp61Ext5) : Fp61Ext5 :=
-  addFp61Ext5 (subFp61Ext5 (pi (h + 1) 2) (honestVal (h + 1)))
-              (subFp61Ext5 (pi (h + 2) 2) (honestVal (h + 2)))
+/-- Total live-state value discrepancy `∑_{i ≠ h} (pi i 2 - honestVal i)` submitted in `pi · 2`. -/
+def corruptValErr {n : Nat} (h : Fin n) (honestVal : Fin n → Fp61Ext5)
+    (pi : Fin n → Fin 4 → Fp61Ext5) : Fp61Ext5 :=
+  sumExceptN n h (fun i => subFp61Ext5 (pi i 2) (honestVal i))
 
-/-- Total effective MAC discrepancy submitted by `{h + 1, h + 2}` in `pi · 3`. -/
-def corruptMacErr (h : Fin 3) (honestMac alpha : Fin 3 → Fp61Ext5) (pi : Fin 3 → Fin 4 → Fp61Ext5) : Fp61Ext5 :=
-  let yAll := ext5Sum3 (fun i => pi i 2)
-  addFp61Ext5
-    (subFp61Ext5 (addFp61Ext5 (pi (h + 1) 3) (mulFp61Ext5 (alpha (h + 1)) yAll)) (honestMac (h + 1)))
-    (subFp61Ext5 (addFp61Ext5 (pi (h + 2) 3) (mulFp61Ext5 (alpha (h + 2)) yAll)) (honestMac (h + 2)))
+/-- Total effective MAC discrepancy `∑_{i ≠ h} (pi i 3 + alpha i * yAll - honestMac i)` in `pi · 3`. -/
+def corruptMacErr {n : Nat} (h : Fin n) (honestMac alpha : Fin n → Fp61Ext5)
+    (pi : Fin n → Fin 4 → Fp61Ext5) : Fp61Ext5 :=
+  let yAll := ext5Sum n (fun i => pi i 2)
+  sumExceptN n h (fun i => subFp61Ext5 (addFp61Ext5 (pi i 3) (mulFp61Ext5 (alpha i) yAll)) (honestMac i))
 
-private theorem ext5Sum3_perm (h : Fin 3) (f : Fin 3 → Fp61Ext5) :
-    ext5Sum3 f = f h + f (h + 1) + f (h + 2) := by
-  unfold ext5Sum3
-  match h with
-  | ⟨0, _⟩ => rfl
-  | ⟨1, _⟩ => show f 0 + f 1 + f 2 = f 1 + f 2 + f 0; grind
-  | ⟨2, _⟩ => show f 0 + f 1 + f 2 = f 2 + f 0 + f 1; grind
-
-/-- **Algebraic Bridge from Receipt `r.pi` to Live-State SPDZ MAC Residuals
+/-- **Algebraic Bridge from `N`-Custodian Receipt `r.pi` to Live-State SPDZ MAC Residuals
     (`receipt_pi3_sum_eq_live_mac_residual`)**:
-    In ANY live-state SPDZ execution where honest custodian `h` computes `r.pi h 2 = honestVal h`
-    and `r.pi h 3 = honestMac h - alpha h * yAll`, the receipt's MAC check sum `ext5Sum3 (r.pi · 3)`
-    equals `ext5StateMacResidual (corruptAlphaSum h alpha) (corruptValErr h honestVal r.pi)
+    For ANY `n`-custodian committee and ANY honest custodian `h : Fin n` executing
+    `LiveStateMacExecution`, the receipt's MAC check sum `ext5Sum n (r.pi · 3)` equals
+    `ext5StateMacResidual (corruptAlphaSum h alpha) (corruptValErr h honestVal r.pi)
     (corruptMacErr h honestMac alpha r.pi) (alpha h)` identically! -/
-theorem receipt_pi3_sum_eq_live_mac_residual (h : Fin 3)
-    (honestVal honestMac alpha : Fin 3 → Fp61Ext5) (pi : Fin 3 → Fin 4 → Fp61Ext5)
+theorem receipt_pi3_sum_eq_live_mac_residual {n : Nat} (h : Fin n)
+    (honestVal honestMac alpha : Fin n → Fp61Ext5) (pi : Fin n → Fin 4 → Fp61Ext5)
     (hexec : LiveStateMacExecution h honestVal honestMac alpha pi) :
-    ext5Sum3 (fun i => pi i 3) =
+    ext5Sum n (fun i => pi i 3) =
       ext5StateMacResidual (corruptAlphaSum h alpha) (corruptValErr h honestVal pi)
         (corruptMacErr h honestMac alpha pi) (alpha h) := by
   obtain ⟨hspdz, hpi2, hpi3⟩ := hexec
-  have hsum_pi3 := ext5Sum3_perm h (fun i => pi i 3)
-  have hsum_pi2 := ext5Sum3_perm h (fun i => pi i 2)
-  have hsum_hv := ext5Sum3_perm h honestVal
-  have hsum_hm := ext5Sum3_perm h honestMac
-  have hsum_al := ext5Sum3_perm h alpha
+  let yAll := ext5Sum n (fun i => pi i 2)
+  have hsum_pi3 : ext5Sum n (fun i => pi i 3) = pi h 3 + sumExceptN n h (fun i => pi i 3) :=
+    reconN_split h (fun i => pi i 3)
+  have hyAll : yAll = honestVal h + sumExceptN n h (fun i => pi i 2) := by
+    have hs := reconN_split h (fun i => pi i 2)
+    change yAll = pi h 2 + sumExceptN n h (fun i => pi i 2) at hs
+    rw [hs, hpi2]
+  have hspdz' : honestMac h + sumExceptN n h honestMac =
+      (alpha h + corruptAlphaSum h alpha) * (honestVal h + sumExceptN n h honestVal) := by
+    have hm := reconN_split h honestMac
+    have ha := reconN_split h alpha
+    have hv := reconN_split h honestVal
+    unfold ext5Sum at hspdz
+    rw [hm, ha, hv] at hspdz
+    exact hspdz
+  have hval_split : corruptValErr h honestVal pi =
+      sumExceptN n h (fun i => pi i 2) - sumExceptN n h honestVal := by
+    unfold corruptValErr
+    exact sumExceptN_sub h (fun i => pi i 2) honestVal
+  have hmac_split : corruptMacErr h honestMac alpha pi =
+      (sumExceptN n h (fun i => pi i 3) + corruptAlphaSum h alpha * yAll) -
+        sumExceptN n h honestMac := by
+    unfold corruptMacErr corruptAlphaSum
+    change sumExceptN n h (fun i => (pi i 3 + alpha i * yAll) - honestMac i) = _
+    rw [sumExceptN_sub h, sumExceptN_add h, sumExceptN_mul_right h yAll alpha]
   rw [hsum_pi3, hpi3]
-  unfold ext5StateMacResidual corruptAlphaSum corruptValErr corruptMacErr
-  dsimp only
-  have hspdz' : honestMac h + honestMac (h + 1) + honestMac (h + 2) =
-      (alpha h + alpha (h + 1) + alpha (h + 2)) * (honestVal h + honestVal (h + 1) + honestVal (h + 2)) := by
-    rw [← hsum_hm, ← hsum_al, ← hsum_hv]; exact hspdz
-  have hyAll : ext5Sum3 (fun i => pi i 2) = honestVal h + pi (h + 1) 2 + pi (h + 2) 2 := by
-    rw [hsum_pi2, hpi2]
-  show (honestMac h - alpha h * ext5Sum3 (fun i => pi i 2)) + pi (h + 1) 3 + pi (h + 2) 3 =
-    ((pi (h + 1) 3 + alpha (h + 1) * ext5Sum3 (fun i => pi i 2) - honestMac (h + 1)) +
-     (pi (h + 2) 3 + alpha (h + 2) * ext5Sum3 (fun i => pi i 2) - honestMac (h + 2))) -
-    ((alpha (h + 1) + alpha (h + 2)) + alpha h) *
-    ((pi (h + 1) 2 - honestVal (h + 1)) + (pi (h + 2) 2 - honestVal (h + 2)))
-  rw [hyAll]
+  change (honestMac h - alpha h * yAll) + sumExceptN n h (fun i => pi i 3) =
+    corruptMacErr h honestMac alpha pi -
+      (corruptAlphaSum h alpha + alpha h) * corruptValErr h honestVal pi
+  rw [hmac_split, hval_split, hyAll]
   grind
 
-/-- **Signed & State-Chained `ErasureReceipt` Blocks `LazyRevocation` & `StaleReplay`
-    (`signed_chained_erasure_blocks_lazy_and_stale`)**:
-    Over concrete `Fp61Ext5 = GF(p61)[X]/(X^5 - X - 5)` (`fp61Ext5Field.card = p61^5 > 2^304`):
+/-- **Signed & State-Chained `N`-Custodian `ErasureReceipt` (`Ed448`) Blocks `LazyRevocation` &
+    `StaleReplay` (`signed_chained_erasure_blocks_lazy_and_stale`)**:
+    Over concrete `Fp61Ext5 = GF(p61)[X]/(X^5 - X - 5)` (`fp61Ext5Field.card = p61^5 > 2^304`),
+    for EVERY committee size `n` (`2 ≤ n` enforced by `signedChainedErasureVerify`):
     1. **Rejection of stale / unauthorized / non-transitioning receipts**:
-       a receipt with `r.prevCommits ≠ expectedPrevCommits` or with
-       `∃ i, r.commits i = expectedPrevCommits i` is rejected by definition of the verifier (its
-       conjuncts `r.prevCommits i = expectedPrevCommits i` and `r.commits i ≠ r.prevCommits i`);
-       these two need no assumption. A receipt with `r.commits h ≠ honestNewCommit` is rejected
-       under the hypothesis that every message verifying under honest `h`'s key lies in
-       `authorizedErasureMessages` (signature unforgeability for `h`).
+       `r.prevCommits ≠ expectedPrevCommits` and `∃ i : Fin n, r.commits i = expectedPrevCommits i`
+       are rejected directly by `signedChainedErasureVerify`; `r.commits h ≠ honestNewCommit` is
+       rejected whenever honest `h`'s `Ed448` (`b"DRGERAS1"`) signatures are unforgeable outside
+       `authorizedErasureMessages`.
     2. **Direct Link from `r.pi` (`signedChainedErasureVerify`) to Live SPDZ MAC Residuals**:
        Whenever `signedChainedErasureVerify ... r` holds on a `LiveStateMacExecution`,
-       `ext5StateMacResidual K valErr macErr (alpha h) = 0` is FORCED from `ext5Sum3 (r.pi · 3) = 0`!
+       `ext5StateMacResidual K valErr macErr (alpha h) = 0` is FORCED from `ext5Sum n (r.pi · 3) = 0`.
     3. **Discrepancy of `LazyRevocation` and `StaleReplay`**:
-       - Skipping `-tgt_c` leaves discrepancy `(sOld + rho) - (sOld - tgt + rho) = tgt`;
-       - Reverting to `sOld` leaves discrepancy `sOld - (sOld - tgt + rho) = tgt - rho`.
+       `(sOld + rho) - (sOld - tgt + rho) = tgt` and `sOld - (sOld - tgt + rho) = tgt - rho`.
     4. **Direct `signedChainedErasureVerify` Forgery Bound Over Honest Key Share `D = alpha h` (`≤ 1 / p61^5 < 2^-304`)**:
-       For ANY family of receipts `rOfKey : Fp61Ext5 → SignedChainedErasureReceipt ...` in a
-       `LiveStateMacExecution` with non-zero live discrepancy `valErr ≠ 0` and `(K, valErr, macErr)`
-       independent of `D = alpha h`, at most `1` of `p61^5` keys `D` can satisfy
-       `signedChainedErasureVerify ... (rOfKey D)`!
+       At most `1` of `p61^5` honest key shares `D` satisfies `signedChainedErasureVerify` on a
+       non-zero live-state discrepancy `valErr ≠ 0` against `(n - 1)` corrupt custodians!
     5. **Direct `signedChainedErasureVerify` Joint `(c, D)` Forgery Bound (`≤ 2 / p61^5 < 2^-303`)**:
-       For ANY committed coordinate discrepancy `deltaV ≠ 0` (`corruptValErr = ext5CoordResidual deltaV restV c`)
-       and ANY adaptive `macErr(c)`, at most `2 * p61^5` of `(p61^5)^2` pairs `(c, D)` can satisfy
-       `signedChainedErasureVerify ... (rOfCD c D)` (and in the truthful-delta branch, at most `1`
-       of `p61^5` challenges `c` passes `ext5Sum3 (r.pi · 0) = 0`, `< 2^-304`)! -/
+       At most `2 * p61^5` of `(p61^5)^2` pairs `(c, D)` satisfy `signedChainedErasureVerify` when
+       `deltaV ≠ 0`. -/
 theorem signed_chained_erasure_blocks_lazy_and_stale :
     (fp61Ext5Field.card = p61 ^ 5 ∧ 2 ^ 304 < p61 ^ 5) ∧
-    -- (1) Stale prevCommits and non-transitioning state: verifier's own checks. Wrong honest commit: signature hypothesis.
-    (∀ {Commit Tag PubKey Sig Digest : Type} [DecidableEq Commit]
+    -- (1) Stale prevCommits and non-transitioning state: verifier's own checks. Wrong honest commit: Ed448 EUF-CMA hypothesis.
+    (∀ {n : Nat} {Commit Tag PubKey Sig Digest : Type} [DecidableEq Commit]
        (zeroCommit : Commit) (zeroPubKey : PubKey)
-       (tagFn : (Fin 3 → Commit) → Fin 3 → Nat → Nat → (Fin 3 → Commit) → (Fin 3 → Fin 4 → Fp61Ext5) → Tag)
-       (digestFn : UnsignedErasureReceipt Commit Tag → Digest)
-       (sigVerify : PubKey → ErasureAttestMsg Commit Digest → Sig → Bool)
-       (expectedCommittee : Fin 3 → PubKey) (expectedPrevCommits : Fin 3 → Commit)
-       (h : Fin 3) (honestNewCommit : Commit) (proposals : List (ErasureAttestMsg Commit Digest))
-       (r : SignedChainedErasureReceipt Commit Tag PubKey Sig),
-      (∀ (m : ErasureAttestMsg Commit Digest) (sig : Sig),
+       (tagFn : (Fin n → Commit) → Fin n → Nat → Nat → (Fin n → Commit) → (Fin n → Fin 4 → Fp61Ext5) → Tag)
+       (digestFn : UnsignedErasureReceipt n Commit Tag → Digest)
+       (sigVerify : PubKey → ErasureAttestMsg n Commit Digest → Sig → Bool)
+       (expectedCommittee : Fin n → PubKey) (expectedPrevCommits : Fin n → Commit)
+       (h : Fin n) (honestNewCommit : Commit) (proposals : List (ErasureAttestMsg n Commit Digest))
+       (r : SignedChainedErasureReceipt n Commit Tag PubKey Sig),
+      (∀ (m : ErasureAttestMsg n Commit Digest) (sig : Sig),
         sigVerify (expectedCommittee h) m sig = true →
         m ∈ authorizedErasureMessages expectedPrevCommits h honestNewCommit proposals) →
       (r.prevCommits ≠ expectedPrevCommits →
@@ -2114,18 +2480,18 @@ theorem signed_chained_erasure_blocks_lazy_and_stale :
       (r.commits h ≠ honestNewCommit →
         ¬ signedChainedErasureVerify zeroCommit zeroPubKey tagFn digestFn sigVerify
             expectedCommittee expectedPrevCommits r) ∧
-      ((∃ i : Fin 3, r.commits i = expectedPrevCommits i) →
+      ((∃ i : Fin n, r.commits i = expectedPrevCommits i) →
         ¬ signedChainedErasureVerify zeroCommit zeroPubKey tagFn digestFn sigVerify
             expectedCommittee expectedPrevCommits r)) ∧
-    -- (2) Algebraic bridge from `signedChainedErasureVerify` (`r.pi`) directly to live MAC residuals
-    (∀ {Commit Tag PubKey Sig Digest : Type}
+    -- (2) Algebraic bridge from `signedChainedErasureVerify` (`r.pi`) directly to `n`-party live MAC residuals
+    (∀ {n : Nat} {Commit Tag PubKey Sig Digest : Type}
        (zeroCommit : Commit) (zeroPubKey : PubKey)
-       (tagFn : (Fin 3 → Commit) → Fin 3 → Nat → Nat → (Fin 3 → Commit) → (Fin 3 → Fin 4 → Fp61Ext5) → Tag)
-       (digestFn : UnsignedErasureReceipt Commit Tag → Digest)
-       (sigVerify : PubKey → ErasureAttestMsg Commit Digest → Sig → Bool)
-       (expectedCommittee : Fin 3 → PubKey) (expectedPrevCommits : Fin 3 → Commit)
-       (h : Fin 3) (honestVal honestMac alpha : Fin 3 → Fp61Ext5)
-       (r : SignedChainedErasureReceipt Commit Tag PubKey Sig),
+       (tagFn : (Fin n → Commit) → Fin n → Nat → Nat → (Fin n → Commit) → (Fin n → Fin 4 → Fp61Ext5) → Tag)
+       (digestFn : UnsignedErasureReceipt n Commit Tag → Digest)
+       (sigVerify : PubKey → ErasureAttestMsg n Commit Digest → Sig → Bool)
+       (expectedCommittee : Fin n → PubKey) (expectedPrevCommits : Fin n → Commit)
+       (h : Fin n) (honestVal honestMac alpha : Fin n → Fp61Ext5)
+       (r : SignedChainedErasureReceipt n Commit Tag PubKey Sig),
       LiveStateMacExecution h honestVal honestMac alpha r.pi →
       signedChainedErasureVerify zeroCommit zeroPubKey tagFn digestFn sigVerify
         expectedCommittee expectedPrevCommits r →
@@ -2136,15 +2502,15 @@ theorem signed_chained_erasure_blocks_lazy_and_stale :
       (sOld + rho) - (sOld - tgt + rho) = tgt ∧
       sOld - (sOld - tgt + rho) = tgt - rho) ∧
     -- (4) Direct `signedChainedErasureVerify` forgery bound over secret MAC key `D = alpha h` (`<= 1/p61^5 < 2^-304`)
-    (∀ {Commit Tag PubKey Sig Digest : Type}
+    (∀ {n : Nat} {Commit Tag PubKey Sig Digest : Type}
        (zeroCommit : Commit) (zeroPubKey : PubKey)
-       (tagFn : (Fin 3 → Commit) → Fin 3 → Nat → Nat → (Fin 3 → Commit) → (Fin 3 → Fin 4 → Fp61Ext5) → Tag)
-       (digestFn : UnsignedErasureReceipt Commit Tag → Digest)
-       (sigVerify : PubKey → ErasureAttestMsg Commit Digest → Sig → Bool)
-       (expectedCommittee : Fin 3 → PubKey) (expectedPrevCommits : Fin 3 → Commit)
-       (h : Fin 3) (K valErr macErr : Fp61Ext5)
-       (rOfKey : Fp61Ext5 → SignedChainedErasureReceipt Commit Tag PubKey Sig)
-       (honestValOf honestMacOf alphaOf : Fp61Ext5 → Fin 3 → Fp61Ext5)
+       (tagFn : (Fin n → Commit) → Fin n → Nat → Nat → (Fin n → Commit) → (Fin n → Fin 4 → Fp61Ext5) → Tag)
+       (digestFn : UnsignedErasureReceipt n Commit Tag → Digest)
+       (sigVerify : PubKey → ErasureAttestMsg n Commit Digest → Sig → Bool)
+       (expectedCommittee : Fin n → PubKey) (expectedPrevCommits : Fin n → Commit)
+       (h : Fin n) (K valErr macErr : Fp61Ext5)
+       (rOfKey : Fp61Ext5 → SignedChainedErasureReceipt n Commit Tag PubKey Sig)
+       (honestValOf honestMacOf alphaOf : Fp61Ext5 → Fin n → Fp61Ext5)
        (accepts : Fin (p61 ^ 5) → Bool),
       valErr ≠ zeroFp61Ext5 →
       (∀ i : Fin (p61 ^ 5),
@@ -2161,15 +2527,15 @@ theorem signed_chained_erasure_blocks_lazy_and_stale :
       RatProb.lt (finUniformProb (p61 ^ 5) (Nat.pow_pos p61_pos) accepts)
         ⟨1, 2 ^ 304, Nat.two_pow_pos 304⟩) ∧
     -- (5) Direct `signedChainedErasureVerify` joint `(c, D)` forgery bound (`<= 2 / p61^5 < 2^-303`)
-    (∀ {Commit Tag PubKey Sig Digest : Type}
+    (∀ {n : Nat} {Commit Tag PubKey Sig Digest : Type}
        (zeroCommit : Commit) (zeroPubKey : PubKey)
-       (tagFn : (Fin 3 → Commit) → Fin 3 → Nat → Nat → (Fin 3 → Commit) → (Fin 3 → Fin 4 → Fp61Ext5) → Tag)
-       (digestFn : UnsignedErasureReceipt Commit Tag → Digest)
-       (sigVerify : PubKey → ErasureAttestMsg Commit Digest → Sig → Bool)
-       (expectedCommittee : Fin 3 → PubKey) (expectedPrevCommits : Fin 3 → Commit)
-       (h : Fin 3) (K deltaV restV : Fp61Ext5) (macErr : Fp61Ext5 → Fp61Ext5)
-       (rOfCD : Fp61Ext5 → Fp61Ext5 → SignedChainedErasureReceipt Commit Tag PubKey Sig)
-       (honestValOf honestMacOf alphaOf : Fp61Ext5 → Fp61Ext5 → Fin 3 → Fp61Ext5)
+       (tagFn : (Fin n → Commit) → Fin n → Nat → Nat → (Fin n → Commit) → (Fin n → Fin 4 → Fp61Ext5) → Tag)
+       (digestFn : UnsignedErasureReceipt n Commit Tag → Digest)
+       (sigVerify : PubKey → ErasureAttestMsg n Commit Digest → Sig → Bool)
+       (expectedCommittee : Fin n → PubKey) (expectedPrevCommits : Fin n → Commit)
+       (h : Fin n) (K deltaV restV : Fp61Ext5) (macErr : Fp61Ext5 → Fp61Ext5)
+       (rOfCD : Fp61Ext5 → Fp61Ext5 → SignedChainedErasureReceipt n Commit Tag PubKey Sig)
+       (honestValOf honestMacOf alphaOf : Fp61Ext5 → Fp61Ext5 → Fin n → Fp61Ext5)
        (acceptsCD : Fin (p61 ^ 5 * p61 ^ 5) → Bool),
       deltaV ≠ zeroFp61Ext5 →
       (∀ idx : Fin (p61 ^ 5 * p61 ^ 5),
@@ -2187,26 +2553,27 @@ theorem signed_chained_erasure_blocks_lazy_and_stale :
   have hcard : fp61Ext5Field.card = p61 ^ 5 := fp61Ext5Field_card
   have hgt304 : 2 ^ 304 < p61 ^ 5 := p61_pow5_gt_2_pow_304.1
   have hposN : 0 < p61 ^ 5 := Nat.pow_pos p61_pos
-  have hbridge : ∀ {Commit Tag PubKey Sig Digest : Type}
+  have hbridge : ∀ {n : Nat} {Commit Tag PubKey Sig Digest : Type}
       (zeroCommit : Commit) (zeroPubKey : PubKey)
-      (tagFn : (Fin 3 → Commit) → Fin 3 → Nat → Nat → (Fin 3 → Commit) → (Fin 3 → Fin 4 → Fp61Ext5) → Tag)
-      (digestFn : UnsignedErasureReceipt Commit Tag → Digest)
-      (sigVerify : PubKey → ErasureAttestMsg Commit Digest → Sig → Bool)
-      (expectedCommittee : Fin 3 → PubKey) (expectedPrevCommits : Fin 3 → Commit)
-      (h : Fin 3) (honestVal honestMac alpha : Fin 3 → Fp61Ext5)
-      (r : SignedChainedErasureReceipt Commit Tag PubKey Sig),
+      (tagFn : (Fin n → Commit) → Fin n → Nat → Nat → (Fin n → Commit) → (Fin n → Fin 4 → Fp61Ext5) → Tag)
+      (digestFn : UnsignedErasureReceipt n Commit Tag → Digest)
+      (sigVerify : PubKey → ErasureAttestMsg n Commit Digest → Sig → Bool)
+      (expectedCommittee : Fin n → PubKey) (expectedPrevCommits : Fin n → Commit)
+      (h : Fin n) (honestVal honestMac alpha : Fin n → Fp61Ext5)
+      (r : SignedChainedErasureReceipt n Commit Tag PubKey Sig),
       LiveStateMacExecution h honestVal honestMac alpha r.pi →
       signedChainedErasureVerify zeroCommit zeroPubKey tagFn digestFn sigVerify
         expectedCommittee expectedPrevCommits r →
       ext5StateMacResidual (corruptAlphaSum h alpha) (corruptValErr h honestVal r.pi)
         (corruptMacErr h honestMac alpha r.pi) (alpha h) = zeroFp61Ext5 := by
-    intro Commit Tag PubKey Sig Digest zeroCommit zeroPubKey tagFn digestFn sigVerify
+    intro n Commit Tag PubKey Sig Digest zeroCommit zeroPubKey tagFn digestFn sigVerify
           expectedCommittee expectedPrevCommits h honestVal honestMac alpha r hexec hver
-    have hsum0 : ext5Sum3 (fun i => r.pi i 3) = zeroFp61Ext5 := hver.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+    have hcore := hver.2.2.2.2.2.2.2.2
+    have hsum0 : ext5Sum n (fun i => r.pi i 3) = zeroFp61Ext5 := hcore.2.2.2.2.2.2.2
     rw [← receipt_pi3_sum_eq_live_mac_residual h honestVal honestMac alpha r.pi hexec]
     exact hsum0
   refine ⟨⟨hcard, hgt304⟩, ?_, hbridge, ?_, ?_, ?_⟩
-  · intro Commit Tag PubKey Sig Digest inst zeroCommit zeroPubKey tagFn digestFn sigVerify
+  · intro n Commit Tag PubKey Sig Digest inst zeroCommit zeroPubKey tagFn digestFn sigVerify
           expectedCommittee expectedPrevCommits h honestNewCommit proposals r heuf
     refine ⟨?_, ?_, ?_⟩
     · intro hne hver
@@ -2214,7 +2581,8 @@ theorem signed_chained_erasure_blocks_lazy_and_stale :
     · intro hne hver
       have hsigs := hver.2.2.2.2.2.2.2.1
       have hlogged := heuf _ (r.signatures h) (hsigs h)
-      have hpol := _root_.of_decide_eq_true (List.mem_filter.mp hlogged).2
+      have hfilt := Bool.and_eq_true _ _ |>.mp (List.mem_filter.mp hlogged).2
+      have hpol := _root_.of_decide_eq_true hfilt.1
       exact hne hpol.1
     · rintro ⟨i, hi⟩ hver
       have hprev_i := hver.2.2.2.2.2.1 i
@@ -2222,7 +2590,7 @@ theorem signed_chained_erasure_blocks_lazy_and_stale :
       exact hneq_i (hi.trans hprev_i.symm)
   · intro sOld tgt rho
     exact ⟨by grind, by grind⟩
-  · intro Commit Tag PubKey Sig Digest zeroCommit zeroPubKey tagFn digestFn sigVerify
+  · intro n Commit Tag PubKey Sig Digest zeroCommit zeroPubKey tagFn digestFn sigVerify
           expectedCommittee expectedPrevCommits h K valErr macErr rOfKey honestValOf honestMacOf alphaOf
           accepts hval hspec
     have hmono : finCount (p61 ^ 5) accepts ≤
@@ -2243,7 +2611,7 @@ theorem signed_chained_erasure_blocks_lazy_and_stale :
     · rw [h0]; omega
     · have heq1 : finCount (p61 ^ 5) accepts = 1 := by omega
       rw [heq1]; omega
-  · intro Commit Tag PubKey Sig Digest zeroCommit zeroPubKey tagFn digestFn sigVerify
+  · intro n Commit Tag PubKey Sig Digest zeroCommit zeroPubKey tagFn digestFn sigVerify
           expectedCommittee expectedPrevCommits h K deltaV restV macErr rOfCD honestValOf honestMacOf alphaOf
           acceptsCD hdeltaV hspec
     let N := p61 ^ 5
@@ -2334,12 +2702,12 @@ end SignedChainedSoundness
 #print axioms unsigned_erasure_receipt_forgeable
 
 /--
-info: 'Hfhss.ErasureHonestModel.three_corrupt_snapshots_recover_target' depends on axioms: [propext,
+info: 'Hfhss.ErasureHonestModel.all_corrupt_snapshots_recover_target' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
 -/
 #guard_msgs in
-#print axioms three_corrupt_snapshots_recover_target
+#print axioms all_corrupt_snapshots_recover_target
 
 /--
 info: 'Hfhss.ErasureHonestModel.replicated_cnf_two_corrupt_recovers_target' depends on axioms: [propext,
@@ -2382,40 +2750,44 @@ info: 'Hfhss.ErasureHonestModel.receipt_pi3_sum_eq_live_mac_residual' depends on
 #print axioms receipt_pi3_sum_eq_live_mac_residual
 
 /--
-info: 'Hfhss.ErasureHonestModel.oneCorruptPrePostViewR_refresh_bijection' depends on axioms: [propext,
+info: 'Hfhss.ErasureHonestModel.prePostCorruptExceptTwoViewR_refresh_bijection' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
 -/
 #guard_msgs in
-#print axioms oneCorruptPrePostViewR_refresh_bijection
+#print axioms prePostCorruptExceptTwoViewR_refresh_bijection
 
 /--
-info: 'Hfhss.ErasureHonestModel.one_corrupt_view_plus_third_post_share_determines_target_sum' depends on axioms: [propext,
+info: 'Hfhss.ErasureHonestModel.corrupt_except_two_view_plus_peer_post_share_determines_target_sum' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
 -/
 #guard_msgs in
-#print axioms one_corrupt_view_plus_third_post_share_determines_target_sum
+#print axioms corrupt_except_two_view_plus_peer_post_share_determines_target_sum
 
 /--
-info: 'Hfhss.ErasureHonestModel.two_corrupt_view_plus_honest_pre_share_determines_target' depends on axioms: [propext,
+info: 'Hfhss.ErasureHonestModel.corrupt_except_one_view_plus_honest_pre_share_determines_target' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
 -/
 #guard_msgs in
-#print axioms two_corrupt_view_plus_honest_pre_share_determines_target
-
-/-- info: 'Hfhss.ErasureHonestModel.twoCorruptViewR_of_dealt_sharing' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms twoCorruptViewR_of_dealt_sharing
+#print axioms corrupt_except_one_view_plus_honest_pre_share_determines_target
 
 /--
-info: 'Hfhss.ErasureHonestModel.two_corrupt_full_view_hides_erased_target' depends on axioms: [propext,
+info: 'Hfhss.ErasureHonestModel.corruptExceptOneViewR_of_dealt_sharing' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
 -/
 #guard_msgs in
-#print axioms two_corrupt_full_view_hides_erased_target
+#print axioms corruptExceptOneViewR_of_dealt_sharing
+
+/--
+info: 'Hfhss.ErasureHonestModel.corrupt_except_one_full_view_hides_erased_target' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms corrupt_except_one_full_view_hides_erased_target
 
 /-- info: 'Hfhss.ErasureHonestModel.ext5_mac_forgery_le_one' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
@@ -2476,12 +2848,13 @@ info: 'Hfhss.ErasureHonestModel.fp61Ext5_epoch_soundness_lt_2_pow_neg304' depend
 #guard_msgs in
 #print axioms fp61Ext5_sumcheck_sound
 
+#audit_hfhss_theorem unsigned_erasure_receipt_forgeable
 #audit_hfhss_theorem no_refresh_leaks_honest_target_share
 #audit_hfhss_theorem uniform_zero_sum_refresh_hides_target_share
-#audit_hfhss_theorem oneCorruptPrePostViewR_refresh_bijection
-#audit_hfhss_theorem one_corrupt_view_plus_third_post_share_determines_target_sum
-#audit_hfhss_theorem two_corrupt_view_plus_honest_pre_share_determines_target
-#audit_hfhss_theorem two_corrupt_full_view_hides_erased_target
+#audit_hfhss_theorem prePostCorruptExceptTwoViewR_refresh_bijection
+#audit_hfhss_theorem corrupt_except_two_view_plus_peer_post_share_determines_target_sum
+#audit_hfhss_theorem corrupt_except_one_view_plus_honest_pre_share_determines_target
+#audit_hfhss_theorem corrupt_except_one_full_view_hides_erased_target
 #audit_hfhss_theorem one_honest_custodian_erasure_it_unrecoverable
 #audit_hfhss_theorem receipt_pi3_sum_eq_live_mac_residual
 #audit_hfhss_theorem signed_chained_erasure_blocks_lazy_and_stale
