@@ -5,7 +5,9 @@
 // The query is native mod STREAM_Q (no modulus switch), so the answer is b* alone and
 //   b* = B W + H'(W) vec(ksk)   (mod q)
 // is linear in everything the client sent (the Rust DirectStreamSketch relation). The client settles it with its own
-// secret probes (stream_sketch) before it reads s. Unlike the Rust module, no Merkle root over Y is sent. A and the exact products are over STREAM_Q ~ 2^58 and the auxiliary NTT prime ZC_Q_RLWE.
+// secret probes (stream_sketch) before it reads s. Unlike the Rust module, no Merkle root over Y is sent. All arithmetic
+// is over STREAM_Q ~ 2^58, whose 2n-th roots of unity give a native negacyclic NTT (the server engine works in its slot
+// domain, like the Rust one).
 //
 // The server work splits into a public part (mask polynomials and the two Horner chains, from (seed, W) alone) and a
 // per-row part that only reads the uploaded key, so H' vec(ksk) can be computed before the query arrives.
@@ -60,7 +62,8 @@ struct stream_weight {
 };
 
 // The block work that a device can take over: the chain inputs W+_k and W-_k (each n/2 x n residues mod q) of output
-// block jb, from the weight and the Montgomery spectra of the A blocks ([(2 b + limb) n + slot]).
+// block jb (coefficients), from the weight and the Montgomery spectra of the A blocks over the auxiliary prime ZC_Q_RLWE
+// ([(2 b + limb) n + slot], two centered 29-bit limbs).
 struct stream_block_engine {
     virtual ~stream_block_engine() = default;
     virtual bool supports(int ring_n) const = 0;
@@ -141,7 +144,7 @@ struct stream_prepared {
     stream_params params;
     digest seed{};
     int64_t n_cols = 0;
-    std::vector<std::vector<uint64_t>> steps; // [2 jb + chain]: m x ell x n
+    std::vector<std::vector<uint64_t>> steps; // [2 jb + chain]: digit spectra over Z_q, [(k n + slot) ell + l]
     std::vector<uint64_t> a1, a2;             // blocks x n
     size_t state_bytes() const;
 };

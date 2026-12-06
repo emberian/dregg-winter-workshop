@@ -3,11 +3,15 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstring>
 #include <functional>
 #include <future>
+#include <memory>
+#include <mutex>
+#include <thread>
 
 namespace dpw {
 
@@ -17,11 +21,14 @@ using u128 = unsigned __int128;
 using i128 = __int128;
 
 constexpr uint64_t Q = STREAM_Q;
-constexpr uint64_t P = ZC_Q_RLWE;
 constexpr uint64_t Q_FOLD = STREAM_Q_FOLD; // 2^58 = Q_FOLD mod q
 constexpr uint64_t M58 = (1ull << STREAM_Q_BITS) - 1;
-constexpr int LIMB = STREAM_LIMB_BITS_CONST;
 static_assert(Q_FOLD == (1ull << STREAM_Q_BITS) - Q, "STREAM_Q_FOLD mismatch");
+static_assert(4 * Q < (1ull << 60), "lazy butterflies keep values below 4q");
+// The auxiliary prime and limb width of the device block engine (stream_block_engine), and of the exactness bound
+// stream_derive keeps for it.
+constexpr uint64_t P = ZC_Q_RLWE;
+constexpr int LIMB = STREAM_LIMB_BITS_CONST;
 
 inline uint64_t mod_q(u128 x) {
     while (x >> STREAM_Q_BITS) x = (u128) ((uint64_t) x & M58) + (x >> STREAM_Q_BITS) * Q_FOLD;
@@ -33,8 +40,13 @@ inline uint64_t res_q(i128 v) {
     const uint64_t r = mod_q((u128) -v);
     return r ? Q - r : 0;
 }
-inline uint64_t add_q(uint64_t a, uint64_t b) { const uint64_t s = a + b; return s >= Q ? s - Q : s; }
-inline uint64_t neg_q(uint64_t a) { return a ? Q - a : 0; }
+
+// Canonical residues are uniform, so every conditional subtraction below is a select (min with the wrapped
+// difference), never a branch that is mispredicted half the time.
+inline uint64_t red_q(uint64_t x) { return std::min(x, x - Q); }      // x < 2q
+inline uint64_t red_2q(uint64_t x) { return std::min(x, x - 2 * Q); } // x < 4q
+inline uint64_t add_q(uint64_t a, uint64_t b) { return red_q(a + b); }
+inline uint64_t neg_q(uint64_t a) { return red_q(Q - a); }
 inline uint64_t mul_q(uint64_t a, uint64_t b) {
     const u128 p = (u128) a * b;
     const uint64_t x1 = (uint64_t) (p >> STREAM_Q_BITS);
@@ -42,298 +54,498 @@ inline uint64_t mul_q(uint64_t a, uint64_t b) {
     const u128 y = (u128) x1 * Q_FOLD;
     const uint64_t y_hi = (uint64_t) (y >> STREAM_Q_BITS);
     const uint64_t t = y_hi * Q_FOLD + ((uint64_t) y & M58) + x0; // max 6.41e18 < 2^63
-    const uint64_t t2 = (t >> STREAM_Q_BITS) * Q_FOLD + (t & M58); // < 2 * Q
-    return t2 >= Q ? t2 - Q : t2;
+    return red_q((t >> STREAM_Q_BITS) * Q_FOLD + (t & M58));     // < 2 q before the select
 }
-inline int64_t center_q(uint64_t v) { return v > Q / 2 ? (int64_t) v - (int64_t) Q : (int64_t) v; }
+inline int64_t center_q(uint64_t v) { return (int64_t) v - (int64_t) (Q & (0 - (uint64_t) (v > Q / 2))); }
+// a small signed value as a residue
+inline uint64_t res_small(int64_t v) { return (uint64_t) v + (Q & (uint64_t) (v >> 63)); }
 uint64_t pow_q(uint64_t b, uint64_t e) {
     uint64_t r = 1;
     for (; e; e >>= 1, b = mul_q(b, b)) if (e & 1) r = mul_q(r, b);
     return r;
 }
 
-inline uint64_t add_p(uint64_t a, uint64_t b) { const uint64_t s = a + b; return s >= P ? s - P : s; }
-inline uint64_t sub_p(uint64_t a, uint64_t b) { return a >= b ? a - b : a + P - b; }
-inline uint64_t to_p(int64_t v) { return v >= 0 ? (uint64_t) v : P - (uint64_t) -v; }
-inline int64_t from_p(uint64_t v) { return v > P / 2 ? -(int64_t) (P - v) : (int64_t) v; }
-constexpr uint64_t neg_inv_2_64(uint64_t q) {
-    uint64_t inv = q;
-    for (int i = 0; i < 6; ++i) inv = inv * (2 - q * inv);
-    return 0 - inv;
-}
-constexpr uint64_t PINV = neg_inv_2_64(P);
-// Montgomery reduction of a sum of at most four products of residues mod P
-inline uint64_t redc_p(u128 t) {
-    const uint64_t m = (uint64_t) t * PINV;
-    uint64_t u = (uint64_t) ((t + (u128) m * P) >> 64);
-    while (u >= P) u -= P;
-    return u;
-}
+// A constant with its Shoup quotient floor(w 2^64 / q).
+struct shoup {
+    uint64_t w, ws;
+};
+inline shoup shoup_q(uint64_t w) { return {w, (uint64_t) (((u128) w << 64) / Q)}; }
+// a w mod q up to one q: [0, 2q) for any a < 2^64
+inline uint64_t mul_shoup_lazy(uint64_t a, shoup s) { return a * s.w - (uint64_t) (((u128) a * s.ws) >> 64) * Q; }
+inline uint64_t mul_shoup_q(uint64_t a, shoup s) { return red_q(mul_shoup_lazy(a, s)); }
 
-// zc_mont_mul and zc_to_mont, inlinable here
-inline uint64_t mont(uint64_t a, uint64_t b) { return redc_p((u128) a * b); }
-constexpr uint64_t mont_r2() {
-    u128 r = 1;
-    for (int i = 0; i < 128; ++i) r = (r << 1) % P;
-    return (uint64_t) r;
-}
-constexpr uint64_t MONT_R2 = mont_r2();
-inline uint64_t to_mont(uint64_t a) { return mont(a, MONT_R2); }
+// Negacyclic NTT over Z_q[X] / (X^n + 1) (2^28 | q - 1 gives the primitive 2n-th roots), natural slot order:
+// hat[r] = p(psi^(2r + 1)). Cooley-Tukey forward and Gentleman-Sande inverse with the psi twist merged into the
+// twiddles, Shoup products and Harvey lazy butterflies in [0, 4q); one bit-reversal permutation per transform.
+// psi is the root the Rust NttQ picks, so the slot domain is the same on both sides.
+class ntt_q {
+  public:
+    static std::shared_ptr<const ntt_q> for_degree(int n) {
+        static std::mutex mu;
+        static std::vector<std::shared_ptr<const ntt_q>> tables;
+        std::lock_guard<std::mutex> lk(mu);
+        for (const auto & t : tables) {
+            if (t->n == n) return t;
+        }
+        tables.push_back(std::make_shared<const ntt_q>(n));
+        return tables.back();
+    }
 
-int bitrev(int x, int bits) {
-    int r = 0;
-    for (int b = 0; b < bits; ++b) r |= ((x >> b) & 1) << (bits - 1 - b);
-    return r;
-}
-
-// Tables of one ring degree. A "spec" is the aux-field NTT of the two centered 29-bit limbs of a polynomial mod q,
-// stored [lo n][hi n]; slot i holds the value at psi^(2 bitrev(i) + 1).
-struct ring {
-    int n, m, bits;
-    std::shared_ptr<const zc_ntt> ntt;
-    std::vector<uint64_t> psi_pow_m; // psi^i, i < 2n, Montgomery form
-    std::vector<int> rev;            // bitrev over n
-    std::vector<int> perm5;          // slot permutation of tau_5
-    std::vector<int> hk;             // 5^-k mod 2n, k < m
-
-    explicit ring(int n_) : n(n_), m(n_ / 2), bits(0), ntt(zc_ntt::for_degree(n_)) {
+    explicit ntt_q(int n_) : n(n_) {
+        GGML_ASSERT(n >= 4 && n <= STREAM_RING_N_MAX_CONST && (n & (n - 1)) == 0);
+        int bits = 0;
         while ((1 << bits) < n) ++bits;
-        psi_pow_m.resize(2 * n);
-        uint64_t x = 1;
-        for (int i = 0; i < 2 * n; ++i) {
-            psi_pow_m[i] = to_mont(x);
-            x = mont(x, to_mont(ntt->root()));
+        const uint64_t exp = (Q - 1) / (2 * (uint64_t) n);
+        uint64_t psi = 0;
+        for (uint64_t g = 2;; ++g) {
+            psi = pow_q(g, exp);
+            if (pow_q(psi, (uint64_t) n) == Q - 1) break;
         }
-        rev.resize(n);
-        for (int i = 0; i < n; ++i) rev[i] = bitrev(i, bits);
-        perm5 = slot_perm(5);
-        int inv5 = 1;
-        while (inv5 * 5 % (2 * n) != 1) inv5 += 2;
-        hk.resize(m);
-        int h = 1;
-        for (int k = 0; k < m; ++k) {
-            hk[k] = h;
-            h = (int) ((int64_t) h * inv5 % (2 * n));
-        }
-    }
-    // tau_g in the slot domain: out[i] = in[perm[i]]
-    std::vector<int> slot_perm(int g) const {
-        std::vector<int> p(n);
+        std::vector<uint64_t> raw((size_t) 2 * n, 1);
+        for (int i = 1; i < 2 * n; ++i) raw[i] = mul_q(raw[i - 1], psi);
+        auto brv = [&](int i) {
+            int r = 0;
+            for (int b = 0; b < bits; ++b) r |= ((i >> b) & 1) << (bits - 1 - b);
+            return r;
+        };
+        fwd_tw.resize(n);
+        inv_tw.resize(n);
         for (int i = 0; i < n; ++i) {
-            const int e = (int) ((int64_t) g * (2 * rev[i] + 1) % (2 * n));
-            p[i] = rev[(e - 1) / 2];
+            fwd_tw[i] = shoup_q(raw[brv(i)]);
+            inv_tw[i] = shoup_q(raw[(2 * n - brv(i)) % (2 * n)]);
+            if (i < brv(i)) swaps.push_back({(uint32_t) i, (uint32_t) brv(i)});
         }
-        return p;
+        n_inv = shoup_q(pow_q((uint64_t) n, Q - 2));
     }
-    void spec(const uint64_t * poly, uint64_t * out) const {
-        const int64_t half = 1ll << (LIMB - 1);
-        for (int i = 0; i < n; ++i) {
-            const int64_t c = center_q(poly[i]);
-            const int64_t lo = ((c + half) & ((1ll << LIMB) - 1)) - half;
-            out[i] = to_p(lo);
-            out[n + i] = to_p((c - lo) >> LIMB);
+
+    int degree() const { return n; }
+
+    // out[r] = sum_i a[i] psi^((2r + 1) i), canonical in and out
+    void fwd(uint64_t * a) const {
+        const uint64_t two_q = 2 * Q;
+        for (int m = 1, t = n; m < n; m <<= 1) {
+            t >>= 1;
+            for (int i = 0; i < m; ++i) {
+                const shoup w = fwd_tw[m + i];
+                uint64_t * lo = a + (size_t) 2 * t * i;
+                uint64_t * hi = lo + t;
+                for (int j = 0; j < t; ++j) {
+                    const uint64_t u = red_2q(lo[j]);
+                    const uint64_t v = mul_shoup_lazy(hi[j], w);
+                    lo[j] = u + v;
+                    hi[j] = u + two_q - v;
+                }
+            }
         }
-        ntt->forward(out);
-        ntt->forward(out + n);
+        for (int i = 0; i < n; ++i) a[i] = red_q(red_2q(a[i]));
+        bit_reverse(a);
     }
-    void spec_mont(const uint64_t * poly, uint64_t * out) const {
-        spec(poly, out);
-        for (int i = 0; i < 2 * n; ++i) out[i] = to_mont(out[i]);
+
+    // out[j] = n^-1 sum_r a[r] psi^(-(2r + 1) j)
+    void inv(uint64_t * a) const {
+        inv_unscaled_lazy(a);
+        for (int i = 0; i < n; ++i) a[i] = mul_shoup_q(a[i], n_inv);
     }
-    // NTT of a small integer polynomial, Montgomery form
-    template <typename T> void small_mont(const T * d, uint64_t * out) const {
-        for (int i = 0; i < n; ++i) out[i] = to_p((int64_t) d[i]);
-        ntt->forward(out);
-        for (int i = 0; i < n; ++i) out[i] = to_mont(out[i]);
+
+    // Transpose of fwd: out[i] = sum_s a[s] psi^((2s + 1) i), which is n inv(reverse(a)).
+    void fwd_transpose(uint64_t * a) const {
+        std::reverse(a, a + n);
+        inv_unscaled_lazy(a);
+        for (int i = 0; i < n; ++i) a[i] = red_q(a[i]);
     }
-    // acc (spec) += s (spec) * d (small, Montgomery)
-    void mul_add(uint64_t * acc, const uint64_t * s, const uint64_t * d) const {
-        for (int i = 0; i < n; ++i) {
-            acc[i] = add_p(acc[i], mont(s[i], d[i]));
-            acc[n + i] = add_p(acc[n + i], mont(s[n + i], d[i]));
-        }
+
+    shoup n_inv{};
+
+  private:
+    int n;
+    std::vector<shoup> fwd_tw, inv_tw;            // psi^brv(i), psi^-brv(i)
+    std::vector<std::pair<uint32_t, uint32_t>> swaps; // (i, brv(i)), i < brv(i)
+
+    void bit_reverse(uint64_t * a) const {
+        for (const auto & s : swaps) std::swap(a[s.first], a[s.second]);
     }
-    // acc (spec) -> polynomial mod q; destroys acc
-    void finish(uint64_t * acc, uint64_t * out) const {
-        ntt->inverse(acc);
-        ntt->inverse(acc + n);
-        for (int i = 0; i < n; ++i) out[i] = res_q((i128) from_p(acc[i]) + ((i128) from_p(acc[n + i]) << LIMB));
-    }
-    // out = p * d mod (X^n + 1, q)
-    template <typename T> void mul_small(const uint64_t * p, const T * d, uint64_t * out) const {
-        std::vector<uint64_t> s(2 * n), dm(n), acc(2 * n, 0);
-        spec(p, s.data());
-        small_mont(d, dm.data());
-        mul_add(acc.data(), s.data(), dm.data());
-        finish(acc.data(), out);
-    }
-    // out[e] = sum_i v[i] psi^(e i), length 2n, in place
-    void dft2n(uint64_t * v) const {
-        const int l = 2 * n;
-        for (int i = 0; i < l; ++i) {
-            const int j = bitrev(i, bits + 1);
-            if (i < j) std::swap(v[i], v[j]);
-        }
-        for (int len = 2; len <= l; len <<= 1) {
-            const int stride = l / len, half = len / 2;
-            for (int start = 0; start < l; start += len) {
-                for (int j = 0; j < half; ++j) {
-                    const uint64_t u = v[start + j], t = mont(v[start + j + half], psi_pow_m[j * stride]);
-                    v[start + j] = add_p(u, t);
-                    v[start + j + half] = sub_p(u, t);
+
+    // n times the inverse, values in [0, 2q) throughout and on return
+    void inv_unscaled_lazy(uint64_t * a) const {
+        const uint64_t two_q = 2 * Q;
+        bit_reverse(a);
+        for (int m = n, t = 1; m > 1; m >>= 1, t <<= 1) {
+            const int h = m >> 1;
+            for (int i = 0; i < h; ++i) {
+                const shoup w = inv_tw[h + i];
+                uint64_t * lo = a + (size_t) 2 * t * i;
+                uint64_t * hi = lo + t;
+                for (int j = 0; j < t; ++j) {
+                    const uint64_t u = lo[j], v = hi[j];
+                    lo[j] = red_2q(u + v);
+                    hi[j] = mul_shoup_lazy(u + two_q - v, w);
                 }
             }
         }
     }
 };
 
-// Steps after which an exact aux accumulation of `terms_per_step` limb x digit products must be reduced mod q.
-int flush_period(const stream_params & p, int terms_per_step) {
-    const double per_step = (double) terms_per_step * p.n * std::ldexp(1.0, LIMB - 1) * std::ldexp(1.0, p.z_bits - 1);
-    const double s = (double) (P / 2) / per_step;
-    GGML_ASSERT(s >= 8.0);
-    return (int) std::min(s - 2.0, 1024.0);
+// out = a * b mod (X^n + 1, q) with b given by its slots
+void ring_mul_hat(const ntt_q & t, const uint64_t * a, const uint64_t * b_hat, uint64_t * out) {
+    const int n = t.degree();
+    std::copy(a, a + n, out);
+    t.fwd(out);
+    for (int i = 0; i < n; ++i) out[i] = mul_q(out[i], b_hat[i]);
+    t.inv(out);
 }
 
-// Helper matching Rust `expand_ksk_a` / `expand_a_block` XOF conventions.
-std::vector<uint64_t> expand_ksk_a(const digest & seed, const stream_params & p, int l) {
-    return stream_expand_ksk_a(seed, p, l);
+template <typename T> std::vector<uint64_t> small_hat(const ntt_q & t, const T * d) {
+    std::vector<uint64_t> v((size_t) t.degree());
+    for (int i = 0; i < t.degree(); ++i) v[i] = res_small((int64_t) d[i]);
+    t.fwd(v.data());
+    return v;
 }
 
-// ell spectra of the public key parts for the + chain and of their tau_{-1} for the - chain
-std::array<std::vector<uint64_t>, 2> key_specs(const ring & r, const stream_params & p, const uint64_t * polys, bool mont) {
-    std::array<std::vector<uint64_t>, 2> out;
-    std::vector<uint64_t> conj((size_t) p.n);
-    for (int ch = 0; ch < 2; ++ch) {
-        out[ch].resize((size_t) p.ell * 2 * p.n);
-        for (int l = 0; l < p.ell; ++l) {
-            const uint64_t * src = polys + (size_t) l * p.n;
-            if (ch == 1) {
-                // tau_{-1}: a_0 stays, a_i -> -a_{i} X^{n - i}
-                conj[0] = src[0];
-                for (int i = 1; i < p.n; ++i) conj[p.n - i] = neg_q(src[i]);
-                src = conj.data();
+// ---------------------------------------------------------------- block engine over Z_q
+//
+// Everything stays in the slot domain of ntt_q (slot r = value at psi^(2r + 1)), where tau_g is the slot
+// permutation r -> (g (2r + 1) - 1) / 2 and a product is pointwise. The only sequential work is the public Horner
+// chain c1 <- sum_l a_l^ . NTT(D_l(tau_5(c1))) + W_k^, which needs the coefficient domain once per step to cut
+// digits: ell forward transforms and one inverse. Its digit spectra D^_{k,l} are kept, and the session part of the
+// packing is the unrolled sum
+//   c0^[r] = sum_k sum_l D^_{k,l}[s] b^_l[s],  2s + 1 = (2r + 1) 5^k
+// (the - chain reads b^_l[n - 1 - s], the slots of tau_{-1}(b_l)), independent per output slot and per row, with
+// one inverse transform per row at the end. The probe adjoint is the same sum read the other way.
+
+// Bytes of kept chain state resident across a batch of blocks.
+constexpr size_t ENGINE_RESIDENT_BYTES = (size_t) 2 << 30;
+// Output columns per task of mask_rows: each weight row is read as one contiguous run of this many entries.
+constexpr int MASK_GROUP = 16;
+
+// Threads of one chain meet here every phase of every step: a sense-reversing counter, spinning briefly before
+// yielding so that an oversubscribed machine still makes progress.
+class spin_barrier {
+  public:
+    explicit spin_barrier(int n_) : n(n_), left(n_) {}
+    void wait() {
+        if (n == 1) return;
+        const unsigned g = gen.load(std::memory_order_acquire);
+        if (left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            left.store(n, std::memory_order_relaxed);
+            gen.store(g + 1, std::memory_order_release);
+            return;
+        }
+        for (int spins = 0; gen.load(std::memory_order_acquire) == g; ++spins) {
+            if (spins < 1 << 14) {
+#if defined(__x86_64__) || defined(__i386__)
+                __builtin_ia32_pause();
+#elif defined(__aarch64__)
+                __asm__ __volatile__("yield");
+#endif
+            } else {
+                std::this_thread::yield();
             }
-            uint64_t * dst = out[ch].data() + (size_t) l * 2 * p.n;
-            if (mont) r.spec_mont(src, dst); else r.spec(src, dst);
         }
     }
-    return out;
-}
 
-// W+_k = sum_i X^{i 5^-k} f_i and W-_k = sum_i X^{i 5^-k} tau_{-1}(f_i), k < m, for the mask polynomials
-// f_i = n^{-1} sum_b a_b w~_{b, jb n + i} of one output block. One length-2n DFT over the column index per NTT slot.
-struct chain_inputs {
-    std::vector<uint64_t> w[2]; // m x n
+  private:
+    const int n;
+    std::atomic<int> left;
+    std::atomic<unsigned> gen{0};
 };
-chain_inputs block_inputs(const ring & r, const stream_params & p, const std::vector<uint64_t> & a_specs, const stream_weight & w, int jb) {
-    const int n = r.n, m = r.m;
-    const int kb = (int) ((w.k + n - 1) / n);
-    const uint64_t n_inv = pow_q((uint64_t) n, Q - 2);
-    std::vector<uint64_t> f((size_t) n * n, 0);
-    parallel_for(n, [&](int64_t i) {
-        const int64_t col = (int64_t) jb * n + i;
-        if (col >= w.n) return;
-        std::vector<uint64_t> acc((size_t) 2 * n, 0), wp((size_t) n);
-        std::vector<int64_t> d((size_t) n);
-        for (int b = 0; b < kb; ++b) {
-            // w~_{b,col}(X) = sum_c W[b n + c][col] X^{-c}
-            std::fill(d.begin(), d.end(), 0);
-            for (int c = 0; c < n && (int64_t) b * n + c < w.k; ++c) {
-                const int v = w.at((int64_t) b * n + c, col);
-                if (c == 0) d[0] = v; else d[n - c] = -v;
-            }
-            for (int x = 0; x < n; ++x) wp[x] = to_p(d[x]);
-            r.ntt->forward(wp.data());
-            r.mul_add(acc.data(), a_specs.data() + (size_t) b * 2 * n, wp.data());
-        }
-        uint64_t * o = f.data() + (size_t) i * n;
-        r.finish(acc.data(), o);
-        for (int x = 0; x < n; ++x) o[x] = mul_q(o[x], n_inv);
-    });
 
-    chain_inputs out;
-    out.w[0].assign((size_t) m * n, 0);
-    out.w[1].assign((size_t) m * n, 0);
-    std::vector<uint64_t> s((size_t) n * n), hat[2];
-    hat[0].resize((size_t) m * n);
-    hat[1].resize((size_t) m * n);
-    for (int limb = 0; limb < 2; ++limb) {
-        // transposed spectral limbs: s[row * n + i] = f_i^limb(psi^(2 row + 1))
-        parallel_for(n, [&](int64_t i) {
-            const int64_t half = 1ll << (LIMB - 1);
-            std::vector<uint64_t> v((size_t) n);
-            for (int x = 0; x < n; ++x) {
-                const int64_t c = center_q(f[(size_t) i * n + x]);
-                const int64_t lo = ((c + half) & ((1ll << LIMB) - 1)) - half;
-                v[x] = to_p(limb == 0 ? lo : (c - lo) >> LIMB);
-            }
-            r.ntt->forward(v.data());
-            for (int slot = 0; slot < n; ++slot) s[(size_t) r.rev[slot] * n + i] = v[slot];
-        });
-        parallel_for(n, [&](int64_t row) {
-            std::vector<uint64_t> v((size_t) 2 * n, 0);
-            memcpy(v.data(), s.data() + (size_t) row * n, 8 * (size_t) n);
-            r.dft2n(v.data());
-            const int u = 2 * (int) row + 1;
-            for (int k = 0; k < m; ++k) {
-                const int e = (int) ((int64_t) u * r.hk[k] % (2 * n));
-                hat[0][(size_t) k * n + r.rev[row]] = v[e];
-                hat[1][(size_t) k * n + r.rev[n - 1 - row]] = v[(2 * n - e) % (2 * n)];
-            }
-        });
-        const uint64_t mul = limb == 0 ? 1 : 1ull << LIMB;
-        parallel_for(2 * m, [&](int64_t idx) {
-            const int ch = (int) (idx & 1);
-            const size_t k = (size_t) (idx >> 1);
-            uint64_t * h = hat[ch].data() + k * n;
-            r.ntt->inverse(h);
-            uint64_t * o = out.w[ch].data() + k * n;
-            for (int x = 0; x < n; ++x) o[x] = add_q(o[x], mul_q(res_q(from_p(h[x])), mul));
-        });
+// Threads per Horner chain when `chains` run side by side: idle cores join the chains. Hardware threads are counted as
+// SMT pairs (two spinning siblings on one core gain nothing), and the team divides ell so every member transforms the
+// same number of digit polynomials.
+int chain_team(int ell, size_t chains) {
+    const int budget = std::max(1, (int) ((size_t) n_threads() / (2 * chains)));
+    int team = 1;
+    for (int t = 2; t <= std::min(ell, budget); ++t) {
+        if (ell % t == 0) team = t;
     }
-    return out;
+    return team;
 }
 
-// One Horner chain Z_k = W_k u + tau_5(Z_{k+1}), carried as (c0, c1) with a key switch per step. `visit(k, digits)`
-// sees the NTTs (Montgomery) of the ell digit polynomials of every step, k = m - 1 .. 0; the return value is the
-// final public c1.
-std::vector<uint64_t> run_chain(const ring & r, const stream_params & p, const std::vector<uint64_t> & w_k,
-                                const std::vector<uint64_t> & a_specs, const std::function<void(int, const uint64_t *)> & visit) {
-    const int n = r.n;
-    std::vector<uint64_t> c1((size_t) n, 0), c1p((size_t) n), acc((size_t) 2 * n), dm((size_t) p.ell * n);
-    std::vector<int64_t> dig((size_t) p.ell * n);
-    for (int k = r.m - 1; k >= 0; --k) {
+// What every layer of one (params, seed) shares: the transform, 5^-k mod 2n, and the Shoup slots of the key's public
+// parts, slot-reversed for the - chain.
+struct slot_ctx {
+    stream_params p;
+    int n, m;
+    std::shared_ptr<const ntt_q> ntt;
+    std::vector<int> hk;             // 5^-k mod 2n, k < m
+    std::vector<shoup> ksk_hat[2];   // [ch][l n + s]
+    std::vector<uint32_t> tau5_src;  // coefficient j of tau_5(c) is c[src & 0x7fffffff], negated when bit 31 is set
+
+    slot_ctx(const stream_params & p_, const digest & seed) : p(p_), n(p_.n), m(p_.n / 2), ntt(ntt_q::for_degree(p_.n)) {
+        int inv5 = 1;
+        while (inv5 * 5 % (2 * n) != 1) inv5 += 2;
+        hk.resize(m);
+        for (int k = 0, h = 1; k < m; ++k, h = (int) ((int64_t) h * inv5 % (2 * n))) hk[k] = h;
+        tau5_src.resize(n);
         for (int i = 0; i < n; ++i) {
-            const int idx = (int) ((int64_t) i * 5 % (2 * n));
-            if (idx < n) c1p[idx] = c1[i]; else c1p[idx - n] = neg_q(c1[i]);
+            const int e = (5 * i) & (2 * n - 1);
+            tau5_src[e & (n - 1)] = (uint32_t) i | ((e & n) ? 0x80000000u : 0u);
         }
-        const int64_t half = 1ll << (p.z_bits - 1), mask = (1ll << p.z_bits) - 1;
-        for (int i = 0; i < n; ++i) {
-            int64_t v = center_q(c1p[i]);
-            for (int l = 0; l + 1 < p.ell; ++l) {
-                const int64_t d = ((v + half) & mask) - half;
-                dig[(size_t) l * n + i] = d;
-                v = (v - d) >> p.z_bits;
-            }
-            dig[(size_t) (p.ell - 1) * n + i] = v;
-        }
-        std::fill(acc.begin(), acc.end(), 0);
+        ksk_hat[0].resize((size_t) p.ell * n);
+        ksk_hat[1].resize((size_t) p.ell * n);
         for (int l = 0; l < p.ell; ++l) {
-            r.small_mont(dig.data() + (size_t) l * n, dm.data() + (size_t) l * n);
-            r.mul_add(acc.data(), a_specs.data() + (size_t) l * 2 * n, dm.data() + (size_t) l * n);
+            std::vector<uint64_t> a = stream_expand_ksk_a(seed, p, l);
+            ntt->fwd(a.data());
+            for (int s = 0; s < n; ++s) {
+                ksk_hat[0][(size_t) l * n + s] = shoup_q(a[s]);
+                ksk_hat[1][(size_t) l * n + n - 1 - s] = shoup_q(a[s]);
+            }
         }
-        r.finish(acc.data(), c1.data());
-        for (int i = 0; i < n; ++i) c1[i] = add_q(c1[i], w_k[(size_t) k * n + i]);
-        visit(k, dm.data());
     }
-    return c1;
-}
 
-std::vector<uint64_t> layer_a_specs(const ring & r, const stream_params & p, const digest & seed, uint64_t layer, int64_t k) {
-    const int kb = (int) ((k + p.n - 1) / p.n);
-    std::vector<uint64_t> out((size_t) kb * 2 * p.n);
-    for (int b = 0; b < kb; ++b) r.spec_mont(stream_expand_a(seed, p, layer, b).data(), out.data() + (size_t) b * 2 * p.n);
+    // NTT(a_b) of every A block of a layer
+    std::vector<shoup> a_hat(const digest & seed, uint64_t layer, int64_t k) const {
+        const int kb = (int) ((k + n - 1) / n);
+        std::vector<shoup> out((size_t) kb * n);
+        parallel_for(kb, [&](int64_t b) {
+            std::vector<uint64_t> a = stream_expand_a(seed, p, layer, (int) b);
+            ntt->fwd(a.data());
+            for (int s = 0; s < n; ++s) out[(size_t) b * n + s] = shoup_q(a[s]);
+        });
+        return out;
+    }
+
+    // Session keys in the slot domain: out[t][s ell + l] = NTT(b_l)[s].
+    std::vector<std::vector<uint64_t>> key_slots(const std::vector<const uint64_t *> & keys) const {
+        std::vector<std::vector<uint64_t>> out(keys.size());
+        parallel_for((int64_t) keys.size(), [&](int64_t t) {
+            auto & o = out[(size_t) t];
+            o.resize((size_t) n * p.ell);
+            std::vector<uint64_t> v((size_t) n);
+            for (int l = 0; l < p.ell; ++l) {
+                std::copy(keys[(size_t) t] + (size_t) l * n, keys[(size_t) t] + (size_t) (l + 1) * n, v.begin());
+                ntt->fwd(v.data());
+                for (int s = 0; s < n; ++s) o[(size_t) s * p.ell + l] = v[s];
+            }
+        });
+        return out;
+    }
+
+    // Slot spectra of the block's mask polynomials f'_i^ = n^-1 sum_b a_b^ . NTT(w~_{b, jb n + i}), written transposed:
+    // v[r n + i] (zero past the last column). w~(X) = sum_c W[b n + c] X^-c with X^-c = -X^(n - c).
+    void mask_rows(const std::vector<shoup> & a, const stream_weight & w, int jb, uint64_t * v) const {
+        const int groups = (n + MASK_GROUP - 1) / MASK_GROUP;
+        const int kb = (int) ((w.k + n - 1) / n);
+        parallel_for(groups, [&](int64_t g) {
+            const int64_t c0 = (int64_t) jb * n + g * MASK_GROUP;
+            const int width = std::min<int>(MASK_GROUP, n - (int) g * MASK_GROUP);
+            const int cols = (int) std::max<int64_t>(0, std::min<int64_t>(width, w.n - c0));
+            if (cols == 0) {
+                for (int r = 0; r < n; ++r) std::fill(v + (size_t) r * n + g * MASK_GROUP, v + (size_t) r * n + g * MASK_GROUP + width, 0);
+                return;
+            }
+            std::vector<uint64_t> wp((size_t) cols * n), acc((size_t) cols * n, 0);
+            for (int b = 0; b < kb; ++b) {
+                std::fill(wp.begin(), wp.end(), 0);
+                const int rows = (int) std::min<int64_t>(n, w.k - (int64_t) b * n);
+                for (int c = 0; c < rows; ++c) {
+                    const int64_t at = ((int64_t) b * n + c) * w.n + c0;
+                    const size_t x = c == 0 ? 0 : (size_t) (n - c);
+                    if (w.w16) {
+                        for (int j = 0; j < cols; ++j) wp[(size_t) j * n + x] = res_small(c == 0 ? w.w16[at + j] : -(int64_t) w.w16[at + j]);
+                    } else {
+                        for (int j = 0; j < cols; ++j) wp[(size_t) j * n + x] = res_small(c == 0 ? w.w8[at + j] : -(int64_t) w.w8[at + j]);
+                    }
+                }
+                const shoup * ab = a.data() + (size_t) b * n;
+                for (int j = 0; j < cols; ++j) {
+                    uint64_t * x = wp.data() + (size_t) j * n;
+                    uint64_t * o = acc.data() + (size_t) j * n;
+                    ntt->fwd(x);
+                    for (int s = 0; s < n; ++s) o[s] = add_q(o[s], mul_shoup_q(x[s], ab[s]));
+                }
+            }
+            for (int r = 0; r < n; ++r) {
+                uint64_t * row = v + (size_t) r * n + g * MASK_GROUP;
+                for (int j = 0; j < cols; ++j) row[j] = mul_shoup_q(acc[(size_t) j * n + r], ntt->n_inv);
+                for (int j = cols; j < width; ++j) row[j] = 0;
+            }
+        });
+    }
+
+    // Slot spectra of the chain inputs from the transposed mask spectra (destroyed): W+_k(psi^u) =
+    // sum_i f'_i(psi^u) psi^(u i 5^-k), u = 2r + 1, so for each slot r all needed powers are the negacyclic transform
+    // of (f'_i^[r])_i; W-_k reads the conjugate power. out[ch] is m x n.
+    void chain_inputs_hat(std::vector<uint64_t> & v, std::vector<uint64_t> out[2]) const {
+        parallel_for(n, [&](int64_t r) { ntt->fwd(v.data() + (size_t) r * n); });
+        out[0].resize((size_t) m * n);
+        out[1].resize((size_t) m * n);
+        const int mask = 2 * n - 1;
+        // tiles of GATHER_ROWS slots: their rows stay cached while every step writes one line of each output
+        constexpr int GATHER_ROWS = 8;
+        parallel_for((n + GATHER_ROWS - 1) / GATHER_ROWS, [&](int64_t tile) {
+            const int r0 = (int) tile * GATHER_ROWS, r1 = std::min(n, r0 + GATHER_ROWS);
+            for (int k = 0; k < m; ++k) {
+                uint64_t * plus = out[0].data() + (size_t) k * n;
+                uint64_t * minus = out[1].data() + (size_t) k * n;
+                for (int r = r0; r < r1; ++r) {
+                    const int j = (((2 * r + 1) * hk[k]) & mask) >> 1;
+                    plus[r] = v[(size_t) r * n + j];
+                    minus[n - 1 - r] = v[(size_t) r * n + n - 1 - j];
+                }
+            }
+        });
+    }
+
+    // One public Horner chain, k = m - 1 .. 0: c1 <- INTT(sum_l a_l^ . NTT(D_l(tau_5(c1))) + W_k^). Writes the final c1
+    // and every step's digit spectra d[(k n + s) ell + l]. A team of up to ell threads splits each
+    // step (digits and the accumulation by slot range, the ell forward transforms one per thread), meeting at a spin
+    // barrier four times per step; the arithmetic is the same, so the result does not depend on the team size.
+    void chain(int ch, const uint64_t * w_hat, uint64_t * c1_out, uint64_t * d, int team) const {
+        const int ell = p.ell;
+        const shoup * a = ksk_hat[ch].data();
+        const int64_t half = 1ll << (p.z_bits - 1), dmask = (1ll << p.z_bits) - 1;
+        team = std::max(1, std::min(team, ell));
+        std::vector<uint64_t> c1((size_t) n, 0), dig((size_t) ell * n);
+        spin_barrier bar(team);
+        auto work = [&](int w) {
+            const int i0 = (int) ((int64_t) n * w / team), i1 = (int) ((int64_t) n * (w + 1) / team);
+            for (int k = m - 1; k >= 0; --k) {
+                // tau_5 read backwards (coefficient i of tau_5(c1) is +-c1[src]) and its balanced digits
+                for (int i = i0; i < i1; ++i) {
+                    const uint32_t src = tau5_src[i];
+                    const uint64_t x = c1[src & 0x7fffffffu];
+                    int64_t v = center_q((src >> 31) ? neg_q(x) : x);
+                    for (int l = 0; l + 1 < ell; ++l) {
+                        const int64_t digit = ((v + half) & dmask) - half;
+                        dig[(size_t) l * n + i] = res_small(digit);
+                        v = (v - digit) >> p.z_bits;
+                    }
+                    dig[(size_t) (ell - 1) * n + i] = res_small(v);
+                }
+                bar.wait();
+                for (int l = w; l < ell; l += team) ntt->fwd(dig.data() + (size_t) l * n);
+                bar.wait();
+                const uint64_t * wk = w_hat + (size_t) k * n;
+                uint64_t * step = d + (size_t) k * n * ell;
+                for (int s = i0; s < i1; ++s) {
+                    uint64_t acc = wk[s];
+                    for (int l = 0; l < ell; ++l) acc = red_q(acc + mul_shoup_q(dig[(size_t) l * n + s], a[(size_t) l * n + s]));
+                    c1[s] = acc;
+                    for (int l = 0; l < ell; ++l) step[(size_t) s * ell + l] = dig[(size_t) l * n + s];
+                }
+                bar.wait();
+                if (w == 0) ntt->inv(c1.data());
+                bar.wait();
+            }
+        };
+        std::vector<std::thread> helpers;
+        for (int w = 1; w < team; ++w) helpers.emplace_back(work, w);
+        work(0);
+        for (auto & t : helpers) t.join();
+        std::copy(c1.begin(), c1.end(), c1_out);
+    }
+
+    // c0+ + c0- of one block for rows [t0, t1), as coefficients (rows x n). The digit spectra are streamed in storage
+    // order (step k, slot s) and each product lands in output slot r with 2r + 1 = (2s + 1) 5^-k; every task owns a run
+    // of steps and its own exact accumulators.
+    void pack_rows(const uint64_t * dp, const uint64_t * dm, const std::vector<std::vector<uint64_t>> & ks, size_t t0, size_t t1,
+                   uint64_t * out) const {
+        const int ell = p.ell, mask = 2 * n - 1;
+        const size_t rows = t1 - t0;
+        // 2 ell products below 2^116 per step and accumulator: at most 2^11 of them per run keeps a u128 exact
+        const int run = std::max(1, std::min(32, 2048 / (2 * ell)));
+        const int runs = (m + run - 1) / run;
+        std::vector<uint64_t> parts((size_t) runs * rows * n);
+        parallel_for(runs, [&](int64_t c) {
+            std::vector<u128> acc(rows * n, 0);
+            for (int k = (int) c * run; k < std::min(m, ((int) c + 1) * run); ++k) {
+                const uint64_t * dpk = dp + (size_t) k * n * ell;
+                const uint64_t * dmk = dm + (size_t) k * n * ell;
+                for (int s = 0; s < n; ++s) {
+                    const int r = (((2 * s + 1) * hk[k]) & mask) >> 1;
+                    const uint64_t * dps = dpk + (size_t) s * ell;
+                    const uint64_t * dms = dmk + (size_t) s * ell;
+                    for (size_t t = 0; t < rows; ++t) {
+                        const uint64_t * kp = ks[t0 + t].data() + (size_t) s * ell;
+                        const uint64_t * km = ks[t0 + t].data() + (size_t) (n - 1 - s) * ell;
+                        u128 x = 0;
+                        for (int l = 0; l < ell; ++l) x += (u128) dps[l] * kp[l] + (u128) dms[l] * km[l];
+                        acc[t * n + r] += x;
+                    }
+                }
+            }
+            uint64_t * o = parts.data() + (size_t) c * rows * n;
+            for (size_t i = 0; i < rows * n; ++i) o[i] = mod_q(acc[i]);
+        });
+        parallel_for((int64_t) rows, [&](int64_t t) {
+            uint64_t * v = out + (size_t) t * n;
+            std::fill(v, v + n, 0);
+            for (int c = 0; c < runs; ++c) {
+                const uint64_t * part = parts.data() + ((size_t) c * rows + (size_t) t) * n;
+                for (int x = 0; x < n; ++x) v[x] = add_q(v[x], part[x]);
+            }
+            ntt->inv(v);
+        });
+    }
+
+    // rho' = n^-1 reverse(NTT(rho)), the transpose of the inverse transform applied to a probe block
+    std::vector<uint64_t> probe_slots(const uint64_t * rho) const {
+        std::vector<uint64_t> v(rho, rho + n);
+        ntt->fwd(v.data());
+        std::reverse(v.begin(), v.end());
+        for (auto & x : v) x = mul_shoup_q(x, ntt->n_inv);
+        return v;
+    }
+
+    // Adds the slot-domain adjoint of one block's packing on each probe to c_hat[(t ell + l) n + s]:
+    //   c^_l[s] += sum_k rho'[r_k(s)] D+^_{k,l}[s] + sum_k rho'[r_k(n-1-s)] D-^_{k,l}[n-1-s],  2 r_k(s) + 1 = (2s+1) 5^-k.
+    void adjoint_hat(const uint64_t * d[2], const std::vector<std::vector<uint64_t>> & rho_p, uint64_t * c_hat) const {
+        const int ell = p.ell, mask = 2 * n - 1;
+        const size_t probes = rho_p.size();
+        // two products below 2^116 per step and accumulator, at most 2^11 per run
+        const int run = 32, runs = (m + run - 1) / run;
+        std::vector<uint64_t> parts((size_t) runs * probes * ell * n);
+        parallel_for(runs, [&](int64_t c) {
+            std::vector<u128> acc(probes * ell * n, 0);
+            for (int k = (int) c * run; k < std::min(m, ((int) c + 1) * run); ++k) {
+                for (int ch = 0; ch < 2; ++ch) {
+                    const uint64_t * dk = d[ch] + (size_t) k * n * ell;
+                    for (int s = 0; s < n; ++s) {
+                        const int r = (((2 * s + 1) * hk[k]) & mask) >> 1;
+                        const int so = ch == 0 ? s : n - 1 - s;
+                        const uint64_t * dv = dk + (size_t) s * ell;
+                        for (size_t t = 0; t < probes; ++t) {
+                            const u128 x = rho_p[t][r];
+                            u128 * a = acc.data() + t * ell * n + so;
+                            for (int l = 0; l < ell; ++l) a[(size_t) l * n] += x * dv[l];
+                        }
+                    }
+                }
+            }
+            uint64_t * o = parts.data() + (size_t) c * probes * ell * n;
+            for (size_t i = 0; i < acc.size(); ++i) o[i] = mod_q(acc[i]);
+        });
+        const size_t len = probes * ell * n;
+        for (int c = 0; c < runs; ++c) {
+            const uint64_t * part = parts.data() + (size_t) c * len;
+            for (size_t i = 0; i < len; ++i) c_hat[i] = add_q(c_hat[i], part[i]);
+        }
+    }
+};
+
+// The A-block spectra a device block engine reads: the aux-prime NTT of the two centered limbs of each block,
+// Montgomery form, [(2 b + limb) n + slot].
+std::vector<uint64_t> engine_a_specs(const stream_params & p, const digest & seed, uint64_t layer, int64_t k) {
+    const int n = p.n, kb = (int) ((k + n - 1) / n);
+    const auto ntt = zc_ntt::for_degree(n);
+    std::vector<uint64_t> out((size_t) kb * 2 * n);
+    parallel_for(kb, [&](int64_t b) {
+        const std::vector<uint64_t> a = stream_expand_a(seed, p, layer, (int) b);
+        uint64_t * lo = out.data() + (size_t) b * 2 * n;
+        uint64_t * hi = lo + n;
+        const int64_t half = 1ll << (LIMB - 1);
+        auto to_p = [](int64_t v) { return v >= 0 ? (uint64_t) v : P - (uint64_t) -v; };
+        for (int i = 0; i < n; ++i) {
+            const int64_t c = center_q(a[i]);
+            const int64_t l = ((c + half) & ((1ll << LIMB) - 1)) - half;
+            lo[i] = to_p(l);
+            hi[i] = to_p((c - l) >> LIMB);
+        }
+        ntt->forward(lo);
+        ntt->forward(hi);
+        for (int i = 0; i < 2 * n; ++i) lo[i] = zc_to_mont(lo[i]);
+    });
     return out;
 }
 
@@ -342,38 +554,53 @@ struct block_unit {
     int jb;
 };
 
-// Runs fn(unit index, chain inputs) over all output blocks, a bounded batch of inputs held at a time.
-std::array<std::vector<uint64_t>, 2> public_key_specs(const ring & r, const stream_params & p, const digest & seed) {
-    std::vector<uint64_t> polys;
-    for (int l = 0; l < p.ell; ++l) {
-        const auto a = expand_ksk_a(seed, p, l);
-        polys.insert(polys.end(), a.begin(), a.end());
-    }
-    return key_specs(r, p, polys.data(), false);
-}
+// Final c1 of the + and - chain (the public A1, A2 of the block, coefficients) and the digit spectra of both chains, d[ch][(k n + s) ell + l]: in caller storage, or in `own`, left uninitialised because the chain writes every
+// word (a zero fill would be a serial pass over (ell / 2) n^2 words ahead of the chain).
+struct block_chains {
+    std::vector<uint64_t> a[2];
+    std::unique_ptr<uint64_t[]> own[2];
+    uint64_t * d[2] = {nullptr, nullptr};
+};
 
-void for_blocks(const ring & r, const stream_params & p, const std::vector<stream_weight> & ws, const std::vector<std::vector<uint64_t>> & a_specs,
-                const std::vector<block_unit> & units, stream_block_engine * engine, stream_pack_stats * stats,
-                const std::function<void(size_t, size_t, const std::vector<chain_inputs> &)> & fn) {
+// Where a chain writes its digit spectra (m n ell words), or null for storage owned by the block_chains.
+using digit_sink = std::function<uint64_t *(const block_unit &, int ch)>;
+
+// Runs fn(unit, chains) for every unit in order. Units go in batches whose 2 * batch public chains run side by side,
+// batch bounded by the thread count and by ENGINE_RESIDENT_BYTES of chain state. With an engine that supports the
+// ring degree the chain inputs of the next batch come from the device (coefficients, moved to the slot domain here)
+// while the chains of the current one run.
+void for_units(const slot_ctx & c, const digest & seed, const std::vector<uint64_t> & layers, const std::vector<stream_weight> & ws,
+               const std::vector<block_unit> & units, const digit_sink & sink, stream_block_engine * engine,
+               stream_pack_stats * stats, const std::function<void(const block_unit &, block_chains &)> & fn) {
     if (stats) stats->blocks += units.size();
-    // each held block costs a few n x n tables
-    const size_t batch = std::max<size_t>(1, (size_t) n_threads() * 2048 * 2048 / ((size_t) p.n * p.n < 2048 * 2048 ? 2048 * 2048 : (size_t) p.n * p.n));
-    if (engine && engine->supports(p.n)) {
+    if (units.empty()) return;
+    const int n = c.n, m = c.m;
+    const size_t per_block = (size_t) (c.p.ell + 2) * n * n * 8;
+    const size_t batch = std::max<size_t>(1, std::min<size_t>(ENGINE_RESIDENT_BYTES / per_block, ((size_t) n_threads() + 1) / 2));
+    using inputs = std::array<std::vector<uint64_t>, 2>;
+    std::function<std::vector<inputs>(size_t)> produce;
+    std::vector<std::vector<uint64_t>> engine_specs;
+    std::vector<std::shared_ptr<void>> local(ws.size());
+    std::vector<stream_weight> dw = ws;
+    const bool device = engine && engine->supports(n);
+    std::vector<std::vector<shoup>> a_hat;
+    if (device) {
         // device copies live in the caller's slot, else for this pass alone
-        std::vector<std::shared_ptr<void>> local(ws.size());
-        std::vector<stream_weight> dw = ws;
         for (size_t j = 0; j < dw.size(); ++j) {
             if (!dw[j].dev) dw[j].dev = &local[j];
+            engine_specs.push_back(engine_a_specs(c.p, seed, layers[j], ws[j].k));
         }
-        const size_t step = std::max<size_t>(1, std::min<size_t>(batch, (size_t) n_threads() / 2));
-        auto produce = [&](size_t u0) {
-            const size_t cnt = std::min(step, units.size() - u0);
-            std::vector<chain_inputs> in(cnt);
+        produce = [&](size_t u0) {
+            const size_t cnt = std::min(batch, units.size() - u0);
+            std::vector<inputs> in(cnt);
             const double t0 = now_ms();
             for (size_t i = 0; i < cnt; ++i) {
                 const block_unit & u = units[u0 + i];
                 std::string err;
-                if (!engine->chain_inputs(p.n, a_specs[u.job], dw[u.job], u.jb, in[i].w, err)) GGML_ABORT("dark-pouw: stream block engine: %s", err.c_str());
+                std::vector<uint64_t> out[2];
+                if (!engine->chain_inputs(n, engine_specs[u.job], dw[u.job], u.jb, out, err)) GGML_ABORT("dark-pouw: stream block engine: %s", err.c_str());
+                in[i][0] = std::move(out[0]);
+                in[i][1] = std::move(out[1]);
             }
             if (stats) {
                 stats->engine_ms += now_ms() - t0;
@@ -381,29 +608,49 @@ void for_blocks(const ring & r, const stream_params & p, const std::vector<strea
             }
             return in;
         };
-        std::future<std::vector<chain_inputs>> next;
-        if (!units.empty()) next = std::async(std::launch::async, produce, (size_t) 0);
-        for (size_t u0 = 0; u0 < units.size(); u0 += step) {
-            const std::vector<chain_inputs> in = next.get();
-            if (u0 + step < units.size()) next = std::async(std::launch::async, produce, u0 + step);
-            fn(u0, in.size(), in);
-        }
-        return;
+    } else {
+        for (size_t j = 0; j < ws.size(); ++j) a_hat.push_back(c.a_hat(seed, layers[j], ws[j].k));
     }
+    std::future<std::vector<inputs>> next;
+    if (device) next = std::async(std::launch::async, produce, (size_t) 0);
     for (size_t u0 = 0; u0 < units.size(); u0 += batch) {
         const size_t cnt = std::min(batch, units.size() - u0);
-        std::vector<chain_inputs> in(cnt);
-        const std::function<void(int64_t)> one = [&](int64_t i) {
-            const block_unit & u = units[u0 + (size_t) i];
-            in[(size_t) i] = block_inputs(r, p, a_specs[u.job], ws[u.job], u.jb);
-        };
-        // few blocks: one after the other so that each uses every thread inside
-        if (cnt * 2 < (size_t) n_threads()) {
-            for (size_t i = 0; i < cnt; ++i) one((int64_t) i);
+        std::vector<inputs> in;
+        if (device) {
+            in = next.get();
+            if (u0 + batch < units.size()) next = std::async(std::launch::async, produce, u0 + batch);
+            parallel_for((int64_t) (cnt * 2 * m), [&](int64_t i) {
+                const size_t b = (size_t) i / (2 * m), ch = ((size_t) i / m) % 2, k = (size_t) i % m;
+                c.ntt->fwd(in[b][ch].data() + k * n);
+            });
         } else {
-            parallel_for((int64_t) cnt, one);
+            in.resize(cnt);
+            std::vector<uint64_t> v((size_t) n * n);
+            for (size_t i = 0; i < cnt; ++i) {
+                const block_unit & u = units[u0 + i];
+                c.mask_rows(a_hat[u.job], ws[u.job], u.jb, v.data());
+                std::vector<uint64_t> out[2];
+                c.chain_inputs_hat(v, out);
+                in[i][0] = std::move(out[0]);
+                in[i][1] = std::move(out[1]);
+            }
         }
-        fn(u0, cnt, in);
+        std::vector<block_chains> bc(cnt);
+        const int team = n >= 1024 ? chain_team(c.p.ell, 2 * cnt) : 1;
+        parallel_for((int64_t) (cnt * 2), [&](int64_t task) {
+            const size_t i = (size_t) task / 2;
+            const int ch = (int) (task % 2);
+            block_chains & b = bc[i];
+            b.a[ch].resize((size_t) n);
+            b.d[ch] = sink ? sink(units[u0 + i], ch) : nullptr;
+            if (!b.d[ch]) {
+                b.own[ch].reset(new uint64_t[(size_t) m * n * c.p.ell]);
+                b.d[ch] = b.own[ch].get();
+            }
+            c.chain(ch, in[i][ch].data(), b.a[ch].data(), b.d[ch], team);
+        });
+        in.clear();
+        for (size_t i = 0; i < cnt; ++i) fn(units[u0 + i], bc[i]);
     }
 }
 
@@ -764,79 +1011,32 @@ bool stream_window_ok(const stream_layer & lp, const int8_t * x, size_t rows) {
 void stream_pack(const stream_params & p, const digest & seed, const std::vector<const uint64_t *> & keys, std::vector<stream_pack_job> & jobs,
                  stream_block_engine * engine, stream_pack_stats * stats) {
     const double wall0 = now_ms();
-    const ring r(p.n);
     const int n = p.n;
     const size_t rows = keys.size();
-    const auto ksk_a = public_key_specs(r, p, seed);
-    std::vector<std::array<std::vector<uint64_t>, 2>> row_specs(rows);
-    parallel_for((int64_t) rows, [&](int64_t t) { row_specs[(size_t) t] = key_specs(r, p, keys[(size_t) t], false); });
-
     std::vector<stream_weight> ws;
-    std::vector<std::vector<uint64_t>> a_specs;
+    std::vector<uint64_t> layers;
     std::vector<block_unit> units;
     for (size_t j = 0; j < jobs.size(); ++j) {
         ws.push_back(jobs[j].w);
-        a_specs.push_back(layer_a_specs(r, p, seed, jobs[j].layer, jobs[j].w.k));
+        layers.push_back(jobs[j].layer);
         const int blocks = p.blocks(jobs[j].w.n);
         jobs[j].out.assign(rows * (size_t) blocks * n, 0);
         for (int jb = 0; jb < blocks; ++jb) units.push_back({j, jb});
     }
     if (rows == 0) return;
-    const int period = flush_period(p, p.ell);
-    for_blocks(r, p, ws, a_specs, units, engine, stats, [&](size_t u0, size_t cnt, const std::vector<chain_inputs> & in) {
-        // the public chain is recomputed per row group, so rows split only when there are idle threads and many rows
-        const size_t groups = std::max<size_t>(1, std::min((size_t) n_threads() / (2 * cnt), rows / 8));
-        std::vector<std::vector<uint64_t>> part(cnt * 2 * groups); // rows of the group x n
-        parallel_for((int64_t) part.size(), [&](int64_t task) {
-            const size_t i = (size_t) task / (2 * groups), ch = ((size_t) task / groups) % 2, g = (size_t) task % groups;
-            const size_t t0 = rows * g / groups, t1 = rows * (g + 1) / groups, nr = t1 - t0;
-            // c0 of every row as an exact accumulation in the slot domain
-            std::vector<uint64_t> c0(nr * 2 * n, 0), tmp((size_t) 2 * n), poly((size_t) n);
-            int since = 0;
-            run_chain(r, p, in[i].w[ch], ksk_a[ch], [&](int, const uint64_t * dm) {
-                for (size_t t = 0; t < nr; ++t) {
-                    uint64_t * c = c0.data() + t * 2 * n;
-                    const uint64_t * b = row_specs[t0 + t][ch].data();
-                    for (int limb = 0; limb < 2; ++limb) {
-                        uint64_t * o = tmp.data() + (size_t) limb * n;
-                        const uint64_t * src = c + (size_t) limb * n;
-                        const uint64_t * bl = b + (size_t) limb * n;
-                        for (int x = 0; x < n; ++x) {
-                            u128 acc = 0;
-                            uint64_t sum = src[r.perm5[x]];
-                            for (int l = 0; l < p.ell; ++l) {
-                                acc += (u128) bl[(size_t) l * 2 * n + x] * dm[(size_t) l * n + x];
-                                if ((l & 3) == 3 || l + 1 == p.ell) {
-                                    sum = add_p(sum, redc_p(acc));
-                                    acc = 0;
-                                }
-                            }
-                            o[x] = sum;
-                        }
-                    }
-                    memcpy(c, tmp.data(), 16 * (size_t) n);
-                }
-                if (++since == period) {
-                    since = 0;
-                    for (size_t t = 0; t < nr; ++t) {
-                        uint64_t * c = c0.data() + t * 2 * n;
-                        r.finish(c, poly.data());
-                        r.spec(poly.data(), c);
-                    }
-                }
-            });
-            auto & out = part[(size_t) task];
-            out.resize(nr * n);
-            for (size_t t = 0; t < nr; ++t) r.finish(c0.data() + t * 2 * n, out.data() + t * n);
-        });
-        for (size_t task = 0; task < part.size(); ++task) {
-            const size_t i = task / (2 * groups), g = task % groups;
-            const block_unit & u = units[u0 + i];
-            const size_t blocks = (size_t) p.blocks(jobs[u.job].w.n);
-            const size_t t0 = rows * g / groups, nr = part[task].size() / n;
-            for (size_t t = 0; t < nr; ++t) {
-                uint64_t * o = jobs[u.job].out.data() + ((t0 + t) * blocks + u.jb) * n;
-                for (int x = 0; x < n; ++x) o[x] = add_q(o[x], part[task][t * n + x]);
+    const slot_ctx c(p, seed);
+    const auto ks = c.key_slots(keys);
+    // rows go in groups whose u128 accumulators stay near 4 MiB per task
+    const size_t group = std::max<size_t>(1, ((size_t) 1 << 22) / (16 * (size_t) n));
+    std::vector<uint64_t> part;
+    for_units(c, seed, layers, ws, units, nullptr, engine, stats, [&](const block_unit & u, block_chains & bc) {
+        const size_t blocks = (size_t) p.blocks(jobs[u.job].w.n);
+        for (size_t t0 = 0; t0 < rows; t0 += group) {
+            const size_t t1 = std::min(rows, t0 + group);
+            part.resize((t1 - t0) * n);
+            c.pack_rows(bc.d[0], bc.d[1], ks, t0, t1, part.data());
+            for (size_t t = t0; t < t1; ++t) {
+                std::copy(part.begin() + (t - t0) * n, part.begin() + (t - t0 + 1) * n, jobs[u.job].out.begin() + (t * blocks + u.jb) * n);
             }
         }
     });
@@ -852,10 +1052,7 @@ size_t stream_prepared::state_bytes() const {
 void stream_prepare(const stream_params & p, const digest & seed, uint64_t layer, const stream_weight & w, stream_prepared & out,
                     stream_block_engine * engine, stream_pack_stats * stats) {
     const double wall0 = now_ms();
-    const ring r(p.n);
-    const auto ksk_a = public_key_specs(r, p, seed);
-    const std::vector<stream_weight> ws = {w};
-    const std::vector<std::vector<uint64_t>> a_specs = {layer_a_specs(r, p, seed, layer, w.k)};
+    const slot_ctx c(p, seed);
     const int blocks = p.blocks(w.n);
     std::vector<block_unit> units;
     for (int jb = 0; jb < blocks; ++jb) units.push_back({0, jb});
@@ -866,72 +1063,34 @@ void stream_prepare(const stream_params & p, const digest & seed, uint64_t layer
     out.steps.resize((size_t) blocks * 2);
     out.a1.assign((size_t) blocks * p.n, 0);
     out.a2 = out.a1;
-    const size_t step = (size_t) p.ell * p.n;
-    for_blocks(r, p, ws, a_specs, units, engine, stats, [&](size_t u0, size_t cnt, const std::vector<chain_inputs> & in) {
-        parallel_for((int64_t) (cnt * 2), [&](int64_t task) {
-            const size_t i = (size_t) task / 2;
-            const int ch = (int) (task % 2), jb = units[u0 + i].jb;
-            auto & keep = out.steps[(size_t) jb * 2 + ch];
-            keep.resize((size_t) r.m * step);
-            const auto c1 = run_chain(r, p, in[i].w[ch], ksk_a[ch], [&](int k, const uint64_t * dm) { memcpy(keep.data() + (size_t) k * step, dm, 8 * step); });
-            memcpy((ch == 0 ? out.a1 : out.a2).data() + (size_t) jb * p.n, c1.data(), 8 * (size_t) p.n);
-        });
+    // the digit spectra go straight into out.steps
+    const digit_sink keep = [&](const block_unit & u, int ch) {
+        auto & d = out.steps[(size_t) u.jb * 2 + ch];
+        d.resize((size_t) c.m * c.n * p.ell);
+        return d.data();
+    };
+    for_units(c, seed, {layer}, {w}, units, keep, engine, stats, [&](const block_unit & u, block_chains & bc) {
+        for (int ch = 0; ch < 2; ++ch) std::copy(bc.a[ch].begin(), bc.a[ch].end(), (ch == 0 ? out.a1 : out.a2).begin() + (size_t) u.jb * p.n);
     });
     if (stats) stats->wall_ms += now_ms() - wall0;
 }
 
-// c0 = sum_k tau_5^k(sum_l D_{k,l} b_l), unrolled so that slot ranges are independent. A run of at most `period` steps
-// is exact over the aux prime; each run is brought back mod q on its own.
 void stream_pack_prepared(const stream_prepared & prep, const std::vector<const uint64_t *> & keys, std::vector<uint64_t> & out) {
     const stream_params & p = prep.params;
-    const ring r(p.n);
-    const int n = p.n, m = r.m;
+    const int n = p.n;
     const size_t rows = keys.size(), blocks = prep.steps.size() / 2;
     out.assign(rows * blocks * n, 0);
     if (rows == 0) return;
-    std::vector<std::array<std::vector<uint64_t>, 2>> row_specs(rows);
-    parallel_for((int64_t) rows, [&](int64_t t) { row_specs[(size_t) t] = key_specs(r, p, keys[(size_t) t], false); });
-    const int period = flush_period(p, p.ell), runs = (m + period - 1) / period;
-    const size_t chains = rows * blocks * 2;
-    const int parts = (int) std::max<size_t>(1, std::min<size_t>(16, 2 * (size_t) n_threads() / chains));
-    std::vector<uint64_t> acc(chains * runs * 2 * n, 0);
-    parallel_for((int64_t) (chains * parts), [&](int64_t task) {
-        const size_t chain = (size_t) task / parts;
-        const int part = (int) (task % parts), x0 = n * part / parts, x1 = n * (part + 1) / parts;
-        const size_t t = chain / (blocks * 2), unit = chain % (blocks * 2);
-        const uint64_t * steps = prep.steps[unit].data();
-        const uint64_t * b = row_specs[t][unit % 2].data();
-        std::vector<int> y((size_t) (x1 - x0));
-        for (int x = x0; x < x1; ++x) y[x - x0] = x;
-        for (int k = 0; k < m; ++k) {
-            const uint64_t * dm = steps + (size_t) k * p.ell * n;
-            uint64_t * o = acc.data() + (chain * runs + k / period) * 2 * n;
-            for (int x = x0; x < x1; ++x) {
-                const int at = y[x - x0];
-                for (int limb = 0; limb < 2; ++limb) {
-                    const uint64_t * bl = b + (size_t) limb * n + at;
-                    u128 wide = 0;
-                    uint64_t sum = o[limb * n + x];
-                    for (int l = 0; l < p.ell; ++l) {
-                        wide += (u128) bl[(size_t) l * 2 * n] * dm[(size_t) l * n + at];
-                        if ((l & 3) == 3 || l + 1 == p.ell) {
-                            sum = add_p(sum, redc_p(wide));
-                            wide = 0;
-                        }
-                    }
-                    o[limb * n + x] = sum;
-                }
-                y[x - x0] = r.perm5[at];
-            }
-        }
-    });
-    std::vector<uint64_t> poly(chains * runs * n);
-    parallel_for((int64_t) (chains * runs), [&](int64_t i) { r.finish(acc.data() + (size_t) i * 2 * n, poly.data() + (size_t) i * n); });
-    for (size_t chain = 0; chain < chains; ++chain) {
-        const size_t t = chain / (blocks * 2), jb = (chain % (blocks * 2)) / 2;
-        uint64_t * o = out.data() + (t * blocks + jb) * n;
-        for (int run = 0; run < runs; ++run) {
-            for (int x = 0; x < n; ++x) o[x] = add_q(o[x], poly[(chain * runs + run) * n + x]);
+    const slot_ctx c(p, prep.seed);
+    const auto ks = c.key_slots(keys);
+    const size_t group = std::max<size_t>(1, ((size_t) 1 << 22) / (16 * (size_t) n));
+    std::vector<uint64_t> part;
+    for (size_t jb = 0; jb < blocks; ++jb) {
+        for (size_t t0 = 0; t0 < rows; t0 += group) {
+            const size_t t1 = std::min(rows, t0 + group);
+            part.resize((t1 - t0) * n);
+            c.pack_rows(prep.steps[2 * jb].data(), prep.steps[2 * jb + 1].data(), ks, t0, t1, part.data());
+            for (size_t t = t0; t < t1; ++t) std::copy(part.begin() + (t - t0) * n, part.begin() + (t - t0 + 1) * n, out.begin() + (t * blocks + jb) * n);
         }
     }
 }
@@ -940,12 +1099,11 @@ void stream_sketch_build(const digest & key, std::vector<stream_sketch_job> & jo
     if (jobs.empty()) return;
     const stream_params p = jobs[0].out->lp.params;
     const digest seed = jobs[0].out->lp.seed;
-    const ring r(p.n);
+    const slot_ctx c(p, seed);
     const int n = p.n, tau = STREAM_SKETCH_TAU;
-    const auto ksk_a = public_key_specs(r, p, seed);
 
     std::vector<stream_weight> ws;
-    std::vector<std::vector<uint64_t>> a_specs;
+    std::vector<uint64_t> layers;
     std::vector<block_unit> units;
     for (size_t j = 0; j < jobs.size(); ++j) {
         stream_sketch & sk = *jobs[j].out;
@@ -983,66 +1141,28 @@ void stream_sketch_build(const digest & key, std::vector<stream_sketch_job> & jo
             sk.v[(size_t) t * w.k + kk] = res_q(acc);
         });
         ws.push_back(w);
-        a_specs.push_back(layer_a_specs(r, p, seed, sk.lp.layer, w.k));
+        layers.push_back(sk.lp.layer);
         for (int jb = 0; jb < blocks; ++jb) units.push_back({j, jb});
     }
-    const int period = flush_period(p, 1);
-    for_blocks(r, p, ws, a_specs, units, engine, nullptr, [&](size_t u0, size_t cnt, const std::vector<chain_inputs> & in) {
-        std::vector<std::vector<uint64_t>> part(cnt * 2), a_out(cnt * 2); // tau x ell x n, n
-        parallel_for((int64_t) (cnt * 2), [&](int64_t task) {
-            const size_t i = (size_t) task / 2;
-            const int ch = (int) (task % 2);
-            const block_unit & u = units[u0 + i];
-            const stream_sketch & sk = *jobs[u.job].out;
-            const int blocks = sk.lp.blocks();
-            std::vector<uint64_t> rho_spec((size_t) tau * 2 * n);
-            for (int t = 0; t < tau; ++t) r.spec(sk.rho.data() + ((size_t) t * blocks + u.jb) * n, rho_spec.data() + (size_t) t * 2 * n);
-            const std::vector<int> conj = r.slot_perm(2 * n - 1);
-            std::vector<uint64_t> acc((size_t) tau * p.ell * 2 * n, 0), moved((size_t) 2 * n), x((size_t) n), tmp((size_t) 2 * n), poly((size_t) n);
-            auto & out = part[(size_t) task];
-            out.assign((size_t) tau * p.ell * n, 0);
-            int since = 0;
-            auto flush = [&]() {
-                for (int t = 0; t < tau * p.ell; ++t) {
-                    uint64_t * a = acc.data() + (size_t) t * 2 * n;
-                    r.finish(a, poly.data());
-                    for (int y = 0; y < n; ++y) out[(size_t) t * n + y] = add_q(out[(size_t) t * n + y], poly[y]);
-                    std::fill(a, a + 2 * n, 0);
-                }
-                since = 0;
-            };
-            a_out[(size_t) task] = run_chain(r, p, in[i].w[ch], ksk_a[ch], [&](int k, const uint64_t * dm) {
-                // step k adds tau_{5^k}(sum_l D_l b'_l); its adjoint on probe rho is tau_{5^-k}(rho). The + chain then
-                // multiplies by tau_{-1}(D); the - chain (b' = tau_{-1}(b)) by D with rho moved once more.
-                const std::vector<int> perm = r.slot_perm(ch == 0 ? r.hk[k] : (2 * n - r.hk[k]) % (2 * n));
-                for (int l = 0; l < p.ell; ++l) {
-                    const uint64_t * d = dm + (size_t) l * n;
-                    if (ch == 0) {
-                        for (int y = 0; y < n; ++y) x[y] = d[conj[y]];
-                        d = x.data();
-                    }
-                    for (int t = 0; t < tau; ++t) {
-                        const uint64_t * s = rho_spec.data() + (size_t) t * 2 * n;
-                        for (int y = 0; y < n; ++y) {
-                            moved[y] = s[perm[y]];
-                            moved[n + y] = s[n + perm[y]];
-                        }
-                        r.mul_add(acc.data() + ((size_t) t * p.ell + l) * 2 * n, moved.data(), d);
-                    }
-                }
-                if (++since == period) flush();
-            });
-            flush();
-        });
-        for (size_t task = 0; task < cnt * 2; ++task) {
-            const block_unit & u = units[u0 + task / 2];
-            stream_sketch & sk = *jobs[u.job].out;
-            for (size_t y = 0; y < part[task].size(); ++y) sk.c[y] = add_q(sk.c[y], part[task][y]);
-            memcpy((task % 2 == 0 ? sk.a1 : sk.a2).data() + (size_t) u.jb * n, a_out[task].data(), 8 * (size_t) n);
-        }
+    // c = H'^T rho: the slot-domain adjoint accumulated over the blocks of each weight, then one NTT^T per key polynomial
+    std::vector<std::vector<uint64_t>> c_hat(jobs.size(), std::vector<uint64_t>((size_t) tau * p.ell * n, 0));
+    for_units(c, seed, layers, ws, units, nullptr, engine, nullptr, [&](const block_unit & u, block_chains & bc) {
+        stream_sketch & sk = *jobs[u.job].out;
+        const int blocks = sk.lp.blocks();
+        std::vector<std::vector<uint64_t>> rho_p(tau);
+        for (int t = 0; t < tau; ++t) rho_p[t] = c.probe_slots(sk.rho.data() + ((size_t) t * blocks + u.jb) * n);
+        const uint64_t * d[2] = {bc.d[0], bc.d[1]};
+        c.adjoint_hat(d, rho_p, c_hat[u.job].data());
+        std::copy(bc.a[0].begin(), bc.a[0].end(), sk.a1.begin() + (size_t) u.jb * n);
+        std::copy(bc.a[1].begin(), bc.a[1].end(), sk.a2.begin() + (size_t) u.jb * n);
     });
     for (size_t j = 0; j < jobs.size(); ++j) {
         stream_sketch & sk = *jobs[j].out;
+        parallel_for((int64_t) tau * p.ell, [&](int64_t i) {
+            uint64_t * v = c_hat[j].data() + (size_t) i * n;
+            c.ntt->fwd_transpose(v);
+            std::copy(v, v + n, sk.c.begin() + (size_t) i * n);
+        });
         sk.lp.mask_digest = stream_mask_public_digest(p, seed, sk.lp.layer, sk.lp.w_digest, sk.a1, sk.a2);
     }
 }
@@ -1071,20 +1191,21 @@ bool stream_session::agree(const stream_layer & lp, const std::vector<std::vecto
 stream_session::stream_session(const stream_params & p_, const digest & seed_, size_t rows, const digest & entropy_)
     : p(p_), seed(seed_), entropy(entropy_), rows_(rows) {
     GGML_ASSERT(p.valid() && rows >= 1);
-    const ring r(p.n);
+    const auto ntt = ntt_q::for_degree(p.n);
     const int n = p.n;
     s.resize(rows * (size_t) n);
     ksk.resize(rows);
     std::vector<std::vector<uint64_t>> ksk_a;
-    for (int l = 0; l < p.ell; ++l) ksk_a.push_back(expand_ksk_a(seed, p, l));
+    for (int l = 0; l < p.ell; ++l) ksk_a.push_back(stream_expand_ksk_a(seed, p, l));
     parallel_for((int64_t) rows, [&](int64_t t) {
         int8_t * st = s.data() + (size_t) t * n;
         field_stream sr = client_stream(entropy, STREAM_TAG_CLIENT_SECRET, (uint64_t) t, 0);
         for (int i = 0; i < n; ++i) st[i] = (int8_t) ((int64_t) sr.next_below(3) - 1);
+        const std::vector<uint64_t> s_hat = small_hat(*ntt, st);
         std::vector<uint64_t> t5((size_t) n, 0), prod((size_t) n);
         for (int i = 0; i < n; ++i) {
             const int idx = (int) ((int64_t) i * 5 % (2 * n));
-            if (idx < n) t5[idx] = res_q(st[i]); else t5[idx - n] = res_q(-st[i]);
+            if (idx < n) t5[idx] = res_small(st[i]); else t5[idx - n] = res_small(-st[i]);
         }
         field_stream er = client_stream(entropy, STREAM_TAG_CLIENT_KSK_NOISE, (uint64_t) t, 0);
         auto & key = ksk[(size_t) t];
@@ -1092,8 +1213,8 @@ stream_session::stream_session(const stream_params & p_, const digest & seed_, s
         uint64_t g = 1;
         const uint64_t step = 1ull << p.z_bits;
         for (int l = 0; l < p.ell; ++l) {
-            r.mul_small(ksk_a[l].data(), st, prod.data());
-            for (int i = 0; i < n; ++i) key[(size_t) l * n + i] = add_q(add_q(neg_q(prod[i]), res_q(cbd(er))), mul_q(g, t5[i]));
+            ring_mul_hat(*ntt, ksk_a[l].data(), s_hat.data(), prod.data());
+            for (int i = 0; i < n; ++i) key[(size_t) l * n + i] = add_q(add_q(neg_q(prod[i]), res_small(cbd(er))), mul_q(g, t5[i]));
             g = mul_q(g, step);
         }
     });
@@ -1115,22 +1236,18 @@ bool stream_session::encrypt(const stream_layer & lp, const int8_t * x, size_t r
     if (!stream_window_ok(lp, x, rows) || !can_use(lp.layer, lp.k)) return false;
     used[lp.layer] = true;
     samples += (uint64_t) lp.k;
-    const ring r(p.n);
+    const auto ntt = ntt_q::for_degree(p.n);
     const int n = p.n;
-    const auto a = layer_a_specs(r, p, seed, lp.layer, lp.k);
     const int kb = (int) ((lp.k + n - 1) / n);
+    std::vector<std::vector<uint64_t>> a(kb);
+    parallel_for(kb, [&](int64_t blk) { a[(size_t) blk] = stream_expand_a(seed, p, lp.layer, (int) blk); });
     b.assign(rows * (size_t) lp.k, 0);
     parallel_for((int64_t) rows, [&](int64_t t) {
-        std::vector<uint64_t> sm((size_t) n), acc((size_t) 2 * n), mask((size_t) n);
-        std::vector<uint64_t> as((size_t) 2 * n);
-        // a is in Montgomery form, so the secret stays in normal form
-        for (int i = 0; i < n; ++i) sm[i] = to_p(s[(size_t) t * n + i]);
-        r.ntt->forward(sm.data());
+        const std::vector<uint64_t> s_hat = small_hat(*ntt, s.data() + (size_t) t * n);
+        std::vector<uint64_t> mask((size_t) n);
         field_stream er = client_stream(entropy, STREAM_TAG_CLIENT_QUERY_NOISE, (uint64_t) t, lp.layer);
         for (int blk = 0; blk < kb; ++blk) {
-            std::fill(acc.begin(), acc.end(), 0);
-            r.mul_add(acc.data(), a.data() + (size_t) blk * 2 * n, sm.data());
-            r.finish(acc.data(), mask.data());
+            ring_mul_hat(*ntt, a[(size_t) blk].data(), s_hat.data(), mask.data());
             for (int c = 0; c < n && (int64_t) blk * n + c < lp.k; ++c) {
                 const int64_t kk = (int64_t) blk * n + c;
                 const i128 v = (i128) cbd(er) + (i128) lp.delta() * x[(size_t) t * lp.k + kk] - (i128) mask[c];
@@ -1183,28 +1300,36 @@ void stream_session::decrypt(const stream_settled & st, std::vector<int64_t> & o
     GGML_ASSERT(st.sk && st.rows >= 1 && st.rows <= rows_);
     const stream_layer & lp = st.sk->lp;
     reads += st.rows;
-    const ring r(p.n);
+    const auto ntt = ntt_q::for_degree(p.n);
     const int n = p.n, blocks = lp.blocks();
     const int64_t delta = (int64_t) lp.delta();
-    std::vector<uint64_t> a_spec((size_t) blocks * 2 * 2 * n);
+    // slots of A1 and A2 of every block, [(2 jb + i) n + slot]
+    std::vector<uint64_t> a_hat((size_t) blocks * 2 * n);
     parallel_for((int64_t) blocks * 2, [&](int64_t i) {
         const auto & a = i % 2 == 0 ? st.sk->a1 : st.sk->a2;
-        r.spec(a.data() + (size_t) (i / 2) * n, a_spec.data() + (size_t) i * 2 * n);
+        uint64_t * o = a_hat.data() + (size_t) i * n;
+        std::copy(a.begin() + (i / 2) * n, a.begin() + (i / 2 + 1) * n, o);
+        ntt->fwd(o);
     });
     out.assign(st.rows * (size_t) lp.n_cols, 0);
+    std::vector<std::array<std::vector<uint64_t>, 2>> s_hat(st.rows);
+    parallel_for((int64_t) st.rows, [&](int64_t t) {
+        // s and tau_{-1}(s)
+        std::vector<int> sv((size_t) n), conj((size_t) n);
+        for (int i = 0; i < n; ++i) sv[i] = s[(size_t) t * n + i];
+        conj[0] = sv[0];
+        for (int i = 1; i < n; ++i) conj[n - i] = -sv[i];
+        s_hat[(size_t) t][0] = small_hat(*ntt, sv.data());
+        s_hat[(size_t) t][1] = small_hat(*ntt, conj.data());
+    });
     parallel_for((int64_t) st.rows * blocks, [&](int64_t idx) {
         const size_t t = (size_t) idx / blocks;
         const int jb = (int) (idx % blocks);
-        std::vector<int> sv((size_t) n), conj((size_t) n);
-        for (int i = 0; i < n; ++i) sv[i] = s[t * n + i];
-        conj[0] = sv[0];
-        for (int i = 1; i < n; ++i) conj[n - i] = -sv[i];
-        std::vector<uint64_t> acc((size_t) 2 * n, 0), dm((size_t) n), phase((size_t) n);
-        r.small_mont(sv.data(), dm.data());
-        r.mul_add(acc.data(), a_spec.data() + (size_t) jb * 4 * n, dm.data());
-        r.small_mont(conj.data(), dm.data());
-        r.mul_add(acc.data(), a_spec.data() + ((size_t) jb * 4 + 2) * n, dm.data());
-        r.finish(acc.data(), phase.data());
+        const uint64_t * a1 = a_hat.data() + (size_t) jb * 2 * n;
+        const uint64_t * a2 = a1 + n;
+        std::vector<uint64_t> phase((size_t) n);
+        for (int i = 0; i < n; ++i) phase[i] = add_q(mul_q(a1[i], s_hat[t][0][i]), mul_q(a2[i], s_hat[t][1][i]));
+        ntt->inv(phase.data());
         for (int c = 0; c < n && (int64_t) jb * n + c < lp.n_cols; ++c) {
             const int64_t v = center_q(add_q(phase[c], st.b_star[(size_t) idx * n + c])) + delta / 2;
             out[t * lp.n_cols + (size_t) jb * n + c] = v >= 0 ? v / delta : -((-v + delta - 1) / delta);
