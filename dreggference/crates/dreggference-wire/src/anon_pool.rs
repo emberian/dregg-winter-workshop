@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! `#![no_std]` `DRGPOOL1` anonymous `sol_blake3` Merkle pool (`D = 20`, `1,048,576` leaves,
-//! `64`-root ring buffer), `[b"poolnull", nullifier]` single-use spend verifier, and `qsag`
+//! `255`-root ring buffer), `[b"poolnull", pool_id, nullifier]` single-use spend verifier, and `qsag`
 //! `PQVAULT2` `SPEND_ATOMIC_1TX` (`Ev80-1TX` / `Cat1-1TX`) atomic pool-funding wire helpers.
 //!
 //! All hash operations accept an injectable [`Blake3PairFn`] so Solana SBF programs call native
@@ -25,16 +25,23 @@ pub const POOL_NULLIFIER_DISC: [u8; 8] = *b"DRGPNUL1";
 
 /// PDA seed prefix for an anonymous pool account: `[SEED_ANON_POOL, pool_id]`.
 pub const SEED_ANON_POOL: &[u8] = b"anonpool";
-/// PDA seed prefix for a spent nullifier guard: `[SEED_POOL_NULLIFIER, nullifier]`.
+/// PDA seed prefix for a pool-scoped spent nullifier guard:
+/// `[SEED_POOL_NULLIFIER, pool_id, nullifier]`.
 pub const SEED_POOL_NULLIFIER: &[u8] = b"poolnull";
+
+/// Domain tag for deriving the canonical single-spend `ticket_nonce` for a pool (`pool_id`).
+pub const POOL_SPEND_NONCE_DOMAIN: &[u8] = b"DRGDEL02/SPEND-TICKET/v1";
+/// Domain tag for deriving per-channel re-delegation `ticket_nonce` values (disjoint from spend).
+pub const POOL_REDELEGATE_NONCE_DOMAIN: &[u8] = b"DRGDEL02/REDELEGATE/v1";
 
 /// Production anonymous Merkle pool depth (`2^20 = 1,048,576` leaves).
 pub const ANON_POOL_DEPTH: usize = 20;
 /// Fast rolling anonymous Merkle pool depth (`2^10 = 1,024` leaves).
 pub const ANON_POOL_FAST_DEPTH: usize = 10;
-/// Ring-buffer capacity of recent roots so up to `63` concurrent deposits never invalidate an
-/// in-flight browser `DRGDEL02` proof.
-pub const RECENT_ROOTS_CAP: usize = 64;
+/// Ring-buffer capacity of recent roots (`255` fits in `u8` `root_cursor`/`root_count` while
+/// keeping `AnonPoolState::LEN = 8,920 B < 10,240 B` Solana PDA `create_account` ceiling, so up
+/// to `254` concurrent deposits never invalidate an in-flight browser `DRGDEL02` proof).
+pub const RECENT_ROOTS_CAP: usize = 255;
 
 /// `qsag` `PQVAULT2` `SPEND_ATOMIC_1TX` instruction opcode.
 pub const QSAG_OP_SPEND_ATOMIC_1TX: u8 = 1;
@@ -53,10 +60,10 @@ pub const QSAG_EV80_SPEND_IX_BYTES: usize = 1 + 8 + QSAG_EV80_SIG_BYTES;
 pub const QSAG_CAT1_SPEND_IX_BYTES: usize = 1 + 8 + QSAG_CAT1_SIG_BYTES;
 
 const QSAG_DOMAIN_TAG: &[u8; 18] = b"QSAG.SOL.DOMAIN.v2";
-const QSAG_SPEND1_TAG: &[u8; 18] = b"QSAG.SOL.SPEND1.v2";
+const QSAG_POOL_SPEND1_TAG: &[u8; 23] = b"QSAG.SOL.POOL.SPEND1.v2";
 
 // ---------------------------------------------------------------------------
-// Zero-dependency `#![no_std]` BLAKE3 64-byte root compression (`flags = 0x0b`)
+// Zero-dependency `#![no_std]` BLAKE3 single-block compression (`0x0b` / `0x1b`)
 // ---------------------------------------------------------------------------
 
 const BLAKE3_IV: [u32; 8] = [
@@ -71,6 +78,7 @@ const BLAKE3_IV: [u32; 8] = [
 ];
 const BLAKE3_MSG_PERM: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
 const BLAKE3_ROOT_SINGLE_FLAGS: u32 = 0x0b; // CHUNK_START | CHUNK_END | ROOT
+const BLAKE3_KEYED_ROOT_SINGLE_FLAGS: u32 = 0x1b; // CHUNK_START | CHUNK_END | ROOT | KEYED_HASH
 
 #[inline]
 fn blake3_g(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
@@ -96,41 +104,36 @@ fn blake3_round(s: &mut [u32; 16], m: &[u32; 16]) {
     blake3_g(s, 3, 4, 9, 14, m[14], m[15]);
 }
 
-/// Pure `#![no_std]` single-chunk 64-byte root BLAKE3 compression (`BLAKE3(left || right)`),
-/// bit-identical to `blake3::hash`, Solana `sol_blake3::hashv(&[left, right])`, and `panzk-passkey`.
-pub fn blake3_compress_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+fn blake3_compress_single_block(cv: &[u32; 8], msg: &[u8], flags: u32) -> [u8; 32] {
+    debug_assert!(msg.len() <= 64);
+    let mut padded = [0u8; 64];
+    padded[..msg.len()].copy_from_slice(msg);
     let mut m = [0u32; 16];
-    for i in 0..8 {
+    for i in 0..16 {
         m[i] = u32::from_le_bytes([
-            left[4 * i],
-            left[4 * i + 1],
-            left[4 * i + 2],
-            left[4 * i + 3],
-        ]);
-        m[8 + i] = u32::from_le_bytes([
-            right[4 * i],
-            right[4 * i + 1],
-            right[4 * i + 2],
-            right[4 * i + 3],
+            padded[4 * i],
+            padded[4 * i + 1],
+            padded[4 * i + 2],
+            padded[4 * i + 3],
         ]);
     }
     let mut s = [
-        BLAKE3_IV[0],
-        BLAKE3_IV[1],
-        BLAKE3_IV[2],
-        BLAKE3_IV[3],
-        BLAKE3_IV[4],
-        BLAKE3_IV[5],
-        BLAKE3_IV[6],
-        BLAKE3_IV[7],
+        cv[0],
+        cv[1],
+        cv[2],
+        cv[3],
+        cv[4],
+        cv[5],
+        cv[6],
+        cv[7],
         BLAKE3_IV[0],
         BLAKE3_IV[1],
         BLAKE3_IV[2],
         BLAKE3_IV[3],
         0,
         0,
-        64,
-        BLAKE3_ROOT_SINGLE_FLAGS,
+        msg.len() as u32,
+        flags,
     ];
     for r in 0..7 {
         blake3_round(&mut s, &m);
@@ -148,6 +151,63 @@ pub fn blake3_compress_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
         out[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
     }
     out
+}
+
+fn blake3_keyed_short(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
+    let mut cv = [0u32; 8];
+    for i in 0..8 {
+        cv[i] = u32::from_le_bytes([
+            key[4 * i],
+            key[4 * i + 1],
+            key[4 * i + 2],
+            key[4 * i + 3],
+        ]);
+    }
+    blake3_compress_single_block(&cv, msg, BLAKE3_KEYED_ROOT_SINGLE_FLAGS)
+}
+
+/// Pure `#![no_std]` single-chunk 64-byte root BLAKE3 compression (`BLAKE3(left || right)`),
+/// used exclusively for `sol_blake3`-exact Merkle internal nodes.
+pub fn blake3_compress_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let mut block = [0u8; 64];
+    block[..32].copy_from_slice(left);
+    block[32..].copy_from_slice(right);
+    blake3_compress_single_block(&BLAKE3_IV, &block, BLAKE3_ROOT_SINGLE_FLAGS)
+}
+
+/// Canonical `#![no_std]` single-spend `ticket_nonce` for `pool_id`:
+/// `BLAKE3_KEYED(BLAKE3("DRGDEL02/SPEND-TICKET/v1"), pool_id || 0^32)`.
+///
+/// Bit-identical to `panzk_passkey::statement::spend_ticket_nonce`.
+pub fn spend_ticket_nonce(pool_id: &[u8; 32]) -> [u8; 32] {
+    let key = blake3_compress_single_block(
+        &BLAKE3_IV,
+        POOL_SPEND_NONCE_DOMAIN,
+        BLAKE3_ROOT_SINGLE_FLAGS,
+    );
+    let mut block = [0u8; 64];
+    block[..32].copy_from_slice(pool_id);
+    blake3_keyed_short(&key, &block)
+}
+
+/// Canonical `#![no_std]` channel re-delegation `ticket_nonce` for `(pool_id, channel_pda, epoch)`:
+/// `BLAKE3_KEYED(BLAKE3("DRGDEL02/REDELEGATE/v1" || pool_id), channel_pda || epoch_le8)`.
+///
+/// Cryptographically disjoint from [`spend_ticket_nonce`], so a re-delegation proof can never
+/// satisfy [`AnonPoolState::verify_open_claim`].
+pub fn redelegation_ticket_nonce(
+    pool_id: &[u8; 32],
+    channel_pda: &[u8; 32],
+    epoch: u64,
+) -> [u8; 32] {
+    let mut key_pre = [0u8; 54]; // 22 + 32
+    key_pre[..22].copy_from_slice(POOL_REDELEGATE_NONCE_DOMAIN);
+    key_pre[22..54].copy_from_slice(pool_id);
+    let key = blake3_compress_single_block(&BLAKE3_IV, &key_pre, BLAKE3_ROOT_SINGLE_FLAGS);
+    let mut body = [0u8; 40];
+    body[..32].copy_from_slice(channel_pda);
+    body[32..40].copy_from_slice(&epoch.to_le_bytes());
+    blake3_keyed_short(&key, &body)
 }
 
 /// Precompute empty-subtree zero hashes `zeros[0..=ANON_POOL_DEPTH]` where `zeros[0] = [0; 32]`
@@ -177,8 +237,12 @@ fn is_zero_32(a: &[u8; 32]) -> bool {
 /// Errors produced by [`AnonPoolState`] validation and transitions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AnonPoolError {
+    ZeroPoolId,
+    PoolIdMismatch,
     InvalidDepth,
+    DepthMismatch,
     InvalidDenomination,
+    InvalidSpendTicketNonce,
     ZeroLeaf,
     PoolFull,
     UnknownRoot,
@@ -193,7 +257,10 @@ pub enum AnonPoolError {
 /// `DRGDEL02` anonymous-pool proof and `qsag` `SPEND_ATOMIC_1TX` pool funding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PoolOpenClaim {
+    pub pool_id: [u8; 32],
+    pub depth: u8,
     pub pool_root: [u8; 32],
+    pub ticket_nonce: [u8; 32],
     pub nullifier: [u8; 32],
     pub chan_nym: [u8; 32],
     pub channel_pda: [u8; 32],
@@ -222,12 +289,12 @@ pub struct AnonPoolState {
     /// Incremental left-sibling frontier (`frontier[lvl]` holds the left child when bit `lvl` of
     /// `next_leaf_index` is `1`).
     pub frontier: [[u8; 32]; ANON_POOL_DEPTH],
-    /// Ring buffer of the last `64` valid `sol_blake3` pool roots.
+    /// Ring buffer of the last `255` valid `sol_blake3` pool roots.
     pub recent_roots: [[u8; 32]; RECENT_ROOTS_CAP],
 }
 
 impl AnonPoolState {
-    /// Exact packed account size in bytes (`2,808 B`).
+    /// Exact packed account size in bytes (`8,920 B` at `RECENT_ROOTS_CAP = 255`).
     pub const LEN: usize =
         8 + 32 + 32 + 8 + 32 + 1 + 1 + 1 + 1 + 4 + ANON_POOL_DEPTH * 32 + RECENT_ROOTS_CAP * 32;
 
@@ -241,6 +308,9 @@ impl AnonPoolState {
         bump: u8,
         hash_pair: Blake3PairFn,
     ) -> Result<Self, AnonPoolError> {
+        if is_zero_32(&pool_id) {
+            return Err(AnonPoolError::ZeroPoolId);
+        }
         if depth == 0 || usize::from(depth) > ANON_POOL_DEPTH {
             return Err(AnonPoolError::InvalidDepth);
         }
@@ -297,7 +367,7 @@ impl AnonPoolState {
         self.recent_roots[usize::from(self.root_cursor)]
     }
 
-    /// Constant-time membership check of `root` in the `64`-entry `recent_roots` ring buffer.
+    /// Constant-time membership check of `root` in the `255`-entry `recent_roots` ring buffer.
     pub fn is_known_root(&self, root: &[u8; 32]) -> bool {
         let count = usize::from(self.root_count).min(RECENT_ROOTS_CAP);
         let mut found = false;
@@ -307,8 +377,8 @@ impl AnonPoolState {
         found
     }
 
-    /// Insert one non-zero `id_leaf = BLAKE3(BLAKE3(qx || qy) || nk)` into the incremental
-    /// frontier, advance the `64`-root ring buffer, and return `(leaf_index, new_root)`.
+    /// Insert one non-zero `id_leaf = BLAKE3_KEYED(IDLEAF, pk_hash || nk)` into the incremental
+    /// frontier, advance the `255`-root ring buffer, and return `(leaf_index, new_root)`.
     pub fn insert_leaf_with(
         &mut self,
         id_leaf: [u8; 32],
@@ -349,8 +419,11 @@ impl AnonPoolState {
     }
 
     /// Check all on-chain `DRGPOOL1` invariants for opening a channel from the pool:
+    /// * `claim.pool_id == self.pool_id` (non-zero) and `claim.depth == self.depth`;
+    /// * `claim.ticket_nonce == spend_ticket_nonce(&self.pool_id)` (a re-delegation proof can
+    ///   never open a new funded channel from the pool);
     /// * `claim.pool_root` is in the `64`-root ring buffer;
-    /// * `[b"poolnull", claim.nullifier]` has NOT been spent (`!nullifier_spent`);
+    /// * `[b"poolnull", self.pool_id, claim.nullifier]` has NOT been spent (`!nullifier_spent`);
     /// * `claim.nullifier`, `claim.chan_nym`, and `claim.channel_pda` are non-zero;
     /// * `claim.amount == self.denomination`.
     pub fn verify_open_claim(
@@ -358,6 +431,16 @@ impl AnonPoolState {
         claim: &PoolOpenClaim,
         nullifier_spent: bool,
     ) -> Result<(), AnonPoolError> {
+        if is_zero_32(&claim.pool_id) || !ct_eq_32(&claim.pool_id, &self.pool_id) {
+            return Err(AnonPoolError::PoolIdMismatch);
+        }
+        if claim.depth != self.depth {
+            return Err(AnonPoolError::DepthMismatch);
+        }
+        let expected_spend_nonce = spend_ticket_nonce(&self.pool_id);
+        if !ct_eq_32(&claim.ticket_nonce, &expected_spend_nonce) {
+            return Err(AnonPoolError::InvalidSpendTicketNonce);
+        }
         if is_zero_32(&claim.nullifier) {
             return Err(AnonPoolError::ZeroNullifier);
         }
@@ -412,15 +495,19 @@ impl AnonPoolState {
         if src.len() != Self::LEN || src[0..8] != POOL_DISC {
             return None;
         }
+        let pool_id: [u8; 32] = src[8..40].try_into().ok()?;
+        if is_zero_32(&pool_id) {
+            return None;
+        }
         let depth = src[112];
         let root_cursor = src[113];
         let root_count = src[114];
         let bump = src[115];
         if depth == 0
             || usize::from(depth) > ANON_POOL_DEPTH
-            || usize::from(root_cursor) >= RECENT_ROOTS_CAP
             || root_count == 0
             || usize::from(root_count) > RECENT_ROOTS_CAP
+            || root_cursor >= root_count
         {
             return None;
         }
@@ -444,7 +531,7 @@ impl AnonPoolState {
             off += 32;
         }
         Some(Self {
-            pool_id: src[8..40].try_into().ok()?,
+            pool_id,
             payment_mint: src[40..72].try_into().ok()?,
             denomination,
             qsag_vault: src[80..112].try_into().ok()?,
@@ -459,8 +546,9 @@ impl AnonPoolState {
     }
 }
 
-/// On-chain `[b"poolnull", nullifier]` spent-nullifier PDA record (`152 B`, `#![no_std]`).
-/// Allocating this PDA atomically prevents double-spending a pool deposit.
+/// On-chain `[b"poolnull", pool_id, nullifier]` spent-nullifier PDA record (`152 B`, `#![no_std]`).
+/// Allocating this pool-scoped PDA atomically prevents double-spending a deposit within `pool_id`
+/// while allowing the same passkey to participate independently in distinct pools.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PoolNullifierRecord {
     pub pool_id: [u8; 32],
@@ -475,10 +563,10 @@ impl PoolNullifierRecord {
     /// Exact packed account size in bytes (`152 B`, 8-byte aligned).
     pub const LEN: usize = 8 + 32 + 32 + 32 + 32 + 8 + 1 + 7;
 
-    /// Canonical PDA seeds `[b"poolnull", nullifier]`.
+    /// Canonical pool-scoped PDA seeds `[b"poolnull", pool_id, nullifier]`.
     #[inline]
-    pub const fn pda_seeds(nullifier: &[u8; 32]) -> [&[u8]; 2] {
-        [SEED_POOL_NULLIFIER, nullifier]
+    pub const fn pda_seeds<'a>(pool_id: &'a [u8; 32], nullifier: &'a [u8; 32]) -> [&'a [u8]; 3] {
+        [SEED_POOL_NULLIFIER, pool_id, nullifier]
     }
 
     pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
@@ -552,15 +640,21 @@ pub fn qsag_migration_domain(
     keccak256(&frame)
 }
 
-/// Compute the exact `SPEND_ATOMIC_1TX` spend digest (`Ev80-1TX` or `Cat1-1TX`) binding
-/// `(domain, vault, profile, pk_seed, pk_root, recipient, amount, leaf)` — byte-identical to
-/// `qsag-solana-sbf::wire::spend_digest_1tx`.
+/// Compute the exact `SPEND_ATOMIC_1TX` anonymous-pool funding digest (`Ev80-1TX` or `Cat1-1TX`)
+/// binding `(domain, vault, profile, pk_seed, pk_root, pool_id, id_leaf, recipient, amount, leaf)`
+/// under domain tag `QSAG.SOL.POOL.SPEND1.v2`.
+///
+/// Binding `pool_id` and `id_leaf` directly into the signed one-time digest prevents a mempool
+/// observer from hijacking a pending funding signature and substituting their own `id_leaf`.
+#[allow(clippy::too_many_arguments)]
 pub fn qsag_pool_spend_digest_1tx(
     domain: &[u8; 32],
     qsag_vault: &[u8; 32],
     profile: u8,
     pk_seed: &[u8],
     pk_root: &[u8],
+    pool_id: &[u8; 32],
+    id_leaf: &[u8; 32],
     recipient: &[u8; 32],
     amount: u64,
     leaf: u32,
@@ -573,10 +667,13 @@ pub fn qsag_pool_spend_digest_1tx(
     if pk_seed.len() != expected_n || pk_root.len() != expected_n {
         return None;
     }
-    let mut frame = [0u8; 18 + 1 + 32 + 32 + 2 * QSAG_EV80_N + 32 + 8 + 4];
+    if is_zero_32(pool_id) || is_zero_32(id_leaf) {
+        return None;
+    }
+    let mut frame = [0u8; 23 + 1 + 32 + 32 + 2 * QSAG_EV80_N + 32 + 32 + 32 + 8 + 4];
     let mut p = 0;
-    frame[p..p + 18].copy_from_slice(QSAG_SPEND1_TAG);
-    p += 18;
+    frame[p..p + 23].copy_from_slice(QSAG_POOL_SPEND1_TAG);
+    p += 23;
     frame[p] = profile;
     p += 1;
     frame[p..p + 32].copy_from_slice(domain);
@@ -587,6 +684,10 @@ pub fn qsag_pool_spend_digest_1tx(
     p += expected_n;
     frame[p..p + expected_n].copy_from_slice(pk_root);
     p += expected_n;
+    frame[p..p + 32].copy_from_slice(pool_id);
+    p += 32;
+    frame[p..p + 32].copy_from_slice(id_leaf);
+    p += 32;
     frame[p..p + 32].copy_from_slice(recipient);
     p += 32;
     frame[p..p + 8].copy_from_slice(&amount.to_le_bytes());
@@ -781,7 +882,7 @@ mod tests {
     }
 
     #[test]
-    fn incremental_pool_matches_sparse_tree_and_enforces_64_root_ring_buffer() {
+    fn incremental_pool_matches_sparse_tree_and_enforces_recent_root_ring_buffer() {
         let mut pool = AnonPoolState::new(
             [0x11; 32],
             [0x00; 32],
@@ -799,7 +900,7 @@ mod tests {
         let mut roots = Vec::new();
         roots.push(empty_root);
 
-        for i in 0u32..70 {
+        for i in 0u32..(RECENT_ROOTS_CAP as u32 + 6) {
             let mut leaf = [0u8; 32];
             leaf[..4].copy_from_slice(&(i + 1).to_le_bytes());
             leaf[31] = 0xA5;
@@ -827,7 +928,7 @@ mod tests {
             }
         }
 
-        // Last 64 roots are valid; earlier evicted roots are rejected!
+        // Last 255 roots are valid; earlier evicted roots are rejected!
         assert_eq!(pool.root_count as usize, RECENT_ROOTS_CAP);
         for old_root in &roots[..roots.len() - RECENT_ROOTS_CAP] {
             assert!(!pool.is_known_root(old_root), "evicted root must be rejected");
@@ -836,16 +937,41 @@ mod tests {
             assert!(pool.is_known_root(recent_root), "recent root must remain valid");
         }
 
-        // Pack / unpack exact 2,808 B roundtrip.
+        // Pack / unpack exact 8,920 B roundtrip (< 10 KiB Solana PDA limit) + A-P2-1 checks.
+        assert_eq!(AnonPoolState::LEN, 8_920);
+        assert!(AnonPoolState::LEN < 10_240);
         let mut buf = [0u8; AnonPoolState::LEN];
         pool.pack(&mut buf).unwrap();
         assert_eq!(AnonPoolState::unpack(&buf), Some(pool));
+        // Malformed `root_cursor >= root_count` MUST fail unpack (A-P2-1)!
+        let mut bad_cursor = buf;
+        bad_cursor[113] = 5; // root_cursor = 5
+        bad_cursor[114] = 1; // root_count = 1
+        assert!(AnonPoolState::unpack(&bad_cursor).is_none());
+        let mut zero_count = buf;
+        zero_count[113] = 0;
+        zero_count[114] = 0;
+        assert!(AnonPoolState::unpack(&zero_count).is_none());
         buf[0] ^= 1;
         assert!(AnonPoolState::unpack(&buf).is_none());
 
-        // Nullifier double-spend and denomination checks.
+        // Verify `#![no_std]` spend_ticket_nonce & redelegation_ticket_nonce match official blake3 crate.
+        let want_spend_key = *blake3::hash(POOL_SPEND_NONCE_DOMAIN).as_bytes();
+        let mut spend_blk = [0u8; 64];
+        spend_blk[..32].copy_from_slice(&pool.pool_id);
+        assert_eq!(
+            spend_ticket_nonce(&pool.pool_id),
+            *blake3::keyed_hash(&want_spend_key, &spend_blk).as_bytes()
+        );
+        let redel = redelegation_ticket_nonce(&pool.pool_id, &[0x77; 32], 1);
+        assert_ne!(redel, spend_ticket_nonce(&pool.pool_id));
+
+        // Nullifier double-spend, depth pinning, pool_id pinning, spend-ticket enforcement, and denomination checks.
         let claim = PoolOpenClaim {
+            pool_id: pool.pool_id,
+            depth: pool.depth,
             pool_root: roots[roots.len() - 10], // concurrent-deposit older root still in ring buffer!
+            ticket_nonce: spend_ticket_nonce(&pool.pool_id),
             nullifier: [0x99; 32],
             chan_nym: [0x88; 32],
             channel_pda: [0x77; 32],
@@ -857,6 +983,19 @@ mod tests {
             Err(AnonPoolError::NullifierAlreadySpent)
         );
         assert_eq!(
+            pool.verify_open_claim(&PoolOpenClaim { depth: pool.depth - 1, ..claim }, false),
+            Err(AnonPoolError::DepthMismatch)
+        );
+        assert_eq!(
+            pool.verify_open_claim(&PoolOpenClaim { pool_id: [0x99; 32], ..claim }, false),
+            Err(AnonPoolError::PoolIdMismatch)
+        );
+        // A redelegation ticket_nonce MUST NOT open a new funded channel!
+        assert_eq!(
+            pool.verify_open_claim(&PoolOpenClaim { ticket_nonce: redel, ..claim }, false),
+            Err(AnonPoolError::InvalidSpendTicketNonce)
+        );
+        assert_eq!(
             pool.verify_open_claim(&PoolOpenClaim { amount: 99_999_999, ..claim }, false),
             Err(AnonPoolError::DenominationMismatch)
         );
@@ -865,7 +1004,7 @@ mod tests {
             Err(AnonPoolError::UnknownRoot)
         );
 
-        // Nullifier record pack/unpack & PDA seeds `[b"poolnull", nullifier]`.
+        // Nullifier record pack/unpack & pool-scoped PDA seeds `[b"poolnull", pool_id, nullifier]`.
         let rec = PoolNullifierRecord {
             pool_id: pool.pool_id,
             nullifier: claim.nullifier,
@@ -874,9 +1013,10 @@ mod tests {
             spent_slot: 123_456,
             bump: 253,
         };
-        let seeds = PoolNullifierRecord::pda_seeds(&claim.nullifier);
+        let seeds = PoolNullifierRecord::pda_seeds(&pool.pool_id, &claim.nullifier);
         assert_eq!(seeds[0], b"poolnull");
-        assert_eq!(seeds[1], &claim.nullifier);
+        assert_eq!(seeds[1], &pool.pool_id);
+        assert_eq!(seeds[2], &claim.nullifier);
         let mut nbuf = [0u8; PoolNullifierRecord::LEN];
         rec.pack(&mut nbuf).unwrap();
         assert_eq!(PoolNullifierRecord::unpack(&nbuf), Some(rec));
@@ -903,12 +1043,43 @@ mod tests {
         assert!(encode_qsag_spend_atomic_1tx(QSAG_PROFILE_EV80_1TX, 100_000_000, &fake_ev80_sig, &mut ix).is_none());
 
         let dom = qsag_migration_domain(&[1; 32], &[2; 32], &[3; 32]);
+        let pool_id = [0x11; 32];
+        let id_leaf = [0x77; 32];
+        // Zero pool_id or id_leaf MUST fail closed!
+        assert!(qsag_pool_spend_digest_1tx(
+            &dom,
+            &[3; 32],
+            QSAG_PROFILE_EV80_1TX,
+            &[4; QSAG_EV80_N],
+            &[5; QSAG_EV80_N],
+            &[0; 32],
+            &id_leaf,
+            &[6; 32],
+            100_000_000,
+            42,
+        )
+        .is_none());
+        assert!(qsag_pool_spend_digest_1tx(
+            &dom,
+            &[3; 32],
+            QSAG_PROFILE_EV80_1TX,
+            &[4; QSAG_EV80_N],
+            &[5; QSAG_EV80_N],
+            &pool_id,
+            &[0; 32],
+            &[6; 32],
+            100_000_000,
+            42,
+        )
+        .is_none());
         let d1 = qsag_pool_spend_digest_1tx(
             &dom,
             &[3; 32],
             QSAG_PROFILE_EV80_1TX,
             &[4; QSAG_EV80_N],
             &[5; QSAG_EV80_N],
+            &pool_id,
+            &id_leaf,
             &[6; 32],
             100_000_000,
             42,
@@ -920,12 +1091,42 @@ mod tests {
             QSAG_PROFILE_EV80_1TX,
             &[4; QSAG_EV80_N],
             &[5; QSAG_EV80_N],
+            &pool_id,
+            &id_leaf,
             &[6; 32],
             100_000_000,
             43,
         )
         .unwrap();
+        let d_other_leaf = qsag_pool_spend_digest_1tx(
+            &dom,
+            &[3; 32],
+            QSAG_PROFILE_EV80_1TX,
+            &[4; QSAG_EV80_N],
+            &[5; QSAG_EV80_N],
+            &pool_id,
+            &[0x78; 32],
+            &[6; 32],
+            100_000_000,
+            42,
+        )
+        .unwrap();
+        let d_other_pool = qsag_pool_spend_digest_1tx(
+            &dom,
+            &[3; 32],
+            QSAG_PROFILE_EV80_1TX,
+            &[4; QSAG_EV80_N],
+            &[5; QSAG_EV80_N],
+            &[0x12; 32],
+            &id_leaf,
+            &[6; 32],
+            100_000_000,
+            42,
+        )
+        .unwrap();
         assert_ne!(d1, d2);
+        assert_ne!(d1, d_other_leaf);
+        assert_ne!(d1, d_other_pool);
     }
 
     #[test]
@@ -954,9 +1155,10 @@ mod tests {
             254,
         )
         .unwrap();
-        let (_, root_after_deposit) = pool.insert_leaf([0x77u8; 32]).unwrap();
+        let deposited_leaf = [0x77u8; 32];
+        let (_, root_after_deposit) = pool.insert_leaf(deposited_leaf).unwrap();
 
-        // 2-of-3 `qsag` Ev80-1TX quorum signs a 1-TX atomic pool spend funding `channel_pda`.
+        // 2-of-3 `qsag` Ev80-1TX quorum signs a 1-TX atomic pool spend funding `(pool_id, id_leaf, channel_pda)`.
         let mut quorum =
             JortsKeccakShamirQuorum::stage(JortsKeccakProfile::Ev80_1TX, [0x2A; 32], 2, 3, 2)
                 .unwrap();
@@ -972,6 +1174,8 @@ mod tests {
             QSAG_PROFILE_EV80_1TX,
             pk_seed,
             pk_root,
+            &pool_id,
+            &deposited_leaf,
             &channel_pda,
             denomination,
             leaf,
@@ -999,6 +1203,24 @@ mod tests {
             verify_jorts_ev80_wire(&HostKeccak256, pk_seed, pk_root, &spend_digest, sig_arr),
             Some(0)
         );
+        // Substituting attacker's `id_leaf` against the same one-time Jorts signature MUST FAIL (B-P1-7)!
+        let hijacked_digest = qsag_pool_spend_digest_1tx(
+            &domain,
+            &qsag_vault,
+            QSAG_PROFILE_EV80_1TX,
+            pk_seed,
+            pk_root,
+            &pool_id,
+            &[0xEEu8; 32],
+            &channel_pda,
+            denomination,
+            leaf,
+        )
+        .unwrap();
+        assert_eq!(
+            verify_jorts_ev80_wire(&HostKeccak256, pk_seed, pk_root, &hijacked_digest, sig_arr),
+            None
+        );
 
         // Verify `BeltLatchFixedState` transitions from 49 B idle -> 125 B latched and blocks replay.
         let mut latch = BeltLatchFixedState::new_empty();
@@ -1023,7 +1245,10 @@ mod tests {
 
         // Pool open claim verifies on fresh nullifier and rejects double-spend.
         let claim = PoolOpenClaim {
+            pool_id,
+            depth: ANON_POOL_DEPTH as u8,
             pool_root: root_after_deposit,
+            ticket_nonce: spend_ticket_nonce(&pool_id),
             nullifier: [0x66; 32],
             chan_nym: [0x88; 32],
             channel_pda,

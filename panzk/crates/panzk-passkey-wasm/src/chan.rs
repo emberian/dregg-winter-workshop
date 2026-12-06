@@ -35,7 +35,7 @@ pub use panzk_passkey::delegation::{
     channel_key_commitment, delegation_challenge, derive_commitment_blind, derive_nullifier_key,
     pool_chan_nym, pool_nullifier,
 };
-use panzk_xorand::blake3::blake3_hash;
+use panzk_xorand::blake3::{blake3_hash, blake3_keyed_hash};
 pub use qsag_core::belt_latch::{
     BELT_LATCH_MAX_STATE_BYTES, BELT_LATCH_MIN_STATE_BYTES, BeltLatchFixedState,
 };
@@ -52,18 +52,35 @@ pub const SNAPSHOT_VERSION: u8 = 1;
 pub const SNAPSHOT_AAD_DOMAIN: &[u8] = b"DRGCHN/SNAPSHOT-AAD/v1";
 
 pub const SNAP2_FLOOR_DOMAIN: &[u8] = b"DRGSNAP2/FLOOR/v1";
+pub const SNAP2_COMMIT_DOMAIN: &[u8] = b"DRGSNAP2/COMMIT/v1";
 pub const SNAP2_DIGEST_DOMAIN: &[u8] = b"DRGSNAP2/DIG/v1";
 pub const SNAP2_NONCE_INFO: &[u8] = b"DRGSNAP2/NONCE/v1";
+pub const SNAP2_BELT_WAL_KEY_INFO: &[u8] = b"DRGSNAP2/BELT-WAL-KEY/v1";
+const SNAP2_BELT_WAL_AAD_DOMAIN: &[u8] = b"DRGSNAP2/BELT-WAL-AAD/v1";
+const SNAP2_BELT_WAL_NONCE_DOMAIN: &[u8] = b"DRGSNAP2/BELT-WAL-NONCE/v1";
+const SNAP2_NONCE_SEED_INFO: &[u8] = b"DRGSNAP2/NONCE-SEED/v1";
+const SNAP2_FLOOR_CHAL_INFO: &[u8] = b"DRGSNAP2/FLOOR-CHAL/v1";
+const SNAP2_COMMIT_CHAL_INFO: &[u8] = b"DRGSNAP2/COMMIT-CHAL/v1";
+/// Authenticated `QSAGBLT1` IndexedDB WAL envelope magic (`8` bytes).
+pub const BELT_WAL_ENVELOPE_MAGIC: &[u8; 8] = b"DRGBLT2\0";
 /// `DRGSNAP2/FLOOR/v1 (17) || chan_nym (32) || epoch (8 LE) || msg_digest (32) || challenge_nonce (32) || vendor (1)`.
 pub const QUORUM_FLOOR_MESSAGE_LEN: usize = 17 + 32 + 8 + 32 + 32 + 1;
+/// `DRGSNAP2/COMMIT/v1 (18) || chan_nym (32) || epoch (8 LE) || msg_digest (32) || challenge_nonce (32) || vendor (1)`.
+pub const QUORUM_COMMIT_MESSAGE_LEN: usize = 18 + 32 + 8 + 32 + 32 + 1;
 /// Packed wire length of [`QuorumEnclaveKey`] (`vendor (1) || pubkey (32)`).
 pub const QUORUM_ENCLAVE_KEY_LEN: usize = 1 + 32;
 /// Packed wire length of [`QuorumFloorAttestation`] (`vendor (1) || pubkey (32) || chan_nym (32) || epoch (8) || msg_digest (32) || challenge_nonce (32) || signature (64)`).
 pub const QUORUM_ATTESTATION_LEN: usize = 1 + 32 + 32 + 8 + 32 + 32 + 64;
-/// Exact encoded byte length of an idle `QSAGBLT1` [`BeltLatchFixedState`] (`49 B`).
+/// Exact encoded byte length of an inner idle `QSAGBLT1` [`BeltLatchFixedState`] (`49 B`).
 pub const BELT_LATCH_IDLE_LEN: usize = BELT_LATCH_MIN_STATE_BYTES;
-/// Exact encoded byte length of a latched `QSAGBLT1` [`BeltLatchFixedState`] (`125 B`).
+/// Exact encoded byte length of an inner latched `QSAGBLT1` [`BeltLatchFixedState`] (`125 B`).
 pub const BELT_LATCH_LATCHED_LEN: usize = 125;
+/// Exact encoded byte length of a keyed AES-256-GCM sealed idle `DRGBLT2` belt record:
+/// `magic (8) || chan_nym (32) || nonce (12) || ct (49) || tag (16) = 117 B`.
+pub const BELT_SEALED_IDLE_LEN: usize = 8 + 32 + 12 + BELT_LATCH_IDLE_LEN + 16;
+/// Exact encoded byte length of a keyed AES-256-GCM sealed latched `DRGBLT2` belt record:
+/// `magic (8) || chan_nym (32) || nonce (12) || ct (125) || tag (16) = 193 B`.
+pub const BELT_SEALED_LATCHED_LEN: usize = 8 + 32 + 12 + BELT_LATCH_LATCHED_LEN + 16;
 
 pub const MAX_STEERING_COORDS: usize = 4096;
 pub const MAX_STEERING_LABEL_BYTES: usize = 256;
@@ -264,8 +281,8 @@ impl QuorumFloorAttestation {
     }
 }
 
-/// Canonical `122`-byte message countersigned by each 2-of-3 TEE quorum enclave for `chan_nym`,
-/// bound to a fresh client `challenge_nonce`.
+/// Canonical `122`-byte floor-query message countersigned by each TEE quorum enclave under
+/// `DRGSNAP2/FLOOR/v1`, bound to a fresh vault-minted `challenge_nonce`.
 pub fn quorum_floor_message(
     chan_nym: &[u8; 32],
     epoch: u64,
@@ -283,13 +300,37 @@ pub fn quorum_floor_message(
     out
 }
 
-/// Verify a `chan_nym`-keyed 2-of-3 distinct-vendor quorum monotone floor response bound to a
-/// fresh non-zero client `challenge_nonce`.
+/// Canonical `123`-byte commit message countersigned by each TEE quorum enclave under
+/// `DRGSNAP2/COMMIT/v1`, cryptographically disjoint from [`quorum_floor_message`] so a floor quote
+/// can never be replayed as a commit attestation.
+pub fn quorum_commit_message(
+    chan_nym: &[u8; 32],
+    epoch: u64,
+    msg_digest: &[u8; 32],
+    challenge_nonce: &[u8; 32],
+    vendor: TeeVendor,
+) -> [u8; QUORUM_COMMIT_MESSAGE_LEN] {
+    let mut out = [0u8; QUORUM_COMMIT_MESSAGE_LEN];
+    out[0..18].copy_from_slice(SNAP2_COMMIT_DOMAIN);
+    out[18..50].copy_from_slice(chan_nym);
+    out[50..58].copy_from_slice(&epoch.to_le_bytes());
+    out[58..90].copy_from_slice(msg_digest);
+    out[90..122].copy_from_slice(challenge_nonce);
+    out[122] = vendor as u8;
+    out
+}
+
+/// Verify a `chan_nym`-keyed distinct-vendor quorum monotone floor response (`DRGSNAP2/FLOOR/v1`)
+/// bound to a fresh non-zero `challenge_nonce`.
 ///
 /// Requires valid strict RFC 8032 Ed25519 signatures from at least `2` distinct hardware vendors
 /// in `trusted_enclaves` bound to `(chan_nym, challenge_nonce)`, and returns `max(epoch)` over
-/// all valid responses (so a single compromised enclave reporting a rolled-back floor `0` can
-/// never lower the floor, and stale historical floor quotes from earlier sessions are rejected).
+/// all **validly verified** responses (preventing signature-poisoning DoS/rollback).
+///
+/// *Quorum intersection note:* over a 3-vendor deployment, a `2`-of-`3` read/write quorum
+/// tolerates either 1 crash fault OR 1 lying vendor when both honest vendors answer; tolerating
+/// a simultaneous Byzantine vendor and a partitioned/lagging honest vendor requires writing to
+/// all 3 vendors (`W = 3, R = 2`) or using `N >= 4` distinct vendors (`W = R = 3`).
 pub fn verify_quorum_floor(
     chan_nym: &[u8; 32],
     challenge_nonce: &[u8; 32],
@@ -309,7 +350,7 @@ pub fn verify_quorum_floor(
         let trusted = trusted_enclaves
             .iter()
             .any(|k| k.vendor == att.vendor && ct_eq_32(&k.pubkey, &att.enclave_pubkey));
-        if !trusted || !seen_keys.insert(att.enclave_pubkey) {
+        if !trusted || seen_keys.contains(&att.enclave_pubkey) {
             continue;
         }
         let msg = quorum_floor_message(
@@ -322,6 +363,7 @@ pub fn verify_quorum_floor(
         let ok = VerifyingKey::from_bytes(&att.enclave_pubkey)
             .is_ok_and(|vk| vk.verify_strict(&msg, &Signature::from_bytes(&att.signature)).is_ok());
         if ok {
+            seen_keys.insert(att.enclave_pubkey);
             vendors.insert(att.vendor);
             max_epoch = max_epoch.max(att.epoch);
         }
@@ -336,7 +378,7 @@ pub fn verify_quorum_floor(
 }
 
 /// Verify that `>= 2` distinct-vendor enclaves countersigned the exact
-/// `(chan_nym, epoch, msg_digest, challenge_nonce)`.
+/// `(chan_nym, epoch, msg_digest, challenge_nonce)` under `DRGSNAP2/COMMIT/v1`.
 pub fn verify_quorum_commit(
     chan_nym: &[u8; 32],
     epoch: u64,
@@ -361,10 +403,10 @@ pub fn verify_quorum_commit(
         let trusted = trusted_enclaves
             .iter()
             .any(|k| k.vendor == att.vendor && ct_eq_32(&k.pubkey, &att.enclave_pubkey));
-        if !trusted || !seen_keys.insert(att.enclave_pubkey) {
+        if !trusted || seen_keys.contains(&att.enclave_pubkey) {
             continue;
         }
-        let msg = quorum_floor_message(
+        let msg = quorum_commit_message(
             &att.chan_nym,
             att.epoch,
             &att.msg_digest,
@@ -374,6 +416,7 @@ pub fn verify_quorum_commit(
         let ok = VerifyingKey::from_bytes(&att.enclave_pubkey)
             .is_ok_and(|vk| vk.verify_strict(&msg, &Signature::from_bytes(&att.signature)).is_ok());
         if ok {
+            seen_keys.insert(att.enclave_pubkey);
             vendors.insert(att.vendor);
         }
     }
@@ -412,17 +455,18 @@ pub fn snap2_digest(
     blake3_hash(&pre)
 }
 
-/// Output of arming [`BeltLatchFixedState`] (`QSAGBLT1`, `125 B` latched) before releasing a
-/// `DRGSNAP2` snapshot ciphertext or channel voucher.
+/// Output of arming [`BeltLatchFixedState`] (wrapped in keyed AES-256-GCM `DRGBLT2`, `193 B`
+/// latched) before releasing a `DRGSNAP2` snapshot ciphertext or channel voucher.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snap2BeltAttempt {
     pub chan_nym: [u8; 32],
     pub epoch: u64,
     pub msg_digest: [u8; 32],
     pub retry_salt: [u8; 32],
-    /// Deterministic AEAD nonce `HKDF-SHA256(retry_salt, vault_key, "DRGSNAP2/NONCE/v1")[:12]`.
+    /// Deterministic context-bound AEAD nonce:
+    /// `HKDF-SHA256(retry_salt, vault_key, "DRGSNAP2/NONCE/v1" || chan_nym || epoch_le8 || msg_digest)[:12]`.
     pub aead_nonce: [u8; 12],
-    /// Exact `125 B` latched `QSAGBLT1` record to persist in IndexedDB WAL before sending.
+    /// Authenticated `DRGBLT2` (`193 B`) sealed `QSAGBLT1` record for IndexedDB WAL persistence.
     pub qsagblt1_latched: Vec<u8>,
     pub floor_quorum: u64,
     pub was_idempotent_retry: bool,
@@ -751,10 +795,21 @@ pub struct Session {
     pub epoch: u64,
     key: SigningKey,
     vault_key: Option<Zeroizing<[u8; 32]>>,
+    belt_wal_key: Option<Zeroizing<[u8; 32]>>,
     kv_index_key: Option<Zeroizing<[u8; 32]>>,
     latch_key: Option<Zeroizing<[u8; 32]>>,
     nk: Option<Zeroizing<[u8; 32]>>,
-    belt: BeltLatchFixedState,
+    /// Per-`chan_nym` monotonic `QSAGBLT1` belt latch state (never shared across channels).
+    belts: BTreeMap<[u8; 32], BeltLatchFixedState>,
+    /// Trusted TEE enclave keys pinned once for this session (never supplied per-call).
+    pinned_enclaves: Option<Vec<QuorumEnclaveKey>>,
+    /// Vault-internal monotonic counter & secret seed for minting fresh challenge nonces.
+    nonce_counter: u64,
+    nonce_seed: Zeroizing<[u8; 32]>,
+    /// Active single-use vault-minted floor challenge nonces keyed by `chan_nym`.
+    pending_floor_nonces: BTreeMap<[u8; 32], [u8; 32]>,
+    /// Active single-use vault-minted commit challenge nonces keyed by `(chan_nym, epoch, msg_digest)`.
+    pending_commit_nonces: BTreeMap<([u8; 32], u64, [u8; 32]), [u8; 32]>,
     checkpoints: BTreeMap<[u8; 32], ChannelCheckpoint>,
     active_channel: Option<[u8; 32]>,
     revision: u64,
@@ -779,14 +834,21 @@ impl Session {
     /// A fresh epoch key from 32 bytes of host randomness.
     pub fn new(epoch: u64, seed: [u8; 32]) -> Self {
         let seed = Zeroizing::new(seed);
+        let nonce_seed = Zeroizing::new(hkdf32(&epoch.to_le_bytes(), &*seed, SNAP2_NONCE_SEED_INFO));
         Self {
             epoch,
             key: SigningKey::from_bytes(&*seed),
             vault_key: None,
+            belt_wal_key: None,
             kv_index_key: None,
             latch_key: None,
             nk: None,
-            belt: BeltLatchFixedState::new_empty(),
+            belts: BTreeMap::new(),
+            pinned_enclaves: None,
+            nonce_counter: 0,
+            nonce_seed,
+            pending_floor_nonces: BTreeMap::new(),
+            pending_commit_nonces: BTreeMap::new(),
             checkpoints: BTreeMap::new(),
             active_channel: None,
             revision: 0,
@@ -841,10 +903,14 @@ impl Session {
         self.awaiting_anchor_sync
     }
 
-    /// Derive `vault_key`, `kv_index_key`, `latch_key`, `nk`, and `wrap_key` from the tap's `prf`
-    /// output and wrap the channel key for later taps. Returns `nonce (12) || ciphertext (32) || tag (16)`.
+    /// Derive `vault_key`, `belt_wal_key`, `kv_index_key`, `latch_key`, `nk`, and `wrap_key` from
+    /// the tap's `prf` output and wrap the channel key for later taps.
+    /// Returns `nonce (12) || ciphertext (32) || tag (16)`.
     pub fn open(&mut self, prf: &[u8; 32], nonce: [u8; 12]) -> Vec<u8> {
-        self.vault_key = Some(Zeroizing::new(hkdf32(b"", prf, VAULT_INFO)));
+        let vk = Zeroizing::new(hkdf32(b"", prf, VAULT_INFO));
+        let bwk = Zeroizing::new(hkdf32(b"", &*vk, SNAP2_BELT_WAL_KEY_INFO));
+        self.vault_key = Some(vk);
+        self.belt_wal_key = Some(bwk);
         self.kv_index_key = Some(Zeroizing::new(hkdf32(b"", prf, KV_INDEX_INFO)));
         self.latch_key = Some(Zeroizing::new(hkdf32(b"", prf, SNAPSHOT_LATCH_INFO)));
         self.nk = Some(Zeroizing::new(derive_nullifier_key(prf)));
@@ -854,69 +920,314 @@ impl Session {
         seal(&*wrap, nonce, &aad, &*sk_bytes)
     }
 
-    /// Derive the unlinkable per-channel pseudonym `chan_nym = BLAKE3(nk || channel_pda)`.
+    /// Derive the unlinkable per-channel pseudonym `chan_nym = BLAKE3_KEYED(K_CHANYM, nk || channel_pda)`.
     pub fn chan_nym(&self, channel_pda: &[u8; 32]) -> Option<[u8; 32]> {
         let nk = self.nk.as_ref()?;
         Some(pool_chan_nym(&**nk, channel_pda))
     }
 
-    /// Current `qsag-core` [`BeltLatchFixedState`] (`QSAGBLT1`).
-    pub fn belt_state(&self) -> BeltLatchFixedState {
-        self.belt
-    }
-
-    /// Encode the current [`BeltLatchFixedState`] into exact `QSAGBLT1` wire bytes
-    /// (`49 B` idle or `125 B` latched).
-    pub fn belt_state_bytes(&self) -> Result<Vec<u8>, String> {
-        let mut buf = [0u8; BELT_LATCH_MAX_STATE_BYTES];
-        let n = self
-            .belt
-            .encode_into(&mut buf)
-            .ok_or_else(|| "QSAGBLT1 encode failed".to_string())?;
-        Ok(buf[..n].to_vec())
-    }
-
-    /// Restore a persisted `QSAGBLT1` record (e.g., from IndexedDB WAL after reload/crash),
-    /// refusing corrupted tags, rollback below `self.belt.next_epoch`, or conflicting in-flight records.
-    pub fn restore_belt_state(&mut self, qsagblt1_bytes: &[u8]) -> Result<BeltLatchFixedState, String> {
-        let decoded = BeltLatchFixedState::decode_exact(qsagblt1_bytes)
-            .ok_or_else(|| "invalid or corrupted QSAGBLT1 belt latch record".to_string())?;
-        if decoded.next_epoch < self.belt.next_epoch {
-            return Err(format!(
-                "QSAGBLT1 rollback refused: next_epoch {} < active {}",
-                decoded.next_epoch, self.belt.next_epoch
-            ));
+    /// Pin the trusted distinct-vendor TEE quorum enclaves on this session once at init.
+    /// Re-pinning to the exact same set is idempotent; attempting to swap to a different enclave
+    /// set mid-session is refused.
+    pub fn pin_quorum_enclaves(&mut self, enclaves: Vec<QuorumEnclaveKey>) -> Result<(), String> {
+        let mut vendors = BTreeSet::new();
+        let mut seen_keys = BTreeSet::new();
+        for k in &enclaves {
+            if VerifyingKey::from_bytes(&k.pubkey).is_err() {
+                return Err("pinned quorum enclave pubkey is not a valid Ed25519 point".into());
+            }
+            if !seen_keys.insert(k.pubkey) {
+                return Err("duplicate enclave pubkey in pinned quorum set".into());
+            }
+            vendors.insert(k.vendor);
         }
-        if decoded.next_epoch == self.belt.next_epoch
-            && self.belt.has_in_flight
-            && decoded.has_in_flight
-            && (!ct_eq_32(&decoded.record.msg_digest, &self.belt.record.msg_digest)
-                || !ct_eq_32(&decoded.record.retry_salt, &self.belt.record.retry_salt))
-        {
-            return Err("conflicting QSAGBLT1 in-flight record at equal next_epoch".into());
+        if vendors.len() < 2 {
+            return Err("pinned quorum enclaves must span at least 2 distinct TEE vendors".into());
         }
-        self.belt = decoded;
-        Ok(decoded)
+        if let Some(existing) = &self.pinned_enclaves {
+            if existing == &enclaves {
+                return Ok(());
+            }
+            return Err("quorum enclaves are already pinned to a different enclave set".into());
+        }
+        self.pinned_enclaves = Some(enclaves);
+        Ok(())
     }
 
-    /// Derive the deterministic 12-byte `DRGSNAP2` AES-256-GCM nonce from `vault_key` and
-    /// `BeltLatchFixedState`'s persisted `retry_salt`.
-    pub fn derive_snap2_nonce(&self, retry_salt: &[u8; 32]) -> Result<[u8; 12], String> {
+    /// Currently pinned trusted TEE quorum enclaves, if initialized.
+    pub fn pinned_enclaves(&self) -> Option<&[QuorumEnclaveKey]> {
+        self.pinned_enclaves.as_deref()
+    }
+
+    /// Mint and record a fresh single-use 32-byte floor challenge nonce inside the vault for
+    /// `channel_pda` (mixing `host_entropy` with the vault's secret seed, key, and monotonic
+    /// counter). Must be called before [`Self::begin_snap2_attempt`] or
+    /// [`Self::sync_superseded_belt`].
+    pub fn mint_floor_challenge(
+        &mut self,
+        channel_pda: &[u8; 32],
+        host_entropy: [u8; 32],
+    ) -> Result<[u8; 32], String> {
         let vk = self
             .vault_key
             .as_ref()
             .ok_or_else(|| "vault is locked: call session_open or session_restore_anchored first".to_string())?;
-        let full = hkdf32(retry_salt, &**vk, SNAP2_NONCE_INFO);
+        let chan_nym = self
+            .chan_nym(channel_pda)
+            .ok_or_else(|| "vault is locked: call session_open or session_restore_anchored first".to_string())?;
+        self.nonce_counter = self
+            .nonce_counter
+            .checked_add(1)
+            .ok_or_else(|| "vault challenge nonce counter overflow".to_string())?;
+        let mut info = Vec::with_capacity(SNAP2_FLOOR_CHAL_INFO.len() + 32 + 8 + 32);
+        info.extend_from_slice(SNAP2_FLOOR_CHAL_INFO);
+        info.extend_from_slice(&chan_nym);
+        info.extend_from_slice(&self.nonce_counter.to_le_bytes());
+        info.extend_from_slice(&*self.nonce_seed);
+        let mut nonce = hkdf32(&host_entropy, &**vk, &info);
+        if ct_eq_32(&nonce, &[0u8; 32]) {
+            nonce[0] = 1;
+        }
+        self.pending_floor_nonces.insert(chan_nym, nonce);
+        Ok(nonce)
+    }
+
+    /// Mint and record a fresh single-use 32-byte commit challenge nonce inside the vault for the
+    /// currently armed in-flight `(channel_pda, epoch, msg_digest)`. Must be called before
+    /// [`Self::commit_snap2_attempt`].
+    pub fn mint_commit_challenge(
+        &mut self,
+        channel_pda: &[u8; 32],
+        epoch: u64,
+        msg_digest: &[u8; 32],
+        host_entropy: [u8; 32],
+    ) -> Result<[u8; 32], String> {
+        let vk = self
+            .vault_key
+            .as_ref()
+            .ok_or_else(|| "vault is locked: call session_open or session_restore_anchored first".to_string())?;
+        let chan_nym = self
+            .chan_nym(channel_pda)
+            .ok_or_else(|| "vault is locked: call session_open or session_restore_anchored first".to_string())?;
+        let cur = self.belt_state_by_nym(&chan_nym);
+        if !cur.has_in_flight
+            || cur.record.epoch != epoch
+            || !ct_eq_32(&cur.record.msg_digest, msg_digest)
+        {
+            return Err(format!("no armed QSAGBLT1 attempt matching epoch {epoch}"));
+        }
+        self.nonce_counter = self
+            .nonce_counter
+            .checked_add(1)
+            .ok_or_else(|| "vault challenge nonce counter overflow".to_string())?;
+        let mut info = Vec::with_capacity(SNAP2_COMMIT_CHAL_INFO.len() + 32 + 8 + 32 + 8 + 32);
+        info.extend_from_slice(SNAP2_COMMIT_CHAL_INFO);
+        info.extend_from_slice(&chan_nym);
+        info.extend_from_slice(&epoch.to_le_bytes());
+        info.extend_from_slice(msg_digest);
+        info.extend_from_slice(&self.nonce_counter.to_le_bytes());
+        info.extend_from_slice(&*self.nonce_seed);
+        let mut nonce = hkdf32(&host_entropy, &**vk, &info);
+        if ct_eq_32(&nonce, &[0u8; 32]) {
+            nonce[0] = 1;
+        }
+        self.pending_commit_nonces
+            .insert((chan_nym, epoch, *msg_digest), nonce);
+        Ok(nonce)
+    }
+
+    /// Current per-`chan_nym` `qsag-core` [`BeltLatchFixedState`] (`QSAGBLT1`).
+    pub fn belt_state(&self, channel_pda: &[u8; 32]) -> Result<BeltLatchFixedState, String> {
+        let chan_nym = self
+            .chan_nym(channel_pda)
+            .ok_or_else(|| "vault is locked: call session_open or session_restore_anchored first".to_string())?;
+        Ok(self.belt_state_by_nym(&chan_nym))
+    }
+
+    /// Current `BeltLatchFixedState` indexed directly by `chan_nym`.
+    pub fn belt_state_by_nym(&self, chan_nym: &[u8; 32]) -> BeltLatchFixedState {
+        self.belts
+            .get(chan_nym)
+            .copied()
+            .unwrap_or_else(BeltLatchFixedState::new_empty)
+    }
+
+    fn belt_wal_aad(chan_nym: &[u8; 32]) -> Vec<u8> {
+        let mut aad = Vec::with_capacity(SNAP2_BELT_WAL_AAD_DOMAIN.len() + 32);
+        aad.extend_from_slice(SNAP2_BELT_WAL_AAD_DOMAIN);
+        aad.extend_from_slice(chan_nym);
+        aad
+    }
+
+    fn belt_wal_siv_nonce(bwk: &[u8; 32], chan_nym: &[u8; 32], qsagblt1: &[u8]) -> [u8; 12] {
+        let mut msg = Vec::with_capacity(SNAP2_BELT_WAL_NONCE_DOMAIN.len() + 32 + qsagblt1.len());
+        msg.extend_from_slice(SNAP2_BELT_WAL_NONCE_DOMAIN);
+        msg.extend_from_slice(chan_nym);
+        msg.extend_from_slice(qsagblt1);
+        let digest = blake3_keyed_hash(bwk, &msg);
+        let mut nonce = [0u8; 12];
+        nonce.copy_from_slice(&digest[..12]);
+        nonce
+    }
+
+    fn seal_belt_state(
+        &self,
+        chan_nym: &[u8; 32],
+        belt: &BeltLatchFixedState,
+    ) -> Result<Vec<u8>, String> {
+        let bwk = self
+            .belt_wal_key
+            .as_ref()
+            .ok_or_else(|| "vault is locked: call session_open or session_restore_anchored first".to_string())?;
+        let mut buf = [0u8; BELT_LATCH_MAX_STATE_BYTES];
+        let n = belt
+            .encode_into(&mut buf)
+            .ok_or_else(|| "QSAGBLT1 encode failed".to_string())?;
+        let qsagblt1 = &buf[..n];
+        let nonce = Self::belt_wal_siv_nonce(&**bwk, chan_nym, qsagblt1);
+        let aad = Self::belt_wal_aad(chan_nym);
+        let sealed = seal(&**bwk, nonce, &aad, qsagblt1);
+        let mut out = Vec::with_capacity(8 + 32 + sealed.len());
+        out.extend_from_slice(BELT_WAL_ENVELOPE_MAGIC);
+        out.extend_from_slice(chan_nym);
+        out.extend_from_slice(&sealed);
+        Ok(out)
+    }
+
+    fn unseal_belt_state(
+        &self,
+        expected_chan_nym: &[u8; 32],
+        sealed: &[u8],
+    ) -> Result<BeltLatchFixedState, String> {
+        let bwk = self
+            .belt_wal_key
+            .as_ref()
+            .ok_or_else(|| "vault is locked: call session_open or session_restore_anchored first".to_string())?;
+        if sealed.len() < BELT_SEALED_IDLE_LEN || &sealed[0..8] != BELT_WAL_ENVELOPE_MAGIC {
+            return Err("invalid or unauthenticated belt WAL record (expected keyed DRGBLT2 envelope)".into());
+        }
+        let embedded_nym: [u8; 32] = sealed[8..40].try_into().unwrap();
+        if !ct_eq_32(&embedded_nym, expected_chan_nym) {
+            return Err("DRGBLT2 belt WAL record chan_nym does not match target channel".into());
+        }
+        let blob = &sealed[40..];
+        let aad = Self::belt_wal_aad(expected_chan_nym);
+        let pt = Zeroizing::new(
+            open(&**bwk, &aad, blob)
+                .ok_or_else(|| "DRGBLT2 belt WAL authentication failed (tampered or wrong vault key)".to_string())?,
+        );
+        let want_nonce = Self::belt_wal_siv_nonce(&**bwk, expected_chan_nym, &pt);
+        let mut diff = 0u8;
+        for i in 0..12 {
+            diff |= blob[i] ^ want_nonce[i];
+        }
+        if diff != 0 {
+            return Err("DRGBLT2 belt WAL non-canonical nonce".into());
+        }
+        BeltLatchFixedState::decode_exact(&pt)
+            .ok_or_else(|| "corrupted inner QSAGBLT1 belt latch record".to_string())
+    }
+
+    /// Export the authenticated `DRGBLT2` sealed [`BeltLatchFixedState`] (`117 B` idle or `193 B`
+    /// latched) for `channel_pda` under `HKDF(vault_key, "DRGSNAP2/BELT-WAL-KEY/v1")` bound to
+    /// `chan_nym`. Never exposes unauthenticated `QSAGBLT1` or cleartext `retry_salt` to IndexedDB.
+    pub fn belt_state_bytes(&self, channel_pda: &[u8; 32]) -> Result<Vec<u8>, String> {
+        let chan_nym = self
+            .chan_nym(channel_pda)
+            .ok_or_else(|| "vault is locked: call session_open or session_restore_anchored first".to_string())?;
+        let cur = self.belt_state_by_nym(&chan_nym);
+        self.seal_belt_state(&chan_nym, &cur)
+    }
+
+    /// Synchronize a module-level monotonic [`BeltLatchFixedState`] floor into this session for
+    /// `chan_nym` (used across `chan_clear` / reload inside the WASM module).
+    pub fn sync_belt_floor(&mut self, chan_nym: [u8; 32], floor: BeltLatchFixedState) {
+        let cur = self.belt_state_by_nym(&chan_nym);
+        if floor.next_epoch > cur.next_epoch
+            || (floor.next_epoch == cur.next_epoch && cur.has_in_flight && !floor.has_in_flight)
+            || (cur == BeltLatchFixedState::new_empty() && floor != BeltLatchFixedState::new_empty())
+        {
+            self.belts.insert(chan_nym, floor);
+        }
+    }
+
+    /// Restore an authenticated `DRGBLT2` belt WAL record for `channel_pda` from IndexedDB,
+    /// refusing raw unkeyed `QSAGBLT1`, wrong `chan_nym`, tampered ciphertext/MAC, rollback below
+    /// `next_epoch`, unauthorized `true -> false` latch clearing without quorum commit, or
+    /// `false -> true` injection / equivocation at equal `next_epoch`.
+    pub fn restore_belt_state(
+        &mut self,
+        channel_pda: &[u8; 32],
+        sealed_bytes: &[u8],
+    ) -> Result<BeltLatchFixedState, String> {
+        let chan_nym = self
+            .chan_nym(channel_pda)
+            .ok_or_else(|| "vault is locked: call session_open or session_restore_anchored first".to_string())?;
+        let decoded = self.unseal_belt_state(&chan_nym, sealed_bytes)?;
+        let cur = self.belt_state_by_nym(&chan_nym);
+        if decoded.next_epoch < cur.next_epoch {
+            return Err(format!(
+                "QSAGBLT1 rollback refused: next_epoch {} < active {}",
+                decoded.next_epoch, cur.next_epoch
+            ));
+        }
+        if decoded.next_epoch == cur.next_epoch {
+            if cur.has_in_flight && !decoded.has_in_flight {
+                return Err(
+                    "QSAGBLT1 unauthorized latch clear refused: cannot transition has_in_flight true -> false without quorum commit"
+                        .into(),
+                );
+            }
+            if !cur.has_in_flight && decoded.has_in_flight {
+                return Err(
+                    "QSAGBLT1 unauthorized latch injection refused: cannot transition has_in_flight false -> true at equal next_epoch"
+                        .into(),
+                );
+            }
+            if cur.has_in_flight
+                && decoded.has_in_flight
+                && (decoded.record.epoch != cur.record.epoch
+                    || !ct_eq_32(&decoded.record.msg_digest, &cur.record.msg_digest)
+                    || !ct_eq_32(&decoded.record.retry_salt, &cur.record.retry_salt))
+            {
+                return Err("conflicting QSAGBLT1 in-flight record at equal next_epoch".into());
+            }
+        }
+        self.belts.insert(chan_nym, decoded);
+        Ok(decoded)
+    }
+
+    /// Derive the deterministic context-bound 12-byte `DRGSNAP2` AES-256-GCM nonce from
+    /// `vault_key`, `retry_salt`, and `(chan_nym, epoch, msg_digest)`:
+    /// `HKDF-SHA256(retry_salt, vault_key, "DRGSNAP2/NONCE/v1" || chan_nym || epoch_le8 || msg_digest)[:12]`.
+    pub fn derive_snap2_nonce(
+        &self,
+        chan_nym: &[u8; 32],
+        epoch: u64,
+        msg_digest: &[u8; 32],
+        retry_salt: &[u8; 32],
+    ) -> Result<[u8; 12], String> {
+        let vk = self
+            .vault_key
+            .as_ref()
+            .ok_or_else(|| "vault is locked: call session_open or session_restore_anchored first".to_string())?;
+        let mut info = Vec::with_capacity(SNAP2_NONCE_INFO.len() + 32 + 8 + 32);
+        info.extend_from_slice(SNAP2_NONCE_INFO);
+        info.extend_from_slice(chan_nym);
+        info.extend_from_slice(&epoch.to_le_bytes());
+        info.extend_from_slice(msg_digest);
+        let full = hkdf32(retry_salt, &**vk, &info);
         let mut nonce = [0u8; 12];
         nonce.copy_from_slice(&full[..12]);
         Ok(nonce)
     }
 
     /// Phase 1 of `BeltLatch`-sealed `DRGSNAP2`: refuse while awaiting `DRGSNAP1` anchor sync,
-    /// verify the `chan_nym`-keyed 2-of-3 distinct-vendor quorum monotone floor (`floor_quorum`)
-    /// bound to `floor_challenge_nonce` and on-chain `Channel.settled_seq` (`floor_chain`),
-    /// then arm [`BeltLatchFixedState`] (`125 B` latched `QSAGBLT1`) or replay the identical
-    /// persisted `retry_salt` / `aead_nonce` on crash-recovery retry (rejecting conflicting retries).
+    /// verify the `chan_nym`-keyed distinct-vendor quorum monotone floor (`floor_quorum`) against
+    /// the session's **pinned** enclaves and **vault-minted** single-use floor challenge nonce,
+    /// check `seq >= floor_chain_settled_seq`, enforce `epoch > floor_quorum` (including on the
+    /// idempotent retry branch!), and arm or idempotently replay the per-`chan_nym` belt latch
+    /// returning an authenticated `DRGBLT2` sealed WAL blob (`193 B`).
     #[allow(clippy::too_many_arguments)]
     pub fn begin_snap2_attempt(
         &mut self,
@@ -928,8 +1239,6 @@ impl Session {
         steering_hash: &[u8; 32],
         kv_hash: &[u8; 32],
         prev_tag: &[u8; 32],
-        floor_challenge_nonce: &[u8; 32],
-        trusted_enclaves: &[QuorumEnclaveKey],
         floor_quotes: &[QuorumFloorAttestation],
         floor_chain_settled_seq: u64,
         fresh_retry_salt: [u8; 32],
@@ -943,12 +1252,24 @@ impl Session {
         let chan_nym = self
             .chan_nym(channel_pda)
             .ok_or_else(|| "vault is locked: call session_open or session_restore_anchored first".to_string())?;
+        let pinned = self
+            .pinned_enclaves
+            .as_deref()
+            .ok_or_else(|| "quorum enclaves are not pinned on session: call pin_quorum_enclaves first".to_string())?;
+        let expected_floor_nonce = self
+            .pending_floor_nonces
+            .get(&chan_nym)
+            .copied()
+            .ok_or_else(|| "no pending vault-minted floor challenge for chan_nym: call mint_floor_challenge first".to_string())?;
         let floor_quorum = verify_quorum_floor(
             &chan_nym,
-            floor_challenge_nonce,
-            trusted_enclaves,
+            &expected_floor_nonce,
+            pinned,
             floor_quotes,
         )?;
+        // Single-use floor challenge: consume once verified.
+        self.pending_floor_nonces.remove(&chan_nym);
+
         if seq < floor_chain_settled_seq {
             return Err(format!(
                 "DRGSNAP2 on-chain floor refused: seq {seq} < Channel.settled_seq {floor_chain_settled_seq}"
@@ -964,18 +1285,24 @@ impl Session {
             kv_hash,
             prev_tag,
         );
+        let cur = self.belt_state_by_nym(&chan_nym);
 
         // Crash-safe idempotent retry check BEFORE arming a new epoch.
-        if self.belt.has_in_flight && self.belt.record.epoch == epoch {
-            if !ct_eq_32(&self.belt.record.msg_digest, &msg_digest) {
+        if cur.has_in_flight && cur.record.epoch == epoch {
+            if floor_quorum >= epoch {
+                return Err(format!(
+                    "DRGSNAP2 superseded retry: quorum floor {floor_quorum} >= armed epoch {epoch}; epoch already committed or superseded (call sync_superseded_belt)"
+                ));
+            }
+            if !ct_eq_32(&cur.record.msg_digest, &msg_digest) {
                 return Err(format!(
                     "ConflictingRetry: epoch {epoch} is already latched in QSAGBLT1 to a different msg_digest"
                 ));
             }
-            let retry_salt = self.belt.record.retry_salt;
-            let aead_nonce = self.derive_snap2_nonce(&retry_salt)?;
-            let qsagblt1_latched = self.belt_state_bytes()?;
-            debug_assert_eq!(qsagblt1_latched.len(), BELT_LATCH_LATCHED_LEN);
+            let retry_salt = cur.record.retry_salt;
+            let aead_nonce = self.derive_snap2_nonce(&chan_nym, epoch, &msg_digest, &retry_salt)?;
+            let qsagblt1_latched = self.seal_belt_state(&chan_nym, &cur)?;
+            debug_assert_eq!(qsagblt1_latched.len(), BELT_SEALED_LATCHED_LEN);
             return Ok(Snap2BeltAttempt {
                 chan_nym,
                 epoch,
@@ -987,10 +1314,10 @@ impl Session {
                 was_idempotent_retry: true,
             });
         }
-        if self.belt.has_in_flight {
+        if cur.has_in_flight {
             return Err(format!(
-                "QSAGBLT1 already latched at uncommitted epoch {}; retry or commit it before starting epoch {epoch}",
-                self.belt.record.epoch
+                "QSAGBLT1 already latched at uncommitted epoch {}; retry, commit, or sync_superseded_belt before starting epoch {epoch}",
+                cur.record.epoch
             ));
         }
         if epoch == 0 {
@@ -998,13 +1325,13 @@ impl Session {
         }
         if epoch <= floor_quorum {
             return Err(format!(
-                "DRGSNAP2 quorum rollback refused: epoch {epoch} <= 2-of-3 quorum floor {floor_quorum}"
+                "DRGSNAP2 quorum rollback refused: epoch {epoch} <= quorum floor {floor_quorum}"
             ));
         }
-        if epoch < self.belt.next_epoch {
+        if epoch < cur.next_epoch {
             return Err(format!(
                 "DRGSNAP2 local belt rollback refused: epoch {epoch} < next_epoch {}",
-                self.belt.next_epoch
+                cur.next_epoch
             ));
         }
         let next_epoch = epoch.checked_add(1).ok_or("DRGSNAP2 epoch overflow")?;
@@ -1015,10 +1342,10 @@ impl Session {
         armed.record.msg_digest = msg_digest;
         armed.record.retry_salt = fresh_retry_salt;
         armed.record.digits.len = 0;
-        let aead_nonce = self.derive_snap2_nonce(&fresh_retry_salt)?;
-        self.belt = armed;
-        let qsagblt1_latched = self.belt_state_bytes()?;
-        debug_assert_eq!(qsagblt1_latched.len(), BELT_LATCH_LATCHED_LEN);
+        let aead_nonce = self.derive_snap2_nonce(&chan_nym, epoch, &msg_digest, &fresh_retry_salt)?;
+        let qsagblt1_latched = self.seal_belt_state(&chan_nym, &armed)?;
+        debug_assert_eq!(qsagblt1_latched.len(), BELT_SEALED_LATCHED_LEN);
+        self.belts.insert(chan_nym, armed);
         Ok(Snap2BeltAttempt {
             chan_nym,
             epoch,
@@ -1031,17 +1358,74 @@ impl Session {
         })
     }
 
+    /// Recover a local armed in-flight belt latch that was already committed or superseded by
+    /// another device (`floor_quorum >= in_flight.epoch`), verified against the session's pinned
+    /// enclaves and vault-minted single-use floor challenge nonce. Returns the authenticated
+    /// `DRGBLT2` idle record (`117 B`) with `next_epoch = max(cur.next_epoch, floor_quorum + 1)`.
+    pub fn sync_superseded_belt(
+        &mut self,
+        channel_pda: &[u8; 32],
+        floor_quotes: &[QuorumFloorAttestation],
+    ) -> Result<Vec<u8>, String> {
+        if self.awaiting_anchor_sync {
+            return Err(
+                "DRGSNAP1 recovery latch armed: open a snapshot at or above the committed high-water anchor before DRGSNAP2 belt operations"
+                    .into(),
+            );
+        }
+        let chan_nym = self
+            .chan_nym(channel_pda)
+            .ok_or_else(|| "vault is locked: call session_open or session_restore_anchored first".to_string())?;
+        let pinned = self
+            .pinned_enclaves
+            .as_deref()
+            .ok_or_else(|| "quorum enclaves are not pinned on session: call pin_quorum_enclaves first".to_string())?;
+        let expected_floor_nonce = self
+            .pending_floor_nonces
+            .get(&chan_nym)
+            .copied()
+            .ok_or_else(|| "no pending vault-minted floor challenge for chan_nym: call mint_floor_challenge first".to_string())?;
+        let floor_quorum = verify_quorum_floor(
+            &chan_nym,
+            &expected_floor_nonce,
+            pinned,
+            floor_quotes,
+        )?;
+        self.pending_floor_nonces.remove(&chan_nym);
+
+        let cur = self.belt_state_by_nym(&chan_nym);
+        if !cur.has_in_flight {
+            return Err("no armed in-flight belt latch to supersede".into());
+        }
+        if floor_quorum < cur.record.epoch {
+            return Err(format!(
+                "quorum floor {floor_quorum} has not reached armed epoch {}; cannot clear latch without commit",
+                cur.record.epoch
+            ));
+        }
+        let next_epoch = floor_quorum
+            .checked_add(1)
+            .ok_or("DRGSNAP2 epoch overflow")?
+            .max(cur.next_epoch);
+        let mut idle = BeltLatchFixedState::new_empty();
+        idle.next_epoch = next_epoch;
+        idle.has_in_flight = false;
+        let sealed_idle = self.seal_belt_state(&chan_nym, &idle)?;
+        self.belts.insert(chan_nym, idle);
+        self.pending_commit_nonces
+            .retain(|(nym, _, _), _| !ct_eq_32(nym, &chan_nym));
+        Ok(sealed_idle)
+    }
+
     /// Phase 2 of `BeltLatch`-sealed `DRGSNAP2`: refuse while awaiting `DRGSNAP1` anchor sync,
-    /// require `>= 2` distinct-vendor enclave countersignatures over
-    /// `(chan_nym, epoch, msg_digest, commit_challenge_nonce)`, then clear the in-flight latch to
-    /// exact `49 B` idle `QSAGBLT1` bytes while advancing `next_epoch = epoch + 1`.
+    /// require `>= 2` distinct-vendor enclave countersignatures under `DRGSNAP2/COMMIT/v1` bound
+    /// to the vault-minted single-use commit challenge nonce and pinned enclaves, then clear the
+    /// per-`chan_nym` in-flight latch to an authenticated `DRGBLT2` idle record (`117 B`).
     pub fn commit_snap2_attempt(
         &mut self,
         channel_pda: &[u8; 32],
         epoch: u64,
         msg_digest: &[u8; 32],
-        commit_challenge_nonce: &[u8; 32],
-        trusted_enclaves: &[QuorumEnclaveKey],
         commit_quotes: &[QuorumFloorAttestation],
     ) -> Result<Vec<u8>, String> {
         if self.awaiting_anchor_sync {
@@ -1053,26 +1437,38 @@ impl Session {
         let chan_nym = self
             .chan_nym(channel_pda)
             .ok_or_else(|| "vault is locked: call session_open or session_restore_anchored first".to_string())?;
-        if !self.belt.has_in_flight
-            || self.belt.record.epoch != epoch
-            || !ct_eq_32(&self.belt.record.msg_digest, msg_digest)
+        let pinned = self
+            .pinned_enclaves
+            .as_deref()
+            .ok_or_else(|| "quorum enclaves are not pinned on session: call pin_quorum_enclaves first".to_string())?;
+        let cur = self.belt_state_by_nym(&chan_nym);
+        if !cur.has_in_flight
+            || cur.record.epoch != epoch
+            || !ct_eq_32(&cur.record.msg_digest, msg_digest)
         {
             return Err(format!("no armed QSAGBLT1 attempt matching epoch {epoch}"));
         }
+        let key = (chan_nym, epoch, *msg_digest);
+        let expected_commit_nonce = self
+            .pending_commit_nonces
+            .get(&key)
+            .copied()
+            .ok_or_else(|| "no pending vault-minted commit challenge: call mint_commit_challenge first".to_string())?;
         verify_quorum_commit(
             &chan_nym,
             epoch,
             msg_digest,
-            commit_challenge_nonce,
-            trusted_enclaves,
+            &expected_commit_nonce,
+            pinned,
             commit_quotes,
         )?;
+        self.pending_commit_nonces.remove(&key);
         let mut idle = BeltLatchFixedState::new_empty();
-        idle.next_epoch = self.belt.next_epoch;
+        idle.next_epoch = cur.next_epoch;
         idle.has_in_flight = false;
-        self.belt = idle;
-        let qsagblt1_idle = self.belt_state_bytes()?;
-        debug_assert_eq!(qsagblt1_idle.len(), BELT_LATCH_IDLE_LEN);
+        let qsagblt1_idle = self.seal_belt_state(&chan_nym, &idle)?;
+        debug_assert_eq!(qsagblt1_idle.len(), BELT_SEALED_IDLE_LEN);
+        self.belts.insert(chan_nym, idle);
         Ok(qsagblt1_idle)
     }
 
@@ -1133,20 +1529,31 @@ impl Session {
         let raw_pt = Zeroizing::new(open(&*wrap, &aad, wrapped)?);
         let sk: Zeroizing<[u8; 32]> = Zeroizing::new(raw_pt.as_slice().try_into().ok()?);
         let key = SigningKey::from_bytes(&*sk);
-        (key.verifying_key().to_bytes() == *pk_chan).then(|| Self {
-            epoch,
-            key,
-            vault_key: Some(Zeroizing::new(hkdf32(b"", prf, VAULT_INFO))),
-            kv_index_key: Some(Zeroizing::new(hkdf32(b"", prf, KV_INDEX_INFO))),
-            latch_key: Some(Zeroizing::new(hkdf32(b"", prf, SNAPSHOT_LATCH_INFO))),
-            nk: Some(Zeroizing::new(derive_nullifier_key(prf))),
-            belt: BeltLatchFixedState::new_empty(),
-            checkpoints: BTreeMap::new(),
-            active_channel: None,
-            revision: 0,
-            latch_anchor: None,
-            awaiting_anchor_sync: false,
-            unanchored_genesis,
+        (key.verifying_key().to_bytes() == *pk_chan).then(|| {
+            let vk = Zeroizing::new(hkdf32(b"", prf, VAULT_INFO));
+            let bwk = Zeroizing::new(hkdf32(b"", &*vk, SNAP2_BELT_WAL_KEY_INFO));
+            let nonce_seed = Zeroizing::new(hkdf32(&epoch.to_le_bytes(), prf, SNAP2_NONCE_SEED_INFO));
+            Self {
+                epoch,
+                key,
+                vault_key: Some(vk),
+                belt_wal_key: Some(bwk),
+                kv_index_key: Some(Zeroizing::new(hkdf32(b"", prf, KV_INDEX_INFO))),
+                latch_key: Some(Zeroizing::new(hkdf32(b"", prf, SNAPSHOT_LATCH_INFO))),
+                nk: Some(Zeroizing::new(derive_nullifier_key(prf))),
+                belts: BTreeMap::new(),
+                pinned_enclaves: None,
+                nonce_counter: 0,
+                nonce_seed,
+                pending_floor_nonces: BTreeMap::new(),
+                pending_commit_nonces: BTreeMap::new(),
+                checkpoints: BTreeMap::new(),
+                active_channel: None,
+                revision: 0,
+                latch_anchor: None,
+                awaiting_anchor_sync: false,
+                unanchored_genesis,
+            }
         })
     }
 
