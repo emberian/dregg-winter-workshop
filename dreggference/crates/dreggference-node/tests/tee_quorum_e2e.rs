@@ -10,8 +10,9 @@ use dreggference_node::enclave_quorum::{
     TrustAnchors, VerifyTime,
 };
 use dreggference_node::quorum_net::{
-    EvidenceSource, QuorumClient, QuorumPins, ShardConfig, ShardEndpoint, ShardServer,
+    EvidenceSource, QuorumClient, QuorumPins, ShardConfig, ShardEndpoint, ShardOperator, ShardServer,
 };
+use dregg_id::ed448::Ed448SigningKey;
 use tee_verify_core::synthetic::{self, Pki};
 
 const REAL_NITRO: &[u8] = include_bytes!("data/nitro_attestation_doc.bin");
@@ -89,6 +90,7 @@ fn four_shard_three_vendor_tcp_quorum_with_test_only_roots_and_rejection_gates()
                         pki,
                         measurement: bin,
                     }),
+                    operator: ShardOperator::new(Ed448SigningKey::from_seed([i as u8 + 1; 57]), [0x40 + i as u8; 32], 1),
                 },
             )
             .unwrap();

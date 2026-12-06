@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use dreggference_sdk::{
-    config_pda, ed25519_program_address, ix_loader_close_buffer, ix_loader_init_buffer,
+    config_pda, ix_loader_close_buffer, ix_loader_init_buffer,
     ix_loader_write_buffer, loader_program_address, model_pda, operator_bond_pda, registry_pda,
     LOADER_BUFFER_HEADER, LOADER_WRITE_CHUNK,
 };
@@ -214,65 +214,6 @@ pub trait ChainClient {
 // LiteSVM In-Process Real Agave SBF VM Backend
 // ===============================================================================================
 
-fn verify_ed25519_precompile_data(data: &[u8]) -> Result<(), ()> {
-    if data.len() < 2 {
-        return Err(());
-    }
-    let num_sigs = data[0] as usize;
-    if num_sigs == 0 || data[1] != 0 {
-        return Err(());
-    }
-    let header_end = 2usize
-        .checked_add(num_sigs.checked_mul(14).ok_or(())?)
-        .ok_or(())?;
-    if data.len() < header_end {
-        return Err(());
-    }
-    for i in 0..num_sigs {
-        let base = 2 + i * 14;
-        let sig_off = u16::from_le_bytes(data[base..base + 2].try_into().unwrap()) as usize;
-        let sig_ix = u16::from_le_bytes(data[base + 2..base + 4].try_into().unwrap());
-        let pk_off = u16::from_le_bytes(data[base + 4..base + 6].try_into().unwrap()) as usize;
-        let pk_ix = u16::from_le_bytes(data[base + 6..base + 8].try_into().unwrap());
-        let msg_off = u16::from_le_bytes(data[base + 8..base + 10].try_into().unwrap()) as usize;
-        let msg_len = u16::from_le_bytes(data[base + 10..base + 12].try_into().unwrap()) as usize;
-        let msg_ix = u16::from_le_bytes(data[base + 12..base + 14].try_into().unwrap());
-        if sig_ix != u16::MAX || pk_ix != u16::MAX || msg_ix != u16::MAX {
-            return Err(());
-        }
-        let sig_bytes: [u8; 64] = data
-            .get(sig_off..sig_off.checked_add(64).ok_or(())?)
-            .ok_or(())?
-            .try_into()
-            .map_err(|_| ())?;
-        let pk_bytes: [u8; 32] = data
-            .get(pk_off..pk_off.checked_add(32).ok_or(())?)
-            .ok_or(())?
-            .try_into()
-            .map_err(|_| ())?;
-        let msg = data
-            .get(msg_off..msg_off.checked_add(msg_len).ok_or(())?)
-            .ok_or(())?;
-        let vk = ed25519_dalek::VerifyingKey::from_bytes(&pk_bytes).map_err(|_| ())?;
-        let sig = ed25519_dalek::Signature::from_bytes(&sig_bytes);
-        vk.verify_strict(msg, &sig).map_err(|_| ())?;
-    }
-    Ok(())
-}
-
-solana_program_runtime::declare_process_instruction!(
-    Ed25519SigVerifyPrecompile,
-    2_280,
-    |invoke_context| {
-        let ix_ctx = invoke_context
-            .transaction_context
-            .get_current_instruction_context()?;
-        let data = ix_ctx.get_instruction_data();
-        verify_ed25519_precompile_data(data)
-            .map_err(|_| solana_program_runtime::__private::InstructionError::Custom(1))
-    }
-);
-
 pub struct LiteSvmChainClient {
     pub svm: LiteSVM,
     indexed_accounts: BTreeSet<Address>,
@@ -281,11 +222,9 @@ pub struct LiteSvmChainClient {
 impl LiteSvmChainClient {
     pub fn new() -> Self {
         let mut svm = LiteSVM::new();
-        use solana_program_runtime::solana_sbpf::program::BuiltinFunctionDefinition;
-        svm.add_builtin(
-            ed25519_program_address(),
-            Ed25519SigVerifyPrecompile::register,
-        );
+        // The same spec-compliant precompile the channel end-to-end harness runs: inline (`0xFFFF`)
+        // and cross-instruction (`Instructions` sysvar) offsets both behave as on Solana L1.
+        crate::channel::install_full_ed25519_precompile(&mut svm);
         Self {
             svm,
             indexed_accounts: BTreeSet::new(),
@@ -1046,6 +985,53 @@ pub fn load_keypair_file(path: &Path) -> Result<Keypair, ChainError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dreggference_sdk::{ed25519_program_address, instructions_sysvar_address};
+    use ed25519_dalek::{Signer, SigningKey};
+    use solana_instruction::AccountMeta;
+    use solana_signer::Signer as _;
+
+    /// One-signature `Ed25519SigVerify` data whose offsets point into instruction `ix` (or this
+    /// instruction for `u16::MAX`), followed by `tail`.
+    fn ed25519_ix(ix: u16, pk_off: u16, sig_off: u16, msg_off: u16, msg_len: u16, tail: &[u8]) -> Instruction {
+        let mut data = vec![1u8, 0];
+        for (v, x) in [(sig_off, ix), (pk_off, ix), (msg_off, msg_len)] {
+            data.extend_from_slice(&v.to_le_bytes());
+            data.extend_from_slice(&x.to_le_bytes());
+        }
+        data.extend_from_slice(&ix.to_le_bytes());
+        data.extend_from_slice(tail);
+        Instruction {
+            program_id: ed25519_program_address(),
+            accounts: vec![AccountMeta::new_readonly(instructions_sysvar_address(), false)],
+            data,
+        }
+    }
+
+    #[test]
+    fn litesvm_ed25519_precompile_resolves_cross_instruction_offsets() {
+        let mut chain = LiteSvmChainClient::new();
+        let payer = Keypair::new();
+        chain.request_airdrop(&payer.pubkey(), 1_000_000_000).unwrap();
+        let sk = SigningKey::from_bytes(&[0x5A; 32]);
+        let msg = b"DRGCHN cross-instruction precompile offsets";
+        let (pk_off, sig_off, msg_off) = (16u16, 48u16, 112u16);
+        let mut tail = sk.verifying_key().to_bytes().to_vec();
+        tail.extend_from_slice(&sk.sign(msg).to_bytes());
+        tail.extend_from_slice(msg);
+        let n = msg.len() as u16;
+        // ix 0 carries the key, signature and message inline; ix 1 verifies the same triple by
+        // pointing at ix 0 through the Instructions sysvar.
+        let inline = ed25519_ix(u16::MAX, pk_off, sig_off, msg_off, n, &tail);
+        let cross = ed25519_ix(0, pk_off, sig_off, msg_off, n, &[]);
+        chain.send_and_confirm(&[inline.clone(), cross], &payer, &[&payer]).expect("cross-ix offsets verify");
+
+        // A message window shifted by one byte inside ix 0, or an instruction index past the
+        // transaction, must fail exactly as Solana's precompile does.
+        let shifted = ed25519_ix(0, pk_off, sig_off, msg_off + 1, n - 1, &[]);
+        assert!(chain.send_and_confirm(&[inline.clone(), shifted], &payer, &[&payer]).is_err());
+        let missing = ed25519_ix(5, pk_off, sig_off, msg_off, n, &[]);
+        assert!(chain.send_and_confirm(&[inline, missing], &payer, &[&payer]).is_err());
+    }
 
     #[test]
     fn rpc_client_strictly_blocks_mainnet_urls() {
