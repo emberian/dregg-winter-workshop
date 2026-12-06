@@ -46,6 +46,7 @@ void main() {
             ahi[q] = 0ul;
         }
         for (uint b = 0u; b < nb; ++b) {
+            memoryBarrierShared();
             barrier();
             [[unroll]] for (uint q = 0u; q < EPC; ++q) {
                 uint idx = t + WG * q;
@@ -62,6 +63,7 @@ void main() {
             }
         }
         for (uint limb = 0u; limb < 2u; ++limb) {
+            memoryBarrierShared();
             barrier();
             [[unroll]] for (uint q = 0u; q < EPC; ++q) {
                 sh[rev(t + WG * q)] = limb == 0u ? alo[q] : ahi[q];
@@ -84,6 +86,7 @@ void main() {
         }
     }
 
+    memoryBarrierShared();
     barrier();
     [[unroll]] for (uint q = 0u; q < EPC; ++q) {
         uint idx = t + WG * q;

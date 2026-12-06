@@ -114,6 +114,7 @@ int64_t cen_aux(uint64_t v) { return v > (P >> 1) ? int64_t(v) - int64_t(P) : in
 // Cyclic transform of the data placed in `sh` in bit-reversed order: out[j] = sum_i a[i] w^(ij) with w = psi^2
 // (forward) or w = psi^-2 (inverse, no 1/N scale). Natural order in `sh` on return, after a barrier.
 void cyc(bool inv, uint t) {
+    memoryBarrierShared();
     barrier();
     [[dont_unroll]] for (uint s = 0u; s < LOGN; ++s) {
         uint half_len = 1u << s;
@@ -132,6 +133,7 @@ void cyc(bool inv, uint t) {
                 sh[x + half_len] = subp(u, v);
             }
         }
+        memoryBarrierShared();
         barrier();
     }
 }

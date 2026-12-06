@@ -184,18 +184,9 @@ int flush_period(const stream_params & p, int terms_per_step) {
     return (int) std::min(s - 2.0, 1024.0);
 }
 
-std::vector<uint64_t> expand_poly(const digest & seed, const stream_params & p, const char * label, uint64_t x, uint64_t y) {
-    ts h(ds::KEYGEN);
-    h.absorb(seed.data(), seed.size()).absorb(label, strlen(label));
-    p.absorb(h);
-    h.absorb_u64(x).absorb_u64(y);
-    field_stream st = h.reader();
-    std::vector<uint64_t> a((size_t) p.n);
-    for (auto & v : a) v = st.next_below(Q);
-    return a;
-}
+// Helper matching Rust `expand_ksk_a` / `expand_a_block` XOF conventions.
 std::vector<uint64_t> expand_ksk_a(const digest & seed, const stream_params & p, int l) {
-    return expand_poly(seed, p, "dark-pouw/stream/ksk-a/cpp/v1", (uint64_t) l, 0);
+    return stream_expand_ksk_a(seed, p, l);
 }
 
 // ell spectra of the public key parts for the + chain and of their tau_{-1} for the - chain
@@ -424,34 +415,227 @@ int cbd(field_stream & st) {
     return __builtin_popcountll(x & m) - __builtin_popcountll((x >> STREAM_ETA) & m);
 }
 
-field_stream client_stream(const digest & entropy, const char * label, uint64_t x, uint64_t y) {
+field_stream client_stream(const digest & entropy, const char * label, uint64_t row, uint64_t extra) {
     ts h(ds::NOISE);
-    h.absorb(entropy.data(), entropy.size()).absorb(label, strlen(label));
-    h.absorb_u64(x).absorb_u64(y);
+    h.absorb(STREAM_TAG_CLIENT, sizeof(STREAM_TAG_CLIENT) - 1)
+     .absorb(entropy.data(), entropy.size())
+     .absorb(label, strlen(label))
+     .absorb_u64(row)
+     .absorb_u64(extra);
     return h.reader();
 }
 
 } // namespace
 
 bool stream_params::valid() const {
-    return n >= 16 && n <= ZC_RING_N_MAX && (n & (n - 1)) == 0 && z_bits >= 8 && z_bits <= 16 && z_bits * ell >= STREAM_Q_BITS + 1;
+    return n >= 4 && n <= STREAM_RING_N_MAX_CONST && (n & (n - 1)) == 0 && z_bits >= 8 && z_bits <= 16 && z_bits * ell >= STREAM_Q_BITS + 1;
 }
 
 void stream_params::absorb(ts & h) const {
-    h.absorb_u64((uint64_t) n).absorb_u64((uint64_t) z_bits).absorb_u64((uint64_t) ell).absorb_u64(STREAM_Q);
+    h.absorb_u64((uint64_t) n).absorb_u64((uint64_t) STREAM_Q_BITS).absorb_u64((uint64_t) z_bits).absorb_u64((uint64_t) ell);
     const uint8_t pr = production ? 1 : 0;
     h.absorb(&pr, 1);
 }
 
 std::vector<uint64_t> stream_expand_a(const digest & seed, const stream_params & p, uint64_t layer, int b) {
-    return expand_poly(seed, p, "dark-pouw/stream/a-block/cpp/v1", layer, (uint64_t) b);
+    ts h(ds::KEYGEN);
+    h.absorb(seed.data(), seed.size()).absorb(STREAM_TAG_A_BLOCK, sizeof(STREAM_TAG_A_BLOCK) - 1);
+    p.absorb(h);
+    h.absorb_u64(layer).absorb_u64((uint64_t) b);
+    field_stream st = h.reader();
+    std::vector<uint64_t> a((size_t) p.n);
+    for (auto & v : a) v = st.next_below(Q);
+    return a;
+}
+
+std::vector<uint64_t> stream_expand_ksk_a(const digest & seed, const stream_params & p, int l) {
+    ts h(ds::KEYGEN);
+    h.absorb(seed.data(), seed.size()).absorb(STREAM_TAG_KSK_A, sizeof(STREAM_TAG_KSK_A) - 1);
+    p.absorb(h);
+    h.absorb_u64((uint64_t) l);
+    field_stream st = h.reader();
+    std::vector<uint64_t> a((size_t) p.n);
+    for (auto & v : a) v = st.next_below(Q);
+    return a;
+}
+
+digest stream_mask_public_digest(const stream_params & p, const digest & seed, uint64_t layer, const digest & w_digest,
+                                 const std::vector<uint64_t> & a1, const std::vector<uint64_t> & a2) {
+    ts h(ds::FREIVALDS);
+    h.absorb(STREAM_TAG_MASK, sizeof(STREAM_TAG_MASK) - 1)
+     .absorb(seed.data(), seed.size())
+     .absorb_u64(layer)
+     .absorb(w_digest.data(), w_digest.size());
+    p.absorb(h);
+    const size_t n = (size_t) p.n;
+    const size_t blocks = a1.size() / n;
+    GGML_ASSERT(a1.size() == blocks * n && a2.size() == blocks * n);
+    for (size_t jb = 0; jb < blocks; ++jb) {
+        for (size_t i = 0; i < n; ++i) h.absorb_u64(a1[jb * n + i]);
+        for (size_t i = 0; i < n; ++i) h.absorb_u64(a2[jb * n + i]);
+    }
+    return h.digest_out();
+}
+
+digest stream_y_merkle_root(const digest & context, const std::vector<uint64_t> & y) {
+    const size_t n_leaves = (y.size() + STREAM_Y_CHUNK_CONST - 1) / STREAM_Y_CHUNK_CONST;
+    std::vector<digest> leaves(n_leaves);
+    parallel_for((int64_t) n_leaves, [&](int64_t idx) {
+        const size_t lo = (size_t) idx * STREAM_Y_CHUNK_CONST;
+        const size_t len = std::min(STREAM_Y_CHUNK_CONST, y.size() - lo);
+        ts h(ds::LEAF);
+        h.absorb(STREAM_TAG_Y_LEAF, sizeof(STREAM_TAG_Y_LEAF) - 1)
+         .absorb(context.data(), context.size())
+         .absorb_u64((uint64_t) idx)
+         .absorb_u64((uint64_t) len);
+        for (size_t j = 0; j < len; ++j) h.absorb_u64(y[lo + j]);
+        leaves[(size_t) idx] = h.digest_out();
+    });
+    merkle tree;
+    tree.build(std::move(leaves));
+    return tree.root();
+}
+
+std::vector<uint8_t> stream_pack_bits(const uint64_t * vals, size_t count, int bits) {
+    const size_t nbytes = (count * (size_t) bits + 7) / 8;
+    std::vector<uint8_t> out(nbytes, 0);
+    const uint64_t mask = bits == 64 ? ~0ull : ((1ull << bits) - 1);
+    u128 acc = 0;
+    int have = 0;
+    size_t pos = 0;
+    for (size_t i = 0; i < count; ++i) {
+        acc |= (u128) (vals[i] & mask) << have;
+        have += bits;
+        while (have >= 8) {
+            out[pos++] = (uint8_t) acc;
+            acc >>= 8;
+            have -= 8;
+        }
+    }
+    if (have > 0) out[pos] = (uint8_t) acc;
+    return out;
+}
+
+bool stream_unpack_bits(const uint8_t * bytes, size_t len, int bits, size_t count, std::vector<uint64_t> & out) {
+    const size_t total_bits = count * (size_t) bits;
+    const size_t expect = (total_bits + 7) / 8;
+    if (len != expect) return false;
+    if (total_bits % 8 != 0 && len > 0 && (bytes[len - 1] >> (total_bits % 8)) != 0) return false;
+    out.resize(count);
+    const uint64_t mask = bits == 64 ? ~0ull : ((1ull << bits) - 1);
+    u128 acc = 0;
+    int have = 0;
+    size_t pos = 0;
+    for (size_t i = 0; i < count; ++i) {
+        while (have < bits) {
+            acc |= (u128) bytes[pos++] << have;
+            have += 8;
+        }
+        out[i] = (uint64_t) acc & mask;
+        acc >>= bits;
+        have -= bits;
+    }
+    return true;
+}
+
+std::vector<uint8_t> stream_ksk_to_bytes(const stream_params & p, const uint64_t * ksk) {
+    return stream_pack_bits(ksk, (size_t) p.ell * (size_t) p.n, STREAM_Q_BITS);
+}
+
+bool stream_ksk_from_bytes(const stream_params & p, const uint8_t * bytes, size_t len, std::vector<uint64_t> & out) {
+    if (!p.valid()) return false;
+    if (!stream_unpack_bits(bytes, len, STREAM_Q_BITS, (size_t) p.ell * (size_t) p.n, out)) return false;
+    for (uint64_t v : out) if (v >= Q) return false;
+    return true;
+}
+
+std::vector<uint8_t> stream_query_to_bytes(uint64_t layer, size_t rows, int64_t k, const uint64_t * b) {
+    const std::vector<uint8_t> packed = stream_pack_bits(b, rows * (size_t) k, STREAM_Q_BITS);
+    std::vector<uint8_t> out(16 + packed.size());
+    const uint32_t r32 = (uint32_t) rows, k32 = (uint32_t) k;
+    memcpy(out.data() + 0, &layer, 8);
+    memcpy(out.data() + 8, &r32, 4);
+    memcpy(out.data() + 12, &k32, 4);
+    if (!packed.empty()) memcpy(out.data() + 16, packed.data(), packed.size());
+    return out;
+}
+
+bool stream_query_from_bytes(const uint8_t * bytes, size_t len, uint64_t & layer, size_t & rows, int64_t & k, std::vector<uint64_t> & b) {
+    if (len < 16) return false;
+    uint32_t r32 = 0, k32 = 0;
+    memcpy(&layer, bytes + 0, 8);
+    memcpy(&r32, bytes + 8, 4);
+    memcpy(&k32, bytes + 12, 4);
+    rows = r32;
+    k = k32;
+    if (rows == 0 || k <= 0) return false;
+    if (!stream_unpack_bits(bytes + 16, len - 16, STREAM_Q_BITS, rows * (size_t) k, b)) return false;
+    for (uint64_t v : b) if (v >= Q) return false;
+    return true;
+}
+
+std::vector<uint8_t> stream_response_to_bytes(size_t rows, size_t n_cols, const uint64_t * b_star_live, const digest & y_root) {
+    const std::vector<uint8_t> packed = stream_pack_bits(b_star_live, rows * n_cols, STREAM_Q_BITS);
+    std::vector<uint8_t> out(8 + packed.size() + 32);
+    const uint32_t r32 = (uint32_t) rows, c32 = (uint32_t) n_cols;
+    memcpy(out.data() + 0, &r32, 4);
+    memcpy(out.data() + 4, &c32, 4);
+    if (!packed.empty()) memcpy(out.data() + 8, packed.data(), packed.size());
+    memcpy(out.data() + 8 + packed.size(), y_root.data(), 32);
+    return out;
+}
+
+bool stream_response_from_bytes(const uint8_t * bytes, size_t len, size_t & rows, size_t & n_cols, std::vector<uint64_t> & b_star_live,
+                                digest & y_root) {
+    if (len < 40) return false;
+    uint32_t r32 = 0, c32 = 0;
+    memcpy(&r32, bytes + 0, 4);
+    memcpy(&c32, bytes + 4, 4);
+    rows = r32;
+    n_cols = c32;
+    if (!stream_unpack_bits(bytes + 8, len - 40, STREAM_Q_BITS, rows * n_cols, b_star_live)) return false;
+    for (uint64_t v : b_star_live) if (v >= Q) return false;
+    memcpy(y_root.data(), bytes + len - 32, 32);
+    return true;
+}
+
+digest stream_layer::layer_digest() const {
+    ts h(ds::FREIVALDS);
+    h.absorb(STREAM_TAG_LAYER, sizeof(STREAM_TAG_LAYER) - 1).absorb(seed.data(), seed.size()).absorb_u64(layer);
+    params.absorb(h);
+    h.absorb_u64((uint64_t) k).absorb_u64((uint64_t) n_cols).absorb_u32(delta_bits).absorb_u64((uint64_t) msg_abs_max);
+    h.absorb_u64(col_l1_max).absorb_u64(col_l2sq_max).absorb_u64((uint64_t) max_rows);
+    h.absorb(w_digest.data(), w_digest.size()).absorb(mask_digest.data(), mask_digest.size()).absorb_u64(noise_bound);
+    return h.digest_out();
+}
+
+digest stream_layer::query_context(size_t rows) const {
+    const digest ld = layer_digest();
+    ts h(ds::FREIVALDS);
+    h.absorb(STREAM_TAG_QUERY, sizeof(STREAM_TAG_QUERY) - 1).absorb(ld.data(), ld.size()).absorb_u64((uint64_t) rows);
+    return h.digest_out();
 }
 
 digest stream_weight::w_digest() const {
-    ts h(ds::LEAF);
-    const uint8_t width = w16 ? 2 : 1;
-    h.absorb("dark-pouw/stream/weight/v1", 26).absorb(&width, 1).absorb_u64((uint64_t) k).absorb_u64((uint64_t) n);
-    h.absorb(w16 ? (const void *) w16 : (const void *) w8, (size_t) (k * n) * width);
+    // Tree digest matching Rust `proof_freivalds::weight_digest_i8` (tag 'W', width 1 for int8, 2 for int16).
+    const size_t total = (size_t) k * (size_t) n;
+    const size_t width = w16 ? 2 : 1;
+    const size_t n_leaves = (total + STREAM_OPERAND_LEAF_ENTRIES_CONST - 1) / STREAM_OPERAND_LEAF_ENTRIES_CONST;
+    std::vector<digest> leaves(n_leaves);
+    const uint8_t tag = (uint8_t) 'W';
+    const uint8_t * raw = w16 ? (const uint8_t *) w16 : (const uint8_t *) w8;
+    parallel_for((int64_t) n_leaves, [&](int64_t li) {
+        const size_t lo = (size_t) li * STREAM_OPERAND_LEAF_ENTRIES_CONST;
+        const size_t cnt = std::min(STREAM_OPERAND_LEAF_ENTRIES_CONST, total - lo);
+        ts h(ds::FREIVALDS);
+        h.absorb(STREAM_TAG_OPERAND_LEAF, sizeof(STREAM_TAG_OPERAND_LEAF) - 1).absorb(&tag, 1).absorb_u64((uint64_t) li);
+        h.absorb(raw + lo * width, cnt * width);
+        leaves[(size_t) li] = h.digest_out();
+    });
+    ts h(ds::FREIVALDS);
+    const uint8_t tw[2] = {tag, (uint8_t) width};
+    h.absorb(STREAM_TAG_OPERAND, sizeof(STREAM_TAG_OPERAND) - 1).absorb(tw, 2).absorb_u64((uint64_t) k).absorb_u64((uint64_t) n);
+    for (const auto & d : leaves) h.absorb(d.data(), d.size());
     return h.digest_out();
 }
 
@@ -484,6 +668,7 @@ bool derive_bounds(const stream_params & p, const digest & seed, uint64_t layer,
         out.col_l1_max = l1m;
         out.col_l2sq_max = l2m;
         out.max_rows = max_rows;
+        out.noise_bound = (uint64_t) std::ceil(total);
         return true;
     }
     return false;
@@ -745,11 +930,19 @@ void stream_sketch_build(const digest & key, std::vector<stream_sketch_job> & jo
         sk.v.assign((size_t) tau * w.k, 0);
         sk.retired = false;
         parallel_for((int64_t) tau * blocks, [&](int64_t i) {
-            const auto a = expand_poly(key, p, "dark-pouw/stream/probe/cpp/v1", sk.lp.layer * 131072 + (uint64_t) (i / blocks), (uint64_t) (i % blocks));
+            const uint64_t t_idx = (uint64_t) (i / blocks);
+            const uint64_t jb = (uint64_t) (i % blocks);
             ts h(ds::FREIVALDS);
-            h.absorb(a.data(), 8 * a.size()).absorb(sk.lp.w_digest.data(), 32);
+            h.absorb(key.data(), key.size())
+             .absorb(STREAM_TAG_PROBE, sizeof(STREAM_TAG_PROBE) - 1)
+             .absorb_u64(sk.lp.layer)
+             .absorb_u64(t_idx)
+             .absorb_u64(jb);
             field_stream st = h.reader();
-            for (int x = 0; x < n; ++x) sk.rho[(size_t) i * n + x] = st.next_below(Q);
+            for (int x = 0; x < n; ++x) {
+                const uint64_t v = st.next_below(Q);
+                sk.rho[(size_t) i * n + x] = ((int64_t) jb * n + x < sk.lp.n_cols) ? v : 0ull;
+            }
         });
         // v = W rho
         parallel_for((int64_t) tau * w.k, [&](int64_t i) {
@@ -819,6 +1012,10 @@ void stream_sketch_build(const digest & key, std::vector<stream_sketch_job> & jo
             memcpy((task % 2 == 0 ? sk.a1 : sk.a2).data() + (size_t) u.jb * n, a_out[task].data(), 8 * (size_t) n);
         }
     });
+    for (size_t j = 0; j < jobs.size(); ++j) {
+        stream_sketch & sk = *jobs[j].out;
+        sk.lp.mask_digest = stream_mask_public_digest(p, seed, sk.lp.layer, sk.lp.w_digest, sk.a1, sk.a2);
+    }
 }
 
 bool stream_session::agree(const stream_layer & lp, const std::vector<std::vector<uint64_t>> & answers, size_t rows, stream_sketch & masks,
@@ -853,14 +1050,14 @@ stream_session::stream_session(const stream_params & p_, const digest & seed_, s
     for (int l = 0; l < p.ell; ++l) ksk_a.push_back(expand_ksk_a(seed, p, l));
     parallel_for((int64_t) rows, [&](int64_t t) {
         int8_t * st = s.data() + (size_t) t * n;
-        field_stream sr = client_stream(entropy, "dark-pouw/stream/secret/v1", (uint64_t) t, 0);
-        for (int i = 0; i < n; ++i) st[i] = (int8_t) ((int) sr.next_mod(3) - 1);
+        field_stream sr = client_stream(entropy, STREAM_TAG_CLIENT_SECRET, (uint64_t) t, 0);
+        for (int i = 0; i < n; ++i) st[i] = (int8_t) ((int64_t) sr.next_below(3) - 1);
         std::vector<uint64_t> t5((size_t) n, 0), prod((size_t) n);
         for (int i = 0; i < n; ++i) {
             const int idx = (int) ((int64_t) i * 5 % (2 * n));
             if (idx < n) t5[idx] = res_q(st[i]); else t5[idx - n] = res_q(-st[i]);
         }
-        field_stream er = client_stream(entropy, "dark-pouw/stream/ksk-noise/v1", (uint64_t) t, 0);
+        field_stream er = client_stream(entropy, STREAM_TAG_CLIENT_KSK_NOISE, (uint64_t) t, 0);
         auto & key = ksk[(size_t) t];
         key.resize((size_t) p.ell * n);
         for (int l = 0; l < p.ell; ++l) {
@@ -898,7 +1095,7 @@ bool stream_session::encrypt(const stream_layer & lp, const int8_t * x, size_t r
         // a is in Montgomery form, so the secret stays in normal form
         for (int i = 0; i < n; ++i) sm[i] = to_p(s[(size_t) t * n + i]);
         r.ntt->forward(sm.data());
-        field_stream er = client_stream(entropy, "dark-pouw/stream/query-noise/v1", (uint64_t) t, lp.layer);
+        field_stream er = client_stream(entropy, STREAM_TAG_CLIENT_QUERY_NOISE, (uint64_t) t, lp.layer);
         for (int blk = 0; blk < kb; ++blk) {
             std::fill(acc.begin(), acc.end(), 0);
             r.mul_add(acc.data(), a.data() + (size_t) blk * 2 * n, sm.data());

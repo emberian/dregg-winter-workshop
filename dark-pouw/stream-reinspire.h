@@ -11,6 +11,7 @@
 // per-row part that only reads the uploaded key, so H' vec(ksk) can be computed before the query arrives.
 #pragma once
 
+#include "stream_reinspire_constants.h"
 #include "zero-custodian.h"
 
 #include <cstdint>
@@ -21,12 +22,12 @@
 
 namespace dpw {
 
-constexpr uint64_t STREAM_Q = 18014398508400641ull; // largest prime < 2^54 with q = 1 mod 16384
-constexpr int STREAM_Q_BITS = 54;
-constexpr int STREAM_ETA = 20;                      // centered binomial errors, variance 10
-constexpr double STREAM_FAIL_LOG2_MAX = -64.0;
-constexpr int STREAM_SKETCH_TAU = 4;
-constexpr uint64_t STREAM_SAMPLE_CAP = 1ull << 24;  // LWE samples of one secret
+constexpr uint64_t STREAM_Q = STREAM_Q_CONST;              // largest prime < 2^54 with q = 1 mod 16384
+constexpr int STREAM_Q_BITS = STREAM_Q_BITS_CONST;
+constexpr int STREAM_ETA = STREAM_CBD_ETA_CONST;           // centered binomial errors, variance 10
+constexpr double STREAM_FAIL_LOG2_MAX = STREAM_FAIL_LOG2_MAX_CONST;
+constexpr int STREAM_SKETCH_TAU = STREAM_SKETCH_TAU_CONST;
+constexpr uint64_t STREAM_SAMPLE_CAP = 1ull << 24;         // LWE samples of one secret
 
 struct stream_params {
     int n = 0, z_bits = 14, ell = 4;
@@ -66,8 +67,28 @@ struct stream_block_engine {
                               std::vector<uint64_t> out[2], std::string & err) = 0;
 };
 
-// Block b of the public matrix of `layer`: a polynomial mod q.
+// Block b of the public matrix of `layer`: a polynomial mod q (byte-exact with Rust `expand_a_block`).
 std::vector<uint64_t> stream_expand_a(const digest & seed, const stream_params & p, uint64_t layer, int b);
+// Public `a_l` polynomial of the Galois key-switching key (byte-exact with Rust `expand_ksk_a`).
+std::vector<uint64_t> stream_expand_ksk_a(const digest & seed, const stream_params & p, int l);
+// Canonical digest of public masks `(A_1, A_2)` (byte-exact with Rust `mask_public_digest`).
+digest stream_mask_public_digest(const stream_params & p, const digest & seed, uint64_t layer, const digest & w_digest,
+                                 const std::vector<uint64_t> & a1, const std::vector<uint64_t> & a2);
+// Canonical Merkle root over `Y = B_in W mod q` (Y_CHUNK=64, byte-exact with Rust `ScanRecord::root`).
+digest stream_y_merkle_root(const digest & context, const std::vector<uint64_t> & y);
+
+// Canonical LSB-first bit packing and strict unpacking (byte-exact with Rust `pack_bits`/`unpack_bits`).
+std::vector<uint8_t> stream_pack_bits(const uint64_t * vals, size_t count, int bits);
+bool stream_unpack_bits(const uint8_t * bytes, size_t len, int bits, size_t count, std::vector<uint64_t> & out);
+
+// Canonical wire codecs matching Rust `KskUpload`, `StreamQuery`, and `StreamResponse`.
+std::vector<uint8_t> stream_ksk_to_bytes(const stream_params & p, const uint64_t * ksk);
+bool stream_ksk_from_bytes(const stream_params & p, const uint8_t * bytes, size_t len, std::vector<uint64_t> & out);
+std::vector<uint8_t> stream_query_to_bytes(uint64_t layer, size_t rows, int64_t k, const uint64_t * b);
+bool stream_query_from_bytes(const uint8_t * bytes, size_t len, uint64_t & layer, size_t & rows, int64_t & k, std::vector<uint64_t> & b);
+std::vector<uint8_t> stream_response_to_bytes(size_t rows, size_t n_cols, const uint64_t * b_star_live, const digest & y_root);
+bool stream_response_from_bytes(const uint8_t * bytes, size_t len, size_t & rows, size_t & n_cols, std::vector<uint64_t> & b_star_live,
+                                digest & y_root);
 
 // Public per-weight record the client derives from W. Sibling weights over one input share `layer` and Delta.
 struct stream_layer {
@@ -81,8 +102,13 @@ struct stream_layer {
     size_t max_rows = 0;
     int one_hot_max = 0; // > 0: the messages are unit vectors and every weight entry is at most this in magnitude
     digest w_digest{};
+    digest mask_digest{};
+    uint64_t noise_bound = 0;
     uint64_t delta() const { return 1ull << delta_bits; }
     int blocks() const { return params.blocks(n_cols); }
+    // Canonical layer digest and query context (byte-exact with Rust `StreamLayerParams::{digest, query_context}`).
+    digest layer_digest() const;
+    digest query_context(size_t rows) const;
 };
 // Smallest Delta (>= 2^min_delta_bits) whose half holds the packing noise and the scan noise E W.
 bool stream_derive(const stream_params & p, const digest & seed, uint64_t layer, const stream_weight & w, size_t max_rows,
