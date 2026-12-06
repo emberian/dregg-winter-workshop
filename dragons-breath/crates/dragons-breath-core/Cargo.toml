@@ -19,3 +19,6 @@ libm = "0.2"
 sha3 = { version = "0.10", default-features = false }
 ed25519-dalek = { version = "2", default-features = false, features = ["alloc", "rand_core"] }
 zeroize = { version = "1", default-features = false }
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+cpufeatures = "0.3"

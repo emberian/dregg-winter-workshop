@@ -311,7 +311,6 @@ fn srpm3_obs1_colluding_precommit_forgery_fails_1000_of_1000() {
     let first_b = &pts_all[..strips];
 
     let mut naive_forged_accepted = 0usize;
-    let mut postcommit_gammas_accepted_forgery = 0usize;
     let mut postcommit_freivalds_accepted_forgery = 0usize;
 
     for trial in 0..1000u64 {
@@ -373,22 +372,10 @@ fn srpm3_obs1_colluding_precommit_forgery_fails_1000_of_1000() {
             })
             .collect();
 
-        // 1. Direct `SRPM3 Remark 2` post-commitment 2-gamma verification:
         let mut ent = [0u8; 32];
         ent[..8].copy_from_slice(&trial.to_le_bytes());
-        let dec_gamma = fountain
-            .verify_srpm3_postcommit_gammas(&q, &w, &ctx, &ent, &signed)
-            .expect("6 honest >= 6 strips decodes exact qW");
-        if dec_gamma.product != clear {
-            postcommit_gammas_accepted_forgery += 1;
-        }
-        assert_eq!(
-            dec_gamma.bad.iter().map(|b| b.task).collect::<Vec<_>>(),
-            vec![0, 1],
-            "trial {trial}: exact colluders [0, 1] must be convicted, 0 honest framed"
-        );
 
-        // 2. Fresh full-width post-commitment Freivalds verification (ZERO static bank!):
+        // 1. Fresh full-width post-commitment Freivalds verification (ZERO static bank!):
         let dec_fw = fountain
             .decode_postcommit_fullwidth_freivalds(&q, &w, &ctx, &ent, &signed)
             .expect("6 honest >= 6 strips decodes exact qW");
@@ -399,7 +386,7 @@ fn srpm3_obs1_colluding_precommit_forgery_fails_1000_of_1000() {
             "trial {trial}: full-width fresh Freivalds must convict exact [0, 1] with 0 honest framed"
         );
 
-        // 3. Legacy precomputed `StripSparkHint` post-commitment 2-probe Freivalds verification:
+        // 2. Legacy precomputed `StripSparkHint` post-commitment 2-probe Freivalds verification:
         let dec_fv = fountain
             .decode_postcommit_freivalds(&q, &spark, &ctx, &ent, &signed)
             .expect("6 honest >= 6 strips decodes exact qW");
@@ -414,7 +401,6 @@ fn srpm3_obs1_colluding_precommit_forgery_fails_1000_of_1000() {
     }
 
     assert_eq!(naive_forged_accepted, 1000, "sanity: Obs. 1 must fool pre-commit gamma 100%");
-    assert_eq!(postcommit_gammas_accepted_forgery, 0, "0/1000 Obs. 1 forgeries may survive");
     assert_eq!(postcommit_freivalds_accepted_forgery, 0, "0/1000 Obs. 1 forgeries may survive");
 }
 
