@@ -145,15 +145,30 @@ impl MuQuotientScrape {
         }
     }
 
-    /// Verify a dealer's double-sharing `(sh_d, sh_2d)` across all `N` holders.
+    /// Verify a dealer's double-sharing `(sh_d, sh_2d)` across all `N` holders (fused quotient check, zero `Vec` alloc).
     pub fn verify_dealer(&self, sh_d: &[u64], sh_2d: &[u64]) -> bool {
+        let n = self.scrape_d.n;
+        if sh_d.len() != n || sh_2d.len() != n {
+            return false;
+        }
         if !self.scrape_d.check(sh_d) {
             return false;
         }
-        let quot: Vec<u64> = (0..self.scrape_d.n)
-            .map(|j| m61_mul(m61_sub(sh_2d[j], sh_d[j]), self.mu_inv[j]))
-            .collect();
-        self.scrape_quot.check(&quot)
+        // Fused quotient inner product against scrape_quot.dual_weights (zero intermediate allocation, wrapping u128).
+        let weights = &self.scrape_quot.v_perp;
+        let mut acc = 0u64;
+        let mut j = 0usize;
+        while j < n {
+            let end = (j + 32).min(n);
+            let mut s = 0u128;
+            for k in j..end {
+                let qk = m61_mul(m61_sub(sh_2d[k], sh_d[k]), self.mu_inv[k]);
+                s = s.wrapping_add((weights[k] as u128).wrapping_mul(qk as u128));
+            }
+            acc = m61_add(acc, m61_reduce128(s));
+            j = end;
+        }
+        acc == 0
     }
 }
 
@@ -186,7 +201,7 @@ pub fn apply_cauchy_vec_m61(mat: &[u64], rows: usize, cols: usize, inp: &[u64], 
         for (cm, ci) in row.chunks(32).zip(inp.chunks(32)) {
             let mut s = 0u128;
             for (&m, &x) in cm.iter().zip(ci) {
-                s += (m as u128) * (x as u128);
+                s = s.wrapping_add((m as u128).wrapping_mul(x as u128));
             }
             acc_tot = m61_add(acc_tot, m61_reduce128(s));
         }

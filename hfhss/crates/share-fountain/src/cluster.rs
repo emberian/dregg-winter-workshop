@@ -38,8 +38,8 @@ use std::fmt;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 
 use crate::packed_pss::{
-    barycentric_weights_mod, berlekamp_welch_decode_mod, lagrange_matrix_mod, m61_batch_inv, m61_sqrt, mod_dot,
-    poly_eval_mod, scrape_dual_check, scrape_rho, DecodeError, PssContext,
+    barycentric_weights_mod, berlekamp_welch_decode_mod, lagrange_matrix_mod, m61_add, m61_batch_inv, m61_reduce128,
+    m61_sqrt, mod_batch_inv, mod_dot, mod_mul, mod_pow, mod_sub, poly_eval_mod, DecodeError, PssContext, M61,
 };
 
 const DOMAIN: &[u8] = b"DRG-SF-CLUSTER-v1";
@@ -392,8 +392,25 @@ impl SlashReceipt {
         }
     }
 
+    /// Maximum supported nesting depth for [`SlashReceipt::KingFalseAccusation`] (prevents stack-exhaustion DoS).
+    pub const MAX_VERIFY_DEPTH: usize = 4;
+
     /// Verify the conviction from public data. `e_budget` bounds the liars any arrival set may contain.
     pub fn verify(&self, ctx: &PssContext, session_id: &[u8; 32], pubkeys: &[VerifyingKey], e_budget: usize) -> bool {
+        self.verify_with_depth(ctx, session_id, pubkeys, e_budget, 0)
+    }
+
+    fn verify_with_depth(
+        &self,
+        ctx: &PssContext,
+        session_id: &[u8; 32],
+        pubkeys: &[VerifyingKey],
+        e_budget: usize,
+        depth: usize,
+    ) -> bool {
+        if depth > Self::MAX_VERIFY_DEPTH {
+            return false;
+        }
         match self {
             Self::HolderOffCodeword {
                 job,
@@ -401,26 +418,36 @@ impl SlashReceipt {
                 contribution,
                 arrivals,
             } => {
-                if *job >= specs.len() || !verify_contribution(session_id, pubkeys, contribution, Some(specs)) {
+                if *job >= specs.len()
+                    || contribution.holder >= ctx.n
+                    || !verify_contribution(session_id, pubkeys, contribution, Some(specs))
+                {
                     return false;
                 }
-                if decode_valid_arrivals(ctx, session_id, pubkeys, specs, arrivals, e_budget).is_none() {
+                // Bind the accused contribution to the exact same round as the arrival set (prevents cross-round framing!).
+                if arrivals.is_empty() || contribution.round != arrivals[0].round {
+                    return false;
+                }
+                if !verify_arrivals_set(ctx, session_id, pubkeys, specs, arrivals, e_budget) {
                     return false;
                 }
                 let Some(poly) = decode_job_poly(ctx, specs[*job].deg, arrivals, *job) else {
                     return false;
                 };
-                poly_eval_mod(&poly, ctx.alphas[contribution.holder], ctx.q) != contribution.values[*job]
+                // Any non-canonical value >= ctx.q is strictly off the canonical codeword (< ctx.q).
+                let val = contribution.values[*job];
+                val >= ctx.q || poly_eval_mod(&poly, ctx.alphas[contribution.holder], ctx.q) != val
             }
             Self::HolderEquivocation { a, b } => {
-                a.holder == b.holder
+                a.holder < ctx.n
+                    && a.holder == b.holder
                     && a.round == b.round
                     && (a.values != b.values || a.specs_digest != b.specs_digest)
                     && verify_contribution(session_id, pubkeys, a, None)
                     && verify_contribution(session_id, pubkeys, b, None)
             }
             Self::KingForgedRoot { root, specs, arrivals } => {
-                if root.king >= pubkeys.len() {
+                if root.king >= pubkeys.len() || root.king >= ctx.n {
                     return false;
                 }
                 let msg = root_msg(session_id, root.round, root.king, &root.specs_digest, &root.root);
@@ -429,7 +456,7 @@ impl SlashReceipt {
                 {
                     return false;
                 }
-                if arrivals.iter().any(|c| c.round != root.round) {
+                if arrivals.is_empty() || arrivals.iter().any(|c| c.round != root.round) {
                     return false;
                 }
                 let Some(slots) = decode_valid_arrivals(ctx, session_id, pubkeys, specs, arrivals, e_budget) else {
@@ -438,15 +465,38 @@ impl SlashReceipt {
                 Broadcast::build(ctx, session_id, root.round, specs, &slots).root != root.root
             }
             Self::KingFalseAccusation { accusation } => {
-                if accusation.king >= pubkeys.len() {
+                if accusation.king >= pubkeys.len() || accusation.king >= ctx.n {
+                    return false;
+                }
+                if receipt_depth(&accusation.receipt) + depth + 1 > Self::MAX_VERIFY_DEPTH {
                     return false;
                 }
                 let msg = accusation_msg(session_id, accusation.king, &accusation.receipt);
                 pubkeys[accusation.king].verify(&msg, &accusation.sig).is_ok()
-                    && !accusation.receipt.verify(ctx, session_id, pubkeys, e_budget)
+                    && !accusation.receipt.verify_with_depth(ctx, session_id, pubkeys, e_budget, depth + 1)
             }
         }
     }
+}
+
+/// Third-party sequential verification of an ordered conviction transcript against the session's initial
+/// Byzantine budget `initial_e`, decrementing the remaining liar budget after each newly convicted offender.
+pub fn verify_slash_sequence(
+    ctx: &PssContext,
+    session_id: &[u8; 32],
+    pubkeys: &[VerifyingKey],
+    initial_e: usize,
+    receipts: &[SlashReceipt],
+) -> bool {
+    let mut convicted: BTreeSet<usize> = BTreeSet::new();
+    for receipt in receipts {
+        let e_rem = initial_e.saturating_sub(convicted.len());
+        if !receipt.verify(ctx, session_id, pubkeys, e_rem) {
+            return false;
+        }
+        convicted.insert(receipt.offender());
+    }
+    true
 }
 
 /// Digest of a round's public job list (degrees and delivery modes), bound into every signed message.
@@ -496,13 +546,93 @@ fn root_msg(session_id: &[u8; 32], round: u64, king: usize, specs: &[u8; 32], ro
     *h.finalize().as_bytes()
 }
 
+fn receipt_depth(receipt: &SlashReceipt) -> usize {
+    match receipt {
+        SlashReceipt::KingFalseAccusation { accusation } => 1 + receipt_depth(&accusation.receipt),
+        _ => 0,
+    }
+}
+
+fn hash_specs(h: &mut blake3::Hasher, specs: &[JobSpec]) {
+    h.update(&(specs.len() as u64).to_le_bytes());
+    for spec in specs {
+        h.update(&(spec.deg as u64).to_le_bytes());
+        match spec.delivery {
+            Delivery::Slots => h.update(&[0]),
+            Delivery::Evals(Derive::Identity) => h.update(&[1]),
+            Delivery::Evals(Derive::TruncCmsb { shift_f }) => h.update(&[2]).update(&shift_f.to_le_bytes()),
+            Delivery::Evals(Derive::DamgardInvSqrt) => h.update(&[3]),
+        };
+    }
+}
+
+fn hash_contribution(h: &mut blake3::Hasher, c: &SignedContribution) {
+    h.update(&c.round.to_le_bytes());
+    h.update(&(c.holder as u64).to_le_bytes());
+    h.update(&c.specs_digest);
+    h.update(&(c.values.len() as u64).to_le_bytes());
+    for &v in &c.values {
+        h.update(&v.to_le_bytes());
+    }
+    h.update(&c.sig.to_bytes());
+}
+
+fn hash_root(h: &mut blake3::Hasher, r: &SignedRoot) {
+    h.update(&(r.king as u64).to_le_bytes());
+    h.update(&r.round.to_le_bytes());
+    h.update(&r.specs_digest);
+    h.update(&r.root);
+    h.update(&r.sig.to_bytes());
+}
+
+fn hash_receipt_canonical(h: &mut blake3::Hasher, receipt: &SlashReceipt, depth: usize) {
+    assert!(depth <= SlashReceipt::MAX_VERIFY_DEPTH + 1, "slash receipt nesting depth exceeded");
+    match receipt {
+        SlashReceipt::HolderOffCodeword {
+            job,
+            specs,
+            contribution,
+            arrivals,
+        } => {
+            h.update(&[1u8]);
+            h.update(&(*job as u64).to_le_bytes());
+            hash_specs(h, specs);
+            hash_contribution(h, contribution);
+            h.update(&(arrivals.len() as u64).to_le_bytes());
+            for a in arrivals {
+                hash_contribution(h, a);
+            }
+        }
+        SlashReceipt::HolderEquivocation { a, b } => {
+            h.update(&[2u8]);
+            hash_contribution(h, a);
+            hash_contribution(h, b);
+        }
+        SlashReceipt::KingForgedRoot { root, specs, arrivals } => {
+            h.update(&[3u8]);
+            hash_root(h, root);
+            hash_specs(h, specs);
+            h.update(&(arrivals.len() as u64).to_le_bytes());
+            for a in arrivals {
+                hash_contribution(h, a);
+            }
+        }
+        SlashReceipt::KingFalseAccusation { accusation } => {
+            h.update(&[4u8]);
+            h.update(&(accusation.king as u64).to_le_bytes());
+            h.update(&accusation.sig.to_bytes());
+            hash_receipt_canonical(h, &accusation.receipt, depth + 1);
+        }
+    }
+}
+
 fn accusation_msg(session_id: &[u8; 32], king: usize, receipt: &SlashReceipt) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(DOMAIN);
-    h.update(b"/accusation");
+    h.update(b"/accusation/v2");
     h.update(session_id);
     h.update(&(king as u64).to_le_bytes());
-    h.update(format!("{receipt:?}").as_bytes());
+    hash_receipt_canonical(&mut h, receipt, 0);
     *h.finalize().as_bytes()
 }
 
@@ -526,6 +656,60 @@ fn verify_contribution(
             .is_ok()
 }
 
+/// Fast canonical dot product mod `q` (lazy wrapping `u128` Mersenne fold for `M61`, else `mod_dot`).
+#[inline]
+fn fast_dot_mod(a: &[u64], b: &[u64], q: u64) -> u64 {
+    if q == M61 {
+        let mut acc = 0u64;
+        for (ca, cb) in a.chunks(32).zip(b.chunks(32)) {
+            let mut s = 0u128;
+            for (&x, &y) in ca.iter().zip(cb) {
+                s = s.wrapping_add((x as u128).wrapping_mul(y as u128));
+            }
+            acc = m61_add(acc, m61_reduce128(s));
+        }
+        acc
+    } else {
+        mod_dot(a, b, q)
+    }
+}
+
+/// Verify arrival set header invariants: non-empty, large enough for `max_deg + 1 + 2 * e_budget`,
+/// single round, distinct in-bounds holders `< ctx.n`, and valid Ed25519 signatures binding `specs`.
+fn verify_arrivals_set(
+    ctx: &PssContext,
+    session_id: &[u8; 32],
+    pubkeys: &[VerifyingKey],
+    specs: &[JobSpec],
+    arrivals: &[SignedContribution],
+    e_budget: usize,
+) -> bool {
+    let Some(max_deg) = specs.iter().map(|s| s.deg).max() else {
+        return false;
+    };
+    if arrivals.len() < max_deg + 1 + 2 * e_budget {
+        return false;
+    }
+    let round = arrivals[0].round;
+    let sd = specs_digest(session_id, round, specs);
+    let mut seen = BTreeSet::new();
+    for c in arrivals {
+        if c.round != round
+            || c.holder >= ctx.n
+            || c.holder >= pubkeys.len()
+            || c.values.len() != specs.len()
+            || c.specs_digest != sd
+            || !seen.insert(c.holder)
+            || pubkeys[c.holder]
+                .verify(&contribution_msg(session_id, c.round, c.holder, &c.specs_digest, &c.values), &c.sig)
+                .is_err()
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Arrival sets used as evidence must be signed, duplicate-free, from one round, and large enough that
 /// `e_budget` liars inside them cannot move the decode: `max_deg + 1 + 2 e_budget` contributions.
 fn decode_valid_arrivals(
@@ -536,32 +720,98 @@ fn decode_valid_arrivals(
     arrivals: &[SignedContribution],
     e_budget: usize,
 ) -> Option<Vec<Vec<u64>>> {
-    let max_deg = specs.iter().map(|s| s.deg).max()?;
-    if arrivals.len() < max_deg + 1 + 2 * e_budget {
+    if !verify_arrivals_set(ctx, session_id, pubkeys, specs, arrivals, e_budget) {
         return None;
     }
-    let round = arrivals[0].round;
-    let mut seen = BTreeSet::new();
-    for c in arrivals {
-        if c.round != round || !seen.insert(c.holder) || !verify_contribution(session_id, pubkeys, c, Some(specs)) {
-            return None;
-        }
-    }
-    let (slots, _) = king_decode(ctx, round, specs, arrivals).ok()?;
+    let (slots, _) = king_decode(ctx, arrivals[0].round, specs, arrivals).ok()?;
     Some(slots)
 }
 
+/// Decode a single job's polynomial over canonical (`< ctx.q`) arrivals; any out-of-range (`>= ctx.q`)
+/// arrival is treated as an erasure/liar rather than corrupting modular field arithmetic.
 fn decode_job_poly(ctx: &PssContext, deg: usize, arrivals: &[SignedContribution], job: usize) -> Option<Vec<u64>> {
-    let xs: Vec<u64> = arrivals.iter().map(|c| ctx.alphas[c.holder]).collect();
-    let ys: Vec<u64> = arrivals.iter().map(|c| c.values[job]).collect();
+    let mut xs = Vec::with_capacity(arrivals.len());
+    let mut ys = Vec::with_capacity(arrivals.len());
+    for c in arrivals {
+        if c.holder >= ctx.n {
+            return None;
+        }
+        let v = c.values[job];
+        if v < ctx.q {
+            xs.push(ctx.alphas[c.holder]);
+            ys.push(v);
+        }
+    }
+    if xs.len() < deg + 1 {
+        return None;
+    }
     berlekamp_welch_decode_mod(&xs, &ys, deg, ctx.q).ok().map(|bw| bw.poly)
+}
+
+/// Derive one Fiat-Shamir `SCRAPE` challenge `rho` binding all canonical jobs sharing degree `deg`,
+/// then precompute the single dual-codeword vector `v_perp` shared across all those jobs (`O(m)` once per `deg`).
+fn batch_scrape_weights(
+    round: u64,
+    q: u64,
+    deg: usize,
+    l: usize,
+    xs: &[u64],
+    bary: &[u64],
+    arrivals: &[SignedContribution],
+    job_indices: &[usize],
+) -> Vec<u64> {
+    let m = xs.len();
+    let mut h = blake3::Hasher::new();
+    h.update(b"DRG-SCRAPE-FS-v1/cluster-king-batch");
+    h.update(&round.to_le_bytes());
+    h.update(&q.to_le_bytes());
+    h.update(&(deg as u64).to_le_bytes());
+    h.update(&(l as u64).to_le_bytes());
+    h.update(&(m as u64).to_le_bytes());
+    for &x in xs {
+        h.update(&x.to_le_bytes());
+    }
+    h.update(&(job_indices.len() as u64).to_le_bytes());
+    for &j in job_indices {
+        for c in arrivals {
+            h.update(&c.values[j].to_le_bytes());
+        }
+    }
+    let mut xof = h.finalize_xof();
+    let mask = q.next_power_of_two() - 1;
+    let mut word = [0u8; 8];
+    let rho = loop {
+        xof.fill(&mut word);
+        let v = u64::from_le_bytes(word) & mask;
+        if v != 0 && v < q {
+            break v;
+        }
+    };
+    let dual_len = (m - deg - 1) as u64;
+    let mut num = Vec::with_capacity(m);
+    let mut den = Vec::with_capacity(m);
+    for &x in xs {
+        let t = mod_mul(rho, x, q);
+        if t == 1 {
+            num.push(dual_len % q);
+            den.push(1);
+        } else {
+            num.push(mod_sub(mod_pow(t, dual_len, q), 1, q));
+            den.push(mod_sub(t, 1, q));
+        }
+    }
+    let den_inv = mod_batch_inv(&den, q);
+    (0..m)
+        .map(|i| mod_mul(mod_mul(bary[i], num[i], q), den_inv[i], q))
+        .collect()
 }
 
 /// Canonical slots of every sharing, and the sharings each corrected holder lied in.
 type KingDecode = (Vec<Vec<u64>>, BTreeMap<usize, Vec<usize>>);
 
-/// Deterministic King decode of every sharing from one arrival set: `SCRAPE` over the whole set, then
-/// interpolation of the first `deg + 1`, or Berlekamp-Welch with the corrected holders returned.
+/// Deterministic King decode of every sharing from one arrival set: batched `SCRAPE` per distinct degree
+/// (one `v_perp` dual vector per degree instead of per job), fast interpolation of the first `deg + 1`,
+/// or Berlekamp-Welch with out-of-range (`>= q`) and off-codeword holders returned in `blamed`.
 fn king_decode(
     ctx: &PssContext,
     round: u64,
@@ -571,26 +821,63 @@ fn king_decode(
     let m = arrivals.len();
     let xs: Vec<u64> = arrivals.iter().map(|c| ctx.alphas[c.holder]).collect();
     let bary = barycentric_weights_mod(&xs, ctx.q);
+    let mut deg_jobs: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut job_has_oob = vec![false; specs.len()];
+    for (j, spec) in specs.iter().enumerate() {
+        if m < spec.deg + 2 {
+            return Err(DecodeError::NoRedundancy { deg: spec.deg, received: m });
+        }
+        if arrivals.iter().any(|c| c.values[j] >= ctx.q) {
+            job_has_oob[j] = true;
+        } else {
+            deg_jobs.entry(spec.deg).or_default().push(j);
+        }
+    }
+
+    let mut dual_by_deg: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
+    for (&deg, indices) in &deg_jobs {
+        dual_by_deg.insert(deg, batch_scrape_weights(round, ctx.q, deg, ctx.l, &xs, &bary, arrivals, indices));
+    }
+
     let mut interp: BTreeMap<usize, Vec<Vec<u64>>> = BTreeMap::new();
-    let mut sub = b"/cluster-king".to_vec();
-    sub.extend_from_slice(&round.to_le_bytes());
     let mut slots_out = Vec::with_capacity(specs.len());
     let mut blamed: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     let mut ys = vec![0u64; m];
     for (j, spec) in specs.iter().enumerate() {
         let deg = spec.deg;
-        if m < deg + 2 {
-            return Err(DecodeError::NoRedundancy { deg, received: m });
+        if job_has_oob[j] {
+            let mut valid_xs = Vec::with_capacity(m);
+            let mut valid_ys = Vec::with_capacity(m);
+            let mut valid_holders = Vec::with_capacity(m);
+            for c in arrivals {
+                let v = c.values[j];
+                if v < ctx.q {
+                    valid_xs.push(ctx.alphas[c.holder]);
+                    valid_ys.push(v);
+                    valid_holders.push(c.holder);
+                } else {
+                    blamed.entry(c.holder).or_default().push(j);
+                }
+            }
+            if valid_xs.len() < deg + 1 {
+                return Err(DecodeError::NoRedundancy { deg, received: valid_xs.len() });
+            }
+            let bw = berlekamp_welch_decode_mod(&valid_xs, &valid_ys, deg, ctx.q)?;
+            slots_out.push(ctx.betas.iter().map(|&b| poly_eval_mod(&bw.poly, b, ctx.q)).collect());
+            for pos in bw.liar_positions {
+                blamed.entry(valid_holders[pos]).or_default().push(j);
+            }
+            continue;
         }
         for (y, c) in ys.iter_mut().zip(arrivals) {
             *y = c.values[j];
         }
-        let rho = scrape_rho(&sub, ctx.q, deg, ctx.l, &xs, &ys);
-        if scrape_dual_check(&xs, &bary, &ys, deg, rho, ctx.q) {
+        let weights = &dual_by_deg[&deg];
+        if fast_dot_mod(weights, &ys, ctx.q) == 0 {
             let mat = interp
                 .entry(deg)
                 .or_insert_with(|| lagrange_matrix_mod(&xs[..=deg], &ctx.betas, ctx.q));
-            slots_out.push((0..ctx.l).map(|s| mod_dot(&mat[s], &ys[..=deg], ctx.q)).collect());
+            slots_out.push((0..ctx.l).map(|s| fast_dot_mod(&mat[s], &ys[..=deg], ctx.q)).collect());
         } else {
             let bw = berlekamp_welch_decode_mod(&xs, &ys, deg, ctx.q)?;
             slots_out.push(ctx.betas.iter().map(|&b| poly_eval_mod(&bw.poly, b, ctx.q)).collect());
@@ -691,13 +978,20 @@ impl Broadcast {
             }
         }
         let common_hash = *common.finalize().as_bytes();
-        let mut holder_evals = vec![Vec::new(); ctx.n];
+        let eval_polys_total: usize = specs
+            .iter()
+            .map(|spec| match spec.delivery {
+                Delivery::Slots => 0,
+                Delivery::Evals(Derive::TruncCmsb { .. }) => 2,
+                Delivery::Evals(_) => 1,
+            })
+            .sum();
+        let mut holder_evals: Vec<Vec<u64>> = (0..ctx.n).map(|_| Vec::with_capacity(eval_polys_total)).collect();
         for (spec, s) in specs.iter().zip(slots) {
             if let Delivery::Evals(derive) = spec.delivery {
                 for poly in derive.apply(s) {
-                    let evals = ctx.encode_public(&poly);
-                    for (i, v) in evals.into_iter().enumerate() {
-                        holder_evals[i].push(v);
+                    for i in 0..ctx.n {
+                        holder_evals[i].push(fast_dot_mod(&ctx.l_to_alpha[i], &poly, ctx.q));
                     }
                 }
             }
@@ -1080,14 +1374,18 @@ impl ClusterSession {
         }
     }
 
-    /// Run King `king` (hedge position `pos`) on its fastest sufficient arrival set.
+    /// Run King `king` (hedge position `pos`) on its fastest sufficient arrival set, reusing `base_contribs`
+    /// for all non-equivocating holders so Ed25519 signing runs once per live holder per round instead of `hedge` times.
+    #[allow(clippy::too_many_arguments)]
     fn run_king(
         &self,
         round: u64,
         king: usize,
         pos: usize,
+        sd: [u8; 32],
         specs: &[JobSpec],
         honest: &[Vec<u64>],
+        base_contribs: &[Option<SignedContribution>],
         need: usize,
     ) -> Result<KingView, ClusterError> {
         let mut timed: Vec<(u64, usize)> = (0..self.geo.n)
@@ -1098,7 +1396,15 @@ impl ClusterSession {
         timed.truncate(need);
         let arrivals: Vec<SignedContribution> = timed
             .iter()
-            .map(|&(_, i)| self.contribution_for(round, i, specs_digest(&self.session_id, round, specs), &honest[i], pos))
+            .map(|&(_, i)| {
+                if pos > 0 && matches!(self.faults[i].holder, HolderBehavior::Equivocate { .. }) {
+                    self.contribution_for(round, i, sd, &honest[i], pos)
+                } else if let Some(cached) = &base_contribs[i] {
+                    cached.clone()
+                } else {
+                    self.contribution_for(round, i, sd, &honest[i], pos)
+                }
+            })
             .collect();
         if self.faults[king].king == KingBehavior::Withhold {
             return Ok(KingView {
@@ -1114,7 +1420,6 @@ impl ClusterSession {
             slots[0][0] = (slots[0][0] + delta % self.ctx.q) % self.ctx.q;
         }
         let broadcast = Broadcast::build(&self.ctx, &self.session_id, round, specs, &slots);
-        let sd = specs_digest(&self.session_id, round, specs);
         let sig = self.keys[king].sign(&root_msg(&self.session_id, round, king, &sd, &broadcast.root));
         let signed = SignedRoot {
             king,
@@ -1187,6 +1492,18 @@ impl ClusterSession {
         self.log.wait_all_ms += *live.last().unwrap();
         let need = need.min(live.len());
 
+        // Pre-sign each live holder's canonical (pos == 0) contribution ONCE per round (reused across hedge Kings).
+        let sd = specs_digest(&self.session_id, round, &specs);
+        let base_contribs: Vec<Option<SignedContribution>> = (0..n)
+            .map(|i| {
+                if !self.convicted.contains(&i) && self.latency_ms(round, i).is_some() {
+                    Some(self.contribution_for(round, i, sd, &honest[i], 0))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
         // Hedge set: `hedge` Kings from distinct vendors.
         let mut tried: BTreeSet<usize> = BTreeSet::new();
         let mut kings = self.schedule.hedge_set(round, self.geo.hedge, &self.vendors, &self.convicted);
@@ -1195,7 +1512,7 @@ impl ClusterSession {
         }
         let mut views: Vec<KingView> = Vec::new();
         for (pos, &k) in kings.iter().enumerate() {
-            views.push(self.run_king(round, k, pos, &specs, &honest, need)?);
+            views.push(self.run_king(round, k, pos, sd, &specs, &honest, &base_contribs, need)?);
             tried.insert(k);
         }
         let words_per_round = jobs.len();
@@ -1284,7 +1601,7 @@ impl ClusterSession {
             self.log.overhead_bytes_per_holder += 64 * fresh.len();
             for k in fresh {
                 let pos = views.len();
-                views.push(self.run_king(round, k, pos, &specs, &honest, need)?);
+                views.push(self.run_king(round, k, pos, sd, &specs, &honest, &base_contribs, need)?);
                 tried.insert(k);
                 kings.push(k);
             }
@@ -1300,7 +1617,7 @@ impl ClusterSession {
             if self.convicted.contains(&i) || self.faults[i].holder != HolderBehavior::Honest {
                 continue;
             }
-            let ok = views.iter().any(|v| {
+            let mut ok = views.iter().any(|v| {
                 let Some(b) = &v.broadcast else { return false };
                 let mut d = b.deliver(&specs, i);
                 if self.faults[v.king].king == (KingBehavior::EquivocateDelivery { victim: i }) {
@@ -1316,7 +1633,33 @@ impl ClusterSession {
                     refetch = true;
                 }
                 good
-            }) || views.is_empty();
+            });
+            // If every currently agreeing King equivocated delivery (e.g. sole survivor after a dispute),
+            // recruit a fresh failover King from the remaining schedule (unsigned complaints never evict Kings).
+            if !ok {
+                let mut skip = tried.clone();
+                skip.extend(self.convicted.iter().copied());
+                let backup = self.schedule.hedge_set(round, 1, &self.vendors, &skip);
+                if let Some(&bk) = backup.first() {
+                    tried.insert(bk);
+                    let bview = self.run_king(round, bk, views.len(), sd, &specs, &honest, &base_contribs, need)?;
+                    if let Some(b) = &bview.broadcast {
+                        let mut d = b.deliver(&specs, i);
+                        if self.faults[bk].king == (KingBehavior::EquivocateDelivery { victim: i }) {
+                            if let Some(x) = d.evals.first_mut() {
+                                *x = (*x + 1) % self.ctx.q;
+                            } else if let Some(s) = d.slots.first_mut() {
+                                s[0] = (s[0] + 1) % self.ctx.q;
+                            }
+                        }
+                        if d.verify(&self.session_id, round, &specs, i, &accepted.root) {
+                            ok = true;
+                            refetch = true;
+                        }
+                    }
+                    views.push(bview);
+                }
+            }
             if !ok {
                 return Err(ClusterError::KingsExhausted);
             }
@@ -1402,12 +1745,25 @@ impl ClusterSession {
             }
         }
 
+        // Reuse per-holder evaluations already computed inside `accepted.holder_evals` (zero redundant encode_public!).
+        let mut eval_col = 0usize;
         let evals = specs
             .iter()
-            .zip(&accepted.slots)
-            .map(|(spec, s)| match spec.delivery {
+            .map(|spec| match spec.delivery {
                 Delivery::Slots => Vec::new(),
-                Delivery::Evals(derive) => derive.apply(s).iter().map(|p| self.ctx.encode_public(p)).collect(),
+                Delivery::Evals(derive) => {
+                    let count = match derive {
+                        Derive::TruncCmsb { .. } => 2,
+                        _ => 1,
+                    };
+                    let mut job_evals = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        let col = eval_col;
+                        eval_col += 1;
+                        job_evals.push((0..n).map(|i| accepted.holder_evals[i][col]).collect());
+                    }
+                    job_evals
+                }
             })
             .collect();
         Ok(RoundOutput {
@@ -1650,5 +2006,83 @@ mod tests {
             s.faults[i].holder = HolderBehavior::Dead;
         }
         assert!(matches!(open_all(&mut s, &shares, &degs), Err(ClusterError::InsufficientLiveHolders { .. })));
+    }
+
+    #[test]
+    fn cross_round_framing_and_oob_values_are_rejected_and_caught() {
+        let g = geo();
+        let s = session(g, g.n as u32, 0xA1);
+        let mut rng = FountainRng::new(0xC105_520D);
+
+        // Two honest rounds with identical specs (same degree, same delivery).
+        let (sec0, sh0, deg0) = random_jobs(&s.ctx, 2, &mut rng);
+        let (sec1, sh1, deg1) = random_jobs(&s.ctx, 2, &mut rng);
+        let specs: Vec<JobSpec> = deg0
+            .iter()
+            .map(|&deg| JobSpec {
+                deg,
+                delivery: Delivery::Slots,
+            })
+            .collect();
+        let need = deg0.iter().copied().max().unwrap() + 1 + 2 * g.e;
+        let sd0 = specs_digest(&s.session_id, 0, &specs);
+        let sd1 = specs_digest(&s.session_id, 1, &specs);
+
+        let r0_contribs: Vec<SignedContribution> = (0..need)
+            .map(|i| s.sign_contribution(0, i, sd0, vec![sh0[0][i], sh0[1][i]]))
+            .collect();
+        let r1_contribs: Vec<SignedContribution> = (0..need)
+            .map(|i| s.sign_contribution(1, i, sd1, vec![sh1[0][i], sh1[1][i]]))
+            .collect();
+
+        // Cross-round framing attack: pair honest holder 0's round-0 contribution with round-1 arrivals.
+        let forged_cross_round = SlashReceipt::HolderOffCodeword {
+            job: 0,
+            specs: specs.clone(),
+            contribution: r0_contribs[0].clone(),
+            arrivals: r1_contribs.clone(),
+        };
+        assert!(
+            !forged_cross_round.verify(&s.ctx, &s.session_id, &s.pubkeys, g.e),
+            "cross-round framing receipt MUST NOT verify!"
+        );
+        let honest_same_round = SlashReceipt::HolderOffCodeword {
+            job: 0,
+            specs: specs.clone(),
+            contribution: r1_contribs[0].clone(),
+            arrivals: r1_contribs.clone(),
+        };
+        assert!(!honest_same_round.verify(&s.ctx, &s.session_id, &s.pubkeys, g.e));
+
+        // Out-of-range (>= M61) Byzantine contribution in round 1 MUST be blamed cleanly without corrupting decode.
+        let mut oob_arrivals = r1_contribs.clone();
+        let bad_val = sh1[0][0] + M61; // congruent to honest share mod M61, but non-canonical >= M61!
+        oob_arrivals[0] = s.sign_contribution(1, 0, sd1, vec![bad_val, sh1[1][0]]);
+        let (decoded_slots, blamed) = king_decode(&s.ctx, 1, &specs, &oob_arrivals).expect("decode must survive OOB liar");
+        assert_eq!(decoded_slots, sec1, "OOB liar must not corrupt decoded slots");
+        assert!(blamed.contains_key(&0), "holder sending >= M61 must be blamed");
+        let oob_receipt = SlashReceipt::HolderOffCodeword {
+            job: 0,
+            specs: specs.clone(),
+            contribution: oob_arrivals[0].clone(),
+            arrivals: oob_arrivals.clone(),
+        };
+        assert!(
+            oob_receipt.verify(&s.ctx, &s.session_id, &s.pubkeys, g.e),
+            "OOB >= M61 contribution must verify as a valid HolderOffCodeword slash receipt"
+        );
+
+        // Verify KingFalseAccusation with canonical binary accusation digest catches the cross-round framer.
+        let bad_king = 1usize;
+        let msg = accusation_msg(&s.session_id, bad_king, &forged_cross_round);
+        let acc = SignedAccusation {
+            king: bad_king,
+            sig: s.keys[bad_king].sign(&msg),
+            receipt: Box::new(forged_cross_round),
+        };
+        let counter = SlashReceipt::KingFalseAccusation { accusation: acc };
+        assert!(counter.verify(&s.ctx, &s.session_id, &s.pubkeys, g.e));
+        assert!(verify_slash_sequence(&s.ctx, &s.session_id, &s.pubkeys, g.e, &[oob_receipt, counter]));
+        let _ = (sec0, deg1);
     }
 }

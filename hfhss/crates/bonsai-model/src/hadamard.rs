@@ -113,6 +113,7 @@ pub fn signed_fwht_f64(v: &mut [f64], signs: &[i8], block: usize) {
 }
 
 /// Unnormalized integer/field signed block Walsh-Hadamard transform in `Fp61` (scales amplitudes by `sqrt(block)`).
+/// Uses fused radix-4 butterflies to halve cache traffic (bit-identical to stagewise radix-2).
 pub fn signed_fwht_fp61(v: &mut [u64], signs: &[i8], block: usize) {
     assert!(block.is_power_of_two() && block >= 2);
     assert_eq!(v.len(), signs.len());
@@ -123,17 +124,42 @@ pub fn signed_fwht_fp61(v: &mut [u64], signs: &[i8], block: usize) {
         }
     }
     for chunk in v.chunks_exact_mut(block) {
-        let mut h = 1;
-        while h < block {
-            for base in (0..block).step_by(2 * h) {
+        let mut h = 1usize;
+        while h * 4 <= block {
+            let h2 = 2 * h;
+            let h3 = 3 * h;
+            let step = 4 * h;
+            let mut base = 0;
+            while base < block {
+                for i in 0..h {
+                    let x0 = chunk[base + i];
+                    let x1 = chunk[base + i + h];
+                    let x2 = chunk[base + i + h2];
+                    let x3 = chunk[base + i + h3];
+                    let a0 = fp61_add(x0, x1);
+                    let a1 = fp61_sub(x0, x1);
+                    let a2 = fp61_add(x2, x3);
+                    let a3 = fp61_sub(x2, x3);
+                    chunk[base + i] = fp61_add(a0, a2);
+                    chunk[base + i + h] = fp61_add(a1, a3);
+                    chunk[base + i + h2] = fp61_sub(a0, a2);
+                    chunk[base + i + h3] = fp61_sub(a1, a3);
+                }
+                base += step;
+            }
+            h = step;
+        }
+        if h < block {
+            let mut base = 0;
+            while base < block {
                 for i in 0..h {
                     let a = chunk[base + i];
                     let b = chunk[base + i + h];
                     chunk[base + i] = fp61_add(a, b);
                     chunk[base + i + h] = fp61_sub(a, b);
                 }
+                base += 2 * h;
             }
-            h <<= 1;
         }
     }
 }
