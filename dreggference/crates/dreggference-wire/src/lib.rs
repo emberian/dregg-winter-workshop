@@ -15,12 +15,14 @@ pub use hfhss_wire::fp61::{Prime, M61, P61, PRIMES18, Q5};
 pub use hfhss_wire::keccak::{self, ds, merkle_verify, node_hash, Digest, TurboShake256};
 
 #[cfg(feature = "alloc")]
-pub use hfhss_wire::ed25519_strict;
-#[cfg(feature = "alloc")]
 pub use hfhss_wire::erasure;
 #[cfg(feature = "alloc")]
 pub use hfhss_wire::pouw;
 
 pub mod anon_pool;
 pub mod channel;
+pub mod ed25519_strict;
+pub mod ed448_slash;
 pub mod protocol;
+
+pub use dregg_id;

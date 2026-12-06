@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Zero-alloc instruction processor for `dreggference-program` (`21` opcodes: `0..=20`, `0 B` heap).
+//! Zero-alloc instruction processor for `dreggference-program` (`26` opcodes: `0..=25`, `0 B` heap).
 
 use dreggference_wire::anon_pool::{
     decode_qsag_spend_atomic_1tx, AnonPoolHeader, AnonPoolParams, AnonPoolState,
@@ -33,6 +33,8 @@ use pinocchio_system::instructions::Transfer;
 use solana_sha256_hasher::hashv;
 
 use crate::channel;
+use crate::ed448_slash;
+use dreggference_wire::ed448_slash::ix as ed448_ix;
 use crate::cpi::{
     create_pda_account, err, is_token_2022_program, token_initialize_account3,
     token_transfer_checked, validate_transfer_mint, verify_pda, writable_data,
@@ -58,6 +60,8 @@ pub fn process_instruction(
         chan::SETTLE_BOND_SLASH => Some(12),
         ix::INIT_ANON_POOL => Some(4),
         ix::OPEN_ANON_POOL_CHANNEL => Some(9),
+        ed448_ix::REGISTER_OPERATOR_NODE_ID => Some(4),
+        ed448_ix::OPEN_ED448_FRAUD_SLASH => Some(5),
         _ => None,
     };
     if let Some(index) = system_index {
@@ -94,6 +98,12 @@ pub fn process_instruction(
         ix::OPEN_ANON_POOL_CHANNEL => channel::open_anon_pool_channel(program_id, accounts, body),
         ix::APPEND_POOL_ATTESTERS => handle_append_pool_attesters(program_id, accounts, body),
         ix::ROTATE_POOL_ATTESTER => handle_rotate_pool_attester(program_id, accounts, body),
+        ed448_ix::REGISTER_OPERATOR_NODE_ID => {
+            ed448_slash::register_node_id(program_id, accounts, body)
+        }
+        ed448_ix::OPEN_ED448_FRAUD_SLASH => ed448_slash::open_fraud(program_id, accounts, body),
+        ed448_ix::STEP_ED448_FRAUD_SLASH => ed448_slash::step(program_id, accounts, body),
+        ed448_ix::FINALIZE_ED448_FRAUD_SLASH => ed448_slash::finalize(program_id, accounts, body),
         _ => Err(err(DreggError::InvalidInstruction)),
     }
 }

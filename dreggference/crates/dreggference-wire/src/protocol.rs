@@ -94,7 +94,8 @@ pub mod disc {
     pub const POOL_NULLIFIER: [u8; 8] = crate::anon_pool::POOL_NULLIFIER_DISC;
 }
 
-/// Instruction opcodes for `dreggference-program` (`0..=6`, channels `7..=16`, anon pool `17..=21`).
+/// Instruction opcodes for `dreggference-program` (`0..=6`, channels `7..=16`, anon pool `17..=21`,
+/// `Ed448` identity and fraud slashing `22..=25` in [`crate::ed448_slash::ix`]).
 pub mod ix {
     pub const INIT_CONFIG: u8 = 0;
     pub const REGISTER_MODEL: u8 = 1;
@@ -150,6 +151,16 @@ pub enum DreggError {
     AnonPoolInvalidAttesters = 34,
     AnonPoolUnattestedOpen = 35,
     AnonPoolRosterIncomplete = 36,
+    /// `OperatorNodeIdentity` missing, malformed, already registered, or bound to another operator.
+    NodeIdentityInvalid = 37,
+    /// `OperatorNodeIdentity` proof of possession has not been verified yet.
+    NodeIdentityUnverified = 38,
+    /// `Ed448Job` PDA missing, malformed, or bound to a different owner / purpose.
+    Ed448JobInvalid = 39,
+    /// `Ed448Job` cursor has not finished verifying.
+    Ed448VerifyPending = 40,
+    /// Fraud statement(s) malformed, not about the bound `OperatorId`, or not an equivocation.
+    Ed448FraudInvalid = 41,
 }
 
 impl From<crate::anon_pool::AnonPoolError> for DreggError {

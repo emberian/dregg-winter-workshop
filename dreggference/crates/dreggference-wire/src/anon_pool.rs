@@ -2423,7 +2423,7 @@ mod tests {
     use super::*;
     use alloc::vec;
     use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-    use hfhss_wire::ed25519_strict::strict_point;
+    use crate::ed25519_strict::strict_point;
 
     /// `m` attester keys; slot `i` is in vendor `vendor_of(i)`.
     fn roster(m: usize, vendor_of: impl Fn(usize) -> u8) -> (Vec<SigningKey>, Vec<PoolAttester>) {

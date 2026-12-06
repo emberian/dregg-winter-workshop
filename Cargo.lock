@@ -1955,6 +1955,7 @@ name = "dreggference-wire"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "dregg-id",
  "dsig-field",
  "ed25519-dalek 2.2.0",
  "hfhss-wire",
