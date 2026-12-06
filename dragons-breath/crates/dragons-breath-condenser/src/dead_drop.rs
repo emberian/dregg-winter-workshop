@@ -12,7 +12,7 @@
 //!   [`dpf_answer`], [`dpf_answer_u64_batch`], [`pickup_dpf`]). Default for both `4 KiB` async token
 //!   boards (`256 B` upload at `M = 16,384`, `0 B` client hint) and sharded `M = 64` (`4.03 GiB`)
 //!   hibernated agent snapshot buckets ([`ShardedBoard`]). Multi-query cohort pickups scan board
-//!   DRAM once using L2-cache-tiled `8 KiB` stripes ([`DPF_L2_TILE_WORDS`]).
+//!   DRAM once, with every scan task's accumulators sized to stay in L1 ([`DPF_L1_ACC_WORDS`]).
 //! * **Two-server raw XOR PIR** ([`xor_query`], [`xor_answer`], [`xor_reconstruct`], [`pickup_xor`]).
 //!   Information-theoretically uniform queries, word-vectorized XOR scan.
 //! * **Single-server `StreamReinsPIRe-PIR`** ([`StreamReinsPirePirServer`],
@@ -410,9 +410,13 @@ pub fn pickup_xor(boards: [&Board; 2], receipt: &Receipt, rng: &mut Xof) -> Resu
 
 /// Maximum supported BGI16 DPF tree depth (`2^24 = 16,777,216` slots).
 pub const DPF_MAX_DEPTH: usize = 24;
-/// L2-cache stripe width in `u64` words (`1024 * 8 B = 8 KiB` per query, so `Q = 32` simultaneous
-/// queries fit in `256 KiB` inside a `512 KiB` per-core L2 cache).
-pub const DPF_L2_TILE_WORDS: usize = 1024;
+/// L1 budget in `u64` words (`16 KiB` of a `32 KiB` L1 data cache) for one DPF scan task's `Q`
+/// accumulator stripes: the stripe width is `DPF_L1_ACC_WORDS / Q` words, clamped to
+/// `[DPF_MIN_STRIPE_WORDS, DPF_MAX_STRIPE_WORDS]`. A single query scans whole `8 KiB` row runs;
+/// `Q = 32` scans `512 B` stripes.
+pub const DPF_L1_ACC_WORDS: usize = 2048;
+const DPF_MIN_STRIPE_WORDS: usize = 64;
+const DPF_MAX_STRIPE_WORDS: usize = 1024;
 /// Recommended sharded bucket slot count (`M = 64` -> `4.03 GiB` RAM per `63 MiB` snapshot bucket,
 /// matching a `B = 64` Conveyor Cohort anonymity set).
 pub const SNAPSHOT_BUCKET_SLOTS: usize = 64;
@@ -629,36 +633,62 @@ pub fn dpf_gen(n_slots: usize, index: usize, rng: &mut Xof) -> Result<[DpfKey; 2
     ])
 }
 
+/// AES blocks per batched PRG call in [`dpf_eval_all`] (a multiple of the 8-block AES-NI pipeline width).
+const DPF_PRG_BATCH: usize = 64;
+
 /// Full-domain BGI16 DPF evaluation returning `2^depth` secret-shared selection bits packed LSB-first.
+///
+/// Expands the GGM tree level by level. Each level's seeds are fed to both Davies-Meyer AES-128 keys in
+/// [`DPF_PRG_BATCH`]-block `encrypt_blocks_b2b` calls, so AES-NI keeps 8 independent blocks in flight
+/// instead of serializing one block per node; seeds and control bits are handled as `u128` words with
+/// branch-free correction. Bit-identical to per-node [`DpfPrg::expand`] evaluation.
 pub fn dpf_eval_all(key: &DpfKey) -> Vec<u8> {
     let prg = DpfPrg::new();
     let n = 1usize << key.depth;
-    let mut cur: Vec<([u8; 16], u8)> = Vec::with_capacity(n);
-    let mut next: Vec<([u8; 16], u8)> = Vec::with_capacity(n);
-    cur.push((key.root_seed, key.root_t));
+    // Seeds are stored with the PRG's ignored LSB cleared, exactly as `DpfPrg::expand` masks them.
+    let mut seeds: Vec<Block> = Vec::with_capacity(n);
+    let mut ts: Vec<u8> = Vec::with_capacity(n);
+    let mut next_seeds: Vec<Block> = Vec::with_capacity(n);
+    let mut next_ts: Vec<u8> = Vec::with_capacity(n);
+    seeds.push(Block::from(u128::to_le_bytes(u128::from_le_bytes(key.root_seed) & !1)));
+    ts.push(key.root_t & 1);
 
+    let mut out_l = [Block::default(); DPF_PRG_BATCH];
+    let mut out_r = [Block::default(); DPF_PRG_BATCH];
     for cw in &key.cws {
-        next.clear();
-        for &(s, t) in &cur {
-            let (mut sl, mut tl, mut sr, mut tr) = prg.expand(s);
-            if t == 1 {
-                sl = xor16(&sl, &cw.scw);
-                tl ^= cw.tcw_l;
-                sr = xor16(&sr, &cw.scw);
-                tr ^= cw.tcw_r;
+        let scw = u128::from_le_bytes(cw.scw);
+        let (tcw_l, tcw_r) = (cw.tcw_l & 1, cw.tcw_r & 1);
+        next_seeds.clear();
+        next_ts.clear();
+        for (chunk, t_chunk) in seeds.chunks(DPF_PRG_BATCH).zip(ts.chunks(DPF_PRG_BATCH)) {
+            let len = chunk.len();
+            prg.aes_l
+                .encrypt_blocks_b2b(chunk, &mut out_l[..len])
+                .expect("equal PRG batch lengths");
+            prg.aes_r
+                .encrypt_blocks_b2b(chunk, &mut out_r[..len])
+                .expect("equal PRG batch lengths");
+            for i in 0..len {
+                let base = u128::from_le_bytes(chunk[i].into());
+                let sl = u128::from_le_bytes(out_l[i].into()) ^ base;
+                let sr = u128::from_le_bytes(out_r[i].into()) ^ base;
+                let t = t_chunk[i];
+                let sel = 0u128.wrapping_sub(t as u128);
+                next_seeds.push(Block::from(((sl & !1) ^ (scw & sel) & !1).to_le_bytes()));
+                next_seeds.push(Block::from(((sr & !1) ^ (scw & sel) & !1).to_le_bytes()));
+                next_ts.push((sl as u8 & 1) ^ (t & tcw_l));
+                next_ts.push((sr as u8 & 1) ^ (t & tcw_r));
             }
-            next.push((sl, tl));
-            next.push((sr, tr));
         }
-        std::mem::swap(&mut cur, &mut next);
+        std::mem::swap(&mut seeds, &mut next_seeds);
+        std::mem::swap(&mut ts, &mut next_ts);
     }
 
     let mut bits = vec![0u8; n.div_ceil(8)];
-    for (i, &(s, t)) in cur.iter().enumerate() {
-        let b = (s[1] & 1) ^ (t & key.final_cw);
-        if b == 1 {
-            bits[i / 8] |= 1 << (i % 8);
-        }
+    let final_cw = key.final_cw & 1;
+    for (i, (s, &t)) in seeds.iter().zip(&ts).enumerate() {
+        let b = (s[1] & 1) ^ (t & final_cw);
+        bits[i / 8] |= b << (i % 8);
     }
     bits
 }
@@ -670,9 +700,10 @@ fn xor_u64_slice(dst: &mut [u64], src: &[u64]) {
     }
 }
 
-/// L2-cache-tiled (`8 KiB` stripe = `1024` `u64` words) batched multi-query BGI16 DPF-XOR scan.
-/// Reads `board_u64` once across all `Q = keys.len()` simultaneous cohort queries while keeping
-/// each tile's `Q * 8 KiB` accumulators hot inside L2 cache.
+/// Batched multi-query BGI16 DPF-XOR scan, parallel across word stripes and (for boards with few
+/// stripes, such as `4 KiB` slots) across row blocks. Reads `board_u64` once across all
+/// `Q = keys.len()` simultaneous cohort queries while each task's `Q` accumulator stripes stay in L1
+/// ([`DPF_L1_ACC_WORDS`]).
 pub fn dpf_answer_u64_batch(
     board_u64: &[u64],
     n_slots: usize,
@@ -699,39 +730,77 @@ pub fn dpf_answer_u64_batch(
     let qbits: Vec<Vec<u8>> = keys.iter().map(dpf_eval_all).collect();
 
     let q_count = qbits.len();
-    let tile_words = DPF_L2_TILE_WORDS;
-    let n_tiles = slot_words.div_ceil(tile_words);
+    let stripe_words = (DPF_L1_ACC_WORDS / q_count).clamp(DPF_MIN_STRIPE_WORDS, DPF_MAX_STRIPE_WORDS);
+    let n_tiles = slot_words.div_ceil(stripe_words);
+    let tile_span = |tile: usize| tile * stripe_words..((tile + 1) * stripe_words).min(slot_words);
 
-    let compute_tile = |tile: usize| -> Vec<Vec<u64>> {
-        let w0 = tile * tile_words;
-        let w1 = (w0 + tile_words).min(slot_words);
-        let wlen = w1 - w0;
-        let mut accs = vec![vec![0u64; wlen]; q_count];
-        for i in 0..n_slots {
-            let src = &board_u64[i * slot_words + w0..i * slot_words + w1];
+    // XOR-accumulate rows `rows` of word stripe `tile` into `q_count` stripe accumulators (`q * wlen`).
+    // The `Q` accumulator stripes stay in L1 while the rows stream past, and every board word belongs to
+    // exactly one stripe, so it is read from DRAM once for all `Q` queries.
+    let scan = |tile: usize, rows: std::ops::Range<usize>, accs: &mut [u64]| {
+        let span = tile_span(tile);
+        let wlen = span.len();
+        for i in rows {
+            let src = &board_u64[i * slot_words + span.start..i * slot_words + span.end];
             let byte_idx = i / 8;
             let bit_mask = 1u8 << (i % 8);
-            for (qi, qb) in qbits.iter().enumerate() {
+            for (acc, qb) in accs.chunks_exact_mut(wlen).zip(&qbits) {
                 if (qb[byte_idx] & bit_mask) != 0 {
-                    xor_u64_slice(&mut accs[qi], src);
+                    xor_u64_slice(acc, src);
                 }
             }
         }
-        accs
     };
 
+    // Tasks are (stripe, row block) pairs, at most `4 x threads` of them and each carrying at least
+    // `DPF_MIN_TASK_WORK` bytes of XOR work (about `0.1 ms` on one core), so a cache-resident board is
+    // scanned serially instead of paying fork/join latency. Rows are split only when there are fewer
+    // stripes than tasks, with at least `DPF_MIN_SCAN_ROWS` rows per block so the per-stripe XOR
+    // reduction stays a small fraction of the scan. Task accumulators are at most `16 KiB`, small enough
+    // to come from the allocator's arenas rather than fresh page-faulting mappings.
     #[cfg(not(target_arch = "wasm32"))]
-    let tile_outs: Vec<Vec<Vec<u64>>> = (0..n_tiles).into_par_iter().map(compute_tile).collect();
+    let tile_outs: Vec<Vec<u64>> = {
+        const DPF_MIN_SCAN_ROWS: usize = 32;
+        const DPF_MIN_TASK_WORK: usize = 4 << 20;
+        let work = n_slots * slot_bytes * q_count.div_ceil(2);
+        let tasks = (4 * rayon::current_num_threads()).min(work.div_ceil(DPF_MIN_TASK_WORK)).max(1);
+        let row_blocks = tasks.div_ceil(n_tiles).clamp(1, n_slots.div_ceil(DPF_MIN_SCAN_ROWS));
+        let block_rows = n_slots.div_ceil(row_blocks);
+        (0..n_tiles)
+            .into_par_iter()
+            .with_min_len(n_tiles.div_ceil(tasks))
+            .map(|tile| {
+                let acc_len = q_count * tile_span(tile).len();
+                (0..n_slots.div_ceil(block_rows))
+                    .into_par_iter()
+                    .map(|b| {
+                        let mut accs = vec![0u64; acc_len];
+                        scan(tile, b * block_rows..((b + 1) * block_rows).min(n_slots), &mut accs);
+                        accs
+                    })
+                    .reduce_with(|mut a, b| {
+                        xor_u64_slice(&mut a, &b);
+                        a
+                    })
+                    .expect("n_slots >= 1")
+            })
+            .collect()
+    };
     #[cfg(target_arch = "wasm32")]
-    let tile_outs: Vec<Vec<Vec<u64>>> = (0..n_tiles).map(compute_tile).collect();
+    let tile_outs: Vec<Vec<u64>> = (0..n_tiles)
+        .map(|tile| {
+            let mut accs = vec![0u64; q_count * tile_span(tile).len()];
+            scan(tile, 0..n_slots, &mut accs);
+            accs
+        })
+        .collect();
 
     let mut outputs = vec![vec![0u8; slot_bytes]; q_count];
-    for (tile, locals) in tile_outs.into_iter().enumerate() {
-        let w0 = tile * tile_words;
-        for (qi, words) in locals.into_iter().enumerate() {
-            let out = &mut outputs[qi];
-            for (offset, word) in words.into_iter().enumerate() {
-                let byte_off = (w0 + offset) * 8;
+    for (tile, flat) in tile_outs.into_iter().enumerate() {
+        let span = tile_span(tile);
+        for (out, words) in outputs.iter_mut().zip(flat.chunks_exact(span.len())) {
+            for (offset, word) in words.iter().enumerate() {
+                let byte_off = (span.start + offset) * 8;
                 if byte_off >= slot_bytes {
                     break;
                 }
@@ -1114,32 +1183,19 @@ pub mod rlwe_pir {
         out
     }
 
+    /// Centered binomial `CBD(STREAM_CBD_ETA)` sample: popcount difference of two `eta`-bit strings.
     #[inline]
     fn sample_cbd(rng: &mut Xof) -> i64 {
         let mut acc = 0i64;
         let mut rem = STREAM_CBD_ETA;
-        while rem >= 64 {
-            let mut ba = [0u8; 8];
-            let mut bb = [0u8; 8];
-            rng.bytes(&mut ba);
-            rng.bytes(&mut bb);
-            acc += u64::from_le_bytes(ba).count_ones() as i64
-                - u64::from_le_bytes(bb).count_ones() as i64;
-            rem -= 64;
-        }
-        if rem > 0 {
-            let m = (1u64 << rem) - 1;
-            let mut bx = [0u8; 8];
-            rng.bytes(&mut bx);
-            let x = u64::from_le_bytes(bx);
-            if rem <= 32 {
-                acc += (x & m).count_ones() as i64 - ((x >> rem) & m).count_ones() as i64;
-            } else {
-                let mut by = [0u8; 8];
-                rng.bytes(&mut by);
-                let y = u64::from_le_bytes(by);
-                acc += (x & m).count_ones() as i64 - (y & m).count_ones() as i64;
-            }
+        let mut b = [0u8; 16];
+        while rem > 0 {
+            rng.bytes(&mut b);
+            let x = u64::from_le_bytes(b[..8].try_into().expect("8 bytes"));
+            let y = u64::from_le_bytes(b[8..].try_into().expect("8 bytes"));
+            let m = if rem >= 64 { u64::MAX } else { (1u64 << rem) - 1 };
+            acc += (x & m).count_ones() as i64 - (y & m).count_ones() as i64;
+            rem = rem.saturating_sub(64);
         }
         acc
     }
@@ -1151,18 +1207,17 @@ pub mod rlwe_pir {
         }
     }
 
-    /// Encode `Board` bytes into centered `i32` `u16` limbs (`[-32768, 32767]`), `n_slots x n_cols`.
-    fn board_to_centered_u16(board: &Board) -> (Vec<i32>, usize) {
+    /// Encode `Board` bytes into centered `i16` `u16` limbs (`[-32768, 32767]`), `n_slots x n_cols`.
+    fn board_to_centered_u16(board: &Board) -> (Vec<i16>, usize) {
         let n_cols = board.slot_bytes().div_ceil(2);
-        let mut mat = vec![0i32; board.n_slots() * n_cols];
+        let mut mat = vec![0i16; board.n_slots() * n_cols];
         for r in 0..board.n_slots() {
             let s = board.slot(r);
             let row = &mut mat[r * n_cols..(r + 1) * n_cols];
             for c in 0..n_cols {
                 let lo = s[2 * c];
                 let hi = if 2 * c + 1 < s.len() { s[2 * c + 1] } else { 0 };
-                let val = u16::from_le_bytes([lo, hi]);
-                row[c] = val as i32 - 32768;
+                row[c] = (u16::from_le_bytes([lo, hi]) ^ 0x8000) as i16;
             }
         }
         (mat, n_cols)
@@ -1300,11 +1355,106 @@ pub mod rlwe_pir {
         }
     }
 
+    /// Per-block key-switch chain representation.
+    ///
+    /// - [`Self::UnrolledTables`] stores `D_hat_{k,l}[j_k(r)]` at `[r][k][l]` (`2 * n * m * ell * 8 B`,
+    ///   `256 MiB`/block at `n = 2048`): answers queries in ~6 ms via one parallel MAC pass + one INTT.
+    /// - [`Self::OnTheFlyHorner`] retains only the compact Horner inputs `wp`/`wm` (`32 MiB`/block at
+    ///   `n = 2048`, 8x smaller RAM) and evaluates the key-switch chain on the fly during `answer()`
+    ///   with bit-identical output, for memory-constrained callers or retained older epochs.
+    enum BlockChainState {
+        UnrolledTables { plus: Vec<u64>, minus: Vec<u64> },
+        OnTheFlyHorner { wp: Vec<Vec<u64>>, wm: Vec<Vec<u64>> },
+    }
+
+    /// One output block's frozen key-switch chains plus its public epoch hint `(a1, a2)`.
+    ///
+    /// The Horner chain `c0 <- INTT(sum_l kb_l . D_{k,l}) + tau_5(c0)` (`k = m-1 .. 0`) only depends on the
+    /// client through the key-switch key `kb`: the digit polynomials `D_{k,l}` come from the public `c1`
+    /// chain, which is fixed per epoch. Unrolling gives
+    /// `NTT(c0)[r] = sum_k sum_l kb_hat_l[j_k(r)] * D_hat_{k,l}[j_k(r)]`, with `j_k(r)` the NTT slot that
+    /// `tau_5^k` moves onto slot `r`.
     struct PrecomputedBlock {
-        wp: Vec<Vec<u64>>,
-        wm: Vec<Vec<u64>>,
+        chains: BlockChainState,
         a1: Vec<u64>,
         a2: Vec<u64>,
+    }
+
+    /// NTT slot index of the evaluation point `psi^u` (`u` odd): `NTT(a)[r] = a(psi^{2r + 1})`.
+    #[inline(always)]
+    fn slot_of_odd(u: usize) -> usize {
+        u >> 1
+    }
+
+    /// Exact `y = b^T D mod Q_STREAM` for `|b_r| <= Q_STREAM / 2` and the row-major `i16` board `D`.
+    ///
+    /// Each `b` splits as `hi * 2^28 + lo` with `0 <= lo < 2^28` and `|hi| <= 2^29`, so every `i16`
+    /// product is below `2^44` in magnitude and a block of `<= 2^18` rows sums in `i64` without overflow;
+    /// blocks are combined in `i128`. Rows stream contiguously, one row block per task.
+    fn gemv_exact(b: &[i64], db: &[i16], n_cols: usize) -> Vec<u64> {
+        const GEMV_MAX_BLOCK_ROWS: usize = 1 << 18;
+        debug_assert_eq!(b.len() * n_cols, db.len());
+        let block_rows = b
+            .len()
+            .div_ceil(4 * rayon::current_num_threads())
+            .clamp(64, GEMV_MAX_BLOCK_ROWS);
+        b.par_chunks(block_rows)
+            .zip(db.par_chunks(block_rows * n_cols))
+            .map(|(b_rows, d_rows)| {
+                let mut lo_acc = vec![0i64; n_cols];
+                let mut hi_acc = vec![0i64; n_cols];
+                for (&bv, row) in b_rows.iter().zip(d_rows.chunks_exact(n_cols)) {
+                    let lo = bv & ((1 << 28) - 1);
+                    let hi = bv >> 28;
+                    for ((l, h), &d) in lo_acc.iter_mut().zip(hi_acc.iter_mut()).zip(row) {
+                        *l += lo * d as i64;
+                        *h += hi * d as i64;
+                    }
+                }
+                lo_acc
+                    .iter()
+                    .zip(&hi_acc)
+                    .map(|(&l, &h)| ((h as i128) << 28) + l as i128)
+                    .collect::<Vec<i128>>()
+            })
+            .reduce(
+                || vec![0i128; n_cols],
+                |mut acc, part| {
+                    for (x, y) in acc.iter_mut().zip(part) {
+                        *x += y;
+                    }
+                    acc
+                },
+            )
+            .into_iter()
+            .map(res_q)
+            .collect()
+    }
+
+    /// Slot `r` of `NTT(c0)` for one unrolled key-switch chain: `sum_k sum_l kb_hat_l[j_k(r)] * row[k][l]`
+    /// where `j_k(r) = slot(5^k (2r + 1) mod 2n)`, `row` is the chain table's `[k][l]` slice for `r`, and
+    /// `kb_t` is the key-switch key in NTT form transposed to `[slot][l]`. Products are `< 2^116`; folding
+    /// mod `Q_STREAM` every `2^10 / ell` steps keeps the `u128` running sum below `2^127`.
+    #[inline]
+    fn unrolled_chain_slot(row: &[u64], kb_t: &[u64], r: usize, n: usize, m: usize, ell: usize) -> u64 {
+        let fold_every = ((1usize << 10) / ell.max(1)).max(1);
+        let mask = 2 * n - 1;
+        let q = Q_STREAM as u128;
+        let mut acc = 0u128;
+        let mut u = 2 * r + 1;
+        for k in 0..m {
+            let j = slot_of_odd(u);
+            let kb = &kb_t[j * ell..(j + 1) * ell];
+            let e = &row[k * ell..(k + 1) * ell];
+            for l in 0..ell {
+                acc += kb[l] as u128 * e[l] as u128;
+            }
+            if (k + 1) % fold_every == 0 {
+                acc %= q;
+            }
+            u = (u * 5) & mask;
+        }
+        (acc % q) as u64
     }
 
     /// Single-server `StreamReinsPIRe-PIR` server for one immutable frozen epoch board.
@@ -1318,22 +1468,46 @@ pub mod rlwe_pir {
         params: StreamParams,
         seed: [u8; 32],
         board_digest: [u8; 32],
-        /// Centered `u16` board matrix (`n_slots x n_cols`, values in `[-32768, 32767]`).
-        db_cols: Vec<i32>,
-        ksk_a_plus_hat: Vec<Vec<u64>>,
-        ksk_a_minus_hat: Vec<Vec<u64>>,
+        /// Centered `u16` board matrix (`n_slots x n_cols` row-major, values in `[-32768, 32767]`).
+        db_cols: Vec<i16>,
+        /// Retained only when at least one block uses [`BlockChainState::OnTheFlyHorner`].
+        ksk_a_hat: Option<(Vec<Vec<u64>>, Vec<Vec<u64>>)>,
         blocks: Vec<PrecomputedBlock>,
         ntt: Arc<Ntt58>,
     }
 
     impl StreamReinsPirePirServer {
-        /// Build a `StreamReinsPIRe-PIR` server and its compact epoch hint `(A_1, A_2)` for a frozen board.
+        /// Exact RAM cost in bytes of one unrolled NTT-form precomputed output block for `params`
+        /// (`2 * n * chain_len * ell * 8 B`, i.e. `256 MiB` per 2048-column block at `n = 2048`).
+        pub fn precomputed_table_bytes_per_block(params: StreamParams) -> usize {
+            2 * params.n * params.chain_len() * params.ell * std::mem::size_of::<u64>()
+        }
+
+        /// Build a `StreamReinsPIRe-PIR` server and its compact epoch hint `(A_1, A_2)` for a frozen board,
+        /// precomputing unrolled NTT tables for all output blocks.
         /// Uses [`StreamReinsPireProfile::Everyday80`] (`n = 2048`, `29.0 KiB` hint for `4 KiB` slots)
         /// or any caller-specified [`StreamParams`].
+        ///
+        /// Memory-constrained callers or multi-epoch retention policies can bound or disable the
+        /// `256 MiB/block` unrolled tables via [`Self::new_with_max_precomputed_blocks`].
         pub fn new(
             board: &Board,
             seed: [u8; 32],
             params: StreamParams,
+        ) -> Result<(Self, StreamRlweHint), DeadDropError> {
+            Self::new_with_max_precomputed_blocks(board, seed, params, usize::MAX)
+        }
+
+        /// Build a `StreamReinsPIRe-PIR` server precomputing unrolled NTT tables for at most
+        /// `max_precomputed_blocks` output blocks (pass `0` to opt out completely).
+        ///
+        /// Any remaining blocks evaluate the exact same Horner key-switch chain on the fly during
+        /// [`Self::answer`], yielding bit-identical hints and answers at 8x lower per-block memory.
+        pub fn new_with_max_precomputed_blocks(
+            board: &Board,
+            seed: [u8; 32],
+            params: StreamParams,
+            max_precomputed_blocks: usize,
         ) -> Result<(Self, StreamRlweHint), DeadDropError> {
             if !params.executable() {
                 return Err(DeadDropError::BadParams("StreamParams must use 58-bit Q_STREAM"));
@@ -1451,16 +1625,32 @@ pub mod rlwe_pir {
                     .into_iter()
                     .unzip();
 
-                // 3. Evaluate public Horner chains once to obtain epoch hint (A_1, A_2).
-                let (a1, a2) = rayon::join(
-                    || Self::run_chain_public(&ntt, &params, &wp, &ksk_a_plus_hat),
-                    || Self::run_chain_public(&ntt, &params, &wm, &ksk_a_minus_hat),
-                );
+                // 3. Evaluate the public Horner chains once: epoch hint (A_1, A_2), plus unrolled
+                //    NTT-form digit tables for blocks within `max_precomputed_blocks` (or compact
+                //    on-the-fly Horner fallback beyond the cap).
+                let (a1, a2, chains) = if jb < max_precomputed_blocks {
+                    let ((a1, plus), (a2, minus)) = rayon::join(
+                        || Self::precompute_chain(&ntt, &params, &wp, &ksk_a_plus_hat),
+                        || Self::precompute_chain(&ntt, &params, &wm, &ksk_a_minus_hat),
+                    );
+                    (a1, a2, BlockChainState::UnrolledTables { plus, minus })
+                } else {
+                    let (a1, a2) = rayon::join(
+                        || Self::run_chain_public(&ntt, &params, &wp, &ksk_a_plus_hat),
+                        || Self::run_chain_public(&ntt, &params, &wm, &ksk_a_minus_hat),
+                    );
+                    (a1, a2, BlockChainState::OnTheFlyHorner { wp, wm })
+                };
                 a1_all.push(a1.clone());
                 a2_all.push(a2.clone());
-                blocks.push(PrecomputedBlock { wp, wm, a1, a2 });
+                blocks.push(PrecomputedBlock { chains, a1, a2 });
             }
 
+            let ksk_a_hat = if out_blocks > max_precomputed_blocks {
+                Some((ksk_a_plus_hat, ksk_a_minus_hat))
+            } else {
+                None
+            };
             let board_digest = board.digest();
             let hint = StreamRlweHint {
                 epoch: board.epoch(),
@@ -1483,37 +1673,34 @@ pub mod rlwe_pir {
                 seed,
                 board_digest,
                 db_cols,
-                ksk_a_plus_hat,
-                ksk_a_minus_hat,
+                ksk_a_hat,
                 blocks,
                 ntt,
             };
             Ok((srv, hint))
         }
 
+        /// Run the public `c1` Horner chain over `w_k` without allocating the unrolled NTT table.
         fn run_chain_public(
             ntt: &Ntt58,
             p: &StreamParams,
             w_k: &[Vec<u64>],
             ksk_a_hat: &[Vec<u64>],
         ) -> Vec<u64> {
-            let (n, m) = (p.n, p.chain_len());
+            let (n, m, ell) = (p.n, p.chain_len(), p.ell);
             let mut c1 = vec![0u64; n];
-            let mut d_hats = vec![vec![0u64; n]; p.ell];
+            let mut d_hats = vec![vec![0u64; n]; ell];
             let mut acc = vec![0u64; n];
             for k in (0..m).rev() {
                 let c1p = tau(5, &c1);
-                for d_hat in &mut d_hats {
-                    d_hat.fill(0);
-                }
                 for (coeff_idx, &v) in c1p.iter().enumerate() {
-                    let digs = decompose(v, p.z_bits, p.ell);
-                    for l in 0..p.ell {
+                    let digs = decompose(v, p.z_bits, ell);
+                    for l in 0..ell {
                         d_hats[l][coeff_idx] = res_q(digs[l] as i128);
                     }
                 }
                 acc.fill(0);
-                for l in 0..p.ell {
+                for l in 0..ell {
                     ntt.fwd(&mut d_hats[l]);
                     let ka = &ksk_a_hat[l];
                     let dh = &d_hats[l];
@@ -1528,6 +1715,7 @@ pub mod rlwe_pir {
             c1
         }
 
+        /// On-the-fly Horner key-switch chain fallback for blocks outside `max_precomputed_blocks`.
         fn run_chain_with_ksk(
             ntt: &Ntt58,
             p: &StreamParams,
@@ -1535,26 +1723,23 @@ pub mod rlwe_pir {
             ksk_a_hat: &[Vec<u64>],
             ksk_b_hat: &[Vec<u64>],
         ) -> Vec<u64> {
-            let (n, m) = (p.n, p.chain_len());
+            let (n, m, ell) = (p.n, p.chain_len(), p.ell);
             let mut c0 = vec![0u64; n];
             let mut c1 = vec![0u64; n];
-            let mut d_hats = vec![vec![0u64; n]; p.ell];
+            let mut d_hats = vec![vec![0u64; n]; ell];
             let mut acc1 = vec![0u64; n];
             let mut acc0 = vec![0u64; n];
             for k in (0..m).rev() {
                 let c1p = tau(5, &c1);
-                for d_hat in &mut d_hats {
-                    d_hat.fill(0);
-                }
                 for (coeff_idx, &v) in c1p.iter().enumerate() {
-                    let digs = decompose(v, p.z_bits, p.ell);
-                    for l in 0..p.ell {
+                    let digs = decompose(v, p.z_bits, ell);
+                    for l in 0..ell {
                         d_hats[l][coeff_idx] = res_q(digs[l] as i128);
                     }
                 }
                 acc1.fill(0);
                 acc0.fill(0);
-                for l in 0..p.ell {
+                for l in 0..ell {
                     ntt.fwd(&mut d_hats[l]);
                     let ka = &ksk_a_hat[l];
                     let kb = &ksk_b_hat[l];
@@ -1574,6 +1759,55 @@ pub mod rlwe_pir {
                 c0.copy_from_slice(&acc0);
             }
             c0
+        }
+
+        /// Run the public `c1` Horner chain over `w_k`, returning its final value (the hint mask) and the
+        /// `[r][k][l]` table of NTT-form gadget digits permuted onto the slot each step lands on.
+        fn precompute_chain(
+            ntt: &Ntt58,
+            p: &StreamParams,
+            w_k: &[Vec<u64>],
+            ksk_a_hat: &[Vec<u64>],
+        ) -> (Vec<u64>, Vec<u64>) {
+            let (n, m, ell) = (p.n, p.chain_len(), p.ell);
+            let mask = 2 * n - 1;
+            let mut pow5 = vec![1usize; m];
+            for k in 1..m {
+                pow5[k] = (pow5[k - 1] * 5) & mask;
+            }
+            let mut table = vec![0u64; n * m * ell];
+            let mut c1 = vec![0u64; n];
+            let mut d_hats = vec![vec![0u64; n]; ell];
+            let mut acc = vec![0u64; n];
+            for k in (0..m).rev() {
+                let c1p = tau(5, &c1);
+                for (coeff_idx, &v) in c1p.iter().enumerate() {
+                    let digs = decompose(v, p.z_bits, ell);
+                    for l in 0..ell {
+                        d_hats[l][coeff_idx] = res_q(digs[l] as i128);
+                    }
+                }
+                acc.fill(0);
+                for l in 0..ell {
+                    ntt.fwd(&mut d_hats[l]);
+                    let ka = &ksk_a_hat[l];
+                    let dh = &d_hats[l];
+                    for r in 0..n {
+                        acc[r] = addq(acc[r], mulq(ka[r], dh[r]));
+                    }
+                }
+                for r in 0..n {
+                    let j = slot_of_odd(((2 * r + 1) * pow5[k]) & mask);
+                    let dst = &mut table[(r * m + k) * ell..(r * m + k + 1) * ell];
+                    for l in 0..ell {
+                        dst[l] = d_hats[l][j];
+                    }
+                }
+                ntt.inv(&mut acc);
+                add_poly(&mut acc, &w_k[k]);
+                c1.copy_from_slice(&acc);
+            }
+            (c1, table)
         }
 
         pub fn hint(&self) -> StreamRlweHint {
@@ -1599,6 +1833,32 @@ pub mod rlwe_pir {
             self.params
         }
 
+        /// Number of output blocks holding unrolled NTT tables.
+        pub fn precomputed_block_count(&self) -> usize {
+            self.blocks
+                .iter()
+                .filter(|b| matches!(b.chains, BlockChainState::UnrolledTables { .. }))
+                .count()
+        }
+
+        /// Total number of output blocks (`ceil(n_cols / n)`).
+        pub fn total_block_count(&self) -> usize {
+            self.blocks.len()
+        }
+
+        /// Current RAM footprint in bytes of all unrolled NTT tables retained by this server.
+        pub fn precomputed_table_bytes(&self) -> usize {
+            self.blocks
+                .iter()
+                .map(|b| match &b.chains {
+                    BlockChainState::UnrolledTables { plus, minus } => {
+                        (plus.len() + minus.len()) * std::mem::size_of::<u64>()
+                    }
+                    BlockChainState::OnTheFlyHorner { .. } => 0,
+                })
+                .sum()
+        }
+
         /// Answer one single-server `StreamReinsPIRe-PIR` query (`query`, `ksk`), returning canonical
         /// 58-bit `b*` residues (`n_cols` elements mod `Q_STREAM`).
         pub fn answer(
@@ -1621,62 +1881,78 @@ pub mod rlwe_pir {
                 return Err(DeadDropError::BadParams("malformed StreamReinsPIRe-PIR KskUpload"));
             }
 
-            // 1. Scan Y = B_in * D mod Q_STREAM (exact i128 GEMV, zero overflow for M <= 2^20).
-            let y: Vec<u64> = (0..self.n_cols)
-                .into_par_iter()
-                .map(|c| {
-                    let mut sum = 0i128;
-                    for r in 0..self.n_slots {
-                        sum += (query.b[r] as i128) * (self.db_cols[r * self.n_cols + c] as i128);
+            let (n, m, ell) = (p.n, p.chain_len(), p.ell);
+
+            // 1. Y = B_in * D mod Q_STREAM.
+            let mut b_star = gemv_exact(&query.b, &self.db_cols, self.n_cols);
+
+            // 2. Client key-switch keys in NTT form.
+            let kb_hats: Vec<(Vec<u64>, Vec<u64>)> = ksk
+                .b
+                .par_iter()
+                .map(|poly| {
+                    let mut plus = poly.clone();
+                    self.ntt.fwd(&mut plus);
+                    let mut minus = tau(2 * n - 1, poly);
+                    self.ntt.fwd(&mut minus);
+                    (plus, minus)
+                })
+                .collect();
+
+            // Transpose to `[slot][l]` only if any block uses unrolled tables.
+            let transposed_kb = if self.precomputed_block_count() > 0 {
+                let mut kb_plus = vec![0u64; n * ell];
+                let mut kb_minus = vec![0u64; n * ell];
+                for (l, (hp, hm)) in kb_hats.iter().enumerate() {
+                    for j in 0..n {
+                        kb_plus[j * ell + l] = hp[j];
+                        kb_minus[j * ell + l] = hm[j];
                     }
-                    res_q(sum)
-                })
-                .collect();
+                }
+                Some((kb_plus, kb_minus))
+            } else {
+                None
+            };
 
-            // 2. Compute client key-switched packing masks c0^+ + c0^- per block.
-            let ksk_b_plus_hat: Vec<Vec<u64>> = ksk
-                .b
-                .iter()
-                .map(|poly| {
-                    let mut v = poly.clone();
-                    self.ntt.fwd(&mut v);
-                    v
-                })
-                .collect();
-            let ksk_b_minus_hat: Vec<Vec<u64>> = ksk
-                .b
-                .iter()
-                .map(|poly| {
-                    let mut v = tau(2 * p.n - 1, poly);
-                    self.ntt.fwd(&mut v);
-                    v
-                })
-                .collect();
+            // Separate `(kb_plus_hat, kb_minus_hat)` slices only if any block uses on-the-fly Horner.
+            let horner_kb = if self.ksk_a_hat.is_some() {
+                let (kp, km): (Vec<Vec<u64>>, Vec<Vec<u64>>) = kb_hats.into_iter().unzip();
+                Some((kp, km))
+            } else {
+                None
+            };
 
-            let mut b_star = y;
+            // 3. Evaluate key-switch packing chains per output block (unrolled table or on-the-fly Horner).
+            let row_len = m * ell;
             for (jb, blk) in self.blocks.iter().enumerate() {
-                let (c0_p, c0_m) = rayon::join(
-                    || {
-                        Self::run_chain_with_ksk(
-                            &self.ntt,
-                            p,
-                            &blk.wp,
-                            &self.ksk_a_plus_hat,
-                            &ksk_b_plus_hat,
+                let (c0_p, c0_m) = match &blk.chains {
+                    BlockChainState::UnrolledTables { plus, minus } => {
+                        let (kb_plus, kb_minus) = transposed_kb.as_ref().expect("transposed kb");
+                        let (mut c0_p, mut c0_m): (Vec<u64>, Vec<u64>) = (0..n)
+                            .into_par_iter()
+                            .with_min_len(8)
+                            .map(|r| {
+                                let rows = r * row_len..(r + 1) * row_len;
+                                (
+                                    unrolled_chain_slot(&plus[rows.clone()], kb_plus, r, n, m, ell),
+                                    unrolled_chain_slot(&minus[rows], kb_minus, r, n, m, ell),
+                                )
+                            })
+                            .unzip();
+                        rayon::join(|| self.ntt.inv(&mut c0_p), || self.ntt.inv(&mut c0_m));
+                        (c0_p, c0_m)
+                    }
+                    BlockChainState::OnTheFlyHorner { wp, wm } => {
+                        let (ka_p, ka_m) = self.ksk_a_hat.as_ref().expect("ksk_a_hat");
+                        let (kb_p, kb_m) = horner_kb.as_ref().expect("horner kb");
+                        rayon::join(
+                            || Self::run_chain_with_ksk(&self.ntt, p, wp, ka_p, kb_p),
+                            || Self::run_chain_with_ksk(&self.ntt, p, wm, ka_m, kb_m),
                         )
-                    },
-                    || {
-                        Self::run_chain_with_ksk(
-                            &self.ntt,
-                            p,
-                            &blk.wm,
-                            &self.ksk_a_minus_hat,
-                            &ksk_b_minus_hat,
-                        )
-                    },
-                );
-                let base = jb * p.n;
-                let live = (self.n_cols - base).min(p.n);
+                    }
+                };
+                let base = jb * n;
+                let live = (self.n_cols - base).min(n);
                 for c in 0..live {
                     b_star[base + c] = addq(b_star[base + c], addq(c0_p[c], c0_m[c]));
                 }
@@ -1865,12 +2141,18 @@ pub mod rlwe_pir {
         h.update(&(slot as u64).to_le_bytes());
         let mut xof = h.finalize_xof();
         let mut out = Vec::with_capacity(n);
-        let mut buf = [0u8; 8];
+        // Read exactly as many 8-byte candidates as are still missing per `fill`, so BLAKE3 emits many
+        // XOF blocks per SIMD call. The candidate stream, and so the rejection-sampled output, is the
+        // same as reading one candidate at a time.
+        let mut buf = vec![0u8; 8 * n];
         while out.len() < n {
-            xof.fill(&mut buf);
-            let v = u64::from_le_bytes(buf) & STREAM_M58;
-            if v < Q_STREAM {
-                out.push(v);
+            let bytes = &mut buf[..8 * (n - out.len())];
+            xof.fill(bytes);
+            for c in bytes.chunks_exact(8) {
+                let v = u64::from_le_bytes(c.try_into().expect("8-byte chunk")) & STREAM_M58;
+                if v < Q_STREAM {
+                    out.push(v);
+                }
             }
         }
         out
@@ -1942,33 +2224,50 @@ pub mod rlwe_pir {
                 .map(|j| expand_packed_a(&query.a_seed, j, self.n))
                 .collect();
 
-            let (a_out, b_out): (Vec<Vec<u64>>, Vec<Vec<u64>>) = (0..self.polys_per_slot)
+            // Each task owns a `PACKED_COEFF_CHUNK`-coefficient stripe of one output polynomial and streams
+            // all `M` slots through it, so a `4 KiB` board (one polynomial per slot) still uses every core.
+            // Products are `< 2^116`; reducing every `1024` slots keeps the `u128` sums below `2^127`.
+            const PACKED_COEFF_CHUNK: usize = 32;
+            let n = self.n;
+            let chunks_per_poly = n.div_ceil(PACKED_COEFF_CHUNK);
+            let q = Q_STREAM as u128;
+            let stripes: Vec<(Vec<u64>, Vec<u64>)> = (0..self.polys_per_slot * chunks_per_poly)
                 .into_par_iter()
-                .map(|l| {
-                    let mut acc_a = vec![0u128; self.n];
-                    let mut acc_b = vec![0u128; self.n];
+                .map(|task| {
+                    let (l, k0) = (task / chunks_per_poly, (task % chunks_per_poly) * PACKED_COEFF_CHUNK);
+                    let k1 = (k0 + PACKED_COEFF_CHUNK).min(n);
+                    let mut acc_a = [0u128; PACKED_COEFF_CHUNK];
+                    let mut acc_b = [0u128; PACKED_COEFF_CHUNK];
                     for j in 0..self.n_slots {
-                        let d = &self.db_ntt[j * self.polys_per_slot + l];
-                        let qa = &q_a[j];
-                        let qb = &query.b_ntt[j];
-                        for k in 0..self.n {
+                        let d = &self.db_ntt[j * self.polys_per_slot + l][k0..k1];
+                        let qa = &q_a[j][k0..k1];
+                        let qb = &query.b_ntt[j][k0..k1];
+                        for k in 0..k1 - k0 {
                             acc_a[k] += qa[k] as u128 * d[k] as u128;
                             acc_b[k] += qb[k] as u128 * d[k] as u128;
                         }
                         if (j & 1023) == 1023 {
-                            for k in 0..self.n {
-                                acc_a[k] %= Q_STREAM as u128;
-                                acc_b[k] %= Q_STREAM as u128;
+                            for k in 0..k1 - k0 {
+                                acc_a[k] %= q;
+                                acc_b[k] %= q;
                             }
                         }
                     }
-                    let mut oa: Vec<u64> = acc_a.into_iter().map(|v| (v % Q_STREAM as u128) as u64).collect();
-                    let mut ob: Vec<u64> = acc_b.into_iter().map(|v| (v % Q_STREAM as u128) as u64).collect();
-                    self.ntt.inv(&mut oa);
-                    self.ntt.inv(&mut ob);
-                    (oa, ob)
+                    (
+                        acc_a[..k1 - k0].iter().map(|&v| (v % q) as u64).collect(),
+                        acc_b[..k1 - k0].iter().map(|&v| (v % q) as u64).collect(),
+                    )
+                })
+                .collect();
+            let (mut a_out, mut b_out): (Vec<Vec<u64>>, Vec<Vec<u64>>) = stripes
+                .chunks(chunks_per_poly)
+                .map(|poly| {
+                    let a: Vec<u64> = poly.iter().flat_map(|(sa, _)| sa.iter().copied()).collect();
+                    let b: Vec<u64> = poly.iter().flat_map(|(_, sb)| sb.iter().copied()).collect();
+                    (a, b)
                 })
                 .unzip();
+            a_out.par_iter_mut().chain(b_out.par_iter_mut()).for_each(|v| self.ntt.inv(v));
 
             Ok(PackedRlweAnswer { a_out, b_out })
         }
@@ -2087,6 +2386,179 @@ pub mod rlwe_pir {
         let ans = server.answer(&q)?;
         let raw = client.recover(&st, &ans)?;
         open_slot(&raw, receipt)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn rand_poly(x: &mut Xof, n: usize) -> Vec<u64> {
+            (0..n).map(|_| x.below(Q_STREAM)).collect()
+        }
+
+        /// Step-by-step Horner key-switch chain: per step, `ell` forward NTTs of the gadget digits of
+        /// `tau_5(c1)`, then `c1 <- INTT(sum ka_l . D_l) + w_k` and `c0 <- INTT(sum kb_l . D_l) + tau_5(c0)`.
+        /// Returns `(c0, c1)`.
+        fn horner_reference(
+            ntt: &Ntt58,
+            p: &StreamParams,
+            w_k: &[Vec<u64>],
+            ksk_a_hat: &[Vec<u64>],
+            ksk_b_hat: &[Vec<u64>],
+        ) -> (Vec<u64>, Vec<u64>) {
+            let (n, m) = (p.n, p.chain_len());
+            let (mut c0, mut c1) = (vec![0u64; n], vec![0u64; n]);
+            for k in (0..m).rev() {
+                let c1p = tau(5, &c1);
+                let mut d_hats = vec![vec![0u64; n]; p.ell];
+                for (i, &v) in c1p.iter().enumerate() {
+                    for (l, d) in decompose(v, p.z_bits, p.ell).into_iter().enumerate() {
+                        d_hats[l][i] = res_q(d as i128);
+                    }
+                }
+                let (mut acc1, mut acc0) = (vec![0u64; n], vec![0u64; n]);
+                for l in 0..p.ell {
+                    ntt.fwd(&mut d_hats[l]);
+                    for r in 0..n {
+                        acc1[r] = addq(acc1[r], mulq(ksk_a_hat[l][r], d_hats[l][r]));
+                        acc0[r] = addq(acc0[r], mulq(ksk_b_hat[l][r], d_hats[l][r]));
+                    }
+                }
+                ntt.inv(&mut acc1);
+                add_poly(&mut acc1, &w_k[k]);
+                c1 = acc1;
+                ntt.inv(&mut acc0);
+                add_poly(&mut acc0, &tau(5, &c0));
+                c0 = acc0;
+            }
+            (c0, c1)
+        }
+
+        #[test]
+        fn tau5_is_the_slot_permutation_used_by_the_unrolled_chain() {
+            let mut x = Xof::new(&[b"tau5-slot-permutation"]);
+            for n in [16usize, 256, 2048] {
+                let ntt = Ntt58::for_degree(n);
+                let a = rand_poly(&mut x, n);
+                let mut a_hat = a.clone();
+                ntt.fwd(&mut a_hat);
+                let mut t_hat = tau(5, &a);
+                ntt.fwd(&mut t_hat);
+                for r in 0..n {
+                    assert_eq!(t_hat[r], a_hat[slot_of_odd((5 * (2 * r + 1)) & (2 * n - 1))], "n = {n}, r = {r}");
+                }
+            }
+        }
+
+        #[test]
+        fn unrolled_chain_tables_reproduce_the_horner_chain_exactly() {
+            let mut x = Xof::new(&[b"unrolled-chain-vs-horner"]);
+            for n in [16usize, 64, 256] {
+                let p = StreamParams::insecure_test(n);
+                let (m, ell) = (p.chain_len(), p.ell);
+                let ntt = Ntt58::for_degree(n);
+                let w_k: Vec<Vec<u64>> = (0..m).map(|_| rand_poly(&mut x, n)).collect();
+                let ksk_a_hat: Vec<Vec<u64>> = (0..ell).map(|_| rand_poly(&mut x, n)).collect();
+                let ksk_b_hat: Vec<Vec<u64>> = (0..ell).map(|_| rand_poly(&mut x, n)).collect();
+                let (c0_ref, c1_ref) = horner_reference(&ntt, &p, &w_k, &ksk_a_hat, &ksk_b_hat);
+
+                let (c1, table) = StreamReinsPirePirServer::precompute_chain(&ntt, &p, &w_k, &ksk_a_hat);
+                assert_eq!(c1, c1_ref, "public chain mask differs at n = {n}");
+                let mut kb_t = vec![0u64; n * ell];
+                for (l, poly) in ksk_b_hat.iter().enumerate() {
+                    for j in 0..n {
+                        kb_t[j * ell + l] = poly[j];
+                    }
+                }
+                let mut c0: Vec<u64> = (0..n)
+                    .map(|r| unrolled_chain_slot(&table[r * m * ell..(r + 1) * m * ell], &kb_t, r, n, m, ell))
+                    .collect();
+                ntt.inv(&mut c0);
+                assert_eq!(c0, c0_ref, "key-switched mask differs at n = {n}");
+            }
+        }
+
+        #[test]
+        fn split_gemv_is_exact_at_the_extremes() {
+            let mut x = Xof::new(&[b"split-gemv-extremes"]);
+            let half = (Q_STREAM / 2) as i64;
+            for (rows, n_cols) in [(1usize, 3usize), (70, 5), (1000, 17)] {
+                let b: Vec<i64> = (0..rows)
+                    .map(|r| match r % 4 {
+                        0 => half,
+                        1 => -half,
+                        _ => x.below(Q_STREAM) as i64 - half,
+                    })
+                    .collect();
+                let db: Vec<i16> = (0..rows * n_cols)
+                    .map(|i| match i % 3 {
+                        0 => i16::MIN,
+                        1 => i16::MAX,
+                        _ => x.below(65_536) as u16 as i16,
+                    })
+                    .collect();
+                let want: Vec<u64> = (0..n_cols)
+                    .map(|c| res_q((0..rows).map(|r| b[r] as i128 * db[r * n_cols + c] as i128).sum()))
+                    .collect();
+                assert_eq!(gemv_exact(&b, &db, n_cols), want, "rows = {rows}, cols = {n_cols}");
+            }
+        }
+
+        #[test]
+        fn max_precomputed_blocks_cap_and_opt_out_match_full_precompute_bit_for_bit() {
+            // Confirm 256 MiB/block exact sizing at Everyday80 (n = 2048, m = 1024, ell = 8).
+            assert_eq!(
+                StreamReinsPirePirServer::precomputed_table_bytes_per_block(
+                    StreamReinsPireProfile::Everyday80.params()
+                ),
+                256 * 1024 * 1024
+            );
+
+            // Multi-block test board: n = 32, slot_bytes = 256 -> n_cols = 128 -> 4 output blocks.
+            let mut x = Xof::new(&[b"max-precomputed-blocks-cap"]);
+            let mut board = Board::new(17, 40, 256).unwrap();
+            let mut posted = Vec::new();
+            for _ in 0..40 {
+                let mut msg = vec![0u8; board.max_payload()];
+                x.bytes(&mut msg);
+                let r = board.post(&msg).unwrap();
+                posted.push((msg, r));
+            }
+            let params = StreamParams::insecure_test(32);
+            let seed = stream_pir_seed(17, 40, 256);
+            let per_block = StreamReinsPirePirServer::precomputed_table_bytes_per_block(params);
+
+            let (srv_full, hint_full) = StreamReinsPirePirServer::new(&board, seed, params).unwrap();
+            let (srv_half, hint_half) =
+                StreamReinsPirePirServer::new_with_max_precomputed_blocks(&board, seed, params, 2).unwrap();
+            let (srv_zero, hint_zero) =
+                StreamReinsPirePirServer::new_with_max_precomputed_blocks(&board, seed, params, 0).unwrap();
+
+            assert_eq!(srv_full.total_block_count(), 4);
+            assert_eq!(srv_full.precomputed_block_count(), 4);
+            assert_eq!(srv_full.precomputed_table_bytes(), 4 * per_block);
+            assert_eq!(srv_half.precomputed_block_count(), 2);
+            assert_eq!(srv_half.precomputed_table_bytes(), 2 * per_block);
+            assert_eq!(srv_zero.precomputed_block_count(), 0);
+            assert_eq!(srv_zero.precomputed_table_bytes(), 0);
+
+            // Hints (A_1, A_2) must be bit-identical across all precomputation caps.
+            assert_eq!(hint_full.to_bytes(), hint_half.to_bytes());
+            assert_eq!(hint_full.to_bytes(), hint_zero.to_bytes());
+
+            // Answers must be bit-identical and recover the posted slot cleanly.
+            let cli = StreamReinsPirePirClient::new(hint_full);
+            let target = 27usize;
+            let (ksk, query, state) = cli.query(target, &mut x).unwrap();
+            let ans_full = srv_full.answer(&query, &ksk).unwrap();
+            let ans_half = srv_half.answer(&query, &ksk).unwrap();
+            let ans_zero = srv_zero.answer(&query, &ksk).unwrap();
+            assert_eq!(ans_full, ans_half);
+            assert_eq!(ans_full, ans_zero);
+
+            let recovered = open_slot(&cli.recover(&state, &ans_zero).unwrap(), &posted[target].1).unwrap();
+            assert_eq!(recovered, posted[target].0);
+        }
     }
 }
 
@@ -2455,8 +2927,8 @@ mod tests {
     }
 
     #[test]
-    fn dpf_xor_pir_batched_l2_tiled_and_sharded_m64_buckets() {
-        // Test non-power-of-two AND 4 KiB AND 24 KiB (> 8 KiB L2 tile!) multi-query batched recovery.
+    fn dpf_xor_pir_batched_and_sharded_m64_buckets() {
+        // Test non-power-of-two AND 4 KiB AND 24 KiB (several scan stripes) multi-query batched recovery.
         for (n, sb) in [(17usize, 64usize), (64, 4096), (64, 24_576)] {
             let (board, posted) = random_board(5, n, sb, &format!("dpf-{n}-{sb}"));
             let frozen = FrozenEpochBoard::freeze(board.clone());
@@ -2470,7 +2942,7 @@ mod tests {
                 assert_eq!(k0_test.wire_bytes(), 120);
             }
 
-            // Batch Q = 16 simultaneous cohort queries in ONE L2-tiled DRAM pass!
+            // Batch Q = 16 simultaneous cohort queries in ONE DRAM pass!
             let idxs: Vec<usize> = (0..16).map(|j| (j * 5 + 3) % n).collect();
             let mut ks0 = Vec::with_capacity(idxs.len());
             let mut ks1 = Vec::with_capacity(idxs.len());
@@ -2509,6 +2981,74 @@ mod tests {
         let a0 = sharded0.dpf_answer_frozen_batch(2, 3, &[k0]).unwrap();
         let a1 = sharded1.dpf_answer_frozen_batch(2, 3, &[k1]).unwrap();
         assert_eq!(open_slot(&xor_reconstruct(&a0[0], &a1[0]), &sr0.receipt).unwrap(), snap);
+    }
+
+    /// Per-node GGM expansion through [`DpfPrg::expand`], the definition `dpf_eval_all` must match.
+    fn dpf_eval_all_per_node(key: &DpfKey) -> Vec<u8> {
+        let prg = DpfPrg::new();
+        let n = 1usize << key.depth;
+        let mut cur = vec![(key.root_seed, key.root_t)];
+        for cw in &key.cws {
+            let mut next = Vec::with_capacity(2 * cur.len());
+            for &(s, t) in &cur {
+                let (mut sl, mut tl, mut sr, mut tr) = prg.expand(s);
+                if t == 1 {
+                    sl = xor16(&sl, &cw.scw);
+                    tl ^= cw.tcw_l;
+                    sr = xor16(&sr, &cw.scw);
+                    tr ^= cw.tcw_r;
+                }
+                next.push((sl, tl));
+                next.push((sr, tr));
+            }
+            cur = next;
+        }
+        let mut bits = vec![0u8; n.div_ceil(8)];
+        for (i, &(s, t)) in cur.iter().enumerate() {
+            bits[i / 8] |= ((s[1] & 1) ^ (t & key.final_cw)) << (i % 8);
+        }
+        bits
+    }
+
+    #[test]
+    fn batched_dpf_expansion_matches_per_node_expansion_and_is_a_point_function() {
+        let mut x = rng("dpf-batched-expansion");
+        for depth in 1..=13usize {
+            let n_slots = (1usize << depth) - (depth > 1) as usize;
+            for _ in 0..3 {
+                let idx = x.below(n_slots as u64) as usize;
+                let [k0, k1] = dpf_gen(n_slots, idx, &mut x).unwrap();
+                let (b0, b1) = (dpf_eval_all(&k0), dpf_eval_all(&k1));
+                assert_eq!(b0, dpf_eval_all_per_node(&k0), "party 0, depth {depth}");
+                assert_eq!(b1, dpf_eval_all_per_node(&k1), "party 1, depth {depth}");
+                for i in 0..(1usize << depth) {
+                    let bit = ((b0[i / 8] ^ b1[i / 8]) >> (i % 8)) & 1;
+                    assert_eq!(bit, (i == idx) as u8, "depth {depth}, index {idx}, position {i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dpf_scan_splits_rows_and_stripes_for_any_query_count() {
+        // 1024 x 4 KiB: one stripe at Q = 1 (row blocks only), several stripes and row blocks at Q = 3,
+        // and the minimum 64-word stripe at Q = 33.
+        let (board, posted) = random_board(8, 1024, 4096, "dpf-scan-split");
+        let frozen = FrozenEpochBoard::freeze(board);
+        let mut x = rng("dpf-scan-split-q");
+        for q in [1usize, 3, 33] {
+            let idxs: Vec<usize> = (0..q).map(|j| (j * 389 + 5) % 1024).collect();
+            let (mut ks0, mut ks1) = (Vec::new(), Vec::new());
+            for &idx in &idxs {
+                let [k0, k1] = dpf_gen(1024, idx, &mut x).unwrap();
+                ks0.push(k0);
+                ks1.push(k1);
+            }
+            let (a0, a1) = (frozen.dpf_answer_batch(&ks0).unwrap(), frozen.dpf_answer_batch(&ks1).unwrap());
+            for (qi, &idx) in idxs.iter().enumerate() {
+                assert_eq!(open_slot(&xor_reconstruct(&a0[qi], &a1[qi]), &posted[idx].1).unwrap(), posted[idx].0);
+            }
+        }
     }
 
     #[test]

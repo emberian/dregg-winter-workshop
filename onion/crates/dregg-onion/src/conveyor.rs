@@ -794,6 +794,9 @@ impl ConveyorMiddleBatcher {
                 self.current_tick_id = Some(tick_id);
                 self.cover_cursor = 0;
                 self.tick_seen.reset_tick();
+                // Frames accepted for an older tick that was never flushed must not leak into this one.
+                self.accepted.clear();
+                self.tamper_rejected = 0;
                 Ok(())
             }
         }
@@ -804,34 +807,26 @@ impl ConveyorMiddleBatcher {
         self.tamper_rejected += 1;
     }
 
-    /// Ingest one incoming forward packet from `R_1`. If `R_1` tampered with any bit, replayed a
-    /// slot, or sent a stale tick, the packet is silently discarded and accounted for so
-    /// `flush_tick` injects an `R_3`-valid cover frame.
+    /// Ingest one incoming forward packet from `R_1` for the tick opened by [`Self::begin_batch`].
+    /// If `R_1` tampered with any bit, replayed a slot, or sent a packet for any other tick, the
+    /// packet is silently discarded and accounted for so `flush_tick` injects an `R_3`-valid cover
+    /// frame. A packet's claimed `tick_id` never moves the batcher's tick: that field is not
+    /// authenticated until the hop AEAD verifies, so letting it advance the tick would let one
+    /// forged header mark every honest frame of the cohort stale.
     pub fn ingest(&mut self, mut pkt: ForwardPacket) -> Result<u32, HornetError> {
+        let cur = self.current_tick_id.unwrap_or(0);
+        if self.current_tick_id != Some(pkt.tick_id) {
+            self.tamper_rejected += 1;
+            let cur_u32 = cur.min(u32::MAX as u64) as u32;
+            return Err(HornetError::TickOutOfRange {
+                tick: pkt.tick_id,
+                t_start: cur_u32,
+                t_end: cur_u32.saturating_add(1),
+            });
+        }
         if self.accepted.len() >= self.batch_size {
             self.tamper_rejected += 1;
             return Err(HornetError::DuplicateSlotInTick);
-        }
-        match self.current_tick_id {
-            Some(cur) if pkt.tick_id < cur => {
-                self.tamper_rejected += 1;
-                let cur_u32 = cur.min(u32::MAX as u64) as u32;
-                return Err(HornetError::TickOutOfRange {
-                    tick: pkt.tick_id,
-                    t_start: cur_u32,
-                    t_end: cur_u32,
-                });
-            }
-            Some(cur) if pkt.tick_id > cur => {
-                self.current_tick_id = Some(pkt.tick_id);
-                self.cover_cursor = 0;
-                self.tick_seen.reset_tick();
-            }
-            None => {
-                self.current_tick_id = Some(pkt.tick_id);
-                self.cover_cursor = 0;
-            }
-            Some(_) => {}
         }
         match self
             .relay
@@ -1604,6 +1599,43 @@ mod tests {
         let cover = pack_cover_cell(CellClass::Small4KiB);
         assert_eq!(cover.len(), 4_096);
         assert_eq!(unpack_cell(CellClass::Small4KiB, &cover).unwrap(), None);
+    }
+
+    /// A packet's unauthenticated `tick_id` must not move the middle relay's tick: before this was
+    /// enforced, one forged far-future header made every honest frame of the open tick "stale" and
+    /// failed the tick's flush.
+    #[test]
+    fn middle_batcher_ignores_forged_future_tick_and_drops_unflushed_frames() {
+        let relays = [RelayNode::new(1), RelayNode::new(2), RelayNode::new(3)];
+        let circuit = ClientCircuit::setup(&relays, 77, 5, 100, 200).unwrap();
+        let class = CellClass::Small4KiB;
+        let pool = CoverCircuitPool::provision(&relays[2], 5, 100, 200, 77, 16, class).unwrap();
+        let mut batcher = ConveyorMiddleBatcher::new(relays[1].clone(), 4, pool);
+
+        let at_r2 = |tick: u64| {
+            let mut pkt = circuit.build_forward(tick, &pack_data_cell(class, b"hi").unwrap());
+            let mut seen = TickDedupSet::with_capacity(4);
+            relays[0].process_forward_in_place(&mut pkt, &mut seen).unwrap();
+            pkt
+        };
+
+        batcher.begin_batch(110).unwrap();
+        let mut forged = at_r2(110);
+        forged.tick_id = u64::MAX;
+        assert!(batcher.ingest(forged).is_err());
+        assert_eq!(batcher.current_tick_id(), Some(110));
+        batcher.ingest(at_r2(110)).unwrap();
+        let (frames, stats) = batcher.flush_tick(110).unwrap();
+        assert_eq!(frames.len(), 4);
+        assert_eq!((stats.real_accepted, stats.tamper_rejected, stats.cover_injected), (1, 1, 3));
+
+        // An accepted frame of tick 111 that is never flushed must not be emitted under tick 112.
+        batcher.begin_batch(111).unwrap();
+        batcher.ingest(at_r2(111)).unwrap();
+        batcher.begin_batch(112).unwrap();
+        let (frames, stats) = batcher.flush_tick(112).unwrap();
+        assert_eq!(stats.real_accepted, 0);
+        assert!(frames.iter().all(|f| f.tick_id == 112));
     }
 
     #[test]

@@ -1,0 +1,555 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+use super::*;
+
+use curve25519_dalek::constants::RISTRETTO_BASEPOINT_POINT;
+use curve25519_dalek::scalar::Scalar;
+use curve25519_dalek::traits::Identity;
+use rand::seq::index::sample;
+
+use crate::hornet::{
+    derive_worker_session_key_dh, HornetError, RelayNode, TickDedupSet, HOPS,
+};
+
+const T_START: u32 = 100;
+const T_END: u32 = 164;
+const TICK: u64 = 103;
+const WORKER_ID: u32 = 9_000;
+
+/// What a malicious relay does to the one cell it carries for a circuit.
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    /// Silently drops the cell.
+    Drop,
+    /// Replaces the cell with uniformly random junk of the right length.
+    Junk,
+    /// Flips one bit inside the shard body (a cell that still parses).
+    BitFlip,
+}
+
+struct Net {
+    relays: Vec<[RelayNode; HOPS]>,
+    circuits: Vec<ClientCircuit>,
+}
+
+fn net(n: usize) -> Net {
+    let mut relays = Vec::with_capacity(n);
+    let mut circuits = Vec::with_capacity(n);
+    for c in 0..n {
+        let base = 1 + 3 * c as u32;
+        let r = [
+            RelayNode::new(base),
+            RelayNode::new(base + 1),
+            RelayNode::new(base + 2),
+        ];
+        circuits.push(ClientCircuit::setup(&r, WORKER_ID, 40 + c as u32, T_START, T_END).unwrap());
+        relays.push(r);
+    }
+    Net { relays, circuits }
+}
+
+fn random_payload(len: usize) -> Vec<u8> {
+    let mut p = vec![0u8; len];
+    OsRng.fill_bytes(&mut p);
+    p
+}
+
+fn apply_fault(buf: &mut [u8], fault: Fault) {
+    match fault {
+        Fault::Drop => unreachable!("drops are handled by the router"),
+        Fault::Junk => OsRng.fill_bytes(buf),
+        // Cell byte 5 starts the cell message; past the 24 B shard header lies the sealed body.
+        Fault::BitFlip => buf[5 + SHARD_HEADER_LEN + 7] ^= 0x10,
+    }
+}
+
+/// Route one forward packet `R_1 -> R_2 -> R_3` with real per-hop AEAD processing; a fault at hop
+/// `h` is applied to the frame that hop forwards. Returns the exit cell delivered to the worker.
+fn route_forward(
+    relays: &[RelayNode; HOPS],
+    mut pkt: ForwardPacket,
+    fault: Option<(usize, Fault)>,
+    aead_rejects: &mut usize,
+) -> Option<Vec<u8>> {
+    for (h, relay) in relays.iter().enumerate() {
+        let mut seen = TickDedupSet::with_capacity(4);
+        match relay.process_forward_in_place(&mut pkt, &mut seen) {
+            Ok(_) => {}
+            Err(HornetError::ActiveTaggingRejected) => {
+                *aead_rejects += 1;
+                return None;
+            }
+            Err(e) => panic!("unexpected hop error {e:?}"),
+        }
+        match fault {
+            Some((fh, Fault::Drop)) if fh == h => return None,
+            Some((fh, f)) if fh == h => apply_fault(&mut pkt.payload, f),
+            _ => {}
+        }
+    }
+    Some(pkt.payload)
+}
+
+/// Route one backward packet `R_3 -> R_2 -> R_1` (no per-hop auth on the return path; the client's
+/// end-to-end SURB AEAD and the shard tag catch tampering).
+fn route_backward(
+    relays: &[RelayNode; HOPS],
+    mut pkt: BackwardPacket,
+    fault: Option<(usize, Fault)>,
+) -> Option<BackwardPacket> {
+    for h in (0..HOPS).rev() {
+        relays[h].process_backward_in_place(&mut pkt).ok()?;
+        match fault {
+            Some((fh, Fault::Drop)) if fh == h => return None,
+            Some((fh, f)) if fh == h => apply_fault(&mut pkt.payload, f),
+            _ => {}
+        }
+    }
+    Some(pkt)
+}
+
+#[test]
+fn gf256_tables_are_a_field() {
+    for a in 1..=255u8 {
+        assert_eq!(gf_mul(a, gf_inv(a)), 1, "inverse of {a}");
+        assert_eq!(gf_mul(a, 1), a);
+        assert_eq!(gf_mul(a, 0), 0);
+    }
+    // Distributivity spot-check against carry-less multiply mod 0x11d.
+    let clmul = |mut a: u8, mut b: u8| {
+        let mut r = 0u8;
+        while b != 0 {
+            if b & 1 != 0 {
+                r ^= a;
+            }
+            let hi = a & 0x80;
+            a <<= 1;
+            if hi != 0 {
+                a ^= 0x1d;
+            }
+            b >>= 1;
+        }
+        r
+    };
+    for a in 0..=255u8 {
+        for b in [0u8, 1, 2, 3, 0x53, 0x8e, 0xca, 0xff] {
+            assert_eq!(gf_mul(a, b), clmul(a, b));
+        }
+    }
+}
+
+#[test]
+fn every_k_subset_of_n_shards_reconstructs() {
+    let params = CodeParams::new(4, 3).unwrap();
+    let shard_len = 257;
+    let data = random_payload(4 * shard_len - 13);
+    let shards = rs_encode(params, &data, shard_len).unwrap();
+    let mut padded = data.clone();
+    padded.resize(4 * shard_len, 0);
+    let mut subsets = 0;
+    for mask in 0u32..(1 << 7) {
+        if mask.count_ones() != 4 {
+            continue;
+        }
+        let picked: Vec<(usize, &[u8])> = (0..7)
+            .filter(|i| mask & (1 << i) != 0)
+            .map(|i| (i, shards[i].as_slice()))
+            .collect();
+        assert_eq!(
+            rs_reconstruct(params, &picked, shard_len).unwrap(),
+            padded,
+            "subset {mask:07b}"
+        );
+        subsets += 1;
+    }
+    assert_eq!(subsets, 35);
+    let three: Vec<(usize, &[u8])> = (4..7).map(|i| (i, shards[i].as_slice())).collect();
+    assert_eq!(
+        rs_reconstruct(params, &three, shard_len),
+        Err(CodedError::InsufficientShards { have: 3, need: 4 })
+    );
+}
+
+/// A `37,120 B` 58-bit `StreamReinsPIRe` query on `4 KiB` cells: `k = 10` data + `m = 3` parity
+/// across 13 relay-disjoint circuits. For every hop position and every fault type, 3 malicious
+/// relays (one per victim circuit) cannot stop delivery within the single tick it was sent.
+#[test]
+fn stream_query_survives_m_malicious_relays_in_one_tick() {
+    let class = CellClass::Small4KiB;
+    let k = CodedMultiCircuitConveyor::data_shards_for(class, 37_120);
+    assert_eq!(k, 10);
+    let params = CodeParams::new(k, 3).unwrap();
+    let Net { relays, circuits } = net(params.n());
+    let worker_key = [0x42u8; 32];
+    let stripe_key = derive_stripe_key(&worker_key);
+    let conveyor = CodedMultiCircuitConveyor::new(circuits, params, class, worker_key).unwrap();
+    assert_eq!(conveyor.stripe_key(), &stripe_key);
+    let query = random_payload(37_120);
+
+    for hop in 0..HOPS {
+        for fault in [Fault::Drop, Fault::Junk, Fault::BitFlip] {
+            let tick = TICK + (hop * 3) as u64;
+            let packets = conveyor.emit_tick(tick, &query).unwrap();
+            assert_eq!(packets.len(), params.n());
+            assert!(packets
+                .iter()
+                .all(|p| p.tick_id == tick && p.payload.len() == class.payload_bytes()));
+
+            let bad: Vec<usize> = sample(&mut OsRng, params.n(), params.m()).into_vec();
+            let mut aead_rejects = 0;
+            let mut cells = Vec::new();
+            for (i, pkt) in packets.into_iter().enumerate() {
+                let f = bad.contains(&i).then_some((hop, fault));
+                if let Some(cell) = route_forward(&relays[i], pkt, f, &mut aead_rejects) {
+                    // Tampered exit cells go first so the decoder must actively reject them.
+                    if f.is_some() {
+                        cells.insert(0, cell);
+                    } else {
+                        cells.push(cell);
+                    }
+                }
+            }
+            // Tampering before the exit dies at the next hop's AEAD; exit tampering reaches the worker.
+            let tampered_mid_path = !matches!(fault, Fault::Drop) && hop < HOPS - 1;
+            assert_eq!(aead_rejects, if tampered_mid_path { params.m() } else { 0 });
+            let delivered_bad = if matches!(fault, Fault::Drop) || tampered_mid_path {
+                0
+            } else {
+                params.m()
+            };
+            assert_eq!(cells.len(), params.k() + delivered_bad);
+
+            let opened = open_coded_cells(class, &stripe_key, tick, &cells).unwrap();
+            assert_eq!(opened.payload, query, "hop {hop} fault {fault:?}");
+            assert_eq!(opened.authentic, params.k());
+            assert_eq!(opened.rejected, delivered_bad);
+        }
+    }
+}
+
+#[test]
+fn one_failure_beyond_m_is_reported_not_misdecoded() {
+    let class = CellClass::Small4KiB;
+    let params = CodeParams::new(3, 2).unwrap();
+    let Net { relays, circuits } = net(params.n());
+    let worker_key = [7u8; 32];
+    let stripe_key = derive_stripe_key(&worker_key);
+    let conveyor = CodedMultiCircuitConveyor::new(circuits, params, class, worker_key).unwrap();
+    let payload = random_payload(9_000);
+    let packets = conveyor.emit_tick(TICK, &payload).unwrap();
+    let mut aead_rejects = 0;
+    let cells: Vec<Vec<u8>> = packets
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, p)| {
+            let f = (i < 3).then_some((1, Fault::Junk));
+            route_forward(&relays[i], p, f, &mut aead_rejects)
+        })
+        .collect();
+    assert_eq!(aead_rejects, 3);
+    assert_eq!(
+        open_coded_cells(class, &stripe_key, TICK, &cells),
+        Err(CodedError::InsufficientShards { have: 2, need: 3 })
+    );
+}
+
+/// A `64 KiB` snapshot returned over `SURB-AHDR` replies: `k = 17` + `m = 2` across 19 circuits, with
+/// one backward relay dropping its reply and another rewriting its reply payload.
+#[test]
+fn snapshot_reply_survives_backward_droppers_and_tamperers() {
+    let class = CellClass::Small4KiB;
+    let k = 65_536usize.div_ceil(CodedMultiCircuitConveyor::reply_shard_capacity(class));
+    assert_eq!(k, 17);
+    let params = CodeParams::new(k, 2).unwrap();
+    let Net { relays, circuits } = net(params.n());
+    let worker_key = [0x99u8; 32];
+    let stripe_key = derive_stripe_key(&worker_key);
+    let conveyor = CodedMultiCircuitConveyor::new(circuits, params, class, worker_key).unwrap();
+    assert!(conveyor.max_reply_payload() >= 65_536);
+
+    let (envelopes, states) = conveyor.build_surbs(TICK);
+    let surbs: Vec<(SurbEnvelope, u32)> = envelopes
+        .into_iter()
+        .zip(conveyor.circuits())
+        .map(|(e, c)| (e, c.cohort_id))
+        .collect();
+    let snapshot = random_payload(65_536);
+    let replies = seal_coded_reply(class, &stripe_key, TICK, params, &surbs, &snapshot).unwrap();
+    assert!(replies
+        .iter()
+        .all(|r| r.payload.len() == class.payload_bytes()));
+
+    let arrived: Vec<Option<BackwardPacket>> = replies
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let fault = match i {
+                5 => Some((1, Fault::Drop)),
+                11 => Some((2, Fault::BitFlip)),
+                _ => None,
+            };
+            route_backward(&relays[i], r, fault)
+        })
+        .collect();
+    assert_eq!(arrived.iter().filter(|r| r.is_none()).count(), 1);
+
+    let opened = conveyor.open_coded_reply(TICK, &states, &arrived).unwrap();
+    assert_eq!(opened.payload, snapshot);
+    assert_eq!(opened.authentic, params.k());
+}
+
+#[test]
+fn circuits_sharing_a_relay_are_refused() {
+    let r = [RelayNode::new(1), RelayNode::new(2), RelayNode::new(3)];
+    let s = [RelayNode::new(4), RelayNode::new(2), RelayNode::new(5)];
+    let a = ClientCircuit::setup(&r, WORKER_ID, 1, T_START, T_END).unwrap();
+    let b = ClientCircuit::setup(&s, WORKER_ID, 2, T_START, T_END).unwrap();
+    let params = CodeParams::new(1, 1).unwrap();
+    assert_eq!(
+        CodedMultiCircuitConveyor::new(vec![a, b], params, CellClass::Small4KiB, [0x11; 32]).err(),
+        Some(CodedError::NotRelayDisjoint { relay_id: 2 })
+    );
+}
+
+#[test]
+fn from_circuits_enforces_shared_nonzero_worker_key_and_derives_stripe_key() {
+    let class = CellClass::Small4KiB;
+    let params = CodeParams::new(2, 1).unwrap();
+
+    // Independent random worker_keys from plain ClientCircuit::setup are rejected by from_circuits.
+    let Net { circuits, .. } = net(params.n());
+    assert_eq!(
+        CodedMultiCircuitConveyor::from_circuits(circuits, params, class).err(),
+        Some(CodedError::WorkerKeyMismatch { circuit: 1 })
+    );
+
+    // All-zero worker_key is rejected.
+    let Net { circuits, .. } = net(params.n());
+    assert_eq!(
+        CodedMultiCircuitConveyor::new(circuits, params, class, [0u8; 32]).err(),
+        Some(CodedError::ZeroWorkerKey)
+    );
+
+    // Ristretto255 DH establishes an identical end-to-end client<->worker key and rejects identity.
+    let c_sk = Scalar::random(&mut OsRng);
+    let w_sk = Scalar::random(&mut OsRng);
+    let c_pk = c_sk * RISTRETTO_BASEPOINT_POINT;
+    let w_pk = w_sk * RISTRETTO_BASEPOINT_POINT;
+    assert_eq!(
+        derive_worker_session_key_dh(&c_sk, &curve25519_dalek::ristretto::RistrettoPoint::identity(), WORKER_ID),
+        Err(HornetError::InvalidAlphaPoint)
+    );
+    let client_wk = derive_worker_session_key_dh(&c_sk, &w_pk, WORKER_ID).unwrap();
+    let worker_wk = derive_worker_session_key_dh(&w_sk, &c_pk, WORKER_ID).unwrap();
+    assert_eq!(client_wk, worker_wk);
+
+    let Net { circuits, .. } = net(params.n());
+    let bound: Vec<ClientCircuit> = circuits
+        .into_iter()
+        .map(|c| c.with_worker_key(client_wk))
+        .collect();
+    let conv = CodedMultiCircuitConveyor::from_circuits(bound, params, class).unwrap();
+    assert_eq!(conv.stripe_key(), &derive_stripe_key(&worker_wk));
+}
+
+/// Full 1-RTT coded round-trip with in-band return SURBs and E2E DH `worker_key` -> `stripe_key`:
+/// a `37,120 B` query rides forward with all `n` SURBs encrypted + erasure-coded inside the stripe,
+/// survives `m = 3` forward faults (`Drop`, `Junk`, `BitFlip`) on circuits `{0, 1, 2}`, and the
+/// worker extracts all `n` SURBs with zero out-of-band state and returns a `38 KiB` coded reply
+/// surviving `m = 3` *different* backward faults on circuits `{3, 4, 5}` in the same RTT.
+#[test]
+fn in_band_surbs_round_trip_survives_independent_fwd_and_bwd_faults() {
+    let class = CellClass::Small4KiB;
+    let query_len = 37_120usize;
+    let m = 3usize;
+    let k = CodedMultiCircuitConveyor::data_shards_for_with_surbs(class, query_len, m);
+    let params = CodeParams::new(k, m).unwrap();
+
+    // End-to-end client<->worker key agreement (invisible to all 3n relays).
+    let c_sk = Scalar::random(&mut OsRng);
+    let w_sk = Scalar::random(&mut OsRng);
+    let client_wk = derive_worker_session_key_dh(&c_sk, &(w_sk * RISTRETTO_BASEPOINT_POINT), WORKER_ID).unwrap();
+    let worker_wk = derive_worker_session_key_dh(&w_sk, &(c_sk * RISTRETTO_BASEPOINT_POINT), WORKER_ID).unwrap();
+    let worker_stripe_key = derive_stripe_key(&worker_wk);
+
+    let mut relays = Vec::with_capacity(params.n());
+    let mut circuits = Vec::with_capacity(params.n());
+    for c in 0..params.n() {
+        let base = 200 + 3 * c as u32;
+        let r = [
+            RelayNode::new(base),
+            RelayNode::new(base + 1),
+            RelayNode::new(base + 2),
+        ];
+        circuits.push(
+            ClientCircuit::setup_with_worker_key(&r, WORKER_ID, 80 + c as u32, T_START, T_END, client_wk)
+                .unwrap(),
+        );
+        relays.push(r);
+    }
+    let conveyor = CodedMultiCircuitConveyor::from_circuits(circuits, params, class).unwrap();
+    assert!(conveyor.max_payload_with_surbs() >= query_len);
+
+    let query = random_payload(query_len);
+    let reply_tick = TICK + 1;
+    let (fwd_pkts, states) = conveyor.emit_tick_with_surbs(TICK, reply_tick, &query).unwrap();
+    assert_eq!(fwd_pkts.len(), params.n());
+    assert_eq!(states.len(), params.n());
+
+    // Inject m = 3 forward faults across circuits {0, 1, 2}.
+    let mut aead_rejects = 0;
+    let mut exit_cells = Vec::new();
+    for (i, pkt) in fwd_pkts.into_iter().enumerate() {
+        let fault = match i {
+            0 => Some((0, Fault::Drop)),
+            1 => Some((1, Fault::Junk)),
+            2 => Some((2, Fault::BitFlip)),
+            _ => None,
+        };
+        if let Some(cell) = route_forward(&relays[i], pkt, fault, &mut aead_rejects) {
+            if fault.is_some() {
+                exit_cells.insert(0, cell);
+            } else {
+                exit_cells.push(cell);
+            }
+        }
+    }
+    assert_eq!(aead_rejects, 1);
+
+    // Direction AAD domain separation: plain `open_coded_cells` rejects `ForwardWithSurbs` cells.
+    assert_eq!(
+        open_coded_cells(class, &worker_stripe_key, TICK, &exit_cells),
+        Err(CodedError::InsufficientShards { have: 0, need: 1 })
+    );
+
+    // Worker reconstructs BOTH the query AND all `n` return SURBs in-band!
+    let opened_req = open_coded_cells_with_surbs(class, &worker_stripe_key, TICK, &exit_cells).unwrap();
+    assert_eq!(opened_req.payload, query);
+    assert_eq!(opened_req.surbs.len(), params.n());
+    assert_eq!(opened_req.reply_tick_id, reply_tick);
+    assert_eq!(opened_req.params, params);
+    assert_eq!(opened_req.authentic, params.k());
+    assert_eq!(opened_req.rejected, 1);
+
+    // Worker seals a 38 KiB coded reply directly from `opened_req` (zero out-of-band SURBs).
+    let reply_payload = random_payload(38_000);
+    let bwd_pkts = opened_req
+        .seal_reply(class, &worker_stripe_key, &reply_payload)
+        .unwrap();
+    assert_eq!(bwd_pkts.len(), params.n());
+
+    // Inject m = 3 *different* backward faults across circuits {3, 4, 5}!
+    let arrived: Vec<Option<BackwardPacket>> = bwd_pkts
+        .into_iter()
+        .enumerate()
+        .map(|(i, pkt)| {
+            let fault = match i {
+                3 => Some((2, Fault::Drop)),
+                4 => Some((1, Fault::Junk)),
+                5 => Some((0, Fault::BitFlip)),
+                _ => None,
+            };
+            route_backward(&relays[i], pkt, fault)
+        })
+        .collect();
+
+    let opened_reply = conveyor
+        .open_coded_reply(reply_tick, &states, &arrived)
+        .unwrap();
+    assert_eq!(opened_reply.payload, reply_payload);
+    assert_eq!(opened_reply.authentic, params.k());
+}
+
+#[test]
+fn emit_tick_with_surbs_enforces_payload_and_tick_bounds() {
+    let class = CellClass::Small4KiB;
+    let params = CodeParams::new(2, 1).unwrap();
+    let Net { circuits, .. } = net(params.n());
+    let conveyor = CodedMultiCircuitConveyor::new(circuits, params, class, [0x55; 32]).unwrap();
+    let max = conveyor.max_payload_with_surbs();
+    assert!(conveyor.emit_tick_with_surbs(TICK, TICK + 1, &vec![0xabu8; max]).is_ok());
+    assert_eq!(
+        conveyor.emit_tick_with_surbs(TICK, TICK + 1, &vec![0xabu8; max + 1]).err(),
+        Some(CodedError::PayloadTooLarge { have: max + 1, max })
+    );
+    assert_eq!(
+        conveyor.emit_tick_with_surbs(TICK, T_END as u64, b"x").err(),
+        Some(CodedError::TickOutsideCircuit {
+            circuit: 0,
+            tick: T_END as u64,
+        })
+    );
+}
+
+#[test]
+fn shards_are_bound_to_key_tick_and_direction() {
+    let params = CodeParams::new(3, 2).unwrap();
+    let key = [3u8; 32];
+    let payload = random_payload(1_000);
+    let msgs = seal_stripe(&key, StripeDirection::Forward, 50, params, 4_000, &payload).unwrap();
+    let as_slices = || msgs.iter().map(Vec::as_slice);
+
+    let ok = open_stripe(&key, StripeDirection::Forward, 50, as_slices()).unwrap();
+    assert_eq!(ok.payload, payload);
+    let insufficient = Err(CodedError::InsufficientShards { have: 0, need: 1 });
+    assert_eq!(
+        open_stripe(&key, StripeDirection::Forward, 51, as_slices()),
+        insufficient
+    );
+    assert_eq!(
+        open_stripe(&key, StripeDirection::Reply, 50, as_slices()),
+        insufficient
+    );
+    assert_eq!(
+        open_stripe(&[4u8; 32], StripeDirection::Forward, 50, as_slices()),
+        insufficient
+    );
+
+    // Authentic shards of an older stripe for the same tick, replayed by relays, are a separate
+    // group and cannot displace or poison the live stripe.
+    let stale = seal_stripe(
+        &key,
+        StripeDirection::Forward,
+        50,
+        params,
+        4_000,
+        &random_payload(1_000),
+    )
+    .unwrap();
+    let mixed: Vec<&[u8]> = stale[..2]
+        .iter()
+        .chain(&msgs[2..])
+        .chain(&msgs[..1])
+        .map(Vec::as_slice)
+        .collect();
+    let opened = open_stripe(&key, StripeDirection::Forward, 50, mixed).unwrap();
+    assert_eq!(opened.payload, payload);
+}
+
+#[test]
+fn small_and_empty_payloads_round_trip() {
+    let params = CodeParams::new(4, 2).unwrap();
+    let key = [1u8; 32];
+    for len in [0usize, 1, 3, 4, 5, 4_000] {
+        let payload = random_payload(len);
+        let msgs = seal_stripe(&key, StripeDirection::Reply, 9, params, 4_000, &payload).unwrap();
+        let opened = open_stripe(
+            &key,
+            StripeDirection::Reply,
+            9,
+            msgs[2..].iter().map(Vec::as_slice),
+        )
+        .unwrap();
+        assert_eq!(opened.payload, payload, "len {len}");
+    }
+    assert_eq!(
+        seal_stripe(
+            &key,
+            StripeDirection::Reply,
+            9,
+            params,
+            10,
+            &random_payload(41)
+        ),
+        Err(CodedError::PayloadTooLarge { have: 41, max: 40 })
+    );
+}
