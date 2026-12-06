@@ -553,3 +553,38 @@ fn small_and_empty_payloads_round_trip() {
         Err(CodedError::PayloadTooLarge { have: 41, max: 40 })
     );
 }
+
+#[test]
+fn gf_mul_acc_matches_reference_all_coeffs_and_ragged_lengths() {
+    for &len in &[0usize, 1, 7, 31, 32, 33, 63, 64, 65, 129, 513] {
+        let src: Vec<u8> = (0..len).map(|i| ((i * 73 + 19) & 0xff) as u8).collect();
+        let base: Vec<u8> = (0..len).map(|i| ((i * 29 + 5) & 0xff) as u8).collect();
+        for c in 0u8..=255 {
+            let mut got = base.clone();
+            gf_mul_acc(&mut got, &src, c);
+            let mut want = base.clone();
+            for (w, &s) in want.iter_mut().zip(&src) {
+                *w ^= gf_mul(c, s);
+            }
+            assert_eq!(got, want, "gf_mul_acc mismatch len={len} c={c}");
+        }
+    }
+}
+
+#[test]
+fn open_coded_reply_rejects_mismatched_slice_lengths() {
+    let params = CodeParams::new(2, 1).unwrap();
+    let circuits = net(params.n()).circuits;
+    let conv = CodedMultiCircuitConveyor::new(circuits, params, CellClass::Small4KiB, [0x42u8; 32]).unwrap();
+    let (_envs, states) = conv.build_surbs(TICK);
+    let replies: Vec<Option<BackwardPacket>> = vec![None; params.n()];
+
+    assert_eq!(
+        conv.open_coded_reply(TICK, &states[..2], &replies),
+        Err(CodedError::CircuitCountMismatch { have: 2, want: 3 })
+    );
+    assert_eq!(
+        conv.open_coded_reply(TICK, &states, &replies[..2]),
+        Err(CodedError::CircuitCountMismatch { have: 2, want: 3 })
+    );
+}

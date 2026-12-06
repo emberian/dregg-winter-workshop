@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use dragons_breath_core::field::{fadd, Mat, Xof};
 use sha2::{Digest, Sha384, Sha512};
+use aes::cipher::zeroize::Zeroize;
 
 pub use tee_verify_core::{
     Evidence, TcbStatus, TeeVendor as Vendor, TrustAnchors, VerifyError, VerifyPolicy, VerifyTime,
@@ -27,6 +28,12 @@ pub enum TriadError {
     ReportDataMismatch(Vendor),
     DuplicateShardKey,
     VendorCount { have: usize, need: usize },
+    EnclaveCount { have: usize, min: usize, max: Option<usize> },
+    VendorConcentration { vendor: Vendor, have: usize, max: usize },
+    InvalidQuorumSpec(&'static str),
+    ShareCountMismatch { have: usize, want: usize },
+    ThresholdNotMet { have: usize, need: usize },
+    DuplicateShareIndex(u8),
     ReplayedNonce,
     Policy { vendor: Vendor, detail: String },
     TcbBelowPolicy(Vendor),
@@ -68,6 +75,91 @@ pub fn sha384(bytes: &[u8]) -> [u8; 48] {
 pub struct EnclaveOffer {
     pub evidence: Evidence,
     pub shard_pubkey: [u8; 32],
+}
+
+/// Generalized `(t, N)` / `(k, M)` vendor-diverse attestation quorum specification.
+///
+/// Replaces hardcoded 3-of-3 triad assumptions with an explicit quorum policy:
+/// - `min_enclaves` / `max_enclaves`: bounds on total attested enclaves `N` (distinct shard keys).
+/// - `min_vendors`: minimum number of distinct hardware TEE vendors (`1 <= min_vendors <= min_enclaves`).
+/// - `max_per_vendor`: optional per-vendor concentration ceiling (setting `Some(threshold - 1)`
+///   ensures no single compromised vendor can reconstruct a `(threshold, N)` seed).
+/// - `threshold`: reconstruction threshold `t` (`1 <= t <= min_enclaves`; `t == N` is full `N`-of-`N`
+///   additive/XOR sharing, while `t < N` enables `(t, N)` Shamir threshold recovery over `GF(256)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuorumSpec {
+    pub min_enclaves: usize,
+    pub max_enclaves: Option<usize>,
+    pub min_vendors: usize,
+    pub max_per_vendor: Option<usize>,
+    pub threshold: usize,
+}
+
+impl QuorumSpec {
+    /// Strict 3-of-3 rival-silicon triad (1 AMD SEV-SNP + 1 Intel TDX + 1 AWS Nitro).
+    pub const fn triad() -> Self {
+        Self {
+            min_enclaves: 3,
+            max_enclaves: Some(3),
+            min_vendors: 3,
+            max_per_vendor: Some(1),
+            threshold: 3,
+        }
+    }
+
+    /// Construct a validated `(threshold, min_enclaves)` quorum requiring at least `min_vendors`
+    /// distinct hardware TEE vendors.
+    pub fn new(min_enclaves: usize, min_vendors: usize, threshold: usize) -> Result<Self, TriadError> {
+        if min_enclaves == 0 || min_enclaves > 255 {
+            return Err(TriadError::InvalidQuorumSpec("min_enclaves must be in 1..=255"));
+        }
+        if min_vendors == 0 || min_vendors > min_enclaves {
+            return Err(TriadError::InvalidQuorumSpec("min_vendors must be in 1..=min_enclaves"));
+        }
+        if threshold == 0 || threshold > min_enclaves {
+            return Err(TriadError::InvalidQuorumSpec("threshold must be in 1..=min_enclaves"));
+        }
+        Ok(Self {
+            min_enclaves,
+            max_enclaves: None,
+            min_vendors,
+            max_per_vendor: None,
+            threshold,
+        })
+    }
+
+    pub const fn with_max_enclaves(mut self, max_enclaves: usize) -> Self {
+        self.max_enclaves = Some(max_enclaves);
+        self
+    }
+
+    pub const fn with_max_per_vendor(mut self, max_per_vendor: usize) -> Self {
+        self.max_per_vendor = Some(max_per_vendor);
+        self
+    }
+
+    fn validate(&self) -> Result<(), TriadError> {
+        if self.min_enclaves == 0 || self.min_enclaves > 255 {
+            return Err(TriadError::InvalidQuorumSpec("min_enclaves must be in 1..=255"));
+        }
+        if let Some(mx) = self.max_enclaves {
+            if mx < self.min_enclaves || mx > 255 {
+                return Err(TriadError::InvalidQuorumSpec("max_enclaves must be in min_enclaves..=255"));
+            }
+        }
+        if self.min_vendors == 0 || self.min_vendors > self.min_enclaves {
+            return Err(TriadError::InvalidQuorumSpec("min_vendors must be in 1..=min_enclaves"));
+        }
+        if self.threshold == 0 || self.threshold > self.min_enclaves {
+            return Err(TriadError::InvalidQuorumSpec("threshold must be in 1..=min_enclaves"));
+        }
+        if let Some(mpv) = self.max_per_vendor {
+            if mpv == 0 {
+                return Err(TriadError::InvalidQuorumSpec("max_per_vendor must be >= 1"));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// What the client pins: hardware X.509 roots (plus optional CRLs and Intel DCAP collateral),
@@ -132,26 +224,73 @@ impl TriadPolicy {
         })
     }
 
-    /// Exactly three offers, one per vendor (`distinct_vendors == 3`), every one verified, shard
-    /// keys distinct. Returns the envelopes ordered by vendor.
-    pub fn verify_triad(&self, offers: &[EnclaveOffer]) -> Result<[QuoteEnvelope; 3], TriadError> {
-        let mut envs = Vec::new();
+    /// Verify a generalized `(t, N)` / `(k, M)` vendor-diverse enclave quorum under `spec`.
+    ///
+    /// Verifies every offer's hardware signature, pinned root, governance measurement, and
+    /// report-data binding; enforces distinct ephemeral `shard_pubkey`s, enclave count bounds,
+    /// distinct vendor diversity (`>= spec.min_vendors`), and optional per-vendor concentration
+    /// caps (`<= spec.max_per_vendor`). Returns envelopes deterministically ordered by
+    /// `(vendor, shard_pubkey)`.
+    pub fn verify_quorum(
+        &self,
+        offers: &[EnclaveOffer],
+        spec: QuorumSpec,
+    ) -> Result<Vec<QuoteEnvelope>, TriadError> {
+        spec.validate()?;
+        let mut envs = Vec::with_capacity(offers.len());
         let mut keys = BTreeSet::new();
+        let mut per_vendor: BTreeMap<Vendor, usize> = BTreeMap::new();
         for o in offers {
             let e = self.verify_offer(o)?;
             if !keys.insert(e.shard_pubkey) {
                 return Err(TriadError::DuplicateShardKey);
             }
+            *per_vendor.entry(e.vendor).or_insert(0) += 1;
             envs.push(e);
         }
-        let vendors: BTreeSet<_> = envs.iter().map(|e| e.vendor).collect();
-        if vendors.len() != 3 || envs.len() != 3 {
+        if per_vendor.len() < spec.min_vendors {
             return Err(TriadError::VendorCount {
-                have: vendors.len(),
-                need: 3,
+                have: per_vendor.len(),
+                need: spec.min_vendors,
             });
         }
-        envs.sort_by_key(|e| e.vendor);
+        if envs.len() < spec.min_enclaves || spec.max_enclaves.is_some_and(|mx| envs.len() > mx) {
+            return Err(TriadError::EnclaveCount {
+                have: envs.len(),
+                min: spec.min_enclaves,
+                max: spec.max_enclaves,
+            });
+        }
+        if let Some(max_pv) = spec.max_per_vendor {
+            for (&vendor, &count) in &per_vendor {
+                if count > max_pv {
+                    return Err(TriadError::VendorConcentration {
+                        vendor,
+                        have: count,
+                        max: max_pv,
+                    });
+                }
+            }
+        }
+        envs.sort_by(|a, b| (a.vendor, a.shard_pubkey).cmp(&(b.vendor, b.shard_pubkey)));
+        Ok(envs)
+    }
+
+    /// Strict 3-of-3 rival-silicon triad special case (`QuorumSpec::triad()`): exactly three
+    /// offers, one per vendor (`distinct_vendors == 3`), every one verified, shard keys distinct.
+    pub fn verify_triad(&self, offers: &[EnclaveOffer]) -> Result<[QuoteEnvelope; 3], TriadError> {
+        let envs = match self.verify_quorum(offers, QuorumSpec::triad()) {
+            Ok(v) => v,
+            Err(TriadError::EnclaveCount { .. }) | Err(TriadError::VendorConcentration { .. }) => {
+                // Preserve exact TriadError::VendorCount reporting for legacy 3-of-3 callers.
+                let vendors: BTreeSet<Vendor> = offers.iter().map(|o| o.evidence.vendor()).collect();
+                return Err(TriadError::VendorCount {
+                    have: vendors.len(),
+                    need: 3,
+                });
+            }
+            Err(e) => return Err(e),
+        };
         Ok(envs.try_into().unwrap())
     }
 }
@@ -182,10 +321,25 @@ fn map_verify_error(vendor: Vendor, err: VerifyError) -> TriadError {
     }
 }
 
+/// Privacy of a `(threshold, N)` quorum seed holds iff the enclaves controlled by compromised
+/// vendors in `broken` number strictly fewer than `threshold` (for `N`-of-`N` additive/XOR seeds
+/// with `threshold == N`, privacy holds iff at least one enclave's vendor lies outside `broken`).
+pub fn quorum_seed_private(
+    envs: &[QuoteEnvelope],
+    broken: &BTreeSet<Vendor>,
+    threshold: usize,
+) -> bool {
+    if threshold == 0 || threshold > envs.len() {
+        return false;
+    }
+    let compromised = envs.iter().filter(|e| broken.contains(&e.vendor)).count();
+    compromised < threshold
+}
+
 /// Privacy of the session seed holds unless every enclave of an accepted triad is broken: some
 /// enclave's vendor must lie outside `broken`.
 pub fn seed_private(envs: &[QuoteEnvelope; 3], broken: &BTreeSet<Vendor>) -> bool {
-    envs.iter().any(|e| !broken.contains(&e.vendor))
+    quorum_seed_private(envs, broken, 3)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -212,10 +366,224 @@ impl NonceLedger {
     }
 }
 
+// Minimal constant-time GF(2^8) helpers (poly 0x11d) for (t, N) Shamir threshold seed recovery.
+fn gf256_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut p = 0u8;
+    for _ in 0..8 {
+        let mask = 0u8.wrapping_sub(b & 1);
+        p ^= a & mask;
+        let hi = ((a as i8) >> 7) as u8;
+        a = (a << 1) ^ (hi & 0x1d);
+        b >>= 1;
+    }
+    p
+}
+
+fn gf256_inv(a: u8) -> u8 {
+    debug_assert_ne!(a, 0);
+    // a^{254} in GF(2^8) via fixed addition chain (constant-time).
+    let a2 = gf256_mul(a, a);
+    let a3 = gf256_mul(a2, a);
+    let a6 = gf256_mul(a3, a3);
+    let a12 = gf256_mul(a6, a6);
+    let a15 = gf256_mul(a12, a3);
+    let a30 = gf256_mul(a15, a15);
+    let a60 = gf256_mul(a30, a30);
+    let a120 = gf256_mul(a60, a60);
+    let a126 = gf256_mul(a120, a6);
+    let a127 = gf256_mul(a126, a);
+    gf256_mul(a127, a127)
+}
+
+/// Generalized `(t, N)` vendor-diverse condenser seed provisioned from `N` attested enclaves.
+///
+/// All secret share material is zeroized on `Drop`.
+pub struct QuorumSeed {
+    pub envelopes: Vec<QuoteEnvelope>,
+    pub threshold: usize,
+    shares: Vec<[u8; 32]>,
+}
+
+impl Drop for QuorumSeed {
+    fn drop(&mut self) {
+        for sh in &mut self.shares {
+            sh.zeroize();
+        }
+    }
+}
+
+impl QuorumSeed {
+    /// Verify `offers` under `(policy, spec)`, burn `policy.session_nonce` in `ledger`, and accept
+    /// one 32-byte contribution per verified enclave (in the deterministic `(vendor, shard_pubkey)`
+    /// order returned by [`TriadPolicy::verify_quorum`]).
+    pub fn provision(
+        policy: &TriadPolicy,
+        ledger: &mut NonceLedger,
+        spec: QuorumSpec,
+        offers: &[EnclaveOffer],
+        contributions: Vec<[u8; 32]>,
+    ) -> Result<QuorumSeed, TriadError> {
+        let envelopes = policy.verify_quorum(offers, spec)?;
+        if contributions.len() != envelopes.len() {
+            return Err(TriadError::ShareCountMismatch {
+                have: contributions.len(),
+                want: envelopes.len(),
+            });
+        }
+        ledger.consume(&policy.session_nonce)?;
+        Ok(QuorumSeed {
+            envelopes,
+            threshold: spec.threshold,
+            shares: contributions,
+        })
+    }
+
+    /// Combined 32-byte seed (`XOR_{i=0}^{N-1} c_i`).
+    pub fn seed(&self) -> [u8; 32] {
+        let mut s = [0u8; 32];
+        for sh in &self.shares {
+            for (a, b) in s.iter_mut().zip(sh) {
+                *a ^= b;
+            }
+        }
+        s
+    }
+
+    /// XOF keyed by the combined seed and `label`.
+    pub fn xof(&self, label: &[&[u8]]) -> Xof {
+        let mut seed = self.seed();
+        let mut parts: Vec<&[u8]> = vec![b"DRAGONSBREATH/QUORUM/SEED/v1", &seed];
+        parts.extend_from_slice(label);
+        let x = Xof::new(&parts);
+        seed.zeroize();
+        x
+    }
+
+    fn share_xof(&self, e: usize, label: &[&[u8]]) -> Xof {
+        let mut parts: Vec<&[u8]> = vec![b"DRAGONSBREATH/QUORUM/SHARE/v1", &self.shares[e]];
+        parts.extend_from_slice(label);
+        Xof::new(&parts)
+    }
+
+    /// Uniform `M31` matrix equal to the sum of `N` independent enclave-keyed XOF streams.
+    pub fn joint_mat(&self, label: &[&[u8]], r: usize, c: usize) -> Mat {
+        let mut m = Mat::zeros(r, c);
+        for e in 0..self.shares.len() {
+            m.add_assign(&Mat::rand(r, c, &mut self.share_xof(e, label)));
+        }
+        m
+    }
+
+    /// `n` uniform `M31` elements equal to the sum of `N` independent enclave-keyed XOF streams.
+    pub fn joint_m31(&self, label: &[&[u8]], n: usize) -> Vec<u32> {
+        let mut out = vec![0u32; n];
+        for e in 0..self.shares.len() {
+            let mut x = self.share_xof(e, label);
+            for o in out.iter_mut() {
+                *o = fadd(*o, x.m31());
+            }
+        }
+        out
+    }
+
+    /// Split `self.seed()` into `N` Shamir `(threshold, N)` shares `[(x_i, share_i)]` (`x_i = i + 1`)
+    /// over `GF(2^8)` using polynomial randomness derived from `(self.seed(), entropy)`.
+    /// Any `threshold` shares reconstruct `self.seed()`; fewer than `threshold` shares reveal 0 bits.
+    pub fn split_threshold_shares(&self, entropy: &[u8; 32]) -> Result<Vec<(u8, [u8; 32])>, TriadError> {
+        let n = self.envelopes.len();
+        let t = self.threshold;
+        if n == 0 || n > 255 || t == 0 || t > n {
+            return Err(TriadError::InvalidQuorumSpec("invalid (threshold, N) for Shamir split"));
+        }
+        let mut secret = self.seed();
+        let mut xof = Xof::new(&[
+            b"DRAGONSBREATH/QUORUM/SHAMIR/v1",
+            &secret,
+            entropy,
+            &(t as u64).to_le_bytes(),
+            &(n as u64).to_le_bytes(),
+        ]);
+        // Draw `t - 1` random 32-byte polynomial coefficients `a_1 .. a_{t-1}`.
+        let mut coeffs = vec![[0u8; 32]; t - 1];
+        for c in &mut coeffs {
+            xof.bytes(c);
+        }
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let x = (i + 1) as u8;
+            let mut y = [0u8; 32];
+            for byte_idx in 0..32 {
+                // Horner evaluation: ((a_{t-1} * x + a_{t-2}) * x + ... ) * x + secret[byte_idx]
+                let mut acc = 0u8;
+                for c in coeffs.iter().rev() {
+                    acc = gf256_mul(acc, x) ^ c[byte_idx];
+                }
+                y[byte_idx] = gf256_mul(acc, x) ^ secret[byte_idx];
+            }
+            out.push((x, y));
+        }
+        secret.zeroize();
+        for c in &mut coeffs {
+            c.zeroize();
+        }
+        Ok(out)
+    }
+
+    /// Reconstruct the 32-byte seed from any `threshold` distinct Shamir shares `(x_i, y_i)` (`x_i != 0`)
+    /// via Lagrange interpolation at `x = 0` over `GF(2^8)`.
+    pub fn reconstruct_threshold_seed(
+        shares: &[(u8, [u8; 32])],
+        threshold: usize,
+    ) -> Result<[u8; 32], TriadError> {
+        if threshold == 0 || threshold > 255 {
+            return Err(TriadError::InvalidQuorumSpec("threshold must be in 1..=255"));
+        }
+        if shares.len() < threshold {
+            return Err(TriadError::ThresholdNotMet {
+                have: shares.len(),
+                need: threshold,
+            });
+        }
+        let used = &shares[..threshold];
+        let mut seen = BTreeSet::new();
+        for &(x, _) in used {
+            if x == 0 || !seen.insert(x) {
+                return Err(TriadError::DuplicateShareIndex(x));
+            }
+        }
+        // Compute Lagrange basis evaluations at 0: L_i(0) = prod_{j != i} x_j / (x_j ^ x_i).
+        let mut secret = [0u8; 32];
+        for (i, &(xi, ref yi)) in used.iter().enumerate() {
+            let mut num = 1u8;
+            let mut den = 1u8;
+            for (j, &(xj, _)) in used.iter().enumerate() {
+                if i != j {
+                    num = gf256_mul(num, xj);
+                    den = gf256_mul(den, xj ^ xi);
+                }
+            }
+            let lam = gf256_mul(num, gf256_inv(den));
+            for byte_idx in 0..32 {
+                secret[byte_idx] ^= gf256_mul(lam, yi[byte_idx]);
+            }
+        }
+        Ok(secret)
+    }
+}
+
 /// The condenser seed, held as three per-enclave contributions in vendor order (SNP, TDX, Nitro).
+/// Zeroized on `Drop`.
 pub struct TriadSeed {
     pub envelopes: [QuoteEnvelope; 3],
     shares: [[u8; 32]; 3],
+}
+
+impl Drop for TriadSeed {
+    fn drop(&mut self) {
+        for sh in &mut self.shares {
+            sh.zeroize();
+        }
+    }
 }
 
 impl TriadSeed {
@@ -700,5 +1068,131 @@ mod tests {
         coalition[2] = [0u8; 32];
         assert_ne!(mk(coalition).joint_m31(&[b"mask"], 20), v);
         assert_ne!(s.xof(&[b"a"]).u64(), s.xof(&[b"b"]).u64());
+    }
+
+    #[test]
+    fn quorum_2_of_2_and_3_of_5_vendor_diverse_policies_and_concentration_caps() {
+        let rig = TestRig::new();
+        let pol = rig.policy(NONCE, BINS);
+        let offers3 = rig.offers(NONCE, BINS);
+
+        // 2-of-2 across 2 distinct vendors (SNP + TDX) succeeds under QuorumSpec::new(2, 2, 2).
+        let spec_2of2 = QuorumSpec::new(2, 2, 2).unwrap().with_max_enclaves(2).with_max_per_vendor(1);
+        let q2 = pol.verify_quorum(&offers3[..2], spec_2of2).unwrap();
+        assert_eq!(q2.len(), 2);
+
+        // 5-enclave quorum across all 3 vendors (2 SNP + 2 TDX + 1 Nitro) with threshold = 3 and
+        // max_per_vendor = 2 guarantees NO single vendor compromise can reach threshold 3!
+        let extra_snp = EnclaveOffer {
+            evidence: rig.snp(BINS[0], report_data_binding(&NONCE, &[0xD4; 32])),
+            shard_pubkey: [0xD4; 32],
+        };
+        let extra_tdx = EnclaveOffer {
+            evidence: rig.tdx(BINS[1], report_data_binding(&NONCE, &[0xE5; 32])),
+            shard_pubkey: [0xE5; 32],
+        };
+        let offers5 = vec![
+            offers3[0].clone(),
+            offers3[1].clone(),
+            offers3[2].clone(),
+            extra_snp.clone(),
+            extra_tdx,
+        ];
+        let spec_3of5 = QuorumSpec::new(5, 3, 3)
+            .unwrap()
+            .with_max_enclaves(5)
+            .with_max_per_vendor(2);
+        let q5 = pol.verify_quorum(&offers5, spec_3of5).unwrap();
+        assert_eq!(q5.len(), 5);
+
+        // Privacy predicate for (3, 5) with max_per_vendor = 2:
+        // Any 1 compromised vendor controls <= 2 < 3 enclaves -> PRIVATE!
+        for v in [Vendor::AmdSevSnp, Vendor::IntelTdx, Vendor::AwsNitro] {
+            let one = BTreeSet::from([v]);
+            assert!(quorum_seed_private(&q5, &one, 3), "single vendor {v:?} must not break (3,5)");
+        }
+        // Compromising SNP (2) + TDX (2) = 4 >= 3 enclaves -> NOT private!
+        let snp_tdx = BTreeSet::from([Vendor::AmdSevSnp, Vendor::IntelTdx]);
+        assert!(!quorum_seed_private(&q5, &snp_tdx, 3));
+        // Compromising SNP (2) + Nitro (1) = 3 >= 3 enclaves -> NOT private!
+        let snp_nitro = BTreeSet::from([Vendor::AmdSevSnp, Vendor::AwsNitro]);
+        assert!(!quorum_seed_private(&q5, &snp_nitro, 3));
+
+        // Concentration attack: 3 SNP + 1 TDX + 1 Nitro violates max_per_vendor = 2!
+        let extra_snp2 = EnclaveOffer {
+            evidence: rig.snp(BINS[0], report_data_binding(&NONCE, &[0xF6; 32])),
+            shard_pubkey: [0xF6; 32],
+        };
+        let skewed5 = vec![
+            offers3[0].clone(),
+            offers3[1].clone(),
+            offers3[2].clone(),
+            extra_snp,
+            extra_snp2,
+        ];
+        assert_eq!(
+            pol.verify_quorum(&skewed5, spec_3of5),
+            Err(TriadError::VendorConcentration {
+                vendor: Vendor::AmdSevSnp,
+                have: 3,
+                max: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn shamir_threshold_seed_splits_and_reconstructs_from_any_t_subset() {
+        let rig = TestRig::new();
+        let pol = rig.policy(NONCE, BINS);
+        let offers3 = rig.offers(NONCE, BINS);
+        let extra_snp = EnclaveOffer {
+            evidence: rig.snp(BINS[0], report_data_binding(&NONCE, &[0xD4; 32])),
+            shard_pubkey: [0xD4; 32],
+        };
+        let extra_tdx = EnclaveOffer {
+            evidence: rig.tdx(BINS[1], report_data_binding(&NONCE, &[0xE5; 32])),
+            shard_pubkey: [0xE5; 32],
+        };
+        let offers5 = vec![
+            offers3[0].clone(),
+            offers3[1].clone(),
+            offers3[2].clone(),
+            extra_snp,
+            extra_tdx,
+        ];
+        let spec = QuorumSpec::new(5, 3, 3).unwrap().with_max_per_vendor(2);
+        let contribs: Vec<[u8; 32]> = (0..5u8).map(|i| [0x11u8.wrapping_mul(i + 1); 32]).collect();
+        let mut ledger = NonceLedger::new();
+        let qseed = QuorumSeed::provision(&pol, &mut ledger, spec, &offers5, contribs).unwrap();
+        let want_seed = qseed.seed();
+
+        let shares = qseed.split_threshold_shares(&[0x99u8; 32]).unwrap();
+        assert_eq!(shares.len(), 5);
+
+        // Every C(5, 3) = 10 subset of 3 shares MUST reconstruct `want_seed` byte-for-byte!
+        for i in 0..5 {
+            for j in (i + 1)..5 {
+                for k in (j + 1)..5 {
+                    let sub = [shares[i], shares[j], shares[k]];
+                    let got = QuorumSeed::reconstruct_threshold_seed(&sub, 3).unwrap();
+                    assert_eq!(got, want_seed, "subset ({i},{j},{k}) failed reconstruction");
+                }
+            }
+        }
+        // Fewer than `t = 3` shares MUST be rejected!
+        assert_eq!(
+            QuorumSeed::reconstruct_threshold_seed(&shares[..2], 3),
+            Err(TriadError::ThresholdNotMet { have: 2, need: 3 })
+        );
+        // Duplicate x-coordinate MUST be rejected!
+        assert_eq!(
+            QuorumSeed::reconstruct_threshold_seed(&[shares[0], shares[0], shares[1]], 3),
+            Err(TriadError::DuplicateShareIndex(shares[0].0))
+        );
+        // Replayed nonce on second QuorumSeed::provision MUST fail!
+        assert_eq!(
+            QuorumSeed::provision(&pol, &mut ledger, spec, &offers5, vec![[1u8; 32]; 5]).err(),
+            Some(TriadError::ReplayedNonce)
+        );
     }
 }

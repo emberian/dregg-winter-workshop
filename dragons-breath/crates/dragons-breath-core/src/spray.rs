@@ -30,7 +30,7 @@
 //! the system over the unknowns `X_j W` (sparse in the LT rows) and `R_t W` (dense, inactivated up front)
 //! by peeling with further inactivation; the inactive unknowns are solved by dense Gaussian elimination.
 
-use crate::field::{batch_finv, dot, fadd, finv, fmul, fneg, fsub, le_blocks, lincomb, matmul, Mat, Xof, P};
+use crate::field::{batch_finv, dot, finv, fmul, fneg, fsub, le_blocks, lincomb, matmul, Mat, Xof, P};
 use crate::raa::WeightHint;
 use crate::security::Params;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -405,15 +405,9 @@ impl<'a> Sprayer<'a> {
             .collect();
         lincomb(&mut q.d, &terms);
         if self.params.noise_weight > 0 {
-            let big_n = self.hint.raa.n();
+            let mut u_scratch = vec![0u32; self.hint.raa.n()];
             for (l, row) in self.noise(id).iter().enumerate() {
-                let mut e = vec![0u32; big_n];
-                for &(pos, v) in row {
-                    e[pos as usize] = v;
-                }
-                for (o, m) in q.row_mut(l).iter_mut().zip(self.hint.raa.syndrome(&e)) {
-                    *o = fadd(*o, m);
-                }
+                self.hint.raa.syndrome_sparse_add(row, &mut u_scratch, q.row_mut(l));
             }
         }
         self.sieve.register(id, &q);
@@ -437,7 +431,10 @@ impl<'a> Sprayer<'a> {
     pub fn ignite_prechecked(&mut self, shares: &[(u64, Mat)]) -> Result<Mat, SprayError> {
         let mut seen = BTreeSet::new();
         let good: Vec<&(u64, Mat)> = shares.iter().filter(|r| seen.insert(r.0)).collect();
-        if good.iter().any(|r| r.1.r != self.rb || r.1.c != self.hint.cols) {
+        if good
+            .iter()
+            .any(|r| r.1.r != self.rb || r.1.c != self.hint.cols || r.1.d.iter().any(|&v| v >= P))
+        {
             return Err(SprayError::Shape);
         }
         let rep = IgniteReport { accepted: good.iter().map(|r| r.0).collect(), ..IgniteReport::default() };
@@ -804,6 +801,7 @@ fn solve(k: usize, t: usize, mut rows: Vec<EqRow>, consistent: bool) -> Result<(
 mod tests {
     extern crate std;
     use super::*;
+    use crate::field::fadd;
     use crate::security::SecurityTier;
 
     fn setup(inner: usize, n: usize, k: usize, t: usize) -> (Params, Mat) {
@@ -1118,5 +1116,18 @@ mod tests {
         std::println!("spark_check 576x1536, {} probes, 1 row: {per:.2} us per check ({:.2} us per probe)", p.probes, per / p.probes as f64);
         assert_eq!(ok, iters);
         assert!(per < 50.0, "{per} us");
+    }
+
+    #[test]
+    fn ignite_prechecked_rejects_non_canonical_m31_values() {
+        let (p, w) = setup(24, 16, 4, 2);
+        let hint = WeightHint::new(w.clone(), &p, &entropy(1));
+        let mut x = Xof::new(&[b"non-canon"]);
+        let xin = Mat::rand(8, 24, &mut x);
+        let mut sp = Sprayer::new(&p, &hint, &entropy(2), &xin, b"nc");
+        let ids: Vec<u64> = (0..sp.needed() as u64).collect();
+        let mut resp = serve(&mut sp, &w, &ids);
+        resp[0].1.d[0] = P; // non-canonical >= P
+        assert_eq!(sp.ignite_prechecked(&resp), Err(SprayError::Shape));
     }
 }

@@ -29,7 +29,7 @@ use curve25519_dalek::scalar::Scalar;
 use curve25519_dalek::traits::IsIdentity;
 use rand::rngs::OsRng;
 use rand::RngCore;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::stamps::{EpochPass, RelayStampVerifier, StampError, EPOCH_PASS_WIRE_BYTES};
 
@@ -427,15 +427,15 @@ impl RelayNode {
         if alpha.is_identity() {
             return Err(HornetError::InvalidAlphaPoint);
         }
-        let shared = (self.sk * alpha).compress().to_bytes();
-        let k_i = derive_setup_key(&shared, alpha_bytes);
+        let shared = Zeroizing::new((self.sk * alpha).compress().to_bytes());
+        let k_i = Zeroizing::new(derive_setup_key(&shared, alpha_bytes));
 
         let nonce = Nonce::from_slice(&enc_meta[..12]);
-        let mut pt = [0u8; SETUP_META_LEN + EPOCH_PASS_WIRE_BYTES];
-        let pt = &mut pt[..pt_len];
+        let mut pt_buf = Zeroizing::new([0u8; SETUP_META_LEN + EPOCH_PASS_WIRE_BYTES]);
+        let pt = &mut pt_buf[..pt_len];
         pt.copy_from_slice(&enc_meta[12..12 + pt_len]);
         let tag = Tag::from_slice(&enc_meta[12 + pt_len..]);
-        let cipher = ChaCha20Poly1305::new((&k_i).into());
+        let cipher = ChaCha20Poly1305::new((&*k_i).into());
         let aad = setup_aad(b"DRGHOR01/SETUP", self.id);
         cipher
             .decrypt_in_place_detached(nonce, &aad, pt, tag)
@@ -460,7 +460,7 @@ impl RelayNode {
         OsRng.fill_bytes(&mut slot_token_id);
 
         let fs_fwd = FsPlain {
-            k_i,
+            k_i: *k_i,
             slot_token_id,
             cohort_id: meta.cohort_id,
             t_start: meta.t_start,
@@ -468,7 +468,7 @@ impl RelayNode {
             next_hop_id: meta.next_hop_id,
         };
         let fs_bwd = FsPlain {
-            k_i,
+            k_i: *k_i,
             slot_token_id,
             cohort_id: meta.cohort_id,
             t_start: meta.t_start,
@@ -481,16 +481,16 @@ impl RelayNode {
         // Encrypt (fs_fwd || fs_bwd) back to Alice under k_i so setup replies stay confidential.
         let mut reply_nonce = [0u8; 12];
         OsRng.fill_bytes(&mut reply_nonce);
-        let mut reply_pt = [0u8; 2 * FS_SEALED_LEN];
+        let mut reply_pt = Zeroizing::new([0u8; 2 * FS_SEALED_LEN]);
         reply_pt[..FS_SEALED_LEN].copy_from_slice(&sealed_fwd);
         reply_pt[FS_SEALED_LEN..].copy_from_slice(&sealed_bwd);
         let reply_aad = setup_aad(b"DRGHOR01/REPLY", self.id);
         let reply_tag = cipher
-            .encrypt_in_place_detached(Nonce::from_slice(&reply_nonce), &reply_aad, &mut reply_pt)
+            .encrypt_in_place_detached(Nonce::from_slice(&reply_nonce), &reply_aad, &mut *reply_pt)
             .map_err(|_| HornetError::CryptoError)?;
         let mut encrypted_reply = [0u8; SETUP_REPLY_SEALED_LEN];
         encrypted_reply[..12].copy_from_slice(&reply_nonce);
-        encrypted_reply[12..12 + 2 * FS_SEALED_LEN].copy_from_slice(&reply_pt);
+        encrypted_reply[12..12 + 2 * FS_SEALED_LEN].copy_from_slice(&*reply_pt);
         encrypted_reply[12 + 2 * FS_SEALED_LEN..].copy_from_slice(reply_tag.as_slice());
 
         Ok(SphinxHopOutput {
@@ -528,6 +528,30 @@ impl RelayNode {
         tick_seen: &mut TickDedupSet,
         work: &mut Vec<u8>,
     ) -> Result<u32, HornetError> {
+        self.process_forward_scratch_inner(pkt, Some(tick_seen), work)
+            .map(|(next_hop, _)| next_hop)
+    }
+
+    /// Authenticate and unwrap one forward packet without checking/mutating a caller dedup set,
+    /// returning `(next_hop_id, slot_token_id)` only after `FS_i` and Poly1305 AEAD both verify.
+    /// Used by entry batchers to authenticate a candidate new-tick packet BEFORE advancing the
+    /// monotonic tick clock or resetting `tick_seen`.
+    #[inline]
+    pub(crate) fn process_forward_scratch_untracked(
+        &self,
+        pkt: &mut ForwardPacket,
+        work: &mut Vec<u8>,
+    ) -> Result<(u32, [u8; 16]), HornetError> {
+        self.process_forward_scratch_inner(pkt, None, work)
+    }
+
+    #[inline]
+    fn process_forward_scratch_inner(
+        &self,
+        pkt: &mut ForwardPacket,
+        tick_seen: Option<&mut TickDedupSet>,
+        work: &mut Vec<u8>,
+    ) -> Result<(u32, [u8; 16]), HornetError> {
         let fs = self.open_fs(&pkt.ahdr[..FS_SEALED_LEN], 0)?;
         if pkt.cohort_id != fs.cohort_id {
             return Err(HornetError::CohortMismatch {
@@ -542,8 +566,10 @@ impl RelayNode {
                 t_end: fs.t_end,
             });
         }
-        if tick_seen.contains(&fs.slot_token_id) {
-            return Err(HornetError::DuplicateSlotInTick);
+        if let Some(seen) = tick_seen.as_deref() {
+            if seen.contains(&fs.slot_token_id) {
+                return Err(HornetError::DuplicateSlotInTick);
+            }
         }
 
         let mut tag_bytes = [0u8; 16];
@@ -569,8 +595,10 @@ impl RelayNode {
             .map_err(|_| HornetError::ActiveTaggingRejected)?;
 
         // Only burn the slot's per-tick dedup token AFTER authenticating the hop AEAD tag!
-        if !tick_seen.insert(&fs.slot_token_id) {
-            return Err(HornetError::DuplicateSlotInTick);
+        if let Some(seen) = tick_seen {
+            if !seen.insert(&fs.slot_token_id) {
+                return Err(HornetError::DuplicateSlotInTick);
+            }
         }
 
         let pad = prg_pad_112(&fs.k_i, pkt.tick_id, &pkt.iv);
@@ -579,12 +607,36 @@ impl RelayNode {
         pkt.payload.copy_from_slice(&work[rest_len..]);
         pkt.iv = derive_next_iv(&fs.k_i, &pkt.iv);
 
-        Ok(fs.next_hop_id)
+        Ok((fs.next_hop_id, fs.slot_token_id))
     }
 
     /// Process one backward `SURB-AHDR` return frame in place (`W -> R_3 -> R_2 -> R_1 -> Client`).
     #[inline]
     pub fn process_backward_in_place(&self, pkt: &mut BackwardPacket) -> Result<u32, HornetError> {
+        self.process_backward_inner(pkt, None)
+    }
+
+    /// Process one backward `SURB-AHDR` return frame in place with per-tick `slot_token_id`
+    /// replay deduplication (`W -> R_3 -> R_2 -> R_1 -> Client`).
+    ///
+    /// `open_fs` authenticates the relay's sealed backward `FS_i` header before touching
+    /// `tick_seen`, so forged headers cannot pollute the dedup set while replayed victim SURBs
+    /// within the same tick are rejected with [`HornetError::DuplicateSlotInTick`].
+    #[inline]
+    pub fn process_backward_in_place_dedup(
+        &self,
+        pkt: &mut BackwardPacket,
+        tick_seen: &mut TickDedupSet,
+    ) -> Result<u32, HornetError> {
+        self.process_backward_inner(pkt, Some(tick_seen))
+    }
+
+    #[inline]
+    fn process_backward_inner(
+        &self,
+        pkt: &mut BackwardPacket,
+        tick_seen: Option<&mut TickDedupSet>,
+    ) -> Result<u32, HornetError> {
         let fs = self.open_fs(&pkt.ahdr[..FS_SEALED_LEN], 1)?;
         if pkt.cohort_id != fs.cohort_id {
             return Err(HornetError::CohortMismatch {
@@ -598,6 +650,11 @@ impl RelayNode {
                 t_start: fs.t_start,
                 t_end: fs.t_end,
             });
+        }
+        if let Some(seen) = tick_seen {
+            if !seen.insert(&fs.slot_token_id) {
+                return Err(HornetError::DuplicateSlotInTick);
+            }
         }
         let nonce = bwd_nonce(pkt.tick_id, &pkt.iv);
         let mut cipher = ChaCha20::new((&fs.k_i).into(), (&nonce).into());
@@ -621,7 +678,7 @@ pub struct SphinxHopOutput {
     pub meta: SetupMeta,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct FsPlain {
     k_i: [u8; 32],
     slot_token_id: [u8; 16],
@@ -629,6 +686,12 @@ struct FsPlain {
     t_start: u32,
     t_end: u32,
     next_hop_id: u32,
+}
+
+impl Drop for FsPlain {
+    fn drop(&mut self) {
+        self.k_i.zeroize();
+    }
 }
 
 impl FsPlain {
@@ -1227,68 +1290,59 @@ impl ClientCircuit {
         let mut pad_0_dec = pad_0;
         chacha_aead_ks(&self.keys[1], &n1, 112, &mut pad_0_dec);
 
-        // Layer 2 (R_3)
-        let mut pt2 = Vec::with_capacity(224 + payload_final.len());
+        // Single-allocation in-place 3-layer AEAD onion build (eliminates 3 extra heap allocs & copies).
+        let mut buf = Vec::with_capacity(224 + payload_final.len());
         let mut p0_pre = pad_0_dec;
         chacha_aead_ks(&self.keys[2], &n2, 0, &mut p0_pre);
         let mut p1_pre = pad_1;
         chacha_aead_ks(&self.keys[2], &n2, 112, &mut p1_pre);
-        pt2.extend_from_slice(&p0_pre);
-        pt2.extend_from_slice(&p1_pre);
-        pt2.extend_from_slice(payload_final);
+        buf.extend_from_slice(&p0_pre);
+        buf.extend_from_slice(&p1_pre);
+        buf.extend_from_slice(payload_final);
 
+        // Layer 2 (R_3): encrypts [p0_pre || p1_pre || payload_final] -> buf[224..] is now ct_2.
         let c2 = ChaCha20Poly1305::new((&self.keys[2]).into());
         let tau_2 = c2
-            .encrypt_in_place_detached(Nonce::from_slice(&n2), &aad, &mut pt2)
+            .encrypt_in_place_detached(Nonce::from_slice(&n2), &aad, &mut buf)
             .expect("enc L2");
-        let ct_2 = &pt2[224..];
 
-        let mut slot_2 = [0u8; FWD_SLOT_LEN];
-        slot_2[..FS_SEALED_LEN].copy_from_slice(&self.fs_fwd[2]);
-        slot_2[FS_SEALED_LEN..FS_SEALED_LEN + 16].copy_from_slice(tau_2.as_slice());
-        slot_2[FS_SEALED_LEN + 16..].copy_from_slice(&flags);
-
-        // Layer 1 (R_2)
-        let mut pt1 = Vec::with_capacity(224 + payload_final.len());
-        pt1.extend_from_slice(&slot_2);
-        pt1.extend_from_slice(&pad_0_dec);
-        pt1.extend_from_slice(ct_2);
+        // Layer 1 (R_2): overwrite header slots with [slot_2 || pad_0_dec]; ct_2 stays in place!
+        buf[..FS_SEALED_LEN].copy_from_slice(&self.fs_fwd[2]);
+        buf[FS_SEALED_LEN..FS_SEALED_LEN + 16].copy_from_slice(tau_2.as_slice());
+        buf[FS_SEALED_LEN + 16..112].copy_from_slice(&flags);
+        buf[112..224].copy_from_slice(&pad_0_dec);
 
         let c1 = ChaCha20Poly1305::new((&self.keys[1]).into());
         let tau_1 = c1
-            .encrypt_in_place_detached(Nonce::from_slice(&n1), &aad, &mut pt1)
+            .encrypt_in_place_detached(Nonce::from_slice(&n1), &aad, &mut buf)
             .expect("enc L1");
-        let enc_slot_2 = &pt1[0..112];
-        let ct_1 = &pt1[224..];
 
-        let mut slot_1 = [0u8; FWD_SLOT_LEN];
-        slot_1[..FS_SEALED_LEN].copy_from_slice(&self.fs_fwd[1]);
-        slot_1[FS_SEALED_LEN..FS_SEALED_LEN + 16].copy_from_slice(tau_1.as_slice());
-        slot_1[FS_SEALED_LEN + 16..].copy_from_slice(&flags);
-
-        // Layer 0 (R_1)
-        let mut pt0 = Vec::with_capacity(224 + payload_final.len());
-        pt0.extend_from_slice(&slot_1);
-        pt0.extend_from_slice(enc_slot_2);
-        pt0.extend_from_slice(ct_1);
+        // Layer 0 (R_1): shift enc_slot_2 (buf[0..112]) into buf[112..224] and write slot_1; ct_1 stays in place!
+        buf.copy_within(0..112, 112);
+        buf[..FS_SEALED_LEN].copy_from_slice(&self.fs_fwd[1]);
+        buf[FS_SEALED_LEN..FS_SEALED_LEN + 16].copy_from_slice(tau_1.as_slice());
+        buf[FS_SEALED_LEN + 16..112].copy_from_slice(&flags);
 
         let c0 = ChaCha20Poly1305::new((&self.keys[0]).into());
         let tau_0 = c0
-            .encrypt_in_place_detached(Nonce::from_slice(&n0), &aad, &mut pt0)
+            .encrypt_in_place_detached(Nonce::from_slice(&n0), &aad, &mut buf)
             .expect("enc L0");
 
         let mut ahdr = [0u8; FWD_AHDR_LEN];
         ahdr[..FS_SEALED_LEN].copy_from_slice(&self.fs_fwd[0]);
         ahdr[FS_SEALED_LEN..FS_SEALED_LEN + 16].copy_from_slice(tau_0.as_slice());
         ahdr[FS_SEALED_LEN + 16..FWD_SLOT_LEN].copy_from_slice(&flags);
-        ahdr[FWD_SLOT_LEN..].copy_from_slice(&pt0[..224]);
+        ahdr[FWD_SLOT_LEN..].copy_from_slice(&buf[..224]);
+
+        buf.copy_within(224.., 0);
+        buf.truncate(payload_final.len());
 
         ForwardPacket {
             tick_id,
             cohort_id: self.cohort_id,
             iv: iv_0,
             ahdr,
-            payload: pt0[224..].to_vec(),
+            payload: buf,
         }
     }
 
@@ -1785,5 +1839,36 @@ mod tests {
             .err(),
             Some(HornetError::Stamp(StampError::DoubleSpend))
         );
+    }
+
+    #[test]
+    fn backward_surb_replay_rejected_within_tick_and_allowed_next_tick() {
+        let relays = [RelayNode::new(10), RelayNode::new(20), RelayNode::new(30)];
+        let circuit = ClientCircuit::setup(&relays, 777, 12, 100, 200).unwrap();
+        let (surb_100, state_100) = circuit.build_surb_envelope(100);
+        let bwd = surb_100.try_seal_reply(100, 12, b"reply-100").unwrap();
+
+        let mut seen_r3 = TickDedupSet::with_capacity(8);
+        let mut seen_r2 = TickDedupSet::with_capacity(8);
+        let mut seen_r1 = TickDedupSet::with_capacity(8);
+
+        let mut first = bwd.clone();
+        assert_eq!(relays[2].process_backward_in_place_dedup(&mut first, &mut seen_r3).unwrap(), 20);
+        assert_eq!(relays[1].process_backward_in_place_dedup(&mut first, &mut seen_r2).unwrap(), 10);
+        assert_eq!(relays[0].process_backward_in_place_dedup(&mut first, &mut seen_r1).unwrap(), 0);
+        assert_eq!(circuit.open_surb_reply(&state_100, &first).unwrap(), b"reply-100");
+
+        // Replaying the same backward SURB in tick 100 MUST be rejected at R_3.
+        let mut replay = bwd;
+        assert_eq!(
+            relays[2].process_backward_in_place_dedup(&mut replay, &mut seen_r3),
+            Err(HornetError::DuplicateSlotInTick)
+        );
+
+        // Next tick resets the dedup set and accepts a fresh SURB on the same circuit.
+        seen_r3.reset_tick();
+        let (surb_101, _state_101) = circuit.build_surb_envelope(101);
+        let mut next = surb_101.try_seal_reply(101, 12, b"reply-101").unwrap();
+        assert_eq!(relays[2].process_backward_in_place_dedup(&mut next, &mut seen_r3).unwrap(), 20);
     }
 }

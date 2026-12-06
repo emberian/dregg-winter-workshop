@@ -533,10 +533,27 @@ impl SprayEngine {
         self.stats.return_bytes += s.return_bytes;
         self.stats.clear_response_bytes += s.clear_response_bytes;
         self.stats.droplets_ok += out.droplets.len();
-        for (_, why) in &out.failed {
+        for (&droplet_id, why) in out.failed.iter().map(|(id, why)| (id, why)) {
             match why {
                 crate::grid::DropletFailure::Spark => self.stats.spark_rejected += 1,
-                _ => self.stats.droplets_failed += 1,
+                crate::grid::DropletFailure::StallBlamed { bad, certs, blamed_query, .. } => {
+                    self.stats.droplets_failed += 1;
+                    self.stats.slash_certs += certs.len();
+                    self.stats.honest_blamed += bad.iter().filter(|b| !self.byzantine.contains(&b.task)).count();
+                    if let Some(w) = proj.grid.blame_weight() {
+                        for cert in certs {
+                            let strip = proj.grid.fountain.strip_for(w, cert.accused_task);
+                            self.blame_records.push(BlameRecord {
+                                weight_key: key,
+                                droplet_id,
+                                query: blamed_query.clone(),
+                                strip,
+                                cert: cert.clone(),
+                            });
+                        }
+                    }
+                }
+                crate::grid::DropletFailure::Decode(_) => self.stats.droplets_failed += 1,
             }
         }
         for d in &out.droplets {
