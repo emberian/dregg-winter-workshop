@@ -84,12 +84,25 @@ pub trait Field:
     /// add products before reducing them overrides it.
     #[inline]
     fn pair_products(a: &[Self], b: &[Self]) -> [Self; 3] {
-        assert!(a.len() == b.len() && a.len() % 2 == 0);
+        assert!(a.len() == b.len() && a.len().is_multiple_of(2));
         let mut c = [Self::ZERO; 3];
         for (p, q) in a.chunks_exact(2).zip(b.chunks_exact(2)) {
             c[0] += p[0] * q[0];
             c[1] += p[1] * q[1];
             c[2] += (p[1] - p[0]) * (q[1] - q[0]);
+        }
+        c
+    }
+
+    /// `[sum a_{2j} b_{2j}, sum (a_{2j+1} - a_{2j}) (b_{2j+1} - b_{2j})]`, the two sums needed by
+    /// a degree-2 sumcheck round when `c1 = claim - c0` (avoids computing the redundant `c1` sum).
+    #[inline]
+    fn pair_products_c02(a: &[Self], b: &[Self]) -> [Self; 2] {
+        assert!(a.len() == b.len() && a.len().is_multiple_of(2));
+        let mut c = [Self::ZERO; 2];
+        for (p, q) in a.chunks_exact(2).zip(b.chunks_exact(2)) {
+            c[0] += p[0] * q[0];
+            c[1] += (p[1] - p[0]) * (q[1] - q[0]);
         }
         c
     }
@@ -153,6 +166,16 @@ impl Field for Fp {
 
     const INTEGER_NODES: bool = true;
 
+    #[inline]
+    fn pair_products(a: &[Self], b: &[Self]) -> [Self; 3] {
+        crate::fp::pair_products_fp(a, b)
+    }
+
+    #[inline]
+    fn pair_products_c02(a: &[Self], b: &[Self]) -> [Self; 2] {
+        crate::fp::pair_products_c02_fp(a, b)
+    }
+
     #[cfg(feature = "alloc")]
     #[inline(always)]
     fn append_bytes(&self, out: &mut Vec<u8>) {
@@ -192,6 +215,16 @@ impl Field for Ext5 {
     }
 
     const INTEGER_NODES: bool = true;
+
+    #[inline]
+    fn pair_products(a: &[Self], b: &[Self]) -> [Self; 3] {
+        crate::ext5::pair_products_ext5(a, b)
+    }
+
+    #[inline]
+    fn pair_products_c02(a: &[Self], b: &[Self]) -> [Self; 2] {
+        crate::ext5::pair_products_c02_ext5(a, b)
+    }
 
     #[cfg(feature = "alloc")]
     #[inline(always)]

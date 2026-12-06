@@ -29,9 +29,9 @@ use ark_bn254::{Bn254, Fq12, Fr, G1Affine, G1Projective, G2Affine, G2Projective}
 use ark_ec::pairing::Pairing;
 use ark_ec::scalar_mul::BatchMulPreprocessing;
 use ark_ec::{AffineRepr, CurveGroup, PrimeGroup, VariableBaseMSM};
-use ark_ff::{Field, One, PrimeField, UniformRand, Zero};
+use ark_ff::{AdditiveGroup, CyclotomicMultSubgroup, Field, One, PrimeField, UniformRand, Zero};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize, Compress, Validate};
-use rand::{CryptoRng, Rng, RngCore};
+use rand::{rngs::OsRng, CryptoRng, Rng, RngCore};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use sha3::digest::{ExtendableOutput, Update, XofReader};
@@ -43,7 +43,7 @@ pub const MAGIC: &[u8; 8] = b"WENC0002";
 /// Magic, context, seed, `K^alpha`, authentication tag, message length.
 pub const HEADER_BYTES: usize = 8 + 32 + 32 + 384 + 16 + 8;
 pub const MAX_MESSAGE: usize = 1 << 20;
-const BATCH: usize = 1 << 14;
+const BATCH: usize = 1 << 15;
 
 fn params_bytes(p: &Params) -> Vec<u8> {
     [p.ring_degree as u64, p.rows as u64, p.left_legs as u64, p.right_legs as u64, p.c0, p.g, p.quo_chunks as u64, p.rem_chunks as u64]
@@ -121,13 +121,23 @@ struct Writer<'a, W: Write> {
     pub g2: u64,
 }
 
+fn write_compressed_batch<A: AffineRepr + CanonicalSerialize>(out: &mut impl Write, pts: &[A]) -> Result<()> {
+    let width = A::zero().compressed_size();
+    let mut buf = vec![0u8; pts.len() * width];
+    buf.par_chunks_exact_mut(width).zip(pts.par_iter()).try_for_each(|(dst, pt)| {
+        let mut cur = dst;
+        pt.serialize_compressed(&mut cur)
+    })?;
+    out.write_all(&buf)?;
+    Ok(())
+}
+
 impl<'a, W: Write> Writer<'a, W> {
     fn g1(&mut self, n: usize, f: impl Fn(usize) -> Fr + Sync) -> Result<()> {
         for start in (0..n).step_by(BATCH) {
             let s: Vec<Fr> = (start..(start + BATCH).min(n)).into_par_iter().map(&f).collect();
-            for pt in self.t1.batch_mul(&s) {
-                pt.serialize_compressed(&mut *self.out)?;
-            }
+            let pts = self.t1.batch_mul(&s);
+            write_compressed_batch(&mut *self.out, &pts)?;
             self.g1 += s.len() as u64;
         }
         Ok(())
@@ -135,9 +145,8 @@ impl<'a, W: Write> Writer<'a, W> {
     fn g2(&mut self, n: usize, f: impl Fn(usize) -> Fr + Sync) -> Result<()> {
         for start in (0..n).step_by(BATCH) {
             let s: Vec<Fr> = (start..(start + BATCH).min(n)).into_par_iter().map(&f).collect();
-            for pt in self.t2.batch_mul(&s) {
-                pt.serialize_compressed(&mut *self.out)?;
-            }
+            let pts = self.t2.batch_mul(&s);
+            write_compressed_batch(&mut *self.out, &pts)?;
             self.g2 += s.len() as u64;
         }
         Ok(())
@@ -228,11 +237,16 @@ fn encrypt_with<W: Write>(
     out.write_all(&(message.len() as u64).to_le_bytes())?;
     out.write_all(&masked)?;
 
-    let count = 2 * (n_unk + 1);
+    let g1_total = (2 * p.left_legs + 1) * (n_unk + 1) + l.delta + l.rem_powers();
+    let g2_total = 2
+        * (p.legs() * (2 * (n_unk + 1) + 1)
+            + (p.quo_chunks + p.rem_chunks) * p.cells()
+            + TIE.len() * (p.n() - 1)
+            + CROSS.len() * (2 * p.n() - 1));
     let mut wr = Writer {
         out,
-        t1: BatchMulPreprocessing::new(G1Projective::generator(), count),
-        t2: BatchMulPreprocessing::new(G2Projective::generator(), count),
+        t1: BatchMulPreprocessing::new(G1Projective::generator(), g1_total),
+        t2: BatchMulPreprocessing::new(G2Projective::generator(), g2_total),
         g1: 0,
         g2: 0,
     };
@@ -266,12 +280,14 @@ fn encrypt_with<W: Write>(
                 }
             };
             // [Omega^{-1} H]_2 with H = (s (r_i + A_i) + theta_i, s (B_i - y_i)).
+            let copy_sl = copy * *sl;
+            let copy_sl_o22_inv = copy_sl * o22_inv;
+            let copy_sl_o12_o22_inv = copy_sl_o22_inv * o12;
             wr.g2(n_unk + 1, |i| {
-                let h2 = *sl * (at.b[i] - y[i]);
-                copy * (*sl * (search::signed(r[i]) + at.a[i]) + theta(i) - o12 * o22_inv * h2)
+                copy_sl * (search::signed(r[i]) + at.a[i]) + copy * theta(i) - copy_sl_o12_o22_inv * (at.b[i] - y[i])
             })?;
-            wr.g2(n_unk + 1, |i| copy * *sl * (at.b[i] - y[i]) * o22_inv)?;
-            wr.g2(1, |_| copy * *sl)?;
+            wr.g2(n_unk + 1, |i| copy_sl_o22_inv * (at.b[i] - y[i]))?;
+            wr.g2(1, |_| copy_sl)?;
         }
         for j in 0..p.quo_chunks {
             let shift = tau_pow(j * l.delta) * zeta_inv[0];
@@ -298,17 +314,142 @@ fn encrypt_with<W: Write>(
     Ok(EncryptReport { g1: wr.g1, g2: wr.g2, seconds_qap, seconds_total: t0.elapsed().as_secs_f64() })
 }
 
-fn read_points<A: AffineRepr + CanonicalDeserialize>(r: &mut impl Read, n: usize, validate: Validate) -> Result<Vec<A>> {
+/// Batch-validate prime-order subgroup membership of BN254 `G2` on-curve points via 10 independent
+/// random linear combinations with fresh secret `OsRng` weights `s = a + 100 * b` (`a, b in 0..100`).
+///
+/// Soundness proof: `#E'(F_{p^2}) = r * h` with `h = 2p - r = 36u^4 + 36u^3 + 30u^2 + 6u + 1`,
+/// whose smallest prime divisor is `q_min = 10069`. Because every scalar `s in [0, 9999]` is
+/// strictly below `q_min`, all `10_000` multiples `{s * T}` of any nonzero cofactor component `T`
+/// are distinct; thus each independent combination misses a non-`G2` point with probability at most
+/// `10^{-4}`, and `10` independent combinations yield soundness error `<= 10^{-40} < 2^{-132.8}`.
+/// Runs strictly before any witness bit is touched (zero witness-oracle leakage).
+fn batch_validate_g2_subgroup(pts: &[G2Affine]) -> Result<()> {
+    const REPS: usize = 10;
+    const HALF: usize = 50; // signed digits in `-49..=50`: 100 values/limb -> 10_000 distinct values < 10_069
+    if pts.len() < 32 {
+        let ok = pts.par_iter().all(|pt| pt.is_in_correct_subgroup_assuming_on_curve());
+        ensure!(ok, "bad group element: G2 point outside prime-order subgroup");
+        return Ok(());
+    }
+    let mut seed = [0u8; 32];
+    OsRng.fill_bytes(&mut seed);
+    let collapse = |buckets: &[G2Projective; HALF]| -> G2Projective {
+        let mut running = G2Projective::zero();
+        let mut total = G2Projective::zero();
+        for b in buckets.iter().rev() {
+            running += b;
+            total += running;
+        }
+        total
+    };
+    let mul_100 = |x: G2Projective| -> G2Projective {
+        // 100 = 64 + 32 + 4
+        let x2 = x.double();
+        let x4 = x2.double();
+        let x8 = x4.double();
+        let x16 = x8.double();
+        let x32 = x16.double();
+        let x64 = x32.double();
+        x64 + x32 + x4
+    };
+    // Run `rep` outer inside each chunk so each worker holds only `2 * 50 = 100` buckets (~14 KiB,
+    // 100% L1-resident) instead of `10 * 198` buckets (285 KiB).
+    let chunk_size = pts.len().div_ceil(rayon::current_num_threads().max(1)).max(512);
+    let partials: Vec<[G2Projective; REPS]> = pts
+        .par_chunks(chunk_size)
+        .enumerate()
+        .map(|(ci, chunk)| {
+            let mut xof = Shake256::default();
+            xof.update(b"witness-enc/v2/g2-batch-subgroup");
+            xof.update(&seed);
+            xof.update(&(ci as u64).to_le_bytes());
+            let mut reader = xof.finalize_xof();
+            let mut raw = vec![0u8; chunk.len() * REPS * 2 + 256];
+            XofReader::read(&mut reader, &mut raw);
+            let mut pos = 0usize;
+            let mut next_signed = || -> i32 {
+                loop {
+                    if pos >= raw.len() {
+                        raw.resize(raw.len() + 256, 0);
+                        XofReader::read(&mut reader, &mut raw[pos..]);
+                    }
+                    let b = raw[pos];
+                    pos += 1;
+                    // Exact rejection sampling (`200 = 2 * 100`): uniform in `-49..=50`.
+                    if b < 200 {
+                        return (b % 100) as i32 - 49;
+                    }
+                }
+            };
+            let mut out = [G2Projective::zero(); REPS];
+            let mut lo_b = [G2Projective::zero(); HALF];
+            let mut hi_b = [G2Projective::zero(); HALF];
+            for slot in &mut out {
+                lo_b.fill(G2Projective::zero());
+                hi_b.fill(G2Projective::zero());
+                for pt in chunk {
+                    if pt.is_zero() {
+                        continue;
+                    }
+                    let a = next_signed();
+                    let b = next_signed();
+                    if a > 0 {
+                        lo_b[(a - 1) as usize] += pt;
+                    } else if a < 0 {
+                        lo_b[(-a - 1) as usize] -= pt;
+                    }
+                    if b > 0 {
+                        hi_b[(b - 1) as usize] += pt;
+                    } else if b < 0 {
+                        hi_b[(-b - 1) as usize] -= pt;
+                    }
+                }
+                *slot = collapse(&lo_b) + mul_100(collapse(&hi_b));
+            }
+            out
+        })
+        .collect();
+    let mut totals = [G2Projective::zero(); REPS];
+    for p in partials {
+        for rep in 0..REPS {
+            totals[rep] += p[rep];
+        }
+    }
+    let aff = G2Projective::normalize_batch(&totals);
+    let ok = aff.par_iter().all(|pt| pt.is_in_correct_subgroup_assuming_on_curve());
+    ensure!(ok, "bad group element: G2 point outside prime-order subgroup");
+    Ok(())
+}
+
+fn read_points<A: AffineRepr + CanonicalDeserialize + 'static>(r: &mut impl Read, n: usize, validate: Validate) -> Result<Vec<A>> {
     let width = A::zero().compressed_size();
     let mut buf = vec![0u8; n * width];
     r.read_exact(&mut buf)?;
+    // On BN254 `G2Affine`, batch-validate prime-order subgroup membership with 132.8-bit soundness
+    // instead of running `n` independent Frobenius/seed scalar multiplications. Every point is still
+    // strictly verified to lie on `E'(F_{p^2})` before batching.
+    if validate == Validate::Yes && std::any::TypeId::of::<A>() == std::any::TypeId::of::<G2Affine>() {
+        let pts: Vec<G2Affine> = buf
+            .par_chunks_exact(width)
+            .map(|b| {
+                let pt = G2Affine::deserialize_with_mode(b, Compress::Yes, Validate::No)
+                    .map_err(|e| anyhow::anyhow!("bad group element: {e}"))?;
+                ensure!(pt.is_on_curve(), "bad group element: point not on curve");
+                Ok(pt)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        batch_validate_g2_subgroup(&pts)?;
+        // SAFETY: `TypeId::of::<A>() == TypeId::of::<G2Affine>()`, so `Vec<G2Affine>` is `Vec<A>`.
+        let boxed: Box<dyn std::any::Any> = Box::new(pts);
+        return Ok(*boxed.downcast::<Vec<A>>().expect("G2Affine type match"));
+    }
     buf.par_chunks_exact(width)
         .map(|b| A::deserialize_with_mode(b, Compress::Yes, validate).map_err(|e| anyhow::anyhow!("bad group element: {e}")))
         .collect()
 }
 
 /// `sum_i w_i P_i` over the next `w.len()` points.
-fn bool_sum<A: AffineRepr + CanonicalDeserialize>(r: &mut impl Read, w: &[u8], v: Validate) -> Result<A::Group> {
+fn bool_sum<A: AffineRepr + CanonicalDeserialize + 'static>(r: &mut impl Read, w: &[u8], v: Validate) -> Result<A::Group> {
     let mut acc = A::Group::zero();
     for start in (0..w.len()).step_by(BATCH) {
         let end = (start + BATCH).min(w.len());
@@ -317,14 +458,17 @@ fn bool_sum<A: AffineRepr + CanonicalDeserialize>(r: &mut impl Read, w: &[u8], v
             .par_iter()
             .zip(&w[start..end])
             .filter(|(_, b)| **b == 1)
-            .map(|(p, _)| p.into_group())
+            .fold(A::Group::zero, |mut sum, (p, _)| {
+                sum += p;
+                sum
+            })
             .reduce(A::Group::zero, |a, b| a + b);
     }
     Ok(acc)
 }
 
 /// The MSMs `sum_k coeffs[s][k] P_k` for several coefficient vectors over the next `n` points.
-fn msms<A: AffineRepr<ScalarField = Fr> + CanonicalDeserialize>(
+fn msms<A: AffineRepr<ScalarField = Fr> + CanonicalDeserialize + 'static>(
     r: &mut impl Read,
     n: usize,
     coeffs: &[Vec<Fr>],
@@ -366,7 +510,7 @@ impl Assign<'_> {
         }
     }
     /// `sum_i w_i P_i` over the next `len` points.
-    fn sum<A: AffineRepr<ScalarField = Fr> + CanonicalDeserialize>(&self, r: &mut impl Read, v: Validate) -> Result<A::Group>
+    fn sum<A: AffineRepr<ScalarField = Fr> + CanonicalDeserialize + 'static>(&self, r: &mut impl Read, v: Validate) -> Result<A::Group>
     where
         A::Group: VariableBaseMSM<MulBase = A>,
     {
@@ -515,14 +659,27 @@ fn decrypt_inner(
     input.read_exact(&mut seed)?;
     let k_alpha = Gt::deserialize_compressed(&mut *input)?;
     if opts.validate_points {
-        ensure!(k_alpha.0.pow(Fr::MODULUS) == Fq12::one(), "target element outside prime-order subgroup");
+        // Exact equivalence to `k_alpha^r == 1`: verify `k_alpha` lies in the cyclotomic subgroup
+        // `G_{Phi_6}` (`x * conj(x) == 1` and `x^{p^2} == x^{p^4} * x`) so `cyclotomic_exp(r)` is sound.
+        let mut conj = k_alpha.0;
+        conj.conjugate_in_place();
+        let mut f2 = k_alpha.0;
+        f2.frobenius_map_in_place(2);
+        let mut f4 = k_alpha.0;
+        f4.frobenius_map_in_place(4);
+        let in_cyc = !k_alpha.0.is_zero() && (k_alpha.0 * conj == Fq12::one()) && (f2 == f4 * k_alpha.0);
+        ensure!(
+            in_cyc && k_alpha.0.cyclotomic_exp(Fr::MODULUS) == Fq12::one(),
+            "target element outside prime-order subgroup"
+        );
     }
     let mut tag = [0; 16];
     input.read_exact(&mut tag)?;
     let mut len = [0u8; 8];
     input.read_exact(&mut len)?;
-    let len = u64::from_le_bytes(len) as usize;
-    ensure!(len <= MAX_MESSAGE, "message length");
+    let len_u64 = u64::from_le_bytes(len);
+    ensure!(len_u64 <= MAX_MESSAGE as u64, "message length");
+    let len = len_u64 as usize;
     ensure!(ctx == context(s, p, len), "ciphertext is for another statement, parameters or length");
     let mut masked = vec![0u8; len];
     input.read_exact(&mut masked)?;
@@ -647,4 +804,40 @@ fn decrypt_inner(
         return Ok((Outcome::Refused, rep));
     }
     Ok((Outcome::Message(masked), rep))
+}
+
+#[cfg(test)]
+mod g2_subgroup_batch_tests {
+    use super::*;
+
+    #[test]
+    fn batch_g2_validation_accepts_valid_and_rejects_hidden_cofactor_point() {
+        let mut rng = rand::rngs::OsRng;
+        let g = G2Projective::generator();
+        let mut pts: Vec<G2Affine> = (0..512)
+            .map(|i| (g * Fr::from((i + 1) as u64)).into_affine())
+            .collect();
+        batch_validate_g2_subgroup(&pts).expect("honest G2 points must pass");
+
+        // Construct an explicit on-curve point NOT in the prime-order subgroup G2:
+        // sample random compressed points until finding one with non-trivial cofactor part, then
+        // multiply by `r = Fr::MODULUS` to isolate a pure cofactor-order point.
+        let bad = loop {
+            let x = ark_bn254::Fq2::rand(&mut rng);
+            if let Some(p) = G2Affine::get_point_from_x_unchecked(x, false) {
+                if p.is_on_curve() && !p.is_in_correct_subgroup_assuming_on_curve() {
+                    let pure_cofactor = p.mul_bigint(Fr::MODULUS).into_affine();
+                    if !pure_cofactor.is_zero() {
+                        break pure_cofactor;
+                    }
+                }
+            }
+        };
+        assert!(bad.is_on_curve() && !bad.is_in_correct_subgroup_assuming_on_curve());
+        pts[257] = bad;
+        assert!(
+            batch_validate_g2_subgroup(&pts).is_err(),
+            "single hidden cofactor point among 512 G2 points must be rejected"
+        );
+    }
 }

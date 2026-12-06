@@ -733,7 +733,7 @@ impl<'a> WordAndZkCo<'a> {
     }
 
     fn bind(&self, layout: &Layout, t: &mut BinTranscript) -> Result<(Vec<BinExt>, Vec<BinExt>), WordOpsError> {
-        if layout.segment(self.seg).vars != self.system.segment_vars() {
+        if layout.segments().get(self.seg.0).is_none_or(|s| s.vars != self.system.segment_vars()) {
             return Err(WordOpsError::Segment);
         }
         t.absorb(LABEL, &self.digest);
@@ -887,7 +887,7 @@ fn check_blinding_points(co: &WordAndZkCo<'_>, r_outer: &[BinExt], rho: &[BinExt
     if r_rb == BinExt::ZERO || r_rb == BinExt::ONE {
         return Err(WordOpsError::Blinding);
     }
-    if r_i[mv..rv].iter().any(|&x| x == BinExt::ONE) {
+    if r_i[mv..rv].contains(&BinExt::ONE) {
         return Err(WordOpsError::Blinding);
     }
     let mut outer_span = Vec::with_capacity(BIT_VARS + mv);

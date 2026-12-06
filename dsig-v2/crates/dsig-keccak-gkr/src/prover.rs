@@ -53,15 +53,16 @@ impl BatchCommitProof {
         let root: [u8; 50] = bytes[..50].try_into().ok()?;
         let gkr_len = u32::from_le_bytes(bytes[50..54].try_into().ok()?) as usize;
         let gkr_end = 54usize.checked_add(gkr_len)?;
-        if gkr_end + 4 > bytes.len() {
+        let pcs_start = gkr_end.checked_add(4)?;
+        if pcs_start > bytes.len() {
             return None;
         }
         let gkr = GkrProof::from_bytes(&bytes[54..gkr_end])?;
-        let pcs_len = u32::from_le_bytes(bytes[gkr_end..gkr_end + 4].try_into().ok()?) as usize;
-        if gkr_end + 4 + pcs_len != bytes.len() {
+        let pcs_len = u32::from_le_bytes(bytes[gkr_end..pcs_start].try_into().ok()?) as usize;
+        if pcs_start.checked_add(pcs_len)? != bytes.len() {
             return None;
         }
-        let pcs = BinPcsProof::from_bytes(&bytes[gkr_end + 4..])?;
+        let pcs = BinPcsProof::from_bytes(&bytes[pcs_start..])?;
         Some(Self { commitment: BinCommitment { root }, gkr, pcs })
     }
 }

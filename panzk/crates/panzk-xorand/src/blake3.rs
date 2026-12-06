@@ -289,6 +289,7 @@ pub fn xof_output(root: &CompressionCall, out: &mut [u8]) {
 // XOR-AND circuit construction (`11,264` rows, `2^14` segment)
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn g_circuit(
     b: &mut CircuitBuilder,
     state: &mut [[Lin; 32]; 16],
@@ -503,6 +504,7 @@ impl Blake3ZkSpineProof {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fix_blake3_public_statement(
     wiring: &mut Wiring,
     pos_of: impl Fn(usize) -> usize,

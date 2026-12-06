@@ -51,7 +51,7 @@ use dsig_field::merkle::{MerkleTree, hash_field_leaf, root_from_opening};
 use dsig_field::par;
 use dsig_field::rng::XofRng;
 
-use crate::ext::{BIN_EXT_BYTES, BinExt, dot, dot_gf64};
+use crate::ext::{BIN_EXT_BYTES, BinExt, dot, dot_gf64, fold_pair_gf64_slice, fold_pair_slice, mul_add_slice, pair_dot_diff, pair_dot_diff_gf64, scale_slice};
 use crate::gf64::{GF2_64, dual_basis, trace_one_elem};
 use crate::pcs::PhiLut;
 use crate::poly::{StreamingEq, eq_table};
@@ -245,6 +245,7 @@ struct MerkleTree32 {
 }
 
 impl MerkleTree32 {
+    #[cfg(test)]
     fn from_leaves(count: usize, leaf: impl Fn(usize) -> Digest32 + Sync) -> Self {
         assert!(count.is_power_of_two() && count >= 1);
         let mut nodes = vec![[0u8; DIGEST32_BYTES]; 2 * count];
@@ -253,6 +254,12 @@ impl MerkleTree32 {
                 *d = leaf(off + k);
             }
         });
+        Self::from_heap_nodes(nodes)
+    }
+
+    fn from_heap_nodes(mut nodes: Vec<Digest32>) -> Self {
+        assert!(nodes.len() >= 2 && nodes.len().is_power_of_two());
+        let count = nodes.len() / 2;
         let mut width = count;
         while width > 1 {
             let half = width / 2;
@@ -338,24 +345,85 @@ enum LigeroMerkle {
     M50(MerkleTree),
 }
 
+/// Absorb a horizontal strip of `take <= 16` columns of `code_rows` simultaneously with 4-way
+/// SIMD `keccak_p12_batch`, reading rows sequentially in cache with zero heap allocations.
+fn hash_columns_states(code_rows: &[Vec<GF2_64>], col_off: usize, states: &mut [State]) {
+    const RATE_LANES: usize = 17; // 136 bytes / 8 bytes per u64 lane
+    let n_rows = code_rows.len();
+    let take = states.len();
+    for st in states.iter_mut() {
+        *st = [0u64; 25];
+    }
+    let mut r = 0usize;
+    while r + RATE_LANES <= n_rows {
+        for lane in 0..RATE_LANES {
+            let row = &code_rows[r + lane][col_off..col_off + take];
+            for k in 0..take {
+                states[k][lane] ^= row[k].0;
+            }
+        }
+        keccak_p12_batch(states);
+        r += RATE_LANES;
+    }
+    let rem = n_rows - r;
+    for lane in 0..rem {
+        let row = &code_rows[r + lane][col_off..col_off + take];
+        for k in 0..take {
+            states[k][lane] ^= row[k].0;
+        }
+    }
+    for st in states.iter_mut() {
+        st[rem] ^= DOMAIN_LEAF as u64;
+        st[RATE_LANES - 1] ^= 0x8000_0000_0000_0000;
+    }
+    keccak_p12_batch(states);
+}
+
 impl LigeroMerkle {
     fn from_columns(profile: BinZkProfile, code_rows: &[Vec<GF2_64>], code_cols: usize) -> Self {
-        let n_rows = code_rows.len();
+        const CHUNK: usize = 16;
         match profile {
-            BinZkProfile::Everyday80 => Self::M32(MerkleTree32::from_leaves(code_cols, |j| {
-                let mut col = Vec::with_capacity(n_rows);
-                for r in code_rows {
-                    col.push(r[j]);
-                }
-                hash_leaf_gf64_32(&col)
-            })),
-            BinZkProfile::Standard128 => Self::M50(MerkleTree::from_leaves(code_cols, |j| {
-                let mut col = Vec::with_capacity(n_rows);
-                for r in code_rows {
-                    col.push(r[j]);
-                }
-                hash_field_leaf(&col)
-            })),
+            BinZkProfile::Everyday80 => {
+                let mut nodes = vec![[0u8; DIGEST32_BYTES]; 2 * code_cols];
+                par::for_each_chunk_mut(&mut nodes[code_cols..], 256, |off, chunk| {
+                    let mut states = [[0u64; 25]; CHUNK];
+                    let mut i = 0usize;
+                    while i < chunk.len() {
+                        let take = CHUNK.min(chunk.len() - i);
+                        hash_columns_states(code_rows, off + i, &mut states[..take]);
+                        for k in 0..take {
+                            for lane in 0..4 {
+                                chunk[i + k][8 * lane..8 * lane + 8]
+                                    .copy_from_slice(&states[k][lane].to_le_bytes());
+                            }
+                        }
+                        i += take;
+                    }
+                });
+                Self::M32(MerkleTree32::from_heap_nodes(nodes))
+            }
+            BinZkProfile::Standard128 => {
+                let mut nodes = vec![[0u8; DIGEST_BYTES]; 2 * code_cols];
+                par::for_each_chunk_mut(&mut nodes[code_cols..], 256, |off, chunk| {
+                    let mut states = [[0u64; 25]; CHUNK];
+                    let mut i = 0usize;
+                    while i < chunk.len() {
+                        let take = CHUNK.min(chunk.len() - i);
+                        hash_columns_states(code_rows, off + i, &mut states[..take]);
+                        for k in 0..take {
+                            for lane in 0..6 {
+                                chunk[i + k][8 * lane..8 * lane + 8]
+                                    .copy_from_slice(&states[k][lane].to_le_bytes());
+                            }
+                            let tail = states[k][6].to_le_bytes();
+                            chunk[i + k][48] = tail[0];
+                            chunk[i + k][49] = tail[1];
+                        }
+                        i += take;
+                    }
+                });
+                Self::M50(MerkleTree::from_heap_nodes(nodes))
+            }
         }
     }
 
@@ -1027,9 +1095,7 @@ fn build_w_col(params: &ZkLigeroParams, weights: &[BinExt], eq_r: &[BinExt]) -> 
             break;
         }
         let take = data_cols.min(weights.len() - start);
-        for c in 0..take {
-            w_col[q + c] ^= er * weights[start + c];
-        }
+        mul_add_slice(er, &weights[start..start + take], &mut w_col[q..q + take]);
     }
     w_col
 }
@@ -1075,27 +1141,20 @@ pub(crate) fn open_ligero_bound(
     let mut r_row = Vec::with_capacity(params.log_r);
     let mut prefix = BinExt::ONE;
 
-    // Round 0: `m_rows` is in `GF2_64` (fast SIMD `dot_gf64`).
-    let (c0_0, c2_0) = {
+    // Round 0: `m_rows` is in `GF2_64` (zero-alloc SIMD `pair_dot_diff_gf64`).
+    let [c0_0, c2_0] = {
         let half = params.num_rows / 2;
         par::fold_range(
             half,
             4,
-            || (BinExt::ZERO, BinExt::ZERO),
-            |(a0, a2), j| {
+            || [BinExt::ZERO; 2],
+            |[a0, a2], j| {
                 let m0 = &state.m_rows[2 * j][q..q + data_cols];
                 let m1 = &state.m_rows[2 * j + 1][q..q + data_cols];
-                let w0 = &w_rows[2 * j];
-                let w1 = &w_rows[2 * j + 1];
-                let mut m_diff = Vec::with_capacity(data_cols);
-                let mut w_diff = Vec::with_capacity(data_cols);
-                for c in 0..data_cols {
-                    m_diff.push(m0[c] ^ m1[c]);
-                    w_diff.push(w0[c] ^ w1[c]);
-                }
-                (a0 ^ dot_gf64(w0, m0), a2 ^ dot_gf64(&w_diff, &m_diff))
+                let [p0, p2] = pair_dot_diff_gf64(&w_rows[2 * j], &w_rows[2 * j + 1], m0, m1);
+                [a0 ^ p0, a2 ^ p2]
             },
-            |(x0, x2), (y0, y2)| (x0 ^ y0, x2 ^ y2),
+            |[x0, x2], [y0, y2]| [x0 ^ y0, x2 ^ y2],
         )
     };
     let c0_0 = c0_0 ^ (lambda_sc * prefix * state.row_mask.a0[0]);
@@ -1108,40 +1167,34 @@ pub(crate) fn open_ligero_bound(
     r_row.push(r0);
     prefix *= r0;
 
-    // Fold round 0 into `BinExt` rows.
+    // Fold round 0 into `BinExt` rows using fused SIMD slice kernels.
     let mut m_cur: Vec<Vec<BinExt>> = par::map_range(params.num_rows / 2, 2, |j| {
-        let m0 = &state.m_rows[2 * j][q..q + data_cols];
-        let m1 = &state.m_rows[2 * j + 1][q..q + data_cols];
-        (0..data_cols)
-            .map(|c| BinExt::from_gf64(m0[c]) ^ r0.mul_gf64(m0[c] ^ m1[c]))
-            .collect()
+        let mut out = vec![BinExt::ZERO; data_cols];
+        fold_pair_gf64_slice(
+            &state.m_rows[2 * j][q..q + data_cols],
+            &state.m_rows[2 * j + 1][q..q + data_cols],
+            r0,
+            &mut out,
+        );
+        out
     });
     w_rows = par::map_range(params.num_rows / 2, 2, |j| {
-        let w0 = &w_rows[2 * j];
-        let w1 = &w_rows[2 * j + 1];
-        (0..data_cols).map(|c| w0[c] ^ (r0 * (w0[c] ^ w1[c]))).collect()
+        let mut out = vec![BinExt::ZERO; data_cols];
+        fold_pair_slice(&w_rows[2 * j], &w_rows[2 * j + 1], r0, &mut out);
+        out
     });
 
     for k in 1..params.log_r {
         let half = m_cur.len() / 2;
-        let (mut c0, mut c2) = par::fold_range(
+        let [mut c0, mut c2] = par::fold_range(
             half,
             4,
-            || (BinExt::ZERO, BinExt::ZERO),
-            |(a0, a2), j| {
-                let m0 = &m_cur[2 * j];
-                let m1 = &m_cur[2 * j + 1];
-                let w0 = &w_rows[2 * j];
-                let w1 = &w_rows[2 * j + 1];
-                let mut m_diff = Vec::with_capacity(data_cols);
-                let mut w_diff = Vec::with_capacity(data_cols);
-                for c in 0..data_cols {
-                    m_diff.push(m0[c] ^ m1[c]);
-                    w_diff.push(w0[c] ^ w1[c]);
-                }
-                (a0 ^ dot(w0, m0), a2 ^ dot(&w_diff, &m_diff))
+            || [BinExt::ZERO; 2],
+            |[a0, a2], j| {
+                let [p0, p2] = pair_dot_diff(&w_rows[2 * j], &w_rows[2 * j + 1], &m_cur[2 * j], &m_cur[2 * j + 1]);
+                [a0 ^ p0, a2 ^ p2]
             },
-            |(x0, x2), (y0, y2)| (x0 ^ y0, x2 ^ y2),
+            |[x0, x2], [y0, y2]| [x0 ^ y0, x2 ^ y2],
         );
         c0 ^= lambda_sc * prefix * state.row_mask.a0[k];
         c2 ^= lambda_sc * prefix * state.row_mask.a2[k];
@@ -1154,14 +1207,14 @@ pub(crate) fn open_ligero_bound(
         prefix *= rk;
 
         m_cur = par::map_range(half, 2, |j| {
-            let m0 = &m_cur[2 * j];
-            let m1 = &m_cur[2 * j + 1];
-            (0..data_cols).map(|c| m0[c] ^ (rk * (m0[c] ^ m1[c]))).collect()
+            let mut out = vec![BinExt::ZERO; data_cols];
+            fold_pair_slice(&m_cur[2 * j], &m_cur[2 * j + 1], rk, &mut out);
+            out
         });
         w_rows = par::map_range(half, 2, |j| {
-            let w0 = &w_rows[2 * j];
-            let w1 = &w_rows[2 * j + 1];
-            (0..data_cols).map(|c| w0[c] ^ (rk * (w0[c] ^ w1[c]))).collect()
+            let mut out = vec![BinExt::ZERO; data_cols];
+            fold_pair_slice(&w_rows[2 * j], &w_rows[2 * j + 1], rk, &mut out);
+            out
         });
     }
     let _v_sc = running;
@@ -1796,34 +1849,40 @@ fn build_trace_ligero_query(
         (BinExt::ONE, BinExt::ZERO)
     };
 
-    let psi = build_psi_lut(&eq_lo, gamma);
     let mut w_total = vec![BinExt::ZERO; params.ligero.msg_len];
 
     // Equation 2 (scaled by `eta_trace`) on `data_words` and `blind_words`:
-    let eq_hi = StreamingEq::new(z_hi);
-    if eta_trace != BinExt::ZERO && scale_data != BinExt::ZERO {
-        let lo_len = eq_hi.lo_len();
-        let lo_vars = eq_hi.lo_vars();
-        let lo_tab = eq_hi.lo_table();
-        let data_dst = &mut w_total[..params.data_words()];
-        par::for_each_aligned_chunk_mut(data_dst, lo_len, 4, |start, chunk| {
-            for (sub_idx, sub) in chunk.chunks_exact_mut(lo_len).enumerate() {
-                let blk_s = scale_data * eq_hi.block_scale((start >> lo_vars) + sub_idx);
-                if blk_s == BinExt::ZERO {
-                    continue;
+    // Fold `eta_trace` into `gamma` once (320 muls instead of `data_words + blind_words` muls).
+    if eta_trace != BinExt::ZERO && (scale_data != BinExt::ZERO || (params.blind_words > 0 && scale_blind != BinExt::ZERO)) {
+        let mut gamma_scaled = [BinExt::ZERO; 320];
+        scale_slice(eta_trace, gamma, &mut gamma_scaled);
+        let psi = build_psi_lut(&eq_lo, &gamma_scaled);
+        let eq_hi = StreamingEq::new(z_hi);
+        if scale_data != BinExt::ZERO {
+            let lo_len = eq_hi.lo_len();
+            let lo_vars = eq_hi.lo_vars();
+            let lo_tab = eq_hi.lo_table();
+            let data_dst = &mut w_total[..params.data_words()];
+            par::for_each_aligned_chunk_mut(data_dst, lo_len, 4, |start, chunk| {
+                for (sub_idx, sub) in chunk.chunks_exact_mut(lo_len).enumerate() {
+                    let blk_s = scale_data * eq_hi.block_scale((start >> lo_vars) + sub_idx);
+                    if blk_s == BinExt::ZERO {
+                        continue;
+                    }
+                    scale_slice(blk_s, lo_tab, sub);
+                    for slot in sub.iter_mut() {
+                        *slot = psi.apply(*slot);
+                    }
                 }
-                for (slot, &e_lo) in sub.iter_mut().zip(lo_tab) {
-                    *slot ^= eta_trace * psi.apply(blk_s * e_lo);
+            });
+        }
+        if params.blind_words > 0 && scale_blind != BinExt::ZERO {
+            let off_b = params.off_blind();
+            for y in 0..params.blind_words {
+                let wy = scale_blind * eq_hi.eval_at(y);
+                if wy != BinExt::ZERO {
+                    w_total[off_b + y] ^= psi.apply(wy);
                 }
-            }
-        });
-    }
-    if eta_trace != BinExt::ZERO && params.blind_words > 0 && scale_blind != BinExt::ZERO {
-        let off_b = params.off_blind();
-        for y in 0..params.blind_words {
-            let wy = scale_blind * eq_hi.eval_at(y);
-            if wy != BinExt::ZERO {
-                w_total[off_b + y] ^= eta_trace * psi.apply(wy);
             }
         }
     }

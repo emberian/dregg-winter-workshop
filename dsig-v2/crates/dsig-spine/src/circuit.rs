@@ -275,7 +275,7 @@ impl<'a> CircuitCo<'a> {
     }
 
     fn bind(&self, layout: &Layout, t: &mut BinTranscript) -> Result<Vec<BinExt>, CircuitError> {
-        if layout.segment(self.seg).vars != self.table.segment_vars() {
+        if layout.segments().get(self.seg.0).is_none_or(|s| s.vars != self.table.segment_vars()) {
             return Err(CircuitError::Segment);
         }
         t.absorb(LABEL, &self.table.digest);
@@ -464,7 +464,7 @@ impl<'a> CircuitZkCo<'a> {
     }
 
     fn bind(&self, layout: &Layout, t: &mut BinTranscript) -> Result<Vec<BinExt>, CircuitError> {
-        if layout.segment(self.seg).vars != Self::segment_vars(self.table) {
+        if layout.segments().get(self.seg.0).is_none_or(|s| s.vars != Self::segment_vars(self.table)) {
             return Err(CircuitError::Segment);
         }
         t.absorb(LABEL, b"zk");

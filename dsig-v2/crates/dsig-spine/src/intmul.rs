@@ -633,7 +633,7 @@ impl IntMulZkCo {
     }
 
     fn bind(&self, layout: &Layout, t: &mut BinTranscript) -> Result<(), IntMulError> {
-        if layout.segment(self.seg).vars != self.mode.segment_vars() {
+        if layout.segments().get(self.seg.0).is_none_or(|s| s.vars != self.mode.segment_vars()) {
             return Err(IntMulError::Segment);
         }
         let mode_tag = match self.mode {

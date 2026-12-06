@@ -9,7 +9,7 @@
 
 use ark_bn254::{Bn254, Fr};
 use ark_ec::pairing::PairingOutput;
-use ark_ff::Zero;
+use ark_ff::{CyclotomicMultSubgroup, Zero};
 use rayon::prelude::*;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,6 +23,30 @@ pub fn signed(t: i128) -> Fr {
     } else {
         m
     }
+}
+
+/// Fast cyclotomic scalar multiplication `[k]_T` in `G_T` using Granger–Scott cyclotomic squarings
+/// and cheap conjugation for negative exponents.
+#[inline]
+fn gt_mul_u128(base: &Gt, k: u128) -> Gt {
+    if k == 0 || base.is_zero() {
+        return Gt::zero();
+    }
+    if k == 1 {
+        return *base;
+    }
+    let limbs = [k as u64, (k >> 64) as u64];
+    let len = if limbs[1] == 0 { 1 } else { 2 };
+    PairingOutput(base.0.cyclotomic_exp(&limbs[..len]))
+}
+
+#[inline]
+fn gt_mul_signed(base: &Gt, t: i128) -> Gt {
+    let mut v = gt_mul_u128(base, t.unsigned_abs());
+    if t < 0 {
+        v.0.cyclotomic_inverse_in_place();
+    }
+    v
 }
 
 /// A 64-bit fingerprint of the sign class of `v`: two limbs of its `F_{p^6}` part, in the
@@ -74,18 +98,73 @@ pub fn search_capped(base: Gt, target: Gt, bound: u128, babies: usize, max_giant
         return (if target.is_zero() { Some(0) } else { None }, st);
     }
     let babies = babies.max(1);
-    // Baby table: (fingerprint, index), sorted.
-    let chunk = 1 << 14;
-    let mut table: Vec<(u64, u32)> = vec![(0, 0); babies];
-    table.par_chunks_mut(chunk).enumerate().for_each(|(ci, out)| {
-        let start = ci * chunk;
-        let mut v = base * Fr::from(start as u64);
-        for (k, e) in out.iter_mut().enumerate() {
-            *e = (fingerprint(&v), (start + k) as u32);
-            v += base;
+    // Baby table: `(fingerprint, index)`, sorted.
+    // Every `k in 1..babies` is uniquely `m * 2^j` (`m` odd): step odd `m` by `base2 = [2]base`
+    // (`babies / 2` `Fq12::mul`s) and generate `2m, 4m, ...` via `cyclotomic_square_in_place`
+    // (~4.5x cheaper than `Fq12::mul`), halving `Fq12` multiplications with zero extra memory.
+    let mut base2 = base;
+    base2.0.cyclotomic_square_in_place();
+    let num_odds = babies / 2;
+    const ODD_CHUNK: usize = 1 << 12;
+    let odd_chunks = num_odds.div_ceil(ODD_CHUNK);
+    let parts: Vec<Vec<(u64, u32)>> = (0..odd_chunks)
+        .into_par_iter()
+        .map(|ci| {
+            let o_lo = ci * ODD_CHUNK;
+            let o_hi = (o_lo + ODD_CHUNK).min(num_odds);
+            let mut local = Vec::with_capacity((o_hi - o_lo) * 2 + 1);
+            if ci == 0 {
+                local.push((fingerprint(&Gt::zero()), 0u32));
+            }
+            let first_odd = 2 * o_lo + 1;
+            let mut v_odd = gt_mul_u128(&base, first_odd as u128);
+            for oi in o_lo..o_hi {
+                let m = 2 * oi + 1;
+                local.push((fingerprint(&v_odd), m as u32));
+                let mut idx = m << 1;
+                if idx < babies {
+                    let mut v_dbl = v_odd;
+                    while idx < babies {
+                        v_dbl.0.cyclotomic_square_in_place();
+                        local.push((fingerprint(&v_dbl), idx as u32));
+                        idx <<= 1;
+                    }
+                }
+                if oi + 1 < o_hi {
+                    v_odd += base2;
+                }
+            }
+            local
+        })
+        .collect();
+    let mut table: Vec<(u64, u32)> = if parts.is_empty() {
+        vec![(fingerprint(&Gt::zero()), 0u32)]
+    } else {
+        let mut flat = Vec::with_capacity(babies);
+        for part in parts {
+            flat.extend_from_slice(&part);
         }
-    });
+        flat
+    };
+    debug_assert_eq!(table.len(), babies);
     table.par_sort_unstable();
+    // 16-bit top-prefix bucket directory (256 KiB) for large baby tables: shrinks giant-step lookup
+    // from `log2(babies)` random DRAM probes to 1-2 cache lines.
+    const PREFIX_BITS: usize = 16;
+    const PREFIX_BUCKETS: usize = 1 << PREFIX_BITS;
+    let prefix_index: Option<Vec<u32>> = if babies >= 4096 {
+        let mut off = vec![0u32; PREFIX_BUCKETS + 1];
+        for &(fp, _) in &table {
+            off[((fp >> (64 - PREFIX_BITS)) as usize) + 1] += 1;
+        }
+        for i in 1..=PREFIX_BUCKETS {
+            off[i] += off[i - 1];
+        }
+        Some(off)
+    } else {
+        None
+    };
+
     st.baby_steps = babies as u64;
     let stride = (2 * babies - 1) as i128;
     let rounds = (bound as i128 / stride) + 1;
@@ -98,6 +177,11 @@ pub fn search_capped(base: Gt, target: Gt, bound: u128, babies: usize, max_giant
     // The least `end` with `positions(end) >= m`.
     let limit = max_giant.map_or(rounds + 1, |m| (rounds + 1).min((m as i128 + 2) / 2));
     let threads = rayon::current_num_threads().max(1) as i128;
+    // Precompute `giant` and `-giant` once outside the parallel rounds loop.
+    let giant_pos = gt_mul_u128(&base, stride as u128);
+    let mut giant_neg = giant_pos;
+    giant_neg.0.cyclotomic_inverse_in_place();
+
     // Rounds of growing width over |j|: all of a round is searched before the next. The widths
     // do not depend on `threads`, so neither does where a capped search stops.
     let mut lo: i128 = 0;
@@ -111,12 +195,11 @@ pub fn search_capped(base: Gt, target: Gt, bound: u128, babies: usize, max_giant
             if a >= b {
                 return;
             }
-            for sign in [1i128, -1] {
+            for (sign, step) in [(1i128, giant_neg), (-1i128, giant_pos)] {
                 if sign == -1 && a == 0 && b == 1 {
                     continue;
                 }
-                let giant = base * signed(sign * stride);
-                let mut cur = target - base * signed(sign * a * stride);
+                let mut cur = target - gt_mul_signed(&base, sign * a * stride);
                 for j in a..b {
                     if j as u64 > best_j.load(Ordering::Acquire) {
                         break;
@@ -124,14 +207,22 @@ pub fn search_capped(base: Gt, target: Gt, bound: u128, babies: usize, max_giant
                     if !(sign == -1 && j == 0) {
                         let mut made = 0u64;
                         let fp = fingerprint(&cur);
-                        let s = table.partition_point(|e| e.0 < fp);
-                        for e in table[s..].iter().take_while(|e| e.0 == fp) {
+                        let (lo_idx, hi_idx) = match &prefix_index {
+                            Some(off) => {
+                                let bkt = (fp >> (64 - PREFIX_BITS)) as usize;
+                                (off[bkt] as usize, off[bkt + 1] as usize)
+                            }
+                            None => (0, table.len()),
+                        };
+                        let slice = &table[lo_idx..hi_idx];
+                        let s = slice.partition_point(|e| e.0 < fp);
+                        for e in slice[s..].iter().take_while(|e| e.0 == fp) {
                             for t in [sign * j * stride + e.1 as i128, sign * j * stride - e.1 as i128] {
                                 if t.unsigned_abs() > bound {
                                     continue;
                                 }
                                 made += 1;
-                                if base * signed(t) == target {
+                                if gt_mul_signed(&base, t) == target {
                                     *hit.lock().unwrap() = Some(t);
                                     best_j.fetch_min(j as u64, Ordering::AcqRel);
                                 }
@@ -141,7 +232,7 @@ pub fn search_capped(base: Gt, target: Gt, bound: u128, babies: usize, max_giant
                             checks.lock().unwrap().push((j, made));
                         }
                     }
-                    cur -= giant;
+                    cur += step;
                 }
             }
         });

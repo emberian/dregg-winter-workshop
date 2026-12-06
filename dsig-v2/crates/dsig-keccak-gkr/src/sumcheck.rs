@@ -13,6 +13,7 @@
 //! Every wiring round (`sum_{u in {0,1}^11} K(u) * V(u) = wclaim`) sends **2** `BinExt` elements
 //! `[c0, c2]` (`c1 = wclaim ^ c2` in characteristic 2, with zero divisions).
 
+use dsig_binfield::ext::{dot, pair_products_c02, weighted_pair_products};
 use dsig_binfield::poly::{eq_table, fold};
 use dsig_binfield::{BinExt, BinTranscript};
 use dsig_field::par;
@@ -37,7 +38,7 @@ fn even_bits(mut x: u64) -> u32 {
 /// CPU reference.
 pub struct FirstLaneRound {
     eq_x: Vec<BinExt>,
-    sub_lut: [[BinExt; 256]; 4],
+    eq_sub: Vec<BinExt>,
     valid_mask: u32,
 }
 
@@ -48,47 +49,74 @@ impl FirstLaneRound {
         assert!(rx.len() == ROW_VARS && rb_lanes.len() <= 5);
         let pairs = 1usize << rb_lanes.len();
         let eq_sub = eq_table(rb_lanes);
-        let mut sub_lut = [[BinExt::ZERO; 256]; 4];
-        for b in 0..4 {
-            for mask in 1usize..256 {
-                let bit = mask.trailing_zeros() as usize;
-                let idx = 8 * b + bit;
-                sub_lut[b][mask] = sub_lut[b][mask & (mask - 1)] ^ if idx < pairs { eq_sub[idx] } else { BinExt::ZERO };
-            }
-        }
         let valid_mask = if pairs == 32 { u32::MAX } else { (1u32 << pairs) - 1 };
-        Self { eq_x: eq_table(rx), sub_lut, valid_mask }
-    }
-
-    #[inline(always)]
-    fn eval_u32(&self, w: u32) -> BinExt {
-        let b = (w & self.valid_mask).to_le_bytes();
-        self.sub_lut[0][b[0] as usize] ^ self.sub_lut[1][b[1] as usize] ^ self.sub_lut[2][b[2] as usize] ^ self.sub_lut[3][b[3] as usize]
+        Self { eq_x: eq_table(rx), eq_sub, valid_mask }
     }
 
     /// `(c0, c1, c2)` of the block with chi operands `(w0, w1, w2)`, before the block's `eq`
     /// weight; `c1` (the direct sum at 1) only when `need_c1`, else zero.
+    ///
+    /// Swaps the `j in 0..1600` and `q in 0..pairs` sums: accumulates `eq_x[j]` into at most 32
+    /// per-pair XOR buckets (zero field multiplications in the 1600-row loop), then contracts once
+    /// against `eq_sub` via a single SIMD `dot` (at most 64 muls instead of 3,200).
     pub fn block_sums(&self, w0: &Block, w1: &Block, w2: &Block, need_c1: bool) -> (BinExt, BinExt, BinExt) {
-        let (mut b0, mut b1, mut b2) = (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO);
-        for j in 0..STATE_BITS {
-            let ex = self.eq_x[j];
-            let (w0e, w0o) = (even_bits(w0[j]), even_bits(w0[j] >> 1));
-            let (w1e, w1o) = (even_bits(w1[j]), even_bits(w1[j] >> 1));
-            let (w2e, w2o) = (even_bits(w2[j]), even_bits(w2[j] >> 1));
-            let m0 = (w0e ^ w2e) ^ (w1e & w2e);
-            let m2 = (w1e ^ w1o) & (w2e ^ w2o);
-            if m0 != 0 {
-                b0 ^= ex * self.eval_u32(m0);
+        let pairs = self.eq_sub.len();
+        let mut acc0 = [BinExt::ZERO; 32];
+        let mut acc2 = [BinExt::ZERO; 32];
+        if !need_c1 {
+            for j in 0..STATE_BITS {
+                let ex = self.eq_x[j];
+                let (w0e, w1e, w2e) = (even_bits(w0[j]), even_bits(w1[j]), even_bits(w2[j]));
+                let (w1o, w2o) = (even_bits(w1[j] >> 1), even_bits(w2[j] >> 1));
+                let mut m0 = ((w0e ^ w2e) ^ (w1e & w2e)) & self.valid_mask;
+                let mut m2 = ((w1e ^ w1o) & (w2e ^ w2o)) & self.valid_mask;
+                while m0 != 0 {
+                    let q = m0.trailing_zeros() as usize;
+                    acc0[q] ^= ex;
+                    m0 &= m0 - 1;
+                }
+                while m2 != 0 {
+                    let q = m2.trailing_zeros() as usize;
+                    acc2[q] ^= ex;
+                    m2 &= m2 - 1;
+                }
             }
-            if m2 != 0 {
-                b2 ^= ex * self.eval_u32(m2);
+            (dot(&acc0[..pairs], &self.eq_sub), BinExt::ZERO, dot(&acc2[..pairs], &self.eq_sub))
+        } else {
+            let mut acc1 = [BinExt::ZERO; 32];
+            for j in 0..STATE_BITS {
+                let ex = self.eq_x[j];
+                let (w0e, w0o) = (even_bits(w0[j]), even_bits(w0[j] >> 1));
+                let (w1e, w1o) = (even_bits(w1[j]), even_bits(w1[j] >> 1));
+                let (w2e, w2o) = (even_bits(w2[j]), even_bits(w2[j] >> 1));
+                let m0 = ((w0e ^ w2e) ^ (w1e & w2e)) & self.valid_mask;
+                let m2 = ((w1e ^ w1o) & (w2e ^ w2o)) & self.valid_mask;
+                let m1 = ((w0o ^ w2o) ^ (w1o & w2o)) & self.valid_mask;
+                let mut m0w = m0;
+                while m0w != 0 {
+                    let q = m0w.trailing_zeros() as usize;
+                    acc0[q] ^= ex;
+                    m0w &= m0w - 1;
+                }
+                let mut m2w = m2;
+                while m2w != 0 {
+                    let q = m2w.trailing_zeros() as usize;
+                    acc2[q] ^= ex;
+                    m2w &= m2w - 1;
+                }
+                let mut m1w = m0 ^ m1 ^ m2;
+                while m1w != 0 {
+                    let q = m1w.trailing_zeros() as usize;
+                    acc1[q] ^= ex;
+                    m1w &= m1w - 1;
+                }
             }
-            if need_c1 {
-                let m1 = (w0o ^ w2o) ^ (w1o & w2o);
-                b1 ^= ex * self.eval_u32(m0 ^ m1 ^ m2);
-            }
+            (
+                dot(&acc0[..pairs], &self.eq_sub),
+                dot(&acc1[..pairs], &self.eq_sub),
+                dot(&acc2[..pairs], &self.eq_sub),
+            )
         }
-        (b0, b1, b2)
     }
 }
 
@@ -179,7 +207,7 @@ pub(crate) fn prove_main(
     let block_chi: Vec<(Block, Block, Block)> =
         par::map_range(num_blocks, 4, |g| chi_inputs(&trace.blocks[g][layer_idx - 1]));
 
-    let mut rho_b = Vec::with_capacity(m);
+    let mut rho_b: Vec<BinExt> = Vec::with_capacity(m);
 
     // Phase 1: `k = 0 .. lane_vars` directly on bitsliced `u64` lanes.
     for k in 0..lane_vars {
@@ -198,6 +226,301 @@ pub(crate) fn prove_main(
                     let (b0, b1, b2) = first.block_sums(w0, w1, w2, need_c1);
                     let wg = eq_blk_full[g];
                     (a0 ^ (b0 * wg), a1 ^ (b1 * wg), a2 ^ (b2 * wg))
+                },
+                |(x0, x1, x2), (y0, y1, y2)| (x0 ^ y0, x1 ^ y1, x2 ^ y2),
+            )
+        } else if !need_c1 && k == 1 {
+            // `h = 2`: `lut(u) = u0*E0 + u1*E1`, so `lut(u)*lut(v)` lies in the 3-element symmetric
+            // product basis `[E0^2, E1^2, E0*E1]`. Bucket `eq_x[j]` per chunk `q` (zero muls inside
+            // the 1600-row loop) and contract once per chunk (128 muls/block vs 105,600).
+            let eq_lanes = eq_table(&rho_b);
+            let prod_basis = [eq_lanes[0].square(), eq_lanes[1].square(), eq_lanes[0] * eq_lanes[1]];
+            let chunks = 1usize << (lane_vars - 2);
+            const PAIR2: [u8; 16] = {
+                let mut t = [0u8; 16];
+                let mut i = 0usize;
+                while i < 16 {
+                    let u = i & 3;
+                    let v = i >> 2;
+                    let d = (u & v) as u8;
+                    let x = (((u & 1) & (v >> 1)) ^ ((u >> 1) & (v & 1))) as u8;
+                    t[i] = d | (x << 2);
+                    i += 1;
+                }
+                t
+            };
+            par::fold_range(
+                num_blocks,
+                2,
+                || (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO),
+                |(a0, a1, a2), g| {
+                    let (w0, w1, w2) = &block_chi[g];
+                    let mut q0 = [BinExt::ZERO; 16];
+                    let mut q2 = [BinExt::ZERO; 16];
+                    for q in 0..chunks {
+                        let sh = q * 4;
+                        let mut lin0 = [BinExt::ZERO; 2];
+                        let mut pr0 = [BinExt::ZERO; 3];
+                        let mut pr2 = [BinExt::ZERO; 3];
+                        for j in 0..STATE_BITS {
+                            let ex = eq_x[j];
+                            let w02_lo = ((w0[j] ^ w2[j]) >> sh) & 3;
+                            let w1_n = (w1[j] >> sh) & 15;
+                            let w2_n = (w2[j] >> sh) & 15;
+                            let w1_lo = (w1_n & 3) as usize;
+                            let w2_lo = (w2_n & 3) as usize;
+                            let w1_d = ((w1_n ^ (w1_n >> 2)) & 3) as usize;
+                            let w2_d = ((w2_n ^ (w2_n >> 2)) & 3) as usize;
+                            if (w02_lo & 1) != 0 {
+                                lin0[0] ^= ex;
+                            }
+                            if (w02_lo & 2) != 0 {
+                                lin0[1] ^= ex;
+                            }
+                            let mut m0 = PAIR2[w1_lo | (w2_lo << 2)];
+                            while m0 != 0 {
+                                let idx = m0.trailing_zeros() as usize;
+                                pr0[idx] ^= ex;
+                                m0 &= m0 - 1;
+                            }
+                            let mut m2 = PAIR2[w1_d | (w2_d << 2)];
+                            while m2 != 0 {
+                                let idx = m2.trailing_zeros() as usize;
+                                pr2[idx] ^= ex;
+                                m2 &= m2 - 1;
+                            }
+                        }
+                        q0[q] = dot(&lin0, &eq_lanes) ^ dot(&pr0, &prod_basis);
+                        q2[q] = dot(&pr2, &prod_basis);
+                    }
+                    let b0 = dot(&q0[..chunks], &eq_sub);
+                    let b2 = dot(&q2[..chunks], &eq_sub);
+                    let wg = eq_blk_full[g];
+                    (a0 ^ (b0 * wg), a1, a2 ^ (b2 * wg))
+                },
+                |(x0, x1, x2), (y0, y1, y2)| (x0 ^ y0, x1 ^ y1, x2 ^ y2),
+            )
+        } else if !need_c1 && k == 2 {
+            // `h = 4`: 4 linear + 10 symmetric products `E_a * E_b` (`0 <= a <= b < 4`).
+            // 192 muls/block vs 54,400!
+            let eq_lanes = eq_table(&rho_b);
+            let mut prod_basis = [BinExt::ZERO; 10];
+            for a in 0..4 {
+                prod_basis[a] = eq_lanes[a].square();
+            }
+            let mut p_idx = 4usize;
+            for a in 0..4 {
+                for b in a + 1..4 {
+                    prod_basis[p_idx] = eq_lanes[a] * eq_lanes[b];
+                    p_idx += 1;
+                }
+            }
+            let chunks = 1usize << (lane_vars - 3);
+            const PAIR4: [u16; 256] = {
+                let mut t = [0u16; 256];
+                let mut i = 0usize;
+                while i < 256 {
+                    let u = i & 15;
+                    let v = i >> 4;
+                    let mut mask = (u & v) as u16;
+                    let mut bit = 4usize;
+                    let mut a = 0usize;
+                    while a < 4 {
+                        let mut b = a + 1;
+                        while b < 4 {
+                            let c = (((u >> a) & (v >> b)) ^ ((u >> b) & (v >> a))) & 1;
+                            mask |= (c as u16) << bit;
+                            bit += 1;
+                            b += 1;
+                        }
+                        a += 1;
+                    }
+                    t[i] = mask;
+                    i += 1;
+                }
+                t
+            };
+            par::fold_range(
+                num_blocks,
+                2,
+                || (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO),
+                |(a0, a1, a2), g| {
+                    let (w0, w1, w2) = &block_chi[g];
+                    let mut q0 = [BinExt::ZERO; 8];
+                    let mut q2 = [BinExt::ZERO; 8];
+                    for q in 0..chunks {
+                        let sh = q * 8;
+                        let mut lin0 = [BinExt::ZERO; 4];
+                        let mut pr0 = [BinExt::ZERO; 10];
+                        let mut pr2 = [BinExt::ZERO; 10];
+                        for j in 0..STATE_BITS {
+                            let ex = eq_x[j];
+                            let mut w02_lo = (((w0[j] ^ w2[j]) >> sh) & 15) as u32;
+                            let w1_b = ((w1[j] >> sh) & 255) as usize;
+                            let w2_b = ((w2[j] >> sh) & 255) as usize;
+                            let w1_lo = w1_b & 15;
+                            let w2_lo = w2_b & 15;
+                            let w1_d = (w1_b ^ (w1_b >> 4)) & 15;
+                            let w2_d = (w2_b ^ (w2_b >> 4)) & 15;
+                            while w02_lo != 0 {
+                                let idx = w02_lo.trailing_zeros() as usize;
+                                lin0[idx] ^= ex;
+                                w02_lo &= w02_lo - 1;
+                            }
+                            let mut m0 = PAIR4[w1_lo | (w2_lo << 4)];
+                            while m0 != 0 {
+                                let idx = m0.trailing_zeros() as usize;
+                                pr0[idx] ^= ex;
+                                m0 &= m0 - 1;
+                            }
+                            let mut m2 = PAIR4[w1_d | (w2_d << 4)];
+                            while m2 != 0 {
+                                let idx = m2.trailing_zeros() as usize;
+                                pr2[idx] ^= ex;
+                                m2 &= m2 - 1;
+                            }
+                        }
+                        q0[q] = dot(&lin0, &eq_lanes) ^ dot(&pr0, &prod_basis);
+                        q2[q] = dot(&pr2, &prod_basis);
+                    }
+                    let b0 = dot(&q0[..chunks], &eq_sub);
+                    let b2 = dot(&q2[..chunks], &eq_sub);
+                    let wg = eq_blk_full[g];
+                    (a0 ^ (b0 * wg), a1, a2 ^ (b2 * wg))
+                },
+                |(x0, x1, x2), (y0, y1, y2)| (x0 ^ y0, x1 ^ y1, x2 ^ y2),
+            )
+        } else if !need_c1 && k == 3 {
+            // `h = 8`: 8 linear + 36 symmetric products `E_a * E_b` (`0 <= a <= b < 8`).
+            // 320 muls/block vs 28,800!
+            let eq_lanes = eq_table(&rho_b);
+            let mut prod_basis = [BinExt::ZERO; 36];
+            for a in 0..8 {
+                prod_basis[a] = eq_lanes[a].square();
+            }
+            let mut p_idx = 8usize;
+            for a in 0..8 {
+                for b in a + 1..8 {
+                    prod_basis[p_idx] = eq_lanes[a] * eq_lanes[b];
+                    p_idx += 1;
+                }
+            }
+            let chunks = 1usize << (lane_vars - 4);
+            const ROW_OFF: [usize; 7] = [8, 15, 21, 26, 30, 33, 35];
+            par::fold_range(
+                num_blocks,
+                2,
+                || (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO),
+                |(a0, a1, a2), g| {
+                    let (w0, w1, w2) = &block_chi[g];
+                    let mut q0 = [BinExt::ZERO; 4];
+                    let mut q2 = [BinExt::ZERO; 4];
+                    for q in 0..chunks {
+                        let sh = q * 16;
+                        let mut lin0 = [BinExt::ZERO; 8];
+                        let mut pr0 = [BinExt::ZERO; 36];
+                        let mut pr2 = [BinExt::ZERO; 36];
+                        for j in 0..STATE_BITS {
+                            let ex = eq_x[j];
+                            let mut w02_lo = (((w0[j] ^ w2[j]) >> sh) & 0xff) as u32;
+                            let w1_w = ((w1[j] >> sh) & 0xffff) as u32;
+                            let w2_w = ((w2[j] >> sh) & 0xffff) as u32;
+                            let w1_lo = w1_w & 0xff;
+                            let w2_lo = w2_w & 0xff;
+                            let w1_d = (w1_w ^ (w1_w >> 8)) & 0xff;
+                            let w2_d = (w2_w ^ (w2_w >> 8)) & 0xff;
+                            while w02_lo != 0 {
+                                let idx = w02_lo.trailing_zeros() as usize;
+                                lin0[idx] ^= ex;
+                                w02_lo &= w02_lo - 1;
+                            }
+                            let mut d0 = w1_lo & w2_lo;
+                            while d0 != 0 {
+                                let idx = d0.trailing_zeros() as usize;
+                                pr0[idx] ^= ex;
+                                d0 &= d0 - 1;
+                            }
+                            for a in 0..7usize {
+                                let mut m = ((if (w1_lo >> a) & 1 != 0 { w2_lo } else { 0 })
+                                    ^ (if (w2_lo >> a) & 1 != 0 { w1_lo } else { 0 }))
+                                    >> (a + 1);
+                                let base = ROW_OFF[a];
+                                while m != 0 {
+                                    let off = m.trailing_zeros() as usize;
+                                    pr0[base + off] ^= ex;
+                                    m &= m - 1;
+                                }
+                            }
+                            let mut d2 = w1_d & w2_d;
+                            while d2 != 0 {
+                                let idx = d2.trailing_zeros() as usize;
+                                pr2[idx] ^= ex;
+                                d2 &= d2 - 1;
+                            }
+                            for a in 0..7usize {
+                                let mut m = ((if (w1_d >> a) & 1 != 0 { w2_d } else { 0 })
+                                    ^ (if (w2_d >> a) & 1 != 0 { w1_d } else { 0 }))
+                                    >> (a + 1);
+                                let base = ROW_OFF[a];
+                                while m != 0 {
+                                    let off = m.trailing_zeros() as usize;
+                                    pr2[base + off] ^= ex;
+                                    m &= m - 1;
+                                }
+                            }
+                        }
+                        q0[q] = dot(&lin0, &eq_lanes) ^ dot(&pr0, &prod_basis);
+                        q2[q] = dot(&pr2, &prod_basis);
+                    }
+                    let b0 = dot(&q0[..chunks], &eq_sub);
+                    let b2 = dot(&q2[..chunks], &eq_sub);
+                    let wg = eq_blk_full[g];
+                    (a0 ^ (b0 * wg), a1, a2 ^ (b2 * wg))
+                },
+                |(x0, x1, x2), (y0, y1, y2)| (x0 ^ y0, x1 ^ y1, x2 ^ y2),
+            )
+        } else if !need_c1 {
+            // `k = 4` (`chunks = 2`) or `k = 5` (`chunks = 1`, `eq_sub = [1]`):
+            // Swap `q` outer, `j` inner, eliminate `eq_sub` from the 1600-row loop, and contract
+            // against `eq_x[..STATE_BITS]` via SIMD `dot`.
+            let h = 1usize << k;
+            let chunk_bits = 2 * h;
+            let chunks = 1usize << (lane_vars - 1 - k);
+            let h_mask = if h == 64 { u64::MAX } else { (1u64 << h) - 1 };
+            let lut = LaneLut::new(&rho_b);
+            par::fold_range(
+                num_blocks,
+                2,
+                || (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO),
+                |(a0, a1, a2), g| {
+                    let (w0, w1, w2) = &block_chi[g];
+                    let mut v0_buf = [BinExt::ZERO; STATE_BITS];
+                    let mut v2_buf = [BinExt::ZERO; STATE_BITS];
+                    let (mut b0, mut b2) = (BinExt::ZERO, BinExt::ZERO);
+                    for q in 0..chunks {
+                        let sh = q * chunk_bits;
+                        for j in 0..STATE_BITS {
+                            let w02_lo = ((w0[j] ^ w2[j]) >> sh) & h_mask;
+                            let w1_lo = (w1[j] >> sh) & h_mask;
+                            let w1_hi = (w1[j] >> (sh + h)) & h_mask;
+                            let w2_lo = (w2[j] >> sh) & h_mask;
+                            let w2_hi = (w2[j] >> (sh + h)) & h_mask;
+                            v0_buf[j] = lut.eval(w02_lo) ^ (lut.eval(w1_lo) * lut.eval(w2_lo));
+                            v2_buf[j] = lut.eval(w1_lo ^ w1_hi) * lut.eval(w2_lo ^ w2_hi);
+                        }
+                        let q0 = dot(&eq_x[..STATE_BITS], &v0_buf);
+                        let q2 = dot(&eq_x[..STATE_BITS], &v2_buf);
+                        if chunks == 1 {
+                            b0 = q0;
+                            b2 = q2;
+                        } else {
+                            let eq_q = eq_sub[q];
+                            b0 ^= eq_q * q0;
+                            b2 ^= eq_q * q2;
+                        }
+                    }
+                    let wg = eq_blk_full[g];
+                    (a0 ^ (b0 * wg), a1, a2 ^ (b2 * wg))
                 },
                 |(x0, x1, x2), (y0, y1, y2)| (x0 ^ y0, x1 ^ y1, x2 ^ y2),
             )
@@ -224,6 +547,7 @@ pub(crate) fn prove_main(
                             let sh = q * chunk_bits;
                             let eq_q = eq_sub[q];
                             let w02_lo = (w02_word >> sh) & h_mask;
+                            let w02_hi = (w02_word >> (sh + h)) & h_mask;
                             let w1_lo = (w1_word >> sh) & h_mask;
                             let w1_hi = (w1_word >> (sh + h)) & h_mask;
                             let w2_lo = (w2_word >> sh) & h_mask;
@@ -231,19 +555,14 @@ pub(crate) fn prove_main(
 
                             let v0 = lut.eval(w02_lo) ^ (lut.eval(w1_lo) * lut.eval(w2_lo));
                             let v2 = lut.eval(w1_lo ^ w1_hi) * lut.eval(w2_lo ^ w2_hi);
+                            let v_at_1 = lut.eval(w02_hi) ^ (lut.eval(w1_hi) * lut.eval(w2_hi));
                             r0 ^= eq_q * v0;
                             r2 ^= eq_q * v2;
-                            if need_c1 {
-                                let w02_hi = (w02_word >> (sh + h)) & h_mask;
-                                let v_at_1 = lut.eval(w02_hi) ^ (lut.eval(w1_hi) * lut.eval(w2_hi));
-                                r1 ^= eq_q * (v0 ^ v_at_1 ^ v2);
-                            }
+                            r1 ^= eq_q * (v0 ^ v_at_1 ^ v2);
                         }
                         b0 ^= ex * r0;
                         b2 ^= ex * r2;
-                        if need_c1 {
-                            b1 ^= ex * r1;
-                        }
+                        b1 ^= ex * r1;
                     }
                     let wg = eq_blk_full[g];
                     (a0 ^ (b0 * wg), a1 ^ (b1 * wg), a2 ^ (b2 * wg))
@@ -320,33 +639,65 @@ pub(crate) fn prove_main(
         let r_target = rb_target[lane_vars + step];
         let need_c1 = r_target == BinExt::ZERO;
         let eq_rem_blk = eq_table(&rb_target[lane_vars + step + 1..]);
-        let active_pairs = STATE_BITS << rem_blk;
-        let mask_rem = (1usize << rem_blk) - 1;
-
-        let (c0, c1_opt, c2) = par::fold_range(
-            active_pairs,
-            1 << 12,
-            || (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO),
-            |(a0, a1, a2), p| {
-                let j = p >> rem_blk;
-                let g_rem = p & mask_rem;
-                let w = eq_x[j] * eq_rem_blk[g_rem];
-                let (i0, i1) = (2 * p, 2 * p + 1);
-                let (w0_0, w0_1) = (t_w0[i0], t_w0[i1]);
-                let (w1_0, w1_1) = (t_w1[i0], t_w1[i1]);
-                let (w2_0, w2_1) = (t_w2[i0], t_w2[i1]);
-                let v0 = (w0_0 ^ w2_0) ^ (w1_0 * w2_0);
-                let v2 = (w1_0 ^ w1_1) * (w2_0 ^ w2_1);
-                let dc1 = if need_c1 {
+        let row_pairs = 1usize << rem_blk;
+        let (c0, c1_opt, c2) = if !need_c1 {
+            par::fold_range(
+                STATE_BITS,
+                16,
+                || (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO),
+                |(a0, a1, a2), j| {
+                    let base = j << (rem_blk + 1);
+                    let end = base + 2 * row_pairs;
+                    let (row_c0, row_c2) = if row_pairs == 1 {
+                        let (w0_0, w1_0, w1_1, w2_0, w2_1) =
+                            (t_w0[base], t_w1[base], t_w1[base + 1], t_w2[base], t_w2[base + 1]);
+                        ((w0_0 ^ w2_0) ^ (w1_0 * w2_0), (w1_0 ^ w1_1) * (w2_0 ^ w2_1))
+                    } else {
+                        let [q0, q2] =
+                            weighted_pair_products(&eq_rem_blk, &t_w1[base..end], &t_w2[base..end]);
+                        let mut lin_acc = BinExt::ZERO;
+                        const CHUNK: usize = 64;
+                        let mut g0 = 0usize;
+                        while g0 < row_pairs {
+                            let take = CHUNK.min(row_pairs - g0);
+                            let mut buf = [BinExt::ZERO; CHUNK];
+                            for k in 0..take {
+                                let i0 = base + 2 * (g0 + k);
+                                buf[k] = t_w0[i0] ^ t_w2[i0];
+                            }
+                            lin_acc ^= dot(&eq_rem_blk[g0..g0 + take], &buf[..take]);
+                            g0 += take;
+                        }
+                        (lin_acc ^ q0, q2)
+                    };
+                    let ex = eq_x[j];
+                    (a0 ^ (ex * row_c0), a1, a2 ^ (ex * row_c2))
+                },
+                |(x0, x1, x2), (y0, y1, y2)| (x0 ^ y0, x1 ^ y1, x2 ^ y2),
+            )
+        } else {
+            let active_pairs = STATE_BITS << rem_blk;
+            let mask_rem = row_pairs - 1;
+            par::fold_range(
+                active_pairs,
+                1 << 12,
+                || (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO),
+                |(a0, a1, a2), p| {
+                    let j = p >> rem_blk;
+                    let g_rem = p & mask_rem;
+                    let w = eq_x[j] * eq_rem_blk[g_rem];
+                    let (i0, i1) = (2 * p, 2 * p + 1);
+                    let (w0_0, w0_1) = (t_w0[i0], t_w0[i1]);
+                    let (w1_0, w1_1) = (t_w1[i0], t_w1[i1]);
+                    let (w2_0, w2_1) = (t_w2[i0], t_w2[i1]);
+                    let v0 = (w0_0 ^ w2_0) ^ (w1_0 * w2_0);
+                    let v2 = (w1_0 ^ w1_1) * (w2_0 ^ w2_1);
                     let v1 = (w0_1 ^ w2_1) ^ (w1_1 * w2_1);
-                    w * (v0 ^ v1 ^ v2)
-                } else {
-                    BinExt::ZERO
-                };
-                (a0 ^ (w * v0), a1 ^ dc1, a2 ^ (w * v2))
-            },
-            |(x0, x1, x2), (y0, y1, y2)| (x0 ^ y0, x1 ^ y1, x2 ^ y2),
-        );
+                    (a0 ^ (w * v0), a1 ^ (w * (v0 ^ v1 ^ v2)), a2 ^ (w * v2))
+                },
+                |(x0, x1, x2), (y0, y1, y2)| (x0 ^ y0, x1 ^ y1, x2 ^ y2),
+            )
+        };
         let (rho, next) = send_main_round(c0, need_c1.then_some(c1_opt), c2, r_target, cur_claim, t, out);
         rho_b.push(rho);
         cur_claim = next;
@@ -399,11 +750,7 @@ pub(crate) fn prove_wiring(
 ) -> (Vec<BinExt>, BinExt) {
     let mut ru = Vec::with_capacity(ROW_VARS);
     for _ in 0..ROW_VARS {
-        let (mut c0, mut c2) = (BinExt::ZERO, BinExt::ZERO);
-        for (pk, pv) in k_vec.chunks_exact(2).zip(v_vec.chunks_exact(2)) {
-            c0 ^= pk[0] * pv[0];
-            c2 ^= (pk[0] ^ pk[1]) * (pv[0] ^ pv[1]);
-        }
+        let [c0, c2] = pair_products_c02(&k_vec, &v_vec);
         let c1 = wclaim ^ c2;
         out.extend_from_slice(&[c0, c2]);
         t.absorb_ext(b"keccak-gkr/wire", &[c0, c2]);

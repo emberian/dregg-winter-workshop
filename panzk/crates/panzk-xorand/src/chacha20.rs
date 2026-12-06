@@ -653,12 +653,14 @@ fn build_aead_wiring(
     w
 }
 
+type AeadWitnessWires = (Vec<u8>, [u8; 16], Vec<Vec<bool>>, Vec<Vec<bool>>);
+
 fn eval_aead_witness_wires(
     key: &[u8; 32],
     nonce: &[u8; 12],
     aad: &[u8],
     plaintext: &[u8],
-) -> (Vec<u8>, [u8; 16], Vec<Vec<bool>>, Vec<Vec<bool>>) {
+) -> AeadWitnessWires {
     let chacha_circ = chacha20_xor_block();
     let poly_circ = poly1305_step();
     let n_enc = plaintext.len().div_ceil(64);
@@ -688,9 +690,8 @@ fn eval_aead_witness_wires(
     let mut poly_wires = Vec::with_capacity(n_poly);
     let mut acc = [0u64; 3];
     let mut tag = [0u8; 16];
-    for chunk in mac_data.chunks_exact(16) {
-        let blk16: [u8; 16] = chunk.try_into().unwrap();
-        let wp = poly_circ.eval(&poly1305_step_inputs(acc, &r_raw, &s_key, &blk16, true));
+    for blk16 in mac_data.as_chunks::<16>().0 {
+        let wp = poly_circ.eval(&poly1305_step_inputs(acc, &r_raw, &s_key, blk16, true));
         let (next_acc, cur_tag) = poly1305_step_outputs(&poly_circ.output_bits(&wp));
         acc = next_acc;
         tag = cur_tag;

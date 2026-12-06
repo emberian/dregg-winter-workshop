@@ -22,6 +22,7 @@
 //! Round messages are `[c0, c2]` of `g(X) = c0 + c1 X + c2 X^2`; in characteristic 2,
 //! `g(0) + g(1) = c1 + c2`, so `c1 = claim + c2`.
 
+use dsig_binfield::ext::pair_products_c02;
 use dsig_binfield::poly::{eq_table, fold};
 use dsig_binfield::{BinExt, BinTranscript};
 use dsig_field::rng::XofRng;
@@ -196,11 +197,11 @@ impl CoProver for Wiring {
             (0..1usize << (n - 1)).map(|j| folded[((table.words[j / 32] >> (2 * (j % 32))) & 3) as usize]).collect();
         w = fold(&w, r);
         for _ in 1..n {
-            let (mut c0, mut c2) = (BinExt::ZERO, BinExt::ZERO);
-            for (wp, mp) in w.chunks_exact(2).zip(m.chunks_exact(2)) {
-                c0 ^= wp[0] * mp[0];
-                c2 ^= (wp[0] ^ wp[1]) * (mp[0] ^ mp[1]);
-            }
+            let [c0, c2] = if w.len() >= 1 << 12 {
+                dsig_field::sumcheck::quadratic_message(&w, &m)
+            } else {
+                pair_products_c02(&w, &m)
+            };
             let r = step(c0, c2, &mut claim, t);
             w = fold(&w, r);
             m = fold(&m, r);
@@ -342,6 +343,206 @@ impl WiringZkProof {
     }
 }
 
+/// Sparse-to-dense bit-packed sumcheck oracle for `sum_{x in {0,1}^n} W(x) * M(x)`.
+///
+/// Runs the first `min(n, 6)` rounds directly over the sparse support of `W` and the packed bit
+/// words of `table` (zero dense table allocations), then materializes `W` and `M` at `1/64` size
+/// (`2^(n - 6)` entries) for the remaining rounds using SIMD `pair_products_c02`.
+struct WiringZkOracle<'a> {
+    n: usize,
+    table: &'a crate::zk::ZkBits<'a>,
+    w_sparse: Vec<(usize, BinExt)>,
+    w_dense: Vec<BinExt>,
+    m_dense: Vec<BinExt>,
+    rho: Vec<BinExt>,
+    eq_pref: Vec<BinExt>,
+    claim: BinExt,
+    last_c0: BinExt,
+    last_c2: BinExt,
+}
+
+impl<'a> WiringZkOracle<'a> {
+    fn new(n: usize, table: &'a crate::zk::ZkBits<'a>, w_sparse: Vec<(usize, BinExt)>, claim: BinExt) -> Self {
+        Self {
+            n,
+            table,
+            w_sparse,
+            w_dense: Vec::new(),
+            m_dense: Vec::new(),
+            rho: Vec::with_capacity(n),
+            eq_pref: vec![BinExt::ONE],
+            claim,
+            last_c0: BinExt::ZERO,
+            last_c2: BinExt::ZERO,
+        }
+    }
+
+    #[inline]
+    fn eval_m_sparse(&self, idx: usize) -> BinExt {
+        let k = self.rho.len();
+        let base = idx << k;
+        let len = 1usize << k;
+        let mut acc = BinExt::ZERO;
+        for u in 0..len {
+            if self.table.bit(base | u) {
+                acc ^= self.eq_pref[u];
+            }
+        }
+        acc
+    }
+
+    fn materialize_dense(&mut self) {
+        let k = self.rho.len();
+        debug_assert_eq!(k, 6);
+        let len = 1usize << (self.n - 6);
+        let half = len / 2;
+        let eq6 = eq_table(&self.rho);
+        let mut lut = [[BinExt::ZERO; 256]; 8];
+        for b in 0..8 {
+            for m in 1usize..256 {
+                let lsb = m.trailing_zeros() as usize;
+                lut[b][m] = lut[b][m & (m - 1)] ^ eq6[8 * b + lsb];
+            }
+        }
+        let eval_word = |w: u64| -> BinExt {
+            if w == 0 {
+                return BinExt::ZERO;
+            }
+            let bytes = w.to_le_bytes();
+            let mut acc = lut[0][bytes[0] as usize];
+            for b in 1..8 {
+                acc ^= lut[b][bytes[b] as usize];
+            }
+            acc
+        };
+        let mut m_dense = vec![BinExt::ZERO; len];
+        let data = self.table.data_words;
+        let blind = self.table.blind_prefix;
+        dsig_field::par::for_each_chunk_mut(&mut m_dense[..half], 1 << 11, |off, chunk| {
+            for (i, slot) in chunk.iter_mut().enumerate() {
+                *slot = eval_word(data[off + i]);
+            }
+        });
+        let blind_len = blind.len().min(half);
+        dsig_field::par::for_each_chunk_mut(&mut m_dense[half..half + blind_len], 1 << 11, |off, chunk| {
+            for (i, slot) in chunk.iter_mut().enumerate() {
+                *slot = eval_word(blind[off + i]);
+            }
+        });
+        let mut w_dense = vec![BinExt::ZERO; len];
+        for &(idx, val) in &self.w_sparse {
+            w_dense[idx] ^= val;
+        }
+        self.w_sparse.clear();
+        self.w_dense = w_dense;
+        self.m_dense = m_dense;
+    }
+
+    fn final_m(&self) -> BinExt {
+        if !self.m_dense.is_empty() {
+            return self.m_dense[0];
+        }
+        let eq = eq_table(&self.rho);
+        let mut acc = BinExt::ZERO;
+        for (x, &ex) in eq.iter().enumerate() {
+            if self.table.bit(x) {
+                acc ^= ex;
+            }
+        }
+        acc
+    }
+}
+
+impl dsig_binfield::zk_sumcheck::RoundOracle for WiringZkOracle<'_> {
+    fn round_evals(&mut self, degree: usize) -> Vec<BinExt> {
+        debug_assert_eq!(degree, 2);
+        let [c0, c2] = if !self.m_dense.is_empty() {
+            if self.w_dense.len() >= 1 << 12 {
+                dsig_field::sumcheck::quadratic_message(&self.w_dense, &self.m_dense)
+            } else {
+                pair_products_c02(&self.w_dense, &self.m_dense)
+            }
+        } else {
+            let (mut s0, mut s2) = (BinExt::ZERO, BinExt::ZERO);
+            let mut i = 0usize;
+            while i < self.w_sparse.len() {
+                let (idx, val) = self.w_sparse[i];
+                let q = idx >> 1;
+                let (w0, w1) = if idx & 1 == 0 {
+                    if i + 1 < self.w_sparse.len() && self.w_sparse[i + 1].0 == idx + 1 {
+                        let v1 = self.w_sparse[i + 1].1;
+                        i += 2;
+                        (val, v1)
+                    } else {
+                        i += 1;
+                        (val, BinExt::ZERO)
+                    }
+                } else {
+                    i += 1;
+                    (BinExt::ZERO, val)
+                };
+                let m0 = self.eval_m_sparse(2 * q);
+                let m1 = self.eval_m_sparse(2 * q + 1);
+                if w0 != BinExt::ZERO && m0 != BinExt::ZERO {
+                    s0 ^= w0 * m0;
+                }
+                let dw = w0 ^ w1;
+                let dm = m0 ^ m1;
+                if dw != BinExt::ZERO && dm != BinExt::ZERO {
+                    s2 ^= dw * dm;
+                }
+            }
+            [s0, s2]
+        };
+        self.last_c0 = c0;
+        self.last_c2 = c2;
+        let c1 = self.claim ^ c2;
+        // `domain_node(2) == X`, so `g(X) = c0 + c1*X + c2*X^2`.
+        let g2 = c0 ^ (c1 ^ c2.mul_x()).mul_x();
+        vec![c0, self.claim ^ c0, g2]
+    }
+
+    fn bind(&mut self, r: BinExt) {
+        let c1 = self.claim ^ self.last_c2;
+        self.claim = self.last_c0 ^ (r * (c1 ^ (r * self.last_c2)));
+        self.rho.push(r);
+        if !self.m_dense.is_empty() {
+            self.w_dense = fold(&self.w_dense, r);
+            self.m_dense = fold(&self.m_dense, r);
+            return;
+        }
+        let mut next = Vec::with_capacity(self.w_sparse.len());
+        let mut i = 0usize;
+        while i < self.w_sparse.len() {
+            let (idx, val) = self.w_sparse[i];
+            let q = idx >> 1;
+            let (w0, w1) = if idx & 1 == 0 {
+                if i + 1 < self.w_sparse.len() && self.w_sparse[i + 1].0 == idx + 1 {
+                    let v1 = self.w_sparse[i + 1].1;
+                    i += 2;
+                    (val, v1)
+                } else {
+                    i += 1;
+                    (val, BinExt::ZERO)
+                }
+            } else {
+                i += 1;
+                (BinExt::ZERO, val)
+            };
+            let folded = w0 ^ (r * (w0 ^ w1));
+            if folded != BinExt::ZERO {
+                next.push((q, folded));
+            }
+        }
+        self.w_sparse = next;
+        if self.rho.len() == 6 && self.n > 6 {
+            self.materialize_dense();
+        } else if self.rho.len() < self.n {
+            self.eq_pref = eq_table(&self.rho);
+        }
+    }
+}
+
 impl WiringZk<'_> {
     fn vars(layout: &Layout) -> usize {
         layout.bit_vars() + 1
@@ -368,19 +569,30 @@ impl crate::zk::ZkCoProver for WiringZk<'_> {
         t.absorb(LABEL, b"zk");
         let e = self.0.weights(table.layout, t)?;
         let target = self.0.target(&e);
-        let mut w = vec![BinExt::ZERO; 1 << n];
+        let mut terms: Vec<(usize, BinExt)> = Vec::with_capacity(2 * self.0.equal.len() + self.0.fixed.len());
         for (i, &(p, q)) in self.0.equal.iter().enumerate() {
-            w[p] ^= e[i];
-            w[q] ^= e[i];
+            terms.push((p, e[i]));
+            terms.push((q, e[i]));
         }
         for (k, &(p, _)) in self.0.fixed.iter().enumerate() {
-            w[p] ^= e[self.0.equal.len() + k];
+            terms.push((p, e[self.0.equal.len() + k]));
         }
-        let m: Vec<BinExt> = (0..1usize << n).map(|x| BinExt::from_bit(table.bit(x))).collect();
-        let f = |v: &[BinExt]| v[0] * v[1];
-        let mut oracle = crate::circuit::TableOracle::new(vec![w, m], target, &f);
+        terms.sort_unstable_by_key(|&(idx, _)| idx);
+        let mut w_sparse: Vec<(usize, BinExt)> = Vec::with_capacity(terms.len());
+        for (idx, val) in terms {
+            if let Some(last) = w_sparse.last_mut()
+                && last.0 == idx
+            {
+                last.1 ^= val;
+            } else {
+                w_sparse.push((idx, val));
+            }
+        }
+        w_sparse.retain(|&(_, v)| v != BinExt::ZERO);
+
+        let mut oracle = WiringZkOracle::new(n, table, w_sparse, target);
         let (sumcheck, rho) = dsig_binfield::zk_sumcheck::prove(target, &mut oracle, &vec![2; n], mask, LABEL_ROUND, t);
-        let value = oracle.tables[1][0];
+        let value = oracle.final_m();
         t.absorb_ext(LABEL_VALUE, &[value]);
         let queries = vec![dsig_binfield::zk_sumcheck::MaskQueries { point: rho.clone(), evals: sumcheck.mask_evals.clone() }];
         let claim = crate::zk::ZkClaim { point: rho, value, blind: crate::zk::Blinding::Table };

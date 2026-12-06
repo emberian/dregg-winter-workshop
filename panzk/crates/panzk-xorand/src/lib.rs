@@ -47,7 +47,7 @@ use std::sync::OnceLock;
 use dsig_binfield::poly::{eq_eval, eq_table};
 use dsig_binfield::{BinExt, BinTranscript};
 use dsig_field::rng::XofRng;
-use dsig_field::sumcheck::{prove_multivariate_with, transcript_channel, verify_rounds};
+use dsig_field::sumcheck::verify_rounds;
 use dsig_spine::{Bits, Claim, CoProver, CoVerifier, Layout, SegId};
 
 const LABEL: &[u8] = b"panzk-xorand";
@@ -621,7 +621,7 @@ impl<'a> XorAndCo<'a> {
     }
 
     fn bind(&self, layout: &Layout, t: &mut BinTranscript) -> Result<Vec<BinExt>, XorAndError> {
-        if layout.segment(self.seg).vars != self.circuit.segment_vars() {
+        if layout.segments().get(self.seg.0).is_none_or(|s| s.vars != self.circuit.segment_vars()) {
             return Err(XorAndError::Segment);
         }
         t.absorb(LABEL, self.circuit.digest());
@@ -661,19 +661,260 @@ impl<'a> XorAndCo<'a> {
     /// `W~(rho')`, from `e = eq(rho, .)` and `f = eq(rho', .)`: per row, the sums of `f` over
     /// each form, weighted by `e_k`, `gamma e_k`, `gamma^2 e_k`.
     fn weight_eval(&self, e: &[BinExt], f: &[BinExt], gamma: BinExt) -> BinExt {
-        let sum = |l: &Lin| l.ws.iter().fold(BinExt::ZERO, |acc, &i| acc + f[i as usize]);
-        let (mut sa, mut sb, mut sc) = (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO);
-        for (r, &ek) in self.circuit.rows.iter().zip(e) {
-            sa += ek * sum(&r.a);
-            sb += ek * sum(&r.b);
-            sc += ek * (sum(&r.c) + f[r.out as usize]);
-        }
+        const CHUNK: usize = 64;
+        let rows = &self.circuit.rows;
+        let blocks = rows.len().div_ceil(CHUNK);
+        let (sa, sb, sc) = dsig_field::par::fold_range(
+            blocks,
+            16,
+            || (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO),
+            |(a, b, c), blk| {
+                let lo = blk * CHUNK;
+                let hi = (lo + CHUNK).min(rows.len());
+                let len = hi - lo;
+                let mut sa_buf = [BinExt::ZERO; CHUNK];
+                let mut sb_buf = [BinExt::ZERO; CHUNK];
+                let mut sc_buf = [BinExt::ZERO; CHUNK];
+                for (idx, r) in rows[lo..hi].iter().enumerate() {
+                    sa_buf[idx] = r.a.ws.iter().fold(BinExt::ZERO, |acc, &i| acc ^ f[i as usize]);
+                    sb_buf[idx] = r.b.ws.iter().fold(BinExt::ZERO, |acc, &i| acc ^ f[i as usize]);
+                    sc_buf[idx] = r.c.ws.iter().fold(f[r.out as usize], |acc, &i| acc ^ f[i as usize]);
+                }
+                let es = &e[lo..hi];
+                (
+                    a ^ dsig_binfield::ext::dot(es, &sa_buf[..len]),
+                    b ^ dsig_binfield::ext::dot(es, &sb_buf[..len]),
+                    c ^ dsig_binfield::ext::dot(es, &sc_buf[..len]),
+                )
+            },
+            |(a0, b0, c0), (a1, b1, c1)| (a0 ^ a1, b0 ^ b1, c0 ^ c1),
+        );
         sa + gamma * (sb + gamma * sc)
     }
 }
 
-fn ext(b: bool) -> BinExt {
-    BinExt::from_bit(b)
+/// Evaluate degree-3 round `sum_j e(X) * (a(X) * b(X) ^ c(X))` at nodes `[0, 2, 3]` (`0, X, X+1`)
+/// with zero heap allocations and zero field multiplications for line extrapolation.
+pub(crate) fn outer_deg3_round(e: &[BinExt], a: &[BinExt], b: &[BinExt], c: &[BinExt]) -> [BinExt; 3] {
+    const PAIRS: usize = 1 << 9;
+    let pairs = e.len() / 2;
+    let blocks = pairs.div_ceil(PAIRS);
+    dsig_field::par::fold_range(
+        blocks,
+        2,
+        || [BinExt::ZERO; 3],
+        |[mut s0, mut s2, mut s3], blk| {
+            let lo = blk * PAIRS;
+            let hi = (lo + PAIRS).min(pairs);
+            let mut ea0 = [BinExt::ZERO; PAIRS];
+            let mut pb0 = [BinExt::ZERO; PAIRS];
+            let mut ea2 = [BinExt::ZERO; PAIRS];
+            let mut pb2 = [BinExt::ZERO; PAIRS];
+            let mut ea3 = [BinExt::ZERO; PAIRS];
+            let mut pb3 = [BinExt::ZERO; PAIRS];
+            let len = hi - lo;
+            for (k, j) in (lo..hi).enumerate() {
+                let (e0, e1) = (e[2 * j], e[2 * j + 1]);
+                let (a0, a1) = (a[2 * j], a[2 * j + 1]);
+                let (b0, b1) = (b[2 * j], b[2 * j + 1]);
+                let (c0, c1) = (c[2 * j], c[2 * j + 1]);
+                let (de, da, db, dc) = (e0 ^ e1, a0 ^ a1, b0 ^ b1, c0 ^ c1);
+
+                // x = 0
+                ea0[k] = e0;
+                pb0[k] = (a0 * b0) ^ c0;
+
+                // x = 2 (X)
+                let e_2 = e0 ^ de.mul_x();
+                let a_2 = a0 ^ da.mul_x();
+                let b_2 = b0 ^ db.mul_x();
+                let c_2 = c0 ^ dc.mul_x();
+                ea2[k] = e_2;
+                pb2[k] = (a_2 * b_2) ^ c_2;
+
+                // x = 3 (X + 1) = val(X) ^ diff
+                let e_3 = e_2 ^ de;
+                let a_3 = a_2 ^ da;
+                let b_3 = b_2 ^ db;
+                let c_3 = c_2 ^ dc;
+                ea3[k] = e_3;
+                pb3[k] = (a_3 * b_3) ^ c_3;
+            }
+            s0 ^= dsig_binfield::ext::dot(&ea0[..len], &pb0[..len]);
+            s2 ^= dsig_binfield::ext::dot(&ea2[..len], &pb2[..len]);
+            s3 ^= dsig_binfield::ext::dot(&ea3[..len], &pb3[..len]);
+            [s0, s2, s3]
+        },
+        |[a0, a2, a3], [b0, b2, b3]| [a0 ^ b0, a2 ^ b2, a3 ^ b3],
+    )
+}
+
+/// Evaluate `g(X) = s0 + s1 X + s2 X^2 + s3 X^3` at `[0, 2, 3]` (`0, X, X + 1`).
+#[inline]
+pub(crate) fn eval_deg3_nodes(s0: BinExt, s1: BinExt, s2: BinExt, s3: BinExt) -> Vec<BinExt> {
+    // At X (node 2): `s0 ^ X*(s1 ^ X*(s2 ^ X*s3))`
+    let g2 = s0 ^ (s1 ^ (s2 ^ s3.mul_x()).mul_x()).mul_x();
+    // At X + 1 (node 3): Horner with `v * (X + 1) = v.mul_x() ^ v`
+    let mul_x1 = |v: BinExt| v.mul_x() ^ v;
+    let g3 = s0 ^ mul_x1(s1 ^ mul_x1(s2 ^ mul_x1(s3)));
+    vec![s0, g2, g3]
+}
+
+/// Outer degree-3 sumcheck over `eq(tau, .) * (a * b ^ c)` with bit-packed round 0 on `bool` slices.
+fn prove_outer_bitpacked_bools(
+    tau: &[BinExt],
+    a: &[bool],
+    b: &[bool],
+    cc: &[bool],
+    label: &[u8],
+    t: &mut BinTranscript,
+) -> (Vec<Vec<BinExt>>, Vec<BinExt>, [BinExt; 3]) {
+    let vars = tau.len();
+    let mut rounds = Vec::with_capacity(vars);
+    let mut rho = Vec::with_capacity(vars);
+    if vars == 0 {
+        return (rounds, rho, [BinExt::from_bit(a[0]), BinExt::from_bit(b[0]), BinExt::from_bit(cc[0])]);
+    }
+    // Round 0: `e(0, y) = (1 ^ tau[0]) * eq_hi[y]`, `de(y) = eq_hi[y]` — zero field muls in the loop!
+    let t0 = BinExt::ONE ^ tau[0];
+    let eq_hi = eq_table(&tau[1..]);
+    let pairs = eq_hi.len();
+    let (u0, u1, u2) = dsig_field::par::fold_range(
+        pairs,
+        1 << 12,
+        || (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO),
+        |(mut x0, mut x1, mut x2), j| {
+            let (a0, a1) = (a[2 * j], a[2 * j + 1]);
+            let (b0, b1) = (b[2 * j], b[2 * j + 1]);
+            let (c0, c1) = (cc[2 * j], cc[2 * j + 1]);
+            let da = a0 ^ a1;
+            let db = b0 ^ b1;
+            let p0 = (a0 & b0) ^ c0;
+            let p1 = (a0 & db) ^ (da & b0) ^ (c0 ^ c1);
+            let p2 = da & db;
+            let eh = eq_hi[j];
+            if p0 {
+                x0 ^= eh;
+            }
+            if p1 {
+                x1 ^= eh;
+            }
+            if p2 {
+                x2 ^= eh;
+            }
+            (x0, x1, x2)
+        },
+        |(a0, a1, a2), (b0, b1, b2)| (a0 ^ b0, a1 ^ b1, a2 ^ b2),
+    );
+    let msg0 = eval_deg3_nodes(t0 * u0, (t0 * u1) ^ u0, (t0 * u2) ^ u1, u2);
+    t.absorb_ext(label, &msg0);
+    let r0 = t.challenge_ext();
+    rounds.push(msg0);
+    rho.push(r0);
+
+    let scale0 = t0 ^ r0;
+    let mut te = vec![BinExt::ZERO; pairs];
+    dsig_field::par::for_each_chunk_mut(&mut te, 1 << 12, |off, chunk| {
+        dsig_binfield::ext::scale_slice(scale0, &eq_hi[off..off + chunk.len()], chunk);
+    });
+    let folded = [BinExt::ZERO, BinExt::ONE ^ r0, r0, BinExt::ONE];
+    let fold_bools = |src: &[bool]| -> Vec<BinExt> {
+        dsig_field::par::map_range(pairs, 1 << 12, |j| folded[(src[2 * j] as usize) | ((src[2 * j + 1] as usize) << 1)])
+    };
+    let (mut ta, mut tb, mut tc) = (fold_bools(a), fold_bools(b), fold_bools(cc));
+
+    for _ in 1..vars {
+        let msg = outer_deg3_round(&te, &ta, &tb, &tc).to_vec();
+        t.absorb_ext(label, &msg);
+        let r = t.challenge_ext();
+        rounds.push(msg);
+        rho.push(r);
+        te = dsig_binfield::poly::fold(&te, r);
+        ta = dsig_binfield::poly::fold(&ta, r);
+        tb = dsig_binfield::poly::fold(&tb, r);
+        tc = dsig_binfield::poly::fold(&tc, r);
+    }
+    (rounds, rho, [ta[0], tb[0], tc[0]])
+}
+
+/// Inner degree-2 sumcheck `sum w(x) * m(x) = target` with bit-packed round 0 on `bool` `m`,
+/// sending `[g(0), g(2)]` per round (identical wire format to `prove_multivariate_with`).
+pub(crate) fn prove_inner_bitpacked_bools(
+    mut w: Vec<BinExt>,
+    m: &[bool],
+    mut claim: BinExt,
+    label: &[u8],
+    t: &mut BinTranscript,
+) -> (Vec<Vec<BinExt>>, Vec<BinExt>, BinExt) {
+    let vars = w.len().trailing_zeros() as usize;
+    let mut rounds = Vec::with_capacity(vars);
+    let mut rho = Vec::with_capacity(vars);
+    if vars == 0 {
+        return (rounds, rho, BinExt::from_bit(m[0]));
+    }
+    let pairs = w.len() / 2;
+    let (c0, c2) = dsig_field::par::fold_range(
+        pairs,
+        1 << 12,
+        || (BinExt::ZERO, BinExt::ZERO),
+        |(mut s0, mut s2), j| {
+            let (b0, b1) = (m[2 * j], m[2 * j + 1]);
+            if b0 {
+                s0 ^= w[2 * j];
+            }
+            if b0 ^ b1 {
+                s2 ^= w[2 * j] ^ w[2 * j + 1];
+            }
+            (s0, s2)
+        },
+        |(a0, a2), (b0, b2)| (a0 ^ b0, a2 ^ b2),
+    );
+    let c1 = claim ^ c2;
+    let msg0 = vec![c0, c0 ^ (c1 ^ c2.mul_x()).mul_x()];
+    t.absorb_ext(label, &msg0);
+    let r0 = t.challenge_ext();
+    claim = c0 ^ (r0 * (c1 ^ (r0 * c2)));
+    rounds.push(msg0);
+    rho.push(r0);
+
+    let folded = [BinExt::ZERO, BinExt::ONE ^ r0, r0, BinExt::ONE];
+    let tm = dsig_field::par::map_range(pairs, 1 << 12, |j| {
+        folded[(m[2 * j] as usize) | ((m[2 * j + 1] as usize) << 1)]
+    });
+    w = dsig_binfield::poly::fold(&w, r0);
+    let val = prove_inner_dense_tail(w, tm, claim, vars - 1, label, t, &mut rounds, &mut rho);
+    (rounds, rho, val)
+}
+
+/// Dense degree-2 sumcheck tail sending `[g(0), g(2)]` per round using SIMD `pair_products_c02`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prove_inner_dense_tail(
+    mut w: Vec<BinExt>,
+    mut m: Vec<BinExt>,
+    mut claim: BinExt,
+    remaining: usize,
+    label: &[u8],
+    t: &mut BinTranscript,
+    rounds: &mut Vec<Vec<BinExt>>,
+    rho: &mut Vec<BinExt>,
+) -> BinExt {
+    for _ in 0..remaining {
+        let [c0, c2] = if w.len() >= 1 << 12 {
+            dsig_field::sumcheck::quadratic_message(&w, &m)
+        } else {
+            dsig_binfield::ext::pair_products_c02(&w, &m)
+        };
+        let c1 = claim ^ c2;
+        let msg = vec![c0, c0 ^ (c1 ^ c2.mul_x()).mul_x()];
+        t.absorb_ext(label, &msg);
+        let r = t.challenge_ext();
+        claim = c0 ^ (r * (c1 ^ (r * c2)));
+        rounds.push(msg);
+        rho.push(r);
+        w = dsig_binfield::poly::fold(&w, r);
+        m = dsig_binfield::poly::fold(&m, r);
+    }
+    m[0]
 }
 
 impl CoProver for XorAndCo<'_> {
@@ -711,28 +952,12 @@ impl XorAndCo<'_> {
         tau: Vec<BinExt>,
         t: &mut BinTranscript,
     ) -> Result<(XorAndProof, Vec<Claim>), XorAndError> {
-        let c = self.circuit;
-        let lift = |v: Vec<bool>| v.into_iter().map(ext).collect::<Vec<_>>();
-        let (a, b, cc) = (lift(a), lift(b), lift(cc));
-        let mut outer = Vec::with_capacity(c.row_vars());
-        let (rho, fin) = prove_multivariate_with(
-            vec![eq_table(&tau), a, b, cc],
-            3,
-            |v: &[BinExt]| v[0] * (v[1] * v[2] + v[3]),
-            transcript_channel(t.inner_mut(), LABEL_OUTER, &mut outer),
-        );
-        let finals = [fin[1], fin[2], fin[3]];
+        let (outer, rho, finals) = prove_outer_bitpacked_bools(&tau, &a, &b, &cc, LABEL_OUTER, t);
         t.absorb_ext(LABEL_FINALS, &finals);
         let gamma = t.challenge_ext();
-        let (_, w) = self.weights(&eq_table(&rho), gamma);
-        let mut inner = Vec::with_capacity(c.segment_vars());
-        let (rho2, fin2) = prove_multivariate_with(
-            vec![w, m.iter().map(|&x| ext(x)).collect()],
-            2,
-            |v: &[BinExt]| v[0] * v[1],
-            transcript_channel(t.inner_mut(), LABEL_INNER, &mut inner),
-        );
-        let value = fin2[1];
+        let (k_const, w) = self.weights(&eq_table(&rho), gamma);
+        let target = finals[0] + gamma * (finals[1] + gamma * finals[2]) + k_const;
+        let (inner, rho2, value) = prove_inner_bitpacked_bools(w, m, target, LABEL_INNER, t);
         t.absorb_ext(LABEL_VALUE, &[value]);
         let claim = (table.layout.lift(self.seg, &rho2), value);
         Ok((XorAndProof { outer, finals, inner, value }, vec![claim]))

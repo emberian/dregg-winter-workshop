@@ -223,15 +223,29 @@ pub fn product_message<F: Field>(factors: &[Vec<F>], degree: usize) -> Vec<F> {
 /// `[c0, c2]` of `h(X) = c0 + c1 X + c2 X^2`, with `c1` left to the verifier
 /// ([`quadratic_step`]). WHIR and the BitZ bridge send their rounds this way.
 pub fn quadratic_message<F: Field>(a: &[F], b: &[F]) -> [F; 2] {
-    let [c0, _, c2] = pair_products(a, b);
-    [c0, c2]
+    const PAIRS: usize = 1 << 10;
+    assert!(a.len() == b.len() && a.len().is_multiple_of(2));
+    let n = a.len();
+    par::fold_range(
+        (n / 2).div_ceil(PAIRS),
+        4,
+        || [F::ZERO; 2],
+        |mut acc, c| {
+            let range = 2 * PAIRS * c..(2 * PAIRS * (c + 1)).min(n);
+            let part = F::pair_products_c02(&a[range.clone()], &b[range]);
+            acc[0] += part[0];
+            acc[1] += part[1];
+            acc
+        },
+        |x, y| [x[0] + y[0], x[1] + y[1]],
+    )
 }
 
 /// [`Field::pair_products`] of two whole tables, split across the thread pool:
 /// `[sum a_{2j} b_{2j}, sum a_{2j+1} b_{2j+1}, sum (a_{2j+1} - a_{2j}) (b_{2j+1} - b_{2j})]`.
 pub fn pair_products<F: Field>(a: &[F], b: &[F]) -> [F; 3] {
     const PAIRS: usize = 1 << 10;
-    assert!(a.len() == b.len() && a.len() % 2 == 0);
+    assert!(a.len() == b.len() && a.len().is_multiple_of(2));
     let n = a.len();
     par::fold_range(
         (n / 2).div_ceil(PAIRS),
@@ -429,7 +443,7 @@ mod tests {
             assert_eq!(Fp::domain_node(i + 1), Fp::domain_node(i) + Fp::ONE);
             assert_eq!(Ext5::domain_node(i + 1), Ext5::domain_node(i) + Ext5::ONE);
         }
-        assert!(<Fp as Field>::INTEGER_NODES && <Ext5 as Field>::INTEGER_NODES);
+        const { assert!(<Fp as Field>::INTEGER_NODES && <Ext5 as Field>::INTEGER_NODES); }
     }
 
     #[test]

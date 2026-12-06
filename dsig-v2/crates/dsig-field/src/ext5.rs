@@ -177,41 +177,41 @@ const fn from_u128_arr(x: [u128; 5]) -> [Fp; 5] {
     ]
 }
 
-/// Five `u128` accumulators of `a * b` before reduction, each `< 49 p^2 < 2^128`.
+/// Five `u128` accumulators of `a * b` before reduction, each `< 21 p^2 < 2^127`.
 #[inline(always)]
 const fn mul_unreduced(a: &[Fp; 5], b: &[Fp; 5]) -> [u128; 5] {
     let a = [a[0].value(), a[1].value(), a[2].value(), a[3].value(), a[4].value()];
     let b = [b[0].value(), b[1].value(), b[2].value(), b[3].value(), b[4].value()];
-    let d0 = a[0] as u128 * b[0] as u128;
-    let d1 = a[1] as u128 * b[1] as u128;
-    let d2 = a[2] as u128 * b[2] as u128;
-    let d3 = a[3] as u128 * b[3] as u128;
-    let d4 = a[4] as u128 * b[4] as u128;
-    let k01 = (a[0] + a[1]) as u128 * (b[0] + b[1]) as u128 - d0 - d1;
-    let k02 = (a[0] + a[2]) as u128 * (b[0] + b[2]) as u128 - d0 - d2;
-    let k03 = (a[0] + a[3]) as u128 * (b[0] + b[3]) as u128 - d0 - d3;
-    let k04 = (a[0] + a[4]) as u128 * (b[0] + b[4]) as u128 - d0 - d4;
-    let k12 = (a[1] + a[2]) as u128 * (b[1] + b[2]) as u128 - d1 - d2;
-    let k13 = (a[1] + a[3]) as u128 * (b[1] + b[3]) as u128 - d1 - d3;
-    let k14 = (a[1] + a[4]) as u128 * (b[1] + b[4]) as u128 - d1 - d4;
-    let k23 = (a[2] + a[3]) as u128 * (b[2] + b[3]) as u128 - d2 - d3;
-    let k24 = (a[2] + a[4]) as u128 * (b[2] + b[4]) as u128 - d2 - d4;
-    let k34 = (a[3] + a[4]) as u128 * (b[3] + b[4]) as u128 - d3 - d4;
+    let d0 = (a[0] as u128).wrapping_mul(b[0] as u128);
+    let d1 = (a[1] as u128).wrapping_mul(b[1] as u128);
+    let d2 = (a[2] as u128).wrapping_mul(b[2] as u128);
+    let d3 = (a[3] as u128).wrapping_mul(b[3] as u128);
+    let d4 = (a[4] as u128).wrapping_mul(b[4] as u128);
+    let k01 = (a[0].wrapping_add(a[1]) as u128).wrapping_mul(b[0].wrapping_add(b[1]) as u128).wrapping_sub(d0).wrapping_sub(d1);
+    let k02 = (a[0].wrapping_add(a[2]) as u128).wrapping_mul(b[0].wrapping_add(b[2]) as u128).wrapping_sub(d0).wrapping_sub(d2);
+    let k03 = (a[0].wrapping_add(a[3]) as u128).wrapping_mul(b[0].wrapping_add(b[3]) as u128).wrapping_sub(d0).wrapping_sub(d3);
+    let k04 = (a[0].wrapping_add(a[4]) as u128).wrapping_mul(b[0].wrapping_add(b[4]) as u128).wrapping_sub(d0).wrapping_sub(d4);
+    let k12 = (a[1].wrapping_add(a[2]) as u128).wrapping_mul(b[1].wrapping_add(b[2]) as u128).wrapping_sub(d1).wrapping_sub(d2);
+    let k13 = (a[1].wrapping_add(a[3]) as u128).wrapping_mul(b[1].wrapping_add(b[3]) as u128).wrapping_sub(d1).wrapping_sub(d3);
+    let k14 = (a[1].wrapping_add(a[4]) as u128).wrapping_mul(b[1].wrapping_add(b[4]) as u128).wrapping_sub(d1).wrapping_sub(d4);
+    let k23 = (a[2].wrapping_add(a[3]) as u128).wrapping_mul(b[2].wrapping_add(b[3]) as u128).wrapping_sub(d2).wrapping_sub(d3);
+    let k24 = (a[2].wrapping_add(a[4]) as u128).wrapping_mul(b[2].wrapping_add(b[4]) as u128).wrapping_sub(d2).wrapping_sub(d4);
+    let k34 = (a[3].wrapping_add(a[4]) as u128).wrapping_mul(b[3].wrapping_add(b[4]) as u128).wrapping_sub(d3).wrapping_sub(d4);
     let c0 = d0;
     let c1 = k01;
-    let c2 = k02 + d1;
-    let c3 = k03 + k12;
-    let c4 = k04 + k13 + d2;
-    let c5 = k14 + k23;
-    let c6 = k24 + d3;
+    let c2 = k02.wrapping_add(d1);
+    let c3 = k03.wrapping_add(k12);
+    let c4 = k04.wrapping_add(k13).wrapping_add(d2);
+    let c5 = k14.wrapping_add(k23);
+    let c6 = k24.wrapping_add(d3);
     let c7 = k34;
     let c8 = d4;
     [
-        c0 + (c5 << 2) + c5,
-        c1 + c5 + (c6 << 2) + c6,
-        c2 + c6 + (c7 << 2) + c7,
-        c3 + c7 + (c8 << 2) + c8,
-        c4 + c8,
+        c0.wrapping_add(c5 << 2).wrapping_add(c5),
+        c1.wrapping_add(c5).wrapping_add(c6 << 2).wrapping_add(c6),
+        c2.wrapping_add(c6).wrapping_add(c7 << 2).wrapping_add(c7),
+        c3.wrapping_add(c7).wrapping_add(c8 << 2).wrapping_add(c8),
+        c4.wrapping_add(c8),
     ]
 }
 
@@ -471,10 +471,71 @@ pub fn limb_kronecker_point() -> &'static ([Ext5; 3], Ext5) {
     &LIMB_KRON
 }
 
-/// `sum a_i b_i` over `E`.
+/// `sum a_i b_i` over `E`, batching 3 unreduced products per reduction (`3 * 21 p^2 < 2^128`).
 pub fn dot(a: &[Ext5], b: &[Ext5]) -> Ext5 {
     assert_eq!(a.len(), b.len());
-    a.iter().zip(b).map(|(x, y)| *x * *y).sum()
+    let mut total = Ext5::ZERO;
+    for (ca, cb) in a.chunks(3).zip(b.chunks(3)) {
+        let mut acc = [0u128; 5];
+        for (x, y) in ca.iter().zip(cb) {
+            let u = mul_unreduced(&x.0, &y.0);
+            for k in 0..5 {
+                acc[k] = acc[k].wrapping_add(u[k]);
+            }
+        }
+        total += Ext5(from_u128_arr(acc));
+    }
+    total
+}
+
+/// Pair products over `Ext5`, batching 3 unreduced products per reduction (`3 * 21 p^2 < 2^128`).
+pub(crate) fn pair_products_ext5(a: &[Ext5], b: &[Ext5]) -> [Ext5; 3] {
+    assert!(a.len() == b.len() && a.len().is_multiple_of(2));
+    let mut total = [Ext5::ZERO; 3];
+    for (ca, cb) in a.chunks(6).zip(b.chunks(6)) {
+        let mut s0 = [0u128; 5];
+        let mut s1 = [0u128; 5];
+        let mut s2 = [0u128; 5];
+        for (p, q) in ca.chunks_exact(2).zip(cb.chunks_exact(2)) {
+            let u0 = mul_unreduced(&p[0].0, &q[0].0);
+            let u1 = mul_unreduced(&p[1].0, &q[1].0);
+            let da = p[1] - p[0];
+            let db = q[1] - q[0];
+            let u2 = mul_unreduced(&da.0, &db.0);
+            for k in 0..5 {
+                s0[k] = s0[k].wrapping_add(u0[k]);
+                s1[k] = s1[k].wrapping_add(u1[k]);
+                s2[k] = s2[k].wrapping_add(u2[k]);
+            }
+        }
+        total[0] += Ext5(from_u128_arr(s0));
+        total[1] += Ext5(from_u128_arr(s1));
+        total[2] += Ext5(from_u128_arr(s2));
+    }
+    total
+}
+
+/// `[sum a_{2j} b_{2j}, sum (a_{2j+1} - a_{2j}) (b_{2j+1} - b_{2j})]` over `Ext5`.
+pub(crate) fn pair_products_c02_ext5(a: &[Ext5], b: &[Ext5]) -> [Ext5; 2] {
+    assert!(a.len() == b.len() && a.len().is_multiple_of(2));
+    let mut total = [Ext5::ZERO; 2];
+    for (ca, cb) in a.chunks(6).zip(b.chunks(6)) {
+        let mut s0 = [0u128; 5];
+        let mut s2 = [0u128; 5];
+        for (p, q) in ca.chunks_exact(2).zip(cb.chunks_exact(2)) {
+            let u0 = mul_unreduced(&p[0].0, &q[0].0);
+            let da = p[1] - p[0];
+            let db = q[1] - q[0];
+            let u2 = mul_unreduced(&da.0, &db.0);
+            for k in 0..5 {
+                s0[k] = s0[k].wrapping_add(u0[k]);
+                s2[k] = s2[k].wrapping_add(u2[k]);
+            }
+        }
+        total[0] += Ext5(from_u128_arr(s0));
+        total[1] += Ext5(from_u128_arr(s2));
+    }
+    total
 }
 
 /// `sum a_i b_i` with base-field weights: `64` products per limb per reduction.
@@ -484,8 +545,9 @@ pub fn dot_base(a: &[Ext5], b: &[Fp]) -> Ext5 {
     for (ca, cb) in a.chunks(64).zip(b.chunks(64)) {
         let mut acc = [0u128; 5];
         for (x, y) in ca.iter().zip(cb) {
+            let yv = y.value() as u128;
             for (o, xi) in acc.iter_mut().zip(x.0) {
-                *o += xi.value() as u128 * y.value() as u128;
+                *o = o.wrapping_add((xi.value() as u128).wrapping_mul(yv));
             }
         }
         total += Ext5(acc.map(Fp::from_u128));

@@ -80,7 +80,7 @@ impl GkrProof {
                     a + b + c + d
                 })
                 .sum::<usize>();
-        if rest.len() != total * BIN_EXT_BYTES {
+        if rest.len() != total.checked_mul(BIN_EXT_BYTES)? {
             return None;
         }
         let mut take = |count: usize| -> Option<Vec<BinExt>> {

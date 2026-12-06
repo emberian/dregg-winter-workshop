@@ -294,6 +294,7 @@ pub fn sparse_table_blinding_holds(points: &[&[BinExt]], table_vars: usize, blin
 /// the span is fixed (the blinding coordinate to `1`, the others to the claim point's value there,
 /// which must be a bit). `None` for a table-blinded claim; `Err` if the blinding coordinate or
 /// span is out of bounds, empty/inverted, or overlapping, or if a fixed coordinate is not a bit.
+#[allow(clippy::result_unit_err)]
 pub fn region(c: &ZkClaim) -> Result<Option<Vec<(usize, bool)>>, ()> {
     match &c.blind {
         Blinding::Segment { coord, span } => {
@@ -328,7 +329,9 @@ fn overlap(a: &[(usize, bool)], b: &[(usize, bool)]) -> bool {
 
 fn check_regions<E>(earlier: &[ZkClaim], claims: &[ZkClaim]) -> Result<(), ZkSpineError<E>> {
     // (region, support, the claims' points restricted to the span)
-    let mut groups: Vec<(Vec<(usize, bool)>, Vec<(usize, bool)>, Vec<Vec<BinExt>>)> = Vec::new();
+    type FixedCoords = Vec<(usize, bool)>;
+    type RegionGroup = (FixedCoords, FixedCoords, Vec<Vec<BinExt>>);
+    let mut groups: Vec<RegionGroup> = Vec::new();
     for c in earlier.iter().chain(claims) {
         let Some(r) = region(c).map_err(|_| ZkSpineError::Blinding)? else { continue };
         let Blinding::Segment { span, .. } = &c.blind else { continue };
@@ -1127,7 +1130,7 @@ mod tests {
     fn shared_or_non_boolean_regions_are_refused() {
         let a = claim(pt(&[BinExt::basis(5), BinExt::ONE]), 9, 0..9);
         let b = claim(pt(&[BinExt::basis(7), BinExt::ONE]), 9, 0..9);
-        assert_eq!(check_regions::<()>(&[a.clone()], &[b]), Err(ZkSpineError::BlindingReused));
+        assert_eq!(check_regions::<()>(core::slice::from_ref(&a), &[b]), Err(ZkSpineError::BlindingReused));
         let c = claim(pt(&[BinExt::basis(5), BinExt::basis(2)]), 9, 0..9);
         assert_eq!(check_regions::<()>(&[], &[c]), Err(ZkSpineError::Blinding));
     }
@@ -1182,11 +1185,12 @@ mod tests {
         p.push(BinExt::basis(4));
         p.push(BinExt::ZERO);
         assert!(segment_blinding_holds(&p, 10, &(0..10)));
-        assert!(!segment_blinding_holds(&p, 10, &(6..3)), "inverted span must return false");
+        let inverted_span = core::ops::Range { start: 6, end: 3 };
+        assert!(!segment_blinding_holds(&p, 10, &inverted_span), "inverted span must return false");
         assert!(!segment_blinding_holds(&p, 10, &(4..4)), "empty span must return false");
         assert!(!segment_blinding_holds(&p, 5, &(0..10)), "coord inside span must return false");
 
-        let inverted = claim(pt(&[BinExt::basis(5)]), 9, 6..3);
+        let inverted = claim(pt(&[BinExt::basis(5)]), 9, inverted_span);
         let empty = claim(pt(&[BinExt::basis(5)]), 9, 4..4);
         let oob_span = claim(pt(&[BinExt::basis(5)]), 9, 0..20);
         let oob_coord = claim(pt(&[BinExt::basis(5)]), 20, 0..9);
