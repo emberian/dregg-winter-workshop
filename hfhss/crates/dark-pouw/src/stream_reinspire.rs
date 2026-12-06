@@ -67,6 +67,7 @@ use crate::bonsai_ternary_pouw::{IntWeight, Q5};
 use crate::par::par_map;
 use crate::proof_freivalds::{exact_int_gemm, weight_digest_i8};
 use crate::xof::{ds, merkle_verify, Digest, FieldStream, Merkle, SeedSource, Ts};
+use dregg_id::ed448;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -2769,7 +2770,7 @@ pub const WORKER_YCOL_LEAF_DOMAIN: &[u8] = b"DPW/YCOL/LEAF/v1";
 pub const WORKER_YCOL_NODE_DOMAIN: &[u8] = b"DPW/YCOL/NODE/v1";
 pub const WORKER_MANIFEST_DOMAIN: &[u8] = b"DPW/MANIFEST/v1";
 pub const WORKER_RECEIPT_SIGNING_BYTES: usize = 14 + 32 + 8 + 32 + 32 + 32 + 8;
-pub const WORKER_RECEIPT_WIRE_BYTES: usize = 32 + 8 + 32 + 32 + 32 + 8 + 32 + 64;
+pub const WORKER_RECEIPT_WIRE_BYTES: usize = 32 + 8 + 32 + 32 + 32 + 8 + ed448::PUBLIC_KEY_LEN + ed448::SIGNATURE_LEN;
 
 /// Canonical signed worker execution receipt matching `dark-pouw/dpw-receipt.{h,cpp}` byte-for-byte.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2780,8 +2781,8 @@ pub struct WorkerReceipt {
     pub b_star_sha256: [u8; 32],
     pub y_col_merkle_root: [u8; 32],
     pub seq: u64,
-    pub worker_pubkey: [u8; 32],
-    pub signature: [u8; 64],
+    pub worker_pubkey: [u8; ed448::PUBLIC_KEY_LEN],
+    pub signature: [u8; ed448::SIGNATURE_LEN],
 }
 
 impl WorkerReceipt {
@@ -2799,7 +2800,7 @@ impl WorkerReceipt {
         out
     }
 
-    /// 240-byte canonical wire encoding (`fields LE || worker_pubkey || signature`).
+    /// 315-byte canonical wire encoding (`fields LE || worker_pubkey || signature`).
     pub fn to_bytes(&self) -> [u8; WORKER_RECEIPT_WIRE_BYTES] {
         let mut out = [0u8; WORKER_RECEIPT_WIRE_BYTES];
         let mut off = 0usize;
@@ -2809,8 +2810,8 @@ impl WorkerReceipt {
         out[off..off + 32].copy_from_slice(&self.b_star_sha256); off += 32;
         out[off..off + 32].copy_from_slice(&self.y_col_merkle_root); off += 32;
         out[off..off + 8].copy_from_slice(&self.seq.to_le_bytes()); off += 8;
-        out[off..off + 32].copy_from_slice(&self.worker_pubkey); off += 32;
-        out[off..off + 64].copy_from_slice(&self.signature);
+        out[off..off + ed448::PUBLIC_KEY_LEN].copy_from_slice(&self.worker_pubkey); off += ed448::PUBLIC_KEY_LEN;
+        out[off..].copy_from_slice(&self.signature);
         out
     }
 
@@ -2825,8 +2826,9 @@ impl WorkerReceipt {
         let b_star_sha256: [u8; 32] = bytes[off..off + 32].try_into().ok()?; off += 32;
         let y_col_merkle_root: [u8; 32] = bytes[off..off + 32].try_into().ok()?; off += 32;
         let seq = u64::from_le_bytes(bytes[off..off + 8].try_into().ok()?); off += 8;
-        let worker_pubkey: [u8; 32] = bytes[off..off + 32].try_into().ok()?; off += 32;
-        let signature: [u8; 64] = bytes[off..off + 64].try_into().ok()?;
+        let worker_pubkey: [u8; ed448::PUBLIC_KEY_LEN] = bytes[off..off + ed448::PUBLIC_KEY_LEN].try_into().ok()?;
+        off += ed448::PUBLIC_KEY_LEN;
+        let signature: [u8; ed448::SIGNATURE_LEN] = bytes[off..].try_into().ok()?;
         Some(Self {
             manifest_root,
             layer_idx,
@@ -2839,22 +2841,20 @@ impl WorkerReceipt {
         })
     }
 
-    /// Sign the canonical receipt fields with an RFC 8032 Ed25519 32-byte seed.
-    pub fn sign_with_seed(&mut self, seed: &[u8; 32]) {
-        use ed25519_dalek::{Signer, SigningKey};
-        let sk = SigningKey::from_bytes(seed);
-        self.worker_pubkey = sk.verifying_key().to_bytes();
-        let sig = sk.sign(&self.signing_bytes());
-        self.signature = sig.to_bytes();
+    /// Sign the canonical receipt fields with an RFC 8032 Ed448 57-byte seed (empty context).
+    pub fn sign_with_seed(&mut self, seed: &[u8; ed448::SECRET_KEY_LEN]) {
+        let sk = ed448::Ed448SigningKey::from_seed(*seed);
+        self.worker_pubkey = sk.verifying_key().0;
+        self.signature = sk.sign(&self.signing_bytes()).0;
     }
 
-    /// Verify using `ed25519-dalek::VerifyingKey::verify_strict`.
+    /// Strict RFC 8032 Ed448 verification (empty context; canonical `S < L`, canonical points,
+    /// small-order `A` and `R` rejected).
     pub fn verify_strict(&self) -> bool {
-        let Ok(vk) = ed25519_dalek::VerifyingKey::from_bytes(&self.worker_pubkey) else {
+        let Ok(vk) = ed448::Ed448VerifyingKey::from_bytes(self.worker_pubkey) else {
             return false;
         };
-        let sig = ed25519_dalek::Signature::from_bytes(&self.signature);
-        vk.verify_strict(&self.signing_bytes(), &sig).is_ok()
+        vk.verify_strict(&self.signing_bytes(), &ed448::Ed448Signature(self.signature)).is_ok()
     }
 }
 
@@ -4532,7 +4532,7 @@ mod tests {
 
     #[test]
     fn worker_receipt_and_y_col_merkle_verify_and_reject_tamper() {
-        let seed = [0x42u8; 32];
+        let seed = [0x42u8; ed448::SECRET_KEY_LEN];
         let rows = 3usize;
         let total_cols = 5usize;
         let y: Vec<u64> = (0..rows * total_cols).map(|i| (i as u64 * 1234567 + 99) % Q_STREAM).collect();
@@ -4556,8 +4556,8 @@ mod tests {
             b_star_sha256: [0x33; 32],
             y_col_merkle_root: y_root,
             seq: 7,
-            worker_pubkey: [0; 32],
-            signature: [0; 64],
+            worker_pubkey: [0; ed448::PUBLIC_KEY_LEN],
+            signature: [0; ed448::SIGNATURE_LEN],
         };
         rc.sign_with_seed(&seed);
         assert!(rc.verify_strict());
@@ -4568,10 +4568,11 @@ mod tests {
         assert!(back.verify_strict());
 
         // Flip any byte in the wire encoding -> strict verification must reject.
-        for pos in [0usize, 32, 40, 72, 104, 136, 144, 176, 239] {
+        assert_eq!(WORKER_RECEIPT_WIRE_BYTES, 315);
+        for pos in [0usize, 32, 40, 72, 104, 136, 144, 200, 201, 258, 314] {
             let mut bad_wire = wire;
             bad_wire[pos] ^= 1;
-            let bad_rc = WorkerReceipt::from_bytes(&bad_wire).expect("still 240 B");
+            let bad_rc = WorkerReceipt::from_bytes(&bad_wire).expect("still 315 B");
             assert!(!bad_rc.verify_strict(), "tamper at byte {pos} must fail verify_strict");
         }
     }
@@ -4606,6 +4607,7 @@ mod tests {
             "\"dark-pouw/operand-leaf/v1\"".to_string(),
             "\"dark-pouw/operand/v1\"".to_string(),
             "\"DPW/RECEIPT/v1\"".to_string(),
+            "WORKER_RECEIPT_WIRE_BYTES    = 32 + 8 + 32 + 32 + 32 + 8 + 57 + 114;".to_string(),
             "\"DPW/YCOL/LEAF/v1\"".to_string(),
             "\"DPW/YCOL/NODE/v1\"".to_string(),
             "\"DPW/MANIFEST/v1\"".to_string(),

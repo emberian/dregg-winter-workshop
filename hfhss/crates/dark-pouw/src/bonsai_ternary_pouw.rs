@@ -669,13 +669,7 @@ fn add_m61(a: u64, b: u64) -> u64 {
     if s >= M61 { s - M61 } else { s }
 }
 
-#[inline]
-fn sub_mod(a: u64, b: u64, p: u64) -> u64 {
-    if a >= b { a - b } else { a + p - b }
-}
-
-/// Residue in `[0, p)` of a signed accumulator: `-r` maps to `p - r` (with `0` fixed), matching
-/// `sub_mod(reduce(pos), reduce(neg), p)` on the split accumulators this replaced.
+/// Residue in `[0, p)` of a signed accumulator: `-r` maps to `p - r` (with `0` fixed).
 #[inline]
 fn res_signed_mod(x: i128, p: u64, reduce: impl Fn(u128) -> u64) -> u64 {
     let r = reduce(x.unsigned_abs());
@@ -1400,6 +1394,10 @@ pub fn stack_report(layers: usize) -> StackReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sub_mod(a: u64, b: u64, p: u64) -> u64 {
+        if a >= b { a - b } else { a + p - b }
+    }
 
     fn toy_weight(k: usize, n: usize, lq: u32, seed: u64) -> IntWeight {
         let mut s = seed;

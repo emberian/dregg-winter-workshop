@@ -15,8 +15,8 @@
 //! deterministic [`BonsaiAuditStatement`] and emits directly-verified, byte-exact SBF artifacts
 //! (with zero synthetic outer-SNARK wrapper theater):
 //! 1. Byte-exact `dreggference-wire` `DPWT` (`WinningTileProof` + `Ptq1WeightOpening`) bytes.
-//! 2. Byte-exact `dreggference-wire` `ErasureReceipt` (`688 B` algebraic core + `1,072 B`
-//!    `prev_commits`-chained, 3-of-3 strict Ed25519 custodian-attested receipt).
+//! 2. Byte-exact `dreggference-wire` `ErasureReceipt` (`17 + 224 N B` algebraic core + `17 + 427 N B`
+//!    `prev_commits`-chained, N-of-N strict Ed448 custodian-attested receipt; `689 B` / `1,298 B` at `N = 3`).
 //! 3. Byte-exact `dreggference-col-dispute` **`PTJ1`** (`198 B` job, `136 B` ix-0 args
 //!    `root || n || m || row_tree_root || claimant || source_job`, `32 B` ix-1 `output_tree_root`, `1,205 B`
 //!    `PTC1` cache holding the `1,160 B` `40`-tile `K = 5120` column opening, and ix-4 `resolve`
@@ -33,7 +33,7 @@ use crate::weight_binding::{
 };
 use crate::xof::{ds, merkle_verify, Digest, Ts};
 use dark_pcg_custody::verifiable_unlearn::{
-    ErasureReceipt, ErasureReject, ErasureScope, ERASURE_RECEIPT_BYTES, ERASURE_RECEIPT_CORE_BYTES,
+    erasure_receipt_bytes, erasure_receipt_core_bytes, CustodianPk, ErasureReceipt, ErasureReject, ErasureScope,
 };
 
 pub use hfhss_wire::col_dispute::sha256_matrix::{
@@ -795,23 +795,25 @@ pub struct AuditVerifyExpectation {
     pub expected_output_tree_root: Digest,
     pub expected_row_t: u32,
     pub expected_col_j: u32,
-    pub expected_custodians: [[u8; 32]; 3],
-    pub expected_prev_commits: [[u8; 32]; 3],
+    /// Pinned Ed448 keys of the `N` custodians, in custodian order.
+    pub expected_custodians: Vec<CustodianPk>,
+    /// Realm state commitments of the `N` custodians before the erasure.
+    pub expected_prev_commits: Vec<[u8; 32]>,
     /// Settlement program and job the custodians attested the erasure for.
     pub erasure_scope: ErasureScope,
 }
 
 /// Self-contained, directly verified Bonsai-27B audit receipt bridging `hfhss` inference sessions
-/// to `dreggference` Solana SBF verifiers (`DPWT`, `1,072 B` attested `ErasureReceipt`, `PTJ1` /
+/// to `dreggference` Solana SBF verifiers (`DPWT`, `17 + 427 N B` attested `ErasureReceipt`, `PTJ1` /
 /// `PTC1` single-column `PTQ1_0` dispute witness, and `Settled` / `MAC2` commitments).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BonsaiAuditReceipt {
     pub statement: BonsaiAuditStatement,
     /// Exact `dreggference-wire::pouw::TileDisputeBundle` (`DPWT`) bytes.
     pub tile_dispute_bundle_bytes: Vec<u8>,
-    /// Exact `688 B` algebraic core bytes matching `dreggference-wire::erasure::ErasureReceipt`.
+    /// Exact `17 + 224 N B` algebraic core bytes matching `dreggference-wire::erasure::ErasureReceipt`.
     pub erasure_core_bytes: Vec<u8>,
-    /// Full `1,072 B` `prev_commits`-chained, 3-of-3 strict Ed25519 custodian-attested [`ErasureReceipt`].
+    /// Full `17 + 427 N B` `prev_commits`-chained, N-of-N strict Ed448 custodian-attested [`ErasureReceipt`].
     pub erasure_attested_bytes: Vec<u8>,
     /// Byte-exact `dreggference-col-dispute` `PTJ1` / `PTC1` (`1,160 B` column cache at `K = 5120`).
     pub single_column_proof: SingleColumnPtq1Proof,
@@ -845,8 +847,8 @@ impl BonsaiAuditReceipt {
             encode_tile_dispute_bundle_ptq1(header, dims, num_primes, digest_mode, target, winning_tile, &opening)?;
         let erasure_core_bytes = erasure_receipt.to_core_bytes();
         let erasure_attested_bytes = erasure_receipt.to_bytes();
-        debug_assert_eq!(erasure_core_bytes.len(), ERASURE_RECEIPT_CORE_BYTES);
-        debug_assert_eq!(erasure_attested_bytes.len(), ERASURE_RECEIPT_BYTES);
+        debug_assert_eq!(erasure_core_bytes.len(), erasure_receipt_core_bytes(erasure_receipt.custodians()));
+        debug_assert_eq!(erasure_attested_bytes.len(), erasure_receipt_bytes(erasure_receipt.custodians()));
         let single_column_proof =
             SingleColumnPtq1Proof::open(tree, bc_rows, y5_mod_q5, dispute_m, dispute_col_j, dispute_row_t)?;
 
@@ -876,8 +878,8 @@ impl BonsaiAuditReceipt {
     /// 2. `DPWT` tile dispute bundle decodes, hashes to `winning_tile_digest`, matches the verifier's
     ///    `expected_tile_header`, `expected_pow_target`, and `(k, n)` dimensions, and passes full
     ///    `verify_winning_tile_ptq1` (Merkle + `GL_128` noise + `block_admissible` ranks).
-    /// 3. Attested `ErasureReceipt` (`1,072 B`) matches `688 B` core, hashes to
-    ///    `erasure_receipt_digest`, and passes `prev_commits` + 3-of-3 strict Ed25519 verification.
+    /// 3. Attested `ErasureReceipt` (`17 + 427 N B`) matches its `17 + 224 N B` core, hashes to
+    ///    `erasure_receipt_digest`, and passes `prev_commits` + N-of-N strict Ed448 verification.
     /// 4. `SingleColumnPtq1Proof` matches the verifier's `expected_row_tree_root`,
     ///    `expected_output_tree_root`, and challenged `(expected_row_t, expected_col_j)`, authenticates
     ///    all `PTQ1_0` tiles with exact model-tree path depth (`1,160 B` column cache at `K = 5120`),
@@ -941,11 +943,11 @@ impl BonsaiAuditReceipt {
             return Err(AuditReceiptError::WinningTileRejected);
         }
 
-        // 2. Verify attested ErasureReceipt + 688 B core parity.
+        // 2. Verify attested ErasureReceipt + algebraic core parity.
         let rc = ErasureReceipt::try_from_bytes(&self.erasure_attested_bytes)
             .map_err(|_| AuditReceiptError::MalformedWire("invalid attested ErasureReceipt"))?;
         if self.erasure_core_bytes != rc.to_core_bytes() {
-            return Err(AuditReceiptError::MalformedWire("688 B erasure core mismatch"));
+            return Err(AuditReceiptError::MalformedWire("erasure core mismatch"));
         }
         if erasure_receipt_digest(&rc, &exp.erasure_scope) != exp.expected_statement.erasure_receipt_digest {
             return Err(AuditReceiptError::ErasureDigestMismatch);
@@ -1093,7 +1095,7 @@ mod tests {
             .expect("honest Q5 lift settles");
         let settled_statement = *settled.statement();
 
-        // Live 3-custodian UnixStream mesh producing a real prev_commits-chained Ed25519 ErasureReceipt.
+        // Live 3-custodian UnixStream mesh producing a real prev_commits-chained Ed448 ErasureReceipt.
         let mut rng = OsEntropy::open().unwrap();
         let mut tag = [0u8; 8];
         rng.fill(&mut tag);
@@ -1166,8 +1168,8 @@ mod tests {
             expected_output_tree_root: receipt.single_column_proof.output_tree_root,
             expected_row_t: dispute_row_t,
             expected_col_j: dispute_col_j as u32,
-            expected_custodians: custodians,
-            expected_prev_commits: prev_commits,
+            expected_custodians: custodians.to_vec(),
+            expected_prev_commits: prev_commits.to_vec(),
             erasure_scope,
         };
         TestSession {
@@ -1326,8 +1328,9 @@ mod tests {
         let expected_cache = scp.to_col_dispute_cache_bytes().expect("K=5120 cache bytes");
         assert_eq!(expected_cache.len(), BONSAI_K5120_CACHE_SIZE);
         assert_eq!(expected_cache.len(), 1_205);
-        assert_eq!(s.receipt.erasure_core_bytes.len(), ERASURE_RECEIPT_CORE_BYTES);
-        assert_eq!(s.receipt.erasure_attested_bytes.len(), ERASURE_RECEIPT_BYTES);
+        assert_eq!(s.receipt.erasure_core_bytes.len(), erasure_receipt_core_bytes(3));
+        assert_eq!(s.receipt.erasure_attested_bytes.len(), erasure_receipt_bytes(3));
+        assert_eq!((erasure_receipt_core_bytes(3), erasure_receipt_bytes(3)), (689, 1_298));
         assert_eq!(s.receipt.verify(&s.expectation, &s.bc_row), Ok(()));
 
         // Cross-format verification against exact dreggference-col-dispute PTJ1 (198 B) / PTC1 (1,205 B) machine!

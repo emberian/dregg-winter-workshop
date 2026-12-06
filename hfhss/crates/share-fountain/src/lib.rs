@@ -20,8 +20,10 @@
 //!   set of Kings from distinct vendors: signed holder contributions, fastest-sufficient arrival sets (dead or
 //!   slow holders never stall a round), in-band `SCRAPE` + Berlekamp-Welch correction, Merkle-committed King
 //!   broadcasts, failover past withholding Kings, disputes resolved by public recomputation, and verifiable
-//!   [`cluster::SlashReceipt`]s for lying, equivocating or falsely accusing holders and forging Kings. No bounded
-//!   fault aborts a round.
+//!   [`cluster::SlashReceipt`]s for lying, equivocating or falsely accusing holders and forging Kings, each
+//!   exportable as a `dregg_id` `FraudProofEnvelope`. No bounded fault aborts a round.
+//! - [`roster`]: index-ordered Ed448 committees drawn from a `dregg_id` `EpochDirectory`; every protocol
+//!   signature is a canonical `FraudStatement`.
 //! - [`cluster_layer`]: preprocessing with no single dealer (Cauchy-extracted double sharings and zero-slot
 //!   blinds, Damgard bits checked in-field) and the batched barriers on top of [`cluster`]: truncation, slot-wise
 //!   `rsqrt` / `RMSNorm`, ternary projections, gate-only or two-open `SwiGLU`, and the Bonsai FFN sub-layer, with
@@ -40,6 +42,7 @@ pub mod cluster;
 pub mod cluster_layer;
 pub mod conveyor;
 pub mod packed_pss;
+pub mod roster;
 pub mod stream_bridge;
 pub mod trunc_m61;
 
@@ -74,6 +77,7 @@ pub use cluster::{
     KingBehavior, KingSchedule, NodeFault, OpenJob, RoundOutput, SignedAccusation, SignedContribution, SignedRoot,
     SlashReceipt, VendorDiversity, specs_digest, verify_slash_sequence,
 };
+pub use roster::{HolderRoster, RosterMember, SimulatedCommittee};
 pub use cluster_layer::{
     AttnOutput, ClusterAttnWeights, ClusterEngine, ClusterFfnBandwidth, ClusterFfnWeights, ClusterGdnState,
     ClusterGdnWeights, ClusterKvCache, ClusterModelBandwidth, ClusterPreproc, DenseProj, FfnOutput, GdnOutput,

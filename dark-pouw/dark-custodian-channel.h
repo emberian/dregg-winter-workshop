@@ -6,7 +6,7 @@
 //           make replay, reordering and reflection fail the tag)
 // The handshake is two cleartext frames of at most 96 bytes and a mutual key-confirmation tag, so a peer without the
 // PSK is refused before any payload is read or allocated. This construction is assembled here and has no external
-// review; it is a stand-in for the X25519/Ed25519/AES-256-GCM-SIV session of the Rust threshold service.
+// review; it is a stand-in for the X448/Ed448/AES-256-GCM-SIV session of the Rust threshold service.
 #pragma once
 
 #include <array>

@@ -219,9 +219,9 @@ fn revoke_matches_twin_world_and_forgets_only_the_target() {
     let rv = o.revoke_episode(10, 5, &SCOPE).unwrap();
     assert_eq!(rv.custodian_ok, [true; 3]);
     assert_eq!(rv.receipt.verify(&SCOPE, &custodians, &prev_commits), Ok(()));
-    assert_eq!(rv.receipt.to_core_bytes().len(), ERASURE_RECEIPT_CORE_BYTES);
+    assert_eq!(rv.receipt.to_core_bytes().len(), erasure_receipt_core_bytes(3));
     let bytes = rv.receipt.to_bytes();
-    assert_eq!(bytes.len(), ERASURE_RECEIPT_BYTES);
+    assert_eq!(bytes.len(), erasure_receipt_bytes(3));
     assert_eq!(ErasureReceipt::from_bytes(&bytes).as_ref(), Some(&rv.receipt));
     assert_eq!(ErasureReceipt::from_dcbor(&rv.receipt.to_dcbor()).as_ref(), Some(&rv.receipt));
 
@@ -266,10 +266,14 @@ fn revoke_matches_twin_world_and_forgets_only_the_target() {
 
 #[test]
 fn rejects_erasure_receipt_zeros_and_every_byte_flip() {
-    // Old 592 B and unattested 688 B wire blobs MUST be rejected by from_bytes, and all-zero 1072 B fails verify.
-    assert!(ErasureReceipt::from_bytes(&[0u8; 592]).is_none());
-    assert!(ErasureReceipt::from_bytes(&[0u8; ERASURE_RECEIPT_CORE_BYTES]).is_none());
-    let zero_rc = ErasureReceipt::from_bytes(&[0u8; ERASURE_RECEIPT_BYTES]).unwrap();
+    // Legacy 3-custodian blobs (592 B, 688 B core, 1,072 B attested), unattested cores, and N = 0
+    // headers MUST be rejected by from_bytes; an all-zero N = 3 receipt fails verify.
+    for legacy in [592usize, 688, 1_072, erasure_receipt_core_bytes(3), erasure_receipt_bytes(3)] {
+        assert!(ErasureReceipt::from_bytes(&vec![0u8; legacy]).is_none(), "{legacy} B");
+    }
+    let mut zero = vec![0u8; erasure_receipt_bytes(3)];
+    zero[16] = 3;
+    let zero_rc = ErasureReceipt::from_bytes(&zero).unwrap();
     assert_eq!(zero_rc.verify_algebraic_core_only(), Err(ErasureReject::TranscriptBinding));
 
     let ep = episodes();
@@ -281,14 +285,15 @@ fn rejects_erasure_receipt_zeros_and_every_byte_flip() {
     assert_eq!(rc.verify(&SCOPE, &custodians, &prev_commits), Ok(()));
 
     let mut noncanonical_scalar = rc.clone();
-    noncanonical_scalar.signatures[0][32..].fill(0xff);
+    noncanonical_scalar.signatures[0][SIGNATURE_LEN / 2..].fill(0xff);
     assert_eq!(noncanonical_scalar.verify(&SCOPE, &custodians, &prev_commits), Err(ErasureReject::InvalidSignature));
     let mut small_order_key = rc.clone();
     let mut keys = custodians;
-    keys[0] = [0; 32];
+    keys[0] = [0; PUBLIC_KEY_LEN];
     keys[0][0] = 1;
-    small_order_key.custodian_pks = keys;
-    assert_eq!(small_order_key.verify(&SCOPE, &keys, &prev_commits), Err(ErasureReject::InvalidSignature));
+    small_order_key.custodian_pks = keys.to_vec();
+    // The Ed448 identity point is small-order: a committee containing it is rejected outright.
+    assert_eq!(small_order_key.verify(&SCOPE, &keys, &prev_commits), Err(ErasureReject::CustodianMismatch));
 
     // Perturbing pi (even with recomputed tags) hits ValueRelation / MacRelation / StateMacCheck.
     for (i, k, want) in [
@@ -304,7 +309,7 @@ fn rejects_erasure_receipt_zeros_and_every_byte_flip() {
         assert_eq!(bad.verify(&SCOPE, &custodians, &prev_commits), Err(want));
     }
 
-    // Flipping EVERY SINGLE BYTE across all 1,072 bytes of the attested receipt MUST be rejected.
+    // Flipping EVERY SINGLE BYTE of the attested receipt MUST be rejected.
     let bytes = rc.to_bytes();
     assert!(ErasureReceipt::from_bytes(&bytes[..bytes.len() - 1]).is_none());
     for pos in 0..bytes.len() {
@@ -342,10 +347,10 @@ fn damaged_attestation_preserves_the_head_and_retry_recovers_the_signed_transiti
     m.owner.links[0] = relay.join().unwrap();
     let receipt = m.owner.revoke_episode(55, 1, &SCOPE).unwrap().receipt;
     receipt.verify(&SCOPE, &m.owner.custodian_pks(), &prior.unwrap()).unwrap();
-    assert_eq!(m.owner.realm_state_commits(55), Some(receipt.commits));
+    assert_eq!(m.owner.realm_state_commits(55).map(|c| c.to_vec()), Some(receipt.commits.clone()));
     // A duplicate cannot advance or roll back an already acknowledged transition.
     assert!(m.owner.revoke_episode(55, 1, &SCOPE).is_err());
-    assert_eq!(m.owner.realm_state_commits(55), Some(receipt.commits));
+    assert_eq!(m.owner.realm_state_commits(55).map(|c| c.to_vec()), Some(receipt.commits.clone()));
 
     let ep = episodes();
     let payload = IngestPayload::honest(&ep.x[&2], &ep.t[&2]);
@@ -373,8 +378,6 @@ fn refresh_accepts_full_width_remaining_episode_ids() {
 
 #[test]
 fn rejects_offline_forged_zero_sum_erasure_receipt() {
-    use ed25519_dalek::{Signer, SigningKey};
-
     let ep = episodes();
     let mut m = mesh();
     ingest_all(&mut m.owner, 25, &ep, &[1, 2, 3]);
@@ -406,34 +409,30 @@ fn rejects_offline_forged_zero_sum_erasure_receipt() {
     let fake_tags: [[u8; 32]; 3] =
         std::array::from_fn(|i| erasure_transcript_tag(i, 25, 2, &real_prev, &fake_commits, &fake_pi));
 
-    // Attacker even signs with 3 fresh attacker-controlled Ed25519 keys.
-    let attacker_sks: [SigningKey; 3] = [
-        SigningKey::from_bytes(&[0xA1u8; 32]),
-        SigningKey::from_bytes(&[0xB2u8; 32]),
-        SigningKey::from_bytes(&[0xC3u8; 32]),
-    ];
-    let attacker_pks: [[u8; 32]; 3] = std::array::from_fn(|i| attacker_sks[i].verifying_key().to_bytes());
+    // Attacker even signs with 3 fresh attacker-controlled Ed448 keys.
+    let attacker_sks = [0xA1u8, 0xB2, 0xC3].map(|b| Ed448SigningKey::from_seed([b; SECRET_KEY_LEN]));
+    let attacker_pks: Vec<CustodianPk> = attacker_sks.iter().map(|k| k.verifying_key().0).collect();
     let mut forged = ErasureReceipt {
         realm: 25,
         target: 2,
-        prev_commits: real_prev,
-        commits: fake_commits,
-        pi: fake_pi,
-        transcript_tags: fake_tags,
+        prev_commits: real_prev.to_vec(),
+        commits: fake_commits.to_vec(),
+        pi: fake_pi.to_vec(),
+        transcript_tags: fake_tags.to_vec(),
         custodian_pks: attacker_pks,
-        signatures: [[0u8; 64]; 3],
+        signatures: vec![[0u8; SIGNATURE_LEN]; 3],
     };
     let digest = forged.attestation_digest(&SCOPE);
     for i in 0..3 {
-        forged.signatures[i] = attacker_sks[i].sign(&digest).to_bytes();
+        forged.signatures[i] = erasure_sign(&attacker_sks[i], &digest);
     }
 
     // Algebraic core alone cannot distinguish an offline zero-sum forgery!
     assert_eq!(forged.verify_algebraic_core_only(), Ok(()));
     // Full attested verification unconditionally rejects attacker-key forgery...
     assert_eq!(forged.verify(&SCOPE, &real_custodians, &real_prev), Err(ErasureReject::CustodianMismatch));
-    // ...and even when stamped with the real committee pubkeys, forged signatures fail strict Ed25519!
-    forged.custodian_pks = real_custodians;
+    // ...and even when stamped with the real committee pubkeys, forged signatures fail strict Ed448!
+    forged.custodian_pks = real_custodians.to_vec();
     assert_eq!(forged.verify(&SCOPE, &real_custodians, &real_prev), Err(ErasureReject::InvalidSignature));
 
     // Real revocation passes against real_prev, but replaying against wrong/stale prev_commits fails.
@@ -459,8 +458,8 @@ fn faulty_revocation(f: Fault) {
     // Both the aggregate/table relation and the independent live-state MAC check fail.
     assert_eq!(rv.receipt.verify(&SCOPE, &custodians, &prev_commits), Err(ErasureReject::ValueRelation), "{f:?}");
     assert_ne!(rv.receipt.pi[0][3].add(rv.receipt.pi[1][3]).add(rv.receipt.pi[2][3]), Ext5::ZERO);
-    assert_eq!(rv.receipt.signatures[0], [0u8; 64]);
-    assert_eq!(rv.receipt.signatures[2], [0u8; 64]);
+    assert_eq!(rv.receipt.signatures[0], [0u8; SIGNATURE_LEN]);
+    assert_eq!(rv.receipt.signatures[2], [0u8; SIGNATURE_LEN]);
     assert_eq!(rv.custodian_ok, [false; 3]);
     assert_eq!(o.realm_state_commits(30), Some(prev_commits));
     // The rejected revocation destroyed the realm on every custodian. Nothing can be retried
@@ -585,16 +584,14 @@ fn poisoned_updates_are_rejected_and_leave_state_untouched() {
 
 #[test]
 fn two_corrupt_pre_and_post_snapshots_cannot_reconstruct_erased_episode() {
-    use ed25519_dalek::SigningKey;
-
     let ep = episodes();
     let cands: Vec<Vec<i64>> = (1..=8).map(|e| ep.t[&e].clone()).collect();
 
     for (realm, ids) in [(70u64, &[5u64][..]), (71u64, &[2u64, 5, 7][..])] {
         let _permit = MeshPermit::acquire();
         let mut rng = OsEntropy::open().unwrap();
-        let keys: [SigningKey; 3] = std::array::from_fn(|_| SigningKey::from_bytes(&rng.seed32()));
-        let pks: [[u8; 32]; 3] = std::array::from_fn(|i| keys[i].verifying_key().to_bytes());
+        let seeds = custodian_seeds(&mut rng);
+        let pks = custodian_pks_of(&seeds);
         let context = [0x5Au8; 32];
         let checkpoint = [0xC3u8; 32];
         let mut states: [PlasticCustodianState; 3] =
@@ -610,7 +607,7 @@ fn two_corrupt_pre_and_post_snapshots_cannot_reconstruct_erased_episode() {
             let mut handles = Vec::new();
             for (i, st) in states.iter_mut().enumerate() {
                 let d = dir1.clone();
-                let sk = keys[i].clone();
+                let sk = Ed448SigningKey::from_seed(seeds[i]);
                 handles.push(sc.spawn(move || {
                     PlasticCustodian::start_with_key_and_fault(i, &d, sk, Fault::Honest)?
                         .serve_with_state(st, context)
@@ -652,7 +649,7 @@ fn two_corrupt_pre_and_post_snapshots_cannot_reconstruct_erased_episode() {
             let mut handles = Vec::new();
             for (i, st) in states.iter_mut().enumerate() {
                 let d = dir2.clone();
-                let sk = keys[i].clone();
+                let sk = Ed448SigningKey::from_seed(seeds[i]);
                 handles.push(sc.spawn(move || {
                     PlasticCustodian::start_with_key_and_fault(i, &d, sk, Fault::Honest)?
                         .serve_with_state(st, context)
@@ -779,7 +776,7 @@ fn two_corrupt_lazy_or_stale_custodians_still_caught_by_independent_alpha() {
             Ext5::ZERO,
             "2-corrupt {faults:?} must fail live-state SPDZ MAC check"
         );
-        assert_eq!(rv.receipt.signatures[honest_id], [0u8; 64], "honest custodian must refuse to sign");
+        assert_eq!(rv.receipt.signatures[honest_id], [0u8; SIGNATURE_LEN], "honest custodian must refuse to sign");
         assert_eq!(rv.custodian_ok, [false; 3]);
         assert_eq!(o.realm_state_commits(realm), Some(prev_commits));
         assert_poisoned(o.query(realm, &ep.x[&3], &cands), realm);
@@ -792,7 +789,7 @@ fn two_corrupt_lazy_or_stale_custodians_still_caught_by_independent_alpha() {
 /// Three custodians bound to persistent operator states, one owner, one transport session.
 fn stateful_session<T>(
     states: &mut [PlasticCustodianState; 3],
-    keys: &[ed25519_dalek::SigningKey; 3],
+    seeds: &[[u8; SECRET_KEY_LEN]; 3],
     context: [u8; 32],
     faults: [Fault; 3],
     drive: impl FnOnce(&mut PlasticOwner) -> T,
@@ -802,11 +799,11 @@ fn stateful_session<T>(
     let hex: String = tag.iter().map(|b| format!("{b:02x}")).collect();
     let dir = std::env::temp_dir().join(format!("pmt-st-{}-{hex}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
-    let pks: [[u8; 32]; 3] = std::array::from_fn(|i| keys[i].verifying_key().to_bytes());
+    let pks = custodian_pks_of(seeds);
     let out = std::thread::scope(|sc| {
         let mut handles = Vec::new();
         for (i, st) in states.iter_mut().enumerate() {
-            let (d, sk, fault) = (dir.clone(), keys[i].clone(), faults[i]);
+            let (d, sk, fault) = (dir.clone(), Ed448SigningKey::from_seed(seeds[i]), faults[i]);
             handles.push(sc.spawn(move || {
                 PlasticCustodian::start_with_key_and_fault(i, &d, sk, fault)?.serve_with_state(st, context)
             }));
@@ -823,14 +820,12 @@ fn stateful_session<T>(
 
 #[test]
 fn rejects_inconsistent_choice_bits_and_destroys_the_realm_for_good() {
-    use ed25519_dalek::SigningKey;
-
     let _permit = MeshPermit::acquire();
     let ep = episodes();
     let realm = 90u64;
     let mut rng = OsEntropy::open().unwrap();
-    let keys: [SigningKey; 3] = std::array::from_fn(|_| SigningKey::from_bytes(&rng.seed32()));
-    let pks: [[u8; 32]; 3] = std::array::from_fn(|i| keys[i].verifying_key().to_bytes());
+    let seeds = custodian_seeds(&mut rng);
+    let pks = custodian_pks_of(&seeds);
     let context = [0x5Au8; 32];
     let mut states: [PlasticCustodianState; 3] =
         std::array::from_fn(|i| PlasticCustodianState::new(pks[i], i, realm, context, [0xC3; 32]));
@@ -838,7 +833,7 @@ fn rejects_inconsistent_choice_bits_and_destroys_the_realm_for_good() {
     // Custodian 1 sends OT-extension messages whose row 0 disagrees across 64 columns. Each
     // honest sender accepts that only if its `delta` is zero on all 64 (probability 2^-64).
     let faults = [Fault::Honest, Fault::InconsistentChoiceColumns(u128::MAX >> 64), Fault::Honest];
-    let (heads, served) = stateful_session(&mut states, &keys, context, faults, |owner| {
+    let (heads, served) = stateful_session(&mut states, &seeds, context, faults, |owner| {
         owner.setup(realm).unwrap();
         let heads = owner.realm_state_commits(realm).unwrap();
         let payload = IngestPayload::honest(&ep.x[&1], &ep.t[&1]);
@@ -855,7 +850,7 @@ fn rejects_inconsistent_choice_bits_and_destroys_the_realm_for_good() {
     }
 
     // A fresh transport with three honest custodians cannot bring the realm back.
-    let ((), served) = stateful_session(&mut states, &keys, context, [Fault::Honest; 3], |owner| {
+    let ((), served) = stateful_session(&mut states, &seeds, context, [Fault::Honest; 3], |owner| {
         owner.track_realm(realm, heads).unwrap();
         let cands = vec![ep.t[&1].clone()];
         assert_poisoned(owner.query(realm, &ep.x[&1], &cands), realm);
@@ -904,33 +899,35 @@ fn single_column_probe_is_invisible_or_fatal_never_a_retryable_mac_failure() {
     assert_eq!(invisible + fatal, 6);
 }
 
-/// The dreggference fixture `tests/fixtures/erasure_receipt_688b.bin` (same bytes, SHA-256
-/// `1753557a...3e17c946`): a 688 B core from a live three-custodian erasure.
+/// A legacy 688 B (pre-`N`) three-custodian algebraic core captured from a live erasure
+/// (SHA-256 `1753557a...3e17c946`): `realm || target || 3 x (commit || pi || tag)`.
 const FIXTURE_ERASURE_CORE: &[u8] = include_bytes!("fixtures/erasure_receipt_688b.bin");
 
-/// The receipt `dreggference-wire/tests/fixtures.rs:41-82` builds from that core: realm and
-/// target renumbered to job 42, tags recomputed, attested by the keys `[0xA1; 32]`,
-/// `[0xA2; 32]`, `[0xA3; 32]` for program `[0x43; 32]`. Ed25519 signing is deterministic, so the
-/// 1,072 bytes are too.
-fn cross_repo_receipt() -> (ErasureReceipt, ErasureScope, [[u8; 32]; 3]) {
-    use ed25519_dalek::{Signer, SigningKey};
-
-    assert_eq!(FIXTURE_ERASURE_CORE.len(), ERASURE_RECEIPT_CORE_BYTES);
-    let mut padded = FIXTURE_ERASURE_CORE.to_vec();
-    padded.resize(ERASURE_RECEIPT_BYTES, 0);
+/// Lifts the legacy core into the `N`-custodian layout (inserting `N = 3` after `target`),
+/// renumbers realm and target to job 42, recomputes the tags, and attests it with the Ed448
+/// seeds `[0xA1; 57]`, `[0xA2; 57]`, `[0xA3; 57]` for program `[0x43; 32]`. Ed448 signing is
+/// deterministic, so the receipt bytes are too.
+fn cross_repo_receipt() -> (ErasureReceipt, ErasureScope, [CustodianPk; 3]) {
+    assert_eq!(FIXTURE_ERASURE_CORE.len(), 688);
+    let mut core = FIXTURE_ERASURE_CORE[..16].to_vec();
+    core.push(3);
+    core.extend_from_slice(&FIXTURE_ERASURE_CORE[16..]);
+    assert_eq!(core.len(), erasure_receipt_core_bytes(3));
+    let mut padded = core;
+    padded.resize(erasure_receipt_bytes(3), 0);
     let mut rc = ErasureReceipt::from_bytes(&padded).expect("canonical fixture core");
     assert_eq!((rc.realm, rc.target), (10, 5));
     let scope = ErasureScope { program: [0x43; 32], job_id: 42 };
     rc.realm = 42;
     rc.target = 42;
-    rc.prev_commits = [[0x11; 32], [0x22; 32], [0x33; 32]];
+    rc.prev_commits = vec![[0x11; 32], [0x22; 32], [0x33; 32]];
     rc.transcript_tags =
-        std::array::from_fn(|i| erasure_transcript_tag(i, 42, 42, &rc.prev_commits, &rc.commits, &rc.pi));
-    let keys = [0xA1u8, 0xA2, 0xA3].map(|b| SigningKey::from_bytes(&[b; 32]));
-    rc.custodian_pks = std::array::from_fn(|i| keys[i].verifying_key().to_bytes());
+        (0..3).map(|i| erasure_transcript_tag(i, 42, 42, &rc.prev_commits, &rc.commits, &rc.pi)).collect();
+    let keys = [0xA1u8, 0xA2, 0xA3].map(|b| Ed448SigningKey::from_seed([b; SECRET_KEY_LEN]));
+    let committee: [CustodianPk; 3] = std::array::from_fn(|i| keys[i].verifying_key().0);
+    rc.custodian_pks = committee.to_vec();
     let digest = rc.attestation_digest(&scope);
-    rc.signatures = std::array::from_fn(|i| keys[i].sign(&digest).to_bytes());
-    let committee = rc.custodian_pks;
+    rc.signatures = keys.iter().map(|k| erasure_sign(k, &digest)).collect();
     (rc, scope, committee)
 }
 
@@ -939,45 +936,47 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 #[test]
-fn erasure_attestation_matches_the_dreggference_v4_digest() {
+fn erasure_attestation_matches_the_v5_digest_preimage() {
     use dark_pcg_custody::turboshake::turboshake256;
 
     let (rc, scope, committee) = cross_repo_receipt();
 
-    // The preimage restated from `dreggference-wire/src/erasure.rs`:
-    //   :27  DS_COMMIT = 0x23
-    //   :30  ERASURE_ATTEST_DOMAIN = b"dreggference/erasure-attest/v4"
-    //   :70-74  core_digest = TurboSHAKE256(0x23; core_688)
-    //   :88-99  TurboSHAKE256(0x23; domain || program[32] || job_id le64 || realm le64 ||
-    //           target le64 || prev_commits[3][32] || commits[3][32] || core_digest[32])
-    // hashed here in one shot instead of through the crate's incremental absorb chain.
+    // The preimage restated from `hfhss-wire/src/erasure.rs` and hashed in one shot:
+    //   core_digest = TurboSHAKE256(0x23; core)
+    //   TurboSHAKE256(0x23; b"dreggference/erasure-attest/v5" || program[32] || job_id le64 ||
+    //                 realm le64 || target le64 || N le64 || prev_commits[N][32] || commits[N][32] ||
+    //                 core_digest[32])
     let core = rc.to_core_bytes();
-    assert_eq!(core.len(), 688);
+    assert_eq!(core.len(), 17 + 3 * 224);
     let mut core_digest = [0u8; 32];
     turboshake256(&core, 0x23, &mut core_digest);
-    let mut preimage = b"dreggference/erasure-attest/v4".to_vec();
+    let mut preimage = b"dreggference/erasure-attest/v5".to_vec();
     preimage.extend_from_slice(&[0x43; 32]);
-    preimage.extend_from_slice(&42u64.to_le_bytes());
-    preimage.extend_from_slice(&42u64.to_le_bytes());
-    preimage.extend_from_slice(&42u64.to_le_bytes());
+    for v in [42u64, 42, 42, 3] {
+        preimage.extend_from_slice(&v.to_le_bytes());
+    }
     for commit in rc.prev_commits.iter().chain(&rc.commits) {
         preimage.extend_from_slice(commit);
     }
     preimage.extend_from_slice(&core_digest);
-    assert_eq!(preimage.len(), 30 + 32 + 3 * 8 + 6 * 32 + 32);
+    assert_eq!(preimage.len(), 30 + 32 + 4 * 8 + 6 * 32 + 32);
     let mut expected = [0u8; 32];
     turboshake256(&preimage, 0x23, &mut expected);
     assert_eq!(rc.attestation_digest(&scope), expected);
-    assert_eq!(ERASURE_ATTEST_DOMAIN, b"dreggference/erasure-attest/v4");
+    assert_eq!(ERASURE_ATTEST_DOMAIN, b"dreggference/erasure-attest/v5");
 
-    // Pinned vector. `dreggference_wire::erasure::ErasureReceipt::verify_bytes` accepts exactly
-    // these 1,072 bytes for (program [0x43; 32], job 42) and computes this digest.
+    // Wire layout: core || prev_commits || Ed448 pks || Ed448 sigs.
     let bytes = rc.to_bytes();
-    assert_eq!(bytes.len(), 1_072);
-    assert_eq!(&bytes[..16], [42u64.to_le_bytes(), 42u64.to_le_bytes()].concat());
-    assert_eq!(bytes[688..784], rc.prev_commits.concat());
-    assert_eq!(bytes[784..880], committee.concat());
-    assert_eq!(bytes[880..], rc.signatures.concat());
+    assert_eq!(bytes.len(), 17 + 427 * 3);
+    assert_eq!(&bytes[..17], [&42u64.to_le_bytes()[..], &42u64.to_le_bytes(), &[3]].concat());
+    let (c, p) = (core.len(), core.len() + 3 * 32);
+    assert_eq!(bytes[c..p], rc.prev_commits.concat());
+    assert_eq!(bytes[p..p + 3 * PUBLIC_KEY_LEN], committee.concat());
+    assert_eq!(bytes[p + 3 * PUBLIC_KEY_LEN..], rc.signatures.concat());
+    // Each signature is a strict RFC 8032 Ed448 signature under ERASURE_SIGN_CONTEXT.
+    for (pk, sig) in committee.iter().zip(&rc.signatures) {
+        assert!(erasure_verify(pk, &expected, sig));
+    }
     let mut bytes_digest = [0u8; 32];
     turboshake256(&bytes, 0x23, &mut bytes_digest);
     assert_eq!(hex(&expected), PINNED_ATTESTATION_DIGEST);
@@ -993,7 +992,7 @@ fn erasure_attestation_matches_the_dreggference_v4_digest() {
     ] {
         assert_eq!(rc.verify(&wrong, &committee, &rc.prev_commits), Err(ErasureReject::InvalidSignature));
     }
-    // dreggference settles only `realm == target == job_id` (`erasure.rs:239-241`).
+    // Settlement accepts only `realm == target == job_id`.
     let other_job = ErasureScope { program: [0x43; 32], job_id: 43 };
     assert_eq!(
         rc.verify_settlement(&other_job, &committee, &rc.prev_commits),
@@ -1001,10 +1000,11 @@ fn erasure_attestation_matches_the_dreggference_v4_digest() {
     );
 }
 
-const PINNED_ATTESTATION_DIGEST: &str = "841bf5c3b10a9f306ce3ba072e2588ae8727c4f95fb098d5caf3b3ff73df1fc6";
-const PINNED_RECEIPT_COMMIT: &str = "4cdbb25679f7c136d827e8450f5c21a67ab13857b6b468787e97034cef665d39";
-const PINNED_SIGNATURE_0: &str = "b294c234f283de0bb09ee0dea17c1cdd1f28953c1d3d85009bcde92d38954c31\
-                                  fad776396ebff767f089c4f5c174d5d893138712f44e677d2439aaf1bd71e109";
+const PINNED_ATTESTATION_DIGEST: &str = "375153d4b25eab9dc725791a08bdc72a888cf9a911260815cd4f0cf4553ddf4f";
+const PINNED_RECEIPT_COMMIT: &str = "f08eb36f29aae2926a32399bc8954778eb430b86146a993c6d614c8e227d6cda";
+const PINNED_SIGNATURE_0: &str = "2d91a7a3813fcd0121d2aacd64b10e21949567e014eda16b4d02279f34ee6db872ac8bd5bbf8\
+                                  189385156011e3e8b96e220d88d70d98558600e585e5afd841a56d2b3754483fa953fe30d630\
+                                  faa728ac7048b69b82cbd6b93d45a2a6cdf132b7f3ec058453ead8f1cd236cf70dda55581e00";
 
 #[test]
 fn live_revocation_is_attested_for_its_scope_only() {
@@ -1026,4 +1026,16 @@ fn live_revocation_is_attested_for_its_scope_only() {
     assert!(replay.to_string().contains("invalid revocation"), "{replay}");
     assert!(m.owner.revoke_episode(42, 42, &wrong_job).is_err());
     m.close();
+}
+
+fn custodian_seeds(rng: &mut OsEntropy) -> [[u8; SECRET_KEY_LEN]; 3] {
+    std::array::from_fn(|_| {
+        let mut seed = [0u8; SECRET_KEY_LEN];
+        rng.fill(&mut seed);
+        seed
+    })
+}
+
+fn custodian_pks_of(seeds: &[[u8; SECRET_KEY_LEN]; 3]) -> [CustodianPk; 3] {
+    std::array::from_fn(|i| Ed448SigningKey::from_seed(seeds[i]).verifying_key().0)
 }

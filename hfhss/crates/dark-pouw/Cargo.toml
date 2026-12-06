@@ -8,8 +8,7 @@ description = "Dark Proofs of Useful Work: Prime-Ozaki-II Matrix-FHE x Low-Rank 
 
 [dependencies]
 hfhss-wire = { path = "../hfhss-wire" }
-ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
-curve25519-dalek = { version = "4", default-features = false }
+dregg-id = { path = "../../../identity/crates/dregg-id" }
 hfhss-benches = { path = "../../benches" }
 bonsai-model = { path = "../bonsai-model" }
 dark-3pc-core = { path = "../dark-3pc-core" }
