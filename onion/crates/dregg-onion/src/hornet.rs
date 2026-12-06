@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! `DRGHOR01`: Active-tagging-immune HORNET onion data plane.
+//! `DRGHOR02`: Active-tagging-immune Decaf448 HORNET onion data plane.
 //!
 //! ## Protocol Summary
-//! - **1-RTT Cofactor-Free `Ristretto255` Sphinx 3-Hop Setup:**
-//!   Each relay holds a static Ristretto255 keypair `(sk_i, pk_i)` and **two rotating local
-//!   symmetric keys `(SV_e, SV_{e-1})` (`64 B` total RAM, `0 B` per-flow relay state!)**.
+//! - **1-RTT Cofactor-Free `Decaf448` (`dregg-id`) Sphinx 3-Hop Setup:**
+//!   Each relay holds a static ~224-bit Goldilocks `Decaf448` keypair `(sk_i, pk_i)` (`56 B`
+//!   compressed alpha elements), an Ed448 `NodeDescriptor` (`ROLE_ONION_RELAY`) + `OperatorId`,
+//!   and **two rotating local symmetric keys `(SV_e, SV_{e-1})` (`64 B` total RAM, `0 B` per-flow
+//!   relay state!)**.
 //!   Optional Mode A `DRGSTMP1` [`EpochPass`] credentials are verified once during setup and
 //!   bound into the sealed forwarding segment's `[t_start, t_end)` tick cap.
 //! - **Active-Tagging-Immune Forward Onion (`AHDR_fwd = 336 B`):**
@@ -23,18 +25,20 @@ use std::fmt;
 use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
 use chacha20::ChaCha20;
 use chacha20poly1305::{AeadInPlace, ChaCha20Poly1305, KeyInit, Nonce, Tag};
-use curve25519_dalek::constants::RISTRETTO_BASEPOINT_POINT;
-use curve25519_dalek::ristretto::{CompressedRistretto, RistrettoPoint};
-use curve25519_dalek::scalar::Scalar;
-use curve25519_dalek::traits::IsIdentity;
+use dregg_id::decaf448::{CompressedDecaf448, Decaf448Point, Decaf448Scalar, DECAF448_LEN};
+use dregg_id::ed448::{Ed448Signature, Ed448SigningKey, SECRET_KEY_LEN};
+use dregg_id::node::{EpochDirectory, ExecutionDomain, NodeDescriptor, OperatorId, ROLE_ONION_RELAY};
+use dregg_id::x448::{X448Public, X448Secret};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::stamps::{EpochPass, RelayStampVerifier, StampError, EPOCH_PASS_WIRE_BYTES};
 
-/// Protocol identifier for the HORNET data plane.
-pub const PROTOCOL_TAG: &[u8] = b"DRGHOR01";
+/// Protocol identifier for the Decaf448 HORNET data plane.
+pub const PROTOCOL_TAG: &[u8] = b"DRGHOR02";
+/// Length of a compressed Decaf448 Sphinx `alpha` element (`56 B`).
+pub const ALPHA_LEN: usize = DECAF448_LEN;
 /// Fixed number of onion relay hops (`R_1 -> R_2 -> R_3`).
 pub const HOPS: usize = 3;
 /// Plaintext forwarding segment size (`64 B`).
@@ -62,10 +66,12 @@ pub const SETUP_REPLY_SEALED_LEN: usize = 12 + 2 * FS_SEALED_LEN + 16;
 /// Plaintext [`SetupMeta`] byte length (`20 B`).
 const SETUP_META_LEN: usize = 20;
 
-/// Errors returned by `DRGHOR01` setup, forward unwrapping, backward wrapping, or E2E sealing.
+/// Errors returned by `DRGHOR02` setup, forward unwrapping, backward wrapping, or E2E sealing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HornetError {
     InvalidAlphaPoint,
+    InvalidRelayDescriptor,
+    RelayDirectoryRejected,
     SetupMetaTruncated,
     SetupMetaAuthFailed,
     SetupReplyAuthFailed,
@@ -218,13 +224,17 @@ impl TickDedupSet {
 // Relay State (0 B Per-Flow RAM; 64 B Rotating SV_e, SV_{e-1})
 // ============================================================================
 
-/// A HORNET relay holding a static Ristretto255 identity keypair and rotating local symmetric
-/// keys `(sv_current, sv_prev)` (`64 B` total symmetric state, `0 B` per-flow RAM!).
+/// A HORNET relay holding a static Decaf448 Sphinx keypair, an authenticated `dregg-id`
+/// `NodeDescriptor` (`ROLE_ONION_RELAY`) + `OperatorId`, and rotating local symmetric keys
+/// `(sv_current, sv_prev)` (`64 B` total symmetric state, `0 B` per-flow RAM!).
 #[derive(Clone)]
 pub struct RelayNode {
     pub id: u32,
-    sk: Scalar,
-    pub pk: RistrettoPoint,
+    pub operator_id: OperatorId,
+    pub descriptor: NodeDescriptor,
+    ed448_seed: [u8; SECRET_KEY_LEN],
+    sk: Decaf448Scalar,
+    pub pk: Decaf448Point,
     /// Current epoch local secret key `SV_e` sealing/opening `FSHeader` segments.
     sv_current: [u8; 32],
     /// Previous epoch local secret key `SV_{e-1}` accepted during epoch rollover grace.
@@ -233,28 +243,137 @@ pub struct RelayNode {
 
 impl Drop for RelayNode {
     fn drop(&mut self) {
+        self.ed448_seed.zeroize();
+        self.sk.zeroize();
         self.sv_current.zeroize();
         self.sv_prev.zeroize();
     }
 }
 
 impl RelayNode {
-    /// Generate a fresh relay with OS-random Ristretto255 keypair and rotating `SV_e, SV_{e-1}`.
+    /// Generate a fresh relay with OS-random Decaf448 keypair, signed `ROLE_ONION_RELAY`
+    /// `NodeDescriptor`, and rotating `SV_e, SV_{e-1}`.
     pub fn new(id: u32) -> Self {
         let mut rng = OsRng;
-        let sk = Scalar::random(&mut rng);
-        let pk = sk * RISTRETTO_BASEPOINT_POINT;
+        let signing_key = Ed448SigningKey::from_rng(&mut rng);
+        let x448_pk = X448Secret::from_rng(&mut rng).public_key();
+        let mut operator_tag = [0u8; 16];
+        operator_tag[..4].copy_from_slice(&id.to_le_bytes());
+        let domain = ExecutionDomain::BareMetal {
+            asn: 64512u32.wrapping_add(id),
+            operator_tag,
+        };
+        let sk = Decaf448Scalar::random(&mut rng);
+        let pk = Decaf448Point::mul_base(&sk);
+        let pq_root = relay_sphinx_pq_root(id, &pk);
+        let descriptor = NodeDescriptor::sign_descriptor(
+            &signing_key,
+            x448_pk,
+            [0u8; 32],
+            pq_root,
+            domain,
+            ROLE_ONION_RELAY,
+            0,
+        );
         let mut sv_current = [0u8; 32];
         let mut sv_prev = [0u8; 32];
         rng.fill_bytes(&mut sv_current);
         rng.fill_bytes(&mut sv_prev);
         Self {
             id,
+            operator_id: descriptor.operator_id,
+            descriptor,
+            ed448_seed: *signing_key.as_seed(),
             sk,
             pk,
             sv_current,
             sv_prev,
         }
+    }
+
+    /// Construct a relay bound to an explicit `Ed448SigningKey`, `ExecutionDomain`, `pq_root`,
+    /// and `epoch`, advertising `ROLE_ONION_RELAY`.
+    pub fn with_identity(
+        id: u32,
+        signing_key: &Ed448SigningKey,
+        x448_pk: X448Public,
+        mlkem768_ek_hash: [u8; 32],
+        pq_root: [u8; 32],
+        domain: ExecutionDomain,
+        epoch: u64,
+    ) -> Self {
+        let mut rng = OsRng;
+        let sk = Decaf448Scalar::random(&mut rng);
+        let pk = Decaf448Point::mul_base(&sk);
+        let descriptor = NodeDescriptor::sign_descriptor(
+            signing_key,
+            x448_pk,
+            mlkem768_ek_hash,
+            pq_root,
+            domain,
+            ROLE_ONION_RELAY,
+            epoch,
+        );
+        let mut sv_current = [0u8; 32];
+        let mut sv_prev = [0u8; 32];
+        rng.fill_bytes(&mut sv_current);
+        rng.fill_bytes(&mut sv_prev);
+        Self {
+            id,
+            operator_id: descriptor.operator_id,
+            descriptor,
+            ed448_seed: *signing_key.as_seed(),
+            sk,
+            pk,
+            sv_current,
+            sv_prev,
+        }
+    }
+
+    /// Construct a relay from a pre-signed `NodeDescriptor`, verifying its Ed448 signature,
+    /// `OperatorId`, key ownership, and `ROLE_ONION_RELAY` bitflag.
+    pub fn with_descriptor(
+        id: u32,
+        signing_key: &Ed448SigningKey,
+        descriptor: NodeDescriptor,
+        sk: Decaf448Scalar,
+    ) -> Result<Self, HornetError> {
+        descriptor
+            .verify_descriptor()
+            .map_err(|_| HornetError::InvalidRelayDescriptor)?;
+        if (descriptor.roles_mask & ROLE_ONION_RELAY) != ROLE_ONION_RELAY {
+            return Err(HornetError::InvalidRelayDescriptor);
+        }
+        if signing_key.verifying_key() != descriptor.ed448_pk {
+            return Err(HornetError::InvalidRelayDescriptor);
+        }
+        let pk = Decaf448Point::mul_base(&sk);
+        if pk.is_identity() {
+            return Err(HornetError::InvalidAlphaPoint);
+        }
+        let mut rng = OsRng;
+        let mut sv_current = [0u8; 32];
+        let mut sv_prev = [0u8; 32];
+        rng.fill_bytes(&mut sv_current);
+        rng.fill_bytes(&mut sv_prev);
+        Ok(Self {
+            id,
+            operator_id: descriptor.operator_id,
+            descriptor,
+            ed448_seed: *signing_key.as_seed(),
+            sk,
+            pk,
+            sv_current,
+            sv_prev,
+        })
+    }
+
+    /// Sign this relay's `Decaf448` Sphinx public key under its Ed448 identity key so clients
+    /// can bind `pk` directly to `self.descriptor` and `self.operator_id`.
+    pub fn sign_sphinx_pk(&self) -> Ed448Signature {
+        let sk = Ed448SigningKey::from_seed(self.ed448_seed);
+        let msg = relay_sphinx_pk_msg(self.id, &self.operator_id, &self.pk);
+        sk.sign_ctx(PROTOCOL_TAG, &msg).expect("DRGHOR02 ctx <= 255 B")
     }
 
     /// Rotate `SV`: moves `SV_e -> SV_{e-1}` and draws a fresh `SV_{e+1}` (`64 B` total state).
@@ -271,7 +390,7 @@ impl RelayNode {
     #[inline]
     fn fs_aad(&self, dir: u8) -> [u8; 16] {
         let mut aad = [0u8; 16];
-        aad[0..11].copy_from_slice(b"DRGHOR01/FS");
+        aad[0..11].copy_from_slice(b"DRGHOR02/FS");
         aad[11] = dir;
         aad[12..16].copy_from_slice(&self.id.to_le_bytes());
         aad
@@ -374,20 +493,20 @@ impl RelayNode {
         Ok((k_cover, sealed))
     }
 
-    /// Process 1 hop of the 3-hop Ristretto255 Sphinx setup packet without an EpochPass.
+    /// Process 1 hop of the 3-hop Decaf448 Sphinx setup packet without an EpochPass.
     pub fn process_sphinx_setup(
         &self,
-        alpha_bytes: &[u8; 32],
+        alpha_bytes: &[u8; ALPHA_LEN],
         enc_meta: &[u8],
     ) -> Result<SphinxHopOutput, HornetError> {
         self.process_sphinx_setup_inner(alpha_bytes, enc_meta, None)
     }
 
-    /// Process 1 hop of the 3-hop Ristretto255 Sphinx setup packet, requiring and verifying a
+    /// Process 1 hop of the 3-hop Decaf448 Sphinx setup packet, requiring and verifying a
     /// relay-bound Mode A `DRGSTMP1` [`EpochPass`] whose `authorized_ticks >= t_end - t_start`.
     pub fn process_sphinx_setup_with_pass(
         &self,
-        alpha_bytes: &[u8; 32],
+        alpha_bytes: &[u8; ALPHA_LEN],
         enc_meta: &[u8],
         verifier: &mut RelayStampVerifier,
     ) -> Result<SphinxHopOutput, HornetError> {
@@ -404,12 +523,10 @@ impl RelayNode {
     /// 5. only then the second scalar multiplication `blind * alpha` for the next hop.
     ///
     /// The pass cannot be checked before step 2: it is sealed under `k_i` so that `R_{i-1}` can
-    /// neither read nor front-run-spend `R_i`'s pass, and so hops stay bitwise unlinkable. A
-    /// cleartext pass would also not be cheaper: RSA-2048 verification costs more than one
-    /// Ristretto255 variable-base scalar multiplication.
+    /// neither read nor front-run-spend `R_i`'s pass, and so hops stay bitwise unlinkable.
     fn process_sphinx_setup_inner(
         &self,
-        alpha_bytes: &[u8; 32],
+        alpha_bytes: &[u8; ALPHA_LEN],
         enc_meta: &[u8],
         verifier: Option<&mut RelayStampVerifier>,
     ) -> Result<SphinxHopOutput, HornetError> {
@@ -421,13 +538,13 @@ impl RelayNode {
             return Err(HornetError::MissingEpochPass);
         }
 
-        let alpha = CompressedRistretto(*alpha_bytes)
+        let alpha = CompressedDecaf448(*alpha_bytes)
             .decompress()
             .ok_or(HornetError::InvalidAlphaPoint)?;
         if alpha.is_identity() {
             return Err(HornetError::InvalidAlphaPoint);
         }
-        let shared = Zeroizing::new((self.sk * alpha).compress().to_bytes());
+        let shared = Zeroizing::new(alpha.scalar_mul(&self.sk).compress().0);
         let k_i = Zeroizing::new(derive_setup_key(&shared, alpha_bytes));
 
         let nonce = Nonce::from_slice(&enc_meta[..12]);
@@ -436,7 +553,7 @@ impl RelayNode {
         pt.copy_from_slice(&enc_meta[12..12 + pt_len]);
         let tag = Tag::from_slice(&enc_meta[12 + pt_len..]);
         let cipher = ChaCha20Poly1305::new((&*k_i).into());
-        let aad = setup_aad(b"DRGHOR01/SETUP", self.id);
+        let aad = setup_aad(b"DRGHOR02/SETUP", self.id);
         cipher
             .decrypt_in_place_detached(nonce, &aad, pt, tag)
             .map_err(|_| HornetError::SetupMetaAuthFailed)?;
@@ -454,7 +571,7 @@ impl RelayNode {
         }
 
         let blind = derive_blind_scalar(alpha_bytes, &shared);
-        let next_alpha = (blind * alpha).compress().to_bytes();
+        let next_alpha = alpha.scalar_mul(&blind).compress().0;
 
         let mut slot_token_id = [0u8; 16];
         OsRng.fill_bytes(&mut slot_token_id);
@@ -484,7 +601,7 @@ impl RelayNode {
         let mut reply_pt = Zeroizing::new([0u8; 2 * FS_SEALED_LEN]);
         reply_pt[..FS_SEALED_LEN].copy_from_slice(&sealed_fwd);
         reply_pt[FS_SEALED_LEN..].copy_from_slice(&sealed_bwd);
-        let reply_aad = setup_aad(b"DRGHOR01/REPLY", self.id);
+        let reply_aad = setup_aad(b"DRGHOR02/REPLY", self.id);
         let reply_tag = cipher
             .encrypt_in_place_detached(Nonce::from_slice(&reply_nonce), &reply_aad, &mut *reply_pt)
             .map_err(|_| HornetError::CryptoError)?;
@@ -673,7 +790,7 @@ impl RelayNode {
 /// Output produced by one relay hop during 1-RTT Sphinx setup.
 #[derive(Clone, Debug)]
 pub struct SphinxHopOutput {
-    pub next_alpha: [u8; 32],
+    pub next_alpha: [u8; ALPHA_LEN],
     pub encrypted_reply: [u8; SETUP_REPLY_SEALED_LEN],
     pub meta: SetupMeta,
 }
@@ -998,7 +1115,8 @@ pub struct PendingSphinxSetup {
     pub t_start: u32,
     pub t_end: u32,
     pub relay_ids: [u32; HOPS],
-    pub alpha_0: [u8; 32],
+    pub relay_operators: [OperatorId; HOPS],
+    pub alpha_0: [u8; ALPHA_LEN],
     pub enc_metas: [Vec<u8>; HOPS],
     keys: [[u8; 32]; HOPS],
 }
@@ -1029,7 +1147,7 @@ impl PendingSphinxSetup {
             pt.copy_from_slice(&enc[12..12 + 2 * FS_SEALED_LEN]);
             let tag = Tag::from_slice(&enc[12 + 2 * FS_SEALED_LEN..]);
             let cipher = ChaCha20Poly1305::new((&self.keys[i]).into());
-            let aad = setup_aad(b"DRGHOR01/REPLY", self.relay_ids[i]);
+            let aad = setup_aad(b"DRGHOR02/REPLY", self.relay_ids[i]);
             cipher
                 .decrypt_in_place_detached(nonce, &aad, &mut pt, tag)
                 .map_err(|_| HornetError::SetupReplyAuthFailed)?;
@@ -1041,6 +1159,7 @@ impl PendingSphinxSetup {
             t_start: self.t_start,
             t_end: self.t_end,
             relay_ids: self.relay_ids,
+            relay_operators: self.relay_operators,
             keys: self.keys,
             fs_fwd,
             fs_bwd,
@@ -1069,6 +1188,8 @@ pub struct ClientCircuit {
     pub t_end: u32,
     /// `[R_1, R_2, R_3]` relay identifiers this circuit was set up through.
     pub relay_ids: [u32; HOPS],
+    /// `[R_1, R_2, R_3]` authenticated `OperatorId`s bound into this circuit.
+    pub relay_operators: [OperatorId; HOPS],
     keys: [[u8; 32]; HOPS],
     pub fs_fwd: [[u8; FS_SEALED_LEN]; HOPS],
     pub fs_bwd: [[u8; FS_SEALED_LEN]; HOPS],
@@ -1085,11 +1206,75 @@ impl Drop for ClientCircuit {
 }
 
 impl ClientCircuit {
-    /// Construct a 1-RTT Ristretto255 Sphinx setup request for 3 relays' public keys, optionally
+    /// Construct a 1-RTT Decaf448 Sphinx setup request for 3 relays' public keys, optionally
     /// embedding one relay-bound Mode A `DRGSTMP1` [`EpochPass`] inside each hop's encrypted envelope.
     pub fn build_sphinx_setup(
         relay_ids: [u32; HOPS],
-        relay_pks: &[RistrettoPoint; HOPS],
+        relay_pks: &[Decaf448Point; HOPS],
+        worker_id: u32,
+        cohort_id: u32,
+        t_start: u32,
+        t_end: u32,
+        epoch_passes: Option<&[EpochPass; HOPS]>,
+    ) -> Result<PendingSphinxSetup, HornetError> {
+        Self::build_sphinx_setup_with_operators(
+            relay_ids,
+            [OperatorId([0u8; 32]); HOPS],
+            relay_pks,
+            worker_id,
+            cohort_id,
+            t_start,
+            t_end,
+            epoch_passes,
+        )
+    }
+
+    /// Construct a 1-RTT Decaf448 Sphinx setup request verified against a bonded [`EpochDirectory`]:
+    /// verifies each relay's `NodeDescriptor` (`ROLE_ONION_RELAY`), its Ed448 signature binding its
+    /// Decaf448 Sphinx public key, and cohort diversity (3 distinct bonded operators across 3 distinct
+    /// ASN/TEE domain buckets).
+    pub fn build_sphinx_setup_directory(
+        directory: &EpochDirectory,
+        relay_ids: [u32; HOPS],
+        relay_descriptors: &[NodeDescriptor; HOPS],
+        relay_pks: &[Decaf448Point; HOPS],
+        relay_pk_sigs: &[Ed448Signature; HOPS],
+        worker_id: u32,
+        cohort_id: u32,
+        t_start: u32,
+        t_end: u32,
+        epoch_passes: Option<&[EpochPass; HOPS]>,
+    ) -> Result<PendingSphinxSetup, HornetError> {
+        let mut ops = [OperatorId([0u8; 32]); HOPS];
+        for i in 0..HOPS {
+            verify_relay_sphinx_pk(&relay_descriptors[i], relay_ids[i], &relay_pks[i], &relay_pk_sigs[i])?;
+            let entry = directory
+                .get(&relay_descriptors[i].operator_id)
+                .ok_or(HornetError::RelayDirectoryRejected)?;
+            if entry.descriptor != relay_descriptors[i] {
+                return Err(HornetError::RelayDirectoryRejected);
+            }
+            ops[i] = relay_descriptors[i].operator_id;
+        }
+        directory
+            .verify_cohort_diversity(&ops, ROLE_ONION_RELAY, HOPS, 1, 1)
+            .map_err(|_| HornetError::RelayDirectoryRejected)?;
+        Self::build_sphinx_setup_with_operators(
+            relay_ids,
+            ops,
+            relay_pks,
+            worker_id,
+            cohort_id,
+            t_start,
+            t_end,
+            epoch_passes,
+        )
+    }
+
+    fn build_sphinx_setup_with_operators(
+        relay_ids: [u32; HOPS],
+        relay_operators: [OperatorId; HOPS],
+        relay_pks: &[Decaf448Point; HOPS],
         worker_id: u32,
         cohort_id: u32,
         t_start: u32,
@@ -1099,22 +1284,27 @@ impl ClientCircuit {
         if t_end <= t_start {
             return Err(HornetError::InvalidTickRange { t_start, t_end });
         }
+        for pk in relay_pks {
+            if pk.is_identity() {
+                return Err(HornetError::InvalidAlphaPoint);
+            }
+        }
         let mut rng = OsRng;
-        let x = Scalar::random(&mut rng);
+        let x = Decaf448Scalar::random(&mut rng);
         let mut x_run = x;
-        let mut alpha = (x * RISTRETTO_BASEPOINT_POINT).compress().to_bytes();
+        let mut alpha = Decaf448Point::mul_base(&x).compress().0;
         let alpha_0 = alpha;
 
         let mut keys = [[0u8; 32]; HOPS];
         let mut enc_metas: [Vec<u8>; HOPS] = Default::default();
 
         for i in 0..HOPS {
-            let shared = (x_run * relay_pks[i]).compress().to_bytes();
+            let shared = Zeroizing::new(relay_pks[i].scalar_mul(&x_run).compress().0);
             let k_i = derive_setup_key(&shared, &alpha);
             keys[i] = k_i;
             let blind = derive_blind_scalar(&alpha, &shared);
-            x_run *= blind;
-            alpha = (x_run * RISTRETTO_BASEPOINT_POINT).compress().to_bytes();
+            x_run = x_run.mul(&blind);
+            alpha = Decaf448Point::mul_base(&x_run).compress().0;
 
             let next_hop_id = if i + 1 < HOPS {
                 relay_ids[i + 1]
@@ -1140,7 +1330,7 @@ impl ClientCircuit {
             let mut nonce = [0u8; 12];
             rng.fill_bytes(&mut nonce);
             let cipher = ChaCha20Poly1305::new((&k_i).into());
-            let aad = setup_aad(b"DRGHOR01/SETUP", relay_ids[i]);
+            let aad = setup_aad(b"DRGHOR02/SETUP", relay_ids[i]);
             let tag = cipher
                 .encrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut pt)
                 .map_err(|_| HornetError::CryptoError)?;
@@ -1150,12 +1340,14 @@ impl ClientCircuit {
             wire.extend_from_slice(tag.as_slice());
             enc_metas[i] = wire;
         }
+        x_run.zeroize();
 
         Ok(PendingSphinxSetup {
             cohort_id,
             t_start,
             t_end,
             relay_ids,
+            relay_operators,
             alpha_0,
             enc_metas,
             keys,
@@ -1173,8 +1365,43 @@ impl ClientCircuit {
         worker_key: [u8; 32],
     ) -> Result<Self, HornetError> {
         let ids = [relays[0].id, relays[1].id, relays[2].id];
+        let ops = [relays[0].operator_id, relays[1].operator_id, relays[2].operator_id];
         let pks = [relays[0].pk, relays[1].pk, relays[2].pk];
-        let pending = Self::build_sphinx_setup(ids, &pks, worker_id, cohort_id, t_start, t_end, None)?;
+        let pending = Self::build_sphinx_setup_with_operators(
+            ids, ops, &pks, worker_id, cohort_id, t_start, t_end, None,
+        )?;
+        let mut cur_alpha = pending.alpha_0;
+        let mut replies = [[0u8; SETUP_REPLY_SEALED_LEN]; HOPS];
+        for i in 0..HOPS {
+            let out = relays[i].process_sphinx_setup(&cur_alpha, &pending.enc_metas[i])?;
+            cur_alpha = out.next_alpha;
+            replies[i] = out.encrypted_reply;
+        }
+        pending.finalize_with_worker_key(&replies, worker_key)
+    }
+
+    /// Complete 1-RTT Sphinx setup against 3 in-process [`RelayNode`]s authenticated against a
+    /// bonded [`EpochDirectory`] (`ROLE_ONION_RELAY`, 3 distinct operators & ASN/TEE buckets).
+    pub fn setup_with_directory(
+        directory: &EpochDirectory,
+        relays: &[RelayNode; HOPS],
+        worker_id: u32,
+        cohort_id: u32,
+        t_start: u32,
+        t_end: u32,
+        worker_key: [u8; 32],
+    ) -> Result<Self, HornetError> {
+        let ids = [relays[0].id, relays[1].id, relays[2].id];
+        let descs = [relays[0].descriptor, relays[1].descriptor, relays[2].descriptor];
+        let pks = [relays[0].pk, relays[1].pk, relays[2].pk];
+        let sigs = [
+            relays[0].sign_sphinx_pk(),
+            relays[1].sign_sphinx_pk(),
+            relays[2].sign_sphinx_pk(),
+        ];
+        let pending = Self::build_sphinx_setup_directory(
+            directory, ids, &descs, &pks, &sigs, worker_id, cohort_id, t_start, t_end, None,
+        )?;
         let mut cur_alpha = pending.alpha_0;
         let mut replies = [[0u8; SETUP_REPLY_SEALED_LEN]; HOPS];
         for i in 0..HOPS {
@@ -1211,9 +1438,11 @@ impl ClientCircuit {
         worker_key: [u8; 32],
     ) -> Result<Self, HornetError> {
         let ids = [relays[0].id, relays[1].id, relays[2].id];
+        let ops = [relays[0].operator_id, relays[1].operator_id, relays[2].operator_id];
         let pks = [relays[0].pk, relays[1].pk, relays[2].pk];
-        let pending = Self::build_sphinx_setup(
+        let pending = Self::build_sphinx_setup_with_operators(
             ids,
+            ops,
             &pks,
             worker_id,
             cohort_id,
@@ -1418,46 +1647,91 @@ impl ClientCircuit {
 // KDF, Nonce Derivation & RFC 8439 Keystream Helpers
 // ============================================================================
 
+/// Canonical `pq_root` digest binding a relay's `id` and `Decaf448` Sphinx public key when no
+/// external PQ root is supplied.
+pub fn relay_sphinx_pq_root(relay_id: u32, pk: &Decaf448Point) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"DRGHOR02/RELAY_PQ_ROOT");
+    h.update(&relay_id.to_le_bytes());
+    h.update(pk.compress().as_bytes());
+    *h.finalize().as_bytes()
+}
+
+fn relay_sphinx_pk_msg(relay_id: u32, operator_id: &OperatorId, pk: &Decaf448Point) -> [u8; 17 + 4 + 32 + ALPHA_LEN] {
+    let mut out = [0u8; 17 + 4 + 32 + ALPHA_LEN];
+    out[..17].copy_from_slice(b"DRGHOR02/RELAY_PK");
+    out[17..21].copy_from_slice(&relay_id.to_le_bytes());
+    out[21..53].copy_from_slice(operator_id.as_bytes());
+    out[53..].copy_from_slice(pk.compress().as_bytes());
+    out
+}
+
+/// Verify a relay's `NodeDescriptor` (`ROLE_ONION_RELAY`) and its Ed448 signature binding its
+/// `Decaf448` Sphinx public key.
+pub fn verify_relay_sphinx_pk(
+    descriptor: &NodeDescriptor,
+    relay_id: u32,
+    pk: &Decaf448Point,
+    sig: &Ed448Signature,
+) -> Result<(), HornetError> {
+    descriptor
+        .verify_descriptor()
+        .map_err(|_| HornetError::InvalidRelayDescriptor)?;
+    if (descriptor.roles_mask & ROLE_ONION_RELAY) != ROLE_ONION_RELAY {
+        return Err(HornetError::InvalidRelayDescriptor);
+    }
+    if pk.is_identity() {
+        return Err(HornetError::InvalidAlphaPoint);
+    }
+    let msg = relay_sphinx_pk_msg(relay_id, &descriptor.operator_id, pk);
+    descriptor
+        .ed448_pk
+        .verify_ctx_strict(PROTOCOL_TAG, &msg, sig)
+        .map_err(|_| HornetError::InvalidRelayDescriptor)
+}
+
 /// Derive a 32-byte end-to-end client<->worker session key ([`ClientCircuit::worker_key`]) via
-/// cofactor-free Ristretto255 Diffie-Hellman, rejecting identity points. Both sides call this with
+/// cofactor-free Decaf448 Diffie-Hellman, rejecting identity points. Both sides call this with
 /// `(my_sk, peer_pk, worker_id)` to establish a shared key invisible to all relays.
 pub fn derive_worker_session_key_dh(
-    my_sk: &Scalar,
-    peer_pk: &RistrettoPoint,
+    my_sk: &Decaf448Scalar,
+    peer_pk: &Decaf448Point,
     worker_id: u32,
 ) -> Result<[u8; 32], HornetError> {
     if peer_pk.is_identity() {
         return Err(HornetError::InvalidAlphaPoint);
     }
-    let shared = my_sk * peer_pk;
+    let shared = peer_pk.scalar_mul(my_sk);
     if shared.is_identity() {
         return Err(HornetError::InvalidAlphaPoint);
     }
-    let mut shared_bytes = shared.compress().to_bytes();
+    let mut shared_bytes = shared.compress().0;
     let mut h = blake3::Hasher::new();
-    h.update(b"DRGHOR01/WORKER_SESSION_KEY/v1");
+    h.update(b"DRGHOR02/WORKER_SESSION_KEY/v1");
     h.update(&worker_id.to_le_bytes());
     h.update(&shared_bytes);
     shared_bytes.zeroize();
     Ok(*h.finalize().as_bytes())
 }
 
-fn derive_setup_key(shared: &[u8; 32], alpha: &[u8; 32]) -> [u8; 32] {
+fn derive_setup_key(shared: &[u8; ALPHA_LEN], alpha: &[u8; ALPHA_LEN]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
-    h.update(b"DRGHOR01/SETUP_KEY");
+    h.update(b"DRGHOR02/SETUP_KEY");
     h.update(shared);
     h.update(alpha);
     *h.finalize().as_bytes()
 }
 
-fn derive_blind_scalar(alpha: &[u8; 32], shared: &[u8; 32]) -> Scalar {
+fn derive_blind_scalar(alpha: &[u8; ALPHA_LEN], shared: &[u8; ALPHA_LEN]) -> Decaf448Scalar {
     let mut h = blake3::Hasher::new();
-    h.update(b"DRGHOR01/BLIND");
+    h.update(b"DRGHOR02/BLIND");
     h.update(alpha);
     h.update(shared);
-    let mut wide = [0u8; 64];
+    let mut wide = [0u8; 112];
     h.finalize_xof().fill(&mut wide);
-    Scalar::from_bytes_mod_order_wide(&wide)
+    let scalar = Decaf448Scalar::from_bytes_mod_order_wide(&wide);
+    wide.zeroize();
+    scalar
 }
 
 #[inline]
@@ -1555,7 +1829,7 @@ fn bwd_nonce(tick_id: u64, iv: &[u8; 12]) -> [u8; 12] {
 #[inline]
 fn surb_e2e_nonce(tick_id: u64, iv_2: &[u8; 12]) -> [u8; 12] {
     let mut h = blake3::Hasher::new();
-    h.update(b"DRGHOR01/SURB_E2E_NONCE");
+    h.update(b"DRGHOR02/SURB_E2E_NONCE");
     h.update(&tick_id.to_le_bytes());
     h.update(iv_2);
     let digest = h.finalize();
@@ -1567,7 +1841,7 @@ fn surb_e2e_nonce(tick_id: u64, iv_2: &[u8; 12]) -> [u8; 12] {
 #[inline]
 fn surb_e2e_aad(tick_id: u64, cohort_id: u32) -> [u8; 28] {
     let mut out = [0u8; 28];
-    out[..16].copy_from_slice(b"DRGHOR01/SURBE2E");
+    out[..16].copy_from_slice(b"DRGHOR02/SURBE2E");
     out[16..24].copy_from_slice(&tick_id.to_le_bytes());
     out[24..28].copy_from_slice(&cohort_id.to_le_bytes());
     out
@@ -1750,13 +2024,13 @@ mod tests {
     }
 
     /// Envelope length is checked before any curve arithmetic: a malformed envelope is refused as
-    /// such even when `alpha` is not a valid Ristretto255 encoding.
+    /// such even when `alpha` is not a valid Decaf448 encoding.
     #[test]
     fn sphinx_setup_rejects_malformed_envelopes_before_curve_work() {
         let relay = RelayNode::new(4);
         let mint = crate::stamps::BlindRsaMint::keygen_from_seed([0x31u8; 32]);
         let mut verifier = RelayStampVerifier::new(4, 1, mint.public_key().clone(), 64, 1024);
-        let bad_alpha = [0xffu8; 32];
+        let bad_alpha = [0xffu8; ALPHA_LEN];
         for len in [0usize, 27, 12 + SETUP_META_LEN + 15, 12 + SETUP_META_LEN + 17, 4096] {
             assert_eq!(
                 relay.process_sphinx_setup(&bad_alpha, &vec![0u8; len]).err(),
@@ -1870,5 +2144,98 @@ mod tests {
         let (surb_101, _state_101) = circuit.build_surb_envelope(101);
         let mut next = surb_101.try_seal_reply(101, 12, b"reply-101").unwrap();
         assert_eq!(relays[2].process_backward_in_place_dedup(&mut next, &mut seen_r3).unwrap(), 20);
+    }
+
+    #[test]
+    fn decaf448_directory_setup_enforces_roles_signatures_and_asn_diversity() {
+        use dregg_id::node::{DirectoryEntry, ROLE_DROPLET_STRIP};
+
+        let relays = [RelayNode::new(101), RelayNode::new(102), RelayNode::new(103)];
+        let entries: Vec<DirectoryEntry> = relays
+            .iter()
+            .map(|r| DirectoryEntry {
+                descriptor: r.descriptor,
+                bonded_dregg: 1_000,
+                mlkem768_ek: None,
+            })
+            .collect();
+        let dir = EpochDirectory::new(0, entries).unwrap();
+
+        let circuit =
+            ClientCircuit::setup_with_directory(&dir, &relays, 777, 9, 0, 128, [0x42u8; 32])
+                .unwrap();
+        assert_eq!(
+            circuit.relay_operators,
+            [relays[0].operator_id, relays[1].operator_id, relays[2].operator_id]
+        );
+
+        // Identity alpha (all zeros = compressed Decaf448 identity) MUST be rejected.
+        let dummy_meta = vec![0u8; 12 + SETUP_META_LEN + 16];
+        assert_eq!(
+            relays[0].process_sphinx_setup(&[0u8; ALPHA_LEN], &dummy_meta).err(),
+            Some(HornetError::InvalidAlphaPoint)
+        );
+
+        // Tampered Sphinx PK signature MUST be rejected.
+        let ids = [relays[0].id, relays[1].id, relays[2].id];
+        let descs = [relays[0].descriptor, relays[1].descriptor, relays[2].descriptor];
+        let pks = [relays[0].pk, relays[1].pk, relays[2].pk];
+        let mut bad_sigs = [
+            relays[0].sign_sphinx_pk(),
+            relays[1].sign_sphinx_pk(),
+            relays[2].sign_sphinx_pk(),
+        ];
+        bad_sigs[1].0[0] ^= 0x01;
+        assert_eq!(
+            ClientCircuit::build_sphinx_setup_directory(
+                &dir, ids, &descs, &pks, &bad_sigs, 777, 9, 0, 128, None,
+            )
+            .err(),
+            Some(HornetError::InvalidRelayDescriptor)
+        );
+
+        // Two relays sharing the same ASN violate cohort diversity (max_per_domain_bucket = 1).
+        let sk_dup = Ed448SigningKey::generate();
+        let dup_domain = relays[0].descriptor.domain;
+        let dup_relay = RelayNode::with_identity(
+            104,
+            &sk_dup,
+            X448Secret::generate().public_key(),
+            [0u8; 32],
+            [0x77u8; 32],
+            dup_domain,
+            0,
+        );
+        let dir_dup = EpochDirectory::new(
+            0,
+            vec![
+                DirectoryEntry { descriptor: relays[0].descriptor, bonded_dregg: 1_000, mlkem768_ek: None },
+                DirectoryEntry { descriptor: dup_relay.descriptor, bonded_dregg: 1_000, mlkem768_ek: None },
+                DirectoryEntry { descriptor: relays[2].descriptor, bonded_dregg: 1_000, mlkem768_ek: None },
+            ],
+        )
+        .unwrap();
+        let same_asn = [relays[0].clone(), dup_relay, relays[2].clone()];
+        assert_eq!(
+            ClientCircuit::setup_with_directory(&dir_dup, &same_asn, 777, 9, 0, 128, [0x42u8; 32])
+                .err(),
+            Some(HornetError::RelayDirectoryRejected)
+        );
+
+        // Relay missing ROLE_ONION_RELAY cannot construct a RelayNode via with_descriptor.
+        let sk_wrong = Ed448SigningKey::generate();
+        let wrong_desc = NodeDescriptor::sign_descriptor(
+            &sk_wrong,
+            X448Secret::generate().public_key(),
+            [0u8; 32],
+            [0x11u8; 32],
+            ExecutionDomain::BareMetal { asn: 65000, operator_tag: [0x22u8; 16] },
+            ROLE_DROPLET_STRIP,
+            0,
+        );
+        assert_eq!(
+            RelayNode::with_descriptor(200, &sk_wrong, wrong_desc, Decaf448Scalar::random(&mut OsRng)).err(),
+            Some(HornetError::InvalidRelayDescriptor)
+        );
     }
 }

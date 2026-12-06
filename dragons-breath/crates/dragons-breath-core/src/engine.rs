@@ -25,7 +25,7 @@ use crate::grid::{FleetProvider, Grid2D, SimFleet, StripDevice};
 use crate::raa::WeightHint;
 use crate::security::{Params, SecurityTier};
 use crate::spray::Sprayer;
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use dregg_id::ed448::{Ed448SigningKey, Ed448VerifyingKey, SECRET_KEY_LEN};
 use zeroize::Zeroize;
 
 fn draw_os_entropy() -> [u8; 32] {
@@ -226,7 +226,7 @@ pub struct SprayEngine {
     /// Wrong answers per output position the decoder is provisioned to correct.
     error_budget: usize,
     provider: Option<Box<dyn FleetProvider>>,
-    keys: Vec<SigningKey>,
+    keys: Vec<Ed448SigningKey>,
     projections: BTreeMap<(u64, usize), Projection>,
     blame_records: Vec<BlameRecord>,
     counter: u64,
@@ -240,13 +240,15 @@ impl SprayEngine {
     /// blame targets local simulated keys. Production deployments MUST use [`SprayEngine::with_provider`].
     pub fn new_simulated(cfg: SprayConfig) -> Self {
         let n = cfg.devices;
-        let keys: Vec<SigningKey> = (0..n)
+        let keys: Vec<Ed448SigningKey> = (0..n)
             .map(|i| {
                 let mut h = blake3::Hasher::new();
                 h.update(b"dragons-breath/sim-worker-sk/v1");
                 h.update(&cfg.master_entropy);
                 h.update(&(i as u64).to_le_bytes());
-                SigningKey::from_bytes(h.finalize().as_bytes())
+                let mut seed = [0u8; SECRET_KEY_LEN];
+                h.finalize_xof().fill(&mut seed);
+                Ed448SigningKey::from_seed(seed)
             })
             .collect();
         let mut rng = Xof::new(&[b"dragons-breath/fleet", &cfg.master_entropy]);
@@ -301,7 +303,7 @@ impl SprayEngine {
     }
 
     /// Verifying key roster bound to the projection behind `(key, rows)`.
-    pub fn worker_keys(&self, key: u64, rows: usize) -> Option<&BTreeMap<u32, VerifyingKey>> {
+    pub fn worker_keys(&self, key: u64, rows: usize) -> Option<&BTreeMap<u32, Ed448VerifyingKey>> {
         self.projections.get(&(key, rows)).map(|p| &p.grid.workers)
     }
 
@@ -409,11 +411,11 @@ impl SprayEngine {
         let (fleet, workers) = match self.provider.as_mut() {
             Some(p) => (Fleet::Remote(p.open(key, &strips)?), p.keys()),
             None => {
-                let workers: BTreeMap<u32, VerifyingKey> =
+                let workers: BTreeMap<u32, Ed448VerifyingKey> =
                     self.keys.iter().enumerate().map(|(i, k)| (i as u32, k.verifying_key())).collect();
                 let sim = SimFleet::new(
                     coded_strips,
-                    self.keys.clone(),
+                    self.keys.iter().map(|k| Ed448SigningKey::from_seed(*k.as_seed())).collect(),
                     self.byzantine.clone(),
                     libm::round(self.cfg.loss * n as f64) as usize,
                     &[b"dragons-breath/silent", &hint_seed],

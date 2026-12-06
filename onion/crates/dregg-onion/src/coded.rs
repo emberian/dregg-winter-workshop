@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! `DRGCODE1`: zero-retry `k`-of-`n` erasure-coded transport striped across relay-disjoint
-//! `DRGHOR01` circuits in a single conveyor tick.
+//! `DRGHOR02` circuits in a single conveyor tick.
 //!
 //! A payload is split into `k` data shards and extended with `m` parity shards by a systematic
 //! Cauchy Reed-Solomon code over `GF(2^8)`. Each of the `n = k + m` shards is sealed with its own

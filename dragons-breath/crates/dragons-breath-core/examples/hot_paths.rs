@@ -11,7 +11,7 @@ use dragons_breath_core::field::{dot, matmul, Mat, Xof};
 use dragons_breath_core::raa::WeightHint;
 use dragons_breath_core::security::{Params, SecurityTier};
 use dragons_breath_core::spray::{catalyze, Droplet, Sprayer};
-use ed25519_dalek::SigningKey;
+use dregg_id::ed448::{Ed448SigningKey, SECRET_KEY_LEN};
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -82,7 +82,7 @@ fn main() {
         let rf = ColumnFountain::new(r, N, STRIPS).unwrap();
         let resps: Vec<SignedResponse> = (0..STRIPS as u32 + 2)
             .map(|t| {
-                let key = SigningKey::from_bytes(&[t as u8 + 1; 32]);
+                let key = Ed448SigningKey::from_seed([t as u8 + 1; SECRET_KEY_LEN]);
                 let ans = rf.strip_for(&full, t);
                 SignedResponse::sign(t, ctx, strip_digest(&ans), &ans, &key)
             })
