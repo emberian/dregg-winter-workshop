@@ -4,7 +4,7 @@
 //! # Roles
 //!
 //! - **Custodian daemon** (`--threshold-q5 --config C`), one per host. It is provisioned with its own
-//!   Ed25519 identity, its two pair keys, the registered `PTQ1_0` weight and a durable state directory.
+//!   Ed448 identity, its two pair keys, the registered `PTQ1_0` weight and a durable state directory.
 //!   From these it derives only its own hints `U_{id, peer} = S_{id, peer} W`, its own `Ext2` MAC key
 //!   shares and its own session journal and row ledger. It never holds the third pair key.
 //! - **Owner client** (`--threshold-client --config C --job J --product P`). It holds the owner
@@ -15,7 +15,7 @@
 //!
 //! # Channels
 //!
-//! Every connection, Unix or TCP, starts with one handshake: an ephemeral X25519 exchange, Ed25519
+//! Every connection, Unix or TCP, starts with one handshake: an ephemeral X448 exchange, Ed448
 //! signatures of both pinned identities over the transcript, and directional AES-256-GCM-SIV frame
 //! keys derived from the shared secret and the transcript. A custodian pair also mixes its pair key
 //! into the derivation. The transcript binds the two roles and, between custodians, the session
@@ -37,14 +37,15 @@ use crate::bonsai_ternary_pouw::{settle_q5_lift, IntWeight, D_LWE5, SAMPLE_CAP5}
 use crate::pouw_receipt::{decode_signed_i40, encode_bc_row_i40};
 use crate::proof_freivalds::{signed_operand_digest, Settled};
 use crate::threshold_decrypt::{
-    client_collect_threshold_decrypt, os_random_32, q5_rows_remaining, BonsaiHintCustodianKey,
+    client_collect_threshold_decrypt, q5_rows_remaining, BonsaiHintCustodianKey,
     NetworkedExt2Custodian, Q5DecryptionContext, ThresholdDecryptError, ThresholdDecryptParams,
     ThresholdLink, ThresholdMesh, ThresholdStream, MAX_HANDSHAKE_FRAME_BYTES,
 };
 use crate::vulkan_miner::{Ptq1Weight, PTQ1_BLOCK_BYTES, TILE};
 use crate::xof::{ds, Digest, Ts};
-use curve25519_dalek::montgomery::MontgomeryPoint;
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use dregg_id::ed448::{self, Ed448Signature, Ed448SigningKey, Ed448VerifyingKey};
+use dregg_id::x448::{X448Public, X448Secret, X448_LEN};
+use rand_core::{OsRng, RngCore};
 use serde::Deserialize;
 use std::io::Write;
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
@@ -60,7 +61,7 @@ type Error = ThresholdDecryptError;
 /// Handshake role of the owner client; custodians are `0..3`.
 const ROLE_OWNER: u8 = 3;
 const HELLO_MAGIC: &[u8; 8] = b"HTQ5HS\x01\x00";
-const HELLO_BYTES: usize = 8 + 2 + 32 + 32;
+const HELLO_BYTES: usize = 8 + 2 + 32 + X448_LEN;
 const JOB_MAGIC: &[u8; 4] = b"Q5J1";
 const PRODUCT_MAGIC: &[u8; 4] = b"Q5P1";
 const WEIGHT_MAGIC: &[u8; 4] = b"Q5W1";
@@ -79,6 +80,11 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const LINK_TIMEOUT: Duration = Duration::from_secs(60);
 const RENDEZVOUS_TIMEOUT: Duration = Duration::from_secs(30);
 const CLIENT_REPLY_TIMEOUT: Duration = Duration::from_secs(900);
+
+/// RFC 8032 Ed448 seed of a custodian or owner identity.
+pub type IdentitySeed = [u8; ed448::SECRET_KEY_LEN];
+/// Canonical RFC 8032 Ed448 verifying key of a custodian or owner identity.
+pub type IdentityKey = [u8; ed448::PUBLIC_KEY_LEN];
 
 fn transport(what: impl std::fmt::Display) -> Error {
     Error::Transport(what.to_string())
@@ -163,11 +169,11 @@ struct Hello {
     from: u8,
     to: u8,
     session: Digest,
-    ephemeral: [u8; 32],
+    ephemeral: [u8; X448_LEN],
     bytes: Vec<u8>,
 }
 
-fn role_key(keys: &[VerifyingKey; 4], role: u8) -> Result<&VerifyingKey, Error> {
+fn role_key(keys: &[Ed448VerifyingKey; 4], role: u8) -> Result<&Ed448VerifyingKey, Error> {
     keys.get(role as usize).ok_or(Error::InvalidParams("unknown handshake role"))
 }
 
@@ -180,12 +186,11 @@ fn handshake_signature_input(th: &Digest, responder: bool) -> Vec<u8> {
 
 /// Transcript hash and the two frame keys `(initiator to responder, responder to initiator)`.
 fn channel_keys(
-    hello: &[u8], responder_ephemeral: &[u8; 32], secret: [u8; 32], peer_ephemeral: &[u8; 32], pair_key: &Digest,
+    hello: &[u8], responder_ephemeral: &[u8; X448_LEN], secret: &X448Secret, peer_ephemeral: &[u8; X448_LEN],
+    pair_key: &Digest,
 ) -> Result<(Digest, Digest, Digest), Error> {
-    let shared = MontgomeryPoint(*peer_ephemeral).mul_clamped(secret).to_bytes();
-    if shared == [0; 32] {
-        return Err(transport("handshake: low-order ephemeral key"));
-    }
+    let shared = secret.diffie_hellman(&X448Public(*peer_ephemeral))
+        .map_err(|_| transport("handshake: low-order ephemeral key"))?;
     let mut th = Ts::new(ds::KEYGEN);
     th.absorb(b"hfhss/threshold-q5/transcript/v1").absorb(hello).absorb(responder_ephemeral);
     let th = th.digest();
@@ -197,30 +202,38 @@ fn channel_keys(
     Ok((th, key(0), key(1)))
 }
 
-fn check_signature(key: &VerifyingKey, th: &Digest, responder: bool, frame: &[u8]) -> Result<(), Error> {
-    let signature = Signature::from_slice(frame).map_err(|_| transport("handshake: malformed signature"))?;
+/// Fresh ephemeral X448 secret from OS entropy.
+fn ephemeral_secret() -> Result<X448Secret, Error> {
+    let mut bytes = [0u8; X448_LEN];
+    OsRng.try_fill_bytes(&mut bytes).map_err(|_| Error::EntropyUnavailable)?;
+    Ok(X448Secret::from_bytes(bytes))
+}
+
+fn check_signature(key: &Ed448VerifyingKey, th: &Digest, responder: bool, frame: &[u8]) -> Result<(), Error> {
+    let signature = Ed448Signature::from_slice(frame).map_err(|_| transport("handshake: malformed signature"))?;
     key.verify_strict(&handshake_signature_input(th, responder), &signature)
         .map_err(|_| transport("handshake: peer identity rejected"))
 }
 
 /// Dial `endpoint` as role `from` and return a link keyed to role `to`'s pinned identity.
 fn initiate(
-    endpoint: &Endpoint, from: u8, to: u8, session: &Digest, identity: &SigningKey, peer: &VerifyingKey,
+    endpoint: &Endpoint, from: u8, to: u8, session: &Digest, identity: &Ed448SigningKey, peer: &Ed448VerifyingKey,
     pair_key: &Digest,
 ) -> Result<ThresholdLink, Error> {
     let mut link = ThresholdLink::new(endpoint.connect()?);
     link.set_timeouts(HANDSHAKE_TIMEOUT)?;
-    let secret = os_random_32()?;
+    let secret = ephemeral_secret()?;
     let mut hello = HELLO_MAGIC.to_vec();
     hello.extend_from_slice(&[from, to]);
     hello.extend_from_slice(session);
-    hello.extend_from_slice(&MontgomeryPoint::mul_base_clamped(secret).to_bytes());
+    hello.extend_from_slice(&secret.public_key().0);
     link.send(&hello)?;
-    let theirs: [u8; 32] = link.recv_bounded(32)?.try_into().map_err(|_| transport("handshake: malformed reply"))?;
-    let (th, tx, rx) = channel_keys(&hello, &theirs, secret, &theirs, pair_key)?;
+    let theirs: [u8; X448_LEN] =
+        link.recv_bounded(X448_LEN)?.try_into().map_err(|_| transport("handshake: malformed reply"))?;
+    let (th, tx, rx) = channel_keys(&hello, &theirs, &secret, &theirs, pair_key)?;
     link.set_keys(tx, rx);
-    check_signature(peer, &th, true, &link.recv_bounded(64)?)?;
-    link.send(&identity.sign(&handshake_signature_input(&th, false)).to_bytes())?;
+    check_signature(peer, &th, true, &link.recv_bounded(ed448::SIGNATURE_LEN)?)?;
+    link.send(&identity.sign(&handshake_signature_input(&th, false)).0)?;
     Ok(link)
 }
 
@@ -233,21 +246,21 @@ fn read_hello(link: &mut ThresholdLink) -> Result<Hello, Error> {
         from: bytes[8],
         to: bytes[9],
         session: bytes[10..42].try_into().unwrap(),
-        ephemeral: bytes[42..74].try_into().unwrap(),
+        ephemeral: bytes[42..HELLO_BYTES].try_into().unwrap(),
         bytes,
     })
 }
 
 fn respond(
-    link: &mut ThresholdLink, hello: &Hello, identity: &SigningKey, peer: &VerifyingKey, pair_key: &Digest,
+    link: &mut ThresholdLink, hello: &Hello, identity: &Ed448SigningKey, peer: &Ed448VerifyingKey, pair_key: &Digest,
 ) -> Result<(), Error> {
-    let secret = os_random_32()?;
-    let mine = MontgomeryPoint::mul_base_clamped(secret).to_bytes();
-    let (th, rx, tx) = channel_keys(&hello.bytes, &mine, secret, &hello.ephemeral, pair_key)?;
+    let secret = ephemeral_secret()?;
+    let mine = secret.public_key().0;
+    let (th, rx, tx) = channel_keys(&hello.bytes, &mine, &secret, &hello.ephemeral, pair_key)?;
     link.send(&mine)?;
     link.set_keys(tx, rx);
-    link.send(&identity.sign(&handshake_signature_input(&th, true)).to_bytes())?;
-    check_signature(peer, &th, false, &link.recv_bounded(64)?)
+    link.send(&identity.sign(&handshake_signature_input(&th, true)).0)?;
+    check_signature(peer, &th, false, &link.recv_bounded(ed448::SIGNATURE_LEN)?)
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -451,20 +464,29 @@ fn private_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String
     serde_json::from_slice(&read_private(path)?).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn verifying_key(bytes: &Digest) -> Result<VerifyingKey, String> {
-    VerifyingKey::from_bytes(bytes).map_err(|_| "invalid Ed25519 verifying key".to_string())
+/// A 57-byte Ed448 seed or verifying key, carried in JSON as an array of byte values.
+fn bytes57(what: &str, bytes: &[u8]) -> Result<[u8; 57], String> {
+    bytes.try_into().map_err(|_| format!("{what} is {} bytes, not 57", bytes.len()))
 }
 
-/// Load the Ed25519 seed at `path`, creating it from OS entropy with mode 0600 if it does not exist.
-fn identity_at(path: &Path) -> Result<SigningKey, String> {
+fn verifying_key(bytes: &[u8]) -> Result<Ed448VerifyingKey, String> {
+    Ed448VerifyingKey::from_bytes(bytes57("verifying key", bytes)?)
+        .map_err(|_| "invalid Ed448 verifying key".to_string())
+}
+
+/// Load the Ed448 seed at `path`, creating it from OS entropy with mode 0600 if it does not exist.
+fn identity_at(path: &Path) -> Result<Ed448SigningKey, String> {
     if !path.exists() {
-        let seed = os_random_32().map_err(|e| format!("{e:?}"))?;
+        let mut seed = [0u8; ed448::SECRET_KEY_LEN];
+        OsRng.try_fill_bytes(&mut seed).map_err(|_| format!("{:?}", Error::EntropyUnavailable))?;
+        // The array is moved into a key that zeroizes it on drop once it is written out.
+        let seed = Ed448SigningKey::from_seed(seed);
         let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        file.write_all(serde_json::to_string(&seed).unwrap().as_bytes())
+        file.write_all(serde_json::to_string(seed.as_seed().as_slice()).unwrap().as_bytes())
             .and_then(|()| file.sync_all()).map_err(|e| e.to_string())?;
     }
-    Ok(SigningKey::from_bytes(&private_json::<Digest>(path)?))
+    Ok(Ed448SigningKey::from_seed(bytes57("identity seed", &private_json::<Vec<u8>>(path)?)?))
 }
 
 #[derive(Deserialize)]
@@ -474,10 +496,10 @@ struct CustodianConfig {
     listen: String,
     /// Endpoints of the three custodians by id; the entry of this custodian is ignored.
     peers: [String; 3],
-    /// Path of this custodian's Ed25519 seed.
+    /// Path of this custodian's Ed448 seed.
     identity: String,
-    custodian_keys: [Digest; 3],
-    owner_key: Digest,
+    custodian_keys: [Vec<u8>; 3],
+    owner_key: Vec<u8>,
     /// Pair keys by peer id; the entry of this custodian is zero.
     pair_keys: [Digest; 3],
     key_id: Digest,
@@ -490,9 +512,9 @@ struct CustodianConfig {
 #[serde(deny_unknown_fields)]
 struct ClientConfig {
     custodians: [String; 3],
-    /// Path of the owner's Ed25519 seed.
+    /// Path of the owner's Ed448 seed.
     identity: String,
-    custodian_keys: [Digest; 3],
+    custodian_keys: [Vec<u8>; 3],
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -541,9 +563,9 @@ struct Preflight {
 /// One custodian: its own identity, its two pair keys, its own hints and its own durable state.
 pub struct Custodian {
     id: usize,
-    identity: SigningKey,
+    identity: Ed448SigningKey,
     /// Pinned identities of custodians `0..3` and, at index [`ROLE_OWNER`], the owner.
-    roles: [VerifyingKey; 4],
+    roles: [Ed448VerifyingKey; 4],
     peers: [Option<Endpoint>; 3],
     pair_keys: [Digest; 3],
     weight: IntWeight,
@@ -578,7 +600,7 @@ impl Custodian {
             return Err("invalid pair key configuration".into());
         }
         let identity = identity_at(Path::new(&cfg.identity))?;
-        if identity.verifying_key().to_bytes() != cfg.custodian_keys[id] {
+        if identity.verifying_key().0.as_slice() != cfg.custodian_keys[id].as_slice() {
             return Err("the identity file does not match this custodian's pinned key".into());
         }
         let roles = [
@@ -749,25 +771,28 @@ impl Custodian {
 
 /// The owner's side of the service. It holds no key share.
 pub struct ThresholdClient {
-    identity: SigningKey,
-    custodians: [(Endpoint, VerifyingKey); 3],
+    identity: Ed448SigningKey,
+    custodians: [(Endpoint, Ed448VerifyingKey); 3],
 }
 
 impl ThresholdClient {
-    pub fn new(identity_seed: &Digest, endpoints: [Endpoint; 3], custodian_keys: &[Digest; 3]) -> Result<Self, String> {
-        let mut keys = custodian_keys.iter().map(verifying_key);
+    pub fn new(
+        identity_seed: &IdentitySeed, endpoints: [Endpoint; 3], custodian_keys: &[IdentityKey; 3],
+    ) -> Result<Self, String> {
+        let mut keys = custodian_keys.iter().map(|key| verifying_key(key));
         let mut endpoints = endpoints.into_iter();
-        let mut next = || -> Result<(Endpoint, VerifyingKey), String> {
+        let mut next = || -> Result<(Endpoint, Ed448VerifyingKey), String> {
             Ok((endpoints.next().unwrap(), keys.next().unwrap()?))
         };
-        Ok(Self { identity: SigningKey::from_bytes(identity_seed), custodians: [next()?, next()?, next()?] })
+        Ok(Self { identity: Ed448SigningKey::from_seed(*identity_seed), custodians: [next()?, next()?, next()?] })
     }
 
     fn from_config(path: &Path) -> Result<Self, String> {
         let cfg: ClientConfig = private_json(path)?;
         let endpoint = |i: usize| Endpoint::parse(&cfg.custodians[i]);
-        Self::new(&private_json::<Digest>(Path::new(&cfg.identity))?, [endpoint(0)?, endpoint(1)?, endpoint(2)?],
-            &cfg.custodian_keys)
+        let key = |i: usize| bytes57("custodian key", &cfg.custodian_keys[i]);
+        let seed = Ed448SigningKey::from_seed(bytes57("identity seed", &private_json::<Vec<u8>>(Path::new(&cfg.identity))?)?);
+        Self::new(seed.as_seed(), [endpoint(0)?, endpoint(1)?, endpoint(2)?], &[key(0)?, key(1)?, key(2)?])
     }
 
     /// Submit one job and product to all three custodians and return the plaintext `rows x n`.
@@ -837,7 +862,7 @@ pub fn handles(args: &[String]) -> bool {
 
 /// Run a custodian daemon, the owner client, or the identity helper.
 ///
-/// - `--threshold-identity PATH` prints the Ed25519 verifying key of the seed at `PATH` as a JSON
+/// - `--threshold-identity PATH` prints the Ed448 verifying key of the seed at `PATH` as a JSON
 ///   array, creating the seed with mode 0600 if the file does not exist.
 /// - `--threshold-q5 --config PATH [--threads N]` serves one custodian until it is stopped. It prints
 ///   `READY` once it listens.
@@ -849,8 +874,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
         args.windows(2).find(|a| a[0] == flag).map(|a| a[1].as_str()).ok_or_else(|| format!("missing {flag}"))
     };
     if let Ok(path) = arg("--threshold-identity") {
-        let key = identity_at(Path::new(path))?.verifying_key().to_bytes();
-        println!("{}", serde_json::to_string(&key).map_err(|e| e.to_string())?);
+        let key = identity_at(Path::new(path))?.verifying_key().0;
+        println!("{}", serde_json::to_string(key.as_slice()).map_err(|e| e.to_string())?);
         return Ok(());
     }
     if let Ok(threads) = arg("--threads") {
@@ -899,8 +924,8 @@ mod tests {
     }
 
     /// Run a handshake over a socket pair; `expect` is what the responder pins for the initiator.
-    fn handshake(initiator: &SigningKey, expect: &VerifyingKey, pair: (&Digest, &Digest)) -> (Result<(), Error>, Result<ThresholdLink, Error>) {
-        let responder = SigningKey::from_bytes(&[2; 32]);
+    fn handshake(initiator: &Ed448SigningKey, expect: &Ed448VerifyingKey, pair: (&Digest, &Digest)) -> (Result<(), Error>, Result<ThresholdLink, Error>) {
+        let responder = Ed448SigningKey::from_seed([2; ed448::SECRET_KEY_LEN]);
         let responder_key = responder.verifying_key();
         let dir = std::env::temp_dir().join(format!("q5hs-{}-{:?}", std::process::id(), std::thread::current().id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -923,12 +948,12 @@ mod tests {
 
     #[test]
     fn handshake_requires_the_pinned_identity_and_the_pair_key() {
-        let initiator = SigningKey::from_bytes(&[1; 32]);
+        let initiator = Ed448SigningKey::from_seed([1; ed448::SECRET_KEY_LEN]);
         let pinned = initiator.verifying_key();
         let (server, client) = handshake(&initiator, &pinned, (&[7; 32], &[7; 32]));
         assert!(server.is_ok() && client.is_ok_and(|link| link.is_encrypted()));
         // An initiator signing with another identity is refused by the responder.
-        let (server, _) = handshake(&SigningKey::from_bytes(&[3; 32]), &pinned, (&[7; 32], &[7; 32]));
+        let (server, _) = handshake(&Ed448SigningKey::from_seed([3; ed448::SECRET_KEY_LEN]), &pinned, (&[7; 32], &[7; 32]));
         assert!(matches!(server, Err(Error::Transport(m)) if m.contains("identity rejected")));
         // The two ends derive different frame keys from different pair keys.
         let (server, client) = handshake(&initiator, &pinned, (&[7; 32], &[8; 32]));

@@ -188,8 +188,8 @@ fn main() {
         expected_output_tree_root: receipt.single_column_proof.output_tree_root,
         expected_row_t: dispute_row_t,
         expected_col_j: dispute_col_j as u32,
-        expected_custodians: custodians,
-        expected_prev_commits: prev_commits,
+        expected_custodians: custodians.to_vec(),
+        expected_prev_commits: prev_commits.to_vec(),
         erasure_scope,
     };
     receipt
@@ -198,7 +198,7 @@ fn main() {
     let verify_ms = tv.elapsed().as_secs_f64() * 1e3;
 
     let scp = &receipt.single_column_proof;
-    // Ed25519 public key for the standalone parity fixture seed [0xA5; 32].
+    // Solana account address of the standalone parity fixture claimant (derived from seed [0xA5; 32]).
     let claimant = [41, 229, 131, 58, 145, 90, 100, 41, 164, 227, 167, 148, 132, 117, 195, 56,
                     239, 67, 110, 184, 43, 232, 156, 146, 240, 89, 112, 68, 3, 219, 157, 85];
     let source_job = [0x6Bu8; 32]; // Standalone fixture address.
@@ -229,8 +229,8 @@ fn main() {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("model_ptq1_root.bin"), receipt.statement.model_ptq1_root).unwrap();
         std::fs::write(dir.join("dpwt_bundle.bin"), &receipt.tile_dispute_bundle_bytes).unwrap();
-        std::fs::write(dir.join("erasure_core_688.bin"), &receipt.erasure_core_bytes).unwrap();
-        std::fs::write(dir.join("erasure_attested_1072.bin"), &receipt.erasure_attested_bytes).unwrap();
+        std::fs::write(dir.join(format!("erasure_core_{}.bin", receipt.erasure_core_bytes.len())), &receipt.erasure_core_bytes).unwrap();
+        std::fs::write(dir.join(format!("erasure_attested_{}.bin", receipt.erasure_attested_bytes.len())), &receipt.erasure_attested_bytes).unwrap();
         std::fs::write(dir.join("ptj1_ix0.bin"), scp.to_col_dispute_job_ix0_instruction(&claimant, &source_job).unwrap()).unwrap();
         std::fs::write(dir.join("ptj1_ix1.bin"), scp.to_col_dispute_claim_ix1_instruction().unwrap()).unwrap();
         std::fs::write(dir.join("ptc1_ix2.bin"), scp.to_col_dispute_cache_ix2_instruction().unwrap()).unwrap();

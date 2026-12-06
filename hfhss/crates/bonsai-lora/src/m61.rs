@@ -40,12 +40,15 @@
 //! - No online MPC protocol method in this crate calls `open_raw`, `open_u64`, or `open_f64` on any
 //!   secret share. Every online broadcast opens **strictly uniformly masked values** (`x + r`).
 
-use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
+use dregg_id::ed448::{Ed448Signature, Ed448SigningKey, SECRET_KEY_LEN, SIGNATURE_LEN};
+use dregg_id::node::{EpochDirectory, ROLE_FOUNTAIN_HOLDER};
+use dregg_id::slash::{FraudKind, FraudProofEnvelope, FraudStatement};
 use serde::{Deserialize, Serialize};
 use share_fountain::packed_pss::{
     barycentric_weights_mod, berlekamp_welch_decode_mod, mod_add, mod_batch_inv, mod_dot,
     mod_mul, mod_sub, FountainRng, PssContext,
 };
+use share_fountain::roster::{HolderRoster, SimulatedCommittee};
 use share_fountain::Degree2dZeroMask;
 pub use share_fountain::{
     m61_add, m61_add as add61, m61_dot, m61_from_i128, m61_from_i128 as to_m61, m61_from_i64, m61_inv, m61_mul,
@@ -573,7 +576,8 @@ pub struct SignedShareAttestation {
     pub batch_root: [u8; 32],
     /// Canonical `O(log2(batch_len))` Merkle inclusion path from `leaf_words` at `value_index` to `batch_root`.
     pub merkle_proof: Vec<MerkleStep>,
-    /// 64-byte Ed25519 signature by `holder` over the domain-separated batch attestation digest.
+    /// 114-byte Ed448 signature by `holder` over its `FraudKind::OffCodewordShare` statement for the opening
+    /// (`round_or_step = opening_seq`, `payload_digest` = the domain-separated batch attestation digest).
     pub signature: Vec<u8>,
 }
 
@@ -728,11 +732,11 @@ fn barycentric_eval_mod(xs: &[u64], ys: &[u64], bary: &[u64], x_eval: u64, q: u6
 
 /// Third-party verifiable cryptographic fraud proof that a holder broadcast a share off the degree-`t` code.
 ///
-/// Any stateless verifier holding ONLY `(committee, holder_verifying_keys, session_id, evicted_prior)` can call
+/// Any stateless verifier holding ONLY `(committee, holder_roster, session_id, evicted_prior)` can call
 /// [`Self::verify`] without access to any secret share or RNG:
-/// 1. `liar_attestation` carries `holder`'s Ed25519 signature over its BLAKE3 Merkle batch root plus the Merkle
+/// 1. `liar_attestation` carries `holder`'s Ed448 signature over its BLAKE3 Merkle batch root plus the Merkle
 ///    inclusion proof proving `holder` actually broadcast `sent` at `value_index`;
-/// 2. `corroborators` carries `>= t + 1 + e_live` distinct non-evicted holders' Ed25519-signed Merkle attestations
+/// 2. `corroborators` carries `>= t + 1 + e_live` distinct non-evicted holders' Ed448-signed Merkle attestations
 ///    for the same `(session_id, opening_seq, kind, value_index)` that ALL lie on one unique degree-`<= t`
 ///    polynomial `P` (proving `>= t + 1` honest holders agree on `P`, since `<= e_live` liars can forge at most
 ///    `e_live` signatures and two distinct degree-`<= t` polynomials agree on at most `t` honest points);
@@ -788,18 +792,62 @@ impl SlashReceipt {
         *h.finalize().as_bytes()
     }
 
-    /// Stateless third-party verification of this fraud proof using ONLY public committee parameters,
-    /// Ed25519 verifying keys, expected `session_id`, and previously-slashed/evicted holder indices.
+    /// The canonical statement `att.signature` signs (`None` if `att.holder` is not in `roster`).
+    pub fn attestation_statement(&self, roster: &HolderRoster, att: &SignedShareAttestation) -> Option<FraudStatement> {
+        let digest = batch_attestation_message(
+            &self.session_id,
+            self.opening_seq,
+            self.kind,
+            self.field_modulus,
+            self.gf2_k,
+            self.batch_len,
+            att.holder,
+            &att.batch_root,
+        );
+        roster.statement(att.holder, FraudKind::OffCodewordShare, &self.session_id, self.opening_seq, digest)
+    }
+
+    /// Export as a `dregg_id` [`FraudProofEnvelope`]: `stmt_a` / `sig_a` is the liar's own signed attestation and
+    /// `aux_evidence` is this receipt's JSON (corroborators and Merkle paths).
+    ///
+    /// `FraudProofEnvelope::verify` proves attribution only (the holder's directory key signed that batch root;
+    /// honest holders sign the same kind of statement). The conviction is [`Self::from_fraud_envelope`] followed
+    /// by [`Self::verify`] against the committee, the roster and the session.
+    pub fn to_fraud_envelope(&self, roster: &HolderRoster) -> Result<FraudProofEnvelope, String> {
+        let stmt = self
+            .attestation_statement(roster, &self.liar_attestation)
+            .ok_or_else(|| format!("SlashReceipt: holder {} not in roster", self.liar_attestation.holder))?;
+        let sig = Ed448Signature::from_slice(&self.liar_attestation.signature)
+            .map_err(|e| format!("SlashReceipt: liar signature: {e}"))?;
+        let aux = serde_json::to_vec(self).map_err(|e| format!("SlashReceipt: encode: {e}"))?;
+        roster
+            .envelope(self.liar_attestation.holder, stmt, sig, None, aux)
+            .ok_or_else(|| format!("SlashReceipt: holder {} not in roster", self.liar_attestation.holder))
+    }
+
+    /// Recover the receipt from `env.aux_evidence`, requiring `env` to be exactly the envelope
+    /// [`Self::to_fraud_envelope`] produces for it. The caller still runs [`Self::verify`] to convict.
+    pub fn from_fraud_envelope(env: &FraudProofEnvelope, roster: &HolderRoster) -> Result<Self, String> {
+        let receipt: Self =
+            serde_json::from_slice(&env.aux_evidence).map_err(|e| format!("SlashReceipt: aux_evidence: {e}"))?;
+        if receipt.to_fraud_envelope(roster)? != *env {
+            return Err("SlashReceipt: envelope statement does not match its aux_evidence".into());
+        }
+        Ok(receipt)
+    }
+
+    /// Stateless third-party verification of this fraud proof using ONLY public committee parameters, the
+    /// holder roster, expected `session_id`, and previously-slashed/evicted holder indices.
     pub fn verify(
         &self,
         committee: &Committee,
-        holder_pks: &[[u8; 32]],
+        roster: &HolderRoster,
         expected_session_id: &[u8; 32],
         evicted_prior: &[usize],
     ) -> Result<(), String> {
         committee.validate()?;
-        if holder_pks.len() != committee.n {
-            return Err(format!("SlashReceipt: {} verifying keys for N={}", holder_pks.len(), committee.n));
+        if roster.len() != committee.n {
+            return Err(format!("SlashReceipt: roster of {} holders for N={}", roster.len(), committee.n));
         }
         if &self.session_id != expected_session_id {
             return Err("SlashReceipt: session_id mismatch".into());
@@ -869,8 +917,8 @@ impl SlashReceipt {
             if att.holder >= committee.n {
                 return Err(format!("SlashReceipt: attestation holder {} >= N={}", att.holder, committee.n));
             }
-            if att.signature.len() != 64 {
-                return Err("SlashReceipt: Ed25519 signature must be 64 bytes".into());
+            if att.signature.len() != SIGNATURE_LEN {
+                return Err(format!("SlashReceipt: Ed448 signature must be {SIGNATURE_LEN} bytes"));
             }
             let expected_words = if is_prime { 1 } else { self.gf2_k as usize };
             if att.leaf_words.len() != expected_words {
@@ -879,19 +927,13 @@ impl SlashReceipt {
                     att.leaf_words.len()
                 ));
             }
-            let msg = batch_attestation_message(
-                &self.session_id,
-                self.opening_seq,
-                self.kind,
-                self.field_modulus,
-                self.gf2_k,
-                self.batch_len,
-                att.holder,
-                &att.batch_root,
-            );
-            UnparsedPublicKey::new(&ED25519, &holder_pks[att.holder])
-                .verify(&msg, &att.signature)
-                .map_err(|_| format!("SlashReceipt: invalid Ed25519 signature for holder {}", att.holder))?;
+            let signed = Ed448Signature::from_slice(&att.signature).ok().is_some_and(|sig| {
+                self.attestation_statement(roster, att)
+                    .is_some_and(|st| roster.verify_member(att.holder, ROLE_FOUNTAIN_HOLDER, &st, &sig))
+            });
+            if !signed {
+                return Err(format!("SlashReceipt: invalid Ed448 signature for holder {}", att.holder));
+            }
             let leaf_hash = merkle_leaf_hash(self.value_index, &att.leaf_words);
             verify_merkle_proof(leaf_hash, self.value_index, self.batch_len, &att.merkle_proof, &att.batch_root)?;
             if is_prime {
@@ -1961,8 +2003,9 @@ struct OpenEngine {
     faults: FaultPlan,
     gf: Gf2k,
     session_id: [u8; 32],
-    holder_keys: Vec<Ed25519KeyPair>,
-    holder_pks: Vec<[u8; 32]>,
+    holder_keys: Vec<Ed448SigningKey>,
+    holder_directory: EpochDirectory,
+    holder_roster: HolderRoster,
     dead: Vec<bool>,
     slow: Vec<bool>,
     liar: Vec<bool>,
@@ -1993,7 +2036,7 @@ impl OpenEngine {
         fault_rng: DetRng,
         verifier_rng: DetRng,
         mut keys_rng: DetRng,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let n = committee.n;
         let flags = |set: &[usize]| {
             let mut v = vec![false; n];
@@ -2004,17 +2047,15 @@ impl OpenEngine {
         };
         let mut session_id = [0u8; 32];
         keys_rng.fill_bytes(&mut session_id);
-        let mut holder_keys = Vec::with_capacity(n);
-        let mut holder_pks = Vec::with_capacity(n);
-        for _ in 0..n {
-            let mut seed = [0u8; 32];
-            keys_rng.fill_bytes(&mut seed);
-            let kp = Ed25519KeyPair::from_seed_unchecked(&seed).expect("32-byte Ed25519 seed");
-            seed.zeroize();
-            let pk: [u8; 32] = kp.public_key().as_ref().try_into().expect("32-byte Ed25519 pk");
-            holder_pks.push(pk);
-            holder_keys.push(kp);
-        }
+        let seeds = (0..n)
+            .map(|_| {
+                let mut seed = [0u8; SECRET_KEY_LEN];
+                keys_rng.fill_bytes(&mut seed);
+                seed
+            })
+            .collect();
+        let holders = SimulatedCommittee::derive(0, seeds, |h| committee.vendors[h], ROLE_FOUNTAIN_HOLDER)
+            .map_err(|e| format!("holder directory: {e}"))?;
 
         let dead = flags(&faults.dead);
         let client_need = committee.quorum(committee.e);
@@ -2049,11 +2090,12 @@ impl OpenEngine {
                 client_check_rows.push(row);
             }
         }
-        Self {
+        Ok(Self {
             gf: Gf2k::for_holders(n),
             session_id,
-            holder_keys,
-            holder_pks,
+            holder_keys: holders.keys,
+            holder_directory: holders.directory,
+            holder_roster: holders.roster,
             slow: flags(&faults.slow),
             liar: flags(&faults.liars),
             evicted: vec![false; n],
@@ -2070,7 +2112,7 @@ impl OpenEngine {
             client_check_rows,
             seq: 0,
             audit: ByzantineAudit::default(),
-        }
+        })
     }
 
     /// Fastest `t + 1 + 2 e_live` live, non-evicted holders in sorted order.
@@ -2127,7 +2169,7 @@ impl OpenEngine {
         leaves: Vec<[u8; 32]>,
     ) -> SignedShareAttestation {
         let (batch_root, merkle_proof) = build_merkle_proof(leaves, value_index);
-        let msg = batch_attestation_message(
+        let digest = batch_attestation_message(
             &self.session_id,
             self.seq,
             kind,
@@ -2137,13 +2179,16 @@ impl OpenEngine {
             holder,
             &batch_root,
         );
-        let sig = self.holder_keys[holder].sign(&msg);
+        let stmt = self
+            .holder_roster
+            .statement(holder, FraudKind::OffCodewordShare, &self.session_id, self.seq, digest)
+            .expect("holder in roster");
         SignedShareAttestation {
             holder,
             leaf_words,
             batch_root,
             merkle_proof,
-            signature: sig.as_ref().to_vec(),
+            signature: stmt.sign(&self.holder_keys[holder]).0.to_vec(),
         }
     }
 
@@ -3228,7 +3273,7 @@ impl MpcCtx {
         let mut fault_rng = DetRng::new(faults.seed);
         fault_rng = fault_rng.derive_substream(b"bonsai-lora/mpc/fault-sim/v2");
         let offline = OfflineDealer::new(offline_rng, &committee);
-        let engine = OpenEngine::new(committee, faults, fault_rng, verifier_rng, keys_rng);
+        let engine = OpenEngine::new(committee, faults, fault_rng, verifier_rng, keys_rng)?;
         let mut ctx = Self { rng: client_rng, offline, engine, scratch: BitScratch::new(), frac, stats: MpcStats::default(), overflow_count_sh: Sh::default() };
         ctx.overflow_count_sh = ctx.share_int(0);
         Ok(ctx)
@@ -3249,9 +3294,14 @@ impl MpcCtx {
         &self.engine.session_id
     }
 
-    /// Ed25519 verifying keys of all `N` committee holders for third-party [`SlashReceipt::verify`].
-    pub fn holder_verifying_keys(&self) -> &[[u8; 32]] {
-        &self.engine.holder_pks
+    /// Ed448 roster of all `N` committee holders for third-party [`SlashReceipt::verify`].
+    pub fn holder_roster(&self) -> &HolderRoster {
+        &self.engine.holder_roster
+    }
+
+    /// Epoch directory the holder roster is drawn from (every descriptor carries `ROLE_FOUNTAIN_HOLDER`).
+    pub fn holder_directory(&self) -> &EpochDirectory {
+        &self.engine.holder_directory
     }
 
     /// Number of currently live offline matrix pads retained inside `OfflineDealer` (reclaims dropped leases first).

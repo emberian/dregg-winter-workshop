@@ -70,6 +70,6 @@ constexpr size_t STREAM_HCOL_CHUNK_BYTES_CONST       = (STREAM_HCOL_CHUNK_ELEMS_
 
 // Fixed byte sizes of canonical WorkerReceipt encodings.
 constexpr size_t WORKER_RECEIPT_SIGNING_BYTES = 14 + 32 + 8 + 32 + 32 + 32 + 8; // 158 B
-constexpr size_t WORKER_RECEIPT_WIRE_BYTES    = 32 + 8 + 32 + 32 + 32 + 8 + 32 + 64; // 240 B
+constexpr size_t WORKER_RECEIPT_WIRE_BYTES    = 32 + 8 + 32 + 32 + 32 + 8 + 57 + 114; // 315 B (Ed448 pk || sig)
 
 } // namespace dpw

@@ -10,6 +10,9 @@
 //
 // The stream packing blocks are computed on the GPU; --no-gpu-pack computes them on the CPU (same blocks, for timing).
 //
+// --key-file holds the worker's RFC 8032 Ed448 seed as 57 raw bytes or 114 hex chars; a missing file is created with a
+// fresh seed and mode 0600. Without --key-file the worker signs with an ephemeral key.
+//
 // --dead-drop adds the dead-drop board (dead-drop.h): epochs outlive connections, several clients may stay connected,
 // and --model is optional. With --once the worker exits when its last client has left.
 //
@@ -54,10 +57,16 @@ using namespace dpw;
 namespace {
 
 constexpr uint32_t MSG_STREAM_QUERY_AUTH = 13;
-constexpr size_t QAUTH_WIRE_BYTES = 216;
-constexpr size_t QAUTH_MSG_BYTES = 135;
-constexpr size_t STREAM_RECEIPT_BYTES = 232;
-constexpr size_t SIGNED_STREAM_RECEIPT_BYTES = STREAM_RECEIPT_BYTES + 64;
+// QAUTH wire: body (120) || client Ed448 pubkey (57) || Ed448 signature (114) over "DRGCHN/QAUTH/v1" || body.
+constexpr size_t QAUTH_BODY_BYTES = 120;
+constexpr size_t QAUTH_WIRE_BYTES = QAUTH_BODY_BYTES + 57 + 114;
+constexpr size_t QAUTH_MSG_BYTES = 15 + QAUTH_BODY_BYTES;
+// StreamReceipt "DRGCHN/SRCPT/v1": channel 32 | worker Ed448 pubkey 57 | model_id u64 | layer u32 | rows u32 | seq u64 |
+// min_slot u64 | query_root 32 | ksk_root 32 | y_root 32 | b_star_root 32 | fee u64.
+constexpr size_t STREAM_RECEIPT_BYTES = 32 + 57 + 8 + 4 + 4 + 8 + 8 + 4 * 32 + 8;
+constexpr size_t SIGNED_STREAM_RECEIPT_BYTES = STREAM_RECEIPT_BYTES + 114;
+static_assert(QAUTH_WIRE_BYTES == 291 && QAUTH_MSG_BYTES == 135, "QAUTH wire layout");
+static_assert(STREAM_RECEIPT_BYTES == 257 && SIGNED_STREAM_RECEIPT_BYTES == 371, "StreamReceipt wire layout");
 constexpr size_t SUB_CHUNK = 16;
 constexpr size_t PACKED58_SUB16_BYTES = 116;
 constexpr size_t MAX_FUSED_PARTS = 16;
@@ -264,8 +273,8 @@ struct parsed_qauth {
     digest ksk_root{};
     uint64_t min_slot = 0;
     uint64_t fee = 0;
-    digest client_pubkey{};
-    ed25519_sig signature{};
+    ed448_pub client_pubkey{};
+    ed448_sig signature{};
 
     static bool parse_and_verify(const bytes & payload, parsed_qauth & out) {
         if (payload.size() != QAUTH_WIRE_BYTES) return false;
@@ -276,13 +285,13 @@ struct parsed_qauth {
         std::memcpy(out.ksk_root.data(), p + 72, 32);
         out.min_slot = read_u64_le(p + 104);
         out.fee = read_u64_le(p + 112);
-        std::memcpy(out.client_pubkey.data(), p + 120, 32);
-        std::memcpy(out.signature.data(), p + 152, 64);
+        std::memcpy(out.client_pubkey.data(), p + QAUTH_BODY_BYTES, out.client_pubkey.size());
+        std::memcpy(out.signature.data(), p + QAUTH_BODY_BYTES + out.client_pubkey.size(), out.signature.size());
 
         uint8_t msg[QAUTH_MSG_BYTES];
         std::memcpy(msg, "DRGCHN/QAUTH/v1", 15);
-        std::memcpy(msg + 15, p, 120);
-        return ed25519_verify_strict(out.client_pubkey, msg, QAUTH_MSG_BYTES, out.signature);
+        std::memcpy(msg + 15, p, QAUTH_BODY_BYTES);
+        return ed448_verify_strict(out.client_pubkey, msg, QAUTH_MSG_BYTES, out.signature);
     }
 };
 
@@ -712,7 +721,7 @@ bool handle_client_frame(client_conn & c, uint32_t type, const bytes & payload,
         parsed_qauth qa;
         if (!parsed_qauth::parse_and_verify(payload, qa)) {
             c.has_pending_qauth = true;
-            c.pending_qauth_err = "invalid QAUTH wire payload or Ed25519 signature";
+            c.pending_qauth_err = "invalid QAUTH wire payload or Ed448 signature";
         } else {
             c.has_pending_qauth = true;
             c.pending_qauth = qa;
@@ -844,17 +853,17 @@ bool handle_client_frame(client_conn & c, uint32_t type, const bytes & payload,
 
         uint8_t sr[STREAM_RECEIPT_BYTES];
         std::memcpy(sr + 0, qauth.channel.data(), 32);
-        std::memcpy(sr + 32, id.pubkey.data(), 32);
-        write_u64_le(sr + 64, model_id);
-        write_u32_le(sr + 72, (uint32_t) tg.layer_id);
-        write_u32_le(sr + 76, (uint32_t) q_rows);
-        write_u64_le(sr + 80, qauth.seq);
-        write_u64_le(sr + 88, qauth.min_slot);
-        std::memcpy(sr + 96, qauth.query_root.data(), 32);
-        std::memcpy(sr + 128, qauth.ksk_root.data(), 32);
-        std::memcpy(sr + 160, y_root.data(), 32);
-        std::memcpy(sr + 192, b_star_root.data(), 32);
-        write_u64_le(sr + 224, qauth.fee);
+        std::memcpy(sr + 32, id.pubkey.data(), 57);
+        write_u64_le(sr + 89, model_id);
+        write_u32_le(sr + 97, (uint32_t) tg.layer_id);
+        write_u32_le(sr + 101, (uint32_t) q_rows);
+        write_u64_le(sr + 105, qauth.seq);
+        write_u64_le(sr + 113, qauth.min_slot);
+        std::memcpy(sr + 121, qauth.query_root.data(), 32);
+        std::memcpy(sr + 153, qauth.ksk_root.data(), 32);
+        std::memcpy(sr + 185, y_root.data(), 32);
+        std::memcpy(sr + 217, b_star_root.data(), 32);
+        write_u64_le(sr + 249, qauth.fee);
 
         sha256_hasher dh;
         dh.update_str("DRGCHN/SRCPT/v1");
@@ -864,12 +873,12 @@ bool handle_client_frame(client_conn & c, uint32_t type, const bytes & payload,
         uint8_t attest[47];
         std::memcpy(attest, "DRGCHN/SATTS/v1", 15);
         std::memcpy(attest + 15, rdigest.data(), 32);
-        const ed25519_sig sig = id.sign(attest, sizeof(attest));
+        const ed448_sig sig = id.sign(attest, sizeof(attest));
 
         const size_t old_sz = reply.size();
         reply.resize(old_sz + SIGNED_STREAM_RECEIPT_BYTES);
         std::memcpy(reply.data() + old_sz, sr, STREAM_RECEIPT_BYTES);
-        std::memcpy(reply.data() + old_sz + STREAM_RECEIPT_BYTES, sig.data(), 64);
+        std::memcpy(reply.data() + old_sz + STREAM_RECEIPT_BYTES, sig.data(), sig.size());
     }
 
     return has_reply;

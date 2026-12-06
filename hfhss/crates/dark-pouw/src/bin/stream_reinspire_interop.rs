@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Executable cross-language Rust <-> C++ `StreamReinsPIRe` & signed `WorkerReceipt`
-//! byte-for-byte interoperability verifier.
+//! Executable cross-language Rust <-> C++ `StreamReinsPIRe` & signed Ed448 `WorkerReceipt`
+//! byte-for-byte interoperability verifier, plus a strict Ed448 verdict-parity corpus
+//! (`dregg_id::ed448` against the C++ `ed448_verify_strict`).
 //!
 //! Usage:
 //!   stream_reinspire_interop --cpp-bin /path/to/llama-dark-pouw-test-stream [--gpu] [--everyday80]
@@ -13,6 +14,7 @@ use dark_pouw::stream_reinspire::{
     StreamSession, WorkerReceipt, YColOpening, Q_STREAM, WORKER_RECEIPT_WIRE_BYTES,
 };
 use dark_pouw::xof::{Digest, SeedSource};
+use dregg_id::ed448::{self, Ed448Signature, Ed448SigningKey, Ed448VerifyingKey};
 use sha2::{Digest as Sha2Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -98,7 +100,7 @@ fn run_forward_case(
     let query_bytes = query.to_bytes();
     assert_eq!(StreamQuery::from_bytes(&query_bytes).unwrap().b, query.b);
 
-    let worker_seed = [0x5Au8; 32];
+    let worker_seed = [0x5Au8; ed448::SECRET_KEY_LEN];
     let manifest_root = [0xA5u8; 32];
     let seq = 42u64;
     let open_col = (n_cols as u32 / 2).min(n_cols as u32 - 1);
@@ -193,7 +195,7 @@ fn run_forward_case(
         assert!(cpp_resp == rust_resp, "{label}: C++ StreamResponse differs from Rust StreamResponse");
     }
 
-    // 3. Verify C++ Ed25519 WorkerReceipt with Rust ed25519-dalek::verify_strict + SHA-256 bindings!
+    // 3. Verify the C++ Ed448 WorkerReceipt with dregg_id strict Ed448 + SHA-256 bindings.
     let rc = WorkerReceipt::from_bytes(receipt_bytes).expect("decode C++ WorkerReceipt");
     assert_eq!(rc.manifest_root, manifest_root, "{label}: receipt manifest_root");
     assert_eq!(rc.layer_idx, layer, "{label}: receipt layer_idx");
@@ -202,13 +204,14 @@ fn run_forward_case(
     let expected_b_sha: [u8; 32] = Sha256::digest(resp_bytes).into();
     assert_eq!(rc.query_sha256, expected_q_sha, "{label}: receipt query_sha256");
     assert_eq!(rc.b_star_sha256, expected_b_sha, "{label}: receipt b_star_sha256");
-    assert!(rc.verify_strict(), "{label}: Rust ed25519-dalek::verify_strict rejected C++ WorkerReceipt!");
+    assert!(rc.verify_strict(), "{label}: dregg_id strict Ed448 rejected the C++ WorkerReceipt");
 
-    // Check deterministic pubkey & signature match Rust ed25519-dalek signer byte-for-byte!
+    // Ed448 is deterministic: the C++ key and signature equal the dregg_id signer byte for byte.
     let mut rust_signed = rc;
     rust_signed.sign_with_seed(&worker_seed);
-    assert_eq!(rc.worker_pubkey, rust_signed.worker_pubkey, "{label}: Ed25519 pubkey mismatch C++ vs Rust");
-    assert_eq!(rc.signature, rust_signed.signature, "{label}: Ed25519 signature mismatch C++ vs Rust");
+    assert_eq!(rc.worker_pubkey, rust_signed.worker_pubkey, "{label}: Ed448 pubkey mismatch C++ vs Rust");
+    assert_eq!(rc.signature, rust_signed.signature, "{label}: Ed448 signature mismatch C++ vs Rust");
+    assert_eq!(rc.to_bytes(), rust_signed.to_bytes(), "{label}: WorkerReceipt wire mismatch C++ vs Rust");
 
     // Verify Y column Merkle opening emitted by C++!
     let opening = YColOpening {
@@ -297,7 +300,7 @@ fn run_reverse_case(
     let query_bytes = query.to_bytes();
     let resp_bytes = resp.to_bytes();
 
-    // Sign a WorkerReceipt in Rust with ed25519-dalek for C++ to verify strictly!
+    // Sign a WorkerReceipt in Rust with dregg_id Ed448 for C++ to verify strictly.
     let mut rc = WorkerReceipt {
         manifest_root: [0x3Cu8; 32],
         layer_idx: layer,
@@ -305,10 +308,10 @@ fn run_reverse_case(
         b_star_sha256: Sha256::digest(&resp_bytes).into(),
         y_col_merkle_root: y_col_merkle_root(rows, n_cols, &server.scan(&iw, &query).unwrap()),
         seq: 99,
-        worker_pubkey: [0; 32],
-        signature: [0; 64],
+        worker_pubkey: [0; ed448::PUBLIC_KEY_LEN],
+        signature: [0; ed448::SIGNATURE_LEN],
     };
-    rc.sign_with_seed(&[0xC3u8; 32]);
+    rc.sign_with_seed(&[0xC3u8; ed448::SECRET_KEY_LEN]);
     let rc_bytes = rc.to_bytes();
 
     let mut vec_buf = Vec::new();
@@ -342,6 +345,20 @@ fn run_reverse_case(
     let vec_path = tmp_dir.join(format!("rev_{label}.bin"));
     fs::write(&vec_path, &vec_buf).expect("write rev vec");
 
+    // The same vector with one signature byte flipped must be refused by the C++ strict verifier, and only there.
+    let mut bad_buf = vec_buf.clone();
+    let last = bad_buf.len() - 1;
+    bad_buf[last - 60] ^= 0x01;
+    let bad_path = tmp_dir.join(format!("rev_{label}_badsig.bin"));
+    fs::write(&bad_path, &bad_buf).expect("write tampered rev vec");
+    let bad = Command::new(cpp_bin).arg("--interop-client-check").arg(&bad_path).output().expect("spawn cpp binary");
+    assert!(!bad.status.success(), "{label}: C++ accepted a WorkerReceipt with a flipped signature byte");
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("ed448_verify_strict rejected Rust-signed WorkerReceipt"),
+        "{label}: C++ refused the tampered vector for another reason: {}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+
     let out = Command::new(cpp_bin)
         .arg("--interop-client-check")
         .arg(&vec_path)
@@ -355,7 +372,123 @@ fn run_reverse_case(
         );
     }
     println!(
-        "[interop PASS] reverse {label}: C++ client KSK/Query/Sketch/Decrypt & Ed25519 verify_strict == Rust byte-for-byte!"
+        "[interop PASS] reverse {label}: C++ client KSK/Query/Sketch/Decrypt & Ed448 verify_strict == Rust byte-for-byte!"
+    );
+}
+
+/// Adds `L` to the 57-byte scalar `S` of a signature (`S + L < 2^447`).
+fn add_l(sig: &mut [u8; ed448::SIGNATURE_LEN]) {
+    const L_LE: [u8; 57] = [
+        0xf3, 0x44, 0x58, 0xab, 0x92, 0xc2, 0x78, 0x23, 0x55, 0x8f, 0xc5, 0x8d, 0x72, 0xc2, 0x6c, 0x21, 0x90, 0x36, 0xd6,
+        0xae, 0x49, 0xdb, 0x4e, 0xc4, 0xe9, 0x23, 0xca, 0x7c, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x3f, 0x00,
+    ];
+    let mut carry = 0u16;
+    for i in 0..57 {
+        let v = sig[57 + i] as u16 + L_LE[i] as u16 + carry;
+        sig[57 + i] = v as u8;
+        carry = v >> 8;
+    }
+}
+
+/// Strict Ed448 verdict parity: a corpus of honest and mutated `(pk, sig, msg)` triples, each with the
+/// `dregg_id` verdict, is checked by the C++ binary, which fails on any differing verdict. C++ signatures of
+/// the same messages must also equal the `dregg_id` ones byte for byte.
+fn run_ed448_parity(cpp_bin: &Path, tmp_dir: &Path, rng: &mut SplitMix64) {
+    const P_ENC: [u8; 57] = {
+        let mut b = [0xffu8; 57];
+        b[28] = 0xfe;
+        b[56] = 0;
+        b
+    };
+    let small_order: [[u8; 57]; 4] = {
+        let mut id = [0u8; 57];
+        id[0] = 1;
+        let mut neg1 = P_ENC;
+        neg1[0] = 0xfe;
+        let mut x1 = [0u8; 57];
+        x1[56] = 0x80;
+        [id, neg1, x1, [0u8; 57]]
+    };
+    let mut corpus = Vec::new();
+    let (mut total, mut accepted) = (0usize, 0usize);
+    let mut push = |pk: &[u8; 57], sig: &[u8; 114], msg: &[u8]| {
+        let ok = Ed448VerifyingKey::from_bytes(*pk)
+            .and_then(|vk| vk.verify_strict(msg, &Ed448Signature(*sig)))
+            .is_ok();
+        corpus.push(ok as u8);
+        corpus.extend_from_slice(pk);
+        corpus.extend_from_slice(sig);
+        corpus.extend_from_slice(&(msg.len() as u32).to_le_bytes());
+        corpus.extend_from_slice(msg);
+        total += 1;
+        accepted += ok as usize;
+    };
+    for case in 0..24usize {
+        let mut seed = [0u8; ed448::SECRET_KEY_LEN];
+        seed.iter_mut().for_each(|b| *b = rng.next_u64() as u8);
+        let msg: Vec<u8> = (0..(case * 37) % 300).map(|_| rng.next_u64() as u8).collect();
+        let sk = Ed448SigningKey::from_seed(seed);
+        let pk = sk.verifying_key().0;
+        let sig = sk.sign(&msg).0;
+
+        // C++ derives the same key and the same deterministic signature.
+        let seed_hex: String = seed.iter().map(|b| format!("{b:02x}")).collect();
+        let msg_hex: String = msg.iter().map(|b| format!("{b:02x}")).collect();
+        let out = Command::new(cpp_bin).arg("--ed448-sign").arg(&seed_hex).arg(&msg_hex).output().expect("spawn cpp binary");
+        assert!(out.status.success(), "C++ --ed448-sign failed: {}", String::from_utf8_lossy(&out.stderr));
+        let want: String = format!(
+            "{} {}\n",
+            pk.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            sig.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want, "case {case}: C++ Ed448 key/signature != dregg_id");
+
+        push(&pk, &sig, &msg);
+        let mut bad = sig;
+        bad[(case * 13) % 114] ^= 1 << (case % 8);
+        push(&pk, &bad, &msg);
+        let mut s_plus_l = sig;
+        add_l(&mut s_plus_l);
+        push(&pk, &s_plus_l, &msg);
+        let mut top = sig;
+        top[113] = 1;
+        push(&pk, &top, &msg);
+        let mut bad_pk = pk;
+        bad_pk[case % 56] ^= 0x04;
+        push(&bad_pk, &sig, &msg);
+        let mut stray = pk;
+        stray[56] |= 1 << (case % 7);
+        push(&stray, &sig, &msg);
+        let t = small_order[case % 4];
+        push(&t, &sig, &msg);
+        let mut r_small = sig;
+        r_small[..57].copy_from_slice(&t);
+        push(&pk, &r_small, &msg);
+        push(&P_ENC, &sig, &msg);
+        let mut r_noncanon = sig;
+        r_noncanon[..57].copy_from_slice(&P_ENC);
+        push(&pk, &r_noncanon, &msg);
+        let mut random_r = sig;
+        random_r[..56].iter_mut().for_each(|b| *b = rng.next_u64() as u8);
+        push(&pk, &random_r, &msg);
+        let mut other_msg = msg.clone();
+        other_msg.push(case as u8);
+        push(&pk, &sig, &other_msg);
+    }
+    let path = tmp_dir.join("ed448_corpus.bin");
+    fs::write(&path, &corpus).expect("write corpus");
+    let out = Command::new(cpp_bin).arg("--ed448-corpus").arg(&path).output().expect("spawn cpp binary");
+    assert!(
+        out.status.success(),
+        "C++ strict Ed448 verdicts differ from dregg_id:\n{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(accepted > 0 && accepted < total);
+    println!(
+        "[interop PASS] Ed448 parity: 24 C++ keys/signatures == dregg_id byte-for-byte; {total} strict verdicts equal ({accepted} accept); C++ says: {}",
+        String::from_utf8_lossy(&out.stdout).trim()
     );
 }
 
@@ -382,6 +515,8 @@ fn main() {
     fs::create_dir_all(&tmp_dir).expect("mkdir tmp");
 
     let mut rng = SplitMix64(0x2026_1205_0000_0003);
+
+    run_ed448_parity(&cpp_bin, &tmp_dir, &mut rng);
 
     // 1. Small ring (n=32, ragged K/N, multi-row): forward (CPU) + reverse
     let p32 = StreamParams::insecure_test(32);

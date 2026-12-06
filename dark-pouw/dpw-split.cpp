@@ -816,7 +816,7 @@ bool miner_service::handle(uint32_t type, const bytes & payload, uint32_t & repl
         case MSG_HELLO:
             if (in.u32() != WIRE_VERSION) err = "wire version mismatch";
             out.str(m->backend);
-            out.dig(m->identity->pubkey);
+            out.pk(m->identity->pubkey);
             out.dig(m->opt.has_manifest_root ? m->opt.manifest_root : digest{});
             break;
         case MSG_REGISTER: {
@@ -835,7 +835,7 @@ bool miner_service::handle(uint32_t type, const bytes & payload, uint32_t & repl
         case MSG_STREAM_QUERY: err = m->do_stream_query(payload, in, out); break;
         case MSG_OPEN_Y_COL: err = m->do_open_y_col(in, out); break;
         case MSG_RECEIPT_INFO:
-            out.dig(m->identity->pubkey);
+            out.pk(m->identity->pubkey);
             out.u8(m->opt.has_manifest_root ? 1 : 0);
             out.dig(m->opt.manifest_root);
             out.u64(m->seq_counter->load(std::memory_order_relaxed));

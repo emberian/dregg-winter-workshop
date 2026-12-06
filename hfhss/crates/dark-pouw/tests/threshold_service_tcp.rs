@@ -9,7 +9,7 @@ mod fixture;
 
 use dark_pouw::bonsai_ternary_pouw::SAMPLE_CAP5;
 use dark_pouw::threshold_decrypt::ThresholdDecryptError as Error;
-use dark_pouw::threshold_service::{Endpoint, Q5Product, ThresholdClient};
+use dark_pouw::threshold_service::{Endpoint, IdentityKey, IdentitySeed, Q5Product, ThresholdClient};
 use dark_pouw::xof::Digest;
 use fixture::{Batch, Dealer};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -27,8 +27,8 @@ struct Cluster {
     dir: PathBuf,
     ports: [u16; 3],
     daemons: Vec<Child>,
-    owner_seed: Digest,
-    custodian_keys: [Digest; 3],
+    owner_seed: IdentitySeed,
+    custodian_keys: [IdentityKey; 3],
 }
 
 fn write_private(path: &Path, bytes: &[u8]) {
@@ -36,12 +36,17 @@ fn write_private(path: &Path, bytes: &[u8]) {
     file.write_all(bytes).unwrap();
 }
 
+/// A 57-byte Ed448 seed or key from its JSON byte array.
+fn bytes57(json: &[u8]) -> [u8; 57] {
+    serde_json::from_slice::<Vec<u8>>(json).unwrap().try_into().unwrap()
+}
+
 /// Create an identity with the daemon's own helper and return its verifying key.
-fn identity(path: &Path) -> Digest {
+fn identity(path: &Path) -> IdentityKey {
     let out = Command::new(DAEMON).arg("--threshold-identity").arg(path).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
-    serde_json::from_slice(&out.stdout).unwrap()
+    bytes57(&out.stdout)
 }
 
 impl Cluster {
@@ -54,17 +59,17 @@ impl Cluster {
         let ports: [u16; 3] = std::array::from_fn(|_| {
             std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
         });
-        let custodian_keys: [Digest; 3] = std::array::from_fn(|id| identity(&dir.join(format!("identity-{id}.json"))));
+        let custodian_keys: [IdentityKey; 3] = std::array::from_fn(|id| identity(&dir.join(format!("identity-{id}.json"))));
         let owner_key = identity(&dir.join("identity-owner.json"));
-        let owner_seed = serde_json::from_slice(&std::fs::read(dir.join("identity-owner.json")).unwrap()).unwrap();
+        let owner_seed = bytes57(&std::fs::read(dir.join("identity-owner.json")).unwrap());
         for id in 0..3 {
             let config = serde_json::json!({
                 "custodian": id,
                 "listen": format!("tcp://127.0.0.1:{}", ports[id]),
                 "peers": ports.map(|port| format!("tcp://127.0.0.1:{port}")),
                 "identity": dir.join(format!("identity-{id}.json")),
-                "custodian_keys": custodian_keys,
-                "owner_key": owner_key,
+                "custodian_keys": custodian_keys.map(|key| key.to_vec()),
+                "owner_key": owner_key.to_vec(),
                 "pair_keys": dealer.pair_keys[id],
                 "key_id": dealer.key_id,
                 "weights": dir.join("weights.q5w"),
@@ -109,7 +114,7 @@ impl Cluster {
         self.client_as(&self.owner_seed)
     }
 
-    fn client_as(&self, seed: &Digest) -> ThresholdClient {
+    fn client_as(&self, seed: &IdentitySeed) -> ThresholdClient {
         let endpoints = self.ports.map(|port| Endpoint::Tcp(format!("127.0.0.1:{port}")));
         ThresholdClient::new(seed, endpoints, &self.custodian_keys).unwrap()
     }
@@ -171,7 +176,7 @@ fn tcp_custodians_decrypt_exactly_and_reject_before_spending_state() {
         assert!(reply.is_empty(), "nothing is sent before authentication");
     }
     // A client with another identity is refused in the handshake.
-    let stranger = cluster.client_as(&[0x5a; 32]);
+    let stranger = cluster.client_as(&[0x5a; 57]);
     assert!(matches!(stranger.decrypt(&first.job, &first.product), Err(Error::Transport(_))));
 
     // A tampered product is rejected by every custodian before the nonce or a row is spent.
