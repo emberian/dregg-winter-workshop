@@ -191,7 +191,7 @@ fn plain_mode_reveals_the_block_and_zero_knowledge_mode_hides_it() {
     co.fill(&s.layout, &w1, &mut data1, &mut rng);
     let masks: Vec<Char2Mask> = ZkCoProver::mask_degrees(&co, &s.layout).iter().map(|d| Char2Mask::random(d, || ext(&mut rng))).collect();
     let (proof, _, _) = co
-        .prove_zk(&ZkBits { layout: &s.layout, words: &data1 }, &masks, &mut rng, &mut BinTranscript::new(STATEMENT))
+        .prove_zk(&ZkBits::new(&s.layout, &data1, &[]), &masks, &mut rng, &mut BinTranscript::new(STATEMENT))
         .unwrap();
     let (claims, _) = co.verify_zk(&s.layout, &proof, &mut BinTranscript::new(STATEMENT)).unwrap();
     let (rho, _, rho2) = co.replay_points(&s.layout, &proof, &mut BinTranscript::new(STATEMENT)).unwrap();
