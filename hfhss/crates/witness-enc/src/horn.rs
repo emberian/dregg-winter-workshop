@@ -187,8 +187,8 @@ pub fn encode_secret(width: usize, facts: &[Fact]) -> Vec<u8> {
     let mut v = vec![];
     for (rel, args) in facts {
         v.extend(rel.to_be_bytes());
-        for j in 0..width {
-            v.extend(args[j].to_be_bytes());
+        for &arg in args.iter().take(width) {
+            v.extend(arg.to_be_bytes());
         }
     }
     v

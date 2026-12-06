@@ -158,7 +158,7 @@ mod imp {
             return;
         }
         pool().install(|| {
-            (0..w).into_par_iter().for_each(|i| f(i));
+            (0..w).into_par_iter().for_each(&f);
         });
     }
 

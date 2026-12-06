@@ -85,10 +85,7 @@ impl ChiGate {
     /// Verifier's `sum_{m=0..2} gamma^m sum_{(j,u)} eq(rj, j) eq(ru, u) = <wiring_vector(ej, gamma), eu>`.
     pub(crate) fn wiring_eval(ej: &[BinExt], eu: &[BinExt], gamma: BinExt) -> BinExt {
         let k = Self::wiring_vector(ej, gamma);
-        k[..STATE_BITS]
-            .iter()
-            .zip(&eu[..STATE_BITS])
-            .fold(BinExt::ZERO, |acc, (&ku, &eu_val)| acc ^ (ku * eu_val))
+        dsig_binfield::ext::dot(&k[..STATE_BITS], &eu[..STATE_BITS])
     }
 }
 

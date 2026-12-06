@@ -175,7 +175,7 @@ pub fn iv() -> Vec<Word> {
 /// SHA-256 padding of a message of `bits.len() / 8` bytes given as an MSB-first bit stream,
 /// split into blocks of 16 words.
 pub fn pad(bits: &[Lin]) -> Vec<Vec<Word>> {
-    assert!(bits.len() % 8 == 0);
+    assert!(bits.len().is_multiple_of(8));
     let len = bits.len() as u64;
     let mut s: Vec<Lin> = bits.to_vec();
     s.push(Lin::bit(true));

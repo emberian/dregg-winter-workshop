@@ -27,26 +27,27 @@ pub const TWO_ADICITY: usize = 54;
 /// remainder `r`; the result before the final conditional subtractions is in `[0, 6p)`.
 #[inline(always)]
 pub const fn reduce122(x: u128) -> u64 {
+    debug_assert!(x < (1u128 << 122));
     let lo = x as u64;
     let c0 = lo & MASK54;
     let c1 = (lo >> 54) & 0x7f;
     let u = (x >> 61) as u64;
-    let s = u + c1;
-    let t1 = s + (s >> 7);
-    let t2 = t1 + (t1 >> 14);
-    let t3 = t2 + (t2 >> 28);
-    let q_sub = (t3 + (t3 >> 56)) >> 7;
-    let q = u + q_sub;
-    let r = s + q_sub - (q_sub << 7);
-    let mut z = (r << 54) + c0 + TWO_P - q;
+    let s = u.wrapping_add(c1);
+    let t1 = s.wrapping_add(s >> 7);
+    let t2 = t1.wrapping_add(t1 >> 14);
+    let t3 = t2.wrapping_add(t2 >> 28);
+    let q_sub = t3.wrapping_add(t3 >> 56) >> 7;
+    let q = u.wrapping_add(q_sub);
+    let r = s.wrapping_add(q_sub).wrapping_sub(q_sub << 7);
+    let mut z = (r << 54).wrapping_add(c0).wrapping_add(TWO_P).wrapping_sub(q);
     if z >= TWO_P {
-        z -= TWO_P;
+        z = z.wrapping_sub(TWO_P);
     }
     if z >= TWO_P {
-        z -= TWO_P;
+        z = z.wrapping_sub(TWO_P);
     }
     if z >= P {
-        z -= P;
+        z = z.wrapping_sub(P);
     }
     z
 }
@@ -55,7 +56,7 @@ pub const fn reduce122(x: u128) -> u64 {
 #[inline(always)]
 pub const fn reduce128(x: u128) -> u64 {
     let h = x >> 61;
-    reduce122((x & MASK61 as u128) + (h << 54) - h)
+    reduce122((x & MASK61 as u128).wrapping_add(h << 54).wrapping_sub(h))
 }
 
 /// An element of `F_p`, canonical.
@@ -95,18 +96,22 @@ impl Fp {
 
     #[inline(always)]
     pub const fn add_c(self, rhs: Self) -> Self {
-        let s = self.0 + rhs.0;
-        Self(if s >= P { s - P } else { s })
+        let s = self.0.wrapping_add(rhs.0);
+        Self(if s >= P { s.wrapping_sub(P) } else { s })
     }
 
     #[inline(always)]
     pub const fn sub_c(self, rhs: Self) -> Self {
-        Self(if self.0 >= rhs.0 { self.0 - rhs.0 } else { self.0 + P - rhs.0 })
+        Self(if self.0 >= rhs.0 {
+            self.0.wrapping_sub(rhs.0)
+        } else {
+            self.0.wrapping_add(P).wrapping_sub(rhs.0)
+        })
     }
 
     #[inline(always)]
     pub const fn mul_c(self, rhs: Self) -> Self {
-        Self(reduce122(self.0 as u128 * rhs.0 as u128))
+        Self(reduce122((self.0 as u128).wrapping_mul(rhs.0 as u128)))
     }
 
     pub const fn pow(self, mut e: u64) -> Self {
@@ -298,8 +303,49 @@ pub fn dot(a: &[Fp], b: &[Fp]) -> Fp {
     assert_eq!(a.len(), b.len());
     let mut total = Fp::ZERO;
     for (ca, cb) in a.chunks(64).zip(b.chunks(64)) {
-        let acc: u128 = ca.iter().zip(cb).map(|(x, y)| x.0 as u128 * y.0 as u128).sum();
+        let mut acc = 0u128;
+        for (x, y) in ca.iter().zip(cb) {
+            acc = acc.wrapping_add((x.0 as u128).wrapping_mul(y.0 as u128));
+        }
         total += Fp::from_u128(acc);
+    }
+    total
+}
+
+/// Pair products over `Fp` with one reduction per 64 pairs (`64 (p-1)^2 < 2^128`).
+pub(crate) fn pair_products_fp(a: &[Fp], b: &[Fp]) -> [Fp; 3] {
+    assert!(a.len() == b.len() && a.len().is_multiple_of(2));
+    let mut total = [Fp::ZERO; 3];
+    for (ca, cb) in a.chunks(128).zip(b.chunks(128)) {
+        let (mut s0, mut s1, mut s2) = (0u128, 0u128, 0u128);
+        for (p, q) in ca.chunks_exact(2).zip(cb.chunks_exact(2)) {
+            s0 = s0.wrapping_add((p[0].0 as u128).wrapping_mul(q[0].0 as u128));
+            s1 = s1.wrapping_add((p[1].0 as u128).wrapping_mul(q[1].0 as u128));
+            let da = p[1].sub_c(p[0]).0 as u128;
+            let db = q[1].sub_c(q[0]).0 as u128;
+            s2 = s2.wrapping_add(da.wrapping_mul(db));
+        }
+        total[0] += Fp::from_u128(s0);
+        total[1] += Fp::from_u128(s1);
+        total[2] += Fp::from_u128(s2);
+    }
+    total
+}
+
+/// `[sum a_{2j} b_{2j}, sum (a_{2j+1} - a_{2j}) (b_{2j+1} - b_{2j})]` over `Fp`.
+pub(crate) fn pair_products_c02_fp(a: &[Fp], b: &[Fp]) -> [Fp; 2] {
+    assert!(a.len() == b.len() && a.len().is_multiple_of(2));
+    let mut total = [Fp::ZERO; 2];
+    for (ca, cb) in a.chunks(128).zip(b.chunks(128)) {
+        let (mut s0, mut s2) = (0u128, 0u128);
+        for (p, q) in ca.chunks_exact(2).zip(cb.chunks_exact(2)) {
+            s0 = s0.wrapping_add((p[0].0 as u128).wrapping_mul(q[0].0 as u128));
+            let da = p[1].sub_c(p[0]).0 as u128;
+            let db = q[1].sub_c(q[0]).0 as u128;
+            s2 = s2.wrapping_add(da.wrapping_mul(db));
+        }
+        total[0] += Fp::from_u128(s0);
+        total[1] += Fp::from_u128(s2);
     }
     total
 }

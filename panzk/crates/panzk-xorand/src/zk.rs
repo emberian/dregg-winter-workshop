@@ -254,10 +254,82 @@ fn poly2_mul(a: u8, b: u8) -> u8 {
     (0..8).filter(|&i| (a >> i) & 1 == 1).fold(0, |acc, i| acc ^ (b << i))
 }
 
+/// Specialized parallel round evaluator for `XorAndZkCo`'s degree-4 outer sumcheck
+/// `g(X) = sum_j v0(X) * v1(X) * (v2(X) * v3(X) + v4(X))` at nodes `[0, 2, 3, 4]` (`0, X, X+1, X^2`).
+fn outer_deg4_round(t0: &[BinExt], t1: &[BinExt], t2: &[BinExt], t3: &[BinExt], t4: &[BinExt]) -> [BinExt; 4] {
+    const PAIRS: usize = 1 << 9;
+    let pairs = t0.len() / 2;
+    let blocks = pairs.div_ceil(PAIRS);
+    dsig_field::par::fold_range(
+        blocks,
+        2,
+        || [BinExt::ZERO; 4],
+        |[mut s0, mut s2, mut s3, mut s4], blk| {
+            let lo = blk * PAIRS;
+            let hi = (lo + PAIRS).min(pairs);
+            let len = hi - lo;
+            let mut l0 = [BinExt::ZERO; PAIRS];
+            let mut r0 = [BinExt::ZERO; PAIRS];
+            let mut l2 = [BinExt::ZERO; PAIRS];
+            let mut r2 = [BinExt::ZERO; PAIRS];
+            let mut l3 = [BinExt::ZERO; PAIRS];
+            let mut r3 = [BinExt::ZERO; PAIRS];
+            let mut l4 = [BinExt::ZERO; PAIRS];
+            let mut r4 = [BinExt::ZERO; PAIRS];
+            for (k, j) in (lo..hi).enumerate() {
+                let (a0, a1) = (t0[2 * j], t0[2 * j + 1]);
+                let (b0, b1) = (t1[2 * j], t1[2 * j + 1]);
+                let (c0, c1) = (t2[2 * j], t2[2 * j + 1]);
+                let (d0, d1) = (t3[2 * j], t3[2 * j + 1]);
+                let (e0, e1) = (t4[2 * j], t4[2 * j + 1]);
+                let (da, db, dc, dd, de) = (a0 ^ a1, b0 ^ b1, c0 ^ c1, d0 ^ d1, e0 ^ e1);
+
+                // Node 0
+                l0[k] = a0 * b0;
+                r0[k] = (c0 * d0) ^ e0;
+
+                // Node 2 (X)
+                let (ax, bx, cx, dx, ex) = (da.mul_x(), db.mul_x(), dc.mul_x(), dd.mul_x(), de.mul_x());
+                let (a_2, b_2, c_2, d_2, e_2) = (a0 ^ ax, b0 ^ bx, c0 ^ cx, d0 ^ dx, e0 ^ ex);
+                l2[k] = a_2 * b_2;
+                r2[k] = (c_2 * d_2) ^ e_2;
+
+                // Node 3 (X + 1)
+                let (a_3, b_3, c_3, d_3, e_3) = (a_2 ^ da, b_2 ^ db, c_2 ^ dc, d_2 ^ dd, e_2 ^ de);
+                l3[k] = a_3 * b_3;
+                r3[k] = (c_3 * d_3) ^ e_3;
+
+                // Node 4 (X^2)
+                let (a_4, b_4, c_4, d_4, e_4) = (a0 ^ ax.mul_x(), b0 ^ bx.mul_x(), c0 ^ cx.mul_x(), d0 ^ dx.mul_x(), e0 ^ ex.mul_x());
+                l4[k] = a_4 * b_4;
+                r4[k] = (c_4 * d_4) ^ e_4;
+            }
+            s0 ^= dsig_binfield::ext::dot(&l0[..len], &r0[..len]);
+            s2 ^= dsig_binfield::ext::dot(&l2[..len], &r2[..len]);
+            s3 ^= dsig_binfield::ext::dot(&l3[..len], &r3[..len]);
+            s4 ^= dsig_binfield::ext::dot(&l4[..len], &r4[..len]);
+            [s0, s2, s3, s4]
+        },
+        |[a0, a2, a3, a4], [b0, b2, b3, b4]| [a0 ^ b0, a2 ^ b2, a3 ^ b3, a4 ^ b4],
+    )
+}
+
 impl zk_sumcheck::RoundOracle for Oracle<'_> {
     fn round_evals(&mut self, degree: usize) -> Vec<BinExt> {
         let msg = match &self.first {
             Some(first) => first.message(degree),
+            None if degree == 2 && self.tables.len() == 2 => {
+                let [c0, c2] = if self.tables[0].len() >= 1 << 12 {
+                    dsig_field::sumcheck::quadratic_message(&self.tables[0], &self.tables[1])
+                } else {
+                    dsig_binfield::ext::pair_products_c02(&self.tables[0], &self.tables[1])
+                };
+                let c1 = self.claim ^ c2;
+                vec![c0, c0 ^ (c1 ^ c2.mul_x()).mul_x()]
+            }
+            None if degree == 4 && self.tables.len() == 5 => {
+                outer_deg4_round(&self.tables[0], &self.tables[1], &self.tables[2], &self.tables[3], &self.tables[4]).to_vec()
+            }
             None => dsig_field::sumcheck::multivariate_message(&self.tables, degree, &|v: &[BinExt]| (self.f)(v)),
         };
         let mut full = vec![msg[0], self.claim + msg[0]];
@@ -315,7 +387,7 @@ impl<'a> XorAndZkCo<'a> {
     }
 
     fn bind(&self, layout: &Layout, t: &mut BinTranscript) -> Result<Vec<BinExt>, XorAndError> {
-        if layout.segment(self.seg).vars != self.shape.vars {
+        if layout.segments().get(self.seg.0).is_none_or(|s| s.vars != self.shape.vars) {
             return Err(XorAndError::Segment);
         }
         t.absorb(LABEL_ZK, self.circuit.digest());
@@ -384,8 +456,8 @@ impl<'a> XorAndZkCo<'a> {
                 let ek = e[self.shape.r0 + j];
                 for slot in 0..3 {
                     let i = self.shape.r(slot, j);
-                    if (lo..hi).contains(&i) {
-                        acc[i - lo][slot] += ek;
+                    if let Some(entry) = i.checked_sub(lo).and_then(|d| acc.get_mut(d)) {
+                        entry[slot] += ek;
                     }
                 }
             }
@@ -401,13 +473,34 @@ impl<'a> XorAndZkCo<'a> {
 
     /// `W~(rho')` from `e = eq(rho, .)` and `f = eq(rho', .)`.
     fn weight_eval(&self, e: &[BinExt], f: &[BinExt], gamma: BinExt) -> BinExt {
-        let sum = |l: &Lin| l.ws.iter().fold(BinExt::ZERO, |acc, &i| acc + f[i as usize]);
-        let (mut sa, mut sb, mut sc) = (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO);
-        for (r, &ek) in self.circuit.rows.iter().zip(e) {
-            sa += ek * sum(&r.a);
-            sb += ek * sum(&r.b);
-            sc += ek * (sum(&r.c) + f[r.out as usize]);
-        }
+        const CHUNK: usize = 64;
+        let rows = &self.circuit.rows;
+        let blocks = rows.len().div_ceil(CHUNK);
+        let (mut sa, mut sb, mut sc) = dsig_field::par::fold_range(
+            blocks,
+            16,
+            || (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO),
+            |(a, b, c), blk| {
+                let lo = blk * CHUNK;
+                let hi = (lo + CHUNK).min(rows.len());
+                let len = hi - lo;
+                let mut sa_buf = [BinExt::ZERO; CHUNK];
+                let mut sb_buf = [BinExt::ZERO; CHUNK];
+                let mut sc_buf = [BinExt::ZERO; CHUNK];
+                for (idx, r) in rows[lo..hi].iter().enumerate() {
+                    sa_buf[idx] = r.a.ws.iter().fold(BinExt::ZERO, |acc, &i| acc ^ f[i as usize]);
+                    sb_buf[idx] = r.b.ws.iter().fold(BinExt::ZERO, |acc, &i| acc ^ f[i as usize]);
+                    sc_buf[idx] = r.c.ws.iter().fold(f[r.out as usize], |acc, &i| acc ^ f[i as usize]);
+                }
+                let es = &e[lo..hi];
+                (
+                    a ^ dsig_binfield::ext::dot(es, &sa_buf[..len]),
+                    b ^ dsig_binfield::ext::dot(es, &sb_buf[..len]),
+                    c ^ dsig_binfield::ext::dot(es, &sc_buf[..len]),
+                )
+            },
+            |(a0, b0, c0), (a1, b1, c1)| (a0 ^ a1, b0 ^ b1, c0 ^ c1),
+        );
         for j in 0..1usize << BLIND_VARS {
             let ek = e[self.shape.r0 + j];
             sa += ek * f[self.shape.r(0, j)];
@@ -428,7 +521,7 @@ impl<'a> XorAndZkCo<'a> {
     fn segment_words(&self, table: &ZkBits<'_>) -> Vec<u64> {
         let len = 1usize << self.shape.vars;
         let p0 = self.position(table.layout, 0);
-        if p0 % 64 == 0 && len % 64 == 0 && p0 + len <= 1 << table.layout.bit_vars() {
+        if p0.is_multiple_of(64) && len.is_multiple_of(64) && p0 + len <= 1 << table.layout.bit_vars() {
             return table.data_words[p0 / 64..(p0 + len) / 64].to_vec();
         }
         let mut words = vec![0u64; len.div_ceil(64)];
@@ -444,12 +537,14 @@ impl<'a> XorAndZkCo<'a> {
         let rows = &self.circuit.rows;
         let words = dsig_field::par::map_range(size.div_ceil(64), 16, |w| {
             let (mut a, mut b, mut c) = (0u64, 0u64, 0u64);
-            for k in 64 * w..(64 * w + 64).min(rows.len()) {
-                let r = &rows[k];
-                let sh = k - 64 * w;
-                a |= (eval_packed(&r.a, m) as u64) << sh;
-                b |= (eval_packed(&r.b, m) as u64) << sh;
-                c |= ((eval_packed(&r.c, m) ^ bit(m, r.out as usize)) as u64) << sh;
+            let lo = 64 * w;
+            if lo < rows.len() {
+                let hi = (lo + 64).min(rows.len());
+                for (sh, r) in rows[lo..hi].iter().enumerate() {
+                    a |= (eval_packed(&r.a, m) as u64) << sh;
+                    b |= (eval_packed(&r.b, m) as u64) << sh;
+                    c |= ((eval_packed(&r.c, m) ^ bit(m, r.out as usize)) as u64) << sh;
+                }
             }
             (a, b, c)
         });

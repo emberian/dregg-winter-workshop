@@ -334,7 +334,7 @@ impl<'a> ShoutZkCo<'a> {
     }
 
     fn bind(&self, layout: &Layout, t: &mut BinTranscript) -> Result<(Vec<BinExt>, Vec<BinExt>), ShoutError> {
-        if layout.segment(self.seg).vars != Self::segment_vars(self.table, self.log_n, self.base) {
+        if layout.segments().get(self.seg.0).is_none_or(|s| s.vars != Self::segment_vars(self.table, self.log_n, self.base)) {
             return Err(ShoutError::Segment);
         }
         let base_tag = match self.base {

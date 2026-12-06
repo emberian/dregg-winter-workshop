@@ -30,7 +30,7 @@
 use dsig_field::keccak::Digest;
 use dsig_field::par;
 
-use crate::ext::{BIN_EXT_BYTES, BIN_FIELD_BITS, BinExt};
+use crate::ext::{BIN_EXT_BYTES, BIN_FIELD_BITS, BinExt, dot, dot_gf64, pair_products_c02, pair_products_c02_gf64, scale_slice};
 use crate::gf64::GF2_64;
 use crate::merkle::{MerkleTree, hash_leaf_ext, hash_leaf_gf64, hash_leaves, root_from_opening};
 use crate::poly::{StreamingEq, eq_table, fold, fold_gf64, mobius_gf64};
@@ -520,10 +520,119 @@ impl PhiLut {
     }
 }
 
-/// Verifier's `O(word_vars)` evaluation of `W~(r_prime) = sum_y eq(r_prime, y) phi_alpha(eq(z_hi, y) * weight)`
-/// via the factored rank-1 tensor product in `E (x)_{F_2} E`.
-fn eval_ring_weight_single(r_prime: &[BinExt], z_hi: &[BinExt], weight: BinExt, pows: &[BinExt; 320]) -> BinExt {
-    ring_tensor(r_prime, z_hi, weight).iter().zip(pows).fold(BinExt::ZERO, |s, (&a, &p)| s ^ (a * p))
+/// Precomputed Frobenius tables for the trace-dual basis of `GF(2^64)[Y]/(Y^5 + Y^2 + 1)` over `F_2`:
+/// - `dual_x_frob[a][u] = dual_X(u)^{2^a}` (`0 <= a, u < 64`) in `GF(2^64)`.
+/// - `dual_y_frob[b][v] = dual_Y(v)^{2^b}` (`0 <= b, v < 5`) in `F_2[Y]/(Y^5 + Y^2 + 1)`, stored as 5-bit masks.
+struct DualFrobTables {
+    dual_x_frob: [[GF2_64; 64]; 64],
+    dual_y_frob: [[u8; 5]; 5],
+}
+
+fn dual_frob_tables() -> &'static DualFrobTables {
+    static TAB: std::sync::OnceLock<DualFrobTables> = std::sync::OnceLock::new();
+    TAB.get_or_init(|| {
+        let mut dual_x_frob = [[GF2_64::ZERO; 64]; 64];
+        dual_x_frob[0] = *crate::gf64::dual_basis();
+        for a in 1..64 {
+            for u in 0..64 {
+                dual_x_frob[a][u] = dual_x_frob[a - 1][u].square();
+            }
+        }
+        // Trace-dual basis of `{1, Y, Y^2, Y^3, Y^4}` in `F_2[Y]/(Y^5 + Y^2 + 1)`:
+        // dual_Y(0) = 1 + Y + Y^2 + Y^4, dual_Y(1) = 1 + Y^3 + Y^4, dual_Y(2) = 1 + Y^3,
+        // dual_Y(3) = Y + Y^2 + Y^4, dual_Y(4) = 1 + Y + Y^3.
+        let sq_f32 = |m: u8| -> u8 {
+            let mut out = 0u8;
+            for bit in 0..5 {
+                if (m >> bit) & 1 == 1 {
+                    out ^= match 2 * bit {
+                        0 => 0b00001,
+                        2 => 0b00100,
+                        4 => 0b10000,
+                        6 => 0b01010, // Y^6 = Y^3 + Y
+                        8 => 0b01101, // Y^8 = Y^3 + Y^2 + 1
+                        _ => unreachable!(),
+                    };
+                }
+            }
+            out
+        };
+        let mut dual_y_frob = [[0u8; 5]; 5];
+        dual_y_frob[0] = [0b10111, 0b11001, 0b01001, 0b10110, 0b01011];
+        for b in 1..5 {
+            for v in 0..5 {
+                dual_y_frob[b][v] = sq_f32(dual_y_frob[b - 1][v]);
+            }
+        }
+        DualFrobTables { dual_x_frob, dual_y_frob }
+    })
+}
+
+/// Linearized-polynomial coefficients `c[0..320]` of `phi_alpha(x) = sum_{i=0}^{319} c[i] * x^{2^i}`
+/// where `phi_alpha(gamma_k) = alpha^k`. Evaluates the Ring-Switching weight polynomial in
+/// `O(320 * word_vars)` field operations instead of the `O(320 * 160 * word_vars)` tensor expansion.
+pub(crate) struct RingFrobCoeffs([BinExt; 320]);
+
+impl RingFrobCoeffs {
+    pub(crate) fn new(pows: &[BinExt; 320]) -> Self {
+        let tab = dual_frob_tables();
+        let mut s_tab = [BinExt::ZERO; 64];
+        for a in 0..64 {
+            s_tab[a] = dot_gf64(&pows[..64], &tab.dual_x_frob[a]);
+        }
+        let a64 = [pows[0], pows[64], pows[128], pows[192], pows[256]];
+        let mut a64_y = [[BinExt::ZERO; 5]; 5];
+        for v in 0..5 {
+            let mut cur = a64[v];
+            for d in 0..5 {
+                a64_y[v][d] = cur;
+                cur = cur.mul_y();
+            }
+        }
+        let mut t_tab = [BinExt::ZERO; 5];
+        for b in 0..5 {
+            let mut acc = BinExt::ZERO;
+            for v in 0..5 {
+                let mask = tab.dual_y_frob[b][v];
+                for d in 0..5 {
+                    if (mask >> d) & 1 == 1 {
+                        acc ^= a64_y[v][d];
+                    }
+                }
+            }
+            t_tab[b] = acc;
+        }
+        let mut coeffs = [BinExt::ZERO; 320];
+        for i in 0..320 {
+            coeffs[i] = t_tab[i % 5] * s_tab[i % 64];
+        }
+        Self(coeffs)
+    }
+
+    /// Evaluate `sum_y eq(r_prime, y) * phi_alpha(eq(z_hi, y) * weight)` in characteristic 2:
+    /// `= sum_{i=0}^{319} c[i] * weight^{2^i} * prod_t (1 + r_prime[t] + z_hi[t]^{2^i})`.
+    pub(crate) fn eval(&self, r_prime: &[BinExt], z_hi: &[BinExt], weight: BinExt) -> BinExt {
+        assert_eq!(r_prime.len(), z_hi.len());
+        if weight == BinExt::ZERO {
+            return BinExt::ZERO;
+        }
+        let one_plus_r: Vec<BinExt> = r_prime.iter().map(|&r| BinExt::ONE ^ r).collect();
+        let mut z_cur = z_hi.to_vec();
+        let mut w_cur = weight;
+        let mut prods = [BinExt::ZERO; 320];
+        for slot in &mut prods {
+            let mut p = w_cur;
+            for (&or, &zc) in one_plus_r.iter().zip(&z_cur) {
+                p *= or ^ zc;
+            }
+            *slot = p;
+            w_cur = w_cur.square();
+            for zc in &mut z_cur {
+                *zc = zc.square();
+            }
+        }
+        dot(&self.0, &prods)
+    }
 }
 
 /// `sum_y eq(r_prime, y) (x) (eq(z_hi, y) * weight)` in `E (x)_{F_2} E`, as its left coefficients
@@ -543,21 +652,26 @@ pub(crate) fn ring_tensor(r_prime: &[BinExt], z_hi: &[BinExt], weight: BinExt) -
         // `sum_k ((1 + r) acc[k]) (x) gamma_k + acc[k] (x) (gamma_k z)`.
         let a0 = BinExt::ONE ^ rp;
         let mut next = [BinExt::ZERO; 320];
-        for k in 0..320 {
-            let left = acc[k];
-            if left == BinExt::ZERO {
-                continue;
-            }
-            next[k] ^= a0 * left;
-            let gz = BinExt::basis(k) * zh;
-            for (limb_idx, limb) in gz.0.iter().enumerate() {
-                let mut bits = limb.0;
-                while bits != 0 {
-                    let b = bits.trailing_zeros() as usize;
-                    next[64 * limb_idx + b] ^= left;
-                    bits &= bits - 1;
+        scale_slice(a0, &acc, &mut next);
+        let mut base_y = zh;
+        for d in 0..5 {
+            let mut gz = base_y;
+            let off = 64 * d;
+            for b in 0..64 {
+                let left = acc[off + b];
+                if left != BinExt::ZERO {
+                    for (limb_idx, limb) in gz.0.iter().enumerate() {
+                        let mut bits = limb.0;
+                        while bits != 0 {
+                            let bit = bits.trailing_zeros() as usize;
+                            next[64 * limb_idx + bit] ^= left;
+                            bits &= bits - 1;
+                        }
+                    }
                 }
+                gz = gz.mul_x();
             }
+            base_y = base_y.mul_y();
         }
         acc = next;
     }
@@ -598,18 +712,23 @@ fn prove_product_sumcheck_gf64(
     let mut msgs = Vec::with_capacity(rounds);
     let mut point = Vec::with_capacity(rounds);
 
-    // Round 0: `p_words` is in `GF2_64`.
-    let (c0_0, c2_0) = par::fold_range(
-        p_words.len() / 2,
-        1 << 12,
-        || (BinExt::ZERO, BinExt::ZERO),
-        |(a0, a2), j| {
-            let (p0, p1) = (p_words[2 * j], p_words[2 * j + 1]);
-            let (w0, w1) = (w_table[2 * j], w_table[2 * j + 1]);
-            (a0 ^ w0.mul_gf64(p0), a2 ^ (w0 ^ w1).mul_gf64(p0 ^ p1))
-        },
-        |(x0, x2), (y0, y2)| (x0 ^ y0, x2 ^ y2),
-    );
+    // Round 0: `p_words` is in `GF2_64` (lazy SIMD `pair_products_c02_gf64`).
+    const SC_PAIRS: usize = 1 << 11;
+    let [c0_0, c2_0] = {
+        let blocks = (p_words.len() / 2).div_ceil(SC_PAIRS);
+        par::fold_range(
+            blocks,
+            2,
+            || [BinExt::ZERO; 2],
+            |[a0, a2], b| {
+                let lo = 2 * SC_PAIRS * b;
+                let hi = (lo + 2 * SC_PAIRS).min(p_words.len());
+                let [p0, p2] = pair_products_c02_gf64(&w_table[lo..hi], &p_words[lo..hi]);
+                [a0 ^ p0, a2 ^ p2]
+            },
+            |[x0, x2], [y0, y2]| [x0 ^ y0, x2 ^ y2],
+        )
+    };
     let c1_0 = claim ^ c2_0;
     t.absorb_ext(b"binpcs/sumcheck", &[c0_0, c2_0]);
     let r0 = t.challenge_ext();
@@ -620,17 +739,21 @@ fn prove_product_sumcheck_gf64(
     w_table = fold(&w_table, r0);
 
     for _ in 1..rounds {
-        let (c0, c2) = par::fold_range(
-            p_cur.len() / 2,
-            1 << 12,
-            || (BinExt::ZERO, BinExt::ZERO),
-            |(a0, a2), j| {
-                let (p0, p1) = (p_cur[2 * j], p_cur[2 * j + 1]);
-                let (w0, w1) = (w_table[2 * j], w_table[2 * j + 1]);
-                (a0 ^ (p0 * w0), a2 ^ ((p0 ^ p1) * (w0 ^ w1)))
-            },
-            |(x0, x2), (y0, y2)| (x0 ^ y0, x2 ^ y2),
-        );
+        let [c0, c2] = {
+            let blocks = (p_cur.len() / 2).div_ceil(SC_PAIRS);
+            par::fold_range(
+                blocks,
+                2,
+                || [BinExt::ZERO; 2],
+                |[a0, a2], b| {
+                    let lo = 2 * SC_PAIRS * b;
+                    let hi = (lo + 2 * SC_PAIRS).min(p_cur.len());
+                    let [p0, p2] = pair_products_c02(&p_cur[lo..hi], &w_table[lo..hi]);
+                    [a0 ^ p0, a2 ^ p2]
+                },
+                |[x0, x2], [y0, y2]| [x0 ^ y0, x2 ^ y2],
+            )
+        };
         let c1 = claim ^ c2;
         t.absorb_ext(b"binpcs/sumcheck", &[c0, c2]);
         let r = t.challenge_ext();
@@ -794,31 +917,51 @@ pub fn open(
     for (stage_idx, &k_fold) in params.fold_schedule.iter().enumerate() {
         for _ in 0..k_fold {
             let (c0, c2) = if step == 0 {
-                // `e0 = (1 ^ r_prime_0) * e_hi[j]`, `e1 = r_prime_0 * e_hi[j]`, so `e0 ^ e1 = e_hi[j]`.
-                par::fold_range(
-                    state.words.len() / 2,
-                    1 << 12,
+                // `e0 = (1 ^ r_prime_0) * e_hi[j]`, `e1 = r_prime_0 * e_hi[j]`, so
+                // `sum e0 * p0 = (1 ^ r_prime_0) * sum e_hi[j] * p0` and `sum (e0 ^ e1) * (p0 ^ p1) = sum e_hi[j] * (p0 ^ p1)`.
+                const CHUNK: usize = 1 << 11;
+                let half = state.words.len() / 2;
+                let blocks = half.div_ceil(CHUNK);
+                let (s0, c2) = par::fold_range(
+                    blocks,
+                    2,
                     || (BinExt::ZERO, BinExt::ZERO),
-                    |(a0, a2), j| {
-                        let (p0, p1) = (state.words[2 * j], state.words[2 * j + 1]);
-                        let eh = e_hyp[j];
-                        let e0 = one_plus_rp0 * eh;
-                        (a0 ^ e0.mul_gf64(p0), a2 ^ eh.mul_gf64(p0 ^ p1))
+                    |(a0, a2), b| {
+                        let lo = b * CHUNK;
+                        let hi = (lo + CHUNK).min(half);
+                        let mut p0_buf = [GF2_64::ZERO; CHUNK];
+                        let mut pd_buf = [GF2_64::ZERO; CHUNK];
+                        for (k, j) in (lo..hi).enumerate() {
+                            let w0 = state.words[2 * j];
+                            let w1 = state.words[2 * j + 1];
+                            p0_buf[k] = w0;
+                            pd_buf[k] = w0 ^ w1;
+                        }
+                        let len = hi - lo;
+                        (
+                            a0 ^ dot_gf64(&e_hyp[lo..hi], &p0_buf[..len]),
+                            a2 ^ dot_gf64(&e_hyp[lo..hi], &pd_buf[..len]),
+                        )
                     },
                     |(x0, x2), (y0, y2)| (x0 ^ y0, x2 ^ y2),
-                )
+                );
+                (one_plus_rp0 * s0, c2)
             } else {
-                par::fold_range(
-                    p_hyp.len() / 2,
-                    1 << 12,
-                    || (BinExt::ZERO, BinExt::ZERO),
-                    |(a0, a2), j| {
-                        let (p0, p1) = (p_hyp[2 * j], p_hyp[2 * j + 1]);
-                        let (e0, e1) = (e_hyp[2 * j], e_hyp[2 * j + 1]);
-                        (a0 ^ (p0 * e0), a2 ^ ((p0 ^ p1) * (e0 ^ e1)))
+                const SC_PAIRS: usize = 1 << 11;
+                let blocks = (p_hyp.len() / 2).div_ceil(SC_PAIRS);
+                let [c0, c2] = par::fold_range(
+                    blocks,
+                    2,
+                    || [BinExt::ZERO; 2],
+                    |[a0, a2], b| {
+                        let lo = 2 * SC_PAIRS * b;
+                        let hi = (lo + 2 * SC_PAIRS).min(p_hyp.len());
+                        let [p0, p2] = pair_products_c02(&p_hyp[lo..hi], &e_hyp[lo..hi]);
+                        [a0 ^ p0, a2 ^ p2]
                     },
-                    |(x0, x2), (y0, y2)| (x0 ^ y0, x2 ^ y2),
-                )
+                    |[x0, x2], [y0, y2]| [x0 ^ y0, x2 ^ y2],
+                );
+                (c0, c2)
             };
             let c1 = cur_claim ^ c2;
             t.absorb_ext(b"binpcs/fold_sc", &[c0, c2]);
@@ -979,9 +1122,10 @@ pub fn verify(
         r_prime.push(r);
     }
     t.absorb_ext(b"binpcs/p_eval", &[proof.p_eval]);
+    let frob = RingFrobCoeffs::new(&pows);
     let mut w_eval = BinExt::ZERO;
     for ((z, _), &ep) in claims.iter().zip(&eta_pows) {
-        w_eval ^= eval_ring_weight_single(&r_prime, &z[6..], ep, &pows);
+        w_eval ^= frob.eval(&r_prime, &z[6..], ep);
     }
     if sigma != proof.p_eval * w_eval {
         return Err(BinPcsError::RingSumcheck);
@@ -1221,7 +1365,10 @@ mod tests {
             let phi = PhiLut::new(&pows);
             let (er, ez) = (crate::poly::eq_table(&r), crate::poly::eq_table(&z));
             let dense = er.iter().zip(&ez).fold(BinExt::ZERO, |a, (&x, &y)| a ^ (x * phi.apply(y * weight)));
-            assert_eq!(eval_ring_weight_single(&r, &z, weight, &pows), dense, "k = {k}");
+            let frob = RingFrobCoeffs::new(&pows);
+            assert_eq!(frob.eval(&r, &z, weight), dense, "frob k = {k}");
+            let tensor_eval = dot(&ring_tensor(&r, &z, weight), &pows);
+            assert_eq!(tensor_eval, dense, "tensor k = {k}");
         }
     }
 

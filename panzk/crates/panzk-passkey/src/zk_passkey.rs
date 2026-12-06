@@ -137,6 +137,9 @@ struct LinearProdOracle {
     n: usize,
     /// `eq(r_0..r_{k-1}, x)` for the `k` rounds bound so far, `x` the low `k` bits.
     eq: Vec<BinExt>,
+    claim: BinExt,
+    last_c0: BinExt,
+    last_c2: BinExt,
     phase: LinearPhase,
 }
 
@@ -148,9 +151,17 @@ enum LinearPhase {
 }
 
 impl LinearProdOracle {
-    fn new(bits: Vec<u64>, n: usize, w: Vec<(usize, BinExt)>) -> Self {
+    fn new(bits: Vec<u64>, n: usize, w: Vec<(usize, BinExt)>, claim: BinExt) -> Self {
         debug_assert!(bits.len() << 6 >= 1 << n && w.windows(2).all(|p| p[0].0 < p[1].0));
-        Self { bits, n, eq: vec![BinExt::ONE], phase: LinearPhase::Sparse(w) }
+        Self {
+            bits,
+            n,
+            eq: vec![BinExt::ONE],
+            claim,
+            last_c0: BinExt::ZERO,
+            last_c2: BinExt::ZERO,
+            phase: LinearPhase::Sparse(w),
+        }
     }
 
     fn bound_vars(&self) -> usize {
@@ -217,12 +228,10 @@ impl RoundOracle for LinearProdOracle {
     fn round_evals(&mut self, degree: usize) -> Vec<BinExt> {
         debug_assert_eq!(degree, 2);
         self.densify_if_cheaper();
-        let (mut c0, mut c1, mut c2) = (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO);
-        match &self.phase {
-            LinearPhase::Dense { w, m } => {
-                [c0, c1, c2] = dsig_field::sumcheck::pair_products(w, m);
-            }
+        let [c0, c2] = match &self.phase {
+            LinearPhase::Dense { w, m } => dsig_field::sumcheck::quadratic_message(w, m),
             LinearPhase::Sparse(w) => {
+                let (mut s0, mut s2) = (BinExt::ZERO, BinExt::ZERO);
                 let mut i = 0;
                 while i < w.len() {
                     let pair = w[i].0 >> 1;
@@ -232,16 +241,25 @@ impl RoundOracle for LinearProdOracle {
                         i += 1;
                     }
                     let (m0, m1) = (self.folded_bit(2 * pair), self.folded_bit(2 * pair + 1));
-                    c0 ^= w0 * m0;
-                    c1 ^= w1 * m1;
-                    c2 ^= (w0 ^ w1) * (m0 ^ m1);
+                    if w0 != BinExt::ZERO && m0 != BinExt::ZERO {
+                        s0 ^= w0 * m0;
+                    }
+                    let dw = w0 ^ w1;
+                    let dm = m0 ^ m1;
+                    if dw != BinExt::ZERO && dm != BinExt::ZERO {
+                        s2 ^= dw * dm;
+                    }
                 }
+                [s0, s2]
             }
-        }
-        linear_round_evals(c0, c1, c2)
+        };
+        self.last_c0 = c0;
+        self.last_c2 = c2;
+        linear_round_evals(c0, self.claim ^ c0, c2)
     }
 
     fn bind(&mut self, r: BinExt) {
+        self.claim = self.last_c0 ^ (r * ((self.claim ^ self.last_c2) ^ (r * self.last_c2)));
         match &mut self.phase {
             LinearPhase::Dense { w, m } => {
                 *w = dsig_field::poly::fold(w, r);
@@ -257,7 +275,7 @@ impl RoundOracle for LinearProdOracle {
                         if w[i].0 & 1 == 0 { w0 = w[i].1 } else { w1 = w[i].1 }
                         i += 1;
                     }
-                    let folded = w0 ^ r * (w0 ^ w1);
+                    let folded = w0 ^ (r * (w0 ^ w1));
                     if folded != BinExt::ZERO {
                         out.push((pair, folded));
                     }
@@ -307,18 +325,13 @@ impl PasskeyLinearProof {
     }
 
     pub fn from_bytes(input: &mut &[u8]) -> Option<Self> {
-        if input.len() < 4 {
-            return None;
-        }
-        let sc_len = u32::from_le_bytes(input[..4].try_into().ok()?) as usize;
-        *input = &input[4..];
-        if input.len() < sc_len + BIN_EXT_BYTES {
-            return None;
-        }
-        let sumcheck = ZkSumcheckProof::from_bytes(&input[..sc_len])?;
-        *input = &input[sc_len..];
-        let val_bytes: [u8; BIN_EXT_BYTES] = input[..BIN_EXT_BYTES].try_into().ok()?;
-        *input = &input[BIN_EXT_BYTES..];
+        let (len_bytes, rest) = input.split_at_checked(4)?;
+        let sc_len = u32::from_le_bytes(len_bytes.try_into().ok()?) as usize;
+        let (sc_bytes, rest) = rest.split_at_checked(sc_len)?;
+        let (val_slice, rest) = rest.split_at_checked(BIN_EXT_BYTES)?;
+        let sumcheck = ZkSumcheckProof::from_bytes(sc_bytes)?;
+        let val_bytes: [u8; BIN_EXT_BYTES] = val_slice.try_into().ok()?;
+        *input = rest;
         Some(Self { sumcheck, value: BinExt::from_bytes(&val_bytes) })
     }
 }
@@ -397,7 +410,7 @@ impl ZkCoProver for PasskeyLinearCo {
         bits[..table.data_words.len()].copy_from_slice(table.data_words);
         let blind = table.blind_prefix.len().min(bits.len() - half / 64);
         bits[half / 64..half / 64 + blind].copy_from_slice(&table.blind_prefix[..blind]);
-        let mut oracle = LinearProdOracle::new(bits, n, w);
+        let mut oracle = LinearProdOracle::new(bits, n, w, target);
         let (sumcheck, rho) = zk_sumcheck::prove(target, &mut oracle, &vec![2; n], mask, LINEAR_CO_ROUND, t);
         let value = oracle.value();
         t.absorb_ext(LINEAR_CO_VALUE, &[value]);
@@ -465,32 +478,25 @@ fn write_xorand_zk_proof(p: &XorAndZkProof, out: &mut Vec<u8>) {
 }
 
 fn read_xorand_zk_proof(input: &mut &[u8]) -> Option<XorAndZkProof> {
-    if input.len() < 4 {
-        return None;
-    }
-    let ob_len = u32::from_le_bytes(input[..4].try_into().ok()?) as usize;
-    *input = &input[4..];
-    if input.len() < ob_len + 3 * BIN_EXT_BYTES + 4 {
-        return None;
-    }
-    let outer = ZkSumcheckProof::from_bytes(&input[..ob_len])?;
-    *input = &input[ob_len..];
+    let (ob_len_bytes, rest) = input.split_at_checked(4)?;
+    let ob_len = u32::from_le_bytes(ob_len_bytes.try_into().ok()?) as usize;
+    let (ob_bytes, mut rest) = rest.split_at_checked(ob_len)?;
+    let outer = ZkSumcheckProof::from_bytes(ob_bytes)?;
     let mut finals = [BinExt::ZERO; 3];
     for slot in &mut finals {
-        let arr: [u8; BIN_EXT_BYTES] = input[..BIN_EXT_BYTES].try_into().ok()?;
+        let (arr_sl, next) = rest.split_at_checked(BIN_EXT_BYTES)?;
+        let arr: [u8; BIN_EXT_BYTES] = arr_sl.try_into().ok()?;
         *slot = BinExt::from_bytes(&arr);
-        *input = &input[BIN_EXT_BYTES..];
+        rest = next;
     }
-    let ib_len = u32::from_le_bytes(input[..4].try_into().ok()?) as usize;
-    *input = &input[4..];
-    if input.len() < ib_len + BIN_EXT_BYTES {
-        return None;
-    }
-    let inner = ZkSumcheckProof::from_bytes(&input[..ib_len])?;
-    *input = &input[ib_len..];
-    let arr: [u8; BIN_EXT_BYTES] = input[..BIN_EXT_BYTES].try_into().ok()?;
-    *input = &input[BIN_EXT_BYTES..];
+    let (ib_len_bytes, rest) = rest.split_at_checked(4)?;
+    let ib_len = u32::from_le_bytes(ib_len_bytes.try_into().ok()?) as usize;
+    let (ib_bytes, rest) = rest.split_at_checked(ib_len)?;
+    let (val_sl, rest) = rest.split_at_checked(BIN_EXT_BYTES)?;
+    let inner = ZkSumcheckProof::from_bytes(ib_bytes)?;
+    let arr: [u8; BIN_EXT_BYTES] = val_sl.try_into().ok()?;
     let value = BinExt::from_bytes(&arr);
+    *input = rest;
     Some(XorAndZkProof { outer, finals, inner, value })
 }
 
@@ -604,36 +610,27 @@ impl ZkSpinePasskeyProof {
         let profile = PasskeyProfile::from_tag(bytes[4]).ok_or_else(|| err("invalid PasskeyProfile tag"))?;
         let mut rest = &bytes[5..];
         let bin_rows = read_xorand_zk_proof(&mut rest).ok_or_else(|| err("invalid XorAndZkProof"))?;
-        if rest.len() < 4 {
-            return Err(err("truncated bin_linear length"));
-        }
-        let lin_len = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
-        rest = &rest[4..];
-        if rest.len() < lin_len + 4 {
-            return Err(err("truncated bin_linear"));
-        }
-        let mut lin_sl = &rest[..lin_len];
+        let (lin_len_bytes, next) = rest.split_at_checked(4).ok_or_else(|| err("truncated bin_linear length"))?;
+        let lin_len = u32::from_le_bytes(lin_len_bytes.try_into().unwrap()) as usize;
+        let (mut lin_sl, next) = next.split_at_checked(lin_len).ok_or_else(|| err("truncated bin_linear"))?;
         let bin_linear = PasskeyLinearProof::from_bytes(&mut lin_sl).ok_or_else(|| err("invalid bin_linear"))?;
         if !lin_sl.is_empty() {
             return Err(err("trailing bytes in bin_linear"));
         }
-        rest = &rest[lin_len..];
 
-        let op_len = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
-        rest = &rest[4..];
-        if rest.len() < op_len + 16 * mac::REPS + 4 {
-            return Err(err("truncated bin_opening"));
-        }
-        let bin_opening = ZkOpening::from_bytes(&rest[..op_len]).ok_or_else(|| err("invalid ZkOpening"))?;
-        rest = &rest[op_len..];
+        let (op_len_bytes, next) = next.split_at_checked(4).ok_or_else(|| err("truncated bin_opening length"))?;
+        let op_len = u32::from_le_bytes(op_len_bytes.try_into().unwrap()) as usize;
+        let (op_sl, mut next) = next.split_at_checked(op_len).ok_or_else(|| err("truncated bin_opening"))?;
+        let bin_opening = ZkOpening::from_bytes(op_sl).ok_or_else(|| err("invalid ZkOpening"))?;
 
         let mut macs = [0u128; mac::REPS];
         for slot in &mut macs {
-            *slot = u128::from_le_bytes(rest[..16].try_into().unwrap());
-            rest = &rest[16..];
+            let (m_sl, after) = next.split_at_checked(16).ok_or_else(|| err("truncated macs"))?;
+            *slot = u128::from_le_bytes(m_sl.try_into().unwrap());
+            next = after;
         }
-        let p256_len = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
-        rest = &rest[4..];
+        let (p256_len_bytes, rest) = next.split_at_checked(4).ok_or_else(|| err("truncated p256 length"))?;
+        let p256_len = u32::from_le_bytes(p256_len_bytes.try_into().unwrap()) as usize;
         if rest.len() != p256_len {
             return Err(err("invalid p256 length or trailing bytes"));
         }
@@ -760,6 +757,9 @@ impl ZkPasskeyProof {
 // ------------------------------------------------------------------------------------------------
 
 /// Zero-knowledge passkey proof system for one WebAuthn statement shape (`cdj_len`, `prefix_len`).
+/// Extracted `(qx, qy, e)` 256-bit P-256 interface values.
+type InterfaceInputs = ([u8; 32], [u8; 32], [u8; 32]);
+
 pub struct ZkPasskeySystem {
     vole: VoleSystem,
     /// Merged circuit for the binary spine path (`vole.circuit()` + linear rows for static claims).
@@ -833,16 +833,17 @@ impl ZkPasskeySystem {
 
     /// Run `f` while another thread computes the spine circuit's transcript digest, which the
     /// binary spine absorbs only after the witness and both commitments.
-    fn with_spine_digest<R>(&self, f: impl FnOnce() -> R) -> R {
+    fn with_spine_digest<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
         if dsig_field::par::threads() <= 1 {
             return f();
         }
-        std::thread::scope(|s| {
-            s.spawn(|| {
+        dsig_field::par::join(
+            || {
                 self.spine_circuit.digest();
-            });
-            f()
-        })
+            },
+            f,
+        )
+        .1
     }
 
     /// The spine assignment from the binary half's evaluated assignment `w_base`: the spine's rows
@@ -859,7 +860,7 @@ impl ZkPasskeySystem {
     }
 
     /// Extract the 768 interface bits `(qx, qy, e)` directly from an assertion.
-    fn interface_inputs(a: &Assertion) -> Result<([u8; 32], [u8; 32], [u8; 32]), PasskeyError> {
+    fn interface_inputs(a: &Assertion) -> Result<InterfaceInputs, PasskeyError> {
         if a.auth_data.len() != AUTH_DATA_LEN || a.cose_key.len() != COSE_KEY_LEN {
             return Err(PasskeyError::Witness("assertion auth_data or cose_key has wrong length".into()));
         }
@@ -936,6 +937,7 @@ impl ZkPasskeySystem {
         self.build_linear_co_from_instance(fixed_wires, claims, shared, co, link_challenge, macs)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prove_spine_core(
         &self,
         assertion: &Assertion,
@@ -960,54 +962,32 @@ impl ZkPasskeySystem {
 
         let mut tr = BinTranscript::new(SPINE_PASSKEY_PROTOCOL);
 
-        // Phase 1: Commit binary spine (`GF(2^64)` ZK-Ligero) and Circle-P256 concurrently.
-        let (bin_res, p256_res) = if dsig_field::par::threads() <= 1 {
-            let b = ZkSpineProver::commit_with_profile(
-                self.spine_layout.clone(),
-                &words,
-                &shapes,
-                &stmt_bytes,
-                profile.bin_profile(),
-                &mut bin_rng,
-                &mut tr,
-            );
-            let p = CircleEcdsaLinked::commit_linked(
-                &qx,
-                &qy,
-                &e,
-                &assertion.sig_r,
-                &assertion.sig_s,
-                &*masks,
-                profile.circle_profile(),
-                &mut p256_rng,
-            );
-            (b, p)
-        } else {
-            std::thread::scope(|s| {
-                let bh = s.spawn(|| {
-                    ZkSpineProver::commit_with_profile(
-                        self.spine_layout.clone(),
-                        &words,
-                        &shapes,
-                        &stmt_bytes,
-                        profile.bin_profile(),
-                        &mut bin_rng,
-                        &mut tr,
-                    )
-                });
-                let p = CircleEcdsaLinked::commit_linked(
+        // Phase 1: Commit binary spine (`GF(2^64)` ZK-Ligero) and Circle-P256 concurrently on the shared pool.
+        let (bin_res, p256_res) = dsig_field::par::join(
+            || {
+                ZkSpineProver::commit_with_profile(
+                    self.spine_layout.clone(),
+                    &words,
+                    &shapes,
+                    &stmt_bytes,
+                    profile.bin_profile(),
+                    &mut bin_rng,
+                    &mut tr,
+                )
+            },
+            || {
+                CircleEcdsaLinked::commit_linked(
                     &qx,
                     &qy,
                     &e,
                     &assertion.sig_r,
                     &assertion.sig_s,
-                    &*masks,
+                    &masks,
                     profile.circle_profile(),
                     &mut p256_rng,
-                );
-                (bh.join().expect("binary spine commit thread"), p)
-            })
-        };
+                )
+            },
+        );
         let mut prover = bin_res.map_err(|err| PasskeyError::Prove(format!("ZkSpine commit: {err:?}")))?;
         let p256_p1 = p256_res.map_err(|err| PasskeyError::Witness(format!("Circle-P256 commit: {err:?}")))?;
 
@@ -1018,28 +998,16 @@ impl ZkPasskeySystem {
         let link_challenge = p256_p2.link_challenge();
         let lin_co = build_lin(&co, link_challenge, macs)?;
 
-        // Phase 3: Finish binary spine and Circle-P256 concurrently.
-        let (bin_fin, p256_fin) = if dsig_field::par::threads() <= 1 {
-            let b = (|| -> Result<_, PasskeyError> {
+        // Phase 3: Finish binary spine and Circle-P256 concurrently on the shared pool.
+        let (bin_fin, p256_fin) = dsig_field::par::join(
+            || -> Result<_, PasskeyError> {
                 let rows = prover.run(&co, &mut bin_rng, &mut tr).map_err(|err| PasskeyError::Prove(format!("{err:?}")))?;
                 let lin = prover.run(&lin_co, &mut bin_rng, &mut tr).map_err(|err| PasskeyError::Prove(format!("{err:?}")))?;
                 let opening = prover.open(&mut tr).map_err(|err| PasskeyError::Prove(format!("{err:?}")))?;
                 Ok((rows, lin, opening))
-            })();
-            let p = p256_p2.finish_linked();
-            (b, p)
-        } else {
-            std::thread::scope(|s| {
-                let bh = s.spawn(|| -> Result<_, PasskeyError> {
-                    let rows = prover.run(&co, &mut bin_rng, &mut tr).map_err(|err| PasskeyError::Prove(format!("{err:?}")))?;
-                    let lin = prover.run(&lin_co, &mut bin_rng, &mut tr).map_err(|err| PasskeyError::Prove(format!("{err:?}")))?;
-                    let opening = prover.open(&mut tr).map_err(|err| PasskeyError::Prove(format!("{err:?}")))?;
-                    Ok((rows, lin, opening))
-                });
-                let p = p256_p2.finish_linked();
-                (bh.join().expect("binary spine open thread"), p)
-            })
-        };
+            },
+            || p256_p2.finish_linked(),
+        );
         let (bin_rows, bin_linear, bin_opening) = bin_fin?;
         let p256 = p256_fin.map_err(|err| PasskeyError::Prove(format!("Circle-P256 open: {err:?}")))?;
 
@@ -1278,35 +1246,21 @@ impl ZkPasskeySystem {
         }));
         let mut p256_rng = XofRng::from_seed(*p256_seed);
 
-        let (vole_res, p256_res) = if dsig_field::par::threads() <= 1 {
-            let v = self.vole.commit_linked(stmt, assertion, params, *vole_seed, *masks);
-            let p = CircleEcdsaLinked::commit_linked(
-                &qx,
-                &qy,
-                &e,
-                &assertion.sig_r,
-                &assertion.sig_s,
-                &*masks,
-                circle_profile,
-                &mut p256_rng,
-            );
-            (v, p)
-        } else {
-            std::thread::scope(|s| {
-                let vh = s.spawn(|| self.vole.commit_linked(stmt, assertion, params, *vole_seed, *masks));
-                let p = CircleEcdsaLinked::commit_linked(
+        let (vole_res, p256_res) = dsig_field::par::join(
+            || self.vole.commit_linked(stmt, assertion, params, *vole_seed, *masks),
+            || {
+                CircleEcdsaLinked::commit_linked(
                     &qx,
                     &qy,
                     &e,
                     &assertion.sig_r,
                     &assertion.sig_s,
-                    &*masks,
+                    &masks,
                     circle_profile,
                     &mut p256_rng,
-                );
-                (vh.join().expect("vole commit thread"), p)
-            })
-        };
+                )
+            },
+        );
         let vole_linked = vole_res?;
         let p256_p1 = p256_res.map_err(|e| PasskeyError::Witness(format!("Circle-P256 failed: {e:?}")))?;
 
@@ -1315,17 +1269,10 @@ impl ZkPasskeySystem {
         let p256_macs = *p256_p2.macs();
         let ch_bytes = p256_p2.link_challenge();
 
-        let (vole_fin, p256_fin) = if dsig_field::par::threads() <= 1 {
-            let v = vole_linked.finish_with_mac_link(&ch_bytes);
-            let p = p256_p2.finish_linked();
-            (v, p)
-        } else {
-            std::thread::scope(|s| {
-                let vh = s.spawn(|| vole_linked.finish_with_mac_link(&ch_bytes));
-                let p = p256_p2.finish_linked();
-                (vh.join().expect("vole finish thread"), p)
-            })
-        };
+        let (vole_fin, p256_fin) = dsig_field::par::join(
+            || vole_linked.finish_with_mac_link(&ch_bytes),
+            || p256_p2.finish_linked(),
+        );
         let (vole_proof, vole_macs) = vole_fin?;
         let p256_proof = p256_fin.map_err(|e| PasskeyError::Prove(format!("Circle-P256 finish: {e:?}")))?;
         if vole_macs != p256_macs {
@@ -1359,5 +1306,25 @@ impl ZkPasskeySystem {
             .map_err(|e| PasskeyError::Rejected { coprocessor: "circle-p256", reason: format!("{e:?}") })?;
         self.vole.verify_linked_with_mac_link(stmt, params, &proof.vole, &ch_bytes, &proof.macs)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod codec_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn overflow_length_headers_are_rejected_without_panic() {
+        let mut max_len = &[0xffu8, 0xff, 0xff, 0xff, 0, 0, 0, 0][..];
+        assert!(PasskeyLinearProof::from_bytes(&mut max_len).is_none());
+
+        let mut max_xor = &[0xffu8, 0xff, 0xff, 0xff, 0, 0, 0, 0][..];
+        assert!(read_xorand_zk_proof(&mut max_xor).is_none());
+
+        let mut bad_spine = Vec::new();
+        bad_spine.extend_from_slice(SPINE_PASSKEY_WIRE_MAGIC);
+        bad_spine.push(PasskeyProfile::Everyday80.tag());
+        bad_spine.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(ZkSpinePasskeyProof::from_bytes(&bad_spine).is_err());
     }
 }
