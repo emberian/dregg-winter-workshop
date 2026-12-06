@@ -23,7 +23,7 @@ layout(push_constant) uniform Push {
 } pc;
 
 #define RT 4u
-#define MAXP 7u
+#define MAXP 8u
 
 int dot4(uint a, uint b) {
 #ifdef DPW_DOT4

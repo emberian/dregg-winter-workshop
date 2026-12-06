@@ -447,7 +447,7 @@ static void batched_sessions() {
 
 static void wire_roundtrip() {
     std::mt19937_64 rng(3);
-    for (int bits : {32, 40, 54, 61}) {
+    for (int bits : {32, 40, 54, 58, 61}) {
         std::vector<uint64_t> v(1001), r(1001);
         for (auto & x : v) x = rng() & ((1ull << bits) - 1);
         wire_out o;
@@ -460,6 +460,12 @@ static void wire_roundtrip() {
         CHECK(!shorter.packed(more.data(), more.size(), bits));
     }
     CHECK(sign_extend((uint64_t) -5, 40) == -5);
+    // Verify 58-bit Delta-aligned Proth prime & default ell=8/z_bits=8 parameters.
+    CHECK(STREAM_Q == (1ull << 58) - 9ull * (1ull << 28) + 1ull);
+    CHECK(STREAM_Q_BITS == 58 && STREAM_Q_FOLD == 2415919103ull);
+    for (int d = 1; d <= STREAM_PROTH_MAX_DELTA_BITS_CONST; ++d) CHECK(STREAM_Q % (1ull << d) == 1ull);
+    CHECK(stream_params::everyday80().n == 2048 && stream_params::everyday80().ell == 8 && stream_params::everyday80().z_bits == 8);
+    CHECK(stream_params::standard128().n == 4096 && stream_params::standard128().ell == 8 && stream_params::standard128().z_bits == 8);
 }
 
 // RFC 8032 Ed25519 Test Vector 1 + strict small-order / non-canonical rejection + WorkerReceipt round-trip.

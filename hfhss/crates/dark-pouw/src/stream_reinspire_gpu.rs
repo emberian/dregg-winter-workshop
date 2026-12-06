@@ -39,8 +39,8 @@ const SPV_OUT: [(usize, &[u8]); 3] = [
 const SPV_SCAN_DOT: &[u8] = include_bytes!("../shaders/stream/scan_dot.spv");
 const SPV_SCAN_MAD: &[u8] = include_bytes!("../shaders/stream/scan_mad.spv");
 
-/// Largest `|a|` the digit-plane scan represents (seven balanced base-256 digits).
-const SCAN_PLANES_MAX: usize = 7;
+/// Largest `|a|` the digit-plane scan represents (eight balanced base-256 digits).
+const SCAN_PLANES_MAX: usize = 8;
 
 /// Ring degrees the shipped SPIR-V is specialised for (`256` is for fast tests).
 pub const GPU_RING_DEGREES: [usize; 3] = [256, 2048, 4096];
@@ -375,7 +375,7 @@ impl GpuStream {
         let mut rem: Vec<i64> = b.to_vec();
         while rem.iter().any(|&v| v != 0) {
             if planes == SCAN_PLANES_MAX {
-                return Err("scan: |a| needs more than seven digit planes".into());
+                return Err("scan: |a| needs more than eight digit planes".into());
             }
             let mut d = vec![0i8; rem.len()];
             for (x, di) in rem.iter_mut().zip(&mut d) {

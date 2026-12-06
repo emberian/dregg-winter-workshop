@@ -18,11 +18,13 @@ using i128 = __int128;
 
 constexpr uint64_t Q = STREAM_Q;
 constexpr uint64_t P = ZC_Q_RLWE;
-constexpr uint64_t Q_FOLD = (1ull << STREAM_Q_BITS) - Q; // 2^54 = Q_FOLD mod q
-constexpr int LIMB = 27;
+constexpr uint64_t Q_FOLD = STREAM_Q_FOLD; // 2^58 = Q_FOLD mod q
+constexpr uint64_t M58 = (1ull << STREAM_Q_BITS) - 1;
+constexpr int LIMB = STREAM_LIMB_BITS_CONST;
+static_assert(Q_FOLD == (1ull << STREAM_Q_BITS) - Q, "STREAM_Q_FOLD mismatch");
 
 inline uint64_t mod_q(u128 x) {
-    while (x >> STREAM_Q_BITS) x = (u128) ((uint64_t) x & ((1ull << STREAM_Q_BITS) - 1)) + (x >> STREAM_Q_BITS) * Q_FOLD;
+    while (x >> STREAM_Q_BITS) x = (u128) ((uint64_t) x & M58) + (x >> STREAM_Q_BITS) * Q_FOLD;
     const uint64_t r = (uint64_t) x;
     return r >= Q ? r - Q : r;
 }
@@ -33,7 +35,16 @@ inline uint64_t res_q(i128 v) {
 }
 inline uint64_t add_q(uint64_t a, uint64_t b) { const uint64_t s = a + b; return s >= Q ? s - Q : s; }
 inline uint64_t neg_q(uint64_t a) { return a ? Q - a : 0; }
-inline uint64_t mul_q(uint64_t a, uint64_t b) { return mod_q((u128) a * b); }
+inline uint64_t mul_q(uint64_t a, uint64_t b) {
+    const u128 p = (u128) a * b;
+    const uint64_t x1 = (uint64_t) (p >> STREAM_Q_BITS);
+    const uint64_t x0 = (uint64_t) p & M58;
+    const u128 y = (u128) x1 * Q_FOLD;
+    const uint64_t y_hi = (uint64_t) (y >> STREAM_Q_BITS);
+    const uint64_t t = y_hi * Q_FOLD + ((uint64_t) y & M58) + x0; // max 6.41e18 < 2^63
+    const uint64_t t2 = (t >> STREAM_Q_BITS) * Q_FOLD + (t & M58); // < 2 * Q
+    return t2 >= Q ? t2 - Q : t2;
+}
 inline int64_t center_q(uint64_t v) { return v > Q / 2 ? (int64_t) v - (int64_t) Q : (int64_t) v; }
 uint64_t pow_q(uint64_t b, uint64_t e) {
     uint64_t r = 1;
@@ -75,7 +86,7 @@ int bitrev(int x, int bits) {
     return r;
 }
 
-// Tables of one ring degree. A "spec" is the aux-field NTT of the two centered 27-bit limbs of a polynomial mod q,
+// Tables of one ring degree. A "spec" is the aux-field NTT of the two centered 29-bit limbs of a polynomial mod q,
 // stored [lo n][hi n]; slot i holds the value at psi^(2 bitrev(i) + 1).
 struct ring {
     int n, m, bits;
@@ -428,7 +439,8 @@ field_stream client_stream(const digest & entropy, const char * label, uint64_t 
 } // namespace
 
 bool stream_params::valid() const {
-    return n >= 4 && n <= STREAM_RING_N_MAX_CONST && (n & (n - 1)) == 0 && z_bits >= 8 && z_bits <= 16 && z_bits * ell >= STREAM_Q_BITS + 1;
+    return n >= 4 && n <= STREAM_RING_N_MAX_CONST && (n & (n - 1)) == 0 && z_bits >= 6 && z_bits <= 16 && ell >= 1 &&
+           z_bits * ell >= STREAM_Q_BITS + 1;
 }
 
 void stream_params::absorb(ts & h) const {
@@ -652,7 +664,7 @@ bool derive_bounds(const stream_params & p, const digest & seed, uint64_t layer,
     const double tau_pack = tau_for(eta / 2.0 * z * z / 12.0, (double) p.n * p.ell * p.n, eta * z / 2.0, STREAM_FAIL_LOG2_MAX - 2.0 - log_e);
     const double tau_scan = tau_for(eta / 2.0, (double) l2m, eta * wmax, -66.0 - log_e);
     const double total = tau_pack + tau_scan + 2.0;
-    for (uint32_t bits = std::max<uint32_t>(4, min_delta_bits); bits <= 50; ++bits) {
+    for (uint32_t bits = std::max<uint32_t>(4, min_delta_bits); bits <= 54; ++bits) {
         const double delta = std::ldexp(1.0, (int) bits);
         if (total >= delta / 2.0) continue;
         const double msg = std::floor(((double) (Q / 2) - delta / 2.0 - total) / delta) - 1.0;
@@ -1060,10 +1072,12 @@ stream_session::stream_session(const stream_params & p_, const digest & seed_, s
         field_stream er = client_stream(entropy, STREAM_TAG_CLIENT_KSK_NOISE, (uint64_t) t, 0);
         auto & key = ksk[(size_t) t];
         key.resize((size_t) p.ell * n);
+        uint64_t g = 1;
+        const uint64_t step = 1ull << p.z_bits;
         for (int l = 0; l < p.ell; ++l) {
             r.mul_small(ksk_a[l].data(), st, prod.data());
-            const uint64_t g = res_q((i128) 1 << (p.z_bits * l));
             for (int i = 0; i < n; ++i) key[(size_t) l * n + i] = add_q(add_q(neg_q(prod[i]), res_q(cbd(er))), mul_q(g, t5[i]));
+            g = mul_q(g, step);
         }
     });
 }

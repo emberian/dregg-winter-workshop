@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 // One workgroup per Horner step plane p < N: p < N/2 is W^+_p, p >= N/2 is W^-_(p - N/2). Gathers the slot
 // values from the DFT rows of aux_dft.comp, runs the inverse NTT, and accumulates the limb into the output
-// (limb 0 writes, limb 1 adds 2^27 times the recombined residue), exact mod q.
+// (limb 0 writes, limb 1 adds 2^29 times the recombined residue), exact mod q.
 //   W^+_k[s] = D_s[(e - 1) / 2],  e = (2 s + 1) 5^-k mod 2N
 //   W^-_k[s] = D_r[(e' - 1) / 2], r = N - 1 - s, e' = (-(2 r + 1) 5^-k) mod 2N
 #version 450
@@ -42,7 +42,7 @@ void main() {
         if (pc.limb == 0u) {
             O[o] = v;
         } else {
-            O[o] = addq(O[o], mulq27(v));
+            O[o] = addq(O[o], mulq29(v));
         }
     }
 }

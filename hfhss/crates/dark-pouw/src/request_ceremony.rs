@@ -61,7 +61,7 @@ pub const QAUX_LEAF_CHUNK: usize = 64;
 pub enum RaaField {
     /// Mersenne prime `M31 = 2^31 - 1 = 2_147_483_647` (used by `LPN-PoUW`).
     M31,
-    /// 54-bit prime `Q_STREAM = 18_014_398_508_400_641` (used by `StreamReinsPIRe-PTQ1`).
+    /// 58-bit Delta-aligned Proth prime `Q_STREAM = 288_230_373_735_792_641` (used by `StreamReinsPIRe-PTQ1`).
     QStream,
 }
 
@@ -85,7 +85,7 @@ impl RaaField {
     pub const fn bits_per_elem(self) -> usize {
         match self {
             Self::M31 => 31,
-            Self::QStream => 54,
+            Self::QStream => crate::stream_reinspire::STREAM_Q_BITS as usize,
         }
     }
 
@@ -1871,10 +1871,10 @@ mod tests {
     }
 
     #[test]
-    fn production_upload_sizes_match_54kib_everyday80_and_108kib_standard128() {
+    fn production_upload_sizes_match_116kib_everyday80_and_232kib_standard128() {
         let ev80 = StreamReinsPireProfile::Everyday80.params().upload_bytes_per_row();
         let std128 = StreamReinsPireProfile::Standard128.params().upload_bytes_per_row();
-        assert_eq!(ev80, 55_296, "Everyday80 upload is 54.0 KiB per row");
-        assert_eq!(std128, 110_592, "Standard128 upload is 108.0 KiB per row");
+        assert_eq!(ev80, 118_784, "Everyday80 upload is 116.0 KiB per row");
+        assert_eq!(std128, 237_568, "Standard128 upload is 232.0 KiB per row");
     }
 }

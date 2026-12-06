@@ -122,10 +122,12 @@ void dd_scan(const int16_t * board, int64_t k, int64_t n, const int64_t * b, std
     y.assign((size_t) n, 0);
     parallel_for((n + SPAN - 1) / SPAN, [&](int64_t s) {
         const int64_t c0 = s * SPAN, cn = std::min(SPAN, n - c0);
-        // two limbs of b: |lo| <= 2^26, |hi| <= 2^26, so K <= 2^14 products of either with an int16 stay below 2^56
+        // two limbs of b: |lo| <= 2^28, |hi| <= 2^28, so K <= 2^14 products of either with an int16 stay below 2^58 < 2^63
+        constexpr int64_t DD_HALF = 1ll << (STREAM_LIMB_BITS_CONST - 1);
+        constexpr int64_t DD_MASK = (1ll << STREAM_LIMB_BITS_CONST) - 1;
         int64_t lo[SPAN] = {}, hi[SPAN] = {};
         for (int64_t kk = 0; kk < k; ++kk) {
-            const int64_t bl = ((b[kk] + (1ll << 26)) & ((1ll << 27) - 1)) - (1ll << 26), bh = (b[kk] - bl) >> 27;
+            const int64_t bl = ((b[kk] + DD_HALF) & DD_MASK) - DD_HALF, bh = (b[kk] - bl) >> STREAM_LIMB_BITS_CONST;
             const int16_t * row = board + kk * n + c0;
             for (int64_t c = 0; c < cn; ++c) {
                 lo[c] += bl * row[c];
@@ -133,7 +135,7 @@ void dd_scan(const int16_t * board, int64_t k, int64_t n, const int64_t * b, std
             }
         }
         for (int64_t c = 0; c < cn; ++c) {
-            __int128 v = ((__int128) hi[c] * (1 << 27) + lo[c]) % (__int128) STREAM_Q;
+            __int128 v = (((__int128) hi[c] << STREAM_LIMB_BITS_CONST) + lo[c]) % (__int128) STREAM_Q;
             if (v < 0) v += STREAM_Q;
             y[(size_t) (c0 + c)] = (uint64_t) v;
         }

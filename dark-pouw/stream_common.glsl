@@ -1,5 +1,5 @@
-// Arithmetic of the stream_*.comp kernels: the 61-bit auxiliary prime P (ZC_Q_RLWE), the 54-bit ciphertext prime
-// STREAM_Q = 2^54 - QC, and for ring kernels one workgroup-resident cyclic NTT of length N.
+// Arithmetic of the stream_*.comp kernels: the 61-bit auxiliary prime P (ZC_Q_RLWE), the 58-bit ciphertext prime
+// STREAM_Q = 2^58 - QC, and for ring kernels one workgroup-resident cyclic NTT of length N.
 //
 // Table buffer (`tab`, u64 words), built by the host (stream-gpu.cpp):
 //   [0, 4N)        (w, floor(w 2^64 / P)) for w = psi^idx, idx < 2N         (word 2 idx, 2 idx + 1)
@@ -9,10 +9,10 @@
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_EXT_control_flow_attributes : require
 
-const uint64_t QS = 18014398508400641ul;
-const uint64_t QC = 1081343ul;
-const uint64_t M54 = (1ul << 54) - 1ul;
-const uint64_t M27 = (1ul << 27) - 1ul;
+const uint64_t QS = 288230373735792641ul;
+const uint64_t QC = 2415919103ul;
+const uint64_t M58 = (1ul << 58) - 1ul;
+const uint64_t M29 = (1ul << 29) - 1ul;
 
 uint64_t mulhi64(uint64_t a, uint64_t b) {
     uint a0 = uint(a), a1 = uint(a >> 32), b0 = uint(b), b1 = uint(b >> 32);
@@ -39,9 +39,9 @@ void mul128(uint64_t a, uint64_t b, out uint64_t hi, out uint64_t lo) {
 
 uint64_t addq(uint64_t a, uint64_t b) { uint64_t s = a + b; return s >= QS ? s - QS : s; }
 
-// m mod Q for m < 2^64.
+// m mod Q for m < 2^64. Since m >> 58 <= 63, (m >> 58) * QC + M58 < QS + 64 * QC < 2 * QS.
 uint64_t fold64(uint64_t m) {
-    uint64_t t = (m >> 54) * QC + (m & M54);
+    uint64_t t = (m >> 58) * QC + (m & M58);
     return t >= QS ? t - QS : t;
 }
 
@@ -51,25 +51,25 @@ uint64_t signed_to_q(int64_t v) {
     return (neg && r != 0ul) ? QS - r : r;
 }
 
-// h 2^27 mod Q for h < Q.
-uint64_t mulq27(uint64_t h) {
-    uint64_t t = (h >> 27) * QC + ((h & M27) << 27);
-    return t >= QS ? t - QS : t;
+// Exact h * 2^29 mod QS for h < QS.
+uint64_t mulq29(uint64_t h) {
+    uint64_t t = (h >> 29) * QC + ((h & M29) << 29); // < 2^61
+    uint64_t t2 = (t >> 58) * QC + (t & M58);        // < 2 * QS
+    return (t2 >= QS) ? (t2 - QS) : t2;
 }
 
-// a b mod Q for a, b < Q.
+// Exact product a * b mod QS for a, b < QS (< 2^58 => prod < 2^116).
 uint64_t mulq(uint64_t a, uint64_t b) {
     uint64_t hi, lo;
     mul128(a, b, hi, lo);
-    uint64_t x1 = (hi << 10) | (lo >> 54);
-    uint64_t x0 = lo & M54;
+    uint64_t x1 = (hi << 6) | (lo >> 58);
+    uint64_t x0 = lo & M58;
     uint64_t yh, yl;
     mul128(x1, QC, yh, yl);
-    uint64_t t = (((yh << 10) | (yl >> 54)) * QC) + (yl & M54) + x0;
-    [[unroll]] for (uint i = 0u; i < 3u; ++i) {
-        t = t >= QS ? t - QS : t;
-    }
-    return t;
+    uint64_t y_hi = (yh << 6) | (yl >> 58);
+    uint64_t t = y_hi * QC + (yl & M58) + x0; // max 6.41e18 < 2^63 (zero u64 overflow)
+    uint64_t t2 = (t >> 58) * QC + (t & M58); // < 2 * QS
+    return (t2 >= QS) ? (t2 - QS) : t2;
 }
 
 #ifdef N

@@ -10,7 +10,7 @@
 //                          W or H online) and the public mask settlement, both before the RLWE key is read. No
 //                          custodians, no planes, no tickets (the verified product is the work)
 //   DPW_UNMASK=stream      zero-custodian StreamReinsPIRe (tools/dark-pouw/stream-reinspire.*): one ksk upload per
-//                          session (54 KiB / row at everyday80, the default here; DPW_SECURITY=128: standard128, 108 KiB),
+//                          session (116 KiB / row at everyday80, the default here; DPW_SECURITY=128: standard128, 232 KiB),
 //                          one query per K-chunk and sibling group, an answer of b* alone, no hint kept by the miner. The
 //                          client settles every part of an answer with its own sketch before it reads s
 //   DPW_STREAM_PARAMS=n    ring degree override (INSECURE, testing only)     DPW_STREAM_CHUNKS=c  force the K-chunk count

@@ -34,10 +34,13 @@
 //!
 //! ## Exact arithmetic over `Z_q`
 //!
-//! `q ~ 2^54` ([`Q_STREAM`]) is not NTT-friendly, so every ring product is computed exactly over `Z` in the
+//! `q ~ 2^58` ([`Q_STREAM`]) is a 58-bit Delta-aligned Proth prime (`2^58 - 9 * 2^28 + 1`, `2^28 | (q - 1)`),
+//! so `Z_q` natively has primitive `2n`-th roots of unity for every `n <= 4096` (used by the NTT-domain
+//! `H'_W` extractor) and satisfies `q % Delta == 1` for every power-of-two `Delta = 2^d` with `d <= 28`.
+//! Ring products with small operands (digits, ternary secrets, weights) are computed exactly over `Z` in the
 //! 61-bit auxiliary field `P_AUX = Q_RLWE` and reduced mod `q`: an operand mod `q` is split into two centered
-//! 27-bit limbs, the other operand is small (a digit, a ternary secret, a weight), and [`exact_bound_ok`] checks
-//! that no coefficient of an accumulated product can leave `(-P_AUX/2, P_AUX/2)`.
+//! 29-bit limbs, the other operand is small, and [`exact_bound_ok`] checks that no coefficient of an
+//! accumulated product can leave `(-P_AUX/2, P_AUX/2)`.
 //!
 //! ## One query modulus, one exact relation
 //!
@@ -54,7 +57,7 @@
 //! The relation is exact over `Z_q`, so it cannot be combined with a modulus switch of `b*`: a switched
 //! response differs from `b*` by a rounding error whose probe image is bounded only for small probes, and small
 //! probes are fooled by `delta = (q + 1) / 2` placed on two coordinates (`rho_a + rho_b` even makes
-//! `(rho_a + rho_b) delta` small). The response is therefore sent at the full `54` bits of `q`.
+//! `(rho_a + rho_b) delta` small). The response is therefore sent at the full `58` bits of `q`.
 
 use crate::bonsai_ternary_pouw::{IntWeight, Q5};
 use crate::par::par_map;
@@ -68,21 +71,29 @@ use std::sync::{Arc, Mutex, OnceLock};
 // Moduli
 // ---------------------------------------------------------------------------------------------------------
 
-/// Ciphertext modulus: the largest prime `< 2^54` with `q = 1 mod 16384`. Prime, so Freivalds probes over
-/// `Z_q` are field probes and `n` is invertible.
-pub const Q_STREAM: u64 = 18_014_398_508_400_641;
+/// Ciphertext modulus: the 58-bit Delta-aligned Proth prime `(1 << 58) - 9 * (1 << 28) + 1`.
+/// Prime (`2^28 | (q - 1)`), so Freivalds probes over `Z_q` are field probes, `n` is invertible,
+/// primitive `2n`-th roots of unity exist for `n <= 4096`, and `q % 2^d == 1` for all `d <= 28`.
+pub const Q_STREAM: u64 = 288_230_373_735_792_641;
+/// Bit width of canonical residues modulo [`Q_STREAM`].
+pub const STREAM_Q_BITS: u32 = 58;
+/// Fold constant `2^58 - Q_STREAM = 9 * 2^28 - 1` (`2^58 == STREAM_Q_FOLD mod Q_STREAM`).
+pub const STREAM_Q_FOLD: u64 = (1u64 << STREAM_Q_BITS) - Q_STREAM;
+/// Maximum power-of-two `Delta = 2^d` exponent with exact Proth alignment `Q_STREAM % Delta == 1`.
+pub const STREAM_PROTH_MAX_DELTA_BITS: u32 = 28;
+const STREAM_M58: u64 = (1u64 << STREAM_Q_BITS) - 1;
 /// Auxiliary prime `1 + 8192 * 333 * Q5` (`~2^60.87`, `= 1 mod 8192`): exact products are computed here.
 pub(crate) const P_AUX: u64 = 1 + 8192 * 333 * Q5;
 /// Largest ring degree the auxiliary field supports (`2n | P_AUX - 1`, `8192 | P_AUX - 1`).
 pub const STREAM_RING_N_MAX: usize = 4096;
 /// Limb width of the centered split of an operand mod `q`.
-const LIMB_BITS: u32 = 27;
+const LIMB_BITS: u32 = 29;
 /// Errors are centered binomial `CBD(eta)`: variance `eta / 2 = 10` (`sigma ~ 3.16`, the estimator's `3.2`).
 pub const STREAM_CBD_ETA: u32 = 20;
 /// Per-layer failure budget (`log2`) of the noise tails.
 pub const STREAM_FAIL_LOG2_MAX: f64 = -64.0;
 /// Freivalds probes of one [`DirectStreamSketch`]: each field probe misses a wrong answer with `1 / q`, so two probes
-/// leave `2^-108`.
+/// leave `2^-116`.
 pub const STREAM_SKETCH_TAU: usize = 2;
 
 const fn neg_inv_mod_2_64(q: u64) -> u64 {
@@ -144,9 +155,18 @@ fn powp(mut b: u64, mut e: u64) -> u64 {
     r
 }
 
+/// Exact division-free product `a * b mod Q_STREAM` for canonical `a, b < Q_STREAM` (`< 2^58`).
 #[inline(always)]
 pub(crate) fn mulq(a: u64, b: u64) -> u64 {
-    (a as u128 * b as u128 % Q_STREAM as u128) as u64
+    debug_assert!(a < Q_STREAM && b < Q_STREAM);
+    let prod = a as u128 * b as u128;
+    let x1 = (prod >> STREAM_Q_BITS) as u64;
+    let x0 = (prod as u64) & STREAM_M58;
+    let y = x1 as u128 * STREAM_Q_FOLD as u128;
+    let y_hi = (y >> STREAM_Q_BITS) as u64;
+    let t = y_hi * STREAM_Q_FOLD + ((y as u64) & STREAM_M58) + x0; // max 6.41e18 < 2^63
+    let t2 = (t >> STREAM_Q_BITS) * STREAM_Q_FOLD + (t & STREAM_M58); // < 2 * Q_STREAM
+    if t2 >= Q_STREAM { t2 - Q_STREAM } else { t2 }
 }
 
 #[inline(always)]
@@ -197,7 +217,7 @@ fn from_aux(v: u64) -> i128 {
     if v > P_AUX / 2 { v as i128 - P_AUX as i128 } else { v as i128 }
 }
 
-/// Largest `T` such that `T` accumulated products of a centered 27-bit limb with a coefficient of absolute
+/// Largest `T` such that `T` accumulated products of a centered 29-bit limb with a coefficient of absolute
 /// value `<= dmax` over a ring of degree `n` stay inside `(-P_AUX / 2, P_AUX / 2)`.
 pub fn exact_bound_ok(n: usize, terms: usize, dmax: u64) -> bool {
     let limb = 1u128 << (LIMB_BITS - 1);
@@ -450,12 +470,12 @@ pub(crate) fn decompose_poly(p: &[u64], z_bits: u32, ell: usize) -> Vec<Vec<i64>
 /// it so every report carries both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum StreamReinsPireProfile {
-    /// `(n, q, z, ell) = (2048, ~2^54, 2^14, 4)`.
+    /// `(n, q, z, ell) = (2048, ~2^58, 2^8, 8)`.
     #[default]
     Everyday80,
-    /// `(n, q, z, ell) = (4096, ~2^54, 2^14, 4)`.
+    /// `(n, q, z, ell) = (4096, ~2^58, 2^8, 8)`.
     Standard128,
-    /// `(4096, Q_RLWE ~ 2^60.9, 2^16, 4)`: sizing and noise row only. The arithmetic of this module is fixed to
+    /// `(4096, Q_RLWE ~ 2^60.9, 2^8, 8)`: sizing and noise row only. The arithmetic of this module is fixed to
     /// [`Q_STREAM`], so [`StreamParams::executable`] is `false` for it.
     Std128L127,
 }
@@ -481,16 +501,16 @@ impl StreamReinsPireProfile {
 
     pub fn params(self) -> StreamParams {
         match self {
-            Self::Everyday80 => StreamParams { n: 2048, q_bits: 54, z_bits: 14, ell: 4, profile: Some(self) },
-            Self::Standard128 => StreamParams { n: 4096, q_bits: 54, z_bits: 14, ell: 4, profile: Some(self) },
-            Self::Std128L127 => StreamParams { n: 4096, q_bits: 61, z_bits: 16, ell: 4, profile: Some(self) },
+            Self::Everyday80 => StreamParams { n: 2048, q_bits: STREAM_Q_BITS, z_bits: 8, ell: 8, profile: Some(self) },
+            Self::Standard128 => StreamParams { n: 4096, q_bits: STREAM_Q_BITS, z_bits: 8, ell: 8, profile: Some(self) },
+            Self::Std128L127 => StreamParams { n: 4096, q_bits: 61, z_bits: 8, ell: 8, profile: Some(self) },
         }
     }
 
     pub fn security(self) -> StreamSecurity {
         match self {
-            Self::Everyday80 => StreamSecurity { classical_bits: 97.5, quantum_bits: 85.6 },
-            Self::Standard128 => StreamSecurity { classical_bits: 247.0, quantum_bits: 214.9 },
+            Self::Everyday80 => StreamSecurity { classical_bits: 89.8, quantum_bits: 79.0 },
+            Self::Standard128 => StreamSecurity { classical_bits: 226.4, quantum_bits: 199.2 },
             Self::Std128L127 => StreamSecurity { classical_bits: 212.0, quantum_bits: 184.9 },
         }
     }
@@ -510,7 +530,7 @@ impl StreamParams {
     /// Small ring for tests. Not secure; [`Self::is_production`] is `false`.
     pub fn insecure_test(n: usize) -> Self {
         assert!(n.is_power_of_two() && (4..=STREAM_RING_N_MAX).contains(&n));
-        Self { n, q_bits: 54, z_bits: 14, ell: 4, profile: None }
+        Self { n, q_bits: STREAM_Q_BITS, z_bits: 8, ell: 8, profile: None }
     }
 
     pub fn is_production(&self) -> bool {
@@ -523,7 +543,7 @@ impl StreamParams {
 
     /// Whether the arithmetic of this module can run these parameters (`q = Q_STREAM`).
     pub fn executable(&self) -> bool {
-        self.q_bits == 54
+        self.q_bits == STREAM_Q_BITS
     }
 
     /// Steps of the Horner chain: `|<5>| = n / 2`.
@@ -575,11 +595,12 @@ impl StreamParams {
 
     /// Check the gadget covers `q` and the exact-product bounds of every product the protocol forms.
     fn validate(&self) -> Result<(), StreamError> {
-        let covers = (self.z_bits as usize) * self.ell >= 55;
+        let z_ok = (6..=16).contains(&self.z_bits) && self.ell >= 1;
+        let covers = (self.z_bits as usize) * self.ell >= (STREAM_Q_BITS as usize) + 1;
         // digit x key polynomial: ell terms; weight x mask: ceil(K / n) * n terms, bounded per layer in `derive`.
-        let ks_ok = exact_bound_ok(self.n, self.ell, 1 << (self.z_bits - 1));
+        let ks_ok = z_ok && exact_bound_ok(self.n, self.ell, 1 << (self.z_bits - 1));
         let sk_ok = exact_bound_ok(self.n, 1, 1);
-        if !self.executable() || !covers || !ks_ok || !sk_ok {
+        if !self.executable() || !z_ok || !covers || !ks_ok || !sk_ok {
             return Err(StreamError::Params);
         }
         Ok(())
@@ -732,7 +753,7 @@ impl StreamLayerParams {
         let eta = STREAM_CBD_ETA as f64;
         let tau_scan = tau_for(eta / 2.0, l2, eta * w.wmax as f64, -66.0 - log_e);
         let total = tau_scan + params.packing_noise_bound(entries) + 2.0;
-        for delta_bits in 4..=50u32 {
+        for delta_bits in 4..=54u32 {
             let delta = (1u64 << delta_bits) as f64;
             if total < delta / 2.0 {
                 let half_q = (Q_STREAM / 2) as f64;
@@ -753,6 +774,12 @@ impl StreamLayerParams {
 
     pub fn delta(&self) -> u64 {
         1 << self.delta_bits
+    }
+
+    /// Whether `Delta = 2^delta_bits` satisfies exact Proth alignment `Q_STREAM % Delta == 1` (`r_Q == 1`),
+    /// eliminating wrap-around flips in split-key local rounding (`Okada-Takagi`).
+    pub fn delta_is_proth_aligned(&self) -> bool {
+        self.delta_bits <= STREAM_PROTH_MAX_DELTA_BITS && Q_STREAM % self.delta() == 1
     }
 
     pub fn x_abs_max(&self) -> i64 {
@@ -1033,20 +1060,20 @@ impl KskUpload {
         p.upload_bytes_per_row()
     }
 
-    /// Canonical little-endian 54-bit packed encoding (`ell * n` residues mod `Q_STREAM`).
+    /// Canonical little-endian 58-bit packed encoding (`ell * n` residues mod `Q_STREAM`).
     pub fn to_bytes(&self, p: &StreamParams) -> Vec<u8> {
         let mut flat = Vec::with_capacity(p.ell * p.n);
         for poly in &self.b {
             flat.extend_from_slice(poly);
         }
-        pack_bits(&flat, 54)
+        pack_bits(&flat, STREAM_Q_BITS)
     }
 
     /// Inverse of [`Self::to_bytes`]: enforces exact byte length, zero padding bits, and residues `< Q_STREAM`.
     pub fn from_bytes(bytes: &[u8], p: &StreamParams) -> Option<Self> {
         p.validate().ok()?;
         let count = p.ell.checked_mul(p.n)?;
-        let flat = unpack_bits(bytes, 54, count)?;
+        let flat = unpack_bits(bytes, STREAM_Q_BITS, count)?;
         if flat.iter().any(|&v| v >= Q_STREAM) {
             return None;
         }
@@ -1129,6 +1156,10 @@ pub struct StreamPending {
 }
 
 impl StreamPending {
+    pub fn from_centered(lp: &StreamLayerParams, rows: usize, b_c: Vec<i64>) -> Self {
+        Self { rows, layer: lp.layer, b_c, context: lp.query_context(rows) }
+    }
+
     pub fn centered(&self) -> &[i64] {
         &self.b_c
     }
@@ -1150,16 +1181,16 @@ pub struct StreamQuery {
 impl StreamQuery {
     /// `q_bits` bits per entry.
     pub fn wire_bytes(&self) -> usize {
-        8 + (self.b.len() * 54).div_ceil(8)
+        8 + (self.b.len() * STREAM_Q_BITS as usize).div_ceil(8)
     }
 
-    /// Canonical 54-bit packed non-negative residues `B_in mod Q_STREAM` (length `rows * k`).
+    /// Canonical 58-bit packed non-negative residues `B_in mod Q_STREAM` (length `rows * k`).
     pub fn to_packed_residues(&self) -> Vec<u8> {
         let mod_q: Vec<u64> = self.b.iter().map(|&v| res_q(v as i128)).collect();
-        pack_bits(&mod_q, 54)
+        pack_bits(&mod_q, STREAM_Q_BITS)
     }
 
-    /// Canonical framed wire encoding: `layer: u64 LE | rows: u32 LE | k: u32 LE | pack_bits(b_mod_q, 54)`.
+    /// Canonical framed wire encoding: `layer: u64 LE | rows: u32 LE | k: u32 LE | pack_bits(b_mod_q, STREAM_Q_BITS)`.
     pub fn to_bytes(&self) -> Vec<u8> {
         let packed = self.to_packed_residues();
         let mut out = Vec::with_capacity(16 + packed.len());
@@ -1181,7 +1212,7 @@ impl StreamQuery {
         if rows == 0 || k == 0 {
             return None;
         }
-        let mod_q = unpack_bits(&bytes[16..], 54, rows.checked_mul(k)?)?;
+        let mod_q = unpack_bits(&bytes[16..], STREAM_Q_BITS, rows.checked_mul(k)?)?;
         if mod_q.iter().any(|&v| v >= Q_STREAM) {
             return None;
         }
@@ -1227,14 +1258,16 @@ impl StreamSession {
                 let s_t5 = tau(5, &s_q);
                 let s_i64: Vec<i64> = s.iter().map(|&v| v as i64).collect();
                 let mut st = stream_for(&noise_seed, b"ksk-noise", t, 0);
+                let step = 1u64 << params.z_bits;
+                let mut g = 1u64;
                 let b = (0..params.ell)
                     .map(|l| {
                         let mut out = negq_poly(&ring_mul_small(&aux, &ksk_a[l], &s_i64));
-                        let g = res_q(1i128 << (params.z_bits as usize * l));
                         for (c, o) in out.iter_mut().enumerate() {
                             *o = addq(*o, res_q(cbd(&mut st) as i128));
                             *o = addq(*o, mulq(g, s_t5[c]));
                         }
+                        g = mulq(g, step);
                         out
                     })
                     .collect();
@@ -1452,7 +1485,7 @@ fn b_poly(b_live: &[u64], t: usize, jb: usize, n: usize, n_cols: usize) -> Vec<u
 
 /// `Y = B W mod q`, exact: each query entry is split into two limbs below `2^47` so `exact_int_gemm` applies.
 pub(crate) fn scan_mod_q(b: &[i64], w: &IntWeight, rows: usize) -> Vec<u64> {
-    const LIMB: u32 = 27;
+    const LIMB: u32 = LIMB_BITS;
     let (mut lo, mut hi) = (Vec::with_capacity(b.len()), Vec::with_capacity(b.len()));
     for &v in b {
         let l = v & ((1i64 << LIMB) - 1);
@@ -1517,16 +1550,16 @@ pub struct StreamResponse {
 }
 
 impl StreamResponse {
-    /// `b*` at 54 bits per coefficient, the `32` byte root and an `8` byte shape.
+    /// `b*` at `STREAM_Q_BITS` (58) bits per coefficient, the `32` byte root and an `8` byte shape.
     pub fn wire_bytes(&self) -> usize {
-        8 + (self.b_star.len() * 54).div_ceil(8) + 32
+        8 + (self.b_star.len() * STREAM_Q_BITS as usize).div_ceil(8) + 32
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.wire_bytes());
         out.extend_from_slice(&(self.rows as u32).to_le_bytes());
         out.extend_from_slice(&(self.n_cols as u32).to_le_bytes());
-        out.extend_from_slice(&pack_bits(&self.b_star, 54));
+        out.extend_from_slice(&pack_bits(&self.b_star, STREAM_Q_BITS));
         out.extend_from_slice(&self.y_root);
         out
     }
@@ -1538,7 +1571,7 @@ impl StreamResponse {
         let rows = u32::from_le_bytes(bytes[0..4].try_into().ok()?) as usize;
         let n_cols = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
         let body = &bytes[8..bytes.len() - 32];
-        let b_star = unpack_bits(body, 54, rows.checked_mul(n_cols)?)?;
+        let b_star = unpack_bits(body, STREAM_Q_BITS, rows.checked_mul(n_cols)?)?;
         if b_star.iter().any(|&v| v >= Q_STREAM) {
             return None;
         }
@@ -1815,6 +1848,492 @@ pub fn verify_y_col_opening(root: &[u8; 32], op: &YColOpening) -> bool {
     &cur == root
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// Simply-transitive NTT-domain H'_W extractor over Z_{Q_STREAM} & 2-level SHA-256 Merkle commitment
+// ---------------------------------------------------------------------------------------------------------
+
+/// Residues per `H'_W` row chunk (`S = 16`, `16 * 58 / 8 = 116 B` exact with zero padding bits).
+pub const H_COL_CHUNK_ELEMS: usize = 16;
+/// Byte width of one canonical packed 58-bit `H'_W` row chunk (`116 B`).
+pub const H_COL_CHUNK_BYTES: usize = (H_COL_CHUNK_ELEMS * STREAM_Q_BITS as usize) / 8;
+pub const H_COL_LEAF_DOMAIN: &[u8] = b"DPW/HCOL/CHUNK/v1";
+pub const H_COL_NODE_DOMAIN: &[u8] = b"DPW/HCOL/NODE/v1";
+pub const H_MAT_LEAF_DOMAIN: &[u8] = b"DPW/HMAT/COL/v1";
+pub const H_MAT_NODE_DOMAIN: &[u8] = b"DPW/HMAT/NODE/v1";
+
+#[inline(always)]
+fn shoup_q(w: u64) -> (u64, u64) {
+    (w, (((w as u128) << 64) / Q_STREAM as u128) as u64)
+}
+
+#[inline(always)]
+fn mul_shoup_q(a: u64, w: u64, ws: u64) -> u64 {
+    let hi = ((a as u128 * ws as u128) >> 64) as u64;
+    let r = a.wrapping_mul(w).wrapping_sub(hi.wrapping_mul(Q_STREAM));
+    if r >= Q_STREAM { r - Q_STREAM } else { r }
+}
+
+/// Native negacyclic NTT over `Z_{Q_STREAM}[X] / (X^n + 1)` (`2^28 | (Q_STREAM - 1)` gives primitive
+/// `2n`-th roots of unity for every power-of-two `4 <= n <= STREAM_RING_N_MAX`).
+/// Natural slot order: `hat[r] = p(psi_q^(2r + 1))`.
+pub(crate) struct NttQ {
+    n: usize,
+    psi_pow: Vec<(u64, u64)>,
+    inv_post: Vec<(u64, u64)>,
+    n_inv: (u64, u64),
+}
+
+impl NttQ {
+    fn new(n: usize) -> Self {
+        assert!(n.is_power_of_two() && (4..=STREAM_RING_N_MAX).contains(&n), "ring degree {n} outside 4..={STREAM_RING_N_MAX}");
+        let two_n = 2 * n;
+        let exp = (Q_STREAM - 1) / two_n as u64;
+        let psi = (2u64..)
+            .map(|g| powq(g, exp))
+            .find(|&p| powq(p, n as u64) == Q_STREAM - 1)
+            .expect("primitive 2n-th root in Z_{Q_STREAM}");
+        let mut raw = vec![1u64; two_n];
+        for i in 1..two_n {
+            raw[i] = mulq(raw[i - 1], psi);
+        }
+        let n_inv_raw = powq(n as u64, Q_STREAM - 2);
+        let psi_pow: Vec<(u64, u64)> = raw.iter().map(|&w| shoup_q(w)).collect();
+        let inv_post: Vec<(u64, u64)> = (0..n)
+            .map(|j| shoup_q(mulq(n_inv_raw, raw[(two_n - j) % two_n])))
+            .collect();
+        Self { n, psi_pow, inv_post, n_inv: shoup_q(n_inv_raw) }
+    }
+
+    pub(crate) fn for_degree(n: usize) -> Arc<Self> {
+        static TABLES: OnceLock<Mutex<Vec<Arc<NttQ>>>> = OnceLock::new();
+        let mut tables = TABLES.get_or_init(|| Mutex::new(Vec::new())).lock().expect("ntt_q table lock");
+        if let Some(t) = tables.iter().find(|t| t.n == n) {
+            return t.clone();
+        }
+        let t = Arc::new(Self::new(n));
+        tables.push(t.clone());
+        t
+    }
+
+    /// Cyclic length-`n` DFT with root `psi_q^2` (`inverse = false`) or `psi_q^-2` (`inverse = true`).
+    fn cyc(&self, a: &mut [u64], inverse: bool) {
+        let n = self.n;
+        let two_n = 2 * n;
+        debug_assert_eq!(a.len(), n);
+        let bits = n.trailing_zeros();
+        for i in 0..n {
+            let j = i.reverse_bits() >> (usize::BITS - bits);
+            if i < j {
+                a.swap(i, j);
+            }
+        }
+        let mut len = 2;
+        while len <= n {
+            let (stride, half) = (two_n / len, len / 2);
+            for start in (0..n).step_by(len) {
+                for j in 0..half {
+                    let idx = j * stride;
+                    let (w, ws) = if inverse { self.psi_pow[(two_n - idx) % two_n] } else { self.psi_pow[idx] };
+                    let (u, v) = (a[start + j], mul_shoup_q(a[start + j + half], w, ws));
+                    a[start + j] = addq(u, v);
+                    a[start + j + half] = subq(u, v);
+                }
+            }
+            len <<= 1;
+        }
+    }
+
+    /// Forward negacyclic NTT: `out[r] = sum_i a[i] * psi_q^((2r + 1) * i)`.
+    pub(crate) fn fwd(&self, a: &mut [u64]) {
+        assert_eq!(a.len(), self.n);
+        for (x, &(w, ws)) in a.iter_mut().zip(&self.psi_pow) {
+            *x = mul_shoup_q(*x, w, ws);
+        }
+        self.cyc(a, false);
+    }
+
+    /// Inverse negacyclic NTT: `out[j] = n^{-1} * sum_r a[r] * psi_q^(-(2r + 1) * j)`.
+    pub(crate) fn inv(&self, a: &mut [u64]) {
+        assert_eq!(a.len(), self.n);
+        self.cyc(a, true);
+        for (x, &(w, ws)) in a.iter_mut().zip(&self.inv_post) {
+            *x = mul_shoup_q(*x, w, ws);
+        }
+    }
+
+    /// Transpose of [`Self::fwd`]: `out[i] = sum_s a[s] * psi_q^((2s + 1) * i)`.
+    pub(crate) fn fwd_transpose(&self, a: &mut [u64]) {
+        assert_eq!(a.len(), self.n);
+        self.cyc(a, false);
+        for (x, &(w, ws)) in a.iter_mut().zip(&self.psi_pow) {
+            *x = mul_shoup_q(*x, w, ws);
+        }
+    }
+}
+
+/// Extracts all `n` rows of the linear packing operator `H'_W` for column block `jb` (columns
+/// `jb * n .. jb * n + n`) in `O(ell * n^2 log n)` via the simply-transitive action `<5> U -<5> = Z_{2n}^*`
+/// in the native `Z_{Q_STREAM}` negacyclic NTT domain.
+///
+/// Row `j_local` of the returned `Vec<Vec<u64>>` has length `p.ell * p.n` (gadget-major, matching
+/// [`KskUpload::to_bytes`]) and satisfies `b*_{t, jb * n + j_local} - Y_{t, jb * n + j_local} == <row, ksk_b[t]> mod Q_STREAM`.
+pub fn extract_h_prime_block_ntt(
+    p: &StreamParams,
+    seed: &Digest,
+    layer: u64,
+    w: &IntWeight,
+    jb: usize,
+) -> Result<Vec<Vec<u64>>, StreamError> {
+    p.validate()?;
+    if w.k == 0 || w.n == 0 || jb >= p.blocks(w.n) {
+        return Err(StreamError::Shape);
+    }
+    let (n, m, two_n) = (p.n, p.chain_len(), 2 * p.n);
+    let ctx = Ctx::new(p, seed, layer, w);
+    let f = mask_polys(&ctx.aux, p, &ctx.a_specs, w, jb);
+    let (wp, wm) = chain_inputs(&ctx.aux, p, &f);
+    drop(f);
+    let ntt = NttQ::for_degree(n);
+    let hk = inv5_powers(n, m);
+
+    // Column-major NTT-domain operator `A_l[r, s]` stored as `a_col_major[l][s * n + r]`.
+    let mut a_col_major: Vec<Vec<u64>> = vec![vec![0u64; n * n]; p.ell];
+    for (ch, w_k) in [wp, wm].iter().enumerate() {
+        let a_specs = if ch == 0 { &ctx.ksk_a.plus } else { &ctx.ksk_a.minus };
+        let mut r_of_s = vec![0usize; n];
+        let mut visit = |k: usize, digits: &[Vec<i64>], _dspec: &[Vec<u64>]| {
+            let hk_k = hk[k];
+            for (s, slot) in r_of_s.iter_mut().enumerate() {
+                *slot = (((2 * s + 1) * hk_k) % two_n) >> 1;
+            }
+            let d_hats: Vec<Vec<u64>> = par_map(p.ell, |l| {
+                let mut v: Vec<u64> = digits[l].iter().map(|&d| res_q(d as i128)).collect();
+                ntt.fwd(&mut v);
+                v
+            });
+            for (l, d_hat) in d_hats.iter().enumerate() {
+                let mat = &mut a_col_major[l];
+                if ch == 0 {
+                    for s in 0..n {
+                        mat[s * n + r_of_s[s]] = d_hat[s];
+                    }
+                } else {
+                    for s in 0..n {
+                        mat[(n - 1 - s) * n + r_of_s[s]] = d_hat[s];
+                    }
+                }
+            }
+        };
+        run_chain(&ctx.aux, p, w_k, a_specs, &mut visit);
+    }
+
+    // H'_{W, l} = INTT * A_l * NTT: column INTTs followed by row NTT^T, freeing each A_l immediately.
+    let mut rows: Vec<Vec<u64>> = vec![vec![0u64; p.ell * n]; n];
+    for (l, col_buf) in a_col_major.into_iter().enumerate() {
+        let m_cols: Vec<Vec<u64>> = par_map(n, |s| {
+            let mut col = col_buf[s * n..(s + 1) * n].to_vec();
+            ntt.inv(&mut col);
+            col
+        });
+        drop(col_buf);
+        let h_rows_l: Vec<Vec<u64>> = par_map(n, |j| {
+            let mut row = Vec::with_capacity(n);
+            for col in &m_cols {
+                row.push(col[j]);
+            }
+            ntt.fwd_transpose(&mut row);
+            row
+        });
+        drop(m_cols);
+        for (j, h_row) in h_rows_l.into_iter().enumerate() {
+            rows[j][l * n..(l + 1) * n].copy_from_slice(&h_row);
+        }
+    }
+    Ok(rows)
+}
+
+/// Extracts a single column `col < w.n`'s row `h_{col}` (`p.ell * p.n` canonical residues mod `Q_STREAM`,
+/// gadget-major) on demand without materializing `A_l`, directly contracting row `col % n` of `INTT * A_l`
+/// in `O(ell * n^2 / 2)` followed by `ell` length-`n` `NTT^T` transforms.
+pub fn extract_h_prime_row_ntt(
+    p: &StreamParams,
+    seed: &Digest,
+    layer: u64,
+    w: &IntWeight,
+    col: usize,
+) -> Result<Vec<u64>, StreamError> {
+    p.validate()?;
+    if w.k == 0 || col >= w.n {
+        return Err(StreamError::Shape);
+    }
+    let (n, m, two_n) = (p.n, p.chain_len(), 2 * p.n);
+    let (jb, j_local) = (col / n, col % n);
+    let ctx = Ctx::new(p, seed, layer, w);
+    let f = mask_polys(&ctx.aux, p, &ctx.a_specs, w, jb);
+    let (wp, wm) = chain_inputs(&ctx.aux, p, &f);
+    drop(f);
+    let ntt = NttQ::for_degree(n);
+    let hk = inv5_powers(n, m);
+
+    let partials: Vec<Vec<Vec<u64>>> = par_map(2, |ch| {
+        let w_k = if ch == 0 { &wp } else { &wm };
+        let a_specs = if ch == 0 { &ctx.ksk_a.plus } else { &ctx.ksk_a.minus };
+        let mut m_acc = vec![vec![0u64; n]; p.ell];
+        let mut tw = vec![(0u64, 0u64); n];
+        let mut visit = |k: usize, digits: &[Vec<i64>], _dspec: &[Vec<u64>]| {
+            let hk_j = (hk[k] * j_local) % two_n;
+            for (s, slot) in tw.iter_mut().enumerate() {
+                let e = ((2 * s + 1) * hk_j) % two_n;
+                *slot = if ch == 0 { ntt.psi_pow[(two_n - e) % two_n] } else { ntt.psi_pow[e] };
+            }
+            for (l, d_poly) in digits.iter().enumerate() {
+                let mut d_hat: Vec<u64> = d_poly.iter().map(|&d| res_q(d as i128)).collect();
+                ntt.fwd(&mut d_hat);
+                let acc = &mut m_acc[l];
+                if ch == 0 {
+                    for s in 0..n {
+                        let (tw_w, tw_ws) = tw[s];
+                        acc[s] = addq(acc[s], mul_shoup_q(d_hat[s], tw_w, tw_ws));
+                    }
+                } else {
+                    for s in 0..n {
+                        let (tw_w, tw_ws) = tw[s];
+                        acc[s] = addq(acc[s], mul_shoup_q(d_hat[n - 1 - s], tw_w, tw_ws));
+                    }
+                }
+            }
+        };
+        run_chain(&ctx.aux, p, w_k, a_specs, &mut visit);
+        m_acc
+    });
+
+    let (ni, nis) = ntt.n_inv;
+    let pieces: Vec<Vec<u64>> = par_map(p.ell, |l| {
+        let mut row: Vec<u64> = partials[0][l]
+            .iter()
+            .zip(&partials[1][l])
+            .map(|(&a, &b)| mul_shoup_q(addq(a, b), ni, nis))
+            .collect();
+        ntt.fwd_transpose(&mut row);
+        row
+    });
+    let mut out = Vec::with_capacity(p.ell * n);
+    for piece in pieces {
+        out.extend_from_slice(&piece);
+    }
+    Ok(out)
+}
+
+/// Packs up to `H_COL_CHUNK_ELEMS` (`16`) canonical 58-bit residues LSB-first into `H_COL_CHUNK_BYTES`
+/// (`116 B`), zero-padding any tail shorter than 16. Byte-identical to [`pack_bits`] at 58 bits.
+pub fn pack_h_col_chunk(chunk: &[u64]) -> [u8; H_COL_CHUNK_BYTES] {
+    assert!(chunk.len() <= H_COL_CHUNK_ELEMS, "H'_W chunk exceeds {H_COL_CHUNK_ELEMS} elements");
+    let mut out = [0u8; H_COL_CHUNK_BYTES];
+    let mut acc: u128 = 0;
+    let mut have: u32 = 0;
+    let mut pos: usize = 0;
+    for i in 0..H_COL_CHUNK_ELEMS {
+        let v = if i < chunk.len() {
+            assert!(chunk[i] < Q_STREAM, "H'_W entry >= Q_STREAM");
+            chunk[i]
+        } else {
+            0
+        };
+        acc |= (v as u128) << have;
+        have += STREAM_Q_BITS;
+        while have >= 8 {
+            out[pos] = acc as u8;
+            pos += 1;
+            acc >>= 8;
+            have -= 8;
+        }
+    }
+    debug_assert_eq!(have, 0);
+    debug_assert_eq!(pos, H_COL_CHUNK_BYTES);
+    out
+}
+
+pub fn h_col_leaf_digest(chunk_idx: u32, packed_116: &[u8; H_COL_CHUNK_BYTES]) -> [u8; 32] {
+    use sha2::{Digest as _, Sha256};
+    let mut h = Sha256::new();
+    h.update(H_COL_LEAF_DOMAIN);
+    h.update(chunk_idx.to_le_bytes());
+    h.update(packed_116);
+    h.finalize().into()
+}
+
+pub fn h_col_node_digest(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    use sha2::{Digest as _, Sha256};
+    let mut h = Sha256::new();
+    h.update(H_COL_NODE_DOMAIN);
+    h.update(left);
+    h.update(right);
+    h.finalize().into()
+}
+
+/// Level-1 SHA-256 Merkle commitment over one row `h_row` of `H'_W` split into `S = 16` (`116 B` packed
+/// 58-bit) chunks, zero-padded to the next power of two.
+pub fn h_col_root(h_row: &[u64]) -> [u8; 32] {
+    use sha2::{Digest as _, Sha256};
+    if h_row.is_empty() {
+        return Sha256::digest(H_COL_NODE_DOMAIN).into();
+    }
+    let n_chunks = h_row.len().div_ceil(H_COL_CHUNK_ELEMS);
+    let sz = n_chunks.next_power_of_two();
+    let mut nodes = vec![[0u8; 32]; 2 * sz];
+    for ci in 0..n_chunks {
+        let lo = ci * H_COL_CHUNK_ELEMS;
+        let hi = (lo + H_COL_CHUNK_ELEMS).min(h_row.len());
+        let packed = pack_h_col_chunk(&h_row[lo..hi]);
+        nodes[sz + ci] = h_col_leaf_digest(ci as u32, &packed);
+    }
+    for i in (1..sz).rev() {
+        nodes[i] = h_col_node_digest(&nodes[2 * i], &nodes[2 * i + 1]);
+    }
+    nodes[1]
+}
+
+/// Opens chunk `chunk_idx` of `h_row`, returning `(packed_116B, merkle_siblings)` against [`h_col_root`].
+pub fn h_col_open_chunk(h_row: &[u64], chunk_idx: u32) -> Option<([u8; H_COL_CHUNK_BYTES], Vec<[u8; 32]>)> {
+    if h_row.is_empty() {
+        return None;
+    }
+    let n_chunks = h_row.len().div_ceil(H_COL_CHUNK_ELEMS);
+    let ci = chunk_idx as usize;
+    if ci >= n_chunks {
+        return None;
+    }
+    let sz = n_chunks.next_power_of_two();
+    let mut nodes = vec![[0u8; 32]; 2 * sz];
+    let mut target_packed = [0u8; H_COL_CHUNK_BYTES];
+    for c in 0..n_chunks {
+        let lo = c * H_COL_CHUNK_ELEMS;
+        let hi = (lo + H_COL_CHUNK_ELEMS).min(h_row.len());
+        let packed = pack_h_col_chunk(&h_row[lo..hi]);
+        if c == ci {
+            target_packed = packed;
+        }
+        nodes[sz + c] = h_col_leaf_digest(c as u32, &packed);
+    }
+    for i in (1..sz).rev() {
+        nodes[i] = h_col_node_digest(&nodes[2 * i], &nodes[2 * i + 1]);
+    }
+    let mut siblings = Vec::new();
+    let mut idx = sz + ci;
+    while idx > 1 {
+        siblings.push(nodes[idx ^ 1]);
+        idx >>= 1;
+    }
+    Some((target_packed, siblings))
+}
+
+/// Verifies a chunk opening `(packed_116, siblings)` against `root = h_col_root(h_row)`.
+pub fn h_col_verify_chunk(
+    root: &[u8; 32],
+    total_chunks: u32,
+    chunk_idx: u32,
+    packed_116: &[u8; H_COL_CHUNK_BYTES],
+    siblings: &[[u8; 32]],
+) -> bool {
+    if total_chunks == 0 || chunk_idx >= total_chunks {
+        return false;
+    }
+    let depth = (total_chunks as usize).next_power_of_two().trailing_zeros() as usize;
+    if siblings.len() != depth {
+        return false;
+    }
+    let mut cur = h_col_leaf_digest(chunk_idx, packed_116);
+    let mut idx = chunk_idx;
+    for sib in siblings {
+        cur = if (idx & 1) == 0 { h_col_node_digest(&cur, sib) } else { h_col_node_digest(sib, &cur) };
+        idx >>= 1;
+    }
+    &cur == root
+}
+
+pub fn h_matrix_leaf_digest(col: u32, col_root: &[u8; 32]) -> [u8; 32] {
+    use sha2::{Digest as _, Sha256};
+    let mut h = Sha256::new();
+    h.update(H_MAT_LEAF_DOMAIN);
+    h.update(col.to_le_bytes());
+    h.update(col_root);
+    h.finalize().into()
+}
+
+pub fn h_matrix_node_digest(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    use sha2::{Digest as _, Sha256};
+    let mut h = Sha256::new();
+    h.update(H_MAT_NODE_DOMAIN);
+    h.update(left);
+    h.update(right);
+    h.finalize().into()
+}
+
+/// Level-2 SHA-256 Merkle commitment over all live column roots `col_roots[0..N]` of `H'_W`, zero-padded
+/// to the next power of two.
+pub fn h_matrix_root(col_roots: &[[u8; 32]]) -> [u8; 32] {
+    use sha2::{Digest as _, Sha256};
+    if col_roots.is_empty() {
+        return Sha256::digest(H_MAT_NODE_DOMAIN).into();
+    }
+    let sz = col_roots.len().next_power_of_two();
+    let mut nodes = vec![[0u8; 32]; 2 * sz];
+    for (col, root) in col_roots.iter().enumerate() {
+        nodes[sz + col] = h_matrix_leaf_digest(col as u32, root);
+    }
+    for i in (1..sz).rev() {
+        nodes[i] = h_matrix_node_digest(&nodes[2 * i], &nodes[2 * i + 1]);
+    }
+    nodes[1]
+}
+
+/// Opens column `col` against [`h_matrix_root`], returning `(h_col_root[col], merkle_siblings)`.
+pub fn h_matrix_open_col(col_roots: &[[u8; 32]], col: u32) -> Option<([u8; 32], Vec<[u8; 32]>)> {
+    let ci = col as usize;
+    if col_roots.is_empty() || ci >= col_roots.len() {
+        return None;
+    }
+    let sz = col_roots.len().next_power_of_two();
+    let mut nodes = vec![[0u8; 32]; 2 * sz];
+    for (c, root) in col_roots.iter().enumerate() {
+        nodes[sz + c] = h_matrix_leaf_digest(c as u32, root);
+    }
+    for i in (1..sz).rev() {
+        nodes[i] = h_matrix_node_digest(&nodes[2 * i], &nodes[2 * i + 1]);
+    }
+    let mut siblings = Vec::new();
+    let mut idx = sz + ci;
+    while idx > 1 {
+        siblings.push(nodes[idx ^ 1]);
+        idx >>= 1;
+    }
+    Some((col_roots[ci], siblings))
+}
+
+/// Verifies a column root opening `(col_root, siblings)` against `matrix_root = h_matrix_root(col_roots)`.
+pub fn h_matrix_verify_col(
+    matrix_root: &[u8; 32],
+    total_cols: u32,
+    col: u32,
+    col_root: &[u8; 32],
+    siblings: &[[u8; 32]],
+) -> bool {
+    if total_cols == 0 || col >= total_cols {
+        return false;
+    }
+    let depth = (total_cols as usize).next_power_of_two().trailing_zeros() as usize;
+    if siblings.len() != depth {
+        return false;
+    }
+    let mut cur = h_matrix_leaf_digest(col, col_root);
+    let mut idx = col;
+    for sib in siblings {
+        cur = if (idx & 1) == 0 { h_matrix_node_digest(&cur, sib) } else { h_matrix_node_digest(sib, &cur) };
+        idx >>= 1;
+    }
+    &cur == matrix_root
+}
+
 /// The input-independent half of a response: `M_sess = H' vec(ksk_b) mod q` for every row (live coefficients
 /// are read by [`StreamServerLayer::apply_prestaged_scan`]) and the public `A_1, A_2`.
 pub struct PrestagedMask {
@@ -2084,20 +2603,22 @@ fn rho_live(seed: &Digest, p: &StreamParams, layer: u64, t: usize, n_cols: usize
     out
 }
 
-/// `sum a_i b_i mod q` for residues; reduces every `2^15` terms so the `u128` accumulator cannot wrap.
+/// `sum a_i b_i mod q` for residues; reduces every `2^11` terms so the `u128` accumulator cannot wrap
+/// (`2^11 * (Q_STREAM - 1)^2 < 2^127 < u128::MAX`).
 fn dot_q(a: &[u64], b: &[u64]) -> u64 {
     let mut acc = 0u64;
-    for (ca, cb) in a.chunks(1 << 15).zip(b.chunks(1 << 15)) {
+    for (ca, cb) in a.chunks(1 << 11).zip(b.chunks(1 << 11)) {
         let s: u128 = ca.iter().zip(cb).map(|(&x, &y)| x as u128 * y as u128).sum();
         acc = addq(acc, (s % Q_STREAM as u128) as u64);
     }
     acc
 }
 
-/// `sum u_i b_i mod q` for residues `u` and centered `b`.
+/// `sum u_i b_i mod q` for residues `u` and centered `b`; reduces every `2^11` terms so `i128` cannot wrap
+/// (`2^11 * Q_STREAM * (Q_STREAM / 2) < 2^126 < i128::MAX`).
 fn dot_q_signed(u: &[u64], b: &[i64]) -> u64 {
     let mut acc = 0u64;
-    for (cu, cb) in u.chunks(1 << 15).zip(b.chunks(1 << 15)) {
+    for (cu, cb) in u.chunks(1 << 11).zip(b.chunks(1 << 11)) {
         let s: i128 = cu.iter().zip(cb).map(|(&x, &y)| x as i128 * y as i128).sum();
         acc = addq(acc, s.rem_euclid(Q_STREAM as i128) as u64);
     }
@@ -2171,9 +2692,9 @@ impl DirectStreamSketch {
     }
 
     /// Wire size of the serialized sketch (excluding the layer record): `tau` packing probes and `tau` scan
-    /// vectors at `54` bits per residue.
+    /// vectors at `STREAM_Q_BITS` (58) bits per residue.
     pub fn state_bytes(&self) -> usize {
-        32 + (self.c.len() * (self.params.ell * self.params.n + self.k) * 54).div_ceil(8)
+        32 + (self.c.len() * (self.params.ell * self.params.n + self.k) * STREAM_Q_BITS as usize).div_ceil(8)
     }
 
     pub fn probes(&self) -> usize {
@@ -2298,9 +2819,9 @@ impl SketchBundle {
         o.extend_from_slice(&sk.rho_seed);
         o.extend_from_slice(&(sk.c.len() as u32).to_le_bytes());
         let flat_c: Vec<u64> = sk.c.iter().flatten().flatten().copied().collect();
-        o.extend_from_slice(&pack_bits(&flat_c, 54));
+        o.extend_from_slice(&pack_bits(&flat_c, STREAM_Q_BITS));
         let flat_u: Vec<u64> = sk.u.iter().flatten().copied().collect();
-        o.extend_from_slice(&pack_bits(&flat_u, 54));
+        o.extend_from_slice(&pack_bits(&flat_u, STREAM_Q_BITS));
         o
     }
 
@@ -2334,7 +2855,7 @@ impl SketchBundle {
         let (w_digest, mask_digest) = (r.digest()?, r.digest()?);
         let rho_seed = r.digest()?;
         let tau_probes = r.u32()? as usize;
-        if k == 0 || n_cols == 0 || max_rows == 0 || !(4..=50).contains(&delta_bits) || tau_probes == 0 || tau_probes > 64
+        if k == 0 || n_cols == 0 || max_rows == 0 || !(4..=54).contains(&delta_bits) || tau_probes == 0 || tau_probes > 64
             || msg < 1 || msg > i64::MAX as u64 || noise_bound >= (1u64 << delta_bits) / 2 || k > 1 << 24 || n_cols > 1 << 24
         {
             return Err(BundleError::Invalid);
@@ -2344,10 +2865,10 @@ impl SketchBundle {
             w_digest, mask_digest, noise_bound,
         };
         let c_len = tau_probes * ell * n;
-        let c_bytes = (c_len * 54).div_ceil(8);
-        let flat_c = unpack_bits(r.take(c_bytes)?, 54, c_len).ok_or(BundleError::Invalid)?;
+        let c_bytes = (c_len * STREAM_Q_BITS as usize).div_ceil(8);
+        let flat_c = unpack_bits(r.take(c_bytes)?, STREAM_Q_BITS, c_len).ok_or(BundleError::Invalid)?;
         let u_len = tau_probes * k;
-        let flat_u = unpack_bits(r.take((u_len * 54).div_ceil(8))?, 54, u_len).ok_or(BundleError::Invalid)?;
+        let flat_u = unpack_bits(r.take((u_len * STREAM_Q_BITS as usize).div_ceil(8))?, STREAM_Q_BITS, u_len).ok_or(BundleError::Invalid)?;
         if !r.0.is_empty() {
             return Err(BundleError::TrailingBytes);
         }
@@ -2419,13 +2940,19 @@ mod tests {
 
     #[test]
     fn q_stream_is_prime_and_gadget_covers_it() {
+        assert_eq!(Q_STREAM, (1u64 << 58) - 9 * (1u64 << 28) + 1);
+        assert_eq!(STREAM_Q_BITS, 58);
+        assert_eq!(STREAM_Q_FOLD, 2_415_919_103);
         let mut d = Q_STREAM - 1;
         let mut s = 0;
         while d % 2 == 0 {
             d /= 2;
             s += 1;
         }
-        assert!(s >= 14);
+        assert_eq!(s, 28, "Q_STREAM - 1 must be divisible by exactly 2^28");
+        for shift in 1..=STREAM_PROTH_MAX_DELTA_BITS {
+            assert_eq!(Q_STREAM % (1u64 << shift), 1, "Q_STREAM % 2^{shift} must equal 1");
+        }
         for a in [2u64, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37] {
             let mut x = powq(a, d);
             if x == 1 || x == Q_STREAM - 1 {
@@ -2437,11 +2964,47 @@ mod tests {
             });
             assert!(ok, "Miller-Rabin base {a}");
         }
-        for c in [0u64, 1, Q_STREAM / 2, Q_STREAM / 2 + 1, Q_STREAM - 1, 123456789123456] {
-            let digits = decompose(c, 14, 4);
-            let sum = digits.iter().enumerate().fold(0i128, |acc, (l, &d)| acc + ((d as i128) << (14 * l)));
+        for c in [0u64, 1, Q_STREAM / 2, Q_STREAM / 2 + 1, Q_STREAM - 1, 123_456_789_123_456_789] {
+            let digits = decompose(c, 8, 8);
+            let sum = digits.iter().enumerate().fold(0i128, |acc, (l, &dig)| acc + ((dig as i128) << (8 * l)));
             assert_eq!(res_q(sum), c);
-            assert!(digits.iter().all(|&d| d.abs() <= 1 << 13));
+            assert!(digits.iter().all(|&dig| dig.abs() <= 1 << 7));
+        }
+        // Exhaustively check 2-fold mulq and GLSL mulq29 against exact u128 % Q_STREAM across 200k inputs.
+        let mut rng = SplitMix64::new(0x58B1_7701);
+        let corners = [
+            0u64,
+            1,
+            2,
+            STREAM_Q_FOLD,
+            STREAM_Q_FOLD + 1,
+            (1u64 << 29) - 1,
+            1u64 << 29,
+            Q_STREAM / 2,
+            Q_STREAM / 2 + 1,
+            (1u64 << 57) - 1,
+            1u64 << 57,
+            Q_STREAM - STREAM_Q_FOLD,
+            Q_STREAM - 2,
+            Q_STREAM - 1,
+        ];
+        let mulq29 = |h: u64| -> u64 {
+            const M29: u64 = (1u64 << 29) - 1;
+            let t = (h >> 29) * STREAM_Q_FOLD + ((h & M29) << 29);
+            let t2 = (t >> 58) * STREAM_Q_FOLD + (t & STREAM_M58);
+            if t2 >= Q_STREAM { t2 - Q_STREAM } else { t2 }
+        };
+        for &a in &corners {
+            assert_eq!(mulq29(a), (((a as u128) << 29) % Q_STREAM as u128) as u64);
+            for &b in &corners {
+                assert_eq!(mulq(a, b), ((a as u128 * b as u128) % Q_STREAM as u128) as u64);
+            }
+        }
+        for _ in 0..200_000 {
+            let a = rng.next_u64() % Q_STREAM;
+            let b = rng.next_u64() % Q_STREAM;
+            assert_eq!(mulq(a, b), ((a as u128 * b as u128) % Q_STREAM as u128) as u64);
+            assert_eq!(mulq29(a), (((a as u128) << 29) % Q_STREAM as u128) as u64);
         }
     }
 
@@ -2625,7 +3188,7 @@ mod tests {
         let y_expected = scan_mod_q(pending.centered(), &s.w, 2);
         let bytes = resp.to_bytes();
         assert_eq!(bytes.len(), resp.wire_bytes());
-        assert_eq!(bytes.len(), 8 + (2 * 37 * 54usize).div_ceil(8) + 32);
+        assert_eq!(bytes.len(), 8 + (2 * 37 * STREAM_Q_BITS as usize).div_ceil(8) + 32);
         let back = StreamResponse::from_bytes(&bytes).expect("canonical");
         assert!(back == resp);
         assert_eq!(s.session.verify_and_decrypt(pending, lp, &back, &mask, &s.sketch).unwrap(), clear_product(&x, &s.w, 2));
@@ -2674,8 +3237,8 @@ mod tests {
         assert_eq!(SketchBundle::decode(&magic).err(), Some(BundleError::Magic));
         let mut high = bytes.clone();
         let len = high.len();
-        high[len - 7..].fill(0xFF);
-        assert_eq!(SketchBundle::decode(&high).err(), Some(BundleError::Invalid), "last residue is 2^54 - 1 >= q");
+        high[len - 8..].fill(0xFF);
+        assert_eq!(SketchBundle::decode(&high).err(), Some(BundleError::Invalid), "last residue is 2^58 - 1 >= q");
         // a flipped probe entry decodes but fails to verify the honest response
         let mut flipped = bytes.clone();
         let at = bytes.len() / 2;
@@ -2779,20 +3342,23 @@ mod tests {
         let ev = StreamReinsPireProfile::Everyday80.params();
         let st = StreamReinsPireProfile::Standard128.params();
         let l127 = StreamReinsPireProfile::Std128L127.params();
-        assert_eq!(ev.upload_bytes_per_row(), 55_296); // 54.0 KiB
-        assert_eq!(st.upload_bytes_per_row(), 110_592); // 108.0 KiB
-        assert_eq!(l127.upload_bytes_per_row(), 124_928); // 122.0 KiB
+        assert_eq!((ev.n, ev.q_bits, ev.z_bits, ev.ell), (2048, 58, 8, 8));
+        assert_eq!((st.n, st.q_bits, st.z_bits, st.ell), (4096, 58, 8, 8));
+        assert_eq!(ev.upload_bytes_per_row(), 118_784); // 116.0 KiB
+        assert_eq!(st.upload_bytes_per_row(), 237_568); // 232.0 KiB
         assert!(ev.executable() && st.executable() && !l127.executable());
-        assert_eq!(ev.sketch_bytes(), 110_592); // 108 KiB of packing probes; the scan half adds 2 * K * 54 / 8
+        assert_eq!(ev.sketch_bytes(), 237_568); // 232.0 KiB of packing probes; the scan half adds 2 * K * 58 / 8
         assert!(ev.validate().is_ok() && st.validate().is_ok() && l127.validate().is_err());
+        assert!(exact_bound_ok(4096, 8, 128), "8 * 4096 * 2^28 * 2^7 = 2^50 << P_AUX / 2");
         // the old per-row upload: 119.93 MB at D = 1536, n = 2048 over 61-bit coefficients
         let old = 1536usize * 5 * 2048 * 61 / 8;
-        assert!(old / ev.upload_bytes_per_row() > 2_000);
+        assert!(old / ev.upload_bytes_per_row() > 1_000);
     }
 
     #[test]
     fn production_layer_derives_a_window() {
-        // A K = 5120 column of ternary-like weights at lq = 12 (wmax 12): the window must hold the doc range.
+        // A K = 256 column of ternary-like weights at lq = 12 (wmax 12): the window must hold the doc range
+        // and Delta = 2^delta_bits must stay Proth-aligned (delta_bits <= 28 => Q_STREAM % Delta == 1).
         let mut rng = SplitMix64::new(91);
         for profile in [StreamReinsPireProfile::Everyday80, StreamReinsPireProfile::Standard128] {
             let p = profile.params();
@@ -2800,8 +3366,9 @@ mod tests {
             let w: Vec<i8> = (0..k * n_cols).map(|_| (rng.next_u64() % 3) as i8 - 1).map(|v| v * 12).collect();
             let iw = IntWeight::from_integers(k, n_cols, w).unwrap();
             let lp = StreamLayerParams::derive(&p, &CRS, 0, &iw, 8, [0; 32]).expect("derive");
-            assert!(lp.delta_bits >= 20 && lp.delta_bits <= 40, "{} delta_bits {}", profile.name(), lp.delta_bits);
-            assert!(lp.msg_abs_max > 1 << 16, "{} window {}", profile.name(), lp.msg_abs_max);
+            assert!(lp.delta_bits >= 20 && lp.delta_bits <= STREAM_PROTH_MAX_DELTA_BITS, "{} delta_bits {}", profile.name(), lp.delta_bits);
+            assert!(lp.delta_is_proth_aligned(), "{} Delta must divide Q_STREAM - 1", profile.name());
+            assert!(lp.msg_abs_max > 1 << 24, "{} window {}", profile.name(), lp.msg_abs_max);
         }
     }
 
@@ -2887,7 +3454,13 @@ mod tests {
         let src = std::fs::read_to_string(&header_path).expect("read shared constants header");
         let must_contain = [
             format!("STREAM_Q_CONST = {Q_STREAM}ull"),
+            format!("STREAM_Q_BITS_CONST = {STREAM_Q_BITS};"),
+            format!("STREAM_Q_FOLD_CONST = {STREAM_Q_FOLD}ull"),
             format!("STREAM_P_AUX_CONST = {P_AUX}ull"),
+            format!("STREAM_LIMB_BITS_CONST = {LIMB_BITS};"),
+            format!("STREAM_PROTH_MAX_DELTA_BITS_CONST = {STREAM_PROTH_MAX_DELTA_BITS};"),
+            "STREAM_DEFAULT_Z_BITS = 8;".to_string(),
+            "STREAM_DEFAULT_ELL = 8;".to_string(),
             format!("STREAM_CBD_ETA_CONST = {STREAM_CBD_ETA};"),
             format!("STREAM_SKETCH_TAU_CONST = {STREAM_SKETCH_TAU};"),
             format!("STREAM_Y_CHUNK_CONST = {Y_CHUNK};"),
@@ -2905,9 +3478,270 @@ mod tests {
             "\"DPW/YCOL/LEAF/v1\"".to_string(),
             "\"DPW/YCOL/NODE/v1\"".to_string(),
             "\"DPW/MANIFEST/v1\"".to_string(),
+            "\"DPW/HCOL/CHUNK/v1\"".to_string(),
+            "\"DPW/HCOL/NODE/v1\"".to_string(),
+            "\"DPW/HMAT/COL/v1\"".to_string(),
+            "\"DPW/HMAT/NODE/v1\"".to_string(),
         ];
         for pat in must_contain {
             assert!(src.contains(&pat), "shared header missing canonical constant/tag: {pat}");
         }
+    }
+
+    /// Proves that 58-bit Delta-aligned `Q_STREAM` (`Q_STREAM % Delta == 1` for all `Delta = 2^d`, `d <= 28`)
+    /// eliminates wrap-around flips in 3-holder split-key `Okada-Takagi` local rounding across hundreds of
+    /// mod-`Q_STREAM` wrapped ciphertexts.
+    #[test]
+    fn proth_aligned_split_key_okada_takagi_zero_wrap_flips() {
+        let mut rng = SplitMix64::new(0x0CAD_A580);
+        let n = 32usize;
+        let k = 64usize;
+        let n_cols = 64usize;
+        let s = setup(n, k, n_cols, 1, 12, &mut rng);
+        let lp = &s.server.public;
+        assert!(lp.delta_is_proth_aligned(), "derived Delta=2^{} must be Proth-aligned", lp.delta_bits);
+
+        let x = activations(lp, 1, &mut rng);
+        let truth = clear_product(&x, &s.w, 1);
+        let (query, pending) = s.session.encrypt(lp, &x).expect("encrypt");
+        let (resp, _rec, mask) = s.server.respond(&s.w, &query, s.session.upload()).expect("respond");
+        let single_dec = s.session.verify_and_decrypt(pending, lp, &resp, &mask, &s.sketch).expect("single decrypt");
+        assert_eq!(single_dec, truth);
+
+        // Split the secret `s` into 3 additive shares mod Q_STREAM: s_0 + s_1 + s_2 == s (mod Q_STREAM).
+        let s_q: Vec<u64> = s.session.secrets[0].iter().map(|&v| res_q(v as i128)).collect();
+        let s0: Vec<u64> = (0..n).map(|_| rng.next_u64() % Q_STREAM).collect();
+        let s1: Vec<u64> = (0..n).map(|_| rng.next_u64() % Q_STREAM).collect();
+        let s2: Vec<u64> = (0..n).map(|i| subq(s_q[i], addq(s0[i], s1[i]))).collect();
+        let shares = [s0, s1, s2];
+
+        let ntt = NttQ::for_degree(n);
+        let ring_mul_q = |a: &[u64], b: &[u64]| -> Vec<u64> {
+            let (mut fa, mut fb) = (a.to_vec(), b.to_vec());
+            ntt.fwd(&mut fa);
+            ntt.fwd(&mut fb);
+            for (x, &y) in fa.iter_mut().zip(&fb) {
+                *x = mulq(*x, y);
+            }
+            ntt.inv(&mut fa);
+            fa
+        };
+
+        // Precompute each holder's local unmask `d_h = A_1 * s_h + A_2 * tau_{-1}(s_h) mod Q_STREAM` for all blocks.
+        let blocks = lp.blocks();
+        let mut holder_unmask = [vec![0u64; n_cols], vec![0u64; n_cols], vec![0u64; n_cols]];
+        for h in 0..3 {
+            let s_conj = tau(2 * n - 1, &shares[h]);
+            for jb in 0..blocks {
+                let p1 = ring_mul_q(&mask.a1[jb], &shares[h]);
+                let p2 = ring_mul_q(&mask.a2[jb], &s_conj);
+                for c in 0..n {
+                    let col = jb * n + c;
+                    if col < n_cols {
+                        holder_unmask[h][col] = addq(p1[c], p2[c]);
+                    }
+                }
+            }
+        }
+
+        // Test multiple ceremony masks forcing > 50% mod-Q wrap-arounds across the 3-holder sum!
+        let delta = lp.delta();
+        assert_eq!(Q_STREAM % delta, 1);
+        let m_tot = (Q_STREAM - 1) / delta; // exact because r_Q == 1
+        let gamma: u64 = 32; // >= 4 * t for t = 3 holders
+        assert_eq!(delta % gamma, 0);
+        let div = delta / gamma;
+        let mod_ring = m_tot as u128 * gamma as u128;
+
+        let mut total_checks = 0usize;
+        let mut wrapped_checks = 0usize;
+        for trial in 0..16 {
+            let _ = trial;
+            for col in 0..n_cols {
+                // Uniform additive mask r = r0 + r1 + r2 mod m_tot to exercise wrapped phase sums across [0, Q).
+                let r0 = rng.next_u64() % m_tot;
+                let r1 = rng.next_u64() % m_tot;
+                let r2 = rng.next_u64() % m_tot;
+                let r_sum = ((r0 as u128 + r1 as u128 + r2 as u128) % m_tot as u128) as u64;
+                let rs = [r0, r1, r2];
+
+                let mut raw_u_sum: u128 = 0;
+                let mut u_hat_sum: u128 = 0;
+                for h in 0..3 {
+                    let base = if h == 0 { addq(resp.b_star[col], holder_unmask[h][col]) } else { holder_unmask[h][col] };
+                    let mask_term = mulq(delta, rs[h]);
+                    let u_h = addq(base, mask_term);
+                    raw_u_sum += u_h as u128;
+                    // Holder-local Okada-Takagi rounding: floor((u_h + D/2) / D) mod (M_tot * gamma).
+                    let u_hat_h = ((u_h as u128 + (div / 2) as u128) / div as u128) % mod_ring;
+                    u_hat_sum = (u_hat_sum + u_hat_h) % mod_ring;
+                }
+                if raw_u_sum >= Q_STREAM as u128 {
+                    wrapped_checks += 1;
+                }
+                total_checks += 1;
+
+                // King rounds `u_hat_sum / gamma` mod `M_tot`, then unmasks `r_sum`.
+                let y_hat = ((u_hat_sum + (gamma / 2) as u128) / gamma as u128) % m_tot as u128;
+                let m_mod = ((y_hat + m_tot as u128 - r_sum as u128) % m_tot as u128) as u64;
+                let m_signed = if m_mod > m_tot / 2 { m_mod as i64 - m_tot as i64 } else { m_mod as i64 };
+                assert_eq!(m_signed, truth[col], "split-key Okada-Takagi mismatch at col={col}");
+            }
+        }
+        assert!(wrapped_checks > total_checks / 2, "expected >50% mod-Q wraps, got {wrapped_checks}/{total_checks}");
+    }
+
+    /// Verifies `extract_h_prime_block_ntt` and `extract_h_prime_row_ntt` match `StreamServerLayer::respond`
+    /// (`b* - Y == <h_{j*}, ksk_b> mod Q_STREAM`) bit-for-bit at `n = 32, 256, 2048`.
+    #[test]
+    fn ntt_h_prime_extractor_matches_respond_at_n32_n256_n2048() {
+        let mut rng = SplitMix64::new(0x4E54_5448);
+
+        // 1. n = 32 (ragged 2 blocks, multi-row): verify EVERY live column via block AND row extractor + adjoint!
+        {
+            let p = StreamParams::insecure_test(32);
+            let (k, n_cols, rows) = (70usize, 50usize, 2usize);
+            let w = small_weight(k, n_cols, 7, &mut rng);
+            let (server, _mask) = StreamServerLayer::setup(&p, &CRS, 13, &w, rows).unwrap();
+            let lp = &server.public;
+            let entropy = SeedSource::FixedForBenchmark(b"ntt-h-n32");
+            let sess = StreamSession::new(&p, &CRS, rows, &entropy).unwrap();
+            let x = activations(lp, rows, &mut rng);
+            let (query, _pending) = sess.encrypt(lp, &x).unwrap();
+            let (resp, rec, _mask2) = server.respond(&w, &query, sess.upload()).unwrap();
+            let y = rec.y();
+            let ksk_flats: Vec<Vec<u64>> = sess.upload().iter().map(|u| u.b.iter().flatten().copied().collect()).collect();
+
+            let blk0 = extract_h_prime_block_ntt(&p, &CRS, 13, &w, 0).unwrap();
+            let blk1 = extract_h_prime_block_ntt(&p, &CRS, 13, &w, 1).unwrap();
+            assert_eq!(blk0.len(), 32);
+            assert_eq!(blk1.len(), 32);
+            for col in 0..n_cols {
+                let from_blk = if col < 32 { &blk0[col] } else { &blk1[col - 32] };
+                let from_row = extract_h_prime_row_ntt(&p, &CRS, 13, &w, col).unwrap();
+                assert_eq!(&from_row, from_blk, "n=32 col={col} row vs block mismatch");
+                for t in 0..rows {
+                    let want = subq(resp.b_star[t * n_cols + col], y[t * n_cols + col]);
+                    let got = dot_q(&from_row, &ksk_flats[t]);
+                    assert_eq!(got, want, "n=32 row={t} col={col} b*-Y != <h, ksk>");
+                }
+            }
+            // Cross-check against public_packing_adjoint: sum_j rho[j] * h_j == H'^T * rho.
+            let rho: Vec<u64> = (0..n_cols).map(|_| rng.next_u64() % Q_STREAM).collect();
+            let adj = public_packing_adjoint(lp, &w, &[rho.clone()]).unwrap();
+            let adj_flat: Vec<u64> = adj[0].iter().flatten().copied().collect();
+            let mut lin = vec![0u64; p.ell * p.n];
+            for col in 0..n_cols {
+                let row = if col < 32 { &blk0[col] } else { &blk1[col - 32] };
+                for (dst, &hv) in lin.iter_mut().zip(row) {
+                    *dst = addq(*dst, mulq(rho[col], hv));
+                }
+            }
+            assert_eq!(lin, adj_flat, "n=32 H'_W^T * rho mismatch vs public_packing_adjoint");
+        }
+
+        // 2. n = 256 (ragged 2 blocks): verify block 0 + disputed rows across both blocks!
+        {
+            let p = StreamParams::insecure_test(256);
+            let (k, n_cols, rows) = (300usize, 270usize, 1usize);
+            let w = small_weight(k, n_cols, 7, &mut rng);
+            let (server, _mask) = StreamServerLayer::setup(&p, &CRS, 17, &w, rows).unwrap();
+            let lp = &server.public;
+            let entropy = SeedSource::FixedForBenchmark(b"ntt-h-n256");
+            let sess = StreamSession::new(&p, &CRS, rows, &entropy).unwrap();
+            let x = activations(lp, rows, &mut rng);
+            let (query, _pending) = sess.encrypt(lp, &x).unwrap();
+            let (resp, rec, _mask2) = server.respond(&w, &query, sess.upload()).unwrap();
+            let y = rec.y();
+            let ksk_flat: Vec<u64> = sess.upload()[0].b.iter().flatten().copied().collect();
+
+            let blk0 = extract_h_prime_block_ntt(&p, &CRS, 17, &w, 0).unwrap();
+            for col in 0..256 {
+                let want = subq(resp.b_star[col], y[col]);
+                assert_eq!(dot_q(&blk0[col], &ksk_flat), want, "n=256 block0 col={col}");
+            }
+            for col in [0usize, 1, 127, 255, 256, 269] {
+                let row = extract_h_prime_row_ntt(&p, &CRS, 17, &w, col).unwrap();
+                if col < 256 {
+                    assert_eq!(row, blk0[col], "n=256 row vs block0 at col={col}");
+                }
+                let want = subq(resp.b_star[col], y[col]);
+                assert_eq!(dot_q(&row, &ksk_flat), want, "n=256 row col={col}");
+            }
+        }
+
+        // 3. n = 2048 (production Everyday80: n=2048, ell=8, z_bits=8): full block + single-row checks!
+        {
+            let p = StreamReinsPireProfile::Everyday80.params();
+            let (k, n_cols, rows) = (2048usize, 2048usize, 1usize);
+            let w = small_weight(k, n_cols, 12, &mut rng);
+            let (server, _mask) = StreamServerLayer::setup(&p, &CRS, 23, &w, rows).unwrap();
+            let lp = &server.public;
+            assert!(lp.delta_is_proth_aligned());
+            let entropy = SeedSource::FixedForBenchmark(b"ntt-h-n2048");
+            let sess = StreamSession::new(&p, &CRS, rows, &entropy).unwrap();
+            let x = activations(lp, rows, &mut rng);
+            let (query, _pending) = sess.encrypt(lp, &x).unwrap();
+            let (resp, rec, _mask2) = server.respond(&w, &query, sess.upload()).unwrap();
+            let y = rec.y();
+            let ksk_flat: Vec<u64> = sess.upload()[0].b.iter().flatten().copied().collect();
+
+            let blk0 = extract_h_prime_block_ntt(&p, &CRS, 23, &w, 0).unwrap();
+            assert_eq!(blk0.len(), 2048);
+            for col in 0..n_cols {
+                let want = subq(resp.b_star[col], y[col]);
+                assert_eq!(dot_q(&blk0[col], &ksk_flat), want, "Everyday80 n=2048 col={col}");
+            }
+            for col in [0usize, 777, 2047] {
+                let row = extract_h_prime_row_ntt(&p, &CRS, 23, &w, col).unwrap();
+                assert_eq!(row, blk0[col], "Everyday80 n=2048 row vs block at col={col}");
+            }
+        }
+    }
+
+    #[test]
+    fn h_prime_merkle_roots_and_openings_verify_and_reject_tamper() {
+        let mut rng = SplitMix64::new(0x484D_4552);
+        // Check 116-byte chunk packing matches `pack_bits(..., 58)` byte-for-byte.
+        let chunk: Vec<u64> = (0..H_COL_CHUNK_ELEMS).map(|_| rng.next_u64() % Q_STREAM).collect();
+        let packed = pack_h_col_chunk(&chunk);
+        assert_eq!(packed.len(), 116);
+        assert_eq!(packed.as_slice(), pack_bits(&chunk, STREAM_Q_BITS).as_slice());
+
+        // Level-1 h_col_root + chunk openings (ell=8, n=32 => 256 residues => 16 chunks, depth 4).
+        let n_cols = 37usize;
+        let row_len = 8 * 32;
+        let total_chunks = (row_len / H_COL_CHUNK_ELEMS) as u32;
+        let mut col_roots = Vec::with_capacity(n_cols);
+        for c in 0..n_cols {
+            let h_row: Vec<u64> = (0..row_len).map(|_| rng.next_u64() % Q_STREAM).collect();
+            let croot = h_col_root(&h_row);
+            if c < 3 || c == n_cols - 1 {
+                for ci in [0u32, 7, total_chunks - 1] {
+                    let (p116, sibs) = h_col_open_chunk(&h_row, ci).expect("open chunk");
+                    assert!(h_col_verify_chunk(&croot, total_chunks, ci, &p116, &sibs));
+                    let mut bad_p = p116;
+                    bad_p[0] ^= 1;
+                    assert!(!h_col_verify_chunk(&croot, total_chunks, ci, &bad_p, &sibs));
+                    assert!(!h_col_verify_chunk(&croot, total_chunks, (ci + 1) % total_chunks, &p116, &sibs));
+                }
+                assert!(h_col_open_chunk(&h_row, total_chunks).is_none());
+            }
+            col_roots.push(croot);
+        }
+
+        // Level-2 h_matrix_root + column openings (ragged n_cols=37 => next pow2 = 64, depth 6).
+        let mroot = h_matrix_root(&col_roots);
+        for col in [0u32, 1, 18, 36] {
+            let (cr, sibs) = h_matrix_open_col(&col_roots, col).expect("open col");
+            assert_eq!(cr, col_roots[col as usize]);
+            assert_eq!(sibs.len(), 6);
+            assert!(h_matrix_verify_col(&mroot, n_cols as u32, col, &cr, &sibs));
+            let mut bad_cr = cr;
+            bad_cr[31] ^= 1;
+            assert!(!h_matrix_verify_col(&mroot, n_cols as u32, col, &bad_cr, &sibs));
+            assert!(!h_matrix_verify_col(&mroot, n_cols as u32, (col + 1) % n_cols as u32, &cr, &sibs));
+        }
+        assert!(h_matrix_open_col(&col_roots, n_cols as u32).is_none());
     }
 }

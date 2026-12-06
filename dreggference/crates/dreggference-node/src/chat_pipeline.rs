@@ -30,7 +30,7 @@ use dark_pouw::bonsai_ternary_pouw::IntWeight;
 use dark_pouw::par::par_map;
 use dark_pouw::stream_reinspire::{
     pack_bits, unpack_bits, KskUpload, PrestagedMask, SketchBundle, StreamError, StreamMaskPublic,
-    DirectStreamSketch, StreamParams, StreamServerLayer, Q_STREAM,
+    DirectStreamSketch, StreamParams, StreamServerLayer, Q_STREAM, STREAM_Q_BITS,
 };
 use dark_pouw::xof::SeedSource;
 use dreggference_wire::channel::{
@@ -232,7 +232,7 @@ pub fn export_client(
         body.extend_from_slice(&(sketch.len() as u32).to_le_bytes());
         body.extend_from_slice(&sketch);
         let flat: Vec<u64> = mask.a1.iter().chain(&mask.a2).flatten().copied().collect();
-        body.extend_from_slice(&pack_bits(&flat, 54));
+        body.extend_from_slice(&pack_bits(&flat, STREAM_Q_BITS));
     }
     let signature = signer.sign(&bundle_digest(&body)).to_bytes();
     let mut f = std::fs::File::create(out_dir.join(SKETCH_FILE))?;
@@ -312,7 +312,7 @@ impl ChatSketchBundle {
                 return Err(serialization("DRGSKI01: layer record does not match its entry"));
             }
             let (blocks, n) = (lp.blocks(), lp.params.n);
-            let flat = unpack_bits(take(&mut b, (2 * blocks * n * 54).div_ceil(8))?, 54, 2 * blocks * n)
+            let flat = unpack_bits(take(&mut b, (2 * blocks * n * STREAM_Q_BITS as usize).div_ceil(8))?, STREAM_Q_BITS, 2 * blocks * n)
                 .filter(|v| v.iter().all(|&x| x < Q_STREAM))
                 .ok_or_else(|| serialization("DRGSKI01: mask"))?;
             let part = |from: usize| (0..blocks).map(|j| flat[(from + j) * n..(from + j + 1) * n].to_vec()).collect();

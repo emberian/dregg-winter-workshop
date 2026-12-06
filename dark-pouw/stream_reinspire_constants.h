@@ -14,11 +14,13 @@
 namespace dpw {
 
 // Ciphertext and auxiliary moduli.
-constexpr uint64_t STREAM_Q_CONST = 18014398508400641ull;          // largest prime < 2^54 with q = 1 mod 16384
-constexpr int      STREAM_Q_BITS_CONST = 54;
+constexpr uint64_t STREAM_Q_CONST = 288230373735792641ull;         // (1ull << 58) - 9 * (1ull << 28) + 1 (Delta-aligned Proth prime)
+constexpr int      STREAM_Q_BITS_CONST = 58;
+constexpr uint64_t STREAM_Q_FOLD_CONST = 2415919103ull;            // (1ull << 58) - STREAM_Q_CONST = 9 * (1ull << 28) - 1
 constexpr uint64_t STREAM_P_AUX_CONST = 2104331932528386049ull;    // 1 + 8192 * 333 * Q5
 constexpr int      STREAM_RING_N_MAX_CONST = 4096;
-constexpr int      STREAM_LIMB_BITS_CONST = 27;
+constexpr int      STREAM_LIMB_BITS_CONST = 29;
+constexpr int      STREAM_PROTH_MAX_DELTA_BITS_CONST = 28;         // Q_STREAM % 2^d == 1 for all d <= 28
 constexpr int      STREAM_CBD_ETA_CONST = 20;
 constexpr double   STREAM_FAIL_LOG2_MAX_CONST = -64.0;
 constexpr int      STREAM_SKETCH_TAU_CONST = 2;
@@ -28,8 +30,8 @@ constexpr size_t   STREAM_OPERAND_LEAF_ENTRIES_CONST = 65536;      // 1 << 16
 // Shipping profile ring & gadget parameters.
 constexpr int      STREAM_EVERYDAY80_N = 2048;
 constexpr int      STREAM_STANDARD128_N = 4096;
-constexpr int      STREAM_DEFAULT_Z_BITS = 14;
-constexpr int      STREAM_DEFAULT_ELL = 4;
+constexpr int      STREAM_DEFAULT_Z_BITS = 8;
+constexpr int      STREAM_DEFAULT_ELL = 8;
 
 // RFC 9861 TurboSHAKE256 domain separation bytes (matching hfhss_wire::keccak::ds).
 constexpr uint8_t  STREAM_TS_LEAF = 0x10;
@@ -54,11 +56,17 @@ inline constexpr char STREAM_TAG_PROBE[]             = "dark-pouw/stream-reinspi
 inline constexpr char STREAM_TAG_OPERAND_LEAF[]      = "dark-pouw/operand-leaf/v1";
 inline constexpr char STREAM_TAG_OPERAND[]           = "dark-pouw/operand/v1";
 
-// Canonical WorkerReceipt and column-Merkle SHA-256 domain tags (without NUL terminator).
+// Canonical WorkerReceipt, column-Merkle, and Dispute58 H'_W SHA-256 domain tags (without NUL terminator).
 inline constexpr char WORKER_RECEIPT_DOMAIN[]        = "DPW/RECEIPT/v1";
 inline constexpr char WORKER_YCOL_LEAF_DOMAIN[]      = "DPW/YCOL/LEAF/v1";
 inline constexpr char WORKER_YCOL_NODE_DOMAIN[]      = "DPW/YCOL/NODE/v1";
 inline constexpr char WORKER_MANIFEST_DOMAIN[]       = "DPW/MANIFEST/v1";
+inline constexpr char STREAM_HCOL_LEAF_DOMAIN[]      = "DPW/HCOL/CHUNK/v1";
+inline constexpr char STREAM_HCOL_NODE_DOMAIN[]      = "DPW/HCOL/NODE/v1";
+inline constexpr char STREAM_HMAT_LEAF_DOMAIN[]      = "DPW/HMAT/COL/v1";
+inline constexpr char STREAM_HMAT_NODE_DOMAIN[]      = "DPW/HMAT/NODE/v1";
+constexpr size_t STREAM_HCOL_CHUNK_ELEMS_CONST       = 16;
+constexpr size_t STREAM_HCOL_CHUNK_BYTES_CONST       = (STREAM_HCOL_CHUNK_ELEMS_CONST * STREAM_Q_BITS_CONST) / 8; // 116 B
 
 // Fixed byte sizes of canonical WorkerReceipt encodings.
 constexpr size_t WORKER_RECEIPT_SIGNING_BYTES = 14 + 32 + 8 + 32 + 32 + 32 + 8; // 158 B
