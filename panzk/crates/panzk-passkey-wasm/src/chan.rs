@@ -1,6 +1,6 @@
-//! Session keys derived from one WebAuthn `prf` output: a `DRGCHN01` channel-state signer, a
-//! blinded conversation-prefix HMAC indexer, and an AES-256-GCM memory + session-snapshot vault,
-//! all inside the module's linear memory.
+//! Session keys derived from one WebAuthn `prf` output: a monotonic `DRGCHN01` channel-state
+//! signer, a blinded conversation-prefix HMAC indexer, and an AES-256-GCM memory + rollback-latched
+//! session-snapshot vault (`DRGSNAP1`), all inside the module's linear memory.
 //!
 //! The 32-byte `prf` secret is the output of the authenticator's `hmac-secret` extension for a
 //! fixed salt. It is deterministic for a credential, so a passkey synced through a keychain
@@ -14,9 +14,15 @@
 //! * `kv_index_key = HKDF-SHA256("", prf, "DRGCHN/KV-INDEX/v1")` computes blinded deterministic
 //!   conversation-prefix tags `HMAC-SHA256(kv_index_key, "DRGCHN/KV-PREFIX/v1" || prefix)` so a
 //!   returning browser or second device matches cached KV prefill blocks without leaking prompts.
+//! * `latch_key = HKDF-SHA256("", prf, "DRGCHN/SNAP-LATCH-KEY/v1")` authenticates compact
+//!   `64`-byte [`SnapshotLatchAnchor`] high-water checkpoints modeled after `qsag-core`'s
+//!   `BeltLatch` (`FsBeltWal::open_existing_at_least`), rejecting stale or equivocating
+//!   `DRGSNAP1` snapshots even on the very first restore.
 //! * `DRGCHN/STATE/v1` states are signed byte-for-byte as `dreggference-program`,
 //!   `dreggference-node`, and `keygate` (`TAG_SIGN_CHANNEL_STATE = 4`) expect:
 //!   `15 B domain || channel (32) || seq (8 LE) || cum_fee (8 LE) || mmr_root (32) || receipt_leaf (32)`.
+
+use std::collections::BTreeMap;
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -24,13 +30,17 @@ use dsig_realcrypto::sha256::sha256;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use panzk_passkey::Zeroizing;
 pub use panzk_passkey::delegation::{
-    ChannelVoucherPayload, DELEGATE_DOMAIN, STATE_DOMAIN, STATE_MESSAGE_LEN, delegation_challenge,
+    ChannelDelegationScope, ChannelVoucherPayload, DELEGATE_DOMAIN, KEY_COMMIT_DOMAIN, STATE_DOMAIN,
+    STATE_MESSAGE_LEN, blinded_key_commitment, channel_key_commitment, delegation_challenge,
+    derive_commitment_blind,
 };
 
 pub const VAULT_INFO: &[u8] = b"DRGCHN/VAULT/v1";
 pub const WRAP_INFO: &[u8] = b"DRGCHN/CHANWRAP/v1";
 pub const KV_INDEX_INFO: &[u8] = b"DRGCHN/KV-INDEX/v1";
 pub const KV_PREFIX_DOMAIN: &[u8] = b"DRGCHN/KV-PREFIX/v1";
+pub const SNAPSHOT_LATCH_INFO: &[u8] = b"DRGCHN/SNAP-LATCH-KEY/v1";
+pub const SNAPSHOT_LATCH_DOMAIN: &[u8] = b"DRGCHN/SNAP-LATCH/v1";
 
 pub const SNAPSHOT_MAGIC: &[u8; 8] = b"DRGSNAP1";
 pub const SNAPSHOT_VERSION: u8 = 1;
@@ -42,8 +52,17 @@ pub const MAX_KV_INDEX_ENTRIES: usize = 256;
 pub const MAX_SNAPSHOT_NOTE_BYTES: usize = 65_536;
 pub const CHECKPOINT_ENCODED_LEN: usize = 32 + 8 + 8 + 32 + 32 + 64;
 pub const KV_ENTRY_ENCODED_LEN: usize = 32 + 8 + 4 + 32;
+pub const SNAPSHOT_LATCH_ANCHOR_LEN: usize = 8 + 8 + 8 + 8 + 32;
 
 const VAULT_BLOB_MIN: usize = 12 + 16;
+
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
 
 fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     let mut k = Zeroizing::new([0u8; 64]);
@@ -87,6 +106,52 @@ pub fn state_message(
         receipt_leaf: *receipt_leaf,
     }
     .encode()
+}
+
+/// Monotonic high-water latch anchor for `DRGSNAP1` snapshots (`64` bytes encoded), modeled after
+/// `qsag-core`'s `BeltLatch` (`LedgerCheckpoint` / `FsBeltWal::open_existing_at_least`).
+///
+/// Retaining this anchor outside the untrusted snapshot blob store ensures that even the *very
+/// first* `snapshot_open` after a vault restore unconditionally rejects stale snapshots below
+/// `(epoch, revision, checkpoint_seq, checkpoint_cum_fee)` as well as equivocating snapshots at
+/// the exact anchored revision with a mismatched MAC tag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapshotLatchAnchor {
+    pub epoch: u64,
+    pub revision: u64,
+    pub checkpoint_seq: u64,
+    pub checkpoint_cum_fee: u64,
+    pub tag: [u8; 32],
+}
+
+impl SnapshotLatchAnchor {
+    pub fn encode(&self) -> [u8; SNAPSHOT_LATCH_ANCHOR_LEN] {
+        let mut out = [0u8; SNAPSHOT_LATCH_ANCHOR_LEN];
+        out[0..8].copy_from_slice(&self.epoch.to_le_bytes());
+        out[8..16].copy_from_slice(&self.revision.to_le_bytes());
+        out[16..24].copy_from_slice(&self.checkpoint_seq.to_le_bytes());
+        out[24..32].copy_from_slice(&self.checkpoint_cum_fee.to_le_bytes());
+        out[32..64].copy_from_slice(&self.tag);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != SNAPSHOT_LATCH_ANCHOR_LEN {
+            return None;
+        }
+        Some(Self {
+            epoch: u64::from_le_bytes(bytes[0..8].try_into().ok()?),
+            revision: u64::from_le_bytes(bytes[8..16].try_into().ok()?),
+            checkpoint_seq: u64::from_le_bytes(bytes[16..24].try_into().ok()?),
+            checkpoint_cum_fee: u64::from_le_bytes(bytes[24..32].try_into().ok()?),
+            tag: bytes[32..64].try_into().ok()?,
+        })
+    }
+
+    /// Ordering key `(epoch, revision, checkpoint_seq, checkpoint_cum_fee)` for monotonic ratchets.
+    pub const fn water_mark(&self) -> (u64, u64, u64, u64) {
+        (self.epoch, self.revision, self.checkpoint_seq, self.checkpoint_cum_fee)
+    }
 }
 
 /// Monotonic `DRGCHN01` payment-channel recovery checkpoint (`176` bytes encoded).
@@ -191,6 +256,9 @@ fn take_exact<'a>(rest: &mut &'a [u8], n: usize, what: &str) -> Result<&'a [u8],
 
 impl SessionSnapshot {
     pub fn encode(&self) -> Result<Vec<u8>, String> {
+        if self.revision == 0 {
+            return Err("snapshot revision must be >= 1".into());
+        }
         if self.kv_entries.len() > MAX_KV_INDEX_ENTRIES {
             return Err(format!("kv_entries exceeds {MAX_KV_INDEX_ENTRIES}"));
         }
@@ -205,6 +273,9 @@ impl SessionSnapshot {
         match &self.checkpoint {
             None => out.push(0),
             Some(cp) => {
+                if cp.channel_pda == [0u8; 32] {
+                    return Err("channel checkpoint channel_pda must be non-zero".into());
+                }
                 if cp.seq == 0 {
                     return Err("channel checkpoint seq must be >= 1".into());
                 }
@@ -252,11 +323,17 @@ impl SessionSnapshot {
         }
         let epoch = u64::from_le_bytes(take_exact(&mut rest, 8, "epoch")?.try_into().unwrap());
         let revision = u64::from_le_bytes(take_exact(&mut rest, 8, "revision")?.try_into().unwrap());
+        if revision == 0 {
+            return Err("snapshot revision must be >= 1".into());
+        }
         let checkpoint = match take_exact(&mut rest, 1, "has_checkpoint")?[0] {
             0 => None,
             1 => {
                 let raw = take_exact(&mut rest, CHECKPOINT_ENCODED_LEN, "checkpoint")?;
                 let cp = ChannelCheckpoint::decode(raw).ok_or("malformed checkpoint")?;
+                if cp.channel_pda == [0u8; 32] {
+                    return Err("snapshot checkpoint channel_pda must be non-zero".into());
+                }
                 if cp.seq == 0 {
                     return Err("snapshot checkpoint seq must be >= 1".into());
                 }
@@ -310,14 +387,21 @@ impl SessionSnapshot {
     }
 }
 
-/// One open passkey-delegated session.
+/// One open passkey-delegated session with per-channel monotonic voucher tracking and a
+/// `BeltLatch`-modeled high-water anchor preventing `DRGSNAP1` rollback across restores.
 pub struct Session {
     pub epoch: u64,
     key: SigningKey,
     vault_key: Option<Zeroizing<[u8; 32]>>,
     kv_index_key: Option<Zeroizing<[u8; 32]>>,
-    checkpoint: Option<ChannelCheckpoint>,
+    latch_key: Option<Zeroizing<[u8; 32]>>,
+    checkpoints: BTreeMap<[u8; 32], ChannelCheckpoint>,
+    active_channel: Option<[u8; 32]>,
     revision: u64,
+    latch_anchor: Option<SnapshotLatchAnchor>,
+    /// Set when restored under a same-epoch [`SnapshotLatchAnchor`] until `snapshot_open` verifies
+    /// a snapshot at or above the committed anchor (blocking any premature signing or sealing).
+    awaiting_anchor_sync: bool,
 }
 
 impl Drop for Session {
@@ -336,8 +420,12 @@ impl Session {
             key: SigningKey::from_bytes(&*seed),
             vault_key: None,
             kv_index_key: None,
-            checkpoint: None,
+            latch_key: None,
+            checkpoints: BTreeMap::new(),
+            active_channel: None,
             revision: 0,
+            latch_anchor: None,
+            awaiting_anchor_sync: false,
         }
     }
 
@@ -345,23 +433,43 @@ impl Session {
         self.key.verifying_key().to_bytes()
     }
 
-    pub fn challenge(&self) -> [u8; 32] {
-        delegation_challenge(&self.public(), self.epoch)
+    /// Channel-scoped `DRGDEL02` WebAuthn delegation challenge for `(self.public(), self.epoch, scope)`.
+    pub fn challenge(&self, scope: &ChannelDelegationScope) -> [u8; 32] {
+        delegation_challenge(&self.public(), self.epoch, scope)
     }
 
+    /// Active channel's latest monotonic checkpoint, if any.
     pub fn checkpoint(&self) -> Option<&ChannelCheckpoint> {
-        self.checkpoint.as_ref()
+        self.active_channel.and_then(|ch| self.checkpoints.get(&ch))
+    }
+
+    /// Latest monotonic checkpoint recorded for `channel`, if any.
+    pub fn channel_checkpoint(&self, channel: &[u8; 32]) -> Option<&ChannelCheckpoint> {
+        self.checkpoints.get(channel)
     }
 
     pub fn revision(&self) -> u64 {
         self.revision
     }
 
-    /// Derive `vault_key`, `kv_index_key`, and `wrap_key` from the tap's `prf` output and wrap the
-    /// channel key for later taps. Returns `nonce (12) || ciphertext (32) || tag (16)`.
+    /// Current committed `DRGSNAP1` high-water latch anchor, if any snapshot has been sealed or
+    /// opened (or installed via [`Self::restore_at_least`] / [`Self::enforce_latch_anchor`]).
+    pub fn latch_anchor(&self) -> Option<SnapshotLatchAnchor> {
+        self.latch_anchor
+    }
+
+    /// Whether this session was restored against an external same-epoch high-water anchor and
+    /// still requires `snapshot_open` to catch up before signing or sealing.
+    pub fn is_awaiting_anchor_sync(&self) -> bool {
+        self.awaiting_anchor_sync
+    }
+
+    /// Derive `vault_key`, `kv_index_key`, `latch_key`, and `wrap_key` from the tap's `prf`
+    /// output and wrap the channel key for later taps. Returns `nonce (12) || ciphertext (32) || tag (16)`.
     pub fn open(&mut self, prf: &[u8; 32], nonce: [u8; 12]) -> Vec<u8> {
         self.vault_key = Some(Zeroizing::new(hkdf32(b"", prf, VAULT_INFO)));
         self.kv_index_key = Some(Zeroizing::new(hkdf32(b"", prf, KV_INDEX_INFO)));
+        self.latch_key = Some(Zeroizing::new(hkdf32(b"", prf, SNAPSHOT_LATCH_INFO)));
         let wrap = Zeroizing::new(hkdf32(b"", prf, WRAP_INFO));
         let aad = self.wrap_aad();
         let sk_bytes = Zeroizing::new(self.key.to_bytes());
@@ -382,8 +490,37 @@ impl Session {
         aad
     }
 
-    /// Recover a session from a wrapped key. `pk_chan` and `epoch` are authenticated via AEAD AAD
-    /// and checked against the unwrapped Ed25519 verifying key.
+    fn compute_latch_anchor(
+        &self,
+        snap: &SessionSnapshot,
+        encoded_plaintext: &[u8],
+    ) -> Result<SnapshotLatchAnchor, String> {
+        let lk = self
+            .latch_key
+            .as_ref()
+            .ok_or_else(|| "vault is locked: call session_open or session_restore first".to_string())?;
+        let (cp_seq, cp_cum_fee) = snap.checkpoint.map_or((0, 0), |c| (c.seq, c.cum_fee));
+        let digest = sha256(encoded_plaintext);
+        let mut msg = Vec::with_capacity(SNAPSHOT_LATCH_DOMAIN.len() + 8 + 32 + 8 + 8 + 8 + 32);
+        msg.extend_from_slice(SNAPSHOT_LATCH_DOMAIN);
+        msg.extend_from_slice(&snap.epoch.to_le_bytes());
+        msg.extend_from_slice(&self.public());
+        msg.extend_from_slice(&snap.revision.to_le_bytes());
+        msg.extend_from_slice(&cp_seq.to_le_bytes());
+        msg.extend_from_slice(&cp_cum_fee.to_le_bytes());
+        msg.extend_from_slice(&digest);
+        let tag = hmac_sha256(&**lk, &msg);
+        Ok(SnapshotLatchAnchor {
+            epoch: snap.epoch,
+            revision: snap.revision,
+            checkpoint_seq: cp_seq,
+            checkpoint_cum_fee: cp_cum_fee,
+            tag,
+        })
+    }
+
+    /// Recover a session from a wrapped key without an external snapshot anchor. Callers defending
+    /// against stale-storage rollback across restarts should prefer [`Self::restore_at_least`].
     pub fn restore(prf: &[u8; 32], epoch: u64, pk_chan: &[u8; 32], wrapped: &[u8]) -> Option<Self> {
         let wrap = Zeroizing::new(hkdf32(b"", prf, WRAP_INFO));
         let mut aad = b"DRGCHN/CHANWRAP-AAD/v1".to_vec();
@@ -397,13 +534,66 @@ impl Session {
             key,
             vault_key: Some(Zeroizing::new(hkdf32(b"", prf, VAULT_INFO))),
             kv_index_key: Some(Zeroizing::new(hkdf32(b"", prf, KV_INDEX_INFO))),
-            checkpoint: None,
+            latch_key: Some(Zeroizing::new(hkdf32(b"", prf, SNAPSHOT_LATCH_INFO))),
+            checkpoints: BTreeMap::new(),
+            active_channel: None,
             revision: 0,
+            latch_anchor: None,
+            awaiting_anchor_sync: false,
         })
     }
 
-    /// Stateless `DRGCHN/STATE/v1` signature (used for explicit test vectors and throughput loops).
-    pub fn sign_state(
+    /// Recover a session from a wrapped key while enforcing an externally retained monotonic
+    /// [`SnapshotLatchAnchor`] (modeled after `qsag-core`'s `FsBeltWal::open_existing_at_least`).
+    ///
+    /// * Rejects epoch rollback (`epoch < min_anchor.epoch`) immediately.
+    /// * When `epoch == min_anchor.epoch`, latches the restored session so that:
+    ///   - signing or sealing is refused until `snapshot_open` authenticates a snapshot at or
+    ///     above `min_anchor`;
+    ///   - the very first `snapshot_open` rejects any snapshot with `revision < min_anchor.revision`,
+    ///     `checkpoint.seq < min_anchor.checkpoint_seq`, `checkpoint.cum_fee < min_anchor.checkpoint_cum_fee`,
+    ///     or an equivocating snapshot at `revision == min_anchor.revision` with `tag != min_anchor.tag`.
+    pub fn restore_at_least(
+        prf: &[u8; 32],
+        epoch: u64,
+        pk_chan: &[u8; 32],
+        wrapped: &[u8],
+        min_anchor: SnapshotLatchAnchor,
+    ) -> Result<Self, String> {
+        let mut sess = Self::restore(prf, epoch, pk_chan, wrapped)
+            .ok_or_else(|| "the wrapped channel key does not authenticate".to_string())?;
+        sess.enforce_latch_anchor(min_anchor)?;
+        Ok(sess)
+    }
+
+    /// Monotonically install or raise a committed [`SnapshotLatchAnchor`] floor on this session.
+    /// Never lowers an existing floor; rejects epoch rollback (`min_anchor.epoch > self.epoch`).
+    pub fn enforce_latch_anchor(&mut self, min_anchor: SnapshotLatchAnchor) -> Result<(), String> {
+        if min_anchor.epoch > self.epoch {
+            return Err(format!(
+                "DRGSNAP1 epoch rollback refused: session epoch {} < committed latch epoch {}",
+                self.epoch, min_anchor.epoch
+            ));
+        }
+        if min_anchor.epoch == self.epoch && min_anchor.revision == 0 {
+            return Err("invalid zero-revision DRGSNAP1 latch anchor".into());
+        }
+        if let Some(cur) = self.latch_anchor {
+            if min_anchor.water_mark() < cur.water_mark() {
+                return Ok(());
+            }
+            if min_anchor.water_mark() == cur.water_mark() && !ct_eq_32(&min_anchor.tag, &cur.tag) {
+                return Err("conflicting DRGSNAP1 latch anchor at equal water mark".into());
+            }
+        }
+        self.latch_anchor = Some(min_anchor);
+        if min_anchor.epoch == self.epoch && self.revision < min_anchor.revision {
+            self.awaiting_anchor_sync = true;
+        }
+        Ok(())
+    }
+
+    fn sign_state_raw(
         &self,
         channel: &[u8; 32],
         seq: u64,
@@ -415,9 +605,25 @@ impl Session {
         (msg, self.key.sign(&msg).to_bytes())
     }
 
-    /// Monotonic checkpoint-tracked `DRGCHN/STATE/v1` signer: enforces `seq >= 1`, refuses sequence
-    /// rollback (`seq <= prev.seq`) or fee regression (`cum_fee < prev.cum_fee`) on the active
-    /// `channel_pda`, and updates `self.checkpoint`.
+    /// Monotonic `DRGCHN/STATE/v1` signer (alias for [`Self::sign_tracked_state`]). There is no
+    /// stateless signing bypass on `Session`.
+    pub fn sign_state(
+        &mut self,
+        channel: &[u8; 32],
+        seq: u64,
+        cum_fee: u64,
+        mmr_root: &[u8; 32],
+        receipt_leaf: &[u8; 32],
+    ) -> Result<([u8; STATE_MESSAGE_LEN], [u8; 64]), String> {
+        self.sign_tracked_state(channel, seq, cum_fee, mmr_root, receipt_leaf)
+    }
+
+    /// Strict monotonic per-channel `DRGCHN/STATE/v1` signer:
+    /// * refuses signing while awaiting recovery against a committed `DRGSNAP1` high-water latch;
+    /// * enforces `channel != 0` and `seq >= 1`;
+    /// * refuses sequence rollback (`seq <= prev.seq`) or cumulative-fee regression
+    ///   (`cum_fee < prev.cum_fee`) independently for EVERY channel ever signed or restored in
+    ///   this session (switching channels cannot wipe an earlier channel's high-water mark).
     pub fn sign_tracked_state(
         &mut self,
         channel: &[u8; 32],
@@ -426,12 +632,19 @@ impl Session {
         mmr_root: &[u8; 32],
         receipt_leaf: &[u8; 32],
     ) -> Result<([u8; STATE_MESSAGE_LEN], [u8; 64]), String> {
+        if self.awaiting_anchor_sync {
+            return Err(
+                "DRGSNAP1 recovery latch armed: open a snapshot at or above the committed high-water anchor before signing"
+                    .into(),
+            );
+        }
+        if *channel == [0u8; 32] {
+            return Err("DRGCHN01 channel id must be non-zero".into());
+        }
         if seq == 0 {
             return Err("DRGCHN01 state seq must be >= 1".into());
         }
-        if let Some(prev) = &self.checkpoint
-            && prev.channel_pda == *channel
-        {
+        if let Some(prev) = self.checkpoints.get(channel) {
             if seq <= prev.seq {
                 return Err(format!(
                     "DRGCHN01 sequence rollback refused: seq {seq} <= recovered/last seq {}",
@@ -445,15 +658,17 @@ impl Session {
                 ));
             }
         }
-        let (msg, sig) = self.sign_state(channel, seq, cum_fee, mmr_root, receipt_leaf);
-        self.checkpoint = Some(ChannelCheckpoint {
+        let (msg, sig) = self.sign_state_raw(channel, seq, cum_fee, mmr_root, receipt_leaf);
+        let cp = ChannelCheckpoint {
             channel_pda: *channel,
             seq,
             cum_fee,
             mmr_root: *mmr_root,
             receipt_leaf: *receipt_leaf,
             user_sig: sig,
-        });
+        };
+        self.checkpoints.insert(*channel, cp);
+        self.active_channel = Some(*channel);
         Ok((msg, sig))
     }
 
@@ -468,7 +683,8 @@ impl Session {
     }
 
     /// Seal a structured versioned [`SessionSnapshot`] (`DRGSNAP1`) carrying the current monotonic
-    /// `DRGCHN01` checkpoint, private residual-steering vector, and blinded KV prefix index.
+    /// `DRGCHN01` checkpoint, private residual-steering vector, and blinded KV prefix index, and
+    /// advance the authenticated [`SnapshotLatchAnchor`].
     pub fn snapshot_seal(
         &mut self,
         nonce: [u8; 12],
@@ -476,28 +692,42 @@ impl Session {
         kv_entries: Vec<KvPrefixEntry>,
         note: String,
     ) -> Result<Vec<u8>, String> {
+        if self.awaiting_anchor_sync {
+            return Err(
+                "DRGSNAP1 recovery latch armed: open a snapshot at or above the committed high-water anchor before sealing"
+                    .into(),
+            );
+        }
         let vk = self
             .vault_key
             .as_ref()
             .ok_or_else(|| "vault is locked: call session_open or session_restore first".to_string())?;
         let next_rev = self.revision.checked_add(1).ok_or("snapshot revision overflow")?;
+        let active_cp = self.checkpoint().copied();
         let snap = SessionSnapshot {
             epoch: self.epoch,
             revision: next_rev,
-            checkpoint: self.checkpoint,
+            checkpoint: active_cp,
             steering,
             kv_entries,
             note,
         };
         let encoded = Zeroizing::new(snap.encode()?);
+        let anchor = self.compute_latch_anchor(&snap, &encoded)?;
         let aad = self.snapshot_aad();
         let blob = seal(&**vk, nonce, &aad, &encoded);
         self.revision = next_rev;
+        self.latch_anchor = Some(anchor);
         Ok(blob)
     }
 
-    /// Decrypt, authenticate, and validate a [`SessionSnapshot`] (`DRGSNAP1`), verifying any
-    /// embedded `DRGCHN01` signature under `self.public()` and restoring monotonic checkpoint state.
+    /// Decrypt, authenticate, and validate a [`SessionSnapshot`] (`DRGSNAP1`), enforcing:
+    /// * AEAD authentication under `(epoch, pk_chan)`;
+    /// * strict monotonic high-water latch enforcement against `self.latch_anchor` and
+    ///   `self.revision` (rejecting stale snapshots below the committed revision/seq/cum_fee AND
+    ///   equivocating snapshots at equal revision with mismatched MAC tags);
+    /// * strict RFC 8032 Ed25519 verification of any embedded `DRGCHN01` checkpoint under
+    ///   `self.public()` and per-channel anti-rollback enforcement.
     pub fn snapshot_open(&mut self, blob: &[u8]) -> Result<SessionSnapshot, String> {
         let vk = self
             .vault_key
@@ -511,14 +741,64 @@ impl Session {
         if snap.epoch != self.epoch {
             return Err("snapshot epoch does not match open session".into());
         }
+        let cand_anchor = self.compute_latch_anchor(&snap, &pt)?;
+
+        // High-water BeltLatch rollback and equivocation gate (enforced even on the first open after restore).
+        if let Some(cur) = self.latch_anchor {
+            if snap.epoch < cur.epoch {
+                return Err(format!(
+                    "stale DRGSNAP1 snapshot epoch {} below committed latch epoch {}",
+                    snap.epoch, cur.epoch
+                ));
+            }
+            if snap.epoch == cur.epoch {
+                if snap.revision < cur.revision {
+                    return Err(format!(
+                        "stale DRGSNAP1 snapshot revision {} below committed latch revision {}",
+                        snap.revision, cur.revision
+                    ));
+                }
+                if snap.revision == cur.revision && !ct_eq_32(&cand_anchor.tag, &cur.tag) {
+                    return Err(
+                        "equivocating DRGSNAP1 snapshot at anchored revision: digest/tag mismatch"
+                            .into(),
+                    );
+                }
+                if cur.checkpoint_seq > 0 {
+                    let Some(cp) = &snap.checkpoint else {
+                        return Err(
+                            "stale DRGSNAP1 snapshot stripped committed channel checkpoint".into(),
+                        );
+                    };
+                    if cp.seq < cur.checkpoint_seq {
+                        return Err(format!(
+                            "stale DRGSNAP1 snapshot checkpoint seq {} below committed latch seq {}",
+                            cp.seq, cur.checkpoint_seq
+                        ));
+                    }
+                    if cp.cum_fee < cur.checkpoint_cum_fee {
+                        return Err(format!(
+                            "stale DRGSNAP1 snapshot cum_fee {} below committed latch cum_fee {}",
+                            cp.cum_fee, cur.checkpoint_cum_fee
+                        ));
+                    }
+                }
+            }
+        }
+        if snap.revision < self.revision {
+            return Err(format!(
+                "stale DRGSNAP1 snapshot revision {} below active session revision {}",
+                snap.revision, self.revision
+            ));
+        }
+
         if let Some(cp) = &snap.checkpoint {
             let msg = state_message(&cp.channel_pda, cp.seq, cp.cum_fee, &cp.mmr_root, &cp.receipt_leaf);
             if !verify_state(&self.public(), &msg, &cp.user_sig) {
                 return Err("snapshot checkpoint signature rejected under delegated pk_chan".into());
             }
-            let should_install = match &self.checkpoint {
+            let should_install = match self.checkpoints.get(&cp.channel_pda) {
                 None => true,
-                Some(cur) if cur.channel_pda != cp.channel_pda => true,
                 Some(cur) => {
                     if cp.seq < cur.seq {
                         return Err("stale snapshot checkpoint seq below active session".into());
@@ -533,10 +813,18 @@ impl Session {
                 }
             };
             if should_install {
-                self.checkpoint = Some(*cp);
+                self.checkpoints.insert(cp.channel_pda, *cp);
             }
+            self.active_channel = Some(cp.channel_pda);
+        } else if !self.checkpoints.is_empty() {
+            return Err("stale DRGSNAP1 snapshot missing checkpoint for active channel session".into());
         }
+
         self.revision = self.revision.max(snap.revision);
+        if self.latch_anchor.is_none_or(|cur| cand_anchor.water_mark() >= cur.water_mark()) {
+            self.latch_anchor = Some(cand_anchor);
+        }
+        self.awaiting_anchor_sync = false;
         Ok(snap)
     }
 

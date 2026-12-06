@@ -13,6 +13,7 @@ unsafe_code = "deny"
 base64.workspace = true
 blake3.workspace = true
 dsig-field = { workspace = true, features = ["std"] }
+panzk-passkey.workspace = true
 ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
