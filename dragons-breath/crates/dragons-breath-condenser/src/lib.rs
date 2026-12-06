@@ -7,6 +7,7 @@ pub mod gguf;
 pub mod backend;
 pub mod hypergraph_bridge;
 pub mod sparse_moe;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod net_pool;
 pub mod spec_verify;
 #[cfg(not(target_arch = "wasm32"))]

@@ -1116,11 +1116,32 @@ pub mod rlwe_pir {
 
     #[inline]
     fn sample_cbd(rng: &mut Xof) -> i64 {
-        let mut b = [0u8; 8];
-        rng.bytes(&mut b);
-        let x = u64::from_le_bytes(b);
-        let m = (1u64 << STREAM_CBD_ETA) - 1;
-        (x & m).count_ones() as i64 - ((x >> STREAM_CBD_ETA) & m).count_ones() as i64
+        let mut acc = 0i64;
+        let mut rem = STREAM_CBD_ETA;
+        while rem >= 64 {
+            let mut ba = [0u8; 8];
+            let mut bb = [0u8; 8];
+            rng.bytes(&mut ba);
+            rng.bytes(&mut bb);
+            acc += u64::from_le_bytes(ba).count_ones() as i64
+                - u64::from_le_bytes(bb).count_ones() as i64;
+            rem -= 64;
+        }
+        if rem > 0 {
+            let m = (1u64 << rem) - 1;
+            let mut bx = [0u8; 8];
+            rng.bytes(&mut bx);
+            let x = u64::from_le_bytes(bx);
+            if rem <= 32 {
+                acc += (x & m).count_ones() as i64 - ((x >> rem) & m).count_ones() as i64;
+            } else {
+                let mut by = [0u8; 8];
+                rng.bytes(&mut by);
+                let y = u64::from_le_bytes(by);
+                acc += (x & m).count_ones() as i64 - (y & m).count_ones() as i64;
+            }
+        }
+        acc
     }
 
     #[inline]

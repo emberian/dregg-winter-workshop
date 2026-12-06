@@ -2,7 +2,7 @@
 //! reference: a 30-layer SmolLM2 Q&A, a private LoRA step with VJP and SGD, a 2D PDE stencil, and a
 //! private biometric batch search with dead-drop PIR pickup.
 //!
-//! `dragon_bench [--out PATH] [--skip-llm] [--max-new N] [--workers HOST:PORT,...] [--spawn-local-workers N]`
+//! `dragon_bench [--out PATH] [--skip-llm] [--max-new N] [--workers HOST:PORT@HEX_VK,...] [--spawn-local-workers N]`
 //!
 //! With `--workers` or `--spawn-local-workers` the SmolLM2 Q&A runs its sprayed side against real
 //! `dragon_worker` processes (silent and corrupting workers as `loss` and `byzantine` of the spawned
@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use dragons_breath_condenser::backend::{SprayConfig, SprayStats, SprayedBackend, SprayOutsourcer};
-use dragons_breath_condenser::net_pool::{spawn_local_pool, PoolOptions, TcpStripPool, WorkerFaults};
+use dragons_breath_condenser::net_pool::{parse_pinned_endpoint, spawn_local_pool, PoolOptions, TcpStripPool, WorkerFaults};
 use dragons_breath_condenser::dead_drop::{
     pickup_lwe, pickup_xor, post_matches, quantize_embeddings, Board, BiometricSearch, LwePirClient, LwePirServer, Match,
 };
@@ -180,7 +180,11 @@ fn main() {
             _local = Some(workers);
             Some(pool)
         } else if !endpoints.is_empty() {
-            Some(TcpStripPool::connect(&endpoints, PoolOptions::default()).unwrap_or_else(|e| { eprintln!("connecting to workers: {e}"); std::process::exit(1) }))
+            let pinned: Vec<_> = endpoints
+                .iter()
+                .map(|s| parse_pinned_endpoint(s).unwrap_or_else(|e| { eprintln!("bad --workers entry {s:?}: {e}"); std::process::exit(2) }))
+                .collect();
+            Some(TcpStripPool::connect_pinned(&pinned, PoolOptions::default()).unwrap_or_else(|e| { eprintln!("connecting to workers: {e}"); std::process::exit(1) }))
         } else {
             None
         };

@@ -3,7 +3,7 @@
 //! ```text
 //! dragon_chat [--prompt TEXT] [--backend clear|spray] [--loss F] [--byzantine F]
 //!             [--max-new N] [--float] [--weight-bits B] [--act-bits B]
-//!             [--workers HOST:PORT,...] [--spawn-local-workers N] [--spec-draft K]
+//!             [--workers HOST:PORT@HEX_VK,...] [--spawn-local-workers N] [--spec-draft K]
 //!             [--steer-layer L] [--steer-token TEXT --steer-alpha A] [--ablate-token TEXT] [--probe-token TEXT]
 //! ```
 //! `--workers` runs the sprayed backend against real `dragon_worker` processes (task `i` is the `i`-th endpoint);
@@ -17,7 +17,7 @@
 use std::io::Write;
 
 use dragons_breath_condenser::backend::{SprayConfig, SprayedBackend};
-use dragons_breath_condenser::net_pool::{spawn_local_pool, PoolOptions, TcpStripPool, WorkerFaults};
+use dragons_breath_condenser::net_pool::{parse_pinned_endpoint, spawn_local_pool, PoolOptions, TcpStripPool, WorkerFaults};
 use dragons_breath_condenser::spec_verify::{speculative_sprayed_generate, NgramDrafter};
 use dragons_breath_condenser::tiny_llm::chat_prompt;
 use dragons_breath_condenser::tiny_llm::{
@@ -81,7 +81,7 @@ fn parse() -> Result<Args, String> {
             "--spawn-local-workers" => a.spawn_local = val("--spawn-local-workers")?.parse().map_err(|e| format!("{e}"))?,
             "--spec-draft" => a.spec_draft = val("--spec-draft")?.parse().map_err(|e| format!("{e}"))?,
             "-h" | "--help" => {
-                println!("usage: dragon_chat [--prompt TEXT] [--backend clear|spray] [--loss F] [--byzantine F] [--max-new N] [--float] [--weight-bits B] [--act-bits B] [--steer-layer L] [--steer-token TEXT] [--steer-alpha A] [--ablate-token TEXT] [--probe-token TEXT] [--workers HOST:PORT,...] [--spawn-local-workers N] [--spec-draft K]");
+                println!("usage: dragon_chat [--prompt TEXT] [--backend clear|spray] [--loss F] [--byzantine F] [--max-new N] [--float] [--weight-bits B] [--act-bits B] [--steer-layer L] [--steer-token TEXT] [--steer-alpha A] [--ablate-token TEXT] [--probe-token TEXT] [--workers HOST:PORT@HEX_VK,...] [--spawn-local-workers N] [--spec-draft K]");
                 std::process::exit(0);
             }
             other => return Err(format!("unknown argument {other}")),
@@ -164,8 +164,13 @@ fn run() -> Result<(), String> {
                 _local = Some(workers);
                 SprayedBackend::with_provider(&qw, cfg, Box::new(pool))
             } else if !a.workers.is_empty() {
-                let pool = TcpStripPool::connect(&a.workers, PoolOptions::default()).map_err(|e| format!("connecting to workers: {e}"))?;
-                eprintln!("connected to {} workers", pool.len());
+                let pinned: Vec<_> = a
+                    .workers
+                    .iter()
+                    .map(|s| parse_pinned_endpoint(s))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let pool = TcpStripPool::connect_pinned(&pinned, PoolOptions::default()).map_err(|e| format!("connecting to workers: {e}"))?;
+                eprintln!("connected to {} pinned workers", pool.len());
                 SprayedBackend::with_provider(&qw, cfg, Box::new(pool))
             } else {
                 SprayedBackend::new_simulated(&qw, cfg)

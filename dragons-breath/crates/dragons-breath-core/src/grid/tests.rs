@@ -366,3 +366,57 @@ fn disjoint_cluster_routing_gives_full_shannon_entropy_and_blocks_over_budget_le
     let blamed: BTreeSet<u32> = out.droplets.iter().flat_map(|d| d.bad.iter().map(|b| b.task)).collect();
     assert_eq!(blamed, BTreeSet::from([5, 19]));
 }
+
+#[test]
+fn clustered_fullwidth_freivalds_grid_uses_no_static_bank_and_verifies_slash_certs() {
+    use crate::raa::WeightHint;
+    use crate::security::{Params, SecurityTier};
+    use crate::spray::Sprayer;
+
+    let (k_in, n_cols, strips, k_rows, ramp_t) = (24usize, 32usize, 2usize, 4usize, 2usize);
+    let mut rng = Xof::new(&[b"grid-fullwidth-fresh"]);
+    let w = Mat::rand(k_in, n_cols, &mut rng);
+    let x = Mat::rand(k_rows, k_in, &mut rng);
+
+    let mut params = Params::new(SecurityTier::TestFast, k_in, k_rows, ramp_t).unwrap();
+    params.noise_weight = 0;
+    let hint = WeightHint::new(w.clone(), &params, &[0x51u8; 32]);
+    let fountain = ColumnFountain::new(k_in, n_cols, strips).unwrap();
+    let n_workers = 24;
+    let (mut fleet, workers) = Fleet::new(&w, &fountain, n_workers, 0, &[3, 17]);
+    let digests: BTreeMap<u32, [u8; 32]> = (0..n_workers as u32)
+        .map(|t| (t, strip_digest(&fountain.strip_for(&w, t))))
+        .collect();
+    let clusters = Grid2D::partition_disjoint_clusters(n_workers, 6);
+    let grid = Grid2D::new_clustered_fullwidth(
+        fountain,
+        clusters,
+        1,
+        1,
+        w.clone(),
+        digests,
+        workers.clone(),
+    )
+    .unwrap();
+    assert!(grid.uses_fresh_fullwidth_freivalds());
+    assert!(grid.spark.is_none(), "fresh full-width grid must allocate zero static probe bank");
+
+    let ids: Vec<u64> = (0..6).collect();
+    let mut sp = Sprayer::new(&params, &hint, &[0x61u8; 32], &x, b"fw-grid");
+    let out = grid.run_with_entropy(&mut sp, &ids, &mut fleet, &[0x71u8; 32]).unwrap();
+    assert_eq!(out.output, matmul(&x, &w));
+    assert!(out.failed.is_empty());
+
+    let mut convicted = BTreeSet::new();
+    for d in &out.droplets {
+        if !d.certs.is_empty() {
+            let q = d.blamed_query.as_ref().expect("blamed droplet carries query");
+            for cert in &d.certs {
+                let strip = fountain.strip_for(&w, cert.accused_task);
+                cert.verify_against_strip(d.id, q, &strip, &workers).unwrap();
+                convicted.insert(cert.accused_task);
+            }
+        }
+    }
+    assert_eq!(convicted, BTreeSet::from([3, 17]));
+}

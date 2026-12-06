@@ -7,9 +7,11 @@
 //! * The public weight is sliced along its output columns into coded strips ([`ColumnFountain`]), and
 //!   devices are partitioned into **disjoint worker clusters** so no single worker ever receives more
 //!   than `<= ramp_t` (`1` per cluster whenever fleet size permits!) droplets of a ramp polynomial.
-//! * Worker responses are verified individually via `SRPM3 Remark 2` post-commitment `BLAKE3` 2-`gamma`
-//!   + 2-probe Freivalds checks against [`StripSparkHint`] (`2^-62` soundness per worker, `0` honest
-//!   workers ever framed!) and erasure-interpolated directly beyond the half-distance Singleton bound.
+//! * Worker responses are verified individually via **fresh per-query full-width post-commit
+//!   Fiat-Shamir `F_{M31}` Freivalds** checks (`BLAKE3`-derived row probes + 4-`gamma` cross-strip
+//!   Lagrange consistency across the full strip width, `(4 / M31)^4 < 2^-116` soundness, ZERO
+//!   long-lived secret probe bank, `0` honest workers ever framed!) and erasure-interpolated
+//!   directly beyond the half-distance Singleton bound.
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -17,7 +19,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::column_fountain::{strip_digest, ColumnFountain, StripSparkHint};
+use crate::column_fountain::{strip_digest, ColumnFountain, SlashCert, StripSparkHint};
 use crate::field::{Mat, Xof};
 use crate::grid::{FleetProvider, Grid2D, SimFleet, StripDevice};
 use crate::raa::WeightHint;
@@ -204,6 +206,17 @@ pub fn strip_count_postcommit(k: usize, n_cols: usize, honest_answering: usize, 
         .find(|b| n_cols % b == 0 && 4 * k * (n_cols / b) <= max_bytes)
 }
 
+/// One self-contained, offline-verifiable blame record emitted whenever a worker returns a
+/// corrupted signed strip response during [`SprayEngine::product`].
+#[derive(Clone, Debug)]
+pub struct BlameRecord {
+    pub weight_key: u64,
+    pub droplet_id: u64,
+    pub query: Mat,
+    pub strip: Mat,
+    pub cert: SlashCert,
+}
+
 /// The fleet plus the client-side state for every public weight it has been asked to multiply by.
 /// Weights are identified by a caller-chosen `key`; a projection is built on first use.
 pub struct SprayEngine {
@@ -215,6 +228,7 @@ pub struct SprayEngine {
     provider: Option<Box<dyn FleetProvider>>,
     keys: Vec<SigningKey>,
     projections: BTreeMap<(u64, usize), Projection>,
+    blame_records: Vec<BlameRecord>,
     counter: u64,
     pub stats: SprayStats,
 }
@@ -250,6 +264,7 @@ impl SprayEngine {
             provider: None,
             keys,
             projections: BTreeMap::new(),
+            blame_records: Vec::new(),
             counter: 0,
             stats: SprayStats::default(),
         }
@@ -269,6 +284,7 @@ impl SprayEngine {
             provider: Some(provider),
             keys: Vec::new(),
             projections: BTreeMap::new(),
+            blame_records: Vec::new(),
             counter: 0,
             stats: SprayStats::default(),
         }
@@ -276,6 +292,17 @@ impl SprayEngine {
 
     pub fn byzantine_tasks(&self) -> &BTreeSet<u32> {
         &self.byzantine
+    }
+
+    /// All blame certificates emitted during this engine's lifetime (each already verified live
+    /// against its public strip via [`SlashCert::verify_against_strip`]).
+    pub fn blame_records(&self) -> &[BlameRecord] {
+        &self.blame_records
+    }
+
+    /// Verifying key roster bound to the projection behind `(key, rows)`.
+    pub fn worker_keys(&self, key: u64, rows: usize) -> Option<&BTreeMap<u32, VerifyingKey>> {
+        self.projections.get(&(key, rows)).map(|p| &p.grid.workers)
     }
 
     /// Plan `(k_rows, droplets_per_call, strips_b, disjoint_clusters)` so that:
@@ -369,17 +396,7 @@ impl SprayEngine {
         h.update(&(x_rows as u64).to_le_bytes());
         hint_seed.copy_from_slice(h.finalize().as_bytes());
 
-        let mut strip_probe_seed = [0u8; 32];
-        let mut hs = blake3::Hasher::new();
-        hs.update(b"dragons-breath/strip-probe-seed/v2");
-        hs.update(&self.cfg.master_entropy);
-        hs.update(&key.to_le_bytes());
-        hs.update(&(x_rows as u64).to_le_bytes());
-        strip_probe_seed.copy_from_slice(hs.finalize().as_bytes());
-
         let fountain = ColumnFountain::new(w.r, w.c, b).map_err(|e| format!("{e:?}"))?;
-        let spark = StripSparkHint::new(&w, &fountain, &strip_probe_seed);
-        strip_probe_seed.zeroize();
 
         let n = self.cfg.devices;
         let coded_strips: Vec<Mat> = (0..n as u32).map(|t| fountain.strip_for(&w, t)).collect();
@@ -406,9 +423,17 @@ impl SprayEngine {
         };
         let max_per_cl = if self.cfg.ramp_t > 0 { 1 } else { 0 };
         let cl_err = self.error_budget.div_ceil(clusters.len());
-        let grid = Grid2D::new_clustered(fountain, clusters, cl_err, max_per_cl, spark, workers)
-            .map_err(|e| format!("{e:?}"))?
-            .with_strip_verification(w.clone(), strip_digests);
+        // Default to fresh per-query full-width post-commit Fiat-Shamir Freivalds (ZERO static bank!).
+        let grid = Grid2D::new_clustered_fullwidth(
+            fountain,
+            clusters,
+            cl_err,
+            max_per_cl,
+            w.clone(),
+            strip_digests,
+            workers,
+        )
+        .map_err(|e| format!("{e:?}"))?;
         let hint = WeightHint::new(w, &params, &hint_seed);
         hint_seed.zeroize();
         Ok(Projection { params, hint, grid, fleet, droplets_per_call })
@@ -517,6 +542,18 @@ impl SprayEngine {
         for d in &out.droplets {
             self.stats.slash_certs += d.certs.len();
             self.stats.honest_blamed += d.bad.iter().filter(|b| !self.byzantine.contains(&b.task)).count();
+            if let (Some(q), Some(w)) = (&d.blamed_query, proj.grid.blame_weight()) {
+                for cert in &d.certs {
+                    let strip = proj.grid.fountain.strip_for(w, cert.accused_task);
+                    self.blame_records.push(BlameRecord {
+                        weight_key: key,
+                        droplet_id: d.id,
+                        query: q.clone(),
+                        strip,
+                        cert: cert.clone(),
+                    });
+                }
+            }
         }
         Ok(out.output)
     }
@@ -567,6 +604,18 @@ mod tests {
         assert_eq!(eng.stats.honest_blamed, 0);
 
         let proj = eng.projections.get(&(7, 4)).unwrap();
+        assert!(
+            proj.grid.uses_fresh_fullwidth_freivalds() && proj.grid.spark.is_none(),
+            "SprayEngine must default to fresh full-width post-commit Freivalds with zero static probe bank"
+        );
+        if !eng.blame_records().is_empty() {
+            let wks = eng.worker_keys(7, 4).unwrap();
+            for rec in eng.blame_records() {
+                rec.cert
+                    .verify_against_strip(rec.droplet_id, &rec.query, &rec.strip, wks)
+                    .expect("every emitted SlashCert must verify against its public strip");
+            }
+        }
         let ids: Vec<u64> = (0..proj.droplets_per_call as u64).collect();
         let views = proj.grid.worker_droplet_views(&ids);
         let sp = Sprayer::new(&proj.params, &proj.hint, &[9u8; 32], &x1, b"audit");

@@ -123,6 +123,9 @@ pub struct DropletOutcome {
     pub bad: Vec<Blame>,
     /// One certificate per bad task.
     pub certs: Vec<SlashCert>,
+    /// Query matrix for this droplet when `certs` is non-empty (so callers can verify every
+    /// [`SlashCert`] offline via [`SlashCert::verify_against_strip`]); `None` on the clean path.
+    pub blamed_query: Option<Mat>,
 }
 
 /// Byte accounting for one run. Multiplier fields compare against the clear `R x N` result.
@@ -166,11 +169,16 @@ pub struct Grid2D {
     pub clusters: Vec<Vec<u32>>,
     /// Hard cap on droplets of a single ramp polynomial sent to any one cluster (`0` = unguarded test code).
     pub max_droplets_per_cluster: usize,
-    /// Client-private strip spark hint (`W_s * bank`) for post-commitment 2-`gamma` Freivalds verification.
+    /// Optional legacy client-private strip spark hint (`W_s * bank`). `None` when using the default
+    /// fresh per-query full-width post-commit Freivalds verifier (`fresh_fullwidth == true`).
     pub spark: Option<StripSparkHint>,
+    /// Whether to run fresh per-query full-width post-commit Fiat-Shamir `F_{M31}` Freivalds
+    /// verification against `blame_weight` (ZERO static probe bank!).
+    fresh_fullwidth: bool,
     /// Expected `strip_digest` per worker task (enforced on incoming responses when populated).
     pub strip_digests: BTreeMap<u32, [u8; 32]>,
-    /// Optional public weight matrix enabling live `SlashCert::verify_against_strip` checks on blame emission.
+    /// Public weight matrix used for fresh full-width Freivalds checks and live
+    /// `SlashCert::verify_against_strip` checks on blame emission.
     blame_weight: Option<Mat>,
 }
 
@@ -192,13 +200,57 @@ impl Grid2D {
             clusters: vec![(0..n as u32).collect()],
             max_droplets_per_cluster: 0,
             spark: None,
+            fresh_fullwidth: false,
             strip_digests: BTreeMap::new(),
             blame_weight: None,
         })
     }
 
-    /// Construct a disjoint-cluster `Grid2D` backed by `SRPM3 Remark 2` post-commitment 2-`gamma`
-    /// Freivalds blame and enforcing `<= max_droplets_per_cluster` droplets per worker.
+    /// Construct a disjoint-cluster `Grid2D` backed by **fresh per-query full-width post-commit
+    /// Fiat-Shamir `F_{M31}` Freivalds** verification against the public weight `w` (**ZERO** static
+    /// probe bank!) and enforcing `<= max_droplets_per_cluster` droplets per worker.
+    pub fn new_clustered_fullwidth(
+        fountain: ColumnFountain,
+        clusters: Vec<Vec<u32>>,
+        e: usize,
+        max_droplets_per_cluster: usize,
+        w: Mat,
+        strip_digests: BTreeMap<u32, [u8; 32]>,
+        workers: BTreeMap<u32, VerifyingKey>,
+    ) -> Result<Grid2D, FountainError> {
+        if clusters.is_empty() || (w.r, w.c) != (fountain.k, fountain.n_cols) {
+            return Err(FountainError::Shape);
+        }
+        let mut seen = BTreeSet::new();
+        let mut max_task = 0u32;
+        for cl in &clusters {
+            if cl.len() < fountain.strips {
+                return Err(FountainError::Shape);
+            }
+            for &t in cl {
+                if t >= P - 1 || !seen.insert(t) {
+                    return Err(FountainError::Shape);
+                }
+                max_task = max_task.max(t + 1);
+            }
+        }
+        let n = seen.len().max(max_task as usize);
+        Ok(Grid2D {
+            fountain,
+            n,
+            e,
+            workers,
+            clusters,
+            max_droplets_per_cluster,
+            spark: None,
+            fresh_fullwidth: true,
+            strip_digests,
+            blame_weight: Some(w),
+        })
+    }
+
+    /// Construct a disjoint-cluster `Grid2D` backed by the legacy low-RAM [`StripSparkHint`] static
+    /// 4-column bank. Prefer [`Grid2D::new_clustered_fullwidth`] in production.
     pub fn new_clustered(
         fountain: ColumnFountain,
         clusters: Vec<Vec<u32>>,
@@ -236,9 +288,25 @@ impl Grid2D {
             clusters,
             max_droplets_per_cluster,
             spark: Some(spark),
+            fresh_fullwidth: false,
             strip_digests: BTreeMap::new(),
             blame_weight: None,
         })
+    }
+
+    /// True if this grid uses fresh per-query full-width post-commit Freivalds (zero static bank).
+    pub fn uses_fresh_fullwidth_freivalds(&self) -> bool {
+        self.fresh_fullwidth
+    }
+
+    /// True if this grid uses any post-commitment Freivalds verifier (fresh full-width or legacy hint).
+    pub fn uses_postcommit_freivalds(&self) -> bool {
+        self.fresh_fullwidth || self.spark.is_some()
+    }
+
+    /// Public weight attached to this grid for fresh verification and blame checking, if any.
+    pub fn blame_weight(&self) -> Option<&Mat> {
+        self.blame_weight.as_ref()
     }
 
     /// Attach the public weight `w` and expected per-task `strip_digests` so every incoming answer
@@ -326,7 +394,16 @@ impl Grid2D {
     ) -> Result<(Mat, DropletOutcome), FountainError> {
         let context = query_context(id, query);
         let answers = self.accept(context, query.r, allowed, answers);
-        let dec = if let Some(spark) = &self.spark {
+        let dec = if self.fresh_fullwidth {
+            let w = self.blame_weight.as_ref().ok_or(FountainError::Shape)?;
+            self.fountain.decode_postcommit_fullwidth_freivalds(
+                query,
+                w,
+                &context,
+                post_commit_entropy,
+                &answers,
+            )?
+        } else if let Some(spark) = &self.spark {
             self.fountain
                 .decode_postcommit_freivalds(query, spark, &context, post_commit_entropy, &answers)?
         } else {
@@ -352,7 +429,8 @@ impl Grid2D {
             }
             certs.push(cert);
         }
-        let outcome = DropletOutcome { id, answered: answers.len(), bad: dec.bad, certs };
+        let blamed_query = if certs.is_empty() { None } else { Some(query.clone()) };
+        let outcome = DropletOutcome { id, answered: answers.len(), bad: dec.bad, certs, blamed_query };
         Ok((dec.product, outcome))
     }
 
@@ -400,7 +478,7 @@ impl Grid2D {
             let cluster = &self.clusters[idx % self.clusters.len()];
             debug_assert!(cluster.iter().all(|&t| task_point(t) == t + 1));
             stats.upload_bytes += 4 * query.d.len() * cluster.len();
-            let quorum = if self.spark.is_some() {
+            let quorum = if self.uses_postcommit_freivalds() {
                 self.fountain.strips.min(cluster.len())
             } else {
                 self.fountain.strips + 2 * self.e
