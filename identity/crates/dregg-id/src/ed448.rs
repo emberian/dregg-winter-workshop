@@ -12,7 +12,11 @@ use sha3::digest::{ExtendableOutput, ExtendableOutputReset, Update, XofReader};
 use sha3::Shake256;
 use zeroize::Zeroize;
 
-use crate::curve::{TwistedPoint, UntwistedPoint};
+use crate::curve::{
+    build_table2, pack_wnaf_223, quad_straus_resume, ProjectiveNiels, StrausPos, TwistedPoint,
+    UntwistedPoint,
+};
+use crate::field::FieldElement;
 use crate::error::IdError;
 use crate::scalar::{Scalar, INV4_MOD_L};
 
@@ -285,6 +289,416 @@ impl Ed448VerifyingKey {
             Ok(())
         } else {
             Err(IdError::InvalidSignature)
+        }
+    }
+}
+
+// =================================================================================================
+// Resumable, zero-alloc, byte-resident strict verification (`Ed448VerifyCursor`)
+// =================================================================================================
+
+/// Exact byte length of an [`Ed448VerifyCursor`] state buffer.
+pub const ED448_VERIFY_CURSOR_LEN: usize = 1272;
+
+const CUR_PHASE: usize = 0;
+const CUR_ERR: usize = 1;
+const CUR_STARTED: usize = 2;
+const CUR_BIT: usize = 4;
+const CUR_IDX: usize = 6; // i0, i1, iu, iv
+const CUR_LENS: usize = 10; // w0_len, w1_len, u_len, v_len
+const CUR_UNEG: usize = 14;
+const CUR_PK: usize = 15;
+const CUR_R: usize = CUR_PK + 57;
+const CUR_NAF_W0: usize = 136;
+const CUR_NAF_W1: usize = CUR_NAF_W0 + 2 * W_CAP;
+const CUR_NAF_U: usize = CUR_NAF_W1 + 2 * W_CAP;
+const CUR_NAF_V: usize = CUR_NAF_U + 2 * UV_CAP;
+const CUR_PT_A: usize = CUR_NAF_V + 2 * UV_CAP;
+const CUR_PT_R: usize = CUR_PT_A + PT_BYTES;
+const CUR_PT_ACC: usize = CUR_PT_R + PT_BYTES;
+const PT_BYTES: usize = 4 * 56;
+const W_CAP: usize = 40;
+const UV_CAP: usize = 76;
+const _: () = assert!(CUR_R + 57 <= CUR_NAF_W0);
+const _: () = assert!(CUR_PT_ACC + PT_BYTES == ED448_VERIFY_CURSOR_LEN);
+
+const PHASE_DECODE_A: u8 = 1;
+const PHASE_DECODE_R: u8 = 2;
+const PHASE_LOOP: u8 = 3;
+const PHASE_ACCEPTED: u8 = 4;
+const PHASE_REJECTED: u8 = 5;
+
+/// Progress of an [`Ed448VerifyCursor`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ed448VerifyStatus {
+    /// More work remains; `remaining_units` is an upper bound in Straus bit-iteration units.
+    Pending { remaining_units: u32 },
+    /// The signature verified strictly (identical verdict to [`Ed448VerifyingKey::verify_ctx_strict`]).
+    Accepted,
+    /// The signature was rejected (`InvalidSignature`, `SmallOrderPoint`, or an encoding error).
+    Rejected(IdError),
+}
+
+#[inline]
+fn err_code(e: IdError) -> u8 {
+    match e {
+        IdError::InvalidSignature => 1,
+        IdError::SmallOrderPoint => 2,
+        IdError::NonCanonicalFieldElement => 3,
+        _ => 4,
+    }
+}
+
+#[inline]
+fn err_from_code(c: u8) -> IdError {
+    match c {
+        1 => IdError::InvalidSignature,
+        2 => IdError::SmallOrderPoint,
+        3 => IdError::NonCanonicalFieldElement,
+        _ => IdError::InvalidEncoding,
+    }
+}
+
+fn store_point(dst: &mut [u8], pt: &TwistedPoint) {
+    dst[0..56].copy_from_slice(&pt.x.to_bytes());
+    dst[56..112].copy_from_slice(&pt.y.to_bytes());
+    dst[112..168].copy_from_slice(&pt.z.to_bytes());
+    dst[168..224].copy_from_slice(&pt.t.to_bytes());
+}
+
+fn load_fe(src: &[u8]) -> FieldElement {
+    let mut b = [0u8; 56];
+    b.copy_from_slice(&src[..56]);
+    FieldElement::from_bytes_mod_p(&b)
+}
+
+fn load_point(src: &[u8], out: &mut TwistedPoint) {
+    out.x = load_fe(&src[0..56]);
+    out.y = load_fe(&src[56..112]);
+    out.z = load_fe(&src[112..168]);
+    out.t = load_fe(&src[168..224]);
+}
+
+#[cfg_attr(target_os = "solana", inline(never))]
+fn store_naf<const CAP: usize>(dst: &mut [u8], scalar: &[u64; 4], width: u32) -> u8 {
+    let (naf, len) = pack_wnaf_223::<CAP>(scalar, width);
+    let mut i = 0usize;
+    while i < CAP {
+        dst[2 * i..2 * i + 2].copy_from_slice(&naf[i].to_le_bytes());
+        i += 1;
+    }
+    len as u8
+}
+
+fn load_naf<const CAP: usize>(src: &[u8], out: &mut [u16; CAP]) {
+    let mut i = 0usize;
+    while i < CAP {
+        out[i] = u16::from_le_bytes([src[2 * i], src[2 * i + 1]]);
+        i += 1;
+    }
+}
+
+/// Byte-resident resumable strict Ed448 verifier for runtimes with a per-call compute ceiling
+/// (Solana: `1.4M CU` per transaction).
+///
+/// The full state lives in a caller-owned `[u8; ED448_VERIFY_CURSOR_LEN]` buffer (e.g. a program
+/// account's data), so a verification can be split across any number of calls with no allocator
+/// and no per-call stack copy of the whole state. The state encoding is target-independent
+/// (canonical 56-byte field elements, fixed width-3 `u`/`v` wNAF), so a cursor begun on one
+/// platform can be continued on another.
+///
+/// Work is metered in *units*: one Straus bit-iteration is one unit and each strict point
+/// decompression (`A`, then `R`) is [`Self::DECODE_UNITS`]. [`Self::begin`] performs the
+/// canonical-`S` check, the `SHAKE256` challenge, the half-GCD split, and wNAF packing.
+///
+/// The accept/reject verdict is identical to [`Ed448VerifyingKey::verify_ctx_strict`].
+pub struct Ed448VerifyCursor<'a> {
+    st: &'a mut [u8; ED448_VERIFY_CURSOR_LEN],
+}
+
+impl<'a> Ed448VerifyCursor<'a> {
+    /// Cost of one strict point decompression in Straus bit-iteration units.
+    pub const DECODE_UNITS: u32 = 24;
+    /// Upper bound on total units of a verification (`2` decodes + `224` bit-iterations).
+    pub const MAX_TOTAL_UNITS: u32 = 2 * Self::DECODE_UNITS + 224;
+
+    /// Begin strict verification of `sig` on `msg` under `context`, writing the initial state
+    /// into `st`. Returns `Err` immediately for over-long contexts and non-canonical `S`.
+    #[cfg_attr(target_os = "solana", inline(never))]
+    pub fn begin(
+        st: &'a mut [u8; ED448_VERIFY_CURSOR_LEN],
+        pk: &Ed448VerifyingKey,
+        context: &[u8],
+        msg: &[u8],
+        sig: &Ed448Signature,
+    ) -> Result<Self, IdError> {
+        if context.len() > 255 {
+            return Err(IdError::ContextTooLong);
+        }
+        let mut s_bytes = [0u8; 57];
+        s_bytes.copy_from_slice(&sig.0[57..114]);
+        let s = Scalar::from_canonical_57(&s_bytes).ok_or(IdError::NonCanonicalScalar)?;
+        let mut r_bytes = [0u8; 57];
+        r_bytes.copy_from_slice(&sig.0[..57]);
+
+        let k = compute_challenge_k(context, &r_bytes, &pk.0, msg);
+        let (u, v, u_neg) = k.half_gcd();
+        let (w0, w1) = s.mul_u223(&v).split_223();
+
+        st.fill(0);
+        st[CUR_PK..CUR_PK + 57].copy_from_slice(&pk.0);
+        st[CUR_R..CUR_R + 57].copy_from_slice(&r_bytes);
+        st[CUR_UNEG] = u8::from(u_neg);
+        st[CUR_LENS] = store_naf::<W_CAP>(&mut st[CUR_NAF_W0..CUR_NAF_W1], &w0, 6);
+        st[CUR_LENS + 1] = store_naf::<W_CAP>(&mut st[CUR_NAF_W1..CUR_NAF_U], &w1, 6);
+        st[CUR_LENS + 2] = store_naf::<UV_CAP>(&mut st[CUR_NAF_U..CUR_NAF_V], &u, 3);
+        st[CUR_LENS + 3] = store_naf::<UV_CAP>(&mut st[CUR_NAF_V..CUR_PT_A], &v, 3);
+        let mut cur = Self { st };
+        let pos = cur.start_pos();
+        cur.store_pos(&pos);
+        store_point(&mut cur.st[CUR_PT_ACC..], &TwistedPoint::IDENTITY);
+        cur.st[CUR_PHASE] = PHASE_DECODE_A;
+        Ok(cur)
+    }
+
+    /// Re-attach to a previously begun state buffer.
+    pub fn resume(st: &'a mut [u8; ED448_VERIFY_CURSOR_LEN]) -> Result<Self, IdError> {
+        let ok = matches!(
+            st[CUR_PHASE],
+            PHASE_DECODE_A | PHASE_DECODE_R | PHASE_LOOP | PHASE_ACCEPTED | PHASE_REJECTED
+        );
+        if !ok {
+            return Err(IdError::InvalidEncoding);
+        }
+        let lens_ok = (st[CUR_LENS] as usize) <= W_CAP
+            && (st[CUR_LENS + 1] as usize) <= W_CAP
+            && (st[CUR_LENS + 2] as usize) <= UV_CAP
+            && (st[CUR_LENS + 3] as usize) <= UV_CAP;
+        let idx_ok = (0..4).all(|j| st[CUR_IDX + j] <= st[CUR_LENS + j]);
+        if !lens_ok || !idx_ok {
+            return Err(IdError::InvalidEncoding);
+        }
+        Ok(Self { st })
+    }
+
+    /// The verifying key this cursor was begun with.
+    pub fn verifying_key(&self) -> Ed448VerifyingKey {
+        let mut pk = [0u8; 57];
+        pk.copy_from_slice(&self.st[CUR_PK..CUR_PK + 57]);
+        Ed448VerifyingKey(pk)
+    }
+
+    fn start_pos(&self) -> StrausPos {
+        let mut w0 = [0u16; W_CAP];
+        let mut w1 = [0u16; W_CAP];
+        let mut u = [0u16; UV_CAP];
+        let mut v = [0u16; UV_CAP];
+        load_naf(&self.st[CUR_NAF_W0..], &mut w0);
+        load_naf(&self.st[CUR_NAF_W1..], &mut w1);
+        load_naf(&self.st[CUR_NAF_U..], &mut u);
+        load_naf(&self.st[CUR_NAF_V..], &mut v);
+        StrausPos::start(
+            &w0[..self.st[CUR_LENS] as usize],
+            &w1[..self.st[CUR_LENS + 1] as usize],
+            &u[..self.st[CUR_LENS + 2] as usize],
+            &v[..self.st[CUR_LENS + 3] as usize],
+        )
+    }
+
+    fn load_pos(&self) -> StrausPos {
+        StrausPos {
+            bit: u16::from_le_bytes([self.st[CUR_BIT], self.st[CUR_BIT + 1]]),
+            i0: self.st[CUR_IDX],
+            i1: self.st[CUR_IDX + 1],
+            iu: self.st[CUR_IDX + 2],
+            iv: self.st[CUR_IDX + 3],
+            started: self.st[CUR_STARTED] != 0,
+            done: false,
+        }
+    }
+
+    fn store_pos(&mut self, pos: &StrausPos) {
+        self.st[CUR_BIT..CUR_BIT + 2].copy_from_slice(&pos.bit.to_le_bytes());
+        self.st[CUR_IDX] = pos.i0;
+        self.st[CUR_IDX + 1] = pos.i1;
+        self.st[CUR_IDX + 2] = pos.iu;
+        self.st[CUR_IDX + 3] = pos.iv;
+        self.st[CUR_STARTED] = u8::from(pos.started);
+    }
+
+    /// Current progress.
+    pub fn status(&self) -> Ed448VerifyStatus {
+        let loop_units = u16::from_le_bytes([self.st[CUR_BIT], self.st[CUR_BIT + 1]]) as u32 + 1;
+        match self.st[CUR_PHASE] {
+            PHASE_DECODE_A => Ed448VerifyStatus::Pending {
+                remaining_units: 2 * Self::DECODE_UNITS + loop_units,
+            },
+            PHASE_DECODE_R => Ed448VerifyStatus::Pending {
+                remaining_units: Self::DECODE_UNITS + loop_units,
+            },
+            PHASE_LOOP => Ed448VerifyStatus::Pending {
+                remaining_units: loop_units,
+            },
+            PHASE_ACCEPTED => Ed448VerifyStatus::Accepted,
+            _ => Ed448VerifyStatus::Rejected(err_from_code(self.st[CUR_ERR])),
+        }
+    }
+
+    fn reject(&mut self, e: IdError) -> Ed448VerifyStatus {
+        self.st[CUR_PHASE] = PHASE_REJECTED;
+        self.st[CUR_ERR] = err_code(e);
+        Ed448VerifyStatus::Rejected(e)
+    }
+
+    /// Advance by at most `budget_units` units of work (always at least one indivisible chunk
+    /// when work remains, so `budget_units >= DECODE_UNITS` guarantees progress per call).
+    pub fn step(&mut self, budget_units: u32) -> Ed448VerifyStatus {
+        let mut spent = 0u32;
+        loop {
+            match self.st[CUR_PHASE] {
+                PHASE_DECODE_A | PHASE_DECODE_R => {
+                    if spent > 0 && spent.saturating_add(Self::DECODE_UNITS) > budget_units {
+                        break;
+                    }
+                    let is_a = self.st[CUR_PHASE] == PHASE_DECODE_A;
+                    if let Err(e) = self.decode_phase(is_a) {
+                        return self.reject(e);
+                    }
+                    spent = spent.saturating_add(Self::DECODE_UNITS);
+                }
+                PHASE_LOOP => {
+                    let remaining = budget_units.saturating_sub(spent);
+                    if remaining == 0 {
+                        break;
+                    }
+                    let (ran, verdict) = self.loop_phase(remaining);
+                    spent = spent.saturating_add(ran);
+                    match verdict {
+                        Some(true) => self.st[CUR_PHASE] = PHASE_ACCEPTED,
+                        Some(false) => return self.reject(IdError::InvalidSignature),
+                        None => {}
+                    }
+                }
+                _ => break,
+            }
+        }
+        self.status()
+    }
+
+    /// `Ok(())` iff the verification completed and accepted; otherwise the rejection reason
+    /// (or `InvalidSignature` if work is still pending).
+    pub fn finalize(&self) -> Result<(), IdError> {
+        match self.status() {
+            Ed448VerifyStatus::Accepted => Ok(()),
+            Ed448VerifyStatus::Rejected(e) => Err(e),
+            Ed448VerifyStatus::Pending { .. } => Err(IdError::InvalidSignature),
+        }
+    }
+
+    #[cfg_attr(target_os = "solana", inline(never))]
+    fn decode_phase(&mut self, is_a: bool) -> Result<(), IdError> {
+        let (src, dst) = if is_a {
+            (CUR_PK, CUR_PT_A)
+        } else {
+            (CUR_R, CUR_PT_R)
+        };
+        let mut enc = [0u8; 57];
+        enc.copy_from_slice(&self.st[src..src + 57]);
+        let mut pt = TwistedPoint::IDENTITY;
+        decode_strict_twisted(&enc, &mut pt)?;
+        // Same sign convention as `verify_ctx_strict`: A' = -psi(A) unless `u_neg`; R' = -psi(R).
+        if !is_a || self.st[CUR_UNEG] == 0 {
+            pt.neg_inplace();
+        }
+        store_point(&mut self.st[dst..dst + PT_BYTES], &pt);
+        self.st[CUR_PHASE] = if is_a { PHASE_DECODE_R } else { PHASE_LOOP };
+        Ok(())
+    }
+
+    /// Frame 1 of the loop phase: unpack the stored wNAF digit lists.
+    #[cfg_attr(target_os = "solana", inline(never))]
+    fn loop_phase(&mut self, max_bits: u32) -> (u32, Option<bool>) {
+        let mut w0 = [0u16; W_CAP];
+        let mut w1 = [0u16; W_CAP];
+        let mut u = [0u16; UV_CAP];
+        let mut v = [0u16; UV_CAP];
+        load_naf(&self.st[CUR_NAF_W0..], &mut w0);
+        load_naf(&self.st[CUR_NAF_W1..], &mut w1);
+        load_naf(&self.st[CUR_NAF_U..], &mut u);
+        load_naf(&self.st[CUR_NAF_V..], &mut v);
+        let lens = [
+            self.st[CUR_LENS] as usize,
+            self.st[CUR_LENS + 1] as usize,
+            self.st[CUR_LENS + 2] as usize,
+            self.st[CUR_LENS + 3] as usize,
+        ];
+        self.loop_with_a_table(
+            &w0[..lens[0]],
+            &w1[..lens[1]],
+            &u[..lens[2]],
+            &v[..lens[3]],
+            max_bits,
+        )
+    }
+
+    /// Frame 2: rebuild `[A', 3A']`.
+    #[cfg_attr(target_os = "solana", inline(never))]
+    fn loop_with_a_table(
+        &mut self,
+        w0: &[u16],
+        w1: &[u16],
+        u: &[u16],
+        v: &[u16],
+        max_bits: u32,
+    ) -> (u32, Option<bool>) {
+        let mut pt = TwistedPoint::IDENTITY;
+        load_point(&self.st[CUR_PT_A..], &mut pt);
+        let mut a_table = [ProjectiveNiels::IDENTITY; 2];
+        build_table2(&pt, &mut a_table);
+        self.loop_with_r_table(w0, w1, u, v, &a_table, max_bits)
+    }
+
+    /// Frame 3: rebuild `[R', 3R']`.
+    #[cfg_attr(target_os = "solana", inline(never))]
+    fn loop_with_r_table(
+        &mut self,
+        w0: &[u16],
+        w1: &[u16],
+        u: &[u16],
+        v: &[u16],
+        a_table: &[ProjectiveNiels; 2],
+        max_bits: u32,
+    ) -> (u32, Option<bool>) {
+        let mut pt = TwistedPoint::IDENTITY;
+        load_point(&self.st[CUR_PT_R..], &mut pt);
+        let mut r_table = [ProjectiveNiels::IDENTITY; 2];
+        build_table2(&pt, &mut r_table);
+        self.loop_eval(w0, w1, u, v, a_table, &r_table, max_bits)
+    }
+
+    /// Frame 4: run the resumable Straus-Shamir core on the stored accumulator.
+    #[cfg_attr(target_os = "solana", inline(never))]
+    #[allow(clippy::too_many_arguments)]
+    fn loop_eval(
+        &mut self,
+        w0: &[u16],
+        w1: &[u16],
+        u: &[u16],
+        v: &[u16],
+        a_table: &[ProjectiveNiels; 2],
+        r_table: &[ProjectiveNiels; 2],
+        max_bits: u32,
+    ) -> (u32, Option<bool>) {
+        let mut acc = TwistedPoint::IDENTITY;
+        load_point(&self.st[CUR_PT_ACC..], &mut acc);
+        let mut pos = self.load_pos();
+        let ran = quad_straus_resume(w0, w1, u, v, a_table, r_table, &mut acc, &mut pos, max_bits);
+        self.store_pos(&pos);
+        store_point(&mut self.st[CUR_PT_ACC..CUR_PT_ACC + PT_BYTES], &acc);
+        if pos.done {
+            (ran, Some(bool::from(acc.is_identity())))
+        } else {
+            (ran, None)
         }
     }
 }

@@ -583,14 +583,15 @@ impl TwistedPoint {
         r_signed: &Self,
     ) -> bool {
         let mut a_table = [ProjectiveNiels::IDENTITY; 2];
-        build_table2_sbf(a_signed, &mut a_table);
+        build_table2(a_signed, &mut a_table);
         verify_quad_sbf_with_a(w0, w1, u, v, &a_table, r_signed)
     }
 }
 
-#[cfg(target_os = "solana")]
-#[inline(never)]
-fn build_table2_sbf(pt: &TwistedPoint, table: &mut [ProjectiveNiels; 2]) {
+/// Width-3 odd-multiple table `[P, 3P]` (projective Niels), shared by the SBPFv3 one-shot
+/// verifier and the resumable [`crate::ed448::Ed448VerifyCursor`].
+#[cfg_attr(target_os = "solana", inline(never))]
+pub(crate) fn build_table2(pt: &TwistedPoint, table: &mut [ProjectiveNiels; 2]) {
     table[0] = pt.to_proj_niels();
     let mut tmp = TwistedPoint::IDENTITY;
     pt.dbl_completed().write_extended(&mut tmp);
@@ -610,7 +611,7 @@ fn verify_quad_sbf_with_a(
     r_signed: &TwistedPoint,
 ) -> bool {
     let mut r_table = [ProjectiveNiels::IDENTITY; 2];
-    build_table2_sbf(r_signed, &mut r_table);
+    build_table2(r_signed, &mut r_table);
     verify_quad_sbf_pack_wnaf(w0, w1, u, v, a_table, &r_table)
 }
 
@@ -656,7 +657,7 @@ fn verify_quad_sbf_eval(
 /// Pack non-zero signed wNAF digits of a 223-bit integer (`[u64; 4]`) into compact `u16` entries:
 /// `(bit_pos << 7) | (is_neg << 6) | ((|digit| >> 1) & 0x3f)` (`bit_pos` in `0..=223`).
 #[cfg_attr(target_os = "solana", inline(never))]
-fn pack_wnaf_223<const CAP: usize>(scalar: &[u64; 4], width: u32) -> ([u16; CAP], usize) {
+pub(crate) fn pack_wnaf_223<const CAP: usize>(scalar: &[u64; 4], width: u32) -> ([u16; CAP], usize) {
     let mut out = [0u16; CAP];
     let mut len = 0usize;
     let mut k = *scalar;
@@ -706,6 +707,39 @@ fn pack_wnaf_223<const CAP: usize>(scalar: &[u64; 4], width: u32) -> ([u16; CAP]
     (out, len)
 }
 
+/// Resumable position inside the 4-term Straus-Shamir evaluation: the current bit, the number of
+/// unconsumed wNAF entries per term (`i0, i1, iu, iv`), and whether the accumulator has started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StrausPos {
+    pub(crate) bit: u16,
+    pub(crate) i0: u8,
+    pub(crate) i1: u8,
+    pub(crate) iu: u8,
+    pub(crate) iv: u8,
+    pub(crate) started: bool,
+    pub(crate) done: bool,
+}
+
+impl StrausPos {
+    /// Starting position for the given packed wNAF lists (top bit = highest digit position).
+    pub(crate) fn start(w0_naf: &[u16], w1_naf: &[u16], u_naf: &[u16], v_naf: &[u16]) -> Self {
+        let top = |naf: &[u16]| naf.last().map(|e| e >> 7).unwrap_or(0);
+        let mut bit = top(w0_naf);
+        bit = bit.max(top(w1_naf));
+        bit = bit.max(top(u_naf));
+        bit = bit.max(top(v_naf));
+        Self {
+            bit,
+            i0: w0_naf.len() as u8,
+            i1: w1_naf.len() as u8,
+            iu: u_naf.len() as u8,
+            iv: v_naf.len() as u8,
+            started: false,
+            done: w0_naf.is_empty() && w1_naf.is_empty() && u_naf.is_empty() && v_naf.is_empty(),
+        }
+    }
+}
+
 #[cfg_attr(target_os = "solana", inline(never))]
 fn quad_straus_core(
     w0_naf: &[u16],
@@ -717,43 +751,46 @@ fn quad_straus_core(
     acc: &mut TwistedPoint,
 ) {
     *acc = TwistedPoint::IDENTITY;
-    let mut i0 = w0_naf.len();
-    let mut i1 = w1_naf.len();
-    let mut iu = u_naf.len();
-    let mut iv = v_naf.len();
-    if i0 == 0 && i1 == 0 && iu == 0 && iv == 0 {
-        return;
-    }
+    let mut pos = StrausPos::start(w0_naf, w1_naf, u_naf, v_naf);
+    quad_straus_resume(
+        w0_naf,
+        w1_naf,
+        u_naf,
+        v_naf,
+        a_table,
+        r_table,
+        acc,
+        &mut pos,
+        u32::MAX,
+    );
+}
 
-    let mut bit = 0usize;
-    if i0 > 0 {
-        let p = (w0_naf[i0 - 1] >> 7) as usize;
-        if p > bit {
-            bit = p;
-        }
-    }
-    if i1 > 0 {
-        let p = (w1_naf[i1 - 1] >> 7) as usize;
-        if p > bit {
-            bit = p;
-        }
-    }
-    if iu > 0 {
-        let p = (u_naf[iu - 1] >> 7) as usize;
-        if p > bit {
-            bit = p;
-        }
-    }
-    if iv > 0 {
-        let p = (v_naf[iv - 1] >> 7) as usize;
-        if p > bit {
-            bit = p;
-        }
-    }
+/// Run at most `max_bits` bit-iterations of the 4-term Straus-Shamir loop from `pos`, updating
+/// `acc` and `pos` in place. Returns the number of bit-iterations executed. Between calls the
+/// accumulator may be left in projective-only form (`T` stale): every iteration after the first
+/// begins with a doubling, which reads only `(X, Y, Z)`, so resuming is exact.
+#[cfg_attr(target_os = "solana", inline(never))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn quad_straus_resume(
+    w0_naf: &[u16],
+    w1_naf: &[u16],
+    u_naf: &[u16],
+    v_naf: &[u16],
+    a_table: &[ProjectiveNiels],
+    r_table: &[ProjectiveNiels],
+    acc: &mut TwistedPoint,
+    pos: &mut StrausPos,
+    max_bits: u32,
+) -> u32 {
+    let mut i0 = pos.i0 as usize;
+    let mut i1 = pos.i1 as usize;
+    let mut iu = pos.iu as usize;
+    let mut iv = pos.iv as usize;
+    let mut bit = pos.bit as usize;
+    let mut started = pos.started;
+    let mut ran = 0u32;
 
-    let mut started = false;
-
-    loop {
+    while !pos.done && ran < max_bits {
         let h0 = i0 > 0 && ((w0_naf[i0 - 1] >> 7) as usize) == bit;
         let h1 = i1 > 0 && ((w1_naf[i1 - 1] >> 7) as usize) == bit;
         let hu = iu > 0 && ((u_naf[iu - 1] >> 7) as usize) == bit;
@@ -845,9 +882,19 @@ fn quad_straus_core(
             started = true;
         }
 
+        ran += 1;
         if bit == 0 {
-            break;
+            pos.done = true;
+        } else {
+            bit -= 1;
         }
-        bit -= 1;
     }
+
+    pos.i0 = i0 as u8;
+    pos.i1 = i1 as u8;
+    pos.iu = iu as u8;
+    pos.iv = iv as u8;
+    pos.bit = bit as u16;
+    pos.started = started;
+    ran
 }
