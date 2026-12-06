@@ -26,7 +26,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -38,13 +38,12 @@ use bonsai_model::{
 };
 use dark_3pc_core::mpc::ring::linear::Codes;
 use dark_pouw::bonsai_ternary_pouw::IntWeight;
-use dark_pouw::proof_freivalds::weight_digest_i8;
 use dark_pouw::stream_reinspire::{
     pack_bits, unpack_bits, DirectStreamSketch, KskUpload, PrestagedMask, StreamLayerParams,
     StreamMaskPublic, StreamParams, StreamQuery, StreamReject, StreamResponse, StreamServerLayer,
     StreamSession, WorkerReceipt, WORKER_MANIFEST_DOMAIN, WORKER_RECEIPT_WIRE_BYTES, Q_STREAM,
 };
-use dark_pouw::xof::{Digest, SeedSource};
+use dark_pouw::xof::{ds, Digest, SeedSource, Ts};
 use dreggference_wire::col_dispute::dispute58::CaseKind;
 use ed25519_dalek::SigningKey;
 use rayon::prelude::*;
@@ -52,7 +51,7 @@ use sha2::{Digest as Sha2Digest, Sha256};
 use solana_address::Address;
 
 use crate::gguf_import::{
-    decode_ptq1_f32_blocks, quantize_activations_absmax, quantize_ptq1_columns,
+    quantize_activations_absmax, quantize_ptq1_columns,
     recombine_balanced_radix_i128, split_balanced_radix_i8, GgufHeader, PrismHadamardMeta,
     QuantizedActivations, ScaleQuantMode,
 };
@@ -65,7 +64,7 @@ use crate::stream_dispute::{
 };
 use crate::stream_failover::{
     AttemptOutcome, FailoverConfig, FailoverStats, GrieflessStreamWorkerPool, JudgementRecord,
-    PendingSlashOutbox, SketchSupply, StreamWorker, WorkerReply,
+    PendingSlashOutbox, QuarantineReason, SketchSupply, StreamWorker, WorkerReply, WorkerStatus,
 };
 
 /// Dynamic bit-width of `Q_STREAM` (`54` or `58` depending on active modulus).
@@ -74,11 +73,49 @@ pub fn stream_q_bits() -> u32 {
     64 - Q_STREAM.leading_zeros()
 }
 
-/// Canonical residue `v mod Q_STREAM` in `[0, Q_STREAM)`.
+/// Fast canonical residue `v mod Q_STREAM` in `[0, Q_STREAM)` for centered `i64` wire coordinates
+/// (avoids software 128-bit division on the hot `[-Q_STREAM, Q_STREAM)` path).
 #[inline]
-fn res_q_stream(v: i128) -> u64 {
-    v.rem_euclid(Q_STREAM as i128) as u64
+fn res_q_stream_i64(v: i64) -> u64 {
+    let q = Q_STREAM as i64;
+    if v >= 0 && v < q {
+        v as u64
+    } else if v >= -q && v < 0 {
+        (v + q) as u64
+    } else {
+        v.rem_euclid(q) as u64
+    }
 }
+
+/// Bit-exact IEEE-754 half-precision (`f16`) to single-precision (`f32`) conversion using pure
+/// integer bit manipulation (avoids `2f32.powi` in hot `PTQ1_0` block loops).
+#[inline]
+fn f16_to_f32_fast(h: u16) -> f32 {
+    let s = u32::from(h & 0x8000) << 16;
+    let e = u32::from((h >> 10) & 0x1f);
+    let m = u32::from(h & 0x03ff);
+    if e == 0 {
+        if m == 0 {
+            f32::from_bits(s)
+        } else {
+            let shift = m.leading_zeros() - 21;
+            let norm_m = (m << shift) & 0x03ff;
+            let f_exp = 113u32 - shift;
+            f32::from_bits(s | (f_exp << 23) | (norm_m << 13))
+        }
+    } else if e == 31 {
+        if m == 0 {
+            f32::from_bits(s | 0x7f80_0000)
+        } else {
+            f32::NAN
+        }
+    } else {
+        f32::from_bits(s | ((e + 112) << 23) | (m << 13))
+    }
+}
+
+/// Static `+1` sign vector for zero-allocation inverse/unsigned FWHT rotations up to width 16384.
+static ONES_SIGN_BUF: [i8; 16384] = [1i8; 16384];
 
 /// Center residue `v in [0, Q_STREAM)` into `[-Q_STREAM/2, Q_STREAM/2]`.
 #[cfg(test)]
@@ -244,8 +281,9 @@ impl BonsaiPtq1Weight {
 
     /// Exact FP32 reference matrix product `Y = X * W^T` (`rows x n`), parallelized over output columns.
     ///
-    /// Each group sum adds `t * x` for every trit in order, which for `t in {-1, 0, +1}` and finite `x` is
-    /// bit-identical to adding, subtracting or skipping `x`, without a data-dependent branch per weight.
+    /// Computes each column independently from its packed `PTQ1_0` blocks using SIMD algebraic trit
+    /// unpacking (`d_{p+1} = (3 * d_p) & 0xff`, `trit_p = ((3 * d_p) >> 8) - 1`) on AVX2+FMA hosts
+    /// and a branchless scalar fallback elsewhere, keeping fused and standalone columns bit-identical.
     pub fn apply_fp32_rows(&self, x: &[f32], rows: usize) -> Result<Vec<f32>, InferenceError> {
         if x.len() != rows * self.k {
             return Err(engine_err(format!(
@@ -256,19 +294,62 @@ impl BonsaiPtq1Weight {
                 self.k
             )));
         }
+        if rows == 0 {
+            return Ok(Vec::new());
+        }
         let kb = self.k / 128;
         let row_stride = kb * 28;
         let k = self.k;
         let raw = &self.raw_blocks;
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2_fma = std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma");
+
+        if rows == 1 {
+            let mut out = vec![0f32; self.n];
+            out.par_iter_mut().enumerate().for_each(|(col, dst)| {
+                let col_raw = &raw[col * row_stride..(col + 1) * row_stride];
+                #[cfg(target_arch = "x86_64")]
+                if use_avx2_fma {
+                    // SAFETY: feature-gated on runtime AVX2+FMA detection; col_raw has kb*28 bytes and x has kb*128 f32s.
+                    *dst = unsafe { dot_ptq1_col_f32_1row_avx2_fma(col_raw, x, kb) };
+                    return;
+                }
+                let mut trits = [0i8; 128];
+                let mut acc = 0f32;
+                for bl in 0..kb {
+                    let blk = &col_raw[bl * 28..(bl + 1) * 28];
+                    let d = f16_to_f32_fast(u16::from_le_bytes([blk[26], blk[27]]));
+                    if d == 0.0 {
+                        continue;
+                    }
+                    crate::gguf_import::decode_ptq1_trit_block(&blk[..26], &mut trits);
+                    let xr = &x[bl * 128..bl * 128 + 128];
+                    let mut gsum = 0f32;
+                    for (&t, &xv) in trits.iter().zip(xr) {
+                        gsum += f32::from(t) * xv;
+                    }
+                    acc += d * gsum;
+                }
+                *dst = acc;
+            });
+            return Ok(out);
+        }
 
         // Column-major output: each parallel task owns one column's `rows` contiguous slots.
         let mut col_major = vec![0f32; self.n * rows];
         col_major.par_chunks_mut(rows).enumerate().for_each(|(col, col_out)| {
+            let col_raw = &raw[col * row_stride..(col + 1) * row_stride];
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2_fma {
+                // SAFETY: feature-gated on runtime AVX2+FMA detection; dimensions validated above.
+                unsafe { dot_ptq1_col_f32_rows_avx2_fma(col_raw, x, k, kb, col_out) };
+                return;
+            }
             let mut trits = [0i8; 128];
-            let base = col * row_stride;
             for bl in 0..kb {
-                let blk = &raw[base + bl * 28..base + (bl + 1) * 28];
-                let d = crate::gguf_import::f16_to_f32(u16::from_le_bytes([blk[26], blk[27]]));
+                let blk = &col_raw[bl * 28..(bl + 1) * 28];
+                let d = f16_to_f32_fast(u16::from_le_bytes([blk[26], blk[27]]));
                 if d == 0.0 {
                     continue;
                 }
@@ -297,44 +378,101 @@ impl BonsaiPtq1Weight {
         b_act: u8,
     ) -> Result<Vec<f32>, InferenceError> {
         let qa = quantize_activations_absmax(x, rows, self.k, b_act)?;
+        if rows == 0 {
+            return Ok(Vec::new());
+        }
         let kb = self.k / 128;
         let row_stride = kb * 28;
         let k = self.k;
         let raw = &self.raw_blocks;
-        let scale_of = |blk: &[u8]| crate::gguf_import::f16_to_f32(u16::from_le_bytes([blk[26], blk[27]]));
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+
+        if rows == 1 {
+            let act_scale0 = f64::from(qa.act_scales[0]);
+            let mut out = vec![0f32; self.n];
+            out.par_iter_mut().enumerate().try_for_each_init(
+                || if kb > 160 { vec![0f32; kb] } else { Vec::new() },
+                |heap_scales, (col, dst)| -> Result<(), InferenceError> {
+                    let col_raw = &raw[col * row_stride..(col + 1) * row_stride];
+                    let mut stack_scales = [0f32; 160];
+                    let scales: &mut [f32] = if kb <= 160 {
+                        &mut stack_scales[..kb]
+                    } else {
+                        &mut heap_scales[..kb]
+                    };
+                    let mut s_max = 0f32;
+                    for (bl, blk) in col_raw.chunks_exact(28).enumerate() {
+                        let d = f16_to_f32_fast(u16::from_le_bytes([blk[26], blk[27]]));
+                        scales[bl] = d;
+                        s_max = s_max.max(d);
+                    }
+                    if s_max == 0.0 {
+                        return Ok(());
+                    }
+                    let (step, q_max) = mode.column_step(s_max)?;
+                    let acc_i64: i64 = {
+                        #[cfg(target_arch = "x86_64")]
+                        if use_avx2 {
+                            // SAFETY: runtime AVX2 verified; col_raw has kb*28 bytes and qa.data has kb*128 i16s.
+                            unsafe {
+                                dot_ptq1_col_i16_1row_avx2(col_raw, scales, &qa.data, kb, mode, s_max, step, q_max)
+                            }
+                        } else {
+                            dot_ptq1_col_i16_1row_scalar(col_raw, scales, &qa.data, kb, mode, s_max, step, q_max)
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        {
+                            dot_ptq1_col_i16_1row_scalar(col_raw, scales, &qa.data, kb, mode, s_max, step, q_max)
+                        }
+                    };
+                    *dst = (acc_i64 as f64 * act_scale0 * f64::from(step)) as f32;
+                    Ok(())
+                },
+            )?;
+            return Ok(out);
+        }
 
         let mut col_major = vec![0f32; self.n * rows];
         col_major.par_chunks_mut(rows).enumerate().try_for_each_init(
-            || vec![0i64; rows],
-            |acc_i64, (col, col_out)| -> Result<(), InferenceError> {
+            || (vec![0i64; rows], if kb > 160 { vec![0f32; kb] } else { Vec::new() }),
+            |(acc_i64, heap_scales), (col, col_out)| -> Result<(), InferenceError> {
                 let col_raw = &raw[col * row_stride..(col + 1) * row_stride];
-                let s_max = col_raw.chunks_exact(28).map(scale_of).fold(0f32, f32::max);
+                let mut stack_scales = [0f32; 160];
+                let scales: &mut [f32] = if kb <= 160 {
+                    &mut stack_scales[..kb]
+                } else {
+                    &mut heap_scales[..kb]
+                };
+                let mut s_max = 0f32;
+                for (bl, blk) in col_raw.chunks_exact(28).enumerate() {
+                    let d = f16_to_f32_fast(u16::from_le_bytes([blk[26], blk[27]]));
+                    scales[bl] = d;
+                    s_max = s_max.max(d);
+                }
                 if s_max == 0.0 {
                     return Ok(());
                 }
                 let (step, q_max) = mode.column_step(s_max)?;
-                let mut trits = [0i8; 128];
                 acc_i64.fill(0);
-                for (bl, blk) in col_raw.chunks_exact(28).enumerate() {
-                    let d = scale_of(blk);
-                    if d == 0.0 {
-                        continue;
+                #[cfg(target_arch = "x86_64")]
+                if use_avx2 {
+                    // SAFETY: runtime AVX2 verified; dimensions validated above.
+                    unsafe {
+                        dot_ptq1_col_i16_rows_avx2(
+                            col_raw, scales, &qa.data, k, kb, mode, s_max, step, q_max, acc_i64,
+                        );
                     }
-                    let m = i64::from(mode.quantize_group(d, s_max, step, q_max));
-                    if m == 0 {
-                        continue;
-                    }
-                    crate::gguf_import::decode_ptq1_trit_block(&blk[..26], &mut trits);
-                    let k0 = bl * 128;
-                    for (r, acc) in acc_i64.iter_mut().enumerate() {
-                        let xr = &qa.data[r * k + k0..r * k + k0 + 128];
-                        // |x| <= 2^14 over 128 trits: the group sum fits an i32 lane.
-                        let mut gsum = 0i32;
-                        for (&t, &xv) in trits.iter().zip(xr) {
-                            gsum += i32::from(t) * i32::from(xv);
-                        }
-                        *acc += m * i64::from(gsum);
-                    }
+                } else {
+                    dot_ptq1_col_i16_rows_scalar(
+                        col_raw, scales, &qa.data, k, kb, mode, s_max, step, q_max, acc_i64,
+                    );
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    dot_ptq1_col_i16_rows_scalar(
+                        col_raw, scales, &qa.data, k, kb, mode, s_max, step, q_max, acc_i64,
+                    );
                 }
                 for (r, out) in col_out.iter_mut().enumerate() {
                     *out = (acc_i64[r] as f64 * f64::from(qa.act_scales[r]) * f64::from(step)) as f32;
@@ -364,6 +502,345 @@ fn columns_to_rows(col_major: Vec<f32>, rows: usize, n: usize) -> Vec<f32> {
         }
     }
     out
+}
+
+/// Scalar fallback for one `ColMaxNorm7` column (`rows == 1`) using wrapping arithmetic so
+/// `[profile.release] overflow-checks = true` does not inject panic branches into the inner loop.
+#[inline]
+fn dot_ptq1_col_i16_1row_scalar(
+    col_raw: &[u8],
+    scales: &[f32],
+    x: &[i16],
+    kb: usize,
+    mode: ScaleQuantMode,
+    s_max: f32,
+    step: f32,
+    q_max: u32,
+) -> i64 {
+    let mut trits = [0i8; 128];
+    let mut acc = 0i64;
+    for bl in 0..kb {
+        let d = scales[bl];
+        if d == 0.0 {
+            continue;
+        }
+        let m = i64::from(mode.quantize_group(d, s_max, step, q_max));
+        if m == 0 {
+            continue;
+        }
+        let blk = &col_raw[bl * 28..bl * 28 + 26];
+        crate::gguf_import::decode_ptq1_trit_block(blk, &mut trits);
+        let xr = &x[bl * 128..bl * 128 + 128];
+        // |x| <= 2^14 over 128 trits: |gsum| <= 2^21 << i32::MAX (overflow impossible).
+        let mut gsum = 0i32;
+        for (&t, &xv) in trits.iter().zip(xr) {
+            gsum = gsum.wrapping_add(i32::from(t).wrapping_mul(i32::from(xv)));
+        }
+        acc = acc.wrapping_add(m.wrapping_mul(i64::from(gsum)));
+    }
+    acc
+}
+
+/// Scalar fallback for one `ColMaxNorm7` column (`rows > 1`).
+#[inline]
+fn dot_ptq1_col_i16_rows_scalar(
+    col_raw: &[u8],
+    scales: &[f32],
+    x: &[i16],
+    k: usize,
+    kb: usize,
+    mode: ScaleQuantMode,
+    s_max: f32,
+    step: f32,
+    q_max: u32,
+    acc_i64: &mut [i64],
+) {
+    let mut trits = [0i8; 128];
+    for bl in 0..kb {
+        let d = scales[bl];
+        if d == 0.0 {
+            continue;
+        }
+        let m = i64::from(mode.quantize_group(d, s_max, step, q_max));
+        if m == 0 {
+            continue;
+        }
+        let blk = &col_raw[bl * 28..bl * 28 + 26];
+        crate::gguf_import::decode_ptq1_trit_block(blk, &mut trits);
+        let k0 = bl * 128;
+        for (r, acc) in acc_i64.iter_mut().enumerate() {
+            let xr = &x[r * k + k0..r * k + k0 + 128];
+            let mut gsum = 0i32;
+            for (&t, &xv) in trits.iter().zip(xr) {
+                gsum = gsum.wrapping_add(i32::from(t).wrapping_mul(i32::from(xv)));
+            }
+            *acc = acc.wrapping_add(m.wrapping_mul(i64::from(gsum)));
+        }
+    }
+}
+
+/// Algebraic AVX2 unpack of one 26-byte `PTQ1_0` trit block into 8 vectors of 16 signed `i16`
+/// trits `{-1, 0, +1}` matching `decode_ptq1_trit_block` bit-for-bit across all 128 coordinates.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn unpack_ptq1_block_i16_avx2(packed_ptr: *const u8) -> [std::arch::x86_64::__m256i; 8] {
+    use std::arch::x86_64::*;
+
+    let mask_ff = _mm256_set1_epi16(0x00ff);
+    let ones = _mm256_set1_epi16(1);
+
+    // Strip 0: bytes 0..16 -> 5 planes x 16 trits = coordinates 0..80.
+    let b0_15 = _mm_loadu_si128(packed_ptr as *const __m128i);
+    let mut d = _mm256_cvtepu8_epi16(b0_15);
+
+    let p0 = _mm256_add_epi16(d, _mm256_add_epi16(d, d));
+    let t0 = _mm256_sub_epi16(_mm256_srli_epi16(p0, 8), ones);
+    d = _mm256_and_si256(p0, mask_ff);
+
+    let p1 = _mm256_add_epi16(d, _mm256_add_epi16(d, d));
+    let t1 = _mm256_sub_epi16(_mm256_srli_epi16(p1, 8), ones);
+    d = _mm256_and_si256(p1, mask_ff);
+
+    let p2 = _mm256_add_epi16(d, _mm256_add_epi16(d, d));
+    let t2 = _mm256_sub_epi16(_mm256_srli_epi16(p2, 8), ones);
+    d = _mm256_and_si256(p2, mask_ff);
+
+    let p3 = _mm256_add_epi16(d, _mm256_add_epi16(d, d));
+    let t3 = _mm256_sub_epi16(_mm256_srli_epi16(p3, 8), ones);
+    d = _mm256_and_si256(p3, mask_ff);
+
+    let p4 = _mm256_add_epi16(d, _mm256_add_epi16(d, d));
+    let t4 = _mm256_sub_epi16(_mm256_srli_epi16(p4, 8), ones);
+
+    // Strip 1: bytes 16..24 -> 5 planes x 8 trits = coordinates 80..120.
+    let b16_23 = _mm_loadl_epi64(packed_ptr.add(16) as *const __m128i);
+    let s0 = _mm_cvtepu8_epi16(b16_23);
+    let sp0 = _mm_add_epi16(s0, _mm_add_epi16(s0, s0));
+    let s1 = _mm_and_si128(sp0, _mm_set1_epi16(0x00ff));
+
+    // Planes (0, 1) of strip 1 -> coordinates 80..96.
+    let d01 = _mm256_set_m128i(s1, s0);
+    let p01 = _mm256_add_epi16(d01, _mm256_add_epi16(d01, d01));
+    let t5 = _mm256_sub_epi16(_mm256_srli_epi16(p01, 8), ones);
+
+    // Advance both halves by *9 mod 256 -> planes (2, 3) = coordinates 96..112.
+    let d12 = _mm256_and_si256(p01, mask_ff);
+    let p12 = _mm256_add_epi16(d12, _mm256_add_epi16(d12, d12));
+    let d23 = _mm256_and_si256(p12, mask_ff);
+    let p23 = _mm256_add_epi16(d23, _mm256_add_epi16(d23, d23));
+    let t6 = _mm256_sub_epi16(_mm256_srli_epi16(p23, 8), ones);
+
+    // Low 8 lanes: plane 4 of strip 1 (112..120); High 8 lanes: planes 0..4 of strip 2 (120..128).
+    let s4 = _mm_and_si128(_mm256_extracti128_si256::<1>(p23), _mm_set1_epi16(0x00ff));
+    let b24 = *packed_ptr.add(24);
+    let b25 = *packed_ptr.add(25);
+    let tail_hi = _mm_setr_epi16(
+        i16::from(b24),
+        i16::from(b25),
+        i16::from(b24.wrapping_mul(3)),
+        i16::from(b25.wrapping_mul(3)),
+        i16::from(b24.wrapping_mul(9)),
+        i16::from(b25.wrapping_mul(9)),
+        i16::from(b24.wrapping_mul(27)),
+        i16::from(b25.wrapping_mul(27)),
+    );
+    let d_last = _mm256_set_m128i(tail_hi, s4);
+    let p_last = _mm256_add_epi16(d_last, _mm256_add_epi16(d_last, d_last));
+    let t7 = _mm256_sub_epi16(_mm256_srli_epi16(p_last, 8), ones);
+
+    [t0, t1, t2, t3, t4, t5, t6, t7]
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn hsum_epi32_avx2(v: std::arch::x86_64::__m256i) -> i32 {
+    use std::arch::x86_64::*;
+
+    let lo = _mm256_castsi256_si128(v);
+    let hi = _mm256_extracti128_si256::<1>(v);
+    let s4 = _mm_add_epi32(lo, hi);
+    let s2 = _mm_add_epi32(s4, _mm_unpackhi_epi64(s4, s4));
+    let s1 = _mm_add_epi32(s2, _mm_shuffle_epi32::<0x55>(s2));
+    _mm_cvtsi128_si32(s1)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn dot_unpacked_i16_avx2(
+    trits: &[std::arch::x86_64::__m256i; 8],
+    x_ptr: *const i16,
+) -> i32 {
+    use std::arch::x86_64::*;
+
+    let mut acc0 = _mm256_madd_epi16(trits[0], _mm256_loadu_si256(x_ptr as *const __m256i));
+    let mut acc1 = _mm256_madd_epi16(trits[1], _mm256_loadu_si256(x_ptr.add(16) as *const __m256i));
+    acc0 = _mm256_add_epi32(
+        acc0,
+        _mm256_madd_epi16(trits[2], _mm256_loadu_si256(x_ptr.add(32) as *const __m256i)),
+    );
+    acc1 = _mm256_add_epi32(
+        acc1,
+        _mm256_madd_epi16(trits[3], _mm256_loadu_si256(x_ptr.add(48) as *const __m256i)),
+    );
+    acc0 = _mm256_add_epi32(
+        acc0,
+        _mm256_madd_epi16(trits[4], _mm256_loadu_si256(x_ptr.add(64) as *const __m256i)),
+    );
+    acc1 = _mm256_add_epi32(
+        acc1,
+        _mm256_madd_epi16(trits[5], _mm256_loadu_si256(x_ptr.add(80) as *const __m256i)),
+    );
+    acc0 = _mm256_add_epi32(
+        acc0,
+        _mm256_madd_epi16(trits[6], _mm256_loadu_si256(x_ptr.add(96) as *const __m256i)),
+    );
+    acc1 = _mm256_add_epi32(
+        acc1,
+        _mm256_madd_epi16(trits[7], _mm256_loadu_si256(x_ptr.add(112) as *const __m256i)),
+    );
+    hsum_epi32_avx2(_mm256_add_epi32(acc0, acc1))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_ptq1_col_i16_1row_avx2(
+    col_raw: &[u8],
+    scales: &[f32],
+    x: &[i16],
+    kb: usize,
+    mode: ScaleQuantMode,
+    s_max: f32,
+    step: f32,
+    q_max: u32,
+) -> i64 {
+    let raw_ptr = col_raw.as_ptr();
+    let x_ptr = x.as_ptr();
+    let mut acc = 0i64;
+    for bl in 0..kb {
+        let d = *scales.get_unchecked(bl);
+        if d == 0.0 {
+            continue;
+        }
+        let m = i64::from(mode.quantize_group(d, s_max, step, q_max));
+        if m == 0 {
+            continue;
+        }
+        let trits = unpack_ptq1_block_i16_avx2(raw_ptr.add(bl * 28));
+        let gsum = dot_unpacked_i16_avx2(&trits, x_ptr.add(bl * 128));
+        acc = acc.wrapping_add(m.wrapping_mul(i64::from(gsum)));
+    }
+    acc
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_ptq1_col_i16_rows_avx2(
+    col_raw: &[u8],
+    scales: &[f32],
+    x: &[i16],
+    k: usize,
+    kb: usize,
+    mode: ScaleQuantMode,
+    s_max: f32,
+    step: f32,
+    q_max: u32,
+    acc_i64: &mut [i64],
+) {
+    let raw_ptr = col_raw.as_ptr();
+    let x_ptr = x.as_ptr();
+    for bl in 0..kb {
+        let d = *scales.get_unchecked(bl);
+        if d == 0.0 {
+            continue;
+        }
+        let m = i64::from(mode.quantize_group(d, s_max, step, q_max));
+        if m == 0 {
+            continue;
+        }
+        let trits = unpack_ptq1_block_i16_avx2(raw_ptr.add(bl * 28));
+        let k0 = bl * 128;
+        for (r, acc) in acc_i64.iter_mut().enumerate() {
+            let gsum = dot_unpacked_i16_avx2(&trits, x_ptr.add(r * k + k0));
+            *acc = acc.wrapping_add(m.wrapping_mul(i64::from(gsum)));
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn dot_unpacked_f32_avx2_fma(
+    trits: &[std::arch::x86_64::__m256i; 8],
+    x_ptr: *const f32,
+) -> f32 {
+    use std::arch::x86_64::*;
+
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    for i in 0..8 {
+        let tv = *trits.get_unchecked(i);
+        let lo = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(tv)));
+        let hi = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_extracti128_si256::<1>(tv)));
+        let x0 = _mm256_loadu_ps(x_ptr.add(i * 16));
+        let x1 = _mm256_loadu_ps(x_ptr.add(i * 16 + 8));
+        acc0 = _mm256_fmadd_ps(lo, x0, acc0);
+        acc1 = _mm256_fmadd_ps(hi, x1, acc1);
+    }
+    let sum8 = _mm256_add_ps(acc0, acc1);
+    let lo = _mm256_castps256_ps128(sum8);
+    let hi = _mm256_extractf128_ps::<1>(sum8);
+    let s4 = _mm_add_ps(lo, hi);
+    let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    let s1 = _mm_add_ss(s2, _mm_shuffle_ps::<0x55>(s2, s2));
+    _mm_cvtss_f32(s1)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_ptq1_col_f32_1row_avx2_fma(col_raw: &[u8], x: &[f32], kb: usize) -> f32 {
+    let raw_ptr = col_raw.as_ptr();
+    let x_ptr = x.as_ptr();
+    let mut acc = 0f32;
+    for bl in 0..kb {
+        let blk_ptr = raw_ptr.add(bl * 28);
+        let d = f16_to_f32_fast(u16::from_le_bytes([*blk_ptr.add(26), *blk_ptr.add(27)]));
+        if d == 0.0 {
+            continue;
+        }
+        let trits = unpack_ptq1_block_i16_avx2(blk_ptr);
+        let gsum = dot_unpacked_f32_avx2_fma(&trits, x_ptr.add(bl * 128));
+        acc += d * gsum;
+    }
+    acc
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_ptq1_col_f32_rows_avx2_fma(
+    col_raw: &[u8],
+    x: &[f32],
+    k: usize,
+    kb: usize,
+    col_out: &mut [f32],
+) {
+    let raw_ptr = col_raw.as_ptr();
+    let x_ptr = x.as_ptr();
+    for bl in 0..kb {
+        let blk_ptr = raw_ptr.add(bl * 28);
+        let d = f16_to_f32_fast(u16::from_le_bytes([*blk_ptr.add(26), *blk_ptr.add(27)]));
+        if d == 0.0 {
+            continue;
+        }
+        let trits = unpack_ptq1_block_i16_avx2(blk_ptr);
+        let k0 = bl * 128;
+        for (r, acc) in col_out.iter_mut().enumerate() {
+            let gsum = dot_unpacked_f32_avx2_fma(&trits, x_ptr.add(r * k + k0));
+            *acc += d * gsum;
+        }
+    }
 }
 
 /// Same-input `PTQ1_0` projections fused column-wise into one weight, so the shared input is rotated,
@@ -818,12 +1295,13 @@ impl BonsaiGgufModel {
     pub fn rotate_forward(&self, x: &[f32], rows: usize, k: usize) -> Vec<f32> {
         let mut buf = x.to_vec();
         let block = self.hadamard.block_size as usize;
-        let ones;
+        let owned_ones;
         let signs: &[i8] = match self.hadamard.signs_for_width(k) {
             Some(s) => s,
+            None if k <= ONES_SIGN_BUF.len() => &ONES_SIGN_BUF[..k],
             None => {
-                ones = vec![1i8; k];
-                &ones
+                owned_ones = vec![1i8; k];
+                &owned_ones
             }
         };
         for r in 0..rows {
@@ -836,11 +1314,18 @@ impl BonsaiGgufModel {
     pub fn rotate_inverse(&self, x: &[f32], rows: usize, k: usize) -> Vec<f32> {
         let mut buf = x.to_vec();
         let block = self.hadamard.block_size as usize;
-        let ones = vec![1i8; k];
+        let owned_ones;
+        let ones: &[i8] = if k <= ONES_SIGN_BUF.len() {
+            &ONES_SIGN_BUF[..k]
+        } else {
+            owned_ones = vec![1i8; k];
+            &owned_ones
+        };
+        let signs_opt = self.hadamard.signs_for_width(k);
         for r in 0..rows {
-            signed_fwht_f32(&mut buf[r * k..(r + 1) * k], &ones, block);
-            if let Some(signs) = self.hadamard.signs_for_width(k) {
-                let row = &mut buf[r * k..(r + 1) * k];
+            let row = &mut buf[r * k..(r + 1) * k];
+            signed_fwht_f32(row, ones, block);
+            if let Some(signs) = signs_opt {
                 for (v, &s) in row.iter_mut().zip(signs.iter()) {
                     if s < 0 {
                         *v = -*v;
@@ -858,6 +1343,7 @@ impl BonsaiGgufModel {
         let kb = d / 128;
         let row_bytes = kb * 28;
         let mut out = vec![0f32; token_ids.len() * d];
+        let mut trits = [0i8; 128];
         for (r, &tid) in token_ids.iter().enumerate() {
             let idx = tid as usize;
             if idx >= self.config.vocab_size {
@@ -867,12 +1353,19 @@ impl BonsaiGgufModel {
                 )));
             }
             let raw = &self.token_embd_raw[idx * row_bytes..(idx + 1) * row_bytes];
-            let (trits, scales) = decode_ptq1_f32_blocks(raw, d, 1)?;
             let dst = &mut out[r * d..(r + 1) * d];
             for bl in 0..kb {
-                let sc = scales[bl];
+                let blk = &raw[bl * 28..(bl + 1) * 28];
+                let sc = f16_to_f32_fast(u16::from_le_bytes([blk[26], blk[27]]));
+                if !sc.is_finite() || sc < 0.0 {
+                    return Err(engine_err(format!(
+                        "token_embd row {idx} group {bl}: scale {sc} is not finite non-negative"
+                    )));
+                }
+                crate::gguf_import::decode_ptq1_trit_block(&blk[..26], &mut trits);
+                let out_blk = &mut dst[bl * 128..(bl + 1) * 128];
                 for e in 0..128 {
-                    dst[bl * 128 + e] = f32::from(trits[bl * 128 + e]) * sc;
+                    out_blk[e] = f32::from(trits[e]) * sc;
                 }
             }
         }
@@ -967,20 +1460,43 @@ fn apply_partial_rope(
     pos0: usize,
 ) {
     let half = rot_dim / 2;
-    let inv_freq: Vec<f64> = (0..half)
-        .map(|i| theta.powf(-2.0 * (i as f64) / (rot_dim as f64)))
-        .collect();
+    if half == 0 || rows == 0 || n_heads == 0 {
+        return;
+    }
+    let mut stack_inv = [0f64; 64];
+    let mut heap_inv = if half > 64 { vec![0f64; half] } else { Vec::new() };
+    let inv_freq: &mut [f64] = if half <= 64 {
+        &mut stack_inv[..half]
+    } else {
+        &mut heap_inv[..half]
+    };
+    let inv_rot = -2.0 / (rot_dim as f64);
+    for (i, slot) in inv_freq.iter_mut().enumerate() {
+        *slot = theta.powf((i as f64) * inv_rot);
+    }
+
+    let mut stack_sc = [(0f64, 0f64); 64];
+    let mut heap_sc = if half > 64 { vec![(0f64, 0f64); half] } else { Vec::new() };
+    let sc: &mut [(f64, f64)] = if half <= 64 {
+        &mut stack_sc[..half]
+    } else {
+        &mut heap_sc[..half]
+    };
+
     for r in 0..rows {
         let pos = (pos0 + r) as f64;
+        for i in 0..half {
+            sc[i] = (pos * inv_freq[i]).sin_cos();
+        }
         for h in 0..n_heads {
             let base = (r * n_heads + h) * head_dim;
+            let (first, second) = x[base..base + 2 * half].split_at_mut(half);
             for i in 0..half {
-                let ang = pos * inv_freq[i];
-                let (s, c) = ang.sin_cos();
-                let x1 = f64::from(x[base + i]);
-                let x2 = f64::from(x[base + half + i]);
-                x[base + i] = (x1 * c - x2 * s) as f32;
-                x[base + half + i] = (x2 * c + x1 * s) as f32;
+                let (s, c) = sc[i];
+                let x1 = f64::from(first[i]);
+                let x2 = f64::from(second[i]);
+                first[i] = (x1 * c - x2 * s) as f32;
+                second[i] = (x2 * c + x1 * s) as f32;
             }
         }
     }
@@ -1006,48 +1522,62 @@ impl ClearFp32GdnState {
         }
     }
 
-    /// Exact step taking `q = q_tilde / sqrt(hd)` (`nk * hd`), unit-norm `k`, `v`, `alpha`, `beta`.
+    /// Exact fused 2-pass step taking `q = q_tilde / sqrt(hd)` (`nk * hd`), unit-norm `k`, `v`,
+    /// `alpha`, `beta` (halves `S[h]` memory traffic and parallelizes across `nv` heads).
     fn step(&mut self, q: &[f32], k: &[f32], v: &[f32], alpha: &[f32], beta: &[f32]) -> Vec<f32> {
         let gqa = self.nv / self.nk;
         let hd = self.hd;
         let mut out = vec![0f32; self.nv * hd];
-        for h in 0..self.nv {
+        let step_head = |h: usize, sh: &mut [f32], o_h: &mut [f32]| {
             let kh = h / gqa;
-            let sh = &mut self.s[h];
             let a = alpha[h];
-            for entry in sh.iter_mut() {
-                *entry *= a;
-            }
+            let b = beta[h];
             let k_h = &k[kh * hd..(kh + 1) * hd];
             let q_h = &q[kh * hd..(kh + 1) * hd];
             let v_h = &v[h * hd..(h + 1) * hd];
-            let b = beta[h];
-            let mut u = vec![0f32; hd];
-            for i in 0..hd {
+
+            let mut stack_buf = [0f32; 256];
+            let mut heap_buf = if hd > 256 { vec![0f32; hd] } else { Vec::new() };
+            let buf: &mut [f32] = if hd <= 256 {
+                &mut stack_buf[..hd]
+            } else {
+                &mut heap_buf[..hd]
+            };
+
+            // Pass 1: decay `S *= a` fused with readout `u = S^T k`.
+            for (i, row) in sh.chunks_exact_mut(hd).enumerate() {
                 let ki = k_h[i];
-                let row = &sh[i * hd..(i + 1) * hd];
                 for j in 0..hd {
-                    u[j] += row[j] * ki;
+                    let s_val = row[j] * a;
+                    row[j] = s_val;
+                    buf[j] += s_val * ki;
                 }
             }
-            let mut delta = vec![0f32; hd];
+            // Transform `u` in-place into `delta = (v - u) * beta`.
             for j in 0..hd {
-                delta[j] = (v_h[j] - u[j]) * b;
+                buf[j] = (v_h[j] - buf[j]) * b;
             }
-            for i in 0..hd {
+            // Pass 2: rank-1 update `S += k * delta^T` fused with readout `o = S^T q`.
+            for (i, row) in sh.chunks_exact_mut(hd).enumerate() {
                 let ki = k_h[i];
-                let row = &mut sh[i * hd..(i + 1) * hd];
+                let qi = q_h[i];
                 for j in 0..hd {
-                    row[j] += ki * delta[j];
+                    let s_new = row[j] + ki * buf[j];
+                    row[j] = s_new;
+                    o_h[j] += s_new * qi;
                 }
             }
-            let o_h = &mut out[h * hd..(h + 1) * hd];
-            for i in 0..hd {
-                let qi = q_h[i];
-                let row = &sh[i * hd..(i + 1) * hd];
-                for j in 0..hd {
-                    o_h[j] += row[j] * qi;
-                }
+        };
+
+        if self.nv >= 8 {
+            self.s
+                .par_iter_mut()
+                .zip(out.par_chunks_exact_mut(hd))
+                .enumerate()
+                .for_each(|(h, (sh, o_h))| step_head(h, sh, o_h));
+        } else {
+            for (h, (sh, o_h)) in self.s.iter_mut().zip(out.chunks_exact_mut(hd)).enumerate() {
+                step_head(h, sh, o_h);
             }
         }
         out
@@ -1114,27 +1644,40 @@ impl BonsaiGdnLayerState {
             return Err(engine_err(format!("conv1d weight len {} != {qd}*{ck}", conv_w.len())));
         }
 
-        // Concatenate `[conv_tail ; qkv]` -> `(pad + rows) x qd`.
-        let mut seq = Vec::with_capacity((pad + rows) * qd);
-        seq.extend_from_slice(&self.conv_tail);
-        seq.extend_from_slice(qkv);
-
         let mut out = vec![0f32; rows * qd];
+        let mut tap_rows: Vec<&[f32]> = Vec::with_capacity(ck);
         for r in 0..rows {
+            tap_rows.clear();
+            for tap in 0..ck {
+                let g = r + tap;
+                let row_slice = if g < pad {
+                    &self.conv_tail[g * qd..(g + 1) * qd]
+                } else {
+                    let qr = g - pad;
+                    &qkv[qr * qd..(qr + 1) * qd]
+                };
+                tap_rows.push(row_slice);
+            }
             let dst = &mut out[r * qd..(r + 1) * qd];
             for ch in 0..qd {
                 let w = &conv_w[ch * ck..(ch + 1) * ck];
                 let mut acc = 0f64;
                 for tap in 0..ck {
-                    acc += f64::from(seq[(r + tap) * qd + ch]) * f64::from(w[tap]);
+                    acc += f64::from(tap_rows[tap][ch]) * f64::from(w[tap]);
                 }
                 dst[ch] = silu_f64(acc) as f32;
             }
         }
 
-        // Retain the last `pad` rows for subsequent decode steps.
-        let keep_start = rows * qd;
-        self.conv_tail.copy_from_slice(&seq[keep_start..keep_start + pad * qd]);
+        // Retain the last `pad` rows in-place for subsequent decode steps.
+        if pad > 0 && rows > 0 {
+            if rows >= pad {
+                self.conv_tail.copy_from_slice(&qkv[(rows - pad) * qd..rows * qd]);
+            } else {
+                self.conv_tail.copy_within(rows * qd..pad * qd, 0);
+                self.conv_tail[(pad - rows) * qd..pad * qd].copy_from_slice(qkv);
+            }
+        }
         Ok(out)
     }
 }
@@ -1351,7 +1894,8 @@ struct PreparedStreamLayer {
     int_weight: IntWeight,
     server: StreamServerLayer,
     mask_public: StreamMaskPublic,
-    sketch: DirectStreamSketch,
+    /// Guarded so a burned sketch can be retired and refreshed immediately on tamper rejection.
+    sketch: Mutex<DirectStreamSketch>,
 }
 
 struct ActiveWavefrontStep {
@@ -1494,6 +2038,12 @@ impl StreamDisputeRecorder {
         receipt: &SignedStreamReceipt,
         resp: &StreamResponse,
     ) -> Result<(), InferenceError> {
+        if resp.rows == 0
+            || resp.b_star.len() != resp.rows.saturating_mul(resp.n_cols)
+            || u64::from(receipt.receipt.m_rows) != resp.rows as u64
+        {
+            return Err(InferenceError::StreamRejected(StreamReject::Direct));
+        }
         receipt
             .verify_against_client_auth(auth, resp, self.cfg.current_slot, self.cfg.max_slot_skew)
             .map_err(|_| InferenceError::StreamRejected(StreamReject::Direct))
@@ -1732,17 +2282,24 @@ impl InProcessStreamReinsPireBackend {
             .collect();
         let setup_layers = StreamServerLayer::setup_layers(&params, &crs, &layer_refs, max_rows)?;
 
-        for ((_, name, iw), (server, mask_public)) in int_weights.into_iter().zip(setup_layers) {
-            let sketch = DirectStreamSketch::build(&server.public, &iw, &SeedSource::OsEntropy)?;
-            self.prepared.insert(
-                name,
-                Arc::new(PreparedStreamLayer {
-                    int_weight: iw,
-                    server,
-                    mask_public,
-                    sketch,
-                }),
-            );
+        let built: Result<Vec<(String, PreparedStreamLayer)>, InferenceError> = int_weights
+            .into_par_iter()
+            .zip(setup_layers.into_par_iter())
+            .map(|((_, name, iw), (server, mask_public))| {
+                let sketch = DirectStreamSketch::build(&server.public, &iw, &SeedSource::OsEntropy)?;
+                Ok((
+                    name,
+                    PreparedStreamLayer {
+                        int_weight: iw,
+                        server,
+                        mask_public,
+                        sketch: Mutex::new(sketch),
+                    },
+                ))
+            })
+            .collect();
+        for (name, layer) in built? {
+            self.prepared.insert(name, Arc::new(layer));
         }
         self.stats.setup_ms += t0.elapsed().as_secs_f64() * 1e3;
         Ok(())
@@ -1820,7 +2377,7 @@ impl BonsaiProjectionBackend for InProcessStreamReinsPireBackend {
                 int_weight: iw,
                 server,
                 mask_public,
-                sketch,
+                sketch: Mutex::new(sketch),
             }),
         );
         self.stats.setup_ms += t0.elapsed().as_secs_f64() * 1e3;
@@ -1911,6 +2468,7 @@ impl BonsaiProjectionBackend for InProcessStreamReinsPireBackend {
                     if let Err(err) = hook.recorder.verify_receipt_pre_decrypt(&auth, &signed, &resp) {
                         self.stats.rejected_queries += 1;
                         self.stats.rejected_sk_reads += st.session.sk_reads() - before_reads;
+                        self.active_step = None;
                         return Err(err);
                     }
                     resp.y_root = signed.receipt.y_root;
@@ -1918,9 +2476,24 @@ impl BonsaiProjectionBackend for InProcessStreamReinsPireBackend {
                 }
                 _ => None,
             };
-            let dec_res = st
-                .session
-                .verify_and_decrypt(pending, lp, &resp, &prep.mask_public, &prep.sketch);
+            let dec_res = {
+                let mut sk_guard = prep
+                    .sketch
+                    .lock()
+                    .map_err(|_| engine_err("PreparedStreamLayer sketch mutex poisoned"))?;
+                let res = st
+                    .session
+                    .verify_and_decrypt(pending, lp, &resp, &prep.mask_public, &sk_guard);
+                if res.is_err() {
+                    // Retire the burned sketch immediately so no subsequent query reuses it.
+                    if let Ok(fresh) =
+                        DirectStreamSketch::build(lp, &prep.int_weight, &SeedSource::OsEntropy)
+                    {
+                        *sk_guard = fresh;
+                    }
+                }
+                res
+            };
             let delta = st.session.sk_reads() - before_reads;
             let y_limbs = match dec_res {
                 Ok(v) => {
@@ -1974,6 +2547,7 @@ impl BonsaiProjectionBackend for InProcessStreamReinsPireBackend {
                             worker_defense: Some(defense),
                         });
                     }
+                    self.active_step = None;
                     return Err(InferenceError::StreamRejected(reject));
                 }
             };
@@ -2047,7 +2621,21 @@ impl BonsaiProjectionBackend for InProcessStreamReinsPireBackend {
                 }
                 _ => None,
             };
-            let dec_res = sess.verify_and_decrypt(pending, lp, &resp, &prep.mask_public, &prep.sketch);
+            let dec_res = {
+                let mut sk_guard = prep
+                    .sketch
+                    .lock()
+                    .map_err(|_| engine_err("PreparedStreamLayer sketch mutex poisoned"))?;
+                let res = sess.verify_and_decrypt(pending, lp, &resp, &prep.mask_public, &sk_guard);
+                if res.is_err() {
+                    if let Ok(fresh) =
+                        DirectStreamSketch::build(lp, &prep.int_weight, &SeedSource::OsEntropy)
+                    {
+                        *sk_guard = fresh;
+                    }
+                }
+                res
+            };
             let delta = sess.sk_reads() - before_reads;
             let y_limbs = match dec_res {
                 Ok(v) => {
@@ -2306,7 +2894,16 @@ fn dpw_write_frame<W: Write>(w: &mut W, msg_type: u32, payload: &[u8]) -> Result
     Ok(())
 }
 
-fn dpw_read_frame<R: Read>(r: &mut R) -> Result<(u32, Vec<u8>), InferenceError> {
+const DPW_MAX_CTRL_FRAME_BYTES: usize = 64 * 1024;
+const DPW_MAX_RECEIPT_INFO_BYTES: usize = 4 * 1024;
+#[cfg(test)]
+const DPW_MAX_DEFAULT_FRAME_BYTES: usize = 256 * 1024 * 1024;
+const DPW_READ_CHUNK_BYTES: usize = 1024 * 1024;
+
+fn dpw_read_frame_bounded<R: Read>(
+    r: &mut R,
+    max_len: usize,
+) -> Result<(u32, Vec<u8>), InferenceError> {
     let mut hdr = [0u8; 16];
     r.read_exact(&mut hdr)?;
     let magic = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
@@ -2314,15 +2911,33 @@ fn dpw_read_frame<R: Read>(r: &mut R) -> Result<(u32, Vec<u8>), InferenceError> 
         return Err(engine_err(format!("DPW1 bad frame magic 0x{magic:08x}")));
     }
     let msg_type = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
-    let len = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
-    if len > (1u64 << 30) {
-        return Err(engine_err(format!("DPW1 oversized frame {len} bytes")));
+    let len_u64 = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+    if len_u64 > max_len as u64 {
+        return Err(engine_err(format!(
+            "DPW1 oversized frame {len_u64} bytes (max {max_len})"
+        )));
     }
-    let mut payload = vec![0u8; len as usize];
-    if !payload.is_empty() {
-        r.read_exact(&mut payload)?;
+    let len = len_u64 as usize;
+    if len == 0 {
+        return Ok((msg_type, Vec::new()));
+    }
+    // Grow incrementally in <= 1 MiB chunks so a peer advertising a large frame and dropping the
+    // connection cannot force a single upfront multi-hundred-MiB allocation.
+    let mut payload = Vec::with_capacity(len.min(DPW_READ_CHUNK_BYTES));
+    let mut remaining = len;
+    while remaining > 0 {
+        let step = remaining.min(DPW_READ_CHUNK_BYTES);
+        let old_len = payload.len();
+        payload.resize(old_len + step, 0);
+        r.read_exact(&mut payload[old_len..old_len + step])?;
+        remaining -= step;
     }
     Ok((msg_type, payload))
+}
+
+#[cfg(test)]
+fn dpw_read_frame<R: Read>(r: &mut R) -> Result<(u32, Vec<u8>), InferenceError> {
+    dpw_read_frame_bounded(r, DPW_MAX_DEFAULT_FRAME_BYTES)
 }
 
 fn dpw_put_str(out: &mut Vec<u8>, s: &str) {
@@ -2343,6 +2958,21 @@ fn dpw_read_str(buf: &[u8], off: &mut usize) -> Result<String, InferenceError> {
         .map_err(|_| engine_err("DPW1 non-UTF8 string"))?;
     *off += n;
     Ok(s)
+}
+
+/// Canonical `DPW1` wire weight digest matching `zc_weight::w_digest()` in
+/// `dark-pouw/zero-custodian.cpp` (verified by `dark-pouw/dpw-split.cpp::do_register` and hashed
+/// into `compute_group_manifest_root` during `DPW_MSG_REGISTER`).
+pub fn dpw_wire_weight_digest_i8(w: &[i8], k: usize, n: usize) -> Digest {
+    debug_assert_eq!(w.len(), k * n);
+    let mut h = Ts::new(ds::FREIVALDS);
+    h.absorb(b"dark-pouw/zc/w-digest/cpp/v1");
+    h.absorb_u64(k as u64);
+    h.absorb_u64(n as u64);
+    // SAFETY: `i8` and `u8` have identical 1-byte layout with no padding.
+    let raw = unsafe { std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len()) };
+    h.absorb(raw);
+    h.digest()
 }
 
 /// Deterministic SHA-256 manifest root for a single-member `stream` `group_desc`
@@ -2402,9 +3032,18 @@ struct RegisteredTcpLayer {
 /// Every query verifies BOTH the strict Ed25519 [`WorkerReceipt`] (pinned worker pubkey,
 /// `query_sha256`, `b_star_sha256`, `layer_idx`) AND the pre-decrypt [`DirectStreamSketch`]
 /// before reading any secret key material (`sk_reads == 0` on tamper!).
+struct ActiveTcpWavefrontStep {
+    sid: u64,
+    rows: usize,
+    n_limbs: usize,
+    session: StreamSession,
+    used_layers: HashSet<String>,
+}
+
 pub struct TcpDarkPouwWorkerBackend {
     pub cfg: BonsaiRunConfig,
     stream: TcpStream,
+    broken: bool,
     pub worker_info: DpwWorkerInfo,
     /// Optional client-pinned global manifest root (when `None`, strictly enforces the
     /// client-computed per-group `group_manifest_root` and never trusts worker HELLO override).
@@ -2412,6 +3051,7 @@ pub struct TcpDarkPouwWorkerBackend {
     registered: HashMap<String, RegisteredTcpLayer>,
     commitments: HashMap<String, Arc<StreamModelCommitments>>,
     dispute_recorder: Option<StreamDisputeRecorder>,
+    active_step: Option<ActiveTcpWavefrontStep>,
     next_gid: u64,
     next_sid: u64,
     last_receipt_seq: u64,
@@ -2444,7 +3084,7 @@ impl TcpDarkPouwWorkerBackend {
 
         let hello_payload = DPW_WIRE_VERSION.to_le_bytes();
         dpw_write_frame(&mut stream, DPW_MSG_HELLO, &hello_payload)?;
-        let (rtype, reply) = dpw_read_frame(&mut stream)?;
+        let (rtype, reply) = dpw_read_frame_bounded(&mut stream, DPW_MAX_CTRL_FRAME_BYTES)?;
         if rtype == DPW_MSG_ERROR {
             let mut off = 0;
             let msg = dpw_read_str(&reply, &mut off).unwrap_or_else(|_| "worker error".into());
@@ -2472,6 +3112,7 @@ impl TcpDarkPouwWorkerBackend {
         Ok(Self {
             cfg,
             stream,
+            broken: false,
             worker_info: DpwWorkerInfo {
                 backend,
                 worker_pubkey,
@@ -2481,12 +3122,55 @@ impl TcpDarkPouwWorkerBackend {
             registered: HashMap::new(),
             commitments: HashMap::new(),
             dispute_recorder: None,
+            active_step: None,
             next_gid: 1,
             next_sid: 1,
             last_receipt_seq: 0,
             last_receipt: None,
             stats: BonsaiProjStats::default(),
         })
+    }
+
+    /// Configure TCP socket read/write timeouts so hung remote workers fail fast instead of stalling.
+    pub fn set_io_timeout(&self, timeout: Option<Duration>) -> Result<(), InferenceError> {
+        self.stream.set_read_timeout(timeout)?;
+        self.stream.set_write_timeout(timeout)?;
+        Ok(())
+    }
+
+    fn ensure_connected(&self) -> Result<(), InferenceError> {
+        if self.broken {
+            return Err(engine_err(
+                "DPW1 TCP connection closed after prior transport or framing error",
+            ));
+        }
+        Ok(())
+    }
+
+    fn mark_broken(&mut self) {
+        self.broken = true;
+        self.active_step = None;
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+
+    fn write_frame_checked(&mut self, msg_type: u32, payload: &[u8]) -> Result<(), InferenceError> {
+        self.ensure_connected()?;
+        if let Err(err) = dpw_write_frame(&mut self.stream, msg_type, payload) {
+            self.mark_broken();
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn read_frame_checked(&mut self, max_len: usize) -> Result<(u32, Vec<u8>), InferenceError> {
+        self.ensure_connected()?;
+        match dpw_read_frame_bounded(&mut self.stream, max_len) {
+            Ok(v) => Ok(v),
+            Err(err) => {
+                self.mark_broken();
+                Err(err)
+            }
+        }
     }
 
     /// Enable strict `Dispute58` `QAUTH` (`DPW_MSG_STREAM_QUERY_AUTH`) + `SignedStreamReceipt`
@@ -2539,8 +3223,8 @@ impl TcpDarkPouwWorkerBackend {
     /// Query `MSG_RECEIPT_INFO` (`worker_pubkey`, `has_manifest_root`, `manifest_root`, `last_seq`,
     /// `ring_capacity`, `ring_size`).
     pub fn receipt_info(&mut self) -> Result<([u8; 32], u64, u32, u32), InferenceError> {
-        dpw_write_frame(&mut self.stream, DPW_MSG_RECEIPT_INFO, &[])?;
-        let (rtype, reply) = dpw_read_frame(&mut self.stream)?;
+        self.write_frame_checked(DPW_MSG_RECEIPT_INFO, &[])?;
+        let (rtype, reply) = self.read_frame_checked(DPW_MAX_RECEIPT_INFO_BYTES)?;
         if rtype != DPW_MSG_OK || reply.len() < 32 + 1 + 32 + 8 + 4 + 4 {
             return Err(engine_err("DPW1 RECEIPT_INFO failed"));
         }
@@ -2551,9 +3235,14 @@ impl TcpDarkPouwWorkerBackend {
         Ok((pk, last_seq, cap, sz))
     }
 
-    fn send_register(&mut self, gid: u64, layer_id: u64, iw: &IntWeight) -> Result<f64, InferenceError> {
+    fn send_register(
+        &mut self,
+        gid: u64,
+        layer_id: u64,
+        iw: &IntWeight,
+        w_digest: &Digest,
+    ) -> Result<f64, InferenceError> {
         let params = self.cfg.stream_params();
-        let w_digest = weight_digest_i8(&iw.w, iw.k, iw.n);
         let mut payload = Vec::with_capacity(128 + iw.name.len());
         payload.push(DPW_SCHEME_STREAM);
         payload.extend_from_slice(&gid.to_le_bytes());
@@ -2571,10 +3260,10 @@ impl TcpDarkPouwWorkerBackend {
         payload.extend_from_slice(&(iw.k as u64).to_le_bytes());
         payload.extend_from_slice(&(iw.n as u64).to_le_bytes());
         payload.extend_from_slice(&1u32.to_le_bytes()); // gain = 1
-        payload.extend_from_slice(&w_digest);
+        payload.extend_from_slice(w_digest);
 
-        dpw_write_frame(&mut self.stream, DPW_MSG_REGISTER, &payload)?;
-        let (rtype, reply) = dpw_read_frame(&mut self.stream)?;
+        self.write_frame_checked(DPW_MSG_REGISTER, &payload)?;
+        let (rtype, reply) = self.read_frame_checked(DPW_MAX_CTRL_FRAME_BYTES)?;
         if rtype == DPW_MSG_ERROR {
             let mut off = 0;
             let msg = dpw_read_str(&reply, &mut off).unwrap_or_else(|_| "register error".into());
@@ -2597,28 +3286,34 @@ impl TcpDarkPouwWorkerBackend {
         payload.push(u8::from(params.is_production()));
         payload.extend_from_slice(&self.cfg.crs_seed);
         payload.extend_from_slice(&(session.rows() as u32).to_le_bytes());
+        let mut flat = Vec::with_capacity(params.ell * params.n);
         for ksk in session.upload() {
-            let mut flat = Vec::with_capacity(params.ell * params.n);
+            flat.clear();
             for poly in &ksk.b {
                 flat.extend_from_slice(poly);
             }
             payload.extend_from_slice(&pack_bits(&flat, q_bits));
         }
-        dpw_write_frame(&mut self.stream, DPW_MSG_SESSION, &payload)
+        self.write_frame_checked(DPW_MSG_SESSION, &payload)
     }
 
     /// Pre-setup and register all `weights` in one batched `StreamServerLayer::setup_layers` pass
     /// before issuing `DPW_MSG_REGISTER` frames on the TCP worker.
     pub fn prepare_all_parallel(&mut self, weights: &[&BonsaiPtq1Weight]) -> Result<(), InferenceError> {
         self.cfg.validate()?;
+        self.ensure_connected()?;
         let t0 = Instant::now();
         let mut seen = HashSet::new();
-        let mut missing: Vec<(u64, &BonsaiPtq1Weight)> = Vec::new();
+        let mut missing: Vec<(u64, u64, &BonsaiPtq1Weight)> = Vec::new();
         for &w in weights {
             if !self.registered.contains_key(&w.name) && seen.insert(w.name.as_str()) {
                 let gid = self.next_gid;
                 self.next_gid += 1;
-                missing.push((gid, w));
+                let layer_id = match self.dispute_recorder.as_mut() {
+                    Some(rec) => u64::from(rec.matrix_idx_for(&w.name)),
+                    None => gid,
+                };
+                missing.push((gid, layer_id, w));
             }
         }
         if missing.is_empty() {
@@ -2627,40 +3322,47 @@ impl TcpDarkPouwWorkerBackend {
         let params = self.cfg.stream_params();
         let crs = self.cfg.crs_seed;
         let max_rows = self.cfg.max_session_rows;
-        let int_weights: Result<Vec<(u64, String, IntWeight)>, InferenceError> = missing
+        let int_weights: Result<Vec<(u64, u64, String, IntWeight)>, InferenceError> = missing
             .into_par_iter()
-            .map(|(gid, w)| {
+            .map(|(gid, layer_id, w)| {
                 let iw = w.to_col_max_norm7_int_weight()?;
-                Ok((gid, w.name.clone(), iw))
+                Ok((gid, layer_id, w.name.clone(), iw))
             })
             .collect();
         let int_weights = int_weights?;
         let layer_refs: Vec<(u64, &IntWeight)> = int_weights
             .iter()
-            .map(|(gid, _, iw)| (*gid, iw))
+            .map(|(_, layer_id, _, iw)| (*layer_id, iw))
             .collect();
         let setup_layers = StreamServerLayer::setup_layers(&params, &crs, &layer_refs, max_rows)?;
-        for ((gid, name, iw), (server, mask_public)) in int_weights.into_iter().zip(setup_layers) {
-            let sketch = DirectStreamSketch::build(&server.public, &iw, &SeedSource::OsEntropy)?;
-            let _remote_setup_ms = self.send_register(gid, gid, &iw)?;
-            let w_digest = weight_digest_i8(&iw.w, iw.k, iw.n);
-            let group_manifest_root = compute_dpw_group_manifest_root(
-                gid,
-                &params,
-                &crs,
-                gid,
-                &iw.name,
-                iw.k,
-                iw.n,
-                &w_digest,
-            );
+        let prepared_meta: Result<Vec<_>, InferenceError> = int_weights
+            .into_par_iter()
+            .zip(setup_layers.into_par_iter())
+            .map(|((gid, layer_id, name, iw), (server, mask_public))| {
+                let sketch = DirectStreamSketch::build(&server.public, &iw, &SeedSource::OsEntropy)?;
+                let w_digest = dpw_wire_weight_digest_i8(&iw.w, iw.k, iw.n);
+                let group_manifest_root = compute_dpw_group_manifest_root(
+                    gid,
+                    &params,
+                    &crs,
+                    layer_id,
+                    &iw.name,
+                    iw.k,
+                    iw.n,
+                    &w_digest,
+                );
+                Ok((gid, layer_id, name, iw, server.public, mask_public, sketch, w_digest, group_manifest_root))
+            })
+            .collect();
+        for (gid, layer_id, name, iw, public, mask_public, sketch, w_digest, group_manifest_root) in prepared_meta? {
+            let _remote_setup_ms = self.send_register(gid, layer_id, &iw, &w_digest)?;
             self.registered.insert(
                 name,
                 RegisteredTcpLayer {
                     gid,
-                    layer_id: gid,
+                    layer_id,
                     col_scale: iw.col_scale,
-                    public: server.public,
+                    public,
                     mask_public,
                     sketch,
                     group_manifest_root,
@@ -2677,10 +3379,14 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
         if self.registered.contains_key(&weight.name) {
             return Ok(());
         }
+        self.ensure_connected()?;
         let t0 = Instant::now();
         let gid = self.next_gid;
         self.next_gid += 1;
-        let layer_id = gid;
+        let layer_id = match self.dispute_recorder.as_mut() {
+            Some(rec) => u64::from(rec.matrix_idx_for(&weight.name)),
+            None => gid,
+        };
         let params = self.cfg.stream_params();
         let iw = weight.to_col_max_norm7_int_weight()?;
         let (server, mask_public) = StreamServerLayer::setup(
@@ -2691,8 +3397,8 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
             self.cfg.max_session_rows,
         )?;
         let sketch = DirectStreamSketch::build(&server.public, &iw, &SeedSource::OsEntropy)?;
-        let _remote_setup_ms = self.send_register(gid, layer_id, &iw)?;
-        let w_digest = weight_digest_i8(&iw.w, iw.k, iw.n);
+        let w_digest = dpw_wire_weight_digest_i8(&iw.w, iw.k, iw.n);
+        let _remote_setup_ms = self.send_register(gid, layer_id, &iw, &w_digest)?;
         let group_manifest_root = compute_dpw_group_manifest_root(
             gid,
             &params,
@@ -2719,12 +3425,58 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
         Ok(())
     }
 
+    /// Stage one shared `DPW_MSG_SESSION` across all registered layers for this token step so the
+    /// remote worker's background packer prestages masks ahead of layer queries (~N-layer KSK
+    /// upload reduction per token). Each layer may consume the active session at most once.
+    fn begin_step(&mut self, rows: usize) -> Result<(), InferenceError> {
+        self.cfg.validate()?;
+        self.active_step = None;
+        if self.registered.is_empty() || rows == 0 {
+            return Ok(());
+        }
+        self.ensure_connected()?;
+        let t0 = Instant::now();
+        let q_max = (1i32 << (self.cfg.act_bits - 1)) - 1;
+        let mut n_limbs = 1usize;
+        for reg in self.registered.values() {
+            n_limbs = n_limbs.max(worst_case_limbs_for_layer(&reg.public, q_max)?);
+        }
+        let sess_rows = rows
+            .checked_mul(n_limbs)
+            .ok_or_else(|| InferenceError::InvalidMatrixDims("session rows overflow".into()))?;
+        if sess_rows > self.cfg.max_session_rows {
+            return Err(InferenceError::InvalidMatrixDims(format!(
+                "TCP session rows {sess_rows} ({rows} x {n_limbs} limbs) exceeds max_session_rows {}",
+                self.cfg.max_session_rows
+            )));
+        }
+        let sid = self.next_sid;
+        self.next_sid += 1;
+        let session = StreamSession::new(
+            &self.cfg.stream_params(),
+            &self.cfg.crs_seed,
+            sess_rows,
+            &SeedSource::OsEntropy,
+        )?;
+        self.send_session(sid, &session)?;
+        self.active_step = Some(ActiveTcpWavefrontStep {
+            sid,
+            rows,
+            n_limbs,
+            session,
+            used_layers: HashSet::new(),
+        });
+        self.stats.prestage_ms += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(())
+    }
+
     fn project_rotated(
         &mut self,
         weight: &BonsaiPtq1Weight,
         x_rot: &[f32],
         rows: usize,
     ) -> Result<Vec<f32>, InferenceError> {
+        self.ensure_connected()?;
         self.prepare_weight(weight)?;
         let t0 = Instant::now();
         let qa = quantize_activations_absmax(x_rot, rows, weight.k, self.cfg.act_bits)?;
@@ -2733,36 +3485,62 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
             let reg = self.registered.get(&weight.name).expect("registered");
             (reg.gid, reg.layer_id, reg.public, reg.group_manifest_root)
         };
-        let (limbs, n_limbs, base, _lmax) = choose_balanced_radix_limbs(&lp, &qa, None)?;
-        let sess_rows = rows
-            .checked_mul(n_limbs)
-            .ok_or_else(|| InferenceError::InvalidMatrixDims("session rows overflow".into()))?;
-        if sess_rows > self.cfg.max_session_rows || sess_rows > lp.max_rows {
-            return Err(InferenceError::InvalidMatrixDims(format!(
-                "TCP session rows {sess_rows} ({rows} x {n_limbs} limbs) exceeds max_session_rows {} / layer max_rows {}",
-                self.cfg.max_session_rows, lp.max_rows
-            )));
-        }
-        let sid = self.next_sid;
-        self.next_sid += 1;
 
-        let session = StreamSession::new(
-            &self.cfg.stream_params(),
-            &self.cfg.crs_seed,
-            sess_rows,
-            &SeedSource::OsEntropy,
-        )?;
-        self.send_session(sid, &session)?;
-        let (query, pending) = session.encrypt(&lp, &limbs)?;
+        // Reuse the wavefront session staged by `begin_step(rows)` at most once per layer; fall
+        // back seamlessly to a one-shot session when called directly or when `rows` differs.
+        let use_wavefront = self.active_step.as_ref().is_some_and(|st| {
+            st.rows == rows
+                && !st.used_layers.contains(&weight.name)
+                && rows.checked_mul(st.n_limbs).is_some_and(|sr| sr <= lp.max_rows)
+        });
+
+        let (sid, sess_rows, n_limbs, base, before_reads, query, pending, one_shot_session) =
+            if use_wavefront {
+                let st = self.active_step.as_mut().unwrap();
+                st.used_layers.insert(weight.name.clone());
+                let (limbs, n_limbs, base, _lmax) =
+                    choose_balanced_radix_limbs(&lp, &qa, Some(st.n_limbs))?;
+                let sess_rows = rows * n_limbs;
+                let before_reads = st.session.sk_reads();
+                let (query, pending) = st.session.encrypt(&lp, &limbs)?;
+                (st.sid, sess_rows, n_limbs, base, before_reads, query, pending, None)
+            } else {
+                let (limbs, n_limbs, base, _lmax) = choose_balanced_radix_limbs(&lp, &qa, None)?;
+                let sess_rows = rows
+                    .checked_mul(n_limbs)
+                    .ok_or_else(|| InferenceError::InvalidMatrixDims("session rows overflow".into()))?;
+                if sess_rows > self.cfg.max_session_rows || sess_rows > lp.max_rows {
+                    return Err(InferenceError::InvalidMatrixDims(format!(
+                        "TCP session rows {sess_rows} ({rows} x {n_limbs} limbs) exceeds max_session_rows {} / layer max_rows {}",
+                        self.cfg.max_session_rows, lp.max_rows
+                    )));
+                }
+                let sid = self.next_sid;
+                self.next_sid += 1;
+                let session = StreamSession::new(
+                    &self.cfg.stream_params(),
+                    &self.cfg.crs_seed,
+                    sess_rows,
+                    &SeedSource::OsEntropy,
+                )?;
+                self.send_session(sid, &session)?;
+                let before_reads = session.sk_reads();
+                let (query, pending) = session.encrypt(&lp, &limbs)?;
+                (sid, sess_rows, n_limbs, base, before_reads, query, pending, Some(session))
+            };
 
         // Optional canonical Dispute58 pre-execution QAUTH (`DPW_MSG_STREAM_QUERY_AUTH`, 216 B).
         let qauth_and_mat = match self.dispute_recorder.as_mut() {
             Some(rec) => {
                 let matrix_idx = rec.matrix_idx_for(&weight.name);
-                let auth = rec.sign_query_auth(&query, session.upload())?;
+                let upload: &[KskUpload] = match one_shot_session.as_ref() {
+                    Some(s) => s.upload(),
+                    None => self.active_step.as_ref().expect("wavefront active").session.upload(),
+                };
+                let auth = rec.sign_query_auth(&query, upload)?;
                 let auth_wire = auth.to_bytes();
                 debug_assert_eq!(auth_wire.len(), SIGNED_QAUTH_WIRE_BYTES);
-                dpw_write_frame(&mut self.stream, DPW_MSG_STREAM_QUERY_AUTH, &auth_wire)?;
+                self.write_frame_checked(DPW_MSG_STREAM_QUERY_AUTH, &auth_wire)?;
                 Some((auth, matrix_idx))
             }
             None => None,
@@ -2770,7 +3548,7 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
 
         // Build exact MSG_STREAM_QUERY payload (`sid | gid | rows | pack_bits(b_mod_q, q_bits)`).
         let q_bits = stream_q_bits();
-        let b_mod_q: Vec<u64> = query.b.iter().map(|&v| res_q_stream(i128::from(v))).collect();
+        let b_mod_q: Vec<u64> = query.b.iter().map(|&v| res_q_stream_i64(v)).collect();
         let mut q_payload = Vec::with_capacity(20 + (b_mod_q.len() * q_bits as usize).div_ceil(8));
         q_payload.extend_from_slice(&sid.to_le_bytes());
         q_payload.extend_from_slice(&gid.to_le_bytes());
@@ -2778,17 +3556,6 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
         q_payload.extend_from_slice(&pack_bits(&b_mod_q, q_bits));
         let query_sha256: [u8; 32] = Sha256::digest(&q_payload).into();
         self.stats.query_bytes += q_payload.len();
-
-        dpw_write_frame(&mut self.stream, DPW_MSG_STREAM_QUERY, &q_payload)?;
-        let (rtype, reply) = dpw_read_frame(&mut self.stream)?;
-        if rtype == DPW_MSG_ERROR {
-            let mut off = 0;
-            let msg = dpw_read_str(&reply, &mut off).unwrap_or_else(|_| "query error".into());
-            return Err(engine_err(format!("DPW1 STREAM_QUERY failed: {msg}")));
-        }
-        if rtype != DPW_MSG_OK {
-            return Err(engine_err(format!("DPW1 unexpected STREAM_QUERY reply {rtype}")));
-        }
 
         let blocks = lp.blocks();
         let padded_cols = blocks * lp.params.n;
@@ -2800,7 +3567,23 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
         } else {
             base_expected_len
         };
+
+        self.write_frame_checked(DPW_MSG_STREAM_QUERY, &q_payload)?;
+        let (rtype, reply) = self.read_frame_checked(expected_len.max(DPW_MAX_CTRL_FRAME_BYTES))?;
+        if rtype == DPW_MSG_ERROR {
+            if use_wavefront {
+                self.active_step = None;
+            }
+            let mut off = 0;
+            let msg = dpw_read_str(&reply, &mut off).unwrap_or_else(|_| "query error".into());
+            return Err(engine_err(format!("DPW1 STREAM_QUERY failed: {msg}")));
+        }
+        if rtype != DPW_MSG_OK {
+            self.mark_broken();
+            return Err(engine_err(format!("DPW1 unexpected STREAM_QUERY reply {rtype}")));
+        }
         if reply.len() != expected_len {
+            self.mark_broken();
             return Err(engine_err(format!(
                 "DPW1 reply length {} != expected {expected_len}",
                 reply.len()
@@ -2810,9 +3593,19 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
         // Strict pre-decrypt Ed25519 WorkerReceipt verification!
         let b_star_raw = &reply[24..24 + bs_bytes];
         let b_star_sha256: [u8; 32] = Sha256::digest(b_star_raw).into();
-        let receipt = WorkerReceipt::from_bytes(&reply[24 + bs_bytes..base_expected_len])
-            .ok_or_else(|| engine_err("DPW1 malformed WorkerReceipt"))?;
+        let receipt = match WorkerReceipt::from_bytes(&reply[24 + bs_bytes..base_expected_len]) {
+            Some(r) => r,
+            None => {
+                if use_wavefront {
+                    self.active_step = None;
+                }
+                return Err(engine_err("DPW1 malformed WorkerReceipt"));
+            }
+        };
         if !receipt.verify_strict() {
+            if use_wavefront {
+                self.active_step = None;
+            }
             self.stats.rejected_queries += 1;
             return Err(InferenceError::StreamRejected(StreamReject::Direct));
         }
@@ -2821,17 +3614,26 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
             || receipt.query_sha256 != query_sha256
             || receipt.b_star_sha256 != b_star_sha256
         {
+            if use_wavefront {
+                self.active_step = None;
+            }
             self.stats.rejected_queries += 1;
             return Err(InferenceError::StreamRejected(StreamReject::Direct));
         }
         // Never let an unpinned worker HELLO manifest_root override client-computed group_manifest_root!
         let expected_mroot = self.expected_manifest_root.unwrap_or(group_manifest_root);
         if receipt.manifest_root != expected_mroot {
+            if use_wavefront {
+                self.active_step = None;
+            }
             self.stats.rejected_queries += 1;
             return Err(InferenceError::StreamRejected(StreamReject::Direct));
         }
         // Strictly monotonic receipt sequence number (blocks replay / rollback before decryption!).
         if receipt.seq <= self.last_receipt_seq {
+            if use_wavefront {
+                self.active_step = None;
+            }
             self.stats.rejected_queries += 1;
             return Err(InferenceError::StreamRejected(StreamReject::Direct));
         }
@@ -2852,17 +3654,30 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
         // Strict pre-decrypt canonical Dispute58 SignedStreamReceipt verification (when enabled)!
         let verified_stream_receipt = match (self.dispute_recorder.as_ref(), qauth_and_mat) {
             (Some(rec), Some((auth, matrix_idx))) => {
-                let signed_stream = SignedStreamReceipt::from_bytes(&reply[base_expected_len..])
-                    .ok_or_else(|| engine_err("DPW1 malformed trailing SignedStreamReceipt"))?;
+                let signed_stream = match SignedStreamReceipt::from_bytes(&reply[base_expected_len..]) {
+                    Some(s) => s,
+                    None => {
+                        if use_wavefront {
+                            self.active_step = None;
+                        }
+                        return Err(engine_err("DPW1 malformed trailing SignedStreamReceipt"));
+                    }
+                };
                 if signed_stream.receipt.worker != self.worker_info.worker_pubkey
                     || signed_stream.receipt.model_id != rec.cfg.model_id
                     || signed_stream.receipt.matrix_idx != matrix_idx
                     || signed_stream.receipt.m_rows != sess_rows as u32
                 {
+                    if use_wavefront {
+                        self.active_step = None;
+                    }
                     self.stats.rejected_queries += 1;
                     return Err(InferenceError::StreamRejected(StreamReject::Direct));
                 }
                 if let Err(err) = rec.verify_receipt_pre_decrypt(&auth, &signed_stream, &resp) {
+                    if use_wavefront {
+                        self.active_step = None;
+                    }
                     self.stats.rejected_queries += 1;
                     return Err(err);
                 }
@@ -2876,14 +3691,43 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
         let query_index = self.stats.stream_queries;
 
         // Pre-decrypt DirectStreamSketch check + RLWE decryption!
-        let reg = self.registered.get(&weight.name).expect("registered");
-        let y_limbs = match session.verify_and_decrypt(pending, &lp, &resp, &reg.mask_public, &reg.sketch)
-        {
+        let (dec_res, reads_delta, upload_vec) = {
+            let sess_ref: &StreamSession = match one_shot_session.as_ref() {
+                Some(s) => s,
+                None => &self.active_step.as_ref().expect("wavefront active").session,
+            };
+            let reg = self.registered.get(&weight.name).expect("registered");
+            let res = sess_ref.verify_and_decrypt(pending, &lp, &resp, &reg.mask_public, &reg.sketch);
+            let reads_delta = sess_ref.sk_reads() - before_reads;
+            let need_upload = res.is_err()
+                || self
+                    .dispute_recorder
+                    .as_ref()
+                    .is_some_and(|r| r.cfg.retain_honest_evidence);
+            let upload_vec = if need_upload && verified_stream_receipt.is_some() {
+                sess_ref.upload().to_vec()
+            } else {
+                Vec::new()
+            };
+            (res, reads_delta, upload_vec)
+        };
+
+        let y_limbs = match dec_res {
             Ok(v) => v,
             Err(reject) => {
-                let reads = session.sk_reads();
+                if use_wavefront {
+                    self.active_step = None;
+                }
+                // Retire and immediately replace the burned sketch so no future query reuses it.
+                if let Ok(iw) = weight.to_col_max_norm7_int_weight() {
+                    if let Ok(fresh) = DirectStreamSketch::build(&lp, &iw, &SeedSource::OsEntropy) {
+                        if let Some(reg) = self.registered.get_mut(&weight.name) {
+                            reg.sketch = fresh;
+                        }
+                    }
+                }
                 self.stats.rejected_queries += 1;
-                self.stats.rejected_sk_reads += reads;
+                self.stats.rejected_sk_reads += reads_delta;
                 if let (Some(rec), Some((auth, matrix_idx, signed_stream))) =
                     (self.dispute_recorder.as_mut(), verified_stream_receipt)
                 {
@@ -2893,12 +3737,12 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
                         model_id: rec.cfg.model_id,
                         matrix_idx,
                         query_index,
-                        sk_reads_at_capture: reads,
+                        sk_reads_at_capture: reads_delta,
                         reject_reason: Some(reject),
                         auth,
                         receipt: signed_stream,
                         query,
-                        ksk_upload: session.upload().to_vec(),
+                        ksk_upload: upload_vec,
                         response: resp,
                         worker_defense: None,
                     });
@@ -2907,17 +3751,17 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
             }
         };
 
+        let col_scale = &self.registered.get(&weight.name).expect("registered").col_scale;
         let y_int = recombine_balanced_radix_i128(&y_limbs, rows, weight.n, n_limbs, base);
         let mut out = vec![0f32; rows * weight.n];
         for r in 0..rows {
             let asc = f64::from(qa.act_scales[r]);
             for col in 0..weight.n {
                 out[r * weight.n + col] =
-                    (y_int[r * weight.n + col] as f64 * asc * f64::from(reg.col_scale[col])) as f32;
+                    (y_int[r * weight.n + col] as f64 * asc * f64::from(col_scale[col])) as f32;
             }
         }
 
-        let reads = session.sk_reads();
         if let (Some(rec), Some((auth, matrix_idx, signed_stream))) =
             (self.dispute_recorder.as_mut(), verified_stream_receipt)
         {
@@ -2928,12 +3772,12 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
                     model_id: rec.cfg.model_id,
                     matrix_idx,
                     query_index,
-                    sk_reads_at_capture: reads,
+                    sk_reads_at_capture: reads_delta,
                     reject_reason: None,
                     auth,
                     receipt: signed_stream,
                     query,
-                    ksk_upload: session.upload().to_vec(),
+                    ksk_upload: upload_vec,
                     response: resp,
                     worker_defense: None,
                 })
@@ -2948,7 +3792,7 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
         self.last_receipt = Some(receipt);
         self.stats.projections += 1;
         self.stats.total_limbs += n_limbs;
-        self.stats.sk_reads += reads;
+        self.stats.sk_reads += reads_delta;
         self.stats.verified_receipts += 1;
         self.stats.infer_ms += t0.elapsed().as_secs_f64() * 1e3;
         Ok(out)
@@ -3014,8 +3858,16 @@ struct RegisteredTcpPoolLayer {
 
 struct TcpStreamWorkerConn {
     stream: TcpStream,
+    broken: bool,
     layers: HashMap<u64, RegisteredTcpPoolLayer>,
     last_receipt_seq: u64,
+}
+
+impl TcpStreamWorkerConn {
+    fn mark_broken(&mut self) {
+        self.broken = true;
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
 }
 
 /// Thread-safe `DPW1` TCP [`StreamWorker`] driving a remote `llama-dark-pouw-worker` inside a
@@ -3052,7 +3904,7 @@ impl TcpDarkPouwStreamWorker {
 
         let hello_payload = DPW_WIRE_VERSION.to_le_bytes();
         dpw_write_frame(&mut stream, DPW_MSG_HELLO, &hello_payload)?;
-        let (rtype, reply) = dpw_read_frame(&mut stream)?;
+        let (rtype, reply) = dpw_read_frame_bounded(&mut stream, DPW_MAX_CTRL_FRAME_BYTES)?;
         if rtype == DPW_MSG_ERROR {
             let mut off = 0;
             let msg = dpw_read_str(&reply, &mut off).unwrap_or_else(|_| "worker error".into());
@@ -3091,6 +3943,7 @@ impl TcpDarkPouwStreamWorker {
             expected_manifest_root,
             conn: Mutex::new(TcpStreamWorkerConn {
                 stream,
+                broken: false,
                 layers: HashMap::new(),
                 last_receipt_seq: 0,
             }),
@@ -3107,12 +3960,17 @@ impl BonsaiStreamWorker for TcpDarkPouwStreamWorker {
         layers: &[(u64, &StreamLayerParams, &IntWeight)],
     ) -> Result<(), InferenceError> {
         let mut guard = self.conn.lock().map_err(|_| engine_err("TCP worker mutex poisoned"))?;
+        if guard.broken {
+            return Err(engine_err(
+                "DPW1 TCP worker connection closed after prior transport or framing error",
+            ));
+        }
         for &(layer_id, lp, iw) in layers {
             if guard.layers.contains_key(&layer_id) {
                 continue;
             }
             let gid = layer_id;
-            let w_digest = weight_digest_i8(&iw.w, iw.k, iw.n);
+            let w_digest = dpw_wire_weight_digest_i8(&iw.w, iw.k, iw.n);
             let mut payload = Vec::with_capacity(128 + iw.name.len());
             payload.push(DPW_SCHEME_STREAM);
             payload.extend_from_slice(&gid.to_le_bytes());
@@ -3132,14 +3990,25 @@ impl BonsaiStreamWorker for TcpDarkPouwStreamWorker {
             payload.extend_from_slice(&1u32.to_le_bytes()); // gain = 1
             payload.extend_from_slice(&w_digest);
 
-            dpw_write_frame(&mut guard.stream, DPW_MSG_REGISTER, &payload)?;
-            let (rtype, reply) = dpw_read_frame(&mut guard.stream)?;
+            if let Err(err) = dpw_write_frame(&mut guard.stream, DPW_MSG_REGISTER, &payload) {
+                guard.mark_broken();
+                return Err(err);
+            }
+            let (rtype, reply) =
+                match dpw_read_frame_bounded(&mut guard.stream, DPW_MAX_CTRL_FRAME_BYTES) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        guard.mark_broken();
+                        return Err(err);
+                    }
+                };
             if rtype == DPW_MSG_ERROR {
                 let mut off = 0;
                 let msg = dpw_read_str(&reply, &mut off).unwrap_or_else(|_| "register error".into());
                 return Err(engine_err(format!("DPW1 REGISTER {} failed: {msg}", iw.name)));
             }
             if rtype != DPW_MSG_OK || reply.len() < 8 {
+                guard.mark_broken();
                 return Err(engine_err("DPW1 malformed REGISTER reply"));
             }
             let group_manifest_root = compute_dpw_group_manifest_root(
@@ -3183,15 +4052,23 @@ impl StreamWorker for TcpDarkPouwStreamWorker {
         payload.push(u8::from(params.is_production()));
         payload.extend_from_slice(&self.cfg.crs_seed);
         payload.extend_from_slice(&(upload.len() as u32).to_le_bytes());
+        let mut flat = Vec::with_capacity(params.ell * params.n);
         for ksk in upload {
-            let mut flat = Vec::with_capacity(params.ell * params.n);
+            flat.clear();
             for poly in &ksk.b {
                 flat.extend_from_slice(poly);
             }
             payload.extend_from_slice(&pack_bits(&flat, q_bits));
         }
         let mut guard = self.conn.lock().map_err(|_| "TCP worker mutex poisoned".to_string())?;
-        dpw_write_frame(&mut guard.stream, DPW_MSG_SESSION, &payload).map_err(|e| e.to_string())
+        if guard.broken {
+            return Err("DPW1 TCP worker connection closed after prior transport error".into());
+        }
+        if let Err(e) = dpw_write_frame(&mut guard.stream, DPW_MSG_SESSION, &payload) {
+            guard.mark_broken();
+            return Err(e.to_string());
+        }
+        Ok(())
     }
 
     fn query(
@@ -3201,6 +4078,9 @@ impl StreamWorker for TcpDarkPouwStreamWorker {
         auth: &SignedStreamQueryAuth,
     ) -> Result<WorkerReply, String> {
         let mut guard = self.conn.lock().map_err(|_| "TCP worker mutex poisoned".to_string())?;
+        if guard.broken {
+            return Err("DPW1 TCP worker connection closed after prior transport error".into());
+        }
         let (gid, layer_id, lp, group_manifest_root) = {
             let reg = guard
                 .layers
@@ -3208,13 +4088,27 @@ impl StreamWorker for TcpDarkPouwStreamWorker {
                 .ok_or_else(|| format!("DPW1 layer {} not registered on worker", query.layer))?;
             (reg.gid, reg.layer_id, reg.public, reg.group_manifest_root)
         };
+        if query.rows == 0
+            || query.rows > lp.max_rows
+            || query.b.len() != query.rows.saturating_mul(lp.k)
+        {
+            return Err(format!(
+                "DPW1 query shape mismatch: rows={} max_rows={} b.len()={} expected {}",
+                query.rows,
+                lp.max_rows,
+                query.b.len(),
+                query.rows.saturating_mul(lp.k)
+            ));
+        }
         let auth_wire = auth.to_bytes();
         debug_assert_eq!(auth_wire.len(), SIGNED_QAUTH_WIRE_BYTES);
-        dpw_write_frame(&mut guard.stream, DPW_MSG_STREAM_QUERY_AUTH, &auth_wire)
-            .map_err(|e| e.to_string())?;
+        if let Err(e) = dpw_write_frame(&mut guard.stream, DPW_MSG_STREAM_QUERY_AUTH, &auth_wire) {
+            guard.mark_broken();
+            return Err(e.to_string());
+        }
 
         let q_bits = stream_q_bits();
-        let b_mod_q: Vec<u64> = query.b.iter().map(|&v| res_q_stream(i128::from(v))).collect();
+        let b_mod_q: Vec<u64> = query.b.iter().map(|&v| res_q_stream_i64(v)).collect();
         let mut q_payload = Vec::with_capacity(20 + (b_mod_q.len() * q_bits as usize).div_ceil(8));
         q_payload.extend_from_slice(&session_id.to_le_bytes());
         q_payload.extend_from_slice(&gid.to_le_bytes());
@@ -3222,25 +4116,38 @@ impl StreamWorker for TcpDarkPouwStreamWorker {
         q_payload.extend_from_slice(&pack_bits(&b_mod_q, q_bits));
         let query_sha256: [u8; 32] = Sha256::digest(&q_payload).into();
 
-        dpw_write_frame(&mut guard.stream, DPW_MSG_STREAM_QUERY, &q_payload)
-            .map_err(|e| e.to_string())?;
-        let (rtype, reply) = dpw_read_frame(&mut guard.stream).map_err(|e| e.to_string())?;
-        if rtype == DPW_MSG_ERROR {
-            let mut off = 0;
-            let msg = dpw_read_str(&reply, &mut off).unwrap_or_else(|_| "query error".into());
-            return Err(format!("DPW1 STREAM_QUERY failed: {msg}"));
-        }
-        if rtype != DPW_MSG_OK {
-            return Err(format!("DPW1 unexpected STREAM_QUERY reply {rtype}"));
-        }
-
         let blocks = lp.blocks();
         let padded_cols = blocks * lp.params.n;
         let bs_count = query.rows * padded_cols;
         let bs_bytes = (bs_count * q_bits as usize).div_ceil(8);
         let base_expected_len = 24 + bs_bytes + WORKER_RECEIPT_WIRE_BYTES;
         let expected_len = base_expected_len + SIGNED_STREAM_RECEIPT_WIRE_BYTES;
+
+        if let Err(e) = dpw_write_frame(&mut guard.stream, DPW_MSG_STREAM_QUERY, &q_payload) {
+            guard.mark_broken();
+            return Err(e.to_string());
+        }
+        let (rtype, reply) = match dpw_read_frame_bounded(
+            &mut guard.stream,
+            expected_len.max(DPW_MAX_CTRL_FRAME_BYTES),
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                guard.mark_broken();
+                return Err(e.to_string());
+            }
+        };
+        if rtype == DPW_MSG_ERROR {
+            let mut off = 0;
+            let msg = dpw_read_str(&reply, &mut off).unwrap_or_else(|_| "query error".into());
+            return Err(format!("DPW1 STREAM_QUERY failed: {msg}"));
+        }
+        if rtype != DPW_MSG_OK {
+            guard.mark_broken();
+            return Err(format!("DPW1 unexpected STREAM_QUERY reply {rtype}"));
+        }
         if reply.len() != expected_len {
+            guard.mark_broken();
             return Err(format!(
                 "DPW1 reply length {} != expected {expected_len}",
                 reply.len()
@@ -3601,12 +4508,13 @@ impl InProcessBonsaiStreamWorker {
 
 struct BonsaiSketchSupplyState {
     preloaded: BTreeMap<u64, Vec<DirectStreamSketch>>,
-    weights: BTreeMap<u64, IntWeight>,
+    weights: BTreeMap<u64, Arc<IntWeight>>,
     on_demand: bool,
 }
 
 /// [`SketchSupply`] serving preloaded sketches first and (when enabled) minting fresh independent
-/// replacement sketches from public `IntWeight`s via OS entropy whenever a prior sketch retires.
+/// replacement sketches from shared public `Arc<IntWeight>`s via OS entropy whenever a prior
+/// sketch retires.
 pub struct BonsaiSketchSupply {
     state: Arc<Mutex<BonsaiSketchSupplyState>>,
 }
@@ -3626,7 +4534,7 @@ impl SketchSupply for BonsaiSketchSupply {
         let iw = st
             .weights
             .get(&lp.layer)
-            .cloned()
+            .map(Arc::clone)
             .ok_or_else(|| format!("no registered public weight for layer {}", lp.layer))?;
         drop(st);
         DirectStreamSketch::build(lp, &iw, &SeedSource::OsEntropy)
@@ -3679,6 +4587,16 @@ impl<W: BonsaiStreamWorker + ?Sized + 'static> GrieflessBonsaiBackend<W> {
         cfg.validate()?;
         if workers.is_empty() {
             return Err(engine_err("GrieflessBonsaiBackend requires at least 1 worker"));
+        }
+        if failover_cfg.params != cfg.stream_params() {
+            return Err(engine_err(
+                "GrieflessBonsaiBackend: failover_cfg.params disagrees with cfg.stream_params()",
+            ));
+        }
+        if failover_cfg.crs != cfg.crs_seed {
+            return Err(engine_err(
+                "GrieflessBonsaiBackend: failover_cfg.crs disagrees with cfg.crs_seed",
+            ));
         }
         let sketch_state = Arc::new(Mutex::new(BonsaiSketchSupplyState {
             preloaded: BTreeMap::new(),
@@ -3750,23 +4668,79 @@ impl<W: BonsaiStreamWorker + ?Sized + 'static> GrieflessBonsaiBackend<W> {
             .zip(setup_out.iter())
             .map(|((layer_id, _, iw), (server, _))| (*layer_id, &server.public, iw))
             .collect();
-        for worker in &self.workers {
-            worker.register_layers(&params, &crs, max_rows, &reg_refs)?;
+        // Register layers across all live (non-quarantined) workers in parallel; quarantine any
+        // worker whose registration fails rather than aborting startup as long as >= 1 survives.
+        let reg_results: Vec<(usize, Result<(), InferenceError>)> = std::thread::scope(|s| {
+            let handles: Vec<_> = self
+                .workers
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| {
+                    !matches!(self.pool.worker_status(*idx), Some(WorkerStatus::Quarantined(_)))
+                })
+                .map(|(idx, worker)| {
+                    let reg_refs = &reg_refs;
+                    s.spawn(move || (idx, worker.register_layers(&params, &crs, max_rows, reg_refs)))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| (usize::MAX, Err(engine_err("register_layers panicked"))))
+                })
+                .collect()
+        });
+        let mut live_ok = 0usize;
+        let mut last_reg_err: Option<InferenceError> = None;
+        for (idx, res) in reg_results {
+            match res {
+                Ok(()) => live_ok += 1,
+                Err(err) => {
+                    if idx < self.workers.len() {
+                        self.pool
+                            .quarantine_worker(idx, QuarantineReason::StageFailed(err.to_string()));
+                    }
+                    last_reg_err = Some(err);
+                }
+            }
         }
+        if live_ok == 0 {
+            return Err(last_reg_err.unwrap_or_else(|| {
+                engine_err("GrieflessBonsaiBackend: no live workers available for register_layers")
+            }));
+        }
+
+        // Build initial independent sketches in parallel across layers and share one Arc<IntWeight>
+        // between sketch replenishment, lazy Dispute58 commitment builders, and `commitments_for`.
+        let sketches: Result<Vec<DirectStreamSketch>, InferenceError> = transcoded
+            .par_iter()
+            .zip(setup_out.par_iter())
+            .map(|((_, _, iw), (server, _))| {
+                DirectStreamSketch::build(&server.public, iw, &SeedSource::OsEntropy)
+                    .map_err(InferenceError::from)
+            })
+            .collect();
+        let sketches = sketches?;
 
         let mut sk_guard = self
             .sketch_state
             .lock()
             .map_err(|_| engine_err("BonsaiSketchSupply mutex poisoned"))?;
-        for ((layer_id, w, iw), (server, mask_public)) in transcoded.into_iter().zip(setup_out) {
+        for (((layer_id, w, iw), (server, mask_public)), initial_sketch) in transcoded
+            .into_iter()
+            .zip(setup_out)
+            .zip(sketches)
+        {
             let lp = server.public;
-            let initial_sketch = DirectStreamSketch::build(&lp, &iw, &SeedSource::OsEntropy)?;
+            let col_scale = iw.col_scale.clone();
+            let iw_arc = Arc::new(iw);
             sk_guard.preloaded.entry(layer_id).or_default().push(initial_sketch);
-            sk_guard.weights.insert(layer_id, iw.clone());
+            sk_guard.weights.insert(layer_id, Arc::clone(&iw_arc));
 
             let raw_blocks = w.raw_blocks.clone();
             let (dim_k, dim_n) = (w.k, w.n);
-            let iw_for_commit = iw.clone();
+            let iw_for_commit = Arc::clone(&iw_arc);
             self.pool.add_layer_lazy(lp, mask_public, move || {
                 let commits = StreamModelCommitments::from_bonsai_ptq1(
                     &raw_blocks,
@@ -3786,7 +4760,7 @@ impl<W: BonsaiStreamWorker + ?Sized + 'static> GrieflessBonsaiBackend<W> {
                 PreparedPoolBonsaiLayer {
                     layer_id,
                     public: lp,
-                    col_scale: iw.col_scale,
+                    col_scale,
                 },
             );
         }
@@ -3815,13 +4789,21 @@ impl<W: BonsaiStreamWorker + ?Sized + 'static> GrieflessBonsaiBackend<W> {
             return Ok(Arc::clone(c));
         }
         let layer_id = self.layers.get(&weight.name).expect("prepared").layer_id;
-        let iw = weight.to_col_max_norm7_int_weight()?;
+        let cached_iw = self
+            .sketch_state
+            .lock()
+            .ok()
+            .and_then(|st| st.weights.get(&layer_id).map(Arc::clone));
+        let iw_arc = match cached_iw {
+            Some(iw) => iw,
+            None => Arc::new(weight.to_col_max_norm7_int_weight()?),
+        };
         let params = self.cfg.stream_params();
         let commits = StreamModelCommitments::from_bonsai_ptq1(
             &weight.raw_blocks,
             weight.k,
             weight.n,
-            &iw,
+            &iw_arc,
             &params,
             &self.cfg.crs_seed,
             layer_id,
@@ -4087,13 +5069,31 @@ impl Node3pcStreamReinsPireExecutor {
                 proj_r_to_col_max_norm7(proj, f_col, &format!("l{}_{:?}", desc.layer, desc.kind));
             let layer_id = self.next_layer_id;
             self.next_layer_id += 1;
-            let (server, mask_public) =
+            let (mut server, mut mask_public) =
                 StreamServerLayer::setup(&self.params, &self.crs_seed, layer_id, &iw, max_rows)
                     .expect("Node3pcStreamReinsPireExecutor: StreamServerLayer::setup");
+            // Strictly public worst-case limb count from (lp, modulus / 2): never depends on the secret share.
+            let (mut limb_max, mut base, mut n_limbs) =
+                public_mod_q_limb_plan(&server.public, self.modulus / 2);
+            let needed_rows = t.checked_mul(n_limbs).expect("3PC session rows overflow");
+            if needed_rows > server.public.max_rows {
+                let (s2, m2) = StreamServerLayer::setup(
+                    &self.params,
+                    &self.crs_seed,
+                    layer_id,
+                    &iw,
+                    needed_rows.max(32),
+                )
+                .expect("Node3pcStreamReinsPireExecutor: StreamServerLayer::setup (resized)");
+                let plan2 = public_mod_q_limb_plan(&s2.public, self.modulus / 2);
+                server = s2;
+                mask_public = m2;
+                limb_max = plan2.0;
+                base = plan2.1;
+                n_limbs = plan2.2;
+            }
             let sketch = DirectStreamSketch::build(&server.public, &iw, &SeedSource::OsEntropy)
                 .expect("Node3pcStreamReinsPireExecutor: DirectStreamSketch::build");
-            // Strictly public worst-case limb count from (lp, modulus / 2): never depends on the secret share.
-            let (limb_max, base, n_limbs) = public_mod_q_limb_plan(&server.public, self.modulus / 2);
             self.layer_setups += 1;
             self.prepared.insert(
                 key,
@@ -4151,70 +5151,146 @@ fn proj_r_to_col_max_norm7(
 ) -> (IntWeight, Vec<i128>) {
     let (n, k) = (proj.n, proj.k);
     let ng = k / GROUP;
-    let mut trits = vec![0i8; n * k];
-    for row in 0..n {
-        match &proj.codes {
-            Codes::I8(c) => trits[row * k..(row + 1) * k].copy_from_slice(&c[row * k..(row + 1) * k]),
-            Codes::Packed(words) => {
-                let wpr = k / 16;
-                let rw = &words[row * wpr..(row + 1) * wpr];
-                for (wi, &w) in rw.iter().enumerate() {
-                    for s in 0..16 {
-                        trits[row * k + wi * 16 + s] = ((w >> (2 * s)) & 3) as i8 - 1;
+    let f_col_scale = (1u64 << f_col) as f64;
+    let inv_2_fq = 1.0 / ((1u64 << bonsai_model::layer::FQ) as f64);
+
+    // Pass 1 (parallel over output columns `row`, sequential over `proj.codes`): compute per-column
+    // scales, group multipliers `m_table[row * ng + g]`, and exact L1/L2/max/RMS norms with zero
+    // full `n * k` scratch allocation.
+    let mut m_table = vec![0i8; n * ng];
+    let mut col_scale_fp = vec![0i128; n];
+    let mut col_scale_f32 = vec![0f32; n];
+    let row_stats: Vec<(u64, u64, u32, f64, usize)> = m_table
+        .par_chunks_exact_mut(ng)
+        .zip(col_scale_fp.par_iter_mut())
+        .zip(col_scale_f32.par_iter_mut())
+        .enumerate()
+        .map(|(row, ((m_row, cs_fp_out), cs_f32_out))| {
+            let q_row = &proj.q[row * ng..(row + 1) * ng];
+            let mut q_max: i128 = 0;
+            for &qv in q_row {
+                q_max = q_max.max(qv.abs());
+            }
+            if q_max == 0 {
+                return (0u64, 0u64, 0u32, 0f64, 0usize);
+            }
+            let q_max_f = q_max as f64;
+            let cs_fp = ((q_max_f * f_col_scale) / 127.0).round() as i128;
+            *cs_fp_out = cs_fp;
+            *cs_f32_out = ((q_max_f * inv_2_fq) / 127.0) as f32;
+
+            let mut l2 = 0u64;
+            let mut l1 = 0u64;
+            let mut r_wmax = 0u32;
+            let mut r_rel_sq = 0f64;
+            let mut r_nz = 0usize;
+            for g in 0..ng {
+                let qraw = q_row[g];
+                let m = ((qraw as f64 * 127.0) / q_max_f).round().clamp(-127.0, 127.0) as i8;
+                m_row[g] = m;
+                if qraw != 0 {
+                    let approx = (f64::from(m) * (cs_fp as f64)) / f_col_scale;
+                    let rel = (approx - qraw as f64).abs() / (qraw.abs() as f64);
+                    r_rel_sq += rel * rel;
+                    r_nz += 1;
+                }
+                if m == 0 {
+                    continue;
+                }
+                let k0 = g * GROUP;
+                match &proj.codes {
+                    Codes::I8(c) => {
+                        let slice = &c[row * k + k0..row * k + k0 + GROUP];
+                        for &t in slice {
+                            let val = t.wrapping_mul(m);
+                            let a = val.unsigned_abs() as u64;
+                            l2 = l2.wrapping_add(a.wrapping_mul(a));
+                            l1 = l1.wrapping_add(a);
+                            r_wmax = r_wmax.max(a as u32);
+                        }
+                    }
+                    Codes::Packed(words) => {
+                        let wpr = k / 16;
+                        let g_words = &words[row * wpr + k0 / 16..row * wpr + (k0 + GROUP) / 16];
+                        for &word in g_words {
+                            for s in 0..16 {
+                                let t = (((word >> (2 * s)) & 3) as i8).wrapping_sub(1);
+                                let val = t.wrapping_mul(m);
+                                let a = val.unsigned_abs() as u64;
+                                l2 = l2.wrapping_add(a.wrapping_mul(a));
+                                l1 = l1.wrapping_add(a);
+                                r_wmax = r_wmax.max(a as u32);
+                            }
+                        }
                     }
                 }
             }
-        }
-    }
+            (l2, l1, r_wmax, r_rel_sq, r_nz)
+        })
+        .collect();
 
-    let mut w = vec![0i8; k * n];
-    let mut col_scale_fp = vec![0i128; n];
-    let mut col_scale_f32 = vec![0f32; n];
     let mut col_l2sq_max = 0u64;
     let mut col_l1_max = 0u64;
     let mut wmax = 0u32;
     let mut sum_rel_sq = 0f64;
     let mut nonzero_groups = 0usize;
-    let f_col_scale = (1u64 << f_col) as f64;
-    let inv_2_fq = 1.0 / ((1u64 << bonsai_model::layer::FQ) as f64);
-
-    for row in 0..n {
-        let mut q_max: i128 = 0;
-        for g in 0..ng {
-            q_max = q_max.max(proj.q[row * ng + g].abs());
-        }
-        if q_max == 0 {
-            continue;
-        }
-        let q_max_f = q_max as f64;
-        let cs_fp = ((q_max_f * f_col_scale) / 127.0).round() as i128;
-        col_scale_fp[row] = cs_fp;
-        col_scale_f32[row] = ((q_max_f * inv_2_fq) / 127.0) as f32;
-
-        let mut l2 = 0u64;
-        let mut l1 = 0u64;
-        for g in 0..ng {
-            let qraw = proj.q[row * ng + g];
-            let m = ((qraw as f64 * 127.0) / q_max_f).round().clamp(-127.0, 127.0) as i8;
-            if qraw != 0 {
-                let approx = (f64::from(m) * (cs_fp as f64)) / f_col_scale;
-                let rel = (approx - qraw as f64).abs() / (qraw.abs() as f64);
-                sum_rel_sq += rel * rel;
-                nonzero_groups += 1;
-            }
-            for j in 0..GROUP {
-                let kk = g * GROUP + j;
-                let val = trits[row * k + kk] * m;
-                w[kk * n + row] = val;
-                let a = val.unsigned_abs() as u64;
-                l2 += a * a;
-                l1 += a;
-                wmax = wmax.max(a as u32);
-            }
-        }
+    for (l2, l1, rw, rsq, rnz) in row_stats {
         col_l2sq_max = col_l2sq_max.max(l2);
         col_l1_max = col_l1_max.max(l1);
+        wmax = wmax.max(rw);
+        sum_rel_sq += rsq;
+        nonzero_groups += rnz;
     }
+
+    // Pass 2 (parallel across input groups `g`, L1-tiled 64 columns at a time into row-major `w[kk*n + row]`):
+    // avoids stride-`n` L1/TLB thrashing while producing the exact same `w`.
+    let mut w = vec![0i8; k * n];
+    const COL_TILE: usize = 64;
+    w.par_chunks_exact_mut(GROUP * n)
+        .enumerate()
+        .for_each(|(g, w_blk)| {
+            let k0 = g * GROUP;
+            let mut tile = [0i8; COL_TILE * GROUP];
+            let mut row0 = 0usize;
+            while row0 < n {
+                let cols = (n - row0).min(COL_TILE);
+                for c in 0..cols {
+                    let row = row0 + c;
+                    let m = m_table[row * ng + g];
+                    let dst = &mut tile[c * GROUP..(c + 1) * GROUP];
+                    if m == 0 {
+                        dst.fill(0);
+                        continue;
+                    }
+                    match &proj.codes {
+                        Codes::I8(codes) => {
+                            let src = &codes[row * k + k0..row * k + k0 + GROUP];
+                            for j in 0..GROUP {
+                                dst[j] = src[j].wrapping_mul(m);
+                            }
+                        }
+                        Codes::Packed(words) => {
+                            let wpr = k / 16;
+                            let g_words =
+                                &words[row * wpr + k0 / 16..row * wpr + (k0 + GROUP) / 16];
+                            for (wi, &word) in g_words.iter().enumerate() {
+                                for s in 0..16 {
+                                    let t = (((word >> (2 * s)) & 3) as i8).wrapping_sub(1);
+                                    dst[wi * 16 + s] = t.wrapping_mul(m);
+                                }
+                            }
+                        }
+                    }
+                }
+                for j in 0..GROUP {
+                    let out_row = &mut w_blk[j * n + row0..j * n + row0 + cols];
+                    for c in 0..cols {
+                        out_row[c] = tile[c * GROUP + j];
+                    }
+                }
+                row0 += cols;
+            }
+        });
 
     let rms_err = (sum_rel_sq / (nonzero_groups.max(1) as f64)).sqrt();
     let iw = IntWeight {
@@ -4429,12 +5505,14 @@ fn run_full_attention_mixer<B: BonsaiProjectionBackend>(
     // Causal GQA softmax attention with output gate `o * sigmoid(gate)`.
     let scale = 1.0 / (ahd as f64).sqrt();
     let mut gated = vec![0f32; rows * nh * ahd];
+    let mut scores = Vec::with_capacity(total_len);
+    let mut acc = vec![0f64; ahd];
     for r in 0..rows {
         let max_s = pos0 + r + 1;
         for h in 0..nh {
             let kvh = h / gqa;
             let q_vec = &q[(r * nh + h) * ahd..(r * nh + h + 1) * ahd];
-            let mut scores = vec![0f64; max_s];
+            scores.clear();
             let mut smax = f64::NEG_INFINITY;
             for s in 0..max_s {
                 let k_vec = &kv.k_cache[(s * nkv + kvh) * ahd..(s * nkv + kvh + 1) * ahd];
@@ -4443,7 +5521,7 @@ fn run_full_attention_mixer<B: BonsaiProjectionBackend>(
                     dot += f64::from(q_vec[d]) * f64::from(k_vec[d]);
                 }
                 let sc = dot * scale;
-                scores[s] = sc;
+                scores.push(sc);
                 smax = smax.max(sc);
             }
             let mut denom = 0f64;
@@ -4452,15 +5530,18 @@ fn run_full_attention_mixer<B: BonsaiProjectionBackend>(
                 denom += *sc;
             }
             let inv_d = 1.0 / denom;
+            acc.fill(0.0);
+            for (s, &sc) in scores.iter().enumerate() {
+                let w = sc * inv_d;
+                let v_vec = &kv.v_cache[(s * nkv + kvh) * ahd..(s * nkv + kvh + 1) * ahd];
+                for d in 0..ahd {
+                    acc[d] += w * f64::from(v_vec[d]);
+                }
+            }
             let g_vec = &gate[(r * nh + h) * ahd..(r * nh + h + 1) * ahd];
             let dst = &mut gated[(r * nh + h) * ahd..(r * nh + h + 1) * ahd];
             for d in 0..ahd {
-                let mut acc = 0f64;
-                for s in 0..max_s {
-                    let v_val = kv.v_cache[(s * nkv + kvh) * ahd + d];
-                    acc += (scores[s] * inv_d) * f64::from(v_val);
-                }
-                dst[d] = (acc * sigmoid_f64(f64::from(g_vec[d]))) as f32;
+                dst[d] = (acc[d] * sigmoid_f64(f64::from(g_vec[d]))) as f32;
             }
         }
     }
@@ -4499,14 +5580,21 @@ fn run_layer<B: BonsaiProjectionBackend>(
 
             let mut core = vec![0f32; rows * vdim];
             let inv_sqrt_hd = 1.0 / (hd as f64).sqrt();
+            let mut q_unit = vec![0f32; kdim];
+            let mut k_unit = vec![0f32; kdim];
+            let mut q_scaled = if matches!(gst.mode, GdnStateMode::ExactFp32(_)) {
+                vec![0f32; kdim]
+            } else {
+                Vec::new()
+            };
+            let mut alpha = vec![0f32; nv];
+            let mut beta = vec![0f32; nv];
             for r in 0..rows {
                 let ca = &conv_act[r * qkv_dim..(r + 1) * qkv_dim];
                 let q_slice = &ca[..kdim];
                 let k_slice = &ca[kdim..2 * kdim];
                 let v_slice = &ca[2 * kdim..qkv_dim];
 
-                let mut q_unit = vec![0f32; kdim];
-                let mut k_unit = vec![0f32; kdim];
                 for kh in 0..nk {
                     let mut qss = 0f64;
                     let mut kss = 0f64;
@@ -4524,8 +5612,6 @@ fn run_layer<B: BonsaiProjectionBackend>(
                     }
                 }
 
-                let mut alpha = vec![0f32; nv];
-                let mut beta = vec![0f32; nv];
                 for h in 0..nv {
                     beta[h] = sigmoid_f64(f64::from(b_raw[r * nv + h])) as f32;
                     let g = f64::from(gdn.ssm_a[h])
@@ -4539,10 +5625,9 @@ fn run_layer<B: BonsaiProjectionBackend>(
                         cb.step_layer_f32(&q_unit, &k_unit, v_slice, &alpha, &beta)
                     }
                     GdnStateMode::ExactFp32(fp) => {
-                        let q_scaled: Vec<f32> = q_unit
-                            .iter()
-                            .map(|&v| (f64::from(v) * inv_sqrt_hd) as f32)
-                            .collect();
+                        for (dst, &v) in q_scaled.iter_mut().zip(q_unit.iter()) {
+                            *dst = (f64::from(v) * inv_sqrt_hd) as f32;
+                        }
                         fp.step(&q_scaled, &k_unit, v_slice, &alpha, &beta)
                     }
                 };
@@ -4649,6 +5734,9 @@ pub fn forward_mtp<B: BonsaiProjectionBackend>(
         .mtp_kv
         .as_mut()
         .ok_or_else(|| engine_err("state has no MTP KV cache"))?;
+    if rows == 0 {
+        return Err(engine_err("forward_mtp requires at least 1 row"));
+    }
     let cfg = &model.config;
     let d = cfg.hidden_size;
     if embed_next.len() != rows * d || hidden_prev.len() != rows * d {
@@ -5179,7 +6267,7 @@ mod tests {
                         let gid = u64::from_le_bytes(payload[1..9].try_into().unwrap());
                         let layer_id = u64::from_le_bytes(payload[66..74].try_into().unwrap());
                         let (sl, _) = StreamServerLayer::setup(&params, &crs, layer_id, &iw_srv, 64).unwrap();
-                        let wd = weight_digest_i8(&iw_srv.w, iw_srv.k, iw_srv.n);
+                        let wd = dpw_wire_weight_digest_i8(&iw_srv.w, iw_srv.k, iw_srv.n);
                         let mr = compute_dpw_group_manifest_root(gid, &params, &crs, layer_id, &iw_srv.name, iw_srv.k, iw_srv.n, &wd);
                         srv_layer = Some((layer_id, sl, mr));
                         dpw_write_frame(&mut sock, DPW_MSG_OK, &1.0f64.to_le_bytes()).unwrap();
@@ -6212,7 +7300,7 @@ mod tests {
                         let gid = u64::from_le_bytes(payload[1..9].try_into().unwrap());
                         let layer_id = u64::from_le_bytes(payload[66..74].try_into().unwrap());
                         let (sl, _) = StreamServerLayer::setup(&params, &STREAM_CRS, layer_id, &iw_srv2, 64).unwrap();
-                        let wd = weight_digest_i8(&iw_srv2.w, iw_srv2.k, iw_srv2.n);
+                        let wd = dpw_wire_weight_digest_i8(&iw_srv2.w, iw_srv2.k, iw_srv2.n);
                         let mr = compute_dpw_group_manifest_root(gid, &params, &STREAM_CRS, layer_id, &iw_srv2.name, iw_srv2.k, iw_srv2.n, &wd);
                         srv_layer = Some((layer_id, sl, mr));
                         dpw_write_frame(&mut sock, DPW_MSG_OK, &1.0f64.to_le_bytes()).unwrap();
@@ -6767,7 +7855,7 @@ mod tests {
                         let gid = u64::from_le_bytes(payload[1..9].try_into().unwrap());
                         let layer_id = u64::from_le_bytes(payload[66..74].try_into().unwrap());
                         let (sl, _) = StreamServerLayer::setup(&params, &crs, layer_id, &iw_srv, 64).unwrap();
-                        let wd = weight_digest_i8(&iw_srv.w, iw_srv.k, iw_srv.n);
+                        let wd = dpw_wire_weight_digest_i8(&iw_srv.w, iw_srv.k, iw_srv.n);
                         let mr = compute_dpw_group_manifest_root(
                             gid, &params, &crs, layer_id, &iw_srv.name, iw_srv.k, iw_srv.n, &wd,
                         );
@@ -7230,7 +8318,7 @@ mod tests {
                                 let (sl, _) =
                                     StreamServerLayer::setup(&params, &crs, layer_id, &iw_srv, 64)
                                         .unwrap();
-                                let wd = weight_digest_i8(&iw_srv.w, iw_srv.k, iw_srv.n);
+                                let wd = dpw_wire_weight_digest_i8(&iw_srv.w, iw_srv.k, iw_srv.n);
                                 let mr = compute_dpw_group_manifest_root(
                                     gid,
                                     &params,
@@ -7460,4 +8548,690 @@ mod tests {
             assert_eq!(backend.failover_stats().user_visible_aborts, 0);
         }
     }
+
+    #[test]
+    fn f16_to_f32_fast_exhaustive_and_ptq1_simd_parity() {
+        // Exhaustively check all 65,536 IEEE-754 half-precision encodings against gguf_import::f16_to_f32.
+        for h in 0..=u16::MAX {
+            let fast = f16_to_f32_fast(h);
+            let slow = crate::gguf_import::f16_to_f32(h);
+            if slow.is_nan() {
+                assert!(fast.is_nan(), "h=0x{h:04x} expected NaN, got {fast}");
+            } else {
+                assert_eq!(
+                    fast.to_bits(),
+                    slow.to_bits(),
+                    "h=0x{h:04x}: fast={fast} (0x{:08x}) != slow={slow} (0x{:08x})",
+                    fast.to_bits(),
+                    slow.to_bits()
+                );
+            }
+        }
+
+        // Verify fast res_q_stream_i64 across boundary values.
+        let q = Q_STREAM as i64;
+        for v in [0i64, 1, -1, q - 1, -q, -q - 1, q, q + 7, i64::MIN / 4, i64::MAX / 4] {
+            let got = res_q_stream_i64(v);
+            let want = i128::from(v).rem_euclid(Q_STREAM as i128) as u64;
+            assert_eq!(got, want, "res_q_stream_i64({v}) mismatch");
+        }
+
+        // Verify SIMD apply_col_quant_rows (bit-exact) and apply_fp32_rows (< 1e-4) vs scalar reference
+        // for both rows == 1 and rows == 3 across non-trivial shapes.
+        let mut seed = 0x51A0_7711u64;
+        let w = synth_ptq1_weight("parity.w", 512, 137, 0.08, false, &mut seed);
+        for rows in [1usize, 3usize] {
+            let x = synth_f32_vec(rows * w.k, -2.5, 2.5, &mut seed);
+            let mode = ScaleQuantMode::ColMaxNorm7;
+            let b_act = 10u8;
+
+            let got_cq = w.apply_col_quant_rows(&x, rows, mode, b_act).unwrap();
+            let qa = quantize_activations_absmax(&x, rows, w.k, b_act).unwrap();
+            let kb = w.k / 128;
+            let row_stride = kb * 28;
+            let mut want_cq = vec![0f32; rows * w.n];
+            let mut want_fp = vec![0f32; rows * w.n];
+            let mut trits = [0i8; 128];
+            for col in 0..w.n {
+                let col_raw = &w.raw_blocks[col * row_stride..(col + 1) * row_stride];
+                let s_max = col_raw
+                    .chunks_exact(28)
+                    .map(|b| crate::gguf_import::f16_to_f32(u16::from_le_bytes([b[26], b[27]])))
+                    .fold(0f32, f32::max);
+                let (step, q_max) = mode.column_step(s_max).unwrap();
+                let mut acc_i = vec![0i64; rows];
+                let mut acc_f = vec![0f32; rows];
+                for (bl, blk) in col_raw.chunks_exact(28).enumerate() {
+                    let d = crate::gguf_import::f16_to_f32(u16::from_le_bytes([blk[26], blk[27]]));
+                    if d == 0.0 {
+                        continue;
+                    }
+                    crate::gguf_import::decode_ptq1_trit_block(&blk[..26], &mut trits);
+                    let m = i64::from(mode.quantize_group(d, s_max, step, q_max));
+                    let k0 = bl * 128;
+                    for r in 0..rows {
+                        let mut gsum_i = 0i32;
+                        let mut gsum_f = 0f32;
+                        for j in 0..128 {
+                            gsum_i += i32::from(trits[j]) * i32::from(qa.data[r * w.k + k0 + j]);
+                            gsum_f += f32::from(trits[j]) * x[r * w.k + k0 + j];
+                        }
+                        acc_i[r] += m * i64::from(gsum_i);
+                        acc_f[r] += d * gsum_f;
+                    }
+                }
+                for r in 0..rows {
+                    want_cq[r * w.n + col] =
+                        (acc_i[r] as f64 * f64::from(qa.act_scales[r]) * f64::from(step)) as f32;
+                    want_fp[r * w.n + col] = acc_f[r];
+                }
+            }
+
+            let got_bits: Vec<u32> = got_cq.iter().map(|v| v.to_bits()).collect();
+            let want_bits: Vec<u32> = want_cq.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(got_bits, want_bits, "apply_col_quant_rows must be bit-exact (rows={rows})");
+
+            let got_fp = w.apply_fp32_rows(&x, rows).unwrap();
+            let max_err = got_fp
+                .iter()
+                .zip(want_fp.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(
+                max_err < 1e-4,
+                "apply_fp32_rows max_err={max_err} too large (rows={rows})"
+            );
+        }
+    }
+
+    #[test]
+    fn dpw_read_frame_bounded_rejects_oversized_and_truncated_headers() {
+        use std::io::Cursor;
+        let mut hdr = Vec::with_capacity(16);
+        hdr.extend_from_slice(&DPW_WIRE_MAGIC.to_le_bytes());
+        hdr.extend_from_slice(&DPW_MSG_OK.to_le_bytes());
+        hdr.extend_from_slice(&(1u64 << 30).to_le_bytes()); // 1 GiB claim, 0 payload bytes!
+
+        // Must reject before allocating when len > max_len.
+        let mut cur = Cursor::new(&hdr);
+        let err = dpw_read_frame_bounded(&mut cur, DPW_MAX_CTRL_FRAME_BYTES).unwrap_err();
+        assert!(err.to_string().contains("oversized frame"), "unexpected err: {err}");
+
+        // Even with a large max_len, truncated stream hits UnexpectedEof after <= 1 MiB chunk instead of OOM.
+        let mut cur2 = Cursor::new(&hdr);
+        let err2 = dpw_read_frame_bounded(&mut cur2, 1 << 30).unwrap_err();
+        assert!(
+            matches!(err2, InferenceError::Io(_)),
+            "expected Io UnexpectedEof on truncated frame, got {err2:?}"
+        );
+    }
+
+    #[test]
+    fn dispute_recorder_rejects_forged_m_rows_and_forward_mtp_rejects_zero_rows() {
+        let mut seed = 0xD15A_9901u64;
+        let w = synth_ptq1_weight("blk.0.attn_output.weight", 256, 128, 0.05, false, &mut seed);
+        let run_cfg = BonsaiRunConfig {
+            security: SecurityTier::Everyday80,
+            crs_seed: STREAM_CRS,
+            act_bits: 10,
+            max_session_rows: 16,
+            chunk_w: 32,
+            ..BonsaiRunConfig::default()
+        };
+        let params = run_cfg.stream_params();
+        let iw = w.to_col_max_norm7_int_weight().unwrap();
+        let (server, _mask) =
+            StreamServerLayer::setup(&params, &run_cfg.crs_seed, 1, &iw, 16).unwrap();
+        let sess = StreamSession::new(&params, &run_cfg.crs_seed, 4, &SeedSource::OsEntropy).unwrap();
+        let x = vec![1i8; 4 * iw.k];
+        let (query, _pending) = sess.encrypt(&server.public, &x).unwrap();
+        let (resp, rec, _) = server.respond(&iw, &query, sess.upload()).unwrap();
+
+        let client_sk = SigningKey::from_bytes(&[0x41; 32]);
+        let worker_sk = SigningKey::from_bytes(&[0x42; 32]);
+        let mut recorder = StreamDisputeRecorder::new(StreamDisputeConfig {
+            client_sk,
+            channel: [0x99; 32],
+            model_id: 7,
+            fee_per_query: 10,
+            current_slot: 500,
+            max_slot_skew: 16,
+            retain_honest_evidence: false,
+        });
+        let auth = recorder.sign_query_auth(&query, sess.upload()).unwrap();
+        let (mut signed, _) = produce_signed_stream_receipt(
+            [0x99; 32],
+            7,
+            0,
+            auth.seq,
+            500,
+            10,
+            &query,
+            sess.upload(),
+            &resp,
+            rec.y(),
+            &worker_sk,
+        )
+        .unwrap();
+        // Honest receipt passes.
+        recorder
+            .verify_receipt_pre_decrypt(&auth, &signed, &resp)
+            .expect("honest receipt");
+
+        // Re-sign with forged m_rows = 1 (resp has rows = 4): must be rejected pre-decrypt!
+        signed.receipt.m_rows = 1;
+        let signed = SignedStreamReceipt::sign(signed.receipt, &worker_sk);
+        let err = recorder
+            .verify_receipt_pre_decrypt(&auth, &signed, &resp)
+            .expect_err("forged m_rows must be rejected");
+        assert!(matches!(err, InferenceError::StreamRejected(StreamReject::Direct)));
+        assert_eq!(sess.sk_reads(), 0, "forged m_rows rejected with sk_reads == 0");
+
+        // forward_mtp with rows == 0 must return Err rather than underflowing `rows - 1`.
+        let model = synth_bonsai_model(true, &mut seed);
+        let mut state = BonsaiModelState::new_exact_fp32(&model.config);
+        let mut be = ClearFp32Backend::default();
+        let err = forward_mtp(&model, &mut be, &mut state, &[], &[], 0, false, None)
+            .expect_err("rows == 0 must return Err");
+        assert!(err.to_string().contains("at least 1 row"), "err={err}");
+    }
+
+    #[test]
+    fn tcp_wavefront_begin_step_reuses_session_and_clears_on_fault() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::thread;
+
+        let mut seed = 0x7C91_2026u64;
+        let w1 = synth_ptq1_weight("blk.0.ffn_gate.weight", 256, 128, 0.05, false, &mut seed);
+        let w2 = synth_ptq1_weight("blk.0.ffn_down.weight", 256, 128, 0.05, false, &mut seed);
+        let iw1 = w1.to_col_max_norm7_int_weight().unwrap();
+        let iw2 = w2.to_col_max_norm7_int_weight().unwrap();
+        let cfg = BonsaiRunConfig {
+            security: SecurityTier::Everyday80,
+            crs_seed: STREAM_CRS,
+            act_bits: 10,
+            max_session_rows: 16,
+            chunk_w: 32,
+            ..BonsaiRunConfig::default()
+        };
+        let params = cfg.stream_params();
+        let q_bits = stream_q_bits();
+        let worker_seed = [0x61u8; 32];
+        let worker_sk = SigningKey::from_bytes(&worker_seed);
+        let worker_pk = worker_sk.verifying_key().to_bytes();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let session_count = Arc::new(AtomicUsize::new(0));
+        let session_count_srv = Arc::clone(&session_count);
+
+        let srv = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut layers: HashMap<u64, (u64, StreamServerLayer, IntWeight, [u8; 32])> = HashMap::new();
+            let mut sessions: HashMap<u64, Vec<KskUpload>> = HashMap::new();
+            let mut seq = 0u64;
+            while let Ok((mtype, payload)) = dpw_read_frame(&mut sock) {
+                match mtype {
+                    DPW_MSG_HELLO => {
+                        let mut out = Vec::new();
+                        dpw_put_str(&mut out, "mock-wf");
+                        out.extend_from_slice(&worker_pk);
+                        out.extend_from_slice(&[0u8; 32]);
+                        dpw_write_frame(&mut sock, DPW_MSG_OK, &out).unwrap();
+                    }
+                    DPW_MSG_REGISTER => {
+                        let gid = u64::from_le_bytes(payload[1..9].try_into().unwrap());
+                        let layer_id = u64::from_le_bytes(payload[66..74].try_into().unwrap());
+                        let mut off = 78usize;
+                        let name = dpw_read_str(&payload, &mut off).unwrap();
+                        let iw = if name == iw1.name { iw1.clone() } else { iw2.clone() };
+                        let (sl, _) = StreamServerLayer::setup(&params, &STREAM_CRS, layer_id, &iw, 16).unwrap();
+                        let wd = dpw_wire_weight_digest_i8(&iw.w, iw.k, iw.n);
+                        let mroot = compute_dpw_group_manifest_root(
+                            gid, &params, &STREAM_CRS, layer_id, &iw.name, iw.k, iw.n, &wd,
+                        );
+                        layers.insert(gid, (layer_id, sl, iw, mroot));
+                        dpw_write_frame(&mut sock, DPW_MSG_OK, &0.5f64.to_le_bytes()).unwrap();
+                    }
+                    DPW_MSG_SESSION => {
+                        session_count_srv.fetch_add(1, Ordering::Relaxed);
+                        let sid = u64::from_le_bytes(payload[0..8].try_into().unwrap());
+                        let rows = u32::from_le_bytes(payload[53..57].try_into().unwrap()) as usize;
+                        let row_bytes = (params.ell * params.n * q_bits as usize).div_ceil(8);
+                        let mut ksks = Vec::with_capacity(rows);
+                        for r in 0..rows {
+                            let sl = &payload[57 + r * row_bytes..57 + (r + 1) * row_bytes];
+                            let flat = unpack_bits(sl, q_bits, params.ell * params.n).unwrap();
+                            let b = flat.chunks_exact(params.n).map(|c| c.to_vec()).collect();
+                            ksks.push(KskUpload { b });
+                        }
+                        sessions.insert(sid, ksks);
+                    }
+                    DPW_MSG_STREAM_QUERY => {
+                        let query_sha256: [u8; 32] = Sha256::digest(&payload).into();
+                        let sid = u64::from_le_bytes(payload[0..8].try_into().unwrap());
+                        let gid = u64::from_le_bytes(payload[8..16].try_into().unwrap());
+                        let rows = u32::from_le_bytes(payload[16..20].try_into().unwrap()) as usize;
+                        let (layer_id, sl, iw, mroot) = layers.get(&gid).unwrap();
+                        let ksks = sessions.get(&sid).expect("staged session");
+                        let b_mod = unpack_bits(&payload[20..], q_bits, rows * iw.k).unwrap();
+                        let b_centered: Vec<i64> = b_mod.into_iter().map(center_q_stream).collect();
+                        let q = StreamQuery {
+                            layer: *layer_id,
+                            rows,
+                            k: iw.k,
+                            b: b_centered,
+                        };
+                        let (mut resp, rec, _) = sl.respond(iw, &q, ksks).unwrap();
+                        seq += 1;
+                        // Poison query #3 (tamper b*[0]) to test wavefront session teardown + sk_reads == 0.
+                        if seq == 3 {
+                            resp.b_star[0] = (resp.b_star[0] + 1) % Q_STREAM;
+                        }
+                        let padded_cols = sl.public.blocks() * params.n;
+                        let mut bs_pad = vec![0u64; rows * padded_cols];
+                        for r in 0..rows {
+                            bs_pad[r * padded_cols..r * padded_cols + iw.n]
+                                .copy_from_slice(&resp.b_star[r * iw.n..(r + 1) * iw.n]);
+                        }
+                        let bs_packed = pack_bits(&bs_pad, q_bits);
+                        let b_star_sha256: [u8; 32] = Sha256::digest(&bs_packed).into();
+                        let mut rc = WorkerReceipt {
+                            manifest_root: *mroot,
+                            layer_idx: *layer_id,
+                            query_sha256,
+                            b_star_sha256,
+                            y_col_merkle_root: y_col_merkle_root(rows, iw.n, rec.y()),
+                            seq,
+                            worker_pubkey: worker_pk,
+                            signature: [0u8; 64],
+                        };
+                        rc.sign_with_seed(&worker_seed);
+                        let mut out = Vec::new();
+                        out.extend_from_slice(&0.1f64.to_le_bytes());
+                        out.extend_from_slice(&0.1f64.to_le_bytes());
+                        out.extend_from_slice(&0.1f64.to_le_bytes());
+                        out.extend_from_slice(&bs_packed);
+                        out.extend_from_slice(&rc.to_bytes());
+                        dpw_write_frame(&mut sock, DPW_MSG_OK, &out).unwrap();
+                        if seq == 3 {
+                            // Drop connection right after query #3 to also test broken-socket lockout.
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        });
+
+        let mut client = TcpDarkPouwWorkerBackend::connect(&addr, cfg, worker_pk).unwrap();
+        client.set_io_timeout(Some(Duration::from_secs(5))).unwrap();
+        client.prepare_all_parallel(&[&w1, &w2]).unwrap();
+
+        // Step 1: ONE `begin_step(2)` -> BOTH `w1` and `w2` share ONE `DPW_MSG_SESSION`!
+        client.begin_step(2).unwrap();
+        let x1 = synth_f32_vec(2 * 256, -1.5, 1.5, &mut seed);
+        let x2 = synth_f32_vec(2 * 256, -1.5, 1.5, &mut seed);
+        let y1 = client.project_rotated(&w1, &x1, 2).unwrap();
+        let y2 = client.project_rotated(&w2, &x2, 2).unwrap();
+        assert!(cosine_f32(&w1.apply_fp32_rows(&x1, 2).unwrap(), &y1) > 0.9999);
+        assert!(cosine_f32(&w2.apply_fp32_rows(&x2, 2).unwrap(), &y2) > 0.9999);
+        assert_eq!(
+            session_count.load(Ordering::Relaxed),
+            1,
+            "wavefront begin_step must send exactly ONE DPW_MSG_SESSION across all layers"
+        );
+
+        // Step 2: poisoned query #3 must fail pre-decrypt (sk_reads == 0) AND clear active_step!
+        client.begin_step(2).unwrap();
+        let err = client.project_rotated(&w1, &x1, 2).unwrap_err();
+        assert!(matches!(err, InferenceError::StreamRejected(_)));
+        assert_eq!(session_count.load(Ordering::Relaxed), 2);
+        assert_eq!(client.stats().rejected_sk_reads, 0);
+        assert!(
+            client.active_step.is_none(),
+            "tainted wavefront session must be cleared on rejection"
+        );
+
+        // Server closed socket after query #3 -> next call fails and marks socket broken.
+        let _ = client.project_rotated(&w2, &x2, 2).unwrap_err();
+        assert!(client.broken, "transport error must mark TCP backend broken");
+        let err_broken = client.receipt_info().unwrap_err();
+        assert!(
+            err_broken.to_string().contains("closed after prior transport"),
+            "broken socket must refuse reuse: {err_broken}"
+        );
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn griefless_backend_quarantines_failing_standby_on_register_layers() {
+        struct FailingRegisterWorker {
+            pk: [u8; 32],
+        }
+        impl StreamWorker for FailingRegisterWorker {
+            fn worker_key(&self) -> [u8; 32] {
+                self.pk
+            }
+            fn stage(&self, _session_id: u64, _upload: &[KskUpload]) -> Result<(), String> {
+                Err("dead standby".into())
+            }
+            fn query(
+                &self,
+                _session_id: u64,
+                _query: &StreamQuery,
+                _auth: &SignedStreamQueryAuth,
+            ) -> Result<WorkerReply, String> {
+                Err("dead standby".into())
+            }
+            fn drop_session(&self, _session_id: u64) {}
+        }
+        impl BonsaiStreamWorker for FailingRegisterWorker {
+            fn register_layers(
+                &self,
+                _params: &StreamParams,
+                _crs: &Digest,
+                _max_rows: usize,
+                _layers: &[(u64, &StreamLayerParams, &IntWeight)],
+            ) -> Result<(), InferenceError> {
+                Err(engine_err("standby failed to load tensor"))
+            }
+        }
+
+        let mut seed = 0xFA11_0042u64;
+        let w = synth_ptq1_weight("blk.0.ffn_down.weight", 256, 128, 0.05, false, &mut seed);
+        let run_cfg = BonsaiRunConfig {
+            security: SecurityTier::Everyday80,
+            crs_seed: STREAM_CRS,
+            act_bits: 10,
+            max_session_rows: 16,
+            chunk_w: 32,
+            ..BonsaiRunConfig::default()
+        };
+        let failover_cfg = FailoverConfig {
+            params: run_cfg.stream_params(),
+            crs: run_cfg.crs_seed,
+            rows: 1,
+            channel: [0x33; 32],
+            model_id: 11,
+            fee: 10,
+            max_skew: 16,
+            deadline: Duration::from_secs(10),
+            hedge_after: None,
+        };
+        let dead_primary: Arc<dyn BonsaiStreamWorker> = Arc::new(FailingRegisterWorker { pk: [0x11; 32] });
+        let healthy_standby: Arc<dyn BonsaiStreamWorker> =
+            InProcessBonsaiStreamWorker::new(SigningKey::from_bytes(&[0x22; 32]), 11);
+
+        let mut be = GrieflessBonsaiBackend::new(
+            run_cfg,
+            failover_cfg,
+            SigningKey::from_bytes(&[0x33; 32]),
+            vec![dead_primary, healthy_standby],
+            1000,
+        )
+        .unwrap();
+
+        // Must NOT abort startup when worker 0 fails register_layers; instead quarantine worker 0!
+        be.prepare_all_parallel(&[&w]).expect("startup survives single worker register failure");
+        assert!(
+            matches!(
+                be.pool().worker_status(0),
+                Some(WorkerStatus::Quarantined(QuarantineReason::StageFailed(_)))
+            ),
+            "worker slot 0 must be quarantined on register failure, got {:?}",
+            be.pool().worker_status(0)
+        );
+        assert_eq!(be.pool().worker_status(1), Some(WorkerStatus::Live));
+        // Preference-ordered roster must promote healthy standby (slot 1) ahead of quarantined slot 0.
+        let roster = be.pool().roster();
+        assert_eq!(roster[0].1, WorkerStatus::Live);
+        assert!(matches!(roster[1].1, WorkerStatus::Quarantined(QuarantineReason::StageFailed(_))));
+
+        be.begin_step(2).unwrap();
+        let x = synth_f32_vec(2 * 256, -1.5, 1.5, &mut seed);
+        let y = be.project_rotated(&w, &x, 2).expect("projection succeeds on surviving standby");
+        assert!(cosine_f32(&w.apply_fp32_rows(&x, 2).unwrap(), &y) > 0.9999);
+    }
+
+
+    #[test]
+    #[ignore = "live E2E against external llama-dark-pouw-worker binary (set DPW_WORKER_BIN)"]
+    fn live_cpp_worker_qauth_receipt_and_griefless_failover_slash() {
+        use std::process::{Child, Command, Stdio};
+
+        let bin = std::env::var("DPW_WORKER_BIN")
+            .expect("set DPW_WORKER_BIN to path of compiled llama-dark-pouw-worker");
+
+        struct ChildGuard(Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        // Write a minimal valid GGUF v3 file with two PTQ1_0 (ggml_type = 143) weights.
+        let mut seed = 0xC0DE_5877u64;
+        let w1 = synth_ptq1_weight("blk.0.ffn_gate.weight", 256, 128, 0.05, false, &mut seed);
+        let w2 = synth_ptq1_weight("blk.0.ffn_down.weight", 256, 128, 0.05, false, &mut seed);
+        assert_eq!(w1.raw_blocks.len() % 32, 0);
+        assert_eq!(w2.raw_blocks.len() % 32, 0);
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "dpw_live_e2e_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let mut gguf = Vec::new();
+        gguf.extend_from_slice(b"GGUF");
+        gguf.extend_from_slice(&3u32.to_le_bytes()); // version 3
+        gguf.extend_from_slice(&2u64.to_le_bytes()); // tensor_count = 2
+        gguf.extend_from_slice(&0u64.to_le_bytes()); // kv_count = 0
+        let mut offset = 0u64;
+        for w in [&w1, &w2] {
+            gguf.extend_from_slice(&(w.name.len() as u64).to_le_bytes());
+            gguf.extend_from_slice(w.name.as_bytes());
+            gguf.extend_from_slice(&2u32.to_le_bytes()); // n_dims = 2
+            gguf.extend_from_slice(&(w.k as u64).to_le_bytes());
+            gguf.extend_from_slice(&(w.n as u64).to_le_bytes());
+            gguf.extend_from_slice(&143u32.to_le_bytes()); // GGML_TYPE_PTQ1_0
+            gguf.extend_from_slice(&offset.to_le_bytes());
+            offset += w.raw_blocks.len() as u64;
+        }
+        while gguf.len() % 32 != 0 {
+            gguf.push(0);
+        }
+        gguf.extend_from_slice(&w1.raw_blocks);
+        gguf.extend_from_slice(&w2.raw_blocks);
+        let gguf_path = tmp_dir.join("synth_ptq1.gguf");
+        std::fs::write(&gguf_path, &gguf).unwrap();
+
+        let seed1 = [0xA1u8; 32];
+        let seed2 = [0xB2u8; 32];
+        let pk1 = SigningKey::from_bytes(&seed1).verifying_key().to_bytes();
+        let pk2 = SigningKey::from_bytes(&seed2).verifying_key().to_bytes();
+        let kf1 = tmp_dir.join("w1.key");
+        let kf2 = tmp_dir.join("w2.key");
+        let pf1 = tmp_dir.join("w1.port");
+        let pf2 = tmp_dir.join("w2.port");
+        std::fs::write(&kf1, &seed1).unwrap();
+        std::fs::write(&kf2, &seed2).unwrap();
+
+        let spawn_worker = |kf: &Path, pf: &Path, inject_fault: Option<u32>| -> (ChildGuard, String) {
+            let mut cmd = Command::new(&bin);
+            cmd.arg("--model")
+                .arg(&gguf_path)
+                .arg("--host")
+                .arg("127.0.0.1")
+                .arg("--port")
+                .arg("0")
+                .arg("--port-file")
+                .arg(pf)
+                .arg("--key-file")
+                .arg(kf)
+                .arg("--model-id")
+                .arg("77")
+                .arg("--no-gpu")
+                .arg("--threads")
+                .arg("4");
+            if let Some(call) = inject_fault {
+                cmd.arg("--inject-fault-call").arg(call.to_string());
+            }
+            let child = cmd
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn llama-dark-pouw-worker");
+            let guard = ChildGuard(child);
+            let mut addr = None;
+            for _ in 0..200 {
+                if let Ok(s) = std::fs::read_to_string(pf) {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        addr = Some(format!("127.0.0.1:{trimmed}"));
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            (guard, addr.expect("worker wrote port-file"))
+        };
+
+        let (_g1, addr1) = spawn_worker(&kf1, &pf1, Some(1));
+        let (_g2, addr2) = spawn_worker(&kf2, &pf2, None);
+
+        let run_cfg = BonsaiRunConfig {
+            security: SecurityTier::Everyday80,
+            crs_seed: STREAM_CRS,
+            act_bits: 10,
+            max_session_rows: 16,
+            chunk_w: 32,
+            ..BonsaiRunConfig::default()
+        };
+        let x1 = synth_f32_vec(2 * 256, -1.5, 1.5, &mut seed);
+        let x2 = synth_f32_vec(2 * 256, -1.5, 1.5, &mut seed);
+
+        // Part 1: Direct TcpDarkPouwWorkerBackend with wavefront begin_step(2) + Dispute58 QAUTH
+        // speaking live to honest C++ worker #2.
+        {
+            let mut client =
+                TcpDarkPouwWorkerBackend::connect(&addr2, run_cfg.clone(), pk2).unwrap();
+            client.set_io_timeout(Some(Duration::from_secs(30))).unwrap();
+            client.enable_dispute58_receipts(StreamDisputeConfig {
+                client_sk: SigningKey::from_bytes(&[0xC3; 32]),
+                channel: [0x58; 32],
+                model_id: 77,
+                fee_per_query: 25,
+                current_slot: 10_000,
+                max_slot_skew: 32,
+                retain_honest_evidence: true,
+            });
+            client.prepare_all_parallel(&[&w1, &w2]).unwrap();
+            client.begin_step(2).unwrap();
+            let y1 = client.project_rotated(&w1, &x1, 2).unwrap();
+            let y2 = client.project_rotated(&w2, &x2, 2).unwrap();
+            assert!(cosine_f32(&w1.apply_fp32_rows(&x1, 2).unwrap(), &y1) > 0.9999);
+            assert!(cosine_f32(&w2.apply_fp32_rows(&x2, 2).unwrap(), &y2) > 0.9999);
+            assert_eq!(client.stats().verified_receipts, 2);
+            assert_eq!(client.stats().verified_stream_receipts, 2);
+            assert_eq!(client.stats().rejected_sk_reads, 0);
+        }
+
+        // Part 2: GrieflessBonsaiBackend<TcpDarkPouwStreamWorker> across poisoned C++ worker #1
+        // (--inject-fault-call 1) + honest C++ worker #2: transparent failover + Dispute58 slash!
+        {
+            let tw1 = TcpDarkPouwStreamWorker::connect_pinned(
+                &addr1,
+                run_cfg.clone(),
+                pk1,
+                None,
+                Some(Duration::from_secs(30)),
+            )
+            .unwrap();
+            let tw2 = TcpDarkPouwStreamWorker::connect_pinned(
+                &addr2,
+                run_cfg.clone(),
+                pk2,
+                None,
+                Some(Duration::from_secs(30)),
+            )
+            .unwrap();
+            let failover_cfg = FailoverConfig {
+                params: run_cfg.stream_params(),
+                crs: run_cfg.crs_seed,
+                rows: 1,
+                channel: [0x59; 32],
+                model_id: 77,
+                fee: 50,
+                max_skew: 32,
+                deadline: Duration::from_secs(30),
+                hedge_after: None,
+            };
+            let mut backend = GrieflessBonsaiBackend::new(
+                run_cfg.clone(),
+                failover_cfg,
+                SigningKey::from_bytes(&[0xC4; 32]),
+                vec![tw1, tw2],
+                20_000,
+            )
+            .unwrap();
+            backend.prepare_all_parallel(&[&w1]).unwrap();
+            backend.begin_step(2).unwrap();
+
+            let y_pool = backend
+                .project_rotated(&w1, &x1, 2)
+                .expect("live C++ failover must succeed with 0 aborts");
+            assert!(cosine_f32(&w1.apply_fp32_rows(&x1, 2).unwrap(), &y_pool) > 0.9999);
+            assert_eq!(
+                backend.stats().rejected_sk_reads,
+                0,
+                "poisoned C++ primary must be caught pre-decrypt (sk_reads == 0)"
+            );
+
+            let verdicts = backend.judge().unwrap();
+            assert_eq!(verdicts.len(), 1);
+            assert_eq!(backend.outbox().len(), 1, "poisoned C++ worker #1 must be convicted");
+            let ev = backend.outbox_mut().drain().pop().unwrap();
+            assert_eq!(ev.worker, pk1);
+
+            let commits = backend.commitments_for(&w1).unwrap();
+            let bundle = ev.package(&commits).expect("package Dispute58Bundle from live C++ receipt");
+            assert_eq!(bundle.open.receipt.worker, pk1);
+            let pending = backend.slash_evidence_to_pending(&ev, None);
+            let chal = ev.challenger(&commits).expect("build Dispute58 challenger");
+            let outcome = chal
+                .drive_dispute58_court(
+                    &pending,
+                    Address::new_from_array([0x77; 32]),
+                    Address::new_from_array([0x58; 32]),
+                    Address::new_from_array([0xC4; 32]),
+                    20_020,
+                    20_002,
+                    32,
+                    WorkerCourtStrategy::WithholdY,
+                    None,
+                    None,
+                )
+                .expect("adjudicate live C++ fault on Dispute58 court");
+            assert_eq!(
+                outcome.verdict,
+                crate::stream_dispute::Verdict::SlashWorker,
+                "expected SlashWorker verdict, got {outcome:?}"
+            );
+            println!(
+                "LIVE C++ E2E PASS: wavefront QAUTH+SignedStreamReceipt verified, failover=0 aborts, sk_reads_on_tamper=0, Dispute58 verdict={:?} ({:?})",
+                outcome.verdict, outcome.fault_kind
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
 }
