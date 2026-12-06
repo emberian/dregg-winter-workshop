@@ -22,10 +22,18 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use dsig_realcrypto::sha256::{H0, compress, pad, sha256 as native_sha256};
+use panzk_xorand::blake3::{
+    BLAKE3_INPUT_BITS, BLOCK_LEN as BLAKE3_BLOCK_LEN, CHUNK_END, CHUNK_START, IV as BLAKE3_IV,
+    ROOT, blake3_block_len_wire, blake3_block_wire, blake3_compress, blake3_cv_wire,
+    blake3_flags_wire,
+};
 use panzk_xorand::{Circuit, Lin, Row, sha256, sha256_block_wire, sha256_hin_wire};
 
 use crate::schedule::{Event, Schedule};
-use crate::statement::{AUTH_DATA_LEN, Assertion, COSE_KEY_LEN, Statement, le_words};
+use crate::statement::{
+    AUTH_DATA_LEN, Assertion, COSE_KEY_LEN, MAX_POOL_DEPTH, PoolStatement, PoolWitness, Statement,
+    le_words,
+};
 use crate::PasskeyError;
 use crate::schedule::{CALL_JSON, CALL_P256, CALL_SHA_CDJ, CALL_SHA_KEY, CALL_SHA_MSG, public_words};
 use crate::statement::{COSE_CONSTANTS, COSE_X, COSE_Y};
@@ -33,8 +41,16 @@ use crate::statement::{COSE_CONSTANTS, COSE_X, COSE_Y};
 const MSG_LEN: usize = AUTH_DATA_LEN + 32;
 const KEY_LEN: usize = COSE_KEY_LEN + 32;
 
-/// Statement-dependent 64-bit glue input words (`base`, `key_commitment[0..4]`, `stored_sign_count`, `require_uv`).
+/// Statement-dependent 64-bit glue input words in pinned-key mode
+/// (`base`, `key_commitment[0..4]`, `stored_sign_count`, `require_uv`).
 const STMT_INPUT_WORDS: usize = 7;
+
+/// Statement-dependent 64-bit glue input words in anonymous-pool mode
+/// (`base`, `stored_sign_count`, `require_uv`; `key_commitment` is replaced by the BLAKE3 pool).
+const STMT_INPUT_WORDS_POOL: usize = 3;
+
+/// Exact ARX row count of one BLAKE3 compression (`7 rounds * 8 G * 6 add32 * 32 rows = 10,752`).
+const BLAKE3_ARX_ROWS: usize = 56 * 6 * 32;
 
 /// Bits of each number P-256 shares with this half.
 pub const SHARED_NUMBER_BITS: usize = 256;
@@ -97,7 +113,97 @@ fn subst_lin(l: &Lin, map_wire: impl Fn(usize) -> Lin) -> Lin {
 /// A 64-bit word as forms, bit `i` first.
 type Word = Vec<Lin>;
 
-/// The binary half for one statement shape, public prefix, and RP ID hash.
+/// Inline one 64-byte single-chunk root BLAKE3 compression (`cv = IV, counter = 0, block_len = 64,
+/// flags = CHUNK_START | CHUNK_END | ROOT = 0x0b`), emitting exactly `10,752` ARX rows (omitting
+/// the `512` pin rows of `blake3_compress()`) and returning the `256` little-endian digest bit forms
+/// (`state[i] ^ state[i + 8]`). Bit-identical to `blake3::hash` and Solana `sol_blake3::hashv`.
+fn emit_blake3_64(
+    left: &[Lin; 256],
+    right: &[Lin; 256],
+    inputs: usize,
+    combined: &mut Vec<Row>,
+) -> [Lin; 256] {
+    let b3 = blake3_compress();
+    debug_assert_eq!(b3.inputs(), BLAKE3_INPUT_BITS);
+    debug_assert_eq!(b3.rows().len(), BLAKE3_ARX_ROWS + 512);
+
+    let mut in_forms = vec![konst(false); BLAKE3_INPUT_BITS];
+    for i in 0..8 {
+        for j in 0..32 {
+            in_forms[blake3_cv_wire(i, j)] = konst(((BLAKE3_IV[i] >> j) & 1) == 1);
+        }
+    }
+    for t in 0..8 {
+        for j in 0..32 {
+            in_forms[blake3_block_wire(t, j)] = left[32 * t + j].clone();
+            in_forms[blake3_block_wire(8 + t, j)] = right[32 * t + j].clone();
+        }
+    }
+    // `counter` wires remain `false` (counter = 0).
+    let block_len = BLAKE3_BLOCK_LEN as u32;
+    let flags = CHUNK_START | CHUNK_END | ROOT;
+    for j in 0..32 {
+        in_forms[blake3_block_len_wire(j)] = konst(((block_len >> j) & 1) == 1);
+        in_forms[blake3_flags_wire(j)] = konst(((flags >> j) & 1) == 1);
+    }
+
+    let blk_row0 = inputs + combined.len();
+    let map_bw = |w: usize| -> Lin {
+        if w < BLAKE3_INPUT_BITS {
+            in_forms[w].clone()
+        } else {
+            wire(blk_row0 + (w - BLAKE3_INPUT_BITS))
+        }
+    };
+    for r in &b3.rows()[..BLAKE3_ARX_ROWS] {
+        combined.push(Row {
+            out: (blk_row0 + (r.out as usize - BLAKE3_INPUT_BITS)) as u32,
+            a: subst_lin(&r.a, &map_bw),
+            b: subst_lin(&r.b, &map_bw),
+            c: subst_lin(&r.c, &map_bw),
+        });
+    }
+    debug_assert_eq!(inputs + combined.len(), blk_row0 + BLAKE3_ARX_ROWS);
+
+    core::array::from_fn(|k| {
+        let pin_row = &b3.rows()[BLAKE3_ARX_ROWS + k];
+        debug_assert!(
+            pin_row.a.ws.is_empty() && !pin_row.a.c && pin_row.b.ws.is_empty() && !pin_row.b.c
+        );
+        subst_lin(&pin_row.c, &map_bw)
+    })
+}
+
+fn push_bytes_fixed(fixed: &mut Vec<(u32, bool)>, base_wire: usize, bytes: &[u8; 32]) {
+    for k in 0..256 {
+        fixed.push(((base_wire + k) as u32, ((bytes[k / 8] >> (k % 8)) & 1) == 1));
+    }
+}
+
+fn push_bytes_bits(pin: &mut Vec<bool>, bytes: &[u8; 32]) {
+    for k in 0..256 {
+        pin.push(((bytes[k / 8] >> (k % 8)) & 1) == 1);
+    }
+}
+
+fn push_bytes_claims(claims: &mut Vec<(Lin, bool)>, forms: &[Lin], expected: &[u8; 32]) {
+    debug_assert_eq!(forms.len(), 256);
+    for (k, f) in forms.iter().enumerate() {
+        claims.push((f.clone(), ((expected[k / 8] >> (k % 8)) & 1) == 1));
+    }
+}
+
+struct PoolCircuitMeta {
+    depth: usize,
+    channel_pda0: usize,
+    ticket_nonce0: usize,
+    chan_nym: Vec<Lin>,
+    nullifier: Vec<Lin>,
+    root: Vec<Lin>,
+}
+
+/// The binary half for one statement shape, public prefix, and RP ID hash (either pinned-key
+/// `SHA-256(COSE_Key || blind)` mode or anonymous `D`-level `sol_blake3` Merkle-pool mode).
 pub struct VoleSystem {
     sched: Schedule,
     prefix: Vec<u8>,
@@ -115,14 +221,45 @@ pub struct VoleSystem {
     shared: Vec<Lin>,
     /// Public prefix / constant memory reads checked in `claims`.
     const_claims: Vec<(Lin, bool)>,
+    /// Present iff built in anonymous Merkle-pool mode (`VoleSystem::new_pool`).
+    pool: Option<PoolCircuitMeta>,
 }
 
 impl VoleSystem {
-    /// Build the compact zero-knowledge binary half for `stmt`, deduplicating redundant input wires
-    /// (`s0` SHA-256 block/chaining wires, `d0` suffix DFA input wires, and `prog` load-response /
-    /// constant input words) directly to `mem0` and upstream coprocessor outputs before constant
-    /// propagation.
+    /// Build the compact zero-knowledge binary half for `stmt` in pinned-key `keygate` mode,
+    /// deduplicating redundant input wires (`s0` SHA-256 block/chaining wires, `d0` suffix DFA
+    /// input wires, and `prog` load-response / constant input words) directly to `mem0` and
+    /// upstream coprocessor outputs before constant propagation.
     pub fn new(stmt: &Statement) -> Result<Self, PasskeyError> {
+        Self::build(stmt, None)
+    }
+
+    /// Build the compact zero-knowledge binary half in **anonymous `D`-level `sol_blake3`
+    /// Merkle-pool mode** (`0 <= depth <= MAX_POOL_DEPTH`; production default `20`, fast `10`).
+    ///
+    /// Drops `CALL_SHA_KEY` (`-46,592` raw / `~-39,600` simplified rows) and appends:
+    /// * `pk_hash = BLAKE3(qx || qy)` (reading `(qx, qy)` directly from `reads_p256`),
+    /// * `id_leaf = BLAKE3(pk_hash || nk)`,
+    /// * `chan_nym = BLAKE3(nk || channel_pda)`,
+    /// * `nullifier = BLAKE3(nk || ticket_nonce)`,
+    /// * `D`-level conditional-swap (`256` ANDs/level) + `BLAKE3` Merkle inclusion to `pool_root`.
+    ///
+    /// The 768-bit `Circle-P256` `MacLink` interface `(qx, qy, e)` is 100% unchanged.
+    pub fn new_pool(stmt: &Statement, depth: usize) -> Result<Self, PasskeyError> {
+        if depth > MAX_POOL_DEPTH {
+            return Err(PasskeyError::Artifact(format!(
+                "anonymous pool depth {depth} exceeds MAX_POOL_DEPTH ({MAX_POOL_DEPTH})"
+            )));
+        }
+        Self::build(stmt, Some(depth))
+    }
+
+    /// Pool Merkle depth `Some(D)` when built via [`Self::new_pool`], or `None` in pinned-key mode.
+    pub fn pool_depth(&self) -> Option<usize> {
+        self.pool.as_ref().map(|p| p.depth)
+    }
+
+    fn build(stmt: &Statement, pool_depth: Option<usize>) -> Result<Self, PasskeyError> {
         let art = |s: &str| PasskeyError::Artifact(s.into());
         let prefix = stmt.prefix();
         let prefix_len = prefix.len();
@@ -146,9 +283,25 @@ impl VoleSystem {
             compress(&mut cdj_init_h, &block);
         }
 
-        let mem0 = 64 * STMT_INPUT_WORDS;
-        let b0 = mem0 + 64 * sh.input_cells;
-        let inputs = b0 + MASK_BITS;
+        let (mem0, channel_pda0, ticket_nonce0, nk0, sibs0, dirs0, b0, inputs) = match pool_depth {
+            None => {
+                let mem0 = 64 * STMT_INPUT_WORDS;
+                let b0 = mem0 + 64 * sh.input_cells;
+                let inputs = b0 + MASK_BITS;
+                (mem0, 0, 0, 0, 0, 0, b0, inputs)
+            }
+            Some(depth) => {
+                let channel_pda0 = 64 * STMT_INPUT_WORDS_POOL;
+                let ticket_nonce0 = channel_pda0 + 256;
+                let mem0 = ticket_nonce0 + 256;
+                let nk0 = mem0 + 64 * sh.input_cells;
+                let sibs0 = nk0 + 256;
+                let dirs0 = sibs0 + 256 * depth;
+                let b0 = dirs0 + depth;
+                let inputs = b0 + MASK_BITS;
+                (mem0, channel_pda0, ticket_nonce0, nk0, sibs0, dirs0, b0, inputs)
+            }
+        };
 
         let log_cells = (sh.cells_used + 1).next_power_of_two().trailing_zeros() as usize;
         let n_cells = 1usize << log_cells;
@@ -224,7 +377,7 @@ impl VoleSystem {
         };
 
         // Guard: verify no Load reads a cell written by Store or CALL_SHA_MSG, so DAG order
-        // `(CALL_SHA_CDJ, CALL_SHA_KEY) -> prog -> CALL_SHA_MSG -> cdj` is exact.
+        // `(CALL_SHA_CDJ, [CALL_SHA_KEY]) -> prog -> CALL_SHA_MSG -> cdj -> [pool BLAKE3]` is exact.
         let mut late_cells = vec![false; n_cells];
         for e in &sched.events {
             match *e {
@@ -237,8 +390,9 @@ impl VoleSystem {
             }
         }
 
-        // 1. Emit `CALL_SHA_CDJ` and `CALL_SHA_KEY` directly from `mem0`, and write coprocessor
-        //    constants `1` for `CALL_P256` and `CALL_JSON`.
+        // 1. Emit `CALL_SHA_CDJ` directly from `mem0`. In pinned-key mode emit `CALL_SHA_KEY`;
+        //    in anonymous-pool mode omit `CALL_SHA_KEY` completely (`-46,592` raw rows) and leave
+        //    its output cells at constant `0` to cancel with constant `0` `v.key_commitment`.
         let reads_cdj: Vec<Word> = sched.reads(CALL_SHA_CDJ).into_iter().map(|(_, e)| mem[e.cell()].clone()).collect();
         let digest_cdj = emit_sha_call(CALL_SHA_CDJ, sh.cdj_len, &reads_cdj, &mut combined);
         for (_, e) in sched.writes(CALL_SHA_CDJ) {
@@ -247,11 +401,13 @@ impl VoleSystem {
             }
         }
 
-        let reads_key: Vec<Word> = sched.reads(CALL_SHA_KEY).into_iter().map(|(_, e)| mem[e.cell()].clone()).collect();
-        let digest_key = emit_sha_call(CALL_SHA_KEY, KEY_LEN, &reads_key, &mut combined);
-        for (_, e) in sched.writes(CALL_SHA_KEY) {
-            if let Event::Write { cell, word, .. } = e {
-                mem[cell] = digest_key[word].clone();
+        if pool_depth.is_none() {
+            let reads_key: Vec<Word> = sched.reads(CALL_SHA_KEY).into_iter().map(|(_, e)| mem[e.cell()].clone()).collect();
+            let digest_key = emit_sha_call(CALL_SHA_KEY, KEY_LEN, &reads_key, &mut combined);
+            for (_, e) in sched.writes(CALL_SHA_KEY) {
+                if let Event::Write { cell, word, .. } = e {
+                    mem[cell] = digest_key[word].clone();
+                }
             }
         }
 
@@ -271,12 +427,19 @@ impl VoleSystem {
             }
         };
         let v = sched.vars;
-        set_word_wires(v.base, 0);
-        for i in 0..4 {
-            set_word_wires(v.key_commitment + i, 1 + i);
+        if pool_depth.is_none() {
+            set_word_wires(v.base, 0);
+            for i in 0..4 {
+                set_word_wires(v.key_commitment + i, 1 + i);
+            }
+            set_word_wires(v.stored, 5);
+            set_word_wires(v.require_uv, 6);
+        } else {
+            set_word_wires(v.base, 0);
+            // `v.key_commitment + 0..4` stays constant `0`, matching `mem[c_kh(0..4)] == 0`.
+            set_word_wires(v.stored, 1);
+            set_word_wires(v.require_uv, 2);
         }
-        set_word_wires(v.stored, 5);
-        set_word_wires(v.require_uv, 6);
 
         let set_word_const = |prog_in: &mut [Lin], word: usize, val: u64| {
             for b in 0..64 {
@@ -378,6 +541,56 @@ impl VoleSystem {
         shared.extend(number(COSE_Y));
         shared.extend(number(80));
 
+        // 6. Anonymous Merkle-pool BLAKE3 circuit (`pk_hash`, `id_leaf`, `chan_nym`, `nullifier`,
+        //    and `D`-level conditional-swap + BLAKE3 inclusion proof to `pool_root`).
+        let pool = pool_depth.map(|depth| {
+            let qx_bits: [Lin; 256] = core::array::from_fn(|k| {
+                Self::read_bit(&reads_p256, COSE_X + k / 8, k % 8).clone()
+            });
+            let qy_bits: [Lin; 256] = core::array::from_fn(|k| {
+                Self::read_bit(&reads_p256, COSE_Y + k / 8, k % 8).clone()
+            });
+            let nk_bits: [Lin; 256] = core::array::from_fn(|k| wire(nk0 + k));
+            let chan_pda_bits: [Lin; 256] = core::array::from_fn(|k| wire(channel_pda0 + k));
+            let nonce_bits: [Lin; 256] = core::array::from_fn(|k| wire(ticket_nonce0 + k));
+
+            let pk_hash = emit_blake3_64(&qx_bits, &qy_bits, inputs, &mut combined);
+            let id_leaf = emit_blake3_64(&pk_hash, &nk_bits, inputs, &mut combined);
+            let chan_nym = emit_blake3_64(&nk_bits, &chan_pda_bits, inputs, &mut combined);
+            let nullifier = emit_blake3_64(&nk_bits, &nonce_bits, inputs, &mut combined);
+
+            let mut cur = id_leaf;
+            for lvl in 0..depth {
+                let sib: [Lin; 256] = core::array::from_fn(|k| wire(sibs0 + 256 * lvl + k));
+                let dir = wire(dirs0 + lvl);
+                let mut left: [Lin; 256] = core::array::from_fn(|_| konst(false));
+                let mut right: [Lin; 256] = core::array::from_fn(|_| konst(false));
+                for k in 0..256 {
+                    let diff = cur[k].xor(&sib[k]);
+                    let out_w = (inputs + combined.len()) as u32;
+                    combined.push(Row {
+                        out: out_w,
+                        a: dir.clone(),
+                        b: diff,
+                        c: Lin::zero(),
+                    });
+                    let t = wire(out_w as usize);
+                    left[k] = cur[k].xor(&t);
+                    right[k] = sib[k].xor(&t);
+                }
+                cur = emit_blake3_64(&left, &right, inputs, &mut combined);
+            }
+
+            PoolCircuitMeta {
+                depth,
+                channel_pda0,
+                ticket_nonce0,
+                chan_nym: chan_nym.to_vec(),
+                nullifier: nullifier.to_vec(),
+                root: cur.to_vec(),
+            }
+        });
+
         let raw_circuit = Circuit::from_rows(inputs, combined, vec![cdj_accept])
             .map_err(|e| PasskeyError::Artifact(format!("{e:?}")))?;
 
@@ -393,6 +606,7 @@ impl VoleSystem {
             prog_row0,
             shared,
             const_claims,
+            pool,
         };
         let mut simp_fixed = sys.invariant_fixed();
         for b in 0..(3 + sys.log_cells()) {
@@ -410,6 +624,11 @@ impl VoleSystem {
         }
         live_roots.extend(sys.const_claims.iter().map(|(l, _)| l.clone()));
         live_roots.extend(sys.shared.iter().cloned());
+        if let Some(pm) = &sys.pool {
+            live_roots.extend(pm.chan_nym.iter().cloned());
+            live_roots.extend(pm.nullifier.iter().cloned());
+            live_roots.extend(pm.root.iter().cloned());
+        }
         sys.circuit = crate::glue_gen::simplify_circuit_with_fixed_and_roots(&sys.circuit, &simp_fixed, &live_roots);
         Ok(sys)
     }
@@ -443,7 +662,8 @@ impl VoleSystem {
                 fixed.push(((key_mem_base + 8 * off + j) as u32, (byte >> j) & 1 == 1));
             }
         }
-        for bit in (8 * KEY_LEN)..(64 * 14) {
+        let pad_from = if self.pool.is_some() { 8 * COSE_KEY_LEN } else { 8 * KEY_LEN };
+        for bit in pad_from..(64 * 14) {
             fixed.push(((key_mem_base + bit) as u32, false));
         }
         fixed
@@ -493,9 +713,43 @@ impl VoleSystem {
         Ok(())
     }
 
-    /// Whether `w` satisfies every row, fixed wire and claim of `stmt`'s instance.
+    /// Check statement consistency for anonymous-pool mode (`depth` must match `self.pool_depth()`).
+    pub fn check_pool_statement(
+        &self,
+        stmt: &Statement,
+        pool_stmt: &PoolStatement,
+    ) -> Result<(), PasskeyError> {
+        self.check_statement(stmt)?;
+        let Some(pm) = &self.pool else {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "pool-statement",
+                reason: "VoleSystem was built in pinned-key mode, not anonymous-pool mode".into(),
+            });
+        };
+        if pool_stmt.depth != pm.depth {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "pool-statement",
+                reason: format!(
+                    "pool statement depth {} does not match system depth {}",
+                    pool_stmt.depth, pm.depth
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Whether `w` satisfies every row, fixed wire and claim of `stmt`'s pinned-key instance.
     pub fn holds(&self, stmt: &Statement, w: &[bool]) -> bool {
         let (fixed, claims, _) = self.instance(stmt);
+        self.circuit.sat(w) && fixed.iter().all(|&(i, b)| w[i as usize] == b) && claims.iter().all(|(l, b)| l.eval(w) == *b)
+    }
+
+    /// Whether `w` satisfies every row, fixed wire and claim of `(stmt, pool_stmt)`'s anonymous-pool
+    /// instance.
+    pub fn holds_pool(&self, stmt: &Statement, pool_stmt: &PoolStatement, w: &[bool]) -> bool {
+        let Ok((fixed, claims, _)) = self.instance_pool(stmt, pool_stmt) else {
+            return false;
+        };
         self.circuit.sat(w) && fixed.iter().all(|&(i, b)| w[i as usize] == b) && claims.iter().all(|(l, b)| l.eval(w) == *b)
     }
 
@@ -529,10 +783,34 @@ impl VoleSystem {
         ]
     }
 
-    /// The fixed wires and claims of `stmt`, and the forms of the bits shared with P-256:
-    /// `x`, `y`, `e`, each [`SHARED_NUMBER_BITS`] bits, least significant first.
-    pub fn instance(&self, stmt: &Statement) -> (Vec<(u32, bool)>, Vec<(Lin, bool)>, Vec<Lin>) {
+    /// Statement-dependent input words in anonymous-pool mode (`[base, stored, require_uv]`).
+    fn pool_stmt_input_words(&self, stmt: &Statement) -> [u64; STMT_INPUT_WORDS_POOL] {
+        [stmt.base, stmt.stored_sign_count as u64, stmt.require_uv as u64]
+    }
+
+    fn base_claims(&self, stmt: &Statement) -> Vec<(Lin, bool)> {
         let sh = self.sched.shape;
+        let mut claims = Vec::with_capacity(128 + 64 * self.sched.events.len() + self.const_claims.len() + 1);
+        // The program's output state: result 0, ok 1.
+        for b in 0..64 {
+            claims.push((self.out_bit(self.sched.vars.result, b), false));
+            claims.push((self.out_bit(sh.nvars + 1, b), b == 0));
+        }
+        // Every request holds its event's address.
+        let lc = self.log_cells();
+        for e in &self.sched.events {
+            let addr = (stmt.base & !((1u64 << (3 + lc)) - 1)) | ((e.cell() as u64) << 3);
+            (0..64).for_each(|b| claims.push((self.out_bit(e.request(), b), (addr >> b) & 1 == 1)));
+        }
+        claims.extend(self.const_claims.iter().cloned());
+        claims.push((self.circuit.outputs()[0].clone(), true));
+        claims
+    }
+
+    /// The fixed wires and claims of `stmt` in pinned-key mode, and the forms of the bits shared
+    /// with P-256: `x`, `y`, `e`, each [`SHARED_NUMBER_BITS`] bits, least significant first.
+    pub fn instance(&self, stmt: &Statement) -> (Vec<(u32, bool)>, Vec<(Lin, bool)>, Vec<Lin>) {
+        assert!(self.pool.is_none(), "use instance_pool for anonymous-pool VoleSystem");
         let mut fixed = Vec::with_capacity(64 * STMT_INPUT_WORDS + 2048);
         for (slot, val) in self.stmt_input_words(stmt).into_iter().enumerate() {
             for i in 0..64 {
@@ -540,28 +818,51 @@ impl VoleSystem {
             }
         }
         fixed.extend(self.invariant_fixed());
-
-        let mut claims = Vec::with_capacity(128 + 64 * self.sched.events.len() + self.const_claims.len() + 1);
-        // The program's output state: result 0, ok 1.
-        for b in 0..64 {
-            claims.push((self.out_bit(self.sched.vars.result, b), false));
-            claims.push((self.out_bit(sh.nvars + 1, b), b == 0));
-        }
-
-        // Every request holds its event's address.
-        let lc = self.log_cells();
-        for e in &self.sched.events {
-            let addr = (stmt.base & !((1u64 << (3 + lc)) - 1)) | ((e.cell() as u64) << 3);
-            (0..64).for_each(|b| claims.push((self.out_bit(e.request(), b), (addr >> b) & 1 == 1)));
-        }
-
-        claims.extend(self.const_claims.iter().cloned());
-        claims.push((self.circuit.outputs()[0].clone(), true));
-
+        let claims = self.base_claims(stmt);
         (fixed, claims, self.shared.clone())
     }
 
-    /// The secret input words: authenticator data, clientDataJSON, COSE_Key and blinding bytes.
+    /// The fixed wires, claims, and 768 shared P-256 forms `(qx, qy, e)` of `(stmt, pool_stmt)`
+    /// in anonymous `D`-level `sol_blake3` Merkle-pool mode.
+    pub fn instance_pool(
+        &self,
+        stmt: &Statement,
+        pool_stmt: &PoolStatement,
+    ) -> Result<(Vec<(u32, bool)>, Vec<(Lin, bool)>, Vec<Lin>), PasskeyError> {
+        let Some(pm) = &self.pool else {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "pool-statement",
+                reason: "VoleSystem is in pinned-key mode, not anonymous-pool mode".into(),
+            });
+        };
+        if pool_stmt.depth != pm.depth {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "pool-statement",
+                reason: format!(
+                    "pool statement depth {} does not match system depth {}",
+                    pool_stmt.depth, pm.depth
+                ),
+            });
+        }
+        let mut fixed = Vec::with_capacity(64 * STMT_INPUT_WORDS_POOL + 512 + 2048);
+        for (slot, val) in self.pool_stmt_input_words(stmt).into_iter().enumerate() {
+            for i in 0..64 {
+                fixed.push(((64 * slot + i) as u32, (val >> i) & 1 == 1));
+            }
+        }
+        push_bytes_fixed(&mut fixed, pm.channel_pda0, &pool_stmt.channel_pda);
+        push_bytes_fixed(&mut fixed, pm.ticket_nonce0, &pool_stmt.ticket_nonce);
+        fixed.extend(self.invariant_fixed());
+
+        let mut claims = self.base_claims(stmt);
+        claims.reserve(768);
+        push_bytes_claims(&mut claims, &pm.chan_nym, &pool_stmt.chan_nym);
+        push_bytes_claims(&mut claims, &pm.nullifier, &pool_stmt.nullifier);
+        push_bytes_claims(&mut claims, &pm.root, &pool_stmt.pool_root);
+        Ok((fixed, claims, self.shared.clone()))
+    }
+
+    /// The secret input words in pinned-key mode: authenticator data, clientDataJSON, COSE_Key and blinding bytes.
     fn input_words(&self, a: &Assertion) -> Vec<u64> {
         let mut key = a.cose_key.clone();
         key.extend_from_slice(&a.blind);
@@ -571,18 +872,30 @@ impl VoleSystem {
         words
     }
 
+    /// The secret input words in anonymous-pool mode: authenticator data, clientDataJSON, and
+    /// COSE_Key (unused blind bytes zeroed to match `invariant_fixed`).
+    fn input_words_pool(&self, a: &Assertion) -> Vec<u64> {
+        let mut words = le_words(&a.auth_data, 5);
+        words.extend(le_words(&a.client_data_json, self.sched.shape.cdj_cells));
+        words.extend(le_words(&a.cose_key, 14));
+        words
+    }
+
     /// The forms of the MAC mask's bits.
     pub fn mask(&self) -> Vec<Lin> {
         (0..MASK_BITS).map(|i| wire(self.b0 + i)).collect()
     }
 
-    /// The honest assignment for `a` with a zero MAC mask.
+    /// The honest assignment for `a` with a zero MAC mask (pinned-key mode).
     pub fn witness(&self, stmt: &Statement, a: &Assertion) -> Result<Vec<bool>, PasskeyError> {
         self.witness_masked(stmt, a, [0; crate::mac::REPS])
     }
 
     /// [`VoleSystem::witness`] with the MAC masks `b` (bit `i` of `b[r]` on mask wire `128 r + i`).
     pub fn witness_masked(&self, stmt: &Statement, a: &Assertion, b: [u128; crate::mac::REPS]) -> Result<Vec<bool>, PasskeyError> {
+        if self.pool.is_some() {
+            return Err(PasskeyError::Witness("use witness_pool_masked for anonymous-pool VoleSystem".into()));
+        }
         let sh = self.sched.shape;
         if a.auth_data.len() != AUTH_DATA_LEN || a.cose_key.len() != COSE_KEY_LEN || a.client_data_json.len() != sh.cdj_len {
             return Err(PasskeyError::Witness("the assertion does not have the program's shape".into()));
@@ -592,6 +905,56 @@ impl VoleSystem {
         pin.extend((0..64 * STMT_INPUT_WORDS).map(|i| (stmt_words[i / 64] >> (i % 64)) & 1 == 1));
         let mem_words = self.input_words(a);
         pin.extend((0..64 * sh.input_cells).map(|i| (mem_words[i / 64] >> (i % 64)) & 1 == 1));
+        pin.extend((0..MASK_BITS).map(|i| (b[i / 128] >> (i % 128)) & 1 == 1));
+        debug_assert_eq!(pin.len(), self.inputs);
+        Ok(self.circuit.eval(&pin))
+    }
+
+    /// The honest assignment for `(stmt, pool_stmt, a, pw)` with a zero MAC mask (anonymous-pool mode).
+    pub fn witness_pool(
+        &self,
+        stmt: &Statement,
+        pool_stmt: &PoolStatement,
+        a: &Assertion,
+        pw: &PoolWitness,
+    ) -> Result<Vec<bool>, PasskeyError> {
+        self.witness_pool_masked(stmt, pool_stmt, a, pw, [0; crate::mac::REPS])
+    }
+
+    /// [`VoleSystem::witness_pool`] with the MAC masks `b`.
+    pub fn witness_pool_masked(
+        &self,
+        stmt: &Statement,
+        pool_stmt: &PoolStatement,
+        a: &Assertion,
+        pw: &PoolWitness,
+        b: [u128; crate::mac::REPS],
+    ) -> Result<Vec<bool>, PasskeyError> {
+        let Some(pm) = &self.pool else {
+            return Err(PasskeyError::Witness("VoleSystem is not in anonymous-pool mode".into()));
+        };
+        let sh = self.sched.shape;
+        if a.auth_data.len() != AUTH_DATA_LEN || a.cose_key.len() != COSE_KEY_LEN || a.client_data_json.len() != sh.cdj_len {
+            return Err(PasskeyError::Witness("the assertion does not have the program's shape".into()));
+        }
+        if pool_stmt.depth != pm.depth || pw.merkle_sibs.len() != pm.depth || pw.merkle_dirs.len() != pm.depth {
+            return Err(PasskeyError::Witness(format!(
+                "pool witness/statement depth mismatch: expected {}",
+                pm.depth
+            )));
+        }
+        let stmt_words = self.pool_stmt_input_words(stmt);
+        let mut pin = Vec::with_capacity(self.inputs);
+        pin.extend((0..64 * STMT_INPUT_WORDS_POOL).map(|i| (stmt_words[i / 64] >> (i % 64)) & 1 == 1));
+        push_bytes_bits(&mut pin, &pool_stmt.channel_pda);
+        push_bytes_bits(&mut pin, &pool_stmt.ticket_nonce);
+        let mem_words = self.input_words_pool(a);
+        pin.extend((0..64 * sh.input_cells).map(|i| (mem_words[i / 64] >> (i % 64)) & 1 == 1));
+        push_bytes_bits(&mut pin, &pw.nk);
+        for sib in &pw.merkle_sibs {
+            push_bytes_bits(&mut pin, sib);
+        }
+        pin.extend(pw.merkle_dirs.iter().copied());
         pin.extend((0..MASK_BITS).map(|i| (b[i / 128] >> (i % 128)) & 1 == 1));
         debug_assert_eq!(pin.len(), self.inputs);
         Ok(self.circuit.eval(&pin))

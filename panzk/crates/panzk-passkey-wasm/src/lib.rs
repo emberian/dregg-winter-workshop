@@ -49,7 +49,7 @@ use std::sync::Mutex;
 use dsig_realcrypto::sha256::sha256;
 use panzk_passkey::delegation::{
     ChannelDelegationScope, ChannelVoucherPayload, DEFAULT_STATEMENT_BASE, DelegationBundle,
-    STATE_MESSAGE_LEN, SignedChannelVoucher, channel_key_commitment,
+    PoolDelegationBundle, STATE_MESSAGE_LEN, SignedChannelVoucher, channel_key_commitment,
 };
 use panzk_passkey::statement::{Assertion, COSE_CONSTANTS, COSE_KEY_LEN, COSE_X, COSE_Y, Statement};
 use panzk_passkey::zk_passkey::{PasskeyProfile, ZkPasskeySystem, ZkSpinePasskeyProof};
@@ -1052,6 +1052,306 @@ pub fn verify_delegation_bundle(req: &[u8]) -> Result<Result<Vec<u8>, String>, S
                 &spend_b,
                 &exp_b,
                 &chal,
+                &vp_b,
+            ])))
+        }
+        Err(e) => Ok(Err(format!("{e:?}"))),
+    }
+}
+
+/// `channel_pda (32)`: derive the active session's unlinkable `chan_nym = BLAKE3(nk || channel_pda)`.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pool_chan_nym_for(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        let mut f = Fields(req);
+        let channel_pda = f.array::<32>("channel_pda")?;
+        f.finish()?;
+        session::<()>(|s| {
+            s.chan_nym(&channel_pda)
+                .map(|nym| (0, nym.to_vec()))
+                .ok_or_else(|| "vault is locked: call session_open or session_restore first".into())
+        })
+    })
+}
+
+/// No fields: export the active session's `QSAGBLT1` [`qsag_core::belt_latch::BeltLatchFixedState`]
+/// bytes (`49 B` idle or `125 B` latched) for IndexedDB WAL persistence.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn belt_export_state(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        Fields(req).finish()?;
+        session::<()>(|s| Ok((0, s.belt_state_bytes()?)))
+    })
+}
+
+/// `qsagblt1_bytes`: restore a persisted `QSAGBLT1` [`qsag_core::belt_latch::BeltLatchFixedState`]
+/// record into the active session (refusing tampered tags or rollbacks).
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn belt_restore_state(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        let mut f = Fields(req);
+        let raw = f.next()?;
+        f.finish()?;
+        session::<()>(|s| match s.restore_belt_state(raw) {
+            Ok(st) => Ok((0, st.next_epoch.to_le_bytes().to_vec())),
+            Err(why) => Ok((1, why.into_bytes())),
+        })
+    })
+}
+
+fn decode_quorum_enclaves(raw: &[u8]) -> Result<Vec<chan::QuorumEnclaveKey>, String> {
+    if raw.len() % chan::QUORUM_ENCLAVE_KEY_LEN != 0 {
+        return Err(format!(
+            "trusted_enclaves length {} is not a multiple of {}",
+            raw.len(),
+            chan::QUORUM_ENCLAVE_KEY_LEN
+        ));
+    }
+    raw.chunks_exact(chan::QUORUM_ENCLAVE_KEY_LEN)
+        .map(|chunk| {
+            chan::QuorumEnclaveKey::decode(chunk)
+                .ok_or_else(|| "invalid QuorumEnclaveKey encoding".to_string())
+        })
+        .collect()
+}
+
+fn decode_quorum_attestations(raw: &[u8]) -> Result<Vec<chan::QuorumFloorAttestation>, String> {
+    if raw.len() % chan::QUORUM_ATTESTATION_LEN != 0 {
+        return Err(format!(
+            "attestations length {} is not a multiple of {}",
+            raw.len(),
+            chan::QUORUM_ATTESTATION_LEN
+        ));
+    }
+    raw.chunks_exact(chan::QUORUM_ATTESTATION_LEN)
+        .map(|chunk| {
+            chan::QuorumFloorAttestation::decode(chunk)
+                .ok_or_else(|| "invalid QuorumFloorAttestation encoding".to_string())
+        })
+        .collect()
+}
+
+/// Verify a `DRGSNAP2/FLOOR/v1` 2-of-3 distinct-vendor TEE quorum floor response bound to
+/// `(chan_nym, challenge_nonce)`.
+/// Fields: `chan_nym (32)`, `challenge_nonce (32)`, `trusted_enclaves (N * 33 B)`,
+/// `attestations (M * 201 B)`. Answers `0` with `max_epoch (8, LE)` or `1` with UTF-8 reason.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn snap2_verify_quorum_floor(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| match verify_snap2_quorum_floor(req)? {
+        Ok(max_epoch) => Ok((0, max_epoch.to_le_bytes().to_vec())),
+        Err(reason) => Ok((1, reason.into_bytes())),
+    })
+}
+
+/// Rust twin of [`snap2_verify_quorum_floor`]: `Ok(Err(reason))` when verification fails.
+pub fn verify_snap2_quorum_floor(req: &[u8]) -> Result<Result<u64, String>, String> {
+    let mut f = Fields(req);
+    let chan_nym = f.array::<32>("chan_nym")?;
+    let challenge_nonce = f.array::<32>("challenge_nonce")?;
+    let enclaves = decode_quorum_enclaves(f.next()?)?;
+    let attestations = decode_quorum_attestations(f.next()?)?;
+    f.finish()?;
+    Ok(chan::verify_quorum_floor(
+        &chan_nym,
+        &challenge_nonce,
+        &enclaves,
+        &attestations,
+    ))
+}
+
+/// Phase 1 of `BeltLatch`-sealed `DRGSNAP2` on the active WASM session.
+/// Fields: `channel_pda (32)`, `epoch (8 LE)`, `seq (8 LE)`, `cum_fee (8 LE)`, `mmr_root (32)`,
+/// `steering_hash (32)`, `kv_hash (32)`, `prev_tag (32)`, `floor_challenge_nonce (32)`,
+/// `trusted_enclaves (N * 33 B)`, `floor_quotes (M * 201 B)`, `floor_chain_settled_seq (8 LE)`,
+/// `fresh_retry_salt (32)`.
+/// Answers `0` with packed fields `chan_nym (32)`, `epoch (8 LE)`, `msg_digest (32)`,
+/// `retry_salt (32)`, `aead_nonce (12)`, `qsagblt1_latched (125)`, `floor_quorum (8 LE)`,
+/// `was_idempotent_retry (1)`, or `1` with UTF-8 rejection reason.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn snap2_begin_attempt(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        session::<()>(|s| match begin_snap2_attempt_req(s, req)? {
+            Ok(out) => Ok((0, out)),
+            Err(why) => Ok((1, why.into_bytes())),
+        })
+    })
+}
+
+/// Rust twin of [`snap2_begin_attempt`].
+pub fn begin_snap2_attempt_req(
+    s: &mut chan::Session,
+    req: &[u8],
+) -> Result<Result<Vec<u8>, String>, String> {
+    let mut f = Fields(req);
+    let channel_pda = f.array::<32>("channel_pda")?;
+    let epoch = le64(f.next()?, "epoch")?;
+    let seq = le64(f.next()?, "seq")?;
+    let cum_fee = le64(f.next()?, "cum_fee")?;
+    let mmr_root = f.array::<32>("mmr_root")?;
+    let steering_hash = f.array::<32>("steering_hash")?;
+    let kv_hash = f.array::<32>("kv_hash")?;
+    let prev_tag = f.array::<32>("prev_tag")?;
+    let floor_challenge_nonce = f.array::<32>("floor_challenge_nonce")?;
+    let enclaves = decode_quorum_enclaves(f.next()?)?;
+    let floor_quotes = decode_quorum_attestations(f.next()?)?;
+    let floor_chain_settled_seq = le64(f.next()?, "floor_chain_settled_seq")?;
+    let fresh_retry_salt = f.array::<32>("fresh_retry_salt")?;
+    f.finish()?;
+    Ok(s.begin_snap2_attempt(
+        &channel_pda,
+        epoch,
+        seq,
+        cum_fee,
+        &mmr_root,
+        &steering_hash,
+        &kv_hash,
+        &prev_tag,
+        &floor_challenge_nonce,
+        &enclaves,
+        &floor_quotes,
+        floor_chain_settled_seq,
+        fresh_retry_salt,
+    )
+    .map(|att| {
+        let ep_b = att.epoch.to_le_bytes();
+        let fl_b = att.floor_quorum.to_le_bytes();
+        let retry_b = [u8::from(att.was_idempotent_retry)];
+        pack_fields(&[
+            &att.chan_nym,
+            &ep_b,
+            &att.msg_digest,
+            &att.retry_salt,
+            &att.aead_nonce,
+            &att.qsagblt1_latched,
+            &fl_b,
+            &retry_b,
+        ])
+    }))
+}
+
+/// Phase 2 of `BeltLatch`-sealed `DRGSNAP2` on the active WASM session.
+/// Fields: `channel_pda (32)`, `epoch (8 LE)`, `msg_digest (32)`, `commit_challenge_nonce (32)`,
+/// `trusted_enclaves (N * 33 B)`, `commit_quotes (M * 201 B)`.
+/// Answers `0` with `qsagblt1_idle (49 B)` or `1` with UTF-8 rejection reason.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn snap2_commit_attempt(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        session::<()>(|s| match commit_snap2_attempt_req(s, req)? {
+            Ok(idle) => Ok((0, idle)),
+            Err(why) => Ok((1, why.into_bytes())),
+        })
+    })
+}
+
+/// Rust twin of [`snap2_commit_attempt`].
+pub fn commit_snap2_attempt_req(
+    s: &mut chan::Session,
+    req: &[u8],
+) -> Result<Result<Vec<u8>, String>, String> {
+    let mut f = Fields(req);
+    let channel_pda = f.array::<32>("channel_pda")?;
+    let epoch = le64(f.next()?, "epoch")?;
+    let msg_digest = f.array::<32>("msg_digest")?;
+    let commit_challenge_nonce = f.array::<32>("commit_challenge_nonce")?;
+    let enclaves = decode_quorum_enclaves(f.next()?)?;
+    let commit_quotes = decode_quorum_attestations(f.next()?)?;
+    f.finish()?;
+    Ok(s.commit_snap2_attempt(
+        &channel_pda,
+        epoch,
+        &msg_digest,
+        &commit_challenge_nonce,
+        &enclaves,
+        &commit_quotes,
+    ))
+}
+
+/// Verify a serialized anonymous Merkle-pool `DRGDEL02` v3 [`PoolDelegationBundle`].
+/// `bundle`: answers `0` with packed fields `tier (1)`, `rp_id`, `origin`, `depth (1)`,
+/// `pool_root (32)`, `channel_pda (32)`, `ticket_nonce (32)`, `chan_nym (32)`, `nullifier (32)`,
+/// `pk_chan (32)`, `epoch (8, LE)`, `spend_cap (8, LE)`, `expiry_epoch (8, LE)`, `voucher (112 or empty)`,
+/// or `1` with a UTF-8 rejection reason.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pool_delegation_bundle_verify(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| match verify_pool_delegation_bundle(req)? {
+        Ok(summary) => Ok((0, summary)),
+        Err(reason) => Ok((1, reason.into_bytes())),
+    })
+}
+
+/// Rust twin of [`pool_delegation_bundle_verify`]: `Ok(Err(reason))` when verification fails.
+pub fn verify_pool_delegation_bundle(req: &[u8]) -> Result<Result<Vec<u8>, String>, String> {
+    let mut f = Fields(req);
+    let raw_bundle = f.next()?;
+    f.finish()?;
+    let bundle = match PoolDelegationBundle::from_bytes(raw_bundle) {
+        Ok(b) => b,
+        Err(e) => return Ok(Err(format!("{e:?}"))),
+    };
+    match bundle.verify_with(chan::verify_state) {
+        Ok(voucher_opt) => {
+            let ptag = [bundle.profile.tag()];
+            let depth_b = [bundle.pool.depth as u8];
+            let epoch_b = bundle.epoch.to_le_bytes();
+            let spend_b = bundle.scope.spend_cap.to_le_bytes();
+            let exp_b = bundle.scope.expiry_epoch.to_le_bytes();
+            let mut vp_b = Vec::new();
+            if let Some(vp) = voucher_opt {
+                vp_b.extend_from_slice(&vp.channel);
+                vp_b.extend_from_slice(&vp.seq.to_le_bytes());
+                vp_b.extend_from_slice(&vp.cum_fee.to_le_bytes());
+                vp_b.extend_from_slice(&vp.mmr_root);
+                vp_b.extend_from_slice(&vp.receipt_leaf);
+            }
+            Ok(Ok(pack_fields(&[
+                &ptag,
+                &bundle.rp_id,
+                bundle.origin.as_bytes(),
+                &depth_b,
+                &bundle.pool.pool_root,
+                &bundle.pool.channel_pda,
+                &bundle.pool.ticket_nonce,
+                &bundle.pool.chan_nym,
+                &bundle.pool.nullifier,
+                &bundle.pk_chan,
+                &epoch_b,
+                &spend_b,
+                &exp_b,
                 &vp_b,
             ])))
         }
