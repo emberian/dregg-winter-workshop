@@ -932,50 +932,26 @@ fn zero_block() -> [u8; 26] {
     z
 }
 
-/// Trit `p` (`0..5`) of a packed `PTQ1_0` byte `b`: `((b * 3^p mod 256) * 3 >> 8) - 1`.
-const fn ptq1_trit_lut() -> [[i8; 5]; 256] {
-    let powers = [1u8, 3, 9, 27, 81];
-    let mut lut = [[0i8; 5]; 256];
-    let mut b = 0usize;
-    while b < 256 {
-        let mut p = 0usize;
-        while p < 5 {
-            let digit = (b as u8).wrapping_mul(powers[p]);
-            lut[b][p] = (((digit as u16 * 3) >> 8) as i16 - 1) as i8;
-            p += 1;
-        }
-        b += 1;
-    }
-    lut
-}
-
-static PTQ1_TRIT_LUT: [[i8; 5]; 256] = ptq1_trit_lut();
-
 /// Decode one 26-byte packed `PTQ1_0` trit block into 128 signed trits in `{-1, 0, +1}`.
 ///
 /// Strip layout: bytes `0..16` carry planes `0..5` of trits `p * 16 + i`, bytes `16..24` planes `0..5` of
-/// trits `80 + p * 8 + i`, bytes `24..26` planes `0..4` of trits `120 + p * 2 + i`.
+/// trits `80 + p * 8 + i`, bytes `24..26` planes `0..4` of trits `120 + p * 2 + i`. Trit `p` of byte `b` is
+/// `((b * 3^p mod 256) * 3 >> 8) - 1`; computed arithmetically over each strip it vectorizes, which beats a
+/// byte-indexed table gather.
 #[inline]
 pub fn decode_ptq1_trit_block(packed: &[u8], out: &mut [i8; 128]) {
-    let packed: &[u8; 26] = packed.try_into().expect("PTQ1_0 trit block is 26 bytes");
-    for (i, &b) in packed[..16].iter().enumerate() {
-        let t = &PTQ1_TRIT_LUT[b as usize];
-        for p in 0..5 {
-            out[p * 16 + i] = t[p];
+    let powers = [1u8, 3, 9, 27, 81];
+    let mut idx = 0usize;
+    for (strip, planes) in [(&packed[..16], 5usize), (&packed[16..24], 5), (&packed[24..26], 4)] {
+        for &power in &powers[..planes] {
+            for &b in strip {
+                let digit = b.wrapping_mul(power);
+                out[idx] = (((u16::from(digit) * 3) >> 8) as i16 - 1) as i8;
+                idx += 1;
+            }
         }
     }
-    for (i, &b) in packed[16..24].iter().enumerate() {
-        let t = &PTQ1_TRIT_LUT[b as usize];
-        for p in 0..5 {
-            out[80 + p * 8 + i] = t[p];
-        }
-    }
-    for (i, &b) in packed[24..26].iter().enumerate() {
-        let t = &PTQ1_TRIT_LUT[b as usize];
-        for p in 0..4 {
-            out[120 + p * 2 + i] = t[p];
-        }
-    }
+    debug_assert_eq!(idx, 128);
 }
 
 /// Decode raw GGUF `PTQ1_0` bytes (`N` rows of `K / 128` blocks) into exact trits (`N x K` row-major)
@@ -1998,40 +1974,6 @@ pub fn import_gguf_with_options(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The per-trit arithmetic the LUT decoder must reproduce.
-    fn reference_decode_ptq1_trit_block(packed: &[u8], out: &mut [i8; 128]) {
-        let powers = [1u8, 3, 9, 27, 81];
-        let mut idx = 0usize;
-        for (strip, planes) in [(&packed[..16], 5usize), (&packed[16..24], 5), (&packed[24..26], 4)] {
-            for &power in &powers[..planes] {
-                for &b in strip {
-                    let digit = b.wrapping_mul(power);
-                    out[idx] = (((u16::from(digit) * 3) >> 8) as i16 - 1) as i8;
-                    idx += 1;
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn lut_trit_decode_matches_arithmetic_for_every_byte_at_every_position() {
-        let mut seed = 0x7A17_0001u64;
-        for pos in 0..26 {
-            for b in 0..=255u8 {
-                let mut packed = [0u8; 26];
-                for v in packed.iter_mut() {
-                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                    *v = (seed >> 56) as u8;
-                }
-                packed[pos] = b;
-                let (mut fast, mut slow) = ([0i8; 128], [0i8; 128]);
-                decode_ptq1_trit_block(&packed, &mut fast);
-                reference_decode_ptq1_trit_block(&packed, &mut slow);
-                assert_eq!(fast, slow, "byte {b:#04x} at position {pos}");
-            }
-        }
-    }
 
     /// A trit group to a 26-byte packed block, by inverting the decoder over all byte values.
     fn pack_trits(trits: &[i8; 128]) -> [u8; 26] {
