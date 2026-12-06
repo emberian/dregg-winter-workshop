@@ -310,6 +310,7 @@ impl Evidence {
             source: ReceiptSource::Attested { seq: self.seq },
             receipt: self.receipt.clone(),
             manifest: self.manifest.clone(),
+            h_manifest: None,
         };
         EvidenceWire {
             channel_hex: hex_encode(&self.channel),
@@ -1130,6 +1131,7 @@ impl ColumnWatcher {
                 source: ReceiptSource::Attested { seq: evidence.seq },
                 receipt: evidence.receipt.clone(),
                 manifest: evidence.manifest.clone(),
+                h_manifest: None,
             },
             attest_message: message.to_vec(),
             attestation: evidence.attestation,
