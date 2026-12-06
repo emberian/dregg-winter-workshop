@@ -21,6 +21,7 @@ pub mod passkey;
 pub mod quorum_net;
 pub mod smollm;
 pub mod stream_dispute;
+pub mod stream_failover;
 
 use thiserror::Error;
 

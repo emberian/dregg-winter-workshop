@@ -23,13 +23,13 @@
 //!   implements `bonsai_model::StreamReinsPIReExecutor` so 3-custodian `ZmExt2` sessions can
 //!   outsource linear projections over `StreamReinsPIRe` with checked `ZmExt2 <-> mod q` MAC2.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use bonsai_model::hadamard::{signed_fwht_f32, GROUP};
 use bonsai_model::{
@@ -60,8 +60,12 @@ use crate::http_node::STREAM_CRS;
 use crate::inference::{InferenceError, SecurityTier};
 use crate::stream_dispute::{
     produce_signed_stream_receipt, Dispute58CourtOutcome, PendingDispute58Evidence,
-    SignedStreamQueryAuth, SignedStreamReceipt, StreamModelCommitments, WorkerCourtStrategy,
-    SIGNED_QAUTH_WIRE_BYTES, SIGNED_STREAM_RECEIPT_WIRE_BYTES,
+    SignedStreamQueryAuth, SignedStreamReceipt, StreamModelCommitments, StreamWorkerDefense,
+    WorkerCourtStrategy, SIGNED_QAUTH_WIRE_BYTES, SIGNED_STREAM_RECEIPT_WIRE_BYTES,
+};
+use crate::stream_failover::{
+    AttemptOutcome, FailoverConfig, FailoverStats, GrieflessStreamWorkerPool, JudgementRecord,
+    PendingSlashOutbox, SketchSupply, StreamWorker, WorkerReply,
 };
 
 /// Dynamic bit-width of `Q_STREAM` (`54` or `58` depending on active modulus).
@@ -1704,66 +1708,62 @@ impl InProcessStreamReinsPireBackend {
         self.fault_injection = spec;
     }
 
-    /// Pre-setup `StreamServerLayer` + `DirectStreamSketch` for all `weights` using a memory-bounded
-    /// worker pool (parallel across matrices so all CPU cores stay saturated within tight RAM limits).
+    /// Pre-setup `StreamServerLayer` + `DirectStreamSketch` for all `weights` by batching every
+    /// block of every layer through `StreamServerLayer::setup_layers` (native `Z_q` slot engine)
+    /// under `dark-pouw`'s bounded resident memory budget.
     pub fn prepare_all_parallel(&mut self, weights: &[&BonsaiPtq1Weight]) -> Result<(), InferenceError> {
         self.cfg.validate()?;
         let t0 = Instant::now();
-        let missing: Vec<(u64, &BonsaiPtq1Weight)> = weights
-            .iter()
-            .filter(|w| !self.prepared.contains_key(&w.name))
-            .map(|&w| {
+        let mut seen = HashSet::new();
+        let mut missing: Vec<(u64, &BonsaiPtq1Weight)> = Vec::new();
+        for &w in weights {
+            if !self.prepared.contains_key(&w.name) && seen.insert(w.name.as_str()) {
                 let id = self.next_layer_id;
                 self.next_layer_id += 1;
-                (id, w)
-            })
-            .collect();
+                missing.push((id, w));
+            }
+        }
         if missing.is_empty() {
             return Ok(());
         }
         let params = self.cfg.stream_params();
         let crs = self.cfg.crs_seed;
         let max_rows = self.cfg.max_session_rows;
-        // Bound outer matrix concurrency so peak temporary scratch (4 * n^2 * 8 B per block) stays < 1 GiB.
-        let avail = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
-        let pool_threads = avail.min(24);
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(pool_threads)
-            .build()
-            .map_err(|e| engine_err(format!("rayon pool: {e}")))?;
 
-        let built: Result<Vec<(String, Arc<PreparedStreamLayer>)>, InferenceError> = pool.install(|| {
-            missing
-                .into_par_iter()
-                .map(|(layer_id, w)| {
-                    let iw = w.to_col_max_norm7_int_weight()?;
-                    let (server, mask_public) =
-                        StreamServerLayer::setup(&params, &crs, layer_id, &iw, max_rows)?;
-                    let sketch = DirectStreamSketch::build(
-                        &server.public,
-                        &iw,
-                        &SeedSource::OsEntropy,
-                    )?;
-                    Ok((
-                        w.name.clone(),
-                        Arc::new(PreparedStreamLayer {
-                            int_weight: iw,
-                            server,
-                            mask_public,
-                            sketch,
-                        }),
-                    ))
-                })
-                .collect()
-        });
-        for (name, layer) in built? {
-            self.prepared.insert(name, layer);
+        let int_weights: Result<Vec<(u64, String, IntWeight)>, InferenceError> = missing
+            .into_par_iter()
+            .map(|(layer_id, w)| {
+                let iw = w.to_col_max_norm7_int_weight()?;
+                Ok((layer_id, w.name.clone(), iw))
+            })
+            .collect();
+        let int_weights = int_weights?;
+
+        let layer_refs: Vec<(u64, &IntWeight)> = int_weights
+            .iter()
+            .map(|(layer_id, _, iw)| (*layer_id, iw))
+            .collect();
+        let setup_layers = StreamServerLayer::setup_layers(&params, &crs, &layer_refs, max_rows)?;
+
+        for ((_, name, iw), (server, mask_public)) in int_weights.into_iter().zip(setup_layers) {
+            let sketch = DirectStreamSketch::build(&server.public, &iw, &SeedSource::OsEntropy)?;
+            self.prepared.insert(
+                name,
+                Arc::new(PreparedStreamLayer {
+                    int_weight: iw,
+                    server,
+                    mask_public,
+                    sketch,
+                }),
+            );
         }
         self.stats.setup_ms += t0.elapsed().as_secs_f64() * 1e3;
         Ok(())
     }
 
-    /// Wavefront-prestage one fresh `StreamSession` across every prepared projection in parallel.
+    /// Wavefront-prestage one fresh `StreamSession` across every prepared projection in one batched
+    /// `StreamServerLayer::prestage_masks` pass (transforming the session key once and running all
+    /// blocks of all layers side by side under `dark-pouw`'s bounded resident memory budget).
     pub fn prestage_step_parallel(&mut self, rows: usize) -> Result<(), InferenceError> {
         self.cfg.validate()?;
         if self.prepared.is_empty() {
@@ -1786,30 +1786,23 @@ impl InProcessStreamReinsPireBackend {
         }
         let params = self.cfg.stream_params();
         let session = StreamSession::new(&params, &self.cfg.crs_seed, sess_rows, &SeedSource::OsEntropy)?;
-        let upload = session.upload().to_vec();
+        let upload = session.upload();
 
         let entries: Vec<(String, Arc<PreparedStreamLayer>)> = self
             .prepared
             .iter()
             .map(|(k, v)| (k.clone(), Arc::clone(v)))
             .collect();
-        let avail = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
-        let pool_threads = avail.min(24);
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(pool_threads)
-            .build()
-            .map_err(|e| engine_err(format!("rayon pool: {e}")))?;
-
-        let masks: Result<Vec<(String, PrestagedMask)>, InferenceError> = pool.install(|| {
-            entries
-                .into_par_iter()
-                .map(|(name, prep)| {
-                    let pre = prep.server.prestage_mask(&prep.int_weight, &upload)?;
-                    Ok((name, pre))
-                })
-                .collect()
-        });
-        let prestaged: HashMap<String, PrestagedMask> = masks?.into_iter().collect();
+        let layer_refs: Vec<(&StreamServerLayer, &IntWeight)> = entries
+            .iter()
+            .map(|(_, prep)| (&prep.server, &prep.int_weight))
+            .collect();
+        let masks = StreamServerLayer::prestage_masks(&layer_refs, upload)?;
+        let prestaged: HashMap<String, PrestagedMask> = entries
+            .into_iter()
+            .zip(masks)
+            .map(|((name, _), pre)| (name, pre))
+            .collect();
         self.active_step = Some(ActiveWavefrontStep {
             rows,
             n_limbs,
@@ -2624,6 +2617,70 @@ impl TcpDarkPouwWorkerBackend {
         }
         dpw_write_frame(&mut self.stream, DPW_MSG_SESSION, &payload)
     }
+
+    /// Pre-setup and register all `weights` in one batched `StreamServerLayer::setup_layers` pass
+    /// before issuing `DPW_MSG_REGISTER` frames on the TCP worker.
+    pub fn prepare_all_parallel(&mut self, weights: &[&BonsaiPtq1Weight]) -> Result<(), InferenceError> {
+        self.cfg.validate()?;
+        let t0 = Instant::now();
+        let mut seen = HashSet::new();
+        let mut missing: Vec<(u64, &BonsaiPtq1Weight)> = Vec::new();
+        for &w in weights {
+            if !self.registered.contains_key(&w.name) && seen.insert(w.name.as_str()) {
+                let gid = self.next_gid;
+                self.next_gid += 1;
+                missing.push((gid, w));
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let params = self.cfg.stream_params();
+        let crs = self.cfg.crs_seed;
+        let max_rows = self.cfg.max_session_rows;
+        let int_weights: Result<Vec<(u64, String, IntWeight)>, InferenceError> = missing
+            .into_par_iter()
+            .map(|(gid, w)| {
+                let iw = w.to_col_max_norm7_int_weight()?;
+                Ok((gid, w.name.clone(), iw))
+            })
+            .collect();
+        let int_weights = int_weights?;
+        let layer_refs: Vec<(u64, &IntWeight)> = int_weights
+            .iter()
+            .map(|(gid, _, iw)| (*gid, iw))
+            .collect();
+        let setup_layers = StreamServerLayer::setup_layers(&params, &crs, &layer_refs, max_rows)?;
+        for ((gid, name, iw), (server, mask_public)) in int_weights.into_iter().zip(setup_layers) {
+            let sketch = DirectStreamSketch::build(&server.public, &iw, &SeedSource::OsEntropy)?;
+            let _remote_setup_ms = self.send_register(gid, gid, &iw)?;
+            let w_digest = weight_digest_i8(&iw.w, iw.k, iw.n);
+            let group_manifest_root = compute_dpw_group_manifest_root(
+                gid,
+                &params,
+                &crs,
+                gid,
+                &iw.name,
+                iw.k,
+                iw.n,
+                &w_digest,
+            );
+            self.registered.insert(
+                name,
+                RegisteredTcpLayer {
+                    gid,
+                    layer_id: gid,
+                    col_scale: iw.col_scale,
+                    public: server.public,
+                    mask_public,
+                    sketch,
+                    group_manifest_root,
+                },
+            );
+        }
+        self.stats.setup_ms += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(())
+    }
 }
 
 impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
@@ -2903,6 +2960,1049 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
         self.stats.total_limbs += n_limbs;
         self.stats.sk_reads += reads;
         self.stats.verified_receipts += 1;
+        self.stats.infer_ms += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(out)
+    }
+
+    fn stats(&self) -> BonsaiProjStats {
+        self.stats
+    }
+}
+
+// -----------------------------------------------------------------------------------------------
+// Griefless Multi-Worker Failover (`GrieflessStreamWorkerPool` <-> `BonsaiProjectionBackend`)
+// -----------------------------------------------------------------------------------------------
+
+/// Layer-registration hook extending [`StreamWorker`] for workers managed by
+/// [`GrieflessBonsaiBackend`]. Workers that load model layers out-of-band can rely on the default
+/// no-op; [`TcpDarkPouwStreamWorker`] sends `DPW_MSG_REGISTER` and [`InProcessBonsaiStreamWorker`]
+/// prepares all layers in one batched `StreamServerLayer::setup_layers` pass.
+pub trait BonsaiStreamWorker: StreamWorker {
+    fn register_layers(
+        &self,
+        params: &StreamParams,
+        crs: &Digest,
+        max_rows: usize,
+        layers: &[(u64, &StreamLayerParams, &IntWeight)],
+    ) -> Result<(), InferenceError> {
+        let _ = (params, crs, max_rows, layers);
+        Ok(())
+    }
+}
+
+struct StreamWorkerArcAdapter<W: StreamWorker + ?Sized>(Arc<W>);
+
+impl<W: StreamWorker + ?Sized> StreamWorker for StreamWorkerArcAdapter<W> {
+    fn worker_key(&self) -> [u8; 32] {
+        self.0.worker_key()
+    }
+
+    fn stage(&self, session_id: u64, upload: &[KskUpload]) -> Result<(), String> {
+        self.0.stage(session_id, upload)
+    }
+
+    fn query(
+        &self,
+        session_id: u64,
+        query: &StreamQuery,
+        auth: &SignedStreamQueryAuth,
+    ) -> Result<WorkerReply, String> {
+        self.0.query(session_id, query, auth)
+    }
+
+    fn drop_session(&self, session_id: u64) {
+        self.0.drop_session(session_id)
+    }
+}
+
+struct RegisteredTcpPoolLayer {
+    gid: u64,
+    layer_id: u64,
+    public: StreamLayerParams,
+    group_manifest_root: [u8; 32],
+}
+
+struct TcpStreamWorkerConn {
+    stream: TcpStream,
+    layers: HashMap<u64, RegisteredTcpPoolLayer>,
+    last_receipt_seq: u64,
+}
+
+/// Thread-safe `DPW1` TCP [`StreamWorker`] driving a remote `llama-dark-pouw-worker` inside a
+/// [`GrieflessStreamWorkerPool`].
+///
+/// Enforces pinned Ed25519 identity at `DPW_MSG_HELLO`, sends `DPW_MSG_STREAM_QUERY_AUTH` before
+/// every `DPW_MSG_STREAM_QUERY`, verifies both the strict monotonic `WorkerReceipt` and the
+/// trailing `296 B` `SignedStreamReceipt`, and respects socket deadlines so hung remote workers
+/// fail over cleanly without leaking threads.
+pub struct TcpDarkPouwStreamWorker {
+    pub cfg: BonsaiRunConfig,
+    pub worker_info: DpwWorkerInfo,
+    expected_manifest_root: Option<[u8; 32]>,
+    conn: Mutex<TcpStreamWorkerConn>,
+}
+
+impl TcpDarkPouwStreamWorker {
+    /// Connect to a remote `DPW1` worker (`host:port`), verify its pinned Ed25519 verifying key
+    /// (and optional global `manifest_root`), and apply optional socket read/write timeouts.
+    pub fn connect_pinned(
+        addr: &str,
+        cfg: BonsaiRunConfig,
+        expected_worker_pubkey: [u8; 32],
+        expected_manifest_root: Option<[u8; 32]>,
+        io_timeout: Option<Duration>,
+    ) -> Result<Arc<Self>, InferenceError> {
+        cfg.validate()?;
+        let mut stream = TcpStream::connect(addr)?;
+        let _ = stream.set_nodelay(true);
+        if let Some(t) = io_timeout {
+            let _ = stream.set_read_timeout(Some(t));
+            let _ = stream.set_write_timeout(Some(t));
+        }
+
+        let hello_payload = DPW_WIRE_VERSION.to_le_bytes();
+        dpw_write_frame(&mut stream, DPW_MSG_HELLO, &hello_payload)?;
+        let (rtype, reply) = dpw_read_frame(&mut stream)?;
+        if rtype == DPW_MSG_ERROR {
+            let mut off = 0;
+            let msg = dpw_read_str(&reply, &mut off).unwrap_or_else(|_| "worker error".into());
+            return Err(engine_err(format!("DPW1 HELLO refused ({addr}): {msg}")));
+        }
+        if rtype != DPW_MSG_OK {
+            return Err(engine_err(format!("DPW1 unexpected HELLO reply type {rtype} ({addr})")));
+        }
+        let mut off = 0usize;
+        let backend = dpw_read_str(&reply, &mut off)?;
+        if off + 64 > reply.len() {
+            return Err(engine_err("DPW1 truncated HELLO identity payload"));
+        }
+        let worker_pubkey: [u8; 32] = reply[off..off + 32].try_into().unwrap();
+        off += 32;
+        let manifest_root: [u8; 32] = reply[off..off + 32].try_into().unwrap();
+        if worker_pubkey != expected_worker_pubkey {
+            return Err(engine_err(format!(
+                "DPW1 worker Ed25519 pubkey mismatch against pinned key ({addr})"
+            )));
+        }
+        if let Some(pin_root) = expected_manifest_root {
+            if manifest_root != pin_root {
+                return Err(engine_err(format!(
+                    "DPW1 worker manifest_root mismatch against client-pinned root ({addr})"
+                )));
+            }
+        }
+        Ok(Arc::new(Self {
+            cfg,
+            worker_info: DpwWorkerInfo {
+                backend,
+                worker_pubkey,
+                manifest_root,
+            },
+            expected_manifest_root,
+            conn: Mutex::new(TcpStreamWorkerConn {
+                stream,
+                layers: HashMap::new(),
+                last_receipt_seq: 0,
+            }),
+        }))
+    }
+}
+
+impl BonsaiStreamWorker for TcpDarkPouwStreamWorker {
+    fn register_layers(
+        &self,
+        params: &StreamParams,
+        crs: &Digest,
+        _max_rows: usize,
+        layers: &[(u64, &StreamLayerParams, &IntWeight)],
+    ) -> Result<(), InferenceError> {
+        let mut guard = self.conn.lock().map_err(|_| engine_err("TCP worker mutex poisoned"))?;
+        for &(layer_id, lp, iw) in layers {
+            if guard.layers.contains_key(&layer_id) {
+                continue;
+            }
+            let gid = layer_id;
+            let w_digest = weight_digest_i8(&iw.w, iw.k, iw.n);
+            let mut payload = Vec::with_capacity(128 + iw.name.len());
+            payload.push(DPW_SCHEME_STREAM);
+            payload.extend_from_slice(&gid.to_le_bytes());
+            payload.extend_from_slice(&127u32.to_le_bytes()); // L = 127
+            payload.extend_from_slice(crs);
+            payload.extend_from_slice(&(params.n as u32).to_le_bytes());
+            payload.extend_from_slice(&0u32.to_le_bytes()); // d = 0 for stream
+            payload.extend_from_slice(&params.z_bits.to_le_bytes());
+            payload.extend_from_slice(&(params.ell as u32).to_le_bytes());
+            payload.push(u8::from(params.is_production()));
+            payload.extend_from_slice(&1u32.to_le_bytes()); // chunks = 1
+            payload.extend_from_slice(&layer_id.to_le_bytes());
+            payload.extend_from_slice(&1u32.to_le_bytes()); // members = 1
+            dpw_put_str(&mut payload, &iw.name);
+            payload.extend_from_slice(&(iw.k as u64).to_le_bytes());
+            payload.extend_from_slice(&(iw.n as u64).to_le_bytes());
+            payload.extend_from_slice(&1u32.to_le_bytes()); // gain = 1
+            payload.extend_from_slice(&w_digest);
+
+            dpw_write_frame(&mut guard.stream, DPW_MSG_REGISTER, &payload)?;
+            let (rtype, reply) = dpw_read_frame(&mut guard.stream)?;
+            if rtype == DPW_MSG_ERROR {
+                let mut off = 0;
+                let msg = dpw_read_str(&reply, &mut off).unwrap_or_else(|_| "register error".into());
+                return Err(engine_err(format!("DPW1 REGISTER {} failed: {msg}", iw.name)));
+            }
+            if rtype != DPW_MSG_OK || reply.len() < 8 {
+                return Err(engine_err("DPW1 malformed REGISTER reply"));
+            }
+            let group_manifest_root = compute_dpw_group_manifest_root(
+                gid,
+                params,
+                crs,
+                layer_id,
+                &iw.name,
+                iw.k,
+                iw.n,
+                &w_digest,
+            );
+            guard.layers.insert(
+                layer_id,
+                RegisteredTcpPoolLayer {
+                    gid,
+                    layer_id,
+                    public: *lp,
+                    group_manifest_root,
+                },
+            );
+        }
+        Ok(())
+    }
+}
+
+impl StreamWorker for TcpDarkPouwStreamWorker {
+    fn worker_key(&self) -> [u8; 32] {
+        self.worker_info.worker_pubkey
+    }
+
+    fn stage(&self, session_id: u64, upload: &[KskUpload]) -> Result<(), String> {
+        let params = self.cfg.stream_params();
+        let q_bits = stream_q_bits();
+        let upload_bytes = upload.len() * params.upload_bytes_per_row();
+        let mut payload = Vec::with_capacity(64 + upload_bytes);
+        payload.extend_from_slice(&session_id.to_le_bytes());
+        payload.extend_from_slice(&(params.n as u32).to_le_bytes());
+        payload.extend_from_slice(&params.z_bits.to_le_bytes());
+        payload.extend_from_slice(&(params.ell as u32).to_le_bytes());
+        payload.push(u8::from(params.is_production()));
+        payload.extend_from_slice(&self.cfg.crs_seed);
+        payload.extend_from_slice(&(upload.len() as u32).to_le_bytes());
+        for ksk in upload {
+            let mut flat = Vec::with_capacity(params.ell * params.n);
+            for poly in &ksk.b {
+                flat.extend_from_slice(poly);
+            }
+            payload.extend_from_slice(&pack_bits(&flat, q_bits));
+        }
+        let mut guard = self.conn.lock().map_err(|_| "TCP worker mutex poisoned".to_string())?;
+        dpw_write_frame(&mut guard.stream, DPW_MSG_SESSION, &payload).map_err(|e| e.to_string())
+    }
+
+    fn query(
+        &self,
+        session_id: u64,
+        query: &StreamQuery,
+        auth: &SignedStreamQueryAuth,
+    ) -> Result<WorkerReply, String> {
+        let mut guard = self.conn.lock().map_err(|_| "TCP worker mutex poisoned".to_string())?;
+        let (gid, layer_id, lp, group_manifest_root) = {
+            let reg = guard
+                .layers
+                .get(&query.layer)
+                .ok_or_else(|| format!("DPW1 layer {} not registered on worker", query.layer))?;
+            (reg.gid, reg.layer_id, reg.public, reg.group_manifest_root)
+        };
+        let auth_wire = auth.to_bytes();
+        debug_assert_eq!(auth_wire.len(), SIGNED_QAUTH_WIRE_BYTES);
+        dpw_write_frame(&mut guard.stream, DPW_MSG_STREAM_QUERY_AUTH, &auth_wire)
+            .map_err(|e| e.to_string())?;
+
+        let q_bits = stream_q_bits();
+        let b_mod_q: Vec<u64> = query.b.iter().map(|&v| res_q_stream(i128::from(v))).collect();
+        let mut q_payload = Vec::with_capacity(20 + (b_mod_q.len() * q_bits as usize).div_ceil(8));
+        q_payload.extend_from_slice(&session_id.to_le_bytes());
+        q_payload.extend_from_slice(&gid.to_le_bytes());
+        q_payload.extend_from_slice(&(query.rows as u32).to_le_bytes());
+        q_payload.extend_from_slice(&pack_bits(&b_mod_q, q_bits));
+        let query_sha256: [u8; 32] = Sha256::digest(&q_payload).into();
+
+        dpw_write_frame(&mut guard.stream, DPW_MSG_STREAM_QUERY, &q_payload)
+            .map_err(|e| e.to_string())?;
+        let (rtype, reply) = dpw_read_frame(&mut guard.stream).map_err(|e| e.to_string())?;
+        if rtype == DPW_MSG_ERROR {
+            let mut off = 0;
+            let msg = dpw_read_str(&reply, &mut off).unwrap_or_else(|_| "query error".into());
+            return Err(format!("DPW1 STREAM_QUERY failed: {msg}"));
+        }
+        if rtype != DPW_MSG_OK {
+            return Err(format!("DPW1 unexpected STREAM_QUERY reply {rtype}"));
+        }
+
+        let blocks = lp.blocks();
+        let padded_cols = blocks * lp.params.n;
+        let bs_count = query.rows * padded_cols;
+        let bs_bytes = (bs_count * q_bits as usize).div_ceil(8);
+        let base_expected_len = 24 + bs_bytes + WORKER_RECEIPT_WIRE_BYTES;
+        let expected_len = base_expected_len + SIGNED_STREAM_RECEIPT_WIRE_BYTES;
+        if reply.len() != expected_len {
+            return Err(format!(
+                "DPW1 reply length {} != expected {expected_len}",
+                reply.len()
+            ));
+        }
+
+        let b_star_raw = &reply[24..24 + bs_bytes];
+        let b_star_sha256: [u8; 32] = Sha256::digest(b_star_raw).into();
+        let receipt = WorkerReceipt::from_bytes(&reply[24 + bs_bytes..base_expected_len])
+            .ok_or_else(|| "DPW1 malformed WorkerReceipt".to_string())?;
+        if !receipt.verify_strict() {
+            return Err("DPW1 WorkerReceipt signature invalid".into());
+        }
+        if receipt.worker_pubkey != self.worker_info.worker_pubkey
+            || receipt.layer_idx != layer_id
+            || receipt.query_sha256 != query_sha256
+            || receipt.b_star_sha256 != b_star_sha256
+        {
+            return Err("DPW1 WorkerReceipt binding mismatch".into());
+        }
+        let expected_mroot = self.expected_manifest_root.unwrap_or(group_manifest_root);
+        if receipt.manifest_root != expected_mroot {
+            return Err("DPW1 WorkerReceipt manifest_root mismatch".into());
+        }
+        if receipt.seq <= guard.last_receipt_seq {
+            return Err("DPW1 WorkerReceipt sequence number is not strictly monotonic".into());
+        }
+
+        let bs_padded = unpack_bits(b_star_raw, q_bits, bs_count)
+            .ok_or_else(|| "DPW1 failed to unpack b*".to_string())?;
+        let mut b_star_live = Vec::with_capacity(query.rows * lp.n_cols);
+        for r in 0..query.rows {
+            b_star_live.extend_from_slice(&bs_padded[r * padded_cols..r * padded_cols + lp.n_cols]);
+        }
+        let signed_stream = SignedStreamReceipt::from_bytes(&reply[base_expected_len..])
+            .ok_or_else(|| "DPW1 malformed trailing SignedStreamReceipt".to_string())?;
+        guard.last_receipt_seq = receipt.seq;
+
+        let resp = StreamResponse {
+            rows: query.rows,
+            n_cols: lp.n_cols,
+            b_star: b_star_live,
+            y_root: signed_stream.receipt.y_root,
+        };
+        Ok(WorkerReply {
+            resp,
+            receipt: signed_stream,
+        })
+    }
+
+    fn drop_session(&self, _session_id: u64) {}
+}
+
+/// Test-only worker fault mode for [`InProcessBonsaiStreamWorker`].
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub enum InProcessPoolFaultMode {
+    /// Case B matmul fraud: corrupts `Y[row, col] += delta` and `b*[row, col] += delta` before signing.
+    CorruptY { row: usize, col: usize, delta: u64 },
+    /// Case A packing fraud: commits honest `Y`, corrupts `b*[row, col] += delta` before signing.
+    CorruptBStarPacking { row: usize, col: usize, delta: u64 },
+    /// Signs honest `b*`, then tampers `b*[0]` post-signature so receipt verification fails pre-sketch.
+    ForgedReceipt,
+    /// Delays answering by `Duration` to exercise pool hedging or hard-deadline quarantine.
+    Straggle(Duration),
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub struct InProcessPoolFault {
+    pub target_weight: Option<String>,
+    pub target_query_1based: Option<usize>,
+    pub mode: InProcessPoolFaultMode,
+}
+
+#[cfg(test)]
+impl InProcessPoolFault {
+    fn matches(&self, weight_name: &str, query_1based: usize) -> bool {
+        let w_ok = self.target_weight.as_deref().is_none_or(|t| t == weight_name);
+        let q_ok = self.target_query_1based.is_none_or(|q| q == query_1based);
+        w_ok && q_ok
+    }
+}
+
+struct InProcessStagedSession {
+    upload: Vec<KskUpload>,
+    prestaged: HashMap<u64, PrestagedMask>,
+}
+
+/// In-process [`StreamWorker`] backed by batched `StreamServerLayer::setup_layers` and
+/// `StreamServerLayer::prestage_masks`, producing canonical signed `DRGCHN/SRCPT/v1` receipts and
+/// retaining [`StreamWorkerDefense`] state for full `Dispute58` adjudication.
+pub struct InProcessBonsaiStreamWorker {
+    sk: SigningKey,
+    model_id: u64,
+    layers: Mutex<HashMap<u64, (StreamServerLayer, IntWeight)>>,
+    staged: Mutex<HashMap<u64, InProcessStagedSession>>,
+    defenses: Mutex<HashMap<u64, StreamWorkerDefense>>,
+    #[cfg(test)]
+    query_count: Mutex<usize>,
+    #[cfg(test)]
+    fault: Mutex<Option<InProcessPoolFault>>,
+}
+
+impl InProcessBonsaiStreamWorker {
+    pub fn new(sk: SigningKey, model_id: u64) -> Arc<Self> {
+        Arc::new(Self {
+            sk,
+            model_id,
+            layers: Mutex::new(HashMap::new()),
+            staged: Mutex::new(HashMap::new()),
+            defenses: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            query_count: Mutex::new(0),
+            #[cfg(test)]
+            fault: Mutex::new(None),
+        })
+    }
+
+    /// Take the retained [`StreamWorkerDefense`] for a prior `auth.seq` (for Dispute58 court tests).
+    pub fn take_defense(&self, seq: u64) -> Option<StreamWorkerDefense> {
+        self.defenses.lock().ok()?.remove(&seq)
+    }
+
+    #[cfg(test)]
+    pub fn set_fault_for_test(&self, fault: Option<InProcessPoolFault>) {
+        *self.fault.lock().unwrap() = fault;
+    }
+}
+
+impl BonsaiStreamWorker for InProcessBonsaiStreamWorker {
+    fn register_layers(
+        &self,
+        params: &StreamParams,
+        crs: &Digest,
+        max_rows: usize,
+        layers: &[(u64, &StreamLayerParams, &IntWeight)],
+    ) -> Result<(), InferenceError> {
+        let mut guard = self.layers.lock().map_err(|_| engine_err("worker layer mutex poisoned"))?;
+        let missing: Vec<(u64, &IntWeight)> = layers
+            .iter()
+            .filter(|(id, _, _)| !guard.contains_key(id))
+            .map(|&(id, _, iw)| (id, iw))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let built = StreamServerLayer::setup_layers(params, crs, &missing, max_rows)?;
+        for ((layer_id, iw), (server, _mask)) in missing.into_iter().zip(built) {
+            guard.insert(layer_id, (server, iw.clone()));
+        }
+        Ok(())
+    }
+}
+
+impl StreamWorker for InProcessBonsaiStreamWorker {
+    fn worker_key(&self) -> [u8; 32] {
+        self.sk.verifying_key().to_bytes()
+    }
+
+    fn stage(&self, session_id: u64, upload: &[KskUpload]) -> Result<(), String> {
+        let guard = self.layers.lock().map_err(|_| "worker layer mutex poisoned".to_string())?;
+        let mut ordered: Vec<(u64, &StreamServerLayer, &IntWeight)> = guard
+            .iter()
+            .map(|(&id, (srv, iw))| (id, srv, iw))
+            .collect();
+        ordered.sort_by_key(|(id, _, _)| *id);
+        let prestaged = if ordered.is_empty() {
+            HashMap::new()
+        } else {
+            let refs: Vec<(&StreamServerLayer, &IntWeight)> =
+                ordered.iter().map(|(_, srv, iw)| (*srv, *iw)).collect();
+            let masks = StreamServerLayer::prestage_masks(&refs, upload)
+                .map_err(|e| format!("prestage_masks: {e:?}"))?;
+            ordered
+                .into_iter()
+                .zip(masks)
+                .map(|((id, _, _), pre)| (id, pre))
+                .collect()
+        };
+        drop(guard);
+        let mut st = self.staged.lock().map_err(|_| "worker staged mutex poisoned".to_string())?;
+        st.insert(
+            session_id,
+            InProcessStagedSession {
+                upload: upload.to_vec(),
+                prestaged,
+            },
+        );
+        Ok(())
+    }
+
+    fn query(
+        &self,
+        session_id: u64,
+        query: &StreamQuery,
+        auth: &SignedStreamQueryAuth,
+    ) -> Result<WorkerReply, String> {
+        if !auth.verify() {
+            return Err("invalid client QAUTH signature".into());
+        }
+        let layers = self.layers.lock().map_err(|_| "worker layer mutex poisoned".to_string())?;
+        let (server, iw) = layers
+            .get(&query.layer)
+            .ok_or_else(|| format!("unknown layer {}", query.layer))?;
+        let weight_name = iw.name.clone();
+
+        #[cfg(test)]
+        let active_fault = {
+            let mut qc = self.query_count.lock().unwrap();
+            *qc += 1;
+            let qidx = *qc;
+            self.fault
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|f| f.matches(&weight_name, qidx))
+                .map(|f| f.mode.clone())
+        };
+        #[cfg(not(test))]
+        let _ = &weight_name;
+
+        #[cfg(test)]
+        if let Some(InProcessPoolFaultMode::Straggle(d)) = active_fault {
+            drop(layers);
+            std::thread::sleep(d);
+            return self.query_after_sleep(session_id, query, auth);
+        }
+
+        let staged = self.staged.lock().map_err(|_| "worker staged mutex poisoned".to_string())?;
+        let sess = staged
+            .get(&session_id)
+            .ok_or_else(|| format!("unknown session {session_id}"))?;
+        let (mut resp, scan) = match sess.prestaged.get(&query.layer) {
+            Some(pre) => server
+                .apply_prestaged_scan(iw, query, pre)
+                .ok_or_else(|| "apply_prestaged_scan refused query".to_string())?,
+            None => {
+                let (r, rec, _) = server
+                    .respond(iw, query, &sess.upload)
+                    .ok_or_else(|| "StreamServerLayer::respond refused query".to_string())?;
+                (r, rec)
+            }
+        };
+        #[allow(unused_mut)]
+        let mut y_vals = scan.y().to_vec();
+
+        #[cfg(test)]
+        if let Some(ref mode) = active_fault {
+            use dreggference_wire::col_dispute::dispute58::addq58;
+            match *mode {
+                InProcessPoolFaultMode::CorruptY { row, col, delta } => {
+                    let r = row % resp.rows;
+                    let c = col % resp.n_cols;
+                    let idx = r * resp.n_cols + c;
+                    resp.b_star[idx] = addq58(resp.b_star[idx], delta % Q_STREAM);
+                    y_vals[idx] = addq58(y_vals[idx], delta % Q_STREAM);
+                }
+                InProcessPoolFaultMode::CorruptBStarPacking { row, col, delta } => {
+                    let r = row % resp.rows;
+                    let c = col % resp.n_cols;
+                    let idx = r * resp.n_cols + c;
+                    resp.b_star[idx] = addq58(resp.b_star[idx], delta % Q_STREAM);
+                }
+                InProcessPoolFaultMode::ForgedReceipt | InProcessPoolFaultMode::Straggle(_) => {}
+            }
+        }
+
+        let (receipt, defense) = produce_signed_stream_receipt(
+            auth.channel,
+            self.model_id,
+            query.layer as u32,
+            auth.seq,
+            auth.min_slot,
+            auth.fee,
+            query,
+            &sess.upload,
+            &resp,
+            &y_vals,
+            &self.sk,
+        )?;
+        resp.y_root = receipt.receipt.y_root;
+
+        #[cfg(test)]
+        if let Some(InProcessPoolFaultMode::ForgedReceipt) = active_fault {
+            use dreggference_wire::col_dispute::dispute58::addq58;
+            if !resp.b_star.is_empty() {
+                resp.b_star[0] = addq58(resp.b_star[0], 1);
+            }
+        }
+
+        drop(staged);
+        drop(layers);
+        self.defenses
+            .lock()
+            .map_err(|_| "worker defenses mutex poisoned".to_string())?
+            .insert(auth.seq, defense);
+        Ok(WorkerReply { resp, receipt })
+    }
+
+    fn drop_session(&self, session_id: u64) {
+        if let Ok(mut st) = self.staged.lock() {
+            st.remove(&session_id);
+        }
+    }
+}
+
+#[cfg(test)]
+impl InProcessBonsaiStreamWorker {
+    fn query_after_sleep(
+        &self,
+        session_id: u64,
+        query: &StreamQuery,
+        auth: &SignedStreamQueryAuth,
+    ) -> Result<WorkerReply, String> {
+        let layers = self.layers.lock().map_err(|_| "worker layer mutex poisoned".to_string())?;
+        let (server, iw) = layers
+            .get(&query.layer)
+            .ok_or_else(|| format!("unknown layer {}", query.layer))?;
+        let staged = self.staged.lock().map_err(|_| "worker staged mutex poisoned".to_string())?;
+        let sess = staged
+            .get(&session_id)
+            .ok_or_else(|| format!("unknown session {session_id}"))?;
+        let (mut resp, scan) = match sess.prestaged.get(&query.layer) {
+            Some(pre) => server
+                .apply_prestaged_scan(iw, query, pre)
+                .ok_or_else(|| "apply_prestaged_scan refused query".to_string())?,
+            None => {
+                let (r, rec, _) = server
+                    .respond(iw, query, &sess.upload)
+                    .ok_or_else(|| "StreamServerLayer::respond refused query".to_string())?;
+                (r, rec)
+            }
+        };
+        let (receipt, defense) = produce_signed_stream_receipt(
+            auth.channel,
+            self.model_id,
+            query.layer as u32,
+            auth.seq,
+            auth.min_slot,
+            auth.fee,
+            query,
+            &sess.upload,
+            &resp,
+            scan.y(),
+            &self.sk,
+        )?;
+        resp.y_root = receipt.receipt.y_root;
+        drop(staged);
+        drop(layers);
+        self.defenses
+            .lock()
+            .map_err(|_| "worker defenses mutex poisoned".to_string())?
+            .insert(auth.seq, defense);
+        Ok(WorkerReply { resp, receipt })
+    }
+}
+
+struct BonsaiSketchSupplyState {
+    preloaded: BTreeMap<u64, Vec<DirectStreamSketch>>,
+    weights: BTreeMap<u64, IntWeight>,
+    on_demand: bool,
+}
+
+/// [`SketchSupply`] serving preloaded sketches first and (when enabled) minting fresh independent
+/// replacement sketches from public `IntWeight`s via OS entropy whenever a prior sketch retires.
+pub struct BonsaiSketchSupply {
+    state: Arc<Mutex<BonsaiSketchSupplyState>>,
+}
+
+impl SketchSupply for BonsaiSketchSupply {
+    fn fresh_sketch(&mut self, lp: &StreamLayerParams) -> Result<DirectStreamSketch, String> {
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| "BonsaiSketchSupply mutex poisoned".to_string())?;
+        if let Some(sk) = st.preloaded.get_mut(&lp.layer).and_then(Vec::pop) {
+            return Ok(sk);
+        }
+        if !st.on_demand {
+            return Err(format!("sketch stock for layer {} is exhausted", lp.layer));
+        }
+        let iw = st
+            .weights
+            .get(&lp.layer)
+            .cloned()
+            .ok_or_else(|| format!("no registered public weight for layer {}", lp.layer))?;
+        drop(st);
+        DirectStreamSketch::build(lp, &iw, &SeedSource::OsEntropy)
+            .map_err(|e| format!("DirectStreamSketch::build(layer={}): {e:?}", lp.layer))
+    }
+}
+
+struct PreparedPoolBonsaiLayer {
+    layer_id: u64,
+    public: StreamLayerParams,
+    col_scale: Vec<f32>,
+}
+
+/// First-class [`BonsaiProjectionBackend`] driven by [`GrieflessStreamWorkerPool`].
+///
+/// Combines batched `StreamServerLayer::setup_layers` / `prestage_masks` with
+/// griefless primary + standby failover:
+/// - Warm spare sessions are prestaged across live workers in [`BonsaiProjectionBackend::begin_step`];
+/// - A primary fault (Case B `Y` fraud, Case A `b*` packing fraud, forged receipt, or deadline
+///   timeout) transparently fails over to the next live standby under a fresh `StreamSession` +
+///   `QAUTH` with **0 user-visible aborts** and `rejected_sk_reads == 0`;
+/// - Suspended primaries are judged between tokens via [`Self::judge`] (invoked automatically at
+///   the start of each subsequent step and callable explicitly after generation), populating
+///   [`PendingSlashOutbox`] with court-admissible [`crate::stream_failover::SlashEvidence`] /
+///   [`crate::stream_failover::Dispute58Bundle`] against any cheating worker.
+pub struct GrieflessBonsaiBackend<W: BonsaiStreamWorker + ?Sized + 'static = dyn BonsaiStreamWorker> {
+    pub cfg: BonsaiRunConfig,
+    pool: GrieflessStreamWorkerPool,
+    workers: Vec<Arc<W>>,
+    sketch_state: Arc<Mutex<BonsaiSketchSupplyState>>,
+    layers: HashMap<String, PreparedPoolBonsaiLayer>,
+    layer_names: HashMap<u64, String>,
+    commitments: HashMap<String, Arc<StreamModelCommitments>>,
+    next_layer_id: u64,
+    active_step: Option<(usize, usize)>,
+    current_slot: u64,
+    stats: BonsaiProjStats,
+}
+
+impl<W: BonsaiStreamWorker + ?Sized + 'static> GrieflessBonsaiBackend<W> {
+    /// Construct a griefless multi-worker Bonsai backend from an ordered worker roster
+    /// (`workers[0]` is primary, `workers[1..]` are standbys).
+    pub fn new(
+        cfg: BonsaiRunConfig,
+        failover_cfg: FailoverConfig,
+        client_sk: SigningKey,
+        workers: Vec<Arc<W>>,
+        current_slot: u64,
+    ) -> Result<Self, InferenceError> {
+        cfg.validate()?;
+        if workers.is_empty() {
+            return Err(engine_err("GrieflessBonsaiBackend requires at least 1 worker"));
+        }
+        let sketch_state = Arc::new(Mutex::new(BonsaiSketchSupplyState {
+            preloaded: BTreeMap::new(),
+            weights: BTreeMap::new(),
+            on_demand: true,
+        }));
+        let supply = Box::new(BonsaiSketchSupply {
+            state: Arc::clone(&sketch_state),
+        });
+        let dyn_workers: Vec<Arc<dyn StreamWorker>> = workers
+            .iter()
+            .map(|w| Arc::new(StreamWorkerArcAdapter(Arc::clone(w))) as Arc<dyn StreamWorker>)
+            .collect();
+        let pool = GrieflessStreamWorkerPool::new(failover_cfg, client_sk, dyn_workers, supply);
+        Ok(Self {
+            cfg,
+            pool,
+            workers,
+            sketch_state,
+            layers: HashMap::new(),
+            layer_names: HashMap::new(),
+            commitments: HashMap::new(),
+            next_layer_id: 1,
+            active_step: None,
+            current_slot,
+            stats: BonsaiProjStats::default(),
+        })
+    }
+
+    /// Pre-setup all `weights` in one batched `StreamServerLayer::setup_layers` pass, register
+    /// every layer across all pool workers, seed initial sketches, and attach lazy `Dispute58`
+    /// commitment builders to [`GrieflessStreamWorkerPool`].
+    pub fn prepare_all_parallel(&mut self, weights: &[&BonsaiPtq1Weight]) -> Result<(), InferenceError> {
+        self.cfg.validate()?;
+        let t0 = Instant::now();
+        let mut seen = HashSet::new();
+        let mut missing: Vec<(u64, &BonsaiPtq1Weight)> = Vec::new();
+        for &w in weights {
+            if !self.layers.contains_key(&w.name) && seen.insert(w.name.as_str()) {
+                let id = self.next_layer_id;
+                self.next_layer_id += 1;
+                missing.push((id, w));
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let params = self.cfg.stream_params();
+        let crs = self.cfg.crs_seed;
+        let max_rows = self.cfg.max_session_rows;
+
+        let transcoded: Result<Vec<(u64, &BonsaiPtq1Weight, IntWeight)>, InferenceError> = missing
+            .into_par_iter()
+            .map(|(layer_id, w)| {
+                let iw = w.to_col_max_norm7_int_weight()?;
+                Ok((layer_id, w, iw))
+            })
+            .collect();
+        let transcoded = transcoded?;
+
+        let setup_refs: Vec<(u64, &IntWeight)> = transcoded
+            .iter()
+            .map(|(layer_id, _, iw)| (*layer_id, iw))
+            .collect();
+        let setup_out = StreamServerLayer::setup_layers(&params, &crs, &setup_refs, max_rows)?;
+
+        let reg_refs: Vec<(u64, &StreamLayerParams, &IntWeight)> = transcoded
+            .iter()
+            .zip(setup_out.iter())
+            .map(|((layer_id, _, iw), (server, _))| (*layer_id, &server.public, iw))
+            .collect();
+        for worker in &self.workers {
+            worker.register_layers(&params, &crs, max_rows, &reg_refs)?;
+        }
+
+        let mut sk_guard = self
+            .sketch_state
+            .lock()
+            .map_err(|_| engine_err("BonsaiSketchSupply mutex poisoned"))?;
+        for ((layer_id, w, iw), (server, mask_public)) in transcoded.into_iter().zip(setup_out) {
+            let lp = server.public;
+            let initial_sketch = DirectStreamSketch::build(&lp, &iw, &SeedSource::OsEntropy)?;
+            sk_guard.preloaded.entry(layer_id).or_default().push(initial_sketch);
+            sk_guard.weights.insert(layer_id, iw.clone());
+
+            let raw_blocks = w.raw_blocks.clone();
+            let (dim_k, dim_n) = (w.k, w.n);
+            let iw_for_commit = iw.clone();
+            self.pool.add_layer_lazy(lp, mask_public, move || {
+                let commits = StreamModelCommitments::from_bonsai_ptq1(
+                    &raw_blocks,
+                    dim_k,
+                    dim_n,
+                    &iw_for_commit,
+                    &params,
+                    &crs,
+                    layer_id,
+                )?;
+                Ok(Arc::new(commits))
+            });
+
+            self.layer_names.insert(layer_id, w.name.clone());
+            self.layers.insert(
+                w.name.clone(),
+                PreparedPoolBonsaiLayer {
+                    layer_id,
+                    public: lp,
+                    col_scale: iw.col_scale,
+                },
+            );
+        }
+        drop(sk_guard);
+
+        self.stats.setup_ms += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(())
+    }
+
+    /// Judge all suspended workers against the public `Dispute58` commitments, quarantining
+    /// convicted liars and populating [`Self::outbox`].
+    pub fn judge(&mut self) -> Result<Vec<JudgementRecord>, InferenceError> {
+        self.pool
+            .judge()
+            .map_err(|e| engine_err(format!("GrieflessStreamWorkerPool::judge: {e}")))
+    }
+
+    /// Build (and cache) canonical 2-level `Dispute58` `(W, H'_W)` commitments for `weight`,
+    /// ready for [`crate::stream_failover::SlashEvidence::package`] -> `Dispute58Bundle`.
+    pub fn commitments_for(
+        &mut self,
+        weight: &BonsaiPtq1Weight,
+    ) -> Result<Arc<StreamModelCommitments>, InferenceError> {
+        self.prepare_weight(weight)?;
+        if let Some(c) = self.commitments.get(&weight.name) {
+            return Ok(Arc::clone(c));
+        }
+        let layer_id = self.layers.get(&weight.name).expect("prepared").layer_id;
+        let iw = weight.to_col_max_norm7_int_weight()?;
+        let params = self.cfg.stream_params();
+        let commits = StreamModelCommitments::from_bonsai_ptq1(
+            &weight.raw_blocks,
+            weight.k,
+            weight.n,
+            &iw,
+            &params,
+            &self.cfg.crs_seed,
+            layer_id,
+        )
+        .map_err(engine_err)?;
+        let arc = Arc::new(commits);
+        self.commitments.insert(weight.name.clone(), Arc::clone(&arc));
+        Ok(arc)
+    }
+
+    pub fn set_current_slot(&mut self, slot: u64) {
+        self.current_slot = slot;
+    }
+
+    pub fn pool(&self) -> &GrieflessStreamWorkerPool {
+        &self.pool
+    }
+
+    pub fn pool_mut(&mut self) -> &mut GrieflessStreamWorkerPool {
+        &mut self.pool
+    }
+
+    pub fn outbox(&self) -> &PendingSlashOutbox {
+        self.pool.outbox()
+    }
+
+    pub fn outbox_mut(&mut self) -> &mut PendingSlashOutbox {
+        self.pool.outbox_mut()
+    }
+
+    pub fn failover_stats(&self) -> FailoverStats {
+        self.pool.stats()
+    }
+
+    pub fn weight_name_for_layer(&self, layer_id: u64) -> Option<&str> {
+        self.layer_names.get(&layer_id).map(String::as_str)
+    }
+
+    /// Convert a convicted [`crate::stream_failover::SlashEvidence`] from [`Self::outbox`] into a
+    /// [`PendingDispute58Evidence`] bundle for JSON export or full `Dispute58` court adjudication.
+    pub fn slash_evidence_to_pending(
+        &self,
+        ev: &crate::stream_failover::SlashEvidence,
+        worker_defense: Option<StreamWorkerDefense>,
+    ) -> PendingDispute58Evidence {
+        PendingDispute58Evidence {
+            weight_name: self
+                .weight_name_for_layer(ev.layer)
+                .unwrap_or("unknown")
+                .to_string(),
+            layer_id: ev.layer,
+            model_id: ev.receipt.receipt.model_id,
+            matrix_idx: ev.receipt.receipt.matrix_idx,
+            query_index: ev.auth.seq as usize,
+            sk_reads_at_capture: 0,
+            reject_reason: Some(StreamReject::Direct),
+            auth: ev.auth,
+            receipt: ev.receipt,
+            query: ev.query.clone(),
+            ksk_upload: ev.upload.clone(),
+            response: ev.resp.clone(),
+            worker_defense,
+        }
+    }
+}
+
+impl<W: BonsaiStreamWorker + ?Sized + 'static> BonsaiProjectionBackend for GrieflessBonsaiBackend<W> {
+    fn prepare_weight(&mut self, weight: &BonsaiPtq1Weight) -> Result<(), InferenceError> {
+        if self.layers.contains_key(&weight.name) {
+            return Ok(());
+        }
+        self.prepare_all_parallel(&[weight])
+    }
+
+    fn begin_step(&mut self, rows: usize) -> Result<(), InferenceError> {
+        self.cfg.validate()?;
+        if self.pool.pending_judgements() > 0 {
+            let _ = self.judge()?;
+        }
+        if self.layers.is_empty() {
+            return Ok(());
+        }
+        let t0 = Instant::now();
+        let q_max = (1i32 << (self.cfg.act_bits - 1)) - 1;
+        let mut n_limbs = 1usize;
+        for layer in self.layers.values() {
+            n_limbs = n_limbs.max(worst_case_limbs_for_layer(&layer.public, q_max)?);
+        }
+        let sess_rows = rows
+            .checked_mul(n_limbs)
+            .ok_or_else(|| InferenceError::InvalidMatrixDims("session rows overflow".into()))?;
+        if sess_rows > self.cfg.max_session_rows {
+            return Err(InferenceError::InvalidMatrixDims(format!(
+                "session rows {sess_rows} ({rows} x {n_limbs} limbs) exceeds max_session_rows {}",
+                self.cfg.max_session_rows
+            )));
+        }
+        self.pool.set_rows(sess_rows);
+        self.pool
+            .prepare()
+            .map_err(|e| engine_err(format!("GrieflessStreamWorkerPool::prepare: {e}")))?;
+        self.active_step = Some((rows, n_limbs));
+        self.stats.prestage_ms += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(())
+    }
+
+    fn project_rotated(
+        &mut self,
+        weight: &BonsaiPtq1Weight,
+        x_rot: &[f32],
+        rows: usize,
+    ) -> Result<Vec<f32>, InferenceError> {
+        self.prepare_weight(weight)?;
+        let t0 = Instant::now();
+        let qa = quantize_activations_absmax(x_rot, rows, weight.k, self.cfg.act_bits)?;
+
+        let (layer_id, lp) = {
+            let l = self.layers.get(&weight.name).expect("prepared");
+            (l.layer_id, l.public)
+        };
+        let fixed_limbs = self
+            .active_step
+            .filter(|&(step_rows, _)| step_rows == rows)
+            .map(|(_, n_limbs)| n_limbs);
+        let (limbs, n_limbs, base, _lmax) = choose_balanced_radix_limbs(&lp, &qa, fixed_limbs)?;
+        let sess_rows = rows
+            .checked_mul(n_limbs)
+            .ok_or_else(|| InferenceError::InvalidMatrixDims("session rows overflow".into()))?;
+        if sess_rows > self.cfg.max_session_rows || sess_rows > lp.max_rows {
+            return Err(InferenceError::InvalidMatrixDims(format!(
+                "pool session rows {sess_rows} ({rows} x {n_limbs} limbs) exceeds max_session_rows {} / layer max_rows {}",
+                self.cfg.max_session_rows, lp.max_rows
+            )));
+        }
+        if self.pool.config().rows != sess_rows {
+            self.pool.set_rows(sess_rows);
+        }
+
+        let before_stats = self.pool.stats();
+        let proj = self
+            .pool
+            .project(layer_id, &limbs, self.current_slot)
+            .map_err(|e| engine_err(format!("GrieflessStreamWorkerPool::project: {e}")))?;
+        let after_stats = self.pool.stats();
+
+        let y_int = recombine_balanced_radix_i128(&proj.output, rows, weight.n, n_limbs, base);
+        let col_scale = &self.layers.get(&weight.name).expect("prepared").col_scale;
+        let mut out = vec![0f32; rows * weight.n];
+        for r in 0..rows {
+            let asc = f64::from(qa.act_scales[r]);
+            for col in 0..weight.n {
+                out[r * weight.n + col] =
+                    (y_int[r * weight.n + col] as f64 * asc * f64::from(col_scale[col])) as f32;
+            }
+        }
+
+        let failed_attempts = proj
+            .attempts
+            .iter()
+            .filter(|a| !matches!(a.outcome, AttemptOutcome::Served | AttemptOutcome::HedgeLost))
+            .count();
+        self.stats.projections += 1;
+        self.stats.stream_queries += proj.attempts.len();
+        self.stats.total_limbs += n_limbs;
+        self.stats.rejected_queries += failed_attempts;
+        self.stats.sk_reads += after_stats.sk_reads.saturating_sub(before_stats.sk_reads);
+        self.stats.rejected_sk_reads += after_stats
+            .rejected_sk_reads
+            .saturating_sub(before_stats.rejected_sk_reads);
+        self.stats.verified_receipts += 1;
+        self.stats.verified_stream_receipts += 1;
         self.stats.infer_ms += t0.elapsed().as_secs_f64() * 1e3;
         Ok(out)
     }
@@ -5409,5 +6509,512 @@ mod tests {
         assert_eq!(out_case_b.case_kind, CaseKind::CaseBMatmul);
         assert_eq!(out_case_b.fault_kind, FaultKind::CaseBStepFault);
         assert_eq!(out_case_b.resolved_step_global, Some(7));
+    }
+
+    #[test]
+    fn bonsai_engine_griefless_failover_completes_4layer_generation_and_convicts_primary_case_a_and_b() {
+        use crate::stream_failover::{
+            QuarantineReason, Verdict as PoolVerdict, WorkerStatus,
+        };
+        use dreggference_wire::col_dispute::dispute58::host::sha256v;
+        use dreggference_wire::col_dispute::dispute58::verify_b_star_opening;
+
+        let mut seed = 0xFA11_B05A;
+        let model = synth_bonsai_model(false, &mut seed);
+        assert_eq!(model.config.num_layers, 4, "4-layer synthetic Bonsai model");
+        let run_cfg = BonsaiRunConfig {
+            security: SecurityTier::Everyday80,
+            stream_params_override: Some(StreamParams::insecure_test(128)),
+            chunk_w: 8,
+            decayed_ef: true,
+            act_bits: 10,
+            stream_lm_head: false,
+            crs_seed: STREAM_CRS,
+            max_session_rows: 64,
+        };
+        let prompt = [1u32, 5, 11];
+        let local_lm = Some((ScaleQuantMode::ColMaxNorm7, run_cfg.act_bits));
+        let trunk = model.trunk_weights();
+
+        // Exact honest reference via batched `InProcessStreamReinsPireBackend` (`setup_layers` + `prestage_masks`).
+        let mut honest_backend = InProcessStreamReinsPireBackend::new(run_cfg.clone());
+        honest_backend.prepare_all_parallel(&trunk).unwrap();
+        let ref_gen =
+            generate_greedy(&model, &mut honest_backend, &prompt, 3, &run_cfg, false, local_lm)
+                .expect("honest 4-layer generation");
+        assert_eq!(ref_gen.generated_tokens.len(), 3);
+
+        let client_sk = SigningKey::from_bytes(&[0x51; 32]);
+        let channel = [0xF1; 32];
+        let model_id = 33u64;
+        let slot = 90_000u64;
+        let court_id = Address::new_from_array([0xDD; 32]);
+        let program_id = Address::new_from_array([0xEE; 32]);
+        let challenger = Address::new_from_array([0x22; 32]);
+
+        let mk_failover_cfg = || FailoverConfig {
+            params: run_cfg.stream_params(),
+            crs: run_cfg.crs_seed,
+            rows: 1,
+            channel,
+            model_id,
+            fee: 1_500,
+            max_skew: 16,
+            deadline: Duration::from_secs(30),
+            hedge_after: None,
+        };
+
+        // -----------------------------------------------------------------------------------------
+        // 1. Primary #0 injects Case B (`CorruptY`) mid-generation on `blk.2.ffn_down.weight`
+        //    -> seamless warm-spare failover to Standby #1 under a fresh StreamSession + QAUTH,
+        //    0 user-visible aborts, exact 3-token parity, and Dispute58Bundle convicts Primary #0!
+        // -----------------------------------------------------------------------------------------
+        {
+            let primary =
+                InProcessBonsaiStreamWorker::new(SigningKey::from_bytes(&[0xA1; 32]), model_id);
+            let standby =
+                InProcessBonsaiStreamWorker::new(SigningKey::from_bytes(&[0xB2; 32]), model_id);
+            primary.set_fault_for_test(Some(InProcessPoolFault {
+                target_weight: Some("blk.2.ffn_down.weight".into()),
+                target_query_1based: None,
+                mode: InProcessPoolFaultMode::CorruptY {
+                    row: 2,
+                    col: 141, // column 141 sits in ring block #1 (>= 128)!
+                    delta: 1,
+                },
+            }));
+
+            let mut backend = GrieflessBonsaiBackend::new(
+                run_cfg.clone(),
+                mk_failover_cfg(),
+                client_sk.clone(),
+                vec![Arc::clone(&primary), Arc::clone(&standby)],
+                slot,
+            )
+            .unwrap();
+            backend.prepare_all_parallel(&trunk).unwrap();
+
+            let gen = generate_greedy(&model, &mut backend, &prompt, 3, &run_cfg, false, local_lm)
+                .expect("griefless failover must complete generation with 0 user-visible aborts");
+            // Run final judge() pass (between-token begin_step already judged prefill's fault!).
+            let _ = backend.judge().unwrap();
+
+            assert_eq!(gen.generated_tokens, ref_gen.generated_tokens);
+            let cos = cosine_f32(&ref_gen.final_logits, &gen.final_logits);
+            assert!(cos > 0.999999, "failover final logits must match honest reference (cos={cos:.8})");
+
+            let fstats = backend.failover_stats();
+            assert_eq!(fstats.user_visible_aborts, 0, "0 user-visible aborts on Case B failover");
+            assert_eq!(fstats.failovers, 1, "exactly 1 failover from poisoned primary #0 to standby #1");
+            assert_eq!(fstats.sketches_retired, 1, "retired sketch replaced seamlessly");
+            assert_eq!(fstats.rejected_sk_reads, 0, "zero secret-key reads on rejected primary reply");
+            assert_eq!(fstats.sessions_cold, 0, "warm spare sessions used across prefill + decode");
+            assert!(fstats.sessions_warm >= 2);
+            assert_eq!(
+                backend.pool().roster(),
+                vec![
+                    (standby.worker_key(), WorkerStatus::Live),
+                    (
+                        primary.worker_key(),
+                        WorkerStatus::Quarantined(QuarantineReason::SketchReject)
+                    ),
+                ]
+            );
+
+            assert_eq!(backend.outbox().len(), 1);
+            let slash_ev = backend.outbox_mut().drain().pop().unwrap();
+            assert_eq!(slash_ev.worker, primary.worker_key());
+            assert_eq!((slash_ev.row, slash_ev.col), (2, 141));
+            assert_eq!(
+                backend.weight_name_for_layer(slash_ev.layer),
+                Some("blk.2.ffn_down.weight")
+            );
+
+            let target_w = &model.layers[2].ffn_down;
+            let commits = backend.commitments_for(target_w).unwrap();
+            let bundle = slash_ev.package(&commits).expect("package Dispute58Bundle");
+            assert_eq!((bundle.row, bundle.col), (2, 141));
+            assert_eq!(bundle.open.receipt, slash_ev.receipt.receipt);
+            let (_, _, b_val, b_path) = bundle.open.b_star_opening.clone().unwrap();
+            verify_b_star_opening(
+                sha256v,
+                &slash_ev.receipt.receipt.b_star_root,
+                slash_ev.query.rows as u32,
+                target_w.n as u32,
+                2,
+                141,
+                b_val,
+                &b_path,
+            )
+            .expect("Dispute58Bundle b* opening must verify");
+
+            let defense = primary
+                .take_defense(slash_ev.auth.seq)
+                .expect("primary worker defense captured for disputed seq");
+            let pending_ev = backend.slash_evidence_to_pending(&slash_ev, Some(defense));
+            let chal = slash_ev.challenger(&commits).unwrap();
+            let outcome = chal
+                .drive_dispute58_court(
+                    &pending_ev,
+                    court_id,
+                    program_id,
+                    challenger,
+                    slot + 10,
+                    slot + 2,
+                    16,
+                    WorkerCourtStrategy::BestDefense { lie_step: 19 },
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(outcome.verdict, Verdict::SlashWorker);
+            assert_eq!(outcome.case_kind, CaseKind::CaseBMatmul);
+            assert_eq!(outcome.fault_kind, FaultKind::CaseBStepFault);
+            assert_eq!((outcome.row_t, outcome.col_j), (2, 141));
+            assert_eq!(outcome.resolved_step_global, Some(19));
+        }
+
+        // -----------------------------------------------------------------------------------------
+        // 2. Primary #0 injects Case A (`CorruptBStarPacking`) mid-generation on `blk.2.ffn_gate.weight`
+        //    -> 0 user-visible aborts, exact token generation, Dispute58Bundle -> CaseAStepFault!
+        // -----------------------------------------------------------------------------------------
+        {
+            let primary =
+                InProcessBonsaiStreamWorker::new(SigningKey::from_bytes(&[0xC3; 32]), model_id);
+            let standby =
+                InProcessBonsaiStreamWorker::new(SigningKey::from_bytes(&[0xD4; 32]), model_id);
+            primary.set_fault_for_test(Some(InProcessPoolFault {
+                target_weight: Some("blk.2.ffn_gate.weight".into()),
+                target_query_1based: None,
+                mode: InProcessPoolFaultMode::CorruptBStarPacking {
+                    row: 1,
+                    col: 389, // column 389 sits in ring block #3 of 4!
+                    delta: 7,
+                },
+            }));
+
+            let mut backend = GrieflessBonsaiBackend::new(
+                run_cfg.clone(),
+                mk_failover_cfg(),
+                client_sk.clone(),
+                vec![Arc::clone(&primary), Arc::clone(&standby)],
+                slot,
+            )
+            .unwrap();
+            backend.prepare_all_parallel(&trunk).unwrap();
+
+            // `max_new = 1`: single prefill step, then explicit `judge()` convicts the primary!
+            let gen = generate_greedy(&model, &mut backend, &prompt, 1, &run_cfg, false, local_lm)
+                .expect("Case A failover must complete generation with 0 user-visible aborts");
+            assert_eq!(gen.generated_tokens[0], ref_gen.generated_tokens[0]);
+            let verdicts = backend.judge().unwrap();
+            assert_eq!(verdicts.len(), 1);
+            assert_eq!(
+                verdicts[0].verdict,
+                PoolVerdict::Convicted { row: 1, col: 389 }
+            );
+
+            let fstats = backend.failover_stats();
+            assert_eq!(fstats.user_visible_aborts, 0);
+            assert_eq!(fstats.failovers, 1);
+            assert_eq!(fstats.rejected_sk_reads, 0);
+
+            let slash_ev = backend.outbox_mut().drain().pop().expect("Case A slash evidence");
+            assert_eq!(slash_ev.worker, primary.worker_key());
+            assert_eq!((slash_ev.row, slash_ev.col), (1, 389));
+            let target_w = &model.layers[2].ffn_gate;
+            let commits = backend.commitments_for(target_w).unwrap();
+            let bundle = slash_ev.package(&commits).expect("package Case A Dispute58Bundle");
+            assert_eq!((bundle.row, bundle.col), (1, 389));
+            let defense = primary.take_defense(slash_ev.auth.seq).expect("primary Case A defense");
+            let pending_ev = backend.slash_evidence_to_pending(&slash_ev, Some(defense));
+            let chal = slash_ev.challenger(&commits).unwrap();
+            let outcome = chal
+                .drive_dispute58_court(
+                    &pending_ev,
+                    court_id,
+                    program_id,
+                    challenger,
+                    slot + 20,
+                    slot + 2,
+                    16,
+                    WorkerCourtStrategy::BestDefense { lie_step: 43 },
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(outcome.verdict, Verdict::SlashWorker);
+            assert_eq!(outcome.case_kind, CaseKind::CaseAPacking);
+            assert_eq!(outcome.fault_kind, FaultKind::CaseAStepFault);
+            assert_eq!((outcome.row_t, outcome.col_j), (1, 389));
+            assert_eq!(outcome.resolved_step_global, Some(43));
+        }
+
+        // -----------------------------------------------------------------------------------------
+        // 3. Live TCP `DPW1` failover: `TcpDarkPouwStreamWorker` primary poisons Y+b*,
+        //    standby TCP worker completes projection with 0 aborts and convicts primary!
+        // -----------------------------------------------------------------------------------------
+        {
+            let w = synth_ptq1_weight("blk.2.ffn_down.weight", 256, 128, 0.05, true, &mut seed);
+            let iw = w.to_col_max_norm7_int_weight().unwrap();
+            let params = run_cfg.stream_params();
+            let crs = run_cfg.crs_seed;
+            let q_bits = stream_q_bits();
+
+            let spawn_mock_dpw1 = |worker_seed: [u8; 32], poison: bool| {
+                let worker_sk = SigningKey::from_bytes(&worker_seed);
+                let worker_pk = worker_sk.verifying_key().to_bytes();
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap().to_string();
+                let iw_srv = iw.clone();
+                let handle = thread::spawn(move || {
+                    let (mut sock, _) = listener.accept().unwrap();
+                    let mut srv_layer: Option<(u64, StreamServerLayer, [u8; 32])> = None;
+                    let mut sessions: HashMap<u64, Vec<KskUpload>> = HashMap::new();
+                    let mut last_qauth: Option<SignedStreamQueryAuth> = None;
+                    let mut seq = 0u64;
+                    while let Ok((mtype, payload)) = dpw_read_frame(&mut sock) {
+                        match mtype {
+                            DPW_MSG_HELLO => {
+                                let mut out = Vec::new();
+                                dpw_put_str(&mut out, "mock-dpw1-failover");
+                                out.extend_from_slice(&worker_pk);
+                                out.extend_from_slice(&[0u8; 32]);
+                                dpw_write_frame(&mut sock, DPW_MSG_OK, &out).unwrap();
+                            }
+                            DPW_MSG_REGISTER => {
+                                let gid = u64::from_le_bytes(payload[1..9].try_into().unwrap());
+                                let layer_id = u64::from_le_bytes(payload[66..74].try_into().unwrap());
+                                let (sl, _) =
+                                    StreamServerLayer::setup(&params, &crs, layer_id, &iw_srv, 64)
+                                        .unwrap();
+                                let wd = weight_digest_i8(&iw_srv.w, iw_srv.k, iw_srv.n);
+                                let mr = compute_dpw_group_manifest_root(
+                                    gid,
+                                    &params,
+                                    &crs,
+                                    layer_id,
+                                    &iw_srv.name,
+                                    iw_srv.k,
+                                    iw_srv.n,
+                                    &wd,
+                                );
+                                srv_layer = Some((layer_id, sl, mr));
+                                dpw_write_frame(&mut sock, DPW_MSG_OK, &1.0f64.to_le_bytes())
+                                    .unwrap();
+                            }
+                            DPW_MSG_SESSION => {
+                                let sid = u64::from_le_bytes(payload[0..8].try_into().unwrap());
+                                let rows =
+                                    u32::from_le_bytes(payload[53..57].try_into().unwrap()) as usize;
+                                let row_bytes = (params.ell * params.n * q_bits as usize).div_ceil(8);
+                                let mut ksks = Vec::with_capacity(rows);
+                                for r in 0..rows {
+                                    let slice = &payload[57 + r * row_bytes..57 + (r + 1) * row_bytes];
+                                    let flat =
+                                        unpack_bits(slice, q_bits, params.ell * params.n).unwrap();
+                                    let b = flat.chunks_exact(params.n).map(|c| c.to_vec()).collect();
+                                    ksks.push(KskUpload { b });
+                                }
+                                sessions.insert(sid, ksks);
+                            }
+                            DPW_MSG_STREAM_QUERY_AUTH => {
+                                let qa = SignedStreamQueryAuth::from_bytes(&payload).unwrap();
+                                assert!(qa.verify());
+                                last_qauth = Some(qa);
+                            }
+                            DPW_MSG_STREAM_QUERY => {
+                                let query_sha256: [u8; 32] = Sha256::digest(&payload).into();
+                                let sid = u64::from_le_bytes(payload[0..8].try_into().unwrap());
+                                let rows =
+                                    u32::from_le_bytes(payload[16..20].try_into().unwrap()) as usize;
+                                let (layer_id, ref sl, mroot) = srv_layer.as_ref().unwrap();
+                                let ksks = sessions.get(&sid).expect("staged session");
+                                let b_mod =
+                                    unpack_bits(&payload[20..], q_bits, rows * iw_srv.k).unwrap();
+                                let b_centered: Vec<i64> =
+                                    b_mod.into_iter().map(center_q_stream).collect();
+                                let q = StreamQuery {
+                                    layer: *layer_id,
+                                    rows,
+                                    k: iw_srv.k,
+                                    b: b_centered,
+                                };
+                                let (mut resp, rec, _) = sl.respond(&iw_srv, &q, ksks).unwrap();
+                                let mut y_vals = rec.y().to_vec();
+                                if poison {
+                                    let idx = iw_srv.n + 13;
+                                    y_vals[idx] = addq58(y_vals[idx], 1);
+                                    resp.b_star[idx] = addq58(resp.b_star[idx], 1);
+                                }
+                                seq += 1;
+                                let padded_cols = sl.public.blocks() * params.n;
+                                let mut bs_pad = vec![0u64; rows * padded_cols];
+                                for r in 0..rows {
+                                    bs_pad[r * padded_cols..r * padded_cols + iw_srv.n]
+                                        .copy_from_slice(
+                                            &resp.b_star[r * iw_srv.n..(r + 1) * iw_srv.n],
+                                        );
+                                }
+                                let bs_packed = pack_bits(&bs_pad, q_bits);
+                                let b_star_sha256: [u8; 32] = Sha256::digest(&bs_packed).into();
+                                let y_root_legacy = y_col_merkle_root(rows, iw_srv.n, &y_vals);
+                                let mut rc = WorkerReceipt {
+                                    manifest_root: *mroot,
+                                    layer_idx: *layer_id,
+                                    query_sha256,
+                                    b_star_sha256,
+                                    y_col_merkle_root: y_root_legacy,
+                                    seq,
+                                    worker_pubkey: [0u8; 32],
+                                    signature: [0u8; 64],
+                                };
+                                rc.sign_with_seed(&worker_seed);
+
+                                let qa = last_qauth.take().expect("QAUTH");
+                                let (signed_d58, _) = produce_signed_stream_receipt(
+                                    qa.channel,
+                                    model_id,
+                                    *layer_id as u32,
+                                    qa.seq,
+                                    qa.min_slot,
+                                    qa.fee,
+                                    &q,
+                                    ksks,
+                                    &resp,
+                                    &y_vals,
+                                    &worker_sk,
+                                )
+                                .unwrap();
+                                let mut out = Vec::new();
+                                out.extend_from_slice(&0.5f64.to_le_bytes());
+                                out.extend_from_slice(&0.1f64.to_le_bytes());
+                                out.extend_from_slice(&0.2f64.to_le_bytes());
+                                out.extend_from_slice(&bs_packed);
+                                out.extend_from_slice(&rc.to_bytes());
+                                out.extend_from_slice(&signed_d58.to_bytes());
+                                dpw_write_frame(&mut sock, DPW_MSG_OK, &out).unwrap();
+                            }
+                            _ => break,
+                        }
+                    }
+                });
+                (addr, worker_pk, handle)
+            };
+
+            let (addr0, pk0, h0) = spawn_mock_dpw1([0xE1; 32], true);
+            let (addr1, pk1, h1) = spawn_mock_dpw1([0xE2; 32], false);
+
+            let w0 = TcpDarkPouwStreamWorker::connect_pinned(
+                &addr0,
+                run_cfg.clone(),
+                pk0,
+                None,
+                Some(Duration::from_secs(10)),
+            )
+            .unwrap();
+            let w1 = TcpDarkPouwStreamWorker::connect_pinned(
+                &addr1,
+                run_cfg.clone(),
+                pk1,
+                None,
+                Some(Duration::from_secs(10)),
+            )
+            .unwrap();
+
+            let mut backend = GrieflessBonsaiBackend::new(
+                run_cfg.clone(),
+                mk_failover_cfg(),
+                client_sk.clone(),
+                vec![w0, w1],
+                slot,
+            )
+            .unwrap();
+            backend.prepare_all_parallel(&[&w]).unwrap();
+            backend.begin_step(2).unwrap();
+
+            let x = synth_f32_vec(2 * 256, -1.5, 1.5, &mut seed);
+            let y_pool = backend.project_rotated(&w, &x, 2).expect("TCP failover succeeds");
+            let y_ref = w.apply_fp32_rows(&x, 2).unwrap();
+            assert!(cosine_f32(&y_ref, &y_pool) > 0.9999);
+
+            let verdicts = backend.judge().unwrap();
+            assert_eq!(verdicts.len(), 1);
+            assert_eq!(verdicts[0].verdict, PoolVerdict::Convicted { row: 1, col: 13 });
+            assert_eq!(backend.failover_stats().user_visible_aborts, 0);
+            assert_eq!(backend.failover_stats().failovers, 1);
+            assert_eq!(backend.outbox().len(), 1);
+            let slash_ev = backend.outbox_mut().drain().pop().unwrap();
+            assert_eq!(slash_ev.worker, pk0);
+            let commits = backend.commitments_for(&w).unwrap();
+            let bundle = slash_ev.package(&commits).unwrap();
+            assert_eq!((bundle.row, bundle.col), (1, 13));
+
+            drop(backend);
+            h0.join().unwrap();
+            h1.join().unwrap();
+        }
+
+        // -----------------------------------------------------------------------------------------
+        // 4. ForgedReceipt & Straggle hedging on `GrieflessBonsaiBackend`: 0 aborts, 0 sketch cost!
+        // -----------------------------------------------------------------------------------------
+        {
+            let w = &model.layers[2].ffn_down;
+            let x = synth_f32_vec(w.k, -1.0, 1.0, &mut seed);
+            let y_ref = w.apply_fp32_rows(&x, 1).unwrap();
+
+            // 4a. ForgedReceipt quarantined pre-sketch (0 sketches retired, 0 slash evidence).
+            let forger =
+                InProcessBonsaiStreamWorker::new(SigningKey::from_bytes(&[0xF3; 32]), model_id);
+            let honest =
+                InProcessBonsaiStreamWorker::new(SigningKey::from_bytes(&[0xF4; 32]), model_id);
+            forger.set_fault_for_test(Some(InProcessPoolFault {
+                target_weight: None,
+                target_query_1based: Some(1),
+                mode: InProcessPoolFaultMode::ForgedReceipt,
+            }));
+            let mut backend = GrieflessBonsaiBackend::new(
+                run_cfg.clone(),
+                mk_failover_cfg(),
+                client_sk.clone(),
+                vec![Arc::clone(&forger), Arc::clone(&honest)],
+                slot,
+            )
+            .unwrap();
+            backend.prepare_all_parallel(&[w]).unwrap();
+            backend.begin_step(1).unwrap();
+            let y_out = backend.project_rotated(w, &x, 1).expect("forged receipt fails over cleanly");
+            assert!(cosine_f32(&y_ref, &y_out) > 0.9999);
+            assert_eq!(backend.failover_stats().sketches_retired, 0);
+            assert_eq!(backend.failover_stats().user_visible_aborts, 0);
+            assert!(backend.outbox().is_empty());
+
+            // 4b. Straggling primary hedged to warm standby -> 0 aborts, 0 sketch cost.
+            let slow =
+                InProcessBonsaiStreamWorker::new(SigningKey::from_bytes(&[0xF5; 32]), model_id);
+            let fast =
+                InProcessBonsaiStreamWorker::new(SigningKey::from_bytes(&[0xF6; 32]), model_id);
+            slow.set_fault_for_test(Some(InProcessPoolFault {
+                target_weight: None,
+                target_query_1based: Some(1),
+                mode: InProcessPoolFaultMode::Straggle(Duration::from_millis(400)),
+            }));
+            let mut hedge_cfg = mk_failover_cfg();
+            hedge_cfg.hedge_after = Some(Duration::from_millis(25));
+            let mut backend = GrieflessBonsaiBackend::new(
+                run_cfg.clone(),
+                hedge_cfg,
+                client_sk,
+                vec![Arc::clone(&slow), Arc::clone(&fast)],
+                slot,
+            )
+            .unwrap();
+            backend.prepare_all_parallel(&[w]).unwrap();
+            backend.begin_step(1).unwrap();
+            let y_out = backend.project_rotated(w, &x, 1).expect("straggler hedges cleanly");
+            assert!(cosine_f32(&y_ref, &y_out) > 0.9999);
+            assert_eq!(backend.failover_stats().sketches_retired, 0);
+            assert_eq!(backend.failover_stats().user_visible_aborts, 0);
+        }
     }
 }

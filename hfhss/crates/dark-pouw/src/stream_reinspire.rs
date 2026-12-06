@@ -30,17 +30,20 @@
 //!
 //! This is the ReinsPIRe two-mask packing re-derived from the algebra above; it was not transcribed from the
 //! paper. Block-level mask evaluation uses the identity `W_k = sum_i X^{i 5^{-k}} f_i`, computed for all `k`
-//! at once as a length-`2n` DFT over the column index in every NTT slot.
+//! at once as one negacyclic transform over the column index in every NTT slot (only odd powers are needed).
+//! The server's block engine lives in the slot domain of the native `Z_q` NTT: the public chains keep their
+//! digit spectra and every session, probe and `H'` read-out is a contraction over them (`Engine`).
 //!
 //! ## Exact arithmetic over `Z_q`
 //!
 //! `q ~ 2^58` ([`Q_STREAM`]) is a 58-bit `Delta`-aligned NTT-friendly prime (`2^58 - 9 * 2^28 + 1 = (2^30 - 9) * 2^28 + 1`,
 //! `2^28 | (q - 1)`, Lucas primality certified in Lean `Hfhss.StreamReinsPire.qStream58_prime`),
-//! so `Z_q` natively has primitive `2n`-th roots of unity for every `n <= 4096` (used by the NTT-domain
-//! `H'_W` extractor) and satisfies `q % Delta == 1` for every power-of-two `Delta = 2^d` with `1 <= d <= 28`.
-//! Ring products with small operands (digits, ternary secrets, weights) are computed exactly over `Z` in the
-//! 61-bit auxiliary field `P_AUX = Q_RLWE` and reduced mod `q`: an operand mod `q` is split into two centered
-//! 29-bit limbs, the other operand is small, and [`exact_bound_ok`] checks that no coefficient of an
+//! so `Z_q` natively has primitive `2n`-th roots of unity for every `n <= 4096`: the block engine, the `H'_W`
+//! extractors and the sketch work directly mod `q` in that transform (`NttQ`). `q % Delta == 1` for every
+//! power-of-two `Delta = 2^d` with `1 <= d <= 28`. The client's few ring products, and the coefficient-domain
+//! reference (`mask_polys`, `chain_inputs`) that the Vulkan kernels mirror, are computed exactly over `Z`
+//! in the 61-bit auxiliary field `P_AUX = Q_RLWE` and reduced mod `q`: an operand mod `q` is split into two
+//! centered 29-bit limbs, the other operand is small, and [`exact_bound_ok`] checks that no coefficient of an
 //! accumulated product can leave `(-P_AUX/2, P_AUX/2)`.
 //!
 //! ## One query modulus, one exact relation
@@ -171,23 +174,38 @@ pub(crate) fn mulq(a: u64, b: u64) -> u64 {
     let y_hi = (y >> STREAM_Q_BITS) as u64;
     let t = y_hi * STREAM_Q_FOLD + ((y as u64) & STREAM_M58) + x0; // max 6.41e18 < 2^63
     let t2 = (t >> STREAM_Q_BITS) * STREAM_Q_FOLD + (t & STREAM_M58); // < 2 * Q_STREAM
-    if t2 >= Q_STREAM { t2 - Q_STREAM } else { t2 }
+    red_q(t2)
 }
+
+/// `x mod q` for `x < 2q`.
+#[inline(always)]
+pub(crate) fn red_q(x: u64) -> u64 {
+    x.min(x.wrapping_sub(Q_STREAM))
+}
+
+/// `x mod 2q` for `x < 4q`.
+#[inline(always)]
+fn red_2q(x: u64) -> u64 {
+    x.min(x.wrapping_sub(2 * Q_STREAM))
+}
+
+// Canonical residues are uniform, so every conditional subtraction is a select (`min` with the wrapped
+// difference), never a branch that would be mispredicted half the time.
 
 #[inline(always)]
 pub(crate) fn addq(a: u64, b: u64) -> u64 {
-    let s = a + b;
-    if s >= Q_STREAM { s - Q_STREAM } else { s }
+    red_q(a + b)
 }
 
 #[inline(always)]
 pub(crate) fn subq(a: u64, b: u64) -> u64 {
-    if a >= b { a - b } else { a + Q_STREAM - b }
+    let d = a.wrapping_sub(b);
+    d.min(d.wrapping_add(Q_STREAM))
 }
 
 #[inline(always)]
 pub(crate) fn negq(a: u64) -> u64 {
-    if a == 0 { 0 } else { Q_STREAM - a }
+    red_q(Q_STREAM - a)
 }
 
 pub(crate) fn powq(mut b: u64, mut e: u64) -> u64 {
@@ -204,7 +222,7 @@ pub(crate) fn powq(mut b: u64, mut e: u64) -> u64 {
 
 #[inline]
 pub(crate) fn center_q(v: u64) -> i64 {
-    if v > Q_STREAM / 2 { v as i64 - Q_STREAM as i64 } else { v as i64 }
+    v as i64 - (Q_STREAM & 0u64.wrapping_sub((v > Q_STREAM / 2) as u64)) as i64
 }
 
 #[inline]
@@ -457,16 +475,6 @@ pub fn decompose(c: u64, z_bits: u32, ell: usize) -> Vec<i64> {
     out
 }
 
-pub(crate) fn decompose_poly(p: &[u64], z_bits: u32, ell: usize) -> Vec<Vec<i64>> {
-    let mut out = vec![vec![0i64; p.len()]; ell];
-    for (c, &v) in p.iter().enumerate() {
-        for (l, d) in decompose(v, z_bits, ell).into_iter().enumerate() {
-            out[l][c] = d;
-        }
-    }
-    out
-}
-
 // ---------------------------------------------------------------------------------------------------------
 // Profiles and parameters
 // ---------------------------------------------------------------------------------------------------------
@@ -588,11 +596,11 @@ impl StreamParams {
         (STREAM_SKETCH_TAU * k * self.q_bits as usize).div_ceil(8)
     }
 
-    /// Working set of one block in this implementation: the `n` mask polynomials `f'`, their transposed NTT
-    /// limbs, the evaluated chain inputs and the two reduced chains, each `n * n` words of 8 bytes. There is
-    /// no permanent hint.
+    /// Working set of one block while a session is packed: the digit spectra of both public chains (`ell` words
+    /// per slot and step, `n * n * ell` words in all) and the slot-domain chain inputs and mask spectra (`n * n`
+    /// words each), 8 bytes a word. There is no permanent hint.
     pub fn block_scratch_bytes(&self) -> usize {
-        4 * self.n * self.n * 8
+        (self.ell + 2) * self.n * self.n * 8
     }
 
     fn absorb(&self, h: &mut Ts) {
@@ -602,7 +610,8 @@ impl StreamParams {
 
     /// Check the gadget covers `q` and the exact-product bounds of every product the protocol forms.
     fn validate(&self) -> Result<(), StreamError> {
-        let z_ok = (6..=16).contains(&self.z_bits) && self.ell >= 1;
+        // `ell <= 64`: the block engine sums `2 ell` products below `2^116` per step in a `u128`
+        let z_ok = (6..=16).contains(&self.z_bits) && (1..=64).contains(&self.ell);
         let covers = (self.z_bits as usize) * self.ell >= (STREAM_Q_BITS as usize) + 1;
         // digit x key polynomial: ell terms; weight x mask: ceil(K / n) * n terms, bounded per layer in `derive`.
         let ks_ok = z_ok && exact_bound_ok(self.n, self.ell, 1 << (self.z_bits - 1));
@@ -730,6 +739,39 @@ fn tau_for(var: f64, l2sq: f64, bound: f64, budget_log2: f64) -> f64 {
 }
 
 impl StreamParams {
+    /// `(delta_bits, msg_abs_max, noise_bound)` of a layer whose worst column has `max |w| = wmax` and
+    /// `sum w^2 = col_l2sq_max`, for `entries` outputs per call: the smallest `Delta = 2^delta_bits` whose half
+    /// holds the scan noise `E W`, the packing noise and the rounding, each within a `2^-66` budget per call,
+    /// and the plaintext window `|x W| <= msg_abs_max` that leaves. `None` if no `Delta` leaves a window.
+    pub fn window(&self, wmax: u64, col_l2sq_max: u64, entries: usize) -> Option<(u32, i64, u64)> {
+        let log_e = (entries as f64).log2();
+        let eta = STREAM_CBD_ETA as f64;
+        let tau_scan = tau_for(eta / 2.0, col_l2sq_max as f64, eta * wmax as f64, -66.0 - log_e);
+        let total = tau_scan + self.packing_noise_bound(entries) + 2.0;
+        let delta_bits = (4..=54u32).find(|&d| total < (1u64 << d) as f64 / 2.0)?;
+        let delta = (1u64 << delta_bits) as f64;
+        let msg = (((Q_STREAM / 2) as f64 - delta / 2.0 - total) / delta).floor() as i64 - 1;
+        (msg >= 1).then(|| (delta_bits, msg, total.ceil() as u64))
+    }
+
+    /// The fewest K-chunks (each its own layer id, query and response) that carry `x W` in one residue per
+    /// output for every `i8` activation row with `|x| <= act_abs_max` and every weight with `|w| <= weight_abs_max`:
+    /// with `kc = ceil(k / c)` inputs per chunk, the worst column (`|w| = weight_abs_max` throughout) must pass the
+    /// exact-product bound of the mask and its derived window must hold `kc * act_abs_max * weight_abs_max`.
+    /// `None` if `act_abs_max` exceeds the `i8` encoding or no chunking fits.
+    pub fn k_chunks(&self, k: usize, n_cols: usize, act_abs_max: u32, weight_abs_max: u32, max_rows: usize) -> Option<usize> {
+        if act_abs_max > i8::MAX as u32 || weight_abs_max > i8::MAX as u32 || k == 0 {
+            return None;
+        }
+        let entries = max_rows.checked_mul(n_cols)?;
+        let (a, w) = (act_abs_max as u64, weight_abs_max as u64);
+        (1..=k).find(|&c| {
+            let kc = k.div_ceil(c) as u64;
+            exact_bound_ok(self.n, (kc as usize).div_ceil(self.n), w)
+                && self.window(w, kc * w * w, entries).is_some_and(|(_, msg, _)| (kc * a * w) as i64 <= msg)
+        })
+    }
+
     /// Bound on the packing noise `sum_steps sum_l D_l e_l` of one coefficient (`n` key switches, `ell` digit
     /// polynomials of `n` terms each, `|D| <= 2^(z_bits - 1)` uniform-like, `|e| <= eta`).
     pub fn packing_noise_bound(&self, entries: usize) -> f64 {
@@ -755,28 +797,13 @@ impl StreamLayerParams {
             return Err(StreamError::Weight);
         }
         let entries = max_rows.checked_mul(w.n).ok_or(StreamError::Weight)?;
-        let log_e = (entries as f64).log2();
-        let l2 = w.col_l2sq_max as f64;
-        let eta = STREAM_CBD_ETA as f64;
-        let tau_scan = tau_for(eta / 2.0, l2, eta * w.wmax as f64, -66.0 - log_e);
-        let total = tau_scan + params.packing_noise_bound(entries) + 2.0;
-        for delta_bits in 4..=54u32 {
-            let delta = (1u64 << delta_bits) as f64;
-            if total < delta / 2.0 {
-                let half_q = (Q_STREAM / 2) as f64;
-                let msg = ((half_q - delta / 2.0 - total) / delta).floor() as i64 - 1;
-                if msg < 1 {
-                    return Err(StreamError::Weight);
-                }
-                return Ok(Self {
-                    params: *params, seed: *seed, layer, k: w.k, n_cols: w.n, delta_bits, msg_abs_max: msg,
-                    col_l1_max: w.col_l1_max, col_l2sq_max: w.col_l2sq_max, max_rows,
-                    w_digest: weight_digest_i8(&w.w, w.k, w.n), mask_digest,
-                    noise_bound: total.ceil() as u64,
-                });
-            }
-        }
-        Err(StreamError::Weight)
+        let (delta_bits, msg_abs_max, noise_bound) = params.window(w.wmax as u64, w.col_l2sq_max, entries).ok_or(StreamError::Weight)?;
+        Ok(Self {
+            params: *params, seed: *seed, layer, k: w.k, n_cols: w.n, delta_bits, msg_abs_max,
+            col_l1_max: w.col_l1_max, col_l2sq_max: w.col_l2sq_max, max_rows,
+            w_digest: weight_digest_i8(&w.w, w.k, w.n), mask_digest,
+            noise_bound,
+        })
     }
 
     pub fn delta(&self) -> u64 {
@@ -928,55 +955,11 @@ pub(crate) fn chain_inputs(aux: &Aux, p: &StreamParams, f: &[Vec<u64>]) -> (Vec<
     (plus, minus)
 }
 
-/// One Horner chain: `Z_k = W_k u + tau_5(Z_{k+1})` carried as `(c0, c1)` with a key switch per step. Returns
-/// the final public `c1`; `visit(k, digits, digit_specs)` sees the digits of every step (`k = m-1 .. 0`).
-fn run_chain(
-    aux: &Aux, p: &StreamParams, w_k: &[Vec<u64>], a_specs: &[Spec],
-    visit: &mut dyn FnMut(usize, &[Vec<i64>], &[Vec<u64>]),
-) -> Vec<u64> {
-    let (n, m) = (p.n, p.chain_len());
-    let mut c1 = vec![0u64; n];
-    for k in (0..m).rev() {
-        let c1p = tau(5, &c1);
-        let digits = decompose_poly(&c1p, p.z_bits, p.ell);
-        let dspec: Vec<Vec<u64>> = digits.iter().map(|d| spec_small(aux, d)).collect();
-        let mut acc = Acc::new(n);
-        for (sp, ds) in a_specs.iter().zip(&dspec) {
-            acc.mul_add(sp, ds);
-        }
-        c1 = acc.finish(aux);
-        add_poly(&mut c1, &w_k[k]);
-        visit(k, &digits, &dspec);
-    }
-    c1
-}
-
-/// Spectra of a key's polynomials for the `+` chain and of `tau_{-1}` of them for the `-` chain.
-pub(crate) struct KeySpecs {
-    pub(crate) plus: Vec<Spec>,
-    pub(crate) minus: Vec<Spec>,
-}
-
-fn key_specs(aux: &Aux, polys: &[Vec<u64>]) -> KeySpecs {
-    KeySpecs {
-        plus: polys.iter().map(|p| spec_of(aux, p)).collect(),
-        minus: polys.iter().map(|p| spec_of(aux, &tau(2 * p.len() - 1, p))).collect(),
-    }
-}
-
-/// Output of one block: the public masks and one `b*` per row.
-struct BlockOut {
-    a1: Vec<u64>,
-    a2: Vec<u64>,
-    b_star: Vec<Vec<u64>>,
-}
-
-/// Everything about a layer the block engine reads.
+/// The layer's `A`-block spectra over the auxiliary prime: what [`mask_polys`] and the Vulkan kernels read.
 pub(crate) struct Ctx<'a> {
     pub(crate) aux: Arc<Aux>,
     pub(crate) p: StreamParams,
     pub(crate) a_specs: Vec<Spec>,
-    pub(crate) ksk_a: KeySpecs,
     pub(crate) w: &'a IntWeight,
 }
 
@@ -984,47 +967,522 @@ impl<'a> Ctx<'a> {
     pub(crate) fn new(p: &StreamParams, seed: &Digest, layer: u64, w: &'a IntWeight) -> Self {
         let aux = Aux::for_degree(p.n);
         let a_specs = (0..w.k.div_ceil(p.n)).map(|b| spec_of(&aux, &expand_a_block(seed, p, layer, b))).collect();
-        let ksk_a = key_specs(&aux, &expand_ksk_a(seed, p));
-        Self { aux, p: *p, a_specs, ksk_a, w }
+        Self { aux, p: *p, a_specs, w }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Native transform over Z_q
+// ---------------------------------------------------------------------------------------------------------
+
+#[inline(always)]
+fn shoup_q(w: u64) -> (u64, u64) {
+    (w, (((w as u128) << 64) / Q_STREAM as u128) as u64)
+}
+
+/// `a * w mod q` up to one `q`: `[0, 2q)` for any `a < 2^64` (Shoup, `ws = floor(w 2^64 / q)`).
+#[inline(always)]
+fn mul_shoup_lazy(a: u64, w: u64, ws: u64) -> u64 {
+    let hi = ((a as u128 * ws as u128) >> 64) as u64;
+    a.wrapping_mul(w).wrapping_sub(hi.wrapping_mul(Q_STREAM))
+}
+
+#[inline(always)]
+fn mul_shoup_q(a: u64, w: u64, ws: u64) -> u64 {
+    red_q(mul_shoup_lazy(a, w, ws))
+}
+
+/// A small signed value as a residue mod `q`.
+#[inline(always)]
+fn res_small(v: i64) -> u64 {
+    (v as u64).wrapping_add(Q_STREAM & (v >> 63) as u64)
+}
+
+/// Native negacyclic NTT over `Z_{Q_STREAM}[X] / (X^n + 1)` (`2^28 | (Q_STREAM - 1)` gives primitive
+/// `2n`-th roots of unity for every power-of-two `4 <= n <= STREAM_RING_N_MAX`), in natural slot order:
+/// `hat[r] = p(psi_q^(2r + 1))`. Cooley-Tukey forward and Gentleman-Sande inverse with the `psi` twist merged
+/// into the twiddles (no twist pass) and Shoup products; one bit-reversal permutation per transform.
+pub(crate) struct NttQ {
+    n: usize,
+    /// `psi^i` for `i < 2n`.
+    psi_pow: Vec<(u64, u64)>,
+    /// `psi^brv(i)` for `i < n`.
+    fwd_tw: Vec<(u64, u64)>,
+    /// `psi^-brv(i)` for `i < n`.
+    inv_tw: Vec<(u64, u64)>,
+    n_inv: (u64, u64),
+    /// The transpositions `(i, brv(i))`, `i < brv(i)`, of the bit-reversal permutation.
+    swaps: Vec<(u32, u32)>,
+}
+
+impl NttQ {
+    fn new(n: usize) -> Self {
+        assert!(n.is_power_of_two() && (4..=STREAM_RING_N_MAX).contains(&n), "ring degree {n} outside 4..={STREAM_RING_N_MAX}");
+        let two_n = 2 * n;
+        let exp = (Q_STREAM - 1) / two_n as u64;
+        let psi = (2u64..)
+            .map(|g| powq(g, exp))
+            .find(|&p| powq(p, n as u64) == Q_STREAM - 1)
+            .expect("primitive 2n-th root in Z_{Q_STREAM}");
+        let mut raw = vec![1u64; two_n];
+        for i in 1..two_n {
+            raw[i] = mulq(raw[i - 1], psi);
+        }
+        let bits = n.trailing_zeros();
+        let brv = |i: usize| i.reverse_bits() >> (usize::BITS - bits);
+        Self {
+            n,
+            psi_pow: raw.iter().map(|&w| shoup_q(w)).collect(),
+            fwd_tw: (0..n).map(|i| shoup_q(raw[brv(i)])).collect(),
+            inv_tw: (0..n).map(|i| shoup_q(raw[(two_n - brv(i)) % two_n])).collect(),
+            n_inv: shoup_q(powq(n as u64, Q_STREAM - 2)),
+            swaps: (0..n).filter_map(|i| (i < brv(i)).then(|| (i as u32, brv(i) as u32))).collect(),
+        }
     }
 
-    /// One block: rows' `y` are the `n` values `Y[jb n + i]` mod `q` of that block, `keys[t]` the row's key.
-    pub(crate) fn block(&self, jb: usize, y_rows: &[Vec<u64>], keys: &[KeySpecs]) -> BlockOut {
-        let (aux, p) = (&*self.aux, &self.p);
-        let f = mask_polys(aux, p, &self.a_specs, self.w, jb);
-        let (wp, wm) = chain_inputs(aux, p, &f);
-        drop(f);
-        let rows = y_rows.len();
-        let mut c0: Vec<[Vec<u64>; 2]> = (0..rows).map(|_| [vec![0u64; p.n], vec![0u64; p.n]]).collect();
-        let mut finals: [Vec<u64>; 2] = [Vec::new(), Vec::new()];
-        for (ch, w_k) in [wp, wm].iter().enumerate() {
-            let a_specs = if ch == 0 { &self.ksk_a.plus } else { &self.ksk_a.minus };
-            let mut visit = |_k: usize, _digits: &[Vec<i64>], dspec: &[Vec<u64>]| {
-                for (t, key) in keys.iter().enumerate() {
-                    let b_specs = if ch == 0 { &key.plus } else { &key.minus };
-                    let moved = tau(5, &c0[t][ch]);
-                    let mut acc = Acc::new(p.n);
-                    for (sp, ds) in b_specs.iter().zip(dspec) {
-                        acc.mul_add(sp, ds);
-                    }
-                    let mut next = acc.finish(aux);
-                    add_poly(&mut next, &moved);
-                    c0[t][ch] = next;
-                }
-            };
-            finals[ch] = run_chain(aux, p, w_k, a_specs, &mut visit);
+    pub(crate) fn for_degree(n: usize) -> Arc<Self> {
+        static TABLES: OnceLock<Mutex<Vec<Arc<NttQ>>>> = OnceLock::new();
+        let mut tables = TABLES.get_or_init(|| Mutex::new(Vec::new())).lock().expect("ntt_q table lock");
+        if let Some(t) = tables.iter().find(|t| t.n == n) {
+            return t.clone();
         }
-        let b_star = (0..rows)
-            .map(|t| {
-                let mut b = y_rows[t].clone();
-                add_poly(&mut b, &c0[t][0]);
-                add_poly(&mut b, &c0[t][1]);
-                b
+        let t = Arc::new(Self::new(n));
+        tables.push(t.clone());
+        t
+    }
+
+    fn bit_reverse(&self, a: &mut [u64]) {
+        for &(i, j) in &self.swaps {
+            a.swap(i as usize, j as usize);
+        }
+    }
+
+    /// Forward negacyclic NTT: `out[r] = sum_i a[i] * psi_q^((2r + 1) * i)` (canonical residues in and out).
+    /// Harvey butterflies keep every value in `[0, 4q)` (`4q < 2^60`) and reduce once at the end.
+    pub(crate) fn fwd(&self, a: &mut [u64]) {
+        let n = self.n;
+        assert_eq!(a.len(), n);
+        let two_q = 2 * Q_STREAM;
+        let (mut t, mut m) = (n, 1);
+        while m < n {
+            t >>= 1;
+            for (blk, &(w, ws)) in a.chunks_exact_mut(2 * t).zip(&self.fwd_tw[m..2 * m]) {
+                let (lo, hi) = blk.split_at_mut(t);
+                for (x, y) in lo.iter_mut().zip(hi.iter_mut()) {
+                    let u = red_2q(*x);
+                    let v = mul_shoup_lazy(*y, w, ws);
+                    *x = u + v;
+                    *y = u + two_q - v;
+                }
+            }
+            m <<= 1;
+        }
+        for x in a.iter_mut() {
+            *x = red_q(red_2q(*x));
+        }
+        self.bit_reverse(a);
+    }
+
+    /// `n` times the inverse transform, Gentleman-Sande with values in `[0, 2q)`; the output is left in `[0, 2q)`.
+    fn inv_unscaled_lazy(&self, a: &mut [u64]) {
+        let n = self.n;
+        assert_eq!(a.len(), n);
+        let two_q = 2 * Q_STREAM;
+        self.bit_reverse(a);
+        let (mut t, mut m) = (1, n);
+        while m > 1 {
+            let h = m >> 1;
+            for (blk, &(w, ws)) in a.chunks_exact_mut(2 * t).zip(&self.inv_tw[h..m]) {
+                let (lo, hi) = blk.split_at_mut(t);
+                for (x, y) in lo.iter_mut().zip(hi.iter_mut()) {
+                    let (u, v) = (*x, *y);
+                    *x = red_2q(u + v);
+                    *y = mul_shoup_lazy(u + two_q - v, w, ws);
+                }
+            }
+            t <<= 1;
+            m = h;
+        }
+    }
+
+    /// Inverse negacyclic NTT: `out[j] = n^{-1} * sum_r a[r] * psi_q^(-(2r + 1) * j)`.
+    pub(crate) fn inv(&self, a: &mut [u64]) {
+        self.inv_unscaled_lazy(a);
+        let (w, ws) = self.n_inv;
+        for x in a.iter_mut() {
+            *x = mul_shoup_q(*x, w, ws);
+        }
+    }
+
+    /// Transpose of [`Self::fwd`]: `out[i] = sum_s a[s] * psi_q^((2s + 1) * i)`, which is `n * inv(reverse(a))`
+    /// because `psi^((2 (n - 1 - s) + 1) i) = psi^(-(2s + 1) i)`.
+    pub(crate) fn fwd_transpose(&self, a: &mut [u64]) {
+        a.reverse();
+        self.inv_unscaled_lazy(a);
+        for x in a.iter_mut() {
+            *x = red_q(*x);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Block engine over Z_q: mask spectra, chain inputs, the public chains, rows and probes
+// ---------------------------------------------------------------------------------------------------------
+//
+// Everything stays in the slot domain of [`NttQ`] (`slot r = value at psi^(2r + 1)`), where `tau_g` is the
+// slot permutation `r -> (g (2r + 1) - 1) / 2` and a product is pointwise. The only sequential work is the
+// public Horner chain `c1 <- sum_l a_l * D_l(tau_5(c1)) + W_k`, which needs the coefficient domain once per
+// step to cut digits: `ell` forward transforms and one inverse. Its digit spectra `D^_{k,l}` are kept, and
+// the session part of the packing is then the unrolled sum
+//
+// `c0^[r] = sum_k sum_l D^_{k,l}[s] b^_l[s]`, `2s + 1 = (2r + 1) 5^k`
+//
+// (the `-` chain reads `b^_l[n - 1 - s]`, the slots of `tau_{-1}(b_l)`), independent per output slot and per
+// row, with one inverse transform per row at the end. The probe adjoint is the same sum read the other way.
+
+/// Bytes of block state the engine keeps resident across a batch of blocks.
+const ENGINE_RESIDENT_BYTES: usize = 2 << 30;
+
+/// Output columns per task of [`Engine::mask_spectra`].
+const MASK_GROUP: usize = 16;
+
+/// Slot-domain chain state of one output block.
+pub(crate) struct BlockChains {
+    /// Final `c1` of the `+` and `-` chain: the public `A_1`, `A_2` of the block (coefficients).
+    a: [Vec<u64>; 2],
+    /// Digit spectra of both chains, `d[ch][(k * n + s) * ell + l]` (empty when not kept).
+    d: [Vec<u64>; 2],
+}
+
+/// Everything about a layer the block engine reads: the Shoup pairs of `NTT(a_b)` of every `A` block and of
+/// `NTT(a_l)` of the key's public parts, slot-reversed for the `-` chain.
+pub(crate) struct Engine<'a> {
+    ntt: Arc<NttQ>,
+    p: StreamParams,
+    a_hat: Vec<Vec<(u64, u64)>>,
+    ksk_a_hat: [Vec<Vec<(u64, u64)>>; 2],
+    w: &'a IntWeight,
+}
+
+impl<'a> Engine<'a> {
+    pub(crate) fn new(p: &StreamParams, seed: &Digest, layer: u64, w: &'a IntWeight) -> Self {
+        let ntt = NttQ::for_degree(p.n);
+        let a_hat = par_map(w.k.div_ceil(p.n), |b| {
+            let mut a = expand_a_block(seed, p, layer, b);
+            ntt.fwd(&mut a);
+            a.into_iter().map(shoup_q).collect()
+        });
+        let plus: Vec<Vec<(u64, u64)>> = expand_ksk_a(seed, p)
+            .into_iter()
+            .map(|mut a| {
+                ntt.fwd(&mut a);
+                a.into_iter().map(shoup_q).collect()
             })
             .collect();
-        let [a1, a2] = finals;
-        BlockOut { a1, a2, b_star }
+        let minus = plus.iter().map(|v| v.iter().rev().copied().collect()).collect();
+        Self { ntt, p: *p, a_hat, ksk_a_hat: [plus, minus], w }
     }
+
+    /// Slot spectra of the block's mask polynomials, `f'_i^ = n^{-1} sum_b a_b^ . NTT(w~_{b, jb n + i})`, one
+    /// vector per column `i` (zero past the last column). Columns go in groups of [`MASK_GROUP`] so that each
+    /// weight row is read as one contiguous run.
+    pub(crate) fn mask_spectra(&self, jb: usize) -> Vec<Vec<u64>> {
+        let (n, w) = (self.p.n, self.w);
+        let (ni, nis) = shoup_q(powq(n as u64, Q_STREAM - 2));
+        let groups = par_map(n.div_ceil(MASK_GROUP), |g| {
+            let c0 = jb * n + g * MASK_GROUP;
+            let cols = MASK_GROUP.min(w.n.saturating_sub(c0)).min(n - g * MASK_GROUP);
+            let mut acc = vec![vec![0u64; n]; MASK_GROUP.min(n - g * MASK_GROUP)];
+            if cols == 0 {
+                return acc;
+            }
+            let mut wp = vec![vec![0u64; n]; cols];
+            for (b, a) in self.a_hat.iter().enumerate() {
+                for v in &mut wp {
+                    v.fill(0);
+                }
+                for c in 0..n.min(w.k.saturating_sub(b * n)) {
+                    let at = (b * n + c) * w.n + c0;
+                    for (v, &x) in wp.iter_mut().zip(&w.w[at..at + cols]) {
+                        // `w~(X) = sum_c W[b n + c] X^-c`, `X^-c = -X^(n-c)`
+                        if c == 0 {
+                            v[0] = res_small(x as i64);
+                        } else {
+                            v[n - c] = res_small(-(x as i64));
+                        }
+                    }
+                }
+                for (o, v) in acc.iter_mut().zip(&mut wp) {
+                    self.ntt.fwd(v);
+                    for ((o, &x), &(aw, aws)) in o.iter_mut().zip(v.iter()).zip(a) {
+                        *o = addq(*o, mul_shoup_q(x, aw, aws));
+                    }
+                }
+            }
+            for o in acc.iter_mut().take(cols) {
+                for x in o.iter_mut() {
+                    *x = mul_shoup_q(*x, ni, nis);
+                }
+            }
+            acc
+        });
+        groups.into_iter().flatten().collect()
+    }
+
+    /// Slot spectra of the chain inputs, `[plus, minus][k * n + r]`, from the mask spectra:
+    /// `W^+_k(psi^u) = sum_i f'_i(psi^u) psi^(u i 5^-k)` with `u = 2r + 1` odd, so for each slot `r` all `2n`
+    /// needed powers are the negacyclic transform of `(f'_i^[r])_i`; `W^-_k(psi^-u)` reads the conjugate power.
+    pub(crate) fn chain_inputs_hat(&self, f: &[Vec<u64>]) -> [Vec<u64>; 2] {
+        let (n, m) = (self.p.n, self.p.chain_len());
+        let two_n = 2 * n;
+        let tile = 32.min(n);
+        let mut v = vec![0u64; n * n];
+        crate::par::par_chunks_mut(&mut v, tile * n, |rc, rows| {
+            for (i, fi) in f.iter().enumerate() {
+                for (rr, &x) in fi[rc * tile..(rc + 1) * tile].iter().enumerate() {
+                    rows[rr * n + i] = x;
+                }
+            }
+            for row in rows.chunks_exact_mut(n) {
+                self.ntt.fwd(row);
+            }
+        });
+        let hk = inv5_powers(n, m);
+        let mut plus = vec![0u64; m * n];
+        let mut minus = vec![0u64; m * n];
+        crate::par::par_chunks_mut(&mut plus, n, |k, out| {
+            for (r, o) in out.iter_mut().enumerate() {
+                *o = v[r * n + ((2 * r + 1) * hk[k] % two_n) / 2];
+            }
+        });
+        crate::par::par_chunks_mut(&mut minus, n, |k, out| {
+            for r in 0..n {
+                out[n - 1 - r] = v[r * n + n - 1 - ((2 * r + 1) * hk[k] % two_n) / 2];
+            }
+        });
+        [plus, minus]
+    }
+
+    /// One public Horner chain, `k = m - 1 .. 0`: `c1 <- INTT(sum_l a_l^ . NTT(D_l(tau_5(c1))) + W_k^)`. Returns
+    /// the final `c1` and, if `keep`, every step's digit spectra `[(k * n + s) * ell + l]`.
+    fn chain(&self, ch: usize, w_hat: &[u64], keep: bool) -> (Vec<u64>, Vec<u64>) {
+        let p = &self.p;
+        let (n, m, ell) = (p.n, p.chain_len(), p.ell);
+        let a = &self.ksk_a_hat[ch];
+        let (half, mask) = (1i64 << (p.z_bits - 1), (1i64 << p.z_bits) - 1);
+        let mut d = if keep { vec![0u64; m * n * ell] } else { Vec::new() };
+        let (mut c1, mut c1p, mut acc) = (vec![0u64; n], vec![0u64; n], vec![0u64; n]);
+        let mut dig = vec![0u64; ell * n];
+        for k in (0..m).rev() {
+            for (i, &v) in c1.iter().enumerate() {
+                let e = (5 * i) & (2 * n - 1);
+                // `tau_5`: coefficient `i` moves to `5i mod 2n`, negated past `n` (`red_q(q - 0) = 0`)
+                c1p[e & (n - 1)] = if e & n == 0 { v } else { red_q(Q_STREAM - v) };
+            }
+            for (i, &v) in c1p.iter().enumerate() {
+                let mut v = center_q(v);
+                for l in 0..ell - 1 {
+                    let digit = ((v + half) & mask) - half;
+                    dig[l * n + i] = res_small(digit);
+                    v = (v - digit) >> p.z_bits;
+                }
+                dig[(ell - 1) * n + i] = res_small(v);
+            }
+            acc.copy_from_slice(&w_hat[k * n..(k + 1) * n]);
+            for (l, dl) in dig.chunks_exact_mut(n).enumerate() {
+                self.ntt.fwd(dl);
+                for ((o, &x), &(w, ws)) in acc.iter_mut().zip(dl.iter()).zip(&a[l]) {
+                    *o = red_q(*o + mul_shoup_q(x, w, ws));
+                }
+            }
+            c1.copy_from_slice(&acc);
+            self.ntt.inv(&mut c1);
+            if keep {
+                let step = &mut d[k * n * ell..(k + 1) * n * ell];
+                for (l, dl) in dig.chunks_exact(n).enumerate() {
+                    for (s, &x) in dl.iter().enumerate() {
+                        step[s * ell + l] = x;
+                    }
+                }
+            }
+        }
+        (c1, d)
+    }
+
+    /// Both chains of block `jb`, the two in parallel.
+    fn block_chains(&self, jb: usize, keep: bool) -> BlockChains {
+        for_units(std::slice::from_ref(self), &[(0, jb)], keep, |_, _, bc| bc).pop().expect("one block")
+    }
+
+    /// Runs `f(jb, chains)` for every block of this layer in order ([`for_layer_blocks`]).
+    fn for_blocks(&self, keep: bool, mut f: impl FnMut(usize, BlockChains)) {
+        for_layer_blocks(std::slice::from_ref(self), keep, |_, jb, bc| f(jb, bc));
+    }
+
+    /// Session keys in the slot domain: `out[t][s * ell + l] = NTT(b_l)[s]`.
+    fn key_slots(&self, upload: &[KskUpload]) -> Vec<Vec<u64>> {
+        let (n, ell) = (self.p.n, self.p.ell);
+        par_map(upload.len(), |t| {
+            let mut out = vec![0u64; n * ell];
+            let mut v = vec![0u64; n];
+            for (l, b) in upload[t].b.iter().enumerate() {
+                v.copy_from_slice(b);
+                self.ntt.fwd(&mut v);
+                for (s, &x) in v.iter().enumerate() {
+                    out[s * ell + l] = x;
+                }
+            }
+            out
+        })
+    }
+
+    /// `c0^+ + c0^-` of one block for every row, as coefficients: `rows x n`. The digit spectra are streamed in
+    /// storage order (step `k`, slot `s`) and each product lands in output slot `r` with `2r + 1 = (2s + 1) 5^-k`;
+    /// every task owns a run of steps and its own accumulators for a group of at most `4 MiB / (16 n)` rows.
+    fn pack_rows(&self, bc: &BlockChains, keys: &[Vec<u64>]) -> Vec<Vec<u64>> {
+        let group = ((1usize << 22) / (16 * self.p.n)).max(1);
+        keys.chunks(group).flat_map(|ks| self.pack_row_group(bc, ks)).collect()
+    }
+
+    fn pack_row_group(&self, bc: &BlockChains, keys: &[Vec<u64>]) -> Vec<Vec<u64>> {
+        let (n, m, ell, rows) = (self.p.n, self.p.chain_len(), self.p.ell, keys.len());
+        let mask = 2 * n - 1;
+        let hk = inv5_powers(n, m);
+        // `2 ell` products below `2^116` per step and accumulator: at most `2^11` per run keeps a `u128` exact
+        let run = (2048 / (2 * ell)).clamp(1, 32);
+        let parts = par_map(m.div_ceil(run), |c| {
+            let mut acc = vec![0u128; rows * n];
+            for k in c * run..((c + 1) * run).min(m) {
+                let (dp, dm) = (&bc.d[0][k * n * ell..(k + 1) * n * ell], &bc.d[1][k * n * ell..(k + 1) * n * ell]);
+                for s in 0..n {
+                    let r = (((2 * s + 1) * hk[k]) & mask) >> 1;
+                    let (dps, dms) = (&dp[s * ell..(s + 1) * ell], &dm[s * ell..(s + 1) * ell]);
+                    for (t, key) in keys.iter().enumerate() {
+                        let (kp, km) = (&key[s * ell..(s + 1) * ell], &key[(n - 1 - s) * ell..(n - s) * ell]);
+                        let mut x = 0u128;
+                        for l in 0..ell {
+                            x += dps[l] as u128 * kp[l] as u128 + dms[l] as u128 * km[l] as u128;
+                        }
+                        acc[t * n + r] += x;
+                    }
+                }
+            }
+            acc.into_iter().map(|a| (a % Q_STREAM as u128) as u64).collect::<Vec<u64>>()
+        });
+        par_map(rows, |t| {
+            let mut v = vec![0u64; n];
+            for part in &parts {
+                for (o, &x) in v.iter_mut().zip(&part[t * n..(t + 1) * n]) {
+                    *o = addq(*o, x);
+                }
+            }
+            self.ntt.inv(&mut v);
+            v
+        })
+    }
+
+    /// Adds the slot-domain adjoint of this block's packing on each probe to `c_hat[t][l * n + s]`: with
+    /// `rho'_t = n^{-1} reverse(NTT(rho_t))` (the transpose of the inverse transform),
+    /// `c^_l[s] += sum_k rho'[r_k(s)] D^+_{k,l}[s] + sum_k rho'[r_k(n-1-s)] D^-_{k,l}[n-1-s]`, `2 r_k(s) + 1 = (2s+1) 5^-k`.
+    /// The digit spectra are streamed in storage order, a run of steps per task.
+    fn adjoint_hat(&self, bc: &BlockChains, rhos: &[Vec<u64>], c_hat: &mut [Vec<u64>]) {
+        let (n, m, ell, probes) = (self.p.n, self.p.chain_len(), self.p.ell, rhos.len());
+        let mask = 2 * n - 1;
+        let hk = inv5_powers(n, m);
+        let (ni, nis) = self.ntt.n_inv;
+        let rho_p: Vec<Vec<u64>> = rhos
+            .iter()
+            .map(|rho| {
+                let mut v = rho.clone();
+                self.ntt.fwd(&mut v);
+                v.reverse();
+                v.iter().map(|&x| mul_shoup_q(x, ni, nis)).collect()
+            })
+            .collect();
+        // two products below `2^116` per step and accumulator, at most `2^11` per run
+        let run = 32;
+        let parts = par_map(m.div_ceil(run), |c| {
+            // `acc[(t * ell + l) * n + s]`
+            let mut acc = vec![0u128; probes * ell * n];
+            for k in c * run..((c + 1) * run).min(m) {
+                for (ch, d) in bc.d.iter().enumerate() {
+                    let dk = &d[k * n * ell..(k + 1) * n * ell];
+                    for s in 0..n {
+                        let r = (((2 * s + 1) * hk[k]) & mask) >> 1;
+                        let so = if ch == 0 { s } else { n - 1 - s };
+                        let dv = &dk[s * ell..(s + 1) * ell];
+                        for (t, rp) in rho_p.iter().enumerate() {
+                            let x = rp[r] as u128;
+                            for (l, &dl) in dv.iter().enumerate() {
+                                acc[(t * ell + l) * n + so] += x * dl as u128;
+                            }
+                        }
+                    }
+                }
+            }
+            acc.into_iter().map(|a| (a % Q_STREAM as u128) as u64).collect::<Vec<u64>>()
+        });
+        for part in &parts {
+            for (t, ct) in c_hat.iter_mut().enumerate() {
+                for (o, &x) in ct.iter_mut().zip(&part[t * ell * n..(t + 1) * ell * n]) {
+                    *o = addq(*o, x);
+                }
+            }
+        }
+    }
+
+    /// `c[t][l] = (H'_W^T rho_t)_l` over the blocks of a layer with `n_cols` outputs; `rho_of(jb)` gives every
+    /// probe's block `jb` coefficients (`0` past `n_cols`).
+    fn packing_adjoint(&self, n_cols: usize, probes: usize, rho_of: impl Fn(usize) -> Vec<Vec<u64>>) -> Vec<Vec<Vec<u64>>> {
+        let (n, ell) = (self.p.n, self.p.ell);
+        let mut c_hat = vec![vec![0u64; ell * n]; probes];
+        debug_assert_eq!(self.p.blocks(n_cols), self.p.blocks(self.w.n));
+        self.for_blocks(true, |jb, bc| self.adjoint_hat(&bc, &rho_of(jb), &mut c_hat));
+        c_hat
+            .into_iter()
+            .map(|ct| {
+                ct.chunks_exact(n)
+                    .map(|cl| {
+                        let mut v = cl.to_vec();
+                        self.ntt.fwd_transpose(&mut v);
+                        v
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+}
+
+/// Runs `f(layer, jb, chains)` for every block of every layer (all layers share `StreamParams`), in order, and
+/// collects the results. Blocks are taken in batches whose `2 * batch` public chains run side by side on the
+/// pool, `batch` bounded by the thread count and by [`ENGINE_RESIDENT_BYTES`] of kept chain state, so many small
+/// layers fill the machine as well as one wide one.
+fn for_layer_blocks<T>(engines: &[Engine], keep: bool, f: impl FnMut(usize, usize, BlockChains) -> T) -> Vec<T> {
+    let units: Vec<(usize, usize)> =
+        engines.iter().enumerate().flat_map(|(li, e)| (0..e.p.blocks(e.w.n)).map(move |jb| (li, jb))).collect();
+    for_units(engines, &units, keep, f)
+}
+
+/// [`for_layer_blocks`] over an explicit list of `(layer, block)` units.
+fn for_units<T>(engines: &[Engine], units: &[(usize, usize)], keep: bool, mut f: impl FnMut(usize, usize, BlockChains) -> T) -> Vec<T> {
+    let Some(first) = engines.first() else { return Vec::new() };
+    let p = first.p;
+    debug_assert!(engines.iter().all(|e| e.p == p));
+    let n = p.n;
+    let per_block = if keep { (p.ell + 2) * n * n * 8 } else { 2 * n * n * 8 };
+    let batch = (ENGINE_RESIDENT_BYTES / per_block).clamp(1, crate::par::num_threads().div_ceil(2).max(1));
+    let mut out = Vec::with_capacity(units.len());
+    for us in units.chunks(batch) {
+        let inputs: Vec<[Vec<u64>; 2]> = us.iter().map(|&(li, jb)| engines[li].chain_inputs_hat(&engines[li].mask_spectra(jb))).collect();
+        let mut chains = par_map(2 * us.len(), |u| engines[us[u / 2].0].chain(u % 2, &inputs[u / 2][u % 2], keep)).into_iter();
+        drop(inputs);
+        for &(li, jb) in us {
+            let (a1, d1) = chains.next().expect("plus chain");
+            let (a2, d2) = chains.next().expect("minus chain");
+            out.push(f(li, jb, BlockChains { a: [a1, a2], d: [d1, d2] }));
+        }
+    }
+    out
 }
 
 fn mask_public_digest(p: &StreamParams, seed: &Digest, layer: u64, w_digest: &Digest, a1: &[Vec<u64>], a2: &[Vec<u64>]) -> Digest {
@@ -1100,7 +1558,9 @@ impl KskUpload {
     }
 }
 
-pub(crate) fn cbd(st: &mut FieldStream) -> i64 {
+/// One centered binomial `CBD(STREAM_CBD_ETA)` noise sample drawn from `st`: the error distribution
+/// of every `StreamReinsPIRe` ciphertext, including those assembled outside this crate.
+pub fn cbd(st: &mut FieldStream) -> i64 {
     let mut acc = 0i64;
     let mut rem = STREAM_CBD_ETA;
     while rem >= 64 {
@@ -1944,204 +2404,34 @@ pub const H_COL_NODE_DOMAIN: &[u8] = b"DPW/HCOL/NODE/v1";
 pub const H_MAT_LEAF_DOMAIN: &[u8] = b"DPW/HMAT/COL/v1";
 pub const H_MAT_NODE_DOMAIN: &[u8] = b"DPW/HMAT/NODE/v1";
 
-#[inline(always)]
-fn shoup_q(w: u64) -> (u64, u64) {
-    (w, (((w as u128) << 64) / Q_STREAM as u128) as u64)
-}
-
-#[inline(always)]
-fn mul_shoup_q(a: u64, w: u64, ws: u64) -> u64 {
-    let hi = ((a as u128 * ws as u128) >> 64) as u64;
-    let r = a.wrapping_mul(w).wrapping_sub(hi.wrapping_mul(Q_STREAM));
-    if r >= Q_STREAM { r - Q_STREAM } else { r }
-}
-
-/// Native negacyclic NTT over `Z_{Q_STREAM}[X] / (X^n + 1)` (`2^28 | (Q_STREAM - 1)` gives primitive
-/// `2n`-th roots of unity for every power-of-two `4 <= n <= STREAM_RING_N_MAX`).
-/// Natural slot order: `hat[r] = p(psi_q^(2r + 1))`.
-pub(crate) struct NttQ {
-    n: usize,
-    psi_pow: Vec<(u64, u64)>,
-    inv_post: Vec<(u64, u64)>,
-    n_inv: (u64, u64),
-}
-
-impl NttQ {
-    fn new(n: usize) -> Self {
-        assert!(n.is_power_of_two() && (4..=STREAM_RING_N_MAX).contains(&n), "ring degree {n} outside 4..={STREAM_RING_N_MAX}");
-        let two_n = 2 * n;
-        let exp = (Q_STREAM - 1) / two_n as u64;
-        let psi = (2u64..)
-            .map(|g| powq(g, exp))
-            .find(|&p| powq(p, n as u64) == Q_STREAM - 1)
-            .expect("primitive 2n-th root in Z_{Q_STREAM}");
-        let mut raw = vec![1u64; two_n];
-        for i in 1..two_n {
-            raw[i] = mulq(raw[i - 1], psi);
-        }
-        let n_inv_raw = powq(n as u64, Q_STREAM - 2);
-        let psi_pow: Vec<(u64, u64)> = raw.iter().map(|&w| shoup_q(w)).collect();
-        let inv_post: Vec<(u64, u64)> = (0..n)
-            .map(|j| shoup_q(mulq(n_inv_raw, raw[(two_n - j) % two_n])))
-            .collect();
-        Self { n, psi_pow, inv_post, n_inv: shoup_q(n_inv_raw) }
-    }
-
-    pub(crate) fn for_degree(n: usize) -> Arc<Self> {
-        static TABLES: OnceLock<Mutex<Vec<Arc<NttQ>>>> = OnceLock::new();
-        let mut tables = TABLES.get_or_init(|| Mutex::new(Vec::new())).lock().expect("ntt_q table lock");
-        if let Some(t) = tables.iter().find(|t| t.n == n) {
-            return t.clone();
-        }
-        let t = Arc::new(Self::new(n));
-        tables.push(t.clone());
-        t
-    }
-
-    /// Cyclic length-`n` DFT with root `psi_q^2` (`inverse = false`) or `psi_q^-2` (`inverse = true`).
-    fn cyc(&self, a: &mut [u64], inverse: bool) {
-        let n = self.n;
-        let two_n = 2 * n;
-        debug_assert_eq!(a.len(), n);
-        let bits = n.trailing_zeros();
-        for i in 0..n {
-            let j = i.reverse_bits() >> (usize::BITS - bits);
-            if i < j {
-                a.swap(i, j);
-            }
-        }
-        let mut len = 2;
-        while len <= n {
-            let (stride, half) = (two_n / len, len / 2);
-            for start in (0..n).step_by(len) {
-                for j in 0..half {
-                    let idx = j * stride;
-                    let (w, ws) = if inverse { self.psi_pow[(two_n - idx) % two_n] } else { self.psi_pow[idx] };
-                    let (u, v) = (a[start + j], mul_shoup_q(a[start + j + half], w, ws));
-                    a[start + j] = addq(u, v);
-                    a[start + j + half] = subq(u, v);
+/// Extracts the first `live_cols <= eng.p.n` rows of the linear packing operator `H'_W` for a
+/// single output block from its slot-domain [`BlockChains`].
+fn extract_h_prime_block_from_chains(eng: &Engine<'_>, bc: &BlockChains, live_cols: usize) -> Vec<Vec<u64>> {
+    let p = &eng.p;
+    let (n, m, ell) = (p.n, p.chain_len(), p.ell);
+    let mask = 2 * n - 1;
+    let inv5 = inv5_powers(n, 2)[1];
+    let mut rows: Vec<Vec<u64>> = vec![vec![0u64; ell * n]; live_cols];
+    for l in 0..ell {
+        // column `sc` of `A_l`, then `INTT` of it: `cols[sc * n + r] = (INTT A_l)[r][sc]`
+        let mut cols = vec![0u64; n * n];
+        crate::par::par_chunks_mut(&mut cols, n, |sc, col| {
+            for (ch, s) in [(0usize, sc), (1, n - 1 - sc)] {
+                let mut e = 2 * s + 1;
+                for k in 0..m {
+                    col[e >> 1] = bc.d[ch][(k * n + s) * ell + l];
+                    e = (e * inv5) & mask;
                 }
             }
-            len <<= 1;
-        }
-    }
-
-    /// Forward negacyclic NTT: `out[r] = sum_i a[i] * psi_q^((2r + 1) * i)`.
-    pub(crate) fn fwd(&self, a: &mut [u64]) {
-        assert_eq!(a.len(), self.n);
-        for (x, &(w, ws)) in a.iter_mut().zip(&self.psi_pow) {
-            *x = mul_shoup_q(*x, w, ws);
-        }
-        self.cyc(a, false);
-    }
-
-    /// Inverse negacyclic NTT: `out[j] = n^{-1} * sum_r a[r] * psi_q^(-(2r + 1) * j)`.
-    pub(crate) fn inv(&self, a: &mut [u64]) {
-        assert_eq!(a.len(), self.n);
-        self.cyc(a, true);
-        for (x, &(w, ws)) in a.iter_mut().zip(&self.inv_post) {
-            *x = mul_shoup_q(*x, w, ws);
-        }
-    }
-
-    /// Transpose of [`Self::fwd`]: `out[i] = sum_s a[s] * psi_q^((2s + 1) * i)`.
-    pub(crate) fn fwd_transpose(&self, a: &mut [u64]) {
-        assert_eq!(a.len(), self.n);
-        self.cyc(a, false);
-        for (x, &(w, ws)) in a.iter_mut().zip(&self.psi_pow) {
-            *x = mul_shoup_q(*x, w, ws);
-        }
-    }
-}
-
-/// Extracts all `n` rows of the linear packing operator `H'_W` for column block `jb` using an
-/// already-initialized layer [`Ctx`] and [`NttQ`], running the `+` and `-` Horner chains in
-/// parallel and streaming one `n x n` gadget plane `l` at a time to bound peak memory.
-fn extract_h_prime_block_ntt_with_ctx(
-    ctx: &Ctx<'_>,
-    ntt: &NttQ,
-    jb: usize,
-) -> Vec<Vec<u64>> {
-    let p = &ctx.p;
-    let (n, m, two_n) = (p.n, p.chain_len(), 2 * p.n);
-    let f = mask_polys(&ctx.aux, p, &ctx.a_specs, ctx.w, jb);
-    let (wp, wm) = chain_inputs(&ctx.aux, p, &f);
-    drop(f);
-    let hk = inv5_powers(n, m);
-
-    // Run both Horner chains (`+` and `-`) concurrently; each produces `ell` flat `m x n` NTT tables
-    // (`ell * (n/2) * n` residues each, matching the exact memory footprint of `A_l` with zero aliasing).
-    let mut chain_hats: Vec<Vec<Vec<u64>>> = par_map(2, |ch| {
-        let w_k = if ch == 0 { &wp } else { &wm };
-        let a_specs = if ch == 0 { &ctx.ksk_a.plus } else { &ctx.ksk_a.minus };
-        let mut d_hats_chain: Vec<Vec<u64>> = vec![vec![0u64; m * n]; p.ell];
-        let mut scratch = vec![0u64; n];
-        let mut visit = |k: usize, digits: &[Vec<i64>], _dspec: &[Vec<u64>]| {
-            let off = k * n;
-            for (l, d_poly) in digits.iter().enumerate() {
-                for (dst, &d) in scratch.iter_mut().zip(d_poly.iter()) {
-                    *dst = res_q(d as i128);
-                }
-                ntt.fwd(&mut scratch);
-                d_hats_chain[l][off..off + n].copy_from_slice(&scratch);
-            }
-        };
-        run_chain(&ctx.aux, p, w_k, a_specs, &mut visit);
-        d_hats_chain
-    });
-    let minus_hats = chain_hats.pop().expect("minus chain");
-    let plus_hats = chain_hats.pop().expect("plus chain");
-    drop(wp);
-    drop(wm);
-
-    // Precompute `r_of_s[k][s] = (((2s + 1) * hk[k]) % 2n) >> 1` once across all `ell` planes.
-    let r_table: Vec<u32> = {
-        let mut tbl = vec![0u32; m * n];
-        for k in 0..m {
-            let hk_k = hk[k];
-            let row = &mut tbl[k * n..(k + 1) * n];
-            for (s, slot) in row.iter_mut().enumerate() {
-                *slot = ((((2 * s + 1) * hk_k) % two_n) >> 1) as u32;
-            }
-        }
-        tbl
-    };
-
-    // H'_{W, l} = INTT * A_l * NTT: scatter one `n x n` plane `l` at a time, then column INTTs and row NTT^T.
-    let mut rows: Vec<Vec<u64>> = vec![vec![0u64; p.ell * n]; n];
-    for (l, (plus_l, minus_l)) in plus_hats.into_iter().zip(minus_hats.into_iter()).enumerate() {
-        let mut col_buf = vec![0u64; n * n];
-        for k in 0..m {
-            let off = k * n;
-            let r_row = &r_table[off..off + n];
-            let p_row = &plus_l[off..off + n];
-            let m_row = &minus_l[off..off + n];
-            for s in 0..n {
-                let r = r_row[s] as usize;
-                col_buf[s * n + r] = p_row[s];
-                col_buf[(n - 1 - s) * n + r] = m_row[s];
-            }
-        }
-        drop(plus_l);
-        drop(minus_l);
-
-        let m_cols: Vec<Vec<u64>> = par_map(n, |s| {
-            let mut col = col_buf[s * n..(s + 1) * n].to_vec();
-            ntt.inv(&mut col);
-            col
+            eng.ntt.inv(col);
         });
-        drop(col_buf);
-        let h_rows_l: Vec<Vec<u64>> = par_map(n, |j| {
-            let mut row = Vec::with_capacity(n);
-            for col in &m_cols {
-                row.push(col[j]);
-            }
-            ntt.fwd_transpose(&mut row);
+        let h_rows: Vec<Vec<u64>> = par_map(live_cols, |j| {
+            let mut row: Vec<u64> = (0..n).map(|sc| cols[sc * n + j]).collect();
+            eng.ntt.fwd_transpose(&mut row);
             row
         });
-        drop(m_cols);
-        for (j, h_row) in h_rows_l.into_iter().enumerate() {
-            rows[j][l * n..(l + 1) * n].copy_from_slice(&h_row);
+        for (dst, h) in rows.iter_mut().zip(h_rows) {
+            dst[l * n..(l + 1) * n].copy_from_slice(&h);
         }
     }
     rows
@@ -2149,7 +2439,8 @@ fn extract_h_prime_block_ntt_with_ctx(
 
 /// Extracts all `n` rows of the linear packing operator `H'_W` for column block `jb` (columns
 /// `jb * n .. jb * n + n`) in `O(ell * n^2 log n)` via the simply-transitive action `<5> U -<5> = Z_{2n}^*`
-/// in the native `Z_{Q_STREAM}` negacyclic NTT domain.
+/// in the native `Z_{Q_STREAM}` negacyclic NTT domain: `H'_{W,l} = INTT * A_l * NTT` with
+/// `A_l[r_k(s)][s] = D^+_{k,l}[s]` and `A_l[r_k(s)][n - 1 - s] = D^-_{k,l}[s]` (`2 r_k(s) + 1 = (2s + 1) 5^-k`).
 ///
 /// Row `j_local` of the returned `Vec<Vec<u64>>` has length `p.ell * p.n` (gadget-major, matching
 /// [`KskUpload::to_bytes`]) and satisfies `b*_{t, jb * n + j_local} - Y_{t, jb * n + j_local} == <row, ksk_b[t]> mod Q_STREAM`.
@@ -2164,15 +2455,15 @@ pub fn extract_h_prime_block_ntt(
     if w.k == 0 || w.n == 0 || jb >= p.blocks(w.n) {
         return Err(StreamError::Shape);
     }
-    let ctx = Ctx::new(p, seed, layer, w);
-    let ntt = NttQ::for_degree(p.n);
-    Ok(extract_h_prime_block_ntt_with_ctx(&ctx, &ntt, jb))
+    let eng = Engine::new(p, seed, layer, w);
+    let bc = eng.block_chains(jb, true);
+    Ok(extract_h_prime_block_from_chains(&eng, &bc, p.n))
 }
 
 /// Computes all `w.n` column roots `h_col_root[0..w.n]` and the Level-2 matrix root `h_matrix_root`
-/// for `w` using the blockwise `O(ell * n^2 log n)` NTT extractor ([`extract_h_prime_block_ntt`]),
-/// sharing `Ctx` and `NttQ` across all column blocks and parallelizing Horner chains, NTTs, and
-/// SHA-256 column Merkle trees across CPU cores with bounded peak memory.
+/// for `w` using the native `Z_{Q_STREAM}` slot-domain block engine ([`Engine`]), sharing key/mask
+/// setup across all column blocks and parallelizing Horner chains, NTTs, and SHA-256 column Merkle
+/// trees across CPU cores under the bounded resident memory budget.
 pub fn h_matrix_root_ntt(
     p: &StreamParams,
     seed: &Digest,
@@ -2183,124 +2474,38 @@ pub fn h_matrix_root_ntt(
     if w.k == 0 || w.n == 0 {
         return Err(StreamError::Shape);
     }
-    let (n, m, two_n) = (p.n, p.chain_len(), 2 * p.n);
-    let blocks = p.blocks(w.n);
-    let ctx = Ctx::new(p, seed, layer, w);
-    let ntt = NttQ::for_degree(n);
-    let hk = inv5_powers(n, m);
-
-    let r_table: Vec<u32> = {
-        let mut tbl = vec![0u32; m * n];
-        for k in 0..m {
-            let hk_k = hk[k];
-            let row = &mut tbl[k * n..(k + 1) * n];
-            for (s, slot) in row.iter_mut().enumerate() {
-                *slot = ((((2 * s + 1) * hk_k) % two_n) >> 1) as u32;
-            }
-        }
-        tbl
-    };
-
-    // Bound simultaneous blocks in flight so peak RAM stays tight even at n = 4096.
-    let batch_blocks = if n >= 4096 { 2 } else if n >= 2048 { 4 } else { 8 };
+    let n = p.n;
+    let eng = Engine::new(p, seed, layer, w);
     let mut col_roots = Vec::with_capacity(w.n);
-
-    for batch_start in (0..blocks).step_by(batch_blocks) {
-        let batch_end = (batch_start + batch_blocks).min(blocks);
-        let b_cnt = batch_end - batch_start;
-
-        // 1. Build chain inputs `(wp, wm)` for the batch (each block's `mask_polys` saturates cores).
-        let mut chain_inputs_batch: Vec<(Vec<Vec<u64>>, Vec<Vec<u64>>)> = Vec::with_capacity(b_cnt);
-        for jb in batch_start..batch_end {
-            let f = mask_polys(&ctx.aux, p, &ctx.a_specs, ctx.w, jb);
-            let pair = chain_inputs(&ctx.aux, p, &f);
-            drop(f);
-            chain_inputs_batch.push(pair);
+    let mut first_err: Option<StreamError> = None;
+    eng.for_blocks(true, |jb, bc| {
+        if first_err.is_some() {
+            return;
         }
-
-        // 2. Run all `2 * b_cnt` Horner chains concurrently across CPU cores with zero lock contention.
-        let chain_results: Vec<Vec<Vec<u64>>> = par_map(2 * b_cnt, |idx| {
-            let bi = idx / 2;
-            let ch = idx & 1;
-            let w_k = if ch == 0 { &chain_inputs_batch[bi].0 } else { &chain_inputs_batch[bi].1 };
-            let a_specs = if ch == 0 { &ctx.ksk_a.plus } else { &ctx.ksk_a.minus };
-            let mut d_hats_chain: Vec<Vec<u64>> = vec![vec![0u64; m * n]; p.ell];
-            let mut scratch = vec![0u64; n];
-            let mut visit = |k: usize, digits: &[Vec<i64>], _dspec: &[Vec<u64>]| {
-                let off = k * n;
-                for (l, d_poly) in digits.iter().enumerate() {
-                    for (dst, &d) in scratch.iter_mut().zip(d_poly.iter()) {
-                        *dst = res_q(d as i128);
-                    }
-                    ntt.fwd(&mut scratch);
-                    d_hats_chain[l][off..off + n].copy_from_slice(&scratch);
-                }
-            };
-            run_chain(&ctx.aux, p, w_k, a_specs, &mut visit);
-            d_hats_chain
-        });
-        drop(chain_inputs_batch);
-
-        // 3. Transform each block's `ell` planes and hash its live column roots in parallel.
-        let mut chain_iter = chain_results.into_iter();
-        for jb in batch_start..batch_end {
-            let plus_hats = chain_iter.next().expect("plus chain");
-            let minus_hats = chain_iter.next().expect("minus chain");
-            let live_cols = (w.n - jb * n).min(n);
-            let mut rows: Vec<Vec<u64>> = vec![vec![0u64; p.ell * n]; live_cols];
-
-            for (l, (plus_l, minus_l)) in plus_hats.into_iter().zip(minus_hats.into_iter()).enumerate() {
-                let mut col_buf = vec![0u64; n * n];
-                for k in 0..m {
-                    let off = k * n;
-                    let r_row = &r_table[off..off + n];
-                    let p_row = &plus_l[off..off + n];
-                    let m_row = &minus_l[off..off + n];
-                    for s in 0..n {
-                        let r = r_row[s] as usize;
-                        col_buf[s * n + r] = p_row[s];
-                        col_buf[(n - 1 - s) * n + r] = m_row[s];
-                    }
-                }
-                drop(plus_l);
-                drop(minus_l);
-
-                let m_cols: Vec<Vec<u64>> = par_map(n, |s| {
-                    let mut col = col_buf[s * n..(s + 1) * n].to_vec();
-                    ntt.inv(&mut col);
-                    col
-                });
-                drop(col_buf);
-                let h_rows_l: Vec<Vec<u64>> = par_map(live_cols, |j| {
-                    let mut row = Vec::with_capacity(n);
-                    for col in &m_cols {
-                        row.push(col[j]);
-                    }
-                    ntt.fwd_transpose(&mut row);
-                    row
-                });
-                drop(m_cols);
-                for (j, h_row) in h_rows_l.into_iter().enumerate() {
-                    rows[j][l * n..(l + 1) * n].copy_from_slice(&h_row);
+        let live_cols = (w.n - jb * n).min(n);
+        let rows = extract_h_prime_block_from_chains(&eng, &bc, live_cols);
+        let blk_roots: Vec<Result<[u8; 32], StreamError>> =
+            par_map(live_cols, |j| h_col_root(&rows[j]));
+        for r in blk_roots {
+            match r {
+                Ok(root) => col_roots.push(root),
+                Err(e) => {
+                    first_err = Some(e);
+                    break;
                 }
             }
-
-            let blk_roots: Vec<Result<[u8; 32], StreamError>> =
-                par_map(live_cols, |j| h_col_root(&rows[j]));
-            drop(rows);
-            for r in blk_roots {
-                col_roots.push(r?);
-            }
         }
+    });
+    if let Some(e) = first_err {
+        return Err(e);
     }
-
     let mat_root = h_matrix_root(&col_roots);
     Ok((mat_root, col_roots))
 }
 
 /// Extracts a single column `col < w.n`'s row `h_{col}` (`p.ell * p.n` canonical residues mod `Q_STREAM`,
-/// gadget-major) on demand without materializing `A_l`, directly contracting row `col % n` of `INTT * A_l`
-/// in `O(ell * n^2 / 2)` followed by `ell` length-`n` `NTT^T` transforms.
+/// gadget-major) without materializing `A_l`: row `j = col % n` of `INTT * A_l` is
+/// `n^{-1} sum_k psi^(-(2 r_k(s) + 1) j) D_{k,l}[s]` per column `s`, followed by `ell` length-`n` `NTT^T` transforms.
 pub fn extract_h_prime_row_ntt(
     p: &StreamParams,
     seed: &Digest,
@@ -2312,60 +2517,34 @@ pub fn extract_h_prime_row_ntt(
     if w.k == 0 || col >= w.n {
         return Err(StreamError::Shape);
     }
-    let (n, m, two_n) = (p.n, p.chain_len(), 2 * p.n);
-    let (jb, j_local) = (col / n, col % n);
-    let ctx = Ctx::new(p, seed, layer, w);
-    let f = mask_polys(&ctx.aux, p, &ctx.a_specs, w, jb);
-    let (wp, wm) = chain_inputs(&ctx.aux, p, &f);
-    drop(f);
-    let ntt = NttQ::for_degree(n);
-    let hk = inv5_powers(n, m);
-
-    let partials: Vec<Vec<Vec<u64>>> = par_map(2, |ch| {
-        let w_k = if ch == 0 { &wp } else { &wm };
-        let a_specs = if ch == 0 { &ctx.ksk_a.plus } else { &ctx.ksk_a.minus };
-        let mut m_acc = vec![vec![0u64; n]; p.ell];
-        let mut tw = vec![(0u64, 0u64); n];
-        let mut visit = |k: usize, digits: &[Vec<i64>], _dspec: &[Vec<u64>]| {
-            let hk_j = (hk[k] * j_local) % two_n;
-            for (s, slot) in tw.iter_mut().enumerate() {
-                let e = ((2 * s + 1) * hk_j) % two_n;
-                *slot = if ch == 0 { ntt.psi_pow[(two_n - e) % two_n] } else { ntt.psi_pow[e] };
-            }
-            for (l, d_poly) in digits.iter().enumerate() {
-                let mut d_hat: Vec<u64> = d_poly.iter().map(|&d| res_q(d as i128)).collect();
-                ntt.fwd(&mut d_hat);
-                let acc = &mut m_acc[l];
-                if ch == 0 {
-                    for s in 0..n {
-                        let (tw_w, tw_ws) = tw[s];
-                        acc[s] = addq(acc[s], mul_shoup_q(d_hat[s], tw_w, tw_ws));
-                    }
-                } else {
-                    for s in 0..n {
-                        let (tw_w, tw_ws) = tw[s];
-                        acc[s] = addq(acc[s], mul_shoup_q(d_hat[n - 1 - s], tw_w, tw_ws));
-                    }
-                }
-            }
-        };
-        run_chain(&ctx.aux, p, w_k, a_specs, &mut visit);
-        m_acc
-    });
-
+    let (n, m, ell) = (p.n, p.chain_len(), p.ell);
+    let (jb, j) = (col / n, col % n);
+    let eng = Engine::new(p, seed, layer, w);
+    let bc = eng.block_chains(jb, true);
+    let mask = 2 * n - 1;
+    let inv5 = inv5_powers(n, 2)[1];
+    let ntt = &eng.ntt;
     let (ni, nis) = ntt.n_inv;
-    let pieces: Vec<Vec<u64>> = par_map(p.ell, |l| {
-        let mut row: Vec<u64> = partials[0][l]
-            .iter()
-            .zip(&partials[1][l])
-            .map(|(&a, &b)| mul_shoup_q(addq(a, b), ni, nis))
-            .collect();
-        ntt.fwd_transpose(&mut row);
-        row
+    // `m_row[sc * ell + l] = (INTT A_l)[j][sc]`
+    let m_row: Vec<Vec<u64>> = par_map(n, |sc| {
+        let mut out = vec![0u64; ell];
+        for (ch, s) in [(0usize, sc), (1, n - 1 - sc)] {
+            let mut e = 2 * s + 1;
+            for k in 0..m {
+                let (tw, tws) = ntt.psi_pow[(2 * n - (e * j) % (2 * n)) % (2 * n)];
+                for (o, &d) in out.iter_mut().zip(&bc.d[ch][(k * n + s) * ell..(k * n + s + 1) * ell]) {
+                    *o = addq(*o, mul_shoup_q(d, tw, tws));
+                }
+                e = (e * inv5) & mask;
+            }
+        }
+        out.iter().map(|&x| mul_shoup_q(x, ni, nis)).collect()
     });
-    let mut out = Vec::with_capacity(p.ell * n);
-    for piece in pieces {
-        out.extend_from_slice(&piece);
+    let mut out = Vec::with_capacity(ell * n);
+    for l in 0..ell {
+        let mut row: Vec<u64> = m_row.iter().map(|v| v[l]).collect();
+        ntt.fwd_transpose(&mut row);
+        out.extend_from_slice(&row);
     }
     Ok(out)
 }
@@ -2663,48 +2842,18 @@ pub fn public_packing_adjoint(lp: &StreamLayerParams, w: &IntWeight, rhos: &[Vec
     {
         return Err(StreamError::Shape);
     }
-    let (n, m, blocks) = (p.n, p.chain_len(), lp.blocks());
-    let ctx = Ctx::new(p, &lp.seed, lp.layer, w);
-    let hk = inv5_powers(n, m);
-    let mut c = vec![vec![vec![0u64; n]; p.ell]; rhos.len()];
-    for jb in 0..blocks {
-        let f = mask_polys(&ctx.aux, p, &ctx.a_specs, w, jb);
-        let (wp, wm) = chain_inputs(&ctx.aux, p, &f);
-        drop(f);
-        let blk_rhos: Vec<Vec<u64>> = rhos
-            .iter()
+    let n = p.n;
+    let eng = Engine::new(p, &lp.seed, lp.layer, w);
+    Ok(eng.packing_adjoint(lp.n_cols, rhos.len(), |jb| {
+        let (lo, hi) = (jb * n, ((jb + 1) * n).min(lp.n_cols));
+        rhos.iter()
             .map(|r| {
                 let mut v = vec![0u64; n];
-                let lo = jb * n;
-                let hi = (lo + n).min(lp.n_cols);
                 v[..hi - lo].copy_from_slice(&r[lo..hi]);
                 v
             })
-            .collect();
-        for (ch, w_k) in [wp, wm].iter().enumerate() {
-            let a_specs = if ch == 0 { &ctx.ksk_a.plus } else { &ctx.ksk_a.minus };
-            let mut visit = |k: usize, digits: &[Vec<i64>], dspec: &[Vec<u64>]| {
-                let g = hk[k];
-                let dstar: Vec<Vec<u64>> = if ch == 0 {
-                    digits.iter().map(|d| spec_small(&ctx.aux, &tau_small(2 * n - 1, d))).collect()
-                } else {
-                    Vec::new()
-                };
-                for (t, rho) in blk_rhos.iter().enumerate() {
-                    let moved = tau(g, rho);
-                    let src = if ch == 0 { moved } else { tau(2 * n - 1, &moved) };
-                    let sp = spec_of(&ctx.aux, &src);
-                    for l in 0..p.ell {
-                        let mut acc = Acc::new(n);
-                        acc.mul_add(&sp, if ch == 0 { &dstar[l] } else { &dspec[l] });
-                        add_poly(&mut c[t][l], &acc.finish(&ctx.aux));
-                    }
-                }
-            };
-            run_chain(&ctx.aux, p, w_k, a_specs, &mut visit);
-        }
-    }
-    Ok(c)
+            .collect()
+    }))
 }
 
 /// Miner state for one registered weight: the public record. No hint, no secret.
@@ -2715,18 +2864,32 @@ pub struct StreamServerLayer {
 impl StreamServerLayer {
     /// Register a weight: one streaming pass over the blocks to fix `A_1, A_2` and their digest. Nothing is kept.
     pub fn setup(params: &StreamParams, seed: &Digest, layer: u64, w: &IntWeight, max_rows: usize) -> Result<(Self, StreamMaskPublic), StreamError> {
+        Ok(Self::setup_layers(params, seed, &[(layer, w)], max_rows)?.pop().expect("one layer"))
+    }
+
+    /// [`Self::setup`] for many `(layer, weight)` registrations at once: the public chains of all their blocks
+    /// share the machine.
+    pub fn setup_layers(params: &StreamParams, seed: &Digest, layers: &[(u64, &IntWeight)], max_rows: usize) -> Result<Vec<(Self, StreamMaskPublic)>, StreamError> {
         params.validate()?;
-        let blocks = params.blocks(w.n);
-        let ctx = Ctx::new(params, seed, layer, w);
-        let (mut a1, mut a2) = (Vec::with_capacity(blocks), Vec::with_capacity(blocks));
-        for jb in 0..blocks {
-            let out = ctx.block(jb, &[], &[]);
-            a1.push(out.a1);
-            a2.push(out.a2);
-        }
-        let digest = mask_public_digest(params, seed, layer, &weight_digest_i8(&w.w, w.k, w.n), &a1, &a2);
-        let public = StreamLayerParams::derive(params, seed, layer, w, max_rows, digest)?;
-        Ok((Self { public }, StreamMaskPublic { a1, a2 }))
+        let engines: Vec<Engine> = layers.iter().map(|&(layer, w)| Engine::new(params, seed, layer, w)).collect();
+        let mut masks: Vec<StreamMaskPublic> = layers
+            .iter()
+            .map(|&(_, w)| StreamMaskPublic { a1: Vec::with_capacity(params.blocks(w.n)), a2: Vec::with_capacity(params.blocks(w.n)) })
+            .collect();
+        for_layer_blocks(&engines, false, |li, _, bc| {
+            let [x1, x2] = bc.a;
+            masks[li].a1.push(x1);
+            masks[li].a2.push(x2);
+        });
+        layers
+            .iter()
+            .zip(masks)
+            .map(|(&(layer, w), mask)| {
+                let digest = mask_public_digest(params, seed, layer, &weight_digest_i8(&w.w, w.k, w.n), &mask.a1, &mask.a2);
+                let public = StreamLayerParams::derive(params, seed, layer, w, max_rows, digest)?;
+                Ok((Self { public }, mask))
+            })
+            .collect()
     }
 
     fn check_upload(&self, upload: &[KskUpload]) -> bool {
@@ -2736,28 +2899,46 @@ impl StreamServerLayer {
 
     /// **Input-independent wavefront stage.** `M_sess = H'_W vec(ksk_b) mod q` for every row and block, plus the
     /// public `A_1, A_2`. It reads only `(seed, W, upload)`: it can run as soon as the session key is uploaded,
-    /// before any activation or query exists. One block of `n` columns is resident at a time.
+    /// before any activation or query exists.
     pub fn prestage_mask(&self, w: &IntWeight, upload: &[KskUpload]) -> Result<PrestagedMask, StreamError> {
-        let p = &self.public.params;
-        if !self.check_upload(upload) || w.k != self.public.k || w.n != self.public.n_cols {
-            return Err(StreamError::Shape);
-        }
-        let blocks = self.public.blocks();
-        let aux = Aux::for_degree(p.n);
-        let keys: Vec<KeySpecs> = upload.iter().map(|u| key_specs(&aux, &u.b)).collect();
-        let ctx = Ctx::new(p, &self.public.seed, self.public.layer, w);
-        let zero_rows: Vec<Vec<u64>> = vec![vec![0u64; p.n]; upload.len()];
-        let mut m = vec![0u64; upload.len() * blocks * p.n];
-        let (mut a1, mut a2) = (Vec::with_capacity(blocks), Vec::with_capacity(blocks));
-        for jb in 0..blocks {
-            let out = ctx.block(jb, &zero_rows, &keys);
-            for (t, b) in out.b_star.iter().enumerate() {
-                m[(t * blocks + jb) * p.n..(t * blocks + jb + 1) * p.n].copy_from_slice(b);
+        Ok(Self::prestage_masks(&[(self, w)], upload)?.pop().expect("one layer"))
+    }
+
+    /// [`Self::prestage_mask`] for every layer a session will meet (one forward pass), in one pass: the public
+    /// chains of all their blocks share the machine and the session key is transformed
+    /// once. All layers must share `StreamParams`.
+    pub fn prestage_masks(layers: &[(&Self, &IntWeight)], upload: &[KskUpload]) -> Result<Vec<PrestagedMask>, StreamError> {
+        let Some(&(first, _)) = layers.first() else { return Ok(Vec::new()) };
+        let p = first.public.params;
+        for &(l, w) in layers {
+            if l.public.params != p || !l.check_upload(upload) || w.k != l.public.k || w.n != l.public.n_cols {
+                return Err(StreamError::Shape);
             }
-            a1.push(out.a1);
-            a2.push(out.a2);
         }
-        Ok(PrestagedMask { rows: upload.len(), blocks, m, public: StreamMaskPublic { a1, a2 } })
+        let engines: Vec<Engine> = layers.iter().map(|&(l, w)| Engine::new(&p, &l.public.seed, l.public.layer, w)).collect();
+        let keys = engines[0].key_slots(upload);
+        let mut out: Vec<PrestagedMask> = layers
+            .iter()
+            .map(|&(l, _)| {
+                let blocks = l.public.blocks();
+                PrestagedMask {
+                    rows: upload.len(),
+                    blocks,
+                    m: vec![0u64; upload.len() * blocks * p.n],
+                    public: StreamMaskPublic { a1: Vec::with_capacity(blocks), a2: Vec::with_capacity(blocks) },
+                }
+            })
+            .collect();
+        for_layer_blocks(&engines, true, |li, jb, bc| {
+            let pre = &mut out[li];
+            for (t, b) in engines[li].pack_rows(&bc, &keys).iter().enumerate() {
+                pre.m[(t * pre.blocks + jb) * p.n..(t * pre.blocks + jb + 1) * p.n].copy_from_slice(b);
+            }
+            let [x1, x2] = bc.a;
+            pre.public.a1.push(x1);
+            pre.public.a2.push(x2);
+        });
+        Ok(out)
     }
 
     /// The scan of a query, `Y = B_in W mod q`; `None` for a query of another layer or shape or with an entry
@@ -2805,44 +2986,39 @@ impl StreamServerLayer {
 /// Wall-clock split of one block of one layer, in milliseconds.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BlockPhaseMs {
-    /// The `n` mask polynomials `f'_i = n^{-1} A W` of the block: the hint of `n` output columns.
+    /// The `n` mask spectra `f'_i^ = n^{-1} A W` of the block: the hint of `n` output columns, in slots.
     pub mask_polys: f64,
-    /// `W_k^+, W_k^-` for every Horner step.
+    /// `W_k^+, W_k^-` for every Horner step, in slots.
     pub chain_inputs: f64,
-    /// Both Horner chains with `rows` uploaded keys.
+    /// Both public Horner chains (in parallel), digit spectra kept.
     pub chains: f64,
+    /// The unrolled session sum `H' vec(ksk_b)` of every uploaded row.
+    pub rows: f64,
 }
 
 impl StreamServerLayer {
-    /// Time the three phases of block `jb` for `keys` (benchmarks).
+    /// Time the phases of block `jb` for `upload` (benchmarks).
     #[doc(hidden)]
     pub fn block_phase_ms(&self, w: &IntWeight, jb: usize, upload: &[KskUpload]) -> BlockPhaseMs {
         use std::time::Instant;
         let p = &self.public.params;
-        let ctx = Ctx::new(p, &self.public.seed, self.public.layer, w);
-        let keys: Vec<KeySpecs> = upload.iter().map(|u| key_specs(&ctx.aux, &u.b)).collect();
+        let eng = Engine::new(p, &self.public.seed, self.public.layer, w);
+        let keys = eng.key_slots(upload);
         let t = Instant::now();
-        let f = mask_polys(&ctx.aux, p, &ctx.a_specs, w, jb);
-        let mask_polys_ms = t.elapsed().as_secs_f64() * 1e3;
+        let f = eng.mask_spectra(jb);
+        let mask_polys = t.elapsed().as_secs_f64() * 1e3;
         let t = Instant::now();
-        let (wp, wm) = chain_inputs(&ctx.aux, p, &f);
-        let chain_inputs_ms = t.elapsed().as_secs_f64() * 1e3;
+        let inputs = eng.chain_inputs_hat(&f);
+        drop(f);
+        let chain_inputs = t.elapsed().as_secs_f64() * 1e3;
         let t = Instant::now();
-        for (ch, w_k) in [wp, wm].iter().enumerate() {
-            let a_specs = if ch == 0 { &ctx.ksk_a.plus } else { &ctx.ksk_a.minus };
-            let mut visit = |_k: usize, _d: &[Vec<i64>], dspec: &[Vec<u64>]| {
-                for key in &keys {
-                    let b_specs = if ch == 0 { &key.plus } else { &key.minus };
-                    let mut acc = Acc::new(p.n);
-                    for (sp, ds) in b_specs.iter().zip(dspec) {
-                        acc.mul_add(sp, ds);
-                    }
-                    let _ = acc.finish(&ctx.aux);
-                }
-            };
-            run_chain(&ctx.aux, p, w_k, a_specs, &mut visit);
-        }
-        BlockPhaseMs { mask_polys: mask_polys_ms, chain_inputs: chain_inputs_ms, chains: t.elapsed().as_secs_f64() * 1e3 }
+        let mut ch = par_map(2, |c| eng.chain(c, &inputs[c], true)).into_iter();
+        let ((a1, d1), (a2, d2)) = (ch.next().expect("plus"), ch.next().expect("minus"));
+        let bc = BlockChains { a: [a1, a2], d: [d1, d2] };
+        let chains = t.elapsed().as_secs_f64() * 1e3;
+        let t = Instant::now();
+        let _ = eng.pack_rows(&bc, &keys);
+        BlockPhaseMs { mask_polys, chain_inputs, chains, rows: t.elapsed().as_secs_f64() * 1e3 }
     }
 }
 
@@ -2927,40 +3103,10 @@ impl DirectStreamSketch {
             return Err(StreamError::Weight);
         }
         let rho_seed = entropy.draw(b"dark-pouw/stream-reinspire/sketch");
-        let (n, m, blocks) = (p.n, p.chain_len(), lp.blocks());
-        let ctx = Ctx::new(p, &lp.seed, lp.layer, w);
-        let hk = inv5_powers(n, m);
-        let mut c = vec![vec![vec![0u64; n]; p.ell]; tau_probes];
-        for jb in 0..blocks {
-            let f = mask_polys(&ctx.aux, p, &ctx.a_specs, w, jb);
-            let (wp, wm) = chain_inputs(&ctx.aux, p, &f);
-            drop(f);
-            let rhos: Vec<Vec<u64>> = (0..tau_probes).map(|t| rho_block(&rho_seed, p, lp.layer, t, jb, lp.n_cols)).collect();
-            for (ch, w_k) in [wp, wm].iter().enumerate() {
-                let a_specs = if ch == 0 { &ctx.ksk_a.plus } else { &ctx.ksk_a.minus };
-                let mut visit = |k: usize, digits: &[Vec<i64>], dspec: &[Vec<u64>]| {
-                    // Step `k` adds `tau_5^k(sum_l D_l b'_l)`; its adjoint on probe `rho` is `tau_{5^-k}(rho)`.
-                    let g = hk[k];
-                    let dstar: Vec<Vec<u64>> = if ch == 0 {
-                        digits.iter().map(|d| spec_small(&ctx.aux, &tau_small(2 * n - 1, d))).collect()
-                    } else {
-                        Vec::new()
-                    };
-                    for (t, rho) in rhos.iter().enumerate() {
-                        let moved = tau(g, rho);
-                        // chain +: D^* rho'; chain -: tau_{-1}(D^* rho') = D tau_{-1}(rho').
-                        let src = if ch == 0 { moved } else { tau(2 * n - 1, &moved) };
-                        let sp = spec_of(&ctx.aux, &src);
-                        for l in 0..p.ell {
-                            let mut acc = Acc::new(n);
-                            acc.mul_add(&sp, if ch == 0 { &dstar[l] } else { &dspec[l] });
-                            add_poly(&mut c[t][l], &acc.finish(&ctx.aux));
-                        }
-                    }
-                };
-                run_chain(&ctx.aux, p, w_k, a_specs, &mut visit);
-            }
-        }
+        let eng = Engine::new(p, &lp.seed, lp.layer, w);
+        let c = eng.packing_adjoint(lp.n_cols, tau_probes, |jb| {
+            (0..tau_probes).map(|t| rho_block(&rho_seed, p, lp.layer, t, jb, lp.n_cols)).collect()
+        });
         Ok(Self::with_probes(p, rho_seed, lp, w, c))
     }
 
@@ -4055,5 +4201,170 @@ mod tests {
         }
         assert_eq!(fast_cols, ref_cols);
         assert_eq!(fast_root, h_matrix_root(&ref_cols));
+    }
+
+    fn pin_digest(words: &[u64]) -> String {
+        let mut h = Ts::new(ds::FREIVALDS);
+        h.absorb(b"stream-engine-pin");
+        for &v in words {
+            h.absorb_u64(v);
+        }
+        h.digest().iter().take(12).map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Digests of every server/publisher output of the block engine for fixed inputs: the setup masks, the
+    /// prestaged `M_sess`, the sketch (`u`, `c`), the `H'` block and row extractors and the packing adjoint.
+    fn engine_pins(n: usize, k: usize, n_cols: usize, rows: usize, seed: u64) -> Vec<(&'static str, String)> {
+        let p = if n == 2048 { StreamReinsPireProfile::Everyday80.params() } else { StreamParams::insecure_test(n) };
+        let mut rng = SplitMix64::new(seed);
+        let w = small_weight(k, n_cols, 5, &mut rng);
+        let (server, mask) = StreamServerLayer::setup(&p, &CRS, 29, &w, rows).unwrap();
+        let entropy = SeedSource::FixedForBenchmark(b"engine-pin");
+        let sess = StreamSession::new(&p, &CRS, rows, &entropy).unwrap();
+        let pre = server.prestage_mask(&w, sess.upload()).unwrap();
+        let sketch = DirectStreamSketch::build(&server.public, &w, &entropy).unwrap();
+        let blk = extract_h_prime_block_ntt(&p, &CRS, 29, &w, p.blocks(n_cols) - 1).unwrap();
+        let row = extract_h_prime_row_ntt(&p, &CRS, 29, &w, n_cols - 1).unwrap();
+        let rho: Vec<u64> = (0..n_cols).map(|_| rng.next_u64() % Q_STREAM).collect();
+        let adj = public_packing_adjoint(&server.public, &w, &[rho]).unwrap();
+        let flat = |v: &[Vec<u64>]| v.iter().flatten().copied().collect::<Vec<u64>>();
+        vec![
+            ("mask", pin_digest(&[flat(&mask.a1), flat(&mask.a2)].concat())),
+            ("prestage", pin_digest(&pre.m)),
+            ("sketch_u", pin_digest(&flat(&sketch.u))),
+            ("sketch_c", pin_digest(&sketch.c.iter().map(|c| flat(c)).collect::<Vec<_>>().concat())),
+            ("h_block", pin_digest(&flat(&blk))),
+            ("h_row", pin_digest(&row)),
+            ("adjoint", pin_digest(&flat(&adj[0]))),
+        ]
+    }
+
+    /// `k_chunks` is the exact boundary of the derived window: the chosen chunk fits a worst-case weight
+    /// (`|w| = weight_abs_max` everywhere) and one chunk fewer does not.
+    #[test]
+    fn k_chunks_is_the_exact_single_residue_window() {
+        let p = StreamReinsPireProfile::Everyday80.params();
+        let fits = |kc: usize, wmax: i8, act: u32| {
+            let w = IntWeight::from_integers(kc, 64, vec![wmax; kc * 64]).unwrap();
+            StreamLayerParams::derive(&p, &CRS, 0, &w, 1, [0u8; 32]).is_ok_and(|lp| lp.x_abs_max() >= act as i64)
+        };
+        for (k, wmax, act) in [(140_000usize, 127i8, 127u32), (300, 90, 60), (2048, 1, 127), (70_000, 127, 127)] {
+            let c = p.k_chunks(k, 64, act, wmax as u32, 1).expect("a chunking fits");
+            assert!(fits(k.div_ceil(c), wmax, act), "k={k} chunks={c}");
+            if c > 1 {
+                assert!(!fits(k.div_ceil(c - 1), wmax, act), "k={k}: {} chunks would fit", c - 1);
+            }
+        }
+        assert!(p.k_chunks(140_000, 64, 127, 127, 1).unwrap() >= 2);
+        // the query encodes `i8` activations: `|x| <= 511` is not representable at any chunking
+        assert_eq!(p.k_chunks(16_384, 2048, 511, 127, 1), None);
+        // 2B-class shapes are one chunk even at full `i8` range, 7-bit weights and 4096 rows per call
+        assert_eq!(p.k_chunks(5632, 2048, 127, 127, 4096), Some(1));
+        assert_eq!(p.k_chunks(16_384, 2048, 127, 127, 4096), Some(1));
+    }
+
+    /// Batched registration equals one `setup` per layer.
+    #[test]
+    fn batched_setup_equals_per_layer_setup() {
+        let p = StreamParams::insecure_test(32);
+        let mut rng = SplitMix64::new(0x5E7);
+        let ws: Vec<IntWeight> = [(70usize, 90usize), (32, 20)].iter().map(|&(k, n)| small_weight(k, n, 4, &mut rng)).collect();
+        let batch = StreamServerLayer::setup_layers(&p, &CRS, &[(7, &ws[0]), (8, &ws[1])], 3).unwrap();
+        for ((server, mask), (layer, w)) in batch.iter().zip([(7u64, &ws[0]), (8, &ws[1])]) {
+            let (one, one_mask) = StreamServerLayer::setup(&p, &CRS, layer, w, 3).unwrap();
+            assert!(server.public == one.public && *mask == one_mask);
+        }
+    }
+
+    /// One batched prestage over layers of different widths and depths equals one call per layer.
+    #[test]
+    fn batched_prestage_equals_per_layer_prestage() {
+        let p = StreamParams::insecure_test(32);
+        let mut rng = SplitMix64::new(0xBA7C);
+        let ws: Vec<IntWeight> = [(70usize, 90usize), (32, 20), (40, 64)].iter().map(|&(k, n)| small_weight(k, n, 4, &mut rng)).collect();
+        let servers: Vec<StreamServerLayer> = ws.iter().enumerate().map(|(i, w)| StreamServerLayer::setup(&p, &CRS, 40 + i as u64, w, 2).unwrap().0).collect();
+        let sess = StreamSession::new(&p, &CRS, 2, &SeedSource::FixedForBenchmark(b"batched")).unwrap();
+        let items: Vec<(&StreamServerLayer, &IntWeight)> = servers.iter().zip(&ws).collect();
+        let batched = StreamServerLayer::prestage_masks(&items, sess.upload()).unwrap();
+        for ((s, w), b) in items.iter().zip(&batched) {
+            let one = s.prestage_mask(w, sess.upload()).unwrap();
+            assert!(one.m == b.m && one.public == b.public && one.rows == b.rows && one.blocks == b.blocks);
+        }
+        // layers of different parameters are refused
+        let q = StreamParams::insecure_test(16);
+        let other = StreamServerLayer::setup(&q, &CRS, 50, &ws[1], 2).unwrap().0;
+        assert_eq!(StreamServerLayer::prestage_masks(&[items[0], (&other, &ws[1])], sess.upload()).err(), Some(StreamError::Shape));
+    }
+
+    /// The NTT-domain engine reproduces, bit for bit, every output of the aux-limb block engine it replaced
+    /// (digests recorded from that engine): ragged, multi-block, multi-row and the production `n = 2048` ring.
+    #[test]
+    fn engine_outputs_match_recorded_aux_engine() {
+        let cases: [((usize, usize, usize, usize, u64), [(&str, &str); 7]); 4] = [
+            ((16, 40, 37, 2, 1), [("mask", "f8e6915586d866ad85676b47"), ("prestage", "e47ab5e07312bc4c48538931"), ("sketch_u", "b5df5b45be23109d4e4101e4"), ("sketch_c", "f31fed818c176a5fd885dd64"), ("h_block", "7065a049c9497abd9ffb4f0b"), ("h_row", "19736b89185274d73949f3a7"), ("adjoint", "c3239382917199bca2c7c4b5")]),
+            ((32, 70, 90, 3, 2), [("mask", "8723077475eb8eb35ebc9663"), ("prestage", "561e3b482962d6c8cbc7195d"), ("sketch_u", "ad4e3360cf45f11dd3193202"), ("sketch_c", "5b295e0e30816cfdd97f55cf"), ("h_block", "806793c96fce357b26af201b"), ("h_row", "4480c6b23fc49d7739d4caee"), ("adjoint", "8335bdc9be1c6a7126d9a158")]),
+            ((256, 300, 270, 2, 3), [("mask", "6c123e54ecb5606f8836eae9"), ("prestage", "49cbb2472e3e79903e2e2962"), ("sketch_u", "01937a953ba6ce065a967989"), ("sketch_c", "e205dd0c00b909a4a5309211"), ("h_block", "f99b1a06193d7f5189d90986"), ("h_row", "cf07ca59ef38b1e800b926ea"), ("adjoint", "e50efff9f3076c8f7aa24945")]),
+            ((2048, 2048, 2048, 1, 4), [("mask", "bcd9b01dae65ee0e79290a9a"), ("prestage", "d790020dd19ddf90ed2cb38f"), ("sketch_u", "363e30652e01273d7eee8876"), ("sketch_c", "193680e3ac6056982bafcab1"), ("h_block", "59117cf33b235609099c5522"), ("h_row", "1c27cc705756cc37f9c3c076"), ("adjoint", "f16b44fe0a4d0a161a38f46f")]),
+        ];
+        for ((n, k, cols, rows, seed), want) in cases {
+            let got = engine_pins(n, k, cols, rows, seed);
+            for ((name, d), (wname, wd)) in got.iter().zip(want) {
+                assert_eq!((*name, d.as_str()), (wname, wd), "n={n} k={k} cols={cols} rows={rows}");
+            }
+        }
+    }
+
+    /// The merged-twiddle transform against its definition: `fwd`, `inv` and `fwd_transpose`.
+    #[test]
+    fn ntt_q_matches_its_definition() {
+        let mut rng = SplitMix64::new(0x4E54_5451);
+        for n in [4usize, 16, 64] {
+            let ntt = NttQ::for_degree(n);
+            let psi = ntt.psi_pow[1].0;
+            let a: Vec<u64> = (0..n).map(|_| rng.next_u64() % Q_STREAM).collect();
+            let eval = |e: usize, v: &[u64]| v.iter().enumerate().fold(0u64, |acc, (i, &x)| addq(acc, mulq(x, powq(psi, (e * i % (2 * n)) as u64))));
+            let mut f = a.clone();
+            ntt.fwd(&mut f);
+            for (r, &x) in f.iter().enumerate() {
+                assert_eq!(x, eval(2 * r + 1, &a), "fwd n={n} slot {r}");
+            }
+            let mut back = f.clone();
+            ntt.inv(&mut back);
+            assert_eq!(back, a, "inv o fwd n={n}");
+            let mut t = a.clone();
+            ntt.fwd_transpose(&mut t);
+            for (i, &x) in t.iter().enumerate() {
+                let want = a.iter().enumerate().fold(0u64, |acc, (s, &v)| addq(acc, mulq(v, powq(psi, ((2 * s + 1) * i % (2 * n)) as u64))));
+                assert_eq!(x, want, "fwd_transpose n={n} index {i}");
+            }
+        }
+    }
+
+    /// The engine's slot-domain chain inputs are the transforms of the aux-field `mask_polys` / `chain_inputs`
+    /// that the Vulkan kernels mirror, so the two implementations agree on every block.
+    #[test]
+    fn slot_chain_inputs_are_the_transforms_of_the_aux_reference() {
+        let p = StreamParams::insecure_test(32);
+        let mut rng = SplitMix64::new(0x5C1);
+        let w = small_weight(70, 75, 6, &mut rng);
+        let (ctx, eng) = (Ctx::new(&p, &CRS, 4, &w), Engine::new(&p, &CRS, 4, &w));
+        for jb in 0..p.blocks(w.n) {
+            let f = mask_polys(&ctx.aux, &p, &ctx.a_specs, &w, jb);
+            let fh = eng.mask_spectra(jb);
+            for (fi, hi) in f.iter().zip(&fh) {
+                let mut v = fi.clone();
+                eng.ntt.fwd(&mut v);
+                assert_eq!(&v, hi, "mask spectrum block {jb}");
+            }
+            let (plus, minus) = chain_inputs(&ctx.aux, &p, &f);
+            let [hp, hm] = eng.chain_inputs_hat(&fh);
+            for (k, (wp, wm)) in plus.iter().zip(&minus).enumerate() {
+                let (mut vp, mut vm) = (wp.clone(), wm.clone());
+                eng.ntt.fwd(&mut vp);
+                eng.ntt.fwd(&mut vm);
+                assert_eq!(vp, hp[k * p.n..(k + 1) * p.n], "W+ block {jb} step {k}");
+                assert_eq!(vm, hm[k * p.n..(k + 1) * p.n], "W- block {jb} step {k}");
+            }
+        }
     }
 }

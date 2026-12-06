@@ -1,0 +1,1408 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Griefless projection failover across untrusted `StreamReinsPIRe` GPU workers.
+//!
+//! A worker holds only the public weights `W` of a layer and no key, KV or SSM state, so any one
+//! projection `(layer, x)` can be answered by any worker that holds that layer. When the worker a
+//! projection was sent to misses its deadline, sends a response whose signed receipt does not bind
+//! the client's `QAUTH`, or sends a `b*` the [`DirectStreamSketch`] rejects, the pool sends the
+//! projection to the next live worker and the user's token completes.
+//!
+//! # Every attempt is a fresh session
+//!
+//! Each attempt encrypts `x` under its own [`StreamSession`]: fresh ternary row secrets `s`, fresh
+//! noise seed (so fresh `e`), and the matching fresh Galois-key upload staged at that worker. The
+//! layer mask `A` and the key-switch `a` are public and derived from the CRS and the layer index, so
+//! they are the same for every session; what is never repeated is `(s, e)`. A session that has been
+//! shown to a worker that then failed is dropped (and zeroized) and never encrypts again, a
+//! consumed `StreamPending` is never decrypted twice, and a response is only ever verified against
+//! the query of its own attempt. Two workers that collude therefore hold two independent
+//! encryptions of `x` under independent keys, which is what a fresh client would have sent.
+//!
+//! To keep key generation and the `rows x ell x n` upload off the failover path, [`prepare`]
+//! stages a warm spare session at every live worker between tokens. A spare that has not encrypted
+//! anything stays valid for every layer, so a standby's spare is uploaded once and replaced only
+//! after a failover consumes it.
+//!
+//! # Sketches
+//!
+//! The first failed relation retires a [`DirectStreamSketch`]; verifying with it again would hand
+//! the worker an oracle on the probes. The pool replaces a retired sketch from a [`SketchSupply`]
+//! before the next response for that layer is checked. A rejected receipt is caught before the
+//! sketch is read, so it does not cost a sketch.
+//!
+//! # Slashing
+//!
+//! A `b*` that fails the sketch while its [`SignedStreamReceipt`] verifies against the client's
+//! [`SignedStreamQueryAuth`] is not yet proof against the worker: a bad sketch from its supplier
+//! also rejects an honest `b*`. The pool recomputes `Y + H' ksk_b` from the public
+//! [`StreamModelCommitments`] exactly as the court does ([`StreamDisputeChallenger::locate_bad_col`]).
+//! That recomputation costs far more than a projection, so it is not on the token's path: the
+//! rejected worker is suspended, the next worker answers, and [`GrieflessStreamWorkerPool::judge`]
+//! runs between tokens (or at once, if no other worker is live). If a cell differs, the worker is
+//! quarantined and [`SlashEvidence`] (receipt, `QAUTH`, query, upload, response, located cell)
+//! goes to the [`PendingSlashOutbox`]; [`SlashEvidence::package`] builds the `Dispute58`
+//! `OPEN_BOND_DISPUTE` arguments. If every cell matches, the sketch was at fault and the worker is
+//! live again. A timeout, a worker error, or a receipt that does not bind the client's query
+//! carries no signed claim about `b*` and only quarantines the worker.
+//!
+//! [`prepare`]: GrieflessStreamWorkerPool::prepare
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use dark_pouw::bonsai_ternary_pouw::IntWeight;
+use dark_pouw::stream_reinspire::{
+    DirectStreamSketch, KskUpload, StreamError, StreamLayerParams, StreamMaskPublic, StreamParams,
+    StreamPending, StreamQuery, StreamReject, StreamResponse, StreamSession,
+};
+use dark_pouw::xof::{Digest, SeedSource};
+use dreggference_wire::channel::OpenBondDisputeArgs;
+use ed25519_dalek::SigningKey;
+use thiserror::Error;
+
+use crate::stream_dispute::{
+    SignedStreamQueryAuth, SignedStreamReceipt, StreamDisputeChallenger, StreamModelCommitments,
+};
+
+/// One untrusted GPU worker: public weights only.
+pub trait StreamWorker: Send + Sync {
+    /// The Ed25519 key the worker signs receipts with (and is bonded under).
+    fn worker_key(&self) -> [u8; 32];
+    /// Accept a session's Galois-key upload so the input-independent half can be prestaged.
+    fn stage(&self, session_id: u64, upload: &[KskUpload]) -> Result<(), String>;
+    /// Answer one projection of a staged session with `b*` and a receipt signed over it.
+    fn query(
+        &self,
+        session_id: u64,
+        query: &StreamQuery,
+        auth: &SignedStreamQueryAuth,
+    ) -> Result<WorkerReply, String>;
+    /// Forget a session. The pool calls this for every session it abandons.
+    fn drop_session(&self, session_id: u64);
+}
+
+pub struct WorkerReply {
+    pub resp: StreamResponse,
+    pub receipt: SignedStreamReceipt,
+}
+
+/// Where replacement sketches come from once one retires.
+pub trait SketchSupply: Send {
+    fn fresh_sketch(&mut self, lp: &StreamLayerParams) -> Result<DirectStreamSketch, String>;
+}
+
+/// A finite stock of independent sketches per layer, as a sketch service or a client bundle
+/// hands them out. Exhaustion is an error, never a reuse.
+#[derive(Default)]
+pub struct SketchStock {
+    stock: BTreeMap<u64, Vec<DirectStreamSketch>>,
+}
+
+impl SketchStock {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, sketch_layer: u64, sketch: DirectStreamSketch) {
+        self.stock.entry(sketch_layer).or_default().push(sketch);
+    }
+
+    /// `count` independent sketches of one layer from its public weights and OS entropy.
+    pub fn build_from_weights(
+        &mut self,
+        lp: &StreamLayerParams,
+        w: &IntWeight,
+        count: usize,
+    ) -> Result<(), StreamError> {
+        for _ in 0..count {
+            self.push(lp.layer, DirectStreamSketch::build(lp, w, &SeedSource::OsEntropy)?);
+        }
+        Ok(())
+    }
+
+    pub fn remaining(&self, layer: u64) -> usize {
+        self.stock.get(&layer).map_or(0, Vec::len)
+    }
+}
+
+impl SketchSupply for SketchStock {
+    fn fresh_sketch(&mut self, lp: &StreamLayerParams) -> Result<DirectStreamSketch, String> {
+        self.stock
+            .get_mut(&lp.layer)
+            .and_then(Vec::pop)
+            .ok_or_else(|| format!("sketch stock for layer {} is exhausted", lp.layer))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FailoverConfig {
+    pub params: StreamParams,
+    pub crs: Digest,
+    pub rows: usize,
+    pub channel: [u8; 32],
+    pub model_id: u64,
+    pub fee: u64,
+    /// Slots a receipt's `issued_slot` may trail the slot the client observes.
+    pub max_skew: u64,
+    /// Hard per-attempt deadline; a worker that misses it is quarantined.
+    pub deadline: Duration,
+    /// Launch the next worker in parallel once the newest attempt has run this long (the
+    /// primary's p95). `None` fails over only on a fault or the hard deadline.
+    pub hedge_after: Option<Duration>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QuarantineReason {
+    /// `b*` failed the sketch under a receipt that binds the client's query, and recomputing
+    /// `Y + H' ksk_b` from the public commitments located a wrong cell (slashable).
+    SketchReject,
+    /// The receipt does not bind this worker, model, matrix, or the client's `QAUTH` and `b*`.
+    ReceiptRejected(&'static str),
+    /// The response failed the shape or mask-digest check.
+    Malformed(StreamReject),
+    WorkerError(String),
+    StageFailed(String),
+    Timeout,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AttemptOutcome {
+    Served,
+    Quarantined(QuarantineReason),
+    /// The sketch rejected `b*`; the worker is suspended until [`GrieflessStreamWorkerPool::judge`]
+    /// recomputes the response (between tokens, or at once when no other worker is live).
+    AwaitingJudgement,
+    /// Judged: `b*` matches the public recomputation in every cell, so the sketch was bad. The
+    /// worker is exonerated and may be asked again under a fresh session and sketch.
+    SketchFault,
+    /// Still running when another worker's answer was accepted; the worker is moved to the back.
+    HedgeLost,
+}
+
+#[derive(Clone, Debug)]
+pub struct AttemptRecord {
+    pub worker: [u8; 32],
+    pub session_id: u64,
+    pub layer: u64,
+    /// The `QAUTH` roots of this attempt: distinct per attempt because each uses a fresh session.
+    pub query_root: [u8; 32],
+    pub ksk_root: [u8; 32],
+    /// The session was a prestaged spare (no keygen or upload on the critical path).
+    pub warm: bool,
+    pub outcome: AttemptOutcome,
+}
+
+#[derive(Debug, Error)]
+pub enum FailoverError {
+    #[error("layer {0} is not registered with the pool")]
+    UnknownLayer(u64),
+    #[error("activation shape differs from the pool's rows")]
+    Shape,
+    #[error("stream session: {0:?}")]
+    Session(StreamError),
+    #[error("QAUTH: {0}")]
+    Auth(String),
+    #[error("model commitments: {0}")]
+    Commitments(String),
+    #[error("sketch supply: {0}")]
+    SketchSupply(String),
+    #[error("no live worker answered the projection ({} attempts)", attempts.len())]
+    NoLiveWorker { attempts: Vec<AttemptRecord> },
+}
+
+/// What the pool keeps of a rejected response: enough to open a `Dispute58` against the worker.
+#[derive(Clone)]
+pub struct SlashEvidence {
+    pub worker: [u8; 32],
+    pub layer: u64,
+    /// The first cell whose `b*` differs from the public recomputation.
+    pub row: usize,
+    pub col: usize,
+    pub receipt: SignedStreamReceipt,
+    pub auth: SignedStreamQueryAuth,
+    pub query: StreamQuery,
+    pub upload: Vec<KskUpload>,
+    pub resp: StreamResponse,
+}
+
+/// A located fault and the `OPEN_BOND_DISPUTE` arguments for it.
+pub struct Dispute58Bundle {
+    pub row: usize,
+    pub col: usize,
+    pub open: OpenBondDisputeArgs,
+}
+
+impl SlashEvidence {
+    pub fn challenger<'a>(
+        &self,
+        model: &'a StreamModelCommitments,
+    ) -> Result<StreamDisputeChallenger<'a>, String> {
+        StreamDisputeChallenger::new(model, &self.query, &self.upload, &self.resp)
+    }
+
+    /// The `OPEN_BOND_DISPUTE` arguments for the located cell, with its `b*` opening.
+    pub fn package(&self, model: &StreamModelCommitments) -> Result<Dispute58Bundle, String> {
+        let chal = self.challenger(model)?;
+        let open = chal.build_open_bond_args(&self.receipt, &self.auth, self.row, self.col, None, None, true);
+        Ok(Dispute58Bundle { row: self.row, col: self.col, open })
+    }
+}
+
+#[derive(Default)]
+pub struct PendingSlashOutbox {
+    entries: Vec<SlashEvidence>,
+}
+
+impl PendingSlashOutbox {
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &SlashEvidence> {
+        self.entries.iter()
+    }
+
+    pub fn drain(&mut self) -> Vec<SlashEvidence> {
+        std::mem::take(&mut self.entries)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FailoverStats {
+    pub projections: u64,
+    /// Projections answered by a worker other than the first one asked.
+    pub failovers: u64,
+    /// Projections that returned an error to the caller.
+    pub user_visible_aborts: u64,
+    pub sessions_cold: u64,
+    pub sessions_warm: u64,
+    /// Galois-key bytes staged at workers.
+    pub upload_bytes: u64,
+    /// Query bytes sent to workers.
+    pub query_bytes: u64,
+    pub sketches_retired: u64,
+    /// Sketch rejects of a `b*` the public recomputation found correct.
+    pub sketch_faults: u64,
+    /// Secret-key reads performed across verified decryptions.
+    pub sk_reads: u64,
+    /// Secret-key reads performed on rejected responses (must stay 0!).
+    pub rejected_sk_reads: u64,
+}
+
+/// A projection answered and verified.
+pub struct Projection {
+    pub output: Vec<i64>,
+    pub worker: [u8; 32],
+    pub attempts: Vec<AttemptRecord>,
+    pub elapsed: Duration,
+}
+
+struct StagedSession {
+    id: u64,
+    session: StreamSession,
+    used_layers: BTreeSet<u64>,
+}
+
+enum WorkerState {
+    Live,
+    AwaitingJudgement,
+    Quarantined(QuarantineReason),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkerStatus {
+    Live,
+    AwaitingJudgement,
+    Quarantined(QuarantineReason),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// A located wrong cell; the evidence is in the outbox and the worker is quarantined.
+    Convicted { row: usize, col: usize },
+    /// Every cell matched: the sketch was bad and the worker is live again.
+    SketchFault,
+}
+
+#[derive(Clone, Debug)]
+pub struct JudgementRecord {
+    pub worker: [u8; 32],
+    pub session_id: u64,
+    pub layer: u64,
+    pub verdict: Verdict,
+}
+
+struct PendingJudgement {
+    slot: usize,
+    session_id: u64,
+    layer: u64,
+    receipt: SignedStreamReceipt,
+    auth: SignedStreamQueryAuth,
+    query: StreamQuery,
+    upload: Vec<KskUpload>,
+    resp: StreamResponse,
+}
+
+struct WorkerSlot {
+    worker: Arc<dyn StreamWorker>,
+    key: [u8; 32],
+    state: WorkerState,
+    staged: Option<StagedSession>,
+}
+
+type CommitmentLoader = Box<dyn Fn() -> Result<Arc<StreamModelCommitments>, String> + Send + Sync>;
+
+enum LayerModel {
+    Ready(Arc<StreamModelCommitments>),
+    Lazy(CommitmentLoader),
+}
+
+struct PoolLayer {
+    lp: StreamLayerParams,
+    mask: StreamMaskPublic,
+    model: LayerModel,
+}
+
+impl PoolLayer {
+    fn get_model(&mut self) -> Result<Arc<StreamModelCommitments>, String> {
+        match &self.model {
+            LayerModel::Ready(m) => Ok(Arc::clone(m)),
+            LayerModel::Lazy(loader) => {
+                let built = loader()?;
+                self.model = LayerModel::Ready(Arc::clone(&built));
+                Ok(built)
+            }
+        }
+    }
+}
+
+struct Attempt {
+    id: usize,
+    slot: usize,
+    staged: StagedSession,
+    pending: StreamPending,
+    query: StreamQuery,
+    auth: SignedStreamQueryAuth,
+    launched: Instant,
+    warm: bool,
+}
+
+type Reply = (usize, Result<WorkerReply, String>);
+
+/// Primary plus ordered standbys for one model.
+pub struct GrieflessStreamWorkerPool {
+    cfg: FailoverConfig,
+    client_sk: SigningKey,
+    workers: Vec<WorkerSlot>,
+    /// Preference order over `workers`; demoted workers move to the back.
+    order: Vec<usize>,
+    layers: BTreeMap<u64, PoolLayer>,
+    sketches: BTreeMap<u64, DirectStreamSketch>,
+    supply: Box<dyn SketchSupply>,
+    outbox: PendingSlashOutbox,
+    judgements: Vec<PendingJudgement>,
+    next_seq: u64,
+    next_session: u64,
+    stats: FailoverStats,
+}
+
+impl GrieflessStreamWorkerPool {
+    /// `workers[0]` is the primary, the rest are standbys in order.
+    pub fn new(
+        cfg: FailoverConfig,
+        client_sk: SigningKey,
+        workers: Vec<Arc<dyn StreamWorker>>,
+        supply: Box<dyn SketchSupply>,
+    ) -> Self {
+        let order = (0..workers.len()).collect();
+        let workers = workers
+            .into_iter()
+            .map(|worker| WorkerSlot {
+                key: worker.worker_key(),
+                worker,
+                state: WorkerState::Live,
+                staged: None,
+            })
+            .collect();
+        Self {
+            cfg,
+            client_sk,
+            workers,
+            order,
+            layers: BTreeMap::new(),
+            sketches: BTreeMap::new(),
+            supply,
+            outbox: PendingSlashOutbox::default(),
+            judgements: Vec::new(),
+            next_seq: 1,
+            next_session: 1,
+            stats: FailoverStats::default(),
+        }
+    }
+
+    /// Register a layer with its public mask and the `Dispute58` commitments (`W` and `H'_W`
+    /// trees) a sketch reject is judged against.
+    pub fn add_layer(&mut self, lp: StreamLayerParams, mask: StreamMaskPublic, model: Arc<StreamModelCommitments>) {
+        self.layers.insert(lp.layer, PoolLayer { lp, mask, model: LayerModel::Ready(model) });
+    }
+
+    /// Register a layer whose `Dispute58` `(W, H'_W)` commitments are materialized lazily on the
+    /// first sketch rejection (avoiding eager multi-GB `H'_W` materialization on large multi-layer
+    /// models along the honest path).
+    pub fn add_layer_lazy(
+        &mut self,
+        lp: StreamLayerParams,
+        mask: StreamMaskPublic,
+        loader: impl Fn() -> Result<Arc<StreamModelCommitments>, String> + Send + Sync + 'static,
+    ) {
+        self.layers.insert(lp.layer, PoolLayer { lp, mask, model: LayerModel::Lazy(Box::new(loader)) });
+    }
+
+    /// Update the active session row count (e.g., between multi-token prefill and single-token
+    /// decode). Drops staged warm spares with mismatched row counts while preserving worker roster,
+    /// quarantines, sketches, monotonic sequence counter, and pending slash evidence.
+    pub fn set_rows(&mut self, rows: usize) {
+        if self.cfg.rows == rows {
+            return;
+        }
+        self.cfg.rows = rows;
+        for w in &mut self.workers {
+            if w.staged.as_ref().is_some_and(|s| s.session.rows() != rows) {
+                if let Some(old) = w.staged.take() {
+                    w.worker.drop_session(old.id);
+                }
+            }
+        }
+    }
+
+    pub fn config(&self) -> &FailoverConfig {
+        &self.cfg
+    }
+
+    pub fn pending_judgements(&self) -> usize {
+        self.judgements.len()
+    }
+
+    pub fn stats(&self) -> FailoverStats {
+        self.stats
+    }
+
+    pub fn outbox(&self) -> &PendingSlashOutbox {
+        &self.outbox
+    }
+
+    pub fn outbox_mut(&mut self) -> &mut PendingSlashOutbox {
+        &mut self.outbox
+    }
+
+    /// Workers in current preference order with their status.
+    pub fn roster(&self) -> Vec<([u8; 32], WorkerStatus)> {
+        self.order
+            .iter()
+            .map(|&i| {
+                let w = &self.workers[i];
+                let st = match &w.state {
+                    WorkerState::Live => WorkerStatus::Live,
+                    WorkerState::AwaitingJudgement => WorkerStatus::AwaitingJudgement,
+                    WorkerState::Quarantined(r) => WorkerStatus::Quarantined(r.clone()),
+                };
+                (w.key, st)
+            })
+            .collect()
+    }
+
+    /// Judge every suspended worker: recompute each rejected response's `Y + H' ksk_b` from the
+    /// public commitments, exactly as the `Dispute58` court does. A located wrong cell convicts
+    /// (outbox + quarantine); a response correct in every cell exonerates the worker.
+    pub fn judge(&mut self) -> Result<Vec<JudgementRecord>, FailoverError> {
+        Ok(self.judge_slots()?.into_iter().map(|(_, r)| r).collect())
+    }
+
+    fn judge_slots(&mut self) -> Result<Vec<(usize, JudgementRecord)>, FailoverError> {
+        let mut out = Vec::with_capacity(self.judgements.len());
+        for j in std::mem::take(&mut self.judgements) {
+            let located = {
+                let model = self
+                    .layers
+                    .get_mut(&j.layer)
+                    .ok_or(FailoverError::UnknownLayer(j.layer))?
+                    .get_model()
+                    .map_err(FailoverError::Commitments)?;
+                let chal = StreamDisputeChallenger::new(&model, &j.query, &j.upload, &j.resp)
+                    .map_err(FailoverError::Commitments)?;
+                (0..j.query.rows).find_map(|row| chal.locate_bad_col(row).map(|col| (row, col)))
+            };
+            let worker = self.workers[j.slot].key;
+            let verdict = match located {
+                Some((row, col)) => {
+                    self.outbox.entries.push(SlashEvidence {
+                        worker,
+                        layer: j.layer,
+                        row,
+                        col,
+                        receipt: j.receipt,
+                        auth: j.auth,
+                        query: j.query,
+                        upload: j.upload,
+                        resp: j.resp,
+                    });
+                    self.quarantine(j.slot, QuarantineReason::SketchReject);
+                    Verdict::Convicted { row, col }
+                }
+                None => {
+                    self.stats.sketch_faults += 1;
+                    self.workers[j.slot].state = WorkerState::Live;
+                    Verdict::SketchFault
+                }
+            };
+            out.push((j.slot, JudgementRecord { worker, session_id: j.session_id, layer: j.layer, verdict }));
+        }
+        Ok(out)
+    }
+
+    /// Between tokens: give every live worker an unused staged session, replacing sessions that
+    /// already encrypted a layer. Returns the upload bytes this cost.
+    pub fn prepare(&mut self) -> Result<u64, FailoverError> {
+        let before = self.stats.upload_bytes;
+        for i in 0..self.workers.len() {
+            if !matches!(self.workers[i].state, WorkerState::Live) {
+                continue;
+            }
+            if self.workers[i].staged.as_ref().is_some_and(|s| s.used_layers.is_empty()) {
+                continue;
+            }
+            if let Some(old) = self.workers[i].staged.take() {
+                self.workers[i].worker.drop_session(old.id);
+            }
+            match self.stage_fresh(i)? {
+                Ok(staged) => self.workers[i].staged = Some(staged),
+                Err(reason) => self.quarantine(i, reason),
+            }
+        }
+        Ok(self.stats.upload_bytes - before)
+    }
+
+    /// Run one projection of `x` (`rows x k`) through `layer`, failing over until a worker's answer
+    /// verifies or no live worker is left. `slot` is the chain slot the client observes.
+    pub fn project(&mut self, layer: u64, x: &[i8], slot: u64) -> Result<Projection, FailoverError> {
+        let started = Instant::now();
+        let lp = self.layers.get(&layer).ok_or(FailoverError::UnknownLayer(layer))?.lp;
+        if x.len() != self.cfg.rows * lp.k {
+            return Err(FailoverError::Shape);
+        }
+        lp.check_window(x).map_err(FailoverError::Session)?;
+        self.stats.projections += 1;
+        let result = self.run(&lp, x, slot, started);
+        if result.is_err() {
+            self.stats.user_visible_aborts += 1;
+        }
+        result
+    }
+
+    fn run(
+        &mut self,
+        lp: &StreamLayerParams,
+        x: &[i8],
+        slot: u64,
+        started: Instant,
+    ) -> Result<Projection, FailoverError> {
+        self.ensure_sketch(lp)?;
+        let (tx, rx) = mpsc::channel::<Reply>();
+        let mut tried = BTreeSet::new();
+        let mut inflight: Vec<Attempt> = Vec::new();
+        let mut records = Vec::new();
+        let mut next_id = 0usize;
+        loop {
+            if inflight.is_empty()
+                && !self.launch_next(lp, x, slot, &tx, &mut tried, &mut inflight, &mut records, &mut next_id)?
+            {
+                if self.judgements.is_empty() {
+                    return Err(FailoverError::NoLiveWorker { attempts: records });
+                }
+                // Out of workers: judge the suspended ones now and retry any that were exonerated.
+                for (wslot, j) in self.judge_slots()? {
+                    let outcome = match j.verdict {
+                        Verdict::Convicted { .. } => AttemptOutcome::Quarantined(QuarantineReason::SketchReject),
+                        Verdict::SketchFault => {
+                            tried.remove(&wslot);
+                            AttemptOutcome::SketchFault
+                        }
+                    };
+                    if let Some(r) = records.iter_mut().find(|r| r.session_id == j.session_id && r.worker == j.worker) {
+                        r.outcome = outcome;
+                    }
+                }
+                continue;
+            }
+            let hard = inflight
+                .iter()
+                .map(|a| a.launched + self.cfg.deadline)
+                .min()
+                .expect("an attempt is in flight");
+            let hedge = self
+                .cfg
+                .hedge_after
+                .filter(|_| self.untried_live(&tried))
+                .map(|h| inflight.iter().map(|a| a.launched).max().expect("in flight") + h);
+            let wake = hedge.map_or(hard, |h| h.min(hard));
+            match rx.recv_timeout(wake.saturating_duration_since(Instant::now())) {
+                Ok((id, result)) => {
+                    let Some(pos) = inflight.iter().position(|a| a.id == id) else {
+                        continue;
+                    };
+                    let attempt = inflight.swap_remove(pos);
+                    let (record, output) = self.settle(lp, attempt, result, slot)?;
+                    let served = record.outcome == AttemptOutcome::Served;
+                    let worker = record.worker;
+                    records.push(record);
+                    if let (true, Some(output)) = (served, output) {
+                        for loser in inflight.drain(..) {
+                            self.workers[loser.slot].worker.drop_session(loser.staged.id);
+                            self.demote(loser.slot);
+                            records.push(Self::record(&self.workers[loser.slot], &loser, lp.layer, AttemptOutcome::HedgeLost));
+                        }
+                        if records.len() > 1 {
+                            self.stats.failovers += 1;
+                        }
+                        return Ok(Projection { output, worker, attempts: records, elapsed: started.elapsed() });
+                    }
+                }
+                Err(_) => {
+                    let now = Instant::now();
+                    let mut i = 0;
+                    while i < inflight.len() {
+                        if now >= inflight[i].launched + self.cfg.deadline {
+                            let a = inflight.swap_remove(i);
+                            self.workers[a.slot].worker.drop_session(a.staged.id);
+                            self.quarantine(a.slot, QuarantineReason::Timeout);
+                            records.push(Self::record(
+                                &self.workers[a.slot],
+                                &a,
+                                lp.layer,
+                                AttemptOutcome::Quarantined(QuarantineReason::Timeout),
+                            ));
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if hedge.is_some_and(|h| now >= h) {
+                        self.launch_next(lp, x, slot, &tx, &mut tried, &mut inflight, &mut records, &mut next_id)?;
+                    }
+                }
+            }
+        }
+    }
+
+    fn untried_live(&self, tried: &BTreeSet<usize>) -> bool {
+        self.order
+            .iter()
+            .any(|i| !tried.contains(i) && matches!(self.workers[*i].state, WorkerState::Live))
+    }
+
+    fn record(w: &WorkerSlot, a: &Attempt, layer: u64, outcome: AttemptOutcome) -> AttemptRecord {
+        AttemptRecord {
+            worker: w.key,
+            session_id: a.staged.id,
+            layer,
+            query_root: a.auth.query_root,
+            ksk_root: a.auth.ksk_root,
+            warm: a.warm,
+            outcome,
+        }
+    }
+
+    /// Key generation and staging of one fresh session at worker `i`. The outer error is local
+    /// (the client could not draw a session); the inner one is the worker refusing the upload.
+    fn stage_fresh(&mut self, i: usize) -> Result<Result<StagedSession, QuarantineReason>, FailoverError> {
+        let session = StreamSession::new(&self.cfg.params, &self.cfg.crs, self.cfg.rows, &SeedSource::OsEntropy)
+            .map_err(FailoverError::Session)?;
+        let id = self.next_session;
+        self.next_session += 1;
+        if let Err(e) = self.workers[i].worker.stage(id, session.upload()) {
+            return Ok(Err(QuarantineReason::StageFailed(e)));
+        }
+        self.stats.upload_bytes += session.upload_bytes() as u64;
+        Ok(Ok(StagedSession { id, session, used_layers: BTreeSet::new() }))
+    }
+
+    /// Launch the projection at the next untried live worker. `false` when none is left.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_next(
+        &mut self,
+        lp: &StreamLayerParams,
+        x: &[i8],
+        slot: u64,
+        tx: &mpsc::Sender<Reply>,
+        tried: &mut BTreeSet<usize>,
+        inflight: &mut Vec<Attempt>,
+        records: &mut Vec<AttemptRecord>,
+        next_id: &mut usize,
+    ) -> Result<bool, FailoverError> {
+        loop {
+            let Some(i) = self
+                .order
+                .iter()
+                .copied()
+                .find(|i| !tried.contains(i) && matches!(self.workers[*i].state, WorkerState::Live))
+            else {
+                return Ok(false);
+            };
+            tried.insert(i);
+            let (staged, warm) = match self.workers[i].staged.take() {
+                Some(s) if !s.used_layers.contains(&lp.layer) => {
+                    self.stats.sessions_warm += 1;
+                    (s, true)
+                }
+                other => {
+                    if let Some(old) = other {
+                        self.workers[i].worker.drop_session(old.id);
+                    }
+                    match self.stage_fresh(i)? {
+                        Ok(s) => {
+                            self.stats.sessions_cold += 1;
+                            (s, false)
+                        }
+                        Err(reason) => {
+                            self.quarantine(i, reason.clone());
+                            records.push(AttemptRecord {
+                                worker: self.workers[i].key,
+                                session_id: 0,
+                                layer: lp.layer,
+                                query_root: [0; 32],
+                                ksk_root: [0; 32],
+                                warm: false,
+                                outcome: AttemptOutcome::Quarantined(reason),
+                            });
+                            continue;
+                        }
+                    }
+                }
+            };
+            let (query, pending) = staged.session.encrypt(lp, x).map_err(FailoverError::Session)?;
+            let seq = self.next_seq;
+            self.next_seq += 1;
+            let auth = SignedStreamQueryAuth::sign(
+                self.cfg.channel,
+                seq,
+                &query,
+                staged.session.upload(),
+                slot,
+                self.cfg.fee,
+                &self.client_sk,
+            )
+            .map_err(FailoverError::Auth)?;
+            self.stats.query_bytes += query.wire_bytes() as u64;
+            let id = *next_id;
+            *next_id += 1;
+            let worker = Arc::clone(&self.workers[i].worker);
+            let (q, a, sid, tx) = (query.clone(), auth, staged.id, tx.clone());
+            thread::spawn(move || {
+                let r = worker.query(sid, &q, &a);
+                let _ = tx.send((id, r));
+            });
+            inflight.push(Attempt { id, slot: i, staged, pending, query, auth, launched: Instant::now(), warm });
+            return Ok(true);
+        }
+    }
+
+    /// Check one reply: receipt binding first (it reads no probe), then the sketch, then decrypt.
+    fn settle(
+        &mut self,
+        lp: &StreamLayerParams,
+        a: Attempt,
+        result: Result<WorkerReply, String>,
+        slot: u64,
+    ) -> Result<(AttemptRecord, Option<Vec<i64>>), FailoverError> {
+        let key = self.workers[a.slot].key;
+        let reply = match result {
+            Ok(r) => r,
+            Err(e) => return Ok((self.fail(lp, a, QuarantineReason::WorkerError(e)), None)),
+        };
+        let r = &reply.receipt.receipt;
+        if r.worker != key || r.model_id != self.cfg.model_id || u64::from(r.matrix_idx) != lp.layer {
+            return Ok((self.fail(lp, a, QuarantineReason::ReceiptRejected("receipt names another worker, model or matrix")), None));
+        }
+        if let Err(e) = reply.receipt.verify_against_client_auth(&a.auth, &reply.resp, slot, self.cfg.max_skew) {
+            return Ok((self.fail(lp, a, QuarantineReason::ReceiptRejected(e)), None));
+        }
+        let before_reads = a.staged.session.sk_reads();
+        let verdict = {
+            let layer = &self.layers[&lp.layer];
+            let sketch = self.sketches.get(&lp.layer).expect("sketch ensured before launch");
+            a.staged.session.verify_and_decrypt(a.pending, &layer.lp, &reply.resp, &layer.mask, sketch)
+        };
+        let reads_delta = a.staged.session.sk_reads() - before_reads;
+        let Attempt { mut staged, query, auth, warm, slot: wslot, .. } = a;
+        match verdict {
+            Ok(output) => {
+                self.stats.sk_reads += reads_delta;
+                staged.used_layers.insert(lp.layer);
+                let record = AttemptRecord {
+                    worker: key,
+                    session_id: staged.id,
+                    layer: lp.layer,
+                    query_root: auth.query_root,
+                    ksk_root: auth.ksk_root,
+                    warm,
+                    outcome: AttemptOutcome::Served,
+                };
+                self.workers[wslot].staged = Some(staged);
+                Ok((record, Some(output)))
+            }
+            Err(StreamReject::Direct) => {
+                self.stats.rejected_sk_reads += reads_delta;
+                // The sketch is spent either way. Whether the worker or the sketch was wrong is
+                // judged later by recomputing as the court does; until then the worker is suspended.
+                self.sketches.remove(&lp.layer);
+                self.stats.sketches_retired += 1;
+                self.workers[wslot].worker.drop_session(staged.id);
+                self.workers[wslot].state = WorkerState::AwaitingJudgement;
+                self.demote(wslot);
+                let record = AttemptRecord {
+                    worker: key,
+                    session_id: staged.id,
+                    layer: lp.layer,
+                    query_root: auth.query_root,
+                    ksk_root: auth.ksk_root,
+                    warm,
+                    outcome: AttemptOutcome::AwaitingJudgement,
+                };
+                self.judgements.push(PendingJudgement {
+                    slot: wslot,
+                    session_id: staged.id,
+                    receipt: reply.receipt,
+                    auth,
+                    query,
+                    upload: staged.session.upload().to_vec(),
+                    resp: reply.resp,
+                    layer: lp.layer,
+                });
+                drop(staged);
+                self.ensure_sketch(lp)?;
+                Ok((record, None))
+            }
+            Err(reject) => {
+                self.stats.rejected_sk_reads += reads_delta;
+                let reason = QuarantineReason::Malformed(reject);
+                self.workers[wslot].worker.drop_session(staged.id);
+                self.quarantine(wslot, reason.clone());
+                let record = AttemptRecord {
+                    worker: key,
+                    session_id: staged.id,
+                    layer: lp.layer,
+                    query_root: auth.query_root,
+                    ksk_root: auth.ksk_root,
+                    warm,
+                    outcome: AttemptOutcome::Quarantined(reason),
+                };
+                Ok((record, None))
+            }
+        }
+    }
+
+    fn fail(&mut self, lp: &StreamLayerParams, a: Attempt, reason: QuarantineReason) -> AttemptRecord {
+        self.workers[a.slot].worker.drop_session(a.staged.id);
+        self.quarantine(a.slot, reason.clone());
+        Self::record(&self.workers[a.slot], &a, lp.layer, AttemptOutcome::Quarantined(reason))
+    }
+
+    fn ensure_sketch(&mut self, lp: &StreamLayerParams) -> Result<(), FailoverError> {
+        if self.sketches.get(&lp.layer).is_some_and(|s| !s.is_retired()) {
+            return Ok(());
+        }
+        let s = self.supply.fresh_sketch(lp).map_err(FailoverError::SketchSupply)?;
+        self.sketches.insert(lp.layer, s);
+        Ok(())
+    }
+
+    fn quarantine(&mut self, i: usize, reason: QuarantineReason) {
+        if let Some(old) = self.workers[i].staged.take() {
+            self.workers[i].worker.drop_session(old.id);
+        }
+        self.workers[i].state = WorkerState::Quarantined(reason);
+        self.demote(i);
+    }
+
+    fn demote(&mut self, i: usize) {
+        self.order.retain(|&j| j != i);
+        self.order.push(i);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inference::{Ptq1MatrixWorker, StreamReinsPireServer};
+    use crate::stream_dispute::{produce_signed_stream_receipt, StreamWorkerDefense};
+    use dark_pouw::stream_reinspire::{extract_h_prime_block_ntt, PrestagedMask};
+    use dreggference_sdk::dispute58_pda;
+    use dreggference_wire::col_dispute::dispute58::host::sha256v;
+    use dreggference_wire::col_dispute::dispute58::{
+        addq58, apply_challenger_pick_chunk, apply_resolve_case_b_step, apply_select_case,
+        apply_worker_open_y, apply_worker_post_coarse, apply_worker_post_fine, init_dispute_state,
+        off, verify_b_star_opening, CaseKind, Dispute58Status, FaultKind, OpenDisputeParams,
+        DISPUTE58_STATE_LEN, FINE_STEPS,
+    };
+    use dreggference_wire::col_dispute::{ptq1_0_encode, PTQ1_BLOCK_BYTES, TILE};
+    use solana_address::Address;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    #[derive(Clone, Copy)]
+    enum Fault {
+        Honest,
+        /// Corrupt `Y[row, col]` and `b*[row, col]` by `delta` and sign the result.
+        Poison { row: usize, col: usize, delta: u64 },
+        Straggle(Duration),
+        /// Sign the honest `b*`, then send a different one.
+        ForgedReceipt,
+    }
+
+    struct InProcessWorker {
+        sk: SigningKey,
+        model_id: u64,
+        server: Arc<StreamReinsPireServer>,
+        fault: Fault,
+        staged: Mutex<HashMap<u64, (Vec<KskUpload>, PrestagedMask)>>,
+        defenses: Mutex<HashMap<u64, StreamWorkerDefense>>,
+    }
+
+    impl InProcessWorker {
+        fn new(seed: u8, server: &Arc<StreamReinsPireServer>, fault: Fault) -> Arc<Self> {
+            Arc::new(Self {
+                sk: SigningKey::from_bytes(&[seed; 32]),
+                model_id: MODEL_ID,
+                server: Arc::clone(server),
+                fault,
+                staged: Mutex::new(HashMap::new()),
+                defenses: Mutex::new(HashMap::new()),
+            })
+        }
+    }
+
+    impl StreamWorker for InProcessWorker {
+        fn worker_key(&self) -> [u8; 32] {
+            self.sk.verifying_key().to_bytes()
+        }
+
+        fn stage(&self, session_id: u64, upload: &[KskUpload]) -> Result<(), String> {
+            let pre = self.server.prestage(upload).map_err(|e| e.to_string())?;
+            self.staged.lock().unwrap().insert(session_id, (upload.to_vec(), pre));
+            Ok(())
+        }
+
+        fn query(&self, session_id: u64, query: &StreamQuery, auth: &SignedStreamQueryAuth) -> Result<WorkerReply, String> {
+            if let Fault::Straggle(d) = self.fault {
+                thread::sleep(d);
+            }
+            let staged = self.staged.lock().unwrap();
+            let (upload, pre) = staged.get(&session_id).ok_or("unknown session")?;
+            let (mut resp, scan) = self.server.respond(query, pre).map_err(|e| e.to_string())?;
+            let mut y = scan.y().to_vec();
+            if let Fault::Poison { row, col, delta } = self.fault {
+                let cell = row * resp.n_cols + col;
+                y[cell] = addq58(y[cell], delta);
+                resp.b_star[cell] = addq58(resp.b_star[cell], delta);
+            }
+            let (receipt, defense) = produce_signed_stream_receipt(
+                auth.channel,
+                self.model_id,
+                query.layer as u32,
+                auth.seq,
+                auth.min_slot,
+                auth.fee,
+                query,
+                upload,
+                &resp,
+                &y,
+                &self.sk,
+            )?;
+            if let Fault::ForgedReceipt = self.fault {
+                resp.b_star[0] = addq58(resp.b_star[0], 1);
+            }
+            self.defenses.lock().unwrap().insert(auth.seq, defense);
+            Ok(WorkerReply { resp, receipt })
+        }
+
+        fn drop_session(&self, session_id: u64) {
+            self.staged.lock().unwrap().remove(&session_id);
+        }
+    }
+
+    const MODEL_ID: u64 = 7;
+    const CRS: [u8; 32] = [0x42; 32];
+    const SLOT: u64 = 10_000;
+
+    fn ptq1_tiles(k: usize, n: usize, seed_init: u64) -> Ptq1MatrixWorker {
+        let mut s = seed_init;
+        let mut next = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s
+        };
+        let mut tiles = Vec::with_capacity((k / TILE) * (n / TILE) * TILE * (PTQ1_BLOCK_BYTES + 1));
+        for _ in 0..(k / TILE) * (n / TILE) {
+            let mut qs = [0u8; TILE];
+            for q_out in qs.iter_mut() {
+                let mut trits = [0i8; 128];
+                for t in &mut trits {
+                    *t = ((next() % 3) as i8) - 1;
+                }
+                let q = ((next() % 7) as u16) + 1;
+                tiles.extend_from_slice(&ptq1_0_encode(&trits, q));
+                *q_out = q as u8;
+            }
+            tiles.extend_from_slice(&qs);
+        }
+        Ptq1MatrixWorker::new_with_k(4, k as u32, n as u32).unwrap().with_weight_tiles(tiles).unwrap()
+    }
+
+    struct Fixture {
+        params: StreamParams,
+        rows: usize,
+        server: Arc<StreamReinsPireServer>,
+        model: Arc<StreamModelCommitments>,
+    }
+
+    fn fixture_seeded(params: StreamParams, k: usize, n: usize, rows: usize, seed: u64) -> Fixture {
+        let ptq = ptq1_tiles(k, n, seed);
+        let server = Arc::new(StreamReinsPireServer::setup(&params, &CRS, 0, &ptq, rows).unwrap());
+        let h_cols = extract_h_prime_block_ntt(&params, &CRS, 0, &server.weight, 0).unwrap();
+        let model = Arc::new(StreamModelCommitments::from_ptq1_and_h_cols(ptq.weight_tiles(), k, n, h_cols).unwrap());
+        Fixture { params, rows, server, model }
+    }
+
+    fn fixture(params: StreamParams, k: usize, n: usize, rows: usize) -> Fixture {
+        fixture_seeded(params, k, n, rows, 0xFA11_0001)
+    }
+
+    fn small() -> Fixture {
+        fixture(StreamParams::insecure_test(128), 512, 128, 4)
+    }
+
+    fn activations(f: &Fixture, salt: i64) -> Vec<i8> {
+        let lp = &f.server.layer.public;
+        let amp = lp.x_abs_max().clamp(1, 3);
+        (0..f.rows * lp.k).map(|i| (((i as i64 * 17 + salt) % (2 * amp + 1)) - amp) as i8).collect()
+    }
+
+    fn pool(f: &Fixture, workers: Vec<Arc<dyn StreamWorker>>, sketches: usize, hedge: Option<Duration>, deadline: Duration) -> GrieflessStreamWorkerPool {
+        let lp = f.server.layer.public;
+        let mut stock = SketchStock::new();
+        stock.build_from_weights(&lp, &f.server.weight, sketches).unwrap();
+        let cfg = FailoverConfig {
+            params: f.params,
+            crs: CRS,
+            rows: f.rows,
+            channel: [0xC5; 32],
+            model_id: MODEL_ID,
+            fee: 5_000,
+            max_skew: 10,
+            deadline,
+            hedge_after: hedge,
+        };
+        let mut p = GrieflessStreamWorkerPool::new(cfg, SigningKey::from_bytes(&[0x33; 32]), workers, Box::new(stock));
+        p.add_layer(lp, f.server.mask_public.clone(), Arc::clone(&f.model));
+        p
+    }
+
+    fn reference(f: &Fixture, x: &[i8]) -> Vec<i64> {
+        let honest: Arc<dyn StreamWorker> = InProcessWorker::new(0x01, &f.server, Fault::Honest);
+        let mut p = pool(f, vec![honest], 1, None, Duration::from_secs(30));
+        p.project(0, x, SLOT).unwrap().output
+    }
+
+    #[test]
+    fn stream_failover_poisoned_primary_is_slashed_and_the_token_completes() {
+        let f = small();
+        let x = activations(&f, 3);
+        let expected = reference(&f, &x);
+        let (bad_row, bad_col) = (2usize, 17usize);
+        let poison = InProcessWorker::new(0x77, &f.server, Fault::Poison { row: bad_row, col: bad_col, delta: 1 });
+        let honest = InProcessWorker::new(0x78, &f.server, Fault::Honest);
+        let mut p = pool(&f, vec![poison.clone(), honest.clone()], 3, None, Duration::from_secs(30));
+        p.prepare().unwrap();
+
+        let out = p.project(0, &x, SLOT).expect("the standby completes the projection");
+        assert_eq!(out.output, expected);
+        assert_eq!(out.worker, honest.worker_key());
+        assert_eq!(out.attempts.len(), 2);
+        assert_eq!(out.attempts[0].outcome, AttemptOutcome::AwaitingJudgement);
+        assert_eq!(out.attempts[1].outcome, AttemptOutcome::Served);
+        assert!(out.attempts.iter().all(|a| a.warm));
+        assert_ne!(out.attempts[0].ksk_root, out.attempts[1].ksk_root);
+        assert_ne!(out.attempts[0].query_root, out.attempts[1].query_root);
+        let st = p.stats();
+        assert_eq!((st.user_visible_aborts, st.failovers, st.sketches_retired, st.sessions_cold), (0, 1, 1, 0));
+        assert_eq!(p.roster()[1], (poison.worker_key(), WorkerStatus::AwaitingJudgement));
+        assert!(p.outbox().is_empty());
+
+        // Between tokens: the court recomputation convicts the poisoner.
+        let verdicts = p.judge().unwrap();
+        assert_eq!(verdicts.len(), 1);
+        assert_eq!(verdicts[0].verdict, Verdict::Convicted { row: bad_row, col: bad_col });
+        assert_eq!(
+            p.roster()[1],
+            (poison.worker_key(), WorkerStatus::Quarantined(QuarantineReason::SketchReject))
+        );
+
+        // The retired sketch was replaced: the next token on the same layer verifies.
+        p.prepare().unwrap();
+        let again = p.project(0, &activations(&f, 5), SLOT + 1).unwrap();
+        assert_eq!(again.worker, honest.worker_key());
+        assert_eq!(again.attempts.len(), 1);
+
+        // The outbox bundle convicts the poisoner in the Dispute58 state machine.
+        assert_eq!(p.outbox().len(), 1);
+        let ev = p.outbox_mut().drain().pop().unwrap();
+        assert_eq!(ev.worker, poison.worker_key());
+        let model = &*f.model;
+        let bundle = ev.package(model).unwrap();
+        assert_eq!((bundle.row, bundle.col), (bad_row, bad_col));
+        assert_eq!(bundle.open.receipt, ev.receipt.receipt);
+        let (_, _, b_val, b_path) = bundle.open.b_star_opening.clone().unwrap();
+        verify_b_star_opening(sha256v, &ev.receipt.receipt.b_star_root, f.rows as u32, 128, bad_row as u32, bad_col as u32, b_val, &b_path).unwrap();
+
+        let court = Address::new_from_array([0xDD; 32]);
+        let (_, bump) = dispute58_pda(&court, &Address::new_from_array(ev.receipt.receipt.worker), &ev.receipt.digest());
+        let mut st = vec![0u8; DISPUTE58_STATE_LEN];
+        init_dispute_state(
+            &mut st,
+            &OpenDisputeParams {
+                bump,
+                scale_mode: model.scale_mode,
+                scale_shift_s: model.scale_shift_s,
+                receipt_digest: ev.receipt.digest(),
+                worker: ev.receipt.receipt.worker,
+                challenger: [0x22; 32],
+                source_record: [0u8; 32],
+                w_matrix_root: model.w_mat_root(),
+                h_matrix_root: model.h_mat_root(),
+                query_root: ev.receipt.receipt.query_root,
+                ksk_root: ev.receipt.receipt.ksk_root,
+                y_root: ev.receipt.receipt.y_root,
+                b_star_root: ev.receipt.receipt.b_star_root,
+                m_rows: f.rows as u32,
+                dim_k: 512,
+                dim_n: 128,
+                case_a_len: model.case_a_len as u32,
+            },
+            Some((bad_row as u32, bad_col as u32, b_val)),
+            SLOT + 10,
+        )
+        .unwrap();
+        let chal = ev.challenger(model).unwrap();
+        let defense = poison.defenses.lock().unwrap().remove(&ev.auth.seq).unwrap();
+        let (y_val, open_y) = defense.open_y_args(bad_row, bad_col).unwrap();
+        apply_worker_open_y(sha256v, &mut st, &open_y, SLOT + 11).unwrap();
+        let (case, sel) = chal.select_case_args(bad_row, bad_col, y_val, None).unwrap();
+        assert_eq!(case, CaseKind::CaseBMatmul);
+        apply_select_case(sha256v, &mut st, &sel, SLOT + 12).unwrap();
+        // The worker defends its wrong Y with sums that hide the +1 at step 11.
+        let mut dots = defense
+            .case_b_dots(bad_row, &model.w_col_blocks[bad_col], model.scale_mode, model.scale_shift_s)
+            .unwrap();
+        dots[11] = addq58(dots[11], 1);
+        let (prefix, _, coarse) = StreamWorkerDefense::post_coarse_args(&dots);
+        apply_worker_post_coarse(&mut st, &coarse, SLOT + 13).unwrap();
+        let (c_star, pick) = chal.pick_bad_chunk_args(&st, case, bad_row, bad_col).unwrap();
+        apply_challenger_pick_chunk(&mut st, &pick, SLOT + 14).unwrap();
+        let (_, fine) = StreamWorkerDefense::post_fine_args(&prefix, dots.len(), c_star);
+        apply_worker_post_fine(&mut st, &fine, SLOT + 15).unwrap();
+        let (s_local, res) = chal.resolve_bad_step_args(&st, case, bad_row, bad_col, c_star).unwrap();
+        assert_eq!(c_star * FINE_STEPS + s_local, 11);
+        apply_resolve_case_b_step(sha256v, &mut st, &res, SLOT + 16).unwrap();
+        assert_eq!(st[off::STATUS], Dispute58Status::SlashWorker as u8);
+        assert_eq!(st[off::FAULT_KIND], FaultKind::CaseBStepFault as u8);
+    }
+
+    #[test]
+    fn stream_failover_straggler_is_hedged_then_demoted_or_quarantined_at_the_deadline() {
+        let f = small();
+        let x = activations(&f, 3);
+        let expected = reference(&f, &x);
+
+        // Hedged: the standby is launched after 50 ms and wins; the slow primary is demoted.
+        let slow = InProcessWorker::new(0x41, &f.server, Fault::Straggle(Duration::from_millis(1500)));
+        let honest = InProcessWorker::new(0x42, &f.server, Fault::Honest);
+        let mut p = pool(&f, vec![slow.clone(), honest.clone()], 1, Some(Duration::from_millis(50)), Duration::from_secs(10));
+        p.prepare().unwrap();
+        let out = p.project(0, &x, SLOT).unwrap();
+        assert_eq!(out.output, expected);
+        assert_eq!(out.worker, honest.worker_key());
+        assert!(out.elapsed < Duration::from_millis(1500), "hedge waited for the straggler: {:?}", out.elapsed);
+        assert_eq!(out.attempts.last().unwrap().outcome, AttemptOutcome::HedgeLost);
+        assert_eq!(p.roster(), vec![(honest.worker_key(), WorkerStatus::Live), (slow.worker_key(), WorkerStatus::Live)]);
+        assert!(p.outbox().is_empty());
+        assert_eq!(p.stats().sketches_retired, 0);
+
+        // No hedge: the primary misses the hard deadline, is quarantined, and the standby answers.
+        let slow = InProcessWorker::new(0x43, &f.server, Fault::Straggle(Duration::from_millis(2000)));
+        let honest = InProcessWorker::new(0x44, &f.server, Fault::Honest);
+        let mut p = pool(&f, vec![slow.clone(), honest.clone()], 1, None, Duration::from_millis(600));
+        p.prepare().unwrap();
+        let out = p.project(0, &x, SLOT).unwrap();
+        assert_eq!(out.output, expected);
+        assert_eq!(out.attempts[0].outcome, AttemptOutcome::Quarantined(QuarantineReason::Timeout));
+        assert!(out.elapsed < Duration::from_millis(1800));
+        assert_eq!(p.roster()[1], (slow.worker_key(), WorkerStatus::Quarantined(QuarantineReason::Timeout)));
+        assert!(p.outbox().is_empty());
+        assert_eq!(p.stats().user_visible_aborts, 0);
+    }
+
+    #[test]
+    fn stream_failover_forged_receipt_is_quarantined_without_evidence_or_sketch_cost() {
+        let f = small();
+        let x = activations(&f, 3);
+        let expected = reference(&f, &x);
+        let forger = InProcessWorker::new(0x51, &f.server, Fault::ForgedReceipt);
+        let honest = InProcessWorker::new(0x52, &f.server, Fault::Honest);
+        let mut p = pool(&f, vec![forger.clone(), honest], 1, None, Duration::from_secs(30));
+        let out = p.project(0, &x, SLOT).unwrap();
+        assert_eq!(out.output, expected);
+        assert!(matches!(
+            out.attempts[0].outcome,
+            AttemptOutcome::Quarantined(QuarantineReason::ReceiptRejected(_))
+        ));
+        assert!(out.attempts.iter().all(|a| !a.warm));
+        assert!(p.outbox().is_empty());
+        assert_eq!(p.stats().sketches_retired, 0);
+        assert_eq!(p.stats().sessions_cold, 2);
+    }
+
+    #[test]
+    fn stream_failover_all_workers_bad_is_a_typed_error() {
+        let f = small();
+        let x = activations(&f, 3);
+        let poison = InProcessWorker::new(0x61, &f.server, Fault::Poison { row: 0, col: 0, delta: 5 });
+        let forger = InProcessWorker::new(0x62, &f.server, Fault::ForgedReceipt);
+        let mut p = pool(&f, vec![poison, forger], 2, None, Duration::from_secs(30));
+        match p.project(0, &x, SLOT) {
+            Err(FailoverError::NoLiveWorker { attempts }) => {
+                assert_eq!(attempts.len(), 2);
+                assert!(attempts.iter().all(|a| matches!(a.outcome, AttemptOutcome::Quarantined(_))));
+            }
+            other => panic!("expected NoLiveWorker, got {:?}", other.map(|o| o.worker)),
+        }
+        assert_eq!(p.stats().user_visible_aborts, 1);
+        assert_eq!(p.outbox().len(), 1);
+        // With every worker quarantined, the pool refuses instead of retrying anyone.
+        assert!(matches!(p.project(0, &x, SLOT), Err(FailoverError::NoLiveWorker { attempts }) if attempts.is_empty()));
+
+        // A second poisoner after the stock ran out: the supply error surfaces, typed.
+        let p1 = InProcessWorker::new(0x63, &f.server, Fault::Poison { row: 1, col: 3, delta: 2 });
+        let p2 = InProcessWorker::new(0x64, &f.server, Fault::Poison { row: 1, col: 4, delta: 2 });
+        let mut p = pool(&f, vec![p1, p2], 1, None, Duration::from_secs(30));
+        assert!(matches!(p.project(0, &x, SLOT), Err(FailoverError::SketchSupply(_))));
+    }
+
+    #[test]
+    fn stream_failover_bad_sketch_exonerates_the_honest_worker() {
+        let f = small();
+        let x = activations(&f, 3);
+        let expected = reference(&f, &x);
+        // A sketch of the right shape built from other weights: it rejects honest answers.
+        let other = fixture_seeded(StreamParams::insecure_test(128), 512, 128, 4, 0xBAD5_EED0);
+        let lp = f.server.layer.public;
+        let mut stock = SketchStock::new();
+        stock.build_from_weights(&lp, &f.server.weight, 1).unwrap();
+        let other_lp = other.server.layer.public;
+        stock.push(0, DirectStreamSketch::build(&other_lp, &other.server.weight, &SeedSource::OsEntropy).unwrap());
+        let honest = InProcessWorker::new(0x71, &f.server, Fault::Honest);
+        let mut p = pool(&f, vec![honest.clone()], 0, None, Duration::from_secs(30));
+        p.supply = Box::new(stock);
+        p.prepare().unwrap();
+
+        let out = p.project(0, &x, SLOT).expect("the honest worker is asked again");
+        assert_eq!(out.output, expected);
+        assert_eq!(out.attempts.len(), 2);
+        assert_eq!(out.attempts[0].outcome, AttemptOutcome::SketchFault);
+        assert_eq!(out.attempts[1].outcome, AttemptOutcome::Served);
+        assert_eq!(out.attempts[0].worker, out.attempts[1].worker);
+        assert_ne!(out.attempts[0].ksk_root, out.attempts[1].ksk_root);
+        assert!(p.outbox().is_empty());
+        assert_eq!(p.roster(), vec![(honest.worker_key(), WorkerStatus::Live)]);
+        let st = p.stats();
+        assert_eq!((st.sketch_faults, st.sketches_retired, st.user_visible_aborts), (1, 1, 0));
+    }
+
+    fn median(mut v: Vec<Duration>) -> Duration {
+        v.sort();
+        v[v.len() / 2]
+    }
+
+    /// `cargo test --release -p dreggference-node --lib stream_failover_measure -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn stream_failover_measure_everyday80() {
+        use dark_pouw::stream_reinspire::StreamReinsPireProfile;
+        let (k, n, rows, reps) = (2048usize, 2048usize, 4usize, 5usize);
+        let f = fixture(StreamReinsPireProfile::Everyday80.params(), k, n, rows);
+        let x = activations(&f, 3);
+        let poison = |s: u8| -> Arc<dyn StreamWorker> { InProcessWorker::new(s, &f.server, Fault::Poison { row: 1, col: 9, delta: 1 }) };
+        let honest = |s: u8| -> Arc<dyn StreamWorker> { InProcessWorker::new(s, &f.server, Fault::Honest) };
+
+        // Before: one worker per projection, as the single-worker client runs today.
+        let mut single = pool(&f, vec![poison(0x01)], 2, None, Duration::from_secs(60));
+        single.prepare().unwrap();
+        let before_abort = single.project(0, &x, SLOT).is_err();
+
+        let mut clean = Vec::new();
+        let mut cold = Vec::new();
+        let mut warm = Vec::new();
+        let mut judged = Vec::new();
+        let (mut cold_up, mut warm_up, mut query_bytes) = (0, 0, 0);
+        let mut aborts = 0;
+        for r in 0..reps {
+            let mut p = pool(&f, vec![honest(0x10 + r as u8)], 1, None, Duration::from_secs(60));
+            p.prepare().unwrap();
+            clean.push(p.project(0, &x, SLOT).unwrap().elapsed);
+
+            // Cold standby: keygen + upload + prestage happen inside the failover.
+            let mut p = pool(&f, vec![poison(0x20 + r as u8), honest(0x30 + r as u8)], 2, None, Duration::from_secs(60));
+            p.workers[0].staged = p.stage_fresh(0).unwrap().ok();
+            let up0 = p.stats().upload_bytes;
+            match p.project(0, &x, SLOT) {
+                Ok(o) => {
+                    assert!(!o.attempts[1].warm);
+                    cold.push(o.elapsed);
+                }
+                Err(_) => aborts += 1,
+            }
+            cold_up = p.stats().upload_bytes - up0;
+
+            // Warm spare staged between tokens.
+            let mut p = pool(&f, vec![poison(0x40 + r as u8), honest(0x50 + r as u8)], 2, None, Duration::from_secs(60));
+            p.prepare().unwrap();
+            let up0 = p.stats().upload_bytes;
+            let q0 = p.stats().query_bytes;
+            match p.project(0, &x, SLOT) {
+                Ok(o) => {
+                    assert!(o.attempts[1].warm);
+                    warm.push(o.elapsed);
+                }
+                Err(_) => aborts += 1,
+            }
+            warm_up = p.stats().upload_bytes - up0;
+            query_bytes = p.stats().query_bytes - q0;
+            let t = Instant::now();
+            let v = p.judge().unwrap();
+            judged.push(t.elapsed());
+            assert_eq!(v[0].verdict, Verdict::Convicted { row: 1, col: 9 });
+        }
+        eprintln!("Everyday80 k={k} n_cols={n} rows={rows}, median of {reps}");
+        eprintln!("user-visible aborts per poisoned projection: single worker {} -> pool {}", before_abort as u8, aborts);
+        eprintln!("clean projection (honest primary):        {:?}", median(clean));
+        eprintln!("poisoned primary -> cold standby:          {:?} (upload on critical path {cold_up} B)", median(cold));
+        eprintln!("poisoned primary -> warm spare standby:    {:?} (upload on critical path {warm_up} B)", median(warm));
+        eprintln!("judgement between tokens (court recompute): {:?}", median(judged));
+        eprintln!("query bytes per failover (both attempts):  {query_bytes} B");
+        eprintln!("spare upload per standby (one-time):       {} B", rows * f.params.upload_bytes_per_row());
+    }
+}
