@@ -7,7 +7,7 @@ use crate::{
     operator_vault_pda, pool_nullifier_pda, registry_pda, token_2022_program_address,
 };
 use dreggference_wire::anon_pool::{
-    encode_verified_open_attestation, OpenAnonPoolChannelArgs, POOL_ATTEST_QUORUM,
+    encode_verified_open_attestation, AnonPoolError, OpenAnonPoolChannelArgs,
 };
 use dreggference_wire::channel::{
     channel_nonce, ed25519_ix_data, ix, qauth_message, sha256, stream_attest_message, ChannelState,
@@ -154,8 +154,10 @@ pub fn ix_open_channel(
 /// `DRGCHN01` inference channel bound to `keys.user` (`pk_chan`) and `args.chan_nym` directly from
 /// `[b"anonpool_vault", pool_id]`.
 ///
-/// It must immediately follow [`ix_verified_open_attestation`] carrying two pinned attesters'
-/// signatures over `args.to_open_claim().verified_open_message()`.
+/// It must immediately follow [`ix_verified_open_attestation`] carrying the vault's `k`
+/// vendor-diverse attesters' signatures over `args.to_open_claim().verified_open_message()`.
+/// Past `k = 3` the pair only fits the `1,232 B` packet as a v0 transaction whose lookup table
+/// holds [`anon_pool_open_lookup_addresses`].
 pub fn ix_open_anon_pool_channel(
     program_id: &Address,
     payer: &Address,
@@ -188,19 +190,41 @@ pub fn ix_open_anon_pool_channel(
     }
 }
 
-/// The Ed25519 precompile instruction carrying two attesters' `(pubkey, signature)` over the
+/// The Ed25519 precompile instruction carrying `k` attesters' `(pubkey, signature)` over the
 /// `VERIFIED_OPEN` message of the `OPEN_ANON_POOL_CHANNEL` instruction at transaction index
-/// `open_ix_index` (`222 B`: the message is read in place from that instruction). It must
-/// immediately precede the open.
+/// `open_ix_index` (`2 + 110 * k` B: the message is read in place from that instruction). It must
+/// immediately precede the open. Pass signatures that already passed
+/// `OpenQuorumBuilder::offer`: the precompile fails the whole transaction on any bad one.
 pub fn ix_verified_open_attestation(
-    signers: &[([u8; 32], [u8; 64]); POOL_ATTEST_QUORUM],
+    signers: &[([u8; 32], [u8; 64])],
     open_ix_index: u16,
-) -> Instruction {
-    Instruction {
+) -> Result<Instruction, AnonPoolError> {
+    Ok(Instruction {
         program_id: ed25519_program_address(),
         accounts: vec![],
-        data: encode_verified_open_attestation(signers, open_ix_index).to_vec(),
-    }
+        data: encode_verified_open_attestation(signers, open_ix_index)?,
+    })
+}
+
+/// The open's accounts that are the same for every open of `pool_id` served by `worker` on
+/// `model_id`: the addresses a relayer puts in the address lookup table of its v0 open
+/// transactions (the payer, the per-open nullifier and channel PDAs and the invoked programs
+/// stay static keys).
+pub fn anon_pool_open_lookup_addresses(
+    program_id: &Address,
+    pool_id: &[u8; 32],
+    model_id: u64,
+    worker: &Address,
+) -> Vec<Address> {
+    vec![
+        instructions_sysvar_address(),
+        anon_pool_pda(program_id, pool_id).0,
+        anon_pool_vault_pda(program_id, pool_id).0,
+        config_pda(program_id).0,
+        model_pda(program_id, model_id).0,
+        operator_bond_pda(program_id, worker).0,
+        system_program::ID,
+    ]
 }
 
 /// The Ed25519 precompile instruction carrying both signatures of a state. It

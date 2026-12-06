@@ -14,9 +14,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -29,7 +29,8 @@ use dreggference_sdk::channel::{
 };
 use dreggference_sdk::{anon_pool_pda, anon_pool_vault_pda, pool_nullifier_pda};
 use dreggference_wire::anon_pool::{
-    spend_ticket_nonce, AnonPoolState, PoolNullifierRecord,
+    spend_ticket_nonce, AnonPoolState, OpenQuorumBuilder, PoolNullifierRecord, PoolOpenClaim,
+    PoolVaultState, QuorumReject, POOL_ATTEST_K_MAX_LEGACY_TX,
 };
 use dreggference_wire::channel::{
     manifest_aux_tag, manifest_root, nonce_open_slot, sha256, ChannelState, ManifestEntry,
@@ -491,14 +492,35 @@ pub struct PoolOpenChannelRequest {
     /// Optional current slot timestamp for off-chain `PoolNullifierRecord` (defaults to `open_slot`).
     #[serde(default)]
     pub current_slot: Option<u64>,
-    /// Submit `[Ed25519SigVerify attestation, OPEN_ANON_POOL_CHANNEL]` on Solana if this node has
-    /// an RPC URL configured. Needs this node to be a pinned attester and `co_attestation_hex`.
+    /// Collect the pool's `k`-of-`M` attestation quorum (this node's own signature, if it is
+    /// pinned, plus the pool's `attest_peers` asked in parallel) and, if this node has an RPC URL
+    /// configured, submit `[Ed25519SigVerify attestation, OPEN_ANON_POOL_CHANNEL]` on Solana.
     #[serde(default)]
     pub submit_onchain: bool,
-    /// Another pinned attester's `pubkey || signature` (96-byte hex) over this open's
-    /// `VERIFIED_OPEN` message, completing the 2-of-3 quorum with this node's own signature.
+}
+
+/// Request payload for `POST /v1/pool/attest-open`: the bundle of an open that the node `worker`
+/// serves on `model_id`, which an attester verifies and, if it holds, signs.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PoolAttestOpenRequest {
+    pub pool_id_hex: String,
+    pub bundle_b64: String,
+    pub open_slot: u64,
     #[serde(default)]
-    pub co_attestation_hex: Option<String>,
+    pub refund_owner_hex: Option<String>,
+    /// The serving worker's pubkey (32-byte hex): the channel PDA, and so the claim, binds it.
+    pub worker_hex: String,
+    pub model_id: u64,
+}
+
+/// Response payload for `POST /v1/pool/attest-open`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PoolAttestOpenResponse {
+    pub pool_id_hex: String,
+    /// This attester's Ed25519 pubkey (32-byte hex).
+    pub attester_hex: String,
+    /// Its signature (64-byte hex) over the claim's `VERIFIED_OPEN` message.
+    pub signature_hex: String,
 }
 
 /// Response payload for `POST /v1/pool/open-channel`.
@@ -524,6 +546,13 @@ pub struct PoolOpenChannelResponse {
     /// This node's `pubkey || signature` (96-byte hex) over the message, if it is a pinned attester.
     #[serde(default)]
     pub node_attestation_hex: Option<String>,
+    /// The `k` attestations (`pubkey || signature`, 96-byte hex) of the quorum `submit_onchain`
+    /// collected, in arrival order.
+    #[serde(default)]
+    pub quorum_attestations_hex: Vec<String>,
+    /// Peers whose answers were evidence against them while collecting (`url: reason`).
+    #[serde(default)]
+    pub blamed_peers: Vec<String>,
     #[serde(default)]
     pub tx_signature: Option<String>,
 }
@@ -1607,6 +1636,7 @@ fn handle_worker_json_req(
         ("GET", "/v1/pool/merkle-proof") => handle_pool_merkle_proof_query(state, query_str),
         ("POST", "/v1/pool/merkle-proof") => handle_pool_merkle_proof_post(state, body),
         ("POST", "/v1/pool/open-channel") => handle_pool_open_channel(state, body),
+        ("POST", "/v1/pool/attest-open") => handle_pool_attest_open(state, body),
         _ => ("404 Not Found", err_json("not found")),
     }
 }
@@ -1799,7 +1829,7 @@ fn handle_pool_open_channel(state: &WorkerState, body: &[u8]) -> (&'static str, 
         Ok(l) => l,
         Err(e) => return e,
     };
-    let mut guard = ledger.lock().unwrap();
+    let guard = ledger.lock().unwrap();
     let prepared = match guard.prepare_open_channel(
         &bundle_bytes,
         req.open_slot,
@@ -1813,52 +1843,71 @@ fn handle_pool_open_channel(state: &WorkerState, body: &[u8]) -> (&'static str, 
     // This node verified the bundle; if it is a pinned attester it vouches for the claim.
     let message = prepared.claim.verified_open_message();
     let node_pk = state.worker_sk.verifying_key().to_bytes();
-    let attesters = guard.vault().attesters;
-    let node_attestation = attesters
-        .keys
-        .contains(&node_pk)
-        .then(|| (node_pk, state.worker_sk.sign(&message).to_bytes()));
+    let vault = guard.vault().clone();
+    let peers = guard.policy().attest_peers.clone();
+    let deadline = guard.policy().attest_deadline;
+    drop(guard);
+    let node_attestation = vault
+        .slot_of(&node_pk)
+        .map(|_| (node_pk, state.worker_sk.sign(&message).to_bytes()));
 
-    let tx_signature = if req.submit_onchain {
-        let quorum = match (
+    let mut quorum = QuorumCollection::default();
+    let mut tx_signature = None;
+    if req.submit_onchain {
+        let peer_req = PoolAttestOpenRequest {
+            pool_id_hex: hex_encode(&pool_id),
+            bundle_b64: req.bundle_b64.clone(),
+            open_slot: req.open_slot,
+            refund_owner_hex: Some(hex_encode(&prepared.binding.refund_owner)),
+            worker_hex: hex_encode(&node_pk),
+            model_id: state.model_id,
+        };
+        quorum = match collect_quorum_attestations(
+            &vault,
+            &prepared.claim,
             node_attestation,
-            req.co_attestation_hex.as_deref().map(hex_decode_fixed::<96>),
+            &peers,
+            &peer_req,
+            deadline,
         ) {
-            (Some(own), Some(Ok(co))) => {
-                let co_pk: [u8; 32] = co[..32].try_into().unwrap();
-                let co_sig: [u8; 64] = co[32..].try_into().unwrap();
-                let verifies = VerifyingKey::from_bytes(&co_pk).is_ok_and(|vk| {
-                    vk.verify_strict(&message, &Signature::from_bytes(&co_sig))
-                        .is_ok()
-                });
-                (co_pk != own.0 && attesters.keys.contains(&co_pk) && verifies)
-                    .then_some([own, (co_pk, co_sig)])
-            }
-            _ => None,
+            Ok(q) => q,
+            Err(e) => return ("500 Internal Server Error", err_json(e)),
         };
-        let Some(quorum) = quorum else {
+        if !quorum.is_complete() {
             return (
-                "400 Bad Request",
-                err_json("submit_onchain needs this node and a second pinned attester's valid co_attestation_hex"),
+                "503 Service Unavailable",
+                err_json(format!(
+                    "no {}-of-{} attestation quorum within {deadline:?}: {}",
+                    quorum.threshold,
+                    vault.num_attesters(),
+                    quorum.summary()
+                )),
             );
-        };
+        }
         if let Some(ref rpc_url) = state.rpc_url {
+            if quorum.signers.len() > POOL_ATTEST_K_MAX_LEGACY_TX {
+                return (
+                    "501 Not Implemented",
+                    err_json("an attested open with k > 3 fits the packet only as a v0 transaction with the pool's lookup table; this node submits legacy transactions"),
+                );
+            }
+            let att_ix = match ix_verified_open_attestation(&quorum.signers, 1) {
+                Ok(ix) => ix,
+                Err(e) => return ("500 Internal Server Error", err_json(format!("{e:?}"))),
+            };
             let mut rpc = match RpcChainClient::new(rpc_url) {
                 Ok(r) => r,
                 Err(e) => return ("500 Internal Server Error", err_json(e)),
             };
-            let ixs = [ix_verified_open_attestation(&quorum, 1), prepared.open_ix.clone()];
+            let ixs = [att_ix, prepared.open_ix.clone()];
             match rpc.send_and_confirm(&ixs, &state.worker_kp, &[&state.worker_kp]) {
-                Ok(tx) => Some(tx.signature),
+                Ok(tx) => tx_signature = Some(tx.signature),
                 Err(e) => return ("500 Internal Server Error", err_json(e)),
             }
-        } else {
-            None
         }
-    } else {
-        None
-    };
+    }
 
+    let mut guard = ledger.lock().unwrap();
     if let Err(e) = guard.commit_open_channel(&prepared) {
         return (e.http_status(), err_json(e));
     }
@@ -1899,9 +1948,196 @@ fn handle_pool_open_channel(state: &WorkerState, body: &[u8]) -> (&'static str, 
         attestation_message_b64: BASE64.encode(message),
         node_attestation_hex: node_attestation
             .map(|(pk, sig)| hex_encode(&[&pk[..], &sig[..]].concat())),
+        quorum_attestations_hex: quorum
+            .signers
+            .iter()
+            .map(|(pk, sig)| hex_encode(&[&pk[..], &sig[..]].concat()))
+            .collect(),
+        blamed_peers: quorum
+            .blamed
+            .iter()
+            .map(|(peer, why)| format!("{peer}: {why:?}"))
+            .collect(),
         tx_signature,
     };
     ("200 OK", serde_json::to_vec(&resp).unwrap())
+}
+
+fn handle_pool_attest_open(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u8>) {
+    let req: PoolAttestOpenRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => return ("400 Bad Request", err_json(e)),
+    };
+    let parsed = (|| {
+        let pool_id = hex_decode_fixed::<32>(&req.pool_id_hex)?;
+        let worker = hex_decode_fixed::<32>(&req.worker_hex)?;
+        let refund_owner = req
+            .refund_owner_hex
+            .as_deref()
+            .map(hex_decode_fixed::<32>)
+            .transpose()?;
+        let bundle = BASE64.decode(&req.bundle_b64).map_err(|e| e.to_string())?;
+        Ok::<_, String>((pool_id, worker, refund_owner, bundle))
+    })();
+    let (pool_id, worker, refund_owner, bundle) = match parsed {
+        Ok(p) => p,
+        Err(e) => return ("400 Bad Request", err_json(e)),
+    };
+    let ledger = match get_pool_ledger(state, &pool_id) {
+        Ok(l) => l,
+        Err(e) => return e,
+    };
+    let node_pk = state.worker_sk.verifying_key().to_bytes();
+    let guard = ledger.lock().unwrap();
+    if guard.vault().slot_of(&node_pk).is_none() {
+        return (
+            "403 Forbidden",
+            err_json("this node is not a pinned attester of the pool"),
+        );
+    }
+    let claim = match guard.attest_open(
+        &bundle,
+        req.open_slot,
+        refund_owner,
+        Address::new_from_array(worker),
+        req.model_id,
+    ) {
+        Ok(c) => c,
+        Err(e) => return (e.http_status(), err_json(e)),
+    };
+    drop(guard);
+    let signature = state.worker_sk.sign(&claim.verified_open_message());
+    let resp = PoolAttestOpenResponse {
+        pool_id_hex: hex_encode(&pool_id),
+        attester_hex: hex_encode(&node_pk),
+        signature_hex: hex_encode(&signature.to_bytes()),
+    };
+    ("200 OK", serde_json::to_vec(&resp).unwrap())
+}
+
+/// Outcome of [`collect_quorum_attestations`].
+#[derive(Clone, Debug, Default)]
+pub struct QuorumCollection {
+    /// Signatures an open needs (`k`).
+    pub threshold: usize,
+    /// Accepted `(pubkey, signature)` in arrival order; `k` of them when complete.
+    pub signers: Vec<([u8; 32], [u8; 64])>,
+    /// Peers whose answer was evidence against them: a rogue key, a replay, or a signature
+    /// that does not verify over this claim.
+    pub blamed: Vec<(String, QuorumReject)>,
+    /// Peers that answered with an error or a malformed body, or timed out.
+    pub unavailable: Vec<(String, String)>,
+    /// Honest answers the quorum could not use (vendor cap reached, or after completion).
+    pub surplus: Vec<String>,
+    /// Peers that had not answered when collection ended.
+    pub pending: Vec<String>,
+}
+
+impl QuorumCollection {
+    pub fn is_complete(&self) -> bool {
+        self.threshold > 0 && self.signers.len() == self.threshold
+    }
+
+    /// One line for errors and logs.
+    pub fn summary(&self) -> String {
+        format!(
+            "{}/{} valid, blamed {:?}, unavailable {:?}, surplus {:?}, pending {:?}",
+            self.signers.len(),
+            self.threshold,
+            self.blamed,
+            self.unavailable,
+            self.surplus,
+            self.pending
+        )
+    }
+}
+
+/// Collect the `k` signatures `vault`'s policy requires for `claim`: offer `own` first, then ask
+/// every peer (`POST {peer}/v1/pool/attest-open` with `req`) in parallel and check each answer on
+/// arrival with [`OpenQuorumBuilder`] (pinned key, distinct signer, vendor cap, strict signature
+/// over this claim). Returns as soon as the `k`-th valid diverse signature arrives, so dead,
+/// slow or lying peers cost nothing once `k` honest ones have answered; otherwise returns what it
+/// has at `deadline`. Bad answers are classified, never fatal, and nothing unverified is kept.
+pub fn collect_quorum_attestations<D: AsRef<[u8]>>(
+    vault: &PoolVaultState<D>,
+    claim: &PoolOpenClaim,
+    own: Option<([u8; 32], [u8; 64])>,
+    peers: &[String],
+    req: &PoolAttestOpenRequest,
+    deadline: Duration,
+) -> Result<QuorumCollection, NodeError> {
+    let start = Instant::now();
+    let mut builder = OpenQuorumBuilder::new(vault, claim)
+        .map_err(|e| NodeError::Serialization(format!("pool roster: {e:?}")))?;
+    let verify = |pk: &[u8; 32], msg: &[u8], sig: &[u8; 64]| {
+        VerifyingKey::from_bytes(pk)
+            .is_ok_and(|vk| vk.verify_strict(msg, &Signature::from_bytes(sig)).is_ok())
+    };
+    let strict = hfhss_wire::ed25519_strict::strict_point;
+    let mut out = QuorumCollection {
+        threshold: usize::from(vault.threshold_k()),
+        ..QuorumCollection::default()
+    };
+    if let Some((pk, sig)) = own {
+        builder.offer(&pk, &sig, verify, strict).map_err(|r| {
+            NodeError::Serialization(format!("this node's own attestation is refused: {r:?}"))
+        })?;
+    }
+    let body =
+        Arc::new(serde_json::to_vec(req).map_err(|e| NodeError::Serialization(e.to_string()))?);
+    let (tx, rx) = mpsc::channel();
+    if !builder.is_complete() {
+        for (i, peer) in peers.iter().enumerate() {
+            let (tx, body) = (tx.clone(), Arc::clone(&body));
+            let url = format!("{}/v1/pool/attest-open", peer.trim_end_matches('/'));
+            thread::spawn(move || {
+                let agent = ureq::AgentBuilder::new().timeout(deadline).build();
+                let answer = agent
+                    .post(&url)
+                    .set("Content-Type", "application/json")
+                    .send_bytes(&body)
+                    .map_err(ureq_err_msg)
+                    .and_then(|r| {
+                        r.into_json::<PoolAttestOpenResponse>()
+                            .map_err(|e| format!("malformed response: {e}"))
+                    })
+                    .and_then(|r| {
+                        Ok((
+                            hex_decode_fixed::<32>(&r.attester_hex)?,
+                            hex_decode_fixed::<64>(&r.signature_hex)?,
+                        ))
+                    });
+                let _ = tx.send((i, answer));
+            });
+        }
+    }
+    drop(tx);
+    let mut answered = vec![builder.is_complete(); peers.len()];
+    while !builder.is_complete() {
+        let Some(left) = deadline.checked_sub(start.elapsed()) else {
+            break;
+        };
+        let Ok((i, answer)) = rx.recv_timeout(left) else {
+            break;
+        };
+        answered[i] = true;
+        match answer {
+            Err(e) => out.unavailable.push((peers[i].clone(), e)),
+            Ok((pk, sig)) => match builder.offer(&pk, &sig, verify, strict) {
+                Ok(_) => {}
+                Err(r) if r.blames_peer() => out.blamed.push((peers[i].clone(), r)),
+                Err(_) => out.surplus.push(peers[i].clone()),
+            },
+        }
+    }
+    out.pending = peers
+        .iter()
+        .zip(&answered)
+        .filter(|(_, done)| !**done)
+        .map(|(p, _)| p.clone())
+        .collect();
+    out.signers = builder.signers().to_vec();
+    Ok(out)
 }
 
 /// Submit `CHECKPOINT_OR_CLOSE_CHANNEL` (`[Ed25519SigVerify, op 8]`) on any [`ChainClient`].
@@ -2650,6 +2886,18 @@ impl HttpWorkerClient {
             .into_json()
             .map_err(|e| NodeError::Serialization(e.to_string()))
     }
+
+    pub fn pool_attest_open(
+        &self,
+        req: &PoolAttestOpenRequest,
+    ) -> Result<PoolAttestOpenResponse, NodeError> {
+        self.agent
+            .post(&format!("{}/v1/pool/attest-open", self.base_url))
+            .send_json(req)
+            .map_err(|e| NodeError::Http(ureq_err_msg(e)))?
+            .into_json()
+            .map_err(|e| NodeError::Serialization(e.to_string()))
+    }
 }
 
 pub struct HttpWatcherClient {
@@ -2695,8 +2943,9 @@ mod tests {
     use crate::inference::StageSettledVerifier;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use dreggference_wire::anon_pool::{
-        blake3_compress_pair, encode_qsag_spend_atomic_1tx, redelegation_ticket_nonce,
-        verify_merkle_inclusion_with, OpenAnonPoolChannelArgs, ANON_POOL_DEPTH,
+        blake3_compress_pair, check_verified_open_attestation, encode_qsag_spend_atomic_1tx,
+        encode_verified_open_attestation, redelegation_ticket_nonce, verify_merkle_inclusion_with,
+        OpenAnonPoolChannelArgs, OpenAttestation, PoolAttester, PoolQuorumPolicy, ANON_POOL_DEPTH,
         ANON_POOL_FAST_DEPTH, QSAG_EV80_SIG_BYTES, QSAG_EV80_SPEND_IX_BYTES,
         QSAG_PROFILE_EV80_1TX,
     };
@@ -2814,16 +3063,370 @@ mod tests {
         ]
     }
 
-    fn test_attesters(worker_kp: &Keypair) -> dreggference_wire::anon_pool::PoolAttesters {
+    const TEST_QUORUM_2_OF_3: PoolQuorumPolicy = PoolQuorumPolicy {
+        threshold_k: 2,
+        num_attesters: 3,
+        max_per_vendor: 1,
+    };
+
+    fn test_attesters(worker_kp: &Keypair) -> Vec<PoolAttester> {
         let [a, b] = test_peer_attesters();
-        dreggference_wire::anon_pool::PoolAttesters {
-            keys: [
-                worker_kp.pubkey().to_bytes(),
-                a.verifying_key().to_bytes(),
-                b.verifying_key().to_bytes(),
-            ],
-            vendors: [1, 2, 3],
+        [
+            worker_kp.pubkey().to_bytes(),
+            a.verifying_key().to_bytes(),
+            b.verifying_key().to_bytes(),
+        ]
+        .into_iter()
+        .zip(1..)
+        .map(|(key, vendor)| PoolAttester { key, vendor })
+        .collect()
+    }
+
+    /// A canned HTTP peer answering every request with `body`; with `None` it never accepts, so
+    /// a caller connects and then hangs until its own timeout. Returns its base URL.
+    fn fake_attest_peer(body: Option<Vec<u8>>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            let Some(body) = body else {
+                let _held = listener;
+                loop {
+                    thread::sleep(Duration::from_secs(3600));
+                }
+            };
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut len = 0usize;
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                    line.clear();
+                }
+                let mut req = vec![0u8; len];
+                let _ = reader.read_exact(&mut req);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&body);
+            }
+        });
+        url
+    }
+
+    fn fake_attestation(pool_id: &[u8; 32], key: &[u8; 32], sig: &[u8; 64]) -> Option<Vec<u8>> {
+        Some(
+            serde_json::to_vec(&PoolAttestOpenResponse {
+                pool_id_hex: hex_encode(pool_id),
+                attester_hex: hex_encode(key),
+                signature_hex: hex_encode(sig),
+            })
+            .unwrap(),
+        )
+    }
+
+    /// A 3-of-6 pool (vendors `[1, 2, 3, 1, 2, 3]`, at most two signers per vendor) whose open
+    /// node fans out to two honest attester nodes and six Byzantine peers: a pinned liar with a
+    /// corrupted signature, a pinned liar signing another claim, a rogue key, a replay of the open
+    /// node's own key, a pinned attester that accepts the connection and never answers, and a
+    /// refused port. The open completes from the three honest signatures without waiting for the
+    /// hung peer, the submitted quorum passes the on-chain check and the precompile, and the
+    /// liars are named.
+    #[test]
+    fn http_pool_open_hedged_k_of_m_quorum_under_byzantine_peers() {
+        let program_id = Address::new_unique();
+        let pool_id = [0x4Au8; 32];
+        let denomination = 100_000_000u64;
+        let depth = ANON_POOL_FAST_DEPTH as u8;
+        let weights = tiny_worker_weights();
+        let [kp_a, kp_b, kp_c] = [Keypair::new(), Keypair::new(), Keypair::new()];
+        let liar_1 = SigningKey::from_bytes(&[0x71; 32]);
+        let liar_2 = SigningKey::from_bytes(&[0x72; 32]);
+        let hung = SigningKey::from_bytes(&[0x73; 32]);
+        let rogue = SigningKey::from_bytes(&[0x74; 32]);
+        let quorum = PoolQuorumPolicy {
+            threshold_k: 3,
+            num_attesters: 6,
+            max_per_vendor: 2,
+        };
+        let attesters: Vec<PoolAttester> = [
+            kp_a.pubkey().to_bytes(),
+            kp_b.pubkey().to_bytes(),
+            kp_c.pubkey().to_bytes(),
+            liar_1.verifying_key().to_bytes(),
+            liar_2.verifying_key().to_bytes(),
+            hung.verifying_key().to_bytes(),
+        ]
+        .into_iter()
+        .zip([1u8, 2, 3, 1, 2, 3])
+        .map(|(key, vendor)| PoolAttester { key, vendor })
+        .collect();
+        let start = |kp: &Keypair, peers: Vec<String>| {
+            WorkerHttpServer::start_with_anon_pool(
+                "127.0.0.1:0",
+                WorkerServerConfig {
+                    program_id,
+                    model_id: 1,
+                    worker_keypair: kp.insecure_clone(),
+                    weights: weights.clone(),
+                    extra_matrices: Vec::new(),
+                    security: SecurityTier::Everyday80,
+                    stream_params_override: Some(StreamParams::insecure_test(16)),
+                    fee_per_prompt: 1_000,
+                    rpc_url: None,
+                    cheat_cell: None,
+                },
+                AnonPoolPolicyConfig {
+                    pool_id,
+                    depth,
+                    denomination,
+                    qsag_vault: [0x33; 32],
+                    qsag_program_id: None,
+                    rp_id: TEST_RP_ID.as_bytes().to_vec(),
+                    origin: TEST_ORIGIN.into(),
+                    require_uv: true,
+                    min_epoch: 1,
+                    quorum,
+                    attesters: attesters.clone(),
+                    attest_peers: peers,
+                    attest_deadline: Duration::from_secs(120),
+                },
+            )
+            .unwrap()
+        };
+        let srv_b = start(&kp_b, Vec::new());
+        let srv_c = start(&kp_c, Vec::new());
+        let garbage = [0x5Au8; 64];
+        let refused = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
+        let liar_1_url = fake_attest_peer(fake_attestation(&pool_id, &attesters[3].key, &garbage));
+        let liar_2_url = fake_attest_peer(fake_attestation(
+            &pool_id,
+            &attesters[4].key,
+            &liar_2.sign(b"some other claim").to_bytes(),
+        ));
+        let rogue_url = fake_attest_peer(fake_attestation(
+            &pool_id,
+            &rogue.verifying_key().to_bytes(),
+            &garbage,
+        ));
+        let replay_url = fake_attest_peer(fake_attestation(&pool_id, &attesters[0].key, &garbage));
+        let hung_url = fake_attest_peer(None);
+        let peers = vec![
+            liar_1_url.clone(),
+            hung_url.clone(),
+            rogue_url.clone(),
+            srv_b.base_url(),
+            liar_2_url.clone(),
+            refused.clone(),
+            replay_url.clone(),
+            srv_c.base_url(),
+        ];
+        let srv_a = start(&kp_a, peers.clone());
+
+        // Every attester node mirrors the same deposit, so every one knows the root.
+        let passkey = TestPasskey::new(0x19);
+        let leaf = passkey.id_leaf(&pool_id);
+        for srv in [&srv_a, &srv_b, &srv_c] {
+            HttpWorkerClient::new(srv.base_url())
+                .pool_deposit(&PoolDepositRequest {
+                    pool_id_hex: hex_encode(&pool_id),
+                    id_leaf_hex: hex_encode(&leaf),
+                    amount: denomination,
+                    funding_mode: "direct".into(),
+                    qsag_spend_ix_b64: None,
+                    qsag_profile: None,
+                })
+                .unwrap();
         }
+        let client = HttpWorkerClient::new(srv_a.base_url());
+        let proof = client.pool_merkle_proof(&pool_id, 0).unwrap();
+        let sibs: Vec<[u8; 32]> = proof
+            .merkle_sibs_hex
+            .iter()
+            .map(|h| hex_decode_fixed::<32>(h).unwrap())
+            .collect();
+        let pool_root = hex_decode_fixed::<32>(&proof.pool_root_hex).unwrap();
+        let spend_nonce = spend_ticket_nonce(&pool_id);
+        let pk_chan = SigningKey::from_bytes(&[0x65; 32])
+            .verifying_key()
+            .to_bytes();
+        let refund_owner = [0x66u8; 32];
+        let open_slot = 2_222u64;
+        let keys = ChannelKeys::new(
+            program_id,
+            Address::new_from_array(pk_chan),
+            kp_a.pubkey(),
+            Address::new_from_array(refund_owner),
+            1,
+            open_slot,
+        );
+        let channel_pda = keys.address().to_bytes();
+        let bundle = passkey.prove_pool_bundle(
+            pk_chan,
+            1,
+            ChannelDelegationScope {
+                channel_id: channel_pda,
+                spend_cap: denomination,
+                expiry_epoch: 10,
+            },
+            pool_id,
+            pool_root,
+            spend_nonce,
+            sibs,
+            proof.merkle_dirs.clone(),
+            [0x35; 32],
+        );
+        let bundle_b64 = BASE64.encode(bundle.to_bytes());
+
+        let t0 = Instant::now();
+        let open = client
+            .pool_open_channel(&PoolOpenChannelRequest {
+                pool_id_hex: hex_encode(&pool_id),
+                bundle_b64: bundle_b64.clone(),
+                open_slot,
+                refund_owner_hex: Some(hex_encode(&refund_owner)),
+                current_slot: Some(open_slot + 1),
+                submit_onchain: true,
+            })
+            .unwrap();
+        let took = t0.elapsed();
+        assert!(
+            took < Duration::from_secs(60),
+            "open stalled {took:?} on the hung peer"
+        );
+        assert_eq!(open.channel_hex, hex_encode(&channel_pda));
+        let signers: Vec<([u8; 32], [u8; 64])> = open
+            .quorum_attestations_hex
+            .iter()
+            .map(|h| {
+                let b = hex_decode_fixed::<96>(h).unwrap();
+                (b[..32].try_into().unwrap(), b[32..].try_into().unwrap())
+            })
+            .collect();
+        assert_eq!(signers.len(), 3);
+        assert_eq!(signers[0].0, attesters[0].key);
+        let mut got_keys: Vec<_> = signers.iter().map(|s| s.0).collect();
+        got_keys.sort();
+        let mut want_keys = vec![attesters[0].key, attesters[1].key, attesters[2].key];
+        want_keys.sort();
+        assert_eq!(got_keys, want_keys);
+        // Every liar that answered before the quorum completed is named; none is fatal.
+        for blamed in &open.blamed_peers {
+            assert!(
+                [&liar_1_url, &liar_2_url, &rogue_url, &replay_url]
+                    .iter()
+                    .any(|u| blamed.starts_with(u.as_str())),
+                "{blamed}"
+            );
+        }
+
+        // The quorum is exactly what the open's on-chain check and the precompile accept.
+        let open_ix = BASE64.decode(&open.open_channel_ix_data_b64).unwrap();
+        let claim = OpenAnonPoolChannelArgs::decode(&open_ix[1..])
+            .unwrap()
+            .to_open_claim();
+        let vault = PoolVaultState::new_boxed(
+            &pool_id,
+            0,
+            &quorum,
+            &attesters,
+            hfhss_wire::ed25519_strict::strict_point,
+        )
+        .unwrap();
+        let pre = encode_verified_open_attestation(&signers, 1).unwrap();
+        assert_eq!(
+            check_verified_open_attestation(
+                &vault,
+                &claim,
+                &OpenAttestation {
+                    ed25519_program_id: &dreggference_wire::protocol::ED25519_PROGRAM_ID,
+                    ed25519_ix_data: &pre,
+                    open_ix_index: 1,
+                    open_ix_data: &open_ix,
+                },
+                hfhss_wire::ed25519_strict::strict_point,
+            )
+            .map(|m| m.count_ones()),
+            Ok(3)
+        );
+        for (pk, sig) in &signers {
+            VerifyingKey::from_bytes(pk)
+                .unwrap()
+                .verify_strict(&claim.verified_open_message(), &Signature::from_bytes(sig))
+                .unwrap();
+        }
+
+        // Classification, straight from the collector: the six Byzantine peers alone never reach
+        // a quorum, every liar is blamed, the refused port is unavailable, and only the hung peer
+        // is still pending at the deadline.
+        let peer_req = PoolAttestOpenRequest {
+            pool_id_hex: hex_encode(&pool_id),
+            bundle_b64,
+            open_slot,
+            refund_owner_hex: Some(hex_encode(&refund_owner)),
+            worker_hex: hex_encode(&kp_a.pubkey().to_bytes()),
+            model_id: 1,
+        };
+        let byzantine = [
+            liar_1_url.clone(),
+            hung_url.clone(),
+            rogue_url.clone(),
+            liar_2_url.clone(),
+            refused.clone(),
+            replay_url.clone(),
+        ];
+        let own = signers[0];
+        let t1 = Instant::now();
+        let got = collect_quorum_attestations(
+            &vault,
+            &claim,
+            Some(own),
+            &byzantine,
+            &peer_req,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert!(t1.elapsed() >= Duration::from_secs(2));
+        assert!(t1.elapsed() < Duration::from_secs(10));
+        assert!(!got.is_complete());
+        assert_eq!(got.signers, vec![own]);
+        let mut blamed: Vec<_> = got.blamed.iter().map(|(u, r)| (u.clone(), *r)).collect();
+        blamed.sort_by(|x, y| x.0.cmp(&y.0));
+        let mut want = vec![
+            (liar_1_url, QuorumReject::BadSignature),
+            (liar_2_url, QuorumReject::BadSignature),
+            (rogue_url, QuorumReject::NotPinned),
+            (replay_url, QuorumReject::Duplicate),
+        ];
+        want.sort_by(|x, y| x.0.cmp(&y.0));
+        assert_eq!(blamed, want);
+        assert_eq!(got.unavailable.len(), 1);
+        assert_eq!(got.unavailable[0].0, refused);
+        assert_eq!(got.pending, vec![hung_url]);
+
+        // With the honest nodes in the list the quorum completes the moment the third valid
+        // signature lands, while the hung peer is still pending.
+        let mut all = byzantine.to_vec();
+        all.push(srv_b.base_url());
+        all.push(srv_c.base_url());
+        let got = collect_quorum_attestations(
+            &vault,
+            &claim,
+            Some(own),
+            &all,
+            &peer_req,
+            Duration::from_secs(120),
+        )
+        .unwrap();
+        assert!(got.is_complete(), "{}", got.summary());
+        assert!(got.pending.contains(&byzantine[1]));
     }
 
     fn tiny_worker_weights() -> Ptq1MatrixWorker {
@@ -2869,7 +3472,10 @@ mod tests {
                 origin: TEST_ORIGIN.into(),
                 require_uv: true,
                 min_epoch: 1,
+                quorum: TEST_QUORUM_2_OF_3,
                 attesters: test_attesters(&worker_kp),
+                attest_peers: Vec::new(),
+                attest_deadline: Duration::from_secs(5),
             },
         )
         .unwrap();
@@ -2988,7 +3594,6 @@ mod tests {
                 refund_owner_hex: Some(hex_encode(&refund_owner)),
                 current_slot: Some(open_slot + 3),
                 submit_onchain: false,
-                co_attestation_hex: None,
             })
             .unwrap();
         assert_eq!(open_resp.channel_hex, hex_encode(&channel_pda));
@@ -3074,7 +3679,6 @@ mod tests {
                 refund_owner_hex: Some(hex_encode(&refund_owner)),
                 current_slot: Some(open_slot + 4),
                 submit_onchain: false,
-                co_attestation_hex: None,
             })
             .unwrap_err()
             .to_string();
@@ -3119,7 +3723,6 @@ mod tests {
                 refund_owner_hex: None,
                 current_slot: Some(open_slot + 5),
                 submit_onchain: false,
-                co_attestation_hex: None,
             })
             .unwrap_err()
             .to_string();
@@ -3168,7 +3771,6 @@ mod tests {
                 refund_owner_hex: None,
                 current_slot: Some(open_slot + 6),
                 submit_onchain: false,
-                co_attestation_hex: None,
             })
             .unwrap_err()
             .to_string();
@@ -3201,7 +3803,6 @@ mod tests {
                 refund_owner_hex: None,
                 current_slot: Some(open_slot + 6),
                 submit_onchain: false,
-                co_attestation_hex: None,
             })
             .unwrap_err()
             .to_string();
@@ -3237,7 +3838,6 @@ mod tests {
                 refund_owner_hex: None,
                 current_slot: Some(open_slot + 6),
                 submit_onchain: false,
-                co_attestation_hex: None,
             })
             .unwrap_err()
             .to_string();
@@ -3279,7 +3879,10 @@ mod tests {
                 origin: TEST_ORIGIN.into(),
                 require_uv: true,
                 min_epoch: 1,
+                quorum: TEST_QUORUM_2_OF_3,
                 attesters: test_attesters(&worker_kp),
+                attest_peers: Vec::new(),
+                attest_deadline: Duration::from_secs(5),
             },
         )
         .unwrap();
@@ -3347,7 +3950,6 @@ mod tests {
                 refund_owner_hex: None,
                 current_slot: Some(open_slot + 1),
                 submit_onchain: false,
-                co_attestation_hex: None,
             })
             .unwrap();
         assert_eq!(open.channel_hex, hex_encode(keys.address().as_array()));
@@ -3363,7 +3965,6 @@ mod tests {
                 refund_owner_hex: None,
                 current_slot: Some(open_slot + 2),
                 submit_onchain: false,
-                co_attestation_hex: None,
             })
             .unwrap_err()
             .to_string();
@@ -3404,7 +4005,10 @@ mod tests {
                 origin: TEST_ORIGIN.into(),
                 require_uv: true,
                 min_epoch: 1,
+                quorum: TEST_QUORUM_2_OF_3,
                 attesters: test_attesters(&worker_kp),
+                attest_peers: Vec::new(),
+                attest_deadline: Duration::from_secs(5),
             },
         )
         .unwrap();
@@ -3530,7 +4134,6 @@ mod tests {
                 refund_owner_hex: None,
                 current_slot: Some(open_slot + 1),
                 submit_onchain: false,
-                co_attestation_hex: None,
             })
             .unwrap();
         assert_eq!(open.pool_root_hex, hex_encode(&root_5));

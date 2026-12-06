@@ -3,7 +3,7 @@
 
 use dreggference_wire::anon_pool::{
     check_verified_open_attestation, AnonPoolState, OpenAnonPoolChannelArgs, OpenAttestation,
-    PoolAttesters, PoolNullifierRecord, PoolOpenClaim, PoolVaultState, SEED_ANON_POOL,
+    PoolNullifierRecord, PoolOpenClaim, PoolVaultState, POOL_VAULT_STATE_LEN, SEED_ANON_POOL,
     SEED_POOL_NULLIFIER,
 };
 use dreggference_wire::channel::{
@@ -40,9 +40,9 @@ use crate::cpi::{
     transfer_pda_lamports_indexed, verify_pda, writable_data, SPL_TOKEN_ACCOUNT_LEN,
 };
 use crate::processor::{
-    check_bump, load_config, load_model, load_pool_vault, operator_bond_for,
+    check_bump, load_config, load_model, operator_bond_for, read_pool_vault,
     release_bond_dispute_count, release_challenge, require_program_owned,
-    slash_operator_bond_indexed, store_bond, store_pool_vault, update_registry_weight,
+    slash_operator_bond_indexed, store_bond, update_pool_vault, update_registry_weight,
     verify_token_account,
 };
 
@@ -112,12 +112,12 @@ fn require_signed(sysvar: &AccountView, expected: &[(&[u8; 32], &[u8])]) -> Prog
 }
 
 /// The instruction immediately before this one must be the `Ed25519SigVerify` precompile
-/// carrying two distinct pinned attesters' `VERIFIED_OPEN` signatures over the claim this
-/// instruction carries in place (`check_verified_open_attestation`).
+/// carrying the vault's `k` vendor-diverse pinned attesters' `VERIFIED_OPEN` signatures over the
+/// claim this instruction carries in place (`check_verified_open_attestation`).
 #[inline(never)]
 fn require_verified_open(
     sysvar: &AccountView,
-    attesters: &PoolAttesters,
+    vault: &PoolVaultState<&[u8]>,
     claim: &PoolOpenClaim,
 ) -> ProgramResult {
     let instructions = Instructions::try_from(sysvar)?;
@@ -133,7 +133,7 @@ fn require_verified_open(
         open_ix_index: current,
         open_ix_data: open.get_instruction_data(),
     };
-    check_verified_open_attestation(attesters, claim, &attestation, strict_ed25519_point)
+    check_verified_open_attestation(vault, claim, &attestation, strict_ed25519_point)
         .map_err(|e| err(DreggError::from(e)))?;
     Ok(())
 }
@@ -1426,7 +1426,7 @@ pub(crate) fn release_bond_dispute(
 
 struct ValidatedAnonPoolOpen {
     args: OpenAnonPoolChannelArgs,
-    vault: PoolVaultState,
+    vault_liability: u64,
     model_id: u64,
     worker: [u8; 32],
     nullifier_bump: u8,
@@ -1456,7 +1456,7 @@ fn validate_open_anon_pool_channel(
     let claim = args.to_open_claim();
     let nullifier_spent =
         accounts[4].data_len() != 0 || !accounts[4].owned_by(&pinocchio_system::ID);
-    let (pool_id, qsag_vault, vault) = {
+    let (pool_id, qsag_vault) = {
         let pool_data = accounts[2].try_borrow()?;
         let pool = AnonPoolState::load(&*pool_data).ok_or(err(DreggError::InvalidAccountData))?;
         check_bump(
@@ -1468,12 +1468,14 @@ fn validate_open_anon_pool_channel(
         if pool.payment_mint() != &NATIVE_SOL_MINT {
             return Err(err(DreggError::MintMismatch));
         }
-        let vault = load_pool_vault(&accounts[3], program, pool.pool_id())?;
         pool.verify_open_claim(&claim, nullifier_spent)
             .map_err(|e| err(DreggError::from(e)))?;
-        (*pool.pool_id(), *pool.qsag_vault(), vault)
+        (*pool.pool_id(), *pool.qsag_vault())
     };
-    require_verified_open(&accounts[1], &vault.attesters, &claim)?;
+    let vault_liability = read_pool_vault(&accounts[3], program, &pool_id, |vault| {
+        require_verified_open(&accounts[1], vault, &claim)?;
+        Ok(vault.liability_lamports())
+    })?;
     let nullifier_bump = verify_pda(
         accounts[4].address(),
         &[SEED_POOL_NULLIFIER, &pool_id, &args.nullifier],
@@ -1542,8 +1544,7 @@ fn validate_open_anon_pool_channel(
         return Err(err(DreggError::AlreadyInitialized));
     }
 
-    let new_liability = vault
-        .liability_lamports
+    let new_liability = vault_liability
         .checked_sub(args.amount)
         .ok_or(err(DreggError::AnonPoolInsufficientVaultFunds))?;
     let remaining_lamports = accounts[3]
@@ -1559,7 +1560,7 @@ fn validate_open_anon_pool_channel(
 
     Ok(ValidatedAnonPoolOpen {
         args,
-        vault,
+        vault_liability,
         model_id: model.model_id,
         worker,
         nullifier_bump,
@@ -1607,16 +1608,19 @@ fn finalize_open_anon_pool_channel(
         },
     )?;
 
-    let mut updated_vault = v.vault;
-    updated_vault.liability_lamports = updated_vault
-        .liability_lamports
+    let liability = v
+        .vault_liability
         .checked_sub(v.args.amount)
         .ok_or(err(DreggError::AnonPoolInsufficientVaultFunds))?;
-    updated_vault.total_opens = updated_vault
-        .total_opens
-        .checked_add(1)
-        .ok_or(err(DreggError::ArithmeticOverflow))?;
-    store_pool_vault(&mut accounts[3], &updated_vault)
+    update_pool_vault(&mut accounts[3], |vault| {
+        let opens = vault
+            .total_opens()
+            .checked_add(1)
+            .ok_or(err(DreggError::ArithmeticOverflow))?;
+        vault.set_liability_lamports(liability);
+        vault.set_total_opens(opens);
+        Ok(())
+    })
 }
 
 /// Open an unlinkable SOL `DRGCHN01` channel directly from a `DRGPOOL2` anonymous pool vault,
@@ -1634,7 +1638,7 @@ pub(crate) fn open_anon_pool_channel(
     body: &[u8],
 ) -> ProgramResult {
     let slot = Clock::get()?.slot;
-    let vault_rent_min = Rent::get()?.try_minimum_balance(PoolVaultState::LEN)?;
+    let vault_rent_min = Rent::get()?.try_minimum_balance(POOL_VAULT_STATE_LEN)?;
     let validated = validate_open_anon_pool_channel(program, accounts, body, slot, vault_rent_min)?;
 
     let null_bump_s = [validated.nullifier_bump];
@@ -1673,9 +1677,9 @@ pub(crate) fn open_anon_pool_channel(
 mod tests {
     use super::*;
     use dreggference_wire::anon_pool::{
-        blake3_compress_pair, encode_qsag_spend_atomic_1tx, encode_verified_open_attestation,
-        redelegation_ticket_nonce, spend_ticket_nonce, InitAnonPoolArgs, PoolAttesters,
-        PoolOpenClaim, ANON_POOL_FAST_DEPTH, ANON_POOL_STATE_LEN, QSAG_CAT1_SIG_BYTES,
+        blake3_compress_pair, encode_qsag_spend_atomic_1tx, encode_verified_open_attestation_into,
+        redelegation_ticket_nonce, spend_ticket_nonce, InitAnonPoolArgs, PoolOpenClaim,
+        PoolQuorumPolicy, ANON_POOL_FAST_DEPTH, ANON_POOL_STATE_LEN, QSAG_CAT1_SIG_BYTES,
         QSAG_CAT1_SPEND_IX_BYTES, QSAG_EV80_SIG_BYTES, QSAG_EV80_SPEND_IX_BYTES,
         QSAG_PROFILE_CAT1_1TX, QSAG_PROFILE_EV80_1TX, QSAG_VAULT_BYTES, QSAG_VAULT_MAGIC,
         QSAG_VAULT_PROFILE_OFFSET, SEED_ANON_POOL, SEED_ANON_POOL_VAULT,
@@ -1785,12 +1789,22 @@ mod tests {
         let dregg_mint = Address::new_from_array([0xD4; 32]);
         let authority = Address::new_from_array([0x11; 32]);
         // Attester keys and signature nonce points need only be strict points here: the
-        // runtime's precompile verifies the signatures before the program runs.
-        let attesters = PoolAttesters {
-            keys: [[0x22; 32], [0x24; 32], [0x26; 32]],
-            vendors: [1, 2, 3],
+        // runtime's precompile verifies the signatures before the program runs. A 3-of-6 roster
+        // in vendors `[1, 1, 1, 2, 2, 3]` with at most two signers per vendor: any one vendor
+        // dark still leaves `2 + 1 = 3` usable signers.
+        let policy = PoolQuorumPolicy {
+            threshold_k: 3,
+            num_attesters: 6,
+            max_per_vendor: 2,
         };
-        assert_eq!(attesters.validate_with(strict_ed25519_point), Ok(()));
+        let keys: Vec<[u8; 32]> = (0..6u8).map(|i| [0x22 + 2 * i; 32]).collect();
+        let vendors = [1u8, 1, 1, 2, 2, 3];
+        let mut roster = vec![0u8; 6 * 33];
+        for (i, e) in roster.chunks_exact_mut(33).enumerate() {
+            e[..32].copy_from_slice(&keys[i]);
+            e[32] = vendors[i];
+        }
+        assert!(keys.iter().all(strict_ed25519_point));
         let relayer = Address::new_from_array([0x33; 32]);
         let worker = Address::new_from_array([0x44; 32]);
         let qsag_vault_addr = Address::new_from_array([0x55; 32]);
@@ -1889,8 +1903,9 @@ mod tests {
             payment_mint: NATIVE_SOL_MINT,
             denomination,
             qsag_vault: *qsag_vault_addr.as_array(),
-            attesters,
             depth,
+            policy,
+            attesters: &roster[..4 * 33],
         };
         let mut pool_buf = HostAccountBuf::new(
             pool_pda,
@@ -1905,7 +1920,7 @@ mod tests {
             pool_vault_pda,
             program_id,
             vault_rent_min,
-            &vec![0u8; PoolVaultState::LEN],
+            &vec![0u8; POOL_VAULT_STATE_LEN],
             false,
             true,
             false,
@@ -1919,6 +1934,58 @@ mod tests {
         )
         .unwrap();
         let empty_root = AnonPoolState::load(pool_buf.data()).unwrap().current_root();
+
+        // INIT carried 4 of the 6 entries: the pool takes no deposit until the roster completes.
+        assert_eq!(
+            crate::processor::live_pool_vault_liability(
+                &pool_vault_buf.view(),
+                &program_id,
+                &pool_id
+            ),
+            Err(err(DreggError::AnonPoolRosterIncomplete))
+        );
+        let mut cfg_init_buf =
+            HostAccountBuf::new(cfg_pda, program_id, 1, &cfg_bytes, false, false, false);
+        let mut authority_buf =
+            HostAccountBuf::new(authority, pinocchio_system::ID, 1, &[], true, true, false);
+        let mut intruder_buf =
+            HostAccountBuf::new(relayer, pinocchio_system::ID, 1, &[], true, true, false);
+        let append_body = |entries: &[u8]| [&pool_id[..], entries].concat();
+        let mut append = |signer: &mut HostAccountBuf, entries: &[u8]| {
+            let mut views = [signer.view(), cfg_init_buf.view(), pool_vault_buf.view()];
+            crate::processor::handle_append_pool_attesters(
+                &program_id,
+                &mut views,
+                &append_body(entries),
+            )
+        };
+        // Only the config authority appends; a repeated key or an overflow is refused.
+        assert_eq!(
+            append(&mut intruder_buf, &roster[4 * 33..]),
+            Err(err(DreggError::Unauthorized))
+        );
+        assert_eq!(
+            append(&mut authority_buf, &roster[33..3 * 33]),
+            Err(err(DreggError::AnonPoolInvalidAttesters))
+        );
+        assert_eq!(
+            append(
+                &mut authority_buf,
+                &[&roster[4 * 33..], &roster[4 * 33..5 * 33]].concat()
+            ),
+            Err(err(DreggError::AnonPoolInvalidAttesters))
+        );
+        append(&mut authority_buf, &roster[4 * 33..]).unwrap();
+        assert_eq!(
+            append(&mut authority_buf, &roster[..33]),
+            Err(err(DreggError::AnonPoolInvalidAttesters))
+        );
+        drop(append);
+        assert_eq!(
+            PoolVaultState::load_strict(pool_vault_buf.data(), strict_ed25519_point)
+                .map(|v| (v.roster_len(), v.policy())),
+            Some((6, policy))
+        );
 
         // 3. Deposit leaf 0 via verified `qsag` `SPEND_ATOMIC_1TX` (`Ev80-1TX`, 877 B) co-execution!
         let mut qsag_vault_data = vec![0u8; QSAG_VAULT_BYTES];
@@ -1970,7 +2037,12 @@ mod tests {
         );
 
         let hdr = crate::processor::load_anon_pool_header(&pool_buf.view(), &program_id).unwrap();
-        let vault = load_pool_vault(&pool_vault_buf.view(), &program_id, &pool_id).unwrap();
+        let vault = crate::processor::live_pool_vault_liability(
+            &pool_vault_buf.view(),
+            &program_id,
+            &pool_id,
+        )
+        .unwrap();
         crate::processor::verify_qsag_spend_atomic_1tx_ix(
             &hdr,
             &pool_vault_pda,
@@ -2136,14 +2208,17 @@ mod tests {
         // `Sysvar1nstructions` for `[Ed25519SigVerify attestation, this open]` with slots `signers`.
         let ed25519_id = Address::new_from_array(dreggference_wire::protocol::ED25519_PROGRAM_ID);
         let sysvar_id = Address::new_from_array(INSTRUCTIONS_SYSVAR_ID);
-        let attested = |args: &OpenAnonPoolChannelArgs, signers: [usize; 2], precompile: Address| {
+        let attested = |args: &OpenAnonPoolChannelArgs, signers: &[usize], precompile: Address| {
             let sig = |slot: usize| {
                 let mut s = [0u8; 64];
-                s[..32].copy_from_slice(&attesters.keys[(slot + 1) % 3]);
+                s[..32].copy_from_slice(&keys[(slot + 1) % 6]);
                 s[32] = slot as u8 + 1;
-                (attesters.keys[slot], s)
+                (keys[slot], s)
             };
-            let pre = encode_verified_open_attestation(&[sig(signers[0]), sig(signers[1])], 1);
+            let sigs: Vec<_> = signers.iter().map(|&i| sig(i)).collect();
+            let mut pre = [0u8; 552];
+            let n = encode_verified_open_attestation_into(&sigs, 1, &mut pre).unwrap();
+            let pre = &pre[..n];
             let open = args.encode_bytes();
             let sysvar = build_instructions_sysvar(
                 &[(precompile, &[], &pre[..]), (program_id, &[], &open[..])],
@@ -2151,7 +2226,7 @@ mod tests {
             );
             HostAccountBuf::new(sysvar_id, sysvar_id, 1, &sysvar, false, false, false)
         };
-        let mut verifier_buf = attested(&open_args, [0, 2], ed25519_id);
+        let mut verifier_buf = attested(&open_args, &[0, 3, 5], ed25519_id);
         let mut null_fresh_buf = HostAccountBuf::new(
             nullifier_pda,
             pinocchio_system::ID,
@@ -2238,20 +2313,29 @@ mod tests {
         );
 
         // (d0) Unattested opens fail closed: no precompile before the open, one attester signing
-        //      twice, or an attestation over a different claim.
+        //      twice, three signers of one vendor, fewer than `k` signers, or an attestation over
+        //      a different claim.
         for (mut sysvar_buf, why) in [
             (
-                attested(&open_args, [0, 2], program_id),
+                attested(&open_args, &[0, 3, 5], program_id),
                 "previous instruction is not the precompile",
             ),
-            (attested(&open_args, [1, 1], ed25519_id), "one attester twice"),
+            (
+                attested(&open_args, &[1, 3, 1], ed25519_id),
+                "one attester twice",
+            ),
+            (
+                attested(&open_args, &[0, 1, 2], ed25519_id),
+                "three of vendor 1",
+            ),
+            (attested(&open_args, &[0, 3], ed25519_id), "two of three"),
             (
                 attested(
                     &OpenAnonPoolChannelArgs {
                         chan_nym: [0x89; 32],
                         ..open_args
                     },
-                    [0, 1],
+                    &[0, 1, 5],
                     ed25519_id,
                 ),
                 "other claim",
@@ -2322,10 +2406,11 @@ mod tests {
         assert_eq!(spent_rec.channel_pda, *channel_pda.as_array());
         assert_eq!(spent_rec.spent_slot, current_slot);
 
-        let post_vault = PoolVaultState::unpack(pool_vault_buf.data()).unwrap();
-        assert_eq!(post_vault.liability_lamports, 0);
-        assert_eq!(post_vault.total_deposits, 1);
-        assert_eq!(post_vault.total_opens, 1);
+        let post_vault =
+            PoolVaultState::load_strict(pool_vault_buf.data(), strict_ed25519_point).unwrap();
+        assert_eq!(post_vault.liability_lamports(), 0);
+        assert_eq!(post_vault.total_deposits(), 1);
+        assert_eq!(post_vault.total_opens(), 1);
 
         // (e) Double-spend replay with the ALREADY-INITIALIZED PoolNullifierRecord PDA MUST FAIL CLOSED
         //     with `DreggError::NullifierAlreadySpent`!
