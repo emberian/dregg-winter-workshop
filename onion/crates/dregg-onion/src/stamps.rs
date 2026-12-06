@@ -147,11 +147,13 @@ impl StampMsg {
         }
         let tier = b[12];
         let _ = StampTier::from_u8(tier)?;
+        let mut nonce = [0u8; 32];
+        nonce.copy_from_slice(&b[13..45]);
         Ok(Self {
-            epoch: u64::from_le_bytes(b[0..8].try_into().unwrap()),
-            relay_id: u32::from_le_bytes(b[8..12].try_into().unwrap()),
+            epoch: u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+            relay_id: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
             tier,
-            nonce: b[13..45].try_into().unwrap(),
+            nonce,
         })
     }
 
@@ -198,10 +200,11 @@ impl BlindStamp {
                 want: BLIND_STAMP_WIRE_BYTES,
             });
         }
-        Ok(Self {
-            nonce: b[0..32].try_into().unwrap(),
-            sig: b[32..].try_into().unwrap(),
-        })
+        let mut nonce = [0u8; 32];
+        nonce.copy_from_slice(&b[0..32]);
+        let mut sig = [0u8; RSA_MOD_BYTES];
+        sig.copy_from_slice(&b[32..]);
+        Ok(Self { nonce, sig })
     }
 }
 
@@ -235,7 +238,8 @@ impl StampEnvelope {
             });
         }
         let msg = StampMsg::from_bytes(&b[..STAMP_MSG_BYTES])?;
-        let sig: [u8; RSA_MOD_BYTES] = b[STAMP_MSG_BYTES..].try_into().unwrap();
+        let mut sig = [0u8; RSA_MOD_BYTES];
+        sig.copy_from_slice(&b[STAMP_MSG_BYTES..]);
         Ok(Self { msg, sig })
     }
 }
@@ -264,8 +268,8 @@ impl EpochPass {
             });
         }
         let envelope = StampEnvelope::from_bytes(&b[..STAMP_ENVELOPE_WIRE_BYTES])?;
-        let authorized_ticks =
-            u32::from_le_bytes(b[STAMP_ENVELOPE_WIRE_BYTES..].try_into().unwrap());
+        let t = &b[STAMP_ENVELOPE_WIRE_BYTES..];
+        let authorized_ticks = u32::from_le_bytes([t[0], t[1], t[2], t[3]]);
         Ok(Self {
             envelope,
             authorized_ticks,
@@ -295,7 +299,16 @@ pub fn bytes_be_to_limbs(bytes: &[u8; RSA_MOD_BYTES]) -> [u64; RSA_LIMBS] {
     let mut limbs = [0u64; RSA_LIMBS];
     for i in 0..RSA_LIMBS {
         let off = (RSA_LIMBS - 1 - i) * 8;
-        limbs[i] = u64::from_be_bytes(bytes[off..off + 8].try_into().unwrap());
+        limbs[i] = u64::from_be_bytes([
+            bytes[off],
+            bytes[off + 1],
+            bytes[off + 2],
+            bytes[off + 3],
+            bytes[off + 4],
+            bytes[off + 5],
+            bytes[off + 6],
+            bytes[off + 7],
+        ]);
     }
     limbs
 }
@@ -484,9 +497,11 @@ impl BlindRsaPublicKey {
             let cand = BigUint::from_bytes_be(&r_bytes);
             if cand > BigUint::from(1u32) && cand < n_big {
                 if let Some(inv) = cand.mod_inverse(&n_big) {
-                    let inv_u = inv.to_biguint().expect("non-negative mod_inverse");
-                    let inv_bytes = biguint_to_bytes_be(&inv_u).expect("inv < N");
-                    break (bytes_be_to_limbs(&r_bytes), bytes_be_to_limbs(&inv_bytes));
+                    if let Some(inv_u) = inv.to_biguint() {
+                        if let Ok(inv_bytes) = biguint_to_bytes_be(&inv_u) {
+                            break (bytes_be_to_limbs(&r_bytes), bytes_be_to_limbs(&inv_bytes));
+                        }
+                    }
                 }
             }
         };
@@ -558,11 +573,17 @@ pub struct BlindRsaMint {
 }
 
 impl BlindRsaMint {
+    /// Fallible fresh 2048-bit RSA mint keypair generation (`e = 65537`).
+    pub fn try_keygen() -> Result<Self, StampError> {
+        let mut rng = OsRng;
+        let priv_key = RsaPrivateKey::new(&mut rng, RSA_BITS)
+            .map_err(|_| StampError::BadPublicKey("RSA-2048 keygen failed"))?;
+        Self::from_private_key(&priv_key)
+    }
+
     /// Generate a fresh 2048-bit RSA mint keypair (`e = 65537`).
     pub fn keygen() -> Self {
-        let mut rng = OsRng;
-        let priv_key = RsaPrivateKey::new(&mut rng, RSA_BITS).expect("RSA-2048 keygen");
-        Self::from_private_key(&priv_key)
+        Self::try_keygen().expect("RSA-2048 keygen")
     }
 
     /// Deterministic keygen from a seed (for reproducible tests ONLY).
@@ -570,13 +591,18 @@ impl BlindRsaMint {
         use rand::SeedableRng;
         let mut rng = rand::rngs::StdRng::from_seed(seed);
         let priv_key = RsaPrivateKey::new(&mut rng, RSA_BITS).expect("RSA-2048 seeded keygen");
-        Self::from_private_key(&priv_key)
+        Self::from_private_key(&priv_key).expect("RSA-2048 seeded keygen")
     }
 
-    fn from_private_key(priv_key: &RsaPrivateKey) -> Self {
+    fn from_private_key(priv_key: &RsaPrivateKey) -> Result<Self, StampError> {
         let n = priv_key.n().clone();
-        assert_eq!(priv_key.e(), &BigUint::from(RSA_PUBLIC_EXPONENT));
+        if priv_key.e() != &BigUint::from(RSA_PUBLIC_EXPONENT) {
+            return Err(StampError::BadPublicKey("RSA exponent must be 65537"));
+        }
         let primes = priv_key.primes();
+        if primes.len() < 2 {
+            return Err(StampError::BadPublicKey("RSA key missing CRT primes"));
+        }
         let p = primes[0].clone();
         let q = primes[1].clone();
         let d = priv_key.d();
@@ -586,12 +612,11 @@ impl BlindRsaMint {
         let qinv = q
             .clone()
             .mod_inverse(&p)
-            .expect("q invertible mod p")
-            .to_biguint()
-            .unwrap();
-        let n_bytes = biguint_to_bytes_be(&n).expect("2048-bit modulus");
-        let public = BlindRsaPublicKey::from_modulus_be(n_bytes).expect("valid RSA-2048 pk");
-        Self {
+            .and_then(|v| v.to_biguint())
+            .ok_or(StampError::BadPublicKey("q not invertible mod p"))?;
+        let n_bytes = biguint_to_bytes_be(&n)?;
+        let public = BlindRsaPublicKey::from_modulus_be(n_bytes)?;
+        Ok(Self {
             public,
             n,
             p,
@@ -599,7 +624,7 @@ impl BlindRsaMint {
             dp,
             dq,
             qinv,
-        }
+        })
     }
 
     pub fn public_key(&self) -> &BlindRsaPublicKey {
@@ -663,8 +688,14 @@ impl ExactNullifierTable {
         let max_cap = max_capacity.max(cap).next_power_of_two();
         let mut seed = [0u8; 32];
         OsRng.fill_bytes(&mut seed);
-        let k_lo = u128::from_le_bytes(seed[0..16].try_into().unwrap()) | 1;
-        let k_hi = u128::from_le_bytes(seed[16..32].try_into().unwrap()) | 1;
+        let k_lo = u128::from_le_bytes([
+            seed[0], seed[1], seed[2], seed[3], seed[4], seed[5], seed[6], seed[7],
+            seed[8], seed[9], seed[10], seed[11], seed[12], seed[13], seed[14], seed[15],
+        ]) | 1;
+        let k_hi = u128::from_le_bytes([
+            seed[16], seed[17], seed[18], seed[19], seed[20], seed[21], seed[22], seed[23],
+            seed[24], seed[25], seed[26], seed[27], seed[28], seed[29], seed[30], seed[31],
+        ]) | 1;
         Self {
             slots: vec![0u128; cap],
             mask: cap - 1,
@@ -677,8 +708,14 @@ impl ExactNullifierTable {
 
     #[inline(always)]
     fn tag_of(&self, nonce: &[u8; 32]) -> u128 {
-        let lo = u128::from_le_bytes(nonce[0..16].try_into().unwrap());
-        let hi = u128::from_le_bytes(nonce[16..32].try_into().unwrap());
+        let lo = u128::from_le_bytes([
+            nonce[0], nonce[1], nonce[2], nonce[3], nonce[4], nonce[5], nonce[6], nonce[7],
+            nonce[8], nonce[9], nonce[10], nonce[11], nonce[12], nonce[13], nonce[14], nonce[15],
+        ]);
+        let hi = u128::from_le_bytes([
+            nonce[16], nonce[17], nonce[18], nonce[19], nonce[20], nonce[21], nonce[22], nonce[23],
+            nonce[24], nonce[25], nonce[26], nonce[27], nonce[28], nonce[29], nonce[30], nonce[31],
+        ]);
         // Odd-multiplier universal hash over Z_{2^128} + avalanche fold.
         let mixed = lo.wrapping_mul(self.k_lo) ^ hi.wrapping_mul(self.k_hi);
         let tag = mixed ^ (mixed.rotate_left(61).wrapping_mul(0x9E37_79B9_7F4A_7C15_9E37_79B9_7F4A_7C15u128));
