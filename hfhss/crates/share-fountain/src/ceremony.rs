@@ -12,7 +12,7 @@
 use crate::packed_pss::{
     barycentric_weights_mod, commit_dealer_double_shares, commit_share_vec, derive_scrape_dual_coeffs,
     m61_add, m61_batch_inv, m61_dot, m61_inv, m61_mul, m61_reduce128, m61_sqrt, m61_sub, poly_eval_m61,
-    PssContext, M61,
+    DecodeError, PssContext, M61,
 };
 
 // =========================================================================================================
@@ -268,18 +268,20 @@ pub fn extract_verified_double_sharings(
 /// Convert a random packed sharing `[[a]]_d` into a random packed bit sharing `[[b]]_{d+l-1}` (`b_s in {0, 1}`)
 /// via Damgard's square-root method over `M61` (`a^2` opened at degree `2d`, `b = (a / sqrt(a^2) + 1) / 2`).
 ///
-/// Returns `None` only on the negligible (`l / M61 < 2^-54`) event that any slot has `a_s == 0`.
-pub fn damgard_packed_bits_from_random(ctx: &PssContext, sh_a_d: &[u64]) -> Option<Vec<u64>> {
+/// The degree-`2d` opening of `a^2` is verified ([`PssContext::open_2d`]); it aborts with the decoding error
+/// when corruption exceeds the Berlekamp-Welch radius. Returns `Ok(None)` only on the negligible
+/// (`l / M61 < 2^-54`) event that any slot has `a_s == 0`.
+pub fn damgard_packed_bits_from_random(ctx: &PssContext, sh_a_d: &[u64]) -> Result<Option<Vec<u64>>, DecodeError> {
     assert_eq!(ctx.q, M61);
     assert_eq!(sh_a_d.len(), ctx.n);
     // 1. Local squaring -> degree-2d sharing of a^2
     let sq_shares: Vec<u64> = sh_a_d.iter().map(|&v| m61_mul(v, v)).collect();
     // 2. Open a^2 at all l slots
-    let a2_slots = ctx.open_2d(&sq_shares);
+    let a2_slots = ctx.open_2d(&sq_shares)?.slots;
     let mut roots = Vec::with_capacity(ctx.l);
     for &a2 in &a2_slots {
         if a2 == 0 {
-            return None;
+            return Ok(None);
         }
         roots.push(m61_sqrt(a2).expect("quadratic residue in F_M61 must have sqrt"));
     }
@@ -291,7 +293,7 @@ pub fn damgard_packed_bits_from_random(ctx: &PssContext, sh_a_d: &[u64]) -> Opti
     let bits_high: Vec<u64> = (0..ctx.n)
         .map(|p| m61_mul(m61_add(m61_mul(sh_a_d[p], s_evals[p]), 1), inv2))
         .collect();
-    Some(bits_high)
+    Ok(Some(bits_high))
 }
 
 // =========================================================================================================
