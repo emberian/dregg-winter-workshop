@@ -25,7 +25,7 @@ use qsag_verified::{
     CanonicalIntent128 as VerifiedCanonicalIntent128,
     IntentAddressVersion as VerifiedIntentAddressVersion,
     IntentIdentityKind as VerifiedIntentIdentityKind, IntentSuiteTag as VerifiedIntentSuiteTag,
-    check_hybrid_domain_framing, derive_hybrid_transcript_digest,
+    Shake256Sponge, check_hybrid_domain_framing, derive_hybrid_transcript_digest,
 };
 pub use qsag_verified::{HybridRoleTag, INTENT_V1_MAGIC};
 
@@ -80,6 +80,9 @@ pub enum WitnessSuiteTag {
     PiHdCommitInventory = 0x0401,
     HybridSecp256k1MlDsa44 = VerifiedIntentSuiteTag::HybridSecp256k1MlDsa44.to_u16(),
     HybridEd25519MlDsa65 = VerifiedIntentSuiteTag::HybridEd25519MlDsa65.to_u16(),
+    /// Ed448 (57-byte key) conjoined with ML-DSA-87 (2592-byte key). Outside the MIR-verified
+    /// intent namespace; its hybrid framing runs on the in-crate kernels below.
+    HybridEd448MlDsa87 = 0x0503,
     PolicyPredicateScript = 0x0601,
 }
 
@@ -102,6 +105,7 @@ impl WitnessSuiteTag {
             0x0215 => Ok(Self::CorduroyPoseidon2),
             0x0301 => Ok(Self::FrontierSumFts),
             0x0401 => Ok(Self::PiHdCommitInventory),
+            0x0503 => Ok(Self::HybridEd448MlDsa87),
             0x0601 => Ok(Self::PolicyPredicateScript),
             other => Err(AddrError::UnsupportedSuiteTag(other)),
         }
@@ -110,9 +114,9 @@ impl WitnessSuiteTag {
     /// Canonical [`KeyIdentityKind`] mandated by this suite tag.
     pub const fn expected_identity_kind(self) -> KeyIdentityKind {
         match self {
-            Self::HybridSecp256k1MlDsa44 | Self::HybridEd25519MlDsa65 => {
-                KeyIdentityKind::HybridConjunctive
-            }
+            Self::HybridSecp256k1MlDsa44
+            | Self::HybridEd25519MlDsa65
+            | Self::HybridEd448MlDsa87 => KeyIdentityKind::HybridConjunctive,
             Self::PolicyPredicateScript => KeyIdentityKind::ScriptPredicate,
             Self::MlDsa44
             | Self::MlDsa65
@@ -620,10 +624,14 @@ pub enum HybridComponentAlgorithm {
     Secp256k1EcdsaCompact = 0x0001,
     /// Ed25519: 32-byte key, 64-byte `R || S` with canonical `S`.
     Ed25519 = 0x0002,
+    /// Ed448 (RFC 8032): 57-byte key, 114-byte `R || S` with canonical `S` and zero top byte.
+    Ed448 = 0x0003,
     /// ML-DSA-44: 1312-byte key, 2420-byte signature.
     MlDsa44 = 0x0101,
     /// ML-DSA-65: 1952-byte key, 3309-byte signature.
     MlDsa65 = 0x0102,
+    /// ML-DSA-87: 2592-byte key, 4627-byte signature.
+    MlDsa87 = 0x0103,
 }
 
 impl HybridComponentAlgorithm {
@@ -631,8 +639,10 @@ impl HybridComponentAlgorithm {
         match v {
             0x0001 => Ok(Self::Secp256k1EcdsaCompact),
             0x0002 => Ok(Self::Ed25519),
+            0x0003 => Ok(Self::Ed448),
             0x0101 => Ok(Self::MlDsa44),
             0x0102 => Ok(Self::MlDsa65),
+            0x0103 => Ok(Self::MlDsa87),
             _ => Err(AddrError::HybridAlgorithmTagMismatch),
         }
     }
@@ -641,16 +651,20 @@ impl HybridComponentAlgorithm {
         match self {
             Self::Secp256k1EcdsaCompact => 33,
             Self::Ed25519 => 32,
+            Self::Ed448 => dregg_id::ed448::PUBLIC_KEY_LEN,
             Self::MlDsa44 => 1312,
             Self::MlDsa65 => 1952,
+            Self::MlDsa87 => 2592,
         }
     }
 
     pub const fn signature_len(self) -> usize {
         match self {
             Self::Secp256k1EcdsaCompact | Self::Ed25519 => 64,
+            Self::Ed448 => dregg_id::ed448::SIGNATURE_LEN,
             Self::MlDsa44 => 2420,
             Self::MlDsa65 => 3309,
+            Self::MlDsa87 => 4627,
         }
     }
 }
@@ -685,15 +699,22 @@ pub fn hybrid_domain_framing_ok(
     expected_id_commit: &[u8; 32],
     wire_id_commit: &[u8; 32],
 ) -> bool {
-    HybridSuiteSpec::for_suite(suite_tag).is_ok()
-        && check_hybrid_domain_framing(
-            magic14,
-            wire_role_byte,
-            expected_role.to_verified_tag(),
-            suite_tag as u16,
-            expected_id_commit,
-            wire_id_commit,
-        )
+    if HybridSuiteSpec::for_suite(suite_tag).is_err() {
+        return false;
+    }
+    if VerifiedIntentSuiteTag::from_u16(suite_tag as u16).is_none() {
+        return magic14 == HYBRID_PINNED_MAGIC
+            && wire_role_byte == expected_role as u8
+            && ct_eq_bytes(expected_id_commit, wire_id_commit);
+    }
+    check_hybrid_domain_framing(
+        magic14,
+        wire_role_byte,
+        expected_role.to_verified_tag(),
+        suite_tag as u16,
+        expected_id_commit,
+        wire_id_commit,
+    )
 }
 
 /// The MIR-verified role-separated `QSAG.HYBRID.V2` SHAKE256 transcript digest, for a canonical
@@ -706,7 +727,17 @@ pub fn hybrid_transcript_digest(
     pk_pq_digest: &[u8; 32],
     message: &[u8],
 ) -> Result<[u8; 32], AddrError> {
-    HybridSuiteSpec::for_suite(suite_tag)?;
+    let spec = HybridSuiteSpec::for_suite(suite_tag)?;
+    if VerifiedIntentSuiteTag::from_u16(suite_tag as u16).is_none() {
+        return Ok(local_hybrid_transcript_digest(
+            role,
+            &spec,
+            id_commit,
+            pk_classical_digest,
+            pk_pq_digest,
+            message,
+        ));
+    }
     derive_hybrid_transcript_digest(
         role.to_verified_tag(),
         suite_tag as u16,
@@ -716,6 +747,62 @@ pub fn hybrid_transcript_digest(
         message,
     )
     .ok_or(AddrError::HybridUnsupportedSuite(suite_tag as u16))
+}
+
+/// `QSAG.HYBRID.V2` transcript digest for hybrid suites the verified kernel does not name.
+/// Absorbs the same fields in the same order as `derive_hybrid_transcript_digest`, taking the
+/// algorithm words from `spec` instead of a fixed suite table.
+fn local_hybrid_transcript_digest(
+    role: HybridRole,
+    spec: &HybridSuiteSpec,
+    id_commit: &[u8; 32],
+    pk_classical_digest: &[u8; 32],
+    pk_pq_digest: &[u8; 32],
+    message: &[u8],
+) -> [u8; 32] {
+    let suite = (spec.suite_tag as u16).to_be_bytes();
+    let classical = (spec.classical as u16).to_be_bytes();
+    let pq = (spec.pq as u16).to_be_bytes();
+    let header = [
+        role as u8,
+        suite[0],
+        suite[1],
+        classical[0],
+        classical[1],
+        pq[0],
+        pq[1],
+    ];
+    let mut sp = Shake256Sponge::new_shake256();
+    sp.absorb(HYBRID_PINNED_MAGIC);
+    sp.absorb(&header);
+    sp.absorb(id_commit);
+    sp.absorb(pk_classical_digest);
+    sp.absorb(pk_pq_digest);
+    sp.absorb(&(message.len() as u64).to_be_bytes());
+    sp.absorb(message);
+    let mut out = [0u8; 32];
+    sp.squeeze(&mut out);
+    out
+}
+
+/// Strict RFC 8032 Ed448 (empty context) verification of a classical envelope component, in
+/// the `verify_classical` callback shape of [`HybridPinnedEnvelope::verify_with`]: rejects
+/// non-canonical or small-order keys and `R`, and `S >= L`.
+pub fn verify_ed448_component(
+    pk_classical: &[u8],
+    transcript: &[u8],
+    sig_classical: &[u8],
+) -> bool {
+    use dregg_id::ed448::{Ed448Signature, Ed448VerifyingKey};
+    let Ok(pk) = <[u8; dregg_id::ed448::PUBLIC_KEY_LEN]>::try_from(pk_classical) else {
+        return false;
+    };
+    let Ok(sig) = Ed448Signature::from_slice(sig_classical) else {
+        return false;
+    };
+    Ed448VerifyingKey::from_bytes(pk)
+        .and_then(|vk| vk.verify_ctx_strict(&[], transcript, &sig))
+        .is_ok()
 }
 
 /// The classical and post-quantum algorithms fixed by a hybrid [`WitnessSuiteTag`].
@@ -742,9 +829,29 @@ const ED25519_ORDER_BE: [u8; 32] = [
     0x14, 0xDE, 0xF9, 0xDE, 0xA2, 0xF7, 0x9C, 0xD6, 0x58, 0x12, 0x63, 0x1A, 0x5C, 0xF5, 0xD3, 0xED,
 ];
 
-/// Big-endian `a < b` over public 32-byte integers.
-fn be_lt(a: &[u8], b: &[u8; 32]) -> bool {
-    a.len() == 32 && a < &b[..]
+/// Ed448 group order `L`, big-endian, padded to the 57-byte `S` field (top byte zero).
+const ED448_ORDER_BE: [u8; 57] = [
+    0x00, 0x3F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7C, 0xCA, 0x23,
+    0xE9, 0xC4, 0x4E, 0xDB, 0x49, 0xAE, 0xD6, 0x36, 0x90, 0x21, 0x6C, 0xC2, 0x72, 0x8D, 0xC5, 0x8F,
+    0x55, 0x23, 0x78, 0xC2, 0x92, 0xAB, 0x58, 0x44, 0xF3,
+];
+
+/// Big-endian `a < b` over public integers of the same width.
+fn be_lt<const N: usize>(a: &[u8], b: &[u8; N]) -> bool {
+    a.len() == N && a < &b[..]
+}
+
+/// Little-endian `S` field of an EdDSA signature is strictly below `order_be`.
+fn le_scalar_lt<const N: usize>(s_le: &[u8], order_be: &[u8; N]) -> bool {
+    let mut s_be = [0u8; N];
+    if s_le.len() != N {
+        return false;
+    }
+    for (dst, src) in s_be.iter_mut().zip(s_le.iter().rev()) {
+        *dst = *src;
+    }
+    be_lt(&s_be, order_be)
 }
 
 fn is_nonzero(a: &[u8]) -> bool {
@@ -763,6 +870,10 @@ impl HybridSuiteSpec {
             WitnessSuiteTag::HybridEd25519MlDsa65 => (
                 HybridComponentAlgorithm::Ed25519,
                 HybridComponentAlgorithm::MlDsa65,
+            ),
+            WitnessSuiteTag::HybridEd448MlDsa87 => (
+                HybridComponentAlgorithm::Ed448,
+                HybridComponentAlgorithm::MlDsa87,
             ),
             other => return Err(AddrError::HybridUnsupportedSuite(other as u16)),
         };
@@ -799,7 +910,7 @@ impl HybridSuiteSpec {
 
     /// Exact length checks for both signatures, plus the scalar-range checks that make the
     /// classical signature encoding unique: `0 < r < n` and `0 < s <= n/2` for compact ECDSA,
-    /// `S < L` for Ed25519.
+    /// `S < L` for Ed25519 and Ed448 (whose 57-byte `S` field must also have a zero top byte).
     pub fn validate_signatures(
         &self,
         sig_classical: &[u8],
@@ -815,11 +926,10 @@ impl HybridSuiteSpec {
                         && (be_lt(s, &SECP256K1_HALF_ORDER_BE) || s == SECP256K1_HALF_ORDER_BE)
                 }
                 HybridComponentAlgorithm::Ed25519 => {
-                    let mut s_be = [0u8; 32];
-                    for (dst, src) in s_be.iter_mut().zip(sig_classical[32..].iter().rev()) {
-                        *dst = *src;
-                    }
-                    be_lt(&s_be, &ED25519_ORDER_BE)
+                    le_scalar_lt(&sig_classical[32..], &ED25519_ORDER_BE)
+                }
+                HybridComponentAlgorithm::Ed448 => {
+                    le_scalar_lt(&sig_classical[57..], &ED448_ORDER_BE)
                 }
                 _ => true,
             };
@@ -1445,6 +1555,11 @@ mod tests {
     }
 
     const SECP_SUITE: WitnessSuiteTag = WitnessSuiteTag::HybridSecp256k1MlDsa44;
+    const HYBRID_SUITES: [WitnessSuiteTag; 3] = [
+        SECP_SUITE,
+        WitnessSuiteTag::HybridEd25519MlDsa65,
+        WitnessSuiteTag::HybridEd448MlDsa87,
+    ];
 
     /// Stand-in "signature": a keyed hash stretched to `len` bytes. For classical components
     /// the top bits of both 32-byte halves are cleared so the result is in canonical range.
@@ -1455,6 +1570,10 @@ mod tests {
             out[0] &= 0x3F;
             out[32] &= 0x3F;
             out[63] &= 0x0F;
+        }
+        if len == 114 {
+            out[112] &= 0x0F;
+            out[113] = 0;
         }
         out
     }
@@ -1472,13 +1591,13 @@ mod tests {
             pk_cl.clone(),
             pk_pq.clone(),
             msg,
-            |tr| toy_sig(b"TEST.CL.SIG", &pk_cl, tr, 64),
+            |tr| toy_sig(b"TEST.CL.SIG", &pk_cl, tr, spec.classical.signature_len()),
             |tr| toy_sig(b"TEST.PQ.SIG", &pk_pq, tr, spec.pq.signature_len()),
         )
         .unwrap()
     }
     fn toy_verify_cl(pk: &[u8], tr: &[u8], sig: &[u8]) -> bool {
-        ct_eq_bytes(&toy_sig(b"TEST.CL.SIG", pk, tr, 64), sig)
+        ct_eq_bytes(&toy_sig(b"TEST.CL.SIG", pk, tr, sig.len()), sig)
     }
     fn toy_verify_pq(pk: &[u8], tr: &[u8], sig: &[u8]) -> bool {
         ct_eq_bytes(&toy_sig(b"TEST.PQ.SIG", pk, tr, sig.len()), sig)
@@ -1506,7 +1625,7 @@ mod tests {
 
     #[test]
     fn hybrid_envelope_accepts_both_suites_and_binds_message_and_roles() {
-        for suite in [SECP_SUITE, WitnessSuiteTag::HybridEd25519MlDsa65] {
+        for suite in HYBRID_SUITES {
             let msg = b"authorize cross-epoch treasury settlement";
             let env = toy_envelope(suite, msg);
             assert_eq!(
@@ -1543,7 +1662,7 @@ mod tests {
                 b"TEST.CL.SIG",
                 &env.pk_classical,
                 &transcript(HybridRole::PostQuantum),
-                64,
+                spec.classical.signature_len(),
             );
             assert_eq!(
                 swapped.verify_with(&env.id_commit, msg, toy_verify_cl, toy_verify_pq),
@@ -1682,6 +1801,189 @@ mod tests {
         assert!(ed.validate_signatures(&sig, &pq).is_err());
         sig[32] -= 1;
         assert_eq!(ed.validate_signatures(&sig, &pq), Ok(()));
+
+        let ed448 = HybridSuiteSpec::for_suite(WitnessSuiteTag::HybridEd448MlDsa87).unwrap();
+        let pq = vec![0u8; 4627];
+        let mut sig = [0u8; 114];
+        for (dst, src) in sig[57..].iter_mut().zip(ED448_ORDER_BE.iter().rev()) {
+            *dst = *src;
+        }
+        assert!(ed448.validate_signatures(&sig, &pq).is_err());
+        sig[57] -= 1;
+        assert_eq!(ed448.validate_signatures(&sig, &pq), Ok(()));
+        sig[113] = 1;
+        assert!(ed448.validate_signatures(&sig, &pq).is_err());
+        sig[113] = 0;
+        assert!(ed448.validate_signatures(&sig[..113], &pq).is_err());
+        assert!(ed448.validate_signatures(&sig, &pq[..4626]).is_err());
+    }
+
+    #[test]
+    fn hybrid_ed448_mldsa87_suite_shape_kind_and_lengths() {
+        let suite = WitnessSuiteTag::HybridEd448MlDsa87;
+        assert_eq!(suite as u16, 0x0503);
+        assert_eq!(WitnessSuiteTag::from_u16(0x0503), Ok(suite));
+        assert_eq!(
+            suite.expected_identity_kind(),
+            KeyIdentityKind::HybridConjunctive
+        );
+        assert!(
+            suite
+                .validate_identity_kind(KeyIdentityKind::SingleOrThreshold)
+                .is_err()
+        );
+        let spec = HybridSuiteSpec::for_suite(suite).unwrap();
+        assert_eq!(spec.classical, HybridComponentAlgorithm::Ed448);
+        assert_eq!(spec.pq, HybridComponentAlgorithm::MlDsa87);
+        assert_eq!(
+            HybridComponentAlgorithm::from_u16(0x0003),
+            Ok(HybridComponentAlgorithm::Ed448)
+        );
+        assert_eq!(
+            HybridComponentAlgorithm::from_u16(0x0103),
+            Ok(HybridComponentAlgorithm::MlDsa87)
+        );
+        assert_eq!(
+            (
+                spec.classical.public_key_len(),
+                spec.classical.signature_len()
+            ),
+            (57, 114)
+        );
+        assert_eq!(
+            (spec.pq.public_key_len(), spec.pq.signature_len()),
+            (2592, 4627)
+        );
+        assert_eq!(spec.validate_public_keys(&[1; 57], &[2; 2592]), Ok(()));
+        for (cl, pq, component) in [
+            (56, 2592, HybridComponent::ClassicalPublicKey),
+            (58, 2592, HybridComponent::ClassicalPublicKey),
+            (32, 2592, HybridComponent::ClassicalPublicKey),
+            (57, 2591, HybridComponent::PqPublicKey),
+            (57, 2593, HybridComponent::PqPublicKey),
+            (57, 1952, HybridComponent::PqPublicKey),
+        ] {
+            assert_eq!(
+                spec.validate_public_keys(&vec![1; cl], &vec![2; pq]),
+                Err(AddrError::HybridMalformedComponent(component))
+            );
+        }
+        let addr = toy_envelope(suite, b"m")
+            .to_address("qsp", AddressVersion::V2Poseidon2)
+            .unwrap();
+        assert_eq!(addr.suite_tag, suite);
+        assert_eq!(addr.kind, KeyIdentityKind::HybridConjunctive);
+        assert_eq!(QsagAddress::decode(&addr.encode().unwrap()), Ok(addr));
+        // The same key bytes under another suite's framing hash to a different digest.
+        let (pk_cl, _) = toy_keys(suite);
+        let ed25519 = HybridSuiteSpec::for_suite(WitnessSuiteTag::HybridEd25519MlDsa65).unwrap();
+        assert_ne!(
+            HybridPinnedEnvelope::hash_classical_pk(&spec, &pk_cl),
+            HybridPinnedEnvelope::hash_classical_pk(&ed25519, &pk_cl)
+        );
+    }
+
+    #[test]
+    fn hybrid_ed448_mldsa87_envelope_with_real_ed448_signatures() {
+        use dregg_id::ed448::Ed448SigningKey;
+        let suite = WitnessSuiteTag::HybridEd448MlDsa87;
+        let sk = Ed448SigningKey::from_seed([0x4D; 57]);
+        let pk_cl = sk.verifying_key().as_bytes().to_vec();
+        let pk_pq = vec![0xA5u8; 2592];
+        let msg = b"rotate custody under ed448 + ml-dsa-87";
+        let env = HybridPinnedEnvelope::sign_with(
+            suite,
+            pk_cl.clone(),
+            pk_pq.clone(),
+            msg,
+            |tr| sk.sign(tr).to_bytes().to_vec(),
+            |tr| toy_sig(b"TEST.PQ.SIG", &pk_pq, tr, 4627),
+        )
+        .unwrap();
+        assert_eq!(
+            env.verify_with(&env.id_commit, msg, verify_ed448_component, toy_verify_pq),
+            Ok(())
+        );
+        let wire = env.to_bytes().unwrap();
+        let parsed = HybridPinnedEnvelope::from_bytes(&wire).unwrap();
+        assert_eq!(parsed, env);
+        assert_eq!(
+            parsed.verify_with(&env.id_commit, msg, verify_ed448_component, toy_verify_pq),
+            Ok(())
+        );
+        assert_eq!(
+            env.verify_with(
+                &env.id_commit,
+                b"other",
+                verify_ed448_component,
+                toy_verify_pq
+            ),
+            Err(AddrError::HybridVerificationFailed)
+        );
+        let mut flipped = env.clone();
+        flipped.sig_classical[3] ^= 1;
+        assert_eq!(
+            flipped.verify_with(&env.id_commit, msg, verify_ed448_component, toy_verify_pq),
+            Err(AddrError::HybridVerificationFailed)
+        );
+        // A signature over the post-quantum role transcript is not a classical signature.
+        let spec = HybridSuiteSpec::for_suite(suite).unwrap();
+        let pq_tr = HybridPinnedEnvelope::signing_transcript(
+            HybridRole::PostQuantum,
+            &spec,
+            &env.id_commit,
+            &env.pk_classical_digest,
+            &env.pk_pq_digest,
+            msg,
+        );
+        let mut swapped = env.clone();
+        swapped.sig_classical = sk.sign(&pq_tr).to_bytes().to_vec();
+        assert_eq!(
+            swapped.verify_with(&env.id_commit, msg, verify_ed448_component, toy_verify_pq),
+            Err(AddrError::HybridVerificationFailed)
+        );
+        assert!(verify_ed448_component(
+            &pk_cl,
+            &pq_tr,
+            &swapped.sig_classical
+        ));
+        assert!(!verify_ed448_component(
+            &pk_cl[..56],
+            &pq_tr,
+            &swapped.sig_classical
+        ));
+        assert!(!verify_ed448_component(
+            &pk_cl,
+            &pq_tr,
+            &swapped.sig_classical[..113]
+        ));
+    }
+
+    /// The in-crate transcript digest agrees byte-for-byte with the MIR-verified kernel on the
+    /// suites that kernel names, so the Ed448 suite runs the same construction.
+    #[test]
+    fn local_hybrid_transcript_digest_matches_verified_kernel() {
+        let (id, dc, dp) = ([0x31; 32], [0x32; 32], [0x33; 32]);
+        for suite in [SECP_SUITE, WitnessSuiteTag::HybridEd25519MlDsa65] {
+            let spec = HybridSuiteSpec::for_suite(suite).unwrap();
+            for role in [HybridRole::Classical, HybridRole::PostQuantum] {
+                for msg in [&b""[..], b"m", &[0x42; 300]] {
+                    assert_eq!(
+                        Some(local_hybrid_transcript_digest(
+                            role, &spec, &id, &dc, &dp, msg
+                        )),
+                        derive_hybrid_transcript_digest(
+                            role.to_verified_tag(),
+                            suite as u16,
+                            &id,
+                            &dc,
+                            &dp,
+                            msg
+                        )
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1921,7 +2223,7 @@ mod tests {
 
     #[test]
     fn hybrid_envelope_wire_codec_roundtrip_and_mutation_rejection() {
-        for suite in [SECP_SUITE, WitnessSuiteTag::HybridEd25519MlDsa65] {
+        for suite in HYBRID_SUITES {
             let msg = b"canonical hybrid envelope wire serialization";
             let env = toy_envelope(suite, msg);
             let wire = env.to_bytes().unwrap();
@@ -2015,6 +2317,7 @@ mod tests {
 
     #[test]
     fn verified_hybrid_transcript_digest_and_canonical_intent128_kats() {
+        // The verified kernels name only the 0x0501 / 0x0502 suites.
         for suite in [SECP_SUITE, WitnessSuiteTag::HybridEd25519MlDsa65] {
             let msg = b"qsag-verified hybrid transcript byte-identity check";
             let env = toy_envelope(suite, msg);
