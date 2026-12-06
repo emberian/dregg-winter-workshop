@@ -28,6 +28,7 @@ use keygate_core::macaroon::{
 };
 use keygate_core::path::{check_query, PlainPath};
 use keygate_core::proto::{Call, Code, Refusal, RowInfo, StatusInfo};
+use keygate_core::receipt::BrokerIdentity;
 use keygate_core::seal::{write_atomic, MasterKey, SealStore};
 use keygate_core::secret::SecretBytes;
 use keygate_core::{unix_time, valid_name, Namespace};
@@ -175,6 +176,8 @@ struct Inner {
     started: Instant,
     // Last field: release exclusive directory ownership only after every
     // mutable state handle above has been dropped.
+    /// The Ed448 identity that signs audit receipts.
+    receipt_descriptor: dregg_id::node::NodeDescriptor,
     _state_lock: crate::harden::StateLock,
 }
 
@@ -442,6 +445,12 @@ impl Broker {
             Some(audit) => audit,
             None => AuditLog::open_with_faults(&state_dir.join(AUDIT_FILE), options.audit_faults)?,
         };
+        // Every audit record from here on carries an Ed448 receipt from
+        // the broker identity derived from the master key; a log whose
+        // receipt chain is not this broker's refuses to boot.
+        let identity = BrokerIdentity::from_master(&master);
+        let receipt_descriptor = *identity.descriptor();
+        audit.attach_receipts(identity)?;
         let seats = match crate::harden::read_state_file(
             &state_dir.join(SEATS_FILE),
             broker_uid,
@@ -508,6 +517,7 @@ impl Broker {
                 shutdown: watch::Sender::new(false),
                 flights: watch::Sender::new(0),
                 started: Instant::now(),
+                receipt_descriptor,
                 _state_lock: state_lock,
             }),
         })
@@ -1148,7 +1158,14 @@ impl Broker {
             in_flight: *self.inner.flights.borrow(),
             journal: self.inner.journal.stats(),
             http_listen: self.inner.cfg.http_listen.map(|a| a.to_string()),
+            receipt_descriptor: hex::encode(self.inner.receipt_descriptor.to_bytes()),
         }
+    }
+
+    /// The broker's Ed448 `NodeDescriptor`: the key and `OperatorId` every
+    /// receipt in `audit.log` is signed by (`audit::verify_receipts`).
+    pub fn receipt_descriptor(&self) -> dregg_id::node::NodeDescriptor {
+        self.inner.receipt_descriptor
     }
 
     /// Look at a ticket (tests and diagnostics).
