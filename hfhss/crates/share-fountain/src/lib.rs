@@ -16,6 +16,16 @@
 //! - [`barriers`]: 1-hop `K = 32` / `K = 64` Overlap-Fitted Carry-Aware Quadratic One-Hot `SwiGLU` +
 //!   zero-round local Lagrange `H_512`/`H_1024`, plus Log-Bucket Linear `K = 64 + N1` `RMSNorm` (Kogge-Stone
 //!   bit decomposition, measured round counts) and `16 B` zero-leak Correlated Sum-Pair norm blinding.
+//! - [`cluster`]: the native `(d, N)` round engine. Every round opens a whole batch of sharings through a hedged
+//!   set of Kings from distinct vendors: signed holder contributions, fastest-sufficient arrival sets (dead or
+//!   slow holders never stall a round), in-band `SCRAPE` + Berlekamp-Welch correction, Merkle-committed King
+//!   broadcasts, failover past withholding Kings, disputes resolved by public recomputation, and verifiable
+//!   [`cluster::SlashReceipt`]s for lying, equivocating or falsely accusing holders and forging Kings. No bounded
+//!   fault aborts a round.
+//! - [`cluster_layer`]: preprocessing with no single dealer (Cauchy-extracted double sharings and zero-slot
+//!   blinds, Damgard bits checked in-field) and the batched barriers on top of [`cluster`]: truncation, slot-wise
+//!   `rsqrt` / `RMSNorm`, ternary projections, gate-only or two-open `SwiGLU`, and the Bonsai FFN sub-layer, with
+//!   measured rounds and a full-width traffic model ([`cluster_layer::ClusterFfnBandwidth`]).
 //! - [`stream_bridge`]: Regime B Fused Algebraic Packed Query + GPU-prepacked `B*_b(alpha_i)` +
 //!   Packed BFV Decrypt over 58-bit Proth `Q_STREAM` (with mandatory `[[0]]_{2d}` blinding and exact BFV
 //!   wrap margin), Regime A Cross-`(User x MTP-Token)` uniform-share projection (`0` GEMM repack!),
@@ -26,6 +36,8 @@
 
 pub mod barriers;
 pub mod ceremony;
+pub mod cluster;
+pub mod cluster_layer;
 pub mod conveyor;
 pub mod packed_pss;
 pub mod stream_bridge;
@@ -33,7 +45,8 @@ pub mod trunc_m61;
 
 pub use barriers::{
     local_lagrange_expand_and_fwht_m61, rmsnorm_correlated_sum_pair_fold, rmsnorm_mpc_m61, signed_fwht_m61, silu,
-    BlindedNormFoldResult, CorrelatedSumPair, LogBucketRsqrt, MpcRoundLog, OneHotQuadPreproc, OneHotQuadSwiGlu,
+    BlindedNormFoldResult, CorrelatedSumPair, LogBucketRsqrt, MpcRoundLog, OneHotGatePreproc, OneHotQuadPreproc,
+    OneHotQuadSwiGlu,
     RmsNormMpcResult, RsqrtMpcResult, UniformOverlapSpline, RSQRT_INPUT_BITS,
 };
 pub use ceremony::{
@@ -54,6 +67,15 @@ pub use packed_pss::{
     poly_div_rem_m61, poly_div_rem_mod, poly_eval_m61, poly_interp_m61, poly_interp_mod, scrape_dual_check,
     scrape_rho, BerlekampWelchResult, DecodeError, DegreeReduction, FountainRng, KingOpeningResult, PssContext,
     VerifiedOpening, M31, M61, Q_STREAM, SCRAPE_FS_DOMAIN,
+};
+pub use cluster::{
+    ClusterError, ClusterGeometry, ClusterLog, ClusterSession, Delivery, Derive, HolderBehavior, JobSpec,
+    KingBehavior, KingSchedule, NodeFault, OpenJob, RoundOutput, SignedAccusation, SignedContribution, SignedRoot,
+    SlashReceipt, VendorDiversity, specs_digest,
+};
+pub use cluster_layer::{
+    ClusterEngine, ClusterFfnBandwidth, ClusterFfnWeights, ClusterPreproc, FfnOutput, StageCost, TernaryProj,
+    CLUSTER_F_W, CLUSTER_F_X,
 };
 pub use stream_bridge::{
     apply_l_inv_qstream, apply_l_qstream, tau_neg1_qstream, BfvWrapLiftParams, CommitteeFaultInjection,
@@ -257,8 +279,14 @@ mod tests {
         // Verify Damgard square-root packed bits produce 100% valid {0, 1} bits across all extracted sharings!
         let mut total_bits = 0usize;
         let mut ones = 0usize;
-        for sh_a in &out.shares_d {
-            let sh_bits = damgard_packed_bits_from_random(&ctx, sh_a).unwrap().expect("non-zero random slots");
+        let half = out.shares_d.len() / 2;
+        for (k, sh_a) in out.shares_d[..half].iter().enumerate() {
+            let blind: Vec<u64> = out.shares_2d[half + k]
+                .iter()
+                .zip(&out.shares_d[half + k])
+                .map(|(&a, &b)| m61_sub(a, b))
+                .collect();
+            let sh_bits = damgard_packed_bits_from_random(&ctx, sh_a, &blind).unwrap().expect("non-zero random slots");
             let bits = ctx.open_high(&sh_bits).unwrap().slots;
             for &b in &bits {
                 assert!(b == 0 || b == 1, "Damgard bit not binary: {b}");
@@ -266,7 +294,7 @@ mod tests {
                 ones += b as usize;
             }
         }
-        assert!(total_bits >= 1500 && ones > total_bits / 3 && ones < 2 * total_bits / 3);
+        assert!(total_bits >= 750 && ones > total_bits / 3 && ones < 2 * total_bits / 3);
 
         // Exact 0/1 Knapsack $DREGG Stake Virtual-Share Allocator:
         // Pareto 80/20 stake (25 whales = 80%, 103 small nodes = 20%) at W=256 vs W=512!
