@@ -8,10 +8,11 @@ description = "Generalized (t, n) quorum-switching Jorts protocols and isolated 
 
 [dependencies]
 qsag-verified = { path = "../../aeneas/qsag-verified", default-features = false }
-# Workspace crates only; no external dependencies.
+# Workspace crates only.
 qsag-core = { path = "../qsag-core", default-features = false }
 qsag-asm = { path = "../qsag-asm", default-features = false }
 qsag-fts = { path = "../qsag-fts", default-features = false, features = ["alloc"] }
+dregg-id = { path = "../../../identity/crates/dregg-id", default-features = false, features = ["alloc"] }
 
 [features]
 default = []
