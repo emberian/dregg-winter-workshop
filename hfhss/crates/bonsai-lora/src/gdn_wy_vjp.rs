@@ -470,7 +470,6 @@ pub fn gdn_gates_fwd_m61(
             alpha[idx] = ctx.exp_neg_m61(g_val, frac);
         }
     }
-    ctx.stats.rounds += 3;
     (beta, alpha, sig_a)
 }
 
@@ -575,8 +574,6 @@ pub fn gdn_recurrence_fwd_m61(
             }
         }
     }
-    // Chunked WY forward uses ~3 rounds per chunk across W=32 chunks.
-    ctx.stats.rounds += (n_chunks * 3) as u64;
     (
         core,
         GdnRecurrentCacheM61 {
@@ -709,28 +706,30 @@ pub fn gdn_recurrence_vjp_m61(
 
                     // 4. dk_h -= S_tilde_t dv_h; G_tilde_t = G_t - k_t dv_h^T
                     //    dg_t = <G_tilde_t, S_tilde_t>_F (ZERO division by alpha_t!); G_next <- alpha_t G_tilde_t
+                    //    Truncate dg_row per row i (128 elements) before summing across 128 rows so 27B hd = 128
+                    //    cuts accumulator headroom demand by 7 bits and never overflows 2^58!
                     let dec = cache.alpha[r * g.nv + h];
-                    let mut dg_acc = Sh3::default();
+                    let mut dg_t = Sh3::default();
                     for i in 0..hd {
                         let ki = k[r * key_dim + kh * hd + i];
                         let mut sub_k = Sh3::default();
+                        let mut dg_row = Sh3::default();
                         for j in 0..hd {
                             let st_ij = st_til[off][base_s + i * hd + j];
                             sub_k = MpcCtx::add(sub_k, ctx.mul_raw(st_ij, dv_h[j]));
                             let gt_ij = MpcCtx::sub(g_state[base_s + i * hd + j], ctx.fmul(ki, dv_h[j], frac));
-                            dg_acc = MpcCtx::add(dg_acc, ctx.mul_raw(gt_ij, st_ij));
+                            dg_row = MpcCtx::add(dg_row, ctx.mul_raw(gt_ij, st_ij));
                             g_state[base_s + i * hd + j] = ctx.fmul(gt_ij, dec, frac);
                         }
+                        dg_t = MpcCtx::add(dg_t, ctx.trunc(dg_row, frac));
                         let dk_tot = MpcCtx::sub(dk_h[i], ctx.trunc(sub_k, frac));
                         d_k[r * key_dim + kh * hd + i] = MpcCtx::add(d_k[r * key_dim + kh * hd + i], dk_tot);
                     }
-                    let dg_t = ctx.trunc(dg_acc, frac);
                     let sa_dg = ctx.fmul(cache.sig_a[r * g.nv + h], dg_t, frac);
                     d_a[r * g.nv + h] = ctx.trunc(MpcCtx::mul_pub(sa_dg, neg_ea_q[h]), frac);
                 }
             }
         }
     }
-    ctx.stats.rounds += (n_chunks * 3) as u64;
     GdnVjpOutM61 { d_q, d_k, d_v, d_a, d_b }
 }

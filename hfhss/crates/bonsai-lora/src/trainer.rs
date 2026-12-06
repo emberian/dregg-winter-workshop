@@ -1847,8 +1847,11 @@ pub fn flatten_grads_f64(grads: &[LayerGradsF64]) -> (Vec<f64>, Vec<f64>, Vec<f6
     (all, da, db)
 }
 
-/// Flatten all active `M61` gradients (unscaled by `2^(frac + loss_scale_shift)`) into `(all, dA_only, dB_only)`.
-pub fn flatten_grads_m61(
+/// Test-only client-boundary diagnostic that opens and flattens all active `M61` gradients
+/// (unscaled by `2^(frac + loss_scale_shift)`) into `(all, dA_only, dB_only)`.
+/// Gated under `#[cfg(test)]` so no cleartext gradient-opening helper exists on the public crate API.
+#[cfg(test)]
+pub(crate) fn open_grads_for_client_test(
     grads: &[LayerGradsM61],
     ctx: &MpcCtx,
     precision: PrecisionContract,

@@ -5,30 +5,43 @@
 //! No [`PublicGemmTrainBackend`] implementation calls `open_raw` on secret activations or cotangents or
 //! derives quantization shifts from secret activation magnitudes:
 //! - [`ClearRefTrainBackend`]: strictly per-party local `M61` share-by-public-weight multiplication (`0` comm);
-//! - [`SprayedDropletTrainBackend`]: applies a purely public fixed-point shift `pub_shift`, converts `M61`
-//!   shares to 3-party `M31` shares via 1-round uniform-pad masking, sprays **each custodian's own `M31` share**
-//!   independently through 1D `DRGBRTH1` Cauchy-Ramp + 2-probe private Freivalds Byzantine rejection, and lifts
-//!   the 3-party `M31` output shares back to `M61` without ever reconstructing cleartext activations or outputs;
-//! - [`SingleKskMultiAStreamTrainBackend`]: uses a purely public shift, converts `M61` shares to 3-party
-//!   `Q_STREAM` shares, performs **split-key RLWE encryption** under additive shares of ONE RLWE secret `s`
-//!   (with ONE `ksk` and fresh independent `A_r` per row), verifies 2-probe private Freivalds strictly before
-//!   decryption, and runs **Okada-Takagi masked serverless joint decryption** directly back into `M61` shares.
+//! - [`SprayedDropletTrainBackend`]: uses **2-prime 31-bit CRT** (`P1 = 2^31 - 1`, `P2 = 2^31 - 19`,
+//!   CRT modulus `P1 * P2 ~ 2^62 > 4 * 2^58`), converts `M61` shares to 3-party `(P1, P2)` shares via
+//!   unbiased 1-round uniform-pad masking (`pub_shift = 0` even at 27B `K = 34816, g128 lq = 127`!),
+//!   sprays **each custodian's shares to a disjoint worker fleet** with CSPRNG 256-bit keys and 2-probe
+//!   private Freivalds Byzantine rejection, and lifts `(P1, P2)` output shares back to `M61` via oblivious
+//!   Garner CRT without ever opening any secret;
+//! - [`SingleKskMultiAStreamTrainBackend`]: enforces `StreamParams::packing_noise_bound` (`delta_bits >= 25`
+//!   at `n = 2048` / `>= 26` at `n = 4096`) and `CBD(20)` noise, slices wide `g128` inputs into balanced-radix
+//!   planes with collision-free BLAKE3 `A_r` domain separation, verifies `(b_star, m_mask, a1, a2)` via
+//!   `DirectStreamSketch` 2-probe `F_{Q_STREAM}` adjoint + exact `(a1, a2)` public Horner checks strictly
+//!   before reading `secret_hat_shares`, and recovers `[y_q]` via **oblivious `Q_STREAM -> M61` MPC phase
+//!   rounding** (`convert_q_stream_to_m61` + `ctx.trunc`, zero smudge noise, zero phase/mask opening!).
 
 use crate::m61::{quant_m61, to_m61, DetRng, MpcCtx, Sh3};
 use bonsai_model::hadamard::signed_fwht_f64;
 use dark_pouw::stream_reinspire::{
-    expand_a_block, expand_ksk_a, tau, StreamParams, Q_STREAM, STREAM_PROTH_MAX_DELTA_BITS, STREAM_Q_BITS,
+    expand_ksk_a, tau, StreamParams, Q_STREAM, STREAM_CBD_ETA, STREAM_PROTH_MAX_DELTA_BITS, STREAM_Q_BITS,
     STREAM_Q_FOLD,
 };
 use dark_pouw::xof::Digest;
-use dragons_breath_core::field::{
-    centered as center31, fadd as add31, finv as inv31, fmul as mul31, fsub as sub31, lift as lift31, Xof, P as M31,
-};
+use dragons_breath_core::field::{centered as center31, lift as lift31, P as M31};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
-/// Exclusive signed integer bound enforced by `M31` sprayed matmuls (`2^30`).
+/// Exclusive signed integer bound for single-limb `M31` (`|y| < 2^30`, exact symmetric `[-2^30 + 1, 2^30 - 1]`).
 pub const M31_SAFE_RANGE: i128 = 1i128 << 30;
+/// First 31-bit CRT prime (`M31 = 2^31 - 1`).
+pub const P31_A: u32 = M31;
+/// Second 31-bit CRT prime (`2^31 - 19 = 2,147,483,629`, prime; `P31_A * P31_B ~ 2^62 > 4 * 2^58`).
+pub const P31_B: u32 = 2_147_483_629;
+/// Modular inverse `P31_A^(-1) mod P31_B` for Garner CRT reconstruction.
+pub const INV_P31_A_MOD_P31_B: u64 = 2_028_178_983;
+/// Exclusive signed integer bound for 2-prime CRT `(P31_A, P31_B)` matching `M61`'s signed range (`2^58`).
+pub const CRT_SAFE_RANGE: i128 = 1i128 << 58;
 const STREAM_M58: u64 = (1u64 << STREAM_Q_BITS) - 1;
+/// Per-party query CBD parameter so 3 additive custodians sum to `CBD(3 * eta) >= CBD(STREAM_CBD_ETA)`.
+const PARTY_QUERY_CBD_ETA: u32 = STREAM_CBD_ETA.div_ceil(3);
 
 /// Choose fractional precision for a public scalar multiplier `c` so `|c| * 2^sf` retains ~18 bits of
 /// mantissa precision even for tiny `m_i * hadamard_scale_adjust` while keeping `|val| * quant(c) << 2^59`.
@@ -191,7 +204,7 @@ impl PublicTernaryProj {
         lq: u32,
         rng: &mut DetRng,
     ) -> Self {
-        let codes: Vec<i8> = (0..rows * cols).map(|_| (rng.next_u64() % 3) as i8 - 1).collect();
+        let codes: Vec<i8> = (0..rows * cols).map(|_| rng.below(3) as i8 - 1).collect();
         let signs: Vec<i8> = (0..cols).map(|_| if rng.next_u64() & 1 == 0 { 1 } else { -1 }).collect();
         let ng = cols / group_size;
         let group_scales: Vec<f32> = (0..rows * ng)
@@ -293,8 +306,8 @@ impl PublicTernaryProj {
         for r in 0..b {
             signed_fwht_sh3(&mut xr[r * self.cols..(r + 1) * self.cols], &self.signs, self.hadamard_block, true);
         }
-        // Purely public magnitude envelope of rotated activations: frac + frot + 2 bits (0 secret leakage!).
-        let pub_mag_bits = frac + frot + 2;
+        // Purely public magnitude envelope of rotated activations: frac + frot + 4 bits (generous 4-sigma outlier margin, 0 secret leakage!).
+        let pub_mag_bits = frac + frot + 4;
         let w_fwd = self.int_matrix_fwd();
         let raw = backend.public_gemm_m61(self.tag << 1, &xr, &w_fwd, b, self.cols, self.rows, ctx, frac, pub_mag_bits)?;
         let max_c = self.row_means.iter().map(|m| (m * adj).abs()).fold(0.0f64, f64::max);
@@ -345,8 +358,8 @@ impl PublicTernaryProj {
                 };
             }
         }
-        // Purely public magnitude envelope for loss-scaled cotangents (scaled by 2^S / b_tok): 0 secret leakage!
-        let pub_mag_bits = frac + loss_scale_shift.saturating_sub(b.max(1).ilog2()) + 1;
+        // Purely public magnitude envelope for loss-scaled cotangents (scaled by 2^S / b_tok): generous outlier margin, 0 secret leakage!
+        let pub_mag_bits = frac + loss_scale_shift.saturating_sub(b.max(1).ilog2()) + 4;
         let w_bwd = self.int_matrix_bwd();
         let mut dz = backend.public_gemm_m61(
             (self.tag << 1) | 1,
@@ -407,7 +420,7 @@ pub fn stacked_pair_fwd_m61<B: PublicGemmTrainBackend>(
         w_stack[c * n_tot + na..(c + 1) * n_tot].copy_from_slice(&wb[c * nb..(c + 1) * nb]);
     }
     let stack_tag = (a.tag.wrapping_mul(0x9E37_79B9) ^ b_proj.tag) << 1;
-    let pub_mag_bits = frac + frot + 2;
+    let pub_mag_bits = frac + frot + 4;
     let raw = backend.public_gemm_m61(stack_tag, &xr, &w_stack, b, k, n_tot, ctx, frac, pub_mag_bits)?;
     let max_a = a.row_means.iter().map(|m| (m * adj).abs()).fold(0.0f64, f64::max);
     let max_b = b_proj.row_means.iter().map(|m| (m * adj).abs()).fold(0.0f64, f64::max);
@@ -483,7 +496,7 @@ pub fn stacked_pair_bwd_m61<B: PublicGemmTrainBackend>(
     w_stack.extend_from_slice(&a.int_matrix_bwd());
     w_stack.extend_from_slice(&b_proj.int_matrix_bwd());
     let stack_tag = ((a.tag.wrapping_mul(0x9E37_79B9) ^ b_proj.tag) << 1) | 1;
-    let pub_mag_bits = frac + loss_scale_shift.saturating_sub(b.max(1).ilog2()) + 1;
+    let pub_mag_bits = frac + loss_scale_shift.saturating_sub(b.max(1).ilog2()) + 4;
     let mut dz = backend.public_gemm_m61(stack_tag, &g_stack, &w_stack, b, n_tot, k, ctx, frac, pub_mag_bits)?;
     let (frot, adj) = hadamard_frot_and_adj(a.hadamard_block);
     let global_c = m_ref * adj;
@@ -540,7 +553,7 @@ pub fn stacked_triple_fwd_m61<B: PublicGemmTrainBackend>(
         w_stack[c * n_tot + na + nb..(c + 1) * n_tot].copy_from_slice(&wc[c * nc..(c + 1) * nc]);
     }
     let stack_tag = (a.tag.wrapping_mul(31) ^ b_proj.tag.wrapping_mul(17) ^ c_proj.tag) << 1;
-    let pub_mag_bits = frac + frot + 2;
+    let pub_mag_bits = frac + frot + 4;
     let raw = backend.public_gemm_m61(stack_tag, &xr, &w_stack, b, k, n_tot, ctx, frac, pub_mag_bits)?;
     let max_a = a.row_means.iter().map(|m| (m * adj).abs()).fold(0.0f64, f64::max);
     let max_b = b_proj.row_means.iter().map(|m| (m * adj).abs()).fold(0.0f64, f64::max);
@@ -645,7 +658,7 @@ pub fn stacked_triple_bwd_m61<B: PublicGemmTrainBackend>(
     w_stack.extend_from_slice(&b_proj.int_matrix_bwd());
     w_stack.extend_from_slice(&c_proj.int_matrix_bwd());
     let stack_tag = ((a.tag.wrapping_mul(31) ^ b_proj.tag.wrapping_mul(17) ^ c_proj.tag) << 1) | 1;
-    let pub_mag_bits = frac + loss_scale_shift.saturating_sub(b.max(1).ilog2()) + 1;
+    let pub_mag_bits = frac + loss_scale_shift.saturating_sub(b.max(1).ilog2()) + 4;
     let mut dz = backend.public_gemm_m61(stack_tag, &g_stack, &w_stack, b, n_tot, k, ctx, frac, pub_mag_bits)?;
     let (frot, adj) = hadamard_frot_and_adj(a.hadamard_block);
     let global_c = m_ref * adj;
@@ -843,56 +856,177 @@ impl PublicGemmTrainBackend for ClearRefTrainBackend {
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Backend 2: SprayedDropletTrainBackend (Per-Share DRGBRTH1 M31 Spraying — ZERO open_raw!)
+// Backend 2: SprayedDropletTrainBackend (2-Prime CRT (M31, P31_B) Disjoint-Fleet Spraying — ZERO open_raw!)
 // ---------------------------------------------------------------------------------------------------------
 
+#[inline(always)]
+fn add_p31(a: u32, b: u32, p: u32) -> u32 {
+    let s = a as u64 + b as u64;
+    if s >= p as u64 { (s - p as u64) as u32 } else { s as u32 }
+}
+
+#[inline(always)]
+fn sub_p31(a: u32, b: u32, p: u32) -> u32 {
+    if a >= b { a - b } else { a + p - b }
+}
+
+#[inline(always)]
+fn mul_p31(a: u32, b: u32, p: u32) -> u32 {
+    ((a as u64 * b as u64) % (p as u64)) as u32
+}
+
+fn pow_p31(mut a: u32, mut e: u64, p: u32) -> u32 {
+    let mut r = 1u32;
+    while e > 0 {
+        if e & 1 == 1 {
+            r = mul_p31(r, a, p);
+        }
+        a = mul_p31(a, a, p);
+        e >>= 1;
+    }
+    r
+}
+
+#[inline]
+fn inv_p31(a: u32, p: u32) -> u32 {
+    assert!(a != 0, "inverse of zero mod {p}");
+    pow_p31(a, p as u64 - 2, p)
+}
+
+#[inline(always)]
+fn lift_p31(v: i64, p: u32) -> u32 {
+    v.rem_euclid(p as i64) as u32
+}
+
+/// Configuration for 2-prime 31-bit CRT `(P31_A, P31_B)` Cauchy-Ramp sprayed public GEMMs.
+///
+/// `Default::default()` draws a fresh 256-bit OS CSPRNG `session_key` (never a hardcoded constant).
+/// Use [`SprayedConfig::deterministic_for_test`] for reproducible unit tests.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SprayedConfig {
     pub ramp_t: usize,
     pub drop_rate: f64,
     pub byzantine_rate: f64,
+    /// Legacy single-limb target bits (kept for compatibility; 2-prime CRT achieves `pub_shift = 0` up to `2^58`).
     pub target_int_bits: u32,
-    pub seed: u64,
+    /// 256-bit CSPRNG session key used to derive independent per-custodian ramp/probe keys.
+    pub session_key: [u8; 32],
+    /// Route each custodian `p in 0..3` to a strictly disjoint worker fleet (`worker_fleet_id = p + 1`)
+    /// so no colluding worker subset ever observes droplets from more than one custodian.
+    pub disjoint_custodian_fleets: bool,
 }
 
 impl Default for SprayedConfig {
     fn default() -> Self {
+        let mut session_key = [0u8; 32];
+        getrandom::getrandom(&mut session_key).expect("OS CSPRNG getrandom failed for SprayedConfig");
         Self {
             ramp_t: 2,
             drop_rate: 0.25,
             byzantine_rate: 0.10,
             target_int_bits: 12,
-            seed: 0xD46B_4711,
+            session_key,
+            disjoint_custodian_fleets: true,
         }
     }
 }
 
-/// Share-linear `DRGBRTH1` `M31` 1D Spot-GPU Cauchy-ramp sprayed public GEMM backend.
+impl SprayedConfig {
+    /// Deterministic keyed configuration for reproducible unit/integration tests.
+    pub fn deterministic_for_test(seed: u64) -> Self {
+        let mut h = blake3::Hasher::new_derive_key("bonsai-lora/sprayed-cfg/test-seed/v2");
+        h.update(&seed.to_le_bytes());
+        let session_key = *h.finalize().as_bytes();
+        Self {
+            ramp_t: 2,
+            drop_rate: 0.25,
+            byzantine_rate: 0.10,
+            target_int_bits: 12,
+            session_key,
+            disjoint_custodian_fleets: true,
+        }
+    }
+}
+
+/// Share-linear 2-Prime 31-bit CRT `(P31_A = 2^31 - 1, P31_B = 2^31 - 19)` `DRGBRTH1` 1D Spot-GPU
+/// Cauchy-ramp sprayed public GEMM backend.
 ///
 /// Never reconstructs cleartext activations or cotangents:
-/// 1. Computes a **purely public** power-of-2 shift `pub_shift` from `(pub_mag_bits, max_col_l1, target_int_bits)`;
-/// 2. Truncates shares via genuine masked [`MpcCtx::trunc`] and converts `M61` shares to 3-party `M31` shares
-///    via 1-round uniform-pad [`MpcCtx::convert_m61_to_mod_q`];
-/// 3. Each custodian `p in 0..3` independently sprays its own `M31` share matrix through the Cauchy-Ramp
-///    spot-GPU fleet with 2-probe private Freivalds verification strictly before peeling;
-/// 4. Lifts the 3-party `M31` output shares back to `M61` via [`MpcCtx::convert_m31_to_m61`] and rescales
-///    locally by `2^pub_shift`.
+/// 1. Enforces the exact 2-prime CRT range guard (`CRT_SAFE_RANGE = 2^58`, with NO dead `.max(1)` clamp!),
+///    yielding `pub_shift = 0` (zero input pre-truncation loss!) even at 27B `K = 34816, g128 lq = 127`;
+/// 2. Converts `M61` shares into 3-party `(P31_A, P31_B)` additive shares via unbiased 1-round uniform-pad
+///    [`MpcCtx::convert_m61_to_mod_q`];
+/// 3. Each custodian `p in 0..3` independently sprays both CRT limbs under its own BLAKE3-derived key
+///    to a **disjoint worker fleet** with 2-probe private Freivalds verification strictly before peeling;
+/// 4. Lifts the 3-party `(P31_A, P31_B)` output shares directly back to `M61` via oblivious Garner CRT
+///    [`MpcCtx::convert_crt2_to_m61`] without opening any secret.
 #[derive(Clone, Debug)]
 pub struct SprayedDropletTrainBackend {
     pub cfg: SprayedConfig,
     pub stats: PublicBackendStats,
+    session_nonce: [u8; 32],
     call_seq: u64,
+    /// Public shift selected on the most recent `public_gemm_m61` call (`0` across all 27B `g128` widths).
+    pub last_pub_shift: u32,
+    /// Worker fleet IDs dispatched per custodian `p in 0..3` (pairwise distinct when `disjoint_custodian_fleets`).
+    pub fleet_ids_dispatched: [u64; 3],
+    /// Total 31-bit CRT limbs sprayed across all custodians.
+    pub crt_limbs_sprayed: u64,
+}
+
+impl Drop for SprayedDropletTrainBackend {
+    fn drop(&mut self) {
+        self.cfg.session_key.zeroize();
+        self.session_nonce.zeroize();
+    }
 }
 
 impl SprayedDropletTrainBackend {
     pub fn new(cfg: SprayedConfig) -> Self {
-        Self { cfg, stats: PublicBackendStats::default(), call_seq: 0 }
+        let session_nonce = *blake3::keyed_hash(&cfg.session_key, b"bonsai-lora/spray-nonce/default/v2").as_bytes();
+        Self {
+            cfg,
+            stats: PublicBackendStats::default(),
+            session_nonce,
+            call_seq: 0,
+            last_pub_shift: 0,
+            fleet_ids_dispatched: [0; 3],
+            crt_limbs_sprayed: 0,
+        }
     }
 
-    /// Spray a single field matrix `xf` (`b x k` elements in `F_{M31}`) against public `W_int` (`k x n`),
-    /// returning `xf * W_int mod M31` (`b x n` in `F_{M31}`) after 2-probe private Freivalds rejection.
-    pub fn spray_m31_field_matmul(
+    /// Construct with a fresh OS-CSPRNG `session_nonce` so restarts never reuse Cauchy-Ramp masks.
+    pub fn new_ephemeral(cfg: SprayedConfig) -> Result<Self, String> {
+        let mut session_nonce = [0u8; 32];
+        getrandom::getrandom(&mut session_nonce).map_err(|e| format!("getrandom failed: {e}"))?;
+        Ok(Self::with_session_nonce(cfg, session_nonce, 0))
+    }
+
+    /// Construct with explicit `(session_nonce, initial_call_seq)` for persisted restart resumption.
+    pub fn with_session_nonce(cfg: SprayedConfig, session_nonce: [u8; 32], initial_call_seq: u64) -> Self {
+        Self {
+            cfg,
+            stats: PublicBackendStats::default(),
+            session_nonce,
+            call_seq: initial_call_seq,
+            last_pub_shift: 0,
+            fleet_ids_dispatched: [0; 3],
+            crt_limbs_sprayed: 0,
+        }
+    }
+
+    /// Current monotonic `call_seq` counter (persist alongside `session_nonce` across restarts).
+    pub fn call_seq(&self) -> u64 {
+        self.call_seq
+    }
+
+    /// Spray a single field matrix `xf` (`b x k` elements in `F_prime`) against public `W_int` (`k x n`),
+    /// returning `xf * W_int mod prime` (`b x n` in `F_prime`) after 2-probe private Freivalds rejection.
+    pub fn spray_prime31_field_matmul(
         &mut self,
+        prime: u32,
+        party_id: u8,
+        limb_id: u8,
         tag: u64,
         xf: &[u32],
         w_int: &[i32],
@@ -903,7 +1037,9 @@ impl SprayedDropletTrainBackend {
         if xf.len() != b * k || w_int.len() != k * n {
             return Err("SprayedDropletTrainBackend shape mismatch".into());
         }
-        let wf: Vec<u32> = w_int.iter().map(|&v| lift31(v as i64)).collect();
+        let p64 = prime as u64;
+        let p128 = prime as u128;
+        let wf: Vec<u32> = w_int.iter().map(|&v| lift_p31(v as i64, prime)).collect();
 
         let k_blocks = if b >= 8 && b % 4 == 0 {
             4
@@ -913,21 +1049,39 @@ impl SprayedDropletTrainBackend {
             1
         };
         let rb = b / k_blocks;
-        let ramp_t = self.cfg.ramp_t.max(1);
+        // Disjoint fleets give each custodian independent collusion isolation; shared fleet raises ramp_t >= 3.
+        let min_ramp = if self.cfg.disjoint_custodian_fleets { 2 } else { 3 };
+        let ramp_t = self.cfg.ramp_t.max(min_ramp);
         let total_unknowns = k_blocks + ramp_t;
 
-        self.call_seq += 1;
-        let mut xof = Xof::new(&[
-            b"bonsai-lora/drgbrth1-1d",
-            &self.cfg.seed.to_le_bytes(),
-            &tag.to_le_bytes(),
-            &self.call_seq.to_le_bytes(),
-        ]);
+        let worker_fleet_id: u64 = if self.cfg.disjoint_custodian_fleets {
+            (party_id as u64) + 1
+        } else {
+            1
+        };
+        if (party_id as usize) < 3 {
+            self.fleet_ids_dispatched[party_id as usize] = worker_fleet_id;
+        }
 
-        let masks: Vec<Vec<u32>> = (0..ramp_t).map(|_| (0..rb * k).map(|_| xof.m31()).collect()).collect();
+        self.call_seq = self.call_seq.checked_add(1).ok_or("SprayedDropletTrainBackend call_seq overflow")?;
+        // Per-custodian BLAKE3-256 key + collision-free fixed-width domain-separated CSPRNG stream.
+        let mut party_h = blake3::Hasher::new_keyed(&self.cfg.session_key);
+        party_h.update(b"bonsai-lora/drgbrth1-crt-1d/v2");
+        party_h.update(&self.session_nonce);
+        party_h.update(&prime.to_le_bytes());
+        party_h.update(&[party_id, limb_id]);
+        party_h.update(&worker_fleet_id.to_le_bytes());
+        party_h.update(&tag.to_le_bytes());
+        party_h.update(&self.call_seq.to_le_bytes());
+        let call_key = *party_h.finalize().as_bytes();
+        let mut xof = DetRng::from_key(call_key);
 
-        // Two client-private Freivalds probes r_0, r_1 in M31^N and precomputed W * r_p in M31^K.
-        let probes: [Vec<u32>; 2] = std::array::from_fn(|_| (0..n).map(|_| xof.m31()).collect());
+        let masks: Vec<Vec<u32>> = (0..ramp_t)
+            .map(|_| (0..rb * k).map(|_| xof.below(p64) as u32).collect())
+            .collect();
+
+        // Two client-private Freivalds probes r_0, r_1 in F_prime^N and precomputed W * r_p in F_prime^K.
+        let probes: [Vec<u32>; 2] = std::array::from_fn(|_| (0..n).map(|_| xof.below(p64) as u32).collect());
         let probe_images: [Vec<u32>; 2] = std::array::from_fn(|p_idx| {
             let pr = &probes[p_idx];
             (0..k)
@@ -937,7 +1091,7 @@ impl SprayedDropletTrainBackend {
                     for j in 0..n {
                         acc += (wrow[j] as u128) * (pr[j] as u128);
                     }
-                    (acc % (M31 as u128)) as u32
+                    (acc % p128) as u32
                 })
                 .collect()
         });
@@ -951,20 +1105,23 @@ impl SprayedDropletTrainBackend {
             if good_rows.len() == total_unknowns {
                 break;
             }
+            let _worker_id = (worker_fleet_id << 32) | (m as u64);
             let alpha = (1000 + m) as u32;
-            let coeffs: Vec<u32> = (0..total_unknowns).map(|j| inv31(sub31(alpha, (j + 1) as u32))).collect();
+            let coeffs: Vec<u32> = (0..total_unknowns)
+                .map(|j| inv_p31(sub_p31(alpha, (j + 1) as u32, prime), prime))
+                .collect();
             let mut q = vec![0u32; rb * k];
             for j in 0..k_blocks {
                 let cj = coeffs[j];
                 let base = j * rb * k;
                 for idx in 0..rb * k {
-                    q[idx] = add31(q[idx], mul31(cj, xf[base + idx]));
+                    q[idx] = add_p31(q[idx], mul_p31(cj, xf[base + idx], prime), prime);
                 }
             }
             for t in 0..ramp_t {
                 let ct = coeffs[k_blocks + t];
                 for idx in 0..rb * k {
-                    q[idx] = add31(q[idx], mul31(ct, masks[t][idx]));
+                    q[idx] = add_p31(q[idx], mul_p31(ct, masks[t][idx], prime), prime);
                 }
             }
 
@@ -984,14 +1141,14 @@ impl SprayedDropletTrainBackend {
                     let wrow = &wf[c * n..(c + 1) * n];
                     let orow = &mut resp[r * n..(r + 1) * n];
                     for j in 0..n {
-                        orow[j] = ((orow[j] as u64 + qv * wrow[j] as u64) % (M31 as u64)) as u32;
+                        orow[j] = ((orow[j] as u64 + qv * wrow[j] as u64) % p64) as u32;
                     }
                 }
             }
             if is_byz {
-                let pos = (xof.below((rb * n) as u64)) as usize;
+                let pos = xof.below((rb * n) as u64) as usize;
                 let delta = 1 + (xof.below(997) as u32);
-                resp[pos] = add31(resp[pos], delta);
+                resp[pos] = add_p31(resp[pos], delta, prime);
             }
 
             // Private 2-probe Freivalds spark check strictly BEFORE peeling.
@@ -1008,7 +1165,7 @@ impl SprayedDropletTrainBackend {
                     for c in 0..k {
                         rhs += (q[r * k + c] as u128) * (wr[c] as u128);
                     }
-                    if (lhs % (M31 as u128)) != (rhs % (M31 as u128)) {
+                    if (lhs % p128) != (rhs % p128) {
                         pass = false;
                         break;
                     }
@@ -1032,7 +1189,7 @@ impl SprayedDropletTrainBackend {
             return Err("SprayedDropletTrainBackend: insufficient droplets survived straggler/Byzantine budget".into());
         }
 
-        // Gauss-Jordan Cauchy inversion over M31
+        // Gauss-Jordan Cauchy inversion over F_prime
         let d = total_unknowns;
         let mut aug = vec![vec![0u32; 2 * d]; d];
         for i in 0..d {
@@ -1044,15 +1201,15 @@ impl SprayedDropletTrainBackend {
         for col in 0..d {
             let piv = (col..d).find(|&r| aug[r][col] != 0).ok_or("singular Cauchy matrix")?;
             aug.swap(col, piv);
-            let inv_p = inv31(aug[col][col]);
+            let inv_p = inv_p31(aug[col][col], prime);
             for j in col..2 * d {
-                aug[col][j] = mul31(aug[col][j], inv_p);
+                aug[col][j] = mul_p31(aug[col][j], inv_p, prime);
             }
             for r in 0..d {
                 if r != col && aug[r][col] != 0 {
                     let f = aug[r][col];
                     for j in col..2 * d {
-                        aug[r][j] = sub31(aug[r][j], mul31(f, aug[col][j]));
+                        aug[r][j] = sub_p31(aug[r][j], mul_p31(f, aug[col][j], prime), prime);
                     }
                 }
             }
@@ -1066,13 +1223,27 @@ impl SprayedDropletTrainBackend {
                 for i in 0..d {
                     acc += (aug[blk][d + i] as u128) * (good_rows[i].1[idx] as u128);
                 }
-                out[base + idx] = (acc % (M31 as u128)) as u32;
+                out[base + idx] = (acc % p128) as u32;
             }
         }
+        self.crt_limbs_sprayed += 1;
         Ok(out)
     }
 
-    /// Direct signed integer sprayed matmul with hard `< 2^30` `M31` range guard (for cleartext range tests).
+    /// Single-limb `M31` field matmul wrapper (for compatibility & single-limb unit tests).
+    pub fn spray_m31_field_matmul(
+        &mut self,
+        tag: u64,
+        xf: &[u32],
+        w_int: &[i32],
+        b: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<Vec<u32>, String> {
+        self.spray_prime31_field_matmul(P31_A, 0, 0, tag, xf, w_int, b, k, n)
+    }
+
+    /// Direct signed integer single-limb `M31` sprayed matmul with hard `< 2^30` range guard (for cleartext range tests).
     pub fn spray_exact_int_matmul(
         &mut self,
         tag: u64,
@@ -1105,11 +1276,59 @@ impl SprayedDropletTrainBackend {
         let yf = self.spray_m31_field_matmul(tag, &xf, w_int, b, k, n)?;
         Ok(yf.into_iter().map(center31).collect())
     }
+
+    /// Direct signed integer 2-prime CRT `(P31_A, P31_B)` sprayed matmul exact up to `|y| < 2^58`.
+    pub fn spray_crt_exact_int_matmul(
+        &mut self,
+        tag: u64,
+        x_int: &[i64],
+        w_int: &[i32],
+        b: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<Vec<i64>, String> {
+        let mut x_col_max = vec![0i128; k];
+        for r in 0..b {
+            for c in 0..k {
+                let a = (x_int[r * k + c] as i128).abs();
+                if a > x_col_max[c] {
+                    x_col_max[c] = a;
+                }
+            }
+        }
+        for j in 0..n {
+            let mut bound = 0i128;
+            for c in 0..k {
+                bound += (w_int[c * n + j] as i128).abs() * x_col_max[c];
+            }
+            if bound >= CRT_SAFE_RANGE {
+                self.stats.m31_range_violations += 1;
+                return Err(format!("CRT range guard refused projection tag={tag}: bound {bound} >= 2^58"));
+            }
+        }
+        let xa: Vec<u32> = x_int.iter().map(|&v| lift_p31(v, P31_A)).collect();
+        let xb: Vec<u32> = x_int.iter().map(|&v| lift_p31(v, P31_B)).collect();
+        let ya = self.spray_prime31_field_matmul(P31_A, 0, 0, tag, &xa, w_int, b, k, n)?;
+        let yb = self.spray_prime31_field_matmul(P31_B, 0, 1, tag, &xb, w_int, b, k, n)?;
+        let m_crt = (P31_A as i128) * (P31_B as i128);
+        let half_crt = m_crt / 2;
+        let out = ya
+            .into_iter()
+            .zip(yb)
+            .map(|(a, b_val)| {
+                let diff = ((b_val as u64 + P31_B as u64 - (a as u64 % P31_B as u64)) % P31_B as u64) as u128;
+                let t = (diff * (INV_P31_A_MOD_P31_B as u128)) % (P31_B as u128);
+                let rec = (a as i128) + (t as i128) * (P31_A as i128);
+                if rec > half_crt { (rec - m_crt) as i64 } else { rec as i64 }
+            })
+            .collect();
+        Ok(out)
+    }
 }
 
 impl PublicGemmTrainBackend for SprayedDropletTrainBackend {
     fn name(&self) -> &'static str {
-        "SprayedDropletTrainBackend(DRGBRTH1-M31-ShareLinear)"
+        "SprayedDropletTrainBackend(DRGBRTH1-CRT2-31b-DisjointFleet)"
     }
 
     fn public_gemm_m61(
@@ -1127,48 +1346,56 @@ impl PublicGemmTrainBackend for SprayedDropletTrainBackend {
         if x_sh.len() != b * k || w_int.len() != k * n {
             return Err("SprayedDropletTrainBackend shape mismatch".into());
         }
-        // 1. Purely PUBLIC shift from public weight L1 norm & public magnitude bound (0 secret bits leaked!).
+        // 1. Live 2-prime CRT range guard (NO dead .max(1) clamp!):
+        //    CRT_SAFE_RANGE = 2^58 => at 27B K = 34816, g128 lq = 127 (max_col_l1 <= 4.42e6),
+        //    range_cap >= 6.5e10 (avail_bits = 35), yielding pub_shift = 0 (ZERO input truncation loss!).
         let max_col_l1: i128 = (0..n)
             .map(|j| (0..k).map(|c| (w_int[c * n + j] as i128).abs()).sum::<i128>())
             .max()
             .unwrap_or(1)
             .max(1);
-        let int_cap = ((1u64 << (self.cfg.target_int_bits - 1)) - 1) as i128;
-        let range_cap = ((M31_SAFE_RANGE - 1) / max_col_l1).max(1);
-        let eff_cap = int_cap.min(range_cap) as u64;
-        if eff_cap == 0 {
+        let range_cap = (CRT_SAFE_RANGE - 1) / max_col_l1;
+        if range_cap == 0 {
             self.stats.m31_range_violations += 1;
-            return Err(format!("M31 public column L1 norm {max_col_l1} exceeds 2^30"));
+            return Err(format!("2-prime CRT public column L1 norm {max_col_l1} exceeds 2^58"));
         }
+        let eff_cap = range_cap as u64;
         let avail_bits = 63 - eff_cap.leading_zeros();
         let pub_shift = pub_mag_bits.saturating_sub(avail_bits);
+        self.last_pub_shift = pub_shift;
 
-        // 2. Truncate M61 shares by public shift and convert to 3-party M31 additive shares (ZERO open_raw!).
-        let mut x_m31_parties = [vec![0u32; b * k], vec![0u32; b * k], vec![0u32; b * k]];
+        // 2. Convert M61 shares (with pub_shift == 0 across all 27B widths!) into 3-party (P31_A, P31_B) shares.
+        let mut x_a_parties = [vec![0u32; b * k], vec![0u32; b * k], vec![0u32; b * k]];
+        let mut x_b_parties = [vec![0u32; b * k], vec![0u32; b * k], vec![0u32; b * k]];
         for (idx, &sh) in x_sh.iter().enumerate() {
-            let truncated = ctx.trunc(sh, pub_shift);
-            let shares_q = ctx.convert_m61_to_mod_q(truncated, M31 as u64);
+            let truncated = if pub_shift == 0 { sh } else { ctx.trunc(sh, pub_shift) };
+            let sa = ctx.convert_m61_to_mod_q(truncated, P31_A as u64);
+            let sb = ctx.convert_m61_to_mod_q(truncated, P31_B as u64);
             for p in 0..3 {
-                x_m31_parties[p][idx] = shares_q[p] as u32;
+                x_a_parties[p][idx] = sa[p] as u32;
+                x_b_parties[p][idx] = sb[p] as u32;
             }
         }
 
-        // 3. Each custodian independently sprays its OWN M31 share matrix through the untrusted spot-GPU fleet!
-        let mut y_m31_parties = [Vec::new(), Vec::new(), Vec::new()];
+        // 3. Each custodian independently sprays BOTH 31-bit CRT limbs to its OWN disjoint worker fleet!
+        let mut y_a_parties = [Vec::new(), Vec::new(), Vec::new()];
+        let mut y_b_parties = [Vec::new(), Vec::new(), Vec::new()];
         for p in 0..3 {
-            let party_tag = (tag << 2) ^ (p as u64);
-            y_m31_parties[p] = self.spray_m31_field_matmul(party_tag, &x_m31_parties[p], w_int, b, k, n)?;
+            y_a_parties[p] = self.spray_prime31_field_matmul(P31_A, p as u8, 0, tag, &x_a_parties[p], w_int, b, k, n)?;
+            y_b_parties[p] = self.spray_prime31_field_matmul(P31_B, p as u8, 1, tag, &x_b_parties[p], w_int, b, k, n)?;
         }
 
-        // 4. Lift 3-party M31 output shares back into M61 shares (ZERO open_raw!) and rescale by 2^pub_shift.
+        // 4. Oblivious 2-prime Garner CRT lift back into M61 shares (ZERO open_raw!) and local 2^pub_shift rescale.
         let scale_back = to_m61(1i128 << pub_shift);
         let mut out = Vec::with_capacity(b * n);
         for idx in 0..b * n {
-            let y_sh = ctx.convert_m31_to_m61([
-                y_m31_parties[0][idx] as u64,
-                y_m31_parties[1][idx] as u64,
-                y_m31_parties[2][idx] as u64,
-            ]);
+            let y_sh = ctx.convert_crt2_to_m61(
+                [y_a_parties[0][idx] as u64, y_a_parties[1][idx] as u64, y_a_parties[2][idx] as u64],
+                P31_A as u64,
+                [y_b_parties[0][idx] as u64, y_b_parties[1][idx] as u64, y_b_parties[2][idx] as u64],
+                P31_B as u64,
+                INV_P31_A_MOD_P31_B,
+            );
             out.push(if pub_shift == 0 { y_sh } else { MpcCtx::mul_pub(y_sh, scale_back) });
         }
         self.stats.calls += 1;
@@ -1182,7 +1409,7 @@ impl PublicGemmTrainBackend for SprayedDropletTrainBackend {
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Backend 3: SingleKskMultiAStreamTrainBackend (58-bit Proth Q_STREAM Split-Key Single-ksk — ZERO open_raw!)
+// Backend 3: SingleKskMultiAStreamTrainBackend (58-bit Proth Q_STREAM Split-Key + Oblivious MPC Rounding)
 // ---------------------------------------------------------------------------------------------------------
 
 #[inline(always)]
@@ -1236,9 +1463,38 @@ fn center_q(v: u64) -> i64 {
     if v > Q_STREAM / 2 { v as i64 - Q_STREAM as i64 } else { v as i64 }
 }
 
+fn bernstein_log2(var: f64, l2sq: f64, bound: f64, tau_v: f64) -> f64 {
+    let v = var * l2sq;
+    if v == 0.0 && bound == 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    1.0 - tau_v * tau_v / (2.0 * (v + bound * tau_v / 3.0)) / std::f64::consts::LN_2
+}
+
+fn bernstein_tau(var: f64, l2sq: f64, bound: f64, budget_log2: f64) -> f64 {
+    if l2sq == 0.0 || bound == 0.0 {
+        return 0.0;
+    }
+    let (mut lo, mut hi) = (0.0f64, 1.0f64);
+    while bernstein_log2(var, l2sq, bound, hi) > budget_log2 {
+        hi *= 2.0;
+        assert!(hi < 1e30, "bernstein_tau diverged");
+    }
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if bernstein_log2(var, l2sq, bound, mid) > budget_log2 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    hi
+}
+
 #[derive(Clone, Debug)]
 struct NativeNttQ {
     n: usize,
+    psi_2n_pow: Vec<u64>,
     psi_pow: Vec<u64>,
     psi_inv_pow: Vec<u64>,
     roots_fwd: Vec<u64>,
@@ -1250,7 +1506,8 @@ impl NativeNttQ {
     fn new(n: usize) -> Self {
         assert!(n.is_power_of_two() && n >= 4);
         assert_eq!((Q_STREAM - 1) % (2 * n as u64), 0);
-        let exp = (Q_STREAM - 1) / (2 * n as u64);
+        let two_n = 2 * n;
+        let exp = (Q_STREAM - 1) / (two_n as u64);
         let psi = (2u64..)
             .map(|g| powq(g, exp))
             .find(|&p| powq(p, n as u64) == Q_STREAM - 1)
@@ -1258,10 +1515,13 @@ impl NativeNttQ {
         let psi_inv = powq(psi, Q_STREAM - 2);
         let omega = mulq(psi, psi);
         let omega_inv = powq(omega, Q_STREAM - 2);
-        let mut psi_pow = vec![1u64; n];
+        let mut psi_2n_pow = vec![1u64; two_n];
+        for i in 1..two_n {
+            psi_2n_pow[i] = mulq(psi_2n_pow[i - 1], psi);
+        }
+        let psi_pow = psi_2n_pow[..n].to_vec();
         let mut psi_inv_pow = vec![1u64; n];
         for i in 1..n {
-            psi_pow[i] = mulq(psi_pow[i - 1], psi);
             psi_inv_pow[i] = mulq(psi_inv_pow[i - 1], psi_inv);
         }
         let mut roots_fwd = vec![1u64; n];
@@ -1270,7 +1530,15 @@ impl NativeNttQ {
             roots_fwd[i] = mulq(roots_fwd[i - 1], omega);
             roots_inv[i] = mulq(roots_inv[i - 1], omega_inv);
         }
-        Self { n, psi_pow, psi_inv_pow, roots_fwd, roots_inv, n_inv: powq(n as u64, Q_STREAM - 2) }
+        Self {
+            n,
+            psi_2n_pow,
+            psi_pow,
+            psi_inv_pow,
+            roots_fwd,
+            roots_inv,
+            n_inv: powq(n as u64, Q_STREAM - 2),
+        }
     }
 
     fn dit_ntt(&self, a: &mut [u64], roots: &[u64]) {
@@ -1294,6 +1562,40 @@ impl NativeNttQ {
             for start in (0..n).step_by(len) {
                 for k in 0..half {
                     let w = roots[k * step];
+                    let u = a[start + k];
+                    let v = mulq(a[start + k + half], w);
+                    a[start + k] = addq(u, v);
+                    a[start + k + half] = subq(u, v);
+                }
+            }
+            len <<= 1;
+        }
+    }
+
+    /// Length-`2n` cyclic DFT over `Z_{Q_STREAM}` with primitive `2n`-th root `psi`:
+    /// `out[e] = sum_{i=0}^{2n-1} a[i] * psi^(e * i) mod Q_STREAM`.
+    fn dft2n(&self, a: &mut [u64]) {
+        let l = 2 * self.n;
+        debug_assert_eq!(a.len(), l);
+        let mut j = 0usize;
+        for i in 1..l {
+            let mut bit = l >> 1;
+            while j & bit != 0 {
+                j ^= bit;
+                bit >>= 1;
+            }
+            j ^= bit;
+            if i < j {
+                a.swap(i, j);
+            }
+        }
+        let mut len = 2;
+        while len <= l {
+            let half = len >> 1;
+            let step = l / len;
+            for start in (0..l).step_by(len) {
+                for k in 0..half {
+                    let w = self.psi_2n_pow[k * step];
                     let u = a[start + k];
                     let v = mulq(a[start + k + half], w);
                     a[start + k] = addq(u, v);
@@ -1332,7 +1634,11 @@ impl NativeNttQ {
     }
 }
 
-fn decompose_balanced_q(c: u64, z_bits: u32, ell: usize) -> Vec<u64> {
+/// Balanced base-`2^z_bits` gadget decomposition with release-mode overflow rejection (no `debug_assert!`-only check).
+fn decompose_balanced_q(c: u64, z_bits: u32, ell: usize) -> Result<Vec<u64>, String> {
+    if z_bits == 0 || z_bits >= 60 || ell == 0 {
+        return Err(format!("invalid gadget parameters z_bits={z_bits}, ell={ell}"));
+    }
     let base = 1i64 << z_bits;
     let half = base >> 1;
     let mut v = center_q(c);
@@ -1345,23 +1651,12 @@ fn decompose_balanced_q(c: u64, z_bits: u32, ell: usize) -> Vec<u64> {
         digits.push(res_q(d as i128));
         v = (v - d) >> z_bits;
     }
-    debug_assert_eq!(v, 0);
-    digits
-}
-
-fn mul_monomial_add(dst: &mut [u64], src: &[u64], exp: usize) {
-    let n = dst.len();
-    let e = exp % (2 * n);
-    let flip = e >= n;
-    let shift = e % n;
-    for (i, &c) in src.iter().enumerate() {
-        if c == 0 {
-            continue;
-        }
-        let pos = i + shift;
-        let (idx, neg) = if pos >= n { (pos - n, !flip) } else { (pos, flip) };
-        dst[idx] = if neg { subq(dst[idx], c) } else { addq(dst[idx], c) };
+    if v != 0 {
+        return Err(format!(
+            "decompose_balanced_q residual {v} != 0 (c={c}, z_bits={z_bits}, ell={ell}): gadget does not cover Q_STREAM"
+        ));
     }
+    Ok(digits)
 }
 
 fn inv5_powers(n: usize) -> Vec<usize> {
@@ -1386,48 +1681,126 @@ fn inv5_powers(n: usize) -> Vec<usize> {
     out
 }
 
-/// Split-Key Single-`ksk` Multi-`A_r` batched `StreamReinsPIRe` backend over the 58-bit Proth prime `Q_STREAM`.
+/// Adversarial server tamper scenarios used to verify pre-decrypt `DirectStreamSketch` rejection (`sk_reads == 0`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StreamTamperMode {
+    #[default]
+    None,
+    /// Shift `b_star[0]` by `+1` (server scan corruption).
+    BStarPlusOne,
+    /// Shift BOTH `b_star[0]` and `m_mask[0]` by `Delta * bias` (bypasses any check trusting server's `m_mask`!).
+    BStarAndMaskBias(i64),
+    /// Malicious 1-query decryption oracle: returns `a1 = 1, a2 = 0, b_star = 0, m_mask = 0`.
+    OracleA1OneZeroRest,
+    /// Corrupt `a2[0]` while keeping `b_star` and `a1` valid.
+    CorruptA2,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StreamSchedule {
+    delta_bits: u32,
+    total_noise_bound: u64,
+    plane_x_max: u128,
+    plane_bits: u32,
+}
+
+/// Split-Key Single-`ksk` Multi-`A_r` batched `StreamReinsPIRe` backend over the 58-bit Proth prime `Q_STREAM`
+/// with **oblivious `Q_STREAM -> M61` MPC phase rounding** and full **`DirectStreamSketch` `(b_star, m_mask, a1, a2)`**
+/// pre-decrypt verification.
 ///
-/// - 3 custodians hold additive shares `(s_0, s_1, s_2)` of ONE RLWE secret `s` with ONE Galois key `ksk`;
-/// - Each microbatch row `r` uses fresh independent public `A_r` (zero shared-`A` leakage);
-/// - Encryption is split-key linear on custodian shares `u_p` (ZERO `open_raw` on `x`!);
-/// - Untrusted GPU packs all `B * N` flat `(row, col)` slots into `ceil(B * N / n)` blocks under the single `ksk`;
-/// - Pre-decrypt 2-probe private Freivalds gate rejects tampered responses strictly before any secret share access;
-/// - Okada-Takagi masked serverless joint decryption recovers `M61` shares of `X * W_int` without opening `y`!
+/// Security invariants:
+/// - **Zero cleartext phase or mask opening:** NEVER opens `z_masked` or `y + m` in clear. Each custodian `p`
+///   computes local additive share `z_p in Z_{Q_STREAM}` of `Delta * y_q + e_total`, lifts `(z_0, z_1, z_2)`
+///   directly into `M61` shares via [`MpcCtx::convert_q_stream_to_m61`], and rounds obliviously with `ctx.trunc`.
+///   Zero smudge noise required, zero RLWE noise leaked, zero plaintext bits leaked.
+/// - **Zero decryption oracle:** Strictly BEFORE touching `secret_hat_shares`, verifies exact `(a1, a2)` against
+///   the public `c1`-only Horner chains AND verifies `b_star` via 2-probe private `DirectStreamSketch` adjoint
+///   `<rho, b*> == <rho, B_in W> + <H'^T rho, ksk_b>` (never trusting the server's `m_mask`).
+/// - **Verified noise floor + balanced-radix slicing:** Enforces `StreamParams::packing_noise_bound` (`delta_bits >= 25`
+///   at `n = 2048` / `>= 26` at `n = 4096`), uses full `CBD(20)` (`STREAM_CBD_ETA`) for `ksk` and `CBD(7)` per
+///   custodian (`CBD(21)` sum), slices wide `g128` (`lq <= 127`) inputs into exact balanced-radix planes, and
+///   derives `A_r` via collision-free BLAKE3-256 keyed XOF over `(crs, session_nonce, params, call_seq, plane, tag, r, blk)`.
 pub struct SingleKskMultiAStreamTrainBackend {
     pub params: StreamParams,
     ntt: NativeNttQ,
     crs: Digest,
+    session_nonce: [u8; 32],
     /// 3-party additive NTT shares of `s` and `tau_{-1}(s)` (sum_p s_p == s mod Q_STREAM).
     secret_hat_shares: [Vec<u64>; 3],
     secret_neg1_hat_shares: [Vec<u64>; 3],
-    /// Single Galois key `ksk`: public `a_l` and secret-masked `b_l = -a_l s + e_l + g_l tau_5(s)`.
+    /// Custodians' own uploaded `ksk_b` polynomials (`b_l = -a_l s + e_l + g_l tau_5(s)`), read by the
+    /// pre-decrypt `DirectStreamSketch` verifier without ever accessing `secret_hat_shares`.
+    ksk_b_raw: Vec<Vec<u64>>,
+    /// Single Galois key `ksk`: public `a_l` and uploaded `b_l` in NTT domain.
     ksk_a_plus_hat: Vec<Vec<u64>>,
     ksk_b_plus_hat: Vec<Vec<u64>>,
     ksk_a_minus_hat: Vec<Vec<u64>>,
     ksk_b_minus_hat: Vec<Vec<u64>>,
     call_seq: u64,
-    rng: DetRng,
+    party_rngs: [DetRng; 3],
+    verifier_rng: DetRng,
     pub inject_tamper_next: bool,
+    pub inject_tamper_mode: StreamTamperMode,
+    pub last_delta_bits: u32,
+    pub last_num_planes: usize,
+    pub last_noise_bound: u64,
     pub stats: PublicBackendStats,
 }
 
+impl Drop for SingleKskMultiAStreamTrainBackend {
+    fn drop(&mut self) {
+        self.session_nonce.zeroize();
+        for s in &mut self.secret_hat_shares {
+            s.zeroize();
+        }
+        for s in &mut self.secret_neg1_hat_shares {
+            s.zeroize();
+        }
+    }
+}
+
 impl SingleKskMultiAStreamTrainBackend {
+    /// Deterministic CSPRNG-seeded backend for reproducible tests.
     pub fn new(params: StreamParams, seed: u64) -> Self {
+        let mut h = blake3::Hasher::new_derive_key("bonsai-lora/stream-backend/test-seed/v2");
+        h.update(&seed.to_le_bytes());
+        let session_key = *h.finalize().as_bytes();
+        let session_nonce = *blake3::keyed_hash(&session_key, b"bonsai-lora/stream-backend/nonce/v2").as_bytes();
+        Self::new_with_session_nonce(params, session_key, session_nonce)
+    }
+
+    /// Ephemeral OS-entropy backend (`getrandom`) generating a fresh 256-bit key & `session_nonce` per session.
+    pub fn new_ephemeral(params: StreamParams) -> Result<Self, String> {
+        let mut session_key = [0u8; 32];
+        let mut session_nonce = [0u8; 32];
+        getrandom::getrandom(&mut session_key).map_err(|e| format!("getrandom key failed: {e}"))?;
+        getrandom::getrandom(&mut session_nonce).map_err(|e| format!("getrandom nonce failed: {e}"))?;
+        Ok(Self::new_with_session_nonce(params, session_key, session_nonce))
+    }
+
+    /// Construct with explicit 256-bit `session_key` and unique `session_nonce` (never reuse across restarts!).
+    pub fn new_with_session_nonce(params: StreamParams, session_key: [u8; 32], session_nonce: [u8; 32]) -> Self {
         assert!(params.executable(), "StreamParams must use 58-bit Q_STREAM");
         let n = params.n;
         let ntt = NativeNttQ::new(n);
-        let mut rng = DetRng::new(seed);
+        let master = DetRng::from_key(session_key);
+        let mut keygen_rng = master.derive_substream(b"bonsai-lora/stream/keygen/v2");
+        let party_rngs = [
+            master.derive_substream(b"bonsai-lora/stream/party-0/v2"),
+            master.derive_substream(b"bonsai-lora/stream/party-1/v2"),
+            master.derive_substream(b"bonsai-lora/stream/party-2/v2"),
+        ];
+        let verifier_rng = master.derive_substream(b"bonsai-lora/stream/verifier/v2");
+
         let mut crs = [0u8; 32];
-        for chunk in crs.chunks_exact_mut(8) {
-            chunk.copy_from_slice(&rng.next_u64().to_le_bytes());
-        }
-        // Single ternary RLWE secret s split into 3 additive Q_STREAM custodian shares s_0 + s_1 + s_2 = s.
-        let secret_q: Vec<u64> = (0..n).map(|_| res_q((rng.next_u64() % 3) as i128 - 1)).collect();
+        keygen_rng.fill_bytes(&mut crs);
+
+        // Single ternary RLWE secret s split into 3 unbiased additive Q_STREAM custodian shares.
+        let secret_q: Vec<u64> = (0..n).map(|_| res_q(keygen_rng.below(3) as i128 - 1)).collect();
         let mut s_shares = [vec![0u64; n], vec![0u64; n], vec![0u64; n]];
         for c in 0..n {
-            let a = rng.next_u64() % Q_STREAM;
-            let b = rng.next_u64() % Q_STREAM;
+            let a = keygen_rng.below(Q_STREAM);
+            let b = keygen_rng.below(Q_STREAM);
             s_shares[0][c] = a;
             s_shares[1][c] = b;
             s_shares[2][c] = subq(subq(secret_q[c], a), b);
@@ -1436,7 +1809,7 @@ impl SingleKskMultiAStreamTrainBackend {
         let secret_neg1_hat_shares: [Vec<u64>; 3] =
             std::array::from_fn(|p| ntt.fwd_negacyclic(&tau(2 * n - 1, &s_shares[p])));
 
-        // Single Galois key ksk = (a_l, b_l)
+        // Single Galois key ksk = (a_l, b_l) with full CBD(STREAM_CBD_ETA = 20) lattice error distribution!
         let secret_t5 = tau(5, &secret_q);
         let ksk_a = expand_ksk_a(&crs, &params);
         let step = 1u64 << params.z_bits;
@@ -1446,7 +1819,7 @@ impl SingleKskMultiAStreamTrainBackend {
             let as_prod = ntt.mul_poly(&ksk_a[l], &secret_q);
             let mut b_l = vec![0u64; n];
             for c in 0..n {
-                let e = Self::sample_cbd(&mut rng);
+                let e = Self::sample_cbd_eta(&mut keygen_rng, STREAM_CBD_ETA);
                 b_l[c] = addq(addq(negq(as_prod[c]), res_q(e as i128)), mulq(g, secret_t5[c]));
             }
             ksk_b.push(b_l);
@@ -1465,33 +1838,177 @@ impl SingleKskMultiAStreamTrainBackend {
             params,
             ntt,
             crs,
+            session_nonce,
             secret_hat_shares,
             secret_neg1_hat_shares,
+            ksk_b_raw: ksk_b,
             ksk_a_plus_hat,
             ksk_b_plus_hat,
             ksk_a_minus_hat,
             ksk_b_minus_hat,
             call_seq: 0,
-            rng,
+            party_rngs,
+            verifier_rng,
             inject_tamper_next: false,
+            inject_tamper_mode: StreamTamperMode::None,
+            last_delta_bits: 0,
+            last_num_planes: 0,
+            last_noise_bound: 0,
             stats,
         }
     }
 
+    /// Exact centered binomial sample `CBD(eta)` (`var = eta / 2`, works for arbitrary `eta`, e.g., `256`).
     #[inline]
-    fn sample_cbd(rng: &mut DetRng) -> i64 {
-        let bits = rng.next_u64();
-        let a = (bits & ((1u64 << 10) - 1)).count_ones() as i64;
-        let b = ((bits >> 10) & ((1u64 << 10) - 1)).count_ones() as i64;
-        a - b
+    fn sample_cbd_eta(rng: &mut DetRng, eta: u32) -> i64 {
+        let mut acc = 0i64;
+        let mut rem = eta;
+        while rem >= 64 {
+            let a = rng.next_u64();
+            let b = rng.next_u64();
+            acc += a.count_ones() as i64 - b.count_ones() as i64;
+            rem -= 64;
+        }
+        if rem > 0 {
+            let mask = (1u64 << rem) - 1;
+            let x = rng.next_u64();
+            if rem <= 32 {
+                acc += (x & mask).count_ones() as i64 - ((x >> rem) & mask).count_ones() as i64;
+            } else {
+                let y = rng.next_u64();
+                acc += (x & mask).count_ones() as i64 - (y & mask).count_ones() as i64;
+            }
+        }
+        acc
     }
 
-    /// Core split-key server+verify+masked-decrypt pass over 3-party `Q_STREAM` additive shares `x_q_shares`.
+    /// Collision-free cryptographic derivation of public block polynomial `A_{call_seq, plane, tag, row, blk}`
+    /// via BLAKE3-256 keyed XOF with unbiased `Q_STREAM` rejection sampling.
+    pub fn expand_a_block_train(
+        &self,
+        call_seq: u64,
+        plane_idx: u32,
+        tag: u64,
+        row_idx: u64,
+        blk: u64,
+    ) -> Vec<u64> {
+        let mut h = blake3::Hasher::new_keyed(&self.crs);
+        h.update(b"bonsai-lora/stream-reinspire/a-block/v2");
+        h.update(&self.session_nonce);
+        h.update(&(self.params.n as u64).to_le_bytes());
+        h.update(&self.params.q_bits.to_le_bytes());
+        h.update(&self.params.z_bits.to_le_bytes());
+        h.update(&(self.params.ell as u64).to_le_bytes());
+        h.update(&call_seq.to_le_bytes());
+        h.update(&plane_idx.to_le_bytes());
+        h.update(&tag.to_le_bytes());
+        h.update(&row_idx.to_le_bytes());
+        h.update(&blk.to_le_bytes());
+        let mut st = DetRng::from_key(*h.finalize().as_bytes());
+        (0..self.params.n).map(|_| st.below(Q_STREAM)).collect()
+    }
+
+    /// Derive verified `delta_bits` (strictly above `packing_noise_bound + tau_scan`) and exact
+    /// balanced-radix plane width `plane_bits`, returning `Err` if parameters cannot achieve `0%` bit-flips.
+    fn derive_stream_schedule(
+        &self,
+        w_int: &[i32],
+        b: usize,
+        k: usize,
+        n_cols: usize,
+    ) -> Result<StreamSchedule, String> {
+        if b == 0 || k == 0 || n_cols == 0 {
+            return Err("SingleKskMultiAStreamTrainBackend: empty shape".into());
+        }
+        let entries = b.checked_mul(n_cols).ok_or("entries overflow")?;
+        let mut col_l1_max = 0u128;
+        let mut col_l2sq_max = 0u128;
+        let mut w_max = 0u64;
+        for j in 0..n_cols {
+            let mut l1 = 0u128;
+            let mut l2 = 0u128;
+            for c in 0..k {
+                let aw = (w_int[c * n_cols + j] as i128).unsigned_abs();
+                l1 += aw;
+                l2 += aw * aw;
+                if aw as u64 > w_max {
+                    w_max = aw as u64;
+                }
+            }
+            col_l1_max = col_l1_max.max(l1);
+            col_l2sq_max = col_l2sq_max.max(l2);
+        }
+        col_l1_max = col_l1_max.max(1);
+
+        let tau_pack = self.params.packing_noise_bound(entries);
+        // 3 additive custodians with CBD(7) each sum to CBD(21) (var = 10.5, max abs = 21).
+        let eta_scan = (3 * PARTY_QUERY_CBD_ETA) as f64;
+        let tau_scan = bernstein_tau(
+            eta_scan / 2.0,
+            col_l2sq_max as f64,
+            eta_scan * (w_max as f64),
+            -66.0 - (entries.max(1) as f64).log2(),
+        );
+        let total_noise = (tau_pack + tau_scan + 2.0).ceil() as u64;
+
+        let mut chosen_delta_bits: Option<u32> = None;
+        for db in 4..=STREAM_PROTH_MAX_DELTA_BITS {
+            let delta = 1u64 << db;
+            if Q_STREAM % delta == 1 && (total_noise as u128) < (delta as u128 / 2) {
+                chosen_delta_bits = Some(db);
+                break;
+            }
+        }
+        let delta_bits = chosen_delta_bits.ok_or_else(|| {
+            format!(
+                "SingleKskMultiAStreamTrainBackend: total noise bound {total_noise} exceeds Proth max Delta/2 = 2^{} (n={}, K={}, N={})",
+                STREAM_PROTH_MAX_DELTA_BITS - 1,
+                self.params.n,
+                k,
+                n_cols
+            )
+        })?;
+
+        let half_q = (Q_STREAM / 2) as u128;
+        let delta = 1u128 << delta_bits;
+        let slack = half_q
+            .checked_sub(delta / 2 + total_noise as u128)
+            .ok_or("Q_STREAM noise exceeds half-modulus")?;
+        let msg_abs_max = (slack / delta).saturating_sub(1);
+        if msg_abs_max < 2 {
+            return Err(format!(
+                "SingleKskMultiAStreamTrainBackend: message headroom {msg_abs_max} exhausted at delta_bits={delta_bits}"
+            ));
+        }
+
+        let plane_x_max = msg_abs_max / col_l1_max;
+        if plane_x_max < 2 {
+            return Err(format!(
+                "SingleKskMultiAStreamTrainBackend: column L1 norm {col_l1_max} exceeds plane capacity msg_abs_max={msg_abs_max} at delta_bits={delta_bits}"
+            ));
+        }
+        // Choose balanced-radix bit width plane_bits >= 2 such that |digit| <= 2^(plane_bits - 1) <= plane_x_max.
+        let plane_bits = (128 - plane_x_max.leading_zeros()).clamp(2, 30);
+        debug_assert!((1u128 << (plane_bits - 1)) <= plane_x_max);
+
+        Ok(StreamSchedule {
+            delta_bits,
+            total_noise_bound: total_noise,
+            plane_x_max,
+            plane_bits,
+        })
+    }
+
+    /// Core split-key encrypt -> server scan -> Single-`ksk` packing -> **Full `DirectStreamSketch` + `(a1, a2)`
+    /// pre-decrypt verification** over 3-party `Q_STREAM` additive shares `x_q_shares`.
     ///
-    /// Returns `(b_star_blocks, a1_blocks, a2_blocks, delta_bits)` after pre-decrypt Freivalds succeeds.
+    /// Strictly BEFORE returning `(b_stars, a1s, a2s)` (and strictly before ANY read of `secret_hat_shares`
+    /// for decryption), verifies BOTH `(a1, a2)` against the public `c1`-only Horner chains AND `b_star` via
+    /// 2 private `F_{Q_STREAM}` probes against `(B_in * W_int, H'^T * ksk_b)` without trusting server `m_mask`.
     fn run_split_key_packing(
         &mut self,
         tag: u64,
+        plane_idx: u32,
         x_q_shares: &[Vec<u64>; 3],
         w_int: &[i32],
         b: usize,
@@ -1500,6 +2017,7 @@ impl SingleKskMultiAStreamTrainBackend {
         delta_bits: u32,
     ) -> Result<(Vec<Vec<u64>>, Vec<Vec<u64>>, Vec<Vec<u64>>), String> {
         let n = self.params.n;
+        let two_n = 2 * n;
         let k_blocks = k.div_ceil(n);
         let delta = 1u64 << delta_bits;
         if delta_bits > STREAM_PROTH_MAX_DELTA_BITS || Q_STREAM % delta != 1 {
@@ -1507,15 +2025,15 @@ impl SingleKskMultiAStreamTrainBackend {
         }
 
         // 1. Split-key encryption: each custodian p computes B_{in,p}^(r) = -s_p * A_r + e_{p,r} + Delta * u_p
-        //    strictly on its own shares (ZERO cleartext x!), then sums into the RLWE query B_in^(r).
-        self.call_seq += 1;
+        //    using its OWN independent CSPRNG stream and collision-free BLAKE3 A_r derivation (ZERO cleartext x!).
+        self.call_seq = self.call_seq.checked_add(1).ok_or("call_seq overflow")?;
+        let call_seq = self.call_seq;
         let mut a_rows_hat: Vec<Vec<Vec<u64>>> = Vec::with_capacity(b);
         let mut b_in = vec![0u64; b * k];
         for r in 0..b {
-            let row_layer = (self.call_seq << 32) ^ (tag << 12) ^ (r as u64);
             let mut row_a_hat = Vec::with_capacity(k_blocks);
             for blk in 0..k_blocks {
-                let a_poly = expand_a_block(&self.crs, &self.params, row_layer, blk);
+                let a_poly = self.expand_a_block_train(call_seq, plane_idx, tag, r as u64, blk as u64);
                 let a_hat = self.ntt.fwd_negacyclic(&a_poly);
                 for p in 0..3 {
                     let sa_p = self.ntt.mul_specs(&a_hat, &self.secret_hat_shares[p]);
@@ -1524,7 +2042,7 @@ impl SingleKskMultiAStreamTrainBackend {
                         if col >= k {
                             break;
                         }
-                        let e_p = Self::sample_cbd(&mut self.rng);
+                        let e_p = Self::sample_cbd_eta(&mut self.party_rngs[p], PARTY_QUERY_CBD_ETA);
                         let msg_p = mulq(x_q_shares[p][r * k + col], delta);
                         let share_ct = addq(addq(negq(sa_p[c]), res_q(e_p as i128)), msg_p);
                         b_in[r * k + col] = addq(b_in[r * k + col], share_ct);
@@ -1586,7 +2104,13 @@ impl SingleKskMultiAStreamTrainBackend {
         let inv5 = inv5_powers(n);
         let m_chain = n / 2;
         let n_inv = powq(n as u64, Q_STREAM - 2);
-        let tamper_now = std::mem::take(&mut self.inject_tamper_next);
+        let tamper_mode = if self.inject_tamper_mode != StreamTamperMode::None {
+            std::mem::take(&mut self.inject_tamper_mode)
+        } else if std::mem::take(&mut self.inject_tamper_next) {
+            StreamTamperMode::BStarPlusOne
+        } else {
+            StreamTamperMode::None
+        };
 
         let mut b_stars = Vec::with_capacity(num_pack_blocks);
         let mut a1s = Vec::with_capacity(num_pack_blocks);
@@ -1597,69 +2121,80 @@ impl SingleKskMultiAStreamTrainBackend {
             let slot_end = (slot_start + n).min(total_outputs);
             let slot_count = slot_end - slot_start;
 
-            let mut f_prime = vec![vec![0u64; n]; slot_count];
+            // Fast native-Q_STREAM O(n^2 log n) chain_inputs via length-2n DFT in the NTT domain!
+            let mut f_hat = vec![vec![0u64; n]; slot_count];
             for i in 0..slot_count {
                 let flat = slot_start + i;
                 let r = flat / n_cols;
                 let j = flat % n_cols;
-                let mut sum_hat = vec![0u64; n];
+                let dst = &mut f_hat[i];
                 for blk in 0..k_blocks {
+                    let ah = &a_rows_hat[r][blk];
+                    let wh = &w_hat[blk][j];
                     for s in 0..n {
-                        sum_hat[s] = addq(sum_hat[s], mulq(a_rows_hat[r][blk][s], w_hat[blk][j][s]));
+                        dst[s] = addq(dst[s], mulq(ah[s], wh[s]));
                     }
                 }
-                let mut f = self.ntt.inv_negacyclic(&sum_hat);
-                for c in &mut f {
-                    *c = mulq(*c, n_inv);
+                for v in dst.iter_mut() {
+                    *v = mulq(*v, n_inv);
                 }
-                f_prime[i] = f;
             }
 
-            let mut w_plus = vec![vec![0u64; n]; m_chain];
-            let mut w_minus = vec![vec![0u64; n]; m_chain];
-            for i in 0..slot_count {
-                let f_neg = tau(2 * n - 1, &f_prime[i]);
+            let mut wp_hat = vec![vec![0u64; n]; m_chain];
+            let mut wm_hat = vec![vec![0u64; n]; m_chain];
+            let mut dft_buf = vec![0u64; two_n];
+            for r in 0..n {
+                for i in 0..slot_count {
+                    dft_buf[i] = f_hat[i][r];
+                }
+                dft_buf[slot_count..].fill(0);
+                self.ntt.dft2n(&mut dft_buf);
+                let u = 2 * r + 1;
                 for k_step in 0..m_chain {
-                    let exp = (i * inv5[k_step]) % (2 * n);
-                    mul_monomial_add(&mut w_plus[k_step], &f_prime[i], exp);
-                    mul_monomial_add(&mut w_minus[k_step], &f_neg, exp);
+                    let e = (u * inv5[k_step]) % two_n;
+                    wp_hat[k_step][r] = dft_buf[e];
+                    wm_hat[k_step][n - 1 - r] = dft_buf[(two_n - e) % two_n];
                 }
             }
+            let w_plus: Vec<Vec<u64>> = wp_hat.iter().map(|h| self.ntt.inv_negacyclic(h)).collect();
+            let w_minus: Vec<Vec<u64>> = wm_hat.iter().map(|h| self.ntt.inv_negacyclic(h)).collect();
 
-            let run_single_ksk_chain = |w_k: &[Vec<u64>], a_hats: &[Vec<u64>], b_hats: &[Vec<u64>]| -> (Vec<u64>, Vec<u64>) {
-                let mut c0 = vec![0u64; n];
-                let mut c1 = vec![0u64; n];
-                for k_step in (0..m_chain).rev() {
-                    let c0p = tau(5, &c0);
-                    let c1p = tau(5, &c1);
-                    let mut d_polys = vec![vec![0u64; n]; self.params.ell];
-                    for coeff_idx in 0..n {
-                        let digs = decompose_balanced_q(c1p[coeff_idx], self.params.z_bits, self.params.ell);
+            // Untrusted server computes (c0_plus, a1) and (c0_minus, a2).
+            let run_server_chain =
+                |w_k: &[Vec<u64>], a_hats: &[Vec<u64>], b_hats: &[Vec<u64>]| -> Result<(Vec<u64>, Vec<u64>), String> {
+                    let mut c0 = vec![0u64; n];
+                    let mut c1 = vec![0u64; n];
+                    for k_step in (0..m_chain).rev() {
+                        let c0p = tau(5, &c0);
+                        let c1p = tau(5, &c1);
+                        let mut d_polys = vec![vec![0u64; n]; self.params.ell];
+                        for coeff_idx in 0..n {
+                            let digs = decompose_balanced_q(c1p[coeff_idx], self.params.z_bits, self.params.ell)?;
+                            for l in 0..self.params.ell {
+                                d_polys[l][coeff_idx] = digs[l];
+                            }
+                        }
+                        let mut acc_a_hat = vec![0u64; n];
+                        let mut acc_b_hat = vec![0u64; n];
                         for l in 0..self.params.ell {
-                            d_polys[l][coeff_idx] = digs[l];
+                            let d_hat = self.ntt.fwd_negacyclic(&d_polys[l]);
+                            for s in 0..n {
+                                acc_a_hat[s] = addq(acc_a_hat[s], mulq(d_hat[s], a_hats[l][s]));
+                                acc_b_hat[s] = addq(acc_b_hat[s], mulq(d_hat[s], b_hats[l][s]));
+                            }
+                        }
+                        let sw_a = self.ntt.inv_negacyclic(&acc_a_hat);
+                        let sw_b = self.ntt.inv_negacyclic(&acc_b_hat);
+                        for c in 0..n {
+                            c0[c] = addq(c0p[c], sw_b[c]);
+                            c1[c] = addq(w_k[k_step][c], sw_a[c]);
                         }
                     }
-                    let mut acc_a_hat = vec![0u64; n];
-                    let mut acc_b_hat = vec![0u64; n];
-                    for l in 0..self.params.ell {
-                        let d_hat = self.ntt.fwd_negacyclic(&d_polys[l]);
-                        for s in 0..n {
-                            acc_a_hat[s] = addq(acc_a_hat[s], mulq(d_hat[s], a_hats[l][s]));
-                            acc_b_hat[s] = addq(acc_b_hat[s], mulq(d_hat[s], b_hats[l][s]));
-                        }
-                    }
-                    let sw_a = self.ntt.inv_negacyclic(&acc_a_hat);
-                    let sw_b = self.ntt.inv_negacyclic(&acc_b_hat);
-                    for c in 0..n {
-                        c0[c] = addq(c0p[c], sw_b[c]);
-                        c1[c] = addq(w_k[k_step][c], sw_a[c]);
-                    }
-                }
-                (c0, c1)
-            };
+                    Ok((c0, c1))
+                };
 
-            let (c0_plus, a1) = run_single_ksk_chain(&w_plus, &self.ksk_a_plus_hat, &self.ksk_b_plus_hat);
-            let (c0_minus, a2) = run_single_ksk_chain(&w_minus, &self.ksk_a_minus_hat, &self.ksk_b_minus_hat);
+            let (c0_plus, mut a1) = run_server_chain(&w_plus, &self.ksk_a_plus_hat, &self.ksk_b_plus_hat)?;
+            let (c0_minus, mut a2) = run_server_chain(&w_minus, &self.ksk_a_minus_hat, &self.ksk_b_minus_hat)?;
             self.stats.horner_chains += 1;
 
             let mut m_mask = vec![0u64; n];
@@ -1669,26 +2204,111 @@ impl SingleKskMultiAStreamTrainBackend {
                 let y_i = if i < slot_count { y_scan[slot_start + i] } else { 0 };
                 b_star[i] = addq(y_i, m_mask[i]);
             }
-            if tamper_now && pblk == 0 {
-                b_star[0] = addq(b_star[0], 1);
+
+            if pblk == 0 {
+                match tamper_mode {
+                    StreamTamperMode::None => {}
+                    StreamTamperMode::BStarPlusOne => {
+                        b_star[0] = addq(b_star[0], 1);
+                    }
+                    StreamTamperMode::BStarAndMaskBias(bias) => {
+                        let shift = res_q((bias as i128) * (delta as i128));
+                        b_star[0] = addq(b_star[0], shift);
+                        m_mask[0] = addq(m_mask[0], shift);
+                    }
+                    StreamTamperMode::OracleA1OneZeroRest => {
+                        a1.fill(0);
+                        a1[0] = 1;
+                        a2.fill(0);
+                        b_star.fill(0);
+                        m_mask.fill(0);
+                    }
+                    StreamTamperMode::CorruptA2 => {
+                        a2[0] = addq(a2[0], 1);
+                    }
+                }
             }
 
-            // 4. Pre-decrypt 2-probe private Freivalds gate strictly BEFORE any secret share access!
-            for _probe in 0..2 {
-                let mut rho_vec = vec![0u64; n];
-                for v in &mut rho_vec {
-                    *v = loop {
-                        let cand = self.rng.next_u64() & STREAM_M58;
-                        if cand < Q_STREAM {
-                            break cand;
+            // 4. Pre-decrypt DirectStreamSketch + exact (a1, a2) verification STRICTLY BEFORE any sk access!
+            //    Never trusts server's `m_mask`: verifies BOTH `(a1, a2)` against the public c1-only Horner
+            //    chains AND `<rho_t, b*> == <rho_t, B_in W> + <H'^T rho_t, ksk_b>` for 2 fresh private probes!
+            if b_star.len() != n
+                || a1.len() != n
+                || a2.len() != n
+                || b_star.iter().chain(&a1).chain(&a2).any(|&v| v >= Q_STREAM)
+            {
+                self.stats.stream_tamper_rejected += 1;
+                return Err("SingleKskMultiAStreamTrainBackend: malformed response shape or non-canonical residue".into());
+            }
+
+            let rhos: [Vec<u64>; 2] =
+                std::array::from_fn(|_| (0..n).map(|_| self.verifier_rng.below(Q_STREAM)).collect());
+            let rho_hats: [Vec<u64>; 2] = std::array::from_fn(|t| self.ntt.fwd_negacyclic(&rhos[t]));
+            let mut c_probe_hat = vec![vec![vec![0u64; n]; self.params.ell]; 2];
+
+            // Public c1-only verifier chain: derives exact expected (a1, a2) AND NTT-domain H'^T rho_t!
+            let mut verify_public_chain = |w_k: &[Vec<u64>], a_hats: &[Vec<u64>], is_plus: bool| -> Result<Vec<u64>, String> {
+                let mut c1 = vec![0u64; n];
+                for k_step in (0..m_chain).rev() {
+                    let c1p = tau(5, &c1);
+                    let mut d_polys = vec![vec![0u64; n]; self.params.ell];
+                    for coeff_idx in 0..n {
+                        let digs = decompose_balanced_q(c1p[coeff_idx], self.params.z_bits, self.params.ell)?;
+                        for l in 0..self.params.ell {
+                            d_polys[l][coeff_idx] = digs[l];
                         }
-                    };
+                    }
+                    let mut acc_a_hat = vec![0u64; n];
+                    let hk_k = inv5[k_step];
+                    for l in 0..self.params.ell {
+                        let d_hat = self.ntt.fwd_negacyclic(&d_polys[l]);
+                        for s in 0..n {
+                            acc_a_hat[s] = addq(acc_a_hat[s], mulq(d_hat[s], a_hats[l][s]));
+                        }
+                        if is_plus {
+                            for s in 0..n {
+                                let r_idx = (((2 * s + 1) * hk_k) % two_n) >> 1;
+                                let d_conj = d_hat[n - 1 - s];
+                                for t in 0..2 {
+                                    c_probe_hat[t][l][s] =
+                                        addq(c_probe_hat[t][l][s], mulq(rho_hats[t][r_idx], d_conj));
+                                }
+                            }
+                        } else {
+                            for s in 0..n {
+                                let r_idx = (((2 * (n - 1 - s) + 1) * hk_k) % two_n) >> 1;
+                                let d_s = d_hat[s];
+                                for t in 0..2 {
+                                    c_probe_hat[t][l][s] =
+                                        addq(c_probe_hat[t][l][s], mulq(rho_hats[t][r_idx], d_s));
+                                }
+                            }
+                        }
+                    }
+                    let sw_a = self.ntt.inv_negacyclic(&acc_a_hat);
+                    for c in 0..n {
+                        c1[c] = addq(w_k[k_step][c], sw_a[c]);
+                    }
                 }
+                Ok(c1)
+            };
+
+            let expected_a1 = verify_public_chain(&w_plus, &self.ksk_a_plus_hat, true)?;
+            let expected_a2 = verify_public_chain(&w_minus, &self.ksk_a_minus_hat, false)?;
+            if a1 != expected_a1 || a2 != expected_a2 {
+                self.stats.stream_tamper_rejected += 1;
+                return Err(
+                    "SingleKskMultiAStreamTrainBackend: pre-decrypt check rejected tampered (a1, a2) packing polynomials"
+                        .into(),
+                );
+            }
+
+            // Verify 2-probe DirectStreamSketch relation <rho_t, b*> == <rho_t, B_in W> + <H'^T rho_t, ksk_b>
+            for t in 0..2 {
+                let rho_vec = &rhos[t];
                 let mut lhs = 0u64;
-                let mut mask_dot = 0u64;
                 for i in 0..n {
                     lhs = addq(lhs, mulq(rho_vec[i], b_star[i]));
-                    mask_dot = addq(mask_dot, mulq(rho_vec[i], m_mask[i]));
                 }
                 let mut scan_dot = 0u64;
                 let r_start = slot_start / n_cols;
@@ -1717,12 +2337,25 @@ impl SingleKskMultiAStreamTrainBackend {
                         scan_dot = addq(scan_dot, mulq(b_in[r * k + c], wr));
                     }
                 }
-                let rhs = addq(scan_dot, mask_dot);
+                let mut pack_dot = 0u64;
+                for l in 0..self.params.ell {
+                    let c_poly = self.ntt.inv_negacyclic(&c_probe_hat[t][l]);
+                    let ksk_l = &self.ksk_b_raw[l];
+                    for i in 0..n {
+                        pack_dot = addq(pack_dot, mulq(c_poly[i], ksk_l[i]));
+                    }
+                }
+                let rhs = addq(scan_dot, pack_dot);
                 if lhs != rhs {
                     self.stats.stream_tamper_rejected += 1;
-                    return Err("SingleKskMultiAStreamTrainBackend: pre-decrypt Freivalds check rejected tampered response".into());
+                    return Err(
+                        "SingleKskMultiAStreamTrainBackend: pre-decrypt DirectStreamSketch rejected tampered b_star / m_mask"
+                            .into(),
+                    );
                 }
             }
+            let _ = m_mask; // Explicitly unused by verifier (never trusted!)
+
             b_stars.push(b_star);
             a1s.push(a1);
             a2s.push(a2);
@@ -1732,8 +2365,8 @@ impl SingleKskMultiAStreamTrainBackend {
         Ok((b_stars, a1s, a2s))
     }
 
-    /// Direct signed-integer Single-`ksk` Multi-`A_r` test entry point (shares `x_int` into 3 additive `Q_STREAM`
-    /// shares, runs split-key RLWE + packing + Freivalds + joint decrypt).
+    /// Direct signed-integer Single-`ksk` Multi-`A_r` test entry point with verified `delta_bits` noise floor,
+    /// automatic balanced-radix multi-plane slicing, exact rejection-sampled sharing, and pre-decrypt `DirectStreamSketch`.
     pub fn eval_exact_int_matmul(
         &mut self,
         tag: u64,
@@ -1746,61 +2379,94 @@ impl SingleKskMultiAStreamTrainBackend {
         if x_int.len() != b * k || w_int.len() != k * n_cols {
             return Err("SingleKskMultiAStreamTrainBackend shape mismatch".into());
         }
+        let sched = self.derive_stream_schedule(w_int, b, k, n_cols)?;
+        let delta_bits = sched.delta_bits;
+        let plane_bits = sched.plane_bits;
         let x_max = x_int.iter().map(|v| v.unsigned_abs() as u128).max().unwrap_or(0);
-        let col_l1_max: u128 = (0..n_cols)
-            .map(|j| (0..k).map(|c| (w_int[c * n_cols + j] as i128).unsigned_abs()).sum::<u128>())
-            .max()
-            .unwrap_or(1)
-            .max(1);
-        let msg_bound = (x_max * col_l1_max).max(1);
-        let mut delta_bits = STREAM_PROTH_MAX_DELTA_BITS;
-        while delta_bits > 16 && (2 * msg_bound + 2) * (1u128 << delta_bits) >= (Q_STREAM as u128) {
-            delta_bits -= 1;
+
+        // Slice x_int into exact balanced-radix planes whenever x_max > plane_x_max.
+        let mut planes: Vec<Vec<i64>> = Vec::new();
+        if x_max <= sched.plane_x_max {
+            planes.push(x_int.to_vec());
+        } else {
+            let base = 1i128 << plane_bits;
+            let half = base >> 1;
+            let mut rem: Vec<i128> = x_int.iter().map(|&v| v as i128).collect();
+            loop {
+                let mut digit_plane = Vec::with_capacity(rem.len());
+                let mut any_rem = false;
+                for v in &mut rem {
+                    let hi = (*v + half).div_euclid(base);
+                    let d = *v - hi * base;
+                    digit_plane.push(d as i64);
+                    *v = hi;
+                    if hi != 0 {
+                        any_rem = true;
+                    }
+                }
+                planes.push(digit_plane);
+                if !any_rem {
+                    break;
+                }
+                if planes.len() > 8 {
+                    return Err("SingleKskMultiAStreamTrainBackend: input exceeds 8 balanced-radix planes".into());
+                }
+            }
         }
-        let mut x_q_shares = [vec![0u64; b * k], vec![0u64; b * k], vec![0u64; b * k]];
-        for (i, &v) in x_int.iter().enumerate() {
-            let vq = res_q(v as i128);
-            let a = self.rng.next_u64() % Q_STREAM;
-            let b_s = self.rng.next_u64() % Q_STREAM;
-            x_q_shares[0][i] = a;
-            x_q_shares[1][i] = b_s;
-            x_q_shares[2][i] = subq(subq(vq, a), b_s);
-        }
-        let (b_stars, a1s, a2s) = self.run_split_key_packing(tag, &x_q_shares, w_int, b, k, n_cols, delta_bits)?;
+
+        self.last_delta_bits = delta_bits;
+        self.last_num_planes = planes.len();
+        self.last_noise_bound = sched.total_noise_bound;
 
         let n = self.params.n;
         let total_outputs = b * n_cols;
         let delta = 1u64 << delta_bits;
         let half_delta = (delta >> 1) as i128;
-        let mut out = vec![0i64; total_outputs];
-        for (pblk, ((b_star, a1), a2)) in b_stars.iter().zip(&a1s).zip(&a2s).enumerate() {
-            let slot_start = pblk * n;
-            let slot_end = (slot_start + n).min(total_outputs);
-            let slot_count = slot_end - slot_start;
-            self.stats.stream_sk_reads += 1;
-            let a1_hat = self.ntt.fwd_negacyclic(a1);
-            let a2_hat = self.ntt.fwd_negacyclic(a2);
-            let mut phase = b_star.clone();
-            for p in 0..3 {
-                let p1 = self.ntt.mul_specs(&a1_hat, &self.secret_hat_shares[p]);
-                let p2 = self.ntt.mul_specs(&a2_hat, &self.secret_neg1_hat_shares[p]);
+        let mut out_acc = vec![0i128; total_outputs];
+
+        for (plane_idx, x_plane) in planes.iter().enumerate() {
+            let mut x_q_shares = [vec![0u64; b * k], vec![0u64; b * k], vec![0u64; b * k]];
+            for (i, &v) in x_plane.iter().enumerate() {
+                let vq = res_q(v as i128);
+                let a = self.party_rngs[0].below(Q_STREAM);
+                let b_s = self.party_rngs[1].below(Q_STREAM);
+                x_q_shares[0][i] = a;
+                x_q_shares[1][i] = b_s;
+                x_q_shares[2][i] = subq(subq(vq, a), b_s);
+            }
+            let (b_stars, a1s, a2s) =
+                self.run_split_key_packing(tag, plane_idx as u32, &x_q_shares, w_int, b, k, n_cols, delta_bits)?;
+
+            let shift_plane = (plane_idx as u32) * plane_bits;
+            for (pblk, ((b_star, a1), a2)) in b_stars.iter().zip(&a1s).zip(&a2s).enumerate() {
+                let slot_start = pblk * n;
+                let slot_end = (slot_start + n).min(total_outputs);
+                let slot_count = slot_end - slot_start;
+                self.stats.stream_sk_reads += 1;
+                let a1_hat = self.ntt.fwd_negacyclic(a1);
+                let a2_hat = self.ntt.fwd_negacyclic(a2);
+                let mut phase = b_star.clone();
+                for p in 0..3 {
+                    let p1 = self.ntt.mul_specs(&a1_hat, &self.secret_hat_shares[p]);
+                    let p2 = self.ntt.mul_specs(&a2_hat, &self.secret_neg1_hat_shares[p]);
+                    for i in 0..slot_count {
+                        phase[i] = addq(phase[i], addq(p1[i], p2[i]));
+                    }
+                }
                 for i in 0..slot_count {
-                    phase[i] = addq(phase[i], addq(p1[i], p2[i]));
+                    let cp = center_q(phase[i]) as i128;
+                    let decoded = (cp + half_delta).div_euclid(delta as i128);
+                    out_acc[slot_start + i] += decoded << shift_plane;
                 }
             }
-            for i in 0..slot_count {
-                let cp = center_q(phase[i]) as i128;
-                let decoded = if cp >= 0 { (cp + half_delta) >> delta_bits } else { -((-cp + half_delta) >> delta_bits) };
-                out[slot_start + i] = decoded as i64;
-            }
         }
-        Ok(out)
+        Ok(out_acc.into_iter().map(|v| v as i64).collect())
     }
 }
 
 impl PublicGemmTrainBackend for SingleKskMultiAStreamTrainBackend {
     fn name(&self) -> &'static str {
-        "SingleKskMultiAStreamTrainBackend(Q_STREAM-58b-SplitKey)"
+        "SingleKskMultiAStreamTrainBackend(Q_STREAM-58b-ObliviousMpcRound)"
     }
 
     fn public_gemm_m61(
@@ -1818,88 +2484,115 @@ impl PublicGemmTrainBackend for SingleKskMultiAStreamTrainBackend {
         if x_sh.len() != b * k || w_int.len() != k * n {
             return Err("SingleKskMultiAStreamTrainBackend shape mismatch".into());
         }
-        // 1. Purely PUBLIC shift targeting signed INT14 inputs (`|x_q| < 2^13`, 0 secret bits leaked!).
-        let col_l1_max: u128 = (0..n)
-            .map(|j| (0..k).map(|c| (w_int[c * n + j] as i128).unsigned_abs()).sum::<u128>())
-            .max()
-            .unwrap_or(1)
-            .max(1);
-        let pub_shift = pub_mag_bits.saturating_sub(13);
-        let max_x_pub = 1u128 << 14;
-        // Reserve 1 extra bit for Okada-Takagi uniform decryption mask m_y in [-2^24, 2^24).
-        let msg_plus_mask_bound = (max_x_pub * col_l1_max + (1u128 << 24)).max(1);
-        let mut delta_bits = STREAM_PROTH_MAX_DELTA_BITS;
-        while delta_bits > 20 && (2 * msg_plus_mask_bound + 4) * (1u128 << delta_bits) >= (Q_STREAM as u128) {
-            delta_bits -= 1;
-        }
-        let delta = 1u64 << delta_bits;
+        // 1. Derive verified delta_bits >= noise floor (e.g. >= 25 at n=2048, >= 26 at n=4096) & balanced-radix plane width.
+        let sched = self.derive_stream_schedule(w_int, b, k, n)?;
+        let delta_bits = sched.delta_bits;
+        let plane_bits = sched.plane_bits;
 
-        // 2. Truncate M61 shares by public shift and convert to 3-party Q_STREAM shares (ZERO open_raw!).
-        let mut x_q_shares = [vec![0u64; b * k], vec![0u64; b * k], vec![0u64; b * k]];
-        for (idx, &sh) in x_sh.iter().enumerate() {
-            let truncated = ctx.trunc(sh, pub_shift);
-            let sq = ctx.convert_m61_to_mod_q(truncated, Q_STREAM);
-            for p in 0..3 {
-                x_q_shares[p][idx] = sq[p];
-            }
+        // Public input precision envelope (15 signed bits + 2 outlier bits = 17 bits), sliced into balanced-radix
+        // planes whenever 17 > plane_bits so 27B g128 (lq = 127) achieves 0% RLWE decryption bit-flips!
+        let pub_shift = pub_mag_bits.saturating_sub(15);
+        let eff_bits = (pub_mag_bits - pub_shift) + 2;
+        let num_planes = if eff_bits <= plane_bits {
+            1usize
+        } else {
+            eff_bits.div_ceil(plane_bits) as usize
+        };
+        if num_planes > 6 {
+            return Err(format!(
+                "SingleKskMultiAStreamTrainBackend: required {num_planes} balanced-radix planes exceeds limit 6"
+            ));
         }
 
-        // 3. Split-key encryption + GPU scan + Single-ksk flat packing + pre-decrypt Freivalds verification!
-        let (b_stars, a1s, a2s) = self.run_split_key_packing(tag, &x_q_shares, w_int, b, k, n, delta_bits)?;
+        self.last_delta_bits = delta_bits;
+        self.last_num_planes = num_planes;
+        self.last_noise_bound = sched.total_noise_bound;
 
-        // 4. Okada-Takagi masked serverless joint decryption directly into M61 shares (ZERO cleartext y_q!).
+        // 2. Truncate M61 shares by public shift and obliviously slice into balanced-radix planes (ZERO open_raw!).
+        let mut x_rem: Vec<Sh3> = if pub_shift == 0 {
+            x_sh.to_vec()
+        } else {
+            x_sh.iter().map(|&sh| ctx.trunc(sh, pub_shift)).collect()
+        };
+
         let ring_n = self.params.n;
         let total_outputs = b * n;
-        let half_delta = (delta >> 1) as i128;
-        let scale_back = to_m61(1i128 << pub_shift);
         let mut out = vec![Sh3::default(); total_outputs];
+        let base_pub = to_m61(1i128 << plane_bits);
 
-        for (pblk, ((b_star, a1), a2)) in b_stars.iter().zip(&a1s).zip(&a2s).enumerate() {
-            let slot_start = pblk * ring_n;
-            let slot_end = (slot_start + ring_n).min(total_outputs);
-            let slot_count = slot_end - slot_start;
-            self.stats.stream_sk_reads += 1;
-            let a1_hat = self.ntt.fwd_negacyclic(a1);
-            let a2_hat = self.ntt.fwd_negacyclic(a2);
+        for plane_idx in 0..num_planes {
+            let x_plane: Vec<Sh3> = if plane_idx + 1 == num_planes {
+                x_rem.clone()
+            } else {
+                let mut digits = Vec::with_capacity(x_rem.len());
+                for rem_v in &mut x_rem {
+                    // Exact balanced-radix digit: d = rem - round(rem / 2^plane_bits) * 2^plane_bits
+                    // in [-2^(plane_bits - 1), +2^(plane_bits - 1) - 1], zero rounding error!
+                    let hi = ctx.trunc(*rem_v, plane_bits);
+                    let d = MpcCtx::sub(*rem_v, MpcCtx::mul_pub(hi, base_pub));
+                    *rem_v = hi;
+                    digits.push(d);
+                }
+                digits
+            };
 
-            // Offline correlated decryption masks m_y in [-2^23, 2^23) shared in BOTH M61 and Q_STREAM.
-            let mut m_m61 = Vec::with_capacity(slot_count);
-            let mut m_q_shares = [vec![0u64; slot_count], vec![0u64; slot_count], vec![0u64; slot_count]];
-            for i in 0..slot_count {
-                let raw_m = (ctx.rng.next_u64() & ((1u64 << 24) - 1)) as i64 - (1i64 << 23);
-                m_m61.push(ctx.share_int(raw_m as i128));
-                let mq = res_q(raw_m as i128);
-                let s0 = ctx.rng.next_u64() % Q_STREAM;
-                let s1 = ctx.rng.next_u64() % Q_STREAM;
-                m_q_shares[0][i] = s0;
-                m_q_shares[1][i] = s1;
-                m_q_shares[2][i] = subq(subq(mq, s0), s1);
-            }
-
-            // Each custodian locally computes its masked partial decryption share z_p; sum reveals ONLY y_q + m_y!
-            let mut z_masked = vec![0u64; slot_count];
-            for p in 0..3 {
-                let p1 = self.ntt.mul_specs(&a1_hat, &self.secret_hat_shares[p]);
-                let p2 = self.ntt.mul_specs(&a2_hat, &self.secret_neg1_hat_shares[p]);
-                for i in 0..slot_count {
-                    let mut zp = addq(addq(p1[i], p2[i]), mulq(delta, m_q_shares[p][i]));
-                    if p == 0 {
-                        zp = addq(zp, b_star[i]);
-                    }
-                    z_masked[i] = addq(z_masked[i], zp);
+            let mut x_q_shares = [vec![0u64; b * k], vec![0u64; b * k], vec![0u64; b * k]];
+            for (idx, &sh) in x_plane.iter().enumerate() {
+                let sq = ctx.convert_m61_to_mod_q(sh, Q_STREAM);
+                for p in 0..3 {
+                    x_q_shares[p][idx] = sq[p];
                 }
             }
 
-            // Round the masked phase by Proth-aligned Delta and subtract [m_y] locally in M61 shares!
-            for i in 0..slot_count {
-                let cp = center_q(z_masked[i]) as i128;
-                let y_plus_m = if cp >= 0 {
-                    (cp + half_delta) >> delta_bits
-                } else {
-                    -((-cp + half_delta) >> delta_bits)
-                };
-                let y_sh = MpcCtx::sub(MpcCtx::pub_const(to_m61(y_plus_m)), m_m61[i]);
-                out[slot_start + i] = if pub_shift == 0 { y_sh } else { MpcCtx::mul_pub(y_sh, scale_back) };
+            // 3. Split-key encrypt -> GPU scan -> Single-ksk packing -> DirectStreamSketch + (a1, a2) verification!
+            let (b_stars, a1s, a2s) =
+                self.run_split_key_packing(tag, plane_idx as u32, &x_q_shares, w_int, b, k, n, delta_bits)?;
+
+            // 4. Oblivious Q_STREAM -> M61 MPC Phase Rounding (ZERO cleartext phase opening, ZERO smudge noise!):
+            //    Each custodian computes local additive share z_p in Z_{Q_STREAM} of z = Delta * y_q + e_total;
+            //    convert (z_0, z_1, z_2) directly into M61 shares [z] and compute [y_q] = ctx.trunc([z], delta_bits)!
+            let plane_scale = to_m61(1i128 << ((plane_idx as u32) * plane_bits));
+            for (pblk, ((b_star, a1), a2)) in b_stars.iter().zip(&a1s).zip(&a2s).enumerate() {
+                let slot_start = pblk * ring_n;
+                let slot_end = (slot_start + ring_n).min(total_outputs);
+                let slot_count = slot_end - slot_start;
+                self.stats.stream_sk_reads += 1;
+                let a1_hat = self.ntt.fwd_negacyclic(a1);
+                let a2_hat = self.ntt.fwd_negacyclic(a2);
+
+                let mut z_shares = [vec![0u64; slot_count], vec![0u64; slot_count], vec![0u64; slot_count]];
+                for p in 0..3 {
+                    let p1 = self.ntt.mul_specs(&a1_hat, &self.secret_hat_shares[p]);
+                    let p2 = self.ntt.mul_specs(&a2_hat, &self.secret_neg1_hat_shares[p]);
+                    for i in 0..slot_count {
+                        let mut zp = addq(p1[i], p2[i]);
+                        if p == 0 {
+                            zp = addq(zp, b_star[i]);
+                        }
+                        z_shares[p][i] = zp;
+                    }
+                }
+
+                for i in 0..slot_count {
+                    let z_m61 = ctx.convert_q_stream_to_m61(
+                        [z_shares[0][i], z_shares[1][i], z_shares[2][i]],
+                        Q_STREAM,
+                    );
+                    let y_plane_sh = ctx.trunc(z_m61, delta_bits);
+                    let term = if plane_idx == 0 {
+                        y_plane_sh
+                    } else {
+                        MpcCtx::mul_pub(y_plane_sh, plane_scale)
+                    };
+                    out[slot_start + i] = MpcCtx::add(out[slot_start + i], term);
+                }
+            }
+        }
+
+        if pub_shift > 0 {
+            let scale_back = to_m61(1i128 << pub_shift);
+            for v in &mut out {
+                *v = MpcCtx::mul_pub(*v, scale_back);
             }
         }
         self.stats.calls += 1;

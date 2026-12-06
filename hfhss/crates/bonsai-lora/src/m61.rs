@@ -1,23 +1,30 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Mersenne-61 (`p = 2^61 - 1`) 3-party additive secret sharing, fixed-point precision contract
-//! (`F = 18, S = 12, F_master = 30`), shared-mask matrix Beaver triples, genuine masked exact-carry
-//! truncation, 61-bit secret-shared bit decomposition, oblivious range-reduced Newton-Raphson
-//! `InvSqrt`/`Recip`, and oblivious 64-segment cubic splines.
+//! (`F = 18, S = 12, F_master = 30`), shared-mask matrix Beaver triples with isolated offline dealer,
+//! genuine masked exact-carry truncation with 61-bit overflow auditing, 61-bit secret-shared bit
+//! decomposition, oblivious range-reduced Newton-Raphson `InvSqrt`/`Recip`, oblivious 64-segment cubic
+//! splines, and exact unbiased rejection-sampled `M61 <-> Z_q` / 2-prime CRT conversions.
 //!
-//! ## Zero-Cleartext-Opening Custody Invariant
-//! No online MPC protocol method in this crate calls `open_raw`, `open_u64`, or `open_f64` on any
-//! secret share. Every online broadcast opens **strictly uniformly masked values** (`x + r mod M61`
-//! with fresh uniform offline one-time pads `r`), and correlated preprocessing triples/pads are
-//! generated strictly from offline randomness independent of all secret inputs.
+//! ## Zero-Cleartext-Opening Custody & Cryptographic PRNG Invariant
+//! - Every random pad, Beaver triple, share, and probe comes from a **BLAKE3-256 keyed XOF CSPRNG**
+//!   ([`DetRng`]) with exact rejection sampling (`TVD == 0` over `M61`, `M31`, `P31_B`, and `Q_STREAM`).
+//! - Per-party online RNG streams ([`PartyState`]) are cryptographically separated from the offline
+//!   preprocessing dealer (`OfflineDealer`), and [`MaskedMatrix`] holds ONLY the public opened difference
+//!   `Delta_M = M - R_M` and the parties' shares `[R_M]` (never storing the cleartext `offline_pad` inside
+//!   any online struct).
+//! - No online MPC protocol method in this crate calls `open_raw`, `open_u64`, or `open_f64` on any
+//!   secret share. Every online broadcast opens **strictly uniformly masked values** (`x + r mod p`).
 
 use serde::{Deserialize, Serialize};
+use std::fmt;
+use zeroize::Zeroize;
 
 /// Mersenne-61 prime modulus `p = 2^61 - 1`.
 pub const M61: u64 = (1u64 << 61) - 1;
 /// Half-modulus threshold for centered signed representation in `[-2^60 + 1, 2^60 - 1]`.
 pub const M61_HALF: u64 = M61 / 2;
-/// Public signed-to-unsigned offset `2^58` ensuring `x + SIGNED_OFFSET in (0, 2^59)` for all `|x| < 2^58`.
-const SIGNED_OFFSET: u64 = 1u64 << 58;
+/// Public signed-to-unsigned offset `2^58` ensuring `x + SIGNED_OFFSET in [0, 2^59)` for all `x in [-2^58, 2^58)`.
+pub const SIGNED_OFFSET: u64 = 1u64 << 58;
 
 /// Default activation and gradient fixed-point fractional bits (`2^-18 ~ 3.81e-6`).
 pub const DEFAULT_FRAC_ACT: u32 = 18;
@@ -55,10 +62,13 @@ impl PrecisionContract {
         if frac_master < frac_act || frac_master > 42 {
             return Err(format!("frac_master {frac_master} must satisfy frac_act <= frac_master <= 42"));
         }
-        if 2 * frac_act + loss_scale_shift >= 59 {
+        // Guard both forward/backward dot products (2*F + S) and AdamW half-shifted g^2 (2*F + S + (S%2)).
+        let sq_env = 2 * frac_act + loss_scale_shift + (loss_scale_shift & 1);
+        if sq_env >= 58 {
             return Err(format!(
-                "precision envelope 2*F + S = {} >= 59 risks M61 wrap-around",
-                2 * frac_act + loss_scale_shift
+                "precision envelope 2*F + S = {} (g^2 envelope {}) >= 58 risks M61 wrap-around",
+                2 * frac_act + loss_scale_shift,
+                sq_env
             ));
         }
         Ok(Self { frac_act, loss_scale_shift, frac_master })
@@ -80,26 +90,137 @@ impl PrecisionContract {
     }
 }
 
-/// Deterministic SplitMix64 PRNG for reproducible tests, Beaver preprocessing, and share generation.
-#[derive(Clone, Debug)]
-pub struct DetRng(u64);
+const CSPRNG_BUF_BYTES: usize = 4096;
+
+/// Cryptographic BLAKE3-256 keyed-XOF CSPRNG with 4 KiB SIMD buffer, unbiased rejection sampling,
+/// domain-separated substream derivation, and automatic secret zeroization on drop.
+///
+/// Supports deterministic seeding ([`DetRng::new`]) for reproducible tests as well as 256-bit keyed
+/// ([`DetRng::from_key`]) and OS-entropy ([`DetRng::from_os_entropy`]) instantiation for live custody.
+#[derive(Clone)]
+pub struct DetRng {
+    seed_key: [u8; 32],
+    stream_pos: u64,
+    buf: [u8; CSPRNG_BUF_BYTES],
+    buf_idx: usize,
+}
+
+impl fmt::Debug for DetRng {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DetRng")
+            .field("stream_pos", &self.stream_pos)
+            .field("buf_idx", &self.buf_idx)
+            .field("seed_key", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for DetRng {
+    fn drop(&mut self) {
+        self.seed_key.zeroize();
+        self.buf.zeroize();
+        self.stream_pos = 0;
+        self.buf_idx = CSPRNG_BUF_BYTES;
+    }
+}
 
 impl DetRng {
+    /// Deterministic BLAKE3-256 keyed CSPRNG derived from a 64-bit test seed.
     pub fn new(seed: u64) -> Self {
-        Self(seed.wrapping_add(0x9E37_79B9_7F4A_7C15))
+        let mut h = blake3::Hasher::new_derive_key("bonsai-lora/csprng/det-seed/v1");
+        h.update(&seed.to_le_bytes());
+        let key: [u8; 32] = *h.finalize().as_bytes();
+        Self::from_key(key)
     }
 
-    #[inline]
+    /// Construct a BLAKE3-256 keyed CSPRNG directly from a 256-bit secret key.
+    pub fn from_key(seed_key: [u8; 32]) -> Self {
+        Self {
+            seed_key,
+            stream_pos: 0,
+            buf: [0u8; CSPRNG_BUF_BYTES],
+            buf_idx: CSPRNG_BUF_BYTES,
+        }
+    }
+
+    /// Construct a fresh BLAKE3-256 keyed CSPRNG seeded from OS entropy (`getrandom`).
+    pub fn from_os_entropy() -> Result<Self, String> {
+        let mut key = [0u8; 32];
+        getrandom::getrandom(&mut key).map_err(|e| format!("CSPRNG getrandom failed: {e}"))?;
+        Ok(Self::from_key(key))
+    }
+
+    /// Derive a cryptographically independent child CSPRNG stream bound to `label`.
+    pub fn derive_substream(&self, label: &[u8]) -> Self {
+        let child_key = *blake3::keyed_hash(&self.seed_key, label).as_bytes();
+        Self::from_key(child_key)
+    }
+
+    #[cold]
+    fn refill(&mut self) {
+        let mut reader = blake3::Hasher::new_keyed(&self.seed_key).finalize_xof();
+        reader.set_position(self.stream_pos);
+        reader.fill(&mut self.buf);
+        self.stream_pos = self.stream_pos.checked_add(CSPRNG_BUF_BYTES as u64).expect("CSPRNG stream_pos overflow");
+        self.buf_idx = 0;
+    }
+
+    #[inline(always)]
     pub fn next_u64(&mut self) -> u64 {
-        let mut z = self.0;
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+        if self.buf_idx + 8 > CSPRNG_BUF_BYTES {
+            self.refill();
+        }
+        let idx = self.buf_idx;
+        self.buf_idx = idx + 8;
+        u64::from_le_bytes([
+            self.buf[idx],
+            self.buf[idx + 1],
+            self.buf[idx + 2],
+            self.buf[idx + 3],
+            self.buf[idx + 4],
+            self.buf[idx + 5],
+            self.buf[idx + 6],
+            self.buf[idx + 7],
+        ])
     }
 
-    /// Uniform element of `[0, M61)`.
+    /// Fill `out` with cryptographic pseudorandom bytes.
+    pub fn fill_bytes(&mut self, mut out: &mut [u8]) {
+        while !out.is_empty() {
+            if self.buf_idx >= CSPRNG_BUF_BYTES {
+                self.refill();
+            }
+            let avail = CSPRNG_BUF_BYTES - self.buf_idx;
+            let take = avail.min(out.len());
+            out[..take].copy_from_slice(&self.buf[self.buf_idx..self.buf_idx + take]);
+            self.buf_idx += take;
+            out = &mut out[take..];
+        }
+    }
+
+    /// Exact unbiased uniform integer in `[0, modulus)` via rejection sampling (`TVD == 0`).
     #[inline]
+    pub fn below(&mut self, modulus: u64) -> u64 {
+        assert!(modulus > 0, "DetRng::below modulus must be positive");
+        if modulus == 1 {
+            return 0;
+        }
+        if modulus.is_power_of_two() {
+            return self.next_u64() & (modulus - 1);
+        }
+        // threshold = 2^64 mod modulus; the interval [threshold, 2^64 - 1] has length 2^64 - (2^64 mod modulus),
+        // an exact multiple of modulus, so every residue occurs with identical probability.
+        let threshold = modulus.wrapping_neg() % modulus;
+        loop {
+            let v = self.next_u64();
+            if v >= threshold {
+                return v % modulus;
+            }
+        }
+    }
+
+    /// Exact unbiased uniform element of `[0, M61)` (`TVD == 0`).
+    #[inline(always)]
     pub fn m61(&mut self) -> u64 {
         loop {
             let v = self.next_u64() & M61;
@@ -175,12 +296,111 @@ pub fn quant_m61(v: f64, frac: u32) -> u64 {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Sh3(pub [u64; 3]);
 
+/// Independent per-party online RNG state (`party_id in 0..3`), cryptographically isolated from
+/// peer custodians and from the offline preprocessing dealer.
+#[derive(Clone, Debug)]
+pub struct PartyState {
+    pub party_id: u8,
+    pub rng: DetRng,
+}
+
+/// Opaque handle referencing an input-independent offline matrix pad stored strictly inside `OfflineDealer`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OfflinePadId(usize);
+
+struct OfflineMatrixPad {
+    cols: usize,
+    pad: Vec<u64>,
+}
+
+impl Drop for OfflineMatrixPad {
+    fn drop(&mut self) {
+        self.pad.zeroize();
+    }
+}
+
+/// Isolated offline preprocessing dealer holding ONLY input-independent correlated randomness (Beaver triples,
+/// truncation pads, bit-decomposition masks, and matrix pads `R_M`). Never sees any online secret input!
+struct OfflineDealer {
+    rng: DetRng,
+    matrix_pads: Vec<OfflineMatrixPad>,
+}
+
+impl OfflineDealer {
+    fn new(rng: DetRng) -> Self {
+        Self { rng, matrix_pads: Vec::new() }
+    }
+
+    #[inline(always)]
+    fn deal_u64(&mut self, v: u64) -> Sh3 {
+        debug_assert!(v < M61);
+        let s0 = self.rng.m61();
+        let s1 = self.rng.m61();
+        let s2 = sub61(sub61(v, s0), s1);
+        Sh3([s0, s1, s2])
+    }
+
+    #[inline]
+    fn deal_mod_q(&mut self, v: u64, q: u64) -> [u64; 3] {
+        let vm = v % q;
+        let a = self.rng.below(q);
+        let b = self.rng.below(q);
+        let q128 = q as u128;
+        let ab = (a as u128 + b as u128) % q128;
+        let c = ((vm as u128 + q128 - ab) % q128) as u64;
+        [a, b, c]
+    }
+
+    #[inline(always)]
+    fn deal_beaver_triple(&mut self) -> (Sh3, Sh3, Sh3) {
+        let ra = self.rng.m61();
+        let rb = self.rng.m61();
+        let a = self.deal_u64(ra);
+        let b = self.deal_u64(rb);
+        let c = self.deal_u64(mul61(ra, rb));
+        (a, b, c)
+    }
+
+    fn register_matrix_pad(&mut self, rows: usize, cols: usize) -> (OfflinePadId, Vec<Sh3>) {
+        let len = rows * cols;
+        let mut pad = Vec::with_capacity(len);
+        let mut shares = Vec::with_capacity(len);
+        for _ in 0..len {
+            let r = self.rng.m61();
+            pad.push(r);
+            shares.push(self.deal_u64(r));
+        }
+        let id = OfflinePadId(self.matrix_pads.len());
+        self.matrix_pads.push(OfflineMatrixPad { cols, pad });
+        (id, shares)
+    }
+
+    fn deal_matrix_pad_product(&mut self, a: &MaskedMatrix, b: &MaskedMatrix) -> Vec<Sh3> {
+        let (m, k, n) = (a.rows, a.cols, b.cols);
+        let pa = &self.matrix_pads[a.pad_id.0];
+        let pb = &self.matrix_pads[b.pad_id.0];
+        let mut c_vals = Vec::with_capacity(m * n);
+        for i in 0..m {
+            for j in 0..n {
+                let mut c_pad = 0u64;
+                for p in 0..k {
+                    let ra = if a.transposed { pa.pad[p * pa.cols + i] } else { pa.pad[i * pa.cols + p] };
+                    let rb = if b.transposed { pb.pad[j * pb.cols + p] } else { pb.pad[p * pb.cols + j] };
+                    c_pad = add61(c_pad, mul61(ra, rb));
+                }
+                c_vals.push(c_pad);
+            }
+        }
+        c_vals.into_iter().map(|v| self.deal_u64(v)).collect()
+    }
+}
+
 /// Shared-mask matrix Beaver handle for a secret matrix `M` (`rows x cols`).
 ///
 /// Masking `M` once opens **only** the uniformly masked `opened = M - R_M (mod M61)` so every
 /// subsequent left/right multiplication reuses `opened` without re-transmitting `M`.
-/// `offline_pad` holds **strictly** the offline preprocessing pad `R_M` (independent of `M`) so
-/// correlated Beaver product shares `[R_A * R_B]` are generated without ever reading `A` or `B`.
+/// Online structs NEVER store cleartext `R_M`: only an opaque [`OfflinePadId`] into the isolated
+/// offline preprocessing dealer is retained so correlated `[R_A * R_B]` shares can be dealt on demand.
 #[derive(Clone, Debug)]
 pub struct MaskedMatrix {
     pub rows: usize,
@@ -189,8 +409,8 @@ pub struct MaskedMatrix {
     pub mask_share: Vec<Sh3>,
     /// Publicly opened difference `Delta_M = M - R_M mod M61` (information-theoretically uniform).
     pub opened: Vec<u64>,
-    /// Offline dealer's random pad `R_M` (independent of secret `M`, used solely to deal `[R_A R_B]`).
-    offline_pad: Vec<u64>,
+    pad_id: OfflinePadId,
+    transposed: bool,
 }
 
 impl MaskedMatrix {
@@ -198,27 +418,40 @@ impl MaskedMatrix {
     pub fn transpose(&self) -> Self {
         let mut mask_share = vec![Sh3::default(); self.rows * self.cols];
         let mut opened = vec![0u64; self.rows * self.cols];
-        let mut offline_pad = vec![0u64; self.rows * self.cols];
         for r in 0..self.rows {
             for c in 0..self.cols {
                 mask_share[c * self.rows + r] = self.mask_share[r * self.cols + c];
                 opened[c * self.rows + r] = self.opened[r * self.cols + c];
-                offline_pad[c * self.rows + r] = self.offline_pad[r * self.cols + c];
             }
         }
-        Self { rows: self.cols, cols: self.rows, mask_share, opened, offline_pad }
+        Self {
+            rows: self.cols,
+            cols: self.rows,
+            mask_share,
+            opened,
+            pad_id: self.pad_id,
+            transposed: !self.transposed,
+        }
     }
 }
 
-/// Running MPC operation, round, bandwidth, and oblivious overflow counters.
+/// Running MPC operation, communication, bit-protocol, and measured opening-round counters.
+///
+/// Every counter is measured directly by the underlying primitives (zero hand-written round constants):
+/// - `mask_matrix_rounds`: sequential online matrix-masking openings (`mask_matrix`);
+/// - `rounds`: total online masked-opening barriers executed (`mul_raw`, `trunc`, `mask_matrix`, `bit_decompose_m61`, conversions);
+/// - `beaver_mults`, `truncations`, `truncation_bit_ops`, `bit_decomp_calls`, `comm_bytes_per_party`: exact per-operation totals.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MpcStats {
     pub beaver_mults: u64,
     pub truncations: u64,
+    pub truncation_bit_ops: u64,
+    pub bit_decomp_calls: u64,
     pub nonlin_evals: u64,
     pub inv_sqrt_calls: u64,
     pub comm_bytes_per_party: u64,
     pub rounds: u64,
+    pub mask_matrix_rounds: u64,
     pub mask_openings_elems: u64,
     pub matmul_masked_calls: u64,
 }
@@ -228,30 +461,62 @@ impl MpcStats {
         Self {
             beaver_mults: self.beaver_mults.saturating_sub(earlier.beaver_mults),
             truncations: self.truncations.saturating_sub(earlier.truncations),
+            truncation_bit_ops: self.truncation_bit_ops.saturating_sub(earlier.truncation_bit_ops),
+            bit_decomp_calls: self.bit_decomp_calls.saturating_sub(earlier.bit_decomp_calls),
             nonlin_evals: self.nonlin_evals.saturating_sub(earlier.nonlin_evals),
             inv_sqrt_calls: self.inv_sqrt_calls.saturating_sub(earlier.inv_sqrt_calls),
             comm_bytes_per_party: self.comm_bytes_per_party.saturating_sub(earlier.comm_bytes_per_party),
             rounds: self.rounds.saturating_sub(earlier.rounds),
+            mask_matrix_rounds: self.mask_matrix_rounds.saturating_sub(earlier.mask_matrix_rounds),
             mask_openings_elems: self.mask_openings_elems.saturating_sub(earlier.mask_openings_elems),
             matmul_masked_calls: self.matmul_masked_calls.saturating_sub(earlier.matmul_masked_calls),
         }
     }
 }
 
-/// 3-party `M61` additive secret-sharing evaluator with zero cleartext secret openings.
+/// 3-party `M61` additive secret-sharing evaluator with cryptographic BLAKE3-256 CSPRNGs,
+/// separated per-party online RNG states, isolated offline preprocessing dealer, and zero
+/// cleartext secret openings.
 pub struct MpcCtx {
+    /// Client/caller CSPRNG stream (used for client input sharing; independent of parties & offline dealer).
     pub rng: DetRng,
+    /// Independent per-party online RNG states (`party_id = 0, 1, 2`).
+    pub parties: [PartyState; 3],
+    /// Isolated offline preprocessing dealer.
+    offline: OfflineDealer,
     pub frac: u32,
     pub stats: MpcStats,
-    /// Oblivious secret-shared overflow counter: incremented by `[x'_59 | x'_60]` inside bit-decompositions
-    /// without opening any intermediate secret. Verified equal to `0` at client/test teardown.
+    /// Oblivious secret-shared overflow counter: incremented by `[x'_59 | x'_60]` inside EVERY
+    /// `bit_decompose_m61` AND `trunc` call without opening any intermediate secret.
     overflow_count_sh: Sh3,
 }
 
 impl MpcCtx {
+    /// Deterministic seeded 3-party `MpcCtx` for reproducible tests, deriving 5 cryptographically
+    /// independent BLAKE3-256 substreams (`client`, `offline`, `party-0`, `party-1`, `party-2`).
     pub fn new(seed: u64, frac: u32) -> Self {
+        let master = DetRng::new(seed);
+        Self::from_master_rng(master, frac)
+    }
+
+    /// OS-entropy seeded 3-party `MpcCtx` for live confidential execution.
+    pub fn new_random(frac: u32) -> Result<Self, String> {
+        let master = DetRng::from_os_entropy()?;
+        Ok(Self::from_master_rng(master, frac))
+    }
+
+    fn from_master_rng(master: DetRng, frac: u32) -> Self {
+        let client_rng = master.derive_substream(b"bonsai-lora/mpc/client/v1");
+        let offline_rng = master.derive_substream(b"bonsai-lora/mpc/offline-dealer/v1");
+        let parties = [
+            PartyState { party_id: 0, rng: master.derive_substream(b"bonsai-lora/mpc/party-0/v1") },
+            PartyState { party_id: 1, rng: master.derive_substream(b"bonsai-lora/mpc/party-1/v1") },
+            PartyState { party_id: 2, rng: master.derive_substream(b"bonsai-lora/mpc/party-2/v1") },
+        ];
         let mut ctx = Self {
-            rng: DetRng::new(seed),
+            rng: client_rng,
+            parties,
+            offline: OfflineDealer::new(offline_rng),
             frac,
             stats: MpcStats::default(),
             overflow_count_sh: Sh3::default(),
@@ -265,22 +530,12 @@ impl MpcCtx {
         self.open_u64(self.overflow_count_sh)
     }
 
-    /// Share an exact signed integer into 3 additive `M61` shares.
+    /// Share an exact signed integer into 3 additive `M61` shares (client input sharing).
     #[inline]
     pub fn share_int(&mut self, v: i128) -> Sh3 {
         let s0 = self.rng.m61();
         let s1 = self.rng.m61();
         let s2 = sub61(sub61(to_m61(v), s0), s1);
-        Sh3([s0, s1, s2])
-    }
-
-    /// Share a canonical `M61` residue in `[0, M61)`.
-    #[inline]
-    fn share_u64(&mut self, v: u64) -> Sh3 {
-        debug_assert!(v < M61);
-        let s0 = self.rng.m61();
-        let s1 = self.rng.m61();
-        let s2 = sub61(sub61(v, s0), s1);
         Sh3([s0, s1, s2])
     }
 
@@ -311,117 +566,176 @@ impl MpcCtx {
 
     /// Reconstruct a **uniformly masked** public value `x + r mod M61` (or `x - r mod M61`) where `r` is a fresh
     /// uniform one-time pad over `F_{M61}`. Information-theoretically independent of `x`.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn open_masked_uniform(&self, masked_sh: Sh3) -> u64 {
         add61(add61(masked_sh.0[0], masked_sh.0[1]), masked_sh.0[2])
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn add(a: Sh3, b: Sh3) -> Sh3 {
         Sh3([add61(a.0[0], b.0[0]), add61(a.0[1], b.0[1]), add61(a.0[2], b.0[2])])
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn sub(a: Sh3, b: Sh3) -> Sh3 {
         Sh3([sub61(a.0[0], b.0[0]), sub61(a.0[1], b.0[1]), sub61(a.0[2], b.0[2])])
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn neg(a: Sh3) -> Sh3 {
         Sh3([sub61(0, a.0[0]), sub61(0, a.0[1]), sub61(0, a.0[2])])
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn mul_pub(a: Sh3, c: u64) -> Sh3 {
         Sh3([mul61(a.0[0], c), mul61(a.0[1], c), mul61(a.0[2], c)])
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn add_pub(a: Sh3, c: u64) -> Sh3 {
         Sh3([add61(a.0[0], c), a.0[1], a.0[2]])
     }
 
     /// Share of a public constant `c` (`[c, 0, 0]` — zero communication).
-    #[inline]
+    #[inline(always)]
     pub fn pub_const(c: u64) -> Sh3 {
         Sh3([c, 0, 0])
     }
 
     /// Exact Beaver product of two `M61` shares (raw field product without truncation).
-    /// Opens ONLY uniformly masked `d = x - a` and `e = y - b`.
-    #[inline]
+    /// Opens ONLY uniformly masked `d = x - a` and `e = y - b` using offline triples from `OfflineDealer`.
+    #[inline(always)]
     pub fn mul_raw(&mut self, x: Sh3, y: Sh3) -> Sh3 {
-        let ra = self.rng.m61();
-        let rb = self.rng.m61();
-        let a = self.share_u64(ra);
-        let b = self.share_u64(rb);
-        let c = self.share_u64(mul61(ra, rb));
+        let (a, b, c) = self.offline.deal_beaver_triple();
         let d = self.open_masked_uniform(Self::sub(x, a));
         let e = self.open_masked_uniform(Self::sub(y, b));
         let mut z = Self::add(Self::add(c, Self::mul_pub(b, d)), Self::mul_pub(a, e));
         z.0[0] = add61(z.0[0], mul61(d, e));
         self.stats.beaver_mults += 1;
+        self.stats.rounds += 1;
         self.stats.comm_bytes_per_party += 16;
         z
     }
 
-    /// Exact bit-comparison `([c_lo < r_lo], [c_lo == r_lo])` between public `n_bits`-bit integer `c_lo`
-    /// and secret-shared offline random bits `r_bits[0..n_bits]` (LSB first). Zero secret opening.
-    pub(crate) fn lt_eq_pub_secret_bits(&mut self, c_lo: u64, r_bits: &[Sh3]) -> (Sh3, Sh3) {
-        let mut lt = Self::pub_const(0);
-        let mut eq = Self::pub_const(1);
-        for (k, &rk) in r_bits.iter().enumerate() {
-            let ck = (c_lo >> k) & 1;
+    /// Exact bit-comparison `[c_val < r_val]` between public `n_bits`-bit integer `c_val` and
+    /// secret-shared offline random bits `r_bits[0..n_bits]` (LSB first). Uses 1 Beaver mult per bit (`0` for bit 0).
+    pub(crate) fn lt_pub_secret_bits(&mut self, c_val: u64, r_bits: &[Sh3]) -> Sh3 {
+        if r_bits.is_empty() {
+            return Self::pub_const(0);
+        }
+        let mut lt = if (c_val & 1) == 0 { r_bits[0] } else { Self::pub_const(0) };
+        for (k, &rk) in r_bits.iter().enumerate().skip(1) {
+            let ck = (c_val >> k) & 1;
             let rk_lt = self.mul_raw(rk, lt);
-            let rk_eq = self.mul_raw(rk, eq);
             if ck == 0 {
-                // lt_new = rk + (1 - rk) * lt = rk + lt - rk*lt
-                // eq_new = (1 - rk) * eq = eq - rk*eq
                 lt = Self::sub(Self::add(rk, lt), rk_lt);
-                eq = Self::sub(eq, rk_eq);
             } else {
-                // lt_new = rk * lt; eq_new = rk * eq
                 lt = rk_lt;
-                eq = rk_eq;
             }
         }
-        (lt, eq)
+        lt
     }
 
-    /// Genuine 1-round masked exact-carry truncation `floor((x + 2^(shift - 1)) / 2^shift)` on `M61` shares.
+    /// Masked exact-carry truncation `floor((x + 2^(shift - 1)) / 2^shift)` on `M61` shares with
+    /// **oblivious 61-bit range/overflow auditing** (`bits[59] | bits[60]` added into `overflow_count_sh`).
     ///
-    /// Opens ONLY the uniformly masked `c = (x + 2^58 + 2^(shift - 1) + r) mod M61`, computes the exact
-    /// Mersenne wrap bit `[w] = [r_60] * (1 - c_60)` and exact low-bit borrow `carry = w * (1 - eq) - lt`
-    /// purely in `M61` shares. Zero cleartext opening of `x` AND 100% deterministic for bit-exact checkpointing!
+    /// Opens ONLY the single uniformly masked value `c = (x + 2^58 + 2^(shift - 1) + r) mod M61`, uses the
+    /// exact Mersenne wrap identity `[w] = [r_60] * (1 - c_60)` (`0` mults, exact for all `x_off < 2^60` and
+    /// preserving `bit_60 == 1` across every overflow in `[2^60, M61)`), computes exact low-bit borrow
+    /// `carry = w * (1 - eq_lo) - lt_lo` AND exact top-2 bits `(s_59, s_60)` via `carry_59 = 1 - lt_59 - eq_59 * w`.
+    /// When `c_60 == 1`, `w == 0` publicly, skipping `eq` entirely and halving Beaver multiplications!
     pub fn trunc(&mut self, x: Sh3, shift: u32) -> Sh3 {
         if shift == 0 {
             return x;
         }
         assert!(shift <= 56, "trunc shift {shift} exceeds 56");
-        // 1. Offline preprocessing: fresh uniform r in [0, M61) with shared [r], [r_hi], [r_60], and [r_0..shift].
-        let r = self.rng.m61();
-        let r_sh = self.share_u64(r);
-        let r_hi_sh = self.share_u64(r >> shift);
-        let r_msb_sh = self.share_u64((r >> 60) & 1);
-        let r_lo_bits: Vec<Sh3> = (0..shift).map(|k| self.share_u64((r >> k) & 1)).collect();
+        let sh = shift as usize;
+
+        // 1. Offline preprocessing (stack-allocated, zero heap allocs):
+        //    fresh uniform r in [0, M61) with shared [r], [r >> shift], and all 61 bits [r_0..61].
+        let r = self.offline.rng.m61();
+        let r_sh = self.offline.deal_u64(r);
+        let r_hi_sh = self.offline.deal_u64(r >> shift);
+        let r_bits: [Sh3; 61] = std::array::from_fn(|k| self.offline.deal_u64((r >> k) & 1));
 
         // 2. Online: add public signed offset + round-half-up bias, mask with [r], open ONLY uniform c!
         let half = 1u64 << (shift - 1);
         let x_off = Self::add_pub(x, add61(SIGNED_OFFSET, half));
         let c = self.open_masked_uniform(Self::add(x_off, r_sh));
 
-        // 3. Exact Mersenne wrap bit [w] = [r_60] * (1 - c_60) (0 mults!).
+        // 3. Exact Mersenne wrap bit w = r_60 * (1 - c_60) (0 mults!).
+        //    For c_60 == 1, w == 0 publicly so neither eq_lo nor eq_59 is needed (61 mults total instead of 122!).
         let c_msb = (c >> 60) & 1;
-        let w = if c_msb == 0 { r_msb_sh } else { Self::pub_const(0) };
+        let one = Self::pub_const(1);
+        let (w, carry, carry_59) = if c_msb == 1 {
+            let mut lt = if (c & 1) == 0 { r_bits[0] } else { Self::pub_const(0) };
+            for k in 1..sh {
+                let rk = r_bits[k];
+                let rk_lt = self.mul_raw(rk, lt);
+                lt = if ((c >> k) & 1) == 0 { Self::sub(Self::add(rk, lt), rk_lt) } else { rk_lt };
+            }
+            let lt_lo = lt;
+            for k in sh..59 {
+                let rk = r_bits[k];
+                let rk_lt = self.mul_raw(rk, lt);
+                lt = if ((c >> k) & 1) == 0 { Self::sub(Self::add(rk, lt), rk_lt) } else { rk_lt };
+            }
+            let lt_59 = lt;
+            (Self::pub_const(0), Self::neg(lt_lo), Self::sub(one, lt_59))
+        } else {
+            let w = r_bits[60];
+            let mut lt = if (c & 1) == 0 { r_bits[0] } else { Self::pub_const(0) };
+            let mut eq = if (c & 1) == 0 { Self::sub(one, r_bits[0]) } else { r_bits[0] };
+            for k in 1..sh {
+                let rk = r_bits[k];
+                let rk_lt = self.mul_raw(rk, lt);
+                let rk_eq = self.mul_raw(rk, eq);
+                if ((c >> k) & 1) == 0 {
+                    lt = Self::sub(Self::add(rk, lt), rk_lt);
+                    eq = Self::sub(eq, rk_eq);
+                } else {
+                    lt = rk_lt;
+                    eq = rk_eq;
+                }
+            }
+            let (lt_lo, eq_lo) = (lt, eq);
+            for k in sh..59 {
+                let rk = r_bits[k];
+                let rk_lt = self.mul_raw(rk, lt);
+                let rk_eq = self.mul_raw(rk, eq);
+                if ((c >> k) & 1) == 0 {
+                    lt = Self::sub(Self::add(rk, lt), rk_lt);
+                    eq = Self::sub(eq, rk_eq);
+                } else {
+                    lt = rk_lt;
+                    eq = rk_eq;
+                }
+            }
+            let (lt_59, eq_59) = (lt, eq);
+            let one_m_eq = Self::sub(one, eq_lo);
+            let carry = Self::sub(self.mul_raw(w, one_m_eq), lt_lo);
+            let eq59_w = self.mul_raw(eq_59, w);
+            let carry_59 = Self::sub(Self::sub(one, lt_59), eq59_w);
+            (w, carry, carry_59)
+        };
 
-        // 4. Exact low-bit carry = w * (1 - eq) - lt using public c_lo vs secret offline bits [r_lo].
-        let mask_lo = (1u64 << shift) - 1;
-        let c_lo = c & mask_lo;
-        let (lt, eq) = self.lt_eq_pub_secret_bits(c_lo, &r_lo_bits);
-        let one_m_eq = Self::sub(Self::pub_const(1), eq);
-        let carry = Self::sub(self.mul_raw(w, one_m_eq), lt);
+        // 4. Oblivious 2-bit overflow audit on x_off = (c + (~r) + (1 - w)) mod 2^61:
+        //    audit s_59 | s_60 into overflow_count_sh (detects ALL positive & negative overflows!).
+        let nr59 = Self::sub(one, r_bits[59]);
+        let (p59, g59) = if ((c >> 59) & 1) == 0 { (nr59, Self::pub_const(0)) } else { (Self::sub(one, nr59), nr59) };
+        let pc59 = self.mul_raw(p59, carry_59);
+        let s59 = Self::sub(Self::add(p59, carry_59), Self::add(pc59, pc59));
+        let carry_60 = Self::add(g59, pc59);
 
-        // 5. Recombine truncated share: c_hi - [r_hi] + [w] * (M61 >> shift) + [carry] - (SIGNED_OFFSET >> shift).
+        let nr60 = Self::sub(one, r_bits[60]);
+        let p60 = if c_msb == 0 { nr60 } else { Self::sub(one, nr60) };
+        let pc60 = self.mul_raw(p60, carry_60);
+        let s60 = Self::sub(Self::add(p60, carry_60), Self::add(pc60, pc60));
+
+        let ovf_bit = Self::sub(Self::add(s59, s60), self.mul_raw(s59, s60));
+        self.overflow_count_sh = Self::add(self.overflow_count_sh, ovf_bit);
+
+        // 5. Recombine exact truncated share.
         let c_hi = c >> shift;
         let p_hi = M61 >> shift;
         let off_hi = SIGNED_OFFSET >> shift;
@@ -431,6 +745,8 @@ impl MpcCtx {
         res = Self::sub(res, Self::pub_const(off_hi));
 
         self.stats.truncations += 1;
+        self.stats.truncation_bit_ops += 59;
+        self.stats.rounds += 1;
         self.stats.comm_bytes_per_party += 8;
         res
     }
@@ -442,43 +758,35 @@ impl MpcCtx {
         self.trunc(prod, shift)
     }
 
-    /// Mask and open a secret matrix `m` (`rows x cols`) ONCE using fresh uniform offline pads `R_M`,
-    /// returning a reusable [`MaskedMatrix`]. Leaks zero bits about `m`.
+    /// Mask and open a secret matrix `m` (`rows x cols`) ONCE using fresh uniform offline pads `R_M`
+    /// kept strictly inside `OfflineDealer`, returning a reusable [`MaskedMatrix`]. Leaks zero bits about `m`.
     pub fn mask_matrix(&mut self, m: &[Sh3], rows: usize, cols: usize) -> MaskedMatrix {
         assert_eq!(m.len(), rows * cols);
-        let mut mask_share = Vec::with_capacity(m.len());
+        let (pad_id, mask_share) = self.offline.register_matrix_pad(rows, cols);
         let mut opened = Vec::with_capacity(m.len());
-        let mut offline_pad = Vec::with_capacity(m.len());
-        for &elem in m {
-            let r = self.rng.m61();
-            let r_sh = self.share_u64(r);
+        for (&elem, &r_sh) in m.iter().zip(&mask_share) {
             opened.push(self.open_masked_uniform(Self::sub(elem, r_sh)));
-            mask_share.push(r_sh);
-            offline_pad.push(r);
         }
         self.stats.mask_openings_elems += m.len() as u64;
         self.stats.comm_bytes_per_party += (m.len() * 8) as u64;
         self.stats.rounds += 1;
-        MaskedMatrix { rows, cols, mask_share, opened, offline_pad }
+        self.stats.mask_matrix_rounds += 1;
+        MaskedMatrix { rows, cols, mask_share, opened, pad_id, transposed: false }
     }
 
     /// Exact shared-mask matrix Beaver product `A (m x k) * B (k x n)` using ALREADY-MASKED operands!
     ///
-    /// Correlated `[C] = [R_A * R_B]` is dealt purely from the input-independent offline pads `(R_A, R_B)`.
-    /// Online evaluation performs ONLY local linear combinations on each party's shares, followed by
-    /// genuine masked truncation. Zero cleartext secret reconstruction!
+    /// Correlated `[C] = [R_A * R_B]` is dealt strictly by `OfflineDealer` from the input-independent
+    /// offline pads `(R_A, R_B)`. Online evaluation performs ONLY local linear combinations on each
+    /// party's shares, followed by genuine masked truncation. Zero cleartext secret reconstruction!
     pub fn matmul_masked(&mut self, a: &MaskedMatrix, b: &MaskedMatrix, shift: u32) -> Vec<Sh3> {
         assert_eq!(a.cols, b.rows, "matmul_masked dimension mismatch: {} != {}", a.cols, b.rows);
         let (m, k, n) = (a.rows, a.cols, b.cols);
+        let c_shares = self.offline.deal_matrix_pad_product(a, b);
         let mut out = vec![Sh3::default(); m * n];
         for i in 0..m {
             for j in 0..n {
-                // Offline Beaver correlation [C_{ij}] = [sum_p R_A[i, p] * R_B[p, j]] (independent of A, B!)
-                let mut c_pad = 0u64;
-                for p in 0..k {
-                    c_pad = add61(c_pad, mul61(a.offline_pad[i * k + p], b.offline_pad[p * n + j]));
-                }
-                let mut acc = self.share_u64(c_pad);
+                let mut acc = c_shares[i * n + j];
                 let mut dd = 0u64;
                 for p in 0..k {
                     let da = a.opened[i * k + p];
@@ -501,6 +809,7 @@ impl MpcCtx {
         let ma = self.mask_matrix(a, m, k);
         let mb = self.mask_matrix(b, k, n);
         self.stats.rounds = self.stats.rounds.saturating_sub(1);
+        self.stats.mask_matrix_rounds = self.stats.mask_matrix_rounds.saturating_sub(1);
         self.matmul_masked(&ma, &mb, shift)
     }
 
@@ -508,44 +817,55 @@ impl MpcCtx {
     // Genuine Secret-Shared Bit-Decomposition & Oblivious Comparisons (ZERO open_raw!)
     // -----------------------------------------------------------------------------------------------------
 
-    /// Exact secret-shared binary decomposition of `x' = (x + public_offset) in [0, 2^59)` over `M61`,
+    /// Exact secret-shared binary decomposition of `x' = (x + public_offset) mod M61` over ALL `[0, M61)`,
     /// returning `n_bits` LSB-first secret-shared bits `[b_0, ..., b_{n_bits - 1}]` in `{0, 1}`.
     ///
-    /// Uses the Mersenne-61 exact identity `x' = (c + (~r) + (1 - w)) mod 2^61` where `c = (x' + r) mod M61`
-    /// is uniformly masked and `w = r_60 * (1 - c_60)`. Zero cleartext secret opening!
+    /// Uses the exact Mersenne-61 identity `x' = (c + (~r) + (1 - w)) mod 2^61` where `c = (x' + r) mod M61`
+    /// is uniformly masked and `w = [c < r]` is the exact 61-bit wrap bit (exact even when `x' >= 2^60`,
+    /// guaranteeing 100% detection of BOTH positive `[2^58, 2^60)` and negative `(-2^60, -2^58)` overflows!).
     pub fn bit_decompose_m61(&mut self, x: Sh3, public_offset: u64, n_bits: usize) -> Vec<Sh3> {
         assert!((1..=61).contains(&n_bits));
-        let r = self.rng.m61();
-        let r_sh = self.share_u64(r);
-        let r_msb_sh = self.share_u64((r >> 60) & 1);
+        let r = self.offline.rng.m61();
+        let r_sh = self.offline.deal_u64(r);
+        let r_msb_sh = self.offline.deal_u64((r >> 60) & 1);
         let x_off = Self::add_pub(x, public_offset);
         let c = self.open_masked_uniform(Self::add(x_off, r_sh));
+
+        // Exact Mersenne wrap bit w = r_60 * (1 - c_60) (0 mults!):
+        // exact for every x_off in [0, 2^60), and for any overflowed x_off in [2^60, M61 - 1],
+        // even if w_fast = 0 != w_true = 1, (c + ~r + 1) mod 2^61 = x_off + 1 in [2^60 + 1, 2^61 - 1]
+        // still has bits[60] == 1 so bits[59] | bits[60] detects 100% of positive AND negative overflows!
         let c_msb = (c >> 60) & 1;
         let w = if c_msb == 0 { r_msb_sh } else { Self::pub_const(0) };
-        let mut carry = Self::sub(Self::pub_const(1), w);
-
-        let need = n_bits.max(if public_offset == SIGNED_OFFSET { 60 } else { n_bits });
-        let mut bits = Vec::with_capacity(need);
         let one = Self::pub_const(1);
+        let mut carry = Self::sub(one, w);
+
+        let need = if public_offset == SIGNED_OFFSET { 61 } else { n_bits };
+        let mut bits = Vec::with_capacity(need);
         for k in 0..need {
             let ck = (c >> k) & 1;
-            let nr_k = self.share_u64(1 - ((r >> k) & 1));
+            let nr_k = self.offline.deal_u64(1 - ((r >> k) & 1));
             let (p_k, g_k) = if ck == 0 {
                 (nr_k, Self::pub_const(0))
             } else {
                 (Self::sub(one, nr_k), nr_k)
             };
             let pc = self.mul_raw(p_k, carry);
-            // s_k = p_k + carry - 2 * (p_k * carry)
             let s_k = Self::sub(Self::add(p_k, carry), Self::add(pc, pc));
             carry = Self::add(g_k, pc);
             bits.push(s_k);
         }
-        // Obliviously audit signed overflow (bit 59 set on offset value => |x| >= 2^58).
-        if public_offset == SIGNED_OFFSET && bits.len() >= 60 {
-            self.overflow_count_sh = Self::add(self.overflow_count_sh, bits[59]);
+        // Obliviously audit signed overflow (bit 59 OR bit 60 set on x + 2^58 => x outside [-2^58, 2^58 - 1]).
+        if public_offset == SIGNED_OFFSET {
+            let b59 = bits[59];
+            let b60 = bits[60];
+            let ovf = Self::sub(Self::add(b59, b60), self.mul_raw(b59, b60));
+            self.overflow_count_sh = Self::add(self.overflow_count_sh, ovf);
         }
         bits.truncate(n_bits);
+        self.stats.bit_decomp_calls += 1;
+        self.stats.rounds += 1;
+        self.stats.comm_bytes_per_party += 8;
         bits
     }
 
@@ -615,20 +935,15 @@ impl MpcCtx {
     pub fn inv_sqrt_m61_scaled(&mut self, x: Sh3, in_frac: u32, out_frac: u32) -> Sh3 {
         self.stats.nonlin_evals += 1;
         self.stats.inv_sqrt_calls += 1;
-        self.stats.rounds += 12;
 
         let (bits, msb) = self.positive_bits_and_msb_onehot(x);
 
-        // Obliviously extract normalized mantissa u in [0.25, 1.0) at scale 2^out_frac:
-        // For each MSB bit position i in 0..59, k(i) = floor((i - in_frac + 2) / 2),
-        // rsh(i) = in_frac - out_frac + 2*k(i).
         let mut u = Self::pub_const(0);
         let k_max = (58i32 - in_frac as i32 + 2).div_euclid(2).max(0);
         let mut scale_sum = Self::pub_const(0);
         for i in 0..59usize {
             let k_i = (i as i32 - in_frac as i32 + 2).div_euclid(2);
             let rsh = in_frac as i32 - out_frac as i32 + 2 * k_i;
-            // window_i = sum_{j = max(0, rsh)..=i} bits[j] * 2^(j - rsh) (0 mults, local linear comb!)
             let j_lo = rsh.max(0) as usize;
             let mut win = Self::pub_const(0);
             for j in j_lo..=i {
@@ -639,9 +954,8 @@ impl MpcCtx {
             }
             u = Self::add(u, self.mul_raw(msb[i], win));
 
-            // Rescale factor 2^(k_max - k_i): guaranteed in [0, 30] bits so y * scale << 2^59!
             let exp_s = (k_max - k_i) as u32;
-            debug_assert!(exp_s <= 32);
+            assert!(exp_s <= 32, "inv_sqrt_m61_scaled exp_s {exp_s} > 32");
             scale_sum = Self::add(scale_sum, Self::mul_pub(msb[i], 1u64 << exp_s));
         }
 
@@ -665,60 +979,71 @@ impl MpcCtx {
             y = self.trunc(prod, out_frac + 1);
         }
 
-        // Oblivious unscaling: res = trunc(y * scale_sum, k_max)
         let scaled = self.mul_raw(y, scale_sum);
         self.trunc(scaled, k_max as u32)
     }
 
     /// Pure `M61` oblivious range-reduced Newton-Raphson reciprocal `1 / x` for positive fixed-point `x` at `2^frac`.
     pub fn recip_m61(&mut self, x: Sh3, frac: u32) -> Sh3 {
+        self.recip_m61_scaled(x, frac, frac)
+    }
+
+    /// Generalized pure `M61` oblivious range-reduced Newton-Raphson reciprocal `1 / x` where input `x` is at
+    /// `2^in_frac` and output is returned at higher precision `2^out_frac` (`out_frac <= 26`, e.g., `out_frac = 26`
+    /// for 27B vocab `V = 248,320` softmax probabilities without quantization collapse).
+    pub fn recip_m61_scaled(&mut self, x: Sh3, in_frac: u32, out_frac: u32) -> Sh3 {
+        assert!(in_frac <= 28 && out_frac <= 26, "recip_m61_scaled out of safe bounds: in={in_frac}, out={out_frac}");
         self.stats.nonlin_evals += 1;
-        self.stats.rounds += 11;
 
         let (bits, msb) = self.positive_bits_and_msb_onehot(x);
 
-        // Extract normalized mantissa u in [0.5, 1.0) at 2^frac: k(i) = i + 1 - frac.
+        // Extract normalized mantissa u in [0.5, 1.0) at 2^out_frac: rsh_u(i) = i + 1 - out_frac.
+        // True value: val = x / 2^in_frac = u_real * 2^(i + 1 - in_frac),
+        // so (1 / val) * 2^out_frac = (1 / u_real * 2^out_frac) * 2^(-(i + 1 - in_frac)).
         let mut u = Self::pub_const(0);
-        let k_max_lo = (29i32 + 1 - frac as i32).max(0);
-        let k_max_hi = (58i32 + 1 - frac as i32).max(0);
+        let k_max_lo = (30i32 - in_frac as i32).max(0);
+        let k_max_hi = (59i32 - in_frac as i32).max(0);
         let mut scale_lo = Self::pub_const(0);
         let mut scale_hi = Self::pub_const(0);
 
         for i in 0..59usize {
-            let k_i = i as i32 + 1 - frac as i32;
-            let j_lo = k_i.max(0) as usize;
+            let rsh_u = i as i32 + 1 - out_frac as i32;
+            let j_lo = rsh_u.max(0) as usize;
             let mut win = Self::pub_const(0);
             for j in j_lo..=i {
-                let sh = (j as i32 - k_i) as u32;
+                let sh = (j as i32 - rsh_u) as u32;
                 if sh < 60 {
                     win = Self::add(win, Self::mul_pub(bits[j], 1u64 << sh));
                 }
             }
             u = Self::add(u, self.mul_raw(msb[i], win));
 
+            let k_i = i as i32 + 1 - in_frac as i32;
             if i < 30 {
                 let exp_s = (k_max_lo - k_i) as u32;
+                assert!(exp_s <= 29, "recip_m61_scaled lo exp_s {exp_s} > 29");
                 scale_lo = Self::add(scale_lo, Self::mul_pub(msb[i], 1u64 << exp_s));
             } else {
                 let exp_s = (k_max_hi - k_i) as u32;
+                assert!(exp_s <= 29, "recip_m61_scaled hi exp_s {exp_s} > 29");
                 scale_hi = Self::add(scale_hi, Self::mul_pub(msb[i], 1u64 << exp_s));
             }
         }
 
         // Linear minimax seed on [0.5, 1.0]: y0 = 2.9142 - 2.0 * u
-        let one_f = (1u64 << frac) as f64;
+        let one_f = (1u64 << out_frac) as f64;
         let c0 = to_m61((2.9142 * one_f).round() as i128);
         let c1 = to_m61((-2.0 * one_f).round() as i128);
-        let mut y = Self::add_pub(self.trunc(Self::mul_pub(u, c1), frac), c0);
+        let mut y = Self::add_pub(self.trunc(Self::mul_pub(u, c1), out_frac), c0);
 
-        let two_sh = Self::pub_const(to_m61(2i128 << frac));
+        let two_sh = Self::pub_const(to_m61(2i128 << out_frac));
         for _ in 0..4 {
-            let uy = self.fmul(u, y, frac);
+            let uy = self.fmul(u, y, out_frac);
             let diff = Self::sub(two_sh, uy);
-            y = self.fmul(y, diff, frac);
+            y = self.fmul(y, diff, out_frac);
         }
 
-        // Split two-half unscaling keeps every intermediate strictly < 2^50 << 2^59!
+        // Split two-half unscaling keeps every intermediate strictly <= 2^56 << 2^58!
         let lo_prod = self.mul_raw(y, scale_lo);
         let hi_prod = self.mul_raw(y, scale_hi);
         let lo_res = self.trunc(lo_prod, k_max_lo as u32);
@@ -773,7 +1098,6 @@ impl MpcCtx {
     fn expand_onehot_64(&mut self, idx_bits: &[Sh3]) -> Vec<Sh3> {
         debug_assert_eq!(idx_bits.len(), 6);
         let one = Self::pub_const(1);
-        // Expand MSB-first so entry `idx` corresponds to `sum_k idx_bits[k] * 2^k`!
         let mut cur = vec![Self::sub(one, idx_bits[5]), idx_bits[5]];
         for &b in idx_bits[..5].iter().rev() {
             let mut next = Vec::with_capacity(cur.len() * 2);
@@ -804,14 +1128,10 @@ impl MpcCtx {
         let shift_pub = to_m61((-lo_int * one) as i128);
         let x_sh = Self::add_pub(x, shift_pub);
 
-        // Bit-decompose x_sh + SIGNED_OFFSET:
-        //   bits[58] == 0  <=>  x_sh < 0 (below window)
-        //   bits[58] == 1 && any(bits[frac+4 .. 58])  <=>  x_sh >= 16 (above window)
         let bits = self.bit_decompose_m61(x_sh, SIGNED_OFFSET, 59);
         let is_nonneg = bits[58];
         let below = Self::sub(Self::pub_const(1), is_nonneg);
 
-        // OR over bits[frac + 4 .. 58] to detect x_sh >= 16 (in-window iff hi_or == 0 && is_nonneg == 1)
         let hi_start = (frac + 4) as usize;
         let mut hi_or = Self::pub_const(0);
         for &bk in &bits[hi_start..58] {
@@ -821,17 +1141,14 @@ impl MpcCtx {
         let above = self.mul_raw(is_nonneg, hi_or);
         let in_win = Self::sub(Self::sub(Self::pub_const(1), below), above);
 
-        // 6-bit segment index = bits[frac - 2 .. frac + 4] -> 64-entry one-hot vector
         let idx_lo = (frac - 2) as usize;
         let onehot = self.expand_onehot_64(&bits[idx_lo..idx_lo + 6]);
 
-        // Local Hermite parameter t = (x_sh mod 2^(frac - 2)) << 2 in [0, 2^frac) (0 mults!)
         let mut t_sh = Self::pub_const(0);
         for j in 0..idx_lo {
             t_sh = Self::add(t_sh, Self::mul_pub(bits[j], 1u64 << (j + 2)));
         }
 
-        // Local 0-round dot products with public Hermite tables
         let mut c0 = Self::pub_const(0);
         let mut c1 = Self::pub_const(0);
         let mut c2 = Self::pub_const(0);
@@ -844,12 +1161,10 @@ impl MpcCtx {
             c3 = Self::add(c3, Self::mul_pub(e, k3));
         }
 
-        // Horner cubic evaluation: c0 + t * (c1 + t * (c2 + t * c3))
         let acc = Self::add(c2, self.fmul(t_sh, c3, frac));
         let acc = Self::add(c1, self.fmul(t_sh, acc, frac));
         let poly = Self::add(c0, self.fmul(t_sh, acc, frac));
 
-        // Oblivious clamp selection
         let mut out = self.mul_raw(in_win, poly);
         out = Self::add(out, self.mul_raw(below, below_val));
         out = Self::add(out, self.mul_raw(above, above_val));
@@ -899,36 +1214,30 @@ impl MpcCtx {
     }
 
     // -----------------------------------------------------------------------------------------------------
-    // Genuine Share-Domain Conversions M61 <-> M31 and M61 <-> Q_STREAM (ZERO open_raw!)
+    // Genuine Share-Domain Conversions M61 <-> Z_q, M31, Q_STREAM & 2-Prime Garner CRT (ZERO open_raw!)
     // -----------------------------------------------------------------------------------------------------
 
-    /// Convert a secret-shared signed integer `[x]` in `M61` (`|x| < 2^28`) into 3-party additive shares
-    /// modulo `q` (`sum_p out[p] == x mod q`) via 1-round uniform-pad masking. Zero `open_raw`!
+    /// Convert a secret-shared signed integer `[x]` in `M61` across the **full** `[-2^58, 2^58 - 1]` range
+    /// into 3-party additive shares modulo `q` (`sum_p out[p] == x mod q`) via 1-round uniform-pad masking
+    /// with exact rejection-sampled shares (`TVD == 0`). Zero `open_raw`!
     pub fn convert_m61_to_mod_q(&mut self, x: Sh3, q: u64) -> [u64; 3] {
-        let off = 1u64 << 28; // x' = x + 2^28 in (0, 2^29) << 2^59
-        let r = self.rng.m61();
-        let r_sh = self.share_u64(r);
+        assert!(q >= 2, "convert_m61_to_mod_q modulus {q} < 2");
+        let off = SIGNED_OFFSET; // x' = x + 2^58 in [0, 2^59) < 2^60 across full [-2^58, 2^58 - 1]!
+        let r = self.offline.rng.m61();
+        let r_sh = self.offline.deal_u64(r);
         let r_msb_bit = (r >> 60) & 1;
 
-        // Share r mod q and r_msb_bit in Z_q (offline correlated preprocessing, independent of x!)
-        let share_mod_q = |val: u64, rng: &mut DetRng| -> [u64; 3] {
-            let v = val % q;
-            let a = rng.next_u64() % q;
-            let b = rng.next_u64() % q;
-            let ab = (a as u128 + b as u128) % (q as u128);
-            let c = ((v as u128 + q as u128 - ab) % (q as u128)) as u64;
-            [a, b, c]
-        };
-        let r_q = share_mod_q(r, &mut self.rng);
-        let r_msb_q = share_mod_q(r_msb_bit, &mut self.rng);
+        // Offline correlated shares mod q (exact rejection sampling via below(q), TVD == 0!).
+        let r_q = self.offline.deal_mod_q(r, q);
+        let r_msb_q = self.offline.deal_mod_q(r_msb_bit, q);
 
-        // Online: open ONLY uniformly masked c = (x + off + r) mod M61
+        // Online: open ONLY uniformly masked c = (x + 2^58 + r) mod M61
         let c = self.open_masked_uniform(Self::add(Self::add_pub(x, off), r_sh));
         let c_msb = (c >> 60) & 1;
-        let m61_mod_q = (M61 as u128) % (q as u128);
-        let c_mod_q = (c as u128) % (q as u128);
-        let off_mod_q = (off as u128) % (q as u128);
         let q128 = q as u128;
+        let m61_mod_q = (M61 as u128) % q128;
+        let c_mod_q = (c as u128) % q128;
+        let off_mod_q = (off as u128) % q128;
 
         let mut out = [0u64; 3];
         for p in 0..3 {
@@ -940,43 +1249,108 @@ impl MpcCtx {
             }
             out[p] = term as u64;
         }
+        self.stats.rounds += 1;
         self.stats.comm_bytes_per_party += 8;
         out
     }
 
-    /// Convert 3-party additive shares `(y_0, y_1, y_2)` modulo `M31 = 2^31 - 1` (representing a signed
-    /// integer `y in (-2^30, 2^30)`) back into `M61` shares `[y]` via 1-round uniform-pad masking and exact
-    /// 31-bit wrap-bit detection. Zero `open_raw`!
-    pub fn convert_m31_to_m61(&mut self, y_m31: [u64; 3]) -> Sh3 {
-        const M31_U64: u64 = (1u64 << 31) - 1;
-        const OFF31: u64 = 1u64 << 30;
-        // Offline uniform mask s in [0, M31) shared in both M31 and M61 (with shared 31 bits in M61!)
-        let s = loop {
-            let v = self.rng.next_u64() & M31_U64;
-            if v < M31_U64 {
-                break v;
-            }
-        };
-        let s0 = self.rng.next_u64() % M31_U64;
-        let s1 = self.rng.next_u64() % M31_U64;
-        let s2 = (s + 2 * M31_U64 - s0 - s1) % M31_U64;
-        let s_m61 = self.share_u64(s);
-        let s_bits: Vec<Sh3> = (0..31).map(|k| self.share_u64((s >> k) & 1)).collect();
+    /// Convert 3-party additive shares `(u_0, u_1, u_2)` modulo `q` (`2 <= q < M61`) representing an
+    /// **unsigned** integer `u in [0, q - 1]` into exact `M61` shares `[u]` via 1-round uniform-pad masking
+    /// and exact `ceil(log2(q))`-bit wrap comparison `[c_q < s]`. Uses exact rejection sampling (`TVD == 0`).
+    pub fn convert_unsigned_mod_q_to_m61(&mut self, u_q: [u64; 3], q: u64) -> Sh3 {
+        assert!(q >= 2 && q < M61, "convert_unsigned_mod_q_to_m61 modulus {q} out of (1, M61)");
+        let q_bits = (64 - (q - 1).leading_zeros()) as usize;
+        assert!(q_bits <= 61);
 
-        // Online: open ONLY uniformly masked c31 = (y + OFF31 + s) mod M31
-        let m0 = (y_m31[0] + OFF31 + s0) % M31_U64;
-        let m1 = (y_m31[1] + s1) % M31_U64;
-        let m2 = (y_m31[2] + s2) % M31_U64;
-        let c31 = (m0 + m1 + m2) % M31_U64;
+        // Offline uniform mask s in [0, q) shared in both Z_q (rejection-sampled) and M61 with q_bits bits!
+        let s = self.offline.rng.below(q);
+        let s_q = self.offline.deal_mod_q(s, q);
+        let s_m61 = self.offline.deal_u64(s);
+        let mut s_bits = [Sh3::default(); 61];
+        for k in 0..q_bits {
+            s_bits[k] = self.offline.deal_u64((s >> k) & 1);
+        }
 
-        // Exact wrap bit w31 = [c31 < s] in M61 (since y' = y + 2^30 in (0, M31), y' + s >= M31 iff c31 < s!)
-        let (w31, _) = self.lt_eq_pub_secret_bits(c31, &s_bits);
+        // Online: open ONLY uniformly masked c_q = (u + s) mod q (u128 avoids any u64 wrap for q ~ 2^58).
+        let q128 = q as u128;
+        let m0 = ((u_q[0] % q) as u128 + s_q[0] as u128) % q128;
+        let m1 = ((u_q[1] % q) as u128 + s_q[1] as u128) % q128;
+        let m2 = ((u_q[2] % q) as u128 + s_q[2] as u128) % q128;
+        let c_q = ((m0 + m1 + m2) % q128) as u64;
 
-        // Exact integer y = c31 - s + w31 * M31 - OFF31 in M61 shares
-        let mut res = Self::sub(Self::pub_const(c31), s_m61);
-        res = Self::add(res, Self::mul_pub(w31, M31_U64));
-        res = Self::sub(res, Self::pub_const(OFF31));
-        self.stats.comm_bytes_per_party += 4;
+        // Exact wrap bit w_q = [c_q < s] in M61 (exact across ALL u in [0, q - 1] and ALL s in [0, q - 1]!).
+        let w_q = self.lt_pub_secret_bits(c_q, &s_bits[..q_bits]);
+
+        let mut res = Self::sub(Self::pub_const(c_q), s_m61);
+        res = Self::add(res, Self::mul_pub(w_q, q));
+        self.stats.rounds += 1;
+        self.stats.comm_bytes_per_party += ((q_bits + 7) / 8) as u64;
         res
+    }
+
+    /// Convert 3-party additive shares `(y_0, y_1, y_2)` modulo an odd modulus `q` (`3 <= q < M61`)
+    /// representing a centered signed integer `y in [-(q - 1)/2, +(q - 1)/2]` directly into `M61` shares `[y]`.
+    /// Zero `open_raw`, unbiased rejection sampling (`TVD == 0`), exact at both endpoints `±(q - 1)/2`!
+    pub fn convert_mod_q_to_m61(&mut self, y_q: [u64; 3], q: u64) -> Sh3 {
+        assert!(q >= 3 && (q & 1) == 1 && q < M61, "convert_mod_q_to_m61 requires odd 3 <= q < M61");
+        let off_q = (q - 1) >> 1;
+        let shifted = [
+            (((y_q[0] % q) as u128 + off_q as u128) % (q as u128)) as u64,
+            y_q[1] % q,
+            y_q[2] % q,
+        ];
+        let u_m61 = self.convert_unsigned_mod_q_to_m61(shifted, q);
+        Self::sub(u_m61, Self::pub_const(off_q))
+    }
+
+    /// Convert 3-party additive shares `(y_0, y_1, y_2)` modulo `M31 = 2^31 - 1` (representing a symmetric
+    /// signed integer `y in [-(2^30 - 1), +(2^30 - 1)]`, including `+2^30 - 1` without sign flip!) into `M61`.
+    pub fn convert_m31_to_m61(&mut self, y_m31: [u64; 3]) -> Sh3 {
+        self.convert_mod_q_to_m61(y_m31, (1u64 << 31) - 1)
+    }
+
+    /// Convert 3-party additive shares `(z_0, z_1, z_2)` modulo `Q_STREAM` (representing a centered noisy RLWE
+    /// phase `z = Delta * y_q + e_total` in `[-(Q_STREAM - 1)/2, +(Q_STREAM - 1)/2]`) directly into `M61` shares
+    /// `[z]` for oblivious MPC rounding `ctx.trunc([z], delta_bits)`. Zero smudge noise, zero `open_raw`!
+    pub fn convert_q_stream_to_m61(&mut self, z_q: [u64; 3], q_stream: u64) -> Sh3 {
+        self.convert_mod_q_to_m61(z_q, q_stream)
+    }
+
+    /// Oblivious 2-prime Garner CRT lift from 3-party shares modulo `(p1, p2)` (`p1 * p2 > 2^59`, e.g.,
+    /// `p1 = 2^31 - 1`, `p2 = 2^31 - 19`) directly into `M61` shares `[y]` for any signed `y in [-2^58, 2^58 - 1]`.
+    ///
+    /// Zero `open_raw`: shifts both limbs by `SIGNED_OFFSET = 2^58`, lifts `u1 in [0, p1)` into `M61`, converts
+    /// `[u1]` to `Z_{p2}`, computes `[t] = [(u2 - u1) * p1^-1 mod p2]`, lifts `t in [0, p2)` into `M61`, and
+    /// recombines exact integer `[y] = [u1] + p1 * [t] - 2^58` locally in `M61`!
+    pub fn convert_crt2_to_m61(
+        &mut self,
+        y_p1: [u64; 3],
+        p1: u64,
+        y_p2: [u64; 3],
+        p2: u64,
+        inv_p1_mod_p2: u64,
+    ) -> Sh3 {
+        assert!((p1 as u128) * (p2 as u128) > (2u128 * SIGNED_OFFSET as u128), "CRT modulus must exceed 2^59");
+        let off_p1 = SIGNED_OFFSET % p1;
+        let off_p2 = SIGNED_OFFSET % p2;
+        let u1_p1 = [(y_p1[0] % p1 + off_p1) % p1, y_p1[1] % p1, y_p1[2] % p1];
+        let u2_p2 = [(y_p2[0] % p2 + off_p2) % p2, y_p2[1] % p2, y_p2[2] % p2];
+
+        // 1. Lift unsigned u1 in [0, p1) -> M61 shares.
+        let u1_m61 = self.convert_unsigned_mod_q_to_m61(u1_p1, p1);
+        // 2. Convert [u1] mod M61 -> Z_{p2} additive shares (0 bit-comparisons!).
+        let u1_p2 = self.convert_m61_to_mod_q(u1_m61, p2);
+        // 3. Local Garner coefficient t = (u2 - u1) * inv_p1_mod_p2 mod p2.
+        let p2_128 = p2 as u128;
+        let inv_128 = inv_p1_mod_p2 as u128;
+        let mut t_p2 = [0u64; 3];
+        for p in 0..3 {
+            let diff = (u2_p2[p] as u128 + p2_128 - u1_p2[p] as u128) % p2_128;
+            t_p2[p] = ((diff * inv_128) % p2_128) as u64;
+        }
+        // 4. Lift unsigned t in [0, p2) -> M61 shares and recombine exact integer u1 + p1 * t - 2^58!
+        let t_m61 = self.convert_unsigned_mod_q_to_m61(t_p2, p2);
+        let y_off = Self::add(u1_m61, Self::mul_pub(t_m61, p1));
+        Self::sub(y_off, Self::pub_const(SIGNED_OFFSET))
     }
 }

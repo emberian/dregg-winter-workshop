@@ -7,9 +7,12 @@ license = "Apache-2.0 OR MIT"
 description = "Confidential Bonsai 2.5 (2B/27B) rank-r LoRA fine-tuning engine: forward + reverse-mode VJP, Strategy B2 checkpointing, self-adjoint public-transpose GEMMs, and M61 optimizers"
 
 [dependencies]
+blake3 = { workspace = true }
 bonsai-model = { path = "../bonsai-model" }
 dark-pouw = { path = "../dark-pouw" }
 dragons-breath-core = { path = "../../../dragons-breath/crates/dragons-breath-core", features = ["std"] }
+getrandom = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+zeroize = { workspace = true }
