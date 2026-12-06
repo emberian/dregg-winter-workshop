@@ -37,6 +37,10 @@ struct stream_gpu::tables {
     int n = 0, bits = 0;
     buf_ptr tab, aspec, s, o;
     size_t aspec_bytes = 0;
+    std::vector<uint64_t> aspec_src; // cached host copy of last uploaded a_specs
+    // Reusable scratch for scan() stored in rings[0].
+    buf_ptr scan_bin, scan_y;
+    size_t scan_bin_bytes = 0, scan_y_bytes = 0;
 };
 
 struct stream_gpu::packed {
@@ -120,15 +124,22 @@ bool stream_gpu::chain_inputs(int n, const std::vector<uint64_t> & a_specs, cons
     }
     tables * t = ring_tables(n, err);
     if (!t) return false;
-    // the kernel wants the A spectra in natural slot order
-    std::vector<uint64_t> nat(a_specs.size());
-    for (int i = 0; i < n; ++i) {
-        int r = 0;
-        for (int b = 0; b < t->bits; ++b) r |= ((i >> b) & 1) << (t->bits - 1 - b);
-        for (size_t base = 0; base < a_specs.size(); base += (size_t) n) nat[base + i] = a_specs[base + r];
-    }
+    // Skip redundant bit-reversal and upload across blocks of the same layer when a_specs is unchanged.
     const size_t words = (size_t) n * n;
-    if (!ensure(dev, t->aspec, t->aspec_bytes, 8 * nat.size(), err) || !stream_buf_write(t->aspec.get(), nat.data(), 8 * nat.size(), err)) return false;
+    if (!t->aspec || t->aspec_src != a_specs) {
+        std::vector<uint64_t> nat(a_specs.size());
+        for (int i = 0; i < n; ++i) {
+            int r = 0;
+            for (int b = 0; b < t->bits; ++b) r |= ((i >> b) & 1) << (t->bits - 1 - b);
+            for (size_t base = 0; base < a_specs.size(); base += (size_t) n) nat[base + i] = a_specs[base + r];
+        }
+        if (!ensure(dev, t->aspec, t->aspec_bytes, 8 * nat.size(), err) ||
+            !stream_buf_write(t->aspec.get(), nat.data(), 8 * nat.size(), err)) {
+            t->aspec_src.clear();
+            return false;
+        }
+        t->aspec_src = a_specs;
+    }
     if (!t->s) t->s.reset(stream_buf_new(dev, 8 * words, err));
     if (!t->o) t->o.reset(stream_buf_new(dev, 8 * words, err));
     if (!t->s || !t->o) return false;
@@ -171,43 +182,80 @@ bool stream_gpu::scan(const stream_weight & w, const int64_t * b, size_t rows, s
         return false;
     }
     const size_t total = rows * (size_t) w.k, k4 = (size_t) ((w.k + 3) / 4);
-    std::vector<int64_t> rem(b, b + total);
-    int planes = 1;
-    {
-        uint64_t mag = 0;
-        for (int64_t v : rem) mag = std::max<uint64_t>(mag, (uint64_t) std::llabs(v));
+    int64_t min_v = 0, max_v = 0;
+    for (size_t i = 0; i < total; ++i) {
+        const int64_t v = b[i];
+        const uint64_t mag = v < 0 ? (uint64_t) (-(v + 1)) + 1 : (uint64_t) v;
         if (mag > STREAM_Q / 2) {
             err = "stream scan: entry outside [-q/2, q/2]";
             return false;
         }
-        while (planes < MAX_PLANES && mag >= (127ull << (8 * (planes - 1)))) ++planes;
+        if (v < min_v) min_v = v;
+        if (v > max_v) max_v = v;
     }
-    std::vector<uint32_t> bp((size_t) planes * rows * k4, 0);
-    for (int u = 0; u < planes; ++u) {
-        for (size_t r = 0; r < rows; ++r) {
-            for (int64_t kk = 0; kk < w.k; ++kk) {
-                int64_t & x = rem[r * w.k + kk];
-                const int64_t d = ((x + 128) & 255) - 128;
-                bp[((size_t) u * rows + r) * k4 + kk / 4] |= ((uint32_t) d & 255u) << (8 * (kk % 4));
-                x = (x - d) >> 8;
+    // step(x) = (x - (((x + 128) & 255) - 128)) >> 8 is monotone in x, so min_v and max_v determine exact plane count.
+    int planes = 0;
+    int64_t lo = min_v, hi = max_v;
+    while (lo != 0 || hi != 0) {
+        if (planes == MAX_PLANES) {
+            err = "stream scan: |b| needs more than eight digit planes";
+            return false;
+        }
+        const int64_t d_lo = ((lo + 128) & 255) - 128;
+        const int64_t d_hi = ((hi + 128) & 255) - 128;
+        lo = (lo - d_lo) >> 8;
+        hi = (hi - d_hi) >> 8;
+        ++planes;
+    }
+    if (planes == 0) planes = 1;
+    const size_t plane_stride = rows * k4;
+    std::vector<uint32_t> bp((size_t) planes * plane_stride, 0);
+    for (size_t r = 0; r < rows; ++r) {
+        const int64_t * row_in = b + r * (size_t) w.k;
+        const size_t row_out = r * k4;
+        for (size_t kk4 = 0; kk4 < k4; ++kk4) {
+            const int64_t base = (int64_t) kk4 * 4;
+            int64_t x0 = row_in[base];
+            int64_t x1 = base + 1 < w.k ? row_in[base + 1] : 0;
+            int64_t x2 = base + 2 < w.k ? row_in[base + 2] : 0;
+            int64_t x3 = base + 3 < w.k ? row_in[base + 3] : 0;
+            for (int u = 0; u < planes; ++u) {
+                const int64_t d0 = ((x0 + 128) & 255) - 128;
+                const int64_t d1 = ((x1 + 128) & 255) - 128;
+                const int64_t d2 = ((x2 + 128) & 255) - 128;
+                const int64_t d3 = ((x3 + 128) & 255) - 128;
+                x0 = (x0 - d0) >> 8;
+                x1 = (x1 - d1) >> 8;
+                x2 = (x2 - d2) >> 8;
+                x3 = (x3 - d3) >> 8;
+                bp[(size_t) u * plane_stride + row_out + kk4] =
+                    ((uint32_t) d0 & 255u) | (((uint32_t) d1 & 255u) << 8) |
+                    (((uint32_t) d2 & 255u) << 16) | (((uint32_t) d3 & 255u) << 24);
             }
+            GGML_ASSERT(x0 == 0 && x1 == 0 && x2 == 0 && x3 == 0);
         }
     }
-    for (int64_t v : rem) GGML_ASSERT(v == 0);
     const auto pw = device_weight(w, err);
     if (!pw) return false;
-    buf_ptr bin(stream_buf_new(dev, 4 * bp.size(), err)), y(stream_buf_new(dev, 8 * rows * (size_t) w.n, err));
-    if (!bin || !y || !stream_buf_write(bin.get(), bp.data(), 4 * bp.size(), err)) return false;
+    auto & cache = rings[0];
+    if (!cache) cache = std::make_unique<tables>();
+    const size_t bin_bytes = 4 * bp.size();
+    const size_t y_bytes = 8 * rows * (size_t) w.n;
+    if (!ensure(dev, cache->scan_bin, cache->scan_bin_bytes, bin_bytes, err) ||
+        !ensure(dev, cache->scan_y, cache->scan_y_bytes, y_bytes, err) ||
+        !stream_buf_write(cache->scan_bin.get(), bp.data(), bin_bytes, err)) {
+        return false;
+    }
     for (size_t r0 = 0; r0 < rows; r0 += ROWS_PER_SUBMIT) {
         const size_t cnt = std::min(ROWS_PER_SUBMIT, rows - r0);
         const uint32_t push[4] = {(uint32_t) rows, (uint32_t) k4, (uint32_t) w.n, (uint32_t) planes | (uint32_t) (r0 << 8)};
-        if (!stream_dispatch(dev, SK_SCAN, 0, {pw->w.get(), bin.get(), y.get()}, push, (uint32_t) ((w.n + 63) / 64),
-                             (uint32_t) ((cnt + 3) / 4), &kernel_ms, err)) {
+        if (!stream_dispatch(dev, SK_SCAN, 0, {pw->w.get(), cache->scan_bin.get(), cache->scan_y.get()}, push,
+                             (uint32_t) ((w.n + 63) / 64), (uint32_t) ((cnt + 3) / 4), &kernel_ms, err)) {
             return false;
         }
     }
     out.resize(rows * (size_t) w.n);
-    return stream_buf_read(y.get(), out.data(), 8 * out.size(), err);
+    return stream_buf_read(cache->scan_y.get(), out.data(), y_bytes, err);
 }
 
 } // namespace dpw

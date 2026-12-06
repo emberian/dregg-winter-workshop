@@ -50,12 +50,13 @@
 //! `lean/Dreggference/EnclaveQuorum.lean` proves the pinning rules and the one-honest-share privacy
 //! argument for an additive split; [`retarget`] is the threshold form of its `reshare`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use dark_pouw::bonsai_ternary_pouw::IntWeight;
 use dark_pouw::stream_reinspire::{
-    tau, DirectStreamSketch, KskUpload, StreamLayerParams, StreamParams, Q_STREAM, STREAM_Q_BITS, STREAM_SKETCH_TAU,
+    tau, DirectStreamSketch, KskUpload, StreamLayerParams, StreamParams, Q_STREAM, STREAM_Q_BITS, STREAM_Q_FOLD,
+    STREAM_SKETCH_TAU,
 };
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256, Sha384};
@@ -87,6 +88,8 @@ pub const OP_CERTIFY: u8 = 10;
 /// Independent random combinations per dealing check: a malformed dealing passes with `<= (t / Q)^2`.
 pub const CERTIFY_PROBES: usize = 2;
 const MASK_DOMAIN: &[u8] = b"DRGQUORUM/MASK/v1";
+const DEAL_CFG_DOMAIN: &[u8] = b"DRGQUORUM/DEAL_CFG/v1";
+const MASK_POLY_DOMAIN: &[u8] = b"DRGQUORUM/MASK_POLY/v1";
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum QuorumError {
@@ -276,6 +279,9 @@ impl QuorumConfig {
         if n > MAX_SHARDS {
             return bad(format!("at most {MAX_SHARDS} shards"));
         }
+        if t > MAX_SHARDS || e > MAX_SHARDS {
+            return bad(format!("threshold t = {t} and max_byzantine_e = {e} must be at most {MAX_SHARDS}"));
+        }
         if n < self.round_quorum() {
             return bad(format!("N = {n} < t + 1 + 2e = {}", self.round_quorum()));
         }
@@ -358,18 +364,35 @@ pub fn privacy_holds(cfg: &QuorumConfig, exposed: &BTreeSet<usize>) -> bool {
 // Shamir sharing over F_Q
 // ---------------------------------------------------------------------------------------------
 
-fn add_q(a: u64, b: u64) -> u64 {
-    let s = a + b;
-    if s >= Q_STREAM { s - Q_STREAM } else { s }
+const MASK_58: u64 = (1u64 << STREAM_Q_BITS) - 1;
+
+/// Exact branchless reduction `v mod Q_STREAM` for any `v: u128`, using `2^58 == STREAM_Q_FOLD (mod Q_STREAM)`.
+#[inline]
+fn reduce_u128_q(v: u128) -> u64 {
+    let f = STREAM_Q_FOLD as u128;
+    // v < 2^128 => v_hi < 2^70 => t1 < 9 * 2^98 < 2^102.
+    let t1 = ((v as u64 & MASK_58) as u128).wrapping_add((v >> STREAM_Q_BITS).wrapping_mul(f));
+    // t1_hi < 9 * 2^40 => t2 < 81 * 2^68 + 2^58 < 2^75.
+    let t2 = ((t1 as u64 & MASK_58) as u128).wrapping_add((t1 >> STREAM_Q_BITS).wrapping_mul(f));
+    // t2_hi <= 82944 => s <= (2^58 - 1) + 82944 * STREAM_Q_FOLD < 2 * Q_STREAM.
+    let s = (t2 as u64 & MASK_58).wrapping_add(((t2 >> STREAM_Q_BITS) as u64).wrapping_mul(STREAM_Q_FOLD));
+    if s >= Q_STREAM { s.wrapping_sub(Q_STREAM) } else { s }
 }
 
+#[inline]
+fn add_q(a: u64, b: u64) -> u64 {
+    let s = a.wrapping_add(b);
+    if s >= Q_STREAM { s.wrapping_sub(Q_STREAM) } else { s }
+}
+
+#[inline]
 fn sub_q(a: u64, b: u64) -> u64 {
-    if a >= b { a - b } else { a + Q_STREAM - b }
+    if a >= b { a.wrapping_sub(b) } else { a.wrapping_add(Q_STREAM).wrapping_sub(b) }
 }
 
 #[inline]
 fn mul_q(a: u64, b: u64) -> u64 {
-    ((a as u128 * b as u128) % Q_STREAM as u128) as u64
+    reduce_u128_q((a as u128).wrapping_mul(b as u128))
 }
 
 /// The evaluation point of shard `i` (`0`-based): `alpha_i = i + 1`, never `0`.
@@ -491,9 +514,13 @@ pub fn shard_unmask(a1: &[u64], a2: &[u64], share: &[u64]) -> Result<Vec<u64>, Q
 // ---------------------------------------------------------------------------------------------
 
 /// `sum_j w_j y_j mod Q` for up to [`MAX_SHARDS`] terms (`256 * 2^116 < 2^128`).
+#[inline]
 fn dot_column(w: &[u64], ys: impl Iterator<Item = u64>) -> u64 {
-    let s: u128 = w.iter().zip(ys).map(|(&a, b)| a as u128 * b as u128).sum();
-    (s % Q_STREAM as u128) as u64
+    let mut s = 0u128;
+    for (&a, b) in w.iter().zip(ys) {
+        s = s.wrapping_add((a as u128).wrapping_mul(b as u128));
+    }
+    reduce_u128_q(s)
 }
 
 /// A responder (index into the decoder input) whose value at `coordinate` is off the polynomial
@@ -505,7 +532,7 @@ pub struct Conviction {
     pub coordinate: usize,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Decoded {
     /// The shared value at `X = 0`, every coordinate.
     pub value: Vec<u64>,
@@ -531,12 +558,19 @@ pub fn decode_robust(
     rho_source: &mut impl FnMut() -> u64,
 ) -> Result<Decoded, QuorumError> {
     let r = xs.len();
-    let need = t + 1 + e;
-    if ys.len() != r || r < need.max(t + 2) {
-        return Err(QuorumError::TooFewReplies { have: r, need: need.max(t + 2) });
+    let Some(need) = t.checked_add(1).and_then(|v| v.checked_add(e)) else {
+        return Err(QuorumError::BadShare);
+    };
+    let min_need = need.max(t.saturating_add(2));
+    if t == 0 || ys.len() != r || r < min_need {
+        return Err(QuorumError::TooFewReplies { have: r, need: min_need });
+    }
+    let mut seen_x = BTreeSet::new();
+    if xs.iter().any(|&x| x == 0 || x >= Q_STREAM || !seen_x.insert(x)) {
+        return Err(QuorumError::BadShare);
     }
     let count = ys[0].len();
-    if ys.iter().any(|y| y.len() != count) {
+    if ys.iter().any(|y| y.len() != count || y.iter().any(|&v| v >= Q_STREAM)) {
         return Err(QuorumError::BadShare);
     }
     let mut live: Vec<usize> = (0..r).collect();
@@ -700,11 +734,36 @@ impl ReplyHeader {
 /// `(alpha, Merkle root of the share)` for every shard dealt to.
 pub type ShareRoots = Vec<(u64, [u8; 32])>;
 
-/// `session_id || count || k || k x (alpha || share root)`: the share roots of one dealing.
-pub fn certify_body(session_id: u32, count: u64, roots: &[(u64, [u8; 32])]) -> Vec<u8> {
-    let mut b = Vec::with_capacity(16 + roots.len() * 40);
+/// Domain-separated commitment to one dealing's non-share metadata (`pad_e || provision_header`).
+/// Bound into [`certify_body`] so every shard verifies all shards received identical dealing
+/// parameters before signing `OP_CERTIFY`, closing dealer metadata-equivocation framing.
+pub fn deal_config_digest(pad_e: usize, header: &[u8]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(DEAL_CFG_DOMAIN);
+    h.update(&(pad_e as u32).to_le_bytes());
+    h.update(header);
+    *h.finalize().as_bytes()
+}
+
+/// Content-addressed commitment to `(blocks, a1 || a2)` loaded via `OP_LOAD_MASK`, preventing a
+/// malicious dealer from loading different mask polynomials under one `mask_id` on different shards.
+pub fn mask_poly_digest(blocks: usize, flat: &[u64]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(MASK_POLY_DOMAIN);
+    h.update(&(blocks as u32).to_le_bytes());
+    for &v in flat {
+        h.update(&v.to_le_bytes());
+    }
+    *h.finalize().as_bytes()
+}
+
+/// `session_id || count || config_digest || k || k x (alpha || share root)`: the dealing metadata
+/// commitment and share roots of one dealing.
+pub fn certify_body(session_id: u32, count: u64, config_digest: &[u8; 32], roots: &[(u64, [u8; 32])]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(48 + roots.len() * 40);
     b.extend_from_slice(&session_id.to_le_bytes());
     b.extend_from_slice(&count.to_le_bytes());
+    b.extend_from_slice(config_digest);
     b.extend_from_slice(&(roots.len() as u32).to_le_bytes());
     for (a, r) in roots {
         b.extend_from_slice(&a.to_le_bytes());
@@ -713,20 +772,26 @@ pub fn certify_body(session_id: u32, count: u64, roots: &[(u64, [u8; 32])]) -> V
     b
 }
 
-/// The parsed [`certify_body`], or `None` if malformed.
-pub fn parse_certify_body(body: &[u8]) -> Option<(u32, u64, ShareRoots)> {
+/// The parsed [`certify_body`], or `None` if malformed or containing invalid/duplicate alphas.
+pub fn parse_certify_body(body: &[u8]) -> Option<(u32, u64, [u8; 32], ShareRoots)> {
     let id = u32::from_le_bytes(body.get(..4)?.try_into().ok()?);
     let count = u64::from_le_bytes(body.get(4..12)?.try_into().ok()?);
-    let k = u32::from_le_bytes(body.get(12..16)?.try_into().ok()?) as usize;
-    let rest = body.get(16..)?;
-    if k > MAX_SHARDS || rest.len() != k * 40 {
+    let config_digest: [u8; 32] = body.get(12..44)?.try_into().ok()?;
+    let k = u32::from_le_bytes(body.get(44..48)?.try_into().ok()?) as usize;
+    let rest = body.get(48..)?;
+    if k == 0 || k > MAX_SHARDS || rest.len() != k * 40 {
         return None;
     }
-    let roots = rest
-        .chunks_exact(40)
-        .map(|c| (u64::from_le_bytes(c[..8].try_into().expect("8")), c[8..].try_into().expect("32")))
-        .collect();
-    Some((id, count, roots))
+    let mut seen = BTreeSet::new();
+    let mut roots = Vec::with_capacity(k);
+    for c in rest.chunks_exact(40) {
+        let a = u64::from_le_bytes(c[..8].try_into().expect("8"));
+        if a == 0 || a >= Q_STREAM || !seen.insert(a) {
+            return None;
+        }
+        roots.push((a, c[8..].try_into().expect("32")));
+    }
+    Some((id, count, config_digest, roots))
 }
 
 /// Pad scalars dealt with every share: [`MERKLE_LEAF`]` * e` reply pads, then the
@@ -743,30 +808,38 @@ pub const fn pad_len(e: usize) -> usize {
 /// choose `gamma` because the shards fixed their roots first. The pads keep the opened value
 /// uniform, so the check says nothing about the secret.
 pub fn certify_values(session_nonce: &[u8; 32], body: &[u8], dealt: &[u64]) -> [u64; CERTIFY_PROBES] {
-    let (share, pads) = dealt.split_at(dealt.len().saturating_sub(CERTIFY_PROBES));
+    assert!(dealt.len() >= CERTIFY_PROBES, "dealt vector shorter than CERTIFY_PROBES");
+    let (share, pads) = dealt.split_at(dealt.len() - CERTIFY_PROBES);
     let mut h = blake3::Hasher::new();
     h.update(CERTIFY_DOMAIN);
     h.update(session_nonce);
     h.update(body);
     let mut xof = h.finalize_xof();
-    let mut word = [0u8; 8];
+    let mut buf = [0u8; 1024];
+    let mut pos = buf.len();
     let mut next = || {
-        xof.fill(&mut word);
-        u64::from_le_bytes(word)
+        if pos == buf.len() {
+            xof.fill(&mut buf);
+            pos = 0;
+        }
+        let w = u64::from_le_bytes(buf[pos..pos + 8].try_into().expect("8"));
+        pos += 8;
+        w
     };
     let mut acc = [0u128; CERTIFY_PROBES];
     let mut out = [0u64; CERTIFY_PROBES];
     for (c, &x) in share.iter().enumerate() {
+        let xu = x as u128;
         for (a, o) in acc.iter_mut().zip(out.iter_mut()) {
-            *a += uniform_q(&mut next) as u128 * x as u128;
-            if c % 1024 == 1023 {
-                *o = add_q(*o, (*a % Q_STREAM as u128) as u64);
+            *a = a.wrapping_add((uniform_q(&mut next) as u128).wrapping_mul(xu));
+            if c & 1023 == 1023 {
+                *o = add_q(*o, reduce_u128_q(*a));
                 *a = 0;
             }
         }
     }
     for ((a, o), &p) in acc.iter().zip(out.iter_mut()).zip(pads) {
-        *o = add_q(add_q(*o, (*a % Q_STREAM as u128) as u64), p);
+        *o = add_q(add_q(*o, reduce_u128_q(*a)), p);
     }
     out
 }
@@ -782,35 +855,52 @@ fn mask_reader(session_nonce: &[u8; 32], round: u32, digest: &[u8; 32]) -> blake
     h.finalize_xof()
 }
 
+#[inline]
 fn next_coeff(xof: &mut blake3::OutputReader) -> u64 {
     let mut w = [0u8; 16];
     xof.fill(&mut w);
-    (u128::from_le_bytes(w) % Q_STREAM as u128) as u64
+    reduce_u128_q(u128::from_le_bytes(w))
 }
 
 /// The coefficients `h_{c,k}` of [`reply_mask`] at coordinate `c`.
 pub fn mask_coefficients(session_nonce: &[u8; 32], round: u32, digest: &[u8; 32], e: usize, c: usize) -> Vec<u64> {
     let mut xof = mask_reader(session_nonce, round, digest);
-    xof.set_position((c * e * 16) as u64);
+    xof.set_position((c as u64).checked_mul(e as u64).and_then(|v| v.checked_mul(16)).expect("mask XOF offset"));
     (0..e).map(|_| next_coeff(&mut xof)).collect()
 }
 
 /// The blinding of one reply: `r[c] = sum_k h_{c,k} w[(c mod MERKLE_LEAF) e + k]` over `count`
-/// coordinates, for reply pads `w` (`MERKLE_LEAF * e` scalars). Linear in `w`: a shard applies it
-/// to its pad shares and adds a share of the mask, the client applies it to the pads it dealt
-/// and subtracts the mask. A receipt opens one leaf, so each pad offset is seen at most once
+/// coordinates, for reply pads `w` (`MERKLE_LEAF * e` scalars, `e >= 1`). Linear in `w`: a shard
+/// applies it to its pad shares and adds a share of the mask, the client applies it to the pads it
+/// dealt and subtracts the mask. A receipt opens one leaf, so each pad offset is seen at most once
 /// per receipt; with at most `e` receipts per session and independent `h`, the opened masks are
 /// uniform.
 pub fn reply_mask(session_nonce: &[u8; 32], round: u32, digest: &[u8; 32], pads: &[u64], count: usize) -> Vec<u64> {
+    assert!(
+        !pads.is_empty() && pads.len() % MERKLE_LEAF == 0,
+        "reply_mask requires MERKLE_LEAF * e pads with e >= 1"
+    );
     let e = pads.len() / MERKLE_LEAF;
     let mut xof = mask_reader(session_nonce, round, digest);
-    (0..count)
-        .map(|c| {
-            let w = &pads[(c % MERKLE_LEAF) * e..(c % MERKLE_LEAF + 1) * e];
-            let s: u128 = w.iter().map(|&x| next_coeff(&mut xof) as u128 * x as u128).sum();
-            (s % Q_STREAM as u128) as u64
-        })
-        .collect()
+    let mut buf = [0u8; 1024];
+    let mut pos = buf.len();
+    let mut out = Vec::with_capacity(count);
+    for c in 0..count {
+        let base = (c & (MERKLE_LEAF - 1)) * e;
+        let w = &pads[base..base + e];
+        let mut s = 0u128;
+        for &x in w {
+            if pos == buf.len() {
+                xof.fill(&mut buf);
+                pos = 0;
+            }
+            let h = reduce_u128_q(u128::from_le_bytes(buf[pos..pos + 16].try_into().expect("16")));
+            pos += 16;
+            s = s.wrapping_add((h as u128).wrapping_mul(x as u128));
+        }
+        out.push(reduce_u128_q(s));
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -947,6 +1037,7 @@ impl ShardBlameReceipt {
         allowed_binaries: &BTreeSet<[u8; 48]>,
         time: VerifyTime,
     ) -> Result<([u8; 32], TeeVendor), BlameError> {
+        cfg.validate().map_err(BlameError::Attestation)?;
         let (t, e) = (cfg.threshold_t, cfg.max_byzantine_e);
         if (self.threshold_t, self.max_byzantine_e) != (t, e) {
             return Err(BlameError::ConfigMismatch(self.threshold_t, self.max_byzantine_e));
@@ -954,17 +1045,31 @@ impl ShardBlameReceipt {
         if self.witnesses.len() < t + 1 + e {
             return Err(BlameError::TooFewWitnesses { have: self.witnesses.len(), need: t + 1 + e });
         }
+        if self.witnesses.len() >= MAX_SHARDS {
+            return Err(BlameError::DuplicateShard);
+        }
         let points: Vec<&BlamePoint> = std::iter::once(&self.accused).chain(&self.witnesses).collect();
         let alphas: BTreeSet<u64> = points.iter().map(|p| p.alpha).collect();
         let keys: BTreeSet<[u8; 32]> = points.iter().map(|p| p.signer.sig_pk).collect();
-        if alphas.len() != points.len() || keys.len() != points.len() || alphas.contains(&0) {
+        if alphas.len() != points.len()
+            || keys.len() != points.len()
+            || alphas.iter().any(|&a| a == 0 || a >= Q_STREAM)
+        {
             return Err(BlameError::DuplicateShard);
         }
         let session = |b: &[u8]| b.get(..4).map(|s| u32::from_le_bytes(s.try_into().expect("4")));
-        match (parse_certify_body(&self.certify_body), session(&self.request_body)) {
-            (Some((id, _, _)), Some(rid)) if id == rid && self.coordinate < self.count => {}
+        let roots = match (parse_certify_body(&self.certify_body), session(&self.request_body)) {
+            (Some((id, _, _, roots)), Some(rid))
+                if id == rid
+                    && self.op != OP_CERTIFY
+                    && self.round > self.certify_round
+                    && self.count > 0
+                    && self.coordinate < self.count =>
+            {
+                roots
+            }
             _ => return Err(BlameError::SessionMismatch),
-        }
+        };
         let policy = QuorumPolicy {
             anchors: anchors.clone(),
             allowed_binaries: allowed_binaries.clone(),
@@ -973,12 +1078,22 @@ impl ShardBlameReceipt {
             time,
         };
         let mut accused_vendor = None;
+        let mut per_silicon: BTreeMap<TeeVendor, usize> = BTreeMap::new();
         let certify_digest = request_digest(OP_CERTIFY, &self.certify_body);
         let reply_digest = request_digest(self.op, &self.request_body);
         let leaf = (self.coordinate as usize) / MERKLE_LEAF;
+        let leaf_offset = (self.coordinate as usize) % MERKLE_LEAF;
         for p in &points {
             let vendor = p.signer.verify(&policy)?;
             accused_vendor.get_or_insert(vendor);
+            let have = per_silicon.entry(vendor).and_modify(|c| *c += 1).or_insert(1);
+            if *have > cfg.max_per_silicon {
+                return Err(BlameError::Attestation(QuorumError::SiliconOverCap {
+                    vendor,
+                    have: *have,
+                    cap: cfg.max_per_silicon,
+                }));
+            }
             let certify = ReplyHeader {
                 session_nonce: self.session_nonce,
                 alpha: p.alpha,
@@ -1000,8 +1115,14 @@ impl ShardBlameReceipt {
             if !certify.verify(&p.signer.sig_pk, &p.certify_sig) || !reply.verify(&p.signer.sig_pk, &p.reply_sig) {
                 return Err(BlameError::BadSignature(p.alpha));
             }
-            if !merkle_verify(&p.reply_root, self.count, leaf, &p.leaf, &p.path) {
+            if p.leaf.len() <= leaf_offset
+                || p.leaf.iter().any(|&v| v >= Q_STREAM)
+                || !merkle_verify(&p.reply_root, self.count, leaf, &p.leaf, &p.path)
+            {
                 return Err(BlameError::BadMerkleProof(p.alpha));
+            }
+            if p.certify.iter().any(|&v| v >= Q_STREAM) || !roots.iter().any(|&(a, _)| a == p.alpha) {
+                return Err(BlameError::DealingInconsistent);
             }
         }
         let xs: Vec<u64> = points.iter().map(|p| p.alpha).collect();
@@ -1520,7 +1641,8 @@ mod tests {
             shares[liar][coord] = add_q(shares[liar][coord], 1);
         }
         let roots: Vec<(u64, [u8; 32])> = (0..n).map(|i| (alpha(i), payload_root(&shares[i]))).collect();
-        let cbody = certify_body(77, RING_N as u64, &roots);
+        let cfg_digest = deal_config_digest(cfg.max_byzantine_e, b"fixture-header");
+        let cbody = certify_body(77, RING_N as u64, &cfg_digest, &roots);
         let sh = shards(r, n);
         let certs: Vec<([u64; 2], [u8; 64])> = (0..n)
             .map(|i| {
@@ -1656,5 +1778,123 @@ mod tests {
         let xs: Vec<u64> = (2..5).map(alpha).collect();
         let ys: Vec<&[u64]> = (2..5).map(|i| parts[i].as_slice()).collect();
         assert_eq!(interpolate_at_zero(&xs, &ys), shard_unmask(&a1, &a2, &s).unwrap());
+    }
+
+    #[test]
+    fn reduce_u128_q_matches_exact_division_at_extremes() {
+        let mut next = seeded_words(b"reduce-u128");
+        let edges = [
+            0u128,
+            1,
+            Q_STREAM as u128 - 1,
+            Q_STREAM as u128,
+            Q_STREAM as u128 + 1,
+            (1u128 << 58) - 1,
+            1u128 << 58,
+            (Q_STREAM as u128) * (Q_STREAM as u128),
+            u64::MAX as u128,
+            u128::MAX - 1,
+            u128::MAX,
+        ];
+        for v in edges {
+            assert_eq!(reduce_u128_q(v), (v % Q_STREAM as u128) as u64);
+        }
+        for _ in 0..4096 {
+            let v = ((next() as u128) << 64) | (next() as u128);
+            assert_eq!(reduce_u128_q(v), (v % Q_STREAM as u128) as u64);
+        }
+    }
+
+    #[test]
+    fn validate_rejects_overflow_and_blame_blocks_single_silicon_witness_stuffing() {
+        let bad_cfg = QuorumConfig {
+            threshold_t: usize::MAX / 2,
+            total_n: 10,
+            max_byzantine_e: usize::MAX / 2,
+            max_per_vendor: 1,
+            max_per_silicon: 1,
+        };
+        assert!(matches!(bad_cfg.validate(), Err(QuorumError::BadConfig(_))));
+
+        let y0 = vec![1u64; 4];
+        assert_eq!(
+            decode_robust(&[1, 1, 2, 3], &[&y0, &y0, &y0, &y0], 1, 1, &mut seeded_words(b"d")),
+            Err(QuorumError::BadShare)
+        );
+        assert_eq!(
+            decode_robust(&[1, 2, 3, Q_STREAM], &[&y0, &y0, &y0, &y0], 1, 1, &mut seeded_words(b"d")),
+            Err(QuorumError::BadShare)
+        );
+        let bad_y = vec![Q_STREAM; 4];
+        assert_eq!(
+            decode_robust(&[1, 2, 3, 4], &[&y0, &y0, &y0, &bad_y], 1, 1, &mut seeded_words(b"d")),
+            Err(QuorumError::BadShare)
+        );
+
+        let r = Rig::new();
+        let cfg = QuorumConfig::new(2, 6, 1).unwrap();
+        assert!(cfg.silicon_break_safe());
+        let (anchors, allow, at) = (r.anchors(), BTreeSet::from([r.binary]), VerifyTime::at(test_rig::NOW));
+        let n = cfg.total_n;
+        let s = poly(9);
+        let shares = shamir_split(&s, &cfg, &mut seeded_words(b"stuff")).unwrap();
+        let roots: Vec<(u64, [u8; 32])> = (0..n).map(|i| (alpha(i), payload_root(&shares[i]))).collect();
+        let cfg_digest = deal_config_digest(cfg.max_byzantine_e, b"hdr");
+        let cbody = certify_body(55, RING_N as u64, &cfg_digest, &roots);
+        let mut sh = Vec::new();
+        let mut next = seeded_words(b"stuff-keys");
+        for i in 0..n {
+            let v = if i == 0 { TeeVendor::AmdSevSnp } else { TeeVendor::AwsNitro };
+            let mut seed = [0u8; 32];
+            for ch in seed.chunks_exact_mut(8) {
+                ch.copy_from_slice(&next().to_le_bytes());
+            }
+            let key = SigningKey::from_bytes(&seed);
+            let sig_pk = key.verifying_key().to_bytes();
+            let (x, ek) = ([i as u8 + 10; 32], [i as u8 + 80; 32]);
+            let bind = shard_binding(&x, &ek, &sig_pk);
+            let quote = ShardQuote {
+                ephemeral_shard_pubkey: bind,
+                evidence: r.evidence(v, r.binary, shard_report_data(&r.nonce, &bind)),
+            };
+            sh.push(Shard { signer: AttestedSigner { quote, x25519_pk: x, mlkem_ek_digest: ek, sig_pk }, key, alpha: alpha(i) });
+        }
+        let certs: Vec<([u64; 2], [u8; 64])> = (0..n)
+            .map(|i| {
+                let v = certify_values(&r.nonce, &cbody, &shares[i]);
+                (v, sign(&r, &sh[i], 3, OP_CERTIFY, &cbody, &v).1)
+            })
+            .collect();
+        let body = [55u32.to_le_bytes().as_slice(), &[7; 32]].concat();
+        let mut out = shares.clone();
+        for i in 1..n {
+            out[i][10] = add_q(out[i][10], 42);
+        }
+        let signed: Vec<([u8; 32], [u8; 64])> = (0..n).map(|i| sign(&r, &sh[i], 4, 5, &body, &out[i])).collect();
+        let pt = |i: usize| {
+            BlamePoint::new(sh[i].signer.clone(), sh[i].alpha, certs[i].0, certs[i].1, &out[i], signed[i].0, signed[i].1, 10)
+        };
+        let forged = ShardBlameReceipt {
+            session_nonce: r.nonce,
+            threshold_t: cfg.threshold_t,
+            max_byzantine_e: cfg.max_byzantine_e,
+            certify_round: 3,
+            certify_body: cbody,
+            round: 4,
+            op: 5,
+            request_body: body,
+            count: RING_N as u64,
+            coordinate: 10,
+            accused: pt(0),
+            witnesses: (1..=cfg.min_replies()).map(pt).collect(),
+        };
+        assert_eq!(
+            forged.verify(&cfg, &anchors, &allow, at),
+            Err(BlameError::Attestation(QuorumError::SiliconOverCap {
+                vendor: TeeVendor::AwsNitro,
+                have: 3,
+                cap: 2,
+            }))
+        );
     }
 }

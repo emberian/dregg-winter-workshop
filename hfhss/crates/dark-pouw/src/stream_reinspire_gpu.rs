@@ -17,7 +17,11 @@
 //! records several blocks into one submission.
 
 use crate::bonsai_ternary_pouw::IntWeight;
-use crate::stream_reinspire::{expand_a_block, inv5_powers, powq, NttQ, StreamParams, Q_STREAM};
+use crate::par::par_map;
+use crate::stream_reinspire::{
+    advise_hugepages, expand_a_block, inv5_powers, powq, KskUpload, NttQ, PrestagedMask, StreamError, StreamMaskPublic, StreamParams,
+    StreamServerLayer, Q_STREAM,
+};
 use crate::vulkan_ffi::{GpuBuffer, PipeId, VkCompute};
 use crate::xof::Digest;
 use std::collections::HashMap;
@@ -33,11 +37,6 @@ fn as_bytes(v: &[u64]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
 }
 
-fn as_bytes_mut(v: &mut [u64]) -> &mut [u8] {
-    // SAFETY: as above; every bit pattern is a valid `u64`.
-    unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, std::mem::size_of_val(v)) }
-}
-
 const SPV_MASK: [(usize, &[u8]); 3] = [
     (256, include_bytes!("../shaders/stream/q_mask_n256.spv")),
     (2048, include_bytes!("../shaders/stream/q_mask_n2048.spv")),
@@ -48,6 +47,7 @@ const SPV_ROWS: [(usize, &[u8]); 3] = [
     (2048, include_bytes!("../shaders/stream/q_rows_n2048.spv")),
     (4096, include_bytes!("../shaders/stream/q_rows_n4096.spv")),
 ];
+const SPV_TRANSPOSE: &[u8] = include_bytes!("../shaders/stream/q_transpose.spv");
 const SPV_SCAN_DOT: &[u8] = include_bytes!("../shaders/stream/scan_dot.spv");
 const SPV_SCAN_MAD: &[u8] = include_bytes!("../shaders/stream/scan_mad.spv");
 
@@ -95,9 +95,12 @@ pub struct DevWeights {
     pub ncols: usize,
 }
 
-/// One layer on the device: the weights, the Shoup pairs of the `A`-block slots and the table buffer.
+/// One layer on the device: the weights (row-major for `scan`, column-major for `q_mask`), the Shoup pairs of
+/// its `A`-block slots, and the transform table buffer.
 pub struct DevLayer {
     pub weights: DevWeights,
+    wp_col: GpuBuffer,
+    k4n: usize,
     n: usize,
     tab: GpuBuffer,
     ahat: GpuBuffer,
@@ -134,11 +137,143 @@ pub struct GpuStream {
     vk: VkCompute,
     has_dot: bool,
     scan_pipe: PipeId,
+    transpose_pipe: PipeId,
     pipes: HashMap<usize, NPipes>,
     scratch: Vec<BlockScratch>,
+    scan_b: Option<GpuBuffer>,
+    scan_out: Option<GpuBuffer>,
     phases: GpuPhaseMs,
     device_name: String,
     peak_scratch: u64,
+}
+
+impl Drop for GpuStream {
+    fn drop(&mut self) {
+        self.free_scratch();
+        if let Some(b) = self.scan_b.take() {
+            self.vk.free(b);
+        }
+        if let Some(b) = self.scan_out.take() {
+            self.vk.free(b);
+        }
+    }
+}
+
+struct PipeErr(String);
+impl From<StreamError> for PipeErr {
+    fn from(e: StreamError) -> Self {
+        Self(format!("{e:?}"))
+    }
+}
+impl From<String> for PipeErr {
+    fn from(s: String) -> Self {
+        Self(s)
+    }
+}
+
+fn pack_weights_row_major(w: &IntWeight) -> (Vec<u32>, usize) {
+    let (k, ncols) = (w.k, w.n);
+    let k4 = k.div_ceil(4);
+    let mut packed = Vec::<u32>::with_capacity(k4 * ncols);
+    // SAFETY: every thread writes its disjoint row range of `packed` completely before `set_len`.
+    let threads = crate::par::num_threads().min(k4.max(1));
+    let rows_per = k4.div_ceil(threads);
+    unsafe {
+        packed.set_len(k4 * ncols);
+    }
+    std::thread::scope(|s| {
+        for (tid, dst_chunk) in packed.chunks_mut(rows_per * ncols).enumerate() {
+            let r0 = tid * rows_per;
+            let r_cnt = dst_chunk.len() / ncols;
+            s.spawn(move || {
+                for dr in 0..r_cnt {
+                    let row = r0 + dr;
+                    let kk0 = row * 4;
+                    let out = &mut dst_chunk[dr * ncols..(dr + 1) * ncols];
+                    let s0 = &w.w[kk0 * ncols..(kk0 + 1) * ncols];
+                    if kk0 + 3 < k {
+                        let s1 = &w.w[(kk0 + 1) * ncols..(kk0 + 2) * ncols];
+                        let s2 = &w.w[(kk0 + 2) * ncols..(kk0 + 3) * ncols];
+                        let s3 = &w.w[(kk0 + 3) * ncols..(kk0 + 4) * ncols];
+                        for c in 0..ncols {
+                            out[c] = (s0[c] as u8 as u32)
+                                | ((s1[c] as u8 as u32) << 8)
+                                | ((s2[c] as u8 as u32) << 16)
+                                | ((s3[c] as u8 as u32) << 24);
+                        }
+                    } else {
+                        for c in 0..ncols {
+                            let mut v = s0[c] as u8 as u32;
+                            if kk0 + 1 < k {
+                                v |= (w.w[(kk0 + 1) * ncols + c] as u8 as u32) << 8;
+                            }
+                            if kk0 + 2 < k {
+                                v |= (w.w[(kk0 + 2) * ncols + c] as u8 as u32) << 16;
+                            }
+                            out[c] = v;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (packed, k4)
+}
+
+fn pack_weights_col_major(w: &IntWeight) -> (Vec<u32>, usize) {
+    let (k, ncols) = (w.k, w.n);
+    let k4n = k.div_ceil(4);
+    let mut packed = Vec::<u32>::with_capacity(ncols * k4n);
+    // SAFETY: every thread writes its disjoint column range of `packed` completely before returning.
+    unsafe {
+        packed.set_len(ncols * k4n);
+    }
+    const TILE: usize = 32;
+    let threads = crate::par::num_threads().min(ncols.div_ceil(TILE).max(1));
+    let cols_per = (ncols.div_ceil(threads).div_ceil(TILE)) * TILE;
+    std::thread::scope(|s| {
+        for (tid, dst_chunk) in packed.chunks_mut(cols_per * k4n).enumerate() {
+            let c_start = tid * cols_per;
+            let c_cnt = dst_chunk.len() / k4n;
+            s.spawn(move || {
+                let mut tmp = [0u32; TILE];
+                for ct in (0..c_cnt).step_by(TILE) {
+                    let cols = TILE.min(c_cnt - ct);
+                    let c0 = c_start + ct;
+                    for row4 in 0..k4n {
+                        let kk0 = row4 * 4;
+                        let s0 = &w.w[kk0 * ncols + c0..kk0 * ncols + c0 + cols];
+                        if kk0 + 3 < k {
+                            let s1 = &w.w[(kk0 + 1) * ncols + c0..(kk0 + 1) * ncols + c0 + cols];
+                            let s2 = &w.w[(kk0 + 2) * ncols + c0..(kk0 + 2) * ncols + c0 + cols];
+                            let s3 = &w.w[(kk0 + 3) * ncols + c0..(kk0 + 3) * ncols + c0 + cols];
+                            for i in 0..cols {
+                                tmp[i] = (s0[i] as u8 as u32)
+                                    | ((s1[i] as u8 as u32) << 8)
+                                    | ((s2[i] as u8 as u32) << 16)
+                                    | ((s3[i] as u8 as u32) << 24);
+                            }
+                        } else {
+                            for i in 0..cols {
+                                let mut v = s0[i] as u8 as u32;
+                                if kk0 + 1 < k {
+                                    v |= (w.w[(kk0 + 1) * ncols + c0 + i] as u8 as u32) << 8;
+                                }
+                                if kk0 + 2 < k {
+                                    v |= (w.w[(kk0 + 2) * ncols + c0 + i] as u8 as u32) << 16;
+                                }
+                                tmp[i] = v;
+                            }
+                        }
+                        for i in 0..cols {
+                            dst_chunk[(ct + i) * k4n + row4] = tmp[i];
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (packed, k4n)
 }
 
 impl GpuStream {
@@ -149,8 +284,21 @@ impl GpuStream {
             Err(_) => (VkCompute::open(false)?, false),
         };
         let scan_pipe = vk.add_pipeline(&spv_words(if has_dot { SPV_SCAN_DOT } else { SPV_SCAN_MAD }), 3, 16)?;
+        let transpose_pipe = vk.add_pipeline(&spv_words(SPV_TRANSPOSE), 2, 16)?;
         let device_name = crate::vulkan_ffi::list_devices().ok().and_then(|d| d.first().map(|i| i.to_string())).unwrap_or_default();
-        Ok(Self { vk, has_dot, scan_pipe, pipes: HashMap::new(), scratch: Vec::new(), phases: GpuPhaseMs::default(), device_name, peak_scratch: 0 })
+        Ok(Self {
+            vk,
+            has_dot,
+            scan_pipe,
+            transpose_pipe,
+            pipes: HashMap::new(),
+            scratch: Vec::new(),
+            scan_b: None,
+            scan_out: None,
+            phases: GpuPhaseMs::default(),
+            device_name,
+            peak_scratch: 0,
+        })
     }
 
     /// Whether the scan runs through packed int8 dot products.
@@ -184,6 +332,7 @@ impl GpuStream {
         Ok(vec![
             ("q_mask", self.vk.pipeline_stats(p.mask)?),
             ("q_rows", self.vk.pipeline_stats(p.rows)?),
+            ("q_transpose", self.vk.pipeline_stats(self.transpose_pipe)?),
             ("scan", self.vk.pipeline_stats(self.scan_pipe)?),
         ])
     }
@@ -207,43 +356,49 @@ impl GpuStream {
         Ok(b)
     }
 
-    /// Upload a layer's weights (for [`Self::scan_mod_q`] and the mask kernel).
+    /// Upload a layer's weights (row-major packed for [`Self::scan_mod_q`]).
     pub fn upload_weights(&mut self, w: &IntWeight) -> Result<DevWeights, String> {
-        let (k, ncols) = (w.k, w.n);
-        let k4 = k.div_ceil(4);
-        let mut packed = vec![0u32; k4 * ncols];
-        for kk in 0..k {
-            let (row, sh) = (kk / 4, 8 * (kk % 4));
-            for (col, &v) in w.w[kk * ncols..(kk + 1) * ncols].iter().enumerate() {
-                packed[row * ncols + col] |= (v as u8 as u32) << sh;
-            }
-        }
+        let (packed, _) = pack_weights_row_major(w);
         let wp = self.vk.alloc(4 * packed.len() as u64)?;
         // SAFETY: `u32` has no padding and the device is little-endian like the host.
         self.vk.upload(&wp, unsafe { std::slice::from_raw_parts(packed.as_ptr() as *const u8, 4 * packed.len()) })?;
-        Ok(DevWeights { wp, k, ncols })
+        Ok(DevWeights { wp, k: w.k, ncols: w.n })
     }
 
-    /// Upload the weights of `layer`, the Shoup pairs of its `A`-block slots and the transform tables.
+    /// Upload the weights of `layer` (row-major for `scan` and column-major for `q_mask`), the Shoup pairs of its
+    /// `A`-block slots, and the transform tables.
     pub fn upload_layer(&mut self, p: &StreamParams, seed: &Digest, layer: u64, w: &IntWeight) -> Result<DevLayer, String> {
         let n = p.n;
         self.pipes_for(n)?;
         let ntt = NttQ::for_degree(n);
         let weights = self.upload_weights(w)?;
+        let (packed_col, k4n) = pack_weights_col_major(w);
+        let wp_col = self.vk.alloc(4 * packed_col.len() as u64)?;
+        // SAFETY: `u32` has no padding and the device is little-endian like the host.
+        self.vk.upload(&wp_col, unsafe { std::slice::from_raw_parts(packed_col.as_ptr() as *const u8, 4 * packed_col.len()) })?;
         let tab = self.upload_words(&build_tab(&ntt, n))?;
-        let mut ahat = Vec::with_capacity(2 * n * w.k.div_ceil(n));
-        for b in 0..w.k.div_ceil(n) {
+        let nb = w.k.div_ceil(n);
+        let a_blocks: Vec<Vec<u64>> = par_map(nb, |b| {
             let mut a = expand_a_block(seed, p, layer, b);
             ntt.fwd(&mut a);
-            ahat.extend(a.into_iter().flat_map(shoup_pair));
+            let mut pairs = Vec::with_capacity(2 * n);
+            for x in a {
+                pairs.extend(shoup_pair(x));
+            }
+            pairs
+        });
+        let mut ahat = Vec::with_capacity(2 * n * nb);
+        for blk in a_blocks {
+            ahat.extend_from_slice(&blk);
         }
         let ahat = self.upload_words(&ahat)?;
-        Ok(DevLayer { weights, n, tab, ahat })
+        Ok(DevLayer { weights, wp_col, k4n, n, tab, ahat })
     }
 
     pub fn free_layer(&mut self, l: DevLayer) {
         self.vk.free(l.tab);
         self.vk.free(l.ahat);
+        self.vk.free(l.wp_col);
         self.vk.free(l.weights.wp);
     }
 
@@ -275,12 +430,37 @@ impl GpuStream {
         }
     }
 
+    fn ensure_scan_bufs(&mut self, b_bytes: u64, o_bytes: u64) -> Result<(), String> {
+        let b_need = b_bytes.max(4);
+        if !self.scan_b.as_ref().is_some_and(|b| b.size() >= b_need) {
+            let new_b = self.vk.alloc(b_need)?;
+            if let Some(old) = self.scan_b.replace(new_b) {
+                self.vk.free(old);
+            }
+        }
+        let o_need = o_bytes.max(8);
+        if !self.scan_out.as_ref().is_some_and(|b| b.size() >= o_need) {
+            let new_o = self.vk.alloc(o_need)?;
+            if let Some(old) = self.scan_out.replace(new_o) {
+                self.vk.free(old);
+            }
+        }
+        Ok(())
+    }
+
     fn mask_pass(&mut self, l: &DevLayer, jb: usize, slot: usize) -> Result<f64, String> {
         let n = l.n;
         let pipe = self.pipes[&n].mask;
-        let push = push4([jb as u32, l.weights.ncols as u32, l.weights.k as u32, 0]);
-        let v = &self.scratch[slot].v;
-        self.vk.run_rw(pipe, &[&l.tab, v, &l.weights.wp, &l.ahat], 1 << 1, &push, [n as u32, 1, 1])
+        let push = push4([jb as u32, l.weights.ncols as u32, l.weights.k as u32, l.k4n as u32]);
+        let o = &self.scratch[slot].o;
+        self.vk.run_rw(pipe, &[&l.tab, o, &l.wp_col, &l.ahat], 1 << 1, &push, [n as u32, 1, 1])
+    }
+
+    fn transpose_o_to_v(&mut self, slot: usize, n: usize, mode: u32) -> Result<f64, String> {
+        debug_assert_eq!(n % 16, 0);
+        let tiles = (n / 16) as u32;
+        let s = &self.scratch[slot];
+        self.vk.run_rw(self.transpose_pipe, &[&s.o, &s.v], 1 << 1, &push4([n as u32, mode, 0, 0]), [tiles, tiles, 1])
     }
 
     fn rows_pass(&mut self, l: &DevLayer, slot: usize) -> Result<f64, String> {
@@ -291,16 +471,33 @@ impl GpuStream {
     }
 
     fn download(&mut self, buf: usize, slot: usize, n: usize) -> Result<Vec<u64>, String> {
-        let mut flat = vec![0u64; n * n];
+        let len = n * n;
+        let mut flat = Vec::<u64>::with_capacity(len);
+        advise_hugepages(flat.as_mut_ptr() as *mut u8, 8 * len);
         let s = &self.scratch[slot];
-        self.vk.download(if buf == 0 { &s.v } else { &s.o }, as_bytes_mut(&mut flat))?;
+        let src = if buf == 0 { &s.v } else { &s.o };
+        // SAFETY: `download` writes every byte of `0..8 * len` before returning `Ok(())`; `u64` has no invalid
+        // bit patterns, and we only `set_len(len)` on `Ok(())`.
+        unsafe {
+            let bytes = std::slice::from_raw_parts_mut(flat.as_mut_ptr() as *mut u8, 8 * len);
+            self.vk.download(src, bytes)?;
+            flat.set_len(len);
+        }
         Ok(flat)
     }
 
-    /// `[W^+_k^, W^-_k^]` (`k * n + r`) from the chain-input scratch of `slot`.
+    /// `[W^+_k^, W^-_k^]` (`k * n + r`) from the chain-input scratch `v` of `slot`.
     fn take_chain_inputs(&mut self, slot: usize, n: usize) -> Result<[Vec<u64>; 2], String> {
-        let mut plus = self.download(1, slot, n)?;
-        let minus = plus.split_off(n * n / 2);
+        let mut plus = self.download(0, slot, n)?;
+        let half = n * n / 2;
+        let mut minus = Vec::<u64>::with_capacity(half);
+        advise_hugepages(minus.as_mut_ptr() as *mut u8, 8 * half);
+        // SAFETY: `plus.len() == 2 * half`; copies `half` elements into `minus` before `set_len(half)`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(plus.as_ptr().add(half), minus.as_mut_ptr(), half);
+            minus.set_len(half);
+        }
+        plus.truncate(half);
         Ok([plus, minus])
     }
 
@@ -311,8 +508,8 @@ impl GpuStream {
         self.ensure_scratch(1, n)?;
         let ms = self.mask_pass(l, jb, 0)?;
         self.phases.mask += ms;
-        let v = self.download(0, 0, n)?;
-        Ok((0..n).map(|i| (0..n).map(|r| v[r * n + i]).collect()).collect())
+        let o = self.download(1, 0, n)?;
+        Ok(o.chunks_exact(n).map(|row| row.to_vec()).collect())
     }
 
     /// Chain-input slots `[W^+_k^, W^-_k^]` from host mask spectra `f` (one vector per column): the device
@@ -323,15 +520,21 @@ impl GpuStream {
             return Err(format!("chain_inputs_hat wants {n} spectra of {n} slots"));
         }
         self.ensure_scratch(1, n)?;
-        let mut v = vec![0u64; n * n];
-        for (i, fi) in f.iter().enumerate() {
-            for (r, &x) in fi.iter().enumerate() {
-                v[r * n + i] = x;
-            }
+        let mut flat = Vec::with_capacity(n * n);
+        for fi in f {
+            flat.extend_from_slice(fi);
         }
-        self.vk.upload(&self.scratch[0].v, as_bytes(&v))?;
-        let ms = self.rows_pass(l, 0)?;
-        self.phases.rows += ms;
+        self.vk.upload(&self.scratch[0].o, as_bytes(&flat))?;
+        self.vk.begin_batch()?;
+        let recorded = (|| -> Result<(), String> {
+            self.transpose_o_to_v(0, n, 0)?;
+            self.rows_pass(l, 0)?;
+            self.transpose_o_to_v(0, n, 1)?;
+            Ok(())
+        })();
+        let times = self.vk.end_batch()?;
+        recorded?;
+        self.phases.rows += times.gpu_ms;
         self.take_chain_inputs(0, n)
     }
 
@@ -339,27 +542,170 @@ impl GpuStream {
     pub fn block_chain_inputs_hat(&mut self, l: &DevLayer, jb: usize) -> Result<[Vec<u64>; 2], String> {
         let n = l.n;
         self.ensure_scratch(1, n)?;
-        let ms = self.mask_pass(l, jb, 0)?;
-        self.phases.mask += ms;
-        let ms = self.rows_pass(l, 0)?;
-        self.phases.rows += ms;
+        self.vk.begin_batch()?;
+        let rec_mask = (|| -> Result<(), String> {
+            self.mask_pass(l, jb, 0)?;
+            self.transpose_o_to_v(0, n, 0)?;
+            Ok(())
+        })();
+        let t_mask = self.vk.end_batch()?;
+        rec_mask?;
+        self.phases.mask += t_mask.gpu_ms;
+
+        self.vk.begin_batch()?;
+        let rec_rows = (|| -> Result<(), String> {
+            self.rows_pass(l, 0)?;
+            self.transpose_o_to_v(0, n, 1)?;
+            Ok(())
+        })();
+        let t_rows = self.vk.end_batch()?;
+        rec_rows?;
+        self.phases.rows += t_rows.gpu_ms;
         self.take_chain_inputs(0, n)
     }
 
-    /// The chain-input slots of several blocks, recorded into one submission with a scratch pair per block, so
-    /// independent blocks overlap on the device.
-    pub fn blocks_chain_inputs_hat(&mut self, l: &DevLayer, jbs: &[usize]) -> Result<Vec<[Vec<u64>; 2]>, String> {
-        let n = l.n;
-        self.ensure_scratch(jbs.len(), n)?;
+    /// The chain-input slots of several `(layer_idx, jb)` units across one or more uploaded layers, recorded into
+    /// one submission grouped by stage (`q_mask` -> `q_transpose(0)` -> `q_rows` -> `q_transpose(1)`) so all
+    /// independent blocks overlap across compute units with only three compute barriers total.
+    pub fn blocks_chain_inputs_hat_multi(&mut self, layers: &[&DevLayer], units: &[(usize, usize)]) -> Result<Vec<[Vec<u64>; 2]>, String> {
+        let Some(&(first_li, _)) = units.first() else { return Ok(Vec::new()) };
+        let n = layers.get(first_li).ok_or("layer index out of range")?.n;
+        for &(li, _) in units {
+            if layers.get(li).ok_or("layer index out of range")?.n != n {
+                return Err("all layers in a multi-layer batch must share ring degree n".into());
+            }
+        }
+        self.ensure_scratch(units.len(), n)?;
         self.vk.begin_batch()?;
-        let recorded = jbs.iter().enumerate().try_for_each(|(slot, &jb)| {
-            self.mask_pass(l, jb, slot)?;
-            self.rows_pass(l, slot).map(|_| ())
-        });
+        let recorded = (|| -> Result<(), String> {
+            for (slot, &(li, jb)) in units.iter().enumerate() {
+                self.mask_pass(layers[li], jb, slot)?;
+            }
+            for slot in 0..units.len() {
+                self.transpose_o_to_v(slot, n, 0)?;
+            }
+            for (slot, &(li, _)) in units.iter().enumerate() {
+                self.rows_pass(layers[li], slot)?;
+            }
+            for slot in 0..units.len() {
+                self.transpose_o_to_v(slot, n, 1)?;
+            }
+            Ok(())
+        })();
         let times = self.vk.end_batch()?;
         recorded?;
         self.phases.batch += times.gpu_ms;
-        (0..jbs.len()).map(|slot| self.take_chain_inputs(slot, n)).collect()
+        (0..units.len()).map(|slot| self.take_chain_inputs(slot, n)).collect()
+    }
+
+    /// The chain-input slots of several blocks of one layer, recorded into one submission with a scratch pair per
+    /// block, so independent blocks overlap on the device.
+    pub fn blocks_chain_inputs_hat(&mut self, l: &DevLayer, jbs: &[usize]) -> Result<Vec<[Vec<u64>; 2]>, String> {
+        let units: Vec<(usize, usize)> = jbs.iter().map(|&jb| (0, jb)).collect();
+        self.blocks_chain_inputs_hat_multi(&[l], &units)
+    }
+
+    /// GPU-pipelined [`StreamServerLayer::setup_layers`] over pre-uploaded layers: the GPU produces batch `k + 1`'s
+    /// chain-input slots on the caller thread while the CPU runs the Horner chains of batch `k` in parallel.
+    pub fn setup_layers_uploaded(
+        &mut self,
+        params: &StreamParams,
+        seed: &Digest,
+        layers: &[(u64, &IntWeight, &DevLayer)],
+        max_rows: usize,
+    ) -> Result<Vec<(StreamServerLayer, StreamMaskPublic)>, String> {
+        let cpu_layers: Vec<(u64, &IntWeight)> = layers.iter().map(|&(id, w, _)| (id, w)).collect();
+        let dev_layers: Vec<&DevLayer> = layers.iter().map(|&(_, _, d)| d).collect();
+        let max_batch = 4;
+        StreamServerLayer::setup_layers_pipelined(params, seed, &cpu_layers, max_rows, max_batch, |units| {
+            self.blocks_chain_inputs_hat_multi(&dev_layers, units).map_err(PipeErr)
+        })
+        .map_err(|e| e.0)
+    }
+
+    /// GPU-pipelined [`StreamServerLayer::setup_layers`], uploading and releasing temporary device layers.
+    pub fn setup_layers(
+        &mut self,
+        params: &StreamParams,
+        seed: &Digest,
+        layers: &[(u64, &IntWeight)],
+        max_rows: usize,
+    ) -> Result<Vec<(StreamServerLayer, StreamMaskPublic)>, String> {
+        let mut uploaded = Vec::with_capacity(layers.len());
+        for &(id, w) in layers {
+            match self.upload_layer(params, seed, id, w) {
+                Ok(d) => uploaded.push(d),
+                Err(e) => {
+                    for d in uploaded {
+                        self.free_layer(d);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        let spec: Vec<(u64, &IntWeight, &DevLayer)> =
+            layers.iter().zip(&uploaded).map(|(&(id, w), d)| (id, w, d)).collect();
+        let res = self.setup_layers_uploaded(params, seed, &spec, max_rows);
+        for d in uploaded {
+            self.free_layer(d);
+        }
+        res
+    }
+
+    /// GPU-pipelined [`StreamServerLayer::prestage_masks`] over pre-uploaded layers: overlaps device block-input
+    /// batches with CPU Horner chains and row packing.
+    pub fn prestage_masks_uploaded(
+        &mut self,
+        layers: &[(&StreamServerLayer, &IntWeight, &DevLayer)],
+        upload: &[KskUpload],
+    ) -> Result<Vec<PrestagedMask>, String> {
+        let Some(&(first, _, _)) = layers.first() else { return Ok(Vec::new()) };
+        let cpu_layers: Vec<(&StreamServerLayer, &IntWeight)> = layers.iter().map(|&(l, w, _)| (l, w)).collect();
+        let dev_layers: Vec<&DevLayer> = layers.iter().map(|&(_, _, d)| d).collect();
+        let max_batch = if first.public.params.n >= 4096 { 1 } else { 2 };
+        StreamServerLayer::prestage_masks_pipelined(&cpu_layers, upload, max_batch, |units| {
+            self.blocks_chain_inputs_hat_multi(&dev_layers, units).map_err(PipeErr)
+        })
+        .map_err(|e| e.0)
+    }
+
+    /// GPU-pipelined [`StreamServerLayer::prestage_masks`], uploading and releasing temporary device layers.
+    pub fn prestage_masks(
+        &mut self,
+        layers: &[(&StreamServerLayer, &IntWeight)],
+        upload: &[KskUpload],
+    ) -> Result<Vec<PrestagedMask>, String> {
+        let mut uploaded = Vec::with_capacity(layers.len());
+        for &(l, w) in layers {
+            let pub_l = &l.public;
+            match self.upload_layer(&pub_l.params, &pub_l.seed, pub_l.layer, w) {
+                Ok(d) => uploaded.push(d),
+                Err(e) => {
+                    for d in uploaded {
+                        self.free_layer(d);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        let spec: Vec<(&StreamServerLayer, &IntWeight, &DevLayer)> =
+            layers.iter().zip(&uploaded).map(|(&(l, w), d)| (l, w, d)).collect();
+        let res = self.prestage_masks_uploaded(&spec, upload);
+        for d in uploaded {
+            self.free_layer(d);
+        }
+        res
+    }
+
+    /// GPU-pipelined single-layer prestage over a pre-uploaded [`DevLayer`].
+    pub fn prestage_mask(
+        &mut self,
+        layer: &StreamServerLayer,
+        w: &IntWeight,
+        dev: &DevLayer,
+        upload: &[KskUpload],
+    ) -> Result<PrestagedMask, String> {
+        Ok(self.prestage_masks_uploaded(&[(layer, w, dev)], upload)?.pop().expect("one layer"))
     }
 
     /// `Y = B W mod q` for `rows` rows of `b` (`rows x K`, entries in `[-q/2, q/2]`), canonical residues: the
@@ -372,51 +718,83 @@ impl GpuStream {
         if (k as u64) * 128 * 127 >= 1 << 31 {
             return Err(format!("scan: K = {k} overflows the int32 plane sums"));
         }
-        if b.iter().any(|&v| v.unsigned_abs() > Q_STREAM / 2) {
-            return Err("scan: entry outside [-q/2, q/2]".into());
+        let half_q = Q_STREAM / 2;
+        let (mut min_v, mut max_v) = (0i64, 0i64);
+        for &v in b {
+            if v.unsigned_abs() > half_q {
+                return Err("scan: entry outside [-q/2, q/2]".into());
+            }
+            if v < min_v {
+                min_v = v;
+            }
+            if v > max_v {
+                max_v = v;
+            }
         }
-        let k4 = k.div_ceil(4);
-        // Balanced base-256 digit planes, packed four contraction steps to a word.
+        // `step(x) = (x - (((x + 128) & 255) - 128)) >> 8` is monotonically non-decreasing in `x`, so all entries
+        // reach zero once both `min_v` and `max_v` reach zero.
         let mut planes = 0usize;
-        let mut digits: Vec<Vec<i8>> = Vec::new();
-        let mut rem: Vec<i64> = b.to_vec();
-        while rem.iter().any(|&v| v != 0) {
+        let (mut lo, mut hi) = (min_v, max_v);
+        while lo != 0 || hi != 0 {
             if planes == SCAN_PLANES_MAX {
                 return Err("scan: |a| needs more than eight digit planes".into());
             }
-            let mut d = vec![0i8; rem.len()];
-            for (x, di) in rem.iter_mut().zip(&mut d) {
-                let dig = ((*x + 128) & 255) - 128;
-                *di = dig as i8;
-                *x = (*x - dig) >> 8;
-            }
-            digits.push(d);
+            let d_lo = ((lo.wrapping_add(128)) & 255) - 128;
+            let d_hi = ((hi.wrapping_add(128)) & 255) - 128;
+            lo = (lo - d_lo) >> 8;
+            hi = (hi - d_hi) >> 8;
             planes += 1;
         }
         let planes_used = planes.max(1);
-        if digits.is_empty() {
-            digits.push(vec![0i8; b.len()]);
-        }
-        let mut bp = vec![0u32; planes_used * rows * k4];
-        for (u, d) in digits.iter().enumerate() {
-            for r in 0..rows {
-                for kk in 0..k {
-                    bp[(u * rows + r) * k4 + kk / 4] |= (d[r * k + kk] as u8 as u32) << (8 * (kk % 4));
+        let k4 = k.div_ceil(4);
+        let plane_stride = rows * k4;
+        let mut bp = vec![0u32; planes_used * plane_stride];
+        for r in 0..rows {
+            let row_in = &b[r * k..(r + 1) * k];
+            let row_out_base = r * k4;
+            for kk4 in 0..k4 {
+                let base = kk4 * 4;
+                let mut x0 = row_in[base];
+                let mut x1 = if base + 1 < k { row_in[base + 1] } else { 0 };
+                let mut x2 = if base + 2 < k { row_in[base + 2] } else { 0 };
+                let mut x3 = if base + 3 < k { row_in[base + 3] } else { 0 };
+                for u in 0..planes_used {
+                    let d0 = ((x0.wrapping_add(128)) & 255) - 128;
+                    let d1 = ((x1.wrapping_add(128)) & 255) - 128;
+                    let d2 = ((x2.wrapping_add(128)) & 255) - 128;
+                    let d3 = ((x3.wrapping_add(128)) & 255) - 128;
+                    x0 = (x0 - d0) >> 8;
+                    x1 = (x1 - d1) >> 8;
+                    x2 = (x2 - d2) >> 8;
+                    x3 = (x3 - d3) >> 8;
+                    bp[u * plane_stride + row_out_base + kk4] = (d0 as i8 as u8 as u32)
+                        | ((d1 as i8 as u8 as u32) << 8)
+                        | ((d2 as i8 as u8 as u32) << 16)
+                        | ((d3 as i8 as u8 as u32) << 24);
                 }
             }
         }
-        let bbuf = self.vk.alloc(4 * bp.len() as u64)?;
+        let b_bytes = 4 * bp.len() as u64;
+        let o_bytes = 8 * (rows * ncols) as u64;
+        self.ensure_scan_bufs(b_bytes, o_bytes)?;
+        let bbuf = self.scan_b.as_ref().unwrap();
         // SAFETY: `u32` has no padding and the device is little-endian like the host.
-        self.vk.upload(&bbuf, unsafe { std::slice::from_raw_parts(bp.as_ptr() as *const u8, 4 * bp.len()) })?;
-        let obuf = self.vk.alloc(8 * (rows * ncols) as u64)?;
+        self.vk.upload(bbuf, unsafe { std::slice::from_raw_parts(bp.as_ptr() as *const u8, b_bytes as usize) })?;
         let push = push4([rows as u32, k4 as u32, ncols as u32, planes_used as u32]);
         let groups = [ncols.div_ceil(64) as u32, rows.div_ceil(4) as u32, 1];
-        let ms = self.vk.run(self.scan_pipe, &[&w.wp, &bbuf, &obuf], &push, groups)?;
+        let bbuf = self.scan_b.as_ref().unwrap();
+        let obuf = self.scan_out.as_ref().unwrap();
+        let ms = self.vk.run_rw(self.scan_pipe, &[&w.wp, bbuf, obuf], 1 << 2, &push, groups)?;
         self.phases.scan += ms;
-        let mut y = vec![0u64; rows * ncols];
-        self.vk.download(&obuf, as_bytes_mut(&mut y))?;
-        self.vk.free(bbuf);
-        self.vk.free(obuf);
+        let out_len = rows * ncols;
+        let mut y = Vec::<u64>::with_capacity(out_len);
+        // SAFETY: `download` writes every byte of `0..8 * out_len` before returning `Ok(())`.
+        unsafe {
+            let obuf = self.scan_out.as_ref().unwrap();
+            let bytes = std::slice::from_raw_parts_mut(y.as_mut_ptr() as *mut u8, o_bytes as usize);
+            self.vk.download(obuf, bytes)?;
+            y.set_len(out_len);
+        }
         Ok(y)
     }
 }
@@ -569,6 +947,39 @@ pub fn bench_profile_json(profile: crate::stream_reinspire::StreamReinsPireProfi
             "blocks": BENCH_BATCH_BLOCKS, "cpu_ms": cpu_many_ms, "gpu_wall_ms": median(&mut bw), "gpu_kernel_ms": median(&mut bk), "equal": eq_batch,
         }),
     );
+    // End-to-end GPU->CPU pipelined setup_layers & prestage_masks (rows = 1) vs CPU-only on the same multi-block layer.
+    {
+        use crate::stream_reinspire::StreamSession;
+        use crate::xof::SeedSource;
+        let (cpu_setup, cpu_setup_ms) = time_ms(|| StreamServerLayer::setup_layers(&p, &seed, &[(5, &w)], 1));
+        let cpu_setup = cpu_setup.map_err(|e| format!("{e:?}"))?;
+        let (gpu_setup, gpu_setup_ms) = time_ms(|| g.setup_layers_uploaded(&p, &seed, &[(5, &w, &layer)], 1));
+        let gpu_setup = gpu_setup?;
+        let setup_eq = cpu_setup[0].0.public.mask_digest == gpu_setup[0].0.public.mask_digest
+            && cpu_setup[0].1.a1 == gpu_setup[0].1.a1
+            && cpu_setup[0].1.a2 == gpu_setup[0].1.a2;
+        let entropy = SeedSource::FixedForBenchmark(b"gpu-bench-prestage");
+        let sess = StreamSession::new(&p, &seed, 1, &entropy).map_err(|e| format!("{e:?}"))?;
+        let (cpu_pre, cpu_pre_ms) = time_ms(|| StreamServerLayer::prestage_masks(&[(&cpu_setup[0].0, &w)], sess.upload()));
+        let cpu_pre = cpu_pre.map_err(|e| format!("{e:?}"))?;
+        let (gpu_pre, gpu_pre_ms) = time_ms(|| g.prestage_masks_uploaded(&[(&cpu_setup[0].0, &w, &layer)], sess.upload()));
+        let gpu_pre = gpu_pre?;
+        let pre_eq = cpu_pre[0].live_mask(cols, n) == gpu_pre[0].live_mask(cols, n)
+            && cpu_pre[0].public.a1 == gpu_pre[0].public.a1
+            && cpu_pre[0].public.a2 == gpu_pre[0].public.a2;
+        out.insert(
+            "pipelined_end_to_end".into(),
+            serde_json::json!({
+                "blocks": p.blocks(cols),
+                "setup_cpu_ms": cpu_setup_ms,
+                "setup_gpu_pipelined_ms": gpu_setup_ms,
+                "setup_equal": setup_eq,
+                "prestage_rows1_cpu_ms": cpu_pre_ms,
+                "prestage_rows1_gpu_pipelined_ms": gpu_pre_ms,
+                "prestage_equal": pre_eq,
+            }),
+        );
+    }
     let words = (n * n * 8) as u64;
     out.insert(
         "scratch_bytes".into(),
@@ -679,6 +1090,46 @@ mod tests {
             let small: Vec<i64> = (0..rows * k).map(|_| (rng.next_u64() % 2001) as i64 - 1000).collect();
             assert!(g.scan_mod_q(&dw, &small, rows).expect("gpu scan") == scan_mod_q(&small, &w, rows), "small-activation scan differs");
             g.vk.free(dw.wp);
+        }
+    }
+
+    #[test]
+    fn gpu_pipelined_setup_and_prestage_match_cpu_bit_for_bit() {
+        use crate::stream_reinspire::{StreamServerLayer, StreamSession};
+        use crate::xof::SeedSource;
+        let Some(mut g) = open_or_skip("pipelined setup/prestage") else { return };
+        let p = StreamParams::insecure_test(256);
+        let mut rng = SplitMix64::new(0x919E_114E);
+        // Two layers (one ragged, 600 cols = 3 blocks; one exact, 512 cols = 2 blocks) -> 5 blocks across 2 layers.
+        let w0 = weight(700, 600, 12, &mut rng);
+        let w1 = weight(512, 512, 12, &mut rng);
+        let layers_in = [(7u64, &w0), (8u64, &w1)];
+
+        let cpu_setup = StreamServerLayer::setup_layers(&p, &CRS, &layers_in, 2).expect("cpu setup");
+        let gpu_setup = g.setup_layers(&p, &CRS, &layers_in, 2).expect("gpu setup");
+        assert_eq!(cpu_setup.len(), gpu_setup.len());
+        for ((cs, cm), (gs, gm)) in cpu_setup.iter().zip(&gpu_setup) {
+            assert_eq!(cs.public.mask_digest, gs.public.mask_digest, "mask_digest mismatch");
+            assert_eq!(cm.a1, gm.a1, "a1 mismatch");
+            assert_eq!(cm.a2, gm.a2, "a2 mismatch");
+        }
+
+        let entropy = SeedSource::FixedForBenchmark(&[0x5A; 32]);
+        let session = StreamSession::new(&p, &CRS, 2, &entropy).expect("session");
+        let upload = session.upload();
+        let pre_in = [(&cpu_setup[0].0, &w0), (&cpu_setup[1].0, &w1)];
+        let cpu_pre = StreamServerLayer::prestage_masks(&pre_in, upload).expect("cpu prestage");
+        let gpu_pre = g.prestage_masks(&pre_in, upload).expect("gpu prestage");
+        assert_eq!(cpu_pre.len(), gpu_pre.len());
+        for ((cp, gp), &(l, _)) in cpu_pre.iter().zip(&gpu_pre).zip(&pre_in) {
+            assert_eq!(cp.rows(), gp.rows());
+            assert_eq!(
+                cp.live_mask(l.public.n_cols, p.n),
+                gp.live_mask(l.public.n_cols, p.n),
+                "prestaged mask polynomials differ"
+            );
+            assert_eq!(cp.public.a1, gp.public.a1, "prestaged a1 differs");
+            assert_eq!(cp.public.a2, gp.public.a2, "prestaged a2 differs");
         }
     }
 }

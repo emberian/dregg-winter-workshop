@@ -68,7 +68,7 @@ use crate::par::par_map;
 use crate::proof_freivalds::{exact_int_gemm, weight_digest_i8};
 use crate::xof::{ds, merkle_verify, Digest, FieldStream, Merkle, SeedSource, Ts};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 // ---------------------------------------------------------------------------------------------------------
@@ -104,6 +104,7 @@ pub const STREAM_FAIL_LOG2_MAX: f64 = -64.0;
 /// leave `2^-116`.
 pub const STREAM_SKETCH_TAU: usize = 2;
 
+#[cfg(test)]
 const fn neg_inv_mod_2_64(q: u64) -> u64 {
     let mut inv = q;
     let mut i = 0;
@@ -114,6 +115,7 @@ const fn neg_inv_mod_2_64(q: u64) -> u64 {
     inv.wrapping_neg()
 }
 
+#[cfg(test)]
 const fn pow2_mod(e: u32, q: u64) -> u64 {
     let mut r = 1u128;
     let mut i = 0;
@@ -124,33 +126,40 @@ const fn pow2_mod(e: u32, q: u64) -> u64 {
     r as u64
 }
 
+#[cfg(test)]
 pub(crate) const PINV_NEG: u64 = neg_inv_mod_2_64(P_AUX);
+#[cfg(test)]
 const R2_AUX: u64 = pow2_mod(128, P_AUX);
 
+#[cfg(test)]
 #[inline(always)]
 fn redc(t: u128) -> u64 {
     let m = (t as u64).wrapping_mul(PINV_NEG);
-    let u = ((t + m as u128 * P_AUX as u128) >> 64) as u64;
-    if u >= P_AUX { u - P_AUX } else { u }
+    let u = ((t.wrapping_add((m as u128).wrapping_mul(P_AUX as u128))) >> 64) as u64;
+    if u >= P_AUX { u.wrapping_sub(P_AUX) } else { u }
 }
 
 /// `a * b mod P_AUX` for `a, b < P_AUX`.
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn mulp(a: u64, b: u64) -> u64 {
-    redc(redc(a as u128 * b as u128) as u128 * R2_AUX as u128)
+    redc((redc((a as u128).wrapping_mul(b as u128)) as u128).wrapping_mul(R2_AUX as u128))
 }
 
+#[cfg(test)]
 #[inline(always)]
 fn addp(a: u64, b: u64) -> u64 {
-    let s = a + b;
-    if s >= P_AUX { s - P_AUX } else { s }
+    let s = a.wrapping_add(b);
+    if s >= P_AUX { s.wrapping_sub(P_AUX) } else { s }
 }
 
+#[cfg(test)]
 #[inline(always)]
 fn subp(a: u64, b: u64) -> u64 {
-    if a >= b { a - b } else { a + P_AUX - b }
+    if a >= b { a.wrapping_sub(b) } else { a.wrapping_add(P_AUX).wrapping_sub(b) }
 }
 
+#[cfg(test)]
 fn powp(mut b: u64, mut e: u64) -> u64 {
     let mut r = 1u64;
     while e > 0 {
@@ -163,17 +172,34 @@ fn powp(mut b: u64, mut e: u64) -> u64 {
     r
 }
 
+/// Exact branchless reduction `v mod Q_STREAM` for any `v: u128`, using `2^58 == STREAM_Q_FOLD (mod Q_STREAM)`.
+#[inline(always)]
+pub(crate) fn reduce_u128_q(v: u128) -> u64 {
+    let f = STREAM_Q_FOLD as u128;
+    let t1 = ((v as u64 & STREAM_M58) as u128).wrapping_add((v >> STREAM_Q_BITS).wrapping_mul(f));
+    let t2 = ((t1 as u64 & STREAM_M58) as u128).wrapping_add((t1 >> STREAM_Q_BITS).wrapping_mul(f));
+    let s = (t2 as u64 & STREAM_M58).wrapping_add(((t2 >> STREAM_Q_BITS) as u64).wrapping_mul(STREAM_Q_FOLD));
+    red_q(s)
+}
+
+/// Exact branchless reduction `v.rem_euclid(Q_STREAM)` for any `v: i128`.
+#[inline(always)]
+fn reduce_i128_q(v: i128) -> u64 {
+    let mag = reduce_u128_q(v.unsigned_abs());
+    if v < 0 { negq(mag) } else { mag }
+}
+
 /// Exact division-free product `a * b mod Q_STREAM` for canonical `a, b < Q_STREAM` (`< 2^58`).
 #[inline(always)]
 pub(crate) fn mulq(a: u64, b: u64) -> u64 {
     debug_assert!(a < Q_STREAM && b < Q_STREAM);
-    let prod = a as u128 * b as u128;
+    let prod = (a as u128).wrapping_mul(b as u128);
     let x1 = (prod >> STREAM_Q_BITS) as u64;
     let x0 = (prod as u64) & STREAM_M58;
-    let y = x1 as u128 * STREAM_Q_FOLD as u128;
+    let y = (x1 as u128).wrapping_mul(STREAM_Q_FOLD as u128);
     let y_hi = (y >> STREAM_Q_BITS) as u64;
-    let t = y_hi * STREAM_Q_FOLD + ((y as u64) & STREAM_M58) + x0; // max 6.41e18 < 2^63
-    let t2 = (t >> STREAM_Q_BITS) * STREAM_Q_FOLD + (t & STREAM_M58); // < 2 * Q_STREAM
+    let t = y_hi.wrapping_mul(STREAM_Q_FOLD).wrapping_add((y as u64) & STREAM_M58).wrapping_add(x0);
+    let t2 = (t >> STREAM_Q_BITS).wrapping_mul(STREAM_Q_FOLD).wrapping_add(t & STREAM_M58);
     red_q(t2)
 }
 
@@ -194,7 +220,7 @@ fn red_2q(x: u64) -> u64 {
 
 #[inline(always)]
 pub(crate) fn addq(a: u64, b: u64) -> u64 {
-    red_q(a + b)
+    red_q(a.wrapping_add(b))
 }
 
 #[inline(always)]
@@ -205,7 +231,7 @@ pub(crate) fn subq(a: u64, b: u64) -> u64 {
 
 #[inline(always)]
 pub(crate) fn negq(a: u64) -> u64 {
-    red_q(Q_STREAM - a)
+    red_q(Q_STREAM.wrapping_sub(a))
 }
 
 pub(crate) fn powq(mut b: u64, mut e: u64) -> u64 {
@@ -220,21 +246,23 @@ pub(crate) fn powq(mut b: u64, mut e: u64) -> u64 {
     r
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn center_q(v: u64) -> i64 {
-    v as i64 - (Q_STREAM & 0u64.wrapping_sub((v > Q_STREAM / 2) as u64)) as i64
+    (v as i64).wrapping_sub((Q_STREAM & 0u64.wrapping_sub((v > Q_STREAM / 2) as u64)) as i64)
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn res_q(v: i128) -> u64 {
-    v.rem_euclid(Q_STREAM as i128) as u64
+    reduce_i128_q(v)
 }
 
+#[cfg(test)]
 #[inline]
 fn to_aux(v: i64) -> u64 {
     if v >= 0 { v as u64 } else { P_AUX - v.unsigned_abs() }
 }
 
+#[cfg(test)]
 #[inline]
 fn from_aux(v: u64) -> i128 {
     if v > P_AUX / 2 { v as i128 - P_AUX as i128 } else { v as i128 }
@@ -252,12 +280,14 @@ pub fn exact_bound_ok(n: usize, terms: usize, dmax: u64) -> bool {
 // ---------------------------------------------------------------------------------------------------------
 
 /// Negacyclic NTT and length-`2n` DFT over `P_AUX` with slot `j` holding the value at `psi^(2j + 1)`.
+#[cfg(test)]
 pub struct Aux {
     pub(crate) n: usize,
     pub(crate) psi_pow: Vec<u64>,
     pub(crate) n_inv: u64,
 }
 
+#[cfg(test)]
 impl Aux {
     fn new(n: usize) -> Self {
         assert!(n.is_power_of_two() && (4..=STREAM_RING_N_MAX).contains(&n), "ring degree {n} outside 4..={STREAM_RING_N_MAX}");
@@ -335,18 +365,21 @@ impl Aux {
 }
 
 /// Aux-field NTT of the two centered limbs of a polynomial mod `q`.
+#[cfg(test)]
 #[derive(Clone)]
 pub struct Spec {
     pub(crate) lo: Vec<u64>,
     pub(crate) hi: Vec<u64>,
 }
 
+#[cfg(test)]
 fn split_limbs(c: i64) -> (i64, i64) {
     let half = 1i64 << (LIMB_BITS - 1);
     let lo = (c + half).rem_euclid(1 << LIMB_BITS) - half;
     (lo, (c - lo) >> LIMB_BITS)
 }
 
+#[cfg(test)]
 pub(crate) fn spec_of(aux: &Aux, p: &[u64]) -> Spec {
     let (mut lo, mut hi): (Vec<u64>, Vec<u64>) = (Vec::with_capacity(p.len()), Vec::with_capacity(p.len()));
     for &v in p {
@@ -359,6 +392,7 @@ pub(crate) fn spec_of(aux: &Aux, p: &[u64]) -> Spec {
     Spec { lo, hi }
 }
 
+#[cfg(test)]
 pub(crate) fn spec_small(aux: &Aux, d: &[i64]) -> Vec<u64> {
     let mut v: Vec<u64> = d.iter().map(|&x| to_aux(x)).collect();
     aux.fwd(&mut v);
@@ -366,11 +400,13 @@ pub(crate) fn spec_small(aux: &Aux, d: &[i64]) -> Vec<u64> {
 }
 
 /// Accumulator of products `spec * small` in the aux slots.
+#[cfg(test)]
 pub(crate) struct Acc {
     lo: Vec<u64>,
     hi: Vec<u64>,
 }
 
+#[cfg(test)]
 impl Acc {
     pub(crate) fn new(n: usize) -> Self {
         Self { lo: vec![0; n], hi: vec![0; n] }
@@ -393,6 +429,7 @@ impl Acc {
 }
 
 /// `p * d mod (X^n + 1, q)` for `d` small, exactly.
+#[cfg(test)]
 pub(crate) fn ring_mul_small(aux: &Aux, p: &[u64], d: &[i64]) -> Vec<u64> {
     let (sp, sd) = (spec_of(aux, p), spec_small(aux, d));
     let mut acc = Acc::new(p.len());
@@ -420,6 +457,7 @@ pub fn tau(g: usize, p: &[u64]) -> Vec<u64> {
     out
 }
 
+#[cfg(test)]
 fn tau_small(g: usize, p: &[i64]) -> Vec<i64> {
     let n = p.len();
     let mut out = vec![0i64; n];
@@ -434,6 +472,7 @@ fn tau_small(g: usize, p: &[i64]) -> Vec<i64> {
     out
 }
 
+#[cfg(test)]
 fn add_poly(a: &mut [u64], b: &[u64]) {
     for (x, &y) in a.iter_mut().zip(b) {
         *x = addq(*x, y);
@@ -652,6 +691,7 @@ pub fn expand_ksk_a(seed: &Digest, p: &StreamParams) -> Vec<Vec<u64>> {
 }
 
 /// `w~_{b,j}(X) = sum_c W[b n + c][j] X^{-c}` as aux residues (`0` beyond `K` or `N`).
+#[cfg(test)]
 fn weight_poly(w: &IntWeight, n: usize, b: usize, col: usize) -> Vec<u64> {
     let mut out = vec![0u64; n];
     if col >= w.n {
@@ -859,6 +899,7 @@ impl StreamLayerParams {
 // ---------------------------------------------------------------------------------------------------------
 
 /// The `n` mask polynomials `f'_i = n^{-1} sum_b a_b * w~_{b, jb n + i}` of block `jb`.
+#[cfg(test)]
 pub(crate) fn mask_polys(aux: &Aux, p: &StreamParams, a_specs: &[Spec], w: &IntWeight, jb: usize) -> Vec<Vec<u64>> {
     let n = p.n;
     let n_inv = powq(n as u64, Q_STREAM - 2);
@@ -901,6 +942,7 @@ pub(crate) fn inv5_powers(n: usize, count: usize) -> Vec<usize> {
 
 /// `W^+_k = sum_i X^{i 5^{-k}} f'_i` and `W^-_k = sum_i X^{i 5^{-k}} tau_{-1}(f'_i)` for `k < n / 2`, both
 /// exact mod `q`, from one length-`2n` DFT over the column index per NTT slot.
+#[cfg(test)]
 pub(crate) fn chain_inputs(aux: &Aux, p: &StreamParams, f: &[Vec<u64>]) -> (Vec<Vec<u64>>, Vec<Vec<u64>>) {
     let (n, m) = (p.n, p.chain_len());
     let hk = inv5_powers(n, m);
@@ -956,6 +998,8 @@ pub(crate) fn chain_inputs(aux: &Aux, p: &StreamParams, f: &[Vec<u64>]) -> (Vec<
 }
 
 /// The layer's `A`-block spectra over the auxiliary prime: what [`mask_polys`] and the Vulkan kernels read.
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) struct Ctx<'a> {
     pub(crate) aux: Arc<Aux>,
     pub(crate) p: StreamParams,
@@ -963,6 +1007,7 @@ pub(crate) struct Ctx<'a> {
     pub(crate) w: &'a IntWeight,
 }
 
+#[cfg(test)]
 impl<'a> Ctx<'a> {
     pub(crate) fn new(p: &StreamParams, seed: &Digest, layer: u64, w: &'a IntWeight) -> Self {
         let aux = Aux::for_degree(p.n);
@@ -983,7 +1028,7 @@ fn shoup_q(w: u64) -> (u64, u64) {
 /// `a * w mod q` up to one `q`: `[0, 2q)` for any `a < 2^64` (Shoup, `ws = floor(w 2^64 / q)`).
 #[inline(always)]
 fn mul_shoup_lazy(a: u64, w: u64, ws: u64) -> u64 {
-    let hi = ((a as u128 * ws as u128) >> 64) as u64;
+    let hi = ((a as u128).wrapping_mul(ws as u128) >> 64) as u64;
     a.wrapping_mul(w).wrapping_sub(hi.wrapping_mul(Q_STREAM))
 }
 
@@ -996,6 +1041,32 @@ fn mul_shoup_q(a: u64, w: u64, ws: u64) -> u64 {
 #[inline(always)]
 fn res_small(v: i64) -> u64 {
     (v as u64).wrapping_add(Q_STREAM & (v >> 63) as u64)
+}
+
+/// Advise Linux THP (`MADV_HUGEPAGE`) on multi-megabyte buffers so parallel first-touch and streaming avoid
+/// 4 KiB `mmap_lock` page-fault storms and L2 TLB thrashing on systems with `transparent_hugepage = [madvise]`.
+#[inline]
+pub(crate) fn advise_hugepages(ptr: *mut u8, bytes: usize) {
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        if bytes >= (2 << 20) {
+            extern "C" {
+                fn madvise(addr: *mut core::ffi::c_void, len: usize, advice: core::ffi::c_int) -> core::ffi::c_int;
+            }
+            const MADV_HUGEPAGE: core::ffi::c_int = 14;
+            let addr = ptr as usize;
+            let aligned = (addr + 4095) & !4095usize;
+            if aligned < addr + bytes {
+                unsafe {
+                    let _ = madvise(aligned as *mut core::ffi::c_void, (addr + bytes) - aligned, MADV_HUGEPAGE);
+                }
+            }
+        }
+    }
+    #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    {
+        let _ = (ptr, bytes);
+    }
 }
 
 /// Native negacyclic NTT over `Z_{Q_STREAM}[X] / (X^n + 1)` (`2^28 | (Q_STREAM - 1)` gives primitive
@@ -1058,27 +1129,30 @@ impl NttQ {
     }
 
     /// Forward negacyclic NTT: `out[r] = sum_i a[i] * psi_q^((2r + 1) * i)` (canonical residues in and out).
-    /// Harvey butterflies keep every value in `[0, 4q)` (`4q < 2^60`) and reduce once at the end.
+    /// Harvey butterflies keep every value in `[0, 4q)` (`4q < 2^60`), fusing the final reduction into `t == 1`.
     pub(crate) fn fwd(&self, a: &mut [u64]) {
         let n = self.n;
         assert_eq!(a.len(), n);
         let two_q = 2 * Q_STREAM;
-        let (mut t, mut m) = (n, 1);
-        while m < n {
-            t >>= 1;
+        let (mut t, mut m) = (n >> 1, 1);
+        while t > 1 {
             for (blk, &(w, ws)) in a.chunks_exact_mut(2 * t).zip(&self.fwd_tw[m..2 * m]) {
                 let (lo, hi) = blk.split_at_mut(t);
                 for (x, y) in lo.iter_mut().zip(hi.iter_mut()) {
                     let u = red_2q(*x);
                     let v = mul_shoup_lazy(*y, w, ws);
-                    *x = u + v;
-                    *y = u + two_q - v;
+                    *x = u.wrapping_add(v);
+                    *y = u.wrapping_add(two_q).wrapping_sub(v);
                 }
             }
             m <<= 1;
+            t >>= 1;
         }
-        for x in a.iter_mut() {
-            *x = red_q(red_2q(*x));
+        for (blk, &(w, ws)) in a.chunks_exact_mut(2).zip(&self.fwd_tw[m..2 * m]) {
+            let u = red_2q(blk[0]);
+            let v = mul_shoup_lazy(blk[1], w, ws);
+            blk[0] = red_q(red_2q(u.wrapping_add(v)));
+            blk[1] = red_q(red_2q(u.wrapping_add(two_q).wrapping_sub(v)));
         }
         self.bit_reverse(a);
     }
@@ -1096,8 +1170,8 @@ impl NttQ {
                 let (lo, hi) = blk.split_at_mut(t);
                 for (x, y) in lo.iter_mut().zip(hi.iter_mut()) {
                     let (u, v) = (*x, *y);
-                    *x = red_2q(u + v);
-                    *y = mul_shoup_lazy(u + two_q - v, w, ws);
+                    *x = red_2q(u.wrapping_add(v));
+                    *y = mul_shoup_lazy(u.wrapping_add(two_q).wrapping_sub(v), w, ws);
                 }
             }
             t <<= 1;
@@ -1105,12 +1179,95 @@ impl NttQ {
         }
     }
 
-    /// Inverse negacyclic NTT: `out[j] = n^{-1} * sum_r a[r] * psi_q^(-(2r + 1) * j)`.
+    /// Inverse negacyclic NTT: `out[j] = n^{-1} * sum_r a[r] * psi_q^(-(2r + 1) * j)`, fusing `n^{-1}` scaling
+    /// into the last Gentleman-Sande stage (`m == 2`).
     pub(crate) fn inv(&self, a: &mut [u64]) {
-        self.inv_unscaled_lazy(a);
-        let (w, ws) = self.n_inv;
-        for x in a.iter_mut() {
-            *x = mul_shoup_q(*x, w, ws);
+        let n = self.n;
+        assert_eq!(a.len(), n);
+        let two_q = 2 * Q_STREAM;
+        self.bit_reverse(a);
+        let (mut t, mut m) = (1, n);
+        while m > 2 {
+            let h = m >> 1;
+            for (blk, &(w, ws)) in a.chunks_exact_mut(2 * t).zip(&self.inv_tw[h..m]) {
+                let (lo, hi) = blk.split_at_mut(t);
+                for (x, y) in lo.iter_mut().zip(hi.iter_mut()) {
+                    let (u, v) = (*x, *y);
+                    *x = red_2q(u.wrapping_add(v));
+                    *y = mul_shoup_lazy(u.wrapping_add(two_q).wrapping_sub(v), w, ws);
+                }
+            }
+            t <<= 1;
+            m = h;
+        }
+        let (w, ws) = self.inv_tw[1];
+        let (ni, nis) = self.n_inv;
+        let (lo, hi) = a.split_at_mut(t);
+        for (x, y) in lo.iter_mut().zip(hi.iter_mut()) {
+            let (u, v) = (*x, *y);
+            *x = mul_shoup_q(red_2q(u.wrapping_add(v)), ni, nis);
+            *y = mul_shoup_q(mul_shoup_lazy(u.wrapping_add(two_q).wrapping_sub(v), w, ws), ni, nis);
+        }
+    }
+
+    /// Parallel Gentleman-Sande inverse NTT on an ALREADY bit-reversed `a` (`team` a power of two `<= n / 2`).
+    /// Stages with `h >= team` run strictly inside each worker's contiguous L1-resident slice with zero barriers.
+    unsafe fn inv_from_bitrev_parallel(&self, a_ptr: *mut u64, wid: usize, team: usize, bar: &SpinBarrier) {
+        let n = self.n;
+        let two_q = 2 * Q_STREAM;
+        let (mut m, mut t) = (n, 1usize);
+        while (m >> 1) >= team && m > 2 {
+            let h = m >> 1;
+            let i_per = h / team;
+            let i0 = wid * i_per;
+            let i1 = i0 + i_per;
+            for i in i0..i1 {
+                let (w, ws) = self.inv_tw[h + i];
+                let lo = a_ptr.add(2 * t * i);
+                let hi = lo.add(t);
+                for j in 0..t {
+                    let u = *lo.add(j);
+                    let v = *hi.add(j);
+                    *lo.add(j) = red_2q(u.wrapping_add(v));
+                    *hi.add(j) = mul_shoup_lazy(u.wrapping_add(two_q).wrapping_sub(v), w, ws);
+                }
+            }
+            m = h;
+            t <<= 1;
+        }
+        let half_n = n >> 1;
+        let bf_per = half_n / team;
+        let bf0 = wid * bf_per;
+        let bf1 = bf0 + bf_per;
+        while m > 2 {
+            bar.wait();
+            let h = m >> 1;
+            let t_mask = t - 1;
+            let t_shift = t.trailing_zeros();
+            for bf in bf0..bf1 {
+                let i = bf >> t_shift;
+                let j = bf & t_mask;
+                let (w, ws) = self.inv_tw[h + i];
+                let lo = a_ptr.add(2 * t * i + j);
+                let hi = lo.add(t);
+                let u = *lo;
+                let v = *hi;
+                *lo = red_2q(u.wrapping_add(v));
+                *hi = mul_shoup_lazy(u.wrapping_add(two_q).wrapping_sub(v), w, ws);
+            }
+            m = h;
+            t <<= 1;
+        }
+        bar.wait();
+        let (w, ws) = self.inv_tw[1];
+        let (ni, nis) = self.n_inv;
+        let lo = a_ptr;
+        let hi = a_ptr.add(t);
+        for j in bf0..bf1 {
+            let u = *lo.add(j);
+            let v = *hi.add(j);
+            *lo.add(j) = mul_shoup_q(red_2q(u.wrapping_add(v)), ni, nis);
+            *hi.add(j) = mul_shoup_q(mul_shoup_lazy(u.wrapping_add(two_q).wrapping_sub(v), w, ws), ni, nis);
         }
     }
 
@@ -1183,6 +1340,21 @@ impl<'a> Engine<'a> {
         Self { ntt, p: *p, a_hat, ksk_a_hat: [plus, minus], w }
     }
 
+    /// Engine for pipelined external producers (e.g. Vulkan GPU) that already produce `chain_inputs_hat`,
+    /// skipping redundant CPU expansion of `a_hat`.
+    pub(crate) fn new_for_chains(p: &StreamParams, seed: &Digest, w: &'a IntWeight) -> Self {
+        let ntt = NttQ::for_degree(p.n);
+        let plus: Vec<Vec<(u64, u64)>> = expand_ksk_a(seed, p)
+            .into_iter()
+            .map(|mut a| {
+                ntt.fwd(&mut a);
+                a.into_iter().map(shoup_q).collect()
+            })
+            .collect();
+        let minus = plus.iter().map(|v| v.iter().rev().copied().collect()).collect();
+        Self { ntt, p: *p, a_hat: Vec::new(), ksk_a_hat: [plus, minus], w }
+    }
+
     /// Slot spectra of the block's mask polynomials, `f'_i^ = n^{-1} sum_b a_b^ . NTT(w~_{b, jb n + i})`, one
     /// vector per column `i` (zero past the last column). Columns go in groups of [`MASK_GROUP`] so that each
     /// weight row is read as one contiguous run.
@@ -1198,24 +1370,31 @@ impl<'a> Engine<'a> {
             }
             let mut wp = vec![vec![0u64; n]; cols];
             for (b, a) in self.a_hat.iter().enumerate() {
-                for v in &mut wp {
-                    v.fill(0);
+                let rows_b = n.min(w.k.saturating_sub(b * n));
+                if rows_b < n {
+                    let z_start = usize::from(rows_b > 0);
+                    let z_end = n - rows_b + z_start;
+                    for v in &mut wp {
+                        v[z_start..z_end.min(n)].fill(0);
+                    }
                 }
-                for c in 0..n.min(w.k.saturating_sub(b * n)) {
-                    let at = (b * n + c) * w.n + c0;
-                    for (v, &x) in wp.iter_mut().zip(&w.w[at..at + cols]) {
-                        // `w~(X) = sum_c W[b n + c] X^-c`, `X^-c = -X^(n-c)`
-                        if c == 0 {
-                            v[0] = res_small(x as i64);
-                        } else {
-                            v[n - c] = res_small(-(x as i64));
+                if rows_b > 0 {
+                    let at0 = (b * n) * w.n + c0;
+                    for (v, &x) in wp.iter_mut().zip(&w.w[at0..at0 + cols]) {
+                        v[0] = res_small(x as i64);
+                    }
+                    for c in 1..rows_b {
+                        let at = (b * n + c) * w.n + c0;
+                        let dst = n - c;
+                        for (v, &x) in wp.iter_mut().zip(&w.w[at..at + cols]) {
+                            v[dst] = res_small(-(x as i64));
                         }
                     }
                 }
                 for (o, v) in acc.iter_mut().zip(&mut wp) {
                     self.ntt.fwd(v);
                     for ((o, &x), &(aw, aws)) in o.iter_mut().zip(v.iter()).zip(a) {
-                        *o = addq(*o, mul_shoup_q(x, aw, aws));
+                        *o = red_2q(o.wrapping_add(mul_shoup_lazy(x, aw, aws)));
                     }
                 }
             }
@@ -1234,9 +1413,11 @@ impl<'a> Engine<'a> {
     /// needed powers are the negacyclic transform of `(f'_i^[r])_i`; `W^-_k(psi^-u)` reads the conjugate power.
     pub(crate) fn chain_inputs_hat(&self, f: &[Vec<u64>]) -> [Vec<u64>; 2] {
         let (n, m) = (self.p.n, self.p.chain_len());
-        let two_n = 2 * n;
+        let mask2n = 2 * n - 1;
         let tile = 32.min(n);
-        let mut v = vec![0u64; n * n];
+        // SAFETY: every element of `v`, `plus`, and `minus` is written in full before any read.
+        let mut v = Vec::<u64>::with_capacity(n * n);
+        unsafe { v.set_len(n * n); }
         crate::par::par_chunks_mut(&mut v, tile * n, |rc, rows| {
             for (i, fi) in f.iter().enumerate() {
                 for (rr, &x) in fi[rc * tile..(rc + 1) * tile].iter().enumerate() {
@@ -1248,16 +1429,24 @@ impl<'a> Engine<'a> {
             }
         });
         let hk = inv5_powers(n, m);
-        let mut plus = vec![0u64; m * n];
-        let mut minus = vec![0u64; m * n];
+        let mut plus = Vec::<u64>::with_capacity(m * n);
+        let mut minus = Vec::<u64>::with_capacity(m * n);
+        unsafe {
+            plus.set_len(m * n);
+            minus.set_len(m * n);
+        }
         crate::par::par_chunks_mut(&mut plus, n, |k, out| {
+            let h = hk[k];
             for (r, o) in out.iter_mut().enumerate() {
-                *o = v[r * n + ((2 * r + 1) * hk[k] % two_n) / 2];
+                let idx = (((2 * r + 1).wrapping_mul(h)) & mask2n) >> 1;
+                *o = v[r * n + idx];
             }
         });
         crate::par::par_chunks_mut(&mut minus, n, |k, out| {
+            let h = hk[k];
             for r in 0..n {
-                out[n - 1 - r] = v[r * n + n - 1 - ((2 * r + 1) * hk[k] % two_n) / 2];
+                let idx = (((2 * r + 1).wrapping_mul(h)) & mask2n) >> 1;
+                out[n - 1 - r] = v[r * n + (n - 1 - idx)];
             }
         });
         [plus, minus]
@@ -1265,47 +1454,227 @@ impl<'a> Engine<'a> {
 
     /// One public Horner chain, `k = m - 1 .. 0`: `c1 <- INTT(sum_l a_l^ . NTT(D_l(tau_5(c1))) + W_k^)`. Returns
     /// the final `c1` and, if `keep`, every step's digit spectra `[(k * n + s) * ell + l]`.
-    fn chain(&self, ch: usize, w_hat: &[u64], keep: bool) -> (Vec<u64>, Vec<u64>) {
+    fn chain_with_team(&self, ch: usize, w_hat: &[u64], keep: bool, team: usize) -> (Vec<u64>, Vec<u64>) {
         let p = &self.p;
         let (n, m, ell) = (p.n, p.chain_len(), p.ell);
         let a = &self.ksk_a_hat[ch];
         let (half, mask) = (1i64 << (p.z_bits - 1), (1i64 << p.z_bits) - 1);
-        let mut d = if keep { vec![0u64; m * n * ell] } else { Vec::new() };
-        let (mut c1, mut c1p, mut acc) = (vec![0u64; n], vec![0u64; n], vec![0u64; n]);
+        let z_bits = p.z_bits;
+        let mut tau5_src = vec![0u32; n];
+        for i in 0..n {
+            let e = (5 * i) & (2 * n - 1);
+            tau5_src[e & (n - 1)] = (i as u32) | (((e >= n) as u32) << 31);
+        }
+        // SAFETY: `d` is written completely on every step `k = m - 1 .. 0` before return.
+        let mut d = if keep {
+            let mut buf = Vec::<u64>::with_capacity(m * n * ell);
+            advise_hugepages(buf.as_mut_ptr() as *mut u8, m * n * ell * 8);
+            unsafe { buf.set_len(m * n * ell); }
+            buf
+        } else {
+            Vec::new()
+        };
+        let mut c1 = vec![0u64; n];
         let mut dig = vec![0u64; ell * n];
-        for k in (0..m).rev() {
-            for (i, &v) in c1.iter().enumerate() {
-                let e = (5 * i) & (2 * n - 1);
-                // `tau_5`: coefficient `i` moves to `5i mod 2n`, negated past `n` (`red_q(q - 0) = 0`)
-                c1p[e & (n - 1)] = if e & n == 0 { v } else { red_q(Q_STREAM - v) };
-            }
-            for (i, &v) in c1p.iter().enumerate() {
-                let mut v = center_q(v);
-                for l in 0..ell - 1 {
-                    let digit = ((v + half) & mask) - half;
-                    dig[l * n + i] = res_small(digit);
-                    v = (v - digit) >> p.z_bits;
-                }
-                dig[(ell - 1) * n + i] = res_small(v);
-            }
-            acc.copy_from_slice(&w_hat[k * n..(k + 1) * n]);
-            for (l, dl) in dig.chunks_exact_mut(n).enumerate() {
-                self.ntt.fwd(dl);
-                for ((o, &x), &(w, ws)) in acc.iter_mut().zip(dl.iter()).zip(&a[l]) {
-                    *o = red_q(*o + mul_shoup_q(x, w, ws));
-                }
-            }
-            c1.copy_from_slice(&acc);
+
+        if team <= 1 || !team.is_power_of_two() || ell % team != 0 || n % team != 0 || team * team > n {
+            c1.copy_from_slice(&w_hat[(m - 1) * n..m * n]);
             self.ntt.inv(&mut c1);
             if keep {
-                let step = &mut d[k * n * ell..(k + 1) * n * ell];
-                for (l, dl) in dig.chunks_exact(n).enumerate() {
-                    for (s, &x) in dl.iter().enumerate() {
-                        step[s * ell + l] = x;
+                d[(m - 1) * n * ell..m * n * ell].fill(0);
+            }
+            for k in (0..m - 1).rev() {
+                for j in 0..n {
+                    let entry = tau5_src[j];
+                    let raw = c1[(entry & 0x7FFF_FFFF) as usize];
+                    let v0 = if entry >> 31 == 0 { raw } else { negq(raw) };
+                    let mut v = center_q(v0);
+                    for l in 0..ell - 1 {
+                        let digit = ((v.wrapping_add(half)) & mask).wrapping_sub(half);
+                        dig[l * n + j] = res_small(digit);
+                        v = v.wrapping_sub(digit) >> z_bits;
+                    }
+                    dig[(ell - 1) * n + j] = res_small(v);
+                }
+                c1.copy_from_slice(&w_hat[k * n..(k + 1) * n]);
+                for (l, dl) in dig.chunks_exact_mut(n).enumerate() {
+                    self.ntt.fwd(dl);
+                    for ((o, &x), &(w, ws)) in c1.iter_mut().zip(dl.iter()).zip(&a[l]) {
+                        *o = red_2q(o.wrapping_add(mul_shoup_lazy(x, w, ws)));
+                    }
+                }
+                self.ntt.inv(&mut c1);
+                if keep {
+                    let step = &mut d[k * n * ell..(k + 1) * n * ell];
+                    if ell == 8 {
+                        // 8x8 tiled transpose avoids 8-way power-of-two L1D set conflicts on `dig[l * n + s]`.
+                        for s0 in (0..n).step_by(8) {
+                            let mut blk = [[0u64; 8]; 8];
+                            for l in 0..8 {
+                                let src = &dig[l * n + s0..l * n + s0 + 8];
+                                for i in 0..8 {
+                                    blk[i][l] = src[i];
+                                }
+                            }
+                            for i in 0..8 {
+                                step[(s0 + i) * 8..(s0 + i + 1) * 8].copy_from_slice(&blk[i]);
+                            }
+                        }
+                    } else {
+                        for (l, dl) in dig.chunks_exact(n).enumerate() {
+                            for (s, &x) in dl.iter().enumerate() {
+                                step[s * ell + l] = x;
+                            }
+                        }
                     }
                 }
             }
+            return (c1, d);
         }
+
+        #[derive(Copy, Clone)]
+        struct SyncPtr(*mut u64);
+        impl SyncPtr {
+            #[inline(always)]
+            fn ptr(self) -> *mut u64 { self.0 }
+        }
+        unsafe impl Send for SyncPtr {}
+        unsafe impl Sync for SyncPtr {}
+
+        let c1_ptr = SyncPtr(c1.as_mut_ptr());
+        let dig_ptr = SyncPtr(dig.as_mut_ptr());
+        let d_ptr = SyncPtr(d.as_mut_ptr());
+        let bar = SpinBarrier::new(team);
+        let l_per = ell / team;
+        let i_per = n / team;
+        let ntt = &*self.ntt;
+        let tau5_ref = &tau5_src;
+
+        std::thread::scope(|scope| {
+            let worker = |wid: usize| {
+                let c1p = c1_ptr.ptr();
+                let digp = dig_ptr.ptr();
+                let dp = d_ptr.ptr();
+                let i_lo = wid * i_per;
+                let i_hi = i_lo + i_per;
+                let l_lo = wid * l_per;
+                let l_hi = l_lo + l_per;
+
+                // Initial step `k = m - 1`: `c1 == 0`, so all digit NTTs are zero.
+                if wid == 0 {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(w_hat.as_ptr().add((m - 1) * n), c1p, n);
+                        ntt.inv(std::slice::from_raw_parts_mut(c1p, n));
+                    }
+                }
+                if keep {
+                    unsafe {
+                        std::ptr::write_bytes(dp.add(((m - 1) * n + i_lo) * ell), 0, i_per * ell);
+                    }
+                }
+                bar.wait();
+
+                for k in (0..m - 1).rev() {
+                    // Phase 1: parallel digit-cut across `i_lo..i_hi` (unrolled when `ell == 8`).
+                    if ell == 8 {
+                        for j in i_lo..i_hi {
+                            let entry = tau5_ref[j];
+                            let raw = unsafe { *c1p.add((entry & 0x7FFF_FFFF) as usize) };
+                            let v0 = if entry >> 31 == 0 { raw } else { negq(raw) };
+                            let mut v = center_q(v0);
+                            for l in 0..7 {
+                                let digit = ((v.wrapping_add(half)) & mask).wrapping_sub(half);
+                                unsafe { *digp.add(l * n + j) = res_small(digit); }
+                                v = v.wrapping_sub(digit) >> z_bits;
+                            }
+                            unsafe { *digp.add(7 * n + j) = res_small(v); }
+                        }
+                    } else {
+                        for j in i_lo..i_hi {
+                            let entry = tau5_ref[j];
+                            let raw = unsafe { *c1p.add((entry & 0x7FFF_FFFF) as usize) };
+                            let v0 = if entry >> 31 == 0 { raw } else { negq(raw) };
+                            let mut v = center_q(v0);
+                            for l in 0..ell - 1 {
+                                let digit = ((v.wrapping_add(half)) & mask).wrapping_sub(half);
+                                unsafe { *digp.add(l * n + j) = res_small(digit); }
+                                v = v.wrapping_sub(digit) >> z_bits;
+                            }
+                            unsafe { *digp.add((ell - 1) * n + j) = res_small(v); }
+                        }
+                    }
+                    bar.wait();
+
+                    // Phase 2: parallel forward NTTs.
+                    for l in l_lo..l_hi {
+                        let dl = unsafe { std::slice::from_raw_parts_mut(digp.add(l * n), n) };
+                        ntt.fwd(dl);
+                    }
+                    bar.wait();
+
+                    // Phase 3: parallel fused single-pass contiguous `c1` accum + 8x8 tiled `d` scatter.
+                    let wk = &w_hat[k * n..(k + 1) * n];
+                    if keep && ell == 8 && (i_per & 7) == 0 {
+                        let d_base = k * n * 8;
+                        for s0 in (i_lo..i_hi).step_by(8) {
+                            let mut acc = [0u64; 8];
+                            acc.copy_from_slice(&wk[s0..s0 + 8]);
+                            let mut blk = [[0u64; 8]; 8];
+                            for l in 0..8 {
+                                let dl = unsafe { std::slice::from_raw_parts(digp.add(l * n + s0), 8) };
+                                let al = &a[l][s0..s0 + 8];
+                                for i in 0..8 {
+                                    let dv = dl[i];
+                                    acc[i] = red_2q(acc[i].wrapping_add(mul_shoup_lazy(dv, al[i].0, al[i].1)));
+                                    blk[i][l] = dv;
+                                }
+                            }
+                            unsafe {
+                                for i in 0..8 {
+                                    *c1p.add(s0 + i) = red_q(acc[i]);
+                                    std::ptr::copy_nonoverlapping(blk[i].as_ptr(), dp.add(d_base + (s0 + i) * 8), 8);
+                                }
+                            }
+                        }
+                    } else {
+                        let c1_part = unsafe { std::slice::from_raw_parts_mut(c1p.add(i_lo), i_per) };
+                        c1_part.copy_from_slice(&wk[i_lo..i_hi]);
+                        for l in 0..ell {
+                            let dl = unsafe { std::slice::from_raw_parts(digp.add(l * n + i_lo), i_per) };
+                            for ((o, &x), &(aw, aws)) in c1_part.iter_mut().zip(dl.iter()).zip(&a[l][i_lo..i_hi]) {
+                                *o = red_2q(o.wrapping_add(mul_shoup_lazy(x, aw, aws)));
+                            }
+                        }
+                        for o in c1_part.iter_mut() {
+                            *o = red_q(*o);
+                        }
+                        if keep {
+                            let d_base = k * n * ell;
+                            for s in i_lo..i_hi {
+                                let dst = unsafe { dp.add(d_base + s * ell) };
+                                for l in 0..ell {
+                                    unsafe { *dst.add(l) = *digp.add(l * n + s); }
+                                }
+                            }
+                        }
+                    }
+                    bar.wait();
+
+                    // Phase 4: L1-local bit-reverse on worker 0, then 100%-parallel Gentleman-Sande inverse NTT.
+                    if wid == 0 {
+                        let c1_slice = unsafe { std::slice::from_raw_parts_mut(c1p, n) };
+                        ntt.bit_reverse(c1_slice);
+                    }
+                    bar.wait();
+                    unsafe { ntt.inv_from_bitrev_parallel(c1p, wid, team, &bar); }
+                    bar.wait();
+                }
+            };
+            for wid in 1..team {
+                scope.spawn(move || worker(wid));
+            }
+            worker(0);
+        });
         (c1, d)
     }
 
@@ -1353,21 +1722,46 @@ impl<'a> Engine<'a> {
         let parts = par_map(m.div_ceil(run), |c| {
             let mut acc = vec![0u128; rows * n];
             for k in c * run..((c + 1) * run).min(m) {
+                let h = hk[k];
                 let (dp, dm) = (&bc.d[0][k * n * ell..(k + 1) * n * ell], &bc.d[1][k * n * ell..(k + 1) * n * ell]);
-                for s in 0..n {
-                    let r = (((2 * s + 1) * hk[k]) & mask) >> 1;
-                    let (dps, dms) = (&dp[s * ell..(s + 1) * ell], &dm[s * ell..(s + 1) * ell]);
-                    for (t, key) in keys.iter().enumerate() {
-                        let (kp, km) = (&key[s * ell..(s + 1) * ell], &key[(n - 1 - s) * ell..(n - s) * ell]);
-                        let mut x = 0u128;
-                        for l in 0..ell {
-                            x += dps[l] as u128 * kp[l] as u128 + dms[l] as u128 * km[l] as u128;
+                if ell == 8 {
+                    for s in 0..n {
+                        let r = (((2 * s + 1).wrapping_mul(h)) & mask) >> 1;
+                        let dps: &[u64; 8] = dp[s * 8..s * 8 + 8].try_into().unwrap();
+                        let dms: &[u64; 8] = dm[s * 8..s * 8 + 8].try_into().unwrap();
+                        let ns = n - 1 - s;
+                        for (t, key) in keys.iter().enumerate() {
+                            let kp: &[u64; 8] = key[s * 8..s * 8 + 8].try_into().unwrap();
+                            let km: &[u64; 8] = key[ns * 8..ns * 8 + 8].try_into().unwrap();
+                            let mut x = 0u128;
+                            for l in 0..8 {
+                                x = x
+                                    .wrapping_add((dps[l] as u128).wrapping_mul(kp[l] as u128))
+                                    .wrapping_add((dms[l] as u128).wrapping_mul(km[l] as u128));
+                            }
+                            let a = &mut acc[t * n + r];
+                            *a = a.wrapping_add(x);
                         }
-                        acc[t * n + r] += x;
+                    }
+                } else {
+                    for s in 0..n {
+                        let r = (((2 * s + 1).wrapping_mul(h)) & mask) >> 1;
+                        let (dps, dms) = (&dp[s * ell..(s + 1) * ell], &dm[s * ell..(s + 1) * ell]);
+                        for (t, key) in keys.iter().enumerate() {
+                            let (kp, km) = (&key[s * ell..(s + 1) * ell], &key[(n - 1 - s) * ell..(n - s) * ell]);
+                            let mut x = 0u128;
+                            for l in 0..ell {
+                                x = x
+                                    .wrapping_add((dps[l] as u128).wrapping_mul(kp[l] as u128))
+                                    .wrapping_add((dms[l] as u128).wrapping_mul(km[l] as u128));
+                            }
+                            let a = &mut acc[t * n + r];
+                            *a = a.wrapping_add(x);
+                        }
                     }
                 }
             }
-            acc.into_iter().map(|a| (a % Q_STREAM as u128) as u64).collect::<Vec<u64>>()
+            acc.into_iter().map(reduce_u128_q).collect::<Vec<u64>>()
         });
         par_map(rows, |t| {
             let mut v = vec![0u64; n];
@@ -1402,25 +1796,51 @@ impl<'a> Engine<'a> {
         // two products below `2^116` per step and accumulator, at most `2^11` per run
         let run = 32;
         let parts = par_map(m.div_ceil(run), |c| {
-            // `acc[(t * ell + l) * n + s]`
-            let mut acc = vec![0u128; probes * ell * n];
+            // Accumulate in slot-major `[t * n + so][l]` layout so all `ell` updates hit one cache line.
+            let mut acc = vec![0u128; probes * n * ell];
             for k in c * run..((c + 1) * run).min(m) {
+                let h = hk[k];
                 for (ch, d) in bc.d.iter().enumerate() {
                     let dk = &d[k * n * ell..(k + 1) * n * ell];
-                    for s in 0..n {
-                        let r = (((2 * s + 1) * hk[k]) & mask) >> 1;
-                        let so = if ch == 0 { s } else { n - 1 - s };
-                        let dv = &dk[s * ell..(s + 1) * ell];
-                        for (t, rp) in rho_p.iter().enumerate() {
-                            let x = rp[r] as u128;
-                            for (l, &dl) in dv.iter().enumerate() {
-                                acc[(t * ell + l) * n + so] += x * dl as u128;
+                    if ell == 8 {
+                        for s in 0..n {
+                            let r = (((2 * s + 1).wrapping_mul(h)) & mask) >> 1;
+                            let so = if ch == 0 { s } else { n - 1 - s };
+                            let dv: &[u64; 8] = dk[s * 8..s * 8 + 8].try_into().unwrap();
+                            for (t, rp) in rho_p.iter().enumerate() {
+                                let x = rp[r] as u128;
+                                let dst = &mut acc[(t * n + so) * 8..(t * n + so) * 8 + 8];
+                                for l in 0..8 {
+                                    dst[l] = dst[l].wrapping_add(x.wrapping_mul(dv[l] as u128));
+                                }
+                            }
+                        }
+                    } else {
+                        for s in 0..n {
+                            let r = (((2 * s + 1).wrapping_mul(h)) & mask) >> 1;
+                            let so = if ch == 0 { s } else { n - 1 - s };
+                            let dv = &dk[s * ell..(s + 1) * ell];
+                            for (t, rp) in rho_p.iter().enumerate() {
+                                let x = rp[r] as u128;
+                                let dst = &mut acc[(t * n + so) * ell..(t * n + so) * ell + ell];
+                                for l in 0..ell {
+                                    dst[l] = dst[l].wrapping_add(x.wrapping_mul(dv[l] as u128));
+                                }
                             }
                         }
                     }
                 }
             }
-            acc.into_iter().map(|a| (a % Q_STREAM as u128) as u64).collect::<Vec<u64>>()
+            let mut out = vec![0u64; probes * ell * n];
+            for t in 0..probes {
+                for s in 0..n {
+                    let src = &acc[(t * n + s) * ell..(t * n + s) * ell + ell];
+                    for l in 0..ell {
+                        out[(t * ell + l) * n + s] = reduce_u128_q(src[l]);
+                    }
+                }
+            }
+            out
         });
         for part in &parts {
             for (t, ct) in c_hat.iter_mut().enumerate() {
@@ -1463,7 +1883,56 @@ fn for_layer_blocks<T>(engines: &[Engine], keep: bool, f: impl FnMut(usize, usiz
     for_units(engines, &units, keep, f)
 }
 
-/// [`for_layer_blocks`] over an explicit list of `(layer, block)` units.
+#[repr(align(64))]
+struct SpinBarrier {
+    parties: usize,
+    arrived: AtomicUsize,
+    gen: AtomicUsize,
+}
+
+impl SpinBarrier {
+    fn new(parties: usize) -> Self {
+        Self { parties, arrived: AtomicUsize::new(0), gen: AtomicUsize::new(0) }
+    }
+
+    #[inline(always)]
+    fn wait(&self) {
+        let g = self.gen.load(Ordering::Relaxed);
+        if self.arrived.fetch_add(1, Ordering::AcqRel) + 1 == self.parties {
+            self.arrived.store(0, Ordering::Relaxed);
+            self.gen.store(g.wrapping_add(1), Ordering::Release);
+        } else {
+            let mut spins = 0u32;
+            while self.gen.load(Ordering::Acquire) == g {
+                if spins < 2048 {
+                    std::hint::spin_loop();
+                    spins += 1;
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+        }
+    }
+}
+
+/// Largest power-of-two team size `<= available_per_chain` that divides `ell` and `n` with `team^2 <= n`.
+fn chain_team_size(n: usize, ell: usize, num_chains: usize) -> usize {
+    let threads = crate::par::num_threads().max(1);
+    // Avoid spinning SMT siblings against each other: only use a multi-thread team when few chains
+    // are running in parallel (e.g. 1-2 blocks); wide batches already saturate all cores at team=1.
+    let budget = (threads / 2).max(1);
+    if num_chains >= budget {
+        return 1;
+    }
+    let per_chain = (budget / num_chains.max(1)).clamp(1, ell);
+    let mut team = 1usize;
+    while (team << 1) <= per_chain && ell % (team << 1) == 0 && n % (team << 1) == 0 {
+        team <<= 1;
+    }
+    team
+}
+
+/// [`for_layer_blocks`] over an explicit list of `(layer, block)` units using CPU block production.
 fn for_units<T>(engines: &[Engine], units: &[(usize, usize)], keep: bool, mut f: impl FnMut(usize, usize, BlockChains) -> T) -> Vec<T> {
     let Some(first) = engines.first() else { return Vec::new() };
     let p = first.p;
@@ -1474,7 +1943,8 @@ fn for_units<T>(engines: &[Engine], units: &[(usize, usize)], keep: bool, mut f:
     let mut out = Vec::with_capacity(units.len());
     for us in units.chunks(batch) {
         let inputs: Vec<[Vec<u64>; 2]> = us.iter().map(|&(li, jb)| engines[li].chain_inputs_hat(&engines[li].mask_spectra(jb))).collect();
-        let mut chains = par_map(2 * us.len(), |u| engines[us[u / 2].0].chain(u % 2, &inputs[u / 2][u % 2], keep)).into_iter();
+        let team = chain_team_size(n, p.ell, 2 * us.len());
+        let mut chains = par_map(2 * us.len(), |u| engines[us[u / 2].0].chain_with_team(u % 2, &inputs[u / 2][u % 2], keep, team)).into_iter();
         drop(inputs);
         for &(li, jb) in us {
             let (a1, d1) = chains.next().expect("plus chain");
@@ -1483,6 +1953,69 @@ fn for_units<T>(engines: &[Engine], units: &[(usize, usize)], keep: bool, mut f:
         }
     }
     out
+}
+
+/// Double-buffered producer-consumer pipeline for external block-input producers (e.g. Vulkan GPU):
+/// runs `produce(batch k + 1)` on the caller thread (so `!Send` Vulkan handles stay thread-affine)
+/// concurrently with CPU Horner chains and `consume` on `batch k` in a scoped worker thread.
+pub(crate) fn for_units_pipelined<T, E, P, C>(
+    engines: &[Engine],
+    units: &[(usize, usize)],
+    keep: bool,
+    max_batch: usize,
+    mut produce: P,
+    consume: C,
+) -> Result<Vec<(usize, usize, T)>, E>
+where
+    T: Send,
+    P: FnMut(&[(usize, usize)]) -> Result<Vec<[Vec<u64>; 2]>, E>,
+    C: Fn(usize, usize, BlockChains) -> T + Sync,
+{
+    let Some(first) = engines.first() else { return Ok(Vec::new()) };
+    let p = first.p;
+    debug_assert!(engines.iter().all(|e| e.p == p));
+    let n = p.n;
+    let per_block = if keep { (p.ell + 2) * n * n * 8 } else { 2 * n * n * 8 };
+    let batch = (ENGINE_RESIDENT_BYTES / per_block)
+        .clamp(1, crate::par::num_threads().div_ceil(2).max(1))
+        .min(max_batch.max(1));
+    let chunks: Vec<&[(usize, usize)]> = units.chunks(batch).collect();
+    if chunks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut cur_inputs = produce(chunks[0])?;
+    let mut out = Vec::with_capacity(units.len());
+    for idx in 0..chunks.len() {
+        let us = chunks[idx];
+        let next_chunk = chunks.get(idx + 1).copied();
+        let consume_ref = &consume;
+        let (batch_out, next_inputs) = std::thread::scope(|s| {
+            let cpu_handle = s.spawn(move || {
+                let team = chain_team_size(n, p.ell, 2 * us.len());
+                let chains_vec = par_map(2 * us.len(), |u| {
+                    engines[us[u / 2].0].chain_with_team(u % 2, &cur_inputs[u / 2][u % 2], keep, team)
+                });
+                drop(cur_inputs);
+                let mut chains = chains_vec.into_iter();
+                let mut res = Vec::with_capacity(us.len());
+                for &(li, jb) in us {
+                    let (a1, d1) = chains.next().expect("plus chain");
+                    let (a2, d2) = chains.next().expect("minus chain");
+                    res.push((li, jb, consume_ref(li, jb, BlockChains { a: [a1, a2], d: [d1, d2] })));
+                }
+                res
+            });
+            let next_inputs = next_chunk.map(|nc| produce(nc));
+            (cpu_handle.join().expect("cpu pipeline worker panicked"), next_inputs)
+        });
+        out.extend(batch_out);
+        if let Some(res) = next_inputs {
+            cur_inputs = res?;
+        } else {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 fn mask_public_digest(p: &StreamParams, seed: &Digest, layer: u64, w_digest: &Digest, a1: &[Vec<u64>], a2: &[Vec<u64>]) -> Digest {
@@ -1624,7 +2157,6 @@ pub fn secrets_related(a: &[i8], b: &[i8]) -> bool {
 /// Secrets and noise seed are volatile-zeroized on [`Drop`].
 pub struct StreamSession {
     params: StreamParams,
-    crs: Digest,
     noise_seed: Digest,
     secrets: Vec<Vec<i8>>,
     ksks: Vec<KskUpload>,
@@ -1757,33 +2289,46 @@ impl StreamSession {
                 }
             }
         }
-        let aux = Aux::for_degree(params.n);
-        let ksk_a = expand_ksk_a(crs, params);
+        let ntt = NttQ::for_degree(params.n);
+        let ksk_a_hat: Vec<Vec<(u64, u64)>> = expand_ksk_a(crs, params)
+            .into_iter()
+            .map(|mut a| {
+                ntt.fwd(&mut a);
+                a.into_iter().map(shoup_q).collect()
+            })
+            .collect();
         let ksks = secrets
             .iter()
             .enumerate()
             .map(|(t, s)| {
-                let s_q: Vec<u64> = s.iter().map(|&v| res_q(v as i128)).collect();
+                let s_q: Vec<u64> = s.iter().map(|&v| res_small(v as i64)).collect();
                 let s_t5 = tau(5, &s_q);
-                let s_i64: Vec<i64> = s.iter().map(|&v| v as i64).collect();
+                let mut s_hat = s_q;
+                ntt.fwd(&mut s_hat);
                 let mut st = stream_for(&noise_seed, b"ksk-noise", t, 0);
                 let step = 1u64 << params.z_bits;
                 let mut g = 1u64;
                 let b = (0..params.ell)
                     .map(|l| {
-                        let mut out = negq_poly(&ring_mul_small(&aux, &ksk_a[l], &s_i64));
-                        for (c, o) in out.iter_mut().enumerate() {
-                            *o = addq(*o, res_q(cbd(&mut st) as i128));
-                            *o = addq(*o, mulq(g, s_t5[c]));
+                        let mut prod: Vec<u64> = s_hat
+                            .iter()
+                            .zip(&ksk_a_hat[l])
+                            .map(|(&sv, &(aw, aws))| mul_shoup_lazy(sv, aw, aws))
+                            .collect();
+                        ntt.inv(&mut prod);
+                        for (c, o) in prod.iter_mut().enumerate() {
+                            let neg = negq(*o);
+                            let with_e = addq(neg, res_small(cbd(&mut st)));
+                            *o = addq(with_e, mulq(g, s_t5[c]));
                         }
                         g = mulq(g, step);
-                        out
+                        prod
                     })
                     .collect();
                 KskUpload { b }
             })
             .collect();
-        Ok(Self { params: *params, crs: *crs, noise_seed, secrets, ksks, used: Mutex::new(HashSet::new()), sk_reads: AtomicU64::new(0) })
+        Ok(Self { params: *params, noise_seed, secrets, ksks, used: Mutex::new(HashSet::new()), sk_reads: AtomicU64::new(0) })
     }
 
     pub fn params(&self) -> &StreamParams {
@@ -1824,18 +2369,31 @@ impl StreamSession {
                 used.insert((t, lp.layer));
             }
         }
-        let (p, aux) = (&self.params, Aux::for_degree(self.params.n));
+        let p = &self.params;
+        let ntt = NttQ::for_degree(p.n);
         let blocks = lp.k.div_ceil(p.n);
-        let a_specs: Vec<Spec> = (0..blocks).map(|b| spec_of(&aux, &expand_a_block(&lp.seed, p, lp.layer, b))).collect();
+        let a_hat: Vec<Vec<(u64, u64)>> = (0..blocks)
+            .map(|b| {
+                let mut a = expand_a_block(&lp.seed, p, lp.layer, b);
+                ntt.fwd(&mut a);
+                a.into_iter().map(shoup_q).collect()
+            })
+            .collect();
         let delta = lp.delta() as i128;
         let mut b_c = Vec::with_capacity(rows * lp.k);
+        let mut s_hat = vec![0u64; p.n];
+        let mut mask = vec![0u64; p.n];
         for t in 0..rows {
-            let s_spec = spec_small(&aux, &self.secrets[t].iter().map(|&v| v as i64).collect::<Vec<_>>());
+            for (o, &sv) in s_hat.iter_mut().zip(&self.secrets[t]) {
+                *o = res_small(sv as i64);
+            }
+            ntt.fwd(&mut s_hat);
             let mut st = stream_for(&self.noise_seed, b"query-noise", t, lp.layer);
-            for (b, sp) in a_specs.iter().enumerate() {
-                let mut acc = Acc::new(p.n);
-                acc.mul_add(sp, &s_spec);
-                let mask = acc.finish(&aux);
+            for (b, ah) in a_hat.iter().enumerate() {
+                for ((m, &sv), &(aw, aws)) in mask.iter_mut().zip(&s_hat).zip(ah) {
+                    *m = mul_shoup_lazy(sv, aw, aws);
+                }
+                ntt.inv(&mut mask);
                 for c in 0..p.n {
                     let k = b * p.n + c;
                     if k >= lp.k {
@@ -1876,41 +2434,6 @@ impl StreamSession {
         Ok(self.decrypt_verified(lp, &resp.b_star, mask))
     }
 
-    /// Decrypts a response after a public zero-secret-state Maverick RAA verification pass has
-    /// certified `b*` against `(lp, pending, upload)`. Consumes `pending` and verifies that the
-    /// sealed [`crate::request_ceremony::RaaVerifiedVerdict`] binds the exact `(lp, pending, resp)`
-    /// and that `mask` matches `lp.mask_digest` before reading any secret key material.
-    pub(crate) fn decrypt_with_raa_verdict(
-        &self,
-        pending: StreamPending,
-        lp: &StreamLayerParams,
-        resp: &StreamResponse,
-        mask: &StreamMaskPublic,
-        verdict: crate::request_ceremony::RaaVerifiedVerdict,
-    ) -> Result<Vec<i64>, StreamReject> {
-        let (p, rows, blocks) = (&self.params, pending.rows, lp.blocks());
-        if rows != self.rows()
-            || pending.layer != lp.layer
-            || resp.rows != rows
-            || resp.n_cols != lp.n_cols
-            || resp.b_star.len() != rows * lp.n_cols
-            || resp.b_star.iter().any(|&v| v >= Q_STREAM)
-            || pending.context != lp.query_context(rows)
-        {
-            return Err(StreamReject::Shape);
-        }
-        if mask.a1.len() != blocks
-            || mask.a2.len() != blocks
-            || mask_public_digest(p, &lp.seed, lp.layer, &lp.w_digest, &mask.a1, &mask.a2) != lp.mask_digest
-        {
-            return Err(StreamReject::MaskPublic);
-        }
-        if !verdict.matches(lp, &pending, resp) {
-            return Err(StreamReject::Direct);
-        }
-        Ok(self.decrypt_verified(lp, &resp.b_star, mask))
-    }
-
     /// The Merkle root a miner must have committed for this query: `Y = B_in W mod q` recomputed from `W` (an
     /// auditor holding the weights, answering a challenge).
     pub fn audit_y_root(lp: &StreamLayerParams, w: &IntWeight, pending: &StreamPending) -> Digest {
@@ -1922,74 +2445,90 @@ impl StreamSession {
     #[doc(hidden)]
     pub fn measured_noise_max(&self, lp: &StreamLayerParams, resp: &StreamResponse, mask: &StreamMaskPublic, truth: &[i64]) -> u64 {
         let b_star = &resp.b_star;
-        let (p, blocks) = (&self.params, lp.blocks());
-        let aux = Aux::for_degree(p.n);
+        let (p, blocks, n) = (&self.params, lp.blocks(), self.params.n);
+        let ntt = NttQ::for_degree(n);
+        let a_hats: Vec<(Vec<(u64, u64)>, Vec<(u64, u64)>)> = (0..blocks)
+            .map(|jb| {
+                let (mut a1, mut a2) = (mask.a1[jb].clone(), mask.a2[jb].clone());
+                ntt.fwd(&mut a1);
+                ntt.fwd(&mut a2);
+                (a1.into_iter().map(shoup_q).collect(), a2.into_iter().map(shoup_q).collect())
+            })
+            .collect();
         let delta = lp.delta() as i128;
         let mut worst = 0u128;
+        let mut s_hat = vec![0u64; n];
+        let mut phase = vec![0u64; n];
         for (t, s) in self.secrets.iter().enumerate() {
-            let s_i: Vec<i64> = s.iter().map(|&v| v as i64).collect();
-            let (sp, sc) = (spec_small(&aux, &s_i), spec_small(&aux, &tau_small(2 * p.n - 1, &s_i)));
-            for jb in 0..blocks {
-                let mut acc = Acc::new(p.n);
-                acc.mul_add(&spec_of(&aux, &mask.a1[jb]), &sp);
-                acc.mul_add(&spec_of(&aux, &mask.a2[jb]), &sc);
-                let mut phase = acc.finish(&aux);
-                add_poly(&mut phase, &b_poly(b_star, t, jb, p.n, lp.n_cols));
-                for (c, &v) in phase.iter().enumerate() {
-                    if jb * p.n + c < lp.n_cols {
-                        let e = center_q(v) as i128 - delta * truth[t * lp.n_cols + jb * p.n + c] as i128;
-                        worst = worst.max(e.unsigned_abs());
-                    }
+            for (o, &sv) in s_hat.iter_mut().zip(s) {
+                *o = res_small(sv as i64);
+            }
+            ntt.fwd(&mut s_hat);
+            for (jb, (a1h, a2h)) in a_hats.iter().enumerate() {
+                for r in 0..n {
+                    let (w1, ws1) = a1h[r];
+                    let (w2, ws2) = a2h[r];
+                    let p1 = mul_shoup_lazy(s_hat[r], w1, ws1);
+                    let p2 = mul_shoup_lazy(s_hat[n - 1 - r], w2, ws2);
+                    phase[r] = red_2q(p1.wrapping_add(p2));
+                }
+                ntt.inv(&mut phase);
+                let live = n.min(lp.n_cols.saturating_sub(jb * n));
+                let row_off = t * lp.n_cols + jb * n;
+                for c in 0..live {
+                    let v = addq(phase[c], b_star[row_off + c]);
+                    let e = center_q(v) as i128 - delta * truth[row_off + c] as i128;
+                    worst = worst.max(e.unsigned_abs());
                 }
             }
         }
+        let _ = p;
         worst as u64
     }
 
     /// Decrypt after the checks. Private: every caller has just verified.
     fn decrypt_verified(&self, lp: &StreamLayerParams, b_star: &[u64], mask: &StreamMaskPublic) -> Vec<i64> {
         self.sk_reads.fetch_add(self.rows() as u64, Ordering::SeqCst);
-        let (p, blocks) = (&self.params, lp.blocks());
-        let aux = Aux::for_degree(p.n);
+        let (p, blocks, n) = (&self.params, lp.blocks(), self.params.n);
+        let ntt = NttQ::for_degree(n);
+        let a_hats: Vec<(Vec<(u64, u64)>, Vec<(u64, u64)>)> = (0..blocks)
+            .map(|jb| {
+                let (mut a1, mut a2) = (mask.a1[jb].clone(), mask.a2[jb].clone());
+                ntt.fwd(&mut a1);
+                ntt.fwd(&mut a2);
+                (a1.into_iter().map(shoup_q).collect(), a2.into_iter().map(shoup_q).collect())
+            })
+            .collect();
         let delta = lp.delta() as i128;
-        let q = Q_STREAM as i128;
         let mut out = Vec::with_capacity(self.rows() * lp.n_cols);
+        let mut s_hat = vec![0u64; n];
+        let mut phase = vec![0u64; n];
         for (t, s) in self.secrets.iter().enumerate() {
-            let s_i: Vec<i64> = s.iter().map(|&v| v as i64).collect();
-            let s_conj: Vec<i64> = tau_small(2 * p.n - 1, &s_i);
-            let (sp, sc) = (spec_small(&aux, &s_i), spec_small(&aux, &s_conj));
-            for jb in 0..blocks {
-                let mut acc = Acc::new(p.n);
-                acc.mul_add(&spec_of(&aux, &mask.a1[jb]), &sp);
-                acc.mul_add(&spec_of(&aux, &mask.a2[jb]), &sc);
-                let mut phase = acc.finish(&aux);
-                add_poly(&mut phase, &b_poly(b_star, t, jb, p.n, lp.n_cols));
-                for (c, &v) in phase.iter().enumerate() {
-                    if jb * p.n + c < lp.n_cols {
-                        let cv = center_q(v) as i128;
-                        out.push(((cv + delta / 2).div_euclid(delta)) as i64);
-                    }
+            for (o, &sv) in s_hat.iter_mut().zip(s) {
+                *o = res_small(sv as i64);
+            }
+            ntt.fwd(&mut s_hat);
+            for (jb, (a1h, a2h)) in a_hats.iter().enumerate() {
+                for r in 0..n {
+                    let (w1, ws1) = a1h[r];
+                    let (w2, ws2) = a2h[r];
+                    let p1 = mul_shoup_lazy(s_hat[r], w1, ws1);
+                    let p2 = mul_shoup_lazy(s_hat[n - 1 - r], w2, ws2);
+                    phase[r] = red_2q(p1.wrapping_add(p2));
+                }
+                ntt.inv(&mut phase);
+                let live = n.min(lp.n_cols.saturating_sub(jb * n));
+                let row_off = t * lp.n_cols + jb * n;
+                for c in 0..live {
+                    let v = addq(phase[c], b_star[row_off + c]);
+                    let cv = center_q(v) as i128;
+                    out.push(((cv + delta / 2).div_euclid(delta)) as i64);
                 }
             }
         }
-        let _ = q;
+        let _ = p;
         out
     }
-}
-
-fn negq_poly(a: &[u64]) -> Vec<u64> {
-    a.iter().map(|&v| negq(v)).collect()
-}
-
-/// Block `jb` of row `t` of a live `rows x n_cols` response as a ring element (zero beyond `n_cols`).
-fn b_poly(b_live: &[u64], t: usize, jb: usize, n: usize, n_cols: usize) -> Vec<u64> {
-    let mut out = vec![0u64; n];
-    for (c, o) in out.iter_mut().enumerate() {
-        if jb * n + c < n_cols {
-            *o = b_live[t * n_cols + jb * n + c];
-        }
-    }
-    out
 }
 
 /// `Y = B W mod q`, exact: each query entry is split into two limbs below `2^47` so `exact_int_gemm` applies.
@@ -2005,41 +2544,70 @@ pub(crate) fn scan_mod_q(b: &[i64], w: &IntWeight, rows: usize) -> Vec<u64> {
     pl.iter().zip(&ph).map(|(&l, &h)| res_q(l + (h << LIMB))).collect()
 }
 
-/// Little-endian bit packing of residues below `2^bits`.
+/// Little-endian bit packing of residues below `2^bits` (`1 <= bits <= 64`).
 pub fn pack_bits(vals: &[u64], bits: u32) -> Vec<u8> {
-    let mut out = vec![0u8; (vals.len() * bits as usize).div_ceil(8)];
-    let mut pos = 0usize;
+    assert!((1..=64).contains(&bits), "pack_bits expects 1 <= bits <= 64");
+    let nbytes = (vals.len() * bits as usize).div_ceil(8);
+    let mut out = Vec::with_capacity(nbytes);
+    let mut acc = 0u128;
+    let mut have = 0u32;
     for &v in vals {
         debug_assert!(bits == 64 || v >> bits == 0);
-        for b in 0..bits as usize {
-            if (v >> b) & 1 == 1 {
-                out[(pos + b) / 8] |= 1 << ((pos + b) % 8);
-            }
+        acc |= (v as u128) << have;
+        have += bits;
+        while have >= 64 {
+            out.extend_from_slice(&(acc as u64).to_le_bytes());
+            acc >>= 64;
+            have -= 64;
         }
-        pos += bits as usize;
+        while have >= 8 {
+            out.push(acc as u8);
+            acc >>= 8;
+            have -= 8;
+        }
     }
+    if have > 0 {
+        out.push(acc as u8);
+    }
+    debug_assert_eq!(out.len(), nbytes);
     out
 }
 
 /// Inverse of [`pack_bits`]: `None` unless `bytes` is exactly the canonical packing of `count` values (no
 /// trailing bytes, no set padding bits).
 pub fn unpack_bits(bytes: &[u8], bits: u32, count: usize) -> Option<Vec<u64>> {
-    if bytes.len() != (count * bits as usize).div_ceil(8) {
+    if !(1..=64).contains(&bits) {
         return None;
     }
-    let total = count * bits as usize;
+    let total = count.checked_mul(bits as usize)?;
+    if bytes.len() != total.div_ceil(8) {
+        return None;
+    }
     if total % 8 != 0 && bytes.last().is_some_and(|&b| b >> (total % 8) != 0) {
         return None;
     }
+    let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
     let mut out = Vec::with_capacity(count);
-    let mut pos = 0usize;
+    let mut acc = 0u128;
+    let mut have = 0u32;
+    let mut bi = 0usize;
+    let len = bytes.len();
     for _ in 0..count {
-        let mut v = 0u64;
-        for b in 0..bits as usize {
-            v |= (((bytes[(pos + b) / 8] >> ((pos + b) % 8)) & 1) as u64) << b;
+        while have < bits {
+            if bi + 8 <= len && have <= 64 {
+                let w = u64::from_le_bytes(bytes[bi..bi + 8].try_into().expect("8"));
+                acc |= (w as u128) << have;
+                bi += 8;
+                have += 64;
+            } else {
+                acc |= (bytes[bi] as u128) << have;
+                bi += 1;
+                have += 8;
+            }
         }
-        out.push(v);
-        pos += bits as usize;
+        out.push((acc as u64) & mask);
+        acc >>= bits;
+        have -= bits;
     }
     Some(out)
 }
@@ -2892,6 +3460,43 @@ impl StreamServerLayer {
             .collect()
     }
 
+    /// [`Self::setup_layers`] driven by an external pipelined block-input producer (e.g. Vulkan GPU).
+    pub(crate) fn setup_layers_pipelined<E, P>(
+        params: &StreamParams,
+        seed: &Digest,
+        layers: &[(u64, &IntWeight)],
+        max_rows: usize,
+        max_batch: usize,
+        produce: P,
+    ) -> Result<Vec<(Self, StreamMaskPublic)>, E>
+    where
+        E: From<StreamError>,
+        P: FnMut(&[(usize, usize)]) -> Result<Vec<[Vec<u64>; 2]>, E>,
+    {
+        params.validate().map_err(E::from)?;
+        let engines: Vec<Engine> = layers.iter().map(|&(_, w)| Engine::new_for_chains(params, seed, w)).collect();
+        let units: Vec<(usize, usize)> =
+            engines.iter().enumerate().flat_map(|(li, e)| (0..e.p.blocks(e.w.n)).map(move |jb| (li, jb))).collect();
+        let mut masks: Vec<StreamMaskPublic> = layers
+            .iter()
+            .map(|&(_, w)| StreamMaskPublic { a1: Vec::with_capacity(params.blocks(w.n)), a2: Vec::with_capacity(params.blocks(w.n)) })
+            .collect();
+        let results = for_units_pipelined(&engines, &units, false, max_batch, produce, |_, _, bc| bc.a)?;
+        for (li, _, [x1, x2]) in results {
+            masks[li].a1.push(x1);
+            masks[li].a2.push(x2);
+        }
+        layers
+            .iter()
+            .zip(masks)
+            .map(|(&(layer, w), mask)| {
+                let digest = mask_public_digest(params, seed, layer, &weight_digest_i8(&w.w, w.k, w.n), &mask.a1, &mask.a2);
+                let public = StreamLayerParams::derive(params, seed, layer, w, max_rows, digest).map_err(E::from)?;
+                Ok((Self { public }, mask))
+            })
+            .collect()
+    }
+
     fn check_upload(&self, upload: &[KskUpload]) -> bool {
         let p = &self.public.params;
         upload.iter().all(|u| u.b.len() == p.ell && u.b.iter().all(|b| b.len() == p.n && b.iter().all(|&v| v < Q_STREAM)))
@@ -2938,6 +3543,55 @@ impl StreamServerLayer {
             pre.public.a1.push(x1);
             pre.public.a2.push(x2);
         });
+        Ok(out)
+    }
+
+    /// [`Self::prestage_masks`] driven by an external pipelined block-input producer (e.g. Vulkan GPU).
+    pub(crate) fn prestage_masks_pipelined<E, P>(
+        layers: &[(&Self, &IntWeight)],
+        upload: &[KskUpload],
+        max_batch: usize,
+        produce: P,
+    ) -> Result<Vec<PrestagedMask>, E>
+    where
+        E: From<StreamError>,
+        P: FnMut(&[(usize, usize)]) -> Result<Vec<[Vec<u64>; 2]>, E>,
+    {
+        let Some(&(first, _)) = layers.first() else { return Ok(Vec::new()) };
+        let p = first.public.params;
+        for &(l, w) in layers {
+            if l.public.params != p || !l.check_upload(upload) || w.k != l.public.k || w.n != l.public.n_cols {
+                return Err(E::from(StreamError::Shape));
+            }
+        }
+        let engines: Vec<Engine> = layers.iter().map(|&(l, w)| Engine::new_for_chains(&p, &l.public.seed, w)).collect();
+        let units: Vec<(usize, usize)> =
+            engines.iter().enumerate().flat_map(|(li, e)| (0..e.p.blocks(e.w.n)).map(move |jb| (li, jb))).collect();
+        let keys = engines[0].key_slots(upload);
+        let mut out: Vec<PrestagedMask> = layers
+            .iter()
+            .map(|&(l, _)| {
+                let blocks = l.public.blocks();
+                PrestagedMask {
+                    rows: upload.len(),
+                    blocks,
+                    m: vec![0u64; upload.len() * blocks * p.n],
+                    public: StreamMaskPublic { a1: Vec::with_capacity(blocks), a2: Vec::with_capacity(blocks) },
+                }
+            })
+            .collect();
+        let results = for_units_pipelined(&engines, &units, true, max_batch, produce, |li, _, bc| {
+            let rows_packed = engines[li].pack_rows(&bc, &keys);
+            (bc.a, rows_packed)
+        })?;
+        for (li, jb, ([x1, x2], rows_packed)) in results {
+            let pre = &mut out[li];
+            for (t, b) in rows_packed.iter().enumerate() {
+                pre.m[(t * pre.blocks + jb) * p.n..(t * pre.blocks + jb + 1) * p.n].copy_from_slice(b);
+            }
+            pre.public.a1.push(x1);
+            pre.public.a2.push(x2);
+        }
         Ok(out)
     }
 
@@ -3012,7 +3666,8 @@ impl StreamServerLayer {
         drop(f);
         let chain_inputs = t.elapsed().as_secs_f64() * 1e3;
         let t = Instant::now();
-        let mut ch = par_map(2, |c| eng.chain(c, &inputs[c], true)).into_iter();
+        let team = chain_team_size(p.n, p.ell, 2);
+        let mut ch = par_map(2, |c| eng.chain_with_team(c, &inputs[c], true, team)).into_iter();
         let ((a1, d1), (a2, d2)) = (ch.next().expect("plus"), ch.next().expect("minus"));
         let bc = BlockChains { a: [a1, a2], d: [d1, d2] };
         let chains = t.elapsed().as_secs_f64() * 1e3;
@@ -3073,8 +3728,11 @@ fn rho_live(seed: &Digest, p: &StreamParams, layer: u64, t: usize, n_cols: usize
 fn dot_q(a: &[u64], b: &[u64]) -> u64 {
     let mut acc = 0u64;
     for (ca, cb) in a.chunks(1 << 11).zip(b.chunks(1 << 11)) {
-        let s: u128 = ca.iter().zip(cb).map(|(&x, &y)| x as u128 * y as u128).sum();
-        acc = addq(acc, (s % Q_STREAM as u128) as u64);
+        let mut s = 0u128;
+        for (&x, &y) in ca.iter().zip(cb) {
+            s = s.wrapping_add((x as u128).wrapping_mul(y as u128));
+        }
+        acc = addq(acc, reduce_u128_q(s));
     }
     acc
 }
@@ -3084,8 +3742,11 @@ fn dot_q(a: &[u64], b: &[u64]) -> u64 {
 fn dot_q_signed(u: &[u64], b: &[i64]) -> u64 {
     let mut acc = 0u64;
     for (cu, cb) in u.chunks(1 << 11).zip(b.chunks(1 << 11)) {
-        let s: i128 = cu.iter().zip(cb).map(|(&x, &y)| x as i128 * y as i128).sum();
-        acc = addq(acc, s.rem_euclid(Q_STREAM as i128) as u64);
+        let mut s = 0i128;
+        for (&x, &y) in cu.iter().zip(cb) {
+            s = s.wrapping_add((x as i128).wrapping_mul(y as i128));
+        }
+        acc = addq(acc, reduce_i128_q(s));
     }
     acc
 }
@@ -3094,8 +3755,11 @@ fn dot_q_signed(u: &[u64], b: &[i64]) -> u64 {
 fn scan_image(w: &IntWeight, rho: &[u64]) -> Vec<u64> {
     par_map(w.k, |k| {
         let row = &w.w[k * w.n..(k + 1) * w.n];
-        let s: i128 = row.iter().zip(rho).map(|(&wv, &rv)| wv as i128 * rv as i128).sum();
-        s.rem_euclid(Q_STREAM as i128) as u64
+        let mut s = 0i128;
+        for (&wv, &rv) in row.iter().zip(rho) {
+            s = s.wrapping_add((wv as i128).wrapping_mul(rv as i128));
+        }
+        reduce_i128_q(s)
     })
 }
 
@@ -3382,6 +4046,7 @@ mod tests {
     struct Setup {
         w: IntWeight,
         server: StreamServerLayer,
+        #[allow(dead_code)]
         mask: StreamMaskPublic,
         session: StreamSession,
         sketch: DirectStreamSketch,
@@ -4395,6 +5060,47 @@ mod tests {
                 eng.ntt.fwd(&mut vm);
                 assert_eq!(vp, hp[k * p.n..(k + 1) * p.n], "W+ block {jb} step {k}");
                 assert_eq!(vm, hm[k * p.n..(k + 1) * p.n], "W- block {jb} step {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn fast_pack_unpack_bits_matches_bit_reference_for_all_widths() {
+        let mut rng = SplitMix64::new(0x58B175);
+        for bits in [1u32, 7, 8, 13, 31, 32, 58, 63, 64] {
+            let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+            for count in [0usize, 1, 3, 7, 8, 15, 16, 65] {
+                let vals: Vec<u64> = (0..count).map(|_| rng.next_u64() & mask).collect();
+                let mut ref_bytes = vec![0u8; (count * bits as usize).div_ceil(8)];
+                let mut pos = 0usize;
+                for &v in &vals {
+                    for b in 0..bits as usize {
+                        if (v >> b) & 1 == 1 {
+                            ref_bytes[(pos + b) / 8] |= 1 << ((pos + b) % 8);
+                        }
+                    }
+                    pos += bits as usize;
+                }
+                let got = pack_bits(&vals, bits);
+                assert_eq!(got, ref_bytes, "pack_bits mismatch at bits={bits} count={count}");
+                assert_eq!(unpack_bits(&got, bits, count), Some(vals), "unpack_bits mismatch at bits={bits} count={count}");
+            }
+        }
+    }
+
+    #[test]
+    fn chain_team_matches_single_thread_bit_for_bit() {
+        let p = StreamParams::insecure_test(256);
+        let mut rng = SplitMix64::new(0xC4A1A);
+        let w = small_weight(512, 256, 3, &mut rng);
+        let eng = Engine::new(&p, &CRS, 11, &w);
+        let inputs = eng.chain_inputs_hat(&eng.mask_spectra(0));
+        for ch in 0..2 {
+            let (a1, d1) = eng.chain_with_team(ch, &inputs[ch], true, 1);
+            for team in [2usize, 4, 8] {
+                let (at, dt) = eng.chain_with_team(ch, &inputs[ch], true, team);
+                assert_eq!(at, a1, "a mismatch for ch={ch} team={team}");
+                assert_eq!(dt, d1, "d mismatch for ch={ch} team={team}");
             }
         }
     }

@@ -12,12 +12,31 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 namespace dpw {
 
 namespace {
 
 using u128 = unsigned __int128;
+
+inline void advise_hugepages(void * ptr, size_t bytes) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (bytes >= (2u << 20)) {
+        const uintptr_t addr = (uintptr_t) ptr;
+        const uintptr_t aligned = (addr + 4095u) & ~(uintptr_t) 4095u;
+        if (aligned < addr + bytes) {
+            madvise((void *) aligned, (addr + bytes) - aligned, MADV_HUGEPAGE);
+        }
+    }
+#else
+    (void) ptr;
+    (void) bytes;
+#endif
+}
+
 using i128 = __int128;
 
 constexpr uint64_t Q = STREAM_Q;
@@ -30,14 +49,17 @@ static_assert(4 * Q < (1ull << 60), "lazy butterflies keep values below 4q");
 constexpr uint64_t P = ZC_Q_RLWE;
 constexpr int LIMB = STREAM_LIMB_BITS_CONST;
 
+// Exact branchless reduction of any u128 mod Q = 2^58 - Q_FOLD (three fixed folds suffice for full 128-bit range:
+// x < 2^128 => y < 2^102 => z < 2^76 => t < 2^58 + 2^18 * Q_FOLD < 2 Q).
 inline uint64_t mod_q(u128 x) {
-    while (x >> STREAM_Q_BITS) x = (u128) ((uint64_t) x & M58) + (x >> STREAM_Q_BITS) * Q_FOLD;
-    const uint64_t r = (uint64_t) x;
-    return r >= Q ? r - Q : r;
+    const u128 y = (x >> STREAM_Q_BITS) * Q_FOLD + ((uint64_t) x & M58);
+    const u128 z = (u128) ((uint64_t) (y >> STREAM_Q_BITS)) * Q_FOLD + ((uint64_t) y & M58);
+    const uint64_t t = (uint64_t) (z >> STREAM_Q_BITS) * Q_FOLD + ((uint64_t) z & M58);
+    return std::min(t, t - Q);
 }
 inline uint64_t res_q(i128 v) {
     if (v >= 0) return mod_q((u128) v);
-    const uint64_t r = mod_q((u128) -v);
+    const uint64_t r = mod_q((u128) 0 - (u128) v);
     return r ? Q - r : 0;
 }
 
@@ -111,9 +133,10 @@ class ntt_q {
         fwd_tw.resize(n);
         inv_tw.resize(n);
         for (int i = 0; i < n; ++i) {
-            fwd_tw[i] = shoup_q(raw[brv(i)]);
-            inv_tw[i] = shoup_q(raw[(2 * n - brv(i)) % (2 * n)]);
-            if (i < brv(i)) swaps.push_back({(uint32_t) i, (uint32_t) brv(i)});
+            const int r = brv(i);
+            fwd_tw[i] = shoup_q(raw[r]);
+            inv_tw[i] = shoup_q(raw[(2 * n - r) % (2 * n)]);
+            if (i < r) swaps.push_back({(uint32_t) i, (uint32_t) r});
         }
         n_inv = shoup_q(pow_q((uint64_t) n, Q - 2));
     }
@@ -123,7 +146,8 @@ class ntt_q {
     // out[r] = sum_i a[i] psi^((2r + 1) i), canonical in and out
     void fwd(uint64_t * a) const {
         const uint64_t two_q = 2 * Q;
-        for (int m = 1, t = n; m < n; m <<= 1) {
+        int m = 1, t = n;
+        for (; t > 2; m <<= 1) {
             t >>= 1;
             for (int i = 0; i < m; ++i) {
                 const shoup w = fwd_tw[m + i];
@@ -137,14 +161,45 @@ class ntt_q {
                 }
             }
         }
-        for (int i = 0; i < n; ++i) a[i] = red_q(red_2q(a[i]));
+        // Final stage (t == 1) fused with canonicalization into [0, q).
+        for (int i = 0; i < m; ++i) {
+            const shoup w = fwd_tw[m + i];
+            const size_t idx = (size_t) 2 * i;
+            const uint64_t u = red_2q(a[idx]);
+            const uint64_t v = mul_shoup_lazy(a[idx + 1], w);
+            a[idx] = red_q(red_2q(u + v));
+            a[idx + 1] = red_q(red_2q(u + two_q - v));
+        }
         bit_reverse(a);
     }
 
     // out[j] = n^-1 sum_r a[r] psi^(-(2r + 1) j)
     void inv(uint64_t * a) const {
-        inv_unscaled_lazy(a);
-        for (int i = 0; i < n; ++i) a[i] = mul_shoup_q(a[i], n_inv);
+        const uint64_t two_q = 2 * Q;
+        bit_reverse(a);
+        int m = n, t = 1;
+        for (; m > 2; m >>= 1, t <<= 1) {
+            const int h = m >> 1;
+            for (int i = 0; i < h; ++i) {
+                const shoup w = inv_tw[h + i];
+                uint64_t * lo = a + (size_t) 2 * t * i;
+                uint64_t * hi = lo + t;
+                for (int j = 0; j < t; ++j) {
+                    const uint64_t u = lo[j], v = hi[j];
+                    lo[j] = red_2q(u + v);
+                    hi[j] = mul_shoup_lazy(u + two_q - v, w);
+                }
+            }
+        }
+        // Final stage (m == 2, t == n / 2) fused with n^-1 scaling into [0, q).
+        const shoup w = inv_tw[1];
+        uint64_t * lo = a;
+        uint64_t * hi = a + t;
+        for (int j = 0; j < t; ++j) {
+            const uint64_t u = lo[j], v = hi[j];
+            lo[j] = mul_shoup_q(red_2q(u + v), n_inv);
+            hi[j] = mul_shoup_q(mul_shoup_lazy(u + two_q - v, w), n_inv);
+        }
     }
 
     // Transpose of fwd: out[i] = sum_s a[s] psi^((2s + 1) i), which is n inv(reverse(a)).
@@ -154,6 +209,61 @@ class ntt_q {
         for (int i = 0; i < n; ++i) a[i] = red_q(a[i]);
     }
 
+    // Parallel Gentleman-Sande inverse NTT starting from ALREADY bit-reversed `a` (eliminates the bit_reverse pass).
+    // `team` must be a power of two <= n / 2. Stages with h >= team stay strictly inside each worker's contiguous
+    // slice [wid * (n / team), (wid + 1) * (n / team)) with zero barriers between stages.
+    template <typename Barrier>
+    void inv_from_bitrev_parallel(uint64_t * a, int wid, int team, Barrier & bar) const {
+        const uint64_t two_q = 2 * Q;
+        int m = n, t = 1;
+        // Local stages (h >= team): zero cross-worker dependencies, 100% L1-resident per core.
+        for (; (m >> 1) >= team && m > 2; m >>= 1, t <<= 1) {
+            const int h = m >> 1;
+            const int i_per = h / team;
+            const int i0 = wid * i_per, i1 = i0 + i_per;
+            for (int i = i0; i < i1; ++i) {
+                const shoup w = inv_tw[h + i];
+                uint64_t * lo = a + (size_t) 2 * t * i;
+                uint64_t * hi = lo + t;
+                for (int j = 0; j < t; ++j) {
+                    const uint64_t u = lo[j], v = hi[j];
+                    lo[j] = red_2q(u + v);
+                    hi[j] = mul_shoup_lazy(u + two_q - v, w);
+                }
+            }
+        }
+        // Cross-partition stages (m = team .. 4): 1 barrier per stage.
+        const int half_n = n >> 1;
+        const int bf_per = half_n / team;
+        const int bf0 = wid * bf_per, bf1 = bf0 + bf_per;
+        for (; m > 2; m >>= 1, t <<= 1) {
+            bar.wait();
+            const int h = m >> 1;
+            const int t_mask = t - 1;
+            const int t_shift = __builtin_ctz((unsigned) t);
+            for (int bf = bf0; bf < bf1; ++bf) {
+                const int i = bf >> t_shift;
+                const int j = bf & t_mask;
+                const shoup w = inv_tw[h + i];
+                uint64_t * lo = a + (size_t) 2 * t * i + j;
+                uint64_t * hi = lo + t;
+                const uint64_t u = *lo, v = *hi;
+                *lo = red_2q(u + v);
+                *hi = mul_shoup_lazy(u + two_q - v, w);
+            }
+        }
+        // Final stage (m == 2, t == n / 2) fused with n^-1 scaling.
+        bar.wait();
+        const shoup w = inv_tw[1];
+        uint64_t * lo = a;
+        uint64_t * hi = a + t;
+        for (int j = bf0; j < bf1; ++j) {
+            const uint64_t u = lo[j], v = hi[j];
+            lo[j] = mul_shoup_q(red_2q(u + v), n_inv);
+            hi[j] = mul_shoup_q(mul_shoup_lazy(u + two_q - v, w), n_inv);
+        }
+    }
+
     shoup n_inv{};
 
   private:
@@ -161,10 +271,12 @@ class ntt_q {
     std::vector<shoup> fwd_tw, inv_tw;            // psi^brv(i), psi^-brv(i)
     std::vector<std::pair<uint32_t, uint32_t>> swaps; // (i, brv(i)), i < brv(i)
 
+  public:
     void bit_reverse(uint64_t * a) const {
         for (const auto & s : swaps) std::swap(a[s.first], a[s.second]);
     }
 
+  private:
     // n times the inverse, values in [0, 2q) throughout and on return
     void inv_unscaled_lazy(uint64_t * a) const {
         const uint64_t two_q = 2 * Q;
@@ -255,7 +367,7 @@ class spin_barrier {
 int chain_team(int ell, size_t chains) {
     const int budget = std::max(1, (int) ((size_t) n_threads() / (2 * chains)));
     int team = 1;
-    for (int t = 2; t <= std::min(ell, budget); ++t) {
+    for (int t = 2; t <= std::min(ell, budget); t <<= 1) {
         if (ell % t == 0) team = t;
     }
     return team;
@@ -334,25 +446,39 @@ struct slot_ctx {
                 for (int r = 0; r < n; ++r) std::fill(v + (size_t) r * n + g * MASK_GROUP, v + (size_t) r * n + g * MASK_GROUP + width, 0);
                 return;
             }
-            std::vector<uint64_t> wp((size_t) cols * n), acc((size_t) cols * n, 0);
+            std::unique_ptr<uint64_t[]> wp(new uint64_t[(size_t) cols * n]);
+            std::vector<uint64_t> acc((size_t) cols * n, 0);
             for (int b = 0; b < kb; ++b) {
-                std::fill(wp.begin(), wp.end(), 0);
                 const int rows = (int) std::min<int64_t>(n, w.k - (int64_t) b * n);
-                for (int c = 0; c < rows; ++c) {
-                    const int64_t at = ((int64_t) b * n + c) * w.n + c0;
-                    const size_t x = c == 0 ? 0 : (size_t) (n - c);
+                if (rows < n) {
+                    const int z0 = rows > 0 ? 1 : 0;
+                    const int z1 = std::min(n, n - rows + z0);
+                    for (int j = 0; j < cols; ++j) std::fill(wp.get() + (size_t) j * n + z0, wp.get() + (size_t) j * n + z1, 0);
+                }
+                if (rows > 0) {
+                    const int64_t at0 = (int64_t) b * n * w.n + c0;
                     if (w.w16) {
-                        for (int j = 0; j < cols; ++j) wp[(size_t) j * n + x] = res_small(c == 0 ? w.w16[at + j] : -(int64_t) w.w16[at + j]);
+                        for (int j = 0; j < cols; ++j) wp[(size_t) j * n] = res_small(w.w16[at0 + j]);
+                        for (int c = 1; c < rows; ++c) {
+                            const int64_t at = ((int64_t) b * n + c) * w.n + c0;
+                            const size_t x = (size_t) (n - c);
+                            for (int j = 0; j < cols; ++j) wp[(size_t) j * n + x] = res_small(-(int64_t) w.w16[at + j]);
+                        }
                     } else {
-                        for (int j = 0; j < cols; ++j) wp[(size_t) j * n + x] = res_small(c == 0 ? w.w8[at + j] : -(int64_t) w.w8[at + j]);
+                        for (int j = 0; j < cols; ++j) wp[(size_t) j * n] = res_small(w.w8[at0 + j]);
+                        for (int c = 1; c < rows; ++c) {
+                            const int64_t at = ((int64_t) b * n + c) * w.n + c0;
+                            const size_t x = (size_t) (n - c);
+                            for (int j = 0; j < cols; ++j) wp[(size_t) j * n + x] = res_small(-(int64_t) w.w8[at + j]);
+                        }
                     }
                 }
                 const shoup * ab = a.data() + (size_t) b * n;
                 for (int j = 0; j < cols; ++j) {
-                    uint64_t * x = wp.data() + (size_t) j * n;
+                    uint64_t * x = wp.get() + (size_t) j * n;
                     uint64_t * o = acc.data() + (size_t) j * n;
                     ntt->fwd(x);
-                    for (int s = 0; s < n; ++s) o[s] = add_q(o[s], mul_shoup_q(x[s], ab[s]));
+                    for (int s = 0; s < n; ++s) o[s] = red_2q(o[s] + mul_shoup_lazy(x[s], ab[s]));
                 }
             }
             for (int r = 0; r < n; ++r) {
@@ -365,19 +491,17 @@ struct slot_ctx {
 
     // Slot spectra of the chain inputs from the transposed mask spectra (destroyed): W+_k(psi^u) =
     // sum_i f'_i(psi^u) psi^(u i 5^-k), u = 2r + 1, so for each slot r all needed powers are the negacyclic transform
-    // of (f'_i^[r])_i; W-_k reads the conjugate power. out[ch] is m x n.
-    void chain_inputs_hat(std::vector<uint64_t> & v, std::vector<uint64_t> out[2]) const {
-        parallel_for(n, [&](int64_t r) { ntt->fwd(v.data() + (size_t) r * n); });
-        out[0].resize((size_t) m * n);
-        out[1].resize((size_t) m * n);
+    // of (f'_i^[r])_i; W-_k reads the conjugate power. out_p / out_m are m x n (written completely).
+    void chain_inputs_hat(uint64_t * v, uint64_t * out_p, uint64_t * out_m) const {
+        parallel_for(n, [&](int64_t r) { ntt->fwd(v + (size_t) r * n); });
         const int mask = 2 * n - 1;
         // tiles of GATHER_ROWS slots: their rows stay cached while every step writes one line of each output
         constexpr int GATHER_ROWS = 8;
         parallel_for((n + GATHER_ROWS - 1) / GATHER_ROWS, [&](int64_t tile) {
             const int r0 = (int) tile * GATHER_ROWS, r1 = std::min(n, r0 + GATHER_ROWS);
             for (int k = 0; k < m; ++k) {
-                uint64_t * plus = out[0].data() + (size_t) k * n;
-                uint64_t * minus = out[1].data() + (size_t) k * n;
+                uint64_t * plus = out_p + (size_t) k * n;
+                uint64_t * minus = out_m + (size_t) k * n;
                 for (int r = r0; r < r1; ++r) {
                     const int j = (((2 * r + 1) * hk[k]) & mask) >> 1;
                     plus[r] = v[(size_t) r * n + j];
@@ -387,22 +511,69 @@ struct slot_ctx {
         });
     }
 
+    // Fused single-pass contiguous `c1` accumulation + 8x8 tiled scatter of `dig[l * n + s]` into
+    // `step[s * ell + l]` for `s in [s0, s1)`. Reads `dig` only ONCE per step with zero cross-core false sharing.
+    static inline void accum_and_scatter(const uint64_t * dig, const shoup * a, const uint64_t * wk,
+                                         uint64_t * c1, uint64_t * step, int n, int ell, int s0, int s1) {
+        if (ell == 8) {
+            int s = s0;
+            for (; s + 8 <= s1; s += 8) {
+                uint64_t acc[8];
+                uint64_t blk[8][8];
+                memcpy(acc, wk + s, 8 * sizeof(uint64_t));
+                for (int l = 0; l < 8; ++l) {
+                    const uint64_t * dl = dig + (size_t) l * n + s;
+                    const shoup * al = a + (size_t) l * n + s;
+                    for (int i = 0; i < 8; ++i) {
+                        const uint64_t dv = dl[i];
+                        acc[i] = red_2q(acc[i] + mul_shoup_lazy(dv, al[i]));
+                        blk[i][l] = dv;
+                    }
+                }
+                for (int i = 0; i < 8; ++i) c1[s + i] = red_q(acc[i]);
+                for (int i = 0; i < 8; ++i) memcpy(step + (size_t) (s + i) * 8, blk[i], 8 * sizeof(uint64_t));
+            }
+            for (; s < s1; ++s) {
+                uint64_t acc = wk[s];
+                for (int l = 0; l < 8; ++l) {
+                    const uint64_t dv = dig[(size_t) l * n + s];
+                    acc = red_2q(acc + mul_shoup_lazy(dv, a[(size_t) l * n + s]));
+                    step[(size_t) s * 8 + l] = dv;
+                }
+                c1[s] = red_q(acc);
+            }
+        } else {
+            for (int s = s0; s < s1; ++s) {
+                uint64_t acc = wk[s];
+                for (int l = 0; l < ell; ++l) {
+                    const uint64_t dv = dig[(size_t) l * n + s];
+                    acc = red_2q(acc + mul_shoup_lazy(dv, a[(size_t) l * n + s]));
+                    step[(size_t) s * ell + l] = dv;
+                }
+                c1[s] = red_q(acc);
+            }
+        }
+    }
+
     // One public Horner chain, k = m - 1 .. 0: c1 <- INTT(sum_l a_l^ . NTT(D_l(tau_5(c1))) + W_k^). Writes the final c1
-    // and every step's digit spectra d[(k n + s) ell + l]. A team of up to ell threads splits each
-    // step (digits and the accumulation by slot range, the ell forward transforms one per thread), meeting at a spin
-    // barrier four times per step; the arithmetic is the same, so the result does not depend on the team size.
+    // and every step's digit spectra d[(k n + s) ell + l]. Every phase (digit cut, forward NTTs, fused 8x8 tiled c1
+    // accum + d scatter + bit-reversal, AND Gentleman-Sande inverse NTT) scales across all `team` workers, and step
+    // k = m - 1 skips the zero digit NTTs.
     void chain(int ch, const uint64_t * w_hat, uint64_t * c1_out, uint64_t * d, int team) const {
         const int ell = p.ell;
         const shoup * a = ksk_hat[ch].data();
         const int64_t half = 1ll << (p.z_bits - 1), dmask = (1ll << p.z_bits) - 1;
         team = std::max(1, std::min(team, ell));
-        std::vector<uint64_t> c1((size_t) n, 0), dig((size_t) ell * n);
-        spin_barrier bar(team);
-        auto work = [&](int w) {
-            const int i0 = (int) ((int64_t) n * w / team), i1 = (int) ((int64_t) n * (w + 1) / team);
-            for (int k = m - 1; k >= 0; --k) {
-                // tau_5 read backwards (coefficient i of tau_5(c1) is +-c1[src]) and its balanced digits
-                for (int i = i0; i < i1; ++i) {
+        while (team > 1 && ((team & (team - 1)) != 0 || (n >> 1) < team)) team >>= 1;
+        std::unique_ptr<uint64_t[]> c1(new uint64_t[(size_t) n]);
+        std::unique_ptr<uint64_t[]> dig(new uint64_t[(size_t) ell * n]);
+
+        if (team == 1) {
+            memcpy(c1.get(), w_hat + (size_t) (m - 1) * n, (size_t) n * sizeof(uint64_t));
+            ntt->inv(c1.get());
+            memset(d + (size_t) (m - 1) * n * ell, 0, (size_t) n * ell * sizeof(uint64_t));
+            for (int k = m - 2; k >= 0; --k) {
+                for (int i = 0; i < n; ++i) {
                     const uint32_t src = tau5_src[i];
                     const uint64_t x = c1[src & 0x7fffffffu];
                     int64_t v = center_q((src >> 31) ? neg_q(x) : x);
@@ -413,27 +584,72 @@ struct slot_ctx {
                     }
                     dig[(size_t) (ell - 1) * n + i] = res_small(v);
                 }
-                bar.wait();
-                for (int l = w; l < ell; l += team) ntt->fwd(dig.data() + (size_t) l * n);
-                bar.wait();
-                const uint64_t * wk = w_hat + (size_t) k * n;
-                uint64_t * step = d + (size_t) k * n * ell;
-                for (int s = i0; s < i1; ++s) {
-                    uint64_t acc = wk[s];
-                    for (int l = 0; l < ell; ++l) acc = red_q(acc + mul_shoup_q(dig[(size_t) l * n + s], a[(size_t) l * n + s]));
-                    c1[s] = acc;
-                    for (int l = 0; l < ell; ++l) step[(size_t) s * ell + l] = dig[(size_t) l * n + s];
+                for (int l = 0; l < ell; ++l) ntt->fwd(dig.get() + (size_t) l * n);
+                accum_and_scatter(dig.get(), a, w_hat + (size_t) k * n, c1.get(), d + (size_t) k * n * ell, n, ell, 0, n);
+                ntt->inv(c1.get());
+            }
+            memcpy(c1_out, c1.get(), (size_t) n * sizeof(uint64_t));
+            return;
+        }
+
+        spin_barrier bar(team);
+        auto work = [&](int wid) {
+            const int i0 = (int) ((int64_t) n * wid / team), i1 = (int) ((int64_t) n * (wid + 1) / team);
+            // Initial step k = m - 1: worker 0 runs INTT(w_hat[m-1]) while all workers zero d[m-1].
+            if (wid == 0) {
+                memcpy(c1.get(), w_hat + (size_t) (m - 1) * n, (size_t) n * sizeof(uint64_t));
+                ntt->inv(c1.get());
+            }
+            memset(d + ((size_t) (m - 1) * n + i0) * ell, 0, (size_t) (i1 - i0) * ell * sizeof(uint64_t));
+            bar.wait();
+
+            for (int k = m - 2; k >= 0; --k) {
+                // Phase 1: parallel digit-cut across [i0, i1).
+                if (ell == 8) {
+                    for (int i = i0; i < i1; ++i) {
+                        const uint32_t src = tau5_src[i];
+                        const uint64_t x = c1[src & 0x7fffffffu];
+                        int64_t v = center_q((src >> 31) ? neg_q(x) : x);
+                        for (int l = 0; l < 7; ++l) {
+                            const int64_t digit = ((v + half) & dmask) - half;
+                            dig[(size_t) l * n + i] = res_small(digit);
+                            v = (v - digit) >> p.z_bits;
+                        }
+                        dig[(size_t) 7 * n + i] = res_small(v);
+                    }
+                } else {
+                    for (int i = i0; i < i1; ++i) {
+                        const uint32_t src = tau5_src[i];
+                        const uint64_t x = c1[src & 0x7fffffffu];
+                        int64_t v = center_q((src >> 31) ? neg_q(x) : x);
+                        for (int l = 0; l + 1 < ell; ++l) {
+                            const int64_t digit = ((v + half) & dmask) - half;
+                            dig[(size_t) l * n + i] = res_small(digit);
+                            v = (v - digit) >> p.z_bits;
+                        }
+                        dig[(size_t) (ell - 1) * n + i] = res_small(v);
+                    }
                 }
                 bar.wait();
-                if (w == 0) ntt->inv(c1.data());
+                // Phase 2: parallel forward NTTs.
+                for (int l = wid; l < ell; l += team) ntt->fwd(dig.get() + (size_t) l * n);
+                bar.wait();
+                // Phase 3: parallel fused 8x8 tiled c1 accum (contiguous, zero false sharing!) + d scatter.
+                accum_and_scatter(dig.get(), a, w_hat + (size_t) k * n, c1.get(), d + (size_t) k * n * ell, n, ell, i0, i1);
+                bar.wait();
+                // Phase 4: bit-reverse on worker 0 (L1-local, zero false sharing) then parallel inverse NTT.
+                if (wid == 0) ntt->bit_reverse(c1.get());
+                bar.wait();
+                ntt->inv_from_bitrev_parallel(c1.get(), wid, team, bar);
                 bar.wait();
             }
         };
         std::vector<std::thread> helpers;
+        helpers.reserve((size_t) (team - 1));
         for (int w = 1; w < team; ++w) helpers.emplace_back(work, w);
         work(0);
         for (auto & t : helpers) t.join();
-        std::copy(c1.begin(), c1.end(), c1_out);
+        memcpy(c1_out, c1.get(), (size_t) n * sizeof(uint64_t));
     }
 
     // c0+ + c0- of one block for rows [t0, t1), as coefficients (rows x n). The digit spectra are streamed in storage
@@ -449,19 +665,43 @@ struct slot_ctx {
         std::vector<uint64_t> parts((size_t) runs * rows * n);
         parallel_for(runs, [&](int64_t c) {
             std::vector<u128> acc(rows * n, 0);
-            for (int k = (int) c * run; k < std::min(m, ((int) c + 1) * run); ++k) {
-                const uint64_t * dpk = dp + (size_t) k * n * ell;
-                const uint64_t * dmk = dm + (size_t) k * n * ell;
-                for (int s = 0; s < n; ++s) {
-                    const int r = (((2 * s + 1) * hk[k]) & mask) >> 1;
-                    const uint64_t * dps = dpk + (size_t) s * ell;
-                    const uint64_t * dms = dmk + (size_t) s * ell;
-                    for (size_t t = 0; t < rows; ++t) {
-                        const uint64_t * kp = ks[t0 + t].data() + (size_t) s * ell;
-                        const uint64_t * km = ks[t0 + t].data() + (size_t) (n - 1 - s) * ell;
-                        u128 x = 0;
-                        for (int l = 0; l < ell; ++l) x += (u128) dps[l] * kp[l] + (u128) dms[l] * km[l];
-                        acc[t * n + r] += x;
+            const int k_end = std::min(m, ((int) c + 1) * run);
+            if (ell == 8) {
+                for (int k = (int) c * run; k < k_end; ++k) {
+                    const uint64_t * dpk = dp + (size_t) k * n * 8;
+                    const uint64_t * dmk = dm + (size_t) k * n * 8;
+                    const int h = hk[k];
+                    for (int s = 0; s < n; ++s) {
+                        const int r = (((2 * s + 1) * h) & mask) >> 1;
+                        const uint64_t * dps = dpk + (size_t) s * 8;
+                        const uint64_t * dms = dmk + (size_t) s * 8;
+                        const size_t ns = (size_t) (n - 1 - s) * 8;
+                        const size_t ps = (size_t) s * 8;
+                        for (size_t t = 0; t < rows; ++t) {
+                            const uint64_t * kp = ks[t0 + t].data() + ps;
+                            const uint64_t * km = ks[t0 + t].data() + ns;
+                            u128 x = 0;
+                            for (int l = 0; l < 8; ++l) x += (u128) dps[l] * kp[l] + (u128) dms[l] * km[l];
+                            acc[t * n + r] += x;
+                        }
+                    }
+                }
+            } else {
+                for (int k = (int) c * run; k < k_end; ++k) {
+                    const uint64_t * dpk = dp + (size_t) k * n * ell;
+                    const uint64_t * dmk = dm + (size_t) k * n * ell;
+                    const int h = hk[k];
+                    for (int s = 0; s < n; ++s) {
+                        const int r = (((2 * s + 1) * h) & mask) >> 1;
+                        const uint64_t * dps = dpk + (size_t) s * ell;
+                        const uint64_t * dms = dmk + (size_t) s * ell;
+                        for (size_t t = 0; t < rows; ++t) {
+                            const uint64_t * kp = ks[t0 + t].data() + (size_t) s * ell;
+                            const uint64_t * km = ks[t0 + t].data() + (size_t) (n - 1 - s) * ell;
+                            u128 x = 0;
+                            for (int l = 0; l < ell; ++l) x += (u128) dps[l] * kp[l] + (u128) dms[l] * km[l];
+                            acc[t * n + r] += x;
+                        }
                     }
                 }
             }
@@ -470,8 +710,9 @@ struct slot_ctx {
         });
         parallel_for((int64_t) rows, [&](int64_t t) {
             uint64_t * v = out + (size_t) t * n;
-            std::fill(v, v + n, 0);
-            for (int c = 0; c < runs; ++c) {
+            const uint64_t * p0 = parts.data() + (size_t) t * n;
+            memcpy(v, p0, (size_t) n * sizeof(uint64_t));
+            for (int c = 1; c < runs; ++c) {
                 const uint64_t * part = parts.data() + ((size_t) c * rows + (size_t) t) * n;
                 for (int x = 0; x < n; ++x) v[x] = add_q(v[x], part[x]);
             }
@@ -490,35 +731,64 @@ struct slot_ctx {
 
     // Adds the slot-domain adjoint of one block's packing on each probe to c_hat[(t ell + l) n + s]:
     //   c^_l[s] += sum_k rho'[r_k(s)] D+^_{k,l}[s] + sum_k rho'[r_k(n-1-s)] D-^_{k,l}[n-1-s],  2 r_k(s) + 1 = (2s+1) 5^-k.
+    // Accumulates in slot-major [t][s][l] layout so all ell updates touch one cache line, then transposes once.
     void adjoint_hat(const uint64_t * d[2], const std::vector<std::vector<uint64_t>> & rho_p, uint64_t * c_hat) const {
         const int ell = p.ell, mask = 2 * n - 1;
         const size_t probes = rho_p.size();
         // two products below 2^116 per step and accumulator, at most 2^11 per run
         const int run = 32, runs = (m + run - 1) / run;
-        std::vector<uint64_t> parts((size_t) runs * probes * ell * n);
+        std::unique_ptr<uint64_t[]> parts_u(new uint64_t[(size_t) runs * probes * ell * n]);
+        advise_hugepages(parts_u.get(), (size_t) runs * probes * ell * n * sizeof(uint64_t));
+        uint64_t * parts_ptr = parts_u.get();
         parallel_for(runs, [&](int64_t c) {
-            std::vector<u128> acc(probes * ell * n, 0);
-            for (int k = (int) c * run; k < std::min(m, ((int) c + 1) * run); ++k) {
-                for (int ch = 0; ch < 2; ++ch) {
-                    const uint64_t * dk = d[ch] + (size_t) k * n * ell;
-                    for (int s = 0; s < n; ++s) {
-                        const int r = (((2 * s + 1) * hk[k]) & mask) >> 1;
-                        const int so = ch == 0 ? s : n - 1 - s;
-                        const uint64_t * dv = dk + (size_t) s * ell;
-                        for (size_t t = 0; t < probes; ++t) {
-                            const u128 x = rho_p[t][r];
-                            u128 * a = acc.data() + t * ell * n + so;
-                            for (int l = 0; l < ell; ++l) a[(size_t) l * n] += x * dv[l];
+            std::vector<u128> acc(probes * (size_t) n * ell, 0);
+            const int k_end = std::min(m, ((int) c + 1) * run);
+            if (ell == 8) {
+                for (int k = (int) c * run; k < k_end; ++k) {
+                    const int h = hk[k];
+                    for (int ch = 0; ch < 2; ++ch) {
+                        const uint64_t * dk = d[ch] + (size_t) k * n * 8;
+                        for (int s = 0; s < n; ++s) {
+                            const int r = (((2 * s + 1) * h) & mask) >> 1;
+                            const int so = ch == 0 ? s : n - 1 - s;
+                            const uint64_t * dv = dk + (size_t) s * 8;
+                            for (size_t t = 0; t < probes; ++t) {
+                                const u128 x = rho_p[t][r];
+                                u128 * a = acc.data() + (t * (size_t) n + (size_t) so) * 8;
+                                for (int l = 0; l < 8; ++l) a[l] += x * dv[l];
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (int k = (int) c * run; k < k_end; ++k) {
+                    const int h = hk[k];
+                    for (int ch = 0; ch < 2; ++ch) {
+                        const uint64_t * dk = d[ch] + (size_t) k * n * ell;
+                        for (int s = 0; s < n; ++s) {
+                            const int r = (((2 * s + 1) * h) & mask) >> 1;
+                            const int so = ch == 0 ? s : n - 1 - s;
+                            const uint64_t * dv = dk + (size_t) s * ell;
+                            for (size_t t = 0; t < probes; ++t) {
+                                const u128 x = rho_p[t][r];
+                                u128 * a = acc.data() + (t * (size_t) n + (size_t) so) * ell;
+                                for (int l = 0; l < ell; ++l) a[l] += x * dv[l];
+                            }
                         }
                     }
                 }
             }
-            uint64_t * o = parts.data() + (size_t) c * probes * ell * n;
-            for (size_t i = 0; i < acc.size(); ++i) o[i] = mod_q(acc[i]);
+            uint64_t * o = parts_ptr + (size_t) c * probes * ell * n;
+            for (size_t t = 0; t < probes; ++t) {
+                for (int s = 0; s < n; ++s) {
+                    const u128 * a = acc.data() + (t * (size_t) n + (size_t) s) * ell;
+                    for (int l = 0; l < ell; ++l) o[(t * (size_t) ell + (size_t) l) * n + s] = mod_q(a[l]);
+                }
+            }
         });
         const size_t len = probes * ell * n;
         for (int c = 0; c < runs; ++c) {
-            const uint64_t * part = parts.data() + (size_t) c * len;
+            const uint64_t * part = parts_ptr + (size_t) c * len;
             for (size_t i = 0; i < len; ++i) c_hat[i] = add_q(c_hat[i], part[i]);
         }
     }
@@ -613,30 +883,39 @@ void for_units(const slot_ctx & c, const digest & seed, const std::vector<uint64
     }
     std::future<std::vector<inputs>> next;
     if (device) next = std::async(std::launch::async, produce, (size_t) 0);
+    std::unique_ptr<uint64_t[]> scratch_v;
+    if (!device) {
+        const size_t v_words = (size_t) n * n;
+        scratch_v.reset(new uint64_t[v_words]);
+        advise_hugepages(scratch_v.get(), v_words * sizeof(uint64_t));
+    }
     for (size_t u0 = 0; u0 < units.size(); u0 += batch) {
         const size_t cnt = std::min(batch, units.size() - u0);
-        std::vector<inputs> in;
+        std::vector<inputs> in_dev;
+        std::vector<std::array<std::unique_ptr<uint64_t[]>, 2>> in_cpu;
         if (device) {
-            in = next.get();
+            in_dev = next.get();
             if (u0 + batch < units.size()) next = std::async(std::launch::async, produce, u0 + batch);
             parallel_for((int64_t) (cnt * 2 * m), [&](int64_t i) {
                 const size_t b = (size_t) i / (2 * m), ch = ((size_t) i / m) % 2, k = (size_t) i % m;
-                c.ntt->fwd(in[b][ch].data() + k * n);
+                c.ntt->fwd(in_dev[b][ch].data() + k * n);
             });
         } else {
-            in.resize(cnt);
-            std::vector<uint64_t> v((size_t) n * n);
+            in_cpu.resize(cnt);
+            const size_t half_words = (size_t) m * n;
             for (size_t i = 0; i < cnt; ++i) {
                 const block_unit & u = units[u0 + i];
-                c.mask_rows(a_hat[u.job], ws[u.job], u.jb, v.data());
-                std::vector<uint64_t> out[2];
-                c.chain_inputs_hat(v, out);
-                in[i][0] = std::move(out[0]);
-                in[i][1] = std::move(out[1]);
+                c.mask_rows(a_hat[u.job], ws[u.job], u.jb, scratch_v.get());
+                in_cpu[i][0].reset(new uint64_t[half_words]);
+                in_cpu[i][1].reset(new uint64_t[half_words]);
+                advise_hugepages(in_cpu[i][0].get(), half_words * sizeof(uint64_t));
+                advise_hugepages(in_cpu[i][1].get(), half_words * sizeof(uint64_t));
+                c.chain_inputs_hat(scratch_v.get(), in_cpu[i][0].get(), in_cpu[i][1].get());
             }
         }
         std::vector<block_chains> bc(cnt);
         const int team = n >= 1024 ? chain_team(c.p.ell, 2 * cnt) : 1;
+        const size_t d_words = (size_t) m * n * c.p.ell;
         parallel_for((int64_t) (cnt * 2), [&](int64_t task) {
             const size_t i = (size_t) task / 2;
             const int ch = (int) (task % 2);
@@ -644,12 +923,15 @@ void for_units(const slot_ctx & c, const digest & seed, const std::vector<uint64
             b.a[ch].resize((size_t) n);
             b.d[ch] = sink ? sink(units[u0 + i], ch) : nullptr;
             if (!b.d[ch]) {
-                b.own[ch].reset(new uint64_t[(size_t) m * n * c.p.ell]);
+                b.own[ch].reset(new uint64_t[d_words]);
+                advise_hugepages(b.own[ch].get(), d_words * sizeof(uint64_t));
                 b.d[ch] = b.own[ch].get();
             }
-            c.chain(ch, in[i][ch].data(), b.a[ch].data(), b.d[ch], team);
+            const uint64_t * w_hat = device ? in_dev[i][ch].data() : in_cpu[i][ch].get();
+            c.chain(ch, w_hat, b.a[ch].data(), b.d[ch], team);
         });
-        in.clear();
+        in_dev.clear();
+        in_cpu.clear();
         for (size_t i = 0; i < cnt; ++i) fn(units[u0 + i], bc[i]);
     }
 }
@@ -957,12 +1239,25 @@ bool stream_derive(const stream_params & p, const digest & seed, uint64_t layer,
     if (!p.valid() || max_rows == 0 || w.k <= 0 || w.n <= 0 || (!w.w8 && !w.w16)) return false;
     std::vector<uint64_t> l1((size_t) w.n, 0), l2((size_t) w.n, 0);
     int wmax = 0;
-    for (int64_t r = 0; r < w.k; ++r) {
-        for (int64_t c = 0; c < w.n; ++c) {
-            const int a = std::abs(w.at(r, c));
-            l1[c] += (uint64_t) a;
-            l2[c] += (uint64_t) a * (uint64_t) a;
-            wmax = std::max(wmax, a);
+    if (w.w16) {
+        for (int64_t r = 0; r < w.k; ++r) {
+            const int16_t * row = w.w16 + r * w.n;
+            for (int64_t c = 0; c < w.n; ++c) {
+                const int a = std::abs((int) row[c]);
+                l1[c] += (uint64_t) a;
+                l2[c] += (uint64_t) a * (uint64_t) a;
+                wmax = std::max(wmax, a);
+            }
+        }
+    } else {
+        for (int64_t r = 0; r < w.k; ++r) {
+            const int8_t * row = w.w8 + r * w.n;
+            for (int64_t c = 0; c < w.n; ++c) {
+                const int a = std::abs((int) row[c]);
+                l1[c] += (uint64_t) a;
+                l2[c] += (uint64_t) a * (uint64_t) a;
+                wmax = std::max(wmax, a);
+            }
         }
     }
     if (wmax > (w.w16 ? 32768 : 127)) return false;
@@ -1137,7 +1432,13 @@ void stream_sketch_build(const digest & key, std::vector<stream_sketch_job> & jo
             const int64_t kk = i % w.k;
             const uint64_t * rho = sk.rho.data() + (size_t) t * blocks * n;
             i128 acc = 0;
-            for (int64_t col = 0; col < w.n; ++col) acc += (i128) (int64_t) rho[col] * w.at(kk, col);
+            if (w.w16) {
+                const int16_t * row = w.w16 + kk * w.n;
+                for (int64_t col = 0; col < w.n; ++col) acc += (i128) (int64_t) rho[col] * row[col];
+            } else {
+                const int8_t * row = w.w8 + kk * w.n;
+                for (int64_t col = 0; col < w.n; ++col) acc += (i128) (int64_t) rho[col] * row[col];
+            }
             sk.v[(size_t) t * w.k + kk] = res_q(acc);
         });
         ws.push_back(w);
@@ -1274,16 +1575,27 @@ bool stream_session::verify(stream_sketch & sk, const std::vector<uint64_t> & b,
         }
     }
     std::atomic<bool> ok{true};
+    auto dot_mod_q = [](const uint64_t * x, const uint64_t * y, size_t len) -> uint64_t {
+        // Each product < 2^116; 2048 products stay < 2^127 < 2^128.
+        constexpr size_t CHUNK = 2048;
+        uint64_t acc_q = 0;
+        for (size_t i = 0; i < len; i += CHUNK) {
+            const size_t end = std::min(len, i + CHUNK);
+            u128 s = 0;
+            for (size_t j = i; j < end; ++j) s += (u128) x[j] * y[j];
+            acc_q = add_q(acc_q, mod_q(s));
+        }
+        return acc_q;
+    };
     parallel_for((int64_t) rows * STREAM_SKETCH_TAU, [&](int64_t task) {
         const size_t t = (size_t) task / STREAM_SKETCH_TAU;
         const int pr = (int) (task % STREAM_SKETCH_TAU);
-        uint64_t lhs = 0, rhs = 0;
         const uint64_t * rho = sk.rho.data() + (size_t) pr * blocks * n;
-        for (size_t i = 0; i < (size_t) blocks * n; ++i) lhs = add_q(lhs, mul_q(rho[i], b_star[t * blocks * n + i]));
+        const uint64_t lhs = dot_mod_q(rho, b_star.data() + t * (size_t) blocks * n, (size_t) blocks * n);
         const uint64_t * v = sk.v.data() + (size_t) pr * lp.k;
-        for (int64_t kk = 0; kk < lp.k; ++kk) rhs = add_q(rhs, mul_q(v[kk], b[t * lp.k + kk]));
+        uint64_t rhs = dot_mod_q(v, b.data() + t * (size_t) lp.k, (size_t) lp.k);
         const uint64_t * c = sk.c.data() + (size_t) pr * p.ell * n;
-        for (size_t i = 0; i < (size_t) p.ell * n; ++i) rhs = add_q(rhs, mul_q(c[i], ksk[t][i]));
+        rhs = add_q(rhs, dot_mod_q(c, ksk[t].data(), (size_t) p.ell * n));
         if (lhs != rhs) ok = false;
     });
     if (!ok) {

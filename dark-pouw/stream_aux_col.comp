@@ -19,7 +19,7 @@ layout(push_constant) uniform Push {
 } pc;
 
 int wval(uint col, uint k) {
-    if (col >= pc.ncols || k >= pc.kdim) {
+    if (k >= pc.kdim) {
         return 0;
     }
     if ((pc.mode & 2u) != 0u) {
@@ -46,8 +46,10 @@ void main() {
             ahi[q] = 0ul;
         }
         for (uint b = 0u; b < nb; ++b) {
-            memoryBarrierShared();
-            barrier();
+            if (b > 0u) {
+                memoryBarrierShared();
+                barrier();
+            }
             [[unroll]] for (uint q = 0u; q < EPC; ++q) {
                 uint idx = t + WG * q;
                 uint c = idx == 0u ? 0u : N - idx;
