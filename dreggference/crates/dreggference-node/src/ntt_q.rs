@@ -131,6 +131,13 @@ pub fn transformed(p: &[u64]) -> Vec<u64> {
 }
 
 /// `inverse(a1 .* s1 + a2 .* s2)` for operands already in the transform domain.
+/// `INTT(a * s)`: one ring product from NTT-domain operands.
+pub fn mul_inverse(a: &[u64], s: &[u64]) -> Vec<u64> {
+    let mut out: Vec<u64> = a.iter().zip(s).map(|(&x, &y)| mul_q(x, y)).collect();
+    inverse(&mut out);
+    out
+}
+
 pub fn dot2_inverse(a1: &[u64], s1: &[u64], a2: &[u64], s2: &[u64]) -> Vec<u64> {
     let mut out: Vec<u64> = (0..RING_N).map(|i| add_q(mul_q(a1[i], s1[i]), mul_q(a2[i], s2[i]))).collect();
     inverse(&mut out);

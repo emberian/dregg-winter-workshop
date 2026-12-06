@@ -2,7 +2,11 @@
 //! Multi-vendor attested shard quorum for the `StreamReinsPIRe` secret.
 //!
 //! The client's secret polynomial `s` (`2048` ternary coefficients) is split additively,
-//! `s = sum_v s^(v) mod Q_STREAM`, over `V` shards. Each shard is a CPU enclave from one of
+//! `s = sum_v s^(v) mod Q_STREAM`, over `V` shards. With `V >= 3` the shares are ring-replicated:
+//! shard `i` holds `(s^(i), s^(i+1 mod V))`, so for `V = 3` any two shards hold every share and the
+//! quorum decrypts with one shard down, while no single shard holds all three. Each copy carries a
+//! one-time MAC tag ([`ShareMacKey`]) that lets the client tell which of two disagreeing copies is
+//! wrong ([`resolve_replicated`]). Each shard is a CPU enclave from one of
 //! `AMD SEV-SNP`, `Intel TDX`, `AWS Nitro`, attested to run a governance-approved binary, and it
 //! holds only its own share. The untrusted GPU worker scans the `PTQ1_0` weights and holds no key
 //! material. A shard computes its part of the decryption correction,
@@ -22,9 +26,10 @@
 //!
 //! The networked shard daemon and its client are in [`crate::quorum_net`].
 //!
-//! `lean/Dreggference/EnclaveQuorum.lean` proves the pinning rules and that, when at least one
-//! shard has intact silicon and a pinned measurement, the shares the adversary can read are
-//! independent of the secret.
+//! `lean/Dreggference/EnclaveQuorum.lean` proves the pinning rules and, for one share per shard,
+//! that when at least one shard has intact silicon and a pinned measurement the shares the
+//! adversary can read are independent of the secret. Under ring replication the same argument
+//! needs one share whose two holders are intact ([`privacy_holds`]).
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -71,11 +76,10 @@ pub enum QuorumError {
     BadShare,
     #[error("quorum needs at least two shards")]
     TooFewShards,
-    #[error("inconsistent shard reply on pairwise edge ({edge:?}), attributed culprit: {culprit:?}")]
-    InconsistentShard {
-        edge: (TeeVendor, TeeVendor),
-        culprit: Option<TeeVendor>,
-    },
+    #[error("share {share} has no live holder with a verified reply")]
+    ShareUnavailable { share: usize },
+    #[error("two copies of share {share} both pass the MAC but differ")]
+    ConflictingVerifiedShares { share: usize },
     #[error("pairwise 2-of-3 sketch tamper detected on edge {edge:?} (seed_idx={seed_idx})")]
     SketchTamperDetected {
         seed_idx: usize,
@@ -180,10 +184,19 @@ impl QuorumPolicy {
     }
 }
 
-/// Privacy of the key holds unless every shard of an accepted quorum has broken silicon:
-/// some shard must belong to a vendor outside `broken`.
+/// Privacy of the key holds unless the shards with broken silicon together hold every share.
+/// With the plain additive split (two shards) that takes every shard. With the ring-replicated
+/// split provisioned for `n >= 3` (shard `i` holds shares `i` and `i + 1`) some share must have
+/// both holders intact: for `n = 3`, two broken vendors already see the whole secret. That is the
+/// price of decrypting with one shard down; three parties cannot have both.
 pub fn privacy_holds(quotes: &[ShardQuote], broken: &BTreeSet<TeeVendor>) -> bool {
-    quotes.iter().any(|q| !broken.contains(&q.vendor()))
+    let n = quotes.len();
+    let intact = |i: usize| !broken.contains(&quotes[i].vendor());
+    if n >= 3 {
+        (0..n).any(|j| ring_holders(j, n).iter().all(|&(i, _)| intact(i)))
+    } else {
+        (0..n).any(intact)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -320,61 +333,214 @@ pub fn combine_unmask(parts: &[Vec<u64>]) -> Result<Vec<u64>, QuorumError> {
     sum_shares(parts)
 }
 
-/// Verify pairwise ring-replicated linear evaluations `(part_i_own, part_i_next)` across `n >= 3`
-/// shards (where shard `i` holds `(sh_i, sh_{(i+1)%n})`), pinpointing the unique lying `TeeVendor`
-/// whenever a single faulty shard corrupts both outputs and rejecting ANY single-bit corruption
-/// with `100%` probability before combining `sum_{i=0}^{n-1} part_i_own mod Q_STREAM`.
-pub fn verify_and_combine_pairwise_ring(
-    replies: &[(Vec<u64>, Vec<u64>)],
-    vendors: &[TeeVendor],
-    elem_count: usize,
-) -> Result<Vec<u64>, QuorumError> {
-    let n = replies.len();
-    if n < 3 || vendors.len() != n {
-        return Err(QuorumError::TooFewShards);
+// ---------------------------------------------------------------------------------------------
+// Ring-replicated 2-of-3 sharing: shard `i` holds shares `(i, i + 1 mod n)`
+// ---------------------------------------------------------------------------------------------
+
+/// The two `(shard, slot)` positions that hold share `j` when shard `i` holds shares
+/// `(i, i + 1 mod n)` in slots `(0, 1)`.
+pub fn ring_holders(j: usize, n: usize) -> [(usize, usize); 2] {
+    [(j, 0), ((j + n - 1) % n, 1)]
+}
+
+/// Whether the shards in `live` still hold every share of a ring of `n`.
+pub fn ring_covered(n: usize, live: impl Fn(usize) -> bool) -> bool {
+    (0..n).all(|j| ring_holders(j, n).iter().any(|&(i, _)| live(i)))
+}
+
+const MAC_BETA_DOMAIN: &[u8] = b"DRGQUORUM/SHARE-MAC/beta/v1";
+
+/// Client-held one-time MAC key over the replicated shares of one session.
+///
+/// Both holders of share `s_j` also hold the tag share `t_j = alpha_j * s_j + beta_j`. Every
+/// shard operation `L` is `Z_Q`-linear, so an honest holder's replies satisfy
+/// `L(t_j) = alpha_j * L(s_j) + L(beta_j)`. `beta_j` is uniform, so `t_j` is independent of
+/// `alpha_j` and of `s`; a holder that shifts `L(s_j)` by `e != 0` must shift its tag by
+/// `alpha_j * e`, which it guesses with probability `1 / (Q - 1)`. The client keeps `alpha` and a
+/// seed for `beta`, nothing about `s`.
+pub struct ShareMacKey {
+    alpha: Vec<u64>,
+    beta_seed: [u8; 32],
+}
+
+impl Drop for ShareMacKey {
+    fn drop(&mut self) {
+        self.alpha.zeroize();
+        self.beta_seed.zeroize();
     }
-    for (a, b) in replies {
-        if a.len() != elem_count
-            || b.len() != elem_count
-            || a.iter().any(|&v| v >= Q_STREAM)
-            || b.iter().any(|&v| v >= Q_STREAM)
-        {
-            return Err(QuorumError::BadShare);
+}
+
+impl ShareMacKey {
+    pub fn generate(shares: usize, next: &mut impl FnMut() -> u64) -> Self {
+        let alpha = (0..shares)
+            .map(|_| loop {
+                let a = uniform_q(next);
+                if a != 0 {
+                    break a;
+                }
+            })
+            .collect();
+        let mut beta_seed = [0u8; 32];
+        for chunk in beta_seed.chunks_exact_mut(8) {
+            chunk.copy_from_slice(&next().to_le_bytes());
         }
+        Self { alpha, beta_seed }
     }
-    // Edge `i` compares shard `i`'s second output (`sh_{(i+1)%n}`) against shard `(i+1)%n`'s first output (`sh_{(i+1)%n}`).
-    let mut bad_edges: Vec<usize> = Vec::new();
-    for i in 0..n {
-        let j = (i + 1) % n;
-        if replies[i].1 != replies[j].0 {
-            bad_edges.push(i);
-        }
+
+    pub fn shares(&self) -> usize {
+        self.alpha.len()
     }
-    if !bad_edges.is_empty() {
-        let e0 = bad_edges[0];
-        let edge = (vendors[e0], vendors[(e0 + 1) % n]);
-        // If exactly 2 adjacent edges `(k-1, k)` and `(k, k+1)` fail, shard `k` is uniquely guilty!
-        let culprit = if n == 3 && bad_edges.len() == 2 {
-            // In a 3-cycle with edges 0=(0,1), 1=(1,2), 2=(2,0):
-            // {0, 1} -> shard 1; {1, 2} -> shard 2; {0, 2} -> shard 0.
-            match (bad_edges[0], bad_edges[1]) {
-                (0, 1) => Some(vendors[1]),
-                (1, 2) => Some(vendors[2]),
-                (0, 2) => Some(vendors[0]),
-                _ => None,
+
+    pub fn alpha(&self, j: usize) -> u64 {
+        self.alpha[j]
+    }
+
+    /// `beta_{j,row}`: `RING_N` uniform residues from SHA-256 in counter mode under the secret seed.
+    pub fn beta(&self, j: usize, row: usize) -> Vec<u64> {
+        let mut ctr = 0u64;
+        let mut buf = [0u64; 4];
+        let mut have = 0usize;
+        let mut next = || {
+            if have == 0 {
+                let mut h = Sha256::new();
+                h.update(MAC_BETA_DOMAIN);
+                h.update(self.beta_seed);
+                h.update((j as u64).to_le_bytes());
+                h.update((row as u64).to_le_bytes());
+                h.update(ctr.to_le_bytes());
+                ctr += 1;
+                let d = h.finalize();
+                for (w, c) in buf.iter_mut().zip(d.chunks_exact(8)) {
+                    *w = u64::from_le_bytes(c.try_into().expect("8"));
+                }
+                have = 4;
             }
-        } else {
-            None
+            have -= 1;
+            buf[have]
         };
-        return Err(QuorumError::InconsistentShard { edge, culprit });
+        (0..RING_N).map(|_| uniform_q(&mut next)).collect()
     }
-    let mut out = vec![0u64; elem_count];
-    for (own, _) in replies {
-        for (acc, &v) in out.iter_mut().zip(own) {
-            *acc = add_q(*acc, v);
+
+    /// The tag share `alpha_j * share + beta_{j,row}` the holders of share `j` receive.
+    pub fn tag_share(&self, j: usize, row: usize, share: &[u64]) -> Vec<u64> {
+        let a = self.alpha[j];
+        share
+            .iter()
+            .zip(self.beta(j, row))
+            .map(|(&s, b)| add_q(mul_q_u128(a, s), b))
+            .collect()
+    }
+
+    /// `tag == alpha_j * value + beta_image` coefficient-wise, where `beta_image = L(beta_j)`.
+    pub fn verifies(&self, j: usize, value: &[u64], beta_image: &[u64], tag: &[u64]) -> bool {
+        let a = self.alpha[j];
+        value.len() == tag.len()
+            && value.len() == beta_image.len()
+            && value
+                .iter()
+                .zip(beta_image)
+                .zip(tag)
+                .all(|((&v, &b), &t)| add_q(mul_q_u128(a, v), b) == t)
+    }
+}
+
+/// How a shard failed one replicated operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShardFaultKind {
+    /// No well-formed reply before the deadline.
+    Silent,
+    /// A contribution to `share` that fails its MAC, or contradicts a MAC-verified copy.
+    Lied { share: usize },
+}
+
+/// The combined value of one replicated linear operation and every shard fault it exposed.
+#[derive(Debug)]
+pub struct Resolution {
+    pub combined: Result<Vec<u64>, QuorumError>,
+    pub faults: Vec<(usize, ShardFaultKind)>,
+}
+
+/// Combine one ring-replicated linear operation `L` over shares `s_0 .. s_{n-1}`.
+///
+/// `vals[i]` is shard `i`'s reply `(L(s_i), L(s_{i+1}))`, or `None` if it gave none. A share whose
+/// two live copies agree, neither from a shard already caught, is taken as is: with at most one
+/// faulty shard, agreement implies correctness. Every other share (one live copy, or two that
+/// disagree) is checked against its MAC: `fetch_tag(i, slot)` returns shard `i`'s `L(t_j)` for
+/// that slot and `beta_image(j)` is `L(beta_j)`. A copy that fails, or that differs from a
+/// verified copy, convicts its shard. A share with no verified copy fails the operation, so a
+/// lying shard can stall it only when another shard is already down, and can never make it
+/// return a wrong sum.
+pub fn resolve_replicated(
+    vals: &[Option<[Vec<u64>; 2]>],
+    count: usize,
+    mac: &ShareMacKey,
+    mut beta_image: impl FnMut(usize) -> Vec<u64>,
+    mut fetch_tag: impl FnMut(usize, usize) -> Option<Vec<u64>>,
+) -> Resolution {
+    let n = vals.len();
+    let mut faults: Vec<(usize, ShardFaultKind)> = Vec::new();
+    let mut caught = BTreeSet::new();
+    let mut out = vec![0u64; count];
+    if n < 3 || mac.shares() != n {
+        return Resolution { combined: Err(QuorumError::NeedThreeEnclaves), faults };
+    }
+    for j in 0..n {
+        let cands: Vec<(usize, usize, &[u64])> = ring_holders(j, n)
+            .into_iter()
+            .filter_map(|(i, slot)| vals[i].as_ref().map(|v| (i, slot, v[slot].as_slice())))
+            .filter(|(_, _, v)| v.len() == count)
+            .collect();
+        let agreed = match cands.as_slice() {
+            [a, b] if a.2 == b.2 && !caught.contains(&a.0) && !caught.contains(&b.0) => Some(a.2),
+            _ => None,
+        };
+        let chosen = match agreed {
+            Some(v) => v,
+            None => {
+                if cands.is_empty() {
+                    return Resolution { combined: Err(QuorumError::ShareUnavailable { share: j }), faults };
+                }
+                let image = beta_image(j);
+                let mut verified: Option<&[u64]> = None;
+                for &(i, slot, v) in &cands {
+                    match fetch_tag(i, slot) {
+                        Some(tag) if mac.verifies(j, v, &image, &tag) => {
+                            if verified.is_some_and(|w| w != v) {
+                                return Resolution {
+                                    combined: Err(QuorumError::ConflictingVerifiedShares { share: j }),
+                                    faults,
+                                };
+                            }
+                            verified = Some(v);
+                        }
+                        Some(_) => {
+                            if caught.insert(i) {
+                                faults.push((i, ShardFaultKind::Lied { share: j }));
+                            }
+                        }
+                        None => {
+                            if caught.insert(i) {
+                                faults.push((i, ShardFaultKind::Silent));
+                            }
+                        }
+                    }
+                }
+                let Some(v) = verified else {
+                    return Resolution { combined: Err(QuorumError::ShareUnavailable { share: j }), faults };
+                };
+                for &(i, _, w) in &cands {
+                    if w != v && caught.insert(i) {
+                        faults.push((i, ShardFaultKind::Lied { share: j }));
+                    }
+                }
+                v
+            }
+        };
+        for (acc, &x) in out.iter_mut().zip(chosen) {
+            *acc = add_q(*acc, x);
         }
     }
-    Ok(out)
+    Resolution { combined: Ok(out), faults }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -633,43 +799,49 @@ impl PairwiseAdditiveSketch {
     }
 }
 
-/// Verify pairwise equality of the 3 enclaves' sketch replies:
-/// - `enclave_replies[0]` (`E_a`): `(out(s_ab), out(s_ca))`
-/// - `enclave_replies[1]` (`E_b`): `(out(s_ab), out(s_bc))`
-/// - `enclave_replies[2]` (`E_c`): `(out(s_bc), out(s_ca))`
-/// Returns `Ok(PairwiseAdditiveSketch)` if all 3 pairwise checks pass, or `Err(SketchTamperDetected)`
-/// identifying the disputed `(seed_idx, edge)` for 3rd-enclave identifiable abort!
+/// The `(enclave, slot)` positions holding sketch seed `j` (`0 = s_ab, 1 = s_bc, 2 = s_ca`) in the
+/// [`PairwiseSketchSeeds::enclave_pair`] layout.
+pub fn sketch_seed_holders(j: usize) -> [(usize, usize); 2] {
+    match j {
+        0 => [(0, 0), (1, 0)],
+        1 => [(1, 1), (2, 0)],
+        _ => [(2, 1), (0, 1)],
+    }
+}
+
+/// Combine the enclaves' sketch replies, `replies[i] = Some((out(first seed), out(second seed)))`
+/// for enclave `E_i` in the [`PairwiseSketchSeeds::enclave_pair`] layout, or `None` for an enclave
+/// that gave none. Every seed has two holders. Two copies that differ are a
+/// `SketchTamperDetected` naming the seed and the disputed edge; a seed with no copy is
+/// `ShareUnavailable`. One live copy is accepted, since no single enclave knows all three seeds.
 pub fn verify_and_combine_pairwise_sketch(
     lp: &StreamLayerParams,
     seeds: &PairwiseSketchSeeds,
     vendors: &[TeeVendor; 3],
-    enclave_replies: &[([u8; 0], &[u8], &[u8]); 3],
+    replies: &[Option<(&[u8], &[u8])>; 3],
 ) -> Result<PairwiseAdditiveSketch, QuorumError> {
     if vendors[0] == vendors[1] && vendors[1] == vendors[2] {
         return Err(QuorumError::TooFewVendors { have: 1, need: 2 });
     }
-    let (_, ab_a, ca_a) = enclave_replies[0];
-    let (_, ab_b, bc_b) = enclave_replies[1];
-    let (_, bc_c, ca_c) = enclave_replies[2];
-
-    if ab_a != ab_b {
-        return Err(QuorumError::SketchTamperDetected {
-            seed_idx: 0,
-            edge: (vendors[0], vendors[1]),
-        });
+    let mut by_seed: [&[u8]; 3] = [&[]; 3];
+    for (j, slot) in by_seed.iter_mut().enumerate() {
+        let copies: Vec<(usize, &[u8])> = sketch_seed_holders(j)
+            .into_iter()
+            .filter_map(|(e, k)| replies[e].map(|(a, b)| (e, if k == 0 { a } else { b })))
+            .collect();
+        *slot = match copies.as_slice() {
+            [] => return Err(QuorumError::ShareUnavailable { share: j }),
+            [(_, a)] => a,
+            [(e0, a), (e1, b)] => {
+                if a != b {
+                    return Err(QuorumError::SketchTamperDetected { seed_idx: j, edge: (vendors[*e0], vendors[*e1]) });
+                }
+                a
+            }
+            _ => unreachable!("a seed has two holders"),
+        };
     }
-    if bc_b != bc_c {
-        return Err(QuorumError::SketchTamperDetected {
-            seed_idx: 1,
-            edge: (vendors[1], vendors[2]),
-        });
-    }
-    if ca_c != ca_a {
-        return Err(QuorumError::SketchTamperDetected {
-            seed_idx: 2,
-            edge: (vendors[2], vendors[0]),
-        });
-    }
+    let [ab_a, bc_b, ca_c] = by_seed;
 
     let p_ab = decode_sketch_partial(lp, &seeds.s_ab, ab_a)?;
     let p_bc = decode_sketch_partial(lp, &seeds.s_bc, bc_b)?;
@@ -698,7 +870,6 @@ pub fn verify_and_combine_pairwise_sketch(
             }
         }
     }
-    let _ = mul_q_u128;
     Ok(PairwiseAdditiveSketch {
         params: lp.params,
         layer: lp.layer,
@@ -976,14 +1147,20 @@ mod tests {
         }
     }
 
+    const VENDORS3: [TeeVendor; 3] = [TeeVendor::AmdSevSnp, TeeVendor::IntelTdx, TeeVendor::AwsNitro];
+
     #[test]
-    fn privacy_needs_one_unbroken_vendor_in_the_quorum() {
+    fn privacy_needs_one_share_with_both_holders_intact() {
         let r = Rig::new();
         let q = three(&r);
         let broken = |v: &[TeeVendor]| v.iter().copied().collect::<BTreeSet<_>>();
-        assert!(privacy_holds(&q, &broken(&[TeeVendor::AmdSevSnp])));
-        assert!(privacy_holds(&q, &broken(&[TeeVendor::AmdSevSnp, TeeVendor::IntelTdx])));
-        assert!(!privacy_holds(&q, &broken(&[TeeVendor::AmdSevSnp, TeeVendor::IntelTdx, TeeVendor::AwsNitro])));
+        for v in VENDORS3 {
+            assert!(privacy_holds(&q, &broken(&[v])), "one broken vendor holds two of three shares");
+        }
+        assert!(!privacy_holds(&q, &broken(&[TeeVendor::AmdSevSnp, TeeVendor::IntelTdx])), "two cover the ring");
+        assert!(!privacy_holds(&q, &broken(&VENDORS3)));
+        assert!(privacy_holds(&q[..2], &broken(&[q[0].vendor()])), "plain two-shard split");
+        assert!(!privacy_holds(&q[..2], &broken(&[q[0].vendor(), q[1].vendor()])));
     }
 
     #[test]
@@ -1018,5 +1195,119 @@ mod tests {
         assert!(above_54 > 5000, "expected >5000 coeffs >= 2^54, got {above_54}");
         assert!(above_57 > 2000, "expected >2000 coeffs >= 2^57, got {above_57}");
         assert_eq!(sum_shares(&shares).unwrap(), lift_ternary(&s).unwrap());
+    }
+
+    /// `L = identity`: shard `i` answers `(s_i, s_{i+1})`, the tag of share `j` is its tag share and
+    /// `L(beta_j) = beta_j`. The resolver logic is the same for every linear `L`.
+    struct RingFixture {
+        shares: Vec<Vec<u64>>,
+        tags: Vec<Vec<u64>>,
+        mac: ShareMacKey,
+        total: Vec<u64>,
+    }
+
+    impl RingFixture {
+        fn new(seed: &[u8]) -> Self {
+            let mut next = seeded_words(seed);
+            let shares = split_secret(&ternary(seed[0]), 3, &mut next).unwrap();
+            let mac = ShareMacKey::generate(3, &mut next);
+            let tags = (0..3).map(|j| mac.tag_share(j, 0, &shares[j])).collect();
+            let total = sum_shares(&shares).unwrap();
+            Self { shares, tags, mac, total }
+        }
+
+        fn honest(&self) -> Vec<Option<[Vec<u64>; 2]>> {
+            (0..3).map(|i| Some([self.shares[i].clone(), self.shares[(i + 1) % 3].clone()])).collect()
+        }
+
+        fn resolve(&self, vals: &[Option<[Vec<u64>; 2]>], answers: impl Fn(usize) -> bool) -> (Resolution, usize) {
+            let fetched = std::cell::Cell::new(0usize);
+            let r = resolve_replicated(vals, RING_N, &self.mac, |j| self.mac.beta(j, 0), |i, slot| {
+                fetched.set(fetched.get() + 1);
+                answers(i).then(|| self.tags[(i + slot) % 3].clone())
+            });
+            (r, fetched.get())
+        }
+    }
+
+    #[test]
+    fn ring_resolver_completes_through_one_silent_shard_and_names_one_liar() {
+        let f = RingFixture::new(b"\x05ring-resolver");
+        let (r, fetched) = f.resolve(&f.honest(), |_| true);
+        assert_eq!(r.combined.unwrap(), f.total);
+        assert!(r.faults.is_empty());
+        assert_eq!(fetched, 0, "agreeing copies need no tags");
+
+        for dead in 0..3 {
+            let mut vals = f.honest();
+            vals[dead] = None;
+            let (r, fetched) = f.resolve(&vals, |i| i != dead);
+            assert_eq!(r.combined.unwrap(), f.total, "shard {dead} down");
+            assert!(r.faults.is_empty());
+            assert_eq!(fetched, 2, "the two single-copy shares are MAC-checked");
+        }
+
+        for liar in 0..3 {
+            for (own, next) in [(true, false), (false, true), (true, true)] {
+                let mut vals = f.honest();
+                let v = vals[liar].as_mut().unwrap();
+                if own {
+                    v[0][9] = (v[0][9] + 1) % Q_STREAM;
+                }
+                if next {
+                    v[1][3] = (v[1][3] + 5) % Q_STREAM;
+                }
+                let (r, _) = f.resolve(&vals, |_| true);
+                assert_eq!(r.combined.unwrap(), f.total, "liar {liar} ({own}, {next})");
+                assert_eq!(r.faults.len(), 1);
+                assert!(matches!(r.faults[0], (i, ShardFaultKind::Lied { .. }) if i == liar));
+            }
+        }
+    }
+
+    #[test]
+    fn ring_resolver_never_returns_a_wrong_sum_with_a_dead_shard_and_a_liar() {
+        let f = RingFixture::new(b"\x09ring-resolver-2");
+        for dead in 0..3 {
+            let liar = (dead + 1) % 3;
+            let mut vals = f.honest();
+            vals[dead] = None;
+            let v = vals[liar].as_mut().unwrap();
+            v[0][0] = (v[0][0] + 1) % Q_STREAM;
+            v[1][0] = (v[1][0] + 1) % Q_STREAM;
+            let (r, _) = f.resolve(&vals, |i| i != dead);
+            assert!(matches!(r.combined, Err(QuorumError::ShareUnavailable { .. })), "dead {dead}");
+            assert!(r.faults.iter().any(|&(i, k)| i == liar && matches!(k, ShardFaultKind::Lied { .. })));
+            assert!(r.faults.iter().all(|&(i, _)| i == liar));
+        }
+        // A liar who shifts its tag by the same error it adds to the value still fails: matching
+        // `alpha * e` needs the client's MAC key.
+        let mut vals = f.honest();
+        vals[1] = None;
+        let e = 77u64;
+        vals[2].as_mut().unwrap()[0][4] = (f.shares[2][4] + e) % Q_STREAM;
+        let shifted = |i: usize, slot: usize| {
+            let mut t = f.tags[(i + slot) % 3].clone();
+            if i == 2 && slot == 0 {
+                t[4] = (t[4] + e) % Q_STREAM;
+            }
+            Some(t)
+        };
+        let r = resolve_replicated(&vals, RING_N, &f.mac, |j| f.mac.beta(j, 0), shifted);
+        assert!(r.combined.is_err());
+        assert_eq!(r.faults, vec![(2, ShardFaultKind::Lied { share: 2 })]);
+    }
+
+    #[test]
+    fn tag_shares_are_independent_of_the_share_and_alpha() {
+        // Same share, two MAC keys: the tags differ everywhere a fresh uniform pad would.
+        let s = poly(3);
+        let k1 = ShareMacKey::generate(3, &mut seeded_words(b"k1"));
+        let k2 = ShareMacKey::generate(3, &mut seeded_words(b"k2"));
+        let (t1, t2) = (k1.tag_share(0, 0, &s), k2.tag_share(0, 0, &s));
+        assert!(t1.iter().zip(&t2).filter(|(a, b)| a == b).count() < 4);
+        assert!(t1.iter().all(|&c| c < Q_STREAM));
+        assert_ne!(k1.beta(0, 0), k1.beta(1, 0));
+        assert_ne!(k1.beta(0, 0), k1.beta(0, 1));
     }
 }
