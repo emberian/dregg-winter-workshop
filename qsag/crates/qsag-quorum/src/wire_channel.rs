@@ -317,7 +317,7 @@ pub struct MacSealedWireChannel<T: WireTransport> {
 }
 
 impl<T: WireTransport> MacSealedWireChannel<T> {
-    /// Authenticate ephemeral X25519 and ML-KEM-768 keys with the pairwise roster secrets.
+    /// Authenticate ephemeral X448 and ML-KEM-768 keys with the pairwise roster secrets.
     /// Each endpoint must supply fresh private entropy for this invocation.
     pub fn establish_pq_hybrid(
         transport: T,
@@ -608,7 +608,7 @@ pub fn confidential_loopback(
 }
 
 impl<T: WireTransport> ConfidentialWireChannel<T> {
-    /// Authenticate ephemeral X25519 and ML-KEM-768 keys with the pairwise roster secrets.
+    /// Authenticate ephemeral X448 and ML-KEM-768 keys with the pairwise roster secrets.
     /// Each endpoint must supply fresh private entropy for this invocation.
     pub fn establish_pq_hybrid(
         transport: T,

@@ -1,13 +1,13 @@
-//! Pairwise ephemeral X25519 and ML-KEM-768 with PSK authentication and bilateral
+//! Pairwise ephemeral RFC 7748 X448 and ML-KEM-768 with PSK authentication and bilateral
 //! transcript confirmation. Only the lower-numbered endpoint stores a decapsulation key.
 #![forbid(unsafe_code)]
 
 mod mlkem;
-mod x25519;
 
 use super::{FrameSequencer, MacSealedWireChannel, TransportError, WireTransport};
 use crate::hash::{h32, mac32};
 use alloc::{vec, vec::Vec};
+use dregg_id::x448::{X448_LEN, X448Public, X448Secret};
 use qsag_core::sponge::keccak::Cshake256Xof;
 use qsag_core::wipe::{SecretBuffer, SecretBytes, ct_eq_bytes};
 
@@ -15,8 +15,14 @@ use super::{ROUND_PQ_HS_CONFIRM, ROUND_PQ_HS_INIT, ROUND_PQ_HS_RESP};
 const AUTH: &[u8] = b"QSAG.QUORUM.WIRE_PQ_AUTH/v1";
 const TRANSCRIPT: &[u8] = b"QSAG.QUORUM.WIRE_PQ_TRANSCRIPT/v1";
 
+/// Wire offsets shared by the init and response packets: `header || X448 public || body || tag`.
+const DH_START: usize = 32;
+const DH_END: usize = DH_START + X448_LEN;
+/// Fixed (non-ML-KEM) bytes of an init or response packet: header, X448 public key, MAC tag.
+const HS_FIXED: usize = DH_END + 32;
+
 struct Initiator {
-    scalar: SecretBytes<32>,
+    secret: X448Secret,
     dk: mlkem::DecapsulationKey,
     init_hash: [u8; 32],
 }
@@ -60,7 +66,7 @@ impl Context {
     fn keys(
         &self,
         psk: &[u8; 32],
-        dh: &[u8; 32],
+        dh: &[u8; X448_LEN],
         kem: &[u8; 32],
         transcript: &[u8; 32],
     ) -> SecretBuffer<[[u8; 32]; 4]> {
@@ -81,10 +87,28 @@ impl Context {
     }
 }
 
-fn draw(x: &mut Cshake256Xof) -> SecretBytes<32> {
-    let mut out = SecretBuffer([0; 32]);
+fn draw<const N: usize>(x: &mut Cshake256Xof) -> SecretBytes<N> {
+    let mut out = SecretBuffer([0; N]);
     x.squeeze(&mut out[..]);
     out
+}
+
+fn ephemeral(x: &mut Cshake256Xof) -> X448Secret {
+    X448Secret::from_bytes(*draw::<X448_LEN>(x))
+}
+
+/// Contributory X448 against the peer key at `DH_START..DH_END` of `body`; an all-zero
+/// shared secret (low-order peer key) fails authentication.
+fn agree(secret: &X448Secret, body: &[u8]) -> Result<SecretBytes<X448_LEN>, TransportError> {
+    let peer = X448Public::from_bytes(
+        body[DH_START..DH_END]
+            .try_into()
+            .map_err(|_| TransportError::AuthenticationFailed)?,
+    );
+    secret
+        .diffie_hellman(&peer)
+        .map(SecretBuffer)
+        .map_err(|_| TransportError::AuthenticationFailed)
 }
 
 fn receive<T: WireTransport>(
@@ -146,15 +170,15 @@ pub(super) fn establish<T: WireTransport>(
     for hi in me + 1..n {
         let ctx = context(hi);
         let mut coins = ctx.coins(seed, me)?;
-        let scalar = draw(&mut coins);
+        let secret = ephemeral(&mut coins);
         let dk = mlkem::keygen(&draw(&mut coins), draw(&mut coins));
         let mut pkt = ctx.header(ROUND_PQ_HS_INIT).to_vec();
-        pkt.extend_from_slice(&x25519::exchange(&scalar, &x25519::BASE)?[..]);
+        pkt.extend_from_slice(secret.public_key().as_bytes());
         pkt.extend_from_slice(&dk.ek);
         pkt.extend_from_slice(&mac32(&psks[hi], AUTH, &[&pkt]));
         channel.transport.send_frame(hi, ROUND_PQ_HS_INIT, &pkt)?;
         pending.push(alloc::boxed::Box::new(Initiator {
-            scalar,
+            secret,
             dk,
             init_hash: h32(TRANSCRIPT, &[&pkt]),
         }));
@@ -167,7 +191,7 @@ pub(super) fn establish<T: WireTransport>(
             lo,
             &ctx,
             ROUND_PQ_HS_INIT,
-            96 + mlkem::EK_BYTES,
+            HS_FIXED + mlkem::EK_BYTES,
         )?;
         let (body, tag) = pkt.split_at(pkt.len() - 32);
         if !ct_eq_bytes(tag, &mac32(&psks[lo], AUTH, &[body])) {
@@ -176,20 +200,15 @@ pub(super) fn establish<T: WireTransport>(
         let mut resp = ctx.header(ROUND_PQ_HS_RESP).to_vec();
         let (transcript, keys) = {
             let mut coins = ctx.coins(seed, me)?;
-            let scalar = draw(&mut coins);
-            let dh = x25519::exchange(
-                &scalar,
-                body[32..64]
-                    .try_into()
-                    .map_err(|_| TransportError::AuthenticationFailed)?,
-            )?;
+            let secret = ephemeral(&mut coins);
+            let dh = agree(&secret, body)?;
             let (ct, kem) = mlkem::encapsulate(
-                body[64..]
+                body[DH_END..]
                     .try_into()
                     .map_err(|_| TransportError::AuthenticationFailed)?,
                 &draw(&mut coins),
             )?;
-            resp.extend_from_slice(&x25519::exchange(&scalar, &x25519::BASE)?[..]);
+            resp.extend_from_slice(secret.public_key().as_bytes());
             resp.extend_from_slice(&ct);
             let transcript = h32(TRANSCRIPT, &[&h32(TRANSCRIPT, &[&pkt]), &resp]);
             (transcript, ctx.keys(&psks[lo], &dh, &kem, &transcript))
@@ -207,19 +226,14 @@ pub(super) fn establish<T: WireTransport>(
             hi,
             &ctx,
             ROUND_PQ_HS_RESP,
-            96 + mlkem::CT_BYTES,
+            HS_FIXED + mlkem::CT_BYTES,
         )?;
         let (body, tag) = pkt.split_at(pkt.len() - 32);
         let transcript = h32(TRANSCRIPT, &[&init.init_hash, body]);
         let keys = {
-            let dh = x25519::exchange(
-                &init.scalar,
-                body[32..64]
-                    .try_into()
-                    .map_err(|_| TransportError::AuthenticationFailed)?,
-            )?;
+            let dh = agree(&init.secret, body)?;
             let kem = init.dk.decapsulate(
-                body[64..]
+                body[DH_END..]
                     .try_into()
                     .map_err(|_| TransportError::AuthenticationFailed)?,
             )?;
@@ -279,8 +293,8 @@ mod tests {
             hi: [0, 1],
             encrypted: true,
         };
-        let a = draw(&mut ctx.coins(&[3; 32], 0).unwrap());
-        let b = draw(&mut ctx.coins(&[3; 32], 0).unwrap());
+        let a = draw::<32>(&mut ctx.coins(&[3; 32], 0).unwrap());
+        let b = draw::<32>(&mut ctx.coins(&[3; 32], 0).unwrap());
         assert_ne!(&a[..], &b[..]);
     }
 
@@ -308,8 +322,8 @@ mod tests {
         fn send_frame(&mut self, p: usize, r: u32, bytes: &[u8]) -> Result<(), TransportError> {
             let mut raw = bytes.to_vec();
             match (r, self.change) {
-                (ROUND_PQ_HS_RESP, Change::Ciphertext) => raw[64] ^= 1,
-                (ROUND_PQ_HS_RESP, Change::LowOrder) => raw[32..64].fill(0),
+                (ROUND_PQ_HS_RESP, Change::Ciphertext) => raw[DH_END] ^= 1,
+                (ROUND_PQ_HS_RESP, Change::LowOrder) => raw[DH_START..DH_END].fill(0),
                 (ROUND_PQ_HS_CONFIRM, Change::Confirm) => *raw.last_mut().unwrap() ^= 1,
                 _ => (),
             }
@@ -380,6 +394,9 @@ mod tests {
         let a = a.lock().unwrap();
         let b = b.lock().unwrap();
         assert_eq!(a.len(), 4);
+        assert_eq!(a[0].1.len(), HS_FIXED + mlkem::EK_BYTES);
+        assert_eq!(a[1].1.len(), HS_FIXED + mlkem::CT_BYTES);
+        assert_eq!(HS_FIXED, 32 + 56 + 32);
         assert_eq!(
             a.iter().map(|i| i.0).collect::<Vec<_>>(),
             [ROUND_PQ_HS_INIT, ROUND_PQ_HS_RESP, ROUND_PQ_HS_CONFIRM, 42]

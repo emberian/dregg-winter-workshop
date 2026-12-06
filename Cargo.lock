@@ -4960,6 +4960,7 @@ dependencies = [
 name = "qsag-quorum"
 version = "0.1.0"
 dependencies = [
+ "dregg-id",
  "qsag-accel",
  "qsag-agg",
  "qsag-asm",
