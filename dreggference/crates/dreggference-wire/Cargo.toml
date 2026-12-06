@@ -8,6 +8,7 @@ description = "Zero-alloc #![no_std] protocol layouts, DRGCHN01 inference channe
 [dependencies]
 dsig-field = { workspace = true, default-features = false }
 hfhss-wire = { workspace = true, default-features = false }
+dregg-id = { path = "../../../identity/crates/dregg-id", default-features = false }
 sha2 = { version = "0.10", default-features = false, optional = true }
 
 [dev-dependencies]
@@ -20,5 +21,5 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"
 
 [features]
 default = ["alloc"]
-alloc = ["dsig-field/alloc", "hfhss-wire/alloc", "dep:sha2"]
-std = ["alloc", "dsig-field/std", "hfhss-wire/std"]
+alloc = ["dsig-field/alloc", "hfhss-wire/alloc", "dregg-id/alloc", "dep:sha2"]
+std = ["alloc", "dsig-field/std", "hfhss-wire/std", "dregg-id/std"]

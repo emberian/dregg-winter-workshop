@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Client SDK for `dreggference-program` and `dreggference-col-dispute`: PDA derivation,
-//! deterministic instruction builders, native loader buffer helpers, and `DRGCHN01` channels.
+//! deterministic instruction builders, native loader buffer helpers, `DRGCHN01` channels, and
+//! chunked on-chain `Ed448` operator identity / fraud slashing ([`ed448_slash`]).
 
 pub mod channel;
+pub mod ed448_slash;
 pub use channel::ix_open_anon_pool_channel;
 
 use dreggference_wire::anon_pool::{

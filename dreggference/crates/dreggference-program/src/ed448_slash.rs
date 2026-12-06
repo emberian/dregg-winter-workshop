@@ -1,0 +1,482 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! On-chain `Ed448` operator identity and chunked `Ed448` fraud slashing (opcodes `22..=25`).
+//!
+//! Every strict `Ed448` verification runs as a [`Ed448VerifyCursor`] stepped in place inside a
+//! temporary `Ed448Job` PDA, so no single transaction exceeds the `1.4M CU` mainnet ceiling.
+//! See [`dreggference_wire::ed448_slash`] for the account layouts and the lifecycle.
+
+use dreggference_wire::channel::{OPSLASH_DISC, SEED_OPSLASH};
+use dreggference_wire::dregg_id::ed448::{
+    Ed448Signature, Ed448VerifyCursor, Ed448VerifyStatus, Ed448VerifyingKey,
+    ED448_VERIFY_CURSOR_LEN, SIGNATURE_LEN,
+};
+use dreggference_wire::dregg_id::node::OperatorId;
+use dreggference_wire::dregg_id::slash::{
+    begin_statement_cursor, check_equivocation_pair, FraudKind, FraudStatement,
+};
+use dreggference_wire::ed448_slash::{
+    equivocation_fraud_digest, job, job_state, pop_job_digest, pop_message, purpose,
+    single_fraud_digest, Ed448Job, OpenEd448FraudArgs, OperatorNodeIdentity, RegisterNodeIdArgs,
+    DEFAULT_STEP_UNITS, ED448_JOB_LEN, MAX_STEP_UNITS, POP_CONTEXT, SEED_ED448_JOB, SEED_NODE_ID,
+};
+use dreggference_wire::protocol::DreggError;
+use pinocchio::{cpi::Seed, error::ProgramError, AccountView, Address, ProgramResult};
+use solana_sha256_hasher::hashv;
+
+use crate::cpi::{close_pda_account, create_pda_account, err, verify_pda, writable_data};
+use crate::processor::{
+    load_bond, release_bond_dispute_count, require_program_owned, slash_operator_bond_indexed,
+    store_bond,
+};
+
+#[inline(always)]
+fn sha256(parts: &[&[u8]]) -> [u8; 32] {
+    hashv(parts).to_bytes()
+}
+
+#[inline]
+fn cursor_buf(data: &mut [u8]) -> Result<&mut [u8; ED448_VERIFY_CURSOR_LEN], ProgramError> {
+    (&mut data[job::CURSOR..job::LEN])
+        .try_into()
+        .map_err(|_| err(DreggError::Ed448JobInvalid))
+}
+
+fn load_node_id(acc: &AccountView, program: &Address) -> Result<OperatorNodeIdentity, ProgramError> {
+    require_program_owned(acc, program)?;
+    let id = OperatorNodeIdentity::unpack(&acc.try_borrow()?)
+        .ok_or(err(DreggError::NodeIdentityInvalid))?;
+    if verify_pda(acc.address(), &[SEED_NODE_ID, &id.operator], program)? != id.bump {
+        return Err(err(DreggError::InvalidPda));
+    }
+    Ok(id)
+}
+
+fn load_job(acc: &AccountView, program: &Address) -> Result<Ed448Job, ProgramError> {
+    require_program_owned(acc, program)?;
+    let h = Ed448Job::read_header(&acc.try_borrow()?).ok_or(err(DreggError::Ed448JobInvalid))?;
+    if verify_pda(acc.address(), &[SEED_ED448_JOB, &h.owner, &h.digest], program)? != h.bump {
+        return Err(err(DreggError::InvalidPda));
+    }
+    Ok(h)
+}
+
+fn create_job(
+    program: &Address,
+    payer: &AccountView,
+    job_acc: &mut AccountView,
+    header: &Ed448Job,
+) -> ProgramResult {
+    let bump_s = [header.bump];
+    create_pda_account(
+        payer,
+        job_acc,
+        ED448_JOB_LEN,
+        program,
+        &[
+            Seed::from(SEED_ED448_JOB),
+            Seed::from(&header.owner[..]),
+            Seed::from(&header.digest[..]),
+            Seed::from(&bump_s),
+        ],
+    )?;
+    header
+        .write_header(&mut writable_data(job_acc)?)
+        .ok_or(err(DreggError::Ed448JobInvalid))
+}
+
+/// `REGISTER_OPERATOR_NODE_ID` (`22`). Accounts (`5`):
+/// `0: operator(signer, w) | 1: operator_bond(ro) | 2: node_id_pda(w) | 3: ed448_job_pda(w) |`
+/// `4: system_program(ro)`.
+#[inline(never)]
+pub(crate) fn register_node_id(
+    program: &Address,
+    accounts: &mut [AccountView],
+    body: &[u8],
+) -> ProgramResult {
+    if accounts.len() != 5 {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    }
+    let args = RegisterNodeIdArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
+    if !accounts[0].is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    let op = *accounts[0].address().as_array();
+    let bond = load_bond(&accounts[1], program)?;
+    if bond.operator != op {
+        return Err(err(DreggError::Unauthorized));
+    }
+
+    let id_bump = verify_pda(accounts[2].address(), &[SEED_NODE_ID, &op], program)?;
+    if accounts[2].data_len() != 0 {
+        return Err(err(DreggError::NodeIdentityInvalid));
+    }
+    let digest = pop_job_digest(sha256, &op);
+    let job_bump = verify_pda(accounts[3].address(), &[SEED_ED448_JOB, &op, &digest], program)?;
+
+    let pk = Ed448VerifyingKey(args.ed448_pk);
+    let identity = OperatorNodeIdentity {
+        operator: op,
+        operator_id: OperatorId::derive(&pk, &args.pq_root).0,
+        ed448_pk: args.ed448_pk,
+        x448_pk: args.x448_pk,
+        pq_root: args.pq_root,
+        verified: 0,
+        bump: id_bump,
+    };
+    let id_bump_s = [id_bump];
+    create_pda_account(
+        &accounts[0],
+        &accounts[2],
+        OperatorNodeIdentity::LEN,
+        program,
+        &[
+            Seed::from(SEED_NODE_ID),
+            Seed::from(&op[..]),
+            Seed::from(&id_bump_s),
+        ],
+    )?;
+    identity
+        .pack(&mut writable_data(&mut accounts[2])?)
+        .ok_or(err(DreggError::NodeIdentityInvalid))?;
+
+    let (payer, rest) = accounts.split_at_mut(1);
+    create_job(
+        program,
+        &payer[0],
+        &mut rest[2],
+        &Ed448Job {
+            purpose: purpose::POP,
+            state: job_state::RUNNING,
+            sig_index: 0,
+            bump: job_bump,
+            owner: op,
+            operator: op,
+            digest,
+        },
+    )?;
+    begin_pop_cursor(&mut rest[2], &identity, &args.pop_sig)
+}
+
+#[inline(never)]
+fn begin_pop_cursor(
+    job_acc: &mut AccountView,
+    identity: &OperatorNodeIdentity,
+    pop_sig: &[u8; SIGNATURE_LEN],
+) -> ProgramResult {
+    let msg = pop_message(&identity.operator, &identity.pq_root, &identity.x448_pk);
+    let mut data = writable_data(job_acc)?;
+    Ed448VerifyCursor::begin(
+        cursor_buf(&mut data)?,
+        &Ed448VerifyingKey(identity.ed448_pk),
+        POP_CONTEXT,
+        &msg,
+        &Ed448Signature(*pop_sig),
+    )
+    .map(|_| ())
+    .map_err(|_| err(DreggError::NodeIdentityInvalid))
+}
+
+/// `OPEN_ED448_FRAUD_SLASH` (`23`). Accounts (`6`):
+/// `0: challenger(signer, w) | 1: offender_bond(w) | 2: offender_node_id(ro) |`
+/// `3: ed448_job_pda(w) | 4: opslash_pda(ro, must be empty) | 5: system_program(ro)`.
+///
+/// Pins the offender's bond for the job's lifetime (`active_disputes += 1`, blocking
+/// `WITHDRAW_UNBOND`); `FINALIZE` releases it in every outcome.
+#[inline(never)]
+pub(crate) fn open_fraud(
+    program: &Address,
+    accounts: &mut [AccountView],
+    body: &[u8],
+) -> ProgramResult {
+    if accounts.len() != 6 {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    }
+    if !accounts[0].is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    let args = OpenEd448FraudArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
+    let mut bond = load_bond(&accounts[1], program)?;
+    let identity = load_node_id(&accounts[2], program)?;
+    if identity.operator != bond.operator {
+        return Err(err(DreggError::NodeIdentityInvalid));
+    }
+    if identity.verified != 1 {
+        return Err(err(DreggError::NodeIdentityUnverified));
+    }
+    let (mode, digest) = classify_fraud(&args, &identity.operator_id)?;
+
+    verify_pda(
+        accounts[4].address(),
+        &[SEED_OPSLASH, &bond.operator, &digest],
+        program,
+    )?;
+    if accounts[4].data_len() != 0 {
+        return Err(err(DreggError::ReceiptAlreadySlashed));
+    }
+
+    let challenger = *accounts[0].address().as_array();
+    let job_bump = verify_pda(
+        accounts[3].address(),
+        &[SEED_ED448_JOB, &challenger, &digest],
+        program,
+    )?;
+    bond.active_disputes = bond
+        .active_disputes
+        .checked_add(1)
+        .ok_or(err(DreggError::ArithmeticOverflow))?;
+    store_bond(&mut accounts[1], &bond)?;
+
+    let (payer, rest) = accounts.split_at_mut(1);
+    create_job(
+        program,
+        &payer[0],
+        &mut rest[2],
+        &Ed448Job {
+            purpose: mode,
+            state: job_state::RUNNING,
+            sig_index: 0,
+            bump: job_bump,
+            owner: challenger,
+            operator: bond.operator,
+            digest,
+        },
+    )?;
+    begin_fraud_cursor(&mut rest[2], &identity, &args)
+}
+
+/// Statement checks shared by both modes; returns `(purpose, replay_digest)`.
+#[inline(never)]
+fn classify_fraud(
+    args: &OpenEd448FraudArgs,
+    operator_id: &[u8; 32],
+) -> Result<(u8, [u8; 32]), ProgramError> {
+    let bad = || err(DreggError::Ed448FraudInvalid);
+    let stmt_a = FraudStatement::from_bytes(&args.stmt_a).map_err(|_| bad())?;
+    if &stmt_a.accused_operator.0 != operator_id {
+        return Err(bad());
+    }
+    match &args.second {
+        None => {
+            if stmt_a.kind == FraudKind::Equivocation {
+                return Err(bad());
+            }
+            Ok((purpose::SINGLE, single_fraud_digest(sha256, &stmt_a)))
+        }
+        Some((b, _)) => {
+            let stmt_b = FraudStatement::from_bytes(b).map_err(|_| bad())?;
+            check_equivocation_pair(&stmt_a, &stmt_b).map_err(|_| bad())?;
+            Ok((
+                purpose::EQUIVOCATION,
+                equivocation_fraud_digest(sha256, &stmt_a),
+            ))
+        }
+    }
+}
+
+#[inline(never)]
+fn begin_fraud_cursor(
+    job_acc: &mut AccountView,
+    identity: &OperatorNodeIdentity,
+    args: &OpenEd448FraudArgs,
+) -> ProgramResult {
+    let bad = || err(DreggError::Ed448FraudInvalid);
+    let stmt_a = FraudStatement::from_bytes(&args.stmt_a).map_err(|_| bad())?;
+    let mut data = writable_data(job_acc)?;
+    if let Some((stmt_b, sig_b)) = &args.second {
+        data[job::STMT_B..job::SIG_B].copy_from_slice(stmt_b);
+        data[job::SIG_B..job::CURSOR].copy_from_slice(sig_b);
+    }
+    begin_statement_cursor(
+        cursor_buf(&mut data)?,
+        &Ed448VerifyingKey(identity.ed448_pk),
+        &stmt_a,
+        &Ed448Signature(args.sig_a),
+    )
+    .map(|_| ())
+    .map_err(|_| bad())
+}
+
+/// `STEP_ED448_FRAUD_SLASH` (`24`). Accounts (`2`): `0: cranker(signer) | 1: ed448_job_pda(w)`.
+/// Body: empty (default budget) or `budget_units: u16 LE` (`1..=MAX_STEP_UNITS`). Permissionless.
+#[inline(never)]
+pub(crate) fn step(program: &Address, accounts: &mut [AccountView], body: &[u8]) -> ProgramResult {
+    if accounts.len() != 2 {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    }
+    if !accounts[0].is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    let budget = match body {
+        [] => DEFAULT_STEP_UNITS,
+        [lo, hi] => u16::from_le_bytes([*lo, *hi]),
+        _ => return Err(err(DreggError::InvalidInstruction)),
+    };
+    if budget == 0 || budget > MAX_STEP_UNITS {
+        return Err(err(DreggError::InvalidInstruction));
+    }
+    let header = load_job(&accounts[1], program)?;
+    if header.state != job_state::RUNNING {
+        return Err(err(DreggError::Ed448JobInvalid));
+    }
+    step_job(&mut accounts[1], &header, budget as u32)
+}
+
+#[inline(never)]
+fn step_job(job_acc: &mut AccountView, header: &Ed448Job, budget: u32) -> ProgramResult {
+    let mut data = writable_data(job_acc)?;
+    let (status, pk) = {
+        let mut cur =
+            Ed448VerifyCursor::resume(cursor_buf(&mut data)?).map_err(|_| err(DreggError::Ed448JobInvalid))?;
+        (cur.step(budget), cur.verifying_key())
+    };
+    match status {
+        Ed448VerifyStatus::Pending { .. } => {}
+        Ed448VerifyStatus::Rejected(_) => data[job::STATE] = job_state::REJECTED,
+        Ed448VerifyStatus::Accepted => {
+            if header.purpose == purpose::EQUIVOCATION && header.sig_index == 0 {
+                data[job::SIG_INDEX] = 1;
+                begin_second(&mut data, &pk)?;
+            } else {
+                data[job::STATE] = job_state::ACCEPTED;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// First equivocation signature accepted: start the cursor for the second one.
+#[inline(never)]
+fn begin_second(data: &mut [u8], pk: &Ed448VerifyingKey) -> ProgramResult {
+    let mut stmt_bytes = [0u8; FraudStatement::WIRE_LEN];
+    stmt_bytes.copy_from_slice(&data[job::STMT_B..job::SIG_B]);
+    let mut sig = [0u8; SIGNATURE_LEN];
+    sig.copy_from_slice(&data[job::SIG_B..job::CURSOR]);
+    let stmt_b =
+        FraudStatement::from_bytes(&stmt_bytes).map_err(|_| err(DreggError::Ed448JobInvalid))?;
+    if begin_statement_cursor(cursor_buf(data)?, pk, &stmt_b, &Ed448Signature(sig)).is_err() {
+        data[job::STATE] = job_state::REJECTED;
+    }
+    Ok(())
+}
+
+/// `FINALIZE_ED448_FRAUD_SLASH` (`25`), permissionless; dispatches on the job purpose.
+///
+/// PoP job, accounts (`4`): `0: caller(signer, w) | 1: ed448_job_pda(w) | 2: node_id_pda(w) |`
+/// `3: operator_wallet(w)`. Accepted: `verified = 1`. Rejected: the identity is closed so the
+/// operator can register again. Rent returns to the operator.
+///
+/// Fraud job, accounts (`13`): `0: caller(signer, w) | 1: ed448_job_pda(w) |`
+/// `2: challenger_wallet(w) | 3: config(w) | 4: registry(w) | 5: offender_bond(w) |`
+/// `6: offender_vault(w) | 7: challenger_dregg(w) | 8: treasury_dregg(w) | 9: dregg_mint(ro) |`
+/// `10: token_2022_program(ro) | 11: opslash_pda(w) | 12: system_program(ro)`.
+/// Accepted (and not already slashed for this digest): writes the `opslash` replay marker and
+/// slashes `$DREGG` from the operator vault to challenger + treasury. Rejected: no slash. In
+/// every outcome the bond's dispute pin is released and the job rent returns to the challenger.
+#[inline(never)]
+pub(crate) fn finalize(
+    program: &Address,
+    accounts: &mut [AccountView],
+    body: &[u8],
+) -> ProgramResult {
+    if !body.is_empty() || accounts.len() < 2 {
+        return Err(err(DreggError::InvalidInstruction));
+    }
+    if !accounts[0].is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    let header = load_job(&accounts[1], program)?;
+    if header.state == job_state::RUNNING {
+        return Err(err(DreggError::Ed448VerifyPending));
+    }
+    if header.purpose == purpose::POP {
+        finalize_pop(program, accounts, &header)
+    } else {
+        finalize_fraud(program, accounts, &header)
+    }
+}
+
+#[inline(never)]
+fn finalize_pop(program: &Address, accounts: &mut [AccountView], header: &Ed448Job) -> ProgramResult {
+    if accounts.len() != 4 {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    }
+    if accounts[3].address().as_array() != &header.owner {
+        return Err(err(DreggError::Unauthorized));
+    }
+    let mut identity = load_node_id(&accounts[2], program)?;
+    if identity.operator != header.operator || identity.verified != 0 {
+        return Err(err(DreggError::NodeIdentityInvalid));
+    }
+    let (head, tail) = accounts.split_at_mut(3);
+    if header.state == job_state::ACCEPTED {
+        identity.verified = 1;
+        identity
+            .pack(&mut writable_data(&mut head[2])?)
+            .ok_or(err(DreggError::NodeIdentityInvalid))?;
+    } else {
+        close_pda_account(&mut head[2], &mut tail[0])?;
+    }
+    close_pda_account(&mut head[1], &mut tail[0])
+}
+
+#[inline(never)]
+fn finalize_fraud(
+    program: &Address,
+    accounts: &mut [AccountView],
+    header: &Ed448Job,
+) -> ProgramResult {
+    if accounts.len() != 13 {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    }
+    if accounts[12].address() != &pinocchio_system::ID {
+        return Err(ProgramError::IncorrectProgramId);
+    }
+    if accounts[2].address().as_array() != &header.owner {
+        return Err(err(DreggError::Unauthorized));
+    }
+    let opslash_bump = verify_pda(
+        accounts[11].address(),
+        &[SEED_OPSLASH, &header.operator, &header.digest],
+        program,
+    )?;
+    release_bond_dispute_count(&mut accounts[5], program, &header.operator)?;
+
+    let already = accounts[11].data_len() != 0;
+    if header.state == job_state::ACCEPTED && !already {
+        let bump_s = [opslash_bump];
+        create_pda_account(
+            &accounts[0],
+            &accounts[11],
+            16,
+            program,
+            &[
+                Seed::from(SEED_OPSLASH),
+                Seed::from(&header.operator[..]),
+                Seed::from(&header.digest[..]),
+                Seed::from(&bump_s),
+            ],
+        )?;
+        {
+            let mut marker = writable_data(&mut accounts[11])?;
+            marker[..8].copy_from_slice(&OPSLASH_DISC);
+            marker[8] = header.purpose;
+            marker[9..16].fill(0);
+        }
+        slash_operator_bond_indexed(
+            program,
+            accounts,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            &header.operator,
+        )?;
+    }
+    let (head, tail) = accounts.split_at_mut(2);
+    close_pda_account(&mut head[1], &mut tail[0])
+}
