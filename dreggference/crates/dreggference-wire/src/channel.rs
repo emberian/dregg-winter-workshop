@@ -52,6 +52,7 @@ pub mod ix {
     pub const OPEN_BOND_DISPUTE: u8 = 14;
     pub const SETTLE_BOND_SLASH: u8 = 15;
     pub const RELEASE_BOND_DISPUTE: u8 = 16;
+    pub const OPEN_ANON_POOL_CHANNEL: u8 = crate::protocol::ix::OPEN_ANON_POOL_CHANNEL;
 }
 
 /// A channel nonce starts with a slot at most this old when the channel opens,

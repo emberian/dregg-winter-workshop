@@ -43,7 +43,7 @@ use dark_pouw::stream_reinspire::{
     StreamMaskPublic, StreamParams, StreamPending, StreamQuery, StreamReinsPireProfile,
     StreamResponse, StreamSession, Q_STREAM, STREAM_CBD_ETA,
 };
-use dark_pouw::xof::{ds, Digest, Ts};
+use dark_pouw::xof::{ds, Digest, FieldStream, Ts};
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
@@ -895,9 +895,26 @@ impl ShardPool {
 }
 
 #[inline]
-fn cbd_sample(word: u64) -> i64 {
-    let m = (1u64 << STREAM_CBD_ETA) - 1;
-    (word & m).count_ones() as i64 - ((word >> STREAM_CBD_ETA) & m).count_ones() as i64
+fn cbd_sample(st: &mut FieldStream) -> i64 {
+    let mut acc = 0i64;
+    let mut rem = STREAM_CBD_ETA;
+    while rem >= 64 {
+        let a = st.next_u64();
+        let b = st.next_u64();
+        acc += a.count_ones() as i64 - b.count_ones() as i64;
+        rem -= 64;
+    }
+    if rem > 0 {
+        let m = (1u64 << rem) - 1;
+        let x = st.next_u64();
+        if rem <= 32 {
+            acc += (x & m).count_ones() as i64 - ((x >> rem) & m).count_ones() as i64;
+        } else {
+            let y = st.next_u64();
+            acc += (x & m).count_ones() as i64 - (y & m).count_ones() as i64;
+        }
+    }
+    acc
 }
 
 #[inline]
@@ -1006,7 +1023,7 @@ impl QuorumSession {
                     if k >= lp.k {
                         break;
                     }
-                    let e = cbd_sample(st.next_u64()) as i128;
+                    let e = cbd_sample(&mut st) as i128;
                     let raw = (-(mask_blk[c] as i128) + e + delta * (x[t * lp.k + k] as i128))
                         .rem_euclid(q_i) as u64;
                     b_c.push(center_q_val(raw));

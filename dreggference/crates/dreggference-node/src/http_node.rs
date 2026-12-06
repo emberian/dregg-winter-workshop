@@ -26,6 +26,10 @@ use dark_pouw::stream_reinspire::{
 use dreggference_sdk::channel::{
     ix_channel_signatures, ix_checkpoint_channel, ChannelKeys, ChannelToken, Payees,
 };
+use dreggference_sdk::{anon_pool_pda, anon_pool_vault_pda, pool_nullifier_pda};
+use dreggference_wire::anon_pool::{
+    spend_ticket_nonce, AnonPoolState, PoolNullifierRecord,
+};
 use dreggference_wire::channel::{
     manifest_aux_tag, manifest_root, nonce_open_slot, sha256, ChannelState, ManifestEntry,
     Projection, OPEN_WINDOW_SLOTS,
@@ -46,8 +50,8 @@ use crate::binwire::{
 };
 use crate::chain::{derive_ata, ChainClient, RpcChainClient};
 use crate::channel::{
-    hex_decode_fixed, hex_encode, Acknowledgement, AttestedResponse, CoSigned, ColumnWatcher,
-    Conviction, Evidence, EvidenceWire, WorkerChannel,
+    hex_decode_fixed, hex_encode, Acknowledgement, AnonPoolLedger, AnonPoolPolicyConfig,
+    AttestedResponse, CoSigned, ColumnWatcher, Conviction, Evidence, EvidenceWire, WorkerChannel,
 };
 use crate::connections::Permit;
 use crate::inference::{
@@ -408,6 +412,99 @@ pub struct SettleChannelResponse {
     pub compute_units: u64,
 }
 
+fn default_direct_funding_mode() -> String {
+    "direct".into()
+}
+
+/// Request payload for `POST /v1/pool/deposit`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PoolDepositRequest {
+    pub pool_id_hex: String,
+    pub id_leaf_hex: String,
+    pub amount: u64,
+    #[serde(default = "default_direct_funding_mode")]
+    pub funding_mode: String,
+    #[serde(default)]
+    pub qsag_spend_ix_b64: Option<String>,
+    #[serde(default)]
+    pub qsag_profile: Option<u8>,
+}
+
+/// Response payload for `POST /v1/pool/deposit`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PoolDepositResponse {
+    pub pool_id_hex: String,
+    pub pool_pda: String,
+    pub pool_vault_pda: String,
+    pub depth: u8,
+    pub denomination: u64,
+    pub leaf_index: u32,
+    pub pool_root_hex: String,
+    pub next_leaf_index: u32,
+    pub deposit_ix_data_b64: String,
+}
+
+/// Optional JSON request payload for `POST /v1/pool/merkle-proof`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PoolMerkleProofRequest {
+    pub pool_id_hex: String,
+    pub leaf_index: u32,
+}
+
+/// Response payload for `GET|POST /v1/pool/merkle-proof`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PoolMerkleProofResponse {
+    pub pool_id_hex: String,
+    pub depth: u8,
+    pub denomination: u64,
+    pub leaf_index: u32,
+    pub pool_root_hex: String,
+    pub spend_ticket_nonce_hex: String,
+    pub merkle_sibs_hex: Vec<String>,
+    pub merkle_dirs: Vec<bool>,
+}
+
+/// Request payload for `POST /v1/pool/open-channel`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PoolOpenChannelRequest {
+    pub pool_id_hex: String,
+    /// Base64-encoded canonical `DRGDEL02` v3 `PoolDelegationBundle`.
+    pub bundle_b64: String,
+    /// Opening slot committed into `channel_nonce = channel_nonce(sha256, open_slot, refund_owner)`.
+    pub open_slot: u64,
+    /// Fresh unlinkable refund owner pubkey (32-byte hex; defaults to `pk_chan` if omitted).
+    #[serde(default)]
+    pub refund_owner_hex: Option<String>,
+    /// Optional current slot timestamp for off-chain `PoolNullifierRecord` (defaults to `open_slot`).
+    #[serde(default)]
+    pub current_slot: Option<u64>,
+    /// Submit `OPEN_ANON_POOL_CHANNEL` on Solana if this node has an RPC URL configured.
+    #[serde(default)]
+    pub submit_onchain: bool,
+}
+
+/// Response payload for `POST /v1/pool/open-channel`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PoolOpenChannelResponse {
+    pub pool_id_hex: String,
+    pub pool_pda: String,
+    pub pool_vault_pda: String,
+    pub nullifier_pda: String,
+    pub channel_pda: String,
+    pub channel_hex: String,
+    pub channel_nonce_hex: String,
+    pub pk_chan_hex: String,
+    pub refund_owner_hex: String,
+    pub chan_nym_hex: String,
+    pub nullifier_hex: String,
+    pub pool_root_hex: String,
+    pub denomination: u64,
+    pub spent_slot: u64,
+    pub open_channel_ix_data_b64: String,
+    #[serde(default)]
+    pub tx_signature: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WatcherEvidenceRequest {
     pub worker_hex: String,
@@ -635,6 +732,7 @@ struct WorkerState {
     sessions: Mutex<BTreeMap<String, Arc<StagedSession>>>,
     channels: Mutex<BTreeMap<[u8; 32], WorkerChannel>>,
     evidence_cache: Mutex<BTreeMap<([u8; 32], u64), CachedEvidence>>,
+    anon_pools: Mutex<BTreeMap<[u8; 32], Arc<Mutex<AnonPoolLedger>>>>,
     prestaged_hits: AtomicU64,
 }
 
@@ -887,6 +985,7 @@ impl WorkerHttpServer {
             sessions: Mutex::new(BTreeMap::new()),
             channels: Mutex::new(BTreeMap::new()),
             evidence_cache: Mutex::new(BTreeMap::new()),
+            anon_pools: Mutex::new(BTreeMap::new()),
             prestaged_hits: AtomicU64::new(0),
         });
         let listener = TcpListener::bind(bind_addr)?;
@@ -955,6 +1054,53 @@ impl WorkerHttpServer {
 
     pub fn stream_server(&self) -> Option<&StreamReinsPireServer> {
         self.state.matrices[0].stream.as_deref()
+    }
+
+    /// Start the worker HTTP server and register a `DRGPOOL1` anonymous Merkle pool in one call.
+    pub fn start_with_anon_pool(
+        bind_addr: &str,
+        cfg: WorkerServerConfig,
+        policy: AnonPoolPolicyConfig,
+    ) -> Result<Self, NodeError> {
+        let srv = Self::start(bind_addr, cfg)?;
+        srv.register_anon_pool(policy)?;
+        Ok(srv)
+    }
+
+    /// Register a `DRGPOOL1` anonymous Merkle pool hosted on `/v1/pool/{deposit,merkle-proof,open-channel}`.
+    pub fn register_anon_pool(&self, policy: AnonPoolPolicyConfig) -> Result<Address, NodeError> {
+        let pool_id = policy.pool_id;
+        let ledger = AnonPoolLedger::new(
+            self.state.program_id,
+            self.state.worker_kp.pubkey(),
+            self.state.model_id,
+            self.state.worker_kp.pubkey(),
+            policy,
+        )
+        .map_err(|e| NodeError::Serialization(format!("invalid anon pool config: {e:?}")))?;
+        let (pda, _) = anon_pool_pda(&self.state.program_id, &pool_id);
+        self.state
+            .anon_pools
+            .lock()
+            .unwrap()
+            .insert(pool_id, Arc::new(Mutex::new(ledger)));
+        Ok(pda)
+    }
+
+    pub fn anon_pool_state(&self, pool_id: &[u8; 32]) -> Option<AnonPoolState> {
+        let ledger = self.state.anon_pools.lock().unwrap().get(pool_id).cloned()?;
+        let guard = ledger.lock().unwrap();
+        Some(*guard.state())
+    }
+
+    pub fn anon_pool_nullifier(
+        &self,
+        pool_id: &[u8; 32],
+        nullifier: &[u8; 32],
+    ) -> Option<PoolNullifierRecord> {
+        let ledger = self.state.anon_pools.lock().unwrap().get(pool_id).cloned()?;
+        let guard = ledger.lock().unwrap();
+        guard.nullifier_record(nullifier).copied()
     }
 
     pub fn shutdown(&mut self) {
@@ -1434,8 +1580,264 @@ fn handle_worker_json_req(
                 Err((status, msg)) => (status, err_json(msg)),
             }
         }
+        ("POST", "/v1/pool/deposit") => handle_pool_deposit(state, body),
+        ("GET", "/v1/pool/merkle-proof") => handle_pool_merkle_proof_query(state, query_str),
+        ("POST", "/v1/pool/merkle-proof") => handle_pool_merkle_proof_post(state, body),
+        ("POST", "/v1/pool/open-channel") => handle_pool_open_channel(state, body),
         _ => ("404 Not Found", err_json("not found")),
     }
+}
+
+fn get_pool_ledger(
+    state: &WorkerState,
+    pool_id: &[u8; 32],
+) -> Result<Arc<Mutex<AnonPoolLedger>>, (&'static str, Vec<u8>)> {
+    state
+        .anon_pools
+        .lock()
+        .unwrap()
+        .get(pool_id)
+        .cloned()
+        .ok_or_else(|| ("404 Not Found", err_json("unknown anon pool_id")))
+}
+
+fn handle_pool_deposit(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u8>) {
+    let req: PoolDepositRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => return ("400 Bad Request", err_json(e)),
+    };
+    let pool_id = match hex_decode_fixed::<32>(&req.pool_id_hex) {
+        Ok(id) => id,
+        Err(e) => return ("400 Bad Request", err_json(e)),
+    };
+    let id_leaf = match hex_decode_fixed::<32>(&req.id_leaf_hex) {
+        Ok(l) => l,
+        Err(e) => return ("400 Bad Request", err_json(e)),
+    };
+    let qsag_bytes = match req.funding_mode.as_str() {
+        "direct" => None,
+        "qsag_atomic_1tx" => {
+            let Some(profile) = req.qsag_profile else {
+                return (
+                    "400 Bad Request",
+                    err_json("qsag_profile is required for qsag_atomic_1tx funding"),
+                );
+            };
+            let Some(ref b64) = req.qsag_spend_ix_b64 else {
+                return (
+                    "400 Bad Request",
+                    err_json("qsag_spend_ix_b64 is required for qsag_atomic_1tx funding"),
+                );
+            };
+            let raw = match BASE64.decode(b64) {
+                Ok(b) => b,
+                Err(e) => return ("400 Bad Request", err_json(e)),
+            };
+            Some((profile, raw))
+        }
+        other => {
+            return (
+                "400 Bad Request",
+                err_json(format!("unsupported funding_mode '{other}'")),
+            )
+        }
+    };
+
+    let ledger = match get_pool_ledger(state, &pool_id) {
+        Ok(l) => l,
+        Err(e) => return e,
+    };
+    let mut guard = ledger.lock().unwrap();
+    let qsag_ref = qsag_bytes
+        .as_ref()
+        .map(|(profile, raw)| (*profile, raw.as_slice()));
+    let (leaf_index, pool_root, deposit_ix) =
+        match guard.deposit_leaf(id_leaf, req.amount, qsag_ref) {
+            Ok(v) => v,
+            Err(e) => return (e.http_status(), err_json(e)),
+        };
+    let st = *guard.state();
+    drop(guard);
+
+    let (pool_pda, _) = anon_pool_pda(&state.program_id, &pool_id);
+    let (pool_vault_pda, _) = anon_pool_vault_pda(&state.program_id, &pool_id);
+    let resp = PoolDepositResponse {
+        pool_id_hex: hex_encode(&pool_id),
+        pool_pda: pool_pda.to_string(),
+        pool_vault_pda: pool_vault_pda.to_string(),
+        depth: st.depth,
+        denomination: st.denomination,
+        leaf_index,
+        pool_root_hex: hex_encode(&pool_root),
+        next_leaf_index: st.next_leaf_index,
+        deposit_ix_data_b64: BASE64.encode(&deposit_ix.data),
+    };
+    ("200 OK", serde_json::to_vec(&resp).unwrap())
+}
+
+fn respond_pool_merkle_proof(
+    state: &WorkerState,
+    pool_id: [u8; 32],
+    leaf_index: u32,
+) -> (&'static str, Vec<u8>) {
+    let ledger = match get_pool_ledger(state, &pool_id) {
+        Ok(l) => l,
+        Err(e) => return e,
+    };
+    let guard = ledger.lock().unwrap();
+    let Some((sibs, dirs, pool_root)) = guard.merkle_proof(leaf_index) else {
+        return (
+            "404 Not Found",
+            err_json(format!("leaf_index {leaf_index} out of range")),
+        );
+    };
+    let st = *guard.state();
+    drop(guard);
+
+    let resp = PoolMerkleProofResponse {
+        pool_id_hex: hex_encode(&pool_id),
+        depth: st.depth,
+        denomination: st.denomination,
+        leaf_index,
+        pool_root_hex: hex_encode(&pool_root),
+        spend_ticket_nonce_hex: hex_encode(&spend_ticket_nonce(&pool_id)),
+        merkle_sibs_hex: sibs.iter().map(|s| hex_encode(s)).collect(),
+        merkle_dirs: dirs,
+    };
+    ("200 OK", serde_json::to_vec(&resp).unwrap())
+}
+
+fn handle_pool_merkle_proof_query(state: &WorkerState, query_str: &str) -> (&'static str, Vec<u8>) {
+    let mut pool_id_hex: Option<&str> = None;
+    let mut leaf_index: Option<u32> = None;
+    for kv in query_str.split('&') {
+        if let Some(v) = kv.strip_prefix("pool_id=") {
+            pool_id_hex = Some(v);
+        } else if let Some(v) = kv.strip_prefix("leaf_index=") {
+            leaf_index = v.parse().ok();
+        }
+    }
+    let Some(pid_str) = pool_id_hex else {
+        return ("400 Bad Request", err_json("missing pool_id query parameter"));
+    };
+    let Some(idx) = leaf_index else {
+        return (
+            "400 Bad Request",
+            err_json("missing or invalid leaf_index query parameter"),
+        );
+    };
+    let pool_id = match hex_decode_fixed::<32>(pid_str) {
+        Ok(id) => id,
+        Err(e) => return ("400 Bad Request", err_json(e)),
+    };
+    respond_pool_merkle_proof(state, pool_id, idx)
+}
+
+fn handle_pool_merkle_proof_post(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u8>) {
+    let req: PoolMerkleProofRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => return ("400 Bad Request", err_json(e)),
+    };
+    let pool_id = match hex_decode_fixed::<32>(&req.pool_id_hex) {
+        Ok(id) => id,
+        Err(e) => return ("400 Bad Request", err_json(e)),
+    };
+    respond_pool_merkle_proof(state, pool_id, req.leaf_index)
+}
+
+fn handle_pool_open_channel(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u8>) {
+    let req: PoolOpenChannelRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => return ("400 Bad Request", err_json(e)),
+    };
+    let pool_id = match hex_decode_fixed::<32>(&req.pool_id_hex) {
+        Ok(id) => id,
+        Err(e) => return ("400 Bad Request", err_json(e)),
+    };
+    let bundle_bytes = match BASE64.decode(&req.bundle_b64) {
+        Ok(b) => b,
+        Err(e) => return ("400 Bad Request", err_json(e)),
+    };
+    let refund_owner = match &req.refund_owner_hex {
+        Some(h) => match hex_decode_fixed::<32>(h) {
+            Ok(pk) => Some(pk),
+            Err(e) => return ("400 Bad Request", err_json(e)),
+        },
+        None => None,
+    };
+    let current_slot = req.current_slot.unwrap_or(req.open_slot);
+    let ledger = match get_pool_ledger(state, &pool_id) {
+        Ok(l) => l,
+        Err(e) => return e,
+    };
+    let mut guard = ledger.lock().unwrap();
+    let prepared = match guard.prepare_open_channel(
+        &bundle_bytes,
+        req.open_slot,
+        refund_owner,
+        current_slot,
+    ) {
+        Ok(p) => p,
+        Err(e) => return (e.http_status(), err_json(e)),
+    };
+
+    let tx_signature = if req.submit_onchain {
+        if let Some(ref rpc_url) = state.rpc_url {
+            let mut rpc = match RpcChainClient::new(rpc_url) {
+                Ok(r) => r,
+                Err(e) => return ("500 Internal Server Error", err_json(e)),
+            };
+            match rpc.send_and_confirm(&[prepared.open_ix.clone()], &state.worker_kp, &[&state.worker_kp]) {
+                Ok(tx) => Some(tx.signature),
+                Err(e) => return ("500 Internal Server Error", err_json(e)),
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Err(e) = guard.commit_open_channel(&prepared) {
+        return (e.http_status(), err_json(e));
+    }
+    drop(guard);
+
+    // Enroll the newly opened unlinkable inference channel on the worker immediately!
+    state.channels.lock().unwrap().insert(
+        prepared.binding.channel_pda,
+        WorkerChannel::new(
+            prepared.binding.channel_pda,
+            prepared.binding.pk_chan,
+            state.model_id,
+            prepared.binding.denomination,
+            state.worker_sk.clone(),
+        ),
+    );
+
+    let (pool_pda, _) = anon_pool_pda(&state.program_id, &pool_id);
+    let (pool_vault_pda, _) = anon_pool_vault_pda(&state.program_id, &pool_id);
+    let (nullifier_pda, _) =
+        pool_nullifier_pda(&state.program_id, &pool_id, &prepared.binding.nullifier);
+    let resp = PoolOpenChannelResponse {
+        pool_id_hex: hex_encode(&pool_id),
+        pool_pda: pool_pda.to_string(),
+        pool_vault_pda: pool_vault_pda.to_string(),
+        nullifier_pda: nullifier_pda.to_string(),
+        channel_pda: Address::new_from_array(prepared.binding.channel_pda).to_string(),
+        channel_hex: hex_encode(&prepared.binding.channel_pda),
+        channel_nonce_hex: hex_encode(&prepared.binding.channel_nonce),
+        pk_chan_hex: hex_encode(&prepared.binding.pk_chan),
+        refund_owner_hex: hex_encode(&prepared.binding.refund_owner),
+        chan_nym_hex: hex_encode(&prepared.binding.chan_nym),
+        nullifier_hex: hex_encode(&prepared.binding.nullifier),
+        pool_root_hex: hex_encode(&prepared.claim.pool_root),
+        denomination: prepared.binding.denomination,
+        spent_slot: prepared.binding.spent_slot,
+        open_channel_ix_data_b64: BASE64.encode(&prepared.open_ix.data),
+        tx_signature,
+    };
+    ("200 OK", serde_json::to_vec(&resp).unwrap())
 }
 
 /// Submit `CHECKPOINT_OR_CLOSE_CHANNEL` (`[Ed25519SigVerify, op 8]`) on any [`ChainClient`].
@@ -2145,6 +2547,45 @@ impl HttpWorkerClient {
             .into_json()
             .map_err(|e| NodeError::Serialization(e.to_string()))
     }
+
+    pub fn pool_deposit(&self, req: &PoolDepositRequest) -> Result<PoolDepositResponse, NodeError> {
+        self.agent
+            .post(&format!("{}/v1/pool/deposit", self.base_url))
+            .send_json(req)
+            .map_err(|e| NodeError::Http(ureq_err_msg(e)))?
+            .into_json()
+            .map_err(|e| NodeError::Serialization(e.to_string()))
+    }
+
+    pub fn pool_merkle_proof(
+        &self,
+        pool_id: &[u8; 32],
+        leaf_index: u32,
+    ) -> Result<PoolMerkleProofResponse, NodeError> {
+        let url = format!(
+            "{}/v1/pool/merkle-proof?pool_id={}&leaf_index={leaf_index}",
+            self.base_url,
+            hex_encode(pool_id)
+        );
+        self.agent
+            .get(&url)
+            .call()
+            .map_err(|e| NodeError::Http(ureq_err_msg(e)))?
+            .into_json()
+            .map_err(|e| NodeError::Serialization(e.to_string()))
+    }
+
+    pub fn pool_open_channel(
+        &self,
+        req: &PoolOpenChannelRequest,
+    ) -> Result<PoolOpenChannelResponse, NodeError> {
+        self.agent
+            .post(&format!("{}/v1/pool/open-channel", self.base_url))
+            .send_json(req)
+            .map_err(|e| NodeError::Http(ureq_err_msg(e)))?
+            .into_json()
+            .map_err(|e| NodeError::Serialization(e.to_string()))
+    }
 }
 
 pub struct HttpWatcherClient {
@@ -2180,5 +2621,641 @@ impl HttpWatcherClient {
             .map_err(|e| NodeError::Http(ureq_err_msg(e)))?
             .into_json()
             .map_err(|e| NodeError::Serialization(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::channel::{LocalSigner, UserChannel};
+    use crate::inference::StageSettledVerifier;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use dreggference_wire::anon_pool::{
+        blake3_compress_pair, encode_qsag_spend_atomic_1tx, redelegation_ticket_nonce,
+        verify_merkle_inclusion_with, OpenAnonPoolChannelArgs, ANON_POOL_DEPTH,
+        ANON_POOL_FAST_DEPTH, QSAG_EV80_SIG_BYTES, QSAG_EV80_SPEND_IX_BYTES,
+        QSAG_PROFILE_EV80_1TX,
+    };
+    use dreggference_wire::protocol::ix as proto_ix;
+    use p256::ecdsa::{signature::hazmat::PrehashSigner, Signature as P256Sig, SigningKey as P256Sk};
+    use panzk_passkey::delegation::{
+        delegation_challenge, derive_pool_nullifier_key, es256_cose_key, pool_chan_nym,
+        pool_id_leaf, pool_merkle_root, pool_nullifier, ChannelDelegationScope,
+        PoolDelegationBundle, PoolWitness, DEFAULT_STATEMENT_BASE,
+    };
+    use panzk_passkey::statement::Assertion;
+    use panzk_passkey::zk_passkey::PasskeyProfile;
+    use sha2::{Digest, Sha256};
+
+    const TEST_RP_ID: &str = "dregg.example";
+    const TEST_ORIGIN: &str = "https://dregg.example";
+
+    struct TestPasskey {
+        sk: P256Sk,
+        qx: [u8; 32],
+        qy: [u8; 32],
+        cose: Vec<u8>,
+        prf: [u8; 32],
+    }
+
+    impl TestPasskey {
+        fn new(seed: u8) -> Self {
+            let sk = P256Sk::from_slice(&[seed; 32]).unwrap();
+            let pt = sk.verifying_key().to_encoded_point(false);
+            let xy = &pt.as_bytes()[1..];
+            let qx: [u8; 32] = xy[..32].try_into().unwrap();
+            let qy: [u8; 32] = xy[32..].try_into().unwrap();
+            let cose = es256_cose_key(&qx, &qy).to_vec();
+            Self {
+                sk,
+                qx,
+                qy,
+                cose,
+                prf: [seed ^ 0x5A; 32],
+            }
+        }
+
+        fn nk(&self, pool_id: &[u8; 32]) -> [u8; 32] {
+            derive_pool_nullifier_key(&self.prf, pool_id)
+        }
+
+        fn id_leaf(&self, pool_id: &[u8; 32]) -> [u8; 32] {
+            pool_id_leaf(&self.qx, &self.qy, &self.nk(pool_id))
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn prove_pool_bundle(
+            &self,
+            pk_chan: [u8; 32],
+            epoch: u64,
+            scope: ChannelDelegationScope,
+            pool_id: [u8; 32],
+            pool_root: [u8; 32],
+            ticket_nonce: [u8; 32],
+            merkle_sibs: Vec<[u8; 32]>,
+            merkle_dirs: Vec<bool>,
+            seed: [u8; 32],
+        ) -> PoolDelegationBundle {
+            let challenge = delegation_challenge(&pk_chan, epoch, &scope);
+            let cdj = format!(
+                "{{\"type\":\"webauthn.get\",\"challenge\":\"{}\",\"origin\":\"{TEST_ORIGIN}\",\"crossOrigin\":false}}",
+                URL_SAFE_NO_PAD.encode(challenge)
+            )
+            .into_bytes();
+            let mut auth_data = Sha256::digest(TEST_RP_ID).to_vec();
+            auth_data.extend_from_slice(&[0x05, 0, 0, 0, 1]);
+            let prehash = Sha256::digest([auth_data.as_slice(), &Sha256::digest(&cdj)].concat());
+            let sig: P256Sig = self.sk.sign_prehash(&prehash).unwrap();
+            let rs = sig.to_bytes();
+            let assertion = Assertion {
+                auth_data,
+                client_data_json: cdj,
+                cose_key: self.cose.clone(),
+                blind: [0u8; 32],
+                sig_r: rs[..32].try_into().unwrap(),
+                sig_s: rs[32..].try_into().unwrap(),
+            };
+            let witness = PoolWitness {
+                nk: self.nk(&pool_id),
+                merkle_sibs,
+                merkle_dirs,
+            };
+            PoolDelegationBundle::prove(
+                PasskeyProfile::Everyday80,
+                DEFAULT_STATEMENT_BASE,
+                TEST_RP_ID.as_bytes().to_vec(),
+                TEST_ORIGIN.into(),
+                true,
+                0,
+                pk_chan,
+                epoch,
+                scope,
+                pool_id,
+                pool_root,
+                ticket_nonce,
+                &assertion,
+                &witness,
+                seed,
+                None,
+            )
+            .expect("prove PoolDelegationBundle")
+        }
+    }
+
+    fn tiny_worker_weights() -> Ptq1MatrixWorker {
+        let mut tiles = vec![0x55u8; 128 * 29];
+        tiles[128 * 28..].fill(1u8);
+        Ptq1MatrixWorker::new_with_k(1, 128, 128)
+            .unwrap()
+            .with_weight_tiles(tiles)
+            .unwrap()
+    }
+
+    #[test]
+    fn http_anon_pool_d10_deposit_zk_open_channel_inference_and_rejections() {
+        let program_id = Address::new_unique();
+        let worker_kp = Keypair::new();
+        let weights = tiny_worker_weights();
+        let pool_id = [0x42u8; 32];
+        let denomination = 100_000_000u64;
+        let qsag_vault = [0x33u8; 32];
+        let depth = ANON_POOL_FAST_DEPTH as u8;
+
+        let srv = WorkerHttpServer::start_with_anon_pool(
+            "127.0.0.1:0",
+            WorkerServerConfig {
+                program_id,
+                model_id: 1,
+                worker_keypair: worker_kp.insecure_clone(),
+                weights: weights.clone(),
+                extra_matrices: Vec::new(),
+                security: SecurityTier::Everyday80,
+                stream_params_override: Some(StreamParams::insecure_test(16)),
+                fee_per_prompt: 1_000,
+                rpc_url: None,
+                cheat_cell: None,
+            },
+            AnonPoolPolicyConfig {
+                pool_id,
+                depth,
+                denomination,
+                qsag_vault,
+                qsag_program_id: Some(Address::new_unique()),
+                rp_id: TEST_RP_ID.as_bytes().to_vec(),
+                origin: TEST_ORIGIN.into(),
+                require_uv: true,
+                min_epoch: 1,
+            },
+        )
+        .unwrap();
+
+        let client = HttpWorkerClient::new(srv.base_url());
+        let passkey_1 = TestPasskey::new(0x17);
+        let passkey_2 = TestPasskey::new(0x29);
+
+        // 1. Honest direct deposit of user 1's identity leaf over HTTP.
+        let leaf_1 = passkey_1.id_leaf(&pool_id);
+        let dep_1 = client
+            .pool_deposit(&PoolDepositRequest {
+                pool_id_hex: hex_encode(&pool_id),
+                id_leaf_hex: hex_encode(&leaf_1),
+                amount: denomination,
+                funding_mode: "direct".into(),
+                qsag_spend_ix_b64: None,
+                qsag_profile: None,
+            })
+            .unwrap();
+        assert_eq!(dep_1.leaf_index, 0);
+        assert_eq!(dep_1.depth, depth);
+        assert_eq!(dep_1.denomination, denomination);
+
+        // 2. Second user deposits via `qsag` `SPEND_ATOMIC_1TX` (`Ev80-1TX`, 877 B) funding mode!
+        let mut fake_ev80_sig = [0x55u8; QSAG_EV80_SIG_BYTES];
+        fake_ev80_sig[..4].copy_from_slice(&1u32.to_le_bytes());
+        let mut spend_ix = [0u8; QSAG_EV80_SPEND_IX_BYTES];
+        encode_qsag_spend_atomic_1tx(
+            QSAG_PROFILE_EV80_1TX,
+            denomination,
+            &fake_ev80_sig,
+            &mut spend_ix,
+        )
+        .unwrap();
+        let dep_2 = client
+            .pool_deposit(&PoolDepositRequest {
+                pool_id_hex: hex_encode(&pool_id),
+                id_leaf_hex: hex_encode(&passkey_2.id_leaf(&pool_id)),
+                amount: denomination,
+                funding_mode: "qsag_atomic_1tx".into(),
+                qsag_spend_ix_b64: Some(BASE64.encode(&spend_ix)),
+                qsag_profile: Some(QSAG_PROFILE_EV80_1TX),
+            })
+            .unwrap();
+        assert_eq!(dep_2.leaf_index, 1);
+
+        // 3. Fetch Merkle inclusion proof for leaf 0 over HTTP (`GET /v1/pool/merkle-proof`).
+        let proof_resp = client.pool_merkle_proof(&pool_id, 0).unwrap();
+        assert_eq!(proof_resp.depth, depth);
+        assert_eq!(proof_resp.merkle_sibs_hex.len(), usize::from(depth));
+        let sibs: Vec<[u8; 32]> = proof_resp
+            .merkle_sibs_hex
+            .iter()
+            .map(|h| hex_decode_fixed::<32>(h).unwrap())
+            .collect();
+        let pool_root = hex_decode_fixed::<32>(&proof_resp.pool_root_hex).unwrap();
+        let spend_nonce = hex_decode_fixed::<32>(&proof_resp.spend_ticket_nonce_hex).unwrap();
+        assert_eq!(spend_nonce, spend_ticket_nonce(&pool_id));
+        assert!(verify_merkle_inclusion_with(
+            &leaf_1,
+            &sibs,
+            &proof_resp.merkle_dirs,
+            &pool_root,
+            blake3_compress_pair,
+        ));
+
+        // 4. Prove real D=10 `panzk-passkey` `PoolDelegationBundle` bound to a fresh unlinkable channel.
+        let chan_sk = SigningKey::from_bytes(&[0x61; 32]);
+        let pk_chan = chan_sk.verifying_key().to_bytes();
+        let refund_owner = [0x62u8; 32];
+        let open_slot = 1_234u64;
+        let keys = ChannelKeys::new(
+            program_id,
+            Address::new_from_array(pk_chan),
+            worker_kp.pubkey(),
+            Address::new_from_array(refund_owner),
+            1,
+            open_slot,
+        );
+        let channel_pda = keys.address().to_bytes();
+        let scope = ChannelDelegationScope {
+            channel_id: channel_pda,
+            spend_cap: denomination,
+            expiry_epoch: 10,
+        };
+        let bundle = passkey_1.prove_pool_bundle(
+            pk_chan,
+            1,
+            scope,
+            pool_id,
+            pool_root,
+            spend_nonce,
+            sibs.clone(),
+            proof_resp.merkle_dirs.clone(),
+            [0x31; 32],
+        );
+        let bundle_bytes = bundle.to_bytes();
+        // Zero secret/linkable depositor bytes on the wire!
+        for secret in [
+            &passkey_1.qx[..],
+            &passkey_1.qy[..],
+            &passkey_1.prf[..],
+            &passkey_1.nk(&pool_id)[..],
+            &leaf_1[..],
+        ] {
+            assert!(!bundle_bytes.windows(secret.len()).any(|w| w == secret));
+        }
+
+        // 5. Open the unlinkable inference channel over HTTP (`POST /v1/pool/open-channel`).
+        let open_resp = client
+            .pool_open_channel(&PoolOpenChannelRequest {
+                pool_id_hex: hex_encode(&pool_id),
+                bundle_b64: BASE64.encode(&bundle_bytes),
+                open_slot,
+                refund_owner_hex: Some(hex_encode(&refund_owner)),
+                current_slot: Some(open_slot + 3),
+                submit_onchain: false,
+            })
+            .unwrap();
+        assert_eq!(open_resp.channel_hex, hex_encode(&channel_pda));
+        assert_eq!(
+            open_resp.chan_nym_hex,
+            hex_encode(&pool_chan_nym(&passkey_1.nk(&pool_id), &channel_pda))
+        );
+        let want_nullifier = pool_nullifier(&passkey_1.nk(&pool_id), &spend_nonce);
+        assert_eq!(open_resp.nullifier_hex, hex_encode(&want_nullifier));
+        assert_eq!(open_resp.denomination, denomination);
+
+        let ix_raw = BASE64.decode(&open_resp.open_channel_ix_data_b64).unwrap();
+        assert_eq!(ix_raw[0], proto_ix::OPEN_ANON_POOL_CHANNEL);
+        let dec_open = OpenAnonPoolChannelArgs::decode(&ix_raw[1..]).unwrap();
+        assert_eq!(dec_open.channel_pda, channel_pda);
+        assert_eq!(dec_open.nullifier, want_nullifier);
+        assert_eq!(dec_open.pk_chan, pk_chan);
+
+        let null_rec = srv
+            .anon_pool_nullifier(&pool_id, &want_nullifier)
+            .expect("PoolNullifierRecord stored");
+        assert_eq!(null_rec.channel_pda, channel_pda);
+        assert_eq!(null_rec.spent_slot, open_slot + 3);
+
+        // 6. Execute a real inference `/query` + `/ack` over HTTP on the newly opened unlinkable channel!
+        let verifier =
+            StageSettledVerifier::precompute(0, worker_kp.pubkey().to_bytes(), &weights).unwrap();
+        let mut u_ch = UserChannel::new(
+            channel_pda,
+            worker_kp.pubkey().to_bytes(),
+            1,
+            10_000,
+            LocalSigner(chan_sk),
+        );
+        let mut q_bytes = vec![0u8; (weights.k_cols as usize) * 5];
+        for i in 0..(weights.k_cols as usize) {
+            q_bytes[i * 5] = ((i % 7) + 1) as u8;
+        }
+        let qresp = client
+            .query(&QueryRequest {
+                channel_hex: open_resp.channel_hex.clone(),
+                user_hex: hex_encode(&pk_chan),
+                deposit_cap: denomination,
+                seq: 1,
+                fee: 1_000,
+                m_rows: 1,
+                query_b64: BASE64.encode(&q_bytes),
+                session_id: None,
+                matrix_idx: 0,
+            })
+            .unwrap();
+        let (attested, _) = qresp.to_attested().unwrap();
+        let ack = u_ch.accept(&q_bytes, &verifier, &attested).unwrap();
+        let cosigned = client.ack(&channel_pda, &ack).unwrap();
+        assert_eq!(cosigned.state.seq, 1);
+        assert_eq!(cosigned.state.cum_fee, 1_000);
+
+        // 7. Double-spend nullifier rejection (HTTP 409 Conflict + NullifierAlreadySpent):
+        //    (a) Exact bundle replay rejected, AND
+        //    (b) Freshly proved bundle from the SAME passkey targeting a DIFFERENT channel_pda_B
+        //        yields the exact same pool-scoped spend nullifier and is ALSO rejected!
+        let replay_err = client
+            .pool_open_channel(&PoolOpenChannelRequest {
+                pool_id_hex: hex_encode(&pool_id),
+                bundle_b64: BASE64.encode(&bundle_bytes),
+                open_slot,
+                refund_owner_hex: Some(hex_encode(&refund_owner)),
+                current_slot: Some(open_slot + 4),
+                submit_onchain: false,
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(
+            replay_err.contains("409") && replay_err.contains("NullifierAlreadySpent"),
+            "expected 409 NullifierAlreadySpent on replay, got: {replay_err}"
+        );
+
+        let chan_sk_1b = SigningKey::from_bytes(&[0x65; 32]);
+        let pk_chan_1b = chan_sk_1b.verifying_key().to_bytes();
+        let keys_1b = ChannelKeys::new(
+            program_id,
+            Address::new_from_array(pk_chan_1b),
+            worker_kp.pubkey(),
+            Address::new_from_array(pk_chan_1b),
+            1,
+            open_slot + 4,
+        );
+        let scope_1b = ChannelDelegationScope {
+            channel_id: keys_1b.address().to_bytes(),
+            spend_cap: denomination,
+            expiry_epoch: 10,
+        };
+        let double_spend_bundle = passkey_1.prove_pool_bundle(
+            pk_chan_1b,
+            1,
+            scope_1b,
+            pool_id,
+            pool_root,
+            spend_nonce,
+            sibs.clone(),
+            proof_resp.merkle_dirs.clone(),
+            [0x39; 32],
+        );
+        assert_eq!(double_spend_bundle.pool.nullifier, want_nullifier);
+        assert_ne!(double_spend_bundle.pool.chan_nym, bundle.pool.chan_nym);
+        let ds_err = client
+            .pool_open_channel(&PoolOpenChannelRequest {
+                pool_id_hex: hex_encode(&pool_id),
+                bundle_b64: BASE64.encode(double_spend_bundle.to_bytes()),
+                open_slot: open_slot + 4,
+                refund_owner_hex: None,
+                current_slot: Some(open_slot + 5),
+                submit_onchain: false,
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(
+            ds_err.contains("409") && ds_err.contains("NullifierAlreadySpent"),
+            "expected 409 NullifierAlreadySpent on cross-channel double-spend, got: {ds_err}"
+        );
+
+        // 8. `D - 1` depth mismatch rejection (HTTP 400 + DepthMismatch)!
+        let d_minus_1 = usize::from(depth) - 1;
+        let d_minus_1_sibs = sibs[..d_minus_1].to_vec();
+        let d_minus_1_dirs = proof_resp.merkle_dirs[..d_minus_1].to_vec();
+        let d_minus_1_root = pool_merkle_root(&leaf_1, &d_minus_1_sibs, &d_minus_1_dirs);
+        let chan_sk_2 = SigningKey::from_bytes(&[0x71; 32]);
+        let pk_chan_2 = chan_sk_2.verifying_key().to_bytes();
+        let keys_2 = ChannelKeys::new(
+            program_id,
+            Address::new_from_array(pk_chan_2),
+            worker_kp.pubkey(),
+            Address::new_from_array(pk_chan_2),
+            1,
+            open_slot + 5,
+        );
+        let scope_2 = ChannelDelegationScope {
+            channel_id: keys_2.address().to_bytes(),
+            spend_cap: denomination,
+            expiry_epoch: 10,
+        };
+        let bad_depth_bundle = passkey_2.prove_pool_bundle(
+            pk_chan_2,
+            1,
+            scope_2,
+            pool_id,
+            pool_merkle_root(&passkey_2.id_leaf(&pool_id), &d_minus_1_sibs, &d_minus_1_dirs),
+            spend_nonce,
+            d_minus_1_sibs,
+            d_minus_1_dirs,
+            [0x32; 32],
+        );
+        let _ = d_minus_1_root;
+        let depth_err = client
+            .pool_open_channel(&PoolOpenChannelRequest {
+                pool_id_hex: hex_encode(&pool_id),
+                bundle_b64: BASE64.encode(bad_depth_bundle.to_bytes()),
+                open_slot: open_slot + 5,
+                refund_owner_hex: None,
+                current_slot: Some(open_slot + 6),
+                submit_onchain: false,
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(
+            depth_err.contains("400") && depth_err.contains("DepthMismatch"),
+            "expected 400 DepthMismatch, got: {depth_err}"
+        );
+
+        // 9. Unknown Merkle root rejection (HTTP 400 + UnknownRoot)!
+        let mut fake_sibs = sibs.clone();
+        fake_sibs[0][0] ^= 0xFF;
+        let unknown_root =
+            pool_merkle_root(&passkey_2.id_leaf(&pool_id), &fake_sibs, &proof_resp.merkle_dirs);
+        let bad_root_bundle = passkey_2.prove_pool_bundle(
+            pk_chan_2,
+            1,
+            scope_2,
+            pool_id,
+            unknown_root,
+            spend_nonce,
+            fake_sibs,
+            proof_resp.merkle_dirs.clone(),
+            [0x33; 32],
+        );
+        let root_err = client
+            .pool_open_channel(&PoolOpenChannelRequest {
+                pool_id_hex: hex_encode(&pool_id),
+                bundle_b64: BASE64.encode(bad_root_bundle.to_bytes()),
+                open_slot: open_slot + 5,
+                refund_owner_hex: None,
+                current_slot: Some(open_slot + 6),
+                submit_onchain: false,
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(
+            root_err.contains("400") && root_err.contains("UnknownRoot"),
+            "expected 400 UnknownRoot, got: {root_err}"
+        );
+
+        // 10. Re-delegation ticket_nonce MUST NOT open a new funded channel (HTTP 400 + InvalidSpendTicketNonce)!
+        let proof_2 = client.pool_merkle_proof(&pool_id, 1).unwrap();
+        let sibs_2: Vec<[u8; 32]> = proof_2
+            .merkle_sibs_hex
+            .iter()
+            .map(|h| hex_decode_fixed::<32>(h).unwrap())
+            .collect();
+        let redel_nonce = redelegation_ticket_nonce(&pool_id, &scope_2.channel_id, 1);
+        let redel_bundle = passkey_2.prove_pool_bundle(
+            pk_chan_2,
+            1,
+            scope_2,
+            pool_id,
+            pool_root,
+            redel_nonce,
+            sibs_2,
+            proof_2.merkle_dirs,
+            [0x34; 32],
+        );
+        let redel_err = client
+            .pool_open_channel(&PoolOpenChannelRequest {
+                pool_id_hex: hex_encode(&pool_id),
+                bundle_b64: BASE64.encode(redel_bundle.to_bytes()),
+                open_slot: open_slot + 5,
+                refund_owner_hex: None,
+                current_slot: Some(open_slot + 6),
+                submit_onchain: false,
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(
+            redel_err.contains("400") && redel_err.contains("InvalidSpendTicketNonce"),
+            "expected 400 InvalidSpendTicketNonce, got: {redel_err}"
+        );
+    }
+
+    #[test]
+    fn http_anon_pool_d20_production_depth_deposit_prove_open_and_replay_reject() {
+        let program_id = Address::new_unique();
+        let worker_kp = Keypair::new();
+        let pool_id = [0x99u8; 32];
+        let denomination = 250_000_000u64;
+        let depth = ANON_POOL_DEPTH as u8;
+
+        let srv = WorkerHttpServer::start_with_anon_pool(
+            "127.0.0.1:0",
+            WorkerServerConfig {
+                program_id,
+                model_id: 1,
+                worker_keypair: worker_kp.insecure_clone(),
+                weights: tiny_worker_weights(),
+                extra_matrices: Vec::new(),
+                security: SecurityTier::Everyday80,
+                stream_params_override: Some(StreamParams::insecure_test(16)),
+                fee_per_prompt: 1_000,
+                rpc_url: None,
+                cheat_cell: None,
+            },
+            AnonPoolPolicyConfig {
+                pool_id,
+                depth,
+                denomination,
+                qsag_vault: [0u8; 32],
+                qsag_program_id: None,
+                rp_id: TEST_RP_ID.as_bytes().to_vec(),
+                origin: TEST_ORIGIN.into(),
+                require_uv: true,
+                min_epoch: 1,
+            },
+        )
+        .unwrap();
+
+        let client = HttpWorkerClient::new(srv.base_url());
+        let passkey = TestPasskey::new(0x41);
+        let leaf = passkey.id_leaf(&pool_id);
+
+        let dep = client
+            .pool_deposit(&PoolDepositRequest {
+                pool_id_hex: hex_encode(&pool_id),
+                id_leaf_hex: hex_encode(&leaf),
+                amount: denomination,
+                funding_mode: "direct".into(),
+                qsag_spend_ix_b64: None,
+                qsag_profile: None,
+            })
+            .unwrap();
+        assert_eq!(dep.depth, 20);
+        assert_eq!(dep.leaf_index, 0);
+
+        let proof_resp = client.pool_merkle_proof(&pool_id, 0).unwrap();
+        assert_eq!(proof_resp.merkle_sibs_hex.len(), 20);
+        let sibs: Vec<[u8; 32]> = proof_resp
+            .merkle_sibs_hex
+            .iter()
+            .map(|h| hex_decode_fixed::<32>(h).unwrap())
+            .collect();
+        let pool_root = hex_decode_fixed::<32>(&proof_resp.pool_root_hex).unwrap();
+        let spend_nonce = hex_decode_fixed::<32>(&proof_resp.spend_ticket_nonce_hex).unwrap();
+
+        let chan_sk = SigningKey::from_bytes(&[0x88; 32]);
+        let pk_chan = chan_sk.verifying_key().to_bytes();
+        let open_slot = 9_000u64;
+        let keys = ChannelKeys::new(
+            program_id,
+            Address::new_from_array(pk_chan),
+            worker_kp.pubkey(),
+            Address::new_from_array(pk_chan),
+            1,
+            open_slot,
+        );
+        let scope = ChannelDelegationScope {
+            channel_id: keys.address().to_bytes(),
+            spend_cap: denomination,
+            expiry_epoch: 5,
+        };
+        let bundle = passkey.prove_pool_bundle(
+            pk_chan,
+            1,
+            scope,
+            pool_id,
+            pool_root,
+            spend_nonce,
+            sibs,
+            proof_resp.merkle_dirs,
+            [0x44; 32],
+        );
+        let raw = bundle.to_bytes();
+        let open = client
+            .pool_open_channel(&PoolOpenChannelRequest {
+                pool_id_hex: hex_encode(&pool_id),
+                bundle_b64: BASE64.encode(&raw),
+                open_slot,
+                refund_owner_hex: None,
+                current_slot: Some(open_slot + 1),
+                submit_onchain: false,
+            })
+            .unwrap();
+        assert_eq!(open.channel_hex, hex_encode(keys.address().as_array()));
+        assert_eq!(open.denomination, denomination);
+
+        // Replay must fail closed with 409 NullifierAlreadySpent.
+        let err = client
+            .pool_open_channel(&PoolOpenChannelRequest {
+                pool_id_hex: hex_encode(&pool_id),
+                bundle_b64: BASE64.encode(&raw),
+                open_slot,
+                refund_owner_hex: None,
+                current_slot: Some(open_slot + 2),
+                submit_onchain: false,
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("409") && err.contains("NullifierAlreadySpent"));
     }
 }
