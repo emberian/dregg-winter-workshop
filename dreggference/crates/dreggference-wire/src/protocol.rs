@@ -166,6 +166,7 @@ impl From<crate::anon_pool::AnonPoolError> for DreggError {
             AnonPoolError::UnknownRoot => Self::AnonPoolUnknownRoot,
             AnonPoolError::NullifierAlreadySpent => Self::NullifierAlreadySpent,
             AnonPoolError::DenominationMismatch => Self::AnonPoolDenominationMismatch,
+            AnonPoolError::AlreadyInitialized => Self::AlreadyInitialized,
         }
     }
 }
