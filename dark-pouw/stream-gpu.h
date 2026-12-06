@@ -14,7 +14,7 @@ namespace dpw {
 class stream_gpu : public stream_block_engine {
   public:
     // nullptr when the device context cannot be made; err says why
-    static std::unique_ptr<stream_gpu> open(gpu_ctx * ctx, std::string & err);
+    static std::unique_ptr<stream_gpu> open(gpu_ctx * ctx, std::string & err, bool verify_twice = false);
     ~stream_gpu() override;
 
     bool supports(int ring_n) const override { return ring_n == 256 || ring_n == 2048 || ring_n == 4096; }

@@ -45,12 +45,14 @@ struct stream_gpu::packed {
     bool wide = false;
 };
 
-std::unique_ptr<stream_gpu> stream_gpu::open(gpu_ctx * ctx, std::string & err) {
+std::unique_ptr<stream_gpu> stream_gpu::open(gpu_ctx * ctx, std::string & err, bool verify_twice) {
     stream_dev * d = stream_dev_open(ctx, err);
     if (!d) return nullptr;
     std::unique_ptr<stream_gpu> g(new stream_gpu());
     g->dev = d;
     g->runs = std::max(1, stream_dev_block_runs(d));
+    if (verify_twice) g->runs = std::max(g->runs, 2);
+    if (const char * v = getenv("DPW_STREAM_VERIFY_TWICE"); v && atoi(v) > 0) g->runs = std::max(g->runs, 2);
     if (const char * v = getenv("DPW_STREAM_FAULT_RUNS")) g->fault_runs = atoi(v);
     return g;
 }
