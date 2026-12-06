@@ -81,6 +81,7 @@ pub enum HornetError {
     TruncatedWirePacket { have: usize, min: usize },
     SurbReplyAuthFailed,
     WorkerPayloadAuthFailed,
+    CryptoError,
 }
 
 impl From<StampError> for HornetError {
@@ -114,7 +115,11 @@ pub struct TickDedupSet {
 impl TickDedupSet {
     /// Allocate a dedup table sized for at least `expected_slots_per_tick` concurrent cohort slots.
     pub fn with_capacity(expected_slots_per_tick: usize) -> Self {
-        let cap = (expected_slots_per_tick * 4).max(64).next_power_of_two();
+        let cap = expected_slots_per_tick
+            .saturating_mul(4)
+            .max(64)
+            .checked_next_power_of_two()
+            .unwrap_or(1 << 20);
         Self {
             entries: vec![(0, 0); cap],
             mask: cap - 1,
@@ -272,7 +277,7 @@ impl RelayNode {
         aad
     }
 
-    fn seal_fs(&self, fs_pt: &[u8; FS_PT_LEN], dir: u8) -> [u8; FS_SEALED_LEN] {
+    fn seal_fs(&self, fs_pt: &[u8; FS_PT_LEN], dir: u8) -> Result<[u8; FS_SEALED_LEN], HornetError> {
         let mut nonce_bytes = [0u8; 12];
         OsRng.fill_bytes(&mut nonce_bytes);
         let mut buf = *fs_pt;
@@ -280,12 +285,12 @@ impl RelayNode {
         let aad = self.fs_aad(dir);
         let tag = cipher
             .encrypt_in_place_detached(Nonce::from_slice(&nonce_bytes), &aad, &mut buf)
-            .expect("seal_fs");
+            .map_err(|_| HornetError::CryptoError)?;
         let mut out = [0u8; FS_SEALED_LEN];
         out[..12].copy_from_slice(&nonce_bytes);
         out[12..12 + FS_PT_LEN].copy_from_slice(&buf);
         out[12 + FS_PT_LEN..].copy_from_slice(tag.as_slice());
-        out
+        Ok(out)
     }
 
     fn open_fs(&self, sealed: &[u8], dir: u8) -> Result<FsPlain, HornetError> {
@@ -336,7 +341,36 @@ impl RelayNode {
             t_end,
             next_hop_id,
         };
-        let sealed = self.seal_fs(&fs.encode(), 0);
+        let sealed = self.seal_fs(&fs.encode(), 0)?;
+        Ok((k_cover, sealed))
+    }
+
+    /// Mint a single-hop sealed backward `FSHeader` + symmetric key for cover-reply routing.
+    /// Symmetric counterpart to [`Self::issue_cover_fs_fwd`]: produces a cryptographically
+    /// indistinguishable `dir = 1` forwarding segment for `SURB-AHDR` return cover traffic.
+    pub fn issue_cover_fs_bwd(
+        &self,
+        cohort_id: u32,
+        t_start: u32,
+        t_end: u32,
+        prev_hop_id: u32,
+    ) -> Result<([u8; 32], [u8; FS_SEALED_LEN]), HornetError> {
+        if t_end <= t_start {
+            return Err(HornetError::InvalidTickRange { t_start, t_end });
+        }
+        let mut k_cover = [0u8; 32];
+        let mut slot_token_id = [0u8; 16];
+        OsRng.fill_bytes(&mut k_cover);
+        OsRng.fill_bytes(&mut slot_token_id);
+        let fs = FsPlain {
+            k_i: k_cover,
+            slot_token_id,
+            cohort_id,
+            t_start,
+            t_end,
+            next_hop_id: prev_hop_id,
+        };
+        let sealed = self.seal_fs(&fs.encode(), 1)?;
         Ok((k_cover, sealed))
     }
 
@@ -429,8 +463,8 @@ impl RelayNode {
             t_end: meta.t_end,
             next_hop_id: meta.prev_hop_id,
         };
-        let sealed_fwd = self.seal_fs(&fs_fwd.encode(), 0);
-        let sealed_bwd = self.seal_fs(&fs_bwd.encode(), 1);
+        let sealed_fwd = self.seal_fs(&fs_fwd.encode(), 0)?;
+        let sealed_bwd = self.seal_fs(&fs_bwd.encode(), 1)?;
 
         // Encrypt (fs_fwd || fs_bwd) back to Alice under k_i so setup replies stay confidential.
         let mut reply_nonce = [0u8; 12];
@@ -441,7 +475,7 @@ impl RelayNode {
         let reply_aad = setup_aad(b"DRGHOR01/REPLY", self.id);
         let reply_tag = cipher
             .encrypt_in_place_detached(Nonce::from_slice(&reply_nonce), &reply_aad, &mut reply_pt)
-            .expect("seal setup reply");
+            .map_err(|_| HornetError::CryptoError)?;
         let mut encrypted_reply = [0u8; SETUP_REPLY_SEALED_LEN];
         encrypted_reply[..12].copy_from_slice(&reply_nonce);
         encrypted_reply[12..12 + 2 * FS_SEALED_LEN].copy_from_slice(&reply_pt);
@@ -500,12 +534,10 @@ impl RelayNode {
             return Err(HornetError::DuplicateSlotInTick);
         }
 
-        let tag_bytes: [u8; 16] = pkt.ahdr[FS_SEALED_LEN..FS_SEALED_LEN + 16]
-            .try_into()
-            .unwrap();
-        let flags: [u8; 4] = pkt.ahdr[FS_SEALED_LEN + 16..FWD_SLOT_LEN]
-            .try_into()
-            .unwrap();
+        let mut tag_bytes = [0u8; 16];
+        tag_bytes.copy_from_slice(&pkt.ahdr[FS_SEALED_LEN..FS_SEALED_LEN + 16]);
+        let mut flags = [0u8; 4];
+        flags.copy_from_slice(&pkt.ahdr[FS_SEALED_LEN + 16..FWD_SLOT_LEN]);
         let nonce = fwd_nonce(pkt.tick_id, &pkt.iv);
         let aad = packet_aad(0, pkt.tick_id, pkt.cohort_id, flags);
 
@@ -600,13 +632,17 @@ impl FsPlain {
     }
 
     fn decode(b: &[u8; FS_PT_LEN]) -> Self {
+        let mut k_i = [0u8; 32];
+        k_i.copy_from_slice(&b[0..32]);
+        let mut slot_token_id = [0u8; 16];
+        slot_token_id.copy_from_slice(&b[32..48]);
         Self {
-            k_i: b[0..32].try_into().unwrap(),
-            slot_token_id: b[32..48].try_into().unwrap(),
-            cohort_id: u32::from_le_bytes(b[48..52].try_into().unwrap()),
-            t_start: u32::from_le_bytes(b[52..56].try_into().unwrap()),
-            t_end: u32::from_le_bytes(b[56..60].try_into().unwrap()),
-            next_hop_id: u32::from_le_bytes(b[60..64].try_into().unwrap()),
+            k_i,
+            slot_token_id,
+            cohort_id: u32::from_le_bytes([b[48], b[49], b[50], b[51]]),
+            t_start: u32::from_le_bytes([b[52], b[53], b[54], b[55]]),
+            t_end: u32::from_le_bytes([b[56], b[57], b[58], b[59]]),
+            next_hop_id: u32::from_le_bytes([b[60], b[61], b[62], b[63]]),
         }
     }
 }
@@ -637,11 +673,11 @@ impl SetupMeta {
             return Err(HornetError::SetupMetaTruncated);
         }
         Ok(Self {
-            cohort_id: u32::from_le_bytes(b[0..4].try_into().unwrap()),
-            t_start: u32::from_le_bytes(b[4..8].try_into().unwrap()),
-            t_end: u32::from_le_bytes(b[8..12].try_into().unwrap()),
-            next_hop_id: u32::from_le_bytes(b[12..16].try_into().unwrap()),
-            prev_hop_id: u32::from_le_bytes(b[16..20].try_into().unwrap()),
+            cohort_id: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            t_start: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            t_end: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+            next_hop_id: u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
+            prev_hop_id: u32::from_le_bytes([b[16], b[17], b[18], b[19]]),
         })
     }
 }
@@ -674,25 +710,32 @@ impl ForwardPacket {
                 min: FWD_WIRE_HDR_LEN,
             });
         }
+        let tick_id = u64::from_le_bytes([
+            buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+        ]);
+        let cohort_id = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+        let mut iv = [0u8; 12];
+        iv.copy_from_slice(&buf[12..24]);
+        let mut ahdr = [0u8; FWD_AHDR_LEN];
+        ahdr.copy_from_slice(&buf[24..24 + FWD_AHDR_LEN]);
         Ok(Self {
-            tick_id: u64::from_le_bytes(buf[0..8].try_into().unwrap()),
-            cohort_id: u32::from_le_bytes(buf[8..12].try_into().unwrap()),
-            iv: buf[12..24].try_into().unwrap(),
-            ahdr: buf[24..24 + FWD_AHDR_LEN].try_into().unwrap(),
+            tick_id,
+            cohort_id,
+            iv,
+            ahdr,
             payload: buf[FWD_WIRE_HDR_LEN..].to_vec(),
         })
     }
 
-    /// Build a single-hop cover packet targeted directly at exit relay `R_3` using a cover
-    /// `(k_cover, fs_cover)` pair minted by `R_3`. Passes `R_3`'s `process_forward_scratch`
-    /// identically to real client frames (closing any drop-timing oracle on `R_1` tamper!).
-    pub fn build_exit_cover(
+    /// Fallible version of [`Self::build_exit_cover`] returning `Err(HornetError::CryptoError)`
+    /// without panicking if AEAD sealing fails.
+    pub fn try_build_exit_cover(
         tick_id: u64,
         cohort_id: u32,
         k_cover: &[u8; 32],
         fs_cover: &[u8; FS_SEALED_LEN],
         cover_payload: &[u8],
-    ) -> Self {
+    ) -> Result<Self, HornetError> {
         let mut iv = [0u8; 12];
         OsRng.fill_bytes(&mut iv);
         let nonce = fwd_nonce(tick_id, &iv);
@@ -707,7 +750,7 @@ impl ForwardPacket {
         let cipher = ChaCha20Poly1305::new(k_cover.into());
         let tag = cipher
             .encrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut work)
-            .expect("enc exit cover");
+            .map_err(|_| HornetError::CryptoError)?;
 
         let mut ahdr = [0u8; FWD_AHDR_LEN];
         ahdr[..FS_SEALED_LEN].copy_from_slice(fs_cover);
@@ -715,13 +758,27 @@ impl ForwardPacket {
         ahdr[FS_SEALED_LEN + 16..FWD_SLOT_LEN].copy_from_slice(&flags);
         ahdr[FWD_SLOT_LEN..].copy_from_slice(&work[..rest_len]);
 
-        Self {
+        Ok(Self {
             tick_id,
             cohort_id,
             iv,
             ahdr,
             payload: work[rest_len..].to_vec(),
-        }
+        })
+    }
+
+    /// Build a single-hop cover packet targeted directly at exit relay `R_3` using a cover
+    /// `(k_cover, fs_cover)` pair minted by `R_3`. Passes `R_3`'s `process_forward_scratch`
+    /// identically to real client frames (closing any drop-timing oracle on `R_1` tamper!).
+    pub fn build_exit_cover(
+        tick_id: u64,
+        cohort_id: u32,
+        k_cover: &[u8; 32],
+        fs_cover: &[u8; FS_SEALED_LEN],
+        cover_payload: &[u8],
+    ) -> Self {
+        Self::try_build_exit_cover(tick_id, cohort_id, k_cover, fs_cover, cover_payload)
+            .expect("enc exit cover")
     }
 }
 
@@ -753,11 +810,19 @@ impl BackwardPacket {
                 min: BWD_WIRE_HDR_LEN,
             });
         }
+        let tick_id = u64::from_le_bytes([
+            buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+        ]);
+        let cohort_id = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+        let mut iv = [0u8; 12];
+        iv.copy_from_slice(&buf[12..24]);
+        let mut ahdr = [0u8; BWD_AHDR_LEN];
+        ahdr.copy_from_slice(&buf[24..24 + BWD_AHDR_LEN]);
         Ok(Self {
-            tick_id: u64::from_le_bytes(buf[0..8].try_into().unwrap()),
-            cohort_id: u32::from_le_bytes(buf[8..12].try_into().unwrap()),
-            iv: buf[12..24].try_into().unwrap(),
-            ahdr: buf[24..24 + BWD_AHDR_LEN].try_into().unwrap(),
+            tick_id,
+            cohort_id,
+            iv,
+            ahdr,
             payload: buf[BWD_WIRE_HDR_LEN..].to_vec(),
         })
     }
@@ -788,10 +853,40 @@ impl SurbEnvelope {
                 min: SURB_ENVELOPE_LEN,
             });
         }
+        let mut ahdr_bwd = [0u8; BWD_AHDR_LEN];
+        ahdr_bwd.copy_from_slice(&b[..BWD_AHDR_LEN]);
+        let mut iv_2 = [0u8; 12];
+        iv_2.copy_from_slice(&b[BWD_AHDR_LEN..BWD_AHDR_LEN + 12]);
+        let mut reply_key = [0u8; 32];
+        reply_key.copy_from_slice(&b[BWD_AHDR_LEN + 12..]);
         Ok(Self {
-            ahdr_bwd: b[..BWD_AHDR_LEN].try_into().unwrap(),
-            iv_2: b[BWD_AHDR_LEN..BWD_AHDR_LEN + 12].try_into().unwrap(),
-            reply_key: b[BWD_AHDR_LEN + 12..].try_into().unwrap(),
+            ahdr_bwd,
+            iv_2,
+            reply_key,
+        })
+    }
+
+    /// Fallible version of [`Self::seal_reply`] returning `Err(HornetError::CryptoError)` on AEAD error.
+    pub fn try_seal_reply(
+        &self,
+        tick_id: u64,
+        cohort_id: u32,
+        plaintext_reply: &[u8],
+    ) -> Result<BackwardPacket, HornetError> {
+        let nonce = surb_e2e_nonce(tick_id, &self.iv_2);
+        let aad = surb_e2e_aad(tick_id, cohort_id);
+        let mut buf = plaintext_reply.to_vec();
+        let cipher = ChaCha20Poly1305::new((&self.reply_key).into());
+        let tag = cipher
+            .encrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut buf)
+            .map_err(|_| HornetError::CryptoError)?;
+        buf.extend_from_slice(tag.as_slice());
+        Ok(BackwardPacket {
+            tick_id,
+            cohort_id,
+            iv: self.iv_2,
+            ahdr: self.ahdr_bwd,
+            payload: buf,
         })
     }
 
@@ -803,21 +898,8 @@ impl SurbEnvelope {
         cohort_id: u32,
         plaintext_reply: &[u8],
     ) -> BackwardPacket {
-        let nonce = surb_e2e_nonce(tick_id, &self.iv_2);
-        let aad = surb_e2e_aad(tick_id, cohort_id);
-        let mut buf = plaintext_reply.to_vec();
-        let cipher = ChaCha20Poly1305::new((&self.reply_key).into());
-        let tag = cipher
-            .encrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut buf)
-            .expect("seal SURB E2E reply");
-        buf.extend_from_slice(tag.as_slice());
-        BackwardPacket {
-            tick_id,
-            cohort_id,
-            iv: self.iv_2,
-            ahdr: self.ahdr_bwd,
-            payload: buf,
-        }
+        self.try_seal_reply(tick_id, cohort_id, plaintext_reply)
+            .expect("seal SURB E2E reply")
     }
 }
 
@@ -970,7 +1052,7 @@ impl ClientCircuit {
             let aad = setup_aad(b"DRGHOR01/SETUP", relay_ids[i]);
             let tag = cipher
                 .encrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut pt)
-                .expect("encrypt Sphinx setup meta");
+                .map_err(|_| HornetError::CryptoError)?;
             let mut wire = Vec::with_capacity(12 + pt.len() + 16);
             wire.extend_from_slice(&nonce);
             wire.extend_from_slice(&pt);
@@ -1132,32 +1214,7 @@ impl ClientCircuit {
 
     /// Build a raw `288 B` `SURB-AHDR` return onion header and its starting IV `iv_2`.
     pub fn build_surb(&self, tick_id: u64) -> ([u8; BWD_AHDR_LEN], [u8; 12]) {
-        let mut iv_2 = [0u8; 12];
-        OsRng.fill_bytes(&mut iv_2);
-        let iv_1 = derive_next_iv(&self.keys[2], &iv_2);
-
-        let n2 = bwd_nonce(tick_id, &iv_2);
-        let n1 = bwd_nonce(tick_id, &iv_1);
-
-        let mut slot0_for_r1 = [0u8; BWD_SLOT_LEN];
-        slot0_for_r1[..FS_SEALED_LEN].copy_from_slice(&self.fs_bwd[0]);
-        {
-            let mut c1 = ChaCha20::new((&self.keys[1]).into(), (&n1).into());
-            c1.apply_keystream(&mut slot0_for_r1);
-        }
-
-        let mut rest_for_r2 = [0u8; 2 * BWD_SLOT_LEN];
-        rest_for_r2[..FS_SEALED_LEN].copy_from_slice(&self.fs_bwd[1]);
-        rest_for_r2[BWD_SLOT_LEN..].copy_from_slice(&slot0_for_r1);
-        {
-            let mut c2 = ChaCha20::new((&self.keys[2]).into(), (&n2).into());
-            c2.apply_keystream(&mut rest_for_r2);
-        }
-
-        let mut ahdr = [0u8; BWD_AHDR_LEN];
-        ahdr[..FS_SEALED_LEN].copy_from_slice(&self.fs_bwd[2]);
-        ahdr[BWD_SLOT_LEN..].copy_from_slice(&rest_for_r2);
-        (ahdr, iv_2)
+        build_surb_from_bwd_hops(&self.keys, &self.fs_bwd, tick_id)
     }
 
     /// Build a self-contained [`SurbEnvelope`] (`332 B`) with a fresh ephemeral end-to-end
@@ -1253,13 +1310,66 @@ fn setup_aad(tag: &[u8; 14], relay_id: u32) -> [u8; 18] {
     out
 }
 
+/// Construct a raw `288 B` `SURB-AHDR` return header and starting IV from 3 hop backward keys
+/// and sealed `FSHeader^{bwd}` segments (shared by real circuits and cover return pools).
+pub(crate) fn build_surb_from_bwd_hops(
+    keys: &[[u8; 32]; HOPS],
+    fs_bwd: &[[u8; FS_SEALED_LEN]; HOPS],
+    tick_id: u64,
+) -> ([u8; BWD_AHDR_LEN], [u8; 12]) {
+    let mut iv_2 = [0u8; 12];
+    OsRng.fill_bytes(&mut iv_2);
+    let iv_1 = derive_next_iv(&keys[2], &iv_2);
+
+    let n2 = bwd_nonce(tick_id, &iv_2);
+    let n1 = bwd_nonce(tick_id, &iv_1);
+
+    let mut slot0_for_r1 = [0u8; BWD_SLOT_LEN];
+    slot0_for_r1[..FS_SEALED_LEN].copy_from_slice(&fs_bwd[0]);
+    {
+        let mut c1 = ChaCha20::new((&keys[1]).into(), (&n1).into());
+        c1.apply_keystream(&mut slot0_for_r1);
+    }
+
+    let mut rest_for_r2 = [0u8; 2 * BWD_SLOT_LEN];
+    rest_for_r2[..FS_SEALED_LEN].copy_from_slice(&fs_bwd[1]);
+    rest_for_r2[BWD_SLOT_LEN..].copy_from_slice(&slot0_for_r1);
+    {
+        let mut c2 = ChaCha20::new((&keys[2]).into(), (&n2).into());
+        c2.apply_keystream(&mut rest_for_r2);
+    }
+
+    let mut ahdr = [0u8; BWD_AHDR_LEN];
+    ahdr[..FS_SEALED_LEN].copy_from_slice(&fs_bwd[2]);
+    ahdr[BWD_SLOT_LEN..].copy_from_slice(&rest_for_r2);
+    (ahdr, iv_2)
+}
+
+/// Construct a fresh 3-hop cover [`SurbEnvelope`] with OS-random `iv_2` and `reply_key`.
+pub(crate) fn build_surb_envelope_from_bwd_hops(
+    keys: &[[u8; 32]; HOPS],
+    fs_bwd: &[[u8; FS_SEALED_LEN]; HOPS],
+    tick_id: u64,
+) -> SurbEnvelope {
+    let (ahdr_bwd, iv_2) = build_surb_from_bwd_hops(keys, fs_bwd, tick_id);
+    let mut reply_key = [0u8; 32];
+    OsRng.fill_bytes(&mut reply_key);
+    SurbEnvelope {
+        ahdr_bwd,
+        iv_2,
+        reply_key,
+    }
+}
+
 #[inline]
 fn derive_next_iv(k: &[u8; 32], iv: &[u8; 12]) -> [u8; 12] {
     let mut h = blake3::Hasher::new_keyed(k);
     h.update(b"IV");
     h.update(iv);
-    let out = h.finalize();
-    out.as_bytes()[..12].try_into().unwrap()
+    let digest = h.finalize();
+    let mut out = [0u8; 12];
+    out.copy_from_slice(&digest.as_bytes()[..12]);
+    out
 }
 
 #[inline]
@@ -1290,7 +1400,10 @@ fn surb_e2e_nonce(tick_id: u64, iv_2: &[u8; 12]) -> [u8; 12] {
     h.update(b"DRGHOR01/SURB_E2E_NONCE");
     h.update(&tick_id.to_le_bytes());
     h.update(iv_2);
-    h.finalize().as_bytes()[..12].try_into().unwrap()
+    let digest = h.finalize();
+    let mut out = [0u8; 12];
+    out.copy_from_slice(&digest.as_bytes()[..12]);
+    out
 }
 
 #[inline]
