@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dreggference_node::enclave_quorum::{
-    sha384, shard_report_data, Evidence, QuorumError, QuorumPolicy, ShardQuote, TeeVendor,
+    sha384, shard_report_data, Evidence, QuorumConfig, QuorumError, QuorumPolicy, ShardQuote, TeeVendor,
     TrustAnchors, VerifyTime,
 };
 use dreggference_node::quorum_net::{
@@ -57,7 +57,7 @@ fn production_anchors_verify_real_nitro_and_real_tdx_hardware_evidence() {
 }
 
 #[test]
-fn three_vendor_tcp_quorum_with_test_only_roots_and_rejection_gates() {
+fn four_shard_three_vendor_tcp_quorum_with_test_only_roots_and_rejection_gates() {
     let now = unix_now();
     let bin = sha384(b"dreggference-quorum-e2e-v1");
     let snp_pki = synthetic::vendor_pki(TeeVendor::AmdSevSnp, "e2e-snp");
@@ -75,10 +75,12 @@ fn three_vendor_tcp_quorum_with_test_only_roots_and_rejection_gates() {
         (TeeVendor::AmdSevSnp, snp_pki.clone()),
         (TeeVendor::IntelTdx, tdx_pki.clone()),
         (TeeVendor::AwsNitro, nitro_pki.clone()),
+        (TeeVendor::AmdSevSnp, snp_pki.clone()),
     ];
     let servers: Vec<(ShardServer, ShardEndpoint)> = vendors
         .into_iter()
-        .map(|(v, pki)| {
+        .enumerate()
+        .map(|(i, (v, pki))| {
             let s = ShardServer::start(
                 "127.0.0.1:0",
                 ShardConfig {
@@ -92,6 +94,7 @@ fn three_vendor_tcp_quorum_with_test_only_roots_and_rejection_gates() {
             .unwrap();
             let ep = ShardEndpoint {
                 vendor: v,
+                operator: format!("operator-{i}"),
                 addr: s.local_addr().to_string(),
             };
             (s, ep)
@@ -105,8 +108,10 @@ fn three_vendor_tcp_quorum_with_test_only_roots_and_rejection_gates() {
         min_distinct_vendors: 3,
         time: VerifyTime::at(now),
     };
-    let client = QuorumClient::connect(&endpoints, &pins).expect("3-vendor quorum connects");
-    assert_eq!(client.shard_count(), 3);
+    // (t = 1, N = 4, e = 1): two SEV-SNP shards under different operators.
+    let cfg = QuorumConfig { max_per_silicon: 2, ..QuorumConfig::new(1, 4, 1).unwrap() };
+    let client = QuorumClient::connect(&endpoints, &pins, &cfg).expect("4-shard quorum connects");
+    assert_eq!(client.shard_count(), 4);
     assert_eq!(client.vendors.len(), 3);
 
     // Production anchors MUST refuse synthetic test-PKI shards!
@@ -115,7 +120,7 @@ fn three_vendor_tcp_quorum_with_test_only_roots_and_rejection_gates() {
         ..pins.clone()
     };
     assert!(
-        QuorumClient::connect(&endpoints, &prod_pins).is_err(),
+        QuorumClient::connect(&endpoints, &prod_pins, &cfg).is_err(),
         "production vendor roots must reject synthetic PKI evidence"
     );
 
