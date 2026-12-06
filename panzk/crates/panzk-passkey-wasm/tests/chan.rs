@@ -1,16 +1,35 @@
-//! The channel signer, structured `DRGSNAP1` snapshot vault, canonical X.690 DER parser, and
-//! `DRGDEL01` delegation bundle behind one `prf` output, against independent vectors and falsifiers.
+//! The strict monotonic channel signer, rollback-latched `DRGSNAP1` snapshot vault, canonical
+//! X.690 DER parser, and unlinkable channel-scoped `DRGDEL02` delegation bundle behind one `prf`
+//! output, against independent vectors and falsifiers.
+
+use std::sync::Mutex;
 
 use ed25519_dalek::{Signer, SigningKey};
 use p256::ecdsa::{Signature as P256Sig, SigningKey as P256SigningKey, signature::hazmat::PrehashSigner};
+use panzk_passkey::delegation::{ChannelDelegationScope, DelegationBundle};
 use panzk_passkey_wasm::chan::{
     KvPrefixEntry, Session, SessionSnapshot, SteeringVector, delegation_challenge, hkdf32,
     state_message, verify_state,
 };
 use panzk_passkey_wasm::{
-    der_signature, pack_delegation_bundle, prove, register, verify_delegation_bundle,
+    chan_clear, chan_new, chan_sign_loop, chan_sign_state, chan_sign_tracked,
+    derive_channel_commitment_req, der_signature, pack_delegation_bundle, prove, pz_result_len,
+    pz_result_ptr, session_open, session_restore, session_restore_anchored,
+    snapshot_latch_anchor, snapshot_open, snapshot_seal, verify_delegation_bundle,
 };
 use sha2::{Digest, Sha256};
+
+static WASM_LOCK: Mutex<()> = Mutex::new(());
+
+fn call_wasm(f: unsafe extern "C" fn(*const u8, usize) -> i32, req: &[u8]) -> (i32, Vec<u8>) {
+    // SAFETY: `req` is a valid slice for the duration of the FFI call.
+    let rc = unsafe { f(req.as_ptr(), req.len()) };
+    let len = pz_result_len();
+    let ptr = pz_result_ptr();
+    // SAFETY: `pz_result_ptr()..pz_result_ptr() + pz_result_len()` is the result buffer written by `f`.
+    let out = if len == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec() };
+    (rc, out)
+}
 
 fn unhex(s: &str) -> Vec<u8> {
     (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap()).collect()
@@ -48,9 +67,9 @@ fn hkdf_matches_rfc5869_case_1() {
 fn state_signature_matches_an_independent_ed25519_implementation() {
     // Key, channel and state as in the `dreggference-node` keygate test; the signature was made
     // by Python `cryptography`, not by this crate.
-    let s = Session::new(1, [0x44; 32]);
+    let mut s = Session::new(1, [0x44; 32]);
     assert_eq!(s.public().to_vec(), unhex("d759793bbc13a2819a827c76adb6fba8a49aee007f49f2d0992d99b825ad2c48"));
-    let (msg, sig) = s.sign_state(&[0xC4; 32], 1, 500, &[0xAA; 32], &[0xBB; 32]);
+    let (msg, sig) = s.sign_state(&[0xC4; 32], 1, 500, &[0xAA; 32], &[0xBB; 32]).unwrap();
     assert_eq!(msg.len(), 127);
     assert_eq!(&msg[..15], b"DRGCHN/STATE/v1");
     assert_eq!(
@@ -78,7 +97,6 @@ fn state_signature_matches_an_independent_ed25519_implementation() {
 
 #[test]
 fn der_signature_enforces_strict_x690_canonicality() {
-    // Canonical 1-byte and 33-byte (MSB set) integers succeed.
     let mut r32 = [0u8; 32];
     r32[31] = 1;
     let mut s32 = [0xAAu8; 32];
@@ -87,28 +105,45 @@ fn der_signature_enforces_strict_x690_canonicality() {
     good.extend_from_slice(&s32);
     assert_eq!(der_signature(&good).unwrap(), (r32, s32));
 
-    // Redundant leading zero (`02 02 00 01`) is non-canonical DER and must be rejected.
     let overlong_int = [0x30, 0x07, 0x02, 0x02, 0x00, 0x01, 0x02, 0x01, 0x01];
     assert!(der_signature(&overlong_int).is_err());
 
-    // Zero integer (`r = 0`) must be rejected.
     let zero_r = [0x30, 0x06, 0x02, 0x01, 0x00, 0x02, 0x01, 0x01];
     assert!(der_signature(&zero_r).is_err());
 
-    // Non-minimal long-form sequence length (`30 81 06 ...` for 6 < 128 bytes) must be rejected.
     let non_minimal_len = [0x30, 0x81, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01];
     assert!(der_signature(&non_minimal_len).is_err());
 }
 
 #[test]
-fn delegation_challenge_is_the_documented_hash() {
+fn delegation_challenge_is_the_documented_scoped_hash() {
     let pk = [9u8; 32];
+    let scope = ChannelDelegationScope {
+        channel_id: [0xC4; 32],
+        spend_cap: 50_000,
+        expiry_epoch: 12,
+    };
     let mut h = Sha256::new();
-    h.update(b"DRGCHN/PASSKEY-DELEGATE/v1");
+    h.update(b"DRGCHN/PASSKEY-DELEGATE/v2");
     h.update(pk);
     h.update(7u64.to_le_bytes());
-    assert_eq!(delegation_challenge(&pk, 7).to_vec(), h.finalize().to_vec());
-    assert_ne!(delegation_challenge(&pk, 7), delegation_challenge(&pk, 8));
+    h.update(scope.channel_id);
+    h.update(scope.spend_cap.to_le_bytes());
+    h.update(scope.expiry_epoch.to_le_bytes());
+    assert_eq!(delegation_challenge(&pk, 7, &scope).to_vec(), h.finalize().to_vec());
+    assert_ne!(delegation_challenge(&pk, 7, &scope), delegation_challenge(&pk, 8, &scope));
+    assert_ne!(
+        delegation_challenge(&pk, 7, &scope),
+        delegation_challenge(&pk, 7, &ChannelDelegationScope { channel_id: [0xC5; 32], ..scope })
+    );
+    assert_ne!(
+        delegation_challenge(&pk, 7, &scope),
+        delegation_challenge(&pk, 7, &ChannelDelegationScope { spend_cap: 50_001, ..scope })
+    );
+    assert_ne!(
+        delegation_challenge(&pk, 7, &scope),
+        delegation_challenge(&pk, 7, &ChannelDelegationScope { expiry_epoch: 13, ..scope })
+    );
 }
 
 #[test]
@@ -126,32 +161,39 @@ fn one_prf_opens_the_vault_and_recovers_the_channel_key() {
     *flipped.last_mut().unwrap() ^= 1;
     assert!(s.vault_open(b"episode:1", &flipped).is_none());
 
-    // A later tap with the same prf recovers the same channel key and the same vault.
     let again = Session::restore(&prf, 3, &s.public(), &wrapped).unwrap();
     assert_eq!(again.public(), s.public());
     assert_eq!(again.vault_open(b"episode:1", &blob).unwrap(), b"user prefers short answers");
-    // Another prf, epoch or public key does not.
     assert!(Session::restore(&[0x5B; 32], 3, &s.public(), &wrapped).is_none());
     assert!(Session::restore(&prf, 4, &s.public(), &wrapped).is_none());
     assert!(Session::restore(&prf, 3, &[0; 32], &wrapped).is_none());
 }
 
 #[test]
-fn structured_snapshot_recovers_monotonic_channel_steering_and_kv_index() {
+fn structured_snapshot_and_belt_latch_reject_rollback_and_equivocation() {
     let prf = [0x6B; 32];
     let epoch = 9u64;
     let channel_pda = [0xD1; 32];
+    let other_channel = [0xD2; 32];
     let mmr_root = [0xA5; 32];
     let receipt_leaf = [0xB6; 32];
 
-    // Device 1: open session, advance 3 monotonic DRGCHN01 vouchers, compute blinded KV tag, seal DRGSNAP1.
+    // Device 1: open session, advance 2 states -> seal rev 1 -> advance to seq 3 -> seal rev 2.
     let mut dev1 = Session::new(epoch, [0x22; 32]);
     let pk_chan = dev1.public();
     let wrapped = dev1.open(&prf, [3; 12]);
 
     assert!(dev1.sign_tracked_state(&channel_pda, 0, 1000, &mmr_root, &receipt_leaf).is_err());
+    assert!(dev1.sign_tracked_state(&[0; 32], 1, 1000, &mmr_root, &receipt_leaf).is_err());
     dev1.sign_tracked_state(&channel_pda, 1, 2_000, &[1; 32], &[2; 32]).unwrap();
     dev1.sign_tracked_state(&channel_pda, 2, 4_500, &[3; 32], &[4; 32]).unwrap();
+    let snap_rev1 = dev1.snapshot_seal([8; 12], None, vec![], "checkpoint rev 1".into()).unwrap();
+
+    // Switching to another channel must NOT wipe `channel_pda`'s monotonic checkpoint!
+    dev1.sign_tracked_state(&other_channel, 1, 100, &[5; 32], &[6; 32]).unwrap();
+    assert!(dev1.sign_tracked_state(&channel_pda, 2, 5_000, &[7; 32], &[8; 32]).is_err());
+    assert!(dev1.sign_tracked_state(&channel_pda, 3, 4_499, &[7; 32], &[8; 32]).is_err());
+
     let (_, sig3) = dev1.sign_tracked_state(&channel_pda, 3, 7_500, &mmr_root, &receipt_leaf).unwrap();
 
     // Anti-rollback & anti-fee-regression checks on Device 1:
@@ -177,19 +219,53 @@ fn structured_snapshot_recovers_monotonic_channel_steering_and_kv_index() {
         token_count: 1024,
         kv_commitment: [0xEE; 32],
     };
-    let snap_blob = dev1
+
+    // Build an equivocating fork at the exact same `(epoch, rev=2, seq=3, cum_fee=7500)` from a
+    // sibling session that saw rev 1 + seq 3 with a different note!
+    let mut fork = Session::restore(&prf, epoch, &pk_chan, &wrapped).unwrap();
+    fork.snapshot_open(&snap_rev1).unwrap();
+    fork.sign_tracked_state(&channel_pda, 3, 7_500, &mmr_root, &receipt_leaf).unwrap();
+    let equivocating_rev2 = fork
+        .snapshot_seal([10; 12], None, vec![], "equivocating rev 2 fork".into())
+        .unwrap();
+
+    let snap_rev2 = dev1
         .snapshot_seal([9; 12], Some(steering.clone()), vec![kv_entry], "checkpoint after prompt #3".into())
         .unwrap();
+    let anchor_rev2 = dev1.latch_anchor().expect("committed high-water anchor at rev 2");
+    assert_eq!(anchor_rev2.epoch, epoch);
+    assert_eq!(anchor_rev2.revision, 2);
+    assert_eq!(anchor_rev2.checkpoint_seq, 3);
+    assert_eq!(anchor_rev2.checkpoint_cum_fee, 7_500);
     drop(dev1);
 
     // Ciphertext leaks neither steering label nor prompt prefix.
-    assert!(!snap_blob.windows(b"concise-proof".len()).any(|w| w == b"concise-proof"));
+    assert!(!snap_rev2.windows(b"concise-proof".len()).any(|w| w == b"concise-proof"));
 
-    // Device 2: restore from wrapped channel key + same PRF secret, recover snapshot, enforce anti-rollback!
-    let mut dev2 = Session::restore(&prf, epoch, &pk_chan, &wrapped).unwrap();
-    let snap = dev2.snapshot_open(&snap_blob).unwrap();
+    // Epoch rollback against committed anchor_rev2 is refused immediately.
+    assert!(Session::restore_at_least(&prf, epoch - 1, &pk_chan, &wrapped, anchor_rev2).is_err());
+
+    // Device 2: restore pinned to `anchor_rev2`.
+    let mut dev2 = Session::restore_at_least(&prf, epoch, &pk_chan, &wrapped, anchor_rev2).unwrap();
+    assert!(dev2.is_awaiting_anchor_sync());
+
+    // While awaiting anchor sync, signing or sealing is unconditionally refused!
+    assert!(dev2.sign_tracked_state(&channel_pda, 4, 10_000, &[0x77; 32], &[0x88; 32]).is_err());
+    assert!(dev2.snapshot_seal([11; 12], None, vec![], "bypass".into()).is_err());
+
+    // Stale storage feeding rev 1 as the VERY FIRST snapshot after restore is REJECTED!
+    let err_stale = dev2.snapshot_open(&snap_rev1).unwrap_err();
+    assert!(err_stale.contains("stale DRGSNAP1 snapshot revision"), "{err_stale}");
+
+    // Equivocating rev 2 blob with different contents/digest (mismatched anchor tag) is REJECTED!
+    let err_equiv = dev2.snapshot_open(&equivocating_rev2).unwrap_err();
+    assert!(err_equiv.contains("equivocating DRGSNAP1 snapshot"), "{err_equiv}");
+
+    // Opening the genuine rev 2 blob succeeds, clears the latch lock, and restores state!
+    let snap = dev2.snapshot_open(&snap_rev2).unwrap();
+    assert!(!dev2.is_awaiting_anchor_sync());
     assert_eq!(snap.epoch, epoch);
-    assert_eq!(snap.revision, 1);
+    assert_eq!(snap.revision, 2);
     assert_eq!(snap.steering.as_ref(), Some(&steering));
     assert_eq!(snap.kv_entries, vec![kv_entry]);
     assert_eq!(dev2.kv_prefix_tag(pfx_bytes).unwrap(), snap.kv_entries[0].prefix_hmac);
@@ -200,104 +276,274 @@ fn structured_snapshot_recovers_monotonic_channel_steering_and_kv_index() {
     assert_eq!(cp.cum_fee, 7_500);
     assert_eq!(cp.user_sig, sig3);
 
+    // Even after opening rev 2, rev 1 cannot be re-opened on the live session.
+    assert!(dev2.snapshot_open(&snap_rev1).is_err());
+
     // Device 2 refuses replaying seq <= 3 or regressing cum_fee < 7_500, and advances cleanly to seq = 4!
     assert!(dev2.sign_tracked_state(&channel_pda, 3, 7_500, &mmr_root, &receipt_leaf).is_err());
     assert!(dev2.sign_tracked_state(&channel_pda, 4, 7_000, &mmr_root, &receipt_leaf).is_err());
     let (msg4, sig4) = dev2.sign_tracked_state(&channel_pda, 4, 10_000, &[0x77; 32], &[0x88; 32]).unwrap();
     assert!(verify_state(&pk_chan, &msg4, &sig4));
 
-    // Tampered snapshot blob and unsupported version are rejected.
-    let mut tampered = snap_blob.clone();
+    // Tampered snapshot blob, rev 0, and unsupported version are rejected.
+    let mut tampered = snap_rev2.clone();
     *tampered.last_mut().unwrap() ^= 1;
     assert!(dev2.snapshot_open(&tampered).is_err());
 
     let mut raw_snap = snap.encode().unwrap();
     raw_snap[8] = 2; // unsupported version
     assert!(SessionSnapshot::decode(&raw_snap).is_err());
+
+    let mut zero_rev = snap.encode().unwrap();
+    zero_rev[17..25].copy_from_slice(&0u64.to_le_bytes());
+    assert!(SessionSnapshot::decode(&zero_rev).is_err());
 }
 
 #[test]
-fn delegation_bundle_packs_verifies_and_rejects_tampering() {
-    let mut sess = Session::new(42, [0x33; 32]);
-    sess.open(&[0x77; 32], [5; 12]);
-    let pk_chan = sess.public();
-    let challenge = sess.challenge();
+fn wasm_entrypoints_enforce_monotonic_policy_and_snapshot_rollback_latch() {
+    let _guard = WASM_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _ = call_wasm(chan_clear, &[]);
 
-    // Sign `delegation_challenge(&pk_chan, 42)` with a real P-256 WebAuthn credential.
+    let epoch = 17u64;
+    let prf = [0x4Du8; 32];
+    let ch_a = [0xE1u8; 32];
+    let ch_b = [0xE2u8; 32];
+
+    let (rc, pk_vec) = call_wasm(chan_new, &pack(&[&epoch.to_le_bytes(), &[0x55u8; 32]]));
+    assert_eq!(rc, 0);
+    let pk: [u8; 32] = pk_vec.try_into().unwrap();
+    let (rc, wrapped) = call_wasm(session_open, &pack(&[&prf, &[1u8; 12]]));
+    assert_eq!(rc, 0);
+
+    // 1. `chan_sign_state` (previously bypass #1) now enforces strict monotonic policy!
+    let sign_req = |ch: &[u8; 32], seq: u64, fee: u64| {
+        pack(&[ch, &seq.to_le_bytes(), &fee.to_le_bytes(), &[0xAA; 32], &[0xBB; 32]])
+    };
+    assert_eq!(call_wasm(chan_sign_state, &sign_req(&ch_a, 0, 100)).0, 1, "seq=0 must fail");
+    assert_eq!(call_wasm(chan_sign_state, &sign_req(&[0; 32], 1, 100)).0, 1, "zero channel must fail");
+    assert_eq!(call_wasm(chan_sign_state, &sign_req(&ch_a, 1, 500)).0, 0);
+    assert_eq!(call_wasm(chan_sign_state, &sign_req(&ch_a, 1, 600)).0, 1, "replay seq via chan_sign_state must fail");
+    assert_eq!(call_wasm(chan_sign_state, &sign_req(&ch_a, 2, 499)).0, 1, "fee regression via chan_sign_state must fail");
+    assert_eq!(call_wasm(chan_sign_tracked, &sign_req(&ch_a, 2, 1000)).0, 0);
+    assert_eq!(call_wasm(chan_sign_state, &sign_req(&ch_a, 2, 1000)).0, 1, "chan_sign_state cannot bypass chan_sign_tracked");
+
+    // 2. `chan_sign_loop` (previously bypass #2) now enforces strict monotonic policy!
+    assert_eq!(call_wasm(chan_sign_loop, &pack(&[&ch_b, &0u32.to_le_bytes()])).0, 1, "count=0 must fail");
+    assert_eq!(call_wasm(chan_sign_loop, &pack(&[&ch_a, &3u32.to_le_bytes()])).0, 1, "chan_sign_loop cannot roll back ch_a to seq=1");
+    assert_eq!(call_wasm(chan_sign_loop, &pack(&[&ch_b, &4u32.to_le_bytes()])).0, 0);
+    // Re-running `chan_sign_loop` or signing seq <= 4 via `chan_sign_state` / `chan_sign_tracked` must fail!
+    assert_eq!(call_wasm(chan_sign_loop, &pack(&[&ch_b, &4u32.to_le_bytes()])).0, 1, "second chan_sign_loop on ch_b must fail");
+    assert_eq!(call_wasm(chan_sign_state, &sign_req(&ch_b, 4, 100)).0, 1, "chan_sign_state cannot roll back ch_b after loop");
+    assert_eq!(call_wasm(chan_sign_tracked, &sign_req(&ch_b, 5, 3)).0, 1, "cum_fee < 4 after loop must fail");
+    assert_eq!(call_wasm(chan_sign_tracked, &sign_req(&ch_b, 5, 10)).0, 0);
+
+    // 3. `DRGSNAP1` WASM rollback latch persists across `chan_clear` + `session_restore` and `session_restore_anchored`!
+    let seal_req = |nonce: [u8; 12], note: &[u8]| {
+        pack(&[&nonce, &[0], &0u16.to_le_bytes(), &0i32.to_le_bytes(), &[], &[], &[], note])
+    };
+    let (rc, blob_rev1) = call_wasm(snapshot_seal, &seal_req([2; 12], b"rev1"));
+    assert_eq!(rc, 0);
+    assert_eq!(call_wasm(chan_sign_tracked, &sign_req(&ch_b, 6, 20)).0, 0);
+    let (rc, blob_rev2) = call_wasm(snapshot_seal, &seal_req([3; 12], b"rev2"));
+    assert_eq!(rc, 0);
+    let (rc, anchor_bytes) = call_wasm(snapshot_latch_anchor, &[]);
+    assert_eq!(rc, 0);
+    assert_eq!(anchor_bytes.len(), 64);
+
+    // Clear session and restore via `session_restore`: module-level latch still refuses rev 1!
+    assert_eq!(call_wasm(chan_clear, &[]).0, 0);
+    assert_eq!(call_wasm(session_restore, &pack(&[&prf, &epoch.to_le_bytes(), &pk, &wrapped])).0, 0);
+    assert_eq!(call_wasm(chan_sign_state, &sign_req(&ch_b, 7, 30)).0, 1, "signing blocked before anchored snapshot opens");
+    assert_eq!(call_wasm(snapshot_open, &pack(&[&blob_rev1])).0, 1, "stale rev1 rejected on first snapshot_open");
+    assert_eq!(call_wasm(snapshot_open, &pack(&[&blob_rev2])).0, 0, "rev2 accepted");
+
+    // Also test explicit `session_restore_anchored` with the 64-byte external anchor!
+    assert_eq!(call_wasm(chan_clear, &[]).0, 0);
+    assert_eq!(
+        call_wasm(
+            session_restore_anchored,
+            &pack(&[&prf, &epoch.to_le_bytes(), &pk, &wrapped, &anchor_bytes]),
+        )
+        .0,
+        0
+    );
+    assert_eq!(call_wasm(snapshot_open, &pack(&[&blob_rev1])).0, 1, "stale rev1 rejected under external anchor");
+    assert_eq!(call_wasm(snapshot_open, &pack(&[&blob_rev2])).0, 0, "rev2 accepted under external anchor");
+    assert_eq!(call_wasm(chan_sign_tracked, &sign_req(&ch_b, 7, 30)).0, 0);
+    let _ = call_wasm(chan_clear, &[]);
+}
+
+#[test]
+fn unlinkable_drgdel02_bundles_verify_share_zero_commitment_bytes_and_reject_tampering() {
     let p256_sk = P256SigningKey::from_slice(&[7u8; 32]).unwrap();
     let point = p256_sk.verifying_key().to_sec1_point(false);
     let xy: [u8; 64] = point.as_bytes()[1..].try_into().unwrap();
-    let blind = [9u8; 32];
-    let reg = register(&pack(&[&xy[..32], &xy[32..], &blind])).unwrap();
-    let commitment: [u8; 32] = reg[77..].try_into().unwrap();
-
+    let root_salt = [0x99u8; 32];
     let rp_id = "localhost";
     let origin = "http://localhost:8080";
-    let cdj = format!(
-        "{{\"type\":\"webauthn.get\",\"challenge\":\"{}\",\"origin\":\"{origin}\",\"crossOrigin\":false}}",
-        b64url(&challenge)
-    )
-    .into_bytes();
-    let mut auth_data = Sha256::digest(rp_id).to_vec();
-    auth_data.extend_from_slice(&[0x05, 0, 0, 0, 1]);
-    let digest = Sha256::digest([auth_data.as_slice(), &Sha256::digest(&cdj)].concat());
-    let der_sig: P256Sig = p256_sk.sign_prehash(&digest).unwrap();
 
-    let proof = prove(&pack(&[
+    let build_bundle = |seed: [u8; 32], epoch: u64, scope: ChannelDelegationScope, attach_voucher: bool| {
+        let mut sess = Session::new(epoch, seed);
+        sess.open(&[0x77; 32], [5; 12]);
+        let pk_chan = sess.public();
+        let challenge = sess.challenge(&scope);
+
+        let derived = derive_channel_commitment_req(&pack(&[
+            &xy[..32],
+            &xy[32..],
+            &root_salt,
+            &pk_chan,
+            &epoch.to_le_bytes(),
+            &scope.channel_id,
+            &scope.spend_cap.to_le_bytes(),
+            &scope.expiry_epoch.to_le_bytes(),
+        ]))
+        .unwrap();
+        let commitment_blind: [u8; 32] = derived[..32].try_into().unwrap();
+        let commitment: [u8; 32] = derived[32..64].try_into().unwrap();
+
+        let cdj = format!(
+            "{{\"type\":\"webauthn.get\",\"challenge\":\"{}\",\"origin\":\"{origin}\",\"crossOrigin\":false}}",
+            b64url(&challenge)
+        )
+        .into_bytes();
+        let mut auth_data = Sha256::digest(rp_id).to_vec();
+        auth_data.extend_from_slice(&[0x05, 0, 0, 0, 1]);
+        let digest = Sha256::digest([auth_data.as_slice(), &Sha256::digest(&cdj)].concat());
+        let der_sig: P256Sig = p256_sk.sign_prehash(&digest).unwrap();
+
+        let proof = prove(&pack(&[
+            &[0],
+            rp_id.as_bytes(),
+            origin.as_bytes(),
+            &challenge,
+            &xy,
+            &auth_data,
+            &cdj,
+            der_sig.to_der().as_bytes(),
+            &[seed[0]; 32],
+            &commitment_blind,
+            &[1],
+            &0u32.to_le_bytes(),
+        ]))
+        .expect("prove delegation");
+
+        let (v_msg, v_sig): (Vec<u8>, Vec<u8>) = if attach_voucher {
+            let (m, s) = sess
+                .sign_tracked_state(&scope.channel_id, 3, 7_500, &[0xCD; 32], &[0xEF; 32])
+                .unwrap();
+            (m.to_vec(), s.to_vec())
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        let raw = pack_delegation_bundle(&pack(&[
+            &[0],
+            rp_id.as_bytes(),
+            origin.as_bytes(),
+            &commitment,
+            &[1],
+            &0u32.to_le_bytes(),
+            &(cdj.len() as u32).to_le_bytes(),
+            &pk_chan,
+            &epoch.to_le_bytes(),
+            &scope.channel_id,
+            &scope.spend_cap.to_le_bytes(),
+            &scope.expiry_epoch.to_le_bytes(),
+            &proof,
+            &v_msg,
+            &v_sig,
+        ]))
+        .expect("pack DRGDEL02");
+        (raw, commitment_blind, commitment, pk_chan, cdj.len(), proof, v_msg, v_sig)
+    };
+
+    let scope_a = ChannelDelegationScope {
+        channel_id: [0xAB; 32],
+        spend_cap: 10_000,
+        expiry_epoch: 50,
+    };
+    let scope_b = ChannelDelegationScope {
+        channel_id: [0xBC; 32],
+        spend_cap: 20_000,
+        expiry_epoch: 50,
+    };
+
+    let (bundle_a, blind_a, commit_a, pk_a, cdj_len_a, proof_a, v_msg_a, v_sig_a) =
+        build_bundle([0x33; 32], 42, scope_a, true);
+    let (bundle_b, blind_b, commit_b, pk_b, _, _, _, _) =
+        build_bundle([0x34; 32], 42, scope_b, false);
+
+    assert_eq!(&bundle_a[..8], b"DRGDEL02");
+    assert_eq!(&bundle_b[..8], b"DRGDEL02");
+    assert!(verify_delegation_bundle(&pack(&[&bundle_a])).unwrap().is_ok());
+    assert!(verify_delegation_bundle(&pack(&[&bundle_b])).unwrap().is_ok());
+
+    // Unlinkability: two channels from the SAME TouchID passkey carry completely independent
+    // key_commitments and share zero secret bytes on the wire!
+    assert_ne!(commit_a, commit_b);
+    assert_ne!(blind_a, blind_b);
+    assert_ne!(pk_a, pk_b);
+    for secret in [&xy[..32], &xy[32..], &blind_a[..], &root_salt[..]] {
+        assert!(!bundle_a.windows(secret.len()).any(|w| w == secret));
+    }
+
+    // Splicing epoch, channel_id, spend_cap, or expiry_epoch -> rejected!
+    let mut parsed = DelegationBundle::from_bytes(&bundle_a).unwrap();
+    parsed.epoch = 43;
+    assert!(verify_delegation_bundle(&pack(&[&parsed.to_bytes()])).unwrap().is_err());
+
+    let mut parsed = DelegationBundle::from_bytes(&bundle_a).unwrap();
+    parsed.scope.spend_cap = 10_001;
+    assert!(verify_delegation_bundle(&pack(&[&parsed.to_bytes()])).unwrap().is_err());
+
+    let mut parsed = DelegationBundle::from_bytes(&bundle_a).unwrap();
+    parsed.scope.expiry_epoch = 51;
+    assert!(verify_delegation_bundle(&pack(&[&parsed.to_bytes()])).unwrap().is_err());
+
+    // Splicing another channel_id (even without voucher) -> rejected!
+    let spliced_channel = pack_delegation_bundle(&pack(&[
         &[0],
         rp_id.as_bytes(),
         origin.as_bytes(),
-        &challenge,
-        &xy,
-        &auth_data,
-        &cdj,
-        der_sig.to_der().as_bytes(),
-        &[4u8; 32],
-        &blind,
-        &[0],
+        &commit_a,
+        &[1],
         &0u32.to_le_bytes(),
-    ]))
-    .expect("prove delegation");
-
-    let (v_msg, v_sig) = sess.sign_tracked_state(&[0xAB; 32], 3, 7_500, &[0xCD; 32], &[0xEF; 32]).unwrap();
-    let bundle = pack_delegation_bundle(&pack(&[
-        &[0],
-        rp_id.as_bytes(),
-        origin.as_bytes(),
-        &commitment,
-        &[0],
-        &0u32.to_le_bytes(),
-        &(cdj.len() as u32).to_le_bytes(),
-        &pk_chan,
+        &(cdj_len_a as u32).to_le_bytes(),
+        &pk_a,
         &42u64.to_le_bytes(),
-        &proof,
-        &v_msg,
-        &v_sig,
-    ]))
-    .expect("pack DRGDEL01");
-    assert_eq!(&bundle[..8], b"DRGDEL01");
-    assert!(verify_delegation_bundle(&pack(&[&bundle])).unwrap().is_ok());
-
-    // Splicing another epoch (43 instead of 42) changes the recomputed delegation challenge -> rejected!
-    let spliced_epoch = pack_delegation_bundle(&pack(&[
-        &[0],
-        rp_id.as_bytes(),
-        origin.as_bytes(),
-        &commitment,
-        &[0],
-        &0u32.to_le_bytes(),
-        &(cdj.len() as u32).to_le_bytes(),
-        &pk_chan,
-        &43u64.to_le_bytes(),
-        &proof,
-        &v_msg,
-        &v_sig,
+        &scope_b.channel_id,
+        &scope_a.spend_cap.to_le_bytes(),
+        &scope_a.expiry_epoch.to_le_bytes(),
+        &proof_a,
+        &[],
+        &[],
     ]))
     .unwrap();
-    assert!(verify_delegation_bundle(&pack(&[&spliced_epoch])).unwrap().is_err());
+    assert!(verify_delegation_bundle(&pack(&[&spliced_channel])).unwrap().is_err());
+
+    // Voucher whose cum_fee exceeds scope.spend_cap is rejected at pack time!
+    let over_cap = pack_delegation_bundle(&pack(&[
+        &[0],
+        rp_id.as_bytes(),
+        origin.as_bytes(),
+        &commit_a,
+        &[1],
+        &0u32.to_le_bytes(),
+        &(cdj_len_a as u32).to_le_bytes(),
+        &pk_a,
+        &42u64.to_le_bytes(),
+        &scope_a.channel_id,
+        &7_499u64.to_le_bytes(),
+        &scope_a.expiry_epoch.to_le_bytes(),
+        &proof_a,
+        &v_msg_a,
+        &v_sig_a,
+    ]));
+    assert!(over_cap.is_err());
 
     // Flipping 1 bit in the attached Ed25519 voucher signature -> rejected!
-    let mut bad_sig_bundle = bundle.clone();
+    let mut bad_sig_bundle = bundle_a.clone();
     *bad_sig_bundle.last_mut().unwrap() ^= 1;
     assert!(verify_delegation_bundle(&pack(&[&bad_sig_bundle])).unwrap().is_err());
 }

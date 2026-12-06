@@ -175,6 +175,33 @@ pub mod hexser {
     }
 }
 
+/// serde adapter: `Option<[u8; N]>` as optional lowercase hex.
+pub mod hexser_opt {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer, const N: usize>(
+        v: &Option<[u8; N]>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        match v {
+            Some(bytes) => s.serialize_str(&hex::encode(bytes)),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>, const N: usize>(
+        d: D,
+    ) -> Result<Option<[u8; N]>, D::Error> {
+        let opt = Option::<String>::deserialize(d)?;
+        opt.map(|s| {
+            let mut out = [0u8; N];
+            hex::decode_to_slice(s.as_bytes(), &mut out).map_err(serde::de::Error::custom)?;
+            Ok(out)
+        })
+        .transpose()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
