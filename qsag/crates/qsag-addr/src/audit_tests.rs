@@ -5,7 +5,7 @@ fn envelope(suite: WitnessSuiteTag) -> HybridPinnedEnvelope {
     let spec = HybridSuiteSpec::for_suite(suite).unwrap();
     let mut pk = vec![2; spec.classical.public_key_len()];
     pk[0] = 2;
-    let mut sig = vec![0; 64];
+    let mut sig = vec![0; spec.classical.signature_len()];
     sig[31] = 1;
     sig[32] = 1;
     sig[63] = 1;
@@ -20,9 +20,10 @@ fn envelope(suite: WitnessSuiteTag) -> HybridPinnedEnvelope {
     .unwrap()
 }
 
-const SUITES: [WitnessSuiteTag; 2] = [
+const SUITES: [WitnessSuiteTag; 3] = [
     WitnessSuiteTag::HybridSecp256k1MlDsa44,
     WitnessSuiteTag::HybridEd25519MlDsa65,
+    WitnessSuiteTag::HybridEd448MlDsa87,
 ];
 
 #[test]
@@ -121,7 +122,9 @@ fn wire_rejects_every_truncation_length_mutation_and_algorithm_swap() {
             offset += 4 + len;
         }
         for offset in [18, 20, 22] {
-            for tag in [0, 1, 2, 0x0101, 0x0102, 0x0501, 0x0502, 0xffffu16] {
+            for tag in [
+                0, 1, 2, 3, 0x0101, 0x0102, 0x0103, 0x0501, 0x0502, 0x0503, 0xffffu16,
+            ] {
                 if wire[offset..offset + 2] == tag.to_be_bytes() {
                     continue;
                 }
@@ -282,6 +285,7 @@ fn canonical_intent_128_aligns_suite_tags_and_enforces_identity_kind_consistency
         WitnessSuiteTag::PiHdCommitInventory,
         WitnessSuiteTag::HybridSecp256k1MlDsa44,
         WitnessSuiteTag::HybridEd25519MlDsa65,
+        WitnessSuiteTag::HybridEd448MlDsa87,
         WitnessSuiteTag::PolicyPredicateScript,
     ];
     let all_kinds = [
@@ -327,6 +331,7 @@ fn canonical_intent_128_aligns_suite_tags_and_enforces_identity_kind_consistency
     // Verify hybrid suite codes never invert 0x0501 / 0x0502.
     assert_eq!(IntentSuiteTag::HybridSecp256k1MlDsa44 as u16, 0x0501);
     assert_eq!(IntentSuiteTag::HybridEd25519MlDsa65 as u16, 0x0502);
+    assert_eq!(IntentSuiteTag::HybridEd448MlDsa87 as u16, 0x0503);
     assert_eq!(IntentIdentityKind::SingleOrThreshold as u8, 0x01);
     assert_eq!(IntentIdentityKind::HybridConjunctive as u8, 0x02);
     assert_eq!(IntentIdentityKind::ScriptPredicate as u8, 0x03);
