@@ -16,11 +16,13 @@
 //!   secret share. Every online broadcast opens **strictly uniformly masked values** (`x + r mod p`).
 
 use serde::{Deserialize, Serialize};
+pub use share_fountain::{
+    m61_add, m61_add as add61, m61_dot, m61_from_i128, m61_from_i128 as to_m61, m61_from_i64, m61_inv, m61_mul,
+    m61_mul as mul61, m61_neg, m61_reduce128, m61_sub, m61_sub as sub61, m61_to_signed, m61_to_signed as from_m61, M61,
+};
 use std::fmt;
 use zeroize::Zeroize;
 
-/// Mersenne-61 prime modulus `p = 2^61 - 1`.
-pub const M61: u64 = (1u64 << 61) - 1;
 /// Half-modulus threshold for centered signed representation in `[-2^60 + 1, 2^60 - 1]`.
 pub const M61_HALF: u64 = M61 / 2;
 /// Public signed-to-unsigned offset `2^58` ensuring `x + SIGNED_OFFSET in [0, 2^59)` for all `x in [-2^58, 2^58)`.
@@ -244,51 +246,10 @@ impl DetRng {
     }
 }
 
-#[inline(always)]
-pub fn add61(a: u64, b: u64) -> u64 {
-    let s = a + b;
-    if s >= M61 { s - M61 } else { s }
-}
-
-#[inline(always)]
-pub fn sub61(a: u64, b: u64) -> u64 {
-    if a >= b { a - b } else { a + M61 - b }
-}
-
-#[inline(always)]
-pub fn mul61(a: u64, b: u64) -> u64 {
-    let p = (a as u128) * (b as u128);
-    let lo = (p as u64) & M61;
-    let hi = (p >> 61) as u64;
-    let mut s = lo + hi;
-    if s >= M61 {
-        s -= M61;
-    }
-    if s >= M61 {
-        s -= M61;
-    }
-    s
-}
-
-#[inline(always)]
-pub fn to_m61(v: i128) -> u64 {
-    let r = v.rem_euclid(M61 as i128) as u64;
-    if r == M61 { 0 } else { r }
-}
-
-#[inline(always)]
-pub fn from_m61(v: u64) -> i64 {
-    if v > M61_HALF {
-        -((M61 - v) as i64)
-    } else {
-        v as i64
-    }
-}
-
-/// Quantize a real scalar to canonical `M61` at scale `2^frac`.
+/// Quantize a real scalar to canonical `M61` at scale `2^frac` via `share-fountain`'s canonical `m61_from_i128`.
 #[inline]
 pub fn quant_m61(v: f64, frac: u32) -> u64 {
-    to_m61((v * (1u64 << frac) as f64).round() as i128)
+    m61_from_i128((v * (1u64 << frac) as f64).round() as i128)
 }
 
 /// 3-party additive secret share over `F_{M61}` (`sum_p s[p] mod M61 == secret`).
@@ -336,7 +297,7 @@ impl OfflineDealer {
         debug_assert!(v < M61);
         let s0 = self.rng.m61();
         let s1 = self.rng.m61();
-        let s2 = sub61(sub61(v, s0), s1);
+        let s2 = m61_sub(m61_sub(v, s0), s1);
         Sh3([s0, s1, s2])
     }
 
@@ -357,7 +318,7 @@ impl OfflineDealer {
         let rb = self.rng.m61();
         let a = self.deal_u64(ra);
         let b = self.deal_u64(rb);
-        let c = self.deal_u64(mul61(ra, rb));
+        let c = self.deal_u64(m61_mul(ra, rb));
         (a, b, c)
     }
 
@@ -386,7 +347,7 @@ impl OfflineDealer {
                 for p in 0..k {
                     let ra = if a.transposed { pa.pad[p * pa.cols + i] } else { pa.pad[i * pa.cols + p] };
                     let rb = if b.transposed { pb.pad[j * pb.cols + p] } else { pb.pad[p * pb.cols + j] };
-                    c_pad = add61(c_pad, mul61(ra, rb));
+                    c_pad = m61_add(c_pad, m61_mul(ra, rb));
                 }
                 c_vals.push(c_pad);
             }
@@ -535,7 +496,7 @@ impl MpcCtx {
     pub fn share_int(&mut self, v: i128) -> Sh3 {
         let s0 = self.rng.m61();
         let s1 = self.rng.m61();
-        let s2 = sub61(sub61(to_m61(v), s0), s1);
+        let s2 = m61_sub(m61_sub(m61_from_i128(v), s0), s1);
         Sh3([s0, s1, s2])
     }
 
@@ -549,13 +510,13 @@ impl MpcCtx {
     /// Client-boundary reconstruction of a canonical `M61` field element (NEVER called on secrets inside MPC protocols!).
     #[inline]
     pub fn open_u64(&self, s: Sh3) -> u64 {
-        add61(add61(s.0[0], s.0[1]), s.0[2])
+        m61_add(m61_add(s.0[0], s.0[1]), s.0[2])
     }
 
     /// Client-boundary reconstruction of a centered signed integer (for final output / test verification only).
     #[inline]
     pub fn open_raw(&self, s: Sh3) -> i64 {
-        from_m61(self.open_u64(s))
+        m61_to_signed(self.open_u64(s))
     }
 
     /// Client-boundary reconstruction of a real scalar at `2^frac` (for final output / test verification only).
@@ -568,32 +529,32 @@ impl MpcCtx {
     /// uniform one-time pad over `F_{M61}`. Information-theoretically independent of `x`.
     #[inline(always)]
     pub(crate) fn open_masked_uniform(&self, masked_sh: Sh3) -> u64 {
-        add61(add61(masked_sh.0[0], masked_sh.0[1]), masked_sh.0[2])
+        m61_add(m61_add(masked_sh.0[0], masked_sh.0[1]), masked_sh.0[2])
     }
 
     #[inline(always)]
     pub fn add(a: Sh3, b: Sh3) -> Sh3 {
-        Sh3([add61(a.0[0], b.0[0]), add61(a.0[1], b.0[1]), add61(a.0[2], b.0[2])])
+        Sh3([m61_add(a.0[0], b.0[0]), m61_add(a.0[1], b.0[1]), m61_add(a.0[2], b.0[2])])
     }
 
     #[inline(always)]
     pub fn sub(a: Sh3, b: Sh3) -> Sh3 {
-        Sh3([sub61(a.0[0], b.0[0]), sub61(a.0[1], b.0[1]), sub61(a.0[2], b.0[2])])
+        Sh3([m61_sub(a.0[0], b.0[0]), m61_sub(a.0[1], b.0[1]), m61_sub(a.0[2], b.0[2])])
     }
 
     #[inline(always)]
     pub fn neg(a: Sh3) -> Sh3 {
-        Sh3([sub61(0, a.0[0]), sub61(0, a.0[1]), sub61(0, a.0[2])])
+        Sh3([m61_neg(a.0[0]), m61_neg(a.0[1]), m61_neg(a.0[2])])
     }
 
     #[inline(always)]
     pub fn mul_pub(a: Sh3, c: u64) -> Sh3 {
-        Sh3([mul61(a.0[0], c), mul61(a.0[1], c), mul61(a.0[2], c)])
+        Sh3([m61_mul(a.0[0], c), m61_mul(a.0[1], c), m61_mul(a.0[2], c)])
     }
 
     #[inline(always)]
     pub fn add_pub(a: Sh3, c: u64) -> Sh3 {
-        Sh3([add61(a.0[0], c), a.0[1], a.0[2]])
+        Sh3([m61_add(a.0[0], c), a.0[1], a.0[2]])
     }
 
     /// Share of a public constant `c` (`[c, 0, 0]` — zero communication).
@@ -610,7 +571,7 @@ impl MpcCtx {
         let d = self.open_masked_uniform(Self::sub(x, a));
         let e = self.open_masked_uniform(Self::sub(y, b));
         let mut z = Self::add(Self::add(c, Self::mul_pub(b, d)), Self::mul_pub(a, e));
-        z.0[0] = add61(z.0[0], mul61(d, e));
+        z.0[0] = m61_add(z.0[0], m61_mul(d, e));
         self.stats.beaver_mults += 1;
         self.stats.rounds += 1;
         self.stats.comm_bytes_per_party += 16;
@@ -660,7 +621,7 @@ impl MpcCtx {
 
         // 2. Online: add public signed offset + round-half-up bias, mask with [r], open ONLY uniform c!
         let half = 1u64 << (shift - 1);
-        let x_off = Self::add_pub(x, add61(SIGNED_OFFSET, half));
+        let x_off = Self::add_pub(x, m61_add(SIGNED_OFFSET, half));
         let c = self.open_masked_uniform(Self::add(x_off, r_sh));
 
         // 3. Exact Mersenne wrap bit w = r_60 * (1 - c_60) (0 mults!).
@@ -793,9 +754,9 @@ impl MpcCtx {
                     let db = b.opened[p * n + j];
                     acc = Self::add(acc, Self::mul_pub(b.mask_share[p * n + j], da));
                     acc = Self::add(acc, Self::mul_pub(a.mask_share[i * k + p], db));
-                    dd = add61(dd, mul61(da, db));
+                    dd = m61_add(dd, m61_mul(da, db));
                 }
-                acc.0[0] = add61(acc.0[0], dd);
+                acc.0[0] = m61_add(acc.0[0], dd);
                 out[i * n + j] = self.trunc(acc, shift);
             }
         }

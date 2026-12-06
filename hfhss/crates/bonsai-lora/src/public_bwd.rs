@@ -16,17 +16,34 @@
 //!   planes with collision-free BLAKE3 `A_r` domain separation, verifies `(b_star, m_mask, a1, a2)` via
 //!   `DirectStreamSketch` 2-probe `F_{Q_STREAM}` adjoint + exact `(a1, a2)` public Horner checks strictly
 //!   before reading `secret_hat_shares`, and recovers `[y_q]` via **oblivious `Q_STREAM -> M61` MPC phase
-//!   rounding** (`convert_q_stream_to_m61` + `ctx.trunc`, zero smudge noise, zero phase/mask opening!).
+//!   rounding** (`convert_q_stream_to_m61` + `ctx.trunc`, zero smudge noise, zero phase/mask opening!);
+//! - [`PackedFountainTrainBackend`]: connects forward & backward public-transpose `PTQ1_0` (`g128` +
+//!   Hadamard `H_512`/`H_1024`) projections directly to `share-fountain`'s `N`-holder `PssContext`
+//!   (`MuQuotientScrape` `DRG-SCRAPE-FS-v1` Fiat-Shamir verification & Berlekamp-Welch Byzantine liar blame),
+//!   `RegimeBSessionMaterial::build_fused_packed_query` (with mandatory `[[0]]_{2d}` degree-blinding and fused
+//!   algebraic Hadamard `L(x) = H_block(signs * x)` on forward passes), 58-bit Proth `Q_STREAM`
+//!   `StreamServerLayer` + `DirectStreamSketch` pre-decrypt verification (`sk_reads == 0` on tamper), and
+//!   `BfvWrapLiftParams` (`Q_STREAM -> M61`) with oblivious multi-plane balanced-radix slicing and masked
+//!   `Sh3 <-> N-holder PSS` share conversions (`0` cleartext openings of `x` or `y`).
 
-use crate::m61::{quant_m61, to_m61, DetRng, MpcCtx, Sh3};
+use crate::m61::{m61_add, m61_from_i128, m61_sub, quant_m61, to_m61, DetRng, MpcCtx, Sh3, M61};
 use bonsai_model::hadamard::signed_fwht_f64;
+use dark_pouw::bonsai_ternary_pouw::IntWeight;
 use dark_pouw::stream_reinspire::{
-    expand_ksk_a, tau, StreamParams, Q_STREAM, STREAM_CBD_ETA, STREAM_PROTH_MAX_DELTA_BITS, STREAM_Q_BITS,
-    STREAM_Q_FOLD,
+    expand_a_block, expand_ksk_a, tau, DirectStreamSketch, StreamMaskPublic, StreamParams, StreamQuery,
+    StreamServerLayer, Q_STREAM, STREAM_CBD_ETA, STREAM_PROTH_MAX_DELTA_BITS, STREAM_Q_BITS, STREAM_Q_FOLD,
 };
-use dark_pouw::xof::Digest;
+use dark_pouw::xof::{Digest, SeedSource};
 use dragons_breath_core::field::{centered as center31, lift as lift31, P as M31};
 use serde::{Deserialize, Serialize};
+use share_fountain::packed_pss::mod_to_signed;
+use share_fountain::stream_bridge::{add_qstream, mul_qstream, sub_qstream};
+pub use share_fountain::WorkerFaultInjection;
+use share_fountain::{
+    extract_verified_double_sharings, BfvWrapLiftParams, Degree2dZeroMask, FountainRng, MuQuotientScrape, ProthNtt,
+    PssContext, RegimeBSessionMaterial,
+};
+use std::collections::HashMap;
 use zeroize::Zeroize;
 
 /// Exclusive signed integer bound for single-limb `M31` (`|y| < 2^30`, exact symmetric `[-2^30 + 1, 2^30 - 1]`).
@@ -302,14 +319,22 @@ impl PublicTernaryProj {
     ) -> Result<Vec<Sh3>, String> {
         assert_eq!(x.len(), b * self.cols);
         let (frot, adj) = hadamard_frot_and_adj(self.hadamard_block);
-        let mut xr = x.to_vec();
-        for r in 0..b {
-            signed_fwht_sh3(&mut xr[r * self.cols..(r + 1) * self.cols], &self.signs, self.hadamard_block, true);
-        }
-        // Purely public magnitude envelope of rotated activations: frac + frot + 4 bits (generous 4-sigma outlier margin, 0 secret leakage!).
-        let pub_mag_bits = frac + frot + 4;
+        // Purely public magnitude envelope of unrotated activations: frac + 4 bits (generous 4-sigma outlier margin, 0 secret leakage!).
+        let pub_mag_bits_unrotated = frac + 4;
         let w_fwd = self.int_matrix_fwd();
-        let raw = backend.public_gemm_m61(self.tag << 1, &xr, &w_fwd, b, self.cols, self.rows, ctx, frac, pub_mag_bits)?;
+        let raw = backend.public_hadamard_fwd_gemm_m61(
+            self.tag << 1,
+            x,
+            &self.signs,
+            self.hadamard_block,
+            &w_fwd,
+            b,
+            self.cols,
+            self.rows,
+            ctx,
+            frac,
+            pub_mag_bits_unrotated,
+        )?;
         let max_c = self.row_means.iter().map(|m| (m * adj).abs()).fold(0.0f64, f64::max);
         let sf = choose_public_scale_frac(max_c, frac);
         let mq: Vec<u64> = self.row_means.iter().map(|&m| quant_m61(m * adj, sf)).collect();
@@ -408,10 +433,6 @@ pub fn stacked_pair_fwd_m61<B: PublicGemmTrainBackend>(
     let nb = b_proj.rows;
     let n_tot = na + nb;
     let (frot, adj) = hadamard_frot_and_adj(a.hadamard_block);
-    let mut xr = x.to_vec();
-    for r in 0..b {
-        signed_fwht_sh3(&mut xr[r * k..(r + 1) * k], &a.signs, a.hadamard_block, true);
-    }
     let wa = a.int_matrix_fwd();
     let wb = b_proj.int_matrix_fwd();
     let mut w_stack = vec![0i32; k * n_tot];
@@ -420,8 +441,20 @@ pub fn stacked_pair_fwd_m61<B: PublicGemmTrainBackend>(
         w_stack[c * n_tot + na..(c + 1) * n_tot].copy_from_slice(&wb[c * nb..(c + 1) * nb]);
     }
     let stack_tag = (a.tag.wrapping_mul(0x9E37_79B9) ^ b_proj.tag) << 1;
-    let pub_mag_bits = frac + frot + 4;
-    let raw = backend.public_gemm_m61(stack_tag, &xr, &w_stack, b, k, n_tot, ctx, frac, pub_mag_bits)?;
+    let pub_mag_bits_unrotated = frac + 4;
+    let raw = backend.public_hadamard_fwd_gemm_m61(
+        stack_tag,
+        x,
+        &a.signs,
+        a.hadamard_block,
+        &w_stack,
+        b,
+        k,
+        n_tot,
+        ctx,
+        frac,
+        pub_mag_bits_unrotated,
+    )?;
     let max_a = a.row_means.iter().map(|m| (m * adj).abs()).fold(0.0f64, f64::max);
     let max_b = b_proj.row_means.iter().map(|m| (m * adj).abs()).fold(0.0f64, f64::max);
     let sfa = choose_public_scale_frac(max_a, frac);
@@ -541,10 +574,6 @@ pub fn stacked_triple_fwd_m61<B: PublicGemmTrainBackend>(
     let (na, nb, nc) = (a.rows, b_proj.rows, c_proj.rows);
     let n_tot = na + nb + nc;
     let (frot, adj) = hadamard_frot_and_adj(a.hadamard_block);
-    let mut xr = x.to_vec();
-    for r in 0..b {
-        signed_fwht_sh3(&mut xr[r * k..(r + 1) * k], &a.signs, a.hadamard_block, true);
-    }
     let (wa, wb, wc) = (a.int_matrix_fwd(), b_proj.int_matrix_fwd(), c_proj.int_matrix_fwd());
     let mut w_stack = vec![0i32; k * n_tot];
     for c in 0..k {
@@ -553,8 +582,20 @@ pub fn stacked_triple_fwd_m61<B: PublicGemmTrainBackend>(
         w_stack[c * n_tot + na + nb..(c + 1) * n_tot].copy_from_slice(&wc[c * nc..(c + 1) * nc]);
     }
     let stack_tag = (a.tag.wrapping_mul(31) ^ b_proj.tag.wrapping_mul(17) ^ c_proj.tag) << 1;
-    let pub_mag_bits = frac + frot + 4;
-    let raw = backend.public_gemm_m61(stack_tag, &xr, &w_stack, b, k, n_tot, ctx, frac, pub_mag_bits)?;
+    let pub_mag_bits_unrotated = frac + 4;
+    let raw = backend.public_hadamard_fwd_gemm_m61(
+        stack_tag,
+        x,
+        &a.signs,
+        a.hadamard_block,
+        &w_stack,
+        b,
+        k,
+        n_tot,
+        ctx,
+        frac,
+        pub_mag_bits_unrotated,
+    )?;
     let max_a = a.row_means.iter().map(|m| (m * adj).abs()).fold(0.0f64, f64::max);
     let max_b = b_proj.row_means.iter().map(|m| (m * adj).abs()).fold(0.0f64, f64::max);
     let max_c = c_proj.row_means.iter().map(|m| (m * adj).abs()).fold(0.0f64, f64::max);
@@ -785,6 +826,34 @@ pub trait PublicGemmTrainBackend {
         frac: u32,
         pub_mag_bits: u32,
     ) -> Result<Vec<Sh3>, String>;
+
+    /// Forward Hadamard-rotated public GEMM `H_block(signs * X) * W_int`.
+    ///
+    /// Default implementation applies local 0-round `signed_fwht_sh3` on `M61` shares before delegating to
+    /// [`Self::public_gemm_m61`]. Backends with fused algebraic Hadamard query packing (such as
+    /// [`PackedFountainTrainBackend`] via `RegimeBSessionMaterial`) override this to fuse
+    /// `L(x) = H_block(signs * x)` directly inside `build_fused_packed_query` + `gpu_unpack_fused_query`.
+    fn public_hadamard_fwd_gemm_m61(
+        &mut self,
+        tag: u64,
+        x_sh: &[Sh3],
+        signs: &[i8],
+        hadamard_block: usize,
+        w_int: &[i32],
+        b: usize,
+        k: usize,
+        n: usize,
+        ctx: &mut MpcCtx,
+        frac: u32,
+        pub_mag_bits_unrotated: u32,
+    ) -> Result<Vec<Sh3>, String> {
+        let mut xr = x_sh.to_vec();
+        for r in 0..b {
+            signed_fwht_sh3(&mut xr[r * k..(r + 1) * k], signs, hadamard_block, true);
+        }
+        let (frot, _) = hadamard_frot_and_adj(hadamard_block);
+        self.public_gemm_m61(tag, &xr, w_int, b, k, n, ctx, frac, pub_mag_bits_unrotated + frot)
+    }
 
     fn stats(&self) -> &PublicBackendStats;
 }
@@ -2598,6 +2667,1135 @@ impl PublicGemmTrainBackend for SingleKskMultiAStreamTrainBackend {
         self.stats.calls += 1;
         self.stats.total_rows += b as u64;
         Ok(out)
+    }
+
+    fn stats(&self) -> &PublicBackendStats {
+        &self.stats
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Backend 4: PackedFountainTrainBackend (N-Holder Packed Shamir + Regime B Fused Packed StreamReinsPIRe)
+// ---------------------------------------------------------------------------------------------------------
+
+/// Configuration for [`PackedFountainTrainBackend`] unifying `bonsai-lora`'s forward & backward
+/// public-transpose `PTQ1_0` (`g128` + Hadamard `H_512`/`H_1024`) projections onto `share-fountain`'s
+/// `N`-holder Packed Shamir (`PssContext`, `MuQuotientScrape` `DRG-SCRAPE-FS-v1`, Berlekamp-Welch) and
+/// Regime B 58-bit Proth `Q_STREAM` `RegimeBSessionMaterial` + `StreamServerLayer` + `DirectStreamSketch` +
+/// `BfvWrapLiftParams` (`Q_STREAM -> M61`).
+#[derive(Clone, Debug)]
+pub struct PackedFountainConfig {
+    /// 58-bit Proth `Q_STREAM` `StreamReinsPIRe` ring & gadget parameters.
+    pub stream_params: StreamParams,
+    /// Total `N`-holder packed Shamir committee size (`2 * d + 2 <= N`, where `d = t_priv + l_pack - 1`).
+    pub n_holders: usize,
+    /// Packed Shamir slot count `l` (power of 2, `1 <= l <= stream_params.n`).
+    pub l_pack: usize,
+    /// Packed Shamir privacy threshold `t`.
+    pub t_priv: usize,
+    /// 256-bit CSPRNG session key (drawn from OS entropy in `Default::default()`).
+    pub session_key: [u8; 32],
+    /// Simulated straggler/dropout holders omitted from Rotating-King arrivals (`0` = all `N` respond).
+    pub shamir_dropouts: usize,
+    /// Simulated Byzantine Shamir liars injected right inside fastest-`(deg + 1)` arrivals when active.
+    pub shamir_liars: usize,
+    /// Inject `shamir_liars` every `shamir_liar_stride` Rotating-King openings (`0` = disabled, `1` = every opening).
+    pub shamir_liar_stride: usize,
+}
+
+impl Default for PackedFountainConfig {
+    fn default() -> Self {
+        let mut session_key = [0u8; 32];
+        getrandom::getrandom(&mut session_key).expect("OS CSPRNG getrandom failed for PackedFountainConfig");
+        Self {
+            stream_params: StreamParams::insecure_test(64),
+            n_holders: 64,
+            l_pack: 16,
+            t_priv: 8,
+            session_key,
+            shamir_dropouts: 0,
+            shamir_liars: 0,
+            shamir_liar_stride: 0,
+        }
+    }
+}
+
+impl PackedFountainConfig {
+    /// Deterministic BLAKE3-keyed configuration for reproducible unit/integration tests.
+    pub fn deterministic_for_test(
+        seed: u64,
+        stream_params: StreamParams,
+        n_holders: usize,
+        l_pack: usize,
+        t_priv: usize,
+    ) -> Self {
+        let mut h = blake3::Hasher::new_derive_key("bonsai-lora/packed-fountain-cfg/test-seed/v1");
+        h.update(&seed.to_le_bytes());
+        let session_key = *h.finalize().as_bytes();
+        Self {
+            stream_params,
+            n_holders,
+            l_pack,
+            t_priv,
+            session_key,
+            shamir_dropouts: 0,
+            shamir_liars: 0,
+            shamir_liar_stride: 0,
+        }
+    }
+
+    /// Validate committee geometry, `Q_STREAM` compatibility, `MuQuotientScrape` dual degree, and
+    /// Berlekamp-Welch unique decoding radius across both degree-`d` and degree-`(d + l - 1)` openings.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.stream_params.executable() {
+            return Err("PackedFountainConfig requires 58-bit Proth Q_STREAM StreamParams".into());
+        }
+        if !self.l_pack.is_power_of_two() || self.l_pack == 0 || self.l_pack > self.stream_params.n {
+            return Err(format!(
+                "PackedFountainConfig l_pack={} must be power of 2 in 1..={}",
+                self.l_pack, self.stream_params.n
+            ));
+        }
+        let d = self.t_priv + self.l_pack - 1;
+        let d2 = 2 * d;
+        if d2 + 2 > self.n_holders {
+            return Err(format!(
+                "PackedFountainConfig requires 2d + 2 <= N for MuQuotientScrape & open_2d (2d+2={}, N={})",
+                d2 + 2,
+                self.n_holders
+            ));
+        }
+        if self.shamir_dropouts >= self.n_holders {
+            return Err("PackedFountainConfig shamir_dropouts >= n_holders".into());
+        }
+        let responders = self.n_holders - self.shamir_dropouts;
+        let deg_high = d + self.l_pack - 1;
+        if responders < deg_high + 1 {
+            return Err(format!(
+                "PackedFountainConfig responders={responders} < deg_high+1={}",
+                deg_high + 1
+            ));
+        }
+        let max_e_high = (responders - deg_high - 1) / 2;
+        if self.shamir_liars > max_e_high {
+            return Err(format!(
+                "PackedFountainConfig shamir_liars={} exceeds unique Berlekamp-Welch radius {max_e_high} at deg_high={deg_high} (m={responders})",
+                self.shamir_liars
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Cryptographic custody & Byzantine fault-recovery audit counters for [`PackedFountainTrainBackend`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackedFountainAudit {
+    /// Cleartext input `x` openings inside the backend (ALWAYS `0`!).
+    pub cleartext_x_openings: u64,
+    /// Cleartext output `y` openings inside the backend (ALWAYS `0`!).
+    pub cleartext_y_openings: u64,
+    /// Masked `Sh3 -> N-holder PSS M61` conversions executed.
+    pub masked_input_conversions: u64,
+    /// Masked `HighDegreeShare M61 -> Sh3` conversions executed (`Degree2dZeroMask`, Trap 2B safe).
+    pub masked_output_conversions: u64,
+    /// `DRG-SCRAPE-FS-v1` Fiat-Shamir `MuQuotientScrape` dealer double-sharing batch checks executed.
+    pub mu_quotient_scrape_checks: u64,
+    /// Malicious ceremony dealers rejected by `MuQuotientScrape` with `0` abort.
+    pub mu_quotient_malicious_dealers_rejected: u64,
+    /// Total `M61` Rotating-King openings executed via `PssContext::rotating_king_open_grief_free`.
+    pub king_openings_total: u64,
+    /// Optimistic `p50` fastest-`(deg + 1)` Rotating-King openings that passed `DRG-SCRAPE-FS-v1`.
+    pub king_optimistic_hits: u64,
+    /// Rotating-King openings where `DRG-SCRAPE-FS-v1` caught corruption and Berlekamp-Welch recovered.
+    pub bw_fallbacks: u64,
+    /// Exact Byzantine Shamir liar holder instances identified & blamed by Berlekamp-Welch.
+    pub shamir_liars_caught: u64,
+    /// Honest Shamir holders falsely blamed (ALWAYS `0`!).
+    pub shamir_honest_blamed: u64,
+    /// Fused Algebraic Packed Queries built via `RegimeBSessionMaterial::build_fused_packed_query`.
+    pub fused_queries_built: u64,
+    /// Confirms mandatory `[[0]]_{2d}` degree-blinding was enforced on every fused query.
+    pub zero_2d_blinding_enforced: bool,
+    /// Forward projections where `L(x) = H_block(signs * x)` was algebraically fused inside `RegimeBSessionMaterial`.
+    pub fused_hadamard_fwd_calls: u64,
+    /// Worker RLWE/NTT responses verified via `DirectStreamSketch` + `(a1, a2)` mask digest strictly before decryption.
+    pub rlwe_responses_verified: u64,
+    /// Packed `BfvWrapLiftParams` (`Q_STREAM -> M61`) share lifts executed.
+    pub bfv_wrap_lifts_executed: u64,
+    /// Calls that activated oblivious multi-plane balanced-radix slicing (`num_x_planes >= 2` or `num_w_planes >= 2`).
+    pub multi_plane_calls: u64,
+    /// Balanced-radix input planes used on the most recent call.
+    pub last_num_x_planes: usize,
+    /// Signed `i8` weight planes used on the most recent call.
+    pub last_num_w_planes: usize,
+    /// `BfvWrapLiftParams::proth_58b(k_msg)` parameter `k_msg` used on the most recent call.
+    pub last_k_msg: u32,
+    /// `BfvWrapLiftParams::delta` used on the most recent call.
+    pub last_delta: u64,
+    /// Exact liar holder IDs blamed on the most recent Berlekamp-Welch recovery.
+    pub last_blamed_holders: Vec<usize>,
+}
+
+struct CachedFountainLayer {
+    w_iw: IntWeight,
+    server: StreamServerLayer,
+    expected_mask: StreamMaskPublic,
+    sketch: DirectStreamSketch,
+    a_blocks_ntt: Vec<Vec<u64>>,
+    ksk_a_ntt: Vec<Vec<u64>>,
+    max_rows: usize,
+}
+
+fn hash_i8_weight_plane(tag: u64, w_plane_idx: usize, k_pad: usize, n_pad: usize, w_i8: &[i8]) -> Digest {
+    let mut h = blake3::Hasher::new();
+    h.update(b"bonsai-lora/packed-fountain/w-plane/v1");
+    h.update(&tag.to_le_bytes());
+    h.update(&(w_plane_idx as u64).to_le_bytes());
+    h.update(&(k_pad as u64).to_le_bytes());
+    h.update(&(n_pad as u64).to_le_bytes());
+    // Safety: i8 and u8 have identical layout and alignment.
+    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(w_i8.as_ptr() as *const u8, w_i8.len()) };
+    h.update(bytes);
+    *h.finalize().as_bytes()
+}
+
+/// Decompose integer weights `w_int` (`k x n`) into padded `(k_pad x n_pad)` `i8` planes (entries strictly in
+/// `[-127, 127]`, never `i8::MIN = -128` as required by `StreamLayerParams::derive`).
+fn decompose_weight_planes_i8(
+    w_int: &[i32],
+    k: usize,
+    n: usize,
+    k_pad: usize,
+    n_pad: usize,
+) -> Vec<(i128, Vec<i8>)> {
+    let mut max_abs = 0i32;
+    for &v in w_int {
+        max_abs = max_abs.max(v.saturating_abs());
+    }
+    if max_abs == 0 {
+        return Vec::new();
+    }
+    if max_abs <= 127 {
+        let mut w_i8 = vec![0i8; k_pad * n_pad];
+        for c in 0..k {
+            for j in 0..n {
+                w_i8[c * n_pad + j] = w_int[c * n + j] as i8;
+            }
+        }
+        return vec![(1i128, w_i8)];
+    }
+    // Balanced base-128 decomposition: digits in [-64, 63] (strictly inside [-127, 127]!).
+    let mut rem: Vec<i64> = vec![0i64; k_pad * n_pad];
+    for c in 0..k {
+        for j in 0..n {
+            rem[c * n_pad + j] = w_int[c * n + j] as i64;
+        }
+    }
+    let mut planes = Vec::new();
+    let mut scale = 1i128;
+    loop {
+        let mut digit_plane = vec![0i8; k_pad * n_pad];
+        let mut any_rem = false;
+        let mut any_nz = false;
+        for (dst, v) in digit_plane.iter_mut().zip(rem.iter_mut()) {
+            let hi = (*v + 64).div_euclid(128);
+            let d = *v - hi * 128;
+            debug_assert!((-64..=63).contains(&d));
+            *dst = d as i8;
+            if d != 0 {
+                any_nz = true;
+            }
+            *v = hi;
+            if hi != 0 {
+                any_rem = true;
+            }
+        }
+        if any_nz {
+            planes.push((scale, digit_plane));
+        }
+        if !any_rem {
+            break;
+        }
+        scale *= 128;
+    }
+    planes
+}
+
+fn build_int_weight_plane(name: String, w_i8: Vec<i8>, k_pad: usize, n_pad: usize) -> IntWeight {
+    let mut col_l1_max = 0u64;
+    let mut col_l2sq_max = 0u64;
+    let mut wmax = 0u32;
+    for j in 0..n_pad {
+        let mut l1 = 0u64;
+        let mut l2 = 0u64;
+        for c in 0..k_pad {
+            let av = w_i8[c * n_pad + j].unsigned_abs() as u64;
+            l1 += av;
+            l2 += av * av;
+            if av as u32 > wmax {
+                wmax = av as u32;
+            }
+        }
+        col_l1_max = col_l1_max.max(l1);
+        col_l2sq_max = col_l2sq_max.max(l2);
+    }
+    IntWeight {
+        name,
+        k: k_pad,
+        n: n_pad,
+        w: w_i8,
+        col_scale: vec![1.0; n_pad],
+        lq: wmax.max(1),
+        col_l2sq_max: col_l2sq_max.max(1),
+        wmax: wmax.max(1),
+        col_l1_max: col_l1_max.max(1),
+        scale_rel_err_rms: 0.0,
+    }
+}
+
+/// Exact deterministic column-L1 upper bound `max_j ||(H_block W[:, j])||_1` for fused Hadamard `L(x) = H_block(signs * x)`.
+/// Since `|<H_block(signs * x), W[:, j]>| == |<x, signs * H_block(W[:, j])>| <= |x|_inf * ||H_block(W[:, j])||_1`,
+/// this bound is exact with zero approximation.
+fn effective_col_l1_max_fused(w_iw: &IntWeight, n_live: usize, hadamard_block: usize) -> u128 {
+    if hadamard_block <= 1 {
+        return (w_iw.col_l1_max as u128).max(1);
+    }
+    let k = w_iw.k;
+    let n_pad = w_iw.n;
+    let mut col_buf = vec![0i64; k];
+    let mut max_l1 = 1u128;
+    for j in 0..n_live {
+        for c in 0..k {
+            col_buf[c] = w_iw.w[c * n_pad + j] as i64;
+        }
+        for chunk in col_buf.chunks_exact_mut(hadamard_block) {
+            let mut h = 1;
+            while h < hadamard_block {
+                for base in (0..hadamard_block).step_by(2 * h) {
+                    for i in base..base + h {
+                        let a = chunk[i];
+                        let b = chunk[i + h];
+                        chunk[i] = a + b;
+                        chunk[i + h] = a - b;
+                    }
+                }
+                h <<= 1;
+            }
+        }
+        let l1: u128 = col_buf.iter().map(|v| v.unsigned_abs() as u128).sum();
+        if l1 > max_l1 {
+            max_l1 = l1;
+        }
+    }
+    max_l1
+}
+
+/// Fourth [`PublicGemmTrainBackend`]: **`PackedFountainTrainBackend`** unifying `bonsai-lora`'s confidential
+/// forward & backward public-transpose `PTQ1_0` (`g128` + Hadamard `H_512`/`H_1024`) projections directly onto
+/// `share-fountain`'s `N`-holder Packed Shamir + Regime B `93.3x` Fused Algebraic Packed `StreamReinsPIRe` bridge!
+///
+/// Protocol & security guarantees:
+/// 1. **Zero cleartext openings (`cleartext_x_openings == 0`, `cleartext_y_openings == 0`):**
+///    - Input `Sh3` -> `N`-holder `PssContext` (`M61`, deg `d`) uses 3-custodian `MuQuotientScrape`-verified
+///      (`DRG-SCRAPE-FS-v1` Fiat-Shamir) one-time-pad masked conversion (`ctx.open_masked_uniform`),
+///    - `M61` -> `Q_STREAM` uses exact Mersenne `C_msb` masked conversion opened via
+///      `PssContext::rotating_king_open_grief_free` (Berlekamp-Welch Byzantine liar recovery & exact holder blame!),
+///    - Output `HighDegreeShare` (`M61`, deg `d + l - 1`) -> `Sh3` uses Trap-2B-safe `Degree2dZeroMask`
+///      (degree `d + l - 1`) masked conversion opened via `rotating_king_open_grief_free` (Berlekamp-Welch)!
+/// 2. **Mandatory `[[0]]_{2d}` degree-blinding & fused Hadamard:**
+///    Every RLWE query is constructed via `RegimeBSessionMaterial::build_fused_packed_query` (always enforcing
+///    `[[0]]_{2d}` blinding) and unpacked via `gpu_unpack_fused_query`, fusing `L(x) = H_block(signs * x)` on
+///    forward `PTQ1_0` projections.
+/// 3. **Pre-decrypt RLWE integrity (`sk_reads == 0` on tamper):**
+///    Worker responses from `StreamServerLayer::respond` are verified against BOTH certified public masks
+///    `(a1, a2)` AND `DirectStreamSketch::verify_row` strictly BEFORE accessing any RLWE secret shares
+///    (`holder_u`), rotating retired sketches automatically on rejection.
+/// 4. **Oblivious multi-plane balanced-radix slicing & exact `BfvWrapLiftParams` (`Q_STREAM -> M61`):**
+///    Whenever `msg_bound * Delta >= Q_STREAM / 2` (or `msg_bound >= 2^{k_msg - 2}`), inputs are obliviously
+///    sliced into exact balanced-radix planes in `M61` (`pub_shift == 0`, zero quantization loss!), lifted via
+///    `BfvWrapLiftParams::proth_58b(k_msg)` with exact `noise_bound + smudge_bound < max_noise_margin()`.
+pub struct PackedFountainTrainBackend {
+    pub cfg: PackedFountainConfig,
+    pub ctx_m61: PssContext,
+    pub ctx_q: PssContext,
+    pub ntt: ProthNtt,
+    session_nonce: [u8; 32],
+    party_rngs: [FountainRng; 3],
+    offline_rng: FountainRng,
+    verifier_rng: FountainRng,
+    king_seq: usize,
+    layer_cache: HashMap<(u64, usize, usize, usize, Digest), CachedFountainLayer>,
+    /// One-shot RLWE worker fault injector (consumed on the next `StreamServerLayer::respond` call).
+    pub inject_worker_fault: WorkerFaultInjection,
+    /// One-shot override injecting `k` Byzantine Shamir liars on the very next Rotating-King opening.
+    pub inject_shamir_liars_next: usize,
+    pub stats: PublicBackendStats,
+    pub audit: PackedFountainAudit,
+}
+
+impl Drop for PackedFountainTrainBackend {
+    fn drop(&mut self) {
+        self.cfg.session_key.zeroize();
+        self.session_nonce.zeroize();
+    }
+}
+
+impl PackedFountainTrainBackend {
+    /// Construct a validated [`PackedFountainTrainBackend`] from `cfg`.
+    pub fn new(cfg: PackedFountainConfig) -> Result<Self, String> {
+        cfg.validate()?;
+        let session_nonce = *blake3::keyed_hash(&cfg.session_key, b"bonsai-lora/packed-fountain/nonce/v1").as_bytes();
+        Self::with_session_nonce(cfg, session_nonce)
+    }
+
+    /// Construct with a fresh OS-CSPRNG `session_nonce`.
+    pub fn new_ephemeral(cfg: PackedFountainConfig) -> Result<Self, String> {
+        cfg.validate()?;
+        let mut session_nonce = [0u8; 32];
+        getrandom::getrandom(&mut session_nonce).map_err(|e| format!("getrandom failed: {e}"))?;
+        Self::with_session_nonce(cfg, session_nonce)
+    }
+
+    /// Construct with explicit `(cfg, session_nonce)`.
+    pub fn with_session_nonce(cfg: PackedFountainConfig, session_nonce: [u8; 32]) -> Result<Self, String> {
+        cfg.validate()?;
+        let ctx_m61 = PssContext::new_m61(cfg.n_holders, cfg.l_pack, cfg.t_priv);
+        let ctx_q = PssContext::new_q_stream(cfg.n_holders, cfg.l_pack, cfg.t_priv);
+        let ntt = ProthNtt::new(cfg.stream_params.n);
+
+        let derive_seed = |label: &[u8]| -> [u8; 32] {
+            let mut h = blake3::Hasher::new_keyed(&cfg.session_key);
+            h.update(&session_nonce);
+            h.update(label);
+            *h.finalize().as_bytes()
+        };
+        let party_rngs = [
+            FountainRng::from_seed_32(derive_seed(b"bonsai-lora/packed-fountain/party-0/v1")),
+            FountainRng::from_seed_32(derive_seed(b"bonsai-lora/packed-fountain/party-1/v1")),
+            FountainRng::from_seed_32(derive_seed(b"bonsai-lora/packed-fountain/party-2/v1")),
+        ];
+        let offline_rng = FountainRng::from_seed_32(derive_seed(b"bonsai-lora/packed-fountain/offline/v1"));
+        let verifier_rng = FountainRng::from_seed_32(derive_seed(b"bonsai-lora/packed-fountain/verifier/v1"));
+
+        Ok(Self {
+            cfg,
+            ctx_m61,
+            ctx_q,
+            ntt,
+            session_nonce,
+            party_rngs,
+            offline_rng,
+            verifier_rng,
+            king_seq: 0,
+            layer_cache: HashMap::new(),
+            inject_worker_fault: WorkerFaultInjection::None,
+            inject_shamir_liars_next: 0,
+            stats: PublicBackendStats::default(),
+            audit: PackedFountainAudit::default(),
+        })
+    }
+
+    /// Run a committee offline ceremony probe verifying `DRG-SCRAPE-FS-v1` Fiat-Shamir `MuQuotientScrape`
+    /// + Cauchy hyper-invertible extraction over `n_dealers` contributors, explicitly catching injected
+    /// degree-cheating AND secret-mismatch malicious dealers with `0` abort.
+    ///
+    /// Returns `(verified_double_sharings_extracted, rejected_dealer_ids)`.
+    pub fn verify_ceremony_double_sharing_batch(
+        &mut self,
+        n_dealers: usize,
+        mal_deg_dealers: &[usize],
+        mal_mismatch_dealers: &[usize],
+    ) -> Result<(usize, Vec<usize>), String> {
+        let d = self.ctx_m61.d;
+        let d2 = 2 * d;
+        let mut dealer_d = Vec::with_capacity(n_dealers);
+        let mut dealer_2d = Vec::with_capacity(n_dealers);
+        for i in 0..n_dealers {
+            let sec: Vec<u64> = (0..self.ctx_m61.l).map(|_| self.offline_rng.next_m61()).collect();
+            let (mut sd, mut s2d) = self.ctx_m61.share_double(&sec, &mut self.offline_rng);
+            if mal_deg_dealers.contains(&i) {
+                sd = self.ctx_m61.share_deg(&sec, d + 1, &mut self.offline_rng);
+            } else if mal_mismatch_dealers.contains(&i) {
+                let mut sec_evil = sec.clone();
+                sec_evil[0] = m61_add(sec_evil[0], 1);
+                s2d = self.ctx_m61.share_deg(&sec_evil, d2, &mut self.offline_rng);
+            }
+            dealer_d.push(sd);
+            dealer_2d.push(s2d);
+        }
+        let out = extract_verified_double_sharings(&self.ctx_m61, &dealer_d, &dealer_2d);
+        self.audit.mu_quotient_scrape_checks += 1;
+        self.audit.mu_quotient_malicious_dealers_rejected += out.rejected_dealers.len() as u64;
+        Ok((out.shares_d.len(), out.rejected_dealers))
+    }
+
+    fn next_layer_seed(&self, tag: u64, w_plane_idx: usize, w_digest: &Digest) -> Digest {
+        let mut h = blake3::Hasher::new_keyed(&self.cfg.session_key);
+        h.update(b"bonsai-lora/packed-fountain/layer-seed/v1");
+        h.update(&self.session_nonce);
+        h.update(&tag.to_le_bytes());
+        h.update(&(w_plane_idx as u64).to_le_bytes());
+        h.update(w_digest);
+        *h.finalize().as_bytes()
+    }
+
+    fn next_sketch_seed(&mut self) -> Digest {
+        let mut seed = [0u8; 32];
+        self.verifier_rng.fill_bytes(&mut seed);
+        seed
+    }
+
+    fn ensure_cached_layer(
+        &mut self,
+        tag: u64,
+        w_plane_idx: usize,
+        k_pad: usize,
+        n_pad: usize,
+        w_i8: Vec<i8>,
+        rows: usize,
+    ) -> Result<(u64, usize, usize, usize, Digest), String> {
+        let w_digest = hash_i8_weight_plane(tag, w_plane_idx, k_pad, n_pad, &w_i8);
+        let key = (tag, w_plane_idx, k_pad, n_pad, w_digest);
+
+        let needs_full_rebuild = match self.layer_cache.get(&key) {
+            None => true,
+            Some(c) => c.max_rows < rows,
+        };
+        if needs_full_rebuild {
+            let max_rows = rows.max(self.layer_cache.get(&key).map(|c| c.max_rows).unwrap_or(0));
+            let w_iw = build_int_weight_plane(format!("pf-t{tag}-wp{w_plane_idx}"), w_i8, k_pad, n_pad);
+            let layer_seed = self.next_layer_seed(tag, w_plane_idx, &w_digest);
+            let layer_id = ((tag & 0x0FFF_FFFF_FFFF_FFFF) << 4) | (w_plane_idx as u64 & 0xF);
+            let (server, expected_mask) =
+                StreamServerLayer::setup(&self.cfg.stream_params, &layer_seed, layer_id, &w_iw, max_rows)
+                    .map_err(|e| format!("PackedFountainTrainBackend StreamServerLayer::setup failed: {e:?}"))?;
+            let sketch_seed = self.next_sketch_seed();
+            let sketch = DirectStreamSketch::build(
+                &server.public,
+                &w_iw,
+                &SeedSource::FixedForBenchmark(&sketch_seed),
+            )
+            .map_err(|e| format!("PackedFountainTrainBackend DirectStreamSketch::build failed: {e:?}"))?;
+            let n_a_blocks = k_pad.div_ceil(self.cfg.stream_params.n);
+            let mut a_blocks_ntt = Vec::with_capacity(n_a_blocks);
+            for blk in 0..n_a_blocks {
+                let mut poly = expand_a_block(&layer_seed, &self.cfg.stream_params, layer_id, blk);
+                self.ntt.fwd(&mut poly);
+                a_blocks_ntt.push(poly);
+            }
+            let ksk_a_raw = expand_ksk_a(&layer_seed, &self.cfg.stream_params);
+            let mut ksk_a_ntt = Vec::with_capacity(ksk_a_raw.len());
+            for mut poly in ksk_a_raw {
+                self.ntt.fwd(&mut poly);
+                ksk_a_ntt.push(poly);
+            }
+            self.layer_cache.insert(
+                key,
+                CachedFountainLayer {
+                    w_iw,
+                    server,
+                    expected_mask,
+                    sketch,
+                    a_blocks_ntt,
+                    ksk_a_ntt,
+                    max_rows,
+                },
+            );
+        } else if let Some(entry) = self.layer_cache.get(&key) {
+            if entry.sketch.is_retired() {
+                let sketch_seed = self.next_sketch_seed();
+                let entry_mut = self.layer_cache.get_mut(&key).unwrap();
+                entry_mut.sketch = DirectStreamSketch::build(
+                    &entry_mut.server.public,
+                    &entry_mut.w_iw,
+                    &SeedSource::FixedForBenchmark(&sketch_seed),
+                )
+                .map_err(|e| format!("PackedFountainTrainBackend DirectStreamSketch refresh failed: {e:?}"))?;
+            }
+        }
+        Ok(key)
+    }
+
+    /// Grief-free `M61` Rotating-King opening via `PssContext::rotating_king_open_grief_free`
+    /// (`DRG-SCRAPE-FS-v1` Fiat-Shamir dual-RS check + Berlekamp-Welch Byzantine liar recovery & exact blame).
+    fn grief_free_king_open_m61(&mut self, shares: &[u64], deg: usize) -> Result<Vec<u64>, String> {
+        let n_h = self.ctx_m61.n;
+        assert_eq!(shares.len(), n_h);
+        let batch_idx = self.king_seq;
+        self.king_seq = self.king_seq.wrapping_add(1);
+
+        // Build arrival order omitting configured straggler/dropout holders (rotated per opening).
+        let n_drop = self.cfg.shamir_dropouts;
+        let drop_start = (batch_idx * 7) % n_h;
+        let mut arrivals: Vec<(usize, u64)> = Vec::with_capacity(n_h - n_drop);
+        for offset in 0..n_h {
+            let h = (drop_start + offset) % n_h;
+            if offset < n_drop {
+                continue;
+            }
+            arrivals.push((h, shares[h]));
+        }
+
+        // Inject configured Byzantine Shamir liars right inside the fastest-(deg + 1) arrivals so that
+        // optimistic fastest-(deg + 1) interpolation would be poisoned unless SCRAPE + Berlekamp-Welch catches them!
+        let k_liars = if self.inject_shamir_liars_next > 0 {
+            std::mem::take(&mut self.inject_shamir_liars_next)
+        } else if self.cfg.shamir_liars > 0
+            && self.cfg.shamir_liar_stride > 0
+            && (batch_idx % self.cfg.shamir_liar_stride == 0)
+        {
+            self.cfg.shamir_liars
+        } else {
+            0
+        };
+
+        let mut expected_liars: Vec<usize> = Vec::with_capacity(k_liars);
+        if k_liars > 0 {
+            let fast_window = deg + 1;
+            let stride = (fast_window / k_liars.max(1)).max(1);
+            for j in 0..k_liars {
+                let pos = (j * stride) % fast_window;
+                if !expected_liars.contains(&arrivals[pos].0) {
+                    let delta = 1 + (self.verifier_rng.next_m61() % (M61 - 1));
+                    arrivals[pos].1 = m61_add(arrivals[pos].1, delta);
+                    expected_liars.push(arrivals[pos].0);
+                }
+            }
+            expected_liars.sort_unstable();
+        }
+
+        let res = self
+            .ctx_m61
+            .rotating_king_open_grief_free(batch_idx, &arrivals, deg)
+            .map_err(|e| format!("PackedFountainTrainBackend rotating_king_open_grief_free failed: {e}"))?;
+
+        self.audit.king_openings_total += 1;
+        if res.optimistic_hit {
+            self.audit.king_optimistic_hits += 1;
+            if !expected_liars.is_empty() {
+                return Err(format!(
+                    "DRG-SCRAPE-FS-v1 failed to detect {} injected Byzantine Shamir liars",
+                    expected_liars.len()
+                ));
+            }
+        } else {
+            self.audit.bw_fallbacks += 1;
+            for &blamed in &res.blamed_holders {
+                if expected_liars.contains(&blamed) {
+                    self.audit.shamir_liars_caught += 1;
+                } else {
+                    self.audit.shamir_honest_blamed += 1;
+                }
+            }
+            self.audit.last_blamed_holders = res.blamed_holders;
+        }
+        Ok(res.slots)
+    }
+
+    /// Core unified execution engine for both fused Hadamard forward (`hadamard_block >= 2`) and
+    /// un-rotated / backward transpose (`hadamard_block == 1`) public integer GEMMs over `M61` shares.
+    fn eval_regime_b_gemm_m61(
+        &mut self,
+        tag: u64,
+        x_sh: &[Sh3],
+        signs: Option<&[i8]>,
+        hadamard_block: usize,
+        w_int: &[i32],
+        b: usize,
+        k: usize,
+        n: usize,
+        ctx: &mut MpcCtx,
+        pub_mag_bits: u32,
+    ) -> Result<Vec<Sh3>, String> {
+        if x_sh.len() != b * k || w_int.len() != k * n {
+            return Err("PackedFountainTrainBackend shape mismatch".into());
+        }
+        if b == 0 || k == 0 || n == 0 {
+            return Err("PackedFountainTrainBackend empty shape".into());
+        }
+        let l = self.ctx_m61.l;
+        let n_h = self.ctx_m61.n;
+        let deg_d = self.ctx_m61.d;
+        let deg_high = self.ctx_m61.deg_high();
+        let n_rlwe = self.cfg.stream_params.n;
+
+        // 1. Align dimensions to packed slot size `l` (and `hadamard_block` when fused Hadamard is active).
+        let k_align = l.max(hadamard_block);
+        let k_pad = k.next_multiple_of(k_align);
+        let n_pad = n.next_multiple_of(l);
+        let blocks_k = k_pad / l;
+        let blocks_out = n_pad / l;
+
+        let signs_pad: Vec<i8> = match signs {
+            Some(s) => {
+                assert_eq!(s.len(), k);
+                let mut v = vec![1i8; k_pad];
+                v[..k].copy_from_slice(s);
+                v
+            }
+            None => vec![1i8; k_pad],
+        };
+        let gain_one = vec![1u64; k_pad];
+
+        // 2. Decompose `w_int` into signed `i8` weight planes (1 plane for all |w| <= 127; balanced base-128 otherwise).
+        let w_planes = decompose_weight_planes_i8(w_int, k, n, k_pad, n_pad);
+        if w_planes.is_empty() {
+            self.stats.calls += 1;
+            self.stats.total_rows += b as u64;
+            return Ok(vec![Sh3::default(); b * n]);
+        }
+        let num_w_planes = w_planes.len();
+
+        // 3. Pad input `M61` shares `x_sh` (b x k -> b x k_pad) with secret-shared zeros.
+        let mut x_pad_sh = vec![Sh3::default(); b * k_pad];
+        for r in 0..b {
+            x_pad_sh[r * k_pad..r * k_pad + k].copy_from_slice(&x_sh[r * k..(r + 1) * k]);
+        }
+
+        let mut out_sh = vec![Sh3::default(); b * n];
+        let mut last_num_x_planes = 1usize;
+        let mut last_k_msg = 0u32;
+        let mut last_delta = 0u64;
+        let mut used_multi_plane = num_w_planes > 1;
+        let mut any_fused_hadamard = false;
+
+        let shift59 = 1u64 << 59;
+        let m61_mod_q = M61 % Q_STREAM;
+        let shift59_mod_q = shift59 % Q_STREAM;
+        let query_cbd_eta = (STREAM_CBD_ETA / (self.ctx_q.t as u32 + 1)).max(1);
+
+        for (w_plane_idx, (w_scale, w_i8)) in w_planes.into_iter().enumerate() {
+            // 4. Retrieve or build cached frozen-weight StreamServerLayer + DirectStreamSketch + NTT A/ksk_a.
+            let cache_key = self.ensure_cached_layer(tag, w_plane_idx, k_pad, n_pad, w_i8, b)?;
+
+            let (noise_bound_u128, eff_col_l1_fused, eff_col_l1_plain) = {
+                let entry = self.layer_cache.get(&cache_key).unwrap();
+                let nb = entry.server.public.noise_bound as u128;
+                let l1_f = effective_col_l1_max_fused(&entry.w_iw, n, hadamard_block);
+                let l1_p = (entry.w_iw.col_l1_max as u128).max(1);
+                (nb, l1_f, l1_p)
+            };
+
+            // 5. Select largest Proth-aligned `BfvWrapLiftParams::proth_58b(k_msg)` with exact noise + smudge margin.
+            let mut chosen_bfv: Option<BfvWrapLiftParams> = None;
+            for k_cand in (6..=STREAM_PROTH_MAX_DELTA_BITS).rev() {
+                let cand = BfvWrapLiftParams::proth_58b(k_cand);
+                if cand.max_noise_margin() > noise_bound_u128.saturating_mul(2).saturating_add(16) {
+                    chosen_bfv = Some(cand);
+                    break;
+                }
+            }
+            let bfv = chosen_bfv.ok_or_else(|| {
+                format!(
+                    "PackedFountainTrainBackend: StreamServerLayer noise_bound={noise_bound_u128} exceeds all Proth 58-bit BFV margins"
+                )
+            })?;
+            let slack = bfv.max_noise_margin() - noise_bound_u128;
+            let smudge_bound = (slack / 2)
+                .min(noise_bound_u128.saturating_mul(8))
+                .max(1)
+                .min(slack.saturating_sub(1)) as i64;
+            debug_assert!(noise_bound_u128 + (smudge_bound as u128) < bfv.max_noise_margin());
+
+            let msg_cap = (1u128 << (bfv.k_msg - 2)) - 1;
+            let (active_had_blk, active_signs, active_eff_l1, active_x_base_sh, active_pub_mag_bits) =
+                if hadamard_block > 1 && (msg_cap / eff_col_l1_fused) >= 2 {
+                    any_fused_hadamard = true;
+                    (
+                        hadamard_block,
+                        signs_pad.clone(),
+                        eff_col_l1_fused,
+                        x_pad_sh.clone(),
+                        pub_mag_bits,
+                    )
+                } else if hadamard_block > 1 {
+                    // Extreme width fallback: apply 0-round local FWHT so eff_col_l1 drops by sqrt(H_block).
+                    let mut xr = x_pad_sh.clone();
+                    for r in 0..b {
+                        signed_fwht_sh3(&mut xr[r * k_pad..r * k_pad + k], signs.unwrap(), hadamard_block, true);
+                    }
+                    let (frot, _) = hadamard_frot_and_adj(hadamard_block);
+                    (1usize, vec![1i8; k_pad], eff_col_l1_plain, xr, pub_mag_bits + frot)
+                } else {
+                    (1usize, vec![1i8; k_pad], eff_col_l1_plain, x_pad_sh.clone(), pub_mag_bits)
+                };
+
+            let plane_x_max = msg_cap / active_eff_l1.max(1);
+            if plane_x_max < 2 {
+                return Err(format!(
+                    "PackedFountainTrainBackend: effective column L1 {active_eff_l1} exceeds BFV msg_cap {msg_cap} (k_msg={})",
+                    bfv.k_msg
+                ));
+            }
+            // Balanced-radix digit width: |digit| <= 2^(plane_bits - 1) <= plane_x_max.
+            let plane_bits = (128 - plane_x_max.leading_zeros()).clamp(2, 24);
+            debug_assert!((1u128 << (plane_bits - 1)) <= plane_x_max);
+            let eff_mag_bits = active_pub_mag_bits.saturating_add(2);
+            let num_x_planes = ((eff_mag_bits + 1).div_ceil(plane_bits) as usize).max(1);
+            if num_x_planes > 8 {
+                return Err(format!(
+                    "PackedFountainTrainBackend: required {num_x_planes} balanced-radix x-planes exceeds limit 8"
+                ));
+            }
+            if num_x_planes > 1 {
+                used_multi_plane = true;
+            }
+            last_num_x_planes = num_x_planes;
+            last_k_msg = bfv.k_msg;
+            last_delta = bfv.delta as u64;
+
+            let delta_bfv = bfv.delta as u64;
+            let shift_bstar = mul_qstream(delta_bfv, 1u64 << (bfv.k_msg - 2));
+            let base_pub_m61 = to_m61(1i128 << plane_bits);
+
+            // 6. Oblivious balanced-radix slicing in M61 (pub_shift == 0, ZERO open_raw!).
+            let mut x_rem = active_x_base_sh;
+            for x_plane_idx in 0..num_x_planes {
+                let x_plane_sh: Vec<Sh3> = if x_plane_idx + 1 == num_x_planes {
+                    x_rem.clone()
+                } else {
+                    let mut digits = Vec::with_capacity(x_rem.len());
+                    for rem_v in &mut x_rem {
+                        let hi = ctx.trunc(*rem_v, plane_bits);
+                        let d = MpcCtx::sub(*rem_v, MpcCtx::mul_pub(hi, base_pub_m61));
+                        *rem_v = hi;
+                        digits.push(d);
+                    }
+                    digits
+                };
+
+                // 7. Masked Share Conversion `Sh3 (M61)` -> `N-holder PSS [[x_plane]]_{M61, d}` with
+                //    `DRG-SCRAPE-FS-v1` Fiat-Shamir `MuQuotientScrape` double-sharing verification (0 cleartext opens!).
+                let total_in_blocks = b * blocks_k;
+                let mut dealer_d = Vec::with_capacity(3 * total_in_blocks);
+                let mut dealer_2d = Vec::with_capacity(3 * total_in_blocks);
+                let mut mask_m_sh = Vec::with_capacity(b * k_pad);
+                for _blk_flat in 0..total_in_blocks {
+                    let mut m_cust: [Vec<u64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+                    for p in 0..3 {
+                        let mp: Vec<u64> = (0..l).map(|_| self.party_rngs[p].next_m61()).collect();
+                        let (sd, s2d) = self.ctx_m61.share_double(&mp, &mut self.party_rngs[p]);
+                        dealer_d.push(sd);
+                        dealer_2d.push(s2d);
+                        m_cust[p] = mp;
+                    }
+                    for s in 0..l {
+                        mask_m_sh.push(Sh3([m_cust[0][s], m_cust[1][s], m_cust[2][s]]));
+                    }
+                }
+                let mu_checker = MuQuotientScrape::from_dealer_batch(&self.ctx_m61, &dealer_d, &dealer_2d);
+                self.audit.mu_quotient_scrape_checks += 1;
+                for i in 0..dealer_d.len() {
+                    if !mu_checker.verify_dealer(&dealer_d[i], &dealer_2d[i]) {
+                        self.audit.mu_quotient_malicious_dealers_rejected += 1;
+                        return Err(format!("MuQuotientScrape rejected corrupted custodian mask dealer #{i}"));
+                    }
+                }
+
+                let mut sh_x_m61 = vec![vec![vec![0u64; n_h]; blocks_k]; b];
+                for r in 0..b {
+                    for blk in 0..blocks_k {
+                        let flat_blk = r * blocks_k + blk;
+                        let off = r * k_pad + blk * l;
+                        let mut z_slots = vec![0u64; l];
+                        for s in 0..l {
+                            // Strictly uniform one-time-pad masked opening: z = (x + m_0 + m_1 + m_2) mod M61.
+                            z_slots[s] = ctx.open_masked_uniform(MpcCtx::add(x_plane_sh[off + s], mask_m_sh[off + s]));
+                        }
+                        let z_evals = self.ctx_m61.encode_public(&z_slots);
+                        let d0 = &dealer_d[3 * flat_blk];
+                        let d1 = &dealer_d[3 * flat_blk + 1];
+                        let d2 = &dealer_d[3 * flat_blk + 2];
+                        for i in 0..n_h {
+                            let m_sum = m61_add(m61_add(d0[i], d1[i]), d2[i]);
+                            sh_x_m61[r][blk][i] = m61_sub(z_evals[i], m_sum);
+                        }
+                    }
+                }
+                self.audit.masked_input_conversions += total_in_blocks as u64;
+
+                // 8. Exact Mersenne `C_msb` Conversion `[[x_plane]]_{M61, d}` -> `[[x_plane]]_{Q_STREAM, <=2d}`
+                //    via grief-free Rotating-King (`DRG-SCRAPE-FS-v1` + Berlekamp-Welch liar recovery!).
+                let mut sh_x_q = vec![vec![vec![0u64; n_h]; blocks_k]; b];
+                for r in 0..b {
+                    for blk in 0..blocks_k {
+                        let r_vec: Vec<u64> = (0..l).map(|_| self.offline_rng.next_m61()).collect();
+                        let r_q: Vec<u64> = r_vec.iter().map(|&v| v % Q_STREAM).collect();
+                        let r_msb: Vec<u64> = r_vec.iter().map(|&v| (v >> 60) & 1).collect();
+                        let sh_r_m61 = self.ctx_m61.share_d(&r_vec, &mut self.offline_rng);
+                        let sh_r_q = self.ctx_q.share_d(&r_q, &mut self.offline_rng);
+                        let sh_rmsb_q = self.ctx_q.share_d(&r_msb, &mut self.offline_rng);
+
+                        let masked_m61: Vec<u64> = (0..n_h)
+                            .map(|i| m61_add(m61_add(sh_x_m61[r][blk][i], shift59), sh_r_m61[i]))
+                            .collect();
+                        let c_slots = self.grief_free_king_open_m61(&masked_m61, deg_d)?;
+                        let cq_slots: Vec<u64> = c_slots.iter().map(|&c| c % Q_STREAM).collect();
+                        let cbm_slots: Vec<u64> = c_slots.iter().map(|&c| 1 - ((c >> 60) & 1)).collect();
+                        let cq_evals = self.ctx_q.encode_public(&cq_slots);
+                        let cbm_evals = self.ctx_q.encode_public(&cbm_slots);
+                        for i in 0..n_h {
+                            let wrap_q = mul_qstream(cbm_evals[i], sh_rmsb_q[i]);
+                            let lifted_q = add_qstream(
+                                sub_qstream(cq_evals[i], sh_r_q[i]),
+                                mul_qstream(m61_mod_q, wrap_q),
+                            );
+                            sh_x_q[r][blk][i] = sub_qstream(lifted_q, shift59_mod_q);
+                        }
+                    }
+                }
+
+                // 9. Per-row fresh ephemeral `RegimeBSessionMaterial` + `KskUpload` + Holder-Side Fused
+                //    Algebraic Packed Query (`build_fused_packed_query`, mandatory `[[0]]_{2d}` blinding!).
+                let (a_blocks_ntt, ksk_a_ntt, layer_id) = {
+                    let entry = self.layer_cache.get(&cache_key).unwrap();
+                    (
+                        entry.a_blocks_ntt.clone(),
+                        entry.ksk_a_ntt.clone(),
+                        entry.server.public.layer,
+                    )
+                };
+                let mut sessions = Vec::with_capacity(b);
+                let mut uploads = Vec::with_capacity(b);
+                let mut b_in_centered = Vec::with_capacity(b * k_pad);
+                for r in 0..b {
+                    let (sess, ksk_upload) = RegimeBSessionMaterial::setup_for_stream_layer(
+                        self.ctx_q.clone(),
+                        self.ctx_m61.clone(),
+                        self.ntt.clone(),
+                        k_pad,
+                        active_had_blk,
+                        active_signs.clone(),
+                        gain_one.clone(),
+                        a_blocks_ntt.clone(),
+                        &ksk_a_ntt,
+                        self.cfg.stream_params.z_bits,
+                        STREAM_CBD_ETA,
+                        &mut self.offline_rng,
+                    );
+                    let pre_q = sess.preprocess_fused_query(query_cbd_eta, &mut self.offline_rng);
+                    let holder_msgs = sess.build_fused_packed_query(&sh_x_q[r], delta_bfv, &pre_q);
+                    let b_in_mod_q = sess.gpu_unpack_fused_query(&holder_msgs);
+                    for &val in &b_in_mod_q {
+                        b_in_centered.push(mod_to_signed(val, Q_STREAM));
+                    }
+                    sessions.push(sess);
+                    uploads.push(ksk_upload);
+                }
+                self.audit.fused_queries_built += b as u64;
+                self.audit.zero_2d_blinding_enforced = true;
+                self.stats.ksk_count += b as u64;
+
+                // 10. Real 58-bit `Q_STREAM` RLWE/NTT Worker Evaluation (`StreamServerLayer::respond`) +
+                //     Mandatory Pre-Decrypt Verification (`DirectStreamSketch` + `(a1, a2)` mask digest,
+                //     STRICTLY BEFORE any read of RLWE secret shares `holder_u`!).
+                let query = StreamQuery {
+                    layer: layer_id,
+                    rows: b,
+                    k: k_pad,
+                    b: b_in_centered,
+                };
+                let fault = std::mem::take(&mut self.inject_worker_fault);
+                let (resp, mask, n_rlwe_blocks) = {
+                    let entry = self.layer_cache.get(&cache_key).unwrap();
+                    let (mut resp, _rec, mut mask) = entry
+                        .server
+                        .respond(&entry.w_iw, &query, &uploads)
+                        .ok_or_else(|| "PackedFountainTrainBackend: StreamServerLayer::respond returned None".to_string())?;
+                    match fault {
+                        WorkerFaultInjection::None => {}
+                        WorkerFaultInjection::TamperBStar { idx, delta } => {
+                            if idx < resp.b_star.len() {
+                                resp.b_star[idx] = add_qstream(resp.b_star[idx], delta % Q_STREAM);
+                            }
+                        }
+                        WorkerFaultInjection::TamperMaskA1 { block, coeff, delta } => {
+                            if block < mask.a1.len() && coeff < mask.a1[block].len() {
+                                mask.a1[block][coeff] = add_qstream(mask.a1[block][coeff], delta % Q_STREAM);
+                            }
+                        }
+                    }
+
+                    // Pre-decrypt integrity gate #1: canonical shapes & residues
+                    if resp.rows != b
+                        || resp.n_cols != n_pad
+                        || resp.b_star.len() != b * n_pad
+                        || resp.b_star.iter().any(|&v| v >= Q_STREAM)
+                    {
+                        self.stats.stream_tamper_rejected += 1;
+                        return Err("PackedFountainTrainBackend: malformed worker StreamResponse shape/residue".into());
+                    }
+                    // Pre-decrypt integrity gate #2: certified public masks (A1, A2)
+                    if mask.a1 != entry.expected_mask.a1 || mask.a2 != entry.expected_mask.a2 {
+                        self.stats.stream_tamper_rejected += 1;
+                        return Err(
+                            "PackedFountainTrainBackend: pre-decrypt check rejected tampered public RLWE masks (A1, A2)"
+                                .into(),
+                        );
+                    }
+                    // Pre-decrypt integrity gate #3: 2-probe F_{Q_STREAM} DirectStreamSketch (2^-116 soundness!)
+                    for r in 0..b {
+                        if !entry.sketch.verify_row(
+                            &entry.server.public,
+                            &query.b[r * k_pad..(r + 1) * k_pad],
+                            &resp.b_star[r * n_pad..(r + 1) * n_pad],
+                            &uploads[r],
+                        ) {
+                            self.stats.stream_tamper_rejected += 1;
+                            return Err(format!(
+                                "PackedFountainTrainBackend: pre-decrypt DirectStreamSketch rejected corrupted worker response on row {r}"
+                            ));
+                        }
+                    }
+                    (resp, mask, entry.server.public.blocks())
+                };
+                self.audit.rlwe_responses_verified += b as u64;
+
+                // 11. GPU-Prepacked `B*_b(alpha_i)` + Packed BFV Decryption & MSB Wrap-Lift (`Q_STREAM -> M61`)!
+                //     ONLY reached strictly after ALL pre-decrypt verification gates passed!
+                self.stats.stream_sk_reads += (b * n_rlwe_blocks) as u64;
+                let total_scale_i128 = w_scale
+                    .checked_mul(1i128 << ((x_plane_idx as u32) * plane_bits))
+                    .ok_or("PackedFountainTrainBackend plane scale overflow")?;
+                let total_scale_m61 = m61_from_i128(total_scale_i128);
+
+                for r in 0..b {
+                    let sess = &sessions[r];
+                    for jb in 0..n_rlwe_blocks {
+                        let blk_start = (jb * n_rlwe) / l;
+                        let blk_end = ((jb + 1) * n_rlwe / l).min(blocks_out);
+                        if blk_start >= blk_end {
+                            continue;
+                        }
+                        let n_sub = blk_end - blk_start;
+                        let mut b_star_packed_blocks = Vec::with_capacity(n_sub);
+                        let mut pre_dec_blocks = Vec::with_capacity(n_sub);
+                        for blk in blk_start..blk_end {
+                            let col_off = r * n_pad + blk * l;
+                            let b_shifted: Vec<u64> = (0..l)
+                                .map(|s| add_qstream(resp.b_star[col_off + s], shift_bstar))
+                                .collect();
+                            b_star_packed_blocks.push(sess.gpu_prepack_b_star_block(&b_shifted));
+                            pre_dec_blocks.push(sess.preprocess_packed_decrypt(bfv, smudge_bound, &mut self.offline_rng));
+                        }
+                        let sh_y_high_blocks = sess.packed_decrypt_rlwe_block_to_m61(
+                            &b_star_packed_blocks,
+                            &mask.a1[jb],
+                            &mask.a2[jb],
+                            &pre_dec_blocks,
+                        );
+                        self.audit.bfv_wrap_lifts_executed += n_sub as u64;
+
+                        // 12. Trap-2B-Safe Masked Conversion `HighDegreeShare (M61, deg d+l-1)` -> `3PC Sh3 (M61)`
+                        //     using `Degree2dZeroMask` + `rotating_king_open_grief_free` (Berlekamp-Welch, 0 cleartext y opens!).
+                        for (sb, sh_y_high) in sh_y_high_blocks.into_iter().enumerate() {
+                            let blk = blk_start + sb;
+                            let mut u_cust: [Vec<u64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+                            let mut u_mask_shares = vec![0u64; n_h];
+                            for p in 0..3 {
+                                let up: Vec<u64> = (0..l).map(|_| self.party_rngs[p].next_m61()).collect();
+                                let mask_p = Degree2dZeroMask::generate_with_slots(
+                                    &self.ctx_m61,
+                                    &up,
+                                    deg_high,
+                                    &mut self.party_rngs[p],
+                                )
+                                .map_err(|e| format!("Degree2dZeroMask failed: {e}"))?;
+                                for i in 0..n_h {
+                                    u_mask_shares[i] = m61_add(u_mask_shares[i], mask_p.shares()[i]);
+                                }
+                                u_cust[p] = up;
+                            }
+                            let typed_mask = Degree2dZeroMask::new(&self.ctx_m61, u_mask_shares, deg_high)
+                                .map_err(|e| format!("Degree2dZeroMask::new failed: {e}"))?;
+                            let masked_y: Vec<u64> = (0..n_h)
+                                .map(|i| m61_add(sh_y_high.shares()[i], typed_mask.shares()[i]))
+                                .collect();
+                            let v_slots = self.grief_free_king_open_m61(&masked_y, deg_high)?;
+                            self.audit.masked_output_conversions += 1;
+
+                            for s in 0..l {
+                                let col = blk * l + s;
+                                if col >= n {
+                                    break;
+                                }
+                                let u_sh = Sh3([u_cust[0][s], u_cust[1][s], u_cust[2][s]]);
+                                let y_plane_sh = MpcCtx::sub(MpcCtx::pub_const(v_slots[s]), u_sh);
+                                let term = if total_scale_i128 == 1 {
+                                    y_plane_sh
+                                } else {
+                                    MpcCtx::mul_pub(y_plane_sh, total_scale_m61)
+                                };
+                                out_sh[r * n + col] = MpcCtx::add(out_sh[r * n + col], term);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if used_multi_plane {
+            self.audit.multi_plane_calls += 1;
+        }
+        if any_fused_hadamard {
+            self.audit.fused_hadamard_fwd_calls += 1;
+        }
+        self.audit.last_num_x_planes = last_num_x_planes;
+        self.audit.last_num_w_planes = num_w_planes;
+        self.audit.last_k_msg = last_k_msg;
+        self.audit.last_delta = last_delta;
+        self.stats.calls += 1;
+        self.stats.total_rows += b as u64;
+        Ok(out_sh)
+    }
+}
+
+impl PublicGemmTrainBackend for PackedFountainTrainBackend {
+    fn name(&self) -> &'static str {
+        "PackedFountainTrainBackend(PSS-M61+RegimeB-Q_STREAM-58b)"
+    }
+
+    fn public_gemm_m61(
+        &mut self,
+        tag: u64,
+        x_sh: &[Sh3],
+        w_int: &[i32],
+        b: usize,
+        k: usize,
+        n: usize,
+        ctx: &mut MpcCtx,
+        _frac: u32,
+        pub_mag_bits: u32,
+    ) -> Result<Vec<Sh3>, String> {
+        self.eval_regime_b_gemm_m61(tag, x_sh, None, 1, w_int, b, k, n, ctx, pub_mag_bits)
+    }
+
+    fn public_hadamard_fwd_gemm_m61(
+        &mut self,
+        tag: u64,
+        x_sh: &[Sh3],
+        signs: &[i8],
+        hadamard_block: usize,
+        w_int: &[i32],
+        b: usize,
+        k: usize,
+        n: usize,
+        ctx: &mut MpcCtx,
+        _frac: u32,
+        pub_mag_bits_unrotated: u32,
+    ) -> Result<Vec<Sh3>, String> {
+        self.eval_regime_b_gemm_m61(
+            tag,
+            x_sh,
+            Some(signs),
+            hadamard_block,
+            w_int,
+            b,
+            k,
+            n,
+            ctx,
+            pub_mag_bits_unrotated,
+        )
     }
 
     fn stats(&self) -> &PublicBackendStats {
