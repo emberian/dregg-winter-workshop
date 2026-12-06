@@ -1852,6 +1852,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "bincode",
+ "blake3",
  "bonsai-model",
  "bs58",
  "dark-3pc-core",
@@ -1873,6 +1874,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "share-fountain",
  "solana-account",
  "solana-address 2.8.0",
  "solana-clock 3.2.1",

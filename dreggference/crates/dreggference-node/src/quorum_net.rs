@@ -1,26 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Networked attested shard quorum: the `shard-serve` TCP daemon and [`QuorumClient`].
+//! Networked attested `(t, N)` shard quorum: the `shard-serve` TCP daemon and [`QuorumClient`].
 //!
-//! Each shard is its own OS process holding one additive share `s^(v) mod Q_STREAM` of every row
-//! secret of a `StreamReinsPIRe` session, and no model weights. The GPU worker never talks to a
-//! shard. The client that draws `s` uses it to encrypt and to build the key-switch upload; the
-//! decryption correction `A1 s + A2 tau_{-1}(s)` is computed by the shards, each on its share.
+//! Each shard is its own OS process holding one Shamir share `s(alpha_i)` of every row secret of a
+//! `StreamReinsPIRe` session, and no model weights. The GPU worker never talks to a shard. The
+//! client that draws `s` uses it to build the key-switch upload, deals it, and zeroizes it; the
+//! encryption mask and the decryption correction are computed by the shards and decoded by
+//! [`decode_robust`].
 //!
 //! # Session
 //!
-//! 1. `HELLO(nonce)` -> the shard's fresh X25519 and ML-KEM-768 keys followed by its vendor-native
-//!    evidence ([`Evidence`]: a Nitro `COSE_Sign1` document, an SEV-SNP report with its
-//!    `VCEK`/`ASK`/`ARK` chain, or a TDX v4 quote with its PCK chain) over
-//!    `nonce || SHA-256(QUOTE_DOMAIN || hash of both keys)`, so the quoted shard key is the hash of
-//!    both keys.
+//! 1. `HELLO(nonce)` -> the shard's fresh X25519, ML-KEM-768 and Ed25519 keys followed by its
+//!    vendor-native evidence ([`Evidence`]) over `nonce || SHA-256(QUOTE_DOMAIN || binding)`, where
+//!    the binding ([`shard_binding`]) hashes all three keys. Every shard is contacted in parallel.
 //! 2. The client runs every piece of evidence through [`tee_verify_core`] against its pinned
-//!    [`TrustAnchors`], the measurement allowlist and the vendor floor
-//!    ([`QuorumPolicy::verify_quorum`]) before it sends anything else to any shard.
+//!    [`TrustAnchors`], the measurement allowlist and the vendor floor. A shard that is silent or
+//!    refused is left out; the client goes on only if at least `t + 1 + 2e` shards attested and
+//!    the configured diversity caps hold, and nothing but `HELLO` reaches any shard before that.
 //! 3. `KEX(x25519 pk, ML-KEM ciphertext)`. All later frames are ChaCha20-Poly1305 sealed under
-//!    keys derived from both shared secrets and the transcript, which covers the evidence. The
-//!    curve, KEM and AEAD are the verified `libcrux` implementations. Shares and correction parts
-//!    never cross the wire in the clear: the sum of the parts together with `b*` would decrypt.
-//! 4. `PROVISION`, `LOAD_MASK`, `UNMASK`, `DROP_SESSION`.
+//!    keys derived from both shared secrets and the transcript, which covers the evidence.
+//! 4. `PROVISION` (a share and its evaluation point), `CERTIFY` (the signed dealing check),
+//!    `LOAD_MASK`, `ENCRYPT_MASK`, `UNMASK`, `SKETCH`, `DROP_SESSION`.
+//!
+//! Each shard has one connection and one worker thread with a FIFO queue, so its requests stay in
+//! order however slow it is. A round goes to every live shard and returns at the fastest
+//! `t + 1 + 2e` signed replies; a straggler finishes in the background, and a shard that misses its
+//! own deadline is dropped by its worker without holding up any round. Computed replies carry an
+//! Ed25519 signature over [`ReplyHeader`], so a liar is convicted by a [`ShardBlameReceipt`] any
+//! third party can check, not just by this client.
 //!
 //! A daemon takes its evidence from an [`EvidenceSource`]. In testing/dev builds compiled with
 //! `--features insecure-synthetic-pki`, `PkiEvidenceSource` signs synthetic structures with a
@@ -29,7 +35,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 #[cfg(any(test, feature = "insecure-synthetic-pki"))]
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -39,11 +45,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dark_pouw::bonsai_ternary_pouw::IntWeight;
 use dark_pouw::stream_reinspire::{
-    cbd, expand_a_block, pack_bits, unpack_bits, DirectStreamSketch, KskUpload, StreamLayerParams,
-    StreamMaskPublic, StreamParams, StreamPending, StreamQuery, StreamReinsPireProfile,
-    StreamResponse, StreamSession, Q_STREAM,
+    cbd, expand_a_block, pack_bits, unpack_bits, DirectStreamSketch, KskUpload, StreamLayerParams, StreamMaskPublic,
+    StreamParams, StreamPending, StreamQuery, StreamReinsPireProfile, StreamResponse, StreamSession, Q_STREAM,
+    STREAM_SKETCH_TAU,
 };
 use dark_pouw::xof::{ds, Digest, Ts};
+use ed25519_dalek::{Signer, SigningKey};
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
@@ -51,21 +58,22 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::binwire::{DrgBinFrame, FRAME_HEADER_LEN};
 use crate::enclave_quorum::{
-    eval_sketch_seed_on_layer, identify_lying_sketch_enclave, resolve_replicated, ring_covered, ring_holders,
-    sha384, shard_report_data, sketch_seed_holders, split_secret, stream_q_bits, tau_minus_one,
-    verify_and_combine_pairwise_sketch, PairwiseAdditiveSketch, PairwiseSketchSeeds, QuorumError,
-    QuorumPolicy, ShardFaultKind, ShardQuote, ShareMacKey, RING_N,
+    alpha, certify_body, certify_values, check_diversity, decode_robust, lift_ternary, pad_len, parse_certify_body,
+    payload_root, reply_mask, request_digest, sha384, shamir_split, shard_binding, shard_report_data, shard_sketch_images,
+    sketch_image_len, stream_q_bits, tau_minus_one, uniform_q, AttestedSigner, BlamePoint, QuorumConfig, QuorumError,
+    QuorumPolicy, QuorumSketch, ReplyHeader, ShardBlameReceipt, ShardDomain, ShardQuote, CERTIFY_PROBES, MAX_SHARDS,
+    MERKLE_LEAF, OP_CERTIFY, RING_N,
 };
 use crate::inference::stream_mask_digest;
 use crate::ntt_q;
+use share_fountain::packed_pss::{poly_eval_mod, poly_interp_mod};
 #[cfg(any(test, feature = "insecure-synthetic-pki"))]
 use tee_verify_core::synthetic::{self, Pki};
 #[cfg(any(test, feature = "insecure-synthetic-pki"))]
 use tee_verify_core::verify_chain;
 use tee_verify_core::{Evidence, TeeVendor, TrustAnchors, VerifyTime};
 
-pub const QUORUM_MAGIC: [u8; 8] = *b"DRGQRM01";
-const KEM_BIND_DOMAIN: &[u8] = b"DRGQUORUM/KEM/v1";
+pub const QUORUM_MAGIC: [u8; 8] = *b"DRGQRM02";
 const TRANSCRIPT_DOMAIN: &[u8] = b"DRGQUORUM/TRANSCRIPT/v1";
 
 const OP_HELLO: u8 = 1;
@@ -75,22 +83,21 @@ const OP_LOAD_MASK: u8 = 4;
 const OP_UNMASK: u8 = 5;
 const OP_DROP_SESSION: u8 = 6;
 const OP_ENCRYPT_MASK: u8 = 7;
-const OP_PAIRWISE_SKETCH: u8 = 8;
-const OP_ARBITRATE_SKETCH: u8 = 9;
+const OP_SKETCH: u8 = 8;
 const OP_REPLY: u8 = 0x80;
 const OP_FAIL: u8 = 0xFF;
 
-/// The last byte of an `UNMASK` / `ENCRYPT_MASK` request selects the parts of the reply: the
-/// values of share slots 0 and 1, and the MAC tags of slots 0 and 1, in that order.
-const WANT_VAL0: u8 = 1;
-const WANT_VAL1: u8 = 2;
-const WANT_TAG0: u8 = 4;
-const WANT_TAG1: u8 = 8;
-const WANT_VALUES: u8 = WANT_VAL0 | WANT_VAL1;
-const WANT_ALL: u8 = WANT_VALUES | WANT_TAG0 | WANT_TAG1;
+/// `PROVISION` kinds: row secrets (`rows x RING_N`), or sketch probes (`tau x n_cols` of a layer).
+const SHARE_ROWS: u8 = 0;
+const SHARE_PROBES: u8 = 1;
+
 const DEFAULT_SHARD_DEADLINE: Duration = Duration::from_secs(5);
-/// A sketch round scans the layer's weights twice per enclave, so it gets its own, longer deadline.
+/// A sketch round scans the layer's weights once per enclave, so it gets its own, longer deadline.
 const DEFAULT_SKETCH_DEADLINE: Duration = Duration::from_secs(60);
+/// How long `connect` waits for `HELLO` replies and key confirmation.
+const DEFAULT_HELLO_DEADLINE: Duration = Duration::from_secs(20);
+/// The least grace a straggler gets at `connect` once enough shards have attested.
+const HEDGE_FLOOR: Duration = Duration::from_millis(50);
 
 const MAX_ROWS: usize = 256;
 const MAX_BLOCKS: usize = 16;
@@ -101,6 +108,8 @@ const MLKEM_EK: usize = 1184;
 const MLKEM_CT: usize = 1088;
 /// The largest evidence part accepted on the wire. Real documents and quotes are a few KiB.
 const MAX_EVIDENCE_PART: usize = 64 * 1024;
+/// `signature || payload root` in front of every computed reply.
+const SIGNED_PREFIX: usize = 64 + 32;
 
 #[derive(Debug, Error)]
 pub enum QuorumNetError {
@@ -118,11 +127,6 @@ pub enum QuorumNetError {
     Rejected(&'static str),
     #[error("stream: {0}")]
     Stream(String),
-    #[error("pairwise 2-of-3 sketch caught lying enclave #{enclave_idx} ({vendor:?})")]
-    LyingSketchEnclave {
-        enclave_idx: usize,
-        vendor: TeeVendor,
-    },
 }
 
 fn protocol(m: impl Into<String>) -> QuorumNetError {
@@ -324,14 +328,6 @@ fn session_keys(x_ss: &[u8; 32], kem_ss: &[u8], transcript: &[u8; 32]) -> (Seale
     (side(b"c2s"), side(b"s2c"))
 }
 
-fn kem_binding(x_pk: &[u8; 32], ek: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(KEM_BIND_DOMAIN);
-    h.update(x_pk);
-    h.update(ek);
-    h.finalize().into()
-}
-
 fn transcript(quote_reply: &[u8], kex: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(TRANSCRIPT_DOMAIN);
@@ -429,48 +425,27 @@ impl Drop for ShareNtt {
     }
 }
 
-struct SessionShares {
-    rows: usize,
-    shares_per_row: usize,
-    params: StreamParams,
-    /// Length `rows * shares_per_row`, slot-major.
-    entries: Vec<ShareNtt>,
-    /// The MAC tag shares, same layout; empty for an unreplicated (`n = 2`) session.
-    tags: Vec<ShareNtt>,
+enum Held {
+    /// One ring share per row, in the NTT domain with its `tau_{-1}` image.
+    Rows { rows: usize, params: StreamParams, ntt: Vec<ShareNtt> },
+    /// A share of the `tau x n_cols` Freivalds probes of one sketch layer.
+    Probes { layer: u64 },
 }
 
-impl SessionShares {
-    /// The parts of one linear operation that `want` selects, in the order (value slot 0, value
-    /// slot 1, tag slot 0, tag slot 1). `eval` appends one row's `blocks * RING_N` output.
-    fn eval_parts(
-        &self,
-        want: u8,
-        fault: ShardFault,
-        mut eval: impl FnMut(&ShareNtt, &mut Vec<u64>),
-    ) -> Result<Vec<u64>, QuorumNetError> {
-        let valid = if self.shares_per_row == 2 { WANT_ALL } else { WANT_VAL0 };
-        if want == 0 || want & !valid != 0 {
-            return Err(protocol("bad reply selector"));
-        }
-        let mut out = Vec::new();
-        for (bit, set, slot) in [
-            (WANT_VAL0, &self.entries, 0),
-            (WANT_VAL1, &self.entries, 1),
-            (WANT_TAG0, &self.tags, 0),
-            (WANT_TAG1, &self.tags, 1),
-        ] {
-            if want & bit == 0 {
-                continue;
-            }
-            let start = out.len();
-            for r in 0..self.rows {
-                eval(&set[slot * self.rows + r], &mut out);
-            }
-            if bit & WANT_VALUES != 0 && fault.corrupts(slot) && out.len() > start {
-                out[start] = (out[start] + 1) % Q_STREAM;
-            }
-        }
-        Ok(out)
+/// One provisioned share: the shard's evaluation point, the dealt vector (payload, then the
+/// reply and dealing-check pads) and its Merkle root, which the dealing check must list.
+struct HeldShare {
+    alpha: u64,
+    raw: Zeroizing<Vec<u64>>,
+    payload: usize,
+    pad_e: usize,
+    root: [u8; 32],
+    held: Held,
+}
+
+impl HeldShare {
+    fn reply_pads(&self) -> &[u64] {
+        &self.raw[self.payload..self.payload + MERKLE_LEAF * self.pad_e]
     }
 }
 
@@ -478,204 +453,224 @@ impl SessionShares {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShardFault {
     None,
-    /// Adds `1 mod Q_STREAM` to the first coefficient of the chosen share slots' values on
-    /// `UNMASK` and `ENCRYPT_MASK`. The tags stay honest: fixing them needs the client's MAC key.
-    CorruptShares { own: bool, next: bool },
-    /// Flips a byte in the first `SketchBundle` reply on `OP_PAIRWISE_SKETCH`.
-    CorruptSketchFirst,
+    /// Adds `1 mod Q_STREAM` to every computed coefficient `c` with `c % stride == offset`, then
+    /// signs the result: a Byzantine enclave that owns its signing key.
+    Lie { stride: usize, offset: usize },
+    /// Answers the dealing check with a wrong combination.
+    LieCertify,
+    /// Flips a bit of every reply signature.
+    BadSignature,
     /// Answers `PROVISION`, then never replies again: a hung or cut-off enclave.
     Mute,
     /// Answers `PROVISION`, then closes the connection on the next request: a crashed enclave.
     Crash,
 }
 
-impl ShardFault {
-    fn corrupts(self, slot: usize) -> bool {
-        matches!(self, Self::CorruptShares { own, next } if (slot == 0 && own) || (slot == 1 && next))
-    }
-}
-
-#[derive(Default)]
 struct ShardConnState {
+    nonce: [u8; 32],
+    key: SigningKey,
     masks: BTreeMap<[u8; 32], MaskNtt>,
-    sessions: BTreeMap<u32, SessionShares>,
+    sessions: BTreeMap<u32, HeldShare>,
 }
 
 impl ShardConnState {
+    fn new(nonce: [u8; 32], key: SigningKey) -> Self {
+        Self { nonce, key, masks: BTreeMap::new(), sessions: BTreeMap::new() }
+    }
+
+    fn session(&self, id: u32) -> Result<&HeldShare, QuorumNetError> {
+        self.sessions.get(&id).ok_or_else(|| protocol("unknown session"))
+    }
+
+    /// `signature || root || packed values`, the signature over [`ReplyHeader`]. A computed reply
+    /// is first blinded by this shard's share of the request's [`reply_mask`].
+    fn signed(&self, round: u32, op: u8, body: &[u8], sh: &HeldShare, mut values: Vec<u64>, fault: ShardFault) -> Vec<u8> {
+        let digest = request_digest(op, body);
+        if op != OP_CERTIFY {
+            let mask = reply_mask(&self.nonce, round, &digest, sh.reply_pads(), values.len());
+            for (v, m) in values.iter_mut().zip(mask) {
+                *v = (*v + m) % Q_STREAM;
+            }
+        }
+        match fault {
+            ShardFault::Lie { stride, offset } if op != OP_CERTIFY => {
+                for (c, v) in values.iter_mut().enumerate() {
+                    if c % stride == offset {
+                        *v = (*v + 1) % Q_STREAM;
+                    }
+                }
+            }
+            ShardFault::LieCertify if op == OP_CERTIFY => values[0] = (values[0] + 1) % Q_STREAM,
+            _ => {}
+        }
+        let root = payload_root(&values);
+        let header = ReplyHeader {
+            session_nonce: self.nonce,
+            alpha: sh.alpha,
+            round,
+            op,
+            request_digest: digest,
+            count: values.len() as u64,
+            payload_root: root,
+        };
+        let mut sig = self.key.sign(&header.message()).to_bytes();
+        if fault == ShardFault::BadSignature {
+            sig[0] ^= 1;
+        }
+        let mut out = Vec::with_capacity(SIGNED_PREFIX + values.len() * 8);
+        out.extend_from_slice(&sig);
+        out.extend_from_slice(&root);
+        out.extend_from_slice(&pack_q(&values));
+        out
+    }
+
     fn handle(
         &mut self,
+        round: u32,
         op: u8,
-        mut body: &[u8],
+        body: &[u8],
         stats: &ShardStats,
         sketch_layers: &[(StreamLayerParams, IntWeight)],
         fault: ShardFault,
     ) -> Result<Vec<u8>, QuorumNetError> {
+        let mut src = body;
         match op {
             OP_PROVISION => {
-                let id = take_u32(&mut body)?;
-                let rows_raw = take_u32(&mut body)?;
-                let pairwise = (rows_raw & 0x8000_0000) != 0;
-                let rows = (rows_raw & 0x7fff_ffff) as usize;
-                let shares_per_row = if pairwise { 2 } else { 1 };
-                if rows == 0
-                    || rows > MAX_ROWS
-                    || self.sessions.len() >= MAX_SESSIONS
-                    || self.sessions.contains_key(&id)
-                {
+                let id = take_u32(&mut src)?;
+                let alpha = u64::from_le_bytes(take(&mut src, 8)?.try_into().expect("8"));
+                let pad_e = take_u32(&mut src)? as usize;
+                let kind = take(&mut src, 1)?[0];
+                if alpha == 0 || pad_e > MAX_SHARDS || self.sessions.len() >= MAX_SESSIONS || self.sessions.contains_key(&id) {
                     return Err(protocol("bad PROVISION"));
                 }
-                let ell = take_u32(&mut body)? as usize;
-                let z_bits = take_u32(&mut body)?;
-                let is_prod = take(&mut body, 1)?[0];
-                let params = match is_prod {
-                    1 => {
-                        let p = StreamReinsPireProfile::Everyday80.params();
-                        if p.ell != ell || p.z_bits != z_bits {
-                            return Err(protocol("bad production StreamParams in PROVISION"));
+                let (held, count) = match kind {
+                    SHARE_ROWS => {
+                        let rows = take_u32(&mut src)? as usize;
+                        let ell = take_u32(&mut src)? as usize;
+                        let z_bits = take_u32(&mut src)?;
+                        let params = match take(&mut src, 1)?[0] {
+                            1 => {
+                                let p = StreamReinsPireProfile::Everyday80.params();
+                                if p.ell != ell || p.z_bits != z_bits {
+                                    return Err(protocol("bad production StreamParams in PROVISION"));
+                                }
+                                p
+                            }
+                            0 => {
+                                let mut p = StreamParams::insecure_test(RING_N);
+                                p.ell = ell;
+                                p.z_bits = z_bits;
+                                p
+                            }
+                            _ => return Err(protocol("bad production flag in PROVISION")),
+                        };
+                        if rows == 0 || rows > MAX_ROWS {
+                            return Err(protocol("bad PROVISION rows"));
                         }
-                        p
+                        (Held::Rows { rows, params, ntt: Vec::new() }, rows * RING_N)
                     }
-                    0 => {
-                        let mut p = StreamParams::insecure_test(RING_N);
-                        p.ell = ell;
-                        p.z_bits = z_bits;
-                        p
+                    SHARE_PROBES => {
+                        let layer = u64::from_le_bytes(take(&mut src, 8)?.try_into().expect("8"));
+                        let (lp, _) = sketch_layers
+                            .iter()
+                            .find(|(lp, _)| lp.layer == layer)
+                            .ok_or_else(|| protocol(format!("unknown sketch layer {layer}")))?;
+                        (Held::Probes { layer }, STREAM_SKETCH_TAU * lp.n_cols)
                     }
-                    _ => return Err(protocol("bad production flag in PROVISION")),
+                    _ => return Err(protocol("bad PROVISION kind")),
                 };
-                let tag_rows = if pairwise { shares_per_row * rows } else { 0 };
-                let mut flat = Zeroizing::new(unpack_q(body, (shares_per_row * rows + tag_rows) * RING_N)?);
-                let to_ntt = |sh: &[u64]| ShareNtt {
-                    s: ntt_q::transformed(sh),
-                    s_conj: ntt_q::transformed(&tau_minus_one(sh)),
-                };
-                let split = shares_per_row * rows * RING_N;
-                let entries = flat[..split].chunks_exact(RING_N).map(to_ntt).collect();
-                let tags = flat[split..].chunks_exact(RING_N).map(to_ntt).collect();
-                flat.zeroize();
-                self.sessions.insert(
-                    id,
-                    SessionShares {
+                let raw = Zeroizing::new(unpack_q(src, count + pad_len(pad_e))?);
+                let held = match held {
+                    Held::Rows { rows, params, .. } => Held::Rows {
                         rows,
-                        shares_per_row,
                         params,
-                        entries,
-                        tags,
+                        ntt: raw[..count]
+                            .chunks_exact(RING_N)
+                            .map(|sh| ShareNtt { s: ntt_q::transformed(sh), s_conj: ntt_q::transformed(&tau_minus_one(sh)) })
+                            .collect(),
                     },
-                );
+                    probes => probes,
+                };
+                let root = payload_root(&raw);
+                self.sessions.insert(id, HeldShare { alpha, raw, payload: count, pad_e, root, held });
                 stats.sessions_provisioned.fetch_add(1, Ordering::Relaxed);
                 Ok(Vec::new())
             }
+            OP_CERTIFY => {
+                let (id, count, roots) = parse_certify_body(body).ok_or_else(|| protocol("bad CERTIFY"))?;
+                let sh = self.session(id)?;
+                if count != sh.raw.len() as u64 || !roots.contains(&(sh.alpha, sh.root)) {
+                    return Err(protocol("CERTIFY does not list this shard's share"));
+                }
+                let v = certify_values(&self.nonce, body, &sh.raw).to_vec();
+                Ok(self.signed(round, op, body, sh, v, fault))
+            }
             OP_LOAD_MASK => {
-                let mask_id: [u8; 32] = take(&mut body, 32)?.try_into().expect("32");
-                let blocks = take_u32(&mut body)? as usize;
+                let mask_id: [u8; 32] = take(&mut src, 32)?.try_into().expect("32");
+                let blocks = take_u32(&mut src)? as usize;
                 if blocks == 0 || blocks > MAX_BLOCKS || self.masks.len() >= MAX_MASKS {
                     return Err(protocol("bad LOAD_MASK"));
                 }
-                let flat = unpack_q(body, 2 * blocks * RING_N)?;
+                let flat = unpack_q(src, 2 * blocks * RING_N)?;
                 let part = |from: usize| {
                     (0..blocks)
-                        .map(|b| {
-                            ntt_q::transformed(&flat[(from + b) * RING_N..(from + b + 1) * RING_N])
-                        })
+                        .map(|b| ntt_q::transformed(&flat[(from + b) * RING_N..(from + b + 1) * RING_N]))
                         .collect()
                 };
-                self.masks
-                    .insert(mask_id, MaskNtt { a1: part(0), a2: part(blocks) });
+                self.masks.insert(mask_id, MaskNtt { a1: part(0), a2: part(blocks) });
                 Ok(Vec::new())
             }
             OP_ENCRYPT_MASK => {
-                let id = take_u32(&mut body)?;
-                let blocks = take_u32(&mut body)? as usize;
-                let layer = u64::from_le_bytes(take(&mut body, 8)?.try_into().expect("8"));
-                let seed: [u8; 32] = take(&mut body, 32)?.try_into().expect("32");
-                let want = take(&mut body, 1)?[0];
-                if !body.is_empty() || blocks == 0 || blocks > 64 {
+                let id = take_u32(&mut src)?;
+                let blocks = take_u32(&mut src)? as usize;
+                let layer = u64::from_le_bytes(take(&mut src, 8)?.try_into().expect("8"));
+                let seed: [u8; 32] = take(&mut src, 32)?.try_into().expect("32");
+                if !src.is_empty() || blocks == 0 || blocks > 64 {
                     return Err(protocol("bad ENCRYPT_MASK"));
                 }
-                let sess = self
-                    .sessions
-                    .get(&id)
-                    .ok_or_else(|| protocol("unknown session"))?;
-                let a_ntt: Vec<Vec<u64>> = (0..blocks)
-                    .map(|b| ntt_q::transformed(&expand_a_block(&seed, &sess.params, layer, b)))
-                    .collect();
-                let m_out = sess.eval_parts(want, fault, |sh, out| {
+                let sh = self.session(id)?;
+                let Held::Rows { params, ntt, .. } = &sh.held else { return Err(protocol("not a row session")) };
+                let a_ntt: Vec<Vec<u64>> =
+                    (0..blocks).map(|b| ntt_q::transformed(&expand_a_block(&seed, params, layer, b))).collect();
+                let mut out = Vec::with_capacity(ntt.len() * blocks * RING_N);
+                for share in ntt {
                     for a in &a_ntt {
-                        out.extend(ntt_q::mul_inverse(a, &sh.s));
+                        out.extend(ntt_q::mul_inverse(a, &share.s));
                     }
-                })?;
-                Ok(pack_q(&m_out))
+                }
+                Ok(self.signed(round, op, body, sh, out, fault))
             }
             OP_UNMASK => {
-                let id = take_u32(&mut body)?;
-                let mask_id: [u8; 32] = take(&mut body, 32)?.try_into().expect("32");
-                let want = take(&mut body, 1)?[0];
-                if !body.is_empty() {
+                let id = take_u32(&mut src)?;
+                let mask_id: [u8; 32] = take(&mut src, 32)?.try_into().expect("32");
+                if !src.is_empty() {
                     return Err(protocol("bad UNMASK"));
                 }
-                let sess = self
-                    .sessions
-                    .get(&id)
-                    .ok_or_else(|| protocol("unknown session"))?;
-                let mask = self
-                    .masks
-                    .get(&mask_id)
-                    .ok_or_else(|| protocol("unknown mask"))?;
-                let d = sess.eval_parts(want, fault, |sh, out| {
+                let sh = self.session(id)?;
+                let Held::Rows { ntt, .. } = &sh.held else { return Err(protocol("not a row session")) };
+                let mask = self.masks.get(&mask_id).ok_or_else(|| protocol("unknown mask"))?;
+                let mut out = Vec::with_capacity(ntt.len() * mask.a1.len() * RING_N);
+                for share in ntt {
                     for (a1, a2) in mask.a1.iter().zip(&mask.a2) {
-                        out.extend(ntt_q::dot2_inverse(a1, &sh.s, a2, &sh.s_conj));
+                        out.extend(ntt_q::dot2_inverse(a1, &share.s, a2, &share.s_conj));
                     }
-                })?;
+                }
                 stats.unmasks_served.fetch_add(1, Ordering::Relaxed);
-                Ok(pack_q(&d))
+                Ok(self.signed(round, op, body, sh, out, fault))
             }
-            OP_PAIRWISE_SKETCH => {
-                let layer = u64::from_le_bytes(take(&mut body, 8)?.try_into().expect("8"));
-                let s0: [u8; 32] = take(&mut body, 32)?.try_into().expect("32");
-                let s1: [u8; 32] = take(&mut body, 32)?.try_into().expect("32");
-                if !body.is_empty() {
-                    return Err(protocol("bad PAIRWISE_SKETCH"));
+            OP_SKETCH => {
+                let id = take_u32(&mut src)?;
+                if !src.is_empty() {
+                    return Err(protocol("bad SKETCH"));
                 }
-                let (lp, w) = sketch_layers
-                    .iter()
-                    .find(|(lp, _)| lp.layer == layer)
-                    .ok_or_else(|| protocol(format!("unknown sketch layer {layer}")))?;
-                // The two seeds are independent scans of the same weights: run them side by side.
-                let (r0, r1) = thread::scope(|scope| {
-                    let first = scope.spawn(|| eval_sketch_seed_on_layer(lp, w, &s0));
-                    let second = eval_sketch_seed_on_layer(lp, w, &s1);
-                    (first.join().unwrap_or_else(|_| Err(QuorumError::InvalidSketch("sketch worker panicked".into()))), second)
-                });
-                let mut p0 = r0.map_err(|e| protocol(e.to_string()))?.wire;
-                let p1 = r1.map_err(|e| protocol(e.to_string()))?.wire;
-                if matches!(fault, ShardFault::CorruptSketchFirst) && p0.len() > 230 {
-                    p0[230] ^= 0x01;
-                }
-                let mut out = Vec::with_capacity(8 + p0.len() + p1.len());
-                out.extend_from_slice(&(p0.len() as u32).to_le_bytes());
-                out.extend_from_slice(&p0);
-                out.extend_from_slice(&(p1.len() as u32).to_le_bytes());
-                out.extend_from_slice(&p1);
-                Ok(out)
-            }
-            OP_ARBITRATE_SKETCH => {
-                let layer = u64::from_le_bytes(take(&mut body, 8)?.try_into().expect("8"));
-                let seed: [u8; 32] = take(&mut body, 32)?.try_into().expect("32");
-                if !body.is_empty() {
-                    return Err(protocol("bad ARBITRATE_SKETCH"));
-                }
-                let (lp, w) = sketch_layers
-                    .iter()
-                    .find(|(lp, _)| lp.layer == layer)
-                    .ok_or_else(|| protocol(format!("unknown sketch layer {layer}")))?;
-                let p = eval_sketch_seed_on_layer(lp, w, &seed)
-                    .map_err(|e| protocol(e.to_string()))?
-                    .wire;
-                Ok(p)
+                let sh = self.session(id)?;
+                let Held::Probes { layer } = sh.held else { return Err(protocol("not a probe session")) };
+                let (lp, w) = sketch_layers.iter().find(|(lp, _)| lp.layer == layer).expect("checked at PROVISION");
+                let images = shard_sketch_images(lp, w, &sh.raw[..sh.payload])?;
+                Ok(self.signed(round, op, body, sh, images, fault))
             }
             OP_DROP_SESSION => {
-                let id = take_u32(&mut body)?;
+                let id = take_u32(&mut src)?;
                 self.sessions.remove(&id);
                 Ok(Vec::new())
             }
@@ -690,11 +685,7 @@ struct ShardRuntime {
     fault: ShardFault,
 }
 
-fn serve_shard_connection(
-    rt: &ShardRuntime,
-    mut stream: TcpStream,
-    stats: &ShardStats,
-) -> Result<(), QuorumNetError> {
+fn serve_shard_connection(rt: &ShardRuntime, mut stream: TcpStream, stats: &ShardStats) -> Result<(), QuorumNetError> {
     let cfg = &rt.cfg;
     stream.set_nonblocking(false)?;
     stream.set_nodelay(true)?;
@@ -715,13 +706,17 @@ fn serve_shard_connection(
     let nonce: [u8; 32] = hello.payload[..].try_into().expect("32");
     let (x_sk, x_pk) = x25519_keypair();
     let kem = libcrux_ml_kem::mlkem768::generate_key_pair(random::<64>());
+    let key = SigningKey::from_bytes(&Zeroizing::new(random::<32>()));
+    let sig_pk = key.verifying_key().to_bytes();
+    let ek_digest: [u8; 32] = Sha256::digest(kem.pk()).into();
     let evidence = cfg
         .evidence
-        .attest(shard_report_data(&nonce, &kem_binding(&x_pk, kem.pk())), unix_now())
+        .attest(shard_report_data(&nonce, &shard_binding(&x_pk, &ek_digest, &sig_pk)), unix_now())
         .map_err(QuorumNetError::Evidence)?;
-    let mut reply = Vec::with_capacity(32 + MLKEM_EK + 1 + 8 + 1184);
+    let mut reply = Vec::with_capacity(32 + MLKEM_EK + 32 + 1 + 8 + 1184);
     reply.extend_from_slice(&x_pk);
     reply.extend_from_slice(kem.pk());
+    reply.extend_from_slice(&sig_pk);
     encode_evidence(&evidence, &mut reply);
     DrgBinFrame::response(hello.stream_id, OP_HELLO, 0, 0, reply.clone()).write_to(&mut writer)?;
 
@@ -748,7 +743,7 @@ fn serve_shard_connection(
     let (mut rx, mut tx) = session_keys(&x_ss, &*kem_ss, &transcript(&reply, &kex.payload));
     tx.seal(kex.stream_id, OP_KEX | OP_REPLY, b"ok")?.write_to(&mut writer)?;
 
-    let mut state = ShardConnState::default();
+    let mut state = ShardConnState::new(nonce, key);
     while let Some(frame) = read_after_hello(&mut reader)? {
         let body = rx.open(&frame)?;
         if frame.op != OP_PROVISION {
@@ -758,7 +753,7 @@ fn serve_shard_connection(
                 _ => {}
             }
         }
-        let out = match state.handle(frame.op, &body, stats, &rt.sketch_layers, rt.fault) {
+        let out = match state.handle(frame.stream_id, frame.op, &body, stats, &rt.sketch_layers, rt.fault) {
             Ok(payload) => tx.seal(frame.stream_id, frame.op | OP_REPLY, &payload)?,
             Err(e) => tx.seal(frame.stream_id, OP_FAIL, e.to_string().as_bytes())?,
         };
@@ -798,11 +793,7 @@ impl ShardServer {
         let addr = listener.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(ShardStats::default());
-        let rt = Arc::new(ShardRuntime {
-            cfg,
-            sketch_layers,
-            fault,
-        });
+        let rt = Arc::new(ShardRuntime { cfg, sketch_layers, fault });
         let (stop2, stats2) = (stop.clone(), stats.clone());
         let active = Arc::new(AtomicUsize::new(0));
         let handle = thread::spawn(move || {
@@ -828,12 +819,7 @@ impl ShardServer {
                 }
             }
         });
-        Ok(Self {
-            addr,
-            stop,
-            stats,
-            handle: Some(handle),
-        })
+        Ok(Self { addr, stop, stats, handle: Some(handle) })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -858,10 +844,19 @@ impl Drop for ShardServer {
 // Client
 // ---------------------------------------------------------------------------------------------
 
-/// A shard the client stopped using, and why. `Silent` covers a missed deadline, a refusal and a
-/// malformed reply; `Lied` is a contribution caught by the share MAC or by the sketch arbiter.
-/// Replies are sealed under symmetric channel keys, so a record convinces this client, not a
-/// third party.
+/// How a shard failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShardFaultKind {
+    /// No reply before its deadline, a refusal, a dropped connection, or no attested `HELLO`.
+    Silent,
+    /// A reply that does not parse, or whose signature or payload root does not verify.
+    Malformed,
+    /// A signed coefficient off the polynomial the other shards agree on.
+    Lied { coordinate: usize },
+}
+
+/// A shard the client stopped using, and why. A `Lied` record from a computed round names the
+/// [`ShardBlameReceipt`] that convicts it ([`QuorumClient::blame_receipts`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShardFaultRecord {
     pub shard: usize,
@@ -923,280 +918,496 @@ impl ShardConn {
     }
 }
 
-type Replies = Vec<Option<Zeroizing<Vec<u8>>>>;
-
-/// When a shard round may stop waiting short of its deadline.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Hedge {
-    /// Every addressed shard answers or misses the deadline.
-    All,
-    /// Stop once the replies cover every share of the ring (any two of three), after a grace window.
-    Ring,
+/// A shard's `HELLO` reply, before the client has decided to trust it.
+struct Hello {
+    reader: BufReader<TcpStream>,
+    writer: TcpStream,
+    x_pk: [u8; 32],
+    ek: [u8; MLKEM_EK],
+    sig_pk: [u8; 32],
+    evidence: Evidence,
+    reply: Vec<u8>,
 }
 
-/// The least grace a straggler gets after the other shards have covered every share.
-const HEDGE_FLOOR: Duration = Duration::from_millis(50);
+impl Hello {
+    fn fetch(addr: &str, nonce: &[u8; 32], deadline: Instant) -> Result<Self, QuorumNetError> {
+        let left = || deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+        let sa = addr.to_socket_addrs()?.next().ok_or_else(|| protocol(format!("{addr}: no address")))?;
+        let mut stream = TcpStream::connect_timeout(&sa, left())?;
+        stream.set_nodelay(true)?;
+        stream.set_write_timeout(Some(left()))?;
+        stream.write_all(&QUORUM_MAGIC)?;
+        let mut writer = stream.try_clone()?;
+        let mut reader = BufReader::new(stream);
+        DrgBinFrame { stream_id: 0, op: OP_HELLO, flags: 0, matrix_idx: 0, payload: nonce.to_vec() }.write_to(&mut writer)?;
+        let reply = read_frame(&mut DeadlineRead { inner: &mut reader, deadline })?;
+        if reply.op != (OP_HELLO | OP_REPLY) || reply.payload.len() < 32 + MLKEM_EK + 32 + 1 {
+            return Err(protocol(format!("{addr}: malformed quote reply")));
+        }
+        let mut b = &reply.payload[..];
+        let x_pk: [u8; 32] = take(&mut b, 32)?.try_into().expect("32");
+        let ek: [u8; MLKEM_EK] = take(&mut b, MLKEM_EK)?.try_into().expect("ek");
+        let sig_pk: [u8; 32] = take(&mut b, 32)?.try_into().expect("32");
+        let evidence = decode_evidence(&mut b)?;
+        if !b.is_empty() {
+            return Err(protocol(format!("{addr}: trailing bytes after the evidence")));
+        }
+        Ok(Self { reader, writer, x_pk, ek, sig_pk, evidence, reply: reply.payload })
+    }
 
-const fn tag_bit(slot: usize) -> u8 {
-    if slot == 0 {
-        WANT_TAG0
-    } else {
-        WANT_TAG1
+    fn signer(&self) -> AttestedSigner {
+        let mlkem_ek_digest: [u8; 32] = Sha256::digest(self.ek).into();
+        AttestedSigner {
+            quote: ShardQuote {
+                ephemeral_shard_pubkey: shard_binding(&self.x_pk, &mlkem_ek_digest, &self.sig_pk),
+                evidence: self.evidence.clone(),
+            },
+            x25519_pk: self.x_pk,
+            mlkem_ek_digest,
+            sig_pk: self.sig_pk,
+        }
+    }
+
+    /// `KEX` and key confirmation: the sealed channel to an attested shard.
+    fn establish(self, vendor: TeeVendor, deadline: Instant) -> Result<ShardConn, QuorumNetError> {
+        let Self { reader, mut writer, x_pk, ek, reply, .. } = self;
+        let (sk, pk) = x25519_keypair();
+        let ek = libcrux_ml_kem::mlkem768::MlKem768PublicKey::from(ek);
+        if !libcrux_ml_kem::mlkem768::validate_public_key(&ek) {
+            return Err(protocol("invalid ML-KEM key"));
+        }
+        let (ct, kem_ss) = libcrux_ml_kem::mlkem768::encapsulate(&ek, random::<32>());
+        let kem_ss = Zeroizing::new(kem_ss);
+        let mut kex = pk.to_vec();
+        kex.extend_from_slice(ct.as_slice());
+        let x_ss = x25519(&x_pk, &sk)?;
+        let (tx, rx) = session_keys(&x_ss, &*kem_ss, &transcript(&reply, &kex));
+        writer.set_write_timeout(Some(deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1))))?;
+        DrgBinFrame { stream_id: 1, op: OP_KEX, flags: 0, matrix_idx: 0, payload: kex }.write_to(&mut writer)?;
+        let mut conn = ShardConn { vendor, reader, writer, tx, rx };
+        if *conn.receive(1, OP_KEX, deadline)? != b"ok" {
+            return Err(protocol("key confirmation failed"));
+        }
+        Ok(conn)
     }
 }
 
-/// The `count`-long parts of a reply, one per set `want` bit, in bit order.
-fn split_parts(reply: &[u8], want: u8, count: usize) -> Result<Vec<Vec<u64>>, QuorumNetError> {
-    let flat = unpack_q(reply, want.count_ones() as usize * count)?;
-    Ok(flat.chunks_exact(count).map(<[u64]>::to_vec).collect())
+type Outcome = (usize, Result<Zeroizing<Vec<u8>>, QuorumNetError>);
+
+/// One request queued for one shard's worker.
+struct Job {
+    id: u32,
+    op: u8,
+    body: Zeroizing<Vec<u8>>,
+    budget: Duration,
+    reply: mpsc::Sender<Outcome>,
 }
 
-struct ShardPool {
-    /// `None` once a shard is demoted; its connection is closed so a late reply cannot land.
-    shards: Vec<Option<ShardConn>>,
-    vendors: Vec<TeeVendor>,
-    next_id: u32,
-    bytes_up: u64,
-    bytes_down: u64,
-    deadline: Duration,
-    sketch_deadline: Duration,
-    faults: Vec<ShardFaultRecord>,
+/// What the shard workers and the client share.
+#[derive(Default)]
+struct Shared {
+    faults: Mutex<Vec<ShardFaultRecord>>,
+    bytes_up: AtomicU64,
+    bytes_down: AtomicU64,
 }
 
-impl ShardPool {
-    fn live(&self, i: usize) -> bool {
-        self.shards.get(i).is_some_and(Option::is_some)
+impl Shared {
+    fn record(&self, shard: usize, vendor: TeeVendor, op: u8, kind: ShardFaultKind, detail: String) {
+        self.faults.lock().unwrap().push(ShardFaultRecord { shard, vendor, op, kind, detail });
     }
+}
 
-    fn live_indices(&self) -> Vec<usize> {
-        (0..self.shards.len()).filter(|&i| self.live(i)).collect()
-    }
-
-    /// Every share still has a live holder: every shard for a plain additive split, a ring cover
-    /// for the replicated one.
-    fn require_cover(&self, replicated: bool) -> Result<(), QuorumNetError> {
-        let n = self.shards.len();
-        let uncovered = |j: usize| {
-            if replicated {
-                ring_holders(j, n).iter().all(|&(i, _)| !self.live(i))
-            } else {
-                !self.live(j)
+/// The shard's worker: it runs the shard's requests in order, each against its own deadline from
+/// when it starts, and hands every reply to whichever round asked. A shard that errs or misses
+/// its deadline is dropped and its connection closed, so a late frame can never land.
+fn spawn_worker(i: usize, mut conn: ShardConn, alive: Arc<AtomicBool>, shared: Arc<Shared>) -> mpsc::Sender<Job> {
+    let (tx, rx) = mpsc::channel::<Job>();
+    thread::spawn(move || {
+        for job in rx {
+            if !alive.load(Ordering::SeqCst) {
+                break;
             }
-        };
-        match (0..n).find(|&j| uncovered(j)) {
-            None => Ok(()),
-            Some(share) => Err(QuorumNetError::Policy(QuorumError::ShareUnavailable { share })),
-        }
-    }
-
-    fn demote(&mut self, i: usize, op: u8, kind: ShardFaultKind, detail: String) {
-        let was_live = self.shards.get_mut(i).and_then(Option::take).is_some();
-        if was_live || matches!(kind, ShardFaultKind::Lied { .. }) {
-            self.record(i, op, kind, detail);
-        }
-    }
-
-    fn record(&mut self, i: usize, op: u8, kind: ShardFaultKind, detail: String) {
-        self.faults.push(ShardFaultRecord { shard: i, vendor: self.vendors[i], op, kind, detail });
-    }
-
-    /// Send each `(shard, body)` and collect the replies in parallel. A shard that errs or misses
-    /// the deadline is demoted and its slot is `None`. With [`Hedge::Ring`] the round also stops
-    /// waiting once the replies in hand cover every share of the ring, plus a grace window as long
-    /// as the round has taken so far (at least [`HEDGE_FLOOR`]): a hung shard then costs about
-    /// twice the honest latency, not the deadline. A shard cut off this way is demoted too; its
-    /// connection closes when its call times out.
-    fn exchange(&mut self, op: u8, bodies: &[(usize, &[u8])], hedge: Hedge) -> Replies {
-        let n = self.shards.len();
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
-        let budget = match op {
-            OP_PAIRWISE_SKETCH | OP_ARBITRATE_SKETCH => self.sketch_deadline,
-            _ => self.deadline,
-        };
-        let start = Instant::now();
-        let deadline = start + budget;
-        let (tx, rx) = mpsc::channel();
-        let mut sent = vec![false; n];
-        for &(i, body) in bodies {
-            let Some(mut conn) = self.shards.get_mut(i).and_then(Option::take) else { continue };
-            let (body, tx) = (body.to_vec(), tx.clone());
-            thread::spawn(move || {
-                let r = conn.call(id, op, &body, deadline);
-                let _ = tx.send((i, conn, r));
-            });
-            sent[i] = true;
-        }
-        drop(tx);
-        let mut out: Replies = (0..n).map(|_| None).collect();
-        let mut answered = vec![false; n];
-        let mut pending = sent.iter().filter(|&&b| b).count();
-        let mut stop_at = deadline;
-        while pending > 0 {
-            let Some(left) = stop_at.checked_duration_since(Instant::now()) else { break };
-            let Ok((i, conn, r)) = rx.recv_timeout(left) else { break };
-            pending -= 1;
-            match r {
+            let r = conn.call(job.id, job.op, &job.body, Instant::now() + job.budget);
+            let failed = match &r {
                 Ok((up, body)) => {
-                    self.bytes_up += up as u64;
-                    self.bytes_down += body.len() as u64;
-                    self.shards[i] = Some(conn);
-                    answered[i] = true;
-                    out[i] = Some(body);
+                    shared.bytes_up.fetch_add(*up as u64, Ordering::Relaxed);
+                    shared.bytes_down.fetch_add(body.len() as u64, Ordering::Relaxed);
+                    false
                 }
-                Err(e) => self.record(i, op, ShardFaultKind::Silent, e.to_string()),
-            }
-            if stop_at == deadline && hedge == Hedge::Ring && ring_covered(n, |j| answered[j]) {
-                let grace = start.elapsed().max(HEDGE_FLOOR);
-                stop_at = deadline.min(Instant::now() + grace);
+                Err(e) => {
+                    if alive.swap(false, Ordering::SeqCst) {
+                        shared.record(i, conn.vendor, job.op, ShardFaultKind::Silent, e.to_string());
+                    }
+                    true
+                }
+            };
+            let _ = job.reply.send((i, r.map(|(_, body)| body)));
+            if failed {
+                break;
             }
         }
-        for i in 0..n {
-            if sent[i] && !answered[i] && self.shards[i].is_none() && !self.faults.iter().any(|f| f.shard == i && f.kind == ShardFaultKind::Silent) {
-                self.record(
-                    i,
-                    op,
-                    ShardFaultKind::Silent,
-                    format!("no reply {:?} into the round, after the other shards covered every share", start.elapsed()),
-                );
+    });
+    tx
+}
+
+/// The replies of one round, as they arrive.
+struct Flight {
+    round: u32,
+    op: u8,
+    digest: [u8; 32],
+    rx: mpsc::Receiver<Outcome>,
+    outstanding: usize,
+    deadline: Instant,
+}
+
+impl Flight {
+    /// The next successful reply, or `None` once every shard addressed has answered or failed,
+    /// or the round's deadline has passed.
+    fn next(&mut self) -> Option<(usize, Zeroizing<Vec<u8>>)> {
+        while self.outstanding > 0 {
+            let left = self.deadline.checked_duration_since(Instant::now())?;
+            let (i, r) = self.rx.recv_timeout(left).ok()?;
+            self.outstanding -= 1;
+            if let Ok(body) = r {
+                return Some((i, body));
+            }
+        }
+        None
+    }
+
+    /// Replies that have arrived since, without waiting.
+    fn ready(&mut self) -> Vec<(usize, Zeroizing<Vec<u8>>)> {
+        let mut out = Vec::new();
+        while let Ok((i, r)) = self.rx.try_recv() {
+            self.outstanding = self.outstanding.saturating_sub(1);
+            if let Ok(body) = r {
+                out.push((i, body));
             }
         }
         out
     }
+}
 
-    fn exchange_live(&mut self, op: u8, body: &[u8], hedge: Hedge) -> Replies {
-        let live = self.live_indices();
-        let bodies: Vec<(usize, &[u8])> = live.iter().map(|&i| (i, body)).collect();
-        self.exchange(op, &bodies, hedge)
+/// A verified computed reply.
+struct Signed {
+    values: Vec<u64>,
+    root: [u8; 32],
+    sig: [u8; 64],
+}
+
+/// The signed dealing check of one session: the shards' answers, kept for blame receipts. The
+/// round stays open so answers that came after the round returned can still be used.
+struct Dealing {
+    round: u32,
+    body: Vec<u8>,
+    points: BTreeMap<usize, ([u64; CERTIFY_PROBES], [u8; 64])>,
+    late: Option<Flight>,
+    /// The reply pads at `X = 0`: what the client subtracts from every decoded reply.
+    pads: Zeroizing<Vec<u64>>,
+}
+
+struct ShardLink {
+    alpha: u64,
+    domain: ShardDomain,
+    signer: Option<AttestedSigner>,
+    queue: Option<mpsc::Sender<Job>>,
+    alive: Arc<AtomicBool>,
+}
+
+struct ShardPool {
+    links: Vec<ShardLink>,
+    shared: Arc<Shared>,
+    next_id: u32,
+    deadline: Duration,
+    sketch_deadline: Duration,
+    nonce: [u8; 32],
+    cfg: QuorumConfig,
+    pins: QuorumPins,
+    receipts: Vec<ShardBlameReceipt>,
+    /// Shards caught misbehaving (a signed lie or an unverifiable reply): each spends one unit of
+    /// the Byzantine budget `e`, so later rounds wait for fewer replies.
+    byzantine: BTreeSet<usize>,
+}
+
+impl ShardPool {
+    /// Liars that may still be among the live shards.
+    fn byzantine_left(&self) -> usize {
+        self.cfg.max_byzantine_e.saturating_sub(self.byzantine.len())
     }
 
-    /// One parallel round asking each shard in `need` for the tag slots its bits select.
-    fn fetch_tags(
-        &mut self,
-        op: u8,
-        base: &[u8],
-        count: usize,
-        need: &BTreeMap<usize, u8>,
-        into: &mut BTreeMap<(usize, usize), Vec<u64>>,
-    ) {
-        if need.is_empty() {
-            return;
+    /// Replies a round returns at: `t + 1` to interpolate, two per possible liar to correct it,
+    /// and always one spare so the `SCRAPE` screen runs.
+    fn round_target(&self) -> usize {
+        self.cfg.threshold_t + 1 + (2 * self.byzantine_left()).max(1)
+    }
+
+    fn live(&self, i: usize) -> bool {
+        let l = &self.links[i];
+        l.queue.is_some() && l.alive.load(Ordering::SeqCst)
+    }
+
+    fn live_indices(&self) -> Vec<usize> {
+        (0..self.links.len()).filter(|&i| self.live(i)).collect()
+    }
+
+    fn require_live(&self) -> Result<(), QuorumNetError> {
+        let have = self.live_indices().len();
+        let need = self.cfg.threshold_t + 1 + self.byzantine_left().max(1);
+        if have < need {
+            return Err(QuorumError::TooFewReplies { have, need }.into());
         }
-        let bodies: Vec<(usize, Vec<u8>)> = need.iter().map(|(&i, &w)| (i, [base, &[w]].concat())).collect();
-        let refs: Vec<(usize, &[u8])> = bodies.iter().map(|(i, b)| (*i, b.as_slice())).collect();
-        let replies = self.exchange(op, &refs, Hedge::All);
-        for (&i, &w) in need {
-            let Some(reply) = replies[i].as_ref() else { continue };
-            match split_parts(reply, w, count) {
-                Ok(parts) => {
-                    let mut parts = parts.into_iter();
-                    for slot in 0..2 {
-                        if w & tag_bit(slot) != 0 {
-                            into.insert((i, slot), parts.next().expect("one part per bit"));
-                        }
-                    }
-                }
-                Err(e) => self.demote(i, op, ShardFaultKind::Silent, e.to_string()),
-            }
+        Ok(())
+    }
+
+    fn evict(&mut self, i: usize, op: u8, kind: ShardFaultKind, detail: String) {
+        if !matches!(kind, ShardFaultKind::Silent) {
+            self.byzantine.insert(i);
+        }
+        let link = &mut self.links[i];
+        let was_live = link.alive.swap(false, Ordering::SeqCst);
+        link.queue = None;
+        if was_live || matches!(kind, ShardFaultKind::Lied { .. }) {
+            self.shared.record(i, link.domain.vendor, op, kind, detail);
         }
     }
 
-    /// A ring-replicated linear operation (`UNMASK` or `ENCRYPT_MASK`), resolved by
-    /// [`resolve_replicated`]. With every shard live only values travel, and a share whose two
-    /// copies agree needs nothing more. Once a shard is down the tags travel with the values,
-    /// since a share with one live copy must be MAC-checked; any other share that needs a check
-    /// costs one parallel tag round. Faulty shards are demoted.
-    fn replicated_linear(
-        &mut self,
-        op: u8,
-        base: &[u8],
-        count: usize,
-        mac: &ShareMacKey,
-        beta_image: impl FnMut(usize) -> Vec<u64>,
-    ) -> Result<Vec<u64>, QuorumNetError> {
-        self.require_cover(true)?;
-        let n = self.shards.len();
-        let want = if self.live_indices().len() < n { WANT_ALL } else { WANT_VALUES };
-        let replies = self.exchange_live(op, &[base, &[want]].concat(), Hedge::Ring);
-        let mut vals: Vec<Option<[Vec<u64>; 2]>> = vec![None; n];
-        let mut tags: BTreeMap<(usize, usize), Vec<u64>> = BTreeMap::new();
-        for (i, reply) in replies.into_iter().enumerate() {
-            let Some(reply) = reply else { continue };
-            match split_parts(&reply, want, count) {
-                Ok(mut parts) => {
-                    if want & WANT_TAG0 != 0 {
-                        tags.insert((i, 1), parts.pop().expect("tag 1"));
-                        tags.insert((i, 0), parts.pop().expect("tag 0"));
-                    }
-                    let v1 = parts.pop().expect("value 1");
-                    let v0 = parts.pop().expect("value 0");
-                    vals[i] = Some([v0, v1]);
-                }
-                Err(e) => self.demote(i, op, ShardFaultKind::Silent, e.to_string()),
+    fn budget(&self, op: u8) -> Duration {
+        if op == OP_SKETCH { self.sketch_deadline } else { self.deadline }
+    }
+
+    fn dispatch(&mut self, op: u8, bodies: Vec<(usize, Zeroizing<Vec<u8>>)>) -> Flight {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(2);
+        let digest = bodies.first().map_or([0; 32], |(_, b)| request_digest(op, b));
+        let budget = self.budget(op);
+        let (tx, rx) = mpsc::channel();
+        let mut outstanding = 0;
+        for (i, body) in bodies {
+            let Some(q) = &self.links[i].queue else { continue };
+            if q.send(Job { id, op, body, budget, reply: tx.clone() }).is_ok() {
+                outstanding += 1;
             }
         }
-        let mut need: BTreeMap<usize, u8> = BTreeMap::new();
-        for j in 0..n {
-            let copies: Vec<(usize, usize)> =
-                ring_holders(j, n).into_iter().filter(|&(i, _)| vals[i].is_some()).collect();
-            let value = |(i, slot): (usize, usize)| &vals[i].as_ref().expect("live copy")[slot];
-            let agree = matches!(copies.as_slice(), [a, b] if value(*a) == value(*b));
-            if !agree {
-                for (i, slot) in copies {
-                    if !tags.contains_key(&(i, slot)) {
-                        *need.entry(i).or_default() |= tag_bit(slot);
-                    }
-                }
+        Flight { round: id, op, digest, rx, outstanding, deadline: Instant::now() + budget }
+    }
+
+    fn dispatch_live(&mut self, op: u8, body: &[u8]) -> Flight {
+        let bodies = self.live_indices().into_iter().map(|i| (i, Zeroizing::new(body.to_vec()))).collect();
+        self.dispatch(op, bodies)
+    }
+
+    fn open_signed(&self, i: usize, flight: &Flight, count: usize, raw: &[u8]) -> Result<Signed, String> {
+        if raw.len() < SIGNED_PREFIX {
+            return Err("short signed reply".into());
+        }
+        let sig: [u8; 64] = raw[..64].try_into().expect("64");
+        let root: [u8; 32] = raw[64..SIGNED_PREFIX].try_into().expect("32");
+        let values = unpack_q(&raw[SIGNED_PREFIX..], count).map_err(|e| e.to_string())?;
+        if payload_root(&values) != root {
+            return Err("payload does not match its signed root".into());
+        }
+        let header = ReplyHeader {
+            session_nonce: self.nonce,
+            alpha: self.links[i].alpha,
+            round: flight.round,
+            op: flight.op,
+            request_digest: flight.digest,
+            count: count as u64,
+            payload_root: root,
+        };
+        let pk = self.links[i].signer.as_ref().map(|s| s.sig_pk).ok_or("no attested signing key")?;
+        if !header.verify(&pk, &sig) {
+            return Err("reply signature does not verify under the attested key".into());
+        }
+        Ok(Signed { values, root, sig })
+    }
+
+    /// Up to `need` verified replies of `count` residues, the fastest first. A shard whose reply
+    /// fails verification is dropped and does not count.
+    fn collect(&mut self, flight: &mut Flight, count: usize, need: usize) -> Vec<(usize, Signed)> {
+        let mut got = Vec::with_capacity(need);
+        while got.len() < need {
+            let Some((i, raw)) = flight.next() else { break };
+            match self.open_signed(i, flight, count, &raw) {
+                Ok(s) => got.push((i, s)),
+                Err(d) => self.evict(i, flight.op, ShardFaultKind::Malformed, d),
             }
         }
-        self.fetch_tags(op, base, count, &need, &mut tags);
-        let res = resolve_replicated(&vals, count, mac, beta_image, |i, slot| {
-            if let Some(t) = tags.get(&(i, slot)) {
-                return Some(t.clone());
-            }
-            let mut more = BTreeMap::new();
-            self.fetch_tags(op, base, count, &BTreeMap::from([(i, tag_bit(slot))]), &mut more);
-            more.remove(&(i, slot))
-        });
-        for (i, kind) in res.faults {
-            let detail = match kind {
-                ShardFaultKind::Lied { share } => format!("its copy of share {share} failed the share MAC"),
-                ShardFaultKind::Silent => "no tag before the deadline".to_string(),
+        got
+    }
+
+    fn decode(&self, replies: &[(usize, Signed)]) -> Result<crate::enclave_quorum::Decoded, QuorumNetError> {
+        let xs: Vec<u64> = replies.iter().map(|(i, _)| self.links[*i].alpha).collect();
+        let ys: Vec<&[u64]> = replies.iter().map(|(_, s)| s.values.as_slice()).collect();
+        Ok(decode_robust(&xs, &ys, self.cfg.threshold_t, self.byzantine_left(), &mut || OsRng.next_u64())?)
+    }
+
+    /// Deal `shares[i]` and a sharing of fresh pads to every live shard `i`
+    /// (`id || alpha || e || header || share || pads`), then run the signed dealing check.
+    /// `PROVISION` is not awaited: each shard's queue keeps it ahead of the check, which is a
+    /// hedged round like any other.
+    fn deal(&mut self, id: u32, header: &[u8], shares: &[Zeroizing<Vec<u64>>]) -> Result<Dealing, QuorumNetError> {
+        self.require_live()?;
+        let e = self.cfg.max_byzantine_e;
+        let mut word = || OsRng.next_u64();
+        let pads0: Zeroizing<Vec<u64>> = Zeroizing::new((0..pad_len(e)).map(|_| uniform_q(&mut word)).collect());
+        let pad_shares = shamir_split(&pads0, &self.cfg, &mut word)?;
+        let count = shares[0].len() + pads0.len();
+        let mut roots = Vec::new();
+        let mut bodies = Vec::new();
+        for i in self.live_indices() {
+            let a = self.links[i].alpha;
+            let dealt = Zeroizing::new([shares[i].as_slice(), &pad_shares[i]].concat());
+            roots.push((a, payload_root(&dealt)));
+            let mut b = Zeroizing::new(Vec::with_capacity(17 + header.len() + count * 8));
+            b.extend_from_slice(&id.to_le_bytes());
+            b.extend_from_slice(&a.to_le_bytes());
+            b.extend_from_slice(&(e as u32).to_le_bytes());
+            b.extend_from_slice(header);
+            b.extend_from_slice(&pack_q(&dealt));
+            bodies.push((i, b));
+        }
+        let pads = Zeroizing::new(pads0[..MERKLE_LEAF * e].to_vec());
+        drop(self.dispatch(OP_PROVISION, bodies));
+        let body = certify_body(id, count as u64, &roots);
+        let mut flight = self.dispatch_live(OP_CERTIFY, &body);
+        let target = self.round_target();
+        let replies = self.collect(&mut flight, CERTIFY_PROBES, target);
+        let decoded = self.decode(&replies)?;
+        let liars: BTreeSet<usize> = decoded.convictions.iter().map(|c| replies[c.responder].0).collect();
+        for &i in &liars {
+            self.evict(
+                i,
+                OP_CERTIFY,
+                ShardFaultKind::Lied { coordinate: 0 },
+                "dealing check off the polynomial the other shards signed (no third-party receipt: at this step a bad \
+                 share and a lying shard look the same)"
+                    .into(),
+            );
+        }
+        let points = replies
+            .into_iter()
+            .filter(|(i, _)| !liars.contains(i))
+            .map(|(i, s)| (i, ([s.values[0], s.values[1]], s.sig)))
+            .collect();
+        Ok(Dealing { round: flight.round, body, points, late: Some(flight), pads })
+    }
+
+    /// Take in dealing-check answers that arrived after the check returned, keeping those on the
+    /// dealing polynomial.
+    fn drain_late(&mut self, dealing: &mut Dealing) {
+        let Some(mut flight) = dealing.late.take() else { return };
+        let t = self.cfg.threshold_t;
+        for (i, raw) in flight.ready() {
+            let s = match self.open_signed(i, &flight, CERTIFY_PROBES, &raw) {
+                Ok(s) => s,
+                Err(d) => {
+                    self.evict(i, OP_CERTIFY, ShardFaultKind::Malformed, d);
+                    continue;
+                }
             };
-            self.demote(i, op, kind, detail);
-        }
-        res.combined.map_err(QuorumNetError::Policy)
-    }
-
-    /// A plain additive (`n = 2`) linear operation: every shard must answer.
-    fn additive_linear(&mut self, op: u8, base: &[u8], count: usize) -> Result<Vec<u64>, QuorumNetError> {
-        self.require_cover(false)?;
-        let replies = self.exchange_live(op, &[base, &[WANT_VAL0]].concat(), Hedge::All);
-        let mut acc = vec![0u64; count];
-        for (j, reply) in replies.iter().enumerate() {
-            let reply = reply
-                .as_ref()
-                .ok_or(QuorumNetError::Policy(QuorumError::ShareUnavailable { share: j }))?;
-            for (a, x) in acc.iter_mut().zip(unpack_q(reply, count)?) {
-                let s = *a + x;
-                *a = if s >= Q_STREAM { s - Q_STREAM } else { s };
+            let base: Vec<(u64, [u64; CERTIFY_PROBES])> =
+                dealing.points.iter().take(t + 1).map(|(&j, (v, _))| (self.links[j].alpha, *v)).collect();
+            let xs: Vec<u64> = base.iter().map(|b| b.0).collect();
+            let on = (0..CERTIFY_PROBES).all(|k| {
+                let ys: Vec<u64> = base.iter().map(|b| b.1[k]).collect();
+                poly_eval_mod(&poly_interp_mod(&xs, &ys, Q_STREAM), self.links[i].alpha, Q_STREAM) == s.values[k]
+            });
+            if on && base.len() == t + 1 {
+                dealing.points.insert(i, ([s.values[0], s.values[1]], s.sig));
+            } else if base.len() == t + 1 {
+                self.evict(i, OP_CERTIFY, ShardFaultKind::Lied { coordinate: 0 }, "late dealing check off the polynomial".into());
             }
         }
-        Ok(acc)
+        dealing.late = Some(flight);
+    }
+
+    /// One linear operation on the dealt shares: every live shard computes, the round returns at
+    /// the fastest `t + 1 + 2e` signed replies, [`decode_robust`] corrects up to `e` liars, and
+    /// each liar is convicted with a self-checked [`ShardBlameReceipt`] and dropped.
+    fn robust(&mut self, op: u8, body: &[u8], count: usize, dealing: &mut Dealing) -> Result<Vec<u64>, QuorumNetError> {
+        self.require_live()?;
+        let mut flight = self.dispatch_live(op, body);
+        let target = self.round_target();
+        let replies = self.collect(&mut flight, count, target);
+        let mut decoded = self.decode(&replies)?;
+        for (v, m) in decoded.value.iter_mut().zip(reply_mask(&self.nonce, flight.round, &flight.digest, &dealing.pads, count)) {
+            *v = (*v + Q_STREAM - m) % Q_STREAM;
+        }
+        if !decoded.convictions.is_empty() {
+            self.drain_late(dealing);
+            let convicted: BTreeSet<usize> = decoded.convictions.iter().map(|c| c.responder).collect();
+            for c in &decoded.convictions {
+                let detail = match self.blame(&flight, body, dealing, &replies, &convicted, c.responder, c.coordinate) {
+                    Ok(r) => {
+                        self.receipts.push(r);
+                        format!("coefficient {} off the other shards' polynomial; receipt #{}", c.coordinate, self.receipts.len() - 1)
+                    }
+                    Err(why) => format!("coefficient {} off the other shards' polynomial; no receipt: {why}", c.coordinate),
+                };
+                self.evict(replies[c.responder].0, op, ShardFaultKind::Lied { coordinate: c.coordinate }, detail);
+            }
+        }
+        Ok(decoded.value)
+    }
+
+    /// The receipt for reply `accused` lying at `coordinate`, with `t + 1 + e` unconvicted
+    /// witnesses (all of which agree there), checked as a third party would before it is kept.
+    #[allow(clippy::too_many_arguments)]
+    fn blame(
+        &self,
+        flight: &Flight,
+        body: &[u8],
+        dealing: &Dealing,
+        replies: &[(usize, Signed)],
+        convicted: &BTreeSet<usize>,
+        accused: usize,
+        coordinate: usize,
+    ) -> Result<ShardBlameReceipt, String> {
+        let point = |pos: usize| -> Option<BlamePoint> {
+            let (i, s) = &replies[pos];
+            let (cert, csig) = dealing.points.get(i)?;
+            let signer = self.links[*i].signer.clone()?;
+            Some(BlamePoint::new(signer, self.links[*i].alpha, *cert, *csig, &s.values, s.root, s.sig, coordinate))
+        };
+        let accused = point(accused).ok_or("the accused shard's dealing check is not in hand")?;
+        let need = self.cfg.min_replies();
+        let witnesses: Vec<BlamePoint> =
+            (0..replies.len()).filter(|p| !convicted.contains(p)).filter_map(point).take(need).collect();
+        if witnesses.len() < need {
+            return Err(format!("{} witnesses with a dealing check in hand, {need} needed", witnesses.len()));
+        }
+        let r = ShardBlameReceipt {
+            session_nonce: self.nonce,
+            threshold_t: self.cfg.threshold_t,
+            max_byzantine_e: self.cfg.max_byzantine_e,
+            certify_round: dealing.round,
+            certify_body: dealing.body.clone(),
+            round: flight.round,
+            op: flight.op,
+            request_body: body.to_vec(),
+            count: replies[0].1.values.len() as u64,
+            coordinate: coordinate as u64,
+            accused,
+            witnesses,
+        };
+        r.verify(&self.cfg, &self.pins.anchors, &self.pins.allowed_binaries, self.pins.time).map_err(|e| e.to_string())?;
+        Ok(r)
+    }
+
+    /// Send to every live shard and wait for none of them.
+    fn broadcast(&mut self, op: u8, body: &[u8]) {
+        drop(self.dispatch_live(op, body));
     }
 }
 
 #[inline]
 fn center_q_val(v: u64) -> i64 {
-    if v > Q_STREAM / 2 {
-        v as i64 - Q_STREAM as i64
-    } else {
-        v as i64
-    }
+    if v > Q_STREAM / 2 { v as i64 - Q_STREAM as i64 } else { v as i64 }
 }
 
-/// One `StreamReinsPIRe` session whose row secrets have been split across the attested quorum and
-/// zeroized from client RAM.
+/// One `StreamReinsPIRe` session whose row secrets have been Shamir-shared across the attested
+/// quorum and zeroized from client RAM.
 pub struct QuorumSession {
     id: u32,
     rows: usize,
@@ -1204,8 +1415,7 @@ pub struct QuorumSession {
     ksks: Vec<KskUpload>,
     noise_seed: Zeroizing<[u8; 32]>,
     used: Mutex<BTreeSet<(usize, u64)>>,
-    /// The share MAC key when the shares are ring-replicated (`n >= 3`).
-    mac: Option<ShareMacKey>,
+    dealing: Mutex<Dealing>,
     pool: Arc<Mutex<ShardPool>>,
 }
 
@@ -1223,18 +1433,13 @@ impl QuorumSession {
         false
     }
 
-    /// Encrypt `x` (`rows x K`) as `B_in = -S A + E + Delta X mod q`, with `S A` assembled by the
+    /// Encrypt `x` (`rows x K`) as `B_in = -S A + E + Delta X mod q`, with `S A` decoded from the
     /// quorum (`OP_ENCRYPT_MASK`).
-    pub fn encrypt(
-        &self,
-        lp: &StreamLayerParams,
-        x: &[i8],
-    ) -> Result<(StreamQuery, StreamPending), QuorumNetError> {
+    pub fn encrypt(&self, lp: &StreamLayerParams, x: &[i8]) -> Result<(StreamQuery, StreamPending), QuorumNetError> {
         if lp.params != self.params || x.len() != self.rows * lp.k {
             return Err(QuorumNetError::Stream("Shape".into()));
         }
-        lp.check_window(x)
-            .map_err(|e| QuorumNetError::Stream(format!("{e:?}")))?;
+        lp.check_window(x).map_err(|e| QuorumNetError::Stream(format!("{e:?}")))?;
         {
             let mut used = self.used.lock().unwrap();
             if (0..self.rows).any(|t| used.contains(&(t, lp.layer))) {
@@ -1250,33 +1455,10 @@ impl QuorumSession {
         req.extend_from_slice(&(blocks as u32).to_le_bytes());
         req.extend_from_slice(&lp.layer.to_le_bytes());
         req.extend_from_slice(&lp.seed);
-
         let count = self.rows * blocks * RING_N;
         let mask_flat = {
             let mut pool = self.pool.lock().unwrap();
-            match &self.mac {
-                Some(mac) => {
-                    let (params, rows) = (self.params, self.rows);
-                    let mut a_hat: Option<Vec<Vec<u64>>> = None;
-                    let beta_image = |j: usize| {
-                        let a_hat = a_hat.get_or_insert_with(|| {
-                            (0..blocks)
-                                .map(|b| ntt_q::transformed(&expand_a_block(&lp.seed, &params, lp.layer, b)))
-                                .collect()
-                        });
-                        let mut out = Vec::with_capacity(count);
-                        for t in 0..rows {
-                            let beta_hat = ntt_q::transformed(&mac.beta(j, t));
-                            for a in a_hat.iter() {
-                                out.extend(ntt_q::mul_inverse(a, &beta_hat));
-                            }
-                        }
-                        out
-                    };
-                    pool.replicated_linear(OP_ENCRYPT_MASK, &req, count, mac, beta_image)?
-                }
-                None => pool.additive_linear(OP_ENCRYPT_MASK, &req, count)?,
-            }
+            pool.robust(OP_ENCRYPT_MASK, &req, count, &mut self.dealing.lock().unwrap())?
         };
 
         let delta = lp.delta() as i128;
@@ -1298,18 +1480,12 @@ impl QuorumSession {
                         break;
                     }
                     let e = cbd(&mut st) as i128;
-                    let raw = (-(mask_blk[c] as i128) + e + delta * (x[t * lp.k + k] as i128))
-                        .rem_euclid(q_i) as u64;
+                    let raw = (-(mask_blk[c] as i128) + e + delta * (x[t * lp.k + k] as i128)).rem_euclid(q_i) as u64;
                     b_c.push(center_q_val(raw));
                 }
             }
         }
-        let query = StreamQuery {
-            layer: lp.layer,
-            rows: self.rows,
-            k: lp.k,
-            b: b_c.clone(),
-        };
+        let query = StreamQuery { layer: lp.layer, rows: self.rows, k: lp.k, b: b_c.clone() };
         let pending = StreamPending::from_centered(lp, self.rows, b_c);
         Ok((query, pending))
     }
@@ -1320,11 +1496,18 @@ impl QuorumSession {
     }
 }
 
-/// Where to reach one shard and which silicon it must prove.
+/// Where to reach one shard, which silicon it must prove, and who operates it.
 #[derive(Clone, Debug)]
 pub struct ShardEndpoint {
     pub vendor: TeeVendor,
+    pub operator: String,
     pub addr: String,
+}
+
+impl ShardEndpoint {
+    pub fn domain(&self) -> ShardDomain {
+        ShardDomain { vendor: self.vendor, operator: self.operator.clone() }
+    }
 }
 
 /// What the client pins: vendor roots, approved measurements, the vendor floor, and the clock the
@@ -1339,7 +1522,6 @@ pub struct QuorumPins {
 
 pub struct QuorumClient {
     pool: Arc<Mutex<ShardPool>>,
-    shard_vendors: Vec<TeeVendor>,
     loaded: BTreeSet<[u8; 32]>,
     next_session: u32,
     pub vendors: BTreeSet<TeeVendor>,
@@ -1349,112 +1531,141 @@ pub struct QuorumClient {
 }
 
 impl QuorumClient {
-    /// Collect every shard's keys and evidence, verify all of it against the pins, check the
-    /// quorum, and only then open the sealed channels. Nothing but `HELLO` is sent before every
-    /// shard has passed.
-    pub fn connect(endpoints: &[ShardEndpoint], pins: &QuorumPins) -> Result<Self, QuorumNetError> {
+    /// Ask every shard for its keys and evidence in parallel, verify each against the pins, and
+    /// open sealed channels to the shards that pass. Shards that are silent, refused, or past the
+    /// grace window once `t + 1 + 2e` have attested are left out and recorded. Fails, with every
+    /// reason, if fewer than `t + 1 + 2e` attest or the vendor floor is missed; nothing but
+    /// `HELLO` is sent to any shard before that is settled.
+    pub fn connect(endpoints: &[ShardEndpoint], pins: &QuorumPins, cfg: &QuorumConfig) -> Result<Self, QuorumNetError> {
+        cfg.validate()?;
+        if endpoints.len() != cfg.total_n {
+            return Err(QuorumError::BadConfig(format!("{} endpoints for N = {}", endpoints.len(), cfg.total_n)).into());
+        }
+        let domains: Vec<ShardDomain> = endpoints.iter().map(ShardEndpoint::domain).collect();
+        check_diversity(cfg, &domains)?;
+        let nonce: [u8; 32] = random();
         let policy = QuorumPolicy {
             anchors: pins.anchors.clone(),
             allowed_binaries: pins.allowed_binaries.clone(),
             min_distinct_vendors: pins.min_distinct_vendors,
-            session_nonce: random(),
+            session_nonce: nonce,
             time: pins.time,
         };
-        let mut pending = Vec::with_capacity(endpoints.len());
-        let mut quotes = Vec::with_capacity(endpoints.len());
-        for ep in endpoints {
-            let mut stream = TcpStream::connect(&ep.addr)?;
-            stream.set_nodelay(true)?;
-            stream.set_read_timeout(Some(Duration::from_secs(60)))?;
-            stream.set_write_timeout(Some(Duration::from_secs(60)))?;
-            stream.write_all(&QUORUM_MAGIC)?;
-            let mut writer = stream.try_clone()?;
-            let mut reader = BufReader::new(stream);
-            DrgBinFrame {
-                stream_id: 0,
-                op: OP_HELLO,
-                flags: 0,
-                matrix_idx: 0,
-                payload: policy.session_nonce.to_vec(),
-            }
-            .write_to(&mut writer)?;
-            let reply = read_frame(&mut reader)?;
-            if reply.op != (OP_HELLO | OP_REPLY) || reply.payload.len() < 32 + MLKEM_EK + 1 {
-                return Err(protocol(format!("{}: malformed quote reply", ep.addr)));
-            }
-            let mut b = &reply.payload[..];
-            let x_pk: [u8; 32] = take(&mut b, 32)?.try_into().expect("32");
-            let ek: [u8; MLKEM_EK] = take(&mut b, MLKEM_EK)?.try_into().expect("ek");
-            let evidence = decode_evidence(&mut b)?;
-            if !b.is_empty() {
-                return Err(protocol(format!(
-                    "{}: trailing bytes after the evidence",
-                    ep.addr
-                )));
-            }
-            let vendor = evidence.vendor();
-            if vendor != ep.vendor {
-                return Err(protocol(format!(
-                    "{}: quoted {vendor:?}, expected {:?}",
-                    ep.addr, ep.vendor
-                )));
-            }
-            let quote = ShardQuote {
-                ephemeral_shard_pubkey: kem_binding(&x_pk, &ek),
-                evidence,
-            };
-            quotes.push(quote);
-            pending.push((vendor, reader, writer, x_pk, ek, reply.payload));
+        let start = Instant::now();
+        let deadline = start + DEFAULT_HELLO_DEADLINE;
+        let (tx, rx) = mpsc::channel();
+        for (i, ep) in endpoints.iter().enumerate() {
+            let (tx, addr) = (tx.clone(), ep.addr.clone());
+            thread::spawn(move || {
+                let _ = tx.send((i, Hello::fetch(&addr, &nonce, deadline)));
+            });
         }
-        let vendors = policy.verify_quorum(&quotes)?;
+        drop(tx);
+        let need = cfg.round_quorum();
+        let mut accepted: BTreeMap<usize, Hello> = BTreeMap::new();
+        let mut reasons: BTreeMap<usize, String> = BTreeMap::new();
+        let mut keys = BTreeSet::new();
+        let mut stop_at = deadline;
+        for _ in 0..endpoints.len() {
+            let Some(left) = stop_at.checked_duration_since(Instant::now()) else { break };
+            let Ok((i, r)) = rx.recv_timeout(left) else { break };
+            let ep = &endpoints[i];
+            let verdict = r.and_then(|h| {
+                if h.evidence.vendor() != ep.vendor {
+                    return Err(protocol(format!("quoted {:?}, expected {:?}", h.evidence.vendor(), ep.vendor)));
+                }
+                let quote = h.signer().quote;
+                policy.verify_quote(&quote)?;
+                if !keys.insert(quote.ephemeral_shard_pubkey) {
+                    return Err(QuorumError::DuplicateShardKey.into());
+                }
+                Ok(h)
+            });
+            match verdict {
+                Ok(h) => {
+                    accepted.insert(i, h);
+                }
+                Err(e) => {
+                    reasons.insert(i, e.to_string());
+                }
+            }
+            if stop_at == deadline && accepted.len() >= need {
+                stop_at = deadline.min(Instant::now() + start.elapsed().max(HEDGE_FLOOR));
+            }
+        }
+        for i in 0..endpoints.len() {
+            if !accepted.contains_key(&i) {
+                reasons.entry(i).or_insert_with(|| format!("no HELLO within {:?}", start.elapsed()));
+            }
+        }
+        let why = |reasons: &BTreeMap<usize, String>| {
+            reasons
+                .iter()
+                .map(|(i, r)| format!("shard {i} ({:?} at {}): {r}", endpoints[*i].vendor, endpoints[*i].addr))
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        if accepted.len() < need {
+            return Err(QuorumError::TooFewAttested { have: accepted.len(), need, reasons: why(&reasons) }.into());
+        }
+        let vendors: BTreeSet<TeeVendor> = accepted.keys().map(|&i| endpoints[i].vendor).collect();
+        if vendors.len() < pins.min_distinct_vendors {
+            return Err(QuorumError::TooFewVendors { have: vendors.len(), need: pins.min_distinct_vendors }.into());
+        }
 
-        let mut shards = Vec::with_capacity(pending.len());
-        let mut shard_vendors = Vec::with_capacity(pending.len());
-        for (vendor, reader, mut writer, x_pk, ek, reply) in pending {
-            let (sk, pk) = x25519_keypair();
-            let ek = libcrux_ml_kem::mlkem768::MlKem768PublicKey::from(ek);
-            if !libcrux_ml_kem::mlkem768::validate_public_key(&ek) {
-                return Err(protocol("invalid ML-KEM key"));
-            }
-            let (ct, kem_ss) = libcrux_ml_kem::mlkem768::encapsulate(&ek, random::<32>());
-            let kem_ss = Zeroizing::new(kem_ss);
-            let mut kex = pk.to_vec();
-            kex.extend_from_slice(ct.as_slice());
-            let x_ss = x25519(&x_pk, &sk)?;
-            let (tx, rx) = session_keys(&x_ss, &*kem_ss, &transcript(&reply, &kex));
-            DrgBinFrame {
-                stream_id: 1,
-                op: OP_KEX,
-                flags: 0,
-                matrix_idx: 0,
-                payload: kex,
-            }
-            .write_to(&mut writer)?;
-            let mut conn = ShardConn {
-                vendor,
-                reader,
-                writer,
-                tx,
-                rx,
-            };
-            if *conn.receive(1, OP_KEX, Instant::now() + Duration::from_secs(60))? != b"ok" {
-                return Err(protocol("key confirmation failed"));
-            }
-            shard_vendors.push(vendor);
-            shards.push(conn);
+        let kex_deadline = Instant::now() + DEFAULT_HELLO_DEADLINE;
+        let (tx, rx) = mpsc::channel();
+        let mut signers: BTreeMap<usize, AttestedSigner> = BTreeMap::new();
+        for (i, h) in accepted {
+            signers.insert(i, h.signer());
+            let (tx, vendor) = (tx.clone(), endpoints[i].vendor);
+            thread::spawn(move || {
+                let _ = tx.send((i, h.establish(vendor, kex_deadline)));
+            });
         }
+        drop(tx);
+        let mut conns: BTreeMap<usize, ShardConn> = BTreeMap::new();
+        for _ in 0..signers.len() {
+            let Some(left) = kex_deadline.checked_duration_since(Instant::now()) else { break };
+            let Ok((i, r)) = rx.recv_timeout(left) else { break };
+            match r {
+                Ok(c) => {
+                    conns.insert(i, c);
+                }
+                Err(e) => {
+                    reasons.insert(i, format!("key exchange: {e}"));
+                }
+            }
+        }
+        if conns.len() < need {
+            return Err(QuorumError::TooFewAttested { have: conns.len(), need, reasons: why(&reasons) }.into());
+        }
+        let shared = Arc::new(Shared::default());
+        let links = (0..endpoints.len())
+            .map(|i| {
+                let alive = Arc::new(AtomicBool::new(conns.contains_key(&i)));
+                let queue = conns.remove(&i).map(|c| spawn_worker(i, c, alive.clone(), shared.clone()));
+                if queue.is_none() {
+                    let why = reasons.get(&i).cloned().unwrap_or_else(|| "key exchange did not finish".into());
+                    shared.record(i, endpoints[i].vendor, OP_HELLO, ShardFaultKind::Silent, why);
+                }
+                ShardLink { alpha: alpha(i), domain: domains[i].clone(), signer: signers.remove(&i), queue, alive }
+            })
+            .collect();
+        let vendors = (0..endpoints.len()).filter(|i| !reasons.contains_key(i)).map(|i| endpoints[i].vendor).collect();
         Ok(Self {
             pool: Arc::new(Mutex::new(ShardPool {
-                shards: shards.into_iter().map(Some).collect(),
-                vendors: shard_vendors.clone(),
+                links,
+                shared,
                 next_id: 2,
-                bytes_up: 0,
-                bytes_down: 0,
                 deadline: DEFAULT_SHARD_DEADLINE,
                 sketch_deadline: DEFAULT_SKETCH_DEADLINE,
-                faults: Vec::new(),
+                nonce,
+                cfg: cfg.clone(),
+                pins: pins.clone(),
+                receipts: Vec::new(),
+                byzantine: BTreeSet::new(),
             })),
-            shard_vendors,
             loaded: BTreeSet::new(),
             next_session: 1,
             vendors,
@@ -1465,11 +1676,15 @@ impl QuorumClient {
     }
 
     pub fn shard_count(&self) -> usize {
-        self.shard_vendors.len()
+        self.pool.lock().unwrap().links.len()
     }
 
-    /// How long one shard round may take before a silent shard is demoted (default 5 s). A
-    /// demoted shard costs at most one deadline: later rounds go to the live shards only.
+    pub fn config(&self) -> QuorumConfig {
+        self.pool.lock().unwrap().cfg.clone()
+    }
+
+    /// How long one shard may take on one request before it is dropped (default 5 s). A round
+    /// does not wait for it once `t + 1 + 2e` others have answered.
     pub fn set_shard_deadline(&mut self, deadline: Duration) {
         self.pool.lock().unwrap().deadline = deadline;
     }
@@ -1482,30 +1697,29 @@ impl QuorumClient {
     /// Which shards are still in use.
     pub fn live_shards(&self) -> Vec<bool> {
         let pool = self.pool.lock().unwrap();
-        (0..pool.shards.len()).map(|i| pool.live(i)).collect()
+        (0..pool.links.len()).map(|i| pool.live(i)).collect()
     }
 
-    /// Every shard demoted so far, in order.
+    /// Every shard dropped so far, in order.
     pub fn shard_faults(&self) -> Vec<ShardFaultRecord> {
-        self.pool.lock().unwrap().faults.clone()
+        self.pool.lock().unwrap().shared.faults.lock().unwrap().clone()
+    }
+
+    /// The third-party receipts for every shard convicted of a signed lie.
+    pub fn blame_receipts(&self) -> Vec<ShardBlameReceipt> {
+        self.pool.lock().unwrap().receipts.clone()
     }
 
     fn sync_counters(&mut self) {
         let pool = self.pool.lock().unwrap();
-        self.bytes_up = pool.bytes_up;
-        self.bytes_down = pool.bytes_down;
+        self.bytes_up = pool.shared.bytes_up.load(Ordering::Relaxed);
+        self.bytes_down = pool.shared.bytes_down.load(Ordering::Relaxed);
     }
 
-    /// Draw `rows` ternary row secrets from the OS, build the public Galois key upload, split the
-    /// secrets into uniform shares (ring-replicated, each with its MAC tag share, when `n >= 3`),
-    /// provision the live shards, and zeroize every secret in client RAM. Succeeds as long as the
-    /// shards that accepted still hold every share.
-    pub fn new_session(
-        &mut self,
-        params: &StreamParams,
-        crs: &Digest,
-        rows: usize,
-    ) -> Result<QuorumSession, QuorumNetError> {
+    /// Draw `rows` ternary row secrets from the OS, build the public Galois key upload, Shamir-share
+    /// the secrets at degree `t`, deal them to the live shards, run the signed dealing check, and
+    /// zeroize every secret in client RAM.
+    pub fn new_session(&mut self, params: &StreamParams, crs: &Digest, rows: usize) -> Result<QuorumSession, QuorumNetError> {
         if params.n != RING_N || rows == 0 || rows > MAX_ROWS {
             return Err(protocol("the quorum runs the n = 2048 ring, 1..=256 rows"));
         }
@@ -1528,65 +1742,28 @@ impl QuorumClient {
         };
         let id = self.next_session;
         self.next_session += 1;
-        let n = self.shard_count();
-        let replicated = n >= 3;
+        let pool_arc = Arc::clone(&self.pool);
+        let mut pool = pool_arc.lock().unwrap();
+        let cfg = pool.cfg.clone();
         let mut word = || OsRng.next_u64();
-        let mac = replicated.then(|| ShareMacKey::generate(n, &mut word));
-        let mut per_share: Vec<Zeroizing<Vec<u64>>> = (0..n)
-            .map(|_| Zeroizing::new(Vec::with_capacity(rows * RING_N)))
-            .collect();
+        let mut per_shard: Vec<Zeroizing<Vec<u64>>> =
+            (0..cfg.total_n).map(|_| Zeroizing::new(Vec::with_capacity(rows * RING_N))).collect();
         for mut s in secrets {
-            for (f, mut share) in per_share.iter_mut().zip(split_secret(&s, n, &mut word)?) {
+            let lifted = Zeroizing::new(lift_ternary(&s)?);
+            for (f, mut share) in per_shard.iter_mut().zip(shamir_split(&lifted, &cfg, &mut word)?) {
                 f.extend_from_slice(&share);
                 share.zeroize();
             }
             s.zeroize();
         }
-        let per_tag: Vec<Zeroizing<Vec<u64>>> = match &mac {
-            Some(mac) => (0..n)
-                .map(|j| {
-                    let mut t = Zeroizing::new(Vec::with_capacity(rows * RING_N));
-                    for r in 0..rows {
-                        let mut row = mac.tag_share(j, r, &per_share[j][r * RING_N..(r + 1) * RING_N]);
-                        t.extend_from_slice(&row);
-                        row.zeroize();
-                    }
-                    t
-                })
-                .collect(),
-            None => Vec::new(),
-        };
-        let rows_hdr = if replicated { (rows as u32) | 0x8000_0000 } else { rows as u32 };
-        let pool_arc = Arc::clone(&self.pool);
-        let mut pool = pool_arc.lock().unwrap();
-        let live = pool.live_indices();
-        let bodies: Vec<(usize, Zeroizing<Vec<u8>>)> = live
-            .iter()
-            .map(|&i| {
-                let mut payload_q = Zeroizing::new(Vec::with_capacity(
-                    if replicated { 4 } else { 1 } * rows * RING_N,
-                ));
-                payload_q.extend_from_slice(&per_share[i]);
-                if replicated {
-                    payload_q.extend_from_slice(&per_share[(i + 1) % n]);
-                    payload_q.extend_from_slice(&per_tag[i]);
-                    payload_q.extend_from_slice(&per_tag[(i + 1) % n]);
-                }
-                let mut b = Zeroizing::new(Vec::new());
-                b.extend_from_slice(&id.to_le_bytes());
-                b.extend_from_slice(&rows_hdr.to_le_bytes());
-                b.extend_from_slice(&(params.ell as u32).to_le_bytes());
-                b.extend_from_slice(&params.z_bits.to_le_bytes());
-                b.push(params.is_production() as u8);
-                b.extend_from_slice(&pack_q(&payload_q));
-                (i, b)
-            })
-            .collect();
-        drop(per_share);
-        drop(per_tag);
-        let refs: Vec<(usize, &[u8])> = bodies.iter().map(|(i, b)| (*i, b.as_slice())).collect();
-        pool.exchange(OP_PROVISION, &refs, if replicated { Hedge::Ring } else { Hedge::All });
-        pool.require_cover(replicated)?;
+        let mut header = Vec::with_capacity(14);
+        header.push(SHARE_ROWS);
+        header.extend_from_slice(&(rows as u32).to_le_bytes());
+        header.extend_from_slice(&(params.ell as u32).to_le_bytes());
+        header.extend_from_slice(&params.z_bits.to_le_bytes());
+        header.push(params.is_production() as u8);
+        let dealing = pool.deal(id, &header, &per_shard)?;
+        drop(per_shard);
         drop(pool);
         self.sync_counters();
         Ok(QuorumSession {
@@ -1596,30 +1773,22 @@ impl QuorumClient {
             ksks,
             noise_seed: Zeroizing::new(random()),
             used: Mutex::new(BTreeSet::new()),
-            mac,
+            dealing: Mutex::new(dealing),
             pool: Arc::clone(&self.pool),
         })
     }
 
-    /// Ask every live shard to drop the session. A shard that fails is demoted; nothing else
-    /// depends on its answer.
+    /// Ask every live shard to drop the session; nothing depends on the answers.
     pub fn close_session(&mut self, session: QuorumSession) -> Result<(), QuorumNetError> {
-        self.pool.lock().unwrap().exchange_live(OP_DROP_SESSION, &session.id.to_le_bytes(), Hedge::All);
+        self.pool.lock().unwrap().broadcast(OP_DROP_SESSION, &session.id.to_le_bytes());
         self.sync_counters();
         Ok(())
     }
 
-    /// `d = sum_j L(s_j)` with `L(x) = A1 x + A2 tau_{-1}(x)` for every row and block of one layer
-    /// (`rows x blocks x N`). With `n >= 3` ring-replicated shards this completes while any two
-    /// adjacent shards (every pair, for `n = 3`) are live, and a lying shard is named and dropped.
-    pub fn unmask(
-        &mut self,
-        session: &QuorumSession,
-        mask_id: &[u8; 32],
-        mask: &StreamMaskPublic,
-    ) -> Result<Vec<u64>, QuorumNetError> {
+    /// `d = L(s)` with `L(x) = A1 x + A2 tau_{-1}(x)` for every row and block of one layer
+    /// (`rows x blocks x N`), decoded from the fastest `t + 1 + 2e` signed shard replies.
+    pub fn unmask(&mut self, session: &QuorumSession, mask_id: &[u8; 32], mask: &StreamMaskPublic) -> Result<Vec<u64>, QuorumNetError> {
         let blocks = mask.a1.len();
-        let replicated = session.mac.is_some();
         let pool_arc = Arc::clone(&self.pool);
         let mut pool = pool_arc.lock().unwrap();
         if !self.loaded.contains(mask_id) {
@@ -1630,39 +1799,13 @@ impl QuorumClient {
             let mut body = mask_id.to_vec();
             body.extend_from_slice(&(blocks as u32).to_le_bytes());
             body.extend_from_slice(&pack_q(&flat));
-            pool.exchange_live(OP_LOAD_MASK, &body, if replicated { Hedge::Ring } else { Hedge::All });
-            pool.require_cover(replicated)?;
+            pool.broadcast(OP_LOAD_MASK, &body);
             self.loaded.insert(*mask_id);
         }
         let mut base = session.id.to_le_bytes().to_vec();
         base.extend_from_slice(mask_id);
-        let rows = session.rows();
-        let count = rows * blocks * RING_N;
-        let d = match &session.mac {
-            Some(mac) => {
-                let mut hats: Option<Vec<(Vec<u64>, Vec<u64>)>> = None;
-                let beta_image = |j: usize| {
-                    let hats = hats.get_or_insert_with(|| {
-                        mask.a1
-                            .iter()
-                            .zip(&mask.a2)
-                            .map(|(a1, a2)| (ntt_q::transformed(a1), ntt_q::transformed(a2)))
-                            .collect()
-                    });
-                    let mut out = Vec::with_capacity(count);
-                    for t in 0..rows {
-                        let beta = mac.beta(j, t);
-                        let (b_hat, b_conj_hat) = (ntt_q::transformed(&beta), ntt_q::transformed(&tau_minus_one(&beta)));
-                        for (a1, a2) in hats.iter() {
-                            out.extend(ntt_q::dot2_inverse(a1, &b_hat, a2, &b_conj_hat));
-                        }
-                    }
-                    out
-                };
-                pool.replicated_linear(OP_UNMASK, &base, count, mac, beta_image)
-            }
-            None => pool.additive_linear(OP_UNMASK, &base, count),
-        };
+        let count = session.rows() * blocks * RING_N;
+        let d = pool.robust(OP_UNMASK, &base, count, &mut session.dealing.lock().unwrap());
         drop(pool);
         self.sync_counters();
         let d = d?;
@@ -1670,178 +1813,44 @@ impl QuorumClient {
         Ok(d)
     }
 
-    /// The pairwise 2-of-3 sketch over three enclaves, with fresh seeds. If one enclave is caught
-    /// lying it is demoted and the sketch is redrawn once, with fresh seeds, over the two that
-    /// remain: the arbiter saw the disputed seed, so the first draw is never reused.
-    pub fn request_pairwise_sketch(
-        &mut self,
-        lp: &StreamLayerParams,
-    ) -> Result<PairwiseAdditiveSketch, QuorumNetError> {
-        let fresh = || PairwiseSketchSeeds {
-            s_ab: random(),
-            s_bc: random(),
-            s_ca: random(),
-        };
-        match self.request_pairwise_sketch_with_seeds(lp, &fresh()) {
-            Err(QuorumNetError::LyingSketchEnclave { .. }) => self.request_pairwise_sketch_with_seeds(lp, &fresh()),
-            other => other,
-        }
-    }
-
-    /// One pairwise sketch round in one parallel RTT. Enclave `E_i` evaluates the two seeds of
-    /// [`PairwiseSketchSeeds::enclave_pair`]; every seed has two holders, so two live enclaves
-    /// cover all three. Two copies that differ are arbitrated by the third enclave
-    /// (`OP_ARBITRATE_SKETCH`), which names and demotes the liar. A seed with one live copy is
-    /// used as is: a single enclave knows two of the three seeds, so its partial can make the
-    /// sketch reject an honest response but cannot make it accept a wrong one.
-    pub fn request_pairwise_sketch_with_seeds(
-        &mut self,
-        lp: &StreamLayerParams,
-        seeds: &PairwiseSketchSeeds,
-    ) -> Result<PairwiseAdditiveSketch, QuorumNetError> {
-        if self.shard_vendors.len() != 3 {
-            return Err(QuorumNetError::Policy(QuorumError::NeedThreeEnclaves));
-        }
-        let vendors3: [TeeVendor; 3] = [self.shard_vendors[0], self.shard_vendors[1], self.shard_vendors[2]];
-        let req_vecs: Vec<Zeroizing<Vec<u8>>> = (0..3)
-            .map(|idx| {
-                let (s0, s1) = seeds.enclave_pair(idx);
-                let mut b = Zeroizing::new(Vec::with_capacity(72));
-                b.extend_from_slice(&lp.layer.to_le_bytes());
-                b.extend_from_slice(&s0);
-                b.extend_from_slice(&s1);
-                b
-            })
+    /// A Freivalds sketch for `lp` that no `t` shards can read: the client draws the probes,
+    /// Shamir-shares them, and decodes the images from the fastest `t + 1 + 2e` signed enclave
+    /// replies, correcting and convicting up to `e` liars in the same round.
+    pub fn request_sketch(&mut self, lp: &StreamLayerParams) -> Result<QuorumSketch, QuorumNetError> {
+        let rho: Vec<Vec<u64>> = (0..STREAM_SKETCH_TAU)
+            .map(|_| (0..lp.n_cols).map(|_| uniform_q(&mut || OsRng.next_u64())).collect())
             .collect();
+        let id = self.next_session;
+        self.next_session += 1;
         let pool_arc = Arc::clone(&self.pool);
         let mut pool = pool_arc.lock().unwrap();
-        let live = pool.live_indices();
-        let refs: Vec<(usize, &[u8])> = live.iter().map(|&i| (i, req_vecs[i].as_slice())).collect();
-        let replies = pool.exchange(OP_PAIRWISE_SKETCH, &refs, Hedge::Ring);
-        let mut parsed: [Option<(Vec<u8>, Vec<u8>)>; 3] = [None, None, None];
-        for (i, rep) in replies.iter().enumerate() {
-            let Some(rep) = rep else { continue };
-            let mut src = &rep[..];
-            let parse = |src: &mut &[u8]| -> Result<(Vec<u8>, Vec<u8>), QuorumNetError> {
-                let l0 = take_u32(src)? as usize;
-                let p0 = take(src, l0)?.to_vec();
-                let l1 = take_u32(src)? as usize;
-                let p1 = take(src, l1)?.to_vec();
-                if !src.is_empty() {
-                    return Err(protocol("trailing bytes in OP_PAIRWISE_SKETCH reply"));
-                }
-                Ok((p0, p1))
-            };
-            match parse(&mut src) {
-                Ok(p) => parsed[i] = Some(p),
-                Err(e) => pool.demote(i, OP_PAIRWISE_SKETCH, ShardFaultKind::Silent, e.to_string()),
-            }
-        }
-        let refs: [Option<(&[u8], &[u8])>; 3] =
-            std::array::from_fn(|i| parsed[i].as_ref().map(|(a, b)| (a.as_slice(), b.as_slice())));
-        let out = match verify_and_combine_pairwise_sketch(lp, seeds, &vendors3, &refs) {
-            Ok(sk) => Ok(sk),
-            Err(QuorumError::SketchTamperDetected { seed_idx, edge }) => {
-                let [(l, ls), (r, rs)] = sketch_seed_holders(seed_idx);
-                let copy = |e: usize, slot: usize| {
-                    let (a, b) = parsed[e].as_ref().expect("a disputed copy was received");
-                    if slot == 0 { a.as_slice() } else { b.as_slice() }
-                };
-                let arb_idx = (0..3).find(|&e| e != l && e != r).expect("three enclaves");
-                let mut arb_req = Zeroizing::new(Vec::with_capacity(40));
-                arb_req.extend_from_slice(&lp.layer.to_le_bytes());
-                arb_req.extend_from_slice(&seeds.seed_by_index(seed_idx));
-                let tie = pool.exchange(OP_ARBITRATE_SKETCH, &[(arb_idx, arb_req.as_slice())], Hedge::All);
-                match tie[arb_idx]
-                    .as_ref()
-                    .and_then(|tie| identify_lying_sketch_enclave(seed_idx, &vendors3, copy(l, ls), copy(r, rs), tie))
-                {
-                    Some((enclave_idx, vendor)) => {
-                        pool.demote(
-                            enclave_idx,
-                            OP_PAIRWISE_SKETCH,
-                            ShardFaultKind::Lied { share: seed_idx },
-                            format!("sketch partial for seed {seed_idx} contradicts the arbiter"),
-                        );
-                        Err(QuorumNetError::LyingSketchEnclave { enclave_idx, vendor })
-                    }
-                    None => Err(QuorumNetError::Policy(QuorumError::SketchTamperDetected { seed_idx, edge })),
-                }
-            }
-            Err(other) => Err(QuorumNetError::Policy(other)),
-        };
+        let cfg = pool.cfg.clone();
+        let flat: Vec<u64> = rho.iter().flatten().copied().collect();
+        let shares: Vec<Zeroizing<Vec<u64>>> =
+            shamir_split(&flat, &cfg, &mut || OsRng.next_u64())?.into_iter().map(Zeroizing::new).collect();
+        let mut header = vec![SHARE_PROBES];
+        header.extend_from_slice(&lp.layer.to_le_bytes());
+        let images = pool.deal(id, &header, &shares).and_then(|mut dealing| {
+            pool.robust(OP_SKETCH, &id.to_le_bytes(), sketch_image_len(lp), &mut dealing)
+        });
+        pool.broadcast(OP_DROP_SESSION, &id.to_le_bytes());
         drop(pool);
         self.sync_counters();
-        out
+        Ok(QuorumSketch::assemble(lp, rho, &images?)?)
     }
 
-    /// Pre-decrypt verification via `PairwiseAdditiveSketch` followed by attested shard unmasking.
-    pub fn verify_and_decrypt_pairwise(
+    /// The public checks of `StreamSession::verify_and_decrypt` (shape, mask digest, the direct
+    /// relation on every row against `row_ok`), then decryption with the correction decoded from
+    /// the shards. No shard is asked anything about a response that fails.
+    #[allow(clippy::too_many_arguments)]
+    fn checked_decrypt(
         &mut self,
         session: &QuorumSession,
         pending: StreamPending,
         lp: &StreamLayerParams,
         resp: &StreamResponse,
         mask: &StreamMaskPublic,
-        sketch: &PairwiseAdditiveSketch,
-    ) -> Result<Vec<i64>, QuorumNetError> {
-        let (rows, blocks, n) = (session.rows(), lp.blocks(), RING_N);
-        if lp.params != session.params
-            || resp.rows != rows
-            || resp.n_cols != lp.n_cols
-            || resp.b_star.len() != rows * lp.n_cols
-            || resp.b_star.iter().any(|&v| v >= Q_STREAM)
-            || pending.centered().len() != rows * lp.k
-            || *pending.context() != lp.query_context(rows)
-        {
-            return Err(QuorumNetError::Rejected("shape"));
-        }
-        if mask.a1.len() != blocks
-            || mask.a2.len() != blocks
-            || stream_mask_digest(&lp.params, &lp.seed, lp.layer, &lp.w_digest, mask)
-                != lp.mask_digest
-        {
-            return Err(QuorumNetError::Rejected("mask digest"));
-        }
-        for t in 0..rows {
-            if !sketch.verify_row(
-                lp,
-                &pending.centered()[t * lp.k..(t + 1) * lp.k],
-                &resp.b_star[t * lp.n_cols..(t + 1) * lp.n_cols],
-                &session.upload()[t],
-            ) {
-                return Err(QuorumNetError::Rejected("direct relation"));
-            }
-        }
-        let d = self.unmask(session, &lp.mask_digest, mask)?;
-        let delta = i128::from(lp.delta());
-        let mut out = Vec::with_capacity(rows * lp.n_cols);
-        for t in 0..rows {
-            for j in 0..lp.n_cols {
-                let phase = (d[(t * blocks + j / n) * n + j % n] + resp.b_star[t * lp.n_cols + j])
-                    % Q_STREAM;
-                let centered = if phase > Q_STREAM / 2 {
-                    i128::from(phase) - i128::from(Q_STREAM)
-                } else {
-                    i128::from(phase)
-                };
-                out.push((centered + delta / 2).div_euclid(delta) as i64);
-            }
-        }
-        Ok(out)
-    }
-
-    /// The same public checks as `StreamSession::verify_and_decrypt` (shape, mask digest, the
-    /// direct relation on every row), then decryption with the correction assembled from the
-    /// shards. No shard is asked anything about a response that fails.
-    pub fn verify_and_decrypt(
-        &mut self,
-        session: &QuorumSession,
-        pending: StreamPending,
-        lp: &StreamLayerParams,
-        resp: &StreamResponse,
-        mask: &StreamMaskPublic,
-        sketch: &DirectStreamSketch,
+        row_ok: impl Fn(&[i64], &[u64], &KskUpload) -> bool,
     ) -> Result<Vec<i64>, QuorumNetError> {
         let (rows, blocks, n) = (session.rows(), lp.blocks(), RING_N);
         if lp.params != session.params
@@ -1861,8 +1870,7 @@ impl QuorumClient {
             return Err(QuorumNetError::Rejected("mask digest"));
         }
         for t in 0..rows {
-            if !sketch.verify_row(
-                lp,
+            if !row_ok(
                 &pending.centered()[t * lp.k..(t + 1) * lp.k],
                 &resp.b_star[t * lp.n_cols..(t + 1) * lp.n_cols],
                 &session.upload()[t],
@@ -1882,36 +1890,64 @@ impl QuorumClient {
         }
         Ok(out)
     }
+
+    /// Verify against the client's own [`DirectStreamSketch`], then decrypt through the quorum.
+    pub fn verify_and_decrypt(
+        &mut self,
+        session: &QuorumSession,
+        pending: StreamPending,
+        lp: &StreamLayerParams,
+        resp: &StreamResponse,
+        mask: &StreamMaskPublic,
+        sketch: &DirectStreamSketch,
+    ) -> Result<Vec<i64>, QuorumNetError> {
+        self.checked_decrypt(session, pending, lp, resp, mask, |b_in, b_star, ksk| sketch.verify_row(lp, b_in, b_star, ksk))
+    }
+
+    /// Verify against a quorum-built [`QuorumSketch`], then decrypt through the quorum.
+    pub fn verify_and_decrypt_quorum_sketch(
+        &mut self,
+        session: &QuorumSession,
+        pending: StreamPending,
+        lp: &StreamLayerParams,
+        resp: &StreamResponse,
+        mask: &StreamMaskPublic,
+        sketch: &QuorumSketch,
+    ) -> Result<Vec<i64>, QuorumNetError> {
+        self.checked_decrypt(session, pending, lp, resp, mask, |b_in, b_star, ksk| sketch.verify_row(lp, b_in, b_star, ksk))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::enclave_quorum::seeded_words;
     use crate::enclave_quorum::test_rig::Rig;
+    use crate::enclave_quorum::{exposed_shards, privacy_holds, seeded_words};
     use crate::http_node::STREAM_CRS;
     use crate::inference::{Ptq1MatrixWorker, StreamReinsPireServer};
-    use dark_pouw::stream_reinspire::StreamReinsPireProfile;
     use tee_verify_core::verify_evidence;
 
     const REAL_NITRO: &[u8] = include_bytes!("../tests/data/nitro_attestation_doc.bin");
     const REAL_TDX: &[u8] = include_bytes!("../tests/data/tdx_v4_quote.bin");
     const VENDORS: [TeeVendor; 3] = [TeeVendor::AmdSevSnp, TeeVendor::IntelTdx, TeeVendor::AwsNitro];
 
-    fn sources(rig: &Rig, measurement: [u8; 48]) -> Vec<Box<dyn EvidenceSource>> {
-        VENDORS
-            .iter()
-            .map(|&v| Box::new(PkiEvidenceSource::new(v, rig.pki(v).clone(), measurement, unix_now()).unwrap()) as Box<dyn EvidenceSource>)
-            .collect()
+    /// Shard `i` runs on `VENDORS[i % 3]`, operated by `op{i / 3}`: every `(vendor, operator)`
+    /// domain holds one shard.
+    fn endpoint_domain(i: usize) -> (TeeVendor, String) {
+        (VENDORS[i % 3], format!("op{}", i / 3))
     }
 
-    fn serve(sources: Vec<Box<dyn EvidenceSource>>) -> Vec<(ShardServer, ShardEndpoint)> {
-        sources
-            .into_iter()
-            .map(|e| {
-                let vendor = e.vendor();
-                let server = ShardServer::start("127.0.0.1:0", ShardConfig { evidence: e }).unwrap();
-                let endpoint = ShardEndpoint { vendor, addr: server.local_addr().to_string() };
+    fn serve(rig: &Rig, faults: &[ShardFault], layers: &[(StreamLayerParams, IntWeight)]) -> Vec<(ShardServer, ShardEndpoint)> {
+        faults
+            .iter()
+            .enumerate()
+            .map(|(i, &fault)| {
+                let (vendor, operator) = endpoint_domain(i);
+                let src = PkiEvidenceSource::new(vendor, rig.pki(vendor).clone(), rig.binary, unix_now()).unwrap();
+                let server =
+                    ShardServer::start_full("127.0.0.1:0", ShardConfig { evidence: Box::new(src) }, layers.to_vec(), fault)
+                        .unwrap();
+                let endpoint = ShardEndpoint { vendor, operator, addr: server.local_addr().to_string() };
                 (server, endpoint)
             })
             .collect()
@@ -1926,24 +1962,24 @@ mod tests {
         }
     }
 
-    fn poly(seed: u8) -> Vec<u64> {
-        let mut next = seeded_words(&[seed]);
-        let mask = (1u64 << stream_q_bits()) - 1;
-        (0..RING_N)
-            .map(|_| loop {
-                let v = next() & mask;
-                if v < Q_STREAM {
-                    break v;
-                }
-            })
-            .collect()
+    fn endpoints(servers: &[(ShardServer, ShardEndpoint)]) -> Vec<ShardEndpoint> {
+        servers.iter().map(|(_, ep)| ep.clone()).collect()
     }
 
-    fn policy(e: QuorumNetError) -> QuorumError {
-        match e {
-            QuorumNetError::Policy(q) => q,
-            other => panic!("expected a policy error, got {other:?}"),
-        }
+    /// `(t = 4, N = 13, e = 3)`, at most two shards per domain. Thirteen shards on three silicon
+    /// vendors cannot keep a vendor at `<= t`, so the silicon cap is set to what the layout needs.
+    fn big() -> QuorumConfig {
+        layout(4, 13, 3)
+    }
+
+    /// `(t, N, e)` with the silicon cap the round-robin layout over three vendors needs.
+    fn layout(t: usize, n: usize, e: usize) -> QuorumConfig {
+        QuorumConfig { max_per_silicon: n.div_ceil(3), ..QuorumConfig::new(t, n, e).unwrap() }
+    }
+
+    fn poly(seed: u8) -> Vec<u64> {
+        let mut next = seeded_words(&[seed]);
+        (0..RING_N).map(|_| uniform_q(&mut next)).collect()
     }
 
     #[test]
@@ -1976,12 +2012,7 @@ mod tests {
         let now = unix_now();
         let err = PkiEvidenceSource::new(TeeVendor::IntelTdx, rig.nitro.clone(), rig.binary, now).err().unwrap();
         assert!(err.contains("P-256"), "{err}");
-        let mixed = Pki {
-            root: rig.snp.root.clone(),
-            int: rig.snp.int.clone(),
-            leaf: rig.nitro.leaf.clone(),
-            leaf_key: rig.nitro.leaf_key.clone(),
-        };
+        let mixed = Pki { root: rig.snp.root.clone(), int: rig.snp.int.clone(), leaf: rig.nitro.leaf.clone(), leaf_key: rig.nitro.leaf_key.clone() };
         let err = PkiEvidenceSource::new(TeeVendor::AwsNitro, mixed, rig.binary, now).err().unwrap();
         assert!(err.contains("not a chain"), "{err}");
 
@@ -1999,30 +2030,25 @@ mod tests {
     }
 
     #[test]
-    fn three_in_process_shards_attest_provision_and_unmask() {
+    fn four_in_process_shards_attest_deal_certify_and_unmask() {
         let rig = Rig::new();
-        let servers = serve(sources(&rig, rig.binary));
-        let endpoints: Vec<ShardEndpoint> = servers.iter().map(|(_, ep)| ep.clone()).collect();
-        let mut client = QuorumClient::connect(&endpoints, &pins(&rig, rig.binary)).unwrap();
+        let cfg = layout(1, 4, 1);
+        let servers = serve(&rig, &[ShardFault::None; 4], &[]);
+        let mut client = QuorumClient::connect(&endpoints(&servers), &pins(&rig, rig.binary), &cfg).unwrap();
         assert_eq!(client.vendors, VENDORS.into_iter().collect());
         for (s, _) in &servers {
-            let st = s.stats();
-            assert!(st.bytes_after_hello.load(Ordering::Relaxed) > 0, "the KEX frame is counted");
-            assert_eq!(st.sessions_provisioned.load(Ordering::Relaxed), 0);
+            assert!(s.stats().bytes_after_hello.load(Ordering::Relaxed) > 0, "the KEX frame is counted");
         }
         let session = client.new_session(&StreamReinsPireProfile::Everyday80.params(), &STREAM_CRS, 2).unwrap();
-        for (s, _) in &servers {
-            assert_eq!(s.stats().sessions_provisioned.load(Ordering::Relaxed), 1, "every shard got its share");
-        }
         let mask = StreamMaskPublic { a1: vec![poly(1)], a2: vec![poly(2)] };
         let d = client.unmask(&session, &[7; 32], &mask).unwrap();
         assert_eq!(d.len(), 2 * RING_N);
-        assert!(d.iter().all(|&x| x < Q_STREAM));
-        assert!(d.iter().any(|&x| x != 0));
+        assert!(d.iter().all(|&x| x < Q_STREAM) && d.iter().any(|&x| x != 0));
         for (s, _) in &servers {
-            assert_eq!(s.stats().unmasks_served.load(Ordering::Relaxed), 1);
+            assert_eq!(s.stats().sessions_provisioned.load(Ordering::Relaxed), 1, "every shard got its share");
         }
         assert_eq!(client.unmask_rounds, 1);
+        assert!(client.shard_faults().is_empty() && client.blame_receipts().is_empty());
         client.close_session(session).unwrap();
     }
 
@@ -2058,59 +2084,50 @@ mod tests {
         }
     }
 
+    /// With `N = t + 1 + 2e` every shard must attest: one refused shard stops the quorum, and no
+    /// shard receives a byte after `HELLO`. With one spare shard the same refusal only drops it.
     #[test]
     fn bad_evidence_is_refused_before_any_byte_reaches_the_shards() {
         let expected = |fault: Fault, v: TeeVendor| match fault {
-            Fault::UnpinnedRoot => {
-                QuorumError::Evidence { vendor: v, reason: "chain does not end at a pinned root".into() }
-            }
+            Fault::UnpinnedRoot => QuorumError::Evidence { vendor: v, reason: "chain does not end at a pinned root".into() },
             Fault::StaleNonce => QuorumError::StaleNonce,
             Fault::WrongMeasurement => QuorumError::UnpinnedMeasurement,
         };
-        for bad in VENDORS {
-            for fault in [Fault::UnpinnedRoot, Fault::StaleNonce, Fault::WrongMeasurement] {
+        for (bad, fault) in [(0, Fault::UnpinnedRoot), (1, Fault::StaleNonce), (2, Fault::WrongMeasurement)] {
+            for n in [4usize, 5] {
                 let rig = Rig::new();
                 let now = unix_now();
-                let mut srcs = sources(&rig, rig.binary);
+                let v = VENDORS[bad];
                 let inner = match fault {
-                    Fault::UnpinnedRoot => {
-                        PkiEvidenceSource::new(bad, synthetic::vendor_pki(bad, "foreign"), rig.binary, now).unwrap()
-                    }
-                    _ => PkiEvidenceSource::new(bad, rig.pki(bad).clone(), rig.binary, now).unwrap(),
+                    Fault::UnpinnedRoot => PkiEvidenceSource::new(v, synthetic::vendor_pki(v, "foreign"), rig.binary, now).unwrap(),
+                    _ => PkiEvidenceSource::new(v, rig.pki(v).clone(), rig.binary, now).unwrap(),
                 };
-                let i = VENDORS.iter().position(|&v| v == bad).unwrap();
-                srcs[i] = Box::new(Faulted { inner, fault });
-                let servers = serve(srcs);
-                let endpoints: Vec<ShardEndpoint> = servers.iter().map(|(_, ep)| ep.clone()).collect();
-                let err = QuorumClient::connect(&endpoints, &pins(&rig, rig.binary)).err().expect("the quorum must be refused");
-                assert_eq!(policy(err), expected(fault, bad), "{bad:?} {fault:?}");
-                for (s, ep) in &servers {
-                    let st = s.stats();
-                    assert_eq!(st.bytes_after_hello.load(Ordering::Relaxed), 0, "{bad:?} {fault:?}: a byte reached the {:?} shard after HELLO", ep.vendor);
-                    assert_eq!(st.sessions_provisioned.load(Ordering::Relaxed), 0, "{bad:?} {fault:?}: a session was established with the {:?} shard", ep.vendor);
-                    assert_eq!(st.unmasks_served.load(Ordering::Relaxed), 0);
+                let mut servers = serve(&rig, &vec![ShardFault::None; n], &[]);
+                let faulted = ShardServer::start("127.0.0.1:0", ShardConfig { evidence: Box::new(Faulted { inner, fault }) }).unwrap();
+                servers[bad].1.addr = faulted.local_addr().to_string();
+                servers[bad].0 = faulted;
+                let cfg = layout(1, n, 1);
+                // With N = 5 the refused shard may be the only one of its vendor.
+                let pins = QuorumPins { min_distinct_vendors: 2, ..pins(&rig, rig.binary) };
+                let r = QuorumClient::connect(&endpoints(&servers), &pins, &cfg);
+                let want = expected(fault, v).to_string();
+                if n == 4 {
+                    let err = r.err().expect("one refusal leaves fewer than t + 1 + 2e");
+                    assert!(matches!(&err, QuorumNetError::Policy(QuorumError::TooFewAttested { have: 3, need: 4, .. })), "{err}");
+                    assert!(err.to_string().contains(&want), "{err} / {want}");
+                    for (s, _) in &servers {
+                        assert_eq!(s.stats().bytes_after_hello.load(Ordering::Relaxed), 0, "{fault:?}: a byte left the client after HELLO");
+                    }
+                } else {
+                    let client = r.unwrap();
+                    assert_eq!(client.live_shards().iter().filter(|&&b| !b).count(), 1);
+                    let f = client.shard_faults();
+                    assert_eq!((f.len(), f[0].shard, f[0].kind), (1, bad, ShardFaultKind::Silent));
+                    assert!(f[0].detail.contains(&want), "{}", f[0].detail);
+                    assert_eq!(servers[bad].0.stats().bytes_after_hello.load(Ordering::Relaxed), 0);
                 }
             }
         }
-    }
-
-    fn serve_faulted(
-        rig: &Rig,
-        faults: [ShardFault; 3],
-        sketch_layers: &[(StreamLayerParams, IntWeight)],
-    ) -> Vec<(ShardServer, ShardEndpoint)> {
-        sources(rig, rig.binary)
-            .into_iter()
-            .zip(faults)
-            .map(|(e, fault)| {
-                let vendor = e.vendor();
-                let server =
-                    ShardServer::start_full("127.0.0.1:0", ShardConfig { evidence: e }, sketch_layers.to_vec(), fault)
-                        .unwrap();
-                let endpoint = ShardEndpoint { vendor, addr: server.local_addr().to_string() };
-                (server, endpoint)
-            })
-            .collect()
     }
 
     /// One real `n = 2048` layer, an honest worker, and the exact `x W` the quorum must decrypt to.
@@ -2160,128 +2177,139 @@ mod tests {
         client.verify_and_decrypt(&session, pending, &lp, &resp, &l.server.mask_public, &l.sketch)
     }
 
-    fn connect_faulted(rig: &Rig, servers: &[(ShardServer, ShardEndpoint)], deadline: Duration) -> QuorumClient {
-        let endpoints: Vec<ShardEndpoint> = servers.iter().map(|(_, ep)| ep.clone()).collect();
-        let mut client = QuorumClient::connect(&endpoints, &pins(rig, rig.binary)).unwrap();
-        client.set_shard_deadline(deadline);
-        client
+    fn lied(client: &QuorumClient) -> BTreeSet<usize> {
+        client.shard_faults().iter().filter(|f| matches!(f.kind, ShardFaultKind::Lied { .. })).map(|f| f.shard).collect()
     }
 
-    /// Wall time of one quorum unmask of a fresh one-row session (`3` blocks).
-    fn unmask_time(client: &mut QuorumClient) -> Duration {
-        let session = client.new_session(&StreamParams::insecure_test(RING_N), &STREAM_CRS, 1).unwrap();
-        let mask = StreamMaskPublic { a1: (1..4).map(poly).collect(), a2: (4..7).map(poly).collect() };
-        let mut id = [0u8; 32];
-        OsRng.fill_bytes(&mut id);
-        let t = Instant::now();
-        client.unmask(&session, &id, &mask).unwrap();
-        t.elapsed()
-    }
-
-    fn fault_kinds(client: &QuorumClient) -> Vec<(usize, ShardFaultKind)> {
-        client.shard_faults().iter().map(|r| (r.shard, r.kind)).collect()
-    }
-
+    /// `(t = 4, N = 13, e = 3)` over live loopback TCP: two shards hung after provisioning and
+    /// three signing different lies at once. Every round returns with the eleven that answer, the
+    /// plaintext is exact, all three liars are convicted by receipts a third party accepts, and a
+    /// whole domain plus two more shards stays below the threshold.
     #[test]
-    fn two_of_three_quorum_decrypts_through_a_dead_or_lying_shard() {
+    fn t4_n13_quorum_decrypts_through_two_hung_and_three_lying_shards() {
         let rig = Rig::new();
         let l = real_layer();
+        let cfg = big();
         let deadline = Duration::from_secs(5);
-        let none = [ShardFault::None; 3];
 
-        let servers = serve_faulted(&rig, none, &[]);
-        let mut client = connect_faulted(&rig, &servers, deadline);
+        let honest = serve(&rig, &[ShardFault::None; 13], &[]);
+        let mut client = QuorumClient::connect(&endpoints(&honest), &pins(&rig, rig.binary), &cfg).unwrap();
+        client.set_shard_deadline(deadline);
+        let t0 = Instant::now();
         assert_eq!(quorum_round(&mut client, &l).unwrap(), l.expected);
+        let honest_round = t0.elapsed();
         assert!(client.shard_faults().is_empty());
-        let honest_down = client.bytes_down;
-        let honest_unmask = unmask_time(&mut client);
 
-        for dead in 0..3 {
-            let mut f = none;
-            f[dead] = ShardFault::Mute;
-            let servers = serve_faulted(&rig, f, &[]);
-            let mut client = connect_faulted(&rig, &servers, deadline);
-            // The shard hangs on the first round after provisioning; the round does not wait for it.
-            let first_unmask = unmask_time(&mut client);
-            assert_eq!(fault_kinds(&client), vec![(dead, ShardFaultKind::Silent)]);
-            assert_eq!(quorum_round(&mut client, &l).unwrap(), l.expected, "shard {dead} dead");
-            let next_unmask = unmask_time(&mut client);
-            eprintln!(
-                "2-of-3 dead shard {dead}: unmask with all shards {honest_unmask:?}; first round with the hung shard \
-                 {first_unmask:?} (deadline {deadline:?}); later rounds {next_unmask:?}"
-            );
-            assert!(first_unmask < deadline / 4, "hedging, not the deadline, ends the round: {first_unmask:?}");
-            assert!(next_unmask < deadline / 4);
-            assert_eq!(client.live_shards().iter().filter(|&&b| b).count(), 2);
+        let mut faults = [ShardFault::None; 13];
+        let (dead, liars) = ([4usize, 9], [1usize, 6, 11]);
+        for d in dead {
+            faults[d] = ShardFault::Mute;
         }
+        faults[1] = ShardFault::Lie { stride: 1, offset: 0 };
+        faults[6] = ShardFault::Lie { stride: 97, offset: 13 };
+        faults[11] = ShardFault::Lie { stride: 4096, offset: 4095 };
+        let servers = serve(&rig, &faults, &[]);
+        let eps = endpoints(&servers);
+        let mut client = QuorumClient::connect(&eps, &pins(&rig, rig.binary), &cfg).unwrap();
+        client.set_shard_deadline(deadline);
+        let t0 = Instant::now();
+        let got = quorum_round(&mut client, &l);
+        let faulty_round = t0.elapsed();
+        assert_eq!(got.unwrap(), l.expected, "bit-exact through 2 hung + 3 lying shards");
+        assert_eq!(lied(&client), BTreeSet::from(liars), "{:?}", client.shard_faults());
+        eprintln!("t=4 N=13 e=3: honest round {honest_round:?}, with 2 hung + 3 liars {faulty_round:?} (deadline {deadline:?})");
+        assert!(faulty_round < deadline / 5, "no round waited for a hung shard: {faulty_round:?}");
 
-        for (liar, own, next) in [(0, true, false), (1, false, true), (2, true, true)] {
-            {
-                let mut f = none;
-                f[liar] = ShardFault::CorruptShares { own, next };
-                let servers = serve_faulted(&rig, f, &[]);
-                let mut client = connect_faulted(&rig, &servers, deadline);
-                let t = Instant::now();
-                assert_eq!(quorum_round(&mut client, &l).unwrap(), l.expected, "liar {liar} ({own}, {next})");
-                let ms = t.elapsed().as_millis();
-                let faults = fault_kinds(&client);
-                assert_eq!(faults.len(), 1, "{faults:?}");
-                assert!(matches!(faults[0], (i, ShardFaultKind::Lied { .. }) if i == liar), "{faults:?}");
-                assert_eq!(client.shard_faults()[0].vendor, VENDORS[liar]);
-                assert_eq!(client.shard_faults()[0].op, OP_ENCRYPT_MASK, "caught on the first linear round");
-                {
-                    eprintln!(
-                        "2-of-3 liar {liar}: round {ms} ms, bytes down {} vs honest {honest_down}",
-                        client.bytes_down
-                    );
-                }
-            }
+        let receipts = client.blame_receipts();
+        assert_eq!(receipts.len(), 3);
+        let p = pins(&rig, rig.binary);
+        let mut accused = BTreeSet::new();
+        for r in &receipts {
+            let (pk, _) = r.verify(&cfg, &p.anchors, &p.allowed_binaries, p.time).expect("third-party check");
+            let shard = (r.accused.alpha - 1) as usize;
+            assert_eq!(pk, r.accused.signer.sig_pk);
+            assert!(r.witnesses.iter().all(|w| !liars.contains(&((w.alpha - 1) as usize)) && !dead.contains(&((w.alpha - 1) as usize))));
+            accused.insert(shard);
         }
+        assert_eq!(accused, BTreeSet::from(liars));
 
-        // One shard down and one lying: the round fails, the liar is named, no wrong plaintext.
-        for dead in 0..3 {
-            let liar = (dead + 1) % 3;
-            let mut f = none;
-            f[dead] = ShardFault::Mute;
-            f[liar] = ShardFault::CorruptShares { own: true, next: true };
-            let servers = serve_faulted(&rig, f, &[]);
-            let mut client = connect_faulted(&rig, &servers, deadline);
-            let err = quorum_round(&mut client, &l).expect_err("two faults exceed 2-of-3");
-            assert!(matches!(err, QuorumNetError::Policy(QuorumError::ShareUnavailable { .. })), "{err:?}");
-            let faults = fault_kinds(&client);
-            assert!(faults.contains(&(dead, ShardFaultKind::Silent)), "{faults:?}");
-            assert!(faults.iter().any(|&(i, k)| i == liar && matches!(k, ShardFaultKind::Lied { .. })), "{faults:?}");
-            assert!(faults.iter().all(|&(i, _)| i == dead || i == liar), "{faults:?}");
+        // The liars are gone; the next round runs on the eight honest live shards.
+        let t0 = Instant::now();
+        assert_eq!(quorum_round(&mut client, &l).unwrap(), l.expected);
+        eprintln!("next round, liars evicted: {:?}", t0.elapsed());
+        assert!(t0.elapsed() < deadline / 5);
+
+        // Privacy: a whole (vendor, operator) domain plus two more shards is four shares <= t.
+        let domains: Vec<ShardDomain> = eps.iter().map(ShardEndpoint::domain).collect();
+        check_diversity(&cfg, &domains).unwrap();
+        let mut pair = domains.clone();
+        pair[3].operator = "op0".into();
+        let exposed = exposed_shards(&pair, &BTreeSet::new(), &BTreeSet::from([pair[0].clone()]), &BTreeSet::from([5, 7]));
+        assert_eq!(exposed.len(), 4);
+        assert!(privacy_holds(&cfg, &exposed));
+        let silicon = exposed_shards(&domains, &BTreeSet::from([TeeVendor::AmdSevSnp]), &BTreeSet::new(), &BTreeSet::new());
+        assert!(!privacy_holds(&cfg, &silicon) && !cfg.silicon_break_safe(), "three vendors cannot hide thirteen shards at t = 4");
+    }
+
+    /// `N = t + 1 + 2e`, so every reply is read and every fault is seen in its first round.
+    #[test]
+    fn dealing_liars_and_forged_signatures_are_dropped_without_a_stall() {
+        let rig = Rig::new();
+        let l = real_layer();
+        let cfg = layout(1, 4, 1);
+        for (bad, fault, kind) in [
+            (2, ShardFault::LieCertify, ShardFaultKind::Lied { coordinate: 0 }),
+            (3, ShardFault::BadSignature, ShardFaultKind::Malformed),
+            (0, ShardFault::Crash, ShardFaultKind::Silent),
+        ] {
+            let mut f = [ShardFault::None; 4];
+            f[bad] = fault;
+            let servers = serve(&rig, &f, &[]);
+            let mut client = QuorumClient::connect(&endpoints(&servers), &pins(&rig, rig.binary), &cfg).unwrap();
+            assert_eq!(quorum_round(&mut client, &l).unwrap(), l.expected, "{fault:?}");
+            let faults = client.shard_faults();
+            assert_eq!(faults.len(), 1, "{faults:?}");
+            assert_eq!((faults[0].shard, faults[0].kind), (bad, kind));
+            assert!(client.blame_receipts().is_empty());
         }
     }
 
     #[test]
-    fn pairwise_sketch_survives_a_dead_enclave_and_redraws_without_a_liar() {
+    fn quorum_sketch_is_built_through_a_crashed_and_a_lying_enclave() {
         let rig = Rig::new();
         let l = real_layer();
         let lp = l.server.layer.public;
         let layers = vec![(lp, l.server.weight.clone())];
-        let deadline = Duration::from_millis(400);
-        for (bad, fault) in [(0, ShardFault::Crash), (1, ShardFault::CorruptSketchFirst)] {
-            let mut f = [ShardFault::None; 3];
-            f[bad] = fault;
-            let servers = serve_faulted(&rig, f, &layers);
-            let mut client = connect_faulted(&rig, &servers, deadline);
-            let t = Instant::now();
-            let sketch = client.request_pairwise_sketch(&lp).unwrap();
-            eprintln!("pairwise sketch with {fault:?} at enclave {bad}: {:?}", t.elapsed());
-            let faults = fault_kinds(&client);
-            assert_eq!(faults.len(), 1, "{faults:?}");
-            assert_eq!(faults[0].0, bad);
-            let session = client.new_session(&StreamParams::insecure_test(RING_N), &STREAM_CRS, 1).unwrap();
-            let (q, pending) = session.encrypt(&lp, &l.x).unwrap();
-            let pre = l.server.prestage(session.upload()).unwrap();
-            let (resp, _) = l.server.respond(&q, &pre).unwrap();
-            let got = client
-                .verify_and_decrypt_pairwise(&session, pending, &lp, &resp, &l.server.mask_public, &sketch)
-                .unwrap();
-            assert_eq!(got, l.expected, "{fault:?} at {bad}");
-            assert!(!sketch.is_retired());
-        }
+        let cfg = layout(2, 7, 2);
+        let mut f = [ShardFault::None; 7];
+        f[0] = ShardFault::Crash;
+        f[5] = ShardFault::Lie { stride: 1000, offset: 7 };
+        let servers = serve(&rig, &f, &layers);
+        let mut client = QuorumClient::connect(&endpoints(&servers), &pins(&rig, rig.binary), &cfg).unwrap();
+        client.set_sketch_deadline(Duration::from_secs(30));
+        let t = Instant::now();
+        let sketch = client.request_sketch(&lp).unwrap();
+        eprintln!("(2, 7) quorum sketch with a crashed and a lying enclave: {:?}", t.elapsed());
+        assert_eq!(lied(&client), BTreeSet::from([5]));
+        let p = pins(&rig, rig.binary);
+        assert!(client.blame_receipts()[0].verify(&cfg, &p.anchors, &p.allowed_binaries, p.time).is_ok());
+
+        let session = client.new_session(&StreamParams::insecure_test(RING_N), &STREAM_CRS, 1).unwrap();
+        let (q, pending) = session.encrypt(&lp, &l.x).unwrap();
+        let pre = l.server.prestage(session.upload()).unwrap();
+        let (resp, _) = l.server.respond(&q, &pre).unwrap();
+        let got = client
+            .verify_and_decrypt_quorum_sketch(&session, pending, &lp, &resp, &l.server.mask_public, &sketch)
+            .unwrap();
+        assert_eq!(got, l.expected);
+        assert!(!sketch.is_retired());
+        let session = client.new_session(&StreamParams::insecure_test(RING_N), &STREAM_CRS, 1).unwrap();
+        let (q, pending) = session.encrypt(&lp, &l.x).unwrap();
+        let pre = l.server.prestage(session.upload()).unwrap();
+        let (mut resp, _) = l.server.respond(&q, &pre).unwrap();
+        resp.b_star[3] = (resp.b_star[3] + 1) % Q_STREAM;
+        let err = client.verify_and_decrypt_quorum_sketch(&session, pending, &lp, &resp, &l.server.mask_public, &sketch);
+        assert!(matches!(err, Err(QuorumNetError::Rejected("direct relation"))));
+        assert!(sketch.is_retired());
     }
 }

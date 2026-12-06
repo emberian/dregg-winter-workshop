@@ -887,9 +887,16 @@ pub fn scrape_rho(sub_domain: &[u8], q: u64, deg: usize, l: usize, xs: &[u64], y
 ///
 /// Requires `m >= deg + 2` (with `m == deg + 1` there is no dual code and nothing can be detected).
 pub fn scrape_dual_check(xs: &[u64], bary: &[u64], ys: &[u64], deg: usize, rho: u64, q: u64) -> bool {
+    assert_eq!(ys.len(), xs.len());
+    mod_dot(&scrape_dual_weights(xs, bary, deg, rho, q), ys, q) == 0
+}
+
+/// The weights `w_j G_j` of [`scrape_dual_check`]: one random dual codeword of the degree-`deg` RS code on `xs`.
+/// Computed once, it screens any number of received columns at `m` multiplications each, which is how a batch
+/// of openings that share one evaluation set (every coefficient of a shard reply) is checked in one pass.
+pub fn scrape_dual_weights(xs: &[u64], bary: &[u64], deg: usize, rho: u64, q: u64) -> Vec<u64> {
     let m = xs.len();
     assert_eq!(bary.len(), m);
-    assert_eq!(ys.len(), m);
     assert!(m >= deg + 2, "scrape_dual_check needs m >= deg + 2");
     let dual_len = (m - deg - 1) as u64;
     let mut num = Vec::with_capacity(m);
@@ -905,10 +912,7 @@ pub fn scrape_dual_check(xs: &[u64], bary: &[u64], ys: &[u64], deg: usize, rho: 
         }
     }
     let den_inv = mod_batch_inv(&den, q);
-    let weights: Vec<u64> = (0..m)
-        .map(|j| mod_mul(mod_mul(bary[j], num[j], q), den_inv[j], q))
-        .collect();
-    mod_dot(&weights, ys, q) == 0
+    (0..m).map(|j| mod_mul(mod_mul(bary[j], num[j], q), den_inv[j], q)).collect()
 }
 
 // =========================================================================================================
