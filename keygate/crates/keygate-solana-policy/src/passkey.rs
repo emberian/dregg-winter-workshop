@@ -29,8 +29,12 @@
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 pub use panzk_passkey::delegation::{
-    blinded_key_commitment, channel_key_commitment, delegation_challenge, derive_commitment_blind,
-    es256_cose_key, ChannelDelegationScope, DelegationBundle, DELEGATE_DOMAIN, KEY_COMMIT_DOMAIN,
+    blake3_pair, blinded_key_commitment, channel_key_commitment, delegation_challenge,
+    derive_commitment_blind, derive_nullifier_key, es256_cose_key, pool_chan_nym, pool_id_leaf,
+    pool_merkle_root, pool_nullifier, pool_pk_hash, redelegation_ticket_nonce,
+    ChannelDelegationScope, DelegationBundle, PoolDelegationBundle, PoolStatement, PoolWitness,
+    UnifiedDelegationBundle, DEFAULT_POOL_DEPTH, DELEGATE_DOMAIN, FAST_POOL_DEPTH,
+    KEY_COMMIT_DOMAIN, MAX_POOL_DEPTH,
 };
 use panzk_passkey::zk_passkey::PasskeyProfile;
 use ring::digest;
@@ -43,6 +47,11 @@ const MAX_CLIENT_DATA_JSON: usize = 4096;
 /// Maximum serialized `DRGDEL02` bundle accepted by the broker (`768 KiB`, covering both
 /// `Everyday80` ~200 KiB and `Standard128` ~340 KiB proofs with headroom).
 pub const MAX_ZK_BUNDLE_BYTES: usize = 768 << 10;
+/// Fixed single-channel-per-leaf pool ticket nonce (`[0u8; 32]`) for deployments that bind each
+/// deposited `DRGPOOL1` Merkle leaf to at most one channel enrollment. Deployments that instead
+/// issue per-enrollment single-use challenges pass that server-issued 32-byte nonce directly as
+/// `expected_ticket_nonce` into [`verify_anon_pool_zk_bundle`].
+pub const SINGLE_CHANNEL_POOL_TICKET_NONCE: [u8; 32] = [0u8; 32];
 const FLAG_USER_PRESENT: u8 = 0x01;
 const FLAG_USER_VERIFIED: u8 = 0x04;
 
@@ -103,6 +112,34 @@ pub struct PasskeyAssertion {
     pub signature: Vec<u8>,
 }
 
+/// Relying-party and `DRGPOOL1` anonymous Merkle-pool policy for verifying known-key-unlinkable
+/// `DRGDEL02` v3 bundles without pinning or revealing any individual hardware passkey `(qx, qy)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnonPoolPolicy {
+    /// Stable pool identifier (matches on-chain `DRGPOOL1` `pool_id`).
+    pub pool_id: [u8; 32],
+    /// Accepted recent `DRGPOOL1` `sol_blake3` Merkle roots (`64`-root ring buffer).
+    pub valid_pool_roots: Vec<[u8; 32]>,
+    /// Required Merkle depth (`FAST_POOL_DEPTH = 10` or `DEFAULT_POOL_DEPTH = 20`).
+    pub expected_depth: usize,
+    /// `SHA-256(rp_id)`.
+    pub rp_id_hash: [u8; 32],
+    /// Exact WebAuthn `origin` string.
+    pub origin: String,
+    /// Spend and velocity ceilings channels enrolled from this pool must stay inside.
+    pub ceilings: PasskeyCeilings,
+}
+
+/// Verified anonymous-pool delegation output (`chan_nym` + `nullifier` + `pool_root`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedPoolDelegation {
+    pub chan_nym: [u8; 32],
+    pub nullifier: [u8; 32],
+    pub pool_root: [u8; 32],
+    pub ticket_nonce: [u8; 32],
+    pub bundle: PoolDelegationBundle,
+}
+
 /// Authorization proof presented when enrolling a channel under a pinned passkey.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PasskeyProof {
@@ -134,6 +171,14 @@ pub enum PasskeyError {
     MalformedBundle(String),
     #[error("unsupported ZK passkey proof profile")]
     UnsupportedProfile,
+    #[error("anonymous pool depth {got} does not match expected {expected}")]
+    InvalidPoolDepth { expected: usize, got: usize },
+    #[error("anonymous pool Merkle root is not in the policy's recent-root ring buffer")]
+    UnknownPoolRoot,
+    #[error("anonymous pool ticket_nonce does not match expected value")]
+    TicketNonceMismatch,
+    #[error("anonymous pool {0} must be non-zero")]
+    ZeroPoolIdentifier(&'static str),
     #[error("zero-knowledge passkey delegation proof rejected: {0}")]
     ZkProofRejected(String),
     #[error("authenticatorData is shorter than 37 bytes")]
@@ -304,6 +349,104 @@ pub fn verify_passkey_zk_bundle(
         .map_err(|e| PasskeyError::ZkProofRejected(format!("{e:?}")))?;
 
     Ok(bundle)
+}
+
+/// Verify a known-key-unlinkable anonymous Merkle-pool `DRGDEL02` v3 [`PoolDelegationBundle`]
+/// against `policy` (without knowing or pinning `(qx, qy)`), enforcing:
+/// * valid `(pk_chan, epoch, channel_id, spend_cap, expiry_epoch)` scope;
+/// * `pool.depth == policy.expected_depth` and `pool.pool_root` present in `policy.valid_pool_roots`;
+/// * non-zero `chan_nym` and `nullifier`, `pool.channel_pda == scope.channel_id`, **mandatory**
+///   `pool.ticket_nonce == *expected_ticket_nonce` match (e.g. [`SINGLE_CHANNEL_POOL_TICKET_NONCE`]
+///   for 1-channel-per-leaf or a server-issued single-use challenge nonce — prevents one leaf from
+///   minting unlimited `(chan_nym, nullifier)` pairs by varying `ticket_nonce`), `rp_id_hash`,
+///   `origin`, `require_uv == true`, and shipping `Everyday80`/`Standard128` profile;
+/// * full `ZkPasskeySystem::new_pool` + optional Ed25519 voucher verification.
+pub fn verify_anon_pool_zk_bundle(
+    policy: &AnonPoolPolicy,
+    pk_chan: &[u8; 32],
+    epoch: u64,
+    scope: &ChannelDelegationScope,
+    expected_ticket_nonce: &[u8; 32],
+    bundle_bytes: &[u8],
+) -> Result<VerifiedPoolDelegation, PasskeyError> {
+    validate_scope(epoch, scope)?;
+    if bundle_bytes.len() > MAX_ZK_BUNDLE_BYTES {
+        return Err(PasskeyError::PayloadTooLarge);
+    }
+    let bundle = PoolDelegationBundle::from_bytes(bundle_bytes)
+        .map_err(|e| PasskeyError::MalformedBundle(format!("{e:?}")))?;
+
+    if !matches!(
+        bundle.profile,
+        PasskeyProfile::Everyday80 | PasskeyProfile::Standard128
+    ) {
+        return Err(PasskeyError::UnsupportedProfile);
+    }
+    if bundle.pool.depth != policy.expected_depth {
+        return Err(PasskeyError::InvalidPoolDepth {
+            expected: policy.expected_depth,
+            got: bundle.pool.depth,
+        });
+    }
+    if !policy.valid_pool_roots.contains(&bundle.pool.pool_root) {
+        return Err(PasskeyError::UnknownPoolRoot);
+    }
+    if bundle.pool.chan_nym == [0u8; 32] {
+        return Err(PasskeyError::ZeroPoolIdentifier("chan_nym"));
+    }
+    if bundle.pool.nullifier == [0u8; 32] {
+        return Err(PasskeyError::ZeroPoolIdentifier("nullifier"));
+    }
+    if bundle.pool.channel_pda != scope.channel_id {
+        return Err(PasskeyError::ScopeMismatch("channel_pda"));
+    }
+    if bundle.pool.ticket_nonce != *expected_ticket_nonce {
+        return Err(PasskeyError::TicketNonceMismatch);
+    }
+    let bundle_rp_hash: [u8; 32] = digest::digest(&digest::SHA256, &bundle.rp_id)
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 is 32 bytes");
+    if bundle_rp_hash != policy.rp_id_hash {
+        return Err(PasskeyError::RpIdMismatch);
+    }
+    if bundle.origin != policy.origin {
+        return Err(PasskeyError::OriginMismatch);
+    }
+    if !bundle.require_uv {
+        return Err(PasskeyError::UserVerificationMissing);
+    }
+    if bundle.pk_chan != *pk_chan {
+        return Err(PasskeyError::ScopeMismatch("pk_chan"));
+    }
+    if bundle.epoch != epoch {
+        return Err(PasskeyError::ScopeMismatch("epoch"));
+    }
+    if bundle.scope.channel_id != scope.channel_id {
+        return Err(PasskeyError::ScopeMismatch("channel_id"));
+    }
+    if bundle.scope.spend_cap != scope.spend_cap {
+        return Err(PasskeyError::ScopeMismatch("spend_cap"));
+    }
+    if bundle.scope.expiry_epoch != scope.expiry_epoch {
+        return Err(PasskeyError::ScopeMismatch("expiry_epoch"));
+    }
+
+    bundle
+        .verify_with(|pk, msg, sig| {
+            signature::UnparsedPublicKey::new(&signature::ED25519, pk)
+                .verify(msg, sig)
+                .is_ok()
+        })
+        .map_err(|e| PasskeyError::ZkProofRejected(format!("{e:?}")))?;
+
+    Ok(VerifiedPoolDelegation {
+        chan_nym: bundle.pool.chan_nym,
+        nullifier: bundle.pool.nullifier,
+        pool_root: bundle.pool.pool_root,
+        ticket_nonce: bundle.pool.ticket_nonce,
+        bundle,
+    })
 }
 
 /// Verify either a zero-knowledge `DRGDEL02` delegation bundle or a channel-scoped direct
@@ -505,6 +648,59 @@ pub mod testing {
                 voucher: None,
             };
             (bundle, commitment_blind)
+        }
+
+        /// Extract `(qx, qy)` coordinates of this test passkey.
+        pub fn pubkey_xy(&self) -> ([u8; 32], [u8; 32]) {
+            let pub_bytes = self.key.public_key().as_ref();
+            (
+                pub_bytes[1..33].try_into().unwrap(),
+                pub_bytes[33..65].try_into().unwrap(),
+            )
+        }
+
+        /// Prove a real `panzk-passkey` anonymous Merkle-pool `DRGDEL02` v3 bundle.
+        #[allow(clippy::too_many_arguments)]
+        pub fn delegate_anon_pool_zk(
+            &self,
+            pk_chan: &[u8; 32],
+            epoch: u64,
+            scope: &ChannelDelegationScope,
+            pool_root: [u8; 32],
+            ticket_nonce: [u8; 32],
+            pool_witness: &PoolWitness,
+            seed: [u8; 32],
+        ) -> PoolDelegationBundle {
+            let (qx, qy) = self.pubkey_xy();
+            let cose = es256_cose_key(&qx, &qy).to_vec();
+            let assertion = self.delegate(pk_chan, epoch, scope);
+            let (sig_r, sig_s) = decode_der_rs(&assertion.signature);
+            let zk_assertion = Assertion {
+                auth_data: assertion.authenticator_data,
+                client_data_json: assertion.client_data_json,
+                cose_key: cose,
+                blind: [0u8; 32],
+                sig_r,
+                sig_s,
+            };
+            PoolDelegationBundle::prove(
+                PasskeyProfile::Everyday80,
+                DEFAULT_STATEMENT_BASE,
+                RP_ID.as_bytes().to_vec(),
+                ORIGIN.into(),
+                true,
+                0,
+                *pk_chan,
+                epoch,
+                *scope,
+                pool_root,
+                ticket_nonce,
+                &zk_assertion,
+                pool_witness,
+                seed,
+                None,
+            )
+            .expect("prove anonymous pool bundle")
         }
     }
 }
@@ -786,6 +982,152 @@ mod tests {
                 &spliced.to_bytes(),
                 &blind_a,
             ),
+            Err(PasskeyError::ZkProofRejected(_))
+        ));
+    }
+
+    #[test]
+    fn anon_pool_zk_bundle_verifies_chan_nym_and_nullifier_and_rejects_forgeries() {
+        let pk = SoftPasskey::generate();
+        let (qx, qy) = pk.pubkey_xy();
+        let nk = derive_nullifier_key(&[0x6Cu8; 32]);
+        let id_leaf = pool_id_leaf(&qx, &qy, &nk);
+
+        let depth = FAST_POOL_DEPTH;
+        let sibs: Vec<[u8; 32]> = (0..depth)
+            .map(|lvl| *blake3::hash(&[0x55, lvl as u8]).as_bytes())
+            .collect();
+        let dirs: Vec<bool> = (0..depth).map(|lvl| (lvl & 1) == 1).collect();
+        let pool_root = pool_merkle_root(&id_leaf, &sibs, &dirs);
+        let witness = PoolWitness {
+            nk,
+            merkle_sibs: sibs,
+            merkle_dirs: dirs,
+        };
+
+        let policy = AnonPoolPolicy {
+            pool_id: [0xA0; 32],
+            valid_pool_roots: vec![[0x11; 32], pool_root],
+            expected_depth: depth,
+            rp_id_hash: digest::digest(&digest::SHA256, RP_ID.as_bytes())
+                .as_ref()
+                .try_into()
+                .unwrap(),
+            origin: ORIGIN.into(),
+            ceilings: CEIL,
+        };
+
+        let pk_chan = [0x42; 32];
+        let ticket_nonce = SINGLE_CHANNEL_POOL_TICKET_NONCE;
+        let bundle = pk.delegate_anon_pool_zk(
+            &pk_chan,
+            3,
+            &SCOPE,
+            pool_root,
+            ticket_nonce,
+            &witness,
+            [0x33; 32],
+        );
+        let raw = bundle.to_bytes();
+
+        let verified = verify_anon_pool_zk_bundle(
+            &policy,
+            &pk_chan,
+            3,
+            &SCOPE,
+            &ticket_nonce,
+            &raw,
+        )
+        .expect("honest anonymous pool bundle verifies");
+        assert_eq!(verified.chan_nym, pool_chan_nym(&nk, &SCOPE.channel_id));
+        assert_eq!(verified.nullifier, pool_nullifier(&nk, &ticket_nonce));
+        assert_eq!(verified.pool_root, pool_root);
+
+        // Second channel from the SAME passkey with a distinct server-issued ticket nonce produces
+        // completely unlinkable chan_nym & nullifier, while attempting to mint a second channel by
+        // altering ticket_nonce against the pinned SINGLE_CHANNEL_POOL_TICKET_NONCE is REJECTED!
+        let scope_b = ChannelDelegationScope {
+            channel_id: [0xD5; 32],
+            spend_cap: 500_000,
+            expiry_epoch: 10,
+        };
+        let ticket_b = [0x78; 32];
+        let bundle_b = pk.delegate_anon_pool_zk(
+            &[0x43; 32],
+            3,
+            &scope_b,
+            pool_root,
+            ticket_b,
+            &witness,
+            [0x34; 32],
+        );
+        let raw_b = bundle_b.to_bytes();
+        // Mandatory ticket_nonce check blocks minting an extra nullifier from the same leaf!
+        assert_eq!(
+            verify_anon_pool_zk_bundle(
+                &policy,
+                &[0x43; 32],
+                3,
+                &scope_b,
+                &SINGLE_CHANNEL_POOL_TICKET_NONCE,
+                &raw_b,
+            ),
+            Err(PasskeyError::TicketNonceMismatch)
+        );
+        // When the verifier explicitly issues `ticket_b`, it verifies and is unlinkable from A.
+        let verified_b = verify_anon_pool_zk_bundle(
+            &policy,
+            &[0x43; 32],
+            3,
+            &scope_b,
+            &ticket_b,
+            &raw_b,
+        )
+        .unwrap();
+        assert_ne!(verified.chan_nym, verified_b.chan_nym);
+        assert_ne!(verified.nullifier, verified_b.nullifier);
+
+        // Expired/unknown pool_root -> UnknownPoolRoot.
+        let stale_policy = AnonPoolPolicy {
+            valid_pool_roots: vec![[0x11; 32]],
+            ..policy.clone()
+        };
+        assert_eq!(
+            verify_anon_pool_zk_bundle(&stale_policy, &pk_chan, 3, &SCOPE, &ticket_nonce, &raw),
+            Err(PasskeyError::UnknownPoolRoot)
+        );
+
+        // Wrong depth -> InvalidPoolDepth.
+        let wrong_depth = AnonPoolPolicy {
+            expected_depth: DEFAULT_POOL_DEPTH,
+            ..policy.clone()
+        };
+        assert_eq!(
+            verify_anon_pool_zk_bundle(&wrong_depth, &pk_chan, 3, &SCOPE, &ticket_nonce, &raw),
+            Err(PasskeyError::InvalidPoolDepth {
+                expected: DEFAULT_POOL_DEPTH,
+                got: depth,
+            })
+        );
+
+        // Wrong expected_ticket_nonce -> TicketNonceMismatch.
+        assert_eq!(
+            verify_anon_pool_zk_bundle(&policy, &pk_chan, 3, &SCOPE, &[0x79; 32], &raw),
+            Err(PasskeyError::TicketNonceMismatch)
+        );
+
+        // Tampered chan_nym or nullifier inside bundle -> ZkProofRejected!
+        let mut tampered_nym = bundle.clone();
+        tampered_nym.pool.chan_nym[0] ^= 1;
+        assert!(matches!(
+            verify_anon_pool_zk_bundle(&policy, &pk_chan, 3, &SCOPE, &ticket_nonce, &tampered_nym.to_bytes()),
+            Err(PasskeyError::ZkProofRejected(_))
+        ));
+
+        let mut tampered_null = bundle;
+        tampered_null.pool.nullifier[0] ^= 1;
+        assert!(matches!(
+            verify_anon_pool_zk_bundle(&policy, &pk_chan, 3, &SCOPE, &ticket_nonce, &tampered_null.to_bytes()),
             Err(PasskeyError::ZkProofRejected(_))
         ));
     }

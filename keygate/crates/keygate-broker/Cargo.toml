@@ -12,6 +12,7 @@ unsafe_code = "deny"
 [dependencies]
 keygate-core.workspace = true
 keygate-solana-policy.workspace = true
+qsag-core = { workspace = true, features = ["std"] }
 base64.workspace = true
 blake3.workspace = true
 bytes.workspace = true

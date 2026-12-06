@@ -32,10 +32,15 @@ pub use channel::{
 };
 
 pub use passkey::{
-    blinded_key_commitment, channel_key_commitment, delegation_challenge, derive_commitment_blind,
-    es256_cose_key, verify_passkey_delegation, verify_passkey_proof, verify_passkey_zk_bundle,
-    ChannelDelegationScope, DelegationBundle, PasskeyAssertion, PasskeyCeilings, PasskeyError,
-    PasskeyOwnerPin, PasskeyProof, DELEGATE_DOMAIN, KEY_COMMIT_DOMAIN, MAX_ZK_BUNDLE_BYTES,
+    blake3_pair, blinded_key_commitment, channel_key_commitment, delegation_challenge,
+    derive_commitment_blind, derive_nullifier_key, es256_cose_key, pool_chan_nym, pool_id_leaf,
+    pool_merkle_root, pool_nullifier, pool_pk_hash, redelegation_ticket_nonce,
+    verify_anon_pool_zk_bundle, verify_passkey_delegation, verify_passkey_proof,
+    verify_passkey_zk_bundle, AnonPoolPolicy, ChannelDelegationScope, DelegationBundle,
+    PasskeyAssertion, PasskeyCeilings, PasskeyError, PasskeyOwnerPin, PasskeyProof,
+    PoolDelegationBundle, PoolStatement, PoolWitness, UnifiedDelegationBundle,
+    VerifiedPoolDelegation, DEFAULT_POOL_DEPTH, DELEGATE_DOMAIN, FAST_POOL_DEPTH,
+    KEY_COMMIT_DOMAIN, MAX_POOL_DEPTH, MAX_ZK_BUNDLE_BYTES, SINGLE_CHANNEL_POOL_TICKET_NONCE,
 };
 
 pub use limits::{

@@ -11,6 +11,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 panzk-passkey = { path = "../panzk-passkey" }
+panzk-xorand = { path = "../panzk-xorand" }
+qsag-core = { workspace = true }
 dsig-realcrypto = { workspace = true }
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
 ed25519-dalek = { version = "3", default-features = false }
