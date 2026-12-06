@@ -47,7 +47,8 @@
 //!
 //! [`prepare`]: GrieflessStreamWorkerPool::prepare
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
@@ -60,7 +61,9 @@ use dark_pouw::stream_reinspire::{
 };
 use dark_pouw::xof::{Digest, SeedSource};
 use dreggference_wire::channel::OpenBondDisputeArgs;
+use dreggference_wire::col_dispute::dispute58::addq58;
 use ed25519_dalek::SigningKey;
+use rayon::prelude::*;
 use thiserror::Error;
 
 use crate::stream_dispute::{
@@ -350,11 +353,64 @@ struct PendingJudgement {
     resp: StreamResponse,
 }
 
+enum LaneCmd {
+    Stage {
+        session_id: u64,
+        upload: Vec<KskUpload>,
+        done: Arc<AtomicBool>,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
+    Query {
+        attempt_id: usize,
+        session_id: u64,
+        query: Arc<StreamQuery>,
+        auth: SignedStreamQueryAuth,
+        done: Arc<AtomicBool>,
+        reply: mpsc::Sender<Reply>,
+    },
+}
+
+struct AbandonedOp {
+    done: Arc<AtomicBool>,
+    deadline: Instant,
+}
+
 struct WorkerSlot {
     worker: Arc<dyn StreamWorker>,
     key: [u8; 32],
     state: WorkerState,
     staged: Option<StagedSession>,
+    /// Persistent single-worker dispatch channel (eliminates per-projection OS thread creation).
+    lane: Option<mpsc::Sender<LaneCmd>>,
+    /// In-flight abandoned work (e.g. a lost hedge) still executing on this worker's lane.
+    abandoned: Option<AbandonedOp>,
+}
+
+impl WorkerSlot {
+    fn ensure_lane(&mut self) -> &mpsc::Sender<LaneCmd> {
+        if self.lane.is_none() {
+            let (tx, rx) = mpsc::channel::<LaneCmd>();
+            let worker = Arc::clone(&self.worker);
+            thread::spawn(move || {
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        LaneCmd::Stage { session_id, upload, done, reply } => {
+                            let res = worker.stage(session_id, &upload);
+                            done.store(true, Ordering::Release);
+                            let _ = reply.send(res);
+                        }
+                        LaneCmd::Query { attempt_id, session_id, query, auth, done, reply } => {
+                            let res = worker.query(session_id, &query, &auth);
+                            done.store(true, Ordering::Release);
+                            let _ = reply.send((attempt_id, res));
+                        }
+                    }
+                }
+            });
+            self.lane = Some(tx);
+        }
+        self.lane.as_ref().expect("lane initialized")
+    }
 }
 
 type CommitmentLoader = Box<dyn Fn() -> Result<Arc<StreamModelCommitments>, String> + Send + Sync>;
@@ -388,8 +444,9 @@ struct Attempt {
     slot: usize,
     staged: StagedSession,
     pending: StreamPending,
-    query: StreamQuery,
+    query: Arc<StreamQuery>,
     auth: SignedStreamQueryAuth,
+    done: Arc<AtomicBool>,
     launched: Instant,
     warm: bool,
 }
@@ -407,7 +464,7 @@ pub struct GrieflessStreamWorkerPool {
     sketches: BTreeMap<u64, DirectStreamSketch>,
     supply: Box<dyn SketchSupply>,
     outbox: PendingSlashOutbox,
-    judgements: Vec<PendingJudgement>,
+    judgements: VecDeque<PendingJudgement>,
     next_seq: u64,
     next_session: u64,
     stats: FailoverStats,
@@ -429,6 +486,8 @@ impl GrieflessStreamWorkerPool {
                 worker,
                 state: WorkerState::Live,
                 staged: None,
+                lane: None,
+                abandoned: None,
             })
             .collect();
         Self {
@@ -440,7 +499,7 @@ impl GrieflessStreamWorkerPool {
             sketches: BTreeMap::new(),
             supply,
             outbox: PendingSlashOutbox::default(),
-            judgements: Vec::new(),
+            judgements: VecDeque::new(),
             next_seq: 1,
             next_session: 1,
             stats: FailoverStats::default(),
@@ -463,6 +522,24 @@ impl GrieflessStreamWorkerPool {
         loader: impl Fn() -> Result<Arc<StreamModelCommitments>, String> + Send + Sync + 'static,
     ) {
         self.layers.insert(lp.layer, PoolLayer { lp, mask, model: LayerModel::Lazy(Box::new(loader)) });
+    }
+
+    /// Quarantine worker slot `index` externally (for example, if it refuses layer registration
+    /// during startup) while keeping all remaining standbys live.
+    pub fn quarantine_worker(&mut self, index: usize, reason: QuarantineReason) {
+        if index < self.workers.len() {
+            self.quarantine(index, reason);
+        }
+    }
+
+    /// Current status of worker slot `index` (in construction order, matching [`Self::quarantine_worker`]).
+    pub fn worker_status(&self, index: usize) -> Option<WorkerStatus> {
+        let w = self.workers.get(index)?;
+        Some(match &w.state {
+            WorkerState::Live => WorkerStatus::Live,
+            WorkerState::AwaitingJudgement => WorkerStatus::AwaitingJudgement,
+            WorkerState::Quarantined(r) => WorkerStatus::Quarantined(r.clone()),
+        })
     }
 
     /// Update the active session row count (e.g., between multi-token prefill and single-token
@@ -502,6 +579,28 @@ impl GrieflessStreamWorkerPool {
         &mut self.outbox
     }
 
+    /// Reap completed abandoned operations and promote any abandoned operation that missed its hard
+    /// deadline into `Quarantined(Timeout)`.
+    fn reap_abandoned(&mut self) {
+        let now = Instant::now();
+        let mut timed_out = Vec::new();
+        for (i, w) in self.workers.iter_mut().enumerate() {
+            if let Some(ref ab) = w.abandoned {
+                if ab.done.load(Ordering::Acquire) {
+                    w.abandoned = None;
+                } else if now >= ab.deadline {
+                    w.abandoned = None;
+                    if matches!(w.state, WorkerState::Live) {
+                        timed_out.push(i);
+                    }
+                }
+            }
+        }
+        for i in timed_out {
+            self.quarantine(i, QuarantineReason::Timeout);
+        }
+    }
+
     /// Workers in current preference order with their status.
     pub fn roster(&self) -> Vec<([u8; 32], WorkerStatus)> {
         self.order
@@ -527,8 +626,8 @@ impl GrieflessStreamWorkerPool {
 
     fn judge_slots(&mut self) -> Result<Vec<(usize, JudgementRecord)>, FailoverError> {
         let mut out = Vec::with_capacity(self.judgements.len());
-        for j in std::mem::take(&mut self.judgements) {
-            let located = {
+        while let Some(j) = self.judgements.pop_front() {
+            let located_res: Result<Option<(usize, usize)>, FailoverError> = (|| {
                 let model = self
                     .layers
                     .get_mut(&j.layer)
@@ -537,7 +636,26 @@ impl GrieflessStreamWorkerPool {
                     .map_err(FailoverError::Commitments)?;
                 let chal = StreamDisputeChallenger::new(&model, &j.query, &j.upload, &j.resp)
                     .map_err(FailoverError::Commitments)?;
-                (0..j.query.rows).find_map(|row| chal.locate_bad_col(row).map(|col| (row, col)))
+                let dim_n = model.dim_n;
+                let total_cells = j.query.rows * dim_n;
+                // Parallel deterministic scan: returns the exact lowest (row, col) disagreeing cell.
+                let found = (0..total_cells).into_par_iter().find_map_first(|idx| {
+                    let row = idx / dim_n;
+                    let col = idx % dim_n;
+                    let y_h = chal.honest_y_cell(row, col)?;
+                    let p_h = chal.honest_packing_cell(row, col)?;
+                    let expected = addq58(y_h, p_h);
+                    (chal.b_star[idx] != expected).then_some((row, col))
+                });
+                Ok(found)
+            })();
+            let located = match located_res {
+                Ok(v) => v,
+                Err(e) => {
+                    // Preserve the failed judgement and all remaining entries rather than stranding workers.
+                    self.judgements.push_front(j);
+                    return Err(e);
+                }
             };
             let worker = self.workers[j.slot].key;
             let verdict = match located {
@@ -567,24 +685,128 @@ impl GrieflessStreamWorkerPool {
         Ok(out)
     }
 
-    /// Between tokens: give every live worker an unused staged session, replacing sessions that
-    /// already encrypted a layer. Returns the upload bytes this cost.
+    /// Between tokens: give every live idle worker an unused staged session in parallel under
+    /// `cfg.deadline`, replacing sessions that already encrypted a layer. A standby that hangs
+    /// during staging is quarantined on timeout rather than blocking the pool. Returns upload bytes.
     pub fn prepare(&mut self) -> Result<u64, FailoverError> {
+        if self.cfg.rows == 0 {
+            return Err(FailoverError::Shape);
+        }
+        self.reap_abandoned();
         let before = self.stats.upload_bytes;
+        let mut need = Vec::new();
         for i in 0..self.workers.len() {
             if !matches!(self.workers[i].state, WorkerState::Live) {
                 continue;
             }
-            if self.workers[i].staged.as_ref().is_some_and(|s| s.used_layers.is_empty()) {
+            if self.workers[i].abandoned.is_some() {
+                continue;
+            }
+            if self.workers[i]
+                .staged
+                .as_ref()
+                .is_some_and(|s| s.used_layers.is_empty() && s.session.rows() == self.cfg.rows)
+            {
                 continue;
             }
             if let Some(old) = self.workers[i].staged.take() {
                 self.workers[i].worker.drop_session(old.id);
             }
-            match self.stage_fresh(i)? {
-                Ok(staged) => self.workers[i].staged = Some(staged),
-                Err(reason) => self.quarantine(i, reason),
+            need.push(i);
+        }
+        if need.is_empty() {
+            return Ok(0);
+        }
+
+        let params = self.cfg.params;
+        let crs = self.cfg.crs;
+        let rows = self.cfg.rows;
+        let sessions: Result<Vec<(usize, StreamSession)>, FailoverError> = if need.len() == 1 {
+            let s = StreamSession::new(&params, &crs, rows, &SeedSource::OsEntropy)
+                .map_err(FailoverError::Session)?;
+            Ok(vec![(need[0], s)])
+        } else {
+            need.into_par_iter()
+                .map(|i| {
+                    let s = StreamSession::new(&params, &crs, rows, &SeedSource::OsEntropy)
+                        .map_err(FailoverError::Session)?;
+                    Ok((i, s))
+                })
+                .collect()
+        };
+        let sessions = sessions?;
+
+        if sessions.len() == 1 {
+            let (i, session) = sessions.into_iter().next().unwrap();
+            let id = self.next_session;
+            self.next_session += 1;
+            let upload = session.upload().to_vec();
+            let done = Arc::new(AtomicBool::new(false));
+            let (stx, srx) = mpsc::channel::<Result<(), String>>();
+            let lane = self.workers[i].ensure_lane().clone();
+            if lane
+                .send(LaneCmd::Stage { session_id: id, upload, done, reply: stx })
+                .is_err()
+            {
+                self.quarantine(i, QuarantineReason::StageFailed("worker lane closed".into()));
+                return Ok(0);
             }
+            match srx.recv_timeout(self.cfg.deadline) {
+                Ok(Ok(())) => {
+                    self.stats.upload_bytes += session.upload_bytes() as u64;
+                    self.workers[i].staged = Some(StagedSession { id, session, used_layers: BTreeSet::new() });
+                }
+                Ok(Err(e)) => self.quarantine(i, QuarantineReason::StageFailed(e)),
+                Err(_) => self.quarantine(i, QuarantineReason::Timeout),
+            }
+            return Ok(self.stats.upload_bytes - before);
+        }
+
+        let (tx, rx) = mpsc::channel::<(usize, Result<(), String>)>();
+        let mut pending: BTreeMap<usize, (u64, StreamSession)> = BTreeMap::new();
+        let started = Instant::now();
+        for (i, session) in sessions {
+            let id = self.next_session;
+            self.next_session += 1;
+            let upload = session.upload().to_vec();
+            let done = Arc::new(AtomicBool::new(false));
+            let (stx, srx) = mpsc::channel::<Result<(), String>>();
+            let tx_c = tx.clone();
+            let lane = self.workers[i].ensure_lane().clone();
+            if lane
+                .send(LaneCmd::Stage { session_id: id, upload, done, reply: stx })
+                .is_err()
+            {
+                self.quarantine(i, QuarantineReason::StageFailed("worker lane closed".into()));
+                continue;
+            }
+            pending.insert(i, (id, session));
+            thread::spawn(move || {
+                let r = srx.recv().unwrap_or_else(|_| Err("worker lane disconnected".into()));
+                let _ = tx_c.send((i, r));
+            });
+        }
+        drop(tx);
+
+        let hard = started + self.cfg.deadline;
+        while !pending.is_empty() {
+            let rem = hard.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(rem) {
+                Ok((i, Ok(()))) => {
+                    if let Some((id, session)) = pending.remove(&i) {
+                        self.stats.upload_bytes += session.upload_bytes() as u64;
+                        self.workers[i].staged = Some(StagedSession { id, session, used_layers: BTreeSet::new() });
+                    }
+                }
+                Ok((i, Err(e))) => {
+                    pending.remove(&i);
+                    self.quarantine(i, QuarantineReason::StageFailed(e));
+                }
+                Err(_) => break,
+            }
+        }
+        for (i, _) in pending {
+            self.quarantine(i, QuarantineReason::Timeout);
         }
         Ok(self.stats.upload_bytes - before)
     }
@@ -593,17 +815,33 @@ impl GrieflessStreamWorkerPool {
     /// verifies or no live worker is left. `slot` is the chain slot the client observes.
     pub fn project(&mut self, layer: u64, x: &[i8], slot: u64) -> Result<Projection, FailoverError> {
         let started = Instant::now();
+        if self.cfg.rows == 0 {
+            return Err(FailoverError::Shape);
+        }
         let lp = self.layers.get(&layer).ok_or(FailoverError::UnknownLayer(layer))?.lp;
         if x.len() != self.cfg.rows * lp.k {
             return Err(FailoverError::Shape);
         }
         lp.check_window(x).map_err(FailoverError::Session)?;
+        self.reap_abandoned();
         self.stats.projections += 1;
         let result = self.run(&lp, x, slot, started);
         if result.is_err() {
             self.stats.user_visible_aborts += 1;
         }
         result
+    }
+
+    fn cleanup_inflight(&mut self, inflight: &mut Vec<Attempt>) {
+        for a in inflight.drain(..) {
+            self.workers[a.slot].worker.drop_session(a.staged.id);
+            if matches!(self.workers[a.slot].state, WorkerState::Live) {
+                self.workers[a.slot].abandoned = Some(AbandonedOp {
+                    done: a.done,
+                    deadline: a.launched + self.cfg.deadline,
+                });
+            }
+        }
     }
 
     fn run(
@@ -620,26 +858,43 @@ impl GrieflessStreamWorkerPool {
         let mut records = Vec::new();
         let mut next_id = 0usize;
         loop {
+            self.reap_abandoned();
             if inflight.is_empty()
                 && !self.launch_next(lp, x, slot, &tx, &mut tried, &mut inflight, &mut records, &mut next_id)?
             {
-                if self.judgements.is_empty() {
-                    return Err(FailoverError::NoLiveWorker { attempts: records });
-                }
-                // Out of workers: judge the suspended ones now and retry any that were exonerated.
-                for (wslot, j) in self.judge_slots()? {
-                    let outcome = match j.verdict {
-                        Verdict::Convicted { .. } => AttemptOutcome::Quarantined(QuarantineReason::SketchReject),
-                        Verdict::SketchFault => {
-                            tried.remove(&wslot);
-                            AttemptOutcome::SketchFault
+                if !self.judgements.is_empty() {
+                    // Out of workers: judge the suspended ones now and retry any that were exonerated.
+                    for (wslot, j) in self.judge_slots()? {
+                        let outcome = match j.verdict {
+                            Verdict::Convicted { .. } => AttemptOutcome::Quarantined(QuarantineReason::SketchReject),
+                            Verdict::SketchFault => {
+                                tried.remove(&wslot);
+                                AttemptOutcome::SketchFault
+                            }
+                        };
+                        if let Some(r) = records.iter_mut().find(|r| r.session_id == j.session_id && r.worker == j.worker) {
+                            r.outcome = outcome;
                         }
-                    };
-                    if let Some(r) = records.iter_mut().find(|r| r.session_id == j.session_id && r.worker == j.worker) {
-                        r.outcome = outcome;
                     }
+                    continue;
                 }
-                continue;
+                // If an untried live worker is still draining an earlier lost hedge within its deadline,
+                // wait briefly for it to finish (or time out and get quarantined) rather than aborting early.
+                let earliest_abandoned = self
+                    .order
+                    .iter()
+                    .copied()
+                    .filter(|i| !tried.contains(i) && matches!(self.workers[*i].state, WorkerState::Live))
+                    .filter_map(|i| self.workers[i].abandoned.as_ref().map(|ab| ab.deadline))
+                    .min();
+                if let Some(dl) = earliest_abandoned {
+                    let wait = dl.saturating_duration_since(Instant::now()).min(Duration::from_millis(5));
+                    if !wait.is_zero() {
+                        thread::sleep(wait);
+                    }
+                    continue;
+                }
+                return Err(FailoverError::NoLiveWorker { attempts: records });
             }
             let hard = inflight
                 .iter()
@@ -658,13 +913,23 @@ impl GrieflessStreamWorkerPool {
                         continue;
                     };
                     let attempt = inflight.swap_remove(pos);
-                    let (record, output) = self.settle(lp, attempt, result, slot)?;
+                    let (record, output) = match self.settle(lp, attempt, result, slot) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            self.cleanup_inflight(&mut inflight);
+                            return Err(e);
+                        }
+                    };
                     let served = record.outcome == AttemptOutcome::Served;
                     let worker = record.worker;
                     records.push(record);
                     if let (true, Some(output)) = (served, output) {
                         for loser in inflight.drain(..) {
                             self.workers[loser.slot].worker.drop_session(loser.staged.id);
+                            self.workers[loser.slot].abandoned = Some(AbandonedOp {
+                                done: loser.done.clone(),
+                                deadline: loser.launched + self.cfg.deadline,
+                            });
                             self.demote(loser.slot);
                             records.push(Self::record(&self.workers[loser.slot], &loser, lp.layer, AttemptOutcome::HedgeLost));
                         }
@@ -693,7 +958,12 @@ impl GrieflessStreamWorkerPool {
                         }
                     }
                     if hedge.is_some_and(|h| now >= h) {
-                        self.launch_next(lp, x, slot, &tx, &mut tried, &mut inflight, &mut records, &mut next_id)?;
+                        if let Err(e) =
+                            self.launch_next(lp, x, slot, &tx, &mut tried, &mut inflight, &mut records, &mut next_id)
+                        {
+                            self.cleanup_inflight(&mut inflight);
+                            return Err(e);
+                        }
                     }
                 }
             }
@@ -701,9 +971,11 @@ impl GrieflessStreamWorkerPool {
     }
 
     fn untried_live(&self, tried: &BTreeSet<usize>) -> bool {
-        self.order
-            .iter()
-            .any(|i| !tried.contains(i) && matches!(self.workers[*i].state, WorkerState::Live))
+        self.order.iter().any(|i| {
+            !tried.contains(i)
+                && matches!(self.workers[*i].state, WorkerState::Live)
+                && self.workers[*i].abandoned.is_none()
+        })
     }
 
     fn record(w: &WorkerSlot, a: &Attempt, layer: u64, outcome: AttemptOutcome) -> AttemptRecord {
@@ -718,21 +990,35 @@ impl GrieflessStreamWorkerPool {
         }
     }
 
-    /// Key generation and staging of one fresh session at worker `i`. The outer error is local
-    /// (the client could not draw a session); the inner one is the worker refusing the upload.
+    /// Key generation and deadline-bounded staging of one fresh session at worker `i`. The outer
+    /// error is local (the client could not draw a session); the inner one is the worker refusing
+    /// or timing out on the upload.
     fn stage_fresh(&mut self, i: usize) -> Result<Result<StagedSession, QuarantineReason>, FailoverError> {
         let session = StreamSession::new(&self.cfg.params, &self.cfg.crs, self.cfg.rows, &SeedSource::OsEntropy)
             .map_err(FailoverError::Session)?;
         let id = self.next_session;
         self.next_session += 1;
-        if let Err(e) = self.workers[i].worker.stage(id, session.upload()) {
-            return Ok(Err(QuarantineReason::StageFailed(e)));
+        let upload = session.upload().to_vec();
+        let done = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel::<Result<(), String>>();
+        let lane = self.workers[i].ensure_lane().clone();
+        if lane
+            .send(LaneCmd::Stage { session_id: id, upload, done, reply: tx })
+            .is_err()
+        {
+            return Ok(Err(QuarantineReason::StageFailed("worker lane closed".into())));
         }
-        self.stats.upload_bytes += session.upload_bytes() as u64;
-        Ok(Ok(StagedSession { id, session, used_layers: BTreeSet::new() }))
+        match rx.recv_timeout(self.cfg.deadline) {
+            Ok(Ok(())) => {
+                self.stats.upload_bytes += session.upload_bytes() as u64;
+                Ok(Ok(StagedSession { id, session, used_layers: BTreeSet::new() }))
+            }
+            Ok(Err(e)) => Ok(Err(QuarantineReason::StageFailed(e))),
+            Err(_) => Ok(Err(QuarantineReason::Timeout)),
+        }
     }
 
-    /// Launch the projection at the next untried live worker. `false` when none is left.
+    /// Launch the projection at the next untried live idle worker. `false` when none is left.
     #[allow(clippy::too_many_arguments)]
     fn launch_next(
         &mut self,
@@ -746,17 +1032,16 @@ impl GrieflessStreamWorkerPool {
         next_id: &mut usize,
     ) -> Result<bool, FailoverError> {
         loop {
-            let Some(i) = self
-                .order
-                .iter()
-                .copied()
-                .find(|i| !tried.contains(i) && matches!(self.workers[*i].state, WorkerState::Live))
-            else {
+            let Some(i) = self.order.iter().copied().find(|i| {
+                !tried.contains(i)
+                    && matches!(self.workers[*i].state, WorkerState::Live)
+                    && self.workers[*i].abandoned.is_none()
+            }) else {
                 return Ok(false);
             };
             tried.insert(i);
             let (staged, warm) = match self.workers[i].staged.take() {
-                Some(s) if !s.used_layers.contains(&lp.layer) => {
+                Some(s) if !s.used_layers.contains(&lp.layer) && s.session.rows() == self.cfg.rows => {
                     self.stats.sessions_warm += 1;
                     (s, true)
                 }
@@ -801,18 +1086,40 @@ impl GrieflessStreamWorkerPool {
             self.stats.query_bytes += query.wire_bytes() as u64;
             let id = *next_id;
             *next_id += 1;
-            let worker = Arc::clone(&self.workers[i].worker);
-            let (q, a, sid, tx) = (query.clone(), auth, staged.id, tx.clone());
-            thread::spawn(move || {
-                let r = worker.query(sid, &q, &a);
-                let _ = tx.send((id, r));
-            });
-            inflight.push(Attempt { id, slot: i, staged, pending, query, auth, launched: Instant::now(), warm });
+            let query = Arc::new(query);
+            let done = Arc::new(AtomicBool::new(false));
+            let lane = self.workers[i].ensure_lane().clone();
+            if lane
+                .send(LaneCmd::Query {
+                    attempt_id: id,
+                    session_id: staged.id,
+                    query: Arc::clone(&query),
+                    auth,
+                    done: Arc::clone(&done),
+                    reply: tx.clone(),
+                })
+                .is_err()
+            {
+                let reason = QuarantineReason::WorkerError("worker lane closed".into());
+                self.quarantine(i, reason.clone());
+                records.push(AttemptRecord {
+                    worker: self.workers[i].key,
+                    session_id: staged.id,
+                    layer: lp.layer,
+                    query_root: auth.query_root,
+                    ksk_root: auth.ksk_root,
+                    warm,
+                    outcome: AttemptOutcome::Quarantined(reason),
+                });
+                continue;
+            }
+            inflight.push(Attempt { id, slot: i, staged, pending, query, auth, done, launched: Instant::now(), warm });
             return Ok(true);
         }
     }
 
-    /// Check one reply: receipt binding first (it reads no probe), then the sketch, then decrypt.
+    /// Check one reply: response shape & receipt binding first (reading no probe or secret),
+    /// then the direct sketch, then decrypt.
     fn settle(
         &mut self,
         lp: &StreamLayerParams,
@@ -825,9 +1132,26 @@ impl GrieflessStreamWorkerPool {
             Ok(r) => r,
             Err(e) => return Ok((self.fail(lp, a, QuarantineReason::WorkerError(e)), None)),
         };
+        if reply.resp.rows != a.query.rows
+            || reply.resp.n_cols != lp.n_cols
+            || reply.resp.b_star.len() != a.query.rows * lp.n_cols
+        {
+            return Ok((self.fail(lp, a, QuarantineReason::Malformed(StreamReject::Shape)), None));
+        }
         let r = &reply.receipt.receipt;
-        if r.worker != key || r.model_id != self.cfg.model_id || u64::from(r.matrix_idx) != lp.layer {
-            return Ok((self.fail(lp, a, QuarantineReason::ReceiptRejected("receipt names another worker, model or matrix")), None));
+        if r.worker != key
+            || r.model_id != self.cfg.model_id
+            || u64::from(r.matrix_idx) != lp.layer
+            || u64::from(r.m_rows) != a.query.rows as u64
+        {
+            return Ok((
+                self.fail(
+                    lp,
+                    a,
+                    QuarantineReason::ReceiptRejected("receipt names another worker, model, matrix or row count"),
+                ),
+                None,
+            ));
         }
         if let Err(e) = reply.receipt.verify_against_client_auth(&a.auth, &reply.resp, slot, self.cfg.max_skew) {
             return Ok((self.fail(lp, a, QuarantineReason::ReceiptRejected(e)), None));
@@ -874,7 +1198,8 @@ impl GrieflessStreamWorkerPool {
                     warm,
                     outcome: AttemptOutcome::AwaitingJudgement,
                 };
-                self.judgements.push(PendingJudgement {
+                let query = Arc::try_unwrap(query).unwrap_or_else(|arc| (*arc).clone());
+                self.judgements.push_back(PendingJudgement {
                     slot: wslot,
                     session_id: staged.id,
                     receipt: reply.receipt,
@@ -926,6 +1251,8 @@ impl GrieflessStreamWorkerPool {
         if let Some(old) = self.workers[i].staged.take() {
             self.workers[i].worker.drop_session(old.id);
         }
+        self.workers[i].abandoned = None;
+        self.workers[i].lane = None;
         self.workers[i].state = WorkerState::Quarantined(reason);
         self.demote(i);
     }
@@ -1404,5 +1731,146 @@ mod tests {
         eprintln!("judgement between tokens (court recompute): {:?}", median(judged));
         eprintln!("query bytes per failover (both attempts):  {query_bytes} B");
         eprintln!("spare upload per standby (one-time):       {} B", rows * f.params.upload_bytes_per_row());
+    }
+
+    struct HungStageWorker {
+        key: [u8; 32],
+        delay: Duration,
+    }
+
+    impl StreamWorker for HungStageWorker {
+        fn worker_key(&self) -> [u8; 32] {
+            self.key
+        }
+        fn stage(&self, _session_id: u64, _upload: &[KskUpload]) -> Result<(), String> {
+            thread::sleep(self.delay);
+            Ok(())
+        }
+        fn query(&self, _session_id: u64, _query: &StreamQuery, _auth: &SignedStreamQueryAuth) -> Result<WorkerReply, String> {
+            Err("unreachable".into())
+        }
+        fn drop_session(&self, _session_id: u64) {}
+    }
+
+    struct ForgedMRowsWorker {
+        inner: Arc<InProcessWorker>,
+        forged_m_rows: u32,
+    }
+
+    impl StreamWorker for ForgedMRowsWorker {
+        fn worker_key(&self) -> [u8; 32] {
+            self.inner.worker_key()
+        }
+        fn stage(&self, session_id: u64, upload: &[KskUpload]) -> Result<(), String> {
+            self.inner.stage(session_id, upload)
+        }
+        fn query(&self, session_id: u64, query: &StreamQuery, auth: &SignedStreamQueryAuth) -> Result<WorkerReply, String> {
+            let mut reply = self.inner.query(session_id, query, auth)?;
+            // Re-sign receipt with a forged m_rows != query.rows (would evade Dispute58 slashing if accepted!).
+            let mut bad_receipt = reply.receipt.receipt;
+            bad_receipt.m_rows = self.forged_m_rows;
+            reply.receipt = SignedStreamReceipt::sign(bad_receipt, &self.inner.sk);
+            Ok(reply)
+        }
+        fn drop_session(&self, session_id: u64) {
+            self.inner.drop_session(session_id);
+        }
+    }
+
+    #[test]
+    fn stream_failover_forged_m_rows_receipt_rejected_pre_sketch_without_burning_sketch() {
+        let f = small();
+        let x = activations(&f, 9);
+        let expected = reference(&f, &x);
+        // Primary poisons row 2 and signs receipt claiming m_rows = 1 (trying to burn the sketch unslashably!).
+        let bad_inner = InProcessWorker::new(0x81, &f.server, Fault::Poison { row: 2, col: 5, delta: 1 });
+        let forged: Arc<dyn StreamWorker> = Arc::new(ForgedMRowsWorker { inner: bad_inner, forged_m_rows: 1 });
+        let honest: Arc<dyn StreamWorker> = InProcessWorker::new(0x82, &f.server, Fault::Honest);
+        // Only ONE sketch in stock: if forged m_rows were allowed to reach the sketch, failover would abort!
+        let mut p = pool(&f, vec![forged.clone(), honest.clone()], 1, None, Duration::from_secs(30));
+        p.prepare().unwrap();
+        let out = p.project(0, &x, SLOT).expect("forged m_rows quarantined pre-sketch; standby succeeds");
+        assert_eq!(out.output, expected);
+        assert_eq!(out.worker, honest.worker_key());
+        assert!(matches!(
+            out.attempts[0].outcome,
+            AttemptOutcome::Quarantined(QuarantineReason::ReceiptRejected(_))
+        ));
+        assert_eq!(p.stats().sketches_retired, 0, "forged m_rows must NOT burn a sketch");
+        assert_eq!(p.stats().rejected_sk_reads, 0, "forged m_rows must NOT touch secret key");
+        assert_eq!(p.stats().user_visible_aborts, 0);
+    }
+
+    #[test]
+    fn stream_failover_hung_stage_in_prepare_and_cold_failover_is_quarantined_at_deadline() {
+        let f = small();
+        let x = activations(&f, 11);
+        let expected = reference(&f, &x);
+        let hung: Arc<dyn StreamWorker> = Arc::new(HungStageWorker {
+            key: [0x91; 32],
+            delay: Duration::from_secs(5),
+        });
+        let honest: Arc<dyn StreamWorker> = InProcessWorker::new(0x92, &f.server, Fault::Honest);
+
+        // 1. prepare() runs in parallel under deadline: hung standby is quarantined, honest worker is ready!
+        let mut p = pool(&f, vec![hung.clone(), honest.clone()], 1, None, Duration::from_millis(250));
+        let t0 = Instant::now();
+        p.prepare().unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_millis(1200),
+            "prepare() stalled on hung standby: {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(
+            p.roster(),
+            vec![
+                (honest.worker_key(), WorkerStatus::Live),
+                (hung.worker_key(), WorkerStatus::Quarantined(QuarantineReason::Timeout)),
+            ]
+        );
+        let out = p.project(0, &x, SLOT).unwrap();
+        assert_eq!(out.output, expected);
+
+        // 2. Cold failover (no prepare()): hung primary times out in stage_fresh and fails over cleanly.
+        let mut p2 = pool(&f, vec![hung, honest], 1, None, Duration::from_millis(250));
+        let t1 = Instant::now();
+        let out2 = p2.project(0, &x, SLOT).expect("cold failover past hung stage succeeds");
+        assert_eq!(out2.output, expected);
+        assert!(t1.elapsed() < Duration::from_millis(1500));
+        assert_eq!(out2.attempts[0].outcome, AttemptOutcome::Quarantined(QuarantineReason::Timeout));
+        assert_eq!(out2.attempts[1].outcome, AttemptOutcome::Served);
+    }
+
+    #[test]
+    fn stream_failover_hedged_straggler_does_not_stall_prepare_and_promotes_to_timeout() {
+        let f = small();
+        let x = activations(&f, 13);
+        let expected = reference(&f, &x);
+        // Straggler sleeps 1.5s > deadline 350ms, while hedge launches at 30ms.
+        let slow: Arc<dyn StreamWorker> = InProcessWorker::new(0x95, &f.server, Fault::Straggle(Duration::from_millis(1500)));
+        let fast: Arc<dyn StreamWorker> = InProcessWorker::new(0x96, &f.server, Fault::Honest);
+        let mut p = pool(&f, vec![slow.clone(), fast.clone()], 1, Some(Duration::from_millis(30)), Duration::from_millis(350));
+        p.prepare().unwrap();
+
+        let out = p.project(0, &x, SLOT).unwrap();
+        assert_eq!(out.output, expected);
+        assert_eq!(out.worker, fast.worker_key());
+        assert_eq!(out.attempts.last().unwrap().outcome, AttemptOutcome::HedgeLost);
+
+        // Immediate prepare() MUST NOT block on the straggling worker!
+        let tp = Instant::now();
+        p.prepare().unwrap();
+        assert!(tp.elapsed() < Duration::from_millis(250), "prepare() blocked on hedged straggler: {:?}", tp.elapsed());
+
+        // Once the straggler's original deadline elapses, reaping promotes it to Quarantined(Timeout).
+        thread::sleep(Duration::from_millis(400));
+        p.prepare().unwrap();
+        assert_eq!(
+            p.roster(),
+            vec![
+                (fast.worker_key(), WorkerStatus::Live),
+                (slow.worker_key(), WorkerStatus::Quarantined(QuarantineReason::Timeout)),
+            ]
+        );
     }
 }
