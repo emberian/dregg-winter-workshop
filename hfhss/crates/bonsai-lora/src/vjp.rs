@@ -3,8 +3,8 @@
 //! and attention primitives:
 //! - Overflow-free normalized `RMSNorm` and per-head `L2Norm` VJPs (`dx = s * (u - mean(<u, x_hat>) * x_hat)`,
 //!   eliminating the cubic `s^3` overflow cliff when `||x|| -> 0`);
-//! - `SwiGLU` VJP (`2` rounds, `0` splines);
-//! - `Gated RMSNorm` VJP (`3` rounds, `0` splines);
+//! - `SwiGLU` VJP (`3` batched fixed-point layers = `30` rounds for any width, `0` splines);
+//! - `Gated RMSNorm` VJP (width-independent round depth, `0` splines);
 //! - Causal depthwise `Conv1D` (`K_conv = 4`) + `SiLU` VJP (`1` round + `0`-round anti-causal taps);
 //! - Full `GQA` causal softmax attention + output gate + `QK`-Norm + partial `RoPE` VJP
 //!   (`0` `exp`/`recip`/`sigmoid`/`inv_sqrt` in backward);
@@ -60,7 +60,8 @@ pub fn rmsnorm_vjp_f64(x: &[f64], w: &[f64], inv: &[f64], dy: &[f64], b: usize, 
     dx
 }
 
-/// `M61` RMSNorm forward (`3` rounds + `inv_sqrt_m61_scaled` preserving full `2 * frac` sum-of-squares precision).
+/// `M61` RMSNorm forward (one batched `inv_sqrt_m61_scaled` for all rows, width-independent round depth: `203` rounds
+/// at `D = 5120`), preserving full `2 * frac` sum-of-squares precision.
 ///
 /// Factors out `tz = d.trailing_zeros()` and `d_odd = d >> tz` (e.g., `D = 5120 = 5 * 1024` -> `tz = 10, d_odd = 5`),
 /// truncating `ss` by `tz` BEFORE multiplying by `inv_odd_q` so 27B non-power-of-two `D = 5120` never overflows
@@ -92,31 +93,23 @@ pub fn rmsnorm_fwd_m61(
     let inv_odd_q = if d_odd == 1 { 0 } else { quant_m61(1.0 / d_odd as f64, inv_odd_sf) };
     let total_pre_shift = tz + odd_pre_shift;
 
-    let mut y = vec![Sh3::default(); b * d];
-    let mut inv = vec![Sh3::default(); b];
-    for r in 0..b {
-        let mut ss = Sh3::default();
-        for c in 0..d {
-            ss = MpcCtx::add(ss, ctx.mul_raw(x[r * d + c], x[r * d + c]));
-        }
-        let ss_shr = if total_pre_shift > 0 { ctx.trunc(ss, total_pre_shift) } else { ss };
-        let mean_hi = if d_odd == 1 {
-            ss_shr
-        } else {
-            ctx.trunc(MpcCtx::mul_pub(ss_shr, inv_odd_q), inv_odd_sf)
-        };
-        let ms_hi = MpcCtx::add_pub(mean_hi, eps_hi);
-        let s = ctx.inv_sqrt_m61_scaled(ms_hi, in_frac, frac);
-        inv[r] = s;
-        for c in 0..d {
-            let xhat = ctx.fmul(x[r * d + c], s, frac);
-            y[r * d + c] = ctx.trunc(MpcCtx::mul_pub(xhat, wq[c]), frac);
-        }
-    }
+    let sq = ctx.mul_raw_slice(x, x);
+    let ss: Vec<Sh3> = sq.chunks(d).map(sum_sh).collect();
+    let ss_shr = ctx.trunc_slice(&ss, total_pre_shift);
+    let mean_hi = if d_odd == 1 {
+        ss_shr
+    } else {
+        let scaled: Vec<Sh3> = ss_shr.iter().map(|&v| MpcCtx::mul_pub(v, inv_odd_q)).collect();
+        ctx.trunc_slice(&scaled, inv_odd_sf)
+    };
+    let ms_hi: Vec<Sh3> = mean_hi.iter().map(|&v| MpcCtx::add_pub(v, eps_hi)).collect();
+    let inv = ctx.inv_sqrt_m61_scaled_slice(&ms_hi, in_frac, frac);
+    let xhat = ctx.fmul_slice(x, &repeat_rows(&inv, d), frac);
+    let y = trunc_scaled_cols(ctx, &xhat, &wq, frac);
     (y, inv)
 }
 
-/// Overflow-free normalized `M61` RMSNorm VJP (`2` rounds, `0` `inv_sqrt`s, `0` `s^3` overflow!):
+/// Overflow-free normalized `M61` RMSNorm VJP (width-independent `58` rounds, `0` `inv_sqrt`s, `0` `s^3` overflow!):
 ///
 /// `dx = s * (u - (1 / D) * <u, x_hat> * x_hat)` where `u = w * dy` and `x_hat = s * x` (`||x_hat||_rms <= 1`).
 /// Accumulates `<u, x_hat>` in 64-element blocks (truncated per block so `D = 5120, B = 1, S = 12` never wraps
@@ -149,37 +142,38 @@ pub fn rmsnorm_vjp_m61(
     let inv_odd_q = if d_odd == 1 { 0 } else { quant_m61(1.0 / d_odd as f64, inv_odd_sf) };
 
     const DOT_BLOCK: usize = 64;
-    let mut dx = vec![Sh3::default(); b * d];
+    let s_rep = repeat_rows(inv, d);
+    // u = trunc(w * dy) and x_hat = trunc(x * s) share one batched truncation.
+    let xs = ctx.mul_raw_slice(x, &s_rep);
+    let mut pre: Vec<Sh3> = dy.iter().enumerate().map(|(i, &v)| MpcCtx::mul_pub(v, wq[i % d])).collect();
+    pre.extend_from_slice(&xs);
+    let mut u_vec = ctx.trunc_slice(&pre, frac);
+    let xhat = u_vec.split_off(b * d);
+
+    let prods = ctx.mul_raw_slice(&u_vec, &xhat);
+    let mut blocks = Vec::new();
+    let mut block_row = Vec::new();
     for r in 0..b {
-        let s = inv[r];
-        let mut u_vec = vec![Sh3::default(); d];
-        let mut xhat = vec![Sh3::default(); d];
-        let mut dot_hi = Sh3::default();
-        let mut blk_acc = Sh3::default();
-        for c in 0..d {
-            let u = ctx.trunc(MpcCtx::mul_pub(dy[r * d + c], wq[c]), frac);
-            let xh = ctx.fmul(x[r * d + c], s, frac);
-            u_vec[c] = u;
-            xhat[c] = xh;
-            blk_acc = MpcCtx::add(blk_acc, ctx.mul_raw(u, xh));
-            if (c + 1) % DOT_BLOCK == 0 || c + 1 == d {
-                dot_hi = MpcCtx::add(dot_hi, ctx.trunc(blk_acc, blk_trunc));
-                blk_acc = Sh3::default();
-            }
-        }
-        let mean_dot = if d_odd == 1 {
-            ctx.trunc(dot_hi, tz + extra_bits)
-        } else {
-            let dot_shr = if tz > 0 { ctx.trunc(dot_hi, tz) } else { dot_hi };
-            ctx.trunc(MpcCtx::mul_pub(dot_shr, inv_odd_q), inv_odd_sf + extra_bits)
-        };
-        for c in 0..d {
-            let proj = ctx.fmul(mean_dot, xhat[c], frac);
-            let diff = MpcCtx::sub(u_vec[c], proj);
-            dx[r * d + c] = ctx.fmul(s, diff, frac);
+        for chunk in prods[r * d..(r + 1) * d].chunks(DOT_BLOCK) {
+            blocks.push(sum_sh(chunk));
+            block_row.push(r);
         }
     }
-    dx
+    let blocks_t = ctx.trunc_slice(&blocks, blk_trunc);
+    let mut dot_hi = vec![Sh3::default(); b];
+    for (&v, &r) in blocks_t.iter().zip(&block_row) {
+        dot_hi[r] = MpcCtx::add(dot_hi[r], v);
+    }
+    let mean_dot = if d_odd == 1 {
+        ctx.trunc_slice(&dot_hi, tz + extra_bits)
+    } else {
+        let dot_shr = ctx.trunc_slice(&dot_hi, tz);
+        let scaled: Vec<Sh3> = dot_shr.iter().map(|&v| MpcCtx::mul_pub(v, inv_odd_q)).collect();
+        ctx.trunc_slice(&scaled, inv_odd_sf + extra_bits)
+    };
+    let proj = ctx.fmul_slice(&repeat_rows(&mean_dot, d), &xhat, frac);
+    let diff: Vec<Sh3> = u_vec.iter().zip(&proj).map(|(&u, &p)| MpcCtx::sub(u, p)).collect();
+    ctx.fmul_slice(&s_rep, &diff, frac)
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -264,27 +258,20 @@ pub fn l2norm_heads_fwd_m61(
     let eps_hi = to_m61((eps * (1u64 << in_frac) as f64).round().max(1.0) as i128);
     let sc_q = quant_m61(out_scale, frac);
     let scale_is_one = (out_scale - 1.0).abs() <= 1e-12;
-    let mut y = vec![Sh3::default(); x.len()];
-    let mut inv = vec![Sh3::default(); b * num_heads];
-    for r in 0..b {
-        for h in 0..num_heads {
-            let base = (r * num_heads + h) * head_dim;
-            let mut ss = Sh3::default();
-            for j in 0..head_dim {
-                ss = MpcCtx::add(ss, ctx.mul_raw(x[base + j], x[base + j]));
-            }
-            let s = ctx.inv_sqrt_m61_scaled(MpcCtx::add_pub(ss, eps_hi), in_frac, frac);
-            inv[r * num_heads + h] = s;
-            for j in 0..head_dim {
-                let xh = ctx.fmul(x[base + j], s, frac);
-                y[base + j] = if scale_is_one { xh } else { ctx.trunc(MpcCtx::mul_pub(xh, sc_q), frac) };
-            }
-        }
-    }
+    let sq = ctx.mul_raw_slice(x, x);
+    let ss: Vec<Sh3> = sq.chunks(head_dim).map(|c| MpcCtx::add_pub(sum_sh(c), eps_hi)).collect();
+    let inv = ctx.inv_sqrt_m61_scaled_slice(&ss, in_frac, frac);
+    let xh = ctx.fmul_slice(x, &repeat_rows(&inv, head_dim), frac);
+    let y = if scale_is_one {
+        xh
+    } else {
+        let scaled: Vec<Sh3> = xh.iter().map(|&v| MpcCtx::mul_pub(v, sc_q)).collect();
+        ctx.trunc_slice(&scaled, frac)
+    };
     (y, inv)
 }
 
-/// Overflow-free normalized `M61` per-head L2Norm VJP (`2` rounds, `0` `inv_sqrt`, `0` `s^3` overflow).
+/// Overflow-free normalized `M61` per-head L2Norm VJP (all heads batched, `0` `inv_sqrt`, `0` `s^3` overflow).
 pub fn l2norm_heads_vjp_m61(
     x: &[Sh3],
     inv: &[Sh3],
@@ -300,34 +287,24 @@ pub fn l2norm_heads_vjp_m61(
     assert_eq!(dy.len(), x.len());
     let sc_q = quant_m61(out_scale, frac);
     let scale_is_one = (out_scale - 1.0).abs() <= 1e-12;
-    let mut dx = vec![Sh3::default(); x.len()];
-    for r in 0..b {
-        for h in 0..num_heads {
-            let s = inv[r * num_heads + h];
-            let base = (r * num_heads + h) * head_dim;
-            let mut u_vec = vec![Sh3::default(); head_dim];
-            let mut xhat = vec![Sh3::default(); head_dim];
-            let mut dot = Sh3::default();
-            for j in 0..head_dim {
-                let u = if scale_is_one {
-                    dy[base + j]
-                } else {
-                    ctx.trunc(MpcCtx::mul_pub(dy[base + j], sc_q), frac)
-                };
-                let xh = ctx.fmul(x[base + j], s, frac);
-                u_vec[j] = u;
-                xhat[j] = xh;
-                dot = MpcCtx::add(dot, ctx.mul_raw(u, xh));
-            }
-            let dot_t = ctx.trunc(dot, frac);
-            for j in 0..head_dim {
-                let proj = ctx.fmul(dot_t, xhat[j], frac);
-                let diff = MpcCtx::sub(u_vec[j], proj);
-                dx[base + j] = ctx.fmul(s, diff, frac);
-            }
-        }
-    }
-    dx
+    let n = x.len();
+    let s_rep = repeat_rows(inv, head_dim);
+    let xs = ctx.mul_raw_slice(x, &s_rep);
+    let (u_vec, xhat) = if scale_is_one {
+        (dy.to_vec(), ctx.trunc_slice(&xs, frac))
+    } else {
+        let mut pre: Vec<Sh3> = dy.iter().map(|&v| MpcCtx::mul_pub(v, sc_q)).collect();
+        pre.extend_from_slice(&xs);
+        let mut u = ctx.trunc_slice(&pre, frac);
+        let xh = u.split_off(n);
+        (u, xh)
+    };
+    let prods = ctx.mul_raw_slice(&u_vec, &xhat);
+    let dot: Vec<Sh3> = prods.chunks(head_dim).map(sum_sh).collect();
+    let dot_t = ctx.trunc_slice(&dot, frac);
+    let proj = ctx.fmul_slice(&repeat_rows(&dot_t, head_dim), &xhat, frac);
+    let diff: Vec<Sh3> = u_vec.iter().zip(&proj).map(|(&u, &p)| MpcCtx::sub(u, p)).collect();
+    ctx.fmul_slice(&s_rep, &diff, frac)
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -365,18 +342,13 @@ pub fn swiglu_vjp_f64(g: &[f64], u: &[f64], sig: &[f64], d_act: &[f64]) -> (Vec<
 /// `M61` SwiGLU forward: returns `(act, g_sig)`.
 pub fn swiglu_fwd_m61(g: &[Sh3], u: &[Sh3], ctx: &mut MpcCtx, frac: u32) -> (Vec<Sh3>, Vec<Sh3>) {
     assert_eq!(g.len(), u.len());
-    let mut act = vec![Sh3::default(); g.len()];
-    let mut sig = vec![Sh3::default(); g.len()];
-    for i in 0..g.len() {
-        let s = ctx.sigmoid_m61(g[i], frac);
-        sig[i] = s;
-        let p = ctx.fmul(g[i], s, frac);
-        act[i] = ctx.fmul(p, u[i], frac);
-    }
+    let sig = ctx.sigmoid_m61_slice(g, frac);
+    let p = ctx.fmul_slice(g, &sig, frac);
+    let act = ctx.fmul_slice(&p, u, frac);
     (act, sig)
 }
 
-/// Zero-spline `M61` SwiGLU VJP (`2` rounds, `0` nonlinearities).
+/// Zero-spline `M61` SwiGLU VJP (`3` batched fixed-point layers, `0` nonlinearities).
 pub fn swiglu_vjp_m61(
     g: &[Sh3],
     u: &[Sh3],
@@ -387,17 +359,15 @@ pub fn swiglu_vjp_m61(
 ) -> (Vec<Sh3>, Vec<Sh3>) {
     assert_eq!(g.len(), u.len());
     let one_sh = MpcCtx::pub_const(to_m61(1i128 << frac));
-    let mut dg = vec![Sh3::default(); g.len()];
-    let mut du = vec![Sh3::default(); u.len()];
-    for i in 0..g.len() {
-        let s = sig[i];
-        let p = ctx.fmul(g[i], s, frac);
-        let one_m_s = MpcCtx::sub(one_sh, s);
-        let sp = MpcCtx::add(s, ctx.fmul(p, one_m_s, frac));
-        du[i] = ctx.fmul(d_act[i], p, frac);
-        let d_u = ctx.fmul(d_act[i], u[i], frac);
-        dg[i] = ctx.fmul(d_u, sp, frac);
-    }
+    let mut r1 = ctx.fmul_many(&[(g, sig), (d_act, u)], frac);
+    let d_u = r1.pop().unwrap();
+    let p = r1.pop().unwrap();
+    let one_m_s: Vec<Sh3> = sig.iter().map(|&s| MpcCtx::sub(one_sh, s)).collect();
+    let mut r2 = ctx.fmul_many(&[(&p, &one_m_s), (d_act, &p)], frac);
+    let du = r2.pop().unwrap();
+    let t = r2.pop().unwrap();
+    let sp: Vec<Sh3> = sig.iter().zip(&t).map(|(&s, &v)| MpcCtx::add(s, v)).collect();
+    let dg = ctx.fmul_slice(&d_u, &sp, frac);
     (dg, du)
 }
 
@@ -480,18 +450,13 @@ pub fn gated_rmsnorm_fwd_m61(
     assert_eq!(core.len(), b * val_dim);
     assert_eq!(z.len(), b * val_dim);
     let (m, core_inv) = rmsnorm_fwd_m61(core, norm_w, b * nv, hd, eps, ctx, frac);
-    let mut z_sig = vec![Sh3::default(); b * val_dim];
-    let mut out = vec![Sh3::default(); b * val_dim];
-    for i in 0..b * val_dim {
-        let s = ctx.sigmoid_m61(z[i], frac);
-        z_sig[i] = s;
-        let pz = ctx.fmul(z[i], s, frac);
-        out[i] = ctx.fmul(m[i], pz, frac);
-    }
+    let z_sig = ctx.sigmoid_m61_slice(z, frac);
+    let pz = ctx.fmul_slice(z, &z_sig, frac);
+    let out = ctx.fmul_slice(&m, &pz, frac);
     (out, core_inv, z_sig)
 }
 
-/// Zero-spline `M61` Gated RMSNorm VJP (`3` rounds, `0` nonlinearities, `0` `s^3` overflow).
+/// Zero-spline `M61` Gated RMSNorm VJP (batched over all heads, `0` nonlinearities, `0` `s^3` overflow).
 pub fn gated_rmsnorm_vjp_m61(
     core: &[Sh3],
     z: &[Sh3],
@@ -506,27 +471,20 @@ pub fn gated_rmsnorm_vjp_m61(
     frac: u32,
 ) -> (Vec<Sh3>, Vec<Sh3>) {
     let val_dim = nv * hd;
+    assert_eq!(core.len(), b * val_dim);
     let one_sh = MpcCtx::pub_const(to_m61(1i128 << frac));
     let wq: Vec<u64> = norm_w.iter().map(|&v| quant_m61(v, frac)).collect();
-    let mut d_m = vec![Sh3::default(); b * val_dim];
-    let mut d_z = vec![Sh3::default(); b * val_dim];
-    for r in 0..b {
-        for h in 0..nv {
-            let s_inv = core_inv[r * nv + h];
-            for j in 0..hd {
-                let idx = r * val_dim + h * hd + j;
-                let xh = ctx.fmul(core[idx], s_inv, frac);
-                let m = ctx.trunc(MpcCtx::mul_pub(xh, wq[j]), frac);
-                let sz = z_sig[idx];
-                let pz = ctx.fmul(z[idx], sz, frac);
-                let one_m_sz = MpcCtx::sub(one_sh, sz);
-                let spz = MpcCtx::add(sz, ctx.fmul(pz, one_m_sz, frac));
-                let dy_m = ctx.fmul(dy[idx], m, frac);
-                d_z[idx] = ctx.fmul(dy_m, spz, frac);
-                d_m[idx] = ctx.fmul(dy[idx], pz, frac);
-            }
-        }
-    }
+    let mut r1 = ctx.fmul_many(&[(core, &repeat_rows(core_inv, hd)), (z, z_sig)], frac);
+    let pz = r1.pop().unwrap();
+    let xh = r1.pop().unwrap();
+    let m = trunc_scaled_cols(ctx, &xh, &wq, frac);
+    let one_m_sz: Vec<Sh3> = z_sig.iter().map(|&s| MpcCtx::sub(one_sh, s)).collect();
+    let mut r2 = ctx.fmul_many(&[(&pz, &one_m_sz), (dy, &m), (dy, &pz)], frac);
+    let d_m = r2.pop().unwrap();
+    let dy_m = r2.pop().unwrap();
+    let t = r2.pop().unwrap();
+    let spz: Vec<Sh3> = z_sig.iter().zip(&t).map(|(&s, &v)| MpcCtx::add(s, v)).collect();
+    let d_z = ctx.fmul_slice(&dy_m, &spz, frac);
     let d_core = rmsnorm_vjp_m61(core, norm_w, core_inv, &d_m, b * nv, hd, ctx, frac);
     (d_core, d_z)
 }
@@ -621,9 +579,7 @@ pub fn conv1d_silu_fwd_m61(
     assert_eq!(x.len(), b_tok * channels);
     assert_eq!(conv_w.len(), channels * conv_k);
     let cw_q: Vec<u64> = conv_w.iter().map(|&v| quant_m61(v, frac)).collect();
-    let mut conv_pre = vec![Sh3::default(); b_tok * channels];
-    let mut conv_sig = vec![Sh3::default(); b_tok * channels];
-    let mut act = vec![Sh3::default(); b_tok * channels];
+    let mut acc_all = vec![Sh3::default(); b_tok * channels];
     for s in 0..batch_seqs {
         for t in 0..seq_len {
             let row = s * seq_len + t;
@@ -637,14 +593,13 @@ pub fn conv1d_silu_fwd_m61(
                         );
                     }
                 }
-                let cp = ctx.trunc(acc, frac);
-                let sg = ctx.sigmoid_m61(cp, frac);
-                conv_pre[row * channels + ch] = cp;
-                conv_sig[row * channels + ch] = sg;
-                act[row * channels + ch] = ctx.fmul(cp, sg, frac);
+                acc_all[row * channels + ch] = acc;
             }
         }
     }
+    let conv_pre = ctx.trunc_slice(&acc_all, frac);
+    let conv_sig = ctx.sigmoid_m61_slice(&conv_pre, frac);
+    let act = ctx.fmul_slice(&conv_pre, &conv_sig, frac);
     (act, conv_pre, conv_sig)
 }
 
@@ -664,16 +619,13 @@ pub fn conv1d_silu_vjp_m61(
     let b_tok = batch_seqs * seq_len;
     let one_sh = MpcCtx::pub_const(to_m61(1i128 << frac));
     let cw_q: Vec<u64> = conv_w.iter().map(|&v| quant_m61(v, frac)).collect();
-    let mut d_pre = vec![Sh3::default(); b_tok * channels];
-    for i in 0..b_tok * channels {
-        let sg = conv_sig[i];
-        let p = ctx.fmul(conv_pre[i], sg, frac);
-        let one_m_s = MpcCtx::sub(one_sh, sg);
-        let sp = MpcCtx::add(sg, ctx.fmul(p, one_m_s, frac));
-        d_pre[i] = ctx.fmul(d_act[i], sp, frac);
-    }
-    // Anti-causal correlation over public conv taps: 0 rounds!
-    let mut dx = vec![Sh3::default(); b_tok * channels];
+    let p = ctx.fmul_slice(conv_pre, conv_sig, frac);
+    let one_m_s: Vec<Sh3> = conv_sig.iter().map(|&s| MpcCtx::sub(one_sh, s)).collect();
+    let t = ctx.fmul_slice(&p, &one_m_s, frac);
+    let sp: Vec<Sh3> = conv_sig.iter().zip(&t).map(|(&s, &v)| MpcCtx::add(s, v)).collect();
+    let d_pre = ctx.fmul_slice(d_act, &sp, frac);
+    // Anti-causal correlation over public conv taps (local), then ONE batched truncation.
+    let mut acc_all = vec![Sh3::default(); b_tok * channels];
     for s in 0..batch_seqs {
         for t in 0..seq_len {
             for ch in 0..channels {
@@ -687,11 +639,11 @@ pub fn conv1d_silu_vjp_m61(
                         );
                     }
                 }
-                dx[(s * seq_len + t) * channels + ch] = ctx.trunc(acc, frac);
+                acc_all[(s * seq_len + t) * channels + ch] = acc;
             }
         }
     }
-    dx
+    ctx.trunc_slice(&acc_all, frac)
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -745,26 +697,39 @@ impl RopeTable {
         out
     }
 
-    /// Apply partial RoPE (`inverse = false`) or exact inverse transpose (`inverse = true`) on `M61` shares (`0` rounds!).
-    pub fn apply_head_m61(&self, x: &[Sh3], pos: usize, inverse: bool, ctx: &mut MpcCtx, frac: u32) -> Vec<Sh3> {
+    /// Apply partial RoPE (`inverse = false`) or its exact inverse transpose (`inverse = true`) on `M61` shares to
+    /// a token-major tensor `[token][head][head_dim]` whose token `r` sits at position `r % seq_len`: local
+    /// public rotations followed by ONE batched truncation for the whole tensor.
+    pub fn apply_tensor_m61(&self, x: &[Sh3], num_heads: usize, head_dim: usize, inverse: bool, ctx: &mut MpcCtx, frac: u32) -> Vec<Sh3> {
         let half = self.rotary_dim / 2;
+        let row = num_heads * head_dim;
+        assert_eq!(x.len() % row, 0);
+        let mut pre = Vec::with_capacity(x.len() / head_dim * 2 * half);
+        for (r, tok) in x.chunks(row).enumerate() {
+            let base = (r % self.seq_len) * half;
+            for head in tok.chunks(head_dim) {
+                for i in 0..half {
+                    let cq = quant_m61(self.cos[base + i], frac);
+                    let sq = quant_m61(self.sin[base + i], frac);
+                    let (a, b) = (head[i], head[i + half]);
+                    let (ac, bs) = (MpcCtx::mul_pub(a, cq), MpcCtx::mul_pub(b, sq));
+                    let (as_, bc) = (MpcCtx::mul_pub(a, sq), MpcCtx::mul_pub(b, cq));
+                    if !inverse {
+                        pre.push(MpcCtx::sub(ac, bs));
+                        pre.push(MpcCtx::add(as_, bc));
+                    } else {
+                        pre.push(MpcCtx::add(ac, bs));
+                        pre.push(MpcCtx::sub(bc, as_));
+                    }
+                }
+            }
+        }
+        let rot = ctx.trunc_slice(&pre, frac);
         let mut out = x.to_vec();
-        let base = pos * half;
-        for i in 0..half {
-            let cq = quant_m61(self.cos[base + i], frac);
-            let sq = quant_m61(self.sin[base + i], frac);
-            let a = x[i];
-            let b = x[i + half];
-            let ac = MpcCtx::mul_pub(a, cq);
-            let bs = MpcCtx::mul_pub(b, sq);
-            let as_ = MpcCtx::mul_pub(a, sq);
-            let bc = MpcCtx::mul_pub(b, cq);
-            if !inverse {
-                out[i] = ctx.trunc(MpcCtx::sub(ac, bs), frac);
-                out[i + half] = ctx.trunc(MpcCtx::add(as_, bc), frac);
-            } else {
-                out[i] = ctx.trunc(MpcCtx::add(ac, bs), frac);
-                out[i + half] = ctx.trunc(MpcCtx::sub(bc, as_), frac);
+        for (hidx, head) in out.chunks_mut(head_dim).enumerate() {
+            for i in 0..half {
+                head[i] = rot[hidx * 2 * half + 2 * i];
+                head[i + half] = rot[hidx * 2 * half + 2 * i + 1];
             }
         }
         out
@@ -1092,82 +1057,76 @@ pub fn gqa_core_fwd_m61(
     let (k_normed, k_inv) = rmsnorm_fwd_m61(k_pre, k_norm_w, b_tok * nkv, hd, g.eps, ctx, frac);
 
     let rope = RopeTable::new(g.seq_len, g.rotary_dim, g.rope_theta);
-    let mut q_rot = vec![Sh3::default(); b_tok * q_dim];
-    let mut k_rot = vec![Sh3::default(); b_tok * kv_dim];
-    for s in 0..g.batch_seqs {
-        for t in 0..g.seq_len {
-            let r = s * g.seq_len + t;
-            for h in 0..nh {
-                let off = r * q_dim + h * hd;
-                let rot = rope.apply_head_m61(&q_normed[off..off + hd], t, false, ctx, frac);
-                q_rot[off..off + hd].copy_from_slice(&rot);
-            }
-            for kh in 0..nkv {
-                let off = r * kv_dim + kh * hd;
-                let rot = rope.apply_head_m61(&k_normed[off..off + hd], t, false, ctx, frac);
-                k_rot[off..off + hd].copy_from_slice(&rot);
-            }
-        }
-    }
+    let q_rot = rope.apply_tensor_m61(&q_normed, nh, hd, false, ctx, frac);
+    let k_rot = rope.apply_tensor_m61(&k_normed, nkv, hd, false, ctx, frac);
 
     let inv_sqrt_hd_q = quant_m61(1.0 / (hd as f64).sqrt(), frac);
-    let ratio = g.gqa_ratio();
-    let mut probs = vec![Sh3::default(); g.batch_seqs * nh * g.seq_len * g.seq_len];
-    let mut ctx_out = vec![Sh3::default(); b_tok * q_dim];
-    for s in 0..g.batch_seqs {
-        for h in 0..nh {
-            let kh = h / ratio;
-            for t in 0..g.seq_len {
-                let rt = s * g.seq_len + t;
-                let mut scores = vec![Sh3::default(); t + 1];
-                for u in 0..=t {
-                    let ru = s * g.seq_len + u;
-                    let mut dot = Sh3::default();
-                    for j in 0..hd {
-                        dot = MpcCtx::add(
-                            dot,
-                            ctx.mul_raw(q_rot[rt * q_dim + h * hd + j], k_rot[ru * kv_dim + kh * hd + j]),
-                        );
-                    }
-                    let dot_t = ctx.trunc(dot, frac);
-                    let sc = ctx.trunc(MpcCtx::mul_pub(dot_t, inv_sqrt_hd_q), frac);
-                    scores[u] = sc;
-                }
-                // Genuine secret-shared max tournament over causal scores (ZERO open_raw!).
-                let mut mx_sh = scores[0];
-                for u in 1..=t {
-                    mx_sh = ctx.max_m61(mx_sh, scores[u]);
-                }
-                let p_base = ((s * nh + h) * g.seq_len + t) * g.seq_len;
-                let mut exps = vec![Sh3::default(); t + 1];
-                let mut sum_e = Sh3::default();
-                for u in 0..=t {
-                    let e = ctx.exp_neg_m61(MpcCtx::sub(scores[u], mx_sh), frac);
-                    exps[u] = e;
-                    sum_e = MpcCtx::add(sum_e, e);
-                }
-                let inv_sum = ctx.recip_m61(sum_e, frac);
-                for u in 0..=t {
-                    probs[p_base + u] = ctx.fmul(exps[u], inv_sum, frac);
-                }
-                for j in 0..hd {
-                    let mut acc = Sh3::default();
-                    for u in 0..=t {
-                        let ru = s * g.seq_len + u;
-                        acc = MpcCtx::add(acc, ctx.mul_raw(probs[p_base + u], v_pre[ru * kv_dim + kh * hd + j]));
-                    }
-                    ctx_out[rt * q_dim + h * hd + j] = ctx.trunc(acc, frac);
-                }
-            }
+    let rows = causal_rows(g);
+    // Scores for every causal (row, key) pair in one Beaver batch + two batched truncations.
+    let (mut qx, mut ky) = (Vec::new(), Vec::new());
+    for &(s, h, kh, t) in &rows {
+        let q_off = (s * g.seq_len + t) * q_dim + h * hd;
+        for u in 0..=t {
+            let k_off = (s * g.seq_len + u) * kv_dim + kh * hd;
+            qx.extend_from_slice(&q_rot[q_off..q_off + hd]);
+            ky.extend_from_slice(&k_rot[k_off..k_off + hd]);
         }
     }
-    let mut gate_sig = vec![Sh3::default(); b_tok * q_dim];
-    let mut out = vec![Sh3::default(); b_tok * q_dim];
-    for i in 0..b_tok * q_dim {
-        let sg = ctx.sigmoid_m61(gate_raw[i], frac);
-        gate_sig[i] = sg;
-        out[i] = ctx.fmul(ctx_out[i], sg, frac);
+    let qk = ctx.mul_raw_slice(&qx, &ky);
+    let dots: Vec<Sh3> = qk.chunks(hd).map(sum_sh).collect();
+    let dot_t = ctx.trunc_slice(&dots, frac);
+    let scaled: Vec<Sh3> = dot_t.iter().map(|&v| MpcCtx::mul_pub(v, inv_sqrt_hd_q)).collect();
+    let scores = ctx.trunc_slice(&scaled, frac);
+
+    // Secret-shared row-wise max tournament over all causal rows at once (ZERO open_raw!).
+    let row_lens: Vec<usize> = rows.iter().map(|r| r.3 + 1).collect();
+    let mx = ctx.max_rows_m61(&scores, &row_lens);
+    let mut shifted = Vec::with_capacity(scores.len());
+    let mut off = 0;
+    for (ri, &len) in row_lens.iter().enumerate() {
+        shifted.extend(scores[off..off + len].iter().map(|&v| MpcCtx::sub(v, mx[ri])));
+        off += len;
     }
+    let exps = ctx.exp_neg_m61_slice(&shifted, frac);
+    let sums = row_sums(&exps, &row_lens);
+    let inv_sum = ctx.recip_m61_scaled_slice(&sums, frac, frac);
+    let p_flat = ctx.fmul_slice(&exps, &repeat_ragged(&inv_sum, &row_lens), frac);
+    let mut probs = vec![Sh3::default(); g.batch_seqs * nh * g.seq_len * g.seq_len];
+    let mut off = 0;
+    for (ri, &len) in row_lens.iter().enumerate() {
+        probs[ri * g.seq_len..ri * g.seq_len + len].copy_from_slice(&p_flat[off..off + len]);
+        off += len;
+    }
+
+    // Context = probs @ V for every (row, j) in one Beaver batch + one truncation.
+    let (mut px, mut vy) = (Vec::new(), Vec::new());
+    let mut off = 0;
+    for &(s, _h, kh, t) in &rows {
+        for j in 0..hd {
+            for u in 0..=t {
+                px.push(p_flat[off + u]);
+                vy.push(v_pre[(s * g.seq_len + u) * kv_dim + kh * hd + j]);
+            }
+        }
+        off += t + 1;
+    }
+    let pv = ctx.mul_raw_slice(&px, &vy);
+    let mut accs = Vec::with_capacity(rows.len() * hd);
+    let mut off = 0;
+    for &(_, _, _, t) in &rows {
+        for _ in 0..hd {
+            accs.push(sum_sh(&pv[off..off + t + 1]));
+            off += t + 1;
+        }
+    }
+    let accs_t = ctx.trunc_slice(&accs, frac);
+    let mut ctx_out = vec![Sh3::default(); b_tok * q_dim];
+    for (ri, &(s, h, _, t)) in rows.iter().enumerate() {
+        let dst = (s * g.seq_len + t) * q_dim + h * hd;
+        ctx_out[dst..dst + hd].copy_from_slice(&accs_t[ri * hd..(ri + 1) * hd]);
+    }
+    let gate_sig = ctx.sigmoid_m61_slice(&gate_raw, frac);
+    let out = ctx.fmul_slice(&ctx_out, &gate_sig, frac);
 
     let cache = GqaCacheM61 {
         q_raw,
@@ -1186,11 +1145,11 @@ pub fn gqa_core_fwd_m61(
 }
 
 /// Zero-transcendental `M61` GQA VJP (`0` `exp`, `0` `recip`, `0` `sigmoid`, `0` `inv_sqrt`!):
-/// - Gate VJP (`2` rounds),
-/// - Softmax VJP `dS = P * (dP - <P, dP>)` (`3` rounds),
+/// - Gate VJP (`2` batched fixed-point layers),
+/// - Softmax VJP `dS = P * (dP - <P, dP>)` (batched over every causal row and key),
 /// - Local GQA KV-head reduction (`0` rounds),
 /// - Inverse partial RoPE (`0` rounds),
-/// - Normalized `QK`-Norm VJP (`2` rounds, `0` `s^3` overflow).
+/// - Normalized `QK`-Norm VJP (`0` `s^3` overflow).
 pub fn gqa_core_vjp_m61(
     c: &GqaCacheM61,
     q_norm_w: &[f64],
@@ -1204,90 +1163,111 @@ pub fn gqa_core_vjp_m61(
     let (nh, nkv, hd) = (g.num_heads, g.num_kv_heads, g.head_dim);
     let q_dim = nh * hd;
     let kv_dim = nkv * hd;
-    let ratio = g.gqa_ratio();
     let one_sh = MpcCtx::pub_const(to_m61(1i128 << frac));
     let inv_sqrt_hd_q = quant_m61(1.0 / (hd as f64).sqrt(), frac);
 
-    // 1. Sigmoid gate VJP (2 rounds, 0 splines)
-    let mut d_ctx = vec![Sh3::default(); b_tok * q_dim];
-    let mut d_gate = vec![Sh3::default(); b_tok * q_dim];
-    for i in 0..b_tok * q_dim {
-        let sg = c.gate_sig[i];
-        let one_m_sg = MpcCtx::sub(one_sh, sg);
-        d_ctx[i] = ctx.fmul(dy[i], sg, frac);
-        let dy_o = ctx.fmul(dy[i], c.ctx_out[i], frac);
-        let ds_g = ctx.fmul(sg, one_m_sg, frac);
-        d_gate[i] = ctx.fmul(dy_o, ds_g, frac);
-    }
+    // 1. Sigmoid gate VJP (0 splines): three independent products share one batch.
+    let one_m_sg: Vec<Sh3> = c.gate_sig.iter().map(|&s| MpcCtx::sub(one_sh, s)).collect();
+    let mut r1 = ctx.fmul_many(&[(dy, &c.gate_sig), (dy, &c.ctx_out), (&c.gate_sig, &one_m_sg)], frac);
+    let ds_g = r1.pop().unwrap();
+    let dy_o = r1.pop().unwrap();
+    let d_ctx = r1.pop().unwrap();
+    let d_gate = ctx.fmul_slice(&dy_o, &ds_g, frac);
 
-    // 2. Causal Softmax + Attention VJP (3 rounds, 0 exp / 0 recip) + local KV-head reduction (0 rounds)
+    // 2. Causal Softmax + Attention VJP (0 exp / 0 recip), batched over every (row, key, j).
+    let rows = causal_rows(g);
+    let row_lens: Vec<usize> = rows.iter().map(|r| r.3 + 1).collect();
+    let mut p_flat = Vec::new();
+    for (ri, &len) in row_lens.iter().enumerate() {
+        p_flat.extend_from_slice(&c.probs[ri * g.seq_len..ri * g.seq_len + len]);
+    }
+    // dp[row, u] = <dO_row, V_u> (raw, truncated once) and dV[u] += trunc(p_tu * dO_row): one Beaver batch.
+    let (mut mx, mut my) = (Vec::new(), Vec::new());
+    let mut dv_idx = Vec::new();
+    for &(s, h, kh, t) in &rows {
+        let o_off = (s * g.seq_len + t) * q_dim + h * hd;
+        for u in 0..=t {
+            let v_off = (s * g.seq_len + u) * kv_dim + kh * hd;
+            mx.extend_from_slice(&d_ctx[o_off..o_off + hd]);
+            my.extend_from_slice(&c.v_raw[v_off..v_off + hd]);
+        }
+    }
+    let n_dp = mx.len();
+    let mut off = 0;
+    for &(s, h, kh, t) in &rows {
+        let o_off = (s * g.seq_len + t) * q_dim + h * hd;
+        for u in 0..=t {
+            let v_off = (s * g.seq_len + u) * kv_dim + kh * hd;
+            for j in 0..hd {
+                mx.push(p_flat[off + u]);
+                my.push(d_ctx[o_off + j]);
+                dv_idx.push(v_off + j);
+            }
+        }
+        off += t + 1;
+    }
+    let prods = ctx.mul_raw_slice(&mx, &my);
+    let mut pre: Vec<Sh3> = prods[..n_dp].chunks(hd).map(sum_sh).collect();
+    let n_rows_keys = pre.len();
+    pre.extend_from_slice(&prods[n_dp..]);
+    let tr = ctx.trunc_slice(&pre, frac);
+    let dp = &tr[..n_rows_keys];
+    let mut d_v = vec![Sh3::default(); b_tok * kv_dim];
+    for (&v, &idx) in tr[n_rows_keys..].iter().zip(&dv_idx) {
+        d_v[idx] = MpcCtx::add(d_v[idx], v);
+    }
+    let pdp = ctx.mul_raw_slice(&p_flat, dp);
+    let dot_t = ctx.trunc_slice(&row_sums(&pdp, &row_lens), frac);
+    let diff: Vec<Sh3> =
+        dp.iter().zip(repeat_ragged(&dot_t, &row_lens)).map(|(&d, t)| MpcCtx::sub(d, t)).collect();
+    let ds_raw = ctx.fmul_slice(&p_flat, &diff, frac);
+    let ds_scaled: Vec<Sh3> = ds_raw.iter().map(|&v| MpcCtx::mul_pub(v, inv_sqrt_hd_q)).collect();
+    let ds_sc = ctx.trunc_slice(&ds_scaled, frac);
+    // dQ[t] += trunc(ds_tu * K[u]) and dK[u] += trunc(ds_tu * Q[t]): one fixed-point batch.
+    let (mut ax, mut ay, mut dq_idx, mut dk_idx) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut off = 0;
+    for &(s, h, kh, t) in &rows {
+        let q_off = (s * g.seq_len + t) * q_dim + h * hd;
+        for u in 0..=t {
+            let k_off = (s * g.seq_len + u) * kv_dim + kh * hd;
+            for j in 0..hd {
+                ax.push(ds_sc[off + u]);
+                ay.push(c.k_rot[k_off + j]);
+                dq_idx.push(q_off + j);
+            }
+        }
+        off += t + 1;
+    }
+    let n_q = ax.len();
+    let mut off = 0;
+    for &(s, h, kh, t) in &rows {
+        let q_off = (s * g.seq_len + t) * q_dim + h * hd;
+        for u in 0..=t {
+            let k_off = (s * g.seq_len + u) * kv_dim + kh * hd;
+            for j in 0..hd {
+                ax.push(ds_sc[off + u]);
+                ay.push(c.q_rot[q_off + j]);
+                dk_idx.push(k_off + j);
+            }
+        }
+        off += t + 1;
+    }
+    let qk_terms = ctx.fmul_slice(&ax, &ay, frac);
     let mut d_q_rot = vec![Sh3::default(); b_tok * q_dim];
     let mut d_k_rot = vec![Sh3::default(); b_tok * kv_dim];
-    let mut d_v = vec![Sh3::default(); b_tok * kv_dim];
-    for s in 0..g.batch_seqs {
-        for h in 0..nh {
-            let kh = h / ratio;
-            for t in 0..g.seq_len {
-                let rt = s * g.seq_len + t;
-                let p_base = ((s * nh + h) * g.seq_len + t) * g.seq_len;
-                let mut dp = vec![Sh3::default(); t + 1];
-                let mut dot_p_dp = Sh3::default();
-                for u in 0..=t {
-                    let p_tu = c.probs[p_base + u];
-                    let ru = s * g.seq_len + u;
-                    let mut acc = Sh3::default();
-                    for j in 0..hd {
-                        let do_j = d_ctx[rt * q_dim + h * hd + j];
-                        acc = MpcCtx::add(acc, ctx.mul_raw(do_j, c.v_raw[ru * kv_dim + kh * hd + j]));
-                        d_v[ru * kv_dim + kh * hd + j] =
-                            MpcCtx::add(d_v[ru * kv_dim + kh * hd + j], ctx.fmul(p_tu, do_j, frac));
-                    }
-                    let dp_u = ctx.trunc(acc, frac);
-                    dp[u] = dp_u;
-                    dot_p_dp = MpcCtx::add(dot_p_dp, ctx.mul_raw(p_tu, dp_u));
-                }
-                let dot_t = ctx.trunc(dot_p_dp, frac);
-                for u in 0..=t {
-                    let p_tu = c.probs[p_base + u];
-                    let diff = MpcCtx::sub(dp[u], dot_t);
-                    let ds_raw = ctx.fmul(p_tu, diff, frac);
-                    let ds_sc = ctx.trunc(MpcCtx::mul_pub(ds_raw, inv_sqrt_hd_q), frac);
-                    let ru = s * g.seq_len + u;
-                    for j in 0..hd {
-                        d_q_rot[rt * q_dim + h * hd + j] = MpcCtx::add(
-                            d_q_rot[rt * q_dim + h * hd + j],
-                            ctx.fmul(ds_sc, c.k_rot[ru * kv_dim + kh * hd + j], frac),
-                        );
-                        d_k_rot[ru * kv_dim + kh * hd + j] = MpcCtx::add(
-                            d_k_rot[ru * kv_dim + kh * hd + j],
-                            ctx.fmul(ds_sc, c.q_rot[rt * q_dim + h * hd + j], frac),
-                        );
-                    }
-                }
-            }
-        }
+    for (&v, &idx) in qk_terms[..n_q].iter().zip(&dq_idx) {
+        d_q_rot[idx] = MpcCtx::add(d_q_rot[idx], v);
     }
-    // 3. Inverse partial RoPE (0 rounds, local orthogonal 2x2)
-    let rope = RopeTable::new(g.seq_len, g.rotary_dim, g.rope_theta);
-    let mut d_q_norm = vec![Sh3::default(); b_tok * q_dim];
-    let mut d_k_norm = vec![Sh3::default(); b_tok * kv_dim];
-    for s in 0..g.batch_seqs {
-        for t in 0..g.seq_len {
-            let r = s * g.seq_len + t;
-            for h in 0..nh {
-                let off = r * q_dim + h * hd;
-                let inv = rope.apply_head_m61(&d_q_rot[off..off + hd], t, true, ctx, frac);
-                d_q_norm[off..off + hd].copy_from_slice(&inv);
-            }
-            for kh in 0..nkv {
-                let off = r * kv_dim + kh * hd;
-                let inv = rope.apply_head_m61(&d_k_rot[off..off + hd], t, true, ctx, frac);
-                d_k_norm[off..off + hd].copy_from_slice(&inv);
-            }
-        }
+    for (&v, &idx) in qk_terms[n_q..].iter().zip(&dk_idx) {
+        d_k_rot[idx] = MpcCtx::add(d_k_rot[idx], v);
     }
 
-    // 4. Normalized QK-Norm VJP (2 rounds, 0 inv_sqrt, 0 s^3 overflow)
+    // 3. Inverse partial RoPE (local orthogonal 2x2 + one batched truncation per tensor)
+    let rope = RopeTable::new(g.seq_len, g.rotary_dim, g.rope_theta);
+    let d_q_norm = rope.apply_tensor_m61(&d_q_rot, nh, hd, true, ctx, frac);
+    let d_k_norm = rope.apply_tensor_m61(&d_k_rot, nkv, hd, true, ctx, frac);
+
+    // 4. Normalized QK-Norm VJP (0 inv_sqrt, 0 s^3 overflow)
     let d_q_raw = rmsnorm_vjp_m61(&c.q_raw, q_norm_w, &c.q_inv, &d_q_norm, b_tok * nh, hd, ctx, frac);
     let d_k_raw = rmsnorm_vjp_m61(&c.k_raw, k_norm_w, &c.k_inv, &d_k_norm, b_tok * nkv, hd, ctx, frac);
 
@@ -1364,46 +1344,85 @@ pub fn cross_entropy_fwd_bwd_m61(
     let dlog_trunc_shift = recip_out_frac + scale_sf - frac;
     let inv_b_q = quant_m61(1.0 / (b_tok as f64), frac);
 
-    let mut d_logits = vec![Sh3::default(); b_tok * vocab];
-    let mut loss_acc = Sh3::default();
+    // Secret-shared max tournament across the vocabulary, all rows at once (0 open_raw!).
+    let row_lens = vec![vocab; b_tok];
+    let mx = ctx.max_rows_m61(logits, &row_lens);
+    let shifted: Vec<Sh3> = logits.iter().enumerate().map(|(i, &v)| MpcCtx::sub(v, mx[i / vocab])).collect();
+    let exps = ctx.exp_neg_m61_slice(&shifted, frac);
+    let sum_e = row_sums(&exps, &row_lens);
+    // High-precision reciprocal at out_frac = min(frac + 8, 26) AND keep p_hi at 2^recip_out_frac
+    // through the loss-scale multiply so 27B vocab V = 248,320 preserves full probability precision!
+    let inv_sum = ctx.recip_m61_scaled_slice(&sum_e, frac, recip_out_frac);
+    // ln(sum_e) with sum_e in [1, vocab] never underflows!
+    let ln_sum = ctx.ln_m61_slice(&sum_e, frac);
 
-    for t in 0..b_tok {
-        let row = &logits[t * vocab..(t + 1) * vocab];
-        // Secret-shared max tournament across vocabulary (0 open_raw!)
-        let mut mx = row[0];
-        for v in 1..vocab {
-            mx = ctx.max_m61(mx, row[v]);
-        }
-        let mut shifted = vec![Sh3::default(); vocab];
-        let mut exps = vec![Sh3::default(); vocab];
-        let mut sum_e = Sh3::default();
-        for v in 0..vocab {
-            let z = MpcCtx::sub(row[v], mx);
-            shifted[v] = z;
-            let e = ctx.exp_neg_m61(z, frac);
-            exps[v] = e;
-            sum_e = MpcCtx::add(sum_e, e);
-        }
-        // High-precision reciprocal at out_frac = min(frac + 8, 26) AND keep p_hi at 2^recip_out_frac
-        // through the loss-scale multiply so 27B vocab V = 248,320 preserves full probability precision!
-        let inv_sum = ctx.recip_m61_scaled(sum_e, frac, recip_out_frac);
-        // ln(sum_e) with sum_e in [1, vocab] never underflows!
-        let ln_sum = ctx.ln_m61(sum_e, frac);
-
-        // Secret-shared one-hot target indicator (keeps targets private from custodians too!)
-        let tgt = targets[t];
-        let mut z_tgt = Sh3::default();
-        for v in 0..vocab {
-            let y_bit = ctx.share_int(if v == tgt { 1 } else { 0 });
-            z_tgt = MpcCtx::add(z_tgt, ctx.mul_raw(y_bit, shifted[v]));
-            let p_hi = ctx.fmul(exps[v], inv_sum, frac);
-            let y_fp_hi = MpcCtx::mul_pub(y_bit, one_scale_hi);
-            let diff_hi = MpcCtx::sub(p_hi, y_fp_hi);
-            d_logits[t * vocab + v] = ctx.trunc(MpcCtx::mul_pub(diff_hi, inv_b_scale_q), dlog_trunc_shift);
-        }
-        // loss_t = -(z_tgt - ln(sum_e)) = ln(sum_e) - z_tgt
-        loss_acc = MpcCtx::add(loss_acc, MpcCtx::sub(ln_sum, z_tgt));
-    }
+    // Secret-shared one-hot target indicator (keeps targets private from custodians too!)
+    let y_bits: Vec<Sh3> = (0..b_tok * vocab)
+        .map(|i| ctx.share_int(if i % vocab == targets[i / vocab] { 1 } else { 0 }))
+        .collect();
+    // y * shifted (raw) and exps * inv_sum (fixed-point) share one Beaver batch.
+    let mut lx = y_bits.clone();
+    lx.extend_from_slice(&exps);
+    let mut ly = shifted;
+    ly.extend(repeat_ragged(&inv_sum, &row_lens));
+    let prods = ctx.mul_raw_slice(&lx, &ly);
+    let z_tgt = row_sums(&prods[..b_tok * vocab], &row_lens);
+    let p_hi = ctx.trunc_slice(&prods[b_tok * vocab..], frac);
+    let pre: Vec<Sh3> = p_hi
+        .iter()
+        .zip(&y_bits)
+        .map(|(&p, &y)| MpcCtx::mul_pub(MpcCtx::sub(p, MpcCtx::mul_pub(y, one_scale_hi)), inv_b_scale_q))
+        .collect();
+    let d_logits = ctx.trunc_slice(&pre, dlog_trunc_shift);
+    // loss_t = -(z_tgt - ln(sum_e)) = ln(sum_e) - z_tgt
+    let loss_acc = (0..b_tok).fold(Sh3::default(), |acc, t| MpcCtx::add(acc, MpcCtx::sub(ln_sum[t], z_tgt[t])));
     let loss_sh = ctx.trunc(MpcCtx::mul_pub(loss_acc, inv_b_q), frac);
     (loss_sh, d_logits)
+}
+
+/// Sum of shares (local).
+fn sum_sh(xs: &[Sh3]) -> Sh3 {
+    xs.iter().fold(Sh3::default(), |a, &v| MpcCtx::add(a, v))
+}
+
+/// Repeat each per-row share `d` times (row-major broadcast).
+fn repeat_rows(v: &[Sh3], d: usize) -> Vec<Sh3> {
+    v.iter().flat_map(|&s| std::iter::repeat_n(s, d)).collect()
+}
+
+/// Batched `trunc(x[i] * wq[i % d], frac)` for a public per-column scale `wq` (`d = wq.len()`).
+fn trunc_scaled_cols(ctx: &mut MpcCtx, xs: &[Sh3], wq: &[u64], frac: u32) -> Vec<Sh3> {
+    let d = wq.len();
+    let scaled: Vec<Sh3> = xs.iter().enumerate().map(|(i, &v)| MpcCtx::mul_pub(v, wq[i % d])).collect();
+    ctx.trunc_slice(&scaled, frac)
+}
+
+/// Causal attention rows `(seq, head, kv_head, t)` in `(seq, head, t)` order (row `i` owns keys `0..=t`).
+fn causal_rows(g: GqaGeom) -> Vec<(usize, usize, usize, usize)> {
+    let ratio = g.gqa_ratio();
+    let mut rows = Vec::with_capacity(g.batch_seqs * g.num_heads * g.seq_len);
+    for s in 0..g.batch_seqs {
+        for h in 0..g.num_heads {
+            for t in 0..g.seq_len {
+                rows.push((s, h, h / ratio, t));
+            }
+        }
+    }
+    rows
+}
+
+/// Per-row sums of a ragged row-major tensor.
+fn row_sums(vals: &[Sh3], row_lens: &[usize]) -> Vec<Sh3> {
+    let mut out = Vec::with_capacity(row_lens.len());
+    let mut off = 0;
+    for &len in row_lens {
+        out.push(sum_sh(&vals[off..off + len]));
+        off += len;
+    }
+    out
+}
+
+/// Broadcast one share per row across that row's ragged length.
+fn repeat_ragged(per_row: &[Sh3], row_lens: &[usize]) -> Vec<Sh3> {
+    per_row.iter().zip(row_lens).flat_map(|(&v, &len)| std::iter::repeat_n(v, len)).collect()
 }

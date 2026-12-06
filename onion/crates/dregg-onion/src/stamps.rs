@@ -748,6 +748,23 @@ impl ExactNullifierTable {
         Ok(())
     }
 
+    /// Returns `true` if `nonce` has already been spent (read-only; never mutates the table).
+    #[inline]
+    pub fn contains(&self, nonce: &[u8; 32]) -> bool {
+        let tag = self.tag_of(nonce);
+        let mut idx = self.start_idx(tag);
+        loop {
+            let cur = self.slots[idx];
+            if cur == 0 {
+                return false;
+            }
+            if cur == tag {
+                return true;
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+
     /// Check whether `nonce` has already been spent; if not, record it and return `Ok(true)`.
     /// Returns `Ok(false)` on double-spend, or `Err(StampError::NullifierTableFull)` if the table
     /// hit `max_capacity`.
@@ -758,12 +775,14 @@ impl ExactNullifierTable {
         loop {
             let cur = self.slots[idx];
             if cur == 0 {
-                // Keep load factor <= 0.5 for O(1) probing; grow before inserting if needed.
+                // Grow at load 1/2 while below `max_capacity`. At `max_capacity`, refuse past load
+                // 7/8: linear probing near load 1 degrades every lookup (including the pre-RSA
+                // replay check) to a scan of the whole table.
                 if (self.len + 1) * 2 > self.slots.len() {
                     if self.slots.len() < self.max_capacity {
                         self.grow()?;
                         return self.check_and_insert(nonce);
-                    } else if self.len + 1 >= self.slots.len() {
+                    } else if (self.len + 1) * 8 > self.slots.len() * 7 {
                         return Err(StampError::NullifierTableFull);
                     }
                 }
@@ -891,6 +910,11 @@ impl RelayStampVerifier {
                 have: env.msg.tier,
                 want: expected_tier as u8,
             });
+        }
+        // A replayed nonce is rejected by an O(1) lookup before paying for RSA-2048 (~17 2048-bit
+        // Montgomery products). The insert below still runs only after the signature verifies.
+        if self.nullifiers.contains(&env.msg.nonce) {
+            return Err(StampError::DoubleSpend);
         }
         if !self.mint_pk.verify_signature(&env.msg, &env.sig) {
             return Err(StampError::InvalidSignature);
@@ -1049,6 +1073,28 @@ mod tests {
         tbl.clear();
         assert_eq!(tbl.len(), 0);
         assert!(tbl.check_and_insert(&nonces[0]).unwrap());
+    }
+
+    #[test]
+    fn nullifier_table_at_max_capacity_stops_at_load_seven_eighths() {
+        let mut tbl = ExactNullifierTable::new(64, 64);
+        let mut inserted = 0usize;
+        for i in 0u64.. {
+            let nonce = *blake3::hash(&i.to_le_bytes()).as_bytes();
+            match tbl.check_and_insert(&nonce) {
+                Ok(true) => inserted += 1,
+                Ok(false) => unreachable!("fresh nonce reported spent"),
+                Err(e) => {
+                    assert_eq!(e, StampError::NullifierTableFull);
+                    break;
+                }
+            }
+        }
+        assert_eq!(inserted, 56);
+        assert_eq!(tbl.capacity(), 64);
+        let first = *blake3::hash(&0u64.to_le_bytes()).as_bytes();
+        assert!(tbl.contains(&first));
+        assert!(!tbl.check_and_insert(&first).unwrap());
     }
 
     #[test]

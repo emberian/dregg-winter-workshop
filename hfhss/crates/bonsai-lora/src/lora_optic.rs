@@ -329,8 +329,8 @@ impl LoraAdapterM61 {
     /// multi-microbatch step (`4` microbatches => `8` uses from `1` mask opening!).
     pub fn mask_for_step(&self, ctx: &mut MpcCtx, frac_act: u32) -> MaskedAdapterPair {
         let sh = self.frac_master - frac_act;
-        let a_act: Vec<Sh3> = self.a_master.iter().map(|&v| ctx.trunc(v, sh)).collect();
-        let b_act: Vec<Sh3> = self.b_master.iter().map(|&v| ctx.trunc(v, sh)).collect();
+        let a_act: Vec<Sh3> = ctx.trunc_slice(&self.a_master, sh);
+        let b_act: Vec<Sh3> = ctx.trunc_slice(&self.b_master, sh);
         let a = ctx.mask_matrix(&a_act, self.k, self.r);
         let b = ctx.mask_matrix(&b_act, self.r, self.n);
         // Opening A and B happens in parallel in 1 online matrix-masking round.
@@ -370,9 +370,8 @@ impl LoraAdapterM61 {
         let mut y = ctx.matmul_masked(&u_masked, &masks.b, frac_act);
         if (masks.scale - 1.0).abs() > 1e-12 {
             let sq = quant_m61(masks.scale, frac_act);
-            for v in &mut y {
-                *v = ctx.trunc(MpcCtx::mul_pub(*v, sq), frac_act);
-            }
+            let scaled: Vec<Sh3> = y.iter().map(|&v| MpcCtx::mul_pub(v, sq)).collect();
+            y = ctx.trunc_slice(&scaled, frac_act);
         }
         masks.fwd_uses += 1;
         (y, LoraForwardResidual { x_masked: x_masked.clone(), u_masked })
@@ -394,7 +393,7 @@ impl LoraAdapterM61 {
         // Local 0-round LoRA alpha scaling on cotangent if scale != 1.0.
         let g_sc: Vec<Sh3> = if (masks.scale - 1.0).abs() > 1e-12 {
             let sq = quant_m61(masks.scale, frac_act);
-            dy.iter().map(|&v| ctx.trunc(MpcCtx::mul_pub(v, sq), frac_act)).collect()
+            ctx.trunc_slice(&dy.iter().map(|&v| MpcCtx::mul_pub(v, sq)).collect::<Vec<Sh3>>(), frac_act)
         } else {
             dy.to_vec()
         };
