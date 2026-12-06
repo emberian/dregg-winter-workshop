@@ -56,6 +56,10 @@ name = "dpw_cpp_vectors"
 path = "src/bin/dpw_cpp_vectors.rs"
 
 [[bin]]
+name = "stream_reinspire_interop"
+path = "src/bin/stream_reinspire_interop.rs"
+
+[[bin]]
 name = "dark_custodiand"
 path = "src/bin/dark_custodiand.rs"
 

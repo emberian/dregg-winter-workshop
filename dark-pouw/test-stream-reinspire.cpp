@@ -118,8 +118,8 @@ static void protocol(const stream_params & p, int64_t k, int64_t n0, int64_t n1,
     if (tamper) {
         const size_t width = (size_t) p.blocks(n0) * p.n;
         const uint64_t before = sess.sk_reads();
-        // one flipped bit anywhere in b* (data or padding position), a tampered query, a swapped weight
-        for (size_t at : {(size_t) 0, (size_t) n0 - 1, width - 1, rows * width - 1}) {
+        // one flipped bit in any live b* entry (first/last live column of first/last row), a tampered query, a swapped weight
+        for (size_t at : {(size_t) 0, (size_t) n0 - 1, (rows - 1) * width, (rows - 1) * width + (size_t) n0 - 1}) {
             stream_sketch copy = sk[0];
             std::vector<uint64_t> bs = answer(w[0], b, rows, p, jobs[0].out);
             bs[at] ^= 1;
@@ -292,7 +292,17 @@ static void batched_sessions() {
         miner_options opt;
         opt.verbose = true;
         opt.stream_gpu = true;
+        opt.y_ring_size = 8;
         auto link = make_local_link(std::make_unique<miner_service>(g, "test", [&](const std::string &, int64_t, int64_t) { return blocks.data(); }, opt));
+        wire_out ho;
+        ho.u32(WIRE_VERSION);
+        const bytes hr = link->call(MSG_HELLO, ho.b);
+        wire_in hin(hr);
+        CHECK(hin.str() == "test");
+        const digest hello_pk = hin.dig();
+        const digest hello_manifest = hin.dig();
+        CHECK(hin.ok && hin.left == 0);
+        (void) hello_manifest;
         group_desc d;
         d.scheme = split_scheme::stream;
         d.id = 1;
@@ -340,6 +350,7 @@ static void batched_sessions() {
         link->call(MSG_REGISTER, reg.b);
         const int amp = (int) std::min<int64_t>(127, sk[0].lp.msg_abs_max / (int64_t) std::max(sk[0].lp.col_l1_max, sk[1].lp.col_l1_max));
         CHECK(amp >= 1);
+        std::vector<worker_receipt> receipts;
         for (uint64_t sid = 1; sid <= 3; ++sid) {
             stream_session & s = *sess[sid - 1];
             std::vector<int8_t> x(2 * (size_t) k);
@@ -356,6 +367,7 @@ static void batched_sessions() {
             in.f64();
             in.f64();
             in.f64();
+            const size_t b_star_off = (size_t) (in.p - r.data());
             for (size_t i = 0; i < w.size(); ++i) {
                 std::vector<uint64_t> bs(2 * (size_t) p.blocks(n) * p.n);
                 CHECK(in.packed(bs.data(), bs.size(), STREAM_Q_BITS));
@@ -372,8 +384,61 @@ static void batched_sessions() {
                 for (size_t j = 0; exact && j < got.size(); ++j) exact = got[j] == (int64_t) want[j];
                 CHECK(exact);
             }
+            const size_t b_star_len = (size_t) (in.p - r.data()) - b_star_off;
+            uint8_t rbuf[WORKER_RECEIPT_WIRE_BYTES];
+            CHECK(in.raw(rbuf, sizeof(rbuf)) && in.left == 0);
+            worker_receipt rc;
+            CHECK(worker_receipt::from_bytes(rbuf, sizeof(rbuf), rc));
+            CHECK(rc.worker_pubkey == hello_pk);
+            CHECK(rc.seq == sid);
+            CHECK(rc.layer_idx == 9);
+            CHECK(rc.manifest_root == compute_group_manifest_root(d));
+            CHECK(rc.query_sha256 == sha256_bytes(q.b.data(), q.b.size()));
+            CHECK(rc.b_star_sha256 == sha256_bytes(r.data() + b_star_off, b_star_len));
+            CHECK(rc.verify_strict());
+            worker_receipt bad_rc = rc;
+            bad_rc.seq ^= 1;
+            CHECK(!bad_rc.verify_strict());
+            receipts.push_back(rc);
         }
-        printf("[run] three sessions against one miner (gain 1 and 2) settle and decrypt exactly\n");
+        // Challenge-open retained Y columns across all 3 sequences and verify Merkle proofs against signed y_col_merkle_root.
+        for (size_t si = 0; si < receipts.size(); ++si) {
+            for (uint32_t col : {0u, (uint32_t) (n - 1), (uint32_t) n, (uint32_t) (2 * n - 1)}) {
+                wire_out req;
+                req.u64(receipts[si].seq);
+                req.u32(col);
+                const bytes resp = link->call(MSG_OPEN_Y_COL, req.b);
+                wire_in oi(resp);
+                y_col_opening op;
+                op.seq = oi.u64();
+                op.col = oi.u32();
+                op.rows = oi.u32();
+                op.total_cols = oi.u32();
+                op.values.resize(op.rows);
+                for (uint64_t & v : op.values) v = oi.u64();
+                const uint32_t depth = oi.u32();
+                op.siblings.resize(depth);
+                for (digest & dg : op.siblings) dg = oi.dig();
+                CHECK(oi.ok && oi.left == 0);
+                CHECK(op.seq == receipts[si].seq && op.col == col && op.rows == 2 && op.total_cols == (uint32_t) (2 * n));
+                CHECK(y_col_tree::verify_opening(receipts[si].y_col_merkle_root, op));
+                y_col_opening bad = op;
+                bad.values[0] = (bad.values[0] + 1) % STREAM_Q;
+                CHECK(!y_col_tree::verify_opening(receipts[si].y_col_merkle_root, bad));
+            }
+        }
+        {
+            const bytes info = link->call(MSG_RECEIPT_INFO, {});
+            wire_in ii(info);
+            CHECK(ii.dig() == hello_pk);
+            CHECK(ii.u8() == 0);
+            (void) ii.dig();
+            CHECK(ii.u64() == 3);
+            CHECK(ii.u32() == 8);
+            CHECK(ii.u32() == 3);
+            CHECK(ii.ok && ii.left == 0);
+        }
+        printf("[run] three sessions against one miner (gain 1 and 2) settle, sign WorkerReceipts, open Y columns, and decrypt exactly\n");
     }
 #ifdef DPW_HAVE_GPU
     if (g) gpu_free(g);
@@ -397,6 +462,33 @@ static void wire_roundtrip() {
     CHECK(sign_extend((uint64_t) -5, 40) == -5);
 }
 
+// RFC 8032 Ed25519 Test Vector 1 + strict small-order / non-canonical rejection + WorkerReceipt round-trip.
+static void receipt_and_ed25519() {
+    digest seed{}, want_pk{};
+    CHECK(parse_hex32("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", seed));
+    CHECK(parse_hex32("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", want_pk));
+    const worker_identity id = worker_identity::from_seed(seed);
+    CHECK(id.pubkey == want_pk);
+    const ed25519_sig sig = id.sign("", 0);
+    const std::string sig_hex = hex_encode(sig.data(), sig.size());
+    CHECK(sig_hex ==
+          "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+          "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b");
+    CHECK(ed25519_verify_strict(id.pubkey, "", 0, sig));
+    // Reject tampered signature, wrong message, small-order identity pubkey, and non-canonical S >= L.
+    ed25519_sig bad_sig = sig;
+    bad_sig[0] ^= 1;
+    CHECK(!ed25519_verify_strict(id.pubkey, "", 0, bad_sig));
+    CHECK(!ed25519_verify_strict(id.pubkey, "x", 1, sig));
+    digest identity_pk{};
+    identity_pk[0] = 1; // (0, 1) small-order identity point
+    CHECK(!ed25519_verify_strict(identity_pk, "", 0, sig));
+    ed25519_sig noncanon_s = sig;
+    noncanon_s[63] |= 0x80; // S >= L
+    CHECK(!ed25519_verify_strict(id.pubkey, "", 0, noncanon_s));
+    printf("[run] RFC 8032 Ed25519 strict sign/verify + WorkerReceipt primitives PASS\n");
+}
+
 // A device that repeats blocks computes a block again when two runs differ. With the first k runs of every block made
 // wrong (DPW_STREAM_FAULT_RUNS), none comes back wrong.
 static void engine_repeats() {
@@ -413,13 +505,13 @@ static void engine_repeats() {
     std::vector<uint64_t> a(2 * (size_t) p.n);
     for (auto & v : a) v = rng() % ZC_Q_RLWE;
     std::vector<uint64_t> clean[2];
-    std::unique_ptr<stream_block_engine> engine = stream_gpu::open(g, err);
+    std::unique_ptr<stream_block_engine> engine = stream_gpu::open(g, err, /*verify_twice=*/true);
     CHECK(engine && engine->chain_inputs(p.n, a, stream_weight(&w), 0, clean, err));
     if (engine && static_cast<stream_gpu &>(*engine).block_runs() > 1) {
         for (int k = 1; k <= 2; ++k) {
             engine.reset();
             setenv("DPW_STREAM_FAULT_RUNS", std::to_string(k).c_str(), 1);
-            engine = stream_gpu::open(g, err);
+            engine = stream_gpu::open(g, err, /*verify_twice=*/true);
             unsetenv("DPW_STREAM_FAULT_RUNS");
             CHECK(engine != nullptr);
             if (!engine) break;
@@ -428,9 +520,9 @@ static void engine_repeats() {
             CHECK(out[0] == clean[0] && out[1] == clean[1]);
             CHECK(static_cast<stream_gpu &>(*engine).recomputed == 1);
         }
-        printf("[run] the device takes two runs per block: a wrong run is computed again until two agree\n");
+        printf("[run] verify-gpu-twice mode: a wrong run is computed again until two agree\n");
     } else {
-        printf("[skip] repeated blocks: the device takes one run per block\n");
+        printf("[skip] repeated blocks: verify-gpu-twice unavailable\n");
     }
     engine.reset();
     gpu_free(g);
@@ -564,7 +656,350 @@ static bool soak(long blocks, bool beside) {
 #endif
 }
 
+static bool read_file_bytes(const char * path, bytes & out) {
+    FILE * f = fopen(path, "rb");
+    if (!f) return false;
+    fseek(f, 0, SEEK_END);
+    const long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 0) {
+        fclose(f);
+        return false;
+    }
+    out.resize((size_t) sz);
+    const bool ok = sz == 0 || fread(out.data(), 1, (size_t) sz, f) == (size_t) sz;
+    fclose(f);
+    return ok;
+}
+
+static bool write_file_bytes(const char * path, const bytes & data) {
+    FILE * f = fopen(path, "wb");
+    if (!f) return false;
+    const bool ok = data.empty() || fwrite(data.data(), 1, data.size(), f) == data.size();
+    fclose(f);
+    return ok;
+}
+
+// Rust -> C++ -> Rust interop server: reads SRIQ, packs b* (CPU or Vulkan/Metal GPU), signs WorkerReceipt, writes SRIR.
+static int interop_respond(const char * req_path, const char * resp_path, bool use_gpu) {
+    bytes raw;
+    if (!read_file_bytes(req_path, raw)) {
+        fprintf(stderr, "interop-respond: cannot read %s\n", req_path);
+        return 1;
+    }
+    wire_in in(raw);
+    char magic[4] = {};
+    if (!in.raw(magic, 4) || memcmp(magic, "SRIQ", 4) != 0) {
+        fprintf(stderr, "interop-respond: bad magic\n");
+        return 1;
+    }
+    stream_params p;
+    p.n = (int) in.u32();
+    p.z_bits = (int) in.u32();
+    p.ell = (int) in.u32();
+    p.production = in.u8() != 0;
+    uint8_t pad[3];
+    in.raw(pad, 3);
+    const digest seed = in.dig();
+    const uint64_t layer = in.u64();
+    const uint32_t k = in.u32(), n_cols = in.u32(), rows = in.u32(), max_rows = in.u32();
+    const digest worker_seed = in.dig();
+    const digest manifest_root = in.dig();
+    const uint64_t seq = in.u64();
+    const uint32_t open_col = in.u32();
+    zc_weight w;
+    w.k = k;
+    w.n = n_cols;
+    w.w.resize((size_t) k * (size_t) n_cols);
+    in.raw(w.w.data(), w.w.size());
+    const uint32_t ksk_len = in.u32();
+    bytes ksk_bytes(ksk_len);
+    in.raw(ksk_bytes.data(), ksk_len);
+    const uint32_t q_len = in.u32();
+    bytes q_bytes(q_len);
+    in.raw(q_bytes.data(), q_len);
+    if (!in.ok || in.left != 0 || !p.valid()) {
+        fprintf(stderr, "interop-respond: malformed SRIQ payload\n");
+        return 1;
+    }
+
+    const size_t ksk_row_bytes = p.upload_bytes_per_row();
+    if (ksk_bytes.size() != (size_t) rows * ksk_row_bytes) {
+        fprintf(stderr, "interop-respond: bad ksk byte length\n");
+        return 1;
+    }
+    std::vector<std::vector<uint64_t>> ksks(rows);
+    std::vector<const uint64_t *> ksk_ptrs(rows);
+    for (uint32_t t = 0; t < rows; ++t) {
+        if (!stream_ksk_from_bytes(p, ksk_bytes.data() + (size_t) t * ksk_row_bytes, ksk_row_bytes, ksks[t])) {
+            fprintf(stderr, "interop-respond: bad ksk row %u\n", t);
+            return 1;
+        }
+        ksk_ptrs[t] = ksks[t].data();
+    }
+
+    uint64_t q_layer = 0;
+    size_t q_rows = 0;
+    int64_t q_k = 0;
+    std::vector<uint64_t> b_mod_q;
+    if (!stream_query_from_bytes(q_bytes.data(), q_bytes.size(), q_layer, q_rows, q_k, b_mod_q) ||
+        q_layer != layer || q_rows != rows || q_k != (int64_t) k) {
+        fprintf(stderr, "interop-respond: bad StreamQuery wire bytes\n");
+        return 1;
+    }
+    std::vector<int64_t> b_centered(b_mod_q.size());
+    for (size_t i = 0; i < b_mod_q.size(); ++i) {
+        b_centered[i] = b_mod_q[i] > STREAM_Q / 2 ? (int64_t) b_mod_q[i] - (int64_t) STREAM_Q : (int64_t) b_mod_q[i];
+    }
+
+    gpu_ctx * g = nullptr;
+    std::unique_ptr<stream_block_engine> engine;
+    std::string err;
+#ifdef DPW_HAVE_GPU
+    if (use_gpu) {
+        g = gpu_init(err);
+        if (!g) {
+            fprintf(stderr, "interop-respond: GPU init failed: %s\n", err.c_str());
+            return 1;
+        }
+        engine = stream_gpu::open(g, err);
+        if (!engine) {
+            fprintf(stderr, "interop-respond: stream_gpu::open failed: %s\n", err.c_str());
+            gpu_free(g);
+            return 1;
+        }
+    }
+#else
+    if (use_gpu) {
+        fprintf(stderr, "interop-respond: built without GPU support\n");
+        return 1;
+    }
+#endif
+
+    stream_layer lp;
+    if (!stream_derive(p, seed, layer, stream_weight(&w), max_rows, 4, lp)) {
+        fprintf(stderr, "interop-respond: stream_derive failed\n");
+        return 1;
+    }
+    stream_prepared prep;
+    stream_prepare(p, seed, layer, stream_weight(&w), prep, engine.get());
+    lp.mask_digest = stream_mask_public_digest(p, seed, layer, lp.w_digest, prep.a1, prep.a2);
+    const digest layer_digest = lp.layer_digest();
+    const digest query_context = lp.query_context(rows);
+
+    std::vector<uint64_t> packed_m;
+    stream_pack_prepared(prep, ksk_ptrs, packed_m);
+
+    std::vector<uint64_t> y_mod_q((size_t) rows * (size_t) n_cols);
+#ifdef DPW_HAVE_GPU
+    if (use_gpu && engine) {
+        if (!static_cast<stream_gpu &>(*engine).scan(stream_weight(&w), b_centered.data(), rows, y_mod_q, err)) {
+            fprintf(stderr, "interop-respond: GPU scan failed: %s\n", err.c_str());
+            engine.reset();
+            gpu_free(g);
+            return 1;
+        }
+    } else
+#endif
+    {
+        std::vector<__int128> y_exact;
+        exact_scan_cpu(b_centered.data(), rows, w, y_exact);
+        for (size_t i = 0; i < y_exact.size(); ++i) {
+            __int128 r = y_exact[i] % (__int128) STREAM_Q;
+            if (r < 0) r += STREAM_Q;
+            y_mod_q[i] = (uint64_t) r;
+        }
+    }
+
+    const size_t width = (size_t) lp.blocks() * (size_t) p.n;
+    std::vector<uint64_t> b_star_live((size_t) rows * (size_t) n_cols);
+    for (uint32_t t = 0; t < rows; ++t) {
+        for (uint32_t c = 0; c < n_cols; ++c) {
+            b_star_live[(size_t) t * n_cols + c] = (packed_m[(size_t) t * width + c] + y_mod_q[(size_t) t * n_cols + c]) % STREAM_Q;
+        }
+    }
+    const digest y_root = stream_y_merkle_root(query_context, y_mod_q);
+    const bytes resp_bytes = stream_response_to_bytes(rows, n_cols, b_star_live.data(), y_root);
+
+    y_col_tree ytree = y_col_tree::build(rows, n_cols, y_mod_q);
+    y_col_opening op;
+    if (!ytree.open_col(seq, open_col, op)) {
+        fprintf(stderr, "interop-respond: open_col(%u) failed\n", open_col);
+        return 1;
+    }
+
+    const worker_identity wid = worker_identity::from_seed(worker_seed);
+    worker_receipt rc;
+    rc.manifest_root = manifest_root;
+    rc.layer_idx = layer;
+    rc.query_sha256 = sha256_bytes(q_bytes.data(), q_bytes.size());
+    rc.b_star_sha256 = sha256_bytes(resp_bytes.data(), resp_bytes.size());
+    rc.y_col_merkle_root = ytree.root();
+    rc.seq = seq;
+    rc.sign_with(wid);
+    const auto rc_bytes = rc.to_bytes();
+
+    wire_out out;
+    out.raw("SRIR", 4);
+    out.dig(lp.w_digest);
+    out.dig(lp.mask_digest);
+    out.dig(layer_digest);
+    out.dig(query_context);
+    out.u32(lp.delta_bits);
+    out.u64(lp.noise_bound);
+    out.u32((uint32_t) resp_bytes.size());
+    out.raw(resp_bytes.data(), resp_bytes.size());
+    out.raw(rc_bytes.data(), rc_bytes.size());
+    out.u64(op.seq);
+    out.u32(op.col);
+    out.u32(op.rows);
+    out.u32(op.total_cols);
+    for (uint64_t v : op.values) out.u64(v);
+    out.u32((uint32_t) op.siblings.size());
+    for (const digest & dg : op.siblings) out.dig(dg);
+
+    engine.reset();
+#ifdef DPW_HAVE_GPU
+    if (g) gpu_free(g);
+#endif
+    if (!write_file_bytes(resp_path, out.b)) {
+        fprintf(stderr, "interop-respond: cannot write %s\n", resp_path);
+        return 1;
+    }
+    return 0;
+}
+
+// Reverse interop check: verifies C++ client produces byte-identical KSK & Query to Rust, verifies Rust's b* & decrypts exact x*W,
+// and strictly verifies a Rust-signed WorkerReceipt.
+static int interop_client_check(const char * vec_path) {
+    bytes raw;
+    if (!read_file_bytes(vec_path, raw)) {
+        fprintf(stderr, "interop-client-check: cannot read %s\n", vec_path);
+        return 1;
+    }
+    wire_in in(raw);
+    char magic[4] = {};
+    if (!in.raw(magic, 4) || memcmp(magic, "SRIC", 4) != 0) {
+        fprintf(stderr, "interop-client-check: bad magic\n");
+        return 1;
+    }
+    stream_params p;
+    p.n = (int) in.u32();
+    p.z_bits = (int) in.u32();
+    p.ell = (int) in.u32();
+    p.production = in.u8() != 0;
+    uint8_t pad[3];
+    in.raw(pad, 3);
+    const digest seed = in.dig();
+    const digest noise_seed = in.dig();
+    const digest sketch_key = in.dig();
+    const uint64_t layer = in.u64();
+    const uint32_t k = in.u32(), n_cols = in.u32(), rows = in.u32();
+    zc_weight w;
+    w.k = k;
+    w.n = n_cols;
+    w.w.resize((size_t) k * (size_t) n_cols);
+    in.raw(w.w.data(), w.w.size());
+    std::vector<int8_t> x((size_t) rows * (size_t) k);
+    in.raw(x.data(), x.size());
+    const uint32_t rk_len = in.u32();
+    bytes rust_ksk(rk_len);
+    in.raw(rust_ksk.data(), rk_len);
+    const uint32_t rq_len = in.u32();
+    bytes rust_query(rq_len);
+    in.raw(rust_query.data(), rq_len);
+    const uint32_t rr_len = in.u32();
+    bytes rust_resp(rr_len);
+    in.raw(rust_resp.data(), rr_len);
+    uint8_t rust_rc_bytes[WORKER_RECEIPT_WIRE_BYTES];
+    in.raw(rust_rc_bytes, sizeof(rust_rc_bytes));
+    if (!in.ok || in.left != 0 || !p.valid()) {
+        fprintf(stderr, "interop-client-check: malformed SRIC payload\n");
+        return 1;
+    }
+
+    stream_session sess(p, seed, rows, noise_seed);
+    bytes cpp_ksk;
+    for (uint32_t t = 0; t < rows; ++t) {
+        const bytes row_b = stream_ksk_to_bytes(p, sess.upload(t).data());
+        cpp_ksk.insert(cpp_ksk.end(), row_b.begin(), row_b.end());
+    }
+    if (cpp_ksk != rust_ksk) {
+        fprintf(stderr, "interop-client-check: C++ KskUpload bytes != Rust KskUpload bytes (%zu vs %zu)\n", cpp_ksk.size(), rust_ksk.size());
+        return 1;
+    }
+
+    stream_sketch sk;
+    if (!stream_derive(p, seed, layer, stream_weight(&w), rows, 4, sk.lp)) {
+        fprintf(stderr, "interop-client-check: stream_derive failed\n");
+        return 1;
+    }
+    std::vector<stream_sketch_job> sj = {{stream_weight(&w), &sk}};
+    stream_sketch_build(sketch_key, sj);
+
+    std::vector<uint64_t> b_mod_q;
+    if (!sess.encrypt(sk.lp, x.data(), rows, b_mod_q)) {
+        fprintf(stderr, "interop-client-check: C++ encrypt failed\n");
+        return 1;
+    }
+    const bytes cpp_query = stream_query_to_bytes(layer, rows, k, b_mod_q.data());
+    if (cpp_query != rust_query) {
+        fprintf(stderr, "interop-client-check: C++ StreamQuery bytes != Rust StreamQuery bytes\n");
+        return 1;
+    }
+
+    size_t rr_rows = 0, rr_cols = 0;
+    std::vector<uint64_t> b_star_live;
+    digest y_root{};
+    if (!stream_response_from_bytes(rust_resp.data(), rust_resp.size(), rr_rows, rr_cols, b_star_live, y_root) ||
+        rr_rows != rows || rr_cols != n_cols) {
+        fprintf(stderr, "interop-client-check: cannot decode Rust StreamResponse\n");
+        return 1;
+    }
+    const size_t width = (size_t) sk.lp.blocks() * (size_t) p.n;
+    std::vector<uint64_t> b_star_padded((size_t) rows * width, 0);
+    for (uint32_t t = 0; t < rows; ++t) {
+        memcpy(b_star_padded.data() + (size_t) t * width, b_star_live.data() + (size_t) t * n_cols, (size_t) n_cols * sizeof(uint64_t));
+    }
+
+    stream_settled st;
+    if (sess.sk_reads() != 0 || !sess.verify(sk, b_mod_q, rows, std::move(b_star_padded), st) || sess.sk_reads() != 0) {
+        fprintf(stderr, "interop-client-check: C++ stream_sketch rejected Rust StreamResponse\n");
+        return 1;
+    }
+    std::vector<int64_t> got;
+    sess.decrypt(st, got);
+    std::vector<int64_t> xi(x.begin(), x.end());
+    std::vector<__int128> want;
+    exact_scan_cpu(xi.data(), rows, w, want);
+    if (got.size() != want.size()) {
+        fprintf(stderr, "interop-client-check: decrypted size mismatch\n");
+        return 1;
+    }
+    for (size_t i = 0; i < got.size(); ++i) {
+        if (got[i] != (int64_t) want[i]) {
+            fprintf(stderr, "interop-client-check: decrypted mismatch at %zu (%lld != %lld)\n",
+                    i, (long long) got[i], (long long) want[i]);
+            return 1;
+        }
+    }
+
+    worker_receipt rc;
+    if (!worker_receipt::from_bytes(rust_rc_bytes, sizeof(rust_rc_bytes), rc) || !rc.verify_strict()) {
+        fprintf(stderr, "interop-client-check: C++ ed25519_verify_strict rejected Rust-signed WorkerReceipt\n");
+        return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char ** argv) {
+    if (argc >= 4 && !strcmp(argv[1], "--interop-respond")) {
+        const bool use_gpu = (argc >= 5 && !strcmp(argv[4], "--gpu"));
+        return interop_respond(argv[2], argv[3], use_gpu);
+    }
+    if (argc >= 3 && !strcmp(argv[1], "--interop-client-check")) {
+        return interop_client_check(argv[2]);
+    }
     if (argc > 2 && !strcmp(argv[1], "--soak")) {
         if (!soak(atol(argv[2]), !(argc > 3 && !strcmp(argv[3], "alone")))) {
             printf("llama-dark-pouw-test-stream soak FAIL\n");
@@ -574,6 +1009,7 @@ int main(int argc, char ** argv) {
         return 0;
     }
     wire_roundtrip();
+    receipt_and_ed25519();
     protocol(stream_params::insecure_test(64), 256, 150, 64, 3, true);
     protocol(stream_params::insecure_test(32), 128, 32, 100, 1, true);
     protocol(stream_params::insecure_test(64), 128, 70, 64, 40, false); // rows split across threads

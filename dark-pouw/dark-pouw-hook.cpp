@@ -242,6 +242,9 @@ struct state {
     bool stream = false;
     stream_state st;
     std::string worker_endpoint, miner_backend, aborted;
+    digest worker_pubkey{};
+    bool has_worker_pubkey = false;
+    uint64_t worker_last_seq = 0, receipts_verified = 0;
     std::unique_ptr<miner_link> link;
     std::map<std::string, const ggml_tensor *> public_weights; // what an in-process miner may read
     std::set<uint64_t> lpn_registered;
@@ -426,7 +429,13 @@ miner_link & miner() {
     const bytes r = S->link->call(MSG_HELLO, o.b);
     wire_in in(r);
     S->miner_backend = in.str();
-    fprintf(stderr, "dark-pouw: miner %s (%s)\n", S->worker_endpoint.empty() ? "in process" : S->worker_endpoint.c_str(), S->miner_backend.c_str());
+    if (in.left >= 32) {
+        S->worker_pubkey = in.dig();
+        S->has_worker_pubkey = true;
+    }
+    fprintf(stderr, "dark-pouw: miner %s (%s%s%s)\n", S->worker_endpoint.empty() ? "in process" : S->worker_endpoint.c_str(),
+            S->miner_backend.c_str(), S->has_worker_pubkey ? ", pubkey=" : "",
+            S->has_worker_pubkey ? hex_encode(S->worker_pubkey.data(), 8).c_str() : "");
     return *S->link;
 }
 
@@ -1746,11 +1755,14 @@ void stream_run_group(std::vector<std::unique_ptr<routed_call>> & g) {
     const double scan_ms = in.f64(), wait_ms = in.f64(), pack_ms = in.f64();
     const uint64_t query = ++st.queries;
 
-    // every (member, chunk) of the answer is verified before the secret is read for any of them
+    // every (member, chunk) of the answer and its signed WorkerReceipt are verified before the secret is read for any of them
     const uint64_t sk_before = st.cur->sk_reads();
     std::vector<stream_settled> settled(g.size() * (size_t) grp.chunks);
     t0 = now_ms();
     wire_rec & w = S->wire[group_label(grp.names)];
+    const size_t b_star_off = (size_t) (in.p - r.data());
+    std::vector<std::vector<uint64_t>> all_bs;
+    all_bs.reserve(g.size() * (size_t) grp.chunks);
     for (size_t i = 0; i < g.size(); ++i) {
         stream_member & m = grp.members[(size_t) g[i]->zc_member];
         const int64_t n = m.we->w.n;
@@ -1758,19 +1770,38 @@ void stream_run_group(std::vector<std::unique_ptr<routed_call>> & g) {
         for (int c = 0; c < grp.chunks; ++c) {
             std::vector<uint64_t> bs(len);
             if (!in.packed(bs.data(), len, STREAM_Q_BITS)) abort_unsettled("truncated stream answer for " + grp.names[i]);
+            all_bs.push_back(std::move(bs));
+        }
+        const double bstar = (double) T * grp.chunks * (double) st.p.response_row_bytes(n);
+        w.down_with_scan += bstar + 8.0 * T * grp.chunks * n;
+        w.down_unpacked += (double) T * grp.chunks * n * (st.p.n + 1) * STREAM_Q_BITS / 8.0;
+    }
+    const size_t b_star_len = (size_t) (in.p - r.data()) - b_star_off;
+    uint8_t rbuf[WORKER_RECEIPT_WIRE_BYTES];
+    if (!in.raw(rbuf, sizeof(rbuf))) abort_unsettled("missing WorkerReceipt in stream answer");
+    if (in.left != 0) abort_unsettled("trailing bytes in a stream answer");
+    worker_receipt rc;
+    if (!worker_receipt::from_bytes(rbuf, sizeof(rbuf), rc)) abort_unsettled("malformed WorkerReceipt in stream answer");
+    if (S->has_worker_pubkey && rc.worker_pubkey != S->worker_pubkey) abort_unsettled("WorkerReceipt pubkey mismatch");
+    if (rc.seq <= S->worker_last_seq) abort_unsettled("non-monotonic WorkerReceipt sequence number");
+    if (rc.query_sha256 != sha256_bytes(o.b.data(), o.b.size())) abort_unsettled("WorkerReceipt query_sha256 mismatch");
+    if (rc.b_star_sha256 != sha256_bytes(r.data() + b_star_off, b_star_len)) abort_unsettled("WorkerReceipt b_star_sha256 mismatch");
+    if (!rc.verify_strict()) abort_unsettled("WorkerReceipt Ed25519 signature verification failed");
+    S->worker_last_seq = rc.seq;
+    ++S->receipts_verified;
+    size_t u_idx = 0;
+    for (size_t i = 0; i < g.size(); ++i) {
+        stream_member & m = grp.members[(size_t) g[i]->zc_member];
+        for (int c = 0; c < grp.chunks; ++c) {
             ++st.settles;
-            if (!st.cur->verify(m.sketches[c], b[c], T, std::move(bs), settled[i * grp.chunks + c])) {
+            if (!st.cur->verify(m.sketches[c], b[c], T, std::move(all_bs[u_idx++]), settled[i * grp.chunks + c])) {
                 ++st.settle_fail;
                 abort_unsettled("stream settlement failed on " + std::string(g[i]->wt->name) + " chunk " + std::to_string(c) + " (query " +
                                 std::to_string(query) + ") before the secret key was read: zc_sk_reads on this query = " +
                                 std::to_string(st.cur->sk_reads() - sk_before) + ", total = " + std::to_string(st.sk_reads));
             }
         }
-        const double bstar = (double) T * grp.chunks * (double) st.p.response_row_bytes(n);
-        w.down_with_scan += bstar + 8.0 * T * grp.chunks * n;
-        w.down_unpacked += (double) T * grp.chunks * n * (st.p.n + 1) * STREAM_Q_BITS / 8.0;
     }
-    if (in.left != 0) abort_unsettled("trailing bytes in a stream answer");
     const double verify_ms = now_ms() - t0;
     t0 = now_ms();
     for (size_t i = 0; i < g.size(); ++i) {
