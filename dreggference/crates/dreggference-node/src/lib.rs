@@ -18,7 +18,6 @@ pub mod ntt_q;
 pub mod passkey;
 pub mod quorum_net;
 pub mod smollm;
-pub mod tee_quote;
 
 use thiserror::Error;
 

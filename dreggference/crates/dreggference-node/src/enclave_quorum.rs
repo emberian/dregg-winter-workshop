@@ -14,10 +14,11 @@
 //!
 //! A [`ShardQuote`] is the shard's ephemeral public key plus the vendor's native evidence: an AWS
 //! Nitro `COSE_Sign1` document, an SEV-SNP `ATTESTATION_REPORT` with its `VCEK`/`ASK`/`ARK` chain,
-//! or a TDX v4 quote with its PCK chain. [`crate::tee_quote`] walks the X.509 chain to the pinned
-//! vendor root and checks the evidence signature. The evidence's `report_data` must be
-//! `nonce || SHA-256(QUOTE_DOMAIN || shard_pubkey)`, which binds the session nonce and the shard
-//! key to the measured enclave, and the measurement must be in the governance allowlist.
+//! or a TDX v4 quote with its PCK chain. [`tee_verify_core`] walks the X.509 chain to the pinned
+//! vendor root and checks the evidence signature, launch policy, and optional CRL/DCAP collateral.
+//! The evidence's `report_data` must be `nonce || SHA-256(QUOTE_DOMAIN || shard_pubkey)`, which
+//! binds the session nonce and the shard key to the measured enclave, and the measurement must be
+//! in the governance allowlist.
 //!
 //! The networked shard daemon and its client are in [`crate::quorum_net`].
 //!
@@ -32,7 +33,7 @@ use sha2::{Digest, Sha256, Sha384};
 use thiserror::Error;
 use zeroize::Zeroize;
 
-pub use crate::tee_quote::{Evidence, TeeVendor, TrustAnchors, VerifyTime};
+pub use tee_verify_core::{Evidence, TeeVendor, TrustAnchors, VerifyPolicy, VerifyTime};
 
 use crate::ntt_q;
 
@@ -118,8 +119,8 @@ impl QuorumPolicy {
         if self.anchors.for_vendor(vendor).is_empty() {
             return Err(QuorumError::NoRoot(vendor));
         }
-        let att = crate::tee_quote::verify_evidence(&q.evidence, &self.anchors, self.time)
-            .map_err(|reason| QuorumError::Evidence { vendor, reason })?;
+        let att = tee_verify_core::verify_evidence(&q.evidence, &self.anchors, self.time)
+            .map_err(|reason| QuorumError::Evidence { vendor, reason: reason.to_string() })?;
         if att.measurement == [0u8; 48] {
             return Err(QuorumError::ZeroMeasurement);
         }
@@ -307,9 +308,104 @@ pub fn seeded_words(seed: &[u8]) -> impl FnMut() -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_rig {
     use super::*;
-    use crate::tee_quote::synthetic::rig::Rig;
+    use std::collections::BTreeSet;
+    use tee_verify_core::synthetic::{self, Pki};
+
+    pub const NOW: i64 = 1_800_000_000;
+
+    pub struct Rig {
+        pub nitro: Pki,
+        pub snp: Pki,
+        pub tdx: Pki,
+        pub binary: [u8; 48],
+        pub nonce: [u8; 32],
+    }
+
+    impl Rig {
+        pub fn new() -> Self {
+            Self {
+                nitro: synthetic::vendor_pki(TeeVendor::AwsNitro, "nitro"),
+                snp: synthetic::vendor_pki(TeeVendor::AmdSevSnp, "snp"),
+                tdx: synthetic::vendor_pki(TeeVendor::IntelTdx, "tdx"),
+                binary: sha384(b"dreggference-shard v1"),
+                nonce: [0x5E; 32],
+            }
+        }
+
+        pub fn pki(&self, v: TeeVendor) -> &Pki {
+            match v {
+                TeeVendor::AwsNitro => &self.nitro,
+                TeeVendor::AmdSevSnp => &self.snp,
+                TeeVendor::IntelTdx => &self.tdx,
+            }
+        }
+
+        pub fn anchors(&self) -> TrustAnchors {
+            TrustAnchors {
+                aws_nitro: vec![self.nitro.root.clone()],
+                amd_ark: vec![self.snp.root.clone()],
+                intel_root: vec![self.tdx.root.clone()],
+                ..Default::default()
+            }
+        }
+
+        pub fn policy(&self, min: usize) -> QuorumPolicy {
+            QuorumPolicy {
+                anchors: self.anchors(),
+                allowed_binaries: BTreeSet::from([self.binary]),
+                min_distinct_vendors: min,
+                session_nonce: self.nonce,
+                time: VerifyTime::at(NOW),
+            }
+        }
+
+        pub fn nitro_evidence(&self, m: [u8; 48], rd: &[u8]) -> Evidence {
+            Evidence::Nitro(synthetic::nitro_doc(
+                &self.nitro,
+                m,
+                rd,
+                NOW as u64 * 1000,
+                &[&self.nitro.root, &self.nitro.int],
+            ))
+        }
+
+        pub fn snp_evidence(&self, m: [u8; 48], rd: [u8; 64]) -> Evidence {
+            Evidence::SevSnp {
+                report: synthetic::snp_report(&self.snp, m, rd, 4),
+                vcek: self.snp.leaf.clone(),
+                ask: self.snp.int.clone(),
+                ark: self.snp.root.clone(),
+            }
+        }
+
+        pub fn tdx_evidence(&self, m: [u8; 48], rd: [u8; 64]) -> Evidence {
+            Evidence::Tdx(synthetic::tdx_quote(&self.tdx, m, rd))
+        }
+
+        pub fn evidence(&self, v: TeeVendor, m: [u8; 48], rd: [u8; 64]) -> Evidence {
+            match v {
+                TeeVendor::AwsNitro => self.nitro_evidence(m, &rd),
+                TeeVendor::AmdSevSnp => self.snp_evidence(m, rd),
+                TeeVendor::IntelTdx => self.tdx_evidence(m, rd),
+            }
+        }
+
+        pub fn quote(&self, v: TeeVendor, m: [u8; 48], key: u8) -> ShardQuote {
+            let pk = [key; 32];
+            ShardQuote {
+                ephemeral_shard_pubkey: pk,
+                evidence: self.evidence(v, m, shard_report_data(&self.nonce, &pk)),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_rig::Rig;
+    use super::*;
 
     fn three(r: &Rig) -> Vec<ShardQuote> {
         vec![

@@ -13,7 +13,7 @@
 //!    `VCEK`/`ASK`/`ARK` chain, or a TDX v4 quote with its PCK chain) over
 //!    `nonce || SHA-256(QUOTE_DOMAIN || hash of both keys)`, so the quoted shard key is the hash of
 //!    both keys.
-//! 2. The client runs every piece of evidence through [`crate::tee_quote`] against its pinned
+//! 2. The client runs every piece of evidence through [`tee_verify_core`] against its pinned
 //!    [`TrustAnchors`], the measurement allowlist and the vendor floor
 //!    ([`QuorumPolicy::verify_quorum`]) before it sends anything else to any shard.
 //! 3. `KEX(x25519 pk, ML-KEM ciphertext)`. All later frames are ChaCha20-Poly1305 sealed under
@@ -22,13 +22,15 @@
 //!    never cross the wire in the clear: the sum of the parts together with `b*` would decrypt.
 //! 4. `PROVISION`, `LOAD_MASK`, `UNMASK`, `DROP_SESSION`.
 //!
-//! A daemon takes its evidence from an [`EvidenceSource`]. [`PkiEvidenceSource`] signs the vendor's
-//! structure with a certificate chain given to `shard-serve`; on an enclave the platform's
-//! attestation call stands there and returns the same structure.
+//! A daemon takes its evidence from an [`EvidenceSource`]. In testing/dev builds compiled with
+//! `--features insecure-synthetic-pki`, `PkiEvidenceSource` signs synthetic structures with a
+//! caller-supplied certificate chain; in production an enclave's hardware attestation call stands
+//! there and returns the same structure.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+#[cfg(any(test, feature = "insecure-synthetic-pki"))]
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -52,8 +54,11 @@ use crate::enclave_quorum::{
 };
 use crate::inference::stream_mask_digest;
 use crate::ntt_q;
-use crate::tee_quote::synthetic::{self, Pki};
-use crate::tee_quote::{verify_chain, Evidence, TeeVendor, TrustAnchors, VerifyTime};
+#[cfg(any(test, feature = "insecure-synthetic-pki"))]
+use tee_verify_core::synthetic::{self, Pki};
+#[cfg(any(test, feature = "insecure-synthetic-pki"))]
+use tee_verify_core::verify_chain;
+use tee_verify_core::{Evidence, TeeVendor, TrustAnchors, VerifyTime};
 
 pub const QUORUM_MAGIC: [u8; 8] = *b"DRGQRM01";
 const KEM_BIND_DOMAIN: &[u8] = b"DRGQUORUM/KEM/v1";
@@ -161,14 +166,16 @@ pub trait EvidenceSource: Send + Sync {
 }
 
 /// Evidence signed by the leaf of a supplied certificate chain ([`Pki`]) and asserting a fixed
-/// measurement. The client's verifier treats it exactly as an enclave's; the trust in it is the
-/// trust in the chain's root, so this is what tests present under roots they pin themselves.
+/// measurement. Strictly gated behind `#[cfg(any(test, feature = "insecure-synthetic-pki"))]`:
+/// never compiled into production builds.
+#[cfg(any(test, feature = "insecure-synthetic-pki"))]
 pub struct PkiEvidenceSource {
     vendor: TeeVendor,
     pki: Pki,
     measurement: [u8; 48],
 }
 
+#[cfg(any(test, feature = "insecure-synthetic-pki"))]
 impl PkiEvidenceSource {
     /// The chain must link `leaf -> int -> root`, be valid at `now_unix`, and the leaf key must be
     /// the curve the vendor's evidence format signs with.
@@ -203,6 +210,7 @@ impl PkiEvidenceSource {
     }
 }
 
+#[cfg(any(test, feature = "insecure-synthetic-pki"))]
 impl EvidenceSource for PkiEvidenceSource {
     fn vendor(&self) -> TeeVendor {
         self.vendor
@@ -897,10 +905,10 @@ impl QuorumClient {
 mod tests {
     use super::*;
     use crate::enclave_quorum::seeded_words;
+    use crate::enclave_quorum::test_rig::Rig;
     use crate::http_node::STREAM_CRS;
-    use crate::tee_quote::synthetic::rig::Rig;
-    use crate::tee_quote::verify_evidence;
     use dark_pouw::stream_reinspire::StreamReinsPireProfile;
+    use tee_verify_core::verify_evidence;
 
     const REAL_NITRO: &[u8] = include_bytes!("../tests/data/nitro_attestation_doc.bin");
     const REAL_TDX: &[u8] = include_bytes!("../tests/data/tdx_v4_quote.bin");
