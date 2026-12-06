@@ -44,6 +44,8 @@ import Hfhss.VerifiableDcfSpline
 import Hfhss.VerifiedGates
 import Hfhss.ZeroCustodianRlwe
 import Hfhss.StreamReinsPire
+import Hfhss.ConcreteSecurity.Shipped.StreamReinsPire58
+import Hfhss.Dec5Cryptanalysis
 
 /-!
 # Kernel Axiom Audit (`seL4` Verification Bar)
@@ -1733,3 +1735,137 @@ info: 'Hfhss.ErasureHonestModel.fp61Ext5_epoch_soundness_lt_2_pow_neg304' depend
 /-- info: 'Hfhss.StreamReinsPire.probe_unique' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.StreamReinsPire.probe_unique
+
+-- 58-bit StreamReinsPIRe primality, noise budgets, and NTT H'_W extractor (`StreamReinsPire.lean`)
+
+/-- info: 'Hfhss.StreamReinsPire.qStream58_prime' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.StreamReinsPire.qStream58_prime
+
+/-- info: 'Hfhss.StreamReinsPire.qStream58_mod_two_pow' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.StreamReinsPire.qStream58_mod_two_pow
+
+/-- info: 'Hfhss.StreamReinsPire.ev80_58b_budget' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.StreamReinsPire.ev80_58b_budget
+
+/-- info: 'Hfhss.StreamReinsPire.std128_58b_budget' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.StreamReinsPire.std128_58b_budget
+
+/-- info: 'Hfhss.StreamReinsPire.ev80_58b_decode_exact' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.StreamReinsPire.ev80_58b_decode_exact
+
+/-- info: 'Hfhss.StreamReinsPire.std128_58b_decode_exact' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.StreamReinsPire.std128_58b_decode_exact
+
+/-- info: 'Hfhss.StreamReinsPire.galoisOddMap_bijective' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.StreamReinsPire.galoisOddMap_bijective
+
+/-- info: 'Hfhss.StreamReinsPire.slotOrbit_bijective' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.StreamReinsPire.slotOrbit_bijective
+
+/-- info: 'Hfhss.StreamReinsPire.horner_ntt_slot_operator' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.StreamReinsPire.horner_ntt_slot_operator
+
+-- Shipped 58-bit StreamReinsPIRe concrete lattice bounds (`ConcreteSecurity/Shipped/StreamReinsPire58.lean`)
+
+/-- info: 'Hfhss.ConcreteSecurity.Shipped.streamEv80_58b.dist' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ConcreteSecurity.Shipped.streamEv80_58b.dist
+
+/--
+info: 'Hfhss.ConcreteSecurity.Shipped.streamEv80_58b.classical.atLeast80' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms Hfhss.ConcreteSecurity.Shipped.streamEv80_58b.classical.atLeast80
+
+/--
+info: 'Hfhss.ConcreteSecurity.Shipped.streamEv80_58b.quantum265.atLeast80' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms Hfhss.ConcreteSecurity.Shipped.streamEv80_58b.quantum265.atLeast80
+
+/-- info: 'Hfhss.ConcreteSecurity.Shipped.streamEv80_58b.quantum' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ConcreteSecurity.Shipped.streamEv80_58b.quantum
+
+/--
+info: 'Hfhss.ConcreteSecurity.Shipped.streamEv80_58b_eta512.quantum.atLeast80' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms Hfhss.ConcreteSecurity.Shipped.streamEv80_58b_eta512.quantum.atLeast80
+
+/--
+info: 'Hfhss.ConcreteSecurity.Shipped.streamStd128_58b.classical.atLeast128' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms Hfhss.ConcreteSecurity.Shipped.streamStd128_58b.classical.atLeast128
+
+/--
+info: 'Hfhss.ConcreteSecurity.Shipped.streamStd128_58b.quantum.atLeast128' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms Hfhss.ConcreteSecurity.Shipped.streamStd128_58b.quantum.atLeast128
+
+/--
+info: 'Hfhss.ConcreteSecurity.Shipped.streamStd128_58b_splitOneHonest.quantum.atLeast128' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms Hfhss.ConcreteSecurity.Shipped.streamStd128_58b_splitOneHonest.quantum.atLeast128
+
+-- December 5 mechanized cryptanalysis & algebraic fixes (`Dec5Cryptanalysis.lean`)
+
+/-- info: 'Hfhss.Dec5Cryptanalysis.trap2b_high_deg_backsub_leaks' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.Dec5Cryptanalysis.trap2b_high_deg_backsub_leaks
+
+/-- info: 'Hfhss.Dec5Cryptanalysis.full_degree_mask_bijection' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.Dec5Cryptanalysis.full_degree_mask_bijection
+
+/-- info: 'Hfhss.Dec5Cryptanalysis.nomai_alg8_zero_corrupts_to_neg_one' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.Dec5Cryptanalysis.nomai_alg8_zero_corrupts_to_neg_one
+
+/-- info: 'Hfhss.Dec5Cryptanalysis.unsigned_shift_trunc_exact' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.Dec5Cryptanalysis.unsigned_shift_trunc_exact
+
+/--
+info: 'Hfhss.Dec5Cryptanalysis.scrape_separate_secret_mismatch_attack' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms Hfhss.Dec5Cryptanalysis.scrape_separate_secret_mismatch_attack
+
+/-- info: 'Hfhss.Dec5Cryptanalysis.mu_quotient_scrape_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.Dec5Cryptanalysis.mu_quotient_scrape_sound
+
+/-- info: 'Hfhss.Dec5Cryptanalysis.chunkBuf_matches_step_gdn' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.Dec5Cryptanalysis.chunkBuf_matches_step_gdn
+
+/-- info: 'Hfhss.Dec5Cryptanalysis.chunkBuf_fixedpoint_drift_bound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.Dec5Cryptanalysis.chunkBuf_fixedpoint_drift_bound

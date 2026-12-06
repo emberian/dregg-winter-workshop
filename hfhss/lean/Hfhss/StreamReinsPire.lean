@@ -381,9 +381,42 @@ for every total error below `Delta / 2 = 2^30`, the largest message plus that er
 theorem ev80_budget : 2 * ((2 ^ 31 : Int) * (2 ^ 22 - 2 + 1) + 2 ^ 30) < 18014398508400641 := by
   decide
 
-/-- The shipped `Standard128` derivation (`delta_bits = 32`, `msg_abs_max = 2^21 - 2`). -/
+/-- The shipped 54-bit `Standard128` derivation (`delta_bits = 32`, `msg_abs_max = 2^21 - 2`). -/
 theorem std128_budget : 2 * ((2 ^ 32 : Int) * (2 ^ 21 - 2 + 1) + 2 ^ 31) < 18014398508400641 := by
   decide
+
+/-- Canonical 58-bit `Everyday80` noise budget (`q = 288230373735792641`, `n = 2048, ell = 8, z_bits = 8, CBD(256)`):
+    `StreamLayerParams::derive` selects `delta_bits = 27` (`msg_abs_max = 1073741813`, `<= 2^28` aligned) across
+    all layers up to `K = 5120, N = 16384, max_rows = 512, wmax = 127` (`total_noise <= 56_792_010 < 2^26`),
+    and the flooded `CBD(512)` variant selects `delta_bits = 28` (`msg_abs_max = 536870905`, still aligned!). -/
+theorem ev80_58b_budget :
+    2 * ((2 ^ 27 : Int) * (1073741813 + 1) + 2 ^ 26) < 288230373735792641 ∧
+    2 * ((2 ^ 28 : Int) * (536870905 + 1) + 2 ^ 27) < 288230373735792641 := by
+  decide
+
+/-- Canonical 58-bit `Standard128` noise budget (`q = 288230373735792641`, `n = 4096, ell = 8, z_bits = 8, CBD(256)`):
+    `StreamLayerParams::derive` selects `delta_bits = 28` (`msg_abs_max = 536870905`, `<= 2^28` aligned) across
+    all layers up to `K = 5120, N = 16384, max_rows = 512, wmax = 127` (`total_noise <= 110_887_496 < 2^27`). -/
+theorem std128_58b_budget :
+    2 * ((2 ^ 28 : Int) * (536870905 + 1) + 2 ^ 27) < 288230373735792641 ∧
+    2 * ((2 ^ 27 : Int) * (1073741813 + 1) + 2 ^ 26) < 288230373735792641 := by
+  decide
+
+/-- Exact end-to-end 58-bit `Everyday80` rounding recovery (`CBD(256)`, `delta = 2^27 = 134217728`, `h = 2^26 = 67108864`):
+    every message `|m| ≤ 1073741813` and error `e ∈ [-2^26, 2^26)` decodes with zero modular wraparound. -/
+theorem ev80_58b_decode_exact (m e : Int)
+    (hm_lo : -1073741813 ≤ m) (hm_hi : m ≤ 1073741813)
+    (he1 : -67108864 ≤ e) (he2 : e < 67108864) :
+    (centerMod 288230373735792641 (2 * 67108864 * m + e) + 67108864) / (2 * 67108864) = m :=
+  decode_phase 288230373735792641 67108864 m e (by omega) (by omega) he1 he2 (by omega)
+
+/-- Exact end-to-end 58-bit `Standard128` rounding recovery (`CBD(256)`, `delta = 2^28 = 268435456`, `h = 2^27 = 134217728`):
+    every message `|m| ≤ 536870905` and error `e ∈ [-2^27, 2^27)` decodes with zero modular wraparound. -/
+theorem std128_58b_decode_exact (m e : Int)
+    (hm_lo : -536870905 ≤ m) (hm_hi : m ≤ 536870905)
+    (he1 : -134217728 ≤ e) (he2 : e < 134217728) :
+    (centerMod 288230373735792641 (2 * 134217728 * m + e) + 134217728) / (2 * 134217728) = m :=
+  decode_phase 288230373735792641 134217728 m e (by omega) (by omega) he1 he2 (by omega)
 
 /-! ## 4. The verdict is a function of public values; the secret is read after it -/
 
@@ -549,7 +582,525 @@ theorem wrap_pair_residue (q m : Int) (hq : q % 2 = 1) (ra rb : Int) (hm : ra + 
   have : m * (q + 1) = m + q * m := by grind
   rw [this]; simp
 
-/-! ## 7. Deployed shapes and the happy-path wire -/
+/-! ## 7. Canonical 58-bit NTT-friendly profile, primality certificate, and happy-path wire -/
+
+/-- Canonical 58-bit NTT-friendly `StreamReinsPIRe` prime `2^58 - 9 * 2^28 + 1 = (2^30 - 9) * 2^28 + 1`. -/
+def qStream58 : Nat := 2 ^ 58 - 9 * 2 ^ 28 + 1
+
+theorem qStream58_eq : qStream58 = 288230373735792641 := rfl
+
+/-- `2^28` divides `qStream58 - 1`, providing primitive `2^d`-th roots of unity for all `d ≤ 28`. -/
+theorem qStream58_two_pow_28_dvd : 2 ^ 28 ∣ (qStream58 - 1) :=
+  ⟨2 ^ 30 - 9, by decide⟩
+
+theorem qStream58_two_pow_dvd_sub_one (d : Nat) (hd : d ≤ 28) : 2 ^ d ∣ (qStream58 - 1) := by
+  have h28_pow : 2 ^ 28 = 2 ^ d * 2 ^ (28 - d) := by
+    rw [← Nat.pow_add]
+    exact congrArg (2 ^ ·) (by omega)
+  refine ⟨2 ^ (28 - d) * (2 ^ 30 - 9), ?_⟩
+  have hbase : qStream58 - 1 = 2 ^ 28 * (2 ^ 30 - 9) := by decide
+  rw [hbase, h28_pow, Nat.mul_assoc]
+
+/-- For every `1 ≤ d ≤ 28`, `qStream58 % (2^d) = 1` (`qStream58 ≡ 1 (mod 2^d)`).
+    (At `d = 0`, `2^0 = 1` so `2^0 ∣ qStream58 - 1` holds and `% 1 = 0`.) -/
+theorem qStream58_mod_two_pow (d : Nat) (hd1 : 1 ≤ d) (hd28 : d ≤ 28) :
+    qStream58 % (2 ^ d) = 1 := by
+  obtain ⟨k, hk⟩ := qStream58_two_pow_dvd_sub_one d hd28
+  have hq : qStream58 = 1 + 2 ^ d * k := by
+    have hpos : 1 ≤ qStream58 := by unfold qStream58; omega
+    omega
+  have hgt1 : 1 < 2 ^ d := by
+    have hd_eq : d = 1 + (d - 1) := by omega
+    rw [hd_eq, Nat.pow_add]
+    have hp : 0 < 2 ^ (d - 1) := Nat.two_pow_pos (d - 1)
+    omega
+  rw [hq, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hgt1]
+
+/-- Shipped `Everyday80` 58-bit noise/message budget (`CBD(256)`, `delta_bits = 27`, `msg_abs_max = 1073741813`)
+    and `Delta`-alignment (`qStream58 % 2^27 = 1`). -/
+theorem ev80_budget_58 :
+    2 * ((2 ^ 27 : Int) * (1073741813 + 1) + 2 ^ 26) < (qStream58 : Int) ∧
+    qStream58 % (2 ^ 27) = 1 := by
+  decide
+
+/-- Shipped `Standard128` 58-bit noise/message budget (`CBD(256)`, `delta_bits = 28`, `msg_abs_max = 536870905`)
+    and `Delta`-alignment (`qStream58 % 2^28 = 1`). -/
+theorem std128_budget_58 :
+    2 * ((2 ^ 28 : Int) * (536870905 + 1) + 2 ^ 27) < (qStream58 : Int) ∧
+    qStream58 % (2 ^ 28) = 1 := by
+  decide
+
+/-- Exact auxiliary-prime headroom (`ell = 8, n <= 4096, z_bits = 8, limb_bits = 29`) against `P_AUX = 2104331932528386049`:
+    both key-switch (`ell * n * 2^28 * 2^7 = 2^50`) and gadget coverage (`ell * z_bits = 64 >= 58 + 1`) hold strictly. -/
+theorem aux_prime_exact_headroom_58 :
+    2 * (8 * 4096 * 2 ^ 28 * 2 ^ 7) < 2104331932528386049 ∧
+    8 * 8 ≥ 58 + 1 := by
+  decide
+
+/-- Standalone primality predicate on `Nat`: `1 < p` and no proper divisor `1 < d < p` divides `p`. -/
+def IsPrimeNat (p : Nat) : Prop :=
+  1 < p ∧ ∀ d : Nat, 1 < d → d < p → ¬ (d ∣ p)
+
+section PrimalityAndPigeonhole
+
+/-- Finite Pigeonhole Principle: any `f : Fin (m + 1) → Fin m` identifies two distinct indices `i < j`. -/
+theorem fin_pigeonhole : ∀ (m : Nat) (f : Fin (m + 1) → Fin m),
+    ∃ i j : Fin (m + 1), i.val < j.val ∧ f i = f j
+  | 0, f => by
+    have h0 := (f ⟨0, by omega⟩).isLt
+    omega
+  | m + 1, f => by
+    by_cases hhit : ∃ i : Fin (m + 1), f ⟨i.val, by omega⟩ = f ⟨m + 1, by omega⟩
+    · obtain ⟨i, hi⟩ := hhit
+      exact ⟨⟨i.val, by omega⟩, ⟨m + 1, by omega⟩, i.isLt, hi⟩
+    · have hmiss : ∀ i : Fin (m + 1), (f ⟨i.val, by omega⟩).val ≠ (f ⟨m + 1, by omega⟩).val := by
+        intro i heq
+        apply hhit
+        exact ⟨i, Fin.ext heq⟩
+      let top := (f ⟨m + 1, by omega⟩).val
+      have htop_lt : top < m + 1 := (f ⟨m + 1, by omega⟩).isLt
+      let g : Fin (m + 1) → Fin m := fun i =>
+        let v := (f ⟨i.val, by omega⟩).val
+        have hv_lt : v < m + 1 := (f ⟨i.val, by omega⟩).isLt
+        have hv_ne : v ≠ top := hmiss i
+        ⟨if v < top then v else v - 1, by
+          by_cases hv : v < top
+          · simp [hv]; omega
+          · simp [hv]; omega⟩
+      obtain ⟨i, j, hij_lt, hg_eq⟩ := fin_pigeonhole m g
+      have hg_val : (g i).val = (g j).val := congrArg Fin.val hg_eq
+      dsimp only [g] at hg_val
+      have hvi_ne : (f ⟨i.val, by omega⟩).val ≠ top := hmiss i
+      have hvj_ne : (f ⟨j.val, by omega⟩).val ≠ top := hmiss j
+      have hv_eq : (f ⟨i.val, by omega⟩).val = (f ⟨j.val, by omega⟩).val := by
+        by_cases h1 : (f ⟨i.val, by omega⟩).val < top <;>
+          by_cases h2 : (f ⟨j.val, by omega⟩).val < top <;>
+          simp [h1, h2] at hg_val <;> omega
+      exact ⟨⟨i.val, by omega⟩, ⟨j.val, by omega⟩, hij_lt, Fin.ext hv_eq⟩
+
+/-- Every injective endomorphism `Fin n → Fin n` is surjective. -/
+theorem fin_surjective_of_injective : ∀ {n : Nat} (f : Fin n → Fin n),
+    Function.Injective f → Function.Surjective f
+  | 0, _, _, y => nomatch y
+  | m + 1, f, hf, y => by
+    apply Classical.byContradiction
+    intro hnot
+    have hmiss : ∀ x : Fin (m + 1), (f x).val ≠ y.val := by
+      intro x heq
+      exact hnot ⟨x, Fin.ext heq⟩
+    let g : Fin (m + 1) → Fin m := fun x =>
+      let v := (f x).val
+      have hv_lt : v < m + 1 := (f x).isLt
+      have hv_ne : v ≠ y.val := hmiss x
+      ⟨if v < y.val then v else v - 1, by
+        by_cases hv : v < y.val
+        · simp [hv]; omega
+        · simp [hv]; omega⟩
+    obtain ⟨i, j, hij, hg_eq⟩ := fin_pigeonhole m g
+    have hg_val : (g i).val = (g j).val := congrArg Fin.val hg_eq
+    dsimp only [g] at hg_val
+    have hvi_ne := hmiss i
+    have hvj_ne := hmiss j
+    have hv_eq : (f i).val = (f j).val := by
+      by_cases h1 : (f i).val < y.val <;>
+        by_cases h2 : (f j).val < y.val <;>
+        simp [h1, h2] at hg_val <;> omega
+    have hij_eq := hf (Fin.ext hv_eq)
+    have : i.val = j.val := congrArg Fin.val hij_eq
+    omega
+
+/-- Irreducible Peano exponentiation so large exponents `e ~ 2^58` inside propositions never trigger
+    Lean's C++ `mpz_pow_ui` literal evaluator during `whnf`. -/
+def natPow (a : Nat) : Nat → Nat
+  | 0 => 1
+  | e + 1 => natPow a e * a
+
+private theorem natPow_zero (a : Nat) : natPow a 0 = 1 := rfl
+private theorem natPow_succ (a e : Nat) : natPow a (e + 1) = natPow a e * a := rfl
+private theorem natPow_add (a x : Nat) : ∀ y : Nat, natPow a (x + y) = natPow a x * natPow a y
+  | 0 => by simp [natPow]
+  | y + 1 => by
+    have : x + (y + 1) = (x + y) + 1 := by omega
+    rw [this, natPow_succ, natPow_add a x y, natPow_succ, Nat.mul_assoc]
+
+attribute [irreducible] natPow
+
+/-- Fuel-bounded structural binary modular exponentiation (`0` well-founded recursion). -/
+def powModFuel : Nat → Nat → Nat → Nat → Nat
+  | 0, _, _, m => 1 % m
+  | fuel + 1, a, e, m =>
+    if e = 0 then 1 % m
+    else
+      let r := powModFuel fuel a (e / 2) m
+      let sq := (r * r) % m
+      if e % 2 = 1 then (sq * (a % m)) % m else sq
+
+theorem powModFuel_eq : ∀ (fuel a e m : Nat), e < 2 ^ fuel → powModFuel fuel a e m = (natPow a e) % m
+  | 0, a, e, m, he => by
+    have he0 : e = 0 := by simp at he; omega
+    subst he0
+    rw [natPow_zero]
+    rfl
+  | fuel + 1, a, e, m, he => by
+    simp only [powModFuel]
+    by_cases he0 : e = 0
+    · subst he0; simp [natPow_zero]
+    · simp only [he0, ↓reduceIte]
+      have hpow : 2 ^ (fuel + 1) = 2 * 2 ^ fuel := by rw [Nat.pow_succ, Nat.mul_comm]
+      have he_half : e / 2 < 2 ^ fuel := by omega
+      rw [powModFuel_eq fuel a (e / 2) m he_half]
+      have hsq : (((natPow a (e / 2)) % m) * ((natPow a (e / 2)) % m)) % m = (natPow a (2 * (e / 2))) % m := by
+        rw [← Nat.mul_mod, show 2 * (e / 2) = e / 2 + e / 2 by omega, natPow_add]
+      have he_div := Nat.div_add_mod e 2
+      by_cases hodd : e % 2 = 1
+      · simp only [hodd, ↓reduceIte, hsq, ← Nat.mul_mod]
+        have he_eq : e = 2 * (e / 2) + 1 := by omega
+        conv => rhs; rw [he_eq, natPow_succ]
+      · simp only [hodd, ↓reduceIte, hsq]
+        have he_eq : e = 2 * (e / 2) := by omega
+        rw [← he_eq]
+
+/-- Trial division checker on `[2, 2 + k)`. -/
+def noDivisorIn (n : Nat) : Nat → Nat → Bool
+  | _, 0 => true
+  | d, k + 1 => decide (n % d ≠ 0) && noDivisorIn n (d + 1) k
+
+private theorem noDivisorIn_sound (n : Nat) : ∀ (d k : Nat),
+    noDivisorIn n d k = true → ∀ x : Nat, d ≤ x → x < d + k → ¬ (x ∣ n)
+  | d, 0, _, x, hlo, hhi => by omega
+  | d, k + 1, h, x, hlo, hhi => by
+    simp only [noDivisorIn, Bool.and_eq_true, decide_eq_true_eq] at h
+    by_cases hxd : x = d
+    · subst hxd
+      rintro ⟨c, rfl⟩
+      simp at h
+    · exact noDivisorIn_sound n (d + 1) k h.2 x (by omega) (by omega)
+
+/-- Certified small-prime test via `B * B > p` and `noDivisorIn p 2 (B - 2)`. -/
+theorem isPrimeNat_of_sqrt_scan {p B : Nat} (hp : 1 < p) (hB : p < B * B)
+    (hscan : noDivisorIn p 2 (B - 2) = true) : IsPrimeNat p := by
+  refine ⟨hp, fun d hd1 hdp hdvd => ?_⟩
+  rcases hdvd with ⟨q, hq_eq⟩
+  have hq1 : 1 < q := by
+    by_cases hle : q ≤ 1
+    · have : q = 0 ∨ q = 1 := by omega
+      rcases this with rfl | rfl <;> omega
+    · omega
+  by_cases hdB : d < B
+  · exact noDivisorIn_sound p 2 (B - 2) hscan d (by omega) (by omega) ⟨q, hq_eq⟩
+  · have hqB : q < B := by
+      apply Classical.byContradiction
+      intro hnot
+      have hmul : B * B ≤ d * q := Nat.mul_le_mul (by omega) (by omega)
+      omega
+    exact noDivisorIn_sound p 2 (B - 2) hscan q (by omega) (by omega) ⟨d, by rw [Nat.mul_comm]; exact hq_eq⟩
+
+private theorem prime_2 : IsPrimeNat 2 := ⟨by omega, fun d hd1 hd2 => by omega⟩
+private theorem prime_5 : IsPrimeNat 5 := isPrimeNat_of_sqrt_scan (B := 3) (by omega) (by omega) (by decide)
+private theorem prime_6553 : IsPrimeNat 6553 :=
+  isPrimeNat_of_sqrt_scan (B := 81) (by omega) (by omega) (by decide +kernel)
+private theorem prime_32771 : IsPrimeNat 32771 :=
+  isPrimeNat_of_sqrt_scan (B := 182) (by omega) (by omega) (by decide +kernel)
+
+/-- Gauss's descent proof of Euclid's Lemma: if `IsPrimeNat p` and `p ∣ x * y`, then `p ∣ x ∨ p ∣ y`. -/
+private theorem prime_dvd_mul {p : Nat} (hp : IsPrimeNat p) :
+    ∀ {x y : Nat}, p ∣ x * y → p ∣ x ∨ p ∣ y := by
+  intro x y hxy
+  by_cases hy : p ∣ y
+  · exact Or.inr hy
+  · left
+    -- Enough to show `(x % p) = 0`; descend on `r < p` satisfying `p ∣ r * y`.
+    have hdesc : ∀ n : Nat, ∀ r < n, r < p → p ∣ r * y → r = 0 := by
+      intro n
+      induction n with
+      | zero => intro r hr; omega
+      | succ n ih =>
+        intro r hrn hrp hry
+        by_cases hr0 : r = 0
+        · exact hr0
+        · by_cases hr1 : r = 1
+          · subst hr1; simp at hry; exact absurd hry hy
+          · have hndvd : ¬ (r ∣ p) := hp.2 r (by omega) hrp
+            have hrem_pos : 0 < p % r := by
+              have := Nat.div_add_mod p r
+              by_cases h0 : p % r = 0
+              · exfalso; exact hndvd ⟨p / r, by omega⟩
+              · omega
+            have hrem_lt : p % r < r := Nat.mod_lt p (by omega)
+            have hdiv := Nat.div_add_mod p r
+            -- (p % r) * y + (r * y) * (p / r) = p * y
+            have heq : (p % r) * y + (r * y) * (p / r) = p * y := by
+              calc
+                (p % r) * y + (r * y) * (p / r)
+                  = (r * (p / r) + p % r) * y := by
+                    rw [Nat.add_mul, Nat.mul_right_comm r y (p / r)]; omega
+                _ = p * y := by rw [hdiv]
+            obtain ⟨k, hk⟩ := hry
+            have hrem_dvd : p ∣ (p % r) * y := by
+              refine ⟨y - k * (p / r), ?_⟩
+              have hle : (r * y) * (p / r) ≤ p * y := by omega
+              rw [hk, Nat.mul_assoc] at heq hle
+              rw [Nat.mul_sub_left_distrib]
+              omega
+            have h0 := ih (p % r) (by omega) (by omega) hrem_dvd
+            omega
+    have hmod_dvd : p ∣ (x % p) * y := by
+      have hx := Nat.div_add_mod x p
+      obtain ⟨c, hc⟩ := hxy
+      have heq : p * ((x / p) * y) + (x % p) * y = p * c := by
+        calc
+          p * ((x / p) * y) + (x % p) * y
+            = (p * (x / p) + x % p) * y := by rw [Nat.add_mul, Nat.mul_assoc]
+          _ = x * y := by rw [hx]
+          _ = p * c := hc
+      refine ⟨c - (x / p) * y, ?_⟩
+      rw [Nat.mul_sub_left_distrib]
+      omega
+    have hp_pos : 0 < p := by have := hp.1; omega
+    have hrem0 := hdesc p (x % p) (Nat.mod_lt x hp_pos) (Nat.mod_lt x hp_pos) hmod_dvd
+    exact ⟨x / p, by have := Nat.div_add_mod x p; omega⟩
+
+private theorem prime_dvd_pow {p a : Nat} (hp : IsPrimeNat p) :
+    ∀ k : Nat, p ∣ a ^ k → p ∣ a
+  | 0, h => by
+    rw [Nat.pow_zero] at h
+    have hle := Nat.le_of_dvd (by omega) h
+    have hp1 := hp.1
+    omega
+  | k + 1, h => by
+    rw [Nat.pow_succ] at h
+    rcases prime_dvd_mul hp h with h1 | h2
+    · exact prime_dvd_pow hp k h1
+    · exact h2
+
+/-- Find the smallest divisor `≥ start` within `fuel` steps (`n` if none). -/
+private def leastDivFrom (n : Nat) : Nat → Nat → Nat
+  | _, 0 => n
+  | d, fuel + 1 => if n % d = 0 then d else leastDivFrom n (d + 1) fuel
+
+private theorem leastDivFrom_spec (n : Nat) : ∀ (d fuel : Nat),
+    d ≤ n → n ≤ d + fuel →
+    (d ≤ leastDivFrom n d fuel ∧ leastDivFrom n d fuel ∣ n ∧
+      ∀ x : Nat, d ≤ x → x < leastDivFrom n d fuel → ¬ (x ∣ n))
+  | d, 0, hdn, hnf => by
+    have hd_eq : d = n := by omega
+    subst hd_eq
+    dsimp only [leastDivFrom]
+    exact ⟨Nat.le_refl _, Nat.dvd_refl _, fun _ h1 h2 => by omega⟩
+  | d, fuel + 1, hdn, hnf => by
+    simp only [leastDivFrom]
+    by_cases hmod : n % d = 0
+    · simp only [hmod, ↓reduceIte]
+      exact ⟨Nat.le_refl _, ⟨n / d, by have := Nat.div_add_mod n d; omega⟩, fun _ h1 h2 => by omega⟩
+    · simp only [hmod, ↓reduceIte]
+      have hd_lt : d < n := by
+        by_cases heq : d = n
+        · subst heq; simp at hmod
+        · omega
+      obtain ⟨h1, h2, h3⟩ := leastDivFrom_spec n (d + 1) fuel (by omega) (by omega)
+      refine ⟨by omega, h2, fun x hx1 hx2 => ?_⟩
+      by_cases hxd : x = d
+      · subst hxd
+        rintro ⟨c, rfl⟩
+        simp at hmod
+      · exact h3 x (by omega) hx2
+
+/-- Every `Q > 1` has a prime divisor `p ∣ Q`. -/
+private theorem exists_prime_dvd {Q : Nat} (hQ : 1 < Q) : ∃ p : Nat, IsPrimeNat p ∧ p ∣ Q := by
+  let p := leastDivFrom Q 2 (Q - 2)
+  obtain ⟨hp2, hpdvd, hpmin⟩ := leastDivFrom_spec Q 2 (Q - 2) (by omega) (by omega)
+  refine ⟨p, ⟨by omega, fun x hx1 hxp hxdvd => ?_⟩, hpdvd⟩
+  exact hpmin x (by omega) hxp (Nat.dvd_trans hxdvd hpdvd)
+
+private theorem pow_mul_mod_one {a m d : Nat} (hm : (natPow a m) % d = 1) (hd1 : 1 < d) :
+    ∀ q : Nat, (natPow a (m * q)) % d = 1
+  | 0 => by simp [natPow_zero, Nat.mod_eq_of_lt hd1]
+  | q + 1 => by
+    rw [Nat.mul_succ, natPow_add, Nat.mul_mod, pow_mul_mod_one hm hd1 q, hm]
+    simp [Nat.mod_eq_of_lt hd1]
+
+private theorem unit_cancel_pow_mod {a E d i : Nat} (hd1 : 1 < d) (hE : 1 ≤ E)
+    (h1 : (natPow a E) % d = 1) : (((natPow a (E - 1)) ^ i) * (natPow a i)) % d = 1 := by
+  have hau : ((natPow a (E - 1)) * a) % d = 1 := by
+    have hE_eq : (E - 1) + 1 = E := by omega
+    rw [← natPow_succ, hE_eq, h1]
+  induction i with
+  | zero => simp [natPow_zero, Nat.mod_eq_of_lt hd1]
+  | succ i ih =>
+    have heq : ((natPow a (E - 1)) ^ (i + 1)) * (natPow a (i + 1)) =
+        (((natPow a (E - 1)) ^ i) * (natPow a i)) * ((natPow a (E - 1)) * a) := by
+      rw [Nat.pow_succ, natPow_succ]
+      calc
+        (natPow a (E - 1)) ^ i * natPow a (E - 1) * (natPow a i * a)
+          = (natPow a (E - 1)) ^ i * (natPow a (E - 1) * (natPow a i * a)) := Nat.mul_assoc _ _ _
+        _ = (natPow a (E - 1)) ^ i * (natPow a i * (natPow a (E - 1) * a)) := by
+          rw [← Nat.mul_assoc (natPow a (E - 1)), Nat.mul_comm (natPow a (E - 1)) (natPow a i), Nat.mul_assoc]
+        _ = ((natPow a (E - 1)) ^ i * natPow a i) * (natPow a (E - 1) * a) := (Nat.mul_assoc _ _ _).symm
+    rw [heq, Nat.mul_mod, ih, hau]
+    simp [Nat.mod_eq_of_lt hd1]
+
+/-- Any unit `a` mod `d > 1` (`a^E % d = 1`) has a positive exponent `1 ≤ k < d` with `a^k % d = 1`
+    (proved directly by Pigeonhole on the `d` powers into `d - 1` nonzero residues — zero FLT needed!). -/
+private theorem exists_order_lt_divisor {a E d : Nat} (hd1 : 1 < d) (hE : 1 ≤ E)
+    (h1 : (natPow a E) % d = 1) : ∃ k : Nat, 1 ≤ k ∧ k < d ∧ (natPow a k) % d = 1 := by
+  have hnz : ∀ i : Nat, (natPow a i) % d ≠ 0 := by
+    intro i hz
+    have hcan := unit_cancel_pow_mod hd1 hE h1 (i := i)
+    rw [Nat.mul_mod, hz, Nat.mul_zero, Nat.zero_mod] at hcan
+    omega
+  let m := d - 1
+  have hd_eq : m + 1 = d := by omega
+  let f : Fin (m + 1) → Fin m := fun i =>
+    have hlt : (natPow a i.val) % d < d := Nat.mod_lt _ (by omega)
+    have hpos : 0 < (natPow a i.val) % d := Nat.pos_of_ne_zero (hnz i.val)
+    ⟨(natPow a i.val) % d - 1, by omega⟩
+  obtain ⟨i, j, hij, hfeq⟩ := fin_pigeonhole m f
+  have hval := congrArg Fin.val hfeq
+  dsimp only [f] at hval
+  have hi_pos : 0 < (natPow a i.val) % d := Nat.pos_of_ne_zero (hnz i.val)
+  have hj_pos : 0 < (natPow a j.val) % d := Nat.pos_of_ne_zero (hnz j.val)
+  have hmod_eq : (natPow a i.val) % d = (natPow a j.val) % d := by omega
+  let k := j.val - i.val
+  refine ⟨k, by omega, by omega, ?_⟩
+  have hj_split : j.val = i.val + k := by omega
+  have hcan := unit_cancel_pow_mod hd1 hE h1 (i := i.val)
+  have hmul : (((natPow a (E - 1)) ^ i.val) * (natPow a j.val)) % d = 1 := by
+    rw [Nat.mul_mod, ← hmod_eq, ← Nat.mul_mod, hcan]
+  rw [hj_split, natPow_add, ← Nat.mul_assoc, Nat.mul_mod, hcan, Nat.one_mul, Nat.mod_mod] at hmul
+  exact hmul
+
+/-- Least positive exponent scan in `[start, start + fuel]`. -/
+private def leastOrderFrom (a d : Nat) : Nat → Nat → Nat
+  | start, 0 => start
+  | start, fuel + 1 => if (natPow a start) % d = 1 then start else leastOrderFrom a d (start + 1) fuel
+
+private theorem leastOrderFrom_spec (a d : Nat) : ∀ (st fuel k : Nat),
+    st ≤ k → k ≤ st + fuel → (natPow a k) % d = 1 →
+    (st ≤ leastOrderFrom a d st fuel ∧
+     leastOrderFrom a d st fuel ≤ k ∧
+     (natPow a (leastOrderFrom a d st fuel)) % d = 1 ∧
+     ∀ x : Nat, st ≤ x → x < leastOrderFrom a d st fuel → (natPow a x) % d ≠ 1)
+  | st, 0, k, h1, h2, hk => by
+    have heq : st = k := by omega
+    subst heq
+    dsimp only [leastOrderFrom]
+    exact ⟨Nat.le_refl _, Nat.le_refl _, hk, fun _ hx1 hx2 => by omega⟩
+  | st, fuel + 1, k, h1, h2, hk => by
+    simp only [leastOrderFrom]
+    by_cases hst : (natPow a st) % d = 1
+    · rw [ite_eq_left_iff.mpr (fun h => absurd hst h)]
+      exact ⟨Nat.le_refl _, h1, hst, fun _ hx1 hx2 => by omega⟩
+    · rw [ite_eq_right_iff.mpr (fun h => absurd h hst)]
+      have hlt : st < k := by by_cases he : st = k; { subst he; exact absurd hk hst }; omega
+      obtain ⟨g1, g2, g3, g4⟩ := leastOrderFrom_spec a d (st + 1) fuel k (by omega) (by omega) hk
+      refine ⟨by omega, g2, g3, fun x hx1 hx2 => ?_⟩
+      by_cases hxs : x = st
+      · subst hxs; exact hst
+      · exact g4 x (by omega) hx2
+
+/-- **Genuine Lucas Primality Theorem for `qStream58 = 288230373735792641`** (`0` external axioms):
+    Using the complete prime factorization `qStream58 - 1 = 2^28 * 5 * 6553 * 32771` and primitive
+    root witness `a = 6`, no `1 < d < qStream58` divides `qStream58`. -/
+theorem qStream58_prime : IsPrimeNat qStream58 := by
+  have hN1_fact : qStream58 - 1 = 2 ^ 28 * 5 * 6553 * 32771 := by decide
+  have hf_all : powModFuel 60 6 (qStream58 - 1) qStream58 = 1 := by decide +kernel
+  have hf_2 : 1 < powModFuel 60 6 ((qStream58 - 1) / 2) qStream58 ∧
+      Nat.gcd (powModFuel 60 6 ((qStream58 - 1) / 2) qStream58 - 1) qStream58 = 1 := by decide +kernel
+  have hf_5 : 1 < powModFuel 60 6 ((qStream58 - 1) / 5) qStream58 ∧
+      Nat.gcd (powModFuel 60 6 ((qStream58 - 1) / 5) qStream58 - 1) qStream58 = 1 := by decide +kernel
+  have hf_6553 : 1 < powModFuel 60 6 ((qStream58 - 1) / 6553) qStream58 ∧
+      Nat.gcd (powModFuel 60 6 ((qStream58 - 1) / 6553) qStream58 - 1) qStream58 = 1 := by decide +kernel
+  have hf_32771 : 1 < powModFuel 60 6 ((qStream58 - 1) / 32771) qStream58 ∧
+      Nat.gcd (powModFuel 60 6 ((qStream58 - 1) / 32771) qStream58 - 1) qStream58 = 1 := by decide +kernel
+  refine ⟨by unfold qStream58; omega, fun d hd1 hdN hdvd => ?_⟩
+  have h1_N : (natPow 6 (qStream58 - 1)) % qStream58 = 1 := by
+    rw [← powModFuel_eq 60 6 (qStream58 - 1) qStream58 (by unfold qStream58; omega)]
+    exact hf_all
+  have h1_d : (natPow 6 (qStream58 - 1)) % d = 1 := by
+    rw [← Nat.mod_mod_of_dvd _ hdvd, h1_N, Nat.mod_eq_of_lt hd1]
+  obtain ⟨k, hk1, hkd, hk_mod⟩ :=
+    exists_order_lt_divisor hd1 (by unfold qStream58; omega) h1_d
+  let m := leastOrderFrom 6 d 1 (k - 1)
+  obtain ⟨hm1, hmk, hm_mod, hm_min⟩ := leastOrderFrom_spec 6 d 1 (k - 1) k hk1 (by omega) hk_mod
+  -- Show `m ∣ qStream58 - 1`
+  have hm_dvd : m ∣ (qStream58 - 1) := by
+    have hdiv := Nat.div_add_mod (qStream58 - 1) m
+    have hrem_mod : (natPow 6 ((qStream58 - 1) % m)) % d = 1 := by
+      have hsplit : (natPow 6 (m * ((qStream58 - 1) / m) + (qStream58 - 1) % m)) % d = 1 := by
+        rwa [hdiv]
+      rw [natPow_add, Nat.mul_mod, pow_mul_mod_one hm_mod hd1, Nat.one_mul, Nat.mod_mod] at hsplit
+      exact hsplit
+    by_cases hr0 : (qStream58 - 1) % m = 0
+    · exact ⟨(qStream58 - 1) / m, by omega⟩
+    · exfalso
+      exact hm_min ((qStream58 - 1) % m) (by omega) (Nat.mod_lt _ (by omega)) hrem_mod
+  obtain ⟨Q, hQ_eq⟩ := hm_dvd
+  have hQ_gt1 : 1 < Q := by
+    by_cases hle : Q ≤ 1
+    · have : Q = 0 ∨ Q = 1 := by omega
+      rcases this with rfl | rfl <;> (unfold qStream58 at *; omega)
+    · omega
+  obtain ⟨p, hp_prime, hp_dvd_Q⟩ := exists_prime_dvd hQ_gt1
+  -- Since `p` is prime and divides `qStream58 - 1 = 2^28 * 5 * 6553 * 32771`, `p ∈ {2, 5, 6553, 32771}`!
+  have hp_dvd_M : p ∣ (2 ^ 28 * 5 * 6553 * 32771) := by
+    rw [← hN1_fact, hQ_eq]
+    exact Nat.dvd_trans hp_dvd_Q ⟨m, Nat.mul_comm m Q⟩
+  have hp_cases : p = 2 ∨ p = 5 ∨ p = 6553 ∨ p = 32771 := by
+    rcases prime_dvd_mul hp_prime hp_dvd_M with h123 | h32771
+    · rcases prime_dvd_mul hp_prime h123 with h12 | h6553
+      · rcases prime_dvd_mul hp_prime h12 with h2pow | h5
+        · have h2 := prime_dvd_pow hp_prime 28 h2pow
+          left
+          by_cases heq : p = 2
+          · exact heq
+          · exfalso; exact prime_2.2 p hp_prime.1 (by have := Nat.le_of_dvd (by omega) h2; omega) h2
+        · right; left
+          by_cases heq : p = 5
+          · exact heq
+          · exfalso; exact prime_5.2 p hp_prime.1 (by have := Nat.le_of_dvd (by omega) h5; omega) h5
+      · right; right; left
+        by_cases heq : p = 6553
+        · exact heq
+        · exfalso; exact prime_6553.2 p hp_prime.1 (by have := Nat.le_of_dvd (by omega) h6553; omega) h6553
+    · right; right; right
+      by_cases heq : p = 32771
+      · exact heq
+      · exfalso; exact prime_32771.2 p hp_prime.1 (by have := Nat.le_of_dvd (by omega) h32771; omega) h32771
+  -- For whichever `p`, `m ∣ (qStream58 - 1) / p`, forcing `d ∣ gcd(w_p - 1, qStream58) = 1`, contradiction!
+  obtain ⟨c, rfl⟩ := hp_dvd_Q
+  have hm_dvd_cof : m ∣ (qStream58 - 1) / p := by
+    have hp_pos : 0 < p := by have := hp_prime.1; omega
+    have hmul : qStream58 - 1 = (m * c) * p := by
+      rw [hQ_eq, Nat.mul_comm p c, ← Nat.mul_assoc]
+    rw [hmul, Nat.mul_div_cancel _ hp_pos]
+    exact ⟨c, rfl⟩
+  have hN_lt60 : qStream58 - 1 < 2 ^ 60 := by decide
+  have hcheck : ∀ q : Nat, q = p →
+      1 < powModFuel 60 6 ((qStream58 - 1) / q) qStream58 ∧
+      Nat.gcd (powModFuel 60 6 ((qStream58 - 1) / q) qStream58 - 1) qStream58 = 1 → False := by
+    intro q hqp ⟨hw_gt1, hgcd1⟩
+    subst hqp
+    obtain ⟨u, hu⟩ := hm_dvd_cof
+    let w := powModFuel 60 6 ((qStream58 - 1) / q) qStream58
+    have hw_eq : w = (natPow 6 ((qStream58 - 1) / q)) % qStream58 :=
+      powModFuel_eq 60 6 ((qStream58 - 1) / q) qStream58
+        (Nat.lt_of_le_of_lt (Nat.div_le_self _ _) hN_lt60)
+    have hw_mod_d : w % d = 1 := by
+      rw [hw_eq, Nat.mod_mod_of_dvd _ hdvd, hu, pow_mul_mod_one hm_mod hd1 u]
+    have hd_dvd_w1 : d ∣ (w - 1) := by
+      have hdiv := Nat.div_add_mod w d
+      rw [hw_mod_d] at hdiv
+      exact ⟨w / d, by omega⟩
+    have hd_dvd_1 : d ∣ 1 := hgcd1 ▸ Nat.dvd_gcd hd_dvd_w1 hdvd
+    have := Nat.le_of_dvd (by omega) hd_dvd_1
+    omega
+  rcases hp_cases with rfl | rfl | rfl | rfl
+  · exact hcheck 2 rfl hf_2
+  · exact hcheck 5 rfl hf_5
+  · exact hcheck 6553 rfl hf_6553
+  · exact hcheck 32771 rfl hf_32771
+
+end PrimalityAndPigeonhole
 
 /-- The ring and gadget shape of a `StreamReinsPIRe-PTQ1` deployment. -/
 structure StreamShape where
@@ -558,8 +1109,15 @@ structure StreamShape where
   zBits : Nat
   ell : Nat
 
-def everyday80 : StreamShape := ⟨2048, 54, 14, 4⟩
-def standard128 : StreamShape := ⟨4096, 54, 14, 4⟩
+/-- Canonical 58-bit `Everyday80` shape (`n = 2048, qBits = 58, zBits = 8, ell = 8`). -/
+def everyday80 : StreamShape := ⟨2048, 58, 8, 8⟩
+
+/-- Canonical 58-bit `Standard128` shape (`n = 4096, qBits = 58, zBits = 8, ell = 8`). -/
+def standard128 : StreamShape := ⟨4096, 58, 8, 8⟩
+
+/-- Legacy 54-bit reference shapes retained for wire-overhead comparisons. -/
+def everyday80Legacy54 : StreamShape := ⟨2048, 54, 14, 4⟩
+def standard128Legacy54 : StreamShape := ⟨4096, 54, 14, 4⟩
 
 /-- Bytes of one direct sketch: `tau` packing probes of `ell` ring elements and `tau` scan vectors of `K` residues,
 each residue at `qBits` bits. -/
@@ -568,16 +1126,944 @@ def sketchBytes (s : StreamShape) (tau k : Nat) : Nat := (tau * (s.ell * s.n + k
 /-- Bytes of `rows x nCols` live coefficients of `b*` at `qBits` bits. -/
 def responseBytes (s : StreamShape) (rows nCols : Nat) : Nat := (rows * nCols * s.qBits + 7) / 8
 
-/-- The unpacked response being replaced: `Y5` at 5 bytes, `Z` at 3 bytes and `b*` at 54 bits, per column. -/
+/-- The unpacked response being replaced: `Y5` at 5 bytes, `Z` at 3 bytes and `b*` at `qBits` bits, per column. -/
 def legacyBitsPerCol (s : StreamShape) : Nat := 8 * (5 + 3) + s.qBits
 
-theorem ev80_response_per_col : responseBytes everyday80 1 8 = 54 := by decide
-theorem std128_response_per_col : responseBytes standard128 1 8 = 54 := by decide
-theorem ev80_legacy_over_direct : legacyBitsPerCol everyday80 = 118 ∧ everyday80.qBits = 54 := by decide
-theorem std128_legacy_over_direct : legacyBitsPerCol standard128 = 118 ∧ standard128.qBits = 54 := by decide
-theorem ev80_sketch_bytes (k : Nat) : sketchBytes everyday80 2 k = (2 * (4 * 2048 + k) * 54 + 7) / 8 := rfl
-theorem ev80_sketch_5120 : sketchBytes everyday80 2 5120 = 179_712 := by decide
-theorem std128_sketch_5120 : sketchBytes standard128 2 5120 = 290_304 := by decide
+theorem ev80_response_per_col : responseBytes everyday80 1 8 = 58 := by decide
+theorem std128_response_per_col : responseBytes standard128 1 8 = 58 := by decide
+theorem ev80_legacy_over_direct : legacyBitsPerCol everyday80 = 122 ∧ everyday80.qBits = 58 := by decide
+theorem std128_legacy_over_direct : legacyBitsPerCol standard128 = 122 ∧ standard128.qBits = 58 := by decide
+theorem ev80_sketch_bytes (k : Nat) : sketchBytes everyday80 2 k = (2 * (8 * 2048 + k) * 58 + 7) / 8 := rfl
+theorem ev80_sketch_5120 : sketchBytes everyday80 2 5120 = 311_808 := by decide
+theorem std128_sketch_5120 : sketchBytes standard128 2 5120 = 549_376 := by decide
 
+/-! ## 8. Simply-Transitive Galois Group & Negacyclic NTT `H'_W` Extractor (`S5` §1.3) -/
+
+section SimplyTransitiveNtt
+
+private theorem mod_two_mul_odd {x n : Nat} (hx : x % 2 = 1) : (x % (2 * n)) % 2 = 1 := by
+  rw [Nat.mod_mod_of_dvd x ⟨n, rfl⟩, hx]
+
+private theorem mod_two_mul_pos_of_odd {x n : Nat} (hx : x % 2 = 1) : 0 < x % (2 * n) := by
+  have := mod_two_mul_odd (n := n) hx
+  omega
+
+/-- Lifting-the-Exponent (LTE) at `2` for `5^(2^m)`: `5^(2^m) = 1 + u_m * 2^(m + 2)` with `u_m` odd. -/
+theorem five_pow_two_pow : ∀ m : Nat, ∃ u : Nat, u % 2 = 1 ∧ 5 ^ (2 ^ m) = 1 + u * 2 ^ (m + 2)
+  | 0 => ⟨1, by decide, by decide⟩
+  | m + 1 => by
+    obtain ⟨u, hu_odd, hu_eq⟩ := five_pow_two_pow m
+    have hpow2 : 2 ^ (m + 1) = 2 ^ m + 2 ^ m := by rw [Nat.pow_succ]; omega
+    refine ⟨u + u * u * 2 ^ (m + 1), ?_, ?_⟩
+    · have heven : (u * u * 2 ^ (m + 1)) % 2 = 0 := by
+        rw [Nat.pow_succ, ← Nat.mul_assoc, Nat.mul_mod_left]
+      omega
+    · have hlhs : 5 ^ (2 ^ (m + 1)) = (1 + u * 2 ^ (m + 2)) * (1 + u * 2 ^ (m + 2)) := by
+        rw [hpow2, Nat.pow_add, hu_eq]
+      rw [hlhs]
+      have hm3 : 2 ^ (m + 1 + 2) = 2 * 2 ^ (m + 2) := by
+        have : m + 1 + 2 = (m + 2) + 1 := by omega
+        rw [this, Nat.pow_succ, Nat.mul_comm]
+      have hm_sq : 2 ^ (m + 2) * 2 ^ (m + 2) = 2 ^ (m + 1) * 2 ^ (m + 1 + 2) := by
+        rw [← Nat.pow_add, ← Nat.pow_add]
+        exact congrArg (2 ^ ·) (by omega)
+      calc
+        (1 + u * 2 ^ (m + 2)) * (1 + u * 2 ^ (m + 2))
+          = 1 + 2 * (u * 2 ^ (m + 2)) + (u * u) * (2 ^ (m + 2) * 2 ^ (m + 2)) := by
+            simp only [Nat.add_mul, Nat.mul_add, Nat.one_mul, Nat.mul_one]
+            have hmid : (u * 2 ^ (m + 2)) * (u * 2 ^ (m + 2)) =
+                (u * u) * (2 ^ (m + 2) * 2 ^ (m + 2)) := by
+              calc
+                (u * 2 ^ (m + 2)) * (u * 2 ^ (m + 2))
+                  = u * (2 ^ (m + 2) * (u * 2 ^ (m + 2))) := Nat.mul_assoc _ _ _
+                _ = u * ((2 ^ (m + 2) * u) * 2 ^ (m + 2)) := by rw [← Nat.mul_assoc (2 ^ (m + 2)) u]
+                _ = u * ((u * 2 ^ (m + 2)) * 2 ^ (m + 2)) := by rw [Nat.mul_comm (2 ^ (m + 2)) u]
+                _ = u * (u * (2 ^ (m + 2) * 2 ^ (m + 2))) := by rw [Nat.mul_assoc u (2 ^ (m + 2))]
+                _ = (u * u) * (2 ^ (m + 2) * 2 ^ (m + 2)) := (Nat.mul_assoc _ _ _).symm
+            rw [hmid]
+            omega
+        _ = 1 + u * 2 ^ (m + 1 + 2) + (u * u * 2 ^ (m + 1)) * 2 ^ (m + 1 + 2) := by
+            rw [hm_sq, ← Nat.mul_assoc (u * u), hm3]
+            have : 2 * (u * 2 ^ (m + 2)) = u * (2 * 2 ^ (m + 2)) := by
+              rw [← Nat.mul_assoc, Nat.mul_comm 2 u, Nat.mul_assoc]
+            rw [this]
+        _ = 1 + (u + u * u * 2 ^ (m + 1)) * 2 ^ (m + 1 + 2) := by
+            rw [Nat.add_mul, ← Nat.add_assoc]
+
+theorem five_pow_mod_four : ∀ j : Nat, (5 ^ j) % 4 = 1
+  | 0 => rfl
+  | j + 1 => by rw [Nat.pow_succ, Nat.mul_mod, five_pow_mod_four j]
+
+theorem five_pow_mod_two (j : Nat) : (5 ^ j) % 2 = 1 := by
+  have := five_pow_mod_four j
+  omega
+
+/-- Exact valuation of `5^(2^m * q) mod 2^(m + 3)` for odd `q`: always `1 + 2^(m + 2)`. -/
+theorem five_pow_two_pow_mul_odd_mod (m : Nat) :
+    ∀ q : Nat, q % 2 = 1 → (5 ^ (2 ^ m * q)) % 2 ^ (m + 3) = 1 + 2 ^ (m + 2) := by
+  obtain ⟨u, hu_odd, hu_eq⟩ := five_pow_two_pow m
+  have hm3 : 2 ^ (m + 3) = 2 * 2 ^ (m + 2) := by
+    have : m + 3 = (m + 2) + 1 := by omega
+    rw [this, Nat.pow_succ, Nat.mul_comm]
+  have hm2_ge4 : 4 ≤ 2 ^ (m + 2) := by
+    have h4 : 2 ^ (m + 2) = 2 ^ m * 4 := by rw [Nat.pow_add]
+    have hp : 0 < 2 ^ m := Nat.two_pow_pos m
+    omega
+  have h1_lt : 1 < 2 ^ (m + 3) := by rw [hm3]; omega
+  have h1p_lt : 1 + 2 ^ (m + 2) < 2 ^ (m + 3) := by rw [hm3]; omega
+  have hbase : (5 ^ (2 ^ m)) % 2 ^ (m + 3) = 1 + 2 ^ (m + 2) := by
+    have hu_split : u = 2 * (u / 2) + 1 := by omega
+    rw [hu_eq, hu_split, Nat.add_mul, Nat.one_mul]
+    have hmul : (2 * (u / 2)) * 2 ^ (m + 2) = 2 ^ (m + 3) * (u / 2) := by
+      rw [hm3, Nat.mul_assoc, Nat.mul_comm (u / 2) (2 ^ (m + 2)), ← Nat.mul_assoc]
+    have hcomm : 1 + (2 ^ (m + 3) * (u / 2) + 2 ^ (m + 2)) = (1 + 2 ^ (m + 2)) + 2 ^ (m + 3) * (u / 2) := by
+      rw [Nat.add_comm (2 ^ (m + 3) * (u / 2)) (2 ^ (m + 2)), Nat.add_assoc]
+    rw [hmul, hcomm, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt h1p_lt]
+  have hsq : ((1 + 2 ^ (m + 2)) * (1 + 2 ^ (m + 2))) % 2 ^ (m + 3) = 1 := by
+    have hexp : (1 + 2 ^ (m + 2)) * (1 + 2 ^ (m + 2)) =
+        1 + 2 ^ (m + 3) * (1 + 2 ^ (m + 1)) := by
+      have h22 : 2 ^ (m + 2) * 2 ^ (m + 2) = 2 ^ (m + 3) * 2 ^ (m + 1) := by
+        rw [← Nat.pow_add, ← Nat.pow_add]
+        exact congrArg (2 ^ ·) (by omega)
+      simp only [Nat.add_mul, Nat.mul_add, Nat.one_mul, Nat.mul_one]
+      rw [h22, hm3]
+      omega
+    rw [hexp, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt h1_lt]
+  have hsq_pow : ((1 + 2 ^ (m + 2)) ^ 2) % 2 ^ (m + 3) = 1 := by
+    have hp2 : (1 + 2 ^ (m + 2)) ^ 2 = (1 + 2 ^ (m + 2)) * (1 + 2 ^ (m + 2)) := by
+      rw [Nat.pow_succ (1 + 2 ^ (m + 2)) 1, Nat.pow_one]
+    rw [hp2, hsq]
+  have hpair : ∀ t : Nat, ((1 + 2 ^ (m + 2)) ^ (2 * t)) % 2 ^ (m + 3) = 1 := by
+    intro t
+    induction t with
+    | zero => simp [Nat.mod_eq_of_lt h1_lt]
+    | succ t ih =>
+      have he : 2 * (t + 1) = 2 * t + 2 := by omega
+      rw [he, Nat.pow_add (1 + 2 ^ (m + 2)) (2 * t) 2, Nat.mul_mod, ih, hsq_pow]
+      simp [Nat.mod_eq_of_lt h1_lt]
+  intro q hq
+  have hq_eq : q = 2 * (q / 2) + 1 := by omega
+  rw [Nat.pow_mul, Nat.pow_mod, hbase, hq_eq, Nat.pow_succ (1 + 2 ^ (m + 2)) (2 * (q / 2)),
+      Nat.mul_mod, hpair (q / 2), Nat.one_mul, Nat.mod_mod, Nat.mod_eq_of_lt h1p_lt]
+
+/-- Factor any positive integer `d > 0` as `2^m * q` with `q` odd. -/
+private theorem exists_two_pow_mul_odd : ∀ (n d : Nat), d ≤ n → 0 < d →
+    ∃ m q : Nat, q % 2 = 1 ∧ d = 2 ^ m * q
+  | 0, d, hdn, hd0 => by omega
+  | n + 1, d, hdn, hd0 => by
+    by_cases hodd : d % 2 = 1
+    · exact ⟨0, d, hodd, by simp⟩
+    · have heven : d % 2 = 0 := by omega
+      have hd_half_pos : 0 < d / 2 := by omega
+      have hd_half_le : d / 2 ≤ n := by omega
+      obtain ⟨m, q, hq_odd, h_eq⟩ := exists_two_pow_mul_odd n (d / 2) hd_half_le hd_half_pos
+      refine ⟨m + 1, q, hq_odd, ?_⟩
+      have hd2 : 2 * (d / 2) = d := by have := Nat.div_add_mod d 2; omega
+      rw [Nat.pow_succ, show 2 ^ m * 2 * q = 2 * (2 ^ m * q) by
+        rw [Nat.mul_comm (2 ^ m) 2, Nat.mul_assoc], ← h_eq, hd2]
+
+/-- Map `(b, j) ∈ Bool × Fin (n / 2)` to `(if b then -5^j else 5^j) mod 2n` in `[0, 2n)`. -/
+def galoisResidue (n : Nat) (b : Bool) (j : Fin (n / 2)) : Nat :=
+  if b then (2 * n - (5 ^ j.val) % (2 * n)) % (2 * n)
+  else (5 ^ j.val) % (2 * n)
+
+/-- Equivalent `Int` formulation `((if b then -5^j else 5^j) % 2n).toNat`. -/
+theorem galoisResidue_eq_int_emod {n : Nat} (hn : 0 < n) (b : Bool) (j : Fin (n / 2)) :
+    (galoisResidue n b j : Int) =
+      (if b then -(((5 ^ j.val : Nat) : Int)) else ((5 ^ j.val : Nat) : Int)) % (2 * (n : Int)) := by
+  unfold galoisResidue
+  have h2n_pos : 0 < 2 * n := by omega
+  let r := (5 ^ j.val) % (2 * n)
+  have hr_lt : r < 2 * n := Nat.mod_lt _ h2n_pos
+  have hr_odd : r % 2 = 1 := mod_two_mul_odd (five_pow_mod_two j.val)
+  have hr_pos : 0 < r := by omega
+  cases b with
+  | false =>
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    exact (Int.natCast_emod (5 ^ j.val) (2 * n)).symm
+  | true =>
+    simp only [↓reduceIte]
+    have hsub_lt : 2 * n - r < 2 * n := by omega
+    rw [Nat.mod_eq_of_lt hsub_lt]
+    have hdiv : 2 * n * ((5 ^ j.val) / (2 * n)) + r = 5 ^ j.val := Nat.div_add_mod (5 ^ j.val) (2 * n)
+    let q := (5 ^ j.val) / (2 * n)
+    have hsub_add : (2 * n - r) + r = 2 * n := Nat.sub_add_cancel (Nat.le_of_lt hr_lt)
+    have hint : -(((5 ^ j.val : Nat) : Int)) =
+        (-(q : Int) - 1) * (2 * (n : Int)) + ((2 * n - r : Nat) : Int) := by
+      have h1 : ((5 ^ j.val : Nat) : Int) = ((2 * n : Nat) : Int) * (q : Int) + (r : Int) := by
+        conv => lhs; rw [← hdiv]
+        rw [Int.natCast_add, Int.natCast_mul]
+      have h2 : ((2 * n - r : Nat) : Int) + (r : Int) = ((2 * n : Nat) : Int) := by
+        rw [← Int.natCast_add, hsub_add]
+      have h3 : ((2 * n : Nat) : Int) = 2 * (n : Int) := by rw [Int.natCast_mul]; rfl
+      rw [h1]; grind
+    rw [hint, Int.add_comm, Int.add_mul_emod_self_right,
+        Int.emod_eq_of_lt (by omega) (by omega)]
+
+theorem galoisResidue_lt_and_mod4 {k : Nat} (hk : 1 ≤ k) (b : Bool) (j : Fin (2 ^ k / 2)) :
+    galoisResidue (2 ^ k) b j < 2 * 2 ^ k ∧
+    galoisResidue (2 ^ k) b j % 2 = 1 ∧
+    galoisResidue (2 ^ k) b j % 4 = (if b then 3 else 1) := by
+  have h4_dvd : 4 ∣ 2 * 2 ^ k := by
+    obtain ⟨m, rfl⟩ : ∃ m, k = m + 1 := ⟨k - 1, by omega⟩
+    exact ⟨2 ^ m, by rw [Nat.pow_succ]; omega⟩
+  have h2n_pos : 0 < 2 * 2 ^ k := by have := Nat.two_pow_pos k; omega
+  let r := (5 ^ j.val) % (2 * 2 ^ k)
+  have hr_lt : r < 2 * 2 ^ k := Nat.mod_lt _ h2n_pos
+  have hr_mod4 : r % 4 = 1 := by
+    dsimp [r]
+    rw [Nat.mod_mod_of_dvd _ h4_dvd, five_pow_mod_four]
+  unfold galoisResidue
+  cases b with
+  | false =>
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    exact ⟨hr_lt, by omega, hr_mod4⟩
+  | true =>
+    simp only [↓reduceIte]
+    have hr_pos : 0 < r := by omega
+    have hsub_lt : 2 * 2 ^ k - r < 2 * 2 ^ k := by omega
+    rw [Nat.mod_eq_of_lt hsub_lt]
+    obtain ⟨c, hc⟩ := h4_dvd
+    exact ⟨hsub_lt, by omega, by omega⟩
+
+/-- Subtype of odd residues in `Fin (2 * n)`. -/
+abbrev OddResidueMod2n (n : Nat) := { y : Fin (2 * n) // y.val % 2 = 1 }
+
+/-- Total Galois residue map `(b, j) ↦ (± 5^j mod 2n)` into the `n` odd residues modulo `2n`. -/
+def galoisOddMap {k : Nat} (hk : 1 ≤ k) (p : Bool × Fin (2 ^ k / 2)) : OddResidueMod2n (2 ^ k) :=
+  ⟨⟨galoisResidue (2 ^ k) p.1 p.2, (galoisResidue_lt_and_mod4 hk p.1 p.2).1⟩,
+   (galoisResidue_lt_and_mod4 hk p.1 p.2).2.1⟩
+
+/-- Injectivity of `5^j mod 2^(k+1)` on `Fin (2^k / 2)`. -/
+theorem five_pow_mod_injective {k : Nat} (hk : 1 ≤ k) (j1 j2 : Fin (2 ^ k / 2))
+    (heq : (5 ^ j1.val) % (2 * 2 ^ k) = (5 ^ j2.val) % (2 * 2 ^ k)) : j1 = j2 := by
+  have half_eq : 2 ^ k / 2 = 2 ^ (k - 1) := by
+    obtain ⟨m, rfl⟩ : ∃ m, k = m + 1 := ⟨k - 1, by omega⟩
+    simp [Nat.pow_succ]
+  have hwlog : ∀ (a b : Nat), a < b → b < 2 ^ (k - 1) →
+      (5 ^ a) % (2 * 2 ^ k) = (5 ^ b) % (2 * 2 ^ k) → False := by
+    intro a b hab hb heq_ab
+    let d := b - a
+    obtain ⟨m, q, hq_odd, hd_eq⟩ := exists_two_pow_mul_odd d d (Nat.le_refl _) (by omega)
+    have hm_lt : m < k - 1 := by
+      apply Classical.byContradiction
+      intro hnot
+      have hm_ge : 2 ^ (k - 1) ≤ 2 ^ m := Nat.pow_le_pow_right (by omega) (by omega)
+      have hq_pos : 1 ≤ q := by omega
+      have hmul : 2 ^ (k - 1) ≤ 2 ^ m * q := by
+        calc
+          2 ^ (k - 1) = 2 ^ (k - 1) * 1 := (Nat.mul_one _).symm
+          _ ≤ 2 ^ m * q := Nat.mul_le_mul hm_ge hq_pos
+      omega
+    have hdvd : 2 ^ (m + 3) ∣ 2 * 2 ^ k := by
+      have hk1 : 2 * 2 ^ k = 2 ^ (k + 1) := by rw [Nat.pow_succ, Nat.mul_comm]
+      rw [hk1]
+      have hsplit : k + 1 = (m + 3) + (k - 2 - m) := by omega
+      exact ⟨2 ^ (k - 2 - m), by rw [hsplit, Nat.pow_add]⟩
+    have hmod_m3 : (5 ^ a) % 2 ^ (m + 3) = (5 ^ b) % 2 ^ (m + 3) := by
+      rw [← Nat.mod_mod_of_dvd (5 ^ a) hdvd, heq_ab, Nat.mod_mod_of_dvd (5 ^ b) hdvd]
+    have hb_split : b = a + 2 ^ m * q := by omega
+    rw [hb_split, Nat.pow_add 5 a (2 ^ m * q), Nat.mul_mod, five_pow_two_pow_mul_odd_mod m q hq_odd] at hmod_m3
+    have hm3_eq : 2 ^ (m + 3) = 2 * 2 ^ (m + 2) := by
+      have : m + 3 = (m + 2) + 1 := by omega
+      rw [this, Nat.pow_succ, Nat.mul_comm]
+    -- `(5^a % M) * (1 + M/2) ≡ 5^a + M/2 (mod M)` since `5^a` is odd!
+    let r := (5 ^ a) % 2 ^ (m + 3)
+    have hr_odd : r % 2 = 1 := by
+      dsimp [r]; rw [hm3_eq]; exact mod_two_mul_odd (five_pow_mod_two a)
+    have hr_lt : r < 2 * 2 ^ (m + 2) := by dsimp [r]; rw [← hm3_eq]; exact Nat.mod_lt _ (Nat.two_pow_pos _)
+    have hr_prod : (r * (1 + 2 ^ (m + 2))) % (2 * 2 ^ (m + 2)) =
+        (r + 2 ^ (m + 2)) % (2 * 2 ^ (m + 2)) := by
+      have hr_split : r = 2 * (r / 2) + 1 := by omega
+      have hmul : r * 2 ^ (m + 2) = 2 ^ (m + 2) + (2 * 2 ^ (m + 2)) * (r / 2) := by
+        conv => lhs; rw [hr_split]
+        rw [Nat.add_mul, Nat.one_mul, Nat.mul_assoc, Nat.mul_comm (r / 2) (2 ^ (m + 2)), ← Nat.mul_assoc]
+        omega
+      rw [Nat.mul_add, Nat.mul_one, hmul,
+          show r + (2 ^ (m + 2) + 2 * 2 ^ (m + 2) * (r / 2)) = (r + 2 ^ (m + 2)) + (2 * 2 ^ (m + 2)) * (r / 2) by omega,
+          Nat.add_mul_mod_self_left]
+    dsimp [r] at hr_prod hr_lt
+    rw [hm3_eq] at hr_prod hr_lt hmod_m3
+    have hm2_pos : 0 < 2 ^ (m + 2) := Nat.two_pow_pos (m + 2)
+    rw [hr_prod] at hmod_m3
+    generalize (5 ^ a) % (2 * 2 ^ (m + 2)) = rem at hr_lt hmod_m3
+    by_cases hhalf : rem < 2 ^ (m + 2)
+    · rw [Nat.mod_eq_of_lt (a := rem + 2 ^ (m + 2)) (b := 2 * 2 ^ (m + 2)) (by omega)] at hmod_m3
+      omega
+    · have hwrap : (rem + 2 ^ (m + 2)) % (2 * 2 ^ (m + 2)) = rem - 2 ^ (m + 2) := by
+        have heq_w : rem + 2 ^ (m + 2) = (rem - 2 ^ (m + 2)) + (2 * 2 ^ (m + 2)) * 1 := by omega
+        rw [heq_w, Nat.add_mul_mod_self_left,
+            Nat.mod_eq_of_lt (a := rem - 2 ^ (m + 2)) (b := 2 * 2 ^ (m + 2)) (by omega)]
+      rw [hwrap] at hmod_m3
+      omega
+  by_cases hlt : j1.val < j2.val
+  · exfalso; exact hwlog j1.val j2.val hlt (by have := j2.isLt; omega) heq
+  · by_cases hgt : j2.val < j1.val
+    · exfalso; exact hwlog j2.val j1.val hgt (by have := j1.isLt; omega) heq.symm
+    · exact Fin.ext (by omega)
+
+/-- **`galoisOddMap_bijective` (`S5` §1.3 Part 1)**:
+    For every `k ≥ 1` (`n = 2^k ≥ 2`), the Galois residue map
+    `(b, j) ∈ Bool × Fin (n / 2) ↦ (if b then -5^j else 5^j) mod 2n`
+    is a **bijection** (`Injective ∧ Surjective`) onto the `n` odd residues in `Z / 2n Z`! -/
+theorem galoisOddMap_bijective {k : Nat} (hk : 1 ≤ k) :
+    Function.Injective (galoisOddMap hk) ∧ Function.Surjective (galoisOddMap hk) := by
+  have hinj : Function.Injective (galoisOddMap hk) := by
+    intro ⟨b1, j1⟩ ⟨b2, j2⟩ heq
+    have hval : galoisResidue (2 ^ k) b1 j1 = galoisResidue (2 ^ k) b2 j2 :=
+      congrArg (fun x => x.val.val) heq
+    have hm1 := (galoisResidue_lt_and_mod4 hk b1 j1).2.2
+    have hm2 := (galoisResidue_lt_and_mod4 hk b2 j2).2.2
+    have hb_eq : b1 = b2 := by
+      rw [hval] at hm1
+      cases b1 <;> cases b2 <;> simp at hm1 hm2 <;> try rfl
+      all_goals omega
+    subst hb_eq
+    cases b1 with
+    | false =>
+      unfold galoisResidue at hval
+      simp only [Bool.false_eq_true, ↓reduceIte] at hval
+      exact congrArg (false, ·) (five_pow_mod_injective hk j1 j2 hval)
+    | true =>
+      unfold galoisResidue at hval
+      simp only [↓reduceIte] at hval
+      have h2n_pos : 0 < 2 * 2 ^ k := by have := Nat.two_pow_pos k; omega
+      let r1 := (5 ^ j1.val) % (2 * 2 ^ k)
+      let r2 := (5 ^ j2.val) % (2 * 2 ^ k)
+      have hr1_pos : 0 < r1 := mod_two_mul_pos_of_odd (five_pow_mod_two j1.val)
+      have hr2_pos : 0 < r2 := mod_two_mul_pos_of_odd (five_pow_mod_two j2.val)
+      have hr1_lt : r1 < 2 * 2 ^ k := Nat.mod_lt (5 ^ j1.val) h2n_pos
+      have hr2_lt : r2 < 2 * 2 ^ k := Nat.mod_lt (5 ^ j2.val) h2n_pos
+      change (2 * 2 ^ k - r1) % (2 * 2 ^ k) = (2 * 2 ^ k - r2) % (2 * 2 ^ k) at hval
+      rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)] at hval
+      have hr_eq : r1 = r2 := by omega
+      exact congrArg (true, ·) (five_pow_mod_injective hk j1 j2 hr_eq)
+  refine ⟨hinj, ?_⟩
+  -- Transport injectivity across `Fin (2^k) ↔ Bool × Fin (2^k / 2)` and `OddResidueMod2n (2^k) ↔ Fin (2^k)`
+  have hhalf2 : 2 * (2 ^ k / 2) = 2 ^ k := by
+    have : k = (k - 1) + 1 := by omega
+    rw [this, Nat.pow_succ]; omega
+  let decodeDom : Fin (2 ^ k) → Bool × Fin (2 ^ k / 2) := fun x =>
+    if hx : x.val < 2 ^ k / 2 then (false, ⟨x.val, hx⟩)
+    else (true, ⟨x.val - 2 ^ k / 2, by omega⟩)
+  have hdec_inj : Function.Injective decodeDom := by
+    intro x1 x2 hd
+    dsimp only [decodeDom] at hd
+    by_cases h1 : x1.val < 2 ^ k / 2 <;> by_cases h2 : x2.val < 2 ^ k / 2 <;>
+      simp [h1, h2] at hd
+    · exact Fin.ext hd
+    · exact Fin.ext (by omega)
+  let encodeCod : OddResidueMod2n (2 ^ k) → Fin (2 ^ k) := fun y =>
+    ⟨y.val.val / 2, by have := y.val.isLt; omega⟩
+  have henc_inj : Function.Injective encodeCod := by
+    intro y1 y2 he
+    have hv := congrArg Fin.val he
+    dsimp only [encodeCod] at hv
+    have hy1 := y1.property
+    have hy2 := y2.property
+    apply Subtype.ext; apply Fin.ext; omega
+  let comp : Fin (2 ^ k) → Fin (2 ^ k) := fun x => encodeCod (galoisOddMap hk (decodeDom x))
+  have hcomp_inj : Function.Injective comp :=
+    fun x1 x2 hc => hdec_inj (hinj (henc_inj hc))
+  have hcomp_surj := fin_surjective_of_injective comp hcomp_inj
+  intro y
+  obtain ⟨x, hx⟩ := hcomp_surj (encodeCod y)
+  exact ⟨decodeDom x, henc_inj hx⟩
+
+/-- Negacyclic NTT slot permutation `π_g(r) = (((2r + 1) * g mod 2n) - 1) / 2` for odd `g`. -/
+def nttPerm {n : Nat} (hn : 0 < n) (g : Nat) (hg : g % 2 = 1) (r : Fin n) : Fin n :=
+  have hodd : (((2 * r.val + 1) * g) % (2 * n)) % 2 = 1 :=
+    mod_two_mul_odd (by rw [Nat.mul_mod]; simp [hg])
+  have hlt : ((2 * r.val + 1) * g) % (2 * n) < 2 * n := Nat.mod_lt _ (by omega)
+  ⟨(((2 * r.val + 1) * g) % (2 * n) - 1) / 2, by omega⟩
+
+theorem two_mul_nttPerm_add_one {n : Nat} (hn : 0 < n) (g : Nat) (hg : g % 2 = 1) (r : Fin n) :
+    2 * (nttPerm hn g hg r).val + 1 = ((2 * r.val + 1) * g) % (2 * n) := by
+  unfold nttPerm
+  let rem := ((2 * r.val + 1) * g) % (2 * n)
+  have hodd : rem % 2 = 1 := mod_two_mul_odd (by rw [Nat.mul_mod]; simp [hg])
+  change 2 * ((rem - 1) / 2) + 1 = rem
+  omega
+
+private theorem neg_odd_mod_two_n {n g : Nat} (hn : 0 < n) (hg : g % 2 = 1) :
+    ((2 * n - g % (2 * n)) % (2 * n)) % 2 = 1 := by
+  have hrem_odd : (g % (2 * n)) % 2 = 1 := mod_two_mul_odd hg
+  have hrem_lt : g % (2 * n) < 2 * n := Nat.mod_lt g (by omega)
+  generalize g % (2 * n) = rem at hrem_odd hrem_lt ⊢
+  rw [Nat.mod_eq_of_lt (a := 2 * n - rem) (b := 2 * n) (by omega)]
+  omega
+
+/-- Mirror identity: `π_{-g}(r) = n - 1 - π_g(r)` for odd `g` (`gNeg = (2n - g % 2n) % 2n`). -/
+theorem nttPerm_neg_eq_mirror {n : Nat} (hn : 0 < n) (g : Nat) (hg : g % 2 = 1) (r : Fin n) :
+    let gNeg := (2 * n - g % (2 * n)) % (2 * n)
+    have hgNeg : gNeg % 2 = 1 := neg_odd_mod_two_n hn hg
+    (nttPerm hn gNeg hgNeg r).val = n - 1 - (nttPerm hn g hg r).val := by
+  intro gNeg hgNeg
+  have hp := two_mul_nttPerm_add_one hn g hg r
+  have hm := two_mul_nttPerm_add_one hn gNeg hgNeg r
+  let rem := g % (2 * n)
+  have hg_lt : rem < 2 * n := Nat.mod_lt g (by omega : 0 < 2 * n)
+  have hg_pos : 0 < rem := mod_two_mul_pos_of_odd hg
+  have hgNeg_eq : gNeg = 2 * n - rem := by
+    change (2 * n - rem) % (2 * n) = 2 * n - rem
+    exact Nat.mod_eq_of_lt (by omega)
+  -- Show `(2r + 1)*g % 2n + (2r + 1)*gNeg % 2n = 2n`
+  have hsum_mod : (((2 * r.val + 1) * g) % (2 * n) + ((2 * r.val + 1) * gNeg) % (2 * n)) % (2 * n) = 0 := by
+    rw [← Nat.add_mod, ← Nat.mul_add]
+    have hadd : g + gNeg = 2 * n * (g / (2 * n) + 1) := by
+      have hdiv : 2 * n * (g / (2 * n)) + rem = g := Nat.div_add_mod g (2 * n)
+      rw [hgNeg_eq, Nat.mul_add, Nat.mul_one]
+      omega
+    rw [hadd, show (2 * r.val + 1) * (2 * n * (g / (2 * n) + 1)) =
+      2 * n * ((2 * r.val + 1) * (g / (2 * n) + 1)) by
+        rw [← Nat.mul_assoc, Nat.mul_comm (2 * r.val + 1) (2 * n), Nat.mul_assoc],
+      Nat.mul_mod_right]
+  have h1_lt : 2 * (nttPerm hn g hg r).val + 1 < 2 * n := by have := (nttPerm hn g hg r).isLt; omega
+  have h2_lt : 2 * (nttPerm hn gNeg hgNeg r).val + 1 < 2 * n := by have := (nttPerm hn gNeg hgNeg r).isLt; omega
+  rw [← hp, ← hm] at hsum_mod
+  let S := (2 * (nttPerm hn g hg r).val + 1) + (2 * (nttPerm hn gNeg hgNeg r).val + 1)
+  have hS_ge2 : 2 ≤ S := by dsimp [S]; omega
+  have hS_lt4n : S < 4 * n := by dsimp [S]; omega
+  have hsum_exact : S = 2 * n := by
+    have hdiv : 2 * n * (S / (2 * n)) + S % (2 * n) = S := Nat.div_add_mod S (2 * n)
+    change S % (2 * n) = 0 at hsum_mod
+    rw [hsum_mod, Nat.add_zero] at hdiv
+    generalize S / (2 * n) = q at hdiv
+    match q with
+    | 0 => rw [Nat.mul_zero] at hdiv; omega
+    | 1 => rw [Nat.mul_one] at hdiv; exact hdiv.symm
+    | q' + 2 =>
+      rw [Nat.mul_add] at hdiv
+      have : 0 ≤ 2 * n * q' := Nat.zero_le _
+      omega
+  dsimp [S] at hsum_exact
+  omega
+
+/-- Every odd integer `u` satisfies `u^(2^m) ≡ 1 (mod 2^(m + 1))` (so `u` is invertible mod `2^(m + 1)`). -/
+private theorem odd_pow_two_pow_mod (u : Nat) (hu : u % 2 = 1) :
+    ∀ m : Nat, (u ^ (2 ^ m)) % 2 ^ (m + 1) = 1
+  | 0 => by simp; omega
+  | m + 1 => by
+    have ih := odd_pow_two_pow_mod u hu m
+    have hdiv := Nat.div_add_mod (u ^ (2 ^ m)) (2 ^ (m + 1))
+    rw [ih] at hdiv
+    let q := (u ^ (2 ^ m)) / 2 ^ (m + 1)
+    have hpow : u ^ (2 ^ (m + 1)) = (2 ^ (m + 1) * q + 1) * (2 ^ (m + 1) * q + 1) := by
+      have h2 : 2 ^ (m + 1) = 2 ^ m + 2 ^ m := by rw [Nat.pow_succ]; omega
+      conv => lhs; rw [h2, Nat.pow_add, ← hdiv]
+    have hexp : (2 ^ (m + 1) * q + 1) * (2 ^ (m + 1) * q + 1) =
+        1 + 2 ^ (m + 1 + 1) * (q + 2 ^ m * (q * q)) := by
+      have hm2 : 2 ^ (m + 1 + 1) = 2 * 2 ^ (m + 1) := by
+        rw [Nat.pow_succ, Nat.mul_comm]
+      have hsq : (2 ^ (m + 1) * q) * (2 ^ (m + 1) * q) = 2 ^ (m + 1 + 1) * (2 ^ m * (q * q)) := by
+        have hpow_eq : 2 ^ (m + 1) * 2 ^ (m + 1) = 2 ^ (m + 1 + 1) * 2 ^ m := by
+          rw [← Nat.pow_add, ← Nat.pow_add]; exact congrArg (2 ^ ·) (by omega)
+        calc
+          (2 ^ (m + 1) * q) * (2 ^ (m + 1) * q)
+            = (2 ^ (m + 1) * 2 ^ (m + 1)) * (q * q) := by
+              rw [Nat.mul_assoc (2 ^ (m + 1)), ← Nat.mul_assoc q, Nat.mul_comm q (2 ^ (m + 1)),
+                  Nat.mul_assoc (2 ^ (m + 1)), ← Nat.mul_assoc]
+          _ = 2 ^ (m + 1 + 1) * (2 ^ m * (q * q)) := by rw [hpow_eq, Nat.mul_assoc]
+      simp only [Nat.add_mul, Nat.mul_add, Nat.one_mul, Nat.mul_one]
+      rw [hsq, hm2, Nat.mul_assoc 2 (2 ^ (m + 1)) q]
+      omega
+    rw [hpow, hexp, Nat.add_mul_mod_self_left,
+        Nat.mod_eq_of_lt (by have := Nat.two_pow_pos (m + 1); omega)]
+
+/-- Orbit map for fixed row slot `r : Fin (2^k)`:
+    `false, j ↦ π_{5^j}(r)` and `true, j ↦ n - 1 - π_{5^j}(r)`. -/
+def slotOrbit {k : Nat} (_hk : 1 ≤ k) (r : Fin (2 ^ k)) (p : Bool × Fin (2 ^ k / 2)) : Fin (2 ^ k) :=
+  let sPos := nttPerm (Nat.two_pow_pos k) (5 ^ p.2.val) (five_pow_mod_two p.2.val) r
+  if p.1 then ⟨2 ^ k - 1 - sPos.val, by omega⟩ else sPos
+
+/-- **Simply-Transitive Slot Orbit Theorem (`slotOrbit_bijective`)**:
+    For every `k ≥ 1` (`n = 2^k`) and every row slot `r : Fin n`, `slotOrbit hk r` is a
+    **bijection** (`Injective ∧ Surjective`) from `Bool × Fin (n / 2)` onto all `n` column slots `Fin n`! -/
+theorem slotOrbit_bijective {k : Nat} (hk : 1 ≤ k) (r : Fin (2 ^ k)) :
+    Function.Injective (slotOrbit hk r) ∧ Function.Surjective (slotOrbit hk r) := by
+  have hn : 0 < 2 ^ k := Nat.two_pow_pos k
+  have hslot_mod : ∀ p : Bool × Fin (2 ^ k / 2),
+      2 * (slotOrbit hk r p).val + 1 = ((2 * r.val + 1) * galoisResidue (2 ^ k) p.1 p.2) % (2 * 2 ^ k) := by
+    rintro ⟨b, j⟩
+    unfold slotOrbit galoisResidue
+    dsimp only
+    cases b with
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      rw [two_mul_nttPerm_add_one, Nat.mul_mod (2 * r.val + 1) ((5 ^ j.val) % (2 * 2 ^ k)),
+          Nat.mod_mod, ← Nat.mul_mod]
+    | true =>
+      simp only [↓reduceIte]
+      have hmir := nttPerm_neg_eq_mirror hn (5 ^ j.val) (five_pow_mod_two j.val) r
+      dsimp only at hmir
+      rw [← hmir, two_mul_nttPerm_add_one]
+  have hinj : Function.Injective (slotOrbit hk r) := by
+    intro p1 p2 heq
+    have hm := congrArg (fun s : Fin (2 ^ k) => 2 * s.val + 1) heq
+    rw [hslot_mod p1, hslot_mod p2] at hm
+    -- Cancel odd factor `u = 2 * r.val + 1` modulo `2 * 2^k = 2^(k + 1)` using `u^(2^k) ≡ 1`!
+    let u := 2 * r.val + 1
+    let uInv := u ^ (2 ^ k - 1)
+    have hu_inv : (uInv * u) % (2 * 2 ^ k) = 1 := by
+      have hpow_eq : (2 ^ k - 1).succ = 2 ^ k := by omega
+      have h2k1 : 2 * 2 ^ k = 2 ^ (k + 1) := by rw [Nat.pow_succ, Nat.mul_comm]
+      dsimp [uInv, u]
+      rw [← Nat.pow_succ, hpow_eq, h2k1]
+      exact odd_pow_two_pow_mod (2 * r.val + 1) (by omega) k
+    have hcan : ∀ g : Nat, g < 2 * 2 ^ k → (uInv * ((u * g) % (2 * 2 ^ k))) % (2 * 2 ^ k) = g := by
+      intro g hg
+      rw [Nat.mul_mod uInv, Nat.mod_mod, ← Nat.mul_mod, ← Nat.mul_assoc,
+          Nat.mul_mod (uInv * u), hu_inv, Nat.one_mul, Nat.mod_mod, Nat.mod_eq_of_lt hg]
+    have hg1_lt := (galoisResidue_lt_and_mod4 hk p1.1 p1.2).1
+    have hg2_lt := (galoisResidue_lt_and_mod4 hk p2.1 p2.2).1
+    have hg_eq : galoisResidue (2 ^ k) p1.1 p1.2 = galoisResidue (2 ^ k) p2.1 p2.2 := by
+      have hc := congrArg (fun z => (uInv * z) % (2 * 2 ^ k)) hm
+      rwa [hcan _ hg1_lt, hcan _ hg2_lt] at hc
+    exact (galoisOddMap_bijective hk).1 (Subtype.ext (Fin.ext hg_eq))
+  refine ⟨hinj, ?_⟩
+  let decodeDom : Fin (2 ^ k) → Bool × Fin (2 ^ k / 2) := fun x =>
+    if hx : x.val < 2 ^ k / 2 then (false, ⟨x.val, hx⟩)
+    else (true, ⟨x.val - 2 ^ k / 2, by
+      have : 2 * (2 ^ k / 2) = 2 ^ k := by
+        have hk1 : k = (k - 1) + 1 := by omega
+        rw [hk1, Nat.pow_succ]; omega
+      omega⟩)
+  have hdec_inj : Function.Injective decodeDom := by
+    intro x1 x2 hd
+    dsimp only [decodeDom] at hd
+    by_cases h1 : x1.val < 2 ^ k / 2 <;> by_cases h2 : x2.val < 2 ^ k / 2 <;>
+      simp [h1, h2] at hd
+    · exact Fin.ext hd
+    · exact Fin.ext (by omega)
+  have hsurj := fin_surjective_of_injective (fun x => slotOrbit hk r (decodeDom x))
+    (fun x1 x2 hc => hdec_inj (hinj hc))
+  intro s
+  obtain ⟨x, hx⟩ := hsurj s
+  exact ⟨decodeDom x, hx⟩
+
+section NttRing
+
+variable {R : Type} [CommRing R]
+
+/-- Standalone ring power `x^m` over `CommRing R`. -/
+def rpow (x : R) : Nat → R
+  | 0 => 1
+  | m + 1 => rpow x m * x
+
+theorem rpow_add (x : R) (a : Nat) : ∀ b : Nat, rpow x (a + b) = rpow x a * rpow x b
+  | 0 => by simp only [Nat.add_zero, rpow]; grind
+  | b + 1 => by
+    have : a + (b + 1) = (a + b) + 1 := by omega
+    rw [this]; simp only [rpow]; rw [rpow_add x a b]; grind
+
+theorem rpow_mul (x : R) (a : Nat) : ∀ b : Nat, rpow x (a * b) = rpow (rpow x a) b
+  | 0 => rfl
+  | b + 1 => by rw [Nat.mul_succ, rpow_add, rpow, rpow_mul x a b]
+
+private theorem rpow_neg_one_odd : ∀ u : Nat, u % 2 = 1 → rpow (-1 : R) u = -1
+  | 0, h => by omega
+  | 1, _ => by simp only [rpow]; grind
+  | u + 2, h => by
+    have ih := rpow_neg_one_odd u (by omega)
+    simp only [rpow]
+    rw [ih]; grind
+
+private theorem rpow_period_2n {n : Nat} {ψ : R} (hψ : rpow ψ n = -1) (q rem : Nat) :
+    rpow ψ (2 * n * q + rem) = rpow ψ rem := by
+  have h2n : rpow ψ (2 * n) = 1 := by
+    have : 2 * n = n + n := by omega
+    rw [this, rpow_add, hψ]; grind
+  have h1pow : ∀ q : Nat, rpow (1 : R) q = 1 := by
+    intro q; induction q with | zero => rfl | succ q ih => simp only [rpow, ih]; grind
+  rw [rpow_add, rpow_mul, h2n, h1pow]; grind
+
+/-- Finite sum over `Fin n` in `CommRing R`. -/
+def finSumR {n : Nat} (f : Fin n → R) : R :=
+  sumTo (fun i => if hi : i < n then f ⟨i, hi⟩ else 0) n
+
+theorem finSumR_congr {n : Nat} {f g : Fin n → R} (h : ∀ i : Fin n, f i = g i) :
+    finSumR f = finSumR g :=
+  sumTo_congr _ _ n (fun i hi => by simp [hi, h ⟨i, hi⟩])
+
+theorem finSumR_add {n : Nat} (f g : Fin n → R) :
+    finSumR (fun i => f i + g i) = finSumR f + finSumR g := by
+  unfold finSumR
+  rw [← sumTo_add]
+  apply sumTo_congr
+  intro i hi; simp [hi]
+
+theorem finSumR_mul_left {n : Nat} (c : R) (f : Fin n → R) :
+    finSumR (fun i => c * f i) = c * finSumR f := by
+  unfold finSumR
+  rw [mul_sumTo']
+  apply sumTo_congr
+  intro i hi; simp [hi]
+
+theorem finSumR_mul_right {n : Nat} (f : Fin n → R) (c : R) :
+    finSumR (fun i => f i * c) = finSumR f * c := by
+  unfold finSumR
+  rw [← sumTo_mul_right]
+  apply sumTo_congr
+  intro i hi; simp [hi]
+
+theorem finSumR_comm {m n : Nat} (f : Fin m → Fin n → R) :
+    finSumR (fun i => finSumR (fun j => f i j)) =
+      finSumR (fun j => finSumR (fun i => f i j)) := by
+  unfold finSumR
+  have hL : sumTo (fun i => if hi : i < m then sumTo (fun j => if hj : j < n then f ⟨i, hi⟩ ⟨j, hj⟩ else 0) n else 0) m =
+      sumTo (fun i => sumTo (fun j => if hi : i < m then if hj : j < n then f ⟨i, hi⟩ ⟨j, hj⟩ else 0 else 0) n) m := by
+    apply sumTo_congr
+    intro i hi; simp [hi]
+  have hR : sumTo (fun j => if hj : j < n then sumTo (fun i => if hi : i < m then f ⟨i, hi⟩ ⟨j, hj⟩ else 0) m else 0) n =
+      sumTo (fun j => sumTo (fun i => if hi : i < m then if hj : j < n then f ⟨i, hi⟩ ⟨j, hj⟩ else 0 else 0) m) n := by
+    apply sumTo_congr
+    intro j hj
+    by_cases hj' : j < n
+    · simp only [hj', ↓reduceDIte]
+    · omega
+  rw [hL, hR, sumTo_comm]
+
+theorem finSumR_eq_single {n : Nat} (i0 : Fin n) (f : Fin n → R)
+    (hz : ∀ i : Fin n, i ≠ i0 → f i = 0) : finSumR f = f i0 := by
+  unfold finSumR
+  rw [sumTo_split_at _ i0.val n i0.isLt]
+  have h0 : sumTo (fun j => if j = i0.val then 0 else if hi : j < n then f ⟨j, hi⟩ else 0) n = 0 := by
+    have : ∀ m, (∀ j < m, (if j = i0.val then (0 : R) else if hi : j < n then f ⟨j, hi⟩ else 0) = 0) →
+        sumTo (fun j => if j = i0.val then 0 else if hi : j < n then f ⟨j, hi⟩ else 0) m = 0 := by
+      intro m
+      induction m with
+      | zero => intro _; rfl
+      | succ m ih =>
+        intro hm; simp only [sumTo]; rw [ih (fun j hj => hm j (by omega)), hm m (by omega)]; grind
+    apply this
+    intro j hj
+    by_cases hji : j = i0.val
+    · simp [hji]
+    · simp only [hji, ↓reduceIte, hj, ↓reduceDIte]
+      exact hz ⟨j, hj⟩ (fun he => hji (congrArg Fin.val he))
+  rw [h0]
+  simp only [i0.isLt, ↓reduceDIte]
+  grind
+
+/-- Negacyclic convolution `(a * b) mod (X^n + 1)` over `CommRing R`. -/
+def mulNegR {n : Nat} (a b : Fin n → R) (c : Fin n) : R :=
+  finSumR (fun i : Fin n =>
+    finSumR (fun j : Fin n =>
+      if i.val + j.val = c.val then a i * b j
+      else if i.val + j.val = n + c.val then -(a i * b j)
+      else 0))
+
+/-- Coefficient-domain Galois endomorphism `τ_g : X^c ↦ X^{g * c} mod (X^n + 1)`. -/
+def tauNegR {n : Nat} (g : Nat) (p : Fin n → R) (d : Fin n) : R :=
+  finSumR (fun c : Fin n =>
+    let rem := (g * c.val) % (2 * n)
+    if rem = d.val then p c
+    else if rem = n + d.val then -(p c)
+    else 0)
+
+/-- Negacyclic NTT slot evaluation `p̂[r] = ∑_{c < n} p_c ψ^{(2r + 1) c}`. -/
+def nttSlot {n : Nat} (ψ : R) (p : Fin n → R) (r : Fin n) : R :=
+  finSumR (fun c : Fin n => p c * rpow ψ ((2 * r.val + 1) * c.val))
+
+theorem nttSlot_add {n : Nat} (ψ : R) (a b : Fin n → R) (r : Fin n) :
+    nttSlot ψ (fun c => a c + b c) r = nttSlot ψ a r + nttSlot ψ b r := by
+  unfold nttSlot
+  rw [← finSumR_add]
+  apply finSumR_congr
+  intro c; grind
+
+/-- Negacyclic NTT convolution theorem: when `ψ^n = -1`, `nttSlot ψ (mulNegR a b) r = nttSlot ψ a r * nttSlot ψ b r`. -/
+theorem nttSlot_mulNegR {n : Nat} (hn : 0 < n) {ψ : R} (hψ : rpow ψ n = -1)
+    (a b : Fin n → R) (r : Fin n) :
+    nttSlot ψ (mulNegR a b) r = nttSlot ψ a r * nttSlot ψ b r := by
+  unfold nttSlot mulNegR
+  have h1 : ∀ c : Fin n,
+      finSumR (fun i : Fin n => finSumR (fun j : Fin n =>
+        if i.val + j.val = c.val then a i * b j
+        else if i.val + j.val = n + c.val then -(a i * b j) else 0)) * rpow ψ ((2 * r.val + 1) * c.val) =
+      finSumR (fun i : Fin n => finSumR (fun j : Fin n =>
+        (if i.val + j.val = c.val then a i * b j
+         else if i.val + j.val = n + c.val then -(a i * b j) else 0) * rpow ψ ((2 * r.val + 1) * c.val))) := by
+    intro c
+    rw [← finSumR_mul_right]
+    apply finSumR_congr; intro i; rw [← finSumR_mul_right]
+  rw [finSumR_congr h1, finSumR_comm]
+  have hR : finSumR (fun c : Fin n => a c * rpow ψ ((2 * r.val + 1) * c.val)) *
+      finSumR (fun c : Fin n => b c * rpow ψ ((2 * r.val + 1) * c.val)) =
+      finSumR (fun i : Fin n => finSumR (fun j : Fin n =>
+        a i * b j * rpow ψ ((2 * r.val + 1) * (i.val + j.val)))) := by
+    rw [← finSumR_mul_right]
+    apply finSumR_congr; intro i
+    rw [← finSumR_mul_left]
+    apply finSumR_congr; intro j
+    rw [Nat.mul_add, rpow_add]
+    grind
+  rw [hR]
+  apply finSumR_congr; intro i
+  rw [finSumR_comm]
+  apply finSumR_congr; intro j
+  by_cases hij : i.val + j.val < n
+  · rw [finSumR_eq_single ⟨i.val + j.val, hij⟩]
+    · simp only [↓reduceIte]
+    · intro c hc
+      have hne1 : i.val + j.val ≠ c.val := fun h => hc (Fin.ext h.symm)
+      have hne2 : i.val + j.val ≠ n + c.val := by omega
+      simp [hne1, hne2]; grind
+  · have hwrap_lt : i.val + j.val - n < n := by omega
+    rw [finSumR_eq_single ⟨i.val + j.val - n, hwrap_lt⟩]
+    · have hne1 : i.val + j.val ≠ i.val + j.val - n := by omega
+      have heq2 : i.val + j.val = n + (i.val + j.val - n) := by omega
+      have hite : (if i.val + j.val = i.val + j.val - n then a i * b j
+          else if i.val + j.val = n + (i.val + j.val - n) then -(a i * b j) else 0) = -(a i * b j) := by
+        rw [ite_eq_right_iff.mpr (fun h => absurd h hne1),
+            ite_eq_left_iff.mpr (fun h => absurd heq2 h)]
+      dsimp only
+      rw [hite]
+      have hsplit : (2 * r.val + 1) * (i.val + j.val) =
+          n * (2 * r.val + 1) + (2 * r.val + 1) * (i.val + j.val - n) := by
+        conv => lhs; rw [heq2]
+        rw [Nat.mul_add, Nat.mul_comm (2 * r.val + 1) n]
+      rw [hsplit, rpow_add, rpow_mul ψ n (2 * r.val + 1), hψ, rpow_neg_one_odd (2 * r.val + 1) (by omega)]
+      grind
+    · intro c hc
+      have hne1 : i.val + j.val ≠ c.val := by have := c.isLt; omega
+      have hne2 : i.val + j.val ≠ n + c.val := by
+        intro h; exact hc (Fin.ext (by dsimp; omega))
+      simp [hne1, hne2]; grind
+
+/-- Negacyclic NTT Galois permutation theorem: when `ψ^n = -1` and `g` is odd,
+    `nttSlot ψ (tauNegR g p) r = nttSlot ψ p (nttPerm hn g hg r)`. -/
+theorem nttSlot_tauNegR {n : Nat} (hn : 0 < n) {ψ : R} (hψ : rpow ψ n = -1)
+    (g : Nat) (hg : g % 2 = 1) (p : Fin n → R) (r : Fin n) :
+    nttSlot ψ (tauNegR g p) r = nttSlot ψ p (nttPerm hn g hg r) := by
+  unfold nttSlot tauNegR
+  have h1 : ∀ d : Fin n,
+      finSumR (fun c : Fin n =>
+        let rem := (g * c.val) % (2 * n)
+        if rem = d.val then p c else if rem = n + d.val then -(p c) else 0) * rpow ψ ((2 * r.val + 1) * d.val) =
+      finSumR (fun c : Fin n =>
+        (let rem := (g * c.val) % (2 * n)
+         if rem = d.val then p c else if rem = n + d.val then -(p c) else 0) * rpow ψ ((2 * r.val + 1) * d.val)) :=
+    fun d => (finSumR_mul_right _ _).symm
+  rw [finSumR_congr h1, finSumR_comm]
+  apply finSumR_congr
+  intro c
+  let rem := (g * c.val) % (2 * n)
+  have hrem_lt : rem < 2 * n := Nat.mod_lt _ (by omega)
+  -- Express `ψ^{(2 * π_g(r) + 1) * c}` as `ψ^{(2r + 1) * rem}`
+  have hpow_perm : rpow ψ ((2 * (nttPerm hn g hg r).val + 1) * c.val) =
+      rpow ψ ((2 * r.val + 1) * rem) := by
+    have hp := two_mul_nttPerm_add_one hn g hg r
+    have hdiv1 := Nat.div_add_mod ((2 * r.val + 1) * g) (2 * n)
+    have hdiv2 := Nat.div_add_mod (g * c.val) (2 * n)
+    have hlhs : rpow ψ (((2 * r.val + 1) * g) * c.val) =
+        rpow ψ ((2 * (nttPerm hn g hg r).val + 1) * c.val) := by
+      have he1 : ((2 * r.val + 1) * g) * c.val =
+          2 * n * ((((2 * r.val + 1) * g) / (2 * n)) * c.val) +
+            (2 * (nttPerm hn g hg r).val + 1) * c.val := by
+        rw [hp, ← Nat.mul_assoc (2 * n), ← Nat.add_mul, hdiv1]
+      rw [he1, rpow_period_2n hψ]
+    have hrhs : rpow ψ ((2 * r.val + 1) * (g * c.val)) =
+        rpow ψ ((2 * r.val + 1) * rem) := by
+      have he2 : (2 * r.val + 1) * (g * c.val) =
+          2 * n * ((2 * r.val + 1) * ((g * c.val) / (2 * n))) +
+            (2 * r.val + 1) * rem := by
+        dsimp [rem]
+        rw [← Nat.mul_assoc (2 * n), Nat.mul_comm (2 * n) (2 * r.val + 1),
+            Nat.mul_assoc (2 * r.val + 1), ← Nat.mul_add, hdiv2]
+      rw [he2, rpow_period_2n hψ]
+    rw [← hlhs, ← hrhs, Nat.mul_assoc]
+  rw [hpow_perm]
+  by_cases hlt : rem < n
+  · rw [finSumR_eq_single ⟨rem, hlt⟩]
+    · simp only [rem, ↓reduceIte]
+    · intro d hd
+      have hne1 : rem ≠ d.val := fun h => hd (Fin.ext h.symm)
+      have hne2 : rem ≠ n + d.val := by omega
+      simp [rem, hne1, hne2]; grind
+  · have hw_lt : rem - n < n := by omega
+    rw [finSumR_eq_single ⟨rem - n, hw_lt⟩]
+    · have hne1 : rem ≠ rem - n := by omega
+      have heq2 : rem = n + (rem - n) := by omega
+      have hite : (if rem = rem - n then p c
+          else if rem = n + (rem - n) then -(p c) else 0) = -(p c) := by
+        rw [ite_eq_right_iff.mpr (fun h => absurd h hne1),
+            ite_eq_left_iff.mpr (fun h => absurd heq2 h)]
+      dsimp only [rem] at hite heq2 ⊢
+      rw [hite]
+      have hsplit : (2 * r.val + 1) * ((g * c.val) % (2 * n)) =
+          n * (2 * r.val + 1) + (2 * r.val + 1) * ((g * c.val) % (2 * n) - n) := by
+        conv => lhs; rw [heq2]
+        rw [Nat.mul_add, Nat.mul_comm (2 * r.val + 1) n]
+      rw [hsplit, rpow_add, rpow_mul ψ n (2 * r.val + 1), hψ, rpow_neg_one_odd (2 * r.val + 1) (by omega)]
+      grind
+    · intro d hd
+      have hne1 : rem ≠ d.val := by have := d.isLt; omega
+      have hne2 : rem ≠ n + d.val := fun h => hd (Fin.ext (by dsimp; omega))
+      dsimp only [rem] at hne1 hne2 ⊢
+      simp [hne1, hne2]; grind
+
+/-- Coefficient-domain `+`/`-` Horner `c0` sum for gadget limb `l` (`S5` §1.3, `n = 2^k`):
+    `c_{0, l} = ∑_{j < n/2} (τ_{5^j}(D^+_{j, l}) * τ_{5^j}(ksk_l) + τ_{5^j}(D^-_{j, l}) * τ_{-5^j}(ksk_l))`. -/
+def hornerTwoChainLimb {k : Nat} (_hk : 1 ≤ k)
+    (Dplus Dminus : Fin (2 ^ k / 2) → Fin (2 ^ k) → R)
+    (ksk : Fin (2 ^ k) → R) : Fin (2 ^ k) → R :=
+  fun c => finSumR (fun j : Fin (2 ^ k / 2) =>
+    let gPos := 5 ^ j.val
+    let gNeg := (2 * 2 ^ k - (5 ^ j.val) % (2 * 2 ^ k)) % (2 * 2 ^ k)
+    mulNegR (tauNegR gPos (Dplus j)) (tauNegR gPos ksk) c +
+      mulNegR (tauNegR gPos (Dminus j)) (tauNegR gNeg ksk) c)
+
+/-- Single-entry NTT-domain slot operator `A_l` (`S5` §1.3):
+    populates every entry `(r, s)` directly via the unique Galois orbit preimage of `s`. -/
+def nttSlotOperator {k : Nat} (_hk : 1 ≤ k) (ψ : R)
+    (Dplus Dminus : Fin (2 ^ k / 2) → Fin (2 ^ k) → R)
+    (r s : Fin (2 ^ k)) : R :=
+  finSumR (fun j : Fin (2 ^ k / 2) =>
+    let sPos := nttPerm (Nat.two_pow_pos k) (5 ^ j.val) (five_pow_mod_two j.val) r
+    let sNeg : Fin (2 ^ k) := ⟨2 ^ k - 1 - sPos.val, by omega⟩
+    (if s = sPos then nttSlot ψ (Dplus j) sPos else 0) +
+      (if s = sNeg then nttSlot ψ (Dminus j) sPos else 0))
+
+private theorem nttSlot_finSumR {m n : Nat} (ψ : R) (F : Fin m → Fin n → R) (r : Fin n) :
+    nttSlot ψ (fun c => finSumR (fun j => F j c)) r =
+      finSumR (fun j => nttSlot ψ (F j) r) := by
+  unfold nttSlot
+  have h1 : ∀ c : Fin n, finSumR (fun j => F j c) * rpow ψ ((2 * r.val + 1) * c.val) =
+      finSumR (fun j => F j c * rpow ψ ((2 * r.val + 1) * c.val)) :=
+    fun _ => (finSumR_mul_right _ _).symm
+  rw [finSumR_congr h1, finSumR_comm]
+
+/-- **Main NTT `H'_W` Slot-Operator Theorem (`horner_ntt_slot_operator`, `S5` §1.3)**:
+    Over any commutative ring `R` with primitive `2n`-th negacyclic root `ψ` (`ψ^n = -1`, `n = 2^k ≥ 2`):
+    1. **Exact `+` entry**: `A_l[r, π_{5^j}(r)] = D̂^+_{j, l}[π_{5^j}(r)]` (zero collisions across all `j` and `-` entries!),
+    2. **Exact `-` entry**: `A_l[r, n - 1 - π_{5^j}(r)] = D̂^-_{j, l}[π_{5^j}(r)]`, and
+    3. **Exact Horner chain reduction**: evaluating `hornerTwoChainLimb` in the negacyclic NTT slot basis
+       equals the matrix-vector product `(A_l · ksk̂_l)[r] = ∑_{s < n} A_l[r, s] * ksk̂_l[s]`! -/
+theorem horner_ntt_slot_operator {k : Nat} (hk : 1 ≤ k) {ψ : R} (hψ : rpow ψ (2 ^ k) = -1)
+    (Dplus Dminus : Fin (2 ^ k / 2) → Fin (2 ^ k) → R) :
+    let hn : 0 < 2 ^ k := Nat.two_pow_pos k
+    let A := nttSlotOperator hk ψ Dplus Dminus
+    (∀ (r : Fin (2 ^ k)) (j : Fin (2 ^ k / 2)),
+      let sPos := nttPerm hn (5 ^ j.val) (five_pow_mod_two j.val) r
+      A r sPos = nttSlot ψ (Dplus j) sPos) ∧
+    (∀ (r : Fin (2 ^ k)) (j : Fin (2 ^ k / 2)),
+      let sPos := nttPerm hn (5 ^ j.val) (five_pow_mod_two j.val) r
+      let sNeg : Fin (2 ^ k) := ⟨2 ^ k - 1 - sPos.val, by omega⟩
+      A r sNeg = nttSlot ψ (Dminus j) sPos) ∧
+    (∀ (ksk : Fin (2 ^ k) → R) (r : Fin (2 ^ k)),
+      nttSlot ψ (hornerTwoChainLimb hk Dplus Dminus ksk) r =
+        finSumR (fun s : Fin (2 ^ k) => A r s * nttSlot ψ ksk s)) := by
+  intro hn A
+  refine ⟨?_, ?_, ?_⟩
+  · intro r j0 sPos0
+    have horb_inj := (slotOrbit_bijective hk r).1
+    unfold A nttSlotOperator
+    rw [finSumR_eq_single j0]
+    · have hne_neg : sPos0 ≠ ⟨2 ^ k - 1 - sPos0.val, by omega⟩ := by
+        intro heq
+        have hfalse := horb_inj (a₁ := (false, j0)) (a₂ := (true, j0)) heq
+        cases hfalse
+      dsimp only [sPos0] at hne_neg ⊢
+      simp only [↓reduceIte, hne_neg]
+      grind
+    · intro j hj
+      have hne_pos : sPos0 ≠ nttPerm hn (5 ^ j.val) (five_pow_mod_two j.val) r := by
+        intro heq
+        have hpair := horb_inj (a₁ := (false, j0)) (a₂ := (false, j)) heq
+        exact hj (Prod.mk.inj hpair).2.symm
+      have hne_neg : sPos0 ≠ ⟨2 ^ k - 1 - (nttPerm hn (5 ^ j.val) (five_pow_mod_two j.val) r).val, by omega⟩ := by
+        intro heq
+        have hpair := horb_inj (a₁ := (false, j0)) (a₂ := (true, j)) heq
+        cases hpair
+      simp only [hne_pos, hne_neg, ↓reduceIte]
+      grind
+  · intro r j0 sPos0 sNeg0
+    have horb_inj := (slotOrbit_bijective hk r).1
+    unfold A nttSlotOperator
+    rw [finSumR_eq_single j0]
+    · have hne_pos : sNeg0 ≠ sPos0 := by
+        intro heq
+        have hfalse := horb_inj (a₁ := (true, j0)) (a₂ := (false, j0)) heq
+        cases hfalse
+      dsimp only [sNeg0, sPos0] at hne_pos ⊢
+      simp only [hne_pos, ↓reduceIte]
+      grind
+    · intro j hj
+      have hne_pos : sNeg0 ≠ nttPerm hn (5 ^ j.val) (five_pow_mod_two j.val) r := by
+        intro heq
+        have hpair := horb_inj (a₁ := (true, j0)) (a₂ := (false, j)) heq
+        cases hpair
+      have hne_neg : sNeg0 ≠ ⟨2 ^ k - 1 - (nttPerm hn (5 ^ j.val) (five_pow_mod_two j.val) r).val, by omega⟩ := by
+        intro heq
+        have hpair := horb_inj (a₁ := (true, j0)) (a₂ := (true, j)) heq
+        exact hj (Prod.mk.inj hpair).2.symm
+      simp only [hne_pos, hne_neg, ↓reduceIte]
+      grind
+  · intro ksk r
+    unfold hornerTwoChainLimb A nttSlotOperator
+    rw [nttSlot_finSumR]
+    have hR_swap :
+        finSumR (fun s : Fin (2 ^ k) =>
+          finSumR (fun j : Fin (2 ^ k / 2) =>
+            let sPos := nttPerm hn (5 ^ j.val) (five_pow_mod_two j.val) r
+            let sNeg : Fin (2 ^ k) := ⟨2 ^ k - 1 - sPos.val, by omega⟩
+            (if s = sPos then nttSlot ψ (Dplus j) sPos else 0) +
+              (if s = sNeg then nttSlot ψ (Dminus j) sPos else 0)) * nttSlot ψ ksk s) =
+        finSumR (fun j : Fin (2 ^ k / 2) =>
+          finSumR (fun s : Fin (2 ^ k) =>
+            (let sPos := nttPerm hn (5 ^ j.val) (five_pow_mod_two j.val) r
+             let sNeg : Fin (2 ^ k) := ⟨2 ^ k - 1 - sPos.val, by omega⟩
+             (if s = sPos then nttSlot ψ (Dplus j) sPos else 0) +
+               (if s = sNeg then nttSlot ψ (Dminus j) sPos else 0)) * nttSlot ψ ksk s)) := by
+      have hmul : ∀ s : Fin (2 ^ k),
+          finSumR (fun j : Fin (2 ^ k / 2) =>
+            let sPos := nttPerm hn (5 ^ j.val) (five_pow_mod_two j.val) r
+            let sNeg : Fin (2 ^ k) := ⟨2 ^ k - 1 - sPos.val, by omega⟩
+            (if s = sPos then nttSlot ψ (Dplus j) sPos else 0) +
+              (if s = sNeg then nttSlot ψ (Dminus j) sPos else 0)) * nttSlot ψ ksk s =
+          finSumR (fun j : Fin (2 ^ k / 2) =>
+            ((let sPos := nttPerm hn (5 ^ j.val) (five_pow_mod_two j.val) r
+              let sNeg : Fin (2 ^ k) := ⟨2 ^ k - 1 - sPos.val, by omega⟩
+              (if s = sPos then nttSlot ψ (Dplus j) sPos else 0) +
+                (if s = sNeg then nttSlot ψ (Dminus j) sPos else 0)) * nttSlot ψ ksk s)) :=
+        fun _ => (finSumR_mul_right _ _).symm
+      rw [finSumR_congr hmul, finSumR_comm]
+    rw [hR_swap]
+    apply finSumR_congr
+    intro j
+    let gPos := 5 ^ j.val
+    let gNeg := (2 * 2 ^ k - (5 ^ j.val) % (2 * 2 ^ k)) % (2 * 2 ^ k)
+    have hgNeg_odd : gNeg % 2 = 1 := neg_odd_mod_two_n hn (five_pow_mod_two j.val)
+    rw [nttSlot_add, nttSlot_mulNegR hn hψ, nttSlot_mulNegR hn hψ,
+        nttSlot_tauNegR hn hψ gPos (five_pow_mod_two j.val),
+        nttSlot_tauNegR hn hψ gPos (five_pow_mod_two j.val),
+        nttSlot_tauNegR hn hψ gPos (five_pow_mod_two j.val),
+        nttSlot_tauNegR hn hψ gNeg hgNeg_odd]
+    let sPos := nttPerm hn gPos (five_pow_mod_two j.val) r
+    let sNeg : Fin (2 ^ k) := ⟨2 ^ k - 1 - sPos.val, by omega⟩
+    have hperm_neg : nttPerm hn gNeg hgNeg_odd r = sNeg := by
+      apply Fin.ext
+      exact nttPerm_neg_eq_mirror hn gPos (five_pow_mod_two j.val) r
+    rw [hperm_neg]
+    have hsplit :
+        finSumR (fun s : Fin (2 ^ k) =>
+          ((if s = sPos then nttSlot ψ (Dplus j) sPos else 0) +
+            (if s = sNeg then nttSlot ψ (Dminus j) sPos else 0)) * nttSlot ψ ksk s) =
+        finSumR (fun s : Fin (2 ^ k) =>
+          (if s = sPos then nttSlot ψ (Dplus j) sPos else 0) * nttSlot ψ ksk s) +
+        finSumR (fun s : Fin (2 ^ k) =>
+          (if s = sNeg then nttSlot ψ (Dminus j) sPos else 0) * nttSlot ψ ksk s) := by
+      rw [← finSumR_add]
+      apply finSumR_congr; intro s; grind
+    rw [hsplit]
+    rw [finSumR_eq_single sPos _ (fun s hs => by simp [hs]; grind),
+        finSumR_eq_single sNeg _ (fun s hs => by simp [hs]; grind)]
+    simp only [↓reduceIte]
+    rfl
+
+end NttRing
+
+end SimplyTransitiveNtt
 
 end Hfhss.StreamReinsPire

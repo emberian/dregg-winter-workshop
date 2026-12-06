@@ -34,9 +34,10 @@
 //!
 //! ## Exact arithmetic over `Z_q`
 //!
-//! `q ~ 2^58` ([`Q_STREAM`]) is a 58-bit Delta-aligned Proth prime (`2^58 - 9 * 2^28 + 1`, `2^28 | (q - 1)`),
+//! `q ~ 2^58` ([`Q_STREAM`]) is a 58-bit `Delta`-aligned NTT-friendly prime (`2^58 - 9 * 2^28 + 1 = (2^30 - 9) * 2^28 + 1`,
+//! `2^28 | (q - 1)`, Lucas primality certified in Lean `Hfhss.StreamReinsPire.qStream58_prime`),
 //! so `Z_q` natively has primitive `2n`-th roots of unity for every `n <= 4096` (used by the NTT-domain
-//! `H'_W` extractor) and satisfies `q % Delta == 1` for every power-of-two `Delta = 2^d` with `d <= 28`.
+//! `H'_W` extractor) and satisfies `q % Delta == 1` for every power-of-two `Delta = 2^d` with `1 <= d <= 28`.
 //! Ring products with small operands (digits, ternary secrets, weights) are computed exactly over `Z` in the
 //! 61-bit auxiliary field `P_AUX = Q_RLWE` and reduced mod `q`: an operand mod `q` is split into two centered
 //! 29-bit limbs, the other operand is small, and [`exact_bound_ok`] checks that no coefficient of an
@@ -71,15 +72,16 @@ use std::sync::{Arc, Mutex, OnceLock};
 // Moduli
 // ---------------------------------------------------------------------------------------------------------
 
-/// Ciphertext modulus: the 58-bit Delta-aligned Proth prime `(1 << 58) - 9 * (1 << 28) + 1`.
-/// Prime (`2^28 | (q - 1)`), so Freivalds probes over `Z_q` are field probes, `n` is invertible,
-/// primitive `2n`-th roots of unity exist for `n <= 4096`, and `q % 2^d == 1` for all `d <= 28`.
+/// Ciphertext modulus: the 58-bit `Delta`-aligned NTT-friendly prime `(1 << 58) - 9 * (1 << 28) + 1`.
+/// Prime (`2^28 | (q - 1)`, Lucas-certified in Lean `Hfhss.StreamReinsPire.qStream58_prime`), so Freivalds
+/// probes over `Z_q` are field probes, `n` is invertible, primitive `2n`-th roots of unity exist for
+/// `n <= 4096`, and `q % 2^d == 1` for all `1 <= d <= 28`.
 pub const Q_STREAM: u64 = 288_230_373_735_792_641;
 /// Bit width of canonical residues modulo [`Q_STREAM`].
 pub const STREAM_Q_BITS: u32 = 58;
 /// Fold constant `2^58 - Q_STREAM = 9 * 2^28 - 1` (`2^58 == STREAM_Q_FOLD mod Q_STREAM`).
 pub const STREAM_Q_FOLD: u64 = (1u64 << STREAM_Q_BITS) - Q_STREAM;
-/// Maximum power-of-two `Delta = 2^d` exponent with exact Proth alignment `Q_STREAM % Delta == 1`.
+/// Maximum power-of-two `Delta = 2^d` exponent with exact `Delta`-alignment `Q_STREAM % Delta == 1`.
 pub const STREAM_PROTH_MAX_DELTA_BITS: u32 = 28;
 const STREAM_M58: u64 = (1u64 << STREAM_Q_BITS) - 1;
 /// Auxiliary prime `1 + 8192 * 333 * Q5` (`~2^60.87`, `= 1 mod 8192`): exact products are computed here.
@@ -88,8 +90,11 @@ pub(crate) const P_AUX: u64 = 1 + 8192 * 333 * Q5;
 pub const STREAM_RING_N_MAX: usize = 4096;
 /// Limb width of the centered split of an operand mod `q`.
 const LIMB_BITS: u32 = 29;
-/// Errors are centered binomial `CBD(eta)`: variance `eta / 2 = 10` (`sigma ~ 3.16`, the estimator's `3.2`).
-pub const STREAM_CBD_ETA: u32 = 20;
+/// Errors are centered binomial `CBD(eta)`: variance `eta / 2 = 128` (`sigma = sqrt(128) ~ 11.31`),
+/// chosen so 58-bit `Everyday80` (`n = 2048, |Aut| = 4096`) achieves `80.2` bit quantum security under
+/// `hybrid_ordered_dual` (`0.257 * beta`) and `82.5` bit primal CN11 while keeping `Delta <= 2^28`
+/// (`Q_STREAM % Delta == 1`) for both `Everyday80` (`delta_bits = 27`) and `Standard128` (`delta_bits = 28`).
+pub const STREAM_CBD_ETA: u32 = 256;
 /// Per-layer failure budget (`log2`) of the noise tails.
 pub const STREAM_FAIL_LOG2_MAX: f64 = -64.0;
 /// Freivalds probes of one [`DirectStreamSketch`]: each field probe misses a wrong answer with `1 / q`, so two probes
@@ -480,8 +485,10 @@ pub enum StreamReinsPireProfile {
     Std128L127,
 }
 
-/// Lattice-estimator output for a profile (CN11 + ordered dual hybrid, ternary secret, `sigma = 3.2`,
-/// `m <= 2^24` samples), as recorded in `validation/concrete_lattice_estimator.py` runs. Not recomputed here.
+/// Lattice-estimator output for a profile (`validation/concrete_lattice_estimator.py` and
+/// `validation/results/concrete_lattice_security.json`: `hybrid_ordered_dual` with `|Aut| = 2n`, CN11 primal,
+/// uniform ternary secret, `CBD(256)` noise `sigma = sqrt(128) ~ 11.31`, `m <= 2^24`, `0.292 * beta` classical,
+/// `0.257 * beta` quantum; matching Lean `Hfhss.ConcreteSecurity.Shipped.StreamReinsPire58`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StreamSecurity {
     pub classical_bits: f64,
@@ -509,9 +516,9 @@ impl StreamReinsPireProfile {
 
     pub fn security(self) -> StreamSecurity {
         match self {
-            Self::Everyday80 => StreamSecurity { classical_bits: 89.8, quantum_bits: 79.0 },
-            Self::Standard128 => StreamSecurity { classical_bits: 226.4, quantum_bits: 199.2 },
-            Self::Std128L127 => StreamSecurity { classical_bits: 212.0, quantum_bits: 184.9 },
+            Self::Everyday80 => StreamSecurity { classical_bits: 91.7, quantum_bits: 80.2 },
+            Self::Standard128 => StreamSecurity { classical_bits: 234.2, quantum_bits: 203.6 },
+            Self::Std128L127 => StreamSecurity { classical_bits: 219.6, quantum_bits: 191.2 },
         }
     }
 }
@@ -1094,9 +1101,25 @@ impl KskUpload {
 }
 
 pub(crate) fn cbd(st: &mut FieldStream) -> i64 {
-    let x = st.next_u64();
-    let m = (1u64 << STREAM_CBD_ETA) - 1;
-    (x & m).count_ones() as i64 - ((x >> STREAM_CBD_ETA) & m).count_ones() as i64
+    let mut acc = 0i64;
+    let mut rem = STREAM_CBD_ETA;
+    while rem >= 64 {
+        let a = st.next_u64();
+        let b = st.next_u64();
+        acc += a.count_ones() as i64 - b.count_ones() as i64;
+        rem -= 64;
+    }
+    if rem > 0 {
+        let m = (1u64 << rem) - 1;
+        let x = st.next_u64();
+        if rem <= 32 {
+            acc += (x & m).count_ones() as i64 - ((x >> rem) & m).count_ones() as i64;
+        } else {
+            let y = st.next_u64();
+            acc += (x & m).count_ones() as i64 - (y & m).count_ones() as i64;
+        }
+    }
+    acc
 }
 
 fn stream_for(seed: &Digest, label: &[u8], row: usize, extra: u64) -> FieldStream {

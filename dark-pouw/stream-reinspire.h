@@ -22,10 +22,10 @@
 
 namespace dpw {
 
-constexpr uint64_t STREAM_Q = STREAM_Q_CONST;              // 58-bit Delta-aligned Proth prime: 2^58 - 9 * 2^28 + 1
+constexpr uint64_t STREAM_Q = STREAM_Q_CONST;              // 58-bit Delta-aligned NTT-friendly prime: 2^58 - 9 * 2^28 + 1
 constexpr int STREAM_Q_BITS = STREAM_Q_BITS_CONST;
 constexpr uint64_t STREAM_Q_FOLD = STREAM_Q_FOLD_CONST;    // 2^58 - STREAM_Q = 9 * 2^28 - 1
-constexpr int STREAM_ETA = STREAM_CBD_ETA_CONST;           // centered binomial errors, variance 10
+constexpr int STREAM_ETA = STREAM_CBD_ETA_CONST;           // centered binomial errors CBD(256), variance 128
 constexpr double STREAM_FAIL_LOG2_MAX = STREAM_FAIL_LOG2_MAX_CONST;
 constexpr int STREAM_SKETCH_TAU = STREAM_SKETCH_TAU_CONST;
 constexpr uint64_t STREAM_SAMPLE_CAP = 1ull << 24;         // LWE samples of one secret
