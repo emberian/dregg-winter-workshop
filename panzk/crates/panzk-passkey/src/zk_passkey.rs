@@ -115,34 +115,167 @@ impl PasskeyProfile {
 // Unified Binary-Spine Linear + MacLink Coprocessor (`PasskeyLinearCo`)
 // ------------------------------------------------------------------------------------------------
 
+/// Round evaluations `[p(0), p(1), p(node_2)]` of a degree-2 product round from the sums
+/// `c0 = sum w0 m0`, `c1 = sum w1 m1`, `c2 = sum (w0 + w1)(m0 + m1)` over the pairs.
+fn linear_round_evals(c0: BinExt, c1: BinExt, c2: BinExt) -> Vec<BinExt> {
+    let x2 = <BinExt as dsig_field::Field>::domain_node(2);
+    let p2 = c0 ^ ((c0 ^ c1 ^ c2) * x2) ^ (c2 * x2.square());
+    vec![c0, c1, p2]
+}
+
+/// The masked sumcheck witness of `sum_x W(x) m(x)` for a public `W` with few nonzero entries
+/// (the fixed bits, claims and `MacLink` forms) and the committed table bits `m`.
+///
+/// Every round's terms vanish off the support of `W`, so while that support is small the prover
+/// keeps `W` sparse and evaluates the bound `m_k(j) = sum_x eq(r_<k, x) m(j 2^k + x)` only at the
+/// support's pairs, straight from the packed bits. Once that would cost more than one pass over
+/// the bits it folds all of `m` to the current round in one pass and finishes densely.
 struct LinearProdOracle {
-    w: Vec<BinExt>,
-    m: Vec<BinExt>,
+    /// The table bits, packed (`2^n` bits: the data half, then the blinding half).
+    bits: Vec<u64>,
+    /// Variables of the table.
+    n: usize,
+    /// `eq(r_0..r_{k-1}, x)` for the `k` rounds bound so far, `x` the low `k` bits.
+    eq: Vec<BinExt>,
+    phase: LinearPhase,
+}
+
+enum LinearPhase {
+    /// Nonzero `(j, W_k(j))`, sorted by `j`.
+    Sparse(Vec<(usize, BinExt)>),
+    /// `W_k` and `m_k` in full.
+    Dense { w: Vec<BinExt>, m: Vec<BinExt> },
+}
+
+impl LinearProdOracle {
+    fn new(bits: Vec<u64>, n: usize, w: Vec<(usize, BinExt)>) -> Self {
+        debug_assert!(bits.len() << 6 >= 1 << n && w.windows(2).all(|p| p[0].0 < p[1].0));
+        Self { bits, n, eq: vec![BinExt::ONE], phase: LinearPhase::Sparse(w) }
+    }
+
+    fn bound_vars(&self) -> usize {
+        self.eq.len().trailing_zeros() as usize
+    }
+
+    /// `m_k(j)` for the `k` rounds bound so far.
+    fn folded_bit(&self, j: usize) -> BinExt {
+        let k = self.bound_vars();
+        let base = j << k;
+        let mut acc = BinExt::ZERO;
+        if k < 6 {
+            let mut word = (self.bits[base >> 6] >> (base & 63)) & ((1u64 << (1 << k)) - 1);
+            while word != 0 {
+                acc ^= self.eq[word.trailing_zeros() as usize];
+                word &= word - 1;
+            }
+        } else {
+            for (wi, &word) in self.bits[base >> 6..(base >> 6) + (1 << (k - 6))].iter().enumerate() {
+                let mut word = word;
+                while word != 0 {
+                    acc ^= self.eq[(wi << 6) | word.trailing_zeros() as usize];
+                    word &= word - 1;
+                }
+            }
+        }
+        acc
+    }
+
+    /// The final value `m~(r)` after every round.
+    fn value(&self) -> BinExt {
+        match &self.phase {
+            LinearPhase::Dense { m, .. } => m[0],
+            LinearPhase::Sparse(_) => self.folded_bit(0),
+        }
+    }
+
+    /// Switch to the dense phase when the sparse round would read more bits than the table has.
+    fn densify_if_cheaper(&mut self) {
+        let LinearPhase::Sparse(w) = &self.phase else { return };
+        let k = self.bound_vars();
+        let mut pairs = 0usize;
+        let mut last = usize::MAX;
+        for &(j, _) in w {
+            if j >> 1 != last {
+                pairs += 1;
+                last = j >> 1;
+            }
+        }
+        if (pairs << (k + 1)) < (1usize << self.n) {
+            return;
+        }
+        let len = 1usize << (self.n - k);
+        let mut dense_w = vec![BinExt::ZERO; len];
+        for &(j, wt) in w {
+            dense_w[j] = wt;
+        }
+        let m = dsig_field::par::map_range(len, 256, |j| self.folded_bit(j));
+        self.phase = LinearPhase::Dense { w: dense_w, m };
+    }
 }
 
 impl RoundOracle for LinearProdOracle {
     fn round_evals(&mut self, degree: usize) -> Vec<BinExt> {
         debug_assert_eq!(degree, 2);
-        let mut c0 = BinExt::ZERO;
-        let mut c1 = BinExt::ZERO;
-        let mut c2 = BinExt::ZERO;
-        for (wp, mp) in self.w.chunks_exact(2).zip(self.m.chunks_exact(2)) {
-            let (w0, w1) = (wp[0], wp[1]);
-            let (m0, m1) = (mp[0], mp[1]);
-            c0 ^= w0 * m0;
-            c1 ^= w1 * m1;
-            let dw = w0 ^ w1;
-            let dm = m0 ^ m1;
-            c2 ^= dw * dm;
+        self.densify_if_cheaper();
+        let (mut c0, mut c1, mut c2) = (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO);
+        match &self.phase {
+            LinearPhase::Dense { w, m } => {
+                for (wp, mp) in w.chunks_exact(2).zip(m.chunks_exact(2)) {
+                    let (w0, w1) = (wp[0], wp[1]);
+                    let (m0, m1) = (mp[0], mp[1]);
+                    c0 ^= w0 * m0;
+                    c1 ^= w1 * m1;
+                    c2 ^= (w0 ^ w1) * (m0 ^ m1);
+                }
+            }
+            LinearPhase::Sparse(w) => {
+                let mut i = 0;
+                while i < w.len() {
+                    let pair = w[i].0 >> 1;
+                    let (mut w0, mut w1) = (BinExt::ZERO, BinExt::ZERO);
+                    while i < w.len() && w[i].0 >> 1 == pair {
+                        if w[i].0 & 1 == 0 { w0 = w[i].1 } else { w1 = w[i].1 }
+                        i += 1;
+                    }
+                    let (m0, m1) = (self.folded_bit(2 * pair), self.folded_bit(2 * pair + 1));
+                    c0 ^= w0 * m0;
+                    c1 ^= w1 * m1;
+                    c2 ^= (w0 ^ w1) * (m0 ^ m1);
+                }
+            }
         }
-        let x2 = <BinExt as dsig_field::Field>::domain_node(2);
-        let p2 = c0 ^ ((c0 ^ c1 ^ c2) * x2) ^ (c2 * x2.square());
-        vec![c0, c1, p2]
+        linear_round_evals(c0, c1, c2)
     }
 
     fn bind(&mut self, r: BinExt) {
-        self.w = self.w.chunks_exact(2).map(|p| p[0] ^ r * (p[0] ^ p[1])).collect();
-        self.m = self.m.chunks_exact(2).map(|p| p[0] ^ r * (p[0] ^ p[1])).collect();
+        match &mut self.phase {
+            LinearPhase::Dense { w, m } => {
+                *w = w.chunks_exact(2).map(|p| p[0] ^ r * (p[0] ^ p[1])).collect();
+                *m = m.chunks_exact(2).map(|p| p[0] ^ r * (p[0] ^ p[1])).collect();
+            }
+            LinearPhase::Sparse(w) => {
+                let mut out: Vec<(usize, BinExt)> = Vec::with_capacity(w.len());
+                let mut i = 0;
+                while i < w.len() {
+                    let pair = w[i].0 >> 1;
+                    let (mut w0, mut w1) = (BinExt::ZERO, BinExt::ZERO);
+                    while i < w.len() && w[i].0 >> 1 == pair {
+                        if w[i].0 & 1 == 0 { w0 = w[i].1 } else { w1 = w[i].1 }
+                        i += 1;
+                    }
+                    let folded = w0 ^ r * (w0 ^ w1);
+                    if folded != BinExt::ZERO {
+                        out.push((pair, folded));
+                    }
+                }
+                *w = out;
+                let not_r = BinExt::ONE ^ r;
+                let mut eq = Vec::with_capacity(2 * self.eq.len());
+                eq.extend(self.eq.iter().map(|&e| e * not_r));
+                eq.extend(self.eq.iter().map(|&e| e * r));
+                self.eq = eq;
+            }
+        }
     }
 }
 
@@ -261,18 +394,18 @@ impl ZkCoProver for PasskeyLinearCo {
         let [mask] = masks else { return Err(LinearCoError::Shape) };
         let (pos_w, target) = self.sparse_weights(t);
 
-        let len = 1usize << n;
-        let mut w = vec![BinExt::ZERO; len];
-        for (&pos, &wt) in &pos_w {
-            if pos >= (1usize << table.layout.bit_vars()) {
-                return Err(LinearCoError::Shape);
-            }
-            w[pos] = wt;
+        let half = 1usize << table.layout.bit_vars();
+        if pos_w.keys().next_back().is_some_and(|&pos| pos >= half) {
+            return Err(LinearCoError::Shape);
         }
-        let m: Vec<BinExt> = (0..len).map(|x| BinExt::from_bit(table.bit(x))).collect();
-        let mut oracle = LinearProdOracle { w, m };
+        let w: Vec<(usize, BinExt)> = pos_w.into_iter().filter(|&(_, wt)| wt != BinExt::ZERO).collect();
+        let mut bits = vec![0u64; (1usize << n).div_ceil(64)];
+        bits[..table.data_words.len()].copy_from_slice(table.data_words);
+        let blind = table.blind_prefix.len().min(bits.len() - half / 64);
+        bits[half / 64..half / 64 + blind].copy_from_slice(&table.blind_prefix[..blind]);
+        let mut oracle = LinearProdOracle::new(bits, n, w);
         let (sumcheck, rho) = zk_sumcheck::prove(target, &mut oracle, &vec![2; n], mask, LINEAR_CO_ROUND, t);
-        let value = oracle.m[0];
+        let value = oracle.value();
         t.absorb_ext(LINEAR_CO_VALUE, &[value]);
         let queries = vec![MaskQueries { point: rho.clone(), evals: sumcheck.mask_evals.clone() }];
         let claim = ZkClaim { point: rho, value, blind: Blinding::Table };
@@ -644,8 +777,8 @@ pub struct ZkPasskeySystem {
 impl ZkPasskeySystem {
     fn from_vole_and_claims(vole: VoleSystem, claims: Vec<(Lin, bool)>) -> Result<Self, PasskeyError> {
         let c = vole.circuit();
-        let mut rows = Vec::with_capacity(c.rows().len() + claims.len());
-        rows.extend_from_slice(c.rows());
+        let mut rows = dsig_field::par::map_range(c.rows().len(), 1 << 12, |k| c.rows()[k].clone());
+        rows.reserve_exact(claims.len());
         let base_wires = c.wires();
         for (k, (l, _)) in claims.iter().enumerate() {
             rows.push(Row {
@@ -702,6 +835,33 @@ impl ZkPasskeySystem {
     /// Underlying binary VOLE system.
     pub fn vole(&self) -> &VoleSystem {
         &self.vole
+    }
+
+    /// Run `f` while another thread computes the spine circuit's transcript digest, which the
+    /// binary spine absorbs only after the witness and both commitments.
+    fn with_spine_digest<R>(&self, f: impl FnOnce() -> R) -> R {
+        if dsig_field::par::threads() <= 1 {
+            return f();
+        }
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                self.spine_circuit.digest();
+            });
+            f()
+        })
+    }
+
+    /// The spine assignment from the binary half's evaluated assignment `w_base`: the spine's rows
+    /// are the binary half's followed by one claim row each.
+    fn spine_witness(&self, mut w_base: Vec<bool>) -> Vec<bool> {
+        let base_rows = self.vole.circuit().rows().len();
+        assert_eq!(w_base.len(), self.vole.circuit().wires(), "an evaluated binary-half assignment");
+        w_base.reserve(self.spine_claim_count);
+        for r in &self.spine_circuit.rows()[base_rows..] {
+            let v = (r.a.eval(&w_base) & r.b.eval(&w_base)) ^ r.c.eval(&w_base);
+            w_base.push(v);
+        }
+        w_base
     }
 
     /// Extract the 768 interface bits `(qx, qy, e)` directly from an assertion.
@@ -794,7 +954,7 @@ impl ZkPasskeySystem {
         build_lin: impl FnOnce(&XorAndZkCo<'_>, [u8; 40], [u128; mac::REPS]) -> Result<PasskeyLinearCo, PasskeyError>,
     ) -> Result<ZkSpinePasskeyProof, PasskeyError> {
         let (qx, qy, e) = Self::interface_inputs(assertion)?;
-        let w_spine = self.spine_circuit.eval(&w_base[..self.vole.circuit().inputs()]);
+        let w_spine = self.spine_witness(w_base);
         let co = XorAndZkCo::new(&self.spine_layout, "bin", &self.spine_circuit)
             .map_err(|err| PasskeyError::Prove(format!("XorAndZkCo: {err:?}")))?;
         let shapes = vec![
@@ -983,11 +1143,13 @@ impl ZkPasskeySystem {
             return Err(PasskeyError::Prove("use prove_pool_spine_with_profile for anonymous-pool system".into()));
         }
         self.vole.check_statement(stmt)?;
-        let (bin_rng, p256_rng, masks) = Self::split_prover_seeds(seed);
-        let w_base = self.vole.witness_masked(stmt, assertion, *masks)?;
-        let stmt_bytes = passkey_statement_bytes(stmt);
-        self.prove_spine_core(assertion, w_base, stmt_bytes, profile, bin_rng, p256_rng, masks, |co, ch, macs| {
-            self.build_linear_co(stmt, co, ch, macs)
+        self.with_spine_digest(|| {
+            let (bin_rng, p256_rng, masks) = Self::split_prover_seeds(seed);
+            let w_base = self.vole.witness_masked(stmt, assertion, *masks)?;
+            let stmt_bytes = passkey_statement_bytes(stmt);
+            self.prove_spine_core(assertion, w_base, stmt_bytes, profile, bin_rng, p256_rng, masks, |co, ch, macs| {
+                self.build_linear_co(stmt, co, ch, macs)
+            })
         })
     }
 
@@ -1015,8 +1177,10 @@ impl ZkPasskeySystem {
         }
         self.vole.check_statement(stmt)?;
         let stmt_bytes = passkey_statement_bytes(stmt);
-        self.verify_spine_core(stmt_bytes, profile, proof, |co, ch, macs| {
-            self.build_linear_co(stmt, co, ch, macs)
+        self.with_spine_digest(|| {
+            self.verify_spine_core(stmt_bytes, profile, proof, |co, ch, macs| {
+                self.build_linear_co(stmt, co, ch, macs)
+            })
         })
     }
 
@@ -1045,16 +1209,18 @@ impl ZkPasskeySystem {
         seed: [u8; 32],
     ) -> Result<ZkSpinePasskeyProof, PasskeyError> {
         self.vole.check_pool_statement(stmt, pool_stmt)?;
-        let (bin_rng, p256_rng, masks) = Self::split_prover_seeds(seed);
-        let w_base = self.vole.witness_pool_masked(stmt, pool_stmt, assertion, pool_witness, *masks)?;
-        if !self.vole.holds_pool(stmt, pool_stmt, &w_base) {
-            return Err(PasskeyError::Witness(
-                "anonymous-pool witness does not satisfy statement (wrong nk, Merkle path, chan_nym, nullifier, or assertion)".into(),
-            ));
-        }
-        let stmt_bytes = passkey_pool_statement_bytes(stmt, pool_stmt);
-        self.prove_spine_core(assertion, w_base, stmt_bytes, profile, bin_rng, p256_rng, masks, |co, ch, macs| {
-            self.build_linear_co_pool(stmt, pool_stmt, co, ch, macs)
+        self.with_spine_digest(|| {
+            let (bin_rng, p256_rng, masks) = Self::split_prover_seeds(seed);
+            let w_base = self.vole.witness_pool_masked(stmt, pool_stmt, assertion, pool_witness, *masks)?;
+            if !self.vole.pool_instance_holds(stmt, pool_stmt, &w_base) {
+                return Err(PasskeyError::Witness(
+                    "anonymous-pool witness does not satisfy statement (wrong nk, Merkle path, chan_nym, nullifier, or assertion)".into(),
+                ));
+            }
+            let stmt_bytes = passkey_pool_statement_bytes(stmt, pool_stmt);
+            self.prove_spine_core(assertion, w_base, stmt_bytes, profile, bin_rng, p256_rng, masks, |co, ch, macs| {
+                self.build_linear_co_pool(stmt, pool_stmt, co, ch, macs)
+            })
         })
     }
 
@@ -1079,8 +1245,10 @@ impl ZkPasskeySystem {
     ) -> Result<(), PasskeyError> {
         self.vole.check_pool_statement(stmt, pool_stmt)?;
         let stmt_bytes = passkey_pool_statement_bytes(stmt, pool_stmt);
-        self.verify_spine_core(stmt_bytes, profile, proof, |co, ch, macs| {
-            self.build_linear_co_pool(stmt, pool_stmt, co, ch, macs)
+        self.with_spine_digest(|| {
+            self.verify_spine_core(stmt_bytes, profile, proof, |co, ch, macs| {
+                self.build_linear_co_pool(stmt, pool_stmt, co, ch, macs)
+            })
         })
     }
 

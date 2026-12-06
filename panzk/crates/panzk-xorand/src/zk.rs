@@ -55,10 +55,6 @@ pub const BLIND_VARS: usize = 9;
 /// Degree of the outer zero-check's summand `eq L (a b + c)` in each variable.
 const OUTER_DEGREE: usize = 4;
 
-fn ext(b: bool) -> BinExt {
-    BinExt::from_bit(b)
-}
-
 /// The shape of the zero-knowledge circuit: row and wire indices of the blinding parts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZkShape {
@@ -120,17 +116,150 @@ impl XorAndZkProof {
     }
 }
 
+/// Bit `i` of a packed bit vector.
+#[inline(always)]
+fn bit(words: &[u64], i: usize) -> bool {
+    (words[i >> 6] >> (i & 63)) & 1 == 1
+}
+
+/// `l(m)` on packed bits.
+#[inline]
+fn eval_packed(l: &Lin, m: &[u64]) -> bool {
+    l.ws.iter().fold(l.c, |acc, &i| acc ^ bit(m, i as usize))
+}
+
+/// Fold packed bits at `r` exactly as `dsig_field::poly::fold` folds their lift: pair `(b0, b1)`
+/// becomes `b0 + r (b1 - b0)`, one of `0, 1, r, 1 + r`.
+fn fold_bits(words: &[u64], pairs: usize, r: BinExt) -> Vec<BinExt> {
+    let vals = [BinExt::ZERO, BinExt::ONE + r, r, BinExt::ONE];
+    dsig_field::par::map_range(pairs, 1 << 13, |j| {
+        let two = (words[j >> 5] >> (2 * (j & 31))) & 3;
+        vals[two as usize]
+    })
+}
+
 /// A masked sumcheck's witness: tables and the summand, with the running claim for node 1.
+/// Its first round may come from [`BitRound`], whose tables are bits.
 struct Oracle<'f> {
+    first: Option<BitRound>,
     tables: Vec<Vec<BinExt>>,
     claim: BinExt,
     f: &'f (dyn Fn(&[BinExt]) -> BinExt + Sync),
     last: Vec<BinExt>,
 }
 
+/// The first round of a sumcheck whose tables are one field table `field` followed by at most
+/// four tables of bits, each packed (`2^vars` bits). Its message has a closed form: along a pair, a lifted bit
+/// is a polynomial in `X` with `GF(2)` coefficients, so the summand is `(e0 + X d) g(X)` with `g`
+/// in `GF(2)[X]`, and the round sums only add field elements.
+struct BitRound {
+    field: Vec<BinExt>,
+    bits: Vec<Vec<u64>>,
+    /// `g` for the pair's bits, by the index `sum_t (b0_t + 2 b1_t) 4^t`, as a coefficient mask.
+    g: Vec<u8>,
+}
+
+impl BitRound {
+    /// `[sum e0 [g_k], sum d [g_k]]` for `k = 0..4` over all pairs.
+    fn sums(&self) -> [BinExt; 8] {
+        let pairs = self.field.len() / 2;
+        let tables = self.bits.len();
+        dsig_field::par::fold_range(
+            pairs.div_ceil(32),
+            64,
+            || [BinExt::ZERO; 8],
+            |mut acc, w| {
+                let lo = 32 * w;
+                let hi = (lo + 32).min(pairs);
+                let mut words = [0u64; 4];
+                for (t, b) in self.bits.iter().enumerate() {
+                    words[t] = b[w];
+                }
+                for j in lo..hi {
+                    let sh = 2 * (j - lo);
+                    let mut idx = 0usize;
+                    for t in (0..tables).rev() {
+                        idx = (idx << 2) | ((words[t] >> sh) & 3) as usize;
+                    }
+                    let g = self.g[idx];
+                    if g == 0 {
+                        continue;
+                    }
+                    let e0 = self.field[2 * j];
+                    let d = e0 + self.field[2 * j + 1];
+                    let mut gm = g;
+                    while gm != 0 {
+                        let k = gm.trailing_zeros() as usize;
+                        acc[k] += e0;
+                        acc[4 + k] += d;
+                        gm &= gm - 1;
+                    }
+                }
+                acc
+            },
+            |mut a, b| {
+                for (x, y) in a.iter_mut().zip(b) {
+                    *x += y;
+                }
+                a
+            },
+        )
+    }
+
+    /// The round evaluations at nodes `0, 2, .., degree` (node 1 left to the claim).
+    fn message(&self, degree: usize) -> Vec<BinExt> {
+        let s = self.sums();
+        let mut msg = Vec::with_capacity(degree);
+        for x in core::iter::once(0).chain(2..=degree as u64) {
+            let n = <BinExt as dsig_field::Field>::domain_node(x);
+            let mut pow = BinExt::ONE;
+            let mut v = BinExt::ZERO;
+            for k in 0..4 {
+                v += pow * s[k];
+                pow *= n;
+                v += pow * s[4 + k];
+            }
+            msg.push(v);
+        }
+        msg
+    }
+
+    /// The tables bound at `r`, lifted.
+    fn bind(self, r: BinExt) -> Vec<Vec<BinExt>> {
+        let pairs = self.field.len() / 2;
+        let mut out = vec![dsig_field::poly::fold(&self.field, r)];
+        out.extend(self.bits.iter().map(|b| fold_bits(b, pairs, r)));
+        out
+    }
+}
+
+/// The `GF(2)[X]` coefficient mask of `g` on every index of [`BitRound::g`], from the lifted bits
+/// `b(X) = b0 + X (b0 + b1)` of `tables` bit tables.
+fn bit_round_table(tables: usize, g: impl Fn(&[u8]) -> u8) -> Vec<u8> {
+    (0..1usize << (2 * tables))
+        .map(|idx| {
+            let polys: Vec<u8> = (0..tables)
+                .map(|t| {
+                    let (b0, b1) = ((idx >> (2 * t)) & 1, (idx >> (2 * t + 1)) & 1);
+                    (b0 | ((b0 ^ b1) << 1)) as u8
+                })
+                .collect();
+            g(&polys)
+        })
+        .collect()
+}
+
+/// Product of two `GF(2)[X]` polynomials as coefficient masks.
+fn poly2_mul(a: u8, b: u8) -> u8 {
+    (0..8).filter(|&i| (a >> i) & 1 == 1).fold(0, |acc, i| acc ^ (b << i))
+}
+
 impl zk_sumcheck::RoundOracle for Oracle<'_> {
     fn round_evals(&mut self, degree: usize) -> Vec<BinExt> {
-        let msg = dsig_field::sumcheck::multivariate_message(&self.tables, degree, &|v: &[BinExt]| (self.f)(v));
+        let msg = match &self.first {
+            Some(first) => first.message(degree),
+            None => dsig_field::sumcheck::multivariate_message(&self.tables, degree, &|v: &[BinExt]| (self.f)(v)),
+        };
         let mut full = vec![msg[0], self.claim + msg[0]];
         full.extend_from_slice(&msg[1..]);
         self.last = full.clone();
@@ -139,7 +268,10 @@ impl zk_sumcheck::RoundOracle for Oracle<'_> {
 
     fn bind(&mut self, r: BinExt) {
         self.claim = dsig_field::poly::interpolate_at(&self.last, r);
-        dsig_field::sumcheck::bind(&mut self.tables, r);
+        match self.first.take() {
+            Some(first) => self.tables = first.bind(r),
+            None => dsig_field::sumcheck::bind(&mut self.tables, r),
+        }
     }
 }
 
@@ -218,23 +350,52 @@ impl<'a> XorAndZkCo<'a> {
         })
     }
 
-    /// The inner weights `W` on the segment, the blinding rows included.
+    /// The inner weights `W` on the segment, the blinding rows included:
+    /// `W = W_a + gamma (W_b + gamma W_c)` with `W_s(x) = sum_k eq(rho, k) [x in S_k]` (`[x = out_k]`
+    /// joining `C_k`), each a sum of table entries alone. Workers own disjoint wire ranges, so the
+    /// scatter needs no shared writes; a row reads only wires below its output, so a range starting
+    /// at `lo` skips every row whose output is at most `lo`. Every worker rescans the forms, so a
+    /// few ranges (each a cache-sized accumulator) beat one per thread.
     fn weights(&self, e: &[BinExt], gamma: BinExt) -> Vec<BinExt> {
-        let g2 = gamma * gamma;
-        let mut w = vec![BinExt::ZERO; 1 << self.shape.vars];
-        let add = |w: &mut [BinExt], l: &Lin, c: BinExt| l.ws.iter().for_each(|&i| w[i as usize] += c);
-        for (r, &ek) in self.circuit.rows.iter().zip(e) {
-            add(&mut w, &r.a, ek);
-            add(&mut w, &r.b, gamma * ek);
-            add(&mut w, &r.c, g2 * ek);
-            w[r.out as usize] += g2 * ek;
+        const WEIGHT_RANGES: usize = 8;
+        let used = self.shape.r(3, 0);
+        let inputs = self.circuit.inputs;
+        let ranges = dsig_field::par::threads().clamp(1, WEIGHT_RANGES);
+        let span = used.div_ceil(ranges);
+        let parts: Vec<Vec<BinExt>> = dsig_field::par::map_range(ranges, 1, |p| {
+            let (lo, hi) = (p * span, ((p + 1) * span).min(used));
+            let mut acc = vec![[BinExt::ZERO; 3]; hi - lo];
+            let first = lo.saturating_sub(inputs).min(self.circuit.rows.len());
+            for (r, &ek) in self.circuit.rows[first..].iter().zip(&e[first..]) {
+                for (slot, l) in [&r.a, &r.b, &r.c].into_iter().enumerate() {
+                    for &i in &l.ws {
+                        let i = i as usize;
+                        if (lo..hi).contains(&i) {
+                            acc[i - lo][slot] += ek;
+                        }
+                    }
+                }
+                let out = r.out as usize;
+                if (lo..hi).contains(&out) {
+                    acc[out - lo][2] += ek;
+                }
+            }
+            for j in 0..1usize << BLIND_VARS {
+                let ek = e[self.shape.r0 + j];
+                for slot in 0..3 {
+                    let i = self.shape.r(slot, j);
+                    if (lo..hi).contains(&i) {
+                        acc[i - lo][slot] += ek;
+                    }
+                }
+            }
+            acc.into_iter().map(|[wa, wb, wc]| wa + gamma * (wb + gamma * wc)).collect()
+        });
+        let mut w = Vec::with_capacity(1 << self.shape.vars);
+        for part in parts {
+            w.extend(part);
         }
-        for j in 0..1usize << BLIND_VARS {
-            let ek = e[self.shape.r0 + j];
-            w[self.shape.r(0, j)] += ek;
-            w[self.shape.r(1, j)] += gamma * ek;
-            w[self.shape.r(2, j)] += g2 * ek;
-        }
+        w.resize(1 << self.shape.vars, BinExt::ZERO);
         w
     }
 
@@ -261,6 +422,50 @@ impl<'a> XorAndZkCo<'a> {
         point.push(BinExt::ZERO);
         let top = self.shape.vars - 1;
         ZkClaim { point, value, blind: Blinding::Segment { coord: top, span: 0..top } }
+    }
+
+    /// The segment's bits, packed (`2^vars` bits).
+    fn segment_words(&self, table: &ZkBits<'_>) -> Vec<u64> {
+        let len = 1usize << self.shape.vars;
+        let p0 = self.position(table.layout, 0);
+        if p0 % 64 == 0 && len % 64 == 0 && p0 + len <= 1 << table.layout.bit_vars() {
+            return table.data_words[p0 / 64..(p0 + len) / 64].to_vec();
+        }
+        let mut words = vec![0u64; len.div_ceil(64)];
+        for i in 0..len {
+            words[i / 64] |= (table.bit(self.position(table.layout, i)) as u64) << (i % 64);
+        }
+        words
+    }
+
+    /// [`Self::row_vectors`] packed, from packed segment bits.
+    fn packed_row_vectors(&self, m: &[u64]) -> [Vec<u64>; 3] {
+        let size = 1usize << self.shape.row_vars;
+        let rows = &self.circuit.rows;
+        let words = dsig_field::par::map_range(size.div_ceil(64), 16, |w| {
+            let (mut a, mut b, mut c) = (0u64, 0u64, 0u64);
+            for k in 64 * w..(64 * w + 64).min(rows.len()) {
+                let r = &rows[k];
+                let sh = k - 64 * w;
+                a |= (eval_packed(&r.a, m) as u64) << sh;
+                b |= (eval_packed(&r.b, m) as u64) << sh;
+                c |= ((eval_packed(&r.c, m) ^ bit(m, r.out as usize)) as u64) << sh;
+            }
+            (a, b, c)
+        });
+        let mut out = [Vec::with_capacity(words.len()), Vec::with_capacity(words.len()), Vec::with_capacity(words.len())];
+        for (a, b, c) in words {
+            out[0].push(a);
+            out[1].push(b);
+            out[2].push(c);
+        }
+        for j in 0..1usize << BLIND_VARS {
+            let k = self.shape.r0 + j;
+            for (which, v) in out.iter_mut().enumerate() {
+                v[k / 64] |= (bit(m, self.shape.r(which, j)) as u64) << (k % 64);
+            }
+        }
+        out
     }
 
     /// The row vectors `a, b, c` on the segment bits `m`, blinding rows included.
@@ -299,13 +504,18 @@ impl ZkCoProver for XorAndZkCo<'_> {
     ) -> Result<ZkProved<XorAndZkProof>, XorAndError> {
         let tau = self.bind(table.layout, t)?;
         let [outer_mask, inner_mask] = masks else { return Err(XorAndError::ProofShape) };
-        let m: Vec<bool> = (0..1usize << self.shape.vars).map(|i| table.bit(self.position(table.layout, i))).collect();
-        let [a, b, c] = self.row_vectors(&m);
+        let m = self.segment_words(table);
+        let [a, b, c] = self.packed_row_vectors(&m);
         let size = 1usize << self.shape.row_vars;
-        let live: Vec<BinExt> = (0..size).map(|k| ext(k < self.circuit.rows.len())).collect();
-        let lift = |v: Vec<bool>| v.into_iter().map(ext).collect::<Vec<_>>();
+        let mut live = vec![0u64; size.div_ceil(64)];
+        for k in 0..self.circuit.rows.len() {
+            live[k / 64] |= 1 << (k % 64);
+        }
         let f_outer = |v: &[BinExt]| v[0] * v[1] * (v[2] * v[3] + v[4]);
-        let mut oracle = Oracle { tables: vec![eq_table(&tau), live, lift(a), lift(b), lift(c)], claim: BinExt::ZERO, f: &f_outer, last: Vec::new() };
+        // Summand `eq L (a b + c)`; bit tables `L, a, b, c`.
+        let g_outer = bit_round_table(4, |p| poly2_mul(p[0], poly2_mul(p[1], p[2]) ^ p[3]));
+        let first = BitRound { field: eq_table(&tau), bits: vec![live, a, b, c], g: g_outer };
+        let mut oracle = Oracle { first: Some(first), tables: Vec::new(), claim: BinExt::ZERO, f: &f_outer, last: Vec::new() };
         let degrees = self.degrees();
         let (outer, rho) = zk_sumcheck::prove(BinExt::ZERO, &mut oracle, &degrees[0], outer_mask, LABEL_OUTER, t);
         if !rows_hide(&rho) {
@@ -317,7 +527,9 @@ impl ZkCoProver for XorAndZkCo<'_> {
         let e = eq_table(&rho);
         let target = finals[0] + gamma * (finals[1] + gamma * finals[2]) + self.constants(&e, gamma);
         let f_inner = |v: &[BinExt]| v[0] * v[1];
-        let mut oracle2 = Oracle { tables: vec![self.weights(&e, gamma), lift(m)], claim: target, f: &f_inner, last: Vec::new() };
+        // Summand `W m`; bit table `m`.
+        let first = BitRound { field: self.weights(&e, gamma), bits: vec![m], g: bit_round_table(1, |p| p[0]) };
+        let mut oracle2 = Oracle { first: Some(first), tables: Vec::new(), claim: target, f: &f_inner, last: Vec::new() };
         let (inner, rho2) = zk_sumcheck::prove(target, &mut oracle2, &degrees[1], inner_mask, LABEL_INNER, t);
         let value = oracle2.tables[1][0];
         t.absorb_ext(LABEL_VALUE, &[value]);

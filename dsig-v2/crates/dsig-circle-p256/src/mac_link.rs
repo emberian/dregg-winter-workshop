@@ -11,7 +11,9 @@ use dsig_field::keccak::{DOMAIN_IDEAL_ORACLE, turboshake256};
 use dsig_field::rng::XofRng;
 use dsig_field::Transcript;
 
-use crate::circle::{eq_eval, eq_table, fold_scalar_step};
+use dsig_field::par;
+
+use crate::circle::{PAR_MIN_PAIRS, eq_eval, eq_table, fold_scalar_step};
 use crate::fp256::{CircleScalar, Fp256};
 
 pub const SHARED_BITS: usize = 768;
@@ -137,22 +139,49 @@ fn eval_t6_table(x_bits: &[Fp256; SHARED_BITS]) -> Vec<[Fp256; 64]> {
     out
 }
 
-/// Evaluate univariate polynomial of degree `d` given values `vals[0..=d]` at `r`.
+/// Largest interpolation degree supported by [`interp_at`].
+const MAX_INTERP_DEG: usize = 15;
+
+/// `INV_FACT[k] = (k!)^{-1}` for `k <= MAX_INTERP_DEG`, evaluated at compile time.
+const INV_FACT: [Fp256; MAX_INTERP_DEG + 1] = {
+    let mut fact = Fp256::ONE;
+    let mut k = 1;
+    while k <= MAX_INTERP_DEG {
+        fact = fact.mul_const(Fp256::from_u64(k as u64));
+        k += 1;
+    }
+    let mut out = [Fp256::ZERO; MAX_INTERP_DEG + 1];
+    out[MAX_INTERP_DEG] = fact.inverse();
+    let mut k = MAX_INTERP_DEG;
+    while k > 0 {
+        out[k - 1] = out[k].mul_const(Fp256::from_u64(k as u64));
+        k -= 1;
+    }
+    out
+};
+
+/// Evaluate the degree-`d` polynomial with values `vals[0..=d]` on the nodes `0..=d` at `r`
+/// (Lagrange form with weights `(-1)^(d-i) / (i! (d-i)!)` and prefix/suffix products of `r - j`).
 fn interp_at<S: CircleScalar>(vals: &[S], r: S) -> S {
     let d = vals.len() - 1;
-    let nodes: Vec<S> = (0..=d).map(|i| S::from_base(Fp256::from_u64(i as u64))).collect();
+    assert!(d <= MAX_INTERP_DEG, "interpolation degree {d} exceeds {MAX_INTERP_DEG}");
+    let diffs: Vec<S> = (0..=d).map(|j| r - S::from_base(Fp256::from_u64(j as u64))).collect();
+    // suffix[i] = prod_{j > i} (r - j)
+    let mut suffix = vec![S::ONE; d + 1];
+    for i in (0..d).rev() {
+        suffix[i] = suffix[i + 1] * diffs[i + 1];
+    }
+    let mut prefix = S::ONE;
     let mut acc = S::ZERO;
     for i in 0..=d {
-        let mut num = S::ONE;
-        let mut den = Fp256::ONE;
-        for j in 0..=d {
-            if i == j {
-                continue;
-            }
-            num *= r - nodes[j];
-            den *= Fp256::from_u64(i as u64) - Fp256::from_u64(j as u64);
+        let w = INV_FACT[i] * INV_FACT[d - i];
+        let term = (vals[i] * prefix * suffix[i]).mul_base(w);
+        if (d - i) % 2 == 1 {
+            acc -= term;
+        } else {
+            acc += term;
         }
-        acc += vals[i] * num.mul_base(den.inverse());
+        prefix *= diffs[i];
     }
     acc
 }
@@ -546,28 +575,43 @@ fn prove_prod_sumcheck<S: CircleScalar, const K: usize>(
 
         let pairs = w_tbl.len() / 2;
         if k + 1 < n {
-            for i in 0..pairs {
-                let (w0, w1) = (w_tbl[2 * i], w_tbl[2 * i + 1]);
-                let dw = w1 - w0;
-                let mut c0 = [S::ZERO; K];
-                let mut dc = [S::ZERO; K];
-                for j in 0..K {
-                    c0[j] = cols[j][2 * i];
-                    dc[j] = cols[j][2 * i + 1] - c0[j];
-                }
-                let mut wx = w0;
-                let mut cx = c0;
-                for pt in 0..=d {
-                    let mut prod = wx;
+            let sums = par::fold_range(
+                pairs,
+                PAR_MIN_PAIRS,
+                || vec![S::ZERO; d + 1],
+                |mut acc, i| {
+                    let (w0, w1) = (w_tbl[2 * i], w_tbl[2 * i + 1]);
+                    let dw = w1 - w0;
+                    let mut c0 = [S::ZERO; K];
+                    let mut dc = [S::ZERO; K];
                     for j in 0..K {
-                        prod *= cx[j];
+                        c0[j] = cols[j][2 * i];
+                        dc[j] = cols[j][2 * i + 1] - c0[j];
                     }
-                    evals[pt] += prod;
-                    wx += dw;
-                    for j in 0..K {
-                        cx[j] += dc[j];
+                    let mut wx = w0;
+                    let mut cx = c0;
+                    for slot in acc.iter_mut() {
+                        let mut prod = wx;
+                        for &c in &cx {
+                            prod *= c;
+                        }
+                        *slot += prod;
+                        wx += dw;
+                        for j in 0..K {
+                            cx[j] += dc[j];
+                        }
                     }
-                }
+                    acc
+                },
+                |mut a, b| {
+                    for (x, y) in a.iter_mut().zip(b) {
+                        *x += y;
+                    }
+                    a
+                },
+            );
+            for (e, s) in evals.iter_mut().zip(sums) {
+                *e += s;
             }
         } else {
             debug_assert_eq!(pairs, 1);
@@ -808,7 +852,7 @@ fn build_t6_weights<S: CircleScalar>(
 /// Build `l0_c~(r_leaf)` linear weights on `V_D`:
 /// `l0_c[m, c] = 1 - 2 * b_m` if `c == 0 && m < 384`, else `1`.
 fn build_l0c_weights<S: CircleScalar>(r_leaf: &[S], slots: MacLinkWitnessSlots) -> Vec<S> {
-    let eq_c0 = eq_table(&r_leaf[0..6])[0];
+    let eq_c0 = r_leaf[0..6].iter().fold(S::ONE, |acc, &r| acc * (S::ONE - r));
     let eq_m = eq_table(&r_leaf[6..15]);
     let mut w = vec![S::ZERO; slots.input_len];
     w[slots.one_wire] += S::ONE;
@@ -1412,6 +1456,29 @@ mod tests {
     use super::*;
     use crate::basefold::PAD_SLOTS;
     use crate::fp256::Fp256Ext2;
+
+    #[test]
+    fn interp_at_matches_naive_lagrange() {
+        let mut rng = XofRng::from_seed([0x45; 32]);
+        for d in [1usize, 2, 4, 7, 9, MAX_INTERP_DEG] {
+            let vals: Vec<Fp256Ext2> = (0..=d).map(|_| Fp256Ext2::sample_rng(&mut rng)).collect();
+            let node = |j: usize| Fp256Ext2::from_base(Fp256::from_u64(j as u64));
+            let mut points: Vec<Fp256Ext2> = (0..3).map(|_| Fp256Ext2::sample_rng(&mut rng)).collect();
+            points.extend((0..=d).map(node));
+            for r in points {
+                let mut want = Fp256Ext2::ZERO;
+                for i in 0..=d {
+                    let (mut num, mut den) = (Fp256Ext2::ONE, Fp256Ext2::ONE);
+                    for j in (0..=d).filter(|&j| j != i) {
+                        num *= r - node(j);
+                        den *= node(i) - node(j);
+                    }
+                    want += vals[i] * num * den.inverse();
+                }
+                assert_eq!(interp_at(&vals, r), want, "degree {d}");
+            }
+        }
+    }
 
     fn run_mac_link_test<S: CircleScalar>() {
         let mut rng = XofRng::from_seed([0x77; 32]);

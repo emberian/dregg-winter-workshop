@@ -12,7 +12,9 @@ use dsig_field::rng::XofRng;
 use dsig_field::Transcript;
 
 use crate::basefold::PAD_SLOTS;
-use crate::circle::{eq_eval, eq_table, fold_scalar_step};
+use dsig_field::par;
+
+use crate::circle::{PAR_MIN_PAIRS, eq_table, eq_table_scaled, fold_scalar_step};
 use crate::fp256::{CircleScalar, Fp256};
 
 /// Input-layer index holding the pinned constant `1` (just above the `1024` MDS pad slots).
@@ -282,7 +284,8 @@ fn eval_deg3<S: CircleScalar>(p0: S, p1: S, p2: S, p3: S, r: S) -> S {
     let two = one + one;
     let three = two + one;
     let inv2 = S::from_base(Fp256::INV2);
-    let inv6 = S::from_base(Fp256::from_u64(6).inverse());
+    const INV6: Fp256 = Fp256::from_u64(6).inverse();
+    let inv6 = S::from_base(INV6);
     // Lagrange basis at {0, 1, 2, 3}:
     // L0 = -(r-1)(r-2)(r-3)/6, L1 = r(r-2)(r-3)/2, L2 = -r(r-1)(r-3)/2, L3 = r(r-1)(r-2)/6
     let rm1 = r - one;
@@ -473,14 +476,8 @@ fn prove_phase<S: CircleScalar>(
     let mut challenges = Vec::with_capacity(n);
     let mut prefix_m = mask.m0;
 
-    // Precompute suffix sums `sum_{t > k} (c1[t] + c2[t] [+ c3])`
+    // Suffix sums `suffix_sums[k] = sum_{t > k} (c1[t] + c2[t]) (+ c3_last)`, `0` at `k = n - 1`.
     let mut suffix_sums = vec![S::ZERO; n];
-    let mut run = mask.c3_last.unwrap_or(S::ZERO);
-    for k in (0..n).rev() {
-        suffix_sums[k] = run;
-        run += mask.c1[k] + mask.c2[k];
-    }
-    // Wait: suffix_sums[k] needs `sum_{t > k} (c1[t] + c2[t]) + c3_last` (when k < n - 1), and 0 when k == n - 1!
     for k in (0..n).rev() {
         if k == n - 1 {
             suffix_sums[k] = S::ZERO;
@@ -525,15 +522,20 @@ fn prove_phase<S: CircleScalar>(
         let mut p3 = if k == n - 1 && rand_ab.is_some() { m_at(three) } else { S::ZERO };
 
         if k < n - 1 || rand_ab.is_none() {
-            for (fp, vp) in f_tbl.chunks_exact(2).zip(v_tbl.chunks_exact(2)) {
-                let (f0, f1) = (fp[0], fp[1]);
-                let (v0, v1) = (vp[0], vp[1]);
-                p0 += f0 * v0;
-                p1 += f1 * v1;
-                let f2 = f1 + f1 - f0;
-                let v2 = v1 + v1 - v0;
-                p2 += f2 * v2;
-            }
+            let (s0, s1, s2) = par::fold_range(
+                f_tbl.len() / 2,
+                PAR_MIN_PAIRS,
+                || (S::ZERO, S::ZERO, S::ZERO),
+                |(s0, s1, s2), i| {
+                    let (f0, f1) = (f_tbl[2 * i], f_tbl[2 * i + 1]);
+                    let (v0, v1) = (v_tbl[2 * i], v_tbl[2 * i + 1]);
+                    (s0 + f0 * v0, s1 + f1 * v1, s2 + (f1 + f1 - f0) * (v1 + v1 - v0))
+                },
+                |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2),
+            );
+            p0 += s0;
+            p1 += s1;
+            p2 += s2;
             if p0 + p1 != claim {
                 return Err(GkrError::Sumcheck);
             }
@@ -683,21 +685,14 @@ pub fn prove<S: CircleScalar>(
     let mut relations = Vec::with_capacity(3 * d);
 
     for (j, layer) in prog.layers.iter().enumerate() {
-        let has_rand_next = j + 1 < d;
         let v_next_base = &layer_vals[j + 1];
         let v_next: Vec<S> = v_next_base.iter().copied().map(S::from_base).collect();
 
         // Compute `w_g = alpha * eq(p, g) + beta * eq(q, g)`.
-        let mut w_g = eq_table(&cur_p);
-        if cur_alpha != S::ONE {
-            for x in &mut w_g {
-                *x *= cur_alpha;
-            }
-        }
+        let mut w_g = eq_table_scaled(&cur_p, cur_alpha);
         if let Some(ref q) = cur_q {
-            let eq_q = eq_table(q);
-            for (dst, &eqv) in w_g.iter_mut().zip(eq_q.iter()) {
-                *dst += cur_beta * eqv;
+            for (dst, eqv) in w_g.iter_mut().zip(eq_table_scaled(q, cur_beta)) {
+                *dst += eqv;
             }
         }
 
@@ -721,10 +716,12 @@ pub fn prove<S: CircleScalar>(
             (None, S::ZERO, S::ZERO, S::ZERO)
         };
 
+        // Per-entry gate weights `w_g[out] * c`, shared by phase 1, phase 2 and `c_uv`.
+        let wc: Vec<S> = layer.entries.iter().map(|e| w_g[e.out as usize].mul_base(e.coeff)).collect();
+
         // Phase 1: `A_j[u] = sum_{(g, u, v, c)} (w_g * c) * V_{j+1}[v]`.
         let mut a_tbl = vec![S::ZERO; layer.in_len()];
-        for e in &layer.entries {
-            let w = w_g[e.out as usize].mul_base(e.coeff);
+        for (e, &w) in layer.entries.iter().zip(&wc) {
             a_tbl[e.left as usize] += w.mul_base(v_next_base[e.right as usize]);
         }
 
@@ -749,16 +746,13 @@ pub fn prove<S: CircleScalar>(
         )?;
         S::absorb_slice(t, b"gkr/yu", &[y_u]);
 
-        // Phase 2: `B_j[v] = y_u * sum_{(g, u, v, c)} w_g * c * eq(u*, u)`.
+        // Phase 2: `B_j[v] = y_u * H_j[v]`, `H_j[v] = sum_{(g, u, v, c)} w_g * c * eq(u*, u)`.
         let eq_u = eq_table(&u_star);
-        let mut b_tbl = vec![S::ZERO; layer.in_len()];
-        for e in &layer.entries {
-            let term = w_g[e.out as usize].mul_base(e.coeff) * eq_u[e.left as usize];
-            b_tbl[e.right as usize] += term;
+        let mut h_tbl = vec![S::ZERO; layer.in_len()];
+        for (e, &w) in layer.entries.iter().zip(&wc) {
+            h_tbl[e.right as usize] += w * eq_u[e.left as usize];
         }
-        for x in &mut b_tbl {
-            *x *= y_u;
-        }
+        let b_tbl: Vec<S> = h_tbl.iter().map(|&h| h * y_u).collect();
 
         let m1_u = masks.phase1[j].eval(&u_star);
         let s2 = masks.phase2[j].hypercube_sum() - m1_u;
@@ -776,11 +770,12 @@ pub fn prove<S: CircleScalar>(
         )?;
         S::absorb_slice(t, b"gkr/yv", &[y_v]);
 
-        // Verifier-computable `c_uv = sum_{(g, u, v, c)} w_g * c * eq(u*, u) * eq(v*, v)`.
+        // Verifier-computable `c_uv = sum_{(g, u, v, c)} w_g * c * eq(u*, u) * eq(v*, v)
+        // = <H_j, eq(v*, ·)>`.
         let eq_v = eq_table(&v_star);
         let mut c_uv = S::ZERO;
-        for e in &layer.entries {
-            c_uv += w_g[e.out as usize].mul_base(e.coeff) * eq_u[e.left as usize] * eq_v[e.right as usize];
+        for (&h, &ev) in h_tbl.iter().zip(&eq_v) {
+            c_uv += h * ev;
         }
         let m2_rhs = v2 - y_u * c_uv * y_v;
         debug_assert_eq!(masks.phase2[j].eval(&v_star), m2_rhs, "phase 2 mask eval mismatch at layer {j}");
@@ -796,7 +791,6 @@ pub fn prove<S: CircleScalar>(
         cur_alpha = next_alpha;
         cur_beta = next_beta;
         cur_claim = next_alpha * y_u + next_beta * y_v;
-        let _ = has_rand_next;
     }
 
     let final_claim = build_final_linear_claim(
@@ -842,16 +836,10 @@ pub fn verify<S: CircleScalar>(
 
     for (j, (layer, lp)) in prog.layers.iter().zip(proof.layers.iter()).enumerate() {
         let has_rand_next = j + 1 < d;
-        let mut w_g = eq_table(&cur_p);
-        if cur_alpha != S::ONE {
-            for x in &mut w_g {
-                *x *= cur_alpha;
-            }
-        }
+        let mut w_g = eq_table_scaled(&cur_p, cur_alpha);
         if let Some(ref q) = cur_q {
-            let eq_q = eq_table(q);
-            for (dst, &eqv) in w_g.iter_mut().zip(eq_q.iter()) {
-                *dst += cur_beta * eqv;
+            for (dst, eqv) in w_g.iter_mut().zip(eq_table_scaled(q, cur_beta)) {
+                *dst += eqv;
             }
         }
 
@@ -940,10 +928,10 @@ fn build_final_linear_claim<S: CircleScalar>(
 
     // 1. Input-layer claim: `in_alpha * V_D~(in_p) + in_beta * V_D~(in_q) = in_claim` (scale = 1).
     let sc0 = batch.next_scale();
-    let eq_p = eq_table(in_p);
-    let eq_q = eq_table(in_q);
-    for i in 0..input_len {
-        batch.weights[i] += sc0 * (in_alpha * eq_p[i] + in_beta * eq_q[i]);
+    let eq_p = eq_table_scaled(in_p, sc0 * in_alpha);
+    let eq_q = eq_table_scaled(in_q, sc0 * in_beta);
+    for ((w, p), q) in batch.weights.iter_mut().zip(eq_p).zip(eq_q) {
+        *w += p + q;
     }
     batch.claim += sc0 * in_claim;
 
@@ -991,7 +979,6 @@ fn build_final_linear_claim<S: CircleScalar>(
         }
     }
 
-    let _ = eq_eval::<S>;
     batch.finish()
 }
 
