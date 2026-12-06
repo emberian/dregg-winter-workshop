@@ -422,8 +422,25 @@ double tau_for(double var, double l2sq, double bound, double budget_log2) {
 }
 
 int cbd(field_stream & st) {
-    const uint64_t x = st.next_u64(), m = (1ull << STREAM_ETA) - 1;
-    return __builtin_popcountll(x & m) - __builtin_popcountll((x >> STREAM_ETA) & m);
+    int acc = 0;
+    int rem = STREAM_ETA;
+    while (rem >= 64) {
+        const uint64_t a = st.next_u64();
+        const uint64_t b = st.next_u64();
+        acc += __builtin_popcountll(a) - __builtin_popcountll(b);
+        rem -= 64;
+    }
+    if (rem > 0) {
+        const uint64_t m = (1ull << rem) - 1;
+        const uint64_t x = st.next_u64();
+        if (rem <= 32) {
+            acc += __builtin_popcountll(x & m) - __builtin_popcountll((x >> rem) & m);
+        } else {
+            const uint64_t y = st.next_u64();
+            acc += __builtin_popcountll(x & m) - __builtin_popcountll(y & m);
+        }
+    }
+    return acc;
 }
 
 field_stream client_stream(const digest & entropy, const char * label, uint64_t row, uint64_t extra) {

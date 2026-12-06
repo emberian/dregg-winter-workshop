@@ -699,13 +699,17 @@ def emit_primal_hybrid_row(name, q, n, view, out, summary, models=MODELS, target
 
 
 P61 = (1 << 61) - (1 << 54) + 1
+Q_STREAM58 = (1 << 58) - 9 * (1 << 28) + 1
 RNS54_PRIMES = (18_014_398_506_876_929, 18_014_398_492_311_553, 18_014_398_489_710_593)
 RING_MODELS = (("classical", "validationClassical", Model(584, zeta=0, eps=0, kannan=True)),
                ("quantum", "validationQuantum", Model(514, zeta=0, eps=0, kannan=True, grover=True)))
+STREAM_MODELS = (("classical", "validationClassical", Model(584, zeta=0, eps=0, kannan=True)),
+                 ("quantum265", "spikeQuantum", Model(530, zeta=1, eps=2, kannan=False, grover=True)),
+                 ("quantum", "validationQuantum", Model(514, zeta=0, eps=0, kannan=True, grover=True)))
 
 
 def ring_groups():
-    """Rows over C_127^(7)[Y]/(Y^ny + 1), rank 18 ny."""
+    """Rows over C_127^(7)[Y]/(Y^ny + 1) (rank 18 ny) and Z[X]/(X^n + 1) (`StreamReinsPire`, |Aut| = 2n)."""
     q6 = math.prod(LLAMA_PRIMES[:6])
     tm = (1 << 27) * P61
     ring = [
@@ -753,20 +757,47 @@ def ring_groups():
          "`private_finetune::fhe30_lora_params(Everyday80)` (`ring_n = 256`, `Chain::rns30(256, 3, 1)`, `N = 4608`)",
          None),
     ]
-    return [("Ring", ring), ("Tier1", tier1), ("SingleServer", single_server), ("C127Lora", c127_lora)]
+    stream_reinspire58 = [
+        ("streamEv80_58b", Q_STREAM58, 2048, Fr(2, 3), Fr(128, 1), [1, 1, 1], "(Views.cbdPmf 256)", 4096,
+         "`StreamReinsPIRe` `Everyday80` 58-bit shipped profile (`n = 2048`, `q = 2^58 - 9*2^28 + 1`, `CBD(256)`, `|Aut| = 4096`)",
+         None, STREAM_MODELS, EVERYDAY80_TARGET_BITS),
+        ("streamEv80_58b_eta512", Q_STREAM58, 2048, Fr(2, 3), Fr(256, 1), [1, 1, 1], "(Views.cbdPmf 512)", 4096,
+         "`StreamReinsPIRe` `Everyday80` 58-bit flooded-noise variant (`n = 2048`, `q = 2^58 - 9*2^28 + 1`, `CBD(512)`, `|Aut| = 4096`; >= 80b even under Lean conservative hybrid floor)",
+         None, STREAM_MODELS, EVERYDAY80_TARGET_BITS),
+        ("streamEv80_58b_eta20", Q_STREAM58, 2048, Fr(2, 3), Fr(10, 1), [1, 1, 1], "(Views.cbdPmf 20)", 4096,
+         "`StreamReinsPIRe` `Everyday80` 58-bit historical baseline (`n = 2048`, `q = 2^58 - 9*2^28 + 1`, `CBD(20)`, `|Aut| = 4096`; below 80b under `0.257 beta`, superseded by `CBD(256)`)",
+         None, STREAM_MODELS, EVERYDAY80_TARGET_BITS),
+        ("streamStd128_58b", Q_STREAM58, 4096, Fr(2, 3), Fr(128, 1), [1, 1, 1], "(Views.cbdPmf 256)", 8192,
+         "`StreamReinsPIRe` `Standard128` 58-bit shipped profile (`n = 4096`, `q = 2^58 - 9*2^28 + 1`, `CBD(256)`, `|Aut| = 8192`)",
+         None, STREAM_MODELS, TARGET_BITS),
+        ("streamStd128_58b_splitOneHonest", Q_STREAM58, 4096, Fr(2, 3), Fr(1, 2), [1, 1, 1], "(Views.cbdPmf 1)", 8192,
+         "`StreamReinsPIRe` `Standard128` 58-bit `(N - 1)`-corrupt split-key view (`1` honest ternary secret share + `CBD(1)` honest noise share remaining, `|Aut| = 8192`)",
+         ("[1, 1, 1]", 1), STREAM_MODELS, TARGET_BITS),
+    ]
+    return [("Ring", ring), ("Tier1", tier1), ("SingleServer", single_server), ("C127Lora", c127_lora),
+            ("StreamReinsPire58", stream_reinspire58)]
 
 
-def emit_ring_row(name, q, n, ss, se, w, noise, aut, note, shares, sink, summary):
+def emit_ring_row(name, q, n, ss, se, w, noise, aut, note, shares, *rest):
+    models, target = rest[:-2] if len(rest) == 4 else (RING_MODELS, None)
+    sink, summary = rest[-2:]
     P = Params(n, q, ss, se)
-    width = lambda g: 2 if g < 128 else 8
+    width = (lambda g: 1 if g < 160 else 4) if models is STREAM_MODELS else (lambda g: 2 if g < 128 else 8)
     out = sink(None)
     out.append(f"\n/-! ## `{name}`: {note}\n\n`q = {q}`, `n = {n}`, `|Aut| = {aut}`. -/\n")
     out.append(f"def {name}.params : LweParams := {lean_params(P)}")
     out.append(f"def {name}.weights : List Nat := {lean_list(w)}")
-    out.append(f"\ntheorem {name}.dist : Views.VarOK {name}.params {name}.weights {noise} := by decide")
+    if w == [1, 1, 1] and noise.startswith("(Views.cbdPmf "):
+        if se.denominator == 1:
+            dist_proof = f"⟨Views.variance_uniformTernary, Views.variance_cbdPmf_even {se.numerator}⟩"
+        else:
+            dist_proof = f"⟨Views.variance_uniformTernary, Views.variance_cbdPmf {se.numerator}⟩"
+    else:
+        dist_proof = "by decide +kernel"
+    out.append(f"\ntheorem {name}.dist : Views.VarOK {name}.params {name}.weights {noise} :=\n  {dist_proof}")
     if shares is not None:
         out.append(f"\ntheorem {name}.shares : {name}.weights = Views.shareSum {shares[0]} {shares[1]} := by decide")
-    for tag, cname, C0 in RING_MODELS:
+    for tag, cname, C0 in models:
         out = sink(tag)
         C = C0.with_aut(aut)
         s = Fr(C.sieve, DEN)
@@ -789,6 +820,21 @@ def emit_ring_row(name, q, n, ss, se, w, noise, aut, note, shares, sink, summary
                    f"{beta_T(C, td)} {beta_T(C, th)} {nr0} {b0} {pre}.blocks\n"
                    f"    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)\n"
                    f"    (by decide +kernel) {pre}.hybPre\n    ({hch})")
+        if target is not None:
+            meets = C.sieve * pb >= DEN * target and td >= target and th >= target
+            floor_min = min((C.sieve * pb) // DEN, int(td), int(th))
+            if meets:
+                out.append(f"\n/-- `{name}`, {tag}: the primal, dual and hybrid thresholds are each at least `{target}` bits. -/")
+                out.append(f"theorem {pre}.atLeast{target} : RowBoundAutAtLeast {name}.params {cname} {aut} {name}.weights {target} :=\n"
+                           f"  ⟨_, _, _, {pre}, by decide⟩")
+            else:
+                out.append(f"\n/-- Finding: under `{cname}` the thresholds proved for `{name}` do not all reach `{target}` bits. -/")
+                out.append(f"theorem {pre}.thresholds_below{target} :\n    ¬ MeetsBits {cname} {pb} "
+                           f"({td.numerator}, {td.denominator}) ({th.numerator}, {th.denominator}) {target} := by decide")
+            if floor_min != target:
+                out.append(f"\n/-- `{name}`, {tag}: tight integer floor `≥ {floor_min}` bits across primal, dual and hybrid. -/")
+                out.append(f"theorem {pre}.atLeast{floor_min} : RowBoundAutAtLeast {name}.params {cname} {aut} {name}.weights {floor_min} :=\n"
+                           f"  ⟨_, _, _, {pre}, by decide⟩")
         if tag == "classical":
             m = witness_m(P, C.kannan, pb)
             need(m is not None, f"{name}: no sample count attains the primal block size {pb}")
@@ -797,12 +843,19 @@ def emit_ring_row(name, q, n, ss, se, w, noise, aut, note, shares, sink, summary
                        f"  @primalAttainedAt_of_witness {name}.params {cname} (by decide +kernel) {m} {pb} "
                        f"(by decide +kernel) (by decide +kernel)")
             # Only emit primalAttackBelow128 for non-Everyday80 rows meant for the 128-bit tier (tmhssN2304).
-            if C.sieve * pb < DEN * TARGET_BITS and "Lora30N256" not in name:
+            if target is None and C.sieve * pb < DEN * TARGET_BITS and "Lora30N256" not in name:
                 out.append(f"\n/-- Finding: this row has an explicit primal attack below {TARGET_BITS} bits "
                            f"({float(s * pb):.1f}). -/")
                 out.append(f"theorem {name}.primalAttackBelow{TARGET_BITS} :\n    PrimalAttackBelow {name}.params {cname} "
                            f"{TARGET_BITS} :=\n  @primalAttackBelow_of_witness {name}.params {cname} {TARGET_BITS} "
                            f"(by decide +kernel) {m} {pb} (by decide +kernel) (by decide +kernel) (by decide +kernel)")
+        elif tag == "quantum265":
+            m = witness_m(P, C.kannan, pb)
+            need(m is not None, f"{name} quantum265: no sample count attains the primal block size {pb}")
+            out.append(f"\n/-- Under `{cname}`, the primal block size `{pb}` is attained with `m = {m}` samples. -/")
+            out.append(f"theorem {name}.primalAttainedSpike : PrimalAttainedAt {name}.params {cname} {m} {pb} :=\n"
+                       f"  @primalAttainedAt_of_witness {name}.params {cname} (by decide +kernel) {m} {pb} "
+                       f"(by decide +kernel) (by decide +kernel)")
         summary.append(dict(row=name, model=tag, q=q, n=n, aut=aut, primal_beta=pb,
                             primal_bits=float(s * pb), dual_bits=float(td), hybrid_bits=float(th)))
         print(f"{name:22s} {tag:9s} primal beta >= {pb} ({float(s * pb):.1f} b)  dual >= {float(td):.1f}  "

@@ -27,6 +27,7 @@ import Hfhss.WeightRandomizer
 import Hfhss.ConcreteSecurity.Audit
 import Hfhss.ConcreteSecurity.SamplerLink
 import Hfhss.ConcreteSecurity.Shipped.PrimalHybridRows
+import Hfhss.ConcreteSecurity.Shipped.StreamReinsPire58
 import Hfhss.MaskBinding
 import Hfhss.LpnMask
 import Hfhss.LpnPouw
@@ -52,3 +53,4 @@ import Hfhss.LpnProfiles
 import Hfhss.RaaMvmdSound
 import Hfhss.PartialUplift
 import Hfhss.HalfServerFhe
+import Hfhss.Dec5Cryptanalysis
