@@ -200,6 +200,52 @@ pub(crate) fn rotl_word32(x: &[Lin; 32], r: usize) -> [Lin; 32] {
     rotr_word32(x, 32 - r)
 }
 
+/// Lines of gate text formatted per piece in [`Circuit::canonical_digest`].
+const GATE_TEXT_PIECE_LINES: usize = 2048;
+
+/// `"00" "01" .. "99"`.
+const DECIMAL_PAIRS: [u8; 200] = {
+    let mut t = [0u8; 200];
+    let mut i = 0;
+    while i < 100 {
+        t[2 * i] = b'0' + (i / 10) as u8;
+        t[2 * i + 1] = b'0' + (i % 10) as u8;
+        i += 1;
+    }
+    t
+};
+
+/// Append the decimal digits of `v`.
+#[inline]
+fn push_decimal(buf: &mut Vec<u8>, mut v: u32) {
+    let mut tmp = [0u8; 10];
+    let mut i = tmp.len();
+    while v >= 100 {
+        let d = 2 * (v % 100) as usize;
+        v /= 100;
+        i -= 2;
+        tmp[i..i + 2].copy_from_slice(&DECIMAL_PAIRS[d..d + 2]);
+    }
+    if v >= 10 {
+        let d = 2 * v as usize;
+        i -= 2;
+        tmp[i..i + 2].copy_from_slice(&DECIMAL_PAIRS[d..d + 2]);
+    } else {
+        i -= 1;
+        tmp[i] = b'0' + v as u8;
+    }
+    buf.extend_from_slice(&tmp[i..]);
+}
+
+/// Append a form's text: its constant bit, then ` w` per wire.
+fn push_lin_text(buf: &mut Vec<u8>, l: &Lin) {
+    buf.push(if l.c { b'1' } else { b'0' });
+    for &w in &l.ws {
+        buf.push(b' ');
+        push_decimal(buf, w);
+    }
+}
+
 /// `w(out) = A(w) B(w) + C(w)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
@@ -282,8 +328,15 @@ impl Circuit {
     fn from_rows_with_terminator(inputs: usize, rows: Vec<Row>, outputs: Vec<Lin>, newline: bool) -> Result<Self, XorAndError> {
         let wires = inputs.checked_add(rows.len()).filter(|&n| n <= 1 << 30)
             .ok_or(XorAndError::Parse { line: 0, what: "counts" })?;
-        for (k, row) in rows.iter().enumerate() {
-            row.check(inputs, k)?;
+        let bad_row = dsig_field::par::fold_range(
+            rows.len(),
+            1 << 14,
+            || None,
+            |bad: Option<usize>, k| bad.or_else(|| rows[k].check(inputs, k).err().map(|_| k)),
+            |x, y| x.or(y),
+        );
+        if let Some(row) = bad_row {
+            return Err(XorAndError::Shape { row });
         }
         for (j, out) in outputs.iter().enumerate() {
             if out.ws.iter().any(|&w| w as usize >= wires) {
@@ -293,39 +346,70 @@ impl Circuit {
         Ok(Self { inputs, rows, outputs, digest: OnceLock::new(), trailing_newline: newline })
     }
 
-    /// The spine transcript binds the original gate text. Backends consuming typed rows directly
-    /// need never serialize those rows merely to construct a temporary circuit.
-    fn digest(&self) -> &[u8; 32] {
+    /// The circuit's identity in every transcript: the TurboSHAKE digest of its gate text, computed
+    /// once. Backends consuming typed rows directly need never serialize those rows merely to
+    /// construct a temporary circuit; a caller about to prove or verify may warm it on another
+    /// thread.
+    pub fn digest(&self) -> &[u8; 32] {
         self.digest.get_or_init(|| self.canonical_digest())
     }
 
+    /// The TurboSHAKE digest of the circuit's text encoding (the bytes [`Circuit::parse`] reads),
+    /// streamed into the sponge without materializing the text: pieces of lines are formatted in
+    /// parallel while the previous batch is absorbed in order.
     fn canonical_digest(&self) -> [u8; 32] {
-        use std::fmt::Write as _;
-        fn write_lin(buf: &mut String, l: &Lin) {
-            buf.push(if l.c { '1' } else { '0' });
-            for &w in &l.ws {
-                let _ = write!(buf, " {w}");
+        let mut sponge = dsig_field::keccak::Sponge::new(12);
+        sponge.absorb(
+            format!("xorand inputs {} rows {} outputs {}", self.inputs, self.rows.len(), self.outputs.len()).as_bytes(),
+        );
+        let lines = self.rows.len() + self.outputs.len();
+        let pieces = lines.div_ceil(GATE_TEXT_PIECE_LINES);
+        let batch = 2 * dsig_field::par::threads();
+        let format_batch = |first: usize| -> Vec<Vec<u8>> {
+            let n = batch.min(pieces - first);
+            dsig_field::par::map_range(n, 1, |k| self.gate_text_piece(first + k))
+        };
+        let mut pending = if pieces == 0 { Vec::new() } else { format_batch(0) };
+        let mut next = pending.len();
+        while !pending.is_empty() {
+            let (_, formatted) = dsig_field::par::join(
+                || pending.iter().for_each(|piece| {
+                    sponge.absorb(piece);
+                }),
+                || if next < pieces { format_batch(next) } else { Vec::new() },
+            );
+            next += formatted.len();
+            pending = formatted;
+        }
+        if self.trailing_newline {
+            sponge.absorb(b"\n");
+        }
+        let mut digest = [0u8; 32];
+        sponge.finalize_into(dsig_field::keccak::DOMAIN_GATE_TABLE, &mut digest);
+        digest
+    }
+
+    /// Text of lines `GATE_TEXT_PIECE_LINES * piece ..` (rows, then outputs), each preceded by `\n`.
+    fn gate_text_piece(&self, piece: usize) -> Vec<u8> {
+        let lo = piece * GATE_TEXT_PIECE_LINES;
+        let hi = (lo + GATE_TEXT_PIECE_LINES).min(self.rows.len() + self.outputs.len());
+        let mut buf = Vec::with_capacity(64 * (hi - lo));
+        for line in lo..hi {
+            buf.push(b'\n');
+            match self.rows.get(line) {
+                Some(r) => {
+                    push_decimal(&mut buf, r.out);
+                    buf.extend_from_slice(b" | ");
+                    push_lin_text(&mut buf, &r.a);
+                    buf.extend_from_slice(b" | ");
+                    push_lin_text(&mut buf, &r.b);
+                    buf.extend_from_slice(b" | ");
+                    push_lin_text(&mut buf, &r.c);
+                }
+                None => push_lin_text(&mut buf, &self.outputs[line - self.rows.len()]),
             }
         }
-        let mut text = String::with_capacity(64 + self.rows.len() * 48 + self.outputs.len() * 16);
-        let _ = writeln!(text, "xorand inputs {} rows {} outputs {}", self.inputs, self.rows.len(), self.outputs.len());
-        for r in &self.rows {
-            let _ = write!(text, "{} | ", r.out);
-            write_lin(&mut text, &r.a);
-            text.push_str(" | ");
-            write_lin(&mut text, &r.b);
-            text.push_str(" | ");
-            write_lin(&mut text, &r.c);
-            text.push('\n');
-        }
-        for o in &self.outputs {
-            write_lin(&mut text, o);
-            text.push('\n');
-        }
-        if !self.trailing_newline {
-            text.pop();
-        }
-        Self::digest_text(&text)
+        buf
     }
 
     fn digest_text(text: &str) -> [u8; 32] {
@@ -380,6 +464,11 @@ impl Circuit {
 
     pub fn inputs(&self) -> usize {
         self.inputs
+    }
+
+    /// The input count, rows and output forms, for a pass that rewrites the circuit in place.
+    pub fn into_parts(self) -> (usize, Vec<Row>, Vec<Lin>) {
+        (self.inputs, self.rows, self.outputs)
     }
 
     pub fn rows(&self) -> &[Row] {
@@ -696,5 +785,69 @@ impl CoVerifier for XorAndCo<'_> {
 
     fn verify(&self, layout: &Layout, proof: &XorAndProof, t: &mut BinTranscript) -> Result<Vec<Claim>, XorAndError> {
         self.verify_skipping(layout, proof, t, Skip::None)
+    }
+}
+
+#[cfg(test)]
+mod digest_tests {
+    use super::*;
+
+    /// The gate text exactly as [`Circuit::parse`] reads it, built with `core::fmt`.
+    fn reference_text(c: &Circuit) -> String {
+        use std::fmt::Write as _;
+        let lin = |l: &Lin| {
+            let mut s = String::from(if l.c { "1" } else { "0" });
+            for &w in &l.ws {
+                let _ = write!(s, " {w}");
+            }
+            s
+        };
+        let mut text = format!("xorand inputs {} rows {} outputs {}\n", c.inputs, c.rows.len(), c.outputs.len());
+        for r in &c.rows {
+            let _ = writeln!(text, "{} | {} | {} | {}", r.out, lin(&r.a), lin(&r.b), lin(&r.c));
+        }
+        for o in &c.outputs {
+            let _ = writeln!(text, "{}", lin(o));
+        }
+        if !c.trailing_newline {
+            text.pop();
+        }
+        text
+    }
+
+    #[test]
+    fn streamed_digest_equals_text_digest() {
+        let sha = sha256();
+        let rebuilt = Circuit::from_rows_with_terminator(
+            sha.inputs(),
+            sha.rows().to_vec(),
+            sha.outputs().to_vec(),
+            SHA256.ends_with('\n'),
+        )
+        .unwrap();
+        assert_eq!(rebuilt.canonical_digest(), Circuit::digest_text(SHA256));
+        assert_eq!(rebuilt.canonical_digest(), *sha.digest());
+
+        for c in [blake3::blake3_compress(), sha] {
+            for newline in [false, true] {
+                let c = Circuit::from_rows_with_terminator(c.inputs(), c.rows().to_vec(), c.outputs().to_vec(), newline).unwrap();
+                assert_eq!(c.canonical_digest(), Circuit::digest_text(&reference_text(&c)));
+            }
+        }
+        let empty = Circuit::from_rows(3, Vec::new(), Vec::new()).unwrap();
+        assert_eq!(empty.canonical_digest(), Circuit::digest_text("xorand inputs 3 rows 0 outputs 0"));
+        let big = Circuit::from_rows(
+            4_000_000_000,
+            Vec::new(),
+            vec![Lin { c: true, ws: vec![0, 9, 10, 99, 100, 4_294_967_295] }],
+        );
+        assert!(big.is_err(), "wire count above 2^30 is refused");
+        let wide = Circuit::from_rows(
+            1 << 30,
+            Vec::new(),
+            vec![Lin { c: true, ws: vec![0, 9, 10, 99, 100, 1_000_000_000, (1 << 30) - 1] }],
+        )
+        .unwrap();
+        assert_eq!(wide.canonical_digest(), Circuit::digest_text(&reference_text(&wide)));
     }
 }

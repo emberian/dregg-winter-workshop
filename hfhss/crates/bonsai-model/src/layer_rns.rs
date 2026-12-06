@@ -49,6 +49,8 @@ use crate::model::*;
 use dark_3pc_core::mpc::ring::linear::Codes;
 use dark_3pc_core::mpc::ring::{linear, Arith, AuthRing, Aw, Fm61, Fp61, ZmExt2};
 use dark_3pc_core::mpc::ringmpc::MaskedOperand;
+use dark_3pc_core::mpc::rnsgates::TruncSeg;
+use std::ops::Range;
 use dark_3pc_core::mpc::*;
 
 /// The operations of the block whose construction depends on the ring beyond [`Ring`].
@@ -438,6 +440,79 @@ fn tvd<R: AuthRing>(p: &mut Party, x: &Aw<R>, vb: u32, s: u32, d: Option<usize>)
     }
     tally::<R>(p, "trunc", x.len(), 5 * x.len());
     R::trunc_w(p, x, vb, s, d)
+}
+
+/// Independent truncations queued into one segmented round ([`AuthRing::trunc_segs_w`]), each at its own `(vb, s)`.
+struct TruncBatch<R: AuthRing> {
+    x: Aw<R>,
+    segs: Vec<TruncSeg>,
+}
+
+impl<R: AuthRing> TruncBatch<R> {
+    fn with_capacity(n: usize) -> Self {
+        Self { x: Aw::with_capacity(n), segs: Vec::new() }
+    }
+
+    /// Queue `x` (`|x| < 2^vb`, shifted right by `s`); returns where its outputs land.
+    fn push(&mut self, x: &Aw<R>, vb: u32, s: u32) -> Range<usize> {
+        let at = self.x.len();
+        if x.len() > 0 {
+            self.x.extend(x);
+            self.segs.push(TruncSeg { len: x.len(), vb, s });
+        }
+        at..at + x.len()
+    }
+
+    /// One round for every queued segment, none if nothing is queued.
+    fn run(self, p: &mut Party, d: Option<usize>) -> Aw<R> {
+        if self.segs.is_empty() {
+            return Aw::default();
+        }
+        tally::<R>(p, "trunc", self.x.len(), 5 * self.x.len());
+        R::trunc_segs_w(p, &self.x, &self.segs, d)
+    }
+}
+
+/// Independent products `x_i y_map(i)` queued into one [`Party::mul_map_r`] round.
+struct MulBatch<R: AuthRing> {
+    x: Aw<R>,
+    y: Aw<R>,
+    map: Vec<u32>,
+}
+
+impl<R: BlockRing> MulBatch<R> {
+    fn new() -> Self {
+        Self { x: Aw::default(), y: Aw::default(), map: Vec::new() }
+    }
+
+    /// Append right operands; returns the index of the first.
+    fn rhs(&mut self, y: &Aw<R>) -> u32 {
+        let at = self.y.len() as u32;
+        self.y.extend(y);
+        at
+    }
+
+    /// Queue left operands `x`, element `i` times right operand `map(i)`; returns where the products land.
+    fn lhs(&mut self, x: &Aw<R>, map: impl Fn(usize) -> u32) -> Range<usize> {
+        self.lhs_parts([x], map)
+    }
+
+    /// [`MulBatch::lhs`] of the concatenation of `parts`.
+    fn lhs_parts<'a>(&mut self, parts: impl IntoIterator<Item = &'a Aw<R>>, map: impl Fn(usize) -> u32) -> Range<usize>
+    where
+        R: 'a,
+    {
+        let at = self.x.len();
+        for x in parts {
+            self.x.extend(x);
+        }
+        self.map.extend((0..self.x.len() - at).map(map));
+        at..self.x.len()
+    }
+
+    fn run(self, p: &mut Party) -> Aw<R> {
+        mul_map(p, &self.x, &self.y, &self.map)
+    }
 }
 
 /// `layer::rsqrt_wide`: spline initial guess (or exponent-seeded multi-scale `rsqrt_exp_zm` for wide sites on `ZmExt2`),
@@ -1494,6 +1569,20 @@ impl<R: AuthRing> GdnChunkBufState<R> {
     /// - `beta20`: `t * nv` per-head write strengths `sigmoid(b_t)` at `2^{CHUNKBUF_F_A = 20}`.
     ///
     /// Returns `t * nv * hd` authenticated unit-norm readouts `o_tilde_t` at `2^{CHUNKBUF_F_D = 22}`.
+    ///
+    /// Every step runs its mutually independent products in one round each (on `ZmExt2`: 12 online rounds with a
+    /// nonzero `M_0` and buffered steps, 8 at a chunk start), and the chunk flush rides on the step's last product,
+    /// truncation and hand-over, adding four rounds:
+    /// 1. `Gamma` decay products `g_prev * alpha_r` (`tau > 0`).
+    /// 2. `[k_r; q_tilde_r] * M_0` against the frozen `MaskedOperand` (`M_0 != 0`).
+    /// 3. `K * [k_r, q_tilde_r]` for the chunk's keys `K = [k_0 .. k_tau]`, one product for both columns.
+    /// 4. One segmented truncation of 1-3 (each at its own `(vb, s)`).
+    /// 5. One product round: `Gamma_tau [u; o]_base`, `gamma_{tau,s} (k_s . k_r)`, `gamma_{tau,s} (k_s . q_r)` and
+    ///    `beta_r (k_r . q_r)` (the readout weight of this step's own write).
+    /// 6. Truncation of the scalar weights, hand-over of `[c; c_q]` to `D0`'s evaluators, and one product
+    ///    `[c; c_q] * D` giving the buffered parts of `u_r` and `o_r` together (`tau > 0`).
+    /// 7. `u_r`, then `[d_r; w_r] = (v_r - u_r) * [beta_r; beta_r (k_r . q_r)]`, so `o_r` never waits for `d_r`.
+    /// 8. One truncation of `d_r` and `o_r`, and the hand-over of `d_r` to the buffer.
     pub fn step_core(
         &mut self,
         p: &mut Party,
@@ -1512,6 +1601,7 @@ impl<R: AuthRing> GdnChunkBufState<R> {
         let val_dim = nv * hd;
         let hh = hd * hd;
         let gqa = nv / nk;
+        let w = self.cfg.chunk_size;
         assert_eq!(q_tilde_pair.len(), t * key_dim);
         assert_eq!(k_pair.len(), t * key_dim);
         assert_eq!(v22.len(), t * val_dim);
@@ -1519,46 +1609,33 @@ impl<R: AuthRing> GdnChunkBufState<R> {
         assert_eq!(beta20.len(), t * nv);
 
         let use_masked_m0 = R::IS_TWO_PLANE || p.dealer_free;
-        let mut core_all = Aw::<R>::default();
+        let mut core_all = Aw::<R>::with_capacity(t * val_dim);
 
         for r in 0..t {
             let tau = self.k_buf[0].len();
+            let tn = tau + 1;
+            let flush = tn == w;
+            let m0 = self.m0_nonzero;
             let alpha_r = alpha20.range(r * nv..(r + 1) * nv); // nv at 2^20
             let beta_r = beta20.range(r * nv..(r + 1) * nv); // nv at 2^20
             let v_r = v22.range(r * val_dim..(r + 1) * val_dim); // nv * hd at 2^22
-
-            let q_nk: Vec<Aw<R>> = (0..nk).map(|kh| q_tilde_pair.range(r * key_dim + kh * hd..r * key_dim + (kh + 1) * hd)).collect();
-            let k_nk: Vec<Aw<R>> = (0..nk).map(|kh| k_pair.range(r * key_dim + kh * hd..r * key_dim + (kh + 1) * hd)).collect();
-
-            // 1. Update running decay scalars (Gamma_tau and gamma_{tau, s}) — zero reciprocals!
-            if tau == 0 {
-                self.gamma_base = Some(alpha_r);
-            } else {
-                let mut g_prev = self.gamma_base.as_ref().expect("gamma_base set for tau > 0").clone();
-                for gb in &self.gamma_buf {
-                    g_prev.extend(gb);
-                }
-                let g_map: Vec<u32> = (0..tau * nv).map(|i| (i % nv) as u32).collect();
-                let g_prod = mul_map(p, &g_prev, &alpha_r, &g_map); // 2^40
-                let g_new = tv(p, &g_prod, 42, CHUNKBUF_F_A); // 2^20
-                self.gamma_base = Some(g_new.range(0..nv));
-                for s in 0..tau - 1 {
-                    self.gamma_buf[s] = g_new.range((s + 1) * nv..(s + 2) * nv);
-                }
-                self.gamma_buf.push(alpha_r);
+            let head = |x: &Aw<R>, kh: usize| x.range(r * key_dim + kh * hd..r * key_dim + (kh + 1) * hd);
+            let q_nk: Vec<Aw<R>> = (0..nk).map(|kh| head(q_tilde_pair, kh)).collect();
+            let k_nk: Vec<Aw<R>> = (0..nk).map(|kh| head(k_pair, kh)).collect();
+            for kh in 0..nk {
+                self.k_buf[kh].push(k_nk[kh].clone());
             }
-            let gamma_base = self.gamma_base.as_ref().unwrap();
 
-            // 2. Batched base projection `[k_r; q_tilde_r] * M_0` against frozen `MaskedOperand` `M_0` (2 x hd by hd x hd).
-            let (mut u_acc, mut o_acc) = if self.m0_nonzero {
-                let kq_vh: Vec<Aw<R>> = (0..nv)
-                    .map(|h| {
-                        let kh = h / gqa;
-                        let mut both = k_nk[kh].clone();
-                        both.extend(&q_nk[kh]);
-                        both
-                    })
-                    .collect();
+            // 1. Decay products `Gamma_{tau-1} alpha_r` and `gamma_{tau-1,s} alpha_r` (2^40) — zero reciprocals!
+            let g_prod = (tau > 0).then(|| {
+                let g_prev = Aw::concat(std::iter::once(self.gamma_base.as_ref().expect("gamma_base set for tau > 0")).chain(&self.gamma_buf));
+                let g_map: Vec<u32> = (0..tau * nv).map(|i| (i % nv) as u32).collect();
+                mul_map(p, &g_prev, &alpha_r, &g_map)
+            });
+
+            // 2. Base projection `[k_r; q_tilde_r] * M_0` (2^40) against the frozen `M_0`, rows `u` then `o` per head.
+            let base = m0.then(|| {
+                let kq_vh: Vec<Aw<R>> = (0..nv).map(|h| Aw::concat([&k_nk[h / gqa], &q_nk[h / gqa]])).collect();
                 let mk_mq_h = if use_masked_m0 {
                     debug_assert_eq!(self.m0_masked.len(), nv);
                     let m0_refs: Vec<&MaskedOperand<R>> = self.m0_masked.iter().collect();
@@ -1568,213 +1645,197 @@ impl<R: AuthRing> GdnChunkBufState<R> {
                     tally::<R>(p, "matmul", nv * 2 * hd, mm_words(nv, 2, hd, hd, false));
                     p.matmul_pair_r(D0, &kq_vh, &self.m0, 2, hd, hd, false)
                 };
-                let mut u_base_cat = Aw::<R>::default();
-                let mut o_base_cat = Aw::<R>::default();
-                for mh in &mk_mq_h {
-                    u_base_cat.extend(&mh.range(0..hd));
-                    o_base_cat.extend(&mh.range(hd..2 * hd));
-                }
-                let mut both_base = u_base_cat;
-                both_base.extend(&o_base_cat);
-                let both_hat = tv(p, &both_base, 47, CHUNKBUF_M0_K_SHIFT); // 2^22
-                let u_base_hat = both_hat.range(0..val_dim);
-                let o_base_hat = both_hat.range(val_dim..2 * val_dim);
-                let mut uo_hat = u_base_hat;
-                uo_hat.extend(&o_base_hat);
-                let uo_map: Vec<u32> = (0..2 * val_dim).map(|i| ((i % val_dim) / hd) as u32).collect();
-                let uo_scaled = mul_map(p, &uo_hat, gamma_base, &uo_map); // 2^(22 + 20) = 2^42
-                (uo_scaled.range(0..val_dim), uo_scaled.range(val_dim..2 * val_dim))
-            } else {
-                (Aw::zeros(val_dim), Aw::zeros(val_dim))
-            };
-
-            // 3. Within-chunk delta sum for retrieval `u_r` (for buffered entries `0..tau`).
-            if tau > 0 {
-                let k_mat_nk: Vec<Aw<R>> = (0..nk)
-                    .map(|kh| {
-                        let mut mat = Aw::<R>::default();
-                        for ks in &self.k_buf[kh] {
-                            mat.extend(ks);
-                        }
-                        mat
-                    })
-                    .collect();
-                tally::<R>(p, "matmul", nk * tau, mm_words(nk, tau, hd, 1, false));
-                let kk_h = p.matmul_pair_r(D0, &k_mat_nk, &k_nk, tau, hd, 1, false); // 2^32
-                let mut kk_cat = Aw::<R>::default();
-                for kh_out in &kk_h {
-                    kk_cat.extend(kh_out);
-                }
-                let kk20 = tv(p, &kk_cat, 34, CHUNKBUF_KK_SHIFT); // nk * tau at 2^20
-
-                let mut g_flat = Aw::<R>::default();
-                let mut kk_map = Vec::with_capacity(nv * tau);
-                for h in 0..nv {
-                    let kh = h / gqa;
-                    for s in 0..tau {
-                        g_flat.extend(&self.gamma_buf[s].range(h..h + 1));
-                        kk_map.push((kh * tau + s) as u32);
+                let mut both = Aw::<R>::with_capacity(2 * val_dim);
+                for row in 0..2 {
+                    for mh in &mk_mq_h {
+                        both.extend_range(mh, row * hd..(row + 1) * hd);
                     }
                 }
-                let c_prod = mul_map(p, &g_flat, &kk20, &kk_map); // 2^40
-                let c20 = tvd(p, &c_prod, 42, CHUNKBUF_F_A, Some(D0)); // 2^20
-                let c_pair = R::pair_held_w(p, &c20, D0);
-                let c_vh: Vec<Aw<R>> = (0..nv).map(|h| c_pair.range(h * tau..(h + 1) * tau)).collect();
-                let d_mat_vh: Vec<Aw<R>> = (0..nv)
-                    .map(|h| {
-                        let mut mat = Aw::<R>::default();
-                        for ds in &self.d_buf[h] {
-                            mat.extend(ds);
-                        }
-                        mat
-                    })
-                    .collect();
-                tally::<R>(p, "matmul", nv * hd, mm_words(nv, 1, tau, hd, false));
-                let delta_u_h = p.matmul_pair_r(D0, &c_vh, &d_mat_vh, 1, tau, hd, false); // 2^42
-                let mut delta_u = Aw::<R>::default();
-                for du in &delta_u_h {
-                    delta_u.extend(du);
-                }
-                u_acc = u_acc.add(&delta_u);
-            }
+                both
+            });
 
-            // 4. Write vector `d_r = Trunc_{f_a}(beta_r * (v_r - u_r))` at `2^22`, pair-held by `D0`.
-            let diff = if self.m0_nonzero || tau > 0 {
-                let u_r = tv(p, &u_acc, 47, CHUNKBUF_F_A); // 2^22
-                v_r.sub(&u_r)
-            } else {
-                v_r
-            };
-            let d_prod = mul_rows(p, &diff, &beta_r, hd); // 2^(22 + 20) = 2^42
-            let d22 = tvd(p, &d_prod, 47, CHUNKBUF_F_A, Some(D0)); // 2^22
-            let d_pair = R::pair_held_w(p, &d22, D0);
-            for kh in 0..nk {
-                self.k_buf[kh].push(k_nk[kh].clone());
-            }
-            for h in 0..nv {
-                self.d_buf[h].push(d_pair.range(h * hd..(h + 1) * hd));
-            }
-            let tau_next = tau + 1;
-
-            // 5. Readout `o_tilde_r = S_{t+1}^T q_tilde_r` at `2^22`.
-            let k_mat_all_nk: Vec<Aw<R>> = (0..nk)
+            // 3. `K [k_r, q_tilde_r]` (2^32) for the chunk's keys `K = [k_0 .. k_tau]`: column 0 holds `k_s . k_r`,
+            //    column 1 holds `k_s . q_tilde_r`.
+            let k_mat_nk: Vec<Aw<R>> = (0..nk).map(|kh| Aw::concat(&self.k_buf[kh])).collect();
+            let kq_cols: Vec<Aw<R>> = (0..nk)
                 .map(|kh| {
-                    let mut mat = Aw::<R>::default();
-                    for ks in &self.k_buf[kh] {
-                        mat.extend(ks);
+                    let mut y = Aw::<R>::with_capacity(2 * hd);
+                    for i in 0..hd {
+                        y.extend_range(&k_nk[kh], i..i + 1);
+                        y.extend_range(&q_nk[kh], i..i + 1);
                     }
-                    mat
+                    y
                 })
                 .collect();
-            tally::<R>(p, "matmul", nk * tau_next, mm_words(nk, tau_next, hd, 1, false));
-            let kq_h = p.matmul_pair_r(D0, &k_mat_all_nk, &q_nk, tau_next, hd, 1, false); // 2^32
-            let mut kq_cat = Aw::<R>::default();
-            for kh_out in &kq_h {
-                kq_cat.extend(kh_out);
+            tally::<R>(p, "matmul", nk * tn * 2, mm_words(nk, tn, hd, 2, false));
+            let kkq_h = p.matmul_pair_r(D0, &k_mat_nk, &kq_cols, tn, hd, 2, false);
+            let mut kkq = Aw::<R>::with_capacity(nk * (tau + tn));
+            for col in 0..2 {
+                let rows = if col == 0 { tau } else { tn };
+                for x in &kkq_h {
+                    for s in 0..rows {
+                        kkq.extend_range(x, 2 * s + col..2 * s + col + 1);
+                    }
+                }
             }
-            let kq20 = tv(p, &kq_cat, 34, CHUNKBUF_KK_SHIFT); // nk * tau_next at 2^20
 
-            let cq_flat = if tau > 0 {
-                let mut g_flat = Aw::<R>::default();
-                let mut kq_old_map = Vec::with_capacity(nv * tau);
-                for h in 0..nv {
-                    let kh = h / gqa;
-                    for s in 0..tau {
-                        g_flat.extend(&self.gamma_buf[s].range(h..h + 1));
-                        kq_old_map.push((kh * tau_next + s) as u32);
+            // 4. One segmented truncation of 1-3.
+            let mut tb = TruncBatch::with_capacity(tau * nv + 2 * val_dim + kkq.len());
+            let g_at = g_prod.as_ref().map(|g| tb.push(g, 42, CHUNKBUF_F_A)); // 2^20
+            let base_at = base.as_ref().map(|b| tb.push(b, 47, CHUNKBUF_M0_K_SHIFT)); // 2^22
+            let kkq_at = tb.push(&kkq, 34, CHUNKBUF_KK_SHIFT); // 2^20: nk * tau `kk`, then nk * tn `kq`
+            let t1 = tb.run(p, None);
+            match g_at {
+                None => self.gamma_base = Some(alpha_r),
+                Some(at) => {
+                    self.gamma_base = Some(t1.range(at.start..at.start + nv));
+                    for s in 0..tau - 1 {
+                        self.gamma_buf[s] = t1.range(at.start + (s + 1) * nv..at.start + (s + 2) * nv);
                     }
+                    self.gamma_buf.push(alpha_r);
                 }
-                let cq_old_prod = mul_map(p, &g_flat, &kq20, &kq_old_map); // 2^40
-                let cq_old = tvd(p, &cq_old_prod, 42, CHUNKBUF_F_A, Some(D0)); // nv * tau at 2^20
-                let mut combined = Aw::<R>::default();
-                for h in 0..nv {
-                    let kh = h / gqa;
-                    combined.extend(&cq_old.range(h * tau..(h + 1) * tau));
-                    let last_idx = kh * tau_next + tau;
-                    combined.extend(&kq20.range(last_idx..last_idx + 1));
-                }
-                combined
-            } else {
-                let last_idx: Vec<usize> = (0..nv).map(|h| h / gqa).collect();
-                kq20.gather(&last_idx)
-            };
-            let cq_pair = R::pair_held_w(p, &cq_flat, D0);
-            let cq_vh: Vec<Aw<R>> = (0..nv).map(|h| cq_pair.range(h * tau_next..(h + 1) * tau_next)).collect();
-            let d_mat_all_vh: Vec<Aw<R>> = (0..nv)
-                .map(|h| {
-                    let mut mat = Aw::<R>::default();
-                    for ds in &self.d_buf[h] {
-                        mat.extend(ds);
-                    }
-                    mat
-                })
-                .collect();
-            tally::<R>(p, "matmul", nv * hd, mm_words(nv, 1, tau_next, hd, false));
-            let delta_o_h = p.matmul_pair_r(D0, &cq_vh, &d_mat_all_vh, 1, tau_next, hd, false); // 2^42
-            let mut delta_o = Aw::<R>::default();
-            for do_h in &delta_o_h {
-                delta_o.extend(do_h);
             }
-            o_acc = o_acc.add(&delta_o);
-            let o_tilde_r = tv(p, &o_acc, 47, CHUNKBUF_F_A); // nv * hd at 2^22
-            core_all.extend(&o_tilde_r);
+            let gamma_base = self.gamma_base.clone().unwrap();
+
+            // 5. One product round over everything that only needs step 4.
+            let mut mb = MulBatch::<R>::new();
+            let gb_y = m0.then(|| mb.rhs(&gamma_base));
+            // `k_s . k_r` of key head `kh` at `kk_y + kh * tau + s`, `k_s . q_r` at `kq_y + kh * tn + s`.
+            let kk_y = mb.rhs(&t1.range(kkq_at));
+            let kq_y = kk_y + (nk * tau) as u32;
+            let uo_at = base_at.map(|at| mb.lhs(&t1.range(at), |i| gb_y.unwrap() + ((i % val_dim) / hd) as u32)); // 2^42
+            let g_flat = (tau > 0).then(|| {
+                let mut g = Aw::<R>::with_capacity(nv * tau);
+                for h in 0..nv {
+                    for s in 0..tau {
+                        g.extend_range(&self.gamma_buf[s], h..h + 1);
+                    }
+                }
+                g
+            });
+            let cc_at = g_flat.as_ref().map(|g| {
+                let c = mb.lhs(g, |i| kk_y + ((i / tau / gqa) * tau + i % tau) as u32);
+                let cq = mb.lhs(g, |i| kq_y + ((i / tau / gqa) * tn + i % tau) as u32);
+                c.start..cq.end
+            });
+            let w_at = mb.lhs(&beta_r, |h| kq_y + ((h / gqa) * tn + tau) as u32);
+            let t5 = mb.run(p);
+
+            // 6. Truncate `[c; c_q; w]` (2^20) under `D0`; at a chunk start `u_r` is already complete and joins it.
+            let mut tb = TruncBatch::with_capacity(2 * nv * tau + nv + val_dim);
+            let cc_t = cc_at.as_ref().map(|at| tb.push(&t5.range(at.clone()), 42, CHUNKBUF_F_A));
+            let w_t = tb.push(&t5.range(w_at), 42, CHUNKBUF_F_A);
+            let u_t = match (&uo_at, tau) {
+                (Some(at), 0) => Some(tb.push(&t5.range(at.start..at.start + val_dim), 47, CHUNKBUF_F_A)), // 2^22
+                _ => None,
+            };
+            let t6 = tb.run(p, Some(D0));
+            let o_base = uo_at.clone().map(|at| t5.range(at.start + val_dim..at.end));
+            let (u_r, o_acc) = match cc_t {
+                Some(at) => {
+                    // Hand `[c; c_q]` to `D0`'s evaluators and take both buffered sums against `D = [d_0 .. d_{tau-1}]`.
+                    let cc_pair = R::pair_held_w(p, &t6.range(at), D0);
+                    let x_vh: Vec<Aw<R>> = (0..nv)
+                        .map(|h| {
+                            let mut x = Aw::<R>::with_capacity(2 * tau);
+                            x.extend_range(&cc_pair, h * tau..(h + 1) * tau);
+                            x.extend_range(&cc_pair, (nv + h) * tau..(nv + h + 1) * tau);
+                            x
+                        })
+                        .collect();
+                    let d_mat_vh: Vec<Aw<R>> = (0..nv).map(|h| Aw::concat(&self.d_buf[h])).collect();
+                    tally::<R>(p, "matmul", nv * 2 * hd, mm_words(nv, 2, tau, hd, false));
+                    let delta_h = p.matmul_pair_r(D0, &x_vh, &d_mat_vh, 2, tau, hd, false); // 2^42
+                    let mut delta_u = Aw::<R>::with_capacity(val_dim);
+                    let mut delta_o = Aw::<R>::with_capacity(val_dim);
+                    for dh in &delta_h {
+                        delta_u.extend_range(dh, 0..hd);
+                        delta_o.extend_range(dh, hd..2 * hd);
+                    }
+                    let (u_acc, o_acc) = match uo_at {
+                        Some(at) => (t5.range(at.start..at.start + val_dim).add(&delta_u), o_base.unwrap().add(&delta_o)),
+                        None => (delta_u, delta_o),
+                    };
+                    (Some(tv(p, &u_acc, 47, CHUNKBUF_F_A)), o_acc) // 2^22
+                }
+                None => (u_t.map(|at| t6.range(at)), o_base.unwrap_or_else(|| Aw::zeros(val_dim))),
+            };
+            let w20 = t6.range(w_t);
+
+            // 7. `[d_r; w_r (v_r - u_r)] = (v_r - u_r) * [beta_r; w]` (2^42), with the flush's decay products riding along.
+            let diff = match &u_r {
+                Some(u) => v_r.sub(u),
+                None => v_r,
+            };
+            let mut mb = MulBatch::<R>::new();
+            let beta_y = mb.rhs(&beta_r);
+            let w_y = mb.rhs(&w20);
+            let d_at = mb.lhs(&diff, |i| beta_y + (i / hd) as u32);
+            let ol_at = mb.lhs(&diff, |i| w_y + (i / hd) as u32);
+            let ef = self.cfg.decayed_ef && m0;
+            let (mut d_old_at, mut m0_at, mut r_at) = (None, None, None);
+            if flush {
+                if w > 1 {
+                    let g_y = mb.rhs(&Aw::concat(&self.gamma_buf[..w - 1]));
+                    let per = (w - 1) * hd;
+                    d_old_at = Some(mb.lhs_parts((0..nv).flat_map(|h| &self.d_buf[h][..w - 1]), |i| g_y + ((i % per) / hd * nv + i / per) as u32));
+                }
+                if m0 {
+                    let gf_y = mb.rhs(&gamma_base);
+                    m0_at = Some(mb.lhs_parts(&self.m0, |i| gf_y + (i / hh) as u32)); // 2^(24 + 20) = 2^44
+                    if ef {
+                        r_at = Some(mb.lhs_parts(&self.r_ef, |i| gf_y + (i / hh) as u32)); // |R_prev| < 2^20 -> < 2^40
+                    }
+                }
+            }
+            let t7 = mb.run(p);
+
+            // 8. One truncation of `d_r`, `o_r` (and the flush's decayed writes and remainder), one hand-over to `D0`.
+            let mut tb = TruncBatch::with_capacity(t7.len());
+            let d_t = tb.push(&t7.range(d_at), 47, CHUNKBUF_F_A); // 2^22
+            let o_t = tb.push(&o_acc.add(&t7.range(ol_at)), 47, CHUNKBUF_F_A); // 2^22
+            let d_old_t = d_old_at.map(|at| tb.push(&t7.range(at), 47, CHUNKBUF_F_A)); // 2^22
+            let r_t = r_at.clone().map(|at| tb.push(&t7.range(at), 42, CHUNKBUF_F_A)); // 2^(F_S + F_A) remainder scale
+            let t8 = tb.run(p, Some(D0));
+            let mut to_pair = Aw::<R>::with_capacity(val_dim + d_old_t.as_ref().map_or(0, |a| a.len()));
+            to_pair.extend_range(&t8, d_t);
+            if let Some(at) = &d_old_t {
+                to_pair.extend_range(&t8, at.clone());
+            }
+            let pairs = R::pair_held_w(p, &to_pair, D0);
+            for h in 0..nv {
+                self.d_buf[h].push(pairs.range(h * hd..(h + 1) * hd));
+            }
+            core_all.extend_range(&t8, o_t);
             self.tokens += 1;
 
-            // 6. Oblivious Chunk Flush on exact public cadence `W`.
-            if tau_next == self.cfg.chunk_size {
-                let w = self.cfg.chunk_size;
-                let d_tilde_vh: Vec<Aw<R>> = if w > 1 {
-                    let mut d_old = Aw::<R>::default();
-                    let mut g_old = Aw::<R>::default();
-                    for h in 0..nv {
-                        for s in 0..w - 1 {
-                            d_old.extend(&self.d_buf[h][s]);
-                            g_old.extend(&self.gamma_buf[s].range(h..h + 1));
+            // 9. Oblivious Chunk Flush on exact public cadence `W`.
+            if flush {
+                let d_tilde_vh: Vec<Aw<R>> = (0..nv)
+                    .map(|h| {
+                        let mut mat = Aw::<R>::with_capacity(w * hd);
+                        if w > 1 {
+                            let per = (w - 1) * hd;
+                            mat.extend_range(&pairs, val_dim + h * per..val_dim + (h + 1) * per);
                         }
-                    }
-                    let d_scaled = mul_rows(p, &d_old, &g_old, hd); // 2^42
-                    let d_tr = tvd(p, &d_scaled, 47, CHUNKBUF_F_A, Some(D0)); // 2^22
-                    let d_tr_pair = R::pair_held_w(p, &d_tr, D0);
-                    (0..nv)
-                        .map(|h| {
-                            let mut mat = d_tr_pair.range(h * (w - 1) * hd..(h + 1) * (w - 1) * hd);
-                            mat.extend(&self.d_buf[h][w - 1]);
-                            mat
-                        })
-                        .collect()
-                } else {
-                    (0..nv).map(|h| self.d_buf[h][0].clone()).collect()
-                };
-
-                let kt_nk: Vec<Aw<R>> = (0..nk).map(|kh| transpose(&k_mat_all_nk[kh], w, hd)).collect();
+                        mat.extend(&self.d_buf[h][w - 1]);
+                        mat
+                    })
+                    .collect();
+                let kt_nk: Vec<Aw<R>> = (0..nk).map(|kh| transpose(&k_mat_nk[kh], w, hd)).collect();
                 let kt_vh: Vec<Aw<R>> = (0..nv).map(|h| kt_nk[h / gqa].clone()).collect();
                 tally::<R>(p, "matmul", nv * hh, mm_words(nv, hd, w, hd, false));
                 let upd_h = p.matmul_pair_r(D0, &kt_vh, &d_tilde_vh, hd, w, hd, false); // 2^38
                 let lshift = R::from_i128(1i128 << CHUNKBUF_FLUSH_LSHIFT);
-                let mut upd_cat = Aw::<R>::default();
+                let mut m_raw = Aw::<R>::with_capacity(nv * hh);
                 for u in &upd_h {
-                    upd_cat.extend(&u.scale(lshift)); // free local << 6 -> 2^44
+                    m_raw.extend(&u.scale(lshift)); // free local << 6 -> 2^44
                 }
-
-                let gam_final = self.gamma_base.as_ref().unwrap();
-                let mut m_raw = if self.m0_nonzero {
-                    let mut flat_m0 = Aw::<R>::default();
-                    for mh in &self.m0 {
-                        flat_m0.extend(mh);
-                    }
-                    let m0_dec = mul_rows(p, &flat_m0, gam_final, hh); // 2^(24 + 20) = 2^44
-                    m0_dec.add(&upd_cat)
-                } else {
-                    upd_cat
-                };
-                if self.cfg.decayed_ef && self.m0_nonzero {
-                    let mut flat_r = Aw::<R>::default();
-                    for rh in &self.r_ef {
-                        flat_r.extend(rh);
-                    }
-                    let r_prod = mul_rows(p, &flat_r, gam_final, hh); // |R_prev| < 2^20 -> < 2^40
-                    let r_dec = tv(p, &r_prod, 42, CHUNKBUF_F_A); // back to 2^(F_S + F_A) remainder scale
-                    m_raw = m_raw.add(&r_dec);
+                if let Some(at) = m0_at {
+                    m_raw = m_raw.add(&t7.range(at));
+                }
+                if let Some(at) = r_t {
+                    m_raw = m_raw.add(&t8.range(at));
                 }
 
                 let m_next = tvd(p, &m_raw, 49, CHUNKBUF_F_A, Some(D0)); // 2^24

@@ -81,112 +81,128 @@ fn konst(b: bool) -> Lin {
     Lin { c: b, ws: vec![] }
 }
 
-fn dedup_lin(mut l: Lin) -> Lin {
-    if l.ws.len() > 1 {
-        l.ws.sort_unstable();
-        let mut out = Vec::with_capacity(l.ws.len());
-        let mut i = 0;
-        while i < l.ws.len() {
-            if i + 1 < l.ws.len() && l.ws[i] == l.ws[i + 1] {
-                i += 2;
-            } else {
-                out.push(l.ws[i]);
-                i += 1;
-            }
-        }
-        l.ws = out;
-    }
-    l
-}
-
-fn subst_lin(l: &Lin, map_wire: impl Fn(usize) -> Lin) -> Lin {
+/// Inline a template form: template wire `w` becomes the form `in_forms[w]` for an input and wire
+/// `row0 + w - in_forms.len()` for a row output; wires listed twice cancel. `buf` is scratch.
+fn subst_lin(l: &Lin, in_forms: &[Lin], row0: usize, buf: &mut Vec<u32>) -> Lin {
+    buf.clear();
     let mut c = l.c;
-    let mut ws = Vec::with_capacity(l.ws.len());
     for &w in &l.ws {
-        let rep = map_wire(w as usize);
-        c ^= rep.c;
-        ws.extend_from_slice(&rep.ws);
+        match in_forms.get(w as usize) {
+            Some(rep) => {
+                c ^= rep.c;
+                buf.extend_from_slice(&rep.ws);
+            }
+            None => buf.push((row0 + (w as usize - in_forms.len())) as u32),
+        }
     }
-    dedup_lin(Lin { c, ws })
+    Lin { c, ws: crate::glue_gen::cancel_pairs(buf) }
 }
 
 /// A 64-bit word as forms, bit `i` first.
 type Word = Vec<Lin>;
 
-/// Inline one 64-byte single-chunk BLAKE3 compression parameterized by constant `(cv_words, flags)`
-/// (`counter = 0, block_len = 64`), emitting exactly `10,752` ARX rows (omitting the `512` pin rows
-/// of `blake3_compress()`) and returning the `256` little-endian digest bit forms
-/// (`state[i] ^ state[i + 8]`).
-///
-/// * `(BLAKE3_IV, BLAKE3_UNKEYED_ROOT_FLAGS = 0x0b)` is used exclusively for `sol_blake3`-exact
-///   Merkle internal nodes `H(L || R)`.
-/// * `(pool_cv_*(), BLAKE3_KEYED_ROOT_FLAGS = 0x1b)` is used for domain-separated `pk_hash`,
-///   `id_leaf`, `chan_nym`, and `nullifier` at zero extra ARX rows.
-fn emit_blake3_64(
-    cv_words: &[u32; 8],
-    flags: u32,
-    left: &[Lin; 256],
-    right: &[Lin; 256],
-    inputs: usize,
-    combined: &mut Vec<Row>,
-) -> [Lin; 256] {
-    let b3 = blake3_compress();
-    assert_eq!(b3.inputs(), BLAKE3_INPUT_BITS, "blake3_compress input width mismatch");
-    assert_eq!(
-        b3.rows().len(),
-        BLAKE3_ARX_ROWS + 512,
-        "blake3_compress template row count mismatch"
-    );
+/// The anonymous-pool section's rows, in circuit order from wire `next`. Each inlined BLAKE3
+/// compression's digest forms depend only on its input forms and its first row, so its `10,752`
+/// ARX rows are recorded as a job and built in parallel by [`PoolRows::finish`].
+struct PoolRows {
+    next: usize,
+    segments: Vec<PoolSegment>,
+}
 
-    let mut in_forms = vec![konst(false); BLAKE3_INPUT_BITS];
-    for i in 0..8 {
-        for j in 0..32 {
-            in_forms[blake3_cv_wire(i, j)] = konst(((cv_words[i] >> j) & 1) == 1);
-        }
-    }
-    for t in 0..8 {
-        for j in 0..32 {
-            in_forms[blake3_block_wire(t, j)] = left[32 * t + j].clone();
-            in_forms[blake3_block_wire(8 + t, j)] = right[32 * t + j].clone();
-        }
-    }
-    // `counter` wires remain `false` (counter = 0).
-    let block_len = BLAKE3_BLOCK_LEN as u32;
-    for j in 0..32 {
-        in_forms[blake3_block_len_wire(j)] = konst(((block_len >> j) & 1) == 1);
-        in_forms[blake3_flags_wire(j)] = konst(((flags >> j) & 1) == 1);
+enum PoolSegment {
+    Rows(Vec<Row>),
+    Blake3 { in_forms: Vec<Lin>, row0: usize },
+}
+
+impl PoolRows {
+    fn new(first_wire: usize) -> Self {
+        Self { next: first_wire, segments: Vec::new() }
     }
 
-    let blk_row0 = inputs + combined.len();
-    let map_bw = |w: usize| -> Lin {
-        if w < BLAKE3_INPUT_BITS {
-            in_forms[w].clone()
-        } else {
-            wire(blk_row0 + (w - BLAKE3_INPUT_BITS))
+    /// Append the row `w = a b + c` and return its output wire.
+    fn push_row(&mut self, a: Lin, b: Lin, c: Lin) -> usize {
+        let out = self.next;
+        self.next += 1;
+        let row = Row { out: out as u32, a, b, c };
+        match self.segments.last_mut() {
+            Some(PoolSegment::Rows(rows)) => rows.push(row),
+            _ => self.segments.push(PoolSegment::Rows(vec![row])),
         }
-    };
-    for r in &b3.rows()[..BLAKE3_ARX_ROWS] {
-        combined.push(Row {
-            out: (blk_row0 + (r.out as usize - BLAKE3_INPUT_BITS)) as u32,
-            a: subst_lin(&r.a, &map_bw),
-            b: subst_lin(&r.b, &map_bw),
-            c: subst_lin(&r.c, &map_bw),
+        out
+    }
+
+    /// Inline one 64-byte single-chunk BLAKE3 compression parameterized by constant
+    /// `(cv_words, flags)` (`counter = 0, block_len = 64`): exactly `10,752` ARX rows (omitting
+    /// the `512` pin rows of `blake3_compress()`), returning the `256` little-endian digest bit
+    /// forms (`state[i] ^ state[i + 8]`).
+    ///
+    /// * `(BLAKE3_IV, BLAKE3_UNKEYED_ROOT_FLAGS = 0x0b)` is used exclusively for `sol_blake3`-exact
+    ///   Merkle internal nodes `H(L || R)`.
+    /// * `(pool_cv_*(), BLAKE3_KEYED_ROOT_FLAGS = 0x1b)` is used for domain-separated `pk_hash`,
+    ///   `id_leaf`, `chan_nym`, and `nullifier` at zero extra ARX rows.
+    fn compress(&mut self, cv_words: &[u32; 8], flags: u32, left: &[Lin; 256], right: &[Lin; 256]) -> [Lin; 256] {
+        let b3 = blake3_compress();
+        assert_eq!(b3.inputs(), BLAKE3_INPUT_BITS, "blake3_compress input width mismatch");
+        assert_eq!(b3.rows().len(), BLAKE3_ARX_ROWS + 512, "blake3_compress template row count mismatch");
+
+        let mut in_forms = vec![konst(false); BLAKE3_INPUT_BITS];
+        for i in 0..8 {
+            for j in 0..32 {
+                in_forms[blake3_cv_wire(i, j)] = konst(((cv_words[i] >> j) & 1) == 1);
+            }
+        }
+        for t in 0..8 {
+            for j in 0..32 {
+                in_forms[blake3_block_wire(t, j)] = left[32 * t + j].clone();
+                in_forms[blake3_block_wire(8 + t, j)] = right[32 * t + j].clone();
+            }
+        }
+        // `counter` wires remain `false` (counter = 0).
+        let block_len = BLAKE3_BLOCK_LEN as u32;
+        for j in 0..32 {
+            in_forms[blake3_block_len_wire(j)] = konst(((block_len >> j) & 1) == 1);
+            in_forms[blake3_flags_wire(j)] = konst(((flags >> j) & 1) == 1);
+        }
+
+        let row0 = self.next;
+        self.next += BLAKE3_ARX_ROWS;
+        let mut buf = Vec::new();
+        let digest = core::array::from_fn(|k| {
+            let pin_row = &b3.rows()[BLAKE3_ARX_ROWS + k];
+            assert!(
+                pin_row.a.ws.is_empty() && !pin_row.a.c && pin_row.b.ws.is_empty() && !pin_row.b.c,
+                "blake3_compress output pin row {k} is not linear-only"
+            );
+            subst_lin(&pin_row.c, &in_forms, row0, &mut buf)
         });
+        self.segments.push(PoolSegment::Blake3 { in_forms, row0 });
+        digest
     }
-    assert_eq!(
-        inputs + combined.len(),
-        blk_row0 + BLAKE3_ARX_ROWS,
-        "blake3 ARX row count mismatch"
-    );
 
-    core::array::from_fn(|k| {
-        let pin_row = &b3.rows()[BLAKE3_ARX_ROWS + k];
-        assert!(
-            pin_row.a.ws.is_empty() && !pin_row.a.c && pin_row.b.ws.is_empty() && !pin_row.b.c,
-            "blake3_compress output pin row {k} is not linear-only"
-        );
-        subst_lin(&pin_row.c, &map_bw)
-    })
+    /// Append every row to `combined` (whose next row defines the section's first wire).
+    fn finish(self, inputs: usize, combined: &mut Vec<Row>) {
+        let b3 = blake3_compress();
+        let built: Vec<Vec<Row>> = dsig_field::par::map_range(self.segments.len(), 1, |i| match &self.segments[i] {
+            PoolSegment::Rows(rows) => rows.clone(),
+            PoolSegment::Blake3 { in_forms, row0 } => {
+                let mut buf = Vec::new();
+                b3.rows()[..BLAKE3_ARX_ROWS]
+                    .iter()
+                    .map(|r| Row {
+                        out: (row0 + (r.out as usize - BLAKE3_INPUT_BITS)) as u32,
+                        a: subst_lin(&r.a, in_forms, *row0, &mut buf),
+                        b: subst_lin(&r.b, in_forms, *row0, &mut buf),
+                        c: subst_lin(&r.c, in_forms, *row0, &mut buf),
+                    })
+                    .collect()
+            }
+        });
+        combined.reserve(self.next - inputs - combined.len());
+        for rows in built {
+            combined.extend(rows);
+        }
+        assert_eq!(inputs + combined.len(), self.next, "pool section row count mismatch");
+    }
 }
 
 fn push_bytes_fixed(fixed: &mut Vec<(u32, bool)>, base_wire: usize, bytes: &[u8; 32]) {
@@ -363,19 +379,18 @@ impl VoleSystem {
                     }
                 }
                 let blk_row0 = inputs + combined.len();
-                let map_sw = |w: usize| -> Lin {
-                    if w < 768 { in_forms[w].clone() } else { wire(blk_row0 + (w - 768)) }
-                };
+                let mut buf = Vec::new();
+                combined.reserve(s_rows);
                 for r in sha.rows() {
                     combined.push(Row {
                         out: (blk_row0 + (r.out as usize - 768)) as u32,
-                        a: subst_lin(&r.a, &map_sw),
-                        b: subst_lin(&r.b, &map_sw),
-                        c: subst_lin(&r.c, &map_sw),
+                        a: subst_lin(&r.a, &in_forms, blk_row0, &mut buf),
+                        b: subst_lin(&r.b, &in_forms, blk_row0, &mut buf),
+                        c: subst_lin(&r.c, &in_forms, blk_row0, &mut buf),
                     });
                 }
                 debug_assert_eq!(inputs + combined.len(), blk_row0 + s_rows);
-                prev_out = Some(sha.outputs().iter().map(|o| subst_lin(o, &map_sw)).collect());
+                prev_out = Some(sha.outputs().iter().map(|o| subst_lin(o, &in_forms, blk_row0, &mut buf)).collect());
             }
             let final_bits = prev_out.expect("at least one active SHA-256 block");
             (0..4)
@@ -478,15 +493,14 @@ impl VoleSystem {
         }
 
         let prog_row0 = inputs + combined.len();
-        let map_pw = |w: usize| -> Lin {
-            if w < p_in { prog_in[w].clone() } else { wire(prog_row0 + (w - p_in)) }
-        };
+        let mut buf = Vec::new();
+        combined.reserve(prog.rows().len());
         for r in prog.rows() {
             combined.push(Row {
                 out: (prog_row0 + (r.out as usize - p_in)) as u32,
-                a: subst_lin(&r.a, &map_pw),
-                b: subst_lin(&r.b, &map_pw),
-                c: subst_lin(&r.c, &map_pw),
+                a: subst_lin(&r.a, &prog_in, prog_row0, &mut buf),
+                b: subst_lin(&r.b, &prog_in, prog_row0, &mut buf),
+                c: subst_lin(&r.c, &prog_in, prog_row0, &mut buf),
             });
         }
         let prog_out_first = prog.wires() - p_in - 64 * io;
@@ -516,18 +530,16 @@ impl VoleSystem {
         }
         debug_assert_eq!(cdj_in.len(), cdj_in_len);
         let cdj_row0 = inputs + combined.len();
-        let map_dw = |w: usize| -> Lin {
-            if w < cdj_in_len { cdj_in[w].clone() } else { wire(cdj_row0 + (w - cdj_in_len)) }
-        };
+        combined.reserve(cdj.rows().len());
         for r in cdj.rows() {
             combined.push(Row {
                 out: (cdj_row0 + (r.out as usize - cdj_in_len)) as u32,
-                a: subst_lin(&r.a, &map_dw),
-                b: subst_lin(&r.b, &map_dw),
-                c: subst_lin(&r.c, &map_dw),
+                a: subst_lin(&r.a, &cdj_in, cdj_row0, &mut buf),
+                b: subst_lin(&r.b, &cdj_in, cdj_row0, &mut buf),
+                c: subst_lin(&r.c, &cdj_in, cdj_row0, &mut buf),
             });
         }
-        let cdj_accept = subst_lin(&cdj.outputs()[0], &map_dw);
+        let cdj_accept = subst_lin(&cdj.outputs()[0], &cdj_in, cdj_row0, &mut buf);
 
         // 5. Collect constant claims and P-256 shared `(qx, qy, e)` forms.
         let reads_p256: Vec<Word> = sched.reads(CALL_P256).into_iter().map(|(_, e)| mem[e.cell()].clone()).collect();
@@ -574,38 +586,11 @@ impl VoleSystem {
             let cv_nym = pool_cv_channym();
             let cv_null = pool_cv_nullif();
 
-            let pk_hash = emit_blake3_64(
-                &cv_pk,
-                BLAKE3_KEYED_ROOT_FLAGS,
-                &qx_bits,
-                &qy_bits,
-                inputs,
-                &mut combined,
-            );
-            let id_leaf = emit_blake3_64(
-                &cv_leaf,
-                BLAKE3_KEYED_ROOT_FLAGS,
-                &pk_hash,
-                &nk_bits,
-                inputs,
-                &mut combined,
-            );
-            let chan_nym = emit_blake3_64(
-                &cv_nym,
-                BLAKE3_KEYED_ROOT_FLAGS,
-                &nk_bits,
-                &chan_pda_bits,
-                inputs,
-                &mut combined,
-            );
-            let nullifier = emit_blake3_64(
-                &cv_null,
-                BLAKE3_KEYED_ROOT_FLAGS,
-                &nk_bits,
-                &nonce_bits,
-                inputs,
-                &mut combined,
-            );
+            let mut pool_rows = PoolRows::new(inputs + combined.len());
+            let pk_hash = pool_rows.compress(&cv_pk, BLAKE3_KEYED_ROOT_FLAGS, &qx_bits, &qy_bits);
+            let id_leaf = pool_rows.compress(&cv_leaf, BLAKE3_KEYED_ROOT_FLAGS, &pk_hash, &nk_bits);
+            let chan_nym = pool_rows.compress(&cv_nym, BLAKE3_KEYED_ROOT_FLAGS, &nk_bits, &chan_pda_bits);
+            let nullifier = pool_rows.compress(&cv_null, BLAKE3_KEYED_ROOT_FLAGS, &nk_bits, &nonce_bits);
 
             let mut cur = id_leaf;
             for lvl in 0..depth {
@@ -615,26 +600,13 @@ impl VoleSystem {
                 let mut right: [Lin; 256] = core::array::from_fn(|_| konst(false));
                 for k in 0..256 {
                     let diff = cur[k].xor(&sib[k]);
-                    let out_w = (inputs + combined.len()) as u32;
-                    combined.push(Row {
-                        out: out_w,
-                        a: dir.clone(),
-                        b: diff,
-                        c: Lin::zero(),
-                    });
-                    let t = wire(out_w as usize);
+                    let t = wire(pool_rows.push_row(dir.clone(), diff, Lin::zero()));
                     left[k] = cur[k].xor(&t);
                     right[k] = sib[k].xor(&t);
                 }
-                cur = emit_blake3_64(
-                    &BLAKE3_IV,
-                    BLAKE3_UNKEYED_ROOT_FLAGS,
-                    &left,
-                    &right,
-                    inputs,
-                    &mut combined,
-                );
+                cur = pool_rows.compress(&BLAKE3_IV, BLAKE3_UNKEYED_ROOT_FLAGS, &left, &right);
             }
+            pool_rows.finish(inputs, &mut combined);
 
             PoolCircuitMeta {
                 depth,
@@ -684,7 +656,8 @@ impl VoleSystem {
             live_roots.extend(pm.nullifier.iter().cloned());
             live_roots.extend(pm.root.iter().cloned());
         }
-        sys.circuit = crate::glue_gen::simplify_circuit_with_fixed_and_roots(&sys.circuit, &simp_fixed, &live_roots);
+        let raw = std::mem::replace(&mut sys.circuit, Circuit::from_rows(0, Vec::new(), Vec::new()).expect("empty circuit"));
+        sys.circuit = crate::glue_gen::simplify_circuit_with_fixed_and_roots(raw, &simp_fixed, &live_roots);
         Ok(sys)
     }
 
@@ -804,16 +777,27 @@ impl VoleSystem {
         let Ok((fixed, claims, _)) = self.try_instance(stmt) else {
             return false;
         };
-        self.circuit.sat(w) && fixed.iter().all(|&(i, b)| w[i as usize] == b) && claims.iter().all(|(l, b)| l.eval(w) == *b)
+        self.circuit.sat(w) && Self::instance_holds(&fixed, &claims, w)
+    }
+
+    /// Whether `w` meets the fixed wires and claims (its rows are not checked).
+    fn instance_holds(fixed: &[(u32, bool)], claims: &[(Lin, bool)], w: &[bool]) -> bool {
+        fixed.iter().all(|&(i, b)| w[i as usize] == b) && claims.iter().all(|(l, b)| l.eval(w) == *b)
     }
 
     /// Whether `w` satisfies every row, fixed wire and claim of `(stmt, pool_stmt)`'s anonymous-pool
     /// instance.
     pub fn holds_pool(&self, stmt: &Statement, pool_stmt: &PoolStatement, w: &[bool]) -> bool {
+        self.circuit.sat(w) && self.pool_instance_holds(stmt, pool_stmt, w)
+    }
+
+    /// [`Self::holds_pool`] for an assignment produced by evaluating the circuit (its rows hold by
+    /// construction, so only the fixed wires and claims are checked).
+    pub(crate) fn pool_instance_holds(&self, stmt: &Statement, pool_stmt: &PoolStatement, w: &[bool]) -> bool {
         let Ok((fixed, claims, _)) = self.instance_pool(stmt, pool_stmt) else {
             return false;
         };
-        self.circuit.sat(w) && fixed.iter().all(|&(i, b)| w[i as usize] == b) && claims.iter().all(|(l, b)| l.eval(w) == *b)
+        w.len() == self.circuit.wires() && Self::instance_holds(&fixed, &claims, w)
     }
 
     /// Bit `bit` of the program's output word `word`.

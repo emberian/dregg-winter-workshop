@@ -488,18 +488,7 @@ fn lin_add(a: &Lin, b: &Lin) -> Lin {
 
 fn dedup_lin(mut l: Lin) -> Lin {
     if l.ws.len() > 1 {
-        l.ws.sort_unstable();
-        let mut out = Vec::with_capacity(l.ws.len());
-        let mut i = 0;
-        while i < l.ws.len() {
-            if i + 1 < l.ws.len() && l.ws[i] == l.ws[i + 1] {
-                i += 2;
-            } else {
-                out.push(l.ws[i]);
-                i += 1;
-            }
-        }
-        l.ws = out;
+        l.ws = cancel_pairs(&mut l.ws);
     }
     l
 }
@@ -775,7 +764,7 @@ pub fn build_cdj_xorand_after_prefix(desc: &PiopDescriptor, prefix: &[u8], cdj_l
 /// wires `fixed_inputs`: preserves every wire index (`0..circuit.wires()`), turning any row whose
 /// product simplifies (`0 * B`, `1 * B`, `A * A`, `A * (A + 1)`) into a linear row (`Slot::Derived`
 /// in `panzk-voleith`, zero committed wires).
-pub fn simplify_circuit_with_fixed(circuit: &Circuit, fixed_inputs: &[(u32, bool)]) -> Circuit {
+pub fn simplify_circuit_with_fixed(circuit: Circuit, fixed_inputs: &[(u32, bool)]) -> Circuit {
     simplify_circuit_with_fixed_and_roots(circuit, fixed_inputs, &[])
 }
 
@@ -783,82 +772,80 @@ pub fn simplify_circuit_with_fixed(circuit: &Circuit, fixed_inputs: &[(u32, bool
 /// `circuit.outputs()` and `extra_live_roots`: any row whose output wire cannot affect any live
 /// root is replaced by the derived zero form (`Slot::Derived`, zero committed wires) while keeping
 /// all wire indices unchanged.
+///
+/// Rows are rewritten in place. A product already committed by an earlier row (same operand wire
+/// lists) becomes a linear row reading that row's output; a linear row of at most 32 wires is
+/// substituted into every later form that reads it.
 pub fn simplify_circuit_with_fixed_and_roots(
-    circuit: &Circuit,
+    circuit: Circuit,
     fixed_inputs: &[(u32, bool)],
     extra_live_roots: &[Lin],
 ) -> Circuit {
-    let inputs = circuit.inputs();
-    let total_wires = circuit.wires();
-    let mut env: Vec<Option<Lin>> = vec![None; total_wires];
+    let (inputs, mut rows, outputs) = circuit.into_parts();
+    let total_wires = inputs + rows.len();
+    let mut env = KnownForms::new(total_wires);
     for &(w, b) in fixed_inputs {
         if (w as usize) < inputs {
-            env[w as usize] = Some(Lin { c: b, ws: Vec::new() });
+            env.set(w, b, &[]);
         }
     }
 
-    let subst = |l: &Lin, env: &[Option<Lin>]| -> Lin {
-        let mut c = l.c;
-        let mut ws = Vec::with_capacity(l.ws.len());
-        for &w in &l.ws {
-            if let Some(rep) = &env[w as usize] {
-                c ^= rep.c;
-                ws.extend_from_slice(&rep.ws);
-            } else {
-                ws.push(w);
-            }
-        }
-        dedup_lin(Lin { c, ws })
-    };
-
-    let mut rows = Vec::with_capacity(circuit.rows().len());
-    let zero = Lin { c: false, ws: Vec::new() };
-    let mut quad_cse: HashMap<(Vec<u32>, Vec<u32>), (u32, bool, bool, Lin)> = HashMap::new();
-    for r in circuit.rows() {
-        let a = subst(&r.a, &env);
-        let b = subst(&r.b, &env);
-        let c = subst(&r.c, &env);
-        let (na, nb, nc) = if a.ws.is_empty() {
-            let rhs = if a.c { dedup_lin(lin_add(&b, &c)) } else { c };
-            (zero.clone(), zero.clone(), rhs)
+    let mut scratch = SubstScratch::default();
+    let mut quad_cse = QuadCse::with_capacity(rows.len());
+    for k in 0..rows.len() {
+        let (done, rest) = rows.split_at_mut(k);
+        let r = &mut rest[0];
+        scratch.subst_in_place(&mut r.a, &env);
+        scratch.subst_in_place(&mut r.b, &env);
+        scratch.subst_in_place(&mut r.c, &env);
+        let (a, b, c) = (&r.a, &r.b, &r.c);
+        let linear = if a.ws.is_empty() {
+            Some(if a.c { dedup_lin(lin_add(b, c)) } else { c.clone() })
         } else if b.ws.is_empty() {
-            let rhs = if b.c { dedup_lin(lin_add(&a, &c)) } else { c };
-            (zero.clone(), zero.clone(), rhs)
+            Some(if b.c { dedup_lin(lin_add(a, c)) } else { c.clone() })
         } else if a.ws == b.ws {
             // In GF(2): `a * a = a` when `a.c == b.c`, and `a * (a + 1) = 0` when `a.c != b.c`.
-            let rhs = if a.c == b.c { dedup_lin(lin_add(&a, &c)) } else { c };
-            (zero.clone(), zero.clone(), rhs)
+            Some(if a.c == b.c { dedup_lin(lin_add(a, c)) } else { c.clone() })
         } else {
-            let (ka, ca, kb, cb) = if a.ws <= b.ws {
-                (a.ws.clone(), a.c, b.ws.clone(), b.c)
-            } else {
-                (b.ws.clone(), b.c, a.ws.clone(), a.c)
-            };
-            if let Some(&(prev_out, ca0, cb0, ref c0)) = quad_cse.get(&(ka.clone(), kb.clone())) {
-                let mut rhs = Lin {
-                    c: (ca0 && cb0) ^ (ca && cb) ^ c0.c ^ c.c,
-                    ws: vec![prev_out],
-                };
-                if cb0 ^ cb {
-                    rhs.ws.extend_from_slice(&ka);
+            let swap = a.ws > b.ws;
+            let ((ka, ca), (kb, cb)) = if swap { ((&b.ws, b.c), (&a.ws, a.c)) } else { ((&a.ws, a.c), (&b.ws, b.c)) };
+            match quad_cse.get(done, ka, kb) {
+                Some((prev, prev_swap)) => {
+                    let (ca0, cb0) = if prev_swap { (prev.b.c, prev.a.c) } else { (prev.a.c, prev.b.c) };
+                    let mut rhs = Lin { c: (ca0 && cb0) ^ (ca && cb) ^ prev.c.c ^ c.c, ws: vec![prev.out] };
+                    if cb0 ^ cb {
+                        rhs.ws.extend_from_slice(ka);
+                    }
+                    if ca0 ^ ca {
+                        rhs.ws.extend_from_slice(kb);
+                    }
+                    rhs.ws.extend_from_slice(&prev.c.ws);
+                    rhs.ws.extend_from_slice(&c.ws);
+                    Some(dedup_lin(rhs))
                 }
-                if ca0 ^ ca {
-                    rhs.ws.extend_from_slice(&kb);
+                None => {
+                    quad_cse.insert(ka, kb, k, swap);
+                    None
                 }
-                rhs.ws.extend_from_slice(&c0.ws);
-                rhs.ws.extend_from_slice(&c.ws);
-                (zero.clone(), zero.clone(), dedup_lin(rhs))
-            } else {
-                quad_cse.insert((ka, kb), (r.out, ca, cb, c.clone()));
-                (a, b, c)
             }
         };
-        if na.ws.is_empty() && nb.ws.is_empty() && nc.ws.len() <= 32 {
-            env[r.out as usize] = Some(nc.clone());
+        if let Some(nc) = linear {
+            r.a = Lin::zero();
+            r.b = Lin::zero();
+            r.c = nc;
+            if r.c.ws.len() <= 32 {
+                env.set(r.out, r.c.c, &r.c.ws);
+            }
         }
-        rows.push(Row { out: r.out, a: na, b: nb, c: nc });
     }
-    let outputs: Vec<Lin> = circuit.outputs().iter().map(|o| subst(o, &env)).collect();
+    let outputs: Vec<Lin> = outputs
+        .iter()
+        .map(|o| {
+            let mut o = o.clone();
+            scratch.subst_in_place(&mut o, &env);
+            o
+        })
+        .collect();
     if !extra_live_roots.is_empty() {
         let mut live = vec![false; total_wires];
         for l in outputs.iter().chain(extra_live_roots.iter()) {
@@ -868,9 +855,9 @@ pub fn simplify_circuit_with_fixed_and_roots(
         }
         for r in rows.iter_mut().rev() {
             if !live[r.out as usize] {
-                r.a = zero.clone();
-                r.b = zero.clone();
-                r.c = zero.clone();
+                r.a = Lin::zero();
+                r.b = Lin::zero();
+                r.c = Lin::zero();
             } else {
                 for &w in r.a.ws.iter().chain(&r.b.ws).chain(&r.c.ws) {
                     live[w as usize] = true;
@@ -879,6 +866,197 @@ pub fn simplify_circuit_with_fixed_and_roots(
         }
     }
     Circuit::from_rows(inputs, rows, outputs).expect("ordered simplified circuit")
+}
+
+/// The wires known to equal a linear form (a fixed input, or a linear row's output), the forms
+/// kept in one arena.
+struct KnownForms {
+    known: Vec<u64>,
+    constant: Vec<u64>,
+    span: Vec<(u32, u32)>,
+    arena: Vec<u32>,
+}
+
+impl KnownForms {
+    fn new(wires: usize) -> Self {
+        let words = wires.div_ceil(64);
+        Self { known: vec![0; words], constant: vec![0; words], span: vec![(0, 0); wires], arena: Vec::new() }
+    }
+
+    fn set(&mut self, w: u32, c: bool, ws: &[u32]) {
+        let w = w as usize;
+        self.known[w / 64] |= 1 << (w % 64);
+        self.constant[w / 64] = (self.constant[w / 64] & !(1 << (w % 64))) | ((c as u64) << (w % 64));
+        self.span[w] = (self.arena.len() as u32, ws.len() as u32);
+        self.arena.extend_from_slice(ws);
+    }
+
+    #[inline(always)]
+    fn is_known(&self, w: u32) -> bool {
+        (self.known[w as usize / 64] >> (w % 64)) & 1 == 1
+    }
+
+    /// The form of wire `w` as `(constant, wires)`, if known.
+    #[inline(always)]
+    fn get(&self, w: u32) -> Option<(bool, &[u32])> {
+        let w = w as usize;
+        if (self.known[w / 64] >> (w % 64)) & 1 == 0 {
+            return None;
+        }
+        let (start, len) = self.span[w];
+        Some(((self.constant[w / 64] >> (w % 64)) & 1 == 1, &self.arena[start as usize..(start + len) as usize]))
+    }
+}
+
+/// Scratch buffers for substituting known linear forms into a form.
+#[derive(Default)]
+struct SubstScratch {
+    plain: Vec<u32>,
+    extra: Vec<u32>,
+}
+
+impl SubstScratch {
+    /// Replace each wire of `l` that `env` knows by its form, cancelling wires listed twice; the
+    /// result's wires are sorted. A form whose wires are strictly increasing and none known (the
+    /// common case) keeps its allocation untouched.
+    fn subst_in_place(&mut self, l: &mut Lin, env: &KnownForms) {
+        if l.ws.windows(2).all(|p| p[0] < p[1]) && l.ws.iter().all(|&w| !env.is_known(w)) {
+            return;
+        }
+        self.plain.clear();
+        self.extra.clear();
+        let mut canonical = true;
+        let mut prev: Option<u32> = None;
+        for &w in &l.ws {
+            canonical &= prev.is_none_or(|p| p < w);
+            prev = Some(w);
+            match env.get(w) {
+                Some((c, ws)) => {
+                    l.c ^= c;
+                    self.extra.extend_from_slice(ws);
+                }
+                None => self.plain.push(w),
+            }
+        }
+        if canonical && self.plain.len() == l.ws.len() {
+            return;
+        }
+        if !canonical {
+            self.plain.extend_from_slice(&self.extra);
+            l.ws = cancel_pairs(&mut self.plain);
+            return;
+        }
+        // `plain` is strictly increasing; `extra` cancels within itself, then against `plain`.
+        let extra = cancel_pairs(&mut self.extra);
+        l.ws.clear();
+        let (mut i, mut j) = (0, 0);
+        while i < self.plain.len() && j < extra.len() {
+            match self.plain[i].cmp(&extra[j]) {
+                core::cmp::Ordering::Less => {
+                    l.ws.push(self.plain[i]);
+                    i += 1;
+                }
+                core::cmp::Ordering::Greater => {
+                    l.ws.push(extra[j]);
+                    j += 1;
+                }
+                core::cmp::Ordering::Equal => {
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        l.ws.extend_from_slice(&self.plain[i..]);
+        l.ws.extend_from_slice(&extra[j..]);
+    }
+}
+
+/// The wires of `buf` that occur an odd number of times, sorted (the wire list of the form whose
+/// terms are `buf`); `buf` is left sorted. A list of at most one wire is returned as is.
+pub(crate) fn cancel_pairs(buf: &mut [u32]) -> Vec<u32> {
+    if buf.len() <= 1 {
+        return buf.to_vec();
+    }
+    buf.sort_unstable();
+    let mut out = Vec::with_capacity(buf.len());
+    let mut i = 0;
+    while i < buf.len() {
+        if i + 1 < buf.len() && buf[i] == buf[i + 1] {
+            i += 2;
+        } else {
+            out.push(buf[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The quadratic rows seen so far, keyed exactly by their ordered operand wire lists `(ka, kb)`
+/// (the smaller list first). Entries name the row itself, so the map holds no key copies; a
+/// 64-bit hash finds the candidates and the row's own forms confirm the match.
+struct QuadCse {
+    head: HashMap<u64, u32, core::hash::BuildHasherDefault<MixedU64>>,
+    /// Per entry: the row index, whether its operands were swapped, and the next entry in its bucket.
+    entries: Vec<(u32, bool, u32)>,
+}
+
+/// A hasher for keys that are already well-mixed `u64`s.
+#[derive(Default)]
+struct MixedU64(u64);
+
+impl core::hash::Hasher for MixedU64 {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(8) ^ b as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.0 = v;
+    }
+}
+
+impl QuadCse {
+    const NONE: u32 = u32::MAX;
+
+    fn with_capacity(n: usize) -> Self {
+        Self { head: HashMap::with_capacity_and_hasher(n, Default::default()), entries: Vec::with_capacity(n) }
+    }
+
+    fn hash(ka: &[u32], kb: &[u32]) -> u64 {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = (ka.len() as u64).wrapping_mul(K);
+        for &w in ka.iter().chain(kb) {
+            h = (h.rotate_left(5) ^ w as u64).wrapping_mul(K);
+        }
+        h ^ (h >> 29)
+    }
+
+    /// The earlier row committing `(ka + .)(kb + .)` and whether its operands were swapped.
+    fn get<'r>(&self, rows: &'r [Row], ka: &[u32], kb: &[u32]) -> Option<(&'r Row, bool)> {
+        let mut e = *self.head.get(&Self::hash(ka, kb))?;
+        while e != Self::NONE {
+            let (k, swap, next) = self.entries[e as usize];
+            let r = &rows[k as usize];
+            let (ra, rb) = if swap { (&r.b.ws, &r.a.ws) } else { (&r.a.ws, &r.b.ws) };
+            if ra.as_slice() == ka && rb.as_slice() == kb {
+                return Some((r, swap));
+            }
+            e = next;
+        }
+        None
+    }
+
+    fn insert(&mut self, ka: &[u32], kb: &[u32], row: usize, swap: bool) {
+        let id = self.entries.len() as u32;
+        let slot = self.head.entry(Self::hash(ka, kb)).or_insert(Self::NONE);
+        self.entries.push((row as u32, swap, *slot));
+        *slot = id;
+    }
 }
 
 /// Build the `PanZk.Passkey.DfaXorAnd.dfaCircuit` XOR-AND circuit for any `1 <= cdj_len <= 512`

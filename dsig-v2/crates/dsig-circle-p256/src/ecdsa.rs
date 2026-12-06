@@ -11,6 +11,7 @@
 //!   `dsig-realcrypto`), and proves BOTH ECDSA and all 3 `GF(2^128)` MAC tags in a single opening!
 
 use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 use dsig_field::rng::XofRng;
 use dsig_field::Transcript;
@@ -1185,15 +1186,26 @@ fn populate_ecdsa_witness(
     Some(input)
 }
 
-/// Inspect the exact `QuadProgram` layer dimensions (identical for all `(z1, z2)` and public
-/// inputs, so the prover knows exact `mask_base_slot` before Phase-1 `CircleBaseFold::commit`!).
-fn program_shape_template(slots: &WitnessSlots, linked: bool) -> QuadProgram {
+/// The `QuadProgram` layer dimensions (identical for all `(z1, z2)` and public inputs, so the
+/// prover knows the exact `mask_base_slot` before Phase-1 `CircleBaseFold::commit`), assembled
+/// once per `(params, linked)` and shared for the life of the process.
+fn program_shape_template(params: &CircleBaseFoldParams, linked: bool) -> &'static QuadProgram {
+    type Cache = Mutex<Vec<((CircleBaseFoldParams, bool), &'static QuadProgram)>>;
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    let mut list = CACHE.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap();
+    if let Some(&(_, prog)) = list.iter().find(|(key, _)| *key == (*params, linked)) {
+        return prog;
+    }
     let dummy_pub = if linked {
         EcdsaPublic::Linked
     } else {
         EcdsaPublic::Standalone { qx: &[0u8; 32], qy: &[0u8; 32], e: &[0u8; 32] }
     };
-    assemble_ecdsa_program(slots, dummy_pub, Fp256::TWO, Fp256::THREE)
+    let slots = WitnessSlots::new(params, linked);
+    let prog: &'static QuadProgram =
+        Box::leak(Box::new(assemble_ecdsa_program(&slots, dummy_pub, Fp256::TWO, Fp256::THREE)));
+    list.push(((*params, linked), prog));
+    prog
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1253,8 +1265,7 @@ impl CircleEcdsaProof {
         }
         let profile = CircleP256Profile::from_tag(bytes[4])?;
         let params = CircleBaseFoldParams::for_profile(profile, 12);
-        let slots = WitnessSlots::new(&params, false);
-        let tmpl = program_shape_template(&slots, false);
+        let tmpl = program_shape_template(&params, false);
 
         let mut rest = &bytes[5..];
         if rest.len() < params.digest_bytes + 4 {
@@ -1308,7 +1319,7 @@ fn prove_standalone_inner<S: CircleScalar>(
     let slots = WitnessSlots::new(params, false);
     let mut input = populate_ecdsa_witness(&slots, qx, qy, e, r, s, None, rng)
         .ok_or(CircleEcdsaError::InvalidWitness("invalid P-256 ECDSA signature"))?;
-    let tmpl = program_shape_template(&slots, false);
+    let tmpl = program_shape_template(params, false);
     let masks = QuadGkrMasks::<S>::sample_and_write(&tmpl, slots.gkr_mask_base, &mut input, rng)?;
     let (com, state) = basefold::commit::<S>(params, input.clone(), rng)?;
 
@@ -1498,8 +1509,7 @@ impl CircleLinkedProof {
         }
         let profile = CircleP256Profile::from_tag(bytes[4])?;
         let params = CircleBaseFoldParams::for_profile(profile, linked_log_deg(profile));
-        let slots = WitnessSlots::new(&params, true);
-        let tmpl = program_shape_template(&slots, true);
+        let tmpl = program_shape_template(&params, true);
 
         let mut rest = &bytes[5..];
         if rest.len() < params.digest_bytes + 4 {
@@ -1607,7 +1617,7 @@ fn commit_linked_inner<S: CircleScalar>(
     let slots = WitnessSlots::new(&params, true);
     let mut input = populate_ecdsa_witness(&slots, qx, qy, e, r, s, Some(mac_masks), rng)
         .ok_or(CircleEcdsaError::InvalidWitness("invalid P-256 ECDSA signature"))?;
-    let tmpl = program_shape_template(&slots, true);
+    let tmpl = program_shape_template(&params, true);
     let gkr_masks = QuadGkrMasks::<S>::sample_and_write(&tmpl, slots.gkr_mask_base, &mut input, rng)?;
     let ml_mask_base = slots.gkr_mask_base + gkr_masks.layout.total_base_slots;
     let ml_masks = MacLinkMasks::<S>::sample_and_write(ml_mask_base, &mut input, rng)?;
@@ -1692,7 +1702,7 @@ fn verify_linked_inner<S: CircleScalar>(
         return Err(CircleEcdsaError::BaseFold(BaseFoldError::Shape));
     }
     let slots = WitnessSlots::new(params, true);
-    let tmpl = program_shape_template(&slots, true);
+    let tmpl = program_shape_template(params, true);
     let gkr_layout = MaskLayout::compute::<S>(&tmpl, slots.gkr_mask_base);
     let ml_mask_base = slots.gkr_mask_base + gkr_layout.total_base_slots;
     let ml_slots = MacLinkWitnessSlots {
