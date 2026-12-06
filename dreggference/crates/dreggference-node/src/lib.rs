@@ -22,6 +22,7 @@ pub mod quorum_net;
 pub mod smollm;
 pub mod stream_dispute;
 pub mod stream_failover;
+pub mod worker_ed448;
 
 use thiserror::Error;
 
