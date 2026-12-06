@@ -1,29 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 // One workgroup per column i of block jb: the slot spectrum of the mask polynomial,
 //   f'_i^ = n^-1 sum_b a_b^ . NTT(w~_{b, jb N + i}),   w~(X) = sum_c W[b N + c] X^-c,  X^-c = -X^(N - c),
-// written transposed (V[r N + i]); zero for columns past the weight. Weights are the packed int8 matrix
-// wp[k / 4][col] (byte k % 4); ahat holds the Shoup pair of NTT(a_b)[r] at word 2 (b N + r).
+// written coalesced by column as O[i * N + r] (then transposed by q_transpose mode 0 into V[r * N + i]);
+// zero for columns past the weight. Weights are column-major packed int8 words wp_col[col * k4n + k / 4]
+// (byte k % 4, trailing bytes past kdim are 0); ahat holds Shoup pairs of NTT(a_b)[r] at word 2 (b N + r).
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "ntt_q.glsl"
 
 layout(local_size_x = WGS) in;
-layout(set = 0, binding = 1) writeonly buffer VB { uint64_t V[]; };
-layout(set = 0, binding = 2) readonly buffer WB { uint wp[]; };
+layout(set = 0, binding = 1) writeonly buffer OB { uint64_t O[]; };
+layout(set = 0, binding = 2) readonly buffer WB { uint wp_col[]; };
 layout(set = 0, binding = 3) readonly buffer AB { uint64_t ahat[]; };
 layout(push_constant) uniform Push {
     uint jb;
     uint ncols;
     uint kdim;
-    uint pad;
+    uint k4n;
 } pc;
 
-int wval(uint col, uint k) {
-    if (k >= pc.kdim) {
-        return 0;
-    }
-    return bitfieldExtract(int(wp[(k >> 2) * pc.ncols + col]), int((k & 3u) * 8u), 8);
-}
+#define W4PT ((N / 4u) >= WG ? (N / 4u) / WG : 1u)
 
 void main() {
     uint t = gl_LocalInvocationID.x;
@@ -35,26 +31,44 @@ void main() {
     }
     if (col < pc.ncols) {
         uint nb = (pc.kdim + N - 1u) / N;
+        uint col_base = col * pc.k4n;
         for (uint b = 0u; b < nb; ++b) {
-            memoryBarrierShared();
-            barrier();
-            [[unroll]] for (uint q = 0u; q < EPC; ++q) {
-                uint idx = t + WG * q;
-                int v = wval(col, b * N + (idx == 0u ? 0u : N - idx));
-                sh[idx] = res_small(idx == 0u ? v : -v);
+            if (b > 0u) {
+                memoryBarrierShared();
+                barrier();
+            }
+            uint k4_base = (b * N) >> 2;
+            [[unroll]] for (uint q = 0u; q < W4PT; ++q) {
+                uint j = t + WG * q;
+                if (j < N / 4u) {
+                    uint k4 = k4_base + j;
+                    uint word = (k4 < pc.k4n) ? wp_col[col_base + k4] : 0u;
+                    uint c0 = j << 2;
+                    int v0 = bitfieldExtract(int(word), 0, 8);
+                    int v1 = bitfieldExtract(int(word), 8, 8);
+                    int v2 = bitfieldExtract(int(word), 16, 8);
+                    int v3 = bitfieldExtract(int(word), 24, 8);
+                    sh[c0 == 0u ? 0u : (N - c0)] = res_small(c0 == 0u ? v0 : -v0);
+                    sh[N - (c0 + 1u)] = res_small(-v1);
+                    sh[N - (c0 + 2u)] = res_small(-v2);
+                    sh[N - (c0 + 3u)] = res_small(-v3);
+                }
             }
             ntt_fwd(t);
             [[unroll]] for (uint q = 0u; q < EPC; ++q) {
                 uint r = t + WG * q;
                 uint a = 2u * (b * N + r);
-                acc[q] = addq(acc[q], mul_shoup(sh[rev(r)], ahat[a], ahat[a + 1u]));
+                acc[q] = red_2q(acc[q] + mul_shoup_lazy(sh[rev(r)], ahat[a], ahat[a + 1u]));
             }
         }
+        uint64_t ninv = tab[TAB_NINV];
+        uint64_t ninv_s = tab[TAB_NINV + 1u];
         [[unroll]] for (uint q = 0u; q < EPC; ++q) {
-            acc[q] = mul_shoup(acc[q], tab[TAB_NINV], tab[TAB_NINV + 1u]);
+            acc[q] = mul_shoup(acc[q], ninv, ninv_s);
         }
     }
+    uint out_base = i * N;
     [[unroll]] for (uint q = 0u; q < EPC; ++q) {
-        V[(t + WG * q) * N + i] = acc[q];
+        O[out_base + (t + WG * q)] = acc[q];
     }
 }

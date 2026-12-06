@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 // One workgroup per NTT slot r: the negacyclic transform over the column index of row r of the transposed mask
-// spectra, D_r[j] = sum_i f'_i^[r] psi^((2j + 1) i), gathered straight into the slot spectra of the chain inputs
-// (rows 0 .. N/2 of O are W+_k^, rows N/2 .. N are W-_k^):
-//   W+_k^[r] = D_r[j],   W-_k^[N - 1 - r] = D_r[N - 1 - j],   2j + 1 = (2r + 1) 5^-k mod 2N.
+// spectra, D_r[j] = sum_i f'_i^[r] psi^((2j + 1) i), gathered coalesced into row r of O:
+//   O[r * N + k]         = D_r[j]           (= W+_k^[r])
+//   O[r * N + N / 2 + k] = D_r[N - 1 - j]   (= W-_k^[N - 1 - r])
+// where 2j + 1 = (2r + 1) 5^-k mod 2N. q_transpose mode 1 then transposes O -> V (flipping r on the minus half).
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "ntt_q.glsl"
@@ -22,17 +23,20 @@ layout(push_constant) uniform Push {
 void main() {
     uint t = gl_LocalInvocationID.x;
     uint r = gl_WorkGroupID.x;
+    uint row_base = r * N;
     [[unroll]] for (uint q = 0u; q < EPC; ++q) {
         uint i = t + WG * q;
-        sh[i] = V[r * N + i];
+        sh[i] = V[row_base + i];
     }
     ntt_fwd(t);
+    uint two_r1 = 2u * r + 1u;
+    uint mask2n = 2u * N - 1u;
     [[unroll]] for (uint q = 0u; q < KPT; ++q) {
         uint k = t + WG * q;
         if (k < N / 2u) {
-            uint j = (((2u * r + 1u) * uint(tab[TAB_HK + k])) & (2u * N - 1u)) >> 1;
-            O[k * N + r] = sh[rev(j)];
-            O[(N / 2u + k) * N + (N - 1u - r)] = sh[rev(N - 1u - j)];
+            uint j = (two_r1 * uint(tab[TAB_HK + k]) & mask2n) >> 1;
+            O[row_base + k] = sh[rev(j)];
+            O[row_base + (N / 2u + k)] = sh[rev(N - 1u - j)];
         }
     }
 }

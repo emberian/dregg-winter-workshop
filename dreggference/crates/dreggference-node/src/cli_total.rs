@@ -199,7 +199,12 @@ impl QuorumFlags {
         let e = self.byzantine.unwrap_or(1);
         let t = match self.threshold {
             Some(t) => t,
-            None => n.checked_sub(1 + 2 * e).filter(|&t| t > 0).ok_or(format!("{n} shards cannot tolerate {e} liars"))?,
+            None => e
+                .checked_mul(2)
+                .and_then(|v| v.checked_add(1))
+                .and_then(|v| n.checked_sub(v))
+                .filter(|&t| t > 0)
+                .ok_or_else(|| format!("{n} shards cannot tolerate {e} liars"))?,
         };
         let mut cfg = QuorumConfig::new(t, n, e).map_err(|e| e.to_string())?;
         cfg.max_per_vendor = self.per_vendor.unwrap_or(cfg.max_per_vendor);
