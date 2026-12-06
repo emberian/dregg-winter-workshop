@@ -26,7 +26,7 @@ use dsig_field::par;
 use dsig_field::rng::XofRng;
 use dsig_field::Transcript;
 
-use crate::circle::{CircleDomain, cached_domain, fold_coeffs_base, fold_scalar_step};
+use crate::circle::{CircleDomain, cached_domain, fold_scalar_in_place};
 use crate::fp256::{CircleScalar, Fp256};
 
 /// Number of low-degree uniform `Fp256` pad slots reserved in `f_0[0..PAD_SLOTS]` for
@@ -184,6 +184,7 @@ impl CircleBaseFoldParams {
             || self.queries == 0
             || self.pad_slots() >= (1usize << self.log_deg)
             || !(self.digest_bytes == 32 || self.digest_bytes == 50)
+            || !(16..=64).contains(&self.salt_bytes)
             || self.grind_bits > 28
         {
             return Err(BaseFoldError::Params);
@@ -208,19 +209,12 @@ pub enum BaseFoldError {
 // Variable-digest (32 B / 50 B) TurboSHAKE256 Octopus-deduplicated Merkle tree
 // ------------------------------------------------------------------------------------------------
 
+#[cfg(test)]
 #[inline]
 fn hash_bytes(digest_bytes: usize, input: &[u8]) -> Vec<u8> {
     let mut out = vec![0u8; digest_bytes];
     turboshake256(input, DOMAIN_IDEAL_ORACLE, &mut out);
     out
-}
-
-fn hash_node(digest_bytes: usize, left: &[u8], right: &[u8]) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(1 + 2 * digest_bytes);
-    buf.push(NODE_PREFIX);
-    buf.extend_from_slice(left);
-    buf.extend_from_slice(right);
-    hash_bytes(digest_bytes, &buf)
 }
 
 /// Byte length of an interleaved leaf message `LEAF_PREFIX || fiber || R(idx) || salt`.
@@ -246,17 +240,6 @@ fn write_leaf_message<S: CircleScalar>(fiber: &[Fp256], r_val: S, salt: &[u8], b
     salt_dst.copy_from_slice(salt);
 }
 
-fn hash_interleaved_leaf<S: CircleScalar>(
-    digest_bytes: usize,
-    fiber: &[Fp256],
-    r_val: S,
-    salt: &[u8],
-) -> Vec<u8> {
-    let mut buf = vec![0u8; leaf_message_len::<S>(fiber.len(), salt.len())];
-    write_leaf_message(fiber, r_val, salt, &mut buf);
-    hash_bytes(digest_bytes, &buf)
-}
-
 /// XOR `bytes` (`<= RATE`) into the rate part of `st` starting at byte 0.
 #[inline(always)]
 fn xor_into_state(st: &mut State, bytes: &[u8]) {
@@ -276,10 +259,17 @@ const HASH_LANES: usize = 8;
 
 /// `TurboSHAKE256(msg_k, DOMAIN_IDEAL_ORACLE, d)` for the `msgs.len() / msg_len <= HASH_LANES`
 /// equal-length messages packed in `msgs`, written to `out[k * d..(k + 1) * d]`. Byte-identical
-/// to [`hash_bytes`] on each message; every rate block costs one multi-way permutation.
+/// to `turboshake256` on each message; every rate block costs one multi-way permutation.
 fn hash_lockstep(d: usize, msg_len: usize, msgs: &[u8], out: &mut [u8]) {
     let count = msgs.len() / msg_len;
     debug_assert!(count <= HASH_LANES && out.len() == count * d && d <= RATE);
+    if count == 0 {
+        return;
+    }
+    if count == 1 {
+        turboshake256(&msgs[..msg_len], DOMAIN_IDEAL_ORACLE, out);
+        return;
+    }
     let mut lanes = [[0u64; 25]; HASH_LANES];
     let states = &mut lanes[..count];
     let full_blocks = msg_len / RATE;
@@ -298,15 +288,47 @@ fn hash_lockstep(d: usize, msg_len: usize, msgs: &[u8], out: &mut [u8]) {
     }
     keccak_p12_batch(states);
     for (st, o) in states.iter().zip(out.chunks_exact_mut(d)) {
-        for (i, b) in o.iter_mut().enumerate() {
-            *b = (st[i / 8] >> (8 * (i % 8))) as u8;
+        let mut chunks = o.chunks_exact_mut(8);
+        for (i, chunk) in (&mut chunks).enumerate() {
+            chunk.copy_from_slice(&st[i].to_le_bytes());
+        }
+        let rem = chunks.into_remainder();
+        if !rem.is_empty() {
+            let tail_bytes = st[d / 8].to_le_bytes();
+            rem.copy_from_slice(&tail_bytes[..rem.len()]);
         }
     }
 }
 
+/// Sequential lockstep batch hashing over a pre-packed message slice.
+fn hash_batch_packed(d: usize, msg_len: usize, msgs: &[u8], out: &mut [u8]) {
+    let total = out.len() / d;
+    debug_assert_eq!(msgs.len(), total * msg_len);
+    for (m_chunk, o_chunk) in msgs.chunks(HASH_LANES * msg_len).zip(out.chunks_mut(HASH_LANES * d)) {
+        hash_lockstep(d, msg_len, m_chunk, o_chunk);
+    }
+}
+
+/// Sequential lockstep hashing into `out` using a caller-supplied scratch buffer `msgs`.
+fn hash_many_seq(
+    d: usize,
+    msg_len: usize,
+    out: &mut [u8],
+    msgs: &mut [u8],
+    fill: impl Fn(usize, &mut [u8]),
+) {
+    for (g, outs) in out.chunks_mut(HASH_LANES * d).enumerate() {
+        let count = outs.len() / d;
+        for (k, buf) in msgs.chunks_exact_mut(msg_len).take(count).enumerate() {
+            fill(g * HASH_LANES + k, buf);
+        }
+        hash_lockstep(d, msg_len, &msgs[..count * msg_len], outs);
+    }
+}
+
 /// Hash the `out.len() / d` equal-length messages written by `fill(i, buf)` into
-/// `out[i * d..(i + 1) * d]`: [`HASH_LANES`] messages per SIMD batch, batches spread across the
-/// shared pool. `fill` must overwrite all `msg_len` bytes of `buf`.
+/// `out[i * d..(i + 1) * d]`.
+#[cfg(test)]
 fn hash_many(d: usize, msg_len: usize, out: &mut [u8], fill: impl Fn(usize, &mut [u8]) + Sync) {
     par::for_each_aligned_chunk_mut(out, HASH_LANES * d, 8, |off, part| {
         let mut msgs = vec![0u8; HASH_LANES * msg_len];
@@ -321,18 +343,22 @@ fn hash_many(d: usize, msg_len: usize, out: &mut [u8], fill: impl Fn(usize, &mut
     });
 }
 
-/// Complete binary Merkle tree storing digests packed flat (`nodes[idx * d .. (idx+1) * d]`,
-/// 1-indexed heap layout with leaves at `n .. 2*n`).
+/// Complete binary Merkle tree stored as L1-cache-resident subtrees (`subtrees[s]` in 1-indexed
+/// heap layout) plus a tiny `top_nodes` heap over subtree roots — built in ONE parallel dispatch
+/// instead of `log2(N)` separate thread-pool barriers.
 #[derive(Clone)]
 struct VarMerkleTree {
     digest_bytes: usize,
     num_leaves: usize,
-    nodes: Vec<u8>,
+    num_subtrees: usize,
+    top_depth: usize,
+    subtrees: Vec<Vec<u8>>,
+    top_nodes: Vec<u8>,
 }
 
 impl VarMerkleTree {
     /// Build the tree over `num_leaves` leaves whose `leaf_len`-byte messages are written by
-    /// `fill_leaf(i, buf)`; leaves and every internal level are hashed in SIMD lockstep batches.
+    /// `fill_leaf(i, buf)`; leaves and internal levels hash in 8-way SIMD lockstep batches.
     fn build(
         digest_bytes: usize,
         num_leaves: usize,
@@ -341,28 +367,97 @@ impl VarMerkleTree {
     ) -> Self {
         let (n, d) = (num_leaves, digest_bytes);
         assert!(n.is_power_of_two() && n >= 2);
-        let mut nodes = vec![0u8; 2 * n * d];
-        hash_many(d, leaf_len, &mut nodes[n * d..], fill_leaf);
-        let mut level_size = n / 2;
-        while level_size >= 1 {
-            let (upper, lower) = nodes.split_at_mut(2 * level_size * d);
-            let children = &lower[..2 * level_size * d];
-            hash_many(d, 1 + 2 * d, &mut upper[level_size * d..], |j, buf| {
-                buf[0] = NODE_PREFIX;
-                buf[1..].copy_from_slice(&children[2 * j * d..(2 * j + 2) * d]);
+        let node_msg_len = 1 + 2 * d;
+
+        let sub_leaves = if n >= 512 { 256 } else { n };
+        let num_subtrees = n / sub_leaves;
+        let top_depth = num_subtrees.trailing_zeros() as usize;
+
+        let build_subtree = |s: usize| -> Vec<u8> {
+            let mut local = vec![0u8; 2 * sub_leaves * d];
+            let mut msgs = vec![0u8; HASH_LANES * leaf_len.max(node_msg_len)];
+            let base_leaf = s * sub_leaves;
+            hash_many_seq(d, leaf_len, &mut local[sub_leaves * d..], &mut msgs[..HASH_LANES * leaf_len], |i, buf| {
+                fill_leaf(base_leaf + i, buf);
             });
-            level_size /= 2;
+            let mut level_size = sub_leaves / 2;
+            while level_size >= 1 {
+                let (upper, lower) = local.split_at_mut(2 * level_size * d);
+                let children = &lower[..2 * level_size * d];
+                hash_many_seq(
+                    d,
+                    node_msg_len,
+                    &mut upper[level_size * d..],
+                    &mut msgs[..HASH_LANES * node_msg_len],
+                    |j, buf| {
+                        buf[0] = NODE_PREFIX;
+                        buf[1..].copy_from_slice(&children[2 * j * d..(2 * j + 2) * d]);
+                    },
+                );
+                level_size /= 2;
+            }
+            local
+        };
+
+        let subtrees: Vec<Vec<u8>> = if num_subtrees >= 2 {
+            par::map_range(num_subtrees, 1, build_subtree)
+        } else {
+            vec![build_subtree(0)]
+        };
+
+        let top_nodes = if num_subtrees >= 2 {
+            let mut top = vec![0u8; 2 * num_subtrees * d];
+            for (s, st) in subtrees.iter().enumerate() {
+                top[(num_subtrees + s) * d..(num_subtrees + s + 1) * d].copy_from_slice(&st[d..2 * d]);
+            }
+            let mut msgs = vec![0u8; HASH_LANES * node_msg_len];
+            let mut level_size = num_subtrees / 2;
+            while level_size >= 1 {
+                let (upper, lower) = top.split_at_mut(2 * level_size * d);
+                let children = &lower[..2 * level_size * d];
+                hash_many_seq(
+                    d,
+                    node_msg_len,
+                    &mut upper[level_size * d..],
+                    &mut msgs,
+                    |j, buf| {
+                        buf[0] = NODE_PREFIX;
+                        buf[1..].copy_from_slice(&children[2 * j * d..(2 * j + 2) * d]);
+                    },
+                );
+                level_size /= 2;
+            }
+            top
+        } else {
+            Vec::new()
+        };
+
+        Self { digest_bytes: d, num_leaves: n, num_subtrees, top_depth, subtrees, top_nodes }
+    }
+
+    #[inline]
+    fn node_slice(&self, node: usize) -> &[u8] {
+        let d = self.digest_bytes;
+        if self.num_subtrees == 1 {
+            return &self.subtrees[0][node * d..(node + 1) * d];
         }
-        Self { digest_bytes, num_leaves: n, nodes }
+        if node < 2 * self.num_subtrees {
+            return &self.top_nodes[node * d..(node + 1) * d];
+        }
+        let bits = (usize::BITS as usize) - (node.leading_zeros() as usize);
+        let local_depth = bits - 1 - self.top_depth;
+        let pos_in_level = node - (1usize << (bits - 1));
+        let s = pos_in_level >> local_depth;
+        let local_node = (1usize << local_depth) | (pos_in_level & ((1usize << local_depth) - 1));
+        &self.subtrees[s][local_node * d..(local_node + 1) * d]
     }
 
     fn root(&self) -> Vec<u8> {
-        self.nodes[self.digest_bytes..2 * self.digest_bytes].to_vec()
+        self.node_slice(1).to_vec()
     }
 
     /// Octopus-deduplicated multi-proof sibling digests for sorted unique leaf indices.
     fn open_octopus(&self, sorted_unique_indices: &[usize]) -> Vec<u8> {
-        let d = self.digest_bytes;
         let depth = self.num_leaves.trailing_zeros() as usize;
         let mut cur: Vec<usize> = sorted_unique_indices.iter().map(|&i| self.num_leaves + i).collect();
         let mut out = Vec::new();
@@ -376,7 +471,7 @@ impl VarMerkleTree {
                     next.push(node >> 1);
                     k += 2;
                 } else {
-                    out.extend_from_slice(&self.nodes[sib * d..(sib + 1) * d]);
+                    out.extend_from_slice(self.node_slice(sib));
                     next.push(node >> 1);
                     k += 1;
                 }
@@ -386,53 +481,68 @@ impl VarMerkleTree {
         out
     }
 
-    /// Reconstruct Merkle root from sorted unique leaf indices, leaf digests, and Octopus siblings.
+    /// Reconstruct Merkle root from sorted unique leaf indices, packed flat `leaf_digests`
+    /// (`count * digest_bytes`), and Octopus siblings using 8-way SIMD lockstep hashing per level.
     fn verify_octopus(
         digest_bytes: usize,
         num_leaves: usize,
         sorted_unique_indices: &[usize],
-        leaf_digests: &[Vec<u8>],
+        leaf_digests_flat: &[u8],
         siblings_flat: &[u8],
         expected_root: &[u8],
     ) -> bool {
-        if sorted_unique_indices.is_empty()
-            || sorted_unique_indices.len() != leaf_digests.len()
-            || expected_root.len() != digest_bytes
-            || !siblings_flat.len().is_multiple_of(digest_bytes)
+        let d = digest_bytes;
+        let count = sorted_unique_indices.len();
+        if count == 0
+            || leaf_digests_flat.len() != count * d
+            || expected_root.len() != d
+            || !siblings_flat.len().is_multiple_of(d)
         {
             return false;
         }
         let depth = num_leaves.trailing_zeros() as usize;
-        let mut cur: Vec<(usize, Vec<u8>)> = sorted_unique_indices
-            .iter()
-            .zip(leaf_digests.iter())
-            .map(|(&i, dig)| (num_leaves + i, dig.clone()))
-            .collect();
+        let node_msg_len = 1 + 2 * d;
+
+        let mut cur_ids: Vec<usize> = sorted_unique_indices.iter().map(|&i| num_leaves + i).collect();
+        let mut cur_hashes: Vec<u8> = leaf_digests_flat.to_vec();
+        let mut next_ids: Vec<usize> = Vec::with_capacity(count);
+        let mut next_hashes: Vec<u8> = vec![0u8; count * d];
+        let mut msg_buf: Vec<u8> = Vec::with_capacity(count * node_msg_len);
+
         let mut sib_pos = 0usize;
         for _ in 0..depth {
-            let mut next = Vec::with_capacity(cur.len());
+            next_ids.clear();
+            msg_buf.clear();
             let mut k = 0;
-            while k < cur.len() {
-                let (node, ref h) = cur[k];
+            while k < cur_ids.len() {
+                let node = cur_ids[k];
+                let h = &cur_hashes[k * d..(k + 1) * d];
                 let sib = node ^ 1;
-                let (l, r) = if k + 1 < cur.len() && cur[k + 1].0 == sib {
-                    let h_sib = &cur[k + 1].1;
+                let (l, r) = if k + 1 < cur_ids.len() && cur_ids[k + 1] == sib {
+                    let h_sib = &cur_hashes[(k + 1) * d..(k + 2) * d];
                     k += 2;
-                    if node < sib { (h.as_slice(), h_sib.as_slice()) } else { (h_sib.as_slice(), h.as_slice()) }
+                    if node < sib { (h, h_sib) } else { (h_sib, h) }
                 } else {
-                    if sib_pos + digest_bytes > siblings_flat.len() {
+                    if sib_pos + d > siblings_flat.len() {
                         return false;
                     }
-                    let h_sib = &siblings_flat[sib_pos..sib_pos + digest_bytes];
-                    sib_pos += digest_bytes;
+                    let h_sib = &siblings_flat[sib_pos..sib_pos + d];
+                    sib_pos += d;
                     k += 1;
-                    if node < sib { (h.as_slice(), h_sib) } else { (h_sib, h.as_slice()) }
+                    if node < sib { (h, h_sib) } else { (h_sib, h) }
                 };
-                next.push((node >> 1, hash_node(digest_bytes, l, r)));
+                msg_buf.push(NODE_PREFIX);
+                msg_buf.extend_from_slice(l);
+                msg_buf.extend_from_slice(r);
+                next_ids.push(node >> 1);
             }
-            cur = next;
+            let out_len = next_ids.len() * d;
+            next_hashes.resize(out_len, 0);
+            hash_batch_packed(d, node_msg_len, &msg_buf, &mut next_hashes);
+            core::mem::swap(&mut cur_ids, &mut next_ids);
+            core::mem::swap(&mut cur_hashes, &mut next_hashes);
         }
-        sib_pos == siblings_flat.len() && cur.len() == 1 && cur[0].0 == 1 && cur[0].1 == expected_root
+        sib_pos == siblings_flat.len() && cur_ids.len() == 1 && cur_ids[0] == 1 && cur_hashes == expected_root
     }
 }
 
@@ -532,6 +642,7 @@ impl<S: CircleScalar> CircleBaseFoldProof<S> {
     }
 
     pub fn from_bytes(bytes: &[u8], expected: &CircleBaseFoldParams) -> Option<Self> {
+        expected.validate().ok()?;
         if bytes.len() < 8 || &bytes[0..4] != WIRE_MAGIC {
             return None;
         }
@@ -638,10 +749,16 @@ pub fn commit<S: CircleScalar>(
     let num_leaves = params.num_leaves();
     debug_assert_eq!(code_r.len(), num_leaves);
     let mut salts = vec![0u8; num_leaves * params.salt_bytes];
-    for chunk in salts.chunks_exact_mut(8) {
-        chunk.copy_from_slice(&rng.next_u64().to_le_bytes());
+    {
+        let mut chunks = salts.chunks_exact_mut(8);
+        for chunk in &mut chunks {
+            chunk.copy_from_slice(&rng.next_u64().to_le_bytes());
+        }
+        let rem = chunks.into_remainder();
+        if !rem.is_empty() {
+            rem.copy_from_slice(&rng.next_u64().to_le_bytes()[..rem.len()]);
+        }
     }
-    // Handle any tail if salt_bytes wasn't a multiple of 8 (16 and 32 are multiples of 8).
     let fiber_len = params.fiber_len();
     let d = params.digest_bytes;
     let s_bytes = params.salt_bytes;
@@ -698,53 +815,90 @@ pub fn open<S: CircleScalar>(
     t.absorb(b"cbf/root", &state.tree.root());
     S::absorb_slice(t, b"cbf/claim", &[claim]);
 
-    let mut cur_c: Vec<S> = state.coeffs.iter().copied().map(S::from_base).collect();
-    let mut cur_w: Vec<S> = weights.to_vec();
     let mut cur_claim = claim;
     let mut fold_sumcheck = Vec::with_capacity(params.fold0);
-    let mut challenges = Vec::with_capacity(params.fold0);
 
-    for _ in 0..params.fold0 {
-        let mut p0 = S::ZERO;
-        let mut p1 = S::ZERO;
-        let mut p2 = S::ZERO;
+    // Round 0 operates directly on base-field `state.coeffs: &[Fp256]` via lazy `WideAcc`.
+    let (mut cur_c, mut cur_w) = {
+        let mut a0 = S::wide_zero();
+        let mut a1 = S::wide_zero();
+        let mut a2 = S::wide_zero();
+        for (c_pair, w_pair) in state.coeffs.chunks_exact(2).zip(weights.chunks_exact(2)) {
+            let (c0, c1) = (c_pair[0], c_pair[1]);
+            let (w0, w1) = (w_pair[0], w_pair[1]);
+            S::wide_add_prod_base(&mut a0, w0, c0);
+            S::wide_add_prod_base(&mut a1, w1, c1);
+            let c2 = c1.double_fast() - c0;
+            let w2 = w1.double() - w0;
+            S::wide_add_prod_base(&mut a2, w2, c2);
+        }
+        let p0 = S::wide_reduce(a0);
+        let p1 = S::wide_reduce(a1);
+        let p2 = S::wide_reduce(a2);
+        if p0 + p1 != cur_claim {
+            return Err(BaseFoldError::Sumcheck);
+        }
+        S::absorb_slice(t, b"cbf/sc", &[p0, p2]);
+        let r0 = S::sample_transcript(t);
+        fold_sumcheck.push([p0, p2]);
+        cur_claim = eval_deg2(p0, p1, p2, r0);
+
+        let half = state.coeffs.len() / 2;
+        let mut next_c = Vec::with_capacity(half);
+        let mut next_w = Vec::with_capacity(half);
+        for i in 0..half {
+            let c0 = state.coeffs[2 * i];
+            let c1 = state.coeffs[2 * i + 1];
+            next_c.push(S::from_base(c0) + r0.mul_base(c1 - c0));
+            let w0 = weights[2 * i];
+            let w1 = weights[2 * i + 1];
+            next_w.push(w0 + r0 * (w1 - w0));
+        }
+        (next_c, next_w)
+    };
+
+    // Rounds 1..fold0 fold in place with lazy `WideAcc`.
+    for _ in 1..params.fold0 {
+        let mut a0 = S::wide_zero();
+        let mut a1 = S::wide_zero();
+        let mut a2 = S::wide_zero();
         for (c_pair, w_pair) in cur_c.chunks_exact(2).zip(cur_w.chunks_exact(2)) {
             let (c0, c1) = (c_pair[0], c_pair[1]);
             let (w0, w1) = (w_pair[0], w_pair[1]);
-            p0 += c0 * w0;
-            p1 += c1 * w1;
-            let c2 = c1 + c1 - c0;
-            let w2 = w1 + w1 - w0;
-            p2 += c2 * w2;
+            S::wide_add_prod(&mut a0, c0, w0);
+            S::wide_add_prod(&mut a1, c1, w1);
+            let c2 = c1.double() - c0;
+            let w2 = w1.double() - w0;
+            S::wide_add_prod(&mut a2, c2, w2);
         }
+        let p0 = S::wide_reduce(a0);
+        let p1 = S::wide_reduce(a1);
+        let p2 = S::wide_reduce(a2);
         if p0 + p1 != cur_claim {
             return Err(BaseFoldError::Sumcheck);
         }
         S::absorb_slice(t, b"cbf/sc", &[p0, p2]);
         let r = S::sample_transcript(t);
         fold_sumcheck.push([p0, p2]);
-        challenges.push(r);
         cur_claim = eval_deg2(p0, p1, p2, r);
-        cur_c = fold_scalar_step(&cur_c, r);
-        cur_w = fold_scalar_step(&cur_w, r);
+        fold_scalar_in_place(&mut cur_c, r);
+        fold_scalar_in_place(&mut cur_w, r);
     }
 
     // Mask claim `s_R = <R, W_folded>`.
-    let mut mask_claim = S::ZERO;
+    let mut mc_acc = S::wide_zero();
     for (&r_val, &w_val) in state.mask_r.iter().zip(cur_w.iter()) {
-        mask_claim += r_val * w_val;
+        S::wide_add_prod(&mut mc_acc, r_val, w_val);
     }
+    let mask_claim = S::wide_reduce(mc_acc);
     S::absorb_slice(t, b"cbf/mask_claim", &[mask_claim]);
     let beta = S::sample_transcript(t);
 
-    // Clear masked folded polynomial `g = Fold_r(f_0) + beta * R`.
-    let folded_c = fold_coeffs_base(&state.coeffs, &challenges);
-    debug_assert_eq!(folded_c, cur_c);
-    let final_g: Vec<S> = folded_c
-        .iter()
-        .zip(state.mask_r.iter())
-        .map(|(&fc, &rm)| fc + beta * rm)
-        .collect();
+    // Clear masked folded polynomial `g = Fold_r(f_0) + beta * R` (reuses `cur_c` directly!).
+    for (fc, &rm) in cur_c.iter_mut().zip(state.mask_r.iter()) {
+        *fc += beta * rm;
+    }
+    let final_g = cur_c;
     S::absorb_slice(t, b"cbf/final_g", &final_g);
 
     // PoW grinding before sampling query indices.
@@ -818,15 +972,20 @@ pub fn verify<S: CircleScalar>(
     let beta = S::sample_transcript(t);
     S::absorb_slice(t, b"cbf/final_g", &proof.final_g);
 
-    // Fold weights by `challenges` and check `<final_g, W_folded> == cur_claim + beta * mask_claim`.
-    let mut w_folded = weights.to_vec();
-    for &r in &challenges {
-        w_folded = fold_scalar_step(&w_folded, r);
+    // Fold weights sequentially in-place and check `<final_g, W_folded> == cur_claim + beta * mask_claim`.
+    let r0 = challenges[0];
+    let mut w_folded = Vec::with_capacity(weights.len() / 2);
+    for pair in weights.chunks_exact(2) {
+        w_folded.push(pair[0] + r0 * (pair[1] - pair[0]));
     }
-    let mut lhs = S::ZERO;
+    for &r in &challenges[1..] {
+        fold_scalar_in_place(&mut w_folded, r);
+    }
+    let mut lhs_acc = S::wide_zero();
     for (&gv, &wv) in proof.final_g.iter().zip(w_folded.iter()) {
-        lhs += gv * wv;
+        S::wide_add_prod(&mut lhs_acc, gv, wv);
     }
+    let lhs = S::wide_reduce(lhs_acc);
     if lhs != cur_claim + beta * proof.mask_claim {
         return Err(BaseFoldError::ClaimCheck);
     }
@@ -841,33 +1000,35 @@ pub fn verify<S: CircleScalar>(
     let indices = sample_query_indices(t, params.num_leaves(), params.queries);
     let fiber_len = params.fiber_len();
     let s_bytes = params.salt_bytes;
+    let d = params.digest_bytes;
 
-    // Verify Octopus Merkle proof on the interleaved leaves.
-    let leaf_digests: Vec<Vec<u8>> = (0..indices.len())
-        .map(|k| {
-            let fib = &proof.opened_fibers[k * fiber_len..(k + 1) * fiber_len];
-            let salt = &proof.opened_salts[k * s_bytes..(k + 1) * s_bytes];
-            hash_interleaved_leaf(params.digest_bytes, fib, proof.opened_r[k], salt)
-        })
-        .collect();
+    // Hash all opened interleaved leaves in 8-way SIMD lockstep batches.
+    let leaf_len = leaf_message_len::<S>(fiber_len, s_bytes);
+    let mut leaf_digests_flat = vec![0u8; indices.len() * d];
+    let mut leaf_msgs = vec![0u8; HASH_LANES * leaf_len];
+    hash_many_seq(d, leaf_len, &mut leaf_digests_flat, &mut leaf_msgs, |k, buf| {
+        let fib = &proof.opened_fibers[k * fiber_len..(k + 1) * fiber_len];
+        let salt = &proof.opened_salts[k * s_bytes..(k + 1) * s_bytes];
+        write_leaf_message(fib, proof.opened_r[k], salt, buf);
+    });
     if !VarMerkleTree::verify_octopus(
-        params.digest_bytes,
+        d,
         params.num_leaves(),
         &indices,
-        &leaf_digests,
+        &leaf_digests_flat,
         &proof.merkle_siblings,
         &commitment.root,
     ) {
         return Err(BaseFoldError::Merkle);
     }
 
-    // Verify `Fold_r(fiber) + beta * R[idx] == g(idx)` at every queried fiber, evaluating `g` on
-    // the folded domain `D^{(fold0)}` only at the queried points.
+    // Verify `Fold_r(fiber) + beta * R[idx] == g(idx)` at every queried fiber using pruned DIF FFT.
     let domain = cached_domain(params.log_domain());
+    let g_evals = domain.eval_folded_batch(&proof.final_g, params.fold0, &indices);
     for (k, &idx) in indices.iter().enumerate() {
         let fib = &proof.opened_fibers[k * fiber_len..(k + 1) * fiber_len];
         let folded = domain.fold_fiber(idx, fib, &challenges);
-        if folded + beta * proof.opened_r[k] != domain.eval_folded_at(&proof.final_g, params.fold0, idx) {
+        if folded + beta * proof.opened_r[k] != g_evals[k] {
             return Err(BaseFoldError::FoldConsistency);
         }
     }
@@ -955,6 +1116,12 @@ mod tests {
             Err(BaseFoldError::ProofOfWork | BaseFoldError::Merkle)
         ));
 
+        // Negative: invalid salt_bytes rejected by validate & from_bytes.
+        let mut bad_params = params;
+        bad_params.salt_bytes = 0;
+        assert_eq!(bad_params.validate(), Err(BaseFoldError::Params));
+        assert!(CircleBaseFoldProof::<S>::from_bytes(&bytes, &bad_params).is_none());
+
         bytes.len() + com.root.len()
     }
 
@@ -962,7 +1129,6 @@ mod tests {
     fn circle_basefold_everyday80_and_standard128_roundtrip_and_rejections() {
         let e80_bytes = run_roundtrip::<Fp256>(CircleP256Profile::Everyday80);
         let s128_bytes = run_roundtrip::<Fp256Ext2>(CircleP256Profile::Standard128);
-        // Verify concrete wire sizes are right on target (~55 KiB Everyday80, ~100 KiB Standard128 before GKR)!
         assert!(e80_bytes < 60_000, "Everyday80 BaseFold opening was {e80_bytes} B");
         assert!(s128_bytes < 105_000, "Standard128 BaseFold opening was {s128_bytes} B");
     }

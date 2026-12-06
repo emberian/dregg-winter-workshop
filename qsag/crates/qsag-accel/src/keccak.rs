@@ -7,16 +7,141 @@ use crate::ct::{ct_zeroize_bytes, ct_zeroize_u64s};
 /// Standard 24-round `Keccak-f[1600]` iota round constants (FIPS 202).
 pub const KECCAK_RC: [u64; 24] = qsag_asm::KECCAK_ROUND_CONSTANTS;
 
+#[cfg(not(target_os = "solana"))]
 pub use qsag_verified::keccak::keccak_f1600;
+#[cfg(not(target_os = "solana"))]
 use qsag_verified::keccak::keccak_f1600_round;
 
+/// Compact in-place safe `Keccak-p[1600, 24 - start]` with zero extra state copies.
+///
+/// Used on Solana SBF (where 10 GP registers make Aeneas-extracted functional round copies
+/// spill heavily) and cross-checked bit-for-bit against `qsag_verified::keccak::keccak_f1600`
+/// in host unit tests.
+#[cfg(any(target_os = "solana", test))]
+#[inline(never)]
+fn keccak_round_fused(src: &[u64; 25], dst: &mut [u64; 25], c: &mut [u64; 5], rc: u64) {
+    let d0 = c[4] ^ c[1].rotate_left(1);
+    let d1 = c[0] ^ c[2].rotate_left(1);
+    let d2 = c[1] ^ c[3].rotate_left(1);
+    let d3 = c[2] ^ c[4].rotate_left(1);
+    let d4 = c[3] ^ c[0].rotate_left(1);
+
+    // Row 0: each lane loaded once, theta+rho+pi+chi fused, next-round column parity accumulated.
+    let b0 = src[0] ^ d0;
+    let b1 = (src[6] ^ d1).rotate_left(44);
+    let b2 = (src[12] ^ d2).rotate_left(43);
+    let b3 = (src[18] ^ d3).rotate_left(21);
+    let b4 = (src[24] ^ d4).rotate_left(14);
+    let o0 = b0 ^ ((!b1) & b2) ^ rc;
+    let o1 = b1 ^ ((!b2) & b3);
+    let o2 = b2 ^ ((!b3) & b4);
+    let o3 = b3 ^ ((!b4) & b0);
+    let o4 = b4 ^ ((!b0) & b1);
+    dst[0] = o0; dst[1] = o1; dst[2] = o2; dst[3] = o3; dst[4] = o4;
+    let mut c0 = o0; let mut c1 = o1; let mut c2 = o2; let mut c3 = o3; let mut c4 = o4;
+
+    // Row 1
+    let b0 = (src[3] ^ d3).rotate_left(28);
+    let b1 = (src[9] ^ d4).rotate_left(20);
+    let b2 = (src[10] ^ d0).rotate_left(3);
+    let b3 = (src[16] ^ d1).rotate_left(45);
+    let b4 = (src[22] ^ d2).rotate_left(61);
+    let o0 = b0 ^ ((!b1) & b2);
+    let o1 = b1 ^ ((!b2) & b3);
+    let o2 = b2 ^ ((!b3) & b4);
+    let o3 = b3 ^ ((!b4) & b0);
+    let o4 = b4 ^ ((!b0) & b1);
+    dst[5] = o0; dst[6] = o1; dst[7] = o2; dst[8] = o3; dst[9] = o4;
+    c0 ^= o0; c1 ^= o1; c2 ^= o2; c3 ^= o3; c4 ^= o4;
+
+    // Row 2
+    let b0 = (src[1] ^ d1).rotate_left(1);
+    let b1 = (src[7] ^ d2).rotate_left(6);
+    let b2 = (src[13] ^ d3).rotate_left(25);
+    let b3 = (src[19] ^ d4).rotate_left(8);
+    let b4 = (src[20] ^ d0).rotate_left(18);
+    let o0 = b0 ^ ((!b1) & b2);
+    let o1 = b1 ^ ((!b2) & b3);
+    let o2 = b2 ^ ((!b3) & b4);
+    let o3 = b3 ^ ((!b4) & b0);
+    let o4 = b4 ^ ((!b0) & b1);
+    dst[10] = o0; dst[11] = o1; dst[12] = o2; dst[13] = o3; dst[14] = o4;
+    c0 ^= o0; c1 ^= o1; c2 ^= o2; c3 ^= o3; c4 ^= o4;
+
+    // Row 3
+    let b0 = (src[4] ^ d4).rotate_left(27);
+    let b1 = (src[5] ^ d0).rotate_left(36);
+    let b2 = (src[11] ^ d1).rotate_left(10);
+    let b3 = (src[17] ^ d2).rotate_left(15);
+    let b4 = (src[23] ^ d3).rotate_left(56);
+    let o0 = b0 ^ ((!b1) & b2);
+    let o1 = b1 ^ ((!b2) & b3);
+    let o2 = b2 ^ ((!b3) & b4);
+    let o3 = b3 ^ ((!b4) & b0);
+    let o4 = b4 ^ ((!b0) & b1);
+    dst[15] = o0; dst[16] = o1; dst[17] = o2; dst[18] = o3; dst[19] = o4;
+    c0 ^= o0; c1 ^= o1; c2 ^= o2; c3 ^= o3; c4 ^= o4;
+
+    // Row 4
+    let b0 = (src[2] ^ d2).rotate_left(62);
+    let b1 = (src[8] ^ d3).rotate_left(55);
+    let b2 = (src[14] ^ d4).rotate_left(39);
+    let b3 = (src[15] ^ d0).rotate_left(41);
+    let b4 = (src[21] ^ d1).rotate_left(2);
+    let o0 = b0 ^ ((!b1) & b2);
+    let o1 = b1 ^ ((!b2) & b3);
+    let o2 = b2 ^ ((!b3) & b4);
+    let o3 = b3 ^ ((!b4) & b0);
+    let o4 = b4 ^ ((!b0) & b1);
+    dst[20] = o0; dst[21] = o1; dst[22] = o2; dst[23] = o3; dst[24] = o4;
+    c[0] = c0 ^ o0;
+    c[1] = c1 ^ o1;
+    c[2] = c2 ^ o2;
+    c[3] = c3 ^ o3;
+    c[4] = c4 ^ o4;
+}
+
+#[cfg(any(target_os = "solana", test))]
+#[inline(never)]
+pub(crate) fn keccak_p1600_compact(st: &mut [u64; 25], start: usize) {
+    let mut c = [
+        st[0] ^ st[5] ^ st[10] ^ st[15] ^ st[20],
+        st[1] ^ st[6] ^ st[11] ^ st[16] ^ st[21],
+        st[2] ^ st[7] ^ st[12] ^ st[17] ^ st[22],
+        st[3] ^ st[8] ^ st[13] ^ st[18] ^ st[23],
+        st[4] ^ st[9] ^ st[14] ^ st[19] ^ st[24],
+    ];
+    let mut tmp = [0u64; 25];
+    let mut round = start;
+    while round < 24 {
+        keccak_round_fused(st, &mut tmp, &mut c, KECCAK_RC[round]);
+        keccak_round_fused(&tmp, st, &mut c, KECCAK_RC[round.wrapping_add(1)]);
+        round = round.wrapping_add(2);
+    }
+}
+
+/// 24-round `Keccak-f[1600]` permutation (compact in-place implementation on Solana SBF).
+#[cfg(target_os = "solana")]
+#[inline]
+pub fn keccak_f1600(state: &mut [u64; 25]) {
+    keccak_p1600_compact(state, 0);
+}
+
 /// `Keccak-p[1600,12]` uses the last twelve rounds of Keccak-f.
+#[cfg(not(target_os = "solana"))]
 pub fn keccak_p1600_12(state: &mut [u64; 25]) {
     let mut i = 12;
     while i < KECCAK_RC.len() {
         keccak_f1600_round(state, KECCAK_RC[i]);
         i += 1;
     }
+}
+
+/// `Keccak-p[1600,12]` uses the last twelve rounds of Keccak-f.
+#[cfg(target_os = "solana")]
+#[inline]
+pub fn keccak_p1600_12(state: &mut [u64; 25]) {
+    keccak_p1600_compact(state, 12);
 }
 
 /// Portable interleaved Keccak-p, specialized to 4/8 lanes for batch hashing.
@@ -221,13 +346,33 @@ impl<const RATE: usize> KeccakSponge<RATE> {
                 }
                 keccak_f1600(&mut self.state);
                 input = &input[RATE..];
+            } else if (self.pos & 7) == 0 && input.len() >= 8 {
+                let take_bytes = (RATE - self.pos).min(input.len()) & !7;
+                let (chunks, _) = input[..take_bytes].as_chunks::<8>();
+                let start_lane = self.pos >> 3;
+                for (offset, bytes) in chunks.iter().enumerate() {
+                    let mut chunk = *bytes;
+                    self.state[start_lane.wrapping_add(offset)] ^= u64::from_le_bytes(chunk);
+                    ct_zeroize_bytes(&mut chunk);
+                }
+                self.pos = self.pos.wrapping_add(take_bytes);
+                input = &input[take_bytes..];
+                if self.pos == RATE {
+                    keccak_f1600(&mut self.state);
+                    self.pos = 0;
+                }
             } else {
                 let take = (RATE - self.pos).min(input.len());
-                for (i, &b) in input.iter().enumerate().take(take) {
-                    self.xor_byte(self.pos + i, b);
+                let aligned_stop = if (self.pos & 7) != 0 {
+                    (8 - (self.pos & 7)).min(take)
+                } else {
+                    take
+                };
+                for (i, &b) in input.iter().enumerate().take(aligned_stop) {
+                    self.xor_byte(self.pos.wrapping_add(i), b);
                 }
-                self.pos += take;
-                input = &input[take..];
+                self.pos = self.pos.wrapping_add(aligned_stop);
+                input = &input[aligned_stop..];
                 if self.pos == RATE {
                     keccak_f1600(&mut self.state);
                     self.pos = 0;
@@ -252,20 +397,27 @@ impl<const RATE: usize> KeccakSponge<RATE> {
                 keccak_f1600(&mut self.state);
                 self.pos = 0;
             }
-            if self.pos == 0 && out.len() >= RATE {
-                let (chunks, _) = out[..RATE].as_chunks_mut::<8>();
-                for (slot, &lane) in chunks.iter_mut().zip(self.state.iter()) {
-                    *slot = lane.to_le_bytes();
+            if (self.pos & 7) == 0 && out.len() >= 8 {
+                let take_bytes = (RATE - self.pos).min(out.len()) & !7;
+                let (chunks, _) = out[..take_bytes].as_chunks_mut::<8>();
+                let start_lane = self.pos >> 3;
+                for (offset, slot) in chunks.iter_mut().enumerate() {
+                    *slot = self.state[start_lane.wrapping_add(offset)].to_le_bytes();
                 }
-                self.pos = RATE;
-                out = &mut out[RATE..];
+                self.pos = self.pos.wrapping_add(take_bytes);
+                out = &mut out[take_bytes..];
             } else {
                 let take = (RATE - self.pos).min(out.len());
-                for (i, slot) in out.iter_mut().enumerate().take(take) {
-                    *slot = self.read_byte(self.pos + i);
+                let aligned_stop = if (self.pos & 7) != 0 {
+                    (8 - (self.pos & 7)).min(take)
+                } else {
+                    take
+                };
+                for (i, slot) in out.iter_mut().enumerate().take(aligned_stop) {
+                    *slot = self.read_byte(self.pos.wrapping_add(i));
                 }
-                self.pos += take;
-                out = &mut out[take..];
+                self.pos = self.pos.wrapping_add(aligned_stop);
+                out = &mut out[aligned_stop..];
             }
         }
     }
@@ -517,6 +669,33 @@ mod permutation_tests {
             keccak_p1600_12(&mut scalar);
             keccak_p1600_const::<12>(&mut midstate);
             assert_eq!(midstate, scalar);
+        }
+    }
+
+    #[test]
+    fn compact_keccak_matches_extracted_rounds() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        for case in 0..1000 {
+            let mut input = [0u64; 25];
+            if case < 25 {
+                input[case] = u64::MAX;
+            } else {
+                for lane in &mut input {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    *lane = seed ^ (seed.rotate_left(29));
+                }
+            }
+            let mut ref_full = input;
+            let mut cmp_full = input;
+            keccak_f1600(&mut ref_full);
+            keccak_p1600_compact(&mut cmp_full, 0);
+            assert_eq!(cmp_full, ref_full, "full mismatch at case {case}");
+
+            let mut ref_12 = input;
+            let mut cmp_12 = input;
+            keccak_p1600_12(&mut ref_12);
+            keccak_p1600_compact(&mut cmp_12, 12);
+            assert_eq!(cmp_12, ref_12, "12-round mismatch at case {case}");
         }
     }
 }

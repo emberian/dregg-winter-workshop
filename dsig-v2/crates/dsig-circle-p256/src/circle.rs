@@ -67,6 +67,14 @@ impl CirclePoint {
         }
     }
 
+    #[inline(always)]
+    fn mul_fast(self, rhs: Self) -> Self {
+        Self {
+            x: self.x * rhs.x - self.y * rhs.y,
+            y: self.x * rhs.y + self.y * rhs.x,
+        }
+    }
+
     /// Conjugate / inverse `J(x, y) = (x, -y)`.
     #[inline(always)]
     pub const fn conjugate(self) -> Self {
@@ -89,7 +97,7 @@ impl CirclePoint {
         let mut base = self;
         while e > 0 {
             if e & 1 == 1 {
-                acc = acc.mul(base);
+                acc = acc.mul_fast(base);
             }
             base = base.square();
             e >>= 1;
@@ -134,11 +142,8 @@ impl CircleDomain {
     /// Construct the standard twin-coset domain `D_m` of size `2^m` (`2 <= m <= 24`).
     pub fn new(log_size: usize) -> Self {
         assert!((2..=24).contains(&log_size), "supported domain log_size in 2..=24");
-        // Build the recursive odd-exponent ordering `exps[level]` (len 2^(level-1)) for level = 1..=m:
-        //   exps[1] = [1]
-        //   exps[L] = flat_map e in exps[L-1] => [e, 2^L - e]
         let mut exps: Vec<Vec<u64>> = Vec::with_capacity(log_size + 1);
-        exps.push(Vec::new()); // unused index 0
+        exps.push(Vec::new());
         exps.push(vec![1u64]);
         for level in 2..=log_size {
             let prev = &exps[level - 1];
@@ -153,32 +158,24 @@ impl CircleDomain {
 
         let mut layer_twiddles: Vec<Vec<Fp256>> = vec![Vec::new(); log_size];
 
-        // For s = 1..log_size: layer `s` has `2^(log_size - 1 - s)` twiddles given by
-        // `x(g_{level+2}^e)` where `level = log_size - s` (so `exps[level]` has len `2^(level-1)`).
-        // Compute all powers in a single O(2^level) sequential walk per level!
         for s in 1..log_size {
-            let level = log_size - s; // in 1..=log_size-1
+            let level = log_size - s;
             let g = CirclePoint::subgroup_gen(level + 2);
             let g_sq = g.square();
-            // Build table of `g^{2k + 1}` for k = 0..2^(level-1) (covers odd exponents up to 2^level - 1).
             let half_odd = 1usize << (level - 1);
             let mut odd_x = Vec::with_capacity(half_odd);
             let mut cur = g;
             for _ in 0..half_odd {
                 odd_x.push(cur.x);
-                cur = cur.mul(g_sq);
+                cur = cur.mul_fast(g_sq);
             }
             let tw: Vec<Fp256> = exps[level]
                 .iter()
-                .map(|&e| {
-                    // Odd e in 1..2^level => index (e - 1)/2.
-                    odd_x[((e - 1) >> 1) as usize]
-                })
+                .map(|&e| odd_x[((e - 1) >> 1) as usize])
                 .collect();
             layer_twiddles[s] = tw;
         }
 
-        // Layer 0 (`y`-twiddles of D_m = Q_m * G_m): `y(g_{m+1}^e)` for `e in exps[m]`.
         {
             let g = CirclePoint::subgroup_gen(log_size + 1);
             let g_sq = g.square();
@@ -187,7 +184,7 @@ impl CircleDomain {
             let mut cur = g;
             for _ in 0..half_odd {
                 odd_y.push(cur.y);
-                cur = cur.mul(g_sq);
+                cur = cur.mul_fast(g_sq);
             }
             layer_twiddles[0] = exps[log_size]
                 .iter()
@@ -195,10 +192,9 @@ impl CircleDomain {
                 .collect();
         }
 
-        // Precompute `(2 * tw)^{-1}` via batch inversion.
         let mut inv_2twiddles = Vec::with_capacity(log_size);
         for tw in &layer_twiddles {
-            let mut inv: Vec<Fp256> = tw.iter().map(|&w| w.double()).collect();
+            let mut inv: Vec<Fp256> = tw.iter().map(|&w| w.double_fast()).collect();
             Fp256::batch_inverse(&mut inv);
             inv_2twiddles.push(inv);
         }
@@ -212,7 +208,6 @@ impl CircleDomain {
     }
 
     /// Return the exact `(x, y)` coordinates of all `2^log_size` points in contiguous fiber order.
-    /// Used in tests and verification checks.
     pub fn points(&self) -> Vec<CirclePoint> {
         let g = CirclePoint::subgroup_gen(self.log_size + 1);
         let g_sq = g.square();
@@ -221,7 +216,7 @@ impl CircleDomain {
         let mut cur = g;
         for _ in 0..half_odd {
             odd_pts.push(cur);
-            cur = cur.mul(g_sq);
+            cur = cur.mul_fast(g_sq);
         }
         let mut exps = vec![1u64];
         for level in 2..=self.log_size {
@@ -250,7 +245,7 @@ impl CircleDomain {
         assert!(coeffs.len() <= n);
         let mut buf = vec![Fp256::ZERO; n];
         let live_layers = replicate_low_degree(&mut buf, coeffs, self.log_size);
-        self.fft_layers_base(&mut buf, 0, live_layers);
+        self.fft_layers::<Fp256>(&mut buf, 0, live_layers);
         buf
     }
 
@@ -262,16 +257,11 @@ impl CircleDomain {
         assert!(coeffs.len() <= n);
         let mut buf = vec![S::ZERO; n];
         let live_layers = replicate_low_degree(&mut buf, coeffs, self.log_size - fold_skip);
-        self.fft_layers_scalar(&mut buf, fold_skip, live_layers);
+        self.fft_layers::<S>(&mut buf, fold_skip, live_layers);
         buf
     }
 
-    /// Evaluate `coeffs` at the single point `idx` of the `fold_skip`-times folded domain:
-    /// exactly `fft_folded_scalar(coeffs, fold_skip)[idx]` in `coeffs.len() - 1` base-field
-    /// scalings instead of a full transform.
-    ///
-    /// Variable `v` of the natural basis sits at `(-1)^{bit_v(idx)} * layer_twiddles[fold_skip + v][idx >> (v + 1)]`,
-    /// the coordinate the DIF butterfly of layer `fold_skip + v` assigns to output position `idx`.
+    /// Evaluate `coeffs` at the single point `idx` of the `fold_skip`-times folded domain.
     pub fn eval_folded_at<S: CircleScalar>(&self, coeffs: &[S], fold_skip: usize, idx: usize) -> S {
         assert!(fold_skip < self.log_size);
         let vars = self.log_size - fold_skip;
@@ -294,82 +284,165 @@ impl CircleDomain {
         cur[0]
     }
 
-    /// Run the bottom `live_layers` DIF butterfly layers (`min_layer + live_layers - 1` down to
-    /// `min_layer`) in place on `buf` (length `2^(log_size - min_layer)`); the layers above must
-    /// already have been applied, e.g. by [`replicate_low_degree`].
-    fn fft_layers_base(&self, buf: &mut [Fp256], min_layer: usize, live_layers: usize) {
-        let n = buf.len();
-        debug_assert_eq!(n, 1usize << (self.log_size - min_layer));
-        debug_assert!(live_layers <= self.log_size - min_layer);
-        for layer in (min_layer..min_layer + live_layers).rev() {
-            let half = 1usize << (layer - min_layer);
-            let block_len = half * 2;
-            let twiddles = &self.layer_twiddles[layer];
-            debug_assert_eq!(twiddles.len() * block_len, n);
-            if twiddles.len() >= 16 && n >= 4096 {
-                par::for_each_aligned_chunk_mut(buf, block_len, 4, |off, part| {
-                    let start_blk = off / block_len;
-                    for (local_idx, block) in part.chunks_exact_mut(block_len).enumerate() {
-                        let tw = twiddles[start_blk + local_idx];
-                        let (lo, hi) = block.split_at_mut(half);
-                        for j in 0..half {
-                            let u = lo[j];
-                            let t = hi[j] * tw;
-                            lo[j] = u + t;
-                            hi[j] = u - t;
-                        }
-                    }
-                });
-            } else {
-                for (block_idx, block) in buf.chunks_exact_mut(block_len).enumerate() {
-                    let tw = twiddles[block_idx];
-                    let (lo, hi) = block.split_at_mut(half);
-                    for j in 0..half {
-                        let u = lo[j];
-                        let t = hi[j] * tw;
-                        lo[j] = u + t;
-                        hi[j] = u - t;
-                    }
-                }
+    /// Evaluate `coeffs` at all `sorted_indices` (ascending unique) of `D^{(fold_skip)}` via a
+    /// pruned top-down DIF tree, sharing butterflies across queries that fall in the same coset
+    /// subtrees and using a single scratch buffer (bit-identical to `eval_folded_at`).
+    pub fn eval_folded_batch<S: CircleScalar>(
+        &self,
+        coeffs: &[S],
+        fold_skip: usize,
+        sorted_indices: &[usize],
+    ) -> Vec<S> {
+        assert!(fold_skip < self.log_size);
+        let vars = self.log_size - fold_skip;
+        let dom_len = 1usize << vars;
+        assert!(coeffs.len() <= dom_len);
+        if sorted_indices.is_empty() {
+            return Vec::new();
+        }
+        if coeffs.is_empty() {
+            return vec![S::ZERO; sorted_indices.len()];
+        }
+        let live = coeffs.len().next_power_of_two().trailing_zeros() as usize;
+        let block_len = 1usize << live;
+        let mut out = vec![S::ZERO; sorted_indices.len()];
+        if live == 0 {
+            out.fill(coeffs[0]);
+            return out;
+        }
+
+        // One flat scratch buffer of length `block_len` reused across all top blocks.
+        let mut scratch = vec![S::ZERO; block_len];
+
+        let mut pos = 0usize;
+        while pos < sorted_indices.len() {
+            let top_blk = sorted_indices[pos] >> live;
+            let mut end = pos + 1;
+            while end < sorted_indices.len() && (sorted_indices[end] >> live) == top_blk {
+                end += 1;
             }
+            scratch[..coeffs.len()].copy_from_slice(coeffs);
+            if coeffs.len() < block_len {
+                scratch[coeffs.len()..block_len].fill(S::ZERO);
+            }
+            self.eval_pruned_dif(
+                fold_skip,
+                live - 1,
+                top_blk,
+                &mut scratch[..block_len],
+                &sorted_indices[pos..end],
+                &mut out[pos..end],
+            );
+            pos = end;
+        }
+        out
+    }
+
+    fn eval_pruned_dif<S: CircleScalar>(
+        &self,
+        fold_skip: usize,
+        v: usize,
+        blk: usize,
+        buf: &mut [S],
+        indices: &[usize],
+        out: &mut [S],
+    ) {
+        let half = 1usize << v;
+        debug_assert_eq!(buf.len(), 2 * half);
+        let tw = self.layer_twiddles[fold_skip + v][blk];
+        let bit = 1usize << v;
+        let mid = indices.partition_point(|&idx| (idx & bit) == 0);
+        let (lo, hi) = buf.split_at_mut(half);
+
+        if v == 0 {
+            let u = lo[0];
+            let t = hi[0].mul_base(tw);
+            if mid > 0 {
+                out[0] = u + t;
+            }
+            if mid < indices.len() {
+                out[mid] = u - t;
+            }
+            return;
+        }
+
+        if mid > 0 && mid < indices.len() {
+            S::butterfly_block(lo, hi, tw);
+            self.eval_pruned_dif(fold_skip, v - 1, blk * 2, lo, &indices[..mid], &mut out[..mid]);
+            self.eval_pruned_dif(fold_skip, v - 1, blk * 2 + 1, hi, &indices[mid..], &mut out[mid..]);
+        } else if mid == indices.len() {
+            for j in 0..half {
+                lo[j] += hi[j].mul_base(tw);
+            }
+            self.eval_pruned_dif(fold_skip, v - 1, blk * 2, lo, indices, out);
+        } else {
+            for j in 0..half {
+                lo[j] -= hi[j].mul_base(tw);
+            }
+            self.eval_pruned_dif(fold_skip, v - 1, blk * 2 + 1, lo, indices, out);
         }
     }
 
-    /// Generic scalar-field counterpart of [`Self::fft_layers_base`].
-    fn fft_layers_scalar<S: CircleScalar>(&self, buf: &mut [S], min_layer: usize, live_layers: usize) {
+    /// L1-cache-tiled DIF Circle-FFT running `live_layers` layers (`min_layer + live_layers - 1`
+    /// down to `min_layer`) in place on `buf`.
+    ///
+    /// Layers above the L1 tile size run one layer at a time (only 2–3 layers for our `log_deg <= 13`
+    /// proofs); all bottom `<= tile_log` layers fuse into a SINGLE parallel pass over L1-resident
+    /// tiles (`32 KiB` per tile), eliminating ~10 full RAM round-trips and thread-pool barriers.
+    fn fft_layers<S: CircleScalar>(&self, buf: &mut [S], min_layer: usize, live_layers: usize) {
         let n = buf.len();
         debug_assert_eq!(n, 1usize << (self.log_size - min_layer));
         debug_assert!(live_layers <= self.log_size - min_layer);
-        for layer in (min_layer..min_layer + live_layers).rev() {
+        if live_layers == 0 {
+            return;
+        }
+
+        // Target ~32 KiB L1 tiles: 1024 Fp256 (32 B) or 512 Fp256Ext2 (64 B).
+        let max_tile_log = if S::BYTES <= 32 { 10usize } else { 9usize };
+        let tile_layers = live_layers.min(max_tile_log);
+
+        // 1. Top layers above the L1 tile size (usually 0..3 layers).
+        for layer in (min_layer + tile_layers..min_layer + live_layers).rev() {
             let half = 1usize << (layer - min_layer);
             let block_len = half * 2;
             let twiddles = &self.layer_twiddles[layer];
             debug_assert_eq!(twiddles.len() * block_len, n);
-            if twiddles.len() >= 16 && n >= 2048 {
-                par::for_each_aligned_chunk_mut(buf, block_len, 4, |off, part| {
+            if twiddles.len() >= 8 && n >= 16384 {
+                par::for_each_aligned_chunk_mut(buf, block_len, 2, |off, part| {
                     let start_blk = off / block_len;
                     for (local_idx, block) in part.chunks_exact_mut(block_len).enumerate() {
                         let tw = twiddles[start_blk + local_idx];
                         let (lo, hi) = block.split_at_mut(half);
-                        for j in 0..half {
-                            let u = lo[j];
-                            let t = hi[j].mul_base(tw);
-                            lo[j] = u + t;
-                            hi[j] = u - t;
-                        }
+                        S::butterfly_block(lo, hi, tw);
                     }
                 });
             } else {
                 for (block_idx, block) in buf.chunks_exact_mut(block_len).enumerate() {
                     let tw = twiddles[block_idx];
                     let (lo, hi) = block.split_at_mut(half);
-                    for j in 0..half {
-                        let u = lo[j];
-                        let t = hi[j].mul_base(tw);
-                        lo[j] = u + t;
-                        hi[j] = u - t;
-                    }
+                    S::butterfly_block(lo, hi, tw);
                 }
+            }
+        }
+
+        // 2. Bottom `tile_layers` fused into ONE parallel pass over L1-resident tiles.
+        let tile_len = 1usize << tile_layers;
+        let tw_slices: Vec<&[Fp256]> = (0..tile_layers)
+            .map(|s| self.layer_twiddles[min_layer + s].as_slice())
+            .collect();
+        let num_tiles = n / tile_len;
+        if num_tiles >= 8 && n >= 8192 {
+            // At least 4 tiles per worker task to amortize thread-pool wakeup.
+            let min_tiles = (num_tiles / 64).clamp(1, 8);
+            par::for_each_aligned_chunk_mut(buf, tile_len, min_tiles, |off, part| {
+                let start_tile = off / tile_len;
+                for (local, tile) in part.chunks_exact_mut(tile_len).enumerate() {
+                    S::fft_tile(tile, &tw_slices, start_tile + local);
+                }
+            });
+        } else {
+            for (tile_idx, tile) in buf.chunks_exact_mut(tile_len).enumerate() {
+                S::fft_tile(tile, &tw_slices, tile_idx);
             }
         }
     }
@@ -386,11 +459,38 @@ impl CircleDomain {
         assert_eq!(fiber.len(), 1usize << steps);
         assert!(steps < self.log_size);
 
-        // Step 0 operates directly on base-field inputs (saves scalar muls).
         let r0 = challenges[0];
         let pairs0 = 1usize << (steps - 1);
         let base_off0 = fiber_idx * pairs0;
         let inv0 = &self.inv_2twiddles[0];
+
+        // Stack fast path for all production `fold0 <= 4` (`pairs0 <= 8`).
+        if pairs0 <= 16 {
+            let mut cur = [S::ZERO; 16];
+            for t in 0..pairs0 {
+                let v0 = fiber[2 * t];
+                let v1 = fiber[2 * t + 1];
+                let even = (v0 + v1) * Fp256::INV2;
+                let odd = (v0 - v1) * inv0[base_off0 + t];
+                let diff = odd - even;
+                cur[t] = S::from_base(even) + r0.mul_base(diff);
+            }
+            for s in 1..steps {
+                let rs = challenges[s];
+                let pairs = 1usize << (steps - 1 - s);
+                let base_off = fiber_idx * pairs;
+                let inv_s = &self.inv_2twiddles[s];
+                for t in 0..pairs {
+                    let v0 = cur[2 * t];
+                    let v1 = cur[2 * t + 1];
+                    let even = (v0 + v1).mul_base(Fp256::INV2);
+                    let odd = (v0 - v1).mul_base(inv_s[base_off + t]);
+                    cur[t] = even + rs * (odd - even);
+                }
+            }
+            return cur[0];
+        }
+
         let mut cur: Vec<S> = Vec::with_capacity(pairs0);
         for t in 0..pairs0 {
             let v0 = fiber[2 * t];
@@ -400,22 +500,19 @@ impl CircleDomain {
             let diff = odd - even;
             cur.push(S::from_base(even) + r0.mul_base(diff));
         }
-
-        // Steps 1..steps operate in `S`.
         for s in 1..steps {
             let rs = challenges[s];
             let pairs = 1usize << (steps - 1 - s);
             let base_off = fiber_idx * pairs;
             let inv_s = &self.inv_2twiddles[s];
-            let mut next = Vec::with_capacity(pairs);
             for t in 0..pairs {
                 let v0 = cur[2 * t];
                 let v1 = cur[2 * t + 1];
                 let even = (v0 + v1).mul_base(Fp256::INV2);
                 let odd = (v0 - v1).mul_base(inv_s[base_off + t]);
-                next.push(even + rs * (odd - even));
+                cur[t] = even + rs * (odd - even);
             }
-            cur = next;
+            cur.truncate(pairs);
         }
         cur[0]
     }
@@ -423,11 +520,6 @@ impl CircleDomain {
 
 /// Load `coeffs` into the `2^vars`-element DIF buffer `buf` with every butterfly layer whose high
 /// half is identically zero already applied, returning how many bottom layers remain.
-///
-/// A layer with half-width `h >= coeffs.len()` sees only zero high halves, so its butterflies
-/// reduce to copying each low half onto its high half (`u + 0 * tw = u - 0 * tw = u`). Running
-/// all such top layers therefore tiles the zero-padded `coeffs` block across `buf`: for a
-/// rate-`2^-k` code this skips the top `k` layers' multiplications outright, bit-identically.
 fn replicate_low_degree<T: Copy>(buf: &mut [T], coeffs: &[T], vars: usize) -> usize {
     debug_assert_eq!(buf.len(), 1usize << vars);
     let live = coeffs.len().next_power_of_two().trailing_zeros() as usize;
@@ -453,23 +545,47 @@ pub fn fold_coeffs_base<S: CircleScalar>(coeffs: &[Fp256], challenges: &[S]) -> 
         .map(|p| S::from_base(p[0]) + r0.mul_base(p[1] - p[0]))
         .collect();
     for &r in &challenges[1..] {
-        cur = cur
-            .chunks_exact(2)
-            .map(|p| p[0] + r * (p[1] - p[0]))
-            .collect();
+        fold_scalar_in_place(&mut cur, r);
     }
     cur
+}
+
+/// Fold a scalar-field table `v[0..2^n]` by a single variable `r` (lowest bit) in place,
+/// truncating `v` to half length (`out[i] = (1 - r) * v[2i] + r * v[2i+1]`).
+#[inline]
+pub fn fold_scalar_in_place<S: CircleScalar>(v: &mut Vec<S>, r: S) {
+    let half = v.len() / 2;
+    for i in 0..half {
+        let a = v[2 * i];
+        let b = v[2 * i + 1];
+        v[i] = a + r * (b - a);
+    }
+    v.truncate(half);
 }
 
 /// Fold a scalar-field table `v[0..2^n]` by a single variable `r` (lowest bit):
 /// `out[i] = (1 - r) * v[2i] + r * v[2i+1]`.
 pub fn fold_scalar_step<S: CircleScalar>(v: &[S], r: S) -> Vec<S> {
-    par::map_range(v.len() / 2, PAR_MIN_PAIRS, |i| v[2 * i] + r * (v[2 * i + 1] - v[2 * i]))
+    let half = v.len() / 2;
+    if half < PAR_MIN_PAIRS {
+        let mut out = Vec::with_capacity(half);
+        for i in 0..half {
+            let a = v[2 * i];
+            let b = v[2 * i + 1];
+            out.push(a + r * (b - a));
+        }
+        return out;
+    }
+    par::map_range(half, PAR_MIN_PAIRS, |i| {
+        let a = v[2 * i];
+        let b = v[2 * i + 1];
+        a + r * (b - a)
+    })
 }
 
 /// Smallest per-worker share of a sumcheck/fold sweep worth dispatching to the pool
-/// (`~1500` extension multiplications).
-pub const PAR_MIN_PAIRS: usize = 512;
+/// (tuned to avoid cross-CCX barrier contention on high-core-count CPUs).
+pub const PAR_MIN_PAIRS: usize = 2048;
 
 /// Multilinear equality table `eq(point, ·)` of length `2^(point.len())` (LSB-first: index `idx`
 /// uses bit `k` with `point[k]`, matching `fold_scalar_step` and `mle_eval_scalar`).
@@ -485,8 +601,9 @@ pub fn eq_table_scaled<S: CircleScalar>(point: &[S], scale: S) -> Vec<S> {
     for (k, &r) in point.iter().enumerate() {
         let (lo, hi) = t[..2usize << k].split_at_mut(1usize << k);
         for (l, h) in lo.iter_mut().zip(hi.iter_mut()) {
-            *h = *l * r;
-            *l -= *h;
+            let prod = *l * r;
+            *h = prod;
+            *l -= prod;
         }
     }
     t
@@ -497,7 +614,9 @@ pub fn eq_eval<S: CircleScalar>(a: &[S], b: &[S]) -> S {
     assert_eq!(a.len(), b.len());
     let mut acc = S::ONE;
     for (&x, &y) in a.iter().zip(b.iter()) {
-        let term = x * y + (S::ONE - x) * (S::ONE - y);
+        // x*y + (1-x)*(1-y) = 1 - x - y + 2*x*y
+        let xy = x * y;
+        let term = S::ONE - x - y + xy.double();
         acc *= term;
     }
     acc
@@ -516,9 +635,16 @@ pub fn mle_eval_base<S: CircleScalar>(vals: &[Fp256], point: &[S]) -> S {
 /// Evaluate a multilinear scalar table `vals[0..2^n]` at `point[0..n]` (LSB-first).
 pub fn mle_eval_scalar<S: CircleScalar>(vals: &[S], point: &[S]) -> S {
     assert_eq!(vals.len(), 1usize << point.len());
-    let mut cur = vals.to_vec();
-    for &r in point {
-        cur = fold_scalar_step(&cur, r);
+    if point.is_empty() {
+        return vals[0];
+    }
+    let mut cur = Vec::with_capacity(vals.len() / 2);
+    let r0 = point[0];
+    for p in vals.chunks_exact(2) {
+        cur.push(p[0] + r0 * (p[1] - p[0]));
+    }
+    for &r in &point[1..] {
+        fold_scalar_in_place(&mut cur, r);
     }
     cur[0]
 }
@@ -581,12 +707,10 @@ mod tests {
             let coeffs: Vec<Fp256> = (0..(1 << log_n)).map(|_| Fp256::sample_rng(&mut rng)).collect();
             let evals = dom.fft_base(&coeffs);
 
-            // Check every point matches direct Circle-FFT basis evaluation.
             for (i, &pt) in pts.iter().enumerate() {
                 assert_eq!(evals[i], eval_direct(&coeffs, pt, log_n), "mismatch at idx {i}");
             }
 
-            // Check 3-step fiber folding over BOTH Fp256 and Fp256Ext2 matches `fft_folded_scalar(fold_coeffs)`!
             let f0 = 3usize;
             let ch_base: Vec<Fp256> = (0..f0).map(|_| Fp256::sample_rng(&mut rng)).collect();
             let folded_c_base = fold_coeffs_base(&coeffs, &ch_base);
@@ -604,7 +728,14 @@ mod tests {
                 assert_eq!(got, folded_eval_ext[fib_idx], "Fp256Ext2 fold mismatch at fiber {fib_idx}");
             }
 
-            // Single-point folded evaluation agrees with the folded FFT everywhere.
+            let all_idx: Vec<usize> = (0..folded_eval_base.len()).collect();
+            let odd_idx: Vec<usize> = (0..folded_eval_base.len()).filter(|i| i % 3 == 1).collect();
+            assert_eq!(dom.eval_folded_batch(&folded_c_base, f0, &all_idx), folded_eval_base);
+            assert_eq!(dom.eval_folded_batch(&folded_c_ext, f0, &all_idx), folded_eval_ext);
+            for (k, &idx) in odd_idx.iter().enumerate() {
+                assert_eq!(dom.eval_folded_batch(&folded_c_base, f0, &odd_idx)[k], folded_eval_base[idx]);
+                assert_eq!(dom.eval_folded_batch(&folded_c_ext, f0, &odd_idx)[k], folded_eval_ext[idx]);
+            }
             for (idx, &want) in folded_eval_base.iter().enumerate() {
                 assert_eq!(dom.eval_folded_at(&folded_c_base, f0, idx), want, "Fp256 point eval at {idx}");
             }
@@ -626,6 +757,8 @@ mod tests {
                 assert_eq!(evals[i], eval_direct(&coeffs, pt, 7), "len {len}, idx {i}");
             }
             let folded = dom.fft_folded_scalar(&coeffs[..len.min(32)], 2);
+            let all_idx: Vec<usize> = (0..folded.len()).collect();
+            assert_eq!(dom.eval_folded_batch(&coeffs[..len.min(32)], 2, &all_idx), folded);
             for (idx, &want) in folded.iter().enumerate() {
                 assert_eq!(dom.eval_folded_at(&coeffs[..len.min(32)], 2, idx), want, "len {len}, folded idx {idx}");
             }
