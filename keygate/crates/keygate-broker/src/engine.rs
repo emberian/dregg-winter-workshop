@@ -123,6 +123,9 @@ pub struct BrokerOptions {
     /// `None`, any token carrying a `GuardrailPolicy` caveat fails closed with
     /// `Code::Denied`.
     pub guardrail_verifier: Option<Arc<dyn crate::guardrail::GuardrailVerifier>>,
+    /// Externally retained per-channel `FsBeltWal` monotonic anti-rollback floors
+    /// (`FsBeltWal::open_existing_at_least`) checked on broker boot.
+    pub channel_belt_floors: BTreeMap<[u8; 32], qsag_core::LedgerCheckpoint>,
     /// Storage fault injection for the ticket journal (tests only).
     #[doc(hidden)]
     pub journal_faults: Option<Arc<JournalFaults>>,
@@ -136,6 +139,7 @@ impl Default for BrokerOptions {
         BrokerOptions {
             audit: None,
             guardrail_verifier: Some(Arc::new(crate::guardrail::PqGuardrailVerifier::new())),
+            channel_belt_floors: BTreeMap::new(),
             journal_faults: None,
             audit_faults: None,
         }
@@ -457,7 +461,12 @@ impl Broker {
                     .map_err(keygate_core::journal::JournalError::Io)?;
             }
         }
-        let channels = crate::channel_vault::ChannelVault::open(state_dir, &master, broker_uid)?;
+        let channels = crate::channel_vault::ChannelVault::open(
+            state_dir,
+            &master,
+            broker_uid,
+            &options.channel_belt_floors,
+        )?;
         let operator_uids = if config.broker.operator_uids.is_empty() {
             vec![std::fs::metadata(state_dir)?.uid()]
         } else {
@@ -677,11 +686,81 @@ impl Broker {
             .enroll_passkey_channel(enrollment, &self.inner.audit, by.uid)
     }
 
+    /// Enroll an unlinkable anonymous-pool channel from a `DRGDEL02` v3 `PoolDelegationBundle`
+    /// (`chan_nym` + single-use `nullifier`), durably consuming `nullifier`.
+    pub fn enroll_anon_pool_channel(
+        &self,
+        enrollment: crate::channel_vault::AnonPoolEnrollment,
+        by: Caller,
+    ) -> Result<keygate_solana_policy::VerifiedPoolDelegation, crate::channel_vault::ChannelVaultError>
+    {
+        self.inner
+            .channels
+            .enroll_anon_pool_channel(enrollment, &self.inner.audit, by.uid)
+    }
+
     pub fn channel_status(
         &self,
         channel_id: &[u8; 32],
     ) -> Result<crate::channel_vault::ChannelStatus, crate::channel_vault::ChannelVaultError> {
         self.inner.channels.status(channel_id)
+    }
+
+    /// Current durable `FsBeltWal` checkpoint (`LedgerCheckpoint { generation, tag }`) for
+    /// external anti-rollback pinning (`BrokerOptions::channel_belt_floors`).
+    pub fn channel_belt_checkpoint(
+        &self,
+        channel_id: &[u8; 32],
+    ) -> Result<qsag_core::LedgerCheckpoint, crate::channel_vault::ChannelVaultError> {
+        self.inner.channels.belt_checkpoint(channel_id)
+    }
+
+    /// Current `QSAGBLT1` [`qsag_core::belt_latch::BeltLatchFixedState`] and its wire bytes
+    /// (`49 B` idle / `125 B` latched).
+    pub fn channel_belt_state(
+        &self,
+        channel_id: &[u8; 32],
+    ) -> Result<
+        (qsag_core::belt_latch::BeltLatchFixedState, Vec<u8>),
+        crate::channel_vault::ChannelVaultError,
+    > {
+        self.inner.channels.belt_state(channel_id)
+    }
+
+    /// Phase 1 of crash-safe channel signing: arms `125 B` latched `QSAGBLT1` in `FsBeltWal`
+    /// (with optional external monotone sequence floor) and returns the voucher plus persisted
+    /// `retry_salt` / `aead_nonce`. Retrying the identical update after a mid-crash restart
+    /// returns the exact same `retry_salt`, `aead_nonce`, and signature.
+    pub fn begin_channel_sign_latched(
+        &self,
+        caller: Caller,
+        raw_dcbor: &[u8],
+        external_seq_floor: Option<u64>,
+    ) -> Result<crate::channel_vault::LatchedChannelSignAttempt, crate::channel_vault::ChannelVaultError>
+    {
+        use crate::channel_vault::ChannelVaultError;
+        let (update, uid) = self.admit_channel_caller(caller, raw_dcbor)?;
+        let now = unix_time().map_err(|e| ChannelVaultError::Clock(e.to_string()))?;
+        self.inner.channels.begin_sign_latched(
+            update,
+            now,
+            &self.inner.audit,
+            uid,
+            external_seq_floor,
+        )
+    }
+
+    /// Phase 2 of crash-safe channel signing: clears the in-flight `125 B` `QSAGBLT1` latch back
+    /// to `49 B` idle in `FsBeltWal`.
+    pub fn commit_channel_sign_latched(
+        &self,
+        channel_id: &[u8; 32],
+        seq: u64,
+        msg_digest: &[u8; 32],
+    ) -> Result<(Vec<u8>, qsag_core::LedgerCheckpoint), crate::channel_vault::ChannelVaultError> {
+        self.inner
+            .channels
+            .commit_sign_latched(channel_id, seq, msg_digest)
     }
 
     /// Decode a canonical `TAG_SIGN_CHANNEL_STATE` action, check it against

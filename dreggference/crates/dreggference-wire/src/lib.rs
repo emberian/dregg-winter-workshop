@@ -21,5 +21,6 @@ pub use hfhss_wire::erasure;
 #[cfg(feature = "alloc")]
 pub use hfhss_wire::pouw;
 
+pub mod anon_pool;
 pub mod channel;
 pub mod protocol;

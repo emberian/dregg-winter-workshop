@@ -22,7 +22,7 @@
 //!   `dreggference-node`, and `keygate` (`TAG_SIGN_CHANNEL_STATE = 4`) expect:
 //!   `15 B domain || channel (32) || seq (8 LE) || cum_fee (8 LE) || mmr_root (32) || receipt_leaf (32)`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -30,9 +30,14 @@ use dsig_realcrypto::sha256::sha256;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use panzk_passkey::Zeroizing;
 pub use panzk_passkey::delegation::{
-    ChannelDelegationScope, ChannelVoucherPayload, DELEGATE_DOMAIN, KEY_COMMIT_DOMAIN, STATE_DOMAIN,
-    STATE_MESSAGE_LEN, blinded_key_commitment, channel_key_commitment, delegation_challenge,
-    derive_commitment_blind,
+    ChannelDelegationScope, ChannelVoucherPayload, DELEGATE_DOMAIN, KEY_COMMIT_DOMAIN,
+    PoolDelegationBundle, STATE_DOMAIN, STATE_MESSAGE_LEN, blinded_key_commitment,
+    channel_key_commitment, delegation_challenge, derive_commitment_blind, derive_nullifier_key,
+    pool_chan_nym, pool_nullifier,
+};
+use panzk_xorand::blake3::blake3_hash;
+pub use qsag_core::belt_latch::{
+    BELT_LATCH_MAX_STATE_BYTES, BELT_LATCH_MIN_STATE_BYTES, BeltLatchFixedState,
 };
 
 pub const VAULT_INFO: &[u8] = b"DRGCHN/VAULT/v1";
@@ -45,6 +50,20 @@ pub const SNAPSHOT_LATCH_DOMAIN: &[u8] = b"DRGCHN/SNAP-LATCH/v1";
 pub const SNAPSHOT_MAGIC: &[u8; 8] = b"DRGSNAP1";
 pub const SNAPSHOT_VERSION: u8 = 1;
 pub const SNAPSHOT_AAD_DOMAIN: &[u8] = b"DRGCHN/SNAPSHOT-AAD/v1";
+
+pub const SNAP2_FLOOR_DOMAIN: &[u8] = b"DRGSNAP2/FLOOR/v1";
+pub const SNAP2_DIGEST_DOMAIN: &[u8] = b"DRGSNAP2/DIG/v1";
+pub const SNAP2_NONCE_INFO: &[u8] = b"DRGSNAP2/NONCE/v1";
+/// `DRGSNAP2/FLOOR/v1 (17) || chan_nym (32) || epoch (8 LE) || msg_digest (32) || challenge_nonce (32) || vendor (1)`.
+pub const QUORUM_FLOOR_MESSAGE_LEN: usize = 17 + 32 + 8 + 32 + 32 + 1;
+/// Packed wire length of [`QuorumEnclaveKey`] (`vendor (1) || pubkey (32)`).
+pub const QUORUM_ENCLAVE_KEY_LEN: usize = 1 + 32;
+/// Packed wire length of [`QuorumFloorAttestation`] (`vendor (1) || pubkey (32) || chan_nym (32) || epoch (8) || msg_digest (32) || challenge_nonce (32) || signature (64)`).
+pub const QUORUM_ATTESTATION_LEN: usize = 1 + 32 + 32 + 8 + 32 + 32 + 64;
+/// Exact encoded byte length of an idle `QSAGBLT1` [`BeltLatchFixedState`] (`49 B`).
+pub const BELT_LATCH_IDLE_LEN: usize = BELT_LATCH_MIN_STATE_BYTES;
+/// Exact encoded byte length of a latched `QSAGBLT1` [`BeltLatchFixedState`] (`125 B`).
+pub const BELT_LATCH_LATCHED_LEN: usize = 125;
 
 pub const MAX_STEERING_COORDS: usize = 4096;
 pub const MAX_STEERING_LABEL_BYTES: usize = 256;
@@ -153,6 +172,260 @@ impl SnapshotLatchAnchor {
     pub const fn water_mark(&self) -> (u64, u64, u64, u64) {
         (self.epoch, self.revision, self.checkpoint_seq, self.checkpoint_cum_fee)
     }
+}
+
+/// Hardware TEE vendor class for the 2-of-3 distinct-vendor `chan_nym` monotone floor quorum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum TeeVendor {
+    AmdSevSnp = 0,
+    IntelTdx = 1,
+    AwsNitro = 2,
+}
+
+impl TeeVendor {
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::AmdSevSnp),
+            1 => Some(Self::IntelTdx),
+            2 => Some(Self::AwsNitro),
+            _ => None,
+        }
+    }
+}
+
+/// Trusted enclave Ed25519 attestation signing identity paired with its hardware vendor class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuorumEnclaveKey {
+    pub vendor: TeeVendor,
+    pub pubkey: [u8; 32],
+}
+
+impl QuorumEnclaveKey {
+    pub fn encode(&self) -> [u8; QUORUM_ENCLAVE_KEY_LEN] {
+        let mut out = [0u8; QUORUM_ENCLAVE_KEY_LEN];
+        out[0] = self.vendor as u8;
+        out[1..33].copy_from_slice(&self.pubkey);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != QUORUM_ENCLAVE_KEY_LEN {
+            return None;
+        }
+        Some(Self {
+            vendor: TeeVendor::from_u8(bytes[0])?,
+            pubkey: bytes[1..33].try_into().ok()?,
+        })
+    }
+}
+
+/// Enclave countersignature over
+/// `DRGSNAP2/FLOOR/v1 || chan_nym || epoch_le8 || msg_digest || challenge_nonce || vendor`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuorumFloorAttestation {
+    pub vendor: TeeVendor,
+    pub enclave_pubkey: [u8; 32],
+    pub chan_nym: [u8; 32],
+    pub epoch: u64,
+    pub msg_digest: [u8; 32],
+    /// Fresh 32-byte client-supplied challenge nonce binding this floor/commit response to the
+    /// live query (prevents replaying historical signed floor responses if local WAL is lost).
+    pub challenge_nonce: [u8; 32],
+    pub signature: [u8; 64],
+}
+
+impl QuorumFloorAttestation {
+    pub fn encode(&self) -> [u8; QUORUM_ATTESTATION_LEN] {
+        let mut out = [0u8; QUORUM_ATTESTATION_LEN];
+        out[0] = self.vendor as u8;
+        out[1..33].copy_from_slice(&self.enclave_pubkey);
+        out[33..65].copy_from_slice(&self.chan_nym);
+        out[65..73].copy_from_slice(&self.epoch.to_le_bytes());
+        out[73..105].copy_from_slice(&self.msg_digest);
+        out[105..137].copy_from_slice(&self.challenge_nonce);
+        out[137..201].copy_from_slice(&self.signature);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != QUORUM_ATTESTATION_LEN {
+            return None;
+        }
+        Some(Self {
+            vendor: TeeVendor::from_u8(bytes[0])?,
+            enclave_pubkey: bytes[1..33].try_into().ok()?,
+            chan_nym: bytes[33..65].try_into().ok()?,
+            epoch: u64::from_le_bytes(bytes[65..73].try_into().ok()?),
+            msg_digest: bytes[73..105].try_into().ok()?,
+            challenge_nonce: bytes[105..137].try_into().ok()?,
+            signature: bytes[137..201].try_into().ok()?,
+        })
+    }
+}
+
+/// Canonical `122`-byte message countersigned by each 2-of-3 TEE quorum enclave for `chan_nym`,
+/// bound to a fresh client `challenge_nonce`.
+pub fn quorum_floor_message(
+    chan_nym: &[u8; 32],
+    epoch: u64,
+    msg_digest: &[u8; 32],
+    challenge_nonce: &[u8; 32],
+    vendor: TeeVendor,
+) -> [u8; QUORUM_FLOOR_MESSAGE_LEN] {
+    let mut out = [0u8; QUORUM_FLOOR_MESSAGE_LEN];
+    out[0..17].copy_from_slice(SNAP2_FLOOR_DOMAIN);
+    out[17..49].copy_from_slice(chan_nym);
+    out[49..57].copy_from_slice(&epoch.to_le_bytes());
+    out[57..89].copy_from_slice(msg_digest);
+    out[89..121].copy_from_slice(challenge_nonce);
+    out[121] = vendor as u8;
+    out
+}
+
+/// Verify a `chan_nym`-keyed 2-of-3 distinct-vendor quorum monotone floor response bound to a
+/// fresh non-zero client `challenge_nonce`.
+///
+/// Requires valid strict RFC 8032 Ed25519 signatures from at least `2` distinct hardware vendors
+/// in `trusted_enclaves` bound to `(chan_nym, challenge_nonce)`, and returns `max(epoch)` over
+/// all valid responses (so a single compromised enclave reporting a rolled-back floor `0` can
+/// never lower the floor, and stale historical floor quotes from earlier sessions are rejected).
+pub fn verify_quorum_floor(
+    chan_nym: &[u8; 32],
+    challenge_nonce: &[u8; 32],
+    trusted_enclaves: &[QuorumEnclaveKey],
+    attestations: &[QuorumFloorAttestation],
+) -> Result<u64, String> {
+    if ct_eq_32(challenge_nonce, &[0u8; 32]) {
+        return Err("DRGSNAP2 quorum floor challenge_nonce must be non-zero".into());
+    }
+    let mut seen_keys = BTreeSet::new();
+    let mut vendors = BTreeSet::new();
+    let mut max_epoch = 0u64;
+    for att in attestations {
+        if !ct_eq_32(&att.chan_nym, chan_nym) || !ct_eq_32(&att.challenge_nonce, challenge_nonce) {
+            continue;
+        }
+        let trusted = trusted_enclaves
+            .iter()
+            .any(|k| k.vendor == att.vendor && ct_eq_32(&k.pubkey, &att.enclave_pubkey));
+        if !trusted || !seen_keys.insert(att.enclave_pubkey) {
+            continue;
+        }
+        let msg = quorum_floor_message(
+            &att.chan_nym,
+            att.epoch,
+            &att.msg_digest,
+            &att.challenge_nonce,
+            att.vendor,
+        );
+        let ok = VerifyingKey::from_bytes(&att.enclave_pubkey)
+            .is_ok_and(|vk| vk.verify_strict(&msg, &Signature::from_bytes(&att.signature)).is_ok());
+        if ok {
+            vendors.insert(att.vendor);
+            max_epoch = max_epoch.max(att.epoch);
+        }
+    }
+    if vendors.len() < 2 {
+        return Err(format!(
+            "DRGSNAP2 quorum floor requires >= 2 distinct TEE vendors matching challenge_nonce, got {}",
+            vendors.len()
+        ));
+    }
+    Ok(max_epoch)
+}
+
+/// Verify that `>= 2` distinct-vendor enclaves countersigned the exact
+/// `(chan_nym, epoch, msg_digest, challenge_nonce)`.
+pub fn verify_quorum_commit(
+    chan_nym: &[u8; 32],
+    epoch: u64,
+    msg_digest: &[u8; 32],
+    challenge_nonce: &[u8; 32],
+    trusted_enclaves: &[QuorumEnclaveKey],
+    attestations: &[QuorumFloorAttestation],
+) -> Result<(), String> {
+    if ct_eq_32(challenge_nonce, &[0u8; 32]) {
+        return Err("DRGSNAP2 quorum commit challenge_nonce must be non-zero".into());
+    }
+    let mut seen_keys = BTreeSet::new();
+    let mut vendors = BTreeSet::new();
+    for att in attestations {
+        if att.epoch != epoch
+            || !ct_eq_32(&att.chan_nym, chan_nym)
+            || !ct_eq_32(&att.msg_digest, msg_digest)
+            || !ct_eq_32(&att.challenge_nonce, challenge_nonce)
+        {
+            continue;
+        }
+        let trusted = trusted_enclaves
+            .iter()
+            .any(|k| k.vendor == att.vendor && ct_eq_32(&k.pubkey, &att.enclave_pubkey));
+        if !trusted || !seen_keys.insert(att.enclave_pubkey) {
+            continue;
+        }
+        let msg = quorum_floor_message(
+            &att.chan_nym,
+            att.epoch,
+            &att.msg_digest,
+            &att.challenge_nonce,
+            att.vendor,
+        );
+        let ok = VerifyingKey::from_bytes(&att.enclave_pubkey)
+            .is_ok_and(|vk| vk.verify_strict(&msg, &Signature::from_bytes(&att.signature)).is_ok());
+        if ok {
+            vendors.insert(att.vendor);
+        }
+    }
+    if vendors.len() < 2 {
+        return Err(format!(
+            "DRGSNAP2 quorum commit requires >= 2 distinct TEE vendors matching challenge_nonce, got {}",
+            vendors.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Compute the canonical `DRGSNAP2` state digest:
+/// `BLAKE3("DRGSNAP2/DIG/v1" || chan_nym || epoch || seq || cum_fee || mmr_root || steering_hash || kv_hash || prev_tag)`.
+#[allow(clippy::too_many_arguments)]
+pub fn snap2_digest(
+    chan_nym: &[u8; 32],
+    epoch: u64,
+    seq: u64,
+    cum_fee: u64,
+    mmr_root: &[u8; 32],
+    steering_hash: &[u8; 32],
+    kv_hash: &[u8; 32],
+    prev_tag: &[u8; 32],
+) -> [u8; 32] {
+    let mut pre = Vec::with_capacity(SNAP2_DIGEST_DOMAIN.len() + 32 * 5 + 8 * 3);
+    pre.extend_from_slice(SNAP2_DIGEST_DOMAIN);
+    pre.extend_from_slice(chan_nym);
+    pre.extend_from_slice(&epoch.to_le_bytes());
+    pre.extend_from_slice(&seq.to_le_bytes());
+    pre.extend_from_slice(&cum_fee.to_le_bytes());
+    pre.extend_from_slice(mmr_root);
+    pre.extend_from_slice(steering_hash);
+    pre.extend_from_slice(kv_hash);
+    pre.extend_from_slice(prev_tag);
+    blake3_hash(&pre)
+}
+
+/// Output of arming [`BeltLatchFixedState`] (`QSAGBLT1`, `125 B` latched) before releasing a
+/// `DRGSNAP2` snapshot ciphertext or channel voucher.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snap2BeltAttempt {
+    pub chan_nym: [u8; 32],
+    pub epoch: u64,
+    pub msg_digest: [u8; 32],
+    pub retry_salt: [u8; 32],
+    /// Deterministic AEAD nonce `HKDF-SHA256(retry_salt, vault_key, "DRGSNAP2/NONCE/v1")[:12]`.
+    pub aead_nonce: [u8; 12],
+    /// Exact `125 B` latched `QSAGBLT1` record to persist in IndexedDB WAL before sending.
+    pub qsagblt1_latched: Vec<u8>,
+    pub floor_quorum: u64,
+    pub was_idempotent_retry: bool,
 }
 
 /// Monotonic `DRGCHN01` payment-channel recovery checkpoint (`176` bytes encoded).
@@ -480,6 +753,8 @@ pub struct Session {
     vault_key: Option<Zeroizing<[u8; 32]>>,
     kv_index_key: Option<Zeroizing<[u8; 32]>>,
     latch_key: Option<Zeroizing<[u8; 32]>>,
+    nk: Option<Zeroizing<[u8; 32]>>,
+    belt: BeltLatchFixedState,
     checkpoints: BTreeMap<[u8; 32], ChannelCheckpoint>,
     active_channel: Option<[u8; 32]>,
     revision: u64,
@@ -510,6 +785,8 @@ impl Session {
             vault_key: None,
             kv_index_key: None,
             latch_key: None,
+            nk: None,
+            belt: BeltLatchFixedState::new_empty(),
             checkpoints: BTreeMap::new(),
             active_channel: None,
             revision: 0,
@@ -564,16 +841,239 @@ impl Session {
         self.awaiting_anchor_sync
     }
 
-    /// Derive `vault_key`, `kv_index_key`, `latch_key`, and `wrap_key` from the tap's `prf`
+    /// Derive `vault_key`, `kv_index_key`, `latch_key`, `nk`, and `wrap_key` from the tap's `prf`
     /// output and wrap the channel key for later taps. Returns `nonce (12) || ciphertext (32) || tag (16)`.
     pub fn open(&mut self, prf: &[u8; 32], nonce: [u8; 12]) -> Vec<u8> {
         self.vault_key = Some(Zeroizing::new(hkdf32(b"", prf, VAULT_INFO)));
         self.kv_index_key = Some(Zeroizing::new(hkdf32(b"", prf, KV_INDEX_INFO)));
         self.latch_key = Some(Zeroizing::new(hkdf32(b"", prf, SNAPSHOT_LATCH_INFO)));
+        self.nk = Some(Zeroizing::new(derive_nullifier_key(prf)));
         let wrap = Zeroizing::new(hkdf32(b"", prf, WRAP_INFO));
         let aad = self.wrap_aad();
         let sk_bytes = Zeroizing::new(self.key.to_bytes());
         seal(&*wrap, nonce, &aad, &*sk_bytes)
+    }
+
+    /// Derive the unlinkable per-channel pseudonym `chan_nym = BLAKE3(nk || channel_pda)`.
+    pub fn chan_nym(&self, channel_pda: &[u8; 32]) -> Option<[u8; 32]> {
+        let nk = self.nk.as_ref()?;
+        Some(pool_chan_nym(&**nk, channel_pda))
+    }
+
+    /// Current `qsag-core` [`BeltLatchFixedState`] (`QSAGBLT1`).
+    pub fn belt_state(&self) -> BeltLatchFixedState {
+        self.belt
+    }
+
+    /// Encode the current [`BeltLatchFixedState`] into exact `QSAGBLT1` wire bytes
+    /// (`49 B` idle or `125 B` latched).
+    pub fn belt_state_bytes(&self) -> Result<Vec<u8>, String> {
+        let mut buf = [0u8; BELT_LATCH_MAX_STATE_BYTES];
+        let n = self
+            .belt
+            .encode_into(&mut buf)
+            .ok_or_else(|| "QSAGBLT1 encode failed".to_string())?;
+        Ok(buf[..n].to_vec())
+    }
+
+    /// Restore a persisted `QSAGBLT1` record (e.g., from IndexedDB WAL after reload/crash),
+    /// refusing corrupted tags, rollback below `self.belt.next_epoch`, or conflicting in-flight records.
+    pub fn restore_belt_state(&mut self, qsagblt1_bytes: &[u8]) -> Result<BeltLatchFixedState, String> {
+        let decoded = BeltLatchFixedState::decode_exact(qsagblt1_bytes)
+            .ok_or_else(|| "invalid or corrupted QSAGBLT1 belt latch record".to_string())?;
+        if decoded.next_epoch < self.belt.next_epoch {
+            return Err(format!(
+                "QSAGBLT1 rollback refused: next_epoch {} < active {}",
+                decoded.next_epoch, self.belt.next_epoch
+            ));
+        }
+        if decoded.next_epoch == self.belt.next_epoch
+            && self.belt.has_in_flight
+            && decoded.has_in_flight
+            && (!ct_eq_32(&decoded.record.msg_digest, &self.belt.record.msg_digest)
+                || !ct_eq_32(&decoded.record.retry_salt, &self.belt.record.retry_salt))
+        {
+            return Err("conflicting QSAGBLT1 in-flight record at equal next_epoch".into());
+        }
+        self.belt = decoded;
+        Ok(decoded)
+    }
+
+    /// Derive the deterministic 12-byte `DRGSNAP2` AES-256-GCM nonce from `vault_key` and
+    /// `BeltLatchFixedState`'s persisted `retry_salt`.
+    pub fn derive_snap2_nonce(&self, retry_salt: &[u8; 32]) -> Result<[u8; 12], String> {
+        let vk = self
+            .vault_key
+            .as_ref()
+            .ok_or_else(|| "vault is locked: call session_open or session_restore_anchored first".to_string())?;
+        let full = hkdf32(retry_salt, &**vk, SNAP2_NONCE_INFO);
+        let mut nonce = [0u8; 12];
+        nonce.copy_from_slice(&full[..12]);
+        Ok(nonce)
+    }
+
+    /// Phase 1 of `BeltLatch`-sealed `DRGSNAP2`: refuse while awaiting `DRGSNAP1` anchor sync,
+    /// verify the `chan_nym`-keyed 2-of-3 distinct-vendor quorum monotone floor (`floor_quorum`)
+    /// bound to `floor_challenge_nonce` and on-chain `Channel.settled_seq` (`floor_chain`),
+    /// then arm [`BeltLatchFixedState`] (`125 B` latched `QSAGBLT1`) or replay the identical
+    /// persisted `retry_salt` / `aead_nonce` on crash-recovery retry (rejecting conflicting retries).
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_snap2_attempt(
+        &mut self,
+        channel_pda: &[u8; 32],
+        epoch: u64,
+        seq: u64,
+        cum_fee: u64,
+        mmr_root: &[u8; 32],
+        steering_hash: &[u8; 32],
+        kv_hash: &[u8; 32],
+        prev_tag: &[u8; 32],
+        floor_challenge_nonce: &[u8; 32],
+        trusted_enclaves: &[QuorumEnclaveKey],
+        floor_quotes: &[QuorumFloorAttestation],
+        floor_chain_settled_seq: u64,
+        fresh_retry_salt: [u8; 32],
+    ) -> Result<Snap2BeltAttempt, String> {
+        if self.awaiting_anchor_sync {
+            return Err(
+                "DRGSNAP1 recovery latch armed: open a snapshot at or above the committed high-water anchor before DRGSNAP2 belt operations"
+                    .into(),
+            );
+        }
+        let chan_nym = self
+            .chan_nym(channel_pda)
+            .ok_or_else(|| "vault is locked: call session_open or session_restore_anchored first".to_string())?;
+        let floor_quorum = verify_quorum_floor(
+            &chan_nym,
+            floor_challenge_nonce,
+            trusted_enclaves,
+            floor_quotes,
+        )?;
+        if seq < floor_chain_settled_seq {
+            return Err(format!(
+                "DRGSNAP2 on-chain floor refused: seq {seq} < Channel.settled_seq {floor_chain_settled_seq}"
+            ));
+        }
+        let msg_digest = snap2_digest(
+            &chan_nym,
+            epoch,
+            seq,
+            cum_fee,
+            mmr_root,
+            steering_hash,
+            kv_hash,
+            prev_tag,
+        );
+
+        // Crash-safe idempotent retry check BEFORE arming a new epoch.
+        if self.belt.has_in_flight && self.belt.record.epoch == epoch {
+            if !ct_eq_32(&self.belt.record.msg_digest, &msg_digest) {
+                return Err(format!(
+                    "ConflictingRetry: epoch {epoch} is already latched in QSAGBLT1 to a different msg_digest"
+                ));
+            }
+            let retry_salt = self.belt.record.retry_salt;
+            let aead_nonce = self.derive_snap2_nonce(&retry_salt)?;
+            let qsagblt1_latched = self.belt_state_bytes()?;
+            debug_assert_eq!(qsagblt1_latched.len(), BELT_LATCH_LATCHED_LEN);
+            return Ok(Snap2BeltAttempt {
+                chan_nym,
+                epoch,
+                msg_digest,
+                retry_salt,
+                aead_nonce,
+                qsagblt1_latched,
+                floor_quorum,
+                was_idempotent_retry: true,
+            });
+        }
+        if self.belt.has_in_flight {
+            return Err(format!(
+                "QSAGBLT1 already latched at uncommitted epoch {}; retry or commit it before starting epoch {epoch}",
+                self.belt.record.epoch
+            ));
+        }
+        if epoch == 0 {
+            return Err("DRGSNAP2 epoch must be >= 1".into());
+        }
+        if epoch <= floor_quorum {
+            return Err(format!(
+                "DRGSNAP2 quorum rollback refused: epoch {epoch} <= 2-of-3 quorum floor {floor_quorum}"
+            ));
+        }
+        if epoch < self.belt.next_epoch {
+            return Err(format!(
+                "DRGSNAP2 local belt rollback refused: epoch {epoch} < next_epoch {}",
+                self.belt.next_epoch
+            ));
+        }
+        let next_epoch = epoch.checked_add(1).ok_or("DRGSNAP2 epoch overflow")?;
+        let mut armed = BeltLatchFixedState::new_empty();
+        armed.next_epoch = next_epoch;
+        armed.has_in_flight = true;
+        armed.record.epoch = epoch;
+        armed.record.msg_digest = msg_digest;
+        armed.record.retry_salt = fresh_retry_salt;
+        armed.record.digits.len = 0;
+        let aead_nonce = self.derive_snap2_nonce(&fresh_retry_salt)?;
+        self.belt = armed;
+        let qsagblt1_latched = self.belt_state_bytes()?;
+        debug_assert_eq!(qsagblt1_latched.len(), BELT_LATCH_LATCHED_LEN);
+        Ok(Snap2BeltAttempt {
+            chan_nym,
+            epoch,
+            msg_digest,
+            retry_salt: fresh_retry_salt,
+            aead_nonce,
+            qsagblt1_latched,
+            floor_quorum,
+            was_idempotent_retry: false,
+        })
+    }
+
+    /// Phase 2 of `BeltLatch`-sealed `DRGSNAP2`: refuse while awaiting `DRGSNAP1` anchor sync,
+    /// require `>= 2` distinct-vendor enclave countersignatures over
+    /// `(chan_nym, epoch, msg_digest, commit_challenge_nonce)`, then clear the in-flight latch to
+    /// exact `49 B` idle `QSAGBLT1` bytes while advancing `next_epoch = epoch + 1`.
+    pub fn commit_snap2_attempt(
+        &mut self,
+        channel_pda: &[u8; 32],
+        epoch: u64,
+        msg_digest: &[u8; 32],
+        commit_challenge_nonce: &[u8; 32],
+        trusted_enclaves: &[QuorumEnclaveKey],
+        commit_quotes: &[QuorumFloorAttestation],
+    ) -> Result<Vec<u8>, String> {
+        if self.awaiting_anchor_sync {
+            return Err(
+                "DRGSNAP1 recovery latch armed: open a snapshot at or above the committed high-water anchor before DRGSNAP2 belt operations"
+                    .into(),
+            );
+        }
+        let chan_nym = self
+            .chan_nym(channel_pda)
+            .ok_or_else(|| "vault is locked: call session_open or session_restore_anchored first".to_string())?;
+        if !self.belt.has_in_flight
+            || self.belt.record.epoch != epoch
+            || !ct_eq_32(&self.belt.record.msg_digest, msg_digest)
+        {
+            return Err(format!("no armed QSAGBLT1 attempt matching epoch {epoch}"));
+        }
+        verify_quorum_commit(
+            &chan_nym,
+            epoch,
+            msg_digest,
+            commit_challenge_nonce,
+            trusted_enclaves,
+            commit_quotes,
+        )?;
+        let mut idle = BeltLatchFixedState::new_empty();
+        idle.next_epoch = self.belt.next_epoch;
+        idle.has_in_flight = false;
+        self.belt = idle;
+        let qsagblt1_idle = self.belt_state_bytes()?;
+        debug_assert_eq!(qsagblt1_idle.len(), BELT_LATCH_IDLE_LEN);
+        Ok(qsagblt1_idle)
     }
 
     fn wrap_aad(&self) -> Vec<u8> {
@@ -639,6 +1139,8 @@ impl Session {
             vault_key: Some(Zeroizing::new(hkdf32(b"", prf, VAULT_INFO))),
             kv_index_key: Some(Zeroizing::new(hkdf32(b"", prf, KV_INDEX_INFO))),
             latch_key: Some(Zeroizing::new(hkdf32(b"", prf, SNAPSHOT_LATCH_INFO))),
+            nk: Some(Zeroizing::new(derive_nullifier_key(prf))),
+            belt: BeltLatchFixedState::new_empty(),
             checkpoints: BTreeMap::new(),
             active_channel: None,
             revision: 0,

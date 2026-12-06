@@ -28,12 +28,15 @@ use dsig_spine::zk::{
     Blinding, ZkBits, ZkClaim, ZkCoProver, ZkCoVerifier, ZkOpening, ZkProved, ZkSpineProver,
     ZkSpineVerifier,
 };
-use panzk_xorand::zk::{XorAndZkCo, XorAndZkProof};
-use panzk_xorand::{Circuit, Lin};
+use panzk_xorand::zk::{XorAndZkCo, XorAndZkProof, ZkShape};
+use panzk_xorand::{Circuit, Lin, Row};
 use zeroize::Zeroizing;
 
 use crate::mac;
-use crate::statement::{AUTH_DATA_LEN, Assertion, COSE_CONSTANTS, COSE_KEY_LEN, COSE_X, COSE_Y, Statement};
+use crate::statement::{
+    AUTH_DATA_LEN, Assertion, COSE_CONSTANTS, COSE_KEY_LEN, COSE_X, COSE_Y, PoolStatement,
+    PoolWitness, Statement,
+};
 use crate::vole::VoleSystem;
 use crate::PasskeyError;
 
@@ -364,16 +367,8 @@ fn read_xorand_zk_proof(input: &mut &[u8]) -> Option<XorAndZkProof> {
     Some(XorAndZkProof { outer, finals, inner, value })
 }
 
-fn render_lin(l: &Lin) -> String {
-    let mut s = String::from(if l.c { "1" } else { "0" });
-    for &w in &l.ws {
-        s.push(' ');
-        s.push_str(&w.to_string());
-    }
-    s
-}
-
-/// Canonical length-framed statement bytes absorbed into Round 0 of the binary spine transcript.
+/// Canonical length-framed statement bytes absorbed into Round 0 of the binary spine transcript
+/// (pinned-key mode).
 fn passkey_statement_bytes(stmt: &Statement) -> Vec<u8> {
     let mut out = Vec::with_capacity(128 + stmt.rp_id.len() + stmt.challenge.len() + stmt.origin.len());
     out.extend_from_slice(b"panzk-passkey/statement/v1");
@@ -388,6 +383,30 @@ fn passkey_statement_bytes(stmt: &Statement) -> Vec<u8> {
     out.push(u8::from(stmt.require_uv));
     out.extend_from_slice(&stmt.key_commitment);
     out.extend_from_slice(&(stmt.cdj_len as u64).to_le_bytes());
+    out
+}
+
+/// Canonical length-framed statement bytes absorbed into Round 0 of the binary spine transcript
+/// (anonymous Merkle-pool mode).
+fn passkey_pool_statement_bytes(stmt: &Statement, pool: &PoolStatement) -> Vec<u8> {
+    let mut out = Vec::with_capacity(288 + stmt.rp_id.len() + stmt.challenge.len() + stmt.origin.len());
+    out.extend_from_slice(b"panzk-passkey/pool-statement/v1");
+    out.extend_from_slice(&stmt.base.to_le_bytes());
+    out.extend_from_slice(&(stmt.rp_id.len() as u64).to_le_bytes());
+    out.extend_from_slice(&stmt.rp_id);
+    out.extend_from_slice(&(stmt.challenge.len() as u64).to_le_bytes());
+    out.extend_from_slice(&stmt.challenge);
+    out.extend_from_slice(&(stmt.origin.len() as u64).to_le_bytes());
+    out.extend_from_slice(stmt.origin.as_bytes());
+    out.extend_from_slice(&stmt.stored_sign_count.to_le_bytes());
+    out.push(u8::from(stmt.require_uv));
+    out.extend_from_slice(&(stmt.cdj_len as u64).to_le_bytes());
+    out.extend_from_slice(&(pool.depth as u32).to_le_bytes());
+    out.extend_from_slice(&pool.pool_root);
+    out.extend_from_slice(&pool.channel_pda);
+    out.extend_from_slice(&pool.ticket_nonce);
+    out.extend_from_slice(&pool.chan_nym);
+    out.extend_from_slice(&pool.nullifier);
     out
 }
 
@@ -622,23 +641,60 @@ pub struct ZkPasskeySystem {
 }
 
 impl ZkPasskeySystem {
-    /// Build the zero-knowledge proof system for any valid `(cdj_len, prefix_len)` statement shape.
-    pub fn new(stmt: &Statement) -> Result<Self, PasskeyError> {
-        let vole = VoleSystem::new(stmt)?;
-        let (_, claims, _) = vole.instance(stmt);
+    fn from_vole_and_claims(vole: VoleSystem, claims: Vec<(Lin, bool)>) -> Result<Self, PasskeyError> {
         let c = vole.circuit();
-        let mut text = format!("xorand inputs {} rows {} outputs 0\n", c.inputs(), c.rows().len() + claims.len());
-        for r in c.rows() {
-            text.push_str(&format!("{} | {} | {} | {}\n", r.out, render_lin(&r.a), render_lin(&r.b), render_lin(&r.c)));
-        }
+        let mut rows = Vec::with_capacity(c.rows().len() + claims.len());
+        rows.extend_from_slice(c.rows());
+        let base_wires = c.wires();
         for (k, (l, _)) in claims.iter().enumerate() {
-            text.push_str(&format!("{} | 1 | {} | 0\n", c.wires() + k, render_lin(l)));
+            rows.push(Row {
+                out: (base_wires + k) as u32,
+                a: Lin::one(),
+                b: l.clone(),
+                c: Lin::zero(),
+            });
         }
-        let spine_circuit = Circuit::parse(text.trim_end())
-            .map_err(|e| PasskeyError::Artifact(format!("spine passkey circuit parse: {e:?}")))?;
+        let spine_circuit = Circuit::from_rows(c.inputs(), rows, Vec::new())
+            .map_err(|e| PasskeyError::Artifact(format!("spine passkey circuit build: {e:?}")))?;
         let spine_layout = Layout::new(&[("bin", XorAndZkCo::segment_vars(&spine_circuit))])
             .map_err(|e| PasskeyError::Artifact(format!("spine passkey layout: {e:?}")))?;
         Ok(Self { vole, spine_circuit, spine_layout, spine_claim_count: claims.len() })
+    }
+
+    /// Build the zero-knowledge proof system for any valid `(cdj_len, prefix_len)` statement shape
+    /// in pinned-key `keygate` mode.
+    pub fn new(stmt: &Statement) -> Result<Self, PasskeyError> {
+        let vole = VoleSystem::new(stmt)?;
+        let (_, claims, _) = vole.instance(stmt);
+        Self::from_vole_and_claims(vole, claims)
+    }
+
+    /// Build the zero-knowledge proof system in **anonymous `D`-level `sol_blake3` Merkle-pool
+    /// mode** (`DEFAULT_POOL_DEPTH = 20` for `1,048,576` users, `FAST_POOL_DEPTH = 10` for `1,024`
+    /// users). Keeps the `Circle-P256` half and 768-bit `MacLink` `(qx, qy, e)` 100% untouched.
+    pub fn new_pool(stmt: &Statement, depth: usize) -> Result<Self, PasskeyError> {
+        let vole = VoleSystem::new_pool(stmt, depth)?;
+        let dummy = PoolStatement {
+            depth,
+            pool_root: [0; 32],
+            channel_pda: [0; 32],
+            ticket_nonce: [0; 32],
+            chan_nym: [0; 32],
+            nullifier: [0; 32],
+        };
+        let (_, claims, _) = vole.instance_pool(stmt, &dummy)?;
+        Self::from_vole_and_claims(vole, claims)
+    }
+
+    /// Merkle pool depth `Some(D)` when built via [`Self::new_pool`], or `None` in pinned-key mode.
+    pub fn pool_depth(&self) -> Option<usize> {
+        self.vole.pool_depth()
+    }
+
+    /// Binary spine circuit geometry: `(rows, wires, row_vars, seg_vars)`.
+    pub fn spine_geometry(&self) -> (usize, usize, usize, usize) {
+        let sh = ZkShape::of(&self.spine_circuit);
+        (self.spine_circuit.rows().len(), self.spine_circuit.wires(), sh.row_vars, sh.vars)
     }
 
     /// Underlying binary VOLE system.
@@ -664,14 +720,15 @@ impl ZkPasskeySystem {
         Ok((qx, qy, e))
     }
 
-    fn build_linear_co(
+    fn build_linear_co_from_instance(
         &self,
-        stmt: &Statement,
+        fixed_wires: Vec<(u32, bool)>,
+        claims: Vec<(Lin, bool)>,
+        shared: Vec<Lin>,
         co: &XorAndZkCo<'_>,
         link_challenge: [u8; 40],
         macs: [u128; mac::REPS],
     ) -> Result<PasskeyLinearCo, PasskeyError> {
-        let (fixed_wires, claims, shared) = self.vole.instance(stmt);
         if claims.len() != self.spine_claim_count {
             return Err(PasskeyError::Witness("statement claim count changed".into()));
         }
@@ -700,46 +757,44 @@ impl ZkPasskeySystem {
         Ok(PasskeyLinearCo { fixed, forms, link_challenge, macs })
     }
 
-    /// Prove using the default shipping profile ([`PasskeyProfile::Everyday80`]) on the unified
-    /// `GF(2^64)` Binary Spine + native `Circle-P256`.
-    pub fn prove_spine(
+    fn build_linear_co(
         &self,
         stmt: &Statement,
-        assertion: &Assertion,
-        seed: [u8; 32],
-    ) -> Result<ZkSpinePasskeyProof, PasskeyError> {
-        self.prove_spine_with_profile(stmt, assertion, PasskeyProfile::Everyday80, seed)
+        co: &XorAndZkCo<'_>,
+        link_challenge: [u8; 40],
+        macs: [u128; mac::REPS],
+    ) -> Result<PasskeyLinearCo, PasskeyError> {
+        let (fixed_wires, claims, shared) = self.vole.instance(stmt);
+        self.build_linear_co_from_instance(fixed_wires, claims, shared, co, link_challenge, macs)
     }
 
-    /// Prove on the unified `GF(2^64)` Binary Spine + native `Circle-P256` at `profile`
-    /// (`Everyday80` default or `Standard128` QROM-128).
-    pub fn prove_spine_with_profile(
+    fn build_linear_co_pool(
         &self,
         stmt: &Statement,
+        pool: &PoolStatement,
+        co: &XorAndZkCo<'_>,
+        link_challenge: [u8; 40],
+        macs: [u128; mac::REPS],
+    ) -> Result<PasskeyLinearCo, PasskeyError> {
+        let (fixed_wires, claims, shared) = self.vole.instance_pool(stmt, pool)?;
+        self.build_linear_co_from_instance(fixed_wires, claims, shared, co, link_challenge, macs)
+    }
+
+    fn prove_spine_core(
+        &self,
         assertion: &Assertion,
+        w_base: Vec<bool>,
+        stmt_bytes: Vec<u8>,
         profile: PasskeyProfile,
-        seed: [u8; 32],
+        mut bin_rng: XofRng,
+        mut p256_rng: XofRng,
+        masks: Zeroizing<[u128; mac::REPS]>,
+        build_lin: impl FnOnce(&XorAndZkCo<'_>, [u8; 40], [u128; mac::REPS]) -> Result<PasskeyLinearCo, PasskeyError>,
     ) -> Result<ZkSpinePasskeyProof, PasskeyError> {
-        self.vole.check_statement(stmt)?;
         let (qx, qy, e) = Self::interface_inputs(assertion)?;
-
-        let mut master = XofRng::from_seed(seed);
-        let mut bin_seed = Zeroizing::new([0u8; 32]);
-        let mut p256_seed = Zeroizing::new([0u8; 32]);
-        master.fill(&mut *bin_seed);
-        master.fill(&mut *p256_seed);
-        let masks: Zeroizing<[u128; mac::REPS]> = Zeroizing::new(core::array::from_fn(|_| {
-            let mut b = Zeroizing::new([0u8; 16]);
-            master.fill(&mut *b);
-            u128::from_le_bytes(*b)
-        }));
-        let mut bin_rng = XofRng::from_seed(*bin_seed);
-        let mut p256_rng = XofRng::from_seed(*p256_seed);
-
-        let w_base = self.vole.witness_masked(stmt, assertion, *masks)?;
         let w_spine = self.spine_circuit.eval(&w_base[..self.vole.circuit().inputs()]);
         let co = XorAndZkCo::new(&self.spine_layout, "bin", &self.spine_circuit)
-            .map_err(|e| PasskeyError::Prove(format!("XorAndZkCo: {e:?}")))?;
+            .map_err(|err| PasskeyError::Prove(format!("XorAndZkCo: {err:?}")))?;
         let shapes = vec![
             ZkCoProver::mask_degrees(&co, &self.spine_layout),
             PasskeyLinearCo::mask_shape(&self.spine_layout),
@@ -747,7 +802,6 @@ impl ZkPasskeySystem {
         let mut words = vec![0u64; self.spine_layout.words()];
         co.fill(&self.spine_layout, &w_spine, &mut words, &mut bin_rng);
 
-        let stmt_bytes = passkey_statement_bytes(stmt);
         let mut tr = BinTranscript::new(SPINE_PASSKEY_PROTOCOL);
 
         // Phase 1: Commit binary spine (`GF(2^64)` ZK-Ligero) and Circle-P256 concurrently.
@@ -798,22 +852,22 @@ impl ZkPasskeySystem {
                 (bh.join().expect("binary spine commit thread"), p)
             })
         };
-        let mut prover = bin_res.map_err(|e| PasskeyError::Prove(format!("ZkSpine commit: {e:?}")))?;
-        let p256_p1 = p256_res.map_err(|e| PasskeyError::Witness(format!("Circle-P256 commit: {e:?}")))?;
+        let mut prover = bin_res.map_err(|err| PasskeyError::Prove(format!("ZkSpine commit: {err:?}")))?;
+        let p256_p1 = p256_res.map_err(|err| PasskeyError::Witness(format!("Circle-P256 commit: {err:?}")))?;
 
         // Phase 2: Bind binary spine root into Circle-P256 -> joint 40-byte `link_challenge` + `macs`.
         let bin_root = prover.commitment_root();
         let p256_p2 = p256_p1.draw_phase2(&bin_root);
         let macs = *p256_p2.macs();
         let link_challenge = p256_p2.link_challenge();
-        let lin_co = self.build_linear_co(stmt, &co, link_challenge, macs)?;
+        let lin_co = build_lin(&co, link_challenge, macs)?;
 
         // Phase 3: Finish binary spine and Circle-P256 concurrently.
         let (bin_fin, p256_fin) = if dsig_field::par::threads() <= 1 {
             let b = (|| -> Result<_, PasskeyError> {
-                let rows = prover.run(&co, &mut bin_rng, &mut tr).map_err(|e| PasskeyError::Prove(format!("{e:?}")))?;
-                let lin = prover.run(&lin_co, &mut bin_rng, &mut tr).map_err(|e| PasskeyError::Prove(format!("{e:?}")))?;
-                let opening = prover.open(&mut tr).map_err(|e| PasskeyError::Prove(format!("{e:?}")))?;
+                let rows = prover.run(&co, &mut bin_rng, &mut tr).map_err(|err| PasskeyError::Prove(format!("{err:?}")))?;
+                let lin = prover.run(&lin_co, &mut bin_rng, &mut tr).map_err(|err| PasskeyError::Prove(format!("{err:?}")))?;
+                let opening = prover.open(&mut tr).map_err(|err| PasskeyError::Prove(format!("{err:?}")))?;
                 Ok((rows, lin, opening))
             })();
             let p = p256_p2.finish_linked();
@@ -821,9 +875,9 @@ impl ZkPasskeySystem {
         } else {
             std::thread::scope(|s| {
                 let bh = s.spawn(|| -> Result<_, PasskeyError> {
-                    let rows = prover.run(&co, &mut bin_rng, &mut tr).map_err(|e| PasskeyError::Prove(format!("{e:?}")))?;
-                    let lin = prover.run(&lin_co, &mut bin_rng, &mut tr).map_err(|e| PasskeyError::Prove(format!("{e:?}")))?;
-                    let opening = prover.open(&mut tr).map_err(|e| PasskeyError::Prove(format!("{e:?}")))?;
+                    let rows = prover.run(&co, &mut bin_rng, &mut tr).map_err(|err| PasskeyError::Prove(format!("{err:?}")))?;
+                    let lin = prover.run(&lin_co, &mut bin_rng, &mut tr).map_err(|err| PasskeyError::Prove(format!("{err:?}")))?;
+                    let opening = prover.open(&mut tr).map_err(|err| PasskeyError::Prove(format!("{err:?}")))?;
                     Ok((rows, lin, opening))
                 });
                 let p = p256_p2.finish_linked();
@@ -831,28 +885,18 @@ impl ZkPasskeySystem {
             })
         };
         let (bin_rows, bin_linear, bin_opening) = bin_fin?;
-        let p256 = p256_fin.map_err(|e| PasskeyError::Prove(format!("Circle-P256 open: {e:?}")))?;
+        let p256 = p256_fin.map_err(|err| PasskeyError::Prove(format!("Circle-P256 open: {err:?}")))?;
 
         Ok(ZkSpinePasskeyProof { profile, bin_rows, bin_linear, bin_opening, p256, macs })
     }
 
-    /// Verify a [`ZkSpinePasskeyProof`] under the default [`PasskeyProfile::Everyday80`].
-    pub fn verify_spine(
+    fn verify_spine_core(
         &self,
-        stmt: &Statement,
-        proof: &ZkSpinePasskeyProof,
-    ) -> Result<(), PasskeyError> {
-        self.verify_spine_with_profile(stmt, PasskeyProfile::Everyday80, proof)
-    }
-
-    /// Verify a [`ZkSpinePasskeyProof`], enforcing expected `profile` (never allowing downgrade).
-    pub fn verify_spine_with_profile(
-        &self,
-        stmt: &Statement,
+        stmt_bytes: Vec<u8>,
         profile: PasskeyProfile,
         proof: &ZkSpinePasskeyProof,
+        build_lin: impl FnOnce(&XorAndZkCo<'_>, [u8; 40], [u128; mac::REPS]) -> Result<PasskeyLinearCo, PasskeyError>,
     ) -> Result<(), PasskeyError> {
-        self.vole.check_statement(stmt)?;
         if proof.profile != profile || proof.bin_opening.profile() != profile.bin_profile() {
             return Err(PasskeyError::Rejected {
                 coprocessor: "profile",
@@ -872,12 +916,11 @@ impl ZkPasskeySystem {
         // 2. Verify unified binary spine (`XorAndZkCo` + `PasskeyLinearCo` at `link_challenge`, `proof.macs`).
         let co = XorAndZkCo::new(&self.spine_layout, "bin", &self.spine_circuit)
             .map_err(|e| PasskeyError::Rejected { coprocessor: "bin-spine", reason: format!("{e:?}") })?;
-        let lin_co = self.build_linear_co(stmt, &co, link_challenge, proof.macs)?;
+        let lin_co = build_lin(&co, link_challenge, proof.macs)?;
         let shapes = vec![
             ZkCoProver::mask_degrees(&co, &self.spine_layout),
             PasskeyLinearCo::mask_shape(&self.spine_layout),
         ];
-        let stmt_bytes = passkey_statement_bytes(stmt);
         let mut tr = BinTranscript::new(SPINE_PASSKEY_PROTOCOL);
         let mut verifier = ZkSpineVerifier::new_with_profile(
             self.spine_layout.clone(),
@@ -898,6 +941,145 @@ impl ZkPasskeySystem {
             .finish(&proof.bin_opening, &mut tr)
             .map_err(|e| PasskeyError::Rejected { coprocessor: "bin-open", reason: format!("{e:?}") })?;
         Ok(())
+    }
+
+    fn split_prover_seeds(seed: [u8; 32]) -> (XofRng, XofRng, Zeroizing<[u128; mac::REPS]>) {
+        let mut master = XofRng::from_seed(seed);
+        let mut bin_seed = Zeroizing::new([0u8; 32]);
+        let mut p256_seed = Zeroizing::new([0u8; 32]);
+        master.fill(&mut *bin_seed);
+        master.fill(&mut *p256_seed);
+        let masks: Zeroizing<[u128; mac::REPS]> = Zeroizing::new(core::array::from_fn(|_| {
+            let mut b = Zeroizing::new([0u8; 16]);
+            master.fill(&mut *b);
+            u128::from_le_bytes(*b)
+        }));
+        (XofRng::from_seed(*bin_seed), XofRng::from_seed(*p256_seed), masks)
+    }
+
+    /// Prove using the default shipping profile ([`PasskeyProfile::Everyday80`]) on the unified
+    /// `GF(2^64)` Binary Spine + native `Circle-P256` (pinned-key mode).
+    pub fn prove_spine(
+        &self,
+        stmt: &Statement,
+        assertion: &Assertion,
+        seed: [u8; 32],
+    ) -> Result<ZkSpinePasskeyProof, PasskeyError> {
+        self.prove_spine_with_profile(stmt, assertion, PasskeyProfile::Everyday80, seed)
+    }
+
+    /// Prove on the unified `GF(2^64)` Binary Spine + native `Circle-P256` at `profile`
+    /// (`Everyday80` default or `Standard128` QROM-128) in pinned-key mode.
+    pub fn prove_spine_with_profile(
+        &self,
+        stmt: &Statement,
+        assertion: &Assertion,
+        profile: PasskeyProfile,
+        seed: [u8; 32],
+    ) -> Result<ZkSpinePasskeyProof, PasskeyError> {
+        if self.pool_depth().is_some() {
+            return Err(PasskeyError::Prove("use prove_pool_spine_with_profile for anonymous-pool system".into()));
+        }
+        self.vole.check_statement(stmt)?;
+        let (bin_rng, p256_rng, masks) = Self::split_prover_seeds(seed);
+        let w_base = self.vole.witness_masked(stmt, assertion, *masks)?;
+        let stmt_bytes = passkey_statement_bytes(stmt);
+        self.prove_spine_core(assertion, w_base, stmt_bytes, profile, bin_rng, p256_rng, masks, |co, ch, macs| {
+            self.build_linear_co(stmt, co, ch, macs)
+        })
+    }
+
+    /// Verify a pinned-key [`ZkSpinePasskeyProof`] under the default [`PasskeyProfile::Everyday80`].
+    pub fn verify_spine(
+        &self,
+        stmt: &Statement,
+        proof: &ZkSpinePasskeyProof,
+    ) -> Result<(), PasskeyError> {
+        self.verify_spine_with_profile(stmt, PasskeyProfile::Everyday80, proof)
+    }
+
+    /// Verify a pinned-key [`ZkSpinePasskeyProof`], enforcing expected `profile` (never allowing downgrade).
+    pub fn verify_spine_with_profile(
+        &self,
+        stmt: &Statement,
+        profile: PasskeyProfile,
+        proof: &ZkSpinePasskeyProof,
+    ) -> Result<(), PasskeyError> {
+        if self.pool_depth().is_some() {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "mode",
+                reason: "use verify_pool_spine_with_profile for anonymous-pool system".into(),
+            });
+        }
+        self.vole.check_statement(stmt)?;
+        let stmt_bytes = passkey_statement_bytes(stmt);
+        self.verify_spine_core(stmt_bytes, profile, proof, |co, ch, macs| {
+            self.build_linear_co(stmt, co, ch, macs)
+        })
+    }
+
+    /// Prove an anonymous `D`-level `sol_blake3` Merkle-pool WebAuthn assertion using
+    /// [`PasskeyProfile::Everyday80`].
+    pub fn prove_pool_spine(
+        &self,
+        stmt: &Statement,
+        pool_stmt: &PoolStatement,
+        assertion: &Assertion,
+        pool_witness: &PoolWitness,
+        seed: [u8; 32],
+    ) -> Result<ZkSpinePasskeyProof, PasskeyError> {
+        self.prove_pool_spine_with_profile(stmt, pool_stmt, assertion, pool_witness, PasskeyProfile::Everyday80, seed)
+    }
+
+    /// Prove an anonymous `D`-level `sol_blake3` Merkle-pool WebAuthn assertion at `profile`
+    /// (`Everyday80` or `Standard128`), keeping `(qx, qy)`, `nk`, and the Merkle path hidden.
+    pub fn prove_pool_spine_with_profile(
+        &self,
+        stmt: &Statement,
+        pool_stmt: &PoolStatement,
+        assertion: &Assertion,
+        pool_witness: &PoolWitness,
+        profile: PasskeyProfile,
+        seed: [u8; 32],
+    ) -> Result<ZkSpinePasskeyProof, PasskeyError> {
+        self.vole.check_pool_statement(stmt, pool_stmt)?;
+        let (bin_rng, p256_rng, masks) = Self::split_prover_seeds(seed);
+        let w_base = self.vole.witness_pool_masked(stmt, pool_stmt, assertion, pool_witness, *masks)?;
+        if !self.vole.holds_pool(stmt, pool_stmt, &w_base) {
+            return Err(PasskeyError::Witness(
+                "anonymous-pool witness does not satisfy statement (wrong nk, Merkle path, chan_nym, nullifier, or assertion)".into(),
+            ));
+        }
+        let stmt_bytes = passkey_pool_statement_bytes(stmt, pool_stmt);
+        self.prove_spine_core(assertion, w_base, stmt_bytes, profile, bin_rng, p256_rng, masks, |co, ch, macs| {
+            self.build_linear_co_pool(stmt, pool_stmt, co, ch, macs)
+        })
+    }
+
+    /// Verify an anonymous Merkle-pool [`ZkSpinePasskeyProof`] under [`PasskeyProfile::Everyday80`].
+    pub fn verify_pool_spine(
+        &self,
+        stmt: &Statement,
+        pool_stmt: &PoolStatement,
+        proof: &ZkSpinePasskeyProof,
+    ) -> Result<(), PasskeyError> {
+        self.verify_pool_spine_with_profile(stmt, pool_stmt, PasskeyProfile::Everyday80, proof)
+    }
+
+    /// Verify an anonymous Merkle-pool [`ZkSpinePasskeyProof`], enforcing `profile` and exact
+    /// `(pool_root, channel_pda, ticket_nonce, chan_nym, nullifier)` binding.
+    pub fn verify_pool_spine_with_profile(
+        &self,
+        stmt: &Statement,
+        pool_stmt: &PoolStatement,
+        profile: PasskeyProfile,
+        proof: &ZkSpinePasskeyProof,
+    ) -> Result<(), PasskeyError> {
+        self.vole.check_pool_statement(stmt, pool_stmt)?;
+        let stmt_bytes = passkey_pool_statement_bytes(stmt, pool_stmt);
+        self.verify_spine_core(stmt_bytes, profile, proof, |co, ch, macs| {
+            self.build_linear_co_pool(stmt, pool_stmt, co, ch, macs)
+        })
     }
 
     /// Prove `(stmt, assertion)` using `panzk-voleith` (binary half, e.g., `Params::everyday_80()`

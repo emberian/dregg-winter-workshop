@@ -17,7 +17,11 @@ pub mod unix;
 pub mod vault;
 pub mod wire;
 
-pub use channel_vault::{ChannelStatus, ChannelVaultError, PasskeyEnrollment, SignedChannelState};
+pub use channel_vault::{
+    AnonPoolEnrollment, ChannelStatus, ChannelVaultError, LatchedChannelSignAttempt,
+    PasskeyEnrollment, SignedChannelState, BELT_LATCH_IDLE_BYTES, BELT_LATCH_LATCHED_BYTES,
+    MAX_POOL_NULLIFIERS_FILE_BYTES,
+};
 pub use engine::{
     Authorized, Broker, BrokerOptions, BufferedReply, Caller, HeaderMode, LiveStream, StreamItem,
     StreamOutcome,
