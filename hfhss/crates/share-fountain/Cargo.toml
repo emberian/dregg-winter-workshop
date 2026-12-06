@@ -1,0 +1,18 @@
+[package]
+name = "share-fountain"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0 OR MIT"
+description = "M61 grief-repelling packed Shamir share-fountain, 1-hop overlap-quad SwiGLU/RMSNorm barriers, 93.3x fused packed StreamReinsPIRe bridge, and T=8 MTP speculative conveyor"
+
+[dependencies]
+blake3 = { workspace = true }
+bonsai-model = { path = "../bonsai-model" }
+dark-3pc-core = { path = "../dark-3pc-core" }
+dark-nonlin = { path = "../dark-nonlin" }
+dark-pouw = { path = "../dark-pouw" }
+getrandom = { workspace = true }
+serde = { workspace = true }
+sha2 = { workspace = true }
+zeroize = { workspace = true }

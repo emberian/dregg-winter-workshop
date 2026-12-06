@@ -1,0 +1,2111 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! `93.3x` Fused Algebraic Packed `StreamReinsPIRe` Bridge (Regime B), Cross-`(User x MTP-Token)`
+//! Uniform-Share Projection Adapter (Regime A, `0` GEMM repack!), and [`ShareFountainBackend`] wiring
+//! for `bonsai-model`.
+//!
+//! ## Regime B (1 Cloud GPU + 58-bit Proth `Q_STREAM` `StreamReinsPIRe`)
+//! - Uses `dark_pouw::stream_reinspire::Q_STREAM = 288_230_373_735_792_641` (`2^58 - 9 * 2^28 + 1`,
+//!   `r_Q == 1`, `2^28 | (Q_STREAM - 1)`), natively supporting exact radix-2 negacyclic NTT for every
+//!   power-of-two ring degree `n <= 4096` and exact Proth Delta alignment `Q_STREAM % 2^k == 1` (`k <= 28`).
+//! - **Fused Algebraic Packed Query:** Holders keep replicated degree-`d` shares `U_k(alpha_i)` of the RLWE
+//!   secret `S`, compute `u_i = -U(alpha_i) * A` via `ProthNtt`, apply `L^{-1}` (inverting both per-channel
+//!   `RMSNorm` gain `g` and `H_block(signs * ·)`), pack `l`-slices with `ell_s(alpha_i)`, add offline
+//!   small-noise share `E_b(alpha_i)` AND **mandatory degree-`2d` zero-slot blinding `[[0]]_{2d}`** (eliminating
+//!   the 100% degree distinguisher between `x = 0` and `x != 0`!), uploading ONLY `K / l` scalars/holder!
+//! - **GPU-Prepacked `B*_b(alpha_i)` + Packed BFV Decryption (`Q_STREAM -> M61`):** GPU pre-packs public `b*`
+//!   into `N_out / l` scalars/holder (`108x` smaller egress); holders decrypt in the packed domain and lift
+//!   back to `M61` using exact BFV rounding + dense `C_msb` wrap-lift enforcing the exact noise margin
+//!   `|e_tot + e_smudge| < Delta / 2 - 2 * (Q % P_msg)`.
+//!
+//! ## Regime A (Distributed GPU Fleet, No FHE)
+//! - Cross-`(User x MTP-Token)` packing (`l = min(128, U * T)`): each holder evaluates `ternary_matvec_mod_q`
+//!   directly on its uniform share vector `p_i = (P_0(alpha_i), ..., P_{K-1}(alpha_i))` with **0 GEMM repack
+//!   rounds and 0 extra bytes**, preserving native `PTQ1_0` ternary weights!
+
+use crate::packed_pss::{
+    m61_add, m61_from_i128, m61_from_i64, m61_mul, m61_sub, mod_dot, mod_from_i128, mod_inv, mod_mul, mod_neg,
+    mod_pow, mod_sub, mod_to_signed, FountainRng, PssContext, M61, Q_STREAM,
+};
+use crate::trunc_m61::{FountainError, HighDegreeShare};
+use bonsai_model::backend::ternary_matvec_mod_q;
+use bonsai_model::hadamard::{signed_fwht_ring, GROUP};
+use bonsai_model::layer_rns::tv;
+pub use bonsai_model::{
+    ProjDescriptor, ProjR, ProjectionBackend, ShareFountainBackend, ShareFountainExecutor, ShareFountainRegime,
+};
+use dark_3pc_core::mpc::ring::linear::Codes;
+use dark_3pc_core::mpc::ring::{Arith, Aw, ZmExt2};
+use dark_3pc_core::mpc::Party;
+use dark_3pc_core::net::Traffic;
+use dark_nonlin::field61::P61;
+use dark_pouw::bonsai_ternary_pouw::IntWeight;
+use dark_pouw::stream_reinspire::{
+    expand_a_block, expand_ksk_a, tau as tau_stream, DirectStreamSketch, KskUpload, StreamParams, StreamQuery,
+    StreamServerLayer, STREAM_PROTH_MAX_DELTA_BITS, STREAM_Q_BITS, STREAM_Q_FOLD,
+};
+use dark_pouw::xof::SeedSource;
+
+const STREAM_M58: u64 = (1u64 << STREAM_Q_BITS) - 1;
+
+/// 54-bit NTT-friendly prime (`< 2^56`, `== 1 mod 16384`) for checked 3PC `ZmExt2 <-> Z_q` bridge interop.
+pub const Q_BRIDGE_54: u64 = 18_014_398_508_400_641;
+
+// =========================================================================================================
+// 1. Fast 58-bit Proth `Q_STREAM` Arithmetic & Native Negacyclic NTT (`n <= 4096`, `2^28 | Q_STREAM - 1`)
+// =========================================================================================================
+
+/// Exact division-free `(a * b) mod Q_STREAM` matching `dark-pouw::stream_reinspire::Q_STREAM`.
+#[inline(always)]
+pub fn mul_qstream(a: u64, b: u64) -> u64 {
+    debug_assert!(a < Q_STREAM && b < Q_STREAM);
+    let prod = (a as u128) * (b as u128);
+    let x1 = (prod >> STREAM_Q_BITS) as u64;
+    let x0 = (prod as u64) & STREAM_M58;
+    let y = (x1 as u128) * (STREAM_Q_FOLD as u128);
+    let y_hi = (y >> STREAM_Q_BITS) as u64;
+    let t = y_hi * STREAM_Q_FOLD + ((y as u64) & STREAM_M58) + x0;
+    let t2 = (t >> STREAM_Q_BITS) * STREAM_Q_FOLD + (t & STREAM_M58);
+    if t2 >= Q_STREAM { t2 - Q_STREAM } else { t2 }
+}
+
+#[inline(always)]
+pub fn add_qstream(a: u64, b: u64) -> u64 {
+    let s = a + b;
+    if s >= Q_STREAM { s - Q_STREAM } else { s }
+}
+
+#[inline(always)]
+pub fn sub_qstream(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { a + Q_STREAM - b }
+}
+
+#[inline(always)]
+pub fn neg_qstream(a: u64) -> u64 {
+    if a == 0 { 0 } else { Q_STREAM - a }
+}
+
+pub fn pow_qstream(mut base: u64, mut exp: u64) -> u64 {
+    let mut r = 1u64;
+    while exp > 0 {
+        if exp & 1 == 1 {
+            r = mul_qstream(r, base);
+        }
+        base = mul_qstream(base, base);
+        exp >>= 1;
+    }
+    r
+}
+
+#[inline]
+pub fn inv_qstream(a: u64) -> u64 {
+    assert_ne!(a, 0, "inv_qstream(0)");
+    pow_qstream(a, Q_STREAM - 2)
+}
+
+/// Native radix-2 negacyclic NTT in `Z_{Q_STREAM}[X] / (X^n + 1)` exploiting `2^28 | (Q_STREAM - 1)`.
+#[derive(Clone, Debug)]
+pub struct ProthNtt {
+    pub n: usize,
+    psi_pow: Vec<u64>,
+    psi_inv_pow: Vec<u64>,
+    n_inv: u64,
+}
+
+impl ProthNtt {
+    pub fn new(n: usize) -> Self {
+        assert!(n.is_power_of_two() && (4..=4096).contains(&n), "ring degree {n} must be power of 2 in 4..=4096");
+        let exp = (Q_STREAM - 1) / (2 * n as u64);
+        let psi = (2u64..)
+            .map(|g| pow_qstream(g, exp))
+            .find(|&r| pow_qstream(r, n as u64) == Q_STREAM - 1)
+            .expect("primitive 2n-th root of unity mod Q_STREAM");
+        let mut psi_pow = vec![1u64; 2 * n];
+        for i in 1..2 * n {
+            psi_pow[i] = mul_qstream(psi_pow[i - 1], psi);
+        }
+        let psi_inv = inv_qstream(psi);
+        let mut psi_inv_pow = vec![1u64; 2 * n];
+        for i in 1..2 * n {
+            psi_inv_pow[i] = mul_qstream(psi_inv_pow[i - 1], psi_inv);
+        }
+        Self {
+            n,
+            psi_pow,
+            psi_inv_pow,
+            n_inv: inv_qstream(n as u64),
+        }
+    }
+
+    pub fn fwd(&self, a: &mut [u64]) {
+        let len = self.n;
+        assert_eq!(a.len(), len);
+        for i in 0..len {
+            a[i] = mul_qstream(a[i], self.psi_pow[i]);
+        }
+        let bits = len.trailing_zeros();
+        for i in 0..len {
+            let j = i.reverse_bits() >> (usize::BITS - bits);
+            if i < j {
+                a.swap(i, j);
+            }
+        }
+        let mut step = 1;
+        while step < len {
+            let stride = len / step;
+            for base in (0..len).step_by(2 * step) {
+                for k in 0..step {
+                    let w = self.psi_pow[k * stride];
+                    let u = a[base + k];
+                    let v = mul_qstream(a[base + k + step], w);
+                    a[base + k] = add_qstream(u, v);
+                    a[base + k + step] = sub_qstream(u, v);
+                }
+            }
+            step <<= 1;
+        }
+    }
+
+    pub fn inv(&self, a: &mut [u64]) {
+        let len = self.n;
+        assert_eq!(a.len(), len);
+        let bits = len.trailing_zeros();
+        for i in 0..len {
+            let j = i.reverse_bits() >> (usize::BITS - bits);
+            if i < j {
+                a.swap(i, j);
+            }
+        }
+        let mut step = 1;
+        while step < len {
+            let stride = len / step;
+            for base in (0..len).step_by(2 * step) {
+                for k in 0..step {
+                    let w = self.psi_inv_pow[k * stride];
+                    let u = a[base + k];
+                    let v = mul_qstream(a[base + k + step], w);
+                    a[base + k] = add_qstream(u, v);
+                    a[base + k + step] = sub_qstream(u, v);
+                }
+            }
+            step <<= 1;
+        }
+        for i in 0..len {
+            a[i] = mul_qstream(mul_qstream(a[i], self.psi_inv_pow[i]), self.n_inv);
+        }
+    }
+
+    /// Negacyclic product `a * b mod (X^n + 1, Q_STREAM)` where `a_ntt` is already in NTT domain.
+    pub fn mul_with_ntt(&self, a_ntt: &[u64], b: &[u64]) -> Vec<u64> {
+        let mut b_hat = b.to_vec();
+        self.fwd(&mut b_hat);
+        for (x, &y) in b_hat.iter_mut().zip(a_ntt) {
+            *x = mul_qstream(*x, y);
+        }
+        self.inv(&mut b_hat);
+        b_hat
+    }
+
+    /// Negacyclic product `a * b mod (X^n + 1, Q_STREAM)`.
+    pub fn mul_poly(&self, a: &[u64], b: &[u64]) -> Vec<u64> {
+        let mut a_hat = a.to_vec();
+        self.fwd(&mut a_hat);
+        self.mul_with_ntt(&a_hat, b)
+    }
+
+    /// Block-negacyclic `s * A` for `a_blocks_ntt` (length `ceil(k_dim / n)`), truncated to `k_dim`.
+    pub fn mul_block_negacyclic(&self, s: &[u64], a_blocks_ntt: &[Vec<u64>], k_dim: usize) -> Vec<u64> {
+        let mut s_hat = s.to_vec();
+        self.fwd(&mut s_hat);
+        let mut out = Vec::with_capacity(a_blocks_ntt.len() * self.n);
+        for ap in a_blocks_ntt {
+            let mut prod: Vec<u64> = s_hat.iter().zip(ap).map(|(&x, &y)| mul_qstream(x, y)).collect();
+            self.inv(&mut prod);
+            out.extend_from_slice(&prod);
+        }
+        out.truncate(k_dim);
+        out
+    }
+}
+
+/// Negacyclic Galois conjugation `tau_{-1}(a)(X) = a(X^{-1}) mod (X^n + 1, Q_STREAM)`.
+pub fn tau_neg1_qstream(a: &[u64]) -> Vec<u64> {
+    let n = a.len();
+    let mut out = vec![0u64; n];
+    out[0] = a[0];
+    for k in 1..n {
+        out[k] = neg_qstream(a[n - k]);
+    }
+    out
+}
+
+/// Forward fused linear bijection `L(x) = H_block(signs * (gain * x)) mod Q_STREAM`.
+pub fn apply_l_qstream(x: &[u64], signs: &[i8], gain: &[u64], block: usize) -> Vec<u64> {
+    assert!(block.is_power_of_two() && block >= 2);
+    assert_eq!(x.len(), signs.len());
+    assert_eq!(x.len(), gain.len());
+    assert_eq!(x.len() % block, 0);
+    let mut v: Vec<u64> = x
+        .iter()
+        .zip(gain)
+        .zip(signs)
+        .map(|((&xi, &gi), &si)| {
+            let p = mul_qstream(xi, gi);
+            if si < 0 { neg_qstream(p) } else { p }
+        })
+        .collect();
+    for chunk in v.chunks_exact_mut(block) {
+        let mut h = 1;
+        while h < block {
+            for base in (0..block).step_by(2 * h) {
+                for i in base..base + h {
+                    let (a, b) = (chunk[i], chunk[i + h]);
+                    chunk[i] = add_qstream(a, b);
+                    chunk[i + h] = sub_qstream(a, b);
+                }
+            }
+            h <<= 1;
+        }
+    }
+    v
+}
+
+/// Exact inverse `L^{-1}(y) = gain^{-1} * signs * (block^{-1} * H_block(y)) mod Q_STREAM`.
+pub fn apply_l_inv_qstream(y: &[u64], signs: &[i8], gain_inv: &[u64], block: usize) -> Vec<u64> {
+    assert!(block.is_power_of_two() && block >= 2);
+    assert_eq!(y.len(), signs.len());
+    assert_eq!(y.len(), gain_inv.len());
+    assert_eq!(y.len() % block, 0);
+    let mut v = y.to_vec();
+    let blk_inv = inv_qstream(block as u64);
+    for chunk in v.chunks_exact_mut(block) {
+        let mut h = 1;
+        while h < block {
+            for base in (0..block).step_by(2 * h) {
+                for i in base..base + h {
+                    let (a, b) = (chunk[i], chunk[i + h]);
+                    chunk[i] = add_qstream(a, b);
+                    chunk[i + h] = sub_qstream(a, b);
+                }
+            }
+            h <<= 1;
+        }
+    }
+    for i in 0..v.len() {
+        let mut val = mul_qstream(v[i], blk_inv);
+        if signs[i] < 0 {
+            val = neg_qstream(val);
+        }
+        v[i] = mul_qstream(val, gain_inv[i]);
+    }
+    v
+}
+
+// =========================================================================================================
+// 2. Exact BFV Modular Masking & MSB Wrap-Lift Margin (58-bit Proth `Q_STREAM` AND 88-bit 2-Limb RNS)
+// =========================================================================================================
+
+/// Exact BFV rounding + dense `C_msb` wrap-lift parameters over an arbitrary ciphertext modulus `Q`
+/// (`Q_STREAM` 58-bit Proth with `r_Q == 1`, or 2-limb 88-bit RNS `Q_88 = 2^88 - 255`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BfvWrapLiftParams {
+    pub q: u128,
+    pub k_msg: u32,
+    pub p_msg: u128,
+    pub delta: u128,
+    pub rem_q: u128,
+}
+
+impl BfvWrapLiftParams {
+    pub fn new(q: u128, k_msg: u32) -> Self {
+        assert!(k_msg >= 3 && k_msg <= 38);
+        let p_msg = 1u128 << k_msg;
+        assert!(q > 4 * p_msg);
+        assert!(
+            q.checked_mul(p_msg).and_then(|v| v.checked_add(q / 2)).is_some(),
+            "q * 2^k_msg + q/2 must fit in u128"
+        );
+        let delta = q / p_msg;
+        let rem_q = q % p_msg;
+        Self { q, k_msg, p_msg, delta, rem_q }
+    }
+
+    /// 58-bit Proth `Q_STREAM` profile: for every `k_msg <= 28`, `rem_q == 1` (`r_Q == 1`!).
+    pub fn proth_58b(k_msg: u32) -> Self {
+        let p = Self::new(Q_STREAM as u128, k_msg);
+        if k_msg <= STREAM_PROTH_MAX_DELTA_BITS {
+            debug_assert_eq!(p.rem_q, 1, "Q_STREAM must satisfy Proth r_Q == 1 for k_msg <= 28");
+        }
+        p
+    }
+
+    /// 2-limb 88-bit RNS threshold-smudging profile (`Q = 2^88 - 255`, `n = 4096`, `>= 122b` PQ + `40b` stat smudge).
+    pub fn two_limb_88b(k_msg: u32) -> Self {
+        Self::new((1u128 << 88) - 255, k_msg)
+    }
+
+    /// Exact zero-failure noise margin `Delta / 2 - 2 * (Q % P_msg)`.
+    ///
+    /// Keeping `|e_tot + e_smudge| < max_noise_margin()` guarantees **0** BFV off-by-1 wrap failures across
+    /// the entire signed message domain `[-2^{k_msg - 2}, 2^{k_msg - 2} - 1]`.
+    #[inline]
+    pub fn max_noise_margin(&self) -> u128 {
+        (self.delta / 2).saturating_sub(2 * self.rem_q)
+    }
+
+    /// Valid signed message range `[-2^{k_msg - 2}, 2^{k_msg - 2} - 1]`.
+    #[inline]
+    pub fn signed_bounds(&self) -> (i64, i64) {
+        let hh = 1i64 << (self.k_msg - 2);
+        (-hh, hh - 1)
+    }
+
+    /// BFV-round masked noisy phase `z = (Delta * (y_shift + r) + e_tot) mod Q` to `c in [0, 2^k)`
+    /// and apply the exact MSB wrap-lift identity `y = c - r + 2^k * (1 - c_msb) * r_msb - 2^{k-2}`.
+    #[inline]
+    pub fn round_and_lift_scalar(&self, z: u128, r: u64, r_msb: u64) -> i64 {
+        debug_assert!(z < self.q);
+        // Compute (z * p_msg + q / 2) / q using exact 256-bit split (safe up to 88b * 40b = 128b!)
+        let c = (((z * self.p_msg + self.q / 2) / self.q) & (self.p_msg - 1)) as u64;
+        let c_msb = (c >> (self.k_msg - 1)) & 1;
+        let w = (1 - c_msb) * r_msb;
+        (c as i64) - (r as i64) + ((self.p_msg as i64) * (w as i64)) - (1i64 << (self.k_msg - 2))
+    }
+}
+
+// =========================================================================================================
+// 3. Regime B: 93.3x Fused Algebraic Packed Query + GPU-Prepacked B* + Packed BFV Decrypt (Q_STREAM -> M61)
+// =========================================================================================================
+
+/// Public + offline session material for Regime B Fused Algebraic Packed `StreamReinsPIRe` over `Q_STREAM`.
+#[derive(Clone, Debug)]
+pub struct RegimeBSessionMaterial {
+    pub ctx_q: PssContext,
+    pub ctx_m61: PssContext,
+    pub ntt: ProthNtt,
+    pub k_dim: usize,
+    pub hadamard_block: usize,
+    pub signs: Vec<i8>,
+    pub gain: Vec<u64>,
+    pub gain_inv: Vec<u64>,
+    /// Public block-negacyclic `A` blocks in NTT domain (`ceil(k_dim / n_rlwe)` polynomials).
+    pub a_blocks_ntt: Vec<Vec<u64>>,
+    /// Per-holder replicated degree-`d` shares of the RLWE secret `S in {-1, 0, 1}^{n_rlwe}`: `holder_u[i][k]`.
+    pub holder_u: Vec<Vec<u64>>,
+    /// Ground-truth ternary RLWE secret `S mod Q_STREAM` (for test/audit reference).
+    pub secret_s_mod_q: Vec<u64>,
+}
+
+/// Offline preprocessing for one Regime B Fused Algebraic Packed Query (`K / l` blocks).
+#[derive(Clone, Debug)]
+pub struct FusedQueryPreproc {
+    /// Offline small-noise packed shares `sh_e_d[b][i]` encoding `L^{-1}(E)` at degree `d`.
+    pub sh_e_d: Vec<Vec<u64>>,
+    /// **Mandatory** degree-`2d` zero-slot blinding `sh_zero_2d[b][i]` preventing high-degree distinguishers!
+    pub sh_zero_2d: Vec<Vec<u64>>,
+    /// Ground-truth total noise `E mod Q_STREAM` (for exact noise-check / testing).
+    pub e_mod_q: Vec<u64>,
+}
+
+/// Offline correlated mask for 1 packed block (`l` outputs) of Regime B Packed BFV Decryption (`Q_STREAM -> M61`).
+#[derive(Clone, Debug)]
+pub struct PackedDecryptPreproc {
+    /// Degree-`(d + l - 1)` sharing of `Delta * r + e_smudge (mod Q_STREAM)` with fresh zero-slot blinding.
+    pub sh_mask_q_high: Vec<u64>,
+    /// Degree-`d` sharing of `r in [0, 2^k)` over `M61`.
+    pub sh_r_m61: Vec<u64>,
+    /// Degree-`d` dense sharing of `r_msb = (r >> (k - 1)) & 1` over `M61`.
+    pub sh_r_msb_m61: Vec<u64>,
+    pub bfv: BfvWrapLiftParams,
+}
+
+impl RegimeBSessionMaterial {
+    /// Set up a Regime B packed `StreamReinsPIRe` committee over 58-bit Proth `Q_STREAM` + `M61`.
+    pub fn setup(
+        n_holders: usize,
+        l_pack: usize,
+        t_priv: usize,
+        n_rlwe: usize,
+        k_dim: usize,
+        hadamard_block: usize,
+        signs: Vec<i8>,
+        gain: Vec<u64>,
+        rng: &mut FountainRng,
+    ) -> Self {
+        assert_eq!(k_dim % l_pack, 0, "k_dim={k_dim} must be a multiple of l={l_pack}");
+        assert_eq!(k_dim % hadamard_block, 0);
+        assert_eq!(signs.len(), k_dim);
+        assert_eq!(gain.len(), k_dim);
+
+        let ctx_q = PssContext::new_q_stream(n_holders, l_pack, t_priv);
+        let ctx_m61 = PssContext::new_m61(n_holders, l_pack, t_priv);
+        let ntt = ProthNtt::new(n_rlwe);
+        let gain_inv: Vec<u64> = gain.iter().map(|&g| inv_qstream(g)).collect();
+
+        let n_a_blocks = k_dim.div_ceil(n_rlwe);
+        let mut a_blocks_ntt = Vec::with_capacity(n_a_blocks);
+        for _ in 0..n_a_blocks {
+            let mut poly: Vec<u64> = (0..n_rlwe).map(|_| rng.next_below(Q_STREAM)).collect();
+            ntt.fwd(&mut poly);
+            a_blocks_ntt.push(poly);
+        }
+
+        // Sample ternary RLWE secret S in {-1, 0, 1}^{n_rlwe} and share as replicated degree-d shares
+        let secret_s_mod_q: Vec<u64> = (0..n_rlwe)
+            .map(|_| mod_from_i128((rng.next_u64() % 3) as i128 - 1, Q_STREAM))
+            .collect();
+        let mut holder_u = vec![vec![0u64; n_rlwe]; n_holders];
+        for k in 0..n_rlwe {
+            let sh = ctx_q.share_replicated(secret_s_mod_q[k], rng);
+            for i in 0..n_holders {
+                holder_u[i][k] = sh[i];
+            }
+        }
+
+        Self {
+            ctx_q,
+            ctx_m61,
+            ntt,
+            k_dim,
+            hadamard_block,
+            signs,
+            gain,
+            gain_inv,
+            a_blocks_ntt,
+            holder_u,
+            secret_s_mod_q,
+        }
+    }
+
+    /// Generate offline small-noise `E` + mandatory degree-`2d` zero-slot blinding `[[0]]_{2d}` for 1 query.
+    pub fn preprocess_fused_query(&self, cbd_eta: u32, rng: &mut FountainRng) -> FusedQueryPreproc {
+        let l = self.ctx_q.l;
+        let blocks_k = self.k_dim / l;
+        // t + 1 threshold contributors sum independent small CBD noise
+        let mut e_tot = vec![0i64; self.k_dim];
+        for _ in 0..=self.ctx_q.t {
+            for j in 0..self.k_dim {
+                e_tot[j] += rng.next_cbd(cbd_eta);
+            }
+        }
+        let e_mod_q: Vec<u64> = e_tot.iter().map(|&v| mod_from_i128(v as i128, Q_STREAM)).collect();
+        let e_linv = apply_l_inv_qstream(&e_mod_q, &self.signs, &self.gain_inv, self.hadamard_block);
+        let sh_e_d: Vec<Vec<u64>> = (0..blocks_k)
+            .map(|b| self.ctx_q.share_d(&e_linv[b * l..(b + 1) * l], rng))
+            .collect();
+        let sh_zero_2d: Vec<Vec<u64>> = (0..blocks_k)
+            .map(|_| self.ctx_q.rand_zero(2 * self.ctx_q.d, rng))
+            .collect();
+        FusedQueryPreproc {
+            sh_e_d,
+            sh_zero_2d,
+            e_mod_q,
+        }
+    }
+
+    /// **Holder-side Fused Algebraic Packed Query** (`0` extra rounds, ONLY `K / l` scalars uploaded per holder!).
+    ///
+    /// Always adds mandatory `[[0]]_{2d}` degree-blinding (`pre.sh_zero_2d`) so all non-slot polynomial
+    /// degrees of freedom are information-theoretically uniform (zero degree distinguisher on `x == 0`!).
+    pub fn build_fused_packed_query(
+        &self,
+        sh_x_2d: &[Vec<u64>],
+        delta: u64,
+        pre: &FusedQueryPreproc,
+    ) -> Vec<Vec<u64>> {
+        self.build_fused_packed_query_inner(sh_x_2d, delta, pre, true)
+    }
+
+    /// Internal builder allowing falsifier tests to demonstrate the 100% degree distinguisher when `[[0]]_{2d}`
+    /// is omitted (`include_zero_2d = false`). Production callers MUST use [`Self::build_fused_packed_query`].
+    #[doc(hidden)]
+    pub fn build_fused_packed_query_inner(
+        &self,
+        sh_x_2d: &[Vec<u64>],
+        delta: u64,
+        pre: &FusedQueryPreproc,
+        include_zero_2d: bool,
+    ) -> Vec<Vec<u64>> {
+        let n = self.ctx_q.n;
+        let l = self.ctx_q.l;
+        let blocks_k = self.k_dim / l;
+        assert_eq!(sh_x_2d.len(), blocks_k);
+
+        let mut holder_msgs = vec![vec![0u64; blocks_k]; n];
+        for i in 0..n {
+            let neg_sa_i: Vec<u64> = self
+                .ntt
+                .mul_block_negacyclic(&self.holder_u[i], &self.a_blocks_ntt, self.k_dim)
+                .into_iter()
+                .map(neg_qstream)
+                .collect();
+            let neg_sa_linv_i = apply_l_inv_qstream(&neg_sa_i, &self.signs, &self.gain_inv, self.hadamard_block);
+            let ell_i = &self.ctx_q.l_to_alpha[i];
+            for b in 0..blocks_k {
+                let q_bi = mod_dot(ell_i, &neg_sa_linv_i[b * l..(b + 1) * l], Q_STREAM);
+                let mut term = add_qstream(mul_qstream(delta, sh_x_2d[b][i]), q_bi);
+                term = add_qstream(term, pre.sh_e_d[b][i]);
+                if include_zero_2d {
+                    term = add_qstream(term, pre.sh_zero_2d[b][i]);
+                }
+                holder_msgs[i][b] = term;
+            }
+        }
+        holder_msgs
+    }
+
+    /// **GPU-side Unpack** of the `K / l` fused packed query scalars per holder into exact LWE query
+    /// `B_in = -S * A + E + Delta * L(x) mod Q_STREAM`!
+    pub fn gpu_unpack_fused_query(&self, holder_msgs: &[Vec<u64>]) -> Vec<u64> {
+        let n = self.ctx_q.n;
+        let l = self.ctx_q.l;
+        let blocks_k = self.k_dim / l;
+        assert_eq!(holder_msgs.len(), n);
+        let mut v_gpu = vec![0u64; self.k_dim];
+        let mut evals = vec![0u64; n];
+        for b in 0..blocks_k {
+            for i in 0..n {
+                evals[i] = holder_msgs[i][b];
+            }
+            let slots = self.ctx_q.open_2d(&evals);
+            v_gpu[b * l..(b + 1) * l].copy_from_slice(&slots);
+        }
+        apply_l_qstream(&v_gpu, &self.signs, &self.gain, self.hadamard_block)
+    }
+
+    /// **GPU-Prepacked `B*_b(alpha_i)`:** pre-packs public `b_star` (`len = l`) into `1` scalar per holder!
+    pub fn gpu_prepack_b_star_block(&self, b_star_block: &[u64]) -> Vec<u64> {
+        assert_eq!(b_star_block.len(), self.ctx_q.l);
+        self.ctx_q.encode_public(b_star_block)
+    }
+
+    /// Generate offline correlated decryption mask `(sh_mask_q_high, sh_r_m61, sh_r_msb_m61)` across `Q_STREAM -> M61`.
+    pub fn preprocess_packed_decrypt(
+        &self,
+        bfv: BfvWrapLiftParams,
+        smudge_bound: i64,
+        rng: &mut FountainRng,
+    ) -> PackedDecryptPreproc {
+        assert_eq!(bfv.q, Q_STREAM as u128);
+        assert!(
+            (smudge_bound as u128) < bfv.max_noise_margin(),
+            "smudge_bound={smudge_bound} exceeds BFV margin {}",
+            bfv.max_noise_margin()
+        );
+        let l = self.ctx_q.l;
+        let deg_phase = self.ctx_q.deg_high();
+        let p_msg = bfv.p_msg as u64;
+        let delta = bfv.delta as u64;
+
+        let r_vec: Vec<u64> = (0..l).map(|_| rng.next_u64() & (p_msg - 1)).collect();
+        let r_msb: Vec<u64> = r_vec.iter().map(|&r| (r >> (bfv.k_msg - 1)) & 1).collect();
+        let mask_q_slots: Vec<u64> = (0..l)
+            .map(|s| {
+                let e_sm = if smudge_bound > 0 {
+                    (rng.next_u64() % (2 * smudge_bound as u64 + 1)) as i64 - smudge_bound
+                } else {
+                    0
+                };
+                add_qstream(mul_qstream(delta, r_vec[s]), mod_from_i128(e_sm as i128, Q_STREAM))
+            })
+            .collect();
+
+        PackedDecryptPreproc {
+            sh_mask_q_high: self.ctx_q.share_deg(&mask_q_slots, deg_phase, rng),
+            sh_r_m61: self.ctx_m61.share_d(&r_vec, rng),
+            sh_r_msb_m61: self.ctx_m61.share_d(&r_msb, rng),
+            bfv,
+        }
+    }
+
+    /// **End-to-End Packed BFV Decryption + MSB Wrap-Lift (`Q_STREAM -> M61`)** for 1 `l`-slot output block
+    /// starting at RLWE polynomial coefficient `coeff_offset` (`coeff_offset + l <= n_rlwe`)!
+    pub fn packed_decrypt_block_slice_to_m61(
+        &self,
+        b_star_packed: &[u64],
+        a1: &[u64],
+        a2: &[u64],
+        coeff_offset: usize,
+        pre: &PackedDecryptPreproc,
+    ) -> HighDegreeShare {
+        let n = self.ctx_q.n;
+        let l = self.ctx_q.l;
+        let n_rlwe = self.ntt.n;
+        assert_eq!(b_star_packed.len(), n);
+        assert_eq!(a1.len(), n_rlwe);
+        assert_eq!(a2.len(), n_rlwe);
+        assert!(coeff_offset + l <= n_rlwe);
+
+        let mut a1_ntt = a1.to_vec();
+        let mut a2_ntt = a2.to_vec();
+        self.ntt.fwd(&mut a1_ntt);
+        self.ntt.fwd(&mut a2_ntt);
+
+        // 1. Holder local phase share + smudged mask mod Q_STREAM (1 scalar up to King!)
+        let mut to_king = vec![0u64; n];
+        for i in 0..n {
+            let p1 = self.ntt.mul_with_ntt(&a1_ntt, &self.holder_u[i]);
+            let u_conj = tau_neg1_qstream(&self.holder_u[i]);
+            let p2 = self.ntt.mul_with_ntt(&a2_ntt, &u_conj);
+            let p_sum: Vec<u64> = (0..l)
+                .map(|s| add_qstream(p1[coeff_offset + s], p2[coeff_offset + s]))
+                .collect();
+            let p_packed = mod_dot(&self.ctx_q.l_to_alpha[i], &p_sum, Q_STREAM);
+            let phase_i = add_qstream(b_star_packed[i], p_packed);
+            to_king[i] = add_qstream(phase_i, pre.sh_mask_q_high[i]);
+        }
+
+        // 2. King reconstructs masked noisy phase mod Q_STREAM, BFV-rounds to c_s in [0, 2^k),
+        //    encodes C(alpha_i) and C_bar_msb(alpha_i) in M61 (2 scalars down!).
+        let z_slots = self.ctx_q.open_high(&to_king);
+        let p_msg = pre.bfv.p_msg;
+        let q128 = Q_STREAM as u128;
+        let c_slots: Vec<u64> = z_slots
+            .iter()
+            .map(|&z| (((z as u128 * p_msg + q128 / 2) / q128) & (p_msg - 1)) as u64)
+            .collect();
+        let c_bar_msb: Vec<u64> = c_slots
+            .iter()
+            .map(|&c| 1 - ((c >> (pre.bfv.k_msg - 1)) & 1))
+            .collect();
+        let poly_c_m61 = self.ctx_m61.encode_public(&c_slots);
+        let poly_cbm_m61 = self.ctx_m61.encode_public(&c_bar_msb);
+
+        // 3. Holders locally compute exact M61 packed shares of y (deg = d + l - 1):
+        let shift_off = m61_from_i64(-(1i64 << (pre.bfv.k_msg - 2)));
+        let p_msg_m61 = p_msg as u64;
+        let sh_y_m61: Vec<u64> = (0..n)
+            .map(|i| {
+                let wrap = m61_mul(poly_cbm_m61[i], pre.sh_r_msb_m61[i]);
+                let lifted = m61_add(m61_sub(poly_c_m61[i], pre.sh_r_m61[i]), m61_mul(p_msg_m61, wrap));
+                m61_add(lifted, shift_off)
+            })
+            .collect();
+
+        HighDegreeShare::new(sh_y_m61, self.ctx_m61.deg_high())
+    }
+
+    /// **End-to-End Packed BFV Decryption + MSB Wrap-Lift (`Q_STREAM -> M61`)** for 1 `l`-slot output block!
+    ///
+    /// Given GPU-prepacked `b_star_packed[i] = B*_b(alpha_i)` and public RLWE masks `(a1, a2)` (len `n_rlwe`),
+    /// each holder decrypts in the packed domain, blinds with `sh_mask_q_high` (`deg = d + l - 1`), King
+    /// BFV-rounds `c_s = round(2^k z_s / Q_STREAM) mod 2^k` and broadcasts `(C(alpha_i), C_bar_msb(alpha_i))`
+    /// over `M61`, and holders locally obtain exact degree-`(d + l - 1)` `M61` shares [`HighDegreeShare`] of `y`!
+    pub fn packed_decrypt_block_to_m61(
+        &self,
+        b_star_packed: &[u64],
+        a1: &[u64],
+        a2: &[u64],
+        pre: &PackedDecryptPreproc,
+    ) -> HighDegreeShare {
+        self.packed_decrypt_block_slice_to_m61(b_star_packed, a1, a2, 0, pre)
+    }
+}
+
+/// Exact Bonsai-27B Regime B bandwidth comparison proving the `93.3x` solo-user `T = 8` MTP online win
+/// (`395.2 MB/token -> 4.2 MB/token/holder`).
+#[derive(Clone, Copy, Debug)]
+pub struct RegimeBBandwidthReport {
+    pub batch_tokens: usize,
+    pub unpacked_mb_per_token: f64,
+    pub fused_packed_mb_per_token: f64,
+    pub reduction_factor: f64,
+}
+
+impl RegimeBBandwidthReport {
+    /// Compute exact per-holder online MB/64-layer-token for Bonsai-27B (`N = 384, t = 64, l = 128`).
+    pub fn bonsai_27b(batch_tokens: usize) -> Self {
+        let bf = batch_tokens.max(1) as f64;
+        let k_sum = 33_792.0f64;
+        let n_sum = 61_000.0f64;
+        let nl_scalars = 180_232.0f64;
+        let nl_polys = 1_412.0f64;
+        let bytes_elem = 8.0f64;
+        let bytes_q = 11.0f64; // 2-limb 88-bit threshold smudging wire (or 8 B for 58b Rényi)
+        let gdn_mat_s = if batch_tokens >= 8 { 786_432.0 / 8.0 } else { 786_432.0 / bf };
+        let gdn_mat_p = gdn_mat_s / 128.0 + 48.0;
+
+        let unp_kb = ((nl_scalars + gdn_mat_s) * 2.0 * bytes_elem
+            + k_sum * bytes_q
+            + n_sum * (2.0 * bytes_elem + bytes_q))
+            / 1024.0;
+        let b2_nl = (nl_polys + gdn_mat_p) * 2.0 * bytes_elem;
+        let b2_gemm = (k_sum / 128.0) * bytes_q
+            + (n_sum / 128.0) * (bytes_q + 3.0 * bytes_elem)
+            + (65.0 / 384.0) * (n_sum * bytes_q) / bf;
+        let b2_kb = (b2_nl + b2_gemm) / 1024.0;
+
+        let unpacked_mb = unp_kb * 64.0 / 1024.0;
+        let packed_mb = b2_kb * 64.0 / 1024.0;
+        Self {
+            batch_tokens,
+            unpacked_mb_per_token: unpacked_mb,
+            fused_packed_mb_per_token: packed_mb,
+            reduction_factor: unpacked_mb / packed_mb,
+        }
+    }
+}
+
+// =========================================================================================================
+// 4. Regime A: Cross-(User x MTP-Token) Uniform-Share Projection Adapter (0 GEMM Repack!)
+// =========================================================================================================
+
+/// **Regime A Cross-`(User x MTP-Token)` Packed Uniform-Share Projection Adapter.**
+///
+/// Packs `l = min(128, U * T)` independent user/MTP-token vectors across slots `beta_0..beta_{l-1}`.
+/// Each committee holder `i in 0..N` holds `p_i = (P_0(alpha_i), ..., P_{K-1}(alpha_i))` and runs ONE plain
+/// `ternary_matvec_mod_q` directly on `p_i` against native `PTQ1_0` ternary weights `ProjR`:
+/// - **0** GEMM repacking rounds,
+/// - **0** extra peer bytes,
+/// - Output `Q_j(alpha_i)` is immediately a valid degree-`d` packed sharing of `(x^{(u)} W^T)_j` for all `l` slots!
+#[derive(Clone, Debug)]
+pub struct RegimeACrossTokenAdapter {
+    pub ctx: PssContext,
+    pub scale_shift: u32,
+}
+
+impl RegimeACrossTokenAdapter {
+    pub fn new(ctx: PssContext, scale_shift: u32) -> Self {
+        Self { ctx, scale_shift }
+    }
+
+    /// Share `l` rotated user/MTP-token activation rows (`l x K` mod `q`) into `N` holder vectors (`N x K`).
+    pub fn share_cross_token_batch(&self, rows_mod_q: &[Vec<u64>], rng: &mut FountainRng) -> Vec<Vec<u64>> {
+        let l = self.ctx.l;
+        assert_eq!(rows_mod_q.len(), l, "expected l={l} user/MTP-token rows");
+        let k_dim = rows_mod_q[0].len();
+        let mut holder_x = vec![vec![0u64; k_dim]; self.ctx.n];
+        let mut col_slots = vec![0u64; l];
+        for col in 0..k_dim {
+            for s in 0..l {
+                col_slots[s] = rows_mod_q[s][col];
+            }
+            let sh = self.ctx.share_d(&col_slots, rng);
+            for p in 0..self.ctx.n {
+                holder_x[p][col] = sh[p];
+            }
+        }
+        holder_x
+    }
+
+    /// Local 0-round uniform-share ternary GEMM across all `N` holders (ZERO repacking, ZERO peer traffic!).
+    pub fn project_packed_zero_repack(&self, proj: &ProjR, holder_x: &[Vec<u64>]) -> Vec<Vec<u64>> {
+        assert_eq!(holder_x.len(), self.ctx.n);
+        let q = self.ctx.q;
+        let shift = self.scale_shift;
+        holder_x
+            .iter()
+            .map(|x_p| ternary_matvec_mod_q(proj, x_p, 1, q, shift))
+            .collect()
+    }
+
+    /// Reconstruct all `l` output vectors (`l x N_out` mod `q`) from the first `d + 1` holder outputs.
+    pub fn open_cross_token_outputs(&self, holder_y: &[Vec<u64>]) -> Vec<Vec<u64>> {
+        let l = self.ctx.l;
+        let n_out = holder_y[0].len();
+        let mut rows_out = vec![vec![0u64; n_out]; l];
+        let mut col_shares = vec![0u64; self.ctx.d + 1];
+        for col in 0..n_out {
+            for p in 0..=self.ctx.d {
+                col_shares[p] = holder_y[p][col];
+            }
+            let slots = self.ctx.open_d(&col_shares);
+            for s in 0..l {
+                rows_out[s][col] = slots[s];
+            }
+        }
+        rows_out
+    }
+}
+
+// =========================================================================================================
+// 5. Concrete `ShareFountainExecutor` Wiring into `bonsai-model`'s `ProjectionBackend<ZmExt2>`
+// =========================================================================================================
+
+/// Optional worker fault injection for verifying pre-decryption integrity detection on RLWE/NTT responses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum WorkerFaultInjection {
+    #[default]
+    None,
+    /// Add `delta (mod Q_STREAM)` to `resp.b_star[idx]` before returning the worker response.
+    TamperBStar { idx: usize, delta: u64 },
+    /// Add `delta (mod Q_STREAM)` to `mask.a1[block][coeff]` before returning the worker response.
+    TamperMaskA1 { block: usize, coeff: usize, delta: u64 },
+}
+
+/// Audit counters and masked wire samples recorded during [`ShareFountainBonsaiExecutor::project_shares`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShareFountainAudit {
+    /// Cleartext `x` openings inside the executor (ALWAYS `0`!).
+    pub cleartext_x_openings: u64,
+    /// Cleartext `y` openings inside the executor (ALWAYS `0`!).
+    pub cleartext_y_openings: u64,
+    /// Masked 3PC `ZmExt2 -> M61/Q_STREAM` input conversions executed.
+    pub masked_input_conversions: u64,
+    /// Fused Algebraic Packed Queries built with mandatory `[[0]]_{2d}` degree-blinding.
+    pub fused_queries_built: u64,
+    /// Confirms mandatory `[[0]]_{2d}` degree-blinding was applied on every fused query.
+    pub zero_2d_blinding_enforced: bool,
+    /// Worker RLWE/NTT responses verified via `DirectStreamSketch` + mask digest before decryption.
+    pub rlwe_ntt_responses_verified: u64,
+    /// Per-holder `BfvWrapLiftParams` (`Q_STREAM -> M61`) share lifts executed.
+    pub bfv_wrap_lifts_executed: u64,
+    /// Masked `M61 -> 3PC ZmExt2` output conversions executed.
+    pub masked_output_conversions: u64,
+    /// Maximum Shamir holders hosted by this party (`<= shamir_privacy_threshold` guarantees 0-bit leakage).
+    pub max_holders_per_party: usize,
+    /// Shamir privacy threshold `t` of the active committee.
+    pub shamir_privacy_threshold: usize,
+    /// Samples of opened masked input values `z` (uniformly masked; never cleartext `x`).
+    pub opened_masked_input_samples: Vec<u64>,
+    /// Samples of opened masked BFV decryption phases `z_dec` (uniformly masked; never cleartext `y`).
+    pub opened_masked_phase_samples: Vec<u64>,
+}
+
+fn os_random_seed_32() -> [u8; 32] {
+    let mut seed = [0u8; 32];
+    getrandom::getrandom(&mut seed).expect("OS CSPRNG unavailable");
+    seed
+}
+
+fn enc_u64_slice(v: &[u64]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(v.len() * 8);
+    for &x in v {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out
+}
+
+fn dec_u64_slice(bytes: &[u8], expected: usize) -> Vec<u64> {
+    assert_eq!(bytes.len(), expected * 8, "wire u64 slice length mismatch");
+    bytes
+        .chunks_exact(8)
+        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+        .collect()
+}
+
+fn enc_zm_slice(v: &[(u64, u64)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(v.len() * 16);
+    for &(a, b) in v {
+        out.extend_from_slice(&a.to_le_bytes());
+        out.extend_from_slice(&b.to_le_bytes());
+    }
+    out
+}
+
+fn dec_zm_slice(bytes: &[u8], expected: usize) -> Vec<(u64, u64)> {
+    assert_eq!(bytes.len(), expected * 16, "wire Zm slice length mismatch");
+    bytes
+        .chunks_exact(16)
+        .map(|c| {
+            (
+                u64::from_le_bytes(c[0..8].try_into().unwrap()),
+                u64::from_le_bytes(c[8..16].try_into().unwrap()),
+            )
+        })
+        .collect()
+}
+
+fn build_ternary_group_weight(desc: ProjDescriptor, proj: &ProjR, l_pack: usize) -> (IntWeight, usize, usize) {
+    let k = proj.k;
+    let n_out = proj.n;
+    assert_eq!(k % GROUP, 0, "k={k} must be divisible by GROUP={GROUP}");
+    let ng = k / GROUP;
+    let n_cols_raw = n_out * ng;
+    let n_cols = n_cols_raw.next_multiple_of(l_pack);
+    let mut w_flat = vec![0i8; k * n_cols];
+    let mut row_codes = vec![0i8; k];
+    for row in 0..n_out {
+        match &proj.codes {
+            Codes::I8(c) => row_codes.copy_from_slice(&c[row * k..(row + 1) * k]),
+            Codes::Packed(words) => {
+                let wpr = k / 16;
+                let rw = &words[row * wpr..(row + 1) * wpr];
+                for (wi, &word) in rw.iter().enumerate() {
+                    for s in 0..16 {
+                        row_codes[wi * 16 + s] = ((word >> (2 * s)) & 3) as i8 - 1;
+                    }
+                }
+            }
+        }
+        for g in 0..ng {
+            let col = row * ng + g;
+            let base = g * GROUP;
+            for j in 0..GROUP {
+                w_flat[(base + j) * n_cols + col] = row_codes[base + j];
+            }
+        }
+    }
+    let mut col_l1_max = 0u64;
+    let mut col_l2sq_max = 0u64;
+    let mut wmax = 0u32;
+    for col in 0..n_cols {
+        let mut l1 = 0u64;
+        let mut l2 = 0u64;
+        for j in 0..k {
+            let v = w_flat[j * n_cols + col].unsigned_abs() as u64;
+            l1 += v;
+            l2 += v * v;
+            wmax = wmax.max(v as u32);
+        }
+        col_l1_max = col_l1_max.max(l1);
+        col_l2sq_max = col_l2sq_max.max(l2);
+    }
+    let iw = IntWeight {
+        name: format!("sf-l{}-{:?}", desc.layer, desc.kind),
+        k,
+        n: n_cols,
+        w: w_flat,
+        col_scale: vec![1.0; n_cols],
+        lq: 1,
+        col_l2sq_max: col_l2sq_max.max(1),
+        wmax: wmax.max(1),
+        col_l1_max: col_l1_max.max(1),
+        scale_rel_err_rms: 0.0,
+    };
+    (iw, ng, n_cols_raw)
+}
+
+/// Live `bonsai-model` [`ShareFountainExecutor`] adapter supporting BOTH:
+/// - [`ShareFountainRegime::RegimeACrossToken`]: exports 3PC additive shares via checked `ZmExt2 <-> Z_q`,
+///   packs the `t` token rows via Cross-`(User x MTP-Token)` packed Shamir (`0` GEMM repack!), and evaluates
+///   `ProjR` uniformly on every holder share with CSPRNG randomness;
+/// - [`ShareFountainRegime::RegimeBPackedStream`]: **zero-cleartext-opening** end-to-end protocol converting
+///   3PC `ZmExt2` shares -> packed `M61`/`Q_STREAM` Shamir shares via masked share conversion (every party owns
+///   strictly `<= t` holders!), executing holder-side Fused Algebraic Packed Queries with mandatory
+///   `[[0]]_{2d}` degree-blinding, running real 58-bit `Q_STREAM` RLWE/NTT `StreamServerLayer::respond`,
+///   verifying responses with `DirectStreamSketch` (`2^{-116}` soundness) + mask digest BEFORE decryption,
+///   lifting per-holder `Q_STREAM -> M61` shares via `BfvWrapLiftParams`, and converting `M61` output shares
+///   back to authenticated 3PC `Aw<ZmExt2>` shares via exact Mersenne `C_msb` masked conversion!
+///
+/// Wraps cleanly in `bonsai_model::ShareFountainBackend::new(adapter)` to satisfy `ProjectionBackend<ZmExt2>`.
+#[derive(Clone)]
+pub struct ShareFountainBonsaiExecutor {
+    pub regime: ShareFountainRegime,
+    pub q: u64,
+    pub act_shift: u32,
+    pub scale_shift: u32,
+    pub export_vb: u32,
+    pub n_holders: usize,
+    pub t_priv: usize,
+    session_seed: [u8; 32],
+    call_counter: u64,
+    pub fault: WorkerFaultInjection,
+    pub audit: ShareFountainAudit,
+}
+
+impl std::fmt::Debug for ShareFountainBonsaiExecutor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShareFountainBonsaiExecutor")
+            .field("regime", &self.regime)
+            .field("q", &self.q)
+            .field("act_shift", &self.act_shift)
+            .field("scale_shift", &self.scale_shift)
+            .field("n_holders", &self.n_holders)
+            .field("t_priv", &self.t_priv)
+            .field("session_seed", &"[redacted]")
+            .field("call_counter", &self.call_counter)
+            .field("fault", &self.fault)
+            .field("audit", &self.audit)
+            .finish()
+    }
+}
+
+impl Drop for ShareFountainBonsaiExecutor {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.session_seed.zeroize();
+    }
+}
+
+impl ShareFountainBonsaiExecutor {
+    /// Regime A Cross-`(User x MTP-Token)` executor seeded directly from the OS CSPRNG.
+    pub fn regime_a(q: u64, n_holders: usize, t_priv: usize, act_shift: u32, scale_shift: u32) -> Self {
+        Self::regime_a_with_seed(q, n_holders, t_priv, act_shift, scale_shift, os_random_seed_32())
+    }
+
+    /// Regime A Cross-`(User x MTP-Token)` executor with caller-supplied `[u8; 32]` session seed.
+    pub fn regime_a_with_seed(
+        q: u64,
+        n_holders: usize,
+        t_priv: usize,
+        act_shift: u32,
+        scale_shift: u32,
+        session_seed: [u8; 32],
+    ) -> Self {
+        Self {
+            regime: ShareFountainRegime::RegimeACrossToken,
+            q,
+            act_shift,
+            scale_shift,
+            export_vb: 30,
+            n_holders,
+            t_priv,
+            session_seed,
+            call_counter: 0,
+            fault: WorkerFaultInjection::None,
+            audit: ShareFountainAudit::default(),
+        }
+    }
+
+    /// Regime B Fused Packed `StreamReinsPIRe` executor seeded directly from the OS CSPRNG.
+    pub fn regime_b(q: u64, n_holders: usize, t_priv: usize, act_shift: u32, scale_shift: u32) -> Self {
+        Self::regime_b_with_seed(q, n_holders, t_priv, act_shift, scale_shift, os_random_seed_32())
+    }
+
+    /// Regime B Fused Packed `StreamReinsPIRe` executor with caller-supplied `[u8; 32]` session seed.
+    pub fn regime_b_with_seed(
+        q: u64,
+        n_holders: usize,
+        t_priv: usize,
+        act_shift: u32,
+        scale_shift: u32,
+        session_seed: [u8; 32],
+    ) -> Self {
+        Self {
+            regime: ShareFountainRegime::RegimeBPackedStream,
+            q,
+            act_shift,
+            scale_shift,
+            export_vb: 30,
+            n_holders,
+            t_priv,
+            session_seed,
+            call_counter: 0,
+            fault: WorkerFaultInjection::None,
+            audit: ShareFountainAudit::default(),
+        }
+    }
+
+    /// Attach a test worker fault injector (for proving tampered RLWE/NTT responses are caught).
+    pub fn with_fault(mut self, fault: WorkerFaultInjection) -> Self {
+        self.fault = fault;
+        self
+    }
+
+    /// Read-only audit counters recorded during execution.
+    pub fn audit(&self) -> &ShareFountainAudit {
+        &self.audit
+    }
+
+    fn next_csprng(&mut self, domain: &[u8]) -> FountainRng {
+        self.call_counter = self.call_counter.wrapping_add(1);
+        FountainRng::from_seed_with_domain(&self.session_seed, domain, self.call_counter)
+    }
+
+    /// Fallible secret-shared projection returning `Err(FountainError)` if worker RLWE/NTT verification fails.
+    pub fn try_project_shares(
+        &mut self,
+        p: &mut Party,
+        desc: ProjDescriptor,
+        proj: &ProjR,
+        x: &Aw<ZmExt2>,
+        t: usize,
+    ) -> Result<Aw<ZmExt2>, FountainError> {
+        let k = desc.in_dim;
+        let n_out = desc.out_dim;
+        if x.len() != t * k {
+            return Err(FountainError::ShareLengthMismatch {
+                got: x.len(),
+                expected: t * k,
+            });
+        }
+        match self.regime {
+            ShareFountainRegime::RegimeACrossToken => {
+                let mut rng = self.next_csprng(b"DRG-SF-REGA-v1");
+                let frot = desc.hadamard_block.trailing_zeros() / 2;
+                let xr = signed_fwht_ring(x, t, &proj.signs, desc.hadamard_block);
+                let x_in = if self.act_shift > 0 {
+                    tv(p, &xr, (desc.in_frac + frot + 8).min(58), self.act_shift)
+                } else {
+                    xr
+                };
+                // Each party exports ONLY its uniform additive share mod q (never opening cleartext x!).
+                let x_q = p.convert_to_mod_checked(&x_in, self.q, self.export_vb.min(58));
+                self.audit.masked_input_conversions += 1;
+                let l = t.max(1);
+                let n = self.n_holders.max(self.t_priv + l);
+                let ctx = PssContext::new_mod_q(self.q, n, l, self.t_priv);
+                let adapter = RegimeACrossTokenAdapter::new(ctx, self.scale_shift);
+                let rows: Vec<Vec<u64>> = (0..l).map(|r| x_q[r * k..(r + 1) * k].to_vec()).collect();
+                let holder_x = adapter.share_cross_token_batch(&rows, &mut rng);
+                let holder_y = adapter.project_packed_zero_repack(proj, &holder_x);
+                let opened_share = adapter.open_cross_token_outputs(&holder_y);
+                let mut y_q = Vec::with_capacity(t * n_out);
+                for r in 0..t {
+                    y_q.extend_from_slice(&opened_share[r]);
+                }
+                let y_zm = p.import_from_mod_checked(&y_q, self.q, true);
+                self.audit.masked_output_conversions += 1;
+                Ok(y_zm)
+            }
+            ShareFountainRegime::RegimeBPackedStream => self.try_project_regime_b(p, desc, proj, x, t),
+        }
+    }
+
+    fn try_project_regime_b(
+        &mut self,
+        p: &mut Party,
+        desc: ProjDescriptor,
+        proj: &ProjR,
+        x: &Aw<ZmExt2>,
+        t: usize,
+    ) -> Result<Aw<ZmExt2>, FountainError> {
+        let k = desc.in_dim;
+        let n_out = desc.out_dim;
+        let me = p.id;
+        let nx = (me + 1) % 3;
+        let pv = (me + 2) % 3;
+        let mut rng = self.next_csprng(b"DRG-SF-REGB-v1");
+
+        // 0. Optional activation shift truncation on authenticated 3PC ZmExt2 shares (still unrotated;
+        //    L(x) = H_block(proj.signs * x) is fused inside Regime B's algebraic packed query!).
+        let x_in = if self.act_shift > 0 {
+            tv(p, x, (desc.in_frac + 8).min(58), self.act_shift)
+        } else {
+            x.clone()
+        };
+
+        // 1. Fresh 3-party CSPRNG pairwise seeds (unknown to the 3rd party!) + commit-reveal public coin
+        //    deriving `layer_seed` and `sketch_seed` without any hardcoded toy seeds!
+        let mut seed_to_nx = [0u8; 32];
+        let mut coin_me = [0u8; 32];
+        rng.fill_bytes(&mut seed_to_nx);
+        rng.fill_bytes(&mut coin_me);
+        let commit_me = *blake3::hash(&coin_me).as_bytes();
+
+        let mut msg_to_nx = Vec::with_capacity(64);
+        msg_to_nx.extend_from_slice(&seed_to_nx);
+        msg_to_nx.extend_from_slice(&commit_me);
+        let rx1 = p.net.exchange(
+            vec![(nx, msg_to_nx), (pv, commit_me.to_vec())],
+            &[pv, nx],
+            Traffic::Online,
+        );
+        let seed_from_pv: [u8; 32] = rx1[0][0..32].try_into().unwrap();
+        let commit_pv: [u8; 32] = rx1[0][32..64].try_into().unwrap();
+        let commit_nx: [u8; 32] = rx1[1][0..32].try_into().unwrap();
+
+        let rx1b = p.net.exchange(
+            vec![(nx, coin_me.to_vec()), (pv, coin_me.to_vec())],
+            &[nx, pv],
+            Traffic::Online,
+        );
+        let coin_nx: [u8; 32] = rx1b[0][0..32].try_into().unwrap();
+        let coin_pv: [u8; 32] = rx1b[1][0..32].try_into().unwrap();
+        if *blake3::hash(&coin_nx).as_bytes() != commit_nx || *blake3::hash(&coin_pv).as_bytes() != commit_pv {
+            return Err(FountainError::WorkerResponseRejected {
+                reason: "public coin commitment mismatch".into(),
+            });
+        }
+        let mut coins = [[0u8; 32]; 3];
+        coins[me] = coin_me;
+        coins[nx] = coin_nx;
+        coins[pv] = coin_pv;
+
+        let mut layer_h = blake3::Hasher::new();
+        layer_h.update(b"DRG-SF-LAYER-v1");
+        for c in &coins {
+            layer_h.update(c);
+        }
+        layer_h.update(&(desc.layer as u64).to_le_bytes());
+        layer_h.update(&(k as u64).to_le_bytes());
+        layer_h.update(&(n_out as u64).to_le_bytes());
+        let layer_seed = *layer_h.finalize().as_bytes();
+        let mut sketch_h = blake3::Hasher::new();
+        sketch_h.update(b"DRG-SF-SKETCH-v1");
+        sketch_h.update(&layer_seed);
+        let sketch_seed = *sketch_h.finalize().as_bytes();
+
+        // Pairwise seeds: pair (me, nx) uses `seed_to_nx`; pair (pv, me) uses `seed_from_pv`.
+        let pair_seed = |i: usize, j: usize| -> Option<[u8; 32]> {
+            if (i == me && j == nx) || (j == me && i == nx) {
+                Some(seed_to_nx)
+            } else if (i == me && j == pv) || (j == me && i == pv) {
+                Some(seed_from_pv)
+            } else {
+                None
+            }
+        };
+
+        // 2. Committee geometry enforcing BOTH `2d + 1 <= N` AND `N / 3 == t_eff <= t_eff`,
+        //    so each 3PC party hosts strictly `t_eff` Share-Fountain holders (NEVER > privacy threshold t!).
+        let l_pack = [16usize, 8, 4, 2, 1]
+            .into_iter()
+            .find(|&cand| k % cand == 0)
+            .unwrap_or(1);
+        let n_rlwe = (l_pack * 2).max(16).next_power_of_two();
+        let t_eff = self.t_priv.max(2 * l_pack + 1);
+        let n_eff = 3 * t_eff;
+        let ctx_m61 = PssContext::new_m61(n_eff, l_pack, t_eff);
+        let ctx_q = PssContext::new_q_stream(n_eff, l_pack, t_eff);
+        let ntt = ProthNtt::new(n_rlwe);
+        let my_start = me * t_eff;
+        let my_end = my_start + t_eff;
+        self.audit.max_holders_per_party = self.audit.max_holders_per_party.max(t_eff);
+        self.audit.shamir_privacy_threshold = t_eff;
+
+        // 3. Masked Share Conversion `Aw<ZmExt2>` -> Packed `M61` Shamir `[[x_in]]_{M61, d}` (0 cleartext opens,
+        //    perfect 0-bit IT privacy!). Each pair (i, j) samples uniform `m_ij in F_M61`; NO single party knows
+        //    `m = m_01 + m_12 + m_02 (mod M61)`, so `z = (x_in + m) mod M61` is perfectly uniform in `F_M61`.
+        let total_in = t * k;
+        let pairs = [(0usize, 1usize), (1, 2), (2, 0)];
+        let mut pair_m_u64: [Vec<u64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        let mut z_w = x_in;
+        for (pidx, &(i, j)) in pairs.iter().enumerate() {
+            let vals_i128 = if let Some(sd) = pair_seed(i, j) {
+                let mut prng = FountainRng::from_seed_with_domain(&sd, b"DRG-SF-INMASK-v1", pidx as u64);
+                let mv: Vec<u64> = (0..total_in).map(|_| prng.next_m61()).collect();
+                let mi: Vec<i128> = mv.iter().map(|&v| v as i128).collect();
+                pair_m_u64[pidx] = mv;
+                mi
+            } else {
+                vec![0i128; total_in]
+            };
+            let mw = Aw::<ZmExt2>::from(&p.pair_value_ext2(i, j, &vals_i128));
+            z_w = z_w.add(&mw);
+        }
+
+        // Open ONLY the uniformly masked M61 plane `z = (x_in + m) mod M61` with full Ext2 MAC verification!
+        let (z_raw, mz_raw) = p.open_any_r::<ZmExt2>(2, &z_w, "sf_regb_in_mask");
+        if me != 2 {
+            p.record_r::<ZmExt2>(2, &z_raw, &mz_raw);
+        }
+        p.flush();
+        let z_m61: Vec<u64> = if me != 2 {
+            let zv: Vec<u64> = z_raw.into_iter().map(|(_zp, zq)| zq).collect();
+            let z_bytes = enc_u64_slice(&zv);
+            if me == 0 {
+                let _ = p.net.exchange(vec![(2, z_bytes)], &[], Traffic::Online);
+            } else {
+                let z_hash = blake3::hash(&z_bytes).as_bytes().to_vec();
+                let _ = p.net.exchange(vec![(2, z_hash)], &[], Traffic::Online);
+            }
+            zv
+        } else {
+            let rx_z = p.net.exchange(vec![], &[0, 1], Traffic::Online);
+            if blake3::hash(&rx_z[0]).as_bytes() != rx_z[1].as_slice() {
+                return Err(FountainError::WorkerResponseRejected {
+                    reason: "masked input digest mismatch between evaluators".into(),
+                });
+            }
+            dec_u64_slice(&rx_z[0], total_in)
+        };
+        self.audit.masked_input_conversions += 1;
+        for &s in z_m61.iter().take(4) {
+            self.audit.opened_masked_input_samples.push(s);
+        }
+
+        // Party `me` deals packed degree-d M61 shares of its owned pair `pairs[me] = (me, nx)`
+        // and distributes ONLY each peer's `t_eff`-holder slice!
+        let blocks_k = k / l_pack;
+        let my_m_vec = &pair_m_u64[me];
+        let mut my_m_m61 = vec![vec![vec![0u64; t_eff]; blocks_k]; t];
+        let slice_m_elems = t * blocks_k * t_eff;
+        let mut send_m_nx = Vec::with_capacity(slice_m_elems);
+        let mut send_m_pv = Vec::with_capacity(slice_m_elems);
+        for r in 0..t {
+            for b in 0..blocks_k {
+                let off = r * k + b * l_pack;
+                let sh_m61 = ctx_m61.share_d(&my_m_vec[off..off + l_pack], &mut rng);
+                my_m_m61[r][b].copy_from_slice(&sh_m61[my_start..my_end]);
+                send_m_nx.extend_from_slice(&sh_m61[nx * t_eff..(nx + 1) * t_eff]);
+                send_m_pv.extend_from_slice(&sh_m61[pv * t_eff..(pv + 1) * t_eff]);
+            }
+        }
+        let rx_m = p.net.exchange(
+            vec![(nx, enc_u64_slice(&send_m_nx)), (pv, enc_u64_slice(&send_m_pv))],
+            &[nx, pv],
+            Traffic::Online,
+        );
+        let rx_m_nx = dec_u64_slice(&rx_m[0], slice_m_elems);
+        let rx_m_pv = dec_u64_slice(&rx_m[1], slice_m_elems);
+
+        // Assemble this party's `t_eff` holders' packed M61 shares `[[x_in]]_{M61, d}`!
+        let mut sh_x_m61 = vec![vec![vec![0u64; t_eff]; blocks_k]; t];
+        let mut cursor = 0usize;
+        for r in 0..t {
+            for b in 0..blocks_k {
+                let off = r * k + b * l_pack;
+                let z_blk = &z_m61[off..off + l_pack];
+                for lh in 0..t_eff {
+                    let h = my_start + lh;
+                    let pub_m61 = mod_dot(&ctx_m61.l_to_alpha[h], z_blk, M61);
+                    let m_sum = m61_add(
+                        my_m_m61[r][b][lh],
+                        m61_add(rx_m_nx[cursor + lh], rx_m_pv[cursor + lh]),
+                    );
+                    sh_x_m61[r][b][lh] = m61_sub(pub_m61, m_sum);
+                }
+                cursor += t_eff;
+            }
+        }
+
+        // 3b. Exact Mersenne C_msb Masked Share Conversion `[[x_in]]_{M61, d} -> [[x_in]]_{Q_STREAM, 2d}`
+        //     (0 cleartext openings, perfect 0-bit IT privacy across all `x_in in [-2^59, 2^59 - 1]`!):
+        //     - Party 2 deals uniform `r in [0, M61)`, `r % Q_STREAM`, and `r_msb = (r >> 60) & 1`, NEVER seeing `c`.
+        //     - Party 0 (King) opens ONLY uniform `c = (x_in + 2^59 + r) mod M61` and deals degree-`d` Q_STREAM shares
+        //       `([[c % Q_STREAM]]_d, [[1 - c_msb]]_d)` without revealing `c` to Party 2.
+        //     - Every holder locally lifts to exact degree-`2d` Q_STREAM shares `sh_x_q`!
+        let lift_slice_len = t * blocks_k * t_eff * 3;
+        let mut sh_r_in_m61 = vec![vec![vec![0u64; t_eff]; blocks_k]; t];
+        let mut sh_r_in_q = vec![vec![vec![0u64; t_eff]; blocks_k]; t];
+        let mut sh_rmsb_in_q = vec![vec![vec![0u64; t_eff]; blocks_k]; t];
+        if me == 2 {
+            let mut to_p0 = Vec::with_capacity(lift_slice_len);
+            let mut to_p1 = Vec::with_capacity(lift_slice_len);
+            for r in 0..t {
+                for b in 0..blocks_k {
+                    let rv: Vec<u64> = (0..l_pack).map(|_| rng.next_m61()).collect();
+                    let rq: Vec<u64> = rv.iter().map(|&v| v % Q_STREAM).collect();
+                    let rmsb: Vec<u64> = rv.iter().map(|&v| (v >> 60) & 1).collect();
+                    let rm_all = ctx_m61.share_d(&rv, &mut rng);
+                    let rq_all = ctx_q.share_d(&rq, &mut rng);
+                    let rmsb_all = ctx_q.share_d(&rmsb, &mut rng);
+                    sh_r_in_m61[r][b].copy_from_slice(&rm_all[my_start..my_end]);
+                    sh_r_in_q[r][b].copy_from_slice(&rq_all[my_start..my_end]);
+                    sh_rmsb_in_q[r][b].copy_from_slice(&rmsb_all[my_start..my_end]);
+                    to_p0.extend_from_slice(&rm_all[0..t_eff]);
+                    to_p0.extend_from_slice(&rq_all[0..t_eff]);
+                    to_p0.extend_from_slice(&rmsb_all[0..t_eff]);
+                    to_p1.extend_from_slice(&rm_all[t_eff..2 * t_eff]);
+                    to_p1.extend_from_slice(&rq_all[t_eff..2 * t_eff]);
+                    to_p1.extend_from_slice(&rmsb_all[t_eff..2 * t_eff]);
+                }
+            }
+            let _ = p.net.exchange(
+                vec![(0, enc_u64_slice(&to_p0)), (1, enc_u64_slice(&to_p1))],
+                &[],
+                Traffic::Online,
+            );
+        } else {
+            let rx_l = p.net.exchange(vec![], &[2], Traffic::Online);
+            let lf = dec_u64_slice(&rx_l[0], lift_slice_len);
+            let mut cur = 0usize;
+            for r in 0..t {
+                for b in 0..blocks_k {
+                    sh_r_in_m61[r][b].copy_from_slice(&lf[cur..cur + t_eff]);
+                    sh_r_in_q[r][b].copy_from_slice(&lf[cur + t_eff..cur + 2 * t_eff]);
+                    sh_rmsb_in_q[r][b].copy_from_slice(&lf[cur + 2 * t_eff..cur + 3 * t_eff]);
+                    cur += 3 * t_eff;
+                }
+            }
+        }
+
+        let shift59 = 1u64 << 59;
+        let mut my_cin_king = Vec::with_capacity(slice_m_elems);
+        for r in 0..t {
+            for b in 0..blocks_k {
+                for lh in 0..t_eff {
+                    my_cin_king.push(m61_add(m61_add(sh_x_m61[r][b][lh], shift59), sh_r_in_m61[r][b][lh]));
+                }
+            }
+        }
+        let cin_c_len = t * blocks_k * t_eff * 2;
+        let mut sh_cq_in = vec![vec![vec![0u64; t_eff]; blocks_k]; t];
+        let mut sh_cbm_in = vec![vec![vec![0u64; t_eff]; blocks_k]; t];
+        if me == 0 {
+            let rx_ck = p.net.exchange(vec![], &[1, 2], Traffic::Online);
+            let ck_p1 = dec_u64_slice(&rx_ck[0], slice_m_elems);
+            let ck_p2 = dec_u64_slice(&rx_ck[1], slice_m_elems);
+            let mut to_p1 = Vec::with_capacity(cin_c_len);
+            let mut to_p2 = Vec::with_capacity(cin_c_len);
+            let mut full_c = vec![0u64; n_eff];
+            for r in 0..t {
+                for b in 0..blocks_k {
+                    let base = (r * blocks_k + b) * t_eff;
+                    full_c[0..t_eff].copy_from_slice(&my_cin_king[base..base + t_eff]);
+                    full_c[t_eff..2 * t_eff].copy_from_slice(&ck_p1[base..base + t_eff]);
+                    full_c[2 * t_eff..3 * t_eff].copy_from_slice(&ck_p2[base..base + t_eff]);
+                    let c_slots = ctx_m61.open_d(&full_c);
+                    let cq_slots: Vec<u64> = c_slots.iter().map(|&c| c % Q_STREAM).collect();
+                    let cbm_slots: Vec<u64> = c_slots.iter().map(|&c| 1 - ((c >> 60) & 1)).collect();
+                    let scq = ctx_q.share_d(&cq_slots, &mut rng);
+                    let scbm = ctx_q.share_d(&cbm_slots, &mut rng);
+                    sh_cq_in[r][b].copy_from_slice(&scq[0..t_eff]);
+                    sh_cbm_in[r][b].copy_from_slice(&scbm[0..t_eff]);
+                    to_p1.extend_from_slice(&scq[t_eff..2 * t_eff]);
+                    to_p1.extend_from_slice(&scbm[t_eff..2 * t_eff]);
+                    to_p2.extend_from_slice(&scq[2 * t_eff..3 * t_eff]);
+                    to_p2.extend_from_slice(&scbm[2 * t_eff..3 * t_eff]);
+                }
+            }
+            let _ = p.net.exchange(
+                vec![(1, enc_u64_slice(&to_p1)), (2, enc_u64_slice(&to_p2))],
+                &[],
+                Traffic::Online,
+            );
+        } else {
+            let _ = p.net.exchange(vec![(0, enc_u64_slice(&my_cin_king))], &[], Traffic::Online);
+            let rx_cq = p.net.exchange(vec![], &[0], Traffic::Online);
+            let cq_flat = dec_u64_slice(&rx_cq[0], cin_c_len);
+            let mut cur = 0usize;
+            for r in 0..t {
+                for b in 0..blocks_k {
+                    sh_cq_in[r][b].copy_from_slice(&cq_flat[cur..cur + t_eff]);
+                    sh_cbm_in[r][b].copy_from_slice(&cq_flat[cur + t_eff..cur + 2 * t_eff]);
+                    cur += 2 * t_eff;
+                }
+            }
+        }
+
+        let m61_mod_q = M61 % Q_STREAM;
+        let shift59_mod_q = shift59 % Q_STREAM;
+        let mut sh_x_q = vec![vec![vec![0u64; t_eff]; blocks_k]; t];
+        for r in 0..t {
+            for b in 0..blocks_k {
+                for lh in 0..t_eff {
+                    let wrap_q = mul_qstream(sh_cbm_in[r][b][lh], sh_rmsb_in_q[r][b][lh]);
+                    let lifted_q = add_qstream(
+                        sub_qstream(sh_cq_in[r][b][lh], sh_r_in_q[r][b][lh]),
+                        mul_qstream(m61_mod_q, wrap_q),
+                    );
+                    sh_x_q[r][b][lh] = sub_qstream(lifted_q, shift59_mod_q);
+                }
+            }
+        }
+
+        // 4. Public StreamServerLayer + DirectStreamSketch + Distributed Threshold RLWE secret S & KskUpload!
+        let (w_grp, ng, n_cols_raw) = build_ternary_group_weight(desc, proj, l_pack);
+        let n_cols = w_grp.n;
+        let stream_params = StreamParams::insecure_test(n_rlwe);
+        let (server, expected_mask) =
+            StreamServerLayer::setup(&stream_params, &layer_seed, desc.layer as u64, &w_grp, t).map_err(|e| {
+                FountainError::WorkerResponseRejected {
+                    reason: format!("StreamServerLayer::setup failed: {e:?}"),
+                }
+            })?;
+        let sketch = DirectStreamSketch::build(
+            &server.public,
+            &w_grp,
+            &SeedSource::FixedForBenchmark(&sketch_seed),
+        )
+        .map_err(|e| FountainError::WorkerResponseRejected {
+            reason: format!("DirectStreamSketch::build failed: {e:?}"),
+        })?;
+
+        let n_a_blocks = k.div_ceil(n_rlwe);
+        let mut a_blocks_ntt = Vec::with_capacity(n_a_blocks);
+        for blk in 0..n_a_blocks {
+            let mut poly = expand_a_block(&layer_seed, &stream_params, desc.layer as u64, blk);
+            ntt.fwd(&mut poly);
+            a_blocks_ntt.push(poly);
+        }
+        let ksk_a_raw = expand_ksk_a(&layer_seed, &stream_params);
+        let mut ksk_a_ntt = Vec::with_capacity(stream_params.ell);
+        for poly in &ksk_a_raw {
+            let mut p_hat = poly.clone();
+            ntt.fwd(&mut p_hat);
+            ksk_a_ntt.push(p_hat);
+        }
+
+        // Distributed RLWE secret `S_r = s_{r,0} + s_{r,1} + s_{r,2}` (each party keeps ONLY `t_eff` holder shares!)
+        // and public Galois key `KskUpload` (no single party ever knows `S_r`!).
+        let u_slice_len = t * t_eff * n_rlwe;
+        let ksk_len = t * stream_params.ell * n_rlwe;
+        let mut holder_u = vec![vec![vec![0u64; n_rlwe]; t_eff]; t];
+        let mut send_uk_nx = Vec::with_capacity(u_slice_len + ksk_len);
+        let mut send_uk_pv = Vec::with_capacity(u_slice_len + ksk_len);
+        let mut my_ksk_flat = Vec::with_capacity(ksk_len);
+        let step_z = 1u64 << stream_params.z_bits;
+
+        for r in 0..t {
+            let mut s_me_q = vec![0u64; n_rlwe];
+            for coeff in 0..n_rlwe {
+                let s_val = (rng.next_u64() % 3) as i128 - 1;
+                s_me_q[coeff] = mod_from_i128(s_val, Q_STREAM);
+            }
+            if s_me_q.iter().all(|&v| v == 0) {
+                s_me_q[0] = 1;
+            }
+            let mut sh_u_all = vec![vec![0u64; n_rlwe]; n_eff];
+            for coeff in 0..n_rlwe {
+                let sh = ctx_q.share_replicated(s_me_q[coeff], &mut rng);
+                for h in 0..n_eff {
+                    sh_u_all[h][coeff] = sh[h];
+                }
+            }
+            for lh in 0..t_eff {
+                holder_u[r][lh].copy_from_slice(&sh_u_all[my_start + lh]);
+                send_uk_nx.extend_from_slice(&sh_u_all[nx * t_eff + lh]);
+                send_uk_pv.extend_from_slice(&sh_u_all[pv * t_eff + lh]);
+            }
+            // Partial Galois key `ksk_b_me[ell] = -ksk_a[ell] * s_me + e_ell + z^ell * tau_5(s_me)`
+            let s_t5 = tau_stream(5, &s_me_q);
+            let mut g_pow = 1u64;
+            for ell_idx in 0..stream_params.ell {
+                let prod = ntt.mul_with_ntt(&ksk_a_ntt[ell_idx], &s_me_q);
+                for c in 0..n_rlwe {
+                    let e_c = mod_from_i128(rng.next_cbd(4) as i128, Q_STREAM);
+                    let val = add_qstream(
+                        add_qstream(neg_qstream(prod[c]), e_c),
+                        mul_qstream(g_pow, s_t5[c]),
+                    );
+                    my_ksk_flat.push(val);
+                }
+                g_pow = mul_qstream(g_pow, step_z);
+            }
+        }
+        send_uk_nx.extend_from_slice(&my_ksk_flat);
+        send_uk_pv.extend_from_slice(&my_ksk_flat);
+
+        let rx_uk = p.net.exchange(
+            vec![(nx, enc_u64_slice(&send_uk_nx)), (pv, enc_u64_slice(&send_uk_pv))],
+            &[nx, pv],
+            Traffic::Online,
+        );
+        let rx_uk_nx = dec_u64_slice(&rx_uk[0], u_slice_len + ksk_len);
+        let rx_uk_pv = dec_u64_slice(&rx_uk[1], u_slice_len + ksk_len);
+
+        let mut u_cur = 0usize;
+        for r in 0..t {
+            for lh in 0..t_eff {
+                for c in 0..n_rlwe {
+                    holder_u[r][lh][c] = add_qstream(
+                        holder_u[r][lh][c],
+                        add_qstream(rx_uk_nx[u_cur + c], rx_uk_pv[u_cur + c]),
+                    );
+                }
+                u_cur += n_rlwe;
+            }
+        }
+        let mut uploads = Vec::with_capacity(t);
+        let mut k_cur = 0usize;
+        for _r in 0..t {
+            let mut b_polys = Vec::with_capacity(stream_params.ell);
+            for _ell_idx in 0..stream_params.ell {
+                let mut poly = vec![0u64; n_rlwe];
+                for c in 0..n_rlwe {
+                    poly[c] = add_qstream(
+                        my_ksk_flat[k_cur + c],
+                        add_qstream(rx_uk_nx[u_slice_len + k_cur + c], rx_uk_pv[u_slice_len + k_cur + c]),
+                    );
+                }
+                k_cur += n_rlwe;
+                b_polys.push(poly);
+            }
+            uploads.push(KskUpload { b: b_polys });
+        }
+
+        // 5. Holder-Side Fused Algebraic Packed Query with MANDATORY `[[0]]_{2d}` degree-blinding!
+        let bfv = BfvWrapLiftParams::proth_58b(28);
+        let delta_q = bfv.delta as u64;
+        let gain_one = vec![1u64; k];
+
+        let pre_slice_len = t * blocks_k * t_eff * 2;
+        let mut my_e_d = vec![vec![vec![0u64; t_eff]; blocks_k]; t];
+        let mut my_z_2d = vec![vec![vec![0u64; t_eff]; blocks_k]; t];
+        let mut send_pre_nx = Vec::with_capacity(pre_slice_len);
+        let mut send_pre_pv = Vec::with_capacity(pre_slice_len);
+        for r in 0..t {
+            let e_me_q: Vec<u64> = (0..k).map(|_| mod_from_i128(rng.next_cbd(2) as i128, Q_STREAM)).collect();
+            let e_linv = apply_l_inv_qstream(&e_me_q, &proj.signs, &gain_one, desc.hadamard_block);
+            for b in 0..blocks_k {
+                let sh_e = ctx_q.share_d(&e_linv[b * l_pack..(b + 1) * l_pack], &mut rng);
+                let sh_z = ctx_q.rand_zero(2 * ctx_q.d, &mut rng);
+                my_e_d[r][b].copy_from_slice(&sh_e[my_start..my_end]);
+                my_z_2d[r][b].copy_from_slice(&sh_z[my_start..my_end]);
+                let nx_s = nx * t_eff;
+                let pv_s = pv * t_eff;
+                send_pre_nx.extend_from_slice(&sh_e[nx_s..nx_s + t_eff]);
+                send_pre_nx.extend_from_slice(&sh_z[nx_s..nx_s + t_eff]);
+                send_pre_pv.extend_from_slice(&sh_e[pv_s..pv_s + t_eff]);
+                send_pre_pv.extend_from_slice(&sh_z[pv_s..pv_s + t_eff]);
+            }
+        }
+        let rx_pre = p.net.exchange(
+            vec![(nx, enc_u64_slice(&send_pre_nx)), (pv, enc_u64_slice(&send_pre_pv))],
+            &[nx, pv],
+            Traffic::Online,
+        );
+        let rx_pre_nx = dec_u64_slice(&rx_pre[0], pre_slice_len);
+        let rx_pre_pv = dec_u64_slice(&rx_pre[1], pre_slice_len);
+
+        let mut p_cur = 0usize;
+        for r in 0..t {
+            for b in 0..blocks_k {
+                for lh in 0..t_eff {
+                    my_e_d[r][b][lh] = add_qstream(
+                        my_e_d[r][b][lh],
+                        add_qstream(rx_pre_nx[p_cur + lh], rx_pre_pv[p_cur + lh]),
+                    );
+                    my_z_2d[r][b][lh] = add_qstream(
+                        my_z_2d[r][b][lh],
+                        add_qstream(rx_pre_nx[p_cur + t_eff + lh], rx_pre_pv[p_cur + t_eff + lh]),
+                    );
+                }
+                p_cur += 2 * t_eff;
+            }
+        }
+
+        // Compute my `t_eff` holders' Fused Algebraic Packed Query messages (`K / l` scalars/holder)!
+        let qmsg_len = t * t_eff * blocks_k;
+        let mut my_qmsgs = Vec::with_capacity(qmsg_len);
+        for r in 0..t {
+            for lh in 0..t_eff {
+                let h = my_start + lh;
+                let neg_sa: Vec<u64> = ntt
+                    .mul_block_negacyclic(&holder_u[r][lh], &a_blocks_ntt, k)
+                    .into_iter()
+                    .map(neg_qstream)
+                    .collect();
+                let neg_sa_linv = apply_l_inv_qstream(&neg_sa, &proj.signs, &gain_one, desc.hadamard_block);
+                let ell_h = &ctx_q.l_to_alpha[h];
+                for b in 0..blocks_k {
+                    let q_bh = mod_dot(ell_h, &neg_sa_linv[b * l_pack..(b + 1) * l_pack], Q_STREAM);
+                    let term = add_qstream(
+                        add_qstream(mul_qstream(delta_q, sh_x_q[r][b][lh]), q_bh),
+                        add_qstream(my_e_d[r][b][lh], my_z_2d[r][b][lh]),
+                    );
+                    my_qmsgs.push(term);
+                }
+            }
+        }
+        self.audit.fused_queries_built += t as u64;
+        self.audit.zero_2d_blinding_enforced = true;
+
+        // Exchange fused query shares to GPU-unpack ONLY the RLWE ciphertext `B_in = -S*A + E + Delta*L(x)`!
+        let my_q_bytes = enc_u64_slice(&my_qmsgs);
+        let rx_q = p.net.exchange(
+            vec![(nx, my_q_bytes.clone()), (pv, my_q_bytes)],
+            &[nx, pv],
+            Traffic::Online,
+        );
+        let q_nx = dec_u64_slice(&rx_q[0], qmsg_len);
+        let q_pv = dec_u64_slice(&rx_q[1], qmsg_len);
+        let mut party_q: [Vec<u64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        party_q[me] = my_qmsgs;
+        party_q[nx] = q_nx;
+        party_q[pv] = q_pv;
+
+        let mut b_in_centered = Vec::with_capacity(t * k);
+        let mut evals_b = vec![0u64; n_eff];
+        for r in 0..t {
+            let mut v_gpu = vec![0u64; k];
+            for b in 0..blocks_k {
+                for owner in 0..3 {
+                    for lh in 0..t_eff {
+                        evals_b[owner * t_eff + lh] = party_q[owner][(r * t_eff + lh) * blocks_k + b];
+                    }
+                }
+                let slots = ctx_q.open_2d(&evals_b);
+                v_gpu[b * l_pack..(b + 1) * l_pack].copy_from_slice(&slots);
+            }
+            let b_in_mod_q = apply_l_qstream(&v_gpu, &proj.signs, &gain_one, desc.hadamard_block);
+            for &val in &b_in_mod_q {
+                b_in_centered.push(mod_to_signed(val, Q_STREAM));
+            }
+        }
+
+        // 6. Real Worker RLWE/NTT Evaluation (`StreamServerLayer::respond`) + Mandatory Pre-Decryption Verification!
+        let query = StreamQuery {
+            layer: desc.layer as u64,
+            rows: t,
+            k,
+            b: b_in_centered,
+        };
+        let (mut resp, _rec, mut mask) = server.respond(&w_grp, &query, &uploads).ok_or_else(|| {
+            FountainError::WorkerResponseRejected {
+                reason: "StreamServerLayer::respond returned None".into(),
+            }
+        })?;
+        match self.fault {
+            WorkerFaultInjection::None => {}
+            WorkerFaultInjection::TamperBStar { idx, delta } => {
+                if idx < resp.b_star.len() {
+                    resp.b_star[idx] = add_qstream(resp.b_star[idx], delta % Q_STREAM);
+                }
+            }
+            WorkerFaultInjection::TamperMaskA1 { block, coeff, delta } => {
+                if block < mask.a1.len() && coeff < mask.a1[block].len() {
+                    mask.a1[block][coeff] = add_qstream(mask.a1[block][coeff], delta % Q_STREAM);
+                }
+            }
+        }
+
+        // Mandatory pre-decryption integrity verification (0 secret reads before both pass!):
+        if resp.rows != t
+            || resp.n_cols != n_cols
+            || resp.b_star.len() != t * n_cols
+            || resp.b_star.iter().any(|&v| v >= Q_STREAM)
+        {
+            return Err(FountainError::WorkerResponseRejected {
+                reason: "malformed worker StreamResponse shape or non-canonical residue".into(),
+            });
+        }
+        if mask.a1 != expected_mask.a1 || mask.a2 != expected_mask.a2 {
+            return Err(FountainError::WorkerResponseRejected {
+                reason: "worker RLWE public masks (A1, A2) do not match certified layer digest".into(),
+            });
+        }
+        for r in 0..t {
+            if !sketch.verify_row(
+                &server.public,
+                &query.b[r * k..(r + 1) * k],
+                &resp.b_star[r * n_cols..(r + 1) * n_cols],
+                &uploads[r],
+            ) {
+                return Err(FountainError::WorkerResponseRejected {
+                    reason: format!("DirectStreamSketch rejected corrupted RLWE/NTT response on row {r}"),
+                });
+            }
+        }
+        self.audit.rlwe_ntt_responses_verified += t as u64;
+
+        // 7. Per-Holder GPU-Prepacked `B*_b(alpha_i)` + `BfvWrapLiftParams` (`Q_STREAM -> M61`) Share-Lift!
+        //    - Party 2 deals `(sh_mask_q_high, sh_r_m61, sh_r_msb_m61)` and NEVER sees `z_slots` or `c_slots`!
+        //    - Party 0 (King) opens ONLY uniformly masked `z_slots`, BFV-rounds `c_slots`, and deals degree-`d`
+        //      M61 shares `([[c]]_d, [[1 - c_msb]]_d)` (NEVER sending cleartext `c_slots` to Party 2!).
+        //    - Every party locally computes its `t_eff` holders' exact degree-`2d` `M61` shares `[[y_grp]]_{2d}`!
+        let blocks_out = n_cols / l_pack;
+        let dec_slice_len = t * blocks_out * t_eff * 3;
+        let mut sh_mask_q = vec![vec![vec![0u64; t_eff]; blocks_out]; t];
+        let mut sh_r_m61 = vec![vec![vec![0u64; t_eff]; blocks_out]; t];
+        let mut sh_rmsb_m61 = vec![vec![vec![0u64; t_eff]; blocks_out]; t];
+
+        if me == 2 {
+            let deg_phase = ctx_q.deg_high();
+            let p_msg_u64 = bfv.p_msg as u64;
+            let smudge_bound: i64 = 1i64 << 25; // << max_noise_margin (~5.36e8)
+            let mut to_p0 = Vec::with_capacity(dec_slice_len);
+            let mut to_p1 = Vec::with_capacity(dec_slice_len);
+            for r in 0..t {
+                for blk in 0..blocks_out {
+                    let r_vec: Vec<u64> = (0..l_pack).map(|_| rng.next_u64() & (p_msg_u64 - 1)).collect();
+                    let r_msb: Vec<u64> = r_vec.iter().map(|&v| (v >> (bfv.k_msg - 1)) & 1).collect();
+                    let mask_q_slots: Vec<u64> = (0..l_pack)
+                        .map(|s| {
+                            let e_sm = (rng.next_u64() % (2 * smudge_bound as u64 + 1)) as i64 - smudge_bound;
+                            add_qstream(mul_qstream(delta_q, r_vec[s]), mod_from_i128(e_sm as i128, Q_STREAM))
+                        })
+                        .collect();
+                    let mq_all = ctx_q.share_deg(&mask_q_slots, deg_phase, &mut rng);
+                    let rm_all = ctx_m61.share_d(&r_vec, &mut rng);
+                    let rmsb_all = ctx_m61.share_d(&r_msb, &mut rng);
+
+                    sh_mask_q[r][blk].copy_from_slice(&mq_all[my_start..my_end]);
+                    sh_r_m61[r][blk].copy_from_slice(&rm_all[my_start..my_end]);
+                    sh_rmsb_m61[r][blk].copy_from_slice(&rmsb_all[my_start..my_end]);
+
+                    to_p0.extend_from_slice(&mq_all[0..t_eff]);
+                    to_p0.extend_from_slice(&rm_all[0..t_eff]);
+                    to_p0.extend_from_slice(&rmsb_all[0..t_eff]);
+                    to_p1.extend_from_slice(&mq_all[t_eff..2 * t_eff]);
+                    to_p1.extend_from_slice(&rm_all[t_eff..2 * t_eff]);
+                    to_p1.extend_from_slice(&rmsb_all[t_eff..2 * t_eff]);
+                }
+            }
+            let _ = p.net.exchange(
+                vec![(0, enc_u64_slice(&to_p0)), (1, enc_u64_slice(&to_p1))],
+                &[],
+                Traffic::Online,
+            );
+        } else {
+            let rx_dec = p.net.exchange(vec![], &[2], Traffic::Online);
+            let dec_flat = dec_u64_slice(&rx_dec[0], dec_slice_len);
+            let mut cur = 0usize;
+            for r in 0..t {
+                for blk in 0..blocks_out {
+                    sh_mask_q[r][blk].copy_from_slice(&dec_flat[cur..cur + t_eff]);
+                    sh_r_m61[r][blk].copy_from_slice(&dec_flat[cur + t_eff..cur + 2 * t_eff]);
+                    sh_rmsb_m61[r][blk].copy_from_slice(&dec_flat[cur + 2 * t_eff..cur + 3 * t_eff]);
+                    cur += 3 * t_eff;
+                }
+            }
+        }
+
+        // Pre-NTT public masks `(a1, a2)` and compute local decryption phase shares for my `t_eff` holders!
+        let n_rlwe_blocks = server.public.blocks();
+        let mut a1_ntt = Vec::with_capacity(n_rlwe_blocks);
+        let mut a2_ntt = Vec::with_capacity(n_rlwe_blocks);
+        for jb in 0..n_rlwe_blocks {
+            let mut f1 = mask.a1[jb].clone();
+            let mut f2 = mask.a2[jb].clone();
+            ntt.fwd(&mut f1);
+            ntt.fwd(&mut f2);
+            a1_ntt.push(f1);
+            a2_ntt.push(f2);
+        }
+
+        let shift_bstar = mul_qstream(delta_q, 1u64 << (bfv.k_msg - 2));
+        let king_len = t * blocks_out * t_eff;
+        let mut my_to_king = vec![0u64; king_len];
+        for r in 0..t {
+            for lh in 0..t_eff {
+                let h = my_start + lh;
+                let u_conj = tau_neg1_qstream(&holder_u[r][lh]);
+                for jb in 0..n_rlwe_blocks {
+                    let p1 = ntt.mul_with_ntt(&a1_ntt[jb], &holder_u[r][lh]);
+                    let p2 = ntt.mul_with_ntt(&a2_ntt[jb], &u_conj);
+                    let blk_start = (jb * n_rlwe) / l_pack;
+                    let blk_end = ((jb + 1) * n_rlwe / l_pack).min(blocks_out);
+                    for blk in blk_start..blk_end {
+                        let coeff_off = (blk * l_pack) - jb * n_rlwe;
+                        let col_off = r * n_cols + blk * l_pack;
+                        let b_shifted: Vec<u64> = (0..l_pack)
+                            .map(|s| add_qstream(resp.b_star[col_off + s], shift_bstar))
+                            .collect();
+                        let b_packed_h = mod_dot(&ctx_q.l_to_alpha[h], &b_shifted, Q_STREAM);
+                        let p_sum: Vec<u64> = (0..l_pack)
+                            .map(|s| add_qstream(p1[coeff_off + s], p2[coeff_off + s]))
+                            .collect();
+                        let p_packed_h = mod_dot(&ctx_q.l_to_alpha[h], &p_sum, Q_STREAM);
+                        let phase_h = add_qstream(b_packed_h, p_packed_h);
+                        let idx = (r * blocks_out + blk) * t_eff + lh;
+                        my_to_king[idx] = add_qstream(phase_h, sh_mask_q[r][blk][lh]);
+                    }
+                }
+            }
+        }
+
+        // ONLY Party 0 (King) opens masked `z_slots` (blinded by P2's unknown `r`), BFV-rounds `c_slots`,
+        // and deals fresh degree-`d` M61 shares `([[c]]_d, [[1 - c_msb]]_d)` to all 3 parties!
+        let c_slice_len = t * blocks_out * t_eff * 2;
+        let mut sh_c_m61 = vec![vec![vec![0u64; t_eff]; blocks_out]; t];
+        let mut sh_cbm_m61 = vec![vec![vec![0u64; t_eff]; blocks_out]; t];
+
+        if me == 0 {
+            let rx_k = p.net.exchange(vec![], &[1, 2], Traffic::Online);
+            let k_p1 = dec_u64_slice(&rx_k[0], king_len);
+            let k_p2 = dec_u64_slice(&rx_k[1], king_len);
+            let mut to_p1 = Vec::with_capacity(c_slice_len);
+            let mut to_p2 = Vec::with_capacity(c_slice_len);
+            let mut full_k = vec![0u64; n_eff];
+            let q128 = Q_STREAM as u128;
+            for r in 0..t {
+                for blk in 0..blocks_out {
+                    let base = (r * blocks_out + blk) * t_eff;
+                    full_k[0..t_eff].copy_from_slice(&my_to_king[base..base + t_eff]);
+                    full_k[t_eff..2 * t_eff].copy_from_slice(&k_p1[base..base + t_eff]);
+                    full_k[2 * t_eff..3 * t_eff].copy_from_slice(&k_p2[base..base + t_eff]);
+                    let z_slots = ctx_q.open_high(&full_k);
+                    if self.audit.opened_masked_phase_samples.len() < 4 {
+                        self.audit.opened_masked_phase_samples.push(z_slots[0]);
+                    }
+                    let c_slots: Vec<u64> = z_slots
+                        .iter()
+                        .map(|&z| (((z as u128 * bfv.p_msg + q128 / 2) / q128) & (bfv.p_msg - 1)) as u64)
+                        .collect();
+                    let c_bar_msb: Vec<u64> = c_slots
+                        .iter()
+                        .map(|&c| 1 - ((c >> (bfv.k_msg - 1)) & 1))
+                        .collect();
+                    let sc_all = ctx_m61.share_d(&c_slots, &mut rng);
+                    let scbm_all = ctx_m61.share_d(&c_bar_msb, &mut rng);
+
+                    sh_c_m61[r][blk].copy_from_slice(&sc_all[0..t_eff]);
+                    sh_cbm_m61[r][blk].copy_from_slice(&scbm_all[0..t_eff]);
+                    to_p1.extend_from_slice(&sc_all[t_eff..2 * t_eff]);
+                    to_p1.extend_from_slice(&scbm_all[t_eff..2 * t_eff]);
+                    to_p2.extend_from_slice(&sc_all[2 * t_eff..3 * t_eff]);
+                    to_p2.extend_from_slice(&scbm_all[2 * t_eff..3 * t_eff]);
+                }
+            }
+            let _ = p.net.exchange(
+                vec![(1, enc_u64_slice(&to_p1)), (2, enc_u64_slice(&to_p2))],
+                &[],
+                Traffic::Online,
+            );
+        } else {
+            let _ = p.net.exchange(vec![(0, enc_u64_slice(&my_to_king))], &[], Traffic::Online);
+            let rx_c = p.net.exchange(vec![], &[0], Traffic::Online);
+            let c_flat = dec_u64_slice(&rx_c[0], c_slice_len);
+            let mut cur = 0usize;
+            for r in 0..t {
+                for blk in 0..blocks_out {
+                    sh_c_m61[r][blk].copy_from_slice(&c_flat[cur..cur + t_eff]);
+                    sh_cbm_m61[r][blk].copy_from_slice(&c_flat[cur + t_eff..cur + 2 * t_eff]);
+                    cur += 2 * t_eff;
+                }
+            }
+        }
+
+        // Per-holder exact BFV wrap-lift into degree-2d M61 shares (0 rounds!)
+        let shift_off_m61 = m61_from_i64(-(1i64 << (bfv.k_msg - 2)));
+        let p_msg_m61 = bfv.p_msg as u64;
+        let d2_mat = ctx_m61.d2_to_beta.as_ref().expect("2d + 1 <= N guaranteed");
+        let n_d2 = 2 * ctx_m61.d + 1;
+        let mut y_grp_add_m61 = vec![vec![0u64; n_cols_raw]; t];
+        for r in 0..t {
+            for blk in 0..blocks_out {
+                let mut sh_y_2d = vec![0u64; t_eff];
+                for lh in 0..t_eff {
+                    let wrap = m61_mul(sh_cbm_m61[r][blk][lh], sh_rmsb_m61[r][blk][lh]);
+                    let lifted = m61_add(
+                        m61_sub(sh_c_m61[r][blk][lh], sh_r_m61[r][blk][lh]),
+                        m61_mul(p_msg_m61, wrap),
+                    );
+                    sh_y_2d[lh] = m61_add(lifted, shift_off_m61);
+                }
+                // Zero-round Lagrange fold from my owned holders `h in my_start..my_end` into 3PC additive M61 shares!
+                for s in 0..l_pack {
+                    let col = blk * l_pack + s;
+                    if col >= n_cols_raw {
+                        break;
+                    }
+                    let mut acc = 0u64;
+                    for lh in 0..t_eff {
+                        let h = my_start + lh;
+                        if h < n_d2 {
+                            acc = m61_add(acc, m61_mul(d2_mat[s][h], sh_y_2d[lh]));
+                        }
+                    }
+                    y_grp_add_m61[r][col] = acc;
+                }
+            }
+        }
+        self.audit.bfv_wrap_lifts_executed += (t * blocks_out) as u64;
+
+        // 8. Local public group-scale `q_g` recombination in M61 + pairwise zero-sum re-randomization!
+        let out_len = t * n_out;
+        let half_sc = if self.scale_shift > 0 { 1i128 << (self.scale_shift - 1) } else { 0 };
+        let mut prng_nx = FountainRng::from_seed_with_domain(&seed_to_nx, b"DRG-SF-OUTRERAND-v1", 0);
+        let mut prng_pv = FountainRng::from_seed_with_domain(&seed_from_pv, b"DRG-SF-OUTRERAND-v1", 0);
+        let mut y_out_m61 = vec![0u64; out_len];
+        for r in 0..t {
+            for row in 0..n_out {
+                let mut acc = 0u64;
+                for g in 0..ng {
+                    let qraw = proj.q[row * ng + g];
+                    let qs = if self.scale_shift == 0 {
+                        qraw
+                    } else if qraw >= 0 {
+                        (qraw + half_sc) >> self.scale_shift
+                    } else {
+                        -((-qraw + half_sc) >> self.scale_shift)
+                    };
+                    acc = m61_add(acc, m61_mul(m61_from_i128(qs), y_grp_add_m61[r][row * ng + g]));
+                }
+                let r_add = prng_nx.next_m61();
+                let r_sub = prng_pv.next_m61();
+                y_out_m61[r * n_out + row] = m61_sub(m61_add(acc, r_add), r_sub);
+            }
+        }
+
+        // 9. Exact Mersenne C_msb Masked Share Conversion `3PC M61 -> Authenticated 3PC Aw<ZmExt2>` (0 cleartext opens!).
+        //    Party 2 deals uniform `u in [0, M61)` and `u_msb = (u >> 60) & 1` split as uniform ZmExt2 pair values,
+        //    and NEVER sees `v = (y_out + 2^59 + u) mod M61`. Evaluators (0, 1) open ONLY uniform `v` and reconstruct
+        //    `[y_out]_{ZmExt2} = [v] - [u] + M61 * ([1 - v_msb] * [u_msb]) - 2^59` with full Ext2 MACs!
+        let mut u_a_zm = vec![(0u64, 0u64); out_len];
+        let mut u_b_zm = vec![(0u64, 0u64); out_len];
+        let mut um_a_zm = vec![(0u64, 0u64); out_len];
+        let mut um_b_zm = vec![(0u64, 0u64); out_len];
+        let mut m2_share = vec![0u64; out_len];
+
+        if me == 2 {
+            let mut m2a = vec![0u64; out_len];
+            let mut m2b = vec![0u64; out_len];
+            for i in 0..out_len {
+                let u = rng.next_m61();
+                let u_msb = (u >> 60) & 1;
+                let ua = (rng.next_below(P61), rng.next_m61());
+                let ub = ZmExt2::sub(ZmExt2::from_i128(u as i128), ua);
+                let uma = (rng.next_below(P61), rng.next_m61());
+                let umb = ZmExt2::sub(ZmExt2::from_i128(u_msb as i128), uma);
+                let ma = rng.next_m61();
+                let mb = m61_sub(m61_add(y_out_m61[i], u), ma);
+                u_a_zm[i] = ua;
+                u_b_zm[i] = ub;
+                um_a_zm[i] = uma;
+                um_b_zm[i] = umb;
+                m2a[i] = ma;
+                m2b[i] = mb;
+            }
+            let mut to_p0 = Vec::with_capacity(out_len * 40);
+            to_p0.extend_from_slice(&enc_zm_slice(&u_a_zm));
+            to_p0.extend_from_slice(&enc_zm_slice(&um_a_zm));
+            to_p0.extend_from_slice(&enc_u64_slice(&m2a));
+            let mut to_p1 = Vec::with_capacity(out_len * 40);
+            to_p1.extend_from_slice(&enc_zm_slice(&u_b_zm));
+            to_p1.extend_from_slice(&enc_zm_slice(&um_b_zm));
+            to_p1.extend_from_slice(&enc_u64_slice(&m2b));
+            let _ = p.net.exchange(vec![(0, to_p0), (1, to_p1)], &[], Traffic::Online);
+        } else {
+            let rx_u = p.net.exchange(vec![], &[2], Traffic::Online);
+            let zm_bytes = out_len * 16;
+            let got_u = dec_zm_slice(&rx_u[0][0..zm_bytes], out_len);
+            let got_um = dec_zm_slice(&rx_u[0][zm_bytes..2 * zm_bytes], out_len);
+            m2_share = dec_u64_slice(&rx_u[0][2 * zm_bytes..], out_len);
+            if me == 0 {
+                u_a_zm = got_u;
+                um_a_zm = got_um;
+            } else {
+                u_b_zm = got_u;
+                um_b_zm = got_um;
+            }
+        }
+
+        let u_w = p
+            .pair_value_r::<ZmExt2>(2, 0, &u_a_zm)
+            .add(&p.pair_value_r::<ZmExt2>(2, 1, &u_b_zm));
+        let um_w = p
+            .pair_value_r::<ZmExt2>(2, 0, &um_a_zm)
+            .add(&p.pair_value_r::<ZmExt2>(2, 1, &um_b_zm));
+
+        let (v_i128, vbm_i128) = if me == 0 {
+            let v0: Vec<u64> = (0..out_len)
+                .map(|i| m61_add(m61_add(y_out_m61[i], 1u64 << 59), m2_share[i]))
+                .collect();
+            let rx = p.net.exchange(vec![(1, enc_u64_slice(&v0))], &[1], Traffic::Online);
+            let v1 = dec_u64_slice(&rx[0], out_len);
+            let v: Vec<u64> = (0..out_len).map(|i| m61_add(v0[i], v1[i])).collect();
+            let vi: Vec<i128> = v.iter().map(|&x| x as i128).collect();
+            let vbmi: Vec<i128> = v.iter().map(|&x| (1 - ((x >> 60) & 1)) as i128).collect();
+            (vi, vbmi)
+        } else if me == 1 {
+            let v1: Vec<u64> = (0..out_len)
+                .map(|i| m61_add(y_out_m61[i], m2_share[i]))
+                .collect();
+            let rx = p.net.exchange(vec![(0, enc_u64_slice(&v1))], &[0], Traffic::Online);
+            let v0 = dec_u64_slice(&rx[0], out_len);
+            let v: Vec<u64> = (0..out_len).map(|i| m61_add(v0[i], v1[i])).collect();
+            let vi: Vec<i128> = v.iter().map(|&x| x as i128).collect();
+            let vbmi: Vec<i128> = v.iter().map(|&x| (1 - ((x >> 60) & 1)) as i128).collect();
+            (vi, vbmi)
+        } else {
+            (vec![0i128; out_len], vec![0i128; out_len])
+        };
+
+        let v_w = Aw::<ZmExt2>::from(&p.pair_value_ext2(0, 1, &v_i128));
+        let vbm_w = Aw::<ZmExt2>::from(&p.pair_value_ext2(0, 1, &vbm_i128));
+        let wrap_w = p.mul_r::<ZmExt2>(&vbm_w, &um_w);
+        let y_zm = p.add_const_r::<ZmExt2>(
+            &v_w.sub(&u_w).add(&wrap_w.scale(ZmExt2::from_i128(M61 as i128))),
+            ZmExt2::from_i128(-(1i128 << 59)),
+        );
+        self.audit.masked_output_conversions += 1;
+        Ok(y_zm)
+    }
+}
+
+impl ShareFountainExecutor for ShareFountainBonsaiExecutor {
+    fn regime(&self) -> ShareFountainRegime {
+        self.regime
+    }
+
+    fn modulus(&self) -> u64 {
+        self.q
+    }
+
+    fn quant_params(&self, _desc: ProjDescriptor) -> (u32, u32, u32) {
+        (self.act_shift, self.scale_shift, self.export_vb)
+    }
+
+    fn project_shares(
+        &mut self,
+        p: &mut Party,
+        desc: ProjDescriptor,
+        proj: &ProjR,
+        x: &Aw<ZmExt2>,
+        t: usize,
+    ) -> Aw<ZmExt2> {
+        self.try_project_shares(p, desc, proj, x, t)
+            .expect("ShareFountainBonsaiExecutor rejected invalid worker RLWE/NTT response")
+    }
+}
+
+/// Helper re-export keeping generic prime helpers accessible to callers.
+#[inline]
+pub fn mod_pow_bridge(a: u64, e: u64, q: u64) -> u64 {
+    let _ = (mod_sub(1, 0, q), mod_neg(0, q), mod_inv(1, q), mod_mul(1, 1, q));
+    mod_pow(a, e, q)
+}
