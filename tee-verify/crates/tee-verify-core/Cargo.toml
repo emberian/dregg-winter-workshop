@@ -1,0 +1,48 @@
+[package]
+name = "tee-verify-core"
+description = "Canonical multi-vendor hardware TEE attestation verifier (AMD SEV-SNP, Intel TDX DCAP v4, AWS Nitro Enclaves)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+default = []
+# Enables synthetic X.509 PKI and mock hardware evidence generation via `rcgen`.
+# NEVER enable in production: synthetic evidence proves nothing about real hardware.
+insecure-synthetic-pki = ["dep:rcgen"]
+# Optional DCAP collateral HTTP client (Intel PCS / PCCS) for fetching QuoteCollateralV3.
+# OFF by default so the verifier core remains strictly offline / network-free.
+collateral-fetch = ["dcap-qvl/report", "dep:tokio"]
+
+[dependencies]
+base64 = { workspace = true }
+ciborium = "0.2"
+dcap-qvl = { version = "0.5", default-features = false, features = ["std", "rustcrypto", "default-x509"] }
+hex = { workspace = true }
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+p384 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+pem = "3"
+rand_core = { workspace = true }
+rsa = { version = "0.9", features = ["sha2"] }
+serde = { workspace = true }
+serde_bytes = "0.11"
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+x509-parser = "0.16"
+
+# Strictly non-default optional dependencies
+rcgen = { version = "0.14", optional = true }
+tokio = { version = "1", features = ["rt", "macros"], optional = true }
+
+[dev-dependencies]
+rand = { workspace = true }
+rcgen = "0.14"
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

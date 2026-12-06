@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Shared vendor-neutral types for multi-vendor TEE hardware attestation verification.
+
+use std::collections::BTreeSet;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use dcap_qvl::QuoteCollateralV3;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::nitro::{self, NitroVerifiedReport};
+use crate::snp::{self, SnpPolicy, SnpProduct, SnpVerified, TcbVersion};
+use crate::tdx::{self, TdxVerifiedReport, DEFAULT_ACCEPTED_STATUS, MR_LEN, NO_SERVICE_TD};
+
+/// Hardware enclave vendor supported by `tee-verify-core`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum TeeVendor {
+    AmdSevSnp = 1,
+    IntelTdx = 2,
+    AwsNitro = 3,
+}
+
+/// Honest outcome of platform TCB / firmware evaluation.
+///
+/// Unlike a boolean `tcb_ok`, this separates "TCB met the configured policy floor" from "platform
+/// exposes no TCB rung" (AWS Nitro) and "collateral was not supplied" (offline TDX chain-only
+/// check).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TcbStatus {
+    /// Platform TCB / firmware version was evaluated against policy and met the floor.
+    MetPolicy,
+    /// Platform TCB / firmware version was evaluated and fell below the configured floor.
+    BelowPolicy,
+    /// Platform attestation format carries no microcode/firmware TCB version (AWS Nitro).
+    NoPolicyOnPlatform,
+    /// Quote cryptographic chain verified, but vendor DCAP TCB collateral was not supplied.
+    CollateralNotProvided,
+}
+
+impl TcbStatus {
+    /// `true` iff a TCB policy ran and actively rejected the platform as down-level.
+    pub fn is_refusal(self) -> bool {
+        matches!(self, TcbStatus::BelowPolicy)
+    }
+
+    /// `true` iff a TCB policy ran and succeeded.
+    pub fn is_met(self) -> bool {
+        matches!(self, TcbStatus::MetPolicy)
+    }
+}
+
+/// Native vendor hardware attestation evidence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Evidence {
+    /// CBOR `COSE_Sign1` (ES384) AWS Nitro Enclaves attestation document.
+    Nitro(Vec<u8>),
+    /// AMD SEV-SNP 1184-byte `ATTESTATION_REPORT` plus DER chain `VCEK`, `ASK`, `ARK` (leaf first).
+    SevSnp {
+        report: Vec<u8>,
+        vcek: Vec<u8>,
+        ask: Vec<u8>,
+        ark: Vec<u8>,
+    },
+    /// Intel TDX DCAP v4 quote (PCK certificate chain embedded as certification data type 5).
+    Tdx(Vec<u8>),
+}
+
+impl Evidence {
+    pub fn vendor(&self) -> TeeVendor {
+        match self {
+            Evidence::Nitro(_) => TeeVendor::AwsNitro,
+            Evidence::SevSnp { .. } => TeeVendor::AmdSevSnp,
+            Evidence::Tdx(_) => TeeVendor::IntelTdx,
+        }
+    }
+}
+
+/// Pinned hardware trust anchors, optional CRLs, and optional Intel DCAP collateral.
+///
+/// Fail-closed: a certificate chain is accepted ONLY if its root certificate is byte-identical to
+/// an anchor in the matching vendor slot. Use [`TrustAnchors::production`] for embedded real
+/// vendor roots (AWS Nitro Root G1, AMD Milan/Genoa/Turin ARKs, Intel SGX Root CA).
+#[derive(Clone, Debug, Default)]
+pub struct TrustAnchors {
+    /// Pinned AWS Nitro Enclaves Root CA DERs.
+    pub aws_nitro: Vec<Vec<u8>>,
+    /// Pinned AMD SEV-SNP Root Key (ARK) DERs.
+    pub amd_ark: Vec<Vec<u8>>,
+    /// Optional DER CRLs issued by AMD ARK or ASK.
+    pub amd_crls: Vec<Vec<u8>>,
+    /// Pinned Intel SGX/TDX Root CA DERs.
+    pub intel_root: Vec<Vec<u8>>,
+    /// Optional DER CRLs issued by Intel Root CA or PCK CA (applied during chain verification).
+    pub intel_crls: Vec<Vec<u8>>,
+    /// Optional Intel DCAP v3 collateral (TCB info, QE identity, PCK/Root CRLs) for full TDX
+    /// collateral verification via `dcap-qvl`.
+    pub tdx_collateral: Option<QuoteCollateralV3>,
+}
+
+impl TrustAnchors {
+    /// Embedded real hardware roots: AWS Nitro Root G1, AMD Milan/Genoa/Turin ARKs, and Intel
+    /// SGX Root CA.
+    pub fn production() -> Self {
+        Self {
+            aws_nitro: vec![nitro::aws_nitro_root_der()],
+            amd_ark: [SnpProduct::Milan, SnpProduct::Genoa, SnpProduct::Turin]
+                .into_iter()
+                .map(|p| snp::SnpTrust::for_product(p).expect("embedded AMD root").ark_der)
+                .collect(),
+            amd_crls: Vec::new(),
+            intel_root: vec![tdx::intel_sgx_root_ca_der()],
+            intel_crls: Vec::new(),
+            tdx_collateral: None,
+        }
+    }
+
+    /// Add one DER root certificate for `vendor`.
+    pub fn insert(&mut self, vendor: TeeVendor, der: Vec<u8>) {
+        match vendor {
+            TeeVendor::AwsNitro => self.aws_nitro.push(der),
+            TeeVendor::AmdSevSnp => self.amd_ark.push(der),
+            TeeVendor::IntelTdx => self.intel_root.push(der),
+        }
+    }
+
+    /// Return the pinned root DERs for `vendor`.
+    pub fn for_vendor(&self, vendor: TeeVendor) -> &[Vec<u8>] {
+        match vendor {
+            TeeVendor::AwsNitro => &self.aws_nitro,
+            TeeVendor::AmdSevSnp => &self.amd_ark,
+            TeeVendor::IntelTdx => &self.intel_root,
+        }
+    }
+
+    /// Attach an AMD KDS DER CRL (ARK- or ASK-issued) to be enforced on SEV-SNP chains.
+    pub fn with_amd_crl(mut self, crl_der: Vec<u8>) -> Self {
+        self.amd_crls.push(crl_der);
+        self
+    }
+
+    /// Attach an Intel DER CRL (Root- or PCK-CA-issued) to be enforced on TDX chains.
+    pub fn with_intel_crl(mut self, crl_der: Vec<u8>) -> Self {
+        self.intel_crls.push(crl_der);
+        self
+    }
+
+    /// Attach pre-fetched Intel DCAP v3 collateral for full TDX TCB/FMSPC/CRL verification.
+    pub fn with_tdx_collateral(mut self, collateral: QuoteCollateralV3) -> Self {
+        self.tdx_collateral = Some(collateral);
+        self
+    }
+}
+
+/// Verification timestamp and freshness window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifyTime {
+    /// Seconds since the Unix epoch used for X.509 validity, CRL currency, and Nitro freshness.
+    pub now_unix: i64,
+    /// Maximum age (seconds) of a Nitro document relative to `now_unix`. `None` disables the
+    /// wall-clock age gate (certificate validity is still checked against the doc's timestamp).
+    pub nitro_max_age_secs: Option<u64>,
+}
+
+impl VerifyTime {
+    /// Verify at `now_unix` with the default 3600s Nitro freshness window.
+    pub fn at(now_unix: i64) -> Self {
+        Self {
+            now_unix,
+            nitro_max_age_secs: Some(nitro::DEFAULT_MAX_DOC_AGE_SECS),
+        }
+    }
+
+    /// Verify at `now_unix` without enforcing Nitro document age (for archived fixtures or when
+    /// freshness is enforced via a nonce bound in `report_data`/`nonce`).
+    pub fn at_without_nitro_freshness(now_unix: i64) -> Self {
+        Self {
+            now_unix,
+            nitro_max_age_secs: None,
+        }
+    }
+
+    /// Fail-closed wall-clock time; refuses if the host system clock reads before the Unix epoch.
+    pub fn now() -> Result<Self, String> {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "system clock is before the Unix epoch; refused".to_string())?
+            .as_secs();
+        let now_unix = i64::try_from(secs)
+            .map_err(|_| "system clock seconds overflow i64; refused".to_string())?;
+        Ok(Self::at(now_unix))
+    }
+}
+
+/// Policy enforced by [`crate::verify_evidence_with_policy`].
+///
+/// Defaults are strict:
+/// - SEV-SNP: refuses DEBUG, MIGRATE_MA, non-VMPL0, reserved-bit violations, and VCEK
+///   corroboration mismatches; requires TCB >= `min_tcb`.
+/// - Intel TDX: refuses debug TDs, refuses unpinned TD 1.5 service TDs, accepts only
+///   `"UpToDate"` DCAP TCB status by default.
+/// - Refuses any `TcbStatus::BelowPolicy` verdict.
+#[derive(Clone, Debug)]
+pub struct VerifyPolicy {
+    pub snp: SnpPolicy,
+    /// Optional explicit SNP product override. When `None`, the product is identified from the
+    /// matched embedded AMD ARK (Milan/Genoa/Turin) or VCEK `fmcSPL` extension.
+    pub snp_product: Option<SnpProduct>,
+    pub tdx_accepted_statuses: BTreeSet<String>,
+    pub tdx_accepted_service_tds: BTreeSet<[u8; MR_LEN]>,
+    pub tdx_allow_debug: bool,
+    /// When `true`, TDX verification refuses unless `TrustAnchors::tdx_collateral` is provided.
+    pub require_tdx_collateral: bool,
+    /// When `true` (default), any `TcbStatus::BelowPolicy` result is turned into
+    /// [`VerifyError::TcbBelowPolicy`].
+    pub require_tcb_met: bool,
+}
+
+impl Default for VerifyPolicy {
+    fn default() -> Self {
+        let mut tdx_accepted_statuses = BTreeSet::new();
+        tdx_accepted_statuses.insert(DEFAULT_ACCEPTED_STATUS.to_string());
+        let mut tdx_accepted_service_tds = BTreeSet::new();
+        tdx_accepted_service_tds.insert(NO_SERVICE_TD);
+        Self {
+            snp: SnpPolicy::new(TcbVersion::default(), 0),
+            snp_product: None,
+            tdx_accepted_statuses,
+            tdx_accepted_service_tds,
+            tdx_allow_debug: false,
+            require_tdx_collateral: false,
+            require_tcb_met: true,
+        }
+    }
+}
+
+impl VerifyPolicy {
+    /// Strict production policy requiring Intel DCAP TCB collateral for every TDX quote.
+    pub fn strict_with_collateral() -> Self {
+        Self {
+            require_tdx_collateral: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn with_snp_policy(mut self, snp: SnpPolicy) -> Self {
+        self.snp = snp;
+        self
+    }
+
+    pub fn with_snp_product(mut self, product: SnpProduct) -> Self {
+        self.snp_product = Some(product);
+        self
+    }
+
+    pub fn with_require_tdx_collateral(mut self, require: bool) -> Self {
+        self.require_tdx_collateral = require;
+        self
+    }
+
+    pub fn with_tdx_accepted_statuses<I, S>(mut self, statuses: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.tdx_accepted_statuses = statuses.into_iter().map(Into::into).collect();
+        self
+    }
+}
+
+/// Vendor-specific verified attestation details.
+#[derive(Clone, Debug)]
+pub enum VerifiedDetails {
+    Nitro(Box<NitroVerifiedReport>),
+    SevSnp(Box<SnpVerified>),
+    Tdx(Box<TdxVerifiedReport>),
+}
+
+/// Unified result returned by [`crate::verify_evidence`] / [`crate::verify_evidence_with_policy`].
+#[derive(Clone, Debug)]
+pub struct VerifiedAttestation {
+    pub vendor: TeeVendor,
+    /// Primary 48-byte launch measurement:
+    /// - AMD SEV-SNP: `MEASUREMENT` (48 bytes)
+    /// - Intel TDX: `MRTD` (48 bytes)
+    /// - AWS Nitro: `PCR0` (48 bytes)
+    pub measurement: [u8; 48],
+    /// Folded 32-byte code identity:
+    /// - AMD SEV-SNP: `SHA-256(MEASUREMENT)`
+    /// - Intel TDX: `SHA-256(MRTD || RTMR0 || RTMR1 || RTMR2)` (RTMR3 excluded)
+    /// - AWS Nitro: `SHA-256(PCR0 || PCR1 || PCR2)`
+    pub folded_measurement: [u8; 32],
+    /// Caller-bound `report_data` (64 bytes for SNP/TDX; `user_data` bytes for Nitro).
+    pub report_data: Vec<u8>,
+    /// Honest platform TCB evaluation outcome.
+    pub tcb: TcbStatus,
+    /// Full vendor-specific verified report.
+    pub details: VerifiedDetails,
+}
+
+/// Structured failure returned by [`crate::verify_evidence`] /
+/// [`crate::verify_evidence_with_policy`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum VerifyError {
+    #[error("no pinned attestation root for {0:?}")]
+    NoPinnedRoot(TeeVendor),
+    #[error("chain does not end at a pinned root")]
+    UnpinnedRoot,
+    #[error("parse error: {0}")]
+    Parse(String),
+    #[error("certificate chain error: {0}")]
+    Chain(String),
+    #[error("signature verification failed: {0}")]
+    Signature(String),
+    #[error("freshness check failed: {0}")]
+    Freshness(String),
+    #[error("policy check failed: {0}")]
+    Policy(String),
+    #[error("TCB below configured policy floor: {0}")]
+    TcbBelowPolicy(String),
+    #[error("revocation check failed: {0}")]
+    Revoked(String),
+    #[error("missing required DCAP collateral for TDX verification")]
+    MissingCollateral,
+}

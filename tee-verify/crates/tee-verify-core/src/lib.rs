@@ -1,0 +1,340 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Canonical standalone multi-vendor hardware TEE attestation verifier.
+//!
+//! Unifies verification for all three enclave vendors under one fail-closed, offline-capable
+//! core with real embedded vendor trust anchors:
+//!
+//! - **AMD SEV-SNP** ([`snp`], [`snp_chain`]): v2/v3/v4/v5 `1184 B` hardware reports, embedded
+//!   Milan/Genoa/Turin AMD KDS `ARK <- ASK <- VCEK` X.509 verification (RSASSA-PSS-SHA384),
+//!   VCEK AMD extension corroboration (`REPORTED_TCB`, `CHIP_ID`), launch policy enforcement
+//!   (no DEBUG, no MIGRATE_MA, VMPL, GUEST_SVN), and X.509 CRL revocation checks.
+//! - **Intel TDX DCAP v4** ([`tdx`]): ECDSA-P256 QE report signature, PCK X.509 chain to the
+//!   pinned `Intel SGX Root CA`, full Intel DCAP collateral checks (`QuoteCollateralV3`: FMSPC,
+//!   TCB info, QE identity, PCK & Root CRLs via `dcap-qvl`), TD debug refusal, and TD 1.5
+//!   `MR_SERVICETD` pinning.
+//! - **AWS Nitro Enclaves** ([`nitro`]): CBOR `COSE_Sign1` ES384 (P-384) attestation documents,
+//!   X.509 chain to the pinned `AWS Nitro Enclaves Root G1`, PCR0/PCR1/PCR2 extraction,
+//!   `user_data`/`nonce`/`public_key` binding, and fail-closed wall-clock freshness.
+//!
+//! Synthetic X.509 PKI and mock evidence builders live strictly behind the non-default
+//! `insecure-synthetic-pki` feature (or `#[cfg(test)]`) and are never compiled into default
+//! production builds.
+
+pub mod nitro;
+pub mod snp;
+pub mod snp_chain;
+pub mod tdx;
+pub mod types;
+pub mod x509_chain;
+
+#[cfg(any(test, feature = "insecure-synthetic-pki"))]
+pub mod synthetic;
+
+pub use nitro::{
+    aws_nitro_root_der, check_nitro_freshness, fold_pcrs, verify_nitro, verify_nitro_core,
+    NitroError, NitroVerifiedReport, NitroVerifier, AWS_NITRO_ROOT_PEM, AWS_NITRO_ROOT_SHA256,
+    DEFAULT_MAX_DOC_AGE_SECS, MAX_FUTURE_SKEW_SECS,
+};
+pub use snp::{
+    amd_kds_cert_chain_url, amd_kds_crl_url, policy_bits, verify_snp_cert_chain,
+    verify_snp_cert_chain_at, verify_snp_evidence, verify_snp_signature, SnpChainError, SnpError,
+    SnpPolicy, SnpProduct, SnpReport, SnpTrust, SnpVerified, SnpVerifier, TcbVersion,
+    VcekEndorsement, REPORT_LEN as SNP_REPORT_LEN,
+};
+pub use tdx::{
+    check_pck_chain_roots_at_pinned, fold_tdx_measurement, intel_sgx_root_ca_der, service_td_ok,
+    verify_tdx_chain_only, QuoteCollateralV3, TdxError, TdxVerifiedReport, TdxVerifier,
+    DEFAULT_ACCEPTED_STATUS, INTEL_SGX_ROOT_CA_PEM, INTEL_SGX_ROOT_CA_SHA256, MR_LEN,
+    NO_SERVICE_TD, TEE_TYPE_TDX,
+};
+pub use types::{
+    Evidence, TcbStatus, TeeVendor, TrustAnchors, VerifiedAttestation, VerifiedDetails,
+    VerifyError, VerifyPolicy, VerifyTime,
+};
+pub use x509_chain::{root_certificate, verify_chain, CrlError};
+
+/// Verify any vendor's native hardware evidence against `anchors` at `time` under the default
+/// strict [`VerifyPolicy`].
+pub fn verify_evidence(
+    evidence: &Evidence,
+    anchors: &TrustAnchors,
+    time: VerifyTime,
+) -> Result<VerifiedAttestation, VerifyError> {
+    verify_evidence_with_policy(evidence, anchors, time, &VerifyPolicy::default())
+}
+
+/// Verify any vendor's native hardware evidence against `anchors` at `time` under an explicit
+/// [`VerifyPolicy`].
+pub fn verify_evidence_with_policy(
+    evidence: &Evidence,
+    anchors: &TrustAnchors,
+    time: VerifyTime,
+    policy: &VerifyPolicy,
+) -> Result<VerifiedAttestation, VerifyError> {
+    let vendor = evidence.vendor();
+    let roots = anchors.for_vendor(vendor);
+    if roots.is_empty() {
+        return Err(VerifyError::NoPinnedRoot(vendor));
+    }
+
+    match evidence {
+        Evidence::Nitro(doc) => {
+            let rep = verify_nitro(doc, roots, time).map_err(map_nitro_err)?;
+            let report_data = rep.user_data.clone().unwrap_or_default();
+            Ok(VerifiedAttestation {
+                vendor: TeeVendor::AwsNitro,
+                measurement: rep.pcr0,
+                folded_measurement: rep.folded_measurement,
+                report_data,
+                tcb: rep.tcb,
+                details: VerifiedDetails::Nitro(Box::new(rep)),
+            })
+        }
+        Evidence::SevSnp {
+            report,
+            vcek,
+            ask,
+            ark,
+        } => {
+            let verified = verify_snp_evidence(
+                report,
+                vcek,
+                ask,
+                ark,
+                roots,
+                &anchors.amd_crls,
+                &policy.snp,
+                policy.snp_product,
+                time.now_unix,
+            )
+            .map_err(map_snp_err)?;
+            if policy.require_tcb_met && verified.tcb.is_refusal() {
+                return Err(VerifyError::TcbBelowPolicy(format!(
+                    "SNP VCEK TCB {:?} below policy minimum {:?}",
+                    verified.vcek.tcb, policy.snp.min_tcb
+                )));
+            }
+            let measurement = verified.report.measurement;
+            let folded_measurement = verified.report.folded_measurement();
+            let report_data = verified.report.report_data.to_vec();
+            let tcb = verified.tcb;
+            Ok(VerifiedAttestation {
+                vendor: TeeVendor::AmdSevSnp,
+                measurement,
+                folded_measurement,
+                report_data,
+                tcb,
+                details: VerifiedDetails::SevSnp(Box::new(verified)),
+            })
+        }
+        Evidence::Tdx(quote) => {
+            let rep = if let Some(collateral) = &anchors.tdx_collateral {
+                // Full DCAP collateral verification always anchors to Intel SGX Root CA;
+                // refuse unless the caller's Intel anchors actually pin that root.
+                let intel_root_der = intel_sgx_root_ca_der();
+                if !roots.iter().any(|r| r.as_slice() == intel_root_der.as_slice()) {
+                    return Err(VerifyError::UnpinnedRoot);
+                }
+                let now_secs = u64::try_from(time.now_unix).map_err(|_| {
+                    VerifyError::Freshness("verification time is before the Unix epoch".into())
+                })?;
+                let mut v = TdxVerifier::new(collateral.clone())
+                    .with_accepted_statuses(policy.tdx_accepted_statuses.iter().cloned())
+                    .with_accepted_service_tds(policy.tdx_accepted_service_tds.iter().copied());
+                if policy.tdx_allow_debug {
+                    v = v.allow_debug_tds_insecure();
+                }
+                v.verify_tdx_core(quote, now_secs).map_err(map_tdx_err)?
+            } else if policy.require_tdx_collateral {
+                return Err(VerifyError::MissingCollateral);
+            } else {
+                verify_tdx_chain_only(
+                    quote,
+                    roots,
+                    &anchors.intel_crls,
+                    policy.tdx_allow_debug,
+                    time.now_unix,
+                )
+                .map_err(map_tdx_err)?
+            };
+
+            if policy.require_tcb_met && rep.tcb.is_refusal() {
+                return Err(VerifyError::TcbBelowPolicy(format!(
+                    "TDX DCAP status {:?} (advisories: {:?}) not in accepted set {:?}",
+                    rep.status, rep.advisory_ids, policy.tdx_accepted_statuses
+                )));
+            }
+            let measurement = rep.mr_td;
+            let folded_measurement = rep.measurement;
+            let report_data = rep.report_data.to_vec();
+            let tcb = rep.tcb;
+            Ok(VerifiedAttestation {
+                vendor: TeeVendor::IntelTdx,
+                measurement,
+                folded_measurement,
+                report_data,
+                tcb,
+                details: VerifiedDetails::Tdx(Box::new(rep)),
+            })
+        }
+    }
+}
+
+fn map_nitro_err(e: NitroError) -> VerifyError {
+    match e {
+        NitroError::CertChain(ref s) if s == "chain does not end at a pinned root" => {
+            VerifyError::UnpinnedRoot
+        }
+        NitroError::CertChain(s) => VerifyError::Chain(s),
+        NitroError::Signature(s) => VerifyError::Signature(s),
+        NitroError::Freshness(s) => VerifyError::Freshness(s),
+        other => VerifyError::Parse(other.to_string()),
+    }
+}
+
+fn map_snp_err(e: SnpError) -> VerifyError {
+    match e {
+        SnpError::NoPinnedRoots => VerifyError::NoPinnedRoot(TeeVendor::AmdSevSnp),
+        SnpError::Chain(SnpChainError::UnpinnedRoot) => VerifyError::UnpinnedRoot,
+        SnpError::Chain(SnpChainError::Revoked { cert }) => {
+            VerifyError::Revoked(format!("{cert} revoked by AMD CRL"))
+        }
+        SnpError::Chain(SnpChainError::CrlNotCurrent(s))
+        | SnpError::Chain(SnpChainError::CrlSignature(s)) => VerifyError::Revoked(s),
+        SnpError::Chain(SnpChainError::CrlIssuerUnknown) => {
+            VerifyError::Revoked(SnpChainError::CrlIssuerUnknown.to_string())
+        }
+        SnpError::Chain(c) => VerifyError::Chain(c.to_string()),
+        SnpError::Signature(s) => VerifyError::Signature(s),
+        SnpError::TooShort(_) | SnpError::Parse(_) => VerifyError::Parse(e.to_string()),
+        other => VerifyError::Policy(other.to_string()),
+    }
+}
+
+fn map_tdx_err(e: TdxError) -> VerifyError {
+    match e {
+        TdxError::UnpinnedRoot => VerifyError::UnpinnedRoot,
+        TdxError::CertChain(s) => VerifyError::Chain(s),
+        TdxError::Crl(s) => VerifyError::Revoked(s),
+        TdxError::Signature(s) => VerifyError::Signature(s),
+        TdxError::DebugTd | TdxError::UnpinnedServiceTd(_) => VerifyError::Policy(e.to_string()),
+        TdxError::DcapVerify(s) => VerifyError::Chain(s),
+        TdxError::Parse(s) => VerifyError::Parse(s),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::synthetic;
+
+    const NOW: i64 = 1_800_000_000;
+
+    #[test]
+    fn unified_verify_evidence_all_three_vendors_and_rejection_paths() {
+        let nitro_pki = synthetic::vendor_pki(TeeVendor::AwsNitro, "nitro");
+        let snp_pki = synthetic::vendor_pki(TeeVendor::AmdSevSnp, "snp");
+        let tdx_pki = synthetic::vendor_pki(TeeVendor::IntelTdx, "tdx");
+
+        let anchors = TrustAnchors {
+            aws_nitro: vec![nitro_pki.root.clone()],
+            amd_ark: vec![snp_pki.root.clone()],
+            intel_root: vec![tdx_pki.root.clone()],
+            ..Default::default()
+        };
+        let time = VerifyTime::at(NOW);
+        let measurement = [0x42u8; 48];
+        let report_data = [0x99u8; 64];
+
+        // 1. AWS Nitro (including nonce + public_key + PCR0/1/2)
+        let nitro_doc = synthetic::nitro_doc_full(
+            &nitro_pki,
+            measurement,
+            [0x11u8; 48],
+            [0x22u8; 48],
+            Some(&report_data),
+            Some(b"fresh-nitro-nonce"),
+            Some(b"nitro-enclave-pubkey"),
+            NOW as u64 * 1000,
+            &[&nitro_pki.root, &nitro_pki.int],
+        );
+        let att_n = verify_evidence(&Evidence::Nitro(nitro_doc.clone()), &anchors, time).unwrap();
+        assert_eq!(att_n.vendor, TeeVendor::AwsNitro);
+        assert_eq!(att_n.measurement, measurement);
+        assert_eq!(att_n.report_data, report_data);
+        assert_eq!(att_n.tcb, TcbStatus::NoPolicyOnPlatform);
+        if let VerifiedDetails::Nitro(det) = att_n.details {
+            assert_eq!(det.nonce.as_deref(), Some(&b"fresh-nitro-nonce"[..]));
+            assert_eq!(det.public_key.as_deref(), Some(&b"nitro-enclave-pubkey"[..]));
+            assert_eq!(det.pcr1, [0x11u8; 48]);
+            assert_eq!(det.pcr2, [0x22u8; 48]);
+        } else {
+            panic!("expected Nitro details");
+        }
+
+        // CBOR Tag 18 wrapped COSE_Sign1 is also accepted.
+        let mut tagged = vec![0xD2u8]; // major 6, tag 18
+        tagged.extend_from_slice(&nitro_doc);
+        verify_evidence(&Evidence::Nitro(tagged), &anchors, time)
+            .expect("CBOR Tag 18 COSE_Sign1 must verify");
+
+        // 2. AMD SEV-SNP (full VCEK corroboration + launch policy + TCB floor)
+        let snp_ev = synthetic::evidence(TeeVendor::AmdSevSnp, &snp_pki, measurement, report_data, NOW)
+            .unwrap();
+        let att_s = verify_evidence(&snp_ev, &anchors, time).unwrap();
+        assert_eq!(att_s.vendor, TeeVendor::AmdSevSnp);
+        assert_eq!(att_s.measurement, measurement);
+        assert_eq!(att_s.report_data, report_data);
+        assert_eq!(att_s.tcb, TcbStatus::MetPolicy);
+
+        // Stricter TCB floor causes fail-closed TcbBelowPolicy.
+        let high_tcb = TcbVersion {
+            microcode: 250,
+            ..synthetic::DEFAULT_SYNTH_SNP_TCB
+        };
+        let strict_pol = VerifyPolicy::default().with_snp_policy(SnpPolicy::new(high_tcb, 0));
+        assert!(matches!(
+            verify_evidence_with_policy(&snp_ev, &anchors, time, &strict_pol),
+            Err(VerifyError::TcbBelowPolicy(_))
+        ));
+
+        // 3. Intel TDX (fresh random ephemeral AK per quote, chain-only reports CollateralNotProvided)
+        let q1 = synthetic::tdx_quote(&tdx_pki, measurement, report_data);
+        let q2 = synthetic::tdx_quote(&tdx_pki, measurement, report_data);
+        assert_ne!(
+            &q1[tdx::TDX_SIGNED_LEN + 4 + 64..tdx::TDX_SIGNED_LEN + 4 + 128],
+            &q2[tdx::TDX_SIGNED_LEN + 4 + 64..tdx::TDX_SIGNED_LEN + 4 + 128],
+            "synthetic TDX quotes must use fresh ephemeral attestation keys, not a hardcoded key"
+        );
+        let att_t = verify_evidence(&Evidence::Tdx(q1.clone()), &anchors, time).unwrap();
+        assert_eq!(att_t.vendor, TeeVendor::IntelTdx);
+        assert_eq!(att_t.measurement, measurement);
+        assert_eq!(att_t.report_data, report_data);
+        assert_eq!(att_t.tcb, TcbStatus::CollateralNotProvided);
+
+        // Strict collateral policy rejects TDX quotes without collateral.
+        assert_eq!(
+            verify_evidence_with_policy(
+                &Evidence::Tdx(q1.clone()),
+                &anchors,
+                time,
+                &VerifyPolicy::strict_with_collateral(),
+            )
+            .unwrap_err(),
+            VerifyError::MissingCollateral
+        );
+
+        // Unpinned root rejected with exact error string for all three vendors.
+        let foreign_anchors = TrustAnchors {
+            aws_nitro: vec![synthetic::vendor_pki(TeeVendor::AwsNitro, "other").root],
+            amd_ark: vec![synthetic::vendor_pki(TeeVendor::AmdSevSnp, "other").root],
+            intel_root: vec![synthetic::vendor_pki(TeeVendor::IntelTdx, "other").root],
+            ..Default::default()
+        };
+        for ev in [Evidence::Nitro(nitro_doc), snp_ev, Evidence::Tdx(q1)] {
+            let err = verify_evidence(&ev, &foreign_anchors, time).unwrap_err();
+            assert_eq!(err, VerifyError::UnpinnedRoot);
+            assert_eq!(err.to_string(), "chain does not end at a pinned root");
+        }
+    }
+}

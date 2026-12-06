@@ -4,10 +4,13 @@
 //! verifier) compiled to `wasm32-unknown-unknown`. Results are returned through a shared `f64`
 //! buffer: call a function, then read `out_len()` values starting at `out_ptr()`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
-use dragons_breath_condenser::tee_triad::{fixtures::Rig, seed_private, Evidence, TriadError, Vendor};
+use dragons_breath_condenser::tee_triad::{
+    seed_private, sha384, EnclaveOffer, Evidence, TriadError, TriadPolicy, TrustAnchors, Vendor,
+    VerifyPolicy, VerifyTime,
+};
 use dragons_breath_core::column_fountain::Profile;
 use dragons_breath_core::engine::{SprayConfig, SprayEngine};
 use dragons_breath_core::field::{matmul, Mat, Xof};
@@ -164,36 +167,104 @@ fn code(e: &TriadError) -> f64 {
         TriadError::DuplicateShardKey => 6.0,
         TriadError::VendorCount { .. } => 7.0,
         TriadError::ReplayedNonce => 8.0,
+        TriadError::Policy { .. } | TriadError::TcbBelowPolicy(_) | TriadError::Revoked(_) => 9.0,
     }
 }
 
-/// Verify a synthetic rival-silicon triad (SEV-SNP, TDX, Nitro quotes signed under local test keys)
-/// under one of the scenarios: 0 honest, 1 SNP runs an unapproved binary, 2 TDX signature corrupted,
-/// 3 a second SNP quote replaces the Nitro one, 4 TDX quote bound to a different session nonce.
-/// `broken_mask` marks vendors assumed compromised (bit 0 SNP, 1 TDX, 2 Nitro) for the seed-privacy
-/// verdict.
+/// Public demo quotes and public demo roots for the browser Studio interactive scenarios
+/// (no private keys embedded; verified through the real `tee-verify-core` X.509/COSE/DCAP engine).
+mod demo_triad {
+    pub const NOW: i64 = 1_800_000_000;
+    pub const NONCE: [u8; 32] = [7u8; 32];
+    pub const K_SNP: [u8; 32] = [0xA1u8; 32];
+    pub const K_TDX: [u8; 32] = [0xB2u8; 32];
+    pub const K_NITRO: [u8; 32] = [0xC3u8; 32];
+    pub const K_SNP2: [u8; 32] = [0xD4u8; 32];
+
+    pub const SNP_ROOT: &[u8] = include_bytes!("demo_triad/snp_root.der");
+    pub const SNP_ASK: &[u8] = include_bytes!("demo_triad/snp_ask.der");
+    pub const SNP_VCEK: &[u8] = include_bytes!("demo_triad/snp_vcek.der");
+    pub const TDX_ROOT: &[u8] = include_bytes!("demo_triad/tdx_root.der");
+    pub const NITRO_ROOT: &[u8] = include_bytes!("demo_triad/nitro_root.der");
+
+    pub const SNP_REPORT: &[u8] = include_bytes!("demo_triad/snp_report.bin");
+    pub const SNP_UNAPPROVED_REPORT: &[u8] = include_bytes!("demo_triad/snp_unapproved_report.bin");
+    pub const SNP_SECOND_REPORT: &[u8] = include_bytes!("demo_triad/snp_second_report.bin");
+    pub const TDX_QUOTE: &[u8] = include_bytes!("demo_triad/tdx_quote.bin");
+    pub const TDX_STALE_NONCE_QUOTE: &[u8] = include_bytes!("demo_triad/tdx_stale_nonce_quote.bin");
+    pub const NITRO_DOC: &[u8] = include_bytes!("demo_triad/nitro_doc.bin");
+}
+
+/// Verify a rival-silicon triad (SEV-SNP, TDX, Nitro quotes verified via `tee-verify-core` X.509
+/// chains) under one of the scenarios: 0 honest, 1 SNP runs an unapproved binary, 2 TDX signature
+/// corrupted, 3 a second SNP quote replaces the Nitro one, 4 TDX quote bound to a different
+/// session nonce. `broken_mask` marks vendors assumed compromised (bit 0 SNP, 1 TDX, 2 Nitro) for
+/// the seed-privacy verdict.
 ///
 /// Output: `[snp_verdict, tdx_verdict, nitro_verdict, triad_verdict, seed_private]` with 0 = accepted
 /// and otherwise an error code (1 parse, 2 bad signature, 3 unpinned root, 4 unpinned measurement,
-/// 5 report-data mismatch, 6 duplicate shard key, 7 vendor count, 8 replayed nonce);
+/// 5 report-data mismatch, 6 duplicate shard key, 7 vendor count, 8 replayed nonce, 9 policy/tcb);
 /// `seed_private` is 1/0, or -1 when the triad was rejected.
 #[no_mangle]
 pub extern "C" fn triad_verify(scenario: u32, broken_mask: u32) -> i32 {
-    let rig = Rig::new();
-    let nonce = [7u8; 32];
-    let bins: [&[u8]; 3] = [b"condenser-image-snp", b"condenser-image-tdx", b"condenser-image-nitro"];
-    let policy = rig.policy(nonce, bins);
-    let mut offers = rig.offers(nonce, bins);
+    let mut anchors = TrustAnchors::default();
+    anchors.insert(Vendor::AmdSevSnp, demo_triad::SNP_ROOT.to_vec());
+    anchors.insert(Vendor::IntelTdx, demo_triad::TDX_ROOT.to_vec());
+    anchors.insert(Vendor::AwsNitro, demo_triad::NITRO_ROOT.to_vec());
+
+    let mut allowed = BTreeMap::new();
+    allowed.insert(Vendor::AmdSevSnp, BTreeSet::from([sha384(b"condenser-image-snp")]));
+    allowed.insert(Vendor::IntelTdx, BTreeSet::from([sha384(b"condenser-image-tdx")]));
+    allowed.insert(Vendor::AwsNitro, BTreeSet::from([sha384(b"condenser-image-nitro")]));
+
+    let policy = TriadPolicy {
+        anchors,
+        verify_policy: VerifyPolicy::default(),
+        time: VerifyTime::at(demo_triad::NOW),
+        allowed_measurements: allowed,
+        session_nonce: demo_triad::NONCE,
+    };
+
+    let snp_ev = |report: &[u8]| Evidence::SevSnp {
+        report: report.to_vec(),
+        vcek: demo_triad::SNP_VCEK.to_vec(),
+        ask: demo_triad::SNP_ASK.to_vec(),
+        ark: demo_triad::SNP_ROOT.to_vec(),
+    };
+
+    let mut offers = vec![
+        EnclaveOffer {
+            evidence: snp_ev(demo_triad::SNP_REPORT),
+            shard_pubkey: demo_triad::K_SNP,
+        },
+        EnclaveOffer {
+            evidence: Evidence::Tdx(demo_triad::TDX_QUOTE.to_vec()),
+            shard_pubkey: demo_triad::K_TDX,
+        },
+        EnclaveOffer {
+            evidence: Evidence::Nitro(demo_triad::NITRO_DOC.to_vec()),
+            shard_pubkey: demo_triad::K_NITRO,
+        },
+    ];
     match scenario {
-        1 => offers[0] = rig.offers(nonce, [b"unapproved-image", bins[1], bins[2]]).remove(0),
+        1 => {
+            offers[0].evidence = snp_ev(demo_triad::SNP_UNAPPROVED_REPORT);
+        }
         2 => {
             if let Evidence::Tdx(q) = &mut offers[1].evidence {
-                let n = q.len();
-                q[n - 3] ^= 0x55;
+                // Corrupt MRTD inside the signed TD report body -> fails quote signature.
+                q[48 + 136] ^= 0x55;
             }
         }
-        3 => offers[2] = rig.offers(nonce, bins).remove(0),
-        4 => offers[1] = rig.offers([9u8; 32], bins).remove(1),
+        3 => {
+            offers[2] = EnclaveOffer {
+                evidence: snp_ev(demo_triad::SNP_SECOND_REPORT),
+                shard_pubkey: demo_triad::K_SNP2,
+            };
+        }
+        4 => {
+            offers[1].evidence = Evidence::Tdx(demo_triad::TDX_STALE_NONCE_QUOTE.to_vec());
+        }
         _ => {}
     }
     let mut v: Vec<f64> = offers
@@ -221,4 +292,24 @@ pub extern "C" fn triad_verify(scenario: u32, broken_mask: u32) -> i32 {
     }
     publish(v);
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn verdicts(scenario: u32, broken_mask: u32) -> Vec<f64> {
+        assert_eq!(triad_verify(scenario, broken_mask), 0);
+        OUT.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn studio_triad_scenarios_exercise_real_verifier() {
+        assert_eq!(verdicts(0, 0b011), vec![0.0, 0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(verdicts(0, 0b111), vec![0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(verdicts(1, 0), vec![4.0, 0.0, 0.0, 4.0, -1.0]);
+        assert_eq!(verdicts(2, 0), vec![0.0, 2.0, 0.0, 2.0, -1.0]);
+        assert_eq!(verdicts(3, 0), vec![0.0, 0.0, 0.0, 7.0, -1.0]);
+        assert_eq!(verdicts(4, 0), vec![0.0, 5.0, 0.0, 5.0, -1.0]);
+    }
 }

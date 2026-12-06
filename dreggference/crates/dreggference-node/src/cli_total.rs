@@ -23,8 +23,10 @@ use crate::enclave_quorum::TeeVendor;
 use crate::http_node::{HttpWorkerClient, SettleChannelRequest, STREAM_CRS};
 use crate::inference::{ModelSketchBundle, SecurityTier};
 use crate::passkey::{PasskeyPin, PinnedPasskey};
-use crate::quorum_net::{own_binary_sha384, PkiEvidenceSource, QuorumClient, QuorumPins, ShardConfig, ShardEndpoint, ShardServer};
-use crate::tee_quote::{root_certificate, TrustAnchors, VerifyTime};
+#[cfg(feature = "insecure-synthetic-pki")]
+use crate::quorum_net::{own_binary_sha384, PkiEvidenceSource, ShardConfig, ShardServer};
+use crate::quorum_net::{QuorumClient, QuorumPins, ShardEndpoint};
+use tee_verify_core::{root_certificate, TrustAnchors, VerifyTime};
 
 pub const USAGE: &str = r#"
 SHARD QUORUM (one OS process per shard, no weights; evidence is vendor-native and verified
@@ -169,6 +171,7 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+#[cfg(feature = "insecure-synthetic-pki")]
 fn shard_serve(mut args: Flags) -> Result<(), String> {
     let (mut listen, mut v, mut pki, mut measurement) = ("127.0.0.1:0".to_string(), None, None, None);
     while let Some(f) = args.next() {
@@ -198,6 +201,11 @@ fn shard_serve(mut args: Flags) -> Result<(), String> {
         hex_encode(&root)
     );
     park()
+}
+
+#[cfg(not(feature = "insecure-synthetic-pki"))]
+fn shard_serve(_args: Flags) -> Result<(), String> {
+    Err("shard-serve --evidence-pki is disabled in default production builds; hardware enclave attestation is required (or build with --features insecure-synthetic-pki for local testing)".into())
 }
 
 fn quorum_query(mut args: Flags) -> Result<(), String> {

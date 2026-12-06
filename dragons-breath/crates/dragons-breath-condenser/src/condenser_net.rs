@@ -25,15 +25,19 @@
 //! Semi-honest shards, any two of which may pool their views. The client is trusted as dealer (it owns the
 //! data). The pool sees droplets, protected by the `T`-collusion ramp and, past `T`, by the dual-LPN noise of
 //! whichever shard it has not corrupted. Shards authenticate one another and the client authenticates them;
-//! nothing authenticates shares, so a deviating shard can corrupt a result. The evidence produced by
-//! [`FixtureAttestor`] is synthetic (see [`crate::tee_triad::fixtures`]); real hardware plugs in behind
-//! [`Attestor`].
+//! nothing authenticates shares, so a deviating shard can corrupt a result. Real hardware attestation plugs
+//! in behind [`Attestor`]; synthetic PKI testing (`PkiAttestor`) is strictly gated behind the non-default
+//! `insecure-synthetic-pki` feature.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+#[cfg(any(test, feature = "insecure-synthetic-pki"))]
+use std::path::Path;
 use std::sync::Arc;
+#[cfg(any(test, feature = "insecure-synthetic-pki"))]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use dragons_breath_core::field::{fadd, Mat, Xof};
 use dragons_breath_core::raa::WeightHint;
@@ -42,9 +46,9 @@ use dragons_breath_core::spray::{catalyze, decode_response, encode_response, Dro
 
 use crate::mpc3::{self, CorrShare, Correlations, DaBits, Env, MatTriple, MpcError, Triple};
 use crate::program::{IMat, NodeId, Op, TensorProgram};
-use crate::tee_triad::{
-    fixtures::Rig, report_data_binding, EnclaveOffer, Evidence, NonceLedger, QuoteEnvelope, TriadPolicy, TriadSeed, Vendor,
-};
+#[cfg(any(test, feature = "insecure-synthetic-pki"))]
+use crate::tee_triad::{report_data_binding, sha384, TrustAnchors, VerifyPolicy, VerifyTime};
+use crate::tee_triad::{EnclaveOffer, Evidence, NonceLedger, QuoteEnvelope, TriadPolicy, TriadSeed, Vendor};
 use crate::wire::{self, os_random, Channel, Keypair, Reader, Writer};
 
 const HELLO: u8 = 1;
@@ -116,34 +120,111 @@ pub trait Attestor {
     fn policy(&self, nonce: [u8; 32]) -> TriadPolicy;
 }
 
-/// Binary images the fixture policy pins, in vendor order.
-pub const FIXTURE_BINS: [&[u8]; 3] = [b"snp-condenser-net-v1", b"tdx-condenser-net-v1", b"nitro-condenser-net-v1"];
+/// Default test image labels for synthetic PKI integration tests (in vendor order).
+#[cfg(any(test, feature = "insecure-synthetic-pki"))]
+pub const TEST_BINS: [&[u8]; 3] = [
+    b"snp-condenser-net-v1",
+    b"tdx-condenser-net-v1",
+    b"nitro-condenser-net-v1",
+];
 
-/// The pinned policy matching [`FixtureAttestor`].
-pub fn fixture_policy(nonce: [u8; 32]) -> TriadPolicy {
-    Rig::new().policy(nonce, FIXTURE_BINS)
+#[cfg(any(test, feature = "insecure-synthetic-pki"))]
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
-/// Synthetic evidence under the published test keys of [`crate::tee_triad::fixtures`]. Proves nothing about
-/// any hardware.
-pub struct FixtureAttestor(pub Vendor);
+/// Synthetic PKI attestor backed by explicit per-session test roots and `tee_verify_core::synthetic`.
+/// Strictly gated behind `#[cfg(any(test, feature = "insecure-synthetic-pki"))]`: NEVER compiled
+/// into default production builds.
+#[cfg(any(test, feature = "insecure-synthetic-pki"))]
+pub struct PkiAttestor {
+    vendor: Vendor,
+    pki: tee_verify_core::synthetic::Pki,
+    measurement: [u8; 48],
+    anchors: TrustAnchors,
+    allowed_measurements: BTreeMap<Vendor, std::collections::BTreeSet<[u8; 48]>>,
+}
 
-impl Attestor for FixtureAttestor {
+#[cfg(any(test, feature = "insecure-synthetic-pki"))]
+impl PkiAttestor {
+    pub fn new(
+        vendor: Vendor,
+        pki: tee_verify_core::synthetic::Pki,
+        measurement: [u8; 48],
+        anchors: TrustAnchors,
+        allowed_measurements: BTreeMap<Vendor, std::collections::BTreeSet<[u8; 48]>>,
+    ) -> Result<Self, String> {
+        let now = unix_now();
+        tee_verify_core::synthetic::check_key(vendor, &pki.leaf_key)?;
+        tee_verify_core::verify_chain(
+            &[&pki.leaf, &pki.int, &pki.root],
+            std::slice::from_ref(&pki.root),
+            now,
+        )
+        .map_err(|e| format!("PKI is not a valid chain: {e}"))?;
+        Ok(Self {
+            vendor,
+            pki,
+            measurement,
+            anchors,
+            allowed_measurements,
+        })
+    }
+
+    pub fn load(
+        vendor: Vendor,
+        dir: &Path,
+        measurement: [u8; 48],
+        anchors: TrustAnchors,
+        allowed_measurements: BTreeMap<Vendor, std::collections::BTreeSet<[u8; 48]>>,
+    ) -> Result<Self, String> {
+        let pki = tee_verify_core::synthetic::Pki::read_dir(dir)?;
+        Self::new(vendor, pki, measurement, anchors, allowed_measurements)
+    }
+
+    /// Build the default allowed-measurements map for [`TEST_BINS`].
+    pub fn default_test_measurements() -> BTreeMap<Vendor, std::collections::BTreeSet<[u8; 48]>> {
+        let mut allowed = BTreeMap::new();
+        allowed.insert(Vendor::AmdSevSnp, std::collections::BTreeSet::from([sha384(TEST_BINS[0])]));
+        allowed.insert(Vendor::IntelTdx, std::collections::BTreeSet::from([sha384(TEST_BINS[1])]));
+        allowed.insert(Vendor::AwsNitro, std::collections::BTreeSet::from([sha384(TEST_BINS[2])]));
+        allowed
+    }
+}
+
+#[cfg(any(test, feature = "insecure-synthetic-pki"))]
+impl Attestor for PkiAttestor {
     fn vendor(&self) -> Vendor {
-        self.0
+        self.vendor
     }
+
     fn offer(&self, nonce: &[u8; 32], shard_pubkey: [u8; 32]) -> EnclaveOffer {
-        let rig = Rig::new();
         let rd = report_data_binding(nonce, &shard_pubkey);
-        let evidence = match self.0 {
-            Vendor::AmdSevSnp => rig.snp(FIXTURE_BINS[0], rd),
-            Vendor::IntelTdx => rig.tdx(FIXTURE_BINS[1], rd),
-            Vendor::AwsNitro => rig.nitro(FIXTURE_BINS[2], rd, 1_780_000_000_000),
-        };
-        EnclaveOffer { evidence, shard_pubkey }
+        let evidence = tee_verify_core::synthetic::evidence(
+            self.vendor,
+            &self.pki,
+            self.measurement,
+            rd,
+            unix_now(),
+        )
+        .expect("validated PkiAttestor produces synthetic evidence");
+        EnclaveOffer {
+            evidence,
+            shard_pubkey,
+        }
     }
+
     fn policy(&self, nonce: [u8; 32]) -> TriadPolicy {
-        fixture_policy(nonce)
+        TriadPolicy {
+            anchors: self.anchors.clone(),
+            verify_policy: VerifyPolicy::default(),
+            time: VerifyTime::at(unix_now()),
+            allowed_measurements: self.allowed_measurements.clone(),
+            session_nonce: nonce,
+        }
     }
 }
 
@@ -158,21 +239,39 @@ pub fn vendor_index(v: Vendor) -> usize {
 fn put_offer(w: &mut Writer, o: &EnclaveOffer) {
     w.u8(vendor_index(o.evidence.vendor()) as u8);
     match &o.evidence {
-        Evidence::Nitro(b) | Evidence::Snp(b) | Evidence::Tdx(b) => w.bytes(b),
+        Evidence::SevSnp {
+            report,
+            vcek,
+            ask,
+            ark,
+        } => {
+            w.bytes(report);
+            w.bytes(vcek);
+            w.bytes(ask);
+            w.bytes(ark);
+        }
+        Evidence::Tdx(b) | Evidence::Nitro(b) => w.bytes(b),
     }
     w.raw(&o.shard_pubkey);
 }
 
 fn get_offer(r: &mut Reader) -> io::Result<EnclaveOffer> {
     let kind = r.u8()?;
-    let b = r.bytes()?.to_vec();
     let evidence = match kind {
-        0 => Evidence::Snp(b),
-        1 => Evidence::Tdx(b),
-        2 => Evidence::Nitro(b),
+        0 => Evidence::SevSnp {
+            report: r.bytes()?.to_vec(),
+            vcek: r.bytes()?.to_vec(),
+            ask: r.bytes()?.to_vec(),
+            ark: r.bytes()?.to_vec(),
+        },
+        1 => Evidence::Tdx(r.bytes()?.to_vec()),
+        2 => Evidence::Nitro(r.bytes()?.to_vec()),
         _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "unknown vendor")),
     };
-    Ok(EnclaveOffer { evidence, shard_pubkey: r.array()? })
+    Ok(EnclaveOffer {
+        evidence,
+        shard_pubkey: r.array()?,
+    })
 }
 
 // ---------------------------------------------------------------------------------------------

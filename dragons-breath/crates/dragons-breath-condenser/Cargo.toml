@@ -6,17 +6,30 @@ edition = "2021"
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+# Enables synthetic X.509 PKI attestation (`PkiAttestor` and `dragon_condenser_shard --evidence-pki`).
+# NEVER enable in production deployments: synthetic evidence proves nothing about hardware.
+insecure-synthetic-pki = ["tee-verify-core/insecure-synthetic-pki"]
+
+[[test]]
+name = "condenser_triad"
+path = "tests/condenser_triad.rs"
+required-features = ["insecure-synthetic-pki"]
+
 [dependencies]
 dragons-breath-core = { path = "../dragons-breath-core", features = ["std"] }
 serde_json = "1"
 dsig-field = { workspace = true, features = ["std"] }
 dsig-hypergraph = { workspace = true }
 sha2 = "0.10"
-p256 = { version = "0.13", features = ["ecdsa"] }
-p384 = { version = "0.13", features = ["ecdsa"] }
 ed25519-dalek = { version = "2", default-features = false, features = ["alloc"] }
+tee-verify-core = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 getrandom = "0.2"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 chacha20poly1305 = "0.10"
+
+[dev-dependencies]
+tee-verify-core = { workspace = true, features = ["insecure-synthetic-pki"] }
