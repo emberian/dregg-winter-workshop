@@ -41,10 +41,10 @@
 //!    with arbitrary linear queries on `(p_otp, mask_bank)` in ONE `ZkLigero` opening.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU64, Ordering};
 
+use dsig_field::keccak::pow::{grind_pow, pow_ok};
 use dsig_field::keccak::{
-    DIGEST_BYTES, DIGEST32_BYTES, DOMAIN_IDEAL_ORACLE, DOMAIN_LEAF, DOMAIN_NODE, Digest, Digest32, Sponge, State,
+    DIGEST_BYTES, DIGEST32_BYTES, DOMAIN_LEAF, DOMAIN_NODE, Digest, Digest32, Sponge, State,
     keccak_p, keccak_p12_batch,
 };
 use dsig_field::merkle::{MerkleTree, hash_field_leaf, root_from_opening};
@@ -614,69 +614,11 @@ impl RowSumcheckMask {
 }
 
 // ================================================================================================
-// 20-bit PoW Grinding (parallel SIMD `Keccak-p[1600, 12]`)
+// 20-bit PoW Grinding (`dsig_field::keccak::pow`)
 // ================================================================================================
 
 fn squeeze_pow_seed(t: &mut BinTranscript) -> [u64; 4] {
     [t.next_u64(), t.next_u64(), t.next_u64(), t.next_u64()]
-}
-
-#[inline(always)]
-fn pow_state(seed: &[u64; 4], nonce: u64) -> State {
-    let mut s = [0u64; 25];
-    s[0] = seed[0];
-    s[1] = seed[1];
-    s[2] = seed[2];
-    s[3] = seed[3];
-    s[4] = nonce;
-    // 40 bytes absorbed (lanes 0..5); byte 40 is lane 5 low byte (`DOMAIN_IDEAL_ORACLE`), byte 135 is `0x80`.
-    s[5] = DOMAIN_IDEAL_ORACLE as u64;
-    s[16] = 0x8000_0000_0000_0000;
-    s
-}
-
-#[inline]
-fn verify_pow(seed: &[u64; 4], nonce: u64, grind_bits: u32) -> bool {
-    if grind_bits == 0 {
-        return true;
-    }
-    let mask = (1u64 << grind_bits) - 1;
-    let mut s = pow_state(seed, nonce);
-    keccak_p(&mut s, 12);
-    (s[0] & mask) == 0
-}
-
-/// The smallest nonce whose PoW state clears `grind_bits` (the nonce a sequential scan finds, so
-/// the proof is a function of the prover's seed whatever the thread count). Each worker scans its
-/// batches in increasing order and stops once its next batch starts above the best nonce found.
-fn grind_pow(seed: &[u64; 4], grind_bits: u32) -> u64 {
-    if grind_bits == 0 {
-        return 0;
-    }
-    let mask = (1u64 << grind_bits) - 1;
-    let workers = par::threads();
-    let best = AtomicU64::new(u64::MAX);
-    const BATCH: usize = 64;
-    par::for_each_worker(workers, |wid| {
-        let mut states = [[0u64; 25]; BATCH];
-        let mut step = wid as u64;
-        loop {
-            let base = step.wrapping_mul(BATCH as u64);
-            if base > best.load(Ordering::Acquire) {
-                return;
-            }
-            for k in 0..BATCH {
-                states[k] = pow_state(seed, base.wrapping_add(k as u64));
-            }
-            keccak_p12_batch(&mut states);
-            if let Some(k) = states.iter().position(|st| (st[0] & mask) == 0) {
-                best.fetch_min(base.wrapping_add(k as u64), Ordering::AcqRel);
-                return;
-            }
-            step = step.wrapping_add(workers as u64);
-        }
-    });
-    best.load(Ordering::Acquire)
 }
 
 // ================================================================================================
@@ -1344,7 +1286,7 @@ pub(crate) fn verify_ligero_bound(
     t.absorb_ext(b"zkligero/z-blind", &proof.z_blind);
 
     let pow_seed = squeeze_pow_seed(t);
-    if !verify_pow(&pow_seed, proof.pow_nonce, params.grind_bits) {
+    if !pow_ok(&pow_seed, proof.pow_nonce, params.grind_bits) {
         return Err(ZkLigeroError::Pow);
     }
     t.absorb(b"zkligero/pow-nonce", &proof.pow_nonce.to_le_bytes());
@@ -2071,20 +2013,6 @@ mod tests {
         let mut expect = [0u8; 32];
         dsig_field::keccak::turboshake256(&cat, DOMAIN_NODE, &mut expect);
         assert_eq!(hash_node32(&a, &b), expect);
-
-        // Verify PoW state matches `turboshake256(..., DOMAIN_IDEAL_ORACLE, 8)`.
-        let seed = [0x0123_4567_89ab_cdefu64, 0xfedc_ba98_7654_3210, 42, 99];
-        let nonce = 123_456_789u64;
-        let mut buf = [0u8; 40];
-        for i in 0..4 {
-            buf[8 * i..8 * i + 8].copy_from_slice(&seed[i].to_le_bytes());
-        }
-        buf[32..40].copy_from_slice(&nonce.to_le_bytes());
-        let mut pow_out = [0u8; 8];
-        dsig_field::keccak::turboshake256(&buf, DOMAIN_IDEAL_ORACLE, &mut pow_out);
-        let mut st = pow_state(&seed, nonce);
-        keccak_p(&mut st, 12);
-        assert_eq!(st[0], u64::from_le_bytes(pow_out));
 
         // Verify 32-byte Octopus Merkle multi-opening roundtrip and tampering rejection.
         let mut rng = XofRng::from_seed([7; 32]);
