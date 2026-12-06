@@ -56,10 +56,12 @@ use std::time::{Duration, Instant};
 
 use dark_pouw::bonsai_ternary_pouw::IntWeight;
 use dark_pouw::stream_reinspire::{
-    DirectStreamSketch, KskUpload, StreamError, StreamLayerParams, StreamMaskPublic, StreamParams,
-    StreamPending, StreamQuery, StreamReject, StreamResponse, StreamSession,
+    ksk_upload_dispute58_root, DirectStreamSketch, KskUpload, StreamError, StreamLayerParams,
+    StreamMaskPublic, StreamParams, StreamPending, StreamQuery, StreamReject, StreamResponse,
+    StreamSession,
 };
 use dark_pouw::xof::{Digest, SeedSource};
+use dregg_id::ed448::Ed448SigningKey;
 use dreggference_wire::channel::OpenBondDisputeArgs;
 use dreggference_wire::col_dispute::dispute58::addq58;
 use ed25519_dalek::SigningKey;
@@ -69,11 +71,192 @@ use thiserror::Error;
 use crate::stream_dispute::{
     SignedStreamQueryAuth, SignedStreamReceipt, StreamDisputeChallenger, StreamModelCommitments,
 };
+use crate::worker_ed448::{WorkerQueryAuth, WorkerReceiptError, WorkerStreamReceipt};
+
+/// Authentication and signed-receipt scheme used between [`GrieflessStreamWorkerPool`] and its
+/// [`StreamWorker`] instances.
+///
+/// - [`L1Ed25519Auth`] (default): in-process Solana L1 `Dispute58` `Ed25519SigVerify` precompile
+///   frames (`216 B` [`SignedStreamQueryAuth`] + `296 B` [`SignedStreamReceipt`]).
+/// - [`WorkerEd448Auth`]: off-chain TCP `dark-pouw-worker` RFC 8032 Ed448 frames (`291 B`
+///   [`WorkerQueryAuth`] + `371 B` [`WorkerStreamReceipt`], `57 B` worker public key).
+pub trait StreamAuthScheme:
+    Clone + Copy + std::fmt::Debug + Default + PartialEq + Eq + Send + Sync + 'static
+{
+    type ClientSk: Send + Sync;
+    type WorkerKey: Copy + Eq + Ord + std::fmt::Debug + Send + Sync;
+    type QueryAuth: Clone + std::fmt::Debug + Send + Sync;
+    type Receipt: Clone + std::fmt::Debug + Send + Sync;
+
+    fn sign_query_auth(
+        channel: [u8; 32],
+        seq: u64,
+        query: &StreamQuery,
+        upload: &[KskUpload],
+        min_slot: u64,
+        fee: u64,
+        client_sk: &Self::ClientSk,
+    ) -> Result<Self::QueryAuth, String>;
+
+    fn auth_roots(auth: &Self::QueryAuth) -> ([u8; 32], [u8; 32]);
+
+    fn receipt_header(receipt: &Self::Receipt) -> (Self::WorkerKey, u64, u32, u32);
+
+    fn verify_receipt_against_auth(
+        receipt: &Self::Receipt,
+        auth: &Self::QueryAuth,
+        resp: &StreamResponse,
+        observed_slot: u64,
+        max_skew: u64,
+    ) -> Result<(), &'static str>;
+}
+
+/// Solana L1 `Ed25519SigVerify` precompile auth (`216 B` `QAUTH` + `296 B` `SignedStreamReceipt`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct L1Ed25519Auth;
+
+impl StreamAuthScheme for L1Ed25519Auth {
+    type ClientSk = SigningKey;
+    type WorkerKey = [u8; 32];
+    type QueryAuth = SignedStreamQueryAuth;
+    type Receipt = SignedStreamReceipt;
+
+    fn sign_query_auth(
+        channel: [u8; 32],
+        seq: u64,
+        query: &StreamQuery,
+        upload: &[KskUpload],
+        min_slot: u64,
+        fee: u64,
+        client_sk: &SigningKey,
+    ) -> Result<SignedStreamQueryAuth, String> {
+        SignedStreamQueryAuth::sign(channel, seq, query, upload, min_slot, fee, client_sk)
+    }
+
+    fn auth_roots(auth: &SignedStreamQueryAuth) -> ([u8; 32], [u8; 32]) {
+        (auth.query_root, auth.ksk_root)
+    }
+
+    fn receipt_header(receipt: &SignedStreamReceipt) -> ([u8; 32], u64, u32, u32) {
+        let r = &receipt.receipt;
+        (r.worker, r.model_id, r.matrix_idx, r.m_rows)
+    }
+
+    fn verify_receipt_against_auth(
+        receipt: &SignedStreamReceipt,
+        auth: &SignedStreamQueryAuth,
+        resp: &StreamResponse,
+        observed_slot: u64,
+        max_skew: u64,
+    ) -> Result<(), &'static str> {
+        receipt.verify_against_client_auth(auth, resp, observed_slot, max_skew)
+    }
+}
+
+/// Off-chain TCP `dark-pouw-worker` strict RFC 8032 Ed448 auth (`291 B` `WorkerQueryAuth` +
+/// `371 B` `WorkerStreamReceipt`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkerEd448Auth;
+
+impl StreamAuthScheme for WorkerEd448Auth {
+    type ClientSk = Ed448SigningKey;
+    type WorkerKey = [u8; 57];
+    type QueryAuth = WorkerQueryAuth;
+    type Receipt = WorkerStreamReceipt;
+
+    fn sign_query_auth(
+        channel: [u8; 32],
+        seq: u64,
+        query: &StreamQuery,
+        upload: &[KskUpload],
+        min_slot: u64,
+        fee: u64,
+        client_sk: &Ed448SigningKey,
+    ) -> Result<WorkerQueryAuth, String> {
+        let query_root = query
+            .dispute58_query_root()
+            .ok_or_else(|| "failed to build Dispute58 query_root".to_string())?;
+        let ksk_root = ksk_upload_dispute58_root(upload)
+            .ok_or_else(|| "failed to build Dispute58 ksk_root".to_string())?;
+        Ok(WorkerQueryAuth::sign(
+            channel, seq, query_root, ksk_root, min_slot, fee, client_sk,
+        ))
+    }
+
+    fn auth_roots(auth: &WorkerQueryAuth) -> ([u8; 32], [u8; 32]) {
+        (auth.query_root, auth.ksk_root)
+    }
+
+    fn receipt_header(receipt: &WorkerStreamReceipt) -> ([u8; 57], u64, u32, u32) {
+        (
+            receipt.worker.0,
+            receipt.model_id,
+            receipt.matrix_idx,
+            receipt.m_rows,
+        )
+    }
+
+    fn verify_receipt_against_auth(
+        receipt: &WorkerStreamReceipt,
+        auth: &WorkerQueryAuth,
+        resp: &StreamResponse,
+        observed_slot: u64,
+        max_skew: u64,
+    ) -> Result<(), &'static str> {
+        let expected_b_root = resp
+            .dispute58_b_star_root()
+            .ok_or("non-canonical or empty StreamResponse b*")?;
+        receipt
+            .verify_against_client_auth(auth, &expected_b_root, observed_slot, max_skew)
+            .map_err(|e| match e {
+                WorkerReceiptError::BadSignature => {
+                    "invalid worker Ed448 signature on WorkerStreamReceipt"
+                }
+                WorkerReceiptError::BadAuth => "invalid client Ed448 QAUTH signature",
+                WorkerReceiptError::AuthMismatch => {
+                    "WorkerStreamReceipt metadata or roots do not match client QAUTH"
+                }
+                WorkerReceiptError::DegenerateRoots => {
+                    "degenerate zero or equal y_root / b_star_root"
+                }
+                WorkerReceiptError::BStarMismatch => {
+                    "WorkerStreamReceipt b_star_root does not match StreamResponse b*"
+                }
+                WorkerReceiptError::StaleSlot => {
+                    "WorkerStreamReceipt issued_slot outside accepted window"
+                }
+                WorkerReceiptError::Envelope(_) | WorkerReceiptError::NotAReceiptCommitment => {
+                    "invalid WorkerStreamReceipt commitment"
+                }
+            })
+    }
+}
+
+/// Maps a concrete client signing key (`SigningKey` or `Ed448SigningKey`) directly to its
+/// canonical [`StreamAuthScheme`] so generic constructors infer `S` without turbofishes.
+pub trait ClientSigningKey: Send + Sync + 'static {
+    type Scheme: StreamAuthScheme<ClientSk = Self>;
+    fn into_client_sk(self) -> <Self::Scheme as StreamAuthScheme>::ClientSk;
+}
+
+impl ClientSigningKey for SigningKey {
+    type Scheme = L1Ed25519Auth;
+    fn into_client_sk(self) -> SigningKey {
+        self
+    }
+}
+
+impl ClientSigningKey for Ed448SigningKey {
+    type Scheme = WorkerEd448Auth;
+    fn into_client_sk(self) -> Ed448SigningKey {
+        self
+    }
+}
 
 /// One untrusted GPU worker: public weights only.
-pub trait StreamWorker: Send + Sync {
-    /// The Ed25519 key the worker signs receipts with (and is bonded under).
-    fn worker_key(&self) -> [u8; 32];
+pub trait StreamWorker<S: StreamAuthScheme = L1Ed25519Auth>: Send + Sync {
+    /// The public key the worker signs receipts with (and is bonded under).
+    fn worker_key(&self) -> S::WorkerKey;
     /// Accept a session's Galois-key upload so the input-independent half can be prestaged.
     fn stage(&self, session_id: u64, upload: &[KskUpload]) -> Result<(), String>;
     /// Answer one projection of a staged session with `b*` and a receipt signed over it.
@@ -81,15 +264,15 @@ pub trait StreamWorker: Send + Sync {
         &self,
         session_id: u64,
         query: &StreamQuery,
-        auth: &SignedStreamQueryAuth,
-    ) -> Result<WorkerReply, String>;
+        auth: &S::QueryAuth,
+    ) -> Result<WorkerReply<S>, String>;
     /// Forget a session. The pool calls this for every session it abandons.
     fn drop_session(&self, session_id: u64);
 }
 
-pub struct WorkerReply {
+pub struct WorkerReply<S: StreamAuthScheme = L1Ed25519Auth> {
     pub resp: StreamResponse,
-    pub receipt: SignedStreamReceipt,
+    pub receipt: S::Receipt,
 }
 
 /// Where replacement sketches come from once one retires.
@@ -186,8 +369,8 @@ pub enum AttemptOutcome {
 }
 
 #[derive(Clone, Debug)]
-pub struct AttemptRecord {
-    pub worker: [u8; 32],
+pub struct AttemptRecord<S: StreamAuthScheme = L1Ed25519Auth> {
+    pub worker: S::WorkerKey,
     pub session_id: u64,
     pub layer: u64,
     /// The `QAUTH` roots of this attempt: distinct per attempt because each uses a fresh session.
@@ -199,7 +382,7 @@ pub struct AttemptRecord {
 }
 
 #[derive(Debug, Error)]
-pub enum FailoverError {
+pub enum FailoverError<S: StreamAuthScheme = L1Ed25519Auth> {
     #[error("layer {0} is not registered with the pool")]
     UnknownLayer(u64),
     #[error("activation shape differs from the pool's rows")]
@@ -213,19 +396,19 @@ pub enum FailoverError {
     #[error("sketch supply: {0}")]
     SketchSupply(String),
     #[error("no live worker answered the projection ({} attempts)", attempts.len())]
-    NoLiveWorker { attempts: Vec<AttemptRecord> },
+    NoLiveWorker { attempts: Vec<AttemptRecord<S>> },
 }
 
 /// What the pool keeps of a rejected response: enough to open a `Dispute58` against the worker.
 #[derive(Clone)]
-pub struct SlashEvidence {
-    pub worker: [u8; 32],
+pub struct SlashEvidence<S: StreamAuthScheme = L1Ed25519Auth> {
+    pub worker: S::WorkerKey,
     pub layer: u64,
     /// The first cell whose `b*` differs from the public recomputation.
     pub row: usize,
     pub col: usize,
-    pub receipt: SignedStreamReceipt,
-    pub auth: SignedStreamQueryAuth,
+    pub receipt: S::Receipt,
+    pub auth: S::QueryAuth,
     pub query: StreamQuery,
     pub upload: Vec<KskUpload>,
     pub resp: StreamResponse,
@@ -238,14 +421,16 @@ pub struct Dispute58Bundle {
     pub open: OpenBondDisputeArgs,
 }
 
-impl SlashEvidence {
+impl<S: StreamAuthScheme> SlashEvidence<S> {
     pub fn challenger<'a>(
         &self,
         model: &'a StreamModelCommitments,
     ) -> Result<StreamDisputeChallenger<'a>, String> {
         StreamDisputeChallenger::new(model, &self.query, &self.upload, &self.resp)
     }
+}
 
+impl SlashEvidence<L1Ed25519Auth> {
     /// The `OPEN_BOND_DISPUTE` arguments for the located cell, with its `b*` opening.
     pub fn package(&self, model: &StreamModelCommitments) -> Result<Dispute58Bundle, String> {
         let chal = self.challenger(model)?;
@@ -254,12 +439,43 @@ impl SlashEvidence {
     }
 }
 
-#[derive(Default)]
-pub struct PendingSlashOutbox {
-    entries: Vec<SlashEvidence>,
+impl SlashEvidence<WorkerEd448Auth> {
+    /// Strict cryptographic admissibility check on captured Ed448 worker slash evidence:
+    /// verifies worker Ed448 signature, client Ed448 `QAUTH` signature, `(query_root, ksk_root,
+    /// b_star_root)` parity with `(query, upload, resp)`, worker key binding, and slot freshness.
+    pub fn verify_admissibility(&self, observed_slot: u64, max_skew: u64) -> Result<(), String> {
+        if self.receipt.worker.0 != self.worker {
+            return Err("WorkerStreamReceipt worker key mismatch against evidence slot".into());
+        }
+        let b_root = self
+            .resp
+            .dispute58_b_star_root()
+            .ok_or_else(|| "non-canonical or empty StreamResponse b*".to_string())?;
+        self.receipt
+            .verify_against_client_auth(&self.auth, &b_root, observed_slot, max_skew)
+            .map_err(|e| e.to_string())?;
+        let q_root = self
+            .query
+            .dispute58_query_root()
+            .ok_or_else(|| "non-canonical query residues in evidence".to_string())?;
+        if q_root != self.auth.query_root {
+            return Err("evidence query_root mismatch against signed Ed448 QAUTH".into());
+        }
+        let k_root = ksk_upload_dispute58_root(&self.upload)
+            .ok_or_else(|| "non-canonical KSK residues in evidence".to_string())?;
+        if k_root != self.auth.ksk_root {
+            return Err("evidence ksk_root mismatch against signed Ed448 QAUTH".into());
+        }
+        Ok(())
+    }
 }
 
-impl PendingSlashOutbox {
+#[derive(Default)]
+pub struct PendingSlashOutbox<S: StreamAuthScheme = L1Ed25519Auth> {
+    entries: Vec<SlashEvidence<S>>,
+}
+
+impl<S: StreamAuthScheme> PendingSlashOutbox<S> {
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -268,11 +484,11 @@ impl PendingSlashOutbox {
         self.entries.is_empty()
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &SlashEvidence> {
+    pub fn iter(&self) -> impl Iterator<Item = &SlashEvidence<S>> {
         self.entries.iter()
     }
 
-    pub fn drain(&mut self) -> Vec<SlashEvidence> {
+    pub fn drain(&mut self) -> Vec<SlashEvidence<S>> {
         std::mem::take(&mut self.entries)
     }
 }
@@ -300,10 +516,10 @@ pub struct FailoverStats {
 }
 
 /// A projection answered and verified.
-pub struct Projection {
+pub struct Projection<S: StreamAuthScheme = L1Ed25519Auth> {
     pub output: Vec<i64>,
-    pub worker: [u8; 32],
-    pub attempts: Vec<AttemptRecord>,
+    pub worker: S::WorkerKey,
+    pub attempts: Vec<AttemptRecord<S>>,
     pub elapsed: Duration,
 }
 
@@ -335,25 +551,25 @@ pub enum Verdict {
 }
 
 #[derive(Clone, Debug)]
-pub struct JudgementRecord {
-    pub worker: [u8; 32],
+pub struct JudgementRecord<S: StreamAuthScheme = L1Ed25519Auth> {
+    pub worker: S::WorkerKey,
     pub session_id: u64,
     pub layer: u64,
     pub verdict: Verdict,
 }
 
-struct PendingJudgement {
+struct PendingJudgement<S: StreamAuthScheme> {
     slot: usize,
     session_id: u64,
     layer: u64,
-    receipt: SignedStreamReceipt,
-    auth: SignedStreamQueryAuth,
+    receipt: S::Receipt,
+    auth: S::QueryAuth,
     query: StreamQuery,
     upload: Vec<KskUpload>,
     resp: StreamResponse,
 }
 
-enum LaneCmd {
+enum LaneCmd<S: StreamAuthScheme> {
     Stage {
         session_id: u64,
         upload: Vec<KskUpload>,
@@ -364,9 +580,9 @@ enum LaneCmd {
         attempt_id: usize,
         session_id: u64,
         query: Arc<StreamQuery>,
-        auth: SignedStreamQueryAuth,
+        auth: S::QueryAuth,
         done: Arc<AtomicBool>,
-        reply: mpsc::Sender<Reply>,
+        reply: mpsc::Sender<Reply<S>>,
     },
 }
 
@@ -375,21 +591,21 @@ struct AbandonedOp {
     deadline: Instant,
 }
 
-struct WorkerSlot {
-    worker: Arc<dyn StreamWorker>,
-    key: [u8; 32],
+struct WorkerSlot<S: StreamAuthScheme> {
+    worker: Arc<dyn StreamWorker<S>>,
+    key: S::WorkerKey,
     state: WorkerState,
     staged: Option<StagedSession>,
     /// Persistent single-worker dispatch channel (eliminates per-projection OS thread creation).
-    lane: Option<mpsc::Sender<LaneCmd>>,
+    lane: Option<mpsc::Sender<LaneCmd<S>>>,
     /// In-flight abandoned work (e.g. a lost hedge) still executing on this worker's lane.
     abandoned: Option<AbandonedOp>,
 }
 
-impl WorkerSlot {
-    fn ensure_lane(&mut self) -> &mpsc::Sender<LaneCmd> {
+impl<S: StreamAuthScheme> WorkerSlot<S> {
+    fn ensure_lane(&mut self) -> &mpsc::Sender<LaneCmd<S>> {
         if self.lane.is_none() {
-            let (tx, rx) = mpsc::channel::<LaneCmd>();
+            let (tx, rx) = mpsc::channel::<LaneCmd<S>>();
             let worker = Arc::clone(&self.worker);
             thread::spawn(move || {
                 while let Ok(cmd) = rx.recv() {
@@ -439,43 +655,43 @@ impl PoolLayer {
     }
 }
 
-struct Attempt {
+struct Attempt<S: StreamAuthScheme> {
     id: usize,
     slot: usize,
     staged: StagedSession,
     pending: StreamPending,
     query: Arc<StreamQuery>,
-    auth: SignedStreamQueryAuth,
+    auth: S::QueryAuth,
     done: Arc<AtomicBool>,
     launched: Instant,
     warm: bool,
 }
 
-type Reply = (usize, Result<WorkerReply, String>);
+type Reply<S> = (usize, Result<WorkerReply<S>, String>);
 
 /// Primary plus ordered standbys for one model.
-pub struct GrieflessStreamWorkerPool {
+pub struct GrieflessStreamWorkerPool<S: StreamAuthScheme = L1Ed25519Auth> {
     cfg: FailoverConfig,
-    client_sk: SigningKey,
-    workers: Vec<WorkerSlot>,
+    client_sk: S::ClientSk,
+    workers: Vec<WorkerSlot<S>>,
     /// Preference order over `workers`; demoted workers move to the back.
     order: Vec<usize>,
     layers: BTreeMap<u64, PoolLayer>,
     sketches: BTreeMap<u64, DirectStreamSketch>,
     supply: Box<dyn SketchSupply>,
-    outbox: PendingSlashOutbox,
-    judgements: VecDeque<PendingJudgement>,
+    outbox: PendingSlashOutbox<S>,
+    judgements: VecDeque<PendingJudgement<S>>,
     next_seq: u64,
     next_session: u64,
     stats: FailoverStats,
 }
 
-impl GrieflessStreamWorkerPool {
+impl<S: StreamAuthScheme> GrieflessStreamWorkerPool<S> {
     /// `workers[0]` is the primary, the rest are standbys in order.
     pub fn new(
         cfg: FailoverConfig,
-        client_sk: SigningKey,
-        workers: Vec<Arc<dyn StreamWorker>>,
+        client_sk: S::ClientSk,
+        workers: Vec<Arc<dyn StreamWorker<S>>>,
         supply: Box<dyn SketchSupply>,
     ) -> Self {
         let order = (0..workers.len()).collect();
@@ -571,11 +787,11 @@ impl GrieflessStreamWorkerPool {
         self.stats
     }
 
-    pub fn outbox(&self) -> &PendingSlashOutbox {
+    pub fn outbox(&self) -> &PendingSlashOutbox<S> {
         &self.outbox
     }
 
-    pub fn outbox_mut(&mut self) -> &mut PendingSlashOutbox {
+    pub fn outbox_mut(&mut self) -> &mut PendingSlashOutbox<S> {
         &mut self.outbox
     }
 
@@ -602,7 +818,7 @@ impl GrieflessStreamWorkerPool {
     }
 
     /// Workers in current preference order with their status.
-    pub fn roster(&self) -> Vec<([u8; 32], WorkerStatus)> {
+    pub fn roster(&self) -> Vec<(S::WorkerKey, WorkerStatus)> {
         self.order
             .iter()
             .map(|&i| {
@@ -620,14 +836,14 @@ impl GrieflessStreamWorkerPool {
     /// Judge every suspended worker: recompute each rejected response's `Y + H' ksk_b` from the
     /// public commitments, exactly as the `Dispute58` court does. A located wrong cell convicts
     /// (outbox + quarantine); a response correct in every cell exonerates the worker.
-    pub fn judge(&mut self) -> Result<Vec<JudgementRecord>, FailoverError> {
+    pub fn judge(&mut self) -> Result<Vec<JudgementRecord<S>>, FailoverError<S>> {
         Ok(self.judge_slots()?.into_iter().map(|(_, r)| r).collect())
     }
 
-    fn judge_slots(&mut self) -> Result<Vec<(usize, JudgementRecord)>, FailoverError> {
+    fn judge_slots(&mut self) -> Result<Vec<(usize, JudgementRecord<S>)>, FailoverError<S>> {
         let mut out = Vec::with_capacity(self.judgements.len());
         while let Some(j) = self.judgements.pop_front() {
-            let located_res: Result<Option<(usize, usize)>, FailoverError> = (|| {
+            let located_res: Result<Option<(usize, usize)>, FailoverError<S>> = (|| {
                 let model = self
                     .layers
                     .get_mut(&j.layer)
@@ -688,7 +904,7 @@ impl GrieflessStreamWorkerPool {
     /// Between tokens: give every live idle worker an unused staged session in parallel under
     /// `cfg.deadline`, replacing sessions that already encrypted a layer. A standby that hangs
     /// during staging is quarantined on timeout rather than blocking the pool. Returns upload bytes.
-    pub fn prepare(&mut self) -> Result<u64, FailoverError> {
+    pub fn prepare(&mut self) -> Result<u64, FailoverError<S>> {
         if self.cfg.rows == 0 {
             return Err(FailoverError::Shape);
         }
@@ -721,7 +937,7 @@ impl GrieflessStreamWorkerPool {
         let params = self.cfg.params;
         let crs = self.cfg.crs;
         let rows = self.cfg.rows;
-        let sessions: Result<Vec<(usize, StreamSession)>, FailoverError> = if need.len() == 1 {
+        let sessions: Result<Vec<(usize, StreamSession)>, FailoverError<S>> = if need.len() == 1 {
             let s = StreamSession::new(&params, &crs, rows, &SeedSource::OsEntropy)
                 .map_err(FailoverError::Session)?;
             Ok(vec![(need[0], s)])
@@ -813,7 +1029,7 @@ impl GrieflessStreamWorkerPool {
 
     /// Run one projection of `x` (`rows x k`) through `layer`, failing over until a worker's answer
     /// verifies or no live worker is left. `slot` is the chain slot the client observes.
-    pub fn project(&mut self, layer: u64, x: &[i8], slot: u64) -> Result<Projection, FailoverError> {
+    pub fn project(&mut self, layer: u64, x: &[i8], slot: u64) -> Result<Projection<S>, FailoverError<S>> {
         let started = Instant::now();
         if self.cfg.rows == 0 {
             return Err(FailoverError::Shape);
@@ -832,7 +1048,7 @@ impl GrieflessStreamWorkerPool {
         result
     }
 
-    fn cleanup_inflight(&mut self, inflight: &mut Vec<Attempt>) {
+    fn cleanup_inflight(&mut self, inflight: &mut Vec<Attempt<S>>) {
         for a in inflight.drain(..) {
             self.workers[a.slot].worker.drop_session(a.staged.id);
             if matches!(self.workers[a.slot].state, WorkerState::Live) {
@@ -850,11 +1066,11 @@ impl GrieflessStreamWorkerPool {
         x: &[i8],
         slot: u64,
         started: Instant,
-    ) -> Result<Projection, FailoverError> {
+    ) -> Result<Projection<S>, FailoverError<S>> {
         self.ensure_sketch(lp)?;
-        let (tx, rx) = mpsc::channel::<Reply>();
+        let (tx, rx) = mpsc::channel::<Reply<S>>();
         let mut tried = BTreeSet::new();
-        let mut inflight: Vec<Attempt> = Vec::new();
+        let mut inflight: Vec<Attempt<S>> = Vec::new();
         let mut records = Vec::new();
         let mut next_id = 0usize;
         loop {
@@ -978,13 +1194,14 @@ impl GrieflessStreamWorkerPool {
         })
     }
 
-    fn record(w: &WorkerSlot, a: &Attempt, layer: u64, outcome: AttemptOutcome) -> AttemptRecord {
+    fn record(w: &WorkerSlot<S>, a: &Attempt<S>, layer: u64, outcome: AttemptOutcome) -> AttemptRecord<S> {
+        let (query_root, ksk_root) = S::auth_roots(&a.auth);
         AttemptRecord {
             worker: w.key,
             session_id: a.staged.id,
             layer,
-            query_root: a.auth.query_root,
-            ksk_root: a.auth.ksk_root,
+            query_root,
+            ksk_root,
             warm: a.warm,
             outcome,
         }
@@ -993,7 +1210,7 @@ impl GrieflessStreamWorkerPool {
     /// Key generation and deadline-bounded staging of one fresh session at worker `i`. The outer
     /// error is local (the client could not draw a session); the inner one is the worker refusing
     /// or timing out on the upload.
-    fn stage_fresh(&mut self, i: usize) -> Result<Result<StagedSession, QuarantineReason>, FailoverError> {
+    fn stage_fresh(&mut self, i: usize) -> Result<Result<StagedSession, QuarantineReason>, FailoverError<S>> {
         let session = StreamSession::new(&self.cfg.params, &self.cfg.crs, self.cfg.rows, &SeedSource::OsEntropy)
             .map_err(FailoverError::Session)?;
         let id = self.next_session;
@@ -1025,12 +1242,12 @@ impl GrieflessStreamWorkerPool {
         lp: &StreamLayerParams,
         x: &[i8],
         slot: u64,
-        tx: &mpsc::Sender<Reply>,
+        tx: &mpsc::Sender<Reply<S>>,
         tried: &mut BTreeSet<usize>,
-        inflight: &mut Vec<Attempt>,
-        records: &mut Vec<AttemptRecord>,
+        inflight: &mut Vec<Attempt<S>>,
+        records: &mut Vec<AttemptRecord<S>>,
         next_id: &mut usize,
-    ) -> Result<bool, FailoverError> {
+    ) -> Result<bool, FailoverError<S>> {
         loop {
             let Some(i) = self.order.iter().copied().find(|i| {
                 !tried.contains(i)
@@ -1073,7 +1290,7 @@ impl GrieflessStreamWorkerPool {
             let (query, pending) = staged.session.encrypt(lp, x).map_err(FailoverError::Session)?;
             let seq = self.next_seq;
             self.next_seq += 1;
-            let auth = SignedStreamQueryAuth::sign(
+            let auth = S::sign_query_auth(
                 self.cfg.channel,
                 seq,
                 &query,
@@ -1083,6 +1300,7 @@ impl GrieflessStreamWorkerPool {
                 &self.client_sk,
             )
             .map_err(FailoverError::Auth)?;
+            let (query_root, ksk_root) = S::auth_roots(&auth);
             self.stats.query_bytes += query.wire_bytes() as u64;
             let id = *next_id;
             *next_id += 1;
@@ -1094,7 +1312,7 @@ impl GrieflessStreamWorkerPool {
                     attempt_id: id,
                     session_id: staged.id,
                     query: Arc::clone(&query),
-                    auth,
+                    auth: auth.clone(),
                     done: Arc::clone(&done),
                     reply: tx.clone(),
                 })
@@ -1106,8 +1324,8 @@ impl GrieflessStreamWorkerPool {
                     worker: self.workers[i].key,
                     session_id: staged.id,
                     layer: lp.layer,
-                    query_root: auth.query_root,
-                    ksk_root: auth.ksk_root,
+                    query_root,
+                    ksk_root,
                     warm,
                     outcome: AttemptOutcome::Quarantined(reason),
                 });
@@ -1123,10 +1341,10 @@ impl GrieflessStreamWorkerPool {
     fn settle(
         &mut self,
         lp: &StreamLayerParams,
-        a: Attempt,
-        result: Result<WorkerReply, String>,
+        a: Attempt<S>,
+        result: Result<WorkerReply<S>, String>,
         slot: u64,
-    ) -> Result<(AttemptRecord, Option<Vec<i64>>), FailoverError> {
+    ) -> Result<(AttemptRecord<S>, Option<Vec<i64>>), FailoverError<S>> {
         let key = self.workers[a.slot].key;
         let reply = match result {
             Ok(r) => r,
@@ -1138,11 +1356,11 @@ impl GrieflessStreamWorkerPool {
         {
             return Ok((self.fail(lp, a, QuarantineReason::Malformed(StreamReject::Shape)), None));
         }
-        let r = &reply.receipt.receipt;
-        if r.worker != key
-            || r.model_id != self.cfg.model_id
-            || u64::from(r.matrix_idx) != lp.layer
-            || u64::from(r.m_rows) != a.query.rows as u64
+        let (r_worker, r_model_id, r_matrix_idx, r_m_rows) = S::receipt_header(&reply.receipt);
+        if r_worker != key
+            || r_model_id != self.cfg.model_id
+            || u64::from(r_matrix_idx) != lp.layer
+            || u64::from(r_m_rows) != a.query.rows as u64
         {
             return Ok((
                 self.fail(
@@ -1153,7 +1371,7 @@ impl GrieflessStreamWorkerPool {
                 None,
             ));
         }
-        if let Err(e) = reply.receipt.verify_against_client_auth(&a.auth, &reply.resp, slot, self.cfg.max_skew) {
+        if let Err(e) = S::verify_receipt_against_auth(&reply.receipt, &a.auth, &reply.resp, slot, self.cfg.max_skew) {
             return Ok((self.fail(lp, a, QuarantineReason::ReceiptRejected(e)), None));
         }
         let before_reads = a.staged.session.sk_reads();
@@ -1164,6 +1382,7 @@ impl GrieflessStreamWorkerPool {
         };
         let reads_delta = a.staged.session.sk_reads() - before_reads;
         let Attempt { mut staged, query, auth, warm, slot: wslot, .. } = a;
+        let (query_root, ksk_root) = S::auth_roots(&auth);
         match verdict {
             Ok(output) => {
                 self.stats.sk_reads += reads_delta;
@@ -1172,8 +1391,8 @@ impl GrieflessStreamWorkerPool {
                     worker: key,
                     session_id: staged.id,
                     layer: lp.layer,
-                    query_root: auth.query_root,
-                    ksk_root: auth.ksk_root,
+                    query_root,
+                    ksk_root,
                     warm,
                     outcome: AttemptOutcome::Served,
                 };
@@ -1193,8 +1412,8 @@ impl GrieflessStreamWorkerPool {
                     worker: key,
                     session_id: staged.id,
                     layer: lp.layer,
-                    query_root: auth.query_root,
-                    ksk_root: auth.ksk_root,
+                    query_root,
+                    ksk_root,
                     warm,
                     outcome: AttemptOutcome::AwaitingJudgement,
                 };
@@ -1222,8 +1441,8 @@ impl GrieflessStreamWorkerPool {
                     worker: key,
                     session_id: staged.id,
                     layer: lp.layer,
-                    query_root: auth.query_root,
-                    ksk_root: auth.ksk_root,
+                    query_root,
+                    ksk_root,
                     warm,
                     outcome: AttemptOutcome::Quarantined(reason),
                 };
@@ -1232,13 +1451,13 @@ impl GrieflessStreamWorkerPool {
         }
     }
 
-    fn fail(&mut self, lp: &StreamLayerParams, a: Attempt, reason: QuarantineReason) -> AttemptRecord {
+    fn fail(&mut self, lp: &StreamLayerParams, a: Attempt<S>, reason: QuarantineReason) -> AttemptRecord<S> {
         self.workers[a.slot].worker.drop_session(a.staged.id);
         self.quarantine(a.slot, reason.clone());
         Self::record(&self.workers[a.slot], &a, lp.layer, AttemptOutcome::Quarantined(reason))
     }
 
-    fn ensure_sketch(&mut self, lp: &StreamLayerParams) -> Result<(), FailoverError> {
+    fn ensure_sketch(&mut self, lp: &StreamLayerParams) -> Result<(), FailoverError<S>> {
         if self.sketches.get(&lp.layer).is_some_and(|s| !s.is_retired()) {
             return Ok(());
         }

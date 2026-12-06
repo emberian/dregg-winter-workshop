@@ -363,6 +363,67 @@ pub fn produce_signed_stream_receipt(
     Ok((signed, defense))
 }
 
+/// Produce an off-chain Ed448 [`crate::worker_ed448::WorkerStreamReceipt`] (`371 B`) and matching
+/// [`StreamWorkerDefense`] over canonical 58-bit `(query_root, ksk_root, y_root, b_star_root)`
+/// Merkle trees (mirroring `dark-pouw/dark-pouw-worker.cpp`).
+#[allow(clippy::too_many_arguments)]
+pub fn produce_worker_ed448_stream_receipt(
+    channel: [u8; 32],
+    model_id: u64,
+    matrix_idx: u32,
+    seq: u64,
+    issued_slot: u64,
+    fee: u64,
+    query: &StreamQuery,
+    upload: &[KskUpload],
+    resp: &StreamResponse,
+    y_row_major: &[u64],
+    worker_sk: &dregg_id::ed448::Ed448SigningKey,
+) -> Result<(crate::worker_ed448::WorkerStreamReceipt, StreamWorkerDefense), String> {
+    if query.rows == 0
+        || query.rows != upload.len()
+        || query.rows != resp.rows
+        || y_row_major.len() != resp.rows * resp.n_cols
+    {
+        return Err("WorkerStreamReceipt shape mismatch".into());
+    }
+    let query_root = query
+        .dispute58_query_root()
+        .ok_or_else(|| "non-canonical query residues".to_string())?;
+    let ksk_root = ksk_upload_dispute58_root(upload)
+        .ok_or_else(|| "non-canonical KSK residues".to_string())?;
+    let y_tree = build_y58_tree(y_row_major)
+        .ok_or_else(|| "non-canonical Y residues".to_string())?;
+    let b_star_tree = build_b58_tree(&resp.b_star)
+        .ok_or_else(|| "non-canonical b* residues".to_string())?;
+    let signed = crate::worker_ed448::WorkerStreamReceipt {
+        channel,
+        worker: worker_sk.verifying_key(),
+        model_id,
+        matrix_idx,
+        m_rows: query.rows as u32,
+        seq,
+        issued_slot,
+        query_root,
+        ksk_root,
+        y_root: y_tree.root(),
+        b_star_root: b_star_tree.root(),
+        fee,
+        signature: dregg_id::ed448::Ed448Signature([0u8; dregg_id::ed448::SIGNATURE_LEN]),
+    }
+    .sign(worker_sk);
+    let defense = StreamWorkerDefense {
+        m_rows: query.rows,
+        dim_k: query.k,
+        dim_n: resp.n_cols,
+        query_b: query.b.clone(),
+        ksk_rows: upload.iter().map(KskUpload::flatten_gadget_major).collect(),
+        y_row_major: y_row_major.to_vec(),
+        y_tree,
+    };
+    Ok((signed, defense))
+}
+
 /// Convenience wrapper taking a `ScanRecord` directly from `StreamServerLayer::respond` /
 /// `StreamReinsPireServer::respond`.
 #[allow(clippy::too_many_arguments)]
@@ -874,6 +935,107 @@ impl<'a> StreamDisputeChallenger<'a> {
         if open_bond_ix.accounts[5].pubkey != expected_bond_pda {
             return Err("ix_open_bond_dispute PDA mismatch against dispute58_program_pda".into());
         }
+        self.run_dispute58_court_rounds(
+            receipt_digest,
+            worker_addr,
+            evidence.receipt.receipt.query_root,
+            evidence.receipt.receipt.ksk_root,
+            evidence.receipt.receipt.y_root,
+            evidence.receipt.receipt.b_star_root,
+            evidence.worker_defense.as_ref(),
+            court_id,
+            challenger,
+            start_slot,
+            strategy,
+            row_t,
+            col_j,
+            force_case,
+        )
+    }
+
+    /// Drive an off-chain Ed448 [`crate::worker_ed448::WorkerStreamReceipt`] +
+    /// [`crate::worker_ed448::WorkerQueryAuth`] bundle through the 2-round `(Coarse, Fine)`
+    /// `Dispute58` court processor, attributing the worker via
+    /// `OperatorId::derive(&receipt.worker, &pq_root)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn drive_worker_ed448_dispute58_court(
+        &self,
+        receipt: &crate::worker_ed448::WorkerStreamReceipt,
+        auth: &crate::worker_ed448::WorkerQueryAuth,
+        pq_root: [u8; 32],
+        worker_defense: Option<&StreamWorkerDefense>,
+        court_id: Address,
+        challenger: Address,
+        start_slot: u64,
+        observed_slot: u64,
+        max_slot_skew: u64,
+        strategy: WorkerCourtStrategy,
+        explicit_cell: Option<(usize, usize)>,
+        force_case: Option<CaseKind>,
+    ) -> Result<Dispute58CourtOutcome, String> {
+        let expected_b_root = self.b_star_tree.root();
+        receipt
+            .verify_against_client_auth(auth, &expected_b_root, observed_slot, max_slot_skew)
+            .map_err(|e| e.to_string())?;
+        if self.q_tree.root() != auth.query_root {
+            return Err("evidence query_root mismatch against signed Ed448 QAUTH".into());
+        }
+        if self.ksk_top_tree.root() != auth.ksk_root {
+            return Err("evidence ksk_root mismatch against signed Ed448 QAUTH".into());
+        }
+        if receipt.m_rows as usize != self.m_rows {
+            return Err("WorkerStreamReceipt m_rows mismatch against challenger".into());
+        }
+        let (row_t, col_j) = match explicit_cell {
+            Some(c) => c,
+            None => self
+                .locate_bad_cell()
+                .ok_or_else(|| "no disagreeing (row, col) cell found in StreamResponse".to_string())?,
+        };
+        if row_t >= self.m_rows || col_j >= self.model.dim_n {
+            return Err(format!(
+                "disputed cell ({row_t}, {col_j}) out of bounds for {}x{}",
+                self.m_rows, self.model.dim_n
+            ));
+        }
+        let op_id = dregg_id::node::OperatorId::derive(&receipt.worker, &pq_root);
+        let worker_addr = Address::new_from_array(op_id.0);
+        self.run_dispute58_court_rounds(
+            receipt.digest(),
+            worker_addr,
+            receipt.query_root,
+            receipt.ksk_root,
+            receipt.y_root,
+            receipt.b_star_root,
+            worker_defense,
+            court_id,
+            challenger,
+            start_slot,
+            strategy,
+            row_t,
+            col_j,
+            force_case,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_dispute58_court_rounds(
+        &self,
+        receipt_digest: [u8; 32],
+        worker_addr: Address,
+        query_root: [u8; 32],
+        ksk_root: [u8; 32],
+        y_root: [u8; 32],
+        b_star_root: [u8; 32],
+        worker_defense: Option<&StreamWorkerDefense>,
+        court_id: Address,
+        challenger: Address,
+        start_slot: u64,
+        strategy: WorkerCourtStrategy,
+        row_t: usize,
+        col_j: usize,
+        force_case: Option<CaseKind>,
+    ) -> Result<Dispute58CourtOutcome, String> {
         let (expected_pda, _) = dispute58_pda(&court_id, &worker_addr, &receipt_digest);
 
         // 4. Open Dispute58 PDA via canonical `ix_d58_open_dispute` (`has_b_star = 1`).
@@ -889,10 +1051,10 @@ impl<'a> StreamDisputeChallenger<'a> {
                 worker: worker_addr,
                 w_matrix_root: self.model.w_mat_root(),
                 h_matrix_root: self.model.h_mat_root(),
-                query_root: evidence.receipt.receipt.query_root,
-                ksk_root: evidence.receipt.receipt.ksk_root,
-                y_root: evidence.receipt.receipt.y_root,
-                b_star_root: evidence.receipt.receipt.b_star_root,
+                query_root,
+                ksk_root,
+                y_root,
+                b_star_root,
                 m_rows: self.m_rows as u32,
                 dim_k: self.model.dim_k as u32,
                 dim_n: self.model.dim_n as u32,
@@ -950,7 +1112,7 @@ impl<'a> StreamDisputeChallenger<'a> {
         };
 
         // 5. Round 1 (`OP_WORKER_OPEN_Y`, or slash via timeout if worker withholds Y).
-        let Some(defense) = evidence.worker_defense.as_ref() else {
+        let Some(defense) = worker_defense else {
             proc.advance_slot(ROUND_TIMEOUT_SLOTS + 1);
             let to_ix = ix_d58_claim_timeout(&court_id, &expected_pda, &challenger);
             proc.execute(&to_ix, &challenger)
