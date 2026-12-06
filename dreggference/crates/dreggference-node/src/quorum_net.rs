@@ -9,14 +9,15 @@
 //!
 //! # Session
 //!
-//! 1. `HELLO(nonce)` -> the shard's fresh X25519, ML-KEM-768 and Ed25519 keys followed by its
-//!    vendor-native evidence ([`Evidence`]) over `nonce || SHA-256(QUOTE_DOMAIN || binding)`, where
-//!    the binding ([`shard_binding`]) hashes all three keys. Every shard is contacted in parallel.
+//! 1. `HELLO(nonce)` -> the shard's fresh X448 and ML-KEM-768 keys, its operator's staked Ed448
+//!    key, `pq_root` and epoch, followed by its vendor-native evidence ([`Evidence`]) over
+//!    `nonce || SHA-256(QUOTE_DOMAIN || binding)`, where the binding ([`shard_binding`]) hashes the
+//!    keys and the `OperatorId` they derive. Every shard is contacted in parallel.
 //! 2. The client runs every piece of evidence through [`tee_verify_core`] against its pinned
 //!    [`TrustAnchors`], the measurement allowlist and the vendor floor. A shard that is silent or
 //!    refused is left out; the client goes on only if at least `t + 1 + 2e` shards attested and
 //!    the configured diversity caps hold, and nothing but `HELLO` reaches any shard before that.
-//! 3. `KEX(x25519 pk, ML-KEM ciphertext)`. All later frames are ChaCha20-Poly1305 sealed under
+//! 3. `KEX(X448 pk, ML-KEM ciphertext)`. All later frames are ChaCha20-Poly1305 sealed under
 //!    keys derived from both shared secrets and the transcript, which covers the evidence.
 //! 4. `PROVISION` (a share and its evaluation point), `CERTIFY` (the signed dealing check),
 //!    `LOAD_MASK`, `ENCRYPT_MASK`, `UNMASK`, `SKETCH`, `DROP_SESSION`.
@@ -24,9 +25,9 @@
 //! Each shard has one connection and one worker thread with a FIFO queue, so its requests stay in
 //! order however slow it is. A round goes to every live shard and returns at the fastest
 //! `t + 1 + 2e` signed replies; a straggler finishes in the background, and a shard that misses its
-//! own deadline is dropped by its worker without holding up any round. Computed replies carry an
-//! Ed25519 signature over [`ReplyHeader`], so a liar is convicted by a [`ShardBlameReceipt`] any
-//! third party can check, not just by this client.
+//! own deadline is dropped by its worker without holding up any round. Computed replies carry the
+//! operator's Ed448 signature over [`ReplyHeader`], so a liar is convicted by a
+//! [`ShardBlameReceipt`] any third party can check, and slashed through its fraud envelope.
 //!
 //! A daemon takes its evidence from an [`EvidenceSource`]. In testing/dev builds compiled with
 //! `--features insecure-synthetic-pki`, `PkiEvidenceSource` signs synthetic structures with a
@@ -50,7 +51,10 @@ use dark_pouw::stream_reinspire::{
     STREAM_SKETCH_TAU,
 };
 use dark_pouw::xof::{ds, Digest, Ts};
-use ed25519_dalek::{Signer, SigningKey};
+use dregg_id::ed448::{Ed448Signature, Ed448SigningKey, Ed448VerifyingKey, PUBLIC_KEY_LEN, SIGNATURE_LEN};
+use dregg_id::mlkem768::{self, MlKem768DecapsKey, CT_BYTES as MLKEM_CT, EK_BYTES as MLKEM_EK};
+use dregg_id::node::OperatorId;
+use dregg_id::x448::{X448Public, X448Secret, X448_LEN};
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
@@ -58,11 +62,11 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::binwire::{DrgBinFrame, FRAME_HEADER_LEN};
 use crate::enclave_quorum::{
-    alpha, certify_body, certify_values, check_diversity, deal_config_digest, decode_robust, lift_ternary,
+    alpha, certify_body, certify_values, check_diversity, deal_config_digest, decode_robust, encode_evidence, lift_ternary,
     mask_poly_digest, pad_len, parse_certify_body, payload_root, reply_mask, request_digest, sha384, shamir_split,
     shard_binding, shard_report_data, shard_sketch_images, sketch_image_len, stream_q_bits, tau_minus_one, uniform_q,
     AttestedSigner, BlamePoint, QuorumConfig, QuorumError, QuorumPolicy, QuorumSketch, ReplyHeader, ShardBlameReceipt,
-    ShardDomain, ShardQuote, CERTIFY_PROBES, MAX_SHARDS, MERKLE_LEAF, OP_CERTIFY, RING_N,
+    ShardDomain, ShardQuote, CERTIFY_PROBES, MAX_EVIDENCE_PART, MAX_SHARDS, MERKLE_LEAF, OP_CERTIFY, RING_N,
 };
 use crate::inference::stream_mask_digest;
 use crate::ntt_q;
@@ -108,16 +112,14 @@ const MAX_SHARD_CONNS: usize = 64;
 const MAX_SHARD_QUEUE: usize = 64;
 /// Tight server-side deadline across magic + HELLO + KEX before raising the post-auth idle timeout.
 const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(20);
-const MLKEM_EK: usize = 1184;
-const MLKEM_CT: usize = 1088;
-/// The largest evidence part accepted on the wire. Real documents and quotes are a few KiB.
-const MAX_EVIDENCE_PART: usize = 64 * 1024;
+/// `x448_pk || mlkem_ek || ed448_pk || pq_root || epoch` in front of a `HELLO` reply's evidence.
+const HELLO_KEYS_LEN: usize = X448_LEN + MLKEM_EK + PUBLIC_KEY_LEN + 32 + 8;
 /// Tight upper bound on an unauthenticated `HELLO` reply (keys + vendor tag + up to 4 evidence parts).
-const MAX_HELLO_REPLY_LEN: usize = 32 + MLKEM_EK + 32 + 1 + 4 * (4 + MAX_EVIDENCE_PART);
+const MAX_HELLO_REPLY_LEN: usize = HELLO_KEYS_LEN + 1 + 4 * (4 + MAX_EVIDENCE_PART);
 /// Exact sealed size of the 2-byte `"ok"` `KEX` confirmation frame.
 const MAX_KEX_REPLY_LEN: usize = 2 + libcrux_chacha20poly1305::TAG_LEN;
 /// `signature || payload root` in front of every computed reply.
-const SIGNED_PREFIX: usize = 64 + 32;
+const SIGNED_PREFIX: usize = SIGNATURE_LEN + 32;
 
 #[derive(Debug, Error)]
 pub enum QuorumNetError {
@@ -149,45 +151,12 @@ fn unix_now() -> i64 {
 // Evidence on the wire
 // ---------------------------------------------------------------------------------------------
 
-/// The vendor tag, then each part with a little-endian `u32` length.
-fn encode_evidence(e: &Evidence, out: &mut Vec<u8>) {
-    let part = |out: &mut Vec<u8>, b: &[u8]| {
-        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
-        out.extend_from_slice(b);
-    };
-    match e {
-        Evidence::Nitro(doc) => {
-            out.push(TeeVendor::AwsNitro as u8);
-            part(out, doc);
-        }
-        Evidence::SevSnp { report, vcek, ask, ark } => {
-            out.push(TeeVendor::AmdSevSnp as u8);
-            for p in [report, vcek, ask, ark] {
-                part(out, p);
-            }
-        }
-        Evidence::Tdx(q) => {
-            out.push(TeeVendor::IntelTdx as u8);
-            part(out, q);
-        }
-    }
-}
-
-fn take_part(src: &mut &[u8]) -> Result<Vec<u8>, QuorumNetError> {
-    let n = take_u32(src)? as usize;
-    if n > MAX_EVIDENCE_PART {
-        return Err(protocol("evidence part too large"));
-    }
-    Ok(take(src, n)?.to_vec())
-}
-
+/// [`crate::enclave_quorum`]'s evidence codec over a protocol cursor.
 fn decode_evidence(src: &mut &[u8]) -> Result<Evidence, QuorumNetError> {
-    Ok(match take(src, 1)?[0] {
-        1 => Evidence::SevSnp { report: take_part(src)?, vcek: take_part(src)?, ask: take_part(src)?, ark: take_part(src)? },
-        2 => Evidence::Tdx(take_part(src)?),
-        3 => Evidence::Nitro(take_part(src)?),
-        _ => return Err(protocol("unknown vendor tag")),
-    })
+    let mut c = crate::enclave_quorum::Cursor(src);
+    let e = crate::enclave_quorum::decode_evidence(&mut c).ok_or_else(|| protocol("malformed evidence"))?;
+    *src = c.0;
+    Ok(e)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -329,7 +298,7 @@ impl Sealer {
 }
 
 /// `(client-to-shard, shard-to-client)` keys.
-fn session_keys(x_ss: &[u8; 32], kem_ss: &[u8], transcript: &[u8; 32]) -> (Sealer, Sealer) {
+fn session_keys(x_ss: &[u8; X448_LEN], kem_ss: &[u8], transcript: &[u8; 32]) -> (Sealer, Sealer) {
     let mut ikm = Zeroizing::new(x_ss.to_vec());
     ikm.extend_from_slice(kem_ss);
     let prk = Zeroizing::new(hmac(transcript, &[&ikm]));
@@ -351,18 +320,8 @@ fn random<const N: usize>() -> [u8; N] {
     b
 }
 
-fn x25519_keypair() -> (Zeroizing<[u8; 32]>, [u8; 32]) {
-    let mut sk = Zeroizing::new(random::<32>());
-    libcrux_curve25519::clamp(&mut sk);
-    let mut pk = [0u8; 32];
-    libcrux_curve25519::secret_to_public(&mut pk, &sk);
-    (sk, pk)
-}
-
-fn x25519(pk: &[u8; 32], sk: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, QuorumNetError> {
-    let mut out = Zeroizing::new([0u8; 32]);
-    libcrux_curve25519::ecdh(&mut out, pk, sk).map_err(|_| protocol("low-order X25519 point"))?;
-    Ok(out)
+fn x448(sk: &X448Secret, pk: &X448Public) -> Result<Zeroizing<[u8; X448_LEN]>, QuorumNetError> {
+    sk.diffie_hellman(pk).map(Zeroizing::new).map_err(|_| protocol("low-order X448 point"))
 }
 
 fn read_frame_limited_opt(r: &mut impl Read, max_payload: usize) -> Result<Option<DrgBinFrame>, QuorumNetError> {
@@ -427,9 +386,36 @@ fn pack_q(vals: &[u64]) -> Vec<u8> {
 // Shard daemon
 // ---------------------------------------------------------------------------------------------
 
-/// What one shard daemon needs: its evidence. It takes no weights.
+/// The bonded operator a shard daemon answers as: its staked Ed448 key, the `pq_root` its
+/// [`OperatorId`] is derived with, and the staking epoch it signs under. Every computed reply is
+/// signed with this key, so a lying shard's reply slashes this operator.
+pub struct ShardOperator {
+    key: Ed448SigningKey,
+    sig_pk: Ed448VerifyingKey,
+    pq_root: [u8; 32],
+    epoch: u64,
+    operator: OperatorId,
+}
+
+impl ShardOperator {
+    pub fn new(key: Ed448SigningKey, pq_root: [u8; 32], epoch: u64) -> Self {
+        let sig_pk = key.verifying_key();
+        Self { operator: OperatorId::derive(&sig_pk, &pq_root), key, sig_pk, pq_root, epoch }
+    }
+
+    pub fn operator_id(&self) -> OperatorId {
+        self.operator
+    }
+
+    pub fn verifying_key(&self) -> Ed448VerifyingKey {
+        self.sig_pk
+    }
+}
+
+/// What one shard daemon needs: its evidence and its operator identity. It takes no weights.
 pub struct ShardConfig {
     pub evidence: Box<dyn EvidenceSource>,
+    pub operator: ShardOperator,
 }
 
 /// What a daemon has done. [`ShardStats::bytes_after_hello`] is everything a client sent after
@@ -505,18 +491,18 @@ pub enum ShardFault {
     Crash,
 }
 
-struct ShardConnState {
+struct ShardConnState<'a> {
     nonce: [u8; 32],
-    key: SigningKey,
+    operator: &'a ShardOperator,
     last_round: u32,
     masks: BTreeMap<[u8; 32], MaskNtt>,
     sessions: BTreeMap<u32, HeldShare>,
 }
 
-impl ShardConnState {
-    fn new(nonce: [u8; 32], key: SigningKey) -> Self {
+impl<'a> ShardConnState<'a> {
+    fn new(nonce: [u8; 32], operator: &'a ShardOperator) -> Self {
         // Rounds 0 and 1 are reserved for HELLO and KEX; sealed requests start at round >= 2.
-        Self { nonce, key, last_round: 1, masks: BTreeMap::new(), sessions: BTreeMap::new() }
+        Self { nonce, operator, last_round: 1, masks: BTreeMap::new(), sessions: BTreeMap::new() }
     }
 
     fn session(&self, id: u32) -> Result<&HeldShare, QuorumNetError> {
@@ -556,12 +542,13 @@ impl ShardConnState {
             count: values.len() as u64,
             payload_root: root,
         };
-        let mut sig = self.key.sign(&header.message()).to_bytes();
+        let op = self.operator;
+        let mut sig = header.sign(&op.key, op.epoch, &op.operator);
         if fault == ShardFault::BadSignature {
-            sig[0] ^= 1;
+            sig.0[0] ^= 1;
         }
         let mut out = Vec::with_capacity(SIGNED_PREFIX + values.len() * 8);
-        out.extend_from_slice(&sig);
+        out.extend_from_slice(sig.as_bytes());
         out.extend_from_slice(&root);
         out.extend_from_slice(&pack_q(&values));
         out
@@ -806,38 +793,36 @@ fn serve_shard_connection(rt: &ShardRuntime, stream: TcpStream, stats: &ShardSta
         return Err(protocol("expected HELLO"));
     }
     let nonce: [u8; 32] = hello.payload[..].try_into().expect("32");
-    let (x_sk, x_pk) = x25519_keypair();
-    let kem = libcrux_ml_kem::mlkem768::generate_key_pair(random::<64>());
-    let key = SigningKey::from_bytes(&Zeroizing::new(random::<32>()));
-    let sig_pk = key.verifying_key().to_bytes();
-    let ek_digest: [u8; 32] = Sha256::digest(kem.pk()).into();
-    let evidence = cfg
-        .evidence
-        .attest(shard_report_data(&nonce, &shard_binding(&x_pk, &ek_digest, &sig_pk)), unix_now())
-        .map_err(QuorumNetError::Evidence)?;
-    let mut reply = Vec::with_capacity(32 + MLKEM_EK + 32 + 1 + 8 + 1184);
-    reply.extend_from_slice(&x_pk);
-    reply.extend_from_slice(kem.pk());
-    reply.extend_from_slice(&sig_pk);
+    let x_sk = X448Secret::generate();
+    let x_pk = x_sk.public_key();
+    let kem = MlKem768DecapsKey::generate();
+    let op = &cfg.operator;
+    let binding = shard_binding(&op.operator, op.epoch, &x_pk, &kem.encapsulation_key_hash(), &op.sig_pk);
+    let evidence =
+        cfg.evidence.attest(shard_report_data(&nonce, &binding), unix_now()).map_err(QuorumNetError::Evidence)?;
+    let mut reply = Vec::with_capacity(HELLO_KEYS_LEN + 1 + 8 + 1184);
+    reply.extend_from_slice(x_pk.as_bytes());
+    reply.extend_from_slice(kem.encapsulation_key());
+    reply.extend_from_slice(op.sig_pk.as_bytes());
+    reply.extend_from_slice(&op.pq_root);
+    reply.extend_from_slice(&op.epoch.to_le_bytes());
     encode_evidence(&evidence, &mut reply);
     DrgBinFrame::response(hello.stream_id, OP_HELLO, 0, 0, reply.clone()).write_to(&mut writer)?;
 
     let Some(kex) = read_frame_limited_opt(
         &mut DeadlineRead { inner: &mut reader, deadline: handshake_deadline },
-        32 + MLKEM_CT,
+        X448_LEN + MLKEM_CT,
     )? else {
         return Ok(()); // the client refused the evidence
     };
     stats.bytes_after_hello.fetch_add((FRAME_HEADER_LEN + kex.payload.len()) as u64, Ordering::Relaxed);
-    if kex.op != OP_KEX || kex.payload.len() != 32 + MLKEM_CT {
+    if kex.op != OP_KEX || kex.payload.len() != X448_LEN + MLKEM_CT {
         return Err(protocol("expected KEX"));
     }
-    let client_pk: [u8; 32] = kex.payload[..32].try_into().expect("32");
-    let ct = libcrux_ml_kem::mlkem768::MlKem768Ciphertext::from(
-        <[u8; MLKEM_CT]>::try_from(&kex.payload[32..]).expect("ct"),
-    );
-    let x_ss = x25519(&client_pk, &x_sk)?;
-    let kem_ss = Zeroizing::new(libcrux_ml_kem::mlkem768::decapsulate(kem.private_key(), &ct));
+    let client_pk = X448Public(kex.payload[..X448_LEN].try_into().expect("56"));
+    let ct: [u8; MLKEM_CT] = kex.payload[X448_LEN..].try_into().expect("ct");
+    let x_ss = x448(&x_sk, &client_pk)?;
+    let kem_ss = Zeroizing::new(kem.decapsulate(&ct).map_err(|_| protocol("bad ML-KEM ciphertext"))?);
     let (mut rx, mut tx) = session_keys(&x_ss, &*kem_ss, &transcript(&reply, &kex.payload));
     tx.seal(kex.stream_id, OP_KEX | OP_REPLY, b"ok")?.write_to(&mut writer)?;
 
@@ -852,7 +837,7 @@ fn serve_shard_connection(rt: &ShardRuntime, stream: TcpStream, stats: &ShardSta
         Ok(f)
     };
 
-    let mut state = ShardConnState::new(nonce, key);
+    let mut state = ShardConnState::new(nonce, &cfg.operator);
     while let Some(frame) = read_after_hello(&mut reader)? {
         let body = rx.open(&frame)?;
         if frame.op != OP_PROVISION {
@@ -873,6 +858,7 @@ fn serve_shard_connection(rt: &ShardRuntime, stream: TcpStream, stats: &ShardSta
 
 pub struct ShardServer {
     addr: SocketAddr,
+    operator: OperatorId,
     stop: Arc<AtomicBool>,
     stats: Arc<ShardStats>,
     handle: Option<JoinHandle<()>>,
@@ -902,6 +888,7 @@ impl ShardServer {
         let addr = listener.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(ShardStats::default());
+        let operator = cfg.operator.operator;
         let rt = Arc::new(ShardRuntime { cfg, sketch_layers, fault });
         let (stop2, stats2) = (stop.clone(), stats.clone());
         let active = Arc::new(AtomicUsize::new(0));
@@ -934,11 +921,16 @@ impl ShardServer {
                 }
             }
         });
-        Ok(Self { addr, stop, stats, handle: Some(handle) })
+        Ok(Self { addr, operator, stop, stats, handle: Some(handle) })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// The staked operator this daemon signs as.
+    pub fn operator_id(&self) -> OperatorId {
+        self.operator
     }
 
     pub fn stats(&self) -> Arc<ShardStats> {
@@ -1037,9 +1029,11 @@ impl ShardConn {
 struct Hello {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
-    x_pk: [u8; 32],
+    x_pk: X448Public,
     ek: [u8; MLKEM_EK],
-    sig_pk: [u8; 32],
+    sig_pk: Ed448VerifyingKey,
+    pq_root: [u8; 32],
+    epoch: u64,
     evidence: Evidence,
     reply: Vec<u8>,
 }
@@ -1056,29 +1050,38 @@ impl Hello {
         let mut reader = BufReader::new(stream);
         DrgBinFrame { stream_id: 0, op: OP_HELLO, flags: 0, matrix_idx: 0, payload: nonce.to_vec() }.write_to(&mut writer)?;
         let reply = read_frame_limited(&mut DeadlineRead { inner: &mut reader, deadline }, MAX_HELLO_REPLY_LEN)?;
-        if reply.op != (OP_HELLO | OP_REPLY) || reply.payload.len() < 32 + MLKEM_EK + 32 + 1 {
+        if reply.op != (OP_HELLO | OP_REPLY) || reply.payload.len() < HELLO_KEYS_LEN + 1 {
             return Err(protocol(format!("{addr}: malformed quote reply")));
         }
         let mut b = &reply.payload[..];
-        let x_pk: [u8; 32] = take(&mut b, 32)?.try_into().expect("32");
+        let x_pk = X448Public(take(&mut b, X448_LEN)?.try_into().expect("56"));
         let ek: [u8; MLKEM_EK] = take(&mut b, MLKEM_EK)?.try_into().expect("ek");
-        let sig_pk: [u8; 32] = take(&mut b, 32)?.try_into().expect("32");
+        let sig_pk = Ed448VerifyingKey::from_bytes(take(&mut b, PUBLIC_KEY_LEN)?.try_into().expect("57"))
+            .map_err(|_| protocol(format!("{addr}: non-canonical Ed448 operator key")))?;
+        let pq_root: [u8; 32] = take(&mut b, 32)?.try_into().expect("32");
+        let epoch = u64::from_le_bytes(take(&mut b, 8)?.try_into().expect("8"));
         let evidence = decode_evidence(&mut b)?;
         if !b.is_empty() {
             return Err(protocol(format!("{addr}: trailing bytes after the evidence")));
         }
-        Ok(Self { reader, writer, x_pk, ek, sig_pk, evidence, reply: reply.payload })
+        Ok(Self { reader, writer, x_pk, ek, sig_pk, pq_root, epoch, evidence, reply: reply.payload })
     }
 
+    /// The attested identity this `HELLO` claims: the operator is derived here from the key and
+    /// `pq_root`, never taken from the wire, and the quote must bind it.
     fn signer(&self) -> AttestedSigner {
-        let mlkem_ek_digest: [u8; 32] = Sha256::digest(self.ek).into();
+        let operator = OperatorId::derive(&self.sig_pk, &self.pq_root);
+        let mlkem_ek_hash = *blake3::hash(&self.ek).as_bytes();
         AttestedSigner {
             quote: ShardQuote {
-                ephemeral_shard_pubkey: shard_binding(&self.x_pk, &mlkem_ek_digest, &self.sig_pk),
+                ephemeral_shard_pubkey: shard_binding(&operator, self.epoch, &self.x_pk, &mlkem_ek_hash, &self.sig_pk),
                 evidence: self.evidence.clone(),
             },
-            x25519_pk: self.x_pk,
-            mlkem_ek_digest,
+            operator,
+            pq_root: self.pq_root,
+            epoch: self.epoch,
+            x448_pk: self.x_pk,
+            mlkem_ek_hash,
             sig_pk: self.sig_pk,
         }
     }
@@ -1086,16 +1089,13 @@ impl Hello {
     /// `KEX` and key confirmation: the sealed channel to an attested shard.
     fn establish(self, vendor: TeeVendor, deadline: Instant) -> Result<ShardConn, QuorumNetError> {
         let Self { reader, mut writer, x_pk, ek, reply, .. } = self;
-        let (sk, pk) = x25519_keypair();
-        let ek = libcrux_ml_kem::mlkem768::MlKem768PublicKey::from(ek);
-        if !libcrux_ml_kem::mlkem768::validate_public_key(&ek) {
-            return Err(protocol("invalid ML-KEM key"));
-        }
-        let (ct, kem_ss) = libcrux_ml_kem::mlkem768::encapsulate(&ek, random::<32>());
+        let sk = X448Secret::generate();
+        mlkem768::validate_ek(&ek).map_err(|_| protocol("invalid ML-KEM key"))?;
+        let (ct, kem_ss) = mlkem768::encapsulate(&ek).map_err(|_| protocol("invalid ML-KEM key"))?;
         let kem_ss = Zeroizing::new(kem_ss);
-        let mut kex = pk.to_vec();
-        kex.extend_from_slice(ct.as_slice());
-        let x_ss = x25519(&x_pk, &sk)?;
+        let mut kex = sk.public_key().as_bytes().to_vec();
+        kex.extend_from_slice(&ct);
+        let x_ss = x448(&sk, &x_pk)?;
         let (tx, rx) = session_keys(&x_ss, &*kem_ss, &transcript(&reply, &kex));
         writer.set_write_timeout(Some(deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1))))?;
         DrgBinFrame { stream_id: 1, op: OP_KEX, flags: 0, matrix_idx: 0, payload: kex }.write_to(&mut writer)?;
@@ -1209,7 +1209,7 @@ impl Flight {
 struct Signed {
     values: Zeroizing<Vec<u64>>,
     root: [u8; 32],
-    sig: [u8; 64],
+    sig: Ed448Signature,
 }
 
 /// The signed dealing check of one session: the shards' answers, kept for blame receipts. The
@@ -1217,7 +1217,7 @@ struct Signed {
 struct Dealing {
     round: u32,
     body: Vec<u8>,
-    points: BTreeMap<usize, ([u64; CERTIFY_PROBES], [u8; 64])>,
+    points: BTreeMap<usize, ([u64; CERTIFY_PROBES], Ed448Signature)>,
     late: Option<Flight>,
     /// The reply pads at `X = 0`: what the client subtracts from every decoded reply.
     pads: Zeroizing<Vec<u64>>,
@@ -1327,8 +1327,8 @@ impl ShardPool {
         if raw.len() < SIGNED_PREFIX {
             return Err("short signed reply".into());
         }
-        let sig: [u8; 64] = raw[..64].try_into().expect("64");
-        let root: [u8; 32] = raw[64..SIGNED_PREFIX].try_into().expect("32");
+        let sig = Ed448Signature(raw[..SIGNATURE_LEN].try_into().expect("114"));
+        let root: [u8; 32] = raw[SIGNATURE_LEN..SIGNED_PREFIX].try_into().expect("32");
         let values = Zeroizing::new(unpack_q(&raw[SIGNED_PREFIX..], count).map_err(|e| e.to_string())?);
         if payload_root(&values) != root {
             return Err("payload does not match its signed root".into());
@@ -1342,8 +1342,8 @@ impl ShardPool {
             count: count as u64,
             payload_root: root,
         };
-        let pk = self.links[i].signer.as_ref().map(|s| s.sig_pk).ok_or("no attested signing key")?;
-        if !header.verify(&pk, &sig) {
+        let signer = self.links[i].signer.as_ref().ok_or("no attested signing key")?;
+        if !header.verify(signer, &sig) {
             return Err("reply signature does not verify under the attested key".into());
         }
         Ok(Signed { values, root, sig })
@@ -1485,7 +1485,7 @@ impl ShardPool {
                     (coord, poly_interp_mod(&base_xs, &ys, Q_STREAM))
                 })
                 .collect();
-            let witness_ready = |reps: &[(usize, Signed)], pts: &BTreeMap<usize, ([u64; CERTIFY_PROBES], [u8; 64])>| {
+            let witness_ready = |reps: &[(usize, Signed)], pts: &BTreeMap<usize, ([u64; CERTIFY_PROBES], Ed448Signature)>| {
                 (0..reps.len()).filter(|p| !convicted.contains(p) && pts.contains_key(&reps[*p].0)).count()
             };
             while witness_ready(&replies, &dealing.points) < need_witnesses && flight.outstanding > 0 {
@@ -1748,7 +1748,7 @@ impl QuorumClient {
         let mut accepted_vendors: BTreeSet<TeeVendor> = BTreeSet::new();
         let mut reasons: BTreeMap<usize, String> = BTreeMap::new();
         let mut keys = BTreeSet::new();
-        let mut sig_pks = BTreeSet::new();
+        let mut operators = BTreeSet::new();
         let mut stop_at = deadline;
         for _ in 0..endpoints.len() {
             let Some(left) = stop_at.checked_duration_since(Instant::now()) else { break };
@@ -1758,9 +1758,9 @@ impl QuorumClient {
                 if h.evidence.vendor() != ep.vendor {
                     return Err(protocol(format!("quoted {:?}, expected {:?}", h.evidence.vendor(), ep.vendor)));
                 }
-                let quote = h.signer().quote;
-                policy.verify_quote(&quote)?;
-                if !keys.insert(quote.ephemeral_shard_pubkey) || !sig_pks.insert(h.sig_pk) {
+                let signer = h.signer();
+                signer.verify(&policy)?;
+                if !keys.insert(signer.quote.ephemeral_shard_pubkey) || !operators.insert(signer.operator) {
                     return Err(QuorumError::DuplicateShardKey.into());
                 }
                 Ok(h)
@@ -2135,7 +2135,7 @@ impl QuorumClient {
 mod tests {
     use super::*;
     use crate::enclave_quorum::test_rig::Rig;
-    use crate::enclave_quorum::{exposed_shards, privacy_holds, seeded_words};
+    use crate::enclave_quorum::{exposed_shards, privacy_holds, seeded_words, verify_quorum_shard_fraud};
     use crate::http_node::STREAM_CRS;
     use crate::inference::{Ptq1MatrixWorker, StreamReinsPireServer};
     use tee_verify_core::verify_evidence;
@@ -2143,6 +2143,11 @@ mod tests {
     const REAL_NITRO: &[u8] = include_bytes!("../tests/data/nitro_attestation_doc.bin");
     const REAL_TDX: &[u8] = include_bytes!("../tests/data/tdx_v4_quote.bin");
     const VENDORS: [TeeVendor; 3] = [TeeVendor::AmdSevSnp, TeeVendor::IntelTdx, TeeVendor::AwsNitro];
+
+    /// A fresh staked operator identity for one test shard.
+    fn test_operator() -> ShardOperator {
+        ShardOperator::new(Ed448SigningKey::generate(), random::<32>(), 9)
+    }
 
     /// Shard `i` runs on `VENDORS[i % 3]`, operated by `op{i / 3}`: every `(vendor, operator)`
     /// domain holds one shard.
@@ -2157,9 +2162,8 @@ mod tests {
             .map(|(i, &fault)| {
                 let (vendor, operator) = endpoint_domain(i);
                 let src = PkiEvidenceSource::new(vendor, rig.pki(vendor).clone(), rig.binary, unix_now()).unwrap();
-                let server =
-                    ShardServer::start_full("127.0.0.1:0", ShardConfig { evidence: Box::new(src) }, layers.to_vec(), fault)
-                        .unwrap();
+                let cfg = ShardConfig { evidence: Box::new(src), operator: test_operator() };
+                let server = ShardServer::start_full("127.0.0.1:0", cfg, layers.to_vec(), fault).unwrap();
                 let endpoint = ShardEndpoint { vendor, operator, addr: server.local_addr().to_string() };
                 (server, endpoint)
             })
@@ -2316,7 +2320,7 @@ mod tests {
                     _ => PkiEvidenceSource::new(v, rig.pki(v).clone(), rig.binary, now).unwrap(),
                 };
                 let mut servers = serve(&rig, &vec![ShardFault::None; n], &[]);
-                let faulted = ShardServer::start("127.0.0.1:0", ShardConfig { evidence: Box::new(Faulted { inner, fault }) }).unwrap();
+                let faulted = ShardServer::start("127.0.0.1:0", ShardConfig { evidence: Box::new(Faulted { inner, fault }), operator: test_operator() }).unwrap();
                 servers[bad].1.addr = faulted.local_addr().to_string();
                 servers[bad].0 = faulted;
                 let cfg = layout(1, n, 1);
@@ -2438,9 +2442,15 @@ mod tests {
         let p = pins(&rig, rig.binary);
         let mut accused = BTreeSet::new();
         for r in &receipts {
-            let (pk, _) = r.verify(&cfg, &p.anchors, &p.allowed_binaries, p.time).expect("third-party check");
+            let (op, _) = r.verify(&cfg, &p.anchors, &p.allowed_binaries, p.time).expect("third-party check");
             let shard = (r.accused.alpha - 1) as usize;
-            assert_eq!(pk, r.accused.signer.sig_pk);
+            assert_eq!(op, servers[shard].0.operator_id());
+            let env = r.to_fraud_envelope();
+            assert_eq!(
+                verify_quorum_shard_fraud(&env, &cfg, &p.anchors, &p.allowed_binaries, p.time),
+                Ok((op, VENDORS[shard % 3])),
+                "the receipt slashes the lying shard's staked operator"
+            );
             assert!(r.witnesses.iter().all(|w| !liars.contains(&((w.alpha - 1) as usize)) && !dead.contains(&((w.alpha - 1) as usize))));
             accused.insert(shard);
         }
@@ -2628,7 +2638,8 @@ mod tests {
         let mut eps = Vec::new();
         for (i, &v) in good_vendors.iter().enumerate() {
             let src = PkiEvidenceSource::new(v, rig.pki(v).clone(), rig.binary, unix_now()).unwrap();
-            let srv = ShardServer::start("127.0.0.1:0", ShardConfig { evidence: Box::new(src) }).unwrap();
+            let srv = ShardServer::start("127.0.0.1:0", ShardConfig { evidence: Box::new(src), operator: test_operator() })
+                .unwrap();
             eps.push(ShardEndpoint { vendor: v, operator: format!("op{i}"), addr: srv.local_addr().to_string() });
             good_servers.push(srv);
         }
@@ -2644,17 +2655,18 @@ mod tests {
             reader.read_exact(&mut magic).unwrap();
             let hello = read_frame_limited(&mut reader, 32).unwrap();
             let nonce: [u8; 32] = hello.payload.try_into().unwrap();
-            let (_, x_pk) = x25519_keypair();
-            let kem = libcrux_ml_kem::mlkem768::generate_key_pair(random::<64>());
-            let key = SigningKey::from_bytes(&random::<32>());
-            let sig_pk = key.verifying_key().to_bytes();
-            let ek_digest: [u8; 32] = Sha256::digest(kem.pk()).into();
+            let x_pk = X448Secret::generate().public_key();
+            let kem = MlKem768DecapsKey::generate();
+            let op = test_operator();
+            let bind = shard_binding(&op.operator, op.epoch, &x_pk, &kem.encapsulation_key_hash(), &op.sig_pk);
             let src = PkiEvidenceSource::new(TeeVendor::AwsNitro, nitro_pki, nitro_bin, unix_now()).unwrap();
-            let ev = src.attest(shard_report_data(&nonce, &shard_binding(&x_pk, &ek_digest, &sig_pk)), unix_now()).unwrap();
+            let ev = src.attest(shard_report_data(&nonce, &bind), unix_now()).unwrap();
             let mut reply = Vec::new();
-            reply.extend_from_slice(&x_pk);
-            reply.extend_from_slice(kem.pk());
-            reply.extend_from_slice(&sig_pk);
+            reply.extend_from_slice(x_pk.as_bytes());
+            reply.extend_from_slice(kem.encapsulation_key());
+            reply.extend_from_slice(op.sig_pk.as_bytes());
+            reply.extend_from_slice(&op.pq_root);
+            reply.extend_from_slice(&op.epoch.to_le_bytes());
             encode_evidence(&ev, &mut reply);
             DrgBinFrame::response(hello.stream_id, OP_HELLO, 0, 0, reply).write_to(&mut writer).unwrap();
         });
@@ -2724,8 +2736,8 @@ mod tests {
         assert!(!client.live_shards()[1], "liar shard 1 must be convicted deterministically");
         let receipts = client.blame_receipts();
         assert_eq!(receipts.len(), 1, "backfill must produce a verifiable receipt after prior eviction");
-        let (pk, vendor) = receipts[0].verify(&cfg, &p.anchors, &p.allowed_binaries, p.time).expect("third-party verify");
+        let (op, vendor) = receipts[0].verify(&cfg, &p.anchors, &p.allowed_binaries, p.time).expect("third-party verify");
         assert_eq!(vendor, servers[1].1.vendor);
-        assert_ne!(pk, [0u8; 32]);
+        assert_eq!(op, servers[1].0.operator_id());
     }
 }
