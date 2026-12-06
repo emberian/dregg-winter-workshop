@@ -258,13 +258,26 @@ fn cmd_import_gguf(p: &mut ArgParser) -> Result<(), String> {
     let m = dreggference_node::gguf_import::import_gguf(&gguf, &out_dir, layers).map_err(|e| e.to_string())?;
     for x in &m.matrices {
         println!(
-            "  [{}] {} K={} N={} step={:.6e} scale_rel_err max={:.4} mean={:.5} root={}",
-            x.matrix_idx, x.tensor, x.dim_k, x.dim_n, x.scale_step, x.max_scale_rel_err, x.mean_scale_rel_err, x.weight_root
+            "  [{}] {} K={} N={} mode={:?} col_scales={} max_step={:.6e} scale_rel_err max={:.4} mean={:.5} rms={:.5} root={}",
+            x.matrix_idx,
+            x.tensor,
+            x.dim_k,
+            x.dim_n,
+            x.scale_mode,
+            x.col_scales.len(),
+            x.scale_step,
+            x.max_scale_rel_err,
+            x.mean_scale_rel_err,
+            x.rms_scale_rel_err,
+            x.weight_root
         );
     }
     println!(
-        "import-gguf OK | arch={} matrices={} manifest_root={} out={}",
+        "import-gguf OK | arch={} hadamard_v={} block={} mtp={} matrices={} manifest_root={} out={}",
         m.architecture.as_deref().unwrap_or("?"),
+        m.hadamard.as_ref().map(|h| h.version).unwrap_or(0),
+        m.hadamard.as_ref().map(|h| h.block_size).unwrap_or(0),
+        m.has_mtp,
         m.matrices.len(),
         m.manifest_root,
         out_dir.display()

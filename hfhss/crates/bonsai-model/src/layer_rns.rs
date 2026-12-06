@@ -48,6 +48,7 @@ use crate::layer::{Ancestry, IntProj, Plan, RsqrtSite, FCW, FDW, FGW, FN, FNW, F
 use crate::model::*;
 use dark_3pc_core::mpc::ring::linear::Codes;
 use dark_3pc_core::mpc::ring::{linear, Arith, AuthRing, Aw, Fm61, Fp61, ZmExt2};
+use dark_3pc_core::mpc::ringmpc::MaskedOperand;
 use dark_3pc_core::mpc::*;
 
 /// The operations of the block whose construction depends on the ring beyond [`Ring`].
@@ -503,6 +504,7 @@ fn gdn_front_with_backend<R: BlockRing, B: ProjectionBackend<R> + ?Sized>(
     x0: &Aw<R>,
     t: usize,
     conv: &dyn Fn(&Aw<R>) -> Aw<R>,
+    unit_norm_q: bool,
     trace: bool,
     backend: &mut B,
 ) -> GdnFront<R> {
@@ -567,13 +569,22 @@ fn gdn_front_with_backend<R: BlockRing, B: ProjectionBackend<R> + ?Sized>(
     let w = p.add_const_r(&ss, R::from_i128(qi(EPS, 32)));
     let y = rsqrt_wide_r(p, &plan.rs_qk, &w); // 2^20
     let prd = mul_rows(p, &qk, &y, hd); // 2^36
-    let (qscale, kscale) = (R::from_i128(qi(1.0 / (hd as f64).sqrt(), 12)), R::from_i128(1 << 12));
-    let prd = Aw::<R> {
-        v: prd.v.iter().enumerate().map(|(i, &e)| R::mul(e, if (i % (2 * key_dim)) < key_dim { qscale } else { kscale })).collect(),
-        m: prd.m.iter().enumerate().map(|(i, &m)| R::mac_scale(if (i % (2 * key_dim)) < key_dim { qscale } else { kscale }, m)).collect(),
-    }; // 2^48
-    let qkn = tv(p, &prd, 49, 24);
-    trc(p, trace, "qkn", 24, &qkn);
+    let qkn = if unit_norm_q {
+        // ChunkBuf mode: keep unit-norm `q_tilde = sqrt(hd) * q` and `k` directly at `2^{CHUNKBUF_F_K = 16}`;
+        // the `sqrt(hd)` factor is absorbed into `eps_scaled = hd * eps` inside downstream `ssm_norm`.
+        let qk16 = tv(p, &prd, 37, 36 - CHUNKBUF_F_K);
+        trc(p, trace, "qkn", CHUNKBUF_F_K, &qk16);
+        qk16
+    } else {
+        let (qscale, kscale) = (R::from_i128(qi(1.0 / (hd as f64).sqrt(), 12)), R::from_i128(1 << 12));
+        let prd = Aw::<R> {
+            v: prd.v.iter().enumerate().map(|(i, &e)| R::mul(e, if (i % (2 * key_dim)) < key_dim { qscale } else { kscale })).collect(),
+            m: prd.m.iter().enumerate().map(|(i, &m)| R::mac_scale(if (i % (2 * key_dim)) < key_dim { qscale } else { kscale }, m)).collect(),
+        }; // 2^48
+        let qkn = tv(p, &prd, 49, 24);
+        trc(p, trace, "qkn", 24, &qkn);
+        qkn
+    };
 
     // ---- gates ----
     p.stage("gates_beta_g");
@@ -606,6 +617,8 @@ fn decay_r<R: BlockRing>(p: &mut Party, plan: &Plan, dlt: &Aw<R>) -> Aw<R> {
 pub type OutProjHookR<'a, R> = Option<&'a mut dyn FnMut(&mut Party, &Aw<R>, usize) -> Aw<R>>;
 
 /// The GDN mixer's per-token back: gated RMSNorm against `SiLU(z)`, `out_proj` through `backend`, residual.
+/// When `unit_norm_q` is true, `core` carries `o_tilde = sqrt(hd) * o` at `2^22`, so `eps_scaled = hd * EPS` is
+/// folded into the RMSNorm variance and `sqrt(hd)` cancels cleanly without precision loss on small-norm reset heads.
 /// Returns `h1 = x0 + attn`.
 #[allow(clippy::too_many_arguments)]
 fn gdn_back_with_backend<R: BlockRing, B: ProjectionBackend<R> + ?Sized>(
@@ -616,6 +629,7 @@ fn gdn_back_with_backend<R: BlockRing, B: ProjectionBackend<R> + ?Sized>(
     z: &Aw<R>,
     x0: &Aw<R>,
     t: usize,
+    unit_norm_q: bool,
     trace: bool,
     backend: &mut B,
 ) -> Aw<R> {
@@ -630,14 +644,35 @@ fn gdn_back_with_backend<R: BlockRing, B: ProjectionBackend<R> + ?Sized>(
     p.stage("gated_norm");
     let fc = 22 - st.core_pre;
     assert_eq!(plan.rs_g.fw, 2 * fc, "gated-norm rsqrt site scale");
-    let cs = tv(p, core, 22 + 3, st.core_pre);
-    let sq = square(p, &cs); // 2^(2 fc)
-    let ss = row_sums_r(&sq, hd);
-    let w = p.add_const_r(&ss, R::from_i128(qi(hd as f64 * EPS, 2 * fc)));
-    let y = rsqrt_wide_r(p, &plan.rs_g, &w); // 2^fy
-    let o = mul_rows(p, &cs, &y, hd); // 2^(fc + fy)
-    let o = scale_cols_r(&o, &pr.norm_w); // 2^(fc + fy + FGW)
-    let o = tv(p, &o, 56, fc + plan.rs_g.fy + FGW - 20); // 2^20
+    let o = if unit_norm_q {
+        debug_assert!(hd.is_power_of_two());
+        let log_hd = hd.trailing_zeros();
+        let cs = tv(p, core, 22 + 7, st.core_pre); // o_tilde = sqrt(hd) * o at 2^fc
+        let sq = square(p, &cs); // hd * o_i^2 at 2^(2 fc)
+        let ss = row_sums_r(&sq, hd); // hd * sum o_i^2 at 2^(2 fc)
+        // Absorb `eps_scaled = hd * EPS` into the variance: w_tilde = hd * (sum o_i^2 + hd * EPS).
+        let eps_scaled = (hd as f64) * EPS;
+        let w_tilde = p.add_const_r(&ss, R::from_i128(qi((hd as f64) * eps_scaled, 2 * fc)));
+        // Exact power-of-two shift by `log2(hd)` maps `w_tilde` back to `plan.rs_g`'s calibrated window `sum o_i^2 + hd * EPS`.
+        let w = tv(p, &w_tilde, (plan.rs_g.w_val_bits + log_hd).min(58), log_hd);
+        let y = rsqrt_wide_r(p, &plan.rs_g, &w); // 1 / sqrt(sum o_i^2 + hd * EPS) at 2^fy
+        // `cs * y = (sqrt(hd) * o) / sqrt(sum o_i^2 + hd * EPS)` already carries the `sqrt(hd)` RMSNorm factor,
+        // so scale by `w_plain = norm_w / sqrt(hd)` at `2^FGW`.
+        let o = mul_rows(p, &cs, &y, hd); // 2^(fc + fy)
+        let inv_sqrt_hd = 1.0 / (hd as f64).sqrt();
+        let norm_w_plain: Vec<i128> = pr.norm_w.iter().map(|&w| (w as f64 * inv_sqrt_hd).round() as i128).collect();
+        let o = scale_cols_r(&o, &norm_w_plain); // 2^(fc + fy + FGW)
+        tv(p, &o, 56, fc + plan.rs_g.fy + FGW - 20) // 2^20
+    } else {
+        let cs = tv(p, core, 22 + 3, st.core_pre);
+        let sq = square(p, &cs); // 2^(2 fc)
+        let ss = row_sums_r(&sq, hd);
+        let w = p.add_const_r(&ss, R::from_i128(qi(hd as f64 * EPS, 2 * fc)));
+        let y = rsqrt_wide_r(p, &plan.rs_g, &w); // 2^fy
+        let o = mul_rows(p, &cs, &y, hd); // 2^(fc + fy)
+        let o = scale_cols_r(&o, &pr.norm_w); // 2^(fc + fy + FGW)
+        tv(p, &o, 56, fc + plan.rs_g.fy + FGW - 20) // 2^20
+    };
     let t64 = [plan.silu64.clone()];
     let sz = spline_to(p, &SplineSpec { tables: &t64, tab_of: None, in_frac: fproj, val_bits: st.z_vb }, z, 20, st.z_out);
     let gated = mul(p, &o, &sz); // 2^40
@@ -764,7 +799,7 @@ pub fn run_block_tree_with_backend<R: BlockRing, B: ProjectionBackend<R> + ?Size
     let t = anc.parents.len();
     assert_eq!(x0.len(), t * d_model);
     let conv = |qkv: &Aw<R>| qkv.lin(|v| conv1d_cfg::<Fp61>(v, t, &plan.conv, anc, qkv_dim, conv_k), |v| conv1d_cfg::<Fm61>(v, t, &plan.conv, anc, qkv_dim, conv_k));
-    let GdnFront { qkv: _, z, qkn, v, beta, g } = gdn_front_with_backend(p, plan, pr, x0, t, &conv, trace, backend);
+    let GdnFront { qkv: _, z, qkn, v, beta, g } = gdn_front_with_backend(p, plan, pr, x0, t, &conv, false, trace, backend);
 
     // ---- decay matrix Gamma_ts = exp(c_t - c_s), s a strict ancestor of t ----
     p.stage("decay_exp");
@@ -859,7 +894,7 @@ pub fn run_block_tree_with_backend<R: BlockRing, B: ProjectionBackend<R> + ?Size
     let core_h = p.gdn_forward_sub_r(D0, &lmat, &pmat, &bvh, t, hd, 24, 28, 22, 22, 6, 3);
     let core = heads_to_rows_cfg(&core_h, t, nv, hd);
     trc(p, trace, "core", 22, &core);
-    let h1 = gdn_back_with_backend(p, plan, pr, &core, &z, x0, t, trace, backend);
+    let h1 = gdn_back_with_backend(p, plan, pr, &core, &z, x0, t, false, trace, backend);
     mlp_with_backend(p, &pr.mlp, &h1, t, trace, backend)
 }
 
@@ -907,34 +942,510 @@ fn heads_to_rows_cfg<R: AuthRing>(hs: &[Aw<R>], t: usize, nv: usize, hd: usize) 
     core
 }
 
-/// Constant-size recurrent GDN state per layer: `NV` matrices of `HD x HD` (`128 x 128`) at `2^22`, pair-held by
-/// `D0`'s evaluators, plus at most `CONV_K - 1 = 3` pre-conv `qkv` rows.
+/// Default oblivious chunk cadence `W` for reciprocal-free lazy-flush GDN (`W in {8, 16, 32}`).
+pub const CHUNKBUF_DEFAULT_W: usize = 32;
+/// Base state `M_0` fractional precision bits (`2^24`).
+pub const CHUNKBUF_F_S: u32 = 24;
+/// Normalized key / unit-norm query fractional precision bits (`2^16`).
+pub const CHUNKBUF_F_K: u32 = 16;
+/// Delta write / value / unit-norm readout fractional precision bits (`2^22`).
+pub const CHUNKBUF_F_D: u32 = 22;
+/// Decay / beta gate scalar fractional precision bits (`2^20`).
+pub const CHUNKBUF_F_A: u32 = 20;
+/// Free local left-shift aligning `K^T D_tilde` (`2^(F_K + F_D) = 2^38`) to `Gamma * M_0` (`2^(F_S + F_A) = 2^44`).
+pub const CHUNKBUF_FLUSH_LSHIFT: u32 = (CHUNKBUF_F_S + CHUNKBUF_F_A) - (CHUNKBUF_F_K + CHUNKBUF_F_D);
+/// Right-shift mapping `k^T k` / `k^T q_tilde` (`2^(2 * F_K) = 2^32`) to `2^F_A` (`2^20`).
+pub const CHUNKBUF_KK_SHIFT: u32 = 2 * CHUNKBUF_F_K - CHUNKBUF_F_A;
+/// Right-shift mapping `M_0^T k` / `M_0^T q_tilde` (`2^(F_S + F_K) = 2^40`) to `2^F_D` (`2^22`).
+pub const CHUNKBUF_M0_K_SHIFT: u32 = CHUNKBUF_F_S + CHUNKBUF_F_K - CHUNKBUF_F_D;
+
+/// Configuration for Chunk-Buffered Reciprocal-Free Lazy-Flush GDN (`ChunkBuf`).
 ///
-/// Memory and per-decode-step cost are strictly **`O(NV * HD^2)` independent of sequence length `T`** — no unbounded
-/// history growth!
-pub struct GdnRecurrentState<R: AuthRing> {
+/// Uses a strictly **public, oblivious** chunk cadence `chunk_size` (`W in {8, 16, 32}`, default `32`; zero
+/// secret-dependent rescale timing) and optional **Decayed Error Feedback** (`Gamma_{W-1} R_prev`, never
+/// undecayed `R_prev`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChunkBufConfig {
+    /// Fixed public flush cadence `W` (`8`, `16`, or `32`; default `32`).
+    pub chunk_size: usize,
+    /// Enable Decayed Error Feedback (`R_dec = Trunc_{f_a}(Gamma_{W-1} R_prev)`) on chunk flush.
+    pub decayed_ef: bool,
+}
+
+impl Default for ChunkBufConfig {
+    fn default() -> Self {
+        Self { chunk_size: CHUNKBUF_DEFAULT_W, decayed_ef: false }
+    }
+}
+
+impl ChunkBufConfig {
+    pub fn with_chunk_size(chunk_size: usize) -> Self {
+        assert!(
+            matches!(chunk_size, 8 | 16 | 32),
+            "ChunkBufConfig::chunk_size must be in {{8, 16, 32}}, got {chunk_size}"
+        );
+        Self { chunk_size, decayed_ef: false }
+    }
+
+    pub fn with_decayed_ef(mut self, decayed_ef: bool) -> Self {
+        self.decayed_ef = decayed_ef;
+        self
+    }
+}
+
+/// Optional truncation-noise model for [`ChunkBufClear`] torture tests (mirrors `ZmExt2` `trunc_rns` `±1 ULP` jitter).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClearTruncMode {
+    Exact,
+    /// Deterministic `{-1, 0, +1}` `trunc_rns` jitter (`p = 0.25, 0.50, 0.25`).
+    TruncRns { seed: u64 },
+}
+
+/// Cleartext fixed-point `ChunkBuf` implementation (`f_S = 24, f_k = 16, f_d = 22, f_a = 20`) matching the 3PC
+/// [`GdnChunkBufState`] algebra exactly.
+///
+/// Tracks `peak_bits` across every pre-truncation integer intermediate and `wraps` against `M61 / 2` so long-horizon
+/// tests can prove zero wrap-arounds over 4,096+ steps and reset torture (`alpha_t -> 0`, bimodal heads).
+#[derive(Clone, Debug)]
+pub struct ChunkBufClear {
+    pub cfg: ChunkBufConfig,
+    pub nk: usize,
+    pub nv: usize,
+    pub hd: usize,
+    pub tokens: usize,
+    pub flushes: usize,
+    /// Peak bit-length of any intermediate before truncation (stays `<= 47b < 58b`).
+    pub peak_bits: u32,
+    /// Count of intermediates exceeding `M61 / 2 = 2^60 - 1` (always `0` for honest inputs).
+    pub wraps: usize,
+    /// Per value head `h`: `hd x hd` frozen base state `M_0` (row = key dim `i`, col = val dim `j`) at `2^F_S`.
+    pub m0: Vec<Vec<i64>>,
+    /// Per value head `h`: optional Decayed Error Feedback remainder `R_prev` at `2^(F_S + F_A)`.
+    pub r_ef: Vec<Vec<i64>>,
+    /// Per key head `kh`: up to `W` buffered keys at `2^F_K`.
+    pub k_buf: Vec<Vec<Vec<i64>>>,
+    /// Per value head `h`: up to `W` buffered delta writes at `2^F_D`.
+    pub d_buf: Vec<Vec<Vec<i64>>>,
+    /// Running base decay `Gamma_tau[h]` at `2^F_A` (`1 << F_A` immediately after flush).
+    pub gamma_base: Vec<i64>,
+    /// Running intra-chunk decays `gamma_buf[s][h]` at `2^F_A` for buffered steps `s`.
+    pub gamma_buf: Vec<Vec<i64>>,
+    noise_state: u64,
+    trunc_mode: ClearTruncMode,
+}
+
+const M61_HALF_U128: u128 = (1u128 << 60) - 1;
+
+impl ChunkBufClear {
+    pub fn new(nk: usize, nv: usize, hd: usize, cfg: ChunkBufConfig) -> Self {
+        assert!(nk >= 1 && nv >= nk && nv % nk == 0 && hd >= 1);
+        let hh = hd * hd;
+        let r_ef = if cfg.decayed_ef { vec![vec![0i64; hh]; nv] } else { Vec::new() };
+        Self {
+            cfg,
+            nk,
+            nv,
+            hd,
+            tokens: 0,
+            flushes: 0,
+            peak_bits: 0,
+            wraps: 0,
+            m0: vec![vec![0i64; hh]; nv],
+            r_ef,
+            k_buf: vec![Vec::with_capacity(cfg.chunk_size); nk],
+            d_buf: vec![Vec::with_capacity(cfg.chunk_size); nv],
+            gamma_base: vec![1i64 << CHUNKBUF_F_A; nv],
+            gamma_buf: Vec::with_capacity(cfg.chunk_size),
+            noise_state: 0x9E37_79B9_7F4A_7C15,
+            trunc_mode: ClearTruncMode::Exact,
+        }
+    }
+
+    pub fn for_config(model_cfg: &BonsaiConfig, cb_cfg: ChunkBufConfig) -> Self {
+        Self::new(model_cfg.linear_num_key_heads, model_cfg.linear_num_value_heads, model_cfg.linear_head_dim, cb_cfg)
+    }
+
+    pub fn with_trunc_mode(mut self, mode: ClearTruncMode) -> Self {
+        self.trunc_mode = mode;
+        if let ClearTruncMode::TruncRns { seed } = mode {
+            self.noise_state = seed ^ 0x9E37_79B9_7F4A_7C15;
+            if self.noise_state == 0 {
+                self.noise_state = 1;
+            }
+        }
+        self
+    }
+
+    #[inline]
+    fn next_rns_jitter(&mut self) -> i64 {
+        self.noise_state = self.noise_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.noise_state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        match z & 3 {
+            0 => -1,
+            3 => 1,
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    fn trunc(&mut self, x: i128, shift: u32) -> i64 {
+        let mag = x.unsigned_abs();
+        let bits = if mag == 0 { 0 } else { 128 - mag.leading_zeros() };
+        if bits > self.peak_bits {
+            self.peak_bits = bits;
+        }
+        if mag > M61_HALF_U128 {
+            self.wraps += 1;
+        }
+        if shift == 0 {
+            return x as i64;
+        }
+        let half = 1i128 << (shift - 1);
+        let mut q = ((x + half) >> shift) as i64;
+        if matches!(self.trunc_mode, ClearTruncMode::TruncRns { .. }) {
+            q += self.next_rns_jitter();
+        }
+        q
+    }
+
+    /// Advance all `nv` heads by one token.
+    /// - `q_tilde`: `nk * hd` **unit-norm** queries (`sqrt(hd) * q_t`).
+    /// - `k`: `nk * hd` unit-norm keys.
+    /// - `v`: `nv * hd` values.
+    /// - `alpha`: `nv` per-head decay scalars in `[0, 1]` (exact `0.0` supported!).
+    /// - `beta`: `nv` per-head write strengths in `[0, 1]`.
+    ///
+    /// Returns `nv * hd` unit-norm readouts `o_tilde_t = sqrt(hd) * S_{t+1}^T q_t` ready for `ssm_norm` with
+    /// `eps_scaled = hd * eps`.
+    pub fn step_layer_f64(&mut self, q_tilde: &[f64], k: &[f64], v: &[f64], alpha: &[f64], beta: &[f64]) -> Vec<f64> {
+        let (nk, nv, hd) = (self.nk, self.nv, self.hd);
+        let gqa = nv / nk;
+        assert_eq!(q_tilde.len(), nk * hd);
+        assert_eq!(k.len(), nk * hd);
+        assert_eq!(v.len(), nv * hd);
+        assert_eq!(alpha.len(), nv);
+        assert_eq!(beta.len(), nv);
+
+        let scale_k = (1u64 << CHUNKBUF_F_K) as f64;
+        let scale_d = (1u64 << CHUNKBUF_F_D) as f64;
+        let scale_a = (1u64 << CHUNKBUF_F_A) as f64;
+
+        let q_int: Vec<Vec<i64>> = (0..nk)
+            .map(|kh| q_tilde[kh * hd..(kh + 1) * hd].iter().map(|&x| (x * scale_k).round() as i64).collect())
+            .collect();
+        let k_int: Vec<Vec<i64>> = (0..nk)
+            .map(|kh| k[kh * hd..(kh + 1) * hd].iter().map(|&x| (x * scale_k).round() as i64).collect())
+            .collect();
+        let v_int: Vec<Vec<i64>> = (0..nv)
+            .map(|h| v[h * hd..(h + 1) * hd].iter().map(|&x| (x * scale_d).round() as i64).collect())
+            .collect();
+        let a_int: Vec<i64> = alpha.iter().map(|&x| (x * scale_a).round() as i64).collect();
+        let b_int: Vec<i64> = beta.iter().map(|&x| (x * scale_a).round() as i64).collect();
+
+        let tau = self.k_buf[0].len();
+
+        // 1. Decay running scalars: Gamma_tau and gamma_{tau, s} (zero reciprocals!).
+        if tau == 0 {
+            self.gamma_base.copy_from_slice(&a_int);
+        } else {
+            for h in 0..nv {
+                let prod = self.gamma_base[h] as i128 * a_int[h] as i128;
+                self.gamma_base[h] = self.trunc(prod, CHUNKBUF_F_A);
+            }
+            for s in 0..tau - 1 {
+                for h in 0..nv {
+                    let prod = self.gamma_buf[s][h] as i128 * a_int[h] as i128;
+                    self.gamma_buf[s][h] = self.trunc(prod, CHUNKBUF_F_A);
+                }
+            }
+            self.gamma_buf.push(a_int.clone());
+        }
+
+        // Precompute intra-chunk key dots `k_s^T k_t` once per key head `kh`.
+        let mut kk_buf = vec![vec![0i64; tau]; nk];
+        for kh in 0..nk {
+            for s in 0..tau {
+                let mut dot = 0i128;
+                for i in 0..hd {
+                    dot += self.k_buf[kh][s][i] as i128 * k_int[kh][i] as i128;
+                }
+                kk_buf[kh][s] = self.trunc(dot, CHUNKBUF_KK_SHIFT);
+            }
+        }
+
+        // 2-4. Retrieve u_t and compute write vector d_t per value head.
+        let mut d_new = Vec::with_capacity(nv);
+        for h in 0..nv {
+            let kh = h / gqa;
+            let gam_h = self.gamma_base[h] as i128;
+            let mut u_acc = vec![0i128; hd];
+            if self.flushes > 0 {
+                for j in 0..hd {
+                    let mut mk = 0i128;
+                    for i in 0..hd {
+                        mk += self.m0[h][i * hd + j] as i128 * k_int[kh][i] as i128;
+                    }
+                    let u_base_hat = self.trunc(mk, CHUNKBUF_M0_K_SHIFT) as i128;
+                    u_acc[j] = u_base_hat * gam_h;
+                }
+            }
+            for s in 0..tau {
+                let c_s = self.trunc(self.gamma_buf[s][h] as i128 * kk_buf[kh][s] as i128, CHUNKBUF_F_A) as i128;
+                let ds = &self.d_buf[h][s];
+                for j in 0..hd {
+                    u_acc[j] += c_s * ds[j] as i128;
+                }
+            }
+            let mut d_h = vec![0i64; hd];
+            let bh = b_int[h] as i128;
+            for j in 0..hd {
+                let u_j = self.trunc(u_acc[j], CHUNKBUF_F_A);
+                let diff = v_int[h][j] as i128 - u_j as i128;
+                d_h[j] = self.trunc(diff * bh, CHUNKBUF_F_A);
+            }
+            d_new.push(d_h);
+        }
+
+        for kh in 0..nk {
+            self.k_buf[kh].push(k_int[kh].clone());
+        }
+        for h in 0..nv {
+            self.d_buf[h].push(d_new[h].clone());
+        }
+        let tau_next = tau + 1;
+
+        // 5. Readout `o_tilde_t = S_{t+1}^T q_tilde_t` at `2^F_D`.
+        let mut kq_buf = vec![vec![0i64; tau_next]; nk];
+        for kh in 0..nk {
+            for s in 0..tau_next {
+                let mut dot = 0i128;
+                for i in 0..hd {
+                    dot += self.k_buf[kh][s][i] as i128 * q_int[kh][i] as i128;
+                }
+                kq_buf[kh][s] = self.trunc(dot, CHUNKBUF_KK_SHIFT);
+            }
+        }
+        let mut out = vec![0f64; nv * hd];
+        let inv_scale_d = 1.0 / scale_d;
+        for h in 0..nv {
+            let kh = h / gqa;
+            let gam_h = self.gamma_base[h] as i128;
+            let mut o_acc = vec![0i128; hd];
+            if self.flushes > 0 {
+                for j in 0..hd {
+                    let mut mq = 0i128;
+                    for i in 0..hd {
+                        mq += self.m0[h][i * hd + j] as i128 * q_int[kh][i] as i128;
+                    }
+                    let o_base_hat = self.trunc(mq, CHUNKBUF_M0_K_SHIFT) as i128;
+                    o_acc[j] = o_base_hat * gam_h;
+                }
+            }
+            for s in 0..tau_next {
+                let cq = if s < tau {
+                    self.trunc(self.gamma_buf[s][h] as i128 * kq_buf[kh][s] as i128, CHUNKBUF_F_A) as i128
+                } else {
+                    kq_buf[kh][s] as i128
+                };
+                let ds = &self.d_buf[h][s];
+                for j in 0..hd {
+                    o_acc[j] += cq * ds[j] as i128;
+                }
+            }
+            for j in 0..hd {
+                let o_j = self.trunc(o_acc[j], CHUNKBUF_F_A);
+                out[h * hd + j] = (o_j as f64) * inv_scale_d;
+            }
+        }
+        self.tokens += 1;
+
+        // 6. Oblivious chunk flush on exact public cadence `W`.
+        if tau_next == self.cfg.chunk_size {
+            self.flush_chunk();
+        }
+
+        out
+    }
+
+    /// Convenience single-token `f32` layer step taking unit-norm `q_tilde` and returning `o_tilde` (`nv * hd`).
+    pub fn step_layer_f32(&mut self, q_tilde: &[f32], k: &[f32], v: &[f32], alpha: &[f32], beta: &[f32]) -> Vec<f32> {
+        let q64: Vec<f64> = q_tilde.iter().map(|&x| x as f64).collect();
+        let k64: Vec<f64> = k.iter().map(|&x| x as f64).collect();
+        let v64: Vec<f64> = v.iter().map(|&x| x as f64).collect();
+        let a64: Vec<f64> = alpha.iter().map(|&x| x as f64).collect();
+        let b64: Vec<f64> = beta.iter().map(|&x| x as f64).collect();
+        self.step_layer_f64(&q64, &k64, &v64, &a64, &b64).into_iter().map(|x| x as f32).collect()
+    }
+
+    /// Convenience single-head step (`nk = nv = 1`) accepting standard `q` (`||q||_2 = 1 / sqrt(hd)`) and returning
+    /// standard `o = S_{t+1}^T q` (scaled internally via `q_tilde = sqrt(hd) * q`).
+    pub fn step_single_head_scaled_q(&mut self, q: &[f64], k: &[f64], v: &[f64], alpha: f64, beta: f64) -> Vec<f64> {
+        assert_eq!((self.nk, self.nv), (1, 1));
+        let sqrt_hd = (self.hd as f64).sqrt();
+        let q_tilde: Vec<f64> = q.iter().map(|&x| x * sqrt_hd).collect();
+        let o_tilde = self.step_layer_f64(&q_tilde, k, v, &[alpha], &[beta]);
+        o_tilde.into_iter().map(|x| x / sqrt_hd).collect()
+    }
+
+    fn flush_chunk(&mut self) {
+        let (nk, nv, hd, w) = (self.nk, self.nv, self.hd, self.k_buf[0].len());
+        let gqa = nv / nk;
+        let had_m0 = self.flushes > 0;
+        let use_ef = self.cfg.decayed_ef;
+        for h in 0..nv {
+            let kh = h / gqa;
+            let gam_h = self.gamma_base[h] as i128;
+            let mut d_tilde: Vec<Vec<i64>> = Vec::with_capacity(w);
+            for s in 0..w {
+                if s + 1 < w {
+                    let gs = self.gamma_buf[s][h] as i128;
+                    let mut dt = vec![0i64; hd];
+                    for j in 0..hd {
+                        let prod = gs * self.d_buf[h][s][j] as i128;
+                        dt[j] = self.trunc(prod, CHUNKBUF_F_A);
+                    }
+                    d_tilde.push(dt);
+                } else {
+                    d_tilde.push(self.d_buf[h][s].clone());
+                }
+            }
+            for i in 0..hd {
+                for j in 0..hd {
+                    let idx = i * hd + j;
+                    let mut upd = 0i128;
+                    for s in 0..w {
+                        upd += self.k_buf[kh][s][i] as i128 * d_tilde[s][j] as i128;
+                    }
+                    let mut m_raw = upd << CHUNKBUF_FLUSH_LSHIFT;
+                    if had_m0 {
+                        m_raw += self.m0[h][idx] as i128 * gam_h;
+                        if use_ef {
+                            let r_dec = self.trunc(self.r_ef[h][idx] as i128 * gam_h, CHUNKBUF_F_A) as i128;
+                            m_raw += r_dec;
+                        }
+                    }
+                    let m_next = self.trunc(m_raw, CHUNKBUF_F_A);
+                    if use_ef {
+                        self.r_ef[h][idx] = (m_raw - ((m_next as i128) << CHUNKBUF_F_A)) as i64;
+                    }
+                    self.m0[h][idx] = m_next;
+                }
+            }
+        }
+        for kh in 0..nk {
+            self.k_buf[kh].clear();
+        }
+        for h in 0..nv {
+            self.d_buf[h].clear();
+        }
+        self.gamma_buf.clear();
+        self.gamma_base.fill(1i64 << CHUNKBUF_F_A);
+        self.flushes += 1;
+    }
+
+    /// Reconstruct real-valued `hd x hd` state matrix `S_t` for value head `h` (diagnostics & tests).
+    pub fn materialize_state(&self, h: usize) -> Vec<f64> {
+        let gqa = self.nv / self.nk;
+        let kh = h / gqa;
+        let hd = self.hd;
+        let scale_s = (1u64 << CHUNKBUF_F_S) as f64;
+        let scale_k = (1u64 << CHUNKBUF_F_K) as f64;
+        let scale_d = (1u64 << CHUNKBUF_F_D) as f64;
+        let scale_a = (1u64 << CHUNKBUF_F_A) as f64;
+        let gam = self.gamma_base[h] as f64 / scale_a;
+        let mut s_real = vec![0f64; hd * hd];
+        if self.flushes > 0 {
+            for idx in 0..hd * hd {
+                s_real[idx] = (self.m0[h][idx] as f64 / scale_s) * gam;
+            }
+        }
+        let tau = self.k_buf[kh].len();
+        for s in 0..tau {
+            let gs = if s + 1 < tau { self.gamma_buf[s][h] as f64 / scale_a } else { 1.0 };
+            let ks = &self.k_buf[kh][s];
+            let ds = &self.d_buf[h][s];
+            for i in 0..hd {
+                let ki = ks[i] as f64 / scale_k;
+                for j in 0..hd {
+                    s_real[i * hd + j] += gs * ki * (ds[j] as f64 / scale_d);
+                }
+            }
+        }
+        s_real
+    }
+}
+
+/// Ideal words of a batch of `h` masked matrix products `m x k` by pre-masked `k x n` (`MaskedOperand`).
+fn mm_masked_words(h: usize, m: usize, k: usize, n: usize) -> usize {
+    h * (3 * m * n + 5 * m * k)
+}
+
+/// Chunk-Buffered Reciprocal-Free Lazy-Flush GDN state over authenticated 3PC wire ring `R` (`ChunkBuf`).
+///
+/// Holds the `NV x HD x HD` frozen base state `M_0` at `2^24` (masked **once** per `W` steps via
+/// [`MaskedOperand`] on `ZmExt2`, cutting GDN traffic `15.3x` vs naive per-step recurrent and `266x` vs
+/// `GdnPast` at `T = 4,096`), buffering at most `W` step vectors `(k_s, d_s)` and running decay scalars
+/// `(Gamma_tau, gamma_{tau, s})` with **zero reciprocals anywhere** and a strictly public oblivious flush cadence.
+pub struct GdnChunkBufState<R: AuthRing> {
+    pub cfg: ChunkBufConfig,
+    pub nk: usize,
     pub nv: usize,
     pub hd: usize,
     pub qkv_dim: usize,
     pub conv_k: usize,
     pub tokens: usize,
-    /// Per value head `h in 0..nv`: `hd x hd` state matrix `S_h` (row = key dim `i`, col = val dim `j`) at `2^22`,
-    /// pair-held by `D0`'s evaluators (`d = D0` holds zero).
-    pub s: Vec<Aw<R>>,
+    pub flushes: usize,
+    pub m0_nonzero: bool,
+    /// Per value head `h in 0..nv`: frozen `hd x hd` base state `M_0` at `2^{CHUNKBUF_F_S = 24}`, pair-held by `D0`.
+    pub m0: Vec<Aw<R>>,
+    /// Per value head `h in 0..nv`: `M_0` pre-masked once per chunk flush for [`Party::matmul_masked_a`].
+    pub m0_masked: Vec<MaskedOperand<R>>,
+    /// Optional Decayed Error Feedback remainder `R_prev` (`nv` matrices of `hd x hd` at `2^(F_S + F_A)`).
+    pub r_ef: Vec<Aw<R>>,
+    /// Per key head `kh in 0..nk`: buffered keys `k_s` (`tau < W` vectors of length `hd` at `2^16`, pair-held by `D0`).
+    pub k_buf: Vec<Vec<Aw<R>>>,
+    /// Per value head `h in 0..nv`: buffered delta writes `d_s` (`tau < W` vectors of length `hd` at `2^22`, pair-held by `D0`).
+    pub d_buf: Vec<Vec<Aw<R>>>,
+    /// Running chunk base decay `Gamma_tau` (`nv` elements at `2^20`); `None` denotes public `1.0 = 1 << F_A`.
+    pub gamma_base: Option<Aw<R>>,
+    /// Running intra-chunk decays `gamma_{tau, s}` (`s < tau`, each length `nv` at `2^20`); latest step has implicit `1.0`.
+    pub gamma_buf: Vec<Aw<R>>,
     /// The last `min(tokens, conv_k - 1)` pre-conv `qkv` rows, oldest first.
     pub qkv_tail: Aw<R>,
 }
 
-impl<R: AuthRing> GdnRecurrentState<R> {
+/// Alias matching the `ChunkBufRns` name used in specifications and benchmarks.
+pub type ChunkBufRns<R> = GdnChunkBufState<R>;
+
+impl<R: AuthRing> GdnChunkBufState<R> {
     pub fn for_config(cfg: &BonsaiConfig) -> Self {
-        let (nv, hd) = (cfg.linear_num_value_heads, cfg.linear_head_dim);
+        Self::for_config_with(cfg, ChunkBufConfig::default())
+    }
+
+    pub fn for_config_with(cfg: &BonsaiConfig, cb_cfg: ChunkBufConfig) -> Self {
+        let (nk, nv, hd) = (cfg.linear_num_key_heads, cfg.linear_num_value_heads, cfg.linear_head_dim);
+        let hh = hd * hd;
+        let r_ef = if cb_cfg.decayed_ef { vec![Aw::zeros(hh); nv] } else { Vec::new() };
         Self {
+            cfg: cb_cfg,
+            nk,
             nv,
             hd,
             qkv_dim: cfg.qkv_dim(),
             conv_k: cfg.linear_conv_kernel_dim,
             tokens: 0,
-            s: vec![Aw::zeros(hd * hd); nv],
+            flushes: 0,
+            m0_nonzero: false,
+            m0: vec![Aw::zeros(hh); nv],
+            m0_masked: Vec::new(),
+            r_ef,
+            k_buf: (0..nk).map(|_| Vec::with_capacity(cb_cfg.chunk_size)).collect(),
+            d_buf: (0..nv).map(|_| Vec::with_capacity(cb_cfg.chunk_size)).collect(),
+            gamma_base: None,
+            gamma_buf: Vec::with_capacity(cb_cfg.chunk_size),
             qkv_tail: Aw::default(),
         }
     }
@@ -943,26 +1454,358 @@ impl<R: AuthRing> GdnRecurrentState<R> {
         Self::for_config(&BonsaiConfig::bonsai_27b())
     }
 
-    /// Total authenticated matrix elements stored in `s` (`nv * hd * hd`, strictly constant for all `tokens`).
+    /// Total authenticated base-state matrix elements stored in `m0` (`nv * hd * hd`, strictly constant for all `tokens`).
     pub fn state_matrix_elems(&self) -> usize {
-        self.s.iter().map(|m| m.len()).sum()
+        self.m0.iter().map(|m| m.len()).sum()
+    }
+
+    /// Current buffered chunk occupancy (`0 <= len < W`).
+    pub fn buffered_steps(&self) -> usize {
+        self.k_buf.first().map_or(0, Vec::len)
+    }
+
+    /// Run `t` sequential tokens through the authenticated 3PC `ChunkBuf` GDN recurrence core:
+    /// - `q_tilde_pair`: `t * nk * hd` pair-held unit-norm queries (`sqrt(hd) * q_t`) at `2^{CHUNKBUF_F_K = 16}`.
+    /// - `k_pair`: `t * nk * hd` pair-held unit-norm keys at `2^{CHUNKBUF_F_K = 16}`.
+    /// - `v22`: `t * nv * hd` values at `2^{CHUNKBUF_F_D = 22}`.
+    /// - `alpha20`: `t * nv` per-head decay scalars `exp(g_t)` at `2^{CHUNKBUF_F_A = 20}` (zero reciprocals!).
+    /// - `beta20`: `t * nv` per-head write strengths `sigmoid(b_t)` at `2^{CHUNKBUF_F_A = 20}`.
+    ///
+    /// Returns `t * nv * hd` authenticated unit-norm readouts `o_tilde_t` at `2^{CHUNKBUF_F_D = 22}`.
+    pub fn step_core(
+        &mut self,
+        p: &mut Party,
+        q_tilde_pair: &Aw<R>,
+        k_pair: &Aw<R>,
+        v22: &Aw<R>,
+        alpha20: &Aw<R>,
+        beta20: &Aw<R>,
+        t: usize,
+    ) -> Aw<R>
+    where
+        R: BlockRing,
+    {
+        let (nk, nv, hd) = (self.nk, self.nv, self.hd);
+        let key_dim = nk * hd;
+        let val_dim = nv * hd;
+        let hh = hd * hd;
+        let gqa = nv / nk;
+        assert_eq!(q_tilde_pair.len(), t * key_dim);
+        assert_eq!(k_pair.len(), t * key_dim);
+        assert_eq!(v22.len(), t * val_dim);
+        assert_eq!(alpha20.len(), t * nv);
+        assert_eq!(beta20.len(), t * nv);
+
+        let use_masked_m0 = R::IS_TWO_PLANE || p.dealer_free;
+        let mut core_all = Aw::<R>::default();
+
+        for r in 0..t {
+            let tau = self.k_buf[0].len();
+            let alpha_r = alpha20.range(r * nv..(r + 1) * nv); // nv at 2^20
+            let beta_r = beta20.range(r * nv..(r + 1) * nv); // nv at 2^20
+            let v_r = v22.range(r * val_dim..(r + 1) * val_dim); // nv * hd at 2^22
+
+            let q_nk: Vec<Aw<R>> = (0..nk).map(|kh| q_tilde_pair.range(r * key_dim + kh * hd..r * key_dim + (kh + 1) * hd)).collect();
+            let k_nk: Vec<Aw<R>> = (0..nk).map(|kh| k_pair.range(r * key_dim + kh * hd..r * key_dim + (kh + 1) * hd)).collect();
+
+            // 1. Update running decay scalars (Gamma_tau and gamma_{tau, s}) — zero reciprocals!
+            if tau == 0 {
+                self.gamma_base = Some(alpha_r);
+            } else {
+                let mut g_prev = self.gamma_base.as_ref().expect("gamma_base set for tau > 0").clone();
+                for gb in &self.gamma_buf {
+                    g_prev.extend(gb);
+                }
+                let g_map: Vec<u32> = (0..tau * nv).map(|i| (i % nv) as u32).collect();
+                let g_prod = mul_map(p, &g_prev, &alpha_r, &g_map); // 2^40
+                let g_new = tv(p, &g_prod, 42, CHUNKBUF_F_A); // 2^20
+                self.gamma_base = Some(g_new.range(0..nv));
+                for s in 0..tau - 1 {
+                    self.gamma_buf[s] = g_new.range((s + 1) * nv..(s + 2) * nv);
+                }
+                self.gamma_buf.push(alpha_r);
+            }
+            let gamma_base = self.gamma_base.as_ref().unwrap();
+
+            // 2. Batched base projection `[k_r; q_tilde_r] * M_0` against frozen `MaskedOperand` `M_0` (2 x hd by hd x hd).
+            let (mut u_acc, mut o_acc) = if self.m0_nonzero {
+                let kq_vh: Vec<Aw<R>> = (0..nv)
+                    .map(|h| {
+                        let kh = h / gqa;
+                        let mut both = k_nk[kh].clone();
+                        both.extend(&q_nk[kh]);
+                        both
+                    })
+                    .collect();
+                let mk_mq_h = if use_masked_m0 {
+                    debug_assert_eq!(self.m0_masked.len(), nv);
+                    let m0_refs: Vec<&MaskedOperand<R>> = self.m0_masked.iter().collect();
+                    tally::<R>(p, "matmul_masked", nv * 2 * hd, mm_masked_words(nv, 2, hd, hd));
+                    p.matmul_masked_a(D0, &kq_vh, &m0_refs, 2, hd, hd, false)
+                } else {
+                    tally::<R>(p, "matmul", nv * 2 * hd, mm_words(nv, 2, hd, hd, false));
+                    p.matmul_pair_r(D0, &kq_vh, &self.m0, 2, hd, hd, false)
+                };
+                let mut u_base_cat = Aw::<R>::default();
+                let mut o_base_cat = Aw::<R>::default();
+                for mh in &mk_mq_h {
+                    u_base_cat.extend(&mh.range(0..hd));
+                    o_base_cat.extend(&mh.range(hd..2 * hd));
+                }
+                let mut both_base = u_base_cat;
+                both_base.extend(&o_base_cat);
+                let both_hat = tv(p, &both_base, 47, CHUNKBUF_M0_K_SHIFT); // 2^22
+                let u_base_hat = both_hat.range(0..val_dim);
+                let o_base_hat = both_hat.range(val_dim..2 * val_dim);
+                let mut uo_hat = u_base_hat;
+                uo_hat.extend(&o_base_hat);
+                let uo_map: Vec<u32> = (0..2 * val_dim).map(|i| ((i % val_dim) / hd) as u32).collect();
+                let uo_scaled = mul_map(p, &uo_hat, gamma_base, &uo_map); // 2^(22 + 20) = 2^42
+                (uo_scaled.range(0..val_dim), uo_scaled.range(val_dim..2 * val_dim))
+            } else {
+                (Aw::zeros(val_dim), Aw::zeros(val_dim))
+            };
+
+            // 3. Within-chunk delta sum for retrieval `u_r` (for buffered entries `0..tau`).
+            if tau > 0 {
+                let k_mat_nk: Vec<Aw<R>> = (0..nk)
+                    .map(|kh| {
+                        let mut mat = Aw::<R>::default();
+                        for ks in &self.k_buf[kh] {
+                            mat.extend(ks);
+                        }
+                        mat
+                    })
+                    .collect();
+                tally::<R>(p, "matmul", nk * tau, mm_words(nk, tau, hd, 1, false));
+                let kk_h = p.matmul_pair_r(D0, &k_mat_nk, &k_nk, tau, hd, 1, false); // 2^32
+                let mut kk_cat = Aw::<R>::default();
+                for kh_out in &kk_h {
+                    kk_cat.extend(kh_out);
+                }
+                let kk20 = tv(p, &kk_cat, 34, CHUNKBUF_KK_SHIFT); // nk * tau at 2^20
+
+                let mut g_flat = Aw::<R>::default();
+                let mut kk_map = Vec::with_capacity(nv * tau);
+                for h in 0..nv {
+                    let kh = h / gqa;
+                    for s in 0..tau {
+                        g_flat.extend(&self.gamma_buf[s].range(h..h + 1));
+                        kk_map.push((kh * tau + s) as u32);
+                    }
+                }
+                let c_prod = mul_map(p, &g_flat, &kk20, &kk_map); // 2^40
+                let c20 = tvd(p, &c_prod, 42, CHUNKBUF_F_A, Some(D0)); // 2^20
+                let c_pair = R::pair_held_w(p, &c20, D0);
+                let c_vh: Vec<Aw<R>> = (0..nv).map(|h| c_pair.range(h * tau..(h + 1) * tau)).collect();
+                let d_mat_vh: Vec<Aw<R>> = (0..nv)
+                    .map(|h| {
+                        let mut mat = Aw::<R>::default();
+                        for ds in &self.d_buf[h] {
+                            mat.extend(ds);
+                        }
+                        mat
+                    })
+                    .collect();
+                tally::<R>(p, "matmul", nv * hd, mm_words(nv, 1, tau, hd, false));
+                let delta_u_h = p.matmul_pair_r(D0, &c_vh, &d_mat_vh, 1, tau, hd, false); // 2^42
+                let mut delta_u = Aw::<R>::default();
+                for du in &delta_u_h {
+                    delta_u.extend(du);
+                }
+                u_acc = u_acc.add(&delta_u);
+            }
+
+            // 4. Write vector `d_r = Trunc_{f_a}(beta_r * (v_r - u_r))` at `2^22`, pair-held by `D0`.
+            let diff = if self.m0_nonzero || tau > 0 {
+                let u_r = tv(p, &u_acc, 47, CHUNKBUF_F_A); // 2^22
+                v_r.sub(&u_r)
+            } else {
+                v_r
+            };
+            let d_prod = mul_rows(p, &diff, &beta_r, hd); // 2^(22 + 20) = 2^42
+            let d22 = tvd(p, &d_prod, 47, CHUNKBUF_F_A, Some(D0)); // 2^22
+            let d_pair = R::pair_held_w(p, &d22, D0);
+            for kh in 0..nk {
+                self.k_buf[kh].push(k_nk[kh].clone());
+            }
+            for h in 0..nv {
+                self.d_buf[h].push(d_pair.range(h * hd..(h + 1) * hd));
+            }
+            let tau_next = tau + 1;
+
+            // 5. Readout `o_tilde_r = S_{t+1}^T q_tilde_r` at `2^22`.
+            let k_mat_all_nk: Vec<Aw<R>> = (0..nk)
+                .map(|kh| {
+                    let mut mat = Aw::<R>::default();
+                    for ks in &self.k_buf[kh] {
+                        mat.extend(ks);
+                    }
+                    mat
+                })
+                .collect();
+            tally::<R>(p, "matmul", nk * tau_next, mm_words(nk, tau_next, hd, 1, false));
+            let kq_h = p.matmul_pair_r(D0, &k_mat_all_nk, &q_nk, tau_next, hd, 1, false); // 2^32
+            let mut kq_cat = Aw::<R>::default();
+            for kh_out in &kq_h {
+                kq_cat.extend(kh_out);
+            }
+            let kq20 = tv(p, &kq_cat, 34, CHUNKBUF_KK_SHIFT); // nk * tau_next at 2^20
+
+            let cq_flat = if tau > 0 {
+                let mut g_flat = Aw::<R>::default();
+                let mut kq_old_map = Vec::with_capacity(nv * tau);
+                for h in 0..nv {
+                    let kh = h / gqa;
+                    for s in 0..tau {
+                        g_flat.extend(&self.gamma_buf[s].range(h..h + 1));
+                        kq_old_map.push((kh * tau_next + s) as u32);
+                    }
+                }
+                let cq_old_prod = mul_map(p, &g_flat, &kq20, &kq_old_map); // 2^40
+                let cq_old = tvd(p, &cq_old_prod, 42, CHUNKBUF_F_A, Some(D0)); // nv * tau at 2^20
+                let mut combined = Aw::<R>::default();
+                for h in 0..nv {
+                    let kh = h / gqa;
+                    combined.extend(&cq_old.range(h * tau..(h + 1) * tau));
+                    let last_idx = kh * tau_next + tau;
+                    combined.extend(&kq20.range(last_idx..last_idx + 1));
+                }
+                combined
+            } else {
+                let last_idx: Vec<usize> = (0..nv).map(|h| h / gqa).collect();
+                kq20.gather(&last_idx)
+            };
+            let cq_pair = R::pair_held_w(p, &cq_flat, D0);
+            let cq_vh: Vec<Aw<R>> = (0..nv).map(|h| cq_pair.range(h * tau_next..(h + 1) * tau_next)).collect();
+            let d_mat_all_vh: Vec<Aw<R>> = (0..nv)
+                .map(|h| {
+                    let mut mat = Aw::<R>::default();
+                    for ds in &self.d_buf[h] {
+                        mat.extend(ds);
+                    }
+                    mat
+                })
+                .collect();
+            tally::<R>(p, "matmul", nv * hd, mm_words(nv, 1, tau_next, hd, false));
+            let delta_o_h = p.matmul_pair_r(D0, &cq_vh, &d_mat_all_vh, 1, tau_next, hd, false); // 2^42
+            let mut delta_o = Aw::<R>::default();
+            for do_h in &delta_o_h {
+                delta_o.extend(do_h);
+            }
+            o_acc = o_acc.add(&delta_o);
+            let o_tilde_r = tv(p, &o_acc, 47, CHUNKBUF_F_A); // nv * hd at 2^22
+            core_all.extend(&o_tilde_r);
+            self.tokens += 1;
+
+            // 6. Oblivious Chunk Flush on exact public cadence `W`.
+            if tau_next == self.cfg.chunk_size {
+                let w = self.cfg.chunk_size;
+                let d_tilde_vh: Vec<Aw<R>> = if w > 1 {
+                    let mut d_old = Aw::<R>::default();
+                    let mut g_old = Aw::<R>::default();
+                    for h in 0..nv {
+                        for s in 0..w - 1 {
+                            d_old.extend(&self.d_buf[h][s]);
+                            g_old.extend(&self.gamma_buf[s].range(h..h + 1));
+                        }
+                    }
+                    let d_scaled = mul_rows(p, &d_old, &g_old, hd); // 2^42
+                    let d_tr = tvd(p, &d_scaled, 47, CHUNKBUF_F_A, Some(D0)); // 2^22
+                    let d_tr_pair = R::pair_held_w(p, &d_tr, D0);
+                    (0..nv)
+                        .map(|h| {
+                            let mut mat = d_tr_pair.range(h * (w - 1) * hd..(h + 1) * (w - 1) * hd);
+                            mat.extend(&self.d_buf[h][w - 1]);
+                            mat
+                        })
+                        .collect()
+                } else {
+                    (0..nv).map(|h| self.d_buf[h][0].clone()).collect()
+                };
+
+                let kt_nk: Vec<Aw<R>> = (0..nk).map(|kh| transpose(&k_mat_all_nk[kh], w, hd)).collect();
+                let kt_vh: Vec<Aw<R>> = (0..nv).map(|h| kt_nk[h / gqa].clone()).collect();
+                tally::<R>(p, "matmul", nv * hh, mm_words(nv, hd, w, hd, false));
+                let upd_h = p.matmul_pair_r(D0, &kt_vh, &d_tilde_vh, hd, w, hd, false); // 2^38
+                let lshift = R::from_i128(1i128 << CHUNKBUF_FLUSH_LSHIFT);
+                let mut upd_cat = Aw::<R>::default();
+                for u in &upd_h {
+                    upd_cat.extend(&u.scale(lshift)); // free local << 6 -> 2^44
+                }
+
+                let gam_final = self.gamma_base.as_ref().unwrap();
+                let mut m_raw = if self.m0_nonzero {
+                    let mut flat_m0 = Aw::<R>::default();
+                    for mh in &self.m0 {
+                        flat_m0.extend(mh);
+                    }
+                    let m0_dec = mul_rows(p, &flat_m0, gam_final, hh); // 2^(24 + 20) = 2^44
+                    m0_dec.add(&upd_cat)
+                } else {
+                    upd_cat
+                };
+                if self.cfg.decayed_ef && self.m0_nonzero {
+                    let mut flat_r = Aw::<R>::default();
+                    for rh in &self.r_ef {
+                        flat_r.extend(rh);
+                    }
+                    let r_prod = mul_rows(p, &flat_r, gam_final, hh); // |R_prev| < 2^20 -> < 2^40
+                    let r_dec = tv(p, &r_prod, 42, CHUNKBUF_F_A); // back to 2^(F_S + F_A) remainder scale
+                    m_raw = m_raw.add(&r_dec);
+                }
+
+                let m_next = tvd(p, &m_raw, 49, CHUNKBUF_F_A, Some(D0)); // 2^24
+                if self.cfg.decayed_ef {
+                    let scale_a = R::from_i128(1i128 << CHUNKBUF_F_A);
+                    let r_next = m_raw.sub(&m_next.scale(scale_a)); // local remainder: 0 bytes!
+                    for h in 0..nv {
+                        self.r_ef[h] = r_next.range(h * hh..(h + 1) * hh);
+                    }
+                }
+                let m_next_pair = R::pair_held_w(p, &m_next, D0);
+                for h in 0..nv {
+                    self.m0[h] = m_next_pair.range(h * hh..(h + 1) * hh);
+                }
+                self.m0_nonzero = true;
+                self.flushes += 1;
+
+                // Pre-mask frozen `M_0` ONCE for the next `W` steps via `MaskedOperand`!
+                if use_masked_m0 {
+                    tally::<R>(p, "mask_m0", nv * hh, 2 * nv * hh);
+                    self.m0_masked = (0..nv).map(|_| MaskedOperand::new(hd)).collect();
+                    p.mask_append_a(D0, &self.m0, &mut self.m0_masked);
+                }
+
+                for kh in 0..nk {
+                    self.k_buf[kh].clear();
+                }
+                for h in 0..nv {
+                    self.d_buf[h].clear();
+                }
+                self.gamma_buf.clear();
+                self.gamma_base = None;
+            }
+        }
+
+        core_all
     }
 }
 
-impl<R: AuthRing> Default for GdnRecurrentState<R> {
+impl<R: AuthRing> Default for GdnChunkBufState<R> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-/// One GDN layer's mixer using the **constant-size `NV x HD x HD` recurrent state** ([`GdnRecurrentState`]),
+/// One GDN layer's mixer using **Chunk-Buffered Reciprocal-Free Lazy Flush** ([`GdnChunkBufState`]),
 /// routing every projection through `backend`. Returns `h1 = x0 + attn(x0)` at `2^24`.
-pub fn gdn_mixer_recurrent_with_backend<R: BlockRing, B: ProjectionBackend<R> + ?Sized>(
+pub fn gdn_mixer_chunkbuf_with_backend<R: BlockRing, B: ProjectionBackend<R> + ?Sized>(
     p: &mut Party,
     plan: &Plan,
     pr: &PlanR,
     x0: &Aw<R>,
-    state: &mut GdnRecurrentState<R>,
+    state: &mut GdnChunkBufState<R>,
     trace: bool,
     backend: &mut B,
 ) -> Aw<R> {
@@ -975,8 +1818,8 @@ pub fn gdn_mixer_recurrent_with_backend<R: BlockRing, B: ProjectionBackend<R> + 
         cfg.qkv_dim(),
         cfg.linear_conv_kernel_dim,
     );
-    let (key_dim, val_dim) = (cfg.key_dim(), cfg.val_dim());
-    let gqa = nv / nk;
+    let key_dim = cfg.key_dim();
+    assert_eq!(state.nk, nk);
     assert_eq!(state.nv, nv);
     assert_eq!(state.hd, hd);
     let t = x0.len() / d_model;
@@ -995,95 +1838,30 @@ pub fn gdn_mixer_recurrent_with_backend<R: BlockRing, B: ProjectionBackend<R> + 
         );
         c.range(tail_rows * qkv_dim..c.len())
     };
-    let GdnFront { qkv, z, qkn, v, beta, g } = gdn_front_with_backend(p, plan, pr, x0, t, &conv, trace, backend);
+    // Unit-norm `q_tilde` and `k` directly at `2^{CHUNKBUF_F_K = 16}`.
+    let GdnFront { qkv, z, qkn, v, beta, g } = gdn_front_with_backend(p, plan, pr, x0, t, &conv, true, trace, backend);
 
-    // ---- per-token decay factors `dec_r = exp(g_r)` at `2^24` (one batched spline call for the whole chunk) ----
+    // ---- per-token decay factors `alpha_r = exp(g_r)` and `beta_r` at `2^{CHUNKBUF_F_A = 20}` ----
     p.stage("decay_exp");
-    let dec = decay_r(p, plan, &g); // t * nv at 2^24
+    let dec24 = decay_r(p, plan, &g); // t * nv at 2^24
+    let mut ab24 = dec24;
+    ab24.extend(&beta);
+    let ab20 = tv(p, &ab24, 24 + 2, 24 - CHUNKBUF_F_A); // 2^20
+    let (alpha20, beta20) = (ab20.range(0..t * nv), ab20.range(t * nv..2 * t * nv));
 
-    // ---- constant-size `NV x HD x HD` recurrent gated delta rule ----
-    p.stage("gdn_recurrent");
+    // ---- ChunkBuf reciprocal-free lazy-flush GDN core ----
+    p.stage("gdn_chunkbuf");
     tally::<R>(p, "to_pair", qkn.len(), 2 * qkn.len());
     let qkp = p.to_pair_r(&qkn, D0);
-    let hh = hd * hd;
-    let mut core_all = Aw::<R>::default();
+    let q_idx: Vec<usize> = (0..t).flat_map(|r| r * 2 * key_dim..r * 2 * key_dim + key_dim).collect();
+    let k_idx: Vec<usize> = (0..t).flat_map(|r| r * 2 * key_dim + key_dim..(r + 1) * 2 * key_dim).collect();
+    let q_tilde_pair = qkp.gather(&q_idx);
+    let k_pair = qkp.gather(&k_idx);
+    // Lift `v` from `2^16` to `2^{CHUNKBUF_F_D = 22}` locally (`<< 6`, 0 bytes).
+    let v22 = v.scale(R::from_i128(1i128 << (CHUNKBUF_F_D - 16)));
 
-    for r in 0..t {
-        let dec_r = dec.range(r * nv..(r + 1) * nv); // nv at 2^24
-        let beta_r = beta.range(r * nv..(r + 1) * nv); // nv at 2^24
-        let v_r = v.range(r * val_dim..(r + 1) * val_dim); // nv * hd at 2^16
-        let q_vh: Vec<Aw<R>> = (0..nv)
-            .map(|h| {
-                let kh_ = h / gqa;
-                let off = r * 2 * key_dim + kh_ * hd;
-                qkp.range(off..off + hd)
-            })
-            .collect();
-        let k_vh: Vec<Aw<R>> = (0..nv)
-            .map(|h| {
-                let kh_ = h / gqa;
-                let off = r * 2 * key_dim + key_dim + kh_ * hd;
-                qkp.range(off..off + hd)
-            })
-            .collect();
-
-        // 1 & 2: Decay state `S <- exp(g_r) * S` and read `kv = k_r^T S` (skipped when state is identically zero).
-        let diff = if state.tokens > 0 {
-            let mut flat_s = Aw::<R>::default();
-            for sh in &state.s {
-                flat_s.extend(sh);
-            }
-            let decayed = mul_rows(p, &flat_s, &dec_r, hh); // 2^(22 + 24) = 2^46
-            let decayed = tvd(p, &decayed, 46 + 6, 24, Some(D0)); // 2^22
-            let decayed = R::pair_held_w(p, &decayed, D0);
-            for h in 0..nv {
-                state.s[h] = decayed.range(h * hh..(h + 1) * hh);
-            }
-            tally::<R>(p, "matmul", nv * hd, mm_words(nv, 1, hd, hd, false));
-            let kv_h = p.matmul_pair_r(D0, &k_vh, &state.s, 1, hd, hd, false); // 2^(24 + 22) = 2^46
-            let mut kv_cat = Aw::<R>::default();
-            for kh_ in &kv_h {
-                kv_cat.extend(kh_);
-            }
-            let kv16 = tv(p, &kv_cat, 46 + 6, 30); // 2^16
-            v_r.sub(&kv16)
-        } else {
-            v_r
-        };
-
-        // 3: Delta `delta_r = (v_r - kv) * beta_r` at `2^22`, pair-held by `D0`.
-        let d40 = mul_rows(p, &diff, &beta_r, hd); // 2^(16 + 24) = 2^40
-        let d22 = tvd(p, &d40, 46, 18, Some(D0)); // 2^22
-        let d_pair = R::pair_held_w(p, &d22, D0);
-        let delta_vh: Vec<Aw<R>> = (0..nv).map(|h| d_pair.range(h * hd..(h + 1) * hd)).collect();
-
-        // 4: Rank-1 state update `S <- S + k_r * delta_r^T` (`hd x 1` by `1 x hd` -> `hd x hd` at `2^22`).
-        tally::<R>(p, "matmul", nv * hh, mm_words(nv, hd, 1, hd, false));
-        let upd_h = p.matmul_pair_r(D0, &k_vh, &delta_vh, hd, 1, hd, false); // 2^(24 + 22) = 2^46
-        let mut upd_cat = Aw::<R>::default();
-        for u in &upd_h {
-            upd_cat.extend(u);
-        }
-        let upd22 = tvd(p, &upd_cat, 46 + 6, 24, Some(D0)); // 2^22
-        let upd22 = R::pair_held_w(p, &upd22, D0);
-        for h in 0..nv {
-            let uh = upd22.range(h * hh..(h + 1) * hh);
-            state.s[h] = if state.tokens > 0 { state.s[h].add(&uh) } else { uh };
-        }
-
-        // 5: Query readout `core_r = q_r^T S` (`1 x hd` by `hd x hd` -> `1 x hd` at `2^22`).
-        tally::<R>(p, "matmul", nv * hd, mm_words(nv, 1, hd, hd, false));
-        let core_h = p.matmul_pair_r(D0, &q_vh, &state.s, 1, hd, hd, false); // 2^(24 + 22) = 2^46
-        let mut core_cat = Aw::<R>::default();
-        for ch in &core_h {
-            core_cat.extend(ch);
-        }
-        let core22 = tv(p, &core_cat, 46 + 6, 24); // 2^22
-        core_all.extend(&core22);
-        state.tokens += 1;
-    }
-
-    trc(p, trace, "core", 22, &core_all);
+    let core_all = state.step_core(p, &q_tilde_pair, &k_pair, &v22, &alpha20, &beta20, t);
+    trc(p, trace, "core_tilde", CHUNKBUF_F_D, &core_all);
 
     // Keep strictly at most `conv_k - 1` trailing pre-conv rows (constant size).
     let mut tl = tail;
@@ -1091,30 +1869,39 @@ pub fn gdn_mixer_recurrent_with_backend<R: BlockRing, B: ProjectionBackend<R> + 
     let keep = (tail_rows + t).min(conv_k.saturating_sub(1));
     state.qkv_tail = tl.range((tail_rows + t - keep) * qkv_dim..tl.len());
 
-    gdn_back_with_backend(p, plan, pr, &core_all, &z, x0, t, trace, backend)
+    gdn_back_with_backend(p, plan, pr, &core_all, &z, x0, t, true, trace, backend)
 }
 
-/// Default local-matmul wrapper around [`gdn_mixer_recurrent_with_backend`].
-pub fn gdn_mixer_recurrent_r<R: BlockRing>(
+/// Default local-matmul wrapper around [`gdn_mixer_chunkbuf_with_backend`].
+pub fn gdn_mixer_chunkbuf_r<R: BlockRing>(
     p: &mut Party,
     plan: &Plan,
     pr: &PlanR,
     x0: &Aw<R>,
-    state: &mut GdnRecurrentState<R>,
+    state: &mut GdnChunkBufState<R>,
     trace: bool,
 ) -> Aw<R> {
-    gdn_mixer_recurrent_with_backend(p, plan, pr, x0, state, trace, &mut LocalShareMatmul)
+    gdn_mixer_chunkbuf_with_backend(p, plan, pr, x0, state, trace, &mut LocalShareMatmul)
 }
 
-/// Unified GDN carried state: constant-size recurrent `NV x 128 x 128` matrix (default!) or history-backed `GdnPast`.
+/// Unified GDN carried state: **Chunk-Buffered Reciprocal-Free Lazy Flush** ([`GdnChunkBufState`], `W = 32` default!)
+/// or history-backed [`GdnPast`] (for short-context comparison / tree verification).
 pub enum GdnState<R: AuthRing> {
-    Recurrent(GdnRecurrentState<R>),
+    ChunkBuf(GdnChunkBufState<R>),
     Past(GdnPast<R>),
 }
 
 impl<R: AuthRing> GdnState<R> {
+    pub fn chunkbuf(cfg: &BonsaiConfig) -> Self {
+        Self::ChunkBuf(GdnChunkBufState::for_config(cfg))
+    }
+
+    pub fn chunkbuf_with(cfg: &BonsaiConfig, cb_cfg: ChunkBufConfig) -> Self {
+        Self::ChunkBuf(GdnChunkBufState::for_config_with(cfg, cb_cfg))
+    }
+
     pub fn recurrent(cfg: &BonsaiConfig) -> Self {
-        Self::Recurrent(GdnRecurrentState::for_config(cfg))
+        Self::chunkbuf(cfg)
     }
 
     pub fn past(cfg: &BonsaiConfig) -> Self {
@@ -1199,7 +1986,7 @@ pub fn gdn_mixer_with_backend<R: BlockRing, B: ProjectionBackend<R> + ?Sized>(
         );
         c.range(tail_rows * qkv_dim..c.len())
     };
-    let GdnFront { qkv, z, qkn, v, beta, g } = gdn_front_with_backend(p, plan, pr, x0, t, &conv, trace, backend);
+    let GdnFront { qkv, z, qkn, v, beta, g } = gdn_front_with_backend(p, plan, pr, x0, t, &conv, false, trace, backend);
 
     // ---- decay over (new token, earlier token) pairs ----
     p.stage("decay_exp");
@@ -1384,7 +2171,7 @@ pub fn gdn_mixer_with_backend<R: BlockRing, B: ProjectionBackend<R> + ?Sized>(
     let keep = (tail_rows + t).min(conv_k.saturating_sub(1));
     past.qkv_tail = tl.range((tail_rows + t - keep) * qkv_dim..tl.len());
     past.n = tn;
-    gdn_back_with_backend(p, plan, pr, &core, &z, x0, t, trace, backend)
+    gdn_back_with_backend(p, plan, pr, &core, &z, x0, t, false, trace, backend)
 }
 
 /// Default local-matmul wrapper around [`gdn_mixer_with_backend`].

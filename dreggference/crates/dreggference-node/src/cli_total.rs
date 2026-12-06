@@ -13,6 +13,10 @@ use solana_address::Address;
 use solana_signer::Signer;
 
 use crate::binwire::{encode_cosigned_bin, QueryBinReq};
+use crate::bonsai_engine::{
+    cosine_f32, generate_greedy, BonsaiGgufModel, BonsaiRunConfig, ClearFp32Backend,
+    InProcessStreamReinsPireBackend, TcpDarkPouwWorkerBackend,
+};
 use crate::chain::load_keypair_file;
 use crate::channel::{hex_decode_fixed, hex_encode, KeygateSigner, LocalSigner, StateSigner, UserChannel};
 use crate::chat_pipeline::{
@@ -20,6 +24,7 @@ use crate::chat_pipeline::{
     ChatWorkerServer, DelegationPolicy,
 };
 use crate::enclave_quorum::TeeVendor;
+use crate::gguf_import::ScaleQuantMode;
 use crate::http_node::{HttpWorkerClient, SettleChannelRequest, STREAM_CRS};
 use crate::inference::{ModelSketchBundle, SecurityTier};
 use crate::passkey::{PasskeyPin, PinnedPasskey};
@@ -29,6 +34,15 @@ use crate::quorum_net::{QuorumClient, QuorumPins, ShardEndpoint};
 use tee_verify_core::{root_certificate, TrustAnchors, VerifyTime};
 
 pub const USAGE: &str = r#"
+CONFIDENTIAL TERNARY BONSAI 2.5 (PRIMARY ARCHITECTURE, PTQ1_0 GGUF, ChunkBuf W=32 GDN + GQA + blk.64 MTP):
+  bonsai-infer           --gguf FILE [--tokens ID1,ID2,...] [--max-new 8] [--security 80|128]
+                         [--chunk-w 8|16|32] [--act-bits 8|10] [--stream-lm-head]
+                         [--worker-tcp HOST:PORT [--pin-worker-pubkey HEX]] [--verify-fp32]
+                         Run end-to-end confidential StreamReinsPIRe Bonsai 2.5 inference (in-process
+                         or over DPW1 TCP to llama-dark-pouw-worker) with sovereign client nonlinearities.
+  bonsai-reference       --gguf FILE [--tokens ID1,ID2,...] [--max-new 8]
+                         Run cleartext exact FP32 Bonsai 2.5 reference inference directly on a PTQ1_0 GGUF.
+
 SHARD QUORUM (one OS process per shard, no weights; evidence is vendor-native and verified
 against pinned X.509 roots):
   shard-serve            --listen HOST:PORT --vendor snp|tdx|nitro --evidence-pki DIR
@@ -40,7 +54,7 @@ against pinned X.509 roots):
            --pin-anchor nitro=ROOT --allow-binary SHA384 [--min-vendors 3]
            (ROOT is the vendor's root certificate, PEM or DER; repeat --pin-anchor to add roots)
 
-CONFIDENTIAL TEXT CHAT (SmolLM2-135M-Instruct, one DRGCHN01 voucher per matrix query):
+LEGACY COMPATIBILITY (SmolLM2-135M fast test pipeline):
   chat-export            --model-dir DIR --out-dir CLIENT --sign-keypair KP [--max-rows 64] [--model-id 1]
   chat-serve             --listen HOST:PORT --model-dir DIR --keypair KP [--max-rows 64] [--fee 1]
                          [--cheat-matrix I]
@@ -55,7 +69,17 @@ CONFIDENTIAL TEXT CHAT (SmolLM2-135M-Instruct, one DRGCHN01 voucher per matrix q
 "#;
 
 pub fn handles(sub: &str) -> bool {
-    matches!(sub, "shard-serve" | "quorum-query" | "chat-export" | "chat-serve" | "chat-query" | "chat-reference")
+    matches!(
+        sub,
+        "bonsai-infer"
+            | "bonsai-reference"
+            | "shard-serve"
+            | "quorum-query"
+            | "chat-export"
+            | "chat-serve"
+            | "chat-query"
+            | "chat-reference"
+    )
 }
 
 struct Flags(std::vec::IntoIter<String>);
@@ -148,6 +172,8 @@ impl QuorumFlags {
 pub fn run(sub: &str, rpc_url: &str, program_id: Option<&str>, args: Vec<String>) -> Result<(), String> {
     let args = Flags(args.into_iter());
     match sub {
+        "bonsai-infer" => bonsai_infer(args),
+        "bonsai-reference" => bonsai_reference(args),
         "shard-serve" => shard_serve(args),
         "quorum-query" => quorum_query(args),
         "chat-export" => chat_export(args),
@@ -156,6 +182,136 @@ pub fn run(sub: &str, rpc_url: &str, program_id: Option<&str>, args: Vec<String>
         "chat-reference" => chat_reference(args),
         other => Err(format!("unknown subcommand '{other}'")),
     }
+}
+
+fn parse_token_csv(s: &str) -> Result<Vec<u32>, String> {
+    s.split(',')
+        .filter(|p| !p.trim().is_empty())
+        .map(|p| p.trim().parse::<u32>().map_err(|_| format!("bad token id '{p}'")))
+        .collect()
+}
+
+fn default_bonsai_prompt(model: &BonsaiGgufModel) -> Vec<u32> {
+    model
+        .lookup_exact_tokens(&["The", "Ġcapital", "Ġof", "ĠFrance", "Ġis"])
+        .unwrap_or_else(|| vec![1, 2, 3, 4])
+}
+
+fn bonsai_infer(mut args: Flags) -> Result<(), String> {
+    let mut gguf: Option<PathBuf> = None;
+    let mut tokens_opt: Option<Vec<u32>> = None;
+    let mut max_new = 8usize;
+    let mut run_cfg = BonsaiRunConfig::default();
+    let mut worker_tcp: Option<String> = None;
+    let mut pin_worker_pk: Option<[u8; 32]> = None;
+    let mut verify_fp32 = false;
+
+    while let Some(f) = args.next() {
+        match f.as_str() {
+            "--gguf" => gguf = Some(PathBuf::from(args.value(&f)?)),
+            "--tokens" => tokens_opt = Some(parse_token_csv(&args.value(&f)?)?),
+            "--max-new" => max_new = args.parsed(&f)?,
+            "--security" => {
+                run_cfg.security = SecurityTier::parse_bits(args.parsed(&f)?).map_err(|e| e.to_string())?;
+            }
+            "--chunk-w" => run_cfg.chunk_w = args.parsed(&f)?,
+            "--act-bits" => run_cfg.act_bits = args.parsed(&f)?,
+            "--no-decayed-ef" => run_cfg.decayed_ef = false,
+            "--stream-lm-head" => run_cfg.stream_lm_head = true,
+            "--worker-tcp" => worker_tcp = Some(args.value(&f)?),
+            "--pin-worker-pubkey" => pin_worker_pk = Some(hex_decode_fixed::<32>(&args.value(&f)?)?),
+            "--verify-fp32" => verify_fp32 = true,
+            other => return Err(format!("unknown flag for bonsai-infer: {other}")),
+        }
+    }
+    let gguf = need(gguf, "--gguf")?;
+    let model = BonsaiGgufModel::load(&gguf, true).map_err(|e| e.to_string())?;
+    let prompt = tokens_opt.unwrap_or_else(|| default_bonsai_prompt(&model));
+    let local_lm = if run_cfg.stream_lm_head {
+        None
+    } else {
+        Some((ScaleQuantMode::ColMaxNorm7, run_cfg.act_bits))
+    };
+
+    let conf = if let Some(addr) = worker_tcp {
+        let mut backend =
+            TcpDarkPouwWorkerBackend::connect(&addr, run_cfg.clone(), pin_worker_pk).map_err(|e| e.to_string())?;
+        generate_greedy(&model, &mut backend, &prompt, max_new, &run_cfg, false, local_lm)
+            .map_err(|e| e.to_string())?
+    } else {
+        let mut backend = InProcessStreamReinsPireBackend::new(run_cfg.clone());
+        let trunk = model.trunk_weights();
+        backend.prepare_all_parallel(&trunk).map_err(|e| e.to_string())?;
+        generate_greedy(&model, &mut backend, &prompt, max_new, &run_cfg, false, local_lm)
+            .map_err(|e| e.to_string())?
+    };
+
+    println!(
+        "bonsai-infer OK | model={} layers={} tier={} chunk_w={} act_bits={} queries={} limbs={} sk_reads={} receipts={} setup_ms={:.0} prestage_ms={:.0} infer_ms={:.0}",
+        model.config.name,
+        model.config.num_layers,
+        run_cfg.security.name(),
+        run_cfg.chunk_w,
+        run_cfg.act_bits,
+        conf.stats.stream_queries,
+        conf.stats.total_limbs,
+        conf.stats.sk_reads,
+        conf.stats.verified_receipts,
+        conf.stats.setup_ms,
+        conf.stats.prestage_ms,
+        conf.stats.infer_ms
+    );
+    println!("prompt_tokens={:?}", conf.prompt_tokens);
+    println!("generated_tokens={:?}", conf.generated_tokens);
+    if let Some(ref txt) = conf.text {
+        println!("text={txt:?}");
+    }
+    if verify_fp32 {
+        let mut fp32 = ClearFp32Backend::default();
+        let ref_res = generate_greedy(&model, &mut fp32, &prompt, max_new, &run_cfg, true, None)
+            .map_err(|e| e.to_string())?;
+        let cos = cosine_f32(&ref_res.final_logits, &conf.final_logits);
+        let exact = ref_res.generated_tokens == conf.generated_tokens;
+        println!("verify-fp32 | exact_top1_parity={exact} final_logit_cosine={cos:.6}");
+        if !exact || cos <= 0.9999 {
+            return Err(format!(
+                "verify-fp32 failed: exact={exact} cos={cos:.6} ref={:?} conf={:?}",
+                ref_res.generated_tokens, conf.generated_tokens
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn bonsai_reference(mut args: Flags) -> Result<(), String> {
+    let mut gguf: Option<PathBuf> = None;
+    let mut tokens_opt: Option<Vec<u32>> = None;
+    let mut max_new = 8usize;
+    while let Some(f) = args.next() {
+        match f.as_str() {
+            "--gguf" => gguf = Some(PathBuf::from(args.value(&f)?)),
+            "--tokens" => tokens_opt = Some(parse_token_csv(&args.value(&f)?)?),
+            "--max-new" => max_new = args.parsed(&f)?,
+            other => return Err(format!("unknown flag for bonsai-reference: {other}")),
+        }
+    }
+    let gguf = need(gguf, "--gguf")?;
+    let model = BonsaiGgufModel::load(&gguf, true).map_err(|e| e.to_string())?;
+    let prompt = tokens_opt.unwrap_or_else(|| default_bonsai_prompt(&model));
+    let mut fp32 = ClearFp32Backend::default();
+    let cfg = BonsaiRunConfig::default();
+    let res = generate_greedy(&model, &mut fp32, &prompt, max_new, &cfg, true, None)
+        .map_err(|e| e.to_string())?;
+    println!(
+        "bonsai-reference OK | model={} layers={} infer_ms={:.0}",
+        model.config.name, model.config.num_layers, res.stats.infer_ms
+    );
+    println!("prompt_tokens={:?}", res.prompt_tokens);
+    println!("generated_tokens={:?}", res.generated_tokens);
+    if let Some(ref txt) = res.text {
+        println!("text={txt:?}");
+    }
+    Ok(())
 }
 
 fn park() -> ! {

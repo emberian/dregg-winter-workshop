@@ -1,0 +1,3478 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! End-to-end confidential Ternary Bonsai 2.5 (`2B` & `27B` + `blk.64` MTP) engine for
+//! `dreggference-node`.
+//!
+//! Wires `dreggference-node` directly onto `bonsai-model` (`BonsaiConfig`, `ChunkBufClear`
+//! reciprocal-free `W = 32` GDN, `signed_fwht_f32`, `StreamReinsPIReBackend`) and
+//! `dark-pouw::stream_reinspire`:
+//!
+//! - **In-process confidential `StreamReinsPIRe`** ([`InProcessStreamReinsPireBackend`]): runs real
+//!   `StreamServerLayer` (with wavefront `prestage_mask` + `apply_prestaged_scan`), `StreamSession`,
+//!   and pre-decrypt `DirectStreamSketch` verification (`sk_reads == 0` on tamper) over per-column
+//!   max-normalized `ColMaxNorm7` `IntWeight`s and exact per-token symmetric `absmax` activations
+//!   (`B_act = 10` or `8`, zero sigma-clamping) with exact balanced-radix limb splitting.
+//! - **TCP `llama-dark-pouw-worker` execution** ([`TcpDarkPouwWorkerBackend`]): speaks the exact
+//!   `DPW1` binary TCP protocol (`MSG_HELLO`, `MSG_REGISTER`, `MSG_SESSION`, `MSG_STREAM_QUERY`,
+//!   `MSG_OPEN_Y_COL`, `MSG_RECEIPT_INFO`) with strict Ed25519 `WorkerReceipt` verification AND
+//!   pre-decrypt `DirectStreamSketch` verification.
+//! - **Sovereign client nonlinearities (`DPW_NONLIN = 0`)**: client executes RMSNorm (with
+//!   `eps_scaled = HD * eps` in `ssm_norm` after unit-norm `ChunkBuf` GDN), causal depthwise
+//!   `conv1d + SiLU`, `ChunkBuf(W = 32)` GDN recurrence with Decayed Error Feedback, partial NeoX
+//!   RoPE + GQA KV cache, SwiGLU MLP activations, and `blk.64` MTP fusion/drafting.
+//! - **3PC `bonsai-model` `ProjectionBackend` bridge** ([`Node3pcStreamReinsPireExecutor`]):
+//!   implements `bonsai_model::StreamReinsPIReExecutor` so 3-custodian `ZmExt2` sessions can
+//!   outsource linear projections over `StreamReinsPIRe` with checked `ZmExt2 <-> mod q` MAC2.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+use bonsai_model::hadamard::{signed_fwht_f32, GROUP};
+use bonsai_model::{
+    BonsaiConfig, ChunkBufClear, ChunkBufConfig, ProjDescriptor, ProjR, StreamReinsPIReExecutor,
+    M31,
+};
+use dark_3pc_core::mpc::ring::linear::Codes;
+use dark_pouw::bonsai_ternary_pouw::IntWeight;
+use dark_pouw::proof_freivalds::weight_digest_i8;
+use dark_pouw::stream_reinspire::{
+    pack_bits, unpack_bits, DirectStreamSketch, PrestagedMask, StreamLayerParams,
+    StreamMaskPublic, StreamParams, StreamReject, StreamResponse, StreamServerLayer,
+    StreamSession, WorkerReceipt, WORKER_MANIFEST_DOMAIN, WORKER_RECEIPT_WIRE_BYTES, Q_STREAM,
+};
+use dark_pouw::xof::{Digest, SeedSource};
+use rayon::prelude::*;
+use sha2::{Digest as Sha2Digest, Sha256};
+
+use crate::gguf_import::{
+    decode_ptq1_f32_blocks, quantize_activations_absmax, quantize_ptq1_columns,
+    recombine_balanced_radix_i128, split_balanced_radix_i8, GgufHeader, PrismHadamardMeta,
+    QuantizedActivations, ScaleQuantMode,
+};
+use crate::http_node::STREAM_CRS;
+use crate::inference::{InferenceError, SecurityTier};
+
+/// Dynamic bit-width of `Q_STREAM` (`54` or `58` depending on active modulus).
+#[inline]
+pub fn stream_q_bits() -> u32 {
+    64 - Q_STREAM.leading_zeros()
+}
+
+/// Canonical residue `v mod Q_STREAM` in `[0, Q_STREAM)`.
+#[inline]
+fn res_q_stream(v: i128) -> u64 {
+    v.rem_euclid(Q_STREAM as i128) as u64
+}
+
+/// Center residue `v in [0, Q_STREAM)` into `[-Q_STREAM/2, Q_STREAM/2]`.
+#[cfg(test)]
+#[inline]
+fn center_q_stream(v: u64) -> i64 {
+    if v > Q_STREAM / 2 {
+        v as i64 - Q_STREAM as i64
+    } else {
+        v as i64
+    }
+}
+
+fn engine_err(msg: impl Into<String>) -> InferenceError {
+    InferenceError::Gguf(msg.into())
+}
+
+// -----------------------------------------------------------------------------------------------
+// Configuration & Telemetry
+// -----------------------------------------------------------------------------------------------
+
+/// Runtime configuration for confidential Ternary Bonsai 2.5 execution.
+#[derive(Clone, Debug)]
+pub struct BonsaiRunConfig {
+    /// Shipping lattice security tier (`Everyday80` default; `Standard128` via `--security 128`).
+    pub security: SecurityTier,
+    /// Optional test-only ring override (`None` in production).
+    pub stream_params_override: Option<StreamParams>,
+    /// Public oblivious `ChunkBuf` GDN chunk cadence `W in {8, 16, 32}` (default `32`).
+    pub chunk_w: usize,
+    /// Enable Decayed Error Feedback (`Gamma_{W-1} R_prev`) on `ChunkBuf` flushes (default `true`).
+    pub decayed_ef: bool,
+    /// Exact per-token symmetric `absmax` activation bit width (`10` default, or `8`).
+    pub act_bits: u8,
+    /// Whether to stream `lm_head` over `StreamReinsPIRe` (when `false`, sovereign client evaluates
+    /// `lm_head` locally using the same `ColMaxNorm7` + `absmax` quantization).
+    pub stream_lm_head: bool,
+    /// Public CRS seed for `StreamReinsPIRe`.
+    pub crs_seed: Digest,
+    /// Upper bound on rows per `StreamSession` query (accounts for prefill * limbs).
+    pub max_session_rows: usize,
+}
+
+impl Default for BonsaiRunConfig {
+    fn default() -> Self {
+        Self {
+            security: SecurityTier::Everyday80,
+            stream_params_override: None,
+            chunk_w: 32,
+            decayed_ef: true,
+            act_bits: 10,
+            stream_lm_head: false,
+            crs_seed: STREAM_CRS,
+            max_session_rows: 64,
+        }
+    }
+}
+
+impl BonsaiRunConfig {
+    /// Validate all public runtime parameters without panicking.
+    pub fn validate(&self) -> Result<(), InferenceError> {
+        if !matches!(self.chunk_w, 8 | 16 | 32) {
+            return Err(InferenceError::InvalidMatrixDims(format!(
+                "chunk_w {} not in {{8, 16, 32}}",
+                self.chunk_w
+            )));
+        }
+        if !(2..=15).contains(&self.act_bits) {
+            return Err(InferenceError::InvalidMatrixDims(format!(
+                "act_bits {} outside 2..=15",
+                self.act_bits
+            )));
+        }
+        if self.max_session_rows == 0 {
+            return Err(InferenceError::InvalidMatrixDims(
+                "max_session_rows must be >= 1".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn stream_params(&self) -> StreamParams {
+        self.stream_params_override
+            .unwrap_or_else(|| self.security.stream_profile().params())
+    }
+
+    pub fn try_chunk_buf_config(&self) -> Result<ChunkBufConfig, InferenceError> {
+        self.validate()?;
+        Ok(ChunkBufConfig {
+            chunk_size: self.chunk_w,
+            decayed_ef: self.decayed_ef,
+        })
+    }
+
+    pub fn chunk_buf_config(&self) -> ChunkBufConfig {
+        ChunkBufConfig {
+            chunk_size: self.chunk_w,
+            decayed_ef: self.decayed_ef,
+        }
+    }
+}
+
+/// Execution telemetry collected across a confidential Bonsai run.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BonsaiProjStats {
+    pub projections: usize,
+    pub stream_queries: usize,
+    pub total_limbs: usize,
+    pub sk_reads: u64,
+    pub verified_receipts: usize,
+    pub setup_ms: f64,
+    pub prestage_ms: f64,
+    pub infer_ms: f64,
+}
+
+/// Output of a greedy Bonsai forward / multi-token generation run.
+#[derive(Clone, Debug)]
+pub struct BonsaiGenerationResult {
+    pub prompt_tokens: Vec<u32>,
+    pub generated_tokens: Vec<u32>,
+    /// Final-step vocabulary logits (`vocab_size`).
+    pub final_logits: Vec<f32>,
+    /// Optional decoded text (when GGUF carried `tokenizer.ggml.tokens`).
+    pub text: Option<String>,
+    pub stats: BonsaiProjStats,
+}
+
+// -----------------------------------------------------------------------------------------------
+// Bonsai GGUF Model & Weights
+// -----------------------------------------------------------------------------------------------
+
+/// One `PTQ1_0` linear projection loaded directly from a Bonsai GGUF.
+#[derive(Clone, Debug)]
+pub struct BonsaiPtq1Weight {
+    pub name: String,
+    pub k: usize,
+    pub n: usize,
+    pub rotated: bool,
+    /// Raw GGUF `PTQ1_0` block stream (`n * (k / 128) * 28` bytes).
+    pub raw_blocks: Vec<u8>,
+}
+
+impl BonsaiPtq1Weight {
+    pub fn load<R: Read + std::io::Seek>(
+        header: &GgufHeader,
+        r: &mut R,
+        name: &str,
+        hadamard: &PrismHadamardMeta,
+    ) -> Result<Self, InferenceError> {
+        let (k, n, raw_blocks) = header.read_ptq1_bytes(r, name)?;
+        Ok(Self {
+            name: name.to_string(),
+            k,
+            n,
+            rotated: hadamard.is_rotated(name),
+            raw_blocks,
+        })
+    }
+
+    /// Exact FP32 reference matrix product `Y = X * W^T` (`rows x n`), parallelized over output rows.
+    pub fn apply_fp32_rows(&self, x: &[f32], rows: usize) -> Result<Vec<f32>, InferenceError> {
+        if x.len() != rows * self.k {
+            return Err(engine_err(format!(
+                "{}: input len {} != {}*{}",
+                self.name,
+                x.len(),
+                rows,
+                self.k
+            )));
+        }
+        let kb = self.k / 128;
+        let row_stride = kb * 28;
+        let n = self.n;
+        let k = self.k;
+        let raw = &self.raw_blocks;
+
+        // Compute columns in parallel (each column decodes its own 28B blocks in L1 cache).
+        let cols: Vec<Vec<f32>> = (0..n)
+            .into_par_iter()
+            .map(|col| {
+                let mut col_out = vec![0f32; rows];
+                let mut trits = [0i8; 128];
+                let base = col * row_stride;
+                for bl in 0..kb {
+                    let blk = &raw[base + bl * 28..base + (bl + 1) * 28];
+                    let d = crate::gguf_import::f16_to_f32(u16::from_le_bytes([blk[26], blk[27]]));
+                    if d == 0.0 {
+                        continue;
+                    }
+                    crate::gguf_import::decode_ptq1_trit_block(&blk[..26], &mut trits);
+                    let k0 = bl * 128;
+                    for r in 0..rows {
+                        let xr = &x[r * k + k0..r * k + k0 + 128];
+                        let mut gsum = 0f32;
+                        for i in 0..128 {
+                            let t = trits[i];
+                            if t > 0 {
+                                gsum += xr[i];
+                            } else if t < 0 {
+                                gsum -= xr[i];
+                            }
+                        }
+                        col_out[r] += d * gsum;
+                    }
+                }
+                col_out
+            })
+            .collect();
+
+        let mut out = vec![0f32; rows * n];
+        for (col, col_vals) in cols.into_iter().enumerate() {
+            for r in 0..rows {
+                out[r * n + col] = col_vals[r];
+            }
+        }
+        Ok(out)
+    }
+
+    /// Local per-column `ColMaxNorm7` + exact `absmax` (`b_act`) matmul (used for client-local
+    /// `lm_head` when `stream_lm_head == false`).
+    pub fn apply_col_quant_rows(
+        &self,
+        x: &[f32],
+        rows: usize,
+        mode: ScaleQuantMode,
+        b_act: u8,
+    ) -> Result<Vec<f32>, InferenceError> {
+        let qa = quantize_activations_absmax(x, rows, self.k, b_act)?;
+        let kb = self.k / 128;
+        let row_stride = kb * 28;
+        let n = self.n;
+        let k = self.k;
+        let raw = &self.raw_blocks;
+
+        let cols: Result<Vec<Vec<f32>>, InferenceError> = (0..n)
+            .into_par_iter()
+            .map(|col| {
+                let base = col * row_stride;
+                let mut scales = vec![0f32; kb];
+                let mut s_max = 0f32;
+                for bl in 0..kb {
+                    let blk = &raw[base + bl * 28..base + (bl + 1) * 28];
+                    let d = crate::gguf_import::f16_to_f32(u16::from_le_bytes([blk[26], blk[27]]));
+                    scales[bl] = d;
+                    s_max = s_max.max(d);
+                }
+                let mut col_out = vec![0f32; rows];
+                if s_max == 0.0 {
+                    return Ok(col_out);
+                }
+                let (step, q_max) = mode.column_step(s_max)?;
+                let mut trits = [0i8; 128];
+                let mut acc_i64 = vec![0i64; rows];
+                for bl in 0..kb {
+                    let d = scales[bl];
+                    if d == 0.0 {
+                        continue;
+                    }
+                    let m = i64::from(mode.quantize_group(d, s_max, step, q_max));
+                    if m == 0 {
+                        continue;
+                    }
+                    let blk = &raw[base + bl * 28..base + (bl + 1) * 28];
+                    crate::gguf_import::decode_ptq1_trit_block(&blk[..26], &mut trits);
+                    let k0 = bl * 128;
+                    for r in 0..rows {
+                        let xr = &qa.data[r * k + k0..r * k + k0 + 128];
+                        let mut gsum = 0i64;
+                        for i in 0..128 {
+                            let t = trits[i];
+                            if t > 0 {
+                                gsum += i64::from(xr[i]);
+                            } else if t < 0 {
+                                gsum -= i64::from(xr[i]);
+                            }
+                        }
+                        acc_i64[r] += m * gsum;
+                    }
+                }
+                for r in 0..rows {
+                    col_out[r] =
+                        (acc_i64[r] as f64 * f64::from(qa.act_scales[r]) * f64::from(step)) as f32;
+                }
+                Ok(col_out)
+            })
+            .collect();
+        let cols = cols?;
+        let mut out = vec![0f32; rows * n];
+        for (col, col_vals) in cols.into_iter().enumerate() {
+            for r in 0..rows {
+                out[r * n + col] = col_vals[r];
+            }
+        }
+        Ok(out)
+    }
+
+    /// Build a `ColMaxNorm7` `IntWeight` (per-column `m_{g,j} in [0..=127]`, `col_scale[j] = s_{max,j}/127`).
+    pub fn to_col_max_norm7_int_weight(&self) -> Result<IntWeight, InferenceError> {
+        let qm = quantize_ptq1_columns(&self.raw_blocks, self.k, self.n, ScaleQuantMode::ColMaxNorm7)?;
+        qm.to_int_weight(&self.name)
+    }
+}
+
+/// Gated-DeltaNet mixer weights for one GDN layer (`blk.{l}.*`).
+#[derive(Clone, Debug)]
+pub struct BonsaiGdnWeights {
+    pub attn_qkv: BonsaiPtq1Weight,
+    pub attn_gate: BonsaiPtq1Weight,
+    pub ssm_out: BonsaiPtq1Weight,
+    /// `F32` `[qkv_dim, conv_kernel]` causal depthwise conv1d weights (tap `j` multiplies `t - (K-1) + j`).
+    pub ssm_conv1d: Vec<f32>,
+    /// `F32` `[nv]` negative decay exponent `-exp(A_log)`.
+    pub ssm_a: Vec<f32>,
+    /// `F32` `[nv]` `dt` bias.
+    pub ssm_dt_bias: Vec<f32>,
+    /// `F32` `[nv, hidden_size]` unrotated per-head alpha gate projection.
+    pub ssm_alpha: Vec<f32>,
+    /// `F32` `[nv, hidden_size]` unrotated per-head beta gate projection.
+    pub ssm_beta: Vec<f32>,
+    /// `F32` `[hd]` per-head gated RMSNorm weight.
+    pub ssm_norm: Vec<f32>,
+}
+
+/// Full GQA attention mixer weights for one attention layer (`blk.{l}.*`).
+#[derive(Clone, Debug)]
+pub struct BonsaiAttnWeights {
+    pub attn_q: BonsaiPtq1Weight,
+    pub attn_k: BonsaiPtq1Weight,
+    pub attn_v: BonsaiPtq1Weight,
+    pub attn_output: BonsaiPtq1Weight,
+    pub attn_q_norm: Vec<f32>,
+    pub attn_k_norm: Vec<f32>,
+}
+
+/// Mixer weights of one Bonsai trunk layer.
+#[derive(Clone, Debug)]
+pub enum BonsaiMixerWeights {
+    Gdn(BonsaiGdnWeights),
+    FullAttn(BonsaiAttnWeights),
+}
+
+/// Complete weights of one Bonsai trunk layer.
+#[derive(Clone, Debug)]
+pub struct BonsaiLayerWeights {
+    pub layer_idx: usize,
+    pub attn_norm: Vec<f32>,
+    pub mixer: BonsaiMixerWeights,
+    pub post_attention_norm: Vec<f32>,
+    pub ffn_gate: BonsaiPtq1Weight,
+    pub ffn_up: BonsaiPtq1Weight,
+    pub ffn_down: BonsaiPtq1Weight,
+}
+
+/// Complete `blk.{num_layers}` / `mtp.*` Multi-Token Prediction (MTP) head weights (e.g. 27B `blk.64`).
+#[derive(Clone, Debug)]
+pub struct BonsaiMtpWeights {
+    pub layer_index: usize,
+    pub enorm: Vec<f32>,
+    pub hnorm: Vec<f32>,
+    pub eh_proj: BonsaiPtq1Weight,
+    pub block: BonsaiLayerWeights,
+    pub shared_head_norm: Vec<f32>,
+}
+
+/// Full Ternary Bonsai 2.5 model (`2B`, `27B`, or synthetic) loaded from GGUF v3 (`PTQ1_0`).
+#[derive(Clone, Debug)]
+pub struct BonsaiGgufModel {
+    pub config: BonsaiConfig,
+    pub hadamard: PrismHadamardMeta,
+    pub layers: Vec<BonsaiLayerWeights>,
+    pub output_norm: Vec<f32>,
+    /// Raw `PTQ1_0` bytes of `token_embd.weight` (`vocab_size * (D / 128) * 28` bytes).
+    pub token_embd_raw: Vec<u8>,
+    pub token_embd_inverse_rotated: bool,
+    /// Output LM head (`output.weight` if untied, or tied `token_embd.weight`).
+    pub lm_head: BonsaiPtq1Weight,
+    pub mtp: Option<BonsaiMtpWeights>,
+    pub tokenizer_tokens: Option<Vec<String>>,
+}
+
+impl BonsaiGgufModel {
+    /// Load a complete Bonsai `PTQ1_0` GGUF (`2B`, `27B` + `blk.64` MTP, or synthetic test GGUF).
+    pub fn load(path: &Path, load_tokenizer_vocab: bool) -> Result<Self, InferenceError> {
+        let mut f = BufReader::new(File::open(path)?);
+        let header = GgufHeader::read(&mut f)?;
+        let config = header.to_bonsai_config()?;
+        let hadamard = header.hadamard.clone().unwrap_or_else(|| PrismHadamardMeta {
+            version: 1,
+            block_size: config.hadamard_block as u32,
+            transform: "normalized-sylvester-walsh-hadamard".into(),
+            axis: "input-last-dimension".into(),
+            sign_mode: None,
+            tied_output: config.tie_word_embeddings,
+            weight_names: Vec::new(),
+            inverse_weight_names: Vec::new(),
+            sign_widths: Vec::new(),
+            sign_values: Vec::new(),
+        });
+
+        let mut layers = Vec::with_capacity(config.num_layers);
+        for l in 0..config.num_layers {
+            layers.push(Self::load_layer(&header, &mut f, &config, &hadamard, l)?);
+        }
+
+        let output_norm = header.read_f32_tensor(&mut f, "output_norm.weight")?;
+        let (ek, en, token_embd_raw) = header.read_ptq1_bytes(&mut f, "token_embd.weight")?;
+        if ek != config.hidden_size || en != config.vocab_size {
+            return Err(engine_err(format!(
+                "token_embd.weight shape {ek}x{en} != {}x{}",
+                config.hidden_size, config.vocab_size
+            )));
+        }
+        let token_embd_inverse_rotated = hadamard.is_inverse_rotated("token_embd.weight");
+
+        let lm_head = if let Some(_) = header.find_tensor("output.weight") {
+            BonsaiPtq1Weight::load(&header, &mut f, "output.weight", &hadamard)?
+        } else {
+            BonsaiPtq1Weight {
+                name: "token_embd.weight".into(),
+                k: ek,
+                n: en,
+                rotated: token_embd_inverse_rotated || hadamard.tied_output,
+                raw_blocks: token_embd_raw.clone(),
+            }
+        };
+
+        let mtp = if let Some(ref mcfg) = config.mtp {
+            let b = mcfg.layer_index;
+            let enorm = header.read_f32_tensor(&mut f, "mtp.enorm.weight")?;
+            let hnorm = header.read_f32_tensor(&mut f, "mtp.hnorm.weight")?;
+            let eh_proj = BonsaiPtq1Weight::load(&header, &mut f, "mtp.eh_proj.weight", &hadamard)?;
+            let shared_head_norm = header
+                .read_f32_tensor(&mut f, "mtp.shared_head_norm.weight")
+                .unwrap_or_else(|_| output_norm.clone());
+            let block = Self::load_attn_layer(&header, &mut f, &hadamard, b)?;
+            Some(BonsaiMtpWeights {
+                layer_index: b,
+                enorm,
+                hnorm,
+                eh_proj,
+                block,
+                shared_head_norm,
+            })
+        } else {
+            None
+        };
+
+        let tokenizer_tokens = if load_tokenizer_vocab {
+            GgufHeader::read_tokenizer_tokens(&mut f)?
+        } else {
+            None
+        };
+
+        Ok(Self {
+            config,
+            hadamard,
+            layers,
+            output_norm,
+            token_embd_raw,
+            token_embd_inverse_rotated,
+            lm_head,
+            mtp,
+            tokenizer_tokens,
+        })
+    }
+
+    fn load_attn_layer<R: Read + std::io::Seek>(
+        header: &GgufHeader,
+        r: &mut R,
+        hadamard: &PrismHadamardMeta,
+        l: usize,
+    ) -> Result<BonsaiLayerWeights, InferenceError> {
+        let attn_norm = header.read_f32_tensor(r, &format!("blk.{l}.attn_norm.weight"))?;
+        let attn_q = BonsaiPtq1Weight::load(header, r, &format!("blk.{l}.attn_q.weight"), hadamard)?;
+        let attn_k = BonsaiPtq1Weight::load(header, r, &format!("blk.{l}.attn_k.weight"), hadamard)?;
+        let attn_v = BonsaiPtq1Weight::load(header, r, &format!("blk.{l}.attn_v.weight"), hadamard)?;
+        let attn_output =
+            BonsaiPtq1Weight::load(header, r, &format!("blk.{l}.attn_output.weight"), hadamard)?;
+        let attn_q_norm = header.read_f32_tensor(r, &format!("blk.{l}.attn_q_norm.weight"))?;
+        let attn_k_norm = header.read_f32_tensor(r, &format!("blk.{l}.attn_k_norm.weight"))?;
+        let post_attention_norm =
+            header.read_f32_tensor(r, &format!("blk.{l}.post_attention_norm.weight"))?;
+        let ffn_gate =
+            BonsaiPtq1Weight::load(header, r, &format!("blk.{l}.ffn_gate.weight"), hadamard)?;
+        let ffn_up = BonsaiPtq1Weight::load(header, r, &format!("blk.{l}.ffn_up.weight"), hadamard)?;
+        let ffn_down =
+            BonsaiPtq1Weight::load(header, r, &format!("blk.{l}.ffn_down.weight"), hadamard)?;
+        Ok(BonsaiLayerWeights {
+            layer_idx: l,
+            attn_norm,
+            mixer: BonsaiMixerWeights::FullAttn(BonsaiAttnWeights {
+                attn_q,
+                attn_k,
+                attn_v,
+                attn_output,
+                attn_q_norm,
+                attn_k_norm,
+            }),
+            post_attention_norm,
+            ffn_gate,
+            ffn_up,
+            ffn_down,
+        })
+    }
+
+    fn load_layer<R: Read + std::io::Seek>(
+        header: &GgufHeader,
+        r: &mut R,
+        cfg: &BonsaiConfig,
+        hadamard: &PrismHadamardMeta,
+        l: usize,
+    ) -> Result<BonsaiLayerWeights, InferenceError> {
+        if cfg.is_full_attention(l) {
+            return Self::load_attn_layer(header, r, hadamard, l);
+        }
+        let attn_norm = header.read_f32_tensor(r, &format!("blk.{l}.attn_norm.weight"))?;
+        let attn_qkv =
+            BonsaiPtq1Weight::load(header, r, &format!("blk.{l}.attn_qkv.weight"), hadamard)?;
+        let attn_gate =
+            BonsaiPtq1Weight::load(header, r, &format!("blk.{l}.attn_gate.weight"), hadamard)?;
+        let ssm_out =
+            BonsaiPtq1Weight::load(header, r, &format!("blk.{l}.ssm_out.weight"), hadamard)?;
+        let ssm_conv1d = header.read_f32_tensor(r, &format!("blk.{l}.ssm_conv1d.weight"))?;
+        let ssm_a = header.read_f32_tensor(r, &format!("blk.{l}.ssm_a"))?;
+        let ssm_dt_bias = header.read_f32_tensor(r, &format!("blk.{l}.ssm_dt.bias"))?;
+        let ssm_alpha = header.read_f32_tensor(r, &format!("blk.{l}.ssm_alpha.weight"))?;
+        let ssm_beta = header.read_f32_tensor(r, &format!("blk.{l}.ssm_beta.weight"))?;
+        let ssm_norm = header.read_f32_tensor(r, &format!("blk.{l}.ssm_norm.weight"))?;
+        let post_attention_norm =
+            header.read_f32_tensor(r, &format!("blk.{l}.post_attention_norm.weight"))?;
+        let ffn_gate =
+            BonsaiPtq1Weight::load(header, r, &format!("blk.{l}.ffn_gate.weight"), hadamard)?;
+        let ffn_up = BonsaiPtq1Weight::load(header, r, &format!("blk.{l}.ffn_up.weight"), hadamard)?;
+        let ffn_down =
+            BonsaiPtq1Weight::load(header, r, &format!("blk.{l}.ffn_down.weight"), hadamard)?;
+        Ok(BonsaiLayerWeights {
+            layer_idx: l,
+            attn_norm,
+            mixer: BonsaiMixerWeights::Gdn(BonsaiGdnWeights {
+                attn_qkv,
+                attn_gate,
+                ssm_out,
+                ssm_conv1d,
+                ssm_a,
+                ssm_dt_bias,
+                ssm_alpha,
+                ssm_beta,
+                ssm_norm,
+            }),
+            post_attention_norm,
+            ffn_gate,
+            ffn_up,
+            ffn_down,
+        })
+    }
+
+    /// Collect references to every trunk (and optional `blk.64` MTP) `PTQ1_0` projection.
+    pub fn trunk_weights(&self) -> Vec<&BonsaiPtq1Weight> {
+        let mut out = Vec::with_capacity(self.layers.len() * 7 + 8);
+        for lw in &self.layers {
+            match &lw.mixer {
+                BonsaiMixerWeights::Gdn(g) => {
+                    out.push(&g.attn_qkv);
+                    out.push(&g.attn_gate);
+                    out.push(&g.ssm_out);
+                }
+                BonsaiMixerWeights::FullAttn(a) => {
+                    out.push(&a.attn_q);
+                    out.push(&a.attn_k);
+                    out.push(&a.attn_v);
+                    out.push(&a.attn_output);
+                }
+            }
+            out.push(&lw.ffn_gate);
+            out.push(&lw.ffn_up);
+            out.push(&lw.ffn_down);
+        }
+        if let Some(ref mtp) = self.mtp {
+            out.push(&mtp.eh_proj);
+            if let BonsaiMixerWeights::FullAttn(ref a) = mtp.block.mixer {
+                out.push(&a.attn_q);
+                out.push(&a.attn_k);
+                out.push(&a.attn_v);
+                out.push(&a.attn_output);
+            }
+            out.push(&mtp.block.ffn_gate);
+            out.push(&mtp.block.ffn_up);
+            out.push(&mtp.block.ffn_down);
+        }
+        out
+    }
+
+    /// Apply forward Hadamard rotation `H_B(signs * x) / sqrt(B)` row-wise (`rows x k`).
+    pub fn rotate_forward(&self, x: &[f32], rows: usize, k: usize) -> Vec<f32> {
+        let mut buf = x.to_vec();
+        let block = self.hadamard.block_size as usize;
+        let ones;
+        let signs: &[i8] = match self.hadamard.signs_for_width(k) {
+            Some(s) => s,
+            None => {
+                ones = vec![1i8; k];
+                &ones
+            }
+        };
+        for r in 0..rows {
+            signed_fwht_f32(&mut buf[r * k..(r + 1) * k], signs, block);
+        }
+        buf
+    }
+
+    /// Apply inverse Hadamard rotation `signs * (H_B(x) / sqrt(B))` row-wise (`rows x k`).
+    pub fn rotate_inverse(&self, x: &[f32], rows: usize, k: usize) -> Vec<f32> {
+        let mut buf = x.to_vec();
+        let block = self.hadamard.block_size as usize;
+        let ones = vec![1i8; k];
+        for r in 0..rows {
+            signed_fwht_f32(&mut buf[r * k..(r + 1) * k], &ones, block);
+            if let Some(signs) = self.hadamard.signs_for_width(k) {
+                let row = &mut buf[r * k..(r + 1) * k];
+                for (v, &s) in row.iter_mut().zip(signs.iter()) {
+                    if s < 0 {
+                        *v = -*v;
+                    }
+                }
+            }
+        }
+        buf
+    }
+
+    /// Look up and dequantize token embeddings for `token_ids`, applying inverse Hadamard
+    /// rotation when `token_embd.weight` is listed in `prism.hadamard.inverse_weight_names`.
+    pub fn embed(&self, token_ids: &[u32]) -> Result<Vec<f32>, InferenceError> {
+        let d = self.config.hidden_size;
+        let kb = d / 128;
+        let row_bytes = kb * 28;
+        let mut out = vec![0f32; token_ids.len() * d];
+        for (r, &tid) in token_ids.iter().enumerate() {
+            let idx = tid as usize;
+            if idx >= self.config.vocab_size {
+                return Err(engine_err(format!(
+                    "token id {tid} >= vocab_size {}",
+                    self.config.vocab_size
+                )));
+            }
+            let raw = &self.token_embd_raw[idx * row_bytes..(idx + 1) * row_bytes];
+            let (trits, scales) = decode_ptq1_f32_blocks(raw, d, 1)?;
+            let dst = &mut out[r * d..(r + 1) * d];
+            for bl in 0..kb {
+                let sc = scales[bl];
+                for e in 0..128 {
+                    dst[bl * 128 + e] = f32::from(trits[bl * 128 + e]) * sc;
+                }
+            }
+        }
+        if self.token_embd_inverse_rotated {
+            Ok(self.rotate_inverse(&out, token_ids.len(), d))
+        } else {
+            Ok(out)
+        }
+    }
+
+    /// Decode a sequence of token IDs into a readable string using `tokenizer.ggml.tokens`, if loaded.
+    pub fn decode_tokens_lossy(&self, ids: &[u32]) -> Option<String> {
+        let vocab = self.tokenizer_tokens.as_ref()?;
+        let mut s = String::new();
+        for &id in ids {
+            if let Some(tok) = vocab.get(id as usize) {
+                s.push_str(&tok.replace('Ġ', " ").replace('Ċ', "\n"));
+            }
+        }
+        Some(s)
+    }
+
+    /// Look up exact token IDs for literal GGUF vocabulary strings (e.g. `["The", "Ġcapital", ...]`).
+    pub fn lookup_exact_tokens(&self, pieces: &[&str]) -> Option<Vec<u32>> {
+        let vocab = self.tokenizer_tokens.as_ref()?;
+        let mut out = Vec::with_capacity(pieces.len());
+        for &p in pieces {
+            let pos = vocab.iter().position(|t| t == p)?;
+            out.push(pos as u32);
+        }
+        Some(out)
+    }
+}
+
+// -----------------------------------------------------------------------------------------------
+// Sovereign Client Nonlinearities (`DPW_NONLIN = 0`) & Incremental Recurrent State
+// -----------------------------------------------------------------------------------------------
+
+#[inline]
+fn silu_f64(x: f64) -> f64 {
+    x / (1.0 + (-x).exp())
+}
+
+#[inline]
+fn sigmoid_f64(x: f64) -> f64 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+#[inline]
+fn softplus_f64(x: f64) -> f64 {
+    if x > 20.0 {
+        x
+    } else if x < -20.0 {
+        x.exp()
+    } else {
+        (1.0 + x.exp()).ln()
+    }
+}
+
+fn rmsnorm_rows(x: &[f32], w: &[f32], rows: usize, dim: usize, eps: f64) -> Vec<f32> {
+    assert_eq!(x.len(), rows * dim);
+    assert_eq!(w.len(), dim);
+    let mut out = vec![0f32; rows * dim];
+    for r in 0..rows {
+        let src = &x[r * dim..(r + 1) * dim];
+        let dst = &mut out[r * dim..(r + 1) * dim];
+        let mut ss = 0f64;
+        for &v in src {
+            let vf = f64::from(v);
+            ss += vf * vf;
+        }
+        let inv = 1.0 / (ss / (dim as f64) + eps).sqrt();
+        for i in 0..dim {
+            dst[i] = (f64::from(src[i]) * inv * f64::from(w[i])) as f32;
+        }
+    }
+    out
+}
+
+/// Apply partial NeoX RoPE (`pairs (i, i + rot_dim/2)`) to `[rows, n_heads, head_dim]` at positions `pos0..pos0+rows`.
+fn apply_partial_rope(
+    x: &mut [f32],
+    rows: usize,
+    n_heads: usize,
+    head_dim: usize,
+    rot_dim: usize,
+    theta: f64,
+    pos0: usize,
+) {
+    let half = rot_dim / 2;
+    let inv_freq: Vec<f64> = (0..half)
+        .map(|i| theta.powf(-2.0 * (i as f64) / (rot_dim as f64)))
+        .collect();
+    for r in 0..rows {
+        let pos = (pos0 + r) as f64;
+        for h in 0..n_heads {
+            let base = (r * n_heads + h) * head_dim;
+            for i in 0..half {
+                let ang = pos * inv_freq[i];
+                let (s, c) = ang.sin_cos();
+                let x1 = f64::from(x[base + i]);
+                let x2 = f64::from(x[base + half + i]);
+                x[base + i] = (x1 * c - x2 * s) as f32;
+                x[base + half + i] = (x2 * c + x1 * s) as f32;
+            }
+        }
+    }
+}
+
+/// Exact FP32 GDN recurrent state (used strictly by cleartext FP32 reference comparison).
+#[derive(Clone, Debug)]
+struct ClearFp32GdnState {
+    nv: usize,
+    nk: usize,
+    hd: usize,
+    /// `nv` matrices of shape `hd x hd` (`S[h][i * hd + j]`).
+    s: Vec<Vec<f32>>,
+}
+
+impl ClearFp32GdnState {
+    fn new(nv: usize, nk: usize, hd: usize) -> Self {
+        Self {
+            nv,
+            nk,
+            hd,
+            s: (0..nv).map(|_| vec![0f32; hd * hd]).collect(),
+        }
+    }
+
+    /// Exact step taking `q = q_tilde / sqrt(hd)` (`nk * hd`), unit-norm `k`, `v`, `alpha`, `beta`.
+    fn step(&mut self, q: &[f32], k: &[f32], v: &[f32], alpha: &[f32], beta: &[f32]) -> Vec<f32> {
+        let gqa = self.nv / self.nk;
+        let hd = self.hd;
+        let mut out = vec![0f32; self.nv * hd];
+        for h in 0..self.nv {
+            let kh = h / gqa;
+            let sh = &mut self.s[h];
+            let a = alpha[h];
+            for entry in sh.iter_mut() {
+                *entry *= a;
+            }
+            let k_h = &k[kh * hd..(kh + 1) * hd];
+            let q_h = &q[kh * hd..(kh + 1) * hd];
+            let v_h = &v[h * hd..(h + 1) * hd];
+            let b = beta[h];
+            let mut u = vec![0f32; hd];
+            for i in 0..hd {
+                let ki = k_h[i];
+                let row = &sh[i * hd..(i + 1) * hd];
+                for j in 0..hd {
+                    u[j] += row[j] * ki;
+                }
+            }
+            let mut delta = vec![0f32; hd];
+            for j in 0..hd {
+                delta[j] = (v_h[j] - u[j]) * b;
+            }
+            for i in 0..hd {
+                let ki = k_h[i];
+                let row = &mut sh[i * hd..(i + 1) * hd];
+                for j in 0..hd {
+                    row[j] += ki * delta[j];
+                }
+            }
+            let o_h = &mut out[h * hd..(h + 1) * hd];
+            for i in 0..hd {
+                let qi = q_h[i];
+                let row = &sh[i * hd..(i + 1) * hd];
+                for j in 0..hd {
+                    o_h[j] += row[j] * qi;
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Recurrent GDN mode inside [`BonsaiModelState`].
+#[derive(Clone, Debug)]
+enum GdnStateMode {
+    /// Production default: reciprocal-free `ChunkBuf(W = 32)` fixed-point state (`bonsai-model`).
+    ChunkBuf(ChunkBufClear),
+    /// Pure FP32 exact reference GDN state (for ground-truth parity checking).
+    ExactFp32(ClearFp32GdnState),
+}
+
+/// Per-layer GDN state (`ChunkBuf` or FP32 + causal `conv1d` tail).
+#[derive(Clone, Debug)]
+pub struct BonsaiGdnLayerState {
+    mode: GdnStateMode,
+    conv_kernel: usize,
+    qkv_dim: usize,
+    /// Last `conv_kernel - 1` pre-conv `qkv` rows (`(conv_kernel - 1) * qkv_dim`), oldest first.
+    conv_tail: Vec<f32>,
+}
+
+impl BonsaiGdnLayerState {
+    fn new_chunkbuf(cfg: &BonsaiConfig, ccfg: ChunkBufConfig) -> Self {
+        let cb = ChunkBufClear::new(
+            cfg.linear_num_key_heads,
+            cfg.linear_num_value_heads,
+            cfg.linear_head_dim,
+            ccfg,
+        );
+        Self {
+            mode: GdnStateMode::ChunkBuf(cb),
+            conv_kernel: cfg.linear_conv_kernel_dim,
+            qkv_dim: cfg.qkv_dim(),
+            conv_tail: vec![0f32; cfg.linear_conv_kernel_dim.saturating_sub(1) * cfg.qkv_dim()],
+        }
+    }
+
+    fn new_exact_fp32(cfg: &BonsaiConfig) -> Self {
+        Self {
+            mode: GdnStateMode::ExactFp32(ClearFp32GdnState::new(
+                cfg.linear_num_value_heads,
+                cfg.linear_num_key_heads,
+                cfg.linear_head_dim,
+            )),
+            conv_kernel: cfg.linear_conv_kernel_dim,
+            qkv_dim: cfg.qkv_dim(),
+            conv_tail: vec![0f32; cfg.linear_conv_kernel_dim.saturating_sub(1) * cfg.qkv_dim()],
+        }
+    }
+
+    /// Causal depthwise `conv1d` + `SiLU` over `rows` new `qkv` tokens, updating `conv_tail`.
+    fn causal_conv1d_silu(&mut self, qkv: &[f32], conv_w: &[f32], rows: usize) -> Vec<f32> {
+        let ck = self.conv_kernel;
+        let qd = self.qkv_dim;
+        let pad = ck.saturating_sub(1);
+        assert_eq!(qkv.len(), rows * qd);
+        assert_eq!(conv_w.len(), qd * ck);
+
+        // Concatenate `[conv_tail ; qkv]` -> `(pad + rows) x qd`.
+        let mut seq = Vec::with_capacity((pad + rows) * qd);
+        seq.extend_from_slice(&self.conv_tail);
+        seq.extend_from_slice(qkv);
+
+        let mut out = vec![0f32; rows * qd];
+        for r in 0..rows {
+            let dst = &mut out[r * qd..(r + 1) * qd];
+            for ch in 0..qd {
+                let w = &conv_w[ch * ck..(ch + 1) * ck];
+                let mut acc = 0f64;
+                for tap in 0..ck {
+                    acc += f64::from(seq[(r + tap) * qd + ch]) * f64::from(w[tap]);
+                }
+                dst[ch] = silu_f64(acc) as f32;
+            }
+        }
+
+        // Retain the last `pad` rows for subsequent decode steps.
+        let keep_start = rows * qd;
+        self.conv_tail.copy_from_slice(&seq[keep_start..keep_start + pad * qd]);
+        out
+    }
+}
+
+/// Per-layer GQA KV cache (`k_cache`, `v_cache`).
+#[derive(Clone, Debug, Default)]
+pub struct BonsaiAttnLayerState {
+    pub k_cache: Vec<f32>,
+    pub v_cache: Vec<f32>,
+    pub seq_len: usize,
+}
+
+#[derive(Clone, Debug)]
+enum BonsaiLayerState {
+    Gdn(BonsaiGdnLayerState),
+    FullAttn(BonsaiAttnLayerState),
+}
+
+/// Multi-token decode state across all trunk layers (+ optional `blk.64` MTP KV cache).
+#[derive(Clone, Debug)]
+pub struct BonsaiModelState {
+    layers: Vec<BonsaiLayerState>,
+    mtp_kv: Option<BonsaiAttnLayerState>,
+    pub pos: usize,
+}
+
+impl BonsaiModelState {
+    /// Production recurrent state using reciprocal-free `ChunkBuf(W = 32)` GDN + GQA KV caches.
+    pub fn new_chunkbuf(cfg: &BonsaiConfig, ccfg: ChunkBufConfig) -> Self {
+        let layers = (0..cfg.num_layers)
+            .map(|l| {
+                if cfg.is_full_attention(l) {
+                    BonsaiLayerState::FullAttn(BonsaiAttnLayerState::default())
+                } else {
+                    BonsaiLayerState::Gdn(BonsaiGdnLayerState::new_chunkbuf(cfg, ccfg))
+                }
+            })
+            .collect();
+        let mtp_kv = cfg.mtp.as_ref().map(|_| BonsaiAttnLayerState::default());
+        Self {
+            layers,
+            mtp_kv,
+            pos: 0,
+        }
+    }
+
+    /// Exact FP32 GDN reference state (for parity testing against `ChunkBuf` + `StreamReinsPIRe`).
+    pub fn new_exact_fp32(cfg: &BonsaiConfig) -> Self {
+        let layers = (0..cfg.num_layers)
+            .map(|l| {
+                if cfg.is_full_attention(l) {
+                    BonsaiLayerState::FullAttn(BonsaiAttnLayerState::default())
+                } else {
+                    BonsaiLayerState::Gdn(BonsaiGdnLayerState::new_exact_fp32(cfg))
+                }
+            })
+            .collect();
+        let mtp_kv = cfg.mtp.as_ref().map(|_| BonsaiAttnLayerState::default());
+        Self {
+            layers,
+            mtp_kv,
+            pos: 0,
+        }
+    }
+
+    /// Total number of `ChunkBuf` wrap-arounds observed across all GDN layers (always `0`!).
+    pub fn total_gdn_wraps(&self) -> u64 {
+        self.layers
+            .iter()
+            .map(|st| match st {
+                BonsaiLayerState::Gdn(g) => match &g.mode {
+                    GdnStateMode::ChunkBuf(cb) => cb.wraps as u64,
+                    GdnStateMode::ExactFp32(_) => 0,
+                },
+                BonsaiLayerState::FullAttn(_) => 0,
+            })
+            .sum()
+    }
+}
+
+// -----------------------------------------------------------------------------------------------
+// Pluggable Projection Backends
+// -----------------------------------------------------------------------------------------------
+
+/// Pluggable projection executor for every `PTQ1_0` projection in the Bonsai trunk, `blk.64` MTP
+/// head, and (optionally) `lm_head`.
+pub trait BonsaiProjectionBackend {
+    /// Register / pre-setup `weight` (idempotent).
+    fn prepare_weight(&mut self, weight: &BonsaiPtq1Weight) -> Result<(), InferenceError>;
+
+    /// Optional wavefront hook invoked once before a `rows`-token forward pass so the backend can
+    /// prestage one fresh `StreamSession` across all registered trunk projections in parallel.
+    fn begin_step(&mut self, _rows: usize) -> Result<(), InferenceError> {
+        Ok(())
+    }
+
+    /// Evaluate `Y = X_rot * W^T` where `x_rot` (`rows x weight.k`) is already Hadamard-rotated.
+    fn project_rotated(
+        &mut self,
+        weight: &BonsaiPtq1Weight,
+        x_rot: &[f32],
+        rows: usize,
+    ) -> Result<Vec<f32>, InferenceError>;
+
+    /// Accumulated telemetry.
+    fn stats(&self) -> BonsaiProjStats;
+}
+
+/// Cleartext exact FP32 reference backend (`trit * f16_scale` without scale or activation quantization).
+#[derive(Clone, Debug, Default)]
+pub struct ClearFp32Backend {
+    stats: BonsaiProjStats,
+}
+
+impl BonsaiProjectionBackend for ClearFp32Backend {
+    fn prepare_weight(&mut self, _weight: &BonsaiPtq1Weight) -> Result<(), InferenceError> {
+        Ok(())
+    }
+
+    fn project_rotated(
+        &mut self,
+        weight: &BonsaiPtq1Weight,
+        x_rot: &[f32],
+        rows: usize,
+    ) -> Result<Vec<f32>, InferenceError> {
+        let t0 = Instant::now();
+        let out = weight.apply_fp32_rows(x_rot, rows)?;
+        self.stats.projections += 1;
+        self.stats.infer_ms += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(out)
+    }
+
+    fn stats(&self) -> BonsaiProjStats {
+        self.stats
+    }
+}
+
+/// Compute the largest `limb_max in 1..=127` and constant public limb count `n_limbs` strictly
+/// from public `(lp, q_max)` (NEVER reading secret activation norms!). Guarantees `lp.check_window`
+/// passes for every activation vector in `[-q_max, q_max]^K` and leaks zero bits of secret norms.
+pub fn public_balanced_radix_plan(
+    lp: &StreamLayerParams,
+    q_max: i32,
+) -> Result<(i8, usize, i64), InferenceError> {
+    let window = u128::try_from(lp.msg_abs_max).unwrap_or(0);
+    if window == 0 || q_max <= 0 {
+        return Err(engine_err("StreamReinsPIRe invalid public window or q_max"));
+    }
+    let k_u = lp.k as u128;
+    let l1_u = u128::from(lp.col_l1_max);
+    let l2_u = u128::from(lp.col_l2sq_max);
+    let w2 = window.saturating_mul(window);
+    let cap_hi = q_max.min(127) as i8;
+    let mut lmax_opt = None;
+    for cand in (1..=cap_hi).rev() {
+        let c = cand as u128;
+        let ok_l1 = c.saturating_mul(l1_u) <= window;
+        let ok_l2 = k_u.saturating_mul(c * c).saturating_mul(l2_u) <= w2;
+        if ok_l1 || ok_l2 {
+            lmax_opt = Some(cand);
+            break;
+        }
+    }
+    let lmax = lmax_opt.ok_or_else(|| {
+        engine_err(format!(
+            "StreamReinsPIRe public window too small for layer {} (K={}, msg_abs_max={}, col_l1_max={}, col_l2sq_max={})",
+            lp.layer, lp.k, lp.msg_abs_max, lp.col_l1_max, lp.col_l2sq_max
+        ))
+    })?;
+    let lm = i64::from(lmax);
+    let base = 2 * lm + 1;
+    let mut n_limbs = 1usize;
+    let mut cap = lm;
+    while cap < i64::from(q_max) {
+        n_limbs += 1;
+        cap = cap.saturating_mul(base).saturating_add(lm);
+    }
+    Ok((lmax, n_limbs, base))
+}
+
+/// Split `qa.data` into balanced-radix `i8` limbs using the strictly-public worst-case plan
+/// [`public_balanced_radix_plan`] (zero secret-dependent limb count!).
+pub fn choose_balanced_radix_limbs(
+    lp: &StreamLayerParams,
+    qa: &QuantizedActivations,
+    fixed_n_limbs: Option<usize>,
+) -> Result<(Vec<i8>, usize, i64, i8), InferenceError> {
+    let (lmax, n_limbs_pub, base_pub) = public_balanced_radix_plan(lp, qa.q_max)?;
+    let (mut limbs, mut n_limbs, base) =
+        split_balanced_radix_i8(&qa.data, qa.rows, qa.k, qa.q_max, lmax)?;
+    debug_assert_eq!((n_limbs, base), (n_limbs_pub, base_pub));
+    if let Some(target_p) = fixed_n_limbs {
+        if n_limbs > target_p {
+            return Err(InferenceError::InvalidMatrixDims(format!(
+                "layer {} requires {n_limbs} public limbs > prestaged {target_p}",
+                lp.layer
+            )));
+        }
+        if n_limbs < target_p {
+            limbs.resize(target_p * qa.rows * qa.k, 0i8);
+            n_limbs = target_p;
+        }
+    }
+    lp.check_window(&limbs)?;
+    Ok((limbs, n_limbs, base, lmax))
+}
+
+/// Compute the constant public worst-case limb count for `q_max` under `lp`.
+fn worst_case_limbs_for_layer(lp: &StreamLayerParams, q_max: i32) -> Result<usize, InferenceError> {
+    Ok(public_balanced_radix_plan(lp, q_max)?.1)
+}
+
+struct PreparedStreamLayer {
+    int_weight: IntWeight,
+    server: StreamServerLayer,
+    mask_public: StreamMaskPublic,
+    sketch: DirectStreamSketch,
+}
+
+struct ActiveWavefrontStep {
+    rows: usize,
+    n_limbs: usize,
+    session: StreamSession,
+    prestaged: HashMap<String, PrestagedMask>,
+}
+
+/// In-process confidential `StreamReinsPIRe` backend running real `StreamServerLayer` +
+/// `StreamSession` + pre-decrypt `DirectStreamSketch` verification (`sk_reads == 0` on tamper).
+pub struct InProcessStreamReinsPireBackend {
+    pub cfg: BonsaiRunConfig,
+    prepared: HashMap<String, Arc<PreparedStreamLayer>>,
+    next_layer_id: u64,
+    active_step: Option<ActiveWavefrontStep>,
+    /// Optional fault injection (testing only): corrupts `b*[0] ^= 1` on the N-th query (`1`-based).
+    pub inject_fault_on_query: Option<usize>,
+    stats: BonsaiProjStats,
+}
+
+impl InProcessStreamReinsPireBackend {
+    pub fn new(cfg: BonsaiRunConfig) -> Self {
+        Self {
+            cfg,
+            prepared: HashMap::new(),
+            next_layer_id: 1,
+            active_step: None,
+            inject_fault_on_query: None,
+            stats: BonsaiProjStats::default(),
+        }
+    }
+
+    /// Pre-setup `StreamServerLayer` + `DirectStreamSketch` for all `weights` using a memory-bounded
+    /// worker pool (parallel across matrices so all CPU cores stay saturated within tight RAM limits).
+    pub fn prepare_all_parallel(&mut self, weights: &[&BonsaiPtq1Weight]) -> Result<(), InferenceError> {
+        self.cfg.validate()?;
+        let t0 = Instant::now();
+        let missing: Vec<(u64, &BonsaiPtq1Weight)> = weights
+            .iter()
+            .filter(|w| !self.prepared.contains_key(&w.name))
+            .map(|&w| {
+                let id = self.next_layer_id;
+                self.next_layer_id += 1;
+                (id, w)
+            })
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let params = self.cfg.stream_params();
+        let crs = self.cfg.crs_seed;
+        let max_rows = self.cfg.max_session_rows;
+        // Bound outer matrix concurrency so peak temporary scratch (4 * n^2 * 8 B per block) stays < 1 GiB.
+        let pool_threads = if params.n >= 2048 { 12 } else { 16 };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(pool_threads)
+            .build()
+            .map_err(|e| engine_err(format!("rayon pool: {e}")))?;
+
+        let built: Result<Vec<(String, Arc<PreparedStreamLayer>)>, InferenceError> = pool.install(|| {
+            missing
+                .into_par_iter()
+                .map(|(layer_id, w)| {
+                    let iw = w.to_col_max_norm7_int_weight()?;
+                    let (server, mask_public) =
+                        StreamServerLayer::setup(&params, &crs, layer_id, &iw, max_rows)?;
+                    let sketch = DirectStreamSketch::build(
+                        &server.public,
+                        &iw,
+                        &SeedSource::OsEntropy,
+                    )?;
+                    Ok((
+                        w.name.clone(),
+                        Arc::new(PreparedStreamLayer {
+                            int_weight: iw,
+                            server,
+                            mask_public,
+                            sketch,
+                        }),
+                    ))
+                })
+                .collect()
+        });
+        for (name, layer) in built? {
+            self.prepared.insert(name, layer);
+        }
+        self.stats.setup_ms += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(())
+    }
+
+    /// Wavefront-prestage one fresh `StreamSession` across every prepared projection in parallel.
+    pub fn prestage_step_parallel(&mut self, rows: usize) -> Result<(), InferenceError> {
+        self.cfg.validate()?;
+        if self.prepared.is_empty() {
+            return Ok(());
+        }
+        let t0 = Instant::now();
+        let q_max = (1i32 << (self.cfg.act_bits - 1)) - 1;
+        let mut n_limbs = 1usize;
+        for p in self.prepared.values() {
+            n_limbs = n_limbs.max(worst_case_limbs_for_layer(&p.server.public, q_max)?);
+        }
+        let sess_rows = rows
+            .checked_mul(n_limbs)
+            .ok_or_else(|| InferenceError::InvalidMatrixDims("session rows overflow".into()))?;
+        if sess_rows > self.cfg.max_session_rows {
+            return Err(InferenceError::InvalidMatrixDims(format!(
+                "session rows {sess_rows} ({rows} x {n_limbs} limbs) exceeds max_session_rows {}",
+                self.cfg.max_session_rows
+            )));
+        }
+        let params = self.cfg.stream_params();
+        let session = StreamSession::new(&params, &self.cfg.crs_seed, sess_rows, &SeedSource::OsEntropy)?;
+        let upload = session.upload().to_vec();
+
+        let entries: Vec<(String, Arc<PreparedStreamLayer>)> = self
+            .prepared
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        let pool_threads = if params.n >= 2048 { 12 } else { 16 };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(pool_threads)
+            .build()
+            .map_err(|e| engine_err(format!("rayon pool: {e}")))?;
+
+        let masks: Result<Vec<(String, PrestagedMask)>, InferenceError> = pool.install(|| {
+            entries
+                .into_par_iter()
+                .map(|(name, prep)| {
+                    let pre = prep.server.prestage_mask(&prep.int_weight, &upload)?;
+                    Ok((name, pre))
+                })
+                .collect()
+        });
+        let prestaged: HashMap<String, PrestagedMask> = masks?.into_iter().collect();
+        self.active_step = Some(ActiveWavefrontStep {
+            rows,
+            n_limbs,
+            session,
+            prestaged,
+        });
+        self.stats.prestage_ms += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(())
+    }
+}
+
+impl BonsaiProjectionBackend for InProcessStreamReinsPireBackend {
+    fn prepare_weight(&mut self, weight: &BonsaiPtq1Weight) -> Result<(), InferenceError> {
+        if self.prepared.contains_key(&weight.name) {
+            return Ok(());
+        }
+        let t0 = Instant::now();
+        let layer_id = self.next_layer_id;
+        self.next_layer_id += 1;
+        let params = self.cfg.stream_params();
+        let iw = weight.to_col_max_norm7_int_weight()?;
+        let (server, mask_public) =
+            StreamServerLayer::setup(&params, &self.cfg.crs_seed, layer_id, &iw, self.cfg.max_session_rows)?;
+        let sketch = DirectStreamSketch::build(&server.public, &iw, &SeedSource::OsEntropy)?;
+        self.prepared.insert(
+            weight.name.clone(),
+            Arc::new(PreparedStreamLayer {
+                int_weight: iw,
+                server,
+                mask_public,
+                sketch,
+            }),
+        );
+        self.stats.setup_ms += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(())
+    }
+
+    fn begin_step(&mut self, rows: usize) -> Result<(), InferenceError> {
+        self.prestage_step_parallel(rows)
+    }
+
+    fn project_rotated(
+        &mut self,
+        weight: &BonsaiPtq1Weight,
+        x_rot: &[f32],
+        rows: usize,
+    ) -> Result<Vec<f32>, InferenceError> {
+        self.prepare_weight(weight)?;
+        let t0 = Instant::now();
+        let prep = Arc::clone(self.prepared.get(&weight.name).expect("prepared"));
+        let lp = &prep.server.public;
+
+        // 1. Exact per-token symmetric absmax quantization (NO sigma-clamping!).
+        let qa = quantize_activations_absmax(x_rot, rows, weight.k, self.cfg.act_bits)?;
+
+        self.stats.stream_queries += 1;
+        let fault = self.inject_fault_on_query == Some(self.stats.stream_queries);
+
+        // 2. Use wavefront-prestaged session if available for this exact row count & matrix;
+        //    otherwise create a fresh one-shot session for this projection.
+        let use_wavefront = self
+            .active_step
+            .as_ref()
+            .is_some_and(|st| st.rows == rows && st.prestaged.contains_key(&weight.name));
+
+        let (y_limbs, n_limbs, base, reads_delta) = if use_wavefront {
+            let st = self.active_step.as_mut().unwrap();
+            let pre = st.prestaged.remove(&weight.name).unwrap();
+            let (limbs, n_limbs, base, _lmax) =
+                choose_balanced_radix_limbs(lp, &qa, Some(st.n_limbs))?;
+            let before_reads = st.session.sk_reads();
+            let (query, pending) = st.session.encrypt(lp, &limbs)?;
+            let (mut resp, _record) = prep
+                .server
+                .apply_prestaged_scan(&prep.int_weight, &query, &pre)
+                .ok_or_else(|| engine_err("apply_prestaged_scan refused query"))?;
+            if fault && !resp.b_star.is_empty() {
+                resp.b_star[0] = (resp.b_star[0] + 1) % Q_STREAM;
+            }
+            let y_limbs = st
+                .session
+                .verify_and_decrypt(pending, lp, &resp, &prep.mask_public, &prep.sketch)
+                .map_err(InferenceError::StreamRejected)?;
+            let delta = st.session.sk_reads() - before_reads;
+            (y_limbs, n_limbs, base, delta)
+        } else {
+            let (limbs, n_limbs, base, _lmax) = choose_balanced_radix_limbs(lp, &qa, None)?;
+            let sess_rows = rows
+                .checked_mul(n_limbs)
+                .ok_or_else(|| InferenceError::InvalidMatrixDims("session rows overflow".into()))?;
+            if sess_rows > self.cfg.max_session_rows || sess_rows > lp.max_rows {
+                return Err(InferenceError::InvalidMatrixDims(format!(
+                    "session rows {sess_rows} exceeds max_session_rows {} / layer max_rows {}",
+                    self.cfg.max_session_rows, lp.max_rows
+                )));
+            }
+            let sess = StreamSession::new(
+                &self.cfg.stream_params(),
+                &self.cfg.crs_seed,
+                sess_rows,
+                &SeedSource::OsEntropy,
+            )?;
+            let (query, pending) = sess.encrypt(lp, &limbs)?;
+            let (mut resp, _record, _mask) = prep
+                .server
+                .respond(&prep.int_weight, &query, sess.upload())
+                .ok_or_else(|| engine_err("StreamServerLayer::respond refused query"))?;
+            if fault && !resp.b_star.is_empty() {
+                resp.b_star[0] = (resp.b_star[0] + 1) % Q_STREAM;
+            }
+            let y_limbs = sess
+                .verify_and_decrypt(pending, lp, &resp, &prep.mask_public, &prep.sketch)
+                .map_err(InferenceError::StreamRejected)?;
+            (y_limbs, n_limbs, base, sess.sk_reads())
+        };
+
+        // 3. Exact balanced-radix recombination & per-column dequantization.
+        let y_int = recombine_balanced_radix_i128(&y_limbs, rows, weight.n, n_limbs, base);
+        let mut out = vec![0f32; rows * weight.n];
+        for r in 0..rows {
+            let asc = f64::from(qa.act_scales[r]);
+            for col in 0..weight.n {
+                out[r * weight.n + col] =
+                    (y_int[r * weight.n + col] as f64 * asc * f64::from(prep.int_weight.col_scale[col]))
+                        as f32;
+            }
+        }
+
+        self.stats.projections += 1;
+        self.stats.total_limbs += n_limbs;
+        self.stats.sk_reads += reads_delta;
+        self.stats.infer_ms += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(out)
+    }
+
+    fn stats(&self) -> BonsaiProjStats {
+        self.stats
+    }
+}
+
+// -----------------------------------------------------------------------------------------------
+// TCP `llama-dark-pouw-worker` (`DPW1` binary framing + strict Ed25519 WorkerReceipt)
+// -----------------------------------------------------------------------------------------------
+
+/// `DPW1` wire constants matching `dark-pouw/dpw-split.h`.
+pub const DPW_WIRE_MAGIC: u32 = 0x3157_5044; // "DPW1"
+pub const DPW_WIRE_VERSION: u32 = 1;
+pub const DPW_MSG_HELLO: u32 = 1;
+pub const DPW_MSG_REGISTER: u32 = 2;
+pub const DPW_MSG_SESSION: u32 = 3;
+pub const DPW_MSG_STREAM_QUERY: u32 = 4;
+pub const DPW_MSG_OPEN_Y_COL: u32 = 11;
+pub const DPW_MSG_RECEIPT_INFO: u32 = 12;
+pub const DPW_MSG_OK: u32 = 100;
+pub const DPW_MSG_ERROR: u32 = 101;
+const DPW_SCHEME_STREAM: u8 = 1;
+
+fn dpw_write_frame<W: Write>(w: &mut W, msg_type: u32, payload: &[u8]) -> Result<(), InferenceError> {
+    let mut hdr = [0u8; 16];
+    hdr[0..4].copy_from_slice(&DPW_WIRE_MAGIC.to_le_bytes());
+    hdr[4..8].copy_from_slice(&msg_type.to_le_bytes());
+    hdr[8..16].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+    w.write_all(&hdr)?;
+    if !payload.is_empty() {
+        w.write_all(payload)?;
+    }
+    w.flush()?;
+    Ok(())
+}
+
+fn dpw_read_frame<R: Read>(r: &mut R) -> Result<(u32, Vec<u8>), InferenceError> {
+    let mut hdr = [0u8; 16];
+    r.read_exact(&mut hdr)?;
+    let magic = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+    if magic != DPW_WIRE_MAGIC {
+        return Err(engine_err(format!("DPW1 bad frame magic 0x{magic:08x}")));
+    }
+    let msg_type = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+    let len = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+    if len > (1u64 << 30) {
+        return Err(engine_err(format!("DPW1 oversized frame {len} bytes")));
+    }
+    let mut payload = vec![0u8; len as usize];
+    if !payload.is_empty() {
+        r.read_exact(&mut payload)?;
+    }
+    Ok((msg_type, payload))
+}
+
+fn dpw_put_str(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn dpw_read_str(buf: &[u8], off: &mut usize) -> Result<String, InferenceError> {
+    if *off + 4 > buf.len() {
+        return Err(engine_err("DPW1 truncated string length"));
+    }
+    let n = u32::from_le_bytes(buf[*off..*off + 4].try_into().unwrap()) as usize;
+    *off += 4;
+    if *off + n > buf.len() {
+        return Err(engine_err("DPW1 truncated string bytes"));
+    }
+    let s = String::from_utf8(buf[*off..*off + n].to_vec())
+        .map_err(|_| engine_err("DPW1 non-UTF8 string"))?;
+    *off += n;
+    Ok(s)
+}
+
+/// Deterministic SHA-256 manifest root for a single-member `stream` `group_desc`
+/// matching `dpw::compute_group_manifest_root` in `dark-pouw/dpw-split.cpp`.
+pub fn compute_dpw_group_manifest_root(
+    gid: u64,
+    params: &StreamParams,
+    seed: &Digest,
+    layer_id: u64,
+    name: &str,
+    k: usize,
+    n: usize,
+    w_digest: &Digest,
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(WORKER_MANIFEST_DOMAIN);
+    h.update([DPW_SCHEME_STREAM]);
+    h.update(gid.to_le_bytes());
+    h.update(127u32.to_le_bytes()); // L = 127
+    h.update(seed);
+    h.update((params.n as u32).to_le_bytes());
+    h.update(params.z_bits.to_le_bytes());
+    h.update((params.ell as u32).to_le_bytes());
+    h.update([u8::from(params.is_production())]);
+    h.update(1u32.to_le_bytes()); // chunks = 1
+    h.update(layer_id.to_le_bytes());
+    h.update(1u32.to_le_bytes()); // members = 1
+    h.update((name.len() as u32).to_le_bytes());
+    h.update(name.as_bytes());
+    h.update((k as u64).to_le_bytes());
+    h.update((n as u64).to_le_bytes());
+    h.update(1u32.to_le_bytes()); // gain = 1
+    h.update(w_digest);
+    h.finalize().into()
+}
+
+/// Worker identity & receipt ring metadata returned by `MSG_HELLO` / `MSG_RECEIPT_INFO`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DpwWorkerInfo {
+    pub backend: String,
+    pub worker_pubkey: [u8; 32],
+    pub manifest_root: [u8; 32],
+}
+
+struct RegisteredTcpLayer {
+    gid: u64,
+    layer_id: u64,
+    col_scale: Vec<f32>,
+    public: StreamLayerParams,
+    mask_public: StreamMaskPublic,
+    sketch: DirectStreamSketch,
+    group_manifest_root: [u8; 32],
+}
+
+/// TCP client backend speaking the exact `DPW1` binary protocol to `llama-dark-pouw-worker`.
+///
+/// Every query verifies BOTH the strict Ed25519 [`WorkerReceipt`] (pinned worker pubkey,
+/// `query_sha256`, `b_star_sha256`, `layer_idx`) AND the pre-decrypt [`DirectStreamSketch`]
+/// before reading any secret key material (`sk_reads == 0` on tamper!).
+pub struct TcpDarkPouwWorkerBackend {
+    pub cfg: BonsaiRunConfig,
+    stream: TcpStream,
+    pub worker_info: DpwWorkerInfo,
+    /// Optional client-pinned global manifest root (when `None`, strictly enforces the
+    /// client-computed per-group `group_manifest_root` and never trusts worker HELLO override).
+    expected_manifest_root: Option<[u8; 32]>,
+    registered: HashMap<String, RegisteredTcpLayer>,
+    next_gid: u64,
+    next_sid: u64,
+    last_receipt_seq: u64,
+    pub last_receipt: Option<WorkerReceipt>,
+    stats: BonsaiProjStats,
+}
+
+impl TcpDarkPouwWorkerBackend {
+    /// Connect to a `llama-dark-pouw-worker` TCP endpoint (`host:port`), perform `MSG_HELLO`,
+    /// and optionally pin the worker's Ed25519 verifying key.
+    pub fn connect(
+        addr: &str,
+        cfg: BonsaiRunConfig,
+        expected_worker_pubkey: Option<[u8; 32]>,
+    ) -> Result<Self, InferenceError> {
+        Self::connect_pinned(addr, cfg, expected_worker_pubkey, None)
+    }
+
+    /// Connect with explicit optional pinning of BOTH worker Ed25519 pubkey and global manifest root.
+    pub fn connect_pinned(
+        addr: &str,
+        cfg: BonsaiRunConfig,
+        expected_worker_pubkey: Option<[u8; 32]>,
+        expected_manifest_root: Option<[u8; 32]>,
+    ) -> Result<Self, InferenceError> {
+        cfg.validate()?;
+        let mut stream = TcpStream::connect(addr)?;
+        let _ = stream.set_nodelay(true);
+
+        let hello_payload = DPW_WIRE_VERSION.to_le_bytes();
+        dpw_write_frame(&mut stream, DPW_MSG_HELLO, &hello_payload)?;
+        let (rtype, reply) = dpw_read_frame(&mut stream)?;
+        if rtype == DPW_MSG_ERROR {
+            let mut off = 0;
+            let msg = dpw_read_str(&reply, &mut off).unwrap_or_else(|_| "worker error".into());
+            return Err(engine_err(format!("DPW1 HELLO refused: {msg}")));
+        }
+        if rtype != DPW_MSG_OK {
+            return Err(engine_err(format!("DPW1 unexpected HELLO reply type {rtype}")));
+        }
+        let mut off = 0usize;
+        let backend = dpw_read_str(&reply, &mut off)?;
+        if off + 64 > reply.len() {
+            return Err(engine_err("DPW1 truncated HELLO identity payload"));
+        }
+        let worker_pubkey: [u8; 32] = reply[off..off + 32].try_into().unwrap();
+        off += 32;
+        let manifest_root: [u8; 32] = reply[off..off + 32].try_into().unwrap();
+        if let Some(pin) = expected_worker_pubkey {
+            if worker_pubkey != pin {
+                return Err(engine_err("DPW1 worker Ed25519 pubkey mismatch against pinned key"));
+            }
+        }
+        if let Some(pin_root) = expected_manifest_root {
+            if manifest_root != pin_root {
+                return Err(engine_err("DPW1 worker manifest_root mismatch against client-pinned root"));
+            }
+        }
+        Ok(Self {
+            cfg,
+            stream,
+            worker_info: DpwWorkerInfo {
+                backend,
+                worker_pubkey,
+                manifest_root,
+            },
+            expected_manifest_root,
+            registered: HashMap::new(),
+            next_gid: 1,
+            next_sid: 1,
+            last_receipt_seq: 0,
+            last_receipt: None,
+            stats: BonsaiProjStats::default(),
+        })
+    }
+
+    /// Query `MSG_RECEIPT_INFO` (`worker_pubkey`, `has_manifest_root`, `manifest_root`, `last_seq`,
+    /// `ring_capacity`, `ring_size`).
+    pub fn receipt_info(&mut self) -> Result<([u8; 32], u64, u32, u32), InferenceError> {
+        dpw_write_frame(&mut self.stream, DPW_MSG_RECEIPT_INFO, &[])?;
+        let (rtype, reply) = dpw_read_frame(&mut self.stream)?;
+        if rtype != DPW_MSG_OK || reply.len() < 32 + 1 + 32 + 8 + 4 + 4 {
+            return Err(engine_err("DPW1 RECEIPT_INFO failed"));
+        }
+        let pk: [u8; 32] = reply[0..32].try_into().unwrap();
+        let last_seq = u64::from_le_bytes(reply[65..73].try_into().unwrap());
+        let cap = u32::from_le_bytes(reply[73..77].try_into().unwrap());
+        let sz = u32::from_le_bytes(reply[77..81].try_into().unwrap());
+        Ok((pk, last_seq, cap, sz))
+    }
+
+    fn send_register(&mut self, gid: u64, layer_id: u64, iw: &IntWeight) -> Result<f64, InferenceError> {
+        let params = self.cfg.stream_params();
+        let w_digest = weight_digest_i8(&iw.w, iw.k, iw.n);
+        let mut payload = Vec::with_capacity(128 + iw.name.len());
+        payload.push(DPW_SCHEME_STREAM);
+        payload.extend_from_slice(&gid.to_le_bytes());
+        payload.extend_from_slice(&127u32.to_le_bytes()); // L = 127
+        payload.extend_from_slice(&self.cfg.crs_seed);
+        payload.extend_from_slice(&(params.n as u32).to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes()); // d = 0 for stream
+        payload.extend_from_slice(&params.z_bits.to_le_bytes());
+        payload.extend_from_slice(&(params.ell as u32).to_le_bytes());
+        payload.push(u8::from(params.is_production()));
+        payload.extend_from_slice(&1u32.to_le_bytes()); // chunks = 1
+        payload.extend_from_slice(&layer_id.to_le_bytes());
+        payload.extend_from_slice(&1u32.to_le_bytes()); // members = 1
+        dpw_put_str(&mut payload, &iw.name);
+        payload.extend_from_slice(&(iw.k as u64).to_le_bytes());
+        payload.extend_from_slice(&(iw.n as u64).to_le_bytes());
+        payload.extend_from_slice(&1u32.to_le_bytes()); // gain = 1
+        payload.extend_from_slice(&w_digest);
+
+        dpw_write_frame(&mut self.stream, DPW_MSG_REGISTER, &payload)?;
+        let (rtype, reply) = dpw_read_frame(&mut self.stream)?;
+        if rtype == DPW_MSG_ERROR {
+            let mut off = 0;
+            let msg = dpw_read_str(&reply, &mut off).unwrap_or_else(|_| "register error".into());
+            return Err(engine_err(format!("DPW1 REGISTER {} failed: {msg}", iw.name)));
+        }
+        if rtype != DPW_MSG_OK || reply.len() < 8 {
+            return Err(engine_err("DPW1 malformed REGISTER reply"));
+        }
+        Ok(f64::from_le_bytes(reply[0..8].try_into().unwrap()))
+    }
+
+    fn send_session(&mut self, sid: u64, session: &StreamSession) -> Result<(), InferenceError> {
+        let params = session.params();
+        let q_bits = stream_q_bits();
+        let mut payload = Vec::with_capacity(64 + session.upload_bytes());
+        payload.extend_from_slice(&sid.to_le_bytes());
+        payload.extend_from_slice(&(params.n as u32).to_le_bytes());
+        payload.extend_from_slice(&params.z_bits.to_le_bytes());
+        payload.extend_from_slice(&(params.ell as u32).to_le_bytes());
+        payload.push(u8::from(params.is_production()));
+        payload.extend_from_slice(&self.cfg.crs_seed);
+        payload.extend_from_slice(&(session.rows() as u32).to_le_bytes());
+        for ksk in session.upload() {
+            let mut flat = Vec::with_capacity(params.ell * params.n);
+            for poly in &ksk.b {
+                flat.extend_from_slice(poly);
+            }
+            payload.extend_from_slice(&pack_bits(&flat, q_bits));
+        }
+        dpw_write_frame(&mut self.stream, DPW_MSG_SESSION, &payload)
+    }
+}
+
+impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
+    fn prepare_weight(&mut self, weight: &BonsaiPtq1Weight) -> Result<(), InferenceError> {
+        if self.registered.contains_key(&weight.name) {
+            return Ok(());
+        }
+        let t0 = Instant::now();
+        let gid = self.next_gid;
+        self.next_gid += 1;
+        let layer_id = gid;
+        let params = self.cfg.stream_params();
+        let iw = weight.to_col_max_norm7_int_weight()?;
+        let (server, mask_public) = StreamServerLayer::setup(
+            &params,
+            &self.cfg.crs_seed,
+            layer_id,
+            &iw,
+            self.cfg.max_session_rows,
+        )?;
+        let sketch = DirectStreamSketch::build(&server.public, &iw, &SeedSource::OsEntropy)?;
+        let _remote_setup_ms = self.send_register(gid, layer_id, &iw)?;
+        let w_digest = weight_digest_i8(&iw.w, iw.k, iw.n);
+        let group_manifest_root = compute_dpw_group_manifest_root(
+            gid,
+            &params,
+            &self.cfg.crs_seed,
+            layer_id,
+            &iw.name,
+            iw.k,
+            iw.n,
+            &w_digest,
+        );
+        self.registered.insert(
+            weight.name.clone(),
+            RegisteredTcpLayer {
+                gid,
+                layer_id,
+                col_scale: iw.col_scale,
+                public: server.public,
+                mask_public,
+                sketch,
+                group_manifest_root,
+            },
+        );
+        self.stats.setup_ms += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(())
+    }
+
+    fn project_rotated(
+        &mut self,
+        weight: &BonsaiPtq1Weight,
+        x_rot: &[f32],
+        rows: usize,
+    ) -> Result<Vec<f32>, InferenceError> {
+        self.prepare_weight(weight)?;
+        let t0 = Instant::now();
+        let qa = quantize_activations_absmax(x_rot, rows, weight.k, self.cfg.act_bits)?;
+
+        let (gid, layer_id, lp, group_manifest_root) = {
+            let reg = self.registered.get(&weight.name).expect("registered");
+            (reg.gid, reg.layer_id, reg.public, reg.group_manifest_root)
+        };
+        let (limbs, n_limbs, base, _lmax) = choose_balanced_radix_limbs(&lp, &qa, None)?;
+        let sess_rows = rows
+            .checked_mul(n_limbs)
+            .ok_or_else(|| InferenceError::InvalidMatrixDims("session rows overflow".into()))?;
+        if sess_rows > self.cfg.max_session_rows || sess_rows > lp.max_rows {
+            return Err(InferenceError::InvalidMatrixDims(format!(
+                "TCP session rows {sess_rows} ({rows} x {n_limbs} limbs) exceeds max_session_rows {} / layer max_rows {}",
+                self.cfg.max_session_rows, lp.max_rows
+            )));
+        }
+        let sid = self.next_sid;
+        self.next_sid += 1;
+
+        let session = StreamSession::new(
+            &self.cfg.stream_params(),
+            &self.cfg.crs_seed,
+            sess_rows,
+            &SeedSource::OsEntropy,
+        )?;
+        self.send_session(sid, &session)?;
+        let (query, pending) = session.encrypt(&lp, &limbs)?;
+
+        // Build exact MSG_STREAM_QUERY payload (`sid | gid | rows | pack_bits(b_mod_q, q_bits)`).
+        let q_bits = stream_q_bits();
+        let b_mod_q: Vec<u64> = query.b.iter().map(|&v| res_q_stream(i128::from(v))).collect();
+        let mut q_payload = Vec::with_capacity(20 + (b_mod_q.len() * q_bits as usize).div_ceil(8));
+        q_payload.extend_from_slice(&sid.to_le_bytes());
+        q_payload.extend_from_slice(&gid.to_le_bytes());
+        q_payload.extend_from_slice(&(sess_rows as u32).to_le_bytes());
+        q_payload.extend_from_slice(&pack_bits(&b_mod_q, q_bits));
+        let query_sha256: [u8; 32] = Sha256::digest(&q_payload).into();
+
+        dpw_write_frame(&mut self.stream, DPW_MSG_STREAM_QUERY, &q_payload)?;
+        let (rtype, reply) = dpw_read_frame(&mut self.stream)?;
+        if rtype == DPW_MSG_ERROR {
+            let mut off = 0;
+            let msg = dpw_read_str(&reply, &mut off).unwrap_or_else(|_| "query error".into());
+            return Err(engine_err(format!("DPW1 STREAM_QUERY failed: {msg}")));
+        }
+        if rtype != DPW_MSG_OK {
+            return Err(engine_err(format!("DPW1 unexpected STREAM_QUERY reply {rtype}")));
+        }
+
+        let blocks = lp.blocks();
+        let padded_cols = blocks * lp.params.n;
+        let bs_count = sess_rows * padded_cols;
+        let bs_bytes = (bs_count * q_bits as usize).div_ceil(8);
+        let expected_len = 24 + bs_bytes + WORKER_RECEIPT_WIRE_BYTES;
+        if reply.len() != expected_len {
+            return Err(engine_err(format!(
+                "DPW1 reply length {} != expected {expected_len}",
+                reply.len()
+            )));
+        }
+
+        // Strict pre-decrypt Ed25519 WorkerReceipt verification!
+        let b_star_raw = &reply[24..24 + bs_bytes];
+        let b_star_sha256: [u8; 32] = Sha256::digest(b_star_raw).into();
+        let receipt = WorkerReceipt::from_bytes(&reply[24 + bs_bytes..])
+            .ok_or_else(|| engine_err("DPW1 malformed WorkerReceipt"))?;
+        if !receipt.verify_strict() {
+            return Err(InferenceError::StreamRejected(StreamReject::Direct));
+        }
+        if receipt.worker_pubkey != self.worker_info.worker_pubkey
+            || receipt.layer_idx != layer_id
+            || receipt.query_sha256 != query_sha256
+            || receipt.b_star_sha256 != b_star_sha256
+        {
+            return Err(InferenceError::StreamRejected(StreamReject::Direct));
+        }
+        // Never let an unpinned worker HELLO manifest_root override client-computed group_manifest_root!
+        let expected_mroot = self.expected_manifest_root.unwrap_or(group_manifest_root);
+        if receipt.manifest_root != expected_mroot {
+            return Err(InferenceError::StreamRejected(StreamReject::Direct));
+        }
+        // Strictly monotonic receipt sequence number (blocks replay / rollback before decryption!).
+        if receipt.seq <= self.last_receipt_seq {
+            return Err(InferenceError::StreamRejected(StreamReject::Direct));
+        }
+
+        let bs_padded = unpack_bits(b_star_raw, q_bits, bs_count)
+            .ok_or_else(|| engine_err("DPW1 failed to unpack b*"))?;
+        let mut b_star_live = Vec::with_capacity(sess_rows * lp.n_cols);
+        for r in 0..sess_rows {
+            b_star_live.extend_from_slice(&bs_padded[r * padded_cols..r * padded_cols + lp.n_cols]);
+        }
+        let resp = StreamResponse {
+            rows: sess_rows,
+            n_cols: lp.n_cols,
+            b_star: b_star_live,
+            y_root: receipt.y_col_merkle_root,
+        };
+
+        // Pre-decrypt DirectStreamSketch check + RLWE decryption!
+        let reg = self.registered.get(&weight.name).expect("registered");
+        let y_limbs = session
+            .verify_and_decrypt(pending, &lp, &resp, &reg.mask_public, &reg.sketch)
+            .map_err(InferenceError::StreamRejected)?;
+
+        let y_int = recombine_balanced_radix_i128(&y_limbs, rows, weight.n, n_limbs, base);
+        let mut out = vec![0f32; rows * weight.n];
+        for r in 0..rows {
+            let asc = f64::from(qa.act_scales[r]);
+            for col in 0..weight.n {
+                out[r * weight.n + col] =
+                    (y_int[r * weight.n + col] as f64 * asc * f64::from(reg.col_scale[col])) as f32;
+            }
+        }
+
+        self.last_receipt_seq = receipt.seq;
+        self.last_receipt = Some(receipt);
+        self.stats.projections += 1;
+        self.stats.stream_queries += 1;
+        self.stats.total_limbs += n_limbs;
+        self.stats.sk_reads += session.sk_reads();
+        self.stats.verified_receipts += 1;
+        self.stats.infer_ms += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(out)
+    }
+
+    fn stats(&self) -> BonsaiProjStats {
+        self.stats
+    }
+}
+
+// -----------------------------------------------------------------------------------------------
+// Pluggable 3PC `bonsai-model` `StreamReinsPIReExecutor` Bridge
+// -----------------------------------------------------------------------------------------------
+
+/// Bridges `dreggference-node`'s confidential `StreamReinsPIRe` engine into `bonsai-model`'s
+/// 3PC `StreamReinsPIReBackend<E>` (`ProjectionBackend<ZmExt2>`).
+///
+/// Each 3PC party outsources its additive mod-`q` activation share `x_q` (`t x K`) to
+/// `StreamReinsPIRe` via exact balanced-radix limb splitting + `DirectStreamSketch` pre-decrypt
+/// verification, recovering the **bit-exact** share output `y_q = x_q * W^T mod q` without
+/// revealing its activation share to the untrusted GPU worker!
+pub struct Node3pcStreamReinsPireExecutor {
+    pub modulus: u64,
+    pub params: StreamParams,
+    pub crs_seed: Digest,
+    pub act_shift: u32,
+    pub scale_shift: u32,
+    pub export_vb: u32,
+    pub queries_run: usize,
+    pub sk_reads: u64,
+}
+
+impl Node3pcStreamReinsPireExecutor {
+    pub fn new(params: StreamParams) -> Self {
+        Self {
+            modulus: M31,
+            params,
+            crs_seed: STREAM_CRS,
+            act_shift: 7,
+            scale_shift: 8,
+            export_vb: 18,
+            queries_run: 0,
+            sk_reads: 0,
+        }
+    }
+}
+
+/// Convert a `bonsai-model` `ProjR` (after rounding `proj.q` right by `scale_shift`) into one or
+/// more exact `i8` `IntWeight` radix-127 planes so arbitrary scale magnitudes are handled bit-exactly.
+fn proj_r_to_radix_int_weights(proj: &ProjR, scale_shift: u32, tag: &str) -> Vec<(IntWeight, i128)> {
+    let (n, k) = (proj.n, proj.k);
+    let ng = k / GROUP;
+    let half = if scale_shift > 0 {
+        1i128 << (scale_shift - 1)
+    } else {
+        0
+    };
+    let mut trits = vec![0i8; n * k];
+    for row in 0..n {
+        match &proj.codes {
+            Codes::I8(c) => trits[row * k..(row + 1) * k].copy_from_slice(&c[row * k..(row + 1) * k]),
+            Codes::Packed(words) => {
+                let wpr = k / 16;
+                let rw = &words[row * wpr..(row + 1) * wpr];
+                for (wi, &w) in rw.iter().enumerate() {
+                    for s in 0..16 {
+                        trits[row * k + wi * 16 + s] = ((w >> (2 * s)) & 3) as i8 - 1;
+                    }
+                }
+            }
+        }
+    }
+    let mut rem_q: Vec<i128> = proj
+        .q
+        .iter()
+        .map(|&qraw| {
+            if scale_shift == 0 {
+                qraw
+            } else if qraw >= 0 {
+                (qraw + half) >> scale_shift
+            } else {
+                -((-qraw + half) >> scale_shift)
+            }
+        })
+        .collect();
+
+    let mut planes = Vec::new();
+    let mut weight_pow = 1i128;
+    let base = 255i128; // balanced digits in [-127, 127]
+    loop {
+        let mut w = vec![0i8; k * n];
+        let mut col_l2sq_max = 0u64;
+        let mut col_l1_max = 0u64;
+        let mut wmax = 0u32;
+        let mut any_left = false;
+        for row in 0..n {
+            let mut l2 = 0u64;
+            let mut l1 = 0u64;
+            for g in 0..ng {
+                let v = rem_q[row * ng + g];
+                let r = v.rem_euclid(base);
+                let d = if r > 127 { r - base } else { r };
+                rem_q[row * ng + g] = (v - d) / base;
+                if rem_q[row * ng + g] != 0 {
+                    any_left = true;
+                }
+                let q8 = d as i8;
+                for j in 0..GROUP {
+                    let kk = g * GROUP + j;
+                    let val = trits[row * k + kk] * q8;
+                    w[kk * n + row] = val;
+                    let a = val.unsigned_abs() as u64;
+                    l2 += a * a;
+                    l1 += a;
+                    wmax = wmax.max(a as u32);
+                }
+            }
+            col_l2sq_max = col_l2sq_max.max(l2);
+            col_l1_max = col_l1_max.max(l1);
+        }
+        planes.push((
+            IntWeight {
+                name: format!("{tag}_p{}", planes.len()),
+                k,
+                n,
+                w,
+                col_scale: vec![1.0; n],
+                lq: 7,
+                col_l2sq_max,
+                wmax,
+                col_l1_max,
+                scale_rel_err_rms: 0.0,
+            },
+            weight_pow,
+        ));
+        if !any_left {
+            break;
+        }
+        weight_pow *= base;
+    }
+    planes
+}
+
+impl StreamReinsPIReExecutor for Node3pcStreamReinsPireExecutor {
+    fn modulus(&self) -> u64 {
+        self.modulus
+    }
+
+    fn quant_params(&self, _desc: ProjDescriptor) -> (u32, u32, u32) {
+        (self.act_shift, self.scale_shift, self.export_vb)
+    }
+
+    fn matvec_mod_q(
+        &mut self,
+        desc: ProjDescriptor,
+        proj: &ProjR,
+        x_q: &[u64],
+        t: usize,
+    ) -> Vec<u64> {
+        let (k, n) = (proj.k, proj.n);
+        let qi = self.modulus as i128;
+        let planes = proj_r_to_radix_int_weights(proj, self.scale_shift, &format!("l{}_{:?}", desc.layer, desc.kind));
+        let mut acc_out = vec![0i128; t * n];
+
+        for (pi, (iw, w_pow)) in planes.iter().enumerate() {
+            let layer_id = ((desc.layer as u64 + 1) << 16) | ((self.queries_run as u64) << 4) | (pi as u64);
+            // Center x_q into (-q/2, q/2] and split into balanced-radix limbs fitting `lp.check_window`.
+            let half_q = (self.modulus / 2) as i64;
+            let x_centered: Vec<i64> = x_q
+                .iter()
+                .map(|&v| if v as i64 > half_q { v as i64 - self.modulus as i64 } else { v as i64 })
+                .collect();
+
+            // Setup StreamServerLayer + DirectStreamSketch for this weight plane.
+            let (server, mask_public) = StreamServerLayer::setup(
+                &self.params,
+                &self.crs_seed,
+                layer_id,
+                iw,
+                (t * 16).max(16),
+            )
+            .expect("Node3pcStreamReinsPireExecutor: StreamServerLayer::setup");
+            let lp = &server.public;
+            let sketch = DirectStreamSketch::build(lp, iw, &SeedSource::OsEntropy)
+                .expect("Node3pcStreamReinsPireExecutor: DirectStreamSketch::build");
+
+            // Strictly public worst-case limb count from (lp, modulus / 2) — never depends on secret share x_q!
+            let max_abs_x = self.modulus / 2;
+            let window = u128::try_from(lp.msg_abs_max).unwrap_or(0);
+            let k_u = lp.k as u128;
+            let l1_u = u128::from(lp.col_l1_max);
+            let l2_u = u128::from(lp.col_l2sq_max);
+            let w2 = window.saturating_mul(window);
+            let lmax = (1..=127i8)
+                .rev()
+                .find(|&cand| {
+                    let c = cand as u128;
+                    c.saturating_mul(l1_u) <= window
+                        || k_u.saturating_mul(c * c).saturating_mul(l2_u) <= w2
+                })
+                .expect("balanced-radix public limb bound fits StreamReinsPIRe");
+            let lm = i64::from(lmax);
+            let base = 2 * lm + 1;
+            let mut n_limbs = 1usize;
+            let mut cap = lm as u64;
+            while cap < max_abs_x {
+                n_limbs += 1;
+                cap = cap.saturating_mul(base as u64).saturating_add(lm as u64);
+            }
+            let mut limbs = vec![0i8; n_limbs * t * k];
+            for r in 0..t {
+                for j in 0..k {
+                    let mut v = x_centered[r * k + j];
+                    for p in 0..n_limbs {
+                        let rem = v.rem_euclid(base);
+                        let d = if rem > lm { rem - base } else { rem };
+                        limbs[(p * t + r) * k + j] = d as i8;
+                        v = (v - d) / base;
+                    }
+                    debug_assert_eq!(v, 0);
+                }
+            }
+            lp.check_window(&limbs).expect("public balanced-radix bound satisfies check_window");
+            let session = StreamSession::new(
+                &self.params,
+                &self.crs_seed,
+                t * n_limbs,
+                &SeedSource::OsEntropy,
+            )
+            .expect("StreamSession::new");
+            let (query, pending) = session.encrypt(lp, &limbs).expect("StreamSession::encrypt");
+            let (resp, _rec, _mask) = server
+                .respond(iw, &query, session.upload())
+                .expect("StreamServerLayer::respond");
+            let y_limbs = session
+                .verify_and_decrypt(pending, lp, &resp, &mask_public, &sketch)
+                .expect("DirectStreamSketch + verify_and_decrypt");
+            self.queries_run += 1;
+            self.sk_reads += session.sk_reads();
+
+            let y_plane = recombine_balanced_radix_i128(&y_limbs, t, n, n_limbs, base);
+            for (dst, &v) in acc_out.iter_mut().zip(y_plane.iter()) {
+                *dst = (*dst + (v.rem_euclid(qi) * w_pow.rem_euclid(qi)).rem_euclid(qi)).rem_euclid(qi);
+            }
+        }
+
+        acc_out.into_iter().map(|v| v.rem_euclid(qi) as u64).collect()
+    }
+}
+
+// -----------------------------------------------------------------------------------------------
+// End-to-End Forward, Multi-Token Generation, and `blk.64` MTP Drafting
+// -----------------------------------------------------------------------------------------------
+
+/// Execute one projection through `backend`, applying forward Hadamard rotation if `weight.rotated`.
+fn run_projection<B: BonsaiProjectionBackend>(
+    model: &BonsaiGgufModel,
+    backend: &mut B,
+    weight: &BonsaiPtq1Weight,
+    x: &[f32],
+    rows: usize,
+) -> Result<Vec<f32>, InferenceError> {
+    if weight.rotated {
+        let xr = model.rotate_forward(x, rows, weight.k);
+        backend.project_rotated(weight, &xr, rows)
+    } else {
+        backend.project_rotated(weight, x, rows)
+    }
+}
+
+/// Evaluate an unrotated F32 linear layer `x * W^T` where `W` is row-major `[out_dim, in_dim]`.
+fn f32_linear_rows(x: &[f32], w: &[f32], rows: usize, in_dim: usize, out_dim: usize) -> Vec<f32> {
+    let mut out = vec![0f32; rows * out_dim];
+    for r in 0..rows {
+        let xr = &x[r * in_dim..(r + 1) * in_dim];
+        for o in 0..out_dim {
+            let wr = &w[o * in_dim..(o + 1) * in_dim];
+            let mut acc = 0f64;
+            for i in 0..in_dim {
+                acc += f64::from(xr[i]) * f64::from(wr[i]);
+            }
+            out[r * out_dim + o] = acc as f32;
+        }
+    }
+    out
+}
+
+/// Run one full-GQA attention mixer + KV cache update (shared by trunk attention layers and `blk.64` MTP).
+fn run_full_attention_mixer<B: BonsaiProjectionBackend>(
+    model: &BonsaiGgufModel,
+    backend: &mut B,
+    attn: &BonsaiAttnWeights,
+    kv: &mut BonsaiAttnLayerState,
+    xn1: &[f32],
+    rows: usize,
+    pos0: usize,
+) -> Result<Vec<f32>, InferenceError> {
+    let cfg = &model.config;
+    let nh = cfg.num_attention_heads;
+    let nkv = cfg.num_key_value_heads;
+    let ahd = cfg.head_dim;
+    let gqa = cfg.attn_gqa_ratio();
+
+    let qg = run_projection(model, backend, &attn.attn_q, xn1, rows)?;
+    let k_raw = run_projection(model, backend, &attn.attn_k, xn1, rows)?;
+    let v_att = run_projection(model, backend, &attn.attn_v, xn1, rows)?;
+
+    // Split fused `[rows, nh, 2, ahd]` into `q_raw` and `gate`.
+    let mut q_raw = vec![0f32; rows * nh * ahd];
+    let mut gate = vec![0f32; rows * nh * ahd];
+    for r in 0..rows {
+        for h in 0..nh {
+            let src = ((r * nh + h) * 2) * ahd;
+            let dst = (r * nh + h) * ahd;
+            q_raw[dst..dst + ahd].copy_from_slice(&qg[src..src + ahd]);
+            gate[dst..dst + ahd].copy_from_slice(&qg[src + ahd..src + 2 * ahd]);
+        }
+    }
+
+    let mut q = rmsnorm_rows(&q_raw, &attn.attn_q_norm, rows * nh, ahd, cfg.rms_norm_eps);
+    let mut k = rmsnorm_rows(&k_raw, &attn.attn_k_norm, rows * nkv, ahd, cfg.rms_norm_eps);
+    apply_partial_rope(&mut q, rows, nh, ahd, cfg.rotary_dim, cfg.rope_theta, pos0);
+    apply_partial_rope(&mut k, rows, nkv, ahd, cfg.rotary_dim, cfg.rope_theta, pos0);
+
+    // Append `(k, v_att)` to KV cache.
+    kv.k_cache.extend_from_slice(&k);
+    kv.v_cache.extend_from_slice(&v_att);
+    let total_len = kv.seq_len + rows;
+    kv.seq_len = total_len;
+
+    // Causal GQA softmax attention with output gate `o * sigmoid(gate)`.
+    let scale = 1.0 / (ahd as f64).sqrt();
+    let mut gated = vec![0f32; rows * nh * ahd];
+    for r in 0..rows {
+        let max_s = pos0 + r + 1;
+        for h in 0..nh {
+            let kvh = h / gqa;
+            let q_vec = &q[(r * nh + h) * ahd..(r * nh + h + 1) * ahd];
+            let mut scores = vec![0f64; max_s];
+            let mut smax = f64::NEG_INFINITY;
+            for s in 0..max_s {
+                let k_vec = &kv.k_cache[(s * nkv + kvh) * ahd..(s * nkv + kvh + 1) * ahd];
+                let mut dot = 0f64;
+                for d in 0..ahd {
+                    dot += f64::from(q_vec[d]) * f64::from(k_vec[d]);
+                }
+                let sc = dot * scale;
+                scores[s] = sc;
+                smax = smax.max(sc);
+            }
+            let mut denom = 0f64;
+            for sc in &mut scores {
+                *sc = (*sc - smax).exp();
+                denom += *sc;
+            }
+            let inv_d = 1.0 / denom;
+            let g_vec = &gate[(r * nh + h) * ahd..(r * nh + h + 1) * ahd];
+            let dst = &mut gated[(r * nh + h) * ahd..(r * nh + h + 1) * ahd];
+            for d in 0..ahd {
+                let mut acc = 0f64;
+                for s in 0..max_s {
+                    let v_val = kv.v_cache[(s * nkv + kvh) * ahd + d];
+                    acc += (scores[s] * inv_d) * f64::from(v_val);
+                }
+                dst[d] = (acc * sigmoid_f64(f64::from(g_vec[d]))) as f32;
+            }
+        }
+    }
+
+    run_projection(model, backend, &attn.attn_output, &gated, rows)
+}
+
+/// Run one trunk layer (`GDN` or `FullAttn` + SwiGLU MLP) over `rows` tokens.
+fn run_layer<B: BonsaiProjectionBackend>(
+    model: &BonsaiGgufModel,
+    backend: &mut B,
+    lw: &BonsaiLayerWeights,
+    st: &mut BonsaiLayerState,
+    x: &[f32],
+    rows: usize,
+    pos0: usize,
+) -> Result<Vec<f32>, InferenceError> {
+    let cfg = &model.config;
+    let d = cfg.hidden_size;
+    let xn1 = rmsnorm_rows(x, &lw.attn_norm, rows, d, cfg.rms_norm_eps);
+
+    let attn_out = match (&lw.mixer, st) {
+        (BonsaiMixerWeights::Gdn(gdn), BonsaiLayerState::Gdn(gst)) => {
+            let nk = cfg.linear_num_key_heads;
+            let nv = cfg.linear_num_value_heads;
+            let hd = cfg.linear_head_dim;
+            let kdim = cfg.key_dim();
+            let vdim = cfg.val_dim();
+            let qkv_dim = cfg.qkv_dim();
+
+            let qkv = run_projection(model, backend, &gdn.attn_qkv, &xn1, rows)?;
+            let z = run_projection(model, backend, &gdn.attn_gate, &xn1, rows)?;
+            let a_raw = f32_linear_rows(&xn1, &gdn.ssm_alpha, rows, d, nv);
+            let b_raw = f32_linear_rows(&xn1, &gdn.ssm_beta, rows, d, nv);
+
+            let conv_act = gst.causal_conv1d_silu(&qkv, &gdn.ssm_conv1d, rows);
+
+            let mut core = vec![0f32; rows * vdim];
+            let inv_sqrt_hd = 1.0 / (hd as f64).sqrt();
+            for r in 0..rows {
+                let ca = &conv_act[r * qkv_dim..(r + 1) * qkv_dim];
+                let q_slice = &ca[..kdim];
+                let k_slice = &ca[kdim..2 * kdim];
+                let v_slice = &ca[2 * kdim..qkv_dim];
+
+                let mut q_unit = vec![0f32; kdim];
+                let mut k_unit = vec![0f32; kdim];
+                for kh in 0..nk {
+                    let mut qss = 0f64;
+                    let mut kss = 0f64;
+                    for i in 0..hd {
+                        let qv = f64::from(q_slice[kh * hd + i]);
+                        let kv = f64::from(k_slice[kh * hd + i]);
+                        qss += qv * qv;
+                        kss += kv * kv;
+                    }
+                    let qinv = 1.0 / (qss + cfg.rms_norm_eps).sqrt();
+                    let kinv = 1.0 / (kss + cfg.rms_norm_eps).sqrt();
+                    for i in 0..hd {
+                        q_unit[kh * hd + i] = (f64::from(q_slice[kh * hd + i]) * qinv) as f32;
+                        k_unit[kh * hd + i] = (f64::from(k_slice[kh * hd + i]) * kinv) as f32;
+                    }
+                }
+
+                let mut alpha = vec![0f32; nv];
+                let mut beta = vec![0f32; nv];
+                for h in 0..nv {
+                    beta[h] = sigmoid_f64(f64::from(b_raw[r * nv + h])) as f32;
+                    let g = f64::from(gdn.ssm_a[h])
+                        * softplus_f64(f64::from(a_raw[r * nv + h]) + f64::from(gdn.ssm_dt_bias[h]));
+                    alpha[h] = g.exp() as f32;
+                }
+
+                let step_out = match &mut gst.mode {
+                    GdnStateMode::ChunkBuf(cb) => {
+                        // Unit-norm `q_tilde = sqrt(hd) * q` -> readout `o_tilde = sqrt(hd) * o`.
+                        cb.step_layer_f32(&q_unit, &k_unit, v_slice, &alpha, &beta)
+                    }
+                    GdnStateMode::ExactFp32(fp) => {
+                        let q_scaled: Vec<f32> = q_unit
+                            .iter()
+                            .map(|&v| (f64::from(v) * inv_sqrt_hd) as f32)
+                            .collect();
+                        fp.step(&q_scaled, &k_unit, v_slice, &alpha, &beta)
+                    }
+                };
+                core[r * vdim..(r + 1) * vdim].copy_from_slice(&step_out);
+            }
+
+            // Gated RMSNorm: fold `128` into `eps_scaled = hd * eps` for ChunkBuf's unit-norm readout!
+            let ssm_eps = match gst.mode {
+                GdnStateMode::ChunkBuf(_) => (hd as f64) * cfg.rms_norm_eps,
+                GdnStateMode::ExactFp32(_) => cfg.rms_norm_eps,
+            };
+            let normed = rmsnorm_rows(&core, &gdn.ssm_norm, rows * nv, hd, ssm_eps);
+            let mut gated = vec![0f32; rows * vdim];
+            for i in 0..rows * vdim {
+                gated[i] = (f64::from(normed[i]) * silu_f64(f64::from(z[i]))) as f32;
+            }
+            run_projection(model, backend, &gdn.ssm_out, &gated, rows)?
+        }
+        (BonsaiMixerWeights::FullAttn(attn), BonsaiLayerState::FullAttn(kv)) => {
+            run_full_attention_mixer(model, backend, attn, kv, &xn1, rows, pos0)?
+        }
+        _ => return Err(engine_err("layer mixer / state mismatch")),
+    };
+
+    let mut h1 = vec![0f32; rows * d];
+    for i in 0..rows * d {
+        h1[i] = x[i] + attn_out[i];
+    }
+
+    let xn2 = rmsnorm_rows(&h1, &lw.post_attention_norm, rows, d, cfg.rms_norm_eps);
+    let gt = run_projection(model, backend, &lw.ffn_gate, &xn2, rows)?;
+    let up = run_projection(model, backend, &lw.ffn_up, &xn2, rows)?;
+    let act: Vec<f32> = gt
+        .iter()
+        .zip(up.iter())
+        .map(|(&g, &u)| (silu_f64(f64::from(g)) * f64::from(u)) as f32)
+        .collect();
+    let dn = run_projection(model, backend, &lw.ffn_down, &act, rows)?;
+    let mut h2 = vec![0f32; rows * d];
+    for i in 0..rows * d {
+        h2[i] = h1[i] + dn[i];
+    }
+    Ok(h2)
+}
+
+/// Forward `token_ids` through all trunk layers, updating `state` and returning `(last_hidden, logits)`.
+pub fn forward_tokens<B: BonsaiProjectionBackend>(
+    model: &BonsaiGgufModel,
+    backend: &mut B,
+    state: &mut BonsaiModelState,
+    token_ids: &[u32],
+    stream_lm_head: bool,
+    local_lm_quant: Option<(ScaleQuantMode, u8)>,
+) -> Result<(Vec<f32>, Vec<f32>), InferenceError> {
+    if token_ids.is_empty() {
+        return Err(engine_err("forward_tokens requires at least 1 token"));
+    }
+    let rows = token_ids.len();
+    let d = model.config.hidden_size;
+    let pos0 = state.pos;
+
+    backend.begin_step(rows)?;
+    let mut x = model.embed(token_ids)?;
+    for (lw, st) in model.layers.iter().zip(state.layers.iter_mut()) {
+        x = run_layer(model, backend, lw, st, &x, rows, pos0)?;
+    }
+    state.pos += rows;
+
+    let last_hidden = x[(rows - 1) * d..rows * d].to_vec();
+    let xn_out = rmsnorm_rows(&last_hidden, &model.output_norm, 1, d, model.config.rms_norm_eps);
+    let logits = if stream_lm_head {
+        run_projection(model, backend, &model.lm_head, &xn_out, 1)?
+    } else {
+        let xr = if model.lm_head.rotated {
+            model.rotate_forward(&xn_out, 1, d)
+        } else {
+            xn_out
+        };
+        match local_lm_quant {
+            Some((mode, b_act)) => model.lm_head.apply_col_quant_rows(&xr, 1, mode, b_act)?,
+            None => model.lm_head.apply_fp32_rows(&xr, 1)?,
+        }
+    };
+    Ok((last_hidden, logits))
+}
+
+/// Run one `blk.64` Multi-Token Prediction (MTP) speculative draft step on `(embed_next, hidden_prev)`
+/// (`rows x D`), routing `eh_proj` and all `blk.{L}` projections through `backend`.
+/// Returns `(mtp_hidden, draft_logits_last)`.
+pub fn forward_mtp<B: BonsaiProjectionBackend>(
+    model: &BonsaiGgufModel,
+    backend: &mut B,
+    state: &mut BonsaiModelState,
+    embed_next: &[f32],
+    hidden_prev: &[f32],
+    rows: usize,
+    stream_lm_head: bool,
+    local_lm_quant: Option<(ScaleQuantMode, u8)>,
+) -> Result<(Vec<f32>, Vec<f32>), InferenceError> {
+    let mtp = model
+        .mtp
+        .as_ref()
+        .ok_or_else(|| engine_err("model has no blk.64 MTP head"))?;
+    let kv = state
+        .mtp_kv
+        .as_mut()
+        .ok_or_else(|| engine_err("state has no MTP KV cache"))?;
+    let cfg = &model.config;
+    let d = cfg.hidden_size;
+    if embed_next.len() != rows * d || hidden_prev.len() != rows * d {
+        return Err(engine_err("MTP input shape mismatch"));
+    }
+
+    let en = rmsnorm_rows(embed_next, &mtp.enorm, rows, d, cfg.rms_norm_eps);
+    let hn = rmsnorm_rows(hidden_prev, &mtp.hnorm, rows, d, cfg.rms_norm_eps);
+    let mut eh_in = Vec::with_capacity(rows * 2 * d);
+    for r in 0..rows {
+        eh_in.extend_from_slice(&en[r * d..(r + 1) * d]);
+        eh_in.extend_from_slice(&hn[r * d..(r + 1) * d]);
+    }
+    let fused = run_projection(model, backend, &mtp.eh_proj, &eh_in, rows)?;
+
+    let pos0 = kv.seq_len;
+    let xn1 = rmsnorm_rows(&fused, &mtp.block.attn_norm, rows, d, cfg.rms_norm_eps);
+    let BonsaiMixerWeights::FullAttn(ref attn) = mtp.block.mixer else {
+        return Err(engine_err("MTP block must be full attention"));
+    };
+    let attn_out = run_full_attention_mixer(model, backend, attn, kv, &xn1, rows, pos0)?;
+    let h1: Vec<f32> = fused.iter().zip(attn_out.iter()).map(|(&a, &b)| a + b).collect();
+
+    let xn2 = rmsnorm_rows(&h1, &mtp.block.post_attention_norm, rows, d, cfg.rms_norm_eps);
+    let gt = run_projection(model, backend, &mtp.block.ffn_gate, &xn2, rows)?;
+    let up = run_projection(model, backend, &mtp.block.ffn_up, &xn2, rows)?;
+    let act: Vec<f32> = gt
+        .iter()
+        .zip(up.iter())
+        .map(|(&g, &u)| (silu_f64(f64::from(g)) * f64::from(u)) as f32)
+        .collect();
+    let dn = run_projection(model, backend, &mtp.block.ffn_down, &act, rows)?;
+    let mtp_hidden: Vec<f32> = h1.iter().zip(dn.iter()).map(|(&a, &b)| a + b).collect();
+
+    let last = &mtp_hidden[(rows - 1) * d..rows * d];
+    let xn_out = rmsnorm_rows(last, &mtp.shared_head_norm, 1, d, cfg.rms_norm_eps);
+    let logits = if stream_lm_head {
+        run_projection(model, backend, &model.lm_head, &xn_out, 1)?
+    } else {
+        let xr = if model.lm_head.rotated {
+            model.rotate_forward(&xn_out, 1, d)
+        } else {
+            xn_out
+        };
+        match local_lm_quant {
+            Some((mode, b_act)) => model.lm_head.apply_col_quant_rows(&xr, 1, mode, b_act)?,
+            None => model.lm_head.apply_fp32_rows(&xr, 1)?,
+        }
+    };
+    Ok((mtp_hidden, logits))
+}
+
+#[inline]
+pub fn argmax_f32(v: &[f32]) -> u32 {
+    v.iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map(|(i, _)| i as u32)
+        .unwrap_or(0)
+}
+
+/// Cosine similarity between two equal-length `f32` slices computed in `f64`.
+pub fn cosine_f32(a: &[f32], b: &[f32]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let (mut dot, mut na, mut nb) = (0f64, 0f64, 0f64);
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let (xf, yf) = (f64::from(x), f64::from(y));
+        dot += xf * yf;
+        na += xf * xf;
+        nb += yf * yf;
+    }
+    if na == 0.0 || nb == 0.0 {
+        0.0
+    } else {
+        dot / (na.sqrt() * nb.sqrt())
+    }
+}
+
+/// Multi-token greedy generation using `ChunkBuf(W = 32)` GDN + GQA KV cache over `backend`.
+pub fn generate_greedy<B: BonsaiProjectionBackend>(
+    model: &BonsaiGgufModel,
+    backend: &mut B,
+    prompt_tokens: &[u32],
+    max_new: usize,
+    cfg: &BonsaiRunConfig,
+    use_exact_fp32_gdn: bool,
+    local_lm_quant: Option<(ScaleQuantMode, u8)>,
+) -> Result<BonsaiGenerationResult, InferenceError> {
+    cfg.validate()?;
+    let mut state = if use_exact_fp32_gdn {
+        BonsaiModelState::new_exact_fp32(&model.config)
+    } else {
+        BonsaiModelState::new_chunkbuf(&model.config, cfg.try_chunk_buf_config()?)
+    };
+    let (_, mut logits) = forward_tokens(
+        model,
+        backend,
+        &mut state,
+        prompt_tokens,
+        cfg.stream_lm_head,
+        local_lm_quant,
+    )?;
+    let mut generated = Vec::with_capacity(max_new);
+    if max_new > 0 {
+        let mut next = argmax_f32(&logits);
+        generated.push(next);
+        for _ in 1..max_new {
+            let (_, step_logits) = forward_tokens(
+                model,
+                backend,
+                &mut state,
+                &[next],
+                cfg.stream_lm_head,
+                local_lm_quant,
+            )?;
+            logits = step_logits;
+            next = argmax_f32(&logits);
+            generated.push(next);
+        }
+    }
+    assert_eq!(state.total_gdn_wraps(), 0, "ChunkBuf GDN must never wrap");
+    let mut all_ids = prompt_tokens.to_vec();
+    all_ids.extend_from_slice(&generated);
+    let text = model.decode_tokens_lossy(&all_ids);
+    Ok(BonsaiGenerationResult {
+        prompt_tokens: prompt_tokens.to_vec(),
+        generated_tokens: generated,
+        final_logits: logits,
+        text,
+        stats: backend.stats(),
+    })
+}
+
+// -----------------------------------------------------------------------------------------------
+// Unit Tests + Live 24-Layer Bonsai-2-2B GGUF Confidential Parity Test
+// -----------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+
+    use bonsai_model::{
+        LocalShareMatmul, ProjDescriptor, ProjKind, ProjR, ProjectionBackend, StreamReinsPIReBackend,
+    };
+    use dark_3pc_core::mpc::ring::{Aw, ZmExt2};
+    use dark_3pc_core::mpc::Party;
+    use dark_3pc_core::net::Mesh;
+    use dark_pouw::stream_reinspire::{y_col_merkle_root, KskUpload, StreamQuery};
+
+    fn lcg(seed: &mut u64) -> u64 {
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *seed >> 33
+    }
+
+    fn pack_trits_128(trits: &[i8; 128]) -> [u8; 26] {
+        let powers = [1u8, 3, 9, 27, 81];
+        let strips: [(usize, usize, usize); 3] = [(0, 16, 5), (16, 24, 5), (24, 26, 4)];
+        let mut out = [0u8; 26];
+        let mut row = 0;
+        for (lo, hi, planes) in strips {
+            let width = hi - lo;
+            for i in 0..width {
+                let want: Vec<i8> = (0..planes).map(|p| trits[row + p * width + i]).collect();
+                let found = (0..=255u8).find(|&b| {
+                    (0..planes).all(|p| {
+                        let digit = b.wrapping_mul(powers[p]);
+                        (((u16::from(digit) * 3) >> 8) as i16 - 1) as i8 == want[p]
+                    })
+                });
+                out[lo + i] = found.expect("trit tuple");
+            }
+            row += width * planes;
+        }
+        out
+    }
+
+    fn f32_to_f16_pos(val: f32) -> u16 {
+        if val <= 0.0 {
+            return 0;
+        }
+        let bits = val.to_bits();
+        let exp = ((bits >> 23) & 0xff) as i32 - 127;
+        let mant = bits & 0x7fffff;
+        let e16 = exp + 15;
+        if e16 <= 0 {
+            0x0400
+        } else if e16 >= 31 {
+            0x7bff
+        } else {
+            (((e16 as u32) << 10) | ((mant + (1 << 12)) >> 13)) as u16
+        }
+    }
+
+    fn synth_ptq1_weight(name: &str, k: usize, n: usize, scale: f32, rotated: bool, seed: &mut u64) -> BonsaiPtq1Weight {
+        let kb = k / 128;
+        let mut raw = Vec::with_capacity(n * kb * 28);
+        for col in 0..n {
+            let col_mult = 0.5 + ((col % 7) as f32) * 0.25;
+            for _bl in 0..kb {
+                let mut trits = [0i8; 128];
+                for t in &mut trits {
+                    *t = (lcg(seed) % 3) as i8 - 1;
+                }
+                let jitter = 0.8 + 0.4 * ((lcg(seed) % 100) as f32 / 100.0);
+                let d_bits = f32_to_f16_pos(scale * col_mult * jitter);
+                raw.extend_from_slice(&pack_trits_128(&trits));
+                raw.extend_from_slice(&d_bits.to_le_bytes());
+            }
+        }
+        BonsaiPtq1Weight {
+            name: name.to_string(),
+            k,
+            n,
+            rotated,
+            raw_blocks: raw,
+        }
+    }
+
+    fn synth_f32_vec(len: usize, lo: f32, hi: f32, seed: &mut u64) -> Vec<f32> {
+        (0..len)
+            .map(|_| {
+                let u = (lcg(seed) % 10_000) as f32 / 10_000.0;
+                lo + u * (hi - lo)
+            })
+            .collect()
+    }
+
+    /// Build a complete synthetic Bonsai 2.5 model (`4` layers: `3 GDN + 1 GQA` + `blk.4` MTP head).
+    fn synth_bonsai_model(with_mtp: bool, seed: &mut u64) -> BonsaiGgufModel {
+        let mut cfg = BonsaiConfig::tiny_test();
+        if !with_mtp {
+            cfg.mtp = None;
+        }
+        let d = cfg.hidden_size;
+        let inter = cfg.intermediate_size;
+        let qkv_d = cfg.qkv_dim();
+        let v_d = cfg.val_dim();
+        let nh = cfg.num_attention_heads;
+        let nkv = cfg.num_key_value_heads;
+        let ahd = cfg.head_dim;
+        let nv = cfg.linear_num_value_heads;
+        let hd = cfg.linear_head_dim;
+
+        let signs_d: Vec<i8> = (0..d).map(|i| if (i + lcg(seed) as usize) % 2 == 0 { 1 } else { -1 }).collect();
+        let signs_i: Vec<i8> = (0..inter).map(|i| if (i + lcg(seed) as usize) % 2 == 0 { 1 } else { -1 }).collect();
+        let mut sign_values = Vec::with_capacity(d + inter);
+        sign_values.extend_from_slice(&signs_d);
+        sign_values.extend_from_slice(&signs_i);
+        let hadamard = PrismHadamardMeta {
+            version: 2,
+            block_size: cfg.hadamard_block as u32,
+            transform: "normalized-sylvester-walsh-hadamard".into(),
+            axis: "input-last-dimension".into(),
+            sign_mode: Some("explicit".into()),
+            tied_output: true,
+            weight_names: Vec::new(),
+            inverse_weight_names: vec!["token_embd.weight".into()],
+            sign_widths: vec![d as u32, inter as u32],
+            sign_values,
+        };
+
+        let make_attn = |l: usize, seed: &mut u64| -> BonsaiLayerWeights {
+            BonsaiLayerWeights {
+                layer_idx: l,
+                attn_norm: vec![1.0; d],
+                mixer: BonsaiMixerWeights::FullAttn(BonsaiAttnWeights {
+                    attn_q: synth_ptq1_weight(&format!("blk.{l}.attn_q.weight"), d, 2 * nh * ahd, 0.04, true, seed),
+                    attn_k: synth_ptq1_weight(&format!("blk.{l}.attn_k.weight"), d, nkv * ahd, 0.04, true, seed),
+                    attn_v: synth_ptq1_weight(&format!("blk.{l}.attn_v.weight"), d, nkv * ahd, 0.04, true, seed),
+                    attn_output: synth_ptq1_weight(&format!("blk.{l}.attn_output.weight"), nh * ahd, d, 0.04, true, seed),
+                    attn_q_norm: vec![1.0; ahd],
+                    attn_k_norm: vec![1.0; ahd],
+                }),
+                post_attention_norm: vec![1.0; d],
+                ffn_gate: synth_ptq1_weight(&format!("blk.{l}.ffn_gate.weight"), d, inter, 0.04, true, seed),
+                ffn_up: synth_ptq1_weight(&format!("blk.{l}.ffn_up.weight"), d, inter, 0.04, true, seed),
+                ffn_down: synth_ptq1_weight(&format!("blk.{l}.ffn_down.weight"), inter, d, 0.03, true, seed),
+            }
+        };
+
+        let mut layers = Vec::new();
+        for l in 0..cfg.num_layers {
+            if cfg.is_full_attention(l) {
+                layers.push(make_attn(l, seed));
+            } else {
+                layers.push(BonsaiLayerWeights {
+                    layer_idx: l,
+                    attn_norm: vec![1.0; d],
+                    mixer: BonsaiMixerWeights::Gdn(BonsaiGdnWeights {
+                        attn_qkv: synth_ptq1_weight(&format!("blk.{l}.attn_qkv.weight"), d, qkv_d, 0.04, true, seed),
+                        attn_gate: synth_ptq1_weight(&format!("blk.{l}.attn_gate.weight"), d, v_d, 0.04, true, seed),
+                        ssm_out: synth_ptq1_weight(&format!("blk.{l}.ssm_out.weight"), v_d, d, 0.04, true, seed),
+                        ssm_conv1d: synth_f32_vec(qkv_d * cfg.linear_conv_kernel_dim, -0.3, 0.3, seed),
+                        ssm_a: vec![-0.4; nv],
+                        ssm_dt_bias: vec![0.1; nv],
+                        ssm_alpha: synth_f32_vec(nv * d, -0.05, 0.05, seed),
+                        ssm_beta: synth_f32_vec(nv * d, -0.05, 0.05, seed),
+                        ssm_norm: vec![1.0; hd],
+                    }),
+                    post_attention_norm: vec![1.0; d],
+                    ffn_gate: synth_ptq1_weight(&format!("blk.{l}.ffn_gate.weight"), d, inter, 0.04, true, seed),
+                    ffn_up: synth_ptq1_weight(&format!("blk.{l}.ffn_up.weight"), d, inter, 0.04, true, seed),
+                    ffn_down: synth_ptq1_weight(&format!("blk.{l}.ffn_down.weight"), inter, d, 0.03, true, seed),
+                });
+            }
+        }
+
+        let emb = synth_ptq1_weight("token_embd.weight", d, cfg.vocab_size, 0.06, true, seed);
+        let mtp = if with_mtp {
+            let b = cfg.num_layers;
+            Some(BonsaiMtpWeights {
+                layer_index: b,
+                enorm: vec![1.0; d],
+                hnorm: vec![1.0; d],
+                eh_proj: synth_ptq1_weight("mtp.eh_proj.weight", 2 * d, d, 0.04, true, seed),
+                block: make_attn(b, seed),
+                shared_head_norm: vec![1.0; d],
+            })
+        } else {
+            None
+        };
+
+        BonsaiGgufModel {
+            config: cfg,
+            hadamard,
+            layers,
+            output_norm: vec![1.0; d],
+            token_embd_raw: emb.raw_blocks.clone(),
+            token_embd_inverse_rotated: true,
+            lm_head: emb,
+            mtp,
+            tokenizer_tokens: None,
+        }
+    }
+
+    #[test]
+    fn synthetic_bonsai_chunkbuf_stream_reinspire_parity_and_tamper_rejection() {
+        let mut seed = 0xB05A_1001;
+        let model = synth_bonsai_model(false, &mut seed);
+        let run_cfg = BonsaiRunConfig {
+            security: SecurityTier::Everyday80,
+            stream_params_override: Some(StreamParams::insecure_test(128)),
+            chunk_w: 8,
+            decayed_ef: true,
+            act_bits: 10,
+            stream_lm_head: true,
+            crs_seed: STREAM_CRS,
+            max_session_rows: 64,
+        };
+        let prompt = [1u32, 5, 11, 23, 7, 19, 3, 29, 2]; // 9 tokens -> crosses W=8 flush!
+
+        // 1. Cleartext exact FP32 Bonsai reference (exact FP32 weights + exact FP32 GDN)
+        let mut fp32_backend = ClearFp32Backend::default();
+        let ref_res = generate_greedy(&model, &mut fp32_backend, &prompt, 4, &run_cfg, true, None).unwrap();
+
+        // 2. Confidential StreamReinsPIRe + ColMaxNorm7 + absmax B_act=10 + ChunkBuf(W=8)
+        let mut stream_backend = InProcessStreamReinsPireBackend::new(run_cfg.clone());
+        let mut all_w = model.trunk_weights();
+        all_w.push(&model.lm_head);
+        stream_backend.prepare_all_parallel(&all_w).unwrap();
+        let conf_res = generate_greedy(
+            &model,
+            &mut stream_backend,
+            &prompt,
+            4,
+            &run_cfg,
+            false,
+            None,
+        )
+        .unwrap();
+
+        let cos = cosine_f32(&ref_res.final_logits, &conf_res.final_logits);
+        assert!(cos > 0.9995, "synthetic Bonsai confidential cosine={cos:.6} too low");
+        assert_eq!(
+            conf_res.generated_tokens, ref_res.generated_tokens,
+            "greedy multi-token generation mismatch: conf={:?} ref={:?}",
+            conf_res.generated_tokens, ref_res.generated_tokens
+        );
+        assert!(conf_res.stats.sk_reads > 0);
+        assert!(conf_res.stats.stream_queries > 0);
+
+        // 3. Tamper rejection MUST abort pre-decrypt with sk_reads == 0!
+        let mut tampered_backend = InProcessStreamReinsPireBackend::new(run_cfg.clone());
+        tampered_backend.inject_fault_on_query = Some(1);
+        let err = tampered_backend
+            .project_rotated(&model.layers[0].ffn_gate, &vec![0.25f32; model.config.hidden_size], 1)
+            .expect_err("corrupted b* must be rejected by DirectStreamSketch");
+        assert!(
+            matches!(err, InferenceError::StreamRejected(StreamReject::Direct)),
+            "expected StreamReject::Direct, got {err:?}"
+        );
+        assert_eq!(tampered_backend.stats().sk_reads, 0, "tampered response must NEVER touch secret key");
+    }
+
+    #[test]
+    fn synthetic_bonsai_27b_config_64l_and_blk64_mtp_pass() {
+        // Verify full 27B architectural geometry (64 layers: 48 GDN + 16 GQA, H_1024, blk.64 MTP).
+        let cfg27 = BonsaiConfig::bonsai_27b();
+        cfg27.validate().unwrap();
+        assert_eq!(cfg27.num_layers, 64);
+        assert_eq!(cfg27.num_gdn_layers(), 48);
+        assert_eq!(cfg27.num_full_attention_layers(), 16);
+        assert_eq!(cfg27.hadamard_block, 1024);
+        assert_eq!(cfg27.mtp.as_ref().unwrap().layer_index, 64);
+
+        // Run live blk.64 MTP speculative draft step through StreamReinsPIRe vs FP32!
+        let mut seed = 0x27B0_0064;
+        let model = synth_bonsai_model(true, &mut seed);
+        let run_cfg = BonsaiRunConfig {
+            stream_params_override: Some(StreamParams::insecure_test(128)),
+            chunk_w: 32,
+            act_bits: 10,
+            stream_lm_head: true,
+            ..BonsaiRunConfig::default()
+        };
+        let prompt = [2u32, 9, 14];
+
+        let mut fp32 = ClearFp32Backend::default();
+        let mut st_ref = BonsaiModelState::new_exact_fp32(&model.config);
+        let (h_ref, l_ref) = forward_tokens(&model, &mut fp32, &mut st_ref, &prompt, false, None).unwrap();
+        let next_tok = argmax_f32(&l_ref);
+        let emb_next = model.embed(&[next_tok]).unwrap();
+        let (_mh_ref, ml_ref) =
+            forward_mtp(&model, &mut fp32, &mut st_ref, &emb_next, &h_ref, 1, false, None).unwrap();
+
+        let mut sp = InProcessStreamReinsPireBackend::new(run_cfg.clone());
+        let mut st_conf = BonsaiModelState::new_chunkbuf(&model.config, run_cfg.chunk_buf_config());
+        let (h_conf, l_conf) = forward_tokens(&model, &mut sp, &mut st_conf, &prompt, true, None).unwrap();
+        assert_eq!(argmax_f32(&l_conf), next_tok);
+        let (_mh_conf, ml_conf) =
+            forward_mtp(&model, &mut sp, &mut st_conf, &emb_next, &h_conf, 1, true, None).unwrap();
+
+        let cos = cosine_f32(&ml_ref, &ml_conf);
+        assert!(cos > 0.9995, "MTP blk.64 draft logit cosine={cos:.6}");
+        assert_eq!(argmax_f32(&ml_conf), argmax_f32(&ml_ref), "MTP draft token parity");
+    }
+
+    #[test]
+    fn tcp_dark_pouw_worker_protocol_roundtrip_and_receipt_verify() {
+        let mut seed = 0xD901_2026;
+        let w = synth_ptq1_weight("blk.0.ffn_gate.weight", 256, 128, 0.05, true, &mut seed);
+        let iw = w.to_col_max_norm7_int_weight().unwrap();
+        let params = StreamParams::insecure_test(128);
+        let crs = STREAM_CRS;
+        let q_bits = stream_q_bits();
+        let worker_seed = [0x5Au8; 32];
+        let worker_pk = ed25519_dalek::SigningKey::from_bytes(&worker_seed)
+            .verifying_key()
+            .to_bytes();
+
+        // Spawn a local TCP mock implementing exact DPW1 framing + StreamServerLayer + WorkerReceipt.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let iw_srv = iw.clone();
+        let handle = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut srv_layer: Option<(u64, StreamServerLayer, [u8; 32])> = None;
+            let mut last_ksks: Vec<KskUpload> = Vec::new();
+            let mut seq = 0u64;
+            while let Ok((mtype, payload)) = dpw_read_frame(&mut sock) {
+                match mtype {
+                    DPW_MSG_HELLO => {
+                        let mut out = Vec::new();
+                        dpw_put_str(&mut out, "mock-dpw1-cpu");
+                        out.extend_from_slice(&worker_pk);
+                        out.extend_from_slice(&[0u8; 32]); // per-group manifest root
+                        dpw_write_frame(&mut sock, DPW_MSG_OK, &out).unwrap();
+                    }
+                    DPW_MSG_REGISTER => {
+                        let gid = u64::from_le_bytes(payload[1..9].try_into().unwrap());
+                        let layer_id = u64::from_le_bytes(payload[66..74].try_into().unwrap());
+                        let (sl, _) = StreamServerLayer::setup(&params, &crs, layer_id, &iw_srv, 64).unwrap();
+                        let wd = weight_digest_i8(&iw_srv.w, iw_srv.k, iw_srv.n);
+                        let mr = compute_dpw_group_manifest_root(gid, &params, &crs, layer_id, &iw_srv.name, iw_srv.k, iw_srv.n, &wd);
+                        srv_layer = Some((layer_id, sl, mr));
+                        dpw_write_frame(&mut sock, DPW_MSG_OK, &1.0f64.to_le_bytes()).unwrap();
+                    }
+                    DPW_MSG_SESSION => {
+                        let rows = u32::from_le_bytes(payload[53..57].try_into().unwrap()) as usize;
+                        let row_bytes = (params.ell * params.n * q_bits as usize).div_ceil(8);
+                        last_ksks.clear();
+                        for r in 0..rows {
+                            let slice = &payload[57 + r * row_bytes..57 + (r + 1) * row_bytes];
+                            let flat = unpack_bits(slice, q_bits, params.ell * params.n).unwrap();
+                            let b = flat.chunks_exact(params.n).map(|c| c.to_vec()).collect();
+                            last_ksks.push(KskUpload { b });
+                        }
+                    }
+                    DPW_MSG_STREAM_QUERY => {
+                        let query_sha256: [u8; 32] = Sha256::digest(&payload).into();
+                        let rows = u32::from_le_bytes(payload[16..20].try_into().unwrap()) as usize;
+                        let (layer_id, ref sl, mroot) = srv_layer.as_ref().unwrap();
+                        let b_mod = unpack_bits(&payload[20..], q_bits, rows * iw_srv.k).unwrap();
+                        let b_centered: Vec<i64> = b_mod.into_iter().map(center_q_stream).collect();
+                        let q = StreamQuery { layer: *layer_id, rows, k: iw_srv.k, b: b_centered };
+                        let (resp, rec, _) = sl.respond(&iw_srv, &q, &last_ksks).unwrap();
+                        let padded_cols = sl.public.blocks() * params.n;
+                        let mut bs_pad = vec![0u64; rows * padded_cols];
+                        for r in 0..rows {
+                            bs_pad[r * padded_cols..r * padded_cols + iw_srv.n]
+                                .copy_from_slice(&resp.b_star[r * iw_srv.n..(r + 1) * iw_srv.n]);
+                        }
+                        let bs_packed = pack_bits(&bs_pad, q_bits);
+                        let b_star_sha256: [u8; 32] = Sha256::digest(&bs_packed).into();
+                        let y_root = y_col_merkle_root(rows, iw_srv.n, rec.y());
+                        seq += 1;
+                        let mut rc = WorkerReceipt {
+                            manifest_root: *mroot,
+                            layer_idx: *layer_id,
+                            query_sha256,
+                            b_star_sha256,
+                            y_col_merkle_root: y_root,
+                            seq,
+                            worker_pubkey: [0u8; 32],
+                            signature: [0u8; 64],
+                        };
+                        rc.sign_with_seed(&worker_seed);
+                        let mut out = Vec::new();
+                        out.extend_from_slice(&0.5f64.to_le_bytes());
+                        out.extend_from_slice(&0.1f64.to_le_bytes());
+                        out.extend_from_slice(&0.2f64.to_le_bytes());
+                        out.extend_from_slice(&bs_packed);
+                        out.extend_from_slice(&rc.to_bytes());
+                        dpw_write_frame(&mut sock, DPW_MSG_OK, &out).unwrap();
+                    }
+                    DPW_MSG_RECEIPT_INFO => {
+                        let mut out = Vec::new();
+                        out.extend_from_slice(&worker_pk);
+                        out.push(0u8);
+                        out.extend_from_slice(&[0u8; 32]);
+                        out.extend_from_slice(&seq.to_le_bytes());
+                        out.extend_from_slice(&64u32.to_le_bytes());
+                        out.extend_from_slice(&(seq as u32).to_le_bytes());
+                        dpw_write_frame(&mut sock, DPW_MSG_OK, &out).unwrap();
+                    }
+                    _ => break,
+                }
+            }
+        });
+
+        let cfg = BonsaiRunConfig {
+            stream_params_override: Some(params),
+            act_bits: 10,
+            ..BonsaiRunConfig::default()
+        };
+        let mut client = TcpDarkPouwWorkerBackend::connect(&addr, cfg, Some(worker_pk)).unwrap();
+        assert_eq!(client.worker_info.backend, "mock-dpw1-cpu");
+        let x = synth_f32_vec(2 * 256, -1.5, 1.5, &mut seed);
+        let y_tcp = client.project_rotated(&w, &x, 2).unwrap();
+        let y_ref = w.apply_fp32_rows(&x, 2).unwrap();
+        let cos = cosine_f32(&y_ref, &y_tcp);
+        assert!(cos > 0.9999, "TCP DPW1 worker cosine={cos:.6}");
+        assert_eq!(client.stats().verified_receipts, 1);
+        assert!(client.last_receipt.unwrap().verify_strict());
+        let (pk, last_seq, cap, sz) = client.receipt_info().unwrap();
+        assert_eq!((pk, last_seq, cap, sz), (worker_pk, 1, 64, 1));
+        drop(client);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn node_3pc_stream_reinspire_executor_in_bonsai_model() {
+        // Test plugging Node3pcStreamReinsPireExecutor into bonsai-model's 3PC StreamReinsPIReBackend<E>
+        // over ZmExt2 across 3 parties and verifying exact MAC2 parity against LocalShareMatmul!
+        let (k, n, t) = (128usize, 128usize, 2usize);
+        let mut seed = 0x39C0_1234u64;
+        let codes: Vec<i8> = (0..n * k).map(|_| (lcg(&mut seed) % 3) as i8 - 1).collect();
+        let q_scales: Vec<i128> = (0..n * (k / GROUP))
+            .map(|_| ((lcg(&mut seed) % 60) as i128 + 10) << 8)
+            .collect();
+        let signs = vec![1i8; k];
+        let frot = 128usize.trailing_zeros() / 2;
+        let desc = ProjDescriptor {
+            layer: 0,
+            kind: ProjKind::GdnOut,
+            in_dim: k,
+            out_dim: n,
+            hadamard_block: 128,
+            in_frac: 16,
+            out_frac: 24,
+            out_vb: 16 + frot + bonsai_model::layer::FQ + 6,
+            out_shift: (16 + frot + bonsai_model::layer::FQ) - 24,
+        };
+        let x_vals: Vec<i128> = (0..t * k)
+            .map(|_| ((lcg(&mut seed) % 15) as i128 - 7) << 12)
+            .collect();
+
+        let (meshes, _clients) = Mesh::local_three().expect("local_three");
+        let params = StreamParams::insecure_test(128);
+        let mut handles = Vec::new();
+        for mesh in meshes {
+            let codes_c = codes.clone();
+            let q_c = q_scales.clone();
+            let signs_c = signs.clone();
+            let x_c = x_vals.clone();
+            handles.push(thread::spawn(move || {
+                let id = mesh.id;
+                let pair: [[u8; 32]; 3] = std::array::from_fn(|j| {
+                    if j == id {
+                        [0u8; 32]
+                    } else {
+                        [(id.min(j) * 13 + id.max(j)) as u8 + 17; 32]
+                    }
+                });
+                let own = [id as u8 + 83; 32];
+                let mut p = Party::new(mesh, pair, own);
+                let proj = ProjR {
+                    n,
+                    k,
+                    codes: Codes::I8(codes_c),
+                    q: q_c,
+                    signs: signs_c,
+                };
+                let x_aw = Aw::<ZmExt2>::from(&p.pair_value_ext2(0, 1, &x_c));
+                let y_local = LocalShareMatmul.project(&mut p, desc, &proj, &x_aw, t);
+                let mut exec = Node3pcStreamReinsPireExecutor::new(params);
+                exec.act_shift = 10;
+                exec.scale_shift = 8;
+                exec.export_vb = 20;
+                let mut stream_be = StreamReinsPIReBackend::new(exec);
+                let y_stream = stream_be.project(&mut p, desc, &proj, &x_aw, t);
+                let (zl, mzl) = p.open_any_r::<ZmExt2>(2, &y_local, "local");
+                let (zs, mzs) = p.open_any_r::<ZmExt2>(2, &y_stream, "stream");
+                if p.id != 2 {
+                    p.record_r::<ZmExt2>(2, &zl, &mzl);
+                    p.record_r::<ZmExt2>(2, &zs, &mzs);
+                }
+                p.flush();
+                (p.id, zl, zs, stream_be.executor.queries_run, stream_be.executor.sk_reads)
+            }));
+        }
+        let mut results = Vec::new();
+        for h in handles {
+            results.push(h.join().unwrap());
+        }
+        for (pid, zl, zs, q_run, sk_reads) in results {
+            assert!(q_run >= 1 && sk_reads >= 1);
+            if pid != 2 {
+                assert_eq!(zl.len(), t * n);
+                assert_eq!(zs.len(), t * n);
+                // Exact 2-plane agreement up to truncation LSB from act_shift=10!
+                let mut max_p61_diff = 0u64;
+                for (&(al, _), &(as_, _)) in zl.iter().zip(zs.iter()) {
+                    let d = al.abs_diff(as_).min(dreggference_wire::P61 - al.abs_diff(as_));
+                    max_p61_diff = max_p61_diff.max(d);
+                }
+                assert!(
+                    max_p61_diff < (1u64 << 18),
+                    "party {pid}: 3PC StreamReinsPIReBackend diverged from LocalShareMatmul: max_p61_diff={max_p61_diff}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "runs full 24-layer Everyday80 StreamReinsPIRe parity on real Ternary-Bonsai-2-2B-PTQ1_0.gguf"]
+    fn live_bonsai_2b_gguf_24layer_confidential_stream_reinspire_parity() {
+        let gguf = std::env::var("DREGG_BONSAI_GGUF")
+            .expect("set DREGG_BONSAI_GGUF=<path to Ternary-Bonsai-2-2B-PTQ1_0.gguf>");
+        let path = Path::new(&gguf);
+        assert!(path.exists(), "missing Bonsai-2-2B GGUF at {}", path.display());
+
+        let t_load = Instant::now();
+        let model = BonsaiGgufModel::load(path, true).expect("load real Bonsai-2-2B GGUF");
+        eprintln!(
+            "Loaded {} ({}L: {} GDN + {} GQA, D={}, I={}, H={}, vocab={}) in {:.2}s",
+            model.config.name,
+            model.config.num_layers,
+            model.config.num_gdn_layers(),
+            model.config.num_full_attention_layers(),
+            model.config.hidden_size,
+            model.config.intermediate_size,
+            model.config.hadamard_block,
+            model.config.vocab_size,
+            t_load.elapsed().as_secs_f64()
+        );
+        assert_eq!(model.config.num_layers, 24);
+        assert_eq!(model.config.hidden_size, 2048);
+        assert_eq!(model.config.hadamard_block, 512);
+
+        // Prompt: "The capital of France is"
+        let prompt = model
+            .lookup_exact_tokens(&["The", "Ġcapital", "Ġof", "ĠFrance", "Ġis"])
+            .expect("prompt tokens in GGUF vocab");
+        let max_new: usize = std::env::var("DREGG_BONSAI_MAX_NEW")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(4);
+        let test_ring_override = std::env::var("DREGG_BONSAI_TEST_RING_N")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(StreamParams::insecure_test);
+
+        let run_cfg = BonsaiRunConfig {
+            security: SecurityTier::Everyday80,
+            stream_params_override: test_ring_override, // Default None => FULL PRODUCTION Everyday80 (n = 2048)!
+            chunk_w: 32,
+            decayed_ef: true,
+            act_bits: 10,
+            stream_lm_head: false, // tied token_embd on client with ColMaxNorm7 + B_act=10
+            crs_seed: STREAM_CRS,
+            max_session_rows: 64,
+        };
+
+        // 1. Cleartext exact FP32 Bonsai-2-2B ground truth
+        let mut fp32 = ClearFp32Backend::default();
+        let ref_res = generate_greedy(&model, &mut fp32, &prompt, max_new, &run_cfg, true, None).unwrap();
+        eprintln!(
+            "FP32 ref  | tokens={:?} text={:?} infer_ms={:.1}",
+            ref_res.generated_tokens, ref_res.text, ref_res.stats.infer_ms
+        );
+
+        // 2. Real 24-layer Everyday80 StreamReinsPIRe + ColMaxNorm7 + absmax B_act=10 + ChunkBuf(W=32)
+        let mut stream_be = InProcessStreamReinsPireBackend::new(run_cfg.clone());
+        let trunk = model.trunk_weights();
+        let sp = run_cfg.stream_params();
+        eprintln!(
+            "Preparing {} trunk PTQ1_0 matrices under StreamReinsPIRe (n={}, ell={}, z_bits={}, prod={})...",
+            trunk.len(),
+            sp.n,
+            sp.ell,
+            sp.z_bits,
+            sp.is_production()
+        );
+        stream_be.prepare_all_parallel(&trunk).unwrap();
+        eprintln!("Prepared {} matrices in {:.2}s", trunk.len(), stream_be.stats().setup_ms / 1e3);
+
+        let conf_res = generate_greedy(
+            &model,
+            &mut stream_be,
+            &prompt,
+            max_new,
+            &run_cfg,
+            false,
+            Some((ScaleQuantMode::ColMaxNorm7, run_cfg.act_bits)),
+        )
+        .unwrap();
+
+        let cos = cosine_f32(&ref_res.final_logits, &conf_res.final_logits);
+        let max_abs_diff = ref_res
+            .final_logits
+            .iter()
+            .zip(conf_res.final_logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        eprintln!(
+            "Stream24L | tokens={:?} text={:?} cos={:.6} max_diff={:.4} queries={} limbs={} sk_reads={} setup_ms={:.0} prestage_ms={:.0} infer_ms={:.0}",
+            conf_res.generated_tokens,
+            conf_res.text,
+            cos,
+            max_abs_diff,
+            conf_res.stats.stream_queries,
+            conf_res.stats.total_limbs,
+            conf_res.stats.sk_reads,
+            conf_res.stats.setup_ms,
+            conf_res.stats.prestage_ms,
+            conf_res.stats.infer_ms
+        );
+
+        assert_eq!(
+            conf_res.generated_tokens, ref_res.generated_tokens,
+            "24-layer Bonsai-2-2B greedy token mismatch: conf={:?} vs ref={:?}",
+            conf_res.generated_tokens, ref_res.generated_tokens
+        );
+        assert!(
+            cos > 0.9999,
+            "24-layer Bonsai-2-2B logit cosine {cos:.6} must exceed 0.9999"
+        );
+        assert_eq!(conf_res.stats.stream_queries, trunk.len() * max_new);
+        assert!(conf_res.stats.sk_reads > 0);
+    }
+
+    #[test]
+    fn oblivious_public_limb_count_and_config_bounds_and_tcp_replay_rejection() {
+        // 1. Constant public limb count (zero secret-norm leakage across all-zero vs max-norm inputs!)
+        let mut seed = 0x5EED_C0DE;
+        let w = synth_ptq1_weight("blk.0.ffn_down.weight", 256, 128, 0.05, true, &mut seed);
+        let iw = w.to_col_max_norm7_int_weight().unwrap();
+        let params = StreamParams::insecure_test(128);
+        let (srv, _) = StreamServerLayer::setup(&params, &STREAM_CRS, 1, &iw, 64).unwrap();
+        let qa_zero = quantize_activations_absmax(&vec![0.0f32; 256], 1, 256, 10).unwrap();
+        let qa_dense = quantize_activations_absmax(&vec![1.0f32; 256], 1, 256, 10).unwrap();
+        let (_, n0, b0, l0) = choose_balanced_radix_limbs(&srv.public, &qa_zero, None).unwrap();
+        let (_, n1, b1, l1) = choose_balanced_radix_limbs(&srv.public, &qa_dense, None).unwrap();
+        assert_eq!((n0, b0, l0), (n1, b1, l1), "limb plan must depend strictly on public params");
+
+        // 2. Invalid chunk_w and exceeded max_session_rows return Err without panicking!
+        let bad_w_cfg = BonsaiRunConfig {
+            chunk_w: 13,
+            ..BonsaiRunConfig::default()
+        };
+        assert!(bad_w_cfg.validate().is_err());
+        let model = synth_bonsai_model(false, &mut seed);
+        let mut fp32 = ClearFp32Backend::default();
+        assert!(generate_greedy(&model, &mut fp32, &[1, 2], 1, &bad_w_cfg, false, None).is_err());
+
+        let tiny_cap_cfg = BonsaiRunConfig {
+            stream_params_override: Some(params),
+            max_session_rows: 1, // smaller than 2 * n_limbs
+            ..BonsaiRunConfig::default()
+        };
+        let mut sp = InProcessStreamReinsPireBackend::new(tiny_cap_cfg);
+        assert!(sp.project_rotated(&w, &vec![0.5f32; 2 * 256], 2).is_err());
+
+        // 3. TCP worker forging HELLO manifest_root override OR replaying receipt.seq is rejected at sk_reads == 0!
+        let worker_seed = [0x6Bu8; 32];
+        let worker_pk = ed25519_dalek::SigningKey::from_bytes(&worker_seed)
+            .verifying_key()
+            .to_bytes();
+        let q_bits = stream_q_bits();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let iw_srv = iw.clone();
+        let handle = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut srv_layer: Option<(u64, StreamServerLayer)> = None;
+            let mut last_ksks: Vec<KskUpload> = Vec::new();
+            let forged_hello_root = [0xAAu8; 32]; // attacker advertises non-zero root in HELLO!
+            while let Ok((mtype, payload)) = dpw_read_frame(&mut sock) {
+                match mtype {
+                    DPW_MSG_HELLO => {
+                        let mut out = Vec::new();
+                        dpw_put_str(&mut out, "malicious-hello-root");
+                        out.extend_from_slice(&worker_pk);
+                        out.extend_from_slice(&forged_hello_root);
+                        dpw_write_frame(&mut sock, DPW_MSG_OK, &out).unwrap();
+                    }
+                    DPW_MSG_REGISTER => {
+                        let layer_id = u64::from_le_bytes(payload[66..74].try_into().unwrap());
+                        let (sl, _) = StreamServerLayer::setup(&params, &STREAM_CRS, layer_id, &iw_srv, 64).unwrap();
+                        srv_layer = Some((layer_id, sl));
+                        dpw_write_frame(&mut sock, DPW_MSG_OK, &1.0f64.to_le_bytes()).unwrap();
+                    }
+                    DPW_MSG_SESSION => {
+                        let rows = u32::from_le_bytes(payload[53..57].try_into().unwrap()) as usize;
+                        let row_bytes = (params.ell * params.n * q_bits as usize).div_ceil(8);
+                        last_ksks.clear();
+                        for r in 0..rows {
+                            let slice = &payload[57 + r * row_bytes..57 + (r + 1) * row_bytes];
+                            let flat = unpack_bits(slice, q_bits, params.ell * params.n).unwrap();
+                            let b = flat.chunks_exact(params.n).map(|c| c.to_vec()).collect();
+                            last_ksks.push(KskUpload { b });
+                        }
+                    }
+                    DPW_MSG_STREAM_QUERY => {
+                        let query_sha256: [u8; 32] = Sha256::digest(&payload).into();
+                        let rows = u32::from_le_bytes(payload[16..20].try_into().unwrap()) as usize;
+                        let (layer_id, ref sl) = srv_layer.as_ref().unwrap();
+                        let b_mod = unpack_bits(&payload[20..], q_bits, rows * iw_srv.k).unwrap();
+                        let b_centered: Vec<i64> = b_mod.into_iter().map(center_q_stream).collect();
+                        let q = StreamQuery { layer: *layer_id, rows, k: iw_srv.k, b: b_centered };
+                        let (resp, rec, _) = sl.respond(&iw_srv, &q, &last_ksks).unwrap();
+                        let padded_cols = sl.public.blocks() * params.n;
+                        let mut bs_pad = vec![0u64; rows * padded_cols];
+                        for r in 0..rows {
+                            bs_pad[r * padded_cols..r * padded_cols + iw_srv.n]
+                                .copy_from_slice(&resp.b_star[r * iw_srv.n..(r + 1) * iw_srv.n]);
+                        }
+                        let bs_packed = pack_bits(&bs_pad, q_bits);
+                        let b_star_sha256: [u8; 32] = Sha256::digest(&bs_packed).into();
+                        let y_root = y_col_merkle_root(rows, iw_srv.n, rec.y());
+                        // Sign with attacker's forged_hello_root instead of client's group_manifest_root!
+                        let mut rc = WorkerReceipt {
+                            manifest_root: forged_hello_root,
+                            layer_idx: *layer_id,
+                            query_sha256,
+                            b_star_sha256,
+                            y_col_merkle_root: y_root,
+                            seq: 1,
+                            worker_pubkey: [0u8; 32],
+                            signature: [0u8; 64],
+                        };
+                        rc.sign_with_seed(&worker_seed);
+                        let mut out = Vec::new();
+                        out.extend_from_slice(&0.5f64.to_le_bytes());
+                        out.extend_from_slice(&0.1f64.to_le_bytes());
+                        out.extend_from_slice(&0.2f64.to_le_bytes());
+                        out.extend_from_slice(&bs_packed);
+                        out.extend_from_slice(&rc.to_bytes());
+                        dpw_write_frame(&mut sock, DPW_MSG_OK, &out).unwrap();
+                    }
+                    _ => break,
+                }
+            }
+        });
+        let cfg = BonsaiRunConfig {
+            stream_params_override: Some(params),
+            act_bits: 10,
+            ..BonsaiRunConfig::default()
+        };
+        let mut client = TcpDarkPouwWorkerBackend::connect(&addr, cfg, Some(worker_pk)).unwrap();
+        let err = client
+            .project_rotated(&w, &vec![0.25f32; 256], 1)
+            .expect_err("worker HELLO must never override client group_manifest_root");
+        assert!(matches!(err, InferenceError::StreamRejected(StreamReject::Direct)));
+        assert_eq!(client.stats().sk_reads, 0, "forged manifest_root rejected pre-decrypt");
+        drop(client);
+        handle.join().unwrap();
+
+        // 4. Strictly monotonic receipt.seq: replayed seq=1 on second query must be rejected pre-decrypt!
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = listener2.local_addr().unwrap().to_string();
+        let iw_srv2 = iw.clone();
+        let handle2 = thread::spawn(move || {
+            let (mut sock, _) = listener2.accept().unwrap();
+            let mut srv_layer: Option<(u64, StreamServerLayer, [u8; 32])> = None;
+            let mut last_ksks: Vec<KskUpload> = Vec::new();
+            while let Ok((mtype, payload)) = dpw_read_frame(&mut sock) {
+                match mtype {
+                    DPW_MSG_HELLO => {
+                        let mut out = Vec::new();
+                        dpw_put_str(&mut out, "replay-seq-worker");
+                        out.extend_from_slice(&worker_pk);
+                        out.extend_from_slice(&[0u8; 32]);
+                        dpw_write_frame(&mut sock, DPW_MSG_OK, &out).unwrap();
+                    }
+                    DPW_MSG_REGISTER => {
+                        let gid = u64::from_le_bytes(payload[1..9].try_into().unwrap());
+                        let layer_id = u64::from_le_bytes(payload[66..74].try_into().unwrap());
+                        let (sl, _) = StreamServerLayer::setup(&params, &STREAM_CRS, layer_id, &iw_srv2, 64).unwrap();
+                        let wd = weight_digest_i8(&iw_srv2.w, iw_srv2.k, iw_srv2.n);
+                        let mr = compute_dpw_group_manifest_root(gid, &params, &STREAM_CRS, layer_id, &iw_srv2.name, iw_srv2.k, iw_srv2.n, &wd);
+                        srv_layer = Some((layer_id, sl, mr));
+                        dpw_write_frame(&mut sock, DPW_MSG_OK, &1.0f64.to_le_bytes()).unwrap();
+                    }
+                    DPW_MSG_SESSION => {
+                        let rows = u32::from_le_bytes(payload[53..57].try_into().unwrap()) as usize;
+                        let row_bytes = (params.ell * params.n * q_bits as usize).div_ceil(8);
+                        last_ksks.clear();
+                        for r in 0..rows {
+                            let slice = &payload[57 + r * row_bytes..57 + (r + 1) * row_bytes];
+                            let flat = unpack_bits(slice, q_bits, params.ell * params.n).unwrap();
+                            let b = flat.chunks_exact(params.n).map(|c| c.to_vec()).collect();
+                            last_ksks.push(KskUpload { b });
+                        }
+                    }
+                    DPW_MSG_STREAM_QUERY => {
+                        let query_sha256: [u8; 32] = Sha256::digest(&payload).into();
+                        let rows = u32::from_le_bytes(payload[16..20].try_into().unwrap()) as usize;
+                        let (layer_id, ref sl, mroot) = srv_layer.as_ref().unwrap();
+                        let b_mod = unpack_bits(&payload[20..], q_bits, rows * iw_srv2.k).unwrap();
+                        let b_centered: Vec<i64> = b_mod.into_iter().map(center_q_stream).collect();
+                        let q = StreamQuery { layer: *layer_id, rows, k: iw_srv2.k, b: b_centered };
+                        let (resp, rec, _) = sl.respond(&iw_srv2, &q, &last_ksks).unwrap();
+                        let padded_cols = sl.public.blocks() * params.n;
+                        let mut bs_pad = vec![0u64; rows * padded_cols];
+                        for r in 0..rows {
+                            bs_pad[r * padded_cols..r * padded_cols + iw_srv2.n]
+                                .copy_from_slice(&resp.b_star[r * iw_srv2.n..(r + 1) * iw_srv2.n]);
+                        }
+                        let bs_packed = pack_bits(&bs_pad, q_bits);
+                        let b_star_sha256: [u8; 32] = Sha256::digest(&bs_packed).into();
+                        let y_root = y_col_merkle_root(rows, iw_srv2.n, rec.y());
+                        // Always emit seq = 1 (non-monotonic on second query!)
+                        let mut rc = WorkerReceipt {
+                            manifest_root: *mroot,
+                            layer_idx: *layer_id,
+                            query_sha256,
+                            b_star_sha256,
+                            y_col_merkle_root: y_root,
+                            seq: 1,
+                            worker_pubkey: [0u8; 32],
+                            signature: [0u8; 64],
+                        };
+                        rc.sign_with_seed(&worker_seed);
+                        let mut out = Vec::new();
+                        out.extend_from_slice(&0.5f64.to_le_bytes());
+                        out.extend_from_slice(&0.1f64.to_le_bytes());
+                        out.extend_from_slice(&0.2f64.to_le_bytes());
+                        out.extend_from_slice(&bs_packed);
+                        out.extend_from_slice(&rc.to_bytes());
+                        dpw_write_frame(&mut sock, DPW_MSG_OK, &out).unwrap();
+                    }
+                    _ => break,
+                }
+            }
+        });
+        let cfg2 = BonsaiRunConfig {
+            stream_params_override: Some(params),
+            act_bits: 10,
+            ..BonsaiRunConfig::default()
+        };
+        let mut client2 = TcpDarkPouwWorkerBackend::connect(&addr2, cfg2, Some(worker_pk)).unwrap();
+        let _ok1 = client2.project_rotated(&w, &vec![0.25f32; 256], 1).unwrap();
+        let reads_after_first = client2.stats().sk_reads;
+        let err2 = client2
+            .project_rotated(&w, &vec![0.25f32; 256], 1)
+            .expect_err("replayed receipt.seq == 1 must be rejected");
+        assert!(matches!(err2, InferenceError::StreamRejected(StreamReject::Direct)));
+        assert_eq!(client2.stats().sk_reads, reads_after_first, "replayed seq must not read secret key");
+        drop(client2);
+        handle2.join().unwrap();
+    }
+}
