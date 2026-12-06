@@ -267,7 +267,7 @@ impl SolanaVaultSigner {
                 hex::encode(prepared.receipt.receipt_digest),
             );
             log.append(&AuditEvent::Admin {
-                action: "solana_vault_sign",
+                action: keygate_core::audit::ACTION_SOLANA_VAULT_SIGN,
                 uid,
                 namespace: None,
                 target: &target,

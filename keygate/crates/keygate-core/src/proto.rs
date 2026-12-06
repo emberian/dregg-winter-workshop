@@ -242,6 +242,10 @@ pub struct StatusInfo {
     pub in_flight: usize,
     pub journal: JournalStats,
     pub http_listen: Option<String>,
+    /// Hex of the broker's 423-byte Ed448 `NodeDescriptor`, against which
+    /// the receipts in `audit.log` verify (`audit::verify_receipts`).
+    #[serde(default)]
+    pub receipt_descriptor: String,
 }
 
 #[derive(Serialize, Deserialize)]
