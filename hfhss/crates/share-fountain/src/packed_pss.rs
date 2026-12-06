@@ -453,11 +453,35 @@ impl FountainRng {
         (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
     }
 
-    /// Centered binomial `CBD(eta)`.
+    /// Centered binomial `CBD(eta)` (supports arbitrary `eta`, e.g., `eta = 256` for `STREAM_CBD_ETA`).
     pub fn next_cbd(&mut self, eta: u32) -> i64 {
-        let r = self.next_u64();
-        let mask = (1u64 << eta) - 1;
-        (r & mask).count_ones() as i64 - ((r >> eta) & mask).count_ones() as i64
+        if eta == 0 {
+            return 0;
+        }
+        if eta <= 32 {
+            let r = self.next_u64();
+            let mask = if eta == 32 { u32::MAX as u64 } else { (1u64 << eta) - 1 };
+            return (r & mask).count_ones() as i64 - ((r >> eta) & mask).count_ones() as i64;
+        }
+        let mut acc = 0i64;
+        let mut rem = eta;
+        while rem >= 64 {
+            let a = self.next_u64();
+            let b = self.next_u64();
+            acc += a.count_ones() as i64 - b.count_ones() as i64;
+            rem -= 64;
+        }
+        if rem > 0 {
+            let mask = (1u64 << rem) - 1;
+            let x = self.next_u64();
+            if rem <= 32 {
+                acc += (x & mask).count_ones() as i64 - ((x >> rem) & mask).count_ones() as i64;
+            } else {
+                let y = self.next_u64();
+                acc += (x & mask).count_ones() as i64 - (y & mask).count_ones() as i64;
+            }
+        }
+        acc
     }
 }
 
