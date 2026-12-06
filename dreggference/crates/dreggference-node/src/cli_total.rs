@@ -6,16 +6,18 @@ use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ed25519_dalek::SigningKey;
+use rand_core::{OsRng, RngCore};
 use solana_address::Address;
 use solana_signer::Signer;
 
 use crate::binwire::{encode_cosigned_bin, QueryBinReq};
 use crate::bonsai_engine::{
     cosine_f32, generate_greedy, BonsaiGgufModel, BonsaiRunConfig, ClearFp32Backend,
-    InProcessStreamReinsPireBackend, StreamDisputeConfig, TcpDarkPouwWorkerBackend,
+    GrieflessBonsaiBackend, InProcessStreamReinsPireBackend, StreamDisputeConfig,
+    TcpDarkPouwStreamWorker, TcpDarkPouwWorkerBackend,
 };
 use crate::chain::load_keypair_file;
 use crate::channel::{hex_decode_fixed, hex_encode, KeygateSigner, LocalSigner, StateSigner, UserChannel};
@@ -31,11 +33,14 @@ use crate::passkey::{PasskeyPin, PinnedPasskey};
 #[cfg(feature = "insecure-synthetic-pki")]
 use crate::quorum_net::{own_binary_sha384, PkiEvidenceSource, ShardConfig, ShardServer};
 use crate::quorum_net::{QuorumClient, QuorumPins, ShardEndpoint};
+use crate::stream_failover::FailoverConfig;
 use tee_verify_core::{root_certificate, TrustAnchors, VerifyTime};
 
 pub const USAGE: &str = r#"
 CONFIDENTIAL TERNARY BONSAI 2.5 (PRIMARY ARCHITECTURE, PTQ1_0 GGUF, ChunkBuf W=32 GDN + GQA + blk.64 MTP):
   bonsai-infer           --gguf FILE --worker HOST:PORT --worker-pubkey HEX
+                         [--standby-worker HOST:PORT --standby-worker-pubkey HEX]...
+                         [--failover-deadline-ms N] [--failover-hedge-ms N]
                          [--pin-manifest-root HEX] [--tokens ID1,ID2,...] [--max-new 8]
                          [--security 80|128] [--chunk-w 8|16|32] [--act-bits 8|10]
                          [--stream-lm-head] [--verify-fp32]
@@ -44,7 +49,9 @@ CONFIDENTIAL TERNARY BONSAI 2.5 (PRIMARY ARCHITECTURE, PTQ1_0 GGUF, ChunkBuf W=3
                          [--in-process-dev]
                          Run end-to-end confidential StreamReinsPIRe Bonsai 2.5 inference over DPW1 TCP
                          to a pinned remote worker (requires --worker + --worker-pubkey by default;
-                         pass --in-process-dev explicitly for local in-process development). Pass
+                         pass --in-process-dev explicitly for local in-process development). Repeat
+                         --standby-worker + --standby-worker-pubkey to enable GrieflessStreamWorkerPool
+                         failover across warm standbys with automatic Dispute58 slashing outbox. Pass
                          --dispute-keypair to sign DRGCHN/QAUTH/v1 authorizations, verify
                          DRGCHN/SRCPT/v1 StreamReceipts, and export Dispute58 evidence JSON on any
                          pre-decrypt sketch rejection.
@@ -227,10 +234,19 @@ struct BonsaiInferCliOpts {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+struct StandbyWorkerEndpoint {
+    addr: String,
+    worker_pubkey: [u8; 32],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum BonsaiInferMode {
     RemoteWorker {
         addr: String,
         worker_pubkey: [u8; 32],
+        standbys: Vec<StandbyWorkerEndpoint>,
+        failover_deadline_ms: u64,
+        failover_hedge_ms: Option<u64>,
         manifest_root: Option<[u8; 32]>,
     },
     InProcessDev,
@@ -243,6 +259,10 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
     let mut run_cfg = BonsaiRunConfig::default();
     let mut worker_addr: Option<String> = None;
     let mut worker_pk: Option<[u8; 32]> = None;
+    let mut standby_addrs: Vec<String> = Vec::new();
+    let mut standby_pks: Vec<[u8; 32]> = Vec::new();
+    let mut failover_deadline_ms: Option<u64> = None;
+    let mut failover_hedge_ms: Option<u64> = None;
     let mut manifest_root: Option<[u8; 32]> = None;
     let mut dispute_kp: Option<PathBuf> = None;
     let mut dispute_channel: Option<[u8; 32]> = None;
@@ -269,6 +289,12 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
             "--worker-pubkey" | "--pin-worker-pubkey" => {
                 worker_pk = Some(hex_decode_fixed::<32>(&args.value(&f)?)?);
             }
+            "--standby-worker" => standby_addrs.push(args.value(&f)?),
+            "--standby-worker-pubkey" => {
+                standby_pks.push(hex_decode_fixed::<32>(&args.value(&f)?)?);
+            }
+            "--failover-deadline-ms" => failover_deadline_ms = Some(args.parsed(&f)?),
+            "--failover-hedge-ms" => failover_hedge_ms = Some(args.parsed(&f)?),
             "--pin-manifest-root" => {
                 manifest_root = Some(hex_decode_fixed::<32>(&args.value(&f)?)?);
             }
@@ -286,6 +312,20 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
 
     let gguf = need(gguf, "--gguf")?;
     run_cfg.validate().map_err(|e| e.to_string())?;
+
+    if standby_addrs.len() != standby_pks.len() {
+        return Err(format!(
+            "each --standby-worker must be paired with a pinned --standby-worker-pubkey (got {} addrs vs {} pubkeys)",
+            standby_addrs.len(),
+            standby_pks.len()
+        ));
+    }
+    if failover_deadline_ms == Some(0) {
+        return Err("--failover-deadline-ms must be > 0".into());
+    }
+    if failover_hedge_ms == Some(0) {
+        return Err("--failover-hedge-ms must be > 0".into());
+    }
 
     let dispute = match dispute_kp {
         Some(keypair_path) => Some(BonsaiDisputeCliOpts {
@@ -307,9 +347,16 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
     };
 
     let mode = if in_process_dev {
-        if worker_addr.is_some() || worker_pk.is_some() || manifest_root.is_some() {
+        if worker_addr.is_some()
+            || worker_pk.is_some()
+            || !standby_addrs.is_empty()
+            || !standby_pks.is_empty()
+            || failover_deadline_ms.is_some()
+            || failover_hedge_ms.is_some()
+            || manifest_root.is_some()
+        {
             return Err(
-                "cannot combine --in-process-dev with --worker / --worker-pubkey / --pin-manifest-root".into(),
+                "cannot combine --in-process-dev with --worker / --worker-pubkey / --standby-worker / --standby-worker-pubkey / --pin-manifest-root".into(),
             );
         }
         BonsaiInferMode::InProcessDev
@@ -320,9 +367,17 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
         let worker_pubkey = worker_pk.ok_or_else(|| {
             "bonsai-infer requires --worker-pubkey HEX to pin the remote worker's Ed25519 identity"
         })?;
+        let standbys = standby_addrs
+            .into_iter()
+            .zip(standby_pks)
+            .map(|(addr, worker_pubkey)| StandbyWorkerEndpoint { addr, worker_pubkey })
+            .collect();
         BonsaiInferMode::RemoteWorker {
             addr,
             worker_pubkey,
+            standbys,
+            failover_deadline_ms: failover_deadline_ms.unwrap_or(30_000),
+            failover_hedge_ms,
             manifest_root,
         }
     };
@@ -375,35 +430,138 @@ fn bonsai_infer(args: Flags) -> Result<(), String> {
         None => None,
     };
 
+    let mut failover_summary: Option<(u64, usize, u64, u64)> = None;
     let conf = match opts.mode {
         BonsaiInferMode::RemoteWorker {
             addr,
             worker_pubkey,
+            standbys,
+            failover_deadline_ms,
+            failover_hedge_ms,
             manifest_root,
         } => {
-            let mut backend = TcpDarkPouwWorkerBackend::connect_pinned(
-                &addr,
-                opts.run_cfg.clone(),
-                worker_pubkey,
-                manifest_root,
-            )
-            .map_err(|e| e.to_string())?;
-            let evidence_out = if let Some((dcfg, ev_out)) = dispute_cfg {
-                backend.enable_dispute58_receipts(dcfg);
-                ev_out
-            } else {
-                None
-            };
-            match generate_greedy(&model, &mut backend, &prompt, opts.max_new, &opts.run_cfg, false, local_lm) {
-                Ok(res) => res,
-                Err(err) => {
-                    if let (Some(path), Some(rec)) = (evidence_out.as_deref(), backend.dispute_recorder()) {
-                        if !rec.pending_disputes().is_empty() {
-                            export_pending_dispute_evidence(path, rec.pending_disputes())?;
-                        }
-                    }
-                    return Err(err.to_string());
+            if standbys.is_empty() {
+                let mut backend = TcpDarkPouwWorkerBackend::connect_pinned(
+                    &addr,
+                    opts.run_cfg.clone(),
+                    worker_pubkey,
+                    manifest_root,
+                )
+                .map_err(|e| e.to_string())?;
+                let evidence_out = if let Some((dcfg, ev_out)) = dispute_cfg {
+                    backend.enable_dispute58_receipts(dcfg);
+                    ev_out
+                } else {
+                    None
+                };
+                let trunk = model.trunk_weights();
+                if let Some(rec) = backend.dispute_recorder_mut() {
+                    rec.register_model_weights(&trunk);
                 }
+                backend.prepare_all_parallel(&trunk).map_err(|e| e.to_string())?;
+                match generate_greedy(&model, &mut backend, &prompt, opts.max_new, &opts.run_cfg, false, local_lm) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        if let (Some(path), Some(rec)) = (evidence_out.as_deref(), backend.dispute_recorder()) {
+                            if !rec.pending_disputes().is_empty() {
+                                export_pending_dispute_evidence(path, rec.pending_disputes())?;
+                            }
+                        }
+                        return Err(err.to_string());
+                    }
+                }
+            } else {
+                let deadline = Duration::from_millis(failover_deadline_ms);
+                let hedge_after = failover_hedge_ms.map(Duration::from_millis);
+                let mut workers = Vec::with_capacity(1 + standbys.len());
+                workers.push(
+                    TcpDarkPouwStreamWorker::connect_pinned(
+                        &addr,
+                        opts.run_cfg.clone(),
+                        worker_pubkey,
+                        manifest_root,
+                        Some(deadline),
+                    )
+                    .map_err(|e| e.to_string())?,
+                );
+                for sb in &standbys {
+                    workers.push(
+                        TcpDarkPouwStreamWorker::connect_pinned(
+                            &sb.addr,
+                            opts.run_cfg.clone(),
+                            sb.worker_pubkey,
+                            manifest_root,
+                            Some(deadline),
+                        )
+                        .map_err(|e| e.to_string())?,
+                    );
+                }
+                let (client_sk, channel, model_id, slot, fee, max_skew, evidence_out) =
+                    match dispute_cfg {
+                        Some((dcfg, ev_out)) => (
+                            dcfg.client_sk,
+                            dcfg.channel,
+                            dcfg.model_id,
+                            dcfg.current_slot,
+                            dcfg.fee_per_query,
+                            dcfg.max_slot_skew,
+                            ev_out,
+                        ),
+                        None => {
+                            let mut seed = [0u8; 32];
+                            OsRng.fill_bytes(&mut seed);
+                            (SigningKey::from_bytes(&seed), [0u8; 32], 1, 0, 0, 64, None)
+                        }
+                    };
+                let failover_cfg = FailoverConfig {
+                    params: opts.run_cfg.stream_params(),
+                    crs: opts.run_cfg.crs_seed,
+                    rows: 1,
+                    channel,
+                    model_id,
+                    fee,
+                    max_skew,
+                    deadline,
+                    hedge_after,
+                };
+                let mut backend = GrieflessBonsaiBackend::new(
+                    opts.run_cfg.clone(),
+                    failover_cfg,
+                    client_sk,
+                    workers,
+                    slot,
+                )
+                .map_err(|e| e.to_string())?;
+                let trunk = model.trunk_weights();
+                backend.prepare_all_parallel(&trunk).map_err(|e| e.to_string())?;
+                let gen_res = generate_greedy(
+                    &model,
+                    &mut backend,
+                    &prompt,
+                    opts.max_new,
+                    &opts.run_cfg,
+                    false,
+                    local_lm,
+                );
+                let _ = backend.judge();
+                if let Some(path) = evidence_out.as_deref() {
+                    if !backend.outbox().is_empty() {
+                        let pending: Vec<_> = backend
+                            .outbox()
+                            .iter()
+                            .map(|ev| backend.slash_evidence_to_pending(ev, None))
+                            .collect();
+                        export_pending_dispute_evidence(path, &pending)?;
+                    }
+                }
+                let fst = backend.failover_stats();
+                failover_summary = Some((
+                    fst.failovers,
+                    backend.outbox().len(),
+                    fst.user_visible_aborts,
+                    fst.sketches_retired,
+                ));
+                gen_res.map_err(|e| e.to_string())?
             }
         }
         BonsaiInferMode::InProcessDev => {
@@ -450,6 +608,11 @@ fn bonsai_infer(args: Flags) -> Result<(), String> {
         conf.stats.prestage_ms,
         conf.stats.infer_ms
     );
+    if let Some((failovers, outbox_len, aborts, sketches_retired)) = failover_summary {
+        println!(
+            "griefless-pool | failovers={failovers} slash_outbox={outbox_len} user_visible_aborts={aborts} sketches_retired={sketches_retired}"
+        );
+    }
     println!("prompt_tokens={:?}", conf.prompt_tokens);
     println!("generated_tokens={:?}", conf.generated_tokens);
     if let Some(ref txt) = conf.text {
@@ -917,9 +1080,106 @@ mod tests {
             BonsaiInferMode::RemoteWorker {
                 addr: "127.0.0.1:9100".into(),
                 worker_pubkey: [0x11u8; 32],
+                standbys: Vec::new(),
+                failover_deadline_ms: 30_000,
+                failover_hedge_ms: None,
                 manifest_root: None,
             }
         );
+
+        // Repeatable --standby-worker + --standby-worker-pubkey pairs parse cleanly.
+        let sb1_hex = "22".repeat(32);
+        let sb2_hex = "33".repeat(32);
+        let pooled = parse_bonsai_infer_args(flags(&[
+            "--gguf",
+            "m.gguf",
+            "--worker",
+            "127.0.0.1:9100",
+            "--worker-pubkey",
+            &pk_hex,
+            "--standby-worker",
+            "127.0.0.1:9101",
+            "--standby-worker-pubkey",
+            &sb1_hex,
+            "--standby-worker",
+            "127.0.0.1:9102",
+            "--standby-worker-pubkey",
+            &sb2_hex,
+            "--failover-deadline-ms",
+            "15000",
+            "--failover-hedge-ms",
+            "250",
+        ]))
+        .expect("repeatable standby workers parse cleanly");
+        assert_eq!(
+            pooled.mode,
+            BonsaiInferMode::RemoteWorker {
+                addr: "127.0.0.1:9100".into(),
+                worker_pubkey: [0x11u8; 32],
+                standbys: vec![
+                    StandbyWorkerEndpoint {
+                        addr: "127.0.0.1:9101".into(),
+                        worker_pubkey: [0x22u8; 32],
+                    },
+                    StandbyWorkerEndpoint {
+                        addr: "127.0.0.1:9102".into(),
+                        worker_pubkey: [0x33u8; 32],
+                    },
+                ],
+                failover_deadline_ms: 15_000,
+                failover_hedge_ms: Some(250),
+                manifest_root: None,
+            }
+        );
+
+        // Unpinned --standby-worker without matching --standby-worker-pubkey MUST fail closed!
+        assert!(parse_bonsai_infer_args(flags(&[
+            "--gguf",
+            "m.gguf",
+            "--worker",
+            "127.0.0.1:9100",
+            "--worker-pubkey",
+            &pk_hex,
+            "--standby-worker",
+            "127.0.0.1:9101",
+        ]))
+        .is_err());
+
+        // Combining --standby-worker with --in-process-dev MUST fail closed!
+        assert!(parse_bonsai_infer_args(flags(&[
+            "--gguf",
+            "m.gguf",
+            "--in-process-dev",
+            "--standby-worker",
+            "127.0.0.1:9101",
+            "--standby-worker-pubkey",
+            &sb1_hex,
+        ]))
+        .is_err());
+
+        // Zero failover deadline or hedge MUST fail closed!
+        assert!(parse_bonsai_infer_args(flags(&[
+            "--gguf",
+            "m.gguf",
+            "--worker",
+            "127.0.0.1:9100",
+            "--worker-pubkey",
+            &pk_hex,
+            "--failover-deadline-ms",
+            "0",
+        ]))
+        .is_err());
+        assert!(parse_bonsai_infer_args(flags(&[
+            "--gguf",
+            "m.gguf",
+            "--worker",
+            "127.0.0.1:9100",
+            "--worker-pubkey",
+            &pk_hex,
+            "--failover-hedge-ms",
+            "0",
+        ]))
+        .is_err());
 
         // Explicit --in-process-dev succeeds for local development.
         let dev = parse_bonsai_infer_args(flags(&["--gguf", "m.gguf", "--in-process-dev"]))

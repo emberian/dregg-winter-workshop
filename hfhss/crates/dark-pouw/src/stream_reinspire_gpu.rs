@@ -457,6 +457,9 @@ fn load_avg() -> Vec<f64> {
 
 /// CPU against GPU, phase by phase, on one profile with a synthetic `K x cols` weight of entries in `[-12, 12]`
 /// (`2/3` nonzero): scan, `mask_polys`, `chain_inputs` and the fused block. Equality is element for element.
+/// `cpu_ms` of the block phases times the coefficient-domain aux reference the kernels mirror; the fused entry's
+/// `cpu_slot_engine_ms` times what the CPU prestage runs for the same block (mask spectra and slot-domain chain
+/// inputs over `Z_q`, equal to the reference up to the transform).
 #[doc(hidden)]
 pub fn bench_profile_json(profile: crate::stream_reinspire::StreamReinsPireProfile, o: &BenchOpts) -> Result<String, String> {
     use crate::stream_reinspire::{chain_inputs, mask_polys, scan_mod_q};
@@ -511,6 +514,10 @@ pub fn bench_profile_json(profile: crate::stream_reinspire::StreamReinsPireProfi
     let jb = 0usize;
     let (cpu_f, cpu_mask_ms) = time_ms(|| mask_polys(&ctx.aux, &p, &ctx.a_specs, &w, jb));
     let ((cpu_p, cpu_m), cpu_chain_ms) = time_ms(|| chain_inputs(&ctx.aux, &p, &cpu_f));
+    let (_, cpu_slot_ms) = time_ms(|| {
+        let eng = crate::stream_reinspire::Engine::new(&p, &seed, 5, &w);
+        eng.chain_inputs_hat(&eng.mask_spectra(jb))
+    });
     let (mut mw, mut mk, mut eq_mask) = (Vec::new(), Vec::new(), true);
     for _ in 0..reps {
         g.take_phases();
@@ -544,7 +551,7 @@ pub fn bench_profile_json(profile: crate::stream_reinspire::StreamReinsPireProfi
     out.insert(
         "block_chain_inputs_fused".into(),
         serde_json::json!({
-            "cpu_ms": cpu_mask_ms + cpu_chain_ms, "gpu_wall_ms": median(&mut fw), "gpu_kernel_ms": median(&mut fk), "equal": eq_fused,
+            "cpu_ms": cpu_mask_ms + cpu_chain_ms, "cpu_slot_engine_ms": cpu_slot_ms, "gpu_wall_ms": median(&mut fw), "gpu_kernel_ms": median(&mut fk), "equal": eq_fused,
             "gpu_kernel_ms_breakdown_last_rep": {"spectra_incl_mask_recompute": last.spectra, "column_dft": last.dft, "inverse_and_recombine": last.inverse},
         }),
     );
