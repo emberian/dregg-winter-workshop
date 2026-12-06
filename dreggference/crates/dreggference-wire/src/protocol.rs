@@ -59,6 +59,18 @@ pub const MAX_MANIFEST_DEPTH: usize = 9;
 pub const COLUMN_BOND_LAMPORTS: u64 = 10_000_000;
 pub const COLUMN_REVIEW_SLOTS: u64 = 1_500;
 
+/// Default bond-direct receipt challenge window (`~1.6 h` at `400 ms/slot`).
+pub const DEFAULT_DISPUTE_OPEN_SLOTS: u64 = 14_400;
+/// Maximum `Dispute58` 4-round court resolution duration + settlement cushion (`1,200` slots).
+pub const COURT_WINDOW_SLOTS: u64 = 1_200;
+/// Finality and clock-skew safety margin (`6,000` slots).
+pub const UNBOND_SAFETY_SLOTS: u64 = 6_000;
+/// Strict protocol floor on `unbond_slots` (`>= 21,600` slots = `~2.4 h`).
+pub const MIN_UNBOND_SLOTS: u64 =
+    DEFAULT_DISPUTE_OPEN_SLOTS + COURT_WINDOW_SLOTS + UNBOND_SAFETY_SLOTS;
+/// Maximum allowed future slot skew on a signed `StreamReceipt` (`10` slots).
+pub const MAX_RECEIPT_FUTURE_SKEW_SLOTS: u64 = 10;
+
 /// PDA seeds.
 pub mod seeds {
     pub const CONFIG: &[u8] = b"config";
@@ -110,6 +122,9 @@ pub enum DreggError {
     ChannelStateInvalid = 17,
     ChannelWindow = 18,
     ChannelDisputeInvalid = 19,
+    OperatorUnbonding = 20,
+    ReceiptExpiredOrSkewed = 21,
+    ReceiptAlreadySlashed = 22,
 }
 
 /// Sybil-capped reputation weight: `min(bond, max_bond_cap) * isqrt(min(epochs_clean, 15) + 1)`.
@@ -250,6 +265,36 @@ pub struct ProtocolConfig {
 
 impl ProtocolConfig {
     pub const LEN: usize = 8 + 32 * 4 + 2 * 2 + 8 * 4 + 4 + 2;
+
+    /// Minimum `unbond_slots` required so an operator can never race `withdraw_unbond` past
+    /// an in-window `StreamReceipt` challenge + `Dispute58` court resolution.
+    #[inline]
+    pub const fn min_required_unbond_slots(challenge_window_slots: u64) -> Option<u64> {
+        let Some(s1) = challenge_window_slots.checked_add(COURT_WINDOW_SLOTS) else {
+            return None;
+        };
+        let Some(s2) = s1.checked_add(UNBOND_SAFETY_SLOTS) else {
+            return None;
+        };
+        if s2 > MIN_UNBOND_SLOTS {
+            Some(s2)
+        } else {
+            Some(MIN_UNBOND_SLOTS)
+        }
+    }
+
+    /// Minimum active staked `$DREGG` required to open a new channel.
+    #[inline]
+    pub const fn slash_penalty_floor(&self) -> u64 {
+        let p =
+            ((self.min_operator_bond as u128) * (self.slash_bps as u128) / (BPS_DENOM as u128))
+                as u64;
+        if p > self.min_operator_bond {
+            p
+        } else {
+            self.min_operator_bond
+        }
+    }
 
     pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
         if dst.len() < Self::LEN {
@@ -424,7 +469,7 @@ impl OperatorRegistry {
 pub struct ModelRecord {
     pub model_id: u64,
     pub registrar: [u8; 32],
-    /// For `num_layers == 1`: single-matrix `PTQ1_0` tile Merkle root.
+    /// For `num_layers == 1`: single-matrix `PTQ1_0` weight Merkle root (`W_matrix_root`).
     /// For `num_layers > 1`: `ModelManifest` Merkle root over `ManifestEntry` leaves (`1..=512`).
     pub ptq1_merkle_root: [u8; 32],
     pub dim_m: u32,
@@ -436,10 +481,20 @@ pub struct ModelRecord {
     pub creator_royalty_pubkey: [u8; 32],
     pub royalty_bps: u16,
     pub bump: u8,
+    /// Dedicated `Dispute58` Case B `W` column-root Merkle tree root (`DPW/WMAT` or manifest root).
+    pub w_mat_root: [u8; 32],
+    /// Dedicated `Dispute58` Case A `H'_W` column-root Merkle tree root (`DPW/HMAT` or manifest root).
+    pub h_mat_root: [u8; 32],
+    /// Case A flattened ring-packing inner dimension (`ell * n`, e.g. `16,384` or `32,768`).
+    pub case_a_len: u32,
+    /// `Dispute58` `ScaleMode` (`0 = F16Scaled`, `1 = PerBlockSignedI16`, `2 = PerBlockUnsignedU16`).
+    pub scale_mode: u8,
+    /// `Dispute58` integer `f16` bit-shift exponent (`0` for `f16_of_small_int`).
+    pub scale_shift_s: i8,
 }
 
 impl ModelRecord {
-    pub const LEN: usize = 8 + 8 + 32 * 3 + 4 * 5 + 1 + 2 + 1;
+    pub const LEN: usize = 8 + 8 + 32 * 3 + 4 * 5 + 1 + 2 + 1 + 32 * 2 + 4 + 1 + 1;
 
     pub const fn is_manifest(&self) -> bool {
         self.num_layers > 1
@@ -464,6 +519,12 @@ impl ModelRecord {
         write_bytes(dst, &mut o, &self.creator_royalty_pubkey);
         write_u16(dst, &mut o, self.royalty_bps);
         dst[o] = self.bump;
+        o += 1;
+        write_bytes(dst, &mut o, &self.w_mat_root);
+        write_bytes(dst, &mut o, &self.h_mat_root);
+        write_u32(dst, &mut o, self.case_a_len);
+        dst[o] = self.scale_mode;
+        dst[o + 1] = self.scale_shift_s as u8;
         Some(())
     }
 
@@ -485,6 +546,12 @@ impl ModelRecord {
         let creator_royalty_pubkey = read_32(src, &mut o);
         let royalty_bps = read_u16(src, &mut o);
         let bump = src[o];
+        o += 1;
+        let w_mat_root = read_32(src, &mut o);
+        let h_mat_root = read_32(src, &mut o);
+        let case_a_len = read_u32(src, &mut o);
+        let scale_mode = src[o];
+        let scale_shift_s = src[o + 1] as i8;
         Some(Self {
             model_id,
             registrar,
@@ -498,6 +565,11 @@ impl ModelRecord {
             creator_royalty_pubkey,
             royalty_bps,
             bump,
+            w_mat_root,
+            h_mat_root,
+            case_a_len,
+            scale_mode,
+            scale_shift_s,
         })
     }
 }
@@ -508,12 +580,15 @@ pub struct OperatorBond {
     pub vault: [u8; 32],
     pub bonded_amount: u64,
     pub unbonding_amount: u64,
+    pub unbond_requested_slot: u64,
     pub unbond_ready_slot: u64,
     pub withdraw_locked_until_slot: u64,
     pub epochs_clean: u64,
     pub reputation_weight: u128,
     pub slashed_count: u32,
     pub active_challenges: u32,
+    pub active_disputes: u32,
+    pub total_slashed: u64,
     pub auto_compound: u8,
     pub active: u8,
     pub bump: u8,
@@ -522,7 +597,7 @@ pub struct OperatorBond {
 }
 
 impl OperatorBond {
-    pub const LEN: usize = 8 + 32 * 2 + 8 * 5 + 16 + 4 + 4 + 4 + 8;
+    pub const LEN: usize = 8 + 32 * 2 + 8 * 6 + 16 + 4 * 3 + 8 + 4 + 8;
 
     pub fn can_compound(&self) -> bool {
         self.active != 0 && self.unbonding_amount == 0 && self.auto_compound != 0
@@ -538,12 +613,15 @@ impl OperatorBond {
         write_bytes(dst, &mut o, &self.vault);
         write_u64(dst, &mut o, self.bonded_amount);
         write_u64(dst, &mut o, self.unbonding_amount);
+        write_u64(dst, &mut o, self.unbond_requested_slot);
         write_u64(dst, &mut o, self.unbond_ready_slot);
         write_u64(dst, &mut o, self.withdraw_locked_until_slot);
         write_u64(dst, &mut o, self.epochs_clean);
         write_u128(dst, &mut o, self.reputation_weight);
         write_u32(dst, &mut o, self.slashed_count);
         write_u32(dst, &mut o, self.active_challenges);
+        write_u32(dst, &mut o, self.active_disputes);
+        write_u64(dst, &mut o, self.total_slashed);
         dst[o] = self.auto_compound;
         dst[o + 1] = self.active;
         dst[o + 2] = self.bump;
@@ -562,12 +640,15 @@ impl OperatorBond {
             vault: read_32(src, &mut o),
             bonded_amount: read_u64(src, &mut o),
             unbonding_amount: read_u64(src, &mut o),
+            unbond_requested_slot: read_u64(src, &mut o),
             unbond_ready_slot: read_u64(src, &mut o),
             withdraw_locked_until_slot: read_u64(src, &mut o),
             epochs_clean: read_u64(src, &mut o),
             reputation_weight: read_u128(src, &mut o),
             slashed_count: read_u32(src, &mut o),
             active_challenges: read_u32(src, &mut o),
+            active_disputes: read_u32(src, &mut o),
+            total_slashed: read_u64(src, &mut o),
             auto_compound: src[o],
             active: src[o + 1],
             bump: src[o + 2],
@@ -697,6 +778,55 @@ impl RegisterModelArgs {
             block_admissible_flag,
             creator_royalty_pubkey,
             royalty_bps,
+        })
+    }
+}
+
+/// Extended `REGISTER_MODEL` payload carrying dedicated `Dispute58` `W` + `H'_W` roots & integer scale metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegisterStreamModelArgs {
+    pub base: RegisterModelArgs,
+    pub w_mat_root: [u8; 32],
+    pub h_mat_root: [u8; 32],
+    pub case_a_len: u32,
+    pub scale_mode: u8,
+    pub scale_shift_s: i8,
+}
+
+impl RegisterStreamModelArgs {
+    pub const BODY_LEN: usize = RegisterModelArgs::BODY_LEN + 32 * 2 + 4 + 1 + 1;
+
+    pub fn encode_bytes(&self) -> [u8; 1 + Self::BODY_LEN] {
+        let mut out = [0u8; 1 + Self::BODY_LEN];
+        let prefix = self.base.encode_bytes();
+        out[..prefix.len()].copy_from_slice(&prefix);
+        let mut o = prefix.len();
+        write_bytes(&mut out, &mut o, &self.w_mat_root);
+        write_bytes(&mut out, &mut o, &self.h_mat_root);
+        write_u32(&mut out, &mut o, self.case_a_len);
+        out[o] = self.scale_mode;
+        out[o + 1] = self.scale_shift_s as u8;
+        out
+    }
+
+    pub fn decode(body: &[u8]) -> Option<Self> {
+        if body.len() != Self::BODY_LEN {
+            return None;
+        }
+        let base = RegisterModelArgs::decode(&body[..RegisterModelArgs::BODY_LEN])?;
+        let mut o = RegisterModelArgs::BODY_LEN;
+        let w_mat_root = read_32(body, &mut o);
+        let h_mat_root = read_32(body, &mut o);
+        let case_a_len = read_u32(body, &mut o);
+        let scale_mode = body[o];
+        let scale_shift_s = body[o + 1] as i8;
+        Some(Self {
+            base,
+            w_mat_root,
+            h_mat_root,
+            case_a_len,
+            scale_mode,
+            scale_shift_s,
         })
     }
 }
