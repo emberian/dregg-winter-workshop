@@ -51,6 +51,38 @@ impl WiringProof {
     pub fn byte_len(&self) -> usize {
         dsig_binfield::BIN_EXT_BYTES * (2 * self.rounds.len() + 1)
     }
+
+    /// Length of [`Self::to_bytes`]: the `u32` round count, then [`Self::byte_len`].
+    pub fn wire_len(&self) -> usize {
+        4 + self.byte_len()
+    }
+
+    /// `u32_le(rounds.len())`, then each round's `c0, c2`, then `value`, every element as
+    /// [`BinExt::to_bytes`] (40 bytes, five little-endian limbs).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.wire_len());
+        let rounds = u32::try_from(self.rounds.len()).expect("fewer than 2^32 rounds");
+        out.extend_from_slice(&rounds.to_le_bytes());
+        for [c0, c2] in &self.rounds {
+            out.extend_from_slice(&c0.to_bytes());
+            out.extend_from_slice(&c2.to_bytes());
+        }
+        out.extend_from_slice(&self.value.to_bytes());
+        out
+    }
+
+    /// The inverse of [`Self::to_bytes`]. Every 40-byte string is a field element, so the
+    /// encoding is canonical once the length is exact; a short or long input is refused.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        const E: usize = dsig_binfield::BIN_EXT_BYTES;
+        let (count, rest) = bytes.split_first_chunk::<4>()?;
+        let rounds = u32::from_le_bytes(*count) as usize;
+        if rest.len() != rounds.checked_mul(2 * E)?.checked_add(E)? {
+            return None;
+        }
+        let ext = |i: usize| BinExt::from_bytes(rest[i * E..(i + 1) * E].try_into().expect("40 bytes"));
+        Some(Self { rounds: (0..rounds).map(|r| [ext(2 * r), ext(2 * r + 1)]).collect(), value: ext(2 * rounds) })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -216,6 +248,77 @@ impl CoVerifier for Wiring {
     }
 }
 
+/// The byte encoding shared by coprocessor proofs: `u32` little-endian counts and
+/// [`BinExt::to_bytes`] elements, read back with an exact length.
+///
+/// A sumcheck transcript `rounds: &[Vec<BinExt>]` is `u32_le(rounds) u32_le(width)` followed by
+/// `rounds * width` elements, round by round; `width` is `0` exactly when there are no rounds.
+pub mod codec {
+    use dsig_binfield::{BIN_EXT_BYTES, BinExt};
+
+    #[derive(Default)]
+    pub struct Writer(pub Vec<u8>);
+
+    impl Writer {
+        pub fn u32(&mut self, n: usize) {
+            self.0.extend_from_slice(&u32::try_from(n).expect("count below 2^32").to_le_bytes());
+        }
+
+        pub fn ext(&mut self, e: BinExt) {
+            self.0.extend_from_slice(&e.to_bytes());
+        }
+
+        pub fn exts(&mut self, es: &[BinExt]) {
+            es.iter().for_each(|&e| self.ext(e));
+        }
+
+        /// Panics on rounds of unequal width, which no prover in this crate emits.
+        pub fn rounds(&mut self, rounds: &[Vec<BinExt>]) {
+            let width = rounds.first().map_or(0, Vec::len);
+            assert!(rounds.iter().all(|r| r.len() == width), "sumcheck rounds of one width");
+            self.u32(rounds.len());
+            self.u32(width);
+            rounds.iter().for_each(|r| self.exts(r));
+        }
+    }
+
+    pub struct Reader<'a>(pub &'a [u8]);
+
+    impl Reader<'_> {
+        pub fn u32(&mut self) -> Option<usize> {
+            let (head, rest) = self.0.split_first_chunk::<4>()?;
+            self.0 = rest;
+            Some(u32::from_le_bytes(*head) as usize)
+        }
+
+        pub fn ext(&mut self) -> Option<BinExt> {
+            let (head, rest) = self.0.split_first_chunk::<BIN_EXT_BYTES>()?;
+            self.0 = rest;
+            Some(BinExt::from_bytes(head))
+        }
+
+        pub fn exts(&mut self, n: usize) -> Option<Vec<BinExt>> {
+            if self.0.len() < n.checked_mul(BIN_EXT_BYTES)? {
+                return None;
+            }
+            (0..n).map(|_| self.ext()).collect()
+        }
+
+        pub fn rounds(&mut self) -> Option<Vec<Vec<BinExt>>> {
+            let (count, width) = (self.u32()?, self.u32()?);
+            if (count == 0) != (width == 0) || self.0.len() < count.checked_mul(width)?.checked_mul(BIN_EXT_BYTES)? {
+                return None;
+            }
+            (0..count).map(|_| self.exts(width)).collect()
+        }
+
+        /// `Some(())` iff every byte was read.
+        pub fn finish(self) -> Option<()> {
+            self.0.is_empty().then_some(())
+        }
+    }
+}
+
 // ------------------------------------------------------------------------------------------------
 // Zero-knowledge mode
 // ------------------------------------------------------------------------------------------------
@@ -321,5 +424,31 @@ impl crate::zk::ZkCoVerifier for WiringZk<'_> {
         }
         let claim = crate::zk::ZkClaim { point: rho, value: proof.value, blind: crate::zk::Blinding::Table };
         Ok((vec![claim], vec![q]))
+    }
+}
+
+#[cfg(test)]
+mod codec_tests {
+    use super::codec::{Reader, Writer};
+    use dsig_binfield::BinExt;
+
+    #[test]
+    fn rounds_are_read_back_exactly() {
+        let rounds = vec![vec![BinExt::ONE, BinExt::basis(7)], vec![BinExt::basis(300), BinExt::ZERO]];
+        let mut w = Writer::default();
+        w.rounds(&rounds);
+        w.rounds(&[]);
+        let bytes = w.0;
+        assert_eq!(bytes.len(), 8 + 4 * 40 + 8);
+        let mut r = Reader(&bytes);
+        assert_eq!(r.rounds(), Some(rounds));
+        assert_eq!(r.rounds(), Some(Vec::new()));
+        assert_eq!(r.finish(), Some(()));
+        // Zero rounds of nonzero width, rounds of zero width, and a count past the end are refused.
+        for bad in [[0u32, 2], [3, 0], [u32::MAX, u32::MAX]] {
+            let b: Vec<u8> = bad.iter().flat_map(|x| x.to_le_bytes()).collect();
+            assert_eq!(Reader(&b).rounds(), None, "{bad:?}");
+        }
+        assert_eq!(Reader(&[1, 2]).finish(), None);
     }
 }

@@ -37,7 +37,10 @@
 
 pub mod blake3;
 pub mod chacha20;
+pub mod simd;
 pub mod zk;
+
+pub use simd::*;
 
 use std::sync::OnceLock;
 
