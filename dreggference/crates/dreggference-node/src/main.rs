@@ -63,7 +63,8 @@ ON-CHAIN ADMIN & CHANNELS:
 
 OFF-CHAIN PREPARATION:
   import-gguf            Transcode the PTQ1_0 projection tensors of a GGUF v3 file into column-tile .ptq1
-                         files plus import.json (--gguf FILE --out-dir DIR [--layers A..B | A..=B])
+                         files plus import.json (--gguf FILE --out-dir DIR [--layers A..B | A..=B]
+                         [--compute-court-roots] [--security 80|128])
   export-sketch          Export compact signed DRGSKT02 zero-weight client verification bundle
                          (--weights FILE --dim-k K --dim-n N | --matrix K:N:FILE ... | --import-dir DIR --out model.sketch)
   prepare-matrix-hint WEIGHTS N FILE [--dim-k K] [--security 80|128] [--lwe-dim D]
@@ -245,20 +246,34 @@ fn parse_layer_range(s: &str) -> Result<std::ops::Range<u32>, String> {
 
 fn cmd_import_gguf(p: &mut ArgParser) -> Result<(), String> {
     let (mut gguf, mut out_dir, mut layers) = (None, None, None);
+    let mut opts = dreggference_node::gguf_import::ImportOptions::default();
     while let Some(flag) = p.next() {
         match flag.as_str() {
             "--gguf" => gguf = Some(PathBuf::from(p.take_val("--gguf")?)),
             "--out-dir" => out_dir = Some(PathBuf::from(p.take_val("--out-dir")?)),
             "--layers" => layers = Some(parse_layer_range(&p.take_val("--layers")?)?),
+            "--compute-court-roots" => opts.compute_court_roots = true,
+            "--security" => {
+                let bits: u32 = p.take_val("--security")?.parse().map_err(|_| "bad --security")?;
+                opts.security = SecurityTier::parse_bits(bits).map_err(|e| e.to_string())?;
+            }
+            "--allow-insecure-test-ring" => {
+                let n: usize = p
+                    .take_val("--allow-insecure-test-ring")?
+                    .parse()
+                    .map_err(|_| "bad --allow-insecure-test-ring")?;
+                opts.stream_params_override = Some(StreamParams::insecure_test(n));
+            }
             other => return Err(format!("unknown option for import-gguf: '{other}'")),
         }
     }
     let gguf = gguf.ok_or("missing --gguf <path>")?;
     let out_dir = out_dir.ok_or("missing --out-dir <dir>")?;
-    let m = dreggference_node::gguf_import::import_gguf(&gguf, &out_dir, layers).map_err(|e| e.to_string())?;
+    let m = dreggference_node::gguf_import::import_gguf_with_options(&gguf, &out_dir, layers, opts)
+        .map_err(|e| e.to_string())?;
     for x in &m.matrices {
         println!(
-            "  [{}] {} K={} N={} mode={:?} col_scales={} max_step={:.6e} scale_rel_err max={:.4} mean={:.5} rms={:.5} root={}",
+            "  [{}] {} K={} N={} mode={:?} col_scales={} max_step={:.6e} scale_rel_err max={:.4} mean={:.5} rms={:.5} root={}{}{}",
             x.matrix_idx,
             x.tensor,
             x.dim_k,
@@ -269,15 +284,24 @@ fn cmd_import_gguf(p: &mut ArgParser) -> Result<(), String> {
             x.max_scale_rel_err,
             x.mean_scale_rel_err,
             x.rms_scale_rel_err,
-            x.weight_root
+            x.weight_root,
+            x.w_mat_root
+                .as_deref()
+                .map(|r| format!(" w_mat_root={r}"))
+                .unwrap_or_default(),
+            x.h_mat_root
+                .as_deref()
+                .map(|r| format!(" h_mat_root={r}"))
+                .unwrap_or_default()
         );
     }
     println!(
-        "import-gguf OK | arch={} hadamard_v={} block={} mtp={} matrices={} manifest_root={} out={}",
+        "import-gguf OK | arch={} hadamard_v={} block={} mtp={} court_roots={} matrices={} manifest_root={} out={}",
         m.architecture.as_deref().unwrap_or("?"),
         m.hadamard.as_ref().map(|h| h.version).unwrap_or(0),
         m.hadamard.as_ref().map(|h| h.block_size).unwrap_or(0),
         m.has_mtp,
+        opts.compute_court_roots,
         m.matrices.len(),
         m.manifest_root,
         out_dir.display()

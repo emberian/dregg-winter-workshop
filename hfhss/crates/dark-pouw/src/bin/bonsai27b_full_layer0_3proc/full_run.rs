@@ -32,6 +32,7 @@ fn mlp_of(layer_idx: usize, m: Mlp<PackedTernary>) -> MlpR {
     MlpR {
         layer: layer_idx,
         hadamard_block: HADAMARD_BLOCK,
+        rms_norm_eps: EPS,
         ln_post: ints(&ln_post),
         gate: proj_of(m.gate),
         up: proj_of(m.up),

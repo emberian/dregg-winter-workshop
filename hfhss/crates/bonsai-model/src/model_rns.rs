@@ -8,8 +8,8 @@ use crate::backend::{LocalShareMatmul, ProjectionBackend};
 use crate::config::{BonsaiConfig, ProjDescriptor, ProjKind};
 use crate::layer::{Plan, RsqrtSite, FN, FQ, FX};
 use crate::layer_rns::{
-    gdn_mixer_chunkbuf_with_backend, gdn_mixer_with_backend, mlp_with_backend, rmsnorm_r, tv,
-    ChunkBufConfig, GdnChunkBufState, GdnPast, GdnState, MlpR, NormSite, PlanR, ProjR,
+    gdn_mixer_chunkbuf_with_backend, gdn_mixer_with_backend, mlp_with_backend_eps, rmsnorm_r_eps,
+    tv, ChunkBufConfig, GdnChunkBufState, GdnPast, GdnState, MlpR, NormSite, PlanR, ProjR,
 };
 use crate::mtp::MtpLayerR;
 use dark_3pc_core::mpc::ring::{Aw, ZmExt2};
@@ -158,7 +158,7 @@ pub fn step_with_hidden_and_backend(
             },
             LayerR::Attn { slot, .. } => st.attn[*slot].mix_with_backend(p, &x, backend),
         };
-        x = mlp_with_backend(p, l.mlp(), &h1, t, false, backend);
+        x = mlp_with_backend_eps(p, l.mlp(), &h1, t, m.cfg.rms_norm_eps, false, backend);
         if st.debug {
             p.open_to_client_r::<ZmExt2>(&format!("res{i:02}"), FX, &x.range((t - 1) * d..t * d).v);
         }
@@ -172,7 +172,7 @@ pub fn step_with_hidden_and_backend(
     p.stage("head");
     let h = &m.head;
     let last = x.range((t - 1) * d..t * d);
-    let xn = rmsnorm_r(p, &h.rs, &h.site, &last, &h.norm_w); // 2^FN
+    let xn = rmsnorm_r_eps(p, &h.rs, &h.site, &last, &h.norm_w, m.cfg.rms_norm_eps); // 2^FN
     let frot = m.cfg.hadamard_frot();
     let f_lm_raw = FN + frot + FQ;
     let lm_desc = ProjDescriptor {

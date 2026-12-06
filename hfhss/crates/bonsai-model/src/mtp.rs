@@ -15,7 +15,7 @@ use crate::attn_rns::{run_attn_mixer_with_backend, AttnLayer, KvCache2};
 use crate::backend::{ClearProjectionBackend, LocalClearMatmul, LocalShareMatmul, ProjectionBackend};
 use crate::config::{BonsaiConfig, MtpConfig, ProjDescriptor, ProjKind};
 use crate::layer::{RsqrtSite, FN, FQ, FX};
-use crate::layer_rns::{mlp_with_backend, rmsnorm_r, tv, MlpR, NormSite, ProjR};
+use crate::layer_rns::{mlp_with_backend_eps, rmsnorm_r_eps, tv, MlpR, NormSite, ProjR};
 use crate::model::{rmsnorm, silu, PackedTernary, Proj};
 use crate::model_rns::HeadR;
 use dark_3pc_core::mpc::ring::{Aw, ZmExt2};
@@ -167,8 +167,9 @@ pub fn run_mtp_with_backend<B: ProjectionBackend<ZmExt2> + ?Sized>(
 
     // 1. RMSNorm on embed_next and hidden_prev, then concatenate row-wise `[enorm || hnorm]` (`t x 2D`).
     p.stage("mtp_enorm_hnorm");
-    let en = rmsnorm_r(p, &mtp.rs_enorm, &mtp.site_enorm, embed_next, &mtp.enorm); // 2^FN
-    let hn = rmsnorm_r(p, &mtp.rs_hnorm, &mtp.site_hnorm, hidden_prev, &mtp.hnorm); // 2^FN
+    let eps = mtp.cfg.rms_norm_eps;
+    let en = rmsnorm_r_eps(p, &mtp.rs_enorm, &mtp.site_enorm, embed_next, &mtp.enorm, eps); // 2^FN
+    let hn = rmsnorm_r_eps(p, &mtp.rs_hnorm, &mtp.site_hnorm, hidden_prev, &mtp.hnorm, eps); // 2^FN
     let mut eh_in = Aw::<ZmExt2>::default();
     for r in 0..t {
         eh_in.extend(&en.range(r * d..(r + 1) * d));
@@ -193,12 +194,12 @@ pub fn run_mtp_with_backend<B: ProjectionBackend<ZmExt2> + ?Sized>(
     // 3. Full attention (`blk.64`) + SwiGLU MLP through `ProjectionBackend`.
     let pos0 = cache.len();
     let h1 = run_attn_mixer_with_backend(p, &mtp.attn, &fused, cache, pos0, None, backend);
-    let hidden = mlp_with_backend(p, &mtp.mlp, &h1, t, false, backend);
+    let hidden = mlp_with_backend_eps(p, &mtp.mlp, &h1, t, eps, false, backend);
 
     // 4. Shared head norm + LM head (`ProjKind::LmHead`) + greedy argmax on the last position.
     p.stage("mtp_head");
     let last = hidden.range((t - 1) * d..t * d);
-    let xn = rmsnorm_r(p, &mtp.rs_head, &mtp.site_head, &last, &mtp.shared_head_norm); // 2^FN
+    let xn = rmsnorm_r_eps(p, &mtp.rs_head, &mtp.site_head, &last, &mtp.shared_head_norm, eps); // 2^FN
     let frot_head = mtp.cfg.hadamard_frot();
     let f_lm_raw = FN + frot_head + FQ;
     let lm_desc = ProjDescriptor {
