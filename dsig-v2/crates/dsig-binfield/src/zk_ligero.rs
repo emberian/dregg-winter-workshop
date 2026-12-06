@@ -41,7 +41,7 @@
 //!    with arbitrary linear queries on `(p_otp, mask_bank)` in ONE `ZkLigero` opening.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use dsig_field::keccak::{
     DIGEST_BYTES, DIGEST32_BYTES, DOMAIN_IDEAL_ORACLE, DOMAIN_LEAF, DOMAIN_NODE, Digest, Digest32, Sponge, State,
@@ -646,36 +646,37 @@ fn verify_pow(seed: &[u64; 4], nonce: u64, grind_bits: u32) -> bool {
     (s[0] & mask) == 0
 }
 
+/// The smallest nonce whose PoW state clears `grind_bits` (the nonce a sequential scan finds, so
+/// the proof is a function of the prover's seed whatever the thread count). Each worker scans its
+/// batches in increasing order and stops once its next batch starts above the best nonce found.
 fn grind_pow(seed: &[u64; 4], grind_bits: u32) -> u64 {
     if grind_bits == 0 {
         return 0;
     }
     let mask = (1u64 << grind_bits) - 1;
     let workers = par::threads();
-    let found = AtomicBool::new(false);
-    let winner = AtomicU64::new(0);
+    let best = AtomicU64::new(u64::MAX);
     const BATCH: usize = 64;
     par::for_each_worker(workers, |wid| {
         let mut states = [[0u64; 25]; BATCH];
         let mut step = wid as u64;
-        while !found.load(Ordering::Relaxed) {
+        loop {
             let base = step.wrapping_mul(BATCH as u64);
+            if base > best.load(Ordering::Acquire) {
+                return;
+            }
             for k in 0..BATCH {
                 states[k] = pow_state(seed, base.wrapping_add(k as u64));
             }
             keccak_p12_batch(&mut states);
-            for (k, st) in states.iter().enumerate() {
-                if (st[0] & mask) == 0 {
-                    if !found.swap(true, Ordering::AcqRel) {
-                        winner.store(base.wrapping_add(k as u64), Ordering::Release);
-                    }
-                    return;
-                }
+            if let Some(k) = states.iter().position(|st| (st[0] & mask) == 0) {
+                best.fetch_min(base.wrapping_add(k as u64), Ordering::AcqRel);
+                return;
             }
             step = step.wrapping_add(workers as u64);
         }
     });
-    winner.load(Ordering::Acquire)
+    best.load(Ordering::Acquire)
 }
 
 // ================================================================================================

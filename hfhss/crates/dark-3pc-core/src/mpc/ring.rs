@@ -12,7 +12,7 @@
 //! instantiated for `p61` and once for `m61` and applies each to its plane. At [`Fp61`] only the first is used, so a
 //! generic primitive or linear helper at `R = Fp61` computes exactly what today's `Fp61` code computes.
 
-use super::rnsgates::{Au2, Au2Ext};
+use super::rnsgates::{Au2, Au2Ext, TruncSeg};
 use super::*;
 use dark_nonlin::rns_trunc::{m61_add, m61_from_i128, m61_mul, m61_reduce128, m61_sub, M61};
 
@@ -406,6 +406,10 @@ pub trait Ring: Arith {
     /// [`Fp61`] (`e in {-1, 0, 1}`, output pair-held by the dealer's evaluators, range check of the output), and
     /// [`Party::trunc_rns`] at [`Zm`] (`e in (-2, 2)`, output three-way, no range check).
     fn trunc(p: &mut Party, x: &Aw<Self>, vb: u32, s: u32, dealer: Option<usize>) -> Aw<Self>;
+    /// [`Ring::trunc`] of consecutive segments with their own `(vb, s)` under one dealer: one opening round at [`Zm`]
+    /// ([`Party::trunc_rns_segs`]); at [`Fp61`] the bit-dealt `trunc_v` has no segmented form, so each segment is its
+    /// own call (one round per segment) and every output is pair-held by the dealer's evaluators.
+    fn trunc_segs(p: &mut Party, x: &Aw<Self>, segs: &[TruncSeg], dealer: Option<usize>) -> Aw<Self>;
     /// MAC-checked opening between `d`'s evaluators of a value derived from a [`Ring::trunc`] output: at [`Fp61`] it is
     /// pair-held and [`Party::open_pair`] opens it; at [`Zm`] it is three-way and [`Party::open_any_r`] folds `d`'s
     /// shares in through padded hand-overs, in the same single round. `d` gets an empty vector.
@@ -441,6 +445,16 @@ impl Ring for Fp61 {
     }
     fn trunc(p: &mut Party, x: &Aw<Self>, vb: u32, s: u32, dealer: Option<usize>) -> Aw<Self> {
         p.trunc_v(&x.to_au(), vb, s, true, dealer).into()
+    }
+    fn trunc_segs(p: &mut Party, x: &Aw<Self>, segs: &[TruncSeg], dealer: Option<usize>) -> Aw<Self> {
+        assert_eq!(segs.iter().map(|g| g.len).sum::<usize>(), x.len(), "trunc_segs: segments do not cover the input");
+        let mut out = Aw::with_capacity(x.len());
+        let mut at = 0;
+        for g in segs {
+            out.extend(&Self::trunc(p, &x.range(at..at + g.len), g.vb, g.s, dealer));
+            at += g.len;
+        }
+        out
     }
     fn open_trunc(p: &mut Party, d: usize, w: &Aw<Self>, tclass: &str) -> Vec<u64> {
         p.open_pair(d, &w.to_au(), tclass)
@@ -501,6 +515,9 @@ impl Ring for Zm {
     fn trunc(p: &mut Party, x: &Aw<Self>, vb: u32, s: u32, dealer: Option<usize>) -> Aw<Self> {
         (&p.trunc_rns(&x.to_au2(), vb, s, dealer)).into()
     }
+    fn trunc_segs(p: &mut Party, x: &Aw<Self>, segs: &[TruncSeg], dealer: Option<usize>) -> Aw<Self> {
+        (&p.trunc_rns_segs(&x.to_au2(), segs, dealer)).into()
+    }
     fn open_trunc(p: &mut Party, d: usize, w: &Aw<Self>, tclass: &str) -> Vec<(u64, u64)> {
         let (z, mz) = p.open_any_r::<Zm>(d, w, tclass);
         if p.id != d {
@@ -553,6 +570,26 @@ impl<R: AuthRing> std::fmt::Debug for Aw<R> {
 impl<R: AuthRing> Aw<R> {
     pub fn zeros(n: usize) -> Self {
         Self { v: vec![R::zero(); n], m: vec![R::mac_zero(); n] }
+    }
+    /// An empty wire with room for `n` elements.
+    pub fn with_capacity(n: usize) -> Self {
+        Self { v: Vec::with_capacity(n), m: Vec::with_capacity(n) }
+    }
+    /// The concatenation of `parts`, allocated once.
+    pub fn concat<'a>(parts: impl IntoIterator<Item = &'a Self> + Clone) -> Self
+    where
+        R: 'a,
+    {
+        let mut out = Self::with_capacity(parts.clone().into_iter().map(Self::len).sum());
+        for x in parts {
+            out.extend(x);
+        }
+        out
+    }
+    /// Append elements `r` of `o`.
+    pub fn extend_range(&mut self, o: &Self, r: std::ops::Range<usize>) {
+        self.v.extend_from_slice(&o.v[r.clone()]);
+        self.m.extend_from_slice(&o.m[r]);
     }
     pub fn len(&self) -> usize {
         self.v.len()
@@ -745,6 +782,8 @@ pub trait AuthRing: Arith {
     fn key_mac(p: &Party, i: usize) -> Self::Mac;
 
     fn trunc_w(p: &mut Party, x: &Aw<Self>, vb: u32, s: u32, dealer: Option<usize>) -> Aw<Self>;
+    /// [`Ring::trunc_segs`]: consecutive segments with their own `(vb, s)`, one opening round on the two-plane rings.
+    fn trunc_segs_w(p: &mut Party, x: &Aw<Self>, segs: &[TruncSeg], dealer: Option<usize>) -> Aw<Self>;
     fn open_trunc_w(p: &mut Party, d: usize, w: &Aw<Self>, tclass: &str) -> Vec<Self::E>;
     fn pair_held_w(p: &mut Party, x: &Aw<Self>, d: usize) -> Aw<Self>;
     fn ternary_gemm_w(codes: &linear::Codes, q: &[i128], n: usize, k: usize, x: &Aw<Self>, t: usize) -> Aw<Self>;
@@ -847,6 +886,9 @@ impl<R: Ring> AuthRing for R {
     }
     fn trunc_w(p: &mut Party, x: &Aw<R>, vb: u32, s: u32, dealer: Option<usize>) -> Aw<R> {
         <R as Ring>::trunc(p, x, vb, s, dealer)
+    }
+    fn trunc_segs_w(p: &mut Party, x: &Aw<R>, segs: &[TruncSeg], dealer: Option<usize>) -> Aw<R> {
+        <R as Ring>::trunc_segs(p, x, segs, dealer)
     }
     fn open_trunc_w(p: &mut Party, d: usize, w: &Aw<R>, tclass: &str) -> Vec<Self::E> {
         <R as Ring>::open_trunc(p, d, w, tclass)
@@ -968,6 +1010,9 @@ impl AuthRing for ZmExt2 {
     }
     fn trunc_w(p: &mut Party, x: &AwExt2, vb: u32, s: u32, dealer: Option<usize>) -> AwExt2 {
         (&p.trunc_rns_ext2(&x.to_au2_ext(), vb, s, dealer)).into()
+    }
+    fn trunc_segs_w(p: &mut Party, x: &AwExt2, segs: &[TruncSeg], dealer: Option<usize>) -> AwExt2 {
+        (&p.trunc_rns_ext2_segs(&x.to_au2_ext(), segs, dealer)).into()
     }
     fn open_trunc_w(p: &mut Party, d: usize, w: &AwExt2, tclass: &str) -> Vec<(u64, u64)> {
         let (z, mz) = p.open_any_a::<ZmExt2>(d, w, tclass);

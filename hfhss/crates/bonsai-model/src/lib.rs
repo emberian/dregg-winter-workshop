@@ -600,6 +600,93 @@ mod tests {
         }
     }
 
+    /// Live 3-party `ZmExt2` `ChunkBufRns` at the 27B GDN geometry (`nk = 16`, `nv = 48`, `hd = 128`, GQA 3) over
+    /// `W + 2` decode steps (one oblivious flush, then two `MaskedOperand` `M_0` steps): per-head parity against exact
+    /// `f64` GDN, plus the online round, byte and wall-clock cost of the recurrence core.
+    #[test]
+    fn chunkbuf_rns_3pc_27b_geometry_parity_and_cost() {
+        let (nk, nv, hd, w) = (16usize, 48usize, 128usize, 8usize);
+        let steps = w + 2;
+        let gqa = nv / nk;
+        let mut rng = Lcg64(0x27B_C0DE);
+        let q: Vec<Vec<Vec<f64>>> = (0..nk).map(|_| (0..steps).map(|_| rng.unit_vec(hd)).collect()).collect();
+        let k: Vec<Vec<Vec<f64>>> = (0..nk).map(|_| (0..steps).map(|_| rng.unit_vec(hd)).collect()).collect();
+        let v: Vec<Vec<Vec<f64>>> = (0..nv).map(|_| (0..steps).map(|_| (0..hd).map(|_| rng.next_sym() * 0.4).collect()).collect()).collect();
+        let alpha: Vec<Vec<f64>> = (0..nv).map(|h| (0..steps).map(|t| if (t + h) % 7 == 3 { 0.003 } else { 0.998 }).collect()).collect();
+        let beta: Vec<Vec<f64>> = (0..nv).map(|h| (0..steps).map(|t| 0.1 + 0.85 * (((t + 3 * h) * 19 % 100) as f64 / 100.0)).collect()).collect();
+        let refs: Vec<Vec<Vec<f64>>> =
+            (0..nv).map(|h| exact_gdn_head_f64(&q[h / gqa], &k[h / gqa], &v[h], &alpha[h], &beta[h], hd).0).collect();
+
+        let (sk, sd, sa) = ((1u64 << CHUNKBUF_F_K) as f64, (1u64 << CHUNKBUF_F_D) as f64, (1u64 << CHUNKBUF_F_A) as f64);
+        let fx = |x: f64, s: f64| (x * s).round() as i128;
+        let (mut q_i, mut k_i, mut v_i, mut a_i, mut b_i) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for t in 0..steps {
+            for kh in 0..nk {
+                q_i.extend(q[kh][t].iter().map(|&x| fx(x, sk)));
+                k_i.extend(k[kh][t].iter().map(|&x| fx(x, sk)));
+            }
+            for h in 0..nv {
+                v_i.extend(v[h][t].iter().map(|&x| fx(x, sd)));
+                a_i.push(fx(alpha[h][t], sa));
+                b_i.push(fx(beta[h][t], sa));
+            }
+        }
+
+        let res = run_three(move |mut p| {
+            let mut cfg = BonsaiConfig::tiny_test();
+            cfg.linear_num_key_heads = nk;
+            cfg.linear_num_value_heads = nv;
+            let mut cb = ChunkBufRns::<ZmExt2>::for_config_with(&cfg, ChunkBufConfig::with_chunk_size(w));
+            let q_aw = Aw::<ZmExt2>::from(&p.pair_value_ext2(1, 2, &q_i));
+            let k_aw = Aw::<ZmExt2>::from(&p.pair_value_ext2(1, 2, &k_i));
+            let v_aw = Aw::<ZmExt2>::from(&p.pair_value_ext2(0, 1, &v_i));
+            let a_aw = Aw::<ZmExt2>::from(&p.pair_value_ext2(0, 1, &a_i));
+            let b_aw = Aw::<ZmExt2>::from(&p.pair_value_ext2(0, 1, &b_i));
+            let rounds = |p: &Party| p.net.stats.values().map(|s| s.rounds).sum::<u64>();
+            let sent = |p: &Party| p.net.stats.values().map(|s| s.online_sent).sum::<u64>();
+            let (kd, vd) = (nk * hd, nv * hd);
+            let mut out = Aw::<ZmExt2>::default();
+            let mut cost = Vec::with_capacity(steps);
+            for t in 0..steps {
+                let (r0, b0, t0) = (rounds(&p), sent(&p), std::time::Instant::now());
+                out.extend(&cb.step_core(
+                    &mut p,
+                    &q_aw.range(t * kd..(t + 1) * kd),
+                    &k_aw.range(t * kd..(t + 1) * kd),
+                    &v_aw.range(t * vd..(t + 1) * vd),
+                    &a_aw.range(t * nv..(t + 1) * nv),
+                    &b_aw.range(t * nv..(t + 1) * nv),
+                    1,
+                ));
+                cost.push((rounds(&p) - r0, sent(&p) - b0, t0.elapsed().as_secs_f64() * 1e3));
+            }
+            p.flush();
+            assert_eq!(cb.flushes, 1);
+            (open_zm(&mut p, &out), cost)
+        });
+
+        let (mut tr, mut tb, mut tms) = (0u64, 0u64, 0.0f64);
+        for t in 0..steps {
+            let rounds = res.iter().map(|r| r.1[t].0).max().unwrap();
+            let bytes: u64 = res.iter().map(|r| r.1[t].1).sum();
+            let ms = res.iter().map(|r| r.1[t].2).fold(0.0, f64::max);
+            eprintln!("chunkbuf 27B step {t} (tau = {}): {rounds} online rounds, {:.1} KB online, {ms:.1} ms", t % w, bytes as f64 / 1e3);
+            (tr, tb, tms) = (tr + rounds, tb + bytes, tms + ms);
+        }
+        eprintln!("chunkbuf 27B core ({steps} steps, W = {w}): {tr} online rounds, {:.2} MB online, {tms:.1} ms", tb as f64 / 1e6);
+        let opened = res[0].0.as_ref().unwrap();
+        assert_eq!(opened.len(), steps * nv * hd);
+        let mut min_cos = 1.0f64;
+        for t in 0..steps {
+            for h in 0..nv {
+                let off = (t * nv + h) * hd;
+                let got: Vec<f64> = opened[off..off + hd].iter().map(|&x| x as f64 / sd).collect();
+                min_cos = min_cos.min(cos_f64(&got, &refs[h][t]));
+            }
+        }
+        assert!(min_cos > 0.999, "27B-geometry ChunkBufRns diverged: min_cos={min_cos:.6}");
+    }
+
     /// Runs live 3-party `ZmExt2` `ChunkBufRns` (`GdnChunkBufState<ZmExt2>`, `W = 32`, `MaskedOperand` `M_0`)
     /// across **128 sequential steps** (`4` full flushes!) with bimodal (`0.998 <-> 0.003`) + exact `alpha_t = 0.0`
     /// reset torture, verifying tight parity against exact `f64` GDN and `ChunkBufClear`.

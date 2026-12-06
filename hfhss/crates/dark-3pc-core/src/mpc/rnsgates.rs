@@ -144,6 +144,35 @@ pub(super) fn plane_q_key1_part(pair: &[[u8; 32]; 3], id: usize, i: usize) -> u6
     m61_reduce128(Stream::new(&pair[3 - i - id], "mac/delta1/m61", i as u64).u128())
 }
 
+/// One segment of a segmented truncation ([`Party::trunc_rns_segs`]): the next `len` elements, `|x| < 2^vb`, shifted
+/// right by `s`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TruncSeg {
+    pub len: usize,
+    pub vb: u32,
+    pub s: u32,
+}
+
+impl TruncSeg {
+    /// The deployed parameters of each of the `n` elements, validated per segment (`vb <= 58`, wrap-free).
+    fn params(segs: &[TruncSeg], n: usize, gate: &str) -> Vec<RnsTruncParams> {
+        assert_eq!(segs.iter().map(|g| g.len).sum::<usize>(), n, "{gate}: segments do not cover the {n} inputs");
+        let mut out = Vec::with_capacity(n);
+        for g in segs {
+            let prm = RnsTruncParams::deployed(g.vb, g.s);
+            prm.validate().unwrap_or_else(|e| panic!("{e}"));
+            assert!(g.vb <= 58, "{gate}: vb {}", g.vb);
+            out.resize(out.len() + g.len, prm);
+        }
+        out
+    }
+
+    /// Union-bound statistical distance of opening every segment (`2^(vb + 1 - K)` per element).
+    fn stat_dist(segs: &[TruncSeg]) -> f64 {
+        segs.iter().map(|g| g.len as f64 * 2f64.powi(RnsTruncParams::deployed(g.vb, g.s).privacy_log2())).sum()
+    }
+}
+
 impl Party {
     /// This custodian's half of plane `p`'s imaginary `Ext2(p61)` pair key for dealer `d`.
     pub(super) fn kp1(&self, d: usize) -> u64 {
@@ -384,10 +413,16 @@ impl Party {
     /// remainders (module doc): within two units of `x / 2^s` for every `|x| < 2^vb`, `vb <= 58`. `dealer` fixes which
     /// custodian does not see the opening (default: rotating). The output is held by all three custodians.
     pub fn trunc_rns(&mut self, x: &Au2, vb: u32, s: u32, dealer: Option<usize>) -> Au2 {
-        let prm = RnsTruncParams::deployed(vb, s);
-        prm.validate().unwrap_or_else(|e| panic!("{e}"));
-        assert!(vb <= 58, "trunc_rns: vb {vb}");
+        self.trunc_rns_segs(x, &[TruncSeg { len: x.len(), vb, s }], dealer)
+    }
+
+    /// [`Party::trunc_rns`] of consecutive segments, each with its own `(vb, s)`, in ONE opening round: every element
+    /// is masked and opened exactly as a one-segment call with its segment's parameters would (the per-element mask
+    /// stream is shared, so one segment reproduces [`Party::trunc_rns`] bit for bit), and each segment adds its own
+    /// `2^(vb + 1 - K)` per element to [`Party::rns_stat_dist`].
+    pub fn trunc_rns_segs(&mut self, x: &Au2, segs: &[TruncSeg], dealer: Option<usize>) -> Au2 {
         let n = x.len();
+        let prms = TruncSeg::params(segs, n, "trunc_rns");
         let (c, d, _a, _b) = self.begin(dealer);
         let me = self.id;
         // Both of this custodian's pairs expand their masks for call `c`; the pair it is not in contributes zeros.
@@ -397,7 +432,7 @@ impl Party {
             let masks: Vec<PairMask> = if me == i || me == j {
                 let peer = if me == i { j } else { i };
                 let mut st = Stream::new(&self.pair[peer], "rns/mask", c);
-                (0..n).map(|_| pair_mask(st.u128(), &prm)).collect()
+                prms.iter().map(|prm| pair_mask(st.u128(), prm)).collect()
             } else {
                 vec![PairMask { r: 0, q: 0 }; n]
             };
@@ -405,8 +440,8 @@ impl Party {
             // A pair member that uses `r + 2^(s + 8)` for the pair's mask, `q` unchanged: as the value holder (`i`) the
             // opening moves by `2^(s + 8)` and the output by `TAMPER_DELTA`; as the MAC-term holder (`j`) only its MAC
             // term changes. Either leaves the MAC error `Delta_i 2^(s + 8)`.
-            if (me == i && self.fire("rns_pair_mask")) || (me == j && self.fire("rns_pair_mac")) {
-                rs[0] += (TAMPER_DELTA as i128) << s;
+            if n > 0 && ((me == i && self.fire("rns_pair_mask")) || (me == j && self.fire("rns_pair_mac"))) {
+                rs[0] += (TAMPER_DELTA as i128) << prms[0].shift;
             }
             let qs: Vec<i128> = masks.iter().map(|m| m.q).collect();
             rsum = rsum.add(&self.pair_value(i, j, &rs));
@@ -416,7 +451,7 @@ impl Party {
         let (zp, mzp, zq, mzq) = self.open2(d, &xhat);
         self.rns_truncated += n as u64;
         // Union bound over this run's openings: each adds `2^(vb + 1 - K)` for its declared `vb` (`opening_stat_dist`).
-        self.rns_stat_dist += n as f64 * 2f64.powi(prm.privacy_log2());
+        self.rns_stat_dist += TruncSeg::stat_dist(segs);
         let negq = Au2 { p: Au { v: vsub(&vec![0; n], &qsum.p.v), m: vsub(&vec![0; n], &qsum.p.m) }, q: Au { v: qsub(&vec![0; n], &qsum.q.v), m: qsub(&vec![0; n], &qsum.q.m) } };
         if me == d {
             return negq;
@@ -424,7 +459,7 @@ impl Party {
         self.record(d, &zp, &mzp);
         self.record_q(d, &zq, &mzq);
         let pinv = p61_inv_mod_m61();
-        let cpub: Vec<i128> = (0..n).map(|i| output_public(crt_centered(zp[i], zq[i], pinv), s)).collect();
+        let cpub: Vec<i128> = (0..n).map(|i| output_public(crt_centered(zp[i], zq[i], pinv), prms[i].shift)).collect();
         self.add_pair_public(d, &negq, &cpub)
     }
 }
@@ -1144,10 +1179,13 @@ impl Party {
 
     /// Wrap-free truncation over `Zm` with `Ext2(p61) x Ext2(m61)` MAC authentication (`>= 121.97`-bit active security).
     pub fn trunc_rns_ext2(&mut self, x: &Au2Ext, vb: u32, s: u32, dealer: Option<usize>) -> Au2Ext {
-        let prm = RnsTruncParams::deployed(vb, s);
-        prm.validate().unwrap_or_else(|e| panic!("{e}"));
-        assert!(vb <= 58, "trunc_rns_ext2: vb {vb}");
+        self.trunc_rns_ext2_segs(x, &[TruncSeg { len: x.len(), vb, s }], dealer)
+    }
+
+    /// [`Party::trunc_rns_segs`] over `ZmExt2`: consecutive segments with their own `(vb, s)` in ONE opening round.
+    pub fn trunc_rns_ext2_segs(&mut self, x: &Au2Ext, segs: &[TruncSeg], dealer: Option<usize>) -> Au2Ext {
         let n = x.len();
+        let prms = TruncSeg::params(segs, n, "trunc_rns_ext2");
         let (c, d, _a, _b) = self.begin(dealer);
         let me = self.id;
         let mut rsum = Au2Ext::zeros(n);
@@ -1156,13 +1194,13 @@ impl Party {
             let masks: Vec<PairMask> = if me == i || me == j {
                 let peer = if me == i { j } else { i };
                 let mut st = Stream::new(&self.pair[peer], "rns/mask", c);
-                (0..n).map(|_| pair_mask(st.u128(), &prm)).collect()
+                prms.iter().map(|prm| pair_mask(st.u128(), prm)).collect()
             } else {
                 vec![PairMask { r: 0, q: 0 }; n]
             };
             let mut rs: Vec<i128> = masks.iter().map(|m| m.r).collect();
-            if (me == i && self.fire("rns_pair_mask")) || (me == j && self.fire("rns_pair_mac")) {
-                rs[0] += (TAMPER_DELTA as i128) << s;
+            if n > 0 && ((me == i && self.fire("rns_pair_mask")) || (me == j && self.fire("rns_pair_mac"))) {
+                rs[0] += (TAMPER_DELTA as i128) << prms[0].shift;
             }
             let qs: Vec<i128> = masks.iter().map(|m| m.q).collect();
             rsum = rsum.add(&self.pair_value_ext2(i, j, &rs));
@@ -1171,7 +1209,7 @@ impl Party {
         let xhat = x.add(&rsum);
         let (zp, mzp0, mzp1, zq, mzq0, mzq1) = self.open2_ext2(d, &xhat);
         self.rns_truncated += n as u64;
-        self.rns_stat_dist += n as f64 * 2f64.powi(prm.privacy_log2());
+        self.rns_stat_dist += TruncSeg::stat_dist(segs);
         let negq = Au2Ext {
             p: Au { v: vsub(&vec![0; n], &qsum.p.v), m: vsub(&vec![0; n], &qsum.p.m) },
             q: Au { v: qsub(&vec![0; n], &qsum.q.v), m: qsub(&vec![0; n], &qsum.q.m) },
@@ -1184,7 +1222,7 @@ impl Party {
         self.record_p_ext2(d, &zp, &mzp0, &mzp1);
         self.record_q_ext2(d, &zq, &mzq0, &mzq1);
         let pinv = p61_inv_mod_m61();
-        let cpub: Vec<i128> = (0..n).map(|i| output_public(crt_centered(zp[i], zq[i], pinv), s)).collect();
+        let cpub: Vec<i128> = (0..n).map(|i| output_public(crt_centered(zp[i], zq[i], pinv), prms[i].shift)).collect();
         self.add_pair_public_ext2(d, &negq, &cpub)
     }
 
@@ -1519,6 +1557,60 @@ mod tests {
     fn masks(tag: &str, c: u64, vb: u32, s: u32) -> [PairMask; 3] {
         let prm = RnsTruncParams::deployed(vb, s);
         [(0, 1), (1, 2), (0, 2)].map(|(i, j)| pair_mask(Stream::new(&seed(tag, i, j), "rns/mask", c).u128(), &prm))
+    }
+
+    /// A segmented truncation over `ZmExt2` with three different `(vb, s)` segments takes ONE online round, and every
+    /// output is exactly `floor((x + R + 2^(s-1)) / 2^s) - sum q` for its own segment's parameters and the masks the
+    /// pairs expand element by element from the shared call stream.
+    #[test]
+    fn segmented_trunc_ext2_is_one_round_and_exact_per_segment() {
+        let segs = [TruncSeg { len: 5, vb: 42, s: 20 }, TruncSeg { len: 3, vb: 47, s: 18 }, TruncSeg { len: 4, vb: 34, s: 12 }];
+        let mut xs = Vec::new();
+        let mut st = Stream::new(&[5u8; 32], "rns/segs-test", 0);
+        for g in &segs {
+            for _ in 0..g.len {
+                xs.push((st.u128() % (1u128 << g.vb)) as i128 - (1i128 << (g.vb - 1)));
+            }
+        }
+        let (meshes, _clients) = Mesh::local_three().unwrap();
+        let hs: Vec<_> = meshes
+            .into_iter()
+            .map(|mesh| {
+                let xs = xs.clone();
+                std::thread::spawn(move || {
+                    let id = mesh.id;
+                    let pair: [[u8; 32]; 3] = std::array::from_fn(|j| if j == id { [0u8; 32] } else { seed("segs", id, j) });
+                    let mut p = Party::new(mesh, pair, seed("segs", id, id + 10));
+                    let xa = p.pair_value_ext2(1, 2, &xs);
+                    let r0: u64 = p.net.stats.values().map(|s| s.rounds).sum();
+                    let y = p.trunc_rns_ext2_segs(&xa, &segs, Some(0));
+                    let rounds = p.net.stats.values().map(|s| s.rounds).sum::<u64>() - r0;
+                    let (zp, mzp0, mzp1, zq, mzq0, mzq1) = p.open2_ext2(2, &y);
+                    if p.id != 2 {
+                        p.record_p_ext2(2, &zp, &mzp0, &mzp1);
+                        p.record_q_ext2(2, &zq, &mzq0, &mzq1);
+                    }
+                    p.flush();
+                    (rounds, zp, zq)
+                })
+            })
+            .collect();
+        let per: Vec<(u64, Vec<u64>, Vec<u64>)> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(per.iter().all(|r| r.0 <= 1), "segmented trunc took {:?} rounds", per.iter().map(|r| r.0).collect::<Vec<_>>());
+        let pinv = p61_inv_mod_m61();
+        let mut streams = [(0usize, 1usize), (1, 2), (0, 2)].map(|(i, j)| Stream::new(&seed("segs", i, j), "rns/mask", 0));
+        let mut k = 0;
+        for g in &segs {
+            let prm = RnsTruncParams::deployed(g.vb, g.s);
+            for _ in 0..g.len {
+                let ms = [0, 1, 2].map(|t| pair_mask(streams[t].u128(), &prm));
+                let y = crt_centered(per[0].1[k], per[0].2[k], pinv);
+                assert_eq!(y, crt_centered(per[1].1[k], per[1].2[k], pinv));
+                assert_eq!(y, dark_nonlin::rns_trunc::trunc_reference(xs[k], &ms, &prm), "segment {g:?}, element {k}");
+                assert!(((y << g.s) - xs[k]).abs() < 1 << (g.s + 1));
+                k += 1;
+            }
+        }
     }
 
     const XS: [i128; 8] = [0, 1, -1, 1_234_567, -7_654_321, (1 << 40) - 1, -(1 << 40) + 1, 1 << 7];
