@@ -9,8 +9,13 @@ repository.workspace = true
 [features]
 default = []
 std = []
+# Deterministic test seeds for offline/WASM simulation demos only; never enable in production.
+sim-test-seeds = []
 
 [dependencies]
+blake3 = { version = "1", default-features = false }
+getrandom = "0.2"
 libm = "0.2"
 sha3 = { version = "0.10", default-features = false }
 ed25519-dalek = { version = "2", default-features = false, features = ["alloc", "rand_core"] }
+zeroize = { version = "1", default-features = false }
