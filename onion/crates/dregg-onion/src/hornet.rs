@@ -394,33 +394,51 @@ impl RelayNode {
         self.process_sphinx_setup_inner(alpha_bytes, enc_meta, Some(verifier))
     }
 
+    /// Relay work is ordered cheapest-rejection-first so an unauthenticated flooder pays for as
+    /// little curve arithmetic as possible:
+    ///
+    /// 1. envelope length (no crypto);
+    /// 2. `alpha` decompression and the single `sk * alpha` DH needed to derive `k_i`;
+    /// 3. `ChaCha20-Poly1305` envelope authentication under `k_i`;
+    /// 4. tick-range and `EpochPass` checks (cheap field checks, nullifier lookup, then RSA-2048);
+    /// 5. only then the second scalar multiplication `blind * alpha` for the next hop.
+    ///
+    /// The pass cannot be checked before step 2: it is sealed under `k_i` so that `R_{i-1}` can
+    /// neither read nor front-run-spend `R_i`'s pass, and so hops stay bitwise unlinkable. A
+    /// cleartext pass would also not be cheaper: RSA-2048 verification costs more than one
+    /// Ristretto255 variable-base scalar multiplication.
     fn process_sphinx_setup_inner(
         &self,
         alpha_bytes: &[u8; 32],
         enc_meta: &[u8],
         verifier: Option<&mut RelayStampVerifier>,
     ) -> Result<SphinxHopOutput, HornetError> {
+        let pt_len = match enc_meta.len().checked_sub(12 + 16) {
+            Some(n) if n == SETUP_META_LEN || n == SETUP_META_LEN + EPOCH_PASS_WIRE_BYTES => n,
+            _ => return Err(HornetError::SetupMetaTruncated),
+        };
+        if verifier.is_some() && pt_len != SETUP_META_LEN + EPOCH_PASS_WIRE_BYTES {
+            return Err(HornetError::MissingEpochPass);
+        }
+
         let alpha = CompressedRistretto(*alpha_bytes)
             .decompress()
             .ok_or(HornetError::InvalidAlphaPoint)?;
         if alpha.is_identity() {
             return Err(HornetError::InvalidAlphaPoint);
         }
-        let shared = self.sk * alpha;
+        let shared = (self.sk * alpha).compress().to_bytes();
         let k_i = derive_setup_key(&shared, alpha_bytes);
-        let blind = derive_blind_scalar(alpha_bytes, &shared);
-        let next_alpha = (blind * alpha).compress().to_bytes();
 
-        if enc_meta.len() < 12 + SETUP_META_LEN + 16 {
-            return Err(HornetError::SetupMetaTruncated);
-        }
         let nonce = Nonce::from_slice(&enc_meta[..12]);
-        let mut pt = enc_meta[12..enc_meta.len() - 16].to_vec();
-        let tag = Tag::from_slice(&enc_meta[enc_meta.len() - 16..]);
+        let mut pt = [0u8; SETUP_META_LEN + EPOCH_PASS_WIRE_BYTES];
+        let pt = &mut pt[..pt_len];
+        pt.copy_from_slice(&enc_meta[12..12 + pt_len]);
+        let tag = Tag::from_slice(&enc_meta[12 + pt_len..]);
         let cipher = ChaCha20Poly1305::new((&k_i).into());
         let aad = setup_aad(b"DRGHOR01/SETUP", self.id);
         cipher
-            .decrypt_in_place_detached(nonce, &aad, &mut pt, tag)
+            .decrypt_in_place_detached(nonce, &aad, pt, tag)
             .map_err(|_| HornetError::SetupMetaAuthFailed)?;
 
         let meta = SetupMeta::decode(&pt[..SETUP_META_LEN])?;
@@ -430,19 +448,13 @@ impl RelayNode {
                 t_end: meta.t_end,
             });
         }
-        let requested_ticks = meta.t_end - meta.t_start;
-
-        // Enforce Mode A EpochPass tick-cap if a stamp verifier is attached.
-        let rest = &pt[SETUP_META_LEN..];
         if let Some(v) = verifier {
-            if rest.len() != EPOCH_PASS_WIRE_BYTES {
-                return Err(HornetError::MissingEpochPass);
-            }
-            let pass = EpochPass::from_bytes(rest)?;
-            v.verify_and_spend_epoch_pass(&pass, requested_ticks)?;
-        } else if !rest.is_empty() && rest.len() != EPOCH_PASS_WIRE_BYTES {
-            return Err(HornetError::SetupMetaTruncated);
+            let pass = EpochPass::from_bytes(&pt[SETUP_META_LEN..])?;
+            v.verify_and_spend_epoch_pass(&pass, meta.t_end - meta.t_start)?;
         }
+
+        let blind = derive_blind_scalar(alpha_bytes, &shared);
+        let next_alpha = (blind * alpha).compress().to_bytes();
 
         let mut slot_token_id = [0u8; 16];
         OsRng.fill_bytes(&mut slot_token_id);
@@ -937,10 +949,13 @@ impl Drop for PendingSphinxSetup {
 }
 
 impl PendingSphinxSetup {
-    /// Finalize the 1-RTT Sphinx circuit from the 3 relays' encrypted setup replies.
-    pub fn finalize(
+    /// Finalize the 1-RTT Sphinx circuit from the 3 relays' encrypted setup replies with an
+    /// explicit end-to-end client<->worker shared `worker_key` (e.g. derived via
+    /// [`derive_worker_session_key_dh`] or the application session handshake).
+    pub fn finalize_with_worker_key(
         self,
         replies: &[[u8; SETUP_REPLY_SEALED_LEN]; HOPS],
+        worker_key: [u8; 32],
     ) -> Result<ClientCircuit, HornetError> {
         let mut fs_fwd = [[0u8; FS_SEALED_LEN]; HOPS];
         let mut fs_bwd = [[0u8; FS_SEALED_LEN]; HOPS];
@@ -958,17 +973,28 @@ impl PendingSphinxSetup {
             fs_fwd[i].copy_from_slice(&pt[..FS_SEALED_LEN]);
             fs_bwd[i].copy_from_slice(&pt[FS_SEALED_LEN..]);
         }
-        let mut worker_key = [0u8; 32];
-        OsRng.fill_bytes(&mut worker_key);
         Ok(ClientCircuit {
             cohort_id: self.cohort_id,
             t_start: self.t_start,
             t_end: self.t_end,
+            relay_ids: self.relay_ids,
             keys: self.keys,
             fs_fwd,
             fs_bwd,
             worker_key,
         })
+    }
+
+    /// Finalize the 1-RTT Sphinx circuit from the 3 relays' encrypted setup replies with a fresh
+    /// ephemeral `worker_key`. Callers sharing a session key with the worker should prefer
+    /// [`Self::finalize_with_worker_key`] or [`ClientCircuit::with_worker_key`].
+    pub fn finalize(
+        self,
+        replies: &[[u8; SETUP_REPLY_SEALED_LEN]; HOPS],
+    ) -> Result<ClientCircuit, HornetError> {
+        let mut worker_key = [0u8; 32];
+        OsRng.fill_bytes(&mut worker_key);
+        self.finalize_with_worker_key(replies, worker_key)
     }
 }
 
@@ -978,6 +1004,8 @@ pub struct ClientCircuit {
     pub cohort_id: u32,
     pub t_start: u32,
     pub t_end: u32,
+    /// `[R_1, R_2, R_3]` relay identifiers this circuit was set up through.
+    pub relay_ids: [u32; HOPS],
     keys: [[u8; 32]; HOPS],
     pub fs_fwd: [[u8; FS_SEALED_LEN]; HOPS],
     pub fs_bwd: [[u8; FS_SEALED_LEN]; HOPS],
@@ -1018,7 +1046,7 @@ impl ClientCircuit {
         let mut enc_metas: [Vec<u8>; HOPS] = Default::default();
 
         for i in 0..HOPS {
-            let shared = x_run * relay_pks[i];
+            let shared = (x_run * relay_pks[i]).compress().to_bytes();
             let k_i = derive_setup_key(&shared, &alpha);
             keys[i] = k_i;
             let blind = derive_blind_scalar(&alpha, &shared);
@@ -1071,13 +1099,15 @@ impl ClientCircuit {
         })
     }
 
-    /// Complete 1-RTT Sphinx setup directly against 3 in-process [`RelayNode`]s (without stamps).
-    pub fn setup(
+    /// Complete 1-RTT Sphinx setup directly against 3 in-process [`RelayNode`]s (without stamps),
+    /// binding an end-to-end client<->worker shared `worker_key`.
+    pub fn setup_with_worker_key(
         relays: &[RelayNode; HOPS],
         worker_id: u32,
         cohort_id: u32,
         t_start: u32,
         t_end: u32,
+        worker_key: [u8; 32],
     ) -> Result<Self, HornetError> {
         let ids = [relays[0].id, relays[1].id, relays[2].id];
         let pks = [relays[0].pk, relays[1].pk, relays[2].pk];
@@ -1089,11 +1119,25 @@ impl ClientCircuit {
             cur_alpha = out.next_alpha;
             replies[i] = out.encrypted_reply;
         }
-        pending.finalize(&replies)
+        pending.finalize_with_worker_key(&replies, worker_key)
     }
 
-    /// Complete 1-RTT Sphinx setup with per-hop Mode A `DRGSTMP1` [`EpochPass`] verification.
-    pub fn setup_with_epoch_passes(
+    /// Complete 1-RTT Sphinx setup directly against 3 in-process [`RelayNode`]s (without stamps).
+    pub fn setup(
+        relays: &[RelayNode; HOPS],
+        worker_id: u32,
+        cohort_id: u32,
+        t_start: u32,
+        t_end: u32,
+    ) -> Result<Self, HornetError> {
+        let mut worker_key = [0u8; 32];
+        OsRng.fill_bytes(&mut worker_key);
+        Self::setup_with_worker_key(relays, worker_id, cohort_id, t_start, t_end, worker_key)
+    }
+
+    /// Complete 1-RTT Sphinx setup with per-hop Mode A `DRGSTMP1` [`EpochPass`] verification and
+    /// an end-to-end client<->worker shared `worker_key`.
+    pub fn setup_with_epoch_passes_and_worker_key(
         relays: &[RelayNode; HOPS],
         verifiers: &mut [&mut RelayStampVerifier; HOPS],
         passes: &[EpochPass; HOPS],
@@ -1101,6 +1145,7 @@ impl ClientCircuit {
         cohort_id: u32,
         t_start: u32,
         t_end: u32,
+        worker_key: [u8; 32],
     ) -> Result<Self, HornetError> {
         let ids = [relays[0].id, relays[1].id, relays[2].id];
         let pks = [relays[0].pk, relays[1].pk, relays[2].pk];
@@ -1124,7 +1169,42 @@ impl ClientCircuit {
             cur_alpha = out.next_alpha;
             replies[i] = out.encrypted_reply;
         }
-        pending.finalize(&replies)
+        pending.finalize_with_worker_key(&replies, worker_key)
+    }
+
+    /// Complete 1-RTT Sphinx setup with per-hop Mode A `DRGSTMP1` [`EpochPass`] verification.
+    pub fn setup_with_epoch_passes(
+        relays: &[RelayNode; HOPS],
+        verifiers: &mut [&mut RelayStampVerifier; HOPS],
+        passes: &[EpochPass; HOPS],
+        worker_id: u32,
+        cohort_id: u32,
+        t_start: u32,
+        t_end: u32,
+    ) -> Result<Self, HornetError> {
+        let mut worker_key = [0u8; 32];
+        OsRng.fill_bytes(&mut worker_key);
+        Self::setup_with_epoch_passes_and_worker_key(
+            relays,
+            verifiers,
+            passes,
+            worker_id,
+            cohort_id,
+            t_start,
+            t_end,
+            worker_key,
+        )
+    }
+
+    /// Bind an established end-to-end client<->worker shared session key onto this circuit.
+    pub fn with_worker_key(mut self, worker_key: [u8; 32]) -> Self {
+        self.worker_key = worker_key;
+        self
+    }
+
+    /// Access the circuit's end-to-end client<->worker shared key.
+    pub fn worker_key(&self) -> &[u8; 32] {
+        &self.worker_key
     }
 
     /// Build a 3-hop active-tagging-immune forward packet for `tick_id`.
@@ -1284,19 +1364,43 @@ impl ClientCircuit {
 // KDF, Nonce Derivation & RFC 8439 Keystream Helpers
 // ============================================================================
 
-fn derive_setup_key(shared: &RistrettoPoint, alpha: &[u8; 32]) -> [u8; 32] {
+/// Derive a 32-byte end-to-end client<->worker session key ([`ClientCircuit::worker_key`]) via
+/// cofactor-free Ristretto255 Diffie-Hellman, rejecting identity points. Both sides call this with
+/// `(my_sk, peer_pk, worker_id)` to establish a shared key invisible to all relays.
+pub fn derive_worker_session_key_dh(
+    my_sk: &Scalar,
+    peer_pk: &RistrettoPoint,
+    worker_id: u32,
+) -> Result<[u8; 32], HornetError> {
+    if peer_pk.is_identity() {
+        return Err(HornetError::InvalidAlphaPoint);
+    }
+    let shared = my_sk * peer_pk;
+    if shared.is_identity() {
+        return Err(HornetError::InvalidAlphaPoint);
+    }
+    let mut shared_bytes = shared.compress().to_bytes();
+    let mut h = blake3::Hasher::new();
+    h.update(b"DRGHOR01/WORKER_SESSION_KEY/v1");
+    h.update(&worker_id.to_le_bytes());
+    h.update(&shared_bytes);
+    shared_bytes.zeroize();
+    Ok(*h.finalize().as_bytes())
+}
+
+fn derive_setup_key(shared: &[u8; 32], alpha: &[u8; 32]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(b"DRGHOR01/SETUP_KEY");
-    h.update(shared.compress().as_bytes());
+    h.update(shared);
     h.update(alpha);
     *h.finalize().as_bytes()
 }
 
-fn derive_blind_scalar(alpha: &[u8; 32], shared: &RistrettoPoint) -> Scalar {
+fn derive_blind_scalar(alpha: &[u8; 32], shared: &[u8; 32]) -> Scalar {
     let mut h = blake3::Hasher::new();
     h.update(b"DRGHOR01/BLIND");
     h.update(alpha);
-    h.update(shared.compress().as_bytes());
+    h.update(shared);
     let mut wide = [0u8; 64];
     h.finalize_xof().fill(&mut wide);
     Scalar::from_bytes_mod_order_wide(&wide)
@@ -1588,6 +1692,33 @@ mod tests {
         assert_eq!(
             circuit.open_surb_reply(&state, &bad_bwd),
             Err(HornetError::SurbReplyAuthFailed)
+        );
+    }
+
+    /// Envelope length is checked before any curve arithmetic: a malformed envelope is refused as
+    /// such even when `alpha` is not a valid Ristretto255 encoding.
+    #[test]
+    fn sphinx_setup_rejects_malformed_envelopes_before_curve_work() {
+        let relay = RelayNode::new(4);
+        let mint = crate::stamps::BlindRsaMint::keygen_from_seed([0x31u8; 32]);
+        let mut verifier = RelayStampVerifier::new(4, 1, mint.public_key().clone(), 64, 1024);
+        let bad_alpha = [0xffu8; 32];
+        for len in [0usize, 27, 12 + SETUP_META_LEN + 15, 12 + SETUP_META_LEN + 17, 4096] {
+            assert_eq!(
+                relay.process_sphinx_setup(&bad_alpha, &vec![0u8; len]).err(),
+                Some(HornetError::SetupMetaTruncated),
+                "len {len}"
+            );
+        }
+        let no_pass = vec![0u8; 12 + SETUP_META_LEN + 16];
+        assert_eq!(
+            relay.process_sphinx_setup_with_pass(&bad_alpha, &no_pass, &mut verifier).err(),
+            Some(HornetError::MissingEpochPass)
+        );
+        let with_pass = vec![0u8; 12 + SETUP_META_LEN + EPOCH_PASS_WIRE_BYTES + 16];
+        assert_eq!(
+            relay.process_sphinx_setup_with_pass(&bad_alpha, &with_pass, &mut verifier).err(),
+            Some(HornetError::InvalidAlphaPoint)
         );
     }
 

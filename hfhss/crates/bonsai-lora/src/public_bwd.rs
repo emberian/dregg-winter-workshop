@@ -16,14 +16,14 @@
 //!   planes with collision-free BLAKE3 `A_r` domain separation, verifies `(b_star, m_mask, a1, a2)` via
 //!   `DirectStreamSketch` 2-probe `F_{Q_STREAM}` adjoint + exact `(a1, a2)` public Horner checks strictly
 //!   before reading `secret_hat_shares`, and recovers `[y_q]` via **oblivious `Q_STREAM -> M61` MPC phase
-//!   rounding** (`convert_q_stream_to_m61` + `ctx.trunc`, zero smudge noise, zero phase/mask opening!);
+//!   rounding** (`convert_mod_q_to_m61_slice` + `ctx.trunc_slice`, zero smudge noise, zero phase/mask opening!);
 //! - [`PackedFountainTrainBackend`]: connects forward & backward public-transpose `PTQ1_0` (`g128` +
 //!   Hadamard `H_512`/`H_1024`) projections directly to `share-fountain`'s `N`-holder `PssContext`
 //!   (`MuQuotientScrape` `DRG-SCRAPE-FS-v1` Fiat-Shamir verification & Berlekamp-Welch Byzantine liar blame),
 //!   `RegimeBSessionMaterial::build_fused_packed_query` (with mandatory `[[0]]_{2d}` degree-blinding and fused
 //!   algebraic Hadamard `L(x) = H_block(signs * x)` on forward passes), 58-bit Proth `Q_STREAM`
 //!   `StreamServerLayer` + `DirectStreamSketch` pre-decrypt verification (`sk_reads == 0` on tamper), and
-//!   `BfvWrapLiftParams` (`Q_STREAM -> M61`) with oblivious multi-plane balanced-radix slicing and masked
+//!   `BfvWrapLiftParams` (`Q_STREAM -> M61`) with oblivious batched multi-plane balanced-radix slicing and masked
 //!   `Sh3 <-> N-holder PSS` share conversions (`0` cleartext openings of `x` or `y`).
 
 use crate::m61::{m61_add, m61_from_i128, m61_sub, quant_m61, to_m61, DetRng, MpcCtx, Sh3, M61};
@@ -338,14 +338,8 @@ impl PublicTernaryProj {
         let max_c = self.row_means.iter().map(|m| (m * adj).abs()).fold(0.0f64, f64::max);
         let sf = choose_public_scale_frac(max_c, frac);
         let mq: Vec<u64> = self.row_means.iter().map(|&m| quant_m61(m * adj, sf)).collect();
-        let mut y = vec![Sh3::default(); b * self.rows];
-        for r in 0..b {
-            for i in 0..self.rows {
-                let norm_raw = ctx.trunc(raw[r * self.rows + i], frot);
-                y[r * self.rows + i] = ctx.trunc(MpcCtx::mul_pub(norm_raw, mq[i]), sf);
-            }
-        }
-        Ok(y)
+        let cols: Vec<(u64, u32)> = mq.iter().map(|&m| (m, sf)).collect();
+        Ok(renorm_cols_m61(ctx, &raw, frot, &cols))
     }
 
     /// Exact transpose backward projection on `M61` shares via any [`PublicGemmTrainBackend`]:
@@ -374,15 +368,7 @@ impl PublicTernaryProj {
                 if (r - 1.0).abs() < 1e-12 { None } else { Some(quant_m61(r, frac)) }
             })
             .collect();
-        let mut g_tilde = vec![Sh3::default(); b * self.rows];
-        for r in 0..b {
-            for i in 0..self.rows {
-                g_tilde[r * self.rows + i] = match ratio_q[i] {
-                    None => dy[r * self.rows + i],
-                    Some(rq) => ctx.trunc(MpcCtx::mul_pub(dy[r * self.rows + i], rq), frac),
-                };
-            }
-        }
+        let g_tilde = prescale_cols_m61(ctx, dy, &ratio_q, frac);
         // Purely public magnitude envelope for loss-scaled cotangents (scaled by 2^S / b_tok): generous outlier margin, 0 secret leakage!
         let pub_mag_bits = frac + loss_scale_shift.saturating_sub(b.max(1).ilog2()) + 4;
         let w_bwd = self.int_matrix_bwd();
@@ -403,13 +389,8 @@ impl PublicTernaryProj {
         let gq = quant_m61(global_c, sf);
         for r in 0..b {
             signed_fwht_sh3(&mut dz[r * self.cols..(r + 1) * self.cols], &self.signs, self.hadamard_block, false);
-            for c in 0..self.cols {
-                let idx = r * self.cols + c;
-                let norm_dz = ctx.trunc(dz[idx], frot);
-                dz[idx] = ctx.trunc(MpcCtx::mul_pub(norm_dz, gq), sf);
-            }
         }
-        Ok(dz)
+        Ok(renorm_cols_m61(ctx, &dz, frot, &[(gq, sf)]))
     }
 }
 
@@ -461,19 +442,11 @@ pub fn stacked_pair_fwd_m61<B: PublicGemmTrainBackend>(
     let sfb = choose_public_scale_frac(max_b, frac);
     let ma: Vec<u64> = a.row_means.iter().map(|&m| quant_m61(m * adj, sfa)).collect();
     let mb: Vec<u64> = b_proj.row_means.iter().map(|&m| quant_m61(m * adj, sfb)).collect();
-    let mut ya = vec![Sh3::default(); b * na];
-    let mut yb = vec![Sh3::default(); b * nb];
-    for r in 0..b {
-        for i in 0..na {
-            let nr = ctx.trunc(raw[r * n_tot + i], frot);
-            ya[r * na + i] = ctx.trunc(MpcCtx::mul_pub(nr, ma[i]), sfa);
-        }
-        for i in 0..nb {
-            let nr = ctx.trunc(raw[r * n_tot + na + i], frot);
-            yb[r * nb + i] = ctx.trunc(MpcCtx::mul_pub(nr, mb[i]), sfb);
-        }
-    }
-    Ok((ya, yb))
+    let cols: Vec<(u64, u32)> = ma.iter().map(|&m| (m, sfa)).chain(mb.iter().map(|&m| (m, sfb))).collect();
+    let y = renorm_cols_m61(ctx, &raw, frot, &cols);
+    let mut parts = split_cols(&y, &[na, nb]);
+    let yb = parts.pop().unwrap();
+    Ok((parts.pop().unwrap(), yb))
 }
 
 /// Exact transpose backward for a stacked pair `[a | b]^T` in ONE public integer GEMM + ONE local Hadamard pullback.
@@ -510,21 +483,8 @@ pub fn stacked_pair_bwd_m61<B: PublicGemmTrainBackend>(
             .collect()
     };
     let (ra, rb) = (mk_r(&a.row_means), mk_r(&b_proj.row_means));
-    let mut g_stack = vec![Sh3::default(); b * n_tot];
-    for r in 0..b {
-        for i in 0..na {
-            g_stack[r * n_tot + i] = match ra[i] {
-                None => dy_a[r * na + i],
-                Some(rq) => ctx.trunc(MpcCtx::mul_pub(dy_a[r * na + i], rq), frac),
-            };
-        }
-        for i in 0..nb {
-            g_stack[r * n_tot + na + i] = match rb[i] {
-                None => dy_b[r * nb + i],
-                Some(rq) => ctx.trunc(MpcCtx::mul_pub(dy_b[r * nb + i], rq), frac),
-            };
-        }
-    }
+    let ratios: Vec<Option<u64>> = ra.into_iter().chain(rb).collect();
+    let g_stack = prescale_cols_m61(ctx, &interleave_cols(&[(dy_a, na), (dy_b, nb)], b), &ratios, frac);
     let mut w_stack = Vec::with_capacity(n_tot * k);
     w_stack.extend_from_slice(&a.int_matrix_bwd());
     w_stack.extend_from_slice(&b_proj.int_matrix_bwd());
@@ -537,13 +497,8 @@ pub fn stacked_pair_bwd_m61<B: PublicGemmTrainBackend>(
     let gq = quant_m61(global_c, sf);
     for r in 0..b {
         signed_fwht_sh3(&mut dz[r * k..(r + 1) * k], &a.signs, a.hadamard_block, false);
-        for c in 0..k {
-            let idx = r * k + c;
-            let norm_dz = ctx.trunc(dz[idx], frot);
-            dz[idx] = ctx.trunc(MpcCtx::mul_pub(norm_dz, gq), sf);
-        }
     }
-    Ok(dz)
+    Ok(renorm_cols_m61(ctx, &dz, frot, &[(gq, sf)]))
 }
 
 /// Evaluate a stacked triple `[q | k | v]` in ONE forward public GEMM call when Hadamard signs match.
@@ -605,24 +560,17 @@ pub fn stacked_triple_fwd_m61<B: PublicGemmTrainBackend>(
     let ma: Vec<u64> = a.row_means.iter().map(|&m| quant_m61(m * adj, sfa)).collect();
     let mb: Vec<u64> = b_proj.row_means.iter().map(|&m| quant_m61(m * adj, sfb)).collect();
     let mc: Vec<u64> = c_proj.row_means.iter().map(|&m| quant_m61(m * adj, sfc)).collect();
-    let mut ya = vec![Sh3::default(); b * na];
-    let mut yb = vec![Sh3::default(); b * nb];
-    let mut yc = vec![Sh3::default(); b * nc];
-    for r in 0..b {
-        for i in 0..na {
-            let nr = ctx.trunc(raw[r * n_tot + i], frot);
-            ya[r * na + i] = ctx.trunc(MpcCtx::mul_pub(nr, ma[i]), sfa);
-        }
-        for i in 0..nb {
-            let nr = ctx.trunc(raw[r * n_tot + na + i], frot);
-            yb[r * nb + i] = ctx.trunc(MpcCtx::mul_pub(nr, mb[i]), sfb);
-        }
-        for i in 0..nc {
-            let nr = ctx.trunc(raw[r * n_tot + na + nb + i], frot);
-            yc[r * nc + i] = ctx.trunc(MpcCtx::mul_pub(nr, mc[i]), sfc);
-        }
-    }
-    Ok((ya, yb, yc))
+    let cols: Vec<(u64, u32)> = ma
+        .iter()
+        .map(|&m| (m, sfa))
+        .chain(mb.iter().map(|&m| (m, sfb)))
+        .chain(mc.iter().map(|&m| (m, sfc)))
+        .collect();
+    let y = renorm_cols_m61(ctx, &raw, frot, &cols);
+    let mut parts = split_cols(&y, &[na, nb, nc]);
+    let yc = parts.pop().unwrap();
+    let yb = parts.pop().unwrap();
+    Ok((parts.pop().unwrap(), yb, yc))
 }
 
 /// Exact transpose backward for stacked `[q | k | v]^T` in ONE public integer GEMM + ONE local Hadamard pullback.
@@ -673,27 +621,9 @@ pub fn stacked_triple_bwd_m61<B: PublicGemmTrainBackend>(
             .collect()
     };
     let (ra, rb, rc) = (mk_r(&a.row_means), mk_r(&b_proj.row_means), mk_r(&c_proj.row_means));
-    let mut g_stack = vec![Sh3::default(); b * n_tot];
-    for r in 0..b {
-        for i in 0..na {
-            g_stack[r * n_tot + i] = match ra[i] {
-                None => dy_a[r * na + i],
-                Some(rq) => ctx.trunc(MpcCtx::mul_pub(dy_a[r * na + i], rq), frac),
-            };
-        }
-        for i in 0..nb {
-            g_stack[r * n_tot + na + i] = match rb[i] {
-                None => dy_b[r * nb + i],
-                Some(rq) => ctx.trunc(MpcCtx::mul_pub(dy_b[r * nb + i], rq), frac),
-            };
-        }
-        for i in 0..nc {
-            g_stack[r * n_tot + na + nb + i] = match rc[i] {
-                None => dy_c[r * nc + i],
-                Some(rq) => ctx.trunc(MpcCtx::mul_pub(dy_c[r * nc + i], rq), frac),
-            };
-        }
-    }
+    let ratios: Vec<Option<u64>> = ra.into_iter().chain(rb).chain(rc).collect();
+    let g_stack =
+        prescale_cols_m61(ctx, &interleave_cols(&[(dy_a, na), (dy_b, nb), (dy_c, nc)], b), &ratios, frac);
     let mut w_stack = Vec::with_capacity(n_tot * k);
     w_stack.extend_from_slice(&a.int_matrix_bwd());
     w_stack.extend_from_slice(&b_proj.int_matrix_bwd());
@@ -707,13 +637,8 @@ pub fn stacked_triple_bwd_m61<B: PublicGemmTrainBackend>(
     let gq = quant_m61(global_c, sf);
     for r in 0..b {
         signed_fwht_sh3(&mut dz[r * k..(r + 1) * k], &a.signs, a.hadamard_block, false);
-        for c in 0..k {
-            let idx = r * k + c;
-            let norm_dz = ctx.trunc(dz[idx], frot);
-            dz[idx] = ctx.trunc(MpcCtx::mul_pub(norm_dz, gq), sf);
-        }
     }
-    Ok(dz)
+    Ok(renorm_cols_m61(ctx, &dz, frot, &[(gq, sf)]))
 }
 
 /// Public dense projection for tiny non-ternary GDN `a_proj` / `b_proj` (`D -> NV`) and `lm_head` (`D -> V`).
@@ -759,32 +684,32 @@ impl PublicDenseProj {
 
     pub fn fwd_m61(&self, x: &[Sh3], b: usize, ctx: &mut MpcCtx, frac: u32) -> Vec<Sh3> {
         let wq: Vec<u64> = self.w.iter().map(|&v| quant_m61(v, frac)).collect();
-        let mut y = vec![Sh3::default(); b * self.rows];
+        let mut acc_all = vec![Sh3::default(); b * self.rows];
         for r in 0..b {
             for i in 0..self.rows {
                 let mut acc = Sh3::default();
                 for c in 0..self.cols {
                     acc = MpcCtx::add(acc, MpcCtx::mul_pub(x[r * self.cols + c], wq[i * self.cols + c]));
                 }
-                y[r * self.rows + i] = ctx.trunc(acc, frac);
+                acc_all[r * self.rows + i] = acc;
             }
         }
-        y
+        ctx.trunc_slice(&acc_all, frac)
     }
 
     pub fn bwd_m61(&self, dy: &[Sh3], b: usize, ctx: &mut MpcCtx, frac: u32) -> Vec<Sh3> {
         let wq: Vec<u64> = self.w.iter().map(|&v| quant_m61(v, frac)).collect();
-        let mut dx = vec![Sh3::default(); b * self.cols];
+        let mut acc_all = vec![Sh3::default(); b * self.cols];
         for r in 0..b {
             for c in 0..self.cols {
                 let mut acc = Sh3::default();
                 for i in 0..self.rows {
                     acc = MpcCtx::add(acc, MpcCtx::mul_pub(dy[r * self.rows + i], wq[i * self.cols + c]));
                 }
-                dx[r * self.cols + c] = ctx.trunc(acc, frac);
+                acc_all[r * self.cols + c] = acc;
             }
         }
-        dx
+        ctx.trunc_slice(&acc_all, frac)
     }
 }
 
@@ -1434,15 +1359,15 @@ impl PublicGemmTrainBackend for SprayedDropletTrainBackend {
         self.last_pub_shift = pub_shift;
 
         // 2. Convert M61 shares (with pub_shift == 0 across all 27B widths!) into 3-party (P31_A, P31_B) shares.
+        // Both CRT limbs come from ONE masked opening per element.
+        let truncated = ctx.trunc_slice(x_sh, pub_shift);
+        let limbs = ctx.convert_m61_to_mod_qs_slice(&truncated, &[P31_A as u64, P31_B as u64]);
         let mut x_a_parties = [vec![0u32; b * k], vec![0u32; b * k], vec![0u32; b * k]];
         let mut x_b_parties = [vec![0u32; b * k], vec![0u32; b * k], vec![0u32; b * k]];
-        for (idx, &sh) in x_sh.iter().enumerate() {
-            let truncated = if pub_shift == 0 { sh } else { ctx.trunc(sh, pub_shift) };
-            let sa = ctx.convert_m61_to_mod_q(truncated, P31_A as u64);
-            let sb = ctx.convert_m61_to_mod_q(truncated, P31_B as u64);
+        for idx in 0..b * k {
             for p in 0..3 {
-                x_a_parties[p][idx] = sa[p] as u32;
-                x_b_parties[p][idx] = sb[p] as u32;
+                x_a_parties[p][idx] = limbs[0][idx][p] as u32;
+                x_b_parties[p][idx] = limbs[1][idx][p] as u32;
             }
         }
 
@@ -1456,17 +1381,15 @@ impl PublicGemmTrainBackend for SprayedDropletTrainBackend {
 
         // 4. Oblivious 2-prime Garner CRT lift back into M61 shares (ZERO open_raw!) and local 2^pub_shift rescale.
         let scale_back = to_m61(1i128 << pub_shift);
-        let mut out = Vec::with_capacity(b * n);
-        for idx in 0..b * n {
-            let y_sh = ctx.convert_crt2_to_m61(
-                [y_a_parties[0][idx] as u64, y_a_parties[1][idx] as u64, y_a_parties[2][idx] as u64],
-                P31_A as u64,
-                [y_b_parties[0][idx] as u64, y_b_parties[1][idx] as u64, y_b_parties[2][idx] as u64],
-                P31_B as u64,
-                INV_P31_A_MOD_P31_B,
-            );
-            out.push(if pub_shift == 0 { y_sh } else { MpcCtx::mul_pub(y_sh, scale_back) });
-        }
+        let ya: Vec<[u64; 3]> = (0..b * n)
+            .map(|i| [y_a_parties[0][i] as u64, y_a_parties[1][i] as u64, y_a_parties[2][i] as u64])
+            .collect();
+        let yb: Vec<[u64; 3]> = (0..b * n)
+            .map(|i| [y_b_parties[0][i] as u64, y_b_parties[1][i] as u64, y_b_parties[2][i] as u64])
+            .collect();
+        let lifted = ctx.convert_crt2_to_m61_slice(&ya, P31_A as u64, &yb, P31_B as u64, INV_P31_A_MOD_P31_B);
+        let out: Vec<Sh3> =
+            lifted.into_iter().map(|y_sh| if pub_shift == 0 { y_sh } else { MpcCtx::mul_pub(y_sh, scale_back) }).collect();
         self.stats.calls += 1;
         self.stats.total_rows += b as u64;
         Ok(out)
@@ -2578,11 +2501,7 @@ impl PublicGemmTrainBackend for SingleKskMultiAStreamTrainBackend {
         self.last_noise_bound = sched.total_noise_bound;
 
         // 2. Truncate M61 shares by public shift and obliviously slice into balanced-radix planes (ZERO open_raw!).
-        let mut x_rem: Vec<Sh3> = if pub_shift == 0 {
-            x_sh.to_vec()
-        } else {
-            x_sh.iter().map(|&sh| ctx.trunc(sh, pub_shift)).collect()
-        };
+        let mut x_rem: Vec<Sh3> = ctx.trunc_slice(x_sh, pub_shift);
 
         let ring_n = self.params.n;
         let total_outputs = b * n;
@@ -2593,21 +2512,17 @@ impl PublicGemmTrainBackend for SingleKskMultiAStreamTrainBackend {
             let x_plane: Vec<Sh3> = if plane_idx + 1 == num_planes {
                 x_rem.clone()
             } else {
-                let mut digits = Vec::with_capacity(x_rem.len());
-                for rem_v in &mut x_rem {
-                    // Exact balanced-radix digit: d = rem - round(rem / 2^plane_bits) * 2^plane_bits
-                    // in [-2^(plane_bits - 1), +2^(plane_bits - 1) - 1], zero rounding error!
-                    let hi = ctx.trunc(*rem_v, plane_bits);
-                    let d = MpcCtx::sub(*rem_v, MpcCtx::mul_pub(hi, base_pub));
-                    *rem_v = hi;
-                    digits.push(d);
-                }
+                // Exact balanced-radix digit: d = rem - round(rem / 2^plane_bits) * 2^plane_bits
+                // in [-2^(plane_bits - 1), +2^(plane_bits - 1) - 1], zero rounding error (one batched truncation)!
+                let hi = ctx.trunc_slice(&x_rem, plane_bits);
+                let digits: Vec<Sh3> =
+                    x_rem.iter().zip(&hi).map(|(&rem, &h)| MpcCtx::sub(rem, MpcCtx::mul_pub(h, base_pub))).collect();
+                x_rem = hi;
                 digits
             };
 
             let mut x_q_shares = [vec![0u64; b * k], vec![0u64; b * k], vec![0u64; b * k]];
-            for (idx, &sh) in x_plane.iter().enumerate() {
-                let sq = ctx.convert_m61_to_mod_q(sh, Q_STREAM);
+            for (idx, sq) in ctx.convert_m61_to_mod_q_slice(&x_plane, Q_STREAM).into_iter().enumerate() {
                 for p in 0..3 {
                     x_q_shares[p][idx] = sq[p];
                 }
@@ -2642,17 +2557,12 @@ impl PublicGemmTrainBackend for SingleKskMultiAStreamTrainBackend {
                     }
                 }
 
-                for i in 0..slot_count {
-                    let z_m61 = ctx.convert_q_stream_to_m61(
-                        [z_shares[0][i], z_shares[1][i], z_shares[2][i]],
-                        Q_STREAM,
-                    );
-                    let y_plane_sh = ctx.trunc(z_m61, delta_bits);
-                    let term = if plane_idx == 0 {
-                        y_plane_sh
-                    } else {
-                        MpcCtx::mul_pub(y_plane_sh, plane_scale)
-                    };
+                let z_q: Vec<[u64; 3]> =
+                    (0..slot_count).map(|i| [z_shares[0][i], z_shares[1][i], z_shares[2][i]]).collect();
+                let z_m61 = ctx.convert_mod_q_to_m61_slice(&z_q, Q_STREAM);
+                let y_plane = ctx.trunc_slice(&z_m61, delta_bits);
+                for (i, &y_plane_sh) in y_plane.iter().enumerate() {
+                    let term = if plane_idx == 0 { y_plane_sh } else { MpcCtx::mul_pub(y_plane_sh, plane_scale) };
                     out[slot_start + i] = MpcCtx::add(out[slot_start + i], term);
                 }
             }
@@ -2672,6 +2582,57 @@ impl PublicGemmTrainBackend for SingleKskMultiAStreamTrainBackend {
     fn stats(&self) -> &PublicBackendStats {
         &self.stats
     }
+}
+
+/// Batched `y[r, c] = trunc(trunc(raw[r, c], frot) * cols[c].0, cols[c].1)` over a row-major tensor whose row
+/// width is `cols.len()` (a single entry broadcasts to every column): two batched truncations in total.
+fn renorm_cols_m61(ctx: &mut MpcCtx, raw: &[Sh3], frot: u32, cols: &[(u64, u32)]) -> Vec<Sh3> {
+    let n = cols.len();
+    let norm = ctx.trunc_slice(raw, frot);
+    let scaled: Vec<Sh3> = norm.iter().enumerate().map(|(i, &v)| MpcCtx::mul_pub(v, cols[i % n].0)).collect();
+    let shifts: Vec<u32> = (0..raw.len()).map(|i| cols[i % n].1).collect();
+    ctx.trunc_mixed_slice(&scaled, &shifts)
+}
+
+/// Batched optional per-column prescale `trunc(dy * rq, frac)` (`None` columns pass through untouched).
+fn prescale_cols_m61(ctx: &mut MpcCtx, dy: &[Sh3], ratios: &[Option<u64>], frac: u32) -> Vec<Sh3> {
+    let n = ratios.len();
+    let pre: Vec<Sh3> = dy
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| match ratios[i % n] {
+            Some(rq) => MpcCtx::mul_pub(v, rq),
+            None => v,
+        })
+        .collect();
+    let shifts: Vec<u32> = (0..dy.len()).map(|i| if ratios[i % n].is_some() { frac } else { 0 }).collect();
+    ctx.trunc_mixed_slice(&pre, &shifts)
+}
+
+/// Interleave per-part row-major tensors `[(t_j, width_j)]` into one `b x sum(width_j)` stacked tensor.
+fn interleave_cols(parts: &[(&[Sh3], usize)], b: usize) -> Vec<Sh3> {
+    let mut out = Vec::with_capacity(b * parts.iter().map(|p| p.1).sum::<usize>());
+    for r in 0..b {
+        for &(t, w) in parts {
+            out.extend_from_slice(&t[r * w..(r + 1) * w]);
+        }
+    }
+    out
+}
+
+/// Split a row-major stacked tensor into its per-part row-major tensors of the given widths.
+fn split_cols(y: &[Sh3], widths: &[usize]) -> Vec<Vec<Sh3>> {
+    let n_tot: usize = widths.iter().sum();
+    let b = y.len() / n_tot;
+    let mut parts: Vec<Vec<Sh3>> = widths.iter().map(|&w| Vec::with_capacity(b * w)).collect();
+    for row in y.chunks(n_tot) {
+        let mut off = 0;
+        for (p, &w) in parts.iter_mut().zip(widths) {
+            p.extend_from_slice(&row[off..off + w]);
+            off += w;
+        }
+    }
+    parts
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -3448,19 +3409,19 @@ impl PackedFountainTrainBackend {
             let shift_bstar = mul_qstream(delta_bfv, 1u64 << (bfv.k_msg - 2));
             let base_pub_m61 = to_m61(1i128 << plane_bits);
 
-            // 6. Oblivious balanced-radix slicing in M61 (pub_shift == 0, ZERO open_raw!).
+            // 6. Oblivious batched balanced-radix slicing in M61 (pub_shift == 0, ZERO open_raw!).
             let mut x_rem = active_x_base_sh;
             for x_plane_idx in 0..num_x_planes {
                 let x_plane_sh: Vec<Sh3> = if x_plane_idx + 1 == num_x_planes {
                     x_rem.clone()
                 } else {
-                    let mut digits = Vec::with_capacity(x_rem.len());
-                    for rem_v in &mut x_rem {
-                        let hi = ctx.trunc(*rem_v, plane_bits);
-                        let d = MpcCtx::sub(*rem_v, MpcCtx::mul_pub(hi, base_pub_m61));
-                        *rem_v = hi;
-                        digits.push(d);
-                    }
+                    let hi = ctx.trunc_slice(&x_rem, plane_bits);
+                    let digits: Vec<Sh3> = x_rem
+                        .iter()
+                        .zip(&hi)
+                        .map(|(&rem, &h)| MpcCtx::sub(rem, MpcCtx::mul_pub(h, base_pub_m61)))
+                        .collect();
+                    x_rem = hi;
                     digits
                 };
 

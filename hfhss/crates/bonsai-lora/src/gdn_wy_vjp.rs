@@ -443,7 +443,7 @@ pub struct GdnVjpOutM61 {
     pub d_b: Vec<Sh3>,
 }
 
-/// Compute `M61` GDN gates `beta`, `alpha`, and `sig_a = sigmoid(a_raw + dt_bias)` during forward.
+/// Compute `M61` GDN gates `beta`, `alpha`, and `sig_a = sigmoid(a_raw + dt_bias)` during forward (batched).
 pub fn gdn_gates_fwd_m61(
     a_raw: &[Sh3],
     b_raw: &[Sh3],
@@ -454,72 +454,95 @@ pub fn gdn_gates_fwd_m61(
     ctx: &mut MpcCtx,
     frac: u32,
 ) -> (Vec<Sh3>, Vec<Sh3>, Vec<Sh3>) {
-    let mut beta = vec![Sh3::default(); b_tok * nv];
-    let mut alpha = vec![Sh3::default(); b_tok * nv];
-    let mut sig_a = vec![Sh3::default(); b_tok * nv];
-    for r in 0..b_tok {
-        for h in 0..nv {
-            let idx = r * nv + h;
-            beta[idx] = ctx.sigmoid_m61(b_raw[idx], frac);
-            let dtb = quant_m61(dt_bias[h], frac);
-            let a_shifted = MpcCtx::add_pub(a_raw[idx], dtb);
-            let sp = ctx.softplus_m61(a_shifted, frac);
-            sig_a[idx] = ctx.sigmoid_m61(a_shifted, frac);
-            let neg_ea = quant_m61(-a_log[h].exp(), frac);
-            let g_val = ctx.trunc(MpcCtx::mul_pub(sp, neg_ea), frac);
-            alpha[idx] = ctx.exp_neg_m61(g_val, frac);
-        }
-    }
+    let n = b_tok * nv;
+    let a_shifted: Vec<Sh3> =
+        (0..n).map(|idx| MpcCtx::add_pub(a_raw[idx], quant_m61(dt_bias[idx % nv], frac))).collect();
+    // sigmoid(b_raw) and sigmoid(a_shifted) share one spline batch.
+    let mut sig_in = b_raw[..n].to_vec();
+    sig_in.extend_from_slice(&a_shifted);
+    let mut beta = ctx.sigmoid_m61_slice(&sig_in, frac);
+    let sig_a = beta.split_off(n);
+    let sp = ctx.softplus_m61_slice(&a_shifted, frac);
+    let scaled: Vec<Sh3> =
+        sp.iter().enumerate().map(|(idx, &v)| MpcCtx::mul_pub(v, quant_m61(-a_log[idx % nv].exp(), frac))).collect();
+    let g_val = ctx.trunc_slice(&scaled, frac);
+    let alpha = ctx.exp_neg_m61_slice(&g_val, frac);
     (beta, alpha, sig_a)
 }
 
-/// Canonical single-step GDN state update in `M61`, shared identically between forward AND intra-chunk
-/// backward recomputation to guarantee `0.000e0` bit-exact `M61` gradient parity!
-#[inline]
+/// Per-lane inputs of one GDN time step, gathered for every `(seq, head)` lane (`lane = seq * nv + head`).
+struct GdnStepInputs {
+    k: Vec<Sh3>,
+    v: Vec<Sh3>,
+    dec: Vec<Sh3>,
+    bt: Vec<Sh3>,
+}
+
+fn gdn_gather_step(k: &[Sh3], v: &[Sh3], alpha: &[Sh3], beta: &[Sh3], g: GdnGeom, t: usize) -> GdnStepInputs {
+    let (key_dim, val_dim, hd, ratio) = (g.key_dim(), g.val_dim(), g.hd, g.ratio());
+    let lanes = g.batch_seqs * g.nv;
+    let mut inp = GdnStepInputs {
+        k: Vec::with_capacity(lanes * hd),
+        v: Vec::with_capacity(lanes * hd),
+        dec: Vec::with_capacity(lanes),
+        bt: Vec::with_capacity(lanes),
+    };
+    for s in 0..g.batch_seqs {
+        let r = s * g.seq_len + t;
+        for h in 0..g.nv {
+            let kh = h / ratio;
+            inp.k.extend_from_slice(&k[r * key_dim + kh * hd..r * key_dim + (kh + 1) * hd]);
+            inp.v.extend_from_slice(&v[r * val_dim + h * hd..r * val_dim + (h + 1) * hd]);
+            inp.dec.push(alpha[r * g.nv + h]);
+            inp.bt.push(beta[r * g.nv + h]);
+        }
+    }
+    inp
+}
+
+/// Canonical batched GDN state update of every `(seq, head)` lane at one time step, shared identically between
+/// forward AND intra-chunk backward recomputation to guarantee `0.000e0` bit-exact `M61` gradient parity.
+/// `st` holds `lanes * hd * hd` states. Returns `(S_tilde = alpha * S, v - S_tilde^T k, delta)`.
 fn gdn_step_m61(
     st: &mut [Sh3],
-    k_h: &[Sh3],
-    v_h: &[Sh3],
-    dec: Sh3,
-    bt: Sh3,
+    inp: &GdnStepInputs,
     hd: usize,
     ctx: &mut MpcCtx,
     frac: u32,
-    out_st_til: Option<&mut [Sh3]>,
-    mut out_v_minus_kv: Option<&mut [Sh3]>,
-    mut out_delta: Option<&mut [Sh3]>,
-) {
-    for idx in 0..hd * hd {
-        st[idx] = ctx.fmul(st[idx], dec, frac);
-    }
-    if let Some(til) = out_st_til {
-        til.copy_from_slice(st);
-    }
-    let mut kv = vec![Sh3::default(); hd];
-    for j in 0..hd {
-        let mut acc = Sh3::default();
-        for i in 0..hd {
-            acc = MpcCtx::add(acc, ctx.mul_raw(st[i * hd + j], k_h[i]));
-        }
-        kv[j] = ctx.trunc(acc, frac);
-    }
-    let mut delta = vec![Sh3::default(); hd];
-    for j in 0..hd {
-        let diff = MpcCtx::sub(v_h[j], kv[j]);
-        delta[j] = ctx.fmul(diff, bt, frac);
-        if let Some(ref mut d_out) = out_delta {
-            d_out[j] = delta[j];
-        }
-        if let Some(ref mut vm_out) = out_v_minus_kv {
-            vm_out[j] = diff;
-        }
-    }
-    for i in 0..hd {
-        let ki = k_h[i];
+) -> (Vec<Sh3>, Vec<Sh3>, Vec<Sh3>) {
+    let lanes = inp.dec.len();
+    let hh = hd * hd;
+    let dec_rep: Vec<Sh3> = (0..lanes * hh).map(|i| inp.dec[i / hh]).collect();
+    let st_til = ctx.fmul_slice(st, &dec_rep, frac);
+    let (mut ax, mut ay) = (Vec::with_capacity(lanes * hh), Vec::with_capacity(lanes * hh));
+    for l in 0..lanes {
         for j in 0..hd {
-            st[i * hd + j] = MpcCtx::add(st[i * hd + j], ctx.fmul(ki, delta[j], frac));
+            for i in 0..hd {
+                ax.push(st_til[l * hh + i * hd + j]);
+                ay.push(inp.k[l * hd + i]);
+            }
         }
     }
+    let prods = ctx.mul_raw_slice(&ax, &ay);
+    let kv_raw: Vec<Sh3> = prods.chunks(hd).map(sum_sh).collect();
+    let kv = ctx.trunc_slice(&kv_raw, frac);
+    let diff: Vec<Sh3> = inp.v.iter().zip(&kv).map(|(&a, &b)| MpcCtx::sub(a, b)).collect();
+    let bt_rep: Vec<Sh3> = (0..lanes * hd).map(|i| inp.bt[i / hd]).collect();
+    let delta = ctx.fmul_slice(&diff, &bt_rep, frac);
+    let (mut kx, mut dy) = (Vec::with_capacity(lanes * hh), Vec::with_capacity(lanes * hh));
+    for l in 0..lanes {
+        for i in 0..hd {
+            for j in 0..hd {
+                kx.push(inp.k[l * hd + i]);
+                dy.push(delta[l * hd + j]);
+            }
+        }
+    }
+    let upd = ctx.fmul_slice(&kx, &dy, frac);
+    for (idx, s) in st.iter_mut().enumerate() {
+        *s = MpcCtx::add(st_til[idx], upd[idx]);
+    }
+    (st_til, diff, delta)
 }
 
 /// `M61` chunked GDN forward recurrence storing ONLY chunk-start states `S_{cW}`.
@@ -536,41 +559,47 @@ pub fn gdn_recurrence_fwd_m61(
 ) -> (Vec<Sh3>, GdnRecurrentCacheM61) {
     let (key_dim, val_dim, hd, ratio) = (g.key_dim(), g.val_dim(), g.hd, g.ratio());
     let n_chunks = g.num_chunks();
+    let hh = hd * hd;
+    let seq_state = g.nv * hh;
     let mut core = vec![Sh3::default(); g.b_tok() * val_dim];
-    let mut s_chunks = vec![vec![vec![Sh3::default(); g.nv * hd * hd]; n_chunks]; g.batch_seqs];
+    let mut s_chunks = vec![vec![vec![Sh3::default(); seq_state]; n_chunks]; g.batch_seqs];
 
-    for s in 0..g.batch_seqs {
-        let mut st = vec![ctx.share_int(0); g.nv * hd * hd];
-        for t in 0..g.seq_len {
-            if t % g.chunk_w == 0 {
-                s_chunks[s][t / g.chunk_w].copy_from_slice(&st);
+    let mut st = Vec::with_capacity(g.batch_seqs * seq_state);
+    for _ in 0..g.batch_seqs {
+        let zero = ctx.share_int(0);
+        st.extend(std::iter::repeat_n(zero, seq_state));
+    }
+    for t in 0..g.seq_len {
+        if t % g.chunk_w == 0 {
+            for s in 0..g.batch_seqs {
+                s_chunks[s][t / g.chunk_w].copy_from_slice(&st[s * seq_state..(s + 1) * seq_state]);
             }
+        }
+        let inp = gdn_gather_step(k, v, alpha, beta, g, t);
+        gdn_step_m61(&mut st, &inp, hd, ctx, frac);
+        // Read-out core[r, h, j] = trunc(sum_i S[i, j] q[r, kh, i]) for every lane at once.
+        let (mut ax, mut ay) = (Vec::with_capacity(st.len()), Vec::with_capacity(st.len()));
+        for s in 0..g.batch_seqs {
             let r = s * g.seq_len + t;
             for h in 0..g.nv {
+                let base_s = (s * g.nv + h) * hh;
                 let kh = h / ratio;
-                let base_s = h * hd * hd;
-                let k_h = &k[r * key_dim + kh * hd..r * key_dim + (kh + 1) * hd];
-                let v_h = &v[r * val_dim + h * hd..r * val_dim + (h + 1) * hd];
-                gdn_step_m61(
-                    &mut st[base_s..base_s + hd * hd],
-                    k_h,
-                    v_h,
-                    alpha[r * g.nv + h],
-                    beta[r * g.nv + h],
-                    hd,
-                    ctx,
-                    frac,
-                    None,
-                    None,
-                    None,
-                );
                 for j in 0..hd {
-                    let mut acc = Sh3::default();
                     for i in 0..hd {
-                        acc = MpcCtx::add(acc, ctx.mul_raw(st[base_s + i * hd + j], q[r * key_dim + kh * hd + i]));
+                        ax.push(st[base_s + i * hd + j]);
+                        ay.push(q[r * key_dim + kh * hd + i]);
                     }
-                    core[r * val_dim + h * hd + j] = ctx.trunc(acc, frac);
                 }
+            }
+        }
+        let prods = ctx.mul_raw_slice(&ax, &ay);
+        let sums: Vec<Sh3> = prods.chunks(hd).map(sum_sh).collect();
+        let out = ctx.trunc_slice(&sums, frac);
+        for s in 0..g.batch_seqs {
+            let r = s * g.seq_len + t;
+            for h in 0..g.nv {
+                let src = (s * g.nv + h) * hd;
+                core[r * val_dim + h * hd..r * val_dim + (h + 1) * hd].copy_from_slice(&out[src..src + hd]);
             }
         }
     }
@@ -585,7 +614,7 @@ pub fn gdn_recurrence_fwd_m61(
     )
 }
 
-/// Division-free, zero-transcendental `M61` chunked GDN reverse-mode VJP:
+/// Division-free, zero-transcendental `M61` chunked GDN reverse-mode VJP, batched over every `(seq, head)` lane:
 /// - `dg_t = <G_tilde_t, S_tilde_t>_F` (`0` division by `alpha_t` even at `alpha_t == 0`);
 /// - Uses forward-cached `sig_a` so `nonlin_evals` during backward is strictly **`0`**;
 /// - Local `0`-round `NV -> NK` (`3:1`) key-head gradient reduction;
@@ -603,6 +632,9 @@ pub fn gdn_recurrence_vjp_m61(
 ) -> GdnVjpOutM61 {
     let (b_tok, key_dim, val_dim, hd, ratio) = (g.b_tok(), g.key_dim(), g.val_dim(), g.hd, g.ratio());
     let n_chunks = g.num_chunks();
+    let hh = hd * hd;
+    let lanes = g.batch_seqs * g.nv;
+    let seq_state = g.nv * hh;
     let one_sh = MpcCtx::pub_const(to_m61(1i128 << frac));
     let neg_ea_q: Vec<u64> = a_log.iter().map(|&al| quant_m61(-al.exp(), frac)).collect();
 
@@ -612,124 +644,217 @@ pub fn gdn_recurrence_vjp_m61(
     let mut d_a = vec![Sh3::default(); b_tok * g.nv];
     let mut d_b = vec![Sh3::default(); b_tok * g.nv];
 
-    for s in 0..g.batch_seqs {
-        let mut g_state = vec![ctx.share_int(0); g.nv * hd * hd];
-        for ch_idx in (0..n_chunks).rev() {
-            let t_start = ch_idx * g.chunk_w;
-            let len = (g.seq_len - t_start).min(g.chunk_w);
-            let mut st_til = vec![vec![Sh3::default(); g.nv * hd * hd]; len];
-            let mut st_cur = vec![vec![Sh3::default(); g.nv * hd * hd]; len];
-            let mut v_minus_kv = vec![vec![Sh3::default(); val_dim]; len];
-            let mut delta_buf = vec![vec![Sh3::default(); val_dim]; len];
-            let mut st = cache.s_chunks[s][ch_idx].clone();
+    let mut g_state = Vec::with_capacity(lanes * hh);
+    for _ in 0..g.batch_seqs {
+        let zero = ctx.share_int(0);
+        g_state.extend(std::iter::repeat_n(zero, seq_state));
+    }
+    // Lane geometry: (seq, head, kv_head, base of the lane state).
+    let lane_geo: Vec<(usize, usize, usize, usize)> = (0..lanes).map(|l| (l / g.nv, l % g.nv, (l % g.nv) / ratio, l * hh)).collect();
 
-            for off in 0..len {
-                let t = t_start + off;
-                let r = s * g.seq_len + t;
-                for h in 0..g.nv {
-                    let kh = h / ratio;
-                    let base_s = h * hd * hd;
-                    let k_h = &k[r * key_dim + kh * hd..r * key_dim + (kh + 1) * hd];
-                    let v_h = &v[r * val_dim + h * hd..r * val_dim + (h + 1) * hd];
-                    gdn_step_m61(
-                        &mut st[base_s..base_s + hd * hd],
-                        k_h,
-                        v_h,
-                        cache.alpha[r * g.nv + h],
-                        cache.beta[r * g.nv + h],
-                        hd,
-                        ctx,
-                        frac,
-                        Some(&mut st_til[off][base_s..base_s + hd * hd]),
-                        Some(&mut v_minus_kv[off][h * hd..(h + 1) * hd]),
-                        Some(&mut delta_buf[off][h * hd..(h + 1) * hd]),
-                    );
-                    st_cur[off][base_s..base_s + hd * hd].copy_from_slice(&st[base_s..base_s + hd * hd]);
+    for ch_idx in (0..n_chunks).rev() {
+        let t_start = ch_idx * g.chunk_w;
+        let len = (g.seq_len - t_start).min(g.chunk_w);
+        let mut st: Vec<Sh3> = Vec::with_capacity(lanes * hh);
+        for s in 0..g.batch_seqs {
+            st.extend_from_slice(&cache.s_chunks[s][ch_idx]);
+        }
+        let mut st_til = Vec::with_capacity(len);
+        let mut st_cur = Vec::with_capacity(len);
+        let mut v_minus_kv = Vec::with_capacity(len);
+        let mut delta_buf = Vec::with_capacity(len);
+        for off in 0..len {
+            let inp = gdn_gather_step(k, v, &cache.alpha, &cache.beta, g, t_start + off);
+            let (til, vmk, dl) = gdn_step_m61(&mut st, &inp, hd, ctx, frac);
+            st_til.push(til);
+            v_minus_kv.push(vmk);
+            delta_buf.push(dl);
+            st_cur.push(st.clone());
+        }
+
+        for off in (0..len).rev() {
+            let t = t_start + off;
+            let tok = |s: usize| s * g.seq_len + t;
+            let do_at = |l: usize, j: usize| {
+                let (s, h, _, _) = lane_geo[l];
+                d_core[tok(s) * val_dim + h * hd + j]
+            };
+            let q_at = |l: usize, i: usize| {
+                let (s, _, kh, _) = lane_geo[l];
+                q[tok(s) * key_dim + kh * hd + i]
+            };
+            let k_at = |l: usize, i: usize| {
+                let (s, _, kh, _) = lane_geo[l];
+                k[tok(s) * key_dim + kh * hd + i]
+            };
+
+            // 1. G_t += trunc(q_t do_t^T); dq_t^(kh) += trunc(S_t do_t) (local 3:1 reduction).
+            let (mut mx, mut my) = (Vec::with_capacity(2 * lanes * hh), Vec::with_capacity(2 * lanes * hh));
+            for l in 0..lanes {
+                for i in 0..hd {
+                    for j in 0..hd {
+                        mx.push(q_at(l, i));
+                        my.push(do_at(l, j));
+                    }
+                }
+            }
+            for l in 0..lanes {
+                let base = lane_geo[l].3;
+                for i in 0..hd {
+                    for j in 0..hd {
+                        mx.push(st_cur[off][base + i * hd + j]);
+                        my.push(do_at(l, j));
+                    }
+                }
+            }
+            let prods = ctx.mul_raw_slice(&mx, &my);
+            let mut pre = prods[..lanes * hh].to_vec();
+            pre.extend(prods[lanes * hh..].chunks(hd).map(sum_sh));
+            let tr = ctx.trunc_slice(&pre, frac);
+            for (gs, &v) in g_state.iter_mut().zip(&tr[..lanes * hh]) {
+                *gs = MpcCtx::add(*gs, v);
+            }
+            for l in 0..lanes {
+                let (s, _, kh, _) = lane_geo[l];
+                for i in 0..hd {
+                    let idx = tok(s) * key_dim + kh * hd + i;
+                    d_q[idx] = MpcCtx::add(d_q[idx], tr[lanes * hh + l * hd + i]);
                 }
             }
 
-            for off in (0..len).rev() {
-                let t = t_start + off;
-                let r = s * g.seq_len + t;
-                for h in 0..g.nv {
-                    let kh = h / ratio;
-                    let base_s = h * hd * hd;
-                    // 1. G_t += q_t do_t^T; dq_t^(kh) += S_t do_t (local 3:1 reduction)
+            // 2. d_delta = trunc(G_t^T k_t); dk_h = trunc(G_t delta_t): one Beaver batch + one truncation.
+            let (mut mx, mut my) = (Vec::with_capacity(2 * lanes * hh), Vec::with_capacity(2 * lanes * hh));
+            for l in 0..lanes {
+                let base = lane_geo[l].3;
+                for j in 0..hd {
                     for i in 0..hd {
-                        let qi = q[r * key_dim + kh * hd + i];
-                        let mut acc_dq = Sh3::default();
-                        for j in 0..hd {
-                            let doj = d_core[r * val_dim + h * hd + j];
-                            g_state[base_s + i * hd + j] =
-                                MpcCtx::add(g_state[base_s + i * hd + j], ctx.fmul(qi, doj, frac));
-                            acc_dq = MpcCtx::add(acc_dq, ctx.mul_raw(st_cur[off][base_s + i * hd + j], doj));
-                        }
-                        d_q[r * key_dim + kh * hd + i] =
-                            MpcCtx::add(d_q[r * key_dim + kh * hd + i], ctx.trunc(acc_dq, frac));
+                        mx.push(g_state[base + i * hd + j]);
+                        my.push(k_at(l, i));
                     }
-                    // 2. d_delta = G_t^T k_t; dk_h = G_t delta_t
-                    let mut d_delta = vec![Sh3::default(); hd];
-                    for j in 0..hd {
-                        let mut acc = Sh3::default();
-                        for i in 0..hd {
-                            acc = MpcCtx::add(
-                                acc,
-                                ctx.mul_raw(g_state[base_s + i * hd + j], k[r * key_dim + kh * hd + i]),
-                            );
-                        }
-                        d_delta[j] = ctx.trunc(acc, frac);
-                    }
-                    let mut dk_h = vec![Sh3::default(); hd];
-                    for i in 0..hd {
-                        let mut acc = Sh3::default();
-                        for j in 0..hd {
-                            acc = MpcCtx::add(
-                                acc,
-                                ctx.mul_raw(g_state[base_s + i * hd + j], delta_buf[off][h * hd + j]),
-                            );
-                        }
-                        dk_h[i] = ctx.trunc(acc, frac);
-                    }
-                    // 3. d_beta, dv, db
-                    let bt = cache.beta[r * g.nv + h];
-                    let mut d_bt = Sh3::default();
-                    let mut dv_h = vec![Sh3::default(); hd];
-                    for j in 0..hd {
-                        d_bt = MpcCtx::add(d_bt, ctx.mul_raw(d_delta[j], v_minus_kv[off][h * hd + j]));
-                        dv_h[j] = ctx.fmul(bt, d_delta[j], frac);
-                        d_v[r * val_dim + h * hd + j] = dv_h[j];
-                    }
-                    let d_bt_t = ctx.trunc(d_bt, frac);
-                    let one_m_b = MpcCtx::sub(one_sh, bt);
-                    let bt_omb = ctx.fmul(bt, one_m_b, frac);
-                    d_b[r * g.nv + h] = ctx.fmul(d_bt_t, bt_omb, frac);
-
-                    // 4. dk_h -= S_tilde_t dv_h; G_tilde_t = G_t - k_t dv_h^T
-                    //    dg_t = <G_tilde_t, S_tilde_t>_F (ZERO division by alpha_t!); G_next <- alpha_t G_tilde_t
-                    //    Truncate dg_row per row i (128 elements) before summing across 128 rows so 27B hd = 128
-                    //    cuts accumulator headroom demand by 7 bits and never overflows 2^58!
-                    let dec = cache.alpha[r * g.nv + h];
-                    let mut dg_t = Sh3::default();
-                    for i in 0..hd {
-                        let ki = k[r * key_dim + kh * hd + i];
-                        let mut sub_k = Sh3::default();
-                        let mut dg_row = Sh3::default();
-                        for j in 0..hd {
-                            let st_ij = st_til[off][base_s + i * hd + j];
-                            sub_k = MpcCtx::add(sub_k, ctx.mul_raw(st_ij, dv_h[j]));
-                            let gt_ij = MpcCtx::sub(g_state[base_s + i * hd + j], ctx.fmul(ki, dv_h[j], frac));
-                            dg_row = MpcCtx::add(dg_row, ctx.mul_raw(gt_ij, st_ij));
-                            g_state[base_s + i * hd + j] = ctx.fmul(gt_ij, dec, frac);
-                        }
-                        dg_t = MpcCtx::add(dg_t, ctx.trunc(dg_row, frac));
-                        let dk_tot = MpcCtx::sub(dk_h[i], ctx.trunc(sub_k, frac));
-                        d_k[r * key_dim + kh * hd + i] = MpcCtx::add(d_k[r * key_dim + kh * hd + i], dk_tot);
-                    }
-                    let sa_dg = ctx.fmul(cache.sig_a[r * g.nv + h], dg_t, frac);
-                    d_a[r * g.nv + h] = ctx.trunc(MpcCtx::mul_pub(sa_dg, neg_ea_q[h]), frac);
                 }
+            }
+            for l in 0..lanes {
+                let base = lane_geo[l].3;
+                for i in 0..hd {
+                    for j in 0..hd {
+                        mx.push(g_state[base + i * hd + j]);
+                        my.push(delta_buf[off][l * hd + j]);
+                    }
+                }
+            }
+            let prods = ctx.mul_raw_slice(&mx, &my);
+            let sums: Vec<Sh3> = prods.chunks(hd).map(sum_sh).collect();
+            let tr = ctx.trunc_slice(&sums, frac);
+            let (d_delta, dk_h) = tr.split_at(lanes * hd);
+
+            // 3. d_beta (raw dot), dv = trunc(beta * d_delta), beta * (1 - beta): one batch.
+            let (mut mx, mut my) = (Vec::with_capacity(2 * lanes * hd + lanes), Vec::with_capacity(2 * lanes * hd + lanes));
+            mx.extend_from_slice(d_delta);
+            my.extend_from_slice(&v_minus_kv[off]);
+            for l in 0..lanes {
+                let (s, h, _, _) = lane_geo[l];
+                let bt = cache.beta[tok(s) * g.nv + h];
+                for j in 0..hd {
+                    mx.push(bt);
+                    my.push(d_delta[l * hd + j]);
+                }
+            }
+            for l in 0..lanes {
+                let (s, h, _, _) = lane_geo[l];
+                let bt = cache.beta[tok(s) * g.nv + h];
+                mx.push(bt);
+                my.push(MpcCtx::sub(one_sh, bt));
+            }
+            let prods = ctx.mul_raw_slice(&mx, &my);
+            let mut pre: Vec<Sh3> = prods[..lanes * hd].chunks(hd).map(sum_sh).collect();
+            pre.extend_from_slice(&prods[lanes * hd..]);
+            let tr = ctx.trunc_slice(&pre, frac);
+            let d_bt_t = &tr[..lanes];
+            let dv_h = &tr[lanes..lanes + lanes * hd];
+            let bt_omb = &tr[lanes + lanes * hd..];
+            for l in 0..lanes {
+                let (s, h, _, _) = lane_geo[l];
+                let dst = tok(s) * val_dim + h * hd;
+                d_v[dst..dst + hd].copy_from_slice(&dv_h[l * hd..(l + 1) * hd]);
+            }
+
+            // 4. dk_h -= S_tilde_t dv_h; G_tilde_t = G_t - k_t dv_h^T; dg_t = <G_tilde_t, S_tilde_t>_F (row-truncated so
+            //    27B hd = 128 never overflows 2^58, ZERO division by alpha_t); G_next <- alpha_t G_tilde_t.
+            let (mut mx, mut my) = (Vec::with_capacity(2 * lanes * hh), Vec::with_capacity(2 * lanes * hh));
+            for l in 0..lanes {
+                let base = lane_geo[l].3;
+                for i in 0..hd {
+                    for j in 0..hd {
+                        mx.push(k_at(l, i));
+                        my.push(dv_h[l * hd + j]);
+                    }
+                }
+                for i in 0..hd {
+                    for j in 0..hd {
+                        mx.push(st_til[off][base + i * hd + j]);
+                        my.push(dv_h[l * hd + j]);
+                    }
+                }
+            }
+            let prods = ctx.mul_raw_slice(&mx, &my);
+            let mut pre = Vec::with_capacity(lanes * (hh + hd));
+            for l in 0..lanes {
+                pre.extend_from_slice(&prods[2 * l * hh..2 * l * hh + hh]);
+            }
+            for l in 0..lanes {
+                pre.extend(prods[2 * l * hh + hh..2 * (l + 1) * hh].chunks(hd).map(sum_sh));
+            }
+            let tr = ctx.trunc_slice(&pre, frac);
+            let (kdv, sub_k) = tr.split_at(lanes * hh);
+            let gt: Vec<Sh3> = g_state.iter().zip(kdv).map(|(&gs, &v)| MpcCtx::sub(gs, v)).collect();
+            let (mut mx, mut my) = (Vec::with_capacity(2 * lanes * hh), Vec::with_capacity(2 * lanes * hh));
+            mx.extend_from_slice(&gt);
+            my.extend_from_slice(&st_til[off]);
+            for l in 0..lanes {
+                let (s, h, _, _) = lane_geo[l];
+                let dec = cache.alpha[tok(s) * g.nv + h];
+                mx.extend_from_slice(&gt[l * hh..(l + 1) * hh]);
+                my.extend(std::iter::repeat_n(dec, hh));
+            }
+            let prods = ctx.mul_raw_slice(&mx, &my);
+            let mut pre: Vec<Sh3> = prods[..lanes * hh].chunks(hd).map(sum_sh).collect();
+            pre.extend_from_slice(&prods[lanes * hh..]);
+            let tr = ctx.trunc_slice(&pre, frac);
+            let dg_rows = &tr[..lanes * hd];
+            g_state.copy_from_slice(&tr[lanes * hd..]);
+            let dg_t: Vec<Sh3> = dg_rows.chunks(hd).map(sum_sh).collect();
+            for l in 0..lanes {
+                let (s, _, kh, _) = lane_geo[l];
+                for i in 0..hd {
+                    let idx = tok(s) * key_dim + kh * hd + i;
+                    let dk_tot = MpcCtx::sub(dk_h[l * hd + i], sub_k[l * hd + i]);
+                    d_k[idx] = MpcCtx::add(d_k[idx], dk_tot);
+                }
+            }
+
+            // 5. d_b = trunc(d_bt * beta (1 - beta)) and sig_a * dg share one batch; d_a = trunc(. * -e^A).
+            let mut fx = d_bt_t.to_vec();
+            let mut fy = bt_omb.to_vec();
+            for l in 0..lanes {
+                let (s, h, _, _) = lane_geo[l];
+                fx.push(cache.sig_a[tok(s) * g.nv + h]);
+                fy.push(dg_t[l]);
+            }
+            let f = ctx.fmul_slice(&fx, &fy, frac);
+            let scaled: Vec<Sh3> =
+                (0..lanes).map(|l| MpcCtx::mul_pub(f[lanes + l], neg_ea_q[lane_geo[l].1])).collect();
+            let da = ctx.trunc_slice(&scaled, frac);
+            for l in 0..lanes {
+                let (s, h, _, _) = lane_geo[l];
+                d_b[tok(s) * g.nv + h] = f[l];
+                d_a[tok(s) * g.nv + h] = da[l];
             }
         }
     }
     GdnVjpOutM61 { d_q, d_k, d_v, d_a, d_b }
+}
+
+/// Sum of shares (local).
+fn sum_sh(xs: &[Sh3]) -> Sh3 {
+    xs.iter().fold(Sh3::default(), |a, &v| MpcCtx::add(a, v))
 }

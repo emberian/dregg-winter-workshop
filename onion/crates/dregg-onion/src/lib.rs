@@ -14,6 +14,10 @@
 //!   Fisher-Yates cohort batch shuffle (`B ∈ {32, 64, 128}`), cover-frame injection on tamper or idle
 //!   slots (`0` drop-timing oracle), sticky-cohort churn guard (`c ≤ 0.05`), and live 3-relay TCP
 //!   conveyor transport.
+//! - [`coded`] (**`DRGCODE1`**): Zero-retry `k`-of-`n` systematic Cauchy Reed-Solomon (`GF(2^8)`)
+//!   striping of one payload across `n = k + m` relay-disjoint circuits in a single tick, with a
+//!   per-shard `ChaCha20-Poly1305` tag so drops, mid-path tampering and exit rewrites all become
+//!   erasures; any `k` authentic shards reconstruct.
 //! - [`stamps`] (**`DRGSTMP1`**): Relay-bound pre-blinded bandwidth stamps
 //!   (`"DRGSTMP1/BLIND_BANDWIDTH_STAMP/v1" || epoch_le8 || relay_id_le4 || tier_u8 || nonce_32`),
 //!   pure-Rust zero-unsafe CIOS Montgomery Blind RSA-2048 (`e = 65537`, `288 B`, ROS-immune),
@@ -22,6 +26,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod coded;
 pub mod conveyor;
 pub mod hornet;
 pub mod stamps;

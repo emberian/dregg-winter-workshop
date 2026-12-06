@@ -36,8 +36,9 @@ pub use lora_optic::{
     MaskedAdapterPair,
 };
 pub use m61::{
-    m61_add, m61_dot, m61_inv, m61_mul, m61_reduce128, m61_sub, DetRng, MaskedMatrix, MpcCtx, MpcStats, PartyState,
-    PrecisionContract, Sh3, DEFAULT_FRAC_ACT, DEFAULT_FRAC_MASTER, DEFAULT_LOSS_SCALE_SHIFT, M61, SIGNED_OFFSET,
+    m61_add, m61_dot, m61_inv, m61_mul, m61_reduce128, m61_sub, BitVecSh3, DetRng, MaskedMatrix, MpcCtx, MpcStats,
+    PartyState, PrecisionContract, Sh3, DEFAULT_FRAC_ACT, DEFAULT_FRAC_MASTER, DEFAULT_LOSS_SCALE_SHIFT, M61,
+    SIGNED_OFFSET,
 };
 pub use optim::{
     AdapterGradF64, AdapterGradM61, AdamWOracleF64, M61LoraOptimizer, M61OptimizerConfig,
@@ -1714,5 +1715,123 @@ mod tests {
             pf_backend.audit.fused_hadamard_fwd_calls,
             pf_backend.audit.multi_plane_calls,
         );
+    }
+
+    // -----------------------------------------------------------------------------------------------------
+    // Test 13: Packed Kogge-Stone Primitives — Exactness vs Plaintext, Exact Per-Batch Round/Byte Accounting,
+    //          Width-Independent Round Depth, and the 1-Round Unbiased Probabilistic Truncation
+    // -----------------------------------------------------------------------------------------------------
+    #[test]
+    fn packed_kogge_stone_batched_rounds_exactness_and_1round_trunc() {
+        let mut ctx = MpcCtx::new(0x6B5_0061, 18);
+        let mut rng = DetRng::new(0x6B5_0062);
+        let n = 1000usize;
+        let vals: Vec<i64> = (0..n)
+            .map(|i| {
+                let bits = 1 + (rng.next_u64() % 57) as u32;
+                let v = (rng.next_u64() >> (64 - bits)) as i64;
+                if i % 2 == 0 { v } else { -v }
+            })
+            .collect();
+        let sh: Vec<Sh3> = vals.iter().map(|&v| ctx.share_int(v as i128)).collect();
+
+        // 1. Exact batched truncation: 9 rounds and 202 B/element/party for the WHOLE batch.
+        for &shift in &[1u32, 18, 30, 56] {
+            let before = ctx.stats.clone();
+            let tr = ctx.trunc_slice(&sh, shift);
+            let d = ctx.stats.delta_since(&before);
+            assert_eq!(d.rounds, 9, "trunc_slice must cost 9 rounds regardless of batch size");
+            assert_eq!(d.comm_bytes_per_party, 202 * n as u64);
+            assert_eq!(d.bin_and_words, 12 * n as u64);
+            for (i, &t) in tr.iter().enumerate() {
+                let want = ((vals[i] as i128 + (1i128 << (shift - 1))).div_euclid(1i128 << shift)) as i64;
+                assert_eq!(ctx.open_raw(t), want, "trunc_slice x={} shift={shift}", vals[i]);
+            }
+        }
+
+        // 2. Batched signed decomposition (9 rounds) and comparisons/max (9/10 rounds) vs plaintext.
+        let before = ctx.stats.clone();
+        let bits = ctx.bit_decompose_slice(&sh[..64], SIGNED_OFFSET, 59);
+        assert_eq!(ctx.stats.delta_since(&before).rounds, 9);
+        for (e, &v) in vals[..64].iter().enumerate() {
+            let x_off = (v as i128 + SIGNED_OFFSET as i128) as u64;
+            for k in 0..59 {
+                assert_eq!(ctx.open_raw(bits[e * 59 + k]), ((x_off >> k) & 1) as i64);
+            }
+        }
+        let small: Vec<i64> = vals.iter().map(|&v| v >> 2).collect();
+        let a: Vec<Sh3> = small[..n / 2].iter().map(|&v| ctx.share_int(v as i128)).collect();
+        let b: Vec<Sh3> = small[n / 2..].iter().map(|&v| ctx.share_int(v as i128)).collect();
+        let before = ctx.stats.clone();
+        let mx = ctx.max_m61_slice(&a, &b);
+        assert_eq!(ctx.stats.delta_since(&before).rounds, 10);
+        for i in 0..n / 2 {
+            assert_eq!(ctx.open_raw(mx[i]), small[i].max(small[n / 2 + i]));
+        }
+        // Ragged row maxima: ceil(log2(max_len)) batched max levels for ALL rows together.
+        let row_lens = [1usize, 2, 3, 7, 64, 100, 300, 23];
+        let flat: Vec<Sh3> = small[..row_lens.iter().sum::<usize>()].iter().map(|&v| ctx.share_int(v as i128)).collect();
+        let before = ctx.stats.clone();
+        let row_mx = ctx.max_rows_m61(&flat, &row_lens);
+        assert_eq!(ctx.stats.delta_since(&before).rounds, 10 * 9, "300-wide rows need 9 tournament levels");
+        let mut off = 0;
+        for (r, &len) in row_lens.iter().enumerate() {
+            let want = small[off..off + len].iter().copied().max().unwrap();
+            assert_eq!(ctx.open_raw(row_mx[r]), want);
+            off += len;
+        }
+        assert_eq!(ctx.audit_overflow_count(), 0);
+
+        // 3. 1-round probabilistic truncation: ONE round, 8 B/element, |x_hat - x/2^s| < 2, unbiased mean.
+        let x = (7i64 << 16) - 12345; // x / 2^18 = 1.70...
+        let reps = 20_000usize;
+        let xs = vec![ctx.share_int(x as i128); reps];
+        let before = ctx.stats.clone();
+        let t1 = ctx.trunc_1round_slice(&xs, 18);
+        let d = ctx.stats.delta_since(&before);
+        assert_eq!((d.rounds, d.comm_bytes_per_party, d.beaver_mults), (1, 8 * reps as u64, 0));
+        let exact = x as f64 / (1u64 << 18) as f64;
+        let mean = t1.iter().map(|&s| ctx.open_raw(s) as f64).sum::<f64>() / reps as f64;
+        for &s in &t1 {
+            assert!((ctx.open_raw(s) as f64 - exact).abs() < 2.0);
+        }
+        assert!((mean - exact).abs() < 0.02, "1-round trunc mean {mean} vs exact {exact}");
+        let neg = ctx.share_int(-(x as i128));
+        let tn_sh = ctx.trunc_1round_slice(&[neg], 18)[0];
+        let tn = ctx.open_raw(tn_sh);
+        assert!(tn == -2 || tn == -1 || tn == 0, "negative 1-round trunc {tn}");
+
+        // 4. Unsigned Z_q -> M61 lift: 1 opening + ceil(log2(32)) = 5 Kogge-Stone + 1 B2A = 7 rounds per batch.
+        let q = (1u64 << 31) - 1;
+        let us: Vec<[u64; 3]> = (0..256)
+            .map(|_| {
+                let u = rng.below(q);
+                let s0 = rng.below(q);
+                let s1 = rng.below(q);
+                [s0, s1, (u + 2 * q - s0 - s1) % q]
+            })
+            .collect();
+        let before = ctx.stats.clone();
+        let lifted = ctx.convert_unsigned_mod_q_to_m61_slice(&us, q);
+        assert_eq!(ctx.stats.delta_since(&before).rounds, 7);
+        for (u, &l) in us.iter().zip(&lifted) {
+            assert_eq!(ctx.open_u64(l), (u[0] + u[1] + u[2]) % q);
+        }
+
+        // 5. Round depth of a batched layer is independent of its width (D = 320 vs 27B D = 5120, both 5 * 2^k).
+        let rounds_for = |d: usize| -> u64 {
+            let mut c = MpcCtx::new(0x5120, 18);
+            let mut r = DetRng::new(d as u64);
+            let w: Vec<f64> = (0..d).map(|i| 0.8 + 0.4 * ((i % 17) as f64 / 16.0)).collect();
+            let x: Vec<Sh3> = (0..2 * d).map(|_| c.share_f64(r.normal_f64(), 18)).collect();
+            let before = c.stats.rounds;
+            let _ = rmsnorm_fwd_m61(&x, &w, 2, d, 1e-5, &mut c, 18);
+            assert_eq!(c.audit_overflow_count(), 0);
+            c.stats.rounds - before
+        };
+        let (r320, r5120) = (rounds_for(320), rounds_for(5120));
+        assert_eq!(r320, r5120, "RMSNorm round depth must not grow with width");
+        assert!(r5120 < 260, "RMSNorm forward rounds {r5120}");
+        println!("[T13 Packed] trunc 9 rounds/202 B, decomp 9, max 10, 1-round trunc mean {mean:.4} vs {exact:.4}, RMSNorm fwd {r5120} rounds at D=320 and D=5120");
     }
 }
