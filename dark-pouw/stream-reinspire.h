@@ -5,7 +5,7 @@
 // The query is native mod STREAM_Q (no modulus switch), so the answer is b* alone and
 //   b* = B W + H'(W) vec(ksk)   (mod q)
 // is linear in everything the client sent (the Rust DirectStreamSketch relation). The client settles it with its own
-// secret probes (stream_sketch) before it reads s. Unlike the Rust module, no Merkle root over Y is sent. A and the exact products are over STREAM_Q ~ 2^54 and the auxiliary NTT prime ZC_Q_RLWE.
+// secret probes (stream_sketch) before it reads s. Unlike the Rust module, no Merkle root over Y is sent. A and the exact products are over STREAM_Q ~ 2^58 and the auxiliary NTT prime ZC_Q_RLWE.
 //
 // The server work splits into a public part (mask polynomials and the two Horner chains, from (seed, W) alone) and a
 // per-row part that only reads the uploaded key, so H' vec(ksk) can be computed before the query arrives.
@@ -22,19 +22,20 @@
 
 namespace dpw {
 
-constexpr uint64_t STREAM_Q = STREAM_Q_CONST;              // largest prime < 2^54 with q = 1 mod 16384
+constexpr uint64_t STREAM_Q = STREAM_Q_CONST;              // 58-bit Delta-aligned Proth prime: 2^58 - 9 * 2^28 + 1
 constexpr int STREAM_Q_BITS = STREAM_Q_BITS_CONST;
+constexpr uint64_t STREAM_Q_FOLD = STREAM_Q_FOLD_CONST;    // 2^58 - STREAM_Q = 9 * 2^28 - 1
 constexpr int STREAM_ETA = STREAM_CBD_ETA_CONST;           // centered binomial errors, variance 10
 constexpr double STREAM_FAIL_LOG2_MAX = STREAM_FAIL_LOG2_MAX_CONST;
 constexpr int STREAM_SKETCH_TAU = STREAM_SKETCH_TAU_CONST;
 constexpr uint64_t STREAM_SAMPLE_CAP = 1ull << 24;         // LWE samples of one secret
 
 struct stream_params {
-    int n = 0, z_bits = 14, ell = 4;
+    int n = 0, z_bits = STREAM_DEFAULT_Z_BITS, ell = STREAM_DEFAULT_ELL;
     bool production = false;
-    static stream_params everyday80() { return {2048, 14, 4, true}; }
-    static stream_params standard128() { return {4096, 14, 4, true}; }
-    static stream_params insecure_test(int n) { return {n, 14, 4, false}; }
+    static stream_params everyday80() { return {STREAM_EVERYDAY80_N, STREAM_DEFAULT_Z_BITS, STREAM_DEFAULT_ELL, true}; }
+    static stream_params standard128() { return {STREAM_STANDARD128_N, STREAM_DEFAULT_Z_BITS, STREAM_DEFAULT_ELL, true}; }
+    static stream_params insecure_test(int n) { return {n, STREAM_DEFAULT_Z_BITS, STREAM_DEFAULT_ELL, false}; }
     bool valid() const;
     int blocks(int64_t n_cols) const { return (int) ((n_cols + n - 1) / n); }
     size_t upload_bytes_per_row() const { return ((size_t) ell * n * STREAM_Q_BITS + 7) / 8; }

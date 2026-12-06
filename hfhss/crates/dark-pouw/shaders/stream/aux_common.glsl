@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 // Shared definitions of the stream/*.comp kernels: arithmetic over the 61-bit auxiliary prime P_AUX, the
-// 54-bit ciphertext prime Q_STREAM, and one workgroup-resident cyclic NTT of length N.
+// 58-bit ciphertext prime Q_STREAM, and one workgroup-resident cyclic NTT of length N.
 //
 // Compile-time: N (ring degree) and LOGN = log2 N. WG = 256 invocations; invocation t owns the elements
 // t + WG q (q < EPC) of every length-N vector it touches.
@@ -49,6 +49,7 @@ int64_t cen_aux(uint64_t v) { return v > (P >> 1) ? int64_t(v) - int64_t(P) : in
 // Cyclic transform of the data placed in `sh` in bit-reversed order: out[j] = sum_i a[i] w^(ij) with
 // w = psi^2 (forward) or w = psi^-2 (inverse; no 1/N scale). Natural order in `sh` on return, after a barrier.
 void cyc(bool inv, uint t) {
+    memoryBarrierShared();
     barrier();
     [[dont_unroll]] for (uint s = 0u; s < LOGN; ++s) {
         uint half_len = 1u << s;
@@ -67,6 +68,7 @@ void cyc(bool inv, uint t) {
                 sh[x + half_len] = submod(u, v, P);
             }
         }
+        memoryBarrierShared();
         barrier();
     }
 }

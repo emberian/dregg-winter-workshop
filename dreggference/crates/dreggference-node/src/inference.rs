@@ -23,7 +23,7 @@ use dark_pouw::stream_reinspire::{
     pack_bits, unpack_bits, DirectStreamSketch, KskUpload, PrestagedMask, ScanRecord, SketchBundle,
     StreamError, StreamLayerParams, StreamMaskPublic, StreamParams, StreamPending, StreamQuery,
     StreamReinsPireProfile, StreamReject, StreamResponse, StreamServerLayer, StreamSession,
-    Q_STREAM,
+    Q_STREAM, STREAM_Q_BITS,
 };
 use dark_pouw::xof::{ds as pouw_ds, Digest, SeedSource, Ts};
 use dreggference_wire::channel::{
@@ -935,16 +935,16 @@ pub fn stream_mask_digest(
     h.digest()
 }
 
-/// Wire bytes of a stream query: the centered residues mod `Q_STREAM`, 54 bits each, row-major.
+/// Wire bytes of a stream query: the centered residues mod `Q_STREAM`, `STREAM_Q_BITS` (58) bits each, row-major.
 pub fn stream_query_bytes(query: &StreamQuery) -> Vec<u8> {
     let residues: Vec<u64> = query.b.iter().map(|&v| v.rem_euclid(Q_STREAM as i64) as u64).collect();
-    pack_bits(&residues, 54)
+    pack_bits(&residues, STREAM_Q_BITS)
 }
 
 /// Inverse of [`stream_query_bytes`]: `None` unless `bytes` is exactly the canonical packing of
 /// `rows * k` residues.
 pub fn stream_query_from_bytes(layer: u64, rows: usize, k: usize, bytes: &[u8]) -> Option<StreamQuery> {
-    let residues = unpack_bits(bytes, 54, rows.checked_mul(k)?)?;
+    let residues = unpack_bits(bytes, STREAM_Q_BITS, rows.checked_mul(k)?)?;
     if residues.iter().any(|&v| v >= Q_STREAM) {
         return None;
     }
@@ -1210,7 +1210,7 @@ impl ModelSketchBundle {
             for sib in &m.manifest_path {
                 out.extend_from_slice(sib);
             }
-            // Layer record and direct sketch, then the public mask (54-bit packed).
+            // Layer record and direct sketch, then the public mask (58-bit packed).
             let sk = m.sketch.encode();
             out.extend_from_slice(&(sk.len() as u32).to_le_bytes());
             out.extend_from_slice(&sk);
@@ -1222,7 +1222,7 @@ impl ModelSketchBundle {
             for p2 in &m.mask_public.a2 {
                 flat_mask.extend_from_slice(p2);
             }
-            out.extend_from_slice(&pack_bits(&flat_mask, 54));
+            out.extend_from_slice(&pack_bits(&flat_mask, STREAM_Q_BITS));
             // compact StageSettledVerifier
             m.settled_verifier.encode_compact(&mut out)?;
         }
@@ -1313,11 +1313,11 @@ impl ModelSketchBundle {
                 return Err(bad("refusing non-production ring in sketch bundle"));
             }
             let (blocks, ring_n) = (lp.blocks(), lp.params.n);
-            let mask_len = (2 * blocks * ring_n * 54).div_ceil(8);
+            let mask_len = (2 * blocks * ring_n * STREAM_Q_BITS as usize).div_ceil(8);
             if body.len() < o + mask_len {
                 return Err(bad("truncated mask_public"));
             }
-            let flat_mask = unpack_bits(&body[o..o + mask_len], 54, 2 * blocks * ring_n)
+            let flat_mask = unpack_bits(&body[o..o + mask_len], STREAM_Q_BITS, 2 * blocks * ring_n)
                 .filter(|m| m.iter().all(|&v| v < Q_STREAM))
                 .ok_or_else(|| bad("non-canonical mask_public"))?;
             o += mask_len;
@@ -2188,8 +2188,8 @@ mod tests {
         assert_eq!(SecurityTier::Everyday80.thin_lwe_dim_q4(), 1216);
         assert_eq!(SecurityTier::Standard128.thin_lwe_dim_q5(), 2560);
         let ev = SecurityTier::Everyday80.stream_profile().params();
-        assert_eq!((ev.n, ev.q_bits, ev.z_bits, ev.ell), (2048, 54, 14, 4));
-        assert_eq!(ev.upload_bytes_per_row(), 55_296);
+        assert_eq!((ev.n, ev.q_bits, ev.z_bits, ev.ell), (2048, 58, 8, 8));
+        assert_eq!(ev.upload_bytes_per_row(), 118_784);
 
         let worker = Ptq1MatrixWorker::new(1, 128)
             .unwrap()

@@ -164,7 +164,7 @@ bool stream_gpu::chain_inputs(int n, const std::vector<uint64_t> & a_specs, cons
 }
 
 bool stream_gpu::scan(const stream_weight & w, const int64_t * b, size_t rows, std::vector<uint64_t> & out, std::string & err) {
-    constexpr int MAX_PLANES = 7;
+    constexpr int MAX_PLANES = 8;
     constexpr size_t ROWS_PER_SUBMIT = 32;
     if (!w.w8 || (uint64_t) w.k * 128 * 127 >= (1ull << 31) || rows == 0) {
         err = "stream scan: unsupported weight";
