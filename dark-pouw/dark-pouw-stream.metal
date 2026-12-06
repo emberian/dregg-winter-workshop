@@ -13,10 +13,10 @@ using namespace metal;
 #define EPC  ((DPW_N) >= 256 ? (DPW_N) / 256 : 1)
 #define BFPT ((DPW_N) >= 512 ? (DPW_N) / 512 : 1)
 
-constant ulong QS = 18014398508400641UL;
-constant ulong QC = 1081343UL;
-constant ulong M54 = (1UL << 54) - 1UL;
-constant ulong M27 = (1UL << 27) - 1UL;
+constant ulong QS = 288230373735792641UL;
+constant ulong QC = 2415919103UL;
+constant ulong M58 = (1UL << 58) - 1UL;
+constant ulong M29 = (1UL << 29) - 1UL;
 constant ulong PAUX = 2104331932528386049UL;
 constant ulong MU = 0x21d528a0abdd9fffUL;
 
@@ -33,21 +33,26 @@ inline ulong mulhi64(ulong a, ulong b) {
     return hi;
 }
 inline ulong addq(ulong a, ulong b) { const ulong s = a + b; return s >= QS ? s - QS : s; }
-inline ulong fold64(ulong m) { const ulong t = (m >> 54) * QC + (m & M54); return t >= QS ? t - QS : t; }
+inline ulong fold64(ulong m) { const ulong t = (m >> 58) * QC + (m & M58); return t >= QS ? t - QS : t; }
 inline ulong signed_to_q(long v) {
     const bool neg = v < 0;
     const ulong r = fold64(neg ? ulong(-v) : ulong(v));
     return (neg && r != 0) ? QS - r : r;
 }
-inline ulong mulq27(ulong h) { const ulong t = (h >> 27) * QC + ((h & M27) << 27); return t >= QS ? t - QS : t; }
+inline ulong mulq29(ulong h) {
+    const ulong t = (h >> 29) * QC + ((h & M29) << 29);
+    const ulong t2 = (t >> 58) * QC + (t & M58);
+    return t2 >= QS ? t2 - QS : t2;
+}
 inline ulong mulq(ulong a, ulong b) {
     ulong hi, lo, yh, yl;
     mul128(a, b, hi, lo);
-    const ulong x1 = (hi << 10) | (lo >> 54), x0 = lo & M54;
+    const ulong x1 = (hi << 6) | (lo >> 58), x0 = lo & M58;
     mul128(x1, QC, yh, yl);
-    ulong t = (((yh << 10) | (yl >> 54)) * QC) + (yl & M54) + x0;
-    for (uint i = 0; i < 3; ++i) t = t >= QS ? t - QS : t;
-    return t;
+    const ulong y_hi = (yh << 6) | (yl >> 58);
+    const ulong t = y_hi * QC + (yl & M58) + x0;
+    const ulong t2 = (t >> 58) * QC + (t & M58);
+    return t2 >= QS ? t2 - QS : t2;
 }
 
 inline uint rev(uint i) { return reverse_bits(i) >> (32u - LOGN); }
@@ -134,14 +139,14 @@ kernel void stream_aux_col(constant stream_push & pc [[buffer(0)]], device const
             }
         }
         const ulong ninv = tab[6 * N + N / 2];
-        for (uint q = 0; q < EPC; ++q) fq[q] = mulq(addq(signed_to_q(long(alo[q])), mulq27(signed_to_q(long(ahi[q])))), ninv);
+        for (uint q = 0; q < EPC; ++q) fq[q] = mulq(addq(signed_to_q(long(alo[q])), mulq29(signed_to_q(long(ahi[q])))), ninv);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint q = 0; q < EPC; ++q) {
         const uint idx = t + WG * q;
         const long c = fq[q] > (QS >> 1) ? long(fq[q]) - long(QS) : long(fq[q]);
-        const long lo = long(ulong(c + (1L << 26)) & M27) - (1L << 26);
-        const long hi = (c - lo) >> 27;
+        const long lo = long(ulong(c + (1L << 28)) & M29) - (1L << 28);
+        const long hi = (c - lo) >> 29;
         sh[rev(idx)] = mul_tw(tab, to_aux((mode & 1u) != 0 ? hi : lo), 2 * idx);
     }
     cyc(tab, sh, false, t);
@@ -183,7 +188,7 @@ kernel void stream_aux_out(constant stream_push & pc [[buffer(0)]], device const
         const uint idx = t + WG * q;
         const ulong v = signed_to_q(cen_aux(mul_tw(tab, sh[idx], 4 * N + 2 * idx)));
         const ulong o = ulong(p) * N + idx;
-        O[o] = pc.a == 0 ? v : addq(O[o], mulq27(v));
+        O[o] = pc.a == 0 ? v : addq(O[o], mulq29(v));
     }
 }
 
@@ -192,8 +197,8 @@ kernel void stream_scan(constant stream_push & pc [[buffer(0)]], device const ui
     const uint rows = pc.a, k4n = pc.b, ncols = pc.c, planes = pc.d & 255u;
     const uint col = gid.x, row0 = (pc.d >> 8) + wg.y * 4u;
     if (col >= ncols) return;
-    int acc[4][7];
-    for (uint r = 0; r < 4; ++r) for (uint u = 0; u < 7; ++u) acc[r][u] = 0;
+    int acc[4][8];
+    for (uint r = 0; r < 4; ++r) for (uint u = 0; u < 8; ++u) acc[r][u] = 0;
     for (uint k4 = 0; k4 < k4n; ++k4) {
         const char4 w = as_type<char4>(wp[ulong(k4) * ncols + col]);
         const int4 wi = int4(w);

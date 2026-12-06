@@ -81,7 +81,7 @@ void main() {
         }
         uint64_t ninv = tab[TW_NINVQ];
         [[unroll]] for (uint q = 0u; q < EPC; ++q) {
-            uint64_t s = addq(signed_to_q(int64_t(alo[q])), mulq27(signed_to_q(int64_t(ahi[q]))));
+            uint64_t s = addq(signed_to_q(int64_t(alo[q])), mulq29(signed_to_q(int64_t(ahi[q]))));
             fq[q] = mulq(s, ninv);
         }
     }
@@ -91,8 +91,8 @@ void main() {
     [[unroll]] for (uint q = 0u; q < EPC; ++q) {
         uint idx = t + WG * q;
         int64_t c = fq[q] > (QS >> 1) ? int64_t(fq[q]) - int64_t(QS) : int64_t(fq[q]);
-        int64_t lo = int64_t(uint64_t(c + (1l << 26)) & M27) - (1l << 26);
-        int64_t hi = (c - lo) >> 27;
+        int64_t lo = int64_t(uint64_t(c + (1l << 28)) & M29) - (1l << 28);
+        int64_t hi = (c - lo) >> 29;
         sh[rev(idx)] = mul_tw(to_aux((pc.mode & 1u) != 0u ? hi : lo), 2u * idx);
     }
     cyc(false, t);

@@ -52,6 +52,7 @@ void main() {
             ahi[q] = 0ul;
         }
         for (uint b = 0u; b < nb; ++b) {
+            memoryBarrierShared();
             barrier();
             [[unroll]] for (uint q = 0u; q < EPC; ++q) {
                 uint idx = t + WG * q;
@@ -69,6 +70,7 @@ void main() {
             }
         }
         for (uint limb = 0u; limb < 2u; ++limb) {
+            memoryBarrierShared();
             barrier();
             [[unroll]] for (uint q = 0u; q < EPC; ++q) {
                 sh[rev(t + WG * q)] = limb == 0u ? alo[q] : ahi[q];
@@ -86,7 +88,7 @@ void main() {
         }
         uint64_t ninv = tab[TW_NINVQ];
         [[unroll]] for (uint q = 0u; q < EPC; ++q) {
-            uint64_t s = addq(signed_to_q(int64_t(alo[q])), mulq27(signed_to_q(int64_t(ahi[q]))));
+            uint64_t s = addq(signed_to_q(int64_t(alo[q])), mulq29(signed_to_q(int64_t(ahi[q]))));
             fq[q] = mulq(s, ninv);
         }
     }
@@ -98,6 +100,7 @@ void main() {
         return;
     }
     bool hi_limb = pc.mode == 2u || pc.mode == 4u;
+    memoryBarrierShared();
     barrier();
     [[unroll]] for (uint q = 0u; q < EPC; ++q) {
         uint idx = t + WG * q;

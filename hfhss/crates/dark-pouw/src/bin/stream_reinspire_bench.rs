@@ -118,7 +118,7 @@ fn run(profile: StreamReinsPireProfile, w: &IntWeight, rows_list: &[usize]) -> R
             "query_bytes": query.wire_bytes(),
             "response_bytes": resp.wire_bytes(),
             "response_bytes_per_output_column": resp.wire_bytes() as f64 / (rows * w.n) as f64,
-            "unpacked_y5_z_b_star_bytes_per_output_column": 5.0 + 3.0 + 54.0 / 8.0,
+            "unpacked_y5_z_b_star_bytes_per_output_column": 5.0 + 3.0 + dark_pouw::stream_reinspire::STREAM_Q_BITS as f64 / 8.0,
             "sk_reads": session.sk_reads(),
             "measured_max_phase_error_bits": (noise.max(1) as f64).log2(),
             "delta_half_bits": (lp.delta_bits - 1),
