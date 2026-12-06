@@ -17,6 +17,14 @@
 //!   back to `M61` using exact BFV rounding + dense `C_msb` wrap-lift enforcing the exact noise margin
 //!   `|e_tot + e_smudge| < Delta / 2 - 2 * (Q % P_msg)`.
 //!
+//! ## Scope of the 3-party adapter
+//! [`ShareFountainBonsaiExecutor`] serves `bonsai_model::ShareFountainExecutor`, whose inputs and outputs are
+//! 3-party `dark-3pc-core` shares. Its King roles are therefore held by parties 0 and 1, and party 2 cannot tell
+//! which of two disagreeing King copies lied without seeing `c`, so a forged re-deal ends in
+//! [`FountainError::CommitteeAbort`]. The native `N`-holder path ([`crate::cluster`], [`crate::cluster_layer`])
+//! has no 3-party boundary: Kings are hedged across vendors, disagreements are settled by public recomputation
+//! from signed arrival sets, and the forger is convicted while the round completes.
+//!
 //! ## Regime A (Distributed GPU Fleet, No FHE)
 //! - Cross-`(User x MTP-Token)` packing (`l = min(128, U * T)`): each holder evaluates `ternary_matvec_mod_q`
 //!   directly on its uniform share vector `p_i = (P_0(alpha_i), ..., P_{K-1}(alpha_i))` with **0 GEMM repack
