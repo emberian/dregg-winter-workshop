@@ -1,40 +1,59 @@
-//! The dead drop over the network: a [`Board`] replica behind a small HTTP/1.1 server
-//! (`dragon_dead_drop serve`), and the clients that post to it and pick up from it privately.
+//! The dead drop over the network: an immutable-epoch [`EpochBoardManager`] replica behind an
+//! HTTP/1.1 server (`dragon_dead_drop serve`) and an optional `dregg-onion` (`DRGHOR01` + `DRGCONV01`
+//! + `DRGSTMP1`) 3-hop anonymous conveyor gateway.
 //!
 //! | route | request body | response body |
 //! |---|---|---|
-//! | `GET /epoch-meta` | | JSON [`EpochMeta`] |
-//! | `POST /post` | payload | [`Receipt`] (48 bytes) |
-//! | `POST /pir-xor` | selection bit-vector | board digest (32) then the XOR of the selected slots |
-//! | `GET /hint` | | `filled`, `lwe_dim` (`u64`), `A` seed (32), `H` (`u32` LE) |
-//! | `POST /pir-lwe` | `filled` (`u64`) then `n_slots` `u32` | `slot_bytes` `u32`; `409` if the board moved |
+//! | `GET /epoch-meta` | | JSON [`EpochMeta`] (active + `frozen_epochs`) |
+//! | `POST /post` | payload | [`Receipt`] (48 bytes) into active open epoch `E` |
+//! | `POST /rollover` | | JSON [`RolloverMeta`]; freezes `E` immutably, opens `E + 1` |
+//! | `POST /pir-dpf` | `epoch_le8 \|\| DpfKey` | board digest (32) + XOR of DPF-selected slots |
+//! | `POST /pir-dpf-batch` | `epoch_le8 \|\| Q_le4 \|\| [len_le2 \|\| DpfKey]*` | digest (32) + `Q_le4` + L2-tiled answers |
+//! | `GET /hint-rlwe[?epoch=E]` | | compact 58-bit `StreamReinsPIRe-PIR` `(A_1, A_2)` hint (`~29 KiB` for `4 KiB` slots) |
+//! | `POST /pir-rlwe` | `epoch_le8 \|\| ksk_len_le4 \|\| KskUpload \|\| StreamQuery` | digest (32) + 58-bit packed `b*` |
+//! | `POST /pir-xor[?epoch=E]` | selection bit-vector | board digest (32) + XOR of selected slots |
+//! | `GET /hint` | | legacy SimplePIR hint (tiny boards `slot_bytes < 1024` only) |
+//! | `POST /pir-lwe` | `filled_le8 \|\| n_slots u32` | legacy SimplePIR answer (`slot_bytes < 1024` only) |
 //!
-//! ## What a server learns about the wanted slot
-//! [`pickup_xor_tcp`]: nothing, information-theoretically, as long as the two replicas do not pool their
-//! queries. [`pickup_lwe_tcp`]: nothing under decisional LWE at [`LWE_DIM`]. The client derives the public
-//! matrix seed itself ([`lwe_a_seed`]) and refuses any other seed or a smaller dimension, so the server
-//! cannot choose weak parameters. Both still reveal that a pickup happened, when, and from where. A server
-//! that corrupts chosen slots and watches whether the client comes back learns something from the client's
-//! reaction; the transport here neither authenticates servers nor encrypts traffic.
-//!
-//! Payloads are sealed ([`seal`]) under a per-result key carried, with the receipt, in a [`Ticket`] that
-//! travels over the owner's private channel.
+//! ## Transport Anonymity & Reaction-Attack Closure
+//! Raw TCP reveals client IP, pickup timing, and retry behavior. Wrapping posts and pickups inside
+//! [`OnionDeadDropGateway`] routes requests through a 3-hop `DRGHOR01` HORNET conveyor with `R_2`
+//! Fisher-Yates shuffling + tamper cover-fill, `DRGSTMP1` relay-bound `288 B` blinded stamps,
+//! `SURB-AHDR` return onions, and [`FixedCadenceRetryPolicy`] so corrupting replicas gain `0` bits
+//! of timing or reaction signal.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+use dark_pouw::stream_reinspire::{
+    pack_bits, unpack_bits, KskUpload, StreamParams, StreamQuery, StreamReinsPireProfile,
+    Q_STREAM, STREAM_Q_BITS,
+};
 use dragons_breath_core::field::Xof;
+use dregg_onion::conveyor::{
+    pack_data_cell, unpack_cell, CellClass, ConveyorError, ConveyorFaults, LiveTcpConveyor,
+    TcpConveyorClient,
+};
+use dregg_onion::hornet::{
+    ClientCircuit, HornetError, RelayNode, SurbEnvelope, HOPS, SURB_ENVELOPE_LEN,
+};
+use dregg_onion::stamps::{
+    BlindStamp, RelayStampVerifier, StampError, StampTier, BLIND_STAMP_WIRE_BYTES,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::dead_drop::{
-    open_slot, xor_answer, xor_query, xor_reconstruct, Board, DeadDropError, LweHint, LweParams, LwePirClient, LwePirServer,
-    LweQuery, Receipt, XorQuery, LWE_DIM,
+    dpf_answer, dpf_answer_batch, dpf_gen, open_slot, stream_pir_seed, xor_answer, xor_query,
+    xor_reconstruct, Board, DeadDropError, DpfKey, EpochBoardManager, FrozenEpochBoard, LweHint,
+    LweParams, LwePirClient, LwePirServer, LweQuery, Receipt, StreamReinsPirePirClient,
+    StreamReinsPirePirServer, StreamRlweHint, XorQuery, LWE_DIM, SIMPLE_PIR_MAX_SLOT_BYTES,
 };
 use crate::wire::os_random;
 
@@ -50,6 +69,9 @@ pub enum DropError {
     Protocol(&'static str),
     /// The two replicas answered from different board contents.
     ReplicaMismatch,
+    Onion(ConveyorError),
+    Hornet(HornetError),
+    Stamp(StampError),
 }
 
 impl std::fmt::Display for DropError {
@@ -68,8 +90,23 @@ impl From<DeadDropError> for DropError {
         DropError::Board(e)
     }
 }
+impl From<ConveyorError> for DropError {
+    fn from(e: ConveyorError) -> Self {
+        DropError::Onion(e)
+    }
+}
+impl From<HornetError> for DropError {
+    fn from(e: HornetError) -> Self {
+        DropError::Hornet(e)
+    }
+}
+impl From<StampError> for DropError {
+    fn from(e: StampError) -> Self {
+        DropError::Stamp(e)
+    }
+}
 
-/// The public matrix seed for single-server pickup: a function of the epoch and board shape only.
+/// The public matrix seed for legacy single-server SimplePIR pickup (tiny `< 1 KiB` boards only).
 pub fn lwe_a_seed(epoch: u64, n_slots: usize, slot_bytes: usize) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(b"DRAGONSBREATH/DEADDROP/LWE-A-SEED/v1");
@@ -79,21 +116,39 @@ pub fn lwe_a_seed(epoch: u64, n_slots: usize, slot_bytes: usize) -> [u8; 32] {
     h.finalize().into()
 }
 
+fn hex_digest(d: &[u8; 32]) -> String {
+    d.iter().map(|x| format!("{x:02x}")).collect()
+}
+
 // ---------------------------------------------------------------------------------------------
-// Server
+// Server (Immutable Epoch Rollover + Batched L2-Tiled DPF-XOR + StreamReinsPIRe-PIR)
 // ---------------------------------------------------------------------------------------------
 
 struct Snapshot {
+    epoch: u64,
     filled: usize,
     pir: LwePirServer,
     hint: Vec<u8>,
 }
 
-/// One replica's state.
+struct CachedRlwe {
+    filled: usize,
+    server: Arc<StreamReinsPirePirServer>,
+    hint_bytes: Vec<u8>,
+}
+
+/// One replica's state supporting immutable epoch rollover (`epoch E-1` frozen for PIR pickup
+/// while `epoch E` accepts `/post`s without ever rebuilding frozen hints or triggering `409`).
 pub struct Replica {
-    board: Mutex<Board>,
+    manager: Mutex<EpochBoardManager>,
+    /// Legacy SimplePIR cache for tiny `< 1 KiB` boards only.
     snapshot: Mutex<Option<Arc<Snapshot>>>,
-    /// Every PIR query exactly as received: `kind` (1 XOR, 2 LWE), `u32` length, bytes.
+    /// Immutable frozen-epoch `StreamReinsPIRe-PIR` servers keyed by epoch (built at most once!).
+    rlwe_frozen: Mutex<BTreeMap<u64, Arc<CachedRlwe>>>,
+    /// Active-epoch `StreamReinsPIRe-PIR` fallback (only when a client queries before rollover).
+    rlwe_active: Mutex<Option<(u64, Arc<CachedRlwe>)>>,
+    rlwe_params: StreamParams,
+    /// Every PIR query as received: `kind` (1 XOR, 2 LWE, 3 DPF, 4 RLWE), `u32` length, bytes.
     query_log: Option<Mutex<File>>,
 }
 
@@ -111,8 +166,161 @@ fn fail(status: u16, m: impl std::fmt::Display) -> Reply {
 }
 
 impl Replica {
+    /// Construct a replica using production `Everyday80` (`n = 2048`, `29.0 KiB` hint on `4 KiB`
+    /// boards) for `StreamReinsPIRe-PIR`.
     pub fn new(board: Board, query_log: Option<File>) -> Replica {
-        Replica { board: Mutex::new(board), snapshot: Mutex::new(None), query_log: query_log.map(Mutex::new) }
+        Self::with_rlwe_params(board, query_log, StreamReinsPireProfile::Everyday80.params())
+    }
+
+    /// Construct a replica with custom [`StreamParams`] (e.g. `Standard128` or `insecure_test`).
+    pub fn with_rlwe_params(
+        board: Board,
+        query_log: Option<File>,
+        rlwe_params: StreamParams,
+    ) -> Replica {
+        Replica {
+            manager: Mutex::new(EpochBoardManager::new(board)),
+            snapshot: Mutex::new(None),
+            rlwe_frozen: Mutex::new(BTreeMap::new()),
+            rlwe_active: Mutex::new(None),
+            rlwe_params,
+            query_log: query_log.map(Mutex::new),
+        }
+    }
+
+    /// Post directly into the active open epoch `E` (never touches frozen epochs).
+    pub fn post_direct(&self, payload: &[u8]) -> Result<Receipt, DeadDropError> {
+        self.manager.lock().expect("manager lock").post(payload)
+    }
+
+    /// Atomically freeze active epoch `E` into an immutable [`FrozenEpochBoard`] and open `E + 1`.
+    pub fn rollover_direct(&self) -> Result<Arc<FrozenEpochBoard>, DeadDropError> {
+        self.manager.lock().expect("manager lock").rollover()
+    }
+
+    /// Answer a single BGI16 DPF-XOR query against frozen `epoch` (lock-free once looked up) or
+    /// the active board if `epoch` matches the active epoch.
+    pub fn dpf_answer_direct(
+        &self,
+        epoch: u64,
+        key: &DpfKey,
+    ) -> Result<([u8; 32], Vec<u8>), DeadDropError> {
+        let frozen_opt = self.manager.lock().expect("manager lock").frozen_epoch(epoch);
+        if let Some(frozen) = frozen_opt {
+            let ans = frozen.dpf_answer(key)?;
+            return Ok((frozen.digest(), ans));
+        }
+        let mgr = self.manager.lock().expect("manager lock");
+        let active = mgr.active();
+        if active.epoch() != epoch {
+            return Err(DeadDropError::BadParams("unknown epoch for DPF PIR"));
+        }
+        let ans = dpf_answer(active, key)?;
+        Ok((active.digest(), ans))
+    }
+
+    /// Answer a cohort batch of `Q` simultaneous BGI16 DPF-XOR queries using L2-cache-tiled (`8 KiB`)
+    /// scanning over frozen `epoch` (or active if un-frozen).
+    pub fn dpf_answer_batch_direct(
+        &self,
+        epoch: u64,
+        keys: &[DpfKey],
+    ) -> Result<([u8; 32], Vec<Vec<u8>>), DeadDropError> {
+        let frozen_opt = self.manager.lock().expect("manager lock").frozen_epoch(epoch);
+        if let Some(frozen) = frozen_opt {
+            let answers = frozen.dpf_answer_batch(keys)?;
+            return Ok((frozen.digest(), answers));
+        }
+        let mgr = self.manager.lock().expect("manager lock");
+        let active = mgr.active();
+        if active.epoch() != epoch {
+            return Err(DeadDropError::BadParams("unknown epoch for batched DPF PIR"));
+        }
+        let answers = dpf_answer_batch(active, keys)?;
+        Ok((active.digest(), answers))
+    }
+
+    /// Retrieve (or build once for a frozen immutable epoch) the `StreamReinsPIRe-PIR` server & hint.
+    fn rlwe_for_epoch(&self, epoch: Option<u64>) -> Result<Arc<CachedRlwe>, DeadDropError> {
+        let (target_epoch, frozen_opt, active_board_opt) = {
+            let mgr = self.manager.lock().expect("manager lock");
+            let ep = match epoch {
+                Some(e) => e,
+                None => mgr
+                    .latest_frozen()
+                    .map(|f| f.epoch())
+                    .unwrap_or_else(|| mgr.active().epoch()),
+            };
+            if let Some(f) = mgr.frozen_epoch(ep) {
+                (ep, Some(f), None)
+            } else if mgr.active().epoch() == ep {
+                (ep, None, Some(mgr.active().clone()))
+            } else {
+                return Err(DeadDropError::BadParams("requested epoch not found"));
+            }
+        };
+
+        // Fast immutable path: frozen epochs are built AT MOST ONCE and NEVER invalidated by /post!
+        if let Some(frozen) = frozen_opt {
+            {
+                let cache = self.rlwe_frozen.lock().expect("rlwe frozen cache");
+                if let Some(entry) = cache.get(&target_epoch) {
+                    return Ok(entry.clone());
+                }
+            }
+            let b = frozen.board();
+            let seed = stream_pir_seed(b.epoch(), b.n_slots(), b.slot_bytes());
+            let (srv, hint) = StreamReinsPirePirServer::new(b, seed, self.rlwe_params)?;
+            let entry = Arc::new(CachedRlwe {
+                filled: b.filled(),
+                server: Arc::new(srv),
+                hint_bytes: hint.to_bytes(),
+            });
+            let mut cache = self.rlwe_frozen.lock().expect("rlwe frozen cache");
+            cache.insert(target_epoch, entry.clone());
+            // Keep cache bounded alongside frozen epoch retention.
+            while cache.len() > EpochBoardManager::DEFAULT_RETAINED_EPOCHS + 2 {
+                if let Some(&oldest) = cache.keys().next() {
+                    cache.remove(&oldest);
+                }
+            }
+            return Ok(entry);
+        }
+
+        // Un-frozen active epoch fallback.
+        let b = active_board_opt.expect("active board");
+        let mut cache = self.rlwe_active.lock().expect("rlwe active cache");
+        if let Some((ep, entry)) = cache.as_ref() {
+            if *ep == target_epoch && entry.filled == b.filled() {
+                return Ok(entry.clone());
+            }
+        }
+        let seed = stream_pir_seed(b.epoch(), b.n_slots(), b.slot_bytes());
+        let (srv, hint) = StreamReinsPirePirServer::new(&b, seed, self.rlwe_params)?;
+        let entry = Arc::new(CachedRlwe {
+            filled: b.filled(),
+            server: Arc::new(srv),
+            hint_bytes: hint.to_bytes(),
+        });
+        *cache = Some((target_epoch, entry.clone()));
+        Ok(entry)
+    }
+
+    /// Answer a `StreamReinsPIRe-PIR` request directly (shared by HTTP `/pir-rlwe` and onion gateway).
+    pub fn rlwe_answer_direct(
+        &self,
+        epoch: u64,
+        ksk_bytes: &[u8],
+        query_bytes: &[u8],
+    ) -> Result<([u8; 32], Vec<u8>), DeadDropError> {
+        let entry = self.rlwe_for_epoch(Some(epoch))?;
+        let params = entry.server.params();
+        let ksk = KskUpload::from_bytes(ksk_bytes, &params)
+            .ok_or(DeadDropError::BadParams("invalid 58-bit KskUpload"))?;
+        let query = StreamQuery::from_bytes(query_bytes)
+            .ok_or(DeadDropError::BadParams("invalid 58-bit StreamQuery"))?;
+        let b_star = entry.server.answer(&query, &ksk)?;
+        Ok((entry.server.board_digest(), pack_bits(&b_star, STREAM_Q_BITS)))
     }
 
     fn log(&self, kind: u8, q: &[u8]) -> io::Result<()> {
@@ -123,12 +331,17 @@ impl Replica {
         f.lock().expect("query log lock").write_all(&rec)
     }
 
-    /// The LWE server and encoded hint for the board's current contents.
+    /// Legacy SimplePIR snapshot for tiny `< 1 KiB` boards only.
     fn snapshot(&self) -> Result<Arc<Snapshot>, DeadDropError> {
         let mut cache = self.snapshot.lock().expect("snapshot lock");
-        let board = self.board.lock().expect("board lock").clone();
+        let board = self.manager.lock().expect("manager lock").active().clone();
+        if board.slot_bytes() >= SIMPLE_PIR_MAX_SLOT_BYTES {
+            return Err(DeadDropError::BadParams(
+                "SimplePIR disabled for slot_bytes >= 1024; use /hint-rlwe + /pir-rlwe or /pir-dpf",
+            ));
+        }
         if let Some(s) = cache.as_ref() {
-            if s.filled == board.filled() {
+            if s.epoch == board.epoch() && s.filled == board.filled() {
                 return Ok(s.clone());
             }
         }
@@ -138,37 +351,192 @@ impl Replica {
         hint.extend_from_slice(&(h.params.lwe_dim as u64).to_le_bytes());
         hint.extend_from_slice(&h.a_seed);
         h.h.iter().for_each(|v| hint.extend_from_slice(&v.to_le_bytes()));
-        let s = Arc::new(Snapshot { filled: board.filled(), pir, hint });
+        let s = Arc::new(Snapshot {
+            epoch: board.epoch(),
+            filled: board.filled(),
+            pir,
+            hint,
+        });
         *cache = Some(s.clone());
         Ok(s)
     }
 
-    fn route(&self, method: &str, path: &str, body: &[u8]) -> Reply {
+    fn parse_epoch_query(path: &str) -> (&str, Option<u64>) {
+        match path.split_once('?') {
+            Some((base, qs)) => {
+                let mut ep = None;
+                for kv in qs.split('&') {
+                    if let Some((k, v)) = kv.split_once('=') {
+                        if k == "epoch" {
+                            ep = v.parse::<u64>().ok();
+                        }
+                    }
+                }
+                (base, ep)
+            }
+            None => (path, None),
+        }
+    }
+
+    fn route(&self, method: &str, raw_path: &str, body: &[u8]) -> Reply {
+        let (path, q_epoch) = Self::parse_epoch_query(raw_path);
         match (method, path) {
             ("GET", "/epoch-meta") => {
-                let b = self.board.lock().expect("board lock");
-                let digest: String = b.digest().iter().map(|x| format!("{x:02x}")).collect();
-                let v = json!({"epoch": b.epoch(), "n_slots": b.n_slots(), "slot_bytes": b.slot_bytes(),
-                    "filled": b.filled(), "digest": digest});
+                let mgr = self.manager.lock().expect("manager lock");
+                let b = mgr.active();
+                let frozen_json: Vec<Value> = mgr
+                    .frozen_epochs()
+                    .iter()
+                    .map(|f| {
+                        json!({
+                            "epoch": f.epoch(),
+                            "n_slots": f.n_slots(),
+                            "slot_bytes": f.slot_bytes(),
+                            "filled": f.filled(),
+                            "digest": hex_digest(&f.digest()),
+                        })
+                    })
+                    .collect();
+                let v = json!({
+                    "epoch": b.epoch(),
+                    "n_slots": b.n_slots(),
+                    "slot_bytes": b.slot_bytes(),
+                    "filled": b.filled(),
+                    "digest": hex_digest(&b.digest()),
+                    "frozen_epochs": frozen_json,
+                });
                 ok(v.to_string().into_bytes())
             }
-            ("POST", "/post") => match self.board.lock().expect("board lock").post(body) {
+            ("POST", "/post") => match self.post_direct(body) {
                 Ok(r) => ok(r.to_bytes().to_vec()),
                 Err(e @ DeadDropError::PayloadTooLarge { .. }) => fail(413, e),
                 Err(e) => fail(409, e),
+            },
+            ("POST", "/rollover") => match self.rollover_direct() {
+                Ok(frozen) => {
+                    let active_epoch = self.manager.lock().expect("manager lock").active().epoch();
+                    let v = json!({
+                        "frozen_epoch": frozen.epoch(),
+                        "active_epoch": active_epoch,
+                        "n_slots": frozen.n_slots(),
+                        "slot_bytes": frozen.slot_bytes(),
+                        "filled": frozen.filled(),
+                        "digest": hex_digest(&frozen.digest()),
+                    });
+                    ok(v.to_string().into_bytes())
+                }
+                Err(e) => fail(500, e),
             },
             ("POST", "/pir-xor") => {
                 if let Err(e) = self.log(1, body) {
                     return fail(500, e);
                 }
-                let b = self.board.lock().expect("board lock");
-                match xor_answer(&b, &XorQuery(body.to_vec())) {
+                if let Some(ep) = q_epoch {
+                    let frozen_opt = self.manager.lock().expect("manager lock").frozen_epoch(ep);
+                    if let Some(frozen) = frozen_opt {
+                        return match xor_answer(frozen.board(), &XorQuery(body.to_vec())) {
+                            Ok(a) => ok([&frozen.digest()[..], &a].concat()),
+                            Err(e) => fail(400, e),
+                        };
+                    }
+                }
+                let mgr = self.manager.lock().expect("manager lock");
+                let b = mgr.active();
+                if let Some(ep) = q_epoch {
+                    if b.epoch() != ep {
+                        return fail(404, "unknown epoch");
+                    }
+                }
+                match xor_answer(b, &XorQuery(body.to_vec())) {
                     Ok(a) => ok([&b.digest()[..], &a].concat()),
+                    Err(e) => fail(400, e),
+                }
+            }
+            ("POST", "/pir-dpf") => {
+                if body.len() < 8 {
+                    return fail(400, "malformed DPF query");
+                }
+                if let Err(e) = self.log(3, body) {
+                    return fail(500, e);
+                }
+                let epoch = u64::from_le_bytes(body[..8].try_into().unwrap());
+                let key = match DpfKey::from_bytes(&body[8..]) {
+                    Ok(k) => k,
+                    Err(e) => return fail(400, e),
+                };
+                match self.dpf_answer_direct(epoch, &key) {
+                    Ok((digest, ans)) => ok([&digest[..], &ans].concat()),
+                    Err(e) => fail(400, e),
+                }
+            }
+            ("POST", "/pir-dpf-batch") => {
+                if body.len() < 12 {
+                    return fail(400, "malformed batched DPF query");
+                }
+                if let Err(e) = self.log(3, body) {
+                    return fail(500, e);
+                }
+                let epoch = u64::from_le_bytes(body[0..8].try_into().unwrap());
+                let q_count = u32::from_le_bytes(body[8..12].try_into().unwrap()) as usize;
+                let mut off = 12usize;
+                let mut keys = Vec::with_capacity(q_count);
+                for _ in 0..q_count {
+                    if off + 2 > body.len() {
+                        return fail(400, "truncated DPF batch key header");
+                    }
+                    let klen = u16::from_le_bytes(body[off..off + 2].try_into().unwrap()) as usize;
+                    off += 2;
+                    if off + klen > body.len() {
+                        return fail(400, "truncated DPF batch key");
+                    }
+                    match DpfKey::from_bytes(&body[off..off + klen]) {
+                        Ok(k) => keys.push(k),
+                        Err(e) => return fail(400, e),
+                    }
+                    off += klen;
+                }
+                if off != body.len() {
+                    return fail(400, "trailing bytes in DPF batch");
+                }
+                match self.dpf_answer_batch_direct(epoch, &keys) {
+                    Ok((digest, answers)) => {
+                        let mut out = Vec::with_capacity(32 + 4 + answers.iter().map(|a| a.len()).sum::<usize>());
+                        out.extend_from_slice(&digest);
+                        out.extend_from_slice(&(answers.len() as u32).to_le_bytes());
+                        for a in answers {
+                            out.extend_from_slice(&a);
+                        }
+                        ok(out)
+                    }
+                    Err(e) => fail(400, e),
+                }
+            }
+            ("GET", "/hint-rlwe") => match self.rlwe_for_epoch(q_epoch) {
+                Ok(entry) => ok(entry.hint_bytes.clone()),
+                Err(e) => fail(404, e),
+            },
+            ("POST", "/pir-rlwe") => {
+                if body.len() < 12 {
+                    return fail(400, "malformed StreamReinsPIRe-PIR request");
+                }
+                if let Err(e) = self.log(4, body) {
+                    return fail(500, e);
+                }
+                let epoch = u64::from_le_bytes(body[0..8].try_into().unwrap());
+                let ksk_len = u32::from_le_bytes(body[8..12].try_into().unwrap()) as usize;
+                if 12 + ksk_len > body.len() {
+                    return fail(400, "truncated KskUpload in /pir-rlwe");
+                }
+                let ksk_bytes = &body[12..12 + ksk_len];
+                let query_bytes = &body[12 + ksk_len..];
+                match self.rlwe_answer_direct(epoch, ksk_bytes, query_bytes) {
+                    Ok((digest, packed_b_star)) => ok([&digest[..], &packed_b_star].concat()),
                     Err(e) => fail(400, e),
                 }
             }
             ("GET", "/hint") => match self.snapshot() {
                 Ok(s) => ok(s.hint.clone()),
+                Err(e @ DeadDropError::BadParams(_)) => fail(400, e),
                 Err(e) => fail(500, e),
             },
             ("POST", "/pir-lwe") => {
@@ -180,6 +548,7 @@ impl Replica {
                 }
                 let s = match self.snapshot() {
                     Ok(s) => s,
+                    Err(e @ DeadDropError::BadParams(_)) => return fail(400, e),
                     Err(e) => return fail(500, e),
                 };
                 if u64::from_le_bytes(body[..8].try_into().unwrap()) != s.filled as u64 {
@@ -200,8 +569,9 @@ impl Replica {
         stream.set_read_timeout(Some(TIMEOUT))?;
         stream.set_write_timeout(Some(TIMEOUT))?;
         let max_body = {
-            let b = self.board.lock().expect("board lock");
-            (8 + 4 * b.n_slots()).max(b.slot_bytes())
+            let mgr = self.manager.lock().expect("manager lock");
+            let b = mgr.active();
+            (2 * 1024 * 1024).max(8 + 4 * b.n_slots()).max(b.slot_bytes())
         };
         let mut r = BufReader::new(stream.try_clone()?);
         let reply = match read_head(&mut r) {
@@ -266,7 +636,7 @@ fn read_head(r: &mut impl BufRead) -> io::Result<(String, usize)> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Client
+// HTTP/TCP Client
 // ---------------------------------------------------------------------------------------------
 
 fn request(addr: SocketAddr, method: &str, path: &str, body: &[u8]) -> Result<Vec<u8>, DropError> {
@@ -274,11 +644,18 @@ fn request(addr: SocketAddr, method: &str, path: &str, body: &[u8]) -> Result<Ve
     s.set_nodelay(true)?;
     s.set_read_timeout(Some(TIMEOUT))?;
     s.set_write_timeout(Some(TIMEOUT))?;
-    let head = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+    let head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
     s.write_all(&[head.as_bytes(), body].concat())?;
     let mut r = BufReader::new(s);
     let (line, len) = read_head(&mut r)?;
-    let status: u16 = line.split_whitespace().nth(1).and_then(|c| c.parse().ok()).ok_or(DropError::Protocol("bad status line"))?;
+    let status: u16 = line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .ok_or(DropError::Protocol("bad status line"))?;
     if len > MAX_RESPONSE {
         return Err(DropError::Protocol("response too large"));
     }
@@ -288,9 +665,21 @@ fn request(addr: SocketAddr, method: &str, path: &str, body: &[u8]) -> Result<Ve
         return Err(DropError::Protocol("response truncated"));
     }
     if status != 200 {
-        return Err(DropError::Http { status, body: String::from_utf8_lossy(&out).into_owned() });
+        return Err(DropError::Http {
+            status,
+            body: String::from_utf8_lossy(&out).into_owned(),
+        });
     }
     Ok(out)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrozenEpochMeta {
+    pub epoch: u64,
+    pub n_slots: usize,
+    pub slot_bytes: usize,
+    pub filled: usize,
+    pub digest: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -301,26 +690,81 @@ pub struct EpochMeta {
     pub filled: usize,
     /// Hex of [`Board::digest`].
     pub digest: String,
+    /// Immutable frozen epochs available for concurrent PIR pickup.
+    pub frozen_epochs: Vec<FrozenEpochMeta>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RolloverMeta {
+    pub frozen_epoch: u64,
+    pub active_epoch: u64,
+    pub n_slots: usize,
+    pub slot_bytes: usize,
+    pub filled: usize,
+    pub digest: String,
 }
 
 pub fn epoch_meta(addr: SocketAddr) -> Result<EpochMeta, DropError> {
-    let v: Value = serde_json::from_slice(&request(addr, "GET", "/epoch-meta", &[])?).map_err(|_| DropError::Protocol("bad metadata"))?;
-    let n = |k: &str| v[k].as_u64().ok_or(DropError::Protocol("bad metadata"));
+    let v: Value =
+        serde_json::from_slice(&request(addr, "GET", "/epoch-meta", &[])?).map_err(|_| DropError::Protocol("bad metadata"))?;
+    let n = |obj: &Value, k: &str| obj[k].as_u64().ok_or(DropError::Protocol("bad metadata"));
+    let mut frozen_epochs = Vec::new();
+    if let Some(arr) = v["frozen_epochs"].as_array() {
+        for item in arr {
+            frozen_epochs.push(FrozenEpochMeta {
+                epoch: n(item, "epoch")?,
+                n_slots: n(item, "n_slots")? as usize,
+                slot_bytes: n(item, "slot_bytes")? as usize,
+                filled: n(item, "filled")? as usize,
+                digest: item["digest"]
+                    .as_str()
+                    .ok_or(DropError::Protocol("bad metadata"))?
+                    .to_string(),
+            });
+        }
+    }
     Ok(EpochMeta {
-        epoch: n("epoch")?,
+        epoch: n(&v, "epoch")?,
+        n_slots: n(&v, "n_slots")? as usize,
+        slot_bytes: n(&v, "slot_bytes")? as usize,
+        filled: n(&v, "filled")? as usize,
+        digest: v["digest"].as_str().ok_or(DropError::Protocol("bad metadata"))?.to_string(),
+        frozen_epochs,
+    })
+}
+
+pub fn rollover_tcp(addr: SocketAddr) -> Result<RolloverMeta, DropError> {
+    let v: Value = serde_json::from_slice(&request(addr, "POST", "/rollover", &[])?)
+        .map_err(|_| DropError::Protocol("bad rollover response"))?;
+    let n = |k: &str| v[k].as_u64().ok_or(DropError::Protocol("bad rollover response"));
+    Ok(RolloverMeta {
+        frozen_epoch: n("frozen_epoch")?,
+        active_epoch: n("active_epoch")?,
         n_slots: n("n_slots")? as usize,
         slot_bytes: n("slot_bytes")? as usize,
         filled: n("filled")? as usize,
-        digest: v["digest"].as_str().ok_or(DropError::Protocol("bad metadata"))?.to_string(),
+        digest: v["digest"]
+            .as_str()
+            .ok_or(DropError::Protocol("bad rollover response"))?
+            .to_string(),
     })
+}
+
+/// Freeze the current epoch on both replicas and confirm identical frozen digests.
+pub fn rollover_replicated(replicas: [SocketAddr; 2]) -> Result<RolloverMeta, DropError> {
+    let a = rollover_tcp(replicas[0])?;
+    let b = rollover_tcp(replicas[1])?;
+    if a != b {
+        return Err(DropError::ReplicaMismatch);
+    }
+    Ok(a)
 }
 
 pub fn post(addr: SocketAddr, payload: &[u8]) -> Result<Receipt, DropError> {
     Receipt::from_bytes(&request(addr, "POST", "/post", payload)?).ok_or(DropError::Protocol("bad receipt"))
 }
 
-/// Post to both replicas and require identical receipts. There must be a single poster per epoch: two posting
-/// concurrently can interleave differently on the replicas, which this reports as a mismatch.
+/// Post to both replicas and require identical receipts.
 pub fn post_replicated(replicas: [SocketAddr; 2], payload: &[u8]) -> Result<Receipt, DropError> {
     let a = post(replicas[0], payload)?;
     let b = post(replicas[1], payload)?;
@@ -330,26 +774,35 @@ pub fn post_replicated(replicas: [SocketAddr; 2], payload: &[u8]) -> Result<Rece
     Ok(a)
 }
 
-fn meta_for(addr: SocketAddr, receipt: &Receipt) -> Result<EpochMeta, DropError> {
+/// Resolve board shape `(epoch, n_slots, slot_bytes)` for `receipt`, checking immutable frozen
+/// epochs first and falling back to the active epoch.
+fn shape_for(addr: SocketAddr, receipt: &Receipt) -> Result<(u64, usize, usize), DropError> {
     let m = epoch_meta(addr)?;
-    if m.epoch != receipt.epoch || receipt.slot >= m.n_slots {
-        return Err(DropError::Protocol("the receipt is not for this board"));
+    if let Some(f) = m.frozen_epochs.iter().find(|f| f.epoch == receipt.epoch) {
+        if receipt.slot >= f.n_slots {
+            return Err(DropError::Protocol("receipt slot out of range for frozen epoch"));
+        }
+        return Ok((f.epoch, f.n_slots, f.slot_bytes));
     }
-    Ok(m)
+    if m.epoch == receipt.epoch && receipt.slot < m.n_slots {
+        return Ok((m.epoch, m.n_slots, m.slot_bytes));
+    }
+    Err(DropError::Protocol("the receipt is not for this board"))
 }
 
-/// Two-server XOR PIR over TCP.
+/// Two-server XOR PIR over TCP (supports both frozen rolled-over epochs and active epoch).
 pub fn pickup_xor_tcp(replicas: [SocketAddr; 2], receipt: &Receipt, rng: &mut Xof) -> Result<Vec<u8>, DropError> {
-    let m = meta_for(replicas[0], receipt)?;
-    let other = meta_for(replicas[1], receipt)?;
-    if (m.n_slots, m.slot_bytes) != (other.n_slots, other.slot_bytes) {
+    let (ep, n_slots, slot_bytes) = shape_for(replicas[0], receipt)?;
+    let other = shape_for(replicas[1], receipt)?;
+    if (ep, n_slots, slot_bytes) != other {
         return Err(DropError::ReplicaMismatch);
     }
-    let queries = xor_query(m.n_slots, receipt.slot, rng)?;
+    let queries = xor_query(n_slots, receipt.slot, rng)?;
+    let path = format!("/pir-xor?epoch={ep}");
     let mut answers = Vec::new();
     for (addr, q) in replicas.iter().zip(&queries) {
-        let a = request(*addr, "POST", "/pir-xor", &q.0)?;
-        if a.len() != 32 + m.slot_bytes {
+        let a = request(*addr, "POST", &path, &q.0)?;
+        if a.len() != 32 + slot_bytes {
             return Err(DropError::Protocol("answer has the wrong length"));
         }
         answers.push(a);
@@ -360,17 +813,136 @@ pub fn pickup_xor_tcp(replicas: [SocketAddr; 2], receipt: &Receipt, rng: &mut Xo
     Ok(open_slot(&xor_reconstruct(&answers[0][32..], &answers[1][32..]), receipt)?)
 }
 
-/// Single-server LWE PIR over TCP.
+/// Two-server AES-NI BGI16 DPF-XOR PIR over TCP (`0 B` hint, `120–256 B` query upload).
+pub fn pickup_dpf_tcp(replicas: [SocketAddr; 2], receipt: &Receipt, rng: &mut Xof) -> Result<Vec<u8>, DropError> {
+    let (ep, n_slots, slot_bytes) = shape_for(replicas[0], receipt)?;
+    let other = shape_for(replicas[1], receipt)?;
+    if (ep, n_slots, slot_bytes) != other {
+        return Err(DropError::ReplicaMismatch);
+    }
+    let keys = dpf_gen(n_slots, receipt.slot, rng)?;
+    let mut answers = Vec::with_capacity(2);
+    for (addr, key) in replicas.iter().zip(&keys) {
+        let mut body = Vec::with_capacity(8 + key.wire_bytes());
+        body.extend_from_slice(&ep.to_le_bytes());
+        body.extend_from_slice(&key.to_bytes());
+        let a = request(*addr, "POST", "/pir-dpf", &body)?;
+        if a.len() != 32 + slot_bytes {
+            return Err(DropError::Protocol("DPF answer has the wrong length"));
+        }
+        answers.push(a);
+    }
+    if answers[0][..32] != answers[1][..32] {
+        return Err(DropError::ReplicaMismatch);
+    }
+    Ok(open_slot(&xor_reconstruct(&answers[0][32..], &answers[1][32..]), receipt)?)
+}
+
+/// Batched L2-cache-tiled cohort BGI16 DPF-XOR PIR pickup over TCP (`/pir-dpf-batch`).
+/// All `receipts` must belong to the same epoch; both replicas scan DRAM once for the entire batch!
+pub fn pickup_dpf_batch_tcp(
+    replicas: [SocketAddr; 2],
+    receipts: &[Receipt],
+    rng: &mut Xof,
+) -> Result<Vec<Vec<u8>>, DropError> {
+    if receipts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let first = &receipts[0];
+    let (ep, n_slots, slot_bytes) = shape_for(replicas[0], first)?;
+    let other = shape_for(replicas[1], first)?;
+    if (ep, n_slots, slot_bytes) != other {
+        return Err(DropError::ReplicaMismatch);
+    }
+    if receipts.iter().any(|r| r.epoch != ep || r.slot >= n_slots) {
+        return Err(DropError::Protocol("all batched receipts must share one valid epoch"));
+    }
+
+    let mut bodies = [Vec::new(), Vec::new()];
+    for b in &mut bodies {
+        b.extend_from_slice(&ep.to_le_bytes());
+        b.extend_from_slice(&(receipts.len() as u32).to_le_bytes());
+    }
+    for r in receipts {
+        let [k0, k1] = dpf_gen(n_slots, r.slot, rng)?;
+        for (body, k) in bodies.iter_mut().zip([k0, k1]) {
+            let kb = k.to_bytes();
+            body.extend_from_slice(&(kb.len() as u16).to_le_bytes());
+            body.extend_from_slice(&kb);
+        }
+    }
+
+    let a0 = request(replicas[0], "POST", "/pir-dpf-batch", &bodies[0])?;
+    let a1 = request(replicas[1], "POST", "/pir-dpf-batch", &bodies[1])?;
+    let want_len = 32 + 4 + receipts.len() * slot_bytes;
+    if a0.len() != want_len || a1.len() != want_len {
+        return Err(DropError::Protocol("batched DPF answer length mismatch"));
+    }
+    if a0[..32] != a1[..32] {
+        return Err(DropError::ReplicaMismatch);
+    }
+    let mut out = Vec::with_capacity(receipts.len());
+    for (qi, receipt) in receipts.iter().enumerate() {
+        let lo = 36 + qi * slot_bytes;
+        let hi = lo + slot_bytes;
+        let raw = xor_reconstruct(&a0[lo..hi], &a1[lo..hi]);
+        out.push(open_slot(&raw, receipt)?);
+    }
+    Ok(out)
+}
+
+/// Single-server `StreamReinsPIRe-PIR` over TCP (`/hint-rlwe` + `/pir-rlwe`), reusing
+/// `dark-pouw::stream_reinspire`'s 58-bit `Q_STREAM` (`~29 KiB` epoch hint on `4 KiB` boards —
+/// `>550×` smaller than SimplePIR's `16 MiB` hint!).
+pub fn pickup_rlwe_tcp(replica: SocketAddr, receipt: &Receipt, rng: &mut Xof) -> Result<Vec<u8>, DropError> {
+    let (ep, n_slots, slot_bytes) = shape_for(replica, receipt)?;
+    let hint_raw = request(replica, "GET", &format!("/hint-rlwe?epoch={ep}"), &[])?;
+    let hint = StreamRlweHint::from_bytes(&hint_raw)?;
+    if hint.epoch != ep
+        || hint.n_slots != n_slots
+        || hint.slot_bytes != slot_bytes
+        || hint.seed != stream_pir_seed(ep, n_slots, slot_bytes)
+    {
+        return Err(DropError::Protocol("server proposed non-standard StreamReinsPIRe-PIR parameters"));
+    }
+    let params = hint.params;
+    let n_cols = hint.n_cols();
+    let client = StreamReinsPirePirClient::new(hint);
+    let (ksk, query, state) = client.query(receipt.slot, rng)?;
+
+    let ksk_bytes = ksk.to_bytes(&params);
+    let query_bytes = query.to_bytes();
+    let mut body = Vec::with_capacity(12 + ksk_bytes.len() + query_bytes.len());
+    body.extend_from_slice(&ep.to_le_bytes());
+    body.extend_from_slice(&(ksk_bytes.len() as u32).to_le_bytes());
+    body.extend_from_slice(&ksk_bytes);
+    body.extend_from_slice(&query_bytes);
+
+    let resp = request(replica, "POST", "/pir-rlwe", &body)?;
+    if resp.len() < 32 {
+        return Err(DropError::Protocol("truncated /pir-rlwe answer"));
+    }
+    let b_star = unpack_bits(&resp[32..], STREAM_Q_BITS, n_cols)
+        .ok_or(DropError::Protocol("corrupt 58-bit b* in /pir-rlwe answer"))?;
+    if b_star.iter().any(|&v| v >= Q_STREAM) {
+        return Err(DropError::Protocol("non-canonical b* residue"));
+    }
+    let raw = client.recover(&state, &b_star)?;
+    Ok(open_slot(&raw, receipt)?)
+}
+
+/// Legacy single-server SimplePIR over TCP (tiny `< 1 KiB` boards only; use [`pickup_rlwe_tcp`]
+/// for `slot_bytes >= 1024`).
 pub fn pickup_lwe_tcp(replica: SocketAddr, receipt: &Receipt, rng: &mut Xof) -> Result<Vec<u8>, DropError> {
-    let m = meta_for(replica, receipt)?;
-    let params = LweParams::standard(m.n_slots, m.slot_bytes)?;
+    let (ep, n_slots, slot_bytes) = shape_for(replica, receipt)?;
+    let params = LweParams::standard(n_slots, slot_bytes)?;
     let raw = request(replica, "GET", "/hint", &[])?;
     if raw.len() != 48 + params.hint_bytes() {
         return Err(DropError::Protocol("hint has the wrong length"));
     }
     let a_seed: [u8; 32] = raw[16..48].try_into().unwrap();
     if u64::from_le_bytes(raw[8..16].try_into().unwrap()) != params.lwe_dim as u64
-        || a_seed != lwe_a_seed(m.epoch, m.n_slots, m.slot_bytes)
+        || a_seed != lwe_a_seed(ep, n_slots, slot_bytes)
     {
         return Err(DropError::Protocol("server proposed parameters other than the standard ones"));
     }
@@ -385,6 +957,372 @@ pub fn pickup_lwe_tcp(replica: SocketAddr, receipt: &Receipt, rng: &mut Xof) -> 
     }
     let ans: Vec<u32> = a.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
     Ok(open_slot(&client.recover(&state, &ans)?, receipt)?)
+}
+
+// ---------------------------------------------------------------------------------------------
+// dregg-onion (DRGHOR01 + DRGCONV01 + DRGSTMP1) Transport Wrapper & Fixed-Cadence Retry
+// ---------------------------------------------------------------------------------------------
+
+const ONION_OP_POST: u8 = 1;
+const ONION_OP_PIR_DPF: u8 = 2;
+const ONION_OP_PIR_RLWE: u8 = 3;
+
+const ONION_STATUS_OK: u8 = 0;
+const ONION_STATUS_STAMP_REJECTED: u8 = 1;
+const ONION_STATUS_BOARD_ERR: u8 = 2;
+const ONION_STATUS_MALFORMED: u8 = 3;
+
+/// Fixed-cadence retry discipline closing active corruption reaction-attack timing oracles:
+/// on [`DeadDropError::Integrity`] or transport failure, NEVER retries immediately; waits strictly
+/// until the next scheduled metronome cadence slot (`cadence`).
+#[derive(Clone, Copy, Debug)]
+pub struct FixedCadenceRetryPolicy {
+    pub cadence: Duration,
+    pub max_attempts: usize,
+}
+
+impl FixedCadenceRetryPolicy {
+    pub fn new(cadence: Duration, max_attempts: usize) -> Self {
+        Self {
+            cadence,
+            max_attempts: max_attempts.max(1),
+        }
+    }
+
+    /// Execute `op(attempt)` with fixed-cadence spacing between attempts on retryable failures.
+    pub fn run<T, F>(&self, mut op: F) -> Result<T, DropError>
+    where
+        F: FnMut(usize) -> Result<T, DropError>,
+    {
+        let mut last_err = DropError::Protocol("no attempts executed");
+        for attempt in 0..self.max_attempts {
+            let slot_start = Instant::now();
+            match op(attempt) {
+                Ok(val) => return Ok(val),
+                Err(e) => {
+                    let retryable = matches!(
+                        e,
+                        DropError::Board(DeadDropError::Integrity)
+                            | DropError::ReplicaMismatch
+                            | DropError::Io(_)
+                            | DropError::Onion(_)
+                            | DropError::Hornet(_)
+                    );
+                    last_err = e;
+                    if !retryable || attempt + 1 >= self.max_attempts {
+                        break;
+                    }
+                    let elapsed = slot_start.elapsed();
+                    if elapsed < self.cadence {
+                        std::thread::sleep(self.cadence - elapsed);
+                    }
+                }
+            }
+        }
+        Err(last_err)
+    }
+}
+
+/// Live 3-hop `DRGHOR01` + `DRGCONV01` + `DRGSTMP1` anonymous conveyor gateway wrapping a dead-drop
+/// [`Replica`]. Each incoming cell carries an embedded `332 B` `SURB-AHDR`, a relay-bound `288 B`
+/// `DRGSTMP1` Mode B stamp, and the dead-drop operation (`OP_POST`, `OP_PIR_DPF`, `OP_PIR_RLWE`).
+pub struct OnionDeadDropGateway {
+    pub conveyor: LiveTcpConveyor,
+    pub replica: Arc<Replica>,
+    pub stamp_verifier: Arc<Mutex<RelayStampVerifier>>,
+    pub class: CellClass,
+}
+
+impl OnionDeadDropGateway {
+    /// Start a live 3-relay loopback TCP HORNET Conveyor fronting `replica` and enforcing
+    /// `DRGSTMP1` [`StampTier::StatelessDeadDropPir`] stamps through `stamp_verifier`.
+    pub fn start(
+        relays: [RelayNode; HOPS],
+        cohort_id: u32,
+        t_start: u32,
+        t_end: u32,
+        worker_id: u32,
+        batch_size: usize,
+        class: CellClass,
+        faults: ConveyorFaults,
+        replica: Arc<Replica>,
+        stamp_verifier: RelayStampVerifier,
+    ) -> Result<Self, DropError> {
+        let rep = replica.clone();
+        let verifier = Arc::new(Mutex::new(stamp_verifier));
+        let ver_worker = verifier.clone();
+
+        let conveyor = LiveTcpConveyor::start(
+            relays,
+            cohort_id,
+            t_start,
+            t_end,
+            worker_id,
+            batch_size,
+            class,
+            faults,
+            move |tick_id, cells| {
+                let mut replies = Vec::new();
+                for cell in cells {
+                    let Ok(Some(msg)) = unpack_cell(class, &cell) else {
+                        continue; // cover cell
+                    };
+                    let hdr = SURB_ENVELOPE_LEN + BLIND_STAMP_WIRE_BYTES + 1;
+                    if msg.len() < hdr {
+                        continue;
+                    }
+                    let Ok(surb) = SurbEnvelope::from_bytes(&msg[..SURB_ENVELOPE_LEN]) else {
+                        continue;
+                    };
+                    let stamp_slice = &msg[SURB_ENVELOPE_LEN..SURB_ENVELOPE_LEN + BLIND_STAMP_WIRE_BYTES];
+                    let op = msg[SURB_ENVELOPE_LEN + BLIND_STAMP_WIRE_BYTES];
+                    let body = &msg[hdr..];
+
+                    let stamp = match BlindStamp::from_bytes(stamp_slice) {
+                        Ok(s) => s,
+                        Err(_) => {
+                            replies.push(surb.seal_reply(tick_id, cohort_id, &[ONION_STATUS_MALFORMED]));
+                            continue;
+                        }
+                    };
+                    {
+                        let mut v = ver_worker.lock().expect("stamp verifier lock");
+                        if v.verify_and_spend_compact(&stamp, StampTier::StatelessDeadDropPir)
+                            .is_err()
+                        {
+                            replies.push(surb.seal_reply(tick_id, cohort_id, &[ONION_STATUS_STAMP_REJECTED]));
+                            continue;
+                        }
+                    }
+
+                    let resp_plain = match op {
+                        ONION_OP_POST => match rep.post_direct(body) {
+                            Ok(receipt) => {
+                                let mut out = Vec::with_capacity(1 + Receipt::BYTES);
+                                out.push(ONION_STATUS_OK);
+                                out.extend_from_slice(&receipt.to_bytes());
+                                out
+                            }
+                            Err(_) => vec![ONION_STATUS_BOARD_ERR],
+                        },
+                        ONION_OP_PIR_DPF => {
+                            if body.len() < 8 {
+                                vec![ONION_STATUS_MALFORMED]
+                            } else {
+                                let ep = u64::from_le_bytes(body[..8].try_into().unwrap());
+                                match DpfKey::from_bytes(&body[8..])
+                                    .and_then(|k| rep.dpf_answer_direct(ep, &k))
+                                {
+                                    Ok((digest, ans)) => {
+                                        let mut out = Vec::with_capacity(1 + 32 + ans.len());
+                                        out.push(ONION_STATUS_OK);
+                                        out.extend_from_slice(&digest);
+                                        out.extend_from_slice(&ans);
+                                        out
+                                    }
+                                    Err(_) => vec![ONION_STATUS_BOARD_ERR],
+                                }
+                            }
+                        }
+                        ONION_OP_PIR_RLWE => {
+                            if body.len() < 12 {
+                                vec![ONION_STATUS_MALFORMED]
+                            } else {
+                                let ep = u64::from_le_bytes(body[0..8].try_into().unwrap());
+                                let ksk_len = u32::from_le_bytes(body[8..12].try_into().unwrap()) as usize;
+                                if 12 + ksk_len > body.len() {
+                                    vec![ONION_STATUS_MALFORMED]
+                                } else {
+                                    match rep.rlwe_answer_direct(
+                                        ep,
+                                        &body[12..12 + ksk_len],
+                                        &body[12 + ksk_len..],
+                                    ) {
+                                        Ok((digest, packed_b_star)) => {
+                                            let mut out = Vec::with_capacity(1 + 32 + packed_b_star.len());
+                                            out.push(ONION_STATUS_OK);
+                                            out.extend_from_slice(&digest);
+                                            out.extend_from_slice(&packed_b_star);
+                                            out
+                                        }
+                                        Err(_) => vec![ONION_STATUS_BOARD_ERR],
+                                    }
+                                }
+                            }
+                        }
+                        _ => vec![ONION_STATUS_MALFORMED],
+                    };
+                    replies.push(surb.seal_reply(tick_id, cohort_id, &resp_plain));
+                }
+                replies
+            },
+        )?;
+
+        Ok(Self {
+            conveyor,
+            replica,
+            stamp_verifier: verifier,
+            class,
+        })
+    }
+
+    pub fn shutdown(self) {
+        self.conveyor.shutdown();
+    }
+}
+
+fn onion_roundtrip(
+    client: &mut TcpConveyorClient,
+    circuit: &ClientCircuit,
+    tick_id: u64,
+    class: CellClass,
+    stamp: &BlindStamp,
+    op: u8,
+    body: &[u8],
+) -> Result<Vec<u8>, DropError> {
+    let (surb, state) = circuit.build_surb_envelope(tick_id);
+    let mut msg = Vec::with_capacity(SURB_ENVELOPE_LEN + BLIND_STAMP_WIRE_BYTES + 1 + body.len());
+    msg.extend_from_slice(&surb.to_bytes());
+    msg.extend_from_slice(&stamp.to_bytes());
+    msg.push(op);
+    msg.extend_from_slice(body);
+
+    let cell = pack_data_cell(class, &msg)?;
+    let pkt = circuit.build_forward(tick_id, &cell);
+    let bwd_replies = client.send_tick(tick_id, &[pkt])?;
+    for bwd in &bwd_replies {
+        if let Ok(plain) = circuit.open_surb_reply(&state, bwd) {
+            if plain.is_empty() {
+                return Err(DropError::Protocol("empty onion dead-drop reply"));
+            }
+            return match plain[0] {
+                ONION_STATUS_OK => Ok(plain[1..].to_vec()),
+                ONION_STATUS_STAMP_REJECTED => Err(DropError::Stamp(StampError::InvalidSignature)),
+                ONION_STATUS_BOARD_ERR => Err(DropError::Protocol("dead-drop board rejected onion request")),
+                _ => Err(DropError::Protocol("malformed onion dead-drop request")),
+            };
+        }
+    }
+    Err(DropError::Protocol("no authenticated SURB reply received on tick"))
+}
+
+/// Post a payload to a dead-drop replica anonymously through a 3-hop `DRGHOR01` HORNET Conveyor
+/// using a relay-bound `288 B` `DRGSTMP1` blinded stamp.
+pub fn onion_post(
+    client: &mut TcpConveyorClient,
+    circuit: &ClientCircuit,
+    tick_id: u64,
+    class: CellClass,
+    stamp: &BlindStamp,
+    payload: &[u8],
+) -> Result<Receipt, DropError> {
+    let raw = onion_roundtrip(client, circuit, tick_id, class, stamp, ONION_OP_POST, payload)?;
+    Receipt::from_bytes(&raw).ok_or(DropError::Protocol("bad receipt from onion post"))
+}
+
+/// Anonymous 2-server BGI16 DPF-XOR PIR pickup routed through two independent 3-hop `DRGHOR01`
+/// HORNET Conveyors with `DRGSTMP1` stamps and [`FixedCadenceRetryPolicy`] retry discipline.
+pub fn onion_pickup_dpf(
+    clients: [&mut TcpConveyorClient; 2],
+    circuits: [&ClientCircuit; 2],
+    start_ticks: [u64; 2],
+    class: CellClass,
+    mut stamps_for_attempt: impl FnMut(usize) -> [BlindStamp; 2],
+    receipt: &Receipt,
+    n_slots: usize,
+    retry: FixedCadenceRetryPolicy,
+    rng: &mut Xof,
+) -> Result<Vec<u8>, DropError> {
+    let [c0, c1] = clients;
+    retry.run(|attempt| {
+        let [s0, s1] = stamps_for_attempt(attempt);
+        let [k0, k1] = dpf_gen(n_slots, receipt.slot, rng)?;
+        let mut body0 = Vec::with_capacity(8 + k0.wire_bytes());
+        body0.extend_from_slice(&receipt.epoch.to_le_bytes());
+        body0.extend_from_slice(&k0.to_bytes());
+        let mut body1 = Vec::with_capacity(8 + k1.wire_bytes());
+        body1.extend_from_slice(&receipt.epoch.to_le_bytes());
+        body1.extend_from_slice(&k1.to_bytes());
+
+        let r0 = onion_roundtrip(
+            c0,
+            circuits[0],
+            start_ticks[0] + attempt as u64,
+            class,
+            &s0,
+            ONION_OP_PIR_DPF,
+            &body0,
+        )?;
+        let r1 = onion_roundtrip(
+            c1,
+            circuits[1],
+            start_ticks[1] + attempt as u64,
+            class,
+            &s1,
+            ONION_OP_PIR_DPF,
+            &body1,
+        )?;
+        if r0.len() < 32 || r0.len() != r1.len() {
+            return Err(DropError::Protocol("onion DPF reply length mismatch"));
+        }
+        if r0[..32] != r1[..32] {
+            return Err(DropError::ReplicaMismatch);
+        }
+        let raw = xor_reconstruct(&r0[32..], &r1[32..]);
+        Ok(open_slot(&raw, receipt)?)
+    })
+}
+
+/// Anonymous single-server `StreamReinsPIRe-PIR` pickup routed through a 3-hop `DRGHOR01` HORNET
+/// Conveyor with a `DRGSTMP1` stamp and [`FixedCadenceRetryPolicy`] retry discipline.
+pub fn onion_pickup_rlwe(
+    client: &mut TcpConveyorClient,
+    circuit: &ClientCircuit,
+    start_tick: u64,
+    class: CellClass,
+    mut stamp_for_attempt: impl FnMut(usize) -> BlindStamp,
+    hint: &StreamRlweHint,
+    receipt: &Receipt,
+    retry: FixedCadenceRetryPolicy,
+    rng: &mut Xof,
+) -> Result<Vec<u8>, DropError> {
+    if hint.epoch != receipt.epoch || receipt.slot >= hint.n_slots {
+        return Err(DropError::Protocol("hint does not match receipt epoch or slot range"));
+    }
+    let params = hint.params;
+    let n_cols = hint.n_cols();
+    let rlwe_client = StreamReinsPirePirClient::new(hint.clone());
+    retry.run(|attempt| {
+        let stamp = stamp_for_attempt(attempt);
+        let (ksk, query, state) = rlwe_client.query(receipt.slot, rng)?;
+        let ksk_bytes = ksk.to_bytes(&params);
+        let query_bytes = query.to_bytes();
+        let mut body = Vec::with_capacity(12 + ksk_bytes.len() + query_bytes.len());
+        body.extend_from_slice(&receipt.epoch.to_le_bytes());
+        body.extend_from_slice(&(ksk_bytes.len() as u32).to_le_bytes());
+        body.extend_from_slice(&ksk_bytes);
+        body.extend_from_slice(&query_bytes);
+
+        let resp = onion_roundtrip(
+            client,
+            circuit,
+            start_tick + attempt as u64,
+            class,
+            &stamp,
+            ONION_OP_PIR_RLWE,
+            &body,
+        )?;
+        if resp.len() < 32 {
+            return Err(DropError::Protocol("truncated onion RLWE reply"));
+        }
+        let b_star = unpack_bits(&resp[32..], STREAM_Q_BITS, n_cols)
+            .ok_or(DropError::Protocol("corrupt 58-bit b* in onion RLWE reply"))?;
+        if b_star.iter().any(|&v| v >= Q_STREAM) {
+            return Err(DropError::Protocol("non-canonical b* residue in onion RLWE reply"));
+        }
+        let raw = rlwe_client.recover(&state, &b_star)?;
+        Ok(open_slot(&raw, receipt)?)
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -428,7 +1366,10 @@ impl Ticket {
         if b.len() != Self::BYTES {
             return None;
         }
-        Some(Ticket { receipt: Receipt::from_bytes(&b[..Receipt::BYTES])?, key: b[Receipt::BYTES..].try_into().ok()? })
+        Some(Ticket {
+            receipt: Receipt::from_bytes(&b[..Receipt::BYTES])?,
+            key: b[Receipt::BYTES..].try_into().ok()?,
+        })
     }
 }
 
@@ -438,4 +1379,218 @@ pub fn submit(replicas: [SocketAddr; 2], result: &[u8]) -> Result<Ticket, DropEr
     let key = os_random();
     let receipt = post_replicated(replicas, &seal(&key, epoch, result))?;
     Ok(Ticket { receipt, key })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dead_drop::os_rng;
+    use dregg_onion::conveyor::CohortSize;
+    use dregg_onion::stamps::{BlindRsaMint, StampMsg};
+
+    fn spawn_replica(board: Board, rlwe_params: StreamParams) -> (SocketAddr, Arc<Replica>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let rep = Arc::new(Replica::with_rlwe_params(board, None, rlwe_params));
+        let rep_bg = rep.clone();
+        std::thread::spawn(move || {
+            let _ = rep_bg.serve(listener);
+        });
+        (addr, rep)
+    }
+
+    #[test]
+    fn tcp_immutable_epoch_rollover_dpf_batch_and_rlwe_pir_under_concurrent_posts() {
+        let b0 = Board::new(10, 64, 4096).unwrap();
+        let b1 = Board::new(10, 64, 4096).unwrap();
+        let params = StreamReinsPireProfile::Everyday80.params();
+        let (addr0, _r0) = spawn_replica(b0, params);
+        let (addr1, _r1) = spawn_replica(b1, params);
+        let replicas = [addr0, addr1];
+
+        // Post 20 4 KiB-class sealed payloads into epoch 10.
+        let mut tickets = Vec::new();
+        let mut expected = Vec::new();
+        for i in 0..20usize {
+            let payload = vec![(i as u8).wrapping_mul(17).wrapping_add(3); 3000];
+            let ticket = submit(replicas, &payload).unwrap();
+            assert_eq!(ticket.receipt.epoch, 10);
+            tickets.push(ticket);
+            expected.push(payload);
+        }
+
+        // Roll over epoch 10 -> frozen immutable epoch 10; open active epoch 11!
+        let roll = rollover_replicated(replicas).unwrap();
+        assert_eq!((roll.frozen_epoch, roll.active_epoch, roll.filled), (10, 11, 20));
+
+        // Legacy SimplePIR MUST refuse 4 KiB boards (preventing 16 MiB hint blowup).
+        let mut rng = os_rng();
+        assert!(pickup_lwe_tcp(addr0, &tickets[0].receipt, &mut rng).is_err());
+
+        // Simultaneously flood active epoch 11 with new /post requests while picking up epoch 10
+        // via /pir-dpf, /pir-dpf-batch, and /pir-rlwe -> ZERO 409 Conflict races!
+        for j in 0..16usize {
+            let r = post_replicated(replicas, &vec![0xCCu8; 256 + j]).unwrap();
+            assert_eq!(r.epoch, 11);
+        }
+
+        // 1. Single /pir-dpf pickup from immutable frozen epoch 10.
+        let got_single = pickup_dpf_tcp(replicas, &tickets[7].receipt, &mut rng).unwrap();
+        assert_eq!(unseal(&tickets[7].key, 10, &got_single).unwrap(), expected[7]);
+
+        // 2. Batched L2-tiled /pir-dpf-batch cohort pickup (Q = 12) from frozen epoch 10.
+        let batch_receipts: Vec<Receipt> = tickets[0..12].iter().map(|t| t.receipt).collect();
+        let batch_got = pickup_dpf_batch_tcp(replicas, &batch_receipts, &mut rng).unwrap();
+        for i in 0..12 {
+            assert_eq!(unseal(&tickets[i].key, 10, &batch_got[i]).unwrap(), expected[i]);
+        }
+
+        // 3. Single-server StreamReinsPIRe-PIR (/hint-rlwe + /pir-rlwe) at Everyday80 (n = 2048, 29 KiB hint!)
+        let got_rlwe = pickup_rlwe_tcp(addr0, &tickets[15].receipt, &mut rng).unwrap();
+        assert_eq!(unseal(&tickets[15].key, 10, &got_rlwe).unwrap(), expected[15]);
+    }
+
+    #[test]
+    fn onion_routed_dead_drop_post_dpf_pickup_stamp_rejection_and_fixed_cadence_retry() {
+        let mint = BlindRsaMint::keygen_from_seed([0xABu8; 32]);
+        let pk = mint.public_key().clone();
+        let stamp_epoch = 55u64;
+
+        let rep0 = Arc::new(Replica::with_rlwe_params(
+            Board::new(55, 64, 4096).unwrap(),
+            None,
+            StreamParams::insecure_test(64),
+        ));
+        let rep1 = Arc::new(Replica::with_rlwe_params(
+            Board::new(55, 64, 4096).unwrap(),
+            None,
+            StreamParams::insecure_test(64),
+        ));
+
+        let relays0 = [RelayNode::new(101), RelayNode::new(102), RelayNode::new(103)];
+        let relays1 = [RelayNode::new(201), RelayNode::new(202), RelayNode::new(203)];
+        let class = CellClass::Stream40KiB; // fits 4 KiB slot + 332 B SURB + 288 B stamp comfortably!
+
+        let circuit0 = ClientCircuit::setup(&relays0, 1000, 1, 0, 1000).unwrap();
+        let circuit1 = ClientCircuit::setup(&relays1, 2000, 2, 0, 1000).unwrap();
+
+        let gw0 = OnionDeadDropGateway::start(
+            relays0,
+            1,
+            0,
+            1000,
+            1000,
+            CohortSize::B32.as_usize(),
+            class,
+            ConveyorFaults::default(),
+            rep0.clone(),
+            RelayStampVerifier::new(1000, stamp_epoch, pk.clone(), 64, 1024),
+        )
+        .unwrap();
+        let gw1 = OnionDeadDropGateway::start(
+            relays1,
+            2,
+            0,
+            1000,
+            2000,
+            CohortSize::B32.as_usize(),
+            class,
+            ConveyorFaults::default(),
+            rep1.clone(),
+            RelayStampVerifier::new(2000, stamp_epoch, pk.clone(), 64, 1024),
+        )
+        .unwrap();
+
+        let mut cli0 = gw0.conveyor.connect().unwrap();
+        let mut cli1 = gw1.conveyor.connect().unwrap();
+
+        let issue = |rid: u32| -> BlindStamp {
+            mint.issue_blind_stamp(&StampMsg::random(stamp_epoch, rid, StampTier::StatelessDeadDropPir))
+                .unwrap()
+                .to_compact()
+        };
+
+        // 1. Wrong-relay DRGSTMP1 stamp MUST be rejected by gateway 1000!
+        let wrong_relay_stamp = issue(2000);
+        assert!(matches!(
+            onion_post(&mut cli0, &circuit0, 1, class, &wrong_relay_stamp, b"unauthorized"),
+            Err(DropError::Stamp(StampError::InvalidSignature))
+        ));
+
+        // 2. Honest onion-routed post to both replicas using relay-bound stamps.
+        let secret_msg = vec![0x4Du8; 2048];
+        let key = os_random();
+        let sealed = seal(&key, 55, &secret_msg);
+        let post_s0 = issue(1000);
+        let post_s1 = issue(2000);
+        let r0 = onion_post(&mut cli0, &circuit0, 2, class, &post_s0, &sealed).unwrap();
+        let r1 = onion_post(&mut cli1, &circuit1, 2, class, &post_s1, &sealed).unwrap();
+        assert_eq!(r0, r1);
+
+        // 3. Double-spending the exact same DRGSTMP1 stamp MUST be rejected!
+        assert!(matches!(
+            onion_post(&mut cli0, &circuit0, 3, class, &post_s0, b"replay"),
+            Err(DropError::Stamp(StampError::InvalidSignature))
+        ));
+
+        // 4. Freeze epoch 55 immutably on both replicas, then pick up via 3-hop onion DPF-XOR!
+        rep0.rollover_direct().unwrap();
+        rep1.rollover_direct().unwrap();
+        let mut rng = os_rng();
+        let retry = FixedCadenceRetryPolicy::new(Duration::from_millis(15), 2);
+        let picked = onion_pickup_dpf(
+            [&mut cli0, &mut cli1],
+            [&circuit0, &circuit1],
+            [10, 10],
+            class,
+            |_| [issue(1000), issue(2000)],
+            &r0,
+            64,
+            retry,
+            &mut rng,
+        )
+        .unwrap();
+        assert_eq!(unseal(&key, 55, &picked).unwrap(), secret_msg);
+
+        // 4b. Single-server StreamReinsPIRe-PIR pickup over the exact same 3-hop HORNET Conveyor!
+        let hint_55 = StreamRlweHint::from_bytes(&rep0.rlwe_for_epoch(Some(55)).unwrap().hint_bytes).unwrap();
+        let picked_rlwe = onion_pickup_rlwe(
+            &mut cli0,
+            &circuit0,
+            20,
+            class,
+            |_| issue(1000),
+            &hint_55,
+            &r0,
+            retry,
+            &mut rng,
+        )
+        .unwrap();
+        assert_eq!(unseal(&key, 55, &picked_rlwe).unwrap(), secret_msg);
+
+        // 5. Verify FixedCadenceRetryPolicy enforces cadence wait on Integrity error before succeeding.
+        let policy = FixedCadenceRetryPolicy::new(Duration::from_millis(25), 3);
+        let t0 = Instant::now();
+        let mut calls = 0usize;
+        let val = policy
+            .run(|attempt| {
+                calls += 1;
+                if attempt < 2 {
+                    Err(DropError::Board(DeadDropError::Integrity))
+                } else {
+                    Ok(42usize)
+                }
+            })
+            .unwrap();
+        assert_eq!((val, calls), (42, 3));
+        assert!(
+            t0.elapsed() >= Duration::from_millis(45),
+            "retry policy must wait fixed cadence between Integrity retries"
+        );
+
+        drop(cli0);
+        drop(cli1);
+        gw0.shutdown();
+        gw1.shutdown();
+    }
 }

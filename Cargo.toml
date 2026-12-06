@@ -80,6 +80,9 @@ members = [
 
     # tee-verify (edition 2024)
     "tee-verify/crates/tee-verify-core",
+
+    # onion (edition 2024)
+    "onion/crates/dregg-onion",
 ]
 
 # Standalone #![no_std] Solana SBF programs, Charon/Aeneas extraction roots,
@@ -191,6 +194,8 @@ keygate-broker = { path = "keygate/crates/keygate-broker" }
 keygate = { path = "keygate/crates/keygate" }
 
 tee-verify-core = { path = "tee-verify/crates/tee-verify-core" }
+
+dregg-onion = { path = "onion/crates/dregg-onion" }
 
 # ---- Shared external crates ----
 aes = "0.8"
