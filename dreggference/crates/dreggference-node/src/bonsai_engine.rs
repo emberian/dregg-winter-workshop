@@ -40,13 +40,16 @@ use dark_3pc_core::mpc::ring::linear::Codes;
 use dark_pouw::bonsai_ternary_pouw::IntWeight;
 use dark_pouw::proof_freivalds::weight_digest_i8;
 use dark_pouw::stream_reinspire::{
-    pack_bits, unpack_bits, DirectStreamSketch, PrestagedMask, StreamLayerParams,
-    StreamMaskPublic, StreamParams, StreamReject, StreamResponse, StreamServerLayer,
+    pack_bits, unpack_bits, DirectStreamSketch, KskUpload, PrestagedMask, StreamLayerParams,
+    StreamMaskPublic, StreamParams, StreamQuery, StreamReject, StreamResponse, StreamServerLayer,
     StreamSession, WorkerReceipt, WORKER_MANIFEST_DOMAIN, WORKER_RECEIPT_WIRE_BYTES, Q_STREAM,
 };
 use dark_pouw::xof::{Digest, SeedSource};
+use dreggference_wire::col_dispute::dispute58::CaseKind;
+use ed25519_dalek::SigningKey;
 use rayon::prelude::*;
 use sha2::{Digest as Sha2Digest, Sha256};
+use solana_address::Address;
 
 use crate::gguf_import::{
     decode_ptq1_f32_blocks, quantize_activations_absmax, quantize_ptq1_columns,
@@ -55,6 +58,11 @@ use crate::gguf_import::{
 };
 use crate::http_node::STREAM_CRS;
 use crate::inference::{InferenceError, SecurityTier};
+use crate::stream_dispute::{
+    produce_signed_stream_receipt, Dispute58CourtOutcome, PendingDispute58Evidence,
+    SignedStreamQueryAuth, SignedStreamReceipt, StreamModelCommitments, WorkerCourtStrategy,
+    SIGNED_QAUTH_WIRE_BYTES, SIGNED_STREAM_RECEIPT_WIRE_BYTES,
+};
 
 /// Dynamic bit-width of `Q_STREAM` (`54` or `58` depending on active modulus).
 #[inline]
@@ -176,6 +184,9 @@ pub struct BonsaiProjStats {
     pub total_limbs: usize,
     pub sk_reads: u64,
     pub verified_receipts: usize,
+    pub verified_stream_receipts: usize,
+    pub rejected_queries: usize,
+    pub rejected_sk_reads: u64,
     pub setup_ms: f64,
     pub prestage_ms: f64,
     pub infer_ms: f64,
@@ -1359,17 +1370,244 @@ struct ActiveWavefrontStep {
     prestaged: HashMap<String, PrestagedMask>,
 }
 
+// -----------------------------------------------------------------------------------------------
+// `Dispute58` `QAUTH` + `SignedStreamReceipt` Recording & Court Evidence Capture
+// -----------------------------------------------------------------------------------------------
+
+/// Configuration enabling canonical 58-bit `Dispute58` `QAUTH` (`DRGCHN/QAUTH/v1`) and
+/// `SignedStreamReceipt` (`DRGCHN/SRCPT/v1`) recording on a confidential Bonsai backend.
+#[derive(Clone)]
+pub struct StreamDisputeConfig {
+    /// Channel PDA or bond-direct dispute channel identifier (`32 B`).
+    pub channel: [u8; 32],
+    /// On-chain `ModelRecord` ID.
+    pub model_id: u64,
+    /// Per-query fee bound into both `SignedStreamQueryAuth` and `SignedStreamReceipt`.
+    pub fee_per_query: u64,
+    /// Client Ed25519 signing key for pre-execution `DRGCHN/QAUTH/v1` authorization.
+    pub client_sk: SigningKey,
+    /// Current Solana slot (sets `QAUTH.min_slot`, worker `issued_slot`, and `observed_slot`).
+    pub current_slot: u64,
+    /// Maximum allowed slot skew between `issued_slot` and `observed_slot`.
+    pub max_slot_skew: u64,
+    /// When `true`, also retain full [`PendingDispute58Evidence`] bundles for honest accepted
+    /// projections (enabling post-hoc audit / honest-exoneration court verification). Rejected
+    /// projections ALWAYS capture a complete [`PendingDispute58Evidence`] bundle regardless.
+    pub retain_honest_evidence: bool,
+}
+
+impl std::fmt::Debug for StreamDisputeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamDisputeConfig")
+            .field("model_id", &self.model_id)
+            .field("fee_per_query", &self.fee_per_query)
+            .field("current_slot", &self.current_slot)
+            .field("max_slot_skew", &self.max_slot_skew)
+            .field("retain_honest_evidence", &self.retain_honest_evidence)
+            .field("client_pubkey", &self.client_sk.verifying_key().to_bytes())
+            .finish()
+    }
+}
+
+/// Stateful `Dispute58` receipt-recording hook shared by [`InProcessStreamReinsPireBackend`],
+/// [`DisputeBackedStreamBackend`], and [`TcpDarkPouwWorkerBackend`].
+///
+/// For every confidential projection:
+/// 1. Signs a fresh monotonic [`SignedStreamQueryAuth`] (`QAUTH` binding `query_root`, `ksk_root`,
+///    `min_slot`, `seq`, `fee`) before worker execution;
+/// 2. Verifies the worker's [`SignedStreamReceipt`] (`DRGCHN/SRCPT/v1`) against `QAUTH` and the
+///    wire `b*` BEFORE `DirectStreamSketch` / decryption (`sk_reads == 0` on mismatch);
+/// 3. Captures a complete [`PendingDispute58Evidence`] bundle whenever `DirectStreamSketch`
+///    rejects a corrupted `Y` (Case B) or corrupted `b*`/packing (Case A) at `sk_reads == 0`.
+pub struct StreamDisputeRecorder {
+    pub cfg: StreamDisputeConfig,
+    next_seq: u64,
+    next_matrix_idx: u32,
+    matrix_indices: HashMap<String, u32>,
+    verified_receipts: Vec<SignedStreamReceipt>,
+    honest_evidence: Vec<PendingDispute58Evidence>,
+    pending_disputes: Vec<PendingDispute58Evidence>,
+    last_qauth: Option<SignedStreamQueryAuth>,
+    last_stream_receipt: Option<SignedStreamReceipt>,
+}
+
+impl StreamDisputeRecorder {
+    pub fn new(cfg: StreamDisputeConfig) -> Self {
+        Self {
+            cfg,
+            next_seq: 1,
+            next_matrix_idx: 0,
+            matrix_indices: HashMap::new(),
+            verified_receipts: Vec::new(),
+            honest_evidence: Vec::new(),
+            pending_disputes: Vec::new(),
+            last_qauth: None,
+            last_stream_receipt: None,
+        }
+    }
+
+    pub fn register_matrix_index(&mut self, weight_name: &str, matrix_idx: u32) {
+        self.matrix_indices.insert(weight_name.to_string(), matrix_idx);
+        self.next_matrix_idx = self.next_matrix_idx.max(matrix_idx.saturating_add(1));
+    }
+
+    pub fn register_model_weights(&mut self, weights: &[&BonsaiPtq1Weight]) {
+        for (idx, w) in weights.iter().enumerate() {
+            if !self.matrix_indices.contains_key(&w.name) {
+                self.register_matrix_index(&w.name, idx as u32);
+            }
+        }
+    }
+
+    pub fn matrix_idx_for(&mut self, weight_name: &str) -> u32 {
+        if let Some(&idx) = self.matrix_indices.get(weight_name) {
+            idx
+        } else {
+            let idx = self.next_matrix_idx;
+            self.next_matrix_idx = self.next_matrix_idx.saturating_add(1);
+            self.matrix_indices.insert(weight_name.to_string(), idx);
+            idx
+        }
+    }
+
+    pub fn set_current_slot(&mut self, slot: u64) {
+        self.cfg.current_slot = slot;
+    }
+
+    /// Sign a fresh monotonic `DRGCHN/QAUTH/v1` binding `(channel, seq, query_root, ksk_root, min_slot, fee)`.
+    pub fn sign_query_auth(
+        &mut self,
+        query: &StreamQuery,
+        upload: &[KskUpload],
+    ) -> Result<SignedStreamQueryAuth, InferenceError> {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        let auth = SignedStreamQueryAuth::sign(
+            self.cfg.channel,
+            seq,
+            query,
+            upload,
+            self.cfg.current_slot,
+            self.cfg.fee_per_query,
+            &self.cfg.client_sk,
+        )
+        .map_err(engine_err)?;
+        self.last_qauth = Some(auth);
+        Ok(auth)
+    }
+
+    /// Pre-decrypt acceptance gate for a worker's [`SignedStreamReceipt`] against `auth` and `resp`.
+    pub fn verify_receipt_pre_decrypt(
+        &self,
+        auth: &SignedStreamQueryAuth,
+        receipt: &SignedStreamReceipt,
+        resp: &StreamResponse,
+    ) -> Result<(), InferenceError> {
+        receipt
+            .verify_against_client_auth(auth, resp, self.cfg.current_slot, self.cfg.max_slot_skew)
+            .map_err(|_| InferenceError::StreamRejected(StreamReject::Direct))
+    }
+
+    pub fn record_rejected(&mut self, evidence: PendingDispute58Evidence) {
+        self.last_stream_receipt = Some(evidence.receipt);
+        self.pending_disputes.push(evidence);
+    }
+
+    pub fn record_accepted(
+        &mut self,
+        honest_evidence: Option<PendingDispute58Evidence>,
+        receipt: SignedStreamReceipt,
+    ) {
+        self.last_stream_receipt = Some(receipt);
+        self.verified_receipts.push(receipt);
+        if let Some(ev) = honest_evidence {
+            self.honest_evidence.push(ev);
+        }
+    }
+
+    pub fn pending_disputes(&self) -> &[PendingDispute58Evidence] {
+        &self.pending_disputes
+    }
+
+    pub fn take_pending_disputes(&mut self) -> Vec<PendingDispute58Evidence> {
+        std::mem::take(&mut self.pending_disputes)
+    }
+
+    pub fn last_pending_dispute(&self) -> Option<&PendingDispute58Evidence> {
+        self.pending_disputes.last()
+    }
+
+    pub fn honest_evidence(&self) -> &[PendingDispute58Evidence] {
+        &self.honest_evidence
+    }
+
+    pub fn verified_receipts(&self) -> &[SignedStreamReceipt] {
+        &self.verified_receipts
+    }
+
+    pub fn last_qauth(&self) -> Option<&SignedStreamQueryAuth> {
+        self.last_qauth.as_ref()
+    }
+
+    pub fn last_stream_receipt(&self) -> Option<&SignedStreamReceipt> {
+        self.last_stream_receipt.as_ref()
+    }
+}
+
+struct InProcessDisputeHook {
+    recorder: StreamDisputeRecorder,
+    worker_sk: SigningKey,
+}
+
+/// Test-only worker corruption mode for exercising Case B (`Y` matmul fraud) and Case A (`b*`
+/// packing fraud) inside a live `BonsaiEngine` forward pass.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub enum InProcessFaultMode {
+    /// Case B matmul corruption: worker lies in `Y[row, col] += delta` AND `b*[row, col] += delta`,
+    /// committing the lying `Y` into `SignedStreamReceipt::y_root` while keeping packing consistent.
+    CorruptY { row: usize, col: usize, delta: u64 },
+    /// Case A packing corruption: worker commits the HONEST `Y` into `SignedStreamReceipt::y_root`
+    /// but corrupts `b*[row, col] += delta` so `b* - Y != <h_j, ksk_b>`.
+    CorruptBStarPacking { row: usize, col: usize, delta: u64 },
+}
+
+/// Test-only targeted fault-injection trigger for `InProcessStreamReinsPireBackend`.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub struct InProcessFaultInjection {
+    pub target_weight: Option<String>,
+    pub target_query_1based: Option<usize>,
+    pub mode: InProcessFaultMode,
+}
+
+#[cfg(test)]
+impl InProcessFaultInjection {
+    fn matches(&self, weight_name: &str, query_1based: usize) -> bool {
+        let w_ok = self
+            .target_weight
+            .as_deref()
+            .is_none_or(|t| t == weight_name);
+        let q_ok = self
+            .target_query_1based
+            .is_none_or(|q| q == query_1based);
+        w_ok && q_ok
+    }
+}
+
 /// In-process confidential `StreamReinsPIRe` backend running real `StreamServerLayer` +
-/// `StreamSession` + pre-decrypt `DirectStreamSketch` verification (`sk_reads == 0` on tamper).
+/// `StreamSession` + pre-decrypt `DirectStreamSketch` verification (`sk_reads == 0` on tamper),
+/// with optional `Dispute58` `QAUTH` + `SignedStreamReceipt` recording.
 pub struct InProcessStreamReinsPireBackend {
     pub cfg: BonsaiRunConfig,
     prepared: HashMap<String, Arc<PreparedStreamLayer>>,
+    commitments: HashMap<String, Arc<StreamModelCommitments>>,
     next_layer_id: u64,
     active_step: Option<ActiveWavefrontStep>,
-    /// Test-only fault injection: corrupts `b*[0] ^= 1` on the N-th query (`1`-based).
-    /// Absent in production builds (`#[cfg(test)]`).
+    dispute: Option<InProcessDisputeHook>,
+    /// Test-only fault injection (absent in production builds).
     #[cfg(test)]
-    inject_fault_on_query: Option<usize>,
+    fault_injection: Option<InProcessFaultInjection>,
     stats: BonsaiProjStats,
 }
 
@@ -1378,18 +1616,92 @@ impl InProcessStreamReinsPireBackend {
         Self {
             cfg,
             prepared: HashMap::new(),
+            commitments: HashMap::new(),
             next_layer_id: 1,
             active_step: None,
+            dispute: None,
             #[cfg(test)]
-            inject_fault_on_query: None,
+            fault_injection: None,
             stats: BonsaiProjStats::default(),
         }
+    }
+
+    /// Attach a `Dispute58` `QAUTH` + `SignedStreamReceipt` recorder (builder form).
+    pub fn with_dispute_recording(
+        mut self,
+        dispute_cfg: StreamDisputeConfig,
+        worker_sk: SigningKey,
+    ) -> Self {
+        self.enable_dispute_recording(dispute_cfg, worker_sk);
+        self
+    }
+
+    /// Enable canonical `Dispute58` `QAUTH` + `SignedStreamReceipt` recording on this backend.
+    pub fn enable_dispute_recording(
+        &mut self,
+        dispute_cfg: StreamDisputeConfig,
+        worker_sk: SigningKey,
+    ) {
+        self.dispute = Some(InProcessDisputeHook {
+            recorder: StreamDisputeRecorder::new(dispute_cfg),
+            worker_sk,
+        });
+    }
+
+    pub fn dispute_recorder(&self) -> Option<&StreamDisputeRecorder> {
+        self.dispute.as_ref().map(|h| &h.recorder)
+    }
+
+    pub fn dispute_recorder_mut(&mut self) -> Option<&mut StreamDisputeRecorder> {
+        self.dispute.as_mut().map(|h| &mut h.recorder)
+    }
+
+    /// Build (and cache) canonical 2-level `Dispute58` `(W, H'_W)` commitments for `weight`,
+    /// bound to the exact `layer_id` and `ColMaxNorm7` `IntWeight` prepared on this backend.
+    pub fn commitments_for(
+        &mut self,
+        weight: &BonsaiPtq1Weight,
+    ) -> Result<Arc<StreamModelCommitments>, InferenceError> {
+        self.prepare_weight(weight)?;
+        if let Some(c) = self.commitments.get(&weight.name) {
+            return Ok(Arc::clone(c));
+        }
+        let prep = Arc::clone(self.prepared.get(&weight.name).expect("prepared"));
+        let params = self.cfg.stream_params();
+        let commits = StreamModelCommitments::from_bonsai_ptq1(
+            &weight.raw_blocks,
+            weight.k,
+            weight.n,
+            &prep.int_weight,
+            &params,
+            &self.cfg.crs_seed,
+            prep.server.public.layer,
+        )
+        .map_err(engine_err)?;
+        let arc = Arc::new(commits);
+        self.commitments.insert(weight.name.clone(), Arc::clone(&arc));
+        Ok(arc)
     }
 
     /// Arm test-only tamper injection on the N-th query (`1`-based) to test pre-decrypt rejection.
     #[cfg(test)]
     pub fn set_fault_injection_for_test(&mut self, query_1based: Option<usize>) {
-        self.inject_fault_on_query = query_1based;
+        self.fault_injection = query_1based.map(|q| InProcessFaultInjection {
+            target_weight: None,
+            target_query_1based: Some(q),
+            mode: InProcessFaultMode::CorruptBStarPacking {
+                row: 0,
+                col: 0,
+                delta: 1,
+            },
+        });
+    }
+
+    /// Arm test-only Case B (`CorruptY`) or Case A (`CorruptBStarPacking`) fault injection on a
+    /// targeted weight tensor and/or 1-based query index.
+    #[cfg(test)]
+    pub fn set_detailed_fault_for_test(&mut self, spec: Option<InProcessFaultInjection>) {
+        self.fault_injection = spec;
     }
 
     /// Pre-setup `StreamServerLayer` + `DirectStreamSketch` for all `weights` using a memory-bounded
@@ -1554,10 +1866,13 @@ impl BonsaiProjectionBackend for InProcessStreamReinsPireBackend {
         let qa = quantize_activations_absmax(x_rot, rows, weight.k, self.cfg.act_bits)?;
 
         self.stats.stream_queries += 1;
+        let query_index = self.stats.stream_queries;
         #[cfg(test)]
-        let fault = self.inject_fault_on_query == Some(self.stats.stream_queries);
-        #[cfg(not(test))]
-        let fault = false;
+        let active_fault = self
+            .fault_injection
+            .as_ref()
+            .filter(|f| f.matches(&weight.name, query_index))
+            .map(|f| f.mode.clone());
 
         // 2. Use wavefront-prestaged session if available for this exact row count & matrix;
         //    otherwise create a fresh one-shot session for this projection.
@@ -1573,18 +1888,114 @@ impl BonsaiProjectionBackend for InProcessStreamReinsPireBackend {
                 choose_balanced_radix_limbs(lp, &qa, Some(st.n_limbs))?;
             let before_reads = st.session.sk_reads();
             let (query, pending) = st.session.encrypt(lp, &limbs)?;
-            let (mut resp, _record) = prep
+            let upload = st.session.upload();
+            let auth_and_mat = match self.dispute.as_mut() {
+                Some(hook) => {
+                    let matrix_idx = hook.recorder.matrix_idx_for(&weight.name);
+                    let auth = hook.recorder.sign_query_auth(&query, upload)?;
+                    Some((auth, matrix_idx))
+                }
+                None => None,
+            };
+            let (mut resp, record) = prep
                 .server
                 .apply_prestaged_scan(&prep.int_weight, &query, &pre)
                 .ok_or_else(|| engine_err("apply_prestaged_scan refused query"))?;
-            if fault && !resp.b_star.is_empty() {
-                resp.b_star[0] = (resp.b_star[0] + 1) % Q_STREAM;
+            #[allow(unused_mut)]
+            let mut y_row_major = if auth_and_mat.is_some() {
+                record.y().to_vec()
+            } else {
+                Vec::new()
+            };
+            #[cfg(test)]
+            if let Some(ref mode) = active_fault {
+                apply_in_process_fault(mode, &mut resp, &mut y_row_major);
             }
-            let y_limbs = st
+            let receipt_and_defense = match (self.dispute.as_ref(), auth_and_mat) {
+                (Some(hook), Some((auth, matrix_idx))) => {
+                    let (signed, defense) = produce_signed_stream_receipt(
+                        hook.recorder.cfg.channel,
+                        hook.recorder.cfg.model_id,
+                        matrix_idx,
+                        auth.seq,
+                        hook.recorder.cfg.current_slot,
+                        hook.recorder.cfg.fee_per_query,
+                        &query,
+                        upload,
+                        &resp,
+                        &y_row_major,
+                        &hook.worker_sk,
+                    )
+                    .map_err(engine_err)?;
+                    if let Err(err) = hook.recorder.verify_receipt_pre_decrypt(&auth, &signed, &resp) {
+                        self.stats.rejected_queries += 1;
+                        self.stats.rejected_sk_reads += st.session.sk_reads() - before_reads;
+                        return Err(err);
+                    }
+                    resp.y_root = signed.receipt.y_root;
+                    Some((auth, matrix_idx, signed, defense))
+                }
+                _ => None,
+            };
+            let dec_res = st
                 .session
-                .verify_and_decrypt(pending, lp, &resp, &prep.mask_public, &prep.sketch)
-                .map_err(InferenceError::StreamRejected)?;
+                .verify_and_decrypt(pending, lp, &resp, &prep.mask_public, &prep.sketch);
             let delta = st.session.sk_reads() - before_reads;
+            let y_limbs = match dec_res {
+                Ok(v) => {
+                    if let (Some(hook), Some((auth, matrix_idx, signed, defense))) =
+                        (self.dispute.as_mut(), receipt_and_defense)
+                    {
+                        let honest_ev = if hook.recorder.cfg.retain_honest_evidence {
+                            Some(PendingDispute58Evidence {
+                                weight_name: weight.name.clone(),
+                                layer_id: lp.layer,
+                                model_id: hook.recorder.cfg.model_id,
+                                matrix_idx,
+                                query_index,
+                                sk_reads_at_capture: delta,
+                                reject_reason: None,
+                                auth,
+                                receipt: signed,
+                                query,
+                                ksk_upload: upload.to_vec(),
+                                response: resp,
+                                worker_defense: Some(defense),
+                            })
+                        } else {
+                            None
+                        };
+                        hook.recorder.record_accepted(honest_ev, signed);
+                        self.stats.verified_stream_receipts += 1;
+                        self.stats.verified_receipts += 1;
+                    }
+                    v
+                }
+                Err(reject) => {
+                    self.stats.rejected_queries += 1;
+                    self.stats.rejected_sk_reads += delta;
+                    if let (Some(hook), Some((auth, matrix_idx, signed, defense))) =
+                        (self.dispute.as_mut(), receipt_and_defense)
+                    {
+                        hook.recorder.record_rejected(PendingDispute58Evidence {
+                            weight_name: weight.name.clone(),
+                            layer_id: lp.layer,
+                            model_id: hook.recorder.cfg.model_id,
+                            matrix_idx,
+                            query_index,
+                            sk_reads_at_capture: delta,
+                            reject_reason: Some(reject),
+                            auth,
+                            receipt: signed,
+                            query,
+                            ksk_upload: upload.to_vec(),
+                            response: resp,
+                            worker_defense: Some(defense),
+                        });
+                    }
+                    return Err(InferenceError::StreamRejected(reject));
+                }
+            };
             (y_limbs, n_limbs, base, delta)
         } else {
             let (limbs, n_limbs, base, _lmax) = choose_balanced_radix_limbs(lp, &qa, None)?;
@@ -1603,18 +2014,115 @@ impl BonsaiProjectionBackend for InProcessStreamReinsPireBackend {
                 sess_rows,
                 &SeedSource::OsEntropy,
             )?;
+            let before_reads = sess.sk_reads();
             let (query, pending) = sess.encrypt(lp, &limbs)?;
-            let (mut resp, _record, _mask) = prep
+            let upload = sess.upload();
+            let auth_and_mat = match self.dispute.as_mut() {
+                Some(hook) => {
+                    let matrix_idx = hook.recorder.matrix_idx_for(&weight.name);
+                    let auth = hook.recorder.sign_query_auth(&query, upload)?;
+                    Some((auth, matrix_idx))
+                }
+                None => None,
+            };
+            let (mut resp, record, _mask) = prep
                 .server
-                .respond(&prep.int_weight, &query, sess.upload())
+                .respond(&prep.int_weight, &query, upload)
                 .ok_or_else(|| engine_err("StreamServerLayer::respond refused query"))?;
-            if fault && !resp.b_star.is_empty() {
-                resp.b_star[0] = (resp.b_star[0] + 1) % Q_STREAM;
+            #[allow(unused_mut)]
+            let mut y_row_major = if auth_and_mat.is_some() {
+                record.y().to_vec()
+            } else {
+                Vec::new()
+            };
+            #[cfg(test)]
+            if let Some(ref mode) = active_fault {
+                apply_in_process_fault(mode, &mut resp, &mut y_row_major);
             }
-            let y_limbs = sess
-                .verify_and_decrypt(pending, lp, &resp, &prep.mask_public, &prep.sketch)
-                .map_err(InferenceError::StreamRejected)?;
-            (y_limbs, n_limbs, base, sess.sk_reads())
+            let receipt_and_defense = match (self.dispute.as_ref(), auth_and_mat) {
+                (Some(hook), Some((auth, matrix_idx))) => {
+                    let (signed, defense) = produce_signed_stream_receipt(
+                        hook.recorder.cfg.channel,
+                        hook.recorder.cfg.model_id,
+                        matrix_idx,
+                        auth.seq,
+                        hook.recorder.cfg.current_slot,
+                        hook.recorder.cfg.fee_per_query,
+                        &query,
+                        upload,
+                        &resp,
+                        &y_row_major,
+                        &hook.worker_sk,
+                    )
+                    .map_err(engine_err)?;
+                    if let Err(err) = hook.recorder.verify_receipt_pre_decrypt(&auth, &signed, &resp) {
+                        self.stats.rejected_queries += 1;
+                        self.stats.rejected_sk_reads += sess.sk_reads() - before_reads;
+                        return Err(err);
+                    }
+                    resp.y_root = signed.receipt.y_root;
+                    Some((auth, matrix_idx, signed, defense))
+                }
+                _ => None,
+            };
+            let dec_res = sess.verify_and_decrypt(pending, lp, &resp, &prep.mask_public, &prep.sketch);
+            let delta = sess.sk_reads() - before_reads;
+            let y_limbs = match dec_res {
+                Ok(v) => {
+                    if let (Some(hook), Some((auth, matrix_idx, signed, defense))) =
+                        (self.dispute.as_mut(), receipt_and_defense)
+                    {
+                        let honest_ev = if hook.recorder.cfg.retain_honest_evidence {
+                            Some(PendingDispute58Evidence {
+                                weight_name: weight.name.clone(),
+                                layer_id: lp.layer,
+                                model_id: hook.recorder.cfg.model_id,
+                                matrix_idx,
+                                query_index,
+                                sk_reads_at_capture: delta,
+                                reject_reason: None,
+                                auth,
+                                receipt: signed,
+                                query,
+                                ksk_upload: upload.to_vec(),
+                                response: resp,
+                                worker_defense: Some(defense),
+                            })
+                        } else {
+                            None
+                        };
+                        hook.recorder.record_accepted(honest_ev, signed);
+                        self.stats.verified_stream_receipts += 1;
+                        self.stats.verified_receipts += 1;
+                    }
+                    v
+                }
+                Err(reject) => {
+                    self.stats.rejected_queries += 1;
+                    self.stats.rejected_sk_reads += delta;
+                    if let (Some(hook), Some((auth, matrix_idx, signed, defense))) =
+                        (self.dispute.as_mut(), receipt_and_defense)
+                    {
+                        hook.recorder.record_rejected(PendingDispute58Evidence {
+                            weight_name: weight.name.clone(),
+                            layer_id: lp.layer,
+                            model_id: hook.recorder.cfg.model_id,
+                            matrix_idx,
+                            query_index,
+                            sk_reads_at_capture: delta,
+                            reject_reason: Some(reject),
+                            auth,
+                            receipt: signed,
+                            query,
+                            ksk_upload: upload.to_vec(),
+                            response: resp,
+                            worker_defense: Some(defense),
+                        });
+                    }
+                    return Err(InferenceError::StreamRejected(reject));
+                }
+            };
+            (y_limbs, n_limbs, base, delta)
         };
 
         // 3. Exact balanced-radix recombination & per-column dequantization.
@@ -1641,6 +2149,149 @@ impl BonsaiProjectionBackend for InProcessStreamReinsPireBackend {
     }
 }
 
+#[cfg(test)]
+fn apply_in_process_fault(
+    mode: &InProcessFaultMode,
+    resp: &mut StreamResponse,
+    y_row_major: &mut [u64],
+) {
+    use dreggference_wire::col_dispute::dispute58::addq58;
+    if resp.rows == 0 || resp.n_cols == 0 || resp.b_star.is_empty() {
+        return;
+    }
+    match *mode {
+        InProcessFaultMode::CorruptY { row, col, delta } => {
+            let r = row % resp.rows;
+            let c = col % resp.n_cols;
+            let idx = r * resp.n_cols + c;
+            resp.b_star[idx] = addq58(resp.b_star[idx], delta % Q_STREAM);
+            if idx < y_row_major.len() {
+                y_row_major[idx] = addq58(y_row_major[idx], delta % Q_STREAM);
+            }
+        }
+        InProcessFaultMode::CorruptBStarPacking { row, col, delta } => {
+            let r = row % resp.rows;
+            let c = col % resp.n_cols;
+            let idx = r * resp.n_cols + c;
+            resp.b_star[idx] = addq58(resp.b_star[idx], delta % Q_STREAM);
+        }
+    }
+}
+
+/// First-class `Dispute58`-backed confidential `StreamReinsPIRe` backend for `BonsaiEngine`.
+///
+/// Wraps [`InProcessStreamReinsPireBackend`] with mandatory [`StreamDisputeRecorder`] (`QAUTH`
+/// + `SignedStreamReceipt`) so every projection is cryptographically attested and any pre-decrypt
+/// `DirectStreamSketch` rejection (`sk_reads == 0`) captures a complete [`PendingDispute58Evidence`]
+/// bundle directly drivable through `dreggference-col-dispute` (`Dispute58`) to
+/// [`crate::stream_dispute::Verdict::SlashWorker`].
+pub struct DisputeBackedStreamBackend {
+    inner: InProcessStreamReinsPireBackend,
+}
+
+impl DisputeBackedStreamBackend {
+    pub fn new(cfg: BonsaiRunConfig, dispute_cfg: StreamDisputeConfig, worker_sk: SigningKey) -> Self {
+        Self {
+            inner: InProcessStreamReinsPireBackend::new(cfg)
+                .with_dispute_recording(dispute_cfg, worker_sk),
+        }
+    }
+
+    pub fn prepare_all_parallel(&mut self, weights: &[&BonsaiPtq1Weight]) -> Result<(), InferenceError> {
+        self.recorder_mut().register_model_weights(weights);
+        self.inner.prepare_all_parallel(weights)
+    }
+
+    pub fn commitments_for(
+        &mut self,
+        weight: &BonsaiPtq1Weight,
+    ) -> Result<Arc<StreamModelCommitments>, InferenceError> {
+        self.inner.commitments_for(weight)
+    }
+
+    pub fn recorder(&self) -> &StreamDisputeRecorder {
+        self.inner
+            .dispute_recorder()
+            .expect("DisputeBackedStreamBackend always has recorder")
+    }
+
+    pub fn recorder_mut(&mut self) -> &mut StreamDisputeRecorder {
+        self.inner
+            .dispute_recorder_mut()
+            .expect("DisputeBackedStreamBackend always has recorder")
+    }
+
+    pub fn pending_disputes(&self) -> &[PendingDispute58Evidence] {
+        self.recorder().pending_disputes()
+    }
+
+    pub fn honest_evidence(&self) -> &[PendingDispute58Evidence] {
+        self.recorder().honest_evidence()
+    }
+
+    /// Drive a captured [`PendingDispute58Evidence`] bundle for `weight` all the way through
+    /// `StreamDisputeChallenger` and the 2-round `(Coarse, Fine)` `Dispute58` court processor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn adjudicate_evidence(
+        &mut self,
+        weight: &BonsaiPtq1Weight,
+        evidence: &PendingDispute58Evidence,
+        court_id: Address,
+        program_id: Address,
+        challenger: Address,
+        start_slot: u64,
+        strategy: WorkerCourtStrategy,
+        explicit_cell: Option<(usize, usize)>,
+        force_case: Option<CaseKind>,
+    ) -> Result<Dispute58CourtOutcome, InferenceError> {
+        let commits = self.commitments_for(weight)?;
+        let chal = evidence.challenger(&commits).map_err(engine_err)?;
+        let observed_slot = self.recorder().cfg.current_slot;
+        let max_skew = self.recorder().cfg.max_slot_skew;
+        chal.drive_dispute58_court(
+            evidence,
+            court_id,
+            program_id,
+            challenger,
+            start_slot,
+            observed_slot,
+            max_skew,
+            strategy,
+            explicit_cell,
+            force_case,
+        )
+        .map_err(engine_err)
+    }
+
+    #[cfg(test)]
+    pub fn set_detailed_fault_for_test(&mut self, spec: Option<InProcessFaultInjection>) {
+        self.inner.set_detailed_fault_for_test(spec);
+    }
+}
+
+impl BonsaiProjectionBackend for DisputeBackedStreamBackend {
+    fn prepare_weight(&mut self, weight: &BonsaiPtq1Weight) -> Result<(), InferenceError> {
+        self.inner.prepare_weight(weight)
+    }
+
+    fn begin_step(&mut self, rows: usize) -> Result<(), InferenceError> {
+        self.inner.begin_step(rows)
+    }
+
+    fn project_rotated(
+        &mut self,
+        weight: &BonsaiPtq1Weight,
+        x_rot: &[f32],
+        rows: usize,
+    ) -> Result<Vec<f32>, InferenceError> {
+        self.inner.project_rotated(weight, x_rot, rows)
+    }
+
+    fn stats(&self) -> BonsaiProjStats {
+        self.inner.stats()
+    }
+}
+
 // -----------------------------------------------------------------------------------------------
 // TCP `llama-dark-pouw-worker` (`DPW1` binary framing + strict Ed25519 WorkerReceipt)
 // -----------------------------------------------------------------------------------------------
@@ -1654,6 +2305,8 @@ pub const DPW_MSG_SESSION: u32 = 3;
 pub const DPW_MSG_STREAM_QUERY: u32 = 4;
 pub const DPW_MSG_OPEN_Y_COL: u32 = 11;
 pub const DPW_MSG_RECEIPT_INFO: u32 = 12;
+/// Client-signed `DRGCHN/QAUTH/v1` pre-execution frame (`216 B`, pipelined before `DPW_MSG_STREAM_QUERY`).
+pub const DPW_MSG_STREAM_QUERY_AUTH: u32 = 13;
 pub const DPW_MSG_OK: u32 = 100;
 pub const DPW_MSG_ERROR: u32 = 101;
 const DPW_SCHEME_STREAM: u8 = 1;
@@ -1775,6 +2428,8 @@ pub struct TcpDarkPouwWorkerBackend {
     /// client-computed per-group `group_manifest_root` and never trusts worker HELLO override).
     expected_manifest_root: Option<[u8; 32]>,
     registered: HashMap<String, RegisteredTcpLayer>,
+    commitments: HashMap<String, Arc<StreamModelCommitments>>,
+    dispute_recorder: Option<StreamDisputeRecorder>,
     next_gid: u64,
     next_sid: u64,
     last_receipt_seq: u64,
@@ -1842,12 +2497,61 @@ impl TcpDarkPouwWorkerBackend {
             },
             expected_manifest_root,
             registered: HashMap::new(),
+            commitments: HashMap::new(),
+            dispute_recorder: None,
             next_gid: 1,
             next_sid: 1,
             last_receipt_seq: 0,
             last_receipt: None,
             stats: BonsaiProjStats::default(),
         })
+    }
+
+    /// Enable strict `Dispute58` `QAUTH` (`DPW_MSG_STREAM_QUERY_AUTH`) + `SignedStreamReceipt`
+    /// (`DRGCHN/SRCPT/v1`) recording on this TCP worker connection.
+    ///
+    /// When enabled, every `DPW_MSG_STREAM_QUERY` sends a signed `QAUTH` frame, requires a
+    /// matching trailing `296 B` `SignedStreamReceipt` from the pinned worker BEFORE decryption,
+    /// and captures a complete [`PendingDispute58Evidence`] bundle on any `DirectStreamSketch`
+    /// rejection at `sk_reads == 0`.
+    pub fn enable_dispute58_receipts(&mut self, cfg: StreamDisputeConfig) {
+        self.dispute_recorder = Some(StreamDisputeRecorder::new(cfg));
+    }
+
+    pub fn dispute_recorder(&self) -> Option<&StreamDisputeRecorder> {
+        self.dispute_recorder.as_ref()
+    }
+
+    pub fn dispute_recorder_mut(&mut self) -> Option<&mut StreamDisputeRecorder> {
+        self.dispute_recorder.as_mut()
+    }
+
+    /// Build (and cache) canonical 2-level `Dispute58` `(W, H'_W)` commitments for a registered
+    /// remote `BonsaiPtq1Weight`.
+    pub fn commitments_for(
+        &mut self,
+        weight: &BonsaiPtq1Weight,
+    ) -> Result<Arc<StreamModelCommitments>, InferenceError> {
+        self.prepare_weight(weight)?;
+        if let Some(c) = self.commitments.get(&weight.name) {
+            return Ok(Arc::clone(c));
+        }
+        let layer_id = self.registered.get(&weight.name).expect("registered").layer_id;
+        let iw = weight.to_col_max_norm7_int_weight()?;
+        let params = self.cfg.stream_params();
+        let commits = StreamModelCommitments::from_bonsai_ptq1(
+            &weight.raw_blocks,
+            weight.k,
+            weight.n,
+            &iw,
+            &params,
+            &self.cfg.crs_seed,
+            layer_id,
+        )
+        .map_err(engine_err)?;
+        let arc = Arc::new(commits);
+        self.commitments.insert(weight.name.clone(), Arc::clone(&arc));
+        Ok(arc)
     }
 
     /// Query `MSG_RECEIPT_INFO` (`worker_pubkey`, `has_manifest_root`, `manifest_root`, `last_seq`,
@@ -2005,6 +2709,19 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
         self.send_session(sid, &session)?;
         let (query, pending) = session.encrypt(&lp, &limbs)?;
 
+        // Optional canonical Dispute58 pre-execution QAUTH (`DPW_MSG_STREAM_QUERY_AUTH`, 216 B).
+        let qauth_and_mat = match self.dispute_recorder.as_mut() {
+            Some(rec) => {
+                let matrix_idx = rec.matrix_idx_for(&weight.name);
+                let auth = rec.sign_query_auth(&query, session.upload())?;
+                let auth_wire = auth.to_bytes();
+                debug_assert_eq!(auth_wire.len(), SIGNED_QAUTH_WIRE_BYTES);
+                dpw_write_frame(&mut self.stream, DPW_MSG_STREAM_QUERY_AUTH, &auth_wire)?;
+                Some((auth, matrix_idx))
+            }
+            None => None,
+        };
+
         // Build exact MSG_STREAM_QUERY payload (`sid | gid | rows | pack_bits(b_mod_q, q_bits)`).
         let q_bits = stream_q_bits();
         let b_mod_q: Vec<u64> = query.b.iter().map(|&v| res_q_stream(i128::from(v))).collect();
@@ -2030,7 +2747,12 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
         let padded_cols = blocks * lp.params.n;
         let bs_count = sess_rows * padded_cols;
         let bs_bytes = (bs_count * q_bits as usize).div_ceil(8);
-        let expected_len = 24 + bs_bytes + WORKER_RECEIPT_WIRE_BYTES;
+        let base_expected_len = 24 + bs_bytes + WORKER_RECEIPT_WIRE_BYTES;
+        let expected_len = if qauth_and_mat.is_some() {
+            base_expected_len + SIGNED_STREAM_RECEIPT_WIRE_BYTES
+        } else {
+            base_expected_len
+        };
         if reply.len() != expected_len {
             return Err(engine_err(format!(
                 "DPW1 reply length {} != expected {expected_len}",
@@ -2041,9 +2763,10 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
         // Strict pre-decrypt Ed25519 WorkerReceipt verification!
         let b_star_raw = &reply[24..24 + bs_bytes];
         let b_star_sha256: [u8; 32] = Sha256::digest(b_star_raw).into();
-        let receipt = WorkerReceipt::from_bytes(&reply[24 + bs_bytes..])
+        let receipt = WorkerReceipt::from_bytes(&reply[24 + bs_bytes..base_expected_len])
             .ok_or_else(|| engine_err("DPW1 malformed WorkerReceipt"))?;
         if !receipt.verify_strict() {
+            self.stats.rejected_queries += 1;
             return Err(InferenceError::StreamRejected(StreamReject::Direct));
         }
         if receipt.worker_pubkey != self.worker_info.worker_pubkey
@@ -2051,15 +2774,18 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
             || receipt.query_sha256 != query_sha256
             || receipt.b_star_sha256 != b_star_sha256
         {
+            self.stats.rejected_queries += 1;
             return Err(InferenceError::StreamRejected(StreamReject::Direct));
         }
         // Never let an unpinned worker HELLO manifest_root override client-computed group_manifest_root!
         let expected_mroot = self.expected_manifest_root.unwrap_or(group_manifest_root);
         if receipt.manifest_root != expected_mroot {
+            self.stats.rejected_queries += 1;
             return Err(InferenceError::StreamRejected(StreamReject::Direct));
         }
         // Strictly monotonic receipt sequence number (blocks replay / rollback before decryption!).
         if receipt.seq <= self.last_receipt_seq {
+            self.stats.rejected_queries += 1;
             return Err(InferenceError::StreamRejected(StreamReject::Direct));
         }
 
@@ -2069,18 +2795,70 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
         for r in 0..sess_rows {
             b_star_live.extend_from_slice(&bs_padded[r * padded_cols..r * padded_cols + lp.n_cols]);
         }
-        let resp = StreamResponse {
+        let mut resp = StreamResponse {
             rows: sess_rows,
             n_cols: lp.n_cols,
             b_star: b_star_live,
             y_root: receipt.y_col_merkle_root,
         };
 
+        // Strict pre-decrypt canonical Dispute58 SignedStreamReceipt verification (when enabled)!
+        let verified_stream_receipt = match (self.dispute_recorder.as_ref(), qauth_and_mat) {
+            (Some(rec), Some((auth, matrix_idx))) => {
+                let signed_stream = SignedStreamReceipt::from_bytes(&reply[base_expected_len..])
+                    .ok_or_else(|| engine_err("DPW1 malformed trailing SignedStreamReceipt"))?;
+                if signed_stream.receipt.worker != self.worker_info.worker_pubkey
+                    || signed_stream.receipt.model_id != rec.cfg.model_id
+                    || signed_stream.receipt.matrix_idx != matrix_idx
+                    || signed_stream.receipt.m_rows != sess_rows as u32
+                {
+                    self.stats.rejected_queries += 1;
+                    return Err(InferenceError::StreamRejected(StreamReject::Direct));
+                }
+                if let Err(err) = rec.verify_receipt_pre_decrypt(&auth, &signed_stream, &resp) {
+                    self.stats.rejected_queries += 1;
+                    return Err(err);
+                }
+                resp.y_root = signed_stream.receipt.y_root;
+                Some((auth, matrix_idx, signed_stream))
+            }
+            _ => None,
+        };
+
+        self.stats.stream_queries += 1;
+        let query_index = self.stats.stream_queries;
+
         // Pre-decrypt DirectStreamSketch check + RLWE decryption!
         let reg = self.registered.get(&weight.name).expect("registered");
-        let y_limbs = session
-            .verify_and_decrypt(pending, &lp, &resp, &reg.mask_public, &reg.sketch)
-            .map_err(InferenceError::StreamRejected)?;
+        let y_limbs = match session.verify_and_decrypt(pending, &lp, &resp, &reg.mask_public, &reg.sketch)
+        {
+            Ok(v) => v,
+            Err(reject) => {
+                let reads = session.sk_reads();
+                self.stats.rejected_queries += 1;
+                self.stats.rejected_sk_reads += reads;
+                if let (Some(rec), Some((auth, matrix_idx, signed_stream))) =
+                    (self.dispute_recorder.as_mut(), verified_stream_receipt)
+                {
+                    rec.record_rejected(PendingDispute58Evidence {
+                        weight_name: weight.name.clone(),
+                        layer_id,
+                        model_id: rec.cfg.model_id,
+                        matrix_idx,
+                        query_index,
+                        sk_reads_at_capture: reads,
+                        reject_reason: Some(reject),
+                        auth,
+                        receipt: signed_stream,
+                        query,
+                        ksk_upload: session.upload().to_vec(),
+                        response: resp,
+                        worker_defense: None,
+                    });
+                }
+                return Err(InferenceError::StreamRejected(reject));
+            }
+        };
 
         let y_int = recombine_balanced_radix_i128(&y_limbs, rows, weight.n, n_limbs, base);
         let mut out = vec![0f32; rows * weight.n];
@@ -2092,12 +2870,38 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
             }
         }
 
+        let reads = session.sk_reads();
+        if let (Some(rec), Some((auth, matrix_idx, signed_stream))) =
+            (self.dispute_recorder.as_mut(), verified_stream_receipt)
+        {
+            let honest_ev = if rec.cfg.retain_honest_evidence {
+                Some(PendingDispute58Evidence {
+                    weight_name: weight.name.clone(),
+                    layer_id,
+                    model_id: rec.cfg.model_id,
+                    matrix_idx,
+                    query_index,
+                    sk_reads_at_capture: reads,
+                    reject_reason: None,
+                    auth,
+                    receipt: signed_stream,
+                    query,
+                    ksk_upload: session.upload().to_vec(),
+                    response: resp,
+                    worker_defense: None,
+                })
+            } else {
+                None
+            };
+            rec.record_accepted(honest_ev, signed_stream);
+            self.stats.verified_stream_receipts += 1;
+        }
+
         self.last_receipt_seq = receipt.seq;
         self.last_receipt = Some(receipt);
         self.stats.projections += 1;
-        self.stats.stream_queries += 1;
         self.stats.total_limbs += n_limbs;
-        self.stats.sk_reads += session.sk_reads();
+        self.stats.sk_reads += reads;
         self.stats.verified_receipts += 1;
         self.stats.infer_ms += t0.elapsed().as_secs_f64() * 1e3;
         Ok(out)
@@ -2842,7 +3646,11 @@ mod tests {
     use dark_3pc_core::mpc::ring::{Aw, ZmExt2};
     use dark_3pc_core::mpc::Party;
     use dark_3pc_core::net::Mesh;
-    use dark_pouw::stream_reinspire::{y_col_merkle_root, KskUpload, StreamQuery};
+    use dark_pouw::stream_reinspire::y_col_merkle_root;
+    use dreggference_wire::col_dispute::dispute58::{
+        addq58, Dispute58Status, FaultKind, DISPUTE58_CLOSED_MAGIC,
+    };
+    use crate::stream_dispute::{Verdict, DISPUTE58_LEGACY_TX_MTU};
 
     fn lcg(seed: &mut u64) -> u64 {
         *seed = seed
@@ -3942,5 +4750,664 @@ mod tests {
         assert_eq!(client2.stats().sk_reads, reads_after_first, "replayed seq must not read secret key");
         drop(client2);
         handle2.join().unwrap();
+    }
+
+    #[test]
+    fn bonsai_engine_corrupt_projection_drives_dispute58_onchain_slash_case_a_and_case_b() {
+        let mut seed = 0xD58B_05A1;
+        let model = synth_bonsai_model(false, &mut seed);
+        let run_cfg = BonsaiRunConfig {
+            security: SecurityTier::Everyday80,
+            stream_params_override: Some(StreamParams::insecure_test(128)),
+            chunk_w: 8,
+            decayed_ef: true,
+            act_bits: 10,
+            stream_lm_head: false,
+            crs_seed: STREAM_CRS,
+            max_session_rows: 64,
+        };
+        let prompt = [1u32, 5, 11]; // 3 tokens -> m_rows = 3 * n_limbs >= 3
+        let local_lm = Some((ScaleQuantMode::ColMaxNorm7, run_cfg.act_bits));
+
+        let client_sk = SigningKey::from_bytes(&[0x31; 32]);
+        let worker_seed = [0x73u8; 32];
+        let worker_sk = SigningKey::from_bytes(&worker_seed);
+        let channel = [0xC8; 32];
+        let court_id = Address::new_from_array([0xDD; 32]);
+        let program_id = Address::new_from_array([0xEE; 32]);
+        let challenger_kp = solana_keypair::Keypair::new_from_array([0x22; 32]);
+        let worker_kp = solana_keypair::Keypair::new_from_array(worker_seed);
+        let challenger = solana_signer::Signer::pubkey(&challenger_kp);
+        assert_eq!(
+            solana_signer::Signer::pubkey(&worker_kp).to_bytes(),
+            worker_sk.verifying_key().to_bytes()
+        );
+        let sbf_so_path = std::env::var_os("DISPUTE58_SO").map(std::path::PathBuf::from);
+        let boot_sbf_svm = |path: &std::path::Path| -> litesvm::LiteSVM {
+            let mut svm = litesvm::LiteSVM::new();
+            svm.add_program_from_file(court_id, path)
+                .unwrap_or_else(|e| panic!("load {}: {e}", path.display()));
+            svm.airdrop(&challenger, 5_000_000_000).unwrap();
+            svm.airdrop(&solana_signer::Signer::pubkey(&worker_kp), 5_000_000_000)
+                .unwrap();
+            svm
+        };
+        let base_dispute_cfg = |retain_honest: bool| StreamDisputeConfig {
+            channel,
+            model_id: 25,
+            fee_per_query: 2_500,
+            client_sk: client_sk.clone(),
+            current_slot: 50_000,
+            max_slot_skew: 16,
+            retain_honest_evidence: retain_honest,
+        };
+        let trunk = model.trunk_weights();
+
+        // -----------------------------------------------------------------------------------------
+        // 1. Mid-layer Case B (`Y` matmul corruption) on `blk.2.ffn_down.weight` (k=512, n=256)
+        // -----------------------------------------------------------------------------------------
+        {
+            let mut backend =
+                DisputeBackedStreamBackend::new(run_cfg.clone(), base_dispute_cfg(false), worker_sk.clone());
+            backend.prepare_all_parallel(&trunk).unwrap();
+            backend.set_detailed_fault_for_test(Some(InProcessFaultInjection {
+                target_weight: Some("blk.2.ffn_down.weight".into()),
+                target_query_1based: None,
+                mode: InProcessFaultMode::CorruptY {
+                    row: 2,
+                    col: 141, // column 141 sits in ring block #1 (>= 128)!
+                    delta: 1,
+                },
+            }));
+
+            let mut state = BonsaiModelState::new_chunkbuf(&model.config, run_cfg.chunk_buf_config());
+            let err = forward_tokens(&model, &mut backend, &mut state, &prompt, false, local_lm)
+                .expect_err("corrupted mid-layer Y must abort pre-decrypt");
+            assert!(
+                matches!(err, InferenceError::StreamRejected(StreamReject::Direct)),
+                "expected StreamReject::Direct, got {err:?}"
+            );
+
+            let stats = backend.stats();
+            assert!(
+                stats.verified_stream_receipts >= 14,
+                "earlier trunk layers must execute and verify SignedStreamReceipts before blk.2.ffn_down (got {})",
+                stats.verified_stream_receipts
+            );
+            assert_eq!(stats.rejected_queries, 1);
+            assert_eq!(stats.rejected_sk_reads, 0, "rejected projection must perform ZERO secret-key reads");
+
+            assert_eq!(backend.pending_disputes().len(), 1);
+            let ev = backend.pending_disputes()[0].clone();
+            assert_eq!(ev.weight_name, "blk.2.ffn_down.weight");
+            assert_eq!(ev.sk_reads_at_capture, 0, "sk_reads == 0 at pre-decrypt rejection");
+            assert_eq!(ev.reject_reason, Some(StreamReject::Direct));
+            assert!(ev.auth.verify());
+            assert!(ev.receipt.verify_worker_sig());
+            assert_eq!(ev.receipt.receipt.worker, worker_sk.verifying_key().to_bytes());
+            assert!(ev.query.rows >= 3, "multi-token query must have >= 3 rows");
+            ev.verify_admissibility(50_002, 16).unwrap();
+            assert!(!ev.to_summary().receipt_digest_hex.is_empty());
+
+            // Verify `(w_mat_root, h_mat_root)` commitment parity against `dark_pouw::h_matrix_root_ntt`!
+            let target_w = &model.layers[2].ffn_down;
+            let commits = backend.commitments_for(target_w).unwrap();
+            let iw = target_w.to_col_max_norm7_int_weight().unwrap();
+            let (dpw_h_root, _) = dark_pouw::stream_reinspire::h_matrix_root_ntt(
+                &run_cfg.stream_params(),
+                &run_cfg.crs_seed,
+                ev.layer_id,
+                &iw,
+            )
+            .unwrap();
+            assert_eq!(commits.h_mat_root(), dpw_h_root);
+
+            // Drive full 2-round (Coarse, Fine) Dispute58 processor -> Verdict::SlashWorker (Case B)!
+            let outcome = backend
+                .adjudicate_evidence(
+                    target_w,
+                    &ev,
+                    court_id,
+                    program_id,
+                    challenger,
+                    50_010,
+                    WorkerCourtStrategy::BestDefense { lie_step: 19 },
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(outcome.verdict, Verdict::SlashWorker);
+            assert_eq!(outcome.status, Dispute58Status::SlashWorker);
+            assert_eq!(outcome.case_kind, CaseKind::CaseBMatmul);
+            assert_eq!(outcome.fault_kind, FaultKind::CaseBStepFault);
+            assert_eq!((outcome.row_t, outcome.col_j), (2, 141));
+            assert_eq!(outcome.resolved_step_global, Some(19));
+            assert!(outcome.max_tx_bytes <= DISPUTE58_LEGACY_TX_MTU);
+            assert_eq!(&outcome.tombstone[..8], &DISPUTE58_CLOSED_MAGIC);
+            assert_eq!(outcome.tombstone[8], Dispute58Status::SlashWorker as u8);
+
+            // When compiled SBPFv3 `dreggference_col_dispute.so` is provided via DISPUTE58_SO,
+            // execute the exact same Case B 2-round court live on Solana LiteSVM!
+            if let Some(ref so_path) = sbf_so_path {
+                let mut svm = boot_sbf_svm(so_path);
+                let chal = ev.challenger(&commits).unwrap();
+                let sbf_out = chal
+                    .drive_dispute58_on_litesvm(
+                        &ev,
+                        &mut svm,
+                        court_id,
+                        &challenger_kp,
+                        &worker_kp,
+                        50_002,
+                        16,
+                        WorkerCourtStrategy::BestDefense { lie_step: 19 },
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                assert_eq!(sbf_out.verdict, Verdict::SlashWorker);
+                assert_eq!(sbf_out.case_kind, CaseKind::CaseBMatmul);
+                assert_eq!(sbf_out.fault_kind, FaultKind::CaseBStepFault);
+                assert_eq!((sbf_out.row_t, sbf_out.col_j), (2, 141));
+                assert_eq!(sbf_out.resolved_step_global, Some(19));
+                assert_eq!(&sbf_out.tombstone[..8], &DISPUTE58_CLOSED_MAGIC);
+            }
+
+            // Also verify data-withholding strategies ALL slash unconditionally!
+            for (strat, want_fault) in [
+                (WorkerCourtStrategy::WithholdY, FaultKind::WorkerTimeoutY),
+                (WorkerCourtStrategy::WithholdCoarse, FaultKind::WorkerTimeoutCoarse),
+                (WorkerCourtStrategy::WithholdFine, FaultKind::WorkerTimeoutFine),
+            ] {
+                let w_out = backend
+                    .adjudicate_evidence(
+                        target_w,
+                        &ev,
+                        court_id,
+                        program_id,
+                        challenger,
+                        51_000,
+                        strat,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                assert_eq!(w_out.verdict, Verdict::SlashWorker);
+                assert_eq!(w_out.fault_kind, want_fault);
+            }
+        }
+
+        // -----------------------------------------------------------------------------------------
+        // 2. Mid-layer Case A (`b*` packing corruption) on `blk.2.ffn_gate.weight` (k=256, n=512)
+        // -----------------------------------------------------------------------------------------
+        {
+            let mut backend =
+                DisputeBackedStreamBackend::new(run_cfg.clone(), base_dispute_cfg(false), worker_sk.clone());
+            backend.prepare_all_parallel(&trunk).unwrap();
+            backend.set_detailed_fault_for_test(Some(InProcessFaultInjection {
+                target_weight: Some("blk.2.ffn_gate.weight".into()),
+                target_query_1based: None,
+                mode: InProcessFaultMode::CorruptBStarPacking {
+                    row: 1,
+                    col: 389, // column 389 sits in ring block #3 of 4!
+                    delta: 7,
+                },
+            }));
+
+            let mut state = BonsaiModelState::new_chunkbuf(&model.config, run_cfg.chunk_buf_config());
+            let err = forward_tokens(&model, &mut backend, &mut state, &prompt, false, local_lm)
+                .expect_err("corrupted mid-layer b* packing must abort pre-decrypt");
+            assert!(matches!(err, InferenceError::StreamRejected(StreamReject::Direct)));
+            assert_eq!(backend.stats().rejected_sk_reads, 0);
+
+            assert_eq!(backend.pending_disputes().len(), 1);
+            let ev = backend.pending_disputes()[0].clone();
+            assert_eq!(ev.weight_name, "blk.2.ffn_gate.weight");
+            assert_eq!(ev.sk_reads_at_capture, 0);
+            ev.verify_admissibility(50_002, 16).unwrap();
+
+            // Case A has case_a_len = ell * n = 8 * 128 = 1024 -> 64 steps = 2 coarse chunks!
+            // Hiding the +7 delta at global step 43 places it in chunk 1, local step 11.
+            let target_w = &model.layers[2].ffn_gate;
+            let outcome = backend
+                .adjudicate_evidence(
+                    target_w,
+                    &ev,
+                    court_id,
+                    program_id,
+                    challenger,
+                    60_010,
+                    WorkerCourtStrategy::BestDefense { lie_step: 43 },
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(outcome.verdict, Verdict::SlashWorker);
+            assert_eq!(outcome.status, Dispute58Status::SlashWorker);
+            assert_eq!(outcome.case_kind, CaseKind::CaseAPacking);
+            assert_eq!(outcome.fault_kind, FaultKind::CaseAStepFault);
+            assert_eq!((outcome.row_t, outcome.col_j), (1, 389));
+            assert_eq!(outcome.picked_chunk, Some(1));
+            assert_eq!(outcome.resolved_step_local, Some(11));
+            assert_eq!(outcome.resolved_step_global, Some(43));
+            assert!(outcome.max_tx_bytes <= DISPUTE58_LEGACY_TX_MTU);
+            assert_eq!(&outcome.tombstone[..8], &DISPUTE58_CLOSED_MAGIC);
+
+            if let Some(ref so_path) = sbf_so_path {
+                let mut svm = boot_sbf_svm(so_path);
+                let commits = backend.commitments_for(target_w).unwrap();
+                let chal = ev.challenger(&commits).unwrap();
+                let sbf_out = chal
+                    .drive_dispute58_on_litesvm(
+                        &ev,
+                        &mut svm,
+                        court_id,
+                        &challenger_kp,
+                        &worker_kp,
+                        50_002,
+                        16,
+                        WorkerCourtStrategy::BestDefense { lie_step: 43 },
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                assert_eq!(sbf_out.verdict, Verdict::SlashWorker);
+                assert_eq!(sbf_out.case_kind, CaseKind::CaseAPacking);
+                assert_eq!(sbf_out.fault_kind, FaultKind::CaseAStepFault);
+                assert_eq!((sbf_out.row_t, sbf_out.col_j), (1, 389));
+                assert_eq!(sbf_out.picked_chunk, Some(1));
+                assert_eq!(sbf_out.resolved_step_local, Some(11));
+                assert_eq!(&sbf_out.tombstone[..8], &DISPUTE58_CLOSED_MAGIC);
+            }
+        }
+
+        // -----------------------------------------------------------------------------------------
+        // 3. First-layer corruption proves total `stats.sk_reads == 0` across entire aborted pass
+        // -----------------------------------------------------------------------------------------
+        {
+            let mut backend =
+                DisputeBackedStreamBackend::new(run_cfg.clone(), base_dispute_cfg(false), worker_sk.clone());
+            backend.prepare_all_parallel(&trunk).unwrap();
+            backend.set_detailed_fault_for_test(Some(InProcessFaultInjection {
+                target_weight: Some("blk.0.attn_qkv.weight".into()),
+                target_query_1based: Some(1),
+                mode: InProcessFaultMode::CorruptY {
+                    row: 0,
+                    col: 17,
+                    delta: 3,
+                },
+            }));
+            let mut state = BonsaiModelState::new_chunkbuf(&model.config, run_cfg.chunk_buf_config());
+            let err = forward_tokens(&model, &mut backend, &mut state, &prompt, false, local_lm)
+                .expect_err("first-layer tamper must abort pre-decrypt");
+            assert!(matches!(err, InferenceError::StreamRejected(StreamReject::Direct)));
+            assert_eq!(backend.stats().sk_reads, 0, "zero total sk_reads when projection #1 is corrupt");
+            assert_eq!(backend.stats().rejected_sk_reads, 0);
+            let ev = backend.pending_disputes()[0].clone();
+            assert_eq!(ev.sk_reads_at_capture, 0);
+            let BonsaiMixerWeights::Gdn(ref gdn0) = model.layers[0].mixer else {
+                unreachable!();
+            };
+            let outcome = backend
+                .adjudicate_evidence(
+                    &gdn0.attn_qkv,
+                    &ev,
+                    court_id,
+                    program_id,
+                    challenger,
+                    65_000,
+                    WorkerCourtStrategy::BestDefense { lie_step: 5 },
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(outcome.verdict, Verdict::SlashWorker);
+            assert_eq!(outcome.case_kind, CaseKind::CaseBMatmul);
+            assert_eq!(ev.response.y_root, ev.receipt.receipt.y_root);
+        }
+
+        // -----------------------------------------------------------------------------------------
+        // 3b. One-shot (non-wavefront) `project_rotated` corruption -> sk_reads == 0 + SlashWorker
+        // -----------------------------------------------------------------------------------------
+        {
+            let mut backend =
+                DisputeBackedStreamBackend::new(run_cfg.clone(), base_dispute_cfg(false), worker_sk.clone());
+            backend.set_detailed_fault_for_test(Some(InProcessFaultInjection {
+                target_weight: Some("blk.2.ffn_down.weight".into()),
+                target_query_1based: Some(1),
+                mode: InProcessFaultMode::CorruptBStarPacking {
+                    row: 0,
+                    col: 155,
+                    delta: 5,
+                },
+            }));
+            let target_w = &model.layers[2].ffn_down;
+            let err = backend
+                .project_rotated(target_w, &vec![0.3f32; 2 * target_w.k], 2)
+                .expect_err("one-shot corrupted packing must reject pre-decrypt");
+            assert!(matches!(err, InferenceError::StreamRejected(StreamReject::Direct)));
+            assert_eq!(backend.stats().sk_reads, 0);
+            assert_eq!(backend.stats().rejected_sk_reads, 0);
+            let ev = backend.pending_disputes()[0].clone();
+            assert_eq!(ev.sk_reads_at_capture, 0);
+            assert_eq!(ev.response.y_root, ev.receipt.receipt.y_root);
+            let outcome = backend
+                .adjudicate_evidence(
+                    target_w,
+                    &ev,
+                    court_id,
+                    program_id,
+                    challenger,
+                    66_000,
+                    WorkerCourtStrategy::BestDefense { lie_step: 37 },
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(outcome.verdict, Verdict::SlashWorker);
+            assert_eq!(outcome.case_kind, CaseKind::CaseAPacking);
+            assert_eq!(outcome.fault_kind, FaultKind::CaseAStepFault);
+            assert_eq!((outcome.row_t, outcome.col_j), (0, 155));
+            assert_eq!(outcome.resolved_step_global, Some(37));
+        }
+
+        // -----------------------------------------------------------------------------------------
+        // 4. Honest multi-layer forward pass -> parity + `Verdict::ExonerateWorker` (Case B & A!)
+        // -----------------------------------------------------------------------------------------
+        {
+            let mut fp32 = ClearFp32Backend::default();
+            let mut st_ref = BonsaiModelState::new_exact_fp32(&model.config);
+            let (_, ref_logits) = forward_tokens(&model, &mut fp32, &mut st_ref, &prompt, false, None).unwrap();
+
+            let mut backend =
+                DisputeBackedStreamBackend::new(run_cfg.clone(), base_dispute_cfg(true), worker_sk.clone());
+            backend.prepare_all_parallel(&trunk).unwrap();
+            let mut state = BonsaiModelState::new_chunkbuf(&model.config, run_cfg.chunk_buf_config());
+            let (_, conf_logits) =
+                forward_tokens(&model, &mut backend, &mut state, &prompt, false, local_lm).unwrap();
+
+            let cos = cosine_f32(&ref_logits, &conf_logits);
+            assert!(cos > 0.9995, "honest DisputeBackedStreamBackend cosine={cos:.6}");
+            assert_eq!(backend.stats().verified_stream_receipts, trunk.len());
+            assert_eq!(backend.stats().rejected_queries, 0);
+            assert!(backend.pending_disputes().is_empty());
+
+            let honest_ev = backend
+                .honest_evidence()
+                .iter()
+                .find(|e| e.weight_name == "blk.2.ffn_down.weight")
+                .expect("honest blk.2.ffn_down.weight evidence retained")
+                .clone();
+            let target_w = &model.layers[2].ffn_down;
+            let commits = backend.commitments_for(target_w).unwrap();
+            assert_eq!(
+                honest_ev.challenger(&commits).unwrap().locate_bad_cell(),
+                None,
+                "honest projection must have zero disagreeing cells"
+            );
+
+            for forced_case in [CaseKind::CaseBMatmul, CaseKind::CaseAPacking] {
+                let outcome = backend
+                    .adjudicate_evidence(
+                        target_w,
+                        &honest_ev,
+                        court_id,
+                        program_id,
+                        challenger,
+                        70_010,
+                        WorkerCourtStrategy::BestDefense { lie_step: 0 },
+                        Some((1, 77)),
+                        Some(forced_case),
+                    )
+                    .unwrap();
+                assert_eq!(outcome.verdict, Verdict::ExonerateWorker);
+                assert_eq!(outcome.status, Dispute58Status::ExonerateWorker);
+                assert_eq!(outcome.case_kind, forced_case);
+                assert_eq!(outcome.fault_kind, FaultKind::ChallengerTimeoutStep);
+                assert!(outcome.max_tx_bytes <= DISPUTE58_LEGACY_TX_MTU);
+                assert_eq!(&outcome.tombstone[..8], &DISPUTE58_CLOSED_MAGIC);
+                assert_eq!(outcome.tombstone[8], Dispute58Status::ExonerateWorker as u8);
+
+                if let Some(ref so_path) = sbf_so_path {
+                    let mut svm = boot_sbf_svm(so_path);
+                    let chal = honest_ev.challenger(&commits).unwrap();
+                    let sbf_out = chal
+                        .drive_dispute58_on_litesvm(
+                            &honest_ev,
+                            &mut svm,
+                            court_id,
+                            &challenger_kp,
+                            &worker_kp,
+                            50_002,
+                            16,
+                            WorkerCourtStrategy::BestDefense { lie_step: 0 },
+                            Some((1, 77)),
+                            Some(forced_case),
+                        )
+                        .unwrap();
+                    assert_eq!(sbf_out.verdict, Verdict::ExonerateWorker);
+                    assert_eq!(sbf_out.case_kind, forced_case);
+                    assert_eq!(sbf_out.fault_kind, FaultKind::ChallengerTimeoutStep);
+                    assert_eq!(&sbf_out.tombstone[..8], &DISPUTE58_CLOSED_MAGIC);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tcp_dark_pouw_worker_dispute58_qauth_receipt_and_slash_on_corrupt_projection() {
+        let mut seed = 0x7C9D_5801;
+        let w = synth_ptq1_weight("blk.2.ffn_down.weight", 256, 128, 0.05, true, &mut seed);
+        let iw = w.to_col_max_norm7_int_weight().unwrap();
+        let params = StreamParams::insecure_test(128);
+        let crs = STREAM_CRS;
+        let q_bits = stream_q_bits();
+        let client_sk = SigningKey::from_bytes(&[0x44u8; 32]);
+        let worker_seed = [0x88u8; 32];
+        let worker_sk = SigningKey::from_bytes(&worker_seed);
+        let worker_pk = worker_sk.verifying_key().to_bytes();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let iw_srv = iw.clone();
+        let handle = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut srv_layer: Option<(u64, StreamServerLayer, [u8; 32])> = None;
+            let mut last_ksks: Vec<KskUpload> = Vec::new();
+            let mut last_qauth: Option<SignedStreamQueryAuth> = None;
+            let mut seq = 0u64;
+            let mut captured_defense = None;
+            while let Ok((mtype, payload)) = dpw_read_frame(&mut sock) {
+                match mtype {
+                    DPW_MSG_HELLO => {
+                        let mut out = Vec::new();
+                        dpw_put_str(&mut out, "mock-dpw1-dispute58");
+                        out.extend_from_slice(&worker_pk);
+                        out.extend_from_slice(&[0u8; 32]);
+                        dpw_write_frame(&mut sock, DPW_MSG_OK, &out).unwrap();
+                    }
+                    DPW_MSG_REGISTER => {
+                        let gid = u64::from_le_bytes(payload[1..9].try_into().unwrap());
+                        let layer_id = u64::from_le_bytes(payload[66..74].try_into().unwrap());
+                        let (sl, _) = StreamServerLayer::setup(&params, &crs, layer_id, &iw_srv, 64).unwrap();
+                        let wd = weight_digest_i8(&iw_srv.w, iw_srv.k, iw_srv.n);
+                        let mr = compute_dpw_group_manifest_root(
+                            gid, &params, &crs, layer_id, &iw_srv.name, iw_srv.k, iw_srv.n, &wd,
+                        );
+                        srv_layer = Some((layer_id, sl, mr));
+                        dpw_write_frame(&mut sock, DPW_MSG_OK, &1.0f64.to_le_bytes()).unwrap();
+                    }
+                    DPW_MSG_SESSION => {
+                        let rows = u32::from_le_bytes(payload[53..57].try_into().unwrap()) as usize;
+                        let row_bytes = (params.ell * params.n * q_bits as usize).div_ceil(8);
+                        last_ksks.clear();
+                        for r in 0..rows {
+                            let slice = &payload[57 + r * row_bytes..57 + (r + 1) * row_bytes];
+                            let flat = unpack_bits(slice, q_bits, params.ell * params.n).unwrap();
+                            let b = flat.chunks_exact(params.n).map(|c| c.to_vec()).collect();
+                            last_ksks.push(KskUpload { b });
+                        }
+                    }
+                    DPW_MSG_STREAM_QUERY_AUTH => {
+                        let qa = SignedStreamQueryAuth::from_bytes(&payload).expect("valid QAUTH wire");
+                        assert!(qa.verify(), "worker verifies client QAUTH signature");
+                        last_qauth = Some(qa);
+                    }
+                    DPW_MSG_STREAM_QUERY => {
+                        let query_sha256: [u8; 32] = Sha256::digest(&payload).into();
+                        let rows = u32::from_le_bytes(payload[16..20].try_into().unwrap()) as usize;
+                        let (layer_id, ref sl, mroot) = srv_layer.as_ref().unwrap();
+                        let b_mod = unpack_bits(&payload[20..], q_bits, rows * iw_srv.k).unwrap();
+                        let b_centered: Vec<i64> = b_mod.into_iter().map(center_q_stream).collect();
+                        let q = StreamQuery { layer: *layer_id, rows, k: iw_srv.k, b: b_centered };
+                        let (mut resp, rec, _) = sl.respond(&iw_srv, &q, &last_ksks).unwrap();
+                        let mut y_vals = rec.y().to_vec();
+                        seq += 1;
+                        // Query #1 is honest; Query #2 corrupts (row=1, col=19) by +1 (Case B)!
+                        if seq == 2 {
+                            let idx = iw_srv.n + 19;
+                            y_vals[idx] = addq58(y_vals[idx], 1);
+                            resp.b_star[idx] = addq58(resp.b_star[idx], 1);
+                        }
+                        let padded_cols = sl.public.blocks() * params.n;
+                        let mut bs_pad = vec![0u64; rows * padded_cols];
+                        for r in 0..rows {
+                            bs_pad[r * padded_cols..r * padded_cols + iw_srv.n]
+                                .copy_from_slice(&resp.b_star[r * iw_srv.n..(r + 1) * iw_srv.n]);
+                        }
+                        let bs_packed = pack_bits(&bs_pad, q_bits);
+                        let b_star_sha256: [u8; 32] = Sha256::digest(&bs_packed).into();
+                        let y_root_legacy = y_col_merkle_root(rows, iw_srv.n, &y_vals);
+                        let mut rc = WorkerReceipt {
+                            manifest_root: *mroot,
+                            layer_idx: *layer_id,
+                            query_sha256,
+                            b_star_sha256,
+                            y_col_merkle_root: y_root_legacy,
+                            seq,
+                            worker_pubkey: [0u8; 32],
+                            signature: [0u8; 64],
+                        };
+                        rc.sign_with_seed(&worker_seed);
+
+                        let qa = last_qauth.take().expect("QAUTH preceding STREAM_QUERY");
+                        let (signed_d58, defense) = produce_signed_stream_receipt(
+                            qa.channel,
+                            42,
+                            0,
+                            qa.seq,
+                            qa.min_slot,
+                            qa.fee,
+                            &q,
+                            &last_ksks,
+                            &resp,
+                            &y_vals,
+                            &worker_sk,
+                        )
+                        .unwrap();
+                        if seq == 2 {
+                            captured_defense = Some(defense);
+                        }
+                        let mut out = Vec::new();
+                        out.extend_from_slice(&0.5f64.to_le_bytes());
+                        out.extend_from_slice(&0.1f64.to_le_bytes());
+                        out.extend_from_slice(&0.2f64.to_le_bytes());
+                        out.extend_from_slice(&bs_packed);
+                        out.extend_from_slice(&rc.to_bytes());
+                        out.extend_from_slice(&signed_d58.to_bytes());
+                        dpw_write_frame(&mut sock, DPW_MSG_OK, &out).unwrap();
+                    }
+                    _ => break,
+                }
+            }
+            captured_defense
+        });
+
+        let cfg = BonsaiRunConfig {
+            stream_params_override: Some(params),
+            act_bits: 10,
+            ..BonsaiRunConfig::default()
+        };
+        let mut client = TcpDarkPouwWorkerBackend::connect(&addr, cfg, worker_pk).unwrap();
+        client.enable_dispute58_receipts(StreamDisputeConfig {
+            channel: [0xA9; 32],
+            model_id: 42,
+            fee_per_query: 1_000,
+            client_sk,
+            current_slot: 80_000,
+            max_slot_skew: 10,
+            retain_honest_evidence: false,
+        });
+
+        // Query #1: honest TCP projection with verified QAUTH + SignedStreamReceipt!
+        let x1 = synth_f32_vec(2 * 256, -1.5, 1.5, &mut seed);
+        let y_tcp = client.project_rotated(&w, &x1, 2).unwrap();
+        let y_ref = w.apply_fp32_rows(&x1, 2).unwrap();
+        assert!(cosine_f32(&y_ref, &y_tcp) > 0.9999);
+        assert_eq!(client.stats().verified_stream_receipts, 1);
+        let reads_after_q1 = client.stats().sk_reads;
+
+        // Query #2: worker lies in Y + b* -> rejected at sk_reads delta == 0, evidence captured!
+        let x2 = synth_f32_vec(2 * 256, -1.5, 1.5, &mut seed);
+        let err = client
+            .project_rotated(&w, &x2, 2)
+            .expect_err("corrupted TCP projection must be rejected pre-decrypt");
+        assert!(matches!(err, InferenceError::StreamRejected(StreamReject::Direct)));
+        assert_eq!(client.stats().sk_reads, reads_after_q1, "zero sk_reads on rejected TCP query");
+        assert_eq!(client.stats().rejected_sk_reads, 0);
+
+        let mut ev = client
+            .dispute_recorder()
+            .unwrap()
+            .last_pending_dispute()
+            .expect("PendingDispute58Evidence captured on TCP reject")
+            .clone();
+        assert_eq!(ev.sk_reads_at_capture, 0);
+        ev.verify_admissibility(80_002, 10).unwrap();
+
+        let commits = client.commitments_for(&w).unwrap();
+        drop(client);
+        let worker_def = handle.join().unwrap().expect("worker defense from server");
+
+        let chal = ev.challenger(&commits).unwrap();
+        assert_eq!(chal.locate_bad_cell(), Some((1, 19)));
+        // (a) Without worker cooperation (remote worker withholds Y): slashed via WorkerTimeoutY!
+        let out_withhold = chal
+            .drive_dispute58_court(
+                &ev,
+                Address::new_from_array([0xDD; 32]),
+                Address::new_from_array([0xEE; 32]),
+                Address::new_from_array([0x22; 32]),
+                80_010,
+                80_002,
+                10,
+                WorkerCourtStrategy::BestDefense { lie_step: 7 },
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(out_withhold.verdict, Verdict::SlashWorker);
+        assert_eq!(out_withhold.fault_kind, FaultKind::WorkerTimeoutY);
+
+        // (b) With worker answering in court: convicted in 2-round (Coarse, Fine) Case B!
+        ev.worker_defense = Some(worker_def);
+        let out_case_b = chal
+            .drive_dispute58_court(
+                &ev,
+                Address::new_from_array([0xDD; 32]),
+                Address::new_from_array([0xEE; 32]),
+                Address::new_from_array([0x22; 32]),
+                80_500,
+                80_002,
+                10,
+                WorkerCourtStrategy::BestDefense { lie_step: 7 },
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(out_case_b.verdict, Verdict::SlashWorker);
+        assert_eq!(out_case_b.case_kind, CaseKind::CaseBMatmul);
+        assert_eq!(out_case_b.fault_kind, FaultKind::CaseBStepFault);
+        assert_eq!(out_case_b.resolved_step_global, Some(7));
     }
 }

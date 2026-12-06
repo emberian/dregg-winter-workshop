@@ -15,7 +15,7 @@ use solana_signer::Signer;
 use crate::binwire::{encode_cosigned_bin, QueryBinReq};
 use crate::bonsai_engine::{
     cosine_f32, generate_greedy, BonsaiGgufModel, BonsaiRunConfig, ClearFp32Backend,
-    InProcessStreamReinsPireBackend, TcpDarkPouwWorkerBackend,
+    InProcessStreamReinsPireBackend, StreamDisputeConfig, TcpDarkPouwWorkerBackend,
 };
 use crate::chain::load_keypair_file;
 use crate::channel::{hex_decode_fixed, hex_encode, KeygateSigner, LocalSigner, StateSigner, UserChannel};
@@ -39,10 +39,15 @@ CONFIDENTIAL TERNARY BONSAI 2.5 (PRIMARY ARCHITECTURE, PTQ1_0 GGUF, ChunkBuf W=3
                          [--pin-manifest-root HEX] [--tokens ID1,ID2,...] [--max-new 8]
                          [--security 80|128] [--chunk-w 8|16|32] [--act-bits 8|10]
                          [--stream-lm-head] [--verify-fp32]
+                         [--dispute-keypair KP [--channel HEX] [--model-id N] [--min-slot N]
+                          [--fee N] [--dispute-evidence-out FILE]]
                          [--in-process-dev]
                          Run end-to-end confidential StreamReinsPIRe Bonsai 2.5 inference over DPW1 TCP
                          to a pinned remote worker (requires --worker + --worker-pubkey by default;
-                         pass --in-process-dev explicitly for local in-process development).
+                         pass --in-process-dev explicitly for local in-process development). Pass
+                         --dispute-keypair to sign DRGCHN/QAUTH/v1 authorizations, verify
+                         DRGCHN/SRCPT/v1 StreamReceipts, and export Dispute58 evidence JSON on any
+                         pre-decrypt sketch rejection.
   bonsai-reference       --gguf FILE [--tokens ID1,ID2,...] [--max-new 8]
                          Run cleartext exact FP32 Bonsai 2.5 reference inference directly on a PTQ1_0 GGUF.
 
@@ -200,6 +205,16 @@ fn default_bonsai_prompt(model: &BonsaiGgufModel) -> Vec<u32> {
         .unwrap_or_else(|| vec![1, 2, 3, 4])
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BonsaiDisputeCliOpts {
+    keypair_path: PathBuf,
+    channel: [u8; 32],
+    model_id: u64,
+    min_slot: u64,
+    fee: u64,
+    evidence_out: Option<PathBuf>,
+}
+
 #[derive(Clone, Debug)]
 struct BonsaiInferCliOpts {
     gguf: PathBuf,
@@ -207,6 +222,7 @@ struct BonsaiInferCliOpts {
     max_new: usize,
     run_cfg: BonsaiRunConfig,
     mode: BonsaiInferMode,
+    dispute: Option<BonsaiDisputeCliOpts>,
     verify_fp32: bool,
 }
 
@@ -228,6 +244,12 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
     let mut worker_addr: Option<String> = None;
     let mut worker_pk: Option<[u8; 32]> = None;
     let mut manifest_root: Option<[u8; 32]> = None;
+    let mut dispute_kp: Option<PathBuf> = None;
+    let mut dispute_channel: Option<[u8; 32]> = None;
+    let mut dispute_model_id = 1u64;
+    let mut dispute_min_slot = 0u64;
+    let mut dispute_fee = 0u64;
+    let mut dispute_evidence_out: Option<PathBuf> = None;
     let mut in_process_dev = false;
     let mut verify_fp32 = false;
 
@@ -250,6 +272,12 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
             "--pin-manifest-root" => {
                 manifest_root = Some(hex_decode_fixed::<32>(&args.value(&f)?)?);
             }
+            "--dispute-keypair" => dispute_kp = Some(PathBuf::from(args.value(&f)?)),
+            "--channel" => dispute_channel = Some(hex_decode_fixed::<32>(&args.value(&f)?)?),
+            "--model-id" => dispute_model_id = args.parsed(&f)?,
+            "--min-slot" => dispute_min_slot = args.parsed(&f)?,
+            "--fee" => dispute_fee = args.parsed(&f)?,
+            "--dispute-evidence-out" => dispute_evidence_out = Some(PathBuf::from(args.value(&f)?)),
             "--in-process-dev" => in_process_dev = true,
             "--verify-fp32" => verify_fp32 = true,
             other => return Err(format!("unknown flag for bonsai-infer: {other}")),
@@ -258,6 +286,25 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
 
     let gguf = need(gguf, "--gguf")?;
     run_cfg.validate().map_err(|e| e.to_string())?;
+
+    let dispute = match dispute_kp {
+        Some(keypair_path) => Some(BonsaiDisputeCliOpts {
+            keypair_path,
+            channel: dispute_channel.unwrap_or([0u8; 32]),
+            model_id: dispute_model_id,
+            min_slot: dispute_min_slot,
+            fee: dispute_fee,
+            evidence_out: dispute_evidence_out,
+        }),
+        None => {
+            if dispute_channel.is_some() || dispute_evidence_out.is_some() {
+                return Err(
+                    "--channel and --dispute-evidence-out require --dispute-keypair to enable Dispute58 QAUTH + SignedStreamReceipt recording".into(),
+                );
+            }
+            None
+        }
+    };
 
     let mode = if in_process_dev {
         if worker_addr.is_some() || worker_pk.is_some() || manifest_root.is_some() {
@@ -286,8 +333,18 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
         max_new,
         run_cfg,
         mode,
+        dispute,
         verify_fp32,
     })
+}
+
+fn export_pending_dispute_evidence(
+    path: &std::path::Path,
+    pending: &[crate::stream_dispute::PendingDispute58Evidence],
+) -> Result<(), String> {
+    let summaries: Vec<_> = pending.iter().map(|e| e.to_summary()).collect();
+    let json = serde_json::to_vec_pretty(&summaries).map_err(|e| e.to_string())?;
+    std::fs::write(path, json).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn bonsai_infer(args: Flags) -> Result<(), String> {
@@ -298,6 +355,24 @@ fn bonsai_infer(args: Flags) -> Result<(), String> {
         None
     } else {
         Some((ScaleQuantMode::ColMaxNorm7, opts.run_cfg.act_bits))
+    };
+    let dispute_cfg = match &opts.dispute {
+        Some(d) => {
+            let client_sk = signing_key(&d.keypair_path.to_string_lossy())?;
+            Some((
+                StreamDisputeConfig {
+                    channel: d.channel,
+                    model_id: d.model_id,
+                    fee_per_query: d.fee,
+                    client_sk,
+                    current_slot: d.min_slot,
+                    max_slot_skew: 64,
+                    retain_honest_evidence: false,
+                },
+                d.evidence_out.clone(),
+            ))
+        }
+        None => None,
     };
 
     let conf = match opts.mode {
@@ -313,20 +388,54 @@ fn bonsai_infer(args: Flags) -> Result<(), String> {
                 manifest_root,
             )
             .map_err(|e| e.to_string())?;
-            generate_greedy(&model, &mut backend, &prompt, opts.max_new, &opts.run_cfg, false, local_lm)
-                .map_err(|e| e.to_string())?
+            let evidence_out = if let Some((dcfg, ev_out)) = dispute_cfg {
+                backend.enable_dispute58_receipts(dcfg);
+                ev_out
+            } else {
+                None
+            };
+            match generate_greedy(&model, &mut backend, &prompt, opts.max_new, &opts.run_cfg, false, local_lm) {
+                Ok(res) => res,
+                Err(err) => {
+                    if let (Some(path), Some(rec)) = (evidence_out.as_deref(), backend.dispute_recorder()) {
+                        if !rec.pending_disputes().is_empty() {
+                            export_pending_dispute_evidence(path, rec.pending_disputes())?;
+                        }
+                    }
+                    return Err(err.to_string());
+                }
+            }
         }
         BonsaiInferMode::InProcessDev => {
             let mut backend = InProcessStreamReinsPireBackend::new(opts.run_cfg.clone());
+            let evidence_out = if let Some((dcfg, ev_out)) = dispute_cfg {
+                let dev_worker_sk = SigningKey::from_bytes(&[0xD5; 32]);
+                backend.enable_dispute_recording(dcfg, dev_worker_sk);
+                ev_out
+            } else {
+                None
+            };
             let trunk = model.trunk_weights();
+            if let Some(rec) = backend.dispute_recorder_mut() {
+                rec.register_model_weights(&trunk);
+            }
             backend.prepare_all_parallel(&trunk).map_err(|e| e.to_string())?;
-            generate_greedy(&model, &mut backend, &prompt, opts.max_new, &opts.run_cfg, false, local_lm)
-                .map_err(|e| e.to_string())?
+            match generate_greedy(&model, &mut backend, &prompt, opts.max_new, &opts.run_cfg, false, local_lm) {
+                Ok(res) => res,
+                Err(err) => {
+                    if let (Some(path), Some(rec)) = (evidence_out.as_deref(), backend.dispute_recorder()) {
+                        if !rec.pending_disputes().is_empty() {
+                            export_pending_dispute_evidence(path, rec.pending_disputes())?;
+                        }
+                    }
+                    return Err(err.to_string());
+                }
+            }
         }
     };
 
     println!(
-        "bonsai-infer OK | model={} layers={} tier={} chunk_w={} act_bits={} queries={} limbs={} sk_reads={} receipts={} setup_ms={:.0} prestage_ms={:.0} infer_ms={:.0}",
+        "bonsai-infer OK | model={} layers={} tier={} chunk_w={} act_bits={} queries={} limbs={} sk_reads={} receipts={} stream_receipts={} setup_ms={:.0} prestage_ms={:.0} infer_ms={:.0}",
         model.config.name,
         model.config.num_layers,
         opts.run_cfg.security.name(),
@@ -336,6 +445,7 @@ fn bonsai_infer(args: Flags) -> Result<(), String> {
         conf.stats.total_limbs,
         conf.stats.sk_reads,
         conf.stats.verified_receipts,
+        conf.stats.verified_stream_receipts,
         conf.stats.setup_ms,
         conf.stats.prestage_ms,
         conf.stats.infer_ms
@@ -815,5 +925,51 @@ mod tests {
         let dev = parse_bonsai_infer_args(flags(&["--gguf", "m.gguf", "--in-process-dev"]))
             .expect("explicit --in-process-dev");
         assert_eq!(dev.mode, BonsaiInferMode::InProcessDev);
+        assert!(dev.dispute.is_none());
+
+        // --dispute-evidence-out without --dispute-keypair MUST fail closed.
+        let ch_hex = "aa".repeat(32);
+        assert!(parse_bonsai_infer_args(flags(&[
+            "--gguf",
+            "m.gguf",
+            "--in-process-dev",
+            "--dispute-evidence-out",
+            "ev.json",
+        ]))
+        .is_err());
+
+        // Valid Dispute58 flags parse cleanly on remote worker mode.
+        let with_d58 = parse_bonsai_infer_args(flags(&[
+            "--gguf",
+            "m.gguf",
+            "--worker",
+            "127.0.0.1:9100",
+            "--worker-pubkey",
+            &pk_hex,
+            "--dispute-keypair",
+            "client.json",
+            "--channel",
+            &ch_hex,
+            "--model-id",
+            "7",
+            "--min-slot",
+            "12345",
+            "--fee",
+            "500",
+            "--dispute-evidence-out",
+            "ev.json",
+        ]))
+        .expect("valid Dispute58 flags");
+        assert_eq!(
+            with_d58.dispute,
+            Some(BonsaiDisputeCliOpts {
+                keypair_path: PathBuf::from("client.json"),
+                channel: [0xAA; 32],
+                model_id: 7,
+                min_slot: 12345,
+                fee: 500,
+                evidence_out: Some(PathBuf::from("ev.json")),
+            })
+        );
     }
 }
