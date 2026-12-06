@@ -76,6 +76,9 @@ members = [
     "keygate/crates/keygate-solana-policy",
     "keygate/crates/keygate-broker",
     "keygate/crates/keygate",
+
+    # tee-verify (edition 2024)
+    "tee-verify/crates/tee-verify-core",
 ]
 
 # Standalone #![no_std] Solana SBF programs, Charon/Aeneas extraction roots,
@@ -184,6 +187,8 @@ keygate-core = { path = "keygate/crates/keygate-core" }
 keygate-solana-policy = { path = "keygate/crates/keygate-solana-policy" }
 keygate-broker = { path = "keygate/crates/keygate-broker" }
 keygate = { path = "keygate/crates/keygate" }
+
+tee-verify-core = { path = "tee-verify/crates/tee-verify-core" }
 
 # ---- Shared external crates ----
 aes = "0.8"
