@@ -5,7 +5,9 @@
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
-use crate::ed448::{Ed448Signature, Ed448SigningKey, Ed448VerifyingKey};
+use crate::ed448::{
+    Ed448Signature, Ed448SigningKey, Ed448VerifyCursor, Ed448VerifyingKey, ED448_VERIFY_CURSOR_LEN,
+};
 #[cfg(feature = "alloc")]
 use crate::ed448::{PUBLIC_KEY_LEN, SIGNATURE_LEN};
 use crate::error::IdError;
@@ -158,17 +160,11 @@ pub fn verify_signed_statement(
     pk.verify_ctx_strict(SIGN_CONTEXT, &encoded, sig)
 }
 
-/// Zero-alloc, SBPFv3-callable strict Ed448 verification of an equivocation pair.
-///
-/// Verifies that `stmt_a` and `stmt_b` match on `(kind, epoch, session_id, round_or_step, accused_operator)`,
-/// differ on `payload_digest`, and carry two strictly valid Ed448 signatures from `pk`.
-#[cfg_attr(target_os = "solana", inline(never))]
-pub fn verify_equivocation(
-    pk: &Ed448VerifyingKey,
+/// Structural equivocation check (no signatures): `stmt_a` and `stmt_b` must agree on
+/// `(kind, epoch, session_id, round_or_step, accused_operator)` and differ on `payload_digest`.
+pub fn check_equivocation_pair(
     stmt_a: &FraudStatement,
-    sig_a: &Ed448Signature,
     stmt_b: &FraudStatement,
-    sig_b: &Ed448Signature,
 ) -> Result<(), IdError> {
     if stmt_a.kind != stmt_b.kind
         || stmt_a.epoch != stmt_b.epoch
@@ -181,6 +177,36 @@ pub fn verify_equivocation(
     if stmt_a.payload_digest == stmt_b.payload_digest {
         return Err(IdError::EquivocationSameDigest);
     }
+    Ok(())
+}
+
+/// Begin a resumable strict verification of `sig` over `stmt` under [`SIGN_CONTEXT`], for
+/// runtimes that must split the Ed448 check across several calls (see [`Ed448VerifyCursor`]).
+/// Completing the cursor with `Accepted` is equivalent to [`verify_signed_statement`] succeeding.
+#[cfg_attr(target_os = "solana", inline(never))]
+pub fn begin_statement_cursor<'a>(
+    st: &'a mut [u8; ED448_VERIFY_CURSOR_LEN],
+    pk: &Ed448VerifyingKey,
+    stmt: &FraudStatement,
+    sig: &Ed448Signature,
+) -> Result<Ed448VerifyCursor<'a>, IdError> {
+    let encoded = stmt.to_bytes();
+    Ed448VerifyCursor::begin(st, pk, SIGN_CONTEXT, &encoded, sig)
+}
+
+/// Zero-alloc, SBPFv3-callable strict Ed448 verification of an equivocation pair.
+///
+/// Verifies that `stmt_a` and `stmt_b` match on `(kind, epoch, session_id, round_or_step, accused_operator)`,
+/// differ on `payload_digest`, and carry two strictly valid Ed448 signatures from `pk`.
+#[cfg_attr(target_os = "solana", inline(never))]
+pub fn verify_equivocation(
+    pk: &Ed448VerifyingKey,
+    stmt_a: &FraudStatement,
+    sig_a: &Ed448Signature,
+    stmt_b: &FraudStatement,
+    sig_b: &Ed448Signature,
+) -> Result<(), IdError> {
+    check_equivocation_pair(stmt_a, stmt_b)?;
     verify_signed_statement(pk, stmt_a, sig_a)?;
     verify_signed_statement(pk, stmt_b, sig_b)?;
     Ok(())
