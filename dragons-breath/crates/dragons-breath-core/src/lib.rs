@@ -14,5 +14,4 @@ pub mod column_fountain;
 pub mod grid;
 pub mod engine;
 pub mod twisted_pauli;
-pub mod cohomology;
 pub mod positive_cryptanalysis;

@@ -29,6 +29,7 @@ tee-verify-core = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 blake3 = { workspace = true }
+dark-3pc-core = { workspace = true }
 dark-pouw = { workspace = true }
 dregg-onion = { workspace = true }
 getrandom = "0.2"
