@@ -27,8 +27,14 @@
 //! independent of the secret.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use dark_pouw::stream_reinspire::{tau, Q_STREAM};
+use dark_pouw::bonsai_ternary_pouw::IntWeight;
+use dark_pouw::stream_reinspire::{
+    unpack_bits, DirectStreamSketch, KskUpload, SketchBundle, StreamLayerParams, StreamParams,
+     tau, Q_STREAM, STREAM_SKETCH_TAU,
+};
+use dark_pouw::xof::{ds, SeedSource, Ts};
 use sha2::{Digest, Sha256, Sha384};
 use thiserror::Error;
 use zeroize::Zeroize;
@@ -65,6 +71,20 @@ pub enum QuorumError {
     BadShare,
     #[error("quorum needs at least two shards")]
     TooFewShards,
+    #[error("inconsistent shard reply on pairwise edge ({edge:?}), attributed culprit: {culprit:?}")]
+    InconsistentShard {
+        edge: (TeeVendor, TeeVendor),
+        culprit: Option<TeeVendor>,
+    },
+    #[error("pairwise 2-of-3 sketch tamper detected on edge {edge:?} (seed_idx={seed_idx})")]
+    SketchTamperDetected {
+        seed_idx: usize,
+        edge: (TeeVendor, TeeVendor),
+    },
+    #[error("pairwise 2-of-3 sketch requires 3 distinct-vendor enclaves")]
+    NeedThreeEnclaves,
+    #[error("invalid sketch bundle or layer mismatch: {0}")]
+    InvalidSketch(String),
 }
 
 /// A shard's ephemeral public key and the vendor evidence that binds it.
@@ -187,10 +207,16 @@ pub fn lift_ternary(s: &[i8]) -> Result<Vec<u64>, QuorumError> {
     Ok(s.iter().map(|&c| if c >= 0 { c as u64 } else { Q_STREAM - 1 }).collect())
 }
 
-/// Uniform residue below `Q_STREAM` by rejection from a 54-bit mask.
+#[inline]
+pub const fn stream_q_bits() -> usize {
+    (Q_STREAM.ilog2() + 1) as usize
+}
+
+/// Uniform residue below `Q_STREAM` by rejection from a `stream_q_bits()`-bit mask.
 fn uniform_q(next: &mut impl FnMut() -> u64) -> u64 {
+    let mask = (1u64 << stream_q_bits()) - 1;
     loop {
-        let v = next() & ((1u64 << 54) - 1);
+        let v = next() & mask;
         if v < Q_STREAM {
             return v;
         }
@@ -292,6 +318,425 @@ impl Drop for ShardEnclave {
 /// Client-side recombination of the shard replies.
 pub fn combine_unmask(parts: &[Vec<u64>]) -> Result<Vec<u64>, QuorumError> {
     sum_shares(parts)
+}
+
+/// Verify pairwise ring-replicated linear evaluations `(part_i_own, part_i_next)` across `n >= 3`
+/// shards (where shard `i` holds `(sh_i, sh_{(i+1)%n})`), pinpointing the unique lying `TeeVendor`
+/// whenever a single faulty shard corrupts both outputs and rejecting ANY single-bit corruption
+/// with `100%` probability before combining `sum_{i=0}^{n-1} part_i_own mod Q_STREAM`.
+pub fn verify_and_combine_pairwise_ring(
+    replies: &[(Vec<u64>, Vec<u64>)],
+    vendors: &[TeeVendor],
+    elem_count: usize,
+) -> Result<Vec<u64>, QuorumError> {
+    let n = replies.len();
+    if n < 3 || vendors.len() != n {
+        return Err(QuorumError::TooFewShards);
+    }
+    for (a, b) in replies {
+        if a.len() != elem_count
+            || b.len() != elem_count
+            || a.iter().any(|&v| v >= Q_STREAM)
+            || b.iter().any(|&v| v >= Q_STREAM)
+        {
+            return Err(QuorumError::BadShare);
+        }
+    }
+    // Edge `i` compares shard `i`'s second output (`sh_{(i+1)%n}`) against shard `(i+1)%n`'s first output (`sh_{(i+1)%n}`).
+    let mut bad_edges: Vec<usize> = Vec::new();
+    for i in 0..n {
+        let j = (i + 1) % n;
+        if replies[i].1 != replies[j].0 {
+            bad_edges.push(i);
+        }
+    }
+    if !bad_edges.is_empty() {
+        let e0 = bad_edges[0];
+        let edge = (vendors[e0], vendors[(e0 + 1) % n]);
+        // If exactly 2 adjacent edges `(k-1, k)` and `(k, k+1)` fail, shard `k` is uniquely guilty!
+        let culprit = if n == 3 && bad_edges.len() == 2 {
+            // In a 3-cycle with edges 0=(0,1), 1=(1,2), 2=(2,0):
+            // {0, 1} -> shard 1; {1, 2} -> shard 2; {0, 2} -> shard 0.
+            match (bad_edges[0], bad_edges[1]) {
+                (0, 1) => Some(vendors[1]),
+                (1, 2) => Some(vendors[2]),
+                (0, 2) => Some(vendors[0]),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        return Err(QuorumError::InconsistentShard { edge, culprit });
+    }
+    let mut out = vec![0u64; elem_count];
+    for (own, _) in replies {
+        for (acc, &v) in out.iter_mut().zip(own) {
+            *acc = add_q(*acc, v);
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pairwise-Replicated 2-of-3 Multi-Vendor Additive Sketch Service (`DataSeal`-Safe)
+// ---------------------------------------------------------------------------------------------
+
+#[inline]
+fn mul_q_u128(a: u64, b: u64) -> u64 {
+    ((a as u128 * b as u128) % Q_STREAM as u128) as u64
+}
+
+fn dot_q_vec(a: &[u64], b: &[u64]) -> u64 {
+    let mut acc = 0u64;
+    for (ca, cb) in a.chunks(1 << 14).zip(b.chunks(1 << 14)) {
+        let s: u128 = ca.iter().zip(cb).map(|(&x, &y)| x as u128 * y as u128).sum();
+        acc = add_q(acc, (s % Q_STREAM as u128) as u64);
+    }
+    acc
+}
+
+fn dot_q_signed_vec(u: &[u64], b: &[i64]) -> u64 {
+    let mut acc = 0u64;
+    for (cu, cb) in u.chunks(1 << 14).zip(b.chunks(1 << 14)) {
+        let s: i128 = cu.iter().zip(cb).map(|(&x, &y)| x as i128 * y as i128).sum();
+        acc = add_q(acc, s.rem_euclid(Q_STREAM as i128) as u64);
+    }
+    acc
+}
+
+/// Reproduces `dark_pouw::stream_reinspire::rho_live` for a given `rho_seed`.
+pub fn derive_sketch_probes(
+    rho_seed: &[u8; 32],
+    p: &StreamParams,
+    layer: u64,
+    n_cols: usize,
+    tau_probes: usize,
+) -> Vec<Vec<u64>> {
+    let blocks = n_cols.div_ceil(p.n);
+    (0..tau_probes)
+        .map(|t| {
+            let mut row = Vec::with_capacity(n_cols);
+            for jb in 0..blocks {
+                let mut h = Ts::new(ds::FREIVALDS);
+                h.absorb(rho_seed)
+                    .absorb(b"dark-pouw/stream-reinspire/probe/v2")
+                    .absorb_u64(layer)
+                    .absorb_u64(t as u64)
+                    .absorb_u64(jb as u64);
+                let mut st = h.reader();
+                let live = p.n.min(n_cols - jb * p.n);
+                for c in 0..p.n {
+                    let v = st.next_below(Q_STREAM);
+                    if c < live {
+                        row.push(v);
+                    }
+                }
+            }
+            row
+        })
+        .collect()
+}
+
+/// Three fresh per-session 32-byte seeds `(s_ab, s_bc, s_ca)` distributed pairwise across `{E_a, E_b, E_c}`:
+/// - `E_a`: `(s_ab, s_ca)`
+/// - `E_b`: `(s_ab, s_bc)`
+/// - `E_c`: `(s_bc, s_ca)`
+#[derive(Clone)]
+pub struct PairwiseSketchSeeds {
+    pub s_ab: [u8; 32],
+    pub s_bc: [u8; 32],
+    pub s_ca: [u8; 32],
+}
+
+impl Drop for PairwiseSketchSeeds {
+    fn drop(&mut self) {
+        self.s_ab.zeroize();
+        self.s_bc.zeroize();
+        self.s_ca.zeroize();
+    }
+}
+
+impl PairwiseSketchSeeds {
+    pub fn enclave_pair(&self, enclave_idx: usize) -> ([u8; 32], [u8; 32]) {
+        match enclave_idx {
+            0 => (self.s_ab, self.s_ca),
+            1 => (self.s_ab, self.s_bc),
+            2 => (self.s_bc, self.s_ca),
+            _ => panic!("enclave_idx out of 0..3"),
+        }
+    }
+
+    pub fn seed_by_index(&self, seed_idx: usize) -> [u8; 32] {
+        match seed_idx {
+            0 => self.s_ab,
+            1 => self.s_bc,
+            2 => self.s_ca,
+            _ => panic!("seed_idx out of 0..3"),
+        }
+    }
+}
+
+/// Decoded single-seed enclave sketch output `(rho_seed, u_t(s), c_t(s))`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SketchPartial {
+    pub rho_seed: [u8; 32],
+    pub tau_probes: usize,
+    /// `u[t][k]` (`tau_probes x dim_k`)
+    pub u: Vec<Vec<u64>>,
+    /// `c[t][l][coeff]` (`tau_probes x ell x n`)
+    pub c: Vec<Vec<Vec<u64>>>,
+    pub wire: Vec<u8>,
+}
+
+/// Enclave-side evaluation of one client seed `seed` against public `(StreamLayerParams, IntWeight)`.
+pub fn eval_sketch_seed_on_layer(
+    lp: &StreamLayerParams,
+    w: &IntWeight,
+    seed: &[u8; 32],
+) -> Result<SketchPartial, QuorumError> {
+    let entropy = SeedSource::FixedForBenchmark(seed);
+    let sketch = DirectStreamSketch::build(lp, w, &entropy)
+        .map_err(|e| QuorumError::InvalidSketch(format!("{e:?}")))?;
+    let bundle = SketchBundle::new(lp.clone(), sketch);
+    let wire = bundle.encode();
+    decode_sketch_partial(lp, seed, &wire)
+}
+
+/// Strict client-side parser & canonical residue verifier for a serialized `SketchBundle`.
+pub fn decode_sketch_partial(
+    lp: &StreamLayerParams,
+    expected_client_seed: &[u8; 32],
+    wire: &[u8],
+) -> Result<SketchPartial, QuorumError> {
+    // Verify via authoritative `SketchBundle::decode` first.
+    let decoded = SketchBundle::decode(wire)
+        .map_err(|e| QuorumError::InvalidSketch(format!("SketchBundle::decode: {e:?}")))?;
+    if decoded.layer != *lp {
+        return Err(QuorumError::InvalidSketch("layer mismatch".into()));
+    }
+    let expected_rho_seed =
+        SeedSource::FixedForBenchmark(expected_client_seed).draw(b"dark-pouw/stream-reinspire/sketch");
+    // Layout of `SketchBundle::encode()`:
+    // magic(8) + params(16) + profile_tag(1) + seed(32) + layer_k_ncols(24) + delta_bits(4) +
+    // window_fields(40) + w_digest(32) + mask_digest(32) = 189 B, then rho_seed(32) + tau(4) = 225 B.
+    const HEADER_END: usize = 225;
+    if wire.len() < HEADER_END {
+        return Err(QuorumError::InvalidSketch("short bundle".into()));
+    }
+    let rho_seed: [u8; 32] = wire[189..221].try_into().unwrap();
+    if rho_seed != expected_rho_seed {
+        return Err(QuorumError::InvalidSketch(
+            "enclave substituted rho_seed".into(),
+        ));
+    }
+    let tau_probes = u32::from_le_bytes(wire[221..225].try_into().unwrap()) as usize;
+    if tau_probes != STREAM_SKETCH_TAU {
+        return Err(QuorumError::InvalidSketch("unexpected tau_probes".into()));
+    }
+    let q_bits = stream_q_bits();
+    let c_count = tau_probes * lp.params.ell * lp.params.n;
+    let u_count = tau_probes * lp.k;
+    let c_bytes = (c_count * q_bits).div_ceil(8);
+    let u_bytes = (u_count * q_bits).div_ceil(8);
+    if wire.len() != HEADER_END + c_bytes + u_bytes {
+        return Err(QuorumError::InvalidSketch("bundle payload length mismatch".into()));
+    }
+    let flat_c = unpack_bits(&wire[HEADER_END..HEADER_END + c_bytes], q_bits as u32, c_count)
+        .filter(|v| v.iter().all(|&x| x < Q_STREAM))
+        .ok_or_else(|| QuorumError::InvalidSketch("non-canonical c".into()))?;
+    let flat_u = unpack_bits(&wire[HEADER_END + c_bytes..], q_bits as u32, u_count)
+        .filter(|v| v.iter().all(|&x| x < Q_STREAM))
+        .ok_or_else(|| QuorumError::InvalidSketch("non-canonical u".into()))?;
+
+    let mut c = Vec::with_capacity(tau_probes);
+    let mut c_idx = 0usize;
+    for _ in 0..tau_probes {
+        let mut t_vec = Vec::with_capacity(lp.params.ell);
+        for _ in 0..lp.params.ell {
+            t_vec.push(flat_c[c_idx..c_idx + lp.params.n].to_vec());
+            c_idx += lp.params.n;
+        }
+        c.push(t_vec);
+    }
+    let u: Vec<Vec<u64>> = (0..tau_probes)
+        .map(|t| flat_u[t * lp.k..(t + 1) * lp.k].to_vec())
+        .collect();
+    Ok(SketchPartial {
+        rho_seed,
+        tau_probes,
+        u,
+        c,
+        wire: wire.to_vec(),
+    })
+}
+
+/// Client-private combined 2-of-3 additive Freivalds sketch (`rho = rho_ab + rho_bc + rho_ca`,
+/// `u = u_ab + u_bc + u_ca`, `c = c_ab + c_bc + c_ca mod Q_STREAM`).
+/// Retires permanently on the first failed check (preventing `ePrint 2026/3039` oracle retries!).
+pub struct PairwiseAdditiveSketch {
+    params: StreamParams,
+    layer: u64,
+    k: usize,
+    n_cols: usize,
+    rho: Vec<Vec<u64>>,
+    u: Vec<Vec<u64>>,
+    c: Vec<Vec<Vec<u64>>>,
+    retired: AtomicBool,
+}
+
+impl PairwiseAdditiveSketch {
+    pub fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::SeqCst)
+    }
+
+    pub fn probes(&self) -> &[Vec<u64>] {
+        &self.rho
+    }
+
+    /// Exact pre-decrypt verification `<rho_t, b*> == <u_t, B_in> + <c_t, ksk_b> mod Q_STREAM`
+    /// across `tau = 2` additive probes (`2^{-2 * q_bits}` forgery floor even if 1 vendor leaks its 2 seeds!).
+    pub fn verify_row(
+        &self,
+        lp: &StreamLayerParams,
+        b_in: &[i64],
+        b_star: &[u64],
+        ksk: &KskUpload,
+    ) -> bool {
+        let (p, n) = (&self.params, self.params.n);
+        if lp.layer != self.layer
+            || lp.params != *p
+            || lp.k != self.k
+            || lp.n_cols != self.n_cols
+            || b_in.len() != self.k
+            || b_star.len() != self.n_cols
+            || ksk.b.len() != p.ell
+            || ksk.b.iter().any(|b| b.len() != n || b.iter().any(|&v| v >= Q_STREAM))
+            || b_star.iter().any(|&v| v >= Q_STREAM)
+        {
+            return false;
+        }
+        if self.is_retired() {
+            return false;
+        }
+        let ok = (0..self.c.len()).all(|t| {
+            let lhs = dot_q_vec(&self.rho[t], b_star);
+            let mut rhs = dot_q_signed_vec(&self.u[t], b_in);
+            for l in 0..p.ell {
+                rhs = add_q(rhs, dot_q_vec(&self.c[t][l], &ksk.b[l]));
+            }
+            lhs == rhs
+        });
+        if !ok {
+            self.retired.store(true, Ordering::SeqCst);
+        }
+        ok
+    }
+}
+
+/// Verify pairwise equality of the 3 enclaves' sketch replies:
+/// - `enclave_replies[0]` (`E_a`): `(out(s_ab), out(s_ca))`
+/// - `enclave_replies[1]` (`E_b`): `(out(s_ab), out(s_bc))`
+/// - `enclave_replies[2]` (`E_c`): `(out(s_bc), out(s_ca))`
+/// Returns `Ok(PairwiseAdditiveSketch)` if all 3 pairwise checks pass, or `Err(SketchTamperDetected)`
+/// identifying the disputed `(seed_idx, edge)` for 3rd-enclave identifiable abort!
+pub fn verify_and_combine_pairwise_sketch(
+    lp: &StreamLayerParams,
+    seeds: &PairwiseSketchSeeds,
+    vendors: &[TeeVendor; 3],
+    enclave_replies: &[([u8; 0], &[u8], &[u8]); 3],
+) -> Result<PairwiseAdditiveSketch, QuorumError> {
+    if vendors[0] == vendors[1] && vendors[1] == vendors[2] {
+        return Err(QuorumError::TooFewVendors { have: 1, need: 2 });
+    }
+    let (_, ab_a, ca_a) = enclave_replies[0];
+    let (_, ab_b, bc_b) = enclave_replies[1];
+    let (_, bc_c, ca_c) = enclave_replies[2];
+
+    if ab_a != ab_b {
+        return Err(QuorumError::SketchTamperDetected {
+            seed_idx: 0,
+            edge: (vendors[0], vendors[1]),
+        });
+    }
+    if bc_b != bc_c {
+        return Err(QuorumError::SketchTamperDetected {
+            seed_idx: 1,
+            edge: (vendors[1], vendors[2]),
+        });
+    }
+    if ca_c != ca_a {
+        return Err(QuorumError::SketchTamperDetected {
+            seed_idx: 2,
+            edge: (vendors[2], vendors[0]),
+        });
+    }
+
+    let p_ab = decode_sketch_partial(lp, &seeds.s_ab, ab_a)?;
+    let p_bc = decode_sketch_partial(lp, &seeds.s_bc, bc_b)?;
+    let p_ca = decode_sketch_partial(lp, &seeds.s_ca, ca_c)?;
+
+    let rho_ab = derive_sketch_probes(&p_ab.rho_seed, &lp.params, lp.layer, lp.n_cols, STREAM_SKETCH_TAU);
+    let rho_bc = derive_sketch_probes(&p_bc.rho_seed, &lp.params, lp.layer, lp.n_cols, STREAM_SKETCH_TAU);
+    let rho_ca = derive_sketch_probes(&p_ca.rho_seed, &lp.params, lp.layer, lp.n_cols, STREAM_SKETCH_TAU);
+
+    let mut rho = vec![vec![0u64; lp.n_cols]; STREAM_SKETCH_TAU];
+    let mut u = vec![vec![0u64; lp.k]; STREAM_SKETCH_TAU];
+    let mut c = vec![vec![vec![0u64; lp.params.n]; lp.params.ell]; STREAM_SKETCH_TAU];
+    for t in 0..STREAM_SKETCH_TAU {
+        for j in 0..lp.n_cols {
+            rho[t][j] = add_q(add_q(rho_ab[t][j], rho_bc[t][j]), rho_ca[t][j]);
+        }
+        for k in 0..lp.k {
+            u[t][k] = add_q(add_q(p_ab.u[t][k], p_bc.u[t][k]), p_ca.u[t][k]);
+        }
+        for l in 0..lp.params.ell {
+            for coeff in 0..lp.params.n {
+                c[t][l][coeff] = add_q(
+                    add_q(p_ab.c[t][l][coeff], p_bc.c[t][l][coeff]),
+                    p_ca.c[t][l][coeff],
+                );
+            }
+        }
+    }
+    let _ = mul_q_u128;
+    Ok(PairwiseAdditiveSketch {
+        params: lp.params,
+        layer: lp.layer,
+        k: lp.k,
+        n_cols: lp.n_cols,
+        rho,
+        u,
+        c,
+        retired: AtomicBool::new(false),
+    })
+}
+
+/// Given a disputed `seed_idx in {0=s_ab, 1=s_bc, 2=s_ca}` where `(left_bytes != right_bytes)`,
+/// compare against the 3rd independent vendor enclave's `tiebreaker_bytes` to deterministically
+/// identify the exact lying `(enclave_idx, TeeVendor)`!
+pub fn identify_lying_sketch_enclave(
+    seed_idx: usize,
+    vendors: &[TeeVendor; 3],
+    left_bytes: &[u8],
+    right_bytes: &[u8],
+    tiebreaker_bytes: &[u8],
+) -> Option<(usize, TeeVendor)> {
+    let (left_idx, right_idx) = match seed_idx {
+        0 => (0usize, 1usize),
+        1 => (1usize, 2usize),
+        2 => (2usize, 0usize),
+        _ => return None,
+    };
+    if left_bytes == right_bytes {
+        return None;
+    }
+    if tiebreaker_bytes == right_bytes {
+        Some((left_idx, vendors[left_idx]))
+    } else if tiebreaker_bytes == left_bytes {
+        Some((right_idx, vendors[right_idx]))
+    } else {
+        None
+    }
 }
 
 /// Deterministic word stream for tests and reproducible fixtures (not for key material).
@@ -546,5 +991,32 @@ mod tests {
         assert_eq!(lift_ternary(&vec![2i8; RING_N]), Err(QuorumError::BadShare));
         assert!(shard_unmask(&poly(1), &poly(2), &vec![Q_STREAM; RING_N]).is_err());
         assert!(split_secret(&ternary(1), 1, &mut seeded_words(b"x")).is_err());
+    }
+
+    #[test]
+    fn uniform_58bit_shares_span_full_q_stream() {
+        // Regression test for 58-bit Q_STREAM share uniformity (must NOT truncate to 54 bits!).
+        assert_eq!(stream_q_bits(), 58);
+        assert!(Q_STREAM > (1u64 << 57) && Q_STREAM < (1u64 << 58));
+        let s = ternary(7);
+        let mut next = seeded_words(b"uniform-58bit-q-stream");
+        let shares = split_secret(&s, 3, &mut next).unwrap();
+        let mut above_54 = 0usize;
+        let mut above_57 = 0usize;
+        for sh in &shares {
+            for &c in sh {
+                assert!(c < Q_STREAM);
+                if c >= (1u64 << 54) {
+                    above_54 += 1;
+                }
+                if c >= (1u64 << 57) {
+                    above_57 += 1;
+                }
+            }
+        }
+        // Across 3 * 2048 = 6144 uniform 58-bit coefficients, > 90% exceed 2^54 and ~50% exceed 2^57.
+        assert!(above_54 > 5000, "expected >5000 coeffs >= 2^54, got {above_54}");
+        assert!(above_57 > 2000, "expected >2000 coeffs >= 2^57, got {above_57}");
+        assert_eq!(sum_shares(&shares).unwrap(), lift_ternary(&s).unwrap());
     }
 }

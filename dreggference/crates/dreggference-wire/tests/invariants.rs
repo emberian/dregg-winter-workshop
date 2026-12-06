@@ -151,8 +151,13 @@ fn account_and_registry_in_place_codecs_roundtrip() {
         creator_royalty_pubkey: [7; 32],
         royalty_bps: 500,
         bump: 253,
+        w_mat_root: [9; 32],
+        h_mat_root: [10; 32],
+        case_a_len: 16_384,
+        scale_mode: 0,
+        scale_shift_s: 0,
     };
-    assert_eq!(ModelRecord::LEN, 136);
+    assert_eq!(ModelRecord::LEN, 206);
     assert!(model.is_manifest());
     let mut mbuf = [0u8; ModelRecord::LEN];
     model.pack(&mut mbuf).unwrap();
@@ -163,18 +168,22 @@ fn account_and_registry_in_place_codecs_roundtrip() {
         vault: [9; 32],
         bonded_amount: 50_000,
         unbonding_amount: 0,
+        unbond_requested_slot: 0,
         unbond_ready_slot: 0,
         withdraw_locked_until_slot: 0,
         epochs_clean: 3,
         reputation_weight: 100_000,
         slashed_count: 0,
         active_challenges: 0,
+        active_disputes: 0,
+        total_slashed: 0,
         auto_compound: 1,
         active: 1,
         bump: 252,
         vault_bump: 251,
         last_clean_epoch: 12,
     };
+    assert_eq!(OperatorBond::LEN, 168);
     let mut bbuf = [0u8; OperatorBond::LEN];
     bond.pack(&mut bbuf).unwrap();
     assert_eq!(OperatorBond::unpack(&bbuf), Some(bond));

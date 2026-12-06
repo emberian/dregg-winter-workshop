@@ -2300,7 +2300,7 @@ mod tests {
 
     #[test]
     fn stream_query_wire_mmap_loader_and_sketch_bundle_roundtrip() {
-        // 1. Exact 54-bit query packing: canonical roundtrip, non-canonical rejection.
+        // 1. Exact 58-bit query packing: canonical roundtrip, non-canonical rejection.
         let params = StreamParams::insecure_test(16);
         let q = StreamQuery {
             layer: 3,
@@ -2309,7 +2309,7 @@ mod tests {
             b: vec![0, 1, -1, (Q_STREAM / 2) as i64, -((Q_STREAM / 2) as i64), 123_456_789],
         };
         let bytes = stream_query_bytes(&q);
-        assert_eq!(bytes.len(), (6 * 54usize).div_ceil(8));
+        assert_eq!(bytes.len(), (6 * STREAM_Q_BITS as usize).div_ceil(8));
         assert_eq!(stream_query_from_bytes(3, 2, 3, &bytes).map(|r| r.b), Some(q.b));
         assert!(stream_query_from_bytes(3, 2, 3, &bytes[1..]).is_none());
         assert!(stream_query_from_bytes(3, 2, 4, &bytes).is_none());

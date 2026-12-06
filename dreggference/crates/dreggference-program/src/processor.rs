@@ -5,13 +5,14 @@ use dreggference_wire::channel::{
     court_width, expected_manifest_depth, ix as chan, manifest_root_from_path_bytes, ManifestEntry,
 };
 use dreggference_wire::col_dispute::{
-    ptq1_block_leaf_hash, COL_DISPUTE_MAX_N, PTQ1_BLOCK_BYTES, TILE,
+    ptq1_block_leaf_hash, COL_DISPUTE_MAX_K, COL_DISPUTE_MAX_N, PTQ1_BLOCK_BYTES, TILE,
 };
 use dreggference_wire::protocol::{
     compute_reputation_weight, compute_slash_split, ix, ptq1_check_defect_noalloc, registry,
     seeds, BondOperatorArgs, DisputeWinningTileArgs, DreggError, InitConfigArgs, ModelRecord,
-    OperatorBond, ProtocolConfig, RegisterModelArgs, BPS_DENOM, LOADER_ID, MAX_CLEAN_EPOCHS,
-    MAX_MANIFEST_MATRICES, MAX_ROYALTY_BPS, NATIVE_SOL_MINT, TOKEN_2022_PROGRAM_ID,
+    OperatorBond, ProtocolConfig, RegisterModelArgs, RegisterStreamModelArgs, BPS_DENOM,
+    LOADER_ID, MAX_CLEAN_EPOCHS, MAX_MANIFEST_MATRICES, MAX_ROYALTY_BPS, NATIVE_SOL_MINT,
+    TOKEN_2022_PROGRAM_ID,
 };
 use dreggference_wire::{node_hash, Prime, PRIMES18};
 use pinocchio::{
@@ -44,6 +45,8 @@ pub fn process_instruction(
         chan::OPEN_CHANNEL => Some(5),
         chan::DISPUTE_CHANNEL_PROJECTION => Some(8),
         chan::SLASH_FROM_CHANNEL_DISPUTE => Some(13),
+        chan::OPEN_BOND_DISPUTE => Some(6),
+        chan::SETTLE_BOND_SLASH => Some(12),
         _ => None,
     };
     if let Some(index) = system_index {
@@ -72,6 +75,9 @@ pub fn process_instruction(
         chan::DISPUTE_CHANNEL_PROJECTION => channel::dispute(program_id, accounts, body),
         chan::SLASH_FROM_CHANNEL_DISPUTE => channel::slash(program_id, accounts, body),
         chan::RELEASE_CHANNEL_DISPUTE => channel::release(program_id, accounts, body),
+        chan::OPEN_BOND_DISPUTE => channel::open_bond_dispute(program_id, accounts, body),
+        chan::SETTLE_BOND_SLASH => channel::settle_bond_slash(program_id, accounts, body),
+        chan::RELEASE_BOND_DISPUTE => channel::release_bond_dispute(program_id, accounts, body),
         _ => Err(err(DreggError::InvalidInstruction)),
     }
 }
@@ -194,6 +200,19 @@ pub(crate) fn release_challenge(
     store_bond(account, &bond)
 }
 
+pub(crate) fn release_bond_dispute_count(
+    account: &mut AccountView,
+    program: &Address,
+    member: &[u8; 32],
+) -> ProgramResult {
+    let mut bond = operator_bond_for(account, program, member)?;
+    bond.active_disputes = bond
+        .active_disputes
+        .checked_sub(1)
+        .ok_or(ProgramError::InvalidAccountData)?;
+    store_bond(account, &bond)
+}
+
 /// Verify SPL Token / Token-2022 account's `(mint, owner)` fields (bytes `0..32` and `32..64`).
 pub(crate) fn verify_token_account(
     acc: &AccountView,
@@ -256,6 +275,8 @@ fn handle_init_config(
         return Err(err(DreggError::MintMismatch));
     }
     validate_transfer_mint(&dregg_mint_acc.try_borrow()?, args.dregg_decimals)?;
+    let min_unbond = ProtocolConfig::min_required_unbond_slots(args.challenge_window_slots)
+        .ok_or(err(DreggError::InvalidBpsConfig))?;
     if args.dregg_mint == NATIVE_SOL_MINT
         || u64::from(args.treasury_bps) > BPS_DENOM
         || args.slash_bps == 0
@@ -263,7 +284,8 @@ fn handle_init_config(
         || args.max_bond_cap == 0
         || args.min_operator_bond == 0
         || args.min_operator_bond > args.max_bond_cap
-        || args.unbond_slots < args.challenge_window_slots
+        || args.challenge_window_slots == 0
+        || args.unbond_slots < min_unbond
     {
         return Err(err(DreggError::InvalidBpsConfig));
     }
@@ -324,7 +346,31 @@ fn handle_register_model(
     if accounts.len() != 4 {
         return Err(ProgramError::NotEnoughAccountKeys);
     }
-    let args = RegisterModelArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
+    let is_stream_model = body.len() == RegisterStreamModelArgs::BODY_LEN;
+    let (args, w_mat_root, h_mat_root, case_a_len, scale_mode, scale_shift_s) =
+        if is_stream_model {
+            let s = RegisterStreamModelArgs::decode(body)
+                .ok_or(err(DreggError::InvalidInstruction))?;
+            if s.scale_mode > 2
+                || s.w_mat_root == [0u8; 32]
+                || (s.h_mat_root == [0u8; 32]) != (s.case_a_len == 0)
+                || (s.case_a_len != 0
+                    && (s.case_a_len % 16 != 0 || s.case_a_len > 64 * 32 * 16))
+            {
+                return Err(err(DreggError::InvalidInstruction));
+            }
+            (
+                s.base,
+                s.w_mat_root,
+                s.h_mat_root,
+                s.case_a_len,
+                s.scale_mode,
+                s.scale_shift_s,
+            )
+        } else {
+            let b = RegisterModelArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
+            (b, [0u8; 32], [0u8; 32], 0u32, 0u8, 0i8)
+        };
     if args.royalty_bps > MAX_ROYALTY_BPS || args.dim_r != TILE as u32 {
         return Err(err(DreggError::InvalidBpsConfig));
     }
@@ -335,13 +381,20 @@ fn handle_register_model(
     if accounts[0].address().as_array() != &cfg.authority {
         return Err(err(DreggError::Unauthorized));
     }
+    let k_valid = |k: u32| -> bool {
+        if is_stream_model {
+            k > 0 && k % (TILE as u32) == 0 && (k as usize) <= COL_DISPUTE_MAX_K
+        } else {
+            court_width(k)
+        }
+    };
     let dims_valid = if args.num_layers == 1 {
-        court_width(args.dim_k)
+        k_valid(args.dim_k)
             && args.dim_n > 0
             && args.dim_n % (TILE as u32) == 0
             && (args.dim_n as usize) <= COL_DISPUTE_MAX_N
     } else if args.num_layers > 1 && args.num_layers <= MAX_MANIFEST_MATRICES {
-        (args.dim_k == 0 || court_width(args.dim_k))
+        (args.dim_k == 0 || k_valid(args.dim_k))
             && (args.dim_n == 0
                 || (args.dim_n % (TILE as u32) == 0 && (args.dim_n as usize) <= COL_DISPUTE_MAX_N))
     } else {
@@ -391,6 +444,11 @@ fn handle_register_model(
         creator_royalty_pubkey: args.creator_royalty_pubkey,
         royalty_bps: args.royalty_bps,
         bump,
+        w_mat_root,
+        h_mat_root,
+        case_a_len,
+        scale_mode,
+        scale_shift_s,
     };
     rec.pack(&mut writable_data(&mut accounts[2])?)
         .ok_or(err(DreggError::InvalidAccountData))
@@ -592,12 +650,15 @@ fn handle_bond_operator(
             vault: vault_pk,
             bonded_amount: 0,
             unbonding_amount: 0,
+            unbond_requested_slot: 0,
             unbond_ready_slot: 0,
             withdraw_locked_until_slot: 0,
             epochs_clean: 0,
             reputation_weight: 0,
             slashed_count: 0,
             active_challenges: 0,
+            active_disputes: 0,
+            total_slashed: 0,
             auto_compound: args.auto_compound,
             active: 0,
             bump: bond_bump,
@@ -689,6 +750,7 @@ fn handle_request_unbond(
         bond.epochs_clean = 0;
     }
     bond.unbonding_amount = amount;
+    bond.unbond_requested_slot = clock.slot;
     bond.unbond_ready_slot = clock
         .slot
         .checked_add(cfg.unbond_slots)
@@ -742,6 +804,7 @@ fn handle_withdraw_unbond(
 
     let clock = Clock::get()?;
     if bond.active_challenges > 0
+        || bond.active_disputes > 0
         || clock.slot < bond.unbond_ready_slot
         || clock.slot < bond.withdraw_locked_until_slot
     {
@@ -768,6 +831,7 @@ fn handle_withdraw_unbond(
     )?;
 
     bond.unbonding_amount = 0;
+    bond.unbond_requested_slot = 0;
     bond.unbond_ready_slot = 0;
     store_bond(&mut accounts[2], &bond)
 }
@@ -894,7 +958,9 @@ pub(crate) fn slash_operator_bond_indexed(
         bond.unbonding_amount = bond
             .unbonding_amount
             .saturating_sub(slash_total - from_bonded);
+        bond.total_slashed = bond.total_slashed.saturating_add(slash_total);
         if bond.unbonding_amount == 0 {
+            bond.unbond_requested_slot = 0;
             bond.unbond_ready_slot = 0;
         }
     }

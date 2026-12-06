@@ -209,6 +209,11 @@ mod tests {
             creator_royalty_pubkey: [0; 32],
             royalty_bps: 0,
             bump: 255,
+            w_mat_root: [0; 32],
+            h_mat_root: [0; 32],
+            case_a_len: 0,
+            scale_mode: 0,
+            scale_shift_s: 0,
         }
     }
 

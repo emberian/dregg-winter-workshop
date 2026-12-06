@@ -18,6 +18,7 @@ pub mod ntt_q;
 pub mod passkey;
 pub mod quorum_net;
 pub mod smollm;
+pub mod stream_dispute;
 
 use thiserror::Error;
 
