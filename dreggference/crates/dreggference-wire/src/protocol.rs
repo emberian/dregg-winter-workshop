@@ -145,6 +145,8 @@ pub enum DreggError {
     AnonPoolDenominationMismatch = 31,
     AnonPoolInvalidFunding = 32,
     AnonPoolInsufficientVaultFunds = 33,
+    AnonPoolInvalidAttesters = 34,
+    AnonPoolUnattestedOpen = 35,
 }
 
 impl From<crate::anon_pool::AnonPoolError> for DreggError {
@@ -167,6 +169,11 @@ impl From<crate::anon_pool::AnonPoolError> for DreggError {
             AnonPoolError::NullifierAlreadySpent => Self::NullifierAlreadySpent,
             AnonPoolError::DenominationMismatch => Self::AnonPoolDenominationMismatch,
             AnonPoolError::AlreadyInitialized => Self::AlreadyInitialized,
+            AnonPoolError::InvalidAttesters => Self::AnonPoolInvalidAttesters,
+            AnonPoolError::AttestationNotPrecompile
+            | AnonPoolError::MalformedAttestation
+            | AnonPoolError::AttestationMessageMismatch
+            | AnonPoolError::AttestationSigner => Self::AnonPoolUnattestedOpen,
         }
     }
 }
