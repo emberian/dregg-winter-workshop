@@ -749,3 +749,18 @@ fn fresh_fullwidth_freivalds_2x_beyond_singleton_and_stall_after_blame_pinpoints
         other => panic!("expected StallAfterBlame(7/8), got {other:?}"),
     }
 }
+
+#[test]
+fn inner_k_decode_rejects_wrong_column_width_and_non_canonical_values() {
+    let ik = InnerK::new(8, 12, 2, 1).unwrap();
+    let need = ik.dim();
+    let tasks: Vec<u32> = (0..need as u32).collect();
+    let wrong_w: Vec<Mat> = (0..need).map(|_| Mat::zeros(2, 10)).collect();
+    let refs: Vec<&Mat> = wrong_w.iter().collect();
+    assert_eq!(ik.decode(&tasks, &refs, 0), Err(FountainError::Shape));
+
+    let mut non_canon: Vec<Mat> = (0..need).map(|_| Mat::zeros(2, 12)).collect();
+    non_canon[0].d[0] = P;
+    let refs2: Vec<&Mat> = non_canon.iter().collect();
+    assert_eq!(ik.decode(&tasks, &refs2, 0), Err(FountainError::Shape));
+}

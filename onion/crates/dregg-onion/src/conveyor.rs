@@ -15,6 +15,7 @@ use std::time::Duration;
 use rand::rngs::OsRng;
 use rand::seq::SliceRandom;
 use rand::RngCore;
+use zeroize::Zeroize;
 
 use crate::hornet::{
     build_surb_envelope_from_bwd_hops, BackwardPacket, ClientCircuit, ForwardPacket, HornetError,
@@ -111,6 +112,7 @@ pub enum ConveyorError {
     InvalidChurnCap(f64),
     CohortSizeMismatch { have: usize, want: usize },
     ChurnExceeded { churn: f64, max_churn: f64 },
+    NonMonotonicEpoch { next: u64, current: u64 },
     CoverPoolExhausted,
     EpochClosed { tick: u64, t_end: u32 },
     StaleTick { tick: u64, current_tick: u64 },
@@ -321,6 +323,12 @@ impl StickyCohortGuard {
         next_epoch: u64,
         next_members: BTreeSet<[u8; 32]>,
     ) -> Result<f64, ConveyorError> {
+        if next_epoch <= self.epoch {
+            return Err(ConveyorError::NonMonotonicEpoch {
+                next: next_epoch,
+                current: self.epoch,
+            });
+        }
         if next_members.len() != self.batch_size {
             return Err(ConveyorError::CohortSizeMismatch {
                 have: next_members.len(),
@@ -435,6 +443,14 @@ pub struct CoverCircuitPool {
     tokens: Vec<([u8; 32], [u8; FS_SEALED_LEN])>,
 }
 
+impl Drop for CoverCircuitPool {
+    fn drop(&mut self) {
+        for (k, _) in &mut self.tokens {
+            k.zeroize();
+        }
+    }
+}
+
 impl CoverCircuitPool {
     /// Pre-issue `batch_size` distinct cover `FSHeader` tokens from exit relay `r3`.
     pub fn provision(
@@ -483,6 +499,16 @@ pub struct CoverReturnPool {
     cohort_id: u32,
     class: CellClass,
     routes: Vec<([[u8; 32]; HOPS], [[u8; FS_SEALED_LEN]; HOPS])>,
+}
+
+impl Drop for CoverReturnPool {
+    fn drop(&mut self) {
+        for (keys, _) in &mut self.routes {
+            for k in keys {
+                k.zeroize();
+            }
+        }
+    }
 }
 
 impl CoverReturnPool {
@@ -705,29 +731,98 @@ impl ConveyorEntryBatcher {
         }
     }
 
-    /// Verify and unwrap a standalone forward packet, advancing monotonic `current_tick_id` if
-    /// `pkt.tick_id > current_tick_id` and rejecting `pkt.tick_id < current_tick_id`.
+    /// Verify and unwrap a standalone forward packet.
+    ///
+    /// Anti-DoS invariant: when `pkt.tick_id > current_tick_id` (or `current_tick_id` is unset),
+    /// `FS_1` and Poly1305 AEAD MUST verify BEFORE advancing `current_tick_id` or clearing
+    /// `tick_seen`, so a single unauthenticated future-tick packet cannot lock out honest clients.
     pub fn ingest_packet(&mut self, pkt: &mut ForwardPacket) -> Result<u32, ConveyorError> {
         let tick = pkt.tick_id;
-        self.begin_batch(tick)?;
-        self.ingest_batch_packet(tick, pkt)
+        match self.current_tick_id {
+            Some(cur) if tick < cur => {
+                self.stale_tick_rejected += 1;
+                Err(ConveyorError::StaleTick {
+                    tick,
+                    current_tick: cur,
+                })
+            }
+            Some(cur) if tick == cur => self.ingest_batch_packet(tick, pkt),
+            Some(_) | None => match self.relay.process_forward_scratch_untracked(pkt, &mut self.work) {
+                Ok((next_hop, token)) => {
+                    self.current_tick_id = Some(tick);
+                    self.tick_seen.reset_tick();
+                    self.tick_seen.insert(&token);
+                    Ok(next_hop)
+                }
+                Err(e) => {
+                    self.malformed_rejected += 1;
+                    Err(ConveyorError::Hornet(e))
+                }
+            },
+        }
+    }
+
+    /// Authenticate and unwrap one packet belonging to a candidate `batch_tick_id` batch without
+    /// advancing `current_tick_id` until an authentic packet verifies.
+    pub(crate) fn ingest_authenticated_batch_packet(
+        &mut self,
+        batch_tick_id: u64,
+        pkt: &mut ForwardPacket,
+    ) -> Result<u32, ConveyorError> {
+        if let Some(cur) = self.current_tick_id {
+            if batch_tick_id < cur {
+                self.stale_tick_rejected += 1;
+                return Err(ConveyorError::StaleTick {
+                    tick: batch_tick_id,
+                    current_tick: cur,
+                });
+            }
+            if pkt.tick_id < cur {
+                self.stale_tick_rejected += 1;
+                return Err(ConveyorError::StaleTick {
+                    tick: pkt.tick_id,
+                    current_tick: cur,
+                });
+            }
+        }
+        if pkt.tick_id != batch_tick_id {
+            self.malformed_rejected += 1;
+            return Err(ConveyorError::TickMismatch {
+                packet_tick: pkt.tick_id,
+                batch_tick: batch_tick_id,
+            });
+        }
+        if self.current_tick_id == Some(batch_tick_id) {
+            self.ingest_batch_packet(batch_tick_id, pkt)
+        } else {
+            self.ingest_packet(pkt)
+        }
     }
 
     /// Process a full batch for `batch_tick_id`, rejecting stale batches with [`ConveyorError::StaleTick`]
     /// and silently dropping any duplicate, mismatched-tick, or malformed individual packets.
+    /// Does not advance `current_tick_id` unless at least one packet authenticates under `FS_1` + AEAD.
     pub fn process_batch(
         &mut self,
         batch_tick_id: u64,
         packets: Vec<ForwardPacket>,
     ) -> Result<Vec<ForwardPacket>, ConveyorError> {
-        self.begin_batch(batch_tick_id)?;
+        if let Some(cur) = self.current_tick_id {
+            if batch_tick_id < cur {
+                self.stale_tick_rejected += 1;
+                return Err(ConveyorError::StaleTick {
+                    tick: batch_tick_id,
+                    current_tick: cur,
+                });
+            }
+        }
         let mut accepted = Vec::with_capacity(packets.len().min(self.batch_size));
         for mut pkt in packets {
             if accepted.len() >= self.batch_size {
                 self.malformed_rejected += 1;
                 continue;
             }
-            if self.ingest_batch_packet(batch_tick_id, &mut pkt).is_ok() {
+            if self.ingest_authenticated_batch_packet(batch_tick_id, &mut pkt).is_ok() {
                 accepted.push(pkt);
             }
         }
@@ -960,12 +1055,32 @@ impl LiveTcpConveyor {
             batch_size.saturating_mul(4),
             class,
         )?;
-        let w_return_pool =
-            CoverReturnPool::provision(&relays, cohort_id, t_start, t_end, batch_size, class)?;
-        let r3_return_pool =
-            CoverReturnPool::provision(&relays, cohort_id, t_start, t_end, batch_size, class)?;
-        let r2_bwd_pool =
-            R1CoverBackwardPool::provision(&relays[0], cohort_id, t_start, t_end, batch_size, class)?;
+        // Provision 4x batch_size return cover routes too so multiple sub-batches within the same
+        // tick draw disjoint backward slot_token_ids without colliding in R_3/R_2/R_1 backward dedup.
+        let w_return_pool = CoverReturnPool::provision(
+            &relays,
+            cohort_id,
+            t_start,
+            t_end,
+            batch_size.saturating_mul(4),
+            class,
+        )?;
+        let r3_return_pool = CoverReturnPool::provision(
+            &relays,
+            cohort_id,
+            t_start,
+            t_end,
+            batch_size.saturating_mul(4),
+            class,
+        )?;
+        let r2_bwd_pool = R1CoverBackwardPool::provision(
+            &relays[0],
+            cohort_id,
+            t_start,
+            t_end,
+            batch_size.saturating_mul(4),
+            class,
+        )?;
 
         let fwd_wire_len = class.forward_wire_bytes();
         let cell_len = class.payload_bytes();
@@ -997,11 +1112,17 @@ impl LiveTcpConveyor {
             let _ = s.set_read_timeout(Some(TCP_IO_TIMEOUT));
             let _ = s.set_write_timeout(Some(TCP_IO_TIMEOUT));
             let mut tick_hdr = [0u8; 8];
+            let mut last_tick: Option<u64> = None;
+            let mut pad_cursor = 0usize;
             while !stop_w.load(Ordering::Acquire) {
                 if s.read_exact(&mut tick_hdr).is_err() {
                     break;
                 }
                 let tick_id = u64::from_le_bytes(tick_hdr);
+                if last_tick != Some(tick_id) {
+                    last_tick = Some(tick_id);
+                    pad_cursor = 0;
+                }
                 let mut cells = Vec::with_capacity(batch_size);
                 for _ in 0..batch_size {
                     let mut buf = vec![0u8; cell_len];
@@ -1016,13 +1137,13 @@ impl LiveTcpConveyor {
                 }
                 // Defense-in-depth constant return batch size: pad any omitted cover slots with
                 // indistinguishable 3-hop cover return replies so return count is ALWAYS batch_size.
-                let mut pad_idx = 0usize;
+                let pool_len = w_return_pool.len().max(1);
                 while replies.len() < batch_size {
                     let cov = w_return_pool
-                        .build_cover_reply(tick_id, pad_idx % w_return_pool.len().max(1))
+                        .build_cover_reply(tick_id, pad_cursor % pool_len)
                         .unwrap_or_else(|_| build_random_cover_backward(tick_id, cohort_id, class));
                     replies.push(cov);
-                    pad_idx += 1;
+                    pad_cursor = pad_cursor.wrapping_add(1);
                 }
                 if write_bwd_batch(&mut s, &replies).is_err() {
                     break;
@@ -1042,6 +1163,8 @@ impl LiveTcpConveyor {
             let mut raw = vec![0u8; fwd_wire_len];
             let mut work = Vec::with_capacity(224 + cell_len);
             let mut seen = TickDedupSet::with_capacity(batch_size);
+            let mut bwd_seen = TickDedupSet::with_capacity(batch_size);
+            let mut r3_bwd_cursor = 0usize;
             let mut current_tick_id: Option<u64> = None;
             let mut tick_hdr = [0u8; 8];
             while !stop_3.load(Ordering::Acquire) {
@@ -1055,6 +1178,8 @@ impl LiveTcpConveyor {
                     Some(_) | None => {
                         current_tick_id = Some(batch_tick_id);
                         seen.reset_tick();
+                        bwd_seen.reset_tick();
+                        r3_bwd_cursor = 0;
                         false
                     }
                 };
@@ -1104,11 +1229,16 @@ impl LiveTcpConveyor {
                 else {
                     break;
                 };
-                for (idx, bpkt) in replies.iter_mut().enumerate() {
-                    if r3.process_backward_in_place(bpkt).is_err() {
+                let r3_pool_len = r3_return_pool.len().max(1);
+                for bpkt in &mut replies {
+                    let ok = bpkt.tick_id == batch_tick_id
+                        && r3.process_backward_in_place_dedup(bpkt, &mut bwd_seen).is_ok();
+                    if !ok {
                         r3_drop_ctr.fetch_add(1, Ordering::Relaxed);
+                        let slot = r3_bwd_cursor % r3_pool_len;
+                        r3_bwd_cursor = r3_bwd_cursor.wrapping_add(1);
                         let mut repl = r3_return_pool
-                            .build_cover_reply(batch_tick_id, idx % r3_return_pool.len().max(1))
+                            .build_cover_reply(batch_tick_id, slot)
                             .unwrap_or_else(|_| {
                                 build_random_cover_backward(batch_tick_id, cohort_id, class)
                             });
@@ -1135,6 +1265,9 @@ impl LiveTcpConveyor {
             let Ok(mut sout) = TcpStream::connect(addr_r3) else { return };
             let _ = sout.set_nodelay(true);
             let mut batcher = ConveyorMiddleBatcher::new(r2.clone(), batch_size, cover_pool);
+            let mut bwd_seen = TickDedupSet::with_capacity(batch_size);
+            let mut last_bwd_tick: Option<u64> = None;
+            let mut r2_bwd_cursor = 0usize;
             let mut raw = vec![0u8; fwd_wire_len];
             let mut tick_hdr = [0u8; 8];
             let mut count_hdr = [0u8; 4];
@@ -1214,13 +1347,20 @@ impl LiveTcpConveyor {
                 else {
                     break;
                 };
-                for (idx, bpkt) in replies.iter_mut().enumerate() {
-                    if r2.process_backward_in_place(bpkt).is_err() {
+                if last_bwd_tick != Some(tick_id) {
+                    last_bwd_tick = Some(tick_id);
+                    bwd_seen.reset_tick();
+                    r2_bwd_cursor = 0;
+                }
+                let r2_pool_len = r2_bwd_pool.fs_bwd_r1.len().max(1);
+                for bpkt in &mut replies {
+                    let ok = bpkt.tick_id == tick_id
+                        && r2.process_backward_in_place_dedup(bpkt, &mut bwd_seen).is_ok();
+                    if !ok {
                         tamper_ctr.fetch_add(1, Ordering::Relaxed);
-                        *bpkt = r2_bwd_pool.build_r1_cover_backward(
-                            tick_id,
-                            idx % r2_bwd_pool.fs_bwd_r1.len().max(1),
-                        );
+                        let slot = r2_bwd_cursor % r2_pool_len;
+                        r2_bwd_cursor = r2_bwd_cursor.wrapping_add(1);
+                        *bpkt = r2_bwd_pool.build_r1_cover_backward(tick_id, slot);
                     }
                 }
                 // Shuffle return batch as well so return ordering cannot correlate with forward ordering.
@@ -1242,6 +1382,8 @@ impl LiveTcpConveyor {
             let Ok(mut sout) = TcpStream::connect(addr_r2) else { return };
             let _ = sout.set_nodelay(true);
             let mut entry = ConveyorEntryBatcher::new(r1.clone(), batch_size, class);
+            let mut bwd_seen = TickDedupSet::with_capacity(batch_size);
+            let mut last_bwd_tick: Option<u64> = None;
             let mut tick_hdr = [0u8; 8];
             let mut count_hdr = [0u8; 4];
 
@@ -1294,17 +1436,17 @@ impl LiveTcpConveyor {
                         continue;
                     }
 
-                    // Strictly monotonic tick check: reject batch_tick_id < current_tick_id with
-                    // StaleTick, preserve seen on batch_tick_id == current_tick_id, and ONLY reset
-                    // seen when batch_tick_id > current_tick_id!
-                    if let Err(ConveyorError::StaleTick { tick, current_tick }) =
-                        entry.begin_batch(batch_tick_id)
-                    {
-                        r1_stale_ctr.fetch_add(1, Ordering::Relaxed);
-                        if write_client_stale_tick(&mut sin, tick, current_tick).is_err() {
-                            break;
+                    // Strictly monotonic tick check WITHOUT mutating current_tick_id yet!
+                    // Advancing current_tick_id happens inside ingest_authenticated_batch_packet
+                    // ONLY after at least one packet authenticates under R_1's FS_1 + Poly1305 AEAD.
+                    if let Some(cur) = entry.current_tick_id() {
+                        if batch_tick_id < cur {
+                            r1_stale_ctr.fetch_add(1, Ordering::Relaxed);
+                            if write_client_stale_tick(&mut sin, batch_tick_id, cur).is_err() {
+                                break;
+                            }
+                            continue;
                         }
-                        continue;
                     }
 
                     let mut forwarded_wires: Vec<Vec<u8>> =
@@ -1315,7 +1457,9 @@ impl LiveTcpConveyor {
                             continue;
                         }
                         match ForwardPacket::from_wire(raw) {
-                            Ok(mut pkt) => match entry.ingest_batch_packet(batch_tick_id, &mut pkt) {
+                            Ok(mut pkt) => match entry
+                                .ingest_authenticated_batch_packet(batch_tick_id, &mut pkt)
+                            {
                                 Ok(_) => {
                                     if faults.r1_flip_slot == Some(slot_idx)
                                         && !pkt.payload.is_empty()
@@ -1345,6 +1489,19 @@ impl LiveTcpConveyor {
                         }
                     }
 
+                    // Anti-lockout guard: if zero packets authenticated (empty poll or unauthenticated
+                    // flood), NEVER advance R_1/R_2/R_3's tick clock; still reply with exact `batch_size`
+                    // fixed-volume indistinguishable cover frames so wire volume stays constant.
+                    if forwarded_wires.is_empty() {
+                        let cover_replies: Vec<BackwardPacket> = (0..batch_size)
+                            .map(|_| build_random_cover_backward(batch_tick_id, cohort_id, class))
+                            .collect();
+                        if write_bwd_batch(&mut sin, &cover_replies).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+
                     if sout.write_all(&tick_hdr).is_err()
                         || sout
                             .write_all(&(forwarded_wires.len() as u32).to_le_bytes())
@@ -1362,8 +1519,14 @@ impl LiveTcpConveyor {
                     else {
                         break 'accept_loop;
                     };
+                    if last_bwd_tick != Some(batch_tick_id) {
+                        last_bwd_tick = Some(batch_tick_id);
+                        bwd_seen.reset_tick();
+                    }
                     for bpkt in &mut replies {
-                        if r1.process_backward_in_place(bpkt).is_err() {
+                        let ok = bpkt.tick_id == batch_tick_id
+                            && r1.process_backward_in_place_dedup(bpkt, &mut bwd_seen).is_ok();
+                        if !ok {
                             r1_drop_ctr.fetch_add(1, Ordering::Relaxed);
                             *bpkt = build_random_cover_backward(batch_tick_id, cohort_id, class);
                         }
@@ -2310,5 +2473,175 @@ mod tests {
             pacer.emit_tick(None),
             Err(ConveyorError::EpochClosed { tick: 10, t_end: 10 })
         ));
+    }
+
+    #[test]
+    fn sticky_cohort_guard_rejects_non_monotonic_epoch_churn_bypass() {
+        let mk_id = |i: u32| *blake3::hash(&i.to_le_bytes()).as_bytes();
+        let initial: BTreeSet<[u8; 32]> = (0..64u32).map(mk_id).collect();
+        let mut guard =
+            StickyCohortGuard::new(1, CohortSize::B64, MAX_STICKY_CHURN, 5, initial.clone())
+                .unwrap();
+
+        let mut next = initial.clone();
+        next.remove(&mk_id(0));
+        next.insert(mk_id(1000));
+        assert_eq!(
+            guard.advance_epoch(5, next.clone()),
+            Err(ConveyorError::NonMonotonicEpoch { next: 5, current: 5 })
+        );
+        assert_eq!(
+            guard.advance_epoch(4, next.clone()),
+            Err(ConveyorError::NonMonotonicEpoch { next: 4, current: 5 })
+        );
+        assert!(guard.advance_epoch(6, next).is_ok());
+    }
+
+    #[test]
+    fn forged_future_tick_packet_and_empty_batch_cannot_lock_out_conveyor() {
+        let relays = [RelayNode::new(31), RelayNode::new(32), RelayNode::new(33)];
+        let class = CellClass::Small4KiB;
+        let cohort_id = 91u32;
+        let batch_b = CohortSize::B32.as_usize();
+        let c0 = ClientCircuit::setup(&relays, 999, cohort_id, 0, 100).unwrap();
+
+        // 1. Unit level: forged u64::MAX packet MUST NOT poison ConveyorEntryBatcher.
+        let mut entry = ConveyorEntryBatcher::new(relays[0].clone(), batch_b, class);
+        let mut honest_t1 = c0.build_forward(1, &pack_data_cell(class, b"honest-1").unwrap());
+        entry.ingest_packet(&mut honest_t1).unwrap();
+        assert_eq!(entry.current_tick_id(), Some(1));
+
+        let mut forged = c0.build_forward(2, &pack_data_cell(class, b"forged").unwrap());
+        forged.tick_id = u64::MAX;
+        assert!(entry.ingest_packet(&mut forged).is_err());
+        assert_eq!(entry.current_tick_id(), Some(1), "forged future packet must not advance clock");
+        assert_eq!(entry.seen_in_current_tick(), 1, "forged future packet must not wipe tick_seen");
+
+        let mut forged_batch_pkt = c0.build_forward(99, &pack_data_cell(class, b"bad").unwrap());
+        forged_batch_pkt.ahdr[0] ^= 0xFF;
+        let acc = entry.process_batch(99, vec![forged_batch_pkt]).unwrap();
+        assert!(acc.is_empty());
+        assert_eq!(entry.current_tick_id(), Some(1), "all-forged future batch must not advance clock");
+
+        // 2. Live TCP conveyor: unauthenticated TCP attacker blasts (tick=99, count=0) AND
+        //    (tick=99, count=1, [random garbage]); honest clients on ticks 2..4 MUST still succeed!
+        let conveyor = LiveTcpConveyor::start(
+            relays,
+            cohort_id,
+            0,
+            100,
+            999,
+            batch_b,
+            class,
+            ConveyorFaults::default(),
+            move |tick_id, cells| {
+                let mut replies = Vec::new();
+                for cell in cells {
+                    if let Ok(Some(msg)) = unpack_cell(class, &cell) {
+                        if msg.len() >= SURB_ENVELOPE_LEN {
+                            if let Ok(surb) = SurbEnvelope::from_bytes(&msg[..SURB_ENVELOPE_LEN]) {
+                                let body = &msg[SURB_ENVELOPE_LEN..];
+                                if let Ok(bpkt) = seal_reply_cell(&surb, tick_id, cohort_id, class, body) {
+                                    replies.push(bpkt);
+                                }
+                            }
+                        }
+                    }
+                }
+                replies
+            },
+        )
+        .unwrap();
+
+        let mut attacker = conveyor.connect().unwrap();
+        // Attack A: empty batch claiming end-of-epoch tick 99.
+        let rep_empty = attacker.send_tick(99, &[]).unwrap();
+        assert_eq!(rep_empty.len(), batch_b);
+        // Attack B: forged random frame claiming end-of-epoch tick 99.
+        let mut garbage_pkt = c0.build_forward(99, &pack_data_cell(class, b"forged").unwrap());
+        garbage_pkt.ahdr[0] ^= 0x55;
+        let rep_forged = attacker.send_tick(99, &[garbage_pkt]).unwrap();
+        assert_eq!(rep_forged.len(), batch_b);
+        drop(attacker);
+
+        // Honest client MUST still get served at tick 2 without StaleTick lockout!
+        let mut honest = conveyor.connect().unwrap();
+        let (surb, state) = c0.build_surb_envelope(2);
+        let mut body = surb.to_bytes().to_vec();
+        body.extend_from_slice(b"alive-at-t2");
+        let pkt = c0.build_forward(2, &pack_data_cell(class, &body).unwrap());
+        let rep = honest.send_tick(2, &[pkt]).unwrap();
+        let got: Vec<Vec<u8>> = rep
+            .iter()
+            .filter_map(|b| unpack_reply_cell(class, &c0.open_surb_reply(&state, b).ok()?).ok()?)
+            .collect();
+        assert_eq!(got, vec![b"alive-at-t2".to_vec()]);
+        drop(honest);
+        conveyor.shutdown();
+    }
+
+    #[test]
+    fn live_tcp_conveyor_rejects_replayed_and_wrong_tick_backward_surbs() {
+        let relays = [RelayNode::new(41), RelayNode::new(42), RelayNode::new(43)];
+        let class = CellClass::Small4KiB;
+        let cohort_id = 92u32;
+        let batch_b = CohortSize::B32.as_usize();
+        let c0 = ClientCircuit::setup(&relays, 999, cohort_id, 0, 100).unwrap();
+
+        // Compromised worker replays the victim's SURB 3 times in the same tick AND injects one
+        // backward packet claiming a wrong tick_id!
+        let conveyor = LiveTcpConveyor::start(
+            relays,
+            cohort_id,
+            0,
+            100,
+            999,
+            batch_b,
+            class,
+            ConveyorFaults::default(),
+            move |tick_id, cells| {
+                let mut replies = Vec::new();
+                for cell in cells {
+                    if let Ok(Some(msg)) = unpack_cell(class, &cell) {
+                        if msg.len() >= SURB_ENVELOPE_LEN {
+                            if let Ok(surb) = SurbEnvelope::from_bytes(&msg[..SURB_ENVELOPE_LEN]) {
+                                let body = &msg[SURB_ENVELOPE_LEN..];
+                                if let Ok(bpkt) = seal_reply_cell(&surb, tick_id, cohort_id, class, body) {
+                                    // Replay the exact same SURB 3 times!
+                                    replies.push(bpkt.clone());
+                                    replies.push(bpkt.clone());
+                                    replies.push(bpkt.clone());
+                                    // Also smuggle a wrong-tick backward packet!
+                                    let mut wrong_tick = bpkt;
+                                    wrong_tick.tick_id = tick_id + 1;
+                                    replies.push(wrong_tick);
+                                }
+                            }
+                        }
+                    }
+                }
+                replies
+            },
+        )
+        .unwrap();
+
+        let mut client = conveyor.connect().unwrap();
+        let (surb, state) = c0.build_surb_envelope(5);
+        let mut body = surb.to_bytes().to_vec();
+        body.extend_from_slice(b"once-only");
+        let pkt = c0.build_forward(5, &pack_data_cell(class, &body).unwrap());
+        let replies = client.send_tick(5, &[pkt]).unwrap();
+        assert_eq!(replies.len(), batch_b);
+        assert!(
+            conveyor.r3_drop_count.load(Ordering::Relaxed) >= 3,
+            "R_3 must drop the 2 replayed SURBs and 1 wrong-tick SURB"
+        );
+        let got: Vec<Vec<u8>> = replies
+            .iter()
+            .filter_map(|b| unpack_reply_cell(class, &c0.open_surb_reply(&state, b).ok()?).ok()?)
+            .collect();
+        assert_eq!(got, vec![b"once-only".to_vec()], "client must see victim SURB reply at most once");
+        drop(client);
+        conveyor.shutdown();
     }
 }

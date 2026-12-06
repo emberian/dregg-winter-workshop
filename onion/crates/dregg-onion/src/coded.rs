@@ -136,8 +136,20 @@ fn gf_inv(a: u8) -> u8 {
     GF_EXP[255 - GF_LOG[a as usize] as usize]
 }
 
-/// `dst ^= c * src` over `GF(2^8)`, via a 256-entry product table for `c`.
+#[inline(always)]
+fn gf_xtime_32(v: &mut [u8; 32]) {
+    for x in v.iter_mut() {
+        let mask = ((*x as i8) >> 7) as u8;
+        *x = (*x << 1) ^ (mask & 0x1d);
+    }
+}
+
+/// `dst ^= c * src` over `GF(2^8)` (poly `0x11d`).
+///
+/// Pure safe Rust, constant-time in plaintext bytes `src` (no secret-indexed table lookups),
+/// using Horner's rule over dual 32-byte lanes so LLVM emits AVX2/NEON vector shifts & XORs.
 fn gf_mul_acc(dst: &mut [u8], src: &[u8], c: u8) {
+    debug_assert_eq!(dst.len(), src.len());
     match c {
         0 => {}
         1 => {
@@ -146,13 +158,61 @@ fn gf_mul_acc(dst: &mut [u8], src: &[u8], c: u8) {
             }
         }
         _ => {
-            let lc = GF_LOG[c as usize] as usize;
-            let mut table = [0u8; 256];
-            for (x, t) in table.iter_mut().enumerate().skip(1) {
-                *t = GF_EXP[lc + GF_LOG[x] as usize];
+            let hi_bit = 7 - c.leading_zeros() as usize;
+            let mut d_chunks = dst.chunks_exact_mut(64);
+            let mut s_chunks = src.chunks_exact(64);
+            for (dc, sc) in (&mut d_chunks).zip(&mut s_chunks) {
+                let mut s0 = [0u8; 32];
+                let mut s1 = [0u8; 32];
+                s0.copy_from_slice(&sc[..32]);
+                s1.copy_from_slice(&sc[32..64]);
+                let mut p0 = s0;
+                let mut p1 = s1;
+                for bit in (0..hi_bit).rev() {
+                    gf_xtime_32(&mut p0);
+                    gf_xtime_32(&mut p1);
+                    if ((c >> bit) & 1) != 0 {
+                        for i in 0..32 {
+                            p0[i] ^= s0[i];
+                            p1[i] ^= s1[i];
+                        }
+                    }
+                }
+                for i in 0..32 {
+                    dc[i] ^= p0[i];
+                    dc[32 + i] ^= p1[i];
+                }
             }
-            for (d, &s) in dst.iter_mut().zip(src) {
-                *d ^= table[s as usize];
+            let d_rem = d_chunks.into_remainder();
+            let s_rem = s_chunks.remainder();
+            let mut d32 = d_rem.chunks_exact_mut(32);
+            let mut s32 = s_rem.chunks_exact(32);
+            for (dc, sc) in (&mut d32).zip(&mut s32) {
+                let mut s0 = [0u8; 32];
+                s0.copy_from_slice(sc);
+                let mut p0 = s0;
+                for bit in (0..hi_bit).rev() {
+                    gf_xtime_32(&mut p0);
+                    if ((c >> bit) & 1) != 0 {
+                        for i in 0..32 {
+                            p0[i] ^= s0[i];
+                        }
+                    }
+                }
+                for i in 0..32 {
+                    dc[i] ^= p0[i];
+                }
+            }
+            for (d, &s) in d32.into_remainder().iter_mut().zip(s32.remainder()) {
+                let mut p = s;
+                for bit in (0..hi_bit).rev() {
+                    let mask = ((p as i8) >> 7) as u8;
+                    p = (p << 1) ^ (mask & 0x1d);
+                    if ((c >> bit) & 1) != 0 {
+                        p ^= s;
+                    }
+                }
+                *d ^= p;
             }
         }
     }
@@ -347,33 +407,52 @@ pub fn seal_stripe(
         });
     }
     let shard_len = payload.len().div_ceil(params.k).max(1);
-    let shards = rs_encode(params, payload, shard_len)?;
-
     let mut stripe_id = [0u8; 16];
     OsRng.fill_bytes(&mut stripe_id);
-    let cipher = ChaCha20Poly1305::new((&shard_key(stripe_key, &stripe_id)).into());
+    let mut s_key = shard_key(stripe_key, &stripe_id);
+    let cipher = ChaCha20Poly1305::new((&s_key).into());
+    zeroize::Zeroize::zeroize(&mut s_key);
 
-    let mut out = Vec::with_capacity(params.n());
-    for (index, mut body) in shards.into_iter().enumerate() {
+    // Pre-allocate final framed shard messages directly so RS parity and AEAD run in place with
+    // zero intermediate shard Vec allocations or copies.
+    let mut out: Vec<Vec<u8>> = (0..params.n())
+        .map(|_| vec![0u8; SHARD_OVERHEAD + shard_len])
+        .collect();
+    for (j, msg) in out.iter_mut().take(params.k).enumerate() {
+        let lo = (j * shard_len).min(payload.len());
+        let hi = ((j + 1) * shard_len).min(payload.len());
+        msg[SHARD_HEADER_LEN..SHARD_HEADER_LEN + (hi - lo)].copy_from_slice(&payload[lo..hi]);
+    }
+    let (data_msgs, parity_msgs) = out.split_at_mut(params.k);
+    let mut row = vec![0u8; params.k];
+    for (i, parity_msg) in parity_msgs.iter_mut().enumerate() {
+        params.generator_row(params.k + i, &mut row);
+        let p_body = &mut parity_msg[SHARD_HEADER_LEN..SHARD_HEADER_LEN + shard_len];
+        for (j, d_msg) in data_msgs.iter().enumerate() {
+            let d_body = &d_msg[SHARD_HEADER_LEN..SHARD_HEADER_LEN + shard_len];
+            gf_mul_acc(p_body, d_body, row[j]);
+        }
+    }
+
+    let payload_len_le = (payload.len() as u32).to_le_bytes();
+    for (index, msg) in out.iter_mut().enumerate() {
         let mut header = [0u8; SHARD_HEADER_LEN];
         header[..16].copy_from_slice(&stripe_id);
         header[16] = params.k as u8;
         header[17] = params.m as u8;
         header[18] = index as u8;
         header[19] = dir as u8;
-        header[20..24].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        header[20..24].copy_from_slice(&payload_len_le);
+        msg[..SHARD_HEADER_LEN].copy_from_slice(&header);
+        let body = &mut msg[SHARD_HEADER_LEN..SHARD_HEADER_LEN + shard_len];
         let tag = cipher
             .encrypt_in_place_detached(
                 Nonce::from_slice(&shard_nonce(index as u8)),
                 &shard_aad(&header, tick_id),
-                &mut body,
+                body,
             )
             .map_err(|_| CodedError::Conveyor(ConveyorError::BadCellFormat("shard seal failed")))?;
-        let mut msg = Vec::with_capacity(SHARD_OVERHEAD + body.len());
-        msg.extend_from_slice(&header);
-        msg.extend_from_slice(&body);
-        msg.extend_from_slice(tag.as_slice());
-        out.push(msg);
+        msg[SHARD_HEADER_LEN + shard_len..].copy_from_slice(tag.as_slice());
     }
     Ok(out)
 }
@@ -484,6 +563,10 @@ fn open_stripe_with_params<'a>(
     let mut rejected = 0usize;
     let mut best_have = 0usize;
     let mut best_need = 1usize;
+    // Reuse a single scratch buffer and cache the active stripe's ChaCha20Poly1305 cipher so
+    // forged shard floods perform zero heap allocations and honest shards hash stripe_id once.
+    let mut scratch_body: Vec<u8> = Vec::new();
+    let mut cached_cipher: Option<([u8; 16], ChaCha20Poly1305)> = None;
 
     for msg in msgs {
         let Some(shard_len) = msg.len().checked_sub(SHARD_OVERHEAD).filter(|&l| l > 0) else {
@@ -509,14 +592,24 @@ fn open_stripe_with_params<'a>(
             rejected += 1;
             continue;
         }
-        let mut body = msg[SHARD_HEADER_LEN..SHARD_HEADER_LEN + shard_len].to_vec();
+        scratch_body.clear();
+        scratch_body.extend_from_slice(&msg[SHARD_HEADER_LEN..SHARD_HEADER_LEN + shard_len]);
         let tag = Tag::from_slice(&msg[SHARD_HEADER_LEN + shard_len..]);
-        let cipher = ChaCha20Poly1305::new((&shard_key(stripe_key, &stripe_id)).into());
+        let cipher = match &cached_cipher {
+            Some((cid, c)) if *cid == stripe_id => c,
+            _ => {
+                let mut sk = shard_key(stripe_key, &stripe_id);
+                let c = ChaCha20Poly1305::new((&sk).into());
+                zeroize::Zeroize::zeroize(&mut sk);
+                cached_cipher = Some((stripe_id, c));
+                &cached_cipher.as_ref().unwrap().1
+            }
+        };
         if cipher
             .decrypt_in_place_detached(
                 Nonce::from_slice(&shard_nonce(index as u8)),
                 &shard_aad(&header, tick_id),
-                &mut body,
+                &mut scratch_body,
                 tag,
             )
             .is_err()
@@ -540,7 +633,10 @@ fn open_stripe_with_params<'a>(
             rejected += 1;
             continue;
         }
-        group.shards.entry(index).or_insert(body);
+        group
+            .shards
+            .entry(index)
+            .or_insert_with(|| scratch_body.clone());
         if group.shards.len() >= group.params.k {
             let shards: Vec<(usize, &[u8])> = group
                 .shards
@@ -846,6 +942,18 @@ impl CodedMultiCircuitConveyor {
         states: &[SurbState],
         replies: &[Option<BackwardPacket>],
     ) -> Result<OpenedStripe, CodedError> {
+        if states.len() != self.circuits.len() {
+            return Err(CodedError::CircuitCountMismatch {
+                have: states.len(),
+                want: self.circuits.len(),
+            });
+        }
+        if replies.len() != self.circuits.len() {
+            return Err(CodedError::CircuitCountMismatch {
+                have: replies.len(),
+                want: self.circuits.len(),
+            });
+        }
         let mut msgs = Vec::with_capacity(replies.len());
         let mut unopened = 0usize;
         for ((circuit, state), reply) in self.circuits.iter().zip(states).zip(replies) {

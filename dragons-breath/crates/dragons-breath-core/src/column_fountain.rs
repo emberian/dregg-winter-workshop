@@ -18,7 +18,7 @@
 //! output column, checkable offline by re-running bounded-distance decoding. See its docs for what
 //! that does and does not establish.
 
-use crate::field::{batch_finv, dot, fadd, finv, fmul, fpow, fsub, le_blocks, lincomb, matmul, powers, Mat, Xof, P};
+use crate::field::{batch_finv, dot, fadd, finv, fmul, fpow, fsub, le_blocks, lincomb, matmul, matmul_slice, powers, Mat, Xof, P};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -153,15 +153,23 @@ impl Interp {
     /// Direct Lagrange erasure interpolation of `strips` matrix coefficients from `strips` verified
     /// worker responses at `xs` (`xs.len() == strips == responses.len()`).
     fn decode_strips(xs: &[u32], responses: &[&Mat], n_cols: usize) -> Mat {
+        let slices: Vec<&[u32]> = responses.iter().map(|m| m.d.as_slice()).collect();
+        Self::decode_strip_slices(xs, &slices, responses[0].r, responses[0].c, n_cols)
+    }
+
+    fn decode_strip_slices(xs: &[u32], responses: &[&[u32]], r: usize, width: usize, n_cols: usize) -> Mat {
         let strips = xs.len();
         debug_assert_eq!(responses.len(), strips);
-        let (r, width) = (responses[0].r, responses[0].c);
         debug_assert_eq!(strips * width, n_cols);
         let interp = Interp::new(xs);
         let mut product = Mat::zeros(r, n_cols);
         let mut plane = vec![0u32; r * width];
+        let mut terms: Vec<(u32, &[u32])> = Vec::with_capacity(strips);
         for (s, coeffs) in interp.by_degree.chunks_exact(strips).enumerate() {
-            let terms: Vec<(u32, &[u32])> = coeffs.iter().zip(responses).map(|(&c, m)| (c, &m.d[..])).collect();
+            terms.clear();
+            for (&c, &slice) in coeffs.iter().zip(responses) {
+                terms.push((c, slice));
+            }
             lincomb(&mut plane, &terms);
             for (row, src) in plane.chunks_exact(width).enumerate() {
                 product.row_mut(row)[s * width..(s + 1) * width].copy_from_slice(src);
@@ -171,29 +179,55 @@ impl Interp {
     }
 }
 
+/// Precomputed barycentric weights `w_u = 1 / prod_{v != u} (xs[u] - xs[v])` so each subsequent
+/// evaluation at a point `gamma` takes `O(B)` field ops instead of `O(B^2)`.
+struct Barycentric<'a> {
+    xs: &'a [u32],
+    inv_w: Vec<u32>,
+}
+
+impl<'a> Barycentric<'a> {
+    fn new(xs: &'a [u32]) -> Self {
+        let mut den: Vec<u32> = xs
+            .iter()
+            .enumerate()
+            .map(|(u, &xu)| {
+                let mut d = 1u32;
+                for (v, &xv) in xs.iter().enumerate() {
+                    if u != v {
+                        d = fmul(d, fsub(xu, xv));
+                    }
+                }
+                d
+            })
+            .collect();
+        batch_finv(&mut den);
+        Self { xs, inv_w: den }
+    }
+
+    fn eval_weights(&self, gamma: u32) -> Vec<u32> {
+        let mut num_all = 1u32;
+        let mut diff: Vec<u32> = self
+            .xs
+            .iter()
+            .map(|&x| {
+                let d = fsub(gamma, x);
+                num_all = fmul(num_all, d);
+                d
+            })
+            .collect();
+        batch_finv(&mut diff);
+        for (d, &iw) in diff.iter_mut().zip(&self.inv_w) {
+            *d = fmul(num_all, fmul(iw, *d));
+        }
+        diff
+    }
+}
+
 /// Barycentric Lagrange weights `lambda_u(gamma) = prod_{v != u} (gamma - xs[v]) / (xs[u] - xs[v])`
 /// for distinct `xs` and `gamma` not in `xs`.
 pub fn lagrange_eval_weights(xs: &[u32], gamma: u32) -> Vec<u32> {
-    let mut num_all = 1u32;
-    for &x in xs {
-        num_all = fmul(num_all, fsub(gamma, x));
-    }
-    let mut den: Vec<u32> = xs
-        .iter()
-        .enumerate()
-        .map(|(u, &xu)| {
-            let mut den = fsub(gamma, xu);
-            for (v, &xv) in xs.iter().enumerate() {
-                if u != v {
-                    den = fmul(den, fsub(xu, xv));
-                }
-            }
-            den
-        })
-        .collect();
-    batch_finv(&mut den);
-    den.iter_mut().for_each(|v| *v = fmul(num_all, *v));
-    den
+    Barycentric::new(xs).eval_weights(gamma)
 }
 
 /// A Reed-Solomon code of dimension `dim` over the received evaluation points, with a decoding
@@ -507,9 +541,13 @@ impl ColumnFountain {
         let width = self.width();
         let pows = powers(gamma, self.strips);
         let mut out = Mat::zeros(self.k, width);
+        let mut terms: Vec<(u32, &[u32])> = Vec::with_capacity(self.strips);
         for i in 0..self.k {
             let row = w.row(i);
-            let terms: Vec<(u32, &[u32])> = pows.iter().zip(row.chunks_exact(width)).map(|(&p, ws)| (p, ws)).collect();
+            terms.clear();
+            for (&p, ws) in pows.iter().zip(row.chunks_exact(width)) {
+                terms.push((p, ws));
+            }
             lincomb(out.row_mut(i), &terms);
         }
         out
@@ -576,27 +614,26 @@ impl ColumnFountain {
         // `u_strip = (alpha Q) W` (`trials x n_cols`): row `p`, columns `s * width..`, is
         // `alpha[p]^T Q W_s`.
         let u_strip = matmul(&matmul(&alpha, query), w);
-        // Row `p` of `u_strip`, combined over its strips with the powers of `point`: `alpha[p]^T Q C_point`.
-        let expected = |p: usize, pows: &[u32], out: &mut [u32]| {
-            let terms: Vec<(u32, &[u32])> =
-                pows.iter().zip(u_strip.row(p).chunks_exact(width)).map(|(&c, us)| (c, us)).collect();
-            lincomb(out, &terms);
-        };
+        let mut exp_terms: Vec<(u32, &[u32])> = Vec::with_capacity(self.strips);
 
         let mut verified_pts = Vec::with_capacity(responses.len());
-        let mut verified_mats = Vec::with_capacity(responses.len());
+        let mut verified_slices: Vec<&[u32]> = Vec::with_capacity(responses.len());
         // `alpha Y_i` (`trials x width`) of each verified response.
         let mut verified_lhs: Vec<Mat> = Vec::with_capacity(responses.len());
         let mut bad_candidates: Vec<(u32, usize, usize)> = Vec::new();
         let mut rhs = vec![0u32; width];
 
         for (idx, (resp, &beta)) in responses.iter().zip(&points).enumerate() {
-            let mat = resp.to_mat();
             let beta_pows = powers(beta, self.strips);
-            let lhs = matmul(&alpha, &mat);
+            // Zero-copy matmul directly on `resp.values` (avoids cloning every worker response).
+            let lhs = matmul_slice(&alpha, rows, width, &resp.values);
             let mut failed_col = None;
             for p in 0..trials {
-                expected(p, &beta_pows, &mut rhs);
+                exp_terms.clear();
+                for (&c, us) in beta_pows.iter().zip(u_strip.row(p).chunks_exact(width)) {
+                    exp_terms.push((c, us));
+                }
+                lincomb(&mut rhs, &exp_terms);
                 if let Some(c) = lhs.row(p).iter().zip(&rhs).position(|(l, r)| l != r) {
                     failed_col = Some(c);
                     break;
@@ -606,12 +643,12 @@ impl ColumnFountain {
                 bad_candidates.push((resp.task, idx, col));
             } else {
                 verified_pts.push(beta);
-                verified_mats.push(mat);
+                verified_slices.push(&resp.values);
                 verified_lhs.push(lhs);
             }
         }
 
-        if verified_mats.len() < self.strips {
+        if verified_slices.len() < self.strips {
             // Even when honest responders fall below `B`, pinpoint each liar's exact `(row, col)`
             // directly against the public weight `w` so `SlashCert::verify_against_strip` succeeds.
             let mut bad = Vec::with_capacity(bad_candidates.len());
@@ -644,24 +681,33 @@ impl ColumnFountain {
                 bad.push(Blame { task, index, flat });
             }
             return Err(FountainError::StallAfterBlame {
-                have: verified_mats.len(),
+                have: verified_slices.len(),
                 need: self.strips,
                 bad,
             });
         }
 
         // Full-width post-commitment 4-`gamma` Lagrange cross-strip consistency check over the
-        // chosen `B` verified responses across ALL `width` columns.
+        // chosen `B` verified responses across ALL `width` columns, using precomputed barycentric
+        // weights (`O(B)` per gamma/blame point instead of `O(B^2)`).
         let chosen_pts = &verified_pts[..self.strips];
+        let bary = Barycentric::new(chosen_pts);
         let mut lhs = vec![0u32; width];
+        let mut lhs_terms: Vec<(u32, &[u32])> = Vec::with_capacity(self.strips);
         for &gamma in &gammas {
-            let lambdas = lagrange_eval_weights(chosen_pts, gamma);
+            let lambdas = bary.eval_weights(gamma);
             let gamma_pows = powers(gamma, self.strips);
             for p in 0..trials {
-                let terms: Vec<(u32, &[u32])> =
-                    lambdas.iter().zip(&verified_lhs).map(|(&l, m)| (l, m.row(p))).collect();
-                lincomb(&mut lhs, &terms);
-                expected(p, &gamma_pows, &mut rhs);
+                lhs_terms.clear();
+                for (&l, m) in lambdas.iter().zip(&verified_lhs) {
+                    lhs_terms.push((l, m.row(p)));
+                }
+                lincomb(&mut lhs, &lhs_terms);
+                exp_terms.clear();
+                for (&c, us) in gamma_pows.iter().zip(u_strip.row(p).chunks_exact(width)) {
+                    exp_terms.push((c, us));
+                }
+                lincomb(&mut rhs, &exp_terms);
                 if lhs != rhs {
                     return Err(FountainError::PostCommitCheckFailed);
                 }
@@ -674,14 +720,14 @@ impl ColumnFountain {
         for (task, index, failed_col) in bad_candidates {
             let resp = &responses[index];
             let beta = task_point(task);
-            let lambdas = lagrange_eval_weights(chosen_pts, beta);
+            let lambdas = bary.eval_weights(beta);
             let mut exact_flat = None;
             for row in 0..rows {
+                let flat = row * width + failed_col;
                 let mut honest_val = 0u32;
                 for u in 0..self.strips {
-                    honest_val = fadd(honest_val, fmul(lambdas[u], verified_mats[u].at(row, failed_col)));
+                    honest_val = fadd(honest_val, fmul(lambdas[u], verified_slices[u][flat]));
                 }
-                let flat = row * width + failed_col;
                 if resp.values[flat] != honest_val {
                     exact_flat = Some(flat);
                     break;
@@ -690,11 +736,11 @@ impl ColumnFountain {
             if exact_flat.is_none() {
                 'scan: for row in 0..rows {
                     for col in 0..width {
+                        let flat = row * width + col;
                         let mut honest_val = 0u32;
                         for u in 0..self.strips {
-                            honest_val = fadd(honest_val, fmul(lambdas[u], verified_mats[u].at(row, col)));
+                            honest_val = fadd(honest_val, fmul(lambdas[u], verified_slices[u][flat]));
                         }
-                        let flat = row * width + col;
                         if resp.values[flat] != honest_val {
                             exact_flat = Some(flat);
                             break 'scan;
@@ -706,8 +752,13 @@ impl ColumnFountain {
             bad.push(Blame { task, index, flat });
         }
 
-        let refs: Vec<&Mat> = verified_mats[..self.strips].iter().collect();
-        let product = Interp::decode_strips(chosen_pts, &refs, self.n_cols);
+        let product = Interp::decode_strip_slices(
+            chosen_pts,
+            &verified_slices[..self.strips],
+            rows,
+            width,
+            self.n_cols,
+        );
         Ok(StripDecode { product, bad })
     }
 
@@ -1378,8 +1429,13 @@ impl SlashCert {
             return Err(CertError::StripDigest);
         }
         resp.verify(workers.get(&resp.task).ok_or(CertError::UnknownWorker)?)?;
-        let honest = ColumnFountain::respond(strip, query);
-        if resp.values[self.column as usize] != honest.d[self.column as usize] {
+        // Compute ONLY the accused `(row, col)` dot product instead of the full `query * strip` matmul.
+        let flat = self.column as usize;
+        let row = flat / strip.c;
+        let col = flat % strip.c;
+        let strip_col: Vec<u32> = (0..strip.r).map(|k| strip.at(k, col)).collect();
+        let honest_val = dot(query.row(row), &strip_col);
+        if resp.values[flat] != honest_val {
             Ok(())
         } else {
             Err(CertError::NotBlamed)
@@ -1486,6 +1542,12 @@ impl InnerK {
         let need = self.dim() + 2 * e;
         if tasks.len() < need {
             return Err(FountainError::Stall { have: tasks.len(), need });
+        }
+        if responses
+            .iter()
+            .any(|m| m.c != self.n_cols || m.d.iter().any(|&v| v >= P))
+        {
+            return Err(FountainError::Shape);
         }
         let points: Vec<u32> = tasks.iter().map(|&t| task_point(t)).collect();
         let code = RsCode::new(&points, self.dim(), e)

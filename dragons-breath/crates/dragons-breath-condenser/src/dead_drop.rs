@@ -693,10 +693,95 @@ pub fn dpf_eval_all(key: &DpfKey) -> Vec<u8> {
     bits
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn xor_u64_slice_avx2(dst: &mut [u64], src: &[u64]) {
+    use core::arch::x86_64::*;
+    let n = dst.len();
+    let pd = dst.as_mut_ptr();
+    let ps = src.as_ptr();
+    let mut i = 0usize;
+    while i.wrapping_add(16) <= n {
+        let d0 = _mm256_loadu_si256(pd.add(i) as *const __m256i);
+        let d1 = _mm256_loadu_si256(pd.add(i + 4) as *const __m256i);
+        let d2 = _mm256_loadu_si256(pd.add(i + 8) as *const __m256i);
+        let d3 = _mm256_loadu_si256(pd.add(i + 12) as *const __m256i);
+        let s0 = _mm256_loadu_si256(ps.add(i) as *const __m256i);
+        let s1 = _mm256_loadu_si256(ps.add(i + 4) as *const __m256i);
+        let s2 = _mm256_loadu_si256(ps.add(i + 8) as *const __m256i);
+        let s3 = _mm256_loadu_si256(ps.add(i + 12) as *const __m256i);
+        _mm256_storeu_si256(pd.add(i) as *mut __m256i, _mm256_xor_si256(d0, s0));
+        _mm256_storeu_si256(pd.add(i + 4) as *mut __m256i, _mm256_xor_si256(d1, s1));
+        _mm256_storeu_si256(pd.add(i + 8) as *mut __m256i, _mm256_xor_si256(d2, s2));
+        _mm256_storeu_si256(pd.add(i + 12) as *mut __m256i, _mm256_xor_si256(d3, s3));
+        i = i.wrapping_add(16);
+    }
+    while i.wrapping_add(4) <= n {
+        let d0 = _mm256_loadu_si256(pd.add(i) as *const __m256i);
+        let s0 = _mm256_loadu_si256(ps.add(i) as *const __m256i);
+        _mm256_storeu_si256(pd.add(i) as *mut __m256i, _mm256_xor_si256(d0, s0));
+        i = i.wrapping_add(4);
+    }
+    while i < n {
+        *pd.add(i) ^= *ps.add(i);
+        i = i.wrapping_add(1);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn xor_u64_pair_avx2(dst: &mut [u64], a: &[u64], b: &[u64]) {
+    use core::arch::x86_64::*;
+    let n = dst.len();
+    let pd = dst.as_mut_ptr();
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    let mut i = 0usize;
+    while i.wrapping_add(8) <= n {
+        let a0 = _mm256_loadu_si256(pa.add(i) as *const __m256i);
+        let a1 = _mm256_loadu_si256(pa.add(i + 4) as *const __m256i);
+        let b0 = _mm256_loadu_si256(pb.add(i) as *const __m256i);
+        let b1 = _mm256_loadu_si256(pb.add(i + 4) as *const __m256i);
+        _mm256_storeu_si256(pd.add(i) as *mut __m256i, _mm256_xor_si256(a0, b0));
+        _mm256_storeu_si256(pd.add(i + 4) as *mut __m256i, _mm256_xor_si256(a1, b1));
+        i = i.wrapping_add(8);
+    }
+    while i.wrapping_add(4) <= n {
+        let a0 = _mm256_loadu_si256(pa.add(i) as *const __m256i);
+        let b0 = _mm256_loadu_si256(pb.add(i) as *const __m256i);
+        _mm256_storeu_si256(pd.add(i) as *mut __m256i, _mm256_xor_si256(a0, b0));
+        i = i.wrapping_add(4);
+    }
+    while i < n {
+        *pd.add(i) = *pa.add(i) ^ *pb.add(i);
+        i = i.wrapping_add(1);
+    }
+}
+
 #[inline(always)]
 fn xor_u64_slice(dst: &mut [u64], src: &[u64]) {
+    debug_assert_eq!(dst.len(), src.len());
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        unsafe { xor_u64_slice_avx2(dst, src) };
+        return;
+    }
     for (d, &s) in dst.iter_mut().zip(src.iter()) {
         *d ^= s;
+    }
+}
+
+#[inline(always)]
+fn xor_u64_pair(dst: &mut [u64], a: &[u64], b: &[u64]) {
+    debug_assert_eq!(dst.len(), a.len());
+    debug_assert_eq!(dst.len(), b.len());
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        unsafe { xor_u64_pair_avx2(dst, a, b) };
+        return;
+    }
+    for ((d, &x), &y) in dst.iter_mut().zip(a.iter()).zip(b.iter()) {
+        *d = x ^ y;
     }
 }
 
@@ -725,66 +810,290 @@ pub fn dpf_answer_u64_batch(
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    let qbits: Vec<Vec<u8>> = keys.par_iter().map(dpf_eval_all).collect();
+    let qbits: Vec<Vec<u8>> = if keys.len() * n_slots >= 262_144 {
+        keys.par_iter().map(dpf_eval_all).collect()
+    } else {
+        keys.iter().map(dpf_eval_all).collect()
+    };
     #[cfg(target_arch = "wasm32")]
     let qbits: Vec<Vec<u8>> = keys.iter().map(dpf_eval_all).collect();
 
     let q_count = qbits.len();
-    let stripe_words = (DPF_L1_ACC_WORDS / q_count).clamp(DPF_MIN_STRIPE_WORDS, DPF_MAX_STRIPE_WORDS);
+    const FOUR_RUSSIANS_THRESHOLD: usize = 8;
+    // 32 u64s = 256 B: `tab` (16 * 256 B = 4 KiB = 1 L1d way) + `accs` (32 * 256 B = 8 KiB = 2 ways)
+    // + 4 strided 4 KiB board rows (4 ways) = 7 ways <= 8-way Zen3 L1d associativity (zero thrashing!).
+    const FOUR_RUSSIANS_MAX_WLEN: usize = 32;
+    let stripe_words = if q_count >= FOUR_RUSSIANS_THRESHOLD {
+        FOUR_RUSSIANS_MAX_WLEN.min(slot_words).max(1)
+    } else {
+        (DPF_L1_ACC_WORDS / q_count).clamp(DPF_MIN_STRIPE_WORDS, DPF_MAX_STRIPE_WORDS)
+    };
     let n_tiles = slot_words.div_ceil(stripe_words);
     let tile_span = |tile: usize| tile * stripe_words..((tile + 1) * stripe_words).min(slot_words);
 
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn scan_four_russians_avx2(
+        board_u64: &[u64],
+        slot_words: usize,
+        span: std::ops::Range<usize>,
+        rows: std::ops::Range<usize>,
+        qbits: &[Vec<u8>],
+        accs: &mut [u64],
+    ) {
+        let wlen = span.len();
+        let mut tab = [[0u64; FOUR_RUSSIANS_MAX_WLEN]; 16];
+        let mut i = rows.start;
+        while i < rows.end && (i & 3) != 0 {
+            let src = &board_u64[i * slot_words + span.start..i * slot_words + span.end];
+            let byte_idx = i >> 3;
+            let bit_mask = 1u8 << (i & 7);
+            for (acc, qb) in accs.chunks_exact_mut(wlen).zip(qbits) {
+                if (qb[byte_idx] & bit_mask) != 0 {
+                    xor_u64_slice_avx2(acc, src);
+                }
+            }
+            i = i.wrapping_add(1);
+        }
+        while i.wrapping_add(4) <= rows.end {
+            let s0 = &board_u64[i * slot_words + span.start..i * slot_words + span.end];
+            let s1 = &board_u64[(i + 1) * slot_words + span.start..(i + 1) * slot_words + span.end];
+            let s2 = &board_u64[(i + 2) * slot_words + span.start..(i + 2) * slot_words + span.end];
+            let s3 = &board_u64[(i + 3) * slot_words + span.start..(i + 3) * slot_words + span.end];
+            tab[1][..wlen].copy_from_slice(s0);
+            tab[2][..wlen].copy_from_slice(s1);
+            xor_u64_pair_avx2(&mut tab[3][..wlen], s0, s1);
+            tab[4][..wlen].copy_from_slice(s2);
+            {
+                let (lo, hi) = tab.split_at_mut(4);
+                for k in 1..4usize {
+                    xor_u64_pair_avx2(&mut hi[k][..wlen], &lo[k][..wlen], s2);
+                }
+            }
+            tab[8][..wlen].copy_from_slice(s3);
+            {
+                let (lo, hi) = tab.split_at_mut(8);
+                for k in 1..8usize {
+                    xor_u64_pair_avx2(&mut hi[k][..wlen], &lo[k][..wlen], s3);
+                }
+            }
+            let byte_idx = i >> 3;
+            let shift = (i & 4) as u32;
+            for (acc, qb) in accs.chunks_exact_mut(wlen).zip(qbits) {
+                let nib = ((qb[byte_idx] >> shift) & 0x0F) as usize;
+                xor_u64_slice_avx2(acc, &tab[nib][..wlen]);
+            }
+            i = i.wrapping_add(4);
+        }
+        while i < rows.end {
+            let src = &board_u64[i * slot_words + span.start..i * slot_words + span.end];
+            let byte_idx = i >> 3;
+            let bit_mask = 1u8 << (i & 7);
+            for (acc, qb) in accs.chunks_exact_mut(wlen).zip(qbits) {
+                if (qb[byte_idx] & bit_mask) != 0 {
+                    xor_u64_slice_avx2(acc, src);
+                }
+            }
+            i = i.wrapping_add(1);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn scan_small_q_avx2(
+        board_u64: &[u64],
+        slot_words: usize,
+        span: std::ops::Range<usize>,
+        rows: std::ops::Range<usize>,
+        qbits: &[Vec<u8>],
+        accs: &mut [u64],
+    ) {
+        let wlen = span.len();
+        for (acc, qb) in accs.chunks_exact_mut(wlen).zip(qbits) {
+            let mut i = rows.start;
+            while i < rows.end && (i & 7) != 0 {
+                if (qb[i >> 3] & (1u8 << (i & 7))) != 0 {
+                    let src = &board_u64[i * slot_words + span.start..i * slot_words + span.end];
+                    xor_u64_slice_avx2(acc, src);
+                }
+                i = i.wrapping_add(1);
+            }
+            while i.wrapping_add(8) <= rows.end {
+                let mut mask = qb[i >> 3];
+                while mask != 0 {
+                    let bit = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let r = i.wrapping_add(bit);
+                    let src = &board_u64[r * slot_words + span.start..r * slot_words + span.end];
+                    xor_u64_slice_avx2(acc, src);
+                }
+                i = i.wrapping_add(8);
+            }
+            while i < rows.end {
+                if (qb[i >> 3] & (1u8 << (i & 7))) != 0 {
+                    let src = &board_u64[i * slot_words + span.start..i * slot_words + span.end];
+                    xor_u64_slice_avx2(acc, src);
+                }
+                i = i.wrapping_add(1);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = std::is_x86_feature_detected!("avx2");
+
     // XOR-accumulate rows `rows` of word stripe `tile` into `q_count` stripe accumulators (`q * wlen`).
-    // The `Q` accumulator stripes stay in L1 while the rows stream past, and every board word belongs to
-    // exactly one stripe, so it is read from DRAM once for all `Q` queries.
+    // - For cohort batches (`Q >= 8`): Method of Four Russians (`b = 4`, 8 KiB L1d LUT) with hoisted
+    //   AVX2 dispatch (zero per-row feature checks, zero branch mispredictions, ~1.5x fewer XORs at Q = 32).
+    // - For small batches (`Q < 8`): `trailing_zeros()` bit-scanning with hoisted AVX2 XOR.
     let scan = |tile: usize, rows: std::ops::Range<usize>, accs: &mut [u64]| {
         let span = tile_span(tile);
         let wlen = span.len();
-        for i in rows {
-            let src = &board_u64[i * slot_words + span.start..i * slot_words + span.end];
-            let byte_idx = i / 8;
-            let bit_mask = 1u8 << (i % 8);
+        if q_count >= FOUR_RUSSIANS_THRESHOLD && wlen <= FOUR_RUSSIANS_MAX_WLEN {
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 {
+                unsafe { scan_four_russians_avx2(board_u64, slot_words, span, rows, &qbits, accs) };
+                return;
+            }
+            let mut tab = [[0u64; FOUR_RUSSIANS_MAX_WLEN]; 16];
+            let mut i = rows.start;
+            while i < rows.end && (i & 3) != 0 {
+                let src = &board_u64[i * slot_words + span.start..i * slot_words + span.end];
+                let byte_idx = i >> 3;
+                let bit_mask = 1u8 << (i & 7);
+                for (acc, qb) in accs.chunks_exact_mut(wlen).zip(&qbits) {
+                    if (qb[byte_idx] & bit_mask) != 0 {
+                        xor_u64_slice(acc, src);
+                    }
+                }
+                i += 1;
+            }
+            while i + 4 <= rows.end {
+                let s0 = &board_u64[i * slot_words + span.start..i * slot_words + span.end];
+                let s1 = &board_u64[(i + 1) * slot_words + span.start..(i + 1) * slot_words + span.end];
+                let s2 = &board_u64[(i + 2) * slot_words + span.start..(i + 2) * slot_words + span.end];
+                let s3 = &board_u64[(i + 3) * slot_words + span.start..(i + 3) * slot_words + span.end];
+                tab[1][..wlen].copy_from_slice(s0);
+                tab[2][..wlen].copy_from_slice(s1);
+                xor_u64_pair(&mut tab[3][..wlen], s0, s1);
+                tab[4][..wlen].copy_from_slice(s2);
+                {
+                    let (lo, hi) = tab.split_at_mut(4);
+                    for k in 1..4usize {
+                        xor_u64_pair(&mut hi[k][..wlen], &lo[k][..wlen], s2);
+                    }
+                }
+                tab[8][..wlen].copy_from_slice(s3);
+                {
+                    let (lo, hi) = tab.split_at_mut(8);
+                    for k in 1..8usize {
+                        xor_u64_pair(&mut hi[k][..wlen], &lo[k][..wlen], s3);
+                    }
+                }
+                let byte_idx = i >> 3;
+                let shift = (i & 4) as u32;
+                for (acc, qb) in accs.chunks_exact_mut(wlen).zip(&qbits) {
+                    let nib = ((qb[byte_idx] >> shift) & 0x0F) as usize;
+                    xor_u64_slice(acc, &tab[nib][..wlen]);
+                }
+                i += 4;
+            }
+            while i < rows.end {
+                let src = &board_u64[i * slot_words + span.start..i * slot_words + span.end];
+                let byte_idx = i >> 3;
+                let bit_mask = 1u8 << (i & 7);
+                for (acc, qb) in accs.chunks_exact_mut(wlen).zip(&qbits) {
+                    if (qb[byte_idx] & bit_mask) != 0 {
+                        xor_u64_slice(acc, src);
+                    }
+                }
+                i += 1;
+            }
+        } else {
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 {
+                unsafe { scan_small_q_avx2(board_u64, slot_words, span, rows, &qbits, accs) };
+                return;
+            }
             for (acc, qb) in accs.chunks_exact_mut(wlen).zip(&qbits) {
-                if (qb[byte_idx] & bit_mask) != 0 {
-                    xor_u64_slice(acc, src);
+                let mut i = rows.start;
+                while i < rows.end && (i & 7) != 0 {
+                    if (qb[i >> 3] & (1u8 << (i & 7))) != 0 {
+                        let src = &board_u64[i * slot_words + span.start..i * slot_words + span.end];
+                        xor_u64_slice(acc, src);
+                    }
+                    i += 1;
+                }
+                while i + 8 <= rows.end {
+                    let mut mask = qb[i >> 3];
+                    while mask != 0 {
+                        let bit = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let r = i + bit;
+                        let src = &board_u64[r * slot_words + span.start..r * slot_words + span.end];
+                        xor_u64_slice(acc, src);
+                    }
+                    i += 8;
+                }
+                while i < rows.end {
+                    if (qb[i >> 3] & (1u8 << (i & 7))) != 0 {
+                        let src = &board_u64[i * slot_words + span.start..i * slot_words + span.end];
+                        xor_u64_slice(acc, src);
+                    }
+                    i += 1;
                 }
             }
         }
     };
 
-    // Tasks are (stripe, row block) pairs, at most `4 x threads` of them and each carrying at least
-    // `DPF_MIN_TASK_WORK` bytes of XOR work (about `0.1 ms` on one core), so a cache-resident board is
-    // scanned serially instead of paying fork/join latency. Rows are split only when there are fewer
-    // stripes than tasks, with at least `DPF_MIN_SCAN_ROWS` rows per block so the per-stripe XOR
-    // reduction stays a small fraction of the scan. Task accumulators are at most `16 KiB`, small enough
-    // to come from the allocator's arenas rather than fresh page-faulting mappings.
     #[cfg(not(target_arch = "wasm32"))]
     let tile_outs: Vec<Vec<u64>> = {
         const DPF_MIN_SCAN_ROWS: usize = 32;
-        const DPF_MIN_TASK_WORK: usize = 4 << 20;
+        const DPF_MIN_TASK_WORK: usize = 8 << 20;
         let work = n_slots * slot_bytes * q_count.div_ceil(2);
         let tasks = (4 * rayon::current_num_threads()).min(work.div_ceil(DPF_MIN_TASK_WORK)).max(1);
         let row_blocks = tasks.div_ceil(n_tiles).clamp(1, n_slots.div_ceil(DPF_MIN_SCAN_ROWS));
-        let block_rows = n_slots.div_ceil(row_blocks);
-        (0..n_tiles)
-            .into_par_iter()
-            .with_min_len(n_tiles.div_ceil(tasks))
-            .map(|tile| {
-                let acc_len = q_count * tile_span(tile).len();
-                (0..n_slots.div_ceil(block_rows))
-                    .into_par_iter()
-                    .map(|b| {
-                        let mut accs = vec![0u64; acc_len];
-                        scan(tile, b * block_rows..((b + 1) * block_rows).min(n_slots), &mut accs);
-                        accs
-                    })
-                    .reduce_with(|mut a, b| {
-                        xor_u64_slice(&mut a, &b);
-                        a
-                    })
-                    .expect("n_slots >= 1")
-            })
-            .collect()
+        let block_rows = (n_slots.div_ceil(row_blocks) + 3) & !3usize;
+        let n_row_blocks = n_slots.div_ceil(block_rows);
+        if tasks <= 1 {
+            (0..n_tiles)
+                .map(|tile| {
+                    let mut accs = vec![0u64; q_count * tile_span(tile).len()];
+                    scan(tile, 0..n_slots, &mut accs);
+                    accs
+                })
+                .collect()
+        } else if n_row_blocks <= 1 {
+            (0..n_tiles)
+                .into_par_iter()
+                .with_min_len(n_tiles.div_ceil(tasks))
+                .map(|tile| {
+                    let mut accs = vec![0u64; q_count * tile_span(tile).len()];
+                    scan(tile, 0..n_slots, &mut accs);
+                    accs
+                })
+                .collect()
+        } else {
+            (0..n_tiles)
+                .into_par_iter()
+                .with_min_len(n_tiles.div_ceil(tasks))
+                .map(|tile| {
+                    let acc_len = q_count * tile_span(tile).len();
+                    (0..n_row_blocks)
+                        .into_par_iter()
+                        .map(|b| {
+                            let mut accs = vec![0u64; acc_len];
+                            scan(tile, b * block_rows..((b + 1) * block_rows).min(n_slots), &mut accs);
+                            accs
+                        })
+                        .reduce_with(|mut a, b| {
+                            xor_u64_slice(&mut a, &b);
+                            a
+                        })
+                        .expect("n_slots >= 1")
+                })
+                .collect()
+        }
     };
     #[cfg(target_arch = "wasm32")]
     let tile_outs: Vec<Vec<u64>> = (0..n_tiles)
@@ -972,7 +1281,7 @@ impl ShardedBoard {
 pub mod rlwe_pir {
     use super::*;
     use dark_pouw::stream_reinspire::{
-        decompose, expand_a_block, expand_ksk_a, pack_bits, tau, unpack_bits, KskUpload,
+        expand_a_block, expand_ksk_a, pack_bits, tau, unpack_bits, KskUpload,
         StreamMaskPublic, StreamParams, StreamQuery, StreamReinsPireProfile, Q_STREAM,
         STREAM_CBD_ETA, STREAM_Q_BITS, STREAM_Q_FOLD,
     };
@@ -986,31 +1295,62 @@ pub mod rlwe_pir {
 
     #[inline(always)]
     fn addq(a: u64, b: u64) -> u64 {
-        let s = a + b;
-        if s >= Q_STREAM { s - Q_STREAM } else { s }
+        let s = a.wrapping_add(b);
+        s.min(s.wrapping_sub(Q_STREAM))
     }
 
     #[inline(always)]
     fn subq(a: u64, b: u64) -> u64 {
-        if a >= b { a - b } else { a + Q_STREAM - b }
+        let d = a.wrapping_sub(b);
+        d.min(d.wrapping_add(Q_STREAM))
     }
 
     #[inline(always)]
     fn negq(a: u64) -> u64 {
-        if a == 0 { 0 } else { Q_STREAM - a }
+        if a == 0 { 0 } else { Q_STREAM.wrapping_sub(a) }
     }
 
     /// Exact division-free modular product `a * b mod Q_STREAM` using the 58-bit Proth fold constant.
     #[inline(always)]
     fn mulq(a: u64, b: u64) -> u64 {
-        let prod = a as u128 * b as u128;
+        let prod = (a as u128).wrapping_mul(b as u128);
         let x1 = (prod >> STREAM_Q_BITS) as u64;
         let x0 = (prod as u64) & STREAM_M58;
-        let y = x1 as u128 * STREAM_Q_FOLD as u128;
+        let y = (x1 as u128).wrapping_mul(STREAM_Q_FOLD as u128);
         let y_hi = (y >> STREAM_Q_BITS) as u64;
-        let t = y_hi * STREAM_Q_FOLD + ((y as u64) & STREAM_M58) + x0;
-        let t2 = (t >> STREAM_Q_BITS) * STREAM_Q_FOLD + (t & STREAM_M58);
-        if t2 >= Q_STREAM { t2 - Q_STREAM } else { t2 }
+        let t = y_hi
+            .wrapping_mul(STREAM_Q_FOLD)
+            .wrapping_add((y as u64) & STREAM_M58)
+            .wrapping_add(x0);
+        let t2 = (t >> STREAM_Q_BITS)
+            .wrapping_mul(STREAM_Q_FOLD)
+            .wrapping_add(t & STREAM_M58);
+        t2.min(t2.wrapping_sub(Q_STREAM))
+    }
+
+    /// Exact division-free reduction of ANY `x: u128` modulo `Q_STREAM = 2^58 - STREAM_Q_FOLD`.
+    /// Replaces slow software 128-bit `__umodti3` division in all RLWE-PIR inner loops.
+    #[inline(always)]
+    fn fold_u128_q(x: u128) -> u64 {
+        let f = STREAM_Q_FOLD as u128;
+        let y = ((x as u64 & STREAM_M58) as u128).wrapping_add((x >> STREAM_Q_BITS).wrapping_mul(f));
+        let z = ((y as u64 & STREAM_M58) as u128).wrapping_add((y >> STREAM_Q_BITS).wrapping_mul(f));
+        let z_hi = (z >> STREAM_Q_BITS) as u64;
+        let t = ((z as u64) & STREAM_M58).wrapping_add(z_hi.wrapping_mul(STREAM_Q_FOLD));
+        let t2 = (t & STREAM_M58).wrapping_add((t >> STREAM_Q_BITS).wrapping_mul(STREAM_Q_FOLD));
+        t2.min(t2.wrapping_sub(Q_STREAM))
+    }
+
+    /// Exact branch-minimal canonical residue of a signed `v` with `|v| < Q_STREAM` (e.g. `i16`
+    /// board values, gadget digits, or CBD noise), avoiding 128-bit `rem_euclid`.
+    #[inline(always)]
+    fn res_i64_small(v: i64) -> u64 {
+        debug_assert!(v.unsigned_abs() < Q_STREAM);
+        if v < 0 {
+            Q_STREAM.wrapping_add(v as u64)
+        } else {
+            v as u64
+        }
     }
 
     fn powq(mut base: u64, mut exp: u64) -> u64 {
@@ -1028,7 +1368,7 @@ pub mod rlwe_pir {
     #[inline(always)]
     fn center_q(v: u64) -> i64 {
         if v > Q_STREAM / 2 {
-            v as i64 - Q_STREAM as i64
+            (v as i64).wrapping_sub(Q_STREAM as i64)
         } else {
             v as i64
         }
@@ -1046,20 +1386,96 @@ pub mod rlwe_pir {
 
     #[inline(always)]
     fn mul_shoup(a: u64, w: u64, ws: u64) -> u64 {
-        let hi = ((a as u128 * ws as u128) >> 64) as u64;
+        let hi = ((a as u128).wrapping_mul(ws as u128) >> 64) as u64;
         let r = a.wrapping_mul(w).wrapping_sub(hi.wrapping_mul(Q_STREAM));
-        if r >= Q_STREAM { r - Q_STREAM } else { r }
+        r.min(r.wrapping_sub(Q_STREAM))
+    }
+
+    /// Allocation-free `tau(5, src)` into `dst` (using bitmask `& (2n - 1)` instead of `% 2n`).
+    #[inline]
+    fn tau5_into(src: &[u64], dst: &mut [u64]) {
+        let n = src.len();
+        debug_assert_eq!(dst.len(), n);
+        let mask = 2 * n - 1;
+        for (i, &v) in src.iter().enumerate() {
+            let idx = i.wrapping_mul(5) & mask;
+            if idx < n {
+                dst[idx] = v;
+            } else {
+                dst[idx - n] = negq(v);
+            }
+        }
+    }
+
+    /// Allocation-free balanced base-`2^{z_bits}` gadget decomposition directly into NTT input rows
+    /// `d_hats[0..ell][0..n]`, replacing millions of `Vec` allocs and 128-bit `rem_euclid` calls.
+    #[inline]
+    fn decompose_poly_into_dhats(c1p: &[u64], z_bits: u32, ell: usize, d_hats: &mut [Vec<u64>]) {
+        let half = 1i64 << (z_bits - 1);
+        let mask = (1i64 << z_bits) - 1;
+        for (coeff_idx, &c) in c1p.iter().enumerate() {
+            let mut v = center_q(c);
+            for l in 0..ell - 1 {
+                let d = (v.wrapping_add(half) & mask).wrapping_sub(half);
+                d_hats[l][coeff_idx] = res_i64_small(d);
+                v = v.wrapping_sub(d) >> z_bits;
+            }
+            d_hats[ell - 1][coeff_idx] = res_i64_small(v);
+        }
     }
 
     /// Native negacyclic NTT & length-`2n` DFT directly modulo `dark-pouw::stream_reinspire::Q_STREAM`
     /// (`2^28 | (Q_STREAM - 1)` gives exact primitive `2n`-th roots for all power-of-two `n <= 4096`).
+    ///
+    /// Uses precomputed bit-reversal pairs and flat stage-ordered Shoup twiddle tables so every
+    /// butterfly runs sequentially with zero branches, zero modulo ops, and zero bounds checks.
     pub(crate) struct Ntt58 {
         n: usize,
-        psi_pow: Vec<(u64, u64)>,
+        psi_pow_n: Vec<(u64, u64)>,
         inv_post: Vec<(u64, u64)>,
+        bitrev_n: Vec<(u16, u16)>,
+        bitrev_2n: Vec<(u16, u16)>,
+        fwd_tw_n: Vec<(u64, u64)>,
+        inv_tw_n: Vec<(u64, u64)>,
+        fwd_tw_2n: Vec<(u64, u64)>,
     }
 
     impl Ntt58 {
+        fn build_bitrev(len: usize) -> Vec<(u16, u16)> {
+            let bits = len.trailing_zeros();
+            let mut pairs = Vec::new();
+            for i in 0..len {
+                let j = i.reverse_bits() >> (usize::BITS - bits);
+                if i < j {
+                    pairs.push((i as u16, j as u16));
+                }
+            }
+            pairs
+        }
+
+        fn build_stage_twiddles(
+            l: usize,
+            two_n: usize,
+            psi_pow: &[(u64, u64)],
+            inverse: bool,
+        ) -> Vec<(u64, u64)> {
+            let mut tw = vec![(1u64, 0u64); l];
+            let mut len = 2;
+            while len <= l {
+                let (stride, half) = (two_n / len, len / 2);
+                for j in 0..half {
+                    let idx = j * stride;
+                    tw[half + j] = if inverse {
+                        psi_pow[(two_n - idx) % two_n]
+                    } else {
+                        psi_pow[idx]
+                    };
+                }
+                len <<= 1;
+            }
+            tw
+        }
+
         fn new(n: usize) -> Self {
             assert!(n.is_power_of_two() && (4..=4096).contains(&n));
             let two_n = 2 * n;
@@ -1073,11 +1489,25 @@ pub mod rlwe_pir {
                 raw[i] = mulq(raw[i - 1], psi);
             }
             let n_inv = powq(n as u64, Q_STREAM - 2);
-            let psi_pow = raw.iter().map(|&w| shoup(w)).collect();
+            let psi_pow: Vec<(u64, u64)> = raw.iter().map(|&w| shoup(w)).collect();
             let inv_post = (0..n)
                 .map(|i| shoup(mulq(n_inv, raw[(two_n - i) % two_n])))
                 .collect();
-            Self { n, psi_pow, inv_post }
+            let bitrev_n = Self::build_bitrev(n);
+            let bitrev_2n = Self::build_bitrev(two_n);
+            let fwd_tw_n = Self::build_stage_twiddles(n, two_n, &psi_pow, false);
+            let inv_tw_n = Self::build_stage_twiddles(n, two_n, &psi_pow, true);
+            let fwd_tw_2n = Self::build_stage_twiddles(two_n, two_n, &psi_pow, false);
+            Self {
+                n,
+                psi_pow_n: psi_pow[..n].to_vec(),
+                inv_post,
+                bitrev_n,
+                bitrev_2n,
+                fwd_tw_n,
+                inv_tw_n,
+                fwd_tw_2n,
+            }
         }
 
         pub(crate) fn for_degree(n: usize) -> Arc<Self> {
@@ -1091,34 +1521,43 @@ pub mod rlwe_pir {
             t
         }
 
-        fn cyc(&self, a: &mut [u64], inverse: bool) {
+        /// Lazy Harvey Cooley-Tukey cyclic transform: keeps intermediates in `[0, 4*Q_STREAM)`
+        /// (safe in `u64` since `4*Q_STREAM < 2^60`), cutting conditional reductions in half per stage
+        /// and canonicalizing once at the end.
+        #[inline]
+        fn cyc_with_tables(a: &mut [u64], bitrev: &[(u16, u16)], tw: &[(u64, u64)]) {
+            const TWO_Q: u64 = 2 * Q_STREAM;
             let l = a.len();
-            let two_n = 2 * self.n;
-            let bits = l.trailing_zeros();
-            for i in 0..l {
-                let j = i.reverse_bits() >> (usize::BITS - bits);
-                if i < j {
-                    a.swap(i, j);
-                }
+            for &(i, j) in bitrev {
+                a.swap(i as usize, j as usize);
             }
-            let mut len = 2;
+            // Stage len = 2 (half = 1): twiddle is 1; outputs in `[0, 2*Q_STREAM)`.
+            for ch in a.chunks_exact_mut(2) {
+                let u = ch[0];
+                let v = ch[1];
+                ch[0] = u.wrapping_add(v);
+                ch[1] = u.wrapping_add(Q_STREAM).wrapping_sub(v);
+            }
+            let mut len = 4usize;
             while len <= l {
-                let (stride, half) = (two_n / len, len / 2);
-                for start in (0..l).step_by(len) {
-                    for j in 0..half {
-                        let idx = j * stride;
-                        let (w, ws) = if inverse {
-                            self.psi_pow[(two_n - idx) % two_n]
-                        } else {
-                            self.psi_pow[idx]
-                        };
-                        let u = a[start + j];
-                        let v = mul_shoup(a[start + j + half], w, ws);
-                        a[start + j] = addq(u, v);
-                        a[start + j + half] = subq(u, v);
+                let half = len >> 1;
+                let stage_tw = &tw[half..len];
+                for ch in a.chunks_exact_mut(len) {
+                    let (lo, hi) = ch.split_at_mut(half);
+                    for ((u, v), &(w, ws)) in lo.iter_mut().zip(hi.iter_mut()).zip(stage_tw) {
+                        let uu = (*u).min((*u).wrapping_sub(TWO_Q));
+                        let vv_in = *v;
+                        let q_hi = ((vv_in as u128).wrapping_mul(ws as u128) >> 64) as u64;
+                        let t = vv_in.wrapping_mul(w).wrapping_sub(q_hi.wrapping_mul(Q_STREAM));
+                        *u = uu.wrapping_add(t);
+                        *v = uu.wrapping_add(TWO_Q).wrapping_sub(t);
                     }
                 }
                 len <<= 1;
+            }
+            for x in a.iter_mut() {
+                let y = (*x).min((*x).wrapping_sub(TWO_Q));
+                *x = y.min(y.wrapping_sub(Q_STREAM));
             }
         }
 
@@ -1126,17 +1565,17 @@ pub mod rlwe_pir {
         #[inline]
         fn fwd(&self, a: &mut [u64]) {
             debug_assert_eq!(a.len(), self.n);
-            for (x, &(w, ws)) in a.iter_mut().zip(&self.psi_pow[..self.n]) {
+            for (x, &(w, ws)) in a.iter_mut().zip(&self.psi_pow_n) {
                 *x = mul_shoup(*x, w, ws);
             }
-            self.cyc(a, false);
+            Self::cyc_with_tables(a, &self.bitrev_n, &self.fwd_tw_n);
         }
 
         /// Inverse negacyclic NTT: slots to coefficients mod `Q_STREAM`.
         #[inline]
         fn inv(&self, a: &mut [u64]) {
             debug_assert_eq!(a.len(), self.n);
-            self.cyc(a, true);
+            Self::cyc_with_tables(a, &self.bitrev_n, &self.inv_tw_n);
             for (x, &(w, ws)) in a.iter_mut().zip(&self.inv_post) {
                 *x = mul_shoup(*x, w, ws);
             }
@@ -1146,7 +1585,7 @@ pub mod rlwe_pir {
         #[inline]
         fn dft2n(&self, v: &mut [u64]) {
             debug_assert_eq!(v.len(), 2 * self.n);
-            self.cyc(v, false);
+            Self::cyc_with_tables(v, &self.bitrev_2n, &self.fwd_tw_2n);
         }
 
         #[inline]
@@ -1407,8 +1846,9 @@ pub mod rlwe_pir {
                     let lo = bv & ((1 << 28) - 1);
                     let hi = bv >> 28;
                     for ((l, h), &d) in lo_acc.iter_mut().zip(hi_acc.iter_mut()).zip(row) {
-                        *l += lo * d as i64;
-                        *h += hi * d as i64;
+                        let di = d as i64;
+                        *l = l.wrapping_add(lo.wrapping_mul(di));
+                        *h = h.wrapping_add(hi.wrapping_mul(di));
                     }
                 }
                 lo_acc
@@ -1437,24 +1877,44 @@ pub mod rlwe_pir {
     /// mod `Q_STREAM` every `2^10 / ell` steps keeps the `u128` running sum below `2^127`.
     #[inline]
     fn unrolled_chain_slot(row: &[u64], kb_t: &[u64], r: usize, n: usize, m: usize, ell: usize) -> u64 {
-        let fold_every = ((1usize << 10) / ell.max(1)).max(1);
         let mask = 2 * n - 1;
-        let q = Q_STREAM as u128;
         let mut acc = 0u128;
-        let mut u = 2 * r + 1;
-        for k in 0..m {
+        let mut u = (r << 1) | 1;
+        if ell == 8 {
+            // Specialized Everyday80 fast path: unrolled 8-way MAC, power-of-two fold cadence,
+            // wrapping arithmetic, and division-free Proth `fold_u128_q` (256 * 8 = 2048 < 4096).
+            for (k, e) in row.chunks_exact(8).take(m).enumerate() {
+                let j = slot_of_odd(u);
+                let kb = &kb_t[j * 8..j * 8 + 8];
+                let s0 = (kb[0] as u128).wrapping_mul(e[0] as u128)
+                    .wrapping_add((kb[1] as u128).wrapping_mul(e[1] as u128))
+                    .wrapping_add((kb[2] as u128).wrapping_mul(e[2] as u128))
+                    .wrapping_add((kb[3] as u128).wrapping_mul(e[3] as u128));
+                let s1 = (kb[4] as u128).wrapping_mul(e[4] as u128)
+                    .wrapping_add((kb[5] as u128).wrapping_mul(e[5] as u128))
+                    .wrapping_add((kb[6] as u128).wrapping_mul(e[6] as u128))
+                    .wrapping_add((kb[7] as u128).wrapping_mul(e[7] as u128));
+                acc = acc.wrapping_add(s0).wrapping_add(s1);
+                if (k & 255) == 255 {
+                    acc = fold_u128_q(acc) as u128;
+                }
+                u = u.wrapping_mul(5) & mask;
+            }
+            return fold_u128_q(acc);
+        }
+        let fold_mask = ((1024usize / ell.max(1)).next_power_of_two() >> 1).max(1) - 1;
+        for (k, e) in row.chunks_exact(ell).take(m).enumerate() {
             let j = slot_of_odd(u);
             let kb = &kb_t[j * ell..(j + 1) * ell];
-            let e = &row[k * ell..(k + 1) * ell];
-            for l in 0..ell {
-                acc += kb[l] as u128 * e[l] as u128;
+            for (&kv, &ev) in kb.iter().zip(e.iter()) {
+                acc = acc.wrapping_add((kv as u128).wrapping_mul(ev as u128));
             }
-            if (k + 1) % fold_every == 0 {
-                acc %= q;
+            if (k & fold_mask) == fold_mask {
+                acc = fold_u128_q(acc) as u128;
             }
-            u = (u * 5) & mask;
+            u = u.wrapping_mul(5) & mask;
         }
-        (acc % q) as u64
+        fold_u128_q(acc)
     }
 
     /// Single-server `StreamReinsPIRe-PIR` server for one immutable frozen epoch board.
@@ -1560,27 +2020,31 @@ pub mod rlwe_pir {
                         let col = jb * n + i;
                         let mut acc = vec![0u64; n];
                         if col < n_cols {
+                            let mut wp = vec![0u64; n];
+                            let mut acc_u128 = vec![0u128; n];
                             for (b, ah) in a_hats.iter().enumerate() {
-                                let mut wp = vec![0u64; n];
-                                for c in 0..n {
-                                    let row = b * n + c;
-                                    if row >= board.n_slots() {
-                                        break;
-                                    }
-                                    let d = db_cols[row * n_cols + col] as i128;
-                                    if c == 0 {
-                                        wp[0] = res_q(d);
-                                    } else {
-                                        wp[n - c] = res_q(-d);
+                                wp.fill(0);
+                                let row_base = b * n;
+                                let lim = (board.n_slots() - row_base).min(n);
+                                if lim > 0 {
+                                    wp[0] = res_i64_small(db_cols[row_base * n_cols + col] as i64);
+                                    for c in 1..lim {
+                                        wp[n - c] = res_i64_small(-(db_cols[(row_base + c) * n_cols + col] as i64));
                                     }
                                 }
                                 ntt.fwd(&mut wp);
-                                for r in 0..n {
-                                    acc[r] = addq(acc[r], mulq(ah[r], wp[r]));
+                                for ((a_acc, &a_h), &w_v) in acc_u128.iter_mut().zip(ah.iter()).zip(wp.iter()) {
+                                    *a_acc = a_acc.wrapping_add((a_h as u128).wrapping_mul(w_v as u128));
+                                }
+                                if (b & 1023) == 1023 {
+                                    for a_acc in &mut acc_u128 {
+                                        *a_acc = fold_u128_q(*a_acc) as u128;
+                                    }
                                 }
                             }
-                            for v in &mut acc {
-                                *v = mulq(*v, n_inv);
+                            let (ni_w, ni_ws) = shoup(n_inv);
+                            for (out_v, &a_acc) in acc.iter_mut().zip(&acc_u128) {
+                                *out_v = mul_shoup(fold_u128_q(a_acc), ni_w, ni_ws);
                             }
                         }
                         acc
@@ -1689,24 +2153,26 @@ pub mod rlwe_pir {
         ) -> Vec<u64> {
             let (n, m, ell) = (p.n, p.chain_len(), p.ell);
             let mut c1 = vec![0u64; n];
+            let mut c1p = vec![0u64; n];
             let mut d_hats = vec![vec![0u64; n]; ell];
+            let mut acc_u128 = vec![0u128; n];
             let mut acc = vec![0u64; n];
             for k in (0..m).rev() {
-                let c1p = tau(5, &c1);
-                for (coeff_idx, &v) in c1p.iter().enumerate() {
-                    let digs = decompose(v, p.z_bits, ell);
-                    for l in 0..ell {
-                        d_hats[l][coeff_idx] = res_q(digs[l] as i128);
-                    }
+                tau5_into(&c1, &mut c1p);
+                decompose_poly_into_dhats(&c1p, p.z_bits, ell, &mut d_hats);
+                for dh in &mut d_hats {
+                    ntt.fwd(dh);
                 }
-                acc.fill(0);
+                acc_u128.fill(0);
                 for l in 0..ell {
-                    ntt.fwd(&mut d_hats[l]);
                     let ka = &ksk_a_hat[l];
                     let dh = &d_hats[l];
-                    for r in 0..n {
-                        acc[r] = addq(acc[r], mulq(ka[r], dh[r]));
+                    for ((a, &kv), &dv) in acc_u128.iter_mut().zip(ka.iter()).zip(dh.iter()) {
+                        *a = a.wrapping_add((kv as u128).wrapping_mul(dv as u128));
                     }
+                }
+                for (o, &a) in acc.iter_mut().zip(&acc_u128) {
+                    *o = fold_u128_q(a);
                 }
                 ntt.inv(&mut acc);
                 add_poly(&mut acc, &w_k[k]);
@@ -1726,35 +2192,47 @@ pub mod rlwe_pir {
             let (n, m, ell) = (p.n, p.chain_len(), p.ell);
             let mut c0 = vec![0u64; n];
             let mut c1 = vec![0u64; n];
+            let mut c1p = vec![0u64; n];
+            let mut moved = vec![0u64; n];
             let mut d_hats = vec![vec![0u64; n]; ell];
+            let mut acc1_u128 = vec![0u128; n];
+            let mut acc0_u128 = vec![0u128; n];
             let mut acc1 = vec![0u64; n];
             let mut acc0 = vec![0u64; n];
             for k in (0..m).rev() {
-                let c1p = tau(5, &c1);
-                for (coeff_idx, &v) in c1p.iter().enumerate() {
-                    let digs = decompose(v, p.z_bits, ell);
-                    for l in 0..ell {
-                        d_hats[l][coeff_idx] = res_q(digs[l] as i128);
-                    }
+                tau5_into(&c1, &mut c1p);
+                decompose_poly_into_dhats(&c1p, p.z_bits, ell, &mut d_hats);
+                for dh in &mut d_hats {
+                    ntt.fwd(dh);
                 }
-                acc1.fill(0);
-                acc0.fill(0);
+                acc1_u128.fill(0);
+                acc0_u128.fill(0);
                 for l in 0..ell {
-                    ntt.fwd(&mut d_hats[l]);
                     let ka = &ksk_a_hat[l];
                     let kb = &ksk_b_hat[l];
                     let dh = &d_hats[l];
-                    for r in 0..n {
-                        acc1[r] = addq(acc1[r], mulq(ka[r], dh[r]));
-                        acc0[r] = addq(acc0[r], mulq(kb[r], dh[r]));
+                    for (((a1, a0), (&kav, &kbv)), &dv) in acc1_u128
+                        .iter_mut()
+                        .zip(acc0_u128.iter_mut())
+                        .zip(ka.iter().zip(kb.iter()))
+                        .zip(dh.iter())
+                    {
+                        let dvu = dv as u128;
+                        *a1 = a1.wrapping_add((kav as u128).wrapping_mul(dvu));
+                        *a0 = a0.wrapping_add((kbv as u128).wrapping_mul(dvu));
                     }
                 }
-                ntt.inv(&mut acc1);
+                for (o, &a) in acc1.iter_mut().zip(&acc1_u128) {
+                    *o = fold_u128_q(a);
+                }
+                for (o, &a) in acc0.iter_mut().zip(&acc0_u128) {
+                    *o = fold_u128_q(a);
+                }
+                rayon::join(|| ntt.inv(&mut acc1), || ntt.inv(&mut acc0));
                 add_poly(&mut acc1, &w_k[k]);
                 c1.copy_from_slice(&acc1);
 
-                ntt.inv(&mut acc0);
-                let moved = tau(5, &c0);
+                tau5_into(&c0, &mut moved);
                 add_poly(&mut acc0, &moved);
                 c0.copy_from_slice(&acc0);
             }
@@ -1763,50 +2241,85 @@ pub mod rlwe_pir {
 
         /// Run the public `c1` Horner chain over `w_k`, returning its final value (the hint mask) and the
         /// `[r][k][l]` table of NTT-form gadget digits permuted onto the slot each step lands on.
+        ///
+        /// Buffers `SCATTER_BLK` Horner steps and flushes them into `table` in parallel across `r`
+        /// so each row write spans contiguous cache lines rather than 64 KiB set-aliased strides.
         fn precompute_chain(
             ntt: &Ntt58,
             p: &StreamParams,
             w_k: &[Vec<u64>],
             ksk_a_hat: &[Vec<u64>],
         ) -> (Vec<u64>, Vec<u64>) {
+            const SCATTER_BLK: usize = 16;
             let (n, m, ell) = (p.n, p.chain_len(), p.ell);
             let mask = 2 * n - 1;
             let mut pow5 = vec![1usize; m];
             for k in 1..m {
-                pow5[k] = (pow5[k - 1] * 5) & mask;
+                pow5[k] = pow5[k - 1].wrapping_mul(5) & mask;
             }
             let mut table = vec![0u64; n * m * ell];
             let mut c1 = vec![0u64; n];
-            let mut d_hats = vec![vec![0u64; n]; ell];
+            let mut c1p = vec![0u64; n];
+            let mut acc_u128 = vec![0u128; n];
             let mut acc = vec![0u64; n];
-            for k in (0..m).rev() {
-                let c1p = tau(5, &c1);
-                for (coeff_idx, &v) in c1p.iter().enumerate() {
-                    let digs = decompose(v, p.z_bits, ell);
-                    for l in 0..ell {
-                        d_hats[l][coeff_idx] = res_q(digs[l] as i128);
-                    }
+
+            let mut stage_dhats: Vec<Vec<Vec<u64>>> = (0..SCATTER_BLK)
+                .map(|_| vec![vec![0u64; n]; ell])
+                .collect();
+            let mut stage_ks: Vec<usize> = Vec::with_capacity(SCATTER_BLK);
+
+            let flush_stage = |table: &mut [u64], stage_ks: &[usize], stage_dhats: &[Vec<Vec<u64>>]| {
+                if stage_ks.is_empty() {
+                    return;
                 }
-                acc.fill(0);
+                let row_stride = m * ell;
+                table
+                    .par_chunks_exact_mut(row_stride)
+                    .enumerate()
+                    .for_each(|(r, row)| {
+                        let odd = (r << 1) | 1;
+                        // stage_ks are descending (k_hi down to k_lo); write ascending for sequential stores.
+                        for (s_idx, &k) in stage_ks.iter().enumerate().rev() {
+                            let j = slot_of_odd(odd.wrapping_mul(pow5[k]) & mask);
+                            let dst = &mut row[k * ell..(k + 1) * ell];
+                            let dhs = &stage_dhats[s_idx];
+                            for l in 0..ell {
+                                dst[l] = dhs[l][j];
+                            }
+                        }
+                    });
+            };
+
+            for k in (0..m).rev() {
+                let s_idx = stage_ks.len();
+                let d_hats = &mut stage_dhats[s_idx];
+                tau5_into(&c1, &mut c1p);
+                decompose_poly_into_dhats(&c1p, p.z_bits, ell, d_hats);
+                for dh in d_hats.iter_mut() {
+                    ntt.fwd(dh);
+                }
+                acc_u128.fill(0);
                 for l in 0..ell {
-                    ntt.fwd(&mut d_hats[l]);
                     let ka = &ksk_a_hat[l];
                     let dh = &d_hats[l];
-                    for r in 0..n {
-                        acc[r] = addq(acc[r], mulq(ka[r], dh[r]));
+                    for ((a, &kv), &dv) in acc_u128.iter_mut().zip(ka.iter()).zip(dh.iter()) {
+                        *a = a.wrapping_add((kv as u128).wrapping_mul(dv as u128));
                     }
                 }
-                for r in 0..n {
-                    let j = slot_of_odd(((2 * r + 1) * pow5[k]) & mask);
-                    let dst = &mut table[(r * m + k) * ell..(r * m + k + 1) * ell];
-                    for l in 0..ell {
-                        dst[l] = d_hats[l][j];
-                    }
+                for (o, &a) in acc.iter_mut().zip(&acc_u128) {
+                    *o = fold_u128_q(a);
                 }
                 ntt.inv(&mut acc);
                 add_poly(&mut acc, &w_k[k]);
                 c1.copy_from_slice(&acc);
+
+                stage_ks.push(k);
+                if stage_ks.len() == SCATTER_BLK {
+                    flush_stage(&mut table, &stage_ks, &stage_dhats);
+                    stage_ks.clear();
+                }
             }
+            flush_stage(&mut table, &stage_ks, &stage_dhats);
             (c1, table)
         }
 
@@ -2130,31 +2643,38 @@ pub mod rlwe_pir {
         n_slots: usize,
         slot_bytes: usize,
         polys_per_slot: usize,
-        db_ntt: Vec<Vec<u64>>,
+        /// Contiguous flat NTT-domain board polynomials: `[(slot * polys_per_slot + l) * n .. +n]`.
+        db_ntt: Vec<u64>,
         ntt: Arc<Ntt58>,
     }
 
-    fn expand_packed_a(a_seed: &[u8; 32], slot: usize, n: usize) -> Vec<u64> {
+    #[inline]
+    fn expand_packed_a_into(a_seed: &[u8; 32], slot: usize, out: &mut [u64], buf: &mut [u8]) {
+        let n = out.len();
+        debug_assert_eq!(buf.len(), 8 * n);
         let mut h = blake3::Hasher::new();
         h.update(b"DRAGONSBREATH/DEADDROP/PACKED-RLWE-A/v1");
         h.update(a_seed);
         h.update(&(slot as u64).to_le_bytes());
         let mut xof = h.finalize_xof();
-        let mut out = Vec::with_capacity(n);
-        // Read exactly as many 8-byte candidates as are still missing per `fill`, so BLAKE3 emits many
-        // XOF blocks per SIMD call. The candidate stream, and so the rejection-sampled output, is the
-        // same as reading one candidate at a time.
-        let mut buf = vec![0u8; 8 * n];
-        while out.len() < n {
-            let bytes = &mut buf[..8 * (n - out.len())];
+        let mut filled = 0usize;
+        while filled < n {
+            let bytes = &mut buf[..8 * (n - filled)];
             xof.fill(bytes);
             for c in bytes.chunks_exact(8) {
                 let v = u64::from_le_bytes(c.try_into().expect("8-byte chunk")) & STREAM_M58;
                 if v < Q_STREAM {
-                    out.push(v);
+                    out[filled] = v;
+                    filled += 1;
                 }
             }
         }
+    }
+
+    fn expand_packed_a(a_seed: &[u8; 32], slot: usize, n: usize) -> Vec<u64> {
+        let mut out = vec![0u64; n];
+        let mut buf = vec![0u8; 8 * n];
+        expand_packed_a_into(a_seed, slot, &mut out, &mut buf);
         out
     }
 
@@ -2180,14 +2700,15 @@ pub mod rlwe_pir {
             }
             let ntt = Ntt58::for_degree(n);
             let polys_per_slot = board.slot_bytes().div_ceil(2 * n);
-            let db_ntt: Vec<Vec<u64>> = (0..board.n_slots() * polys_per_slot)
-                .into_par_iter()
-                .map(|idx| {
+            let mut db_ntt = vec![0u64; board.n_slots() * polys_per_slot * n];
+            db_ntt
+                .par_chunks_exact_mut(n)
+                .enumerate()
+                .for_each(|(idx, poly)| {
                     let s_idx = idx / polys_per_slot;
                     let p_idx = idx % polys_per_slot;
                     let slot = board.slot(s_idx);
                     let base = p_idx * 2 * n;
-                    let mut poly = vec![0u64; n];
                     for k in 0..n {
                         let off = base + 2 * k;
                         if off < slot.len() {
@@ -2196,10 +2717,8 @@ pub mod rlwe_pir {
                             poly[k] = u16::from_le_bytes([lo, hi]) as u64;
                         }
                     }
-                    ntt.fwd(&mut poly);
-                    poly
-                })
-                .collect();
+                    ntt.fwd(poly);
+                });
             Ok(Self {
                 n,
                 n_slots: board.n_slots(),
@@ -2219,54 +2738,71 @@ pub mod rlwe_pir {
                     want: self.n_slots,
                 });
             }
-            let q_a: Vec<Vec<u64>> = (0..self.n_slots)
-                .into_par_iter()
-                .map(|j| expand_packed_a(&query.a_seed, j, self.n))
-                .collect();
-
-            // Each task owns a `PACKED_COEFF_CHUNK`-coefficient stripe of one output polynomial and streams
-            // all `M` slots through it, so a `4 KiB` board (one polynomial per slot) still uses every core.
-            // Products are `< 2^116`; reducing every `1024` slots keeps the `u128` sums below `2^127`.
-            const PACKED_COEFF_CHUNK: usize = 32;
+            // Stream slots in parallel row-blocks with ONE L2-resident `a_j` scratch buffer per task:
+            // eliminates the `256 MiB` `q_a` allocation and 1M strided TLB misses, keeping `db_ntt`
+            // and `query.b_ntt` 100% sequential with division-free `fold_u128_q` every 1024 slots.
             let n = self.n;
-            let chunks_per_poly = n.div_ceil(PACKED_COEFF_CHUNK);
-            let q = Q_STREAM as u128;
-            let stripes: Vec<(Vec<u64>, Vec<u64>)> = (0..self.polys_per_slot * chunks_per_poly)
+            let pps = self.polys_per_slot;
+            let total_coeffs = pps * n;
+            let n_blocks = rayon::current_num_threads().min(self.n_slots.div_ceil(64)).max(1);
+            let block_slots = self.n_slots.div_ceil(n_blocks);
+
+            let (acc_a_all, acc_b_all) = (0..self.n_slots.div_ceil(block_slots))
                 .into_par_iter()
-                .map(|task| {
-                    let (l, k0) = (task / chunks_per_poly, (task % chunks_per_poly) * PACKED_COEFF_CHUNK);
-                    let k1 = (k0 + PACKED_COEFF_CHUNK).min(n);
-                    let mut acc_a = [0u128; PACKED_COEFF_CHUNK];
-                    let mut acc_b = [0u128; PACKED_COEFF_CHUNK];
-                    for j in 0..self.n_slots {
-                        let d = &self.db_ntt[j * self.polys_per_slot + l][k0..k1];
-                        let qa = &q_a[j][k0..k1];
-                        let qb = &query.b_ntt[j][k0..k1];
-                        for k in 0..k1 - k0 {
-                            acc_a[k] += qa[k] as u128 * d[k] as u128;
-                            acc_b[k] += qb[k] as u128 * d[k] as u128;
+                .map(|blk| {
+                    let j0 = blk * block_slots;
+                    let j1 = (j0 + block_slots).min(self.n_slots);
+                    let mut qa = vec![0u64; n];
+                    let mut xof_buf = vec![0u8; 8 * n];
+                    let mut acc_a = vec![0u128; total_coeffs];
+                    let mut acc_b = vec![0u128; total_coeffs];
+                    for (step, j) in (j0..j1).enumerate() {
+                        expand_packed_a_into(&query.a_seed, j, &mut qa, &mut xof_buf);
+                        let qb = &query.b_ntt[j];
+                        for l in 0..pps {
+                            let d_off = (j * pps + l) * n;
+                            let d = &self.db_ntt[d_off..d_off + n];
+                            let aa = &mut acc_a[l * n..(l + 1) * n];
+                            let ab = &mut acc_b[l * n..(l + 1) * n];
+                            for (((a_slot, b_slot), &dv), (&qav, &qbv)) in aa
+                                .iter_mut()
+                                .zip(ab.iter_mut())
+                                .zip(d.iter())
+                                .zip(qa.iter().zip(qb.iter()))
+                            {
+                                let dvu = dv as u128;
+                                *a_slot = a_slot.wrapping_add((qav as u128).wrapping_mul(dvu));
+                                *b_slot = b_slot.wrapping_add((qbv as u128).wrapping_mul(dvu));
+                            }
                         }
-                        if (j & 1023) == 1023 {
-                            for k in 0..k1 - k0 {
-                                acc_a[k] %= q;
-                                acc_b[k] %= q;
+                        if (step & 1023) == 1023 {
+                            for v in &mut acc_a {
+                                *v = fold_u128_q(*v) as u128;
+                            }
+                            for v in &mut acc_b {
+                                *v = fold_u128_q(*v) as u128;
                             }
                         }
                     }
-                    (
-                        acc_a[..k1 - k0].iter().map(|&v| (v % q) as u64).collect(),
-                        acc_b[..k1 - k0].iter().map(|&v| (v % q) as u64).collect(),
-                    )
+                    let a_red: Vec<u64> = acc_a.into_iter().map(fold_u128_q).collect();
+                    let b_red: Vec<u64> = acc_b.into_iter().map(fold_u128_q).collect();
+                    (a_red, b_red)
                 })
-                .collect();
-            let (mut a_out, mut b_out): (Vec<Vec<u64>>, Vec<Vec<u64>>) = stripes
-                .chunks(chunks_per_poly)
-                .map(|poly| {
-                    let a: Vec<u64> = poly.iter().flat_map(|(sa, _)| sa.iter().copied()).collect();
-                    let b: Vec<u64> = poly.iter().flat_map(|(_, sb)| sb.iter().copied()).collect();
-                    (a, b)
-                })
-                .unzip();
+                .reduce(
+                    || (vec![0u64; total_coeffs], vec![0u64; total_coeffs]),
+                    |(mut aa, mut ab), (pa, pb)| {
+                        for (x, y) in aa.iter_mut().zip(pa) {
+                            *x = addq(*x, y);
+                        }
+                        for (x, y) in ab.iter_mut().zip(pb) {
+                            *x = addq(*x, y);
+                        }
+                        (aa, ab)
+                    },
+                );
+
+            let mut a_out: Vec<Vec<u64>> = acc_a_all.chunks_exact(n).map(|c| c.to_vec()).collect();
+            let mut b_out: Vec<Vec<u64>> = acc_b_all.chunks_exact(n).map(|c| c.to_vec()).collect();
             a_out.par_iter_mut().chain(b_out.par_iter_mut()).for_each(|v| self.ntt.inv(v));
 
             Ok(PackedRlweAnswer { a_out, b_out })
@@ -2342,11 +2878,24 @@ pub mod rlwe_pir {
             state: &PackedRlweQueryState,
             ans: &PackedRlweAnswer,
         ) -> Result<Vec<u8>, DeadDropError> {
+            if state.s_ntt.len() != self.n {
+                return Err(DeadDropError::BadParams("Packed-RLWE state length mismatch"));
+            }
             if ans.a_out.len() != self.polys_per_slot || ans.b_out.len() != self.polys_per_slot {
                 return Err(DeadDropError::QueryLength {
                     have: ans.a_out.len(),
                     want: self.polys_per_slot,
                 });
+            }
+            for l in 0..self.polys_per_slot {
+                if ans.a_out[l].len() != self.n || ans.b_out[l].len() != self.n {
+                    return Err(DeadDropError::BadParams("Packed-RLWE answer polynomial length mismatch"));
+                }
+                if ans.a_out[l].iter().any(|&v| v >= Q_STREAM)
+                    || ans.b_out[l].iter().any(|&v| v >= Q_STREAM)
+                {
+                    return Err(DeadDropError::BadParams("non-canonical residue in Packed-RLWE answer"));
+                }
             }
             let delta = Q_STREAM >> 16;
             let mut out = vec![0u8; self.slot_bytes];
@@ -2412,7 +2961,7 @@ pub mod rlwe_pir {
                 let c1p = tau(5, &c1);
                 let mut d_hats = vec![vec![0u64; n]; p.ell];
                 for (i, &v) in c1p.iter().enumerate() {
-                    for (l, d) in decompose(v, p.z_bits, p.ell).into_iter().enumerate() {
+                    for (l, d) in dark_pouw::stream_reinspire::decompose(v, p.z_bits, p.ell).into_iter().enumerate() {
                         d_hats[l][i] = res_q(d as i128);
                     }
                 }
@@ -2558,6 +3107,71 @@ pub mod rlwe_pir {
 
             let recovered = open_slot(&cli.recover(&state, &ans_zero).unwrap(), &posted[target].1).unwrap();
             assert_eq!(recovered, posted[target].0);
+        }
+
+        #[test]
+        fn fold_u128_q_and_decompose_match_reference_on_extremes() {
+            let mut x = Xof::new(&[b"fold-u128-q-check"]);
+            let edges: Vec<u128> = vec![
+                0,
+                1,
+                Q_STREAM as u128 - 1,
+                Q_STREAM as u128,
+                Q_STREAM as u128 + 1,
+                (1u128 << 58) - 1,
+                1u128 << 58,
+                (Q_STREAM as u128 - 1) * (Q_STREAM as u128 - 1),
+                u128::MAX - 1,
+                u128::MAX,
+            ];
+            for v in edges {
+                assert_eq!(fold_u128_q(v), (v % Q_STREAM as u128) as u64, "edge {v}");
+            }
+            for _ in 0..4096 {
+                let hi = x.u64() as u128;
+                let lo = x.u64() as u128;
+                let v = (hi << 64) | lo;
+                assert_eq!(fold_u128_q(v), (v % Q_STREAM as u128) as u64);
+            }
+            let p = StreamReinsPireProfile::Everyday80.params();
+            let poly: Vec<u64> = (0..64)
+                .map(|i| match i {
+                    0 => 0,
+                    1 => 1,
+                    2 => Q_STREAM - 1,
+                    3 => Q_STREAM / 2,
+                    4 => Q_STREAM / 2 + 1,
+                    _ => x.below(Q_STREAM),
+                })
+                .collect();
+            let mut d_hats = vec![vec![0u64; poly.len()]; p.ell];
+            decompose_poly_into_dhats(&poly, p.z_bits, p.ell, &mut d_hats);
+            for (i, &v) in poly.iter().enumerate() {
+                let want = dark_pouw::stream_reinspire::decompose(v, p.z_bits, p.ell);
+                for l in 0..p.ell {
+                    assert_eq!(d_hats[l][i], res_q(want[l] as i128), "idx={i} l={l}");
+                }
+            }
+        }
+
+        #[test]
+        fn packed_rlwe_recover_rejects_malformed_and_non_canonical_answers() {
+            let cli = PackedRlwePirClient::new(8, 64, 16).unwrap();
+            let mut rng = Xof::new(&[b"packed-recover-malformed"]);
+            let (_q, st) = cli.query(3, &mut rng).unwrap();
+            let pps = cli.polys_per_slot;
+
+            let short = PackedRlweAnswer {
+                a_out: vec![vec![0u64; 15]; pps],
+                b_out: vec![vec![0u64; 16]; pps],
+            };
+            assert!(cli.recover(&st, &short).is_err());
+
+            let non_canon = PackedRlweAnswer {
+                a_out: vec![vec![Q_STREAM; 16]; pps],
+                b_out: vec![vec![0u64; 16]; pps],
+            };
+            assert!(cli.recover(&st, &non_canon).is_err());
         }
     }
 }

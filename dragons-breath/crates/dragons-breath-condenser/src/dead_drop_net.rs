@@ -179,9 +179,14 @@ pub struct Replica {
     snapshot: Mutex<Option<Arc<Snapshot>>>,
     /// Immutable frozen-epoch `StreamReinsPIRe-PIR` servers keyed by epoch (built at most once!).
     rlwe_frozen: Mutex<BTreeMap<u64, Arc<CachedRlwe>>>,
+    /// Serializes cold-miss frozen RLWE precomputation so concurrent `/hint-rlwe` or `/pir-rlwe`
+    /// requests never stampede and build duplicate 256 MiB servers simultaneously.
+    rlwe_frozen_build: Mutex<()>,
     /// Active-epoch `StreamReinsPIRe-PIR` fallback (only when a client queries before rollover).
     rlwe_active: Mutex<Option<(u64, Arc<CachedRlwe>)>>,
     rlwe_params: StreamParams,
+    /// Cap on precomputed unrolled NTT blocks per `StreamReinsPirePirServer` (`usize::MAX` = all).
+    rlwe_max_precomputed_blocks: usize,
     /// Every PIR query as received: `kind` (1 XOR, 2 LWE, 3 DPF, 4 RLWE), `u32` length, bytes.
     query_log: Option<Mutex<File>>,
 }
@@ -216,10 +221,18 @@ impl Replica {
             manager: Mutex::new(EpochBoardManager::new(board)),
             snapshot: Mutex::new(None),
             rlwe_frozen: Mutex::new(BTreeMap::new()),
+            rlwe_frozen_build: Mutex::new(()),
             rlwe_active: Mutex::new(None),
             rlwe_params,
+            rlwe_max_precomputed_blocks: usize::MAX,
             query_log: query_log.map(Mutex::new),
         }
+    }
+
+    /// Cap the number of precomputed unrolled NTT blocks (`256 MiB`/block at `n=2048`) per epoch.
+    pub fn with_max_precomputed_blocks(mut self, max_precomputed_blocks: usize) -> Self {
+        self.rlwe_max_precomputed_blocks = max_precomputed_blocks;
+        self
     }
 
     /// Post directly into the active open epoch `E` (never touches frozen epochs).
@@ -302,9 +315,22 @@ impl Replica {
                     return Ok(entry.clone());
                 }
             }
+            // Serialize cold-miss builds and double-check cache so concurrent requests do not stampede.
+            let _build_guard = lock_board(&self.rlwe_frozen_build)?;
+            {
+                let cache = lock_board(&self.rlwe_frozen)?;
+                if let Some(entry) = cache.get(&target_epoch) {
+                    return Ok(entry.clone());
+                }
+            }
             let b = frozen.board();
             let seed = stream_pir_seed(b.epoch(), b.n_slots(), b.slot_bytes());
-            let (srv, hint) = StreamReinsPirePirServer::new(b, seed, self.rlwe_params)?;
+            let (srv, hint) = StreamReinsPirePirServer::new_with_max_precomputed_blocks(
+                b,
+                seed,
+                self.rlwe_params,
+                self.rlwe_max_precomputed_blocks,
+            )?;
             let entry = Arc::new(CachedRlwe {
                 filled: b.filled(),
                 server: Arc::new(srv),
@@ -332,7 +358,12 @@ impl Replica {
             }
         }
         let seed = stream_pir_seed(b.epoch(), b.n_slots(), b.slot_bytes());
-        let (srv, hint) = StreamReinsPirePirServer::new(&b, seed, self.rlwe_params)?;
+        let (srv, hint) = StreamReinsPirePirServer::new_with_max_precomputed_blocks(
+            &b,
+            seed,
+            self.rlwe_params,
+            self.rlwe_max_precomputed_blocks,
+        )?;
         let entry = Arc::new(CachedRlwe {
             filled: b.filled(),
             server: Arc::new(srv),
