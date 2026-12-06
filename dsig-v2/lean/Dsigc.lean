@@ -4,7 +4,6 @@ import Dsig.Hypergraph.OpticSound
 import Dsig.Hypergraph.TrainingStep
 import Dsig.Hypergraph.ChainStep
 import Dsig.Hypergraph.ModelEmit
-import Dsig.CondenserCircuit
 import Dsig.Hypergraph.DcborFast
 import Dsig.Compiler.Coeffects
 import Dsig.Compiler.WRegion
@@ -31,7 +30,6 @@ certificates, and emitted Pancake programs dynamically using the formally verifi
 - `dsigc chain-link`      : `[hg, n_params, eta]` -> `link_hg`
 - `dsigc compile-cert`    : `[kind, spec]` -> `[descriptor_bytes, manifest, pin_hex]`
 - `dsigc compile-model`   : model spec -> `hg`
-- `dsigc condenser-step`  : `[kind, width, table, rescale, bias, output_scale]` -> fraud `hg`
 - `dsigc check-coeffects` : `[0, hg, input_grades, budget]` | `[1, region, input_grades, budget]` -> `[grades...]`
 - `dsigc eval-pan`        : `[prog, entry, flat_inputs]` -> `[flat_outputs...]`
 - `dsigc serve`           : persistent stdio server: 4-byte LE length-prefixed `[cmd_tag, payload_cbor]`
@@ -1045,16 +1043,6 @@ private def cmdEvalWRegion (req : Cbor) : Except String Cbor := do
     pure (.array [.array outWs, .array extAng, .uint st'.ramTrace.length, .uint st'.shoutTrace.length])
   | none => throw "eval-wregion: WRegion evaluation trapped or guard rejected"
 
-private def cmdCondenserStep (req : Cbor) : Except String Cbor := do
-  let .array [.uint kind, .uint width, .array tableC, .uint rescaleC, .uint biasC, .uint outputScaleC] := req
-    | throw "condenser-step: expected [kind, width, table, rescale, bias, output_scale]"
-  let some table := tableC.mapM decodeFp | throw "condenser-step: invalid table element"
-  let some rescale := decodeFp (.uint rescaleC) | throw "condenser-step: invalid rescale"
-  let some bias := decodeFp (.uint biasC) | throw "condenser-step: invalid bias"
-  let some outputScale := decodeFp (.uint outputScaleC) | throw "condenser-step: invalid output scale"
-  let hg ← Dsig.CondenserCircuit.condenserHg kind width table rescale bias outputScale
-  pure (encodeHg hg)
-
 /-! ## Dispatch & Framing -/
 
 private def handleCmd (store : Std.HashMap Nat CatenaProg) (cmdTag : UInt8) (payload : ByteArray) :
@@ -1073,7 +1061,6 @@ private def handleCmd (store : Std.HashMap Nat CatenaProg) (cmdTag : UInt8) (pay
     | 11 => cmdLowerCatenaWRegion store req
     | 12 => cmdEvalCatena store req
     | 13 => cmdEvalWRegion req
-    | 14 => cmdCondenserStep req
     | t => throw s!"unknown command tag {t}"
   pure (encFast resp)
 
@@ -1190,7 +1177,6 @@ def main (args : List String) : IO UInt32 := do
   | ["lower-catena-wregion"] => Dsigc.runOne 11
   | ["eval-catena"] => Dsigc.runOne 12
   | ["eval-wregion"] => Dsigc.runOne 13
-  | ["condenser-step"] => Dsigc.runOne 14
   | _ =>
-    IO.eprintln "usage: dsigc <serve|lower-region|to-optic|training-step|chain-link|compile-cert|compile-model|condenser-step|check-coeffects|eval-pan|lower-catena-region|lower-catena-wregion|eval-catena|eval-wregion>"
+    IO.eprintln "usage: dsigc <serve|lower-region|to-optic|training-step|chain-link|compile-cert|compile-model|check-coeffects|eval-pan|lower-catena-region|lower-catena-wregion|eval-catena|eval-wregion>"
     return 2

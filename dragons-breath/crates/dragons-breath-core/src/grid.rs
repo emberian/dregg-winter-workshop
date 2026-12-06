@@ -8,10 +8,12 @@
 //! the clear `X W`.
 
 use crate::column_fountain::{
-    query_context, task_point, Blame, ColumnFountain, FountainError, SignedResponse, SlashCert,
+    query_context, strip_digest, task_point, Blame, ColumnFountain, FountainError, SignedResponse,
+    SlashCert, StripSparkHint,
 };
 use crate::field::{Mat, P};
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Debug;
 use ed25519_dalek::VerifyingKey;
@@ -32,12 +34,24 @@ pub trait RowCode {
 pub trait StripDevice {
     fn answer(&mut self, task: u32, context: [u8; 32], query: &Mat) -> Option<SignedResponse>;
 
+    /// Ask a specific disjoint cluster `tasks` for `query` and return every answer that came back.
+    fn answer_subset(
+        &mut self,
+        tasks: &[u32],
+        context: [u8; 32],
+        query: &Mat,
+        quorum: usize,
+    ) -> Vec<SignedResponse> {
+        let _ = quorum;
+        tasks.iter().filter_map(|&task| self.answer(task, context, query)).collect()
+    }
+
     /// Ask tasks `0..n` for the same query and return every answer that came back. `quorum` is the
     /// number of answers the caller needs to decode; a networked fleet may stop waiting for
     /// stragglers once it has that many. The default asks one task after another.
     fn answer_all(&mut self, n: u32, context: [u8; 32], query: &Mat, quorum: usize) -> Vec<SignedResponse> {
-        let _ = quorum;
-        (0..n).filter_map(|task| self.answer(task, context, query)).collect()
+        let tasks: Vec<u32> = (0..n).collect();
+        self.answer_subset(&tasks, context, query, quorum)
     }
 }
 
@@ -70,6 +84,15 @@ impl StripDevice for alloc::boxed::Box<dyn StripDevice> {
     fn answer(&mut self, task: u32, context: [u8; 32], query: &Mat) -> Option<SignedResponse> {
         (**self).answer(task, context, query)
     }
+    fn answer_subset(
+        &mut self,
+        tasks: &[u32],
+        context: [u8; 32],
+        query: &Mat,
+        quorum: usize,
+    ) -> Vec<SignedResponse> {
+        (**self).answer_subset(tasks, context, query, quorum)
+    }
     fn answer_all(&mut self, n: u32, context: [u8; 32], query: &Mat, quorum: usize) -> Vec<SignedResponse> {
         (**self).answer_all(n, context, query, quorum)
     }
@@ -78,6 +101,8 @@ impl StripDevice for alloc::boxed::Box<dyn StripDevice> {
 #[derive(Debug)]
 pub enum GridError<E: Debug> {
     Shape,
+    /// Disjoint cluster routing refused to send `per_cluster > limit` droplets of one ramp polynomial to a worker.
+    PrivacyBudgetExceeded { per_cluster: usize, limit: usize },
     Ignite(E),
 }
 
@@ -131,13 +156,22 @@ pub struct GridOutcome {
     pub stats: GridStats,
 }
 
-/// Row droplets times `strips` coded output-column strips on `n` tasks, tolerating `e` wrong
-/// answers per output position.
+/// Row droplets times `strips` coded output-column strips across disjoint worker clusters.
 pub struct Grid2D {
     pub fountain: ColumnFountain,
     pub n: usize,
     pub e: usize,
     pub workers: BTreeMap<u32, VerifyingKey>,
+    /// Disjoint worker clusters `C_0 .. C_{M-1}`: droplet `idx` routes strictly to `clusters[idx % M]`.
+    pub clusters: Vec<Vec<u32>>,
+    /// Hard cap on droplets of a single ramp polynomial sent to any one cluster (`0` = unguarded test code).
+    pub max_droplets_per_cluster: usize,
+    /// Client-private strip spark hint (`W_s * bank`) for post-commitment 2-`gamma` Freivalds verification.
+    pub spark: Option<StripSparkHint>,
+    /// Expected `strip_digest` per worker task (enforced on incoming responses when populated).
+    pub strip_digests: BTreeMap<u32, [u8; 32]>,
+    /// Optional public weight matrix enabling live `SlashCert::verify_against_strip` checks on blame emission.
+    blame_weight: Option<Mat>,
 }
 
 impl Grid2D {
@@ -150,18 +184,119 @@ impl Grid2D {
         if n < fountain.strips + 2 * e || n as u64 >= P as u64 - 1 {
             return Err(FountainError::Shape);
         }
-        Ok(Grid2D { fountain, n, e, workers })
+        Ok(Grid2D {
+            fountain,
+            n,
+            e,
+            workers,
+            clusters: vec![(0..n as u32).collect()],
+            max_droplets_per_cluster: 0,
+            spark: None,
+            strip_digests: BTreeMap::new(),
+            blame_weight: None,
+        })
     }
 
-    /// Keep only well-formed, correctly signed, non-duplicate answers.
-    fn accept(&self, context: [u8; 32], rows: usize, answers: Vec<SignedResponse>) -> Vec<SignedResponse> {
+    /// Construct a disjoint-cluster `Grid2D` backed by `SRPM3 Remark 2` post-commitment 2-`gamma`
+    /// Freivalds blame and enforcing `<= max_droplets_per_cluster` droplets per worker.
+    pub fn new_clustered(
+        fountain: ColumnFountain,
+        clusters: Vec<Vec<u32>>,
+        e: usize,
+        max_droplets_per_cluster: usize,
+        spark: StripSparkHint,
+        workers: BTreeMap<u32, VerifyingKey>,
+    ) -> Result<Grid2D, FountainError> {
+        if clusters.is_empty()
+            || spark.k != fountain.k
+            || spark.strips != fountain.strips
+            || spark.width != fountain.width()
+        {
+            return Err(FountainError::Shape);
+        }
+        let mut seen = BTreeSet::new();
+        let mut max_task = 0u32;
+        for cl in &clusters {
+            if cl.len() < fountain.strips {
+                return Err(FountainError::Shape);
+            }
+            for &t in cl {
+                if t >= P - 1 || !seen.insert(t) {
+                    return Err(FountainError::Shape);
+                }
+                max_task = max_task.max(t + 1);
+            }
+        }
+        let n = seen.len().max(max_task as usize);
+        Ok(Grid2D {
+            fountain,
+            n,
+            e,
+            workers,
+            clusters,
+            max_droplets_per_cluster,
+            spark: Some(spark),
+            strip_digests: BTreeMap::new(),
+            blame_weight: None,
+        })
+    }
+
+    /// Attach the public weight `w` and expected per-task `strip_digests` so every incoming answer
+    /// binds to its exact strip digest and every emitted [`SlashCert`] is verified live via
+    /// [`SlashCert::verify_against_strip`].
+    pub fn with_strip_verification(
+        mut self,
+        w: Mat,
+        strip_digests: BTreeMap<u32, [u8; 32]>,
+    ) -> Self {
+        self.blame_weight = Some(w);
+        self.strip_digests = strip_digests;
+        self
+    }
+
+    /// Partition `0..n` into `num_clusters` interleaved disjoint worker clusters.
+    pub fn partition_disjoint_clusters(n: usize, num_clusters: usize) -> Vec<Vec<u32>> {
+        assert!(num_clusters >= 1 && n >= num_clusters);
+        (0..num_clusters)
+            .map(|c| (0..n as u32).filter(|&t| (t as usize) % num_clusters == c).collect())
+            .collect()
+    }
+
+    /// Exact droplet IDs routed to each worker `task` when `ids` are dispatched through `self.clusters`.
+    pub fn worker_droplet_views(&self, ids: &[u64]) -> BTreeMap<u32, Vec<u64>> {
+        let mut views: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
+        for cl in &self.clusters {
+            for &t in cl {
+                views.entry(t).or_default();
+            }
+        }
+        for (idx, &id) in ids.iter().enumerate() {
+            let cl = &self.clusters[idx % self.clusters.len()];
+            for &t in cl {
+                views.entry(t).or_default().push(id);
+            }
+        }
+        views
+    }
+
+    /// Keep only well-formed, correctly signed, non-duplicate answers from `allowed` tasks.
+    fn accept(
+        &self,
+        context: [u8; 32],
+        rows: usize,
+        allowed: Option<&BTreeSet<u32>>,
+        answers: Vec<SignedResponse>,
+    ) -> Vec<SignedResponse> {
         let width = self.fountain.width();
         let mut seen = BTreeSet::new();
         answers
             .into_iter()
             .filter(|a| {
                 (a.task as usize) < self.n
+                    && allowed.is_none_or(|set| set.contains(&a.task))
                     && a.context == context
+                    && (self.strip_digests.is_empty()
+                        || self.strip_digests.get(&a.task) == Some(&a.strip_digest))
                     && (a.rows as usize, a.cols as usize) == (rows, width)
                     && a.values.len() == rows * width
                     && a.values.iter().all(|&v| v < P)
@@ -178,26 +313,45 @@ impl Grid2D {
         query: &Mat,
         answers: Vec<SignedResponse>,
     ) -> Result<(Mat, DropletOutcome), FountainError> {
+        self.decode_droplet_with_entropy(id, query, None, &[0u8; 32], answers)
+    }
+
+    fn decode_droplet_with_entropy(
+        &self,
+        id: u64,
+        query: &Mat,
+        allowed: Option<&BTreeSet<u32>>,
+        post_commit_entropy: &[u8; 32],
+        answers: Vec<SignedResponse>,
+    ) -> Result<(Mat, DropletOutcome), FountainError> {
         let context = query_context(id, query);
-        let answers = self.accept(context, query.r, answers);
-        let tasks: Vec<u32> = answers.iter().map(|a| a.task).collect();
-        let mats: Vec<Mat> = answers.iter().map(SignedResponse::to_mat).collect();
-        let refs: Vec<&Mat> = mats.iter().collect();
-        let dec = self.fountain.decode(&tasks, &refs, self.e)?;
-        let certs = dec
-            .bad
-            .iter()
-            .map(|b| {
-                SlashCert::new(
-                    self.fountain.strips,
-                    self.e,
-                    context,
-                    b.flat,
-                    b.task,
-                    answers.clone(),
-                )
-            })
-            .collect();
+        let answers = self.accept(context, query.r, allowed, answers);
+        let dec = if let Some(spark) = &self.spark {
+            self.fountain
+                .decode_postcommit_freivalds(query, spark, &context, post_commit_entropy, &answers)?
+        } else {
+            let tasks: Vec<u32> = answers.iter().map(|a| a.task).collect();
+            let mats: Vec<Mat> = answers.iter().map(SignedResponse::to_mat).collect();
+            let refs: Vec<&Mat> = mats.iter().collect();
+            self.fountain.decode(&tasks, &refs, self.e)?
+        };
+        let mut certs = Vec::with_capacity(dec.bad.len());
+        for b in &dec.bad {
+            let cert = SlashCert::new(
+                self.fountain.strips,
+                self.e,
+                context,
+                b.flat,
+                b.task,
+                answers.clone(),
+            );
+            if let Some(w) = &self.blame_weight {
+                let strip = self.fountain.strip_for(w, b.task);
+                cert.verify_against_strip(id, query, &strip, &self.workers)
+                    .map_err(|_| FountainError::InvalidBlame)?;
+            }
+            certs.push(cert);
+        }
         let outcome = DropletOutcome { id, answered: answers.len(), bad: dec.bad, certs };
         Ok((dec.product, outcome))
     }
@@ -209,6 +363,27 @@ impl Grid2D {
         ids: &[u64],
         devices: &mut D,
     ) -> Result<GridOutcome, GridError<R::Error>> {
+        self.run_with_entropy(code, ids, devices, &[0u8; 32])
+    }
+
+    /// Run the pipeline mixing fresh post-collection entropy into post-commitment 2-`gamma` challenges.
+    pub fn run_with_entropy<R: RowCode, D: StripDevice>(
+        &self,
+        code: &mut R,
+        ids: &[u64],
+        devices: &mut D,
+        post_commit_entropy: &[u8; 32],
+    ) -> Result<GridOutcome, GridError<R::Error>> {
+        if self.max_droplets_per_cluster > 0 && !ids.is_empty() {
+            let per_cluster = ids.len().div_ceil(self.clusters.len());
+            if per_cluster > self.max_droplets_per_cluster {
+                return Err(GridError::PrivacyBudgetExceeded {
+                    per_cluster,
+                    limit: self.max_droplets_per_cluster,
+                });
+            }
+        }
+
         let mut stats = GridStats {
             device_weight_bytes: self.fountain.strip_bytes(),
             ..GridStats::default()
@@ -216,21 +391,35 @@ impl Grid2D {
         let mut good: Vec<(u64, Mat)> = Vec::new();
         let mut droplets = Vec::new();
         let mut failed = Vec::new();
-        for &id in ids {
+        for (idx, &id) in ids.iter().enumerate() {
             let query = code.droplet(id);
             if query.c != self.fountain.k {
                 return Err(GridError::Shape);
             }
             let context = query_context(id, &query);
-            debug_assert!((0..self.n as u32).all(|t| task_point(t) == t + 1));
-            stats.upload_bytes += 4 * query.d.len() * self.n;
-            let answers = devices.answer_all(self.n as u32, context, &query, self.fountain.strips + 2 * self.e);
+            let cluster = &self.clusters[idx % self.clusters.len()];
+            debug_assert!(cluster.iter().all(|&t| task_point(t) == t + 1));
+            stats.upload_bytes += 4 * query.d.len() * cluster.len();
+            let quorum = if self.spark.is_some() {
+                self.fountain.strips.min(cluster.len())
+            } else {
+                self.fountain.strips + 2 * self.e
+            };
+            let answers = devices.answer_subset(cluster, context, &query, quorum);
             for a in &answers {
                 stats.return_bytes += a.bytes();
                 stats.return_value_bytes += 4 * a.values.len();
             }
             stats.clear_response_bytes += 4 * query.r * self.fountain.n_cols;
-            match self.decode_droplet(id, &query, answers) {
+            let allowed: BTreeSet<u32> = cluster.iter().copied().collect();
+            let mut drop_ent = [0u8; 32];
+            let mut h = blake3::Hasher::new();
+            h.update(b"dragons-breath/grid-droplet-postcommit/v1");
+            h.update(post_commit_entropy);
+            h.update(&id.to_le_bytes());
+            drop_ent.copy_from_slice(h.finalize().as_bytes());
+
+            match self.decode_droplet_with_entropy(id, &query, Some(&allowed), &drop_ent, answers) {
                 Err(e) => failed.push((id, DropletFailure::Decode(e))),
                 Ok((response, outcome)) => {
                     if code.spark_check(id, &response) {
@@ -263,16 +452,18 @@ impl RowCode for crate::spray::Sprayer<'_> {
     }
 }
 
-/// A simulated fleet of strip devices: each holds one coded strip and a signing key. Per distinct query
-/// exactly `silent` devices stay silent (stragglers); devices in `byzantine` add noise to every answer
-/// they sign. Deterministic from the seed parts.
+/// A simulated fleet of strip devices: each holds one coded strip and a signing key. Per queried
+/// subset, a proportional number of devices stay silent (stragglers); devices in `byzantine` add
+/// noise to every answer they sign. Deterministic from the seed parts.
 pub struct SimFleet {
     strips: alloc::vec::Vec<Mat>,
+    strip_digests: alloc::vec::Vec<[u8; 32]>,
     keys: alloc::vec::Vec<ed25519_dalek::SigningKey>,
     byzantine: BTreeSet<u32>,
     silent: usize,
     rng: crate::field::Xof,
     silent_for: BTreeMap<[u8; 32], BTreeSet<u32>>,
+    recent_silent: BTreeSet<u32>,
 }
 
 impl SimFleet {
@@ -284,11 +475,29 @@ impl SimFleet {
         seed: &[&[u8]],
     ) -> SimFleet {
         assert_eq!(strips.len(), keys.len());
-        SimFleet { strips, keys, byzantine, silent, rng: crate::field::Xof::new(seed), silent_for: BTreeMap::new() }
+        let strip_digests = strips.iter().map(strip_digest).collect();
+        SimFleet {
+            strips,
+            strip_digests,
+            keys,
+            byzantine,
+            silent,
+            rng: crate::field::Xof::new(seed),
+            silent_for: BTreeMap::new(),
+            recent_silent: BTreeSet::new(),
+        }
     }
-    /// Devices that stayed silent for the most recent query.
+    /// Clear accumulated silent-device tracking before a new projection batch.
+    pub fn clear_recent_silent(&mut self) {
+        self.recent_silent.clear();
+    }
+    /// Devices that stayed silent across the most recent projection batch.
     pub fn last_silent(&self) -> BTreeSet<u32> {
-        self.silent_for.values().next().cloned().unwrap_or_default()
+        if !self.recent_silent.is_empty() {
+            self.recent_silent.clone()
+        } else {
+            self.silent_for.values().next().cloned().unwrap_or_default()
+        }
     }
     pub fn is_byzantine(&self, task: u32) -> bool {
         self.byzantine.contains(&task)
@@ -304,7 +513,9 @@ impl StripDevice for SimFleet {
                 order.swap(i, self.rng.below(i as u64 + 1) as usize);
             }
             self.silent_for.clear();
-            self.silent_for.insert(context, order[..self.silent.min(n)].iter().copied().collect());
+            let chosen: BTreeSet<u32> = order[..self.silent.min(n)].iter().copied().collect();
+            self.recent_silent.extend(&chosen);
+            self.silent_for.insert(context, chosen);
         }
         if self.silent_for[&context].contains(&task) {
             return None;
@@ -315,6 +526,50 @@ impl StripDevice for SimFleet {
                 *v = crate::field::fadd(*v, self.rng.m31_nonzero());
             }
         }
-        Some(SignedResponse::sign(task, context, &a, &self.keys[task as usize]))
+        Some(SignedResponse::sign(
+            task,
+            context,
+            self.strip_digests[task as usize],
+            &a,
+            &self.keys[task as usize],
+        ))
+    }
+
+    fn answer_subset(
+        &mut self,
+        tasks: &[u32],
+        context: [u8; 32],
+        query: &Mat,
+        _quorum: usize,
+    ) -> Vec<SignedResponse> {
+        let total = self.strips.len().max(1);
+        let cut = (self.silent * tasks.len()) / total;
+        let mut order = tasks.to_vec();
+        for i in (1..order.len()).rev() {
+            order.swap(i, self.rng.below(i as u64 + 1) as usize);
+        }
+        let silent_set: BTreeSet<u32> = order[..cut.min(order.len())].iter().copied().collect();
+        self.recent_silent.extend(&silent_set);
+        tasks
+            .iter()
+            .filter_map(|&task| {
+                if silent_set.contains(&task) {
+                    return None;
+                }
+                let mut a = ColumnFountain::respond(&self.strips[task as usize], query);
+                if self.byzantine.contains(&task) {
+                    for v in a.d.iter_mut() {
+                        *v = crate::field::fadd(*v, self.rng.m31_nonzero());
+                    }
+                }
+                Some(SignedResponse::sign(
+                    task,
+                    context,
+                    self.strip_digests[task as usize],
+                    &a,
+                    &self.keys[task as usize],
+                ))
+            })
+            .collect()
     }
 }

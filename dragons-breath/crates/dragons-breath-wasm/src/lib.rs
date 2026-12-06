@@ -60,16 +60,13 @@ fn tier_of(t: u32) -> SecurityTier {
 pub extern "C" fn spray_run(k: u32, n_cols: u32, rows: u32, devices: u32, loss_pm: u32, byz_pm: u32, tier: u32, seed: u32) -> i32 {
     let (k, n_cols, rows, devices) = (k as usize, n_cols as usize, rows as usize, devices as usize);
     let tier = tier_of(tier);
-    let cfg = SprayConfig {
-        tier,
-        devices,
-        loss: loss_pm as f64 / 1000.0,
-        byzantine: byz_pm as f64 / 1000.0,
-        droplets: rows + 4,
-        max_strip_bytes: usize::MAX,
-        seed: seed as u64,
-        ..SprayConfig::default()
-    };
+    let mut cfg = SprayConfig::with_test_seed_u64(seed as u64);
+    cfg.tier = tier;
+    cfg.devices = devices;
+    cfg.loss = loss_pm as f64 / 1000.0;
+    cfg.byzantine = byz_pm as f64 / 1000.0;
+    cfg.droplets = rows + 4;
+    cfg.max_strip_bytes = usize::MAX;
     let params = match Params::new(tier, k, rows, cfg.ramp_t) {
         Ok(p) => p,
         Err(_) => return -1,
@@ -79,7 +76,7 @@ pub extern "C" fn spray_run(k: u32, n_cols: u32, rows: u32, devices: u32, loss_p
     let w = Mat::rand(k, n_cols, &mut x);
     let xin = Mat::rand(rows, k, &mut x);
     let want = matmul(&xin, &w);
-    let mut eng = SprayEngine::new(cfg);
+    let mut eng = SprayEngine::new_simulated(cfg);
     let got = match eng.product(1, || w.clone(), &xin) {
         Ok(g) => g,
         Err(_) => return -2,

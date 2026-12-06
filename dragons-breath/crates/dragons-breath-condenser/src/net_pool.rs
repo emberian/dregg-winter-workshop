@@ -6,15 +6,15 @@
 //! `TCP_NODELAY` sockets and stops waiting on stragglers at a per-droplet deadline (or shortly after
 //! it already holds enough answers to decode), so a dead or hung process never stalls ignition.
 //!
-//! Wire format: every frame is `b"DRGWKR01" | kind u8 | len u32 LE | payload`, integers little endian.
+//! Wire format: every frame is `b"DRGWKR02" | kind u8 | len u32 LE | payload`, integers little endian.
 //!
 //! | kind | name   | direction | payload |
 //! |------|--------|-----------|---------|
 //! | 1    | HELLO  | w -> c    | task u32, verifying key 32 B |
-//! | 2    | LOAD   | c -> w    | key u64, rows u32, cols u32, values u32* |
+//! | 2    | LOAD   | c -> w    | key u64, rows u32, cols u32, values u32* (immutable write-once per key) |
 //! | 3    | LOADED | w -> c    | key u64 |
 //! | 4    | QUERY  | c -> w    | key u64, context 32 B, rows u32, cols u32, values u32* |
-//! | 5    | ANSWER | w -> c    | task u32, context 32 B, rows u32, cols u32, values u32*, signature 64 B |
+//! | 5    | ANSWER | w -> c    | task u32, context 32 B, strip_digest 32 B, rows u32, cols u32, values u32*, signature 64 B |
 //! | 6    | ERROR  | w -> c    | context 32 B, UTF-8 message |
 //!
 //! The worker's verifying key is taken from its HELLO (trust on first use).
@@ -25,17 +25,21 @@ use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use dragons_breath_core::column_fountain::{ColumnFountain, SignedResponse};
+use dragons_breath_core::column_fountain::{strip_digest, ColumnFountain, SignedResponse};
 use dragons_breath_core::field::{fadd, Mat, Xof};
 use dragons_breath_core::grid::{FleetProvider, StripDevice};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 
-pub const MAGIC: &[u8; 8] = b"DRGWKR01";
-const MAX_FRAME: usize = 1 << 28;
+pub const MAGIC: &[u8; 8] = b"DRGWKR02";
+/// Maximum wire frame payload size (`16 MiB`), bounding per-frame memory allocation.
+pub const MAX_FRAME: usize = 16 * 1024 * 1024;
+/// Incremental read chunk size so a hostile peer advertising `len <= MAX_FRAME` cannot force an
+/// upfront allocation before payload bytes actually arrive.
+const READ_CHUNK: usize = 64 * 1024;
 
 const HELLO: u8 = 1;
 const LOAD: u8 = 2;
@@ -49,6 +53,9 @@ fn bad(msg: &str) -> io::Error {
 }
 
 fn write_frame(w: &mut impl Write, kind: u8, payload: &[u8]) -> io::Result<()> {
+    if payload.len() > MAX_FRAME {
+        return Err(bad("frame too large"));
+    }
     let mut buf = Vec::with_capacity(13 + payload.len());
     buf.extend_from_slice(MAGIC);
     buf.push(kind);
@@ -67,8 +74,18 @@ fn read_frame(r: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
     if len > MAX_FRAME {
         return Err(bad("frame too large"));
     }
-    let mut payload = vec![0u8; len];
-    r.read_exact(&mut payload)?;
+    let mut payload = Vec::with_capacity(len.min(READ_CHUNK));
+    let mut remaining = len;
+    let mut buf = [0u8; READ_CHUNK];
+    while remaining > 0 {
+        let want = remaining.min(READ_CHUNK);
+        let got = r.read(&mut buf[..want])?;
+        if got == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated frame"));
+        }
+        payload.extend_from_slice(&buf[..got]);
+        remaining -= got;
+    }
     Ok((head[8], payload))
 }
 
@@ -118,6 +135,7 @@ fn encode_answer(a: &SignedResponse) -> Vec<u8> {
     let mut out = Vec::with_capacity(a.bytes());
     out.extend_from_slice(&a.task.to_le_bytes());
     out.extend_from_slice(&a.context);
+    out.extend_from_slice(&a.strip_digest);
     out.extend_from_slice(&a.rows.to_le_bytes());
     out.extend_from_slice(&a.cols.to_le_bytes());
     for v in &a.values {
@@ -131,12 +149,13 @@ fn decode_answer(payload: &[u8]) -> io::Result<SignedResponse> {
     let mut r = Rd(payload);
     let task = r.u32()?;
     let context = r.arr::<32>()?;
+    let strip_digest = r.arr::<32>()?;
     let (rows, cols) = (r.u32()?, r.u32()?);
     let n = (rows as usize).checked_mul(cols as usize).ok_or_else(|| bad("shape overflow"))?;
     let raw = r.take(n.checked_mul(4).ok_or_else(|| bad("shape overflow"))?)?;
     let values = raw.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
     let signature = r.arr::<64>()?;
-    Ok(SignedResponse { task, context, rows, cols, values, signature })
+    Ok(SignedResponse { task, context, strip_digest, rows, cols, values, signature })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -156,7 +175,7 @@ pub struct WorkerConfig {
     pub delay: Duration,
 }
 
-type Strips = Arc<Mutex<BTreeMap<u64, Arc<Mat>>>>;
+type Strips = Arc<Mutex<BTreeMap<u64, (Arc<Mat>, [u8; 32])>>>;
 
 fn serve_conn(mut s: TcpStream, cfg: WorkerConfig, strips: Strips, conn_id: u64) -> io::Result<()> {
     s.set_nodelay(true)?;
@@ -172,20 +191,39 @@ fn serve_conn(mut s: TcpStream, cfg: WorkerConfig, strips: Strips, conn_id: u64)
             LOAD => {
                 let key = r.u64()?;
                 let strip = r.mat()?;
-                strips.lock().unwrap().insert(key, Arc::new(strip));
-                write_frame(&mut s, LOADED, &key.to_le_bytes())?;
+                let digest = strip_digest(&strip);
+                let mut map = strips.lock().unwrap();
+                match map.get(&key) {
+                    Some((_, existing)) if *existing == digest => {
+                        drop(map);
+                        write_frame(&mut s, LOADED, &key.to_le_bytes())?;
+                    }
+                    Some(_) => {
+                        // Immutable write-once key binding: refuse overwriting an existing strip key!
+                        drop(map);
+                        let mut err = [0u8; 32].to_vec();
+                        err[..8].copy_from_slice(&key.to_le_bytes());
+                        err.extend_from_slice(b"strip key already bound to a different digest");
+                        write_frame(&mut s, ERROR, &err)?;
+                    }
+                    None => {
+                        map.insert(key, (Arc::new(strip), digest));
+                        drop(map);
+                        write_frame(&mut s, LOADED, &key.to_le_bytes())?;
+                    }
+                }
             }
             QUERY => {
                 let key = r.u64()?;
                 let context = r.arr::<32>()?;
                 let q = r.mat()?;
-                let strip = strips.lock().unwrap().get(&key).cloned();
+                let entry = strips.lock().unwrap().get(&key).cloned();
                 let reply_err = |s: &mut TcpStream, msg: &str| {
                     let mut p = context.to_vec();
                     p.extend_from_slice(msg.as_bytes());
                     write_frame(s, ERROR, &p)
                 };
-                let Some(strip) = strip else {
+                let Some((strip, digest)) = entry else {
                     reply_err(&mut s, "unknown strip key")?;
                     continue;
                 };
@@ -205,7 +243,7 @@ fn serve_conn(mut s: TcpStream, cfg: WorkerConfig, strips: Strips, conn_id: u64)
                         *v = fadd(*v, rng.m31_nonzero());
                     }
                 }
-                let signed = SignedResponse::sign(cfg.task, context, &answer, &cfg.key);
+                let signed = SignedResponse::sign(cfg.task, context, digest, &answer, &cfg.key);
                 write_frame(&mut s, ANSWER, &encode_answer(&signed))?;
             }
             _ => return Err(bad("unexpected frame kind")),
@@ -304,7 +342,8 @@ pub struct TcpStripPool {
 impl TcpStripPool {
     /// Connect to every endpoint. The endpoints' tasks (from their HELLO) must be exactly `0..len`.
     pub fn connect<A: ToSocketAddrs>(endpoints: &[A], opts: PoolOptions) -> io::Result<Self> {
-        let (tx, rx) = channel::<Event>();
+        let event_cap = endpoints.len().saturating_mul(4).clamp(64, 4096);
+        let (tx, rx) = sync_channel::<Event>(event_cap);
         let mut found: BTreeMap<u32, (TcpStream, VerifyingKey)> = BTreeMap::new();
         for ep in endpoints {
             let addr = ep.to_socket_addrs()?.next().ok_or_else(|| bad("endpoint resolves to nothing"))?;
@@ -334,7 +373,7 @@ impl TcpStripPool {
             s.set_write_timeout(Some(opts.deadline))?;
             let alive = AtomicBool::new(true);
             conns.push(Conn { writer: Mutex::new(s), ctl, alive, key });
-            let tx: Sender<Event> = tx.clone();
+            let tx: SyncSender<Event> = tx.clone();
             std::thread::spawn(move || {
                 loop {
                     match read_frame(&mut rd) {
@@ -421,6 +460,12 @@ impl TcpStripPool {
                 Ok(Event::Frame { task, kind: LOADED, payload }) if payload == key.to_le_bytes() => {
                     waiting.remove(&task);
                 }
+                Ok(Event::Frame { task, kind: ERROR, payload })
+                    if payload.len() >= 32 && payload[..8] == key.to_le_bytes() =>
+                {
+                    let msg = String::from_utf8_lossy(&payload[32..]);
+                    return Err(format!("worker {task} refused LOAD for key {key}: {msg}"));
+                }
                 Ok(Event::Closed { task }) => {
                     self.inner.conns[task as usize].alive.store(false, Ordering::Relaxed);
                     waiting.remove(&task);
@@ -440,6 +485,17 @@ impl StripDevice for TcpStripPool {
             return None;
         }
         self.fan_out(&[task], context, query, 1).pop()
+    }
+
+    fn answer_subset(
+        &mut self,
+        tasks: &[u32],
+        context: [u8; 32],
+        query: &Mat,
+        quorum: usize,
+    ) -> Vec<SignedResponse> {
+        let valid: Vec<u32> = tasks.iter().copied().filter(|&t| (t as usize) < self.len()).collect();
+        self.fan_out(&valid, context, query, quorum)
     }
 
     fn answer_all(&mut self, n: u32, context: [u8; 32], query: &Mat, quorum: usize) -> Vec<SignedResponse> {
@@ -502,7 +558,16 @@ impl TcpStripPool {
             }
         }
         drop(rx);
-        *self.inner.suspects.lock().unwrap() = pending;
+        {
+            let mut susp = self.inner.suspects.lock().unwrap();
+            for &t in tasks {
+                if pending.contains(&t) {
+                    susp.insert(t);
+                } else {
+                    susp.remove(&t);
+                }
+            }
+        }
         let mut st = self.stats.lock().unwrap();
         st.droplets += 1;
         st.answers += answers.len();
@@ -627,4 +692,96 @@ pub fn spawn_local_pool(faults: &[WorkerFaults], opts: PoolOptions) -> Result<(L
     let pool = TcpStripPool::connect(&workers.addrs, opts).map_err(|e| format!("connecting to workers: {e}"))?;
     pool.set_known_faulty(faults.iter().enumerate().filter(|(_, f)| f.is_faulty()).map(|(t, _)| t as u32).collect());
     Ok((workers, pool))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dragons_breath_core::column_fountain::query_context;
+
+    #[test]
+    fn write_once_load_refuses_overwrite_and_binds_strip_digest() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sk = SigningKey::from_bytes(&[0x55u8; 32]);
+        let vk = sk.verifying_key();
+        let cfg = WorkerConfig {
+            task: 0,
+            key: sk,
+            drop_prob: 0.0,
+            corrupt_prob: 0.0,
+            delay: Duration::ZERO,
+        };
+        std::thread::spawn(move || {
+            let _ = serve(listener, cfg);
+        });
+
+        let mut xof = Xof::new(&[b"net-pool-write-once"]);
+        let s1 = Mat::rand(4, 4, &mut xof);
+        let s2 = Mat::rand(4, 4, &mut xof);
+        assert_ne!(s1, s2);
+        let q = Mat::rand(2, 4, &mut xof);
+        let key = 42u64;
+
+        // Client 1 loads `s1` under `key = 42`.
+        let mut c1 = TcpStream::connect(addr).unwrap();
+        let (kind, _) = read_frame(&mut c1).unwrap();
+        assert_eq!(kind, HELLO);
+        let mut load1 = key.to_le_bytes().to_vec();
+        put_mat(&mut load1, &s1);
+        write_frame(&mut c1, LOAD, &load1).unwrap();
+        let (k1, p1) = read_frame(&mut c1).unwrap();
+        assert_eq!(k1, LOADED);
+        assert_eq!(p1, key.to_le_bytes());
+
+        // Idempotent reload of identical `s1` succeeds.
+        write_frame(&mut c1, LOAD, &load1).unwrap();
+        let (k1b, _) = read_frame(&mut c1).unwrap();
+        assert_eq!(k1b, LOADED);
+
+        // Attacker on Client 2 tries to overwrite `key = 42` with garbage `s2`: MUST be refused!
+        let mut c2 = TcpStream::connect(addr).unwrap();
+        let (kind, _) = read_frame(&mut c2).unwrap();
+        assert_eq!(kind, HELLO);
+        let mut load2 = key.to_le_bytes().to_vec();
+        put_mat(&mut load2, &s2);
+        write_frame(&mut c2, LOAD, &load2).unwrap();
+        let (k2, p2) = read_frame(&mut c2).unwrap();
+        assert_eq!(k2, ERROR, "overwrite of existing key with different strip must return ERROR");
+        assert!(String::from_utf8_lossy(&p2[32..]).contains("already bound"));
+
+        // Client 1 queries `key = 42`: worker still evaluates `s1` and signs `strip_digest(&s1)`.
+        let ctx = query_context(7, &q);
+        let mut qpay = key.to_le_bytes().to_vec();
+        qpay.extend_from_slice(&ctx);
+        put_mat(&mut qpay, &q);
+        write_frame(&mut c1, QUERY, &qpay).unwrap();
+        let (ka, pa) = read_frame(&mut c1).unwrap();
+        assert_eq!(ka, ANSWER);
+        let ans = decode_answer(&pa).unwrap();
+        ans.verify(&vk).unwrap();
+        assert_eq!(ans.strip_digest, strip_digest(&s1));
+        assert_eq!(ans.to_mat(), ColumnFountain::respond(&s1, &q));
+    }
+
+    #[test]
+    fn frame_reader_caps_at_16mib_and_rejects_truncated_headers() {
+        let mut oversized = Vec::new();
+        oversized.extend_from_slice(MAGIC);
+        oversized.push(ANSWER);
+        oversized.extend_from_slice(&((MAX_FRAME as u32) + 1).to_le_bytes());
+        let mut cursor = io::Cursor::new(oversized);
+        let err = read_frame(&mut cursor).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("frame too large"));
+
+        // Header claims exact 16 MiB but sends 0 payload bytes -> EOF without 16 MiB allocation.
+        let mut trunc = Vec::new();
+        trunc.extend_from_slice(MAGIC);
+        trunc.push(ANSWER);
+        trunc.extend_from_slice(&(MAX_FRAME as u32).to_le_bytes());
+        let mut cursor = io::Cursor::new(trunc);
+        let err = read_frame(&mut cursor).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
 }

@@ -15,6 +15,7 @@
 use std::fmt;
 
 use dragons_breath_core::engine::{SprayConfig, SprayEngine};
+use dragons_breath_core::grid::FleetProvider;
 use dragons_breath_core::field::{centered, lift, Mat, Xof};
 
 #[derive(Debug)]
@@ -157,8 +158,14 @@ pub struct MoeSprayer {
 }
 
 impl MoeSprayer {
-    pub fn new(cfg: SprayConfig) -> Self {
-        MoeSprayer { engine: SprayEngine::new(cfg), last: MoeStats::default(), layer_id: 0 }
+    /// Run expert projections on an external [`FleetProvider`].
+    pub fn with_provider(cfg: SprayConfig, provider: Box<dyn FleetProvider>) -> Self {
+        MoeSprayer { engine: SprayEngine::with_provider(cfg, provider), last: MoeStats::default(), layer_id: 0 }
+    }
+
+    /// Run expert projections on an in-process **simulated** fleet (tests/benchmarks only).
+    pub fn new_simulated(cfg: SprayConfig) -> Self {
+        MoeSprayer { engine: SprayEngine::new_simulated(cfg), last: MoeStats::default(), layer_id: 0 }
     }
 
     /// Forward a cohort. Output is bit-identical to [`MoeLayer::forward_clear`].
@@ -245,7 +252,11 @@ mod tests {
     }
 
     fn cfg() -> SprayConfig {
-        SprayConfig { tier: SecurityTier::TestFast, loss: 0.25, byzantine: 0.10, ..SprayConfig::default() }
+        let mut c = SprayConfig::default();
+        c.tier = SecurityTier::TestFast;
+        c.loss = 0.25;
+        c.byzantine = 0.10;
+        c
     }
 
     #[test]
@@ -254,7 +265,7 @@ mod tests {
         let l = layer(e, k, d, out, b"a");
         let xs = tokens(b, d, b"a");
         let want = l.forward_clear(&xs).unwrap();
-        let mut sp = MoeSprayer::new(cfg());
+        let mut sp = MoeSprayer::new_simulated(cfg());
         let got = sp.forward(&l, &xs).unwrap();
         assert_eq!(got, want);
         let s = &sp.last;
