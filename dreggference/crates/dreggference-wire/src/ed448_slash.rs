@@ -11,9 +11,16 @@
 //! 1. `REGISTER_OPERATOR_NODE_ID` (bonded operator signs): creates `OperatorNodeIdentity`
 //!    (`verified = 0`) and a proof-of-possession job over [`pop_message`].
 //! 2. `STEP_ED448_FRAUD_SLASH` (anyone): advances any job's cursor.
-//! 3. `FINALIZE_ED448_FRAUD_SLASH`: for a PoP job sets `verified = 1`; for a fraud job, if the
-//!    statement signature(s) verified, records the `opslash` replay marker and slashes the
+//! 3. `FINALIZE_ED448_FRAUD_SLASH`: for a PoP job sets `verified = 1`; for a fraud job, if both
+//!    statement signatures verified, records the `opslash` replay marker and slashes the
 //!    operator's `$DREGG` bond to challenger + treasury. The job PDA is closed in every outcome.
+//!
+//! The only on-chain conviction is equivocation: two `FraudStatement`s signed by the operator
+//! for the same `(kind, epoch, session_id, round_or_step, accused_operator)` slot with different
+//! `payload_digest`s. A lone accused-signed statement is not evidence of fraud here, because
+//! honest nodes sign `FraudStatement`-shaped commitments routinely (quorum shard replies, worker
+//! stream commitments); whether such a commitment is wrong needs protocol-specific evidence
+//! that is checked off-chain (or by a dedicated court), not by its signature alone.
 
 use dregg_id::ed448::{ED448_VERIFY_CURSOR_LEN, PUBLIC_KEY_LEN, SIGNATURE_LEN};
 use dregg_id::slash::FraudStatement;
@@ -53,8 +60,6 @@ pub mod ix {
 pub mod purpose {
     /// Registration proof of possession of `ed448_pk`.
     pub const POP: u8 = 1;
-    /// One accused-signed `FraudStatement`.
-    pub const SINGLE: u8 = 2;
     /// Two conflicting accused-signed `FraudStatement`s (equivocation).
     pub const EQUIVOCATION: u8 = 3;
 }
@@ -97,14 +102,6 @@ pub fn host_sha256(parts: &[&[u8]]) -> [u8; 32] {
 /// Job digest for a registration PoP job: `H("DRGNDID1/POPJOB" || operator)`.
 pub fn pop_job_digest(sha256: impl Fn(&[&[u8]]) -> [u8; 32], operator: &[u8; 32]) -> [u8; 32] {
     sha256(&[b"DRGNDID1/POPJOB", operator])
-}
-
-/// Replay digest for a single accused-signed statement: the whole canonical statement.
-pub fn single_fraud_digest(
-    sha256: impl Fn(&[&[u8]]) -> [u8; 32],
-    stmt: &FraudStatement,
-) -> [u8; 32] {
-    sha256(&[b"DRGED448SLASH/1", &stmt.to_bytes()])
 }
 
 /// Replay digest for equivocation: the equivocated slot
@@ -231,7 +228,7 @@ impl Ed448Job {
         };
         if !matches!(
             h.purpose,
-            purpose::POP | purpose::SINGLE | purpose::EQUIVOCATION
+            purpose::POP | purpose::EQUIVOCATION
         ) {
             return None;
         }
@@ -301,75 +298,47 @@ impl RegisterNodeIdArgs {
 /// Signed statement as carried on the wire (`121 + 114 B`).
 pub const SIGNED_STATEMENT_LEN: usize = FraudStatement::WIRE_LEN + SIGNATURE_LEN;
 
-/// `OPEN_ED448_FRAUD_SLASH` body: `mode(1) | stmt_a | sig_a [| stmt_b | sig_b]`, where `mode`
-/// is [`purpose::SINGLE`] or [`purpose::EQUIVOCATION`].
+/// `OPEN_ED448_FRAUD_SLASH` body (`470 B`): `stmt_a | sig_a | stmt_b | sig_b`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpenEd448FraudArgs {
     pub stmt_a: [u8; FraudStatement::WIRE_LEN],
     pub sig_a: [u8; SIGNATURE_LEN],
-    pub second: Option<([u8; FraudStatement::WIRE_LEN], [u8; SIGNATURE_LEN])>,
+    pub stmt_b: [u8; FraudStatement::WIRE_LEN],
+    pub sig_b: [u8; SIGNATURE_LEN],
 }
 
 impl OpenEd448FraudArgs {
-    pub const SINGLE_BODY_LEN: usize = 1 + SIGNED_STATEMENT_LEN;
-    pub const EQUIVOCATION_BODY_LEN: usize = 1 + 2 * SIGNED_STATEMENT_LEN;
+    pub const BODY_LEN: usize = 2 * SIGNED_STATEMENT_LEN;
 
-    pub fn mode(&self) -> u8 {
-        if self.second.is_some() {
-            purpose::EQUIVOCATION
-        } else {
-            purpose::SINGLE
-        }
-    }
-
-    /// Encode as `opcode || body` into `out`, returning the used length.
-    pub fn encode_into(&self, out: &mut [u8; 1 + Self::EQUIVOCATION_BODY_LEN]) -> usize {
-        out[0] = ix::OPEN_ED448_FRAUD_SLASH;
-        out[1] = self.mode();
+    pub fn encode_bytes(&self) -> [u8; 1 + Self::BODY_LEN] {
         let w = FraudStatement::WIRE_LEN;
-        out[2..2 + w].copy_from_slice(&self.stmt_a);
-        out[2 + w..2 + w + SIGNATURE_LEN].copy_from_slice(&self.sig_a);
-        match &self.second {
-            Some((stmt_b, sig_b)) => {
-                let o = 2 + SIGNED_STATEMENT_LEN;
-                out[o..o + w].copy_from_slice(stmt_b);
-                out[o + w..o + w + SIGNATURE_LEN].copy_from_slice(sig_b);
-                1 + Self::EQUIVOCATION_BODY_LEN
-            }
-            None => 1 + Self::SINGLE_BODY_LEN,
-        }
+        let mut out = [0u8; 1 + Self::BODY_LEN];
+        out[0] = ix::OPEN_ED448_FRAUD_SLASH;
+        out[1..1 + w].copy_from_slice(&self.stmt_a);
+        out[1 + w..1 + SIGNED_STATEMENT_LEN].copy_from_slice(&self.sig_a);
+        let o = 1 + SIGNED_STATEMENT_LEN;
+        out[o..o + w].copy_from_slice(&self.stmt_b);
+        out[o + w..].copy_from_slice(&self.sig_b);
+        out
     }
 
     pub fn decode(body: &[u8]) -> Option<Self> {
-        let (&mode, rest) = body.split_first()?;
-        let w = FraudStatement::WIRE_LEN;
-        let read = |b: &[u8]| {
-            let mut s = [0u8; FraudStatement::WIRE_LEN];
-            let mut g = [0u8; SIGNATURE_LEN];
-            s.copy_from_slice(&b[..w]);
-            g.copy_from_slice(&b[w..w + SIGNATURE_LEN]);
-            (s, g)
-        };
-        match (mode, rest.len()) {
-            (purpose::SINGLE, n) if n == SIGNED_STATEMENT_LEN => {
-                let (stmt_a, sig_a) = read(rest);
-                Some(Self {
-                    stmt_a,
-                    sig_a,
-                    second: None,
-                })
-            }
-            (purpose::EQUIVOCATION, n) if n == 2 * SIGNED_STATEMENT_LEN => {
-                let (stmt_a, sig_a) = read(rest);
-                let second = read(&rest[SIGNED_STATEMENT_LEN..]);
-                Some(Self {
-                    stmt_a,
-                    sig_a,
-                    second: Some(second),
-                })
-            }
-            _ => None,
+        if body.len() != Self::BODY_LEN {
+            return None;
         }
+        let w = FraudStatement::WIRE_LEN;
+        let mut a = Self {
+            stmt_a: [0; FraudStatement::WIRE_LEN],
+            sig_a: [0; SIGNATURE_LEN],
+            stmt_b: [0; FraudStatement::WIRE_LEN],
+            sig_b: [0; SIGNATURE_LEN],
+        };
+        a.stmt_a.copy_from_slice(&body[..w]);
+        a.sig_a.copy_from_slice(&body[w..SIGNED_STATEMENT_LEN]);
+        a.stmt_b
+            .copy_from_slice(&body[SIGNED_STATEMENT_LEN..SIGNED_STATEMENT_LEN + w]);
+        a.sig_b.copy_from_slice(&body[SIGNED_STATEMENT_LEN + w..]);
+        Some(a)
     }
 }
 
@@ -420,17 +389,16 @@ mod tests {
         assert_eq!(RegisterNodeIdArgs::decode(&enc[1..]), Some(reg));
         assert_eq!(RegisterNodeIdArgs::decode(&enc[2..]), None);
 
-        let mut out = [0u8; 1 + OpenEd448FraudArgs::EQUIVOCATION_BODY_LEN];
-        for second in [None, Some(([6u8; 121], [7u8; 114]))] {
-            let a = OpenEd448FraudArgs {
-                stmt_a: [5; 121],
-                sig_a: [6; 114],
-                second,
-            };
-            let n = a.encode_into(&mut out);
-            assert_eq!(OpenEd448FraudArgs::decode(&out[1..n]), Some(a));
-            assert_eq!(OpenEd448FraudArgs::decode(&out[1..n - 1]), None);
-        }
+        let a = OpenEd448FraudArgs {
+            stmt_a: [5; 121],
+            sig_a: [6; 114],
+            stmt_b: [7; 121],
+            sig_b: [8; 114],
+        };
+        let enc = a.encode_bytes();
+        assert_eq!(enc[0], ix::OPEN_ED448_FRAUD_SLASH);
+        assert_eq!(OpenEd448FraudArgs::decode(&enc[1..]), Some(a));
+        assert_eq!(OpenEd448FraudArgs::decode(&enc[2..]), None);
         assert_eq!(pop_message(&[1; 32], &[2; 32], &[3; 56]).len(), POP_MESSAGE_LEN);
     }
 }

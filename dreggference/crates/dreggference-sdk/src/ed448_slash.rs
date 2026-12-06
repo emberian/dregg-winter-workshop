@@ -6,7 +6,7 @@ use dreggference_wire::dregg_id::ed448::{Ed448SigningKey, SIGNATURE_LEN};
 use dreggference_wire::dregg_id::slash::FraudStatement;
 use dreggference_wire::ed448_slash::{
     equivocation_fraud_digest, host_sha256, ix, pop_job_digest, pop_message,
-    single_fraud_digest, OpenEd448FraudArgs, RegisterNodeIdArgs, POP_CONTEXT, SEED_ED448_JOB,
+    OpenEd448FraudArgs, RegisterNodeIdArgs, POP_CONTEXT, SEED_ED448_JOB,
     SEED_NODE_ID,
 };
 use solana_address::Address;
@@ -33,13 +33,10 @@ pub fn pop_job_pda(program: &Address, operator: &Address) -> Address {
     ed448_job_pda(program, operator, &digest).0
 }
 
-/// Replay / job digest for a fraud proof (single statement or equivocation pair).
+/// Replay / job digest of an equivocation proof (the equivocated slot).
 pub fn fraud_digest(args: &OpenEd448FraudArgs) -> Option<[u8; 32]> {
     let stmt_a = FraudStatement::from_bytes(&args.stmt_a).ok()?;
-    Some(match args.second {
-        None => single_fraud_digest(host_sha256, &stmt_a),
-        Some(_) => equivocation_fraud_digest(host_sha256, &stmt_a),
-    })
+    Some(equivocation_fraud_digest(host_sha256, &stmt_a))
 }
 
 /// Build the registration body, signing the proof of possession with `ed448_sk`.
@@ -86,8 +83,6 @@ pub fn ix_open_ed448_fraud_slash(
     args: &OpenEd448FraudArgs,
 ) -> Instruction {
     let digest = fraud_digest(args).unwrap_or([0u8; 32]);
-    let mut data = [0u8; 1 + OpenEd448FraudArgs::EQUIVOCATION_BODY_LEN];
-    let n = args.encode_into(&mut data);
     Instruction {
         program_id: *program,
         accounts: vec![
@@ -98,7 +93,7 @@ pub fn ix_open_ed448_fraud_slash(
             AccountMeta::new_readonly(opslash_pda(program, offender, &digest), false),
             AccountMeta::new_readonly(system_program::ID, false),
         ],
-        data: data[..n].to_vec(),
+        data: args.encode_bytes().to_vec(),
     }
 }
 

@@ -2744,16 +2744,20 @@ mod ed448_slash_e2e {
         expect_custom(&f, DreggError::NodeIdentityInvalid);
 
         let cfg_slash = |total: u64| total * DEFAULT_SLASH_BPS as u64 / 10_000;
+        let equivocation = |round: u64, da: u8, db: u8, ka: &Ed448SigningKey, kb: &Ed448SigningKey| {
+            let (stmt_a, sig_a) = signed_statement(&stmt(FraudKind::CorruptQuorumShard, operator_id, round, da), ka);
+            let (stmt_b, sig_b) = signed_statement(&stmt(FraudKind::CorruptQuorumShard, operator_id, round, db), kb);
+            OpenEd448FraudArgs { stmt_a, sig_a, stmt_b, sig_b }
+        };
 
-        // 3. Single accused-signed statement -> real $DREGG slash.
+        // 3. Dual-signature equivocation: two conflicting operator-signed statements for one slot
+        //    -> real $DREGG slash to challenger + treasury.
         let ch = new_challenger(&mut env);
-        let s1 = stmt(FraudKind::CorruptQuorumShard, operator_id, 1, 0xa1);
-        let (stmt_a, sig_a) = signed_statement(&s1, &sk);
-        let single = OpenEd448FraudArgs { stmt_a, sig_a, second: None };
+        let equiv = equivocation(7, 0xe1, 0xe2, &sk, &sk);
         let before = bond(&env, &op.pubkey());
         let treasury_before = token_balance(&env.svm, &env.treasury_dregg);
-        let mut log = CuLog::new("single_sig_fraud_slash");
-        assert_eq!(prove(&mut env, &ch, &op.pubkey(), &single, &mut log), job_state::ACCEPTED);
+        let mut log = CuLog::new("equivocation_fraud_slash");
+        assert_eq!(prove(&mut env, &ch, &op.pubkey(), &equiv, &mut log), job_state::ACCEPTED);
         log.report();
         let after = bond(&env, &op.pubkey());
         let slashed = cfg_slash(before.bonded_amount + before.unbonding_amount);
@@ -2766,111 +2770,77 @@ mod ed448_slash_e2e {
             token_balance(&env.svm, &env.treasury_dregg),
             treasury_before + (slashed - slashed / 2)
         );
-        let digest = fraud_digest(&single).unwrap();
+        let digest = fraud_digest(&equiv).unwrap();
         assert!(env
             .svm
             .get_account(&opslash_pda(&pid, &op.pubkey(), &digest))
             .is_some_and(|a| a.data.len() == 16));
 
-        // 4. Replay of the same statement (by anyone) is refused at OPEN.
+        // 4. Replays of the slot are refused at OPEN: the same pair, the pair swapped, and a
+        //    different conflicting pair for the same slot.
         let ch2 = new_challenger(&mut env);
-        let f = send_err(
-            &mut env,
-            ix_open_ed448_fraud_slash(&pid, &ch2.kp.pubkey(), &op.pubkey(), &single),
-            &ch2.kp,
-        );
-        expect_custom(&f, DreggError::ReceiptAlreadySlashed);
-
-        // 5. Forged signature (statement signed by a key that is not the operator's): cranked to
-        //    REJECTED, finalize closes the job with no slash and releases the bond pin.
-        let s2 = stmt(FraudKind::CorruptQuorumShard, operator_id, 2, 0xb2);
-        let (stmt_f, sig_f) = signed_statement(&s2, &other_sk);
-        let forged = OpenEd448FraudArgs { stmt_a: stmt_f, sig_a: sig_f, second: None };
-        let before = bond(&env, &op.pubkey());
-        let mut log = CuLog::new("forged_sig_fraud");
-        assert_eq!(prove(&mut env, &ch2, &op.pubkey(), &forged, &mut log), job_state::REJECTED);
-        log.report();
-        let after = bond(&env, &op.pubkey());
-        assert_eq!(after.bonded_amount, before.bonded_amount);
-        assert_eq!(after.slashed_count, before.slashed_count);
-        assert_eq!(token_balance(&env.svm, &ch2.dregg), 0);
-        let fd = fraud_digest(&forged).unwrap();
-        assert!(env
-            .svm
-            .get_account(&opslash_pda(&pid, &op.pubkey(), &fd))
-            .map_or(true, |a| a.data.is_empty()));
-
-        // 6. Statements about a different OperatorId, and an Equivocation-kind single, are refused.
-        let wrong = stmt(FraudKind::CorruptQuorumShard, OperatorId([9; 32]), 3, 0xc3);
-        let (sw, gw) = signed_statement(&wrong, &sk);
-        let f = send_err(
-            &mut env,
-            ix_open_ed448_fraud_slash(
-                &pid,
-                &ch2.kp.pubkey(),
-                &op.pubkey(),
-                &OpenEd448FraudArgs { stmt_a: sw, sig_a: gw, second: None },
-            ),
-            &ch2.kp,
-        );
-        expect_custom(&f, DreggError::Ed448FraudInvalid);
-
-        // 7. Dual-signature equivocation: two conflicting statements for one slot.
-        let ea = stmt(FraudKind::Equivocation, operator_id, 7, 0xe1);
-        let eb = stmt(FraudKind::Equivocation, operator_id, 7, 0xe2);
-        let (sa, ga) = signed_statement(&ea, &sk);
-        let (sb, gb) = signed_statement(&eb, &sk);
-        let equiv = OpenEd448FraudArgs { stmt_a: sa, sig_a: ga, second: Some((sb, gb)) };
-        let f = send_err(
-            &mut env,
-            ix_open_ed448_fraud_slash(
-                &pid,
-                &ch2.kp.pubkey(),
-                &op.pubkey(),
-                &OpenEd448FraudArgs { stmt_a: sa, sig_a: ga, second: Some((sa, ga)) },
-            ),
-            &ch2.kp,
-        );
-        expect_custom(&f, DreggError::Ed448FraudInvalid);
-        let before = bond(&env, &op.pubkey());
-        let ch3 = new_challenger(&mut env);
-        let mut log = CuLog::new("equivocation_fraud_slash");
-        assert_eq!(prove(&mut env, &ch3, &op.pubkey(), &equiv, &mut log), job_state::ACCEPTED);
-        log.report();
-        let after = bond(&env, &op.pubkey());
-        let slashed = cfg_slash(before.bonded_amount + before.unbonding_amount);
-        assert_eq!(after.slashed_count, before.slashed_count + 1);
-        assert_eq!(after.bonded_amount, before.bonded_amount - slashed);
-        assert_eq!(token_balance(&env.svm, &ch3.dregg), slashed / 2);
-
-        // 8. The same equivocated slot presented in the other order is a replay.
-        let swapped = OpenEd448FraudArgs { stmt_a: sb, sig_a: gb, second: Some((sa, ga)) };
-        let f = send_err(
-            &mut env,
-            ix_open_ed448_fraud_slash(&pid, &ch2.kp.pubkey(), &op.pubkey(), &swapped),
-            &ch2.kp,
-        );
-        expect_custom(&f, DreggError::ReceiptAlreadySlashed);
-
-        // 9. Equivocation whose second signature is forged: first verifies, second rejects.
-        let fa = stmt(FraudKind::Equivocation, operator_id, 8, 0xf1);
-        let fb = stmt(FraudKind::Equivocation, operator_id, 8, 0xf2);
-        let (fsa, fga) = signed_statement(&fa, &sk);
-        let (fsb, mut fgb) = signed_statement(&fb, &sk);
-        fgb[3] ^= 0x10;
-        let half_forged = OpenEd448FraudArgs { stmt_a: fsa, sig_a: fga, second: Some((fsb, fgb)) };
-        let before = bond(&env, &op.pubkey());
-        let mut log = CuLog::new("equivocation_second_sig_forged");
-        assert_eq!(prove(&mut env, &ch2, &op.pubkey(), &half_forged, &mut log), job_state::REJECTED);
-        log.report();
-        assert_eq!(bond(&env, &op.pubkey()).bonded_amount, before.bonded_amount);
-
-        // 10. STEP on a finished/closed job and FINALIZE of a running job are refused.
-        let pending = OpenEd448FraudArgs {
-            stmt_a: signed_statement(&stmt(FraudKind::ForgedKingRoot, operator_id, 9, 0x99), &sk).0,
-            sig_a: signed_statement(&stmt(FraudKind::ForgedKingRoot, operator_id, 9, 0x99), &sk).1,
-            second: None,
+        let swapped = OpenEd448FraudArgs {
+            stmt_a: equiv.stmt_b,
+            sig_a: equiv.sig_b,
+            stmt_b: equiv.stmt_a,
+            sig_b: equiv.sig_a,
         };
+        for replay in [equiv, swapped, equivocation(7, 0xe1, 0xe3, &sk, &sk)] {
+            let f = send_err(
+                &mut env,
+                ix_open_ed448_fraud_slash(&pid, &ch2.kp.pubkey(), &op.pubkey(), &replay),
+                &ch2.kp,
+            );
+            expect_custom(&f, DreggError::ReceiptAlreadySlashed);
+        }
+
+        // 5. Forged signatures (first, or only the second, not by the operator's key): cranked
+        //    to REJECTED, finalize closes the job with no slash and releases the bond pin.
+        for (label, forged) in [
+            ("equivocation_first_sig_forged", equivocation(8, 0xf1, 0xf2, &other_sk, &sk)),
+            ("equivocation_second_sig_forged", equivocation(9, 0xf1, 0xf2, &sk, &other_sk)),
+        ] {
+            let before = bond(&env, &op.pubkey());
+            let mut log = CuLog::new(label);
+            assert_eq!(prove(&mut env, &ch2, &op.pubkey(), &forged, &mut log), job_state::REJECTED);
+            log.report();
+            let after = bond(&env, &op.pubkey());
+            assert_eq!(after.bonded_amount, before.bonded_amount);
+            assert_eq!(after.slashed_count, before.slashed_count);
+            assert_eq!(token_balance(&env.svm, &ch2.dregg), 0);
+            let fd = fraud_digest(&forged).unwrap();
+            assert!(env
+                .svm
+                .get_account(&opslash_pda(&pid, &op.pubkey(), &fd))
+                .map_or(true, |a| a.data.is_empty()));
+        }
+
+        // 6. Structurally invalid proofs are refused at OPEN: statements about another
+        //    OperatorId, identical digests (no conflict), and mismatched slots.
+        let mut other_op = equivocation(10, 0xa1, 0xa2, &sk, &sk);
+        let mut s_other = stmt(FraudKind::CorruptQuorumShard, OperatorId([9; 32]), 10, 0xa1);
+        other_op.stmt_a = s_other.to_bytes();
+        other_op.sig_a = s_other.sign(&sk).0;
+        s_other.payload_digest = [0xa2; 32];
+        other_op.stmt_b = s_other.to_bytes();
+        other_op.sig_b = s_other.sign(&sk).0;
+        let same_digest = equivocation(11, 0xb1, 0xb1, &sk, &sk);
+        let mut mismatched = equivocation(12, 0xc1, 0xc2, &sk, &sk);
+        let (sb, gb) = signed_statement(&stmt(FraudKind::CorruptQuorumShard, operator_id, 13, 0xc2), &sk);
+        mismatched.stmt_b = sb;
+        mismatched.sig_b = gb;
+        for bad in [other_op, same_digest, mismatched] {
+            let f = send_err(
+                &mut env,
+                ix_open_ed448_fraud_slash(&pid, &ch2.kp.pubkey(), &op.pubkey(), &bad),
+                &ch2.kp,
+            );
+            expect_custom(&f, DreggError::Ed448FraudInvalid);
+        }
+
+        // 7. FINALIZE of a running job and an over-budget STEP are refused; the bond stays
+        //    pinned (no WITHDRAW_UNBOND) while the job is open.
+        let pending = equivocation(14, 0x91, 0x92, &sk, &sk);
         let pd = fraud_digest(&pending).unwrap();
         send(
             &mut env,
