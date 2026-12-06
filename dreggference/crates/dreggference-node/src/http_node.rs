@@ -24,7 +24,8 @@ use dark_pouw::stream_reinspire::{
     KskUpload, PrestagedMask, StreamLayerParams, StreamMaskPublic, StreamParams, StreamResponse,
 };
 use dreggference_sdk::channel::{
-    ix_channel_signatures, ix_checkpoint_channel, ChannelKeys, ChannelToken, Payees,
+    ix_channel_signatures, ix_checkpoint_channel, ix_verified_open_attestation, ChannelKeys,
+    ChannelToken, Payees,
 };
 use dreggference_sdk::{anon_pool_pda, anon_pool_vault_pda, pool_nullifier_pda};
 use dreggference_wire::anon_pool::{
@@ -35,7 +36,7 @@ use dreggference_wire::channel::{
     Projection, OPEN_WINDOW_SLOTS,
 };
 use dreggference_wire::protocol::NATIVE_SOL_MINT;
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use solana_address::Address;
 use solana_keypair::Keypair;
@@ -458,10 +459,22 @@ pub struct PoolMerkleProofResponse {
     pub depth: u8,
     pub denomination: u64,
     pub leaf_index: u32,
+    /// Root matched by `merkle_sibs_hex`/`merkle_dirs`: automatically
+    /// `checkpoint_root_covering(leaf_index)` once available (`4,096`-deposit eviction resistance),
+    /// otherwise the fast-ring `current_root`.
     pub pool_root_hex: String,
     pub spend_ticket_nonce_hex: String,
     pub merkle_sibs_hex: Vec<String>,
     pub merkle_dirs: Vec<bool>,
+    /// `true` when `pool_root_hex` is a `DRGPOOL2` checkpoint root (`4,096`-deposit lifetime).
+    #[serde(default)]
+    pub is_checkpoint_root: bool,
+    /// Newest `DRGPOOL2` checkpoint root covering `leaf_index`, if one has been reached.
+    #[serde(default)]
+    pub checkpoint_root_hex: Option<String>,
+    /// Live head root of the pool at response time.
+    #[serde(default)]
+    pub current_root_hex: Option<String>,
 }
 
 /// Request payload for `POST /v1/pool/open-channel`.
@@ -478,9 +491,14 @@ pub struct PoolOpenChannelRequest {
     /// Optional current slot timestamp for off-chain `PoolNullifierRecord` (defaults to `open_slot`).
     #[serde(default)]
     pub current_slot: Option<u64>,
-    /// Submit `OPEN_ANON_POOL_CHANNEL` on Solana if this node has an RPC URL configured.
+    /// Submit `[Ed25519SigVerify attestation, OPEN_ANON_POOL_CHANNEL]` on Solana if this node has
+    /// an RPC URL configured. Needs this node to be a pinned attester and `co_attestation_hex`.
     #[serde(default)]
     pub submit_onchain: bool,
+    /// Another pinned attester's `pubkey || signature` (96-byte hex) over this open's
+    /// `VERIFIED_OPEN` message, completing the 2-of-3 quorum with this node's own signature.
+    #[serde(default)]
+    pub co_attestation_hex: Option<String>,
 }
 
 /// Response payload for `POST /v1/pool/open-channel`.
@@ -501,6 +519,11 @@ pub struct PoolOpenChannelResponse {
     pub denomination: u64,
     pub spent_slot: u64,
     pub open_channel_ix_data_b64: String,
+    /// The `VERIFIED_OPEN` message (`226 B`) pinned attesters sign for this open.
+    pub attestation_message_b64: String,
+    /// This node's `pubkey || signature` (96-byte hex) over the message, if it is a pinned attester.
+    #[serde(default)]
+    pub node_attestation_hex: Option<String>,
     #[serde(default)]
     pub tx_signature: Option<String>,
 }
@@ -1056,7 +1079,7 @@ impl WorkerHttpServer {
         self.state.matrices[0].stream.as_deref()
     }
 
-    /// Start the worker HTTP server and register a `DRGPOOL1` anonymous Merkle pool in one call.
+    /// Start the worker HTTP server and register a `DRGPOOL2` anonymous Merkle pool in one call.
     pub fn start_with_anon_pool(
         bind_addr: &str,
         cfg: WorkerServerConfig,
@@ -1067,7 +1090,7 @@ impl WorkerHttpServer {
         Ok(srv)
     }
 
-    /// Register a `DRGPOOL1` anonymous Merkle pool hosted on `/v1/pool/{deposit,merkle-proof,open-channel}`.
+    /// Register a `DRGPOOL2` anonymous Merkle pool hosted on `/v1/pool/{deposit,merkle-proof,open-channel}`.
     pub fn register_anon_pool(&self, policy: AnonPoolPolicyConfig) -> Result<Address, NodeError> {
         let pool_id = policy.pool_id;
         let ledger = AnonPoolLedger::new(
@@ -1687,7 +1710,7 @@ fn respond_pool_merkle_proof(
         Err(e) => return e,
     };
     let guard = ledger.lock().unwrap();
-    let Some((sibs, dirs, pool_root)) = guard.merkle_proof(leaf_index) else {
+    let Some(proof) = guard.merkle_proof_detailed(leaf_index) else {
         return (
             "404 Not Found",
             err_json(format!("leaf_index {leaf_index} out of range")),
@@ -1702,10 +1725,13 @@ fn respond_pool_merkle_proof(
         depth,
         denomination,
         leaf_index,
-        pool_root_hex: hex_encode(&pool_root),
+        pool_root_hex: hex_encode(&proof.pool_root),
         spend_ticket_nonce_hex: hex_encode(&spend_ticket_nonce(&pool_id)),
-        merkle_sibs_hex: sibs.iter().map(|s| hex_encode(s)).collect(),
-        merkle_dirs: dirs,
+        merkle_sibs_hex: proof.merkle_sibs.iter().map(|s| hex_encode(s)).collect(),
+        merkle_dirs: proof.merkle_dirs,
+        is_checkpoint_root: proof.is_checkpoint_root,
+        checkpoint_root_hex: proof.checkpoint_root.as_ref().map(|r| hex_encode(r)),
+        current_root_hex: Some(hex_encode(&proof.current_root)),
     };
     ("200 OK", serde_json::to_vec(&resp).unwrap())
 }
@@ -1784,13 +1810,45 @@ fn handle_pool_open_channel(state: &WorkerState, body: &[u8]) -> (&'static str, 
         Err(e) => return (e.http_status(), err_json(e)),
     };
 
+    // This node verified the bundle; if it is a pinned attester it vouches for the claim.
+    let message = prepared.claim.verified_open_message();
+    let node_pk = state.worker_sk.verifying_key().to_bytes();
+    let attesters = guard.vault().attesters;
+    let node_attestation = attesters
+        .keys
+        .contains(&node_pk)
+        .then(|| (node_pk, state.worker_sk.sign(&message).to_bytes()));
+
     let tx_signature = if req.submit_onchain {
+        let quorum = match (
+            node_attestation,
+            req.co_attestation_hex.as_deref().map(hex_decode_fixed::<96>),
+        ) {
+            (Some(own), Some(Ok(co))) => {
+                let co_pk: [u8; 32] = co[..32].try_into().unwrap();
+                let co_sig: [u8; 64] = co[32..].try_into().unwrap();
+                let verifies = VerifyingKey::from_bytes(&co_pk).is_ok_and(|vk| {
+                    vk.verify_strict(&message, &Signature::from_bytes(&co_sig))
+                        .is_ok()
+                });
+                (co_pk != own.0 && attesters.keys.contains(&co_pk) && verifies)
+                    .then_some([own, (co_pk, co_sig)])
+            }
+            _ => None,
+        };
+        let Some(quorum) = quorum else {
+            return (
+                "400 Bad Request",
+                err_json("submit_onchain needs this node and a second pinned attester's valid co_attestation_hex"),
+            );
+        };
         if let Some(ref rpc_url) = state.rpc_url {
             let mut rpc = match RpcChainClient::new(rpc_url) {
                 Ok(r) => r,
                 Err(e) => return ("500 Internal Server Error", err_json(e)),
             };
-            match rpc.send_and_confirm(&[prepared.open_ix.clone()], &state.worker_kp, &[&state.worker_kp]) {
+            let ixs = [ix_verified_open_attestation(&quorum, 1), prepared.open_ix.clone()];
+            match rpc.send_and_confirm(&ixs, &state.worker_kp, &[&state.worker_kp]) {
                 Ok(tx) => Some(tx.signature),
                 Err(e) => return ("500 Internal Server Error", err_json(e)),
             }
@@ -1838,6 +1896,9 @@ fn handle_pool_open_channel(state: &WorkerState, body: &[u8]) -> (&'static str, 
         denomination: prepared.binding.denomination,
         spent_slot: prepared.binding.spent_slot,
         open_channel_ix_data_b64: BASE64.encode(&prepared.open_ix.data),
+        attestation_message_b64: BASE64.encode(message),
+        node_attestation_hex: node_attestation
+            .map(|(pk, sig)| hex_encode(&[&pk[..], &sig[..]].concat())),
         tx_signature,
     };
     ("200 OK", serde_json::to_vec(&resp).unwrap())
@@ -2745,6 +2806,26 @@ mod tests {
         }
     }
 
+    /// Attester keys for a test pool: this node's worker key and two peers in other vendors.
+    fn test_peer_attesters() -> [SigningKey; 2] {
+        [
+            SigningKey::from_bytes(&[0x61; 32]),
+            SigningKey::from_bytes(&[0x62; 32]),
+        ]
+    }
+
+    fn test_attesters(worker_kp: &Keypair) -> dreggference_wire::anon_pool::PoolAttesters {
+        let [a, b] = test_peer_attesters();
+        dreggference_wire::anon_pool::PoolAttesters {
+            keys: [
+                worker_kp.pubkey().to_bytes(),
+                a.verifying_key().to_bytes(),
+                b.verifying_key().to_bytes(),
+            ],
+            vendors: [1, 2, 3],
+        }
+    }
+
     fn tiny_worker_weights() -> Ptq1MatrixWorker {
         let mut tiles = vec![0x55u8; 128 * 29];
         tiles[128 * 28..].fill(1u8);
@@ -2788,6 +2869,7 @@ mod tests {
                 origin: TEST_ORIGIN.into(),
                 require_uv: true,
                 min_epoch: 1,
+                attesters: test_attesters(&worker_kp),
             },
         )
         .unwrap();
@@ -2906,6 +2988,7 @@ mod tests {
                 refund_owner_hex: Some(hex_encode(&refund_owner)),
                 current_slot: Some(open_slot + 3),
                 submit_onchain: false,
+                co_attestation_hex: None,
             })
             .unwrap();
         assert_eq!(open_resp.channel_hex, hex_encode(&channel_pda));
@@ -2920,6 +3003,22 @@ mod tests {
         let ix_raw = BASE64.decode(&open_resp.open_channel_ix_data_b64).unwrap();
         assert_eq!(ix_raw[0], proto_ix::OPEN_ANON_POOL_CHANNEL);
         let dec_open = OpenAnonPoolChannelArgs::decode(&ix_raw[1..]).unwrap();
+        // The node vouches for the bundle it verified: its signature covers the claim the open
+        // instruction carries in place, which the attestation precompile reads.
+        let message = BASE64.decode(&open_resp.attestation_message_b64).unwrap();
+        assert_eq!(message, dec_open.to_open_claim().verified_open_message());
+        assert_eq!(&ix_raw[1..1 + message.len()], &message[..]);
+        let node_att =
+            hex_decode_fixed::<96>(open_resp.node_attestation_hex.as_deref().unwrap()).unwrap();
+        assert_eq!(&node_att[..32], &worker_kp.pubkey().to_bytes()[..]);
+        let node_vk =
+            ed25519_dalek::VerifyingKey::from_bytes(node_att[..32].try_into().unwrap()).unwrap();
+        node_vk
+            .verify_strict(
+                &message,
+                &ed25519_dalek::Signature::from_bytes(node_att[32..].try_into().unwrap()),
+            )
+            .unwrap();
         assert_eq!(dec_open.channel_pda, channel_pda);
         assert_eq!(dec_open.nullifier, want_nullifier);
         assert_eq!(dec_open.pk_chan, pk_chan);
@@ -2975,6 +3074,7 @@ mod tests {
                 refund_owner_hex: Some(hex_encode(&refund_owner)),
                 current_slot: Some(open_slot + 4),
                 submit_onchain: false,
+                co_attestation_hex: None,
             })
             .unwrap_err()
             .to_string();
@@ -3019,6 +3119,7 @@ mod tests {
                 refund_owner_hex: None,
                 current_slot: Some(open_slot + 5),
                 submit_onchain: false,
+                co_attestation_hex: None,
             })
             .unwrap_err()
             .to_string();
@@ -3067,6 +3168,7 @@ mod tests {
                 refund_owner_hex: None,
                 current_slot: Some(open_slot + 6),
                 submit_onchain: false,
+                co_attestation_hex: None,
             })
             .unwrap_err()
             .to_string();
@@ -3099,6 +3201,7 @@ mod tests {
                 refund_owner_hex: None,
                 current_slot: Some(open_slot + 6),
                 submit_onchain: false,
+                co_attestation_hex: None,
             })
             .unwrap_err()
             .to_string();
@@ -3134,6 +3237,7 @@ mod tests {
                 refund_owner_hex: None,
                 current_slot: Some(open_slot + 6),
                 submit_onchain: false,
+                co_attestation_hex: None,
             })
             .unwrap_err()
             .to_string();
@@ -3175,6 +3279,7 @@ mod tests {
                 origin: TEST_ORIGIN.into(),
                 require_uv: true,
                 min_epoch: 1,
+                attesters: test_attesters(&worker_kp),
             },
         )
         .unwrap();
@@ -3242,10 +3347,12 @@ mod tests {
                 refund_owner_hex: None,
                 current_slot: Some(open_slot + 1),
                 submit_onchain: false,
+                co_attestation_hex: None,
             })
             .unwrap();
         assert_eq!(open.channel_hex, hex_encode(keys.address().as_array()));
         assert_eq!(open.denomination, denomination);
+        assert!(open.node_attestation_hex.is_some());
 
         // Replay must fail closed with 409 NullifierAlreadySpent.
         let err = client
@@ -3256,9 +3363,177 @@ mod tests {
                 refund_owner_hex: None,
                 current_slot: Some(open_slot + 2),
                 submit_onchain: false,
+                co_attestation_hex: None,
             })
             .unwrap_err()
             .to_string();
         assert!(err.contains("409") && err.contains("NullifierAlreadySpent"));
+    }
+
+    #[test]
+    fn http_anon_pool_checkpoint_root_survives_fast_ring_eviction_flood() {
+        use dreggference_wire::anon_pool::{CHECKPOINT_INTERVAL, RECENT_ROOTS_CAP};
+
+        let program_id = Address::new_unique();
+        let worker_kp = Keypair::new();
+        let pool_id = [0x58u8; 32];
+        let denomination = 50_000_000u64;
+        let depth = ANON_POOL_FAST_DEPTH as u8;
+
+        let srv = WorkerHttpServer::start_with_anon_pool(
+            "127.0.0.1:0",
+            WorkerServerConfig {
+                program_id,
+                model_id: 1,
+                worker_keypair: worker_kp.insecure_clone(),
+                weights: tiny_worker_weights(),
+                extra_matrices: Vec::new(),
+                security: SecurityTier::Everyday80,
+                stream_params_override: Some(StreamParams::insecure_test(16)),
+                fee_per_prompt: 1_000,
+                rpc_url: None,
+                cheat_cell: None,
+            },
+            AnonPoolPolicyConfig {
+                pool_id,
+                depth,
+                denomination,
+                qsag_vault: [0u8; 32],
+                qsag_program_id: None,
+                rp_id: TEST_RP_ID.as_bytes().to_vec(),
+                origin: TEST_ORIGIN.into(),
+                require_uv: true,
+                min_epoch: 1,
+                attesters: test_attesters(&worker_kp),
+            },
+        )
+        .unwrap();
+
+        let client = HttpWorkerClient::new(srv.base_url());
+        let passkey_ckpt = TestPasskey::new(0x52);
+        let ckpt_leaf = passkey_ckpt.id_leaf(&pool_id);
+
+        // Deposit 69 leaves (crossing the first 64-deposit checkpoint plus 5 newer leaves).
+        let deposit_leaf = |leaf: [u8; 32]| {
+            client
+                .pool_deposit(&PoolDepositRequest {
+                    pool_id_hex: hex_encode(&pool_id),
+                    id_leaf_hex: hex_encode(&leaf),
+                    amount: denomination,
+                    funding_mode: "direct".into(),
+                    qsag_spend_ix_b64: None,
+                    qsag_profile: None,
+                })
+                .unwrap()
+        };
+        for i in 0..(CHECKPOINT_INTERVAL + 5) {
+            let leaf = if i == 5 {
+                ckpt_leaf
+            } else {
+                let mut l = [0u8; 32];
+                l[..4].copy_from_slice(&(i + 1).to_le_bytes());
+                l[31] = 0x7E;
+                l
+            };
+            let dep = deposit_leaf(leaf);
+            assert_eq!(dep.leaf_index, i);
+        }
+
+        // Leaf 5 is covered by checkpoint 1 (at 64 deposits): `/v1/pool/merkle-proof` must
+        // automatically return `checkpoint_root_covering(5)` with a matching historical opening!
+        let proof_5 = client.pool_merkle_proof(&pool_id, 5).unwrap();
+        assert!(proof_5.is_checkpoint_root);
+        let root_5 = hex_decode_fixed::<32>(&proof_5.pool_root_hex).unwrap();
+        let ckpt_5 = hex_decode_fixed::<32>(proof_5.checkpoint_root_hex.as_deref().unwrap()).unwrap();
+        let head_69 = hex_decode_fixed::<32>(proof_5.current_root_hex.as_deref().unwrap()).unwrap();
+        assert_eq!(root_5, ckpt_5);
+        assert_ne!(root_5, head_69);
+        assert_eq!(
+            srv.anon_pool_state(&pool_id)
+                .unwrap()
+                .checkpoint_root_covering(5),
+            Some(root_5)
+        );
+        let sibs_5: Vec<[u8; 32]> = proof_5
+            .merkle_sibs_hex
+            .iter()
+            .map(|h| hex_decode_fixed::<32>(h).unwrap())
+            .collect();
+        assert!(verify_merkle_inclusion_with(
+            &ckpt_leaf,
+            &sibs_5,
+            &proof_5.merkle_dirs,
+            &root_5,
+            blake3_compress_pair,
+        ));
+
+        // Leaf 66 is NOT yet under a checkpoint: `/v1/pool/merkle-proof` falls back to fast-ring head.
+        let proof_66 = client.pool_merkle_proof(&pool_id, 66).unwrap();
+        assert!(!proof_66.is_checkpoint_root);
+        assert!(proof_66.checkpoint_root_hex.is_none());
+        let root_66 = hex_decode_fixed::<32>(&proof_66.pool_root_hex).unwrap();
+        assert_eq!(root_66, head_69);
+
+        // Attacker floods RECENT_ROOTS_CAP + 8 deposits while the browser is proving:
+        // the fast ring completely forgets both `head_69` and `root_5`, but `root_5` stays valid
+        // in the checkpoint ring!
+        for j in 0..(RECENT_ROOTS_CAP as u32 + 8) {
+            let mut l = [0u8; 32];
+            l[..4].copy_from_slice(&(10_000 + j).to_le_bytes());
+            l[31] = 0x9D;
+            deposit_leaf(l);
+        }
+        let pool_after_flood = srv.anon_pool_state(&pool_id).unwrap();
+        assert!(
+            !pool_after_flood.is_known_root(&head_69),
+            "fast-ring head_69 must be evicted after > 224 flood deposits"
+        );
+        assert!(
+            pool_after_flood.is_known_root(&root_5),
+            "checkpoint root_5 must survive fast-ring eviction flood"
+        );
+
+        // Prover finishes proving against `root_5` and opens over HTTP -> succeeds with node attestation!
+        let chan_sk = SigningKey::from_bytes(&[0x73; 32]);
+        let pk_chan = chan_sk.verifying_key().to_bytes();
+        let open_slot = 5_000u64;
+        let keys = ChannelKeys::new(
+            program_id,
+            Address::new_from_array(pk_chan),
+            worker_kp.pubkey(),
+            Address::new_from_array(pk_chan),
+            1,
+            open_slot,
+        );
+        let scope = ChannelDelegationScope {
+            channel_id: keys.address().to_bytes(),
+            spend_cap: denomination,
+            expiry_epoch: 10,
+        };
+        let spend_nonce = hex_decode_fixed::<32>(&proof_5.spend_ticket_nonce_hex).unwrap();
+        let bundle = passkey_ckpt.prove_pool_bundle(
+            pk_chan,
+            1,
+            scope,
+            pool_id,
+            root_5,
+            spend_nonce,
+            sibs_5,
+            proof_5.merkle_dirs,
+            [0x74; 32],
+        );
+        let open = client
+            .pool_open_channel(&PoolOpenChannelRequest {
+                pool_id_hex: hex_encode(&pool_id),
+                bundle_b64: BASE64.encode(bundle.to_bytes()),
+                open_slot,
+                refund_owner_hex: None,
+                current_slot: Some(open_slot + 1),
+                submit_onchain: false,
+                co_attestation_hex: None,
+            })
+            .unwrap();
+        assert_eq!(open.pool_root_hex, hex_encode(&root_5));
+        assert!(open.node_attestation_hex.is_some());
     }
 }

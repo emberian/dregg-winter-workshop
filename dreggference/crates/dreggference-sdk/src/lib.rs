@@ -74,12 +74,12 @@ pub fn operator_vault_pda(program_id: &Address, operator: &Address) -> (Address,
     Address::find_program_address(&[seeds::OPERATOR_VAULT, operator.as_ref()], program_id)
 }
 
-/// Canonical `DRGPOOL1` anonymous Merkle pool PDA: `[b"anonpool", pool_id]`.
+/// Canonical `DRGPOOL2` anonymous Merkle pool PDA: `[b"anonpool", pool_id]`.
 pub fn anon_pool_pda(program_id: &Address, pool_id: &[u8; 32]) -> (Address, u8) {
     Address::find_program_address(&[SEED_ANON_POOL, pool_id], program_id)
 }
 
-/// Canonical `DRGPVLT1` anonymous pool SOL vault PDA: `[b"anonpool_vault", pool_id]`.
+/// Canonical `DRGPVLT2` anonymous pool SOL vault PDA: `[b"anonpool_vault", pool_id]`.
 pub fn anon_pool_vault_pda(program_id: &Address, pool_id: &[u8; 32]) -> (Address, u8) {
     Address::find_program_address(&[SEED_ANON_POOL_VAULT, pool_id], program_id)
 }
@@ -283,11 +283,12 @@ pub fn ix_advance_operator_epoch(
 }
 
 // -----------------------------------------------------------------------------------------------
-// `DRGPOOL1` Anonymous Merkle Pool & `qsag` `SPEND_ATOMIC_1TX` Instruction Builders
+// `DRGPOOL2` Anonymous Merkle Pool & `qsag` `SPEND_ATOMIC_1TX` Instruction Builders
 // -----------------------------------------------------------------------------------------------
 
-/// `INIT_ANON_POOL` (opcode `17`): creates `[b"anonpool", pool_id]` (`DRGPOOL1`) and
-/// `[b"anonpool_vault", pool_id]` (`DRGPVLT1`) with `depth in 1..=20` and fixed `denomination`.
+/// `INIT_ANON_POOL` (opcode `17`): creates `[b"anonpool", pool_id]` (`DRGPOOL2`) and
+/// `[b"anonpool_vault", pool_id]` (`DRGPVLT2`, pinning the `VERIFIED_OPEN` attesters) with
+/// `depth in 1..=20` and fixed `denomination`.
 pub fn ix_init_anon_pool(
     program_id: &Address,
     authority: &Address,
@@ -834,7 +835,10 @@ mod tests {
         let program_id = Address::new_from_array([0xA1; 32]);
         let qsag_program = Address::new_from_array([0xB2; 32]);
         let authority = Address::new_from_array([0x11; 32]);
-        let verifier = Address::new_from_array([0x22; 32]);
+        let attesters = dreggference_wire::anon_pool::PoolAttesters {
+            keys: [[0x22; 32], [0x24; 32], [0x26; 32]],
+            vendors: [1, 2, 3],
+        };
         let depositor = Address::new_from_array([0x33; 32]);
         let relayer = Address::new_from_array([0x44; 32]);
         let worker = Address::new_from_array([0x55; 32]);
@@ -867,7 +871,7 @@ mod tests {
             payment_mint: NATIVE_SOL_MINT,
             denomination: denom,
             qsag_vault: qsag_vault.to_bytes(),
-            verifier_authority: verifier.to_bytes(),
+            attesters,
             depth: ANON_POOL_DEPTH as u8,
         };
         let ix_init = ix_init_anon_pool(&program_id, &authority, &init_args);
@@ -970,8 +974,7 @@ mod tests {
             pk_chan.to_bytes(),
             refund_owner.to_bytes(),
         );
-        let ix_open =
-            ix_open_anon_pool_channel(&program_id, &relayer, &verifier, &keys, &open_args);
+        let ix_open = ix_open_anon_pool_channel(&program_id, &relayer, &keys, &open_args);
         assert_eq!(ix_open.data[0], ix::OPEN_ANON_POOL_CHANNEL);
         assert_eq!(
             OpenAnonPoolChannelArgs::decode(&ix_open.data[1..]),
@@ -979,7 +982,10 @@ mod tests {
         );
         assert_eq!(ix_open.accounts.len(), 10);
         assert_eq!(ix_open.accounts[0], AccountMeta::new(relayer, true));
-        assert_eq!(ix_open.accounts[1], AccountMeta::new_readonly(verifier, true));
+        assert_eq!(
+            ix_open.accounts[1],
+            AccountMeta::new_readonly(instructions_sysvar_address(), false)
+        );
         assert_eq!(ix_open.accounts[2], AccountMeta::new_readonly(pool, false));
         assert_eq!(ix_open.accounts[3], AccountMeta::new(vault, false));
         assert_eq!(ix_open.accounts[4], AccountMeta::new(null_pda, false));
@@ -988,5 +994,39 @@ mod tests {
             ix_open.accounts[9],
             AccountMeta::new_readonly(system_program::ID, false)
         );
+
+        // The attestation precompile reads the signed message in place from the open, so the
+        // two-instruction transaction fits the 1,232 B packet with room to spare.
+        let ix_att = crate::channel::ix_verified_open_attestation(
+            &[([0x22; 32], [0x5A; 64]), ([0x26; 32], [0x5B; 64])],
+            1,
+        );
+        assert_eq!(ix_att.program_id, ed25519_program_address());
+        assert_eq!(ix_att.data.len(), 222);
+        let m = usize::from(dreggference_wire::anon_pool::VERIFIED_OPEN_MESSAGE_OFFSET);
+        assert_eq!(&ix_open.data[m..m + 226], &claim.verified_open_message()[..]);
+        let message = solana_message::Message::new(&[ix_att, ix_open], Some(&relayer));
+        let compact = |n: usize| if n < 0x80 { 1 } else if n < 0x4000 { 2 } else { 3 };
+        let sigs = usize::from(message.header.num_required_signatures);
+        let keys = message.account_keys.len();
+        let tx_bytes = compact(sigs)
+            + 64 * sigs
+            + 3
+            + compact(keys)
+            + 32 * keys
+            + 32
+            + compact(message.instructions.len())
+            + message
+                .instructions
+                .iter()
+                .map(|ci| {
+                    1 + compact(ci.accounts.len())
+                        + ci.accounts.len()
+                        + compact(ci.data.len())
+                        + ci.data.len()
+                })
+                .sum::<usize>();
+        assert!(tx_bytes <= 1_232, "attested open transaction is {tx_bytes} B");
+        assert_eq!(tx_bytes, 1_049);
     }
 }

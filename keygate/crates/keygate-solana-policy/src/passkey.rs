@@ -108,13 +108,33 @@ pub struct PasskeyAssertion {
     pub signature: Vec<u8>,
 }
 
-/// Relying-party and `DRGPOOL1` anonymous Merkle-pool policy for verifying known-key-unlinkable
+/// On-chain `DRGPOOL2` account discriminator (`8` bytes).
+pub const DRGPOOL2_DISC: [u8; 8] = *b"DRGPOOL2";
+/// On-chain `DRGPOOL2` frontier depth (`20`, matching `dreggference_wire::anon_pool::ANON_POOL_DEPTH`).
+pub const DRGPOOL2_FRONTIER_DEPTH: usize = DEFAULT_POOL_DEPTH;
+/// `DRGPOOL2` fast root-ring capacity (`224` most recent roots).
+pub const DRGPOOL2_RECENT_ROOTS_CAP: usize = 224;
+/// `DRGPOOL2` checkpoint root-ring capacity (`64` checkpoints, every `64`th deposit).
+pub const DRGPOOL2_CHECKPOINT_ROOTS_CAP: usize = 64;
+/// Deposits between consecutive `DRGPOOL2` checkpoints (`4,096`-deposit eviction resistance).
+pub const DRGPOOL2_CHECKPOINT_INTERVAL: u32 = 64;
+/// Maximum combined roots mirrored from both `DRGPOOL2` rings (`224 + 64 = 288`).
+pub const DRGPOOL2_MAX_VALID_ROOTS: usize =
+    DRGPOOL2_RECENT_ROOTS_CAP + DRGPOOL2_CHECKPOINT_ROOTS_CAP;
+/// Exact packed byte length of an on-chain `DRGPOOL2` pool account (`9,974 B`).
+pub const DRGPOOL2_STATE_LEN: usize = 118
+    + DRGPOOL2_FRONTIER_DEPTH * 32
+    + DRGPOOL2_RECENT_ROOTS_CAP * 32
+    + DRGPOOL2_CHECKPOINT_ROOTS_CAP * 32;
+
+/// Relying-party and `DRGPOOL2` anonymous Merkle-pool policy for verifying known-key-unlinkable
 /// `DRGDEL02` v3 bundles without pinning or revealing any individual hardware passkey `(qx, qy)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AnonPoolPolicy {
-    /// Stable pool identifier (matches on-chain `DRGPOOL1` `pool_id`).
+    /// Stable pool identifier (matches on-chain `DRGPOOL2` `pool_id`).
     pub pool_id: [u8; 32],
-    /// Accepted recent `DRGPOOL1` `sol_blake3` Merkle roots (`64`-root ring buffer).
+    /// Accepted `DRGPOOL2` `sol_blake3` Merkle roots mirroring BOTH on-chain root rings
+    /// (the `224`-root fast ring and the `64`-root checkpoint ring).
     pub valid_pool_roots: Vec<[u8; 32]>,
     /// Required Merkle depth (`FAST_POOL_DEPTH = 10` or `DEFAULT_POOL_DEPTH = 20`).
     pub expected_depth: usize,
@@ -124,6 +144,112 @@ pub struct AnonPoolPolicy {
     pub origin: String,
     /// Spend and velocity ceilings channels enrolled from this pool must stay inside.
     pub ceilings: PasskeyCeilings,
+}
+
+impl AnonPoolPolicy {
+    /// Check whether `root` is non-zero and present in `self.valid_pool_roots` (covering both
+    /// mirrored `DRGPOOL2` fast and checkpoint rings).
+    pub fn is_known_root(&self, root: &[u8; 32]) -> bool {
+        if *root == [0u8; 32] {
+            return false;
+        }
+        let mut found = false;
+        for candidate in &self.valid_pool_roots {
+            let mut diff = 0u8;
+            for i in 0..32 {
+                diff |= candidate[i] ^ root[i];
+            }
+            found |= diff == 0;
+        }
+        found
+    }
+
+    /// Replace `valid_pool_roots` with the deduplicated union of both `DRGPOOL2` rings:
+    /// `fast_roots` (`<= 224` recent roots) and `checkpoint_roots` (`<= 64` checkpoint roots),
+    /// skipping any all-zero unwritten slots.
+    pub fn set_roots_from_rings(
+        &mut self,
+        fast_roots: &[[u8; 32]],
+        checkpoint_roots: &[[u8; 32]],
+    ) {
+        self.valid_pool_roots.clear();
+        self.valid_pool_roots
+            .reserve(fast_roots.len() + checkpoint_roots.len());
+        for &root in fast_roots.iter().chain(checkpoint_roots.iter()) {
+            if root != [0u8; 32] && !self.valid_pool_roots.contains(&root) {
+                self.valid_pool_roots.push(root);
+            }
+        }
+    }
+
+    /// Mirror BOTH the fast ring (`<= 224` roots) and checkpoint ring (`<= 64` roots) directly
+    /// from a packed `9,974 B` on-chain `DRGPOOL2` account buffer, enforcing matching `pool_id`
+    /// and `expected_depth`.
+    pub fn sync_from_drgpool2_account(&mut self, account_data: &[u8]) -> Result<(), PasskeyError> {
+        const POOL_ID_OFF: usize = 8;
+        const DENOM_OFF: usize = 72;
+        const DEPTH_OFF: usize = 112;
+        const NEXT_LEAF_OFF: usize = 114;
+        const RECENT_ROOTS_OFF: usize = 118 + DRGPOOL2_FRONTIER_DEPTH * 32;
+        const CHECKPOINT_ROOTS_OFF: usize = RECENT_ROOTS_OFF + DRGPOOL2_RECENT_ROOTS_CAP * 32;
+
+        if account_data.len() != DRGPOOL2_STATE_LEN || account_data[..8] != DRGPOOL2_DISC {
+            return Err(PasskeyError::MalformedBundle(
+                "invalid DRGPOOL2 account discriminator or length".into(),
+            ));
+        }
+        let acct_pool_id: [u8; 32] = account_data[POOL_ID_OFF..POOL_ID_OFF + 32]
+            .try_into()
+            .expect("32");
+        if acct_pool_id == [0u8; 32] {
+            return Err(PasskeyError::ZeroPoolIdentifier("pool_id"));
+        }
+        if acct_pool_id != self.pool_id {
+            return Err(PasskeyError::PoolIdMismatch);
+        }
+        let denomination = u64::from_le_bytes(
+            account_data[DENOM_OFF..DENOM_OFF + 8]
+                .try_into()
+                .expect("8"),
+        );
+        if denomination == 0 {
+            return Err(PasskeyError::MalformedBundle(
+                "DRGPOOL2 account has zero denomination".into(),
+            ));
+        }
+        let depth = usize::from(account_data[DEPTH_OFF]);
+        if depth == 0 || depth > DRGPOOL2_FRONTIER_DEPTH || depth != self.expected_depth {
+            return Err(PasskeyError::InvalidPoolDepth {
+                expected: self.expected_depth,
+                got: depth,
+            });
+        }
+        let next_leaf_index = u32::from_le_bytes(
+            account_data[NEXT_LEAF_OFF..NEXT_LEAF_OFF + 4]
+                .try_into()
+                .expect("4"),
+        );
+        if next_leaf_index > (1u32 << depth) {
+            return Err(PasskeyError::MalformedBundle(
+                "DRGPOOL2 next_leaf_index exceeds pool capacity".into(),
+            ));
+        }
+        let fast_count = (next_leaf_index as usize + 1).min(DRGPOOL2_RECENT_ROOTS_CAP);
+        let ckpt_count =
+            ((next_leaf_index / DRGPOOL2_CHECKPOINT_INTERVAL) as usize).min(DRGPOOL2_CHECKPOINT_ROOTS_CAP);
+        let mut fast = Vec::with_capacity(fast_count);
+        for i in 0..fast_count {
+            let off = RECENT_ROOTS_OFF + i * 32;
+            fast.push(account_data[off..off + 32].try_into().expect("32"));
+        }
+        let mut checkpoints = Vec::with_capacity(ckpt_count);
+        for i in 0..ckpt_count {
+            let off = CHECKPOINT_ROOTS_OFF + i * 32;
+            checkpoints.push(account_data[off..off + 32].try_into().expect("32"));
+        }
+        self.set_roots_from_rings(&fast, &checkpoints);
+        Ok(())
+    }
 }
 
 /// Verified anonymous-pool delegation output (`pool_id` + `chan_nym` + `nullifier` + `pool_root`).
@@ -423,7 +549,7 @@ pub fn verify_anon_pool_zk_bundle(
             got: bundle.pool.depth,
         });
     }
-    if !policy.valid_pool_roots.contains(&bundle.pool.pool_root) {
+    if !policy.is_known_root(&bundle.pool.pool_root) {
         return Err(PasskeyError::UnknownPoolRoot);
     }
     if bundle.pool.chan_nym == [0u8; 32] {
@@ -1200,5 +1326,125 @@ mod tests {
             verify_anon_pool_zk_bundle(&policy, &pk_chan, 3, &SCOPE, &ticket_nonce, &tampered_null.to_bytes()),
             Err(PasskeyError::ZkProofRejected(_))
         ));
+    }
+
+    #[test]
+    fn anon_pool_policy_syncs_and_accepts_both_drgpool2_fast_and_checkpoint_rings() {
+        let pk = SoftPasskey::generate();
+        let (qx, qy) = pk.pubkey_xy();
+        let pool_id = [0xB7; 32];
+        let nk = derive_pool_nullifier_key(&[0x7Du8; 32], &pool_id);
+        let id_leaf = pool_id_leaf(&qx, &qy, &nk);
+
+        let depth = FAST_POOL_DEPTH;
+        let sibs_ckpt: Vec<[u8; 32]> = (0..depth)
+            .map(|lvl| *blake3::hash(&[0x61, lvl as u8]).as_bytes())
+            .collect();
+        let dirs_ckpt: Vec<bool> = (0..depth).map(|lvl| (lvl & 1) == 0).collect();
+        let checkpoint_root = pool_merkle_root(&id_leaf, &sibs_ckpt, &dirs_ckpt);
+
+        let sibs_fast: Vec<[u8; 32]> = (0..depth)
+            .map(|lvl| *blake3::hash(&[0x62, lvl as u8]).as_bytes())
+            .collect();
+        let dirs_fast: Vec<bool> = (0..depth).map(|lvl| (lvl & 1) == 1).collect();
+        let fast_root = pool_merkle_root(&id_leaf, &sibs_fast, &dirs_fast);
+
+        // Construct a packed 9,974 B DRGPOOL2 account after 260 deposits:
+        // - fast ring holds 224 slots (`fast_root` in slot 260 % 224 = 36),
+        // - checkpoint ring holds 4 slots (64, 128, 192, 256), with `checkpoint_root` in slot 0
+        //   (already evicted from the 224-slot fast ring!).
+        assert_eq!(DRGPOOL2_STATE_LEN, 9_974);
+        let mut acct = vec![0u8; DRGPOOL2_STATE_LEN];
+        acct[0..8].copy_from_slice(&DRGPOOL2_DISC);
+        acct[8..40].copy_from_slice(&pool_id);
+        acct[72..80].copy_from_slice(&100_000_000u64.to_le_bytes());
+        acct[112] = depth as u8;
+        acct[113] = 254;
+        acct[114..118].copy_from_slice(&260u32.to_le_bytes());
+        let recent_off = 118 + DRGPOOL2_FRONTIER_DEPTH * 32;
+        let ckpt_off = recent_off + DRGPOOL2_RECENT_ROOTS_CAP * 32;
+        for i in 0..DRGPOOL2_RECENT_ROOTS_CAP {
+            let mut r = [0u8; 32];
+            r[..4].copy_from_slice(&((i + 100) as u32).to_le_bytes());
+            r[31] = 0xAA;
+            acct[recent_off + i * 32..recent_off + (i + 1) * 32].copy_from_slice(&r);
+        }
+        acct[recent_off + 36 * 32..recent_off + 37 * 32].copy_from_slice(&fast_root);
+        // Checkpoint 0 (64th deposit) holds `checkpoint_root` (NOT in fast ring!).
+        acct[ckpt_off..ckpt_off + 32].copy_from_slice(&checkpoint_root);
+        // Unwritten checkpoint slot 4 must be IGNORED even if poisoned!
+        let poisoned_unwritten = [0xEE; 32];
+        acct[ckpt_off + 4 * 32..ckpt_off + 5 * 32].copy_from_slice(&poisoned_unwritten);
+
+        let mut policy = AnonPoolPolicy {
+            pool_id,
+            valid_pool_roots: Vec::new(),
+            expected_depth: depth,
+            rp_id_hash: digest::digest(&digest::SHA256, RP_ID.as_bytes())
+                .as_ref()
+                .try_into()
+                .unwrap(),
+            origin: ORIGIN.into(),
+            ceilings: CEIL,
+        };
+        policy
+            .sync_from_drgpool2_account(&acct)
+            .expect("sync from DRGPOOL2 account");
+        assert!(policy.is_known_root(&fast_root));
+        assert!(policy.is_known_root(&checkpoint_root));
+        assert!(!policy.is_known_root(&poisoned_unwritten));
+        assert!(!policy.is_known_root(&[0u8; 32]));
+
+        // Both a checkpoint-ring ZK bundle AND a fast-ring ZK bundle verify against the synced policy!
+        let pk_chan = [0x45; 32];
+        let ticket_nonce = spend_ticket_nonce(&pool_id);
+        let bundle_ckpt = pk.delegate_anon_pool_zk(
+            &pk_chan,
+            3,
+            &SCOPE,
+            pool_id,
+            checkpoint_root,
+            ticket_nonce,
+            &PoolWitness {
+                nk,
+                merkle_sibs: sibs_ckpt,
+                merkle_dirs: dirs_ckpt,
+            },
+            [0x41; 32],
+        );
+        let v_ckpt =
+            verify_anon_pool_spend_zk_bundle(&policy, &pk_chan, 3, &SCOPE, &bundle_ckpt.to_bytes())
+                .expect("checkpoint-ring root must verify");
+        assert_eq!(v_ckpt.pool_root, checkpoint_root);
+
+        let bundle_fast = pk.delegate_anon_pool_zk(
+            &pk_chan,
+            3,
+            &SCOPE,
+            pool_id,
+            fast_root,
+            ticket_nonce,
+            &PoolWitness {
+                nk,
+                merkle_sibs: sibs_fast,
+                merkle_dirs: dirs_fast,
+            },
+            [0x42; 32],
+        );
+        let v_fast =
+            verify_anon_pool_spend_zk_bundle(&policy, &pk_chan, 3, &SCOPE, &bundle_fast.to_bytes())
+                .expect("fast-ring root must verify");
+        assert_eq!(v_fast.pool_root, fast_root);
+
+        // Wrong pool_id or discriminator fails closed!
+        let mut bad_disc = acct.clone();
+        bad_disc[7] = b'1';
+        assert!(policy.sync_from_drgpool2_account(&bad_disc).is_err());
+        let mut wrong_pid = acct;
+        wrong_pid[8] ^= 1;
+        assert_eq!(
+            policy.sync_from_drgpool2_account(&wrong_pid),
+            Err(PasskeyError::PoolIdMismatch)
+        );
     }
 }

@@ -57,10 +57,10 @@ pub const BLAKE3_KEYED_ROOT_FLAGS: u32 = CHUNK_START | CHUNK_END | ROOT | KEYED_
 pub struct PoolStatement {
     /// Merkle tree depth `D` (`1..=MAX_POOL_DEPTH`; production default `20`, fast `10`).
     pub depth: usize,
-    /// Stable non-zero `DRGPOOL1` pool identifier bound into the Fiat-Shamir transcript and
+    /// Stable non-zero `DRGPOOL2` pool identifier bound into the Fiat-Shamir transcript and
     /// canonical spend/redelegation `ticket_nonce` derivations.
     pub pool_id: [u8; 32],
-    /// On-chain `DRGPOOL1` `sol_blake3` Merkle root (`cur_D == pool_root`).
+    /// On-chain `DRGPOOL2` `sol_blake3` Merkle root (`cur_D == pool_root`).
     pub pool_root: [u8; 32],
     /// Target channel PDA (`chan_nym = BLAKE3_KEYED(K_CHANYM, nk || channel_pda)`).
     pub channel_pda: [u8; 32],
@@ -228,7 +228,7 @@ pub fn spend_ticket_nonce(pool_id: &[u8; 32]) -> [u8; 32] {
 /// `BLAKE3_KEYED(BLAKE3("DRGDEL02/REDELEGATE/v1" || pool_id), channel_pda || epoch_le8)`.
 ///
 /// Cryptographically disjoint from [`spend_ticket_nonce`], so a re-delegation proof can never
-/// open a new funded channel from `DRGPOOL1`.
+/// open a new funded channel from `DRGPOOL2`.
 pub fn redelegation_ticket_nonce(
     pool_id: &[u8; 32],
     channel_pda: &[u8; 32],
