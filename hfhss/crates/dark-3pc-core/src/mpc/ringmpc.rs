@@ -695,7 +695,7 @@ impl Party {
         let (call, d, a, b) = self.begin(None);
         let me = self.id;
         if me == d {
-            let pad = R::mac_rands(&mut self.ps(b, "zero/mac", call), R::wire_m(w).len());
+            let pad = R::mac_rands(&mut self.ps(b, "zero/base-mac", call), R::wire_m(w).len());
             self.net.exchange(vec![(a, R::mac_enc(&R::mac_vadd(R::wire_m(w), &pad)))], &[], Traffic::Online);
             return;
         }
@@ -705,7 +705,7 @@ impl Party {
             if md.len() != m.len() { wire_value(Err::<(), _>(WireError::InvalidLength)); }
             m = R::mac_vadd(&m, &md);
         } else {
-            let pad = R::mac_rands(&mut self.ps(d, "zero/mac", call), m.len());
+            let pad = R::mac_rands(&mut self.ps(d, "zero/base-mac", call), m.len());
             m = R::mac_vsub(&m, &pad);
         }
         self.record_test_a::<R>(d, &m);
