@@ -1,0 +1,28 @@
+[package]
+name = "dregg-id"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0 OR MIT"
+description = "Unified #![no_std] Ed448, X448, Decaf448, ML-KEM-768, NodeDescriptor, EpochDirectory, FraudProofEnvelope, and DRGNET01 hybrid PQ transport"
+
+[features]
+default = ["std"]
+alloc = ["zeroize/alloc"]
+std = ["alloc", "dep:chacha20poly1305", "dep:rand", "blake3/std", "zeroize/std"]
+
+[dependencies]
+blake3 = { version = "1", default-features = false }
+sha3 = { version = "0.10", default-features = false }
+subtle = { version = "2", default-features = false }
+zeroize = { version = "1", default-features = false }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"], optional = true }
+rand = { version = "0.8", optional = true }
+
+[dev-dependencies]
+ed448-goldilocks-plus = "0.18"
+rand = "0.8"
+rand_chacha = "0.3"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }
