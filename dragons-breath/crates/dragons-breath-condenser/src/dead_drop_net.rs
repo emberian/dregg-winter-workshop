@@ -37,11 +37,11 @@ use dark_pouw::stream_reinspire::{
 };
 use dragons_breath_core::field::Xof;
 use dregg_onion::conveyor::{
-    pack_data_cell, unpack_cell, CellClass, ConveyorError, ConveyorFaults, LiveTcpConveyor,
-    TcpConveyorClient,
+    pack_data_cell, pack_reply_data_cell, unpack_cell, unpack_reply_cell, CellClass, ConveyorError,
+    ConveyorFaults, CoverReturnPool, LiveTcpConveyor, TcpConveyorClient,
 };
 use dregg_onion::hornet::{
-    ClientCircuit, HornetError, RelayNode, SurbEnvelope, HOPS, SURB_ENVELOPE_LEN,
+    BackwardPacket, ClientCircuit, HornetError, RelayNode, SurbEnvelope, HOPS, SURB_ENVELOPE_LEN,
 };
 use dregg_onion::stamps::{
     BlindStamp, RelayStampVerifier, StampError, StampTier, BLIND_STAMP_WIRE_BYTES,
@@ -120,6 +120,40 @@ fn hex_digest(d: &[u8; 32]) -> String {
     d.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+#[inline]
+fn read_u16_le(buf: &[u8], off: usize) -> Option<u16> {
+    let s = buf.get(off..off.checked_add(2)?)?;
+    Some(u16::from_le_bytes([s[0], s[1]]))
+}
+
+#[inline]
+fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
+    let s = buf.get(off..off.checked_add(4)?)?;
+    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+#[inline]
+fn read_u64_le(buf: &[u8], off: usize) -> Option<u64> {
+    let s = buf.get(off..off.checked_add(8)?)?;
+    Some(u64::from_le_bytes([
+        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+    ]))
+}
+
+#[inline]
+fn read_array_32(buf: &[u8], off: usize) -> Option<[u8; 32]> {
+    let s = buf.get(off..off.checked_add(32)?)?;
+    let mut out = [0u8; 32];
+    out.copy_from_slice(s);
+    Some(out)
+}
+
+#[inline]
+fn lock_board<T>(m: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, DeadDropError> {
+    m.lock()
+        .map_err(|_| DeadDropError::BadParams("internal replica lock poisoned"))
+}
+
 // ---------------------------------------------------------------------------------------------
 // Server (Immutable Epoch Rollover + Batched L2-Tiled DPF-XOR + StreamReinsPIRe-PIR)
 // ---------------------------------------------------------------------------------------------
@@ -190,12 +224,12 @@ impl Replica {
 
     /// Post directly into the active open epoch `E` (never touches frozen epochs).
     pub fn post_direct(&self, payload: &[u8]) -> Result<Receipt, DeadDropError> {
-        self.manager.lock().expect("manager lock").post(payload)
+        lock_board(&self.manager)?.post(payload)
     }
 
     /// Atomically freeze active epoch `E` into an immutable [`FrozenEpochBoard`] and open `E + 1`.
     pub fn rollover_direct(&self) -> Result<Arc<FrozenEpochBoard>, DeadDropError> {
-        self.manager.lock().expect("manager lock").rollover()
+        lock_board(&self.manager)?.rollover()
     }
 
     /// Answer a single BGI16 DPF-XOR query against frozen `epoch` (lock-free once looked up) or
@@ -205,12 +239,12 @@ impl Replica {
         epoch: u64,
         key: &DpfKey,
     ) -> Result<([u8; 32], Vec<u8>), DeadDropError> {
-        let frozen_opt = self.manager.lock().expect("manager lock").frozen_epoch(epoch);
+        let frozen_opt = lock_board(&self.manager)?.frozen_epoch(epoch);
         if let Some(frozen) = frozen_opt {
             let ans = frozen.dpf_answer(key)?;
             return Ok((frozen.digest(), ans));
         }
-        let mgr = self.manager.lock().expect("manager lock");
+        let mgr = lock_board(&self.manager)?;
         let active = mgr.active();
         if active.epoch() != epoch {
             return Err(DeadDropError::BadParams("unknown epoch for DPF PIR"));
@@ -226,12 +260,12 @@ impl Replica {
         epoch: u64,
         keys: &[DpfKey],
     ) -> Result<([u8; 32], Vec<Vec<u8>>), DeadDropError> {
-        let frozen_opt = self.manager.lock().expect("manager lock").frozen_epoch(epoch);
+        let frozen_opt = lock_board(&self.manager)?.frozen_epoch(epoch);
         if let Some(frozen) = frozen_opt {
             let answers = frozen.dpf_answer_batch(keys)?;
             return Ok((frozen.digest(), answers));
         }
-        let mgr = self.manager.lock().expect("manager lock");
+        let mgr = lock_board(&self.manager)?;
         let active = mgr.active();
         if active.epoch() != epoch {
             return Err(DeadDropError::BadParams("unknown epoch for batched DPF PIR"));
@@ -243,7 +277,7 @@ impl Replica {
     /// Retrieve (or build once for a frozen immutable epoch) the `StreamReinsPIRe-PIR` server & hint.
     fn rlwe_for_epoch(&self, epoch: Option<u64>) -> Result<Arc<CachedRlwe>, DeadDropError> {
         let (target_epoch, frozen_opt, active_board_opt) = {
-            let mgr = self.manager.lock().expect("manager lock");
+            let mgr = lock_board(&self.manager)?;
             let ep = match epoch {
                 Some(e) => e,
                 None => mgr
@@ -263,7 +297,7 @@ impl Replica {
         // Fast immutable path: frozen epochs are built AT MOST ONCE and NEVER invalidated by /post!
         if let Some(frozen) = frozen_opt {
             {
-                let cache = self.rlwe_frozen.lock().expect("rlwe frozen cache");
+                let cache = lock_board(&self.rlwe_frozen)?;
                 if let Some(entry) = cache.get(&target_epoch) {
                     return Ok(entry.clone());
                 }
@@ -276,7 +310,7 @@ impl Replica {
                 server: Arc::new(srv),
                 hint_bytes: hint.to_bytes(),
             });
-            let mut cache = self.rlwe_frozen.lock().expect("rlwe frozen cache");
+            let mut cache = lock_board(&self.rlwe_frozen)?;
             cache.insert(target_epoch, entry.clone());
             // Keep cache bounded alongside frozen epoch retention.
             while cache.len() > EpochBoardManager::DEFAULT_RETAINED_EPOCHS + 2 {
@@ -288,8 +322,10 @@ impl Replica {
         }
 
         // Un-frozen active epoch fallback.
-        let b = active_board_opt.expect("active board");
-        let mut cache = self.rlwe_active.lock().expect("rlwe active cache");
+        let Some(b) = active_board_opt else {
+            return Err(DeadDropError::BadParams("requested epoch not found"));
+        };
+        let mut cache = lock_board(&self.rlwe_active)?;
         if let Some((ep, entry)) = cache.as_ref() {
             if *ep == target_epoch && entry.filled == b.filled() {
                 return Ok(entry.clone());
@@ -328,13 +364,15 @@ impl Replica {
         let mut rec = vec![kind];
         rec.extend_from_slice(&(q.len() as u32).to_le_bytes());
         rec.extend_from_slice(q);
-        f.lock().expect("query log lock").write_all(&rec)
+        f.lock()
+            .map_err(|_| io::Error::other("query log lock poisoned"))?
+            .write_all(&rec)
     }
 
     /// Legacy SimplePIR snapshot for tiny `< 1 KiB` boards only.
     fn snapshot(&self) -> Result<Arc<Snapshot>, DeadDropError> {
-        let mut cache = self.snapshot.lock().expect("snapshot lock");
-        let board = self.manager.lock().expect("manager lock").active().clone();
+        let mut cache = lock_board(&self.snapshot)?;
+        let board = lock_board(&self.manager)?.active().clone();
         if board.slot_bytes() >= SIMPLE_PIR_MAX_SLOT_BYTES {
             return Err(DeadDropError::BadParams(
                 "SimplePIR disabled for slot_bytes >= 1024; use /hint-rlwe + /pir-rlwe or /pir-dpf",
@@ -382,7 +420,9 @@ impl Replica {
         let (path, q_epoch) = Self::parse_epoch_query(raw_path);
         match (method, path) {
             ("GET", "/epoch-meta") => {
-                let mgr = self.manager.lock().expect("manager lock");
+                let Ok(mgr) = self.manager.lock() else {
+                    return fail(500, "internal replica lock poisoned");
+                };
                 let b = mgr.active();
                 let frozen_json: Vec<Value> = mgr
                     .frozen_epochs()
@@ -414,7 +454,10 @@ impl Replica {
             },
             ("POST", "/rollover") => match self.rollover_direct() {
                 Ok(frozen) => {
-                    let active_epoch = self.manager.lock().expect("manager lock").active().epoch();
+                    let Ok(mgr) = self.manager.lock() else {
+                        return fail(500, "internal replica lock poisoned");
+                    };
+                    let active_epoch = mgr.active().epoch();
                     let v = json!({
                         "frozen_epoch": frozen.epoch(),
                         "active_epoch": active_epoch,
@@ -432,7 +475,10 @@ impl Replica {
                     return fail(500, e);
                 }
                 if let Some(ep) = q_epoch {
-                    let frozen_opt = self.manager.lock().expect("manager lock").frozen_epoch(ep);
+                    let frozen_opt = match self.manager.lock() {
+                        Ok(mgr) => mgr.frozen_epoch(ep),
+                        Err(_) => return fail(500, "internal replica lock poisoned"),
+                    };
                     if let Some(frozen) = frozen_opt {
                         return match xor_answer(frozen.board(), &XorQuery(body.to_vec())) {
                             Ok(a) => ok([&frozen.digest()[..], &a].concat()),
@@ -440,7 +486,9 @@ impl Replica {
                         };
                     }
                 }
-                let mgr = self.manager.lock().expect("manager lock");
+                let Ok(mgr) = self.manager.lock() else {
+                    return fail(500, "internal replica lock poisoned");
+                };
                 let b = mgr.active();
                 if let Some(ep) = q_epoch {
                     if b.epoch() != ep {
@@ -453,13 +501,12 @@ impl Replica {
                 }
             }
             ("POST", "/pir-dpf") => {
-                if body.len() < 8 {
+                let Some(epoch) = read_u64_le(body, 0) else {
                     return fail(400, "malformed DPF query");
-                }
+                };
                 if let Err(e) = self.log(3, body) {
                     return fail(500, e);
                 }
-                let epoch = u64::from_le_bytes(body[..8].try_into().unwrap());
                 let key = match DpfKey::from_bytes(&body[8..]) {
                     Ok(k) => k,
                     Err(e) => return fail(400, e),
@@ -470,23 +517,25 @@ impl Replica {
                 }
             }
             ("POST", "/pir-dpf-batch") => {
-                if body.len() < 12 {
+                let (Some(epoch), Some(q_count_u32)) = (read_u64_le(body, 0), read_u32_le(body, 8)) else {
                     return fail(400, "malformed batched DPF query");
-                }
+                };
                 if let Err(e) = self.log(3, body) {
                     return fail(500, e);
                 }
-                let epoch = u64::from_le_bytes(body[0..8].try_into().unwrap());
-                let q_count = u32::from_le_bytes(body[8..12].try_into().unwrap()) as usize;
+                let q_count = q_count_u32 as usize;
+                // Bound allocation strictly by body length (each key carries >= 2 B length header).
+                if q_count > (body.len() - 12) / 2 {
+                    return fail(400, "DPF batch count exceeds body length");
+                }
                 let mut off = 12usize;
                 let mut keys = Vec::with_capacity(q_count);
                 for _ in 0..q_count {
-                    if off + 2 > body.len() {
+                    let Some(klen) = read_u16_le(body, off).map(|v| v as usize) else {
                         return fail(400, "truncated DPF batch key header");
-                    }
-                    let klen = u16::from_le_bytes(body[off..off + 2].try_into().unwrap()) as usize;
+                    };
                     off += 2;
-                    if off + klen > body.len() {
+                    if klen > body.len().saturating_sub(off) {
                         return fail(400, "truncated DPF batch key");
                     }
                     match DpfKey::from_bytes(&body[off..off + klen]) {
@@ -516,15 +565,14 @@ impl Replica {
                 Err(e) => fail(404, e),
             },
             ("POST", "/pir-rlwe") => {
-                if body.len() < 12 {
+                let (Some(epoch), Some(ksk_len_u32)) = (read_u64_le(body, 0), read_u32_le(body, 8)) else {
                     return fail(400, "malformed StreamReinsPIRe-PIR request");
-                }
+                };
                 if let Err(e) = self.log(4, body) {
                     return fail(500, e);
                 }
-                let epoch = u64::from_le_bytes(body[0..8].try_into().unwrap());
-                let ksk_len = u32::from_le_bytes(body[8..12].try_into().unwrap()) as usize;
-                if 12 + ksk_len > body.len() {
+                let ksk_len = ksk_len_u32 as usize;
+                if ksk_len > body.len().saturating_sub(12) {
                     return fail(400, "truncated KskUpload in /pir-rlwe");
                 }
                 let ksk_bytes = &body[12..12 + ksk_len];
@@ -540,7 +588,10 @@ impl Replica {
                 Err(e) => fail(500, e),
             },
             ("POST", "/pir-lwe") => {
-                if body.len() < 8 || (body.len() - 8) % 4 != 0 {
+                let Some(client_filled) = read_u64_le(body, 0) else {
+                    return fail(400, "malformed query");
+                };
+                if (body.len() - 8) % 4 != 0 {
                     return fail(400, "malformed query");
                 }
                 if let Err(e) = self.log(2, &body[8..]) {
@@ -551,10 +602,15 @@ impl Replica {
                     Err(e @ DeadDropError::BadParams(_)) => return fail(400, e),
                     Err(e) => return fail(500, e),
                 };
-                if u64::from_le_bytes(body[..8].try_into().unwrap()) != s.filled as u64 {
+                if client_filled != s.filled as u64 {
                     return fail(409, "the board changed since the hint was fetched");
                 }
-                let q = LweQuery(body[8..].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect());
+                let q = LweQuery(
+                    body[8..]
+                        .chunks_exact(4)
+                        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect(),
+                );
                 match s.pir.answer(&q) {
                     Ok(a) => ok(a.iter().flat_map(|v| v.to_le_bytes()).collect()),
                     Err(e) => fail(400, e),
@@ -569,7 +625,10 @@ impl Replica {
         stream.set_read_timeout(Some(TIMEOUT))?;
         stream.set_write_timeout(Some(TIMEOUT))?;
         let max_body = {
-            let mgr = self.manager.lock().expect("manager lock");
+            let mgr = self
+                .manager
+                .lock()
+                .map_err(|_| io::Error::other("manager lock poisoned"))?;
             let b = mgr.active();
             (2 * 1024 * 1024).max(8 + 4 * b.n_slots()).max(b.slot_bytes())
         };
@@ -940,13 +999,15 @@ pub fn pickup_lwe_tcp(replica: SocketAddr, receipt: &Receipt, rng: &mut Xof) -> 
     if raw.len() != 48 + params.hint_bytes() {
         return Err(DropError::Protocol("hint has the wrong length"));
     }
-    let a_seed: [u8; 32] = raw[16..48].try_into().unwrap();
-    if u64::from_le_bytes(raw[8..16].try_into().unwrap()) != params.lwe_dim as u64
-        || a_seed != lwe_a_seed(ep, n_slots, slot_bytes)
-    {
+    let a_seed = read_array_32(&raw, 16).ok_or(DropError::Protocol("hint has the wrong length"))?;
+    let lwe_dim = read_u64_le(&raw, 8).ok_or(DropError::Protocol("hint has the wrong length"))?;
+    if lwe_dim != params.lwe_dim as u64 || a_seed != lwe_a_seed(ep, n_slots, slot_bytes) {
         return Err(DropError::Protocol("server proposed parameters other than the standard ones"));
     }
-    let h = raw[48..].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let h = raw[48..]
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
     let client = LwePirClient::new(LweHint { params, a_seed, h });
     let (q, state) = client.query(receipt.slot, rng)?;
     let mut body = raw[..8].to_vec();
@@ -955,7 +1016,10 @@ pub fn pickup_lwe_tcp(replica: SocketAddr, receipt: &Receipt, rng: &mut Xof) -> 
     if a.len() != params.answer_bytes() {
         return Err(DropError::Protocol("answer has the wrong length"));
     }
-    let ans: Vec<u32> = a.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let ans: Vec<u32> = a
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
     Ok(open_slot(&client.recover(&state, &ans)?, receipt)?)
 }
 
@@ -1051,6 +1115,8 @@ impl OnionDeadDropGateway {
         let rep = replica.clone();
         let verifier = Arc::new(Mutex::new(stamp_verifier));
         let ver_worker = verifier.clone();
+        let cover_return_pool =
+            CoverReturnPool::provision(&relays, cohort_id, t_start, t_end, batch_size, class)?;
 
         let conveyor = LiveTcpConveyor::start(
             relays,
@@ -1062,35 +1128,73 @@ impl OnionDeadDropGateway {
             class,
             faults,
             move |tick_id, cells| {
-                let mut replies = Vec::new();
+                let mut replies = Vec::with_capacity(cells.len());
+                let mut cover_idx = 0usize;
+                let cover_pool_len = cover_return_pool.len().max(1);
+
+                let mut emit_cover = |out: &mut Vec<BackwardPacket>| {
+                    if let Ok(cov) =
+                        cover_return_pool.build_cover_reply(tick_id, cover_idx % cover_pool_len)
+                    {
+                        out.push(cov);
+                    }
+                    cover_idx += 1;
+                };
+
+                let seal_fixed_reply = |surb: &SurbEnvelope, plain: &[u8]| -> Option<BackwardPacket> {
+                    let reply_cell = pack_reply_data_cell(class, plain)
+                        .or_else(|_| pack_reply_data_cell(class, &[ONION_STATUS_BOARD_ERR]))
+                        .ok()?;
+                    surb.try_seal_reply(tick_id, cohort_id, &reply_cell).ok()
+                };
+
+                // Emit exactly 1 indistinguishable fixed-size BackwardPacket per input batch slot
+                // (whether real query, rejected stamp, malformed frame, or cover cell!) so the
+                // return conveyor reveals 0 bits about the non-cover query count or operation type.
                 for cell in cells {
                     let Ok(Some(msg)) = unpack_cell(class, &cell) else {
-                        continue; // cover cell
+                        emit_cover(&mut replies);
+                        continue;
                     };
                     let hdr = SURB_ENVELOPE_LEN + BLIND_STAMP_WIRE_BYTES + 1;
                     if msg.len() < hdr {
+                        emit_cover(&mut replies);
                         continue;
                     }
                     let Ok(surb) = SurbEnvelope::from_bytes(&msg[..SURB_ENVELOPE_LEN]) else {
+                        emit_cover(&mut replies);
                         continue;
                     };
-                    let stamp_slice = &msg[SURB_ENVELOPE_LEN..SURB_ENVELOPE_LEN + BLIND_STAMP_WIRE_BYTES];
+                    let stamp_slice =
+                        &msg[SURB_ENVELOPE_LEN..SURB_ENVELOPE_LEN + BLIND_STAMP_WIRE_BYTES];
                     let op = msg[SURB_ENVELOPE_LEN + BLIND_STAMP_WIRE_BYTES];
                     let body = &msg[hdr..];
 
                     let stamp = match BlindStamp::from_bytes(stamp_slice) {
                         Ok(s) => s,
                         Err(_) => {
-                            replies.push(surb.seal_reply(tick_id, cohort_id, &[ONION_STATUS_MALFORMED]));
+                            match seal_fixed_reply(&surb, &[ONION_STATUS_MALFORMED]) {
+                                Some(bpkt) => replies.push(bpkt),
+                                None => emit_cover(&mut replies),
+                            }
                             continue;
                         }
                     };
                     {
-                        let mut v = ver_worker.lock().expect("stamp verifier lock");
+                        let Ok(mut v) = ver_worker.lock() else {
+                            match seal_fixed_reply(&surb, &[ONION_STATUS_BOARD_ERR]) {
+                                Some(bpkt) => replies.push(bpkt),
+                                None => emit_cover(&mut replies),
+                            }
+                            continue;
+                        };
                         if v.verify_and_spend_compact(&stamp, StampTier::StatelessDeadDropPir)
                             .is_err()
                         {
-                            replies.push(surb.seal_reply(tick_id, cohort_id, &[ONION_STATUS_STAMP_REJECTED]));
+                            match seal_fixed_reply(&surb, &[ONION_STATUS_STAMP_REJECTED]) {
+                                Some(bpkt) => replies.push(bpkt),
+                                None => emit_cover(&mut replies),
+                            }
                             continue;
                         }
                     }
@@ -1105,32 +1209,25 @@ impl OnionDeadDropGateway {
                             }
                             Err(_) => vec![ONION_STATUS_BOARD_ERR],
                         },
-                        ONION_OP_PIR_DPF => {
-                            if body.len() < 8 {
-                                vec![ONION_STATUS_MALFORMED]
-                            } else {
-                                let ep = u64::from_le_bytes(body[..8].try_into().unwrap());
-                                match DpfKey::from_bytes(&body[8..])
-                                    .and_then(|k| rep.dpf_answer_direct(ep, &k))
-                                {
-                                    Ok((digest, ans)) => {
-                                        let mut out = Vec::with_capacity(1 + 32 + ans.len());
-                                        out.push(ONION_STATUS_OK);
-                                        out.extend_from_slice(&digest);
-                                        out.extend_from_slice(&ans);
-                                        out
-                                    }
-                                    Err(_) => vec![ONION_STATUS_BOARD_ERR],
+                        ONION_OP_PIR_DPF => match read_u64_le(body, 0) {
+                            None => vec![ONION_STATUS_MALFORMED],
+                            Some(ep) => match DpfKey::from_bytes(&body[8..])
+                                .and_then(|k| rep.dpf_answer_direct(ep, &k))
+                            {
+                                Ok((digest, ans)) => {
+                                    let mut out = Vec::with_capacity(1 + 32 + ans.len());
+                                    out.push(ONION_STATUS_OK);
+                                    out.extend_from_slice(&digest);
+                                    out.extend_from_slice(&ans);
+                                    out
                                 }
-                            }
-                        }
-                        ONION_OP_PIR_RLWE => {
-                            if body.len() < 12 {
-                                vec![ONION_STATUS_MALFORMED]
-                            } else {
-                                let ep = u64::from_le_bytes(body[0..8].try_into().unwrap());
-                                let ksk_len = u32::from_le_bytes(body[8..12].try_into().unwrap()) as usize;
-                                if 12 + ksk_len > body.len() {
+                                Err(_) => vec![ONION_STATUS_BOARD_ERR],
+                            },
+                        },
+                        ONION_OP_PIR_RLWE => match (read_u64_le(body, 0), read_u32_le(body, 8)) {
+                            (Some(ep), Some(ksk_len_u32)) => {
+                                let ksk_len = ksk_len_u32 as usize;
+                                if ksk_len > body.len().saturating_sub(12) {
                                     vec![ONION_STATUS_MALFORMED]
                                 } else {
                                     match rep.rlwe_answer_direct(
@@ -1139,7 +1236,8 @@ impl OnionDeadDropGateway {
                                         &body[12 + ksk_len..],
                                     ) {
                                         Ok((digest, packed_b_star)) => {
-                                            let mut out = Vec::with_capacity(1 + 32 + packed_b_star.len());
+                                            let mut out =
+                                                Vec::with_capacity(1 + 32 + packed_b_star.len());
                                             out.push(ONION_STATUS_OK);
                                             out.extend_from_slice(&digest);
                                             out.extend_from_slice(&packed_b_star);
@@ -1149,10 +1247,14 @@ impl OnionDeadDropGateway {
                                     }
                                 }
                             }
-                        }
+                            _ => vec![ONION_STATUS_MALFORMED],
+                        },
                         _ => vec![ONION_STATUS_MALFORMED],
                     };
-                    replies.push(surb.seal_reply(tick_id, cohort_id, &resp_plain));
+                    match seal_fixed_reply(&surb, &resp_plain) {
+                        Some(bpkt) => replies.push(bpkt),
+                        None => emit_cover(&mut replies),
+                    }
                 }
                 replies
             },
@@ -1191,7 +1293,11 @@ fn onion_roundtrip(
     let pkt = circuit.build_forward(tick_id, &cell);
     let bwd_replies = client.send_tick(tick_id, &[pkt])?;
     for bwd in &bwd_replies {
-        if let Ok(plain) = circuit.open_surb_reply(&state, bwd) {
+        if let Ok(raw_plain) = circuit.open_surb_reply(&state, bwd) {
+            let plain = match unpack_reply_cell(class, &raw_plain) {
+                Ok(Some(p)) => p,
+                _ => return Err(DropError::Protocol("malformed fixed-size onion dead-drop reply")),
+            };
             if plain.is_empty() {
                 return Err(DropError::Protocol("empty onion dead-drop reply"));
             }
@@ -1334,7 +1440,9 @@ pub const SEAL_OVERHEAD: usize = 12 + 16;
 
 /// `nonce || ChaCha20-Poly1305(key, plaintext)`, bound to the epoch.
 pub fn seal(key: &[u8; 32], epoch: u64, plaintext: &[u8]) -> Vec<u8> {
-    let nonce: [u8; 12] = os_random()[..12].try_into().unwrap();
+    let rand_bytes = os_random();
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&rand_bytes[..12]);
     let ct = ChaCha20Poly1305::new(key.into())
         .encrypt(Nonce::from_slice(&nonce), Payload { msg: plaintext, aad: &epoch.to_le_bytes() })
         .expect("plaintext within the cipher's limit");
@@ -1592,5 +1700,219 @@ mod tests {
         drop(cli1);
         gw0.shutdown();
         gw1.shutdown();
+    }
+
+    #[test]
+    fn onion_gateway_emits_identical_reply_batch_count_and_wire_bytes_across_zero_one_and_full_cohort() {
+        use std::collections::BTreeSet;
+        use std::sync::atomic::Ordering;
+        use dregg_onion::conveyor::pack_cover_cell;
+
+        let mint = BlindRsaMint::keygen_from_seed([0xCDu8; 32]);
+        let pk = mint.public_key().clone();
+        let stamp_epoch = 77u64;
+        let cohort_size = CohortSize::B32.as_usize();
+        let class = CellClass::Stream40KiB;
+        let expected_bwd_wire = class.backward_wire_bytes();
+        let expected_total_wire = 4 + cohort_size * (4 + expected_bwd_wire);
+
+        let rep = Arc::new(Replica::with_rlwe_params(
+            Board::new(stamp_epoch, 64, 4096).unwrap(),
+            None,
+            StreamParams::insecure_test(64),
+        ));
+        let seed_receipt = rep.post_direct(&vec![0x7Au8; 512]).unwrap();
+        rep.rollover_direct().unwrap();
+
+        let relays = [RelayNode::new(301), RelayNode::new(302), RelayNode::new(303)];
+        let circuits: Vec<ClientCircuit> = (0..cohort_size)
+            .map(|_| ClientCircuit::setup(&relays, 3000, 9, 0, 1000).unwrap())
+            .collect();
+
+        let gw = OnionDeadDropGateway::start(
+            relays,
+            9,
+            0,
+            1000,
+            3000,
+            cohort_size,
+            class,
+            ConveyorFaults::default(),
+            rep.clone(),
+            RelayStampVerifier::new(3000, stamp_epoch, pk, 128, 2048),
+        )
+        .unwrap();
+
+        let issue = |rid: u32| -> BlindStamp {
+            mint.issue_blind_stamp(&StampMsg::random(
+                stamp_epoch,
+                rid,
+                StampTier::StatelessDeadDropPir,
+            ))
+            .unwrap()
+            .to_compact()
+        };
+
+        let mk_onion_frame = |circuit: &ClientCircuit,
+                              tick_id: u64,
+                              stamp: &BlindStamp,
+                              op: u8,
+                              body: &[u8]| {
+            let (surb, state) = circuit.build_surb_envelope(tick_id);
+            let mut msg =
+                Vec::with_capacity(SURB_ENVELOPE_LEN + BLIND_STAMP_WIRE_BYTES + 1 + body.len());
+            msg.extend_from_slice(&surb.to_bytes());
+            msg.extend_from_slice(&stamp.to_bytes());
+            msg.push(op);
+            msg.extend_from_slice(body);
+            let cell = pack_data_cell(class, &msg).unwrap();
+            (circuit.build_forward(tick_id, &cell), state)
+        };
+
+        let assert_uniform_batch = |label: &str, replies: &[BackwardPacket], wire_bytes: usize| {
+            assert_eq!(
+                replies.len(),
+                cohort_size,
+                "{label}: reply batch count must equal cohort size {cohort_size}"
+            );
+            assert_eq!(
+                wire_bytes, expected_total_wire,
+                "{label}: total TCP reply wire bytes must be strictly constant"
+            );
+            let mut ivs = BTreeSet::new();
+            for (idx, bwd) in replies.iter().enumerate() {
+                assert_eq!(
+                    bwd.payload.len(),
+                    class.payload_bytes(),
+                    "{label}: reply {idx} payload length must equal class payload_bytes"
+                );
+                assert_eq!(
+                    bwd.to_wire().len(),
+                    expected_bwd_wire,
+                    "{label}: reply {idx} wire length must equal class backward_wire_bytes"
+                );
+                assert!(
+                    ivs.insert(bwd.iv),
+                    "{label}: reply {idx} must carry a fresh distinct IV"
+                );
+            }
+        };
+
+        let mut cli = gw.conveyor.connect().unwrap();
+        let mut rng = os_rng();
+
+        // 1. 0 real queries (empty submission -> all 32 slots filled with R_2 cover frames).
+        let (rep_zero, wire_zero) = cli.send_tick_measured(1, &[]).unwrap();
+        assert_uniform_batch("0 real queries (idle)", &rep_zero, wire_zero);
+
+        // 2. 0 real queries (32 explicit client cover cells).
+        let cover_frames: Vec<_> = (0..cohort_size)
+            .map(|i| circuits[i].build_forward(2, &pack_cover_cell(class)))
+            .collect();
+        let (rep_cov, wire_cov) = cli.send_tick_measured(2, &cover_frames).unwrap();
+        assert_uniform_batch("0 real queries (32 client cover cells)", &rep_cov, wire_cov);
+
+        // 3. 1 real OP_POST query (+ 31 cover slots).
+        let s_post = issue(3000);
+        let (f_post, st_post) = mk_onion_frame(&circuits[0], 3, &s_post, ONION_OP_POST, b"one-post");
+        let (rep_one_post, wire_one_post) = cli.send_tick_measured(3, &[f_post]).unwrap();
+        assert_uniform_batch("1 real OP_POST", &rep_one_post, wire_one_post);
+        let post_matches: Vec<_> = rep_one_post
+            .iter()
+            .filter_map(|b| unpack_reply_cell(class, &circuits[0].open_surb_reply(&st_post, b).ok()?).ok()?)
+            .collect();
+        assert_eq!(post_matches.len(), 1);
+        assert_eq!(post_matches[0][0], ONION_STATUS_OK);
+        assert!(Receipt::from_bytes(&post_matches[0][1..]).is_some());
+
+        // 4. 1 real OP_PIR_DPF query (+ 31 cover slots) — 4 KiB answer padded to identical wire size!
+        let s_dpf = issue(3000);
+        let [k0, _k1] = dpf_gen(64, seed_receipt.slot, &mut rng).unwrap();
+        let mut dpf_body = Vec::with_capacity(8 + k0.wire_bytes());
+        dpf_body.extend_from_slice(&seed_receipt.epoch.to_le_bytes());
+        dpf_body.extend_from_slice(&k0.to_bytes());
+        let (f_dpf, st_dpf) = mk_onion_frame(&circuits[1], 4, &s_dpf, ONION_OP_PIR_DPF, &dpf_body);
+        let (rep_one_dpf, wire_one_dpf) = cli.send_tick_measured(4, &[f_dpf]).unwrap();
+        assert_uniform_batch("1 real OP_PIR_DPF", &rep_one_dpf, wire_one_dpf);
+        let dpf_matches: Vec<_> = rep_one_dpf
+            .iter()
+            .filter_map(|b| unpack_reply_cell(class, &circuits[1].open_surb_reply(&st_dpf, b).ok()?).ok()?)
+            .collect();
+        assert_eq!(dpf_matches.len(), 1);
+        assert_eq!(dpf_matches[0][0], ONION_STATUS_OK);
+        assert_eq!(dpf_matches[0].len(), 1 + 32 + 4096);
+
+        // 5. 1 rejected-stamp query (+ 31 cover slots) — error reply ALSO padded to identical wire size!
+        let wrong_stamp = issue(9999);
+        let (f_rej, st_rej) = mk_onion_frame(&circuits[2], 5, &wrong_stamp, ONION_OP_POST, b"bad");
+        let (rep_one_rej, wire_one_rej) = cli.send_tick_measured(5, &[f_rej]).unwrap();
+        assert_uniform_batch("1 rejected-stamp query", &rep_one_rej, wire_one_rej);
+        let rej_matches: Vec<_> = rep_one_rej
+            .iter()
+            .filter_map(|b| unpack_reply_cell(class, &circuits[2].open_surb_reply(&st_rej, b).ok()?).ok()?)
+            .collect();
+        assert_eq!(rej_matches, vec![vec![ONION_STATUS_STAMP_REJECTED]]);
+
+        // 6. Full B = 32 real cohort (16 OP_POST + 16 OP_PIR_DPF).
+        let mut full_frames = Vec::with_capacity(cohort_size);
+        let mut full_states = Vec::with_capacity(cohort_size);
+        for slot in 0..cohort_size {
+            let stmp = issue(3000);
+            let (frame, state) = if slot % 2 == 0 {
+                mk_onion_frame(
+                    &circuits[slot],
+                    6,
+                    &stmp,
+                    ONION_OP_POST,
+                    format!("cohort-post-{slot}").as_bytes(),
+                )
+            } else {
+                let [k, _] = dpf_gen(64, seed_receipt.slot, &mut rng).unwrap();
+                let mut body = Vec::with_capacity(8 + k.wire_bytes());
+                body.extend_from_slice(&seed_receipt.epoch.to_le_bytes());
+                body.extend_from_slice(&k.to_bytes());
+                mk_onion_frame(&circuits[slot], 6, &stmp, ONION_OP_PIR_DPF, &body)
+            };
+            full_frames.push(frame);
+            full_states.push((slot, state));
+        }
+        let (rep_full, wire_full) = cli.send_tick_measured(6, &full_frames).unwrap();
+        assert_uniform_batch("full 32-member real cohort", &rep_full, wire_full);
+
+        // All 32 honest cohort members recover their exact authenticated replies!
+        for (slot, state) in &full_states {
+            let matches: Vec<_> = rep_full
+                .iter()
+                .filter_map(|b| {
+                    unpack_reply_cell(class, &circuits[*slot].open_surb_reply(state, b).ok()?)
+                        .ok()?
+                })
+                .collect();
+            assert_eq!(matches.len(), 1, "cohort slot {slot} must recover exactly 1 reply");
+            assert_eq!(matches[0][0], ONION_STATUS_OK);
+            if slot % 2 == 0 {
+                assert!(Receipt::from_bytes(&matches[0][1..]).is_some());
+            } else {
+                assert_eq!(matches[0].len(), 1 + 32 + 4096);
+            }
+        }
+
+        // Exact wire-level indistinguishability across 0, 1, and B real queries!
+        assert_eq!(wire_zero, wire_cov);
+        assert_eq!(wire_zero, wire_one_post);
+        assert_eq!(wire_zero, wire_one_dpf);
+        assert_eq!(wire_zero, wire_one_rej);
+        assert_eq!(wire_zero, wire_full);
+        assert_eq!(gw.conveyor.r3_drop_count.load(Ordering::Relaxed), 0);
+
+        // Bonus DoS guard regression: absurd q_count = u32::MAX in /pir-dpf-batch must return 400 without OOM panic.
+        let mut dos_body = Vec::new();
+        dos_body.extend_from_slice(&stamp_epoch.to_le_bytes());
+        dos_body.extend_from_slice(&u32::MAX.to_le_bytes());
+        let dos_reply = rep.route("POST", "/pir-dpf-batch", &dos_body);
+        assert_eq!(dos_reply.status, 400);
+
+        drop(cli);
+        gw.shutdown();
     }
 }
