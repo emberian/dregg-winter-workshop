@@ -17,8 +17,8 @@ use dreggference_sdk::{
 };
 use dreggference_wire::anon_pool::{
     decode_qsag_spend_atomic_1tx, spend_ticket_nonce, AnonPoolError, AnonPoolParams, AnonPoolState,
-    OpenAnonPoolChannelArgs, PoolAttesters, PoolNullifierRecord, PoolOpenClaim, PoolVaultState,
-    SparseAnonPoolTree,
+    OpenAnonPoolChannelArgs, PoolAttester, PoolNullifierRecord, PoolOpenClaim, PoolQuorumPolicy,
+    PoolVaultState, SparseAnonPoolTree,
 };
 use dreggference_wire::channel::{
     attest_message, court_width, sha256, ChannelState, DisputeArgs, DisputedReceipt, Projection,
@@ -1178,8 +1178,17 @@ pub struct AnonPoolPolicyConfig {
     pub origin: String,
     pub require_uv: bool,
     pub min_epoch: u64,
-    /// The pool's pinned `VERIFIED_OPEN` attesters (mirrors the on-chain `DRGPVLT2` vault).
-    pub attesters: PoolAttesters,
+    /// The pool's `(k, M, max_per_vendor)` open quorum (mirrors the on-chain `DRGPVLT3` vault).
+    pub quorum: PoolQuorumPolicy,
+    /// The pool's `M` pinned `VERIFIED_OPEN` attesters, in roster order.
+    pub attesters: Vec<PoolAttester>,
+    /// Base URLs of the other attesters' nodes (`POST /v1/pool/attest-open`), asked in parallel
+    /// for the signatures an open needs beyond this node's own.
+    pub attest_peers: Vec<String>,
+    /// How long an open waits for `k` valid signatures before giving up. Collection returns as
+    /// soon as the `k`-th arrives; only a pool with fewer than `k` live honest attesters waits
+    /// this long.
+    pub attest_deadline: std::time::Duration,
 }
 
 /// Verified channel binding opened from a `DRGPOOL2` anonymous pool.
@@ -1245,7 +1254,8 @@ impl AnonPoolOpenError {
 
 /// Prepared, verified `OPEN_ANON_POOL_CHANNEL` transition ready to commit locally and/or submit
 /// on-chain after [`ix_verified_open_attestation`](dreggference_sdk::channel::ix_verified_open_attestation)
-/// carrying two pinned attesters' signatures over `claim.verified_open_message()`.
+/// carrying the vault's `k` vendor-diverse attesters' signatures over
+/// `claim.verified_open_message()`.
 #[derive(Clone, Debug)]
 pub struct PreparedAnonPoolOpen {
     pub claim: PoolOpenClaim,
@@ -1253,6 +1263,15 @@ pub struct PreparedAnonPoolOpen {
     pub nullifier_record: PoolNullifierRecord,
     pub open_args: OpenAnonPoolChannelArgs,
     pub open_ix: Instruction,
+}
+
+/// A bundle that verified for one open: its claim and the channel it opens.
+struct VerifiedPoolBundle {
+    claim: PoolOpenClaim,
+    keys: ChannelKeys,
+    pk_chan: [u8; 32],
+    refund_owner: [u8; 32],
+    epoch: u64,
 }
 
 /// Inclusion proof returned by [`AnonPoolLedger::merkle_proof_detailed`], automatically targeting
@@ -1278,7 +1297,7 @@ pub struct AnonPoolLedger {
     policy: AnonPoolPolicyConfig,
     rp_id_hash: [u8; 32],
     state: AnonPoolState<Box<[u8]>>,
-    vault: PoolVaultState,
+    vault: PoolVaultState<Box<[u8]>>,
     tree: SparseAnonPoolTree,
     spent_nullifiers: BTreeMap<[u8; 32], PoolNullifierRecord>,
     channels_by_nym: BTreeMap<[u8; 32], AnonPoolChannelBinding>,
@@ -1302,19 +1321,15 @@ impl AnonPoolLedger {
             depth: policy.depth,
             bump: pool_bump,
         })?;
-        policy
-            .attesters
-            .validate_with(hfhss_wire::ed25519_strict::strict_point)?;
+        let vault = PoolVaultState::new_boxed(
+            &policy.pool_id,
+            vault_bump,
+            &policy.quorum,
+            &policy.attesters,
+            hfhss_wire::ed25519_strict::strict_point,
+        )?;
         let tree = SparseAnonPoolTree::new(usize::from(policy.depth))?;
         debug_assert_eq!(state.current_root(), tree.root());
-        let vault = PoolVaultState {
-            pool_id: policy.pool_id,
-            attesters: policy.attesters,
-            liability_lamports: 0,
-            total_deposits: 0,
-            total_opens: 0,
-            bump: vault_bump,
-        };
         let rp_id_hash = sha256(&[&policy.rp_id]);
         Ok(Self {
             program_id,
@@ -1339,8 +1354,12 @@ impl AnonPoolLedger {
         &self.state
     }
 
-    pub fn vault(&self) -> &PoolVaultState {
+    pub fn vault(&self) -> &PoolVaultState<Box<[u8]>> {
         &self.vault
+    }
+
+    pub fn policy(&self) -> &AnonPoolPolicyConfig {
+        &self.policy
     }
 
     pub fn nullifier_record(&self, nullifier: &[u8; 32]) -> Option<&PoolNullifierRecord> {
@@ -1416,12 +1435,14 @@ impl AnonPoolLedger {
             .map_err(AnonPoolOpenError::Pool)?;
         debug_assert_eq!(idx_p, idx_t);
         debug_assert_eq!(root_p, root_t);
-        self.vault.liability_lamports = self
+        let liability = self
             .vault
-            .liability_lamports
+            .liability_lamports()
             .checked_add(denomination)
             .ok_or_else(|| AnonPoolOpenError::InvalidBundle("vault liability overflow".into()))?;
-        self.vault.total_deposits = self.vault.total_deposits.saturating_add(1);
+        self.vault.set_liability_lamports(liability);
+        self.vault
+            .set_total_deposits(self.vault.total_deposits().saturating_add(1));
         Ok((idx_p, root_p, deposit_ix))
     }
 
@@ -1476,6 +1497,79 @@ impl AnonPoolLedger {
         refund_owner: Option<[u8; 32]>,
         current_slot: u64,
     ) -> Result<PreparedAnonPoolOpen, AnonPoolOpenError> {
+        let v = self.verify_open_bundle(
+            bundle_bytes,
+            open_slot,
+            refund_owner,
+            self.worker,
+            self.model_id,
+        )?;
+        let claim = v.claim;
+        let pool_id = claim.pool_id;
+        if self.vault.liability_lamports() < claim.amount {
+            return Err(AnonPoolOpenError::InsufficientVaultFunds);
+        }
+        let (_, null_bump) = pool_nullifier_pda(&self.program_id, &pool_id, &claim.nullifier);
+        let nullifier_record = PoolNullifierRecord {
+            pool_id,
+            nullifier: claim.nullifier,
+            chan_nym: claim.chan_nym,
+            channel_pda: claim.channel_pda,
+            spent_slot: current_slot,
+            bump: null_bump,
+        };
+        let open_args = OpenAnonPoolChannelArgs::from_claim_and_channel(
+            &claim,
+            v.keys.nonce,
+            v.pk_chan,
+            v.refund_owner,
+        );
+        let open_ix = ix_open_anon_pool_channel(&self.program_id, &self.payer, &v.keys, &open_args);
+        let binding = AnonPoolChannelBinding {
+            pool_id,
+            chan_nym: claim.chan_nym,
+            nullifier: claim.nullifier,
+            channel_pda: claim.channel_pda,
+            channel_nonce: v.keys.nonce,
+            pk_chan: v.pk_chan,
+            refund_owner: v.refund_owner,
+            epoch: v.epoch,
+            denomination: claim.amount,
+            spent_slot: current_slot,
+        };
+        Ok(PreparedAnonPoolOpen {
+            claim,
+            binding,
+            nullifier_record,
+            open_args,
+            open_ix,
+        })
+    }
+
+    /// As one of the pool's attesters, verify the bundle of an open that `worker` serves on
+    /// `model_id` (the channel PDA, and so the claim, binds the serving worker) and return the
+    /// claim to sign. Nothing is recorded: the open's nullifier PDA is what makes it single-use.
+    pub fn attest_open(
+        &self,
+        bundle_bytes: &[u8],
+        open_slot: u64,
+        refund_owner: Option<[u8; 32]>,
+        worker: Address,
+        model_id: u64,
+    ) -> Result<PoolOpenClaim, AnonPoolOpenError> {
+        Ok(self
+            .verify_open_bundle(bundle_bytes, open_slot, refund_owner, worker, model_id)?
+            .claim)
+    }
+
+    fn verify_open_bundle(
+        &self,
+        bundle_bytes: &[u8],
+        open_slot: u64,
+        refund_owner: Option<[u8; 32]>,
+        worker: Address,
+        model_id: u64,
+    ) -> Result<VerifiedPoolBundle, AnonPoolOpenError> {
         if bundle_bytes.len() > MAX_POOL_BUNDLE_BYTES {
             return Err(AnonPoolOpenError::InvalidBundle(
                 "DRGDEL02 pool bundle exceeds 768 KiB limit".into(),
@@ -1568,7 +1662,7 @@ impl AnonPoolLedger {
 
         let refund_owner_arr = refund_owner.unwrap_or(bundle.pk_chan);
         if bundle.pk_chan == [0u8; 32]
-            || bundle.pk_chan == self.worker.to_bytes()
+            || bundle.pk_chan == worker.to_bytes()
             || VerifyingKey::from_bytes(&bundle.pk_chan).is_err()
             || refund_owner_arr == [0u8; 32]
             || (qsag_vault != [0u8; 32] && refund_owner_arr == qsag_vault)
@@ -1581,9 +1675,9 @@ impl AnonPoolLedger {
         let keys = ChannelKeys::new(
             self.program_id,
             Address::new_from_array(bundle.pk_chan),
-            self.worker,
+            worker,
             Address::new_from_array(refund_owner_arr),
-            self.model_id,
+            model_id,
             open_slot,
         );
         let channel_pda = keys.address().to_bytes();
@@ -1633,44 +1727,12 @@ impl AnonPoolLedger {
                 other => AnonPoolOpenError::Pool(other),
             })?;
 
-        if self.vault.liability_lamports < denomination {
-            return Err(AnonPoolOpenError::InsufficientVaultFunds);
-        }
-
-        let (_, null_bump) = pool_nullifier_pda(&self.program_id, &pool_id, &claim.nullifier);
-        let nullifier_record = PoolNullifierRecord {
-            pool_id,
-            nullifier: claim.nullifier,
-            chan_nym: claim.chan_nym,
-            channel_pda,
-            spent_slot: current_slot,
-            bump: null_bump,
-        };
-        let open_args = OpenAnonPoolChannelArgs::from_claim_and_channel(
-            &claim,
-            keys.nonce,
-            bundle.pk_chan,
-            refund_owner_arr,
-        );
-        let open_ix = ix_open_anon_pool_channel(&self.program_id, &self.payer, &keys, &open_args);
-        let binding = AnonPoolChannelBinding {
-            pool_id,
-            chan_nym: claim.chan_nym,
-            nullifier: claim.nullifier,
-            channel_pda,
-            channel_nonce: keys.nonce,
+        Ok(VerifiedPoolBundle {
+            claim,
+            keys,
             pk_chan: bundle.pk_chan,
             refund_owner: refund_owner_arr,
             epoch: bundle.epoch,
-            denomination,
-            spent_slot: current_slot,
-        };
-        Ok(PreparedAnonPoolOpen {
-            claim,
-            binding,
-            nullifier_record,
-            open_args,
-            open_ix,
         })
     }
 
@@ -1688,12 +1750,14 @@ impl AnonPoolLedger {
                 AnonPoolError::NullifierAlreadySpent => AnonPoolOpenError::NullifierAlreadySpent,
                 other => AnonPoolOpenError::Pool(other),
             })?;
-        self.vault.liability_lamports = self
+        let liability = self
             .vault
-            .liability_lamports
+            .liability_lamports()
             .checked_sub(prepared.claim.amount)
             .ok_or(AnonPoolOpenError::InsufficientVaultFunds)?;
-        self.vault.total_opens = self.vault.total_opens.saturating_add(1);
+        self.vault.set_liability_lamports(liability);
+        self.vault
+            .set_total_opens(self.vault.total_opens().saturating_add(1));
         self.spent_nullifiers
             .insert(prepared.claim.nullifier, prepared.nullifier_record);
         self.channels_by_nym

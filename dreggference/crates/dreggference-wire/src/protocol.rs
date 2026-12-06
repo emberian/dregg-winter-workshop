@@ -94,7 +94,7 @@ pub mod disc {
     pub const POOL_NULLIFIER: [u8; 8] = crate::anon_pool::POOL_NULLIFIER_DISC;
 }
 
-/// Instruction opcodes for `dreggference-program` (`0..=6`, channels `7..=16`, anon pool `17..=19`).
+/// Instruction opcodes for `dreggference-program` (`0..=6`, channels `7..=16`, anon pool `17..=20`).
 pub mod ix {
     pub const INIT_CONFIG: u8 = 0;
     pub const REGISTER_MODEL: u8 = 1;
@@ -106,6 +106,7 @@ pub mod ix {
     pub const INIT_ANON_POOL: u8 = 17;
     pub const DEPOSIT_ANON_POOL_LEAF: u8 = 18;
     pub const OPEN_ANON_POOL_CHANNEL: u8 = 19;
+    pub const APPEND_POOL_ATTESTERS: u8 = 20;
 }
 
 /// Custom Solana program error codes (`ProgramError::Custom(code)`).
@@ -147,6 +148,7 @@ pub enum DreggError {
     AnonPoolInsufficientVaultFunds = 33,
     AnonPoolInvalidAttesters = 34,
     AnonPoolUnattestedOpen = 35,
+    AnonPoolRosterIncomplete = 36,
 }
 
 impl From<crate::anon_pool::AnonPoolError> for DreggError {
@@ -169,11 +171,15 @@ impl From<crate::anon_pool::AnonPoolError> for DreggError {
             AnonPoolError::NullifierAlreadySpent => Self::NullifierAlreadySpent,
             AnonPoolError::DenominationMismatch => Self::AnonPoolDenominationMismatch,
             AnonPoolError::AlreadyInitialized => Self::AlreadyInitialized,
-            AnonPoolError::InvalidAttesters => Self::AnonPoolInvalidAttesters,
+            AnonPoolError::InvalidAttesters | AnonPoolError::InvalidQuorumPolicy => {
+                Self::AnonPoolInvalidAttesters
+            }
+            AnonPoolError::RosterIncomplete => Self::AnonPoolRosterIncomplete,
             AnonPoolError::AttestationNotPrecompile
             | AnonPoolError::MalformedAttestation
             | AnonPoolError::AttestationMessageMismatch
-            | AnonPoolError::AttestationSigner => Self::AnonPoolUnattestedOpen,
+            | AnonPoolError::AttestationSigner
+            | AnonPoolError::AttestationVendorCap => Self::AnonPoolUnattestedOpen,
         }
     }
 }
