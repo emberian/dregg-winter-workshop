@@ -8,8 +8,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use curve25519_dalek::constants::RISTRETTO_BASEPOINT_POINT;
-use curve25519_dalek::scalar::Scalar;
+use dregg_id::decaf448::{Decaf448Point, Decaf448Scalar};
 use dregg_onion::coded::{
     derive_stripe_key, open_coded_cells, CodeParams, CodedMultiCircuitConveyor,
 };
@@ -44,10 +43,10 @@ fn main() {
     let pk = mint.public_key().clone();
 
     // Primitive costs.
-    let s = Scalar::random(&mut OsRng);
-    let p = Scalar::random(&mut OsRng) * RISTRETTO_BASEPOINT_POINT;
+    let s = Decaf448Scalar::random(&mut OsRng);
+    let p = Decaf448Point::mul_base(&Decaf448Scalar::random(&mut OsRng));
     let mul_us = per_op_us(iters, |_| {
-        black_box(black_box(s) * black_box(p));
+        black_box(black_box(&p).scalar_mul(black_box(&s)));
     });
     let env = mint
         .issue_blind_stamp(&StampMsg::random(
@@ -89,10 +88,10 @@ fn main() {
         );
     });
 
-    // Junk: a valid Ristretto alpha with a random (unauthenticated) envelope of the right length.
-    let junk_alpha = (Scalar::random(&mut OsRng) * RISTRETTO_BASEPOINT_POINT)
+    // Junk: a valid Decaf448 alpha with a random (unauthenticated) envelope of the right length.
+    let junk_alpha = Decaf448Point::mul_base(&Decaf448Scalar::random(&mut OsRng))
         .compress()
-        .to_bytes();
+        .0;
     let mut junk_meta = pendings[0].enc_metas[0].clone();
     OsRng.fill_bytes(&mut junk_meta);
     let mut v1 = RelayStampVerifier::new(ids[0], EPOCH, pk.clone(), 1 << 14, 1 << 16);
@@ -155,7 +154,7 @@ fn main() {
         );
     });
 
-    println!("primitive  ristretto255 variable-base scalar mul : {mul_us:8.2} us");
+    println!("primitive  decaf448 variable-base scalar mul     : {mul_us:8.2} us");
     println!("primitive  RSA-2048 e=65537 CIOS verify          : {rsa_us:8.2} us");
     println!("setup      honest (valid pass)                   : {honest_us:8.2} us");
     println!("setup      junk envelope (AEAD fails)            : {junk_us:8.2} us");

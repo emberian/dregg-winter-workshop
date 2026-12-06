@@ -17,7 +17,7 @@ blake3 = { version = "1", default-features = false }
 getrandom = "0.2"
 libm = "0.2"
 sha3 = { version = "0.10", default-features = false }
-ed25519-dalek = { version = "2", default-features = false, features = ["alloc", "rand_core"] }
+dregg-id = { path = "../../../identity/crates/dregg-id", default-features = false, features = ["alloc"] }
 zeroize = { version = "1", default-features = false }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]

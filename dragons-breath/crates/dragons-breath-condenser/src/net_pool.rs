@@ -1,45 +1,29 @@
-//! Authenticated, encrypted strip workers over TCP (`DRGWKR03`) and 3-relay HORNET onion
-//! droplet transport (`OnionWorkerPool` / `OnionDropletTransport` over `dregg-onion::conveyor::LiveTcpConveyor`).
+//! Authenticated, post-quantum hybrid (`DRGNET01`: `X448 + ML-KEM-768 + Ed448 + ChaCha20Poly1305`)
+//! strip workers over TCP and 3-relay Decaf448 HORNET onion droplet transport
+//! (`OnionWorkerPool` / `OnionDropletTransport` over `dregg-onion::conveyor::LiveTcpConveyor`).
 //!
-//! ## Direct Pinned AEAD Worker Pool (`TcpStripPool` / `WorkerPool`)
+//! ## Direct Authenticated Worker Pool (`TcpStripPool` / `WorkerPool`)
 //! A `dragon_worker` process holds only its own coded strips, answers `q C_task` for incoming
-//! droplet queries and signs every answer with its own static Ed25519 key. [`TcpStripPool`]
-//! (aliased as [`WorkerPool`]) is the client side: it implements [`StripDevice`] and
-//! [`FleetProvider`], fans each droplet out over persistent `TCP_NODELAY` sockets and stops
-//! waiting on stragglers at a per-droplet deadline (or shortly after it already holds enough
-//! answers to decode), so a dead or hung process never stalls ignition.
+//! droplet queries and signs every answer with its static Ed448 key under canonical `DRGSLSH1`.
+//! [`TcpStripPool`] (aliased as [`WorkerPool`]) implements [`StripDevice`] and [`FleetProvider`],
+//! connects over [`dregg_id::transport`] (`DRGNET01` hybrid PQ `X448 + ML-KEM-768 + Ed448`
+//! [`AuthenticatedChannel`]), and supports both:
+//! - [`TcpStripPool::connect_directory`]: verifies every worker against a bonded [`EpochDirectory`],
+//!   requiring `ROLE_DROPLET_STRIP` and enforcing operator & ASN/TEE cohort diversity;
+//! - [`TcpStripPool::connect_pinned`] / [`TcpStripPool::connect_pinned_operators`]: pins explicit
+//!   worker `Ed448VerifyingKey`s / `OperatorId`s with zero TOFU fallback.
 //!
-//! **Authentication & Confidentiality (`DRGWKR03`):**
-//! - Production callers MUST connect via [`TcpStripPool::connect_pinned`] with a pre-pinned
-//!   roster of worker Ed25519 [`VerifyingKey`]s. Unpinned discovery is gated behind the explicit
-//!   development-only [`TcpStripPool::connect_unpinned_dev`] helper.
-//! - Every TCP connection begins with an **Ed25519-authenticated ephemeral X25519 handshake**:
-//!   1. Client sends `CLIENT_HELLO(client_x25519_pk, client_nonce)`.
-//!   2. Worker replies with `SERVER_HELLO(task, worker_vk, server_x25519_pk, server_nonce, sig)`,
-//!      where `sig` is the worker's Ed25519 signature over the domain-separated handshake transcript.
-//!   3. Client verifies `worker_vk == pinned_vk` (failing closed on mismatch), strictly verifies
-//!      `sig`, verifies X25519 `was_contributory()`, and derives directional `ChaCha20Poly1305`
-//!      keys and base IVs bound to the `BLAKE3` transcript hash.
-//! - **ALL** post-handshake frames (`LOAD`, `LOADED`, `QUERY`, `ANSWER`, `ERROR`) travel inside
-//!   `AEAD_FRAME` ciphertexts whose 96-bit nonce XORs a strictly monotonic per-direction `u64`
-//!   frame counter into the directional base IV, and whose 41-byte AAD binds
-//!   `direction || counter || transcript_hash`. Any passive eavesdropper sees only ciphertext;
-//!   any active MITM key substitution or frame modification fails closed immediately.
-//!
-//! ## 3-Relay HORNET Onion Droplet Conveyor (`OnionWorkerPool` / `OnionDropletTransport`)
+//! ## 3-Relay Decaf448 HORNET Onion Droplet Conveyor (`OnionWorkerPool` / `OnionDropletTransport`)
 //! Even with per-worker AEAD, a passive observer on a direct client uplink observes packet
 //! destinations and per-cluster counts across `> T` droplets. [`OnionWorkerPool`] encapsulates
 //! every droplet `QUERY` together with an embedded `332 B` `SURB-AHDR` return envelope inside
-//! fixed-size `dregg-onion` [`CellClass`] frames routed through a live 3-relay
+//! fixed-size `dregg-onion` [`CellClass`] frames routed through a live 3-relay Decaf448
 //! [`LiveTcpConveyor`] (`R_1 -> R_2 shuffle+cover -> R_3 -> Worker` and `SURB` return).
-//! Every uplink tick sends a strictly constant cohort of `batch_size` identical-size HORNET
-//! forward packets (padding unused slots with real 3-hop cover cells) and receives a strictly
-//! constant cohort of `batch_size` identical-size `SURB-AHDR` backward packets, eliminating
-//! uplink destination and droplet-count leakage.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::fmt;
+use std::io::{self, BufRead, BufReader};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -47,11 +31,21 @@ use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use dragons_breath_core::column_fountain::{strip_digest, ColumnFountain, SignedResponse};
 use dragons_breath_core::field::{fadd, Mat, Xof};
 use dragons_breath_core::grid::{FleetProvider, StripDevice};
+use dregg_id::ed448::{
+    Ed448SigningKey, Ed448VerifyingKey, PUBLIC_KEY_LEN, SIGNATURE_LEN,
+};
+use dregg_id::node::{
+    EpochDirectory, ExecutionDomain, NodeDescriptor, OperatorId, ROLE_DROPLET_STRIP,
+};
+use dregg_id::transport::{
+    accept_server, connect_directory as drgnet_connect_directory,
+    connect_pinned as drgnet_connect_pinned, AuthenticatedChannel, ClientAuth, ClientVerifyPolicy,
+    PROTOCOL_MAGIC,
+};
+use dregg_id::x448::X448Secret;
 use dregg_onion::conveyor::{
     pack_cover_cell, pack_data_cell, seal_reply_cell, unpack_cell, unpack_reply_cell, CellClass,
     CohortSize, ConveyorFaults, LiveTcpConveyor, TcpConveyorClient,
@@ -59,34 +53,23 @@ use dregg_onion::conveyor::{
 use dregg_onion::hornet::{
     ClientCircuit, ForwardPacket, RelayNode, SurbEnvelope, SurbState, SURB_ENVELOPE_LEN,
 };
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 
-/// Wire protocol magic (`DRGWKR03`: Ed25519-authenticated ephemeral X25519 + ChaCha20Poly1305 AEAD).
-pub const MAGIC: &[u8; 8] = b"DRGWKR03";
+use crate::wire::{map_id_error, BufferedTcpStream, Channel, Sealer};
+
+/// Wire protocol magic (`DRGNET01`: hybrid PQ `X448 + ML-KEM-768 + Ed448 + ChaCha20Poly1305`).
+pub const MAGIC: &[u8; 8] = &PROTOCOL_MAGIC;
 /// Maximum wire frame payload size (`16 MiB`), bounding per-frame memory allocation.
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
-/// Incremental read chunk size so a hostile peer advertising `len <= MAX_FRAME` cannot force an
-/// upfront allocation before payload bytes actually arrive.
-const READ_CHUNK: usize = 64 * 1024;
 /// Handshake timeout on worker connections to prevent slow-loris stalls.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
-// Outer handshake & encrypted frame kinds
-const CLIENT_HELLO: u8 = 10;
-const SERVER_HELLO: u8 = 11;
-const AEAD_FRAME: u8 = 12;
-
-// Inner authenticated-plaintext message kinds (carried ONLY inside `AEAD_FRAME`)
+// Encrypted `DRGNET01` application frame tags
+const WORKER_READY: u8 = 1;
 const LOAD: u8 = 2;
 const LOADED: u8 = 3;
 const QUERY: u8 = 4;
 const ANSWER: u8 = 5;
 const ERROR: u8 = 6;
-
-// Directional AAD / KDF tags
-const DIR_C2W: u8 = 0x01;
-const DIR_W2C: u8 = 0x02;
 
 // Inner onion droplet cell kinds
 const ONION_QUERY: u8 = 1;
@@ -109,10 +92,10 @@ fn os_random_32() -> io::Result<[u8; 32]> {
     Ok(b)
 }
 
-/// Encode an Ed25519 [`VerifyingKey`] as 64 lowercase hexadecimal characters.
-pub fn encode_verifying_key_hex(vk: &VerifyingKey) -> String {
+/// Encode an Ed448 [`Ed448VerifyingKey`] as 114 lowercase hexadecimal characters (`57 B`).
+pub fn encode_verifying_key_hex(vk: &Ed448VerifyingKey) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
+    let mut out = String::with_capacity(PUBLIC_KEY_LEN * 2);
     for &b in vk.as_bytes() {
         out.push(HEX[(b >> 4) as usize] as char);
         out.push(HEX[(b & 0x0f) as usize] as char);
@@ -120,13 +103,14 @@ pub fn encode_verifying_key_hex(vk: &VerifyingKey) -> String {
     out
 }
 
-/// Decode a 64-hex-character Ed25519 [`VerifyingKey`].
-pub fn decode_verifying_key_hex(hex_str: &str) -> Result<VerifyingKey, String> {
+/// Decode a 114-hex-character Ed448 [`Ed448VerifyingKey`], rejecting non-canonical and small-order keys.
+pub fn decode_verifying_key_hex(hex_str: &str) -> Result<Ed448VerifyingKey, String> {
     let s = hex_str.trim();
-    if s.len() != 64 {
-        return Err(format!("verifying key hex must be 64 chars, got {}", s.len()));
+    let want = PUBLIC_KEY_LEN * 2;
+    if s.len() != want {
+        return Err(format!("verifying key hex must be {want} chars, got {}", s.len()));
     }
-    let mut bytes = [0u8; 32];
+    let mut bytes = [0u8; PUBLIC_KEY_LEN];
     let raw = s.as_bytes();
     let nibble = |c: u8| -> Result<u8, String> {
         match c {
@@ -136,342 +120,22 @@ pub fn decode_verifying_key_hex(hex_str: &str) -> Result<VerifyingKey, String> {
             _ => Err(format!("invalid hex byte 0x{c:02x}")),
         }
     };
-    for i in 0..32 {
+    for i in 0..PUBLIC_KEY_LEN {
         bytes[i] = (nibble(raw[2 * i])? << 4) | nibble(raw[2 * i + 1])?;
     }
-    VerifyingKey::from_bytes(&bytes).map_err(|e| format!("invalid Ed25519 verifying key: {e}"))
+    Ed448VerifyingKey::from_bytes(bytes).map_err(|e| format!("invalid Ed448 verifying key: {e}"))
 }
 
-/// Parse a CLI pinned worker endpoint specification `"HOST:PORT@<64-hex-verifying-key>"`.
-pub fn parse_pinned_endpoint(spec: &str) -> Result<(String, VerifyingKey), String> {
+/// Parse a CLI pinned worker endpoint specification `"HOST:PORT@<114-hex-ed448-verifying-key>"`.
+pub fn parse_pinned_endpoint(spec: &str) -> Result<(String, Ed448VerifyingKey), String> {
     let (addr, pk_hex) = spec
         .rsplit_once('@')
-        .ok_or_else(|| format!("expected pinned worker spec HOST:PORT@<64-hex-vk>, got {spec:?}"))?;
+        .ok_or_else(|| format!("expected pinned worker spec HOST:PORT@<114-hex-vk>, got {spec:?}"))?;
     if addr.is_empty() {
         return Err("empty worker address before '@'".into());
     }
     let vk = decode_verifying_key_hex(pk_hex)?;
     Ok((addr.to_string(), vk))
-}
-
-fn write_frame(w: &mut impl Write, kind: u8, payload: &[u8]) -> io::Result<()> {
-    if payload.len() > MAX_FRAME {
-        return Err(bad("frame too large"));
-    }
-    let mut buf = Vec::with_capacity(13 + payload.len());
-    buf.extend_from_slice(MAGIC);
-    buf.push(kind);
-    buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    buf.extend_from_slice(payload);
-    w.write_all(&buf)
-}
-
-fn read_frame(r: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
-    let mut head = [0u8; 13];
-    r.read_exact(&mut head)?;
-    if &head[..8] != MAGIC {
-        return Err(bad("bad magic"));
-    }
-    let len = u32::from_le_bytes(head[9..13].try_into().unwrap()) as usize;
-    if len > MAX_FRAME {
-        return Err(bad("frame too large"));
-    }
-    let mut payload = Vec::with_capacity(len.min(READ_CHUNK));
-    let mut remaining = len;
-    let mut buf = [0u8; READ_CHUNK];
-    while remaining > 0 {
-        let want = remaining.min(READ_CHUNK);
-        let got = r.read(&mut buf[..want])?;
-        if got == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated frame"));
-        }
-        payload.extend_from_slice(&buf[..got]);
-        remaining -= got;
-    }
-    Ok((head[8], payload))
-}
-
-// ---------------------------------------------------------------------------------------------
-// Ed25519-Authenticated Ephemeral X25519 Handshake & Directional ChaCha20Poly1305 Frame AEAD
-// ---------------------------------------------------------------------------------------------
-
-fn handshake_sign_msg(
-    task: u32,
-    worker_vk: &VerifyingKey,
-    client_xpk: &[u8; 32],
-    client_nonce: &[u8; 32],
-    server_xpk: &[u8; 32],
-    server_nonce: &[u8; 32],
-) -> Vec<u8> {
-    let mut msg = Vec::with_capacity(34 + 4 + 32 * 5);
-    msg.extend_from_slice(b"dragons-breath/worker-handshake/v3");
-    msg.extend_from_slice(&task.to_le_bytes());
-    msg.extend_from_slice(worker_vk.as_bytes());
-    msg.extend_from_slice(client_xpk);
-    msg.extend_from_slice(client_nonce);
-    msg.extend_from_slice(server_xpk);
-    msg.extend_from_slice(server_nonce);
-    msg
-}
-
-fn handshake_transcript_hash(
-    task: u32,
-    worker_vk: &VerifyingKey,
-    client_xpk: &[u8; 32],
-    client_nonce: &[u8; 32],
-    server_xpk: &[u8; 32],
-    server_nonce: &[u8; 32],
-    sig: &[u8; 64],
-) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    h.update(b"dragons-breath/worker-transcript/v3");
-    h.update(&task.to_le_bytes());
-    h.update(worker_vk.as_bytes());
-    h.update(client_xpk);
-    h.update(client_nonce);
-    h.update(server_xpk);
-    h.update(server_nonce);
-    h.update(sig);
-    *h.finalize().as_bytes()
-}
-
-fn derive_dir_aead(shared: &[u8; 32], transcript: &[u8; 32], dir: u8) -> (ChaCha20Poly1305, [u8; 12]) {
-    let mut hk = blake3::Hasher::new();
-    hk.update(b"dragons-breath/worker-aead/key/v3");
-    hk.update(&[dir]);
-    hk.update(shared);
-    hk.update(transcript);
-    let key = hk.finalize();
-
-    let mut hiv = blake3::Hasher::new();
-    hiv.update(b"dragons-breath/worker-aead/iv/v3");
-    hiv.update(&[dir]);
-    hiv.update(shared);
-    hiv.update(transcript);
-    let iv_full = hiv.finalize();
-    let mut base_iv = [0u8; 12];
-    base_iv.copy_from_slice(&iv_full.as_bytes()[..12]);
-
-    (ChaCha20Poly1305::new(key.as_bytes().into()), base_iv)
-}
-
-#[inline]
-fn frame_nonce(base_iv: &[u8; 12], counter: u64) -> Nonce {
-    let mut n = *base_iv;
-    let c = counter.to_le_bytes();
-    for i in 0..8 {
-        n[4 + i] ^= c[i];
-    }
-    *Nonce::from_slice(&n)
-}
-
-#[inline]
-fn frame_aad(dir: u8, counter: u64, transcript: &[u8; 32]) -> [u8; 41] {
-    let mut aad = [0u8; 41];
-    aad[0] = dir;
-    aad[1..9].copy_from_slice(&counter.to_le_bytes());
-    aad[9..41].copy_from_slice(transcript);
-    aad
-}
-
-struct AeadSealer {
-    cipher: ChaCha20Poly1305,
-    base_iv: [u8; 12],
-    transcript: [u8; 32],
-    dir: u8,
-    counter: u64,
-}
-
-impl AeadSealer {
-    fn write_encrypted(&mut self, w: &mut impl Write, inner_kind: u8, inner_payload: &[u8]) -> io::Result<()> {
-        if self.counter == u64::MAX {
-            return Err(bad("AEAD send frame counter exhausted"));
-        }
-        let plain_len = 1usize
-            .checked_add(inner_payload.len())
-            .ok_or_else(|| bad("frame length overflow"))?;
-        if plain_len + 16 > MAX_FRAME {
-            return Err(bad("frame too large"));
-        }
-        let mut pt = Vec::with_capacity(plain_len);
-        pt.push(inner_kind);
-        pt.extend_from_slice(inner_payload);
-
-        let nonce = frame_nonce(&self.base_iv, self.counter);
-        let aad = frame_aad(self.dir, self.counter, &self.transcript);
-        let ct = self
-            .cipher
-            .encrypt(&nonce, Payload { msg: &pt, aad: &aad })
-            .map_err(|_| bad("AEAD encrypt failed"))?;
-        self.counter += 1;
-        write_frame(w, AEAD_FRAME, &ct)
-    }
-}
-
-struct AeadOpener {
-    cipher: ChaCha20Poly1305,
-    base_iv: [u8; 12],
-    transcript: [u8; 32],
-    dir: u8,
-    counter: u64,
-}
-
-impl AeadOpener {
-    fn read_encrypted(&mut self, r: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
-        if self.counter == u64::MAX {
-            return Err(bad("AEAD recv frame counter exhausted"));
-        }
-        let (outer_kind, ct) = read_frame(r)?;
-        if outer_kind != AEAD_FRAME {
-            return Err(bad("expected encrypted AEAD_FRAME after handshake"));
-        }
-        let nonce = frame_nonce(&self.base_iv, self.counter);
-        let aad = frame_aad(self.dir, self.counter, &self.transcript);
-        let pt = self
-            .cipher
-            .decrypt(&nonce, Payload { msg: &ct, aad: &aad })
-            .map_err(|_| bad("AEAD frame authentication failed"))?;
-        self.counter += 1;
-        if pt.is_empty() {
-            return Err(bad("empty decrypted AEAD frame"));
-        }
-        Ok((pt[0], pt[1..].to_vec()))
-    }
-}
-
-fn server_handshake(
-    s: &mut TcpStream,
-    cfg: &WorkerConfig,
-) -> io::Result<(AeadOpener, AeadSealer)> {
-    s.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    s.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    let (kind, payload) = read_frame(s)?;
-    if kind != CLIENT_HELLO || payload.len() != 64 {
-        return Err(bad("expected 64-byte CLIENT_HELLO"));
-    }
-    let mut r = Rd(&payload);
-    let client_xpk = r.arr::<32>()?;
-    let client_nonce = r.arr::<32>()?;
-
-    let server_xsk = StaticSecret::from(os_random_32()?);
-    let server_xpk = X25519PublicKey::from(&server_xsk).to_bytes();
-    let server_nonce = os_random_32()?;
-
-    let shared = server_xsk.diffie_hellman(&X25519PublicKey::from(client_xpk));
-    if !shared.was_contributory() {
-        return Err(bad("non-contributory client X25519 key"));
-    }
-
-    let worker_vk = cfg.key.verifying_key();
-    let sign_msg = handshake_sign_msg(
-        cfg.task,
-        &worker_vk,
-        &client_xpk,
-        &client_nonce,
-        &server_xpk,
-        &server_nonce,
-    );
-    let sig = cfg.key.sign(&sign_msg).to_bytes();
-
-    let mut hello = Vec::with_capacity(4 + 32 * 3 + 64);
-    hello.extend_from_slice(&cfg.task.to_le_bytes());
-    hello.extend_from_slice(worker_vk.as_bytes());
-    hello.extend_from_slice(&server_xpk);
-    hello.extend_from_slice(&server_nonce);
-    hello.extend_from_slice(&sig);
-    write_frame(s, SERVER_HELLO, &hello)?;
-
-    let transcript = handshake_transcript_hash(
-        cfg.task,
-        &worker_vk,
-        &client_xpk,
-        &client_nonce,
-        &server_xpk,
-        &server_nonce,
-        &sig,
-    );
-    let (c2w_cipher, c2w_iv) = derive_dir_aead(shared.as_bytes(), &transcript, DIR_C2W);
-    let (w2c_cipher, w2c_iv) = derive_dir_aead(shared.as_bytes(), &transcript, DIR_W2C);
-
-    s.set_read_timeout(None)?;
-    s.set_write_timeout(None)?;
-
-    Ok((
-        AeadOpener { cipher: c2w_cipher, base_iv: c2w_iv, transcript, dir: DIR_C2W, counter: 0 },
-        AeadSealer { cipher: w2c_cipher, base_iv: w2c_iv, transcript, dir: DIR_W2C, counter: 0 },
-    ))
-}
-
-fn client_handshake(
-    s: &mut TcpStream,
-    expected_vk: Option<&VerifyingKey>,
-) -> io::Result<(u32, VerifyingKey, AeadSealer, AeadOpener)> {
-    let client_xsk = StaticSecret::from(os_random_32()?);
-    let client_xpk = X25519PublicKey::from(&client_xsk).to_bytes();
-    let client_nonce = os_random_32()?;
-
-    let mut chello = Vec::with_capacity(64);
-    chello.extend_from_slice(&client_xpk);
-    chello.extend_from_slice(&client_nonce);
-    write_frame(s, CLIENT_HELLO, &chello)?;
-
-    let (kind, payload) = read_frame(s)?;
-    if kind != SERVER_HELLO || payload.len() != 164 {
-        return Err(bad("expected 164-byte SERVER_HELLO"));
-    }
-    let mut r = Rd(&payload);
-    let task = r.u32()?;
-    let announced_vk =
-        VerifyingKey::from_bytes(&r.arr::<32>()?).map_err(|_| bad("bad worker verifying key"))?;
-    let server_xpk = r.arr::<32>()?;
-    let server_nonce = r.arr::<32>()?;
-    let sig_bytes = r.arr::<64>()?;
-
-    if let Some(pinned) = expected_vk {
-        if announced_vk != *pinned {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "worker verifying key does not match pinned roster",
-            ));
-        }
-    }
-
-    let sig = Signature::from_slice(&sig_bytes).map_err(|_| bad("malformed handshake signature"))?;
-    let sign_msg = handshake_sign_msg(
-        task,
-        &announced_vk,
-        &client_xpk,
-        &client_nonce,
-        &server_xpk,
-        &server_nonce,
-    );
-    announced_vk
-        .verify_strict(&sign_msg, &sig)
-        .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "invalid worker handshake signature"))?;
-
-    let shared = client_xsk.diffie_hellman(&X25519PublicKey::from(server_xpk));
-    if !shared.was_contributory() {
-        return Err(bad("non-contributory server X25519 key"));
-    }
-
-    let transcript = handshake_transcript_hash(
-        task,
-        &announced_vk,
-        &client_xpk,
-        &client_nonce,
-        &server_xpk,
-        &server_nonce,
-        &sig_bytes,
-    );
-    let (c2w_cipher, c2w_iv) = derive_dir_aead(shared.as_bytes(), &transcript, DIR_C2W);
-    let (w2c_cipher, w2c_iv) = derive_dir_aead(shared.as_bytes(), &transcript, DIR_W2C);
-
-    Ok((
-        task,
-        announced_vk,
-        AeadSealer { cipher: c2w_cipher, base_iv: c2w_iv, transcript, dir: DIR_C2W, counter: 0 },
-        AeadOpener { cipher: w2c_cipher, base_iv: w2c_iv, transcript, dir: DIR_W2C, counter: 0 },
-    ))
 }
 
 /// Cursor over a payload.
@@ -533,6 +197,10 @@ fn encode_answer(a: &SignedResponse) -> Vec<u8> {
         out.extend_from_slice(&v.to_le_bytes());
     }
     out.extend_from_slice(&a.signature);
+    out.extend_from_slice(a.signer_pk.as_bytes());
+    out.extend_from_slice(&a.epoch.to_le_bytes());
+    out.extend_from_slice(&a.session_id);
+    out.extend_from_slice(&a.pq_root);
     out
 }
 
@@ -546,23 +214,42 @@ fn decode_answer(payload: &[u8]) -> io::Result<SignedResponse> {
         .checked_mul(cols as usize)
         .ok_or_else(|| bad("shape overflow"))?;
     let raw = r.take(n.checked_mul(4).ok_or_else(|| bad("shape overflow"))?)?;
-    let values = raw
+    let values: Vec<u32> = raw
         .chunks_exact(4)
         .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
         .collect();
-    let signature = r.arr::<64>()?;
-    Ok(SignedResponse { task, context, strip_digest, rows, cols, values, signature })
+    let signature = r.arr::<SIGNATURE_LEN>()?;
+    let pk_raw = r.arr::<PUBLIC_KEY_LEN>()?;
+    let signer_pk = Ed448VerifyingKey::from_bytes(pk_raw)
+        .map_err(|_| bad("invalid Ed448 signer public key in answer"))?;
+    let epoch = r.u64()?;
+    let session_id = r.arr::<32>()?;
+    let pq_root = r.arr::<32>()?;
+    Ok(SignedResponse {
+        task,
+        context,
+        strip_digest,
+        rows,
+        cols,
+        values,
+        signature,
+        signer_pk,
+        epoch,
+        session_id,
+        pq_root,
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
-// Worker
+// Worker (`DRGNET01` Server + Ed448 `DRGSLSH1` Answer Signing)
 // ---------------------------------------------------------------------------------------------
 
-/// What one worker process is and how it misbehaves (for adversarial tests).
-#[derive(Clone, Debug)]
+/// What one strip worker process is, its authenticated `dregg-id` `NodeDescriptor`, and how it
+/// misbehaves (for adversarial tests).
 pub struct WorkerConfig {
     pub task: u32,
-    pub key: SigningKey,
+    pub key: Ed448SigningKey,
+    pub descriptor: NodeDescriptor,
     /// Probability of staying silent on a query.
     pub drop_prob: f64,
     /// Probability of signing a corrupted answer.
@@ -571,15 +258,135 @@ pub struct WorkerConfig {
     pub delay: Duration,
 }
 
+impl Clone for WorkerConfig {
+    fn clone(&self) -> Self {
+        Self {
+            task: self.task,
+            key: Ed448SigningKey::from_seed(*self.key.as_seed()),
+            descriptor: self.descriptor,
+            drop_prob: self.drop_prob,
+            corrupt_prob: self.corrupt_prob,
+            delay: self.delay,
+        }
+    }
+}
+
+impl fmt::Debug for WorkerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkerConfig")
+            .field("task", &self.task)
+            .field("operator_id", &self.descriptor.operator_id)
+            .field("drop_prob", &self.drop_prob)
+            .field("corrupt_prob", &self.corrupt_prob)
+            .field("delay", &self.delay)
+            .finish()
+    }
+}
+
+impl WorkerConfig {
+    /// Build a canonical `ROLE_DROPLET_STRIP` [`NodeDescriptor`] for `(task, key)` with `epoch = 0`,
+    /// `pq_root = [0u8; 32]`, and a task-unique bare-metal ASN & operator tag.
+    pub fn default_descriptor(task: u32, key: &Ed448SigningKey) -> NodeDescriptor {
+        let x448_pk = X448Secret::generate().public_key();
+        let mut operator_tag = [0u8; 16];
+        operator_tag[..4].copy_from_slice(&task.to_le_bytes());
+        NodeDescriptor::sign_descriptor(
+            key,
+            x448_pk,
+            [0u8; 32],
+            [0u8; 32],
+            ExecutionDomain::BareMetal {
+                asn: 64512u32.wrapping_add(task),
+                operator_tag,
+            },
+            ROLE_DROPLET_STRIP,
+            0,
+        )
+    }
+
+    /// Construct an honest worker config with a freshly signed default `ROLE_DROPLET_STRIP` descriptor.
+    pub fn new(task: u32, key: Ed448SigningKey) -> Self {
+        let descriptor = Self::default_descriptor(task, &key);
+        Self {
+            task,
+            key,
+            descriptor,
+            drop_prob: 0.0,
+            corrupt_prob: 0.0,
+            delay: Duration::ZERO,
+        }
+    }
+
+    /// Construct a worker config bound to an explicit pre-signed [`NodeDescriptor`] (e.g., for an
+    /// [`EpochDirectory`] cohort with custom `epoch`, `pq_root`, ASN, or TEE enclave metadata).
+    pub fn with_descriptor(
+        task: u32,
+        key: Ed448SigningKey,
+        descriptor: NodeDescriptor,
+    ) -> Self {
+        Self {
+            task,
+            key,
+            descriptor,
+            drop_prob: 0.0,
+            corrupt_prob: 0.0,
+            delay: Duration::ZERO,
+        }
+    }
+}
+
 type Strips = Arc<Mutex<BTreeMap<u64, (Arc<Mat>, [u8; 32])>>>;
 
-fn serve_conn(mut s: TcpStream, cfg: WorkerConfig, strips: Strips, conn_id: u64) -> io::Result<()> {
+#[derive(Clone)]
+enum ServerClientPolicy {
+    ServerAuthOnly,
+    PinnedClient {
+        operator_id: OperatorId,
+        ed448_pk: Option<Ed448VerifyingKey>,
+    },
+    Directory(Arc<EpochDirectory>),
+}
+
+fn serve_conn(
+    s: TcpStream,
+    cfg: WorkerConfig,
+    strips: Strips,
+    conn_id: u64,
+    policy: ServerClientPolicy,
+) -> io::Result<()> {
     s.set_nodelay(true)?;
-    let (mut opener, mut sealer) = server_handshake(&mut s, &cfg)?;
-    let mut rng = Xof::new(&[b"dragon-worker/faults", &cfg.key.to_bytes(), &conn_id.to_le_bytes()]);
-    let mut reader = BufReader::new(s.try_clone()?);
+    s.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    s.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+
+    let client_policy = match &policy {
+        ServerClientPolicy::ServerAuthOnly => ClientVerifyPolicy::ServerAuthOnly,
+        ServerClientPolicy::PinnedClient {
+            operator_id,
+            ed448_pk,
+        } => ClientVerifyPolicy::PinnedClient {
+            operator_id: *operator_id,
+            ed448_pk: *ed448_pk,
+        },
+        ServerClientPolicy::Directory(dir) => ClientVerifyPolicy::Directory(dir.as_ref()),
+    };
+
+    let mut chan: AuthenticatedChannel<TcpStream> =
+        accept_server(s, &cfg.key, &cfg.descriptor, client_policy).map_err(map_id_error)?;
+    chan.set_max_frame_bytes(MAX_FRAME);
+    chan.stream_mut().set_read_timeout(None)?;
+    chan.stream_mut().set_write_timeout(None)?;
+
+    // Announce worker task slot inside the encrypted `DRGNET01` channel.
+    chan.send_frame(WORKER_READY, &cfg.task.to_le_bytes())
+        .map_err(map_id_error)?;
+
+    let mut rng = Xof::new(&[
+        b"dragon-worker/faults",
+        cfg.key.as_seed(),
+        &conn_id.to_le_bytes(),
+    ]);
     loop {
-        let (kind, payload) = opener.read_encrypted(&mut reader)?;
+        let (kind, payload) = chan.recv_frame().map_err(map_id_error)?;
         let mut r = Rd(&payload);
         match kind {
             LOAD => {
@@ -590,7 +397,8 @@ fn serve_conn(mut s: TcpStream, cfg: WorkerConfig, strips: Strips, conn_id: u64)
                 match map.get(&key) {
                     Some((_, existing)) if *existing == digest => {
                         drop(map);
-                        sealer.write_encrypted(&mut s, LOADED, &key.to_le_bytes())?;
+                        chan.send_frame(LOADED, &key.to_le_bytes())
+                            .map_err(map_id_error)?;
                     }
                     Some(_) => {
                         // Immutable write-once key binding: refuse overwriting an existing strip key!
@@ -598,12 +406,13 @@ fn serve_conn(mut s: TcpStream, cfg: WorkerConfig, strips: Strips, conn_id: u64)
                         let mut err = [0u8; 32].to_vec();
                         err[..8].copy_from_slice(&key.to_le_bytes());
                         err.extend_from_slice(b"strip key already bound to a different digest");
-                        sealer.write_encrypted(&mut s, ERROR, &err)?;
+                        chan.send_frame(ERROR, &err).map_err(map_id_error)?;
                     }
                     None => {
                         map.insert(key, (Arc::new(strip), digest));
                         drop(map);
-                        sealer.write_encrypted(&mut s, LOADED, &key.to_le_bytes())?;
+                        chan.send_frame(LOADED, &key.to_le_bytes())
+                            .map_err(map_id_error)?;
                     }
                 }
             }
@@ -612,17 +421,17 @@ fn serve_conn(mut s: TcpStream, cfg: WorkerConfig, strips: Strips, conn_id: u64)
                 let context = r.arr::<32>()?;
                 let q = r.mat()?;
                 let entry = strips.lock().unwrap().get(&key).cloned();
-                let reply_err = |sealer: &mut AeadSealer, s: &mut TcpStream, msg: &str| {
+                let reply_err = |c: &mut AuthenticatedChannel<TcpStream>, msg: &str| {
                     let mut p = context.to_vec();
                     p.extend_from_slice(msg.as_bytes());
-                    sealer.write_encrypted(s, ERROR, &p)
+                    c.send_frame(ERROR, &p).map_err(map_id_error)
                 };
                 let Some((strip, digest)) = entry else {
-                    reply_err(&mut sealer, &mut s, "unknown strip key")?;
+                    reply_err(&mut chan, "unknown strip key")?;
                     continue;
                 };
                 if q.c != strip.r {
-                    reply_err(&mut sealer, &mut s, "query width does not match the strip")?;
+                    reply_err(&mut chan, "query width does not match the strip")?;
                     continue;
                 }
                 if rng.unit_f64() < cfg.drop_prob {
@@ -637,30 +446,123 @@ fn serve_conn(mut s: TcpStream, cfg: WorkerConfig, strips: Strips, conn_id: u64)
                         *v = fadd(*v, rng.m31_nonzero());
                     }
                 }
-                let signed = SignedResponse::sign(cfg.task, context, digest, &answer, &cfg.key);
-                sealer.write_encrypted(&mut s, ANSWER, &encode_answer(&signed))?;
+                let signed = SignedResponse::sign_for_epoch(
+                    cfg.task,
+                    context,
+                    digest,
+                    &answer,
+                    cfg.descriptor.epoch,
+                    context,
+                    cfg.descriptor.pq_root,
+                    &cfg.key,
+                );
+                chan.send_frame(ANSWER, &encode_answer(&signed))
+                    .map_err(map_id_error)?;
             }
             _ => return Err(bad("unexpected frame kind")),
         }
     }
 }
 
-/// Accept connections forever, one thread each. All connections share the worker's strips.
-pub fn serve(listener: TcpListener, cfg: WorkerConfig) -> io::Result<()> {
+fn serve_inner(
+    listener: TcpListener,
+    cfg: WorkerConfig,
+    policy: ServerClientPolicy,
+) -> io::Result<()> {
     let strips: Strips = Arc::new(Mutex::new(BTreeMap::new()));
     for (conn_id, conn) in listener.incoming().enumerate() {
         let s = conn?;
-        let (cfg, strips) = (cfg.clone(), strips.clone());
+        let (cfg, strips, policy) = (cfg.clone(), strips.clone(), policy.clone());
         std::thread::spawn(move || {
-            let _ = serve_conn(s, cfg, strips, conn_id as u64);
+            let _ = serve_conn(s, cfg, strips, conn_id as u64, policy);
         });
     }
     Ok(())
 }
 
+/// Accept `DRGNET01` connections forever (server-authenticated), one thread each.
+pub fn serve(listener: TcpListener, cfg: WorkerConfig) -> io::Result<()> {
+    serve_inner(listener, cfg, ServerClientPolicy::ServerAuthOnly)
+}
+
+/// Accept mutually authenticated `DRGNET01` connections requiring every client to be registered
+/// and bonded in `directory` (`ClientVerifyPolicy::Directory`).
+pub fn serve_with_directory(
+    listener: TcpListener,
+    cfg: WorkerConfig,
+    directory: Arc<EpochDirectory>,
+) -> io::Result<()> {
+    serve_inner(listener, cfg, ServerClientPolicy::Directory(directory))
+}
+
+/// Accept mutually authenticated `DRGNET01` connections requiring a specific pinned client
+/// (`ClientVerifyPolicy::PinnedClient`).
+pub fn serve_with_pinned_client(
+    listener: TcpListener,
+    cfg: WorkerConfig,
+    operator_id: OperatorId,
+    ed448_pk: Option<Ed448VerifyingKey>,
+) -> io::Result<()> {
+    serve_inner(
+        listener,
+        cfg,
+        ServerClientPolicy::PinnedClient {
+            operator_id,
+            ed448_pk,
+        },
+    )
+}
+
 // ---------------------------------------------------------------------------------------------
-// Client pool (Pinned Ed25519 + Ephemeral X25519 + ChaCha20Poly1305 AEAD)
+// Client Pool (`DRGNET01` Hybrid PQ `X448 + ML-KEM-768 + Ed448` + `EpochDirectory`)
 // ---------------------------------------------------------------------------------------------
+
+/// Optional mutual-authentication credentials presented by a client in `DRGNET01`.
+pub struct ClientIdentity {
+    key: Ed448SigningKey,
+    pub descriptor: NodeDescriptor,
+}
+
+impl ClientIdentity {
+    pub fn new(key: Ed448SigningKey, descriptor: NodeDescriptor) -> Self {
+        Self { key, descriptor }
+    }
+
+    pub fn client_auth(&self) -> ClientAuth<'_> {
+        ClientAuth {
+            signing_key: &self.key,
+            descriptor: &self.descriptor,
+        }
+    }
+}
+
+impl fmt::Debug for ClientIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientIdentity")
+            .field("operator_id", &self.descriptor.operator_id)
+            .finish()
+    }
+}
+
+/// Cohort diversity constraints enforced by [`TcpStripPool::connect_directory`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CohortDiversity {
+    pub min_nodes: usize,
+    pub max_per_operator: usize,
+    pub max_per_domain_bucket: usize,
+}
+
+impl CohortDiversity {
+    /// Strict diversity: at least `min_nodes` distinct bonded operators, at most 1 per operator
+    /// and at most 1 per ASN / TEE vendor bucket.
+    pub const fn strict(min_nodes: usize) -> Self {
+        Self {
+            min_nodes,
+            max_per_operator: 1,
+            max_per_domain_bucket: 1,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct PoolOptions {
@@ -671,6 +573,8 @@ pub struct PoolOptions {
     /// Longest to wait for strip-load acknowledgements.
     pub load_timeout: Duration,
     pub connect_timeout: Duration,
+    /// Optional mutual-auth client credentials for `ClientVerifyPolicy::PinnedClient` / `Directory`.
+    pub client_auth: Option<Arc<ClientIdentity>>,
 }
 
 impl Default for PoolOptions {
@@ -680,6 +584,7 @@ impl Default for PoolOptions {
             grace: Duration::from_millis(40),
             load_timeout: Duration::from_secs(60),
             connect_timeout: Duration::from_secs(5),
+            client_auth: None,
         }
     }
 }
@@ -689,16 +594,12 @@ enum Event {
     Closed { task: u32 },
 }
 
-struct EncryptedWriter {
-    stream: TcpStream,
-    sealer: AeadSealer,
-}
-
 struct Conn {
-    writer: Mutex<EncryptedWriter>,
+    writer: Mutex<Sealer>,
     ctl: TcpStream,
     alive: AtomicBool,
-    key: VerifyingKey,
+    key: Ed448VerifyingKey,
+    descriptor: NodeDescriptor,
 }
 
 struct Inner {
@@ -716,7 +617,7 @@ struct Inner {
 impl Drop for Inner {
     fn drop(&mut self) {
         for c in &self.conns {
-            let _ = c.ctl.shutdown(std::net::Shutdown::Both);
+            let _ = c.ctl.shutdown(Shutdown::Both);
         }
     }
 }
@@ -730,9 +631,10 @@ pub struct PoolStats {
     pub deadline_hits: usize,
 }
 
-/// A fleet of `dragon_worker` processes as one [`StripDevice`]. Every TCP link uses an
-/// Ed25519-authenticated ephemeral X25519 handshake and directional `ChaCha20Poly1305` frame AEAD.
-/// Cloning shares the connections; a clone made by [`FleetProvider::open`] addresses one weight key.
+/// A fleet of `dragon_worker` processes as one [`StripDevice`]. Every TCP link uses a `DRGNET01`
+/// hybrid post-quantum (`X448 + ML-KEM-768 + Ed448`) handshake and directional `ChaCha20Poly1305`
+/// frame AEAD. Cloning shares the connections; a clone made by [`FleetProvider::open`] addresses
+/// one weight key.
 #[derive(Clone)]
 pub struct TcpStripPool {
     inner: Arc<Inner>,
@@ -740,92 +642,160 @@ pub struct TcpStripPool {
     stats: Arc<Mutex<PoolStats>>,
 }
 
+fn handshake_worker_channel(
+    mut chan: AuthenticatedChannel<BufferedTcpStream>,
+    deadline: Duration,
+) -> io::Result<(u32, NodeDescriptor, Channel)> {
+    let desc = *chan
+        .peer_descriptor()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "missing worker NodeDescriptor"))?;
+    if (desc.roles_mask & ROLE_DROPLET_STRIP) != ROLE_DROPLET_STRIP {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "worker NodeDescriptor missing ROLE_DROPLET_STRIP",
+        ));
+    }
+    chan.set_max_frame_bytes(MAX_FRAME);
+    let (tag, payload) = chan.recv_frame().map_err(map_id_error)?;
+    if tag != WORKER_READY || payload.len() != 4 {
+        return Err(bad("expected 4-byte WORKER_READY frame after DRGNET01 handshake"));
+    }
+    let task = u32::from_le_bytes(payload.try_into().unwrap());
+    chan.stream_ref().set_read_timeout(None)?;
+    chan.stream_ref().set_write_timeout(Some(deadline))?;
+    let duplex = Channel::from_authenticated(chan)?;
+    Ok((task, desc, duplex))
+}
+
 impl TcpStripPool {
-    /// Production entry point: connect to every worker endpoint and enforce its pre-pinned Ed25519
-    /// [`VerifyingKey`], performing an Ed25519-authenticated ephemeral X25519 handshake and
-    /// upgrading every socket to directional `ChaCha20Poly1305` frame AEAD.
-    ///
-    /// Fails closed if any worker presents a mismatched verifying key, an invalid handshake
-    /// signature, a non-contributory X25519 key, duplicate tasks, or tasks other than `0..len`.
+    /// Production entry point: connect to every worker endpoint and enforce its pre-pinned Ed448
+    /// [`Ed448VerifyingKey`] (with default `pq_root = [0u8; 32]`), establishing a `DRGNET01` hybrid
+    /// PQ (`X448 + ML-KEM-768 + Ed448`) [`AuthenticatedChannel`] and verifying `ROLE_DROPLET_STRIP`.
     pub fn connect_pinned<A: ToSocketAddrs>(
-        endpoints: &[(A, VerifyingKey)],
+        endpoints: &[(A, Ed448VerifyingKey)],
         opts: PoolOptions,
     ) -> io::Result<Self> {
-        let mut specs = Vec::with_capacity(endpoints.len());
-        for (addr, vk) in endpoints {
-            specs.push((addr, Some(*vk)));
-        }
-        Self::connect_impl(&specs, opts)
+        let specs: Vec<(&A, OperatorId, Option<Ed448VerifyingKey>)> = endpoints
+            .iter()
+            .map(|(addr, vk)| (addr, OperatorId::derive(vk, &[0u8; 32]), Some(*vk)))
+            .collect();
+        Self::connect_pinned_refs(&specs, opts)
     }
 
-    /// Development / test-only helper that connects without a pre-pinned verifying key roster
-    /// (TOFU key acceptance during the ephemeral X25519 + Ed25519 handshake).
-    ///
-    /// **WARNING:** Vulnerable to active MITM key substitution on first connect! Production
-    /// deployments MUST use [`TcpStripPool::connect_pinned`].
-    pub fn connect_unpinned_dev<A: ToSocketAddrs>(
-        endpoints: &[A],
+    /// Connect to worker endpoints pinned by full `(OperatorId, Option<Ed448VerifyingKey>)`
+    /// (supporting arbitrary non-zero `pq_root`).
+    pub fn connect_pinned_operators<A: ToSocketAddrs>(
+        endpoints: &[(A, OperatorId, Option<Ed448VerifyingKey>)],
         opts: PoolOptions,
     ) -> io::Result<Self> {
-        let mut specs = Vec::with_capacity(endpoints.len());
-        for addr in endpoints {
-            specs.push((addr, None));
-        }
-        Self::connect_impl(&specs, opts)
+        let specs: Vec<(&A, OperatorId, Option<Ed448VerifyingKey>)> = endpoints
+            .iter()
+            .map(|(addr, op, vk)| (addr, *op, *vk))
+            .collect();
+        Self::connect_pinned_refs(&specs, opts)
     }
 
-    fn connect_impl<A: ToSocketAddrs>(
-        endpoints: &[(&A, Option<VerifyingKey>)],
+    fn connect_pinned_refs<A: ToSocketAddrs>(
+        endpoints: &[(&A, OperatorId, Option<Ed448VerifyingKey>)],
         opts: PoolOptions,
     ) -> io::Result<Self> {
-        let event_cap = endpoints.len().saturating_mul(4).clamp(64, 4096);
-        let (tx, rx) = sync_channel::<Event>(event_cap);
-        let mut found: BTreeMap<u32, (TcpStream, VerifyingKey, AeadSealer, AeadOpener)> =
-            BTreeMap::new();
-        for (ep, pinned_vk) in endpoints {
+        let cli_auth = opts.client_auth.as_deref().map(ClientIdentity::client_auth);
+        let mut found: BTreeMap<u32, (NodeDescriptor, Channel)> = BTreeMap::new();
+        for &(ep, op_id, vk) in endpoints {
             let addr = ep
                 .to_socket_addrs()?
                 .next()
                 .ok_or_else(|| bad("endpoint resolves to nothing"))?;
-            let mut s = TcpStream::connect_timeout(&addr, opts.connect_timeout)?;
+            let s = TcpStream::connect_timeout(&addr, opts.connect_timeout)?;
             s.set_nodelay(true)?;
             s.set_read_timeout(Some(opts.connect_timeout))?;
             s.set_write_timeout(Some(opts.connect_timeout))?;
-            let (task, key, sealer, opener) = client_handshake(&mut s, pinned_vk.as_ref())?;
-            s.set_read_timeout(None)?;
-            if found.insert(task, (s, key, sealer, opener)).is_some() {
+            let wrapped = BufferedTcpStream::new(s)?;
+            let chan = drgnet_connect_pinned(wrapped, op_id, vk, cli_auth).map_err(map_id_error)?;
+            let (task, desc, duplex) = handshake_worker_channel(chan, opts.deadline)?;
+            if found.insert(task, (desc, duplex)).is_some() {
                 return Err(bad("two endpoints claim the same task"));
             }
         }
+        Self::finish_connect(found, opts)
+    }
+
+    /// Production directory entry point: connect to every worker endpoint over `DRGNET01`
+    /// (`dregg_id::transport::connect_directory`), verifying every worker is registered & bonded
+    /// in `directory`, advertises `ROLE_DROPLET_STRIP`, and that the connected cohort satisfies
+    /// `diversity` (distinct operators + ASN / TEE-vendor bucket limits).
+    pub fn connect_directory<A: ToSocketAddrs>(
+        endpoints: &[(A, Option<OperatorId>)],
+        directory: &EpochDirectory,
+        diversity: CohortDiversity,
+        opts: PoolOptions,
+    ) -> io::Result<Self> {
+        let cli_auth = opts.client_auth.as_deref().map(ClientIdentity::client_auth);
+        let mut found: BTreeMap<u32, (NodeDescriptor, Channel)> = BTreeMap::new();
+        let mut selected_ops: Vec<OperatorId> = Vec::with_capacity(endpoints.len());
+        for (ep, expected_op) in endpoints {
+            let addr = ep
+                .to_socket_addrs()?
+                .next()
+                .ok_or_else(|| bad("endpoint resolves to nothing"))?;
+            let s = TcpStream::connect_timeout(&addr, opts.connect_timeout)?;
+            s.set_nodelay(true)?;
+            s.set_read_timeout(Some(opts.connect_timeout))?;
+            s.set_write_timeout(Some(opts.connect_timeout))?;
+            let wrapped = BufferedTcpStream::new(s)?;
+            let chan = drgnet_connect_directory(wrapped, directory, *expected_op, cli_auth)
+                .map_err(map_id_error)?;
+            let (task, desc, duplex) = handshake_worker_channel(chan, opts.deadline)?;
+            selected_ops.push(desc.operator_id);
+            if found.insert(task, (desc, duplex)).is_some() {
+                return Err(bad("two endpoints claim the same task"));
+            }
+        }
+        directory
+            .verify_cohort_diversity(
+                &selected_ops,
+                ROLE_DROPLET_STRIP,
+                diversity.min_nodes,
+                diversity.max_per_operator,
+                diversity.max_per_domain_bucket,
+            )
+            .map_err(map_id_error)?;
+        Self::finish_connect(found, opts)
+    }
+
+    fn finish_connect(
+        found: BTreeMap<u32, (NodeDescriptor, Channel)>,
+        opts: PoolOptions,
+    ) -> io::Result<Self> {
         if found.keys().copied().ne(0..found.len() as u32) {
             return Err(bad("endpoint tasks are not exactly 0..N"));
         }
+        let event_cap = found.len().saturating_mul(4).clamp(64, 4096);
+        let (tx, rx) = sync_channel::<Event>(event_cap);
         let aead_auth_failures = Arc::new(AtomicU64::new(0));
-        let mut conns = Vec::new();
-        for (task, (s, key, sealer, mut opener)) in found {
-            let mut rd = BufReader::new(s.try_clone()?);
-            let ctl = s.try_clone()?;
-            s.set_write_timeout(Some(opts.deadline))?;
-            let alive = AtomicBool::new(true);
+        let mut conns = Vec::with_capacity(found.len());
+        for (task, (descriptor, channel)) in found {
+            let ctl = channel.tx.try_clone_stream()?;
+            let key = descriptor.ed448_pk;
+            let mut opener = channel.rx;
             conns.push(Conn {
-                writer: Mutex::new(EncryptedWriter { stream: s, sealer }),
+                writer: Mutex::new(channel.tx),
                 ctl,
-                alive,
+                alive: AtomicBool::new(true),
                 key,
+                descriptor,
             });
             let tx: SyncSender<Event> = tx.clone();
             let auth_ctr = aead_auth_failures.clone();
             std::thread::spawn(move || loop {
-                match opener.read_encrypted(&mut rd) {
+                match opener.recv_tagged() {
                     Ok((kind, payload)) => {
                         if tx.send(Event::Frame { task, kind, payload }).is_err() {
                             return;
                         }
                     }
                     Err(e) => {
-                        if e.kind() == io::ErrorKind::InvalidData
-                            && e.to_string().contains("AEAD")
-                        {
+                        if e.kind() == io::ErrorKind::InvalidData && e.to_string().contains("AEAD") {
                             auth_ctr.fetch_add(1, Ordering::Relaxed);
                         }
                         let _ = tx.send(Event::Closed { task });
@@ -858,7 +828,17 @@ impl TcpStripPool {
         self.inner.conns.is_empty()
     }
 
-    /// Tasks whose authenticated AEAD connection is still open.
+    /// Authenticated [`NodeDescriptor`] for every connected worker task `0..N`.
+    pub fn descriptors(&self) -> BTreeMap<u32, NodeDescriptor> {
+        self.inner
+            .conns
+            .iter()
+            .enumerate()
+            .map(|(t, c)| (t as u32, c.descriptor))
+            .collect()
+    }
+
+    /// Tasks whose authenticated `DRGNET01` connection is still open.
     pub fn alive(&self) -> BTreeSet<u32> {
         (0..self.len() as u32)
             .filter(|&t| self.inner.conns[t as usize].alive.load(Ordering::Relaxed))
@@ -886,18 +866,16 @@ impl TcpStripPool {
         }
         let ok = {
             let mut w = c.writer.lock().unwrap();
-            let EncryptedWriter { stream, sealer } = &mut *w;
-            sealer.write_encrypted(stream, kind, payload).is_ok()
+            w.send_tagged(kind, payload).is_ok()
         };
         if !ok {
-            // A failed or timed-out write may have left half a frame on the wire or desynced the counter.
             c.alive.store(false, Ordering::Relaxed);
-            let _ = c.ctl.shutdown(std::net::Shutdown::Both);
+            let _ = c.ctl.shutdown(Shutdown::Both);
         }
         ok
     }
 
-    /// Hand every live worker its strip for weight `key` over encrypted AEAD channels and wait for acks.
+    /// Hand every live worker its strip for weight `key` over encrypted `DRGNET01` channels and wait for acks.
     fn load(&self, key: u64, strips: &[Mat]) -> Result<(), String> {
         if strips.len() != self.len() {
             return Err(format!("{} strips for {} workers", strips.len(), self.len()));
@@ -907,7 +885,6 @@ impl TcpStripPool {
         for (task, strip) in strips.iter().enumerate() {
             let mut p = key.to_le_bytes().to_vec();
             put_mat(&mut p, strip);
-            // A suspect is sent its strip too (it may recover) but is not waited for.
             if self.send(task as u32, LOAD, &p) && !suspects.contains(&(task as u32)) {
                 waiting.insert(task as u32);
             }
@@ -934,12 +911,11 @@ impl TcpStripPool {
                 Err(_) => break,
             }
         }
-        // Workers that never acknowledged are stragglers like any other.
         Ok(())
     }
 
     /// Dispatch a heterogeneous batch of `(task, weight_key, context, query)` requests concurrently
-    /// over pinned AEAD worker connections (used by [`OnionWorkerPool::over_tcp_pool`] behind `R_3`).
+    /// over `DRGNET01` worker connections (used by [`OnionWorkerPool::over_tcp_pool`] behind `R_3`).
     fn query_requests(
         &self,
         reqs: &[(u32, u64, [u8; 32], Mat)],
@@ -1125,7 +1101,7 @@ impl FleetProvider for TcpStripPool {
         self.len()
     }
 
-    fn keys(&self) -> BTreeMap<u32, VerifyingKey> {
+    fn keys(&self) -> BTreeMap<u32, Ed448VerifyingKey> {
         self.inner.conns.iter().enumerate().map(|(t, c)| (t as u32, c.key)).collect()
     }
 
@@ -1143,7 +1119,7 @@ impl FleetProvider for TcpStripPool {
 }
 
 // ---------------------------------------------------------------------------------------------
-// OnionWorkerPool / OnionDropletTransport over dregg-onion::conveyor::LiveTcpConveyor
+// OnionWorkerPool / OnionDropletTransport over dregg-onion::conveyor::LiveTcpConveyor (Decaf448)
 // ---------------------------------------------------------------------------------------------
 
 /// Configuration for [`OnionWorkerPool`] / [`OnionDropletTransport`].
@@ -1151,9 +1127,7 @@ impl FleetProvider for TcpStripPool {
 pub struct OnionPoolConfig {
     /// Fixed conveyor cell class (`Small4KiB`, `Stream40KiB`, or `Large64KiB`).
     pub class: CellClass,
-    /// Constant cohort size per tick (`>= CohortSize::B32` recommended). Every uplink tick pads
-    /// unused slots with real 3-hop HORNET cover frames so uplink packet count and wire volume
-    /// remain strictly constant across all clusters.
+    /// Constant cohort size per tick (`>= CohortSize::B32` recommended).
     pub batch_size: usize,
     /// Cohort identifier bound into every HORNET header and `SURB-AHDR`.
     pub cohort_id: u32,
@@ -1185,9 +1159,7 @@ pub struct OnionPoolStats {
     pub ticks: u64,
     pub real_cells_sent: u64,
     pub cover_cells_sent: u64,
-    /// Exact forward wire bytes transmitted to `R_1` on every tick (strictly constant!).
     pub forward_wire_bytes_per_tick: Vec<usize>,
-    /// Exact backward `SURB-AHDR` wire bytes received from `R_1` on every tick (strictly constant!).
     pub backward_wire_bytes_per_tick: Vec<usize>,
     pub answers_recovered: usize,
     pub r2_tamper_rejected: u64,
@@ -1209,7 +1181,7 @@ struct OnionInner {
     next_tick: AtomicU64,
     cfg: OnionPoolConfig,
     fleet_size: usize,
-    pinned_keys: BTreeMap<u32, VerifyingKey>,
+    pinned_keys: BTreeMap<u32, Ed448VerifyingKey>,
     faulty: Mutex<BTreeSet<u32>>,
     backend: OnionBackend,
     r2_tamper_count: Arc<AtomicU64>,
@@ -1219,7 +1191,6 @@ struct OnionInner {
 
 impl Drop for OnionInner {
     fn drop(&mut self) {
-        // Close client TCP connection to `R_1` first so `R_1`'s read loop breaks cleanly before join.
         if let Ok(mut c) = self.client.lock() {
             *c = None;
         }
@@ -1231,14 +1202,9 @@ impl Drop for OnionInner {
     }
 }
 
-/// First-class 3-relay `HORNET` onion droplet transport wrapping [`LiveTcpConveyor`] as a
+/// First-class 3-relay Decaf448 `HORNET` onion droplet transport wrapping [`LiveTcpConveyor`] as a
 /// [`StripDevice`] + [`FleetProvider`] for [`dragons_breath_core::engine::SprayEngine`] and
 /// [`dragons_breath_core::grid::Grid2D`].
-///
-/// Every droplet query is packed with a fresh `332 B` `SURB-AHDR` return envelope into a
-/// fixed-size `CellClass` frame, padded to a constant-volume `batch_size` cohort of 3-hop HORNET
-/// forward packets (`R_1 -> R_2 Fisher-Yates shuffle + cover-fill -> R_3 -> Worker`), and answered
-/// anonymously via `SURB-AHDR` (`Worker -> R_3 -> R_2 shuffle -> R_1 -> Client`).
 #[derive(Clone)]
 pub struct OnionWorkerPool {
     inner: Arc<OnionInner>,
@@ -1293,12 +1259,8 @@ fn decode_onion_query_body(msg: &[u8]) -> io::Result<DecodedOnionQuery> {
 }
 
 impl OnionWorkerPool {
-    /// Start a live 3-relay [`LiveTcpConveyor`] in front of an existing pinned Ed25519+X25519 AEAD
+    /// Start a live 3-relay Decaf448 [`LiveTcpConveyor`] in front of an existing `DRGNET01`
     /// [`TcpStripPool`] (e.g. real `dragon_worker` child processes).
-    ///
-    /// Public weight strips are loaded onto the pinned worker fleet during [`FleetProvider::open`];
-    /// 100% of private droplet queries and signed responses traverse the 3-relay `HORNET` conveyor
-    /// inside fixed-size constant-volume `CellClass` frames + `SURB-AHDR` return onions.
     pub fn over_tcp_pool(backend: TcpStripPool, cfg: OnionPoolConfig) -> Result<Self, String> {
         if backend.is_empty() {
             return Err("cannot start OnionWorkerPool over an empty TcpStripPool".into());
@@ -1388,8 +1350,8 @@ impl OnionWorkerPool {
         Ok(OnionWorkerPool { inner: Arc::new(inner), key: 0 })
     }
 
-    /// Start a live 3-relay [`LiveTcpConveyor`] backed directly by in-process [`WorkerConfig`]
-    /// strip workers behind exit relay `R_3` (each holding its own pinned Ed25519 key and fault profile).
+    /// Start a live 3-relay Decaf448 [`LiveTcpConveyor`] backed directly by in-process
+    /// [`WorkerConfig`] strip workers behind exit relay `R_3` (each holding its own Ed448 key).
     pub fn with_workers(workers: Vec<WorkerConfig>, cfg: OnionPoolConfig) -> Result<Self, String> {
         if workers.is_empty() {
             return Err("cannot start OnionWorkerPool with zero workers".into());
@@ -1408,7 +1370,7 @@ impl OnionWorkerPool {
         }
         let ordered: Vec<WorkerConfig> = by_task.into_values().collect();
         let fleet_size = ordered.len();
-        let pinned_keys: BTreeMap<u32, VerifyingKey> = ordered
+        let pinned_keys: BTreeMap<u32, Ed448VerifyingKey> = ordered
             .iter()
             .map(|w| (w.task, w.key.verifying_key()))
             .collect();
@@ -1432,7 +1394,7 @@ impl OnionWorkerPool {
         let rngs: Mutex<Vec<Xof>> = Mutex::new(
             ordered
                 .iter()
-                .map(|w| Xof::new(&[b"onion-worker/faults", &w.key.to_bytes()]))
+                .map(|w| Xof::new(&[b"onion-worker/faults", w.key.as_seed()]))
                 .collect(),
         );
         let class = cfg.class;
@@ -1483,7 +1445,16 @@ impl OnionWorkerPool {
                             *v = fadd(*v, crng.m31_nonzero());
                         }
                     }
-                    let signed = SignedResponse::sign(wcfg.task, req.context, digest, &answer, &wcfg.key);
+                    let signed = SignedResponse::sign_for_epoch(
+                        wcfg.task,
+                        req.context,
+                        digest,
+                        &answer,
+                        wcfg.descriptor.epoch,
+                        req.context,
+                        wcfg.descriptor.pq_root,
+                        &wcfg.key,
+                    );
                     let mut body = Vec::with_capacity(1 + signed.bytes());
                     body.push(ONION_ANSWER);
                     body.extend_from_slice(&encode_answer(&signed));
@@ -1603,15 +1574,12 @@ impl OnionWorkerPool {
                     query,
                 );
                 let Ok(cell) = pack_data_cell(class, &body) else {
-                    // Fail closed if query exceeds configured `CellClass`.
                     return Vec::new();
                 };
                 frames.push(circuit.build_forward(tick_id, &cell));
                 pending_surbs.push((slot, task, state));
             }
 
-            // Pad every remaining cohort slot on the client uplink with real 3-hop HORNET cover
-            // cells so every tick has identical packet count (`batch_size`) and wire byte size.
             let cover_slots = batch_size.saturating_sub(chunk.len());
             for slot in chunk.len()..batch_size {
                 let circuit = &self.inner.circuits[slot];
@@ -1619,7 +1587,6 @@ impl OnionWorkerPool {
                 frames.push(circuit.build_forward(tick_id, &cover));
             }
 
-            // Permute real + cover frames within the tick before transmitting to `R_1`.
             for i in (1..frames.len()).rev() {
                 let j = perm_rng.below(i as u64 + 1) as usize;
                 frames.swap(i, j);
@@ -1704,7 +1671,7 @@ impl FleetProvider for OnionWorkerPool {
         self.len()
     }
 
-    fn keys(&self) -> BTreeMap<u32, VerifyingKey> {
+    fn keys(&self) -> BTreeMap<u32, Ed448VerifyingKey> {
         self.inner.pinned_keys.clone()
     }
 
@@ -1766,12 +1733,12 @@ impl WorkerFaults {
     }
 }
 
-/// Child `dragon_worker` processes on loopback with their OS-pipe-delivered pinned Ed25519
-/// [`VerifyingKey`]s. Dropping kills and reaps every child.
+/// Child `dragon_worker` processes on loopback with their OS-pipe-delivered pinned Ed448
+/// [`Ed448VerifyingKey`]s. Dropping kills and reaps every child.
 pub struct LocalWorkers {
     children: Vec<Child>,
     pub addrs: Vec<String>,
-    pub keys: Vec<VerifyingKey>,
+    pub keys: Vec<Ed448VerifyingKey>,
 }
 
 /// The `dragon_worker` binary next to the running executable.
@@ -1793,7 +1760,7 @@ pub fn sibling_worker_exe() -> io::Result<PathBuf> {
 
 impl LocalWorkers {
     /// Start one worker per entry of `faults`, task `i` for entry `i`, each on an ephemeral loopback
-    /// port, capturing both its bound socket address and its pinned Ed25519 verifying key over stdout.
+    /// port, capturing both its bound socket address and its pinned Ed448 verifying key over stdout.
     pub fn spawn(exe: &Path, faults: &[WorkerFaults]) -> io::Result<Self> {
         let mut me = LocalWorkers { children: Vec::new(), addrs: Vec::new(), keys: Vec::new() };
         for (task, f) in faults.iter().enumerate() {
@@ -1824,8 +1791,8 @@ impl LocalWorkers {
         Ok(me)
     }
 
-    /// Return the pinned `(addr, VerifyingKey)` roster for [`TcpStripPool::connect_pinned`].
-    pub fn pinned(&self) -> Vec<(String, VerifyingKey)> {
+    /// Return the pinned `(addr, Ed448VerifyingKey)` roster for [`TcpStripPool::connect_pinned`].
+    pub fn pinned(&self) -> Vec<(String, Ed448VerifyingKey)> {
         self.addrs
             .iter()
             .cloned()
@@ -1861,7 +1828,7 @@ impl Drop for LocalWorkers {
     }
 }
 
-/// Spawn `faults.len()` local workers and connect a **pinned AEAD** [`TcpStripPool`] to them.
+/// Spawn `faults.len()` local workers and connect a **pinned `DRGNET01`** [`TcpStripPool`] to them.
 pub fn spawn_local_pool(
     faults: &[WorkerFaults],
     opts: PoolOptions,
@@ -1884,18 +1851,38 @@ pub fn spawn_local_pool(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dragons_breath_core::column_fountain::query_context;
+    use std::io::{Read, Write};
 
-    fn spawn_single_worker(task: u32, sk: SigningKey) -> SocketAddr {
+    use dragons_breath_core::column_fountain::{query_context, SlashCert};
+    use dregg_id::ed448::SECRET_KEY_LEN;
+    use dregg_id::mlkem768::{CT_BYTES, EK_BYTES};
+    use dregg_id::node::{DirectoryEntry, ROLE_ONION_RELAY};
+    use dregg_id::slash::{verify_accused_signed_statement, FraudKind};
+    use dregg_id::x448::X448_LEN;
+
+    const CLIENT_HELLO_NO_AUTH_LEN: usize = 8 + X448_LEN + EK_BYTES + 32 + 1;
+    const SERVER_HELLO_LEN: usize =
+        NodeDescriptor::WIRE_LEN + X448_LEN + CT_BYTES + 32 + SIGNATURE_LEN;
+    const CONFIRM_TAG_LEN: usize = 32;
+
+    fn read_drgnet_frame_raw(r: &mut impl Read) -> io::Result<(u32, Vec<u8>)> {
+        let mut len_buf = [0u8; 4];
+        r.read_exact(&mut len_buf)?;
+        let body_len = u32::from_le_bytes(len_buf);
+        let mut ct = vec![0u8; body_len as usize + 16];
+        r.read_exact(&mut ct)?;
+        Ok((body_len, ct))
+    }
+
+    fn write_drgnet_frame_raw(w: &mut impl Write, body_len: u32, ct: &[u8]) -> io::Result<()> {
+        w.write_all(&body_len.to_le_bytes())?;
+        w.write_all(ct)?;
+        w.flush()
+    }
+
+    fn spawn_single_worker(cfg: WorkerConfig) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let cfg = WorkerConfig {
-            task,
-            key: sk,
-            drop_prob: 0.0,
-            corrupt_prob: 0.0,
-            delay: Duration::ZERO,
-        };
         std::thread::spawn(move || {
             let _ = serve(listener, cfg);
         });
@@ -1903,10 +1890,12 @@ mod tests {
     }
 
     #[test]
-    fn write_once_load_refuses_overwrite_and_binds_strip_digest_over_pinned_aead() {
-        let sk = SigningKey::from_bytes(&[0x55u8; 32]);
+    fn write_once_load_refuses_overwrite_and_binds_strip_digest_over_drgnet01() {
+        let sk = Ed448SigningKey::from_seed([0x55u8; SECRET_KEY_LEN]);
         let vk = sk.verifying_key();
-        let addr = spawn_single_worker(0, sk);
+        let cfg = WorkerConfig::new(0, sk);
+        let op = cfg.descriptor.operator_id;
+        let addr = spawn_single_worker(cfg);
 
         let mut xof = Xof::new(&[b"net-pool-write-once"]);
         let s1 = Mat::rand(4, 4, &mut xof);
@@ -1915,29 +1904,32 @@ mod tests {
         let q = Mat::rand(2, 4, &mut xof);
         let key = 42u64;
 
-        // Client 1 completes pinned Ed25519+X25519 handshake and loads `s1` under `key = 42`.
-        let mut c1 = TcpStream::connect(addr).unwrap();
-        let (task, got_vk, mut sealer1, mut opener1) = client_handshake(&mut c1, Some(&vk)).unwrap();
-        assert_eq!((task, got_vk), (0, vk));
+        // Client 1 completes pinned DRGNET01 handshake and loads `s1` under `key = 42`.
+        let s = TcpStream::connect(addr).unwrap();
+        let mut ch1 = drgnet_connect_pinned(s, op, Some(vk), None).unwrap();
+        let (rk, rp) = ch1.recv_frame().unwrap();
+        assert_eq!((rk, rp.as_slice()), (WORKER_READY, &0u32.to_le_bytes()[..]));
+
         let mut load1 = key.to_le_bytes().to_vec();
         put_mat(&mut load1, &s1);
-        sealer1.write_encrypted(&mut c1, LOAD, &load1).unwrap();
-        let (k1, p1) = opener1.read_encrypted(&mut c1).unwrap();
+        ch1.send_frame(LOAD, &load1).unwrap();
+        let (k1, p1) = ch1.recv_frame().unwrap();
         assert_eq!(k1, LOADED);
         assert_eq!(p1, key.to_le_bytes());
 
         // Idempotent reload of identical `s1` succeeds.
-        sealer1.write_encrypted(&mut c1, LOAD, &load1).unwrap();
-        let (k1b, _) = opener1.read_encrypted(&mut c1).unwrap();
+        ch1.send_frame(LOAD, &load1).unwrap();
+        let (k1b, _) = ch1.recv_frame().unwrap();
         assert_eq!(k1b, LOADED);
 
         // Attacker on Client 2 tries to overwrite `key = 42` with garbage `s2`: MUST be refused!
-        let mut c2 = TcpStream::connect(addr).unwrap();
-        let (_, _, mut sealer2, mut opener2) = client_handshake(&mut c2, Some(&vk)).unwrap();
+        let s_att = TcpStream::connect(addr).unwrap();
+        let mut ch2 = drgnet_connect_pinned(s_att, op, Some(vk), None).unwrap();
+        let _ = ch2.recv_frame().unwrap(); // WORKER_READY
         let mut load2 = key.to_le_bytes().to_vec();
         put_mat(&mut load2, &s2);
-        sealer2.write_encrypted(&mut c2, LOAD, &load2).unwrap();
-        let (k2, p2) = opener2.read_encrypted(&mut c2).unwrap();
+        ch2.send_frame(LOAD, &load2).unwrap();
+        let (k2, p2) = ch2.recv_frame().unwrap();
         assert_eq!(k2, ERROR, "overwrite of existing key with different strip must return ERROR");
         assert!(String::from_utf8_lossy(&p2[32..]).contains("already bound"));
 
@@ -1946,8 +1938,8 @@ mod tests {
         let mut qpay = key.to_le_bytes().to_vec();
         qpay.extend_from_slice(&ctx);
         put_mat(&mut qpay, &q);
-        sealer1.write_encrypted(&mut c1, QUERY, &qpay).unwrap();
-        let (ka, pa) = opener1.read_encrypted(&mut c1).unwrap();
+        ch1.send_frame(QUERY, &qpay).unwrap();
+        let (ka, pa) = ch1.recv_frame().unwrap();
         assert_eq!(ka, ANSWER);
         let ans = decode_answer(&pa).unwrap();
         ans.verify(&vk).unwrap();
@@ -1956,11 +1948,13 @@ mod tests {
     }
 
     #[test]
-    fn pinned_handshake_rejects_wrong_key_bad_signature_and_mitm_tamper() {
-        let sk_honest = SigningKey::from_bytes(&[0x11u8; 32]);
+    fn drgnet01_pinned_handshake_rejects_wrong_key_bad_signature_and_mitm_tamper() {
+        let sk_honest = Ed448SigningKey::from_seed([0x11u8; SECRET_KEY_LEN]);
         let vk_honest = sk_honest.verifying_key();
-        let vk_other = SigningKey::from_bytes(&[0x22u8; 32]).verifying_key();
-        let addr = spawn_single_worker(0, sk_honest);
+        let vk_other = Ed448SigningKey::from_seed([0x22u8; SECRET_KEY_LEN]).verifying_key();
+        let cfg = WorkerConfig::new(0, sk_honest);
+        let op_honest = cfg.descriptor.operator_id;
+        let addr = spawn_single_worker(cfg);
 
         // 1. Wrong pinned verifying key MUST fail closed with PermissionDenied!
         let err = TcpStripPool::connect_pinned(&[(addr, vk_other)], PoolOptions::default())
@@ -1968,61 +1962,70 @@ mod tests {
             .expect("mismatched pinned key must fail");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
 
-        // 2. MITM proxy that flips 1 bit in SERVER_HELLO signature MUST fail closed!
+        // 2. MITM proxy that flips 1 bit in DRGNET01 SERVER_HELLO Ed448 signature MUST fail closed!
         let bad_sig_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let bad_sig_addr = bad_sig_listener.local_addr().unwrap();
         std::thread::spawn(move || {
             let (mut cli, _) = bad_sig_listener.accept().unwrap();
             let mut srv = TcpStream::connect(addr).unwrap();
-            let (k, p) = read_frame(&mut cli).unwrap();
-            write_frame(&mut srv, k, &p).unwrap();
-            let (sk, mut sp) = read_frame(&mut srv).unwrap();
-            let last = sp.len() - 1;
-            sp[last] ^= 0x01; // flip 1 bit in worker's Ed25519 signature
-            write_frame(&mut cli, sk, &sp).unwrap();
+            let mut chello = vec![0u8; CLIENT_HELLO_NO_AUTH_LEN];
+            cli.read_exact(&mut chello).unwrap();
+            srv.write_all(&chello).unwrap();
+            let mut shello = vec![0u8; SERVER_HELLO_LEN];
+            srv.read_exact(&mut shello).unwrap();
+            let last = shello.len() - 1;
+            shello[last] ^= 0x01; // flip 1 bit in worker's Ed448 handshake signature
+            let _ = cli.write_all(&shello);
         });
         let err = TcpStripPool::connect_pinned(&[(bad_sig_addr, vk_honest)], PoolOptions::default())
             .err()
-            .expect("corrupted handshake signature must fail");
+            .expect("corrupted Ed448 handshake signature must fail");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
 
-        // 3. Post-handshake MITM bit-flip on an encrypted AEAD_FRAME MUST fail authentication!
+        // 3. Post-handshake MITM bit-flip on an encrypted DRGNET01 frame MUST fail AEAD!
         let mitm_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mitm_addr = mitm_listener.local_addr().unwrap();
         std::thread::spawn(move || {
             let (mut cli, _) = mitm_listener.accept().unwrap();
             let mut srv = TcpStream::connect(addr).unwrap();
-            // Forward CLIENT_HELLO and SERVER_HELLO unmodified.
-            let (k1, p1) = read_frame(&mut cli).unwrap();
-            write_frame(&mut srv, k1, &p1).unwrap();
-            let (k2, p2) = read_frame(&mut srv).unwrap();
-            write_frame(&mut cli, k2, &p2).unwrap();
-            // Forward first AEAD_FRAME (LOAD) to worker, then flip 1 bit in worker's encrypted reply!
-            let (k3, p3) = read_frame(&mut cli).unwrap();
-            assert_eq!(k3, AEAD_FRAME);
-            write_frame(&mut srv, k3, &p3).unwrap();
-            let (k4, mut p4) = read_frame(&mut srv).unwrap();
-            assert_eq!(k4, AEAD_FRAME);
-            p4[0] ^= 0x80;
-            let _ = write_frame(&mut cli, k4, &p4);
+            let mut chello = vec![0u8; CLIENT_HELLO_NO_AUTH_LEN];
+            cli.read_exact(&mut chello).unwrap();
+            srv.write_all(&chello).unwrap();
+            let mut shello = vec![0u8; SERVER_HELLO_LEN];
+            srv.read_exact(&mut shello).unwrap();
+            cli.write_all(&shello).unwrap();
+            let mut confirm = [0u8; CONFIRM_TAG_LEN];
+            cli.read_exact(&mut confirm).unwrap();
+            srv.write_all(&confirm).unwrap();
+            // Forward WORKER_READY cleanly.
+            let (l0, ct0) = read_drgnet_frame_raw(&mut srv).unwrap();
+            write_drgnet_frame_raw(&mut cli, l0, &ct0).unwrap();
+            // Forward LOAD cleanly, then flip 1 bit in worker's encrypted LOADED frame!
+            let (l1, ct1) = read_drgnet_frame_raw(&mut cli).unwrap();
+            write_drgnet_frame_raw(&mut srv, l1, &ct1).unwrap();
+            let (l2, mut ct2) = read_drgnet_frame_raw(&mut srv).unwrap();
+            ct2[0] ^= 0x80;
+            let _ = write_drgnet_frame_raw(&mut cli, l2, &ct2);
         });
-        let mut s = TcpStream::connect(mitm_addr).unwrap();
-        let (_, _, mut sealer, mut opener) = client_handshake(&mut s, Some(&vk_honest)).unwrap();
+        let s = TcpStream::connect(mitm_addr).unwrap();
+        let mut ch = drgnet_connect_pinned(s, op_honest, Some(vk_honest), None).unwrap();
+        let _ = ch.recv_frame().unwrap(); // WORKER_READY
         let mut load = 1u64.to_le_bytes().to_vec();
         put_mat(&mut load, &Mat::zeros(2, 2));
-        sealer.write_encrypted(&mut s, LOAD, &load).unwrap();
-        let err = opener.read_encrypted(&mut s).unwrap_err();
+        ch.send_frame(LOAD, &load).unwrap();
+        let err = ch.recv_frame().map_err(map_id_error).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("AEAD"));
     }
 
     #[test]
-    fn wiretap_sees_only_ciphertext_and_no_raw_query_matrix_words() {
-        let sk = SigningKey::from_bytes(&[0x33u8; 32]);
+    fn wiretap_sees_only_drgnet01_ciphertext_and_no_raw_query_matrix_words() {
+        let sk = Ed448SigningKey::from_seed([0x33u8; SECRET_KEY_LEN]);
         let vk = sk.verifying_key();
-        let real_addr = spawn_single_worker(0, sk);
+        let cfg = WorkerConfig::new(0, sk);
+        let op = cfg.descriptor.operator_id;
+        let real_addr = spawn_single_worker(cfg);
 
-        // Passive wiretap proxy recording every byte sent client -> worker after handshake.
         let tap_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let tap_addr = tap_listener.local_addr().unwrap();
         let captured = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
@@ -2030,34 +2033,40 @@ mod tests {
         std::thread::spawn(move || {
             let (mut cli, _) = tap_listener.accept().unwrap();
             let mut srv = TcpStream::connect(real_addr).unwrap();
-            // Relay handshake
-            let (k1, p1) = read_frame(&mut cli).unwrap();
-            write_frame(&mut srv, k1, &p1).unwrap();
-            let (k2, p2) = read_frame(&mut srv).unwrap();
-            write_frame(&mut cli, k2, &p2).unwrap();
+            // Relay DRGNET01 handshake
+            let mut chello = vec![0u8; CLIENT_HELLO_NO_AUTH_LEN];
+            cli.read_exact(&mut chello).unwrap();
+            srv.write_all(&chello).unwrap();
+            let mut shello = vec![0u8; SERVER_HELLO_LEN];
+            srv.read_exact(&mut shello).unwrap();
+            cli.write_all(&shello).unwrap();
+            let mut confirm = [0u8; CONFIRM_TAG_LEN];
+            cli.read_exact(&mut confirm).unwrap();
+            srv.write_all(&confirm).unwrap();
+            // Relay WORKER_READY
+            let (lr, ctr) = read_drgnet_frame_raw(&mut srv).unwrap();
+            write_drgnet_frame_raw(&mut cli, lr, &ctr).unwrap();
             // Relay LOAD + QUERY, recording ciphertext payloads
             for _ in 0..2 {
-                let (k, p) = read_frame(&mut cli).unwrap();
-                assert_eq!(k, AEAD_FRAME, "no plaintext frames may traverse wire post-handshake");
-                cap_clone.lock().unwrap().push(p.clone());
-                write_frame(&mut srv, k, &p).unwrap();
-                let (rk, rp) = read_frame(&mut srv).unwrap();
-                assert_eq!(rk, AEAD_FRAME);
-                write_frame(&mut cli, rk, &rp).unwrap();
+                let (l, ct) = read_drgnet_frame_raw(&mut cli).unwrap();
+                cap_clone.lock().unwrap().push(ct.clone());
+                write_drgnet_frame_raw(&mut srv, l, &ct).unwrap();
+                let (rl, rct) = read_drgnet_frame_raw(&mut srv).unwrap();
+                write_drgnet_frame_raw(&mut cli, rl, &rct).unwrap();
             }
         });
 
-        let mut s = TcpStream::connect(tap_addr).unwrap();
-        let (_, _, mut sealer, mut opener) = client_handshake(&mut s, Some(&vk)).unwrap();
+        let s = TcpStream::connect(tap_addr).unwrap();
+        let mut ch = drgnet_connect_pinned(s, op, Some(vk), None).unwrap();
+        let _ = ch.recv_frame().unwrap(); // WORKER_READY
 
         let strip = Mat::from_vec(8, 2, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
         let mut load = 99u64.to_le_bytes().to_vec();
         put_mat(&mut load, &strip);
-        sealer.write_encrypted(&mut s, LOAD, &load).unwrap();
-        let (lk, _) = opener.read_encrypted(&mut s).unwrap();
+        ch.send_frame(LOAD, &load).unwrap();
+        let (lk, _) = ch.recv_frame().unwrap();
         assert_eq!(lk, LOADED);
 
-        // Construct a highly distinctive 16-word marker query matrix.
         let q = Mat::from_vec(2, 8, vec![
             0x11223344, 0x22334455, 0x33445566, 0x44556677,
             0x55667788, 0x66778899, 0x0708090A, 0x0B0C0D0E,
@@ -2068,13 +2077,12 @@ mod tests {
         let mut qpay = 99u64.to_le_bytes().to_vec();
         qpay.extend_from_slice(&ctx);
         put_mat(&mut qpay, &q);
-        sealer.write_encrypted(&mut s, QUERY, &qpay).unwrap();
-        let (ak, ap) = opener.read_encrypted(&mut s).unwrap();
+        ch.send_frame(QUERY, &qpay).unwrap();
+        let (ak, ap) = ch.recv_frame().unwrap();
         assert_eq!(ak, ANSWER);
         let ans = decode_answer(&ap).unwrap();
         assert_eq!(ans.to_mat(), ColumnFountain::respond(&strip, &q));
 
-        // Verify the captured wiretap bytes contain neither the raw query matrix nor the raw context!
         let frames = captured.lock().unwrap();
         assert_eq!(frames.len(), 2);
         let mut raw_q_bytes = Vec::new();
@@ -2092,32 +2100,204 @@ mod tests {
     }
 
     #[test]
-    fn frame_reader_caps_at_16mib_and_rejects_truncated_headers() {
-        let mut oversized = Vec::new();
-        oversized.extend_from_slice(MAGIC);
-        oversized.push(AEAD_FRAME);
-        oversized.extend_from_slice(&((MAX_FRAME as u32) + 1).to_le_bytes());
-        let mut cursor = io::Cursor::new(oversized);
-        let err = read_frame(&mut cursor).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        assert!(err.to_string().contains("frame too large"));
+    fn connect_directory_enforces_role_asn_diversity_mutual_auth_and_fraud_proof() {
+        let epoch = 7u64;
+        let pq_root = [0x9Au8; 32];
 
-        // Header claims exact 16 MiB but sends 0 payload bytes -> EOF without 16 MiB allocation.
-        let mut trunc = Vec::new();
-        trunc.extend_from_slice(MAGIC);
-        trunc.push(AEAD_FRAME);
-        trunc.extend_from_slice(&(MAX_FRAME as u32).to_le_bytes());
-        let mut cursor = io::Cursor::new(trunc);
-        let err = read_frame(&mut cursor).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        // Build 3 bonded ROLE_DROPLET_STRIP workers in distinct ASNs + 1 client identity.
+        let mut w_cfgs = Vec::new();
+        let mut entries = Vec::new();
+        for task in 0..3u32 {
+            let mut seed = [0xA0u8; SECRET_KEY_LEN];
+            seed[0] = task as u8 + 1;
+            let sk = Ed448SigningKey::from_seed(seed);
+            let mut tag = [0u8; 16];
+            tag[0] = task as u8 + 1;
+            let desc = NodeDescriptor::sign_descriptor(
+                &sk,
+                X448Secret::generate().public_key(),
+                [0u8; 32],
+                pq_root,
+                ExecutionDomain::BareMetal {
+                    asn: 64600 + task,
+                    operator_tag: tag,
+                },
+                ROLE_DROPLET_STRIP,
+                epoch,
+            );
+            entries.push(DirectoryEntry {
+                descriptor: desc,
+                bonded_dregg: 5_000,
+                mlkem768_ek: None,
+            });
+            let mut wc = WorkerConfig::with_descriptor(task, sk, desc);
+            if task == 2 {
+                wc.corrupt_prob = 1.0; // task 2 will corrupt answers for fraud proof test
+            }
+            w_cfgs.push(wc);
+        }
+
+        // Add a client entry in the directory for mutual authentication.
+        let cli_sk = Ed448SigningKey::from_seed([0xCCu8; SECRET_KEY_LEN]);
+        let cli_desc = NodeDescriptor::sign_descriptor(
+            &cli_sk,
+            X448Secret::generate().public_key(),
+            [0u8; 32],
+            [0x11u8; 32],
+            ExecutionDomain::BareMetal {
+                asn: 65001,
+                operator_tag: [0xCCu8; 16],
+            },
+            ROLE_DROPLET_STRIP,
+            epoch,
+        );
+        entries.push(DirectoryEntry {
+            descriptor: cli_desc,
+            bonded_dregg: 1_000,
+            mlkem768_ek: None,
+        });
+
+        // Add a wrong-role worker (ROLE_ONION_RELAY only, missing ROLE_DROPLET_STRIP).
+        let wrong_role_sk = Ed448SigningKey::from_seed([0xDDu8; SECRET_KEY_LEN]);
+        let wrong_role_desc = NodeDescriptor::sign_descriptor(
+            &wrong_role_sk,
+            X448Secret::generate().public_key(),
+            [0u8; 32],
+            pq_root,
+            ExecutionDomain::BareMetal {
+                asn: 65002,
+                operator_tag: [0xDDu8; 16],
+            },
+            ROLE_ONION_RELAY,
+            epoch,
+        );
+        entries.push(DirectoryEntry {
+            descriptor: wrong_role_desc,
+            bonded_dregg: 5_000,
+            mlkem768_ek: None,
+        });
+
+        // Add a same-ASN worker colliding with task 0's ASN (64600) to test diversity rejection.
+        let dup_asn_sk = Ed448SigningKey::from_seed([0xEEu8; SECRET_KEY_LEN]);
+        let dup_asn_desc = NodeDescriptor::sign_descriptor(
+            &dup_asn_sk,
+            X448Secret::generate().public_key(),
+            [0u8; 32],
+            pq_root,
+            ExecutionDomain::BareMetal {
+                asn: 64600,
+                operator_tag: [0xEEu8; 16],
+            },
+            ROLE_DROPLET_STRIP,
+            epoch,
+        );
+        entries.push(DirectoryEntry {
+            descriptor: dup_asn_desc,
+            bonded_dregg: 5_000,
+            mlkem768_ek: None,
+        });
+
+        let dir = Arc::new(EpochDirectory::new(epoch, entries).unwrap());
+
+        let mut addrs = Vec::new();
+        for wc in w_cfgs {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            addrs.push((l.local_addr().unwrap(), Some(wc.descriptor.operator_id)));
+            let d = dir.clone();
+            std::thread::spawn(move || {
+                let _ = serve_with_directory(l, wc, d);
+            });
+        }
+
+        // 1. Unauthenticated client MUST be rejected by server `ClientVerifyPolicy::Directory`!
+        assert!(
+            TcpStripPool::connect_directory(&addrs, &dir, CohortDiversity::strict(3), PoolOptions::default())
+                .is_err(),
+            "unauthenticated client must be rejected under ClientVerifyPolicy::Directory"
+        );
+
+        // 2. Authenticated client in directory succeeds with strict ASN/operator diversity!
+        let opts = PoolOptions {
+            client_auth: Some(Arc::new(ClientIdentity::new(cli_sk, cli_desc))),
+            ..PoolOptions::default()
+        };
+        let mut pool =
+            TcpStripPool::connect_directory(&addrs, &dir, CohortDiversity::strict(3), opts.clone())
+                .expect("directory-verified mutual-auth pool must connect");
+        assert_eq!(pool.len(), 3);
+        let descs = pool.descriptors();
+        assert_eq!(descs[&2].epoch, epoch);
+        assert_eq!(descs[&2].pq_root, pq_root);
+
+        // 3. Query the fleet, catch corrupt worker 2, and verify its on-chain DRGSLSH1 FraudProofEnvelope!
+        let mut xof = Xof::new(&[b"dir-fraud-test"]);
+        let w = Mat::rand(4, 4, &mut xof);
+        let f = ColumnFountain::new(4, 4, 1).unwrap();
+        let strips: Vec<Mat> = (0..3u32).map(|t| f.strip_for(&w, t)).collect();
+        let mut dev = pool.open(1, &|| strips.clone()).unwrap();
+        let q = Mat::rand(2, 4, &mut xof);
+        let ctx = query_context(11, &q);
+        let answers = dev.answer_all(3, ctx, &q, 3);
+        assert_eq!(answers.len(), 3);
+        let cert = SlashCert::new(1, 1, ctx, 0, 2, answers);
+        cert.verify(&pool.keys()).unwrap();
+        cert.verify_against_strip(11, &q, &strips[2], &pool.keys()).unwrap();
+        let env = cert.to_fraud_envelope(descs[&2].epoch, ctx, descs[&2].pq_root);
+        assert_eq!(env.stmt_a.kind, FraudKind::CorruptDropletStrip);
+        assert_eq!(env.stmt_a.accused_operator, descs[&2].operator_id);
+        env.verify().expect("on-chain DRGSLSH1 FraudProofEnvelope from live worker must verify");
+        verify_accused_signed_statement(&env.accused_pk, &env.pq_root, &env.stmt_a, &env.sig_a)
+            .unwrap();
+
+        // 4. Worker missing ROLE_DROPLET_STRIP MUST be rejected by `connect_directory`.
+        let l_wrong = TcpListener::bind("127.0.0.1:0").unwrap();
+        let wrong_addr = l_wrong.local_addr().unwrap();
+        let d_clone = dir.clone();
+        std::thread::spawn(move || {
+            let _ = serve_with_directory(
+                l_wrong,
+                WorkerConfig::with_descriptor(0, wrong_role_sk, wrong_role_desc),
+                d_clone,
+            );
+        });
+        let err = TcpStripPool::connect_directory(
+            &[(wrong_addr, Some(wrong_role_desc.operator_id))],
+            &dir,
+            CohortDiversity::strict(1),
+            opts.clone(),
+        )
+        .err()
+        .expect("wrong-role node must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // 5. Same-ASN cohort violating `max_per_domain_bucket = 1` MUST fail closed!
+        let l_dup = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dup_addr = l_dup.local_addr().unwrap();
+        let d_clone = dir.clone();
+        std::thread::spawn(move || {
+            let _ = serve_with_directory(
+                l_dup,
+                WorkerConfig::with_descriptor(1, dup_asn_sk, dup_asn_desc),
+                d_clone,
+            );
+        });
+        let err = TcpStripPool::connect_directory(
+            &[addrs[0], (dup_addr, Some(dup_asn_desc.operator_id))],
+            &dir,
+            CohortDiversity::strict(2),
+            opts,
+        )
+        .err()
+        .expect("same-ASN cohort must fail diversity policy");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[test]
     fn hex_verifying_key_roundtrip_and_pinned_endpoint_parser() {
-        let sk = SigningKey::from_bytes(&[0x77u8; 32]);
+        let sk = Ed448SigningKey::from_seed([0x77u8; SECRET_KEY_LEN]);
         let vk = sk.verifying_key();
         let hex = encode_verifying_key_hex(&vk);
-        assert_eq!(hex.len(), 64);
+        assert_eq!(hex.len(), PUBLIC_KEY_LEN * 2);
         assert_eq!(decode_verifying_key_hex(&hex).unwrap(), vk);
         let spec = format!("127.0.0.1:9000@{hex}");
         let (addr, parsed) = parse_pinned_endpoint(&spec).unwrap();

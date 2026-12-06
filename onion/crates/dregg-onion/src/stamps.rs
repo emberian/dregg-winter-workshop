@@ -3,7 +3,7 @@
 //!
 //! ## Cryptographic Design
 //! - **ROS-Immune 1-Round Blind Signatures (RFC 9474 Chaumian Blind RSA-2048, `e = 65537`):**
-//!   Immune to concurrent ROS attacks that break naive 2-round blind Schnorr/Ed25519.
+//!   Immune to concurrent ROS attacks that break naive 2-round blind Schnorr over elliptic curves.
 //!   Each stamp is `288 B` (`32 B` nonce + `256 B` signature) and verifies in pure zero-unsafe
 //!   CIOS Montgomery arithmetic (`17` squarings + `1` multiplication, zero heap allocations).
 //! - **Blind Relay-Binding (Zero Cross-Relay Double-Spend, Zero Inter-Relay Gossip, Zero Mint Leak):**

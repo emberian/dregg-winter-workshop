@@ -16,7 +16,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Debug;
-use ed25519_dalek::VerifyingKey;
+use dregg_id::ed448::{Ed448SigningKey, Ed448VerifyingKey};
 
 /// The row-layer contract: the operations the grid needs from a sprayer.
 pub trait RowCode {
@@ -62,7 +62,7 @@ pub trait FleetProvider {
     /// Number of tasks (devices).
     fn size(&self) -> usize;
     /// Verifying key of every task.
-    fn keys(&self) -> BTreeMap<u32, VerifyingKey>;
+    fn keys(&self) -> BTreeMap<u32, Ed448VerifyingKey>;
     /// A device for the weight `key`, loaded with the strips from `strips`.
     fn open(&mut self, key: u64, strips: &dyn Fn() -> Vec<Mat>) -> Result<alloc::boxed::Box<dyn StripDevice>, alloc::string::String>;
     /// Tasks the operator deliberately made faulty (a test or benchmark harness); empty in production.
@@ -173,7 +173,7 @@ pub struct Grid2D {
     pub fountain: ColumnFountain,
     pub n: usize,
     pub e: usize,
-    pub workers: BTreeMap<u32, VerifyingKey>,
+    pub workers: BTreeMap<u32, Ed448VerifyingKey>,
     /// Disjoint worker clusters `C_0 .. C_{M-1}`: droplet `idx` routes strictly to `clusters[idx % M]`.
     pub clusters: Vec<Vec<u32>>,
     /// Hard cap on droplets of a single ramp polynomial sent to any one cluster (`0` = unguarded test code).
@@ -196,7 +196,7 @@ impl Grid2D {
         fountain: ColumnFountain,
         n: usize,
         e: usize,
-        workers: BTreeMap<u32, VerifyingKey>,
+        workers: BTreeMap<u32, Ed448VerifyingKey>,
     ) -> Result<Grid2D, FountainError> {
         if n < fountain.strips + 2 * e || n as u64 >= P as u64 - 1 {
             return Err(FountainError::Shape);
@@ -225,7 +225,7 @@ impl Grid2D {
         max_droplets_per_cluster: usize,
         w: Mat,
         strip_digests: BTreeMap<u32, [u8; 32]>,
-        workers: BTreeMap<u32, VerifyingKey>,
+        workers: BTreeMap<u32, Ed448VerifyingKey>,
     ) -> Result<Grid2D, FountainError> {
         if clusters.is_empty() || (w.r, w.c) != (fountain.k, fountain.n_cols) {
             return Err(FountainError::Shape);
@@ -266,7 +266,7 @@ impl Grid2D {
         e: usize,
         max_droplets_per_cluster: usize,
         spark: StripSparkHint,
-        workers: BTreeMap<u32, VerifyingKey>,
+        workers: BTreeMap<u32, Ed448VerifyingKey>,
     ) -> Result<Grid2D, FountainError> {
         if clusters.is_empty()
             || spark.k != fountain.k
@@ -658,7 +658,7 @@ impl RowCode for crate::spray::Sprayer<'_> {
 pub struct SimFleet {
     strips: alloc::vec::Vec<Mat>,
     strip_digests: alloc::vec::Vec<[u8; 32]>,
-    keys: alloc::vec::Vec<ed25519_dalek::SigningKey>,
+    keys: alloc::vec::Vec<Ed448SigningKey>,
     byzantine: BTreeSet<u32>,
     silent: usize,
     rng: crate::field::Xof,
@@ -669,7 +669,7 @@ pub struct SimFleet {
 impl SimFleet {
     pub fn new(
         strips: alloc::vec::Vec<Mat>,
-        keys: alloc::vec::Vec<ed25519_dalek::SigningKey>,
+        keys: alloc::vec::Vec<Ed448SigningKey>,
         byzantine: BTreeSet<u32>,
         silent: usize,
         seed: &[&[u8]],
