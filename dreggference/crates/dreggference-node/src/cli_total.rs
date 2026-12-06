@@ -433,9 +433,16 @@ fn chat_query(mut args: Flags) -> Result<(), String> {
     };
     let user = signer.public_key();
     if let Some(raw) = &delegation {
-        let bundle = panzk_passkey::delegation::DelegationBundle::from_bytes(raw).map_err(|e| format!("DRGDEL01: {e:?}"))?;
+        let bundle = panzk_passkey::delegation::DelegationBundle::from_bytes(raw)
+            .map_err(|e| format!("DRGDEL02: {e:?}"))?;
         if bundle.pk_chan != user {
             return Err("the signer is not the channel key this passkey bundle delegates".into());
+        }
+        if bundle.scope.channel_id != channel {
+            return Err("the passkey bundle scope is bound to a different channel_id".into());
+        }
+        if cap > bundle.scope.spend_cap {
+            return Err("deposit cap exceeds passkey bundle scope spend_cap".into());
         }
     }
     let mut quorum = q.connect()?;

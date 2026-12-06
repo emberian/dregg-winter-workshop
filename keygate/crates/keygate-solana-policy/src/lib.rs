@@ -32,8 +32,10 @@ pub use channel::{
 };
 
 pub use passkey::{
-    delegation_challenge, verify_passkey_delegation, PasskeyAssertion, PasskeyCeilings, PasskeyError,
-    PasskeyOwnerPin, DELEGATE_DOMAIN,
+    blinded_key_commitment, channel_key_commitment, delegation_challenge, derive_commitment_blind,
+    es256_cose_key, verify_passkey_delegation, verify_passkey_proof, verify_passkey_zk_bundle,
+    ChannelDelegationScope, DelegationBundle, PasskeyAssertion, PasskeyCeilings, PasskeyError,
+    PasskeyOwnerPin, PasskeyProof, DELEGATE_DOMAIN, KEY_COMMIT_DOMAIN, MAX_ZK_BUNDLE_BYTES,
 };
 
 pub use limits::{

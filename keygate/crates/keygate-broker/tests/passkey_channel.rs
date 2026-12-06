@@ -1,12 +1,13 @@
 //! A channel key delegated by one passkey tap, through the real broker: pinned credential and
-//! ceilings, the assertion over `(channel key, epoch)`, epochs that only move forward, a durable
-//! restart, and the Unix socket.
+//! ceilings, channel-scoped direct assertions AND zero-knowledge `panzk-passkey` `DRGDEL02`
+//! bundles binding `(channel_id, deposit_cap, expiry_epoch)`, unlinkable per-channel
+//! `key_commitment`s, epochs that only move forward, durable restart, and the Unix socket.
 
 use keygate_broker::client::Client;
 use keygate_broker::solana_policy::passkey::testing::SoftPasskey;
 use keygate_broker::solana_policy::{
-    ChannelError, ChannelPolicy, ChannelStateUpdate, PasskeyCeilings, PasskeyError,
-    SignedChannelPolicy,
+    ChannelDelegationScope, ChannelError, ChannelPolicy, ChannelStateUpdate, PasskeyCeilings,
+    PasskeyError, PasskeyProof, SignedChannelPolicy,
 };
 use keygate_broker::{Broker, BrokerOptions, Caller, ChannelVaultError, Listeners, PasskeyEnrollment};
 use keygate_core::config::Config;
@@ -18,7 +19,10 @@ use tempfile::TempDir;
 
 const AGENT: u32 = 4242;
 const CHANNEL: [u8; 32] = [0xC4; 32];
+const CHANNEL_2: [u8; 32] = [0xD5; 32];
 const KEY_ID: [u8; 32] = [0x1D; 32];
+const KEY_ID_2: [u8; 32] = [0x2E; 32];
+const EXPIRY_EPOCH: u64 = 10;
 const CEIL: PasskeyCeilings = PasskeyCeilings {
     deposit_cap: 1_000_000,
     max_fee_per_prompt: 100,
@@ -57,26 +61,84 @@ fn operator() -> Caller {
     Caller { uid: Some(0) }
 }
 
-fn enrollment(broker: &Broker, pk: &SoftPasskey, epoch: u64, agent_uid: u32) -> PasskeyEnrollment {
+fn enrollment_scoped(
+    broker: &Broker,
+    pk: &SoftPasskey,
+    channel_id: [u8; 32],
+    key_id: [u8; 32],
+    epoch: u64,
+    expiry_epoch: u64,
+    deposit_cap: u64,
+    agent_uid: u32,
+) -> PasskeyEnrollment {
     let pin = pk.pin(CEIL);
-    let pk_chan = broker.channel_public_key(&KEY_ID).unwrap();
+    let pk_chan = broker.channel_public_key(&key_id).unwrap();
+    let scope = ChannelDelegationScope {
+        channel_id,
+        spend_cap: deposit_cap,
+        expiry_epoch,
+    };
     PasskeyEnrollment {
         passkey_id: pin.id(),
-        channel_id: CHANNEL,
-        key_id: KEY_ID,
+        channel_id,
+        key_id,
         agent_uid,
         epoch,
-        deposit_cap: 800_000,
+        expiry_epoch,
+        deposit_cap,
         max_fee_per_prompt: 100,
         window_secs: 3_600,
         window_fee_cap: 500,
-        assertion: pk.delegate(&pk_chan, epoch),
+        proof: PasskeyProof::DirectAssertion(pk.delegate(&pk_chan, epoch, &scope)),
     }
 }
 
-fn update(seq: u64, cum_fee: u64, delta_fee: u64) -> ChannelStateUpdate {
+fn enrollment(broker: &Broker, pk: &SoftPasskey, epoch: u64, agent_uid: u32) -> PasskeyEnrollment {
+    enrollment_scoped(broker, pk, CHANNEL, KEY_ID, epoch, EXPIRY_EPOCH, 800_000, agent_uid)
+}
+
+fn enrollment_zk(
+    broker: &Broker,
+    pk: &SoftPasskey,
+    channel_id: [u8; 32],
+    key_id: [u8; 32],
+    epoch: u64,
+    expiry_epoch: u64,
+    deposit_cap: u64,
+    agent_uid: u32,
+    salt: [u8; 32],
+) -> (PasskeyEnrollment, [u8; 32]) {
+    let pin = pk.pin(CEIL);
+    let pk_chan = broker.channel_public_key(&key_id).unwrap();
+    let scope = ChannelDelegationScope {
+        channel_id,
+        spend_cap: deposit_cap,
+        expiry_epoch,
+    };
+    let (bundle, commitment_blind) = pk.delegate_zk(&pk_chan, epoch, &scope, &salt);
+    let key_commitment = bundle.key_commitment;
+    let enrollment = PasskeyEnrollment {
+        passkey_id: pin.id(),
+        channel_id,
+        key_id,
+        agent_uid,
+        epoch,
+        expiry_epoch,
+        deposit_cap,
+        max_fee_per_prompt: 100,
+        window_secs: 3_600,
+        window_fee_cap: 500,
+        proof: PasskeyProof::ZkBundle {
+            bundle_bytes: bundle.to_bytes(),
+            commitment_blind,
+        },
+    };
+    (enrollment, key_commitment)
+}
+
+fn update_for(channel_id: [u8; 32], seq: u64, cum_fee: u64, delta_fee: u64) -> ChannelStateUpdate {
     ChannelStateUpdate {
-        channel_id: CHANNEL,
+        channel_id,
         seq,
         cum_fee,
         delta_fee,
@@ -86,6 +148,10 @@ fn update(seq: u64, cum_fee: u64, delta_fee: u64) -> ChannelStateUpdate {
     }
 }
 
+fn update(seq: u64, cum_fee: u64, delta_fee: u64) -> ChannelStateUpdate {
+    update_for(CHANNEL, seq, cum_fee, delta_fee)
+}
+
 #[test]
 fn one_tap_enrolls_a_durable_channel_key_that_signs_within_the_pinned_limits() {
     let (_dir, state) = init();
@@ -93,7 +159,6 @@ fn one_tap_enrolls_a_durable_channel_key_that_signs_within_the_pinned_limits() {
     let pk = SoftPasskey::generate();
     let id = broker.pin_channel_passkey(pk.pin(CEIL), operator()).unwrap();
     assert_eq!(id, pk.pin(CEIL).id());
-    // Pinning the same terms again is idempotent; different terms under the same credential are not.
     broker.pin_channel_passkey(pk.pin(CEIL), operator()).unwrap();
     let looser = PasskeyCeilings { deposit_cap: CEIL.deposit_cap + 1, ..CEIL };
     assert!(matches!(
@@ -108,7 +173,6 @@ fn one_tap_enrolls_a_durable_channel_key_that_signs_within_the_pinned_limits() {
     assert_eq!(status.policy.policy_version, 1);
     assert_eq!(status.policy.deposit_cap, 800_000);
 
-    // The agent gets Ed25519 signatures under pk_chan, the key the passkey delegated.
     let agent = Caller { uid: Some(AGENT) };
     let signed = broker.sign_channel_state(agent, &update(1, 40, 40).to_dcbor_bytes()).unwrap();
     assert_eq!(signed.signer_pubkey, pk_chan);
@@ -121,31 +185,64 @@ fn one_tap_enrolls_a_durable_channel_key_that_signs_within_the_pinned_limits() {
         Err(ChannelVaultError::Channel(ChannelError::PerPromptFeeExceeded { .. }))
     ));
 
-    // A restart keeps the pin, the channel and its ledger; a later epoch moves the policy only.
+    // Restart preserves the pin, channel, and ledger; a later epoch with its own bound deposit_cap moves the policy.
     drop(broker);
     let broker = open(&state);
     assert_eq!(broker.channel_status(&CHANNEL).unwrap().last_cum_fee, 40);
-    let mut e2 = enrollment(&broker, &pk, 2, AGENT);
-    e2.deposit_cap = 900_000;
+    let e2 = enrollment_scoped(&broker, &pk, CHANNEL, KEY_ID, 2, EXPIRY_EPOCH, 900_000, AGENT);
     broker.enroll_passkey_channel(e2, operator()).unwrap();
     let status = broker.channel_status(&CHANNEL).unwrap();
-    assert_eq!((status.policy.policy_version, status.policy.deposit_cap, status.last_cum_fee), (2, 900_000, 40));
+    assert_eq!(
+        (status.policy.policy_version, status.policy.deposit_cap, status.last_cum_fee),
+        (2, 900_000, 40)
+    );
     broker.sign_channel_state(agent, &update(2, 80, 40).to_dcbor_bytes()).unwrap();
 }
 
 #[test]
-fn enrollment_is_refused_unless_the_pinned_owner_delegated_this_key_at_this_epoch() {
+fn enrollment_binds_channel_cap_and_expiry_preventing_unlimited_channel_minting() {
     let (_dir, state) = init();
     let broker = open(&state);
     let pk = SoftPasskey::generate();
-    // Nothing pinned yet.
     assert!(matches!(
         broker.enroll_passkey_channel(enrollment(&broker, &pk, 1, AGENT), operator()),
         Err(ChannelVaultError::UnknownPasskey)
     ));
     broker.pin_channel_passkey(pk.pin(CEIL), operator()).unwrap();
 
-    // Assertion for another epoch or another channel key.
+    // 1. Replaying an assertion for CHANNEL to mint CHANNEL_2 (same key_id, same epoch) MUST FAIL!
+    let mut replay_other_channel = enrollment(&broker, &pk, 1, AGENT);
+    replay_other_channel.channel_id = CHANNEL_2;
+    assert!(matches!(
+        broker.enroll_passkey_channel(replay_other_channel, operator()),
+        Err(ChannelVaultError::Passkey(PasskeyError::ChallengeMismatch))
+    ));
+
+    // 2. Inflating deposit_cap or changing expiry_epoch on an existing assertion MUST FAIL!
+    let mut inflated_cap = enrollment(&broker, &pk, 1, AGENT);
+    inflated_cap.deposit_cap = 900_000;
+    assert!(matches!(
+        broker.enroll_passkey_channel(inflated_cap, operator()),
+        Err(ChannelVaultError::Passkey(PasskeyError::ChallengeMismatch))
+    ));
+    let mut extended_expiry = enrollment(&broker, &pk, 1, AGENT);
+    extended_expiry.expiry_epoch = EXPIRY_EPOCH + 1;
+    assert!(matches!(
+        broker.enroll_passkey_channel(extended_expiry, operator()),
+        Err(ChannelVaultError::Passkey(PasskeyError::ChallengeMismatch))
+    ));
+
+    // 3. Expired assertion (`epoch > expiry_epoch`) MUST FAIL!
+    let expired = enrollment_scoped(&broker, &pk, CHANNEL, KEY_ID, 11, 10, 800_000, AGENT);
+    assert!(matches!(
+        broker.enroll_passkey_channel(expired, operator()),
+        Err(ChannelVaultError::Passkey(PasskeyError::DelegationExpired {
+            epoch: 11,
+            expiry_epoch: 10,
+        }))
+    ));
+
+    // 4. Assertion for another epoch or another channel key.
     let mut e = enrollment(&broker, &pk, 1, AGENT);
     e.epoch = 2;
     assert!(matches!(
@@ -153,31 +250,48 @@ fn enrollment_is_refused_unless_the_pinned_owner_delegated_this_key_at_this_epoc
         Err(ChannelVaultError::Passkey(PasskeyError::ChallengeMismatch))
     ));
     let mut e = enrollment(&broker, &pk, 1, AGENT);
-    e.assertion = pk.delegate(&[0x99; 32], 1);
+    let scope = e.scope();
+    e.proof = PasskeyProof::DirectAssertion(pk.delegate(&[0x99; 32], 1, &scope));
     assert!(matches!(
         broker.enroll_passkey_channel(e, operator()),
         Err(ChannelVaultError::Passkey(PasskeyError::ChallengeMismatch))
     ));
     let mut e = enrollment(&broker, &pk, 1, AGENT);
-    e.key_id = [0x2E; 32];
+    e.key_id = KEY_ID_2;
     assert!(matches!(
         broker.enroll_passkey_channel(e, operator()),
         Err(ChannelVaultError::Passkey(PasskeyError::ChallengeMismatch))
     ));
 
-    // A different credential's tap.
+    // 5. Different credential's tap.
     let mut e = enrollment(&broker, &pk, 1, AGENT);
-    e.assertion = SoftPasskey::generate().delegate(&broker.channel_public_key(&KEY_ID).unwrap(), 1);
+    let scope = e.scope();
+    e.proof = PasskeyProof::DirectAssertion(
+        SoftPasskey::generate().delegate(&broker.channel_public_key(&KEY_ID).unwrap(), 1, &scope),
+    );
     assert!(matches!(
         broker.enroll_passkey_channel(e, operator()),
         Err(ChannelVaultError::Passkey(PasskeyError::BadSignature))
     ));
 
-    // Limits above the pinned ceilings.
-    for field in ["deposit_cap", "max_fee_per_prompt", "window_secs", "window_fee_cap"] {
+    // 6. Limits above the pinned ceilings (even when signed into the assertion!).
+    let over_deposit = enrollment_scoped(
+        &broker,
+        &pk,
+        CHANNEL,
+        KEY_ID,
+        1,
+        EXPIRY_EPOCH,
+        CEIL.deposit_cap + 1,
+        AGENT,
+    );
+    assert!(matches!(
+        broker.enroll_passkey_channel(over_deposit, operator()),
+        Err(ChannelVaultError::AboveCeiling("deposit_cap"))
+    ));
+    for field in ["max_fee_per_prompt", "window_secs", "window_fee_cap"] {
         let mut e = enrollment(&broker, &pk, 1, AGENT);
         match field {
-            "deposit_cap" => e.deposit_cap += CEIL.deposit_cap,
             "max_fee_per_prompt" => e.max_fee_per_prompt += 1,
             "window_secs" => e.window_secs += 1,
             _ => e.window_fee_cap += 1,
@@ -189,7 +303,7 @@ fn enrollment_is_refused_unless_the_pinned_owner_delegated_this_key_at_this_epoc
     }
     assert!(matches!(broker.channel_status(&CHANNEL), Err(ChannelVaultError::UnknownChannel(_))));
 
-    // An accepted epoch cannot be replayed or lowered.
+    // 7. An accepted epoch cannot be replayed or lowered.
     broker.enroll_passkey_channel(enrollment(&broker, &pk, 5, AGENT), operator()).unwrap();
     for epoch in [5, 4] {
         assert!(matches!(
@@ -197,6 +311,85 @@ fn enrollment_is_refused_unless_the_pinned_owner_delegated_this_key_at_this_epoc
             Err(ChannelVaultError::Channel(ChannelError::StalePolicyVersion { .. }))
         ));
     }
+}
+
+#[test]
+fn zk_panzk_passkey_drgdel02_enrolls_unlinkable_channels_and_rejects_replay() {
+    let (_dir, state) = init();
+    let broker = open(&state);
+    let pk = SoftPasskey::generate();
+    broker.pin_channel_passkey(pk.pin(CEIL), operator()).unwrap();
+
+    let root_salt = [0x5Au8; 32];
+    let (e1, commit_1) = enrollment_zk(
+        &broker,
+        &pk,
+        CHANNEL,
+        KEY_ID,
+        1,
+        EXPIRY_EPOCH,
+        750_000,
+        AGENT,
+        root_salt,
+    );
+    let (e2, commit_2) = enrollment_zk(
+        &broker,
+        &pk,
+        CHANNEL_2,
+        KEY_ID_2,
+        1,
+        EXPIRY_EPOCH,
+        500_000,
+        AGENT,
+        root_salt,
+    );
+
+    // Two channels delegated from the SAME hardware passkey share ZERO commitment bytes!
+    assert_ne!(commit_1, commit_2);
+
+    // Replay of CHANNEL's ZK bundle for CHANNEL_2 or inflated deposit_cap is refused!
+    let mut cross_channel = e1.clone();
+    cross_channel.channel_id = CHANNEL_2;
+    assert!(matches!(
+        broker.enroll_passkey_channel(cross_channel, operator()),
+        Err(ChannelVaultError::Passkey(PasskeyError::ScopeMismatch("channel_id")))
+    ));
+    let mut inflated = e1.clone();
+    inflated.deposit_cap = 750_001;
+    assert!(matches!(
+        broker.enroll_passkey_channel(inflated, operator()),
+        Err(ChannelVaultError::Passkey(PasskeyError::ScopeMismatch("spend_cap")))
+    ));
+
+    // Wrong commitment_blind fails closed before accepting!
+    let mut bad_blind = e1.clone();
+    if let PasskeyProof::ZkBundle { ref mut commitment_blind, .. } = bad_blind.proof {
+        commitment_blind[0] ^= 1;
+    }
+    assert!(matches!(
+        broker.enroll_passkey_channel(bad_blind, operator()),
+        Err(ChannelVaultError::Passkey(PasskeyError::KeyCommitmentMismatch))
+    ));
+
+    // Enroll BOTH channels cleanly via real ZK DRGDEL02 verification!
+    broker.enroll_passkey_channel(e1.clone(), operator()).unwrap();
+    broker.enroll_passkey_channel(e2, operator()).unwrap();
+
+    let agent = Caller { uid: Some(AGENT) };
+    let s1 = broker.sign_channel_state(agent, &update_for(CHANNEL, 1, 50, 50).to_dcbor_bytes()).unwrap();
+    let s2 = broker.sign_channel_state(agent, &update_for(CHANNEL_2, 1, 60, 60).to_dcbor_bytes()).unwrap();
+    assert!(s1.verify());
+    assert!(s2.verify());
+    assert_ne!(s1.signer_pubkey, s2.signer_pubkey);
+
+    // Restart broker: consumed `key_commitment` set persists durably!
+    drop(broker);
+    let broker = open(&state);
+    // Replaying `e1` fails on ReusedKeyCommitment (cannot reuse a consumed key_commitment!).
+    assert!(matches!(
+        broker.enroll_passkey_channel(e1, operator()),
+        Err(ChannelVaultError::ReusedKeyCommitment)
+    ));
 }
 
 #[test]
@@ -216,7 +409,9 @@ fn a_passkey_cannot_take_over_a_channel_another_owner_installed() {
         window_fee_cap: 100,
         agent_uid: AGENT,
     };
-    broker.set_channel_policy(SignedChannelPolicy::sign(policy, &owner).unwrap(), operator()).unwrap();
+    broker
+        .set_channel_policy(SignedChannelPolicy::sign(policy, &owner).unwrap(), operator())
+        .unwrap();
     let pk = SoftPasskey::generate();
     broker.pin_channel_passkey(pk.pin(CEIL), operator()).unwrap();
     assert!(matches!(
@@ -227,7 +422,7 @@ fn a_passkey_cannot_take_over_a_channel_another_owner_installed() {
 }
 
 #[tokio::test]
-async fn pin_and_enroll_over_the_socket_then_the_agent_signs() {
+async fn pin_and_enroll_zk_drgdel02_over_the_socket_then_the_agent_signs() {
     let (_dir, state) = init();
     let me = std::fs::metadata(&state).unwrap().uid();
     let broker = open(&state);
@@ -255,30 +450,56 @@ async fn pin_and_enroll_over_the_socket_then_the_agent_signs() {
     };
     assert_eq!(passkey_id, pin.id());
 
-    let Response::ChannelKey { pubkey } = client.call(&Request::ChannelKey { key_id: KEY_ID }).await.unwrap() else {
+    let Response::ChannelKey { pubkey } = client
+        .call(&Request::ChannelKey { key_id: KEY_ID })
+        .await
+        .unwrap()
+    else {
         panic!("key")
     };
-    let e = enrollment(&broker, &pk, 1, me);
-    let enroll = |e: &PasskeyEnrollment| Request::ChannelPasskeyEnroll {
-        passkey_id: e.passkey_id,
-        channel_id: e.channel_id,
-        key_id: e.key_id,
-        agent_uid: e.agent_uid,
-        epoch: e.epoch,
-        deposit_cap: e.deposit_cap,
-        max_fee_per_prompt: e.max_fee_per_prompt,
-        window_secs: e.window_secs,
-        window_fee_cap: e.window_fee_cap,
-        authenticator_data: e.assertion.authenticator_data.clone(),
-        client_data_json: e.assertion.client_data_json.clone(),
-        signature: e.assertion.signature.clone(),
+
+    // Enroll over the Unix socket with a REAL ~200 KB zero-knowledge DRGDEL02 bundle
+    // (Client automatically issues `PresentOperator` to raise the frame limit!).
+    let (e_zk, _) = enrollment_zk(&broker, &pk, CHANNEL, KEY_ID, 1, EXPIRY_EPOCH, 800_000, me, [0x44; 32]);
+    let PasskeyProof::ZkBundle { bundle_bytes, commitment_blind } = e_zk.proof.clone() else {
+        panic!("expected ZkBundle")
     };
-    // A forged assertion is a refusal, not a transport error.
-    let mut forged = e.clone();
-    *forged.assertion.signature.last_mut().unwrap() ^= 1;
-    let Response::Error(refusal) = client.call(&enroll(&forged)).await.unwrap() else { panic!("expected refusal") };
+    let make_req = |bytes: Vec<u8>, blind: [u8; 32]| Request::ChannelPasskeyEnroll {
+        passkey_id: e_zk.passkey_id,
+        channel_id: e_zk.channel_id,
+        key_id: e_zk.key_id,
+        agent_uid: e_zk.agent_uid,
+        epoch: e_zk.epoch,
+        expiry_epoch: e_zk.expiry_epoch,
+        deposit_cap: e_zk.deposit_cap,
+        max_fee_per_prompt: e_zk.max_fee_per_prompt,
+        window_secs: e_zk.window_secs,
+        window_fee_cap: e_zk.window_fee_cap,
+        authenticator_data: Vec::new(),
+        client_data_json: Vec::new(),
+        signature: Vec::new(),
+        zk_bundle: Some(bytes),
+        commitment_blind: Some(blind),
+    };
+
+    // A tampered ZK bundle is a refusal, not a transport error.
+    let mut forged_bytes = bundle_bytes.clone();
+    let mid = forged_bytes.len() / 2;
+    forged_bytes[mid] ^= 1;
+    let Response::Error(refusal) = client
+        .call(&make_req(forged_bytes, commitment_blind))
+        .await
+        .unwrap()
+    else {
+        panic!("expected refusal")
+    };
     assert_eq!(refusal.code, Code::Denied);
-    assert!(matches!(client.call(&enroll(&e)).await.unwrap(), Response::Ok));
+
+    // Genuine ZK bundle enrolls cleanly over the Unix socket!
+    assert!(matches!(
+        client.call(&make_req(bundle_bytes, commitment_blind)).await.unwrap(),
+        Response::Ok
+    ));
 
     let next = update(1, 25, 25);
     let Response::ChannelSigned { signer_pubkey, message, signature: sig } =
@@ -287,5 +508,7 @@ async fn pin_and_enroll_over_the_socket_then_the_agent_signs() {
         panic!("signed")
     };
     assert_eq!(signer_pubkey, pubkey);
-    signature::UnparsedPublicKey::new(&signature::ED25519, &pubkey).verify(&message, &sig).unwrap();
+    signature::UnparsedPublicKey::new(&signature::ED25519, &pubkey)
+        .verify(&message, &sig)
+        .unwrap();
 }

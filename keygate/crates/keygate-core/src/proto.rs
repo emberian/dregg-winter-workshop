@@ -14,8 +14,11 @@ pub const PROTOCOL_VERSION: u32 = 2;
 pub const MAX_FRAME_BYTES: usize = 48 << 20;
 /// Largest frame the broker reads from a connection that has not yet
 /// presented a valid token for a larger one (see [`Request::Present`]).
-/// Every operator request and every token fits well inside it.
+/// Every small operator request and every token fits well inside it.
 pub const PREAUTH_FRAME_BYTES: usize = 64 << 10;
+/// Largest frame an authenticated operator connection may send after
+/// [`Request::PresentOperator`] (fits base64-encoded `DRGDEL02` ZK passkey bundles).
+pub const OPERATOR_FRAME_BYTES: usize = 2 << 20;
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case")]
@@ -84,6 +87,9 @@ pub enum Request {
         namespace: Namespace,
         row: String,
     },
+    /// Operator: raise this connection's frame limit to [`OPERATOR_FRAME_BYTES`]
+    /// before sending a large operator payload such as a `DRGDEL02` ZK passkey bundle.
+    PresentOperator,
     Ls,
     Status,
     /// Operator: the public key of the broker-held channel signing key for
@@ -113,8 +119,9 @@ pub enum Request {
         max_window_secs: u64,
         window_fee_cap: u64,
     },
-    /// Operator: enroll a channel under a pinned passkey, or move it to a later epoch, on the
-    /// owner's WebAuthn assertion over `(broker channel key, epoch)`.
+    /// Operator: enroll a channel under a pinned passkey, or move it to a later epoch, on
+    /// either a zero-knowledge `panzk-passkey` `DRGDEL02` bundle (+ 32-byte `commitment_blind`)
+    /// or a direct WebAuthn assertion over `(broker channel key, epoch, channel_id, deposit_cap, expiry_epoch)`.
     ChannelPasskeyEnroll {
         #[serde(with = "crate::hexser")]
         passkey_id: [u8; 32],
@@ -124,17 +131,25 @@ pub enum Request {
         key_id: [u8; 32],
         agent_uid: u32,
         epoch: u64,
+        expiry_epoch: u64,
         deposit_cap: u64,
         max_fee_per_prompt: u64,
         window_secs: u64,
         window_fee_cap: u64,
-        #[serde(with = "crate::b64")]
+        #[serde(default, with = "crate::b64", skip_serializing_if = "Vec::is_empty")]
         authenticator_data: Vec<u8>,
-        #[serde(with = "crate::b64")]
+        #[serde(default, with = "crate::b64", skip_serializing_if = "Vec::is_empty")]
         client_data_json: Vec<u8>,
-        /// ASN.1 DER ECDSA signature, base64.
-        #[serde(with = "crate::b64")]
+        /// ASN.1 DER ECDSA signature, base64 (direct assertion mode).
+        #[serde(default, with = "crate::b64", skip_serializing_if = "Vec::is_empty")]
         signature: Vec<u8>,
+        /// Serialized `DRGDEL02` zero-knowledge delegation bundle, base64 (ZK mode).
+        #[serde(default, with = "crate::b64_opt", skip_serializing_if = "Option::is_none")]
+        zk_bundle: Option<Vec<u8>>,
+        /// 32-byte per-channel commitment blind opening `bundle.key_commitment` against the
+        /// broker's pinned credential public key (ZK mode).
+        #[serde(default, with = "crate::hexser_opt", skip_serializing_if = "Option::is_none")]
+        commitment_blind: Option<[u8; 32]>,
     },
     /// The channel's agent: sign the next channel state. The peer uid is the
     /// credential; no token is involved.

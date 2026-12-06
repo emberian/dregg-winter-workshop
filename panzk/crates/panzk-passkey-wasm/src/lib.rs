@@ -1,7 +1,7 @@
-//! `panzk-passkey` for the browser: register a credential commitment, prove a live WebAuthn
-//! assertion in zero knowledge, verify the proof, manage `WebAuthn prf`-sealed episodic/steering
-//! session snapshots (`DRGSNAP1`), and pack/verify `DRGDEL01` channel delegation bundles, all in
-//! WebAssembly.
+//! `panzk-passkey` for the browser: register a credential commitment, derive unlinkable
+//! channel-salted commitments, prove a live WebAuthn assertion in zero knowledge, verify the
+//! proof, manage `WebAuthn prf`-sealed rollback-latched session snapshots (`DRGSNAP1`), and
+//! pack/verify unlinkable channel-scoped `DRGDEL02` delegation bundles, all in WebAssembly.
 //!
 //! The ABI is plain linear memory so the page needs no glue generator and no JavaScript
 //! cryptography. The host calls [`pz_alloc`], copies one packed request in, calls an entry point,
@@ -11,13 +11,17 @@
 //! A request is a run of fields, each a 4-byte little-endian length followed by that many bytes.
 //! Every entry point (and its Rust twin [`register`], [`prove`], [`verify`],
 //! [`pack_delegation_bundle`], [`verify_delegation_bundle`]) returns `0` on success (the answer is
-//! its output bytes), `1` when [`verify_webauthn_proof`] rejects the proof or an authentication or
-//! monotonic channel policy check fails, and a negative number on a malformed request or a
-//! statement that does not fit (the answer is a UTF-8 message). The host supplies all randomness
-//! (`rng_seed`, `seed`, nonces) from `crypto.getRandomValues`; the module draws none of its own.
+//! its output bytes), `1` when [`verify_webauthn_proof`] rejects the proof or an authentication,
+//! rollback-latch, or monotonic channel policy check fails, and a negative number on a malformed
+//! request or a statement that does not fit (the answer is a UTF-8 message). The host supplies all
+//! randomness (`rng_seed`, `seed`, nonces) from `crypto.getRandomValues`; the module draws none of
+//! its own.
 //!
 //! * [`register_credential_commitment`]: `qx`, `qy`, `blind` give `cose_key (77) || commitment (32)`
 //!   where `commitment = SHA-256(cose_key || blind)`.
+//! * [`derive_channel_commitment`]: `qx (32)`, `qy (32)`, `salt (32)`, `pk_chan (32)`,
+//!   `epoch (8, LE)`, `channel_id (32)`, `spend_cap (8, LE)`, `expiry_epoch (8, LE)` give
+//!   `commitment_blind (32) || key_commitment (32)` for an unlinkable per-channel `DRGDEL02` tap.
 //! * [`prove_webauthn_assertion`]: `tier (1: 0 Everyday80, 1 Standard128)`, `rp_id`, `origin`,
 //!   `challenge`, `pubkey_xy (64)`, `auth_data (37)`, `client_data_json (up to 512)`, `der_sig`,
 //!   `rng_seed (32)`, `blind (32)`, `policy (1: bit 0 requires user verification)`,
@@ -27,30 +31,33 @@
 //!
 //! # Session keys from one passkey tap
 //!
-//! The same module holds the channel signer, the `DRGSNAP1` snapshot vault and the `DRGDEL01`
-//! bundle packer of [`chan`], reached through [`chan_new`], [`chan_challenge`],
-//! [`delegation_challenge_for`], [`session_open`], [`session_restore`], [`chan_sign_state`],
-//! [`chan_sign_tracked`], [`chan_sign_loop`], [`chan_verify`], [`kv_prefix_tag`],
-//! [`snapshot_seal`], [`snapshot_open`], [`vault_seal`], [`vault_open`], [`chan_clear`],
-//! [`delegation_bundle_pack`] and [`delegation_bundle_verify`]; each documents its own fields.
-//! Secrets stay in linear memory; each call returns `0` with its answer in the result buffer, `1`
-//! when authentication or the monotonic channel policy fails, and a negative number on a malformed
-//! request.
+//! The same module holds the strict monotonic channel signer, the rollback-latched `DRGSNAP1`
+//! snapshot vault and the `DRGDEL02` bundle packer of [`chan`], reached through [`chan_new`],
+//! [`chan_challenge`], [`delegation_challenge_for`], [`session_open`], [`session_restore`],
+//! [`session_restore_anchored`], [`chan_sign_state`], [`chan_sign_tracked`], [`chan_sign_loop`],
+//! [`chan_verify`], [`kv_prefix_tag`], [`snapshot_seal`], [`snapshot_open`],
+//! [`snapshot_latch_anchor`], [`vault_seal`], [`vault_open`], [`chan_clear`],
+//! [`delegation_bundle_pack`] and [`delegation_bundle_verify`]. Every channel signing entrypoint
+//! enforces the strict monotonic `(channel_id, seq, cum_fee)` policy; no stateless bypass exists.
 #![deny(warnings)]
 
 pub mod chan;
 
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use dsig_realcrypto::sha256::sha256;
 use panzk_passkey::delegation::{
-    ChannelVoucherPayload, DEFAULT_STATEMENT_BASE, DelegationBundle, STATE_MESSAGE_LEN,
-    SignedChannelVoucher,
+    ChannelDelegationScope, ChannelVoucherPayload, DEFAULT_STATEMENT_BASE, DelegationBundle,
+    STATE_MESSAGE_LEN, SignedChannelVoucher, channel_key_commitment,
 };
 use panzk_passkey::statement::{Assertion, COSE_CONSTANTS, COSE_KEY_LEN, COSE_X, COSE_Y, Statement};
 use panzk_passkey::zk_passkey::{PasskeyProfile, ZkPasskeySystem, ZkSpinePasskeyProof};
 
-use crate::chan::{KV_ENTRY_ENCODED_LEN, KvPrefixEntry, SteeringVector};
+use crate::chan::{
+    KV_ENTRY_ENCODED_LEN, KvPrefixEntry, SNAPSHOT_LATCH_ANCHOR_LEN, SnapshotLatchAnchor,
+    SteeringVector,
+};
 
 /// Where the program's memory starts in every statement this module builds.
 const BASE: u64 = DEFAULT_STATEMENT_BASE;
@@ -281,6 +288,41 @@ pub fn register(req: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Derive an unlinkable per-channel `(commitment_blind (32) || key_commitment (32))` for
+/// `DRGDEL02`:
+/// `qx (32)`, `qy (32)`, `salt (32)`, `pk_chan (32)`, `epoch (8, LE)`, `channel_id (32)`,
+/// `spend_cap (8, LE)`, `expiry_epoch (8, LE)`.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn derive_channel_commitment(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| derive_channel_commitment_req(req).map(|out| (0, out)))
+}
+
+/// Rust twin of [`derive_channel_commitment`].
+pub fn derive_channel_commitment_req(req: &[u8]) -> Result<Vec<u8>, String> {
+    let mut f = Fields(req);
+    let qx = f.array::<32>("qx")?;
+    let qy = f.array::<32>("qy")?;
+    let salt = f.array::<32>("salt")?;
+    let pk_chan = f.array::<32>("pk_chan")?;
+    let epoch = le64(f.next()?, "epoch")?;
+    let channel_id = f.array::<32>("channel_id")?;
+    let spend_cap = le64(f.next()?, "spend_cap")?;
+    let expiry_epoch = le64(f.next()?, "expiry_epoch")?;
+    f.finish()?;
+    let scope = ChannelDelegationScope { channel_id, spend_cap, expiry_epoch };
+    scope.validate(epoch).map_err(|e| format!("{e:?}"))?;
+    let (blind, commit) = channel_key_commitment(&qx, &qy, &salt, &pk_chan, epoch, &scope);
+    let mut out = Vec::with_capacity(64);
+    out.extend_from_slice(&blind);
+    out.extend_from_slice(&commit);
+    Ok(out)
+}
+
 fn statement(
     rp_id: &[u8],
     origin: &[u8],
@@ -370,10 +412,26 @@ pub fn verify(req: &[u8]) -> Result<Result<(), String>, String> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Channel session, structured PRF snapshot vault, and DelegationBundle entry points
+// Channel session, rollback-latched PRF snapshot vault, and DRGDEL02 DelegationBundle entry points
 // ---------------------------------------------------------------------------------------------
 
 static SESSION: Mutex<Option<chan::Session>> = Mutex::new(None);
+/// Module-level monotonic `DRGSNAP1` high-water latch keyed by `(pk_chan, epoch)` so clearing and
+/// restoring a session inside the same WASM instance can never forget a committed anchor.
+static SNAPSHOT_LATCHES: Mutex<BTreeMap<([u8; 32], u64), SnapshotLatchAnchor>> =
+    Mutex::new(BTreeMap::new());
+
+fn record_module_latch(pk_chan: [u8; 32], epoch: u64, anchor: SnapshotLatchAnchor) {
+    let mut map = SNAPSHOT_LATCHES.lock().expect("snapshot latches");
+    let key = (pk_chan, epoch);
+    if map.get(&key).is_none_or(|cur| anchor.water_mark() > cur.water_mark()) {
+        map.insert(key, anchor);
+    }
+}
+
+fn lookup_module_latch(pk_chan: [u8; 32], epoch: u64) -> Option<SnapshotLatchAnchor> {
+    SNAPSHOT_LATCHES.lock().expect("snapshot latches").get(&(pk_chan, epoch)).copied()
+}
 
 fn session<T>(f: impl FnOnce(&mut chan::Session) -> Result<(i32, Vec<u8>), String>) -> Result<(i32, Vec<u8>), String>
 where
@@ -404,7 +462,8 @@ pub unsafe extern "C" fn chan_new(ptr: *const u8, len: usize) -> i32 {
     })
 }
 
-/// `pk_chan (32)`, `epoch (8, LE)`: the delegation challenge for any key, without a session.
+/// `pk_chan (32)`, `epoch (8, LE)`, `channel_id (32)`, `spend_cap (8, LE)`,
+/// `expiry_epoch (8, LE)`: the channel-scoped `DRGDEL02` delegation challenge without a session.
 ///
 /// # Safety
 /// `ptr..ptr + len` must be readable linear memory.
@@ -416,12 +475,18 @@ pub unsafe extern "C" fn delegation_challenge_for(ptr: *const u8, len: usize) ->
         let mut f = Fields(req);
         let pk = f.array::<32>("pk_chan")?;
         let epoch = le64(f.next()?, "epoch")?;
+        let channel_id = f.array::<32>("channel_id")?;
+        let spend_cap = le64(f.next()?, "spend_cap")?;
+        let expiry_epoch = le64(f.next()?, "expiry_epoch")?;
         f.finish()?;
-        Ok((0, chan::delegation_challenge(&pk, epoch).to_vec()))
+        let scope = ChannelDelegationScope { channel_id, spend_cap, expiry_epoch };
+        scope.validate(epoch).map_err(|e| format!("{e:?}"))?;
+        Ok((0, chan::delegation_challenge(&pk, epoch, &scope).to_vec()))
     })
 }
 
-/// No fields: the WebAuthn challenge delegating the current `pk_chan`.
+/// `channel_id (32)`, `spend_cap (8, LE)`, `expiry_epoch (8, LE)`: the channel-scoped `DRGDEL02`
+/// WebAuthn challenge delegating the current `pk_chan`.
 ///
 /// # Safety
 /// `ptr..ptr + len` must be readable linear memory.
@@ -430,13 +495,21 @@ pub unsafe extern "C" fn chan_challenge(ptr: *const u8, len: usize) -> i32 {
     // SAFETY: forwarded from this function's contract.
     let req = unsafe { request(ptr, len) };
     run(|| {
-        Fields(req).finish()?;
-        session::<()>(|s| Ok((0, s.challenge().to_vec())))
+        let mut f = Fields(req);
+        let channel_id = f.array::<32>("channel_id")?;
+        let spend_cap = le64(f.next()?, "spend_cap")?;
+        let expiry_epoch = le64(f.next()?, "expiry_epoch")?;
+        f.finish()?;
+        let scope = ChannelDelegationScope { channel_id, spend_cap, expiry_epoch };
+        session::<()>(|s| {
+            scope.validate(s.epoch).map_err(|e| format!("{e:?}"))?;
+            Ok((0, s.challenge(&scope).to_vec()))
+        })
     })
 }
 
-/// `prf (32)`, `nonce (12)`: derive the vault & KV-index keys and answer the wrapped channel key
-/// (`nonce || ciphertext || tag`, `60` bytes).
+/// `prf (32)`, `nonce (12)`: derive the vault, latch & KV-index keys and answer the wrapped
+/// channel key (`nonce || ciphertext || tag`, `60` bytes).
 ///
 /// # Safety
 /// `ptr..ptr + len` must be readable linear memory.
@@ -453,8 +526,9 @@ pub unsafe extern "C" fn session_open(ptr: *const u8, len: usize) -> i32 {
     })
 }
 
-/// `prf (32)`, `epoch (8, LE)`, `pk_chan (32)`, `wrapped`: reopen a wrapped channel key; answers
-/// `pk_chan`, or `1` when it does not authenticate.
+/// `prf (32)`, `epoch (8, LE)`, `pk_chan (32)`, `wrapped`: reopen a wrapped channel key
+/// (automatically re-arming any committed module-level `DRGSNAP1` high-water latch for
+/// `(pk_chan, epoch)`); answers `pk_chan`, or `1` when authentication or latch checks fail.
 ///
 /// # Safety
 /// `ptr..ptr + len` must be readable linear memory.
@@ -469,18 +543,81 @@ pub unsafe extern "C" fn session_restore(ptr: *const u8, len: usize) -> i32 {
         let pk = f.array::<32>("pk_chan")?;
         let wrapped = f.next()?;
         f.finish()?;
-        Ok(match chan::Session::restore(&prf, epoch, &pk, wrapped) {
-            Some(s) => {
+        let restored = match lookup_module_latch(pk, epoch) {
+            Some(anchor) => chan::Session::restore_at_least(&prf, epoch, &pk, wrapped, anchor),
+            None => chan::Session::restore(&prf, epoch, &pk, wrapped)
+                .ok_or_else(|| "the wrapped channel key does not authenticate".to_string()),
+        };
+        Ok(match restored {
+            Ok(s) => {
                 *SESSION.lock().expect("session") = Some(s);
                 (0, pk.to_vec())
             }
-            None => (1, b"the wrapped channel key does not authenticate".to_vec()),
+            Err(why) => (1, why.into_bytes()),
         })
     })
 }
 
-/// `channel (32)`, `seq (8)`, `cum_fee (8)`, `mmr_root (32)`, `receipt_leaf (32)`: answers the
-/// `127`-byte state message followed by the `64`-byte Ed25519 signature (stateless).
+/// `prf (32)`, `epoch (8, LE)`, `pk_chan (32)`, `wrapped`, `min_anchor (64)`: reopen a wrapped
+/// channel key pinned to an externally persisted `64`-byte [`SnapshotLatchAnchor`] (merged
+/// monotonically with any module-level latch), refusing stale or equivocating snapshots even on
+/// the very first [`snapshot_open`].
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn session_restore_anchored(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        let mut f = Fields(req);
+        let prf = f.array::<32>("prf")?;
+        let epoch = le64(f.next()?, "epoch")?;
+        let pk = f.array::<32>("pk_chan")?;
+        let wrapped = f.next()?;
+        let anchor_bytes = f.array::<SNAPSHOT_LATCH_ANCHOR_LEN>("min_anchor")?;
+        f.finish()?;
+        let min_anchor = SnapshotLatchAnchor::decode(&anchor_bytes)
+            .ok_or("malformed SnapshotLatchAnchor")?;
+        let mut restored = match chan::Session::restore_at_least(&prf, epoch, &pk, wrapped, min_anchor) {
+            Ok(s) => s,
+            Err(why) => return Ok((1, why.into_bytes())),
+        };
+        if let Some(mod_anchor) = lookup_module_latch(pk, epoch) {
+            if let Err(why) = restored.enforce_latch_anchor(mod_anchor) {
+                return Ok((1, why.into_bytes()));
+            }
+        }
+        if let Some(effective) = restored.latch_anchor() {
+            record_module_latch(pk, epoch, effective);
+        }
+        *SESSION.lock().expect("session") = Some(restored);
+        Ok((0, pk.to_vec()))
+    })
+}
+
+fn sign_channel_state_in_session(s: &mut chan::Session, req: &[u8]) -> Result<(i32, Vec<u8>), String> {
+    let mut f = Fields(req);
+    let channel = f.array::<32>("channel")?;
+    let seq = le64(f.next()?, "seq")?;
+    let cum_fee = le64(f.next()?, "cum_fee")?;
+    let root = f.array::<32>("mmr_root")?;
+    let leaf = f.array::<32>("receipt_leaf")?;
+    f.finish()?;
+    match s.sign_tracked_state(&channel, seq, cum_fee, &root, &leaf) {
+        Ok((msg, sig)) => {
+            let mut out = msg.to_vec();
+            out.extend_from_slice(&sig);
+            Ok((0, out))
+        }
+        Err(why) => Ok((1, why.into_bytes())),
+    }
+}
+
+/// Monotonic `DRGCHN/STATE/v1` signer (`channel (32)`, `seq (8, LE)`, `cum_fee (8, LE)`,
+/// `mmr_root (32)`, `receipt_leaf (32)`): enforces the exact same strict monotonic
+/// `(channel_id, seq, cum_fee)` and recovery-latch policy as [`chan_sign_tracked`]. Answers `0`
+/// with `msg (127) || sig (64)` or `1` with a UTF-8 rejection reason.
 ///
 /// # Safety
 /// `ptr..ptr + len` must be readable linear memory.
@@ -488,27 +625,14 @@ pub unsafe extern "C" fn session_restore(ptr: *const u8, len: usize) -> i32 {
 pub unsafe extern "C" fn chan_sign_state(ptr: *const u8, len: usize) -> i32 {
     // SAFETY: forwarded from this function's contract.
     let req = unsafe { request(ptr, len) };
-    run(|| {
-        let mut f = Fields(req);
-        let channel = f.array::<32>("channel")?;
-        let seq = le64(f.next()?, "seq")?;
-        let cum_fee = le64(f.next()?, "cum_fee")?;
-        let root = f.array::<32>("mmr_root")?;
-        let leaf = f.array::<32>("receipt_leaf")?;
-        f.finish()?;
-        session::<()>(|s| {
-            let (msg, sig) = s.sign_state(&channel, seq, cum_fee, &root, &leaf);
-            let mut out = msg.to_vec();
-            out.extend_from_slice(&sig);
-            Ok((0, out))
-        })
-    })
+    run(|| session::<()>(|s| sign_channel_state_in_session(s, req)))
 }
 
 /// Monotonic checkpoint-tracked `DRGCHN/STATE/v1` signer.
 /// `channel (32)`, `seq (8, LE)`, `cum_fee (8, LE)`, `mmr_root (32)`, `receipt_leaf (32)`: answers
 /// `0` with `msg (127) || sig (64)` and advances the session checkpoint, or `1` with a UTF-8 reason
-/// when `seq` is `0` or `seq`/`cum_fee` regress against the checkpoint held for `channel`.
+/// when `channel` is zero, `seq` is `0`, the recovery latch is armed, or `seq`/`cum_fee` regress
+/// against the checkpoint held for `channel`.
 ///
 /// # Safety
 /// `ptr..ptr + len` must be readable linear memory.
@@ -516,27 +640,13 @@ pub unsafe extern "C" fn chan_sign_state(ptr: *const u8, len: usize) -> i32 {
 pub unsafe extern "C" fn chan_sign_tracked(ptr: *const u8, len: usize) -> i32 {
     // SAFETY: forwarded from this function's contract.
     let req = unsafe { request(ptr, len) };
-    run(|| {
-        let mut f = Fields(req);
-        let channel = f.array::<32>("channel")?;
-        let seq = le64(f.next()?, "seq")?;
-        let cum_fee = le64(f.next()?, "cum_fee")?;
-        let root = f.array::<32>("mmr_root")?;
-        let leaf = f.array::<32>("receipt_leaf")?;
-        f.finish()?;
-        session::<()>(|s| match s.sign_tracked_state(&channel, seq, cum_fee, &root, &leaf) {
-            Ok((msg, sig)) => {
-                let mut out = msg.to_vec();
-                out.extend_from_slice(&sig);
-                Ok((0, out))
-            }
-            Err(why) => Ok((1, why.into_bytes())),
-        })
-    })
+    run(|| session::<()>(|s| sign_channel_state_in_session(s, req)))
 }
 
-/// `channel (32)`, `count (4, LE)`: sign `count` consecutive states (`seq = 1..=count`,
-/// `cum_fee = seq`) and answer the last signature.
+/// Monotonic batch `DRGCHN/STATE/v1` signer (`channel (32)`, `count (4, LE)`): signs `count`
+/// consecutive states (`seq = 1..=count`, `cum_fee = seq`) strictly through
+/// [`chan::Session::sign_tracked_state`] and answers the last `64`-byte signature, or `1` when
+/// `count == 0`, the recovery latch is armed, or `channel` has already signed `seq >= 1`.
 ///
 /// # Safety
 /// `ptr..ptr + len` must be readable linear memory.
@@ -550,9 +660,15 @@ pub unsafe extern "C" fn chan_sign_loop(ptr: *const u8, len: usize) -> i32 {
         let count = le32(f.next()?, "count")?;
         f.finish()?;
         session::<()>(|s| {
+            if count == 0 {
+                return Ok((1, b"DRGCHN01 sign loop count must be >= 1".to_vec()));
+            }
             let mut last = [0u8; 64];
             for seq in 1..=u64::from(count) {
-                last = s.sign_state(&channel, seq, seq, &[0; 32], &[0; 32]).1;
+                match s.sign_tracked_state(&channel, seq, seq, &[0; 32], &[0; 32]) {
+                    Ok((_, sig)) => last = sig,
+                    Err(why) => return Ok((1, why.into_bytes())),
+                }
             }
             Ok((0, last.to_vec()))
         })
@@ -601,13 +717,11 @@ pub unsafe extern "C" fn kv_prefix_tag(ptr: *const u8, len: usize) -> i32 {
     })
 }
 
-/// Seal a structured versioned `DRGSNAP1` snapshot.
+/// Seal a structured versioned `DRGSNAP1` snapshot and ratchet the high-water latch anchor.
 /// `nonce (12)`, `has_steering (1: 0 none, 1 present)`, `layer_idx (2, LE)`, `scale_milli (4, LE,
 /// signed)`, `label`, `coords_q7 (2 × n bytes, LE i16)`, `kv_packed (76 × n bytes: prefix_hmac (32)
-/// || model_id (8, LE) || token_count (4, LE) || kv_commitment (32))`, `note`: when `has_steering`
-/// is `0` the four steering fields are ignored. The session's active monotonic `DRGCHN01`
-/// checkpoint is included; the blob is sealed under `vault_key` with `(epoch, pk_chan)` as AEAD
-/// associated data and the session revision is advanced. Answers the `nonce || ciphertext || tag` blob.
+/// || model_id (8, LE) || token_count (4, LE) || kv_commitment (32))`, `note`: answers the
+/// `nonce || ciphertext || tag` blob, or `1` when the recovery latch refuses sealing.
 ///
 /// # Safety
 /// `ptr..ptr + len` must be readable linear memory.
@@ -645,7 +759,32 @@ pub unsafe extern "C" fn snapshot_seal(ptr: *const u8, len: usize) -> i32 {
         let note = String::from_utf8(f.next()?.to_vec()).map_err(|_| "note is not UTF-8".to_string())?;
         f.finish()?;
         let steering = has_steering.then_some(SteeringVector { layer_idx, scale_milli, label, coords_q7 });
-        session::<()>(|s| Ok((0, s.snapshot_seal(nonce, steering, kv_entries, note)?)))
+        session::<()>(|s| match s.snapshot_seal(nonce, steering, kv_entries, note) {
+            Ok(blob) => {
+                if let Some(anchor) = s.latch_anchor() {
+                    record_module_latch(s.public(), s.epoch, anchor);
+                }
+                Ok((0, blob))
+            }
+            Err(why) => Ok((1, why.into_bytes())),
+        })
+    })
+}
+
+/// No fields: answer the active session's `64`-byte [`SnapshotLatchAnchor`] (or empty bytes if no
+/// snapshot has been sealed/opened/anchored yet) so the host can persist it outside blob storage.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn snapshot_latch_anchor(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        Fields(req).finish()?;
+        session::<()>(|s| {
+            Ok((0, s.latch_anchor().map(|a| a.encode().to_vec()).unwrap_or_default()))
+        })
     })
 }
 
@@ -654,7 +793,7 @@ pub unsafe extern "C" fn snapshot_seal(ptr: *const u8, len: usize) -> i32 {
 /// `checkpoint (176 or empty)`, `has_steering (1)`, `layer_idx (2, LE)`, `scale_milli (4, LE,
 /// signed)`, `label`, `coords_q7 (2 × n, LE i16)`, `kv_packed (76 × n)`, `note`, or `1` with a
 /// UTF-8 reason when authentication, the checkpoint signature under `pk_chan`, the epoch, or the
-/// rollback policy fails.
+/// monotonic high-water rollback latch fails.
 ///
 /// # Safety
 /// `ptr..ptr + len` must be readable linear memory.
@@ -668,6 +807,9 @@ pub unsafe extern "C" fn snapshot_open(ptr: *const u8, len: usize) -> i32 {
         f.finish()?;
         session::<()>(|s| match s.snapshot_open(blob) {
             Ok(snap) => {
+                if let Some(anchor) = s.latch_anchor() {
+                    record_module_latch(s.public(), s.epoch, anchor);
+                }
                 let epoch_b = snap.epoch.to_le_bytes();
                 let rev_b = snap.revision.to_le_bytes();
                 let cp_b = snap.checkpoint.map(|c| c.encode().to_vec()).unwrap_or_default();
@@ -748,7 +890,8 @@ pub unsafe extern "C" fn vault_open(ptr: *const u8, len: usize) -> i32 {
     })
 }
 
-/// No fields: drop and zeroize the session and its keys.
+/// No fields: drop and zeroize the session and its keys (retaining module-level monotonic snapshot
+/// high-water latches so subsequent `session_restore` calls remain rollback-resistant).
 ///
 /// # Safety
 /// `ptr..ptr + len` must be readable linear memory.
@@ -763,12 +906,11 @@ pub unsafe extern "C" fn chan_clear(ptr: *const u8, len: usize) -> i32 {
     })
 }
 
-/// Pack a canonical `DRGDEL01` [`DelegationBundle`] ready for `dreggference-node` / `keygate`.
+/// Pack a canonical unlinkable channel-scoped `DRGDEL02` [`DelegationBundle`] ready for
+/// `dreggference-node` / `keygate`.
 /// `tier (1)`, `rp_id`, `origin`, `key_commitment (32)`, `policy (1)`, `stored_sign_count (4, LE)`,
-/// `cdj_len (4, LE)`, `pk_chan (32)`, `epoch (8, LE)`, `proof`, `voucher_msg (127 or empty)`,
-/// `voucher_sig (64 or empty)`: answers the bundle bytes, whose statement base is
-/// [`DEFAULT_STATEMENT_BASE`]. The voucher pair must be both present or both empty, and `tier` must
-/// equal the profile of `proof`.
+/// `cdj_len (4, LE)`, `pk_chan (32)`, `epoch (8, LE)`, `channel_id (32)`, `spend_cap (8, LE)`,
+/// `expiry_epoch (8, LE)`, `proof`, `voucher_msg (127 or empty)`, `voucher_sig (64 or empty)`.
 ///
 /// # Safety
 /// `ptr..ptr + len` must be readable linear memory.
@@ -791,10 +933,15 @@ pub fn pack_delegation_bundle(req: &[u8]) -> Result<Vec<u8>, String> {
     let cdj_len = le32(f.next()?, "cdj_len")? as usize;
     let pk_chan = f.array::<32>("pk_chan")?;
     let epoch = le64(f.next()?, "epoch")?;
+    let channel_id = f.array::<32>("channel_id")?;
+    let spend_cap = le64(f.next()?, "spend_cap")?;
+    let expiry_epoch = le64(f.next()?, "expiry_epoch")?;
     let proof_bytes = f.next()?;
     let voucher_msg = f.next()?;
     let voucher_sig = f.next()?;
     f.finish()?;
+    let scope = ChannelDelegationScope { channel_id, spend_cap, expiry_epoch };
+    scope.validate(epoch).map_err(|e| format!("{e:?}"))?;
     let proof = ZkSpinePasskeyProof::from_bytes(proof_bytes).map_err(|e| format!("{e:?}"))?;
     if proof.profile != profile {
         return Err("bundle tier does not match ZkSpinePasskeyProof profile".into());
@@ -807,6 +954,7 @@ pub fn pack_delegation_bundle(req: &[u8]) -> Result<Vec<u8>, String> {
         }
         let payload = ChannelVoucherPayload::decode(voucher_msg)
             .ok_or_else(|| "voucher message does not begin with DRGCHN/STATE/v1".to_string())?;
+        scope.admits_voucher(&payload).map_err(|e| format!("{e:?}"))?;
         let signature: [u8; 64] = voucher_sig.try_into().unwrap();
         Some(SignedChannelVoucher { payload, signature })
     };
@@ -821,18 +969,20 @@ pub fn pack_delegation_bundle(req: &[u8]) -> Result<Vec<u8>, String> {
         cdj_len,
         pk_chan,
         epoch,
+        scope,
         proof,
         voucher,
     };
     Ok(bundle.to_bytes())
 }
 
-/// Verify a serialized `DRGDEL01` [`DelegationBundle`] (recomputing the `DRGCHN/PASSKEY-DELEGATE/v1`
-/// challenge from `(pk_chan, epoch)`, checking the ZK passkey proof, and checking any attached
-/// `DRGCHN01` voucher under `pk_chan` with strict RFC 8032 verification).
+/// Verify a serialized `DRGDEL02` [`DelegationBundle`] (recomputing the
+/// `DRGCHN/PASSKEY-DELEGATE/v2` challenge from `(pk_chan, epoch, scope)`, checking the ZK passkey
+/// proof, and checking any attached `DRGCHN01` voucher against `scope` and `pk_chan` under strict
+/// RFC 8032 verification).
 /// `bundle`: answers `0` with packed fields `tier (1)`, `rp_id`, `origin`, `key_commitment (32)`,
-/// `pk_chan (32)`, `epoch (8, LE)`, `challenge (32)`, `voucher (112 or empty: channel (32) ||
-/// seq (8, LE) || cum_fee (8, LE) || mmr_root (32) || receipt_leaf (32))`, or `1` with a UTF-8
+/// `pk_chan (32)`, `epoch (8, LE)`, `channel_id (32)`, `spend_cap (8, LE)`,
+/// `expiry_epoch (8, LE)`, `challenge (32)`, `voucher (112 or empty)`, or `1` with a UTF-8
 /// rejection reason.
 ///
 /// # Safety
@@ -860,7 +1010,9 @@ pub fn verify_delegation_bundle(req: &[u8]) -> Result<Result<Vec<u8>, String>, S
         Ok(voucher_opt) => {
             let ptag = [bundle.profile.tag()];
             let epoch_b = bundle.epoch.to_le_bytes();
-            let chal = chan::delegation_challenge(&bundle.pk_chan, bundle.epoch);
+            let spend_b = bundle.scope.spend_cap.to_le_bytes();
+            let exp_b = bundle.scope.expiry_epoch.to_le_bytes();
+            let chal = chan::delegation_challenge(&bundle.pk_chan, bundle.epoch, &bundle.scope);
             let mut vp_b = Vec::new();
             if let Some(vp) = voucher_opt {
                 vp_b.extend_from_slice(&vp.channel);
@@ -876,6 +1028,9 @@ pub fn verify_delegation_bundle(req: &[u8]) -> Result<Result<Vec<u8>, String>, S
                 &bundle.key_commitment,
                 &bundle.pk_chan,
                 &epoch_b,
+                &bundle.scope.channel_id,
+                &spend_b,
+                &exp_b,
                 &chal,
                 &vp_b,
             ])))

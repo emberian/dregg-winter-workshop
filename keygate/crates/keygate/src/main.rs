@@ -172,8 +172,8 @@ enum ChannelCommand {
         #[arg(long)]
         window_fee_cap: u64,
     },
-    /// Operator: enroll a channel under a pinned passkey, or move it to a later epoch, on the
-    /// owner's WebAuthn assertion over the broker's channel key and the epoch.
+    /// Operator: enroll a channel under a pinned passkey, or move it to a later epoch, on
+    /// either a zero-knowledge `panzk-passkey` `DRGDEL02` bundle or a scoped WebAuthn assertion.
     PasskeyEnroll {
         #[arg(long, value_name = "HEX64", value_parser = hex32)]
         passkey_id: [u8; 32],
@@ -185,6 +185,9 @@ enum ChannelCommand {
         agent_uid: u32,
         #[arg(long)]
         epoch: u64,
+        /// Inclusive final epoch authorized by this delegation (`>= epoch`).
+        #[arg(long)]
+        expiry_epoch: u64,
         #[arg(long)]
         deposit_cap: u64,
         #[arg(long)]
@@ -193,15 +196,21 @@ enum ChannelCommand {
         window_secs: u64,
         #[arg(long)]
         window_fee_cap: u64,
-        /// `authenticatorData` as hex.
-        #[arg(long)]
-        authenticator_data: String,
-        /// `clientDataJSON` as hex.
-        #[arg(long)]
-        client_data_json: String,
-        /// ASN.1 DER signature as hex.
-        #[arg(long)]
-        signature: String,
+        /// Path to a binary `DRGDEL02` zero-knowledge delegation bundle file (or `-` for stdin).
+        #[arg(long, requires = "commitment_blind")]
+        zk_bundle_file: Option<PathBuf>,
+        /// 32-byte per-channel `commitment_blind` as 64 hex digits (paired with `--zk-bundle-file`).
+        #[arg(long, value_name = "HEX64", value_parser = hex32, requires = "zk_bundle_file")]
+        commitment_blind: Option<[u8; 32]>,
+        /// `authenticatorData` as hex (direct assertion mode).
+        #[arg(long, conflicts_with = "zk_bundle_file")]
+        authenticator_data: Option<String>,
+        /// `clientDataJSON` as hex (direct assertion mode).
+        #[arg(long, conflicts_with = "zk_bundle_file")]
+        client_data_json: Option<String>,
+        /// ASN.1 DER signature as hex (direct assertion mode).
+        #[arg(long, conflicts_with = "zk_bundle_file")]
+        signature: Option<String>,
     },
     /// Agent: sign the next channel state.
     Sign {
@@ -313,27 +322,57 @@ async fn channel(target: &Target, command: ChannelCommand) -> Fallible<()> {
             key_id,
             agent_uid,
             epoch,
+            expiry_epoch,
             deposit_cap,
             max_fee_per_prompt,
             window_secs,
             window_fee_cap,
+            zk_bundle_file,
+            commitment_blind,
             authenticator_data,
             client_data_json,
             signature,
-        } => Request::ChannelPasskeyEnroll {
-            passkey_id,
-            channel_id,
-            key_id,
-            agent_uid,
-            epoch,
-            deposit_cap,
-            max_fee_per_prompt,
-            window_secs,
-            window_fee_cap,
-            authenticator_data: hex::decode(authenticator_data.trim())?,
-            client_data_json: hex::decode(client_data_json.trim())?,
-            signature: hex::decode(signature.trim())?,
-        },
+        } => {
+            let (authenticator_data, client_data_json, signature, zk_bundle, commitment_blind) =
+                match (zk_bundle_file, commitment_blind) {
+                    (Some(path), Some(blind)) => {
+                        (Vec::new(), Vec::new(), Vec::new(), Some(read_source(&path)?), Some(blind))
+                    }
+                    (None, None) => (
+                        hex::decode(
+                            authenticator_data
+                                .ok_or("pass either --zk-bundle-file + --commitment-blind or --authenticator-data + --client-data-json + --signature")?
+                                .trim(),
+                        )?,
+                        hex::decode(
+                            client_data_json
+                                .ok_or("missing --client-data-json")?
+                                .trim(),
+                        )?,
+                        hex::decode(signature.ok_or("missing --signature")?.trim())?,
+                        None,
+                        None,
+                    ),
+                    _ => return Err("provide both --zk-bundle-file and --commitment-blind".into()),
+                };
+            Request::ChannelPasskeyEnroll {
+                passkey_id,
+                channel_id,
+                key_id,
+                agent_uid,
+                epoch,
+                expiry_epoch,
+                deposit_cap,
+                max_fee_per_prompt,
+                window_secs,
+                window_fee_cap,
+                authenticator_data,
+                client_data_json,
+                signature,
+                zk_bundle,
+                commitment_blind,
+            }
+        }
         ChannelCommand::Sign {
             channel_id,
             seq,

@@ -19,7 +19,8 @@ use crate::wire::{read_frame_body, read_frame_len, write_frame};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use keygate_core::journal::CallKind;
 use keygate_core::proto::{
-    Code, Refusal, Request, Response, MAX_FRAME_BYTES, PREAUTH_FRAME_BYTES, PROTOCOL_VERSION,
+    Code, Refusal, Request, Response, MAX_FRAME_BYTES, OPERATOR_FRAME_BYTES, PREAUTH_FRAME_BYTES,
+    PROTOCOL_VERSION,
 };
 use keygate_core::secret::SecretBytes;
 use keygate_core::Namespace;
@@ -471,6 +472,7 @@ async fn channel_request(
             key_id,
             agent_uid,
             epoch,
+            expiry_epoch,
             deposit_cap,
             max_fee_per_prompt,
             window_secs,
@@ -478,25 +480,50 @@ async fn channel_request(
             authenticator_data,
             client_data_json,
             signature,
+            zk_bundle,
+            commitment_blind,
         } => {
             operator?;
+            let has_direct = !authenticator_data.is_empty()
+                || !client_data_json.is_empty()
+                || !signature.is_empty();
+            let proof = match (zk_bundle, commitment_blind, has_direct) {
+                (Some(bundle_bytes), Some(commitment_blind), false) => {
+                    keygate_solana_policy::PasskeyProof::ZkBundle {
+                        bundle_bytes,
+                        commitment_blind,
+                    }
+                }
+                (None, None, true) => keygate_solana_policy::PasskeyProof::DirectAssertion(
+                    keygate_solana_policy::PasskeyAssertion {
+                        authenticator_data,
+                        client_data_json,
+                        signature,
+                    },
+                ),
+                _ => {
+                    return Err(Refusal::new(
+                        Code::BadRequest,
+                        "provide either (zk_bundle + commitment_blind) or (authenticator_data + client_data_json + signature), not both or partial",
+                    ));
+                }
+            };
             let enrollment = crate::channel_vault::PasskeyEnrollment {
                 passkey_id,
                 channel_id,
                 key_id,
                 agent_uid,
                 epoch,
+                expiry_epoch,
                 deposit_cap,
                 max_fee_per_prompt,
                 window_secs,
                 window_fee_cap,
-                assertion: keygate_solana_policy::PasskeyAssertion {
-                    authenticator_data,
-                    client_data_json,
-                    signature,
-                },
+                proof,
             };
-            broker.disk(move |b| b.enroll_passkey_channel(enrollment, caller)).await?;
+            broker
+                .disk(move |b| b.enroll_passkey_channel(enrollment, caller))
+                .await?;
             Ok(Response::Ok)
         }
         Request::ChannelSign { action } => {
@@ -644,6 +671,23 @@ where
                 });
             drop(broker);
             let resp = answer(presented);
+            return send_frame(
+                writer,
+                &resp,
+                deadline,
+                &mut conn.stop_rx,
+                &mut conn.shutdown_rx,
+            )
+            .await;
+        }
+        Request::PresentOperator => {
+            let resp = answer(operator().map(|()| {
+                conn.frame_limit = conn.frame_limit.max(OPERATOR_FRAME_BYTES);
+                Response::Presented {
+                    max_frame_bytes: conn.frame_limit,
+                }
+            }));
+            drop(broker);
             return send_frame(
                 writer,
                 &resp,

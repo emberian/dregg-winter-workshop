@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Passkey-delegated channel keys: a worker that pins a WebAuthn credential commitment serves only
-//! channel keys that a `DRGDEL01` bundle (`panzk-passkey`) delegates from that credential.
+//! channel keys that a `DRGDEL02` bundle (`panzk-passkey`) delegates from that credential.
 //!
 //! The bundle is a zero-knowledge proof of an ES256 assertion over
-//! `SHA-256("DRGCHN/PASSKEY-DELEGATE/v1" || pk_chan || epoch)`; the vouchers it authorizes are the
-//! ordinary `127`-byte `DRGCHN/STATE/v1` signatures under `pk_chan`. The chain sees only
-//! `pk_chan`, so the pin lives in the worker's configuration.
+//! `SHA-256("DRGCHN/PASSKEY-DELEGATE/v2" || pk_chan || epoch || channel_id || spend_cap || expiry_epoch)`;
+//! the vouchers it authorizes are the ordinary `127`-byte `DRGCHN/STATE/v1` signatures under
+//! `pk_chan`. Each worker/channel may pin an unlinkable channel-salted `key_commitment` so two
+//! workers cannot correlate the same hardware passkey.
 
 use std::collections::BTreeSet;
 use std::sync::Mutex;
@@ -40,10 +41,11 @@ impl PinnedPasskey {
     }
 }
 
-/// Verify a `DRGDEL01` bundle against the pin: credential, relying party, origin, user
-/// verification, the shipping proof profiles, the proof itself and any attached voucher.
+/// Verify a `DRGDEL02` bundle against the pin: credential, relying party, origin, user
+/// verification, channel scope validity, the shipping proof profiles, the proof itself and any
+/// attached voucher.
 pub fn verify_delegation(pin: &PasskeyPin, raw: &[u8]) -> Result<DelegationBundle, String> {
-    let bundle = DelegationBundle::from_bytes(raw).map_err(|e| format!("DRGDEL01: {e:?}"))?;
+    let bundle = DelegationBundle::from_bytes(raw).map_err(|e| format!("DRGDEL02: {e:?}"))?;
     if bundle.key_commitment != pin.key_commitment {
         return Err("delegation is from another passkey".into());
     }
@@ -59,6 +61,10 @@ pub fn verify_delegation(pin: &PasskeyPin, raw: &[u8]) -> Result<DelegationBundl
     if bundle.epoch < pin.min_epoch {
         return Err(format!("delegation epoch {} is below the floor {}", bundle.epoch, pin.min_epoch));
     }
+    bundle
+        .scope
+        .validate(bundle.epoch)
+        .map_err(|e| format!("delegation scope rejected: {e:?}"))?;
     bundle
         .verify_with(|pk, msg, sig| {
             VerifyingKey::from_bytes(pk)

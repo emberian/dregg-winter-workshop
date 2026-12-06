@@ -423,15 +423,23 @@ fn chat_system(d: &Path, model: &Path, max_new: usize) {
 
     // A worker that pins a passkey serves only the channel key that passkey delegated.
     let passkey = passkey_fixture::Credential::new(7);
-    let commitment: String = passkey.commitment().iter().map(|b| format!("{b:02x}")).collect();
+    let (chan_kp, chan) = keypair_file(d, "pk_chan.json");
+    let channel_addr = Address::new_unique();
+    let channel = channel_addr.to_string();
+    let scope = panzk_passkey::delegation::ChannelDelegationScope {
+        channel_id: channel_addr.to_bytes(),
+        spend_cap: 100_000_000,
+        expiry_epoch: 10,
+    };
+    let delegated = passkey.delegate_unlinkable(chan.pubkey().to_bytes(), 1, scope, [0x42; 32]);
+    let commitment: String = delegated.key_commitment.iter().map(|b| format!("{b:02x}")).collect();
     let pinned = serve(&[
         "--passkey-commitment", &commitment, "--passkey-rp-id", passkey_fixture::RP_ID, "--passkey-origin",
         passkey_fixture::ORIGIN,
     ]);
-    let (chan_kp, chan) = keypair_file(d, "pk_chan.json");
     let bundle = path("delegation.drgdel");
-    std::fs::write(&bundle, passkey.delegate(chan.pubkey().to_bytes(), 1).to_bytes()).unwrap();
-    let (addr, channel) = (pinned.field("addr"), Address::new_unique().to_string());
+    std::fs::write(&bundle, delegated.to_bytes()).unwrap();
+    let addr = pinned.field("addr");
     let base = [
         "chat-query", "--worker", &addr, "--client-dir", &client, "--pin-signer", &signer, "--channel", &channel,
         "--keypair", &chan_kp, "--prompt", "What is the capital of France?", "--max-new", "2",
