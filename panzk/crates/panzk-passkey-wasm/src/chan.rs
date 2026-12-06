@@ -48,6 +48,7 @@ pub const SNAPSHOT_AAD_DOMAIN: &[u8] = b"DRGCHN/SNAPSHOT-AAD/v1";
 
 pub const MAX_STEERING_COORDS: usize = 4096;
 pub const MAX_STEERING_LABEL_BYTES: usize = 256;
+pub const MAX_CHANNEL_CHECKPOINTS: usize = 256;
 pub const MAX_KV_INDEX_ENTRIES: usize = 256;
 pub const MAX_SNAPSHOT_NOTE_BYTES: usize = 65_536;
 pub const CHECKPOINT_ENCODED_LEN: usize = 32 + 8 + 8 + 32 + 32 + 64;
@@ -239,7 +240,8 @@ impl KvPrefixEntry {
 pub struct SessionSnapshot {
     pub epoch: u64,
     pub revision: u64,
-    pub checkpoint: Option<ChannelCheckpoint>,
+    pub checkpoints: BTreeMap<[u8; 32], ChannelCheckpoint>,
+    pub active_channel: Option<[u8; 32]>,
     pub steering: Option<SteeringVector>,
     pub kv_entries: Vec<KvPrefixEntry>,
     pub note: String,
@@ -255,9 +257,37 @@ fn take_exact<'a>(rest: &mut &'a [u8], n: usize, what: &str) -> Result<&'a [u8],
 }
 
 impl SessionSnapshot {
+    /// Active channel's monotonic checkpoint, if any.
+    pub fn checkpoint(&self) -> Option<&ChannelCheckpoint> {
+        self.active_channel.and_then(|ch| self.checkpoints.get(&ch))
+    }
+
+    /// Latest monotonic checkpoint recorded for `channel`, if any.
+    pub fn channel_checkpoint(&self, channel: &[u8; 32]) -> Option<&ChannelCheckpoint> {
+        self.checkpoints.get(channel)
+    }
+
+    /// Checked aggregate `(sum_seq, sum_cum_fee)` progress across all tracked channels.
+    pub fn aggregate_channel_progress(&self) -> Result<(u64, u64), String> {
+        let mut sum_seq = 0u64;
+        let mut sum_fee = 0u64;
+        for cp in self.checkpoints.values() {
+            sum_seq = sum_seq
+                .checked_add(cp.seq)
+                .ok_or_else(|| "aggregate channel checkpoint seq overflow".to_string())?;
+            sum_fee = sum_fee
+                .checked_add(cp.cum_fee)
+                .ok_or_else(|| "aggregate channel checkpoint cum_fee overflow".to_string())?;
+        }
+        Ok((sum_seq, sum_fee))
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>, String> {
         if self.revision == 0 {
             return Err("snapshot revision must be >= 1".into());
+        }
+        if self.checkpoints.len() > MAX_CHANNEL_CHECKPOINTS {
+            return Err(format!("checkpoints exceeds {MAX_CHANNEL_CHECKPOINTS}"));
         }
         if self.kv_entries.len() > MAX_KV_INDEX_ENTRIES {
             return Err(format!("kv_entries exceeds {MAX_KV_INDEX_ENTRIES}"));
@@ -265,22 +295,43 @@ impl SessionSnapshot {
         if self.note.len() > MAX_SNAPSHOT_NOTE_BYTES {
             return Err(format!("snapshot note exceeds {MAX_SNAPSHOT_NOTE_BYTES} bytes"));
         }
-        let mut out = Vec::with_capacity(256 + self.kv_entries.len() * KV_ENTRY_ENCODED_LEN + self.note.len());
+        match self.active_channel {
+            None => {
+                if !self.checkpoints.is_empty() {
+                    return Err("active_channel must be set when checkpoints is non-empty".into());
+                }
+            }
+            Some(active) => {
+                if !self.checkpoints.contains_key(&active) {
+                    return Err("active_channel does not reference a present checkpoint".into());
+                }
+            }
+        }
+        let _ = self.aggregate_channel_progress()?;
+        let mut out = Vec::with_capacity(
+            64 + self.checkpoints.len() * CHECKPOINT_ENCODED_LEN
+                + self.kv_entries.len() * KV_ENTRY_ENCODED_LEN
+                + self.note.len(),
+        );
         out.extend_from_slice(SNAPSHOT_MAGIC);
         out.push(SNAPSHOT_VERSION);
         out.extend_from_slice(&self.epoch.to_le_bytes());
         out.extend_from_slice(&self.revision.to_le_bytes());
-        match &self.checkpoint {
+        out.extend_from_slice(&(self.checkpoints.len() as u16).to_le_bytes());
+        for (ch, cp) in &self.checkpoints {
+            if *ch == [0u8; 32] || cp.channel_pda != *ch {
+                return Err("channel checkpoint key must match non-zero channel_pda".into());
+            }
+            if cp.seq == 0 {
+                return Err("channel checkpoint seq must be >= 1".into());
+            }
+            out.extend_from_slice(&cp.encode());
+        }
+        match self.active_channel {
             None => out.push(0),
-            Some(cp) => {
-                if cp.channel_pda == [0u8; 32] {
-                    return Err("channel checkpoint channel_pda must be non-zero".into());
-                }
-                if cp.seq == 0 {
-                    return Err("channel checkpoint seq must be >= 1".into());
-                }
+            Some(ch) => {
                 out.push(1);
-                out.extend_from_slice(&cp.encode());
+                out.extend_from_slice(&ch);
             }
         }
         match &self.steering {
@@ -326,20 +377,44 @@ impl SessionSnapshot {
         if revision == 0 {
             return Err("snapshot revision must be >= 1".into());
         }
-        let checkpoint = match take_exact(&mut rest, 1, "has_checkpoint")?[0] {
-            0 => None,
-            1 => {
-                let raw = take_exact(&mut rest, CHECKPOINT_ENCODED_LEN, "checkpoint")?;
-                let cp = ChannelCheckpoint::decode(raw).ok_or("malformed checkpoint")?;
-                if cp.channel_pda == [0u8; 32] {
-                    return Err("snapshot checkpoint channel_pda must be non-zero".into());
-                }
-                if cp.seq == 0 {
-                    return Err("snapshot checkpoint seq must be >= 1".into());
-                }
-                Some(cp)
+        let cp_count = u16::from_le_bytes(take_exact(&mut rest, 2, "checkpoint_count")?.try_into().unwrap()) as usize;
+        if cp_count > MAX_CHANNEL_CHECKPOINTS {
+            return Err("checkpoints count exceeds bound".into());
+        }
+        let mut checkpoints = BTreeMap::new();
+        let mut prev_channel: Option<[u8; 32]> = None;
+        for _ in 0..cp_count {
+            let raw = take_exact(&mut rest, CHECKPOINT_ENCODED_LEN, "checkpoint")?;
+            let cp = ChannelCheckpoint::decode(raw).ok_or("malformed checkpoint")?;
+            if cp.channel_pda == [0u8; 32] {
+                return Err("snapshot checkpoint channel_pda must be non-zero".into());
             }
-            tag => return Err(format!("non-canonical has_checkpoint tag {tag}")),
+            if cp.seq == 0 {
+                return Err("snapshot checkpoint seq must be >= 1".into());
+            }
+            if let Some(prev) = prev_channel {
+                if cp.channel_pda <= prev {
+                    return Err("non-canonical or duplicate checkpoint channel ordering".into());
+                }
+            }
+            prev_channel = Some(cp.channel_pda);
+            checkpoints.insert(cp.channel_pda, cp);
+        }
+        let active_channel = match take_exact(&mut rest, 1, "has_active_channel")?[0] {
+            0 => {
+                if !checkpoints.is_empty() {
+                    return Err("missing active_channel for non-empty checkpoints".into());
+                }
+                None
+            }
+            1 => {
+                let ch: [u8; 32] = take_exact(&mut rest, 32, "active_channel")?.try_into().unwrap();
+                if !checkpoints.contains_key(&ch) {
+                    return Err("snapshot active_channel is not present in checkpoints".into());
+                }
+                Some(ch)
+            }
+            tag => return Err(format!("non-canonical has_active_channel tag {tag}")),
         };
         let steering = match take_exact(&mut rest, 1, "has_steering")?[0] {
             0 => None,
@@ -383,7 +458,17 @@ impl SessionSnapshot {
         if !rest.is_empty() {
             return Err("trailing bytes after DRGSNAP1 snapshot".into());
         }
-        Ok(Self { epoch, revision, checkpoint, steering, kv_entries, note })
+        let snap = Self {
+            epoch,
+            revision,
+            checkpoints,
+            active_channel,
+            steering,
+            kv_entries,
+            note,
+        };
+        let _ = snap.aggregate_channel_progress()?;
+        Ok(snap)
     }
 }
 
@@ -402,6 +487,10 @@ pub struct Session {
     /// Set when restored under a same-epoch [`SnapshotLatchAnchor`] until `snapshot_open` verifies
     /// a snapshot at or above the committed anchor (blocking any premature signing or sealing).
     awaiting_anchor_sync: bool,
+    /// Set when restored via [`Self::restore_genesis`] without a same-epoch [`SnapshotLatchAnchor`];
+    /// refuses opening any `DRGSNAP1` snapshot with `revision > 1` so an unanchored reload can
+    /// never roll an advanced session back to an intermediate revision.
+    unanchored_genesis: bool,
 }
 
 impl Drop for Session {
@@ -426,6 +515,7 @@ impl Session {
             revision: 0,
             latch_anchor: None,
             awaiting_anchor_sync: false,
+            unanchored_genesis: false,
         }
     }
 
@@ -441,6 +531,16 @@ impl Session {
     /// Active channel's latest monotonic checkpoint, if any.
     pub fn checkpoint(&self) -> Option<&ChannelCheckpoint> {
         self.active_channel.and_then(|ch| self.checkpoints.get(&ch))
+    }
+
+    /// Currently active channel identifier, if any.
+    pub fn active_channel(&self) -> Option<[u8; 32]> {
+        self.active_channel
+    }
+
+    /// All recorded monotonic channel checkpoints in this session.
+    pub fn checkpoints(&self) -> &BTreeMap<[u8; 32], ChannelCheckpoint> {
+        &self.checkpoints
     }
 
     /// Latest monotonic checkpoint recorded for `channel`, if any.
@@ -498,8 +598,8 @@ impl Session {
         let lk = self
             .latch_key
             .as_ref()
-            .ok_or_else(|| "vault is locked: call session_open or session_restore first".to_string())?;
-        let (cp_seq, cp_cum_fee) = snap.checkpoint.map_or((0, 0), |c| (c.seq, c.cum_fee));
+            .ok_or_else(|| "vault is locked: call session_open or session_restore_anchored first".to_string())?;
+        let (cp_seq, cp_cum_fee) = snap.aggregate_channel_progress()?;
         let digest = sha256(encoded_plaintext);
         let mut msg = Vec::with_capacity(SNAPSHOT_LATCH_DOMAIN.len() + 8 + 32 + 8 + 8 + 8 + 32);
         msg.extend_from_slice(SNAPSHOT_LATCH_DOMAIN);
@@ -519,9 +619,13 @@ impl Session {
         })
     }
 
-    /// Recover a session from a wrapped key without an external snapshot anchor. Callers defending
-    /// against stale-storage rollback across restarts should prefer [`Self::restore_at_least`].
-    pub fn restore(prf: &[u8; 32], epoch: u64, pk_chan: &[u8; 32], wrapped: &[u8]) -> Option<Self> {
+    fn restore_raw(
+        prf: &[u8; 32],
+        epoch: u64,
+        pk_chan: &[u8; 32],
+        wrapped: &[u8],
+        unanchored_genesis: bool,
+    ) -> Option<Self> {
         let wrap = Zeroizing::new(hkdf32(b"", prf, WRAP_INFO));
         let mut aad = b"DRGCHN/CHANWRAP-AAD/v1".to_vec();
         aad.extend_from_slice(&epoch.to_le_bytes());
@@ -540,7 +644,21 @@ impl Session {
             revision: 0,
             latch_anchor: None,
             awaiting_anchor_sync: false,
+            unanchored_genesis,
         })
+    }
+
+    /// Recover a fresh unsealed genesis session from a wrapped key (before any `DRGSNAP1` snapshot
+    /// beyond `revision == 1` exists). Any session restored via `restore_genesis` unconditionally
+    /// refuses [`Self::snapshot_open`] for `revision > 1`; callers reopening a snapshotted session
+    /// MUST pass the persisted [`SnapshotLatchAnchor`] to [`Self::restore_at_least`].
+    pub fn restore_genesis(
+        prf: &[u8; 32],
+        epoch: u64,
+        pk_chan: &[u8; 32],
+        wrapped: &[u8],
+    ) -> Option<Self> {
+        Self::restore_raw(prf, epoch, pk_chan, wrapped, true)
     }
 
     /// Recover a session from a wrapped key while enforcing an externally retained monotonic
@@ -551,7 +669,7 @@ impl Session {
     ///   - signing or sealing is refused until `snapshot_open` authenticates a snapshot at or
     ///     above `min_anchor`;
     ///   - the very first `snapshot_open` rejects any snapshot with `revision < min_anchor.revision`,
-    ///     `checkpoint.seq < min_anchor.checkpoint_seq`, `checkpoint.cum_fee < min_anchor.checkpoint_cum_fee`,
+    ///     aggregate `seq < min_anchor.checkpoint_seq`, aggregate `cum_fee < min_anchor.checkpoint_cum_fee`,
     ///     or an equivocating snapshot at `revision == min_anchor.revision` with `tag != min_anchor.tag`.
     pub fn restore_at_least(
         prf: &[u8; 32],
@@ -560,23 +678,27 @@ impl Session {
         wrapped: &[u8],
         min_anchor: SnapshotLatchAnchor,
     ) -> Result<Self, String> {
-        let mut sess = Self::restore(prf, epoch, pk_chan, wrapped)
+        let mut sess = Self::restore_raw(prf, epoch, pk_chan, wrapped, true)
             .ok_or_else(|| "the wrapped channel key does not authenticate".to_string())?;
         sess.enforce_latch_anchor(min_anchor)?;
         Ok(sess)
     }
 
     /// Monotonically install or raise a committed [`SnapshotLatchAnchor`] floor on this session.
-    /// Never lowers an existing floor; rejects epoch rollback (`min_anchor.epoch > self.epoch`).
+    /// Never lowers an existing floor; rejects zero-revision anchors and epoch rollback
+    /// (`min_anchor.epoch > self.epoch`).
     pub fn enforce_latch_anchor(&mut self, min_anchor: SnapshotLatchAnchor) -> Result<(), String> {
+        if min_anchor.revision == 0 {
+            return Err("invalid zero-revision DRGSNAP1 latch anchor".into());
+        }
         if min_anchor.epoch > self.epoch {
             return Err(format!(
                 "DRGSNAP1 epoch rollback refused: session epoch {} < committed latch epoch {}",
                 self.epoch, min_anchor.epoch
             ));
         }
-        if min_anchor.epoch == self.epoch && min_anchor.revision == 0 {
-            return Err("invalid zero-revision DRGSNAP1 latch anchor".into());
+        if min_anchor.epoch == self.epoch {
+            self.unanchored_genesis = false;
         }
         if let Some(cur) = self.latch_anchor {
             if min_anchor.water_mark() < cur.water_mark() {
@@ -682,9 +804,9 @@ impl Session {
         Some(hmac_sha256(&**key, &msg))
     }
 
-    /// Seal a structured versioned [`SessionSnapshot`] (`DRGSNAP1`) carrying the current monotonic
-    /// `DRGCHN01` checkpoint, private residual-steering vector, and blinded KV prefix index, and
-    /// advance the authenticated [`SnapshotLatchAnchor`].
+    /// Seal a structured versioned [`SessionSnapshot`] (`DRGSNAP1`) carrying all recorded per-channel
+    /// monotonic `DRGCHN01` checkpoints (plus `active_channel`), private residual-steering vector,
+    /// and blinded KV prefix index, and advance the authenticated [`SnapshotLatchAnchor`].
     pub fn snapshot_seal(
         &mut self,
         nonce: [u8; 12],
@@ -701,13 +823,13 @@ impl Session {
         let vk = self
             .vault_key
             .as_ref()
-            .ok_or_else(|| "vault is locked: call session_open or session_restore first".to_string())?;
+            .ok_or_else(|| "vault is locked: call session_open or session_restore_anchored first".to_string())?;
         let next_rev = self.revision.checked_add(1).ok_or("snapshot revision overflow")?;
-        let active_cp = self.checkpoint().copied();
         let snap = SessionSnapshot {
             epoch: self.epoch,
             revision: next_rev,
-            checkpoint: active_cp,
+            checkpoints: self.checkpoints.clone(),
+            active_channel: self.active_channel,
             steering,
             kv_entries,
             note,
@@ -723,16 +845,18 @@ impl Session {
 
     /// Decrypt, authenticate, and validate a [`SessionSnapshot`] (`DRGSNAP1`), enforcing:
     /// * AEAD authentication under `(epoch, pk_chan)`;
+    /// * unanchored genesis restriction (refusing `revision > 1` when restored via
+    ///   [`Self::restore_genesis`] without a same-epoch [`SnapshotLatchAnchor`]);
     /// * strict monotonic high-water latch enforcement against `self.latch_anchor` and
     ///   `self.revision` (rejecting stale snapshots below the committed revision/seq/cum_fee AND
     ///   equivocating snapshots at equal revision with mismatched MAC tags);
-    /// * strict RFC 8032 Ed25519 verification of any embedded `DRGCHN01` checkpoint under
-    ///   `self.public()` and per-channel anti-rollback enforcement.
+    /// * strict RFC 8032 Ed25519 verification of EVERY embedded `DRGCHN01` channel checkpoint under
+    ///   `self.public()` and per-channel anti-rollback enforcement across all channels.
     pub fn snapshot_open(&mut self, blob: &[u8]) -> Result<SessionSnapshot, String> {
         let vk = self
             .vault_key
             .as_ref()
-            .ok_or_else(|| "vault is locked: call session_open or session_restore first".to_string())?;
+            .ok_or_else(|| "vault is locked: call session_open or session_restore_anchored first".to_string())?;
         let aad = self.snapshot_aad();
         let pt = Zeroizing::new(
             open(&**vk, &aad, blob).ok_or_else(|| "snapshot ciphertext did not authenticate".to_string())?,
@@ -741,6 +865,13 @@ impl Session {
         if snap.epoch != self.epoch {
             return Err("snapshot epoch does not match open session".into());
         }
+        if self.unanchored_genesis && snap.revision > 1 {
+            return Err(format!(
+                "unanchored genesis restore refuses DRGSNAP1 snapshot revision {} > 1; restore with SnapshotLatchAnchor",
+                snap.revision
+            ));
+        }
+        let (snap_seq, snap_cum_fee) = snap.aggregate_channel_progress()?;
         let cand_anchor = self.compute_latch_anchor(&snap, &pt)?;
 
         // High-water BeltLatch rollback and equivocation gate (enforced even on the first open after restore).
@@ -764,24 +895,22 @@ impl Session {
                             .into(),
                     );
                 }
-                if cur.checkpoint_seq > 0 {
-                    let Some(cp) = &snap.checkpoint else {
-                        return Err(
-                            "stale DRGSNAP1 snapshot stripped committed channel checkpoint".into(),
-                        );
-                    };
-                    if cp.seq < cur.checkpoint_seq {
-                        return Err(format!(
-                            "stale DRGSNAP1 snapshot checkpoint seq {} below committed latch seq {}",
-                            cp.seq, cur.checkpoint_seq
-                        ));
-                    }
-                    if cp.cum_fee < cur.checkpoint_cum_fee {
-                        return Err(format!(
-                            "stale DRGSNAP1 snapshot cum_fee {} below committed latch cum_fee {}",
-                            cp.cum_fee, cur.checkpoint_cum_fee
-                        ));
-                    }
+                if cur.checkpoint_seq > 0 && snap.checkpoints.is_empty() {
+                    return Err(
+                        "stale DRGSNAP1 snapshot stripped committed channel checkpoint".into(),
+                    );
+                }
+                if snap_seq < cur.checkpoint_seq {
+                    return Err(format!(
+                        "stale DRGSNAP1 snapshot checkpoint seq {} below committed latch seq {}",
+                        snap_seq, cur.checkpoint_seq
+                    ));
+                }
+                if snap_cum_fee < cur.checkpoint_cum_fee {
+                    return Err(format!(
+                        "stale DRGSNAP1 snapshot cum_fee {} below committed latch cum_fee {}",
+                        snap_cum_fee, cur.checkpoint_cum_fee
+                    ));
                 }
             }
         }
@@ -792,32 +921,47 @@ impl Session {
             ));
         }
 
-        if let Some(cp) = &snap.checkpoint {
-            let msg = state_message(&cp.channel_pda, cp.seq, cp.cum_fee, &cp.mmr_root, &cp.receipt_leaf);
-            if !verify_state(&self.public(), &msg, &cp.user_sig) {
+        // Validate monotonic consistency against all already-tracked channels BEFORE mutating state.
+        for (ch, cur) in &self.checkpoints {
+            let Some(cp) = snap.checkpoints.get(ch) else {
+                return Err(
+                    "stale DRGSNAP1 snapshot missing checkpoint for active channel session".into(),
+                );
+            };
+            if cp.seq < cur.seq {
+                return Err("stale snapshot checkpoint seq below active session".into());
+            }
+            if cp.seq == cur.seq && cp != cur {
+                return Err("conflicting snapshot checkpoint at equal seq".into());
+            }
+            if cp.seq > cur.seq && cp.cum_fee < cur.cum_fee {
+                return Err("corrupted snapshot checkpoint regresses cum_fee".into());
+            }
+        }
+
+        // Verify RFC 8032 Ed25519 signatures for EVERY channel checkpoint in the snapshot.
+        let pk = self.public();
+        for cp in snap.checkpoints.values() {
+            let msg = state_message(
+                &cp.channel_pda,
+                cp.seq,
+                cp.cum_fee,
+                &cp.mmr_root,
+                &cp.receipt_leaf,
+            );
+            if !verify_state(&pk, &msg, &cp.user_sig) {
                 return Err("snapshot checkpoint signature rejected under delegated pk_chan".into());
             }
-            let should_install = match self.checkpoints.get(&cp.channel_pda) {
-                None => true,
-                Some(cur) => {
-                    if cp.seq < cur.seq {
-                        return Err("stale snapshot checkpoint seq below active session".into());
-                    }
-                    if cp.seq == cur.seq && cp != cur {
-                        return Err("conflicting snapshot checkpoint at equal seq".into());
-                    }
-                    if cp.seq > cur.seq && cp.cum_fee < cur.cum_fee {
-                        return Err("corrupted snapshot checkpoint regresses cum_fee".into());
-                    }
-                    cp.seq > cur.seq
-                }
-            };
-            if should_install {
-                self.checkpoints.insert(cp.channel_pda, *cp);
+        }
+
+        // Commit all restored checkpoints and active_channel atomically.
+        for (ch, cp) in &snap.checkpoints {
+            if self.checkpoints.get(ch).is_none_or(|cur| cp.seq > cur.seq) {
+                self.checkpoints.insert(*ch, *cp);
             }
-            self.active_channel = Some(cp.channel_pda);
-        } else if !self.checkpoints.is_empty() {
-            return Err("stale DRGSNAP1 snapshot missing checkpoint for active channel session".into());
+        }
+        if snap.active_channel.is_some() {
+            self.active_channel = snap.active_channel;
         }
 
         self.revision = self.revision.max(snap.revision);

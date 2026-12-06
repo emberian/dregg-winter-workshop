@@ -8,8 +8,8 @@ use ed25519_dalek::{Signer, SigningKey};
 use p256::ecdsa::{Signature as P256Sig, SigningKey as P256SigningKey, signature::hazmat::PrehashSigner};
 use panzk_passkey::delegation::{ChannelDelegationScope, DelegationBundle};
 use panzk_passkey_wasm::chan::{
-    KvPrefixEntry, Session, SessionSnapshot, SteeringVector, delegation_challenge, hkdf32,
-    state_message, verify_state,
+    KvPrefixEntry, Session, SessionSnapshot, SnapshotLatchAnchor, SteeringVector,
+    delegation_challenge, hkdf32, state_message, verify_state,
 };
 use panzk_passkey_wasm::{
     chan_clear, chan_new, chan_sign_loop, chan_sign_state, chan_sign_tracked,
@@ -161,12 +161,12 @@ fn one_prf_opens_the_vault_and_recovers_the_channel_key() {
     *flipped.last_mut().unwrap() ^= 1;
     assert!(s.vault_open(b"episode:1", &flipped).is_none());
 
-    let again = Session::restore(&prf, 3, &s.public(), &wrapped).unwrap();
+    let again = Session::restore_genesis(&prf, 3, &s.public(), &wrapped).unwrap();
     assert_eq!(again.public(), s.public());
     assert_eq!(again.vault_open(b"episode:1", &blob).unwrap(), b"user prefers short answers");
-    assert!(Session::restore(&[0x5B; 32], 3, &s.public(), &wrapped).is_none());
-    assert!(Session::restore(&prf, 4, &s.public(), &wrapped).is_none());
-    assert!(Session::restore(&prf, 3, &[0; 32], &wrapped).is_none());
+    assert!(Session::restore_genesis(&[0x5B; 32], 3, &s.public(), &wrapped).is_none());
+    assert!(Session::restore_genesis(&prf, 4, &s.public(), &wrapped).is_none());
+    assert!(Session::restore_genesis(&prf, 3, &[0; 32], &wrapped).is_none());
 }
 
 #[test]
@@ -188,9 +188,10 @@ fn structured_snapshot_and_belt_latch_reject_rollback_and_equivocation() {
     dev1.sign_tracked_state(&channel_pda, 1, 2_000, &[1; 32], &[2; 32]).unwrap();
     dev1.sign_tracked_state(&channel_pda, 2, 4_500, &[3; 32], &[4; 32]).unwrap();
     let snap_rev1 = dev1.snapshot_seal([8; 12], None, vec![], "checkpoint rev 1".into()).unwrap();
+    let anchor_rev1 = dev1.latch_anchor().expect("committed high-water anchor at rev 1");
 
     // Switching to another channel must NOT wipe `channel_pda`'s monotonic checkpoint!
-    dev1.sign_tracked_state(&other_channel, 1, 100, &[5; 32], &[6; 32]).unwrap();
+    let (_, other_sig1) = dev1.sign_tracked_state(&other_channel, 1, 100, &[5; 32], &[6; 32]).unwrap();
     assert!(dev1.sign_tracked_state(&channel_pda, 2, 5_000, &[7; 32], &[8; 32]).is_err());
     assert!(dev1.sign_tracked_state(&channel_pda, 3, 4_499, &[7; 32], &[8; 32]).is_err());
 
@@ -220,10 +221,11 @@ fn structured_snapshot_and_belt_latch_reject_rollback_and_equivocation() {
         kv_commitment: [0xEE; 32],
     };
 
-    // Build an equivocating fork at the exact same `(epoch, rev=2, seq=3, cum_fee=7500)` from a
-    // sibling session that saw rev 1 + seq 3 with a different note!
-    let mut fork = Session::restore(&prf, epoch, &pk_chan, &wrapped).unwrap();
+    // Build an equivocating fork at the exact same `(epoch, rev=2, seq=4, cum_fee=7600)` from a
+    // sibling session that saw rev 1 + identical channel state advances with a different note!
+    let mut fork = Session::restore_at_least(&prf, epoch, &pk_chan, &wrapped, anchor_rev1).unwrap();
     fork.snapshot_open(&snap_rev1).unwrap();
+    fork.sign_tracked_state(&other_channel, 1, 100, &[5; 32], &[6; 32]).unwrap();
     fork.sign_tracked_state(&channel_pda, 3, 7_500, &mmr_root, &receipt_leaf).unwrap();
     let equivocating_rev2 = fork
         .snapshot_seal([10; 12], None, vec![], "equivocating rev 2 fork".into())
@@ -235,8 +237,8 @@ fn structured_snapshot_and_belt_latch_reject_rollback_and_equivocation() {
     let anchor_rev2 = dev1.latch_anchor().expect("committed high-water anchor at rev 2");
     assert_eq!(anchor_rev2.epoch, epoch);
     assert_eq!(anchor_rev2.revision, 2);
-    assert_eq!(anchor_rev2.checkpoint_seq, 3);
-    assert_eq!(anchor_rev2.checkpoint_cum_fee, 7_500);
+    assert_eq!(anchor_rev2.checkpoint_seq, 4);
+    assert_eq!(anchor_rev2.checkpoint_cum_fee, 7_600);
     drop(dev1);
 
     // Ciphertext leaks neither steering label nor prompt prefix.
@@ -261,23 +263,35 @@ fn structured_snapshot_and_belt_latch_reject_rollback_and_equivocation() {
     let err_equiv = dev2.snapshot_open(&equivocating_rev2).unwrap_err();
     assert!(err_equiv.contains("equivocating DRGSNAP1 snapshot"), "{err_equiv}");
 
-    // Opening the genuine rev 2 blob succeeds, clears the latch lock, and restores state!
+    // Opening the genuine rev 2 blob succeeds, clears the latch lock, and restores ALL channels!
     let snap = dev2.snapshot_open(&snap_rev2).unwrap();
     assert!(!dev2.is_awaiting_anchor_sync());
     assert_eq!(snap.epoch, epoch);
     assert_eq!(snap.revision, 2);
+    assert_eq!(snap.active_channel, Some(channel_pda));
+    assert_eq!(snap.checkpoints.len(), 2);
     assert_eq!(snap.steering.as_ref(), Some(&steering));
     assert_eq!(snap.kv_entries, vec![kv_entry]);
     assert_eq!(dev2.kv_prefix_tag(pfx_bytes).unwrap(), snap.kv_entries[0].prefix_hmac);
 
-    let cp = snap.checkpoint.expect("recovered checkpoint");
+    let cp = *snap.checkpoint().expect("recovered active checkpoint");
     assert_eq!(cp.channel_pda, channel_pda);
     assert_eq!(cp.seq, 3);
     assert_eq!(cp.cum_fee, 7_500);
     assert_eq!(cp.user_sig, sig3);
 
+    let other_cp = *snap.channel_checkpoint(&other_channel).expect("recovered non-active checkpoint");
+    assert_eq!(other_cp.channel_pda, other_channel);
+    assert_eq!(other_cp.seq, 1);
+    assert_eq!(other_cp.cum_fee, 100);
+    assert_eq!(other_cp.user_sig, other_sig1);
+
     // Even after opening rev 2, rev 1 cannot be re-opened on the live session.
     assert!(dev2.snapshot_open(&snap_rev1).is_err());
+
+    // Non-active channel `other_channel` ALSO rejects rollback after restore!
+    assert!(dev2.sign_tracked_state(&other_channel, 1, 200, &mmr_root, &receipt_leaf).is_err());
+    assert!(dev2.sign_tracked_state(&other_channel, 2, 99, &mmr_root, &receipt_leaf).is_err());
 
     // Device 2 refuses replaying seq <= 3 or regressing cum_fee < 7_500, and advances cleanly to seq = 4!
     assert!(dev2.sign_tracked_state(&channel_pda, 3, 7_500, &mmr_root, &receipt_leaf).is_err());
@@ -370,6 +384,186 @@ fn wasm_entrypoints_enforce_monotonic_policy_and_snapshot_rollback_latch() {
     assert_eq!(call_wasm(snapshot_open, &pack(&[&blob_rev1])).0, 1, "stale rev1 rejected under external anchor");
     assert_eq!(call_wasm(snapshot_open, &pack(&[&blob_rev2])).0, 0, "rev2 accepted under external anchor");
     assert_eq!(call_wasm(chan_sign_tracked, &sign_req(&ch_b, 7, 30)).0, 0);
+    let _ = call_wasm(chan_clear, &[]);
+}
+
+#[test]
+fn multi_channel_checkpoints_survive_seal_and_restore_and_block_non_active_rollback() {
+    let _guard = WASM_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _ = call_wasm(chan_clear, &[]);
+
+    let epoch = 19u64;
+    let prf = [0x71u8; 32];
+    let ch_a = [0xA1u8; 32];
+    let ch_b = [0xB2u8; 32];
+    let ch_c = [0xC3u8; 32];
+
+    let mut s1 = Session::new(epoch, [0x61u8; 32]);
+    let pk = s1.public();
+    let wrapped = s1.open(&prf, [4u8; 12]);
+
+    // Advance three distinct channels; `ch_c` is signed last so `ch_a` and `ch_b` are non-active.
+    s1.sign_tracked_state(&ch_a, 1, 300, &[0x11; 32], &[0x21; 32]).unwrap();
+    let (_, sig_a3) = s1.sign_tracked_state(&ch_a, 3, 900, &[0x12; 32], &[0x22; 32]).unwrap();
+    s1.sign_tracked_state(&ch_b, 2, 1_000, &[0x13; 32], &[0x23; 32]).unwrap();
+    let (_, sig_b5) = s1.sign_tracked_state(&ch_b, 5, 2_500, &[0x14; 32], &[0x24; 32]).unwrap();
+    let (_, sig_c2) = s1.sign_tracked_state(&ch_c, 2, 400, &[0x15; 32], &[0x25; 32]).unwrap();
+    assert_eq!(s1.active_channel(), Some(ch_c));
+    assert_eq!(s1.checkpoints().len(), 3);
+
+    let blob = s1.snapshot_seal([5u8; 12], None, vec![], "three-channel snapshot".into()).unwrap();
+    let anchor = s1.latch_anchor().unwrap();
+    assert_eq!(anchor.checkpoint_seq, 3 + 5 + 2);
+    assert_eq!(anchor.checkpoint_cum_fee, 900 + 2_500 + 400);
+
+    // 1. Direct Rust `Session::restore_at_least` + `snapshot_open` preserves ALL 3 channels.
+    let mut s2 = Session::restore_at_least(&prf, epoch, &pk, &wrapped, anchor).unwrap();
+    let opened = s2.snapshot_open(&blob).unwrap();
+    assert_eq!(opened.active_channel, Some(ch_c));
+    assert_eq!(opened.checkpoints.len(), 3);
+    assert_eq!(s2.active_channel(), Some(ch_c));
+    assert_eq!(s2.channel_checkpoint(&ch_a).unwrap().seq, 3);
+    assert_eq!(s2.channel_checkpoint(&ch_a).unwrap().cum_fee, 900);
+    assert_eq!(s2.channel_checkpoint(&ch_a).unwrap().user_sig, sig_a3);
+    assert_eq!(s2.channel_checkpoint(&ch_b).unwrap().seq, 5);
+    assert_eq!(s2.channel_checkpoint(&ch_b).unwrap().cum_fee, 2_500);
+    assert_eq!(s2.channel_checkpoint(&ch_b).unwrap().user_sig, sig_b5);
+    assert_eq!(s2.channel_checkpoint(&ch_c).unwrap().seq, 2);
+    assert_eq!(s2.channel_checkpoint(&ch_c).unwrap().cum_fee, 400);
+    assert_eq!(s2.channel_checkpoint(&ch_c).unwrap().user_sig, sig_c2);
+
+    // Non-active channels `ch_a` and `ch_b` reject sequence rollback and fee regression!
+    assert!(s2.sign_tracked_state(&ch_a, 3, 1_000, &[0; 32], &[0; 32]).is_err());
+    assert!(s2.sign_tracked_state(&ch_a, 4, 899, &[0; 32], &[0; 32]).is_err());
+    assert!(s2.sign_tracked_state(&ch_b, 5, 3_000, &[0; 32], &[0; 32]).is_err());
+    assert!(s2.sign_tracked_state(&ch_b, 6, 2_499, &[0; 32], &[0; 32]).is_err());
+    assert!(s2.sign_tracked_state(&ch_c, 2, 500, &[0; 32], &[0; 32]).is_err());
+    assert!(s2.sign_tracked_state(&ch_a, 4, 950, &[0; 32], &[0; 32]).is_ok());
+    assert!(s2.sign_tracked_state(&ch_b, 6, 2_600, &[0; 32], &[0; 32]).is_ok());
+
+    // 2. WASM C-ABI `session_restore_anchored` + `snapshot_open` also restores all 3 channels and
+    //    blocks non-active channel rollback across `chan_sign_state`, `chan_sign_tracked`, and `chan_sign_loop`.
+    let anchor_bytes = anchor.encode();
+    assert_eq!(
+        call_wasm(
+            session_restore_anchored,
+            &pack(&[&prf, &epoch.to_le_bytes(), &pk, &wrapped, &anchor_bytes]),
+        )
+        .0,
+        0
+    );
+    assert_eq!(call_wasm(snapshot_open, &pack(&[&blob])).0, 0);
+
+    let sign_req = |ch: &[u8; 32], seq: u64, fee: u64| {
+        pack(&[ch, &seq.to_le_bytes(), &fee.to_le_bytes(), &[0xAA; 32], &[0xBB; 32]])
+    };
+    assert_eq!(call_wasm(chan_sign_state, &sign_req(&ch_a, 3, 950)).0, 1, "non-active ch_a seq=3 rollback must fail");
+    assert_eq!(call_wasm(chan_sign_tracked, &sign_req(&ch_a, 4, 899)).0, 1, "non-active ch_a fee regression must fail");
+    assert_eq!(call_wasm(chan_sign_loop, &pack(&[&ch_b, &5u32.to_le_bytes()])).0, 1, "non-active ch_b loop rollback must fail");
+    assert_eq!(call_wasm(chan_sign_state, &sign_req(&ch_b, 5, 3_000)).0, 1, "non-active ch_b seq=5 rollback must fail");
+    assert_eq!(call_wasm(chan_sign_tracked, &sign_req(&ch_a, 4, 950)).0, 0);
+    assert_eq!(call_wasm(chan_sign_tracked, &sign_req(&ch_b, 6, 2_600)).0, 0);
+    let _ = call_wasm(chan_clear, &[]);
+}
+
+#[test]
+fn fresh_wasm_reload_rejects_unanchored_restore_of_stale_revision_2_over_revision_5() {
+    let _guard = WASM_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _ = call_wasm(chan_clear, &[]);
+
+    // Pre-reload browser session seals snapshots up to revision = 5. Because this session runs in
+    // its own instance, the WASM module's static `SNAPSHOT_LATCHES` holds ZERO entry for `pk`,
+    // matching a fresh WebAssembly instantiation after a page reload!
+    let epoch = 23u64;
+    let prf = [0x83u8; 32];
+    let ch_primary = [0xF1u8; 32];
+    let ch_secondary = [0xF2u8; 32];
+
+    let mut pre_reload = Session::new(epoch, [0x77u8; 32]);
+    let pk = pre_reload.public();
+    let wrapped = pre_reload.open(&prf, [6u8; 12]);
+
+    pre_reload.sign_tracked_state(&ch_primary, 1, 500, &[1; 32], &[2; 32]).unwrap();
+    let blob_rev1 = pre_reload.snapshot_seal([10u8; 12], None, vec![], "rev1".into()).unwrap();
+
+    pre_reload.sign_tracked_state(&ch_secondary, 2, 1_200, &[3; 32], &[4; 32]).unwrap();
+    let blob_rev2 = pre_reload.snapshot_seal([11u8; 12], None, vec![], "rev2".into()).unwrap();
+
+    pre_reload.sign_tracked_state(&ch_primary, 3, 1_800, &[5; 32], &[6; 32]).unwrap();
+    let _blob_rev3 = pre_reload.snapshot_seal([12u8; 12], None, vec![], "rev3".into()).unwrap();
+
+    pre_reload.sign_tracked_state(&ch_secondary, 4, 2_400, &[7; 32], &[8; 32]).unwrap();
+    let _blob_rev4 = pre_reload.snapshot_seal([13u8; 12], None, vec![], "rev4".into()).unwrap();
+
+    pre_reload.sign_tracked_state(&ch_primary, 5, 3_500, &[9; 32], &[10; 32]).unwrap();
+    let blob_rev5 = pre_reload.snapshot_seal([14u8; 12], None, vec![], "rev5".into()).unwrap();
+    let anchor_rev5 = pre_reload.latch_anchor().expect("rev 5 anchor");
+    assert_eq!(anchor_rev5.revision, 5);
+    drop(pre_reload);
+
+    // 1. Fresh WASM reload: unanchored `session_restore` MUST NOT silently fall back to an
+    //    unanchored session when `SNAPSHOT_LATCHES` is empty!
+    let (rc_unanchored, why_unanchored) =
+        call_wasm(session_restore, &pack(&[&prf, &epoch.to_le_bytes(), &pk, &wrapped]));
+    assert_eq!(rc_unanchored, 1, "unanchored session_restore after reload must fail closed");
+    let why_str = String::from_utf8_lossy(&why_unanchored);
+    assert!(why_str.contains("session_restore_anchored"), "{why_str}");
+
+    // 2. Direct Rust `Session::restore_genesis` MUST ALSO refuse opening `revision = 2` (even if
+    //    `revision = 1` is opened first)!
+    let mut genesis = Session::restore_genesis(&prf, epoch, &pk, &wrapped).unwrap();
+    let err_direct_rev2 = genesis.snapshot_open(&blob_rev2).unwrap_err();
+    assert!(err_direct_rev2.contains("unanchored genesis restore refuses"), "{err_direct_rev2}");
+    genesis.snapshot_open(&blob_rev1).unwrap();
+    let err_step_rev2 = genesis.snapshot_open(&blob_rev2).unwrap_err();
+    assert!(err_step_rev2.contains("unanchored genesis restore refuses"), "{err_step_rev2}");
+
+    // 3. Forged lower-epoch anchor (`epoch - 1`) cannot bypass `session_restore_anchored` either!
+    let fake_prev_epoch_anchor = SnapshotLatchAnchor {
+        epoch: epoch - 1,
+        revision: 1,
+        checkpoint_seq: 0,
+        checkpoint_cum_fee: 0,
+        tag: [0xAB; 32],
+    }
+    .encode();
+    assert_eq!(
+        call_wasm(
+            session_restore_anchored,
+            &pack(&[&prf, &epoch.to_le_bytes(), &pk, &wrapped, &fake_prev_epoch_anchor]),
+        )
+        .0,
+        1,
+        "mismatched-epoch anchor must be rejected"
+    );
+
+    // 4. `session_restore_anchored` with `anchor_rev5` succeeds, rejects stale `blob_rev2`, and
+    //    accepts `blob_rev5` with both channels' high-water checkpoints intact!
+    let anchor_rev5_bytes = anchor_rev5.encode();
+    assert_eq!(
+        call_wasm(
+            session_restore_anchored,
+            &pack(&[&prf, &epoch.to_le_bytes(), &pk, &wrapped, &anchor_rev5_bytes]),
+        )
+        .0,
+        0
+    );
+    let (rc_stale, why_stale) = call_wasm(snapshot_open, &pack(&[&blob_rev2]));
+    assert_eq!(rc_stale, 1, "stale rev 2 must be rejected under rev 5 anchor");
+    assert!(
+        String::from_utf8_lossy(&why_stale).contains("stale DRGSNAP1 snapshot revision 2"),
+        "{}",
+        String::from_utf8_lossy(&why_stale)
+    );
+    assert_eq!(call_wasm(snapshot_open, &pack(&[&blob_rev5])).0, 0, "genuine rev 5 must open");
+
+    let sign_req = |ch: &[u8; 32], seq: u64, fee: u64| {
+        pack(&[ch, &seq.to_le_bytes(), &fee.to_le_bytes(), &[0xAA; 32], &[0xBB; 32]])
+    };
+    assert_eq!(call_wasm(chan_sign_state, &sign_req(&ch_primary, 5, 4_000)).0, 1);
+    assert_eq!(call_wasm(chan_sign_state, &sign_req(&ch_secondary, 4, 3_000)).0, 1);
+    assert_eq!(call_wasm(chan_sign_tracked, &sign_req(&ch_secondary, 5, 2_500)).0, 0);
+    assert_eq!(call_wasm(chan_sign_tracked, &sign_req(&ch_primary, 6, 3_600)).0, 0);
     let _ = call_wasm(chan_clear, &[]);
 }
 

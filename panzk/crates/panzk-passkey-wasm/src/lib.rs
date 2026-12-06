@@ -55,8 +55,8 @@ use panzk_passkey::statement::{Assertion, COSE_CONSTANTS, COSE_KEY_LEN, COSE_X, 
 use panzk_passkey::zk_passkey::{PasskeyProfile, ZkPasskeySystem, ZkSpinePasskeyProof};
 
 use crate::chan::{
-    KV_ENTRY_ENCODED_LEN, KvPrefixEntry, SNAPSHOT_LATCH_ANCHOR_LEN, SnapshotLatchAnchor,
-    SteeringVector,
+    CHECKPOINT_ENCODED_LEN, KV_ENTRY_ENCODED_LEN, KvPrefixEntry, SNAPSHOT_LATCH_ANCHOR_LEN,
+    SnapshotLatchAnchor, SteeringVector,
 };
 
 /// Where the program's memory starts in every statement this module builds.
@@ -416,21 +416,21 @@ pub fn verify(req: &[u8]) -> Result<Result<(), String>, String> {
 // ---------------------------------------------------------------------------------------------
 
 static SESSION: Mutex<Option<chan::Session>> = Mutex::new(None);
-/// Module-level monotonic `DRGSNAP1` high-water latch keyed by `(pk_chan, epoch)` so clearing and
-/// restoring a session inside the same WASM instance can never forget a committed anchor.
-static SNAPSHOT_LATCHES: Mutex<BTreeMap<([u8; 32], u64), SnapshotLatchAnchor>> =
+/// Module-level monotonic `DRGSNAP1` high-water latch keyed by `pk_chan` so clearing and
+/// restoring a session inside the same WASM instance can never forget a committed anchor or roll
+/// back to an earlier epoch.
+static SNAPSHOT_LATCHES: Mutex<BTreeMap<[u8; 32], SnapshotLatchAnchor>> =
     Mutex::new(BTreeMap::new());
 
-fn record_module_latch(pk_chan: [u8; 32], epoch: u64, anchor: SnapshotLatchAnchor) {
+fn record_module_latch(pk_chan: [u8; 32], anchor: SnapshotLatchAnchor) {
     let mut map = SNAPSHOT_LATCHES.lock().expect("snapshot latches");
-    let key = (pk_chan, epoch);
-    if map.get(&key).is_none_or(|cur| anchor.water_mark() > cur.water_mark()) {
-        map.insert(key, anchor);
+    if map.get(&pk_chan).is_none_or(|cur| anchor.water_mark() > cur.water_mark()) {
+        map.insert(pk_chan, anchor);
     }
 }
 
-fn lookup_module_latch(pk_chan: [u8; 32], epoch: u64) -> Option<SnapshotLatchAnchor> {
-    SNAPSHOT_LATCHES.lock().expect("snapshot latches").get(&(pk_chan, epoch)).copied()
+fn lookup_module_latch(pk_chan: [u8; 32]) -> Option<SnapshotLatchAnchor> {
+    SNAPSHOT_LATCHES.lock().expect("snapshot latches").get(&pk_chan).copied()
 }
 
 fn session<T>(f: impl FnOnce(&mut chan::Session) -> Result<(i32, Vec<u8>), String>) -> Result<(i32, Vec<u8>), String>
@@ -526,9 +526,11 @@ pub unsafe extern "C" fn session_open(ptr: *const u8, len: usize) -> i32 {
     })
 }
 
-/// `prf (32)`, `epoch (8, LE)`, `pk_chan (32)`, `wrapped`: reopen a wrapped channel key
-/// (automatically re-arming any committed module-level `DRGSNAP1` high-water latch for
-/// `(pk_chan, epoch)`); answers `pk_chan`, or `1` when authentication or latch checks fail.
+/// `prf (32)`, `epoch (8, LE)`, `pk_chan (32)`, `wrapped`: reopen a wrapped channel key strictly
+/// against an already-committed in-memory module `DRGSNAP1` high-water latch for `pk_chan`.
+/// Fails closed (`1`) if the module holds no committed latch (e.g. after a fresh WASM
+/// instantiation / page reload); cross-reload callers MUST pass their persisted `64`-byte
+/// [`SnapshotLatchAnchor`] to [`session_restore_anchored`].
 ///
 /// # Safety
 /// `ptr..ptr + len` must be readable linear memory.
@@ -543,12 +545,14 @@ pub unsafe extern "C" fn session_restore(ptr: *const u8, len: usize) -> i32 {
         let pk = f.array::<32>("pk_chan")?;
         let wrapped = f.next()?;
         f.finish()?;
-        let restored = match lookup_module_latch(pk, epoch) {
-            Some(anchor) => chan::Session::restore_at_least(&prf, epoch, &pk, wrapped, anchor),
-            None => chan::Session::restore(&prf, epoch, &pk, wrapped)
-                .ok_or_else(|| "the wrapped channel key does not authenticate".to_string()),
+        let Some(anchor) = lookup_module_latch(pk) else {
+            return Ok((
+                1,
+                b"no in-memory DRGSNAP1 latch anchor for session after reload; call session_restore_anchored with persisted 64-byte SnapshotLatchAnchor"
+                    .to_vec(),
+            ));
         };
-        Ok(match restored {
+        Ok(match chan::Session::restore_at_least(&prf, epoch, &pk, wrapped, anchor) {
             Ok(s) => {
                 *SESSION.lock().expect("session") = Some(s);
                 (0, pk.to_vec())
@@ -561,7 +565,7 @@ pub unsafe extern "C" fn session_restore(ptr: *const u8, len: usize) -> i32 {
 /// `prf (32)`, `epoch (8, LE)`, `pk_chan (32)`, `wrapped`, `min_anchor (64)`: reopen a wrapped
 /// channel key pinned to an externally persisted `64`-byte [`SnapshotLatchAnchor`] (merged
 /// monotonically with any module-level latch), refusing stale or equivocating snapshots even on
-/// the very first [`snapshot_open`].
+/// the very first [`snapshot_open`]. Requires a same-epoch `min_anchor` (`min_anchor.epoch == epoch`).
 ///
 /// # Safety
 /// `ptr..ptr + len` must be readable linear memory.
@@ -579,17 +583,27 @@ pub unsafe extern "C" fn session_restore_anchored(ptr: *const u8, len: usize) ->
         f.finish()?;
         let min_anchor = SnapshotLatchAnchor::decode(&anchor_bytes)
             .ok_or("malformed SnapshotLatchAnchor")?;
+        if min_anchor.epoch != epoch {
+            return Ok((
+                1,
+                format!(
+                    "DRGSNAP1 anchor epoch {} does not match session epoch {}",
+                    min_anchor.epoch, epoch
+                )
+                .into_bytes(),
+            ));
+        }
         let mut restored = match chan::Session::restore_at_least(&prf, epoch, &pk, wrapped, min_anchor) {
             Ok(s) => s,
             Err(why) => return Ok((1, why.into_bytes())),
         };
-        if let Some(mod_anchor) = lookup_module_latch(pk, epoch) {
+        if let Some(mod_anchor) = lookup_module_latch(pk) {
             if let Err(why) = restored.enforce_latch_anchor(mod_anchor) {
                 return Ok((1, why.into_bytes()));
             }
         }
         if let Some(effective) = restored.latch_anchor() {
-            record_module_latch(pk, epoch, effective);
+            record_module_latch(pk, effective);
         }
         *SESSION.lock().expect("session") = Some(restored);
         Ok((0, pk.to_vec()))
@@ -762,7 +776,7 @@ pub unsafe extern "C" fn snapshot_seal(ptr: *const u8, len: usize) -> i32 {
         session::<()>(|s| match s.snapshot_seal(nonce, steering, kv_entries, note) {
             Ok(blob) => {
                 if let Some(anchor) = s.latch_anchor() {
-                    record_module_latch(s.public(), s.epoch, anchor);
+                    record_module_latch(s.public(), anchor);
                 }
                 Ok((0, blob))
             }
@@ -790,10 +804,11 @@ pub unsafe extern "C" fn snapshot_latch_anchor(ptr: *const u8, len: usize) -> i3
 
 /// Open, authenticate, and restore a `DRGSNAP1` snapshot blob into the active session.
 /// `blob`: answers `0` with packed fields `epoch (8, LE)`, `revision (8, LE)`,
-/// `checkpoint (176 or empty)`, `has_steering (1)`, `layer_idx (2, LE)`, `scale_milli (4, LE,
-/// signed)`, `label`, `coords_q7 (2 × n, LE i16)`, `kv_packed (76 × n)`, `note`, or `1` with a
-/// UTF-8 reason when authentication, the checkpoint signature under `pk_chan`, the epoch, or the
-/// monotonic high-water rollback latch fails.
+/// `checkpoint (176 or empty, active channel)`, `has_steering (1)`, `layer_idx (2, LE)`,
+/// `scale_milli (4, LE, signed)`, `label`, `coords_q7 (2 × n, LE i16)`, `kv_packed (76 × n)`,
+/// `note`, `checkpoints_packed (176 × m, all channels)`, or `1` with a UTF-8 reason when
+/// authentication, any checkpoint signature under `pk_chan`, the epoch, or the monotonic
+/// high-water rollback latch fails.
 ///
 /// # Safety
 /// `ptr..ptr + len` must be readable linear memory.
@@ -808,11 +823,15 @@ pub unsafe extern "C" fn snapshot_open(ptr: *const u8, len: usize) -> i32 {
         session::<()>(|s| match s.snapshot_open(blob) {
             Ok(snap) => {
                 if let Some(anchor) = s.latch_anchor() {
-                    record_module_latch(s.public(), s.epoch, anchor);
+                    record_module_latch(s.public(), anchor);
                 }
                 let epoch_b = snap.epoch.to_le_bytes();
                 let rev_b = snap.revision.to_le_bytes();
-                let cp_b = snap.checkpoint.map(|c| c.encode().to_vec()).unwrap_or_default();
+                let cp_b = snap.checkpoint().map(|c| c.encode().to_vec()).unwrap_or_default();
+                let mut all_cp_b = Vec::with_capacity(snap.checkpoints.len() * CHECKPOINT_ENCODED_LEN);
+                for cp in snap.checkpoints.values() {
+                    all_cp_b.extend_from_slice(&cp.encode());
+                }
                 let (has_st, layer_b, scale_b, label_b, coords_b) = match snap.steering {
                     None => ([0u8], 0u16.to_le_bytes(), 0i32.to_le_bytes(), Vec::new(), Vec::new()),
                     Some(st) => {
@@ -838,6 +857,7 @@ pub unsafe extern "C" fn snapshot_open(ptr: *const u8, len: usize) -> i32 {
                     &coords_b,
                     &kv_b,
                     snap.note.as_bytes(),
+                    &all_cp_b,
                 ]);
                 Ok((0, out))
             }
