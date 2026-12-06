@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
+use dregg_id::ed448::Ed448SigningKey;
 use ed25519_dalek::SigningKey;
 use rand_core::{OsRng, RngCore};
 use solana_address::Address;
@@ -15,9 +16,10 @@ use solana_signer::Signer;
 
 use crate::binwire::{encode_cosigned_bin, QueryBinReq};
 use crate::bonsai_engine::{
-    cosine_f32, generate_greedy, BonsaiGgufModel, BonsaiRunConfig, ClearFp32Backend,
-    GrieflessBonsaiBackend, InProcessStreamReinsPireBackend, StreamDisputeConfig,
-    TcpDarkPouwStreamWorker, TcpDarkPouwWorkerBackend,
+    cosine_f32, dpw_worker_pubkey_from_env, generate_greedy, parse_dpw_worker_pubkey_hex,
+    BonsaiGgufModel, BonsaiRunConfig, ClearFp32Backend, GrieflessBonsaiBackend,
+    InProcessStreamReinsPireBackend, PendingWorkerEd448Evidence, StreamDisputeConfig,
+    TcpDarkPouwStreamWorker, TcpDarkPouwWorkerBackend, WorkerEd448AuthConfig,
 };
 use crate::chain::load_keypair_file;
 use crate::channel::{hex_decode_fixed, hex_encode, KeygateSigner, LocalSigner, StateSigner, UserChannel};
@@ -31,8 +33,6 @@ use crate::http_node::{HttpWorkerClient, SettleChannelRequest, STREAM_CRS};
 use crate::inference::{ModelSketchBundle, SecurityTier};
 use crate::passkey::{PasskeyPin, PinnedPasskey};
 #[cfg(feature = "insecure-synthetic-pki")]
-use dregg_id::ed448::Ed448SigningKey;
-#[cfg(feature = "insecure-synthetic-pki")]
 use crate::quorum_net::{own_binary_sha384, PkiEvidenceSource, ShardConfig, ShardOperator, ShardServer};
 use crate::quorum_net::{QuorumClient, QuorumPins, ShardEndpoint};
 use crate::stream_failover::FailoverConfig;
@@ -40,8 +40,8 @@ use tee_verify_core::{root_certificate, TrustAnchors, VerifyTime};
 
 pub const USAGE: &str = r#"
 CONFIDENTIAL TERNARY BONSAI 2.5 (PRIMARY ARCHITECTURE, PTQ1_0 GGUF, ChunkBuf W=32 GDN + GQA + blk.64 MTP):
-  bonsai-infer           --gguf FILE --worker HOST:PORT --worker-pubkey HEX
-                         [--standby-worker HOST:PORT --standby-worker-pubkey HEX]...
+  bonsai-infer           --gguf FILE --worker HOST:PORT --worker-pubkey HEX114
+                         [--standby-worker HOST:PORT --standby-worker-pubkey HEX114]...
                          [--failover-deadline-ms N] [--failover-hedge-ms N]
                          [--pin-manifest-root HEX] [--tokens ID1,ID2,...] [--max-new 8]
                          [--security 80|128] [--chunk-w 8|16|32] [--act-bits 8|10]
@@ -50,13 +50,13 @@ CONFIDENTIAL TERNARY BONSAI 2.5 (PRIMARY ARCHITECTURE, PTQ1_0 GGUF, ChunkBuf W=3
                           [--fee N] [--dispute-evidence-out FILE]]
                          [--in-process-dev]
                          Run end-to-end confidential StreamReinsPIRe Bonsai 2.5 inference over DPW1 TCP
-                         to a pinned remote worker (requires --worker + --worker-pubkey by default;
-                         pass --in-process-dev explicitly for local in-process development). Repeat
-                         --standby-worker + --standby-worker-pubkey to enable GrieflessStreamWorkerPool
-                         failover across warm standbys with automatic Dispute58 slashing outbox. Pass
-                         --dispute-keypair to sign DRGCHN/QAUTH/v1 authorizations, verify
-                         DRGCHN/SRCPT/v1 StreamReceipts, and export Dispute58 evidence JSON on any
-                         pre-decrypt sketch rejection.
+                         to a pinned remote Ed448 worker (requires --worker + 114-hex --worker-pubkey or
+                         DPW_WORKER_PUBKEY by default; pass --in-process-dev explicitly for local
+                         in-process development). Repeat --standby-worker + --standby-worker-pubkey to
+                         enable GrieflessStreamWorkerPool failover across warm standbys with automatic
+                         slashing outbox. Pass --dispute-keypair to sign Ed448 DRGCHN/QAUTH/v1
+                         authorizations (291 B), verify Ed448 DRGCHN/SRCPT/v1 WorkerStreamReceipts
+                         (371 B), and export evidence JSON on any pre-decrypt sketch rejection.
   bonsai-reference       --gguf FILE [--tokens ID1,ID2,...] [--max-new 8]
                          Run cleartext exact FP32 Bonsai 2.5 reference inference directly on a PTQ1_0 GGUF.
 
@@ -143,6 +143,30 @@ fn address(s: &str) -> Result<Address, String> {
 fn signing_key(path: &str) -> Result<SigningKey, String> {
     let kp = load_keypair_file(path.as_ref()).map_err(|e| e.to_string())?;
     Ok(SigningKey::from_bytes(&kp.to_bytes()[..32].try_into().expect("32")))
+}
+
+fn ed448_signing_key(path: &std::path::Path) -> Result<Ed448SigningKey, String> {
+    let raw = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if raw.len() == 57 {
+        let seed: [u8; 57] = raw.try_into().expect("57");
+        return Ok(Ed448SigningKey::from_seed(seed));
+    }
+    if let Ok(s) = std::str::from_utf8(&raw) {
+        let trimmed = s.trim();
+        if let Ok(seed) = hex_decode_fixed::<57>(trimmed) {
+            return Ok(Ed448SigningKey::from_seed(seed));
+        }
+        if let Ok(bytes) = serde_json::from_str::<Vec<u8>>(trimmed) {
+            if bytes.len() == 57 || bytes.len() == 114 {
+                let seed: [u8; 57] = bytes[..57].try_into().expect("57");
+                return Ok(Ed448SigningKey::from_seed(seed));
+            }
+        }
+    }
+    Err(format!(
+        "{}: expected 57-byte Ed448 seed (57 raw bytes, 114 hex chars, or 57/114-byte JSON array)",
+        path.display()
+    ))
 }
 
 #[derive(Default)]
@@ -276,14 +300,14 @@ struct BonsaiInferCliOpts {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StandbyWorkerEndpoint {
     addr: String,
-    worker_pubkey: [u8; 32],
+    worker_pubkey: [u8; 57],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum BonsaiInferMode {
     RemoteWorker {
         addr: String,
-        worker_pubkey: [u8; 32],
+        worker_pubkey: [u8; 57],
         standbys: Vec<StandbyWorkerEndpoint>,
         failover_deadline_ms: u64,
         failover_hedge_ms: Option<u64>,
@@ -298,9 +322,9 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
     let mut max_new = 8usize;
     let mut run_cfg = BonsaiRunConfig::default();
     let mut worker_addr: Option<String> = None;
-    let mut worker_pk: Option<[u8; 32]> = None;
+    let mut worker_pk: Option<[u8; 57]> = None;
     let mut standby_addrs: Vec<String> = Vec::new();
-    let mut standby_pks: Vec<[u8; 32]> = Vec::new();
+    let mut standby_pks: Vec<[u8; 57]> = Vec::new();
     let mut failover_deadline_ms: Option<u64> = None;
     let mut failover_hedge_ms: Option<u64> = None;
     let mut manifest_root: Option<[u8; 32]> = None;
@@ -327,11 +351,11 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
             "--stream-lm-head" => run_cfg.stream_lm_head = true,
             "--worker" | "--worker-tcp" => worker_addr = Some(args.value(&f)?),
             "--worker-pubkey" | "--pin-worker-pubkey" => {
-                worker_pk = Some(hex_decode_fixed::<32>(&args.value(&f)?)?);
+                worker_pk = Some(parse_dpw_worker_pubkey_hex(&args.value(&f)?).map_err(|e| e.to_string())?);
             }
             "--standby-worker" => standby_addrs.push(args.value(&f)?),
             "--standby-worker-pubkey" => {
-                standby_pks.push(hex_decode_fixed::<32>(&args.value(&f)?)?);
+                standby_pks.push(parse_dpw_worker_pubkey_hex(&args.value(&f)?).map_err(|e| e.to_string())?);
             }
             "--failover-deadline-ms" => failover_deadline_ms = Some(args.parsed(&f)?),
             "--failover-hedge-ms" => failover_hedge_ms = Some(args.parsed(&f)?),
@@ -402,11 +426,17 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
         BonsaiInferMode::InProcessDev
     } else {
         let addr = worker_addr.ok_or_else(|| {
-            "bonsai-infer requires --worker HOST:PORT and --worker-pubkey HEX for confidential outsourcing (or pass --in-process-dev explicitly for local development)"
+            "bonsai-infer requires --worker HOST:PORT and --worker-pubkey HEX114 for confidential outsourcing (or pass --in-process-dev explicitly for local development)"
         })?;
-        let worker_pubkey = worker_pk.ok_or_else(|| {
-            "bonsai-infer requires --worker-pubkey HEX to pin the remote worker's Ed25519 identity"
-        })?;
+        let worker_pubkey = match worker_pk {
+            Some(pk) => pk,
+            None => dpw_worker_pubkey_from_env()
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| {
+                    "bonsai-infer requires --worker-pubkey HEX114 (or DPW_WORKER_PUBKEY=HEX114) to pin the remote worker's 57-byte Ed448 identity"
+                        .to_string()
+                })?,
+        };
         let standbys = standby_addrs
             .into_iter()
             .zip(standby_pks)
@@ -442,6 +472,15 @@ fn export_pending_dispute_evidence(
     std::fs::write(path, json).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+fn export_pending_worker_ed448_evidence(
+    path: &std::path::Path,
+    pending: &[PendingWorkerEd448Evidence],
+) -> Result<(), String> {
+    let summaries: Vec<_> = pending.iter().map(|e| e.to_summary()).collect();
+    let json = serde_json::to_vec_pretty(&summaries).map_err(|e| e.to_string())?;
+    std::fs::write(path, json).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 fn bonsai_infer(args: Flags) -> Result<(), String> {
     let opts = parse_bonsai_infer_args(args)?;
     let model = BonsaiGgufModel::load(&opts.gguf, true).map_err(|e| e.to_string())?;
@@ -450,24 +489,6 @@ fn bonsai_infer(args: Flags) -> Result<(), String> {
         None
     } else {
         Some((ScaleQuantMode::ColMaxNorm7, opts.run_cfg.act_bits))
-    };
-    let dispute_cfg = match &opts.dispute {
-        Some(d) => {
-            let client_sk = signing_key(&d.keypair_path.to_string_lossy())?;
-            Some((
-                StreamDisputeConfig {
-                    channel: d.channel,
-                    model_id: d.model_id,
-                    fee_per_query: d.fee,
-                    client_sk,
-                    current_slot: d.min_slot,
-                    max_slot_skew: 64,
-                    retain_honest_evidence: false,
-                },
-                d.evidence_out.clone(),
-            ))
-        }
-        None => None,
     };
 
     let mut failover_summary: Option<(u64, usize, u64, u64)> = None;
@@ -480,6 +501,24 @@ fn bonsai_infer(args: Flags) -> Result<(), String> {
             failover_hedge_ms,
             manifest_root,
         } => {
+            let worker_auth_cfg = match &opts.dispute {
+                Some(d) => {
+                    let client_sk = ed448_signing_key(&d.keypair_path)?;
+                    Some((
+                        WorkerEd448AuthConfig {
+                            channel: d.channel,
+                            model_id: d.model_id,
+                            fee_per_query: d.fee,
+                            client_sk,
+                            current_slot: d.min_slot,
+                            max_slot_skew: 64,
+                            retain_honest_evidence: false,
+                        },
+                        d.evidence_out.clone(),
+                    ))
+                }
+                None => None,
+            };
             if standbys.is_empty() {
                 let mut backend = TcpDarkPouwWorkerBackend::connect_pinned(
                     &addr,
@@ -488,23 +527,23 @@ fn bonsai_infer(args: Flags) -> Result<(), String> {
                     manifest_root,
                 )
                 .map_err(|e| e.to_string())?;
-                let evidence_out = if let Some((dcfg, ev_out)) = dispute_cfg {
-                    backend.enable_dispute58_receipts(dcfg);
+                let evidence_out = if let Some((wcfg, ev_out)) = worker_auth_cfg {
+                    backend.enable_worker_ed448_receipts(wcfg);
                     ev_out
                 } else {
                     None
                 };
                 let trunk = model.trunk_weights();
-                if let Some(rec) = backend.dispute_recorder_mut() {
+                if let Some(rec) = backend.worker_auth_recorder_mut() {
                     rec.register_model_weights(&trunk);
                 }
                 backend.prepare_all_parallel(&trunk).map_err(|e| e.to_string())?;
                 match generate_greedy(&model, &mut backend, &prompt, opts.max_new, &opts.run_cfg, false, local_lm) {
                     Ok(res) => res,
                     Err(err) => {
-                        if let (Some(path), Some(rec)) = (evidence_out.as_deref(), backend.dispute_recorder()) {
+                        if let (Some(path), Some(rec)) = (evidence_out.as_deref(), backend.worker_auth_recorder()) {
                             if !rec.pending_disputes().is_empty() {
-                                export_pending_dispute_evidence(path, rec.pending_disputes())?;
+                                export_pending_worker_ed448_evidence(path, rec.pending_disputes())?;
                             }
                         }
                         return Err(err.to_string());
@@ -537,20 +576,20 @@ fn bonsai_infer(args: Flags) -> Result<(), String> {
                     );
                 }
                 let (client_sk, channel, model_id, slot, fee, max_skew, evidence_out) =
-                    match dispute_cfg {
-                        Some((dcfg, ev_out)) => (
-                            dcfg.client_sk,
-                            dcfg.channel,
-                            dcfg.model_id,
-                            dcfg.current_slot,
-                            dcfg.fee_per_query,
-                            dcfg.max_slot_skew,
+                    match worker_auth_cfg {
+                        Some((wcfg, ev_out)) => (
+                            wcfg.client_sk,
+                            wcfg.channel,
+                            wcfg.model_id,
+                            wcfg.current_slot,
+                            wcfg.fee_per_query,
+                            wcfg.max_slot_skew,
                             ev_out,
                         ),
                         None => {
-                            let mut seed = [0u8; 32];
+                            let mut seed = [0u8; 57];
                             OsRng.fill_bytes(&mut seed);
-                            (SigningKey::from_bytes(&seed), [0u8; 32], 1, 0, 0, 64, None)
+                            (Ed448SigningKey::from_seed(seed), [0u8; 32], 1, 0, 0, 64, None)
                         }
                     };
                 let failover_cfg = FailoverConfig {
@@ -589,9 +628,9 @@ fn bonsai_infer(args: Flags) -> Result<(), String> {
                         let pending: Vec<_> = backend
                             .outbox()
                             .iter()
-                            .map(|ev| backend.slash_evidence_to_pending(ev, None))
+                            .map(|ev| backend.slash_evidence_to_worker_ed448_pending(ev, None))
                             .collect();
-                        export_pending_dispute_evidence(path, &pending)?;
+                        export_pending_worker_ed448_evidence(path, &pending)?;
                     }
                 }
                 let fst = backend.failover_stats();
@@ -605,6 +644,24 @@ fn bonsai_infer(args: Flags) -> Result<(), String> {
             }
         }
         BonsaiInferMode::InProcessDev => {
+            let dispute_cfg = match &opts.dispute {
+                Some(d) => {
+                    let client_sk = signing_key(&d.keypair_path.to_string_lossy())?;
+                    Some((
+                        StreamDisputeConfig {
+                            channel: d.channel,
+                            model_id: d.model_id,
+                            fee_per_query: d.fee,
+                            client_sk,
+                            current_slot: d.min_slot,
+                            max_slot_skew: 64,
+                            retain_honest_evidence: false,
+                        },
+                        d.evidence_out.clone(),
+                    ))
+                }
+                None => None,
+            };
             let mut backend = InProcessStreamReinsPireBackend::new(opts.run_cfg.clone());
             let evidence_out = if let Some((dcfg, ev_out)) = dispute_cfg {
                 let dev_worker_sk = SigningKey::from_bytes(&[0xD5; 32]);
@@ -1093,15 +1150,39 @@ mod tests {
 
     #[test]
     fn bonsai_infer_requires_pinned_worker_by_default_and_gates_in_process_dev() {
-        let pk_hex = "11".repeat(32);
+        let pk_expected = Ed448SigningKey::from_seed([0x11u8; 57]).verifying_key().0;
+        let pk_hex = hex_encode(&pk_expected);
+        assert_eq!(pk_hex.len(), 114);
 
         // Default invocation without --worker or --in-process-dev MUST fail (never silently run local!).
         assert!(parse_bonsai_infer_args(flags(&["--gguf", "m.gguf"])).is_err());
 
         // Remote worker without --worker-pubkey MUST fail (pinning is mandatory!).
-        assert!(
-            parse_bonsai_infer_args(flags(&["--gguf", "m.gguf", "--worker", "127.0.0.1:9100"])).is_err()
-        );
+        if std::env::var_os("DPW_WORKER_PUBKEY").is_none() {
+            assert!(
+                parse_bonsai_infer_args(flags(&["--gguf", "m.gguf", "--worker", "127.0.0.1:9100"])).is_err()
+            );
+        }
+
+        // Legacy 64-hex Ed25519 pubkey or non-canonical 114-hex Ed448 bytes MUST fail closed!
+        assert!(parse_bonsai_infer_args(flags(&[
+            "--gguf",
+            "m.gguf",
+            "--worker",
+            "127.0.0.1:9100",
+            "--worker-pubkey",
+            &"11".repeat(32),
+        ]))
+        .is_err());
+        assert!(parse_bonsai_infer_args(flags(&[
+            "--gguf",
+            "m.gguf",
+            "--worker",
+            "127.0.0.1:9100",
+            "--worker-pubkey",
+            &"11".repeat(57),
+        ]))
+        .is_err());
 
         // Combining --in-process-dev with --worker MUST fail.
         assert!(parse_bonsai_infer_args(flags(&[
@@ -1120,7 +1201,7 @@ mod tests {
             parse_bonsai_infer_args(flags(&["--gguf", "m.gguf", "--in-process-dev", "--chunk-w", "0"])).is_err()
         );
 
-        // Valid remote worker + pinned pubkey succeeds.
+        // Valid remote worker + pinned 57-byte Ed448 pubkey succeeds.
         let remote = parse_bonsai_infer_args(flags(&[
             "--gguf",
             "m.gguf",
@@ -1129,12 +1210,12 @@ mod tests {
             "--worker-pubkey",
             &pk_hex,
         ]))
-        .expect("remote worker with pinned pubkey");
+        .expect("remote worker with pinned Ed448 pubkey");
         assert_eq!(
             remote.mode,
             BonsaiInferMode::RemoteWorker {
                 addr: "127.0.0.1:9100".into(),
-                worker_pubkey: [0x11u8; 32],
+                worker_pubkey: pk_expected,
                 standbys: Vec::new(),
                 failover_deadline_ms: 30_000,
                 failover_hedge_ms: None,
@@ -1143,8 +1224,10 @@ mod tests {
         );
 
         // Repeatable --standby-worker + --standby-worker-pubkey pairs parse cleanly.
-        let sb1_hex = "22".repeat(32);
-        let sb2_hex = "33".repeat(32);
+        let sb1_pk = Ed448SigningKey::from_seed([0x22u8; 57]).verifying_key().0;
+        let sb2_pk = Ed448SigningKey::from_seed([0x33u8; 57]).verifying_key().0;
+        let sb1_hex = hex_encode(&sb1_pk);
+        let sb2_hex = hex_encode(&sb2_pk);
         let pooled = parse_bonsai_infer_args(flags(&[
             "--gguf",
             "m.gguf",
@@ -1170,15 +1253,15 @@ mod tests {
             pooled.mode,
             BonsaiInferMode::RemoteWorker {
                 addr: "127.0.0.1:9100".into(),
-                worker_pubkey: [0x11u8; 32],
+                worker_pubkey: pk_expected,
                 standbys: vec![
                     StandbyWorkerEndpoint {
                         addr: "127.0.0.1:9101".into(),
-                        worker_pubkey: [0x22u8; 32],
+                        worker_pubkey: sb1_pk,
                     },
                     StandbyWorkerEndpoint {
                         addr: "127.0.0.1:9102".into(),
-                        worker_pubkey: [0x33u8; 32],
+                        worker_pubkey: sb2_pk,
                     },
                 ],
                 failover_deadline_ms: 15_000,
