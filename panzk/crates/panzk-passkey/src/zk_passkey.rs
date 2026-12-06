@@ -220,13 +220,7 @@ impl RoundOracle for LinearProdOracle {
         let (mut c0, mut c1, mut c2) = (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO);
         match &self.phase {
             LinearPhase::Dense { w, m } => {
-                for (wp, mp) in w.chunks_exact(2).zip(m.chunks_exact(2)) {
-                    let (w0, w1) = (wp[0], wp[1]);
-                    let (m0, m1) = (mp[0], mp[1]);
-                    c0 ^= w0 * m0;
-                    c1 ^= w1 * m1;
-                    c2 ^= (w0 ^ w1) * (m0 ^ m1);
-                }
+                [c0, c1, c2] = dsig_field::sumcheck::pair_products(w, m);
             }
             LinearPhase::Sparse(w) => {
                 let mut i = 0;
@@ -250,8 +244,8 @@ impl RoundOracle for LinearProdOracle {
     fn bind(&mut self, r: BinExt) {
         match &mut self.phase {
             LinearPhase::Dense { w, m } => {
-                *w = w.chunks_exact(2).map(|p| p[0] ^ r * (p[0] ^ p[1])).collect();
-                *m = m.chunks_exact(2).map(|p| p[0] ^ r * (p[0] ^ p[1])).collect();
+                *w = dsig_field::poly::fold(w, r);
+                *m = dsig_field::poly::fold(m, r);
             }
             LinearPhase::Sparse(w) => {
                 let mut out: Vec<(usize, BinExt)> = Vec::with_capacity(w.len());

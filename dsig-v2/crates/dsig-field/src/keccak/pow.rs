@@ -8,10 +8,10 @@
 //! [`pow_scan`] runs `WIDTH` nonces in lockstep in SIMD registers (8 under AVX-512F, 4 under AVX2)
 //! with no transposition: every lane but lane 4 (the nonce) is shared. Theta, rho and pi are
 //! `GF(2)`-linear, so the first round's linear layer is computed once for the shared lanes and the
-//! nonce adds eleven rotated copies of itself ([`NONCE_TERMS`]); the last round computes lane 0
+//! nonce adds eleven rotated copies of itself (`NONCE_TERMS`); the last round computes lane 0
 //! only. Other targets permute [`pow_state`]s through [`keccak_p12_batch`].
 
-use super::{DOMAIN_IDEAL_ORACLE, PI_SRC, RC, RHO, State, keccak_p, keccak_p12_batch};
+use super::{DOMAIN_IDEAL_ORACLE, State, keccak_p, keccak_p12_batch};
 
 /// The padded TurboSHAKE256 state of `seed || nonce_le` under `DOMAIN_IDEAL_ORACLE`: 40 bytes in
 /// lanes 0..5, the domain byte at byte 40 (lane 5), and `0x80` at byte 135 (lane 16).
@@ -124,38 +124,38 @@ pub fn grind_pow(seed: &[u64; 4], bits: u32) -> u64 {
     best.into_inner()
 }
 
-/// Theta, rho and pi of `a`: `B[i] = rot(A'[PI_SRC[i]], RHO[PI_SRC[i]])` with `A'` after theta.
-fn theta_rho_pi(a: &State) -> State {
-    let mut c = [0u64; 5];
-    for x in 0..5 {
-        c[x] = a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20];
-    }
-    let mut t = *a;
-    for x in 0..5 {
-        let d = c[(x + 4) % 5] ^ c[(x + 1) % 5].rotate_left(1);
-        for y in 0..5 {
-            t[x + 5 * y] ^= d;
-        }
-    }
-    let mut b = [0u64; 25];
-    for i in 0..25 {
-        b[i] = t[PI_SRC[i]].rotate_left(RHO[PI_SRC[i]]);
-    }
-    b
-}
-
-/// The image of a lone lane 4 holding `n` under [`theta_rho_pi`]: `n` itself lands on `B[15]`, and
-/// through `C[4]` it enters `D[0] = n` (lanes 0, 5, 10, 15, 20) and `D[3] = rot(n, 1)` (lanes 3,
-/// 8, 13, 18, 23); each is then rotated by rho and moved by pi. `(B index, rotation of n)`.
-const NONCE_TERMS: [(usize, u32); 11] =
-    [(0, 0), (3, 22), (5, 29), (7, 3), (12, 26), (14, 18), (15, 27), (16, 36), (19, 57), (21, 56), (23, 41)];
-
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use core::arch::x86_64::*;
 
-    use super::{NONCE_TERMS, RC, pow_state, theta_rho_pi};
-    use crate::keccak::State;
+    use super::pow_state;
+    use crate::keccak::{PI_SRC, RC, RHO, State};
+
+    /// Theta, rho and pi of `a`: `B[i] = rot(A'[PI_SRC[i]], RHO[PI_SRC[i]])` with `A'` after theta.
+    pub(super) fn theta_rho_pi(a: &State) -> State {
+        let mut c = [0u64; 5];
+        for x in 0..5 {
+            c[x] = a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20];
+        }
+        let mut t = *a;
+        for x in 0..5 {
+            let d = c[(x + 4) % 5] ^ c[(x + 1) % 5].rotate_left(1);
+            for y in 0..5 {
+                t[x + 5 * y] ^= d;
+            }
+        }
+        let mut b = [0u64; 25];
+        for i in 0..25 {
+            b[i] = t[PI_SRC[i]].rotate_left(RHO[PI_SRC[i]]);
+        }
+        b
+    }
+
+    /// The image of a lone lane 4 holding `n` under [`theta_rho_pi`]: `n` itself lands on `B[15]`, and
+    /// through `C[4]` it enters `D[0] = n` (lanes 0, 5, 10, 15, 20) and `D[3] = rot(n, 1)` (lanes 3,
+    /// 8, 13, 18, 23); each is then rotated by rho and moved by pi. `(B index, rotation of n)`.
+    pub(super) const NONCE_TERMS: [(usize, u32); 11] =
+        [(0, 0), (3, 22), (5, 29), (7, 3), (12, 26), (14, 18), (15, 27), (16, 36), (19, 57), (21, 56), (23, 41)];
 
     /// `WIDTH` lockstep 64-bit lanes. Every method is `#[inline(always)]` and only called from a
     /// `#[target_feature]` kernel of the matching width, which supplies the instructions.
@@ -401,8 +401,10 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn nonce_terms_are_the_linear_image_of_lane_4() {
+        use super::x86::{NONCE_TERMS, theta_rho_pi};
         let s = seed(7);
         let base = theta_rho_pi(&pow_state(&s, 0));
         for n in [1u64, 0x8000_0000_0000_0001, 0xDEAD_BEEF_0123_4567, u64::MAX] {

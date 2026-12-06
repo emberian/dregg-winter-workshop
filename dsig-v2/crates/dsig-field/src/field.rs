@@ -66,6 +66,52 @@ pub trait Field:
         self * Self::domain_node(i)
     }
 
+    /// Bind the lowest variable of a multilinear table at `r`: `dst[j] = src[2j] + r (src[2j+1] -
+    /// src[2j])` for every `j < dst.len()`, with `src.len() == 2 dst.len()`. A field with a
+    /// whole-slice kernel overrides it.
+    #[inline]
+    fn fold_pairs(src: &[Self], r: Self, dst: &mut [Self]) {
+        assert_eq!(src.len(), 2 * dst.len());
+        for (d, p) in dst.iter_mut().zip(src.chunks_exact(2)) {
+            *d = if p[0] == p[1] { p[0] } else { p[0] + r * (p[1] - p[0]) };
+        }
+    }
+
+    /// The sums over the pairs `j` of two tables (equal, even lengths) that a degree-2 product
+    /// round needs: `[sum a_{2j} b_{2j}, sum a_{2j+1} b_{2j+1}, sum (a_{2j+1} - a_{2j})
+    /// (b_{2j+1} - b_{2j})]`, the values at 0 and 1 and the `X^2` coefficient of
+    /// `sum_j (a_{2j} + X (a_{2j+1} - a_{2j})) (b_{2j} + X (b_{2j+1} - b_{2j}))`. A field that can
+    /// add products before reducing them overrides it.
+    #[inline]
+    fn pair_products(a: &[Self], b: &[Self]) -> [Self; 3] {
+        assert!(a.len() == b.len() && a.len() % 2 == 0);
+        let mut c = [Self::ZERO; 3];
+        for (p, q) in a.chunks_exact(2).zip(b.chunks_exact(2)) {
+            c[0] += p[0] * q[0];
+            c[1] += p[1] * q[1];
+            c[2] += (p[1] - p[0]) * (q[1] - q[0]);
+        }
+        c
+    }
+
+    /// `dst[i] = s src[i]`.
+    #[inline]
+    fn scale_into(s: Self, src: &[Self], dst: &mut [Self]) {
+        assert_eq!(src.len(), dst.len());
+        for (d, &x) in dst.iter_mut().zip(src) {
+            *d = s * x;
+        }
+    }
+
+    /// `dst[i] += s src[i]`.
+    #[inline]
+    fn mul_add_into(s: Self, src: &[Self], dst: &mut [Self]) {
+        assert_eq!(src.len(), dst.len());
+        for (d, &x) in dst.iter_mut().zip(src) {
+            *d += s * x;
+        }
+    }
+
     /// Append the canonical little-endian byte representation of `self` to `out`.
     #[cfg(feature = "alloc")]
     fn append_bytes(&self, out: &mut Vec<u8>);

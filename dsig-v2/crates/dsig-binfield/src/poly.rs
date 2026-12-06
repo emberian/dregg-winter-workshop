@@ -11,7 +11,7 @@ pub use dsig_field::poly::{
 
 use dsig_field::par;
 
-use crate::ext::BinExt;
+use crate::ext::{BinExt, mul_add_slice};
 use crate::gf64::GF2_64;
 
 /// Fold variable 0 of a `GF2_64` table into `BinExt` at `r`.
@@ -208,9 +208,7 @@ impl StreamingEq {
                 if s == BinExt::ZERO {
                     continue;
                 }
-                for (a, &e) in sub.iter_mut().zip(&self.eq_lo) {
-                    *a ^= s * e;
-                }
+                mul_add_slice(s, &self.eq_lo, sub);
             }
         });
     }
