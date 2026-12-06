@@ -6,9 +6,10 @@ pub mod channel;
 pub use channel::ix_open_anon_pool_channel;
 
 use dreggference_wire::anon_pool::{
-    encode_qsag_spend_atomic_1tx, DepositAnonPoolLeafArgs, InitAnonPoolArgs,
-    DEPOSIT_MODE_DIRECT_SIGNER, DEPOSIT_MODE_QSAG_ATOMIC_1TX, QSAG_EV80_SPEND_IX_BYTES,
-    SEED_ANON_POOL, SEED_ANON_POOL_VAULT, SEED_POOL_NULLIFIER,
+    encode_qsag_spend_atomic_1tx, AppendPoolAttestersArgs, DepositAnonPoolLeafArgs,
+    InitAnonPoolArgs, APPEND_POOL_ATTESTERS_MAX_ATTESTERS, DEPOSIT_MODE_DIRECT_SIGNER,
+    DEPOSIT_MODE_QSAG_ATOMIC_1TX, INIT_ANON_POOL_MAX_ATTESTERS, POOL_ATTESTER_ENTRY_BYTES,
+    QSAG_EV80_SPEND_IX_BYTES, SEED_ANON_POOL, SEED_ANON_POOL_VAULT, SEED_POOL_NULLIFIER,
 };
 use dreggference_wire::col_dispute::dispute58::{
     op as d58_op, CaseKind, ScaleMode, FINE_STEPS, MAX_COARSE_CHUNKS, PACKED58_SUB16_BYTES,
@@ -286,18 +287,30 @@ pub fn ix_advance_operator_epoch(
 // `DRGPOOL2` Anonymous Merkle Pool & `qsag` `SPEND_ATOMIC_1TX` Instruction Builders
 // -----------------------------------------------------------------------------------------------
 
-/// `INIT_ANON_POOL` (opcode `17`): creates `[b"anonpool", pool_id]` (`DRGPOOL2`) and
-/// `[b"anonpool_vault", pool_id]` (`DRGPVLT2`, pinning the `VERIFIED_OPEN` attesters) with
-/// `depth in 1..=20` and fixed `denomination`.
-pub fn ix_init_anon_pool(
+/// `INIT_ANON_POOL` (opcode `17`) creating `[b"anonpool", pool_id]` (`DRGPOOL2`) and
+/// `[b"anonpool_vault", pool_id]` (`DRGPVLT3`, the `(k, M, max_per_vendor)` attester roster) with
+/// `depth in 1..=20` and fixed `denomination`, followed by as many `APPEND_POOL_ATTESTERS` as the
+/// roster needs. `args.attesters` is the whole packed roster; INIT carries the first
+/// [`INIT_ANON_POOL_MAX_ATTESTERS`] entries and each append up to
+/// [`APPEND_POOL_ATTESTERS_MAX_ATTESTERS`], so every instruction fits its own `1,232 B`
+/// transaction. Send them in order; the pool takes deposits once the last one lands.
+pub fn ixs_init_anon_pool(
     program_id: &Address,
     authority: &Address,
-    args: &InitAnonPoolArgs,
-) -> Instruction {
+    args: &InitAnonPoolArgs<'_>,
+) -> Vec<Instruction> {
     let (cfg, _) = config_pda(program_id);
     let (pool, _) = anon_pool_pda(program_id, &args.pool_id);
     let (vault, _) = anon_pool_vault_pda(program_id, &args.pool_id);
-    Instruction {
+    let first = args
+        .attesters
+        .len()
+        .min(INIT_ANON_POOL_MAX_ATTESTERS * POOL_ATTESTER_ENTRY_BYTES);
+    let init = InitAnonPoolArgs {
+        attesters: &args.attesters[..first],
+        ..*args
+    };
+    let mut out = vec![Instruction {
         program_id: *program_id,
         accounts: vec![
             AccountMeta::new(*authority, true),
@@ -306,7 +319,38 @@ pub fn ix_init_anon_pool(
             AccountMeta::new(vault, false),
             AccountMeta::new_readonly(system_program::ID, false),
         ],
-        data: args.encode_bytes().to_vec(),
+        data: init.encode_vec(),
+    }];
+    out.extend(
+        args.attesters[first..]
+            .chunks(APPEND_POOL_ATTESTERS_MAX_ATTESTERS * POOL_ATTESTER_ENTRY_BYTES)
+            .map(|chunk| ix_append_pool_attesters(program_id, authority, &args.pool_id, chunk)),
+    );
+    out
+}
+
+/// `APPEND_POOL_ATTESTERS` (opcode `20`): append packed `pubkey || vendor` entries to the
+/// incomplete roster of `[b"anonpool_vault", pool_id]` (config authority only).
+pub fn ix_append_pool_attesters(
+    program_id: &Address,
+    authority: &Address,
+    pool_id: &[u8; 32],
+    entries: &[u8],
+) -> Instruction {
+    let (cfg, _) = config_pda(program_id);
+    let (vault, _) = anon_pool_vault_pda(program_id, pool_id);
+    Instruction {
+        program_id: *program_id,
+        accounts: vec![
+            AccountMeta::new_readonly(*authority, true),
+            AccountMeta::new_readonly(cfg, false),
+            AccountMeta::new(vault, false),
+        ],
+        data: AppendPoolAttestersArgs {
+            pool_id: *pool_id,
+            attesters: entries,
+        }
+        .encode_vec(),
     }
 }
 
@@ -719,9 +763,8 @@ pub fn ix_d58_resolve_case_a_step(
     h_path: &[u8],
     k_path: &[u8],
 ) -> Instruction {
-    let mut data = Vec::with_capacity(
-        1 + 1 + 2 * PACKED58_SUB16_BYTES + h_path.len() + k_path.len(),
-    );
+    let mut data =
+        Vec::with_capacity(1 + 1 + 2 * PACKED58_SUB16_BYTES + h_path.len() + k_path.len());
     data.push(d58_op::RESOLVE_CASE_A_STEP);
     data.push(s_local);
     data.extend_from_slice(h_packed);
@@ -789,7 +832,10 @@ mod tests {
 
         let ix_pick = ix_d58_challenger_pick_chunk(&court, &pda, &challenger, 2);
         assert_eq!(ix_pick.data[0], d58_op::CHALLENGER_PICK_CHUNK);
-        assert_eq!(u32::from_le_bytes(ix_pick.data[1..5].try_into().unwrap()), 2);
+        assert_eq!(
+            u32::from_le_bytes(ix_pick.data[1..5].try_into().unwrap()),
+            2
+        );
 
         let ix_fine = ix_d58_worker_post_fine(&court, &pda, &worker, &[11, 12]);
         assert_eq!(ix_fine.data[0], d58_op::WORKER_POST_FINE);
@@ -826,8 +872,9 @@ mod tests {
     #[test]
     fn sdk_anon_pool_pdas_and_instruction_builders_match_onchain_wire_layout() {
         use dreggference_wire::anon_pool::{
-            decode_qsag_spend_atomic_1tx, spend_ticket_nonce, OpenAnonPoolChannelArgs,
-            PoolOpenClaim, ANON_POOL_DEPTH, QSAG_CAT1_SIG_BYTES, QSAG_EV80_SIG_BYTES,
+            decode_qsag_spend_atomic_1tx, spend_ticket_nonce, verified_open_attestation_len,
+            AnonPoolError, OpenAnonPoolChannelArgs, PoolOpenClaim, PoolQuorumPolicy,
+            ANON_POOL_DEPTH, POOL_ATTEST_K_MAX, QSAG_CAT1_SIG_BYTES, QSAG_EV80_SIG_BYTES,
             QSAG_PROFILE_CAT1_1TX, QSAG_PROFILE_EV80_1TX,
         };
         use dreggference_wire::protocol::NATIVE_SOL_MINT;
@@ -835,10 +882,6 @@ mod tests {
         let program_id = Address::new_from_array([0xA1; 32]);
         let qsag_program = Address::new_from_array([0xB2; 32]);
         let authority = Address::new_from_array([0x11; 32]);
-        let attesters = dreggference_wire::anon_pool::PoolAttesters {
-            keys: [[0x22; 32], [0x24; 32], [0x26; 32]],
-            vendors: [1, 2, 3],
-        };
         let depositor = Address::new_from_array([0x33; 32]);
         let relayer = Address::new_from_array([0x44; 32]);
         let worker = Address::new_from_array([0x55; 32]);
@@ -861,22 +904,73 @@ mod tests {
         );
         assert_eq!(
             null_pda,
-            Address::find_program_address(&[SEED_POOL_NULLIFIER, &pool_id, &nullifier], &program_id)
-                .0
+            Address::find_program_address(
+                &[SEED_POOL_NULLIFIER, &pool_id, &nullifier],
+                &program_id
+            )
+            .0
         );
 
-        // 2. INIT_ANON_POOL builder.
+        // 2. INIT_ANON_POOL + APPEND_POOL_ATTESTERS builders: a 32-entry roster is one INIT
+        //    with 24 entries and one append with 8, each in its own <= 1,232 B transaction.
+        let roster: Vec<u8> = (0..32u8)
+            .flat_map(|i| [[0x80 + i; 32].as_slice(), &[i % 4 + 1]].concat())
+            .collect();
         let init_args = InitAnonPoolArgs {
             pool_id,
             payment_mint: NATIVE_SOL_MINT,
             denomination: denom,
             qsag_vault: qsag_vault.to_bytes(),
-            attesters,
             depth: ANON_POOL_DEPTH as u8,
+            policy: PoolQuorumPolicy {
+                threshold_k: 5,
+                num_attesters: 32,
+                max_per_vendor: 2,
+            },
+            attesters: &roster,
         };
-        let ix_init = ix_init_anon_pool(&program_id, &authority, &init_args);
+        let ixs_init = ixs_init_anon_pool(&program_id, &authority, &init_args);
+        assert_eq!(ixs_init.len(), 2);
+        let ix_init = &ixs_init[0];
         assert_eq!(ix_init.data[0], ix::INIT_ANON_POOL);
-        assert_eq!(InitAnonPoolArgs::decode(&ix_init.data[1..]), Some(init_args));
+        assert_eq!(
+            InitAnonPoolArgs::decode(&ix_init.data[1..]),
+            Some(InitAnonPoolArgs {
+                attesters: &roster[..24 * 33],
+                ..init_args
+            })
+        );
+        assert_eq!(tx_bytes_legacy(&[ix_init.clone()], &authority), 1_204);
+        assert_eq!(ixs_init[1].data[0], ix::APPEND_POOL_ATTESTERS);
+        assert_eq!(
+            AppendPoolAttestersArgs::decode(&ixs_init[1].data[1..]),
+            Some(AppendPoolAttestersArgs {
+                pool_id,
+                attesters: &roster[24 * 33..],
+            })
+        );
+        assert_eq!(
+            ixs_init[1].accounts[0],
+            AccountMeta::new_readonly(authority, true)
+        );
+        assert_eq!(ixs_init[1].accounts[2], AccountMeta::new(vault, false));
+        // The per-transaction entry caps are the largest that fit the packet.
+        let max_append =
+            ix_append_pool_attesters(&program_id, &authority, &pool_id, &[7u8; 29 * 33]);
+        assert_eq!(tx_bytes_legacy(&[max_append], &authority), 1_227);
+        let over_append =
+            ix_append_pool_attesters(&program_id, &authority, &pool_id, &[7u8; 30 * 33]);
+        assert!(tx_bytes_legacy(&[over_append], &authority) > 1_232);
+        let over_init = InitAnonPoolArgs {
+            attesters: &[7u8; 25 * 33],
+            ..init_args
+        };
+        let over_init_ix = Instruction {
+            data: over_init.encode_vec(),
+            ..ix_init.clone()
+        };
+        assert!(tx_bytes_legacy(&[over_init_ix], &authority) > 1_232);
+        let ix_init = ix_init.clone();
         assert_eq!(ix_init.accounts.len(), 5);
         assert_eq!(ix_init.accounts[0], AccountMeta::new(authority, true));
         assert_eq!(ix_init.accounts[2], AccountMeta::new(pool, false));
@@ -995,38 +1089,133 @@ mod tests {
             AccountMeta::new_readonly(system_program::ID, false)
         );
 
-        // The attestation precompile reads the signed message in place from the open, so the
-        // two-instruction transaction fits the 1,232 B packet with room to spare.
-        let ix_att = crate::channel::ix_verified_open_attestation(
-            &[([0x22; 32], [0x5A; 64]), ([0x26; 32], [0x5B; 64])],
-            1,
-        );
-        assert_eq!(ix_att.program_id, ed25519_program_address());
-        assert_eq!(ix_att.data.len(), 222);
+        // The attestation precompile reads the signed message in place from the open, so it costs
+        // `2 + 110 * k` B. As a legacy transaction the pair fits the 1,232 B packet up to `k = 3`;
+        // as a v0 transaction with the pool's static accounts in a lookup table, up to
+        // `k = POOL_ATTEST_K_MAX = 5`.
         let m = usize::from(dreggference_wire::anon_pool::VERIFIED_OPEN_MESSAGE_OFFSET);
-        assert_eq!(&ix_open.data[m..m + 226], &claim.verified_open_message()[..]);
-        let message = solana_message::Message::new(&[ix_att, ix_open], Some(&relayer));
-        let compact = |n: usize| if n < 0x80 { 1 } else if n < 0x4000 { 2 } else { 3 };
-        let sigs = usize::from(message.header.num_required_signatures);
-        let keys = message.account_keys.len();
-        let tx_bytes = compact(sigs)
-            + 64 * sigs
-            + 3
-            + compact(keys)
-            + 32 * keys
-            + 32
-            + compact(message.instructions.len())
-            + message
-                .instructions
+        assert_eq!(
+            &ix_open.data[m..m + 226],
+            &claim.verified_open_message()[..]
+        );
+        let lookup = solana_message::AddressLookupTableAccount {
+            key: Address::new_from_array([0xA7; 32]),
+            addresses: crate::channel::anon_pool_open_lookup_addresses(
+                &program_id,
+                &pool_id,
+                7,
+                &worker,
+            ),
+        };
+        let mut legacy = Vec::new();
+        let mut v0 = Vec::new();
+        for k in 1..=6usize {
+            let signers: Vec<_> = (0..k as u8).map(|i| ([0x22 + i; 32], [0x5A; 64])).collect();
+            let ix_att = crate::channel::ix_verified_open_attestation(&signers, 1);
+            if k > POOL_ATTEST_K_MAX {
+                assert_eq!(ix_att, Err(AnonPoolError::MalformedAttestation));
+                let mut over = vec![0u8; verified_open_attestation_len(k)];
+                over[0] = k as u8;
+                let ix_att = Instruction {
+                    program_id: ed25519_program_address(),
+                    accounts: vec![],
+                    data: over,
+                };
+                legacy.push(tx_bytes_legacy(
+                    &[ix_att.clone(), ix_open.clone()],
+                    &relayer,
+                ));
+                v0.push(tx_bytes_v0(&[ix_att, ix_open.clone()], &relayer, &lookup));
+                continue;
+            }
+            let ix_att = ix_att.unwrap();
+            assert_eq!(ix_att.program_id, ed25519_program_address());
+            assert_eq!(ix_att.data.len(), verified_open_attestation_len(k));
+            legacy.push(tx_bytes_legacy(
+                &[ix_att.clone(), ix_open.clone()],
+                &relayer,
+            ));
+            v0.push(tx_bytes_v0(&[ix_att, ix_open.clone()], &relayer, &lookup));
+        }
+        assert_eq!(legacy, [938, 1_049, 1_159, 1_269, 1_379, 1_489]);
+        assert_eq!(v0, [757, 868, 978, 1_088, 1_198, 1_308]);
+        assert!(legacy[2] <= 1_232 && legacy[3] > 1_232);
+        assert!(v0[POOL_ATTEST_K_MAX - 1] <= 1_232 && v0[POOL_ATTEST_K_MAX] > 1_232);
+    }
+
+    fn compact_len(n: usize) -> usize {
+        if n < 0x80 {
+            1
+        } else if n < 0x4000 {
+            2
+        } else {
+            3
+        }
+    }
+
+    fn instructions_bytes(
+        ixs: &[solana_message::compiled_instruction::CompiledInstruction],
+    ) -> usize {
+        compact_len(ixs.len())
+            + ixs
                 .iter()
                 .map(|ci| {
-                    1 + compact(ci.accounts.len())
+                    1 + compact_len(ci.accounts.len())
                         + ci.accounts.len()
-                        + compact(ci.data.len())
+                        + compact_len(ci.data.len())
                         + ci.data.len()
                 })
+                .sum::<usize>()
+    }
+
+    /// Wire size of a signed legacy transaction carrying `ixs`.
+    fn tx_bytes_legacy(ixs: &[Instruction], payer: &Address) -> usize {
+        let message = solana_message::Message::new(ixs, Some(payer));
+        let sigs = usize::from(message.header.num_required_signatures);
+        let keys = message.account_keys.len();
+        compact_len(sigs)
+            + 64 * sigs
+            + 3
+            + compact_len(keys)
+            + 32 * keys
+            + 32
+            + instructions_bytes(&message.instructions)
+    }
+
+    /// Wire size of a signed v0 transaction carrying `ixs` with one address lookup table.
+    fn tx_bytes_v0(
+        ixs: &[Instruction],
+        payer: &Address,
+        lookup: &solana_message::AddressLookupTableAccount,
+    ) -> usize {
+        let message = solana_message::v0::Message::try_compile(
+            payer,
+            ixs,
+            std::slice::from_ref(lookup),
+            solana_message::Hash::default(),
+        )
+        .unwrap();
+        let sigs = usize::from(message.header.num_required_signatures);
+        let keys = message.account_keys.len();
+        let lookups = compact_len(message.address_table_lookups.len())
+            + message
+                .address_table_lookups
+                .iter()
+                .map(|l| {
+                    32 + compact_len(l.writable_indexes.len())
+                        + l.writable_indexes.len()
+                        + compact_len(l.readonly_indexes.len())
+                        + l.readonly_indexes.len()
+                })
                 .sum::<usize>();
-        assert!(tx_bytes <= 1_232, "attested open transaction is {tx_bytes} B");
-        assert_eq!(tx_bytes, 1_049);
+        compact_len(sigs)
+            + 64 * sigs
+            + 1
+            + 3
+            + compact_len(keys)
+            + 32 * keys
+            + 32
+            + instructions_bytes(&message.instructions)
+            + lookups
     }
 }

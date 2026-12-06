@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Zero-alloc instruction processor for `dreggference-program` (`20` opcodes: `0..=19`, `0 B` heap).
+//! Zero-alloc instruction processor for `dreggference-program` (`21` opcodes: `0..=20`, `0 B` heap).
 
 use dreggference_wire::anon_pool::{
     decode_qsag_spend_atomic_1tx, AnonPoolHeader, AnonPoolParams, AnonPoolState,
-    DepositAnonPoolLeafArgs, InitAnonPoolArgs, PoolVaultState, ANON_POOL_DEPTH,
-    ANON_POOL_STATE_LEN, DEPOSIT_MODE_DIRECT_SIGNER, DEPOSIT_MODE_QSAG_ATOMIC_1TX,
-    QSAG_PROFILE_CAT1_1TX, QSAG_PROFILE_EV80_1TX, QSAG_VAULT_BYTES, QSAG_VAULT_MAGIC,
-    QSAG_VAULT_PROFILE_OFFSET, SEED_ANON_POOL, SEED_ANON_POOL_VAULT,
+    AppendPoolAttestersArgs, DepositAnonPoolLeafArgs, InitAnonPoolArgs, PoolVaultState,
+    ANON_POOL_DEPTH, ANON_POOL_STATE_LEN, DEPOSIT_MODE_DIRECT_SIGNER, DEPOSIT_MODE_QSAG_ATOMIC_1TX,
+    POOL_VAULT_STATE_LEN, QSAG_PROFILE_CAT1_1TX, QSAG_PROFILE_EV80_1TX, QSAG_VAULT_BYTES,
+    QSAG_VAULT_MAGIC, QSAG_VAULT_PROFILE_OFFSET, SEED_ANON_POOL, SEED_ANON_POOL_VAULT,
 };
 use dreggference_wire::channel::{
     court_width, expected_manifest_depth, ix as chan, manifest_root_from_path_bytes, ManifestEntry,
@@ -91,6 +91,7 @@ pub fn process_instruction(
         ix::INIT_ANON_POOL => handle_init_anon_pool(program_id, accounts, body),
         ix::DEPOSIT_ANON_POOL_LEAF => handle_deposit_anon_pool_leaf(program_id, accounts, body),
         ix::OPEN_ANON_POOL_CHANNEL => channel::open_anon_pool_channel(program_id, accounts, body),
+        ix::APPEND_POOL_ATTESTERS => handle_append_pool_attesters(program_id, accounts, body),
         _ => Err(err(DreggError::InvalidInstruction)),
     }
 }
@@ -1049,36 +1050,58 @@ pub(crate) fn load_anon_pool_header(
     Ok(pool.header())
 }
 
-pub(crate) fn load_pool_vault(
+/// Run `f` over the zero-copy `DRGPVLT3` vault in `account` after checking its owner, layout,
+/// pool id and canonical bump.
+pub(crate) fn read_pool_vault<R>(
     account: &AccountView,
     program_id: &Address,
     expected_pool_id: &[u8; 32],
-) -> Result<PoolVaultState, ProgramError> {
+    f: impl FnOnce(&PoolVaultState<&[u8]>) -> Result<R, ProgramError>,
+) -> Result<R, ProgramError> {
     require_program_owned(account, program_id)?;
-    let vault = PoolVaultState::unpack(&account.try_borrow()?)
-        .ok_or(err(DreggError::InvalidAccountData))?;
-    if &vault.pool_id != expected_pool_id {
+    let data = account.try_borrow()?;
+    let vault = PoolVaultState::load(&*data).ok_or(err(DreggError::InvalidAccountData))?;
+    if vault.pool_id() != expected_pool_id {
         return Err(err(DreggError::AnonPoolIdMismatch));
     }
     check_bump(
         account,
         program_id,
-        &[SEED_ANON_POOL_VAULT, &vault.pool_id],
-        vault.bump,
+        &[SEED_ANON_POOL_VAULT, vault.pool_id()],
+        vault.bump(),
     )?;
-    Ok(vault)
+    f(&vault)
 }
 
-pub(crate) fn store_pool_vault(account: &mut AccountView, vault: &PoolVaultState) -> ProgramResult {
-    vault
-        .pack(&mut writable_data(account)?)
-        .ok_or(err(DreggError::InvalidAccountData))
+/// The vault's `liability_lamports`, refusing a vault whose roster is not yet complete (no
+/// deposit may enter a pool that cannot open).
+pub(crate) fn live_pool_vault_liability(
+    account: &AccountView,
+    program_id: &Address,
+    expected_pool_id: &[u8; 32],
+) -> Result<u64, ProgramError> {
+    read_pool_vault(account, program_id, expected_pool_id, |v| {
+        if !v.is_roster_complete() {
+            return Err(err(DreggError::AnonPoolRosterIncomplete));
+        }
+        Ok(v.liability_lamports())
+    })
+}
+
+/// Run `f` over the writable zero-copy vault (already checked by [`read_pool_vault`]).
+pub(crate) fn update_pool_vault(
+    account: &mut AccountView,
+    f: impl FnOnce(&mut PoolVaultState<&mut [u8]>) -> ProgramResult,
+) -> ProgramResult {
+    let mut data = writable_data(account)?;
+    let mut vault = PoolVaultState::load(&mut *data).ok_or(err(DreggError::InvalidAccountData))?;
+    f(&mut vault)
 }
 
 pub(crate) fn init_anon_pool_accounts_in_place(
     pool_acc: &mut AccountView,
     vault_acc: &mut AccountView,
-    args: &InitAnonPoolArgs,
+    args: &InitAnonPoolArgs<'_>,
     pool_bump: u8,
     vault_bump: u8,
 ) -> ProgramResult {
@@ -1097,15 +1120,11 @@ pub(crate) fn init_anon_pool_accounts_in_place(
         )
         .map_err(|e| err(DreggError::from(e)))?;
     }
-    let vault = PoolVaultState {
-        pool_id: args.pool_id,
-        attesters: args.attesters,
-        liability_lamports: 0,
-        total_deposits: 0,
-        total_opens: 0,
-        bump: vault_bump,
-    };
-    store_pool_vault(vault_acc, &vault)
+    let mut vault_data = writable_data(vault_acc)?;
+    PoolVaultState::init(&mut *vault_data, &args.pool_id, vault_bump, &args.policy)
+        .and_then(|mut v| v.append_attesters(args.attesters, crate::cpi::strict_ed25519_point))
+        .map(|_| ())
+        .map_err(|e| err(DreggError::from(e)))
 }
 
 /// Accounts (`5`):
@@ -1130,8 +1149,8 @@ fn handle_init_anon_pool(
     if args.payment_mint != NATIVE_SOL_MINT {
         return Err(err(DreggError::MintMismatch));
     }
-    args.attesters
-        .validate_with(crate::cpi::strict_ed25519_point)
+    args.policy
+        .validate()
         .map_err(|e| err(DreggError::from(e)))?;
     if args.pool_id == [0u8; 32]
         || args.denomination == 0
@@ -1171,7 +1190,7 @@ fn handle_init_anon_pool(
     create_pda_account(
         &accounts[0],
         &accounts[3],
-        PoolVaultState::LEN,
+        POOL_VAULT_STATE_LEN,
         program_id,
         &[
             Seed::from(SEED_ANON_POOL_VAULT),
@@ -1182,6 +1201,34 @@ fn handle_init_anon_pool(
 
     let (head, tail) = accounts.split_at_mut(3);
     init_anon_pool_accounts_in_place(&mut head[2], &mut tail[0], &args, pool_bump, vault_bump)
+}
+
+/// Append roster entries to a pool vault whose roster `INIT_ANON_POOL` left incomplete.
+///
+/// Accounts (`3`): `0: authority(s) | 1: config(ro) | 2: pool_vault(w)`.
+#[inline(never)]
+pub(crate) fn handle_append_pool_attesters(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    body: &[u8],
+) -> ProgramResult {
+    if accounts.len() != 3 {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    }
+    let args = AppendPoolAttestersArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
+    if !accounts[0].is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    let cfg = load_config(&accounts[1], program_id)?;
+    if accounts[0].address().as_array() != &cfg.authority {
+        return Err(err(DreggError::Unauthorized));
+    }
+    read_pool_vault(&accounts[2], program_id, &args.pool_id, |_| Ok(()))?;
+    update_pool_vault(&mut accounts[2], |v| {
+        v.append_attesters(args.attesters, crate::cpi::strict_ed25519_point)
+            .map(|_| ())
+            .map_err(|e| err(DreggError::from(e)))
+    })
 }
 
 /// Verify atomic co-execution with an immediately preceding `qsag` `PQVAULT2` `SPEND_ATOMIC_1TX`
@@ -1246,12 +1293,11 @@ pub(crate) fn commit_deposit_anon_pool_leaf(
     pool_acc: &mut AccountView,
     vault_acc: &mut AccountView,
     pool_hdr: &AnonPoolHeader,
-    mut vault: PoolVaultState,
+    liability_lamports: u64,
     id_leaf: [u8; 32],
     vault_rent_min: u64,
 ) -> ProgramResult {
-    let new_liability = vault
-        .liability_lamports
+    let new_liability = liability_lamports
         .checked_add(pool_hdr.denomination)
         .ok_or(err(DreggError::ArithmeticOverflow))?;
     let min_required = vault_rent_min
@@ -1267,12 +1313,15 @@ pub(crate) fn commit_deposit_anon_pool_leaf(
         pool.insert_leaf_with(id_leaf, blake3_pair_onchain)
             .map_err(|e| err(DreggError::from(e)))?;
     }
-    vault.liability_lamports = new_liability;
-    vault.total_deposits = vault
-        .total_deposits
-        .checked_add(1)
-        .ok_or(err(DreggError::ArithmeticOverflow))?;
-    store_pool_vault(vault_acc, &vault)
+    update_pool_vault(vault_acc, |v| {
+        let deposits = v
+            .total_deposits()
+            .checked_add(1)
+            .ok_or(err(DreggError::ArithmeticOverflow))?;
+        v.set_liability_lamports(new_liability);
+        v.set_total_deposits(deposits);
+        Ok(())
+    })
 }
 
 /// Deposit `id_leaf` into `AnonPoolState` funded by `pool.denomination` lamports:
@@ -1309,20 +1358,20 @@ fn handle_deposit_anon_pool_leaf(
             if hdr.next_leaf_index >= hdr.capacity() {
                 return Err(err(DreggError::AnonPoolFull));
             }
-            let vault = load_pool_vault(&accounts[2], program_id, &hdr.pool_id)?;
+            let liability = live_pool_vault_liability(&accounts[2], program_id, &hdr.pool_id)?;
             Transfer {
                 from: &accounts[0],
                 to: &accounts[2],
                 lamports: hdr.denomination,
             }
             .invoke()?;
-            let vault_rent_min = Rent::get()?.try_minimum_balance(PoolVaultState::LEN)?;
+            let vault_rent_min = Rent::get()?.try_minimum_balance(POOL_VAULT_STATE_LEN)?;
             let (head, tail) = accounts.split_at_mut(2);
             commit_deposit_anon_pool_leaf(
                 &mut head[1],
                 &mut tail[0],
                 &hdr,
-                vault,
+                liability,
                 args.id_leaf,
                 vault_rent_min,
             )
@@ -1338,7 +1387,7 @@ fn handle_deposit_anon_pool_leaf(
             if hdr.next_leaf_index >= hdr.capacity() {
                 return Err(err(DreggError::AnonPoolFull));
             }
-            let vault = load_pool_vault(&accounts[1], program_id, &hdr.pool_id)?;
+            let liability = live_pool_vault_liability(&accounts[1], program_id, &hdr.pool_id)?;
             verify_qsag_spend_atomic_1tx_ix(
                 &hdr,
                 accounts[1].address(),
@@ -1347,13 +1396,13 @@ fn handle_deposit_anon_pool_leaf(
                 &accounts[4],
                 program_id,
             )?;
-            let vault_rent_min = Rent::get()?.try_minimum_balance(PoolVaultState::LEN)?;
+            let vault_rent_min = Rent::get()?.try_minimum_balance(POOL_VAULT_STATE_LEN)?;
             let (head, tail) = accounts.split_at_mut(1);
             commit_deposit_anon_pool_leaf(
                 &mut head[0],
                 &mut tail[0],
                 &hdr,
-                vault,
+                liability,
                 args.id_leaf,
                 vault_rent_min,
             )
