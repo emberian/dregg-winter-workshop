@@ -7,9 +7,21 @@
 //! outcome the journal already holds durably, go through `append_trailing`:
 //! written at once and made durable by the next `append`'s `fdatasync` (or
 //! when the writer is dropped), so they never hold up a reply.
+//!
+//! With a [`BrokerIdentity`] attached, every record ends in a `receipt`
+//! field: the hex of a [`BrokerEd448Receipt`] over the record's bytes up to
+//! that field, chained to the previous record's receipt. Reopening checks
+//! the whole chain's digests and links and the newest signature;
+//! [`verify_receipts`] checks every signature against the broker's
+//! published descriptor.
 
 use crate::journal::{ErrorClass, StreamSummary, TicketId};
+use crate::receipt::{
+    agent_subject, record_digest, BrokerEd448Receipt, BrokerIdentity, ReceiptBody, ReceiptError,
+    ReceiptKind,
+};
 use crate::Namespace;
+use dregg_id::node::NodeDescriptor;
 use serde::Serialize;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -65,6 +77,192 @@ pub enum AuditEvent<'a> {
     },
 }
 
+/// `Admin` actions that record an agent's signing request being admitted.
+pub const ACTION_SOLANA_VAULT_SIGN: &str = "solana_vault_sign";
+pub const ACTION_CHANNEL_STATE_SIGN: &str = "channel_state_sign";
+
+fn uid_bytes(uid: Option<u32>) -> Vec<u8> {
+    uid.map(|u| u.to_le_bytes().to_vec()).unwrap_or_default()
+}
+
+impl AuditEvent<'_> {
+    /// `Begin` and the vault and channel signing records are admissions of
+    /// an agent's effect; every other record is an audit record.
+    pub fn receipt_kind(&self) -> ReceiptKind {
+        match self {
+            AuditEvent::Begin { .. } => ReceiptKind::Admission,
+            AuditEvent::Admin { action, .. }
+                if *action == ACTION_SOLANA_VAULT_SIGN || *action == ACTION_CHANNEL_STATE_SIGN =>
+            {
+                ReceiptKind::Admission
+            }
+            _ => ReceiptKind::Audit,
+        }
+    }
+
+    /// The receipt's `agent` field: who the record is about. `Begin` names
+    /// the seat and peer uid, outcomes name the ticket their `Begin`
+    /// opened, and `Admin` records name the peer uid that asked.
+    pub fn receipt_agent(&self) -> [u8; 32] {
+        match self {
+            AuditEvent::Begin { seat, uid, .. } => {
+                agent_subject(&[b"seat", seat.as_bytes(), &uid_bytes(*uid)])
+            }
+            AuditEvent::End { ticket, .. }
+            | AuditEvent::StreamEnd { ticket, .. }
+            | AuditEvent::Failed { ticket, .. } => {
+                agent_subject(&[b"ticket", ticket.to_string().as_bytes()])
+            }
+            AuditEvent::Admin { uid, .. } => agent_subject(&[b"uid", &uid_bytes(*uid)]),
+        }
+    }
+}
+
+/// `,"receipt":"<hex>"}`: how a signed record ends.
+const RECEIPT_FIELD: &[u8] = b",\"receipt\":\"";
+const RECEIPT_SUFFIX_LEN: usize = RECEIPT_FIELD.len() + BrokerEd448Receipt::HEX_LEN + 2;
+
+/// Split a signed record (without its newline) into the bytes its receipt
+/// signs (the record up to the field, closed with `}`) and the receipt.
+fn split_receipt(line: &[u8]) -> Result<(Vec<u8>, BrokerEd448Receipt), String> {
+    let malformed = || "malformed receipt field".to_owned();
+    if line.len() < RECEIPT_SUFFIX_LEN + 1 || !line.ends_with(b"\"}") {
+        return Err(malformed());
+    }
+    let start = line.len() - RECEIPT_SUFFIX_LEN;
+    let field_end = start + RECEIPT_FIELD.len();
+    if &line[start..field_end] != RECEIPT_FIELD {
+        return Err(malformed());
+    }
+    let hex = std::str::from_utf8(&line[field_end..line.len() - 2]).map_err(|_| malformed())?;
+    let receipt = BrokerEd448Receipt::from_hex(hex).map_err(|e| e.to_string())?;
+    let mut signed = line[..start].to_vec();
+    signed.push(b'}');
+    Ok((signed, receipt))
+}
+
+/// Walks the receipt chain of an audit log: digests, sequence numbers,
+/// links and a single operator. Signatures are the caller's business.
+#[derive(Default)]
+struct ChainWalk {
+    last: Option<BrokerEd448Receipt>,
+    unsigned_prefix: u64,
+    admissions: u64,
+    signed: u64,
+}
+
+impl ChainWalk {
+    /// `line` excludes the newline; `record` is its parsed JSON.
+    fn step(
+        &mut self,
+        line: &[u8],
+        record: &serde_json::Value,
+    ) -> Result<Option<BrokerEd448Receipt>, String> {
+        if record.get("receipt").is_none() {
+            if self.last.is_some() {
+                return Err("unsigned record after the receipt chain began".to_owned());
+            }
+            self.unsigned_prefix += 1;
+            return Ok(None);
+        }
+        let (signed, receipt) = split_receipt(line)?;
+        let body = &receipt.body;
+        if body.digest != record_digest(&signed) {
+            return Err("receipt does not match its record".to_owned());
+        }
+        if Some(body.ts_unix_ms) != record.get("ts_unix_ms").and_then(|v| v.as_u64()) {
+            return Err("receipt time does not match its record".to_owned());
+        }
+        let (seq, prev) = match &self.last {
+            Some(p) => {
+                if p.body.operator_id != body.operator_id {
+                    return Err("receipt chain changes broker operator".to_owned());
+                }
+                let seq = p
+                    .body
+                    .seq
+                    .checked_add(1)
+                    .ok_or("receipt sequence overflow")?;
+                (seq, p.chain_hash())
+            }
+            None => (0, [0u8; 32]),
+        };
+        if body.seq != seq || body.prev != prev {
+            return Err(format!(
+                "receipt chain broken at sequence {} (expected {seq})",
+                body.seq
+            ));
+        }
+        if body.kind == ReceiptKind::Admission {
+            self.admissions += 1;
+        }
+        self.signed += 1;
+        self.last = Some(receipt);
+        Ok(Some(receipt))
+    }
+}
+
+/// What [`verify_receipts`] found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceiptLogSummary {
+    /// Records written before receipts were enabled (a log never mixes the
+    /// two after its first receipt).
+    pub unsigned_prefix: u64,
+    pub signed: u64,
+    pub admissions: u64,
+    /// The newest receipt, which an auditor can pin to detect truncation.
+    pub head: Option<BrokerEd448Receipt>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ReceiptLogError {
+    #[error("audit record {line}: {why}")]
+    Chain { line: u64, why: String },
+    #[error("audit record {line}: {err}")]
+    Receipt { line: u64, err: ReceiptError },
+    #[error("broker descriptor: {0}")]
+    Descriptor(ReceiptError),
+}
+
+/// Verify every receipt in the contents of an `audit.log` against the
+/// broker's descriptor: the descriptor's self-signature and `OperatorId`,
+/// each record's digest, the chain's sequence and links, and each Ed448
+/// signature. A torn final record (no newline) is ignored, as on reopen.
+pub fn verify_receipts(
+    log: &[u8],
+    broker: &NodeDescriptor,
+) -> Result<ReceiptLogSummary, ReceiptLogError> {
+    broker
+        .verify_descriptor()
+        .map_err(|e| ReceiptLogError::Descriptor(ReceiptError::Descriptor(e)))?;
+    let mut walk = ChainWalk::default();
+    for (i, line) in log.split_inclusive(|b| *b == b'\n').enumerate() {
+        let n = i as u64 + 1;
+        let Some(line) = line.strip_suffix(b"\n") else {
+            break;
+        };
+        let record: serde_json::Value =
+            serde_json::from_slice(line).map_err(|e| ReceiptLogError::Chain {
+                line: n,
+                why: e.to_string(),
+            })?;
+        let receipt = walk
+            .step(line, &record)
+            .map_err(|why| ReceiptLogError::Chain { line: n, why })?;
+        if let Some(receipt) = receipt {
+            receipt
+                .verify_with_verified_descriptor(broker)
+                .map_err(|err| ReceiptLogError::Receipt { line: n, err })?;
+        }
+    }
+    Ok(ReceiptLogSummary {
+        unsigned_prefix: walk.unsigned_prefix,
+        signed: walk.signed,
+        admissions: walk.admissions,
+        head: walk.last,
+    })
+}
+
 #[derive(Serialize)]
 struct Line<'a> {
     ts_unix_ms: u64,
@@ -89,6 +287,11 @@ struct Inner {
     faults: Option<Arc<AuditFaults>>,
     /// Records written by `append_trailing` since the last `fdatasync`.
     trailing: bool,
+    /// Signs each record when attached.
+    identity: Option<BrokerIdentity>,
+    /// The newest receipt on disk. Once there is one, unsigned appends are
+    /// refused: they would break the chain.
+    chain: Option<BrokerEd448Receipt>,
 }
 
 /// Fault injection for the audit log's storage calls (tests only).
@@ -137,10 +340,14 @@ fn sync_all_file(file: &File, faults: Option<&AuditFaults>) -> io::Result<()> {
 /// record (crash mid-append), and sync before allowing new effects. A
 /// newline-terminated malformed line is corruption, including at EOF: never
 /// silently discard a complete record.
-fn recover(file: &mut File, faults: Option<&AuditFaults>) -> io::Result<u64> {
+fn recover(
+    file: &mut File,
+    faults: Option<&AuditFaults>,
+) -> io::Result<(u64, Option<BrokerEd448Receipt>)> {
     file.seek(SeekFrom::Start(0))?;
     let mut good_len = 0u64;
     let mut truncated = false;
+    let mut walk = ChainWalk::default();
     {
         let mut reader = BufReader::new(&mut *file);
         let mut line = Vec::new();
@@ -177,6 +384,12 @@ fn recover(file: &mut File, faults: Option<&AuditFaults>) -> io::Result<u64> {
                     format!("invalid audit envelope at byte {good_len}"),
                 ));
             }
+            walk.step(&line[..n - 1], &record).map_err(|why| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("audit receipt chain at byte {good_len}: {why}"),
+                )
+            })?;
             good_len += n as u64;
         }
     }
@@ -187,7 +400,7 @@ fn recover(file: &mut File, faults: Option<&AuditFaults>) -> io::Result<u64> {
     // acknowledging new audit-before-effect appends.
     sync_all_file(file, faults)?;
     file.seek(SeekFrom::Start(good_len))?;
-    Ok(good_len)
+    Ok((good_len, walk.last))
 }
 
 impl AuditLog {
@@ -218,7 +431,7 @@ impl AuditLog {
                 ),
             ));
         }
-        let good_len = recover(&mut file, faults.as_deref())?;
+        let (good_len, chain) = recover(&mut file, faults.as_deref())?;
         // File fsync alone does not persist a newly created directory entry.
         // Sync unconditionally in case an earlier creator died before doing so.
         crate::seal::sync_parent(path)?;
@@ -229,6 +442,8 @@ impl AuditLog {
                 poisoned: None,
                 faults,
                 trailing: false,
+                identity: None,
+                chain,
             }),
         })
     }
@@ -239,9 +454,13 @@ impl AuditLog {
     pub fn from_file(mut file: File) -> Self {
         let recovered = crate::seal::require_regular(Path::new("audit descriptor"), &file)
             .and_then(|()| recover(&mut file, None));
-        let (good_len, poisoned) = match recovered {
-            Ok(len) => (len, None),
-            Err(e) => (0, Some(format!("audit descriptor recovery failed: {e}"))),
+        let (good_len, chain, poisoned) = match recovered {
+            Ok((len, chain)) => (len, chain, None),
+            Err(e) => (
+                0,
+                None,
+                Some(format!("audit descriptor recovery failed: {e}")),
+            ),
         };
         AuditLog {
             inner: Mutex::new(Inner {
@@ -250,8 +469,38 @@ impl AuditLog {
                 poisoned,
                 faults: None,
                 trailing: false,
+                identity: None,
+                chain,
             }),
         }
+    }
+
+    /// Sign every later record with `identity`, continuing the chain on
+    /// disk. Refused if the newest receipt on disk does not verify under
+    /// this identity: the log belongs to another broker or was altered.
+    pub fn attach_receipts(&self, identity: BrokerIdentity) -> io::Result<()> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(head) = &inner.chain {
+            head.verify(identity.descriptor()).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("audit receipt chain head does not verify under this broker: {e}"),
+                )
+            })?;
+        }
+        inner.identity = Some(identity);
+        Ok(())
+    }
+
+    /// The newest receipt written or recovered, if any.
+    pub fn receipt_head(&self) -> Option<BrokerEd448Receipt> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .chain
     }
 
     /// Why appends are being refused, if this writer is poisoned.
@@ -284,8 +533,7 @@ impl AuditLog {
     fn write_record(&self, event: &AuditEvent<'_>, sync: bool) -> io::Result<()> {
         let ts_unix_ms = crate::unix_time_ms().map_err(io::Error::other)?;
         let mut line = serde_json::to_vec(&Line { ts_unix_ms, event })?;
-        line.push(b'\n');
-        if line.len() > MAX_RECORD_BYTES {
+        if line.len() + RECEIPT_SUFFIX_LEN + 1 > MAX_RECORD_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "audit record exceeds size bound",
@@ -300,6 +548,44 @@ impl AuditLog {
                 "audit log is poisoned and refuses appends until restart: {why}"
             )));
         }
+        // Sequence numbers and links are assigned under the lock, so the
+        // chain follows file order.
+        let receipt = match &inner.identity {
+            Some(identity) => {
+                let (seq, prev) = match &inner.chain {
+                    Some(p) => (
+                        p.body
+                            .seq
+                            .checked_add(1)
+                            .ok_or_else(|| io::Error::other("audit receipt sequence exhausted"))?,
+                        p.chain_hash(),
+                    ),
+                    None => (0, [0u8; 32]),
+                };
+                let receipt = identity.sign(ReceiptBody {
+                    kind: event.receipt_kind(),
+                    operator_id: identity.operator_id(),
+                    agent: event.receipt_agent(),
+                    digest: record_digest(&line),
+                    seq,
+                    ts_unix_ms,
+                    prev,
+                });
+                debug_assert_eq!(line.last(), Some(&b'}'));
+                line.pop();
+                line.extend_from_slice(RECEIPT_FIELD);
+                line.extend_from_slice(receipt.to_hex().as_bytes());
+                line.extend_from_slice(b"\"}");
+                Some(receipt)
+            }
+            None if inner.chain.is_some() => {
+                return Err(io::Error::other(
+                    "audit log carries broker receipts; an unsigned record would break the chain",
+                ));
+            }
+            None => None,
+        };
+        line.push(b'\n');
         if let Err(e) = inner.write(&line) {
             // Do not leave half a line for the next event to be glued to; if
             // rollback cannot be guaranteed, poison the writer.
@@ -320,6 +606,9 @@ impl AuditLog {
             inner.trailing = true;
         }
         inner.good_len += line.len() as u64;
+        if receipt.is_some() {
+            inner.chain = receipt;
+        }
         Ok(())
     }
 }
@@ -638,5 +927,155 @@ mod tests {
         cursor_at_end.seek(SeekFrom::End(0)).unwrap();
         let adopted = AuditLog::from_file(cursor_at_end);
         assert!(adopted.poisoned().is_none());
+    }
+    fn identity(n: u8) -> BrokerIdentity {
+        BrokerIdentity::from_root(&[n; 32])
+    }
+
+    fn admin(target: &str) -> AuditEvent<'_> {
+        AuditEvent::Admin {
+            action: "set",
+            uid: Some(0),
+            namespace: Some(Namespace::Service),
+            target,
+            detail: "",
+        }
+    }
+
+    fn begin(seat: &str) -> AuditEvent<'_> {
+        AuditEvent::Begin {
+            ticket: TicketId::from_bytes([9; 16]),
+            seat,
+            uid: Some(4242),
+            namespace: Namespace::Provider,
+            row: "llm",
+            method: "POST",
+            path: "/v1/messages",
+            stream: false,
+            generation: 1,
+            request_digest: "d".into(),
+            request_bytes: 2,
+        }
+    }
+
+    /// #tooth: with an identity attached every record carries a chained
+    /// Ed448 receipt; `Begin` is an admission bound to its seat and uid;
+    /// reopening continues the chain; a legacy unsigned prefix is allowed.
+    #[test]
+    fn receipt_chain_signs_records_and_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.log");
+        let log = AuditLog::open(&path).unwrap();
+        log.append(&admin("legacy")).unwrap();
+        log.attach_receipts(identity(1)).unwrap();
+        log.append(&begin("alice")).unwrap();
+        log.append_trailing(&AuditEvent::End {
+            ticket: TicketId::from_bytes([9; 16]),
+            status: 200,
+            bytes: 1,
+            withheld: false,
+        })
+        .unwrap();
+        drop(log);
+
+        let log = AuditLog::open(&path).unwrap();
+        let head = log.receipt_head().unwrap();
+        assert_eq!(head.body.seq, 1);
+        log.attach_receipts(identity(1)).unwrap();
+        log.append(&admin("after-reopen")).unwrap();
+        drop(log);
+
+        let bytes = std::fs::read(&path).unwrap();
+        let desc = *identity(1).descriptor();
+        let summary = verify_receipts(&bytes, &desc).unwrap();
+        assert_eq!(summary.unsigned_prefix, 1);
+        assert_eq!(summary.signed, 3);
+        assert_eq!(summary.admissions, 1);
+        assert_eq!(summary.head.unwrap().body.seq, 2);
+
+        let text = String::from_utf8(bytes).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let rec: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(rec["event"], "begin");
+        let receipt = BrokerEd448Receipt::from_hex(rec["receipt"].as_str().unwrap()).unwrap();
+        assert_eq!(receipt.body.kind, ReceiptKind::Admission);
+        assert_eq!(receipt.body.seq, 0);
+        assert_eq!(receipt.body.prev, [0; 32]);
+        assert_eq!(receipt.body.operator_id, desc.operator_id);
+        assert_eq!(
+            receipt.body.agent,
+            agent_subject(&[b"seat", b"alice", &4242u32.to_le_bytes()])
+        );
+        receipt.verify(&desc).unwrap();
+    }
+
+    /// #tooth: altering any signed record breaks reopen and verification;
+    /// a log signed by another broker is refused at attach and by the
+    /// verifier; an unsigned append after the chain began is refused.
+    #[test]
+    fn receipt_chain_rejects_tamper_other_brokers_and_unsigned_appends() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.log");
+        let log = AuditLog::open(&path).unwrap();
+        log.attach_receipts(identity(1)).unwrap();
+        for seat in ["a", "b", "c"] {
+            log.append(&begin(seat)).unwrap();
+        }
+        drop(log);
+        let good = std::fs::read(&path).unwrap();
+        let desc = *identity(1).descriptor();
+        verify_receipts(&good, &desc).unwrap();
+
+        // Another broker's descriptor.
+        assert!(matches!(
+            verify_receipts(&good, identity(2).descriptor()),
+            Err(ReceiptLogError::Receipt {
+                err: ReceiptError::OperatorMismatch,
+                ..
+            })
+        ));
+        let log = AuditLog::open(&path).unwrap();
+        assert!(log.attach_receipts(identity(2)).is_err());
+        // Without an identity the signed log takes no unsigned records.
+        assert!(log.append(&admin("x")).is_err());
+        drop(log);
+        assert_eq!(std::fs::read(&path).unwrap(), good);
+
+        // Record content changed (seat "b" -> "x" keeps the length).
+        let text = String::from_utf8(good.clone()).unwrap();
+        let tampered = text.replacen(r#""seat":"b""#, r#""seat":"x""#, 1);
+        assert_ne!(tampered, text);
+        std::fs::write(&path, &tampered).unwrap();
+        assert!(AuditLog::open(&path).is_err());
+        assert!(verify_receipts(tampered.as_bytes(), &desc).is_err());
+
+        // A record deleted from the middle breaks the links.
+        let mut lines: Vec<&str> = text.lines().collect();
+        lines.remove(1);
+        let dropped = lines.join("\n") + "\n";
+        std::fs::write(&path, &dropped).unwrap();
+        assert!(AuditLog::open(&path).is_err());
+        assert!(verify_receipts(dropped.as_bytes(), &desc).is_err());
+
+        // A receipt's signature altered: links and digests still hold (the
+        // chain hash is over the whole receipt, so alter the last one), but
+        // the signature does not.
+        let last = text.lines().last().unwrap();
+        let sig_at = last.len() - 3;
+        let mut bad_last = last.to_owned();
+        let flipped = if &last[sig_at..sig_at + 1] == "0" {
+            "1"
+        } else {
+            "0"
+        };
+        bad_last.replace_range(sig_at..sig_at + 1, flipped);
+        let forged = text.replacen(last, &bad_last, 1);
+        assert!(matches!(
+            verify_receipts(forged.as_bytes(), &desc),
+            Err(ReceiptLogError::Receipt { line: 3, .. })
+        ));
+        std::fs::write(&path, &forged).unwrap();
+        let log = AuditLog::open(&path).unwrap();
+        assert!(log.attach_receipts(identity(1)).is_err());
     }
 }

@@ -12,6 +12,7 @@ pub mod journal;
 pub mod macaroon;
 pub mod path;
 pub mod proto;
+pub mod receipt;
 pub mod seal;
 pub mod secret;
 

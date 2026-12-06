@@ -1907,7 +1907,7 @@ impl ChannelVault {
         }
         audit
             .append(&AuditEvent::Admin {
-                action: "channel_state_sign",
+                action: keygate_core::audit::ACTION_CHANNEL_STATE_SIGN,
                 uid: Some(uid),
                 namespace: None,
                 target: &hex::encode(update.channel_id),
