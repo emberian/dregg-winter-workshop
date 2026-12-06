@@ -6,6 +6,7 @@
 //! 12-round permutation.
 
 pub mod bitsliced;
+pub mod pow;
 pub mod simd;
 
 pub use simd::{KeccakBackend, hash_nodes_batch, hash_salted_nodes_batch, keccak_p12_batch};
