@@ -420,3 +420,191 @@ fn clustered_fullwidth_freivalds_grid_uses_no_static_bank_and_verifies_slash_cer
     }
     assert_eq!(convicted, BTreeSet::from([3, 17]));
 }
+
+/// Adversarial falsifier: a fast Byzantine liar responds FIRST while honest workers answer in order.
+/// A device honoring `quorum` strictly stops after `quorum` answers. With `quorum = strips + e`,
+/// `Grid2D` under fresh post-commit Freivalds still receives `strips` honest answers, decodes in
+/// one round without stalling, and emits a verified `SlashCert` against the fast liar.
+#[test]
+fn postcommit_freivalds_survives_fast_byzantine_liar_without_stall() {
+    let mut rng = Xof::new(&[b"fast-byz-quorum"]);
+    let (k, n_cols, strips, e) = (32, 32, 4, 1);
+    let n = strips + e; // 5 workers in one cluster (1 fast liar + 4 honest)
+    let w = Mat::rand(k, n_cols, &mut rng);
+    let x = Mat::rand(16, k, &mut rng);
+    let fountain = ColumnFountain::new(k, n_cols, strips).unwrap();
+    let (mut fleet, workers) = Fleet::new(&w, &fountain, n, 0, &[0]); // worker 0 is Byzantine & FIRST!
+    let digests: BTreeMap<u32, [u8; 32]> = (0..n as u32)
+        .map(|t| (t, fleet.strip_digests[t as usize]))
+        .collect();
+    let grid = Grid2D::new_clustered_fullwidth(
+        fountain,
+        vec![(0..n as u32).collect()],
+        e,
+        0,
+        w.clone(),
+        digests,
+        workers.clone(),
+    )
+    .unwrap();
+
+    // Wrapper StripDevice that stops strictly at `quorum` responses (simulating fast-quorum cutoff).
+    struct StrictQuorum<'a>(&'a mut Fleet);
+    impl StripDevice for StrictQuorum<'_> {
+        fn answer(&mut self, task: u32, context: [u8; 32], query: &Mat) -> Option<SignedResponse> {
+            self.0.answer(task, context, query)
+        }
+        fn answer_subset(
+            &mut self,
+            tasks: &[u32],
+            context: [u8; 32],
+            query: &Mat,
+            quorum: usize,
+        ) -> Vec<SignedResponse> {
+            tasks
+                .iter()
+                .take(quorum)
+                .filter_map(|&t| self.0.answer(t, context, query))
+                .collect()
+        }
+    }
+
+    let mut code = ClearRows::new(x.clone(), 4, &w);
+    let ids: Vec<u64> = (0..4).collect();
+    let out = grid
+        .run_with_entropy(&mut code, &ids, &mut StrictQuorum(&mut fleet), &[0x19u8; 32])
+        .expect("fast Byzantine liar must NOT stall post-commit Freivalds");
+    assert_eq!(out.output, matmul(&x, &w));
+    assert!(out.failed.is_empty(), "zero droplets should stall");
+    let mut convicted = BTreeSet::new();
+    for d in &out.droplets {
+        let q = d.blamed_query.as_ref().expect("liar query captured");
+        for cert in &d.certs {
+            let strip = fountain.strip_for(&w, cert.accused_task);
+            cert.verify_against_strip(d.id, q, &strip, &workers).unwrap();
+            convicted.insert(cert.accused_task);
+        }
+    }
+    assert_eq!(convicted, BTreeSet::from([0]));
+}
+
+/// Adversarial falsifier: when Byzantine workers exceed `e` on one cluster and force `StallAfterBlame`,
+/// `Grid2D` MUST still build, verify, and return `SlashCert`s via `DropletFailure::StallBlamed`
+/// so stall-forcing liars never escape slashing.
+#[test]
+fn stall_after_blame_still_emits_verified_slash_certs() {
+    let mut rng = Xof::new(&[b"stall-blame-certs"]);
+    let (k, n_cols, strips, e) = (24, 32, 4, 1);
+    // 2 disjoint clusters of 5 workers each:
+    // cluster 0 (`0..5`) has 2 liars (`0, 1`) -> only 3 < 4 honest -> StallAfterBlame!
+    // cluster 1 (`5..10`) is clean -> enough droplets still succeed for ClearRows/Sprayer!
+    let n = 10;
+    let w = Mat::rand(k, n_cols, &mut rng);
+    let x = Mat::rand(8, k, &mut rng);
+    let fountain = ColumnFountain::new(k, n_cols, strips).unwrap();
+    let (mut fleet, workers) = Fleet::new(&w, &fountain, n, 0, &[0, 1]);
+    let digests: BTreeMap<u32, [u8; 32]> = (0..n as u32)
+        .map(|t| (t, fleet.strip_digests[t as usize]))
+        .collect();
+    let clusters = vec![(0..5u32).collect(), (5..10u32).collect()];
+    let params = crate::security::Params::new(crate::security::SecurityTier::TestFast, k, 2, 1).unwrap();
+    let hint = crate::raa::WeightHint::new(w.clone(), &params, &[0x22u8; 32]);
+    let grid = Grid2D::new_clustered_fullwidth(
+        fountain,
+        clusters,
+        e,
+        0,
+        w.clone(),
+        digests,
+        workers.clone(),
+    )
+    .unwrap();
+
+    // Droplets 0, 2, 4 -> cluster 0 (stalls with 2 liars); droplets 1, 3, 5, 7 -> cluster 1 (succeeds).
+    // Even if ignite stalls, test a run where cluster 1 supplies enough droplets (`needed = 3`)!
+    // Cluster routing is `idx % 2`: idx 0, 2, 4 -> cluster 0 (stalls); idx 1, 3, 5 -> cluster 1 (succeeds).
+    let ids: Vec<u64> = vec![0, 1, 2, 3, 4, 5];
+    let mut sp = crate::spray::Sprayer::new(&params, &hint, &[0x33u8; 32], &x, b"sb");
+    let out = grid
+        .run_with_entropy(&mut sp, &ids, &mut fleet, &[0x44u8; 32])
+        .expect("honest cluster completes ignite while stalled cluster yields slash certs");
+    assert_eq!(out.output, matmul(&x, &w));
+    assert!(!out.failed.is_empty(), "poisoned cluster must fail with StallBlamed");
+
+    let mut convicted = BTreeSet::new();
+    for &(droplet_id, ref fail) in &out.failed {
+        match fail {
+            DropletFailure::StallBlamed { have, need, bad, certs, blamed_query } => {
+                assert_eq!((*have, *need), (3, 4));
+                assert_eq!(bad.len(), 2);
+                assert_eq!(certs.len(), 2);
+                for cert in certs {
+                    let strip = fountain.strip_for(&w, cert.accused_task);
+                    cert.verify_against_strip(droplet_id, blamed_query, &strip, &workers).unwrap();
+                    convicted.insert(cert.accused_task);
+                }
+            }
+            other => panic!("expected StallBlamed with verified certs, got {other:?}"),
+        }
+    }
+    assert_eq!(convicted, BTreeSet::from([0, 1]));
+}
+
+/// Regression falsifier: under post-commit Freivalds, the initial hard blocking quorum MUST stay
+/// at `strips` (not `strips + e`), so a hung straggler in an honest cluster never blocks a round
+/// once `strips` honest answers have arrived.
+#[test]
+fn postcommit_freivalds_does_not_block_on_hung_worker_when_honest_quorum_ready() {
+    let mut rng = Xof::new(&[b"hung-worker-quorum"]);
+    let (k, n_cols, strips, e) = (16, 16, 1, 1);
+    let n = 2;
+    let w = Mat::rand(k, n_cols, &mut rng);
+    let x = Mat::rand(4, k, &mut rng);
+    let fountain = ColumnFountain::new(k, n_cols, strips).unwrap();
+    let (mut fleet, workers) = Fleet::new(&w, &fountain, n, 0, &[]);
+    let digests: BTreeMap<u32, [u8; 32]> = (0..n as u32)
+        .map(|t| (t, fleet.strip_digests[t as usize]))
+        .collect();
+    let grid = Grid2D::new_clustered_fullwidth(
+        fountain,
+        vec![vec![0, 1]],
+        e,
+        0,
+        w.clone(),
+        digests,
+        workers,
+    )
+    .unwrap();
+
+    // Task 0 is honest and fast; task 1 is hung and never answers.
+    // Panic if Grid2D asks for a blocking quorum > 1 (which would stall on hung task 1).
+    struct HungTaskOne<'a>(&'a mut Fleet);
+    impl StripDevice for HungTaskOne<'_> {
+        fn answer(&mut self, task: u32, context: [u8; 32], query: &Mat) -> Option<SignedResponse> {
+            if task == 1 {
+                return None;
+            }
+            self.0.answer(task, context, query)
+        }
+        fn answer_subset(
+            &mut self,
+            tasks: &[u32],
+            context: [u8; 32],
+            query: &Mat,
+            quorum: usize,
+        ) -> Vec<SignedResponse> {
+            assert_eq!(quorum, 1, "hard quorum must stay at strips=1 so hung task 1 cannot stall");
+            tasks
+                .iter()
+                .filter_map(|&t| self.answer(t, context, query))
+                .collect()
+        }
+    }
+
+    let mut code = ClearRows::new(x.clone(), 2, &w);
+    let out = grid
+        .run_with_entropy(&mut code, &[0, 1], &mut HungTaskOne(&mut fleet), &[0x55u8; 32])
+        .expect("honest worker 0 satisfies strips=1 without waiting on hung worker 1");
+    assert_eq!(out.output, matmul(&x, &w));
+    assert!(out.failed.is_empty());
+}

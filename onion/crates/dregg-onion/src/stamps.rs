@@ -47,6 +47,12 @@ pub const BLIND_STAMP_WIRE_BYTES: usize = 32 + RSA_MOD_BYTES;
 pub const STAMP_ENVELOPE_WIRE_BYTES: usize = STAMP_MSG_BYTES + RSA_MOD_BYTES;
 /// Wire length of an [`EpochPass`]: `301 B` envelope + `4 B` authorized_ticks = `305 B`.
 pub const EPOCH_PASS_WIRE_BYTES: usize = STAMP_ENVELOPE_WIRE_BYTES + 4;
+/// Default relay-enforced denomination ceiling for one Mode A [`EpochPass`] signature.
+///
+/// Because Chaumian Blind RSA prevents the mint from inspecting `StampMsg` or cleartext fields,
+/// tick-budget enforcement MUST be bound to the mint key / relay denomination policy rather than
+/// trusting the unsigned `EpochPass::authorized_ticks` field alone.
+pub const DEFAULT_MAX_EPOCH_PASS_TICKS: u32 = 4096;
 
 /// Bandwidth stamp service tier bound into the blinded message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -355,18 +361,23 @@ fn is_zero_limbs(a: &[u64; RSA_LIMBS]) -> bool {
 
 #[inline(always)]
 fn sub_assign_limbs(a: &mut [u64; RSA_LIMBS], b: &[u64; RSA_LIMBS]) {
-    let mut borrow = 0u128;
+    let mut borrow = false;
     for i in 0..RSA_LIMBS {
-        let ai = a[i] as u128;
-        let bi = b[i] as u128 + borrow;
-        if ai >= bi {
-            a[i] = (ai - bi) as u64;
-            borrow = 0;
-        } else {
-            a[i] = ((1u128 << 64) + ai - bi) as u64;
-            borrow = 1;
-        }
+        let (d1, b1) = a[i].overflowing_sub(b[i]);
+        let (d2, b2) = d1.overflowing_sub(borrow as u64);
+        a[i] = d2;
+        borrow = b1 | b2;
     }
+}
+
+/// Single-limb multiply-add with single-`u64` carry: `(acc + a * b + carry) -> (lo, hi)`.
+/// Exact because `(2^64 - 1) + (2^64 - 1)^2 + (2^64 - 1) = 2^128 - 1`.
+#[inline(always)]
+fn mac_u64(acc: u64, a: u64, b: u64, carry: u64) -> (u64, u64) {
+    let p = (acc as u128)
+        .wrapping_add((a as u128).wrapping_mul(b as u128))
+        .wrapping_add(carry as u128);
+    (p as u64, (p >> 64) as u64)
 }
 
 /// Exact CIOS Montgomery multiplication: returns `a * b * R^{-1} mod n` (`R = 2^{2048}`).
@@ -379,30 +390,28 @@ fn mont_mul(
 ) -> [u64; RSA_LIMBS] {
     let mut t = [0u64; RSA_LIMBS];
     let mut t_hi = 0u64;
-    let mut t_hi2: u64;
 
-    for i in 0..RSA_LIMBS {
-        let mut carry = 0u128;
-        let ai = a[i] as u128;
-        for j in 0..RSA_LIMBS {
-            let prod = t[j] as u128 + ai * (b[j] as u128) + carry;
-            t[j] = prod as u64;
-            carry = prod >> 64;
+    for &ai in a {
+        let mut carry = 0u64;
+        for (tj, &bj) in t.iter_mut().zip(b.iter()) {
+            let (lo, hi) = mac_u64(*tj, ai, bj, carry);
+            *tj = lo;
+            carry = hi;
         }
-        let sum = t_hi as u128 + carry;
-        t_hi = sum as u64;
-        t_hi2 = (sum >> 64) as u64;
+        let (sum, ov1) = t_hi.overflowing_add(carry);
+        t_hi = sum;
+        let t_hi2 = ov1 as u64;
 
-        let m = t[0].wrapping_mul(n0_prime) as u128;
-        let mut c2 = (t[0] as u128 + m * (n[0] as u128)) >> 64;
+        let m = t[0].wrapping_mul(n0_prime);
+        let (_, mut c2) = mac_u64(t[0], m, n[0], 0);
         for j in 1..RSA_LIMBS {
-            let prod = t[j] as u128 + m * (n[j] as u128) + c2;
-            t[j - 1] = prod as u64;
-            c2 = prod >> 64;
+            let (lo, hi) = mac_u64(t[j], m, n[j], c2);
+            t[j - 1] = lo;
+            c2 = hi;
         }
-        let sum2 = t_hi as u128 + c2;
-        t[RSA_LIMBS - 1] = sum2 as u64;
-        t_hi = t_hi2.wrapping_add((sum2 >> 64) as u64);
+        let (sum2, ov2) = t_hi.overflowing_add(c2);
+        t[RSA_LIMBS - 1] = sum2;
+        t_hi = t_hi2.wrapping_add(ov2 as u64);
     }
 
     if t_hi != 0 || ge_limbs(&t, n) {
@@ -411,7 +420,108 @@ fn mont_mul(
     t
 }
 
-/// Compute `x^{65537} mod n` in pure-Rust CIOS Montgomery arithmetic (`16` squarings + `1` mul).
+/// Montgomery reduction of a 4096-bit product `u < n * R` into `u * R^{-1} mod n`.
+#[inline(always)]
+fn mont_reduce_wide(
+    mut u: [u64; 2 * RSA_LIMBS],
+    n: &[u64; RSA_LIMBS],
+    n0_prime: u64,
+) -> [u64; RSA_LIMBS] {
+    let mut u_top = 0u64;
+    for i in 0..RSA_LIMBS {
+        let m = u[i].wrapping_mul(n0_prime);
+        let (_, mut c) = mac_u64(u[i], m, n[0], 0);
+        let row = &mut u[i + 1..i + RSA_LIMBS];
+        for (uj, &nj) in row.iter_mut().zip(&n[1..]) {
+            let (lo, hi) = mac_u64(*uj, m, nj, c);
+            *uj = lo;
+            c = hi;
+        }
+        let (s, mut ov) = u[i + RSA_LIMBS].overflowing_add(c);
+        u[i + RSA_LIMBS] = s;
+        for w in &mut u[i + RSA_LIMBS + 1..] {
+            if !ov {
+                break;
+            }
+            let (s2, ov2) = w.overflowing_add(1);
+            *w = s2;
+            ov = ov2;
+        }
+        if ov {
+            u_top = u_top.wrapping_add(1);
+        }
+    }
+    let mut out = [0u64; RSA_LIMBS];
+    out.copy_from_slice(&u[RSA_LIMBS..]);
+    if u_top != 0 || ge_limbs(&out, n) {
+        sub_assign_limbs(&mut out, n);
+    }
+    out
+}
+
+/// Dedicated symmetric Montgomery squaring: returns `a^2 * R^{-1} mod n` (`496 + 32` mul vs `1024`).
+#[inline(always)]
+fn mont_sqr(a: &[u64; RSA_LIMBS], n: &[u64; RSA_LIMBS], n0_prime: u64) -> [u64; RSA_LIMBS] {
+    let mut u = [0u64; 2 * RSA_LIMBS];
+    // 1. Accumulate strictly upper-triangular cross terms a[i] * a[j] (j > i).
+    for i in 0..RSA_LIMBS - 1 {
+        let ai = a[i];
+        let mut carry = 0u64;
+        let dst = &mut u[2 * i + 1..i + RSA_LIMBS];
+        for (uj, &aj) in dst.iter_mut().zip(&a[i + 1..]) {
+            let (lo, hi) = mac_u64(*uj, ai, aj, carry);
+            *uj = lo;
+            carry = hi;
+        }
+        u[i + RSA_LIMBS] = carry;
+    }
+    // 2. Double all cross terms by shifting `u` left by 1 bit.
+    let mut bit = 0u64;
+    for w in &mut u {
+        let next_bit = *w >> 63;
+        *w = (*w << 1) | bit;
+        bit = next_bit;
+    }
+    // 3. Add diagonal squares a[i]^2 at limb positions 2*i and 2*i + 1.
+    let mut carry = 0u64;
+    for (pair, &ai) in u.chunks_exact_mut(2).zip(a.iter()) {
+        let sq = (ai as u128).wrapping_mul(ai as u128);
+        let (s0, c0) = pair[0].overflowing_add(sq as u64);
+        let (s1, c1) = s0.overflowing_add(carry);
+        pair[0] = s1;
+        let carry_mid = (c0 as u64).wrapping_add(c1 as u64);
+        let (h0, hc0) = pair[1].overflowing_add((sq >> 64) as u64);
+        let (h1, hc1) = h0.overflowing_add(carry_mid);
+        pair[1] = h1;
+        carry = (hc0 as u64).wrapping_add(hc1 as u64);
+    }
+    mont_reduce_wide(u, n, n0_prime)
+}
+
+/// Montgomery un-scaling: returns `x * R^{-1} mod n` in 1024 limb muls (half of `mont_mul(x, 1)`).
+#[inline(always)]
+fn mont_reduce(x: &[u64; RSA_LIMBS], n: &[u64; RSA_LIMBS], n0_prime: u64) -> [u64; RSA_LIMBS] {
+    let mut t = *x;
+    let mut t_hi = 0u64;
+    for _ in 0..RSA_LIMBS {
+        let m = t[0].wrapping_mul(n0_prime);
+        let (_, mut c) = mac_u64(t[0], m, n[0], 0);
+        for j in 1..RSA_LIMBS {
+            let (lo, hi) = mac_u64(t[j], m, n[j], c);
+            t[j - 1] = lo;
+            c = hi;
+        }
+        let (sum, ov) = t_hi.overflowing_add(c);
+        t[RSA_LIMBS - 1] = sum;
+        t_hi = ov as u64;
+    }
+    if t_hi != 0 || ge_limbs(&t, n) {
+        sub_assign_limbs(&mut t, n);
+    }
+    t
+}
+
+/// Compute `x^{65537} mod n` in pure-Rust Montgomery arithmetic (`16` symmetric squarings + `1` mul + reduce).
 #[inline]
 fn rsa_pow_65537_mont(
     x: &[u64; RSA_LIMBS],
@@ -419,15 +529,13 @@ fn rsa_pow_65537_mont(
     r2: &[u64; RSA_LIMBS],
     n0_prime: u64,
 ) -> [u64; RSA_LIMBS] {
-    let mut one = [0u64; RSA_LIMBS];
-    one[0] = 1;
     let x_m = mont_mul(x, r2, n, n0_prime);
     let mut acc = x_m;
     for _ in 0..16 {
-        acc = mont_mul(&acc, &acc, n, n0_prime);
+        acc = mont_sqr(&acc, n, n0_prime);
     }
     acc = mont_mul(&acc, &x_m, n, n0_prime);
-    mont_mul(&acc, &one, n, n0_prime)
+    mont_reduce(&acc, n, n0_prime)
 }
 
 /// Compute `(a * b) mod n` in CIOS Montgomery arithmetic for canonical `a, b < n`.
@@ -811,6 +919,12 @@ impl ExactNullifierTable {
         self.len == 0
     }
 
+    /// Returns `true` if inserting one fresh nonce would exceed the `7/8` load cap at `max_capacity`.
+    #[inline]
+    pub fn is_full(&self) -> bool {
+        self.slots.len() >= self.max_capacity && (self.len + 1) * 8 > self.slots.len() * 7
+    }
+
     pub fn capacity(&self) -> usize {
         self.slots.len()
     }
@@ -832,6 +946,7 @@ pub struct RelayStampVerifier {
     epoch: u64,
     mint_pk: BlindRsaPublicKey,
     nullifiers: ExactNullifierTable,
+    max_epoch_pass_ticks: u32,
 }
 
 impl RelayStampVerifier {
@@ -847,7 +962,19 @@ impl RelayStampVerifier {
             epoch,
             mint_pk,
             nullifiers: ExactNullifierTable::new(initial_capacity, max_capacity),
+            max_epoch_pass_ticks: DEFAULT_MAX_EPOCH_PASS_TICKS,
         }
+    }
+
+    /// Configure the relay-enforced denomination ceiling (maximum ticks one `ConveyorEpochPass`
+    /// blind signature from `mint_pk` may authorize).
+    pub fn with_max_epoch_pass_ticks(mut self, max_epoch_pass_ticks: u32) -> Self {
+        self.max_epoch_pass_ticks = max_epoch_pass_ticks;
+        self
+    }
+
+    pub fn max_epoch_pass_ticks(&self) -> u32 {
+        self.max_epoch_pass_ticks
     }
 
     pub fn relay_id(&self) -> u32 {
@@ -867,6 +994,17 @@ impl RelayStampVerifier {
         self.epoch = next_epoch;
         self.mint_pk = next_mint_pk;
         self.nullifiers.clear();
+    }
+
+    /// Rotate to `next_epoch` with a new mint key and denomination tick ceiling.
+    pub fn rotate_epoch_with_cap(
+        &mut self,
+        next_epoch: u64,
+        next_mint_pk: BlindRsaPublicKey,
+        max_epoch_pass_ticks: u32,
+    ) {
+        self.rotate_epoch(next_epoch, next_mint_pk);
+        self.max_epoch_pass_ticks = max_epoch_pass_ticks;
     }
 
     /// Verify and atomically spend a Mode B stateless stamp (`288 B` compact wire form) under
@@ -911,10 +1049,13 @@ impl RelayStampVerifier {
                 want: expected_tier as u8,
             });
         }
-        // A replayed nonce is rejected by an O(1) lookup before paying for RSA-2048 (~17 2048-bit
-        // Montgomery products). The insert below still runs only after the signature verifies.
+        // Reject replayed nonces and full-table DoS floods in O(1) BEFORE paying for RSA-2048.
+        // Insertion still runs strictly AFTER signature verification so forged stamps never burn nonces.
         if self.nullifiers.contains(&env.msg.nonce) {
             return Err(StampError::DoubleSpend);
+        }
+        if self.nullifiers.is_full() {
+            return Err(StampError::NullifierTableFull);
         }
         if !self.mint_pk.verify_signature(&env.msg, &env.sig) {
             return Err(StampError::InvalidSignature);
@@ -925,12 +1066,20 @@ impl RelayStampVerifier {
         Ok(())
     }
 
-    /// Verify and spend a Mode A [`EpochPass`], enforcing `requested_ticks <= pass.authorized_ticks`.
+    /// Verify and spend a Mode A [`EpochPass`], enforcing BOTH the relay's key-bound denomination
+    /// ceiling (`pass.authorized_ticks <= self.max_epoch_pass_ticks`) and the client's self-cap
+    /// (`1 <= requested_ticks <= pass.authorized_ticks`).
     pub fn verify_and_spend_epoch_pass(
         &mut self,
         pass: &EpochPass,
         requested_ticks: u32,
     ) -> Result<(), StampError> {
+        if self.max_epoch_pass_ticks == 0 || pass.authorized_ticks > self.max_epoch_pass_ticks {
+            return Err(StampError::TickCapExceeded {
+                requested: pass.authorized_ticks,
+                authorized: self.max_epoch_pass_ticks,
+            });
+        }
         if requested_ticks == 0 || requested_ticks > pass.authorized_ticks {
             return Err(StampError::TickCapExceeded {
                 requested: requested_ticks,
@@ -1123,5 +1272,88 @@ mod tests {
             verifier.verify_and_spend_epoch_pass(&rt, 512),
             Err(StampError::DoubleSpend)
         );
+    }
+
+    #[test]
+    fn epoch_pass_rejects_forged_authorized_ticks_above_relay_denomination_cap() {
+        let mint = BlindRsaMint::keygen_from_seed([0x88u8; 32]);
+        let pk = mint.public_key().clone();
+        let msg = StampMsg::random(7, 3, StampTier::ConveyorEpochPass);
+        let env = mint.issue_blind_stamp(&msg).unwrap();
+
+        let mut verifier = RelayStampVerifier::new(3, 7, pk, 64, 1024)
+            .with_max_epoch_pass_ticks(512);
+
+        // Attacker inflates unsigned `authorized_ticks` to u32::MAX (or even 513).
+        let inflated = EpochPass {
+            envelope: env,
+            authorized_ticks: u32::MAX,
+        };
+        assert_eq!(
+            verifier.verify_and_spend_epoch_pass(&inflated, 10_000),
+            Err(StampError::TickCapExceeded {
+                requested: u32::MAX,
+                authorized: 512,
+            })
+        );
+        // Even requesting 1 tick with an inflated header is rejected without burning the nonce.
+        assert_eq!(
+            verifier.verify_and_spend_epoch_pass(&inflated, 1),
+            Err(StampError::TickCapExceeded {
+                requested: u32::MAX,
+                authorized: 512,
+            })
+        );
+        assert_eq!(verifier.spent_count(), 0);
+
+        // Legitimate pass within the denomination ceiling spends cleanly once.
+        let valid = EpochPass {
+            envelope: env,
+            authorized_ticks: 512,
+        };
+        verifier.verify_and_spend_epoch_pass(&valid, 512).unwrap();
+        assert_eq!(verifier.spent_count(), 1);
+    }
+
+    #[test]
+    fn mont_sqr_and_reduce_match_biguint_on_extremes() {
+        let mint = BlindRsaMint::keygen_from_seed([0xA5u8; 32]);
+        let pk = mint.public_key();
+        let n_big = BigUint::from_bytes_be(pk.modulus_be());
+        let e_big = BigUint::from(RSA_PUBLIC_EXPONENT);
+
+        let mut vectors: Vec<[u8; RSA_MOD_BYTES]> = vec![
+            [0u8; RSA_MOD_BYTES],
+            {
+                let mut b = [0u8; RSA_MOD_BYTES];
+                b[RSA_MOD_BYTES - 1] = 1;
+                b
+            },
+            {
+                let mut b = [0u8; RSA_MOD_BYTES];
+                b[RSA_MOD_BYTES - 1] = 2;
+                b
+            },
+            biguint_to_bytes_be(&(&n_big - BigUint::from(1u32))).unwrap(),
+            biguint_to_bytes_be(&(&n_big - BigUint::from(2u32))).unwrap(),
+            biguint_to_bytes_be(&(&n_big >> 1)).unwrap(),
+        ];
+        for _ in 0..32 {
+            let mut b = [0u8; RSA_MOD_BYTES];
+            OsRng.fill_bytes(&mut b);
+            b[0] &= 0x7f;
+            vectors.push(b);
+        }
+        for (i, x_bytes) in vectors.iter().enumerate() {
+            let x_big = BigUint::from_bytes_be(x_bytes);
+            let want = biguint_to_bytes_be(&x_big.modpow(&e_big, &n_big)).unwrap();
+            let got = limbs_to_bytes_be(&rsa_pow_65537_mont(
+                &bytes_be_to_limbs(x_bytes),
+                &pk.n,
+                &pk.r2,
+                pk.n0_prime,
+            ));
+            assert_eq!(got, want, "extreme vector {i} mismatch");
+        }
     }
 }

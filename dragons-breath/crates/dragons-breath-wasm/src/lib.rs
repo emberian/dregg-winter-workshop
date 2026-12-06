@@ -162,9 +162,17 @@ fn code(e: &TriadError) -> f64 {
         TriadError::UnpinnedMeasurement(_) => 4.0,
         TriadError::ReportDataMismatch(_) => 5.0,
         TriadError::DuplicateShardKey => 6.0,
-        TriadError::VendorCount { .. } => 7.0,
+        TriadError::VendorCount { .. }
+        | TriadError::EnclaveCount { .. }
+        | TriadError::VendorConcentration { .. } => 7.0,
         TriadError::ReplayedNonce => 8.0,
-        TriadError::Policy { .. } | TriadError::TcbBelowPolicy(_) | TriadError::Revoked(_) => 9.0,
+        TriadError::Policy { .. }
+        | TriadError::TcbBelowPolicy(_)
+        | TriadError::Revoked(_)
+        | TriadError::InvalidQuorumSpec(_)
+        | TriadError::ShareCountMismatch { .. }
+        | TriadError::ThresholdNotMet { .. }
+        | TriadError::DuplicateShareIndex(_) => 9.0,
     }
 }
 

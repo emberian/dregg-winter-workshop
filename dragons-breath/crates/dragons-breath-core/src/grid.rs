@@ -110,6 +110,15 @@ pub enum GridError<E: Debug> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DropletFailure {
     Decode(FountainError),
+    /// Post-commit verification stalled because too many workers lied (`have < need`), while
+    /// preserving verified [`SlashCert`]s so stall-forcing Byzantine workers never escape slashing.
+    StallBlamed {
+        have: usize,
+        need: usize,
+        bad: Vec<Blame>,
+        certs: Vec<SlashCert>,
+        blamed_query: Mat,
+    },
     /// Decoding succeeded but the assembled response failed the row layer's spark check.
     Spark,
 }
@@ -412,15 +421,29 @@ impl Grid2D {
             let refs: Vec<&Mat> = mats.iter().collect();
             self.fountain.decode(&tasks, &refs, self.e)?
         };
-        let mut certs = Vec::with_capacity(dec.bad.len());
-        for b in &dec.bad {
+        let certs = self.build_and_verify_certs(id, query, context, &dec.bad, &answers)?;
+        let blamed_query = if certs.is_empty() { None } else { Some(query.clone()) };
+        let outcome = DropletOutcome { id, answered: answers.len(), bad: dec.bad, certs, blamed_query };
+        Ok((dec.product, outcome))
+    }
+
+    fn build_and_verify_certs(
+        &self,
+        id: u64,
+        query: &Mat,
+        context: [u8; 32],
+        bad: &[Blame],
+        answers: &[SignedResponse],
+    ) -> Result<Vec<SlashCert>, FountainError> {
+        let mut certs = Vec::with_capacity(bad.len());
+        for b in bad {
             let cert = SlashCert::new(
                 self.fountain.strips,
                 self.e,
                 context,
                 b.flat,
                 b.task,
-                answers.clone(),
+                answers.to_vec(),
             );
             if let Some(w) = &self.blame_weight {
                 let strip = self.fountain.strip_for(w, b.task);
@@ -429,9 +452,66 @@ impl Grid2D {
             }
             certs.push(cert);
         }
-        let blamed_query = if certs.is_empty() { None } else { Some(query.clone()) };
-        let outcome = DropletOutcome { id, answered: answers.len(), bad: dec.bad, certs, blamed_query };
-        Ok((dec.product, outcome))
+        Ok(certs)
+    }
+
+    fn decode_accepted_for_run(
+        &self,
+        id: u64,
+        query: &Mat,
+        context: [u8; 32],
+        post_commit_entropy: &[u8; 32],
+        answers: &[SignedResponse],
+    ) -> Result<(Mat, DropletOutcome), DropletFailure> {
+        let dec_res = if self.fresh_fullwidth {
+            match self.blame_weight.as_ref() {
+                Some(w) => self.fountain.decode_postcommit_fullwidth_freivalds(
+                    query,
+                    w,
+                    &context,
+                    post_commit_entropy,
+                    answers,
+                ),
+                None => Err(FountainError::Shape),
+            }
+        } else if let Some(spark) = &self.spark {
+            self.fountain
+                .decode_postcommit_freivalds(query, spark, &context, post_commit_entropy, answers)
+        } else {
+            let tasks: Vec<u32> = answers.iter().map(|a| a.task).collect();
+            let mats: Vec<Mat> = answers.iter().map(SignedResponse::to_mat).collect();
+            let refs: Vec<&Mat> = mats.iter().collect();
+            self.fountain.decode(&tasks, &refs, self.e)
+        };
+        match dec_res {
+            Ok(dec) => {
+                let certs = self
+                    .build_and_verify_certs(id, query, context, &dec.bad, answers)
+                    .map_err(DropletFailure::Decode)?;
+                let blamed_query = if certs.is_empty() { None } else { Some(query.clone()) };
+                let outcome =
+                    DropletOutcome { id, answered: answers.len(), bad: dec.bad, certs, blamed_query };
+                Ok((dec.product, outcome))
+            }
+            Err(FountainError::StallAfterBlame { have, need, bad }) => {
+                match self.build_and_verify_certs(id, query, context, &bad, answers) {
+                    Ok(certs) if !certs.is_empty() => Err(DropletFailure::StallBlamed {
+                        have,
+                        need,
+                        bad,
+                        certs,
+                        blamed_query: query.clone(),
+                    }),
+                    Ok(_) => Err(DropletFailure::Decode(FountainError::StallAfterBlame {
+                        have,
+                        need,
+                        bad,
+                    })),
+                    Err(e) => Err(DropletFailure::Decode(e)),
+                }
+            }
+            Err(e) => Err(DropletFailure::Decode(e)),
+        }
     }
 
     /// Run the whole pipeline for the given droplet ids against a fleet of devices.
@@ -478,18 +558,24 @@ impl Grid2D {
             let cluster = &self.clusters[idx % self.clusters.len()];
             debug_assert!(cluster.iter().all(|&t| task_point(t) == t + 1));
             stats.upload_bytes += 4 * query.d.len() * cluster.len();
+            // Under post-commit Freivalds, keep the hard blocking quorum at `strips` so hung
+            // workers never stall an honest quorum; if fast Byzantine liars crowd out honest
+            // workers (`StallBlamed`), perform a single targeted top-up from the remaining tasks.
             let quorum = if self.uses_postcommit_freivalds() {
                 self.fountain.strips.min(cluster.len())
             } else {
                 self.fountain.strips + 2 * self.e
             };
             let answers = devices.answer_subset(cluster, context, &query, quorum);
+            let mut responded: BTreeSet<u32> = BTreeSet::new();
             for a in &answers {
                 stats.return_bytes += a.bytes();
                 stats.return_value_bytes += 4 * a.values.len();
+                responded.insert(a.task);
             }
             stats.clear_response_bytes += 4 * query.r * self.fountain.n_cols;
             let allowed: BTreeSet<u32> = cluster.iter().copied().collect();
+            let mut accepted = self.accept(context, query.r, Some(&allowed), answers);
             let mut drop_ent = [0u8; 32];
             let mut h = blake3::Hasher::new();
             h.update(b"dragons-breath/grid-droplet-postcommit/v1");
@@ -497,8 +583,44 @@ impl Grid2D {
             h.update(&id.to_le_bytes());
             drop_ent.copy_from_slice(h.finalize().as_bytes());
 
-            match self.decode_droplet_with_entropy(id, &query, Some(&allowed), &drop_ent, answers) {
-                Err(e) => failed.push((id, DropletFailure::Decode(e))),
+            let mut res = self.decode_accepted_for_run(id, &query, context, &drop_ent, &accepted);
+            if let Err(DropletFailure::StallBlamed { have, need, .. }) = &res {
+                let missing = need.saturating_sub(*have);
+                let rest: Vec<u32> =
+                    cluster.iter().copied().filter(|t| !responded.contains(t)).collect();
+                if missing > 0 && rest.len() >= missing {
+                    stats.upload_bytes += 4 * query.d.len() * rest.len();
+                    let extra = devices.answer_subset(&rest, context, &query, missing);
+                    for a in &extra {
+                        stats.return_bytes += a.bytes();
+                        stats.return_value_bytes += 4 * a.values.len();
+                    }
+                    if !extra.is_empty() {
+                        let mut have_tasks: BTreeSet<u32> =
+                            accepted.iter().map(|a| a.task).collect();
+                        for a in self.accept(context, query.r, Some(&allowed), extra) {
+                            if have_tasks.insert(a.task) {
+                                accepted.push(a);
+                            }
+                        }
+                        let mut topup_ent = [0u8; 32];
+                        let mut ht = blake3::Hasher::new();
+                        ht.update(b"dragons-breath/grid-droplet-postcommit-topup/v1");
+                        ht.update(&drop_ent);
+                        topup_ent.copy_from_slice(ht.finalize().as_bytes());
+                        res = self.decode_accepted_for_run(
+                            id,
+                            &query,
+                            context,
+                            &topup_ent,
+                            &accepted,
+                        );
+                    }
+                }
+            }
+
+            match res {
+                Err(failure) => failed.push((id, failure)),
                 Ok((response, outcome)) => {
                     if code.spark_check(id, &response) {
                         good.push((id, response));

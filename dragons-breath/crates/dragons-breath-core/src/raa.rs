@@ -11,7 +11,7 @@
 //! client-private seed, so one hint serves every stage that uses the same weight. It stays on the client:
 //! a worker that learned the probe bank could forge responses that pass the check.
 
-use crate::field::{fadd, matmul, Mat, Xof};
+use crate::field::{add_slices_into, fadd, matmul, Mat, Xof};
 #[cfg(test)]
 use crate::field::dot;
 use crate::security::Params;
@@ -75,32 +75,57 @@ impl RaaCode {
         b
     }
 
-    /// `G^T M` for a `k x c` matrix, one codeword per column, computed on whole rows.
+    /// `G^T M` for a `k x c` matrix, one codeword per column, fused single-pass AVX2 accumulate.
     pub fn encode_rows(&self, m: &Mat) -> Mat {
         assert_eq!(m.r, self.k);
         assert!(!self.p1.is_empty(), "unkeyed RAA code");
         let (n, c) = (self.n(), m.c);
-        let mut a = Mat::zeros(n, c);
-        for i in 0..n {
-            a.row_mut(i).copy_from_slice(m.row(self.p1[i] as usize % self.k));
+        if n == 0 || c == 0 {
+            return Mat::zeros(n, c);
         }
+        // Fused permute + prefix-sum in one pass keeps row `i - 1` hot in L1d and avoids 2x full sweeps.
+        let mut a = Mat::zeros(n, c);
+        a.row_mut(0).copy_from_slice(m.row(self.p1[0] as usize % self.k));
         for i in 1..n {
             let (head, tail) = a.d.split_at_mut(i * c);
-            for (t, &h) in tail[..c].iter_mut().zip(&head[(i - 1) * c..]) {
-                *t = fadd(*t, h);
-            }
+            let prev = &head[(i - 1) * c..];
+            let src = m.row(self.p1[i] as usize % self.k);
+            add_slices_into(&mut tail[..c], prev, src);
         }
         let mut b = Mat::zeros(n, c);
-        for i in 0..n {
-            b.row_mut(i).copy_from_slice(a.row(self.p2[i] as usize));
-        }
+        b.row_mut(0).copy_from_slice(a.row(self.p2[0] as usize));
         for i in 1..n {
             let (head, tail) = b.d.split_at_mut(i * c);
-            for (t, &h) in tail[..c].iter_mut().zip(&head[(i - 1) * c..]) {
-                *t = fadd(*t, h);
-            }
+            let prev = &head[(i - 1) * c..];
+            let src = a.row(self.p2[i] as usize);
+            add_slices_into(&mut tail[..c], prev, src);
         }
         b
+    }
+
+    /// Allocation-free `out += G e` for a strictly-sorted sparse `N`-vector `sparse` (`[(pos, val)]`),
+    /// reusing a single caller-supplied `u` scratch slice of length `self.n()`.
+    pub(crate) fn syndrome_sparse_add(&self, sparse: &[(u32, u32)], u: &mut [u32], out: &mut [u32]) {
+        let n = self.n();
+        debug_assert_eq!(u.len(), n);
+        debug_assert_eq!(out.len(), self.k);
+        assert!(!self.p1.is_empty(), "unkeyed RAA code");
+        let mut running = 0u32;
+        let mut sp = sparse.len();
+        for i in (0..n).rev() {
+            if sp > 0 && sparse[sp - 1].0 as usize == i {
+                running = fadd(running, sparse[sp - 1].1);
+                sp -= 1;
+            }
+            u[self.p2[i] as usize] = running;
+        }
+        for i in (0..n - 1).rev() {
+            u[i] = fadd(u[i], u[i + 1]);
+        }
+        for i in 0..n {
+            let slot = self.p1[i] as usize % self.k;
+            out[slot] = fadd(out[slot], u[i]);
+        }
     }
 
     /// `G e`: the mask of an `N`-vector `e`.
