@@ -13,10 +13,10 @@ use crate::gdn_wy_vjp::{
     gdn_recurrence_vjp_m61, GdnGeom, GdnRecurrentCacheF64, GdnRecurrentCacheM61,
 };
 use crate::lora_optic::{
-    accum_grad_f64, accum_grad_sh3, LoraAdapterF64, LoraAdapterM61, LoraForwardResidual, LoraProfile,
+    accum_grad_f64, accum_grad_sh, LoraAdapterF64, LoraAdapterM61, LoraForwardResidual, LoraProfile,
     MaskedAdapterPair,
 };
-use crate::m61::{quant_m61, DetRng, MpcCtx, PrecisionContract, Sh3};
+use crate::m61::{quant_m61, DetRng, MpcCtx, PrecisionContract, Sh};
 use crate::optim::{AdapterGradF64, AdapterGradM61};
 use crate::public_bwd::{
     stacked_pair_bwd_m61, stacked_pair_fwd_m61, stacked_triple_bwd_m61, stacked_triple_fwd_m61, PublicDenseProj,
@@ -534,8 +534,8 @@ impl LayerGradsM61 {
     pub fn accum(&mut self, other: &Self) {
         let acc = |dst: &mut Option<AdapterGradM61>, src: &Option<AdapterGradM61>| {
             if let (Some(d), Some(s)) = (dst, src) {
-                accum_grad_sh3(&mut d.da, &s.da);
-                accum_grad_sh3(&mut d.db, &s.db);
+                accum_grad_sh(&mut d.da, &s.da);
+                accum_grad_sh(&mut d.db, &s.db);
             }
         };
         acc(&mut self.gdn_qkv, &other.gdn_qkv);
@@ -1049,47 +1049,47 @@ pub fn forward_backward_f64(
 
 #[derive(Clone, Debug)]
 struct MlpPreDownCacheM61 {
-    h1: Vec<Sh3>,
-    inv2: Vec<Sh3>,
+    h1: Vec<Sh>,
+    inv2: Vec<Sh>,
     res_gate: Option<LoraForwardResidual>,
     res_up: Option<LoraForwardResidual>,
-    g_val: Vec<Sh3>,
-    u_val: Vec<Sh3>,
-    g_sig: Vec<Sh3>,
-    act: Vec<Sh3>,
+    g_val: Vec<Sh>,
+    u_val: Vec<Sh>,
+    g_sig: Vec<Sh>,
+    act: Vec<Sh>,
 }
 
 #[derive(Clone, Debug)]
 enum MixerPreOutCacheM61 {
     Gdn {
-        x0: Vec<Sh3>,
-        inv1: Vec<Sh3>,
+        x0: Vec<Sh>,
+        inv1: Vec<Sh>,
         res_qkv: Option<LoraForwardResidual>,
         res_z: Option<LoraForwardResidual>,
-        z_val: Vec<Sh3>,
-        conv_pre: Vec<Sh3>,
-        conv_sig: Vec<Sh3>,
-        q_raw: Vec<Sh3>,
-        k_raw: Vec<Sh3>,
-        v_raw: Vec<Sh3>,
-        q_inv: Vec<Sh3>,
-        k_inv: Vec<Sh3>,
-        q: Vec<Sh3>,
-        k: Vec<Sh3>,
+        z_val: Vec<Sh>,
+        conv_pre: Vec<Sh>,
+        conv_sig: Vec<Sh>,
+        q_raw: Vec<Sh>,
+        k_raw: Vec<Sh>,
+        v_raw: Vec<Sh>,
+        q_inv: Vec<Sh>,
+        k_inv: Vec<Sh>,
+        q: Vec<Sh>,
+        k: Vec<Sh>,
         gdn_cache: GdnRecurrentCacheM61,
-        core: Vec<Sh3>,
-        core_inv: Vec<Sh3>,
-        z_sig: Vec<Sh3>,
-        gated: Vec<Sh3>,
+        core: Vec<Sh>,
+        core_inv: Vec<Sh>,
+        z_sig: Vec<Sh>,
+        gated: Vec<Sh>,
     },
     Gqa {
-        x0: Vec<Sh3>,
-        inv1: Vec<Sh3>,
+        x0: Vec<Sh>,
+        inv1: Vec<Sh>,
         res_q: Option<LoraForwardResidual>,
         res_k: Option<LoraForwardResidual>,
         res_v: Option<LoraForwardResidual>,
         gqa_cache: GqaCacheM61,
-        attn_out: Vec<Sh3>,
+        attn_out: Vec<Sh>,
     },
 }
 
@@ -1102,16 +1102,16 @@ enum SavedLayerM61 {
     },
     /// Strategy B2: ONLY `(x0, h1)` — skips recomputing BOTH `out_proj`/`o_proj` AND `down_proj`!
     ResidualPairB2 {
-        x0: Vec<Sh3>,
-        h1: Vec<Sh3>,
+        x0: Vec<Sh>,
+        h1: Vec<Sh>,
     },
     /// Strategy B1: ONLY `x0` — skips recomputing `down_proj`!
     LayerInputB1 {
-        x0: Vec<Sh3>,
+        x0: Vec<Sh>,
     },
 }
 
-fn add_vec_sh3(a: &[Sh3], b: &[Sh3]) -> Vec<Sh3> {
+fn add_vec_sh(a: &[Sh], b: &[Sh]) -> Vec<Sh> {
     a.iter().zip(b).map(|(&x, &y)| MpcCtx::add(x, y)).collect()
 }
 
@@ -1120,7 +1120,7 @@ fn mixer_pre_out_fwd_m61<B: PublicGemmTrainBackend>(
     cfg: &BonsaiConfig,
     base: &BaseLayer,
     masks: &mut StepLayerMasks,
-    x0: &[Sh3],
+    x0: &[Sh],
     batch_seqs: usize,
     seq_len: usize,
     chunk_w: usize,
@@ -1145,14 +1145,14 @@ fn mixer_pre_out_fwd_m61<B: PublicGemmTrainBackend>(
             };
             let res_qkv = if let Some(ref mut m) = masks.gdn_qkv {
                 let (y, res) = LoraAdapterM61::optic_fwd(m, xn1_masked.as_ref().unwrap(), ctx, frac);
-                qkv_pre = add_vec_sh3(&qkv_pre, &y);
+                qkv_pre = add_vec_sh(&qkv_pre, &y);
                 Some(res)
             } else {
                 None
             };
             let res_z = if let Some(ref mut m) = masks.gdn_z {
                 let (y, res) = LoraAdapterM61::optic_fwd(m, xn1_masked.as_ref().unwrap(), ctx, frac);
-                z_val = add_vec_sh3(&z_val, &y);
+                z_val = add_vec_sh(&z_val, &y);
                 Some(res)
             } else {
                 None
@@ -1171,9 +1171,9 @@ fn mixer_pre_out_fwd_m61<B: PublicGemmTrainBackend>(
                 frac,
             );
             let (key_dim, val_dim, qkv_dim) = (cfg.key_dim(), cfg.val_dim(), cfg.qkv_dim());
-            let mut q_raw = vec![Sh3::default(); b_tok * key_dim];
-            let mut k_raw = vec![Sh3::default(); b_tok * key_dim];
-            let mut v_raw = vec![Sh3::default(); b_tok * val_dim];
+            let mut q_raw = vec![Sh::default(); b_tok * key_dim];
+            let mut k_raw = vec![Sh::default(); b_tok * key_dim];
+            let mut v_raw = vec![Sh::default(); b_tok * val_dim];
             for r in 0..b_tok {
                 q_raw[r * key_dim..(r + 1) * key_dim].copy_from_slice(&conv_act[r * qkv_dim..r * qkv_dim + key_dim]);
                 k_raw[r * key_dim..(r + 1) * key_dim]
@@ -1240,21 +1240,21 @@ fn mixer_pre_out_fwd_m61<B: PublicGemmTrainBackend>(
             };
             let res_q = if let Some(ref mut m) = masks.attn_q {
                 let (y, res) = LoraAdapterM61::optic_fwd(m, xn1_masked.as_ref().unwrap(), ctx, frac);
-                q_pre = add_vec_sh3(&q_pre, &y);
+                q_pre = add_vec_sh(&q_pre, &y);
                 Some(res)
             } else {
                 None
             };
             let res_k = if let Some(ref mut m) = masks.attn_k {
                 let (y, res) = LoraAdapterM61::optic_fwd(m, xn1_masked.as_ref().unwrap(), ctx, frac);
-                k_pre = add_vec_sh3(&k_pre, &y);
+                k_pre = add_vec_sh(&k_pre, &y);
                 Some(res)
             } else {
                 None
             };
             let res_v = if let Some(ref mut m) = masks.attn_v {
                 let (y, res) = LoraAdapterM61::optic_fwd(m, xn1_masked.as_ref().unwrap(), ctx, frac);
-                v_pre = add_vec_sh3(&v_pre, &y);
+                v_pre = add_vec_sh(&v_pre, &y);
                 Some(res)
             } else {
                 None
@@ -1281,7 +1281,7 @@ fn mlp_pre_down_fwd_m61<B: PublicGemmTrainBackend>(
     cfg: &BonsaiConfig,
     mlp: &MlpBase,
     masks: &mut StepLayerMasks,
-    h1: &[Sh3],
+    h1: &[Sh],
     b_tok: usize,
     ctx: &mut MpcCtx,
     frac: u32,
@@ -1297,14 +1297,14 @@ fn mlp_pre_down_fwd_m61<B: PublicGemmTrainBackend>(
     };
     let res_gate = if let Some(ref mut m) = masks.mlp_gate {
         let (y, res) = LoraAdapterM61::optic_fwd(m, xn2_masked.as_ref().unwrap(), ctx, frac);
-        g_val = add_vec_sh3(&g_val, &y);
+        g_val = add_vec_sh(&g_val, &y);
         Some(res)
     } else {
         None
     };
     let res_up = if let Some(ref mut m) = masks.mlp_up {
         let (y, res) = LoraAdapterM61::optic_fwd(m, xn2_masked.as_ref().unwrap(), ctx, frac);
-        u_val = add_vec_sh3(&u_val, &y);
+        u_val = add_vec_sh(&u_val, &y);
         Some(res)
     } else {
         None
@@ -1326,7 +1326,7 @@ fn mlp_pre_down_fwd_m61<B: PublicGemmTrainBackend>(
 /// Computes ONLY `u = x A` (NEVER calls the public base projection `out_proj` or `down_proj`!).
 fn build_lora_residual_only(
     ad_mask: &mut MaskedAdapterPair,
-    x: &[Sh3],
+    x: &[Sh],
     b_tok: usize,
     ctx: &mut MpcCtx,
     frac: u32,
@@ -1339,11 +1339,11 @@ fn build_lora_residual_only(
 
 /// Output of one confidential multi-microbatch `M61` forward + backward pass.
 ///
-/// The scalar loss stays secret-shared (`loss_sh: Sh3` at `2^frac_act`) — ZERO `open_raw` / `open_f64`
+/// The scalar loss stays secret-shared (`loss_sh: Sh` at `2^frac_act`) — ZERO `open_raw` / `open_f64`
 /// occurs anywhere inside [`forward_backward_m61`]!
 #[derive(Clone, Debug)]
 pub struct ForwardBackwardM61Out {
-    pub loss_sh: Sh3,
+    pub loss_sh: Sh,
     pub grads: Vec<LayerGradsM61>,
     pub recompute_audit: RecomputeAudit,
     /// Step-level adapter masks showing amortization (`fwd_uses`, `bwd_uses` per single mask opening).
@@ -1380,12 +1380,12 @@ pub fn forward_backward_m61<B: PublicGemmTrainBackend>(
     let mut step_masks: Vec<StepLayerMasks> = loras.iter().map(|ll| ll.mask_for_step(ctx, fa)).collect();
     let mut accum_grads: Vec<LayerGradsM61> = loras.iter().map(|ll| LayerGradsM61::zeros_like(ll, ctx)).collect();
     let mut recompute_audit = RecomputeAudit::default();
-    let mut total_loss_sh = Sh3::default();
+    let mut total_loss_sh = Sh::default();
     let mut bwd_nonlin_evals_full_cache = 0u64;
 
     for &(tokens, targets) in microbatches {
         let x_emb_f64 = base.lookup_embeddings_f64(tokens);
-        let mut h: Vec<Sh3> = x_emb_f64.iter().map(|&v| ctx.share_f64(v, fa)).collect();
+        let mut h: Vec<Sh> = x_emb_f64.iter().map(|&v| ctx.share_f64(v, fa)).collect();
         let mut saved_layers: Vec<SavedLayerM61> = Vec::with_capacity(base.layers.len());
 
         // --- Forward pass across all trunk layers ---
@@ -1399,24 +1399,24 @@ pub fn forward_backward_m61<B: PublicGemmTrainBackend>(
                     let res = if let Some(ref mut m) = step_masks[l].gdn_out {
                         let gm = ctx.mask_matrix(gated, b_tok, m.k);
                         let (yl, r) = LoraAdapterM61::optic_fwd(m, &gm, ctx, fa);
-                        out_y = add_vec_sh3(&out_y, &yl);
+                        out_y = add_vec_sh(&out_y, &yl);
                         Some(r)
                     } else {
                         None
                     };
-                    (add_vec_sh3(&x0, &out_y), res)
+                    (add_vec_sh(&x0, &out_y), res)
                 }
                 (BaseLayer::Gqa(gqa), MixerPreOutCacheM61::Gqa { attn_out, .. }) => {
                     let mut o_y = gqa.o.fwd_m61(attn_out, b_tok, ctx, fa, backend)?;
                     let res = if let Some(ref mut m) = step_masks[l].attn_o {
                         let am = ctx.mask_matrix(attn_out, b_tok, m.k);
                         let (yl, r) = LoraAdapterM61::optic_fwd(m, &am, ctx, fa);
-                        o_y = add_vec_sh3(&o_y, &yl);
+                        o_y = add_vec_sh(&o_y, &yl);
                         Some(r)
                     } else {
                         None
                     };
-                    (add_vec_sh3(&x0, &o_y), res)
+                    (add_vec_sh(&x0, &o_y), res)
                 }
                 _ => unreachable!(),
             };
@@ -1430,12 +1430,12 @@ pub fn forward_backward_m61<B: PublicGemmTrainBackend>(
             let res_down = if let Some(ref mut m) = step_masks[l].mlp_down {
                 let am = ctx.mask_matrix(&mlp_pre.act, b_tok, m.k);
                 let (yl, r) = LoraAdapterM61::optic_fwd(m, &am, ctx, fa);
-                down_y = add_vec_sh3(&down_y, &yl);
+                down_y = add_vec_sh(&down_y, &yl);
                 Some(r)
             } else {
                 None
             };
-            h = add_vec_sh3(&h1, &down_y);
+            h = add_vec_sh(&h1, &down_y);
 
             match checkpoint {
                 CheckpointStrategy::FullCache => saved_layers.push(SavedLayerM61::Full {
@@ -1543,24 +1543,24 @@ pub fn forward_backward_m61<B: PublicGemmTrainBackend>(
                             let res = if let Some(ref mut m) = step_masks[l].gdn_out {
                                 let gm = ctx.mask_matrix(gated, b_tok, m.k);
                                 let (yl, r) = LoraAdapterM61::optic_fwd(m, &gm, ctx, fa);
-                                out_y = add_vec_sh3(&out_y, &yl);
+                                out_y = add_vec_sh(&out_y, &yl);
                                 Some(r)
                             } else {
                                 None
                             };
-                            (add_vec_sh3(&x0, &out_y), res)
+                            (add_vec_sh(&x0, &out_y), res)
                         }
                         (BaseLayer::Gqa(gqa), MixerPreOutCacheM61::Gqa { attn_out, .. }) => {
                             let mut o_y = gqa.o.fwd_m61(attn_out, b_tok, ctx, fa, backend)?;
                             let res = if let Some(ref mut m) = step_masks[l].attn_o {
                                 let am = ctx.mask_matrix(attn_out, b_tok, m.k);
                                 let (yl, r) = LoraAdapterM61::optic_fwd(m, &am, ctx, fa);
-                                o_y = add_vec_sh3(&o_y, &yl);
+                                o_y = add_vec_sh(&o_y, &yl);
                                 Some(r)
                             } else {
                                 None
                             };
-                            (add_vec_sh3(&x0, &o_y), res)
+                            (add_vec_sh(&x0, &o_y), res)
                         }
                         _ => unreachable!(),
                     };
@@ -1578,7 +1578,7 @@ pub fn forward_backward_m61<B: PublicGemmTrainBackend>(
             let mut d_act = mlp_base.down.bwd_m61(&dh, b_tok, ctx, fa, ls_shift, backend)?;
             let mlp_down_g = if let (Some(ref mut m), Some(res)) = (&mut step_masks[l].mlp_down, res_down_opt.as_ref()) {
                 let v = LoraAdapterM61::optic_vjp(m, res, &dh, ctx, fa);
-                d_act = add_vec_sh3(&d_act, &v.dx);
+                d_act = add_vec_sh(&d_act, &v.dx);
                 Some(AdapterGradM61 { da: v.da, db: v.db })
             } else {
                 None
@@ -1589,20 +1589,20 @@ pub fn forward_backward_m61<B: PublicGemmTrainBackend>(
                 stacked_pair_bwd_m61(&mlp_base.gate, &mlp_base.up, &d_g, &d_u, b_tok, ctx, fa, ls_shift, backend)?;
             let mlp_gate_g = if let (Some(ref mut m), Some(res)) = (&mut step_masks[l].mlp_gate, mlp_pre.res_gate.as_ref()) {
                 let v = LoraAdapterM61::optic_vjp(m, res, &d_g, ctx, fa);
-                d_xn2 = add_vec_sh3(&d_xn2, &v.dx);
+                d_xn2 = add_vec_sh(&d_xn2, &v.dx);
                 Some(AdapterGradM61 { da: v.da, db: v.db })
             } else {
                 None
             };
             let mlp_up_g = if let (Some(ref mut m), Some(res)) = (&mut step_masks[l].mlp_up, mlp_pre.res_up.as_ref()) {
                 let v = LoraAdapterM61::optic_vjp(m, res, &d_u, ctx, fa);
-                d_xn2 = add_vec_sh3(&d_xn2, &v.dx);
+                d_xn2 = add_vec_sh(&d_xn2, &v.dx);
                 Some(AdapterGradM61 { da: v.da, db: v.db })
             } else {
                 None
             };
             let d_h1_mlp = rmsnorm_vjp_m61(&mlp_pre.h1, &mlp_base.ln_post, &mlp_pre.inv2, &d_xn2, b_tok, d, ctx, fa);
-            let dh1 = add_vec_sh3(&dh, &d_h1_mlp);
+            let dh1 = add_vec_sh(&dh, &d_h1_mlp);
 
             // --- 2. Mixer Backward (0 nonlinearities!) ---
             let (dx0, layer_g) = match (&base.layers[l], &mixer_pre) {
@@ -1633,7 +1633,7 @@ pub fn forward_backward_m61<B: PublicGemmTrainBackend>(
                     let mut d_gated = gdn.out.bwd_m61(&dh1, b_tok, ctx, fa, ls_shift, backend)?;
                     let gdn_out_g = if let (Some(ref mut m), Some(res)) = (&mut step_masks[l].gdn_out, res_out_opt.as_ref()) {
                         let v = LoraAdapterM61::optic_vjp(m, res, &dh1, ctx, fa);
-                        d_gated = add_vec_sh3(&d_gated, &v.dx);
+                        d_gated = add_vec_sh(&d_gated, &v.dx);
                         Some(AdapterGradM61 { da: v.da, db: v.db })
                     } else {
                         None
@@ -1684,7 +1684,7 @@ pub fn forward_backward_m61<B: PublicGemmTrainBackend>(
                         fa,
                     );
                     let (key_dim, val_dim, qkv_dim) = (base.cfg.key_dim(), base.cfg.val_dim(), base.cfg.qkv_dim());
-                    let mut d_conv_act = vec![Sh3::default(); b_tok * qkv_dim];
+                    let mut d_conv_act = vec![Sh::default(); b_tok * qkv_dim];
                     for r in 0..b_tok {
                         d_conv_act[r * qkv_dim..r * qkv_dim + key_dim]
                             .copy_from_slice(&d_q_raw[r * key_dim..(r + 1) * key_dim]);
@@ -1708,25 +1708,25 @@ pub fn forward_backward_m61<B: PublicGemmTrainBackend>(
                     // Single stacked public transpose GEMM [qkv | z]^T!
                     let mut d_xn1 =
                         stacked_pair_bwd_m61(&gdn.qkv, &gdn.z, &d_qkv, &d_z, b_tok, ctx, fa, ls_shift, backend)?;
-                    d_xn1 = add_vec_sh3(&d_xn1, &gdn.a_proj.bwd_m61(&gdn_vjp.d_a, b_tok, ctx, fa));
-                    d_xn1 = add_vec_sh3(&d_xn1, &gdn.b_proj.bwd_m61(&gdn_vjp.d_b, b_tok, ctx, fa));
+                    d_xn1 = add_vec_sh(&d_xn1, &gdn.a_proj.bwd_m61(&gdn_vjp.d_a, b_tok, ctx, fa));
+                    d_xn1 = add_vec_sh(&d_xn1, &gdn.b_proj.bwd_m61(&gdn_vjp.d_b, b_tok, ctx, fa));
                     let gdn_qkv_g = if let (Some(ref mut m), Some(res)) = (&mut step_masks[l].gdn_qkv, res_qkv.as_ref()) {
                         let v = LoraAdapterM61::optic_vjp(m, res, &d_qkv, ctx, fa);
-                        d_xn1 = add_vec_sh3(&d_xn1, &v.dx);
+                        d_xn1 = add_vec_sh(&d_xn1, &v.dx);
                         Some(AdapterGradM61 { da: v.da, db: v.db })
                     } else {
                         None
                     };
                     let gdn_z_g = if let (Some(ref mut m), Some(res)) = (&mut step_masks[l].gdn_z, res_z.as_ref()) {
                         let v = LoraAdapterM61::optic_vjp(m, res, &d_z, ctx, fa);
-                        d_xn1 = add_vec_sh3(&d_xn1, &v.dx);
+                        d_xn1 = add_vec_sh(&d_xn1, &v.dx);
                         Some(AdapterGradM61 { da: v.da, db: v.db })
                     } else {
                         None
                     };
                     let dx_mix = rmsnorm_vjp_m61(x0, &gdn.ln_in, inv1, &d_xn1, b_tok, d, ctx, fa);
                     (
-                        add_vec_sh3(&dh1, &dx_mix),
+                        add_vec_sh(&dh1, &dx_mix),
                         LayerGradsM61 {
                             gdn_qkv: gdn_qkv_g,
                             gdn_z: gdn_z_g,
@@ -1748,7 +1748,7 @@ pub fn forward_backward_m61<B: PublicGemmTrainBackend>(
                     let mut d_attn = gqa.o.bwd_m61(&dh1, b_tok, ctx, fa, ls_shift, backend)?;
                     let attn_o_g = if let (Some(ref mut m), Some(res)) = (&mut step_masks[l].attn_o, res_out_opt.as_ref()) {
                         let v = LoraAdapterM61::optic_vjp(m, res, &dh1, ctx, fa);
-                        d_attn = add_vec_sh3(&d_attn, &v.dx);
+                        d_attn = add_vec_sh(&d_attn, &v.dx);
                         Some(AdapterGradM61 { da: v.da, db: v.db })
                     } else {
                         None
@@ -1770,28 +1770,28 @@ pub fn forward_backward_m61<B: PublicGemmTrainBackend>(
                     )?;
                     let attn_q_g = if let (Some(ref mut m), Some(res)) = (&mut step_masks[l].attn_q, res_q.as_ref()) {
                         let v = LoraAdapterM61::optic_vjp(m, res, &d_q, ctx, fa);
-                        d_xn1 = add_vec_sh3(&d_xn1, &v.dx);
+                        d_xn1 = add_vec_sh(&d_xn1, &v.dx);
                         Some(AdapterGradM61 { da: v.da, db: v.db })
                     } else {
                         None
                     };
                     let attn_k_g = if let (Some(ref mut m), Some(res)) = (&mut step_masks[l].attn_k, res_k.as_ref()) {
                         let v = LoraAdapterM61::optic_vjp(m, res, &d_k, ctx, fa);
-                        d_xn1 = add_vec_sh3(&d_xn1, &v.dx);
+                        d_xn1 = add_vec_sh(&d_xn1, &v.dx);
                         Some(AdapterGradM61 { da: v.da, db: v.db })
                     } else {
                         None
                     };
                     let attn_v_g = if let (Some(ref mut m), Some(res)) = (&mut step_masks[l].attn_v, res_v.as_ref()) {
                         let v = LoraAdapterM61::optic_vjp(m, res, &d_v, ctx, fa);
-                        d_xn1 = add_vec_sh3(&d_xn1, &v.dx);
+                        d_xn1 = add_vec_sh(&d_xn1, &v.dx);
                         Some(AdapterGradM61 { da: v.da, db: v.db })
                     } else {
                         None
                     };
                     let dx_mix = rmsnorm_vjp_m61(x0, &gqa.ln_in, inv1, &d_xn1, b_tok, d, ctx, fa);
                     (
-                        add_vec_sh3(&dh1, &dx_mix),
+                        add_vec_sh(&dh1, &dx_mix),
                         LayerGradsM61 {
                             gdn_qkv: None,
                             gdn_z: None,
