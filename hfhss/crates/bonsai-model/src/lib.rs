@@ -32,7 +32,8 @@ pub mod mtp;
 
 pub use backend::{
     ClearProjectionBackend, DropletFleetBackend, DropletFleetExecutor, LocalClearMatmul, LocalShareMatmul,
-    OverrideProjection, ProjectionBackend, StreamReinsPIReBackend, StreamReinsPIReExecutor, M31,
+    OverrideProjection, ProjectionBackend, ShareFountainBackend, ShareFountainExecutor, ShareFountainRegime,
+    StreamReinsPIReBackend, StreamReinsPIReExecutor, M31, M61,
 };
 pub use config::{BonsaiConfig, LayerKind, MtpConfig, ProjDescriptor, ProjKind};
 pub use layer_rns::{GdnPast, GdnRecurrentState, GdnState, MlpR, NormSite, PlanR, ProjR, Sites};

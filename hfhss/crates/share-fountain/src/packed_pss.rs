@@ -1,0 +1,928 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Fast `M61 = 2^61 - 1` prime-field arithmetic, generic prime-field arithmetic (supporting 58-bit Proth
+//! `Q_STREAM` and arbitrary primes `< 2^62`), Packed Shamir Secret Sharing (`l` slots, `N` holders, privacy
+//! threshold `t`, polynomial degree `d = t + l - 1`), optimistic Rotating-King `16 B` openings (using fastest
+//! `d + 1` responders for `p50` latency), end-of-layer `SCRAPE` dual-RS verification, and full Berlekamp-Welch
+//! error/erasure decoding fallback so dropouts and Byzantine liars never cause aborts.
+
+use std::fmt;
+
+/// Mersenne-61 prime `2^61 - 1` (`0x1fff_ffff_ffff_ffff`).
+pub const M61: u64 = (1u64 << 61) - 1;
+
+/// Mersenne-31 prime `2^31 - 1`.
+pub const M31: u64 = (1u64 << 31) - 1;
+
+/// Canonical 58-bit Delta-aligned Proth prime from `dark-pouw::stream_reinspire` (`2^58 - 9 * 2^28 + 1`, `r_Q == 1`).
+pub const Q_STREAM: u64 = dark_pouw::stream_reinspire::Q_STREAM;
+
+// =========================================================================================================
+// Fast M61 arithmetic
+// =========================================================================================================
+
+/// `(a + b) mod M61` for canonical `a, b < M61`.
+#[inline(always)]
+pub fn m61_add(a: u64, b: u64) -> u64 {
+    debug_assert!(a < M61 && b < M61);
+    let s = a + b;
+    let s = (s & M61) + (s >> 61);
+    if s >= M61 { s - M61 } else { s }
+}
+
+/// `(a - b) mod M61` for canonical `a, b < M61`.
+#[inline(always)]
+pub fn m61_sub(a: u64, b: u64) -> u64 {
+    debug_assert!(a < M61 && b < M61);
+    if a >= b { a - b } else { a + M61 - b }
+}
+
+/// `-a mod M61` for canonical `a < M61`.
+#[inline(always)]
+pub fn m61_neg(a: u64) -> u64 {
+    debug_assert!(a < M61);
+    if a == 0 { 0 } else { M61 - a }
+}
+
+/// Exact reduction of any `u128` modulo `M61 = 2^61 - 1`.
+#[inline(always)]
+pub fn m61_reduce128(x: u128) -> u64 {
+    let lo = (x as u64) & M61;
+    let mid = ((x >> 61) as u64) & M61;
+    let hi = (x >> 122) as u64;
+    let s = lo + mid + hi;
+    let s = (s & M61) + (s >> 61);
+    if s >= M61 { s - M61 } else { s }
+}
+
+/// `(a * b) mod M61` for canonical `a, b < M61`.
+#[inline(always)]
+pub fn m61_mul(a: u64, b: u64) -> u64 {
+    debug_assert!(a < M61 && b < M61);
+    let p = (a as u128) * (b as u128);
+    let lo = (p as u64) & M61;
+    let hi = (p >> 61) as u64;
+    let s = lo + hi;
+    let s = (s & M61) + (s >> 61);
+    if s >= M61 { s - M61 } else { s }
+}
+
+/// Modular exponentiation `base^exp mod M61`.
+#[inline]
+pub fn m61_pow(mut base: u64, mut exp: u64) -> u64 {
+    let mut acc = 1u64;
+    while exp > 0 {
+        if exp & 1 == 1 {
+            acc = m61_mul(acc, base);
+        }
+        base = m61_mul(base, base);
+        exp >>= 1;
+    }
+    acc
+}
+
+/// Multiplicative inverse in `F_M61` (`a != 0`).
+#[inline]
+pub fn m61_inv(a: u64) -> u64 {
+    assert_ne!(a, 0, "m61_inv(0)");
+    m61_pow(a, M61 - 2)
+}
+
+/// Montgomery batch inversion over `F_M61`: 1 inversion + `3n` multiplications.
+pub fn m61_batch_inv(vals: &[u64]) -> Vec<u64> {
+    let n = vals.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut pref = Vec::with_capacity(n);
+    let mut acc = 1u64;
+    for &v in vals {
+        assert_ne!(v, 0, "m61_batch_inv encountered zero");
+        acc = m61_mul(acc, v);
+        pref.push(acc);
+    }
+    let mut inv_acc = m61_inv(acc);
+    let mut out = vec![0u64; n];
+    for i in (1..n).rev() {
+        out[i] = m61_mul(inv_acc, pref[i - 1]);
+        inv_acc = m61_mul(inv_acc, vals[i]);
+    }
+    out[0] = inv_acc;
+    out
+}
+
+/// Square root in `F_M61`: since `M61 == 3 (mod 4)`, `sqrt(a) = a^((M61 + 1) / 4) = a^(2^59)`.
+#[inline]
+pub fn m61_sqrt(a: u64) -> Option<u64> {
+    if a == 0 {
+        return Some(0);
+    }
+    let mut r = a;
+    for _ in 0..59 {
+        r = m61_mul(r, r);
+    }
+    if m61_mul(r, r) == a { Some(r) } else { None }
+}
+
+/// Lift signed integer into `F_M61`.
+#[inline(always)]
+pub fn m61_from_i128(v: i128) -> u64 {
+    let r = m61_reduce128(v.unsigned_abs());
+    if v < 0 { m61_neg(r) } else { r }
+}
+
+/// Lift signed `i64` into `F_M61`.
+#[inline(always)]
+pub fn m61_from_i64(v: i64) -> u64 {
+    m61_from_i128(v as i128)
+}
+
+/// Centered signed representative in `[-(M61 - 1)/2, (M61 - 1)/2]`.
+#[inline(always)]
+pub fn m61_to_signed(v: u64) -> i64 {
+    debug_assert!(v < M61);
+    if v > M61 / 2 { (v as i128 - M61 as i128) as i64 } else { v as i64 }
+}
+
+/// Fast chunked inner product `<a, b> mod M61` (32-term lazy `u128` chunks cannot overflow: `32 * 2^122 < 2^128`).
+#[inline]
+pub fn m61_dot(a: &[u64], b: &[u64]) -> u64 {
+    debug_assert_eq!(a.len(), b.len());
+    let mut res = 0u64;
+    for (ca, cb) in a.chunks(32).zip(b.chunks(32)) {
+        let mut acc = 0u128;
+        for (&x, &y) in ca.iter().zip(cb) {
+            acc += (x as u128) * (y as u128);
+        }
+        res = m61_add(res, m61_reduce128(acc));
+    }
+    res
+}
+
+// =========================================================================================================
+// Generic prime-field arithmetic (q < 2^62, fast-pathed when q == M61)
+// =========================================================================================================
+
+#[inline(always)]
+pub fn mod_add(a: u64, b: u64, q: u64) -> u64 {
+    let s = a as u128 + b as u128;
+    if s >= q as u128 { (s - q as u128) as u64 } else { s as u64 }
+}
+
+#[inline(always)]
+pub fn mod_sub(a: u64, b: u64, q: u64) -> u64 {
+    if a >= b { a - b } else { (a as u128 + q as u128 - b as u128) as u64 }
+}
+
+#[inline(always)]
+pub fn mod_neg(a: u64, q: u64) -> u64 {
+    if a == 0 { 0 } else { q - a }
+}
+
+#[inline(always)]
+pub fn mod_mul(a: u64, b: u64, q: u64) -> u64 {
+    if q == M61 {
+        m61_mul(a, b)
+    } else {
+        ((a as u128 * b as u128) % q as u128) as u64
+    }
+}
+
+pub fn mod_pow(mut base: u64, mut exp: u64, q: u64) -> u64 {
+    let mut r = 1u64;
+    while exp > 0 {
+        if exp & 1 == 1 {
+            r = mod_mul(r, base, q);
+        }
+        base = mod_mul(base, base, q);
+        exp >>= 1;
+    }
+    r
+}
+
+#[inline]
+pub fn mod_inv(a: u64, q: u64) -> u64 {
+    assert_ne!(a, 0, "mod_inv(0)");
+    let inv = if q == M61 { m61_inv(a) } else { mod_pow(a, q - 2, q) };
+    assert_eq!(mod_mul(a, inv, q), 1, "mod_inv failed: modulus q={q} is not prime or not coprime to {a}");
+    inv
+}
+
+#[inline(always)]
+pub fn mod_from_i128(v: i128, q: u64) -> u64 {
+    v.rem_euclid(q as i128) as u64
+}
+
+#[inline(always)]
+pub fn mod_to_signed(v: u64, q: u64) -> i64 {
+    if v > q / 2 { (v as i128 - q as i128) as i64 } else { v as i64 }
+}
+
+#[inline]
+pub fn mod_dot(a: &[u64], b: &[u64], q: u64) -> u64 {
+    if q == M61 {
+        return m61_dot(a, b);
+    }
+    debug_assert_eq!(a.len(), b.len());
+    let mut acc = 0u128;
+    let q128 = q as u128;
+    for (&x, &y) in a.iter().zip(b) {
+        acc += (x as u128) * (y as u128);
+        if acc >= (1u128 << 124) {
+            acc %= q128;
+        }
+    }
+    (acc % q128) as u64
+}
+
+/// Deterministic fast SplitMix64 stream used for tests, public coin expansion, and deterministic harnesses.
+#[derive(Clone, Debug)]
+pub struct FountainRng {
+    state: u64,
+}
+
+impl FountainRng {
+    pub fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    #[inline(always)]
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e3779b97f4a7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        z ^ (z >> 31)
+    }
+
+    #[inline]
+    pub fn next_m61(&mut self) -> u64 {
+        loop {
+            let v = self.next_u64() & M61;
+            if v < M61 {
+                return v;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn next_below(&mut self, q: u64) -> u64 {
+        if q == M61 {
+            return self.next_m61();
+        }
+        let mask = q.next_power_of_two() - 1;
+        loop {
+            let v = self.next_u64() & mask;
+            if v < q {
+                return v;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn next_f64(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 * (1.0 / (1u64 << 53) as f64)
+    }
+
+    /// Standard normal `N(0, 1)` via Box-Muller.
+    pub fn next_normal(&mut self) -> f64 {
+        let u1 = self.next_f64().max(1e-15);
+        let u2 = self.next_f64();
+        (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+    }
+
+    /// Centered binomial `CBD(eta)`.
+    pub fn next_cbd(&mut self, eta: u32) -> i64 {
+        let r = self.next_u64();
+        let mask = (1u64 << eta) - 1;
+        (r & mask).count_ones() as i64 - ((r >> eta) & mask).count_ones() as i64
+    }
+}
+
+// =========================================================================================================
+// Polynomial & Lagrange interpolation primitives over F_q / F_M61
+// =========================================================================================================
+
+/// Evaluate `coeffs[0] + coeffs[1] x + ... + coeffs[d] x^d mod q` via Horner's method.
+#[inline]
+pub fn poly_eval_mod(coeffs: &[u64], x: u64, q: u64) -> u64 {
+    let mut acc = 0u64;
+    for &c in coeffs.iter().rev() {
+        acc = mod_add(mod_mul(acc, x, q), c, q);
+    }
+    acc
+}
+
+/// Evaluate polynomial mod `M61`.
+#[inline]
+pub fn poly_eval_m61(coeffs: &[u64], x: u64) -> u64 {
+    let mut acc = 0u64;
+    for &c in coeffs.iter().rev() {
+        acc = m61_add(m61_mul(acc, x), c);
+    }
+    acc
+}
+
+/// Barycentric weights `v_j = 1 / prod_{k != j} (xs[j] - xs[k]) mod q`.
+pub fn barycentric_weights_mod(xs: &[u64], q: u64) -> Vec<u64> {
+    let n = xs.len();
+    let mut denoms = vec![1u64; n];
+    for j in 0..n {
+        let mut prod = 1u64;
+        for k in 0..n {
+            if j != k {
+                prod = mod_mul(prod, mod_sub(xs[j], xs[k], q), q);
+            }
+        }
+        denoms[j] = prod;
+    }
+    if q == M61 {
+        m61_batch_inv(&denoms)
+    } else {
+        denoms.into_iter().map(|d| mod_inv(d, q)).collect()
+    }
+}
+
+/// Precompute Lagrange evaluation matrix `W` (`ts.len() x xs.len()`) so `P(ts[r]) = <W[r], P(xs)>`.
+pub fn lagrange_matrix_mod(xs: &[u64], ts: &[u64], q: u64) -> Vec<Vec<u64>> {
+    let m = xs.len();
+    let bary = barycentric_weights_mod(xs, q);
+    let mut out = vec![vec![0u64; m]; ts.len()];
+    let mut diffs = vec![0u64; m];
+    for (r, &t) in ts.iter().enumerate() {
+        if let Some(pos) = xs.iter().position(|&x| x == t) {
+            out[r][pos] = 1;
+            continue;
+        }
+        let mut full = 1u64;
+        for i in 0..m {
+            diffs[i] = mod_sub(t, xs[i], q);
+            full = mod_mul(full, diffs[i], q);
+        }
+        let inv_diffs = if q == M61 {
+            m61_batch_inv(&diffs)
+        } else {
+            diffs.iter().map(|&d| mod_inv(d, q)).collect()
+        };
+        for i in 0..m {
+            out[r][i] = mod_mul(mod_mul(full, inv_diffs[i], q), bary[i], q);
+        }
+    }
+    out
+}
+
+/// Interpolate polynomial of degree `<= xs.len() - 1` through `(xs[i], ys[i])` mod `M61`, returning coefficients.
+pub fn poly_interp_m61(xs: &[u64], ys: &[u64]) -> Vec<u64> {
+    let m = xs.len();
+    assert_eq!(m, ys.len());
+    if m == 0 {
+        return Vec::new();
+    }
+    let mut prod = vec![0u64; m + 1];
+    prod[0] = 1;
+    for (k, &xk) in xs.iter().enumerate() {
+        for j in (1..=k + 1).rev() {
+            prod[j] = m61_sub(prod[j - 1], m61_mul(xk, prod[j]));
+        }
+        prod[0] = m61_neg(m61_mul(xk, prod[0]));
+    }
+    let bary = barycentric_weights_mod(xs, M61);
+    let mut coeffs = vec![0u64; m];
+    let mut quot = vec![0u64; m];
+    for i in 0..m {
+        let scale = m61_mul(ys[i], bary[i]);
+        if scale == 0 {
+            continue;
+        }
+        quot[m - 1] = prod[m];
+        for j in (0..m - 1).rev() {
+            quot[j] = m61_add(prod[j + 1], m61_mul(xs[i], quot[j + 1]));
+        }
+        for j in 0..m {
+            coeffs[j] = m61_add(coeffs[j], m61_mul(scale, quot[j]));
+        }
+    }
+    coeffs
+}
+
+/// Exact polynomial long division `num / den` over `F_M61`. Returns `(quotient, remainder)`.
+pub fn poly_div_rem_m61(num: &[u64], den: &[u64]) -> (Vec<u64>, Vec<u64>) {
+    let mut rem = num.to_vec();
+    while rem.len() > 1 && *rem.last().unwrap() == 0 {
+        rem.pop();
+    }
+    let mut d_len = den.len();
+    while d_len > 1 && den[d_len - 1] == 0 {
+        d_len -= 1;
+    }
+    assert!(d_len > 0 && den[d_len - 1] != 0, "polynomial division by zero");
+    let d_deg = d_len - 1;
+    if rem.len() < d_len {
+        return (vec![0], rem);
+    }
+    let inv_lead = m61_inv(den[d_deg]);
+    let q_len = rem.len() - d_deg;
+    let mut quot = vec![0u64; q_len];
+    for k in (0..q_len).rev() {
+        let c = m61_mul(rem[k + d_deg], inv_lead);
+        quot[k] = c;
+        if c != 0 {
+            for j in 0..=d_deg {
+                rem[k + j] = m61_sub(rem[k + j], m61_mul(c, den[j]));
+            }
+        }
+    }
+    while rem.len() > 1 && *rem.last().unwrap() == 0 {
+        rem.pop();
+    }
+    while quot.len() > 1 && *quot.last().unwrap() == 0 {
+        quot.pop();
+    }
+    (quot, rem)
+}
+
+// =========================================================================================================
+// Berlekamp-Welch Reed-Solomon Error & Erasure Decoder over F_M61
+// =========================================================================================================
+
+/// Output of Berlekamp-Welch decoding over `F_M61`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BerlekampWelchResult {
+    /// Recovered polynomial coefficients (length `<= deg + 1`).
+    pub poly: Vec<u64>,
+    /// Indices into the input `(xs, ys)` slice whose evaluation disagreed with `poly`.
+    pub liar_positions: Vec<usize>,
+}
+
+/// Error returned when the received shares exceed the unique Berlekamp-Welch error-correction radius.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DecodeError {
+    InsufficientShares { have: usize, need: usize },
+    TooManyErrors { max_correctable: usize },
+}
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InsufficientShares { have, need } => {
+                write!(f, "insufficient shares for decoding: have {have}, need at least {need}")
+            }
+            Self::TooManyErrors { max_correctable } => {
+                write!(f, "corrupted shares exceed unique Berlekamp-Welch radius e={max_correctable}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+/// Exact Berlekamp-Welch decoder over `F_M61` for a degree `<= deg` polynomial given `m = xs.len()`
+/// responding shares `(xs[i], ys[i])` (automatically handling arbitrary dropouts/erasures AND up to
+/// `e = (m - deg - 1) / 2` Byzantine liars!).
+///
+/// Solves the homogeneous linear system `Q(x_i) - y_i E(x_i) = 0` (`deg(Q) <= deg + e`, `deg(E) <= e`):
+/// any nonzero nullspace vector `(Q, E)` satisfies `Q(X) / E(X) = P(X)` identically with zero remainder
+/// whenever the actual error count is `<= e`.
+pub fn berlekamp_welch_decode_m61(
+    xs: &[u64],
+    ys: &[u64],
+    deg: usize,
+) -> Result<BerlekampWelchResult, DecodeError> {
+    let m = xs.len();
+    assert_eq!(m, ys.len());
+    if m < deg + 1 {
+        return Err(DecodeError::InsufficientShares { have: m, need: deg + 1 });
+    }
+    let max_e = (m - deg - 1) / 2;
+    if max_e == 0 {
+        // Pure erasure decoding: unique interpolation on deg + 1 points, check any extra points.
+        let poly = poly_interp_m61(&xs[..=deg], &ys[..=deg]);
+        let mut liars = Vec::new();
+        for i in 0..m {
+            if poly_eval_m61(&poly, xs[i]) != ys[i] {
+                liars.push(i);
+            }
+        }
+        return if liars.is_empty() {
+            Ok(BerlekampWelchResult { poly, liar_positions: liars })
+        } else {
+            Err(DecodeError::TooManyErrors { max_correctable: 0 })
+        };
+    }
+
+    // Unknowns: q_0..q_{deg+max_e} (count = deg + max_e + 1), e_0..e_{max_e} (count = max_e + 1).
+    let n_q = deg + max_e + 1;
+    let n_e = max_e + 1;
+    let ncols = n_q + n_e; // deg + 2*max_e + 2 <= m + 1
+    let mut mat = vec![vec![0u64; ncols]; m];
+    for i in 0..m {
+        let x = xs[i];
+        let neg_y = m61_neg(ys[i]);
+        let mut xp = 1u64;
+        for j in 0..n_q {
+            mat[i][j] = xp;
+            xp = m61_mul(xp, x);
+        }
+        let mut xp_e = 1u64;
+        for j in 0..n_e {
+            mat[i][n_q + j] = m61_mul(neg_y, xp_e);
+            xp_e = m61_mul(xp_e, x);
+        }
+    }
+
+    // Reduced row echelon form over F_M61 to extract a guaranteed nonzero nullspace vector.
+    let mut pivot_cols = Vec::with_capacity(ncols);
+    let mut row = 0usize;
+    for col in 0..ncols {
+        if row >= m {
+            break;
+        }
+        let Some(piv) = (row..m).find(|&r| mat[r][col] != 0) else {
+            continue;
+        };
+        mat.swap(row, piv);
+        let inv = m61_inv(mat[row][col]);
+        for c in col..ncols {
+            mat[row][c] = m61_mul(mat[row][c], inv);
+        }
+        for r in 0..m {
+            if r != row && mat[r][col] != 0 {
+                let factor = mat[r][col];
+                for c in col..ncols {
+                    let sub = m61_mul(factor, mat[row][c]);
+                    mat[r][c] = m61_sub(mat[r][c], sub);
+                }
+            }
+        }
+        pivot_cols.push(col);
+        row += 1;
+    }
+
+    // Find a free column (there is at least 1 since rank <= m and if true errors <= max_e,
+    // a nonzero (Q, E) solution is guaranteed to lie in ker(mat)).
+    let mut is_pivot = vec![false; ncols];
+    for &pc in &pivot_cols {
+        is_pivot[pc] = true;
+    }
+    let Some(free_col) = (0..ncols).rev().find(|&c| !is_pivot[c]) else {
+        return Err(DecodeError::TooManyErrors { max_correctable: max_e });
+    };
+
+    let mut sol = vec![0u64; ncols];
+    sol[free_col] = 1;
+    for (r, &pc) in pivot_cols.iter().enumerate() {
+        sol[pc] = m61_neg(mat[r][free_col]);
+    }
+
+    let q_poly = &sol[..n_q];
+    let e_poly = &sol[n_q..];
+    if e_poly.iter().all(|&c| c == 0) {
+        return Err(DecodeError::TooManyErrors { max_correctable: max_e });
+    }
+    let (mut p_poly, rem) = poly_div_rem_m61(q_poly, e_poly);
+    if rem.iter().any(|&c| c != 0) || p_poly.len() > deg + 1 {
+        return Err(DecodeError::TooManyErrors { max_correctable: max_e });
+    }
+    p_poly.resize(deg + 1, 0);
+
+    let mut liars = Vec::new();
+    for i in 0..m {
+        if poly_eval_m61(&p_poly, xs[i]) != ys[i] {
+            liars.push(i);
+        }
+    }
+    if liars.len() > max_e {
+        return Err(DecodeError::TooManyErrors { max_correctable: max_e });
+    }
+    Ok(BerlekampWelchResult { poly: p_poly, liar_positions: liars })
+}
+
+// =========================================================================================================
+// Packed Shamir Context (`l` slots, `N` holders, threshold `t`, degree `d = t + l - 1`)
+// =========================================================================================================
+
+/// Fixed evaluation-coset Packed Shamir context over prime `q` (`M61` or `Q_STREAM`).
+///
+/// Uses canonical disjoint public points:
+/// - secret slots `betas = [1, 2, ..., l]`
+/// - holder evaluation points `alphas = [l + 1, l + 2, ..., l + n]`
+/// so the same slot/holder indices carry cleanly across `M61 <-> Q_STREAM`.
+#[derive(Clone, Debug)]
+pub struct PssContext {
+    pub q: u64,
+    pub n: usize,
+    pub l: usize,
+    pub t: usize,
+    pub d: usize,
+    pub betas: Vec<u64>,
+    pub alphas: Vec<u64>,
+    /// Barycentric weights for all `n` holder points `alphas`.
+    pub alpha_bary: Vec<u64>,
+    /// `n x l` matrix mapping `l` slot values to degree-`(l-1)` public polynomial evaluations at `alphas`.
+    pub l_to_alpha: Vec<Vec<u64>>,
+    /// `l x (d + 1)` matrix reconstructing `l` slots from the first `d + 1` holder shares.
+    pub d_to_beta: Vec<Vec<u64>>,
+    /// `l x (d + l)` matrix reconstructing `l` slots from the first `d + l` holder shares (if `d + l <= n`).
+    pub dl_to_beta: Option<Vec<Vec<u64>>>,
+    /// `l x (2d + 1)` matrix reconstructing `l` slots from the first `2d + 1` holder shares (if `2d + 1 <= n`).
+    pub d2_to_beta: Option<Vec<Vec<u64>>>,
+    /// Precomputed linear-functional fold weights `w_j = sum_{s=0}^{l-1} lambda_j^{(2d)}(beta_s)` (`len = 2d + 1`)
+    /// so King sums all `l` slots in ONE dot product (Correlated Sum-Pair `RMSNorm`).
+    pub d2_sum_weights: Option<Vec<u64>>,
+    /// Vanishing polynomial evaluations `mu(alpha_i) = prod_{s=0}^{l-1} (alpha_i - beta_s)`.
+    pub mu_alpha: Vec<u64>,
+    /// Precomputed `mu(alpha_i)^{-1} mod q` for `mu`-Quotient `SCRAPE`.
+    pub mu_alpha_inv: Vec<u64>,
+}
+
+/// Outcome of a Rotating-King opening (optimistic `p50` fastest-`k` path + end-of-layer `SCRAPE` fallback).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KingOpeningResult {
+    /// Rotating King holder ID (`batch_idx % n`).
+    pub king_id: usize,
+    /// Reconstructed `l` secret slot values.
+    pub slots: Vec<u64>,
+    /// Compressed degree-`(l - 1)` polynomial evaluations `C(alpha_i)` sent from King to each holder (`1` scalar = `8 B`).
+    pub compressed_evals: Vec<u64>,
+    /// Wire cost per holder (`16 B`: 1 scalar up to King + 1 scalar down from King).
+    pub bytes_per_holder: usize,
+    /// Whether the optimistic fastest-`(deg + 1)` reconstruction passed `SCRAPE` without invoking fallback.
+    pub optimistic_hit: bool,
+    /// Holder IDs caught lying during Berlekamp-Welch fallback (empty on happy path).
+    pub blamed_holders: Vec<usize>,
+}
+
+impl PssContext {
+    /// Construct a Packed Shamir context over `M61 = 2^61 - 1`.
+    pub fn new_m61(n: usize, l: usize, t: usize) -> Self {
+        Self::new_mod_q(M61, n, l, t)
+    }
+
+    /// Construct a Packed Shamir context over 58-bit Proth `Q_STREAM`.
+    pub fn new_q_stream(n: usize, l: usize, t: usize) -> Self {
+        Self::new_mod_q(Q_STREAM, n, l, t)
+    }
+
+    /// Production `l = 128` Bonsai-27B context (`N = 384, l = 128, t = 64 -> d = 191, 2d = 382 < 384`).
+    pub fn bonsai_l128_n384() -> Self {
+        Self::new_m61(384, 128, 64)
+    }
+
+    /// Production `l = 128` full-GOD context (`N = 512, l = 128, t = 64 -> d = 191, 2d = 382, dual(2d) = 129 > 2t`).
+    pub fn bonsai_l128_god() -> Self {
+        Self::new_m61(512, 128, 64)
+    }
+
+    /// Production `l = 64` full-GOD context (`N = 256, l = 64, t = 24 -> d = 87, 2d = 174, dual(2d) = 81 > 2t`).
+    pub fn bonsai_l64_god() -> Self {
+        Self::new_m61(256, 64, 24)
+    }
+
+    /// Generic Packed Shamir context over any prime `q > n + l`.
+    pub fn new_mod_q(q: u64, n: usize, l: usize, t: usize) -> Self {
+        assert!(l >= 1, "packing factor l must be >= 1");
+        let d = t + l - 1;
+        assert!(n >= d + 1, "committee N={n} must be >= d + 1 = {}", d + 1);
+        assert!(q > (n + l) as u64, "modulus q={q} must exceed n + l = {}", n + l);
+
+        let betas: Vec<u64> = (1..=l as u64).collect();
+        let alphas: Vec<u64> = ((l + 1) as u64..=(l + n) as u64).collect();
+        let alpha_bary = barycentric_weights_mod(&alphas, q);
+        let l_to_alpha = lagrange_matrix_mod(&betas, &alphas, q);
+        let d_to_beta = lagrange_matrix_mod(&alphas[..=d], &betas, q);
+        let d_high = d + l - 1;
+        let dl_to_beta = if d_high + 1 <= n {
+            Some(lagrange_matrix_mod(&alphas[..=d_high], &betas, q))
+        } else {
+            None
+        };
+        let (d2_to_beta, d2_sum_weights) = if 2 * d + 1 <= n {
+            let mat = lagrange_matrix_mod(&alphas[..=2 * d], &betas, q);
+            let mut sum_w = vec![0u64; 2 * d + 1];
+            for s in 0..l {
+                for j in 0..=2 * d {
+                    sum_w[j] = mod_add(sum_w[j], mat[s][j], q);
+                }
+            }
+            (Some(mat), Some(sum_w))
+        } else {
+            (None, None)
+        };
+        let mu_alpha: Vec<u64> = alphas
+            .iter()
+            .map(|&a| betas.iter().fold(1u64, |acc, &b| mod_mul(acc, mod_sub(a, b, q), q)))
+            .collect();
+        let mu_alpha_inv = if q == M61 {
+            m61_batch_inv(&mu_alpha)
+        } else {
+            mu_alpha.iter().map(|&v| mod_inv(v, q)).collect()
+        };
+
+        Self {
+            q,
+            n,
+            l,
+            t,
+            d,
+            betas,
+            alphas,
+            alpha_bary,
+            l_to_alpha,
+            d_to_beta,
+            dl_to_beta,
+            d2_to_beta,
+            d2_sum_weights,
+            mu_alpha,
+            mu_alpha_inv,
+        }
+    }
+
+    /// High-degree threshold produced by multiplying a degree-`d` share by a public degree-`(l-1)` polynomial.
+    #[inline]
+    pub fn deg_high(&self) -> usize {
+        self.d + self.l - 1
+    }
+
+    /// Encode public `l` slot values as degree-`(l - 1)` polynomial evaluations at all `N` holder points.
+    pub fn encode_public(&self, slots: &[u64]) -> Vec<u64> {
+        assert_eq!(slots.len(), self.l);
+        (0..self.n).map(|i| mod_dot(&self.l_to_alpha[i], slots, self.q)).collect()
+    }
+
+    /// Generate a uniformly random zero-slot blinding polynomial `mu(X) * U(X)` of exact degree `deg >= l`.
+    pub fn rand_zero(&self, deg: usize, rng: &mut FountainRng) -> Vec<u64> {
+        assert!(deg >= self.l, "zero-slot blinding requires deg={deg} >= l={}", self.l);
+        let free = deg + 1 - self.l;
+        let coeffs: Vec<u64> = (0..free).map(|_| rng.next_below(self.q)).collect();
+        (0..self.n)
+            .map(|i| {
+                let u_val = poly_eval_mod(&coeffs, self.alphas[i], self.q);
+                mod_mul(self.mu_alpha[i], u_val, self.q)
+            })
+            .collect()
+    }
+
+    /// Deal fresh degree-`deg` packed Shamir shares of `slots` (`deg >= l - 1`).
+    pub fn share_deg(&self, slots: &[u64], deg: usize, rng: &mut FountainRng) -> Vec<u64> {
+        assert_eq!(slots.len(), self.l);
+        assert!(deg + 1 >= self.l, "deg+1={} < l={}", deg + 1, self.l);
+        let base = self.encode_public(slots);
+        if deg + 1 == self.l {
+            return base;
+        }
+        let z = self.rand_zero(deg, rng);
+        (0..self.n).map(|i| mod_add(base[i], z[i], self.q)).collect()
+    }
+
+    /// Deal fresh degree-`d` packed Shamir shares.
+    pub fn share_d(&self, slots: &[u64], rng: &mut FountainRng) -> Vec<u64> {
+        self.share_deg(slots, self.d, rng)
+    }
+
+    /// Deal a replicated scalar `val` into all `l` slots at degree `d`.
+    pub fn share_replicated(&self, val: u64, rng: &mut FountainRng) -> Vec<u64> {
+        let slots = vec![val; self.l];
+        self.share_d(&slots, rng)
+    }
+
+    /// Deal a double-sharing `([[slots]]_d, [[slots]]_{2d})` with independent random zero-slot masks.
+    pub fn share_double(&self, slots: &[u64], rng: &mut FountainRng) -> (Vec<u64>, Vec<u64>) {
+        assert!(2 * self.d + 1 <= self.n, "double-sharing requires 2d+1 <= N");
+        (self.share_deg(slots, self.d, rng), self.share_deg(slots, 2 * self.d, rng))
+    }
+
+    /// Reconstruct `l` slots from the first `d + 1` shares.
+    pub fn open_d(&self, shares: &[u64]) -> Vec<u64> {
+        assert!(shares.len() >= self.d + 1);
+        (0..self.l)
+            .map(|s| mod_dot(&self.d_to_beta[s], &shares[..=self.d], self.q))
+            .collect()
+    }
+
+    /// Reconstruct `l` slots from the first `d + l` shares (degree `d + l - 1`).
+    pub fn open_high(&self, shares: &[u64]) -> Vec<u64> {
+        let mat = self.dl_to_beta.as_ref().expect("d + l <= N required for open_high");
+        let k = self.deg_high() + 1;
+        assert!(shares.len() >= k);
+        (0..self.l).map(|s| mod_dot(&mat[s], &shares[..k], self.q)).collect()
+    }
+
+    /// Reconstruct `l` slots from the first `2d + 1` shares (degree `2d`).
+    pub fn open_2d(&self, shares: &[u64]) -> Vec<u64> {
+        let mat = self.d2_to_beta.as_ref().expect("2d + 1 <= N required for open_2d");
+        assert!(shares.len() >= 2 * self.d + 1);
+        (0..self.l).map(|s| mod_dot(&mat[s], &shares[..=2 * self.d], self.q)).collect()
+    }
+
+    /// Reconstruct `l` slots from an arbitrary responder subset `(holder_ids, values)` of length `deg + 1`
+    /// (supports `p50` fastest-`(deg + 1)` arrivals with arbitrary stragglers/dropouts!).
+    pub fn open_from_subset(&self, holder_ids: &[usize], values: &[u64], deg: usize) -> Vec<u64> {
+        assert_eq!(holder_ids.len(), deg + 1);
+        assert_eq!(values.len(), deg + 1);
+        let xs: Vec<u64> = holder_ids.iter().map(|&id| self.alphas[id]).collect();
+        let mat = lagrange_matrix_mod(&xs, &self.betas, self.q);
+        (0..self.l).map(|s| mod_dot(&mat[s], values, self.q)).collect()
+    }
+
+    /// Rotating-King `DIK` degree reduction (`1` round, `16 B`/party/poly):
+    /// Reduces `z_2d` (degree `<= 2d`) to fresh degree-`d` using offline double-sharing `(r_d, r_2d)`.
+    pub fn dik_deg_red(&self, z_2d: &[u64], r_d: &[u64], r_2d: &[u64]) -> Vec<u64> {
+        assert_eq!(z_2d.len(), self.n);
+        assert_eq!(r_d.len(), self.n);
+        assert_eq!(r_2d.len(), self.n);
+        let masked: Vec<u64> = (0..self.n).map(|i| mod_add(z_2d[i], r_2d[i], self.q)).collect();
+        let c_slots = self.open_2d(&masked);
+        let c_evals = self.encode_public(&c_slots);
+        (0..self.n).map(|i| mod_sub(c_evals[i], r_d[i], self.q)).collect()
+    }
+
+    /// Check whether `shares` (all `N` evaluations) lie on a polynomial of degree `<= deg`.
+    pub fn has_max_degree(&self, shares: &[u64], deg: usize) -> bool {
+        assert_eq!(shares.len(), self.n);
+        if deg + 1 >= self.n {
+            return true;
+        }
+        let w = lagrange_matrix_mod(&self.alphas[..=deg], &self.alphas[deg + 1..], self.q);
+        for (idx, row) in w.iter().enumerate() {
+            if mod_dot(row, &shares[..=deg], self.q) != shares[deg + 1 + idx] {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Grief-free Rotating-King opening over `M61` with `p50` fastest-`(deg + 1)` optimistic path +
+    /// `SCRAPE` dual-RS verification + Berlekamp-Welch / erasure fallback (ZERO aborts on dropouts or liars!).
+    ///
+    /// `arrivals` is ordered by arrival latency: `(holder_id, share_value)` for every responding holder
+    /// (dropouts are simply omitted from `arrivals`; liars supply corrupted `share_value`).
+    pub fn rotating_king_open_grief_free(
+        &self,
+        batch_idx: usize,
+        arrivals: &[(usize, u64)],
+        deg: usize,
+        rng: &mut FountainRng,
+    ) -> Result<KingOpeningResult, DecodeError> {
+        assert_eq!(self.q, M61, "Berlekamp-Welch grief-free King opening requires M61");
+        let king_id = batch_idx % self.n;
+        let m = arrivals.len();
+        if m < deg + 1 {
+            return Err(DecodeError::InsufficientShares { have: m, need: deg + 1 });
+        }
+
+        // 1. Optimistic p50 fastest-(deg + 1) King interpolation:
+        let fast = &arrivals[..=deg];
+        let fast_ids: Vec<usize> = fast.iter().map(|&(id, _)| id).collect();
+        let fast_vals: Vec<u64> = fast.iter().map(|&(_, v)| v).collect();
+        let fast_xs: Vec<u64> = fast_ids.iter().map(|&id| self.alphas[id]).collect();
+
+        // 2. End-of-layer SCRAPE dual-RS check across ALL responding arrivals!
+        //    If m == deg + 1 there is no dual redundancy; otherwise check <v_perp, ys_all> == 0.
+        let all_xs: Vec<u64> = arrivals.iter().map(|&(id, _)| self.alphas[id]).collect();
+        let all_ys: Vec<u64> = arrivals.iter().map(|&(_, v)| v).collect();
+        let scrape_ok = if m > deg + 1 {
+            let bary = if m == self.n && arrivals.iter().enumerate().all(|(i, &(id, _))| i == id) {
+                self.alpha_bary.clone()
+            } else {
+                barycentric_weights_mod(&all_xs, M61)
+            };
+            let dual_deg = m - deg - 2;
+            let g_coeffs: Vec<u64> = (0..=dual_deg).map(|_| rng.next_m61()).collect();
+            let v_perp: Vec<u64> = (0..m)
+                .map(|j| m61_mul(bary[j], poly_eval_m61(&g_coeffs, all_xs[j])))
+                .collect();
+            m61_dot(&v_perp, &all_ys) == 0
+        } else {
+            true
+        };
+
+        if scrape_ok {
+            let slots = self.open_from_subset(&fast_ids, &fast_vals, deg);
+            let compressed_evals = self.encode_public(&slots);
+            return Ok(KingOpeningResult {
+                king_id,
+                slots,
+                compressed_evals,
+                bytes_per_holder: 16, // 8B up + 8B down
+                optimistic_hit: true,
+                blamed_holders: Vec::new(),
+            });
+        }
+
+        // 3. SCRAPE detected corruption! Fall back to Berlekamp-Welch decoding over ALL responding arrivals
+        //    (simultaneously tolerating all dropouts + up to floor((m - deg - 1)/2) liars with ZERO abort!).
+        let _ = fast_xs;
+        let bw = berlekamp_welch_decode_m61(&all_xs, &all_ys, deg)?;
+        let slots: Vec<u64> = self.betas.iter().map(|&b| poly_eval_m61(&bw.poly, b)).collect();
+        let compressed_evals = self.encode_public(&slots);
+        let blamed_holders: Vec<usize> = bw.liar_positions.iter().map(|&pos| arrivals[pos].0).collect();
+
+        Ok(KingOpeningResult {
+            king_id,
+            slots,
+            compressed_evals,
+            bytes_per_holder: 16,
+            optimistic_hit: false,
+            blamed_holders,
+        })
+    }
+}
