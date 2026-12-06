@@ -61,6 +61,10 @@ pub fn rmsnorm_vjp_f64(x: &[f64], w: &[f64], inv: &[f64], dy: &[f64], b: usize, 
 }
 
 /// `M61` RMSNorm forward (`3` rounds + `inv_sqrt_m61_scaled` preserving full `2 * frac` sum-of-squares precision).
+///
+/// Factors out `tz = d.trailing_zeros()` and `d_odd = d >> tz` (e.g., `D = 5120 = 5 * 1024` -> `tz = 10, d_odd = 5`),
+/// truncating `ss` by `tz` BEFORE multiplying by `inv_odd_q` so 27B non-power-of-two `D = 5120` never overflows
+/// `2^58` even at `rms = 8.0`!
 pub fn rmsnorm_fwd_m61(
     x: &[Sh3],
     w: &[f64],
@@ -72,11 +76,22 @@ pub fn rmsnorm_fwd_m61(
 ) -> (Vec<Sh3>, Vec<Sh3>) {
     assert_eq!(x.len(), b * d);
     assert_eq!(w.len(), d);
-    let in_frac = 2 * frac;
+    assert!(d > 0);
+    let tz = d.trailing_zeros();
+    let d_odd = d >> tz;
+    // For pathological odd dimensions (d_odd > 16), pre-shift ss so ss_shr * inv_odd_q stays << 2^58.
+    let odd_pre_shift = if d_odd > 16 { (d_odd.ilog2()).saturating_sub(4) } else { 0 };
+    let in_frac = (2 * frac).saturating_sub(odd_pre_shift);
     let wq: Vec<u64> = w.iter().map(|&v| quant_m61(v, frac)).collect();
     let eps_hi = to_m61((eps * (1u64 << in_frac) as f64).round().max(1.0) as i128);
-    let inv_d_sf = if d.is_power_of_two() { 0 } else { (12 + (d as f64).log2().ceil() as u32).min(24) };
-    let inv_d_q = if d.is_power_of_two() { 0 } else { quant_m61(1.0 / d as f64, inv_d_sf) };
+    let inv_odd_sf = if d_odd == 1 {
+        0
+    } else {
+        (11 + (d_odd as f64).log2().ceil() as u32).min(20)
+    };
+    let inv_odd_q = if d_odd == 1 { 0 } else { quant_m61(1.0 / d_odd as f64, inv_odd_sf) };
+    let total_pre_shift = tz + odd_pre_shift;
+
     let mut y = vec![Sh3::default(); b * d];
     let mut inv = vec![Sh3::default(); b];
     for r in 0..b {
@@ -84,10 +99,11 @@ pub fn rmsnorm_fwd_m61(
         for c in 0..d {
             ss = MpcCtx::add(ss, ctx.mul_raw(x[r * d + c], x[r * d + c]));
         }
-        let mean_hi = if d.is_power_of_two() {
-            ctx.trunc(ss, d.trailing_zeros())
+        let ss_shr = if total_pre_shift > 0 { ctx.trunc(ss, total_pre_shift) } else { ss };
+        let mean_hi = if d_odd == 1 {
+            ss_shr
         } else {
-            ctx.trunc(MpcCtx::mul_pub(ss, inv_d_q), inv_d_sf)
+            ctx.trunc(MpcCtx::mul_pub(ss_shr, inv_odd_q), inv_odd_sf)
         };
         let ms_hi = MpcCtx::add_pub(mean_hi, eps_hi);
         let s = ctx.inv_sqrt_m61_scaled(ms_hi, in_frac, frac);
@@ -97,13 +113,14 @@ pub fn rmsnorm_fwd_m61(
             y[r * d + c] = ctx.trunc(MpcCtx::mul_pub(xhat, wq[c]), frac);
         }
     }
-    ctx.stats.rounds += 3;
     (y, inv)
 }
 
 /// Overflow-free normalized `M61` RMSNorm VJP (`2` rounds, `0` `inv_sqrt`s, `0` `s^3` overflow!):
 ///
 /// `dx = s * (u - (1 / D) * <u, x_hat> * x_hat)` where `u = w * dy` and `x_hat = s * x` (`||x_hat||_rms <= 1`).
+/// Accumulates `<u, x_hat>` in 64-element blocks (truncated per block so `D = 5120, B = 1, S = 12` never wraps
+/// `2^58`) and factors `D = d_odd * 2^tz` to eliminate `1/5120` quantization bias.
 pub fn rmsnorm_vjp_m61(
     x: &[Sh3],
     w: &[f64],
@@ -117,30 +134,51 @@ pub fn rmsnorm_vjp_m61(
     assert_eq!(x.len(), b * d);
     assert_eq!(dy.len(), b * d);
     assert_eq!(inv.len(), b);
+    assert!(d > 0);
     let wq: Vec<u64> = w.iter().map(|&v| quant_m61(v, frac)).collect();
-    let inv_d = quant_m61(1.0 / d as f64, frac);
+    let tz = d.trailing_zeros();
+    let d_odd = d >> tz;
+    // Keep up to 4 extra fractional bits across the 2^tz shift so tiny dot products stay exact while << 2^58.
+    let extra_bits = tz.min(4);
+    let blk_trunc = frac.saturating_sub(extra_bits);
+    let inv_odd_sf = if d_odd == 1 {
+        0
+    } else {
+        (14 + (d_odd as f64).log2().ceil() as u32).min(22)
+    };
+    let inv_odd_q = if d_odd == 1 { 0 } else { quant_m61(1.0 / d_odd as f64, inv_odd_sf) };
+
+    const DOT_BLOCK: usize = 64;
     let mut dx = vec![Sh3::default(); b * d];
     for r in 0..b {
         let s = inv[r];
         let mut u_vec = vec![Sh3::default(); d];
         let mut xhat = vec![Sh3::default(); d];
-        let mut dot = Sh3::default();
+        let mut dot_hi = Sh3::default();
+        let mut blk_acc = Sh3::default();
         for c in 0..d {
             let u = ctx.trunc(MpcCtx::mul_pub(dy[r * d + c], wq[c]), frac);
             let xh = ctx.fmul(x[r * d + c], s, frac);
             u_vec[c] = u;
             xhat[c] = xh;
-            dot = MpcCtx::add(dot, ctx.mul_raw(u, xh));
+            blk_acc = MpcCtx::add(blk_acc, ctx.mul_raw(u, xh));
+            if (c + 1) % DOT_BLOCK == 0 || c + 1 == d {
+                dot_hi = MpcCtx::add(dot_hi, ctx.trunc(blk_acc, blk_trunc));
+                blk_acc = Sh3::default();
+            }
         }
-        let dot_t = ctx.trunc(dot, frac);
-        let mean_dot = ctx.trunc(MpcCtx::mul_pub(dot_t, inv_d), frac);
+        let mean_dot = if d_odd == 1 {
+            ctx.trunc(dot_hi, tz + extra_bits)
+        } else {
+            let dot_shr = if tz > 0 { ctx.trunc(dot_hi, tz) } else { dot_hi };
+            ctx.trunc(MpcCtx::mul_pub(dot_shr, inv_odd_q), inv_odd_sf + extra_bits)
+        };
         for c in 0..d {
             let proj = ctx.fmul(mean_dot, xhat[c], frac);
             let diff = MpcCtx::sub(u_vec[c], proj);
             dx[r * d + c] = ctx.fmul(s, diff, frac);
         }
     }
-    ctx.stats.rounds += 2;
     dx
 }
 
@@ -243,7 +281,6 @@ pub fn l2norm_heads_fwd_m61(
             }
         }
     }
-    ctx.stats.rounds += 2;
     (y, inv)
 }
 
@@ -290,7 +327,6 @@ pub fn l2norm_heads_vjp_m61(
             }
         }
     }
-    ctx.stats.rounds += 2;
     dx
 }
 
@@ -337,7 +373,6 @@ pub fn swiglu_fwd_m61(g: &[Sh3], u: &[Sh3], ctx: &mut MpcCtx, frac: u32) -> (Vec
         let p = ctx.fmul(g[i], s, frac);
         act[i] = ctx.fmul(p, u[i], frac);
     }
-    ctx.stats.rounds += 2;
     (act, sig)
 }
 
@@ -363,7 +398,6 @@ pub fn swiglu_vjp_m61(
         let d_u = ctx.fmul(d_act[i], u[i], frac);
         dg[i] = ctx.fmul(d_u, sp, frac);
     }
-    ctx.stats.rounds += 2;
     (dg, du)
 }
 
@@ -454,7 +488,6 @@ pub fn gated_rmsnorm_fwd_m61(
         let pz = ctx.fmul(z[i], s, frac);
         out[i] = ctx.fmul(m[i], pz, frac);
     }
-    ctx.stats.rounds += 1;
     (out, core_inv, z_sig)
 }
 
@@ -494,7 +527,6 @@ pub fn gated_rmsnorm_vjp_m61(
             }
         }
     }
-    ctx.stats.rounds += 1;
     let d_core = rmsnorm_vjp_m61(core, norm_w, core_inv, &d_m, b * nv, hd, ctx, frac);
     (d_core, d_z)
 }
@@ -613,7 +645,6 @@ pub fn conv1d_silu_fwd_m61(
             }
         }
     }
-    ctx.stats.rounds += 1;
     (act, conv_pre, conv_sig)
 }
 
@@ -641,7 +672,6 @@ pub fn conv1d_silu_vjp_m61(
         let sp = MpcCtx::add(sg, ctx.fmul(p, one_m_s, frac));
         d_pre[i] = ctx.fmul(d_act[i], sp, frac);
     }
-    ctx.stats.rounds += 1;
     // Anti-causal correlation over public conv taps: 0 rounds!
     let mut dx = vec![Sh3::default(); b_tok * channels];
     for s in 0..batch_seqs {
@@ -1131,8 +1161,6 @@ pub fn gqa_core_fwd_m61(
             }
         }
     }
-    ctx.stats.rounds += 6;
-
     let mut gate_sig = vec![Sh3::default(); b_tok * q_dim];
     let mut out = vec![Sh3::default(); b_tok * q_dim];
     for i in 0..b_tok * q_dim {
@@ -1140,7 +1168,6 @@ pub fn gqa_core_fwd_m61(
         gate_sig[i] = sg;
         out[i] = ctx.fmul(ctx_out[i], sg, frac);
     }
-    ctx.stats.rounds += 1;
 
     let cache = GqaCacheM61 {
         q_raw,
@@ -1192,7 +1219,6 @@ pub fn gqa_core_vjp_m61(
         let ds_g = ctx.fmul(sg, one_m_sg, frac);
         d_gate[i] = ctx.fmul(dy_o, ds_g, frac);
     }
-    ctx.stats.rounds += 2;
 
     // 2. Causal Softmax + Attention VJP (3 rounds, 0 exp / 0 recip) + local KV-head reduction (0 rounds)
     let mut d_q_rot = vec![Sh3::default(); b_tok * q_dim];
@@ -1241,8 +1267,6 @@ pub fn gqa_core_vjp_m61(
             }
         }
     }
-    ctx.stats.rounds += 3;
-
     // 3. Inverse partial RoPE (0 rounds, local orthogonal 2x2)
     let rope = RopeTable::new(g.seq_len, g.rotary_dim, g.rope_theta);
     let mut d_q_norm = vec![Sh3::default(); b_tok * q_dim];
@@ -1331,9 +1355,13 @@ pub fn cross_entropy_fwd_bwd_m61(
 ) -> (Sh3, Vec<Sh3>) {
     let b_tok = targets.len();
     assert_eq!(logits.len(), b_tok * vocab);
-    let one_scale = 1u64 << frac;
+    let recip_out_frac = (frac + 8).min(26);
+    let one_scale_hi = 1u64 << recip_out_frac;
     let inv_b_scale = loss_scale / (b_tok as f64);
-    let inv_b_scale_q = quant_m61(inv_b_scale, frac);
+    let inv_b_exp = inv_b_scale.abs().max(1.0).log2().ceil() as u32;
+    let scale_sf = 56u32.saturating_sub(recip_out_frac + inv_b_exp).min(frac);
+    let inv_b_scale_q = quant_m61(inv_b_scale, scale_sf);
+    let dlog_trunc_shift = recip_out_frac + scale_sf - frac;
     let inv_b_q = quant_m61(1.0 / (b_tok as f64), frac);
 
     let mut d_logits = vec![Sh3::default(); b_tok * vocab];
@@ -1356,7 +1384,9 @@ pub fn cross_entropy_fwd_bwd_m61(
             exps[v] = e;
             sum_e = MpcCtx::add(sum_e, e);
         }
-        let inv_sum = ctx.recip_m61(sum_e, frac);
+        // High-precision reciprocal at out_frac = min(frac + 8, 26) AND keep p_hi at 2^recip_out_frac
+        // through the loss-scale multiply so 27B vocab V = 248,320 preserves full probability precision!
+        let inv_sum = ctx.recip_m61_scaled(sum_e, frac, recip_out_frac);
         // ln(sum_e) with sum_e in [1, vocab] never underflows!
         let ln_sum = ctx.ln_m61(sum_e, frac);
 
@@ -1366,10 +1396,10 @@ pub fn cross_entropy_fwd_bwd_m61(
         for v in 0..vocab {
             let y_bit = ctx.share_int(if v == tgt { 1 } else { 0 });
             z_tgt = MpcCtx::add(z_tgt, ctx.mul_raw(y_bit, shifted[v]));
-            let p = ctx.fmul(exps[v], inv_sum, frac);
-            let y_fp = MpcCtx::mul_pub(y_bit, one_scale);
-            let diff = MpcCtx::sub(p, y_fp);
-            d_logits[t * vocab + v] = ctx.trunc(MpcCtx::mul_pub(diff, inv_b_scale_q), frac);
+            let p_hi = ctx.fmul(exps[v], inv_sum, frac);
+            let y_fp_hi = MpcCtx::mul_pub(y_bit, one_scale_hi);
+            let diff_hi = MpcCtx::sub(p_hi, y_fp_hi);
+            d_logits[t * vocab + v] = ctx.trunc(MpcCtx::mul_pub(diff_hi, inv_b_scale_q), dlog_trunc_shift);
         }
         // loss_t = -(z_tgt - ln(sum_e)) = ln(sum_e) - z_tgt
         loss_acc = MpcCtx::add(loss_acc, MpcCtx::sub(ln_sum, z_tgt));
