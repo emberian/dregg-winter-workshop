@@ -35,11 +35,14 @@ use tee_verify_core::{root_certificate, TrustAnchors, VerifyTime};
 
 pub const USAGE: &str = r#"
 CONFIDENTIAL TERNARY BONSAI 2.5 (PRIMARY ARCHITECTURE, PTQ1_0 GGUF, ChunkBuf W=32 GDN + GQA + blk.64 MTP):
-  bonsai-infer           --gguf FILE [--tokens ID1,ID2,...] [--max-new 8] [--security 80|128]
-                         [--chunk-w 8|16|32] [--act-bits 8|10] [--stream-lm-head]
-                         [--worker-tcp HOST:PORT [--pin-worker-pubkey HEX]] [--verify-fp32]
-                         Run end-to-end confidential StreamReinsPIRe Bonsai 2.5 inference (in-process
-                         or over DPW1 TCP to llama-dark-pouw-worker) with sovereign client nonlinearities.
+  bonsai-infer           --gguf FILE --worker HOST:PORT --worker-pubkey HEX
+                         [--pin-manifest-root HEX] [--tokens ID1,ID2,...] [--max-new 8]
+                         [--security 80|128] [--chunk-w 8|16|32] [--act-bits 8|10]
+                         [--stream-lm-head] [--verify-fp32]
+                         [--in-process-dev]
+                         Run end-to-end confidential StreamReinsPIRe Bonsai 2.5 inference over DPW1 TCP
+                         to a pinned remote worker (requires --worker + --worker-pubkey by default;
+                         pass --in-process-dev explicitly for local in-process development).
   bonsai-reference       --gguf FILE [--tokens ID1,ID2,...] [--max-new 8]
                          Run cleartext exact FP32 Bonsai 2.5 reference inference directly on a PTQ1_0 GGUF.
 
@@ -197,13 +200,35 @@ fn default_bonsai_prompt(model: &BonsaiGgufModel) -> Vec<u32> {
         .unwrap_or_else(|| vec![1, 2, 3, 4])
 }
 
-fn bonsai_infer(mut args: Flags) -> Result<(), String> {
+#[derive(Clone, Debug)]
+struct BonsaiInferCliOpts {
+    gguf: PathBuf,
+    tokens: Option<Vec<u32>>,
+    max_new: usize,
+    run_cfg: BonsaiRunConfig,
+    mode: BonsaiInferMode,
+    verify_fp32: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BonsaiInferMode {
+    RemoteWorker {
+        addr: String,
+        worker_pubkey: [u8; 32],
+        manifest_root: Option<[u8; 32]>,
+    },
+    InProcessDev,
+}
+
+fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String> {
     let mut gguf: Option<PathBuf> = None;
     let mut tokens_opt: Option<Vec<u32>> = None;
     let mut max_new = 8usize;
     let mut run_cfg = BonsaiRunConfig::default();
-    let mut worker_tcp: Option<String> = None;
-    let mut pin_worker_pk: Option<[u8; 32]> = None;
+    let mut worker_addr: Option<String> = None;
+    let mut worker_pk: Option<[u8; 32]> = None;
+    let mut manifest_root: Option<[u8; 32]> = None;
+    let mut in_process_dev = false;
     let mut verify_fp32 = false;
 
     while let Some(f) = args.next() {
@@ -218,41 +243,95 @@ fn bonsai_infer(mut args: Flags) -> Result<(), String> {
             "--act-bits" => run_cfg.act_bits = args.parsed(&f)?,
             "--no-decayed-ef" => run_cfg.decayed_ef = false,
             "--stream-lm-head" => run_cfg.stream_lm_head = true,
-            "--worker-tcp" => worker_tcp = Some(args.value(&f)?),
-            "--pin-worker-pubkey" => pin_worker_pk = Some(hex_decode_fixed::<32>(&args.value(&f)?)?),
+            "--worker" | "--worker-tcp" => worker_addr = Some(args.value(&f)?),
+            "--worker-pubkey" | "--pin-worker-pubkey" => {
+                worker_pk = Some(hex_decode_fixed::<32>(&args.value(&f)?)?);
+            }
+            "--pin-manifest-root" => {
+                manifest_root = Some(hex_decode_fixed::<32>(&args.value(&f)?)?);
+            }
+            "--in-process-dev" => in_process_dev = true,
             "--verify-fp32" => verify_fp32 = true,
             other => return Err(format!("unknown flag for bonsai-infer: {other}")),
         }
     }
+
     let gguf = need(gguf, "--gguf")?;
-    let model = BonsaiGgufModel::load(&gguf, true).map_err(|e| e.to_string())?;
-    let prompt = tokens_opt.unwrap_or_else(|| default_bonsai_prompt(&model));
-    let local_lm = if run_cfg.stream_lm_head {
-        None
+    run_cfg.validate().map_err(|e| e.to_string())?;
+
+    let mode = if in_process_dev {
+        if worker_addr.is_some() || worker_pk.is_some() || manifest_root.is_some() {
+            return Err(
+                "cannot combine --in-process-dev with --worker / --worker-pubkey / --pin-manifest-root".into(),
+            );
+        }
+        BonsaiInferMode::InProcessDev
     } else {
-        Some((ScaleQuantMode::ColMaxNorm7, run_cfg.act_bits))
+        let addr = worker_addr.ok_or_else(|| {
+            "bonsai-infer requires --worker HOST:PORT and --worker-pubkey HEX for confidential outsourcing (or pass --in-process-dev explicitly for local development)"
+        })?;
+        let worker_pubkey = worker_pk.ok_or_else(|| {
+            "bonsai-infer requires --worker-pubkey HEX to pin the remote worker's Ed25519 identity"
+        })?;
+        BonsaiInferMode::RemoteWorker {
+            addr,
+            worker_pubkey,
+            manifest_root,
+        }
     };
 
-    let conf = if let Some(addr) = worker_tcp {
-        let mut backend =
-            TcpDarkPouwWorkerBackend::connect(&addr, run_cfg.clone(), pin_worker_pk).map_err(|e| e.to_string())?;
-        generate_greedy(&model, &mut backend, &prompt, max_new, &run_cfg, false, local_lm)
-            .map_err(|e| e.to_string())?
+    Ok(BonsaiInferCliOpts {
+        gguf,
+        tokens: tokens_opt,
+        max_new,
+        run_cfg,
+        mode,
+        verify_fp32,
+    })
+}
+
+fn bonsai_infer(args: Flags) -> Result<(), String> {
+    let opts = parse_bonsai_infer_args(args)?;
+    let model = BonsaiGgufModel::load(&opts.gguf, true).map_err(|e| e.to_string())?;
+    let prompt = opts.tokens.unwrap_or_else(|| default_bonsai_prompt(&model));
+    let local_lm = if opts.run_cfg.stream_lm_head {
+        None
     } else {
-        let mut backend = InProcessStreamReinsPireBackend::new(run_cfg.clone());
-        let trunk = model.trunk_weights();
-        backend.prepare_all_parallel(&trunk).map_err(|e| e.to_string())?;
-        generate_greedy(&model, &mut backend, &prompt, max_new, &run_cfg, false, local_lm)
-            .map_err(|e| e.to_string())?
+        Some((ScaleQuantMode::ColMaxNorm7, opts.run_cfg.act_bits))
+    };
+
+    let conf = match opts.mode {
+        BonsaiInferMode::RemoteWorker {
+            addr,
+            worker_pubkey,
+            manifest_root,
+        } => {
+            let mut backend = TcpDarkPouwWorkerBackend::connect_pinned(
+                &addr,
+                opts.run_cfg.clone(),
+                worker_pubkey,
+                manifest_root,
+            )
+            .map_err(|e| e.to_string())?;
+            generate_greedy(&model, &mut backend, &prompt, opts.max_new, &opts.run_cfg, false, local_lm)
+                .map_err(|e| e.to_string())?
+        }
+        BonsaiInferMode::InProcessDev => {
+            let mut backend = InProcessStreamReinsPireBackend::new(opts.run_cfg.clone());
+            let trunk = model.trunk_weights();
+            backend.prepare_all_parallel(&trunk).map_err(|e| e.to_string())?;
+            generate_greedy(&model, &mut backend, &prompt, opts.max_new, &opts.run_cfg, false, local_lm)
+                .map_err(|e| e.to_string())?
+        }
     };
 
     println!(
         "bonsai-infer OK | model={} layers={} tier={} chunk_w={} act_bits={} queries={} limbs={} sk_reads={} receipts={} setup_ms={:.0} prestage_ms={:.0} infer_ms={:.0}",
         model.config.name,
         model.config.num_layers,
-        run_cfg.security.name(),
-        run_cfg.chunk_w,
-        run_cfg.act_bits,
+        opts.run_cfg.security.name(),
+        opts.run_cfg.chunk_w,
+        opts.run_cfg.act_bits,
         conf.stats.stream_queries,
         conf.stats.total_limbs,
         conf.stats.sk_reads,
@@ -266,9 +345,9 @@ fn bonsai_infer(mut args: Flags) -> Result<(), String> {
     if let Some(ref txt) = conf.text {
         println!("text={txt:?}");
     }
-    if verify_fp32 {
+    if opts.verify_fp32 {
         let mut fp32 = ClearFp32Backend::default();
-        let ref_res = generate_greedy(&model, &mut fp32, &prompt, max_new, &run_cfg, true, None)
+        let ref_res = generate_greedy(&model, &mut fp32, &prompt, opts.max_new, &opts.run_cfg, true, None)
             .map_err(|e| e.to_string())?;
         let cos = cosine_f32(&ref_res.final_logits, &conf.final_logits);
         let exact = ref_res.generated_tokens == conf.generated_tokens;
@@ -674,4 +753,67 @@ fn chat_reference(mut args: Flags) -> Result<(), String> {
     println!("token_ids={:?}", out.token_ids);
     println!("text={:?}", out.text);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flags(args: &[&str]) -> Flags {
+        Flags(args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>().into_iter())
+    }
+
+    #[test]
+    fn bonsai_infer_requires_pinned_worker_by_default_and_gates_in_process_dev() {
+        let pk_hex = "11".repeat(32);
+
+        // Default invocation without --worker or --in-process-dev MUST fail (never silently run local!).
+        assert!(parse_bonsai_infer_args(flags(&["--gguf", "m.gguf"])).is_err());
+
+        // Remote worker without --worker-pubkey MUST fail (pinning is mandatory!).
+        assert!(
+            parse_bonsai_infer_args(flags(&["--gguf", "m.gguf", "--worker", "127.0.0.1:9100"])).is_err()
+        );
+
+        // Combining --in-process-dev with --worker MUST fail.
+        assert!(parse_bonsai_infer_args(flags(&[
+            "--gguf",
+            "m.gguf",
+            "--worker",
+            "127.0.0.1:9100",
+            "--worker-pubkey",
+            &pk_hex,
+            "--in-process-dev",
+        ]))
+        .is_err());
+
+        // Invalid --chunk-w MUST fail at CLI parse time.
+        assert!(
+            parse_bonsai_infer_args(flags(&["--gguf", "m.gguf", "--in-process-dev", "--chunk-w", "0"])).is_err()
+        );
+
+        // Valid remote worker + pinned pubkey succeeds.
+        let remote = parse_bonsai_infer_args(flags(&[
+            "--gguf",
+            "m.gguf",
+            "--worker",
+            "127.0.0.1:9100",
+            "--worker-pubkey",
+            &pk_hex,
+        ]))
+        .expect("remote worker with pinned pubkey");
+        assert_eq!(
+            remote.mode,
+            BonsaiInferMode::RemoteWorker {
+                addr: "127.0.0.1:9100".into(),
+                worker_pubkey: [0x11u8; 32],
+                manifest_root: None,
+            }
+        );
+
+        // Explicit --in-process-dev succeeds for local development.
+        let dev = parse_bonsai_infer_args(flags(&["--gguf", "m.gguf", "--in-process-dev"]))
+            .expect("explicit --in-process-dev");
+        assert_eq!(dev.mode, BonsaiInferMode::InProcessDev);
+    }
 }

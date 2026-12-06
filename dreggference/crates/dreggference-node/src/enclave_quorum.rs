@@ -31,8 +31,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use dark_pouw::bonsai_ternary_pouw::IntWeight;
 use dark_pouw::stream_reinspire::{
-    unpack_bits, DirectStreamSketch, KskUpload, SketchBundle, StreamLayerParams, StreamParams,
-     tau, Q_STREAM, STREAM_SKETCH_TAU,
+    tau, unpack_bits, DirectStreamSketch, KskUpload, SketchBundle, StreamLayerParams, StreamParams,
+    Q_STREAM, STREAM_Q_BITS, STREAM_SKETCH_TAU,
 };
 use dark_pouw::xof::{ds, SeedSource, Ts};
 use sha2::{Digest, Sha256, Sha384};
@@ -209,12 +209,12 @@ pub fn lift_ternary(s: &[i8]) -> Result<Vec<u64>, QuorumError> {
 
 #[inline]
 pub const fn stream_q_bits() -> usize {
-    (Q_STREAM.ilog2() + 1) as usize
+    STREAM_Q_BITS as usize
 }
 
-/// Uniform residue below `Q_STREAM` by rejection from a `stream_q_bits()`-bit mask.
+/// Uniform residue below `Q_STREAM` by rejection from a `STREAM_Q_BITS`-bit mask.
 fn uniform_q(next: &mut impl FnMut() -> u64) -> u64 {
-    let mask = (1u64 << stream_q_bits()) - 1;
+    let mask = (1u64 << STREAM_Q_BITS) - 1;
     loop {
         let v = next() & mask;
         if v < Q_STREAM {
