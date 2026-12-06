@@ -1996,6 +1996,7 @@ dependencies = [
  "dsig-keccak-gkr",
  "dsig-lattice-pcs",
  "dsig-ring-switch",
+ "dsig-spine",
 ]
 
 [[package]]
