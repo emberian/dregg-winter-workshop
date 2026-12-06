@@ -22,21 +22,34 @@
 
 use crate::packed_pss::{
     m61_add, m61_from_i128, m61_inv, m61_mul, m61_pow, m61_sub, mod_add, mod_mul, mod_sub,
-    poly_eval_m61, poly_interp_m61, FountainRng, PssContext, M31, M61,
+    poly_eval_m61, poly_interp_m61, DecodeError, FountainRng, PssContext, M31, M61,
 };
 
-/// Error raised when attempting an unsafe operation on a high-degree packed share or out-of-domain input.
+/// Unified error type for `share-fountain` truncation, high-degree share masking, and Regime B execution.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TruncError {
+pub enum FountainError {
     /// Input `x` lies outside the exact wrap-free domain `[-2^{b-2}, 2^{b-2} - 1]`.
     OutOfDomain { x: i64, min_allowed: i64, max_allowed: i64 },
     /// Attempted to blind/open a degree-`share_deg` polynomial with a lower-degree mask `mask_deg` (Trap 2B!).
     MaskDegreeTooLow { share_deg: usize, mask_deg: usize },
+    /// Opening degree `open_deg` equals or exceeds committee size `committee_n` (`open_deg >= N`).
+    OpenDegreeExceedsCommittee { open_deg: usize, committee_n: usize },
+    /// Share or slot vector length did not match the expected committee/slot dimension.
+    ShareLengthMismatch { got: usize, expected: usize },
     /// Modulus is not a supported Mersenne prime `2^b - 1`.
     UnsupportedModulus { q: u64 },
+    /// Invalid shift or protocol parameter.
+    InvalidParameter { detail: &'static str },
+    /// Worker RLWE/NTT response failed pre-decryption integrity verification (sketch or mask digest).
+    WorkerResponseRejected { reason: String },
+    /// Underlying Reed-Solomon decoding error.
+    Decode(DecodeError),
 }
 
-impl std::fmt::Display for TruncError {
+/// Backwards-compatible alias for [`FountainError`].
+pub type TruncError = FountainError;
+
+impl std::fmt::Display for FountainError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::OutOfDomain { x, min_allowed, max_allowed } => {
@@ -48,14 +61,36 @@ impl std::fmt::Display for TruncError {
                     "Trap 2B violation: refusing to mask degree-{share_deg} share with degree-{mask_deg} mask (need >= {share_deg})"
                 )
             }
+            Self::OpenDegreeExceedsCommittee { open_deg, committee_n } => {
+                write!(
+                    f,
+                    "open degree {open_deg} exceeds committee size N={committee_n} (need open_deg < N)"
+                )
+            }
+            Self::ShareLengthMismatch { got, expected } => {
+                write!(f, "share vector length mismatch: got {got}, expected {expected}")
+            }
             Self::UnsupportedModulus { q } => {
                 write!(f, "modulus {q} is not a supported Mersenne prime (M61 or M31)")
             }
+            Self::InvalidParameter { detail } => {
+                write!(f, "invalid parameter: {detail}")
+            }
+            Self::WorkerResponseRejected { reason } => {
+                write!(f, "worker RLWE/NTT response rejected before decryption: {reason}")
+            }
+            Self::Decode(e) => write!(f, "{e}"),
         }
     }
 }
 
-impl std::error::Error for TruncError {}
+impl std::error::Error for FountainError {}
+
+impl From<DecodeError> for FountainError {
+    fn from(e: DecodeError) -> Self {
+        Self::Decode(e)
+    }
+}
 
 /// Mersenne bit width `b` for `p = 2^b - 1` (`61` for `M61`, `31` for `M31`).
 #[inline]
@@ -163,16 +198,114 @@ impl DenseCmsbPreproc {
     }
 }
 
+/// Typed high-degree blinding mask enforcing `mask_deg >= ctx.d + ctx.l - 1` (`ctx.deg_high()`)
+/// and `mask_deg < ctx.n` so Trap 2B polynomial-division leaks cannot occur on [`HighDegreeShare`].
+#[derive(Debug)]
+pub struct Degree2dZeroMask {
+    shares: Vec<u64>,
+    deg: usize,
+}
+
+impl Drop for Degree2dZeroMask {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.shares.zeroize();
+    }
+}
+
+impl Degree2dZeroMask {
+    /// Construct a typed mask from explicit shares and degree, rejecting `mask_deg < ctx.d + ctx.l - 1`,
+    /// `mask_deg >= ctx.n`, or share length mismatch with `Err(FountainError)` (zero raw panics!).
+    pub fn new(ctx: &PssContext, shares: Vec<u64>, mask_deg: usize) -> Result<Self, FountainError> {
+        if shares.len() != ctx.n {
+            return Err(FountainError::ShareLengthMismatch {
+                got: shares.len(),
+                expected: ctx.n,
+            });
+        }
+        let min_deg = ctx.deg_high();
+        if mask_deg < min_deg {
+            return Err(FountainError::MaskDegreeTooLow {
+                share_deg: min_deg,
+                mask_deg,
+            });
+        }
+        if mask_deg >= ctx.n {
+            return Err(FountainError::OpenDegreeExceedsCommittee {
+                open_deg: mask_deg,
+                committee_n: ctx.n,
+            });
+        }
+        Ok(Self { shares, deg: mask_deg })
+    }
+
+    /// Generate a fresh degree-`2d` zero-slot blinding mask `[[0]]_{2d}` (requires `2d < N`).
+    pub fn generate_zero_2d(ctx: &PssContext, rng: &mut FountainRng) -> Result<Self, FountainError> {
+        let mask_deg = 2 * ctx.d;
+        if mask_deg >= ctx.n {
+            return Err(FountainError::OpenDegreeExceedsCommittee {
+                open_deg: mask_deg,
+                committee_n: ctx.n,
+            });
+        }
+        let shares = ctx.rand_zero(mask_deg, rng);
+        Self::new(ctx, shares, mask_deg)
+    }
+
+    /// Generate a fresh mask encoding `slots` at explicit degree `mask_deg >= ctx.d + ctx.l - 1` (`< N`).
+    pub fn generate_with_slots(
+        ctx: &PssContext,
+        slots: &[u64],
+        mask_deg: usize,
+        rng: &mut FountainRng,
+    ) -> Result<Self, FountainError> {
+        if slots.len() != ctx.l {
+            return Err(FountainError::ShareLengthMismatch {
+                got: slots.len(),
+                expected: ctx.l,
+            });
+        }
+        let min_deg = ctx.deg_high();
+        if mask_deg < min_deg {
+            return Err(FountainError::MaskDegreeTooLow {
+                share_deg: min_deg,
+                mask_deg,
+            });
+        }
+        if mask_deg >= ctx.n {
+            return Err(FountainError::OpenDegreeExceedsCommittee {
+                open_deg: mask_deg,
+                committee_n: ctx.n,
+            });
+        }
+        let shares = ctx.share_deg(slots, mask_deg, rng);
+        Self::new(ctx, shares, mask_deg)
+    }
+
+    /// Read-only view of the mask's `N` holder evaluations.
+    #[inline]
+    pub fn shares(&self) -> &[u64] {
+        &self.shares
+    }
+
+    /// Declared polynomial degree of this mask (`>= ctx.d + ctx.l - 1`).
+    #[inline]
+    pub fn deg(&self) -> usize {
+        self.deg
+    }
+}
+
 /// Typed high-degree packed share (`deg = d + l - 1`) produced by dense `C_msb(X)` truncation or
 /// 1-hop One-Hot `SwiGLU`.
 ///
-/// Enforces Trap 2B safety: cannot be masked-opened under a degree-`d` mask; callers must either
-/// provide a fresh mask of degree `>= self.deg`, reduce back to degree `d` via [`Self::reduce_to_deg_d`],
-/// or consume the share linearly inside RLWE `StreamReinsPIRe`.
+/// Fields `shares` and `deg` are private (read-only getters only) to prevent callers from mutating
+/// the degree tag or bypassing Trap 2B masking checks. Callers must blind with a typed
+/// [`Degree2dZeroMask`] (`mask_deg >= ctx.d + ctx.l - 1`), reduce back to degree `d` via
+/// [`Self::reduce_to_deg_d`], or consume the share linearly inside RLWE `StreamReinsPIRe`.
 #[derive(Clone, Debug)]
 pub struct HighDegreeShare {
-    pub shares: Vec<u64>,
-    pub deg: usize,
+    shares: Vec<u64>,
+    deg: usize,
 }
 
 impl HighDegreeShare {
@@ -180,29 +313,60 @@ impl HighDegreeShare {
         Self { shares, deg }
     }
 
-    /// Blind `self` with a fresh mask of explicit degree `mask_deg` and open the masked polynomial.
+    /// Read-only slice of the `N` holder evaluations.
+    #[inline]
+    pub fn shares(&self) -> &[u64] {
+        &self.shares
+    }
+
+    /// Read-only polynomial degree bound of this share.
+    #[inline]
+    pub fn deg(&self) -> usize {
+        self.deg
+    }
+
+    /// Blind `self` with a typed [`Degree2dZeroMask`] (`mask.deg() >= ctx.d + ctx.l - 1`) and open
+    /// the masked polynomial.
     ///
-    /// **Trap 2B Guard:** Rejects any `mask_deg < self.deg`!
+    /// Returns `Err(FountainError)` (zero raw panics!) if `mask.deg() < self.deg.max(ctx.deg_high())`,
+    /// `open_deg >= ctx.n`, or share lengths mismatch `ctx.n`.
     pub fn open_masked_checked(
         &self,
         ctx: &PssContext,
-        mask_shares: &[u64],
-        mask_deg: usize,
-    ) -> Result<(Vec<u64>, Vec<u64>), TruncError> {
-        if mask_deg < self.deg {
-            return Err(TruncError::MaskDegreeTooLow {
-                share_deg: self.deg,
-                mask_deg,
+        mask: &Degree2dZeroMask,
+    ) -> Result<(Vec<u64>, Vec<u64>), FountainError> {
+        if self.shares.len() != ctx.n {
+            return Err(FountainError::ShareLengthMismatch {
+                got: self.shares.len(),
+                expected: ctx.n,
             });
         }
-        assert_eq!(mask_shares.len(), ctx.n);
+        if mask.shares.len() != ctx.n {
+            return Err(FountainError::ShareLengthMismatch {
+                got: mask.shares.len(),
+                expected: ctx.n,
+            });
+        }
+        let min_deg = self.deg.max(ctx.deg_high());
+        if mask.deg < min_deg {
+            return Err(FountainError::MaskDegreeTooLow {
+                share_deg: min_deg,
+                mask_deg: mask.deg,
+            });
+        }
+        let open_deg = mask.deg.max(self.deg);
+        if open_deg >= ctx.n {
+            return Err(FountainError::OpenDegreeExceedsCommittee {
+                open_deg,
+                committee_n: ctx.n,
+            });
+        }
         let masked: Vec<u64> = (0..ctx.n)
-            .map(|i| mod_add(self.shares[i], mask_shares[i], ctx.q))
+            .map(|i| mod_add(self.shares[i], mask.shares[i], ctx.q))
             .collect();
-        let open_deg = mask_deg.max(self.deg);
-        let slots = if open_deg == ctx.deg_high() {
+        let slots = if open_deg == ctx.deg_high() && ctx.dl_to_beta.is_some() {
             ctx.open_high(&masked)
-        } else if open_deg == 2 * ctx.d {
+        } else if open_deg == 2 * ctx.d && ctx.d2_to_beta.is_some() {
             ctx.open_2d(&masked)
         } else {
             let ids: Vec<usize> = (0..=open_deg).collect();
@@ -213,9 +377,46 @@ impl HighDegreeShare {
 
     /// Reduce this degree-`(d + l - 1)` share cleanly back to a fresh degree-`d` sharing via 1-round `DIK`
     /// (`16 B`/party/poly) using an offline double-sharing `(r_d, r_2d)`.
-    pub fn reduce_to_deg_d(&self, ctx: &PssContext, r_d: &[u64], r_2d: &[u64]) -> Vec<u64> {
-        assert!(self.deg <= 2 * ctx.d, "DIK degree reduction requires share deg <= 2d");
-        ctx.dik_deg_red(&self.shares, r_d, r_2d)
+    ///
+    /// Returns `Err(FountainError)` instead of panicking when `2 * ctx.d >= ctx.n` or lengths mismatch.
+    pub fn reduce_to_deg_d(
+        &self,
+        ctx: &PssContext,
+        r_d: &[u64],
+        r_2d: &[u64],
+    ) -> Result<Vec<u64>, FountainError> {
+        if self.shares.len() != ctx.n {
+            return Err(FountainError::ShareLengthMismatch {
+                got: self.shares.len(),
+                expected: ctx.n,
+            });
+        }
+        if r_d.len() != ctx.n {
+            return Err(FountainError::ShareLengthMismatch {
+                got: r_d.len(),
+                expected: ctx.n,
+            });
+        }
+        if r_2d.len() != ctx.n {
+            return Err(FountainError::ShareLengthMismatch {
+                got: r_2d.len(),
+                expected: ctx.n,
+            });
+        }
+        let open_deg = (2 * ctx.d).max(self.deg);
+        if open_deg >= ctx.n || ctx.d2_to_beta.is_none() {
+            return Err(FountainError::OpenDegreeExceedsCommittee {
+                open_deg,
+                committee_n: ctx.n,
+            });
+        }
+        if self.deg > 2 * ctx.d {
+            return Err(FountainError::MaskDegreeTooLow {
+                share_deg: self.deg,
+                mask_deg: 2 * ctx.d,
+            });
+        }
+        Ok(ctx.dik_deg_red(&self.shares, r_d, r_2d))
     }
 }
 
@@ -238,13 +439,34 @@ pub fn packed_dense_cmsb_trunc(
     ctx: &PssContext,
     sh_x: &[u64],
     pre: &DenseCmsbPreproc,
-) -> Result<DenseCmsbTruncResult, TruncError> {
+) -> Result<DenseCmsbTruncResult, FountainError> {
     let bits = mersenne_bits(ctx.q)?;
     let p = ctx.q;
     let f = pre.shift_f;
-    assert_eq!(sh_x.len(), ctx.n);
-    assert_eq!(pre.sh_r_in.len(), ctx.n);
-    assert!(ctx.deg_high() < ctx.n, "dense C_msb requires d + l - 1 < N");
+    if sh_x.len() != ctx.n {
+        return Err(FountainError::ShareLengthMismatch {
+            got: sh_x.len(),
+            expected: ctx.n,
+        });
+    }
+    if pre.sh_r_in.len() != ctx.n {
+        return Err(FountainError::ShareLengthMismatch {
+            got: pre.sh_r_in.len(),
+            expected: ctx.n,
+        });
+    }
+    if ctx.deg_high() >= ctx.n {
+        return Err(FountainError::OpenDegreeExceedsCommittee {
+            open_deg: ctx.deg_high(),
+            committee_n: ctx.n,
+        });
+    }
+    if pre.deg_in >= ctx.n {
+        return Err(FountainError::OpenDegreeExceedsCommittee {
+            open_deg: pre.deg_in,
+            committee_n: ctx.n,
+        });
+    }
 
     // 1. Local unsigned shift x_tilde = x + 2^{b-2} and add mask r:
     let shift_in = 1u64 << (bits - 2);

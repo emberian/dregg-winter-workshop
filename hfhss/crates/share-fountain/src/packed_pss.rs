@@ -234,24 +234,187 @@ pub fn mod_dot(a: &[u64], b: &[u64], q: u64) -> u64 {
     (acc % q128) as u64
 }
 
-/// Deterministic fast SplitMix64 stream used for tests, public coin expansion, and deterministic harnesses.
-#[derive(Clone, Debug)]
+/// Domain separator for BLAKE3 Fiat-Shamir `SCRAPE` dual Reed-Solomon verification transcripts.
+pub const SCRAPE_FS_DOMAIN: &[u8] = b"DRG-SCRAPE-FS-v1";
+
+/// Cryptographic BLAKE3 commitment to a single `M61` share vector (`len` + little-endian words).
+pub fn commit_share_vec(shares: &[u64]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(SCRAPE_FS_DOMAIN);
+    h.update(b"/share-vec");
+    h.update(&(shares.len() as u64).to_le_bytes());
+    for &v in shares {
+        h.update(&v.to_le_bytes());
+    }
+    *h.finalize().as_bytes()
+}
+
+/// Cryptographic BLAKE3 commitment to a dealer's double-sharing `(dealer_id, sh_d, sh_2d)`.
+pub fn commit_dealer_double_shares(dealer_id: usize, sh_d: &[u64], sh_2d: &[u64]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(SCRAPE_FS_DOMAIN);
+    h.update(b"/dealer-double");
+    h.update(&(dealer_id as u64).to_le_bytes());
+    h.update(&(sh_d.len() as u64).to_le_bytes());
+    for &v in sh_d {
+        h.update(&v.to_le_bytes());
+    }
+    h.update(&(sh_2d.len() as u64).to_le_bytes());
+    for &v in sh_2d {
+        h.update(&v.to_le_bytes());
+    }
+    *h.finalize().as_bytes()
+}
+
+/// Derive `dual_deg + 1` uniform `F_M61` coefficients for the `SCRAPE` dual polynomial `g(X)` from a
+/// BLAKE3 Fiat-Shamir transcript binding [`SCRAPE_FS_DOMAIN`], `sub_domain`, `(n, deg, l)`, and ALL
+/// share commitments before drawing dual weights. Returns `(g_coeffs, transcript_digest)`.
+pub fn derive_scrape_dual_coeffs(
+    sub_domain: &[u8],
+    n: usize,
+    deg: usize,
+    l: usize,
+    commitments: &[[u8; 32]],
+    dual_deg: usize,
+) -> (Vec<u64>, [u8; 32]) {
+    let mut h = blake3::Hasher::new();
+    h.update(SCRAPE_FS_DOMAIN);
+    h.update(sub_domain);
+    h.update(&(n as u64).to_le_bytes());
+    h.update(&(deg as u64).to_le_bytes());
+    h.update(&(l as u64).to_le_bytes());
+    h.update(&(commitments.len() as u64).to_le_bytes());
+    for c in commitments {
+        h.update(c);
+    }
+    let digest = *h.finalize().as_bytes();
+    let mut xof_h = blake3::Hasher::new();
+    xof_h.update(SCRAPE_FS_DOMAIN);
+    xof_h.update(b"/xof");
+    xof_h.update(&digest);
+    let mut xof = xof_h.finalize_xof();
+    let mut coeffs = Vec::with_capacity(dual_deg + 1);
+    let mut word = [0u8; 8];
+    while coeffs.len() <= dual_deg {
+        xof.fill(&mut word);
+        let v = u64::from_le_bytes(word) & M61;
+        if v < M61 {
+            coeffs.push(v);
+        }
+    }
+    (coeffs, digest)
+}
+
+#[derive(Clone)]
+enum RngCore {
+    SplitMix64(u64),
+    Blake3Csprng {
+        key: [u8; 32],
+        counter: u64,
+        buf: [u8; 64],
+        pos: usize,
+    },
+}
+
+impl Drop for RngCore {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        if let Self::Blake3Csprng { key, counter, buf, pos } = self {
+            key.zeroize();
+            counter.zeroize();
+            buf.zeroize();
+            *pos = 64;
+        }
+    }
+}
+
+/// Randomness stream supporting both deterministic SplitMix64 (for reproducible test harnesses) and
+/// 256-bit keyed BLAKE3 CSPRNG seeded from OS entropy or caller-supplied `[u8; 32]` session keys.
+#[derive(Clone)]
 pub struct FountainRng {
-    state: u64,
+    core: RngCore,
+}
+
+impl fmt::Debug for FountainRng {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.core {
+            RngCore::SplitMix64(s) => f.debug_tuple("FountainRng::SplitMix64").field(s).finish(),
+            RngCore::Blake3Csprng { counter, .. } => f
+                .debug_struct("FountainRng::Blake3Csprng")
+                .field("key", &"[redacted]")
+                .field("counter", counter)
+                .finish(),
+        }
+    }
 }
 
 impl FountainRng {
+    /// Deterministic SplitMix64 stream (for unit tests and reproducible non-secret harnesses).
     pub fn new(seed: u64) -> Self {
-        Self { state: seed }
+        Self {
+            core: RngCore::SplitMix64(seed),
+        }
+    }
+
+    /// Cryptographically secure 256-bit keyed BLAKE3 CSPRNG from a caller-supplied 32-byte seed.
+    pub fn from_seed_32(seed: [u8; 32]) -> Self {
+        Self {
+            core: RngCore::Blake3Csprng {
+                key: seed,
+                counter: 0,
+                buf: [0u8; 64],
+                pos: 64,
+            },
+        }
+    }
+
+    /// Domain-separated 256-bit keyed BLAKE3 CSPRNG derived from `session_seed`, `domain`, and `nonce`.
+    pub fn from_seed_with_domain(session_seed: &[u8; 32], domain: &[u8], nonce: u64) -> Self {
+        let mut h = blake3::Hasher::new_keyed(session_seed);
+        h.update(domain);
+        h.update(&nonce.to_le_bytes());
+        Self::from_seed_32(*h.finalize().as_bytes())
+    }
+
+    /// Cryptographically secure 256-bit keyed BLAKE3 CSPRNG seeded directly from the OS CSPRNG (`getrandom`).
+    pub fn from_os_random() -> Self {
+        let mut seed = [0u8; 32];
+        getrandom::getrandom(&mut seed).expect("OS CSPRNG unavailable");
+        Self::from_seed_32(seed)
+    }
+
+    /// Fill `dst` with random bytes.
+    pub fn fill_bytes(&mut self, dst: &mut [u8]) {
+        for chunk in dst.chunks_mut(8) {
+            let w = self.next_u64().to_le_bytes();
+            chunk.copy_from_slice(&w[..chunk.len()]);
+        }
     }
 
     #[inline(always)]
     pub fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9e3779b97f4a7c15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
-        z ^ (z >> 31)
+        match &mut self.core {
+            RngCore::SplitMix64(state) => {
+                *state = state.wrapping_add(0x9e3779b97f4a7c15);
+                let mut z = *state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+                z ^ (z >> 31)
+            }
+            RngCore::Blake3Csprng { key, counter, buf, pos } => {
+                if *pos + 8 > buf.len() {
+                    let mut h = blake3::Hasher::new_keyed(key);
+                    h.update(b"DRG-FOUNTAIN-CSPRNG-v1");
+                    h.update(&counter.to_le_bytes());
+                    h.finalize_xof().fill(buf);
+                    *counter = counter.wrapping_add(1);
+                    *pos = 0;
+                }
+                let word = u64::from_le_bytes(buf[*pos..*pos + 8].try_into().unwrap());
+                *pos += 8;
+                word
+            }
+        }
     }
 
     #[inline]
@@ -851,16 +1014,18 @@ impl PssContext {
     }
 
     /// Grief-free Rotating-King opening over `M61` with `p50` fastest-`(deg + 1)` optimistic path +
-    /// `SCRAPE` dual-RS verification + Berlekamp-Welch / erasure fallback (ZERO aborts on dropouts or liars!).
+    /// BLAKE3 Fiat-Shamir (`"DRG-SCRAPE-FS-v1"`) `SCRAPE` dual-RS verification + Berlekamp-Welch / erasure
+    /// fallback (ZERO aborts on dropouts or liars!).
     ///
     /// `arrivals` is ordered by arrival latency: `(holder_id, share_value)` for every responding holder
     /// (dropouts are simply omitted from `arrivals`; liars supply corrupted `share_value`).
+    /// Dual check randomness `g(X)` is derived strictly from a BLAKE3 Fiat-Shamir transcript binding
+    /// `(N, deg, l, batch_idx)` and commitments to ALL responding `(holder_id, share_value)` entries.
     pub fn rotating_king_open_grief_free(
         &self,
         batch_idx: usize,
         arrivals: &[(usize, u64)],
         deg: usize,
-        rng: &mut FountainRng,
     ) -> Result<KingOpeningResult, DecodeError> {
         assert_eq!(self.q, M61, "Berlekamp-Welch grief-free King opening requires M61");
         let king_id = batch_idx % self.n;
@@ -873,10 +1038,9 @@ impl PssContext {
         let fast = &arrivals[..=deg];
         let fast_ids: Vec<usize> = fast.iter().map(|&(id, _)| id).collect();
         let fast_vals: Vec<u64> = fast.iter().map(|&(_, v)| v).collect();
-        let fast_xs: Vec<u64> = fast_ids.iter().map(|&id| self.alphas[id]).collect();
 
-        // 2. End-of-layer SCRAPE dual-RS check across ALL responding arrivals!
-        //    If m == deg + 1 there is no dual redundancy; otherwise check <v_perp, ys_all> == 0.
+        // 2. End-of-layer BLAKE3 Fiat-Shamir SCRAPE dual-RS check across ALL responding arrivals!
+        //    Binds (N, deg, l, batch_idx) + full arrival share commitment BEFORE deriving dual weights g.
         let all_xs: Vec<u64> = arrivals.iter().map(|&(id, _)| self.alphas[id]).collect();
         let all_ys: Vec<u64> = arrivals.iter().map(|&(_, v)| v).collect();
         let scrape_ok = if m > deg + 1 {
@@ -886,7 +1050,24 @@ impl PssContext {
                 barycentric_weights_mod(&all_xs, M61)
             };
             let dual_deg = m - deg - 2;
-            let g_coeffs: Vec<u64> = (0..=dual_deg).map(|_| rng.next_m61()).collect();
+            let mut commit_h = blake3::Hasher::new();
+            commit_h.update(SCRAPE_FS_DOMAIN);
+            commit_h.update(b"/king-arrivals");
+            commit_h.update(&(batch_idx as u64).to_le_bytes());
+            commit_h.update(&(m as u64).to_le_bytes());
+            for &(id, val) in arrivals {
+                commit_h.update(&(id as u64).to_le_bytes());
+                commit_h.update(&val.to_le_bytes());
+            }
+            let arrival_commit = *commit_h.finalize().as_bytes();
+            let (g_coeffs, _) = derive_scrape_dual_coeffs(
+                b"/king-open",
+                self.n,
+                deg,
+                self.l,
+                &[arrival_commit],
+                dual_deg,
+            );
             let v_perp: Vec<u64> = (0..m)
                 .map(|j| m61_mul(bary[j], poly_eval_m61(&g_coeffs, all_xs[j])))
                 .collect();
@@ -910,7 +1091,6 @@ impl PssContext {
 
         // 3. SCRAPE detected corruption! Fall back to Berlekamp-Welch decoding over ALL responding arrivals
         //    (simultaneously tolerating all dropouts + up to floor((m - deg - 1)/2) liars with ZERO abort!).
-        let _ = fast_xs;
         let bw = berlekamp_welch_decode_m61(&all_xs, &all_ys, deg)?;
         let slots: Vec<u64> = self.betas.iter().map(|&b| poly_eval_m61(&bw.poly, b)).collect();
         let compressed_evals = self.encode_public(&slots);
