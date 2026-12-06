@@ -11,7 +11,10 @@
 //!    `pcrs`, `certificate`, `cabundle`, optional `user_data`, `nonce`, `public_key`).
 //! 3. Walks the X.509 certificate chain `certificate -> cabundle[last..=0]` to a pinned root,
 //!    verifying CA flags, issuer/subject DNs, ECDSA-P384 link signatures (including root
-//!    self-signature), and certificate validity at the document's own timestamp.
+//!    self-signature), and certificate validity at BOTH the document's own timestamp and the
+//!    verifier's clock, so a back-dated document signed by an expired leaf key never verifies,
+//!    even with the age gate disabled. Only [`verify_nitro_core`], the archival entry point,
+//!    checks validity at the document timestamp alone.
 //! 4. Verifies the ES384 COSE signature over RFC 9052 `Sig_structure` using the leaf
 //!    certificate's P-384 public key.
 //! 5. Enforces fail-closed wall-clock freshness when a freshness window is configured.
@@ -201,7 +204,9 @@ fn parse_cose_sign1(doc_bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), Nit
         CborValue::Bytes(b) => b,
         _ => return Err(NitroError::CoseParse("payload must be bstr".into())),
     };
-    let _unprotected = parts.pop().unwrap();
+    if !matches!(parts.pop().unwrap(), CborValue::Map(_)) {
+        return Err(NitroError::CoseParse("unprotected header must be a map".into()));
+    }
     let protected = match parts.pop().unwrap() {
         CborValue::Bytes(b) => b,
         _ => return Err(NitroError::CoseParse("protected header must be bstr".into())),
@@ -210,10 +215,23 @@ fn parse_cose_sign1(doc_bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), Nit
 }
 
 /// Verify an AWS Nitro attestation document against `anchors` and `time`.
+///
+/// The certificate chain must be valid at the document timestamp AND at `time.now_unix`; the
+/// optional age gate (`time.nitro_max_age_secs`) bounds the document timestamp on top of that.
 pub fn verify_nitro(
     doc_bytes: &[u8],
     anchors: &[Vec<u8>],
     time: VerifyTime,
+) -> Result<NitroVerifiedReport, NitroError> {
+    verify_nitro_inner(doc_bytes, anchors, Some(time))
+}
+
+/// Shared verifier body. `time = None` is the archival mode of [`verify_nitro_core`]: there is no
+/// verifier clock, so chain validity is checked at the document timestamp only.
+fn verify_nitro_inner(
+    doc_bytes: &[u8],
+    anchors: &[Vec<u8>],
+    time: Option<VerifyTime>,
 ) -> Result<NitroVerifiedReport, NitroError> {
     if anchors.is_empty() {
         return Err(NitroError::CertChain(
@@ -257,8 +275,12 @@ pub fn verify_nitro(
         return Err(NitroError::UnsupportedDigest(doc.digest));
     }
 
-    if let Some(max_age) = time.nitro_max_age_secs {
-        check_nitro_freshness(time.now_unix, doc.timestamp, max_age)?;
+    if let Some(VerifyTime {
+        now_unix,
+        nitro_max_age_secs: Some(max_age),
+    }) = time
+    {
+        check_nitro_freshness(now_unix, doc.timestamp, max_age)?;
     }
 
     // X.509 chain: cabundle is [root, int1, ..., intN]; verify_chain expects leaf-first.
@@ -271,6 +293,10 @@ pub fn verify_nitro(
     let doc_ts_secs = i64::try_from(doc.timestamp / 1000)
         .map_err(|_| NitroError::PayloadParse("timestamp overflow".into()))?;
     x509_chain::verify_chain(&chain, anchors, doc_ts_secs).map_err(NitroError::CertChain)?;
+    if let Some(t) = time {
+        x509_chain::verify_chain(&chain, anchors, t.now_unix)
+            .map_err(|e| NitroError::CertChain(format!("at verifier clock: {e}")))?;
+    }
 
     // RFC 9052 Sig_structure = ["Signature1", protected, external_aad(empty), payload].
     let sig_structure = CborValue::Array(vec![
@@ -332,12 +358,13 @@ pub fn verify_nitro(
     })
 }
 
-/// Time-independent crypto core anchored to the embedded AWS Nitro Enclaves Root G1.
-/// Certificate validity is checked against the document's own timestamp; no wall-clock age gate
-/// runs, so archived real hardware documents verify deterministically.
+/// Archival crypto core anchored to the embedded AWS Nitro Enclaves Root G1: certificate
+/// validity is checked against the document's own timestamp only and no wall-clock gate runs, so
+/// archived real hardware documents verify deterministically. This proves only that the document
+/// was genuine when signed; live admission must use [`verify_nitro`] or [`NitroVerifier`].
 pub fn verify_nitro_core(doc_bytes: &[u8]) -> Result<NitroVerifiedReport, NitroError> {
     let anchors = [aws_nitro_root_der()];
-    verify_nitro(doc_bytes, &anchors, VerifyTime::at_without_nitro_freshness(0))
+    verify_nitro_inner(doc_bytes, &anchors, None)
 }
 
 /// Stateful verifier for AWS Nitro Enclaves attestation documents.
@@ -357,7 +384,8 @@ impl NitroVerifier {
         }
     }
 
-    /// Anchored to the embedded AWS Nitro Root G1 with no wall-clock freshness window.
+    /// Anchored to the embedded AWS Nitro Root G1 with no document-age window (freshness comes
+    /// from a caller nonce); the certificate chain is still checked at the verifier clock.
     pub fn without_freshness() -> Self {
         Self {
             anchors: vec![aws_nitro_root_der()],
@@ -396,13 +424,7 @@ impl NitroVerifier {
 
     /// Verify a Nitro document against wall-clock `SystemTime::now()`.
     pub fn verify(&self, doc_bytes: &[u8]) -> Result<NitroVerifiedReport, NitroError> {
-        let now_unix = if self.max_age_secs.is_some() {
-            VerifyTime::now()
-                .map_err(NitroError::Freshness)?
-                .now_unix
-        } else {
-            0
-        };
+        let now_unix = VerifyTime::now().map_err(NitroError::Freshness)?.now_unix;
         self.verify_at(doc_bytes, now_unix)
     }
 }
@@ -425,6 +447,62 @@ mod tests {
         let der = aws_nitro_root_der();
         let fp: [u8; 32] = Sha256::digest(&der).into();
         assert_eq!(fp, AWS_NITRO_ROOT_SHA256);
+    }
+
+    /// A leaf whose certificate expired before the verifier clock must not verify a back-dated
+    /// document, even with the age gate disabled (nonce-freshness mode). Only the archival
+    /// [`verify_nitro_core`] path judges validity at the document timestamp alone.
+    #[test]
+    fn expired_leaf_backdated_doc_rejected_at_verifier_clock() {
+        use crate::synthetic;
+        let p = synthetic::pki(&rcgen::PKCS_ECDSA_P384_SHA384, "nitro-exp", true);
+        // Leaf notAfter is 2000-01-01; sign the document "in 1999".
+        let backdated_ms = 915_148_800_000u64;
+        let doc = synthetic::nitro_doc_full(
+            &p,
+            [7u8; 48],
+            [1u8; 48],
+            [2u8; 48],
+            Some(b"fresh-verifier-nonce"),
+            Some(b"fresh-verifier-nonce"),
+            None,
+            backdated_ms,
+            &[&p.root, &p.int],
+        );
+        let anchors = vec![p.root.clone()];
+        let now = 1_800_000_000i64;
+        let err = verify_nitro(&doc, &anchors, VerifyTime::at_without_nitro_freshness(now))
+            .unwrap_err();
+        assert!(
+            matches!(&err, NitroError::CertChain(s) if s.contains("verifier clock")),
+            "{err}"
+        );
+        let err = NitroVerifier::with_anchors(anchors.clone(), None)
+            .verify_at(&doc, now)
+            .unwrap_err();
+        assert!(matches!(err, NitroError::CertChain(_)), "{err}");
+        // The archival path (doc-timestamp validity only) still accepts it.
+        verify_nitro_inner(&doc, &anchors, None).expect("archival verification at doc time");
+    }
+
+    #[test]
+    fn non_map_unprotected_header_rejected() {
+        use crate::synthetic;
+        let p = synthetic::pki(&rcgen::PKCS_ECDSA_P384_SHA384, "nitro-hdr", false);
+        let doc = synthetic::nitro_doc(&p, [7u8; 48], b"ud", DOC_MS, &[&p.root, &p.int]);
+        let anchors = vec![p.root.clone()];
+        let t = VerifyTime::at_without_nitro_freshness(DOC_S);
+        verify_nitro(&doc, &anchors, t).expect("honest doc verifies");
+        let mut v: CborValue = ciborium::from_reader(doc.as_slice()).unwrap();
+        if let CborValue::Array(parts) = &mut v {
+            parts[1] = CborValue::Bytes(b"smuggled".to_vec());
+        }
+        let mut bad = Vec::new();
+        ciborium::into_writer(&v, &mut bad).unwrap();
+        assert_eq!(
+            verify_nitro(&bad, &anchors, t).unwrap_err(),
+            NitroError::CoseParse("unprotected header must be a map".into())
+        );
     }
 
     #[test]

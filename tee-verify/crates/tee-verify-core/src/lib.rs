@@ -219,6 +219,7 @@ fn map_tdx_err(e: TdxError) -> VerifyError {
         TdxError::Signature(s) => VerifyError::Signature(s),
         TdxError::DebugTd | TdxError::UnpinnedServiceTd(_) => VerifyError::Policy(e.to_string()),
         TdxError::DcapVerify(s) => VerifyError::Chain(s),
+        TdxError::UntrustedQe(_) => VerifyError::Chain(e.to_string()),
         TdxError::Parse(s) => VerifyError::Parse(s),
     }
 }
