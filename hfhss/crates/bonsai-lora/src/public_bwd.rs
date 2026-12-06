@@ -395,7 +395,7 @@ impl PublicTernaryProj {
         assert_eq!(dy.len(), b * self.rows);
         let m_ref = self.row_means.iter().map(|m| m.abs()).fold(0.0f64, f64::max);
         if m_ref == 0.0 {
-            return Ok(vec![ctx.share_int(0); b * self.cols]);
+            return Ok(vec![Sh::public(0); b * self.cols]);
         }
         let ratio_q: Vec<Option<u64>> = self
             .row_means
@@ -509,7 +509,7 @@ pub fn stacked_pair_bwd_m61<B: PublicGemmTrainBackend>(
     let n_tot = na + nb;
     let m_ref = a.row_means.iter().chain(&b_proj.row_means).map(|m| m.abs()).fold(0.0f64, f64::max);
     if m_ref == 0.0 {
-        return Ok(vec![ctx.share_int(0); b * k]);
+        return Ok(vec![Sh::public(0); b * k]);
     }
     let mk_r = |ms: &[f64]| -> Vec<Option<u64>> {
         ms.iter()
@@ -647,7 +647,7 @@ pub fn stacked_triple_bwd_m61<B: PublicGemmTrainBackend>(
         .map(|m| m.abs())
         .fold(0.0f64, f64::max);
     if m_ref == 0.0 {
-        return Ok(vec![ctx.share_int(0); b * k]);
+        return Ok(vec![Sh::public(0); b * k]);
     }
     let mk_r = |ms: &[f64]| -> Vec<Option<u64>> {
         ms.iter()
@@ -720,30 +720,67 @@ impl PublicDenseProj {
     }
 
     pub fn fwd_m61(&self, x: &[Sh], b: usize, ctx: &mut MpcCtx, frac: u32) -> Vec<Sh> {
+        let nh = ctx.holders();
         let wq: Vec<u64> = self.w.iter().map(|&v| quant_m61(v, frac)).collect();
-        let mut acc_all = vec![Sh::default(); b * self.rows];
+        let mut acc_all = Vec::with_capacity(b * self.rows);
+        let mut lanes = [0u128; crate::m61::MAX_HOLDERS];
         for r in 0..b {
+            let x_row = &x[r * self.cols..(r + 1) * self.cols];
             for i in 0..self.rows {
-                let mut acc = Sh::default();
+                let w_row = &wq[i * self.cols..(i + 1) * self.cols];
+                lanes[..nh].fill(0);
                 for c in 0..self.cols {
-                    acc = MpcCtx::add(acc, MpcCtx::mul_pub(x[r * self.cols + c], wq[i * self.cols + c]));
+                    let wc = w_row[c] as u128;
+                    let xl = x_row[c].raw_lanes();
+                    for h in 0..nh {
+                        lanes[h] = lanes[h].wrapping_add((xl[h] as u128).wrapping_mul(wc));
+                    }
+                    if (c & 31) == 31 {
+                        for h in 0..nh {
+                            lanes[h] = crate::m61::fast_m61_reduce128(lanes[h]) as u128;
+                        }
+                    }
                 }
-                acc_all[r * self.rows + i] = acc;
+                let mut s = [0u64; crate::m61::MAX_HOLDERS];
+                for h in 0..nh {
+                    s[h] = crate::m61::fast_m61_reduce128(lanes[h]);
+                }
+                acc_all.push(Sh::from_raw(nh, s));
             }
         }
         ctx.trunc_slice(&acc_all, frac)
     }
 
     pub fn bwd_m61(&self, dy: &[Sh], b: usize, ctx: &mut MpcCtx, frac: u32) -> Vec<Sh> {
+        let nh = ctx.holders();
         let wq: Vec<u64> = self.w.iter().map(|&v| quant_m61(v, frac)).collect();
         let mut acc_all = vec![Sh::default(); b * self.cols];
+        let mut row_lanes = vec![0u128; self.cols * nh];
         for r in 0..b {
-            for c in 0..self.cols {
-                let mut acc = Sh::default();
-                for i in 0..self.rows {
-                    acc = MpcCtx::add(acc, MpcCtx::mul_pub(dy[r * self.rows + i], wq[i * self.cols + c]));
+            row_lanes.fill(0);
+            let dy_row = &dy[r * self.rows..(r + 1) * self.rows];
+            for i in 0..self.rows {
+                let dl = dy_row[i].raw_lanes();
+                let w_row = &wq[i * self.cols..(i + 1) * self.cols];
+                for c in 0..self.cols {
+                    let wc = w_row[c] as u128;
+                    let dst = &mut row_lanes[c * nh..(c + 1) * nh];
+                    for h in 0..nh {
+                        dst[h] = dst[h].wrapping_add((dl[h] as u128).wrapping_mul(wc));
+                    }
                 }
-                acc_all[r * self.cols + c] = acc;
+                if (i & 31) == 31 {
+                    for l in &mut row_lanes {
+                        *l = crate::m61::fast_m61_reduce128(*l) as u128;
+                    }
+                }
+            }
+            for c in 0..self.cols {
+                let mut s = [0u64; crate::m61::MAX_HOLDERS];
+                for h in 0..nh {
+                    s[h] = crate::m61::fast_m61_reduce128(row_lanes[c * nh + h]);
+                }
+                acc_all[r * self.cols + c] = Sh::from_raw(nh, s);
             }
         }
         ctx.trunc_slice(&acc_all, frac)
@@ -858,20 +895,20 @@ impl PublicGemmTrainBackend for ClearRefTrainBackend {
         }
         let mut out = vec![Sh::default(); b * n];
         for r in 0..b {
+            let orow = &mut out[r * n..(r + 1) * n];
             for c in 0..k {
-                let xv = x_sh[r * k + c];
+                let xv = &x_sh[r * k + c];
                 let wrow = &w_int[c * n..(c + 1) * n];
-                let orow = &mut out[r * n..(r + 1) * n];
                 for j in 0..n {
                     let w = wrow[j];
                     if w == 0 {
                         continue;
                     } else if w == 1 {
-                        orow[j] = MpcCtx::add(orow[j], xv);
+                        orow[j].add_assign(xv);
                     } else if w == -1 {
-                        orow[j] = MpcCtx::sub(orow[j], xv);
+                        orow[j].sub_assign(xv);
                     } else {
-                        orow[j] = MpcCtx::add(orow[j], MpcCtx::mul_pub(xv, to_m61(w as i128)));
+                        orow[j].add_scaled_assign(xv, to_m61(w as i128));
                     }
                 }
             }
@@ -891,19 +928,60 @@ impl PublicGemmTrainBackend for ClearRefTrainBackend {
 // ---------------------------------------------------------------------------------------------------------
 
 #[inline(always)]
+fn fold_p31_u64(x: u64, p: u32) -> u32 {
+    if p == P31_A {
+        let s = (x & 0x7FFF_FFFF).wrapping_add(x >> 31);
+        let s2 = (s & 0x7FFF_FFFF).wrapping_add(s >> 31);
+        let r = s2 as u32;
+        if r >= P31_A { r.wrapping_sub(P31_A) } else { r }
+    } else if p == P31_B {
+        let s = (x & 0x7FFF_FFFF).wrapping_add((x >> 31).wrapping_mul(19));
+        let s2 = (s & 0x7FFF_FFFF).wrapping_add((s >> 31).wrapping_mul(19));
+        let mut r = s2 as u32;
+        if r >= P31_B { r = r.wrapping_sub(P31_B); }
+        if r >= P31_B { r = r.wrapping_sub(P31_B); }
+        r
+    } else {
+        (x % (p as u64)) as u32
+    }
+}
+
+#[inline(always)]
+fn fold_p31_u128(x: u128, p: u32) -> u32 {
+    if p == P31_A {
+        let lo = (x as u64) & 0x7FFF_FFFF;
+        let mid = ((x >> 31) as u64) & 0x7FFF_FFFF;
+        let hi1 = ((x >> 62) as u64) & 0x7FFF_FFFF;
+        let hi2 = (x >> 93) as u64;
+        fold_p31_u64(lo.wrapping_add(mid).wrapping_add(hi1).wrapping_add(hi2), P31_A)
+    } else if p == P31_B {
+        let mask62 = (1u64 << 62) - 1;
+        let lo = (x as u64) & mask62;
+        let hi = ((x >> 62) as u64) & mask62;
+        let top = (x >> 124) as u64;
+        let r0 = fold_p31_u64(lo, P31_B) as u64;
+        let r1 = fold_p31_u64(hi, P31_B) as u64;
+        let r2 = top.wrapping_mul(130321);
+        fold_p31_u64(r0.wrapping_add(r1.wrapping_mul(361)).wrapping_add(r2), P31_B)
+    } else {
+        (x % (p as u128)) as u32
+    }
+}
+
+#[inline(always)]
 fn add_p31(a: u32, b: u32, p: u32) -> u32 {
-    let s = a as u64 + b as u64;
-    if s >= p as u64 { (s - p as u64) as u32 } else { s as u32 }
+    let s = (a as u64).wrapping_add(b as u64);
+    (if s >= p as u64 { s.wrapping_sub(p as u64) } else { s }) as u32
 }
 
 #[inline(always)]
 fn sub_p31(a: u32, b: u32, p: u32) -> u32 {
-    if a >= b { a - b } else { a + p - b }
+    if a >= b { a.wrapping_sub(b) } else { (a as u64).wrapping_add(p as u64).wrapping_sub(b as u64) as u32 }
 }
 
 #[inline(always)]
 fn mul_p31(a: u32, b: u32, p: u32) -> u32 {
-    ((a as u64 * b as u64) % (p as u64)) as u32
+    fold_p31_u64((a as u64).wrapping_mul(b as u64), p)
 }
 
 fn pow_p31(mut a: u32, mut e: u64, p: u32) -> u32 {
@@ -1069,7 +1147,6 @@ impl SprayedDropletTrainBackend {
             return Err("SprayedDropletTrainBackend shape mismatch".into());
         }
         let p64 = prime as u64;
-        let p128 = prime as u128;
         let wf: Vec<u32> = w_int.iter().map(|&v| lift_p31(v as i64, prime)).collect();
 
         let k_blocks = if b >= 8 && b % 4 == 0 {
@@ -1123,7 +1200,7 @@ impl SprayedDropletTrainBackend {
                     for j in 0..n {
                         acc += (wrow[j] as u128) * (pr[j] as u128);
                     }
-                    (acc % p128) as u32
+                    fold_p31_u128(acc, prime)
                 })
                 .collect()
         });
@@ -1164,17 +1241,30 @@ impl SprayedDropletTrainBackend {
             let is_byz = roll < drop_pct + byz_pct;
 
             let mut resp = vec![0u32; rb * n];
+            let mut row_acc = vec![0u64; n];
             for r in 0..rb {
+                row_acc.fill(0);
+                let mut nz_count = 0usize;
                 for c in 0..k {
                     let qv = q[r * k + c] as u64;
                     if qv == 0 {
                         continue;
                     }
                     let wrow = &wf[c * n..(c + 1) * n];
-                    let orow = &mut resp[r * n..(r + 1) * n];
                     for j in 0..n {
-                        orow[j] = ((orow[j] as u64 + qv * wrow[j] as u64) % p64) as u32;
+                        row_acc[j] = row_acc[j].wrapping_add(qv.wrapping_mul(wrow[j] as u64));
                     }
+                    nz_count += 1;
+                    if nz_count == 3 {
+                        for v in &mut row_acc {
+                            *v = fold_p31_u64(*v, prime) as u64;
+                        }
+                        nz_count = 0;
+                    }
+                }
+                let orow = &mut resp[r * n..(r + 1) * n];
+                for j in 0..n {
+                    orow[j] = fold_p31_u64(row_acc[j], prime);
                 }
             }
             if is_byz {
@@ -1183,21 +1273,23 @@ impl SprayedDropletTrainBackend {
                 resp[pos] = add_p31(resp[pos], delta, prime);
             }
 
-            // Private 2-probe Freivalds spark check strictly BEFORE peeling.
+            // Private 2-probe Freivalds spark check strictly BEFORE peeling (division-free fold).
             let mut pass = true;
             for p_idx in 0..2 {
                 let pr = &probes[p_idx];
                 let wr = &probe_images[p_idx];
                 for r in 0..rb {
                     let mut lhs = 0u128;
+                    let r_row = &resp[r * n..(r + 1) * n];
                     for j in 0..n {
-                        lhs += (resp[r * n + j] as u128) * (pr[j] as u128);
+                        lhs = lhs.wrapping_add((r_row[j] as u128).wrapping_mul(pr[j] as u128));
                     }
                     let mut rhs = 0u128;
+                    let q_row = &q[r * k..(r + 1) * k];
                     for c in 0..k {
-                        rhs += (q[r * k + c] as u128) * (wr[c] as u128);
+                        rhs = rhs.wrapping_add((q_row[c] as u128).wrapping_mul(wr[c] as u128));
                     }
-                    if (lhs % p128) != (rhs % p128) {
+                    if fold_p31_u128(lhs, prime) != fold_p31_u128(rhs, prime) {
                         pass = false;
                         break;
                     }
@@ -1253,9 +1345,9 @@ impl SprayedDropletTrainBackend {
             for idx in 0..rb * n {
                 let mut acc = 0u128;
                 for i in 0..d {
-                    acc += (aug[blk][d + i] as u128) * (good_rows[i].1[idx] as u128);
+                    acc = acc.wrapping_add((aug[blk][d + i] as u128).wrapping_mul(good_rows[i].1[idx] as u128));
                 }
-                out[base + idx] = (acc % p128) as u32;
+                out[base + idx] = fold_p31_u128(acc, prime);
             }
         }
         self.crt_limbs_sprayed += 1;
@@ -1437,31 +1529,31 @@ impl PublicGemmTrainBackend for SprayedDropletTrainBackend {
 
 #[inline(always)]
 fn addq(a: u64, b: u64) -> u64 {
-    let s = a + b;
-    if s >= Q_STREAM { s - Q_STREAM } else { s }
+    let s = a.wrapping_add(b);
+    if s >= Q_STREAM { s.wrapping_sub(Q_STREAM) } else { s }
 }
 
 #[inline(always)]
 fn subq(a: u64, b: u64) -> u64 {
-    if a >= b { a - b } else { a + Q_STREAM - b }
+    if a >= b { a.wrapping_sub(b) } else { a.wrapping_add(Q_STREAM.wrapping_sub(b)) }
 }
 
 #[inline(always)]
 fn negq(a: u64) -> u64 {
-    if a == 0 { 0 } else { Q_STREAM - a }
+    if a == 0 { 0 } else { Q_STREAM.wrapping_sub(a) }
 }
 
 #[inline(always)]
 fn mulq(a: u64, b: u64) -> u64 {
     debug_assert!(a < Q_STREAM && b < Q_STREAM);
-    let prod = a as u128 * b as u128;
+    let prod = (a as u128).wrapping_mul(b as u128);
     let x1 = (prod >> STREAM_Q_BITS) as u64;
     let x0 = (prod as u64) & STREAM_M58;
-    let y = x1 as u128 * STREAM_Q_FOLD as u128;
+    let y = (x1 as u128).wrapping_mul(STREAM_Q_FOLD as u128);
     let y_hi = (y >> STREAM_Q_BITS) as u64;
-    let t = y_hi * STREAM_Q_FOLD + ((y as u64) & STREAM_M58) + x0;
-    let t2 = (t >> STREAM_Q_BITS) * STREAM_Q_FOLD + (t & STREAM_M58);
-    if t2 >= Q_STREAM { t2 - Q_STREAM } else { t2 }
+    let t = y_hi.wrapping_mul(STREAM_Q_FOLD).wrapping_add((y as u64) & STREAM_M58).wrapping_add(x0);
+    let t2 = (t >> STREAM_Q_BITS).wrapping_mul(STREAM_Q_FOLD).wrapping_add(t & STREAM_M58);
+    if t2 >= Q_STREAM { t2.wrapping_sub(Q_STREAM) } else { t2 }
 }
 
 fn powq(mut b: u64, mut e: u64) -> u64 {
@@ -1519,10 +1611,20 @@ struct NativeNttQ {
     n: usize,
     psi_2n_pow: Vec<u64>,
     psi_pow: Vec<u64>,
-    psi_inv_pow: Vec<u64>,
+    psi_inv_n_inv: Vec<u64>,
     roots_fwd: Vec<u64>,
     roots_inv: Vec<u64>,
-    n_inv: u64,
+    bitrev_n: Vec<usize>,
+    bitrev_2n: Vec<usize>,
+}
+
+fn build_bitrev(len: usize) -> Vec<usize> {
+    let mut rev = vec![0usize; len];
+    let bits = len.trailing_zeros();
+    for (i, r) in rev.iter_mut().enumerate() {
+        *r = i.reverse_bits() >> (usize::BITS - bits);
+    }
+    rev
 }
 
 impl NativeNttQ {
@@ -1538,14 +1640,15 @@ impl NativeNttQ {
         let psi_inv = powq(psi, Q_STREAM - 2);
         let omega = mulq(psi, psi);
         let omega_inv = powq(omega, Q_STREAM - 2);
+        let n_inv = powq(n as u64, Q_STREAM - 2);
         let mut psi_2n_pow = vec![1u64; two_n];
         for i in 1..two_n {
             psi_2n_pow[i] = mulq(psi_2n_pow[i - 1], psi);
         }
         let psi_pow = psi_2n_pow[..n].to_vec();
-        let mut psi_inv_pow = vec![1u64; n];
+        let mut psi_inv_n_inv = vec![n_inv; n];
         for i in 1..n {
-            psi_inv_pow[i] = mulq(psi_inv_pow[i - 1], psi_inv);
+            psi_inv_n_inv[i] = mulq(psi_inv_n_inv[i - 1], psi_inv);
         }
         let mut roots_fwd = vec![1u64; n];
         let mut roots_inv = vec![1u64; n];
@@ -1557,121 +1660,138 @@ impl NativeNttQ {
             n,
             psi_2n_pow,
             psi_pow,
-            psi_inv_pow,
+            psi_inv_n_inv,
             roots_fwd,
             roots_inv,
-            n_inv: powq(n as u64, Q_STREAM - 2),
+            bitrev_n: build_bitrev(n),
+            bitrev_2n: build_bitrev(two_n),
         }
     }
 
+    #[inline]
     fn dit_ntt(&self, a: &mut [u64], roots: &[u64]) {
         let n = self.n;
-        let mut j = 0usize;
-        for i in 1..n {
-            let mut bit = n >> 1;
-            while j & bit != 0 {
-                j ^= bit;
-                bit >>= 1;
-            }
-            j ^= bit;
+        for i in 0..n {
+            let j = self.bitrev_n[i];
             if i < j {
                 a.swap(i, j);
             }
         }
-        let mut len = 2;
+        let mut len = 2usize;
         while len <= n {
             let half = len >> 1;
             let step = n / len;
-            for start in (0..n).step_by(len) {
+            let mut start = 0usize;
+            while start < n {
                 for k in 0..half {
-                    let w = roots[k * step];
-                    let u = a[start + k];
-                    let v = mulq(a[start + k + half], w);
-                    a[start + k] = addq(u, v);
-                    a[start + k + half] = subq(u, v);
+                    let w = roots[k.wrapping_mul(step)];
+                    let u = a[start.wrapping_add(k)];
+                    let v = mulq(a[start.wrapping_add(k).wrapping_add(half)], w);
+                    a[start.wrapping_add(k)] = addq(u, v);
+                    a[start.wrapping_add(k).wrapping_add(half)] = subq(u, v);
                 }
+                start = start.wrapping_add(len);
             }
             len <<= 1;
         }
     }
 
-    /// Length-`2n` cyclic DFT over `Z_{Q_STREAM}` with primitive `2n`-th root `psi`:
-    /// `out[e] = sum_{i=0}^{2n-1} a[i] * psi^(e * i) mod Q_STREAM`.
+    /// Length-`2n` cyclic DFT over `Z_{Q_STREAM}` with primitive `2n`-th root `psi`.
     fn dft2n(&self, a: &mut [u64]) {
         let l = 2 * self.n;
         debug_assert_eq!(a.len(), l);
-        let mut j = 0usize;
-        for i in 1..l {
-            let mut bit = l >> 1;
-            while j & bit != 0 {
-                j ^= bit;
-                bit >>= 1;
-            }
-            j ^= bit;
+        for i in 0..l {
+            let j = self.bitrev_2n[i];
             if i < j {
                 a.swap(i, j);
             }
         }
-        let mut len = 2;
+        let mut len = 2usize;
         while len <= l {
             let half = len >> 1;
             let step = l / len;
-            for start in (0..l).step_by(len) {
+            let mut start = 0usize;
+            while start < l {
                 for k in 0..half {
-                    let w = self.psi_2n_pow[k * step];
-                    let u = a[start + k];
-                    let v = mulq(a[start + k + half], w);
-                    a[start + k] = addq(u, v);
-                    a[start + k + half] = subq(u, v);
+                    let w = self.psi_2n_pow[k.wrapping_mul(step)];
+                    let u = a[start.wrapping_add(k)];
+                    let v = mulq(a[start.wrapping_add(k).wrapping_add(half)], w);
+                    a[start.wrapping_add(k)] = addq(u, v);
+                    a[start.wrapping_add(k).wrapping_add(half)] = subq(u, v);
                 }
+                start = start.wrapping_add(len);
             }
             len <<= 1;
         }
     }
 
+    #[inline]
+    fn fwd_negacyclic_into(&self, p: &[u64], out: &mut [u64]) {
+        for ((d, &c), &w) in out.iter_mut().zip(p).zip(&self.psi_pow) {
+            *d = mulq(c, w);
+        }
+        self.dit_ntt(out, &self.roots_fwd);
+    }
+
     fn fwd_negacyclic(&self, p: &[u64]) -> Vec<u64> {
-        let mut v: Vec<u64> = p.iter().zip(&self.psi_pow).map(|(&c, &w)| mulq(c, w)).collect();
-        self.dit_ntt(&mut v, &self.roots_fwd);
+        let mut v = vec![0u64; self.n];
+        self.fwd_negacyclic_into(p, &mut v);
         v
+    }
+
+    #[inline]
+    fn inv_negacyclic_inplace(&self, v: &mut [u64]) {
+        self.dit_ntt(v, &self.roots_inv);
+        for (x, &w) in v.iter_mut().zip(&self.psi_inv_n_inv) {
+            *x = mulq(*x, w);
+        }
     }
 
     fn inv_negacyclic(&self, hat: &[u64]) -> Vec<u64> {
         let mut v = hat.to_vec();
-        self.dit_ntt(&mut v, &self.roots_inv);
-        for (i, x) in v.iter_mut().enumerate() {
-            *x = mulq(mulq(*x, self.n_inv), self.psi_inv_pow[i]);
-        }
+        self.inv_negacyclic_inplace(&mut v);
         v
     }
 
     fn mul_poly(&self, a: &[u64], b: &[u64]) -> Vec<u64> {
-        let ha = self.fwd_negacyclic(a);
+        let mut ha = self.fwd_negacyclic(a);
         let hb = self.fwd_negacyclic(b);
-        let hc: Vec<u64> = ha.iter().zip(&hb).map(|(&x, &y)| mulq(x, y)).collect();
-        self.inv_negacyclic(&hc)
+        for (x, &y) in ha.iter_mut().zip(&hb) {
+            *x = mulq(*x, y);
+        }
+        self.inv_negacyclic_inplace(&mut ha);
+        ha
     }
 
     fn mul_specs(&self, ha: &[u64], hb: &[u64]) -> Vec<u64> {
-        let hc: Vec<u64> = ha.iter().zip(hb).map(|(&x, &y)| mulq(x, y)).collect();
-        self.inv_negacyclic(&hc)
+        let mut hc: Vec<u64> = ha.iter().zip(hb).map(|(&x, &y)| mulq(x, y)).collect();
+        self.inv_negacyclic_inplace(&mut hc);
+        hc
     }
 }
 
-/// Balanced base-`2^z_bits` gadget decomposition with release-mode overflow rejection (no `debug_assert!`-only check).
-fn decompose_balanced_q(c: u64, z_bits: u32, ell: usize) -> Result<Vec<u64>, String> {
+/// Zero-allocation balanced base-`2^z_bits` gadget decomposition directly into `d_polys[0..ell][coeff_idx]`.
+#[inline]
+fn decompose_balanced_q_col(
+    c: u64,
+    z_bits: u32,
+    ell: usize,
+    coeff_idx: usize,
+    d_polys: &mut [Vec<u64>],
+) -> Result<(), String> {
     if z_bits == 0 || z_bits >= 60 || ell == 0 {
         return Err(format!("invalid gadget parameters z_bits={z_bits}, ell={ell}"));
     }
+    let mask = (1i64 << z_bits) - 1;
     let base = 1i64 << z_bits;
     let half = base >> 1;
     let mut v = center_q(c);
-    let mut digits = Vec::with_capacity(ell);
-    for _ in 0..ell {
-        let mut d = v.rem_euclid(base);
+    for poly in d_polys.iter_mut().take(ell) {
+        let mut d = v & mask;
         if d >= half {
             d -= base;
         }
-        digits.push(res_q(d as i128));
+        poly[coeff_idx] = if d >= 0 { d as u64 } else { Q_STREAM.wrapping_sub((-d) as u64) };
         v = (v - d) >> z_bits;
     }
     if v != 0 {
@@ -1679,7 +1799,7 @@ fn decompose_balanced_q(c: u64, z_bits: u32, ell: usize) -> Result<Vec<u64>, Str
             "decompose_balanced_q residual {v} != 0 (c={c}, z_bits={z_bits}, ell={ell}): gadget does not cover Q_STREAM"
         ));
     }
-    Ok(digits)
+    Ok(())
 }
 
 fn inv5_powers(n: usize) -> Vec<usize> {
@@ -2234,30 +2354,34 @@ impl SingleKskMultiAStreamTrainBackend {
                 |w_k: &[Vec<u64>], a_hats: &[Vec<u64>], b_hats: &[Vec<u64>]| -> Result<(Vec<u64>, Vec<u64>), String> {
                     let mut c0 = vec![0u64; n];
                     let mut c1 = vec![0u64; n];
+                    let mut d_polys = vec![vec![0u64; n]; self.params.ell];
+                    let mut d_hat = vec![0u64; n];
+                    let mut acc_a_hat = vec![0u64; n];
+                    let mut acc_b_hat = vec![0u64; n];
                     for k_step in (0..m_chain).rev() {
                         let c0p = tau(5, &c0);
                         let c1p = tau(5, &c1);
-                        let mut d_polys = vec![vec![0u64; n]; self.params.ell];
                         for coeff_idx in 0..n {
-                            let digs = decompose_balanced_q(c1p[coeff_idx], self.params.z_bits, self.params.ell)?;
-                            for l in 0..self.params.ell {
-                                d_polys[l][coeff_idx] = digs[l];
-                            }
+                            decompose_balanced_q_col(c1p[coeff_idx], self.params.z_bits, self.params.ell, coeff_idx, &mut d_polys)?;
                         }
-                        let mut acc_a_hat = vec![0u64; n];
-                        let mut acc_b_hat = vec![0u64; n];
+                        acc_a_hat.fill(0);
+                        acc_b_hat.fill(0);
                         for l in 0..self.params.ell {
-                            let d_hat = self.ntt.fwd_negacyclic(&d_polys[l]);
+                            self.ntt.fwd_negacyclic_into(&d_polys[l], &mut d_hat);
+                            let ah = &a_hats[l];
+                            let bh = &b_hats[l];
                             for s in 0..n {
-                                acc_a_hat[s] = addq(acc_a_hat[s], mulq(d_hat[s], a_hats[l][s]));
-                                acc_b_hat[s] = addq(acc_b_hat[s], mulq(d_hat[s], b_hats[l][s]));
+                                let ds = d_hat[s];
+                                acc_a_hat[s] = addq(acc_a_hat[s], mulq(ds, ah[s]));
+                                acc_b_hat[s] = addq(acc_b_hat[s], mulq(ds, bh[s]));
                             }
                         }
-                        let sw_a = self.ntt.inv_negacyclic(&acc_a_hat);
-                        let sw_b = self.ntt.inv_negacyclic(&acc_b_hat);
+                        self.ntt.inv_negacyclic_inplace(&mut acc_a_hat);
+                        self.ntt.inv_negacyclic_inplace(&mut acc_b_hat);
+                        let wk = &w_k[k_step];
                         for c in 0..n {
-                            c0[c] = addq(c0p[c], sw_b[c]);
-                            c1[c] = addq(w_k[k_step][c], sw_a[c]);
+                            c0[c] = addq(c0p[c], acc_b_hat[c]);
+                            c1[c] = addq(wk[c], acc_a_hat[c]);
                         }
                     }
                     Ok((c0, c1))
@@ -2319,45 +2443,43 @@ impl SingleKskMultiAStreamTrainBackend {
             // Public c1-only verifier chain: derives exact expected (a1, a2) AND NTT-domain H'^T rho_t!
             let mut verify_public_chain = |w_k: &[Vec<u64>], a_hats: &[Vec<u64>], is_plus: bool| -> Result<Vec<u64>, String> {
                 let mut c1 = vec![0u64; n];
+                let mut d_polys = vec![vec![0u64; n]; self.params.ell];
+                let mut d_hat = vec![0u64; n];
+                let mut acc_a_hat = vec![0u64; n];
+                let mask_2n = two_n - 1;
                 for k_step in (0..m_chain).rev() {
                     let c1p = tau(5, &c1);
-                    let mut d_polys = vec![vec![0u64; n]; self.params.ell];
                     for coeff_idx in 0..n {
-                        let digs = decompose_balanced_q(c1p[coeff_idx], self.params.z_bits, self.params.ell)?;
-                        for l in 0..self.params.ell {
-                            d_polys[l][coeff_idx] = digs[l];
-                        }
+                        decompose_balanced_q_col(c1p[coeff_idx], self.params.z_bits, self.params.ell, coeff_idx, &mut d_polys)?;
                     }
-                    let mut acc_a_hat = vec![0u64; n];
+                    acc_a_hat.fill(0);
                     let hk_k = inv5[k_step];
                     for l in 0..self.params.ell {
-                        let d_hat = self.ntt.fwd_negacyclic(&d_polys[l]);
+                        self.ntt.fwd_negacyclic_into(&d_polys[l], &mut d_hat);
+                        let ah = &a_hats[l];
                         for s in 0..n {
-                            acc_a_hat[s] = addq(acc_a_hat[s], mulq(d_hat[s], a_hats[l][s]));
+                            acc_a_hat[s] = addq(acc_a_hat[s], mulq(d_hat[s], ah[s]));
                         }
                         if is_plus {
                             for s in 0..n {
-                                let r_idx = (((2 * s + 1) * hk_k) % two_n) >> 1;
+                                let r_idx = (((2 * s + 1).wrapping_mul(hk_k)) & mask_2n) >> 1;
                                 let d_conj = d_hat[n - 1 - s];
-                                for t in 0..2 {
-                                    c_probe_hat[t][l][s] =
-                                        addq(c_probe_hat[t][l][s], mulq(rho_hats[t][r_idx], d_conj));
-                                }
+                                c_probe_hat[0][l][s] = addq(c_probe_hat[0][l][s], mulq(rho_hats[0][r_idx], d_conj));
+                                c_probe_hat[1][l][s] = addq(c_probe_hat[1][l][s], mulq(rho_hats[1][r_idx], d_conj));
                             }
                         } else {
                             for s in 0..n {
-                                let r_idx = (((2 * (n - 1 - s) + 1) * hk_k) % two_n) >> 1;
+                                let r_idx = (((2 * (n - 1 - s) + 1).wrapping_mul(hk_k)) & mask_2n) >> 1;
                                 let d_s = d_hat[s];
-                                for t in 0..2 {
-                                    c_probe_hat[t][l][s] =
-                                        addq(c_probe_hat[t][l][s], mulq(rho_hats[t][r_idx], d_s));
-                                }
+                                c_probe_hat[0][l][s] = addq(c_probe_hat[0][l][s], mulq(rho_hats[0][r_idx], d_s));
+                                c_probe_hat[1][l][s] = addq(c_probe_hat[1][l][s], mulq(rho_hats[1][r_idx], d_s));
                             }
                         }
                     }
-                    let sw_a = self.ntt.inv_negacyclic(&acc_a_hat);
+                    self.ntt.inv_negacyclic_inplace(&mut acc_a_hat);
+                    let wk = &w_k[k_step];
                     for c in 0..n {
-                        c1[c] = addq(w_k[k_step][c], sw_a[c]);
+                        c1[c] = addq(wk[c], acc_a_hat[c]);
                     }
                 }
                 Ok(c1)
@@ -2562,10 +2684,12 @@ impl PublicGemmTrainBackend for SingleKskMultiAStreamTrainBackend {
         if x_sh.len() != b * k || w_int.len() != k * n {
             return Err("SingleKskMultiAStreamTrainBackend shape mismatch".into());
         }
-        if ctx.holders() != self.holders {
+        if ctx.holders() != self.holders || ctx.committee().t != self.t {
             return Err(format!(
-                "SingleKskMultiAStreamTrainBackend: RLWE key shared over {} holders, MpcCtx has {}",
+                "SingleKskMultiAStreamTrainBackend: RLWE key shared for (t={}, N={}), MpcCtx has (t={}, N={})",
+                self.t,
                 self.holders,
+                ctx.committee().t,
                 ctx.holders()
             ));
         }
@@ -2574,15 +2698,12 @@ impl PublicGemmTrainBackend for SingleKskMultiAStreamTrainBackend {
         let delta_bits = sched.delta_bits;
         let plane_bits = sched.plane_bits;
 
-        // Public input precision envelope (15 signed bits + 2 outlier bits = 17 bits), sliced into balanced-radix
-        // planes whenever 17 > plane_bits so 27B g128 (lq = 127) achieves 0% RLWE decryption bit-flips!
+        // Public input precision envelope (15 signed magnitude bits + 2 outlier bits = 17 magnitude bits).
+        // P balanced-radix planes of width `plane_bits` represent signed values up to ~2^(P * plane_bits - 1),
+        // so magnitude `< 2^eff_bits` requires `P * plane_bits >= eff_bits + 1` (1 sign bit!).
         let pub_shift = pub_mag_bits.saturating_sub(15);
         let eff_bits = (pub_mag_bits - pub_shift) + 2;
-        let num_planes = if eff_bits <= plane_bits {
-            1usize
-        } else {
-            eff_bits.div_ceil(plane_bits) as usize
-        };
+        let num_planes = (eff_bits + 1).div_ceil(plane_bits).max(1) as usize;
         if num_planes > 6 {
             return Err(format!(
                 "SingleKskMultiAStreamTrainBackend: required {num_planes} balanced-radix planes exceeds limit 6"
@@ -2898,6 +3019,7 @@ struct CachedFountainLayer {
     a_blocks_ntt: Vec<Vec<u64>>,
     ksk_a_ntt: Vec<Vec<u64>>,
     max_rows: usize,
+    fused_l1_cache: HashMap<(usize, usize), u128>,
 }
 
 fn hash_i8_weight_plane(tag: u64, w_plane_idx: usize, k_pad: usize, n_pad: usize, w_i8: &[i8]) -> Digest {
@@ -3247,6 +3369,7 @@ impl PackedFountainTrainBackend {
                     a_blocks_ntt,
                     ksk_a_ntt,
                     max_rows,
+                    fused_l1_cache: HashMap::new(),
                 },
             );
         } else if let Some(entry) = self.layer_cache.get(&key) {
@@ -3417,9 +3540,12 @@ impl PackedFountainTrainBackend {
             let cache_key = self.ensure_cached_layer(tag, w_plane_idx, k_pad, n_pad, w_i8, b)?;
 
             let (noise_bound_u128, eff_col_l1_fused, eff_col_l1_plain) = {
-                let entry = self.layer_cache.get(&cache_key).unwrap();
+                let entry = self.layer_cache.get_mut(&cache_key).unwrap();
                 let nb = entry.server.public.noise_bound as u128;
-                let l1_f = effective_col_l1_max_fused(&entry.w_iw, n, hadamard_block);
+                let l1_f = *entry
+                    .fused_l1_cache
+                    .entry((n, hadamard_block))
+                    .or_insert_with(|| effective_col_l1_max_fused(&entry.w_iw, n, hadamard_block));
                 let l1_p = (entry.w_iw.col_l1_max as u128).max(1);
                 (nb, l1_f, l1_p)
             };
@@ -3721,9 +3847,15 @@ impl PackedFountainTrainBackend {
                         //     (t, N) committee: the dealer supplies a `Degree2dZeroMask` `[[u]]_{deg_high}` per block with
                         //     `[u]` in the MpcCtx committee; only `y + u` is opened (Rotating-King, Berlekamp-Welch).
                         let (u_sh_all, u_masks) = ctx.deal_pss_output_masks(&self.ctx_m61, sh_y_high_blocks.len(), deg_high)?;
+                        if u_masks.len() != sh_y_high_blocks.len() {
+                            return Err("PackedFountainTrainBackend: output mask count mismatch".into());
+                        }
                         for (sb, sh_y_high) in sh_y_high_blocks.into_iter().enumerate() {
                             let blk = blk_start + sb;
                             let typed_mask = &u_masks[sb];
+                            if typed_mask.shares().len() != n_h {
+                                return Err("PackedFountainTrainBackend: output mask share count mismatch".into());
+                            }
                             let masked_y: Vec<u64> = (0..n_h)
                                 .map(|i| m61_add(sh_y_high.shares()[i], typed_mask.shares()[i]))
                                 .collect();

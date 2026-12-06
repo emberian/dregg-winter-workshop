@@ -40,19 +40,56 @@
 //! - No online MPC protocol method in this crate calls `open_raw`, `open_u64`, or `open_f64` on any
 //!   secret share. Every online broadcast opens **strictly uniformly masked values** (`x + r`).
 
+use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 use share_fountain::packed_pss::{
     barycentric_weights_mod, berlekamp_welch_decode_mod, mod_add, mod_batch_inv, mod_dot,
-    mod_mul, mod_pow, mod_sub, FountainRng, PssContext,
+    mod_mul, mod_sub, FountainRng, PssContext,
 };
 use share_fountain::Degree2dZeroMask;
 pub use share_fountain::{
     m61_add, m61_add as add61, m61_dot, m61_from_i128, m61_from_i128 as to_m61, m61_from_i64, m61_inv, m61_mul,
     m61_mul as mul61, m61_neg, m61_reduce128, m61_sub, m61_sub as sub61, m61_to_signed, m61_to_signed as from_m61, M61,
 };
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
+use std::rc::Rc;
 use zeroize::Zeroize;
+
+// Wrapping M61 arithmetic helpers: inputs are canonical residues in [0, M61), so intermediate sums/products are
+// proven bounded and use wrapping ops so release overflow-checks never insert panic branches into hot SIMD loops.
+#[inline(always)]
+pub(crate) fn fast_m61_add(a: u64, b: u64) -> u64 {
+    let s = a.wrapping_add(b);
+    let r = (s & M61).wrapping_add(s >> 61);
+    if r >= M61 { r.wrapping_sub(M61) } else { r }
+}
+
+#[inline(always)]
+pub(crate) fn fast_m61_sub(a: u64, b: u64) -> u64 {
+    if a >= b { a.wrapping_sub(b) } else { a.wrapping_add(M61.wrapping_sub(b)) }
+}
+
+#[inline(always)]
+pub(crate) fn fast_m61_reduce128(x: u128) -> u64 {
+    let lo = (x as u64) & M61;
+    let mid = ((x >> 61) as u64) & M61;
+    let hi = (x >> 122) as u64;
+    let s = lo.wrapping_add(mid).wrapping_add(hi);
+    let r = (s & M61).wrapping_add(s >> 61);
+    if r >= M61 { r.wrapping_sub(M61) } else { r }
+}
+
+#[inline(always)]
+pub(crate) fn fast_m61_mul(a: u64, b: u64) -> u64 {
+    let prod = (a as u128).wrapping_mul(b as u128);
+    let lo = (prod as u64) & M61;
+    let hi = (prod >> 61) as u64;
+    let s = lo.wrapping_add(hi);
+    let r = (s & M61).wrapping_add(s >> 61);
+    if r >= M61 { r.wrapping_sub(M61) } else { r }
+}
 
 /// Half-modulus threshold for centered signed representation in `[-2^60 + 1, 2^60 - 1]`.
 pub const M61_HALF: u64 = M61 / 2;
@@ -140,8 +177,10 @@ const CSPRNG_BUF_MAX: usize = 1 << 16;
 pub struct DetRng {
     seed_key: [u8; 32],
     stream_pos: u64,
-    buf: Vec<u8>,
+    buf: Vec<[u8; 8]>,
     buf_idx: usize,
+    /// Sub-word byte offset in `0..8` (always `0` unless `fill_bytes` consumed a non-multiple of 8 bytes).
+    byte_off: usize,
 }
 
 impl fmt::Debug for DetRng {
@@ -157,9 +196,10 @@ impl fmt::Debug for DetRng {
 impl Drop for DetRng {
     fn drop(&mut self) {
         self.seed_key.zeroize();
-        self.buf.zeroize();
+        self.buf.as_flattened_mut().zeroize();
         self.stream_pos = 0;
         self.buf_idx = 0;
+        self.byte_off = 0;
     }
 }
 
@@ -179,6 +219,7 @@ impl DetRng {
             stream_pos: 0,
             buf: Vec::new(),
             buf_idx: 0,
+            byte_off: 0,
         }
     }
 
@@ -197,36 +238,76 @@ impl DetRng {
 
     #[cold]
     fn refill(&mut self) {
-        let len = (self.buf.len() * 2).clamp(CSPRNG_BUF_MIN, CSPRNG_BUF_MAX);
-        self.buf.resize(len, 0);
+        let words = self.buf.len().wrapping_mul(2).clamp(CSPRNG_BUF_MIN / 8, CSPRNG_BUF_MAX / 8);
+        self.buf.resize(words, [0u8; 8]);
         let mut reader = blake3::Hasher::new_keyed(&self.seed_key).finalize_xof();
         reader.set_position(self.stream_pos);
-        reader.fill(&mut self.buf);
-        self.stream_pos = self.stream_pos.checked_add(len as u64).expect("CSPRNG stream_pos overflow");
+        reader.fill(self.buf.as_flattened_mut());
+        self.stream_pos = self.stream_pos.checked_add((words * 8) as u64).expect("CSPRNG stream_pos overflow");
         self.buf_idx = 0;
+        self.byte_off = 0;
+    }
+
+    #[cold]
+    fn next_u64_unaligned(&mut self) -> u64 {
+        let mut b = [0u8; 8];
+        self.fill_bytes(&mut b);
+        u64::from_le_bytes(b)
     }
 
     #[inline(always)]
     pub fn next_u64(&mut self) -> u64 {
-        if self.buf_idx + 8 > self.buf.len() {
+        if self.byte_off != 0 {
+            return self.next_u64_unaligned();
+        }
+        if self.buf_idx >= self.buf.len() {
             self.refill();
         }
         let idx = self.buf_idx;
-        self.buf_idx = idx + 8;
-        let word: [u8; 8] = self.buf[idx..idx + 8].try_into().expect("8-byte CSPRNG word");
-        u64::from_le_bytes(word)
+        self.buf_idx = idx.wrapping_add(1);
+        u64::from_le_bytes(self.buf[idx])
+    }
+
+    /// Fill `out` with cryptographic pseudorandom `u64` words in bulk.
+    #[inline]
+    pub fn fill_u64s(&mut self, mut out: &mut [u64]) {
+        if self.byte_off != 0 {
+            for slot in out.iter_mut() {
+                *slot = self.next_u64_unaligned();
+            }
+            return;
+        }
+        while !out.is_empty() {
+            if self.buf_idx >= self.buf.len() {
+                self.refill();
+            }
+            let avail = self.buf.len().wrapping_sub(self.buf_idx);
+            let take = avail.min(out.len());
+            let src = &self.buf[self.buf_idx..self.buf_idx.wrapping_add(take)];
+            for (d, s) in out[..take].iter_mut().zip(src) {
+                *d = u64::from_le_bytes(*s);
+            }
+            self.buf_idx = self.buf_idx.wrapping_add(take);
+            out = &mut out[take..];
+        }
     }
 
     /// Fill `out` with cryptographic pseudorandom bytes.
     pub fn fill_bytes(&mut self, mut out: &mut [u8]) {
         while !out.is_empty() {
-            if self.buf_idx >= self.buf.len() {
+            let total_bytes = self.buf.len().wrapping_mul(8);
+            let cur_byte = self.buf_idx.wrapping_mul(8).wrapping_add(self.byte_off);
+            if cur_byte >= total_bytes {
                 self.refill();
             }
-            let avail = self.buf.len() - self.buf_idx;
+            let cur_byte = self.buf_idx.wrapping_mul(8).wrapping_add(self.byte_off);
+            let avail = self.buf.len().wrapping_mul(8).wrapping_sub(cur_byte);
             let take = avail.min(out.len());
-            out[..take].copy_from_slice(&self.buf[self.buf_idx..self.buf_idx + take]);
-            self.buf_idx += take;
+            let flat = self.buf.as_flattened();
+            out[..take].copy_from_slice(&flat[cur_byte..cur_byte.wrapping_add(take)]);
+            let next_byte = cur_byte.wrapping_add(take);
+            self.buf_idx = next_byte >> 3;
+            self.byte_off = next_byte & 7;
             out = &mut out[take..];
         }
     }
@@ -448,8 +529,16 @@ impl FaultPlan {
 
     pub fn validate(&self, c: &Committee) -> Result<(), String> {
         for (name, set) in [("dead", &self.dead), ("slow", &self.slow), ("liars", &self.liars)] {
-            if let Some(&h) = set.iter().find(|&&h| h >= c.n) {
-                return Err(format!("FaultPlan: {name} holder {h} >= N={}", c.n));
+            let mut seen = 0u64;
+            for &h in set {
+                if h >= c.n {
+                    return Err(format!("FaultPlan: {name} holder {h} >= N={}", c.n));
+                }
+                let bit = 1u64 << h;
+                if seen & bit != 0 {
+                    return Err(format!("FaultPlan: duplicate {name} holder {h}"));
+                }
+                seen |= bit;
             }
         }
         if self.liars.len() > c.e {
@@ -466,20 +555,440 @@ impl FaultPlan {
     }
 }
 
-/// Evidence that a holder broadcast a value off the degree-`t` code.
+/// One step on a canonical BLAKE3 Merkle inclusion path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MerkleStep {
+    pub sibling: [u8; 32],
+    /// `true` iff `sibling` is the right child (`H(cur || sibling)`), `false` iff left (`H(sibling || cur)`).
+    pub sibling_is_right: bool,
+}
+
+/// Signed commitment of one holder to its broadcast leaf at `value_index` within an opening batch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedShareAttestation {
+    pub holder: usize,
+    /// Raw broadcast leaf payload: `[val]` (`len == 1`) for prime fields, or `k` bit-sliced plane words for `GF(2^k)`.
+    pub leaf_words: Vec<u64>,
+    /// BLAKE3 Merkle root over all `batch_len` broadcast leaves of `holder` in this opening.
+    pub batch_root: [u8; 32],
+    /// Canonical `O(log2(batch_len))` Merkle inclusion path from `leaf_words` at `value_index` to `batch_root`.
+    pub merkle_proof: Vec<MerkleStep>,
+    /// 64-byte Ed25519 signature by `holder` over the domain-separated batch attestation digest.
+    pub signature: Vec<u8>,
+}
+
+fn merkle_leaf_key() -> &'static [u8; 32] {
+    static KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| blake3::derive_key("bonsai-lora/mpc/merkle-leaf/v1", b"leaf"))
+}
+
+fn merkle_node_key() -> &'static [u8; 32] {
+    static KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| blake3::derive_key("bonsai-lora/mpc/merkle-node/v1", b"node"))
+}
+
+#[inline]
+fn merkle_leaf_hash(index: u64, words: &[u64]) -> [u8; 32] {
+    if words.len() == 1 {
+        let mut buf = [0u8; 16];
+        buf[..8].copy_from_slice(&index.to_le_bytes());
+        buf[8..16].copy_from_slice(&words[0].to_le_bytes());
+        return *blake3::keyed_hash(merkle_leaf_key(), &buf).as_bytes();
+    }
+    let mut buf = [0u8; 72]; // 8B index + up to 8 planes * 8B = 72B
+    if words.len() <= 8 {
+        buf[..8].copy_from_slice(&index.to_le_bytes());
+        for (i, &w) in words.iter().enumerate() {
+            let off = 8 + i * 8;
+            buf[off..off + 8].copy_from_slice(&w.to_le_bytes());
+        }
+        return *blake3::keyed_hash(merkle_leaf_key(), &buf[..8 + words.len() * 8]).as_bytes();
+    }
+    let mut h = blake3::Hasher::new_keyed(merkle_leaf_key());
+    h.update(&index.to_le_bytes());
+    for &w in words {
+        h.update(&w.to_le_bytes());
+    }
+    *h.finalize().as_bytes()
+}
+
+#[inline]
+fn merkle_node_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let mut buf = [0u8; 64];
+    buf[..32].copy_from_slice(left);
+    buf[32..64].copy_from_slice(right);
+    *blake3::keyed_hash(merkle_node_key(), &buf).as_bytes()
+}
+
+fn build_merkle_proof(mut level: Vec<[u8; 32]>, mut idx: usize) -> ([u8; 32], Vec<MerkleStep>) {
+    assert!(!level.is_empty() && idx < level.len(), "build_merkle_proof: index out of range");
+    let mut proof = Vec::new();
+    while level.len() > 1 {
+        let len = level.len();
+        if (idx ^ 1) < len {
+            proof.push(MerkleStep { sibling: level[idx ^ 1], sibling_is_right: (idx & 1) == 0 });
+        }
+        let mut next = Vec::with_capacity(len.div_ceil(2));
+        let mut i = 0usize;
+        while i + 1 < len {
+            next.push(merkle_node_hash(&level[i], &level[i + 1]));
+            i += 2;
+        }
+        if i < len {
+            next.push(level[i]);
+        }
+        level = next;
+        idx >>= 1;
+    }
+    (level[0], proof)
+}
+
+fn verify_merkle_proof(
+    leaf_hash: [u8; 32],
+    target_idx: u64,
+    batch_len: u64,
+    proof: &[MerkleStep],
+    expected_root: &[u8; 32],
+) -> Result<(), String> {
+    if batch_len == 0 || target_idx >= batch_len {
+        return Err("Merkle proof: target_idx out of range for batch_len".into());
+    }
+    let mut cur = leaf_hash;
+    let mut idx = target_idx;
+    let mut len = batch_len;
+    let mut step_i = 0usize;
+    while len > 1 {
+        if (idx ^ 1) < len {
+            let step = proof.get(step_i).ok_or_else(|| "Merkle proof: truncated sibling path".to_string())?;
+            let expect_right = (idx & 1) == 0;
+            if step.sibling_is_right != expect_right {
+                return Err("Merkle proof: direction mismatch for canonical tree position".into());
+            }
+            cur = if step.sibling_is_right {
+                merkle_node_hash(&cur, &step.sibling)
+            } else {
+                merkle_node_hash(&step.sibling, &cur)
+            };
+            step_i += 1;
+        }
+        len = len.div_ceil(2);
+        idx >>= 1;
+    }
+    if step_i != proof.len() {
+        return Err("Merkle proof: unexpected trailing steps".into());
+    }
+    if &cur != expected_root {
+        return Err("Merkle proof: reconstructed root does not match batch_root".into());
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn batch_attestation_message(
+    session_id: &[u8; 32],
+    opening_seq: u64,
+    kind: OpenKind,
+    field_modulus: u64,
+    gf2_k: u8,
+    batch_len: u64,
+    holder: usize,
+    batch_root: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_derive_key("bonsai-lora/mpc/batch-attestation/v1");
+    h.update(session_id);
+    h.update(&opening_seq.to_le_bytes());
+    h.update(&[kind as u8]);
+    h.update(&field_modulus.to_le_bytes());
+    h.update(&[gf2_k]);
+    h.update(&batch_len.to_le_bytes());
+    h.update(&(holder as u64).to_le_bytes());
+    h.update(batch_root);
+    *h.finalize().as_bytes()
+}
+
+/// Evaluate the unique degree-`<= xs.len() - 1` polynomial through `(xs, ys)` at `x_eval` over prime `F_q`.
+fn barycentric_eval_mod(xs: &[u64], ys: &[u64], bary: &[u64], x_eval: u64, q: u64) -> u64 {
+    for (i, &xi) in xs.iter().enumerate() {
+        if xi == x_eval {
+            return ys[i];
+        }
+    }
+    let diffs: Vec<u64> = xs.iter().map(|&xi| mod_sub(x_eval, xi, q)).collect();
+    let inv_diffs = mod_batch_inv(&diffs, q);
+    let mut num = 0u64;
+    let mut den = 0u64;
+    for j in 0..xs.len() {
+        let term = mod_mul(bary[j], inv_diffs[j], q);
+        den = mod_add(den, term, q);
+        num = mod_add(num, mod_mul(term, ys[j], q), q);
+    }
+    let den_inv = mod_batch_inv(&[den], q)[0];
+    mod_mul(num, den_inv, q)
+}
+
+/// Third-party verifiable cryptographic fraud proof that a holder broadcast a share off the degree-`t` code.
+///
+/// Any stateless verifier holding ONLY `(committee, holder_verifying_keys, session_id, evicted_prior)` can call
+/// [`Self::verify`] without access to any secret share or RNG:
+/// 1. `liar_attestation` carries `holder`'s Ed25519 signature over its BLAKE3 Merkle batch root plus the Merkle
+///    inclusion proof proving `holder` actually broadcast `sent` at `value_index`;
+/// 2. `corroborators` carries `>= t + 1 + e_live` distinct non-evicted holders' Ed25519-signed Merkle attestations
+///    for the same `(session_id, opening_seq, kind, value_index)` that ALL lie on one unique degree-`<= t`
+///    polynomial `P` (proving `>= t + 1` honest holders agree on `P`, since `<= e_live` liars can forge at most
+///    `e_live` signatures and two distinct degree-`<= t` polynomials agree on at most `t` honest points);
+/// 3. `P(alpha_holder) == expected != sent`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlashReceipt {
     pub holder: usize,
     pub kind: OpenKind,
+    /// Session identifier binding this receipt against cross-session replay.
+    pub session_id: [u8; 32],
     /// Engine opening sequence number.
     pub opening_seq: u64,
     /// Index of the value inside the batch.
     pub value_index: u64,
-    /// What the holder sent and what the decoded polynomial says it should have sent (plane 0 for bit words).
+    /// Prime field modulus `q` for prime-field openings (`0` for `GF(2^k)` binary openings).
+    pub field_modulus: u64,
+    /// `GF(2^k)` extension degree `k` for binary openings (`0` for prime-field openings).
+    pub gf2_k: u8,
+    /// Bit lane `0..64` within the 64-lane packed word for binary openings (`0` for prime-field openings).
+    pub bit_lane: u8,
+    /// Number of elements in the attested opening batch.
+    pub batch_len: u64,
+    /// What the holder sent and what the decoded polynomial says it should have sent.
     pub sent: u64,
     pub expected: u64,
-    /// BLAKE3 commitment to `(holder, kind, opening_seq, value_index, sent, expected)`.
+    /// Signed Merkle attestation proving `holder` sent `sent`.
+    pub liar_attestation: SignedShareAttestation,
+    /// `>= t + 1 + e_live` corroborating signed Merkle attestations fixing the unique degree-`<= t` polynomial `P`.
+    pub corroborators: Vec<SignedShareAttestation>,
+    /// BLAKE3 digest committing to every canonical field of this receipt.
     pub digest: [u8; 32],
+}
+
+impl SlashReceipt {
+    fn compute_digest(&self) -> [u8; 32] {
+        let mut h = blake3::Hasher::new_derive_key("bonsai-lora/mpc/slash-receipt/v2");
+        h.update(&self.session_id);
+        h.update(&(self.holder as u64).to_le_bytes());
+        h.update(&[self.kind as u8]);
+        h.update(&self.opening_seq.to_le_bytes());
+        h.update(&self.value_index.to_le_bytes());
+        h.update(&self.field_modulus.to_le_bytes());
+        h.update(&[self.gf2_k, self.bit_lane]);
+        h.update(&self.batch_len.to_le_bytes());
+        h.update(&self.sent.to_le_bytes());
+        h.update(&self.expected.to_le_bytes());
+        h.update(&self.liar_attestation.batch_root);
+        h.update(&(self.corroborators.len() as u64).to_le_bytes());
+        for c in &self.corroborators {
+            h.update(&(c.holder as u64).to_le_bytes());
+            h.update(&c.batch_root);
+        }
+        *h.finalize().as_bytes()
+    }
+
+    /// Stateless third-party verification of this fraud proof using ONLY public committee parameters,
+    /// Ed25519 verifying keys, expected `session_id`, and previously-slashed/evicted holder indices.
+    pub fn verify(
+        &self,
+        committee: &Committee,
+        holder_pks: &[[u8; 32]],
+        expected_session_id: &[u8; 32],
+        evicted_prior: &[usize],
+    ) -> Result<(), String> {
+        committee.validate()?;
+        if holder_pks.len() != committee.n {
+            return Err(format!("SlashReceipt: {} verifying keys for N={}", holder_pks.len(), committee.n));
+        }
+        if &self.session_id != expected_session_id {
+            return Err("SlashReceipt: session_id mismatch".into());
+        }
+        if self.holder >= committee.n {
+            return Err(format!("SlashReceipt: holder {} >= N={}", self.holder, committee.n));
+        }
+        let mut evicted_mask = 0u64;
+        for &eh in evicted_prior {
+            if eh >= committee.n {
+                return Err(format!("SlashReceipt: evicted_prior holder {eh} >= N={}", committee.n));
+            }
+            let bit = 1u64 << eh;
+            if evicted_mask & bit != 0 {
+                return Err(format!("SlashReceipt: duplicate evicted_prior holder {eh}"));
+            }
+            evicted_mask |= bit;
+        }
+        if evicted_prior.len() > committee.e {
+            return Err(format!("SlashReceipt: {} evicted_prior > e={}", evicted_prior.len(), committee.e));
+        }
+        if evicted_mask & (1u64 << self.holder) != 0 {
+            return Err(format!("SlashReceipt: holder {} was already evicted prior to this opening", self.holder));
+        }
+        if self.batch_len == 0 || self.value_index >= self.batch_len {
+            return Err("SlashReceipt: value_index out of batch_len bounds".into());
+        }
+        if self.sent == self.expected {
+            return Err("SlashReceipt: sent == expected (not a fraud proof)".into());
+        }
+        if self.digest != self.compute_digest() {
+            return Err("SlashReceipt: receipt digest mismatch".into());
+        }
+        let e_live = committee.e - evicted_prior.len();
+        let need_corroborators = committee.t + 1 + e_live;
+        if self.corroborators.len() < need_corroborators {
+            return Err(format!(
+                "SlashReceipt: {} corroborators < required t + 1 + e_live = {need_corroborators}",
+                self.corroborators.len()
+            ));
+        }
+
+        let is_prime = match (self.field_modulus != 0, self.gf2_k != 0) {
+            (true, false) => {
+                if self.field_modulus <= MAX_HOLDERS as u64 {
+                    return Err("SlashReceipt: prime field_modulus too small".into());
+                }
+                if self.bit_lane != 0 {
+                    return Err("SlashReceipt: nonzero bit_lane on prime receipt".into());
+                }
+                true
+            }
+            (false, true) => {
+                let gf = Gf2k::for_holders(committee.n);
+                if self.gf2_k as u32 != gf.k {
+                    return Err(format!("SlashReceipt: gf2_k={} != expected {}", self.gf2_k, gf.k));
+                }
+                if self.bit_lane >= 64 {
+                    return Err(format!("SlashReceipt: bit_lane {} >= 64", self.bit_lane));
+                }
+                false
+            }
+            _ => return Err("SlashReceipt: ambiguous field specification".into()),
+        };
+
+        let verify_att = |att: &SignedShareAttestation| -> Result<u64, String> {
+            if att.holder >= committee.n {
+                return Err(format!("SlashReceipt: attestation holder {} >= N={}", att.holder, committee.n));
+            }
+            if att.signature.len() != 64 {
+                return Err("SlashReceipt: Ed25519 signature must be 64 bytes".into());
+            }
+            let expected_words = if is_prime { 1 } else { self.gf2_k as usize };
+            if att.leaf_words.len() != expected_words {
+                return Err(format!(
+                    "SlashReceipt: attestation leaf_words len {} != {expected_words}",
+                    att.leaf_words.len()
+                ));
+            }
+            let msg = batch_attestation_message(
+                &self.session_id,
+                self.opening_seq,
+                self.kind,
+                self.field_modulus,
+                self.gf2_k,
+                self.batch_len,
+                att.holder,
+                &att.batch_root,
+            );
+            UnparsedPublicKey::new(&ED25519, &holder_pks[att.holder])
+                .verify(&msg, &att.signature)
+                .map_err(|_| format!("SlashReceipt: invalid Ed25519 signature for holder {}", att.holder))?;
+            let leaf_hash = merkle_leaf_hash(self.value_index, &att.leaf_words);
+            verify_merkle_proof(leaf_hash, self.value_index, self.batch_len, &att.merkle_proof, &att.batch_root)?;
+            if is_prime {
+                let val = att.leaf_words[0];
+                if val >= self.field_modulus {
+                    return Err(format!("SlashReceipt: prime share {val} >= modulus {}", self.field_modulus));
+                }
+                Ok(val)
+            } else {
+                let k = self.gf2_k as usize;
+                let lane = self.bit_lane as u32;
+                let val = (0..k).fold(0u8, |a, b| a | ((((att.leaf_words[b] >> lane) & 1) as u8) << b));
+                Ok(val as u64)
+            }
+        };
+
+        // 1. Verify liar's own signed broadcast attestation.
+        if self.liar_attestation.holder != self.holder {
+            return Err("SlashReceipt: liar_attestation holder mismatch".into());
+        }
+        let liar_val = verify_att(&self.liar_attestation)?;
+        if liar_val != self.sent {
+            return Err(format!("SlashReceipt: liar_attestation value {liar_val} != sent {}", self.sent));
+        }
+
+        // 2. Verify every corroborator is distinct, non-evicted, != liar, and has a valid signature + Merkle proof.
+        let mut seen_mask = 1u64 << self.holder;
+        let mut corr_xs_u64 = Vec::with_capacity(self.corroborators.len());
+        let mut corr_ys_u64 = Vec::with_capacity(self.corroborators.len());
+        for att in &self.corroborators {
+            let bit = 1u64 << att.holder;
+            if seen_mask & bit != 0 {
+                return Err(format!("SlashReceipt: duplicate or self corroborator holder {}", att.holder));
+            }
+            if evicted_mask & bit != 0 {
+                return Err(format!("SlashReceipt: evicted holder {} cannot corroborate", att.holder));
+            }
+            seen_mask |= bit;
+            let y = verify_att(att)?;
+            corr_xs_u64.push((att.holder + 1) as u64);
+            corr_ys_u64.push(y);
+        }
+
+        // 3. Interpolate unique degree-<=t polynomial P from the first t+1 corroborators, verify ALL remaining
+        //    corroborators lie on P, and verify P(alpha_holder) == expected != sent.
+        let t1 = committee.t + 1;
+        if is_prime {
+            let q = self.field_modulus;
+            let base_xs = &corr_xs_u64[..t1];
+            let base_ys = &corr_ys_u64[..t1];
+            let bary = barycentric_weights_mod(base_xs, q);
+            for j in t1..corr_xs_u64.len() {
+                let pred = barycentric_eval_mod(base_xs, base_ys, &bary, corr_xs_u64[j], q);
+                if pred != corr_ys_u64[j] {
+                    return Err(format!(
+                        "SlashReceipt: corroborator holder {} off interpolated degree-{} polynomial",
+                        self.corroborators[j].holder, committee.t
+                    ));
+                }
+            }
+            let expected = barycentric_eval_mod(base_xs, base_ys, &bary, (self.holder + 1) as u64, q);
+            if expected != self.expected {
+                return Err(format!("SlashReceipt: P(alpha_holder)={expected} != expected {}", self.expected));
+            }
+        } else {
+            let gf = Gf2k::for_holders(committee.n);
+            let base_xs: Vec<u8> = corr_xs_u64[..t1].iter().map(|&x| x as u8).collect();
+            let base_ys: Vec<u8> = corr_ys_u64[..t1].iter().map(|&y| y as u8).collect();
+            let bary: Vec<u8> = (0..t1)
+                .map(|j| gf.inv((0..t1).filter(|&i| i != j).fold(1u8, |acc, i| gf.mul(acc, base_xs[j] ^ base_xs[i]))))
+                .collect();
+            let eval_gf = |x: u8| -> u8 {
+                let mut num = 0u8;
+                let mut den = 0u8;
+                for j in 0..t1 {
+                    let term = gf.mul(bary[j], gf.inv(x ^ base_xs[j]));
+                    den ^= term;
+                    num ^= gf.mul(term, base_ys[j]);
+                }
+                gf.mul(num, gf.inv(den))
+            };
+            for j in t1..corr_xs_u64.len() {
+                let pred = eval_gf(corr_xs_u64[j] as u8) as u64;
+                if pred != corr_ys_u64[j] {
+                    return Err(format!(
+                        "SlashReceipt: binary corroborator holder {} off interpolated degree-{} polynomial",
+                        self.corroborators[j].holder, committee.t
+                    ));
+                }
+            }
+            let expected = eval_gf((self.holder + 1) as u8) as u64;
+            if expected != self.expected {
+                return Err(format!("SlashReceipt: binary P(alpha_holder)={expected} != expected {}", self.expected));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Byzantine / straggler accounting of the opening engine.
@@ -572,6 +1081,49 @@ impl Sh {
         }
         a
     }
+
+    #[inline(always)]
+    pub(crate) fn add_assign(&mut self, b: &Self) {
+        let n = self.n.min(b.n);
+        self.n = n;
+        for (x, &y) in self.s[..n as usize].iter_mut().zip(&b.s[..n as usize]) {
+            *x = fast_m61_add(*x, y);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn sub_assign(&mut self, b: &Self) {
+        let n = self.n.min(b.n);
+        self.n = n;
+        for (x, &y) in self.s[..n as usize].iter_mut().zip(&b.s[..n as usize]) {
+            *x = fast_m61_sub(*x, y);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn add_scaled_assign(&mut self, b: &Self, c: u64) {
+        let n = self.n.min(b.n);
+        self.n = n;
+        for (x, &y) in self.s[..n as usize].iter_mut().zip(&b.s[..n as usize]) {
+            *x = fast_m61_add(*x, fast_m61_mul(y, c));
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn active_len(&self) -> usize {
+        self.n as usize
+    }
+
+    #[inline(always)]
+    pub(crate) fn raw_lanes(&self) -> &[u64; MAX_HOLDERS] {
+        &self.s
+    }
+
+    #[inline(always)]
+    pub(crate) fn from_raw(n: usize, s: [u64; MAX_HOLDERS]) -> Self {
+        debug_assert!(n <= MAX_HOLDERS);
+        Self { n: n as u8, s }
+    }
 }
 
 impl Default for Sh {
@@ -641,23 +1193,19 @@ impl fmt::Debug for ShQ {
     }
 }
 
-/// `GF(2^k)` (`2 <= k <= 8`) with a fixed irreducible polynomial; elements are `u8`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// `GF(2^k)` (`2 <= k <= 8`) with precomputed `exp`/`log` tables; elements are `u8`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Gf2k {
     k: u32,
     poly: u32,
+    order_m1: usize,
+    exp: [u8; 512],
+    log: [u8; 256],
 }
 
 impl Gf2k {
-    /// Smallest field with at least `n` nonzero evaluation points.
-    fn for_holders(n: usize) -> Self {
-        const POLYS: [u32; 9] = [0, 0, 0b111, 0b1011, 0x13, 0x25, 0x43, 0x83, 0x11B];
-        let k = (2..=8u32).find(|&k| (1usize << k) > n).expect("N <= 255");
-        Self { k, poly: POLYS[k as usize] }
-    }
-
     #[inline]
-    fn mul(&self, a: u8, b: u8) -> u8 {
+    fn raw_mul(k: u32, poly: u32, a: u8, b: u8) -> u8 {
         let (mut a, mut b, mut r) = (a as u32, b as u32, 0u32);
         while b != 0 {
             if b & 1 != 0 {
@@ -665,28 +1213,69 @@ impl Gf2k {
             }
             b >>= 1;
             a <<= 1;
-            if a & (1 << self.k) != 0 {
-                a ^= self.poly;
+            if a & (1 << k) != 0 {
+                a ^= poly;
             }
         }
         r as u8
     }
 
-    fn pow(&self, a: u8, mut e: u32) -> u8 {
-        let (mut base, mut r) = (a, 1u8);
-        while e > 0 {
-            if e & 1 == 1 {
-                r = self.mul(r, base);
+    /// Smallest field with at least `n` nonzero evaluation points.
+    fn for_holders(n: usize) -> Self {
+        const POLYS: [u32; 9] = [0, 0, 0b111, 0b1011, 0x13, 0x25, 0x43, 0x83, 0x11B];
+        let k = (2..=8u32).find(|&k| (1usize << k) > n).expect("N <= 255");
+        let poly = POLYS[k as usize];
+        let order_m1 = (1usize << k) - 1;
+        let mut exp = [0u8; 512];
+        let mut log = [0u8; 256];
+        let mut found = false;
+        for g in 2..=(order_m1 as u8) {
+            log.fill(0);
+            let mut cur = 1u8;
+            let mut unique = true;
+            for i in 0..order_m1 {
+                if i > 0 && cur == 1 {
+                    unique = false;
+                    break;
+                }
+                exp[i] = cur;
+                exp[i + order_m1] = cur;
+                log[cur as usize] = i as u8;
+                cur = Self::raw_mul(k, poly, cur, g);
             }
-            base = self.mul(base, base);
-            e >>= 1;
+            if unique && cur == 1 {
+                found = true;
+                break;
+            }
         }
-        r
+        assert!(found, "GF(2^{k}) primitive generator not found");
+        Self { k, poly, order_m1, exp, log }
     }
 
+    #[inline(always)]
+    fn mul(&self, a: u8, b: u8) -> u8 {
+        if a == 0 || b == 0 {
+            0
+        } else {
+            self.exp[(self.log[a as usize] as usize).wrapping_add(self.log[b as usize] as usize)]
+        }
+    }
+
+    fn pow(&self, a: u8, e: u32) -> u8 {
+        if e == 0 {
+            return 1;
+        }
+        if a == 0 {
+            return 0;
+        }
+        let idx = ((self.log[a as usize] as u64).wrapping_mul(e as u64) % self.order_m1 as u64) as usize;
+        self.exp[idx]
+    }
+
+    #[inline(always)]
     fn inv(&self, a: u8) -> u8 {
         assert_ne!(a, 0, "GF(2^k) inverse of 0");
-        self.pow(a, (1 << self.k) - 2)
+        self.exp[self.order_m1.wrapping_sub(self.log[a as usize] as usize)]
     }
 
     /// Bit-sliced constant multiplier: column `j` is `c * x^j`.
@@ -698,54 +1287,46 @@ impl Gf2k {
         cols
     }
 
+    #[inline]
     fn poly_eval(&self, p: &[u8], x: u8) -> u8 {
         p.iter().rev().fold(0u8, |acc, &c| self.mul(acc, x) ^ c)
     }
 }
 
-/// `out ^= c * inp` on bit-sliced planes, `cols = Gf2k::cols(c)`.
-#[inline(always)]
-fn cmul_xor(cols: &[u8; 8], k: usize, inp: &[u64], out: &mut [u64]) {
-    for j in 0..k {
-        let pj = inp[j];
-        if pj == 0 {
-            continue;
-        }
-        let col = cols[j];
-        for (b, o) in out.iter_mut().enumerate().take(k) {
-            if (col >> b) & 1 == 1 {
-                *o ^= pj;
-            }
-        }
-    }
-}
-
-/// Berlekamp-Welch over `GF(2^k)`: decode a degree-`<= deg` polynomial from `(xs, ys)` correcting up to
-/// `(m - deg - 1) / 2` errors. Returns `(P, liar positions)`.
-fn gf_berlekamp_welch(gf: &Gf2k, xs: &[u8], ys: &[u8], deg: usize) -> Option<(Vec<u8>, Vec<usize>)> {
+/// Stack-allocated Berlekamp-Welch over `GF(2^k)` (`m <= MAX_HOLDERS`): decode a degree-`<= deg` polynomial
+/// from `(xs, ys)` correcting up to `(m - deg - 1) / 2` errors with ZERO heap allocations.
+/// Returns `([poly; deg + 1], poly_len, [liar_positions], liar_count)`.
+fn gf_berlekamp_welch_stack(
+    gf: &Gf2k,
+    xs: &[u8],
+    ys: &[u8],
+    deg: usize,
+) -> Option<([u8; MAX_HOLDERS], usize, [usize; MAX_HOLDERS], usize)> {
     let m = xs.len();
-    if m < deg + 1 {
+    if m < deg + 1 || m > MAX_HOLDERS {
         return None;
     }
     let max_e = (m - deg - 1) / 2;
     let n_q = deg + max_e + 1;
     let n_e = max_e + 1;
     let ncols = n_q + n_e;
-    let mut mat = vec![vec![0u8; ncols]; m];
+    debug_assert!(ncols <= MAX_HOLDERS + 1);
+    let mut mat = [[0u8; MAX_HOLDERS + 2]; MAX_HOLDERS];
     for i in 0..m {
         let mut xp = 1u8;
-        for j in 0..n_q.max(n_e) {
+        let lim = n_q.max(n_e);
+        for j in 0..lim {
             if j < n_q {
                 mat[i][j] = xp;
             }
             if j < n_e {
-                // Q(x) + y E(x) = 0 in characteristic 2.
                 mat[i][n_q + j] = gf.mul(ys[i], xp);
             }
             xp = gf.mul(xp, xs[i]);
         }
     }
-    let mut pivots = Vec::with_capacity(ncols);
+    let mut pivots = [0usize; MAX_HOLDERS + 2];
+    let mut npiv = 0usize;
     let mut row = 0usize;
     for col in 0..ncols {
         if row >= m {
@@ -754,7 +1335,9 @@ fn gf_berlekamp_welch(gf: &Gf2k, xs: &[u8], ys: &[u8], deg: usize) -> Option<(Ve
         let Some(piv) = (row..m).find(|&r| mat[r][col] != 0) else {
             continue;
         };
-        mat.swap(row, piv);
+        if piv != row {
+            mat.swap(row, piv);
+        }
         let inv = gf.inv(mat[row][col]);
         for c in col..ncols {
             mat[row][c] = gf.mul(mat[row][c], inv);
@@ -768,126 +1351,193 @@ fn gf_berlekamp_welch(gf: &Gf2k, xs: &[u8], ys: &[u8], deg: usize) -> Option<(Ve
                 }
             }
         }
-        pivots.push(col);
+        pivots[npiv] = col;
+        npiv += 1;
         row += 1;
     }
-    let mut is_pivot = vec![false; ncols];
-    for &p in &pivots {
+    let mut is_pivot = [false; MAX_HOLDERS + 2];
+    for &p in &pivots[..npiv] {
         is_pivot[p] = true;
     }
     let free = (0..ncols).rev().find(|&c| !is_pivot[c])?;
-    let mut sol = vec![0u8; ncols];
+    let mut sol = [0u8; MAX_HOLDERS + 2];
     sol[free] = 1;
-    for (r, &pc) in pivots.iter().enumerate() {
+    for (r, &pc) in pivots[..npiv].iter().enumerate() {
         sol[pc] = mat[r][free];
     }
-    let q_poly = &sol[..n_q];
-    let mut e_poly = sol[n_q..].to_vec();
-    while e_poly.last() == Some(&0) {
-        e_poly.pop();
+    let mut e_len = n_e;
+    while e_len > 0 && sol[n_q + e_len - 1] == 0 {
+        e_len -= 1;
     }
-    if e_poly.is_empty() {
+    if e_len == 0 {
         return None;
     }
-    // Long division Q / E.
-    let mut rem = q_poly.to_vec();
-    let de = e_poly.len() - 1;
-    if rem.len() <= de {
-        rem.resize(de + 1, 0);
-    }
-    let lead_inv = gf.inv(e_poly[de]);
-    let mut quot = vec![0u8; rem.len() - de];
-    for i in (0..quot.len()).rev() {
+    let de = e_len - 1;
+    let rem_len = n_q.max(de + 1);
+    let mut rem = [0u8; MAX_HOLDERS + 2];
+    rem[..n_q].copy_from_slice(&sol[..n_q]);
+    let lead_inv = gf.inv(sol[n_q + de]);
+    let quot_len = rem_len - de;
+    let mut quot = [0u8; MAX_HOLDERS];
+    for i in (0..quot_len).rev() {
         let coef = gf.mul(rem[i + de], lead_inv);
-        quot[i] = coef;
+        if i < MAX_HOLDERS {
+            quot[i] = coef;
+        } else if coef != 0 {
+            return None;
+        }
         if coef != 0 {
-            for (j, &ec) in e_poly.iter().enumerate() {
-                rem[i + j] ^= gf.mul(coef, ec);
+            for j in 0..e_len {
+                rem[i + j] ^= gf.mul(coef, sol[n_q + j]);
             }
         }
     }
-    if rem.iter().any(|&c| c != 0) || quot.iter().skip(deg + 1).any(|&c| c != 0) {
+    if rem[..rem_len].iter().any(|&c| c != 0) || quot[deg + 1..quot_len.min(MAX_HOLDERS)].iter().any(|&c| c != 0) {
         return None;
     }
-    quot.resize(deg + 1, 0);
-    let liars: Vec<usize> = (0..m).filter(|&i| gf.poly_eval(&quot, xs[i]) != ys[i]).collect();
-    if liars.len() > max_e {
+    let mut liars = [0usize; MAX_HOLDERS];
+    let mut nliars = 0usize;
+    for i in 0..m {
+        if gf.poly_eval(&quot[..=deg], xs[i]) != ys[i] {
+            liars[nliars] = i;
+            nliars += 1;
+        }
+    }
+    if nliars > max_e {
         return None;
     }
-    Some((quot, liars))
+    Some((quot, deg + 1, liars, nliars))
 }
 
-/// A batch of packed 64-lane bit words, each `N`-holder Shamir-shared over `GF(2^k)` in bit-sliced form.
+/// A batch of packed 64-lane bit words, each `N`-holder Shamir-shared over `GF(2^k)` in bit-sliced SoA form.
 ///
-/// Layout `[word][holder][plane]`: `p[(w * n + h) * k + j]` is plane `j` of holder `h`'s share of word `w`, and
-/// lane `i` of a word is the `GF(2^k)` element whose bit `j` is bit `i` of plane `j`. A public word sits in plane
-/// 0 of every holder (the constant polynomial). Every operation is GF(2)-linear per lane, so it runs on whole
-/// planes and on the whole batch at once.
+/// Layout `[holder][plane][word]`: `p[((h * k) + plane) * words + w]` is plane `plane` of holder `h`'s share of
+/// word `w`. Every plane across the batch is contiguous in memory, enabling unit-stride SIMD vectorization for
+/// XOR, shifts, masks, sparse L1-tiled dealing, and systematic parity-check syndrome verification.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BitWords {
+    n: usize,
     k: usize,
-    /// `n * k` (`u64` planes per word).
-    stride: usize,
+    words: usize,
     p: Vec<u64>,
 }
 
 impl BitWords {
-    fn zeros(stride: usize, k: usize, words: usize) -> Self {
-        Self { k, stride, p: vec![0u64; stride * words] }
+    fn empty() -> Self {
+        Self { n: 0, k: 0, words: 0, p: Vec::new() }
+    }
+
+    fn zeros(n: usize, k: usize, words: usize) -> Self {
+        Self { n, k, words, p: vec![0u64; n * k * words] }
+    }
+
+    /// Resize buffer in-place reusing existing heap allocation (avoids repeated mmap/page-fault churn).
+    #[inline]
+    fn reset_shape(&mut self, n: usize, k: usize, words: usize) {
+        self.n = n;
+        self.k = k;
+        self.words = words;
+        let need = n * k * words;
+        self.p.resize(need, 0);
+    }
+
+    /// Set `self = a ^ b` reusing `self`'s buffer.
+    #[inline]
+    fn set_xor(&mut self, a: &Self, b: &Self) {
+        assert_eq!((a.n, a.k, a.words), (b.n, b.k, b.words));
+        self.reset_shape(a.n, a.k, a.words);
+        for ((d, &x), &y) in self.p.iter_mut().zip(&a.p).zip(&b.p) {
+            *d = x ^ y;
+        }
+    }
+
+    /// Set `self = (a << shift) ^ b` reusing `self`'s buffer (zero intermediate `shl` allocation).
+    #[inline]
+    fn set_shl_xor(&mut self, a: &Self, shift: u32, b: &Self) {
+        assert_eq!((a.n, a.k, a.words), (b.n, b.k, b.words));
+        self.reset_shape(a.n, a.k, a.words);
+        for ((d, &x), &y) in self.p.iter_mut().zip(&a.p).zip(&b.p) {
+            *d = (x << shift) ^ y;
+        }
     }
 
     /// Number of words in the batch.
     #[inline(always)]
     pub fn len(&self) -> usize {
-        self.p.len() / self.stride
+        self.words
     }
 
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
-        self.p.is_empty()
+        self.words == 0
     }
 
     #[inline(always)]
-    fn word(&self, w: usize) -> &[u64] {
-        &self.p[w * self.stride..(w + 1) * self.stride]
+    fn plane(&self, h: usize, j: usize) -> &[u64] {
+        let base = (h.wrapping_mul(self.k).wrapping_add(j)).wrapping_mul(self.words);
+        &self.p[base..base.wrapping_add(self.words)]
+    }
+
+    #[inline(always)]
+    fn plane_mut(&mut self, h: usize, j: usize) -> &mut [u64] {
+        let base = (h.wrapping_mul(self.k).wrapping_add(j)).wrapping_mul(self.words);
+        &mut self.p[base..base.wrapping_add(self.words)]
     }
 
     #[inline(always)]
     fn map(&self, f: impl Fn(u64) -> u64) -> Self {
-        Self { k: self.k, stride: self.stride, p: self.p.iter().map(|&v| f(v)).collect() }
-    }
-
-    /// Apply `f(word_index, plane)` (per-word public parameters).
-    #[inline(always)]
-    fn map_each(&self, f: impl Fn(usize, u64) -> u64) -> Self {
-        let st = self.stride;
-        Self { k: self.k, stride: st, p: self.p.iter().enumerate().map(|(i, &v)| f(i / st, v)).collect() }
+        Self { n: self.n, k: self.k, words: self.words, p: self.p.iter().map(|&v| f(v)).collect() }
     }
 
     pub fn xor(&self, o: &Self) -> Self {
-        assert_eq!(self.p.len(), o.p.len(), "BitWords::xor length mismatch");
-        Self { k: self.k, stride: self.stride, p: self.p.iter().zip(&o.p).map(|(&a, &b)| a ^ b).collect() }
+        assert_eq!((self.n, self.k, self.words), (o.n, o.k, o.words), "BitWords::xor length mismatch");
+        Self {
+            n: self.n,
+            k: self.k,
+            words: self.words,
+            p: self.p.iter().zip(&o.p).map(|(&a, &b)| a ^ b).collect(),
+        }
     }
 
-    /// XOR every word with the public word `w`.
+    #[inline]
+    pub(crate) fn xor_assign(&mut self, o: &Self) {
+        assert_eq!((self.n, self.k, self.words), (o.n, o.k, o.words), "BitWords::xor_assign length mismatch");
+        for (a, &b) in self.p.iter_mut().zip(&o.p) {
+            *a ^= b;
+        }
+    }
+
+    /// XOR every word with the public word `w` (plane 0 of every holder).
     pub fn xor_pub(&self, w: u64) -> Self {
         let mut r = self.clone();
-        for c in r.p.chunks_exact_mut(self.k) {
-            c[0] ^= w;
-        }
+        r.xor_pub_assign(w);
         r
     }
 
-    /// XOR word `i` with the public word `ws[i]`.
-    pub fn xor_pub_each(&self, ws: &[u64]) -> Self {
-        assert_eq!(ws.len(), self.len(), "BitWords::xor_pub_each length mismatch");
-        let mut r = self.clone();
-        for (word, &w) in r.p.chunks_exact_mut(self.stride).zip(ws) {
-            for c in word.chunks_exact_mut(self.k) {
-                c[0] ^= w;
+    #[inline]
+    pub(crate) fn xor_pub_assign(&mut self, w: u64) {
+        for h in 0..self.n {
+            for v in self.plane_mut(h, 0) {
+                *v ^= w;
             }
         }
+    }
+
+    /// XOR word `i` with the public word `ws[i]` (plane 0 of every holder).
+    pub fn xor_pub_each(&self, ws: &[u64]) -> Self {
+        let mut r = self.clone();
+        r.xor_pub_each_assign(ws);
         r
+    }
+
+    #[inline]
+    pub(crate) fn xor_pub_each_assign(&mut self, ws: &[u64]) {
+        assert_eq!(ws.len(), self.words, "BitWords::xor_pub_each length mismatch");
+        for h in 0..self.n {
+            for (v, &w) in self.plane_mut(h, 0).iter_mut().zip(ws) {
+                *v ^= w;
+            }
+        }
     }
 
     /// AND every lane with a public lane mask.
@@ -895,10 +1545,31 @@ impl BitWords {
         self.map(|v| v & m)
     }
 
+    #[inline]
+    pub(crate) fn and_pub_assign(&mut self, m: u64) {
+        for v in &mut self.p {
+            *v &= m;
+        }
+    }
+
     /// AND word `i` with the public lane mask `ms[i]`.
     pub fn and_pub_each(&self, ms: &[u64]) -> Self {
-        assert_eq!(ms.len(), self.len(), "BitWords::and_pub_each length mismatch");
-        self.map_each(|w, v| v & ms[w])
+        let mut r = self.clone();
+        r.and_pub_each_assign(ms);
+        r
+    }
+
+    #[inline]
+    pub(crate) fn and_pub_each_assign(&mut self, ms: &[u64]) {
+        assert_eq!(ms.len(), self.words, "BitWords::and_pub_each length mismatch");
+        if self.words == 0 {
+            return;
+        }
+        for plane in self.p.chunks_exact_mut(self.words) {
+            for (v, &m) in plane.iter_mut().zip(ms) {
+                *v &= m;
+            }
+        }
     }
 
     /// Copy lane `j` into every lane of `mask`.
@@ -918,42 +1589,67 @@ impl BitWords {
 
     /// Shift word `i` toward lower lanes by `ds[i]`.
     pub fn shr_each(&self, ds: &[u32]) -> Self {
-        assert_eq!(ds.len(), self.len(), "BitWords::shr_each length mismatch");
-        self.map_each(|w, v| v >> ds[w])
+        assert_eq!(ds.len(), self.words, "BitWords::shr_each length mismatch");
+        let mut r = self.clone();
+        if r.words == 0 {
+            return r;
+        }
+        for plane in r.p.chunks_exact_mut(r.words) {
+            for (v, &d) in plane.iter_mut().zip(ds) {
+                *v >>= d;
+            }
+        }
+        r
     }
 
     /// Words `range` of the batch.
     pub fn slice(&self, range: std::ops::Range<usize>) -> Self {
-        Self { k: self.k, stride: self.stride, p: self.p[range.start * self.stride..range.end * self.stride].to_vec() }
+        let new_words = range.len();
+        let mut out = Self::zeros(self.n, self.k, new_words);
+        if new_words == 0 {
+            return out;
+        }
+        for hp in 0..self.n * self.k {
+            let src = &self.p[hp * self.words + range.start..hp * self.words + range.end];
+            let dst = &mut out.p[hp * new_words..(hp + 1) * new_words];
+            dst.copy_from_slice(src);
+        }
+        out
     }
 
     /// Concatenate batches.
     pub fn concat(parts: &[&Self]) -> Self {
         let first = parts[0];
-        let mut p = Vec::with_capacity(parts.iter().map(|b| b.p.len()).sum());
-        for b in parts {
-            assert_eq!(b.stride, first.stride, "BitWords::concat committee mismatch");
-            p.extend_from_slice(&b.p);
+        let total_words: usize = parts.iter().map(|b| b.words).sum();
+        let mut out = Self::zeros(first.n, first.k, total_words);
+        if total_words == 0 {
+            return out;
         }
-        Self { k: first.k, stride: first.stride, p }
+        let nplanes = first.n * first.k;
+        for b in parts {
+            assert_eq!((b.n, b.k), (first.n, first.k), "BitWords::concat committee mismatch");
+        }
+        for hp in 0..nplanes {
+            let dst_base = hp * total_words;
+            let mut off = 0usize;
+            for b in parts {
+                if b.words > 0 {
+                    let src = &b.p[hp * b.words..(hp + 1) * b.words];
+                    out.p[dst_base + off..dst_base + off + b.words].copy_from_slice(src);
+                    off += b.words;
+                }
+            }
+        }
+        out
     }
 }
 
 // =========================================================================================================
-// Opening engine: hedged quorum -> code check -> Berlekamp-Welch -> blame / erase / evict
+// Opening engine: hedged quorum -> multi-probe SCRAPE / systematic syndromes -> BW -> signed SlashReceipt
 // =========================================================================================================
 
-/// Reconstruction tables of one responder set over a prime field.
-struct PrimeQuorum {
-    q: u64,
-    t: usize,
-    holders: Vec<usize>,
-    xs: Vec<u64>,
-    /// Lagrange weights at `0` over the first `t + 1` responders.
-    lambda: Vec<u64>,
-    /// `SCRAPE` dual-codeword weights (`None` when `m == t + 1`: nothing to check).
-    scrape: Option<Vec<u64>>,
-}
+/// Tile width (in 64-lane words) for L1-resident bit-sliced dealing and syndrome verification.
+const BIN_TILE: usize = 128;
 
 fn lagrange_at_zero(xs: &[u64], q: u64) -> Vec<u64> {
     let mut num = Vec::with_capacity(xs.len());
@@ -973,80 +1669,289 @@ fn lagrange_at_zero(xs: &[u64], q: u64) -> Vec<u64> {
     num.iter().zip(&inv).map(|(&a, &b)| mod_mul(a, b, q)).collect()
 }
 
-impl PrimeQuorum {
-    fn new(q: u64, t: usize, holders: Vec<usize>, rho: u64) -> Self {
+/// Cached field-independent-of-randomness reconstruction basis for one `(q, responder_set)`.
+struct PrimeBasis {
+    holders: Vec<usize>,
+    xs: Vec<u64>,
+    /// Lagrange weights at `0` over the first `t + 1` responders.
+    lambda: Vec<u64>,
+    /// Barycentric weights over all `m` responders (empty when `m == t + 1`).
+    bary: Vec<u64>,
+    /// When `1 <= m - t - 1 <= target_probes`, exact deterministic dual-codeword basis (`0` soundness error).
+    det_probes: Vec<[u64; MAX_HOLDERS]>,
+}
+
+impl PrimeBasis {
+    fn target_probes(q: u64) -> usize {
+        if q >= (1u64 << 50) { 2 } else { 3 }
+    }
+
+    fn new(q: u64, t: usize, holders: Vec<usize>) -> Self {
         let xs: Vec<u64> = holders.iter().map(|&h| (h + 1) as u64).collect();
         let lambda = lagrange_at_zero(&xs[..=t], q);
         let m = xs.len();
-        let scrape = (m >= t + 2).then(|| {
-            // S(rho) = sum_k rho^k s_k = sum_j w_j y_j ((rho x_j)^D - 1) / (rho x_j - 1), D = m - t - 1.
-            let bary = barycentric_weights_mod(&xs, q);
-            let dual = (m - t - 1) as u64;
-            let mut num = Vec::with_capacity(m);
-            let mut den = Vec::with_capacity(m);
-            for &x in &xs {
-                let rx = mod_mul(rho, x, q);
-                if rx == 1 {
-                    num.push(dual % q);
-                    den.push(1);
-                } else {
-                    num.push(mod_sub(mod_pow(rx, dual, q), 1, q));
-                    den.push(mod_sub(rx, 1, q));
+        let d = m.saturating_sub(t + 1);
+        let bary = if d > 0 { barycentric_weights_mod(&xs, q) } else { Vec::new() };
+        let mut det_probes = Vec::new();
+        if d > 0 && d <= Self::target_probes(q) {
+            det_probes.reserve(d);
+            for r in 0..d {
+                let mut w = [0u64; MAX_HOLDERS];
+                for j in 0..m {
+                    let mut xp = 1u64;
+                    for _ in 0..r {
+                        xp = if q == M61 { fast_m61_mul(xp, xs[j]) } else { mod_mul(xp, xs[j], q) };
+                    }
+                    w[j] = if q == M61 { fast_m61_mul(bary[j], xp) } else { mod_mul(bary[j], xp, q) };
+                }
+                det_probes.push(w);
+            }
+        }
+        Self { holders, xs, lambda, bary, det_probes }
+    }
+}
+
+/// Per-opening prime-field decoder: `0` probes when `m == t + 1`, exact deterministic basis when
+/// `1 <= D <= target_probes`, or `target_probes` independent uniform dual polynomials `g_r(x)` (error `<= 1/q^2`
+/// for `M61`/`Q_STREAM` = `<= 2^-116`, `<= 1/q^3` for 31-bit primes = `<= 2^-93`, ZERO field inversions).
+struct PrimeQuorum {
+    q: u64,
+    t: usize,
+    basis: Rc<PrimeBasis>,
+    nprobes: usize,
+    probes: [[u64; MAX_HOLDERS]; 3],
+}
+
+impl PrimeQuorum {
+    fn from_basis(q: u64, t: usize, basis: Rc<PrimeBasis>, rng: &mut DetRng) -> Self {
+        let m = basis.xs.len();
+        let d = m.saturating_sub(t + 1);
+        let mut probes = [[0u64; MAX_HOLDERS]; 3];
+        let nprobes = if d == 0 {
+            0
+        } else if !basis.det_probes.is_empty() {
+            for (r, p) in basis.det_probes.iter().enumerate() {
+                probes[r] = *p;
+            }
+            basis.det_probes.len()
+        } else {
+            let np = PrimeBasis::target_probes(q);
+            let mut coeffs = [0u64; MAX_HOLDERS];
+            for r in 0..np {
+                loop {
+                    let mut any_nz = false;
+                    for c in coeffs[..d].iter_mut() {
+                        *c = if q == M61 { rng.m61() } else { rng.below(q) };
+                        any_nz |= *c != 0;
+                    }
+                    if any_nz {
+                        break;
+                    }
+                }
+                for j in 0..m {
+                    let x = basis.xs[j];
+                    let mut g = 0u64;
+                    if q == M61 {
+                        for k in (0..d).rev() {
+                            g = fast_m61_add(fast_m61_mul(g, x), coeffs[k]);
+                        }
+                        probes[r][j] = fast_m61_mul(basis.bary[j], g);
+                    } else {
+                        for k in (0..d).rev() {
+                            g = mod_add(mod_mul(g, x, q), coeffs[k], q);
+                        }
+                        probes[r][j] = mod_mul(basis.bary[j], g, q);
+                    }
                 }
             }
-            let den_inv = mod_batch_inv(&den, q);
-            (0..m).map(|j| mod_mul(mod_mul(bary[j], num[j], q), den_inv[j], q)).collect()
-        });
-        Self { q, t, holders, xs, lambda, scrape }
+            np
+        };
+        Self { q, t, basis, nprobes, probes }
     }
 
-    /// Decode one value: the secret, and on a failed code check the Berlekamp-Welch polynomial together with
-    /// the positions whose responses are off it.
-    fn decode(&self, ys: &[u64]) -> (u64, Option<(Vec<u64>, Vec<usize>)>) {
-        if let Some(w) = &self.scrape {
-            if mod_dot(w, ys, self.q) != 0 {
-                let res = berlekamp_welch_decode_mod(&self.xs, ys, self.t, self.q).unwrap_or_else(|e| {
+    #[inline(always)]
+    fn decode_m61(&self, ys: &[u64; MAX_HOLDERS]) -> (u64, Option<(Vec<u64>, Vec<usize>)>) {
+        let m = self.basis.xs.len();
+        for r in 0..self.nprobes {
+            let w = &self.probes[r];
+            let mut acc = 0u128;
+            for j in 0..m {
+                acc = acc.wrapping_add((w[j] as u128).wrapping_mul(ys[j] as u128));
+            }
+            if fast_m61_reduce128(acc) != 0 {
+                let res = berlekamp_welch_decode_mod(&self.basis.xs, &ys[..m], self.t, M61).unwrap_or_else(|e| {
                     panic!("opening exceeded the committee's correction radius (configuration invariant broken): {e}")
                 });
                 return (res.poly[0], Some((res.poly, res.liar_positions)));
             }
         }
-        (mod_dot(&self.lambda, &ys[..=self.t], self.q), None)
+        let mut acc = 0u128;
+        for j in 0..=self.t {
+            acc = acc.wrapping_add((self.basis.lambda[j] as u128).wrapping_mul(ys[j] as u128));
+        }
+        (fast_m61_reduce128(acc), None)
+    }
+
+    #[inline]
+    fn decode_gen(&self, ys: &[u64]) -> (u64, Option<(Vec<u64>, Vec<usize>)>) {
+        let m = self.basis.xs.len();
+        for r in 0..self.nprobes {
+            if mod_dot(&self.probes[r][..m], ys, self.q) != 0 {
+                let res = berlekamp_welch_decode_mod(&self.basis.xs, ys, self.t, self.q).unwrap_or_else(|e| {
+                    panic!("opening exceeded the committee's correction radius (configuration invariant broken): {e}")
+                });
+                return (res.poly[0], Some((res.poly, res.liar_positions)));
+            }
+        }
+        (mod_dot(&self.basis.lambda, &ys[..=self.t], self.q), None)
     }
 }
 
-/// Reconstruction tables of one responder set over `GF(2^k)` (bit-sliced constants).
+/// Reconstruction and systematic parity-check schedules for one responder set over `GF(2^k)`.
 struct BinQuorum {
+    t: usize,
+    k: usize,
     holders: Vec<usize>,
     xs: Vec<u8>,
-    lambda: Vec<[u8; 8]>,
-    /// Parity-check rows `w_j x_j^s`, `s < m - t - 1`.
-    syndromes: Vec<Vec<[u8; 8]>>,
+    /// Sparse `(responder_pos <= t, src_plane)` pairs contributing to plane 0 of `P(0)`.
+    lambda_p0: Vec<(u8, u8)>,
+    /// Number of systematic check rows `d = m - t - 1`.
+    num_checks: usize,
+    /// For check row `r in 0..d` and plane `b in 0..k`, sparse `(responder_pos <= t, src_plane)` pairs whose XOR
+    /// with `y[t + 1 + r][b]` equals bit-plane `b` of systematic syndrome `r`.
+    syn_sched: Vec<Vec<(u8, u8)>>,
 }
 
 impl BinQuorum {
     fn new(gf: &Gf2k, t: usize, holders: Vec<usize>) -> Self {
         let xs: Vec<u8> = holders.iter().map(|&h| (h + 1) as u8).collect();
         let m = xs.len();
-        let lambda = (0..=t)
+        let k = gf.k as usize;
+        let t1 = t + 1;
+        // Precompute Lagrange basis denominators for xs[0..=t].
+        let base_inv_den: Vec<u8> = (0..t1)
             .map(|j| {
-                let (mut nu, mut de) = (1u8, 1u8);
-                for i in 0..=t {
-                    if i != j {
-                        nu = gf.mul(nu, xs[i]);
-                        de = gf.mul(de, xs[i] ^ xs[j]);
-                    }
-                }
-                gf.cols(gf.mul(nu, gf.inv(de)))
+                let de = (0..t1).filter(|&i| i != j).fold(1u8, |acc, i| gf.mul(acc, xs[j] ^ xs[i]));
+                gf.inv(de)
             })
             .collect();
-        let bary: Vec<u8> = (0..m)
-            .map(|j| gf.inv((0..m).filter(|&i| i != j).fold(1u8, |acc, i| gf.mul(acc, xs[i] ^ xs[j]))))
-            .collect();
-        let syndromes = (0..m.saturating_sub(t + 1))
-            .map(|s| (0..m).map(|j| gf.cols(gf.mul(bary[j], gf.pow(xs[j], s as u32)))).collect())
-            .collect();
-        Self { holders, xs, lambda, syndromes }
+
+        // Plane-0-only schedule for P(0).
+        let mut lambda_p0 = Vec::new();
+        for j in 0..t1 {
+            let nu = (0..t1).filter(|&i| i != j).fold(1u8, |acc, i| gf.mul(acc, xs[i]));
+            let lam = gf.mul(nu, base_inv_den[j]);
+            let cols = gf.cols(lam);
+            for p in 0..k {
+                if (cols[p] & 1) != 0 {
+                    lambda_p0.push((j as u8, p as u8));
+                }
+            }
+        }
+
+        // Systematic parity-check schedules: for check r (at x_chk = xs[t + 1 + r]),
+        // L_r[j] = prod_{i != j, 0..=t} (x_chk ^ xs[i]) / (xs[j] ^ xs[i]).
+        let num_checks = m.saturating_sub(t1);
+        let mut syn_sched = Vec::with_capacity(num_checks * k);
+        for r in 0..num_checks {
+            let x_chk = xs[t1 + r];
+            let mut row_cols = Vec::with_capacity(t1);
+            for j in 0..t1 {
+                let nu = (0..t1).filter(|&i| i != j).fold(1u8, |acc, i| gf.mul(acc, x_chk ^ xs[i]));
+                row_cols.push(gf.cols(gf.mul(nu, base_inv_den[j])));
+            }
+            for b in 0..k {
+                let mut pairs = Vec::new();
+                for j in 0..t1 {
+                    for p in 0..k {
+                        if ((row_cols[j][p] >> b) & 1) != 0 {
+                            pairs.push((j as u8, p as u8));
+                        }
+                    }
+                }
+                syn_sched.push(pairs);
+            }
+        }
+        Self { t, k, holders, xs, lambda_p0, num_checks, syn_sched }
+    }
+
+    /// Check all systematic parity rows on a single packed 64-lane word `ys_word[pos * k + plane]`.
+    #[inline]
+    fn check_word_bad(&self, ys_word: &[u64]) -> u64 {
+        let k = self.k;
+        let t1 = self.t + 1;
+        let mut bad = 0u64;
+        for r in 0..self.num_checks {
+            let chk_base = (t1 + r).wrapping_mul(k);
+            let sched_base = r.wrapping_mul(k);
+            for b in 0..k {
+                let mut acc = ys_word[chk_base.wrapping_add(b)];
+                for &(j, p) in &self.syn_sched[sched_base.wrapping_add(b)] {
+                    acc ^= ys_word[(j as usize).wrapping_mul(k).wrapping_add(p as usize)];
+                }
+                bad |= acc;
+            }
+        }
+        bad
+    }
+
+    /// Reconstruct plane 0 of `P(0)` on a single packed 64-lane word `ys_word[pos * k + plane]`.
+    #[inline]
+    fn reconstruct_word_p0(&self, ys_word: &[u64]) -> u64 {
+        let k = self.k;
+        let mut acc = 0u64;
+        for &(j, p) in &self.lambda_p0 {
+            acc ^= ys_word[(j as usize).wrapping_mul(k).wrapping_add(p as usize)];
+        }
+        acc
+    }
+
+    /// L1-tiled unit-stride systematic syndrome check across `words[w0..w1]`. Returns OR of all bad masks.
+    #[inline]
+    fn check_tile(&self, words: &BitWords, w0: usize, tile_len: usize, bad_tile: &mut [u64; BIN_TILE]) -> u64 {
+        let w1 = w0.wrapping_add(tile_len);
+        bad_tile[..tile_len].fill(0);
+        if self.num_checks == 0 {
+            return 0;
+        }
+        let k = self.k;
+        let t1 = self.t + 1;
+        let mut acc = [0u64; BIN_TILE];
+        for r in 0..self.num_checks {
+            let chk_h = self.holders[t1 + r];
+            let sched_base = r.wrapping_mul(k);
+            for b in 0..k {
+                acc[..tile_len].copy_from_slice(&words.plane(chk_h, b)[w0..w1]);
+                for &(j, p) in &self.syn_sched[sched_base.wrapping_add(b)] {
+                    let src = &words.plane(self.holders[j as usize], p as usize)[w0..w1];
+                    for w in 0..tile_len {
+                        acc[w] ^= src[w];
+                    }
+                }
+                for w in 0..tile_len {
+                    bad_tile[w] |= acc[w];
+                }
+            }
+        }
+        let mut any_bad = 0u64;
+        for w in 0..tile_len {
+            any_bad |= bad_tile[w];
+        }
+        any_bad
+    }
+
+    /// L1-tiled unit-stride plane-0 reconstruction of `P(0)` across `words[w0..w1]`.
+    #[inline]
+    fn reconstruct_tile_p0(&self, words: &BitWords, w0: usize, tile_len: usize, out: &mut [u64]) {
+        let w1 = w0.wrapping_add(tile_len);
+        let mut acc = [0u64; BIN_TILE];
+        for &(j, p) in &self.lambda_p0 {
+            let src = &words.plane(self.holders[j as usize], p as usize)[w0..w1];
+            for w in 0..tile_len {
+                acc[w] ^= src[w];
+            }
+        }
+        out[..tile_len].copy_from_slice(&acc[..tile_len]);
     }
 }
 
@@ -1055,27 +1960,40 @@ struct OpenEngine {
     committee: Committee,
     faults: FaultPlan,
     gf: Gf2k,
+    session_id: [u8; 32],
+    holder_keys: Vec<Ed25519KeyPair>,
+    holder_pks: Vec<[u8; 32]>,
     dead: Vec<bool>,
     slow: Vec<bool>,
     liar: Vec<bool>,
     evicted: Vec<bool>,
     fault_rng: DetRng,
     verifier_rng: DetRng,
-    m61_cache: HashMap<u64, Vec<u64>>,
-    bin_cache: HashMap<u64, std::rc::Rc<BinQuorum>>,
-    /// Client-boundary reconstruction set (first `t + 1` non-dead holders) and its Lagrange weights.
+    prime_cache: HashMap<(u64, u64), Rc<PrimeBasis>>,
+    bin_cache: HashMap<u64, Rc<BinQuorum>>,
+    /// Client-boundary reconstruction set (`t + 1` non-dead when `e == 0`, `t + 1 + 2 e` when `e > 0`).
     client_holders: Vec<usize>,
+    client_xs: Vec<u64>,
     client_lambda: Vec<u64>,
+    /// Systematic M61 parity-check rows `L_r[0..=t]` for `client_xs[t + 1 + r]` (non-empty when `e > 0`).
+    client_check_rows: Vec<Vec<u64>>,
     seq: u64,
     audit: ByzantineAudit,
 }
 
+#[inline(always)]
 fn holder_mask(hs: &[usize]) -> u64 {
     hs.iter().fold(0u64, |m, &h| m | (1u64 << h))
 }
 
 impl OpenEngine {
-    fn new(committee: Committee, faults: FaultPlan, fault_rng: DetRng, verifier_rng: DetRng) -> Self {
+    fn new(
+        committee: Committee,
+        faults: FaultPlan,
+        fault_rng: DetRng,
+        verifier_rng: DetRng,
+        mut keys_rng: DetRng,
+    ) -> Self {
         let n = committee.n;
         let flags = |set: &[usize]| {
             let mut v = vec![false; n];
@@ -1084,12 +2002,58 @@ impl OpenEngine {
             }
             v
         };
+        let mut session_id = [0u8; 32];
+        keys_rng.fill_bytes(&mut session_id);
+        let mut holder_keys = Vec::with_capacity(n);
+        let mut holder_pks = Vec::with_capacity(n);
+        for _ in 0..n {
+            let mut seed = [0u8; 32];
+            keys_rng.fill_bytes(&mut seed);
+            let kp = Ed25519KeyPair::from_seed_unchecked(&seed).expect("32-byte Ed25519 seed");
+            seed.zeroize();
+            let pk: [u8; 32] = kp.public_key().as_ref().try_into().expect("32-byte Ed25519 pk");
+            holder_pks.push(pk);
+            holder_keys.push(kp);
+        }
+
         let dead = flags(&faults.dead);
-        let client_holders: Vec<usize> = (0..n).filter(|&h| !dead[h]).take(committee.t + 1).collect();
-        let xs: Vec<u64> = client_holders.iter().map(|&h| (h + 1) as u64).collect();
-        let client_lambda = lagrange_at_zero(&xs, M61);
+        let client_need = committee.quorum(committee.e);
+        let client_holders: Vec<usize> = (0..n).filter(|&h| !dead[h]).take(client_need).collect();
+        let client_xs: Vec<u64> = client_holders.iter().map(|&h| (h + 1) as u64).collect();
+        let t1 = committee.t + 1;
+        let client_lambda = lagrange_at_zero(&client_xs[..t1], M61);
+        let mut client_check_rows = Vec::new();
+        if client_xs.len() > t1 {
+            let base_xs = &client_xs[..t1];
+            let base_bary = barycentric_weights_mod(base_xs, M61);
+            for &x_chk in &client_xs[t1..] {
+                let diffs: Vec<u64> = base_xs.iter().map(|&xi| fast_m61_sub(x_chk, xi)).collect();
+                let inv_diffs = mod_batch_inv(&diffs, M61);
+                let mut prod = 1u64;
+                for &d in &diffs {
+                    prod = fast_m61_mul(prod, d);
+                }
+                let mut row = Vec::with_capacity(t1);
+                let mut den = 0u64;
+                let mut terms = Vec::with_capacity(t1);
+                for j in 0..t1 {
+                    let term = fast_m61_mul(base_bary[j], inv_diffs[j]);
+                    den = fast_m61_add(den, term);
+                    terms.push(term);
+                }
+                let den_inv = m61_inv(den);
+                for term in terms {
+                    row.push(fast_m61_mul(term, den_inv));
+                }
+                let _ = prod;
+                client_check_rows.push(row);
+            }
+        }
         Self {
             gf: Gf2k::for_holders(n),
+            session_id,
+            holder_keys,
+            holder_pks,
             slow: flags(&faults.slow),
             liar: flags(&faults.liars),
             evicted: vec![false; n],
@@ -1098,72 +2062,101 @@ impl OpenEngine {
             faults,
             fault_rng,
             verifier_rng,
-            m61_cache: HashMap::new(),
+            prime_cache: HashMap::new(),
             bin_cache: HashMap::new(),
             client_holders,
+            client_xs,
             client_lambda,
+            client_check_rows,
             seq: 0,
             audit: ByzantineAudit::default(),
         }
     }
 
-    /// Fastest `t + 1 + 2 e_live` live, non-evicted holders in arrival order.
+    /// Fastest `t + 1 + 2 e_live` live, non-evicted holders in sorted order.
     fn select_quorum(&mut self) -> Vec<usize> {
         let n = self.committee.n;
         let evicted = self.evicted.iter().filter(|&&v| v).count();
         let need = self.committee.quorum(self.committee.e.saturating_sub(evicted));
-        let live: Vec<usize> = (0..n).filter(|&h| !self.dead[h] && !self.evicted[h]).collect();
-        assert!(live.len() >= need, "live holders {} < quorum {need}", live.len());
+        let mut live = [0usize; MAX_HOLDERS];
+        let mut nlive = 0usize;
+        for h in 0..n {
+            if !self.dead[h] && !self.evicted[h] {
+                live[nlive] = h;
+                nlive += 1;
+            }
+        }
+        assert!(nlive >= need, "live holders {nlive} < quorum {need}");
         if !self.faults.is_active() {
             return live[..need].to_vec();
         }
-        let mut arr: Vec<(u64, usize)> = live
-            .iter()
-            .map(|&h| {
-                let base = 1000 + self.fault_rng.below(500);
-                (if self.slow[h] { 10 * base } else { base }, h)
-            })
-            .collect();
-        arr.sort_unstable();
-        self.audit.hedged_latency_us += arr[need - 1].0;
-        self.audit.wait_all_latency_us += arr[arr.len() - 1].0;
-        self.audit.stragglers_skipped += (arr.len() - need) as u64;
+        let mut arr = [(0u64, 0usize); MAX_HOLDERS];
+        for i in 0..nlive {
+            let h = live[i];
+            let base = 1000u64.wrapping_add(self.fault_rng.below(500));
+            arr[i] = (if self.slow[h] { base.wrapping_mul(10) } else { base }, h);
+        }
+        let slice = &mut arr[..nlive];
+        slice.sort_unstable();
+        self.audit.hedged_latency_us += slice[need - 1].0;
+        self.audit.wait_all_latency_us += slice[nlive - 1].0;
+        self.audit.stragglers_skipped += (nlive - need) as u64;
         self.audit.dead_skipped += self.faults.dead.len() as u64;
-        // Decoding depends on the responder set, not on arrival order: keep it sorted so reconstruction tables cache.
-        let mut quorum: Vec<usize> = arr[..need].iter().map(|&(_, h)| h).collect();
+        let mut quorum: Vec<usize> = slice[..need].iter().map(|&(_, h)| h).collect();
         quorum.sort_unstable();
         quorum
     }
 
     /// Whether holder `h` corrupts this value.
-    #[inline]
+    #[inline(always)]
     fn lies(&mut self, h: usize, kind: OpenKind) -> bool {
         self.liar[h]
             && (self.faults.lie_kinds & kind.bit()) != 0
             && self.fault_rng.below(1000) < self.faults.lie_per_mille as u64
     }
 
-    fn blame(&mut self, h: usize, kind: OpenKind, value_index: usize, sent: u64, expected: u64) {
+    fn sign_attestation(
+        &self,
+        holder: usize,
+        kind: OpenKind,
+        field_modulus: u64,
+        gf2_k: u8,
+        batch_len: usize,
+        value_index: usize,
+        leaf_words: Vec<u64>,
+        leaves: Vec<[u8; 32]>,
+    ) -> SignedShareAttestation {
+        let (batch_root, merkle_proof) = build_merkle_proof(leaves, value_index);
+        let msg = batch_attestation_message(
+            &self.session_id,
+            self.seq,
+            kind,
+            field_modulus,
+            gf2_k,
+            batch_len as u64,
+            holder,
+            &batch_root,
+        );
+        let sig = self.holder_keys[holder].sign(&msg);
+        SignedShareAttestation {
+            holder,
+            leaf_words,
+            batch_root,
+            merkle_proof,
+            signature: sig.as_ref().to_vec(),
+        }
+    }
+
+    fn needs_receipt(&self, h: usize, kind: OpenKind) -> bool {
+        !self.audit.slash_receipts.iter().any(|r| r.holder == h && r.kind == kind)
+    }
+
+    fn record_blame(&mut self, h: usize, receipt: Option<SlashReceipt>) {
         if let Err(pos) = self.audit.blamed_holders.binary_search(&h) {
             self.audit.blamed_holders.insert(pos, h);
         }
-        if !self.audit.slash_receipts.iter().any(|r| r.holder == h && r.kind == kind) {
-            let mut hasher = blake3::Hasher::new_derive_key("bonsai-lora/mpc/slash-receipt/v1");
-            hasher.update(&(h as u64).to_le_bytes());
-            hasher.update(&[kind as u8]);
-            hasher.update(&self.seq.to_le_bytes());
-            hasher.update(&(value_index as u64).to_le_bytes());
-            hasher.update(&sent.to_le_bytes());
-            hasher.update(&expected.to_le_bytes());
-            self.audit.slash_receipts.push(SlashReceipt {
-                holder: h,
-                kind,
-                opening_seq: self.seq,
-                value_index: value_index as u64,
-                sent,
-                expected,
-                digest: *hasher.finalize().as_bytes(),
-            });
+        if let Some(r) = receipt {
+            self.audit.slash_receipts.push(r);
         }
         if self.faults.evict_blamed && !self.evicted[h] {
             self.evicted[h] = true;
@@ -1181,28 +2174,16 @@ impl OpenEngine {
     }
 
     fn prime_quorum(&mut self, q: u64, holders: Vec<usize>) -> PrimeQuorum {
-        if q == M61 && holders.len() == self.committee.t + 1 {
-            // Unchecked semi-honest quorum: reuse cached Lagrange weights.
-            let key = holder_mask(&holders);
-            let t = self.committee.t;
-            let lambda = self
-                .m61_cache
-                .entry(key)
-                .or_insert_with(|| {
-                    let xs: Vec<u64> = holders.iter().map(|&h| (h + 1) as u64).collect();
-                    lagrange_at_zero(&xs, M61)
-                })
-                .clone();
-            let xs = holders.iter().map(|&h| (h + 1) as u64).collect();
-            return PrimeQuorum { q, t, holders, xs, lambda, scrape: None };
-        }
-        let rho = loop {
-            let r = self.verifier_rng.below(q);
-            if r != 0 {
-                break r;
-            }
+        let key = (q, holder_mask(&holders));
+        let t = self.committee.t;
+        let basis = if let Some(b) = self.prime_cache.get(&key) {
+            b.clone()
+        } else {
+            let b = Rc::new(PrimeBasis::new(q, t, holders));
+            self.prime_cache.insert(key, b.clone());
+            b
         };
-        PrimeQuorum::new(q, self.committee.t, holders, rho)
+        PrimeQuorum::from_basis(q, t, basis, &mut self.verifier_rng)
     }
 
     /// Robustly open values whose holder lanes are read through `lane(value, holder)`.
@@ -1212,50 +2193,84 @@ impl OpenEngine {
         }
         let holders = self.begin(count);
         let mut pq = self.prime_quorum(q, holders);
-        if pq.scrape.is_some() {
+        if pq.nprobes > 0 {
             self.audit.checked_openings += 1;
         }
-        let any_liar = pq.holders.iter().any(|&h| self.liar[h]);
-        if pq.scrape.is_none() && !any_liar {
-            // Semi-honest quorum (m == t + 1, e_live == 0): plain Lagrange reconstruction.
+        let mut any_liar = pq.basis.holders.iter().any(|&h| self.liar[h]);
+
+        // Ultra-fast clean M61 path (zero heap scratch, stack ys, wrapping u128 dot + single fold).
+        if q == M61 && !any_liar {
+            let t1 = pq.t + 1;
+            let m = pq.basis.holders.len();
+            if pq.nprobes == 0 {
+                let hs = &pq.basis.holders;
+                let lam = &pq.basis.lambda;
+                let mut out = Vec::with_capacity(count);
+                for vi in 0..count {
+                    let mut acc = 0u128;
+                    for j in 0..t1 {
+                        acc = acc.wrapping_add((lam[j] as u128).wrapping_mul(lane(vi, hs[j]) as u128));
+                    }
+                    out.push(fast_m61_reduce128(acc));
+                }
+                return out;
+            }
+            let mut out = Vec::with_capacity(count);
+            let mut ys = [0u64; MAX_HOLDERS];
+            let mut erased: Vec<usize> = Vec::new();
+            for vi in 0..count {
+                let m_cur = pq.basis.holders.len();
+                for j in 0..m_cur {
+                    ys[j] = lane(vi, pq.basis.holders[j]);
+                }
+                self.audit.erased_responses += erased.len() as u64;
+                let (v, fix) = pq.decode_m61(&ys);
+                if let Some((poly, liars)) = fix {
+                    self.handle_prime_liars(kind, M61, count, vi, &lane, &pq, &ys[..m_cur], &poly, &liars, &mut erased);
+                    let rest: Vec<usize> = pq.basis.holders.iter().copied().filter(|h| !erased.contains(h)).collect();
+                    pq = self.prime_quorum(M61, rest);
+                }
+                out.push(v);
+            }
+            let _ = m;
+            return out;
+        }
+
+        if pq.nprobes == 0 && !any_liar {
+            let hs = &pq.basis.holders;
+            let lam = &pq.basis.lambda;
             return (0..count)
                 .map(|vi| {
-                    pq.holders.iter().zip(&pq.lambda).fold(0u64, |acc, (&h, &l)| {
-                        let raw = lane(vi, h);
-                        mod_add(acc, mod_mul(l, if q == M61 { raw } else { raw % q }, q), q)
+                    hs.iter().zip(lam).fold(0u64, |acc, (&h, &l)| {
+                        mod_add(acc, mod_mul(l, lane(vi, h) % q, q), q)
                     })
                 })
                 .collect();
         }
+
         let mut erased: Vec<usize> = Vec::new();
         let mut out = Vec::with_capacity(count);
-        let mut ys = Vec::with_capacity(pq.holders.len());
+        let mut ys = [0u64; MAX_HOLDERS];
         for vi in 0..count {
-            ys.clear();
-            for j in 0..pq.holders.len() {
-                let h = pq.holders[j];
+            let m = pq.basis.holders.len();
+            for j in 0..m {
+                let h = pq.basis.holders[j];
                 let raw = lane(vi, h);
                 let mut y = if q == M61 { raw } else { raw % q };
                 if any_liar && self.lies(h, kind) {
-                    y = mod_add(y, 1 + self.fault_rng.below(q - 1), q);
+                    let delta = 1u64.wrapping_add(self.fault_rng.below(q - 1));
+                    y = if q == M61 { fast_m61_add(y, delta) } else { mod_add(y, delta, q) };
                     self.audit.lies_injected += 1;
                     self.audit.lies_by_kind[kind as usize] += 1;
                 }
-                ys.push(y);
+                ys[j] = y;
             }
             self.audit.erased_responses += erased.len() as u64;
-            let (v, fix) = pq.decode(&ys);
+            let (v, fix) = if q == M61 { pq.decode_m61(&ys) } else { pq.decode_gen(&ys[..m]) };
             if let Some((poly, liars)) = fix {
-                self.audit.values_corrected += 1;
-                self.audit.corrected_by_kind[kind as usize] += 1;
-                for &pos in &liars {
-                    let h = pq.holders[pos];
-                    let expected = share_fountain::packed_pss::poly_eval_mod(&poly, pq.xs[pos], q);
-                    self.blame(h, kind, vi, ys[pos], expected);
-                    erased.push(h);
-                }
-                // Treat the proven liars' remaining responses in this batch as erasures.
-                let rest: Vec<usize> = pq.holders.iter().copied().filter(|h| !erased.contains(h)).collect();
+                self.handle_prime_liars(kind, q, count, vi, &lane, &pq, &ys[..m], &poly, &liars, &mut erased);
+                let rest: Vec<usize> = pq.basis.holders.iter().copied().filter(|h| !erased.contains(h)).collect();
+                any_liar = rest.iter().any(|&h| self.liar[h]);
                 pq = self.prime_quorum(q, rest);
             }
             out.push(v);
@@ -1263,119 +2278,453 @@ impl OpenEngine {
         out
     }
 
-    fn bin_quorum(&mut self, holders: Vec<usize>) -> std::rc::Rc<BinQuorum> {
+    #[cold]
+    #[allow(clippy::too_many_arguments)]
+    fn handle_prime_liars(
+        &mut self,
+        kind: OpenKind,
+        q: u64,
+        count: usize,
+        vi: usize,
+        lane: &impl Fn(usize, usize) -> u64,
+        pq: &PrimeQuorum,
+        ys: &[u64],
+        poly: &[u64],
+        liars: &[usize],
+        erased: &mut Vec<usize>,
+    ) {
+        self.audit.values_corrected += 1;
+        self.audit.corrected_by_kind[kind as usize] += 1;
+        let any_receipt = liars.iter().any(|&pos| self.needs_receipt(pq.basis.holders[pos], kind));
+        let corroborators = if any_receipt {
+            let evicted_cnt = self.evicted.iter().filter(|&&v| v).count();
+            let e_live = self.committee.e.saturating_sub(evicted_cnt);
+            let need_corrs = self.committee.t + 1 + e_live;
+            let mut corrs = Vec::with_capacity(need_corrs);
+            for (pos, &h) in pq.basis.holders.iter().enumerate() {
+                if liars.contains(&pos) {
+                    continue;
+                }
+                if corrs.len() >= need_corrs {
+                    break;
+                }
+                let leaves: Vec<[u8; 32]> = (0..count)
+                    .map(|j| {
+                        let v = if j == vi {
+                            ys[pos]
+                        } else {
+                            let r = lane(j, h);
+                            if q == M61 { r } else { r % q }
+                        };
+                        merkle_leaf_hash(j as u64, &[v])
+                    })
+                    .collect();
+                corrs.push(self.sign_attestation(h, kind, q, 0, count, vi, vec![ys[pos]], leaves));
+            }
+            Some(corrs)
+        } else {
+            None
+        };
+
+        for &pos in liars {
+            let h = pq.basis.holders[pos];
+            let receipt = if self.needs_receipt(h, kind) {
+                let expected = share_fountain::packed_pss::poly_eval_mod(poly, pq.basis.xs[pos], q);
+                let leaves: Vec<[u8; 32]> = (0..count)
+                    .map(|j| {
+                        let v = if j == vi {
+                            ys[pos]
+                        } else {
+                            let r = lane(j, h);
+                            if q == M61 { r } else { r % q }
+                        };
+                        merkle_leaf_hash(j as u64, &[v])
+                    })
+                    .collect();
+                let liar_att = self.sign_attestation(h, kind, q, 0, count, vi, vec![ys[pos]], leaves);
+                let mut r = SlashReceipt {
+                    holder: h,
+                    kind,
+                    session_id: self.session_id,
+                    opening_seq: self.seq,
+                    value_index: vi as u64,
+                    field_modulus: q,
+                    gf2_k: 0,
+                    bit_lane: 0,
+                    batch_len: count as u64,
+                    sent: ys[pos],
+                    expected,
+                    liar_attestation: liar_att,
+                    corroborators: corroborators.as_ref().expect("corroborators built").clone(),
+                    digest: [0u8; 32],
+                };
+                r.digest = r.compute_digest();
+                Some(r)
+            } else {
+                None
+            };
+            self.record_blame(h, receipt);
+            erased.push(h);
+        }
+    }
+
+    fn bin_quorum(&mut self, holders: Vec<usize>) -> Rc<BinQuorum> {
         let key = holder_mask(&holders) ^ ((holders.len() as u64) << 56) ^ ((holders[0] as u64) << 48);
         if let Some(bq) = self.bin_cache.get(&key) {
             if bq.holders == holders {
                 return bq.clone();
             }
         }
-        let bq = std::rc::Rc::new(BinQuorum::new(&self.gf, self.committee.t, holders));
+        let bq = Rc::new(BinQuorum::new(&self.gf, self.committee.t, holders));
         self.bin_cache.insert(key, bq.clone());
         bq
     }
 
-    /// Robustly open packed bit words (plane 0 of the decoded `GF(2^k)` lanes).
-    fn open_bits(&mut self, kind: OpenKind, words: &BitWords) -> Vec<u64> {
-        if words.is_empty() {
+    /// Recover a single corrupted 64-lane packed word using at most `e` stack-allocated `GF(2^k)` BW solves
+    /// instead of 64, emit signed Merkle `SlashReceipt`s on first catch per `(holder, kind)`, and return
+    /// `(decoded_plane0_word, shrunk_bq)`.
+    #[cold]
+    #[allow(clippy::too_many_arguments)]
+    fn recover_bin_word(
+        &mut self,
+        kind: OpenKind,
+        parts: &[&BitWords],
+        total_len: usize,
+        global_vi: usize,
+        bq: &BinQuorum,
+        ys_word: &[u64],
+        initial_bad: u64,
+        erased: &mut Vec<usize>,
+    ) -> (u64, Rc<BinQuorum>) {
+        self.audit.values_corrected += 1;
+        self.audit.corrected_by_kind[kind as usize] += 1;
+        let k = self.gf.k as usize;
+        let t = self.committee.t;
+        let m = bq.holders.len();
+        let mut found_liars: Vec<(usize, u8, u64, u64)> = Vec::new();
+        let mut cur_bad = initial_bad;
+        let mut rest_ys = [0u64; MAX_HOLDERS * 8];
+        let mut lane_ys = [0u8; MAX_HOLDERS];
+
+        let build_leaves_for_holder = |h: usize, pos: usize| -> Vec<[u8; 32]> {
+            let mut leaves = Vec::with_capacity(total_len);
+            let mut pw = [0u64; 8];
+            let mut g_idx = 0usize;
+            for part in parts {
+                let plen = part.len();
+                for wj in 0..plen {
+                    if g_idx == global_vi {
+                        pw[..k].copy_from_slice(&ys_word[pos * k..(pos + 1) * k]);
+                    } else {
+                        for b in 0..k {
+                            pw[b] = part.plane(h, b)[wj];
+                        }
+                    }
+                    leaves.push(merkle_leaf_hash(g_idx as u64, &pw[..k]));
+                    g_idx += 1;
+                }
+            }
+            leaves
+        };
+
+        loop {
+            let lane = cur_bad.trailing_zeros();
+            for j in 0..m {
+                let mut elem = 0u8;
+                let base = j * k;
+                for b in 0..k {
+                    elem |= (((ys_word[base + b] >> lane) & 1) as u8) << b;
+                }
+                lane_ys[j] = elem;
+            }
+            let (poly, poly_len, liars, nliars) = gf_berlekamp_welch_stack(&self.gf, &bq.xs, &lane_ys[..m], t)
+                .expect("bit opening exceeded the committee's correction radius (configuration invariant broken)");
+            for &pos in &liars[..nliars] {
+                if !found_liars.iter().any(|l| l.0 == pos) {
+                    let expected = self.gf.poly_eval(&poly[..poly_len], bq.xs[pos]) as u64;
+                    found_liars.push((pos, lane as u8, lane_ys[pos] as u64, expected));
+                }
+            }
+            let rest_holders: Vec<usize> = bq
+                .holders
+                .iter()
+                .enumerate()
+                .filter_map(|(pos, &h)| (!found_liars.iter().any(|l| l.0 == pos)).then_some(h))
+                .collect();
+            let cand_bq = self.bin_quorum(rest_holders);
+            let mut rpos = 0usize;
+            for pos in 0..m {
+                if found_liars.iter().any(|l| l.0 == pos) {
+                    continue;
+                }
+                rest_ys[rpos * k..(rpos + 1) * k].copy_from_slice(&ys_word[pos * k..(pos + 1) * k]);
+                rpos += 1;
+            }
+            let next_bad = cand_bq.check_word_bad(&rest_ys[..rpos * k]);
+            if next_bad == 0 {
+                let value = cand_bq.reconstruct_word_p0(&rest_ys[..rpos * k]);
+                let any_receipt = found_liars.iter().any(|&(pos, _, _, _)| self.needs_receipt(bq.holders[pos], kind));
+                let corroborators = if any_receipt {
+                    let evicted_cnt = self.evicted.iter().filter(|&&v| v).count();
+                    let e_live = self.committee.e.saturating_sub(evicted_cnt);
+                    let need_corrs = self.committee.t + 1 + e_live;
+                    let mut corrs = Vec::with_capacity(need_corrs);
+                    for (pos, &h) in bq.holders.iter().enumerate() {
+                        if found_liars.iter().any(|l| l.0 == pos) {
+                            continue;
+                        }
+                        if corrs.len() >= need_corrs {
+                            break;
+                        }
+                        let leaves = build_leaves_for_holder(h, pos);
+                        corrs.push(self.sign_attestation(
+                            h,
+                            kind,
+                            0,
+                            k as u8,
+                            total_len,
+                            global_vi,
+                            ys_word[pos * k..(pos + 1) * k].to_vec(),
+                            leaves,
+                        ));
+                    }
+                    Some(corrs)
+                } else {
+                    None
+                };
+
+                for &(pos, bit_lane, sent, expected) in &found_liars {
+                    let h = bq.holders[pos];
+                    let receipt = if self.needs_receipt(h, kind) {
+                        let leaves = build_leaves_for_holder(h, pos);
+                        let liar_att = self.sign_attestation(
+                            h,
+                            kind,
+                            0,
+                            k as u8,
+                            total_len,
+                            global_vi,
+                            ys_word[pos * k..(pos + 1) * k].to_vec(),
+                            leaves,
+                        );
+                        let mut r = SlashReceipt {
+                            holder: h,
+                            kind,
+                            session_id: self.session_id,
+                            opening_seq: self.seq,
+                            value_index: global_vi as u64,
+                            field_modulus: 0,
+                            gf2_k: k as u8,
+                            bit_lane,
+                            batch_len: total_len as u64,
+                            sent,
+                            expected,
+                            liar_attestation: liar_att,
+                            corroborators: corroborators.as_ref().expect("corroborators built").clone(),
+                            digest: [0u8; 32],
+                        };
+                        r.digest = r.compute_digest();
+                        Some(r)
+                    } else {
+                        None
+                    };
+                    self.record_blame(h, receipt);
+                    erased.push(h);
+                }
+                return (value, cand_bq);
+            }
+            cur_bad = next_bad;
+        }
+    }
+
+    /// Robustly open a multi-part sequence of packed bit words as ONE logical batch without `BitWords::concat`.
+    fn open_bits_parts(&mut self, kind: OpenKind, parts: &[&BitWords]) -> Vec<u64> {
+        let total: usize = parts.iter().map(|p| p.len()).sum();
+        if total == 0 {
             return Vec::new();
         }
         let k = self.gf.k as usize;
         let mut bq = {
-            let holders = self.begin(words.len());
+            let holders = self.begin(total);
             self.bin_quorum(holders)
         };
-        let t = self.committee.t;
-        let any_liar = bq.holders.iter().any(|&h| self.liar[h]);
-        if bq.syndromes.is_empty() && !any_liar {
-            // Semi-honest quorum (m == t + 1, e_live == 0): bit-sliced Lagrange reconstruction of plane 0.
-            let mut acc = [0u64; 8];
-            return (0..words.len())
-                .map(|vi| {
-                    let w = words.word(vi);
-                    acc[..k].fill(0);
-                    for (j, &h) in bq.holders.iter().enumerate().take(t + 1) {
-                        cmul_xor(&bq.lambda[j], k, &w[h * k..(h + 1) * k], &mut acc[..k]);
-                    }
-                    acc[0]
-                })
-                .collect();
-        }
-        if !bq.syndromes.is_empty() {
+        if bq.num_checks > 0 {
             self.audit.checked_openings += 1;
         }
+        let mut any_liar = bq.holders.iter().any(|&h| self.liar[h]);
+        let mut out = vec![0u64; total];
+        let mut bad_tile = [0u64; BIN_TILE];
+
+        if bq.num_checks == 0 && !any_liar {
+            let mut g_off = 0usize;
+            for words in parts {
+                let plen = words.len();
+                let mut w0 = 0usize;
+                while w0 < plen {
+                    let tile_len = (plen - w0).min(BIN_TILE);
+                    bq.reconstruct_tile_p0(words, w0, tile_len, &mut out[g_off + w0..g_off + w0 + tile_len]);
+                    w0 += tile_len;
+                }
+                g_off += plen;
+            }
+            return out;
+        }
+
         let mut erased: Vec<usize> = Vec::new();
-        let mut out = Vec::with_capacity(words.len());
-        let mut ys: Vec<u64> = Vec::new();
-        let mut acc = [0u64; 8];
-        for vi in 0..words.len() {
-            let w = words.word(vi);
-            let m = bq.holders.len();
-            ys.clear();
-            for &h in &bq.holders {
-                let start = ys.len();
-                ys.extend_from_slice(&w[h * k..(h + 1) * k]);
-                if any_liar && self.lies(h, kind) {
-                    for j in 0..k {
-                        ys[start + j] ^= self.fault_rng.next_u64();
-                    }
-                    self.audit.lies_injected += 1;
-                    self.audit.lies_by_kind[kind as usize] += 1;
-                }
-            }
-            self.audit.erased_responses += erased.len() as u64;
-            let mut bad = 0u64;
-            for row in &bq.syndromes {
-                acc[..k].fill(0);
-                for j in 0..m {
-                    cmul_xor(&row[j], k, &ys[j * k..(j + 1) * k], &mut acc[..k]);
-                }
-                bad |= acc[..k].iter().fold(0, |a, &v| a | v);
-            }
-            acc[..k].fill(0);
-            for j in 0..=t {
-                cmul_xor(&bq.lambda[j], k, &ys[j * k..(j + 1) * k], &mut acc[..k]);
-            }
-            let mut value = acc[0];
-            if bad != 0 {
-                self.audit.values_corrected += 1;
-                self.audit.corrected_by_kind[kind as usize] += 1;
-                // First evidence per liar position: (lane value sent, lane value of the decoded polynomial).
-                let mut liars_all: Vec<(usize, u64, u64)> = Vec::new();
-                let mut lanes = bad;
-                while lanes != 0 {
-                    let lane = lanes.trailing_zeros();
-                    lanes &= lanes - 1;
-                    let lane_ys: Vec<u8> = (0..m)
-                        .map(|j| (0..k).fold(0u8, |a, b| a | ((((ys[j * k + b] >> lane) & 1) as u8) << b)))
-                        .collect();
-                    let (poly, liars) = gf_berlekamp_welch(&self.gf, &bq.xs, &lane_ys, t)
-                        .expect("bit opening exceeded the committee's correction radius (configuration invariant broken)");
-                    value = (value & !(1u64 << lane)) | (((poly[0] & 1) as u64) << lane);
-                    for pos in liars {
-                        if !liars_all.iter().any(|l| l.0 == pos) {
-                            let expected = self.gf.poly_eval(&poly, bq.xs[pos]) as u64;
-                            liars_all.push((pos, lane_ys[pos] as u64, expected));
+        let mut ys_word = [0u64; MAX_HOLDERS * 8];
+        let mut g_off = 0usize;
+        for words in parts {
+            let plen = words.len();
+            let mut w0 = 0usize;
+            while w0 < plen {
+                let tile_end = (w0 + BIN_TILE).min(plen);
+                let mut hit_word: Option<(usize, u32)> = None;
+                if any_liar {
+                    for w in w0..tile_end {
+                        let mut hit_mask = 0u32;
+                        for (pos, &h) in bq.holders.iter().enumerate() {
+                            if self.lies(h, kind) {
+                                hit_mask |= 1u32 << pos;
+                            }
+                        }
+                        if hit_mask != 0 {
+                            hit_word = Some((w, hit_mask));
+                            break;
                         }
                     }
                 }
-                for &(pos, sent, expected) in &liars_all {
-                    let h = bq.holders[pos];
-                    self.blame(h, kind, vi, sent, expected);
-                    erased.push(h);
+                let clean_end = hit_word.map_or(tile_end, |(w, _)| w);
+                if clean_end > w0 {
+                    let span = clean_end - w0;
+                    let prev_erased = erased.len();
+                    let any_bad = bq.check_tile(words, w0, span, &mut bad_tile);
+                    if any_bad == 0 {
+                        self.audit.erased_responses += (prev_erased * span) as u64;
+                        bq.reconstruct_tile_p0(words, w0, span, &mut out[g_off + w0..g_off + clean_end]);
+                        w0 = clean_end;
+                    } else {
+                        let rel = (0..span).find(|&i| bad_tile[i] != 0).unwrap();
+                        self.audit.erased_responses += (prev_erased * (rel + 1)) as u64;
+                        if rel > 0 {
+                            bq.reconstruct_tile_p0(words, w0, rel, &mut out[g_off + w0..g_off + w0 + rel]);
+                        }
+                        let vi = w0 + rel;
+                        let m = bq.holders.len();
+                        for (pos, &h) in bq.holders.iter().enumerate() {
+                            for b in 0..k {
+                                ys_word[pos * k + b] = words.plane(h, b)[vi];
+                            }
+                        }
+                        let cur_bq = bq.clone();
+                        let (val, next_bq) = self.recover_bin_word(
+                            kind,
+                            parts,
+                            total,
+                            g_off + vi,
+                            &cur_bq,
+                            &ys_word[..m * k],
+                            bad_tile[rel],
+                            &mut erased,
+                        );
+                        out[g_off + vi] = val;
+                        bq = next_bq;
+                        any_liar = bq.holders.iter().any(|&h| self.liar[h]);
+                        w0 = vi + 1;
+                        continue;
+                    }
                 }
-                let rest: Vec<usize> = bq.holders.iter().copied().filter(|h| !erased.contains(h)).collect();
-                bq = self.bin_quorum(rest);
+
+                if let Some((vi, hit_mask)) = hit_word {
+                    let m = bq.holders.len();
+                    for (pos, &h) in bq.holders.iter().enumerate() {
+                        let base = pos * k;
+                        for b in 0..k {
+                            ys_word[base + b] = words.plane(h, b)[vi];
+                        }
+                        if (hit_mask & (1u32 << pos)) != 0 {
+                            for b in 0..k {
+                                ys_word[base + b] ^= self.fault_rng.next_u64();
+                            }
+                            self.audit.lies_injected += 1;
+                            self.audit.lies_by_kind[kind as usize] += 1;
+                        }
+                    }
+                    self.audit.erased_responses += erased.len() as u64;
+                    let bad = bq.check_word_bad(&ys_word[..m * k]);
+                    if bad != 0 {
+                        let cur_bq = bq.clone();
+                        let (val, next_bq) = self.recover_bin_word(
+                            kind,
+                            parts,
+                            total,
+                            g_off + vi,
+                            &cur_bq,
+                            &ys_word[..m * k],
+                            bad,
+                            &mut erased,
+                        );
+                        out[g_off + vi] = val;
+                        bq = next_bq;
+                        any_liar = bq.holders.iter().any(|&h| self.liar[h]);
+                    } else {
+                        out[g_off + vi] = bq.reconstruct_word_p0(&ys_word[..m * k]);
+                    }
+                    w0 = vi + 1;
+                }
             }
-            out.push(value);
+            g_off += plen;
         }
         out
     }
 
-    /// Client-boundary reconstruction of a stored `M61` share (first `t + 1` non-dead holders).
+    /// Client-boundary reconstruction of a stored `M61` share. When `e > 0`, verifies consistency across
+    /// `t + 1 + 2 e` non-dead holders and recovers via Berlekamp-Welch if up to `e` stored lanes are corrupted.
     fn reconstruct_client(&self, s: &Sh) -> u64 {
-        let ys: Vec<u64> = self.client_holders.iter().map(|&h| s.s[h]).collect();
-        m61_dot(&self.client_lambda, &ys)
+        let t1 = self.committee.t + 1;
+        let m = self.client_holders.len();
+        let mut ys = [0u64; MAX_HOLDERS];
+        for j in 0..m {
+            ys[j] = s.s[self.client_holders[j]];
+        }
+        if !self.client_check_rows.is_empty() {
+            for (r, row) in self.client_check_rows.iter().enumerate() {
+                let mut acc = 0u128;
+                for j in 0..t1 {
+                    acc = acc.wrapping_add((row[j] as u128).wrapping_mul(ys[j] as u128));
+                }
+                if fast_m61_reduce128(acc) != ys[t1 + r] {
+                    let res = berlekamp_welch_decode_mod(&self.client_xs, &ys[..m], self.committee.t, M61)
+                        .expect("client M61 reconstruction exceeded correction radius");
+                    return res.poly[0];
+                }
+            }
+        }
+        let mut acc = 0u128;
+        for j in 0..t1 {
+            acc = acc.wrapping_add((self.client_lambda[j] as u128).wrapping_mul(ys[j] as u128));
+        }
+        fast_m61_reduce128(acc)
+    }
+
+    /// Client-boundary reconstruction of a stored `F_q` share, Byzantine-robust up to `e` corrupted lanes.
+    fn reconstruct_client_mod_q(&self, s: &ShQ, q: u64) -> u64 {
+        let t1 = self.committee.t + 1;
+        let m = self.client_holders.len();
+        let ys: Vec<u64> = self.client_holders.iter().map(|&h| s.lane(h) % q).collect();
+        let xs = &self.client_xs;
+        if m > t1 {
+            let base_xs = &xs[..t1];
+            let base_ys = &ys[..t1];
+            let bary = barycentric_weights_mod(base_xs, q);
+            for j in t1..m {
+                if barycentric_eval_mod(base_xs, base_ys, &bary, xs[j], q) != ys[j] {
+                    let res = berlekamp_welch_decode_mod(xs, &ys, self.committee.t, q)
+                        .expect("client F_q reconstruction exceeded correction radius");
+                    return res.poly[0];
+                }
+            }
+        }
+        mod_dot(&lagrange_at_zero(&xs[..t1], q), &ys[..t1], q)
     }
 }
 
@@ -1383,9 +2732,23 @@ impl OpenEngine {
 // Offline dealer (input-independent correlated randomness, Shamir-dealt to all N holders)
 // =========================================================================================================
 
-/// Opaque handle referencing an input-independent offline matrix pad stored strictly inside `OfflineDealer`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct OfflinePadId(usize);
+/// RAII lease releasing an offline matrix pad slot when the last [`MaskedMatrix`] referencing it drops.
+struct PadLease {
+    id: usize,
+    freed: Rc<RefCell<Vec<usize>>>,
+}
+
+impl fmt::Debug for PadLease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PadLease({})", self.id)
+    }
+}
+
+impl Drop for PadLease {
+    fn drop(&mut self) {
+        self.freed.borrow_mut().push(self.id);
+    }
+}
 
 struct OfflineMatrixPad {
     cols: usize,
@@ -1405,114 +2768,210 @@ struct OfflineDealer {
     n: usize,
     t: usize,
     gf: Gf2k,
-    /// `alpha_h^(j + 1)` over `M61`, `[h][j]`.
-    alpha_pows: Vec<Vec<u64>>,
-    /// Bit-sliced multipliers by `alpha_h^(j + 1)` over `GF(2^k)`, `[h][j]`.
-    alpha_pow_cols: Vec<Vec<[u8; 8]>>,
-    matrix_pads: Vec<OfflineMatrixPad>,
+    /// Flat `alpha_h^(j + 1)` over `M61`, indexed `h * t + j`.
+    alpha_pows: Vec<u64>,
+    /// Sparse dealing schedule over `GF(2^k)`: `deal_sched[h * k + b]` lists all `c_idx = j * k + p` (`j < t`,
+    /// `p < k`) where bit `b` of `alpha_h^(j + 1) * x^p` is `1`.
+    deal_sched: Vec<Vec<u16>>,
+    /// Reusable tile coefficient buffer (`t * k * BIN_TILE` words) zeroized on drop.
+    deal_coeffs: Vec<u64>,
+    matrix_pads: Vec<Option<OfflineMatrixPad>>,
+    free_pad_ids: Vec<usize>,
+    freed_queue: Rc<RefCell<Vec<usize>>>,
+}
+
+impl Drop for OfflineDealer {
+    fn drop(&mut self) {
+        self.deal_coeffs.zeroize();
+    }
 }
 
 impl OfflineDealer {
     fn new(rng: DetRng, c: &Committee) -> Self {
         let gf = Gf2k::for_holders(c.n);
-        let alpha_pows = (0..c.n)
-            .map(|h| {
-                let a = (h + 1) as u64;
-                let mut p = a;
-                (0..c.t)
-                    .map(|_| {
-                        let v = p;
-                        p = mul61(p, a);
-                        v
-                    })
-                    .collect()
-            })
-            .collect();
-        let alpha_pow_cols = (0..c.n)
-            .map(|h| (1..=c.t).map(|j| gf.cols(gf.pow((h + 1) as u8, j as u32))).collect())
-            .collect();
-        Self { rng, n: c.n, t: c.t, gf, alpha_pows, alpha_pow_cols, matrix_pads: Vec::new() }
+        let k = gf.k as usize;
+        let mut alpha_pows = Vec::with_capacity(c.n * c.t);
+        for h in 0..c.n {
+            let a = (h + 1) as u64;
+            let mut p = a;
+            for _ in 0..c.t {
+                alpha_pows.push(p);
+                p = fast_m61_mul(p, a);
+            }
+        }
+        let mut deal_sched = Vec::with_capacity(c.n * k);
+        for h in 0..c.n {
+            let pow_cols: Vec<[u8; 8]> =
+                (1..=c.t).map(|j| gf.cols(gf.pow((h + 1) as u8, j as u32))).collect();
+            for b in 0..k {
+                let mut srcs = Vec::new();
+                for j in 0..c.t {
+                    for p in 0..k {
+                        if ((pow_cols[j][p] >> b) & 1) != 0 {
+                            srcs.push((j * k + p) as u16);
+                        }
+                    }
+                }
+                deal_sched.push(srcs);
+            }
+        }
+        Self {
+            rng,
+            n: c.n,
+            t: c.t,
+            gf,
+            alpha_pows,
+            deal_sched,
+            deal_coeffs: vec![0u64; c.t * k * BIN_TILE],
+            matrix_pads: Vec::new(),
+            free_pad_ids: Vec::new(),
+            freed_queue: Rc::new(RefCell::new(Vec::new())),
+        }
     }
 
-    /// Degree-`t` Shamir sharing of `v` over `M61` with coefficients from `rng`, written to `lanes[..N]`.
-    #[inline]
-    fn share_into(rng: &mut DetRng, alpha_pows: &[Vec<u64>], t: usize, v: u64, lanes: &mut [u64]) {
+    fn reclaim_dropped_pads(&mut self) {
+        let mut q = self.freed_queue.borrow_mut();
+        for id in q.drain(..) {
+            if self.matrix_pads[id].take().is_some() {
+                self.free_pad_ids.push(id);
+            }
+        }
+    }
+
+    fn live_matrix_pad_count(&mut self) -> usize {
+        self.reclaim_dropped_pads();
+        self.matrix_pads.iter().filter(|slot| slot.is_some()).count()
+    }
+
+    /// Degree-`t` Shamir sharing of `v` over `M61` with coefficients from `rng`, written to `lanes[..n]`.
+    #[inline(always)]
+    fn share_into(rng: &mut DetRng, alpha_pows: &[u64], n: usize, t: usize, v: u64, lanes: &mut [u64]) {
         debug_assert!(v < M61);
+        if t == 1 {
+            let mut c = rng.m61();
+            let mut acc = v;
+            for lane in lanes.iter_mut().take(n) {
+                acc = fast_m61_add(acc, c);
+                *lane = acc;
+            }
+            c.zeroize();
+            return;
+        }
         let mut coeffs = [0u64; MAX_HOLDERS];
-        let coeffs = &mut coeffs[..t];
-        for c in coeffs.iter_mut() {
+        for c in coeffs[..t].iter_mut() {
             *c = rng.m61();
         }
-        for (lane, pows) in lanes.iter_mut().zip(alpha_pows) {
-            // t <= 31 products of two < 2^61 values plus v stay below 2^127.
-            let acc = coeffs.iter().zip(pows).fold(v as u128, |acc, (&c, &p)| acc + c as u128 * p as u128);
-            *lane = m61_reduce128(acc);
+        for h in 0..n {
+            let pows = &alpha_pows[h.wrapping_mul(t)..h.wrapping_mul(t).wrapping_add(t)];
+            let mut acc = v as u128;
+            for j in 0..t {
+                acc = acc.wrapping_add((coeffs[j] as u128).wrapping_mul(pows[j] as u128));
+            }
+            lanes[h] = fast_m61_reduce128(acc);
         }
-        coeffs.zeroize();
+        coeffs[..t].zeroize();
     }
 
-    #[inline]
-    fn share_with(rng: &mut DetRng, alpha_pows: &[Vec<u64>], t: usize, v: u64) -> Sh {
-        let mut s = Sh { n: alpha_pows.len() as u8, s: [0u64; MAX_HOLDERS] };
-        Self::share_into(rng, alpha_pows, t, v, &mut s.s);
+    #[inline(always)]
+    fn share_with(rng: &mut DetRng, alpha_pows: &[u64], n: usize, t: usize, v: u64) -> Sh {
+        let mut s = Sh { n: n as u8, s: [0u64; MAX_HOLDERS] };
+        Self::share_into(rng, alpha_pows, n, t, v, &mut s.s);
         s
     }
 
     #[inline(always)]
     fn deal_u64(&mut self, v: u64) -> Sh {
-        Self::share_with(&mut self.rng, &self.alpha_pows, self.t, v)
+        Self::share_with(&mut self.rng, &self.alpha_pows, self.n, self.t, v)
     }
 
     #[inline(always)]
     fn deal_into(&mut self, v: u64, lanes: &mut [u64]) {
-        Self::share_into(&mut self.rng, &self.alpha_pows, self.t, v, lanes)
+        Self::share_into(&mut self.rng, &self.alpha_pows, self.n, self.t, v, lanes)
     }
 
     /// Degree-`t` Shamir sharing of `v mod q` over `F_q` (coefficients rejection-sampled uniform in `[0, q)`).
     fn deal_mod_q(&mut self, v: u64, q: u64) -> ShQ {
-        let coeffs: Vec<u64> = (0..self.t).map(|_| self.rng.below(q)).collect();
+        let mut coeffs = [0u64; MAX_HOLDERS];
+        for c in coeffs[..self.t].iter_mut() {
+            *c = self.rng.below(q);
+        }
         let v = v % q;
-        let lanes: Vec<u64> = (0..self.n)
-            .map(|h| {
-                let x = (h + 1) as u64 % q;
-                let hi = coeffs.iter().rev().fold(0u64, |acc, &c| mod_mul(mod_add(acc, c, q), x, q));
-                mod_add(hi, v, q)
-            })
-            .collect();
-        ShQ::from_lanes(&lanes)
+        let mut lanes = [0u64; MAX_HOLDERS];
+        for h in 0..self.n {
+            let x = (h + 1) as u64 % q;
+            let mut hi = 0u64;
+            for j in (0..self.t).rev() {
+                hi = mod_mul(mod_add(hi, coeffs[j], q), x, q);
+            }
+            lanes[h] = mod_add(hi, v, q);
+        }
+        coeffs[..self.t].zeroize();
+        ShQ::from_lanes(&lanes[..self.n])
     }
 
-    /// Degree-`t` `GF(2^k)` sharings of packed words `vs` (plane 0) in bit-sliced form.
-    fn deal_bits(&mut self, vs: &[u64]) -> BitWords {
+    /// Degree-`t` `GF(2^k)` sharings of packed words `vs` written into `out`, reusing `out`'s allocation.
+    fn deal_bits_into(&mut self, vs: &[u64], out: &mut BitWords) {
+        let words = vs.len();
         let k = self.gf.k as usize;
-        let stride = self.n * k;
-        let mut out = BitWords::zeros(stride, k, vs.len());
-        let mut coeffs = vec![0u64; self.t * k];
-        for (word, &v) in out.p.chunks_exact_mut(stride).zip(vs) {
-            for c in coeffs.iter_mut() {
-                *c = self.rng.next_u64();
-            }
-            for h in 0..self.n {
-                let sh = &mut word[h * k..(h + 1) * k];
-                sh[0] = v;
-                for j in 0..self.t {
-                    cmul_xor(&self.alpha_pow_cols[h][j], k, &coeffs[j * k..(j + 1) * k], sh);
+        let n = self.n;
+        out.reset_shape(n, k, words);
+        if words == 0 {
+            return;
+        }
+        let tk = self.t * k;
+        let mut acc = [0u64; BIN_TILE];
+        let mut w0 = 0usize;
+        let max_tile = words.min(BIN_TILE);
+        while w0 < words {
+            let tile_len = (words - w0).min(BIN_TILE);
+            let w1 = w0 + tile_len;
+            let cbuf = &mut self.deal_coeffs[..tk * tile_len];
+            self.rng.fill_u64s(cbuf);
+            for h in 0..n {
+                for b in 0..k {
+                    if b == 0 {
+                        acc[..tile_len].copy_from_slice(&vs[w0..w1]);
+                    } else {
+                        acc[..tile_len].fill(0);
+                    }
+                    for &c_idx in &self.deal_sched[h * k + b] {
+                        let base = (c_idx as usize).wrapping_mul(tile_len);
+                        let src = &cbuf[base..base.wrapping_add(tile_len)];
+                        for w in 0..tile_len {
+                            acc[w] ^= src[w];
+                        }
+                    }
+                    out.plane_mut(h, b)[w0..w1].copy_from_slice(&acc[..tile_len]);
                 }
             }
+            w0 = w1;
         }
-        coeffs.zeroize();
+        self.deal_coeffs[..tk * max_tile].zeroize();
+    }
+
+    /// Degree-`t` `GF(2^k)` sharings of packed words `vs` (plane 0) in bit-sliced SoA form.
+    fn deal_bits(&mut self, vs: &[u64]) -> BitWords {
+        let mut out = BitWords::empty();
+        self.deal_bits_into(vs, &mut out);
         out
     }
 
-    /// `count` packed binary Beaver triples `(a, b, a & b)` over 64 lanes.
-    fn deal_and_triples(&mut self, count: usize) -> (BitWords, BitWords, BitWords) {
-        let a: Vec<u64> = (0..count).map(|_| self.rng.next_u64()).collect();
-        let b: Vec<u64> = (0..count).map(|_| self.rng.next_u64()).collect();
+    /// Deal `count` packed binary Beaver triples `(a, b, a & b)` into reusable `BitWords` scratch buffers.
+    fn deal_and_triples_into(&mut self, count: usize, out_a: &mut BitWords, out_b: &mut BitWords, out_c: &mut BitWords) {
+        let mut a = vec![0u64; count];
+        let mut b = vec![0u64; count];
+        self.rng.fill_u64s(&mut a);
+        self.rng.fill_u64s(&mut b);
         let c: Vec<u64> = a.iter().zip(&b).map(|(&x, &y)| x & y).collect();
-        (self.deal_bits(&a), self.deal_bits(&b), self.deal_bits(&c))
+        self.deal_bits_into(&a, out_a);
+        self.deal_bits_into(&b, out_b);
+        self.deal_bits_into(&c, out_c);
+        a.zeroize();
+        b.zeroize();
     }
 
-    fn register_matrix_pad(&mut self, rows: usize, cols: usize) -> (OfflinePadId, Vec<Sh>) {
+    fn register_matrix_pad(&mut self, rows: usize, cols: usize) -> (Rc<PadLease>, Vec<Sh>) {
+        self.reclaim_dropped_pads();
         let len = rows * cols;
         let mut pad = Vec::with_capacity(len);
         let mut shares = Vec::with_capacity(len);
@@ -1521,28 +2980,75 @@ impl OfflineDealer {
             pad.push(r);
             shares.push(self.deal_u64(r));
         }
-        let id = OfflinePadId(self.matrix_pads.len());
-        self.matrix_pads.push(OfflineMatrixPad { cols, pad });
-        (id, shares)
+        let id = if let Some(free_id) = self.free_pad_ids.pop() {
+            self.matrix_pads[free_id] = Some(OfflineMatrixPad { cols, pad });
+            free_id
+        } else {
+            let id = self.matrix_pads.len();
+            self.matrix_pads.push(Some(OfflineMatrixPad { cols, pad }));
+            id
+        };
+        let lease = Rc::new(PadLease { id, freed: self.freed_queue.clone() });
+        (lease, shares)
     }
 
     fn deal_matrix_pad_product(&mut self, a: &MaskedMatrix, b: &MaskedMatrix) -> Vec<Sh> {
         let (m, k, n) = (a.rows, a.cols, b.cols);
-        let pa = &self.matrix_pads[a.pad_id.0];
-        let pb = &self.matrix_pads[b.pad_id.0];
-        let mut c_vals = Vec::with_capacity(m * n);
-        for i in 0..m {
-            for j in 0..n {
-                let mut c_pad = 0u64;
+        let pa = self.matrix_pads[a.pad_lease.id].as_ref().expect("live pad A");
+        let pb = self.matrix_pads[b.pad_lease.id].as_ref().expect("live pad B");
+        let mut c_vals = vec![0u64; m * n];
+        if !b.transposed {
+            // Cache-friendly i-p-j streaming over contiguous rows of pb.
+            let mut row_acc = vec![0u128; n];
+            for i in 0..m {
+                row_acc.fill(0);
                 for p in 0..k {
-                    let ra = if a.transposed { pa.pad[p * pa.cols + i] } else { pa.pad[i * pa.cols + p] };
-                    let rb = if b.transposed { pb.pad[j * pb.cols + p] } else { pb.pad[p * pb.cols + j] };
-                    c_pad = add61(c_pad, mul61(ra, rb));
+                    let ra = if a.transposed { pa.pad[p * pa.cols + i] } else { pa.pad[i * pa.cols + p] } as u128;
+                    let pb_row = &pb.pad[p * pb.cols..p * pb.cols + n];
+                    for j in 0..n {
+                        row_acc[j] = row_acc[j].wrapping_add(ra.wrapping_mul(pb_row[j] as u128));
+                    }
+                    if (p & 31) == 31 {
+                        for acc in &mut row_acc {
+                            *acc = fast_m61_reduce128(*acc) as u128;
+                        }
+                    }
                 }
-                c_vals.push(c_pad);
+                let dst = &mut c_vals[i * n..(i + 1) * n];
+                for j in 0..n {
+                    dst[j] = fast_m61_reduce128(row_acc[j]);
+                }
+            }
+        } else {
+            // b is transposed: pb row j is contiguous in p!
+            for i in 0..m {
+                for j in 0..n {
+                    let pb_row = &pb.pad[j * pb.cols..j * pb.cols + k];
+                    let mut acc = 0u128;
+                    if !a.transposed {
+                        let pa_row = &pa.pad[i * pa.cols..i * pa.cols + k];
+                        for p in 0..k {
+                            acc = acc.wrapping_add((pa_row[p] as u128).wrapping_mul(pb_row[p] as u128));
+                            if (p & 31) == 31 {
+                                acc = fast_m61_reduce128(acc) as u128;
+                            }
+                        }
+                    } else {
+                        for p in 0..k {
+                            let ra = pa.pad[p * pa.cols + i] as u128;
+                            acc = acc.wrapping_add(ra.wrapping_mul(pb_row[p] as u128));
+                            if (p & 31) == 31 {
+                                acc = fast_m61_reduce128(acc) as u128;
+                            }
+                        }
+                    }
+                    c_vals[i * n + j] = fast_m61_reduce128(acc);
+                }
             }
         }
-        c_vals.into_iter().map(|v| self.deal_u64(v)).collect()
+        let out: Vec<Sh> = c_vals.iter().map(|&v| self.deal_u64(v)).collect();
+        c_vals.zeroize();
+        out
     }
 
     /// A `FountainRng` keyed from this dealer's stream (for packed-Shamir dealing helpers in `share-fountain`).
@@ -1559,8 +3065,9 @@ impl OfflineDealer {
 ///
 /// Masking `M` once opens **only** the uniformly masked `opened = M - R_M (mod M61)` so every
 /// subsequent left/right multiplication reuses `opened` without re-transmitting `M`.
-/// Online structs NEVER store cleartext `R_M`: only an opaque [`OfflinePadId`] into the isolated
-/// offline preprocessing dealer is retained so correlated `[R_A * R_B]` shares can be dealt on demand.
+/// Online structs NEVER store cleartext `R_M`: only an opaque RAII [`PadLease`] into the isolated
+/// offline preprocessing dealer is retained so correlated `[R_A * R_B]` shares can be dealt on demand
+/// and the cleartext pad is automatically reclaimed and zeroized when the last handle drops.
 #[derive(Clone, Debug)]
 pub struct MaskedMatrix {
     pub rows: usize,
@@ -1569,7 +3076,7 @@ pub struct MaskedMatrix {
     pub mask_share: Vec<Sh>,
     /// Publicly opened difference `Delta_M = M - R_M mod M61` (information-theoretically uniform).
     pub opened: Vec<u64>,
-    pad_id: OfflinePadId,
+    pad_lease: Rc<PadLease>,
     transposed: bool,
 }
 
@@ -1589,7 +3096,7 @@ impl MaskedMatrix {
             cols: self.rows,
             mask_share,
             opened,
-            pad_id: self.pad_id,
+            pad_lease: self.pad_lease.clone(),
             transposed: !self.transposed,
         }
     }
@@ -1643,12 +3150,45 @@ impl MpcStats {
 
 /// `(t, N, e)` Shamir `M61` evaluator with cryptographic BLAKE3-256 CSPRNGs, an isolated offline preprocessing
 /// dealer, a grief-repellent opening engine, and zero cleartext secret openings.
+/// Reusable scratch `BitWords` buffers kept inside `MpcCtx` to avoid repeated kernel `mmap`/page-fault
+/// churn across Kogge-Stone levels and large-batch binary ANDs.
+struct BitScratch {
+    a0: BitWords,
+    b0: BitWords,
+    c0: BitWords,
+    a1: BitWords,
+    b1: BitWords,
+    c1: BitWords,
+    mx0: BitWords,
+    my0: BitWords,
+    mx1: BitWords,
+    my1: BitWords,
+}
+
+impl BitScratch {
+    fn new() -> Self {
+        Self {
+            a0: BitWords::empty(),
+            b0: BitWords::empty(),
+            c0: BitWords::empty(),
+            a1: BitWords::empty(),
+            b1: BitWords::empty(),
+            c1: BitWords::empty(),
+            mx0: BitWords::empty(),
+            my0: BitWords::empty(),
+            mx1: BitWords::empty(),
+            my1: BitWords::empty(),
+        }
+    }
+}
+
 pub struct MpcCtx {
     /// Client/caller CSPRNG stream (client input sharing; independent of the dealer and the engine).
     pub rng: DetRng,
     /// Isolated offline preprocessing dealer.
     offline: OfflineDealer,
     engine: OpenEngine,
+    scratch: BitScratch,
     pub frac: u32,
     pub stats: MpcStats,
     /// Oblivious secret-shared overflow counter: incremented by `[x'_59 | x'_60]` inside EVERY
@@ -1684,11 +3224,12 @@ impl MpcCtx {
         let client_rng = master.derive_substream(b"bonsai-lora/mpc/client/v2");
         let offline_rng = master.derive_substream(b"bonsai-lora/mpc/offline-dealer/v2");
         let verifier_rng = master.derive_substream(b"bonsai-lora/mpc/scrape-verifier/v2");
+        let keys_rng = master.derive_substream(b"bonsai-lora/mpc/holder-keys/v1");
         let mut fault_rng = DetRng::new(faults.seed);
         fault_rng = fault_rng.derive_substream(b"bonsai-lora/mpc/fault-sim/v2");
         let offline = OfflineDealer::new(offline_rng, &committee);
-        let engine = OpenEngine::new(committee, faults, fault_rng, verifier_rng);
-        let mut ctx = Self { rng: client_rng, offline, engine, frac, stats: MpcStats::default(), overflow_count_sh: Sh::default() };
+        let engine = OpenEngine::new(committee, faults, fault_rng, verifier_rng, keys_rng);
+        let mut ctx = Self { rng: client_rng, offline, engine, scratch: BitScratch::new(), frac, stats: MpcStats::default(), overflow_count_sh: Sh::default() };
         ctx.overflow_count_sh = ctx.share_int(0);
         Ok(ctx)
     }
@@ -1701,6 +3242,21 @@ impl MpcCtx {
     /// Number of holders `N`.
     pub fn holders(&self) -> usize {
         self.engine.committee.n
+    }
+
+    /// Session identifier bound into every signed [`SlashReceipt`].
+    pub fn session_id(&self) -> &[u8; 32] {
+        &self.engine.session_id
+    }
+
+    /// Ed25519 verifying keys of all `N` committee holders for third-party [`SlashReceipt::verify`].
+    pub fn holder_verifying_keys(&self) -> &[[u8; 32]] {
+        &self.engine.holder_pks
+    }
+
+    /// Number of currently live offline matrix pads retained inside `OfflineDealer` (reclaims dropped leases first).
+    pub fn live_matrix_pad_count(&mut self) -> usize {
+        self.offline.live_matrix_pad_count()
     }
 
     /// Byzantine / straggler accounting of every opening so far.
@@ -1716,7 +3272,7 @@ impl MpcCtx {
     /// Shamir-share an exact signed integer (client input sharing).
     #[inline]
     pub fn share_int(&mut self, v: i128) -> Sh {
-        OfflineDealer::share_with(&mut self.rng, &self.offline.alpha_pows, self.offline.t, to_m61(v))
+        OfflineDealer::share_with(&mut self.rng, &self.offline.alpha_pows, self.offline.n, self.offline.t, to_m61(v))
     }
 
     /// Share a real scalar quantized at `2^frac`.
@@ -1728,23 +3284,27 @@ impl MpcCtx {
 
     /// Client-side Shamir sharing of `v mod q` over `F_q` (prime `q`).
     pub fn share_mod_q(&mut self, v: u64, q: u64) -> ShQ {
-        let coeffs: Vec<u64> = (0..self.offline.t).map(|_| self.rng.below(q)).collect();
-        let lanes: Vec<u64> = (0..self.holders())
-            .map(|h| {
-                let x = (h + 1) as u64 % q;
-                let hi = coeffs.iter().rev().fold(0u64, |acc, &c| mod_mul(mod_add(acc, c, q), x, q));
-                mod_add(hi, v % q, q)
-            })
-            .collect();
-        ShQ::from_lanes(&lanes)
+        let mut coeffs = [0u64; MAX_HOLDERS];
+        for c in coeffs[..self.offline.t].iter_mut() {
+            *c = self.rng.below(q);
+        }
+        let v = v % q;
+        let mut lanes = [0u64; MAX_HOLDERS];
+        for h in 0..self.holders() {
+            let x = (h + 1) as u64 % q;
+            let mut hi = 0u64;
+            for j in (0..self.offline.t).rev() {
+                hi = mod_mul(mod_add(hi, coeffs[j], q), x, q);
+            }
+            lanes[h] = mod_add(hi, v, q);
+        }
+        coeffs[..self.offline.t].zeroize();
+        ShQ::from_lanes(&lanes[..self.holders()])
     }
 
-    /// Client-boundary reconstruction of a `F_q` share (first `t + 1` non-dead holders).
+    /// Client-boundary reconstruction of an `F_q` share (Byzantine-robust up to `e` corrupted lanes when `e > 0`).
     pub fn open_mod_q_client(&self, s: &ShQ, q: u64) -> u64 {
-        let hs = &self.engine.client_holders;
-        let xs: Vec<u64> = hs.iter().map(|&h| (h + 1) as u64).collect();
-        let ys: Vec<u64> = hs.iter().map(|&h| s.lane(h) % q).collect();
-        mod_dot(&lagrange_at_zero(&xs, q), &ys, q)
+        self.engine.reconstruct_client_mod_q(s, q)
     }
 
     /// Client-boundary reconstruction of a canonical `M61` field element (NEVER called on secrets inside MPC protocols!).
@@ -1779,34 +3339,58 @@ impl MpcCtx {
 
     #[inline(always)]
     pub fn add(a: Sh, b: Sh) -> Sh {
-        Sh::zip(a, b, add61)
+        Sh::zip(a, b, fast_m61_add)
     }
 
     #[inline(always)]
     pub fn sub(a: Sh, b: Sh) -> Sh {
-        Sh::zip(a, b, sub61)
+        Sh::zip(a, b, fast_m61_sub)
     }
 
     #[inline(always)]
     pub fn neg(a: Sh) -> Sh {
-        Sh::map(a, |v| sub61(0, v))
+        Sh::map(a, |v| fast_m61_sub(0, v))
     }
 
     #[inline(always)]
     pub fn mul_pub(a: Sh, c: u64) -> Sh {
-        Sh::map(a, |v| mul61(v, c))
+        Sh::map(a, |v| fast_m61_mul(v, c))
     }
 
     /// Add a public constant (the constant polynomial: every holder lane).
     #[inline(always)]
     pub fn add_pub(a: Sh, c: u64) -> Sh {
-        Sh::map(a, |v| add61(v, c))
+        Sh::map(a, |v| fast_m61_add(v, c))
     }
 
     /// Share of a public constant `c` (zero communication).
     #[inline(always)]
     pub fn pub_const(c: u64) -> Sh {
         Sh::public(c)
+    }
+
+    /// Fast active-lane sum of a slice of shares (avoids repeated 264-byte copies).
+    #[inline]
+    pub(crate) fn sum_slice(xs: &[Sh], nh: usize) -> Sh {
+        if xs.is_empty() {
+            return Sh::public(0);
+        }
+        let mut acc = [0u128; MAX_HOLDERS];
+        for (i, x) in xs.iter().enumerate() {
+            for h in 0..nh {
+                acc[h] = acc[h].wrapping_add(x.s[h] as u128);
+            }
+            if (i & 65535) == 65535 {
+                for h in 0..nh {
+                    acc[h] = fast_m61_reduce128(acc[h]) as u128;
+                }
+            }
+        }
+        let mut s = [0u64; MAX_HOLDERS];
+        for h in 0..nh {
+            s[h] = fast_m61_reduce128(acc[h]);
+        }
+        Sh { n: nh as u8, s }
     }
 
     // -----------------------------------------------------------------------------------------------------
@@ -1827,7 +3411,6 @@ impl MpcCtx {
             return Vec::new();
         }
         let (n, nh) = (x.len(), self.holders());
-        // Flat lane buffers: triples `[i][a | b | c][h]`, masked `[2 i + {0: d, 1: e}][h]`.
         let mut abc = vec![0u64; 3 * n * nh];
         let mut masked = vec![0u64; 2 * n * nh];
         for i in 0..n {
@@ -1836,27 +3419,95 @@ impl MpcCtx {
             let t = &mut abc[3 * i * nh..3 * (i + 1) * nh];
             self.offline.deal_into(ra, &mut t[..nh]);
             self.offline.deal_into(rb, &mut t[nh..2 * nh]);
-            self.offline.deal_into(mul61(ra, rb), &mut t[2 * nh..]);
+            self.offline.deal_into(fast_m61_mul(ra, rb), &mut t[2 * nh..]);
             let m = &mut masked[2 * i * nh..2 * (i + 1) * nh];
+            let xi = &x[i].s;
+            let yi = &y[i].s;
             for h in 0..nh {
-                m[h] = sub61(x[i].s[h], t[h]);
-                m[nh + h] = sub61(y[i].s[h], t[nh + h]);
+                m[h] = fast_m61_sub(xi[h], t[h]);
+                m[nh + h] = fast_m61_sub(yi[h], t[nh + h]);
             }
         }
         let opened = self.engine.open_prime(OpenKind::Beaver, M61, 2 * n, |v, h| masked[v * nh + h]);
-        let out = (0..n)
-            .map(|i| {
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let (d, e) = (opened[2 * i], opened[2 * i + 1]);
+            let de = fast_m61_mul(d, e);
+            let t = &abc[3 * i * nh..3 * (i + 1) * nh];
+            let mut z = Sh { n: nh as u8, s: [0u64; MAX_HOLDERS] };
+            for h in 0..nh {
+                let acc = (t[2 * nh + h] as u128)
+                    .wrapping_add((t[nh + h] as u128).wrapping_mul(d as u128))
+                    .wrapping_add((t[h] as u128).wrapping_mul(e as u128));
+                z.s[h] = fast_m61_add(fast_m61_reduce128(acc), de);
+            }
+            out.push(z);
+        }
+        self.stats.beaver_mults += n as u64;
+        self.stats.rounds += 1;
+        self.stats.comm_bytes_per_party += 16 * n as u64;
+        out
+    }
+
+    /// Batched Beaver inner products `out[g] = sum_{k=0..group_size} x[g*group_size + k] * y[g*group_size + k]`
+    /// in ONE round without materializing `n_groups * group_size` intermediate [`Sh`] outputs.
+    fn mul_raw_dot_groups(&mut self, x: &[Sh], y: &[Sh], group_size: usize) -> Vec<Sh> {
+        assert_eq!(x.len(), y.len());
+        assert!(group_size > 0 && x.len() % group_size == 0);
+        let n = x.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let ng = n / group_size;
+        let nh = self.holders();
+        let mut abc = vec![0u64; 3 * n * nh];
+        let mut masked = vec![0u64; 2 * n * nh];
+        for i in 0..n {
+            let ra = self.offline.rng.m61();
+            let rb = self.offline.rng.m61();
+            let t = &mut abc[3 * i * nh..3 * (i + 1) * nh];
+            self.offline.deal_into(ra, &mut t[..nh]);
+            self.offline.deal_into(rb, &mut t[nh..2 * nh]);
+            self.offline.deal_into(fast_m61_mul(ra, rb), &mut t[2 * nh..]);
+            let m = &mut masked[2 * i * nh..2 * (i + 1) * nh];
+            let xi = &x[i].s;
+            let yi = &y[i].s;
+            for h in 0..nh {
+                m[h] = fast_m61_sub(xi[h], t[h]);
+                m[nh + h] = fast_m61_sub(yi[h], t[nh + h]);
+            }
+        }
+        let opened = self.engine.open_prime(OpenKind::Beaver, M61, 2 * n, |v, h| masked[v * nh + h]);
+        drop(masked);
+        let mut out = Vec::with_capacity(ng);
+        let mut acc_lanes = [0u128; MAX_HOLDERS];
+        for g in 0..ng {
+            acc_lanes[..nh].fill(0);
+            let mut de_sum = 0u64;
+            let base = g * group_size;
+            for k in 0..group_size {
+                let i = base + k;
                 let (d, e) = (opened[2 * i], opened[2 * i + 1]);
-                let de = mul61(d, e);
+                de_sum = fast_m61_add(de_sum, fast_m61_mul(d, e));
                 let t = &abc[3 * i * nh..3 * (i + 1) * nh];
-                let mut z = Sh { n: nh as u8, s: [0u64; MAX_HOLDERS] };
                 for h in 0..nh {
-                    let acc = t[2 * nh + h] as u128 + t[nh + h] as u128 * d as u128 + t[h] as u128 * e as u128;
-                    z.s[h] = add61(m61_reduce128(acc), de);
+                    acc_lanes[h] = acc_lanes[h]
+                        .wrapping_add(t[2 * nh + h] as u128)
+                        .wrapping_add((t[nh + h] as u128).wrapping_mul(d as u128))
+                        .wrapping_add((t[h] as u128).wrapping_mul(e as u128));
                 }
-                z
-            })
-            .collect();
+                if (k & 15) == 15 {
+                    for h in 0..nh {
+                        acc_lanes[h] = fast_m61_reduce128(acc_lanes[h]) as u128;
+                    }
+                }
+            }
+            let mut z = Sh { n: nh as u8, s: [0u64; MAX_HOLDERS] };
+            for h in 0..nh {
+                z.s[h] = fast_m61_add(fast_m61_reduce128(acc_lanes[h]), de_sum);
+            }
+            out.push(z);
+        }
         self.stats.beaver_mults += n as u64;
         self.stats.rounds += 1;
         self.stats.comm_bytes_per_party += 16 * n as u64;
@@ -1867,19 +3518,63 @@ impl MpcCtx {
     // Packed binary layer: GF(2^k) Shamir 64-lane words, batched binary Beaver AND, Kogge-Stone, daBit B2A
     // -----------------------------------------------------------------------------------------------------
 
-    /// Binary Beaver AND of packed words (64 bit-ANDs per word) without round accounting, so that independent
-    /// AND batches can share one round. Opens two uniformly masked words (`16 B`) per pair.
+    /// Fused single-pass Beaver binary reconstruction:
+    /// `dst = (if xor_into { dst ^ } else { 0 }) (c ^ (b & d) ^ (a & e) ^ plane0(d & e))`.
+    #[inline]
+    fn beaver_bin_finish(dst: &mut BitWords, a: &BitWords, b: &BitWords, c: &BitWords, d: &[u64], e: &[u64], xor_into: bool) {
+        let (nh, k, words) = (c.n, c.k, c.words);
+        if !xor_into {
+            dst.reset_shape(nh, k, words);
+        }
+        for h in 0..nh {
+            for plane in 0..k {
+                let base = (h * k + plane) * words;
+                let dst_s = &mut dst.p[base..base + words];
+                let a_s = &a.p[base..base + words];
+                let b_s = &b.p[base..base + words];
+                let c_s = &c.p[base..base + words];
+                if plane == 0 {
+                    if xor_into {
+                        for w in 0..words {
+                            let dw = d[w];
+                            let ew = e[w];
+                            dst_s[w] ^= c_s[w] ^ (b_s[w] & dw) ^ (a_s[w] & ew) ^ (dw & ew);
+                        }
+                    } else {
+                        for w in 0..words {
+                            let dw = d[w];
+                            let ew = e[w];
+                            dst_s[w] = c_s[w] ^ (b_s[w] & dw) ^ (a_s[w] & ew) ^ (dw & ew);
+                        }
+                    }
+                } else if xor_into {
+                    for w in 0..words {
+                        dst_s[w] ^= c_s[w] ^ (b_s[w] & d[w]) ^ (a_s[w] & e[w]);
+                    }
+                } else {
+                    for w in 0..words {
+                        dst_s[w] = c_s[w] ^ (b_s[w] & d[w]) ^ (a_s[w] & e[w]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Binary Beaver AND of packed words (64 bit-ANDs per word) without round accounting, using persistent
+    /// scratch buffers and zero-copy multi-part `open_bits_parts` (ZERO `BitWords::concat` allocation).
     fn and_words_inner(&mut self, x: &BitWords, y: &BitWords) -> BitWords {
         let n = x.len();
         assert_eq!(n, y.len(), "and_words length mismatch");
-        let (a, b, c) = self.offline.deal_and_triples(n);
-        let opened = self.engine.open_bits(OpenKind::BinaryAnd, &BitWords::concat(&[&x.xor(&a), &y.xor(&b)]));
+        self.offline.deal_and_triples_into(n, &mut self.scratch.a0, &mut self.scratch.b0, &mut self.scratch.c0);
+        self.scratch.mx0.set_xor(x, &self.scratch.a0);
+        self.scratch.my0.set_xor(y, &self.scratch.b0);
+        let opened = self.engine.open_bits_parts(OpenKind::BinaryAnd, &[&self.scratch.mx0, &self.scratch.my0]);
         let (d, e) = opened.split_at(n);
-        let de: Vec<u64> = d.iter().zip(e).map(|(&u, &v)| u & v).collect();
-        let z = c.xor(&b.and_pub_each(d)).xor(&a.and_pub_each(e)).xor_pub_each(&de);
+        let mut out = BitWords::empty();
+        Self::beaver_bin_finish(&mut out, &self.scratch.a0, &self.scratch.b0, &self.scratch.c0, d, e, false);
         self.stats.bin_and_words += n as u64;
         self.stats.comm_bytes_per_party += 16 * n as u64;
-        z
+        out
     }
 
     /// Batched packed binary AND `z[i] = x[i] & y[i]`: ONE round for the whole batch.
@@ -1891,9 +3586,8 @@ impl MpcCtx {
         z
     }
 
-    /// Parallel-prefix Kogge-Stone carry network over packed generate/propagate words of `width` lanes.
-    /// On return `g[i]` lane `k` is the group generate of lanes `0..=k`. Costs `ceil(log2(width))` batched
-    /// AND rounds for the WHOLE batch (2 words per element per level, 1 on the last level).
+    /// Zero-allocation in-place parallel-prefix Kogge-Stone carry network over packed generate/propagate words
+    /// of `width` lanes: reuses `self.scratch` across all levels with ZERO `concat`/`slice`/`shl` heap allocs!
     fn kogge_stone(&mut self, g: &mut BitWords, p: &mut BitWords, width: u32) {
         let n = g.len();
         if n == 0 {
@@ -1902,38 +3596,83 @@ impl MpcCtx {
         let mut d = 1u32;
         while d < width {
             let last = 2 * d >= width;
-            let (xs, ys) = if last {
-                (p.clone(), g.shl(d))
+            if last {
+                self.offline.deal_and_triples_into(n, &mut self.scratch.a0, &mut self.scratch.b0, &mut self.scratch.c0);
+                self.scratch.mx0.set_xor(p, &self.scratch.a0);
+                self.scratch.my0.set_shl_xor(g, d, &self.scratch.b0);
+                let opened = self.engine.open_bits_parts(OpenKind::BinaryAnd, &[&self.scratch.mx0, &self.scratch.my0]);
+                let (d0, e0) = opened.split_at(n);
+                Self::beaver_bin_finish(g, &self.scratch.a0, &self.scratch.b0, &self.scratch.c0, d0, e0, true);
+                self.stats.bin_and_words += n as u64;
+                self.stats.comm_bytes_per_party += 16 * n as u64;
+                self.stats.rounds += 1;
             } else {
-                (BitWords::concat(&[p, p]), BitWords::concat(&[&g.shl(d), &p.shl(d)]))
-            };
-            let z = self.and_words(&xs, &ys);
-            // G and P & (G << d) are lane-disjoint (a span cannot both propagate and generate), so OR == XOR.
-            *g = g.xor(&z.slice(0..n));
-            if !last {
-                *p = z.slice(n..2 * n);
+                self.offline.deal_and_triples_into(n, &mut self.scratch.a0, &mut self.scratch.b0, &mut self.scratch.c0);
+                self.offline.deal_and_triples_into(n, &mut self.scratch.a1, &mut self.scratch.b1, &mut self.scratch.c1);
+                self.scratch.mx0.set_xor(p, &self.scratch.a0);
+                self.scratch.mx1.set_xor(p, &self.scratch.a1);
+                self.scratch.my0.set_shl_xor(g, d, &self.scratch.b0);
+                self.scratch.my1.set_shl_xor(p, d, &self.scratch.b1);
+                let opened = self.engine.open_bits_parts(
+                    OpenKind::BinaryAnd,
+                    &[&self.scratch.mx0, &self.scratch.mx1, &self.scratch.my0, &self.scratch.my1],
+                );
+                let d0 = &opened[0..n];
+                let d1 = &opened[n..2 * n];
+                let e0 = &opened[2 * n..3 * n];
+                let e1 = &opened[3 * n..4 * n];
+                Self::beaver_bin_finish(g, &self.scratch.a0, &self.scratch.b0, &self.scratch.c0, d0, e0, true);
+                Self::beaver_bin_finish(p, &self.scratch.a1, &self.scratch.b1, &self.scratch.c1, d1, e1, false);
+                self.stats.bin_and_words += 2 * n as u64;
+                self.stats.comm_bytes_per_party += 32 * n as u64;
+                self.stats.rounds += 1;
             }
             d <<= 1;
         }
     }
 
-    /// ONE round converting several groups of packed words (each with its own lane mask) to `M61` shares via
-    /// daBits: each holder broadcasts only its masked selected lanes. Output per group: `[word][lane ascending]`.
-    fn b2a_round(&mut self, groups: &[(&BitWords, u64)]) -> Vec<Vec<Sh>> {
-        let mut rhos = Vec::new();
+    /// Open masked daBit words for all `groups` in ONE binary opening round and update B2A statistics,
+    /// returning `(opened_words, offline_rho_words)` so callers can fuse linear contraction without
+    /// materializing `64 * n` intermediate [`Sh`] values.
+    fn b2a_open_raw(&mut self, groups: &[(&BitWords, u64)]) -> (Vec<u64>, Vec<u64>) {
+        let total_words: usize = groups.iter().map(|(w, _)| w.len()).sum();
+        let mut rhos = Vec::with_capacity(total_words);
         let mut masked_parts = Vec::with_capacity(groups.len());
         for &(words, mask) in groups {
-            let rho: Vec<u64> = (0..words.len()).map(|_| self.offline.rng.next_u64() & mask).collect();
-            let rho_bin = self.offline.deal_bits(&rho);
-            masked_parts.push(words.xor(&rho_bin).and_pub(mask));
-            rhos.extend(rho);
+            let mut rho = vec![0u64; words.len()];
+            self.offline.rng.fill_u64s(&mut rho);
+            for r in &mut rho {
+                *r &= mask;
+            }
+            let mut rho_bin = self.offline.deal_bits(&rho);
+            rho_bin.xor_assign(words);
+            rho_bin.and_pub_assign(mask);
+            masked_parts.push(rho_bin);
+            rhos.extend_from_slice(&rho);
+            rho.zeroize();
         }
         let opened = if rhos.is_empty() {
             Vec::new()
         } else {
-            self.engine.open_bits(OpenKind::B2a, &BitWords::concat(&masked_parts.iter().collect::<Vec<_>>()))
+            let refs: Vec<&BitWords> = masked_parts.iter().collect();
+            self.engine.open_bits_parts(OpenKind::B2a, &refs)
         };
-        let one = Self::pub_const(1);
+        for &(words, mask) in groups {
+            let lanes = mask.count_ones() as u64;
+            self.stats.b2a_bits += lanes * words.len() as u64;
+            self.stats.comm_bytes_per_party += lanes.div_ceil(8) * words.len() as u64;
+        }
+        if groups.iter().any(|(w, m)| !w.is_empty() && *m != 0) {
+            self.stats.rounds += 1;
+        }
+        (opened, rhos)
+    }
+
+    /// ONE round converting several groups of packed words (each with its own lane mask) to `M61` shares via
+    /// daBits: each holder broadcasts only its masked selected lanes. Output per group: `[word][lane ascending]`.
+    fn b2a_round(&mut self, groups: &[(&BitWords, u64)]) -> Vec<Vec<Sh>> {
+        let (opened, mut rhos) = self.b2a_open_raw(groups);
+        let nh = self.holders();
         let mut outs = Vec::with_capacity(groups.len());
         let mut wi = 0usize;
         for &(words, mask) in groups {
@@ -1945,25 +3684,56 @@ impl MpcCtx {
                 while m != 0 {
                     let k = m.trailing_zeros();
                     m &= m - 1;
-                    let rk = self.offline.deal_u64((rho >> k) & 1);
-                    o.push(if (v >> k) & 1 == 0 { rk } else { Self::sub(one, rk) });
+                    let mut rk = self.offline.deal_u64((rho >> k) & 1);
+                    if (v >> k) & 1 != 0 {
+                        for h in 0..nh {
+                            rk.s[h] = fast_m61_sub(1, rk.s[h]);
+                        }
+                    }
+                    o.push(rk);
                 }
             }
-            let lanes = mask.count_ones() as u64;
-            self.stats.b2a_bits += lanes * words.len() as u64;
-            self.stats.comm_bytes_per_party += lanes.div_ceil(8) * words.len() as u64;
             outs.push(o);
         }
-        if groups.iter().any(|(w, m)| !w.is_empty() && *m != 0) {
-            self.stats.rounds += 1;
-        }
+        rhos.zeroize();
         outs
     }
 
     /// Fold oblivious overflow indicator shares into the secret-shared audit counter.
     fn absorb_overflow(&mut self, ovf: &[Sh]) {
-        for &o in ovf {
-            self.overflow_count_sh = Self::add(self.overflow_count_sh, o);
+        for o in ovf {
+            self.overflow_count_sh.add_assign(o);
+        }
+    }
+
+    /// Fold raw daBit-opened single-bit overflow words directly into `overflow_count_sh` without allocating `Vec<Sh>`.
+    fn absorb_overflow_da_bits(&mut self, opened: &[u64], rhos: &[u64]) {
+        let nh = self.holders();
+        let mut acc = [0u128; MAX_HOLDERS];
+        for h in 0..nh {
+            acc[h] = self.overflow_count_sh.s[h] as u128;
+        }
+        let mut tmp = [0u64; MAX_HOLDERS];
+        for (i, (&v, &rho)) in opened.iter().zip(rhos).enumerate() {
+            self.offline.deal_into(rho & 1, &mut tmp[..nh]);
+            if (v & 1) != 0 {
+                for h in 0..nh {
+                    acc[h] = acc[h].wrapping_add(fast_m61_sub(1, tmp[h]) as u128);
+                }
+            } else {
+                for h in 0..nh {
+                    acc[h] = acc[h].wrapping_add(tmp[h] as u128);
+                }
+            }
+            if (i & 65535) == 65535 {
+                for h in 0..nh {
+                    acc[h] = fast_m61_reduce128(acc[h]) as u128;
+                }
+            }
+        }
+        self.overflow_count_sh.n = nh as u8;
+        for h in 0..nh {
+            self.overflow_count_sh.s[h] = fast_m61_reduce128(acc[h]);
         }
     }
 
@@ -1974,16 +3744,14 @@ impl MpcCtx {
 
     /// Lane-0 overflow words `s_59 | s_60 = s_59 ^ s_60 ^ (s_59 & s_60)`.
     fn audit_or_words(s: &BitWords, s59_and_s60: &BitWords) -> BitWords {
-        s.shr(59).xor(&s.shr(60)).xor(&s59_and_s60.shr(59)).and_pub(1)
+        let mut r = s.shr(59);
+        r.xor_assign(&s.shr(60));
+        r.xor_assign(&s59_and_s60.shr(59));
+        r.and_pub_assign(1);
+        r
     }
 
     /// Batched masked 61-bit addition core shared by truncation, bit decomposition, and comparisons.
-    ///
-    /// For each `(x, public_offset, hi_shift)` opens ONLY the uniformly masked `c = (x + public_offset + r) mod M61`
-    /// (1 round, `8 B` per element), then evaluates the packed Kogge-Stone carry network of
-    /// `x_off = (c + ~r + (1 - w)) mod 2^61` with the exact Mersenne wrap bit `w = r_60 * (1 - c_60)` folded in as
-    /// the carry-in (`6` batched AND rounds for the whole batch). Exact for every `x_off < 2^60`; for overflowed
-    /// `x_off` the result still has `s_59 | s_60 == 1`, so the overflow audit stays complete.
     fn packed_masked_sum(&mut self, items: &[(Sh, u64, u32)]) -> PackedSums {
         let (n, nh) = (items.len(), self.holders());
         let mut masked = vec![0u64; n * nh];
@@ -1994,12 +3762,12 @@ impl MpcCtx {
             let m = &mut masked[i * nh..(i + 1) * nh];
             self.offline.deal_into(r, m);
             for (h, mh) in m.iter_mut().enumerate() {
-                *mh = add61(add61(x.s[h], public_offset), *mh);
+                *mh = fast_m61_add(fast_m61_add(x.s[h], public_offset), *mh);
             }
             r_his.push(if hi_shift > 0 { self.offline.deal_u64(r >> hi_shift) } else { Sh::default() });
             rs.push(r);
         }
-        let r_bin = self.offline.deal_bits(&rs);
+        let mut nr = self.offline.deal_bits(&rs);
         rs.zeroize();
         let c = self.engine.open_prime(OpenKind::MaskedSum, M61, n, |v, h| masked[v * nh + h]);
         if n > 0 {
@@ -2007,16 +3775,22 @@ impl MpcCtx {
             self.stats.comm_bytes_per_party += 8 * n as u64;
         }
 
-        let nr = r_bin.xor_pub(MASK61);
-        // Carry-in: public 1 when c_60 == 1, else the wrap bit r_60 (lane 0).
+        nr.xor_pub_assign(MASK61);
         let c60: Vec<u64> = c.iter().map(|&v| (v >> 60) & 1).collect();
         let keep: Vec<u64> = c60.iter().map(|&b| b ^ 1).collect();
-        let cin = nr.shr(60).and_pub(1).and_pub_each(&keep).xor_pub_each(&c60);
-        let prop = nr.xor_pub_each(&c);
-        let mut g = nr.and_pub_each(&c).shl(1).xor(&cin);
+        let mut cin = nr.shr(60);
+        cin.and_pub_assign(1);
+        cin.and_pub_each_assign(&keep);
+        cin.xor_pub_each_assign(&c60);
+        let mut prop = nr.clone();
+        prop.xor_pub_each_assign(&c);
+        nr.and_pub_each_assign(&c);
+        let mut g = nr.shl(1);
+        g.xor_assign(&cin);
         let mut p = prop.shl(1);
         self.kogge_stone(&mut g, &mut p, 62);
-        PackedSums { s: prop.xor(&g.and_pub(MASK61)), carry: g, c, r_hi: r_his }
+        prop.xor_assign(&g.and_pub(MASK61));
+        PackedSums { s: prop, carry: g, c, r_hi: r_his }
     }
 
     /// Batched signed decomposition: packed words holding bits `0..=60` of `x + 2^58` (lane 58 is `[x >= 0]`).
@@ -2046,9 +3820,6 @@ impl MpcCtx {
     /// shifts `s_i` (`s_i == 0` passes through). The whole batch costs `9` rounds: 1 masked opening, `6` packed
     /// Kogge-Stone AND rounds, 1 audit AND round (`s_59 & s_60`), and 1 daBit B2A round converting the two carries
     /// `C_s` (into bit `s`) and `C_61` (carry-out) plus the overflow bit; `200 B` + `2 B` per element per party.
-    ///
-    /// With `x_off = x + 2^58 + 2^(s - 1) = c + ~r + (1 - w) - 2^61 * C_61`:
-    /// `floor(x_off / 2^s) = (c >> s) + 2^(61 - s) - 1 - (r >> s) + C_s - 2^(61 - s) * C_61`.
     pub fn trunc_mixed_slice(&mut self, xs: &[Sh], shifts: &[u32]) -> Vec<Sh> {
         assert_eq!(xs.len(), shifts.len(), "trunc_mixed_slice length mismatch");
         let mut items = Vec::new();
@@ -2058,40 +3829,59 @@ impl MpcCtx {
                 continue;
             }
             assert!(sh <= 56, "trunc shift {sh} exceeds 56");
-            items.push((x, add61(SIGNED_OFFSET, 1u64 << (sh - 1)), sh));
+            items.push((x, fast_m61_add(SIGNED_OFFSET, 1u64 << (sh - 1)), sh));
             idx.push(i);
         }
         let mut out = xs.to_vec();
         if items.is_empty() {
             return out;
         }
+        let n = items.len();
+        let nh = self.holders();
         let sums = self.packed_masked_sum(&items);
         let (ax, ay) = Self::audit_and_inputs(&sums.s);
         let and = self.and_words(&ax, &ay);
         let ovf_words = Self::audit_or_words(&sums.s, &and);
         let shs: Vec<u32> = items.iter().map(|&(_, _, sh)| sh).collect();
-        let carry_words = sums.carry.shr_each(&shs).and_pub(1).xor(&sums.carry.shr(61).and_pub(1).shl(1));
-        let outs = self.b2a_round(&[(&carry_words, 0b11), (&ovf_words, 1)]);
-        self.absorb_overflow(&outs[1]);
+        let mut carry_words = sums.carry.shr_each(&shs);
+        carry_words.and_pub_assign(1);
+        carry_words.xor_assign(&sums.carry.shr(61).and_pub(1).shl(1));
+        let (opened, mut rhos) = self.b2a_open_raw(&[(&carry_words, 0b11), (&ovf_words, 1)]);
+        self.absorb_overflow_da_bits(&opened[n..2 * n], &rhos[n..2 * n]);
 
+        let mut c0 = [0u64; MAX_HOLDERS];
+        let mut c1 = [0u64; MAX_HOLDERS];
         for (j, &sh) in shs.iter().enumerate() {
+            let (v, rho) = (opened[j], rhos[j]);
+            self.offline.deal_into(rho & 1, &mut c0[..nh]);
+            if (v & 1) != 0 {
+                for h in 0..nh {
+                    c0[h] = fast_m61_sub(1, c0[h]);
+                }
+            }
+            self.offline.deal_into((rho >> 1) & 1, &mut c1[..nh]);
+            if ((v >> 1) & 1) != 0 {
+                for h in 0..nh {
+                    c1[h] = fast_m61_sub(1, c1[h]);
+                }
+            }
             let span = 1u64 << (61 - sh);
-            let base = sub61(add61(sums.c[j] >> sh, span - 1), SIGNED_OFFSET >> sh);
-            let mut res = Self::sub(Self::pub_const(base), sums.r_hi[j]);
-            res = Self::add(res, outs[0][2 * j]);
-            res = Self::sub(res, Self::mul_pub(outs[0][2 * j + 1], span));
+            let base = fast_m61_sub(fast_m61_add(sums.c[j] >> sh, span - 1), SIGNED_OFFSET >> sh);
+            let rhi = &sums.r_hi[j].s;
+            let mut res = Sh { n: nh as u8, s: [0u64; MAX_HOLDERS] };
+            for h in 0..nh {
+                let t0 = fast_m61_sub(base, rhi[h]);
+                let t1 = fast_m61_add(t0, c0[h]);
+                res.s[h] = fast_m61_sub(t1, fast_m61_mul(c1[h], span));
+            }
             out[idx[j]] = res;
         }
-        self.stats.truncations += items.len() as u64;
+        rhos.zeroize();
+        self.stats.truncations += n as u64;
         out
     }
 
-    /// 1-round probabilistic unsigned-shift truncation (`C_sh` identity of `share-fountain::trunc_m61`):
-    /// `[x_hat] = (c >> s) - [r >> s] + 2^(61 - s) * (1 - c_60) * [r_60] - 2^(59 - s)`, with
-    /// `c = (x + 2^59 + r) mod M61` the ONLY opening (`8 B` per element, ONE round for the whole batch, zero
-    /// multiplications). `x_hat - floor(x / 2^s)` lies in `{0, +1}` and is an unbiased stochastic rounding of
-    /// `x / 2^s` (`|bias| <= 2^-(s+1)` ULP). Requires `x in [-2^59, 2^59)`; carries no overflow audit and its
-    /// output depends on the offline randomness, so recomputed (checkpointed) paths must keep [`Self::trunc_slice`].
+    /// 1-round probabilistic unsigned-shift truncation (`C_sh` identity of `share-fountain::trunc_m61`).
     pub fn trunc_1round_slice(&mut self, xs: &[Sh], shift: u32) -> Vec<Sh> {
         if shift == 0 || xs.is_empty() {
             return xs.to_vec();
@@ -2115,7 +3905,7 @@ impl MpcCtx {
             .iter()
             .zip(&pads)
             .map(|(&c, &(r_hi, r_msb))| {
-                let res = Self::sub(Self::pub_const(sub61(c >> shift, off_hi)), r_hi);
+                let res = Self::sub(Self::pub_const(fast_m61_sub(c >> shift, off_hi)), r_hi);
                 if (c >> 60) & 1 == 0 {
                     Self::add(res, Self::mul_pub(r_msb, span))
                 } else {
@@ -2138,7 +3928,8 @@ impl MpcCtx {
 
     /// Several independent fixed-point products sharing ONE Beaver round and ONE truncation pass.
     pub fn fmul_many(&mut self, pairs: &[(&[Sh], &[Sh])], shift: u32) -> Vec<Vec<Sh>> {
-        let (mut xs, mut ys) = (Vec::new(), Vec::new());
+        let total: usize = pairs.iter().map(|(a, _)| a.len()).sum();
+        let (mut xs, mut ys) = (Vec::with_capacity(total), Vec::with_capacity(total));
         for &(a, b) in pairs {
             assert_eq!(a.len(), b.len(), "fmul_many length mismatch");
             xs.extend_from_slice(a);
@@ -2159,69 +3950,142 @@ impl MpcCtx {
         self.trunc_slice(&prod, shift)
     }
 
+    /// Mask and open multiple independent secret matrices in ONE single batched `OpenKind::MatrixMask` opening round.
+    pub fn mask_matrices_batch(&mut self, specs: &[(&[Sh], usize, usize)]) -> Vec<MaskedMatrix> {
+        if specs.is_empty() {
+            return Vec::new();
+        }
+        let nh = self.holders();
+        let total: usize = specs.iter().map(|&(m, r, c)| {
+            assert_eq!(m.len(), r * c, "mask_matrices_batch dimension mismatch");
+            m.len()
+        }).sum();
+        let mut leases = Vec::with_capacity(specs.len());
+        let mut mask_shares = Vec::with_capacity(specs.len());
+        let mut diffs = vec![0u64; total * nh];
+        let mut off = 0usize;
+        for &(m, rows, cols) in specs {
+            let (lease, m_sh) = self.offline.register_matrix_pad(rows, cols);
+            for (i, (x, r)) in m.iter().zip(&m_sh).enumerate() {
+                let dst = &mut diffs[(off + i) * nh..(off + i + 1) * nh];
+                for h in 0..nh {
+                    dst[h] = fast_m61_sub(x.s[h], r.s[h]);
+                }
+            }
+            off += m.len();
+            leases.push(lease);
+            mask_shares.push(m_sh);
+        }
+        let all_opened = self.engine.open_prime(OpenKind::MatrixMask, M61, total, |v, h| diffs[v * nh + h]);
+        if total > 0 {
+            self.stats.mask_openings_elems += total as u64;
+            self.stats.comm_bytes_per_party += (total * 8) as u64;
+            self.stats.rounds += 1;
+            self.stats.mask_matrix_rounds += 1;
+        }
+        let mut out = Vec::with_capacity(specs.len());
+        let mut pos = 0usize;
+        for (((_, rows, cols), pad_lease), mask_share) in
+            specs.iter().zip(leases).zip(mask_shares)
+        {
+            let len = rows * cols;
+            let opened = all_opened[pos..pos + len].to_vec();
+            pos += len;
+            out.push(MaskedMatrix { rows: *rows, cols: *cols, mask_share, opened, pad_lease, transposed: false });
+        }
+        out
+    }
+
     /// Mask and open a secret matrix `m` (`rows x cols`) ONCE using fresh uniform offline pads `R_M`
     /// kept strictly inside `OfflineDealer`, returning a reusable [`MaskedMatrix`]. Leaks zero bits about `m`.
     pub fn mask_matrix(&mut self, m: &[Sh], rows: usize, cols: usize) -> MaskedMatrix {
         assert_eq!(m.len(), rows * cols);
-        let (pad_id, mask_share) = self.offline.register_matrix_pad(rows, cols);
-        let opened = self.engine.open_prime(OpenKind::MatrixMask, M61, m.len(), |v, h| sub61(m[v].s[h], mask_share[v].s[h]));
+        let (pad_lease, mask_share) = self.offline.register_matrix_pad(rows, cols);
+        let opened =
+            self.engine.open_prime(OpenKind::MatrixMask, M61, m.len(), |v, h| fast_m61_sub(m[v].s[h], mask_share[v].s[h]));
         self.stats.mask_openings_elems += m.len() as u64;
         self.stats.comm_bytes_per_party += (m.len() * 8) as u64;
         self.stats.rounds += 1;
         self.stats.mask_matrix_rounds += 1;
-        MaskedMatrix { rows, cols, mask_share, opened, pad_id, transposed: false }
+        MaskedMatrix { rows, cols, mask_share, opened, pad_lease, transposed: false }
     }
 
-    /// Exact shared-mask matrix Beaver product `A (m x k) * B (k x n)` using ALREADY-MASKED operands!
-    ///
-    /// Correlated `[C] = [R_A * R_B]` is dealt strictly by `OfflineDealer` from the input-independent
-    /// offline pads `(R_A, R_B)`. Online evaluation performs ONLY local linear combinations on each
-    /// holder's shares, followed by ONE batched masked truncation of all `m * n` outputs.
-    pub fn matmul_masked(&mut self, a: &MaskedMatrix, b: &MaskedMatrix, shift: u32) -> Vec<Sh> {
+    /// Raw (un-truncated) shared-mask matrix Beaver product `A (m x k) * B (k x n)` using ALREADY-MASKED operands.
+    /// Allows callers to fuse multiple independent matrix products into ONE single batched truncation pass.
+    pub fn matmul_masked_raw(&mut self, a: &MaskedMatrix, b: &MaskedMatrix) -> Vec<Sh> {
         assert_eq!(a.cols, b.rows, "matmul_masked dimension mismatch: {} != {}", a.cols, b.rows);
         let (m, k, n) = (a.rows, a.cols, b.cols);
         let c_shares = self.offline.deal_matrix_pad_product(a, b);
         let nh = self.holders();
-        let mut acc_all = Vec::with_capacity(m * n);
-        let mut lanes = vec![0u128; nh];
+        let mut acc_all = vec![Sh::default(); m * n];
+        const JB: usize = 64;
+        let jb_cap = n.min(JB);
+        let mut lanes_tile = vec![0u128; jb_cap * nh];
+        let mut dd_tile = vec![0u128; jb_cap];
         for i in 0..m {
-            for j in 0..n {
-                // Lane-wise lazy u128 accumulation: sum_p (B_mask[p, j] * dA[i, p] + A_mask[i, p] * dB[p, j]).
-                lanes.iter_mut().for_each(|l| *l = 0);
-                let mut dd = 0u64;
+            let a_row_open = &a.opened[i * k..(i + 1) * k];
+            let a_row_mask = &a.mask_share[i * k..(i + 1) * k];
+            let c_row = &c_shares[i * n..(i + 1) * n];
+            let out_row = &mut acc_all[i * n..(i + 1) * n];
+            let mut j0 = 0usize;
+            while j0 < n {
+                let jlen = (n - j0).min(JB);
+                lanes_tile[..jlen * nh].fill(0);
+                dd_tile[..jlen].fill(0);
                 for p in 0..k {
-                    let da = a.opened[i * k + p];
-                    let db = b.opened[p * n + j];
-                    let bm = &b.mask_share[p * n + j];
-                    let am = &a.mask_share[i * k + p];
-                    for (h, l) in lanes.iter_mut().enumerate() {
-                        *l += bm.s[h] as u128 * da as u128 + am.s[h] as u128 * db as u128;
+                    let da = a_row_open[p] as u128;
+                    let am = &a_row_mask[p].s;
+                    let b_open_slice = &b.opened[p * n + j0..p * n + j0 + jlen];
+                    let b_mask_slice = &b.mask_share[p * n + j0..p * n + j0 + jlen];
+                    for jj in 0..jlen {
+                        let db = b_open_slice[jj] as u128;
+                        let bm = &b_mask_slice[jj].s;
+                        let dst = &mut lanes_tile[jj * nh..(jj + 1) * nh];
+                        for h in 0..nh {
+                            dst[h] = dst[h]
+                                .wrapping_add((bm[h] as u128).wrapping_mul(da))
+                                .wrapping_add((am[h] as u128).wrapping_mul(db));
+                        }
+                        dd_tile[jj] = dd_tile[jj].wrapping_add(da.wrapping_mul(db));
                     }
-                    if p % 16 == 15 {
-                        lanes.iter_mut().for_each(|l| *l = m61_reduce128(*l) as u128);
+                    if (p & 15) == 15 {
+                        for l in &mut lanes_tile[..jlen * nh] {
+                            *l = fast_m61_reduce128(*l) as u128;
+                        }
+                        for d in &mut dd_tile[..jlen] {
+                            *d = fast_m61_reduce128(*d) as u128;
+                        }
                     }
-                    dd = add61(dd, mul61(da, db));
                 }
-                let c = c_shares[i * n + j];
-                let mut acc = Sh { n: nh as u8, s: [0u64; MAX_HOLDERS] };
-                for h in 0..nh {
-                    acc.s[h] = add61(add61(c.s[h], m61_reduce128(lanes[h])), dd);
+                for jj in 0..jlen {
+                    let c = &c_row[j0 + jj].s;
+                    let dd = fast_m61_reduce128(dd_tile[jj]);
+                    let src = &lanes_tile[jj * nh..(jj + 1) * nh];
+                    let mut acc = Sh { n: nh as u8, s: [0u64; MAX_HOLDERS] };
+                    for h in 0..nh {
+                        acc.s[h] = fast_m61_add(fast_m61_add(c[h], fast_m61_reduce128(src[h])), dd);
+                    }
+                    out_row[j0 + jj] = acc;
                 }
-                acc_all.push(acc);
+                j0 += jlen;
             }
         }
-        let out = self.trunc_slice(&acc_all, shift);
         self.stats.beaver_mults += (m * k * n) as u64;
         self.stats.matmul_masked_calls += 1;
-        out
+        acc_all
+    }
+
+    /// Exact shared-mask matrix Beaver product `A (m x k) * B (k x n)` using ALREADY-MASKED operands!
+    pub fn matmul_masked(&mut self, a: &MaskedMatrix, b: &MaskedMatrix, shift: u32) -> Vec<Sh> {
+        let acc_all = self.matmul_masked_raw(a, b);
+        self.trunc_slice(&acc_all, shift)
     }
 
     /// Standard one-shot matrix Beaver product `A (m x k) * B (k x n)`, truncated once per output by `shift`.
     pub fn matmul_sec(&mut self, a: &[Sh], b: &[Sh], m: usize, k: usize, n: usize, shift: u32) -> Vec<Sh> {
-        let ma = self.mask_matrix(a, m, k);
-        let mb = self.mask_matrix(b, k, n);
-        self.stats.rounds = self.stats.rounds.saturating_sub(1);
-        self.stats.mask_matrix_rounds = self.stats.mask_matrix_rounds.saturating_sub(1);
+        let mut masked = self.mask_matrices_batch(&[(a, m, k), (b, k, n)]);
+        let mb = masked.pop().unwrap();
+        let ma = masked.pop().unwrap();
         self.matmul_masked(&ma, &mb, shift)
     }
 
@@ -2383,19 +4247,17 @@ impl MpcCtx {
         rows.into_iter().map(|r| r[0]).collect()
     }
 
-    /// Batched one-hot MSB indicator and clamped bits for positive `x` (obliviously clamping `x <= 0` to `1`).
-    ///
-    /// Returns row-major `[element][lane]` vectors of [`POS_LANES`] = 58 lanes each (lane 58 of `x + 2^58`'s
-    /// positive part is identically zero). Binary pipeline: signed decomposition (7 rounds), one merged AND
-    /// round (audit `s_59 & s_60` plus `bits & [x >= 0]`), a 6-level packed suffix-OR, and 1 B2A round.
-    fn positive_bits_and_msb_onehot_slice(&mut self, xs: &[Sh]) -> (Vec<Sh>, Vec<Sh>) {
+    /// Packed binary pipeline for positive-part bits and one-hot MSB indicator (before the final B2A round),
+    /// enabling fused daBit contraction without materializing `2 * 58 * n` intermediate [`Sh`] values.
+    fn positive_bits_and_msb_packed(&mut self, xs: &[Sh]) -> (BitWords, BitWords, BitWords) {
         let n = xs.len();
         let s = self.signed_bits_packed(xs);
         let mask = low_mask(POS_LANES as u32);
         let (a0, a1) = Self::audit_and_inputs(&s);
         let z = self.and_words(&BitWords::concat(&[&a0, &s]), &BitWords::concat(&[&a1, &s.broadcast(58, mask)]));
         let ovf = Self::audit_or_words(&s, &z.slice(0..n));
-        let pos = z.slice(n..2 * n).and_pub(mask);
+        let mut pos = z.slice(n..2 * n);
+        pos.and_pub_assign(mask);
 
         // Suffix OR: por lane k = OR of pos lanes k..57.
         let mut por = pos.clone();
@@ -2403,17 +4265,56 @@ impl MpcCtx {
         while d < POS_LANES as u32 {
             let shifted = por.shr(d);
             let and = self.and_words(&por, &shifted);
-            por = por.xor(&shifted).xor(&and);
+            por.xor_assign(&shifted);
+            por.xor_assign(&and);
             d <<= 1;
         }
-        let is_zero = por.and_pub(1).xor_pub(1);
-        let bits_w = pos.xor(&is_zero);
-        let msb_w = por.xor(&por.shr(1)).and_pub(mask).xor(&is_zero);
-        let mut outs = self.b2a_round(&[(&bits_w, mask), (&msb_w, mask), (&ovf, 1)]);
-        self.absorb_overflow(&outs[2]);
-        let msb = outs.swap_remove(1);
-        let bits = outs.swap_remove(0);
-        (bits, msb)
+        let mut is_zero = por.and_pub(1);
+        is_zero.xor_pub_assign(1);
+        let mut bits_w = pos;
+        bits_w.xor_assign(&is_zero);
+        let mut msb_w = por.shr(1);
+        msb_w.xor_assign(&por);
+        msb_w.and_pub_assign(mask);
+        msb_w.xor_assign(&is_zero);
+        (bits_w, msb_w, ovf)
+    }
+
+    /// Deal one element's `POS_LANES` bits and one-hot MSB from raw daBit openings directly into stack arrays
+    /// `prefix[0..=POS_LANES]` (`P[t] = sum_{j < t} bits[j] * 2^j`) and `msb[0..POS_LANES]`.
+    #[inline]
+    fn deal_prefix_and_msb_element(
+        &mut self,
+        v_bits: u64,
+        rho_bits: u64,
+        v_msb: u64,
+        rho_msb: u64,
+        prefix: &mut [Sh; POS_LANES + 1],
+        msb: &mut [Sh; POS_LANES],
+    ) {
+        let nh = self.holders();
+        let mut running = [0u64; MAX_HOLDERS];
+        prefix[0] = Sh { n: nh as u8, s: running };
+        let mut lane_buf = [0u64; MAX_HOLDERS];
+        for j in 0..POS_LANES {
+            self.offline.deal_into((rho_bits >> j) & 1, &mut lane_buf[..nh]);
+            let flip = ((v_bits >> j) & 1) != 0;
+            let pow2 = 1u64 << j;
+            for h in 0..nh {
+                let b = if flip { fast_m61_sub(1, lane_buf[h]) } else { lane_buf[h] };
+                running[h] = fast_m61_add(running[h], fast_m61_mul(b, pow2));
+            }
+            prefix[j + 1] = Sh { n: nh as u8, s: running };
+        }
+        for j in 0..POS_LANES {
+            self.offline.deal_into((rho_msb >> j) & 1, &mut lane_buf[..nh]);
+            let flip = ((v_msb >> j) & 1) != 0;
+            let mut s = Sh { n: nh as u8, s: [0u64; MAX_HOLDERS] };
+            for h in 0..nh {
+                s.s[h] = if flip { fast_m61_sub(1, lane_buf[h]) } else { lane_buf[h] };
+            }
+            msb[j] = s;
+        }
     }
 
     /// Exact window `sum_{j = j_lo}^{min(i, 59 + rsh)} bits[j] * 2^(j - rsh)` from a prefix of `bits[j] * 2^j`,
@@ -2428,18 +4329,6 @@ impl MpcCtx {
         let hi = prefix[j_hi as usize + 1];
         let lo = prefix[j_lo];
         Self::mul_pub(Self::sub(hi, lo), pow2_m61(-rsh))
-    }
-
-    /// Prefix sums `P[t] = sum_{j < t} bits[j] * 2^j` (`P.len() == bits.len() + 1`).
-    fn weighted_prefix(bits: &[Sh]) -> Vec<Sh> {
-        let mut prefix = Vec::with_capacity(bits.len() + 1);
-        let mut acc = Self::pub_const(0);
-        prefix.push(acc);
-        for (j, &b) in bits.iter().enumerate() {
-            acc = Self::add(acc, Self::mul_pub(b, 1u64 << j));
-            prefix.push(acc);
-        }
-        prefix
     }
 
     // -----------------------------------------------------------------------------------------------------
@@ -2459,7 +4348,9 @@ impl MpcCtx {
 
     /// Batched generalized oblivious range-reduced Newton-Raphson `1 / sqrt(x)` where input `x` is at scale
     /// `2^in_frac` (e.g., `2 * frac = 36` for un-truncated sum-of-squares) and output is at `2^out_frac`.
-    /// Keeps both `x` AND its bit-length `k` secret-shared via one-hot MSB extraction.
+    /// Keeps both `x` AND its bit-length `k` secret-shared via one-hot MSB extraction, collapsing `rsh <= 0`
+    /// and same-`k_i` even/odd MSB pairs (`58 -> ~21` Beaver products per element) and using a Remez minimax
+    /// quadratic seed for 1-ULP convergence in 3 NR iterations (`out_frac <= 26`).
     pub fn inv_sqrt_m61_scaled_slice(&mut self, xs: &[Sh], in_frac: u32, out_frac: u32) -> Vec<Sh> {
         let n = xs.len();
         if n == 0 {
@@ -2468,47 +4359,98 @@ impl MpcCtx {
         self.stats.nonlin_evals += n as u64;
         self.stats.inv_sqrt_calls += n as u64;
 
-        let (bits, msb) = self.positive_bits_and_msb_onehot_slice(xs);
+        let mask = low_mask(POS_LANES as u32);
+        let (bits_w, msb_w, ovf) = self.positive_bits_and_msb_packed(xs);
+        let (opened, mut rhos) = self.b2a_open_raw(&[(&bits_w, mask), (&msb_w, mask), (&ovf, 1)]);
+        self.absorb_overflow_da_bits(&opened[2 * n..3 * n], &rhos[2 * n..3 * n]);
+
         let k_max = (58i32 - in_frac as i32 + 2).div_euclid(2).max(0);
-        let mut sel_x = Vec::with_capacity(n * POS_LANES);
-        let mut sel_y = Vec::with_capacity(n * POS_LANES);
+        // Precompute public lane grouping: all rsh <= 0 collapse into 1 triple (msb_weight * x_clamped);
+        // rsh > 0 lanes sharing the same k_i (and hence same rsh) share 1 triple because bits above true MSB are 0.
+        let mut lo_lanes: Vec<(usize, u64)> = Vec::new();
+        let mut hi_groups: Vec<(usize, Option<usize>, i32)> = Vec::new(); // (i0, optional i1, rsh)
+        let mut exp_s_table = [0u32; POS_LANES];
+        for i in 0..POS_LANES {
+            let k_i = (i as i32 - in_frac as i32 + 2).div_euclid(2);
+            let rsh = in_frac as i32 - out_frac as i32 + 2 * k_i;
+            let exp_s = (k_max - k_i) as u32;
+            assert!(exp_s <= 32, "inv_sqrt_m61_scaled exp_s {exp_s} > 32");
+            exp_s_table[i] = exp_s;
+            if rsh <= 0 && (i as i32) <= 59 + rsh {
+                lo_lanes.push((i, pow2_m61(-rsh)));
+            } else if let Some(last) = hi_groups.last_mut() {
+                if last.2 == rsh && last.1.is_none() {
+                    last.1 = Some(i);
+                } else {
+                    hi_groups.push((i, None, rsh));
+                }
+            } else {
+                hi_groups.push((i, None, rsh));
+            }
+        }
+        let has_lo = !lo_lanes.is_empty();
+        let terms_per_elem = usize::from(has_lo) + hi_groups.len();
+        let nh = self.holders();
+        let mut sel_x = Vec::with_capacity(n * terms_per_elem);
+        let mut sel_y = Vec::with_capacity(n * terms_per_elem);
         let mut scale_sum = Vec::with_capacity(n);
+        let mut prefix = [Sh::default(); POS_LANES + 1];
+        let mut row_msb = [Sh::default(); POS_LANES];
         for e in 0..n {
-            let row_bits = &bits[e * POS_LANES..(e + 1) * POS_LANES];
-            let row_msb = &msb[e * POS_LANES..(e + 1) * POS_LANES];
-            let prefix = Self::weighted_prefix(row_bits);
-            let mut ss = Self::pub_const(0);
+            self.deal_prefix_and_msb_element(
+                opened[e],
+                rhos[e],
+                opened[n + e],
+                rhos[n + e],
+                &mut prefix,
+                &mut row_msb,
+            );
+            let mut ss = Sh { n: nh as u8, s: [0u64; MAX_HOLDERS] };
             for i in 0..POS_LANES {
-                let k_i = (i as i32 - in_frac as i32 + 2).div_euclid(2);
-                let rsh = in_frac as i32 - out_frac as i32 + 2 * k_i;
-                sel_x.push(row_msb[i]);
-                sel_y.push(Self::window_from_prefix(&prefix, i, rsh));
-                let exp_s = (k_max - k_i) as u32;
-                assert!(exp_s <= 32, "inv_sqrt_m61_scaled exp_s {exp_s} > 32");
-                ss = Self::add(ss, Self::mul_pub(row_msb[i], 1u64 << exp_s));
+                ss.add_scaled_assign(&row_msb[i], 1u64 << exp_s_table[i]);
             }
             scale_sum.push(ss);
+            if has_lo {
+                let mut lo_w = Sh { n: nh as u8, s: [0u64; MAX_HOLDERS] };
+                for &(i, w) in &lo_lanes {
+                    lo_w.add_scaled_assign(&row_msb[i], w);
+                }
+                sel_x.push(lo_w);
+                sel_y.push(prefix[POS_LANES]);
+            }
+            for &(i0, i1, rsh) in &hi_groups {
+                let (m_sum, top_i) = if let Some(i1) = i1 {
+                    (Self::add(row_msb[i0], row_msb[i1]), i1)
+                } else {
+                    (row_msb[i0], i0)
+                };
+                sel_x.push(m_sum);
+                sel_y.push(Self::window_from_prefix(&prefix, top_i, rsh));
+            }
         }
-        let sel = self.mul_raw_slice(&sel_x, &sel_y);
-        let u: Vec<Sh> = sel.chunks(POS_LANES).map(|c| c.iter().fold(Self::pub_const(0), |a, &v| Self::add(a, v))).collect();
+        rhos.zeroize();
 
-        // Quadratic minimax seed on [0.25, 1.0]: y0 = 2.58 - 2.40*u + 0.82*u^2
+        let u = self.mul_raw_dot_groups(&sel_x, &sel_y, terms_per_elem);
+        drop(sel_x);
+        drop(sel_y);
+
+        // Remez minimax quadratic seed on [0.25, 1.0]: max relative error 2.40%, reaching <= 1 ULP in 3 NR steps.
         let one_f = (1u64 << out_frac) as f64;
-        let c0 = to_m61((2.58 * one_f).round() as i128);
-        let c1 = to_m61((-2.40 * one_f).round() as i128);
-        let c2 = to_m61((0.82 * one_f).round() as i128);
-        let uu = self.mul_raw_slice(&u, &u);
-        let mut pre = uu;
-        pre.extend(u.iter().map(|&v| Self::mul_pub(v, c1)));
-        let tr = self.trunc_slice(&pre, out_frac);
-        let (u2, t1) = tr.split_at(n);
-        let u2c2: Vec<Sh> = u2.iter().map(|&v| Self::mul_pub(v, c2)).collect();
-        let t2 = self.trunc_slice(&u2c2, out_frac);
-        let mut y: Vec<Sh> = (0..n).map(|i| Self::add_pub(Self::add(t1[i], t2[i]), c0)).collect();
+        let c0 = to_m61((2.67083539 * one_f).round() as i128);
+        let c1 = to_m61((-3.28535662 * one_f).round() as i128);
+        let c2 = to_m61((1.63856787 * one_f).round() as i128);
+        let u2 = self.fmul_slice(&u, &u, out_frac);
+        let lin: Vec<Sh> = u
+            .iter()
+            .zip(&u2)
+            .map(|(&v, &v2)| Self::add(Self::mul_pub(v, c1), Self::mul_pub(v2, c2)))
+            .collect();
+        let mut y: Vec<Sh> = self.trunc_slice(&lin, out_frac).into_iter().map(|v| Self::add_pub(v, c0)).collect();
 
-        // 4 Newton-Raphson steps: y <- y * (3 - u * y^2) / 2
+        // Newton-Raphson: y <- y * (3 - u * y^2) / 2 (3 steps <= 1 ULP for out_frac <= 26; 4 for higher precision).
+        let nr_steps = if out_frac <= 26 { 3 } else { 4 };
         let three = to_m61(3i128 << out_frac);
-        for _ in 0..4 {
+        for _ in 0..nr_steps {
             let y2 = self.fmul_slice(&y, &y, out_frac);
             let uy2 = self.fmul_slice(&u, &y2, out_frac);
             let diff: Vec<Sh> = uy2.iter().map(|&v| Self::sub(Self::pub_const(three), v)).collect();
@@ -2541,49 +4483,78 @@ impl MpcCtx {
         }
         self.stats.nonlin_evals += n as u64;
 
-        let (bits, msb) = self.positive_bits_and_msb_onehot_slice(xs);
-        // Normalized mantissa u in [0.5, 1.0) at 2^out_frac: rsh_u(i) = i + 1 - out_frac.
+        let mask = low_mask(POS_LANES as u32);
+        let (bits_w, msb_w, ovf) = self.positive_bits_and_msb_packed(xs);
+        let (opened, mut rhos) = self.b2a_open_raw(&[(&bits_w, mask), (&msb_w, mask), (&ovf, 1)]);
+        self.absorb_overflow_da_bits(&opened[2 * n..3 * n], &rhos[2 * n..3 * n]);
+
         let k_max_lo = (30i32 - in_frac as i32).max(0);
         let k_max_hi = (59i32 - in_frac as i32).max(0);
-        let mut sel_x = Vec::with_capacity(n * POS_LANES);
-        let mut sel_y = Vec::with_capacity(n * POS_LANES);
+        // Lanes i < out_frac have rsh_u = i + 1 - out_frac <= 0 and collapse into ONE Beaver multiply with x_clamped.
+        let lo_end = (out_frac as usize).min(POS_LANES);
+        let has_lo = lo_end > 0;
+        let terms_per_elem = usize::from(has_lo) + (POS_LANES - lo_end);
+        let nh = self.holders();
+        let mut sel_x = Vec::with_capacity(n * terms_per_elem);
+        let mut sel_y = Vec::with_capacity(n * terms_per_elem);
         let mut scale_lo = Vec::with_capacity(n);
         let mut scale_hi = Vec::with_capacity(n);
+        let mut prefix = [Sh::default(); POS_LANES + 1];
+        let mut row_msb = [Sh::default(); POS_LANES];
         for e in 0..n {
-            let row_bits = &bits[e * POS_LANES..(e + 1) * POS_LANES];
-            let row_msb = &msb[e * POS_LANES..(e + 1) * POS_LANES];
-            let prefix = Self::weighted_prefix(row_bits);
-            let (mut lo, mut hi) = (Self::pub_const(0), Self::pub_const(0));
+            self.deal_prefix_and_msb_element(
+                opened[e],
+                rhos[e],
+                opened[n + e],
+                rhos[n + e],
+                &mut prefix,
+                &mut row_msb,
+            );
+            let mut lo = Sh { n: nh as u8, s: [0u64; MAX_HOLDERS] };
+            let mut hi = Sh { n: nh as u8, s: [0u64; MAX_HOLDERS] };
             for i in 0..POS_LANES {
-                let rsh_u = i as i32 + 1 - out_frac as i32;
-                sel_x.push(row_msb[i]);
-                sel_y.push(Self::window_from_prefix(&prefix, i, rsh_u));
                 let k_i = i as i32 + 1 - in_frac as i32;
                 if i < 30 {
                     let exp_s = (k_max_lo - k_i) as u32;
                     assert!(exp_s <= 29, "recip_m61_scaled lo exp_s {exp_s} > 29");
-                    lo = Self::add(lo, Self::mul_pub(row_msb[i], 1u64 << exp_s));
+                    lo.add_scaled_assign(&row_msb[i], 1u64 << exp_s);
                 } else {
                     let exp_s = (k_max_hi - k_i) as u32;
                     assert!(exp_s <= 29, "recip_m61_scaled hi exp_s {exp_s} > 29");
-                    hi = Self::add(hi, Self::mul_pub(row_msb[i], 1u64 << exp_s));
+                    hi.add_scaled_assign(&row_msb[i], 1u64 << exp_s);
                 }
             }
             scale_lo.push(lo);
             scale_hi.push(hi);
+            if has_lo {
+                let mut lo_w = Sh { n: nh as u8, s: [0u64; MAX_HOLDERS] };
+                for i in 0..lo_end {
+                    let rsh_u = i as i32 + 1 - out_frac as i32;
+                    lo_w.add_scaled_assign(&row_msb[i], pow2_m61(-rsh_u));
+                }
+                sel_x.push(lo_w);
+                sel_y.push(prefix[POS_LANES]);
+            }
+            for i in lo_end..POS_LANES {
+                let rsh_u = i as i32 + 1 - out_frac as i32;
+                sel_x.push(row_msb[i]);
+                sel_y.push(Self::window_from_prefix(&prefix, i, rsh_u));
+            }
         }
-        let sel = self.mul_raw_slice(&sel_x, &sel_y);
-        let u: Vec<Sh> = sel.chunks(POS_LANES).map(|c| c.iter().fold(Self::pub_const(0), |a, &v| Self::add(a, v))).collect();
+        rhos.zeroize();
 
-        // Linear minimax seed on [0.5, 1.0]: y0 = 2.9142 - 2.0 * u
+        let u = self.mul_raw_dot_groups(&sel_x, &sel_y, terms_per_elem);
+        drop(sel_x);
+        drop(sel_y);
+
+        // Optimal -2*u minimax linear seed on [0.5, 1.0]: y0 = 4*(sqrt(3) - 1) - 2*u (ZERO truncation rounds,
+        // max relative error 7.18%, reaching ~1 ULP in 3 NR steps across out_frac <= 26!).
         let one_f = (1u64 << out_frac) as f64;
-        let c0 = to_m61((2.9142 * one_f).round() as i128);
-        let c1 = to_m61((-2.0 * one_f).round() as i128);
-        let uc1: Vec<Sh> = u.iter().map(|&v| Self::mul_pub(v, c1)).collect();
-        let mut y: Vec<Sh> = self.trunc_slice(&uc1, out_frac).into_iter().map(|v| Self::add_pub(v, c0)).collect();
+        let c0 = to_m61((2.92820323 * one_f).round() as i128);
+        let mut y: Vec<Sh> = u.iter().map(|&v| Self::sub(Self::pub_const(c0), Self::add(v, v))).collect();
 
         let two = to_m61(2i128 << out_frac);
-        for _ in 0..4 {
+        for _ in 0..3 {
             let uy = self.fmul_slice(&u, &y, out_frac);
             let diff: Vec<Sh> = uy.iter().map(|&v| Self::sub(Self::pub_const(two), v)).collect();
             y = self.fmul_slice(&y, &diff, out_frac);
@@ -2613,26 +4584,56 @@ impl MpcCtx {
             return Vec::new();
         }
         self.stats.nonlin_evals += n as u64;
-        let (bits, msb) = self.positive_bits_and_msb_onehot_slice(ps);
-        let mut sel_x = Vec::with_capacity(n * POS_LANES);
-        let mut sel_y = Vec::with_capacity(n * POS_LANES);
+        let mask = low_mask(POS_LANES as u32);
+        let (bits_w, msb_w, ovf) = self.positive_bits_and_msb_packed(ps);
+        let (opened, mut rhos) = self.b2a_open_raw(&[(&bits_w, mask), (&msb_w, mask), (&ovf, 1)]);
+        self.absorb_overflow_da_bits(&opened[2 * n..3 * n], &rhos[2 * n..3 * n]);
+
+        let lo_end = (frac as usize).min(POS_LANES);
+        let has_lo = lo_end > 0;
+        let terms_per_elem = usize::from(has_lo) + (POS_LANES - lo_end);
+        let nh = self.holders();
+        let ln2_terms: [u64; POS_LANES] =
+            std::array::from_fn(|i| quant_m61(((i as i32 + 1 - frac as i32) as f64) * std::f64::consts::LN_2, frac));
+        let mut sel_x = Vec::with_capacity(n * terms_per_elem);
+        let mut sel_y = Vec::with_capacity(n * terms_per_elem);
         let mut k_ln2 = Vec::with_capacity(n);
+        let mut prefix = [Sh::default(); POS_LANES + 1];
+        let mut row_msb = [Sh::default(); POS_LANES];
         for e in 0..n {
-            let row_bits = &bits[e * POS_LANES..(e + 1) * POS_LANES];
-            let row_msb = &msb[e * POS_LANES..(e + 1) * POS_LANES];
-            let prefix = Self::weighted_prefix(row_bits);
-            let mut kl = Self::pub_const(0);
+            self.deal_prefix_and_msb_element(
+                opened[e],
+                rhos[e],
+                opened[n + e],
+                rhos[n + e],
+                &mut prefix,
+                &mut row_msb,
+            );
+            let mut kl = Sh { n: nh as u8, s: [0u64; MAX_HOLDERS] };
             for i in 0..POS_LANES {
+                kl.add_scaled_assign(&row_msb[i], ln2_terms[i]);
+            }
+            k_ln2.push(kl);
+            if has_lo {
+                let mut lo_w = Sh { n: nh as u8, s: [0u64; MAX_HOLDERS] };
+                for i in 0..lo_end {
+                    let k_i = i as i32 + 1 - frac as i32;
+                    lo_w.add_scaled_assign(&row_msb[i], pow2_m61(-k_i));
+                }
+                sel_x.push(lo_w);
+                sel_y.push(prefix[POS_LANES]);
+            }
+            for i in lo_end..POS_LANES {
                 let k_i = i as i32 + 1 - frac as i32;
                 sel_x.push(row_msb[i]);
                 sel_y.push(Self::window_from_prefix(&prefix, i, k_i));
-                let term = quant_m61((k_i as f64) * std::f64::consts::LN_2, frac);
-                kl = Self::add(kl, Self::mul_pub(row_msb[i], term));
             }
-            k_ln2.push(kl);
         }
-        let sel = self.mul_raw_slice(&sel_x, &sel_y);
-        let u: Vec<Sh> = sel.chunks(POS_LANES).map(|c| c.iter().fold(Self::pub_const(0), |a, &v| Self::add(a, v))).collect();
+        rhos.zeroize();
+
+        let u = self.mul_raw_dot_groups(&sel_x, &sel_y, terms_per_elem);
+        drop(sel_x);
+        drop(sel_y);
 
         // Center u in [0.5, 1.0) at 0.75: y = (4/3)*(u - 0.75) in [-1/3, +1/3], degree-7 Taylor ln(1 + y).
         let three_qtr = to_m61((0.75 * ((1u64 << frac) as f64)).round() as i128);
@@ -2658,15 +4659,16 @@ impl MpcCtx {
         acc.iter().zip(&k_ln2).map(|(&a, &k)| Self::add(a, k)).collect()
     }
 
-    /// Packed binary 64-entry one-hot `1 << idx` of the 6 index lanes `lo..lo + 6` of each word, in 3 AND rounds
-    /// (`3 + 1 + 1` words per element). `pre` (round 1) and `post` (round 2) carry the caller's merged AND pairs;
-    /// their results are returned alongside.
+    /// Packed binary 64-entry one-hot `1 << idx` of the 6 index lanes `lo..lo + 6` of each word, in 3 AND rounds.
     fn onehot64_packed(&mut self, words: &BitWords, lo: u32, pre: (BitWords, BitWords)) -> (BitWords, BitWords) {
         let n = words.len();
-        // lanes 0..4: (!b0, b0, !b0, b0) & (!b1, !b1, b1, b1) = 2-bit one-hot of index bits (lo + k, lo + k + 1).
         let pair = |k: u32| -> (BitWords, BitWords) {
-            let x = words.broadcast(lo + k, 0b1010).xor(&words.broadcast(lo + k, 0b0101).xor_pub(0b0101));
-            let y = words.broadcast(lo + k + 1, 0b1100).xor(&words.broadcast(lo + k + 1, 0b0011).xor_pub(0b0011));
+            let mut x = words.broadcast(lo + k, 0b0101);
+            x.xor_pub_assign(0b0101);
+            x.xor_assign(&words.broadcast(lo + k, 0b1010));
+            let mut y = words.broadcast(lo + k + 1, 0b0011);
+            y.xor_pub_assign(0b0011);
+            y.xor_assign(&words.broadcast(lo + k + 1, 0b1100));
             (x, y)
         };
         let ((x0, y0), (x2, y2), (x4, y4)) = (pair(0), pair(2), pair(4));
@@ -2677,28 +4679,29 @@ impl MpcCtx {
         let oh1 = z.slice(pre_len + n..pre_len + 2 * n);
         let oh2 = z.slice(pre_len + 2 * n..pre_len + 3 * n);
 
-        // Round 2: 16-lane one-hot of bits 0..4 = replicate(oh0, x4) & expand(oh1, 4 lanes each).
-        let bx = oh0.xor(&oh0.shl(4)).xor(&oh0.shl(8)).xor(&oh0.shl(12));
+        let mut bx = oh0.clone();
+        bx.xor_assign(&oh0.shl(4));
+        bx.xor_assign(&oh0.shl(8));
+        bx.xor_assign(&oh0.shl(12));
         let mut by = oh1.broadcast(0, 0xF);
         for k in 1..4u32 {
-            by = by.xor(&oh1.broadcast(k, 0xF << (4 * k)));
+            by.xor_assign(&oh1.broadcast(k, 0xF << (4 * k)));
         }
         let o16 = self.and_words(&bx, &by);
 
-        // Round 3: 64-lane one-hot = replicate(o16, x4) & expand(oh2, 16 lanes each).
-        let cx = o16.xor(&o16.shl(16)).xor(&o16.shl(32)).xor(&o16.shl(48));
+        let mut cx = o16.clone();
+        cx.xor_assign(&o16.shl(16));
+        cx.xor_assign(&o16.shl(32));
+        cx.xor_assign(&o16.shl(48));
         let mut cy = oh2.broadcast(0, 0xFFFF);
         for k in 1..4u32 {
-            cy = cy.xor(&oh2.broadcast(k, 0xFFFF << (16 * k)));
+            cy.xor_assign(&oh2.broadcast(k, 0xFFFF << (16 * k)));
         }
         (self.and_words(&cx, &cy), pre_out)
     }
 
     /// Batched oblivious 64-segment piecewise Hermite cubic spline over `[lo_int, lo_int + 16)` (width `0.25`
-    /// per segment). Below the window the output is `0`; above it, `above[i]`. Clamp flags, the 6-bit segment
-    /// index, and the local offset `t in [0, 1)` stay secret-shared. Binary stage: signed decomposition
-    /// (7 rounds), packed suffix-OR of the high lanes (6 rounds) overlapped with the audit AND and the 3-round
-    /// one-hot, 1 clamp AND round, and 1 B2A round; then 3 Horner `fmul`s and 1 selection round.
+    /// per segment) with fused zero-allocation daBit B2A contraction (avoids materializing `82 * n` `Sh` values).
     fn eval_hermite64_slice(
         &mut self,
         xs: &[Sh],
@@ -2720,67 +4723,145 @@ impl MpcCtx {
         let hi_start = frac + 4;
         let idx_lo = frac - 2;
         let hi_mask = low_mask(58) & !low_mask(hi_start);
-        // Round 1 (merged): audit AND + suffix-OR level 1 + one-hot round 1.
         let mut h = s.and_pub(hi_mask);
         let (a0, a1) = Self::audit_and_inputs(&s);
         let pre_in = (BitWords::concat(&[&a0, &h]), BitWords::concat(&[&a1, &h.shr(1)]));
         let (onehot, pre) = self.onehot64_packed(&s, idx_lo, pre_in);
         let ovf = Self::audit_or_words(&s, &pre.slice(0..n));
-        h = h.xor(&h.shr(1)).xor(&pre.slice(n..2 * n));
-        // Rounds 2..: remaining suffix-OR levels (the one-hot rounds 2, 3 ran concurrently in the same depth).
+        h.xor_assign(&h.shr(1));
+        h.xor_assign(&pre.slice(n..2 * n));
         let span = 58 - hi_start;
         let mut d = 2u32;
         while d < span {
             let shifted = h.shr(d);
-            // Levels 2 and 4 depend only on levels 1 and 2, so they ride in one-hot rounds 2 and 3 (already counted).
             let and = if d <= 4 { self.and_words_inner(&h, &shifted) } else { self.and_words(&h, &shifted) };
-            h = h.xor(&shifted).xor(&and);
+            h.xor_assign(&shifted);
+            h.xor_assign(&and);
             d <<= 1;
         }
-        // Clamp round: above = [x >= 0] & hi_or; in_win = [x >= 0] & !hi_or = [x >= 0] ^ above.
         let nonneg = s.shr(58).and_pub(1);
         let hi_or = h.shr(hi_start).and_pub(1);
         let above_bit = self.and_words(&nonneg, &hi_or);
-        // Lane 0: in_win, lane 1: above, lanes 2..2 + idx_lo: t bits.
-        let in_win = nonneg.xor(&above_bit);
-        let flags = in_win.xor(&above_bit.shl(1)).xor(&s.and_pub(low_mask(idx_lo)).shl(2));
+        let mut flags = nonneg;
+        flags.xor_assign(&above_bit);
+        flags.xor_assign(&above_bit.shl(1));
+        flags.xor_assign(&s.and_pub(low_mask(idx_lo)).shl(2));
         let flag_mask = low_mask(idx_lo + 2);
-        let outs = self.b2a_round(&[(&flags, flag_mask), (&onehot, u64::MAX), (&ovf, 1)]);
-        self.absorb_overflow(&outs[2]);
-        let fw = (idx_lo + 2) as usize;
+        let (opened, mut rhos) = self.b2a_open_raw(&[(&flags, flag_mask), (&onehot, u64::MAX), (&ovf, 1)]);
+        drop(flags);
+        drop(onehot);
+        drop(ovf);
+        drop(h);
+        drop(s);
+        drop(x_sh);
+        self.absorb_overflow_da_bits(&opened[2 * n..3 * n], &rhos[2 * n..3 * n]);
 
+        // Fuse daBit arithmetic sharing directly into (in_win, above_sh, t_sh, cs[0..4]) using stack accumulators!
+        let nh = self.holders();
+        let mut in_win = Vec::with_capacity(n);
+        let mut above_sh = Vec::with_capacity(n);
         let mut t_sh = Vec::with_capacity(n);
         let mut cs = [Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n)];
+        let mut rk = [0u64; MAX_HOLDERS];
+        let mut t_acc = [0u128; MAX_HOLDERS];
+        let mut c_acc = [[0u128; MAX_HOLDERS]; 4];
         for e in 0..n {
-            let f = &outs[0][e * fw..(e + 1) * fw];
-            let mut t = Self::pub_const(0);
-            for j in 0..idx_lo as usize {
-                t = Self::add(t, Self::mul_pub(f[2 + j], 1u64 << (j + 2)));
+            let (vf, rf) = (opened[e], rhos[e]);
+            // Lane 0: in_win
+            self.offline.deal_into(rf & 1, &mut rk[..nh]);
+            let mut iw = Sh { n: nh as u8, s: [0u64; MAX_HOLDERS] };
+            for lane in 0..nh {
+                iw.s[lane] = if (vf & 1) != 0 { fast_m61_sub(1, rk[lane]) } else { rk[lane] };
             }
-            t_sh.push(t);
-            let oh = &outs[1][e * 64..(e + 1) * 64];
-            let mut acc = [Self::pub_const(0); 4];
-            for (idx, &bit) in oh.iter().enumerate() {
+            in_win.push(iw);
+            // Lane 1: above
+            self.offline.deal_into((rf >> 1) & 1, &mut rk[..nh]);
+            let mut ab = Sh { n: nh as u8, s: [0u64; MAX_HOLDERS] };
+            for lane in 0..nh {
+                ab.s[lane] = if ((vf >> 1) & 1) != 0 { fast_m61_sub(1, rk[lane]) } else { rk[lane] };
+            }
+            above_sh.push(ab);
+            // Lanes 2..2 + idx_lo: t_sh
+            t_acc[..nh].fill(0);
+            for j in 0..idx_lo as usize {
+                let bit_pos = 2 + j;
+                self.offline.deal_into((rf >> bit_pos) & 1, &mut rk[..nh]);
+                let flip = ((vf >> bit_pos) & 1) != 0;
+                let w = (1u64 << bit_pos) as u128;
+                for lane in 0..nh {
+                    let b = if flip { fast_m61_sub(1, rk[lane]) } else { rk[lane] };
+                    t_acc[lane] = t_acc[lane].wrapping_add((b as u128).wrapping_mul(w));
+                }
+            }
+            let mut t_elem = Sh { n: nh as u8, s: [0u64; MAX_HOLDERS] };
+            for lane in 0..nh {
+                t_elem.s[lane] = fast_m61_reduce128(t_acc[lane]);
+            }
+            t_sh.push(t_elem);
+
+            // 64 one-hot lanes contracted directly against table[0..64] into 4 spline coefficient shares.
+            let (vo, ro) = (opened[n + e], rhos[n + e]);
+            for k in 0..4 {
+                c_acc[k][..nh].fill(0);
+            }
+            for idx in 0..64usize {
+                self.offline.deal_into((ro >> idx) & 1, &mut rk[..nh]);
+                let flip = ((vo >> idx) & 1) != 0;
+                if flip {
+                    for lane in 0..nh {
+                        rk[lane] = fast_m61_sub(1, rk[lane]);
+                    }
+                }
                 let (k0, k1, k2, k3) = table[idx];
-                acc[0] = Self::add(acc[0], Self::mul_pub(bit, k0));
-                acc[1] = Self::add(acc[1], Self::mul_pub(bit, k1));
-                acc[2] = Self::add(acc[2], Self::mul_pub(bit, k2));
-                acc[3] = Self::add(acc[3], Self::mul_pub(bit, k3));
+                let ks = [k0 as u128, k1 as u128, k2 as u128, k3 as u128];
+                for k in 0..4 {
+                    let kc = ks[k];
+                    for lane in 0..nh {
+                        c_acc[k][lane] = c_acc[k][lane].wrapping_add((rk[lane] as u128).wrapping_mul(kc));
+                    }
+                }
+                if idx == 31 {
+                    for k in 0..4 {
+                        for lane in 0..nh {
+                            c_acc[k][lane] = fast_m61_reduce128(c_acc[k][lane]) as u128;
+                        }
+                    }
+                }
             }
             for k in 0..4 {
-                cs[k].push(acc[k]);
+                let mut ce = Sh { n: nh as u8, s: [0u64; MAX_HOLDERS] };
+                for lane in 0..nh {
+                    ce.s[lane] = fast_m61_reduce128(c_acc[k][lane]);
+                }
+                cs[k].push(ce);
             }
         }
+        rhos.zeroize();
+        drop(rhos);
+        drop(opened);
 
-        let tc3 = self.fmul_slice(&t_sh, &cs[3], frac);
-        let acc: Vec<Sh> = cs[2].iter().zip(&tc3).map(|(&a, &b)| Self::add(a, b)).collect();
-        let tacc = self.fmul_slice(&t_sh, &acc, frac);
-        let acc: Vec<Sh> = cs[1].iter().zip(&tacc).map(|(&a, &b)| Self::add(a, b)).collect();
-        let tacc = self.fmul_slice(&t_sh, &acc, frac);
-        let poly: Vec<Sh> = cs[0].iter().zip(&tacc).map(|(&a, &b)| Self::add(a, b)).collect();
+        let [mut c0, mut c1, mut c2, c3] = cs;
+        let tc3 = self.fmul_slice(&t_sh, &c3, frac);
+        drop(c3);
+        for (a, b) in c2.iter_mut().zip(&tc3) {
+            a.add_assign(b);
+        }
+        drop(tc3);
+        let tacc = self.fmul_slice(&t_sh, &c2, frac);
+        drop(c2);
+        for (a, b) in c1.iter_mut().zip(&tacc) {
+            a.add_assign(b);
+        }
+        drop(tacc);
+        let tacc = self.fmul_slice(&t_sh, &c1, frac);
+        drop(c1);
+        drop(t_sh);
+        for (a, b) in c0.iter_mut().zip(&tacc) {
+            a.add_assign(b);
+        }
+        drop(tacc);
+        let poly = c0;
 
-        let in_win: Vec<Sh> = (0..n).map(|e| outs[0][e * fw]).collect();
-        let above_sh: Vec<Sh> = (0..n).map(|e| outs[0][e * fw + 1]).collect();
         match above {
             Above::Public(v) => {
                 let sel = self.mul_raw_slice(&in_win, &poly);
@@ -3033,6 +5114,151 @@ impl MpcCtx {
             .zip(&t_m61)
             .map(|(&u1, &t)| Self::sub(Self::add(u1, Self::mul_pub(t, p1)), Self::pub_const(SIGNED_OFFSET)))
             .collect()
+    }
+}
+
+/// Verification audit for multi-dealer offline sharing and Beaver triple sacrificing.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DealerAudit {
+    pub dealers_checked: usize,
+    pub valid_dealers: Vec<usize>,
+    pub blamed_dealers: Vec<usize>,
+    pub triples_checked: usize,
+    pub triples_accepted: usize,
+    pub corrupt_triple_indices: Vec<usize>,
+}
+
+impl MpcCtx {
+    /// Verifiable multi-dealer sharing over `M61`: `K` independent dealers each contribute a batch of degree-`t`
+    /// shares (`dealer_batches[d].len() == L`). Each dealer's batch is folded with 2 independent uniform
+    /// challenges (`2^-122` soundness) and checked against the committee's degree-`<= t` dual code over all
+    /// non-dead holders (`>= t + 2` required). Corrupt dealers dealing any degree-`> t` share are blamed and
+    /// excluded without abort; valid dealers' shares are summed so no coalition of `< valid_dealers.len()`
+    /// dealers learns the combined secret.
+    pub fn combine_multi_dealer_shares(&mut self, dealer_batches: &[Vec<Sh>]) -> Result<(Vec<Sh>, DealerAudit), String> {
+        if dealer_batches.is_empty() {
+            return Err("combine_multi_dealer_shares: no dealer batches supplied".into());
+        }
+        let batch_len = dealer_batches[0].len();
+        if dealer_batches.iter().any(|b| b.len() != batch_len) {
+            return Err("combine_multi_dealer_shares: mismatched dealer batch lengths".into());
+        }
+        let live: Vec<usize> = (0..self.holders()).filter(|&h| !self.engine.dead[h]).collect();
+        let t = self.committee().t;
+        if live.len() < t + 2 {
+            return Err(format!("combine_multi_dealer_shares: need >= t + 2 = {} live holders, got {}", t + 2, live.len()));
+        }
+        let pq = self.engine.prime_quorum(M61, live);
+        let nh = self.holders();
+        let mut audit = DealerAudit { dealers_checked: dealer_batches.len(), ..DealerAudit::default() };
+        let mut combined = vec![Sh { n: nh as u8, s: [0u64; MAX_HOLDERS] }; batch_len];
+        let mut gammas = vec![0u64; 2 * batch_len];
+        for g in &mut gammas {
+            *g = self.engine.verifier_rng.m61();
+        }
+        let m = pq.basis.holders.len();
+        for (d, batch) in dealer_batches.iter().enumerate() {
+            let mut valid = true;
+            for rep in 0..2 {
+                let mut acc = [0u128; MAX_HOLDERS];
+                let g_slice = &gammas[rep * batch_len..(rep + 1) * batch_len];
+                for (i, sh) in batch.iter().enumerate() {
+                    let g = g_slice[i] as u128;
+                    for j in 0..m {
+                        let h = pq.basis.holders[j];
+                        acc[j] = acc[j].wrapping_add((sh.s[h] as u128).wrapping_mul(g));
+                    }
+                    if (i & 31) == 31 {
+                        for j in 0..m {
+                            acc[j] = fast_m61_reduce128(acc[j]) as u128;
+                        }
+                    }
+                }
+                let mut ys = [0u64; MAX_HOLDERS];
+                for j in 0..m {
+                    ys[j] = fast_m61_reduce128(acc[j]);
+                }
+                for r in 0..pq.nprobes {
+                    let mut syn = 0u128;
+                    for j in 0..m {
+                        syn = syn.wrapping_add((pq.probes[r][j] as u128).wrapping_mul(ys[j] as u128));
+                    }
+                    if fast_m61_reduce128(syn) != 0 {
+                        valid = false;
+                        break;
+                    }
+                }
+                if !valid {
+                    break;
+                }
+            }
+            if valid {
+                audit.valid_dealers.push(d);
+                for (dst, src) in combined.iter_mut().zip(batch) {
+                    dst.add_assign(src);
+                }
+            } else {
+                audit.blamed_dealers.push(d);
+            }
+        }
+        if audit.valid_dealers.is_empty() {
+            return Err("combine_multi_dealer_shares: all dealers failed degree-t verification".into());
+        }
+        Ok((combined, audit))
+    }
+
+    /// Beaver triple sacrifice verification (SPDZ / Damgard-Nielsen): given pairs of candidate triples
+    /// `((a_i, b_i, c_i), (a'_i, b'_i, c'_i))` from an untrusted or multi-dealer source, sacrifices the second
+    /// triple of each pair to verify `c_i == a_i * b_i` over `M61` (`<= 2^-61` soundness error per sacrifice;
+    /// chain two independent sacrifices for `<= 2^-122`) without opening or leaking any accepted `(a_i, b_i, c_i)`.
+    /// Corrupt triples are filtered out and indexed in [`DealerAudit::corrupt_triple_indices`] with zero abort.
+    pub fn verify_beaver_triples_sacrifice(
+        &mut self,
+        pairs: &[((Sh, Sh, Sh), (Sh, Sh, Sh))],
+    ) -> (Vec<(Sh, Sh, Sh)>, DealerAudit) {
+        let m = pairs.len();
+        let mut audit = DealerAudit { triples_checked: m, ..DealerAudit::default() };
+        if m == 0 {
+            return (Vec::new(), audit);
+        }
+        let mut rhos = Vec::with_capacity(m);
+        let mut uv_shares = Vec::with_capacity(2 * m);
+        for &((a, b, _), (ap, bp, _)) in pairs {
+            let rho = loop {
+                let r = self.engine.verifier_rng.m61();
+                if r != 0 {
+                    break r;
+                }
+            };
+            rhos.push(rho);
+            uv_shares.push(Self::sub(Self::mul_pub(a, rho), ap));
+            uv_shares.push(Self::sub(b, bp));
+        }
+        let uv_open = self.open_masked_batch(OpenKind::Beaver, &uv_shares);
+        let mut sigmas = Vec::with_capacity(m);
+        for (i, &((_, _, c), (ap, bp, cp))) in pairs.iter().enumerate() {
+            let rho = rhos[i];
+            let u = uv_open[2 * i];
+            let v = uv_open[2 * i + 1];
+            let uv = fast_m61_mul(u, v);
+            // sigma = rho * c - c' - u * b' - v * a' - u * v == 0 iff rho*(c - a*b) == (c' - a'*b').
+            let mut s = Self::sub(Self::mul_pub(c, rho), cp);
+            s = Self::sub(s, Self::mul_pub(bp, u));
+            s = Self::sub(s, Self::mul_pub(ap, v));
+            s = Self::sub(s, Self::pub_const(uv));
+            sigmas.push(s);
+        }
+        let opened_sigmas = self.open_masked_batch(OpenKind::Beaver, &sigmas);
+        let mut accepted = Vec::with_capacity(m);
+        for (i, (&sig, &(triple, _))) in opened_sigmas.iter().zip(pairs).enumerate() {
+            if sig == 0 {
+                accepted.push(triple);
+            } else {
+                audit.corrupt_triple_indices.push(i);
+            }
+        }
+        audit.triples_accepted = accepted.len();
+        (accepted, audit)
     }
 }
 

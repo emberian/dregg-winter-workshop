@@ -564,11 +564,7 @@ pub fn gdn_recurrence_fwd_m61(
     let mut core = vec![Sh::default(); g.b_tok() * val_dim];
     let mut s_chunks = vec![vec![vec![Sh::default(); seq_state]; n_chunks]; g.batch_seqs];
 
-    let mut st = Vec::with_capacity(g.batch_seqs * seq_state);
-    for _ in 0..g.batch_seqs {
-        let zero = ctx.share_int(0);
-        st.extend(std::iter::repeat_n(zero, seq_state));
-    }
+    let mut st = vec![Sh::public(0); g.batch_seqs * seq_state];
     for t in 0..g.seq_len {
         if t % g.chunk_w == 0 {
             for s in 0..g.batch_seqs {
@@ -634,7 +630,6 @@ pub fn gdn_recurrence_vjp_m61(
     let n_chunks = g.num_chunks();
     let hh = hd * hd;
     let lanes = g.batch_seqs * g.nv;
-    let seq_state = g.nv * hh;
     let one_sh = MpcCtx::pub_const(to_m61(1i128 << frac));
     let neg_ea_q: Vec<u64> = a_log.iter().map(|&al| quant_m61(-al.exp(), frac)).collect();
 
@@ -644,11 +639,7 @@ pub fn gdn_recurrence_vjp_m61(
     let mut d_a = vec![Sh::default(); b_tok * g.nv];
     let mut d_b = vec![Sh::default(); b_tok * g.nv];
 
-    let mut g_state = Vec::with_capacity(lanes * hh);
-    for _ in 0..g.batch_seqs {
-        let zero = ctx.share_int(0);
-        g_state.extend(std::iter::repeat_n(zero, seq_state));
-    }
+    let mut g_state = vec![Sh::public(0); lanes * hh];
     // Lane geometry: (seq, head, kv_head, base of the lane state).
     let lane_geo: Vec<(usize, usize, usize, usize)> = (0..lanes).map(|l| (l / g.nv, l % g.nv, (l % g.nv) / ratio, l * hh)).collect();
 
@@ -854,7 +845,27 @@ pub fn gdn_recurrence_vjp_m61(
     GdnVjpOutM61 { d_q, d_k, d_v, d_a, d_b }
 }
 
-/// Sum of shares (local).
+/// Sum of shares (local active-lane u128 accumulation without repeated 264-byte copies).
 fn sum_sh(xs: &[Sh]) -> Sh {
-    xs.iter().fold(Sh::default(), |a, &v| MpcCtx::add(a, v))
+    let Some(first) = xs.first() else {
+        return Sh::default();
+    };
+    let nh = xs.iter().map(Sh::active_len).min().unwrap_or(first.active_len());
+    let mut acc = [0u128; crate::m61::MAX_HOLDERS];
+    for (i, x) in xs.iter().enumerate() {
+        let lanes = x.raw_lanes();
+        for h in 0..nh {
+            acc[h] = acc[h].wrapping_add(lanes[h] as u128);
+        }
+        if (i & 65535) == 65535 {
+            for h in 0..nh {
+                acc[h] = crate::m61::fast_m61_reduce128(acc[h]) as u128;
+            }
+        }
+    }
+    let mut s = [0u64; crate::m61::MAX_HOLDERS];
+    for h in 0..nh {
+        s[h] = crate::m61::fast_m61_reduce128(acc[h]);
+    }
+    Sh::from_raw(nh, s)
 }

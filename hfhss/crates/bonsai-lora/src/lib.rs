@@ -38,7 +38,7 @@ pub use lora_optic::{
 };
 pub use m61::{
     m61_add, m61_dot, m61_inv, m61_mul, m61_reduce128, m61_sub, BitWords, ByzantineAudit, Committee, DetRng,
-    FaultPlan, MaskedMatrix, MpcCtx, MpcStats, OpenKind, PrecisionContract, Sh, ShQ, SlashReceipt, MAX_HOLDERS,
+    DealerAudit, FaultPlan, MaskedMatrix, MerkleStep, MpcCtx, MpcStats, OpenKind, PrecisionContract, Sh, ShQ, SignedShareAttestation, SlashReceipt, MAX_HOLDERS,
     DEFAULT_FRAC_ACT, DEFAULT_FRAC_MASTER, DEFAULT_LOSS_SCALE_SHIFT, M61,
     SIGNED_OFFSET,
 };
@@ -2069,5 +2069,387 @@ mod tests {
         assert_eq!(a.dead_skipped, a.openings);
         assert_eq!(a.stragglers_skipped, 4 * a.openings, "12 live holders, quorum 8");
         println!("[T15 (3,13,2) primitives] openings={} corrected={} lies={} by_kind={:?}", a.openings, a.values_corrected, a.lies_injected, a.corrected_by_kind);
+    }
+
+    // -----------------------------------------------------------------------------------------------------
+    // T16: Third-party Ed25519 + BLAKE3 Merkle SlashReceipt verification & exhaustive tamper rejection
+    // -----------------------------------------------------------------------------------------------------
+    #[test]
+    fn falsifier_slash_receipt_third_party_ed25519_merkle_verify_and_tamper_reject() {
+        // 1. (3, 13, 2) with 2 liars across BOTH prime (M61, P31_A, P31_B) and binary (GF(2^4)) openings, no eviction.
+        let committee = Committee::new(3, 13, 2).unwrap();
+        let faults = FaultPlan {
+            dead: vec![4, 9],
+            slow: vec![0, 7],
+            liars: vec![2, 11],
+            lie_per_mille: 400,
+            lie_kinds: OpenKind::ALL,
+            evict_blamed: false,
+            seed: 0xF160,
+        };
+        let mut ctx = MpcCtx::with_committee(0xF161, 18, committee.clone(), faults.clone()).unwrap();
+        let xs: Vec<Sh> = (0..96).map(|i| ctx.share_f64(-2.0 + 0.05 * i as f64, 18)).collect();
+        let ys: Vec<Sh> = (0..96).map(|i| ctx.share_f64(1.5 - 0.03 * i as f64, 18)).collect();
+        let _ = ctx.mul_raw_slice(&xs, &ys);
+        let _ = ctx.trunc_slice(&xs, 18);
+        let _ = ctx.mask_matrix(&xs, 8, 12);
+        let limbs = ctx.convert_m61_to_mod_qs_slice(&xs[..48], &[P31_A as u64, P31_B as u64]);
+        let _ = ctx.convert_crt2_to_m61_slice(&limbs[0], P31_A as u64, &limbs[1], P31_B as u64, INV_P31_A_MOD_P31_B);
+
+        let pks = ctx.holder_verifying_keys().to_vec();
+        let sid = *ctx.session_id();
+        let receipts = ctx.byzantine_audit().slash_receipts.clone();
+        assert!(receipts.len() >= 8, "expected prime + binary slash receipts, got {}", receipts.len());
+        let mut saw_prime = false;
+        let mut saw_bin = false;
+        for r in &receipts {
+            r.verify(&committee, &pks, &sid, &[]).unwrap_or_else(|e| panic!("valid receipt failed verify: {e}"));
+            // JSON round-trip check
+            let rt: SlashReceipt = serde_json::from_str(&serde_json::to_string(r).unwrap()).unwrap();
+            rt.verify(&committee, &pks, &sid, &[]).unwrap();
+            if r.field_modulus != 0 {
+                saw_prime = true;
+            } else {
+                saw_bin = true;
+            }
+        }
+        assert!(saw_prime && saw_bin, "must verify both prime-field and GF(2^k) binary receipts");
+
+        // Adversarial tamper matrix on both a prime receipt and a binary receipt.
+        let prime_r = receipts.iter().find(|r| r.field_modulus != 0).unwrap().clone();
+        let bin_r = receipts.iter().find(|r| r.gf2_k != 0).unwrap().clone();
+
+        for base_r in [&prime_r, &bin_r] {
+            // (a) Tampered `sent`
+            let mut t = base_r.clone();
+            t.sent ^= 1;
+            assert!(t.verify(&committee, &pks, &sid, &[]).is_err(), "tampered sent must fail");
+
+            // (b) Tampered `expected`
+            let mut t = base_r.clone();
+            t.expected ^= 1;
+            assert!(t.verify(&committee, &pks, &sid, &[]).is_err(), "tampered expected must fail");
+
+            // (c) Framing an honest holder
+            let mut t = base_r.clone();
+            t.holder = 1;
+            assert!(t.verify(&committee, &pks, &sid, &[]).is_err(), "framed honest holder must fail");
+
+            // (d) Cross-session replay
+            let mut bad_sid = sid;
+            bad_sid[0] ^= 0xFF;
+            assert!(base_r.verify(&committee, &pks, &bad_sid, &[]).is_err(), "cross-session replay must fail");
+
+            // (e) Cross-opening replay
+            let mut t = base_r.clone();
+            t.opening_seq += 1;
+            assert!(t.verify(&committee, &pks, &sid, &[]).is_err(), "cross-opening replay must fail");
+
+            // (f) Forged liar Ed25519 signature
+            let mut t = base_r.clone();
+            t.liar_attestation.signature[0] ^= 0x80;
+            assert!(t.verify(&committee, &pks, &sid, &[]).is_err(), "forged liar sig must fail");
+
+            // (g) Forged corroborator Ed25519 signature
+            let mut t = base_r.clone();
+            t.corroborators[0].signature[10] ^= 0x01;
+            assert!(t.verify(&committee, &pks, &sid, &[]).is_err(), "forged corroborator sig must fail");
+
+            // (h) Forged Merkle sibling hash
+            if !base_r.liar_attestation.merkle_proof.is_empty() {
+                let mut t = base_r.clone();
+                t.liar_attestation.merkle_proof[0].sibling[0] ^= 0x40;
+                assert!(t.verify(&committee, &pks, &sid, &[]).is_err(), "forged merkle sibling must fail");
+
+                let mut t = base_r.clone();
+                t.corroborators[0].merkle_proof[0].sibling_is_right = !t.corroborators[0].merkle_proof[0].sibling_is_right;
+                assert!(t.verify(&committee, &pks, &sid, &[]).is_err(), "forged merkle direction must fail");
+            }
+
+            // (i) Insufficient corroborators (t + e_live < t + 1 + e_live)
+            let mut t = base_r.clone();
+            t.corroborators.truncate(committee.t + committee.e);
+            assert!(t.verify(&committee, &pks, &sid, &[]).is_err(), "insufficient corroborators must fail");
+
+            // (j) Duplicate corroborator holder
+            let mut t = base_r.clone();
+            t.corroborators[1] = t.corroborators[0].clone();
+            assert!(t.verify(&committee, &pks, &sid, &[]).is_err(), "duplicate corroborator must fail");
+
+            // (k) Already-evicted holder cannot corroborate
+            let corr_h = base_r.corroborators[0].holder;
+            assert!(base_r.verify(&committee, &pks, &sid, &[corr_h]).is_err(), "evicted corroborator must fail");
+        }
+
+        // (l) Wrong bit_lane on binary receipt
+        let mut t = bin_r.clone();
+        t.bit_lane = (t.bit_lane + 1) % 64;
+        assert!(t.verify(&committee, &pks, &sid, &[]).is_err(), "wrong bit_lane must fail");
+
+        // 2. Eviction replay: chronological verification as liars are evicted one by one.
+        let mut ev_faults = faults;
+        ev_faults.evict_blamed = true;
+        ev_faults.lie_per_mille = 1000;
+        let mut ctx_ev = MpcCtx::with_committee(0xF162, 18, committee.clone(), ev_faults).unwrap();
+        let xs_ev: Vec<Sh> = (0..32).map(|i| ctx_ev.share_int(i + 1)).collect();
+        let _ = ctx_ev.mul_raw_slice(&xs_ev, &xs_ev);
+        let _ = ctx_ev.trunc_slice(&xs_ev, 4);
+        let ev_pks = ctx_ev.holder_verifying_keys().to_vec();
+        let ev_sid = *ctx_ev.session_id();
+        let mut ev_receipts = ctx_ev.byzantine_audit().slash_receipts.clone();
+        ev_receipts.sort_by_key(|r| r.opening_seq);
+        let mut evicted_prior: Vec<usize> = Vec::new();
+        let mut i = 0;
+        while i < ev_receipts.len() {
+            let seq = ev_receipts[i].opening_seq;
+            let mut newly = Vec::new();
+            while i < ev_receipts.len() && ev_receipts[i].opening_seq == seq {
+                ev_receipts[i].verify(&committee, &ev_pks, &ev_sid, &evicted_prior).unwrap();
+                newly.push(ev_receipts[i].holder);
+                i += 1;
+            }
+            for h in newly {
+                if !evicted_prior.contains(&h) {
+                    evicted_prior.push(h);
+                }
+            }
+        }
+        assert_eq!(ctx_ev.byzantine_audit().evicted, vec![2, 11]);
+    }
+
+    // -----------------------------------------------------------------------------------------------------
+    // T17: Client-boundary Byzantine share recovery (M61 & F_q) under corrupted first t+1 lanes
+    // -----------------------------------------------------------------------------------------------------
+    #[test]
+    fn falsifier_client_boundary_byzantine_corruption_recovery_m61_and_mod_q() {
+        for (t, n, e) in [(3usize, 13usize, 2usize), (8, 31, 4)] {
+            let committee = Committee::new(t, n, e).unwrap();
+            let faults = FaultPlan { dead: vec![0], ..FaultPlan::default() };
+            let mut ctx = MpcCtx::with_committee(0xF170 + n as u64, 18, committee, faults).unwrap();
+
+            // Corrupt `e` lanes right inside the FIRST `t + 1` non-dead holders (holders 1..=e)!
+            let secret: i64 = -123_456_789;
+            let sh = ctx.share_int(secret as i128);
+            let mut tampered_lanes = sh.lanes().to_vec();
+            for h in 1..=e {
+                tampered_lanes[h] = m61_add(tampered_lanes[h], 0xDEAD_BEEF + h as u64);
+            }
+            let tampered_sh = Sh::from_lanes(&tampered_lanes);
+            assert_eq!(ctx.open_raw(tampered_sh), secret, "open_raw must recover secret despite {e} corrupted first lanes");
+
+            for q in [P31_A as u64, P31_B as u64, dark_pouw::stream_reinspire::Q_STREAM] {
+                let v = 98_765_432 % q;
+                let shq = ctx.share_mod_q(v, q);
+                let mut qlanes = shq.lanes().to_vec();
+                for h in 1..=e {
+                    qlanes[h] = (qlanes[h] + 777 * h as u64 + 1) % q;
+                }
+                let tampered_q = ShQ::from_lanes(&qlanes);
+                assert_eq!(
+                    ctx.open_mod_q_client(&tampered_q, q),
+                    v,
+                    "open_mod_q_client(q={q}) must recover secret despite {e} corrupted first lanes"
+                );
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------------------
+    // T18: StreamBackend t-mismatch guard, sign-bit boundary, FaultPlan duplicates, & PadLease reclamation
+    // -----------------------------------------------------------------------------------------------------
+    #[test]
+    fn falsifier_stream_t_mismatch_sign_bit_boundary_fault_dups_and_pad_reclamation() {
+        // 1. Same N=13, different t (t=3 vs t=2) MUST be rejected by SingleKskMultiAStreamTrainBackend!
+        let c_t3 = Committee::new(3, 13, 2).unwrap();
+        let c_t2 = Committee::new(2, 13, 2).unwrap();
+        let mut stream_t3 = SingleKskMultiAStreamTrainBackend::new_for_committee(StreamParams::insecure_test(64), 0xF180, &c_t3);
+        let mut ctx_t2 = MpcCtx::with_committee(0xF181, 18, c_t2, FaultPlan::default()).unwrap();
+        let x: Vec<Sh> = (0..16).map(|i| ctx_t2.share_int(i + 1)).collect();
+        let w = vec![1i32; 16 * 8];
+        let err = stream_t3
+            .public_gemm_m61(1, &x, &w, 1, 16, 8, &mut ctx_t2, 18, 9)
+            .expect_err("same-N different-t committee mismatch must be rejected");
+        assert!(err.contains("t=3") && err.contains("t=2"), "unexpected error: {err}");
+
+        // 2. Tight sign-bit boundary: eff_bits == plane_bits must slice into >= 2 planes (0% RLWE bit-flips).
+        let mut ctx3 = MpcCtx::new(0xF182, 18);
+        let mut stream3 = SingleKskMultiAStreamTrainBackend::new(StreamParams::insecure_test(64), 0xF183);
+        let (b, k, n) = (2usize, 32usize, 8usize);
+        let w_big: Vec<i32> = (0..k * n).map(|i| if i % 2 == 0 { 127 } else { -127 }).collect();
+        let x_big: Vec<i64> = (0..b * k).map(|i| if i % 2 == 0 { 8000 } else { -8000 }).collect();
+        let x_big_sh: Vec<Sh> = x_big.iter().map(|&v| ctx3.share_int(v as i128)).collect();
+        let y_sh = stream3.public_gemm_m61(2, &x_big_sh, &w_big, b, k, n, &mut ctx3, 18, 13).unwrap();
+        for r in 0..b {
+            for j in 0..n {
+                let want: i64 = (0..k).map(|c| x_big[r * k + c] * w_big[c * n + j] as i64).sum();
+                assert_eq!(ctx3.open_raw(y_sh[r * n + j]), want, "tight sign-bit boundary must have 0 bit-flips");
+            }
+        }
+
+        // 3. FaultPlan::validate must reject duplicate indices in dead, slow, and liars.
+        assert!(FaultPlan { dead: vec![1, 1], ..FaultPlan::default() }.validate(&c_t3).is_err());
+        assert!(FaultPlan { slow: vec![2, 2], ..FaultPlan::default() }.validate(&c_t3).is_err());
+        assert!(FaultPlan { liars: vec![3, 3], ..FaultPlan::default() }.validate(&c_t3).is_err());
+
+        // 4. OfflineDealer PadLease RAII reclamation: zero unbounded memory growth!
+        assert_eq!(ctx3.live_matrix_pad_count(), 0);
+        let kept_transpose = {
+            let mut last_t = None;
+            for iter in 0..40 {
+                let m: Vec<Sh> = (0..16).map(|i| ctx3.share_int((iter + i) as i128)).collect();
+                let mm = ctx3.mask_matrix(&m, 4, 4);
+                if iter == 39 {
+                    last_t = Some(mm.transpose());
+                }
+            }
+            // Only the 1 pad referenced by `last_t` should remain live (all 39 earlier dropped pads reclaimed!).
+            assert_eq!(ctx3.live_matrix_pad_count(), 1);
+            last_t.unwrap()
+        };
+        assert_eq!(ctx3.live_matrix_pad_count(), 1);
+        drop(kept_transpose);
+        assert_eq!(ctx3.live_matrix_pad_count(), 0, "all matrix pads must be reclaimed & zeroized on drop");
+    }
+
+    // -----------------------------------------------------------------------------------------------------
+    // T19: Verifiable Multi-Dealer Preprocessing & Beaver Triple Sacrifice Verification
+    // -----------------------------------------------------------------------------------------------------
+    #[test]
+    fn falsifier_multi_dealer_sharing_and_beaver_triple_sacrifice_byzantine_rejection() {
+        let committee = Committee::new(3, 13, 2).unwrap();
+        let mut ctx = MpcCtx::with_committee(0xF190, 18, committee, FaultPlan::default()).unwrap();
+
+        // 5 independent dealers contribute batches of 32 shares; dealers 1 and 3 corrupt one share off degree-t.
+        let batch_len = 32usize;
+        let mut dealer_batches = Vec::new();
+        let mut honest_sum = vec![0u64; batch_len];
+        for d in 0..5usize {
+            let mut batch = Vec::with_capacity(batch_len);
+            for i in 0..batch_len {
+                let v = ((d as u64 + 1) * 1000 + i as u64 * 17) % M61;
+                let mut sh = ctx.share_int(v as i128);
+                if (d == 1 && i == 7) || (d == 3 && i == 25) {
+                    let mut lanes = sh.lanes().to_vec();
+                    lanes[5] = m61_add(lanes[5], 1); // breaks degree-t polynomial!
+                    sh = Sh::from_lanes(&lanes);
+                } else if d != 1 && d != 3 {
+                    honest_sum[i] = m61_add(honest_sum[i], v);
+                }
+                batch.push(sh);
+            }
+            dealer_batches.push(batch);
+        }
+        let (combined, daudit) = ctx.combine_multi_dealer_shares(&dealer_batches).unwrap();
+        assert_eq!(daudit.valid_dealers, vec![0, 2, 4]);
+        assert_eq!(daudit.blamed_dealers, vec![1, 3]);
+        for i in 0..batch_len {
+            assert_eq!(ctx.open_u64(combined[i]), honest_sum[i]);
+        }
+
+        // Beaver triple sacrifice: 24 candidate pairs, 4 with corrupted c != a * b.
+        let corrupt_set = [2usize, 9, 14, 21];
+        let mut pairs = Vec::new();
+        for i in 0..24usize {
+            let a = (i as u64 + 3) * 101;
+            let b = (i as u64 + 7) * 211;
+            let c_true = m61_mul(a, b);
+            let c = if corrupt_set.contains(&i) { m61_add(c_true, 1) } else { c_true };
+            let ap = (i as u64 + 19) * 307;
+            let bp = (i as u64 + 23) * 401;
+            let cp = m61_mul(ap, bp);
+            pairs.push((
+                (ctx.share_int(a as i128), ctx.share_int(b as i128), ctx.share_int(c as i128)),
+                (ctx.share_int(ap as i128), ctx.share_int(bp as i128), ctx.share_int(cp as i128)),
+            ));
+        }
+        let (accepted, baudit) = ctx.verify_beaver_triples_sacrifice(&pairs);
+        assert_eq!(baudit.triples_checked, 24);
+        assert_eq!(baudit.triples_accepted, 20);
+        assert_eq!(baudit.corrupt_triple_indices, corrupt_set.to_vec());
+        for (a, b, c) in accepted {
+            assert_eq!(m61_mul(ctx.open_u64(a), ctx.open_u64(b)), ctx.open_u64(c));
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------------------
+    // T20: Large (t=8, N=31, e=4) Committee End-to-End Primitives + Training under 4 Liars + 4 Dead + 4 Slow
+    // -----------------------------------------------------------------------------------------------------
+    #[test]
+    fn falsifier_large_committee_t8_n31_e4_end_to_end_training_bit_identical() {
+        let committee = Committee::new(8, 31, 4).unwrap();
+        assert_eq!(committee.quorum(4), 17);
+        assert_eq!(committee.max_stragglers(), 14);
+        let faults = FaultPlan {
+            dead: vec![0, 10, 20, 30],
+            slow: vec![1, 11, 21, 29],
+            liars: vec![3, 13, 23, 27],
+            lie_per_mille: 80,
+            lie_kinds: OpenKind::ALL,
+            evict_blamed: false,
+            seed: 0xF200,
+        };
+        let prec = PrecisionContract::default();
+        let mut ctx31 = MpcCtx::with_committee(0xF201, prec.frac_act, committee.clone(), faults).unwrap();
+        let mut ctx3 = MpcCtx::new(0xF202, prec.frac_act);
+
+        // 1. Primitives bit-identical to (1, 3, 0)
+        let pos31: Vec<Sh> = (0..32).map(|i| ctx31.share_f64(0.1 + i as f64 * 0.41, 18)).collect();
+        let pos3: Vec<Sh> = (0..32).map(|i| ctx3.share_f64(0.1 + i as f64 * 0.41, 18)).collect();
+        let sig31: Vec<Sh> = (0..32).map(|i| ctx31.share_f64(-8.5 + i as f64 * 0.55, 18)).collect();
+        let sig3: Vec<Sh> = (0..32).map(|i| ctx3.share_f64(-8.5 + i as f64 * 0.55, 18)).collect();
+        let open_all = |c: &MpcCtx, v: &[Sh]| -> Vec<i64> { v.iter().map(|&s| c.open_raw(s)).collect() };
+        let (r31, r3) = (ctx31.inv_sqrt_m61_scaled_slice(&pos31, 18, 18), ctx3.inv_sqrt_m61_scaled_slice(&pos3, 18, 18));
+        assert_eq!(open_all(&ctx31, &r31), open_all(&ctx3, &r3));
+        let (r31, r3) = (ctx31.recip_m61_scaled_slice(&pos31, 18, 18), ctx3.recip_m61_scaled_slice(&pos3, 18, 18));
+        assert_eq!(open_all(&ctx31, &r31), open_all(&ctx3, &r3));
+        let (r31, r3) = (ctx31.sigmoid_m61_slice(&sig31, 18), ctx3.sigmoid_m61_slice(&sig3, 18));
+        assert_eq!(open_all(&ctx31, &r31), open_all(&ctx3, &r3));
+        let (r31, r3) = (ctx31.ln_m61_slice(&pos31, 18), ctx3.ln_m61_slice(&pos3, 18));
+        assert_eq!(open_all(&ctx31, &r31), open_all(&ctx3, &r3));
+
+        // 2. End-to-end 2-layer hybrid forward + backward + AdamW step bit-identical to (1, 3, 0)!
+        let cfg = hybrid_micro_config();
+        let base = BonsaiBaseTrunk::random(cfg.clone(), 4, 0xF203);
+        let loras_init = init_loras_f64(&cfg, LoraProfile::AllLinear, 4, 0xF204);
+        let ds = synth_dataset(cfg.vocab_size, 1, 1, 4, 0xF205);
+        let mbs: Vec<(&[usize], &[usize])> = ds.iter().map(|(x, y)| (x.as_slice(), y.as_slice())).collect();
+
+        let run_one = |ctx: &mut MpcCtx| -> (f64, Vec<f64>) {
+            let mut loras: Vec<LayerLoraM61> =
+                loras_init.iter().map(|ll| LayerLoraM61::from_f64(ll, ctx, prec.frac_master)).collect();
+            let mut opt = {
+                let refs: Vec<&LoraAdapterM61> = loras.iter().flat_map(|l| l.active_refs()).collect();
+                M61LoraOptimizer::new(M61OptimizerConfig::adamw(8e-3, 0.01), prec, &refs, ctx)
+            };
+            let mut be = ClearRefTrainBackend::new();
+            let out = forward_backward_m61(&base, &loras, &mbs, 1, 4, 2, prec, CheckpointStrategy::ResidualPairB2, ctx, &mut be).unwrap();
+            let loss = ctx.open_f64(out.loss_sh, prec.frac_act);
+            let mut muts: Vec<&mut LoraAdapterM61> = loras.iter_mut().flat_map(|l| l.active_muts()).collect();
+            let grefs: Vec<&AdapterGradM61> = out.grads.iter().flat_map(|g| g.active_refs()).collect();
+            opt.step_adapters(&mut muts, &grefs, ctx);
+            let a0 = loras[0].active_refs()[0].open_to_f64(ctx).a;
+            (loss, a0)
+        };
+        let (loss3, a0_3) = run_one(&mut ctx3);
+        let (loss31, a0_31) = run_one(&mut ctx31);
+        assert_eq!(loss31, loss3, "(8, 31, 4) loss must be bit-identical to (1, 3, 0)");
+        assert_eq!(a0_31, a0_3, "(8, 31, 4) AdamW updated weights must be bit-identical to (1, 3, 0)");
+        assert_eq!(ctx31.audit_overflow_count(), 0);
+
+        let a = ctx31.byzantine_audit();
+        assert_eq!(a.blamed_holders, vec![3, 13, 23, 27], "exact 4 liars blamed, 0 honest blamed");
+        assert_eq!(a.dead_skipped, 4 * a.openings);
+        assert_eq!(a.stragglers_skipped, 10 * a.openings, "27 live holders, quorum 17 => 10 stragglers skipped");
+        assert_eq!(a.checked_openings, a.openings);
+        let pks = ctx31.holder_verifying_keys();
+        let sid = ctx31.session_id();
+        assert!(!a.slash_receipts.is_empty());
+        for r in &a.slash_receipts {
+            r.verify(&committee, pks, sid, &[]).unwrap_or_else(|e| panic!("(8,31,4) receipt verify failed: {e}"));
+        }
+        println!(
+            "[T20 (8,31,4)] loss={loss31:.5} bit-identical to (1,3,0) | openings={} corrected={} lies={} receipts={}",
+            a.openings, a.values_corrected, a.lies_injected, a.slash_receipts.len()
+        );
     }
 }
