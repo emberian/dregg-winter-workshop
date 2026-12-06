@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Fast `M61 = 2^61 - 1` prime-field arithmetic, generic prime-field arithmetic (supporting 58-bit Proth
 //! `Q_STREAM` and arbitrary primes `< 2^62`), Packed Shamir Secret Sharing (`l` slots, `N` holders, privacy
-//! threshold `t`, polynomial degree `d = t + l - 1`), optimistic Rotating-King `16 B` openings (using fastest
-//! `d + 1` responders for `p50` latency), end-of-layer `SCRAPE` dual-RS verification, and full Berlekamp-Welch
-//! error/erasure decoding fallback so dropouts and Byzantine liars never cause aborts.
+//! threshold `t`, polynomial degree `d = t + l - 1`), and verified openings.
+//!
+//! Every opening ([`PssContext::open_verified`] and its `open_d` / `open_2d` / `open_high` / `dik_deg_red`
+//! wrappers) runs an `O(N)` powers-of-`rho` `SCRAPE` dual-codeword check over all `N` shares before trusting
+//! the first `deg + 1`; on failure it falls back to Berlekamp-Welch, corrects up to `(N - deg - 1) / 2` liars
+//! and blames them. Openings with no redundancy (`N < deg + 2`) and corruption beyond the decoding radius abort
+//! instead of returning unchecked slots.
 
 use std::fmt;
 
@@ -557,8 +561,34 @@ pub fn lagrange_matrix_mod(xs: &[u64], ts: &[u64], q: u64) -> Vec<Vec<u64>> {
     out
 }
 
-/// Interpolate polynomial of degree `<= xs.len() - 1` through `(xs[i], ys[i])` mod `M61`, returning coefficients.
-pub fn poly_interp_m61(xs: &[u64], ys: &[u64]) -> Vec<u64> {
+/// Montgomery batch inversion over any prime `q < 2^62` (`M61` fast path): 1 inversion + `3n` multiplications.
+pub fn mod_batch_inv(vals: &[u64], q: u64) -> Vec<u64> {
+    if q == M61 {
+        return m61_batch_inv(vals);
+    }
+    let n = vals.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut pref = Vec::with_capacity(n);
+    let mut acc = 1u64;
+    for &v in vals {
+        assert_ne!(v, 0, "mod_batch_inv encountered zero");
+        acc = mod_mul(acc, v, q);
+        pref.push(acc);
+    }
+    let mut inv_acc = mod_inv(acc, q);
+    let mut out = vec![0u64; n];
+    for i in (1..n).rev() {
+        out[i] = mod_mul(inv_acc, pref[i - 1], q);
+        inv_acc = mod_mul(inv_acc, vals[i], q);
+    }
+    out[0] = inv_acc;
+    out
+}
+
+/// Interpolate polynomial of degree `<= xs.len() - 1` through `(xs[i], ys[i])` mod prime `q`, returning coefficients.
+pub fn poly_interp_mod(xs: &[u64], ys: &[u64], q: u64) -> Vec<u64> {
     let m = xs.len();
     assert_eq!(m, ys.len());
     if m == 0 {
@@ -568,31 +598,36 @@ pub fn poly_interp_m61(xs: &[u64], ys: &[u64]) -> Vec<u64> {
     prod[0] = 1;
     for (k, &xk) in xs.iter().enumerate() {
         for j in (1..=k + 1).rev() {
-            prod[j] = m61_sub(prod[j - 1], m61_mul(xk, prod[j]));
+            prod[j] = mod_sub(prod[j - 1], mod_mul(xk, prod[j], q), q);
         }
-        prod[0] = m61_neg(m61_mul(xk, prod[0]));
+        prod[0] = mod_neg(mod_mul(xk, prod[0], q), q);
     }
-    let bary = barycentric_weights_mod(xs, M61);
+    let bary = barycentric_weights_mod(xs, q);
     let mut coeffs = vec![0u64; m];
     let mut quot = vec![0u64; m];
     for i in 0..m {
-        let scale = m61_mul(ys[i], bary[i]);
+        let scale = mod_mul(ys[i], bary[i], q);
         if scale == 0 {
             continue;
         }
         quot[m - 1] = prod[m];
         for j in (0..m - 1).rev() {
-            quot[j] = m61_add(prod[j + 1], m61_mul(xs[i], quot[j + 1]));
+            quot[j] = mod_add(prod[j + 1], mod_mul(xs[i], quot[j + 1], q), q);
         }
         for j in 0..m {
-            coeffs[j] = m61_add(coeffs[j], m61_mul(scale, quot[j]));
+            coeffs[j] = mod_add(coeffs[j], mod_mul(scale, quot[j], q), q);
         }
     }
     coeffs
 }
 
-/// Exact polynomial long division `num / den` over `F_M61`. Returns `(quotient, remainder)`.
-pub fn poly_div_rem_m61(num: &[u64], den: &[u64]) -> (Vec<u64>, Vec<u64>) {
+/// Interpolate polynomial of degree `<= xs.len() - 1` through `(xs[i], ys[i])` mod `M61`, returning coefficients.
+pub fn poly_interp_m61(xs: &[u64], ys: &[u64]) -> Vec<u64> {
+    poly_interp_mod(xs, ys, M61)
+}
+
+/// Exact polynomial long division `num / den` over `F_q`. Returns `(quotient, remainder)`.
+pub fn poly_div_rem_mod(num: &[u64], den: &[u64], q: u64) -> (Vec<u64>, Vec<u64>) {
     let mut rem = num.to_vec();
     while rem.len() > 1 && *rem.last().unwrap() == 0 {
         rem.pop();
@@ -606,15 +641,15 @@ pub fn poly_div_rem_m61(num: &[u64], den: &[u64]) -> (Vec<u64>, Vec<u64>) {
     if rem.len() < d_len {
         return (vec![0], rem);
     }
-    let inv_lead = m61_inv(den[d_deg]);
+    let inv_lead = mod_inv(den[d_deg], q);
     let q_len = rem.len() - d_deg;
     let mut quot = vec![0u64; q_len];
     for k in (0..q_len).rev() {
-        let c = m61_mul(rem[k + d_deg], inv_lead);
+        let c = mod_mul(rem[k + d_deg], inv_lead, q);
         quot[k] = c;
         if c != 0 {
             for j in 0..=d_deg {
-                rem[k + j] = m61_sub(rem[k + j], m61_mul(c, den[j]));
+                rem[k + j] = mod_sub(rem[k + j], mod_mul(c, den[j], q), q);
             }
         }
     }
@@ -627,11 +662,16 @@ pub fn poly_div_rem_m61(num: &[u64], den: &[u64]) -> (Vec<u64>, Vec<u64>) {
     (quot, rem)
 }
 
+/// Exact polynomial long division `num / den` over `F_M61`. Returns `(quotient, remainder)`.
+pub fn poly_div_rem_m61(num: &[u64], den: &[u64]) -> (Vec<u64>, Vec<u64>) {
+    poly_div_rem_mod(num, den, M61)
+}
+
 // =========================================================================================================
-// Berlekamp-Welch Reed-Solomon Error & Erasure Decoder over F_M61
+// Berlekamp-Welch Reed-Solomon Error & Erasure Decoder over F_q
 // =========================================================================================================
 
-/// Output of Berlekamp-Welch decoding over `F_M61`.
+/// Output of Berlekamp-Welch decoding.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BerlekampWelchResult {
     /// Recovered polynomial coefficients (length `<= deg + 1`).
@@ -640,11 +680,20 @@ pub struct BerlekampWelchResult {
     pub liar_positions: Vec<usize>,
 }
 
-/// Error returned when the received shares exceed the unique Berlekamp-Welch error-correction radius.
+/// Errors of verified openings and Reed-Solomon decoding. Every variant is a fail-closed abort: no opening
+/// ever returns slots it could not check.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DecodeError {
     InsufficientShares { have: usize, need: usize },
     TooManyErrors { max_correctable: usize },
+    /// `received <= deg + 1`: the shares carry no redundancy, so a corrupted share cannot even be detected.
+    NoRedundancy { deg: usize, received: usize },
+    /// Share vector length did not match the committee size.
+    ShareLengthMismatch { got: usize, expected: usize },
+    /// The King's per-holder broadcast does not lie on one degree-`(l - 1)` polynomial.
+    KingBroadcastInconsistent,
+    /// The King's broadcast is a valid degree-`(l - 1)` encoding of the wrong slot values.
+    KingBroadcastMismatch { slot: usize },
 }
 
 impl fmt::Display for DecodeError {
@@ -656,23 +705,40 @@ impl fmt::Display for DecodeError {
             Self::TooManyErrors { max_correctable } => {
                 write!(f, "corrupted shares exceed unique Berlekamp-Welch radius e={max_correctable}")
             }
+            Self::NoRedundancy { deg, received } => {
+                write!(
+                    f,
+                    "refusing unverifiable opening: {received} shares of a degree-{deg} polynomial carry no redundancy (need >= {})",
+                    deg + 2
+                )
+            }
+            Self::ShareLengthMismatch { got, expected } => {
+                write!(f, "share vector length mismatch: got {got}, expected {expected}")
+            }
+            Self::KingBroadcastInconsistent => {
+                write!(f, "King broadcast is not a degree-(l-1) encoding (inconsistent per-holder values)")
+            }
+            Self::KingBroadcastMismatch { slot } => {
+                write!(f, "King broadcast disagrees with the verified opening at slot {slot}")
+            }
         }
     }
 }
 
 impl std::error::Error for DecodeError {}
 
-/// Exact Berlekamp-Welch decoder over `F_M61` for a degree `<= deg` polynomial given `m = xs.len()`
-/// responding shares `(xs[i], ys[i])` (automatically handling arbitrary dropouts/erasures AND up to
-/// `e = (m - deg - 1) / 2` Byzantine liars!).
+/// Exact Berlekamp-Welch decoder over prime `q < 2^62` for a degree `<= deg` polynomial given `m = xs.len()`
+/// responding shares `(xs[i], ys[i])`, correcting up to `e = (m - deg - 1) / 2` Byzantine liars (dropouts are
+/// simply absent from `xs`).
 ///
 /// Solves the homogeneous linear system `Q(x_i) - y_i E(x_i) = 0` (`deg(Q) <= deg + e`, `deg(E) <= e`):
 /// any nonzero nullspace vector `(Q, E)` satisfies `Q(X) / E(X) = P(X)` identically with zero remainder
 /// whenever the actual error count is `<= e`.
-pub fn berlekamp_welch_decode_m61(
+pub fn berlekamp_welch_decode_mod(
     xs: &[u64],
     ys: &[u64],
     deg: usize,
+    q: u64,
 ) -> Result<BerlekampWelchResult, DecodeError> {
     let m = xs.len();
     assert_eq!(m, ys.len());
@@ -681,42 +747,35 @@ pub fn berlekamp_welch_decode_m61(
     }
     let max_e = (m - deg - 1) / 2;
     if max_e == 0 {
-        // Pure erasure decoding: unique interpolation on deg + 1 points, check any extra points.
-        let poly = poly_interp_m61(&xs[..=deg], &ys[..=deg]);
-        let mut liars = Vec::new();
-        for i in 0..m {
-            if poly_eval_m61(&poly, xs[i]) != ys[i] {
-                liars.push(i);
-            }
+        // Detection only: unique interpolation on deg + 1 points, any disagreeing extra point is uncorrectable.
+        let poly = poly_interp_mod(&xs[..=deg], &ys[..=deg], q);
+        if (0..m).all(|i| poly_eval_mod(&poly, xs[i], q) == ys[i]) {
+            return Ok(BerlekampWelchResult { poly, liar_positions: Vec::new() });
         }
-        return if liars.is_empty() {
-            Ok(BerlekampWelchResult { poly, liar_positions: liars })
-        } else {
-            Err(DecodeError::TooManyErrors { max_correctable: 0 })
-        };
+        return Err(DecodeError::TooManyErrors { max_correctable: 0 });
     }
 
     // Unknowns: q_0..q_{deg+max_e} (count = deg + max_e + 1), e_0..e_{max_e} (count = max_e + 1).
     let n_q = deg + max_e + 1;
     let n_e = max_e + 1;
-    let ncols = n_q + n_e; // deg + 2*max_e + 2 <= m + 1
+    let ncols = n_q + n_e;
     let mut mat = vec![vec![0u64; ncols]; m];
     for i in 0..m {
         let x = xs[i];
-        let neg_y = m61_neg(ys[i]);
+        let neg_y = mod_neg(ys[i], q);
         let mut xp = 1u64;
         for j in 0..n_q {
             mat[i][j] = xp;
-            xp = m61_mul(xp, x);
+            xp = mod_mul(xp, x, q);
         }
         let mut xp_e = 1u64;
         for j in 0..n_e {
-            mat[i][n_q + j] = m61_mul(neg_y, xp_e);
-            xp_e = m61_mul(xp_e, x);
+            mat[i][n_q + j] = mod_mul(neg_y, xp_e, q);
+            xp_e = mod_mul(xp_e, x, q);
         }
     }
 
-    // Reduced row echelon form over F_M61 to extract a guaranteed nonzero nullspace vector.
+    // Reduced row echelon form to extract a nonzero nullspace vector.
     let mut pivot_cols = Vec::with_capacity(ncols);
     let mut row = 0usize;
     for col in 0..ncols {
@@ -727,16 +786,16 @@ pub fn berlekamp_welch_decode_m61(
             continue;
         };
         mat.swap(row, piv);
-        let inv = m61_inv(mat[row][col]);
+        let inv = mod_inv(mat[row][col], q);
         for c in col..ncols {
-            mat[row][c] = m61_mul(mat[row][c], inv);
+            mat[row][c] = mod_mul(mat[row][c], inv, q);
         }
         for r in 0..m {
             if r != row && mat[r][col] != 0 {
                 let factor = mat[r][col];
                 for c in col..ncols {
-                    let sub = m61_mul(factor, mat[row][c]);
-                    mat[r][c] = m61_sub(mat[r][c], sub);
+                    let sub = mod_mul(factor, mat[row][c], q);
+                    mat[r][c] = mod_sub(mat[r][c], sub, q);
                 }
             }
         }
@@ -744,8 +803,6 @@ pub fn berlekamp_welch_decode_m61(
         row += 1;
     }
 
-    // Find a free column (there is at least 1 since rank <= m and if true errors <= max_e,
-    // a nonzero (Q, E) solution is guaranteed to lie in ker(mat)).
     let mut is_pivot = vec![false; ncols];
     for &pc in &pivot_cols {
         is_pivot[pc] = true;
@@ -757,7 +814,7 @@ pub fn berlekamp_welch_decode_m61(
     let mut sol = vec![0u64; ncols];
     sol[free_col] = 1;
     for (r, &pc) in pivot_cols.iter().enumerate() {
-        sol[pc] = m61_neg(mat[r][free_col]);
+        sol[pc] = mod_neg(mat[r][free_col], q);
     }
 
     let q_poly = &sol[..n_q];
@@ -765,22 +822,93 @@ pub fn berlekamp_welch_decode_m61(
     if e_poly.iter().all(|&c| c == 0) {
         return Err(DecodeError::TooManyErrors { max_correctable: max_e });
     }
-    let (mut p_poly, rem) = poly_div_rem_m61(q_poly, e_poly);
+    let (mut p_poly, rem) = poly_div_rem_mod(q_poly, e_poly, q);
     if rem.iter().any(|&c| c != 0) || p_poly.len() > deg + 1 {
         return Err(DecodeError::TooManyErrors { max_correctable: max_e });
     }
     p_poly.resize(deg + 1, 0);
 
-    let mut liars = Vec::new();
-    for i in 0..m {
-        if poly_eval_m61(&p_poly, xs[i]) != ys[i] {
-            liars.push(i);
-        }
-    }
+    let liars: Vec<usize> = (0..m).filter(|&i| poly_eval_mod(&p_poly, xs[i], q) != ys[i]).collect();
     if liars.len() > max_e {
         return Err(DecodeError::TooManyErrors { max_correctable: max_e });
     }
     Ok(BerlekampWelchResult { poly: p_poly, liar_positions: liars })
+}
+
+/// Exact Berlekamp-Welch decoder over `F_M61` (see [`berlekamp_welch_decode_mod`]).
+pub fn berlekamp_welch_decode_m61(
+    xs: &[u64],
+    ys: &[u64],
+    deg: usize,
+) -> Result<BerlekampWelchResult, DecodeError> {
+    berlekamp_welch_decode_mod(xs, ys, deg, M61)
+}
+
+// =========================================================================================================
+// O(N) Powers-of-rho SCRAPE Dual Reed-Solomon Check
+// =========================================================================================================
+
+/// Fiat-Shamir challenge `rho in [1, q)` for one `SCRAPE` check, binding [`SCRAPE_FS_DOMAIN`], `sub_domain`,
+/// `(q, deg, l)`, every evaluation point and every received share value.
+pub fn scrape_rho(sub_domain: &[u8], q: u64, deg: usize, l: usize, xs: &[u64], ys: &[u64]) -> u64 {
+    let mut h = blake3::Hasher::new();
+    h.update(SCRAPE_FS_DOMAIN);
+    h.update(sub_domain);
+    h.update(&q.to_le_bytes());
+    h.update(&(deg as u64).to_le_bytes());
+    h.update(&(l as u64).to_le_bytes());
+    h.update(&(xs.len() as u64).to_le_bytes());
+    for &x in xs {
+        h.update(&x.to_le_bytes());
+    }
+    for &y in ys {
+        h.update(&y.to_le_bytes());
+    }
+    let mut xof = h.finalize_xof();
+    let mask = q.next_power_of_two() - 1;
+    let mut word = [0u8; 8];
+    loop {
+        xof.fill(&mut word);
+        let v = u64::from_le_bytes(word) & mask;
+        if v != 0 && v < q {
+            return v;
+        }
+    }
+}
+
+/// `SCRAPE` dual-codeword test: returns `true` iff `ys` is consistent with a polynomial of degree `<= deg`
+/// through `xs`, except with probability `<= (m - deg - 2) / q` over `rho`.
+///
+/// `(ys_j)` lies on a degree-`<= deg` polynomial iff every syndrome `s_k = sum_j w_j x_j^k y_j` vanishes for
+/// `k < m - deg - 1` (`w_j` the barycentric weights of `xs`, i.e. the generalized-RS dual code). The test
+/// evaluates the single combination `S(rho) = sum_k rho^k s_k = sum_j w_j y_j G_j` with the closed form
+/// `G_j = ((rho x_j)^D - 1) / (rho x_j - 1)`, so it costs `O(m log D)` multiplications plus one batch inversion
+/// and ONE dot product. A nonzero syndrome vector makes `S` a nonzero polynomial of degree `< D` in `rho`.
+///
+/// Requires `m >= deg + 2` (with `m == deg + 1` there is no dual code and nothing can be detected).
+pub fn scrape_dual_check(xs: &[u64], bary: &[u64], ys: &[u64], deg: usize, rho: u64, q: u64) -> bool {
+    let m = xs.len();
+    assert_eq!(bary.len(), m);
+    assert_eq!(ys.len(), m);
+    assert!(m >= deg + 2, "scrape_dual_check needs m >= deg + 2");
+    let dual_len = (m - deg - 1) as u64;
+    let mut num = Vec::with_capacity(m);
+    let mut den = Vec::with_capacity(m);
+    for &x in xs {
+        let t = mod_mul(rho, x, q);
+        if t == 1 {
+            num.push(dual_len % q);
+            den.push(1);
+        } else {
+            num.push(mod_sub(mod_pow(t, dual_len, q), 1, q));
+            den.push(mod_sub(t, 1, q));
+        }
+    }
+    let den_inv = mod_batch_inv(&den, q);
+    let weights: Vec<u64> = (0..m)
+        .map(|j| mod_mul(mod_mul(bary[j], num[j], q), den_inv[j], q))
+        .collect();
+    mod_dot(&weights, ys, q) == 0
 }
 
 // =========================================================================================================
@@ -835,6 +963,26 @@ pub struct KingOpeningResult {
     /// Whether the optimistic fastest-`(deg + 1)` reconstruction passed `SCRAPE` without invoking fallback.
     pub optimistic_hit: bool,
     /// Holder IDs caught lying during Berlekamp-Welch fallback (empty on happy path).
+    pub blamed_holders: Vec<usize>,
+}
+
+/// Outcome of a verified opening ([`PssContext::open_verified`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedOpening {
+    /// Reconstructed `l` slot values.
+    pub slots: Vec<u64>,
+    /// Holders whose shares Berlekamp-Welch corrected (empty when `SCRAPE` passed).
+    pub blamed_holders: Vec<usize>,
+    /// Whether the `O(N)` `SCRAPE` check passed so no decoding was needed.
+    pub optimistic_hit: bool,
+}
+
+/// Output of [`PssContext::dik_deg_red`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DegreeReduction {
+    /// Fresh degree-`d` shares at all `N` holders.
+    pub shares: Vec<u64>,
+    /// Holders blamed by the verified degree-`2d` masked opening.
     pub blamed_holders: Vec<usize>,
 }
 
@@ -977,32 +1125,85 @@ impl PssContext {
         (self.share_deg(slots, self.d, rng), self.share_deg(slots, 2 * self.d, rng))
     }
 
-    /// Reconstruct `l` slots from the first `d + 1` shares.
-    pub fn open_d(&self, shares: &[u64]) -> Vec<u64> {
-        assert!(shares.len() >= self.d + 1);
-        (0..self.l)
-            .map(|s| mod_dot(&self.d_to_beta[s], &shares[..=self.d], self.q))
-            .collect()
+    /// Verified opening of `l` slots from ALL `N` holder contributions to a degree-`<= deg` sharing.
+    ///
+    /// Happy path: ONE `O(N)` powers-of-`rho` `SCRAPE` dual-codeword check ([`scrape_dual_check`], Fiat-Shamir
+    /// `rho` bound to every received share) followed by interpolation of the first `deg + 1` shares. If `SCRAPE`
+    /// fires, Berlekamp-Welch decodes over all `N` shares, corrects up to `(N - deg - 1) / 2` liars and blames
+    /// them exactly; beyond that radius the opening aborts. With `N < deg + 2` the shares carry no redundancy
+    /// and the opening refuses to run ([`DecodeError::NoRedundancy`]) instead of interpolating unchecked.
+    pub fn open_verified(&self, shares: &[u64], deg: usize) -> Result<VerifiedOpening, DecodeError> {
+        if self.scrape_passes(shares, deg)? {
+            return Ok(VerifiedOpening {
+                slots: self.interpolate_first(shares, deg),
+                blamed_holders: Vec::new(),
+                optimistic_hit: true,
+            });
+        }
+        let bw = berlekamp_welch_decode_mod(&self.alphas, shares, deg, self.q)?;
+        let slots = self.betas.iter().map(|&b| poly_eval_mod(&bw.poly, b, self.q)).collect();
+        Ok(VerifiedOpening {
+            slots,
+            blamed_holders: bw.liar_positions,
+            optimistic_hit: false,
+        })
     }
 
-    /// Reconstruct `l` slots from the first `d + l` shares (degree `d + l - 1`).
-    pub fn open_high(&self, shares: &[u64]) -> Vec<u64> {
-        let mat = self.dl_to_beta.as_ref().expect("d + l <= N required for open_high");
-        let k = self.deg_high() + 1;
-        assert!(shares.len() >= k);
-        (0..self.l).map(|s| mod_dot(&mat[s], &shares[..k], self.q)).collect()
+    /// The `O(N)` `SCRAPE` check alone: `Ok(true)` iff all `N` shares lie on one degree-`<= deg` polynomial
+    /// (up to `(N - deg - 2) / q` false-accept probability). Errors when the check is impossible.
+    pub fn scrape_passes(&self, shares: &[u64], deg: usize) -> Result<bool, DecodeError> {
+        if shares.len() != self.n {
+            return Err(DecodeError::ShareLengthMismatch {
+                got: shares.len(),
+                expected: self.n,
+            });
+        }
+        if self.n < deg + 2 {
+            return Err(DecodeError::NoRedundancy { deg, received: self.n });
+        }
+        let rho = scrape_rho(b"/open", self.q, deg, self.l, &[self.n as u64], shares);
+        Ok(scrape_dual_check(&self.alphas, &self.alpha_bary, shares, deg, rho, self.q))
     }
 
-    /// Reconstruct `l` slots from the first `2d + 1` shares (degree `2d`).
-    pub fn open_2d(&self, shares: &[u64]) -> Vec<u64> {
-        let mat = self.d2_to_beta.as_ref().expect("2d + 1 <= N required for open_2d");
-        assert!(shares.len() >= 2 * self.d + 1);
-        (0..self.l).map(|s| mod_dot(&mat[s], &shares[..=2 * self.d], self.q)).collect()
+    /// Verified opening of a degree-`d` sharing (see [`Self::open_verified`]).
+    pub fn open_d(&self, shares: &[u64]) -> Result<VerifiedOpening, DecodeError> {
+        self.open_verified(shares, self.d)
     }
 
-    /// Reconstruct `l` slots from an arbitrary responder subset `(holder_ids, values)` of length `deg + 1`
-    /// (supports `p50` fastest-`(deg + 1)` arrivals with arbitrary stragglers/dropouts!).
-    pub fn open_from_subset(&self, holder_ids: &[usize], values: &[u64], deg: usize) -> Vec<u64> {
+    /// Verified opening of a degree-`(d + l - 1)` sharing (see [`Self::open_verified`]).
+    pub fn open_high(&self, shares: &[u64]) -> Result<VerifiedOpening, DecodeError> {
+        self.open_verified(shares, self.deg_high())
+    }
+
+    /// Verified opening of a degree-`2d` sharing (see [`Self::open_verified`]).
+    pub fn open_2d(&self, shares: &[u64]) -> Result<VerifiedOpening, DecodeError> {
+        self.open_verified(shares, 2 * self.d)
+    }
+
+    /// Interpolate the `l` slots from the first `deg + 1` shares. Callers must have verified the shares.
+    fn interpolate_first(&self, shares: &[u64], deg: usize) -> Vec<u64> {
+        let k = deg + 1;
+        let mat = if deg == self.d {
+            Some(&self.d_to_beta)
+        } else if deg == 2 * self.d {
+            self.d2_to_beta.as_ref()
+        } else if deg == self.deg_high() {
+            self.dl_to_beta.as_ref()
+        } else {
+            None
+        };
+        match mat {
+            Some(m) => (0..self.l).map(|s| mod_dot(&m[s], &shares[..k], self.q)).collect(),
+            None => {
+                let m = lagrange_matrix_mod(&self.alphas[..k], &self.betas, self.q);
+                (0..self.l).map(|s| mod_dot(&m[s], &shares[..k], self.q)).collect()
+            }
+        }
+    }
+
+    /// Interpolate the `l` slots from an arbitrary responder subset `(holder_ids, values)` of length `deg + 1`.
+    /// Callers must have verified the subset against the full arrival set first.
+    fn interpolate_subset(&self, holder_ids: &[usize], values: &[u64], deg: usize) -> Vec<u64> {
         assert_eq!(holder_ids.len(), deg + 1);
         assert_eq!(values.len(), deg + 1);
         let xs: Vec<u64> = holder_ids.iter().map(|&id| self.alphas[id]).collect();
@@ -1010,16 +1211,56 @@ impl PssContext {
         (0..self.l).map(|s| mod_dot(&mat[s], values, self.q)).collect()
     }
 
-    /// Rotating-King `DIK` degree reduction (`1` round, `16 B`/party/poly):
-    /// Reduces `z_2d` (degree `<= 2d`) to fresh degree-`d` using offline double-sharing `(r_d, r_2d)`.
-    pub fn dik_deg_red(&self, z_2d: &[u64], r_d: &[u64], r_2d: &[u64]) -> Vec<u64> {
-        assert_eq!(z_2d.len(), self.n);
-        assert_eq!(r_d.len(), self.n);
-        assert_eq!(r_2d.len(), self.n);
+    /// Holder-side check of a King's per-holder broadcast `claimed_evals[i] = C(alpha_i)` for the masked
+    /// opening of `masked` (degree `<= deg`).
+    ///
+    /// The masked shares are uniformly random, so the King's output is a deterministic function of public data:
+    /// every holder can require that (1) `claimed_evals` lies on ONE degree-`(l - 1)` polynomial (no per-holder
+    /// equivocation) and (2) its slots equal the verified opening of `masked`. Returns the verified slots.
+    pub fn check_king_broadcast(
+        &self,
+        masked: &[u64],
+        deg: usize,
+        claimed_evals: &[u64],
+    ) -> Result<Vec<u64>, DecodeError> {
+        if claimed_evals.len() != self.n {
+            return Err(DecodeError::ShareLengthMismatch {
+                got: claimed_evals.len(),
+                expected: self.n,
+            });
+        }
+        let deg_pub = self.l - 1;
+        let rho = scrape_rho(b"/king-broadcast", self.q, deg_pub, self.l, &[self.n as u64], claimed_evals);
+        if !scrape_dual_check(&self.alphas, &self.alpha_bary, claimed_evals, deg_pub, rho, self.q) {
+            return Err(DecodeError::KingBroadcastInconsistent);
+        }
+        let opened = self.open_verified(masked, deg)?;
+        let claimed_slots = self.interpolate_first(claimed_evals, deg_pub);
+        if let Some(slot) = (0..self.l).find(|&s| claimed_slots[s] != opened.slots[s]) {
+            return Err(DecodeError::KingBroadcastMismatch { slot });
+        }
+        Ok(opened.slots)
+    }
+
+    /// Rotating-King `DIK` degree reduction (`1` round, `16 B`/party/poly): reduces `z_2d` (degree `<= 2d`) to a
+    /// fresh degree-`d` sharing using an offline double-sharing `(r_d, r_2d)`. The masked degree-`2d` opening is
+    /// verified ([`Self::open_2d`]); liars corrected by Berlekamp-Welch are reported in `blamed_holders`.
+    pub fn dik_deg_red(&self, z_2d: &[u64], r_d: &[u64], r_2d: &[u64]) -> Result<DegreeReduction, DecodeError> {
+        for v in [z_2d, r_d, r_2d] {
+            if v.len() != self.n {
+                return Err(DecodeError::ShareLengthMismatch {
+                    got: v.len(),
+                    expected: self.n,
+                });
+            }
+        }
         let masked: Vec<u64> = (0..self.n).map(|i| mod_add(z_2d[i], r_2d[i], self.q)).collect();
-        let c_slots = self.open_2d(&masked);
-        let c_evals = self.encode_public(&c_slots);
-        (0..self.n).map(|i| mod_sub(c_evals[i], r_d[i], self.q)).collect()
+        let opened = self.open_2d(&masked)?;
+        let c_evals = self.encode_public(&opened.slots);
+        Ok(DegreeReduction {
+            shares: (0..self.n).map(|i| mod_sub(c_evals[i], r_d[i], self.q)).collect(),
+            blamed_holders: opened.blamed_holders,
+        })
     }
 
     /// Check whether `shares` (all `N` evaluations) lie on a polynomial of degree `<= deg`.
@@ -1038,13 +1279,12 @@ impl PssContext {
     }
 
     /// Grief-free Rotating-King opening over `M61` with `p50` fastest-`(deg + 1)` optimistic path +
-    /// BLAKE3 Fiat-Shamir (`"DRG-SCRAPE-FS-v1"`) `SCRAPE` dual-RS verification + Berlekamp-Welch / erasure
-    /// fallback (ZERO aborts on dropouts or liars!).
+    /// `O(m)` powers-of-`rho` `SCRAPE` over ALL responders + Berlekamp-Welch fallback.
     ///
     /// `arrivals` is ordered by arrival latency: `(holder_id, share_value)` for every responding holder
-    /// (dropouts are simply omitted from `arrivals`; liars supply corrupted `share_value`).
-    /// Dual check randomness `g(X)` is derived strictly from a BLAKE3 Fiat-Shamir transcript binding
-    /// `(N, deg, l, batch_idx)` and commitments to ALL responding `(holder_id, share_value)` entries.
+    /// (dropouts are simply omitted; liars supply corrupted values). The Fiat-Shamir `rho` binds `batch_idx`
+    /// and every `(holder_id, share_value)` entry. With only `deg + 1` arrivals nothing can be checked, so the
+    /// opening fails closed with [`DecodeError::NoRedundancy`] rather than trusting the fastest responders.
     pub fn rotating_king_open_grief_free(
         &self,
         batch_idx: usize,
@@ -1057,51 +1297,26 @@ impl PssContext {
         if m < deg + 1 {
             return Err(DecodeError::InsufficientShares { have: m, need: deg + 1 });
         }
+        if m < deg + 2 {
+            return Err(DecodeError::NoRedundancy { deg, received: m });
+        }
 
-        // 1. Optimistic p50 fastest-(deg + 1) King interpolation:
-        let fast = &arrivals[..=deg];
-        let fast_ids: Vec<usize> = fast.iter().map(|&(id, _)| id).collect();
-        let fast_vals: Vec<u64> = fast.iter().map(|&(_, v)| v).collect();
-
-        // 2. End-of-layer BLAKE3 Fiat-Shamir SCRAPE dual-RS check across ALL responding arrivals!
-        //    Binds (N, deg, l, batch_idx) + full arrival share commitment BEFORE deriving dual weights g.
         let all_xs: Vec<u64> = arrivals.iter().map(|&(id, _)| self.alphas[id]).collect();
         let all_ys: Vec<u64> = arrivals.iter().map(|&(_, v)| v).collect();
-        let scrape_ok = if m > deg + 1 {
-            let bary = if m == self.n && arrivals.iter().enumerate().all(|(i, &(id, _))| i == id) {
-                self.alpha_bary.clone()
-            } else {
-                barycentric_weights_mod(&all_xs, M61)
-            };
-            let dual_deg = m - deg - 2;
-            let mut commit_h = blake3::Hasher::new();
-            commit_h.update(SCRAPE_FS_DOMAIN);
-            commit_h.update(b"/king-arrivals");
-            commit_h.update(&(batch_idx as u64).to_le_bytes());
-            commit_h.update(&(m as u64).to_le_bytes());
-            for &(id, val) in arrivals {
-                commit_h.update(&(id as u64).to_le_bytes());
-                commit_h.update(&val.to_le_bytes());
-            }
-            let arrival_commit = *commit_h.finalize().as_bytes();
-            let (g_coeffs, _) = derive_scrape_dual_coeffs(
-                b"/king-open",
-                self.n,
-                deg,
-                self.l,
-                &[arrival_commit],
-                dual_deg,
-            );
-            let v_perp: Vec<u64> = (0..m)
-                .map(|j| m61_mul(bary[j], poly_eval_m61(&g_coeffs, all_xs[j])))
-                .collect();
-            m61_dot(&v_perp, &all_ys) == 0
+        let bary = if m == self.n && arrivals.iter().enumerate().all(|(i, &(id, _))| i == id) {
+            self.alpha_bary.clone()
         } else {
-            true
+            barycentric_weights_mod(&all_xs, M61)
         };
+        let mut sub = b"/king-arrivals".to_vec();
+        sub.extend_from_slice(&(batch_idx as u64).to_le_bytes());
+        let rho = scrape_rho(&sub, M61, deg, self.l, &all_xs, &all_ys);
 
-        if scrape_ok {
-            let slots = self.open_from_subset(&fast_ids, &fast_vals, deg);
+        if scrape_dual_check(&all_xs, &bary, &all_ys, deg, rho, M61) {
+            let fast = &arrivals[..=deg];
+            let fast_ids: Vec<usize> = fast.iter().map(|&(id, _)| id).collect();
+            let fast_vals: Vec<u64> = fast.iter().map(|&(_, v)| v).collect();
+            let slots = self.interpolate_subset(&fast_ids, &fast_vals, deg);
             let compressed_evals = self.encode_public(&slots);
             return Ok(KingOpeningResult {
                 king_id,
@@ -1113,8 +1328,7 @@ impl PssContext {
             });
         }
 
-        // 3. SCRAPE detected corruption! Fall back to Berlekamp-Welch decoding over ALL responding arrivals
-        //    (simultaneously tolerating all dropouts + up to floor((m - deg - 1)/2) liars with ZERO abort!).
+        // SCRAPE detected corruption: Berlekamp-Welch over ALL responding arrivals.
         let bw = berlekamp_welch_decode_m61(&all_xs, &all_ys, deg)?;
         let slots: Vec<u64> = self.betas.iter().map(|&b| poly_eval_m61(&bw.poly, b)).collect();
         let compressed_evals = self.encode_public(&slots);

@@ -17,7 +17,7 @@
 //!    even at extreme forget gate `alpha = 1e-4`, generalized to `TreeShape` speculative trees, and `7.94x` less
 //!    communication than `8x` matrix mux!).
 
-use crate::packed_pss::{m61_add, m61_mul, PssContext, M61};
+use crate::packed_pss::{m61_add, m61_mul, DecodeError, PssContext, M61};
 
 /// Constant speculative draft batch size per conveyor tick (`T = 8`).
 pub const T_MTP: usize = 8;
@@ -412,7 +412,7 @@ pub fn conv1d_rollback_packed_m61(
     sh_drafts: &[Vec<u64>; T_MTP],
     sh_ek_rep: &[Vec<u64>; T_MTP],
     double_sharings: &[(Vec<u64>, Vec<u64>); 3],
-) -> [Vec<u64>; 3] {
+) -> Result<[Vec<u64>; 3], DecodeError> {
     assert_eq!(ctx.q, M61);
     let n = ctx.n;
     let mut z: Vec<&[u64]> = Vec::with_capacity(3 + T_MTP);
@@ -422,7 +422,8 @@ pub fn conv1d_rollback_packed_m61(
     for d in sh_drafts {
         z.push(d);
     }
-    std::array::from_fn(|r| {
+    let mut out: [Vec<u64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for (r, slot_out) in out.iter_mut().enumerate() {
         // Local degree-2d inner product: sum_{j=0}^7 [[e_k[j]]]_d * [[Z[j + 1 + r]]]_d
         let mut acc_2d = vec![0u64; n];
         for j in 0..T_MTP {
@@ -430,9 +431,10 @@ pub fn conv1d_rollback_packed_m61(
                 acc_2d[i] = m61_add(acc_2d[i], m61_mul(sh_ek_rep[j][i], z[j + 1 + r][i]));
             }
         }
-        // 1 fused DIK degree reduction back to degree d!
-        ctx.dik_deg_red(&acc_2d, &double_sharings[r].0, &double_sharings[r].1)
-    })
+        // 1 fused DIK degree reduction back to degree d (verified degree-2d opening)!
+        *slot_out = ctx.dik_deg_red(&acc_2d, &double_sharings[r].0, &double_sharings[r].1)?.shares;
+    }
+    Ok(out)
 }
 
 // =========================================================================================================
@@ -707,7 +709,7 @@ pub fn gdn_row_rollback_packed_m61(
     sh_k_i_rep_d: &[Vec<u64>; T_MTP],
     sh_delta_tilde_d: &[Vec<u64>; T_MTP],
     double_sharing: &(Vec<u64>, Vec<u64>),
-) -> Vec<u64> {
+) -> Result<Vec<u64>, DecodeError> {
     assert_eq!(ctx.q, M61);
     let n = ctx.n;
     let mut acc_2d = vec![0u64; n];
@@ -718,5 +720,5 @@ pub fn gdn_row_rollback_packed_m61(
         }
         acc_2d[p] = s;
     }
-    ctx.dik_deg_red(&acc_2d, &double_sharing.0, &double_sharing.1)
+    Ok(ctx.dik_deg_red(&acc_2d, &double_sharing.0, &double_sharing.1)?.shares)
 }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! `93.3x` Fused Algebraic Packed `StreamReinsPIRe` Bridge (Regime B), Cross-`(User x MTP-Token)`
+//! Fused Algebraic Packed `StreamReinsPIRe` Bridge (Regime B), Cross-`(User x MTP-Token)`
 //! Uniform-Share Projection Adapter (Regime A, `0` GEMM repack!), and [`ShareFountainBackend`] wiring
 //! for `bonsai-model`.
 //!
@@ -13,7 +13,7 @@
 //!   small-noise share `E_b(alpha_i)` AND **mandatory degree-`2d` zero-slot blinding `[[0]]_{2d}`** (eliminating
 //!   the 100% degree distinguisher between `x = 0` and `x != 0`!), uploading ONLY `K / l` scalars/holder!
 //! - **GPU-Prepacked `B*_b(alpha_i)` + Packed BFV Decryption (`Q_STREAM -> M61`):** GPU pre-packs public `b*`
-//!   into `N_out / l` scalars/holder (`108x` smaller egress); holders decrypt in the packed domain and lift
+//!   into `N_out / l` scalars/holder (`l`-fold smaller egress); holders decrypt in the packed domain and lift
 //!   back to `M61` using exact BFV rounding + dense `C_msb` wrap-lift enforcing the exact noise margin
 //!   `|e_tot + e_smudge| < Delta / 2 - 2 * (Q % P_msg)`.
 //!
@@ -22,11 +22,13 @@
 //!   directly on its uniform share vector `p_i = (P_0(alpha_i), ..., P_{K-1}(alpha_i))` with **0 GEMM repack
 //!   rounds and 0 extra bytes**, preserving native `PTQ1_0` ternary weights!
 
+use crate::barriers::MpcRoundLog;
 use crate::packed_pss::{
     m61_add, m61_from_i128, m61_from_i64, m61_mul, m61_sub, mod_dot, mod_from_i128, mod_inv, mod_mul, mod_neg,
-    mod_pow, mod_sub, mod_to_signed, FountainRng, PssContext, M61, Q_STREAM,
+    mod_pow, mod_sub, mod_to_signed, DecodeError, FountainRng, PssContext, M61, Q_STREAM,
 };
 use crate::trunc_m61::{FountainError, HighDegreeShare};
+use bonsai_model::config::BonsaiConfig;
 use bonsai_model::backend::ternary_matvec_mod_q;
 use bonsai_model::hadamard::{signed_fwht_ring, GROUP};
 use bonsai_model::layer_rns::tv;
@@ -41,7 +43,7 @@ use dark_nonlin::field61::P61;
 use dark_pouw::bonsai_ternary_pouw::IntWeight;
 use dark_pouw::stream_reinspire::{
     expand_a_block, expand_ksk_a, tau as tau_stream, DirectStreamSketch, KskUpload, StreamParams, StreamQuery,
-    StreamServerLayer, STREAM_PROTH_MAX_DELTA_BITS, STREAM_Q_BITS, STREAM_Q_FOLD,
+    StreamReinsPireProfile, StreamServerLayer, STREAM_PROTH_MAX_DELTA_BITS, STREAM_Q_BITS, STREAM_Q_FOLD,
 };
 use dark_pouw::xof::SeedSource;
 
@@ -375,7 +377,7 @@ impl BfvWrapLiftParams {
 }
 
 // =========================================================================================================
-// 3. Regime B: 93.3x Fused Algebraic Packed Query + GPU-Prepacked B* + Packed BFV Decrypt (Q_STREAM -> M61)
+// 3. Regime B: Fused Algebraic Packed Query + GPU-Prepacked B* + Packed BFV Decrypt (Q_STREAM -> M61)
 // =========================================================================================================
 
 /// Public + offline session material for Regime B Fused Algebraic Packed `StreamReinsPIRe` over `Q_STREAM`.
@@ -644,21 +646,34 @@ impl RegimeBSessionMaterial {
 
     /// **GPU-side Unpack** of the `K / l` fused packed query scalars per holder into exact LWE query
     /// `B_in = -S * A + E + Delta * L(x) mod Q_STREAM`!
+    ///
+    /// # Panics
+    /// Fail-closed abort when a block's holder messages are corrupted beyond the Berlekamp-Welch radius (or the
+    /// committee has no redundancy at degree `2d`); [`Self::try_gpu_unpack_fused_query`] returns that as an error.
     pub fn gpu_unpack_fused_query(&self, holder_msgs: &[Vec<u64>]) -> Vec<u64> {
+        self.try_gpu_unpack_fused_query(holder_msgs)
+            .expect("fused packed query opening failed SCRAPE/Berlekamp-Welch verification (fail-closed abort)")
+    }
+
+    /// Fallible [`Self::gpu_unpack_fused_query`]: every degree-`2d` block opening is `SCRAPE`-verified over all
+    /// `N` holder messages with Berlekamp-Welch fallback.
+    pub fn try_gpu_unpack_fused_query(&self, holder_msgs: &[Vec<u64>]) -> Result<Vec<u64>, DecodeError> {
         let n = self.ctx_q.n;
         let l = self.ctx_q.l;
         let blocks_k = self.k_dim / l;
-        assert_eq!(holder_msgs.len(), n);
+        if holder_msgs.len() != n {
+            return Err(DecodeError::ShareLengthMismatch { got: holder_msgs.len(), expected: n });
+        }
         let mut v_gpu = vec![0u64; self.k_dim];
         let mut evals = vec![0u64; n];
         for b in 0..blocks_k {
             for i in 0..n {
                 evals[i] = holder_msgs[i][b];
             }
-            let slots = self.ctx_q.open_2d(&evals);
+            let slots = self.ctx_q.open_2d(&evals)?.slots;
             v_gpu[b * l..(b + 1) * l].copy_from_slice(&slots);
         }
-        apply_l_qstream(&v_gpu, &self.signs, &self.gain, self.hadamard_block)
+        Ok(apply_l_qstream(&v_gpu, &self.signs, &self.gain, self.hadamard_block))
     }
 
     /// **GPU-Prepacked `B*_b(alpha_i)`:** pre-packs public `b_star` (`len = l`) into `1` scalar per holder!
@@ -708,6 +723,10 @@ impl RegimeBSessionMaterial {
 
     /// **End-to-End Packed BFV Decryption + MSB Wrap-Lift (`Q_STREAM -> M61`)** for 1 `l`-slot output block
     /// starting at RLWE polynomial coefficient `coeff_offset` (`coeff_offset + l <= n_rlwe`)!
+    ///
+    /// # Panics
+    /// Fail-closed abort when the masked phase opening fails verification; see
+    /// [`Self::try_packed_decrypt_block_slice_to_m61`].
     pub fn packed_decrypt_block_slice_to_m61(
         &self,
         b_star_packed: &[u64],
@@ -716,6 +735,20 @@ impl RegimeBSessionMaterial {
         coeff_offset: usize,
         pre: &PackedDecryptPreproc,
     ) -> HighDegreeShare {
+        self.try_packed_decrypt_block_slice_to_m61(b_star_packed, a1, a2, coeff_offset, pre)
+            .expect("masked BFV phase opening failed SCRAPE/Berlekamp-Welch verification (fail-closed abort)")
+    }
+
+    /// Fallible [`Self::packed_decrypt_block_slice_to_m61`]: the King's degree-`(d + l - 1)` masked phase
+    /// opening is `SCRAPE`-verified over all `N` holders with Berlekamp-Welch fallback.
+    pub fn try_packed_decrypt_block_slice_to_m61(
+        &self,
+        b_star_packed: &[u64],
+        a1: &[u64],
+        a2: &[u64],
+        coeff_offset: usize,
+        pre: &PackedDecryptPreproc,
+    ) -> Result<HighDegreeShare, DecodeError> {
         let n = self.ctx_q.n;
         let l = self.ctx_q.l;
         let n_rlwe = self.ntt.n;
@@ -745,7 +778,7 @@ impl RegimeBSessionMaterial {
 
         // 2. King reconstructs masked noisy phase mod Q_STREAM, BFV-rounds to c_s in [0, 2^k),
         //    encodes C(alpha_i) and C_bar_msb(alpha_i) in M61 (2 scalars down!).
-        let z_slots = self.ctx_q.open_high(&to_king);
+        let z_slots = self.ctx_q.open_high(&to_king)?.slots;
         let p_msg = pre.bfv.p_msg;
         let q128 = Q_STREAM as u128;
         let c_slots: Vec<u64> = z_slots
@@ -770,7 +803,7 @@ impl RegimeBSessionMaterial {
             })
             .collect();
 
-        HighDegreeShare::new(sh_y_m61, self.ctx_m61.deg_high())
+        Ok(HighDegreeShare::new(sh_y_m61, self.ctx_m61.deg_high()))
     }
 
     /// **End-to-End Packed BFV Decryption + MSB Wrap-Lift (`Q_STREAM -> M61`)** for 1 `l`-slot output block!
@@ -793,6 +826,10 @@ impl RegimeBSessionMaterial {
     /// packed inside one `n_rlwe`-coefficient RLWE ciphertext `(a1, a2)`: computes `a1 * holder_u[i]` and
     /// `a2 * tau_{-1}(holder_u[i])` ONCE per holder per RLWE block and lifts every sub-block `s_blk`
     /// (`coeff_offset = s_blk * l`) into a degree-`(d + l - 1)` `M61` [`HighDegreeShare`].
+    ///
+    /// # Panics
+    /// Fail-closed abort when any masked phase opening fails verification; see
+    /// [`Self::try_packed_decrypt_rlwe_block_to_m61`].
     pub fn packed_decrypt_rlwe_block_to_m61(
         &self,
         b_star_packed_blocks: &[Vec<u64>],
@@ -800,6 +837,18 @@ impl RegimeBSessionMaterial {
         a2: &[u64],
         pre_blocks: &[PackedDecryptPreproc],
     ) -> Vec<HighDegreeShare> {
+        self.try_packed_decrypt_rlwe_block_to_m61(b_star_packed_blocks, a1, a2, pre_blocks)
+            .expect("masked BFV phase opening failed SCRAPE/Berlekamp-Welch verification (fail-closed abort)")
+    }
+
+    /// Fallible [`Self::packed_decrypt_rlwe_block_to_m61`] (every masked phase opening `SCRAPE`-verified).
+    pub fn try_packed_decrypt_rlwe_block_to_m61(
+        &self,
+        b_star_packed_blocks: &[Vec<u64>],
+        a1: &[u64],
+        a2: &[u64],
+        pre_blocks: &[PackedDecryptPreproc],
+    ) -> Result<Vec<HighDegreeShare>, DecodeError> {
         let n = self.ctx_q.n;
         let l = self.ctx_q.l;
         let n_rlwe = self.ntt.n;
@@ -834,7 +883,7 @@ impl RegimeBSessionMaterial {
         let mut outs = Vec::with_capacity(n_sub);
         for sb in 0..n_sub {
             let pre = &pre_blocks[sb];
-            let z_slots = self.ctx_q.open_high(&to_king_all[sb]);
+            let z_slots = self.ctx_q.open_high(&to_king_all[sb])?.slots;
             let p_msg = pre.bfv.p_msg;
             let c_slots: Vec<u64> = z_slots
                 .iter()
@@ -857,50 +906,172 @@ impl RegimeBSessionMaterial {
                 .collect();
             outs.push(HighDegreeShare::new(sh_y_m61, deg_high));
         }
-        outs
+        Ok(outs)
     }
 }
 
-/// Exact Bonsai-27B Regime B bandwidth comparison proving the `93.3x` solo-user `T = 8` MTP online win
-/// (`395.2 MB/token -> 4.2 MB/token/holder`).
-#[derive(Clone, Copy, Debug)]
+/// Wire encoding of field words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WireWordEncoding {
+    /// One little-endian `u64` per residue, as `enc_u64_slice` puts it on the wire today (8 B per word).
+    U64,
+    /// Bit-packed canonical residues: 58 bits per `Q_STREAM` word, 61 bits per `M61` word.
+    BitPacked,
+}
+
+impl WireWordEncoding {
+    pub fn q_stream_bytes(self) -> f64 {
+        match self {
+            Self::U64 => 8.0,
+            Self::BitPacked => STREAM_Q_BITS as f64 / 8.0,
+        }
+    }
+
+    pub fn m61_bytes(self) -> f64 {
+        match self {
+            Self::U64 => 8.0,
+            Self::BitPacked => 61.0 / 8.0,
+        }
+    }
+}
+
+/// Inputs of the Regime B per-holder traffic and round model ([`RegimeBBandwidthReport::compute`]).
+///
+/// Modeled per layer and token: every projection group (fused query upload, prepacked `b*` download, King
+/// decrypt up + `(C, C_bar_msb)` down), 2 `RMSNorm`s, the one-hop `SwiGLU`, and (GDN layers only) the
+/// rank-1 state rollback. NOT modeled: attention scores / softmax / KV cache, `conv1d`, the MTP head,
+/// embedding and LM head. Those add to both the packed and unpacked columns.
+#[derive(Clone, Debug)]
+pub struct RegimeBBandwidthConfig {
+    pub model: BonsaiConfig,
+    /// Packing factor `l` (`l = 1` is the unpacked baseline).
+    pub l_pack: usize,
+    /// Draft tokens processed per speculative step (`T = 8` MTP): every draft pays the per-token costs.
+    pub draft_tokens_per_step: usize,
+    /// Tokens accepted per speculative step (`1 <= accepted <= draft_tokens_per_step`). Reported traffic is per
+    /// ACCEPTED token: `(draft_tokens_per_step * per_token + per_step) / accepted`.
+    pub expected_accepted_mtp_tokens: f64,
+    pub wire: WireWordEncoding,
+    /// Measured cost of one `RMSNorm` excluding its per-block output scaling
+    /// ([`crate::RmsNormMpcResult::scalar_log`]); independent of `D` and `l`.
+    pub rmsnorm_scalar_log: MpcRoundLog,
+    /// One-hot `SwiGLU` ring size ([`crate::OneHotQuadSwiGlu::ring_buckets`]).
+    pub swiglu_ring_buckets: usize,
+}
+
+impl RegimeBBandwidthConfig {
+    /// Bonsai-27B with `l = 128`, from measured `RMSNorm` costs.
+    pub fn bonsai_27b(
+        draft_tokens_per_step: usize,
+        expected_accepted_mtp_tokens: f64,
+        wire: WireWordEncoding,
+        rmsnorm_scalar_log: MpcRoundLog,
+        swiglu_ring_buckets: usize,
+    ) -> Self {
+        Self {
+            model: BonsaiConfig::bonsai_27b(),
+            l_pack: 128,
+            draft_tokens_per_step,
+            expected_accepted_mtp_tokens,
+            wire,
+            rmsnorm_scalar_log,
+            swiglu_ring_buckets,
+        }
+    }
+}
+
+/// Per-holder traffic per ACCEPTED token.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RegimeBTraffic {
+    pub q_stream_words: f64,
+    pub m61_words: f64,
+    pub bytes_per_holder: f64,
+}
+
+/// Regime B per-holder traffic (packed `l` vs unpacked `l = 1`) and sequential rounds per speculative step.
+#[derive(Clone, Debug, PartialEq)]
 pub struct RegimeBBandwidthReport {
-    pub batch_tokens: usize,
-    pub unpacked_mb_per_token: f64,
-    pub fused_packed_mb_per_token: f64,
+    pub packed: RegimeBTraffic,
+    pub unpacked: RegimeBTraffic,
     pub reduction_factor: f64,
+    /// Sequential communication rounds of one decode step across all layers.
+    pub rounds_per_step: usize,
+    /// Rounds of one `RMSNorm` (measured scalar part + 2 output-scaling rounds).
+    pub rmsnorm_rounds: usize,
+    /// Per-holder bytes of the GDN state rollback alone (charged to `num_gdn_layers` only), per accepted token.
+    pub gdn_state_bytes_per_holder: f64,
 }
 
 impl RegimeBBandwidthReport {
-    /// Compute exact per-holder online MB/64-layer-token for Bonsai-27B (`N = 384, t = 64, l = 128`).
-    pub fn bonsai_27b(batch_tokens: usize) -> Self {
-        let bf = batch_tokens.max(1) as f64;
-        let k_sum = 33_792.0f64;
-        let n_sum = 61_000.0f64;
-        let nl_scalars = 180_232.0f64;
-        let nl_polys = 1_412.0f64;
-        let bytes_elem = 8.0f64;
-        let bytes_q = 11.0f64; // 2-limb 88-bit threshold smudging wire (or 8 B for 58b Rényi)
-        let gdn_mat_s = if batch_tokens >= 8 { 786_432.0 / 8.0 } else { 786_432.0 / bf };
-        let gdn_mat_p = gdn_mat_s / 128.0 + 48.0;
+    fn traffic(cfg: &RegimeBBandwidthConfig, l: usize) -> (RegimeBTraffic, f64) {
+        let m = &cfg.model;
+        let blocks = |x: usize| x.div_ceil(l) as f64;
+        let h = m.hidden_size;
+        let inter = m.intermediate_size;
+        // Per processed (draft) token, then per speculative step.
+        let mut q_words = 0.0f64;
+        let mut m61_words = 0.0f64;
+        let mut step_m61 = 0.0f64;
+        for layer in 0..m.num_layers {
+            let groups: [(usize, usize); 4] = if m.is_full_attention(layer) {
+                [(h, m.attn_q_rows() + 2 * m.attn_kv_dim()), (m.attn_o_dim(), h), (h, 2 * inter), (inter, h)]
+            } else {
+                [(h, m.qkv_dim() + m.val_dim() + 2 * m.linear_num_value_heads), (m.val_dim(), h), (h, 2 * inter), (inter, h)]
+            };
+            for (k_in, n_out) in groups {
+                // query upload (K/l) + prepacked b* download + King decrypt up: Q_STREAM words
+                q_words += blocks(k_in) + 2.0 * blocks(n_out);
+                // King -> holder (C, C_bar_msb) evaluations: M61 words
+                m61_words += 2.0 * blocks(n_out);
+            }
+            // 2 RMSNorms over D = h: measured scalar part + 5 words per output block (trunc 1 up + 2 down, DIK 2).
+            m61_words += 2.0 * (cfg.rmsnorm_scalar_log.words_per_holder as f64 + 5.0 * blocks(h));
+            // One-hop SwiGLU: 2 masked words up per block; the King ships min(2l, 6 * ring) words down.
+            let down = (2 * l).min(6 * cfg.swiglu_ring_buckets) as f64;
+            m61_words += blocks(inter) * (2.0 + down);
+            if !m.is_full_attention(layer) {
+                // GDN state rollback: one fused DIK (2 words) per l-column row block, once per speculative step.
+                step_m61 += 2.0 * blocks(m.gdn_state_elems());
+            }
+        }
+        let drafts = cfg.draft_tokens_per_step as f64;
+        let acc = cfg.expected_accepted_mtp_tokens;
+        let q_acc = drafts * q_words / acc;
+        let m61_acc = (drafts * m61_words + step_m61) / acc;
+        let bytes = q_acc * cfg.wire.q_stream_bytes() + m61_acc * cfg.wire.m61_bytes();
+        (
+            RegimeBTraffic {
+                q_stream_words: q_acc,
+                m61_words: m61_acc,
+                bytes_per_holder: bytes,
+            },
+            step_m61 / acc * cfg.wire.m61_bytes(),
+        )
+    }
 
-        let unp_kb = ((nl_scalars + gdn_mat_s) * 2.0 * bytes_elem
-            + k_sum * bytes_q
-            + n_sum * (2.0 * bytes_elem + bytes_q))
-            / 1024.0;
-        let b2_nl = (nl_polys + gdn_mat_p) * 2.0 * bytes_elem;
-        let b2_gemm = (k_sum / 128.0) * bytes_q
-            + (n_sum / 128.0) * (bytes_q + 3.0 * bytes_elem)
-            + (65.0 / 384.0) * (n_sum * bytes_q) / bf;
-        let b2_kb = (b2_nl + b2_gemm) / 1024.0;
-
-        let unpacked_mb = unp_kb * 64.0 / 1024.0;
-        let packed_mb = b2_kb * 64.0 / 1024.0;
+    /// Evaluate the model. All numbers are per holder; `rounds_per_step` is sequential latency of one step.
+    pub fn compute(cfg: &RegimeBBandwidthConfig) -> Self {
+        assert!(
+            cfg.expected_accepted_mtp_tokens >= 1.0
+                && cfg.expected_accepted_mtp_tokens <= cfg.draft_tokens_per_step as f64,
+            "need 1 <= expected_accepted_mtp_tokens <= draft_tokens_per_step"
+        );
+        assert!(cfg.l_pack >= 1);
+        let (packed, gdn_state_bytes_per_holder) = Self::traffic(cfg, cfg.l_pack);
+        let (unpacked, _) = Self::traffic(cfg, 1);
+        let rmsnorm_rounds = cfg.rmsnorm_scalar_log.rounds + 2;
+        // Per layer: 2 RMSNorms; 4 projection groups x (upload, GPU response, King up, King down); the SwiGLU
+        // masked opening (1); GDN layers add the state-rollback DIK (1).
+        let m = &cfg.model;
+        let per_layer_common = 2 * rmsnorm_rounds + 4 * 4 + 1;
+        let rounds_per_step = m.num_layers * per_layer_common + m.num_gdn_layers();
         Self {
-            batch_tokens,
-            unpacked_mb_per_token: unpacked_mb,
-            fused_packed_mb_per_token: packed_mb,
-            reduction_factor: unpacked_mb / packed_mb,
+            reduction_factor: unpacked.bytes_per_holder / packed.bytes_per_holder,
+            packed,
+            unpacked,
+            rounds_per_step,
+            rmsnorm_rounds,
+            gdn_state_bytes_per_holder,
         }
     }
 }
@@ -958,22 +1129,26 @@ impl RegimeACrossTokenAdapter {
             .collect()
     }
 
-    /// Reconstruct all `l` output vectors (`l x N_out` mod `q`) from the first `d + 1` holder outputs.
-    pub fn open_cross_token_outputs(&self, holder_y: &[Vec<u64>]) -> Vec<Vec<u64>> {
+    /// Reconstruct all `l` output vectors (`l x N_out` mod `q`) from ALL `N` holder outputs, every column
+    /// `SCRAPE`-verified with Berlekamp-Welch fallback (requires `N >= d + 2`).
+    pub fn open_cross_token_outputs(&self, holder_y: &[Vec<u64>]) -> Result<Vec<Vec<u64>>, DecodeError> {
         let l = self.ctx.l;
+        if holder_y.len() != self.ctx.n {
+            return Err(DecodeError::ShareLengthMismatch { got: holder_y.len(), expected: self.ctx.n });
+        }
         let n_out = holder_y[0].len();
         let mut rows_out = vec![vec![0u64; n_out]; l];
-        let mut col_shares = vec![0u64; self.ctx.d + 1];
+        let mut col_shares = vec![0u64; self.ctx.n];
         for col in 0..n_out {
-            for p in 0..=self.ctx.d {
-                col_shares[p] = holder_y[p][col];
+            for (p, hy) in holder_y.iter().enumerate() {
+                col_shares[p] = hy[col];
             }
-            let slots = self.ctx.open_d(&col_shares);
+            let slots = self.ctx.open_d(&col_shares)?.slots;
             for s in 0..l {
                 rows_out[s][col] = slots[s];
             }
         }
-        rows_out
+        Ok(rows_out)
     }
 }
 
@@ -990,6 +1165,20 @@ pub enum WorkerFaultInjection {
     TamperBStar { idx: usize, delta: u64 },
     /// Add `delta (mod Q_STREAM)` to `mask.a1[block][coeff]` before returning the worker response.
     TamperMaskA1 { block: usize, coeff: usize, delta: u64 },
+}
+
+/// Test-only committee misbehaviour for the Regime B executor (separate from [`WorkerFaultInjection`], which
+/// models the GPU worker).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CommitteeFaultInjection {
+    #[default]
+    None,
+    /// Party `party` adds `delta` to the contribution of its local holder `local_holder` in every King opening
+    /// (input lift and decrypt lift). Must be corrected by Berlekamp-Welch with that holder blamed.
+    CorruptHolderShare { party: usize, local_holder: usize, delta: u64 },
+    /// King copy 0 adds `delta` to the first share it re-deals to party 2 in both lifts. Party 2 must reject it
+    /// against King copy 1's digest and the whole committee must abort.
+    ForgeKingRedeal { delta: u64 },
 }
 
 /// Audit counters and masked wire samples recorded during [`ShareFountainBonsaiExecutor::project_shares`].
@@ -1019,6 +1208,30 @@ pub struct ShareFountainAudit {
     pub opened_masked_input_samples: Vec<u64>,
     /// Samples of opened masked BFV decryption phases `z_dec` (uniformly masked; never cleartext `y`).
     pub opened_masked_phase_samples: Vec<u64>,
+    /// `SCRAPE`-verified openings executed by this party (as King copy or Regime A opener).
+    pub verified_openings: u64,
+    /// Global holder ids blamed by Berlekamp-Welch in this party's King openings (sorted, deduplicated).
+    pub blamed_holders: Vec<usize>,
+    /// King re-deals cross-checked by party 2 (two King copies must agree byte-for-byte).
+    pub king_redeal_cross_checks: u64,
+    /// RLWE ring degree used by the most recent Regime B call.
+    pub stream_ring_n: usize,
+    /// Whether the most recent Regime B call ran a production `StreamParams` profile.
+    pub stream_params_production: bool,
+    /// Derived decryption noise bound of the most recent Regime B layer.
+    pub stream_noise_bound: u64,
+    /// BFV plaintext bits `k_msg` chosen from that noise bound.
+    pub bfv_k_msg: u32,
+}
+
+impl ShareFountainAudit {
+    fn blame(&mut self, ids: &[usize]) {
+        for &id in ids {
+            if let Err(pos) = self.blamed_holders.binary_search(&id) {
+                self.blamed_holders.insert(pos, id);
+            }
+        }
+    }
 }
 
 fn os_random_seed_32() -> [u8; 32] {
@@ -1033,6 +1246,28 @@ fn enc_u64_slice(v: &[u64]) -> Vec<u8> {
         out.extend_from_slice(&x.to_le_bytes());
     }
     out
+}
+
+/// Non-panicking decode for messages a malicious peer controls.
+fn try_dec_u64_slice(bytes: &[u8], expected: usize) -> Option<Vec<u64>> {
+    if bytes.len() != expected * 8 {
+        return None;
+    }
+    Some(dec_u64_slice(bytes, expected))
+}
+
+/// One all-to-all round in which every party announces whether its local checks passed; returns `true` only if
+/// all three parties report success. Keeps an abort detected by one party from deadlocking the others.
+fn agree_all_ok(p: &mut Party, local_ok: bool) -> bool {
+    let me = p.id;
+    let others = [(me + 1) % 3, (me + 2) % 3];
+    let flag = vec![u8::from(local_ok)];
+    let rx = p.net.exchange(
+        vec![(others[0], flag.clone()), (others[1], flag)],
+        &others,
+        Traffic::Online,
+    );
+    local_ok && rx.iter().all(|m| m.as_slice() == [1u8])
 }
 
 fn dec_u64_slice(bytes: &[u8], expected: usize) -> Vec<u64> {
@@ -1149,7 +1384,10 @@ pub struct ShareFountainBonsaiExecutor {
     pub t_priv: usize,
     session_seed: [u8; 32],
     call_counter: u64,
+    /// RLWE parameters of the Regime B `StreamReinsPIRe` layer (default: production `Everyday80`, `n = 2048`).
+    pub stream_params: StreamParams,
     pub fault: WorkerFaultInjection,
+    pub committee_fault: CommitteeFaultInjection,
     pub audit: ShareFountainAudit,
 }
 
@@ -1164,7 +1402,9 @@ impl std::fmt::Debug for ShareFountainBonsaiExecutor {
             .field("t_priv", &self.t_priv)
             .field("session_seed", &"[redacted]")
             .field("call_counter", &self.call_counter)
+            .field("stream_params", &self.stream_params)
             .field("fault", &self.fault)
+            .field("committee_fault", &self.committee_fault)
             .field("audit", &self.audit)
             .finish()
     }
@@ -1202,7 +1442,9 @@ impl ShareFountainBonsaiExecutor {
             t_priv,
             session_seed,
             call_counter: 0,
+            stream_params: StreamReinsPireProfile::Everyday80.params(),
             fault: WorkerFaultInjection::None,
+            committee_fault: CommitteeFaultInjection::None,
             audit: ShareFountainAudit::default(),
         }
     }
@@ -1231,7 +1473,9 @@ impl ShareFountainBonsaiExecutor {
             t_priv,
             session_seed,
             call_counter: 0,
+            stream_params: StreamReinsPireProfile::Everyday80.params(),
             fault: WorkerFaultInjection::None,
+            committee_fault: CommitteeFaultInjection::None,
             audit: ShareFountainAudit::default(),
         }
     }
@@ -1239,6 +1483,19 @@ impl ShareFountainBonsaiExecutor {
     /// Attach a test worker fault injector (for proving tampered RLWE/NTT responses are caught).
     pub fn with_fault(mut self, fault: WorkerFaultInjection) -> Self {
         self.fault = fault;
+        self
+    }
+
+    /// Attach a test committee fault injector (corrupt holder share or forged King re-deal).
+    pub fn with_committee_fault(mut self, fault: CommitteeFaultInjection) -> Self {
+        self.committee_fault = fault;
+        self
+    }
+
+    /// Override the Regime B RLWE parameters. Tests that want a small ring pass
+    /// `StreamParams::insecure_test(n)` here explicitly; nothing else ever selects it.
+    pub fn with_stream_params(mut self, stream_params: StreamParams) -> Self {
+        self.stream_params = stream_params;
         self
     }
 
@@ -1283,13 +1540,15 @@ impl ShareFountainBonsaiExecutor {
                 let x_q = p.convert_to_mod_checked(&x_in, self.q, self.export_vb.min(58));
                 self.audit.masked_input_conversions += 1;
                 let l = t.max(1);
-                let n = self.n_holders.max(self.t_priv + l);
+                // N >= d + 2 = t + l + 1 so every column opening carries SCRAPE redundancy.
+                let n = self.n_holders.max(self.t_priv + l + 1);
                 let ctx = PssContext::new_mod_q(self.q, n, l, self.t_priv);
                 let adapter = RegimeACrossTokenAdapter::new(ctx, self.scale_shift);
                 let rows: Vec<Vec<u64>> = (0..l).map(|r| x_q[r * k..(r + 1) * k].to_vec()).collect();
                 let holder_x = adapter.share_cross_token_batch(&rows, &mut rng);
                 let holder_y = adapter.project_packed_zero_repack(proj, &holder_x);
-                let opened_share = adapter.open_cross_token_outputs(&holder_y);
+                let opened_share = adapter.open_cross_token_outputs(&holder_y)?;
+                self.audit.verified_openings += n_out as u64;
                 let mut y_q = Vec::with_capacity(t * n_out);
                 for r in 0..t {
                     y_q.extend_from_slice(&opened_share[r]);
@@ -1393,7 +1652,15 @@ impl ShareFountainBonsaiExecutor {
             .into_iter()
             .find(|&cand| k % cand == 0)
             .unwrap_or(1);
-        let n_rlwe = (l_pack * 2).max(16).next_power_of_two();
+        let stream_params = self.stream_params;
+        if !stream_params.executable() || stream_params.n < l_pack {
+            return Err(FountainError::InvalidParameter {
+                detail: "Regime B StreamParams must be executable over Q_STREAM with ring degree >= l",
+            });
+        }
+        let n_rlwe = stream_params.n;
+        self.audit.stream_ring_n = n_rlwe;
+        self.audit.stream_params_production = stream_params.is_production();
         let t_eff = self.t_priv.max(2 * l_pack + 1);
         let n_eff = 3 * t_eff;
         let ctx_m61 = PssContext::new_m61(n_eff, l_pack, t_eff);
@@ -1503,8 +1770,12 @@ impl ShareFountainBonsaiExecutor {
         // 3b. Exact Mersenne C_msb Masked Share Conversion `[[x_in]]_{M61, d} -> [[x_in]]_{Q_STREAM, 2d}`
         //     (0 cleartext openings, perfect 0-bit IT privacy across all `x_in in [-2^59, 2^59 - 1]`!):
         //     - Party 2 deals uniform `r in [0, M61)`, `r % Q_STREAM`, and `r_msb = (r >> 60) & 1`, NEVER seeing `c`.
-        //     - Party 0 (King) opens ONLY uniform `c = (x_in + 2^59 + r) mod M61` and deals degree-`d` Q_STREAM shares
-        //       `([[c % Q_STREAM]]_d, [[1 - c_msb]]_d)` without revealing `c` to Party 2.
+        //       This cross-field correlation is trusted to the single dealer: a party that knows `r` must never see
+        //       `c`, and the King role below needs two parties, so the dealer cannot also be duplicated; in-field
+        //       binary checks would need degree-2d openings, which in this n = 3t geometry a party holding t
+        //       holders can steer (n - 2d <= t), so they are not added as false assurance.
+        //     - Parties 0 AND 1 (dual King) open ONLY uniform `c = (x_in + 2^59 + r) mod M61` and deterministically
+        //       re-deal `([[c % Q_STREAM]]_d, [[1 - c_msb]]_d)`; party 2 cross-checks the two copies.
         //     - Every holder locally lifts to exact degree-`2d` Q_STREAM shares `sh_x_q`!
         let lift_slice_len = t * blocks_k * t_eff * 3;
         let mut sh_r_in_m61 = vec![vec![vec![0u64; t_eff]; blocks_k]; t];
@@ -1560,52 +1831,112 @@ impl ShareFountainBonsaiExecutor {
                 }
             }
         }
+        if let CommitteeFaultInjection::CorruptHolderShare { party, local_holder, delta } = self.committee_fault {
+            if party == me && local_holder < t_eff {
+                for e in my_cin_king.iter_mut().skip(local_holder).step_by(t_eff) {
+                    *e = m61_add(*e, delta % M61);
+                }
+            }
+        }
+
+        // Dual-King input lift: parties 0 AND 1 both receive every holder's masked contribution, both run the
+        // SCRAPE-verified opening of `c` (Berlekamp-Welch corrects and blames lying holders), and both derive the
+        // re-dealt `([[c mod Q]]_d, [[1 - c_msb]]_d)` sharings deterministically from their pairwise seed.
+        // Party 2 (the `r` dealer) never sees `c`: it receives its slice from King copy 0 and a digest from King
+        // copy 1, so a single malicious King can neither forge `c` nor hand out inconsistent shares.
+        let king_seed = match me {
+            0 => Some(seed_to_nx),
+            1 => Some(seed_from_pv),
+            _ => None,
+        };
         let cin_c_len = t * blocks_k * t_eff * 2;
         let mut sh_cq_in = vec![vec![vec![0u64; t_eff]; blocks_k]; t];
         let mut sh_cbm_in = vec![vec![vec![0u64; t_eff]; blocks_k]; t];
-        if me == 0 {
-            let rx_ck = p.net.exchange(vec![], &[1, 2], Traffic::Online);
-            let ck_p1 = dec_u64_slice(&rx_ck[0], slice_m_elems);
-            let ck_p2 = dec_u64_slice(&rx_ck[1], slice_m_elems);
-            let mut to_p1 = Vec::with_capacity(cin_c_len);
-            let mut to_p2 = Vec::with_capacity(cin_c_len);
+        let mut lift_ok = true;
+        let my_cin_bytes = enc_u64_slice(&my_cin_king);
+        let mut contributions: Option<[Vec<u64>; 3]> = None;
+        if me == 2 {
+            let _ = p.net.exchange(vec![(0, my_cin_bytes.clone()), (1, my_cin_bytes)], &[], Traffic::Online);
+        } else {
+            let other = 1 - me;
+            let rx = p.net.exchange(vec![(other, my_cin_bytes)], &[other, 2], Traffic::Online);
+            match (try_dec_u64_slice(&rx[0], slice_m_elems), try_dec_u64_slice(&rx[1], slice_m_elems)) {
+                (Some(from_other), Some(from_2)) => {
+                    let mut parts: [Vec<u64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+                    parts[me] = my_cin_king.clone();
+                    parts[other] = from_other;
+                    parts[2] = from_2;
+                    contributions = Some(parts);
+                }
+                _ => lift_ok = false,
+            }
+        }
+        let mut slice_for_2: Vec<u64> = Vec::with_capacity(cin_c_len);
+        if let (Some(parts), Some(seed)) = (&contributions, king_seed) {
+            let mut deal_rng = FountainRng::from_seed_with_domain(&seed, b"DRG-SF-KING-IN-v1", desc.layer as u64);
             let mut full_c = vec![0u64; n_eff];
-            for r in 0..t {
+            'open_in: for r in 0..t {
                 for b in 0..blocks_k {
                     let base = (r * blocks_k + b) * t_eff;
-                    full_c[0..t_eff].copy_from_slice(&my_cin_king[base..base + t_eff]);
-                    full_c[t_eff..2 * t_eff].copy_from_slice(&ck_p1[base..base + t_eff]);
-                    full_c[2 * t_eff..3 * t_eff].copy_from_slice(&ck_p2[base..base + t_eff]);
-                    let c_slots = ctx_m61.open_d(&full_c);
-                    let cq_slots: Vec<u64> = c_slots.iter().map(|&c| c % Q_STREAM).collect();
-                    let cbm_slots: Vec<u64> = c_slots.iter().map(|&c| 1 - ((c >> 60) & 1)).collect();
-                    let scq = ctx_q.share_d(&cq_slots, &mut rng);
-                    let scbm = ctx_q.share_d(&cbm_slots, &mut rng);
-                    sh_cq_in[r][b].copy_from_slice(&scq[0..t_eff]);
-                    sh_cbm_in[r][b].copy_from_slice(&scbm[0..t_eff]);
-                    to_p1.extend_from_slice(&scq[t_eff..2 * t_eff]);
-                    to_p1.extend_from_slice(&scbm[t_eff..2 * t_eff]);
-                    to_p2.extend_from_slice(&scq[2 * t_eff..3 * t_eff]);
-                    to_p2.extend_from_slice(&scbm[2 * t_eff..3 * t_eff]);
+                    for (owner, part) in parts.iter().enumerate() {
+                        full_c[owner * t_eff..(owner + 1) * t_eff].copy_from_slice(&part[base..base + t_eff]);
+                    }
+                    let opened = match ctx_m61.open_d(&full_c) {
+                        Ok(o) => o,
+                        Err(_) => {
+                            lift_ok = false;
+                            break 'open_in;
+                        }
+                    };
+                    self.audit.verified_openings += 1;
+                    self.audit.blame(&opened.blamed_holders);
+                    let cq_slots: Vec<u64> = opened.slots.iter().map(|&c| c % Q_STREAM).collect();
+                    let cbm_slots: Vec<u64> = opened.slots.iter().map(|&c| 1 - ((c >> 60) & 1)).collect();
+                    let scq = ctx_q.share_d(&cq_slots, &mut deal_rng);
+                    let scbm = ctx_q.share_d(&cbm_slots, &mut deal_rng);
+                    sh_cq_in[r][b].copy_from_slice(&scq[my_start..my_end]);
+                    sh_cbm_in[r][b].copy_from_slice(&scbm[my_start..my_end]);
+                    slice_for_2.extend_from_slice(&scq[2 * t_eff..3 * t_eff]);
+                    slice_for_2.extend_from_slice(&scbm[2 * t_eff..3 * t_eff]);
                 }
             }
-            let _ = p.net.exchange(
-                vec![(1, enc_u64_slice(&to_p1)), (2, enc_u64_slice(&to_p2))],
-                &[],
-                Traffic::Online,
-            );
-        } else {
-            let _ = p.net.exchange(vec![(0, enc_u64_slice(&my_cin_king))], &[], Traffic::Online);
-            let rx_cq = p.net.exchange(vec![], &[0], Traffic::Online);
-            let cq_flat = dec_u64_slice(&rx_cq[0], cin_c_len);
-            let mut cur = 0usize;
-            for r in 0..t {
-                for b in 0..blocks_k {
-                    sh_cq_in[r][b].copy_from_slice(&cq_flat[cur..cur + t_eff]);
-                    sh_cbm_in[r][b].copy_from_slice(&cq_flat[cur + t_eff..cur + 2 * t_eff]);
-                    cur += 2 * t_eff;
+        }
+        if let CommitteeFaultInjection::ForgeKingRedeal { delta } = self.committee_fault {
+            if me == 0 && !slice_for_2.is_empty() {
+                slice_for_2[0] = add_qstream(slice_for_2[0], delta % Q_STREAM);
+            }
+        }
+        match me {
+            0 => {
+                let _ = p.net.exchange(vec![(2, enc_u64_slice(&slice_for_2))], &[], Traffic::Online);
+            }
+            1 => {
+                let digest = blake3::hash(&enc_u64_slice(&slice_for_2)).as_bytes().to_vec();
+                let _ = p.net.exchange(vec![(2, digest)], &[], Traffic::Online);
+            }
+            _ => {
+                let rx = p.net.exchange(vec![], &[0, 1], Traffic::Online);
+                self.audit.king_redeal_cross_checks += 1;
+                let copies_agree = blake3::hash(&rx[0]).as_bytes().as_slice() == rx[1].as_slice();
+                match (copies_agree, try_dec_u64_slice(&rx[0], cin_c_len)) {
+                    (true, Some(flat)) => {
+                        let mut cur = 0usize;
+                        for r in 0..t {
+                            for b in 0..blocks_k {
+                                sh_cq_in[r][b].copy_from_slice(&flat[cur..cur + t_eff]);
+                                sh_cbm_in[r][b].copy_from_slice(&flat[cur + t_eff..cur + 2 * t_eff]);
+                                cur += 2 * t_eff;
+                            }
+                        }
+                    }
+                    _ => lift_ok = false,
                 }
             }
+        }
+        if !agree_all_ok(p, lift_ok) {
+            return Err(FountainError::CommitteeAbort {
+                stage: "input lift King re-deal",
+            });
         }
 
         let m61_mod_q = M61 % Q_STREAM;
@@ -1627,7 +1958,6 @@ impl ShareFountainBonsaiExecutor {
         // 4. Public StreamServerLayer + DirectStreamSketch + Distributed Threshold RLWE secret S & KskUpload!
         let (w_grp, ng, n_cols_raw) = build_ternary_group_weight(desc, proj, l_pack);
         let n_cols = w_grp.n;
-        let stream_params = StreamParams::insecure_test(n_rlwe);
         let (server, expected_mask) =
             StreamServerLayer::setup(&stream_params, &layer_seed, desc.layer as u64, &w_grp, t).map_err(|e| {
                 FountainError::WorkerResponseRejected {
@@ -1747,7 +2077,22 @@ impl ShareFountainBonsaiExecutor {
         }
 
         // 5. Holder-Side Fused Algebraic Packed Query with MANDATORY `[[0]]_{2d}` degree-blinding!
-        let bfv = BfvWrapLiftParams::proth_58b(28);
+        // BFV plaintext width and smudging from the layer's DERIVED decryption noise bound (it grows with the
+        // ring degree): largest Proth-aligned `k_msg` whose margin exceeds `2 * noise_bound + 16`, smudge from the
+        // remaining slack. A fixed `k_msg = 28` only fit the old `n = 32` test ring.
+        let noise_bound = server.public.noise_bound as u128;
+        let bfv = (6..=STREAM_PROTH_MAX_DELTA_BITS)
+            .rev()
+            .map(BfvWrapLiftParams::proth_58b)
+            .find(|cand| cand.max_noise_margin() > noise_bound.saturating_mul(2).saturating_add(16))
+            .ok_or(FountainError::InvalidParameter {
+                detail: "StreamServerLayer noise bound exceeds every Proth BFV margin",
+            })?;
+        let slack = bfv.max_noise_margin() - noise_bound;
+        let smudge_bound = (slack / 2).min(noise_bound.saturating_mul(8)).max(1).min(slack.saturating_sub(1)) as i64;
+        debug_assert!(noise_bound + (smudge_bound as u128) < bfv.max_noise_margin());
+        self.audit.stream_noise_bound = noise_bound as u64;
+        self.audit.bfv_k_msg = bfv.k_msg;
         let delta_q = bfv.delta as u64;
         let gain_one = vec![1u64; k];
 
@@ -1847,8 +2192,11 @@ impl ShareFountainBonsaiExecutor {
                         evals_b[owner * t_eff + lh] = party_q[owner][(r * t_eff + lh) * blocks_k + b];
                     }
                 }
-                let slots = ctx_q.open_2d(&evals_b);
-                v_gpu[b * l_pack..(b + 1) * l_pack].copy_from_slice(&slots);
+                // Every party verifies the fused query blocks it ships to the GPU (SCRAPE + Berlekamp-Welch).
+                let opened = ctx_q.open_2d(&evals_b)?;
+                self.audit.verified_openings += 1;
+                self.audit.blame(&opened.blamed_holders);
+                v_gpu[b * l_pack..(b + 1) * l_pack].copy_from_slice(&opened.slots);
             }
             let b_in_mod_q = apply_l_qstream(&v_gpu, &proj.signs, &gain_one, desc.hadamard_block);
             for &val in &b_in_mod_q {
@@ -1912,9 +2260,10 @@ impl ShareFountainBonsaiExecutor {
         self.audit.rlwe_ntt_responses_verified += t as u64;
 
         // 7. Per-Holder GPU-Prepacked `B*_b(alpha_i)` + `BfvWrapLiftParams` (`Q_STREAM -> M61`) Share-Lift!
-        //    - Party 2 deals `(sh_mask_q_high, sh_r_m61, sh_r_msb_m61)` and NEVER sees `z_slots` or `c_slots`!
-        //    - Party 0 (King) opens ONLY uniformly masked `z_slots`, BFV-rounds `c_slots`, and deals degree-`d`
-        //      M61 shares `([[c]]_d, [[1 - c_msb]]_d)` (NEVER sending cleartext `c_slots` to Party 2!).
+        //    - Party 2 deals `(sh_mask_q_high, sh_r_m61, sh_r_msb_m61)` and NEVER sees `z_slots` or `c_slots`
+        //      (single-dealer correlation, same trust note as the input lift).
+        //    - Parties 0 AND 1 (dual King) open ONLY uniformly masked `z_slots`, BFV-round `c_slots`, and
+        //      deterministically re-deal M61 shares `([[c]]_d, [[1 - c_msb]]_d)`; party 2 cross-checks both copies.
         //    - Every party locally computes its `t_eff` holders' exact degree-`2d` `M61` shares `[[y_grp]]_{2d}`!
         let blocks_out = n_cols / l_pack;
         let dec_slice_len = t * blocks_out * t_eff * 3;
@@ -1925,7 +2274,6 @@ impl ShareFountainBonsaiExecutor {
         if me == 2 {
             let deg_phase = ctx_q.deg_high();
             let p_msg_u64 = bfv.p_msg as u64;
-            let smudge_bound: i64 = 1i64 << 25; // << max_noise_margin (~5.36e8)
             let mut to_p0 = Vec::with_capacity(dec_slice_len);
             let mut to_p1 = Vec::with_capacity(dec_slice_len);
             for r in 0..t {
@@ -2017,27 +2365,61 @@ impl ShareFountainBonsaiExecutor {
             }
         }
 
-        // ONLY Party 0 (King) opens masked `z_slots` (blinded by P2's unknown `r`), BFV-rounds `c_slots`,
-        // and deals fresh degree-`d` M61 shares `([[c]]_d, [[1 - c_msb]]_d)` to all 3 parties!
+        if let CommitteeFaultInjection::CorruptHolderShare { party, local_holder, delta } = self.committee_fault {
+            if party == me && local_holder < t_eff {
+                for e in my_to_king.iter_mut().skip(local_holder).step_by(t_eff) {
+                    *e = add_qstream(*e, delta % Q_STREAM);
+                }
+            }
+        }
+
+        // Dual-King decrypt lift: parties 0 AND 1 both open the masked phase `z` (SCRAPE + Berlekamp-Welch over all
+        // `n_eff` holders), BFV-round it to `c`, and deterministically re-deal `([[c]]_d, [[1 - c_msb]]_d)` over
+        // `M61` from their pairwise seed. Party 2 (the mask dealer) never sees `z` or `c`; it cross-checks the two
+        // King copies of its slice, so a single malicious King cannot forge `c`.
         let c_slice_len = t * blocks_out * t_eff * 2;
         let mut sh_c_m61 = vec![vec![vec![0u64; t_eff]; blocks_out]; t];
         let mut sh_cbm_m61 = vec![vec![vec![0u64; t_eff]; blocks_out]; t];
-
-        if me == 0 {
-            let rx_k = p.net.exchange(vec![], &[1, 2], Traffic::Online);
-            let k_p1 = dec_u64_slice(&rx_k[0], king_len);
-            let k_p2 = dec_u64_slice(&rx_k[1], king_len);
-            let mut to_p1 = Vec::with_capacity(c_slice_len);
-            let mut to_p2 = Vec::with_capacity(c_slice_len);
+        let mut dec_ok = true;
+        let my_k_bytes = enc_u64_slice(&my_to_king);
+        let mut k_parts: Option<[Vec<u64>; 3]> = None;
+        if me == 2 {
+            let _ = p.net.exchange(vec![(0, my_k_bytes.clone()), (1, my_k_bytes)], &[], Traffic::Online);
+        } else {
+            let other = 1 - me;
+            let rx = p.net.exchange(vec![(other, my_k_bytes)], &[other, 2], Traffic::Online);
+            match (try_dec_u64_slice(&rx[0], king_len), try_dec_u64_slice(&rx[1], king_len)) {
+                (Some(from_other), Some(from_2)) => {
+                    let mut parts: [Vec<u64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+                    parts[me] = my_to_king.clone();
+                    parts[other] = from_other;
+                    parts[2] = from_2;
+                    k_parts = Some(parts);
+                }
+                _ => dec_ok = false,
+            }
+        }
+        let mut dec_slice_for_2: Vec<u64> = Vec::with_capacity(c_slice_len);
+        if let (Some(parts), Some(seed)) = (&k_parts, king_seed) {
+            let mut deal_rng = FountainRng::from_seed_with_domain(&seed, b"DRG-SF-KING-DEC-v1", desc.layer as u64);
             let mut full_k = vec![0u64; n_eff];
             let q128 = Q_STREAM as u128;
-            for r in 0..t {
+            'open_dec: for r in 0..t {
                 for blk in 0..blocks_out {
                     let base = (r * blocks_out + blk) * t_eff;
-                    full_k[0..t_eff].copy_from_slice(&my_to_king[base..base + t_eff]);
-                    full_k[t_eff..2 * t_eff].copy_from_slice(&k_p1[base..base + t_eff]);
-                    full_k[2 * t_eff..3 * t_eff].copy_from_slice(&k_p2[base..base + t_eff]);
-                    let z_slots = ctx_q.open_high(&full_k);
+                    for (owner, part) in parts.iter().enumerate() {
+                        full_k[owner * t_eff..(owner + 1) * t_eff].copy_from_slice(&part[base..base + t_eff]);
+                    }
+                    let opened = match ctx_q.open_high(&full_k) {
+                        Ok(o) => o,
+                        Err(_) => {
+                            dec_ok = false;
+                            break 'open_dec;
+                        }
+                    };
+                    self.audit.verified_openings += 1;
+                    self.audit.blame(&opened.blamed_holders);
+                    let z_slots = opened.slots;
                     if self.audit.opened_masked_phase_samples.len() < 4 {
                         self.audit.opened_masked_phase_samples.push(z_slots[0]);
                     }
@@ -2049,34 +2431,51 @@ impl ShareFountainBonsaiExecutor {
                         .iter()
                         .map(|&c| 1 - ((c >> (bfv.k_msg - 1)) & 1))
                         .collect();
-                    let sc_all = ctx_m61.share_d(&c_slots, &mut rng);
-                    let scbm_all = ctx_m61.share_d(&c_bar_msb, &mut rng);
-
-                    sh_c_m61[r][blk].copy_from_slice(&sc_all[0..t_eff]);
-                    sh_cbm_m61[r][blk].copy_from_slice(&scbm_all[0..t_eff]);
-                    to_p1.extend_from_slice(&sc_all[t_eff..2 * t_eff]);
-                    to_p1.extend_from_slice(&scbm_all[t_eff..2 * t_eff]);
-                    to_p2.extend_from_slice(&sc_all[2 * t_eff..3 * t_eff]);
-                    to_p2.extend_from_slice(&scbm_all[2 * t_eff..3 * t_eff]);
+                    let sc_all = ctx_m61.share_d(&c_slots, &mut deal_rng);
+                    let scbm_all = ctx_m61.share_d(&c_bar_msb, &mut deal_rng);
+                    sh_c_m61[r][blk].copy_from_slice(&sc_all[my_start..my_end]);
+                    sh_cbm_m61[r][blk].copy_from_slice(&scbm_all[my_start..my_end]);
+                    dec_slice_for_2.extend_from_slice(&sc_all[2 * t_eff..3 * t_eff]);
+                    dec_slice_for_2.extend_from_slice(&scbm_all[2 * t_eff..3 * t_eff]);
                 }
             }
-            let _ = p.net.exchange(
-                vec![(1, enc_u64_slice(&to_p1)), (2, enc_u64_slice(&to_p2))],
-                &[],
-                Traffic::Online,
-            );
-        } else {
-            let _ = p.net.exchange(vec![(0, enc_u64_slice(&my_to_king))], &[], Traffic::Online);
-            let rx_c = p.net.exchange(vec![], &[0], Traffic::Online);
-            let c_flat = dec_u64_slice(&rx_c[0], c_slice_len);
-            let mut cur = 0usize;
-            for r in 0..t {
-                for blk in 0..blocks_out {
-                    sh_c_m61[r][blk].copy_from_slice(&c_flat[cur..cur + t_eff]);
-                    sh_cbm_m61[r][blk].copy_from_slice(&c_flat[cur + t_eff..cur + 2 * t_eff]);
-                    cur += 2 * t_eff;
+        }
+        if let CommitteeFaultInjection::ForgeKingRedeal { delta } = self.committee_fault {
+            if me == 0 && !dec_slice_for_2.is_empty() {
+                dec_slice_for_2[0] = m61_add(dec_slice_for_2[0], delta % M61);
+            }
+        }
+        match me {
+            0 => {
+                let _ = p.net.exchange(vec![(2, enc_u64_slice(&dec_slice_for_2))], &[], Traffic::Online);
+            }
+            1 => {
+                let digest = blake3::hash(&enc_u64_slice(&dec_slice_for_2)).as_bytes().to_vec();
+                let _ = p.net.exchange(vec![(2, digest)], &[], Traffic::Online);
+            }
+            _ => {
+                let rx = p.net.exchange(vec![], &[0, 1], Traffic::Online);
+                self.audit.king_redeal_cross_checks += 1;
+                let copies_agree = blake3::hash(&rx[0]).as_bytes().as_slice() == rx[1].as_slice();
+                match (copies_agree, try_dec_u64_slice(&rx[0], c_slice_len)) {
+                    (true, Some(c_flat)) => {
+                        let mut cur = 0usize;
+                        for r in 0..t {
+                            for blk in 0..blocks_out {
+                                sh_c_m61[r][blk].copy_from_slice(&c_flat[cur..cur + t_eff]);
+                                sh_cbm_m61[r][blk].copy_from_slice(&c_flat[cur + t_eff..cur + 2 * t_eff]);
+                                cur += 2 * t_eff;
+                            }
+                        }
+                    }
+                    _ => dec_ok = false,
                 }
             }
+        }
+        if !agree_all_ok(p, dec_ok) {
+            return Err(FountainError::CommitteeAbort {
+                stage: "decrypt lift King re-deal",
+            });
         }
 
         // Per-holder exact BFV wrap-lift into degree-2d M61 shares (0 rounds!)
