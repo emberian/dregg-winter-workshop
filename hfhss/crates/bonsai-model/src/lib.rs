@@ -1,0 +1,622 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Reusable Ternary Bonsai 2.5 (`2B` / `27B` + `blk.64` MTP) model library.
+//!
+//! Extracted from `dark-pouw`'s standalone layer-0 binary into a shared workspace crate so `dark-pouw`,
+//! `dreggference`, and `dragons-breath` run the same canonical hybrid Gated-DeltaNet + full-GQA architecture:
+//! - [`config`]: [`config::BonsaiConfig`] (`27B`: 48 GDN + 16 GQA + `H_1024` + `blk.64` MTP; `2B`: 18 GDN + 6 GQA +
+//!   `H_512` + tied embeddings; HF `config.json` parser) and [`config::ProjDescriptor`] / [`config::ProjKind`].
+//! - [`hadamard`]: generalized block Walsh-Hadamard transforms (`H_512`, `H_1024`, arbitrary powers of 2) in `f32`,
+//!   `f64`, `Fp61`, and `ZmExt2`, plus 2-bit packed ternary weight unpacking.
+//! - [`backend`]: [`backend::ProjectionBackend`] seam covering every trunk, MTP, and LM-head projection, with
+//!   [`backend::LocalShareMatmul`], [`backend::OverrideProjection`], [`backend::StreamReinsPIReBackend`], and
+//!   [`backend::DropletFleetBackend`].
+//! - [`layer_rns`]: ring-generic GDN + SwiGLU layer with **constant-size `NV x 128 x 128` recurrent state**
+//!   ([`layer_rns::GdnRecurrentState`]).
+//! - [`attn_rns`]: full-GQA softmax attention with partial RoPE (`theta = 1e7`) and incremental masked KV cache.
+//! - [`mtp`]: `blk.64` Multi-Token Prediction speculative draft head (`enorm`, `hnorm`, `eh_proj`, full-attn block,
+//!   `shared_head_norm`, `lm_head`).
+//! - [`model_rns`]: full-trunk multi-layer 3PC runner (`step_with_backend`, `step`).
+//! - [`argmax`]: exact 3PC integer comparison and knockout argmax tree.
+
+pub mod argmax;
+pub mod attn_rns;
+pub mod backend;
+pub mod config;
+pub mod hadamard;
+pub mod layer;
+pub mod layer_rns;
+pub mod model;
+pub mod model_full;
+pub mod model_rns;
+pub mod mtp;
+
+pub use backend::{
+    ClearProjectionBackend, DropletFleetBackend, DropletFleetExecutor, LocalClearMatmul, LocalShareMatmul,
+    OverrideProjection, ProjectionBackend, StreamReinsPIReBackend, StreamReinsPIReExecutor, M31,
+};
+pub use config::{BonsaiConfig, LayerKind, MtpConfig, ProjDescriptor, ProjKind};
+pub use layer_rns::{GdnPast, GdnRecurrentState, GdnState, MlpR, NormSite, PlanR, ProjR, Sites};
+pub use model_rns::{step, step_with_backend, step_with_hidden_and_backend, AttnMixer, AttnRns, HeadR, LayerR, ModelR, ModelState};
+pub use mtp::{run_mtp_clear, run_mtp_r, run_mtp_with_backend, MtpLayer, MtpLayerR};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::argmax::CmpTables;
+    use crate::attn_rns::{rope_f64_cfg, AttnCalib, AttnLayer, KvCache2};
+    use crate::backend::ternary_matvec_mod_q;
+    use crate::hadamard::{signed_fwht_f32, signed_fwht_f64, signed_fwht_ring, GROUP};
+    use crate::layer::{IntProj, Plan, RsqrtSite, FCW, FDW, FGW, FN, FNW, FQ, FX};
+    use crate::layer_rns::{gdn_mixer_r, gdn_mixer_recurrent_r};
+    use crate::model::{PackedTernary, TernaryProj};
+    use dark_3pc_core::mpc::ring::linear::Codes;
+    use dark_3pc_core::mpc::ring::{Arith, Aw, ZmExt2};
+    use dark_3pc_core::mpc::{fp_from_i128, Party};
+    use dark_3pc_core::net::{Mesh, Stream};
+    use dark_nonlin::rns_trunc::{crt_centered, p61_inv_mod_m61};
+    use dark_nonlin::vec_spline3pc::VecSplineTable;
+    use std::collections::BTreeSet;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::Arc;
+
+    const Q5: u64 = 771_400_770_593;
+
+    fn run_three<T: Send + 'static>(f: impl Fn(Party) -> T + Send + Sync + 'static) -> [T; 3] {
+        let (meshes, _clients) = Mesh::local_three().expect("local_three");
+        let f = Arc::new(f);
+        let hs: Vec<_> = meshes
+            .into_iter()
+            .map(|mesh| {
+                let f = f.clone();
+                std::thread::spawn(move || {
+                    let id = mesh.id;
+                    let pair: [[u8; 32]; 3] =
+                        std::array::from_fn(|j| if j == id { [0u8; 32] } else { [(id.min(j) * 13 + id.max(j)) as u8 + 17; 32] });
+                    let own = [id as u8 + 83; 32];
+                    let p = Party::new(mesh, pair, own);
+                    f(p)
+                })
+            })
+            .collect();
+        let mut out: Vec<T> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+        let r2 = out.pop().unwrap();
+        let r1 = out.pop().unwrap();
+        let r0 = out.pop().unwrap();
+        [r0, r1, r2]
+    }
+
+    fn open_zm(p: &mut Party, w: &Aw<ZmExt2>) -> Option<Vec<i128>> {
+        let (z, mz) = p.open_any_r::<ZmExt2>(2, w, "test_open");
+        if p.id != 2 {
+            p.record_r::<ZmExt2>(2, &z, &mz);
+        }
+        p.flush();
+        if p.id != 2 {
+            let pinv = p61_inv_mod_m61();
+            Some(z.into_iter().map(|(a, b)| crt_centered(a, b, pinv)).collect())
+        } else {
+            None
+        }
+    }
+
+    fn synth_packed(seed: u64, rows: usize, cols: usize, scale: f32) -> PackedTernary {
+        assert_eq!(cols % GROUP, 0);
+        let mut st = Stream::new(&[seed as u8; 32], "synth/proj", seed);
+        let mut words = vec![0u32; rows * (cols / 16)];
+        for w in &mut words {
+            let mut v = 0u32;
+            for lane in 0..16 {
+                let code = st.below(3) as u32; // {0, 1, 2} -> {-1, 0, +1}
+                v |= code << (2 * lane);
+            }
+            *w = v;
+        }
+        let scales = vec![scale; rows * (cols / GROUP)];
+        let signs: Vec<i8> = (0..cols).map(|_| if st.below(2) == 0 { -1 } else { 1 }).collect();
+        PackedTernary { words, scales, signs, rows, cols }
+    }
+
+    fn synth_proj_r(cfg: &BonsaiConfig, seed: u64, rows: usize, cols: usize, scale: f32) -> ProjR {
+        let p = synth_packed(seed, rows, cols, scale);
+        let adj = cfg.hadamard_scale_adjust();
+        let q = p.scales.iter().map(|&s| (s as f64 * adj * (1u64 << FQ) as f64).round() as i128).collect();
+        ProjR { n: rows, k: cols, codes: Codes::Packed(p.words), q, signs: p.signs }
+    }
+
+    fn synth_gdn_plan_and_planr(cfg: &BonsaiConfig, layer: usize) -> (Plan, PlanR) {
+        let (d, i_dim, nv, hd, qkv_dim, conv_k) = (
+            cfg.hidden_size,
+            cfg.intermediate_size,
+            cfg.linear_num_value_heads,
+            cfg.linear_head_dim,
+            cfg.qkv_dim(),
+            cfg.linear_conv_kernel_dim,
+        );
+        let frot = cfg.hadamard_frot();
+        let fproj = FN + frot + FQ;
+        let silu64 = VecSplineTable::quad256(-64.0, 128.0, crate::model::silu);
+        let silu16 = crate::layer::silu16_table();
+        let sigmoid = VecSplineTable::quad256(-32.0, 64.0, crate::model::sigmoid);
+        let exp = VecSplineTable::from_fn(12, 10, 2, 46, -1023.5, 1024.0, |x: f64| x.exp());
+        let gtabs: Vec<VecSplineTable> = (0..nv)
+            .map(|h| {
+                let a_val = 0.25 + 0.05 * h as f64;
+                let dt = -0.5;
+                VecSplineTable::quad256(-32.0, 64.0, move |x| {
+                    let y = x + dt;
+                    let sp = if y > 20.0 { y } else { (1.0 + y.exp()).ln() };
+                    -a_val * sp
+                })
+            })
+            .collect();
+        let rs_in = RsqrtSite::new(256.0, 2 * FX, 56, 20, 3, 2, 30);
+        let rs_qk = RsqrtSite::new(4096.0, 32, 45, 20, 4, 2, 30);
+        let rs_g = RsqrtSite::new(128.0, 44, 52, 20, 7, 2, 36);
+        let rs_post = crate::layer::rs_post_site();
+
+        let dummy = |n: usize, k: usize| IntProj { codes: Vec::new(), q: Vec::new(), signs: vec![1; k], n, k };
+        let ln_in_i128: Vec<i128> = vec![((d as f64).sqrt() * (1u64 << FNW) as f64).round() as i128; d];
+        let ln_post_i128 = ln_in_i128.clone();
+        let norm_w_i128: Vec<i128> = vec![((hd as f64).sqrt() * (1u64 << FGW) as f64).round() as i128; hd];
+        let mut st = Stream::new(&[layer as u8 + 7; 32], "synth/gdn", layer as u64);
+        let conv: Vec<i64> = (0..qkv_dim * conv_k).map(|j| if j % conv_k == conv_k - 1 { (1i64 << FCW) / 2 } else { ((st.below(5) as i64) - 2) * 128 }).collect();
+        let wa: Vec<i64> = (0..nv * d).map(|_| ((st.below(5) as i64) - 2) * (1i64 << (FDW - 6))).collect();
+        let wb: Vec<i64> = (0..nv * d).map(|_| ((st.below(5) as i64) - 2) * (1i64 << (FDW - 6))).collect();
+
+        let plan = Plan {
+            qkv: dummy(qkv_dim, d),
+            z: dummy(cfg.val_dim(), d),
+            out: dummy(d, cfg.val_dim()),
+            gate: dummy(i_dim, d),
+            up: dummy(i_dim, d),
+            down: dummy(d, i_dim),
+            ln_in: ln_in_i128.iter().map(|&v| fp_from_i128(v)).collect(),
+            ln_post: ln_post_i128.iter().map(|&v| fp_from_i128(v)).collect(),
+            norm_w: norm_w_i128.iter().map(|&v| fp_from_i128(v)).collect(),
+            wa,
+            wb,
+            conv,
+            rs_in,
+            rs_qk,
+            rs_g,
+            rs_post,
+            silu64,
+            silu16,
+            sigmoid,
+            gtabs,
+            exp,
+            secret: None,
+            fold_norm: false,
+            norm_defer_in: None,
+        };
+        let sites = Sites {
+            conv_vb: fproj + FCW + 6,
+            conv_out: 7,
+            ab_vb: FN + FDW + 5,
+            beta_out: 1,
+            g_out: 6,
+            z_vb: fproj + 6,
+            z_out: 7,
+            norm_in: NormSite { pre: 0, vb_x: 0, vb_out: 58 },
+            core_pre: 0,
+            vb_attn: 20 + frot + FQ + 6,
+        };
+        let mlp = MlpR {
+            layer,
+            hadamard_block: cfg.hadamard_block,
+            gate: synth_proj_r(cfg, 100 + layer as u64 * 10, i_dim, d, 0.02),
+            up: synth_proj_r(cfg, 101 + layer as u64 * 10, i_dim, d, 0.02),
+            down: synth_proj_r(cfg, 102 + layer as u64 * 10, d, i_dim, 0.02),
+            ln_post: ln_post_i128,
+            rs_post: plan.rs_post.clone(),
+            silu16: plan.silu16.clone(),
+            norm_post: NormSite { pre: 4, vb_x: 30, vb_out: 55 },
+            gate_vb: fproj + 4,
+            gate_out: 5,
+            vb_up: fproj + 5,
+            vb_act: 49,
+            vb_down: 20 + frot + FQ + 6,
+        };
+        let pr = PlanR {
+            layer,
+            cfg: cfg.clone(),
+            qkv: synth_proj_r(cfg, 10 + layer as u64 * 10, qkv_dim, d, 0.02),
+            z: synth_proj_r(cfg, 11 + layer as u64 * 10, cfg.val_dim(), d, 0.02),
+            out: synth_proj_r(cfg, 12 + layer as u64 * 10, d, cfg.val_dim(), 0.02),
+            mlp,
+            ln_in: ln_in_i128,
+            norm_w: norm_w_i128,
+            sites,
+        };
+        (plan, pr)
+    }
+
+    fn synth_attn_layer(cfg: &BonsaiConfig, layer: usize) -> AttnLayer {
+        let (d, ahd) = (cfg.hidden_size, cfg.head_dim);
+        let ln_in = vec![1.0f32; d];
+        let q_norm = vec![1.0f32; ahd];
+        let k_norm = vec![1.0f32; ahd];
+        let q = synth_packed(200 + layer as u64 * 10, cfg.attn_q_rows(), d, 0.04);
+        let k = synth_packed(201 + layer as u64 * 10, cfg.attn_kv_dim(), d, 0.04);
+        let v = synth_packed(202 + layer as u64 * 10, cfg.attn_kv_dim(), d, 0.04);
+        let o = synth_packed(203 + layer as u64 * 10, d, cfg.attn_o_dim(), 0.04);
+        let cal = AttnCalib { x_ss: (0.5, 512.0), qk_ss: (0.05, 512.0), gate: 8.0 };
+        AttnLayer::from_packed(cfg.clone(), layer, ln_in, q_norm, k_norm, q, k, v, o, 32, cal)
+    }
+
+    #[test]
+    fn configs_2b_27b_and_mtp_invariants() {
+        let c27 = BonsaiConfig::bonsai_27b();
+        c27.validate().unwrap();
+        assert_eq!(c27.num_layers, 64);
+        assert_eq!(c27.num_gdn_layers(), 48);
+        assert_eq!(c27.num_full_attention_layers(), 16);
+        assert_eq!(c27.hadamard_block, 1024);
+        assert_eq!(c27.hadamard_frot(), 5);
+        assert!((c27.hadamard_scale_adjust() - 1.0).abs() < 1e-12);
+        assert_eq!(c27.gdn_state_elems(), 48 * 128 * 128);
+        let mtp = c27.mtp.as_ref().expect("27B must define blk.64 MTP config");
+        assert_eq!(mtp.layer_index, 64);
+        assert_eq!(mtp.eh_in_dim, 10240);
+        assert_eq!(mtp.eh_out_dim, 5120);
+        assert!(mtp.gguf_tensor_names().iter().any(|n| n == "mtp.eh_proj.weight"));
+        assert!(mtp.gguf_tensor_names().iter().any(|n| n == "blk.64.attn_q.weight"));
+
+        let c2 = BonsaiConfig::bonsai_2b();
+        c2.validate().unwrap();
+        assert_eq!(c2.num_layers, 24);
+        assert_eq!(c2.num_gdn_layers(), 18);
+        assert_eq!(c2.num_full_attention_layers(), 6);
+        assert_eq!(c2.hadamard_block, 512);
+        assert_eq!(c2.hadamard_frot(), 4);
+        assert!((c2.hadamard_scale_adjust() - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-12);
+        assert!(c2.tie_word_embeddings);
+        assert_eq!(c2.gdn_state_elems(), 16 * 128 * 128);
+
+        // Parse JSON config (both 27B and 2B shapes)
+        let json2b = r#"{"model_type":"qwen3_5","text_config":{"hidden_size":2048,"intermediate_size":6144,"num_hidden_layers":24,"full_attention_interval":4,"head_dim":256,"num_attention_heads":8,"num_key_value_heads":2,"linear_num_key_heads":16,"linear_num_value_heads":16,"linear_key_head_dim":128,"rope_parameters":{"partial_rotary_factor":0.25,"rope_theta":10000000.0}}}"#;
+        let parsed = BonsaiConfig::from_hf_config_json(json2b).unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(parsed.hadamard_block, 512);
+        assert_eq!(parsed.num_gdn_layers(), 18);
+        assert_eq!(parsed.num_full_attention_layers(), 6);
+    }
+
+    #[test]
+    fn hadamard_h512_and_h1024_orthogonality_and_partial_rope() {
+        for block in [512usize, 1024] {
+            let mut st = Stream::new(&[block as u8; 32], "test/fwht", block as u64);
+            let n = 2 * block;
+            let signs: Vec<i8> = (0..n).map(|_| if st.below(2) == 0 { -1 } else { 1 }).collect();
+            let orig: Vec<f32> = (0..n).map(|i| ((i % 19) as f32 - 9.0) * 0.25).collect();
+            let mut v = orig.clone();
+            signed_fwht_f32(&mut v, &signs, block);
+            // Norm preservation: ||H(s * x)||_2 == ||x||_2
+            let n0: f64 = orig.iter().map(|&x| (x as f64) * (x as f64)).sum();
+            let n1: f64 = v.iter().map(|&x| (x as f64) * (x as f64)).sum();
+            assert!((n0 - n1).abs() < 1e-3, "H_{block} broke L2 norm: {n0} vs {n1}");
+
+            // Exact involution in f64: H(s * x) -> H -> s * back == x
+            let orig64: Vec<f64> = orig.iter().map(|&x| x as f64).collect();
+            let mut v64 = orig64.clone();
+            signed_fwht_f64(&mut v64, &signs, block);
+            let ones = vec![1i8; n];
+            signed_fwht_f64(&mut v64, &ones, block);
+            for i in 0..n {
+                let back = v64[i] * signs[i] as f64;
+                assert!((back - orig64[i]).abs() < 1e-11, "H_{block} involution failed at {i}");
+            }
+
+            // Ring-generic ZmExt2 FWHT matches integer H(s * x)
+            let ints: Vec<i128> = (0..n).map(|i| (i as i128 % 17) - 8).collect();
+            let aw = Aw::<ZmExt2> {
+                v: ints.iter().map(|&x| ZmExt2::from_i128(x)).collect(),
+                m: vec![Default::default(); n],
+            };
+            let rot = signed_fwht_ring(&aw, 1, &signs, block);
+            let mut ref64: Vec<f64> = ints.iter().map(|&x| x as f64).collect();
+            signed_fwht_f64(&mut ref64, &signs, block);
+            let scale = (block as f64).sqrt();
+            let pinv = p61_inv_mod_m61();
+            for i in 0..n {
+                let got = crt_centered(rot.v[i].0, rot.v[i].1, pinv);
+                let exp = (ref64[i] * scale).round() as i128;
+                assert_eq!(got, exp, "ZmExt2 H_{block} mismatch at {i}");
+            }
+        }
+
+        // Partial RoPE (rot_dim = 64, theta = 1e7) preserves norm on dims 0..64 and leaves 64..256 untouched!
+        let mut h = (0..256).map(|i| (i as f64 + 1.0) * 0.01).collect::<Vec<_>>();
+        let before = h.clone();
+        rope_f64_cfg(&mut h, 17, 64, 1e7);
+        assert_eq!(&h[64..], &before[64..], "partial RoPE must leave tail dims 64..256 untouched");
+        assert_ne!(&h[..64], &before[..64], "partial RoPE must rotate dims 0..64");
+        let n_before: f64 = before[..64].iter().map(|x| x * x).sum();
+        let n_after: f64 = h[..64].iter().map(|x| x * x).sum();
+        assert!((n_before - n_after).abs() < 1e-12, "RoPE must be orthogonal");
+    }
+
+    /// Proves that `GdnRecurrentState` (constant `NV x 128 x 128` matrix) matches `GdnPast` across multi-step
+    /// prefill + decode in live 3PC (`ZmExt2`) AND keeps strictly constant state memory as sequence length grows!
+    #[test]
+    fn gdn_recurrent_state_constant_size_and_matches_past_in_3pc() {
+        let cfg = BonsaiConfig::tiny_test();
+        assert_eq!(cfg.linear_head_dim, 128, "must test real 128x128 GDN state geometry");
+        let d = cfg.hidden_size;
+        let t_total = 4;
+        // Deterministic well-scaled embeddings at 2^FX
+        let mut st = Stream::new(&[99u8; 32], "gdn/rec/x", 0);
+        let x_i128: Vec<i128> = (0..t_total * d)
+            .map(|_| ((st.below(2048) as i128) - 1024) << (FX - 11))
+            .collect();
+
+        let res = run_three(move |mut p| {
+            let cfg = BonsaiConfig::tiny_test();
+            let (plan, pr) = synth_gdn_plan_and_planr(&cfg, 0);
+            let x_all = Aw::<ZmExt2>::from(&p.pair_value_ext2(0, 1, &x_i128));
+
+            // 1. Recurrent constant-size state: prefill 2 tokens, then decode 1 + 1 tokens.
+            let mut rec = GdnRecurrentState::<ZmExt2>::for_config(&cfg);
+            assert_eq!(rec.state_matrix_elems(), cfg.gdn_state_elems());
+            let mut y_rec = gdn_mixer_recurrent_r(&mut p, &plan, &pr, &x_all.range(0..2 * d), &mut rec, false);
+            let elems_after_2 = rec.state_matrix_elems();
+            y_rec.extend(&gdn_mixer_recurrent_r(&mut p, &plan, &pr, &x_all.range(2 * d..3 * d), &mut rec, false));
+            let elems_after_3 = rec.state_matrix_elems();
+            y_rec.extend(&gdn_mixer_recurrent_r(&mut p, &plan, &pr, &x_all.range(3 * d..4 * d), &mut rec, false));
+            let elems_after_4 = rec.state_matrix_elems();
+            assert_eq!(elems_after_2, cfg.gdn_state_elems());
+            assert_eq!(elems_after_3, cfg.gdn_state_elems());
+            assert_eq!(elems_after_4, cfg.gdn_state_elems());
+            assert_eq!(rec.tokens, 4);
+            assert_eq!(rec.qkv_tail.len(), (cfg.linear_conv_kernel_dim - 1) * cfg.qkv_dim());
+
+            // 2. Compare against history-backed `GdnPast` on the exact same 4-token input!
+            let mut past = GdnPast::<ZmExt2>::for_config(&cfg);
+            let y_past = gdn_mixer_r(&mut p, &plan, &pr, &x_all, &mut past, false);
+
+            let o_rec = open_zm(&mut p, &y_rec);
+            let o_past = open_zm(&mut p, &y_past);
+            (o_rec, o_past)
+        });
+
+        let a = res[0].0.as_ref().unwrap();
+        let b = res[0].1.as_ref().unwrap();
+        assert_eq!(a.len(), t_total * d);
+        let scale = (1u64 << FX) as f64;
+        let max_diff = a
+            .iter()
+            .zip(b)
+            .map(|(&u, &v)| ((u - v) as f64).abs() / scale)
+            .fold(0.0f64, f64::max);
+        assert!(max_diff < 5e-3, "GdnRecurrentState diverged from GdnPast: max_diff={max_diff:.6}");
+    }
+
+    /// Verifies that EVERY single projection kind across the trunk, LM head, and `blk.64` MTP head
+    /// (`GdnQkv`, `GdnZ`, `GdnOut`, `AttnQ`, `AttnK`, `AttnV`, `AttnO`, `MlpGate`, `MlpUp`, `MlpDown`, `MtpEh`, `LmHead`)
+    /// flows through the `ProjectionBackend` trait!
+    #[test]
+    fn projection_backend_seam_covers_all_trunk_and_mtp_projections() {
+        struct RecordingBackend {
+            inner: LocalShareMatmul,
+            seen: BTreeSet<ProjKind>,
+        }
+        impl ProjectionBackend<ZmExt2> for RecordingBackend {
+            fn project(&mut self, p: &mut Party, desc: ProjDescriptor, proj: &ProjR, x: &Aw<ZmExt2>, t: usize) -> Aw<ZmExt2> {
+                self.seen.insert(desc.kind);
+                self.inner.project(p, desc, proj, x, t)
+            }
+        }
+
+        let res = run_three(move |mut p| {
+            let mut cfg = BonsaiConfig::tiny_test();
+            cfg.num_layers = 2;
+            cfg.full_attention_interval = 2; // layer 0 = GDN, layer 1 = FullAttention
+            let d = cfg.hidden_size;
+            let frot = cfg.hadamard_frot();
+
+            let (gdn_plan, gdn_pr) = synth_gdn_plan_and_planr(&cfg, 0);
+            let attn_w = synth_attn_layer(&cfg, 1);
+            let (_, attn_mlp_src) = synth_gdn_plan_and_planr(&cfg, 1);
+            let attn_mlp = attn_mlp_src.mlp;
+
+            let head = HeadR {
+                rs: gdn_plan.rs_post.clone(),
+                site: NormSite { pre: 4, vb_x: 30, vb_out: 55 },
+                norm_w: gdn_pr.ln_in.clone(),
+                lm: synth_proj_r(&cfg, 500, cfg.vocab_size, d, 0.02),
+                logit_shift: FN + frot + FQ - 10,
+                logit_vb: FN + frot + FQ + 6,
+            };
+
+            let mtp_cfg = cfg.mtp.clone().unwrap();
+            let mtp_attn = synth_attn_layer(&cfg, mtp_cfg.layer_index);
+            let (_, mtp_mlp_src) = synth_gdn_plan_and_planr(&cfg, mtp_cfg.layer_index);
+            let mtp = MtpLayerR {
+                cfg: cfg.clone(),
+                mtp_cfg: mtp_cfg.clone(),
+                enorm: gdn_pr.ln_in.clone(),
+                hnorm: gdn_pr.ln_in.clone(),
+                rs_enorm: gdn_plan.rs_in.clone(),
+                rs_hnorm: gdn_plan.rs_in.clone(),
+                site_enorm: NormSite { pre: 0, vb_x: 0, vb_out: 58 },
+                site_hnorm: NormSite { pre: 0, vb_x: 0, vb_out: 58 },
+                eh_proj: synth_proj_r(&cfg, 600, d, 2 * d, 0.02),
+                eh_vb: FN + frot + FQ + 6,
+                attn: mtp_attn,
+                mlp: mtp_mlp_src.mlp,
+                shared_head_norm: gdn_pr.ln_in.clone(),
+                rs_head: gdn_plan.rs_post.clone(),
+                site_head: NormSite { pre: 4, vb_x: 30, vb_out: 55 },
+            };
+
+            let model = ModelR {
+                cfg: cfg.clone(),
+                layers: vec![
+                    LayerR::Gdn { plan: gdn_plan, pr: gdn_pr },
+                    LayerR::Attn { mlp: attn_mlp, slot: 0 },
+                ],
+                head,
+                mtp: Some(mtp),
+            };
+            let mut st = ModelState::new_recurrent(&cfg, 2, vec![Box::new(AttnRns::new(attn_w))]);
+            let tabs = CmpTables::new();
+
+            let x_vals: Vec<i128> = (0..d).map(|i| ((i as i128 % 9) - 4) << (FX - 4)).collect();
+            let x0 = Aw::<ZmExt2>::from(&p.pair_value_ext2(0, 1, &x_vals));
+            let mut rec_backend = RecordingBackend { inner: LocalShareMatmul, seen: BTreeSet::new() };
+            let (tok, hidden) = step_with_hidden_and_backend(&mut p, &model, &mut st, &tabs, &x0, &mut rec_backend);
+
+            let mtp_ref = model.mtp.as_ref().unwrap();
+            let mut mtp_cache = KvCache2::for_config(&cfg);
+            let (draft_tok, _mtp_h) = run_mtp_with_backend(&mut p, mtp_ref, &model.head, &mut mtp_cache, &tabs, &x0, &hidden, &mut rec_backend);
+
+            let o_tok = open_zm(&mut p, &tok);
+            let o_draft = open_zm(&mut p, &draft_tok);
+            (rec_backend.seen, o_tok, o_draft)
+        });
+
+        let expected: BTreeSet<ProjKind> = [
+            ProjKind::GdnQkv,
+            ProjKind::GdnZ,
+            ProjKind::GdnOut,
+            ProjKind::AttnQ,
+            ProjKind::AttnK,
+            ProjKind::AttnV,
+            ProjKind::AttnO,
+            ProjKind::MlpGate,
+            ProjKind::MlpUp,
+            ProjKind::MlpDown,
+            ProjKind::MtpEh,
+            ProjKind::LmHead,
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(res[0].0, expected, "every trunk + MTP + LM-head projection must flow through ProjectionBackend");
+        assert_eq!(res[0].1, res[1].1, "evaluators must agree on trunk argmax token");
+        assert_eq!(res[0].2, res[1].2, "evaluators must agree on MTP blk.64 draft token");
+    }
+
+    /// Verifies live 3PC execution through BOTH `StreamReinsPIReBackend` (checked `ZmExt2 <-> Q5`) and
+    /// `DropletFleetBackend` (checked co-held `ZmExt2 <-> M31`), matching `LocalShareMatmul` AND catching a
+    /// single-party `+1` share lie inside `DropletFleetBackend`!
+    #[test]
+    fn stream_reins_pire_and_droplet_fleet_backends_match_local_and_catch_lies() {
+        struct RefStreamReinsExec {
+            q: u64,
+            act_shift: u32,
+            scale_shift: u32,
+        }
+        impl StreamReinsPIReExecutor for RefStreamReinsExec {
+            fn modulus(&self) -> u64 {
+                self.q
+            }
+            fn quant_params(&self, _desc: ProjDescriptor) -> (u32, u32, u32) {
+                (self.act_shift, self.scale_shift, 30)
+            }
+            fn matvec_mod_q(&mut self, _desc: ProjDescriptor, proj: &ProjR, x_q: &[u64], t: usize) -> Vec<u64> {
+                ternary_matvec_mod_q(proj, x_q, t, self.q, self.scale_shift)
+            }
+        }
+
+        struct RefDropletExec {
+            lie_on_party: Option<usize>,
+            party_id: usize,
+        }
+        impl DropletFleetExecutor for RefDropletExec {
+            fn quant_params(&self, _desc: ProjDescriptor) -> (u32, u32, u32) {
+                (10, 8, 20)
+            }
+            fn spray_and_eval(&mut self, _desc: ProjDescriptor, proj: &ProjR, x_mine: &[u64], x_held: &[u64], t: usize) -> (Vec<u64>, Vec<u64>) {
+                let mut y_mine = ternary_matvec_mod_q(proj, x_mine, t, M31, 8);
+                let y_held = ternary_matvec_mod_q(proj, x_held, t, M31, 8);
+                if self.lie_on_party == Some(self.party_id) {
+                    y_mine[0] = (y_mine[0] + 1) % M31;
+                }
+                (y_mine, y_held)
+            }
+        }
+
+        let cfg = BonsaiConfig::tiny_test();
+        let (k, n, t) = (cfg.hidden_size, 16usize, 2usize);
+        let frot = cfg.hadamard_frot();
+        let desc = ProjDescriptor {
+            layer: 0,
+            kind: ProjKind::GdnOut,
+            in_dim: k,
+            out_dim: n,
+            hadamard_block: cfg.hadamard_block,
+            in_frac: 16,
+            out_frac: 24,
+            out_vb: 16 + frot + FQ + 6,
+            out_shift: (16 + frot + FQ) - 24,
+        };
+        let x_vals: Vec<i128> = (0..t * k).map(|i| ((i as i128 % 7) - 3) << 12).collect();
+
+        // 1. Honest StreamReinsPIRe (Q5, exact 0-shift) and DropletFleet (M31, quantized) match LocalShareMatmul!
+        let x_c = x_vals.clone();
+        let res = run_three(move |mut p| {
+            let cfg = BonsaiConfig::tiny_test();
+            let proj = synth_proj_r(&cfg, 77, n, k, 0.05);
+            let x = Aw::<ZmExt2>::from(&p.pair_value_ext2(0, 1, &x_c));
+
+            let y_local = LocalShareMatmul.project(&mut p, desc, &proj, &x, t);
+
+            let mut spire = StreamReinsPIReBackend::new(RefStreamReinsExec { q: Q5, act_shift: 0, scale_shift: 0 });
+            let y_spire = spire.project(&mut p, desc, &proj, &x, t);
+
+            let mut droplet = DropletFleetBackend::new(RefDropletExec { lie_on_party: None, party_id: p.id });
+            let y_drop = droplet.project(&mut p, desc, &proj, &x, t);
+
+            (open_zm(&mut p, &y_local), open_zm(&mut p, &y_spire), open_zm(&mut p, &y_drop))
+        });
+
+        let loc = res[0].0.as_ref().unwrap();
+        let spi = res[0].1.as_ref().unwrap();
+        let drp = res[0].2.as_ref().unwrap();
+        let scale = (1u64 << 24) as f64;
+        let max_spi = loc.iter().zip(spi).map(|(&a, &b)| ((a - b) as f64).abs() / scale).fold(0.0f64, f64::max);
+        let max_drp = loc.iter().zip(drp).map(|(&a, &b)| ((a - b) as f64).abs() / scale).fold(0.0f64, f64::max);
+        assert!(max_spi < 1e-5, "StreamReinsPIReBackend (Q5) diverged from LocalShareMatmul: {max_spi}");
+        assert!(max_drp < 1e-2, "DropletFleetBackend (M31 quantized) diverged from LocalShareMatmul: {max_drp}");
+
+        // 2. Single-party `+1` share lie inside DropletFleetBackend MUST ABORT!
+        let x_c2 = x_vals;
+        let aborted = run_three(move |mut p| {
+            let cfg = BonsaiConfig::tiny_test();
+            let proj = synth_proj_r(&cfg, 77, n, k, 0.05);
+            let x = Aw::<ZmExt2>::from(&p.pair_value_ext2(0, 1, &x_c2));
+            let mut droplet = DropletFleetBackend::new(RefDropletExec { lie_on_party: Some(1), party_id: p.id });
+            catch_unwind(AssertUnwindSafe(|| {
+                let _ = droplet.project(&mut p, desc, &proj, &x, t);
+            }))
+            .is_err()
+        });
+        assert!(aborted[0] || aborted[2], "honest custodian must abort on +1 lie inside DropletFleetBackend: {aborted:?}");
+    }
+
+    #[test]
+    fn clear_projection_backend_works_with_ternary_proj() {
+        let cfg = BonsaiConfig::tiny_test();
+        let p = synth_packed(42, 8, cfg.hidden_size, 0.1);
+        let x: Vec<f32> = (0..cfg.hidden_size).map(|i| (i as f32 % 5.0 - 2.0) * 0.25).collect();
+        let desc = ProjDescriptor {
+            layer: 0,
+            kind: ProjKind::MlpGate,
+            in_dim: cfg.hidden_size,
+            out_dim: 8,
+            hadamard_block: cfg.hadamard_block,
+            in_frac: FN,
+            out_frac: FX,
+            out_vb: 40,
+            out_shift: 0,
+        };
+        let mut backend = LocalClearMatmul;
+        let y = backend.project_clear(desc, &p, &x, 1);
+        assert_eq!(y, p.apply(&x, 1));
+        let mut tproj = TernaryProj { codes: vec![0; 8 * cfg.hidden_size], scales: p.scales.clone(), signs: p.signs.clone(), rows: 8, cols: cfg.hidden_size };
+        for r in 0..8 {
+            p.row_codes(r, &mut tproj.codes[r * cfg.hidden_size..(r + 1) * cfg.hidden_size]);
+        }
+        assert_eq!(backend.project_clear(desc, &tproj, &x, 1), y);
+    }
+}

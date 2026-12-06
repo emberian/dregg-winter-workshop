@@ -7,7 +7,9 @@ use super::argmax::CmpTables;
 use super::layer::{self, IntProj, Plan};
 use super::layer_rns::{MlpR, NormSite, PlanR, ProjR, Sites};
 use super::model::*;
-use super::model_rns::{step, traffic, HeadR, LayerR, ModelR, ModelState};
+use super::model_rns::{step, traffic, AttnRns, HeadR, LayerR, ModelR, ModelState};
+use bonsai_model::config::BonsaiConfig;
+use bonsai_model::hadamard::HADAMARD_BLOCK;
 use super::mpc::ring::linear::Codes;
 use super::mpc::ring::{Arith, Aw, ZmExt2};
 use super::mpc::Party;
@@ -24,10 +26,12 @@ fn proj_of(p: PackedTernary) -> ProjR {
     ProjR { n: p.rows, k: p.cols, codes: Codes::Packed(p.words), q, signs: p.signs }
 }
 
-fn mlp_of(m: Mlp<PackedTernary>) -> MlpR {
+fn mlp_of(layer_idx: usize, m: Mlp<PackedTernary>) -> MlpR {
     let ints = |v: &[u64]| -> Vec<i128> { v.iter().map(|&x| super::mpc::fp_signed(x)).collect() };
     let ln_post: Vec<u64> = m.ln_post.iter().map(|&w| super::mpc::fp_from_i128((w as f64 * (D as f64).sqrt() * (1u64 << layer::FNW) as f64).round() as i128)).collect();
     MlpR {
+        layer: layer_idx,
+        hadamard_block: HADAMARD_BLOCK,
         ln_post: ints(&ln_post),
         gate: proj_of(m.gate),
         up: proj_of(m.up),
@@ -61,7 +65,7 @@ pub fn load_model(dir: &Path, nlayers: usize, cal: Option<&super::model_full::Ca
         if is_full_attention(i) {
             let m = Mlp::<PackedTernary>::load_as(&sh, i)?;
             let gp = gmax(&m.ln_post);
-            let mut mlp = mlp_of(m);
+            let mut mlp = mlp_of(i, m);
             if let Some(lc) = lc {
                 apply_mlp_sites(&mut mlp, &layer_sites(lc, 0.0, gp));
             }
@@ -77,7 +81,7 @@ pub fn load_model(dir: &Path, nlayers: usize, cal: Option<&super::model_full::Ca
                 apply_gdn_sites(&mut plan, &mut sites, ls, &m.a_log, &m.dt_bias);
             }
             let Layer0 { qkv, z, out, gate, up, down, ln_post, .. } = m;
-            let mut mlp = mlp_of(Mlp { ln_post, gate, up, down });
+            let mut mlp = mlp_of(i, Mlp { ln_post, gate, up, down });
             if let Some(ls) = &ls {
                 apply_mlp_sites(&mut mlp, ls);
             }
@@ -105,7 +109,7 @@ pub fn load_model(dir: &Path, nlayers: usize, cal: Option<&super::model_full::Ca
     let lb = clog2(2.0 * lmax).max(1) as u32;
     let ls = 18 - lb - 1;
     let head = HeadR { rs, site, norm_w, lm, logit_shift: 37 - ls, logit_vb: 37 + lb };
-    Ok((ModelR { layers, head }, mixers))
+    Ok((ModelR { cfg: BonsaiConfig::bonsai_27b(), layers, head, mtp: None }, mixers))
 }
 
 /// The attention mixer's calibration windows from the layer's calibrated sites (each widened by 2, as
@@ -147,7 +151,9 @@ pub fn full_custodian(mut p: Party, dir: &Path, nlayers: usize, calib: Option<&P
         }
         (Some(_), None) => return Err("--tamper-layer without --tamper".into()),
     };
-    let mut st = ModelState { gdn: Vec::new(), attn, tokens: 0, tamper_layer, debug: std::env::args().any(|a| a == "--debug-open") };
+    let mut st = ModelState::new_recurrent(&model.cfg, nlayers, attn);
+    st.tamper_layer = tamper_layer;
+    st.debug = std::env::args().any(|a| a == "--debug-open");
     p.net.client.send(b"READY").map_err(|e| e.to_string())?;
     let mut steps = Vec::new();
     for k in 0u64.. {
@@ -543,20 +549,6 @@ pub fn norm_site(ss: f64, gmax: f64, newton: usize) -> (super::layer::RsqrtSite,
 /// A SiLU table over `[-2^k, 2^k)` for inputs below `bound` (margin 2), and `k`: layer 0's `silu64` is `k = 6`.
 pub fn silu_k(bound: f64, k0: u32) -> u32 {
     (clog2(2.0 * bound).max(0) as u32).max(k0)
-}
-
-/// A full-attention layer's mixer (`attn_rns.rs`, lane rns-attn) with its KV cache: positions follow the cache.
-struct AttnRns {
-    w: super::attn_rns::AttnLayer,
-    cache: super::attn_rns::KvCache2,
-}
-
-impl super::model_rns::AttnMixer for AttnRns {
-    fn mix(&mut self, p: &mut Party, x0: &Aw<ZmExt2>) -> Aw<ZmExt2> {
-        let pos0 = self.cache.len();
-        let y = super::attn_rns::run_attn_mixer_rns(p, &self.w, &x0.to_au2_ext(), &mut self.cache, pos0);
-        (&y).into()
-    }
 }
 
 /// Per-layer sites from the calibration (`model_full::Calib`, real units over the calibration texts, margin 2 in the

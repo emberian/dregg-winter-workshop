@@ -17,8 +17,8 @@
 //!   like every projection: it reads `H_1024 (signs * x) / 32` with its own 5120 signs).
 #![allow(dead_code)]
 
-use super::model::*;
-use dark_pouw::par::par_map;
+use crate::model::*;
+use dark_3pc_core::par::par_map;
 use hfhss_benches::qwen35_bridge::{Json, SafetensorsShard};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -834,8 +834,12 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    const CALIB: &str = "Calibration text for public activation bounds: The quick brown fox jumps over the lazy dog while a committee of engineers reviews quarterly budgets, renewable energy contracts, and the maintenance schedule for regional rail lines, then drafts a memo summarizing risks, open questions, and next steps for each department.";
+
     fn dir() -> PathBuf {
-        crate::model_dir()
+        std::env::var("BONSAI27B_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("hfhss/models/Ternary-Bonsai-2.5-27B"))
     }
 
     fn prompt48(dir: &Path) -> Vec<u32> {
@@ -977,7 +981,7 @@ mod tests {
         let tl = std::time::Instant::now();
         let m = FullModel::load(&d).unwrap();
         let load_s = tl.elapsed().as_secs_f64();
-        println!("loaded {} layers in {load_s:.1} s, packed projections {:.2} GB, threads {}", m.layers.len(), m.packed_bytes() as f64 / 1e9, dark_pouw::par::num_threads());
+        println!("loaded {} layers in {load_s:.1} s, packed projections {:.2} GB, threads {}", m.layers.len(), m.packed_bytes() as f64 / 1e9, dark_3pc_core::par::num_threads());
         if let Block::Attn(a, _) = &m.layers[3] {
             let mean = |v: &[f32]| v.iter().map(|&x| x as f64).sum::<f64>() / v.len() as f64;
             println!("layer 3 q_norm mean {:.4}, k_norm mean {:.4} (MLX 1 + w: near 1)", mean(&a.q_norm), mean(&a.k_norm));
@@ -1014,7 +1018,7 @@ mod tests {
             println!("no plaintext baseline at validation/results/bonsai27b_plaintext_baseline.json yet");
         }
         // calibration on public texts only (the custodians' tables are public; the client's prompt is not)
-        let mut pub_ids = vec![tok.encode_with_specials(&chat_render(None, crate::CALIB)).unwrap()];
+        let mut pub_ids = vec![tok.encode_with_specials(&chat_render(None, CALIB)).unwrap()];
         for (_, text) in PUBLIC_CALIB_TEXTS {
             pub_ids.push(tok.encode_with_specials(&chat_render(None, text)).unwrap());
         }
@@ -1057,7 +1061,7 @@ mod tests {
             g.prefill_s,
             seq.len(),
             n_new,
-            dark_pouw::par::num_threads(),
+            dark_3pc_core::par::num_threads(),
             cal.to_json()
         );
         assert_eq!(Calib::from_json(&out).unwrap(), back);
