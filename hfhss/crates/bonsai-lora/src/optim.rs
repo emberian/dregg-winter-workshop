@@ -63,8 +63,8 @@ pub struct AdapterGradM61 {
 }
 
 impl AdapterGradM61 {
-    pub fn zeros(k: usize, r: usize, n: usize, ctx: &mut MpcCtx) -> Self {
-        Self { da: vec![ctx.share_int(0); k * r], db: vec![ctx.share_int(0); r * n] }
+    pub fn zeros(k: usize, r: usize, n: usize, _ctx: &mut MpcCtx) -> Self {
+        Self { da: vec![Sh::public(0); k * r], db: vec![Sh::public(0); r * n] }
     }
 }
 
@@ -90,7 +90,7 @@ impl M61LoraOptimizer {
         cfg: M61OptimizerConfig,
         precision: PrecisionContract,
         adapters: &[&LoraAdapterM61],
-        ctx: &mut MpcCtx,
+        _ctx: &mut MpcCtx,
     ) -> Self {
         let needs_v = matches!(cfg, M61OptimizerConfig::AdamW { .. });
         let states = adapters
@@ -99,10 +99,10 @@ impl M61LoraOptimizer {
                 let len_a = ad.a_master.len();
                 let len_b = ad.b_master.len();
                 AdapterOptStateM61 {
-                    m_a: vec![ctx.share_int(0); len_a],
-                    m_b: vec![ctx.share_int(0); len_b],
-                    v_a: if needs_v { vec![ctx.share_int(0); len_a] } else { Vec::new() },
-                    v_b: if needs_v { vec![ctx.share_int(0); len_b] } else { Vec::new() },
+                    m_a: vec![Sh::public(0); len_a],
+                    m_b: vec![Sh::public(0); len_b],
+                    v_a: if needs_v { vec![Sh::public(0); len_a] } else { Vec::new() },
+                    v_b: if needs_v { vec![Sh::public(0); len_b] } else { Vec::new() },
                 }
             })
             .collect();
@@ -110,6 +110,8 @@ impl M61LoraOptimizer {
     }
 
     /// Execute one confidential optimizer step directly on `F_master` weights (`F_master = 30`).
+    /// Batches every arithmetic, truncation, matrix-mask, and `inv_sqrt` round across ALL adapters
+    /// simultaneously (bit-identical to per-adapter evaluation with `O(1)` rounds independent of adapter count).
     pub fn step_adapters(
         &mut self,
         adapters: &mut [&mut LoraAdapterM61],
@@ -119,21 +121,18 @@ impl M61LoraOptimizer {
         assert_eq!(adapters.len(), self.states.len());
         assert_eq!(grads.len(), self.states.len());
         self.step += 1;
+        if adapters.is_empty() {
+            return;
+        }
 
         let fa = self.precision.frac_act;
         let fm = self.precision.frac_master;
         let s_shift = self.precision.loss_scale_shift;
         let one_fm = (1u64 << fm) as f64;
+        let nh = ctx.holders();
 
         match self.cfg {
             M61OptimizerConfig::AdamW { lr, beta1, beta2, eps, weight_decay } => {
-                // Overflow-safe scale-invariant AdamW preserving FULL 2^42 second-moment resolution:
-                // 1. Shift gi by g_sq_shift = S.saturating_sub(8) (= 4 for S=12 -> s_rem = 8) before squaring
-                //    so raw g_s * g_s stays <= 2^56 << 2^58 even at |g| = 4.0 (and < 2^58 at |g| = 7.0)!
-                // 2. Store v_t at scale 2^(fa + v_extra + 2*s_rem) (= 2^42 at F=18, S=12) via the identity
-                //    v_new = v + (1 - beta2) * (g2 - v): multiplying by (1 - beta2) = 0.001 instead of beta2 = 0.999
-                //    gives 10 extra bits of overflow headroom while preserving full 18-bit beta2 accuracy AND
-                //    avoiding Step-2 B_0 = 0 tiny-gradient underflow (< 0.14% rel err down to |g| = 1e-4)!
                 let bc1 = 1.0 - beta1.powi(self.step as i32);
                 let bc2 = 1.0 - beta2.powi(self.step as i32);
                 let step_lr = lr * bc2.sqrt() / bc1;
@@ -150,53 +149,80 @@ impl M61LoraOptimizer {
                 let eps_q = to_m61((eps_eff * ((1u64 << (fa + v_extra)) as f64)).round().max(1.0) as i128);
                 let lr_master_q = to_m61((step_lr * one_fm).round() as i128);
 
-                for ((ad, g), st) in adapters.iter_mut().zip(grads).zip(&mut self.states) {
+                let total: usize = adapters.iter().map(|ad| {
                     debug_assert_eq!(ad.frac_master, fm);
-                    for (w, g_vec, m_vec, v_vec) in [
-                        (&mut ad.a_master, &g.da, &mut st.m_a, &mut st.v_a),
-                        (&mut ad.b_master, &g.db, &mut st.m_b, &mut st.v_b),
-                    ] {
-                        let n = w.len();
-                        // m-EMA terms, the pre-square shift of g, and weight decay share one truncation batch.
-                        let mut pre = Vec::with_capacity(4 * n);
-                        pre.extend(m_vec.iter().map(|&m| MpcCtx::mul_pub(m, b1_q)));
-                        pre.extend(g_vec.iter().map(|&gi| MpcCtx::mul_pub(gi, omb1_q)));
-                        pre.extend_from_slice(g_vec);
-                        pre.extend(w.iter().map(|&wi| MpcCtx::mul_pub(wi, wd_q)));
-                        let mut shifts = vec![fa; 2 * n];
-                        shifts.extend(std::iter::repeat_n(g_sq_shift, n));
-                        shifts.extend(std::iter::repeat_n(fa, n));
-                        let t = ctx.trunc_mixed_slice(&pre, &shifts);
-                        let mi: Vec<Sh> = (0..n).map(|i| MpcCtx::add(t[i], t[n + i])).collect();
-                        let g_s = &t[2 * n..3 * n];
-                        let decayed = &t[3 * n..];
-                        let g2 = ctx.fmul_slice(g_s, g_s, v_trunc);
-                        // v-EMA and the pre-multiply shift of m share one truncation batch.
-                        let mut pre = Vec::with_capacity(2 * n);
-                        pre.extend((0..n).map(|i| MpcCtx::mul_pub(MpcCtx::sub(g2[i], v_vec[i]), omb2_q)));
-                        pre.extend_from_slice(&mi);
-                        let mut shifts = vec![fa; n];
-                        shifts.extend(std::iter::repeat_n(g_sq_shift, n));
-                        let t2 = ctx.trunc_mixed_slice(&pre, &shifts);
-                        let vi: Vec<Sh> = (0..n).map(|i| MpcCtx::add(v_vec[i], t2[i])).collect();
-                        let m_s = &t2[n..];
-                        m_vec.copy_from_slice(&mi);
-                        v_vec.copy_from_slice(&vi);
-                        let v_eps: Vec<Sh> = vi.iter().map(|&v| MpcCtx::add_pub(v, eps_q)).collect();
-                        let inv_sv = ctx.inv_sqrt_m61_scaled_slice(&v_eps, fa + v_extra, fa);
-                        let u_step = ctx.fmul_slice(m_s, &inv_sv, fa);
-                        let lr_scaled: Vec<Sh> = u_step.iter().map(|&u| MpcCtx::mul_pub(u, lr_master_q)).collect();
-                        let delta = ctx.trunc_slice(&lr_scaled, fa);
-                        for i in 0..n {
-                            w[i] = MpcCtx::sub(decayed[i], delta[i]);
-                        }
+                    ad.a_master.len() + ad.b_master.len()
+                }).sum();
+                if total == 0 {
+                    return;
+                }
+
+                // Flatten all (m, g, w, v) across every adapter (A then B) into ONE batched pass!
+                let mut pre1 = Vec::with_capacity(4 * total);
+                let mut v_flat = Vec::with_capacity(total);
+                for st in &self.states {
+                    pre1.extend(st.m_a.iter().map(|&m| MpcCtx::mul_pub(m, b1_q)));
+                    pre1.extend(st.m_b.iter().map(|&m| MpcCtx::mul_pub(m, b1_q)));
+                    v_flat.extend_from_slice(&st.v_a);
+                    v_flat.extend_from_slice(&st.v_b);
+                }
+                for g in grads {
+                    pre1.extend(g.da.iter().map(|&gi| MpcCtx::mul_pub(gi, omb1_q)));
+                    pre1.extend(g.db.iter().map(|&gi| MpcCtx::mul_pub(gi, omb1_q)));
+                }
+                for g in grads {
+                    pre1.extend_from_slice(&g.da);
+                    pre1.extend_from_slice(&g.db);
+                }
+                for ad in adapters.iter() {
+                    pre1.extend(ad.a_master.iter().map(|&wi| MpcCtx::mul_pub(wi, wd_q)));
+                    pre1.extend(ad.b_master.iter().map(|&wi| MpcCtx::mul_pub(wi, wd_q)));
+                }
+                let mut shifts1 = vec![fa; 2 * total];
+                shifts1.extend(std::iter::repeat_n(g_sq_shift, total));
+                shifts1.extend(std::iter::repeat_n(fa, total));
+                let t1 = ctx.trunc_mixed_slice(&pre1, &shifts1);
+                drop(pre1);
+                let mi: Vec<Sh> = (0..total).map(|i| MpcCtx::add(t1[i], t1[total + i])).collect();
+                let g_s = &t1[2 * total..3 * total];
+                let decayed = &t1[3 * total..];
+                let g2 = ctx.fmul_slice(g_s, g_s, v_trunc);
+
+                let mut pre2 = Vec::with_capacity(2 * total);
+                pre2.extend((0..total).map(|i| MpcCtx::mul_pub(MpcCtx::sub(g2[i], v_flat[i]), omb2_q)));
+                pre2.extend_from_slice(&mi);
+                let mut shifts2 = vec![fa; total];
+                shifts2.extend(std::iter::repeat_n(g_sq_shift, total));
+                let t2 = ctx.trunc_mixed_slice(&pre2, &shifts2);
+                drop(pre2);
+                let vi: Vec<Sh> = (0..total).map(|i| MpcCtx::add(v_flat[i], t2[i])).collect();
+                let m_s = &t2[total..];
+                let v_eps: Vec<Sh> = vi.iter().map(|&v| MpcCtx::add_pub(v, eps_q)).collect();
+                let inv_sv = ctx.inv_sqrt_m61_scaled_slice(&v_eps, fa + v_extra, fa);
+                let u_step = ctx.fmul_slice(m_s, &inv_sv, fa);
+                let lr_scaled: Vec<Sh> = u_step.iter().map(|&u| MpcCtx::mul_pub(u, lr_master_q)).collect();
+                let delta = ctx.trunc_slice(&lr_scaled, fa);
+
+                let mut off = 0usize;
+                for (ad, st) in adapters.iter_mut().zip(&mut self.states) {
+                    let la = ad.a_master.len();
+                    let lb = ad.b_master.len();
+                    st.m_a.copy_from_slice(&mi[off..off + la]);
+                    st.v_a.copy_from_slice(&vi[off..off + la]);
+                    for i in 0..la {
+                        ad.a_master[i] = MpcCtx::sub(decayed[off + i], delta[off + i]);
                     }
+                    off += la;
+                    st.m_b.copy_from_slice(&mi[off..off + lb]);
+                    st.v_b.copy_from_slice(&vi[off..off + lb]);
+                    for i in 0..lb {
+                        ad.b_master[i] = MpcCtx::sub(decayed[off + i], delta[off + i]);
+                    }
+                    off += lb;
                 }
             }
 
             M61OptimizerConfig::SgdMomentumLoraPlus { lr_a, lora_plus_ratio, momentum, weight_decay } => {
-                // 1 online round, 0 InvSqrts! Adaptive LR mantissa scaling avoids BOTH low-LR underflow
-                // (e.g. lr_a <= 1.9e-6 during cosine decay tails) AND high-LR overflow!
                 let lr_b = lr_a * lora_plus_ratio;
                 let mom_q = quant_m61(momentum, fa);
                 let wd_a_q = quant_m61(1.0 - lr_a * weight_decay, fa);
@@ -216,35 +242,64 @@ impl M61LoraOptimizer {
                 let (lr_a_q, sh_a) = quant_lr_shift(lr_a);
                 let (lr_b_q, sh_b) = quant_lr_shift(lr_b);
 
-                for ((ad, g), st) in adapters.iter_mut().zip(grads).zip(&mut self.states) {
+                let total: usize = adapters.iter().map(|ad| {
                     debug_assert_eq!(ad.frac_master, fm);
-                    for (w, g_vec, m_vec, lr_q, sh_lr, wd_q) in [
-                        (&mut ad.a_master, &g.da, &mut st.m_a, lr_a_q, sh_a, wd_a_q),
-                        (&mut ad.b_master, &g.db, &mut st.m_b, lr_b_q, sh_b, wd_b_q),
-                    ] {
-                        let n = w.len();
-                        let mut pre: Vec<Sh> = m_vec.iter().map(|&m| MpcCtx::mul_pub(m, mom_q)).collect();
-                        pre.extend(w.iter().map(|&wi| MpcCtx::mul_pub(wi, wd_q)));
-                        let t = ctx.trunc_slice(&pre, fa);
-                        for i in 0..n {
-                            m_vec[i] = MpcCtx::add(t[i], g_vec[i]);
-                        }
-                        let lr_scaled: Vec<Sh> = m_vec.iter().map(|&m| MpcCtx::mul_pub(m, lr_q)).collect();
-                        let delta = ctx.trunc_slice(&lr_scaled, sh_lr);
-                        for i in 0..n {
-                            w[i] = MpcCtx::sub(t[n + i], delta[i]);
-                        }
+                    ad.a_master.len() + ad.b_master.len()
+                }).sum();
+                if total == 0 {
+                    return;
+                }
+
+                let mut pre = Vec::with_capacity(2 * total);
+                for st in &self.states {
+                    pre.extend(st.m_a.iter().map(|&m| MpcCtx::mul_pub(m, mom_q)));
+                    pre.extend(st.m_b.iter().map(|&m| MpcCtx::mul_pub(m, mom_q)));
+                }
+                for ad in adapters.iter() {
+                    pre.extend(ad.a_master.iter().map(|&wi| MpcCtx::mul_pub(wi, wd_a_q)));
+                    pre.extend(ad.b_master.iter().map(|&wi| MpcCtx::mul_pub(wi, wd_b_q)));
+                }
+                let t = ctx.trunc_slice(&pre, fa);
+                drop(pre);
+
+                let mut lr_scaled = Vec::with_capacity(total);
+                let mut lr_shifts = Vec::with_capacity(total);
+                let mut off = 0usize;
+                for (g, st) in grads.iter().zip(&mut self.states) {
+                    let la = st.m_a.len();
+                    let lb = st.m_b.len();
+                    for i in 0..la {
+                        let m_new = MpcCtx::add(t[off + i], g.da[i]);
+                        st.m_a[i] = m_new;
+                        lr_scaled.push(MpcCtx::mul_pub(m_new, lr_a_q));
+                        lr_shifts.push(sh_a);
                     }
+                    off += la;
+                    for i in 0..lb {
+                        let m_new = MpcCtx::add(t[off + i], g.db[i]);
+                        st.m_b[i] = m_new;
+                        lr_scaled.push(MpcCtx::mul_pub(m_new, lr_b_q));
+                        lr_shifts.push(sh_b);
+                    }
+                    off += lb;
+                }
+                let delta = ctx.trunc_mixed_slice(&lr_scaled, &lr_shifts);
+                let mut off = 0usize;
+                for ad in adapters.iter_mut() {
+                    let la = ad.a_master.len();
+                    let lb = ad.b_master.len();
+                    for i in 0..la {
+                        ad.a_master[i] = MpcCtx::sub(t[total + off + i], delta[off + i]);
+                    }
+                    off += la;
+                    for i in 0..lb {
+                        ad.b_master[i] = MpcCtx::sub(t[total + off + i], delta[off + i]);
+                    }
+                    off += lb;
                 }
             }
 
             M61OptimizerConfig::ThinLoraMuon { lr_a, lr_b, momentum, weight_decay, ns_steps } => {
-                // Overflow-free Unscaled Direct Thin r x r LoRA-Muon:
-                // 1. Convex EMA momentum: m <- beta * m + (1 - beta) * g (prevents 1/(1 - beta) = 20x blowup);
-                // 2. Full S right-shift BEFORE squaring so u is at exact unscaled 2^fa;
-                // 3. Block-truncated u^2 accumulation (64 elements/block -> truncated by fa) so summing across
-                //    27B I * r = 17408 * 16 = 278,528 elements stays << 2^58 even at ||m||_F = 10,000;
-                // 4. 1 scalar inv_sqrt_m61 per matrix -> unit spectral ball X_0 + 5-step thin r x r Newton-Schulz.
                 let beta_q = quant_m61(momentum, fa);
                 let omb_q = quant_m61(1.0 - momentum, fa);
                 let wd_a_q = quant_m61(1.0 - lr_a * weight_decay, fa);
@@ -258,87 +313,216 @@ impl M61LoraOptimizer {
                 let lr_b_q = to_m61((lr_b * one_fm).round() as i128);
                 const NORM_BLOCK: usize = 64;
 
-                for ((ad, g), st) in adapters.iter_mut().zip(grads).zip(&mut self.states) {
+                // Per-matrix metadata for all 2 * num_adapters matrices (A tall, B wide).
+                struct MatSpec {
+                    rows: usize,
+                    cols: usize,
+                    r_dim: usize,
+                    is_tall: bool,
+                    lr_q: u64,
+                    wd_q: u64,
+                }
+                let mut specs = Vec::with_capacity(adapters.len() * 2);
+                let mut total = 0usize;
+                for ad in adapters.iter() {
                     debug_assert_eq!(ad.frac_master, fm);
-                    let (k_dim, r_dim, n_dim) = (ad.k, ad.r, ad.n);
+                    specs.push(MatSpec { rows: ad.k, cols: ad.r, r_dim: ad.r, is_tall: true, lr_q: lr_a_q, wd_q: wd_a_q });
+                    specs.push(MatSpec { rows: ad.r, cols: ad.n, r_dim: ad.r, is_tall: false, lr_q: lr_b_q, wd_q: wd_b_q });
+                    total += ad.k * ad.r + ad.r * ad.n;
+                }
+                if total == 0 {
+                    return;
+                }
 
-                    // --- Tall A (k_dim x r_dim): right-multiplied r x r Newton-Schulz ---
-                    {
-                        let len_a = k_dim * r_dim;
-                        let mut pre: Vec<Sh> = st.m_a.iter().map(|&m| MpcCtx::mul_pub(m, beta_q)).collect();
-                        pre.extend(g.da.iter().map(|&gi| MpcCtx::mul_pub(gi, omb_q)));
-                        let t = ctx.trunc_slice(&pre, fa);
-                        for i in 0..len_a {
-                            st.m_a[i] = MpcCtx::add(t[i], t[len_a + i]);
-                        }
-                        let ms_u = ctx.trunc_slice(&st.m_a, pre_shift);
-                        let sq = ctx.mul_raw_slice(&ms_u, &ms_u);
-                        let blocks: Vec<Sh> = sq
-                            .chunks(NORM_BLOCK)
-                            .map(|c| c.iter().fold(Sh::default(), |a, &v| MpcCtx::add(a, v)))
-                            .collect();
-                        let norm_sq_t = ctx.trunc_slice(&blocks, fa).iter().fold(Sh::default(), |a, &v| MpcCtx::add(a, v));
-                        let inv_n = ctx.inv_sqrt_m61(MpcCtx::add_pub(norm_sq_t, eps_q), fa);
-                        let mut xk: Vec<Sh> = ctx.fmul_slice(&ms_u, &vec![inv_n; len_a], fa);
-                        for _ in 0..ns_steps {
-                            let mut xkt = vec![Sh::default(); r_dim * k_dim];
-                            for c in 0..k_dim {
-                                for j in 0..r_dim {
-                                    xkt[j * k_dim + c] = xk[c * r_dim + j];
-                                }
-                            }
-                            let g_mat = ctx.matmul_sec(&xkt, &xk, r_dim, k_dim, r_dim, fa);
-                            let g2 = ctx.matmul_sec(&g_mat, &g_mat, r_dim, r_dim, r_dim, fa);
-                            let a_mat = ns_poly_m61(ctx, &g_mat, &g2, r_dim, (ns_a, ns_b, ns_c), fa);
-                            xk = ctx.matmul_sec(&xk, &a_mat, k_dim, r_dim, r_dim, fa);
-                        }
-                        let n = ad.a_master.len();
-                        let mut pre: Vec<Sh> = xk[..n].iter().map(|&v| MpcCtx::mul_pub(v, lr_a_q)).collect();
-                        pre.extend(ad.a_master.iter().map(|&v| MpcCtx::mul_pub(v, wd_a_q)));
-                        let t = ctx.trunc_slice(&pre, fa);
-                        for i in 0..n {
-                            ad.a_master[i] = MpcCtx::sub(t[n + i], t[i]);
-                        }
+                // 1. Batched momentum EMA across all A and B matrices.
+                let mut pre_m = Vec::with_capacity(2 * total);
+                for st in &self.states {
+                    pre_m.extend(st.m_a.iter().map(|&m| MpcCtx::mul_pub(m, beta_q)));
+                    pre_m.extend(st.m_b.iter().map(|&m| MpcCtx::mul_pub(m, beta_q)));
+                }
+                for g in grads {
+                    pre_m.extend(g.da.iter().map(|&gi| MpcCtx::mul_pub(gi, omb_q)));
+                    pre_m.extend(g.db.iter().map(|&gi| MpcCtx::mul_pub(gi, omb_q)));
+                }
+                let tm = ctx.trunc_slice(&pre_m, fa);
+                drop(pre_m);
+                let mut all_m = Vec::with_capacity(total);
+                let mut off = 0usize;
+                for st in &mut self.states {
+                    let la = st.m_a.len();
+                    for i in 0..la {
+                        let v = MpcCtx::add(tm[off + i], tm[total + off + i]);
+                        st.m_a[i] = v;
+                        all_m.push(v);
                     }
+                    off += la;
+                    let lb = st.m_b.len();
+                    for i in 0..lb {
+                        let v = MpcCtx::add(tm[off + i], tm[total + off + i]);
+                        st.m_b[i] = v;
+                        all_m.push(v);
+                    }
+                    off += lb;
+                }
+                drop(tm);
 
-                    // --- Wide B (r_dim x n_dim): left-multiplied r x r Newton-Schulz ---
-                    {
-                        let len_b = r_dim * n_dim;
-                        let mut pre: Vec<Sh> = st.m_b.iter().map(|&m| MpcCtx::mul_pub(m, beta_q)).collect();
-                        pre.extend(g.db.iter().map(|&gi| MpcCtx::mul_pub(gi, omb_q)));
-                        let t = ctx.trunc_slice(&pre, fa);
-                        for i in 0..len_b {
-                            st.m_b[i] = MpcCtx::add(t[i], t[len_b + i]);
-                        }
-                        let ms_u = ctx.trunc_slice(&st.m_b, pre_shift);
-                        let sq = ctx.mul_raw_slice(&ms_u, &ms_u);
-                        let blocks: Vec<Sh> = sq
-                            .chunks(NORM_BLOCK)
-                            .map(|c| c.iter().fold(Sh::default(), |a, &v| MpcCtx::add(a, v)))
-                            .collect();
-                        let norm_sq_t = ctx.trunc_slice(&blocks, fa).iter().fold(Sh::default(), |a, &v| MpcCtx::add(a, v));
-                        let inv_n = ctx.inv_sqrt_m61(MpcCtx::add_pub(norm_sq_t, eps_q), fa);
-                        let mut xk: Vec<Sh> = ctx.fmul_slice(&ms_u, &vec![inv_n; len_b], fa);
-                        for _ in 0..ns_steps {
-                            let mut xkt = vec![Sh::default(); n_dim * r_dim];
-                            for i in 0..r_dim {
-                                for j in 0..n_dim {
-                                    xkt[j * r_dim + i] = xk[i * n_dim + j];
-                                }
-                            }
-                            let g_mat = ctx.matmul_sec(&xk, &xkt, r_dim, n_dim, r_dim, fa);
-                            let g2 = ctx.matmul_sec(&g_mat, &g_mat, r_dim, r_dim, r_dim, fa);
-                            let a_mat = ns_poly_m61(ctx, &g_mat, &g2, r_dim, (ns_a, ns_b, ns_c), fa);
-                            xk = ctx.matmul_sec(&a_mat, &xk, r_dim, r_dim, n_dim, fa);
-                        }
-                        let n = ad.b_master.len();
-                        let mut pre: Vec<Sh> = xk[..n].iter().map(|&v| MpcCtx::mul_pub(v, lr_b_q)).collect();
-                        pre.extend(ad.b_master.iter().map(|&v| MpcCtx::mul_pub(v, wd_b_q)));
-                        let t = ctx.trunc_slice(&pre, fa);
-                        for i in 0..n {
-                            ad.b_master[i] = MpcCtx::sub(t[n + i], t[i]);
-                        }
+                // 2. Batched pre-shift, Frobenius norm blocks, ONE batched inv_sqrt across all 2*num_adapters
+                //    matrices, and unit spectral ball normalization X_0.
+                let ms_u = ctx.trunc_slice(&all_m, pre_shift);
+                drop(all_m);
+                let sq = ctx.mul_raw_slice(&ms_u, &ms_u);
+                let mut all_blocks = Vec::new();
+                let mut block_counts = Vec::with_capacity(specs.len());
+                let mut pos = 0usize;
+                for sp in &specs {
+                    let len = sp.rows * sp.cols;
+                    let start_b = all_blocks.len();
+                    for chunk in sq[pos..pos + len].chunks(NORM_BLOCK) {
+                        all_blocks.push(MpcCtx::sum_slice(chunk, nh));
                     }
+                    block_counts.push(all_blocks.len() - start_b);
+                    pos += len;
+                }
+                drop(sq);
+                let blocks_t = ctx.trunc_slice(&all_blocks, fa);
+                drop(all_blocks);
+                let mut norm_inputs = Vec::with_capacity(specs.len());
+                let mut boff = 0usize;
+                for &bc in &block_counts {
+                    let norm_sq_t = MpcCtx::sum_slice(&blocks_t[boff..boff + bc], nh);
+                    norm_inputs.push(MpcCtx::add_pub(norm_sq_t, eps_q));
+                    boff += bc;
+                }
+                drop(blocks_t);
+                let inv_ns = ctx.inv_sqrt_m61_scaled_slice(&norm_inputs, fa, fa);
+                let mut inv_rep = Vec::with_capacity(total);
+                for (sp, &inv_n) in specs.iter().zip(&inv_ns) {
+                    inv_rep.extend(std::iter::repeat_n(inv_n, sp.rows * sp.cols));
+                }
+                let xk_flat = ctx.fmul_slice(&ms_u, &inv_rep, fa);
+                drop(ms_u);
+                drop(inv_rep);
+                let mut xks: Vec<Vec<Sh>> = Vec::with_capacity(specs.len());
+                let mut xoff = 0usize;
+                for sp in &specs {
+                    let len = sp.rows * sp.cols;
+                    xks.push(xk_flat[xoff..xoff + len].to_vec());
+                    xoff += len;
+                }
+                drop(xk_flat);
+
+                // 3. Cross-adapter batched Newton-Schulz with 1-mask reuse per step:
+                //    xk is masked ONCE per step (reused for both Gram G = X^T X / X X^T and X_next = X A / A X),
+                //    and G is masked ONCE per step (reused for G^2 = G * G).
+                let total_r2: usize = specs.iter().map(|sp| sp.r_dim * sp.r_dim).sum();
+                for _ in 0..ns_steps {
+                    let xk_mask_specs: Vec<(&[Sh], usize, usize)> =
+                        xks.iter().zip(&specs).map(|(x, sp)| (x.as_slice(), sp.rows, sp.cols)).collect();
+                    let xk_masks = ctx.mask_matrices_batch(&xk_mask_specs);
+
+                    let mut g_raw_all = Vec::with_capacity(total_r2);
+                    for (xm, sp) in xk_masks.iter().zip(&specs) {
+                        let xmt = xm.transpose();
+                        let g_raw = if sp.is_tall {
+                            ctx.matmul_masked_raw(&xmt, xm)
+                        } else {
+                            ctx.matmul_masked_raw(xm, &xmt)
+                        };
+                        g_raw_all.extend_from_slice(&g_raw);
+                    }
+                    let g_all = ctx.trunc_slice(&g_raw_all, fa);
+                    drop(g_raw_all);
+
+                    let mut g_mask_specs = Vec::with_capacity(specs.len());
+                    let mut goff = 0usize;
+                    for sp in &specs {
+                        let r2 = sp.r_dim * sp.r_dim;
+                        g_mask_specs.push((&g_all[goff..goff + r2], sp.r_dim, sp.r_dim));
+                        goff += r2;
+                    }
+                    let g_masks = ctx.mask_matrices_batch(&g_mask_specs);
+                    let mut g2_raw_all = Vec::with_capacity(total_r2);
+                    for gm in &g_masks {
+                        let g2_raw = ctx.matmul_masked_raw(gm, gm);
+                        g2_raw_all.extend_from_slice(&g2_raw);
+                    }
+                    drop(g_masks);
+                    let g2_all = ctx.trunc_slice(&g2_raw_all, fa);
+                    drop(g2_raw_all);
+
+                    // Batched quintic polynomial A = ns_a * I + trunc(ns_b * G) + trunc(ns_c * G^2).
+                    let mut pre_a = Vec::with_capacity(2 * total_r2);
+                    pre_a.extend(g_all.iter().map(|&v| MpcCtx::mul_pub(v, ns_b)));
+                    pre_a.extend(g2_all.iter().map(|&v| MpcCtx::mul_pub(v, ns_c)));
+                    drop(g_all);
+                    drop(g2_all);
+                    let ta = ctx.trunc_slice(&pre_a, fa);
+                    drop(pre_a);
+                    let mut a_all = Vec::with_capacity(total_r2);
+                    let mut aoff = 0usize;
+                    for sp in &specs {
+                        let r = sp.r_dim;
+                        let r2 = r * r;
+                        for idx in 0..r2 {
+                            let val = MpcCtx::add(ta[aoff + idx], ta[total_r2 + aoff + idx]);
+                            a_all.push(if idx / r == idx % r { MpcCtx::add_pub(val, ns_a) } else { val });
+                        }
+                        aoff += r2;
+                    }
+                    drop(ta);
+
+                    let mut a_mask_specs = Vec::with_capacity(specs.len());
+                    let mut aoff = 0usize;
+                    for sp in &specs {
+                        let r2 = sp.r_dim * sp.r_dim;
+                        a_mask_specs.push((&a_all[aoff..aoff + r2], sp.r_dim, sp.r_dim));
+                        aoff += r2;
+                    }
+                    let a_masks = ctx.mask_matrices_batch(&a_mask_specs);
+                    let mut xk_raw_all = Vec::with_capacity(total);
+                    for ((xm, am), sp) in xk_masks.iter().zip(&a_masks).zip(&specs) {
+                        let raw = if sp.is_tall {
+                            ctx.matmul_masked_raw(xm, am)
+                        } else {
+                            ctx.matmul_masked_raw(am, xm)
+                        };
+                        xk_raw_all.extend_from_slice(&raw);
+                    }
+                    drop(a_masks);
+                    drop(xk_masks);
+                    let xk_next_all = ctx.trunc_slice(&xk_raw_all, fa);
+                    drop(xk_raw_all);
+                    let mut xoff = 0usize;
+                    for (xk, sp) in xks.iter_mut().zip(&specs) {
+                        let len = sp.rows * sp.cols;
+                        xk.copy_from_slice(&xk_next_all[xoff..xoff + len]);
+                        xoff += len;
+                    }
+                }
+
+                // 4. Batched master-weight update across all A and B matrices.
+                let mut pre_u = Vec::with_capacity(2 * total);
+                for (xk, sp) in xks.iter().zip(&specs) {
+                    pre_u.extend(xk.iter().map(|&v| MpcCtx::mul_pub(v, sp.lr_q)));
+                }
+                for (ad, sp_pair) in adapters.iter().zip(specs.chunks_exact(2)) {
+                    pre_u.extend(ad.a_master.iter().map(|&v| MpcCtx::mul_pub(v, sp_pair[0].wd_q)));
+                    pre_u.extend(ad.b_master.iter().map(|&v| MpcCtx::mul_pub(v, sp_pair[1].wd_q)));
+                }
+                let tu = ctx.trunc_slice(&pre_u, fa);
+                drop(pre_u);
+                let mut off = 0usize;
+                for ad in adapters.iter_mut() {
+                    let la = ad.a_master.len();
+                    for i in 0..la {
+                        ad.a_master[i] = MpcCtx::sub(tu[total + off + i], tu[off + i]);
+                    }
+                    off += la;
+                    let lb = ad.b_master.len();
+                    for i in 0..lb {
+                        ad.b_master[i] = MpcCtx::sub(tu[total + off + i], tu[off + i]);
+                    }
+                    off += lb;
                 }
             }
         }
@@ -415,18 +599,4 @@ impl AdamWOracleF64 {
             }
         }
     }
-}
-
-/// Newton-Schulz quintic coefficient matrix `a * I + b * G + c * G^2` (`r x r`) with one batched truncation.
-fn ns_poly_m61(ctx: &mut MpcCtx, g_mat: &[Sh], g2: &[Sh], r_dim: usize, (ns_a, ns_b, ns_c): (u64, u64, u64), fa: u32) -> Vec<Sh> {
-    let n = r_dim * r_dim;
-    let mut pre: Vec<Sh> = g_mat.iter().map(|&v| MpcCtx::mul_pub(v, ns_b)).collect();
-    pre.extend(g2.iter().map(|&v| MpcCtx::mul_pub(v, ns_c)));
-    let t = ctx.trunc_slice(&pre, fa);
-    (0..n)
-        .map(|idx| {
-            let val = MpcCtx::add(t[idx], t[n + idx]);
-            if idx / r_dim == idx % r_dim { MpcCtx::add_pub(val, ns_a) } else { val }
-        })
-        .collect()
 }

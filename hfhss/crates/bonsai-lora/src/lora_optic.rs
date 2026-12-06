@@ -328,56 +328,161 @@ impl LoraAdapterM61 {
     /// Truncate master weights `F_master -> F_act` and mask `(A_active, B_active)` **ONCE** for an entire
     /// multi-microbatch step (`4` microbatches => `8` uses from `1` mask opening!).
     pub fn mask_for_step(&self, ctx: &mut MpcCtx, frac_act: u32) -> MaskedAdapterPair {
-        let sh = self.frac_master - frac_act;
-        let a_act: Vec<Sh> = ctx.trunc_slice(&self.a_master, sh);
-        let b_act: Vec<Sh> = ctx.trunc_slice(&self.b_master, sh);
-        let a = ctx.mask_matrix(&a_act, self.k, self.r);
-        let b = ctx.mask_matrix(&b_act, self.r, self.n);
-        // Opening A and B happens in parallel in 1 online matrix-masking round.
-        ctx.stats.rounds = ctx.stats.rounds.saturating_sub(1);
-        ctx.stats.mask_matrix_rounds = ctx.stats.mask_matrix_rounds.saturating_sub(1);
-        let a_t = a.transpose();
-        let b_t = b.transpose();
-        MaskedAdapterPair {
-            k: self.k,
-            r: self.r,
-            n: self.n,
-            scale: self.scale,
-            a,
-            a_t,
-            b,
-            b_t,
-            fwd_uses: 0,
-            bwd_uses: 0,
+        Self::mask_many_for_step(&[self], ctx, frac_act).pop().unwrap()
+    }
+
+    /// Truncate and mask ALL active adapters in ONE batched truncation + ONE `MatrixMask` opening round!
+    pub fn mask_many_for_step(
+        adapters: &[&LoraAdapterM61],
+        ctx: &mut MpcCtx,
+        frac_act: u32,
+    ) -> Vec<MaskedAdapterPair> {
+        if adapters.is_empty() {
+            return Vec::new();
         }
+        let total: usize = adapters.iter().map(|ad| ad.a_master.len() + ad.b_master.len()).sum();
+        let mut all_master = Vec::with_capacity(total);
+        let mut all_shifts = Vec::with_capacity(total);
+        let mut any_shift = false;
+        for ad in adapters {
+            assert!(ad.frac_master >= frac_act);
+            let sh = ad.frac_master - frac_act;
+            any_shift |= sh > 0;
+            all_master.extend_from_slice(&ad.a_master);
+            all_master.extend_from_slice(&ad.b_master);
+            all_shifts.extend(std::iter::repeat_n(sh, ad.a_master.len() + ad.b_master.len()));
+        }
+        let active_all = if any_shift {
+            ctx.trunc_mixed_slice(&all_master, &all_shifts)
+        } else {
+            all_master
+        };
+        let mut specs = Vec::with_capacity(adapters.len() * 2);
+        let mut off = 0usize;
+        for ad in adapters {
+            let la = ad.a_master.len();
+            let lb = ad.b_master.len();
+            specs.push((&active_all[off..off + la], ad.k, ad.r));
+            off += la;
+            specs.push((&active_all[off..off + lb], ad.r, ad.n));
+            off += lb;
+        }
+        let mut masked = ctx.mask_matrices_batch(&specs).into_iter();
+        adapters
+            .iter()
+            .map(|ad| {
+                let a = masked.next().unwrap();
+                let b = masked.next().unwrap();
+                let a_t = a.transpose();
+                let b_t = b.transpose();
+                MaskedAdapterPair {
+                    k: ad.k,
+                    r: ad.r,
+                    n: ad.n,
+                    scale: ad.scale,
+                    a,
+                    a_t,
+                    b,
+                    b_t,
+                    fwd_uses: 0,
+                    bwd_uses: 0,
+                }
+            })
+            .collect()
     }
 
     /// Forward leg of the LoRA monoidal optic using an ALREADY-MASKED activation `x_masked` (`b_tok x k`)
     /// and step-cached [`MaskedAdapterPair`].
-    ///
-    /// Reuses `x_masked` (shared across sibling projections and saved in [`LoraForwardResidual`]) and masks
-    /// the tiny bottleneck `u` (`b_tok x r`) ONCE for both forward `u B` and backward `dB = u^T g`.
     pub fn optic_fwd(
         masks: &mut MaskedAdapterPair,
         x_masked: &MaskedMatrix,
         ctx: &mut MpcCtx,
         frac_act: u32,
     ) -> (Vec<Sh>, LoraForwardResidual) {
-        assert_eq!(x_masked.cols, masks.k);
-        let b_tok = x_masked.rows;
-        let u = ctx.matmul_masked(x_masked, &masks.a, frac_act);
-        let u_masked = ctx.mask_matrix(&u, b_tok, masks.r);
-        let mut y = ctx.matmul_masked(&u_masked, &masks.b, frac_act);
-        if (masks.scale - 1.0).abs() > 1e-12 {
-            let sq = quant_m61(masks.scale, frac_act);
-            let scaled: Vec<Sh> = y.iter().map(|&v| MpcCtx::mul_pub(v, sq)).collect();
-            y = ctx.trunc_slice(&scaled, frac_act);
-        }
-        masks.fwd_uses += 1;
-        (y, LoraForwardResidual { x_masked: x_masked.clone(), u_masked })
+        Self::optic_fwd_many(&mut [masks], x_masked, ctx, frac_act).pop().unwrap()
     }
 
-    /// Reverse leg (`VJP`) of the LoRA monoidal optic in **2 online rounds**:
+    /// Batched forward leg for sibling adapters sharing ONE `x_masked` (`[qkv, z]`, `[q, k, v]`, `[gate, up]`):
+    /// fuses all `u = x A` truncations, all `u` mask openings, all `y = u B` truncations, and all alpha scalings.
+    pub fn optic_fwd_many(
+        masks: &mut [&mut MaskedAdapterPair],
+        x_masked: &MaskedMatrix,
+        ctx: &mut MpcCtx,
+        frac_act: u32,
+    ) -> Vec<(Vec<Sh>, LoraForwardResidual)> {
+        if masks.is_empty() {
+            return Vec::new();
+        }
+        let b_tok = x_masked.rows;
+        let mut u_raw_all = Vec::new();
+        let mut u_lens = Vec::with_capacity(masks.len());
+        for m in masks.iter() {
+            assert_eq!(x_masked.cols, m.k);
+            let u_raw = ctx.matmul_masked_raw(x_masked, &m.a);
+            u_lens.push(u_raw.len());
+            u_raw_all.extend_from_slice(&u_raw);
+        }
+        let u_all = ctx.trunc_slice(&u_raw_all, frac_act);
+        drop(u_raw_all);
+
+        let mut u_specs = Vec::with_capacity(masks.len());
+        let mut off = 0usize;
+        for (m, &ulen) in masks.iter().zip(&u_lens) {
+            u_specs.push((&u_all[off..off + ulen], b_tok, m.r));
+            off += ulen;
+        }
+        let u_masked_all = ctx.mask_matrices_batch(&u_specs);
+        drop(u_all);
+
+        let mut y_raw_all = Vec::new();
+        let mut y_lens = Vec::with_capacity(masks.len());
+        for (m, um) in masks.iter().zip(&u_masked_all) {
+            let y_raw = ctx.matmul_masked_raw(um, &m.b);
+            y_lens.push(y_raw.len());
+            y_raw_all.extend_from_slice(&y_raw);
+        }
+        let y_all = ctx.trunc_slice(&y_raw_all, frac_act);
+        drop(y_raw_all);
+
+        let mut need_scale_vals = Vec::new();
+        let mut scale_flags = Vec::with_capacity(masks.len());
+        let mut off = 0usize;
+        for (m, &ylen) in masks.iter().zip(&y_lens) {
+            if (m.scale - 1.0).abs() > 1e-12 {
+                let sq = quant_m61(m.scale, frac_act);
+                need_scale_vals.extend(y_all[off..off + ylen].iter().map(|&v| MpcCtx::mul_pub(v, sq)));
+                scale_flags.push(true);
+            } else {
+                scale_flags.push(false);
+            }
+            off += ylen;
+        }
+        let scaled_all = if need_scale_vals.is_empty() {
+            Vec::new()
+        } else {
+            ctx.trunc_slice(&need_scale_vals, frac_act)
+        };
+
+        let mut out = Vec::with_capacity(masks.len());
+        let mut yoff = 0usize;
+        let mut soff = 0usize;
+        for ((m, um), (&ylen, &sc)) in masks.iter_mut().zip(u_masked_all).zip(y_lens.iter().zip(&scale_flags)) {
+            let y = if sc {
+                let s = scaled_all[soff..soff + ylen].to_vec();
+                soff += ylen;
+                s
+            } else {
+                y_all[yoff..yoff + ylen].to_vec()
+            };
+            yoff += ylen;
+            m.fwd_uses += 1;
+            out.push((y, LoraForwardResidual { x_masked: x_masked.clone(), u_masked: um }));
+        }
+        out
+    }
+
+    /// Reverse leg (`VJP`) of the LoRA monoidal optic in **2 online rounds** with fused Round 1 `(dB, du)`
+    /// and Round 2 `(dA, dx)` truncations:
     /// - Round 1: open `g_sc = scale * dy` once -> compute `dB = u^T g_sc` AND `du = g_sc B^T` in parallel;
     /// - Round 2: open `du` once -> compute `dA = x^T du` AND `dx = du A^T` in parallel.
     pub fn optic_vjp(
@@ -387,42 +492,123 @@ impl LoraAdapterM61 {
         ctx: &mut MpcCtx,
         frac_act: u32,
     ) -> LoraVjpOutput {
-        let b_tok = res.x_masked.rows;
-        assert_eq!(dy.len(), b_tok * masks.n);
+        Self::optic_vjp_many(&mut [masks], &[res], &[dy], ctx, frac_act).pop().unwrap()
+    }
 
-        // Local 0-round LoRA alpha scaling on cotangent if scale != 1.0.
-        let g_sc: Vec<Sh> = if (masks.scale - 1.0).abs() > 1e-12 {
-            let sq = quant_m61(masks.scale, frac_act);
-            ctx.trunc_slice(&dy.iter().map(|&v| MpcCtx::mul_pub(v, sq)).collect::<Vec<Sh>>(), frac_act)
+    /// Batched reverse leg for sibling adapters sharing the same backward stage (`[gate, up]`, `[qkv, z]`,
+    /// `[q, k, v]`): fuses all alpha scalings, Round 1 masks + `(dB, du)` truncations, and Round 2 masks +
+    /// `(dA, dx)` truncations into ONE batched pass per stage (2 matrix-masking rounds total for all siblings).
+    pub fn optic_vjp_many(
+        masks: &mut [&mut MaskedAdapterPair],
+        residuals: &[&LoraForwardResidual],
+        dys: &[&[Sh]],
+        ctx: &mut MpcCtx,
+        frac_act: u32,
+    ) -> Vec<LoraVjpOutput> {
+        assert_eq!(masks.len(), residuals.len());
+        assert_eq!(masks.len(), dys.len());
+        if masks.is_empty() {
+            return Vec::new();
+        }
+        let m_count = masks.len();
+
+        let mut need_scale = Vec::new();
+        let mut scaled_flags = Vec::with_capacity(m_count);
+        for (i, m) in masks.iter().enumerate() {
+            let b_tok = residuals[i].x_masked.rows;
+            assert_eq!(dys[i].len(), b_tok * m.n);
+            if (m.scale - 1.0).abs() > 1e-12 {
+                let sq = quant_m61(m.scale, frac_act);
+                need_scale.extend(dys[i].iter().map(|&v| MpcCtx::mul_pub(v, sq)));
+                scaled_flags.push(true);
+            } else {
+                scaled_flags.push(false);
+            }
+        }
+        let scaled_g = if need_scale.is_empty() {
+            Vec::new()
         } else {
-            dy.to_vec()
+            ctx.trunc_slice(&need_scale, frac_act)
         };
+        let mut g_slices: Vec<&[Sh]> = Vec::with_capacity(m_count);
+        let mut soff = 0usize;
+        for i in 0..m_count {
+            if scaled_flags[i] {
+                let len = dys[i].len();
+                g_slices.push(&scaled_g[soff..soff + len]);
+                soff += len;
+            } else {
+                g_slices.push(dys[i]);
+            }
+        }
 
-        // Round 1: mask g_sc ONCE -> compute dB = u^T g_sc and du = g_sc B^T in parallel!
         let r0 = ctx.stats.mask_matrix_rounds;
-        let g_masked = ctx.mask_matrix(&g_sc, b_tok, masks.n);
-        let u_t = res.u_masked.transpose();
-        let db = ctx.matmul_masked(&u_t, &g_masked, frac_act);
-        let du = ctx.matmul_masked(&g_masked, &masks.b_t, frac_act);
+        let g_specs: Vec<(&[Sh], usize, usize)> = (0..m_count)
+            .map(|i| (g_slices[i], residuals[i].x_masked.rows, masks[i].n))
+            .collect();
+        let g_masked = ctx.mask_matrices_batch(&g_specs);
+        let mut r1_raw = Vec::new();
+        let mut r1_lens = Vec::with_capacity(m_count);
+        for i in 0..m_count {
+            let u_t = residuals[i].u_masked.transpose();
+            let db_raw = ctx.matmul_masked_raw(&u_t, &g_masked[i]);
+            let du_raw = ctx.matmul_masked_raw(&g_masked[i], &masks[i].b_t);
+            r1_lens.push((db_raw.len(), du_raw.len()));
+            r1_raw.extend_from_slice(&db_raw);
+            r1_raw.extend_from_slice(&du_raw);
+        }
+        drop(g_masked);
+        let r1_t = ctx.trunc_slice(&r1_raw, frac_act);
+        drop(r1_raw);
 
-        // Round 2: mask du ONCE -> compute dA = x^T du and dx = du A^T in parallel!
-        let du_masked = ctx.mask_matrix(&du, b_tok, masks.r);
-        let x_t = res.x_masked.transpose();
-        let da = ctx.matmul_masked(&x_t, &du_masked, frac_act);
-        let dx = ctx.matmul_masked(&du_masked, &masks.a_t, frac_act);
+        let mut dbs = Vec::with_capacity(m_count);
+        let mut du_specs = Vec::with_capacity(m_count);
+        let mut off = 0usize;
+        for (i, &(db_len, du_len)) in r1_lens.iter().enumerate() {
+            dbs.push(r1_t[off..off + db_len].to_vec());
+            off += db_len;
+            du_specs.push((&r1_t[off..off + du_len], residuals[i].x_masked.rows, masks[i].r));
+            off += du_len;
+        }
+
+        let du_masked = ctx.mask_matrices_batch(&du_specs);
+        drop(r1_t);
+        let mut r2_raw = Vec::new();
+        let mut r2_lens = Vec::with_capacity(m_count);
+        for i in 0..m_count {
+            let x_t = residuals[i].x_masked.transpose();
+            let da_raw = ctx.matmul_masked_raw(&x_t, &du_masked[i]);
+            let dx_raw = ctx.matmul_masked_raw(&du_masked[i], &masks[i].a_t);
+            r2_lens.push((da_raw.len(), dx_raw.len()));
+            r2_raw.extend_from_slice(&da_raw);
+            r2_raw.extend_from_slice(&dx_raw);
+        }
+        drop(du_masked);
+        let r2_t = ctx.trunc_slice(&r2_raw, frac_act);
+        drop(r2_raw);
+
         let online_rounds = ctx.stats.mask_matrix_rounds - r0;
         debug_assert_eq!(online_rounds, 2, "LoRA optic VJP must take exactly 2 matrix-masking rounds");
-        masks.bwd_uses += 1;
 
-        LoraVjpOutput { dx, da, db, online_rounds }
+        let mut outs = Vec::with_capacity(m_count);
+        let mut off = 0usize;
+        for ((m, db), &(da_len, dx_len)) in masks.iter_mut().zip(dbs).zip(&r2_lens) {
+            let da = r2_t[off..off + da_len].to_vec();
+            off += da_len;
+            let dx = r2_t[off..off + dx_len].to_vec();
+            off += dx_len;
+            m.bwd_uses += 1;
+            outs.push(LoraVjpOutput { dx, da, db, online_rounds });
+        }
+        outs
     }
 }
 
 /// Accumulate `src` gradient shares into `dst` (local `0`-round `M61` addition across microbatches).
 pub fn accum_grad_sh(dst: &mut [Sh], src: &[Sh]) {
     assert_eq!(dst.len(), src.len());
-    for (d, &s) in dst.iter_mut().zip(src) {
-        *d = MpcCtx::add(*d, s);
+    for (d, s) in dst.iter_mut().zip(src) {
+        d.add_assign(s);
     }
 }
 

@@ -1380,9 +1380,29 @@ pub fn cross_entropy_fwd_bwd_m61(
     (loss_sh, d_logits)
 }
 
-/// Sum of shares (local).
+/// Sum of shares (local active-lane u128 accumulation without repeated 264-byte copies).
 fn sum_sh(xs: &[Sh]) -> Sh {
-    xs.iter().fold(Sh::default(), |a, &v| MpcCtx::add(a, v))
+    let Some(first) = xs.first() else {
+        return Sh::default();
+    };
+    let nh = xs.iter().map(Sh::active_len).min().unwrap_or(first.active_len());
+    let mut acc = [0u128; crate::m61::MAX_HOLDERS];
+    for (i, x) in xs.iter().enumerate() {
+        let lanes = x.raw_lanes();
+        for h in 0..nh {
+            acc[h] = acc[h].wrapping_add(lanes[h] as u128);
+        }
+        if (i & 65535) == 65535 {
+            for h in 0..nh {
+                acc[h] = crate::m61::fast_m61_reduce128(acc[h]) as u128;
+            }
+        }
+    }
+    let mut s = [0u64; crate::m61::MAX_HOLDERS];
+    for h in 0..nh {
+        s[h] = crate::m61::fast_m61_reduce128(acc[h]);
+    }
+    Sh::from_raw(nh, s)
 }
 
 /// Repeat each per-row share `d` times (row-major broadcast).
