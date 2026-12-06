@@ -1,45 +1,50 @@
-//! Owner delegation of a channel key by one WebAuthn tap.
+//! Owner delegation of a channel key by one WebAuthn tap — verified either directly via a
+//! scoped P-256 WebAuthn assertion or in zero knowledge via a `panzk-passkey` `DRGDEL02`
+//! [`DelegationBundle`].
 //!
-//! The owner's authenticator signs a challenge that commits to the channel key and an epoch:
+//! Every delegation commits cryptographically to the channel key, epoch, and explicit channel
+//! scope `(channel_id, spend_cap, expiry_epoch)`:
 //!
 //! ```text
-//! challenge = SHA-256("DRGCHN/PASSKEY-DELEGATE/v1" || pk_chan (32) || epoch (u64 LE))
+//! challenge = SHA-256(
+//!     "DRGCHN/PASSKEY-DELEGATE/v2"
+//!     || pk_chan (32)
+//!     || epoch (u64 LE)
+//!     || channel_id (32)
+//!     || spend_cap (u64 LE)
+//!     || expiry_epoch (u64 LE)
+//! )
 //! ```
 //!
-//! The authenticator returns `authenticatorData`, `clientDataJSON` and an ECDSA P-256 / SHA-256
-//! signature (ASN.1 DER) over `authenticatorData || SHA-256(clientDataJSON)`. This module checks
-//! that assertion against an [`PasskeyOwnerPin`], the credential the owner pinned beforehand:
+//! Binding `(channel_id, spend_cap, expiry_epoch)` prevents a single passkey tap from enrolling
+//! unlimited channels, inflating cumulative lamport caps, or outliving its authorized expiry.
 //!
-//! * the signature verifies under the pinned credential public key;
-//! * `rpIdHash` is the pinned relying party's, and the user-present and user-verified flags are set;
-//! * `clientDataJSON` is a `webauthn.get` for the pinned origin, not cross-origin, whose
-//!   `challenge` is exactly the base64url of the delegation challenge for `(pk_chan, epoch)`.
-//!
-//! The assertion commits to the key and the epoch only. Spend limits are not in it; they are the
-//! pin's [`PasskeyCeilings`], which the broker holds the enrolled channel under.
+//! On the zero-knowledge [`PasskeyProof::ZkBundle`] path, the bundle carries an unlinkable
+//! per-channel commitment `key_commitment = SHA-256(COSE_Key || commitment_blind)` proved inside
+//! `panzk-passkey`'s [`ZkPasskeySystem`](panzk_passkey::zk_passkey::ZkPasskeySystem). The broker
+//! opens `key_commitment` locally against the pinned credential public key using the enrollment's
+//! 32-byte `commitment_blind` (never placed in the wire bundle), so bundles exported to external
+//! workers or on-chain share zero linkable bytes across channels.
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+pub use panzk_passkey::delegation::{
+    blinded_key_commitment, channel_key_commitment, delegation_challenge, derive_commitment_blind,
+    es256_cose_key, ChannelDelegationScope, DelegationBundle, DELEGATE_DOMAIN, KEY_COMMIT_DOMAIN,
+};
+use panzk_passkey::zk_passkey::PasskeyProfile;
 use ring::digest;
 use ring::signature;
 use serde::Deserialize;
 use thiserror::Error;
 
-/// Domain of the delegation challenge, shared with the passkey client.
-pub const DELEGATE_DOMAIN: &[u8] = b"DRGCHN/PASSKEY-DELEGATE/v1";
 const MAX_AUTHENTICATOR_DATA: usize = 1024;
 const MAX_CLIENT_DATA_JSON: usize = 4096;
+/// Maximum serialized `DRGDEL02` bundle accepted by the broker (`768 KiB`, covering both
+/// `Everyday80` ~200 KiB and `Standard128` ~340 KiB proofs with headroom).
+pub const MAX_ZK_BUNDLE_BYTES: usize = 768 << 10;
 const FLAG_USER_PRESENT: u8 = 0x01;
 const FLAG_USER_VERIFIED: u8 = 0x04;
-
-/// `SHA-256("DRGCHN/PASSKEY-DELEGATE/v1" || pk_chan || epoch_le8)`.
-pub fn delegation_challenge(pk_chan: &[u8; 32], epoch: u64) -> [u8; 32] {
-    let mut ctx = digest::Context::new(&digest::SHA256);
-    ctx.update(DELEGATE_DOMAIN);
-    ctx.update(pk_chan);
-    ctx.update(&epoch.to_le_bytes());
-    ctx.finish().as_ref().try_into().expect("SHA-256 is 32 bytes")
-}
 
 /// Ceilings an enrolled channel may not exceed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,9 +75,26 @@ impl PasskeyOwnerPin {
             .try_into()
             .expect("SHA-256 is 32 bytes")
     }
+
+    /// Extract the `(qx, qy)` 32-byte coordinates of the pinned uncompressed SEC1 P-256 key.
+    pub fn p256_xy(&self) -> Option<([u8; 32], [u8; 32])> {
+        if self.credential_pubkey[0] != 0x04 {
+            return None;
+        }
+        let qx: [u8; 32] = self.credential_pubkey[1..33].try_into().ok()?;
+        let qy: [u8; 32] = self.credential_pubkey[33..65].try_into().ok()?;
+        Some((qx, qy))
+    }
+
+    /// Expected per-channel blinded `key_commitment = SHA-256(COSE_Key || commitment_blind)` for
+    /// this pinned credential.
+    pub fn expected_key_commitment(&self, commitment_blind: &[u8; 32]) -> Option<[u8; 32]> {
+        let (qx, qy) = self.p256_xy()?;
+        Some(blinded_key_commitment(&qx, &qy, commitment_blind))
+    }
 }
 
-/// One WebAuthn assertion.
+/// One cleartext WebAuthn assertion.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PasskeyAssertion {
     pub authenticator_data: Vec<u8>,
@@ -81,10 +103,39 @@ pub struct PasskeyAssertion {
     pub signature: Vec<u8>,
 }
 
+/// Authorization proof presented when enrolling a channel under a pinned passkey.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PasskeyProof {
+    /// Zero-knowledge `panzk-passkey` `DRGDEL02` delegation bundle plus the 32-byte
+    /// `commitment_blind` used to open `bundle.key_commitment` against `pin.credential_pubkey`.
+    ZkBundle {
+        bundle_bytes: Vec<u8>,
+        commitment_blind: [u8; 32],
+    },
+    /// Direct WebAuthn P-256 assertion over the channel-scoped `DRGDEL02` challenge.
+    DirectAssertion(PasskeyAssertion),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum PasskeyError {
-    #[error("assertion field exceeds its size limit")]
+    #[error("assertion or bundle exceeds its size limit")]
     PayloadTooLarge,
+    #[error("invalid delegation scope: {0}")]
+    InvalidScope(&'static str),
+    #[error("delegation epoch {epoch} exceeds scope expiry_epoch {expiry_epoch}")]
+    DelegationExpired { epoch: u64, expiry_epoch: u64 },
+    #[error("delegation bundle disagrees with enrollment scope: {0}")]
+    ScopeMismatch(&'static str),
+    #[error("invalid pinned credential public key")]
+    InvalidPinnedKey,
+    #[error("bundle key_commitment does not match pinned credential and commitment_blind")]
+    KeyCommitmentMismatch,
+    #[error("malformed DRGDEL02 delegation bundle: {0}")]
+    MalformedBundle(String),
+    #[error("unsupported ZK passkey proof profile")]
+    UnsupportedProfile,
+    #[error("zero-knowledge passkey delegation proof rejected: {0}")]
+    ZkProofRejected(String),
     #[error("authenticatorData is shorter than 37 bytes")]
     MalformedAuthenticatorData,
     #[error("rpIdHash is not the pinned relying party's")]
@@ -97,7 +148,7 @@ pub enum PasskeyError {
     MalformedClientData,
     #[error("clientDataJSON type is not webauthn.get")]
     WrongClientDataType,
-    #[error("clientDataJSON challenge is not the delegation challenge for this key and epoch")]
+    #[error("clientDataJSON challenge is not the delegation challenge for this key, epoch, and scope")]
     ChallengeMismatch,
     #[error("clientDataJSON origin is not the pinned origin")]
     OriginMismatch,
@@ -117,14 +168,35 @@ struct ClientData<'a> {
     cross_origin: Option<bool>,
 }
 
-/// Verify that the pinned owner passkey delegated `pk_chan` at `epoch`.
+fn validate_scope(epoch: u64, scope: &ChannelDelegationScope) -> Result<(), PasskeyError> {
+    if epoch == 0 {
+        return Err(PasskeyError::InvalidScope("epoch must be >= 1"));
+    }
+    if scope.channel_id == [0u8; 32] {
+        return Err(PasskeyError::InvalidScope("channel_id must be non-zero"));
+    }
+    if epoch > scope.expiry_epoch {
+        return Err(PasskeyError::DelegationExpired {
+            epoch,
+            expiry_epoch: scope.expiry_epoch,
+        });
+    }
+    Ok(())
+}
+
+/// Verify a direct WebAuthn P-256 assertion that the pinned owner passkey delegated
+/// `(pk_chan, epoch, scope)`.
 pub fn verify_passkey_delegation(
     pin: &PasskeyOwnerPin,
     pk_chan: &[u8; 32],
     epoch: u64,
+    scope: &ChannelDelegationScope,
     a: &PasskeyAssertion,
 ) -> Result<(), PasskeyError> {
-    if a.authenticator_data.len() > MAX_AUTHENTICATOR_DATA || a.client_data_json.len() > MAX_CLIENT_DATA_JSON {
+    validate_scope(epoch, scope)?;
+    if a.authenticator_data.len() > MAX_AUTHENTICATOR_DATA
+        || a.client_data_json.len() > MAX_CLIENT_DATA_JSON
+    {
         return Err(PasskeyError::PayloadTooLarge);
     }
     let auth = &a.authenticator_data;
@@ -145,7 +217,7 @@ pub fn verify_passkey_delegation(
     if cd.kind != "webauthn.get" {
         return Err(PasskeyError::WrongClientDataType);
     }
-    let want = URL_SAFE_NO_PAD.encode(delegation_challenge(pk_chan, epoch));
+    let want = URL_SAFE_NO_PAD.encode(delegation_challenge(pk_chan, epoch, scope));
     if cd.challenge != want {
         return Err(PasskeyError::ChallengeMismatch);
     }
@@ -162,15 +234,144 @@ pub fn verify_passkey_delegation(
         .map_err(|_| PasskeyError::BadSignature)
 }
 
-/// A software authenticator for tests: signs as a WebAuthn platform authenticator does.
+/// Verify a zero-knowledge `panzk-passkey` `DRGDEL02` [`DelegationBundle`] directly inside
+/// `keygate`, opening its channel-salted `key_commitment` against `pin.credential_pubkey` via
+/// `commitment_blind` and enforcing exact `(pk_chan, epoch, channel_id, spend_cap, expiry_epoch)`
+/// binding plus full `ZkPasskeySystem` verification.
+pub fn verify_passkey_zk_bundle(
+    pin: &PasskeyOwnerPin,
+    pk_chan: &[u8; 32],
+    epoch: u64,
+    scope: &ChannelDelegationScope,
+    bundle_bytes: &[u8],
+    commitment_blind: &[u8; 32],
+) -> Result<DelegationBundle, PasskeyError> {
+    validate_scope(epoch, scope)?;
+    if bundle_bytes.len() > MAX_ZK_BUNDLE_BYTES {
+        return Err(PasskeyError::PayloadTooLarge);
+    }
+    let expected_commitment = pin
+        .expected_key_commitment(commitment_blind)
+        .ok_or(PasskeyError::InvalidPinnedKey)?;
+
+    let bundle = DelegationBundle::from_bytes(bundle_bytes)
+        .map_err(|e| PasskeyError::MalformedBundle(format!("{e:?}")))?;
+
+    if !matches!(
+        bundle.profile,
+        PasskeyProfile::Everyday80 | PasskeyProfile::Standard128
+    ) {
+        return Err(PasskeyError::UnsupportedProfile);
+    }
+    if bundle.key_commitment != expected_commitment {
+        return Err(PasskeyError::KeyCommitmentMismatch);
+    }
+    let bundle_rp_hash: [u8; 32] = digest::digest(&digest::SHA256, &bundle.rp_id)
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 is 32 bytes");
+    if bundle_rp_hash != pin.rp_id_hash {
+        return Err(PasskeyError::RpIdMismatch);
+    }
+    if bundle.origin != pin.origin {
+        return Err(PasskeyError::OriginMismatch);
+    }
+    if !bundle.require_uv {
+        return Err(PasskeyError::UserVerificationMissing);
+    }
+    if bundle.pk_chan != *pk_chan {
+        return Err(PasskeyError::ScopeMismatch("pk_chan"));
+    }
+    if bundle.epoch != epoch {
+        return Err(PasskeyError::ScopeMismatch("epoch"));
+    }
+    if bundle.scope.channel_id != scope.channel_id {
+        return Err(PasskeyError::ScopeMismatch("channel_id"));
+    }
+    if bundle.scope.spend_cap != scope.spend_cap {
+        return Err(PasskeyError::ScopeMismatch("spend_cap"));
+    }
+    if bundle.scope.expiry_epoch != scope.expiry_epoch {
+        return Err(PasskeyError::ScopeMismatch("expiry_epoch"));
+    }
+
+    bundle
+        .verify_with(|pk, msg, sig| {
+            signature::UnparsedPublicKey::new(&signature::ED25519, pk)
+                .verify(msg, sig)
+                .is_ok()
+        })
+        .map_err(|e| PasskeyError::ZkProofRejected(format!("{e:?}")))?;
+
+    Ok(bundle)
+}
+
+/// Verify either a zero-knowledge `DRGDEL02` delegation bundle or a channel-scoped direct
+/// WebAuthn P-256 assertion. Returns `Ok(Some(key_commitment))` for a verified ZK bundle and
+/// `Ok(None)` for a verified direct assertion.
+pub fn verify_passkey_proof(
+    pin: &PasskeyOwnerPin,
+    pk_chan: &[u8; 32],
+    epoch: u64,
+    scope: &ChannelDelegationScope,
+    proof: &PasskeyProof,
+) -> Result<Option<[u8; 32]>, PasskeyError> {
+    match proof {
+        PasskeyProof::ZkBundle {
+            bundle_bytes,
+            commitment_blind,
+        } => {
+            let bundle = verify_passkey_zk_bundle(
+                pin,
+                pk_chan,
+                epoch,
+                scope,
+                bundle_bytes,
+                commitment_blind,
+            )?;
+            Ok(Some(bundle.key_commitment))
+        }
+        PasskeyProof::DirectAssertion(assertion) => {
+            verify_passkey_delegation(pin, pk_chan, epoch, scope, assertion)?;
+            Ok(None)
+        }
+    }
+}
+
+/// A software authenticator for tests: signs as a WebAuthn platform authenticator does and can
+/// prove real `panzk-passkey` `DRGDEL02` zero-knowledge delegation bundles.
 #[doc(hidden)]
 pub mod testing {
     use super::*;
+    use panzk_passkey::delegation::DEFAULT_STATEMENT_BASE;
+    use panzk_passkey::statement::{Assertion, Statement};
+    use panzk_passkey::zk_passkey::ZkPasskeySystem;
     use ring::rand::SystemRandom;
     use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
 
     pub const RP_ID: &str = "keys.example.test";
     pub const ORIGIN: &str = "https://keys.example.test";
+
+    fn decode_der_rs(der: &[u8]) -> ([u8; 32], [u8; 32]) {
+        fn read_int(b: &[u8]) -> ([u8; 32], &[u8]) {
+            assert_eq!(b[0], 0x02);
+            let n = b[1] as usize;
+            let (mut v, rest) = b[2..].split_at(n);
+            if v.len() > 32 && v[0] == 0 {
+                v = &v[1..];
+            }
+            let mut out = [0u8; 32];
+            out[32 - v.len()..].copy_from_slice(v);
+            (out, rest)
+        }
+        assert_eq!(der[0], 0x30);
+        let total = der[1] as usize;
+        let body = &der[2..2 + total];
+        let (r, rest) = read_int(body);
+        let (s, tail) = read_int(rest);
+        assert!(tail.is_empty());
+        (r, s)
+    }
 
     pub struct SoftPasskey {
         key: EcdsaKeyPair,
@@ -179,28 +380,50 @@ pub mod testing {
     impl SoftPasskey {
         pub fn generate() -> Self {
             let rng = SystemRandom::new();
-            let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
-            Self { key: EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap() }
+            let pkcs8 =
+                EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+            Self {
+                key: EcdsaKeyPair::from_pkcs8(
+                    &ECDSA_P256_SHA256_ASN1_SIGNING,
+                    pkcs8.as_ref(),
+                    &rng,
+                )
+                .unwrap(),
+            }
         }
 
         pub fn pin(&self, ceilings: PasskeyCeilings) -> PasskeyOwnerPin {
             PasskeyOwnerPin {
                 credential_pubkey: self.key.public_key().as_ref().try_into().unwrap(),
-                rp_id_hash: digest::digest(&digest::SHA256, RP_ID.as_bytes()).as_ref().try_into().unwrap(),
+                rp_id_hash: digest::digest(&digest::SHA256, RP_ID.as_bytes())
+                    .as_ref()
+                    .try_into()
+                    .unwrap(),
                 origin: ORIGIN.into(),
                 ceilings,
             }
         }
 
         /// An assertion over `challenge` with the given authenticator flags and client data.
-        pub fn assert_raw(&self, rp_id: &str, flags: u8, client_data_json: Vec<u8>) -> PasskeyAssertion {
-            let mut auth = digest::digest(&digest::SHA256, rp_id.as_bytes()).as_ref().to_vec();
+        pub fn assert_raw(
+            &self,
+            rp_id: &str,
+            flags: u8,
+            client_data_json: Vec<u8>,
+        ) -> PasskeyAssertion {
+            let mut auth = digest::digest(&digest::SHA256, rp_id.as_bytes())
+                .as_ref()
+                .to_vec();
             auth.push(flags);
             auth.extend_from_slice(&1u32.to_be_bytes());
             let mut signed = auth.clone();
             signed.extend_from_slice(digest::digest(&digest::SHA256, &client_data_json).as_ref());
             let sig = self.key.sign(&SystemRandom::new(), &signed).unwrap();
-            PasskeyAssertion { authenticator_data: auth, client_data_json, signature: sig.as_ref().to_vec() }
+            PasskeyAssertion {
+                authenticator_data: auth,
+                client_data_json,
+                signature: sig.as_ref().to_vec(),
+            }
         }
 
         pub fn client_data(kind: &str, challenge: &[u8; 32], origin: &str) -> Vec<u8> {
@@ -211,10 +434,77 @@ pub mod testing {
             .into_bytes()
         }
 
-        /// The assertion the owner's one tap produces for `(pk_chan, epoch)`.
-        pub fn delegate(&self, pk_chan: &[u8; 32], epoch: u64) -> PasskeyAssertion {
-            let cd = Self::client_data("webauthn.get", &delegation_challenge(pk_chan, epoch), ORIGIN);
+        /// The direct WebAuthn assertion for `(pk_chan, epoch, scope)`.
+        pub fn delegate(
+            &self,
+            pk_chan: &[u8; 32],
+            epoch: u64,
+            scope: &ChannelDelegationScope,
+        ) -> PasskeyAssertion {
+            let cd = Self::client_data(
+                "webauthn.get",
+                &delegation_challenge(pk_chan, epoch, scope),
+                ORIGIN,
+            );
             self.assert_raw(RP_ID, FLAG_USER_PRESENT | FLAG_USER_VERIFIED, cd)
+        }
+
+        /// Prove a real `panzk-passkey` `DRGDEL02` zero-knowledge delegation bundle with an
+        /// unlinkable channel-salted `key_commitment`, returning `(bundle, commitment_blind)`.
+        pub fn delegate_zk(
+            &self,
+            pk_chan: &[u8; 32],
+            epoch: u64,
+            scope: &ChannelDelegationScope,
+            salt: &[u8; 32],
+        ) -> (DelegationBundle, [u8; 32]) {
+            let pub_bytes = self.key.public_key().as_ref();
+            let qx: [u8; 32] = pub_bytes[1..33].try_into().unwrap();
+            let qy: [u8; 32] = pub_bytes[33..65].try_into().unwrap();
+            let cose = es256_cose_key(&qx, &qy).to_vec();
+            let (commitment_blind, key_commitment) =
+                channel_key_commitment(&qx, &qy, salt, pk_chan, epoch, scope);
+            let assertion = self.delegate(pk_chan, epoch, scope);
+            let (sig_r, sig_s) = decode_der_rs(&assertion.signature);
+            let challenge = delegation_challenge(pk_chan, epoch, scope);
+            let stmt = Statement {
+                base: DEFAULT_STATEMENT_BASE,
+                rp_id: RP_ID.as_bytes().to_vec(),
+                challenge: challenge.to_vec(),
+                origin: ORIGIN.into(),
+                stored_sign_count: 0,
+                require_uv: true,
+                key_commitment,
+                cdj_len: assertion.client_data_json.len(),
+            };
+            let zk_assertion = Assertion {
+                auth_data: assertion.authenticator_data,
+                client_data_json: assertion.client_data_json.clone(),
+                cose_key: cose,
+                blind: commitment_blind,
+                sig_r,
+                sig_s,
+            };
+            let proof = ZkPasskeySystem::new(&stmt)
+                .unwrap()
+                .prove_spine_with_profile(&stmt, &zk_assertion, PasskeyProfile::Everyday80, *salt)
+                .unwrap();
+            let bundle = DelegationBundle {
+                profile: PasskeyProfile::Everyday80,
+                base: DEFAULT_STATEMENT_BASE,
+                rp_id: RP_ID.as_bytes().to_vec(),
+                origin: ORIGIN.into(),
+                key_commitment,
+                require_uv: true,
+                stored_sign_count: 0,
+                cdj_len: assertion.client_data_json.len(),
+                pk_chan: *pk_chan,
+                epoch,
+                scope: *scope,
+                proof,
+                voucher: None,
+            };
+            (bundle, commitment_blind)
         }
     }
 }
@@ -224,71 +514,279 @@ mod tests {
     use super::testing::*;
     use super::*;
 
-    const CEIL: PasskeyCeilings =
-        PasskeyCeilings { deposit_cap: 1_000_000, max_fee_per_prompt: 100, max_window_secs: 3_600, window_fee_cap: 500 };
+    const CEIL: PasskeyCeilings = PasskeyCeilings {
+        deposit_cap: 1_000_000,
+        max_fee_per_prompt: 100,
+        max_window_secs: 3_600,
+        window_fee_cap: 500,
+    };
+
+    const SCOPE: ChannelDelegationScope = ChannelDelegationScope {
+        channel_id: [0xC4; 32],
+        spend_cap: 800_000,
+        expiry_epoch: 10,
+    };
 
     #[test]
-    fn challenge_matches_the_passkey_client_vector() {
-        // SHA-256("DRGCHN/PASSKEY-DELEGATE/v1" || [0x11; 32] || 7u64 LE), as panzk computes it.
-        assert_eq!(
-            delegation_challenge(&[0x11; 32], 7).iter().map(|b| format!("{b:02x}")).collect::<String>(),
-            "ec07b1e3f2d6043a667c9daabf391b5aed65a19bbb955d361d7a14a6337a3c57"
-        );
+    fn challenge_matches_the_scoped_panzk_vector() {
+        let mut ctx = digest::Context::new(&digest::SHA256);
+        ctx.update(b"DRGCHN/PASSKEY-DELEGATE/v2");
+        ctx.update(&[0x11; 32]);
+        ctx.update(&7u64.to_le_bytes());
+        ctx.update(&SCOPE.channel_id);
+        ctx.update(&SCOPE.spend_cap.to_le_bytes());
+        ctx.update(&SCOPE.expiry_epoch.to_le_bytes());
+        let want: [u8; 32] = ctx.finish().as_ref().try_into().unwrap();
+        assert_eq!(delegation_challenge(&[0x11; 32], 7, &SCOPE), want);
     }
 
     #[test]
-    fn the_owners_tap_verifies_and_every_binding_is_enforced() {
+    fn the_owners_tap_verifies_and_every_scope_binding_is_enforced() {
         let pk = SoftPasskey::generate();
         let pin = pk.pin(CEIL);
         let chan = [0x42; 32];
-        let ok = pk.delegate(&chan, 3);
-        verify_passkey_delegation(&pin, &chan, 3, &ok).unwrap();
+        let ok = pk.delegate(&chan, 3, &SCOPE);
+        verify_passkey_delegation(&pin, &chan, 3, &SCOPE, &ok).unwrap();
 
-        // A different epoch or channel key is a different challenge.
-        assert_eq!(verify_passkey_delegation(&pin, &chan, 4, &ok), Err(PasskeyError::ChallengeMismatch));
-        assert_eq!(verify_passkey_delegation(&pin, &[0x43; 32], 3, &ok), Err(PasskeyError::ChallengeMismatch));
+        // Different epoch, channel key, channel_id, spend_cap, or expiry_epoch -> rejected!
+        assert_eq!(
+            verify_passkey_delegation(&pin, &chan, 4, &SCOPE, &ok),
+            Err(PasskeyError::ChallengeMismatch)
+        );
+        assert_eq!(
+            verify_passkey_delegation(&pin, &[0x43; 32], 3, &SCOPE, &ok),
+            Err(PasskeyError::ChallengeMismatch)
+        );
+        assert_eq!(
+            verify_passkey_delegation(
+                &pin,
+                &chan,
+                3,
+                &ChannelDelegationScope { channel_id: [0xC5; 32], ..SCOPE },
+                &ok,
+            ),
+            Err(PasskeyError::ChallengeMismatch)
+        );
+        assert_eq!(
+            verify_passkey_delegation(
+                &pin,
+                &chan,
+                3,
+                &ChannelDelegationScope { spend_cap: 800_001, ..SCOPE },
+                &ok,
+            ),
+            Err(PasskeyError::ChallengeMismatch)
+        );
+        assert_eq!(
+            verify_passkey_delegation(
+                &pin,
+                &chan,
+                3,
+                &ChannelDelegationScope { expiry_epoch: 11, ..SCOPE },
+                &ok,
+            ),
+            Err(PasskeyError::ChallengeMismatch)
+        );
+        // Expired epoch (`epoch > expiry_epoch`) and zero channel_id fail immediately.
+        assert_eq!(
+            verify_passkey_delegation(&pin, &chan, 11, &SCOPE, &ok),
+            Err(PasskeyError::DelegationExpired {
+                epoch: 11,
+                expiry_epoch: 10,
+            })
+        );
+        assert_eq!(
+            verify_passkey_delegation(
+                &pin,
+                &chan,
+                3,
+                &ChannelDelegationScope { channel_id: [0; 32], ..SCOPE },
+                &ok,
+            ),
+            Err(PasskeyError::InvalidScope("channel_id must be non-zero"))
+        );
 
         // Another credential's signature.
-        let other = SoftPasskey::generate().delegate(&chan, 3);
-        assert_eq!(verify_passkey_delegation(&pin, &chan, 3, &other), Err(PasskeyError::BadSignature));
+        let other = SoftPasskey::generate().delegate(&chan, 3, &SCOPE);
+        assert_eq!(
+            verify_passkey_delegation(&pin, &chan, 3, &SCOPE, &other),
+            Err(PasskeyError::BadSignature)
+        );
 
         // Tampered authenticator data or client data breaks the signature.
         let mut t = ok.clone();
         t.authenticator_data[36] ^= 1;
-        assert_eq!(verify_passkey_delegation(&pin, &chan, 3, &t), Err(PasskeyError::BadSignature));
+        assert_eq!(
+            verify_passkey_delegation(&pin, &chan, 3, &SCOPE, &t),
+            Err(PasskeyError::BadSignature)
+        );
         let mut t = ok.clone();
         t.client_data_json.push(b' ');
-        assert_eq!(verify_passkey_delegation(&pin, &chan, 3, &t), Err(PasskeyError::BadSignature));
+        assert_eq!(
+            verify_passkey_delegation(&pin, &chan, 3, &SCOPE, &t),
+            Err(PasskeyError::BadSignature)
+        );
         let mut t = ok.clone();
         let n = t.signature.len();
         t.signature[n - 1] ^= 1;
-        assert_eq!(verify_passkey_delegation(&pin, &chan, 3, &t), Err(PasskeyError::BadSignature));
+        assert_eq!(
+            verify_passkey_delegation(&pin, &chan, 3, &SCOPE, &t),
+            Err(PasskeyError::BadSignature)
+        );
 
-        let ch = delegation_challenge(&chan, 3);
+        let ch = delegation_challenge(&chan, 3, &SCOPE);
         let up_uv = FLAG_USER_PRESENT | FLAG_USER_VERIFIED;
         let cd = |kind, origin| SoftPasskey::client_data(kind, &ch, origin);
         let cases: [(PasskeyAssertion, PasskeyError); 6] = [
-            (pk.assert_raw("evil.example", up_uv, cd("webauthn.get", ORIGIN)), PasskeyError::RpIdMismatch),
-            (pk.assert_raw(RP_ID, FLAG_USER_VERIFIED, cd("webauthn.get", ORIGIN)), PasskeyError::UserPresenceMissing),
-            (pk.assert_raw(RP_ID, FLAG_USER_PRESENT, cd("webauthn.get", ORIGIN)), PasskeyError::UserVerificationMissing),
-            (pk.assert_raw(RP_ID, up_uv, cd("webauthn.create", ORIGIN)), PasskeyError::WrongClientDataType),
-            (pk.assert_raw(RP_ID, up_uv, cd("webauthn.get", "https://evil.example")), PasskeyError::OriginMismatch),
-            (pk.assert_raw(RP_ID, up_uv, b"not json".to_vec()), PasskeyError::MalformedClientData),
+            (
+                pk.assert_raw("evil.example", up_uv, cd("webauthn.get", ORIGIN)),
+                PasskeyError::RpIdMismatch,
+            ),
+            (
+                pk.assert_raw(RP_ID, FLAG_USER_VERIFIED, cd("webauthn.get", ORIGIN)),
+                PasskeyError::UserPresenceMissing,
+            ),
+            (
+                pk.assert_raw(RP_ID, FLAG_USER_PRESENT, cd("webauthn.get", ORIGIN)),
+                PasskeyError::UserVerificationMissing,
+            ),
+            (
+                pk.assert_raw(RP_ID, up_uv, cd("webauthn.create", ORIGIN)),
+                PasskeyError::WrongClientDataType,
+            ),
+            (
+                pk.assert_raw(RP_ID, up_uv, cd("webauthn.get", "https://evil.example")),
+                PasskeyError::OriginMismatch,
+            ),
+            (
+                pk.assert_raw(RP_ID, up_uv, b"not json".to_vec()),
+                PasskeyError::MalformedClientData,
+            ),
         ];
         for (a, want) in cases {
-            assert_eq!(verify_passkey_delegation(&pin, &chan, 3, &a), Err(want));
+            assert_eq!(verify_passkey_delegation(&pin, &chan, 3, &SCOPE, &a), Err(want));
         }
         let cross = format!(
             r#"{{"type":"webauthn.get","challenge":"{}","origin":"{ORIGIN}","crossOrigin":true}}"#,
             URL_SAFE_NO_PAD.encode(ch)
         );
         assert_eq!(
-            verify_passkey_delegation(&pin, &chan, 3, &pk.assert_raw(RP_ID, up_uv, cross.into_bytes())),
+            verify_passkey_delegation(
+                &pin,
+                &chan,
+                3,
+                &SCOPE,
+                &pk.assert_raw(RP_ID, up_uv, cross.into_bytes()),
+            ),
             Err(PasskeyError::CrossOrigin)
         );
-        let short = PasskeyAssertion { authenticator_data: vec![0; 36], ..ok.clone() };
-        assert_eq!(verify_passkey_delegation(&pin, &chan, 3, &short), Err(PasskeyError::MalformedAuthenticatorData));
-        let big = PasskeyAssertion { client_data_json: vec![b' '; 5000], ..ok };
-        assert_eq!(verify_passkey_delegation(&pin, &chan, 3, &big), Err(PasskeyError::PayloadTooLarge));
+        let short = PasskeyAssertion {
+            authenticator_data: vec![0; 36],
+            ..ok.clone()
+        };
+        assert_eq!(
+            verify_passkey_delegation(&pin, &chan, 3, &SCOPE, &short),
+            Err(PasskeyError::MalformedAuthenticatorData)
+        );
+        let big = PasskeyAssertion {
+            client_data_json: vec![b' '; 5000],
+            ..ok
+        };
+        assert_eq!(
+            verify_passkey_delegation(&pin, &chan, 3, &SCOPE, &big),
+            Err(PasskeyError::PayloadTooLarge)
+        );
+    }
+
+    #[test]
+    fn zk_drgdel02_bundle_verifies_and_enforces_unlinkable_channel_scope() {
+        let pk = SoftPasskey::generate();
+        let pin = pk.pin(CEIL);
+        let pk_chan = [0x42; 32];
+        let salt = [0x7Au8; 32];
+
+        let (bundle_a, blind_a) = pk.delegate_zk(&pk_chan, 3, &SCOPE, &salt);
+        let raw_a = bundle_a.to_bytes();
+        let verified =
+            verify_passkey_zk_bundle(&pin, &pk_chan, 3, &SCOPE, &raw_a, &blind_a).unwrap();
+        assert_eq!(verified.key_commitment, bundle_a.key_commitment);
+
+        // Second channel from the SAME passkey gets a completely unlinkable key_commitment!
+        let scope_b = ChannelDelegationScope {
+            channel_id: [0xD5; 32],
+            spend_cap: 500_000,
+            expiry_epoch: 10,
+        };
+        let (bundle_b, blind_b) = pk.delegate_zk(&[0x43; 32], 3, &scope_b, &salt);
+        assert_ne!(bundle_a.key_commitment, bundle_b.key_commitment);
+        assert_ne!(blind_a, blind_b);
+        verify_passkey_zk_bundle(&pin, &[0x43; 32], 3, &scope_b, &bundle_b.to_bytes(), &blind_b)
+            .unwrap();
+
+        // Wrong commitment_blind -> KeyCommitmentMismatch.
+        let mut bad_blind = blind_a;
+        bad_blind[0] ^= 1;
+        assert_eq!(
+            verify_passkey_zk_bundle(&pin, &pk_chan, 3, &SCOPE, &raw_a, &bad_blind),
+            Err(PasskeyError::KeyCommitmentMismatch)
+        );
+
+        // Replaying channel A's bundle for channel B, inflated spend_cap, or different expiry -> rejected!
+        assert_eq!(
+            verify_passkey_zk_bundle(&pin, &pk_chan, 3, &scope_b, &raw_a, &blind_a),
+            Err(PasskeyError::ScopeMismatch("channel_id"))
+        );
+        assert_eq!(
+            verify_passkey_zk_bundle(
+                &pin,
+                &pk_chan,
+                3,
+                &ChannelDelegationScope { spend_cap: SCOPE.spend_cap + 1, ..SCOPE },
+                &raw_a,
+                &blind_a,
+            ),
+            Err(PasskeyError::ScopeMismatch("spend_cap"))
+        );
+        assert_eq!(
+            verify_passkey_zk_bundle(
+                &pin,
+                &pk_chan,
+                3,
+                &ChannelDelegationScope { expiry_epoch: SCOPE.expiry_epoch + 1, ..SCOPE },
+                &raw_a,
+                &blind_a,
+            ),
+            Err(PasskeyError::ScopeMismatch("expiry_epoch"))
+        );
+
+        // Different passkey's ZK bundle cannot verify under `pin`!
+        let stranger = SoftPasskey::generate();
+        let (stranger_bundle, stranger_blind) = stranger.delegate_zk(&pk_chan, 3, &SCOPE, &salt);
+        assert_eq!(
+            verify_passkey_zk_bundle(
+                &pin,
+                &pk_chan,
+                3,
+                &SCOPE,
+                &stranger_bundle.to_bytes(),
+                &stranger_blind,
+            ),
+            Err(PasskeyError::KeyCommitmentMismatch)
+        );
+
+        // Splicing bundle fields without re-proving -> ZkProofRejected!
+        let mut spliced = bundle_a.clone();
+        spliced.scope.spend_cap += 1;
+        assert!(matches!(
+            verify_passkey_zk_bundle(
+                &pin,
+                &pk_chan,
+                3,
+                &spliced.scope,
+                &spliced.to_bytes(),
+                &blind_a,
+            ),
+            Err(PasskeyError::ZkProofRejected(_))
+        ));
     }
 }
