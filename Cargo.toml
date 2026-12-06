@@ -51,6 +51,7 @@ members = [
     "aikwua/crates/aikwua-telemetry",
 
     # hfhss (edition 2021)
+    "hfhss/crates/bonsai-lora",
     "hfhss/crates/bonsai-model",
     "hfhss/crates/dark-3pc-core",
     "hfhss/crates/dark-fhe-active",
@@ -166,6 +167,7 @@ panzk-zkvm = { path = "panzk/crates/panzk-zkvm" }
 
 aikwua-telemetry = { path = "aikwua/crates/aikwua-telemetry" }
 
+bonsai-lora = { path = "hfhss/crates/bonsai-lora" }
 bonsai-model = { path = "hfhss/crates/bonsai-model" }
 dark-3pc-core = { path = "hfhss/crates/dark-3pc-core" }
 dark-fhe-active = { path = "hfhss/crates/dark-fhe-active" }
