@@ -12,9 +12,10 @@
 //!   max-normalized `ColMaxNorm7` `IntWeight`s and exact per-token symmetric `absmax` activations
 //!   (`B_act = 10` or `8`, zero sigma-clamping) with exact balanced-radix limb splitting.
 //! - **TCP `llama-dark-pouw-worker` execution** ([`TcpDarkPouwWorkerBackend`]): speaks the exact
-//!   `DPW1` binary TCP protocol (`MSG_HELLO`, `MSG_REGISTER`, `MSG_SESSION`, `MSG_STREAM_QUERY`,
-//!   `MSG_OPEN_Y_COL`, `MSG_RECEIPT_INFO`) with strict Ed25519 `WorkerReceipt` verification AND
-//!   pre-decrypt `DirectStreamSketch` verification.
+//!   `DPW1` binary TCP protocol (`MSG_HELLO`, `MSG_REGISTER`, `MSG_SESSION`,
+//!   `MSG_STREAM_QUERY_AUTH`, `MSG_STREAM_QUERY`, `MSG_OPEN_Y_COL`, `MSG_RECEIPT_INFO`) with
+//!   strict Ed448 `WorkerReceipt` (`315 B`) + `WorkerQueryAuth` (`291 B`) / `WorkerStreamReceipt`
+//!   (`371 B`) verification AND pre-decrypt `DirectStreamSketch` verification.
 //! - **Sovereign client nonlinearities (`DPW_NONLIN = 0`)**: client executes RMSNorm (with
 //!   `eps_scaled = HD * eps` in `ssm_norm` after unit-norm `ChunkBuf` GDN), causal depthwise
 //!   `conv1d + SiLU`, `ChunkBuf(W = 32)` GDN recurrence with Decayed Error Feedback, partial NeoX
@@ -39,14 +40,19 @@ use bonsai_model::{
 use dark_3pc_core::mpc::ring::linear::Codes;
 use dark_pouw::bonsai_ternary_pouw::IntWeight;
 use dark_pouw::stream_reinspire::{
-    pack_bits, unpack_bits, DirectStreamSketch, KskUpload, PrestagedMask, StreamLayerParams,
-    StreamMaskPublic, StreamParams, StreamQuery, StreamReject, StreamResponse, StreamServerLayer,
-    StreamSession, WorkerReceipt, WORKER_MANIFEST_DOMAIN, WORKER_RECEIPT_WIRE_BYTES, Q_STREAM,
+    ksk_upload_dispute58_root, pack_bits, unpack_bits, DirectStreamSketch, KskUpload,
+    PrestagedMask, StreamLayerParams, StreamMaskPublic, StreamParams, StreamQuery, StreamReject,
+    StreamResponse, StreamServerLayer, StreamSession, WorkerReceipt, WORKER_MANIFEST_DOMAIN,
+    WORKER_RECEIPT_WIRE_BYTES, Q_STREAM,
 };
 use dark_pouw::xof::{ds, Digest, SeedSource, Ts};
+use dregg_id::ed448::{
+    Ed448SigningKey, Ed448VerifyingKey, PUBLIC_KEY_LEN as ED448_PUBLIC_KEY_LEN,
+};
 use dreggference_wire::col_dispute::dispute58::CaseKind;
 use ed25519_dalek::SigningKey;
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as Sha2Digest, Sha256};
 use solana_address::Address;
 
@@ -59,12 +65,16 @@ use crate::http_node::STREAM_CRS;
 use crate::inference::{InferenceError, SecurityTier};
 use crate::stream_dispute::{
     produce_signed_stream_receipt, Dispute58CourtOutcome, PendingDispute58Evidence,
-    SignedStreamQueryAuth, SignedStreamReceipt, StreamModelCommitments, StreamWorkerDefense,
-    WorkerCourtStrategy, SIGNED_QAUTH_WIRE_BYTES, SIGNED_STREAM_RECEIPT_WIRE_BYTES,
+    SignedStreamQueryAuth, SignedStreamReceipt, StreamDisputeChallenger, StreamModelCommitments,
+    StreamWorkerDefense, WorkerCourtStrategy,
 };
 use crate::stream_failover::{
-    AttemptOutcome, FailoverConfig, FailoverStats, GrieflessStreamWorkerPool, JudgementRecord,
-    PendingSlashOutbox, QuarantineReason, SketchSupply, StreamWorker, WorkerReply, WorkerStatus,
+    AttemptOutcome, ClientSigningKey, FailoverConfig, FailoverStats, GrieflessStreamWorkerPool,
+    JudgementRecord, L1Ed25519Auth, PendingSlashOutbox, QuarantineReason, SketchSupply,
+    StreamAuthScheme, StreamWorker, WorkerEd448Auth, WorkerReply, WorkerStatus,
+};
+use crate::worker_ed448::{
+    WorkerQueryAuth, WorkerStreamReceipt, WORKER_QAUTH_WIRE_BYTES, WORKER_STREAM_RECEIPT_WIRE_BYTES,
 };
 
 /// Dynamic bit-width of `Q_STREAM` (`54` or `58` depending on active modulus).
@@ -2095,6 +2105,297 @@ impl StreamDisputeRecorder {
     }
 }
 
+/// Off-chain Ed448 `QAUTH` (`291 B`) + `WorkerStreamReceipt` (`371 B`) configuration for TCP
+/// `dark-pouw-worker` connections ([`TcpDarkPouwWorkerBackend`]).
+pub struct WorkerEd448AuthConfig {
+    pub channel: [u8; 32],
+    pub model_id: u64,
+    pub fee_per_query: u64,
+    pub client_sk: Ed448SigningKey,
+    pub current_slot: u64,
+    pub max_slot_skew: u64,
+    pub retain_honest_evidence: bool,
+}
+
+impl std::fmt::Debug for WorkerEd448AuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkerEd448AuthConfig")
+            .field("model_id", &self.model_id)
+            .field("fee_per_query", &self.fee_per_query)
+            .field("current_slot", &self.current_slot)
+            .field("max_slot_skew", &self.max_slot_skew)
+            .field("retain_honest_evidence", &self.retain_honest_evidence)
+            .field("client_pubkey", &self.client_sk.verifying_key())
+            .finish()
+    }
+}
+
+/// Captured off-chain Ed448 worker receipt + `QAUTH` + `(query, ksk_upload, response)` evidence
+/// from a TCP `dark-pouw-worker`.
+#[derive(Clone)]
+pub struct PendingWorkerEd448Evidence {
+    pub weight_name: String,
+    pub layer_id: u64,
+    pub model_id: u64,
+    pub matrix_idx: u32,
+    pub query_index: usize,
+    pub sk_reads_at_capture: u64,
+    pub reject_reason: Option<StreamReject>,
+    pub auth: WorkerQueryAuth,
+    pub receipt: WorkerStreamReceipt,
+    pub query: StreamQuery,
+    pub ksk_upload: Vec<KskUpload>,
+    pub response: StreamResponse,
+    pub worker_defense: Option<StreamWorkerDefense>,
+}
+
+/// JSON-serializable summary of a captured [`PendingWorkerEd448Evidence`] bundle (`57 B` Ed448
+/// keys = 114 hex chars, `114 B` Ed448 signatures = 228 hex chars).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PendingWorkerEd448Summary {
+    pub weight_name: String,
+    pub layer_id: u64,
+    pub model_id: u64,
+    pub matrix_idx: u32,
+    pub query_index: usize,
+    pub m_rows: u32,
+    pub dim_k: u32,
+    pub dim_n: u32,
+    pub sk_reads_at_capture: u64,
+    pub rejected: bool,
+    pub channel_hex: String,
+    pub worker_hex: String,
+    pub client_pubkey_hex: String,
+    pub seq: u64,
+    pub min_slot: u64,
+    pub issued_slot: u64,
+    pub fee: u64,
+    pub query_root_hex: String,
+    pub ksk_root_hex: String,
+    pub y_root_hex: String,
+    pub b_star_root_hex: String,
+    pub receipt_digest_hex: String,
+    pub worker_sig_hex: String,
+    pub qauth_sig_hex: String,
+}
+
+fn hex_encode_bytes(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+impl PendingWorkerEd448Evidence {
+    /// Strict cryptographic admissibility check on captured Ed448 TCP worker evidence:
+    /// verifies worker Ed448 signature, client Ed448 `QAUTH` signature, `(query_root, ksk_root,
+    /// b_star_root)` parity with `(query, ksk_upload, response)`, and slot freshness.
+    pub fn verify_admissibility(&self, observed_slot: u64, max_skew: u64) -> Result<(), String> {
+        let b_root = self
+            .response
+            .dispute58_b_star_root()
+            .ok_or_else(|| "non-canonical or empty StreamResponse b*".to_string())?;
+        self.receipt
+            .verify_against_client_auth(&self.auth, &b_root, observed_slot, max_skew)
+            .map_err(|e| e.to_string())?;
+        let q_root = self
+            .query
+            .dispute58_query_root()
+            .ok_or_else(|| "non-canonical query residues in evidence".to_string())?;
+        if q_root != self.auth.query_root {
+            return Err("evidence query_root mismatch against signed Ed448 QAUTH".into());
+        }
+        let k_root = ksk_upload_dispute58_root(&self.ksk_upload)
+            .ok_or_else(|| "non-canonical KSK residues in evidence".to_string())?;
+        if k_root != self.auth.ksk_root {
+            return Err("evidence ksk_root mismatch against signed Ed448 QAUTH".into());
+        }
+        Ok(())
+    }
+
+    pub fn challenger<'a>(
+        &self,
+        model: &'a StreamModelCommitments,
+    ) -> Result<StreamDisputeChallenger<'a>, String> {
+        StreamDisputeChallenger::new(model, &self.query, &self.ksk_upload, &self.response)
+    }
+
+    pub fn to_summary(&self) -> PendingWorkerEd448Summary {
+        let r = &self.receipt;
+        PendingWorkerEd448Summary {
+            weight_name: self.weight_name.clone(),
+            layer_id: self.layer_id,
+            model_id: self.model_id,
+            matrix_idx: self.matrix_idx,
+            query_index: self.query_index,
+            m_rows: r.m_rows,
+            dim_k: self.query.k as u32,
+            dim_n: self.response.n_cols as u32,
+            sk_reads_at_capture: self.sk_reads_at_capture,
+            rejected: self.reject_reason.is_some(),
+            channel_hex: hex_encode_bytes(&r.channel),
+            worker_hex: hex_encode_bytes(r.worker.as_bytes()),
+            client_pubkey_hex: hex_encode_bytes(self.auth.client_pubkey.as_bytes()),
+            seq: r.seq,
+            min_slot: self.auth.min_slot,
+            issued_slot: r.issued_slot,
+            fee: r.fee,
+            query_root_hex: hex_encode_bytes(&r.query_root),
+            ksk_root_hex: hex_encode_bytes(&r.ksk_root),
+            y_root_hex: hex_encode_bytes(&r.y_root),
+            b_star_root_hex: hex_encode_bytes(&r.b_star_root),
+            receipt_digest_hex: hex_encode_bytes(&r.digest()),
+            worker_sig_hex: hex_encode_bytes(r.signature.as_bytes()),
+            qauth_sig_hex: hex_encode_bytes(self.auth.signature.as_bytes()),
+        }
+    }
+}
+
+/// Stateful Ed448 `WorkerQueryAuth` (`291 B`) + `WorkerStreamReceipt` (`371 B`) recorder for
+/// [`TcpDarkPouwWorkerBackend`].
+pub struct WorkerEd448ReceiptRecorder {
+    pub cfg: WorkerEd448AuthConfig,
+    next_seq: u64,
+    next_matrix_idx: u32,
+    matrix_indices: HashMap<String, u32>,
+    verified_receipts: Vec<WorkerStreamReceipt>,
+    honest_evidence: Vec<PendingWorkerEd448Evidence>,
+    pending_disputes: Vec<PendingWorkerEd448Evidence>,
+    last_qauth: Option<WorkerQueryAuth>,
+    last_stream_receipt: Option<WorkerStreamReceipt>,
+}
+
+impl WorkerEd448ReceiptRecorder {
+    pub fn new(cfg: WorkerEd448AuthConfig) -> Self {
+        Self {
+            cfg,
+            next_seq: 1,
+            next_matrix_idx: 0,
+            matrix_indices: HashMap::new(),
+            verified_receipts: Vec::new(),
+            honest_evidence: Vec::new(),
+            pending_disputes: Vec::new(),
+            last_qauth: None,
+            last_stream_receipt: None,
+        }
+    }
+
+    pub fn register_matrix_index(&mut self, weight_name: &str, matrix_idx: u32) {
+        self.matrix_indices.insert(weight_name.to_string(), matrix_idx);
+        self.next_matrix_idx = self.next_matrix_idx.max(matrix_idx.saturating_add(1));
+    }
+
+    pub fn register_model_weights(&mut self, weights: &[&BonsaiPtq1Weight]) {
+        for (idx, w) in weights.iter().enumerate() {
+            if !self.matrix_indices.contains_key(&w.name) {
+                self.register_matrix_index(&w.name, idx as u32);
+            }
+        }
+    }
+
+    pub fn matrix_idx_for(&mut self, weight_name: &str) -> u32 {
+        if let Some(&idx) = self.matrix_indices.get(weight_name) {
+            idx
+        } else {
+            let idx = self.next_matrix_idx;
+            self.next_matrix_idx = self.next_matrix_idx.saturating_add(1);
+            self.matrix_indices.insert(weight_name.to_string(), idx);
+            idx
+        }
+    }
+
+    pub fn set_current_slot(&mut self, slot: u64) {
+        self.cfg.current_slot = slot;
+    }
+
+    pub fn sign_query_auth(
+        &mut self,
+        query: &StreamQuery,
+        upload: &[KskUpload],
+    ) -> Result<WorkerQueryAuth, InferenceError> {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        let query_root = query
+            .dispute58_query_root()
+            .ok_or_else(|| engine_err("failed to build Dispute58 query_root"))?;
+        let ksk_root = ksk_upload_dispute58_root(upload)
+            .ok_or_else(|| engine_err("failed to build Dispute58 ksk_root"))?;
+        let auth = WorkerQueryAuth::sign(
+            self.cfg.channel,
+            seq,
+            query_root,
+            ksk_root,
+            self.cfg.current_slot,
+            self.cfg.fee_per_query,
+            &self.cfg.client_sk,
+        );
+        self.last_qauth = Some(auth);
+        Ok(auth)
+    }
+
+    pub fn verify_receipt_pre_decrypt(
+        &self,
+        auth: &WorkerQueryAuth,
+        receipt: &WorkerStreamReceipt,
+        resp: &StreamResponse,
+    ) -> Result<(), InferenceError> {
+        if resp.rows == 0
+            || resp.b_star.len() != resp.rows.saturating_mul(resp.n_cols)
+            || u64::from(receipt.m_rows) != resp.rows as u64
+        {
+            return Err(InferenceError::StreamRejected(StreamReject::Direct));
+        }
+        let b_root = resp
+            .dispute58_b_star_root()
+            .ok_or(InferenceError::StreamRejected(StreamReject::Direct))?;
+        receipt
+            .verify_against_client_auth(auth, &b_root, self.cfg.current_slot, self.cfg.max_slot_skew)
+            .map_err(|_| InferenceError::StreamRejected(StreamReject::Direct))
+    }
+
+    pub fn record_rejected(&mut self, evidence: PendingWorkerEd448Evidence) {
+        self.last_stream_receipt = Some(evidence.receipt);
+        self.pending_disputes.push(evidence);
+    }
+
+    pub fn record_accepted(
+        &mut self,
+        honest_evidence: Option<PendingWorkerEd448Evidence>,
+        receipt: WorkerStreamReceipt,
+    ) {
+        self.last_stream_receipt = Some(receipt);
+        self.verified_receipts.push(receipt);
+        if let Some(ev) = honest_evidence {
+            self.honest_evidence.push(ev);
+        }
+    }
+
+    pub fn pending_disputes(&self) -> &[PendingWorkerEd448Evidence] {
+        &self.pending_disputes
+    }
+
+    pub fn take_pending_disputes(&mut self) -> Vec<PendingWorkerEd448Evidence> {
+        std::mem::take(&mut self.pending_disputes)
+    }
+
+    pub fn last_pending_dispute(&self) -> Option<&PendingWorkerEd448Evidence> {
+        self.pending_disputes.last()
+    }
+
+    pub fn honest_evidence(&self) -> &[PendingWorkerEd448Evidence] {
+        &self.honest_evidence
+    }
+
+    pub fn verified_receipts(&self) -> &[WorkerStreamReceipt] {
+        &self.verified_receipts
+    }
+
+    pub fn last_qauth(&self) -> Option<&WorkerQueryAuth> {
+        self.last_qauth.as_ref()
+    }
+
+    pub fn last_stream_receipt(&self) -> Option<&WorkerStreamReceipt> {
+        self.last_stream_receipt.as_ref()
+    }
+}
+
 struct InProcessDisputeHook {
     recorder: StreamDisputeRecorder,
     worker_sk: SigningKey,
@@ -2863,8 +3164,49 @@ impl BonsaiProjectionBackend for DisputeBackedStreamBackend {
 }
 
 // -----------------------------------------------------------------------------------------------
-// TCP `llama-dark-pouw-worker` (`DPW1` binary framing + strict Ed25519 WorkerReceipt)
+// TCP `llama-dark-pouw-worker` (`DPW1` binary framing + strict Ed448 WorkerReceipt)
 // -----------------------------------------------------------------------------------------------
+
+/// Environment variable pinning the remote worker's 57-byte Ed448 public key (114 hex chars),
+/// matching `dark-pouw/dark-pouw-hook.cpp`.
+pub const DPW_WORKER_PUBKEY_ENV: &str = "DPW_WORKER_PUBKEY";
+
+/// Parse and strictly validate a 57-byte (`114`-hex-char) RFC 8032 Ed448 worker public key,
+/// rejecting wrong lengths, invalid hex, non-canonical field encodings, and small-order points.
+pub fn parse_dpw_worker_pubkey_hex(s: &str) -> Result<[u8; ED448_PUBLIC_KEY_LEN], InferenceError> {
+    let trimmed = s.trim();
+    let hex_str = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let expected_hex = ED448_PUBLIC_KEY_LEN * 2;
+    if hex_str.len() != expected_hex {
+        return Err(engine_err(format!(
+            "worker Ed448 pubkey must be {expected_hex} hex chars ({ED448_PUBLIC_KEY_LEN} bytes), got {} chars",
+            hex_str.len()
+        )));
+    }
+    let mut out = [0u8; ED448_PUBLIC_KEY_LEN];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let pair = hex_str
+            .get(i * 2..i * 2 + 2)
+            .ok_or_else(|| engine_err("non-ASCII hex in worker Ed448 pubkey"))?;
+        *slot = u8::from_str_radix(pair, 16)
+            .map_err(|e| engine_err(format!("invalid hex in worker Ed448 pubkey: {e}")))?;
+    }
+    Ed448VerifyingKey::from_bytes(out)
+        .map_err(|_| engine_err("worker Ed448 pubkey is non-canonical or small-order"))?;
+    Ok(out)
+}
+
+/// Read `DPW_WORKER_PUBKEY` (114 hex chars = 57-byte canonical Ed448 key) from the process
+/// environment if set and non-empty.
+pub fn dpw_worker_pubkey_from_env() -> Result<Option<[u8; ED448_PUBLIC_KEY_LEN]>, InferenceError> {
+    match std::env::var(DPW_WORKER_PUBKEY_ENV) {
+        Ok(val) if !val.trim().is_empty() => parse_dpw_worker_pubkey_hex(&val).map(Some),
+        _ => Ok(None),
+    }
+}
 
 /// `DPW1` wire constants matching `dark-pouw/dpw-split.h`.
 pub const DPW_WIRE_MAGIC: u32 = 0x3157_5044; // "DPW1"
@@ -2875,7 +3217,7 @@ pub const DPW_MSG_SESSION: u32 = 3;
 pub const DPW_MSG_STREAM_QUERY: u32 = 4;
 pub const DPW_MSG_OPEN_Y_COL: u32 = 11;
 pub const DPW_MSG_RECEIPT_INFO: u32 = 12;
-/// Client-signed `DRGCHN/QAUTH/v1` pre-execution frame (`216 B`, pipelined before `DPW_MSG_STREAM_QUERY`).
+/// Client-signed Ed448 `DRGCHN/QAUTH/v1` pre-execution frame (`291 B`, pipelined before `DPW_MSG_STREAM_QUERY`).
 pub const DPW_MSG_STREAM_QUERY_AUTH: u32 = 13;
 pub const DPW_MSG_OK: u32 = 100;
 pub const DPW_MSG_ERROR: u32 = 101;
@@ -3013,7 +3355,7 @@ pub fn compute_dpw_group_manifest_root(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DpwWorkerInfo {
     pub backend: String,
-    pub worker_pubkey: [u8; 32],
+    pub worker_pubkey: [u8; ED448_PUBLIC_KEY_LEN],
     pub manifest_root: [u8; 32],
 }
 
@@ -3029,9 +3371,10 @@ struct RegisteredTcpLayer {
 
 /// TCP client backend speaking the exact `DPW1` binary protocol to `llama-dark-pouw-worker`.
 ///
-/// Every query verifies BOTH the strict Ed25519 [`WorkerReceipt`] (pinned worker pubkey,
-/// `query_sha256`, `b_star_sha256`, `layer_idx`) AND the pre-decrypt [`DirectStreamSketch`]
-/// before reading any secret key material (`sk_reads == 0` on tamper!).
+/// Every query verifies BOTH the strict Ed448 [`WorkerReceipt`] (`315 B`: pinned `57 B` worker
+/// pubkey, `query_sha256`, `b_star_sha256`, `layer_idx`, `114 B` RFC 8032 Ed448 sig) AND the
+/// pre-decrypt [`DirectStreamSketch`] before reading any secret key material (`sk_reads == 0` on
+/// tamper!).
 struct ActiveTcpWavefrontStep {
     sid: u64,
     rows: usize,
@@ -3050,7 +3393,7 @@ pub struct TcpDarkPouwWorkerBackend {
     expected_manifest_root: Option<[u8; 32]>,
     registered: HashMap<String, RegisteredTcpLayer>,
     commitments: HashMap<String, Arc<StreamModelCommitments>>,
-    dispute_recorder: Option<StreamDisputeRecorder>,
+    worker_auth_recorder: Option<WorkerEd448ReceiptRecorder>,
     active_step: Option<ActiveTcpWavefrontStep>,
     next_gid: u64,
     next_sid: u64,
@@ -3061,24 +3404,26 @@ pub struct TcpDarkPouwWorkerBackend {
 
 impl TcpDarkPouwWorkerBackend {
     /// Connect to a `llama-dark-pouw-worker` TCP endpoint (`host:port`), perform `MSG_HELLO`,
-    /// and strictly verify the worker's pinned Ed25519 verifying key.
+    /// and strictly verify the worker's pinned 57-byte Ed448 verifying key.
     pub fn connect(
         addr: &str,
         cfg: BonsaiRunConfig,
-        expected_worker_pubkey: [u8; 32],
+        expected_worker_pubkey: [u8; ED448_PUBLIC_KEY_LEN],
     ) -> Result<Self, InferenceError> {
         Self::connect_pinned(addr, cfg, expected_worker_pubkey, None)
     }
 
-    /// Connect with mandatory pinning of the worker's Ed25519 verifying key and optional
+    /// Connect with mandatory pinning of the worker's 57-byte Ed448 verifying key and optional
     /// pinning of a global manifest root.
     pub fn connect_pinned(
         addr: &str,
         cfg: BonsaiRunConfig,
-        expected_worker_pubkey: [u8; 32],
+        expected_worker_pubkey: [u8; ED448_PUBLIC_KEY_LEN],
         expected_manifest_root: Option<[u8; 32]>,
     ) -> Result<Self, InferenceError> {
         cfg.validate()?;
+        Ed448VerifyingKey::from_bytes(expected_worker_pubkey)
+            .map_err(|_| engine_err("pinned DPW1 worker Ed448 pubkey is non-canonical or small-order"))?;
         let mut stream = TcpStream::connect(addr)?;
         let _ = stream.set_nodelay(true);
 
@@ -3095,14 +3440,17 @@ impl TcpDarkPouwWorkerBackend {
         }
         let mut off = 0usize;
         let backend = dpw_read_str(&reply, &mut off)?;
-        if off + 64 > reply.len() {
+        if off + ED448_PUBLIC_KEY_LEN + 32 > reply.len() {
             return Err(engine_err("DPW1 truncated HELLO identity payload"));
         }
-        let worker_pubkey: [u8; 32] = reply[off..off + 32].try_into().unwrap();
-        off += 32;
+        let worker_pubkey: [u8; ED448_PUBLIC_KEY_LEN] =
+            reply[off..off + ED448_PUBLIC_KEY_LEN].try_into().unwrap();
+        off += ED448_PUBLIC_KEY_LEN;
         let manifest_root: [u8; 32] = reply[off..off + 32].try_into().unwrap();
+        Ed448VerifyingKey::from_bytes(worker_pubkey)
+            .map_err(|_| engine_err("DPW1 worker HELLO Ed448 pubkey is non-canonical or small-order"))?;
         if worker_pubkey != expected_worker_pubkey {
-            return Err(engine_err("DPW1 worker Ed25519 pubkey mismatch against pinned key"));
+            return Err(engine_err("DPW1 worker Ed448 pubkey mismatch against pinned key"));
         }
         if let Some(pin_root) = expected_manifest_root {
             if manifest_root != pin_root {
@@ -3121,7 +3469,7 @@ impl TcpDarkPouwWorkerBackend {
             expected_manifest_root,
             registered: HashMap::new(),
             commitments: HashMap::new(),
-            dispute_recorder: None,
+            worker_auth_recorder: None,
             active_step: None,
             next_gid: 1,
             next_sid: 1,
@@ -3173,23 +3521,23 @@ impl TcpDarkPouwWorkerBackend {
         }
     }
 
-    /// Enable strict `Dispute58` `QAUTH` (`DPW_MSG_STREAM_QUERY_AUTH`) + `SignedStreamReceipt`
-    /// (`DRGCHN/SRCPT/v1`) recording on this TCP worker connection.
+    /// Enable strict Ed448 `WorkerQueryAuth` (`DPW_MSG_STREAM_QUERY_AUTH`, `291 B`) +
+    /// `WorkerStreamReceipt` (`DRGCHN/SRCPT/v1`, `371 B`) recording on this TCP worker connection.
     ///
-    /// When enabled, every `DPW_MSG_STREAM_QUERY` sends a signed `QAUTH` frame, requires a
-    /// matching trailing `296 B` `SignedStreamReceipt` from the pinned worker BEFORE decryption,
-    /// and captures a complete [`PendingDispute58Evidence`] bundle on any `DirectStreamSketch`
-    /// rejection at `sk_reads == 0`.
-    pub fn enable_dispute58_receipts(&mut self, cfg: StreamDisputeConfig) {
-        self.dispute_recorder = Some(StreamDisputeRecorder::new(cfg));
+    /// When enabled, every `DPW_MSG_STREAM_QUERY` sends a signed `291 B` Ed448 `QAUTH` frame,
+    /// requires a matching trailing `371 B` `WorkerStreamReceipt` from the pinned Ed448 worker
+    /// BEFORE decryption, and captures a complete [`PendingWorkerEd448Evidence`] bundle on any
+    /// `DirectStreamSketch` rejection at `sk_reads == 0`.
+    pub fn enable_worker_ed448_receipts(&mut self, cfg: WorkerEd448AuthConfig) {
+        self.worker_auth_recorder = Some(WorkerEd448ReceiptRecorder::new(cfg));
     }
 
-    pub fn dispute_recorder(&self) -> Option<&StreamDisputeRecorder> {
-        self.dispute_recorder.as_ref()
+    pub fn worker_auth_recorder(&self) -> Option<&WorkerEd448ReceiptRecorder> {
+        self.worker_auth_recorder.as_ref()
     }
 
-    pub fn dispute_recorder_mut(&mut self) -> Option<&mut StreamDisputeRecorder> {
-        self.dispute_recorder.as_mut()
+    pub fn worker_auth_recorder_mut(&mut self) -> Option<&mut WorkerEd448ReceiptRecorder> {
+        self.worker_auth_recorder.as_mut()
     }
 
     /// Build (and cache) canonical 2-level `Dispute58` `(W, H'_W)` commitments for a registered
@@ -3220,18 +3568,22 @@ impl TcpDarkPouwWorkerBackend {
         Ok(arc)
     }
 
-    /// Query `MSG_RECEIPT_INFO` (`worker_pubkey`, `has_manifest_root`, `manifest_root`, `last_seq`,
-    /// `ring_capacity`, `ring_size`).
-    pub fn receipt_info(&mut self) -> Result<([u8; 32], u64, u32, u32), InferenceError> {
+    /// Query `MSG_RECEIPT_INFO` (`worker_pubkey[57] || u8 has_manifest_root || manifest_root[32] ||
+    /// u64 last_seq || u32 ring_capacity || u32 ring_size` = `106 B`).
+    pub fn receipt_info(&mut self) -> Result<([u8; ED448_PUBLIC_KEY_LEN], u64, u32, u32), InferenceError> {
         self.write_frame_checked(DPW_MSG_RECEIPT_INFO, &[])?;
         let (rtype, reply) = self.read_frame_checked(DPW_MAX_RECEIPT_INFO_BYTES)?;
-        if rtype != DPW_MSG_OK || reply.len() < 32 + 1 + 32 + 8 + 4 + 4 {
+        const EXPECTED_LEN: usize = ED448_PUBLIC_KEY_LEN + 1 + 32 + 8 + 4 + 4; // 106 B
+        if rtype != DPW_MSG_OK || reply.len() < EXPECTED_LEN {
             return Err(engine_err("DPW1 RECEIPT_INFO failed"));
         }
-        let pk: [u8; 32] = reply[0..32].try_into().unwrap();
-        let last_seq = u64::from_le_bytes(reply[65..73].try_into().unwrap());
-        let cap = u32::from_le_bytes(reply[73..77].try_into().unwrap());
-        let sz = u32::from_le_bytes(reply[77..81].try_into().unwrap());
+        let pk: [u8; ED448_PUBLIC_KEY_LEN] = reply[0..ED448_PUBLIC_KEY_LEN].try_into().unwrap();
+        Ed448VerifyingKey::from_bytes(pk)
+            .map_err(|_| engine_err("DPW1 RECEIPT_INFO Ed448 pubkey is non-canonical or small-order"))?;
+        let seq_off = ED448_PUBLIC_KEY_LEN + 1 + 32; // 90
+        let last_seq = u64::from_le_bytes(reply[seq_off..seq_off + 8].try_into().unwrap());
+        let cap = u32::from_le_bytes(reply[seq_off + 8..seq_off + 12].try_into().unwrap());
+        let sz = u32::from_le_bytes(reply[seq_off + 12..seq_off + 16].try_into().unwrap());
         Ok((pk, last_seq, cap, sz))
     }
 
@@ -3309,7 +3661,7 @@ impl TcpDarkPouwWorkerBackend {
             if !self.registered.contains_key(&w.name) && seen.insert(w.name.as_str()) {
                 let gid = self.next_gid;
                 self.next_gid += 1;
-                let layer_id = match self.dispute_recorder.as_mut() {
+                let layer_id = match self.worker_auth_recorder.as_mut() {
                     Some(rec) => u64::from(rec.matrix_idx_for(&w.name)),
                     None => gid,
                 };
@@ -3383,7 +3735,7 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
         let t0 = Instant::now();
         let gid = self.next_gid;
         self.next_gid += 1;
-        let layer_id = match self.dispute_recorder.as_mut() {
+        let layer_id = match self.worker_auth_recorder.as_mut() {
             Some(rec) => u64::from(rec.matrix_idx_for(&weight.name)),
             None => gid,
         };
@@ -3529,17 +3881,18 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
                 (sid, sess_rows, n_limbs, base, before_reads, query, pending, Some(session))
             };
 
-        // Optional canonical Dispute58 pre-execution QAUTH (`DPW_MSG_STREAM_QUERY_AUTH`, 216 B).
-        let qauth_and_mat = match self.dispute_recorder.as_mut() {
+        // Optional off-chain Ed448 pre-execution QAUTH (`DPW_MSG_STREAM_QUERY_AUTH`, 291 B).
+        let qauth_and_mat = match self.worker_auth_recorder.as_mut() {
             Some(rec) => {
-                let matrix_idx = rec.matrix_idx_for(&weight.name);
+                let matrix_idx = u32::try_from(layer_id)
+                    .map_err(|_| engine_err("DPW1 layer_id overflows u32 matrix_idx"))?;
                 let upload: &[KskUpload] = match one_shot_session.as_ref() {
                     Some(s) => s.upload(),
                     None => self.active_step.as_ref().expect("wavefront active").session.upload(),
                 };
                 let auth = rec.sign_query_auth(&query, upload)?;
                 let auth_wire = auth.to_bytes();
-                debug_assert_eq!(auth_wire.len(), SIGNED_QAUTH_WIRE_BYTES);
+                debug_assert_eq!(auth_wire.len(), WORKER_QAUTH_WIRE_BYTES);
                 self.write_frame_checked(DPW_MSG_STREAM_QUERY_AUTH, &auth_wire)?;
                 Some((auth, matrix_idx))
             }
@@ -3563,7 +3916,7 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
         let bs_bytes = (bs_count * q_bits as usize).div_ceil(8);
         let base_expected_len = 24 + bs_bytes + WORKER_RECEIPT_WIRE_BYTES;
         let expected_len = if qauth_and_mat.is_some() {
-            base_expected_len + SIGNED_STREAM_RECEIPT_WIRE_BYTES
+            base_expected_len + WORKER_STREAM_RECEIPT_WIRE_BYTES
         } else {
             base_expected_len
         };
@@ -3590,7 +3943,7 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
             )));
         }
 
-        // Strict pre-decrypt Ed25519 WorkerReceipt verification!
+        // Strict pre-decrypt Ed448 WorkerReceipt (315 B) verification!
         let b_star_raw = &reply[24..24 + bs_bytes];
         let b_star_sha256: [u8; 32] = Sha256::digest(b_star_raw).into();
         let receipt = match WorkerReceipt::from_bytes(&reply[24 + bs_bytes..base_expected_len]) {
@@ -3651,22 +4004,22 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
             y_root: receipt.y_col_merkle_root,
         };
 
-        // Strict pre-decrypt canonical Dispute58 SignedStreamReceipt verification (when enabled)!
-        let verified_stream_receipt = match (self.dispute_recorder.as_ref(), qauth_and_mat) {
+        // Strict pre-decrypt Ed448 WorkerStreamReceipt (371 B) verification (when enabled)!
+        let verified_stream_receipt = match (self.worker_auth_recorder.as_ref(), qauth_and_mat) {
             (Some(rec), Some((auth, matrix_idx))) => {
-                let signed_stream = match SignedStreamReceipt::from_bytes(&reply[base_expected_len..]) {
+                let signed_stream = match WorkerStreamReceipt::from_bytes(&reply[base_expected_len..]) {
                     Some(s) => s,
                     None => {
                         if use_wavefront {
                             self.active_step = None;
                         }
-                        return Err(engine_err("DPW1 malformed trailing SignedStreamReceipt"));
+                        return Err(engine_err("DPW1 malformed trailing WorkerStreamReceipt"));
                     }
                 };
-                if signed_stream.receipt.worker != self.worker_info.worker_pubkey
-                    || signed_stream.receipt.model_id != rec.cfg.model_id
-                    || signed_stream.receipt.matrix_idx != matrix_idx
-                    || signed_stream.receipt.m_rows != sess_rows as u32
+                if signed_stream.worker.0 != self.worker_info.worker_pubkey
+                    || signed_stream.model_id != rec.cfg.model_id
+                    || signed_stream.matrix_idx != matrix_idx
+                    || signed_stream.m_rows != sess_rows as u32
                 {
                     if use_wavefront {
                         self.active_step = None;
@@ -3681,7 +4034,7 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
                     self.stats.rejected_queries += 1;
                     return Err(err);
                 }
-                resp.y_root = signed_stream.receipt.y_root;
+                resp.y_root = signed_stream.y_root;
                 Some((auth, matrix_idx, signed_stream))
             }
             _ => None,
@@ -3701,7 +4054,7 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
             let reads_delta = sess_ref.sk_reads() - before_reads;
             let need_upload = res.is_err()
                 || self
-                    .dispute_recorder
+                    .worker_auth_recorder
                     .as_ref()
                     .is_some_and(|r| r.cfg.retain_honest_evidence);
             let upload_vec = if need_upload && verified_stream_receipt.is_some() {
@@ -3729,9 +4082,9 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
                 self.stats.rejected_queries += 1;
                 self.stats.rejected_sk_reads += reads_delta;
                 if let (Some(rec), Some((auth, matrix_idx, signed_stream))) =
-                    (self.dispute_recorder.as_mut(), verified_stream_receipt)
+                    (self.worker_auth_recorder.as_mut(), verified_stream_receipt)
                 {
-                    rec.record_rejected(PendingDispute58Evidence {
+                    rec.record_rejected(PendingWorkerEd448Evidence {
                         weight_name: weight.name.clone(),
                         layer_id,
                         model_id: rec.cfg.model_id,
@@ -3763,10 +4116,10 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
         }
 
         if let (Some(rec), Some((auth, matrix_idx, signed_stream))) =
-            (self.dispute_recorder.as_mut(), verified_stream_receipt)
+            (self.worker_auth_recorder.as_mut(), verified_stream_receipt)
         {
             let honest_ev = if rec.cfg.retain_honest_evidence {
-                Some(PendingDispute58Evidence {
+                Some(PendingWorkerEd448Evidence {
                     weight_name: weight.name.clone(),
                     layer_id,
                     model_id: rec.cfg.model_id,
@@ -3811,7 +4164,7 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
 /// [`GrieflessBonsaiBackend`]. Workers that load model layers out-of-band can rely on the default
 /// no-op; [`TcpDarkPouwStreamWorker`] sends `DPW_MSG_REGISTER` and [`InProcessBonsaiStreamWorker`]
 /// prepares all layers in one batched `StreamServerLayer::setup_layers` pass.
-pub trait BonsaiStreamWorker: StreamWorker {
+pub trait BonsaiStreamWorker<S: StreamAuthScheme = L1Ed25519Auth>: StreamWorker<S> {
     fn register_layers(
         &self,
         params: &StreamParams,
@@ -3824,10 +4177,15 @@ pub trait BonsaiStreamWorker: StreamWorker {
     }
 }
 
-struct StreamWorkerArcAdapter<W: StreamWorker + ?Sized>(Arc<W>);
+struct StreamWorkerArcAdapter<W: StreamWorker<S> + ?Sized, S: StreamAuthScheme = L1Ed25519Auth>(
+    Arc<W>,
+    std::marker::PhantomData<fn() -> S>,
+);
 
-impl<W: StreamWorker + ?Sized> StreamWorker for StreamWorkerArcAdapter<W> {
-    fn worker_key(&self) -> [u8; 32] {
+impl<W: StreamWorker<S> + ?Sized, S: StreamAuthScheme> StreamWorker<S>
+    for StreamWorkerArcAdapter<W, S>
+{
+    fn worker_key(&self) -> S::WorkerKey {
         self.0.worker_key()
     }
 
@@ -3839,8 +4197,8 @@ impl<W: StreamWorker + ?Sized> StreamWorker for StreamWorkerArcAdapter<W> {
         &self,
         session_id: u64,
         query: &StreamQuery,
-        auth: &SignedStreamQueryAuth,
-    ) -> Result<WorkerReply, String> {
+        auth: &S::QueryAuth,
+    ) -> Result<WorkerReply<S>, String> {
         self.0.query(session_id, query, auth)
     }
 
@@ -3870,13 +4228,13 @@ impl TcpStreamWorkerConn {
     }
 }
 
-/// Thread-safe `DPW1` TCP [`StreamWorker`] driving a remote `llama-dark-pouw-worker` inside a
-/// [`GrieflessStreamWorkerPool`].
+/// Thread-safe `DPW1` TCP [`StreamWorker<WorkerEd448Auth>`] driving a remote
+/// `llama-dark-pouw-worker` inside a [`GrieflessStreamWorkerPool<WorkerEd448Auth>`].
 ///
-/// Enforces pinned Ed25519 identity at `DPW_MSG_HELLO`, sends `DPW_MSG_STREAM_QUERY_AUTH` before
-/// every `DPW_MSG_STREAM_QUERY`, verifies both the strict monotonic `WorkerReceipt` and the
-/// trailing `296 B` `SignedStreamReceipt`, and respects socket deadlines so hung remote workers
-/// fail over cleanly without leaking threads.
+/// Enforces pinned 57-byte Ed448 identity at `DPW_MSG_HELLO`, sends `291 B` Ed448
+/// `DPW_MSG_STREAM_QUERY_AUTH` before every `DPW_MSG_STREAM_QUERY`, verifies both the strict
+/// monotonic `315 B` Ed448 `WorkerReceipt` and the trailing `371 B` `WorkerStreamReceipt`, and
+/// respects socket deadlines so hung remote workers fail over cleanly without leaking threads.
 pub struct TcpDarkPouwStreamWorker {
     pub cfg: BonsaiRunConfig,
     pub worker_info: DpwWorkerInfo,
@@ -3885,16 +4243,18 @@ pub struct TcpDarkPouwStreamWorker {
 }
 
 impl TcpDarkPouwStreamWorker {
-    /// Connect to a remote `DPW1` worker (`host:port`), verify its pinned Ed25519 verifying key
-    /// (and optional global `manifest_root`), and apply optional socket read/write timeouts.
+    /// Connect to a remote `DPW1` worker (`host:port`), verify its pinned 57-byte Ed448 verifying
+    /// key (and optional global `manifest_root`), and apply optional socket read/write timeouts.
     pub fn connect_pinned(
         addr: &str,
         cfg: BonsaiRunConfig,
-        expected_worker_pubkey: [u8; 32],
+        expected_worker_pubkey: [u8; ED448_PUBLIC_KEY_LEN],
         expected_manifest_root: Option<[u8; 32]>,
         io_timeout: Option<Duration>,
     ) -> Result<Arc<Self>, InferenceError> {
         cfg.validate()?;
+        Ed448VerifyingKey::from_bytes(expected_worker_pubkey)
+            .map_err(|_| engine_err("pinned DPW1 worker Ed448 pubkey is non-canonical or small-order"))?;
         let mut stream = TcpStream::connect(addr)?;
         let _ = stream.set_nodelay(true);
         if let Some(t) = io_timeout {
@@ -3915,15 +4275,18 @@ impl TcpDarkPouwStreamWorker {
         }
         let mut off = 0usize;
         let backend = dpw_read_str(&reply, &mut off)?;
-        if off + 64 > reply.len() {
+        if off + ED448_PUBLIC_KEY_LEN + 32 > reply.len() {
             return Err(engine_err("DPW1 truncated HELLO identity payload"));
         }
-        let worker_pubkey: [u8; 32] = reply[off..off + 32].try_into().unwrap();
-        off += 32;
+        let worker_pubkey: [u8; ED448_PUBLIC_KEY_LEN] =
+            reply[off..off + ED448_PUBLIC_KEY_LEN].try_into().unwrap();
+        off += ED448_PUBLIC_KEY_LEN;
         let manifest_root: [u8; 32] = reply[off..off + 32].try_into().unwrap();
+        Ed448VerifyingKey::from_bytes(worker_pubkey)
+            .map_err(|_| engine_err(format!("DPW1 worker HELLO Ed448 pubkey is non-canonical or small-order ({addr})")))?;
         if worker_pubkey != expected_worker_pubkey {
             return Err(engine_err(format!(
-                "DPW1 worker Ed25519 pubkey mismatch against pinned key ({addr})"
+                "DPW1 worker Ed448 pubkey mismatch against pinned key ({addr})"
             )));
         }
         if let Some(pin_root) = expected_manifest_root {
@@ -3951,7 +4314,7 @@ impl TcpDarkPouwStreamWorker {
     }
 }
 
-impl BonsaiStreamWorker for TcpDarkPouwStreamWorker {
+impl BonsaiStreamWorker<WorkerEd448Auth> for TcpDarkPouwStreamWorker {
     fn register_layers(
         &self,
         params: &StreamParams,
@@ -4035,8 +4398,8 @@ impl BonsaiStreamWorker for TcpDarkPouwStreamWorker {
     }
 }
 
-impl StreamWorker for TcpDarkPouwStreamWorker {
-    fn worker_key(&self) -> [u8; 32] {
+impl StreamWorker<WorkerEd448Auth> for TcpDarkPouwStreamWorker {
+    fn worker_key(&self) -> [u8; ED448_PUBLIC_KEY_LEN] {
         self.worker_info.worker_pubkey
     }
 
@@ -4075,8 +4438,8 @@ impl StreamWorker for TcpDarkPouwStreamWorker {
         &self,
         session_id: u64,
         query: &StreamQuery,
-        auth: &SignedStreamQueryAuth,
-    ) -> Result<WorkerReply, String> {
+        auth: &WorkerQueryAuth,
+    ) -> Result<WorkerReply<WorkerEd448Auth>, String> {
         let mut guard = self.conn.lock().map_err(|_| "TCP worker mutex poisoned".to_string())?;
         if guard.broken {
             return Err("DPW1 TCP worker connection closed after prior transport error".into());
@@ -4101,7 +4464,7 @@ impl StreamWorker for TcpDarkPouwStreamWorker {
             ));
         }
         let auth_wire = auth.to_bytes();
-        debug_assert_eq!(auth_wire.len(), SIGNED_QAUTH_WIRE_BYTES);
+        debug_assert_eq!(auth_wire.len(), WORKER_QAUTH_WIRE_BYTES);
         if let Err(e) = dpw_write_frame(&mut guard.stream, DPW_MSG_STREAM_QUERY_AUTH, &auth_wire) {
             guard.mark_broken();
             return Err(e.to_string());
@@ -4121,7 +4484,7 @@ impl StreamWorker for TcpDarkPouwStreamWorker {
         let bs_count = query.rows * padded_cols;
         let bs_bytes = (bs_count * q_bits as usize).div_ceil(8);
         let base_expected_len = 24 + bs_bytes + WORKER_RECEIPT_WIRE_BYTES;
-        let expected_len = base_expected_len + SIGNED_STREAM_RECEIPT_WIRE_BYTES;
+        let expected_len = base_expected_len + WORKER_STREAM_RECEIPT_WIRE_BYTES;
 
         if let Err(e) = dpw_write_frame(&mut guard.stream, DPW_MSG_STREAM_QUERY, &q_payload) {
             guard.mark_broken();
@@ -4159,7 +4522,7 @@ impl StreamWorker for TcpDarkPouwStreamWorker {
         let receipt = WorkerReceipt::from_bytes(&reply[24 + bs_bytes..base_expected_len])
             .ok_or_else(|| "DPW1 malformed WorkerReceipt".to_string())?;
         if !receipt.verify_strict() {
-            return Err("DPW1 WorkerReceipt signature invalid".into());
+            return Err("DPW1 WorkerReceipt Ed448 signature invalid".into());
         }
         if receipt.worker_pubkey != self.worker_info.worker_pubkey
             || receipt.layer_idx != layer_id
@@ -4182,15 +4545,15 @@ impl StreamWorker for TcpDarkPouwStreamWorker {
         for r in 0..query.rows {
             b_star_live.extend_from_slice(&bs_padded[r * padded_cols..r * padded_cols + lp.n_cols]);
         }
-        let signed_stream = SignedStreamReceipt::from_bytes(&reply[base_expected_len..])
-            .ok_or_else(|| "DPW1 malformed trailing SignedStreamReceipt".to_string())?;
+        let signed_stream = WorkerStreamReceipt::from_bytes(&reply[base_expected_len..])
+            .ok_or_else(|| "DPW1 malformed trailing WorkerStreamReceipt".to_string())?;
         guard.last_receipt_seq = receipt.seq;
 
         let resp = StreamResponse {
             rows: query.rows,
             n_cols: lp.n_cols,
             b_star: b_star_live,
-            y_root: signed_stream.receipt.y_root,
+            y_root: signed_stream.y_root,
         };
         Ok(WorkerReply {
             resp,
@@ -4560,9 +4923,12 @@ struct PreparedPoolBonsaiLayer {
 ///   the start of each subsequent step and callable explicitly after generation), populating
 ///   [`PendingSlashOutbox`] with court-admissible [`crate::stream_failover::SlashEvidence`] /
 ///   [`crate::stream_failover::Dispute58Bundle`] against any cheating worker.
-pub struct GrieflessBonsaiBackend<W: BonsaiStreamWorker + ?Sized + 'static = dyn BonsaiStreamWorker> {
+pub struct GrieflessBonsaiBackend<
+    W: BonsaiStreamWorker<S> + ?Sized + 'static = dyn BonsaiStreamWorker<L1Ed25519Auth>,
+    S: StreamAuthScheme = L1Ed25519Auth,
+> {
     pub cfg: BonsaiRunConfig,
-    pool: GrieflessStreamWorkerPool,
+    pool: GrieflessStreamWorkerPool<S>,
     workers: Vec<Arc<W>>,
     sketch_state: Arc<Mutex<BonsaiSketchSupplyState>>,
     layers: HashMap<String, PreparedPoolBonsaiLayer>,
@@ -4574,13 +4940,13 @@ pub struct GrieflessBonsaiBackend<W: BonsaiStreamWorker + ?Sized + 'static = dyn
     stats: BonsaiProjStats,
 }
 
-impl<W: BonsaiStreamWorker + ?Sized + 'static> GrieflessBonsaiBackend<W> {
+impl<W: BonsaiStreamWorker<S> + ?Sized + 'static, S: StreamAuthScheme> GrieflessBonsaiBackend<W, S> {
     /// Construct a griefless multi-worker Bonsai backend from an ordered worker roster
     /// (`workers[0]` is primary, `workers[1..]` are standbys).
-    pub fn new(
+    pub fn new<K: ClientSigningKey<Scheme = S>>(
         cfg: BonsaiRunConfig,
         failover_cfg: FailoverConfig,
-        client_sk: SigningKey,
+        client_sk: K,
         workers: Vec<Arc<W>>,
         current_slot: u64,
     ) -> Result<Self, InferenceError> {
@@ -4606,11 +4972,21 @@ impl<W: BonsaiStreamWorker + ?Sized + 'static> GrieflessBonsaiBackend<W> {
         let supply = Box::new(BonsaiSketchSupply {
             state: Arc::clone(&sketch_state),
         });
-        let dyn_workers: Vec<Arc<dyn StreamWorker>> = workers
+        let dyn_workers: Vec<Arc<dyn StreamWorker<S>>> = workers
             .iter()
-            .map(|w| Arc::new(StreamWorkerArcAdapter(Arc::clone(w))) as Arc<dyn StreamWorker>)
+            .map(|w| {
+                Arc::new(StreamWorkerArcAdapter(
+                    Arc::clone(w),
+                    std::marker::PhantomData,
+                )) as Arc<dyn StreamWorker<S>>
+            })
             .collect();
-        let pool = GrieflessStreamWorkerPool::new(failover_cfg, client_sk, dyn_workers, supply);
+        let pool = GrieflessStreamWorkerPool::new(
+            failover_cfg,
+            client_sk.into_client_sk(),
+            dyn_workers,
+            supply,
+        );
         Ok(Self {
             cfg,
             pool,
@@ -4772,7 +5148,7 @@ impl<W: BonsaiStreamWorker + ?Sized + 'static> GrieflessBonsaiBackend<W> {
 
     /// Judge all suspended workers against the public `Dispute58` commitments, quarantining
     /// convicted liars and populating [`Self::outbox`].
-    pub fn judge(&mut self) -> Result<Vec<JudgementRecord>, InferenceError> {
+    pub fn judge(&mut self) -> Result<Vec<JudgementRecord<S>>, InferenceError> {
         self.pool
             .judge()
             .map_err(|e| engine_err(format!("GrieflessStreamWorkerPool::judge: {e}")))
@@ -4818,19 +5194,19 @@ impl<W: BonsaiStreamWorker + ?Sized + 'static> GrieflessBonsaiBackend<W> {
         self.current_slot = slot;
     }
 
-    pub fn pool(&self) -> &GrieflessStreamWorkerPool {
+    pub fn pool(&self) -> &GrieflessStreamWorkerPool<S> {
         &self.pool
     }
 
-    pub fn pool_mut(&mut self) -> &mut GrieflessStreamWorkerPool {
+    pub fn pool_mut(&mut self) -> &mut GrieflessStreamWorkerPool<S> {
         &mut self.pool
     }
 
-    pub fn outbox(&self) -> &PendingSlashOutbox {
+    pub fn outbox(&self) -> &PendingSlashOutbox<S> {
         self.pool.outbox()
     }
 
-    pub fn outbox_mut(&mut self) -> &mut PendingSlashOutbox {
+    pub fn outbox_mut(&mut self) -> &mut PendingSlashOutbox<S> {
         self.pool.outbox_mut()
     }
 
@@ -4841,12 +5217,16 @@ impl<W: BonsaiStreamWorker + ?Sized + 'static> GrieflessBonsaiBackend<W> {
     pub fn weight_name_for_layer(&self, layer_id: u64) -> Option<&str> {
         self.layer_names.get(&layer_id).map(String::as_str)
     }
+}
 
+impl<W: BonsaiStreamWorker<L1Ed25519Auth> + ?Sized + 'static>
+    GrieflessBonsaiBackend<W, L1Ed25519Auth>
+{
     /// Convert a convicted [`crate::stream_failover::SlashEvidence`] from [`Self::outbox`] into a
     /// [`PendingDispute58Evidence`] bundle for JSON export or full `Dispute58` court adjudication.
     pub fn slash_evidence_to_pending(
         &self,
-        ev: &crate::stream_failover::SlashEvidence,
+        ev: &crate::stream_failover::SlashEvidence<L1Ed25519Auth>,
         worker_defense: Option<StreamWorkerDefense>,
     ) -> PendingDispute58Evidence {
         PendingDispute58Evidence {
@@ -4870,7 +5250,41 @@ impl<W: BonsaiStreamWorker + ?Sized + 'static> GrieflessBonsaiBackend<W> {
     }
 }
 
-impl<W: BonsaiStreamWorker + ?Sized + 'static> BonsaiProjectionBackend for GrieflessBonsaiBackend<W> {
+impl<W: BonsaiStreamWorker<WorkerEd448Auth> + ?Sized + 'static>
+    GrieflessBonsaiBackend<W, WorkerEd448Auth>
+{
+    /// Convert a convicted Ed448 [`crate::stream_failover::SlashEvidence<WorkerEd448Auth>`] from
+    /// [`Self::outbox`] into a [`PendingWorkerEd448Evidence`] bundle for JSON export or court
+    /// adjudication.
+    pub fn slash_evidence_to_worker_ed448_pending(
+        &self,
+        ev: &crate::stream_failover::SlashEvidence<WorkerEd448Auth>,
+        worker_defense: Option<StreamWorkerDefense>,
+    ) -> PendingWorkerEd448Evidence {
+        PendingWorkerEd448Evidence {
+            weight_name: self
+                .weight_name_for_layer(ev.layer)
+                .unwrap_or("unknown")
+                .to_string(),
+            layer_id: ev.layer,
+            model_id: ev.receipt.model_id,
+            matrix_idx: ev.receipt.matrix_idx,
+            query_index: ev.auth.seq as usize,
+            sk_reads_at_capture: 0,
+            reject_reason: Some(StreamReject::Direct),
+            auth: ev.auth,
+            receipt: ev.receipt,
+            query: ev.query.clone(),
+            ksk_upload: ev.upload.clone(),
+            response: ev.resp.clone(),
+            worker_defense,
+        }
+    }
+}
+
+impl<W: BonsaiStreamWorker<S> + ?Sized + 'static, S: StreamAuthScheme> BonsaiProjectionBackend
+    for GrieflessBonsaiBackend<W, S>
+{
     fn prepare_weight(&mut self, weight: &BonsaiPtq1Weight) -> Result<(), InferenceError> {
         if self.layers.contains_key(&weight.name) {
             return Ok(());
@@ -6240,12 +6654,17 @@ mod tests {
         let params = StreamParams::insecure_test(128);
         let crs = STREAM_CRS;
         let q_bits = stream_q_bits();
-        let worker_seed = [0x5Au8; 32];
-        let worker_pk = ed25519_dalek::SigningKey::from_bytes(&worker_seed)
-            .verifying_key()
-            .to_bytes();
+        let worker_seed = [0x5Au8; 57];
+        let worker_pk = Ed448SigningKey::from_seed(worker_seed).verifying_key().0;
 
-        // Spawn a local TCP mock implementing exact DPW1 framing + StreamServerLayer + WorkerReceipt.
+        // Verify strict 114-hex Ed448 pubkey parsing & rejection of 32-byte or non-canonical keys.
+        let pk_hex = hex_encode_bytes(&worker_pk);
+        assert_eq!(pk_hex.len(), 114);
+        assert_eq!(parse_dpw_worker_pubkey_hex(&pk_hex).unwrap(), worker_pk);
+        assert!(parse_dpw_worker_pubkey_hex(&"aa".repeat(32)).is_err());
+        assert!(parse_dpw_worker_pubkey_hex(&"11".repeat(57)).is_err());
+
+        // Spawn a local TCP mock implementing exact DPW1 framing + StreamServerLayer + 315 B Ed448 WorkerReceipt.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let iw_srv = iw.clone();
@@ -6308,16 +6727,18 @@ mod tests {
                             b_star_sha256,
                             y_col_merkle_root: y_root,
                             seq,
-                            worker_pubkey: [0u8; 32],
-                            signature: [0u8; 64],
+                            worker_pubkey: [0u8; 57],
+                            signature: [0u8; 114],
                         };
                         rc.sign_with_seed(&worker_seed);
+                        let rc_wire = rc.to_bytes();
+                        assert_eq!(rc_wire.len(), 315);
                         let mut out = Vec::new();
                         out.extend_from_slice(&0.5f64.to_le_bytes());
                         out.extend_from_slice(&0.1f64.to_le_bytes());
                         out.extend_from_slice(&0.2f64.to_le_bytes());
                         out.extend_from_slice(&bs_packed);
-                        out.extend_from_slice(&rc.to_bytes());
+                        out.extend_from_slice(&rc_wire);
                         dpw_write_frame(&mut sock, DPW_MSG_OK, &out).unwrap();
                     }
                     DPW_MSG_RECEIPT_INFO => {
@@ -6328,6 +6749,7 @@ mod tests {
                         out.extend_from_slice(&seq.to_le_bytes());
                         out.extend_from_slice(&64u32.to_le_bytes());
                         out.extend_from_slice(&(seq as u32).to_le_bytes());
+                        assert_eq!(out.len(), 106);
                         dpw_write_frame(&mut sock, DPW_MSG_OK, &out).unwrap();
                     }
                     _ => break,
@@ -7185,10 +7607,8 @@ mod tests {
         assert!(sp.project_rotated(&w, &vec![0.5f32; 2 * 256], 2).is_err());
 
         // 3. TCP worker forging HELLO manifest_root override OR replaying receipt.seq is rejected at sk_reads == 0!
-        let worker_seed = [0x6Bu8; 32];
-        let worker_pk = ed25519_dalek::SigningKey::from_bytes(&worker_seed)
-            .verifying_key()
-            .to_bytes();
+        let worker_seed = [0x6Bu8; 57];
+        let worker_pk = Ed448SigningKey::from_seed(worker_seed).verifying_key().0;
         let q_bits = stream_q_bits();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
@@ -7249,8 +7669,8 @@ mod tests {
                             b_star_sha256,
                             y_col_merkle_root: y_root,
                             seq: 1,
-                            worker_pubkey: [0u8; 32],
-                            signature: [0u8; 64],
+                            worker_pubkey: [0u8; 57],
+                            signature: [0u8; 114],
                         };
                         rc.sign_with_seed(&worker_seed);
                         let mut out = Vec::new();
@@ -7341,8 +7761,8 @@ mod tests {
                             b_star_sha256,
                             y_col_merkle_root: y_root,
                             seq: 1,
-                            worker_pubkey: [0u8; 32],
-                            signature: [0u8; 64],
+                            worker_pubkey: [0u8; 57],
+                            signature: [0u8; 114],
                         };
                         rc.sign_with_seed(&worker_seed);
                         let mut out = Vec::new();
@@ -7821,32 +8241,37 @@ mod tests {
 
     #[test]
     fn tcp_dark_pouw_worker_dispute58_qauth_receipt_and_slash_on_corrupt_projection() {
+        use crate::stream_dispute::produce_worker_ed448_stream_receipt;
+        use crate::worker_ed448::verify_stream_column_envelope;
+
         let mut seed = 0x7C9D_5801;
         let w = synth_ptq1_weight("blk.2.ffn_down.weight", 256, 128, 0.05, true, &mut seed);
         let iw = w.to_col_max_norm7_int_weight().unwrap();
         let params = StreamParams::insecure_test(128);
         let crs = STREAM_CRS;
         let q_bits = stream_q_bits();
-        let client_sk = SigningKey::from_bytes(&[0x44u8; 32]);
-        let worker_seed = [0x88u8; 32];
-        let worker_sk = SigningKey::from_bytes(&worker_seed);
-        let worker_pk = worker_sk.verifying_key().to_bytes();
+        let client_sk = Ed448SigningKey::from_seed([0x44u8; 57]);
+        let worker_seed = [0x88u8; 57];
+        let worker_sk = Ed448SigningKey::from_seed(worker_seed);
+        let worker_pk = worker_sk.verifying_key().0;
+        let pq_root = [0x73u8; 32];
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let iw_srv = iw.clone();
+        let worker_sk_srv = Ed448SigningKey::from_seed(worker_seed);
         let handle = thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
             let mut srv_layer: Option<(u64, StreamServerLayer, [u8; 32])> = None;
             let mut last_ksks: Vec<KskUpload> = Vec::new();
-            let mut last_qauth: Option<SignedStreamQueryAuth> = None;
+            let mut last_qauth: Option<WorkerQueryAuth> = None;
             let mut seq = 0u64;
             let mut captured_defense = None;
             while let Ok((mtype, payload)) = dpw_read_frame(&mut sock) {
                 match mtype {
                     DPW_MSG_HELLO => {
                         let mut out = Vec::new();
-                        dpw_put_str(&mut out, "mock-dpw1-dispute58");
+                        dpw_put_str(&mut out, "mock-dpw1-ed448");
                         out.extend_from_slice(&worker_pk);
                         out.extend_from_slice(&[0u8; 32]);
                         dpw_write_frame(&mut sock, DPW_MSG_OK, &out).unwrap();
@@ -7874,8 +8299,9 @@ mod tests {
                         }
                     }
                     DPW_MSG_STREAM_QUERY_AUTH => {
-                        let qa = SignedStreamQueryAuth::from_bytes(&payload).expect("valid QAUTH wire");
-                        assert!(qa.verify(), "worker verifies client QAUTH signature");
+                        assert_eq!(payload.len(), WORKER_QAUTH_WIRE_BYTES);
+                        let qa = WorkerQueryAuth::from_bytes(&payload).expect("valid 291 B Ed448 QAUTH wire");
+                        assert!(qa.verify(), "worker verifies client Ed448 QAUTH signature");
                         last_qauth = Some(qa);
                     }
                     DPW_MSG_STREAM_QUERY => {
@@ -7910,16 +8336,16 @@ mod tests {
                             b_star_sha256,
                             y_col_merkle_root: y_root_legacy,
                             seq,
-                            worker_pubkey: [0u8; 32],
-                            signature: [0u8; 64],
+                            worker_pubkey: [0u8; 57],
+                            signature: [0u8; 114],
                         };
                         rc.sign_with_seed(&worker_seed);
 
                         let qa = last_qauth.take().expect("QAUTH preceding STREAM_QUERY");
-                        let (signed_d58, defense) = produce_signed_stream_receipt(
+                        let (signed_ed448, defense) = produce_worker_ed448_stream_receipt(
                             qa.channel,
                             42,
-                            0,
+                            *layer_id as u32,
                             qa.seq,
                             qa.min_slot,
                             qa.fee,
@@ -7927,19 +8353,21 @@ mod tests {
                             &last_ksks,
                             &resp,
                             &y_vals,
-                            &worker_sk,
+                            &worker_sk_srv,
                         )
                         .unwrap();
                         if seq == 2 {
                             captured_defense = Some(defense);
                         }
+                        let sr_wire = signed_ed448.to_bytes();
+                        assert_eq!(sr_wire.len(), WORKER_STREAM_RECEIPT_WIRE_BYTES);
                         let mut out = Vec::new();
                         out.extend_from_slice(&0.5f64.to_le_bytes());
                         out.extend_from_slice(&0.1f64.to_le_bytes());
                         out.extend_from_slice(&0.2f64.to_le_bytes());
                         out.extend_from_slice(&bs_packed);
                         out.extend_from_slice(&rc.to_bytes());
-                        out.extend_from_slice(&signed_d58.to_bytes());
+                        out.extend_from_slice(&sr_wire);
                         dpw_write_frame(&mut sock, DPW_MSG_OK, &out).unwrap();
                     }
                     _ => break,
@@ -7954,7 +8382,7 @@ mod tests {
             ..BonsaiRunConfig::default()
         };
         let mut client = TcpDarkPouwWorkerBackend::connect(&addr, cfg, worker_pk).unwrap();
-        client.enable_dispute58_receipts(StreamDisputeConfig {
+        client.enable_worker_ed448_receipts(WorkerEd448AuthConfig {
             channel: [0xA9; 32],
             model_id: 42,
             fee_per_query: 1_000,
@@ -7964,7 +8392,7 @@ mod tests {
             retain_honest_evidence: false,
         });
 
-        // Query #1: honest TCP projection with verified QAUTH + SignedStreamReceipt!
+        // Query #1: honest TCP projection with verified 291 B Ed448 QAUTH + 371 B WorkerStreamReceipt!
         let x1 = synth_f32_vec(2 * 256, -1.5, 1.5, &mut seed);
         let y_tcp = client.project_rotated(&w, &x1, 2).unwrap();
         let y_ref = w.apply_fp32_rows(&x1, 2).unwrap();
@@ -7973,7 +8401,7 @@ mod tests {
         assert!(client.stats().query_bytes > 0);
         let reads_after_q1 = client.stats().sk_reads;
 
-        // Query #2: worker lies in Y + b* -> rejected at sk_reads delta == 0, evidence captured!
+        // Query #2: worker lies in Y + b* -> rejected at sk_reads delta == 0, Ed448 evidence captured!
         let x2 = synth_f32_vec(2 * 256, -1.5, 1.5, &mut seed);
         let err = client
             .project_rotated(&w, &x2, 2)
@@ -7982,14 +8410,21 @@ mod tests {
         assert_eq!(client.stats().sk_reads, reads_after_q1, "zero sk_reads on rejected TCP query");
         assert_eq!(client.stats().rejected_sk_reads, 0);
 
-        let mut ev = client
-            .dispute_recorder()
+        let ev = client
+            .worker_auth_recorder()
             .unwrap()
             .last_pending_dispute()
-            .expect("PendingDispute58Evidence captured on TCP reject")
+            .expect("PendingWorkerEd448Evidence captured on TCP reject")
             .clone();
         assert_eq!(ev.sk_reads_at_capture, 0);
         ev.verify_admissibility(80_002, 10).unwrap();
+
+        // Also verify CorruptStreamColumn Ed448 FraudProofEnvelope attribution on the captured receipt!
+        let commit_sig = ev.receipt.sign_commitment(&worker_sk, 7, &pq_root);
+        let fraud_env = ev.receipt.to_fraud_envelope(7, pq_root, commit_sig, b"col-dispute");
+        let (opened_rcpt, rest) = verify_stream_column_envelope(&fraud_env).unwrap();
+        assert_eq!(opened_rcpt, ev.receipt);
+        assert_eq!(rest, b"col-dispute");
 
         let commits = client.commitments_for(&w).unwrap();
         drop(client);
@@ -7999,10 +8434,12 @@ mod tests {
         assert_eq!(chal.locate_bad_cell(), Some((1, 19)));
         // (a) Without worker cooperation (remote worker withholds Y): slashed via WorkerTimeoutY!
         let out_withhold = chal
-            .drive_dispute58_court(
-                &ev,
+            .drive_worker_ed448_dispute58_court(
+                &ev.receipt,
+                &ev.auth,
+                pq_root,
+                None,
                 Address::new_from_array([0xDD; 32]),
-                Address::new_from_array([0xEE; 32]),
                 Address::new_from_array([0x22; 32]),
                 80_010,
                 80_002,
@@ -8016,12 +8453,13 @@ mod tests {
         assert_eq!(out_withhold.fault_kind, FaultKind::WorkerTimeoutY);
 
         // (b) With worker answering in court: convicted in 2-round (Coarse, Fine) Case B!
-        ev.worker_defense = Some(worker_def);
         let out_case_b = chal
-            .drive_dispute58_court(
-                &ev,
+            .drive_worker_ed448_dispute58_court(
+                &ev.receipt,
+                &ev.auth,
+                pq_root,
+                Some(&worker_def),
                 Address::new_from_array([0xDD; 32]),
-                Address::new_from_array([0xEE; 32]),
                 Address::new_from_array([0x22; 32]),
                 80_500,
                 80_002,
@@ -8281,19 +8719,22 @@ mod tests {
         }
 
         // -----------------------------------------------------------------------------------------
-        // 3. Live TCP `DPW1` failover: `TcpDarkPouwStreamWorker` primary poisons Y+b*,
+        // 3. Live TCP `DPW1` Ed448 failover: `TcpDarkPouwStreamWorker` primary poisons Y+b*,
         //    standby TCP worker completes projection with 0 aborts and convicts primary!
         // -----------------------------------------------------------------------------------------
         {
+            use crate::stream_dispute::produce_worker_ed448_stream_receipt;
+
             let w = synth_ptq1_weight("blk.2.ffn_down.weight", 256, 128, 0.05, true, &mut seed);
             let iw = w.to_col_max_norm7_int_weight().unwrap();
             let params = run_cfg.stream_params();
             let crs = run_cfg.crs_seed;
             let q_bits = stream_q_bits();
+            let tcp_client_sk = Ed448SigningKey::from_seed([0x99u8; 57]);
 
-            let spawn_mock_dpw1 = |worker_seed: [u8; 32], poison: bool| {
-                let worker_sk = SigningKey::from_bytes(&worker_seed);
-                let worker_pk = worker_sk.verifying_key().to_bytes();
+            let spawn_mock_dpw1 = |worker_seed: [u8; 57], poison: bool| {
+                let worker_sk = Ed448SigningKey::from_seed(worker_seed);
+                let worker_pk = worker_sk.verifying_key().0;
                 let listener = TcpListener::bind("127.0.0.1:0").unwrap();
                 let addr = listener.local_addr().unwrap().to_string();
                 let iw_srv = iw.clone();
@@ -8301,7 +8742,7 @@ mod tests {
                     let (mut sock, _) = listener.accept().unwrap();
                     let mut srv_layer: Option<(u64, StreamServerLayer, [u8; 32])> = None;
                     let mut sessions: HashMap<u64, Vec<KskUpload>> = HashMap::new();
-                    let mut last_qauth: Option<SignedStreamQueryAuth> = None;
+                    let mut last_qauth: Option<WorkerQueryAuth> = None;
                     let mut seq = 0u64;
                     while let Ok((mtype, payload)) = dpw_read_frame(&mut sock) {
                         match mtype {
@@ -8349,7 +8790,7 @@ mod tests {
                                 sessions.insert(sid, ksks);
                             }
                             DPW_MSG_STREAM_QUERY_AUTH => {
-                                let qa = SignedStreamQueryAuth::from_bytes(&payload).unwrap();
+                                let qa = WorkerQueryAuth::from_bytes(&payload).unwrap();
                                 assert!(qa.verify());
                                 last_qauth = Some(qa);
                             }
@@ -8396,13 +8837,13 @@ mod tests {
                                     b_star_sha256,
                                     y_col_merkle_root: y_root_legacy,
                                     seq,
-                                    worker_pubkey: [0u8; 32],
-                                    signature: [0u8; 64],
+                                    worker_pubkey: [0u8; 57],
+                                    signature: [0u8; 114],
                                 };
                                 rc.sign_with_seed(&worker_seed);
 
                                 let qa = last_qauth.take().expect("QAUTH");
-                                let (signed_d58, _) = produce_signed_stream_receipt(
+                                let (signed_ed448, _) = produce_worker_ed448_stream_receipt(
                                     qa.channel,
                                     model_id,
                                     *layer_id as u32,
@@ -8422,7 +8863,7 @@ mod tests {
                                 out.extend_from_slice(&0.2f64.to_le_bytes());
                                 out.extend_from_slice(&bs_packed);
                                 out.extend_from_slice(&rc.to_bytes());
-                                out.extend_from_slice(&signed_d58.to_bytes());
+                                out.extend_from_slice(&signed_ed448.to_bytes());
                                 dpw_write_frame(&mut sock, DPW_MSG_OK, &out).unwrap();
                             }
                             _ => break,
@@ -8432,8 +8873,8 @@ mod tests {
                 (addr, worker_pk, handle)
             };
 
-            let (addr0, pk0, h0) = spawn_mock_dpw1([0xE1; 32], true);
-            let (addr1, pk1, h1) = spawn_mock_dpw1([0xE2; 32], false);
+            let (addr0, pk0, h0) = spawn_mock_dpw1([0xE1; 57], true);
+            let (addr1, pk1, h1) = spawn_mock_dpw1([0xE2; 57], false);
 
             let w0 = TcpDarkPouwStreamWorker::connect_pinned(
                 &addr0,
@@ -8455,7 +8896,7 @@ mod tests {
             let mut backend = GrieflessBonsaiBackend::new(
                 run_cfg.clone(),
                 mk_failover_cfg(),
-                client_sk.clone(),
+                tcp_client_sk,
                 vec![w0, w1],
                 slot,
             )
@@ -8477,9 +8918,27 @@ mod tests {
             assert_eq!(backend.outbox().len(), 1);
             let slash_ev = backend.outbox_mut().drain().pop().unwrap();
             assert_eq!(slash_ev.worker, pk0);
+            slash_ev.verify_admissibility(slot + 2, 16).unwrap();
             let commits = backend.commitments_for(&w).unwrap();
-            let bundle = slash_ev.package(&commits).unwrap();
-            assert_eq!((bundle.row, bundle.col), (1, 13));
+            let chal = slash_ev.challenger(&commits).unwrap();
+            assert_eq!(chal.locate_bad_cell(), Some((1, 13)));
+            let outcome = chal
+                .drive_worker_ed448_dispute58_court(
+                    &slash_ev.receipt,
+                    &slash_ev.auth,
+                    [0x77; 32],
+                    None,
+                    court_id,
+                    challenger,
+                    slot + 20,
+                    slot + 2,
+                    16,
+                    WorkerCourtStrategy::WithholdY,
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(outcome.verdict, Verdict::SlashWorker);
 
             drop(backend);
             h0.join().unwrap();
@@ -8757,9 +9216,8 @@ mod tests {
         };
         let params = cfg.stream_params();
         let q_bits = stream_q_bits();
-        let worker_seed = [0x61u8; 32];
-        let worker_sk = SigningKey::from_bytes(&worker_seed);
-        let worker_pk = worker_sk.verifying_key().to_bytes();
+        let worker_seed = [0x61u8; 57];
+        let worker_pk = Ed448SigningKey::from_seed(worker_seed).verifying_key().0;
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
@@ -8845,7 +9303,7 @@ mod tests {
                             y_col_merkle_root: y_col_merkle_root(rows, iw.n, rec.y()),
                             seq,
                             worker_pubkey: worker_pk,
-                            signature: [0u8; 64],
+                            signature: [0u8; 114],
                         };
                         rc.sign_with_seed(&worker_seed);
                         let mut out = Vec::new();
@@ -9053,10 +9511,10 @@ mod tests {
         let gguf_path = tmp_dir.join("synth_ptq1.gguf");
         std::fs::write(&gguf_path, &gguf).unwrap();
 
-        let seed1 = [0xA1u8; 32];
-        let seed2 = [0xB2u8; 32];
-        let pk1 = SigningKey::from_bytes(&seed1).verifying_key().to_bytes();
-        let pk2 = SigningKey::from_bytes(&seed2).verifying_key().to_bytes();
+        let seed1 = [0xA1u8; 57];
+        let seed2 = [0xB2u8; 57];
+        let pk1 = Ed448SigningKey::from_seed(seed1).verifying_key().0;
+        let pk2 = Ed448SigningKey::from_seed(seed2).verifying_key().0;
         let kf1 = tmp_dir.join("w1.key");
         let kf2 = tmp_dir.join("w2.key");
         let pf1 = tmp_dir.join("w1.port");
@@ -9118,14 +9576,15 @@ mod tests {
         let x1 = synth_f32_vec(2 * 256, -1.5, 1.5, &mut seed);
         let x2 = synth_f32_vec(2 * 256, -1.5, 1.5, &mut seed);
 
-        // Part 1: Direct TcpDarkPouwWorkerBackend with wavefront begin_step(2) + Dispute58 QAUTH
+        // Part 1: Direct TcpDarkPouwWorkerBackend with wavefront begin_step(2) + Ed448 QAUTH (291 B)
+        // + WorkerReceipt (315 B) + WorkerStreamReceipt (371 B) + MSG_RECEIPT_INFO (106 B)
         // speaking live to honest C++ worker #2.
         {
             let mut client =
                 TcpDarkPouwWorkerBackend::connect(&addr2, run_cfg.clone(), pk2).unwrap();
             client.set_io_timeout(Some(Duration::from_secs(30))).unwrap();
-            client.enable_dispute58_receipts(StreamDisputeConfig {
-                client_sk: SigningKey::from_bytes(&[0xC3; 32]),
+            client.enable_worker_ed448_receipts(WorkerEd448AuthConfig {
+                client_sk: Ed448SigningKey::from_seed([0xC3; 57]),
                 channel: [0x58; 32],
                 model_id: 77,
                 fee_per_query: 25,
@@ -9142,10 +9601,13 @@ mod tests {
             assert_eq!(client.stats().verified_receipts, 2);
             assert_eq!(client.stats().verified_stream_receipts, 2);
             assert_eq!(client.stats().rejected_sk_reads, 0);
+            assert!(client.last_receipt.unwrap().verify_strict());
+            let (r_pk, last_seq, cap, sz) = client.receipt_info().unwrap();
+            assert_eq!((r_pk, last_seq, cap, sz), (pk2, 2, 64, 2));
         }
 
-        // Part 2: GrieflessBonsaiBackend<TcpDarkPouwStreamWorker> across poisoned C++ worker #1
-        // (--inject-fault-call 1) + honest C++ worker #2: transparent failover + Dispute58 slash!
+        // Part 2: GrieflessBonsaiBackend<TcpDarkPouwStreamWorker, WorkerEd448Auth> across poisoned
+        // C++ worker #1 (--inject-fault-call 1) + honest C++ worker #2: transparent failover + slash!
         {
             let tw1 = TcpDarkPouwStreamWorker::connect_pinned(
                 &addr1,
@@ -9177,7 +9639,7 @@ mod tests {
             let mut backend = GrieflessBonsaiBackend::new(
                 run_cfg.clone(),
                 failover_cfg,
-                SigningKey::from_bytes(&[0xC4; 32]),
+                Ed448SigningKey::from_seed([0xC4; 57]),
                 vec![tw1, tw2],
                 20_000,
             )
@@ -9200,17 +9662,20 @@ mod tests {
             assert_eq!(backend.outbox().len(), 1, "poisoned C++ worker #1 must be convicted");
             let ev = backend.outbox_mut().drain().pop().unwrap();
             assert_eq!(ev.worker, pk1);
+            ev.verify_admissibility(20_002, 32)
+                .expect("live C++ Ed448WorkerStreamReceipt admissibility");
 
             let commits = backend.commitments_for(&w1).unwrap();
-            let bundle = ev.package(&commits).expect("package Dispute58Bundle from live C++ receipt");
-            assert_eq!(bundle.open.receipt.worker, pk1);
-            let pending = backend.slash_evidence_to_pending(&ev, None);
+            let pending = backend.slash_evidence_to_worker_ed448_pending(&ev, None);
+            pending.verify_admissibility(20_002, 32).unwrap();
             let chal = ev.challenger(&commits).expect("build Dispute58 challenger");
             let outcome = chal
-                .drive_dispute58_court(
-                    &pending,
+                .drive_worker_ed448_dispute58_court(
+                    &pending.receipt,
+                    &pending.auth,
+                    [0x77; 32],
+                    None,
                     Address::new_from_array([0x77; 32]),
-                    Address::new_from_array([0x58; 32]),
                     Address::new_from_array([0xC4; 32]),
                     20_020,
                     20_002,
@@ -9219,14 +9684,14 @@ mod tests {
                     None,
                     None,
                 )
-                .expect("adjudicate live C++ fault on Dispute58 court");
+                .expect("adjudicate live C++ Ed448 fault on Dispute58 court");
             assert_eq!(
                 outcome.verdict,
                 crate::stream_dispute::Verdict::SlashWorker,
                 "expected SlashWorker verdict, got {outcome:?}"
             );
             println!(
-                "LIVE C++ E2E PASS: wavefront QAUTH+SignedStreamReceipt verified, failover=0 aborts, sk_reads_on_tamper=0, Dispute58 verdict={:?} ({:?})",
+                "LIVE C++ ED448 E2E PASS: wavefront QAUTH(291B)+WorkerReceipt(315B)+WorkerStreamReceipt(371B)+RECEIPT_INFO(106B) verified, failover=0 aborts, sk_reads_on_tamper=0, Dispute58 verdict={:?} ({:?})",
                 outcome.verdict, outcome.fault_kind
             );
         }
