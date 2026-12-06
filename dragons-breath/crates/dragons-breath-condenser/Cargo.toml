@@ -24,7 +24,7 @@ dsig-field = { workspace = true, features = ["std"] }
 dsig-hypergraph = { workspace = true }
 aes = { workspace = true }
 sha2 = "0.10"
-ed25519-dalek = { version = "2", default-features = false, features = ["alloc"] }
+dregg-id = { path = "../../../identity/crates/dregg-id", default-features = false, features = ["alloc"] }
 tee-verify-core = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -34,7 +34,7 @@ dark-pouw = { workspace = true }
 dregg-onion = { workspace = true }
 getrandom = "0.2"
 rayon = { workspace = true }
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+dregg-id = { path = "../../../identity/crates/dregg-id" }
 chacha20poly1305 = "0.10"
 
 [dev-dependencies]

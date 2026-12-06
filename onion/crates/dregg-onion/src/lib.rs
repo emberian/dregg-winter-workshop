@@ -4,7 +4,7 @@
 //!
 //! Three protocol layers compose into a zero-flow-RAM, active-tagging-immune transport plane:
 //!
-//! - [`hornet`] (**`DRGHOR01`**): 1-RTT cofactor-free Ristretto255 Sphinx 3-hop setup issuing
+//! - [`hornet`] (**`DRGHOR02`**): 1-RTT cofactor-free Decaf448 (`dregg-id`) Sphinx 3-hop setup issuing
 //!   `92 B` `ChaCha20-Poly1305(SV_i)` forwarding segments (`0 B` per-flow relay RAM; relays retain
 //!   only rotating `SV_e, SV_{e-1}` = `64 B`), `336 B` `AHDR_fwd` with backward-precomputed RFC 8439
 //!   Poly1305 active-tagging immunity, chained unlinkable IVs, per-tick `slot_token_id` dedup, and

@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 use super::*;
 
-use curve25519_dalek::constants::RISTRETTO_BASEPOINT_POINT;
-use curve25519_dalek::scalar::Scalar;
-use curve25519_dalek::traits::Identity;
+use dregg_id::decaf448::{Decaf448Point, Decaf448Scalar};
 use rand::seq::index::sample;
 
 use crate::hornet::{
@@ -329,13 +327,13 @@ fn from_circuits_enforces_shared_nonzero_worker_key_and_derives_stripe_key() {
         Some(CodedError::ZeroWorkerKey)
     );
 
-    // Ristretto255 DH establishes an identical end-to-end client<->worker key and rejects identity.
-    let c_sk = Scalar::random(&mut OsRng);
-    let w_sk = Scalar::random(&mut OsRng);
-    let c_pk = c_sk * RISTRETTO_BASEPOINT_POINT;
-    let w_pk = w_sk * RISTRETTO_BASEPOINT_POINT;
+    // Decaf448 DH establishes an identical end-to-end client<->worker key and rejects identity.
+    let c_sk = Decaf448Scalar::random(&mut OsRng);
+    let w_sk = Decaf448Scalar::random(&mut OsRng);
+    let c_pk = Decaf448Point::mul_base(&c_sk);
+    let w_pk = Decaf448Point::mul_base(&w_sk);
     assert_eq!(
-        derive_worker_session_key_dh(&c_sk, &curve25519_dalek::ristretto::RistrettoPoint::identity(), WORKER_ID),
+        derive_worker_session_key_dh(&c_sk, &Decaf448Point::IDENTITY, WORKER_ID),
         Err(HornetError::InvalidAlphaPoint)
     );
     let client_wk = derive_worker_session_key_dh(&c_sk, &w_pk, WORKER_ID).unwrap();
@@ -365,10 +363,10 @@ fn in_band_surbs_round_trip_survives_independent_fwd_and_bwd_faults() {
     let params = CodeParams::new(k, m).unwrap();
 
     // End-to-end client<->worker key agreement (invisible to all 3n relays).
-    let c_sk = Scalar::random(&mut OsRng);
-    let w_sk = Scalar::random(&mut OsRng);
-    let client_wk = derive_worker_session_key_dh(&c_sk, &(w_sk * RISTRETTO_BASEPOINT_POINT), WORKER_ID).unwrap();
-    let worker_wk = derive_worker_session_key_dh(&w_sk, &(c_sk * RISTRETTO_BASEPOINT_POINT), WORKER_ID).unwrap();
+    let c_sk = Decaf448Scalar::random(&mut OsRng);
+    let w_sk = Decaf448Scalar::random(&mut OsRng);
+    let client_wk = derive_worker_session_key_dh(&c_sk, &Decaf448Point::mul_base(&w_sk), WORKER_ID).unwrap();
+    let worker_wk = derive_worker_session_key_dh(&w_sk, &Decaf448Point::mul_base(&c_sk), WORKER_ID).unwrap();
     let worker_stripe_key = derive_stripe_key(&worker_wk);
 
     let mut relays = Vec::with_capacity(params.n());

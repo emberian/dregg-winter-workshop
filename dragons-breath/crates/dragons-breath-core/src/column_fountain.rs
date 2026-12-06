@@ -22,7 +22,11 @@ use crate::field::{batch_finv, dot, fadd, finv, fmul, fpow, fsub, le_blocks, lin
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use dregg_id::ed448::{
+    Ed448Signature, Ed448SigningKey, Ed448VerifyingKey, PUBLIC_KEY_LEN, SIGNATURE_LEN,
+};
+use dregg_id::node::OperatorId;
+use dregg_id::slash::{verify_signed_statement, FraudKind, FraudProofEnvelope, FraudStatement};
 use sha3::digest::{ExtendableOutput, Update, XofReader};
 use sha3::Shake256;
 use zeroize::Zeroize;
@@ -1215,9 +1219,10 @@ pub fn strip_digest(strip: &Mat) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
-/// An answer matrix signed by the worker that produced it. The signature covers the task, a
-/// caller-chosen 32-byte query context, the 32-byte [`strip_digest`] of the strip evaluated,
-/// the shape, and the values.
+/// An answer matrix signed by the worker that produced it with strict RFC 8032 Ed448 under
+/// context `DRGSLSH1`. The canonical [`FraudStatement`] binds `(FraudKind::CorruptDropletStrip,
+/// epoch, session_id, task, OperatorId::derive(&signer_pk, &pq_root), payload_digest)`, where
+/// `payload_digest` covers the task, query context, [`strip_digest`], shape, and M31 values.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedResponse {
     pub task: u32,
@@ -1226,7 +1231,11 @@ pub struct SignedResponse {
     pub rows: u32,
     pub cols: u32,
     pub values: Vec<u32>,
-    pub signature: [u8; 64],
+    pub signature: [u8; SIGNATURE_LEN],
+    pub signer_pk: Ed448VerifyingKey,
+    pub epoch: u64,
+    pub session_id: [u8; 32],
+    pub pq_root: [u8; 32],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1244,13 +1253,31 @@ pub enum CertError {
 }
 
 impl SignedResponse {
+    /// Sign a strip answer under canonical `DRGSLSH1` context with default `(epoch = 0,
+    /// session_id = context, pq_root = [0u8; 32])`.
     pub fn sign(
         task: u32,
         context: [u8; 32],
         strip_digest: [u8; 32],
         response: &Mat,
-        key: &SigningKey,
+        key: &Ed448SigningKey,
     ) -> SignedResponse {
+        Self::sign_for_epoch(task, context, strip_digest, response, 0, context, [0u8; 32], key)
+    }
+
+    /// Sign a strip answer binding explicit `(epoch, session_id, pq_root)` into the canonical
+    /// `DRGSLSH1` [`FraudStatement`] (`FraudKind::CorruptDropletStrip`).
+    pub fn sign_for_epoch(
+        task: u32,
+        context: [u8; 32],
+        strip_digest: [u8; 32],
+        response: &Mat,
+        epoch: u64,
+        session_id: [u8; 32],
+        pq_root: [u8; 32],
+        key: &Ed448SigningKey,
+    ) -> SignedResponse {
+        let signer_pk = key.verifying_key();
         let mut out = SignedResponse {
             task,
             context,
@@ -1258,29 +1285,59 @@ impl SignedResponse {
             rows: response.r as u32,
             cols: response.c as u32,
             values: response.d.clone(),
-            signature: [0; 64],
+            signature: [0u8; SIGNATURE_LEN],
+            signer_pk,
+            epoch,
+            session_id,
+            pq_root,
         };
-        out.signature = key.sign(&out.message()).to_bytes();
+        let stmt = out.fraud_statement(epoch, session_id, &signer_pk, pq_root);
+        out.signature = stmt.sign(key).to_bytes();
         out
     }
 
-    fn message(&self) -> Vec<u8> {
-        let mut m = Vec::with_capacity(96 + 4 * self.values.len());
-        m.extend_from_slice(b"dragons-breath/column-fountain/response/v2");
-        m.extend_from_slice(&self.task.to_le_bytes());
-        m.extend_from_slice(&self.context);
-        m.extend_from_slice(&self.strip_digest);
-        m.extend_from_slice(&self.rows.to_le_bytes());
-        m.extend_from_slice(&self.cols.to_le_bytes());
+    /// Domain-separated `BLAKE3` digest of the signed response payload.
+    pub fn payload_digest(&self) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        h.update(b"dragons-breath/column-fountain/response/v3");
+        h.update(&self.task.to_le_bytes());
+        h.update(&self.context);
+        h.update(&self.strip_digest);
+        h.update(&self.rows.to_le_bytes());
+        h.update(&self.cols.to_le_bytes());
         le_blocks(&self.values, |b| {
-            m.extend_from_slice(b);
+            h.update(b);
         });
-        m
+        *h.finalize().as_bytes()
     }
 
-    pub fn verify(&self, key: &VerifyingKey) -> Result<(), CertError> {
-        let sig = Signature::from_slice(&self.signature).map_err(|_| CertError::Signature)?;
-        key.verify_strict(&self.message(), &sig).map_err(|_| CertError::Signature)
+    /// Build the canonical `DRGSLSH1` [`FraudStatement`] (`FraudKind::CorruptDropletStrip`) for
+    /// this response.
+    pub fn fraud_statement(
+        &self,
+        epoch: u64,
+        session_id: [u8; 32],
+        accused_pk: &Ed448VerifyingKey,
+        pq_root: [u8; 32],
+    ) -> FraudStatement {
+        FraudStatement {
+            kind: FraudKind::CorruptDropletStrip,
+            epoch,
+            session_id,
+            round_or_step: self.task as u64,
+            accused_operator: OperatorId::derive(accused_pk, &pq_root),
+            payload_digest: self.payload_digest(),
+        }
+    }
+
+    /// Strictly verify the Ed448 `DRGSLSH1` signature against `key`.
+    pub fn verify(&self, key: &Ed448VerifyingKey) -> Result<(), CertError> {
+        if self.signer_pk != *key {
+            return Err(CertError::Signature);
+        }
+        let sig = Ed448Signature::from_bytes(self.signature);
+        let stmt = self.fraud_statement(self.epoch, self.session_id, key, self.pq_root);
+        verify_signed_statement(key, &stmt, &sig).map_err(|_| CertError::Signature)
     }
 
     pub fn to_mat(&self) -> Mat {
@@ -1289,7 +1346,7 @@ impl SignedResponse {
 
     /// Wire size in bytes.
     pub fn bytes(&self) -> usize {
-        4 + 32 + 32 + 4 + 4 + 4 * self.values.len() + 64
+        4 + 32 + 32 + 4 + 4 + 4 * self.values.len() + SIGNATURE_LEN + PUBLIC_KEY_LEN + 8 + 32 + 32
     }
 }
 
@@ -1356,7 +1413,7 @@ impl SlashCert {
         }
     }
 
-    pub fn verify(&self, workers: &BTreeMap<u32, VerifyingKey>) -> Result<(), CertError> {
+    pub fn verify(&self, workers: &BTreeMap<u32, Ed448VerifyingKey>) -> Result<(), CertError> {
         let (b, e) = (self.strips as usize, self.max_errors as usize);
         if self.responses.len() < b + 2 * e || self.responses.is_empty() {
             return Err(CertError::Shape);
@@ -1398,7 +1455,7 @@ impl SlashCert {
         id: u64,
         query: &Mat,
         strip: &Mat,
-        workers: &BTreeMap<u32, VerifyingKey>,
+        workers: &BTreeMap<u32, Ed448VerifyingKey>,
     ) -> Result<(), CertError> {
         let expected_ctx = query_context(id, query);
         if self.context != expected_ctx {
@@ -1439,6 +1496,48 @@ impl SlashCert {
             Ok(())
         } else {
             Err(CertError::NotBlamed)
+        }
+    }
+
+    /// Convert this droplet [`SlashCert`] into a canonical `DRGSLSH1` [`FraudProofEnvelope`]
+    /// (`FraudKind::CorruptDropletStrip`) verifiable on-chain via `dregg-id`.
+    pub fn to_fraud_envelope(
+        &self,
+        epoch: u64,
+        session_id: [u8; 32],
+        pq_root: [u8; 32],
+    ) -> FraudProofEnvelope {
+        let resp = self
+            .responses
+            .iter()
+            .find(|r| r.task == self.accused_task)
+            .expect("SlashCert must contain a SignedResponse for accused_task");
+        let accused_pk = resp.signer_pk;
+        let stmt_a = resp.fraud_statement(epoch, session_id, &accused_pk, pq_root);
+        let sig_a = Ed448Signature::from_bytes(resp.signature);
+
+        let mut aux_evidence =
+            Vec::with_capacity(8 + 4 + 4 + 32 + 8 + 4 + 32 + 8 + 4 * resp.values.len());
+        aux_evidence.extend_from_slice(b"DRGDRPL1");
+        aux_evidence.extend_from_slice(&self.strips.to_le_bytes());
+        aux_evidence.extend_from_slice(&self.max_errors.to_le_bytes());
+        aux_evidence.extend_from_slice(&self.context);
+        aux_evidence.extend_from_slice(&self.column.to_le_bytes());
+        aux_evidence.extend_from_slice(&self.accused_task.to_le_bytes());
+        aux_evidence.extend_from_slice(&resp.strip_digest);
+        aux_evidence.extend_from_slice(&resp.rows.to_le_bytes());
+        aux_evidence.extend_from_slice(&resp.cols.to_le_bytes());
+        le_blocks(&resp.values, |b| {
+            aux_evidence.extend_from_slice(b);
+        });
+
+        FraudProofEnvelope {
+            accused_pk,
+            pq_root,
+            stmt_a,
+            sig_a,
+            equivocation_b: None,
+            aux_evidence,
         }
     }
 

@@ -1,19 +1,20 @@
-//! One strip worker. Holds only the coded strips a client loads into it, answers `q C_task` and signs
-//! every answer.
+//! One strip worker. Holds only the coded strips a client loads into it, answers `q C_task`,
+//! authenticates transport over `DRGNET01` (`X448 + ML-KEM-768 + Ed448`), and signs every answer
+//! with its static Ed448 key under `DRGSLSH1`.
 //!
 //! ```text
 //! dragon_worker --task N [--listen ADDR] [--key-seed S] [--drop-prob P] [--corrupt-prob P]
 //!               [--delay-ms MS] [--exit-on-stdin-eof]
 //! ```
-//! Prints `LISTENING <addr> <hex-verifying-key>` on stdout once bound. The fault flags make the
-//! worker stay silent, sign corrupted answers or answer late, for adversarial tests.
+//! Prints `LISTENING <addr> <114-hex-ed448-verifying-key>` on stdout once bound. The fault flags
+//! make the worker stay silent, sign corrupted answers or answer late, for adversarial tests.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::time::Duration;
 
 use dragons_breath_condenser::net_pool::{encode_verifying_key_hex, serve, WorkerConfig};
-use ed25519_dalek::SigningKey;
+use dregg_id::ed448::{Ed448SigningKey, SECRET_KEY_LEN};
 
 fn run() -> Result<(), String> {
     let (mut task, mut listen) = (None, "127.0.0.1:0".to_string());
@@ -39,21 +40,23 @@ fn run() -> Result<(), String> {
         }
     }
     let task = task.ok_or("--task is required")?;
-    let mut key_bytes = [0u8; 32];
-    match seed {
+    let key = match seed {
         Some(s) => {
-            key_bytes[..8].copy_from_slice(&s.to_le_bytes());
-            key_bytes[8..12].copy_from_slice(&task.to_le_bytes());
+            let mut h = blake3::Hasher::new();
+            h.update(b"dragon-worker/ed448-seed/v1");
+            h.update(&s.to_le_bytes());
+            h.update(&task.to_le_bytes());
+            let mut key_bytes = [0u8; SECRET_KEY_LEN];
+            h.finalize_xof().fill(&mut key_bytes);
+            Ed448SigningKey::from_seed(key_bytes)
         }
-        None => getrandom::getrandom(&mut key_bytes).map_err(|e| e.to_string())?,
-    }
-    let cfg = WorkerConfig {
-        task,
-        key: SigningKey::from_bytes(&key_bytes),
-        drop_prob,
-        corrupt_prob,
-        delay: Duration::from_millis(delay_ms),
+        None => Ed448SigningKey::generate(),
     };
+    let mut cfg = WorkerConfig::new(task, key);
+    cfg.drop_prob = drop_prob;
+    cfg.corrupt_prob = corrupt_prob;
+    cfg.delay = Duration::from_millis(delay_ms);
+
     let listener = TcpListener::bind(&listen).map_err(|e| format!("bind {listen}: {e}"))?;
     let vk_hex = encode_verifying_key_hex(&cfg.key.verifying_key());
     println!("LISTENING {} {}", listener.local_addr().map_err(|e| e.to_string())?, vk_hex);

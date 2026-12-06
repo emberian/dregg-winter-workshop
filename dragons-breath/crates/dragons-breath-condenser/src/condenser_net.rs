@@ -4,7 +4,7 @@
 //!
 //! ## Roles
 //! * **Shards** (`dragon_condenser_shard`, indices 0 = AMD SEV-SNP, 1 = Intel TDX, 2 = AWS Nitro). Each
-//!   generates an ephemeral X25519 key per session, presents vendor evidence bound to it, verifies the whole
+//!   generates an ephemeral `X448` + `Ed448` session identity bound into TEE `report_data`, presents vendor evidence, verifies the whole
 //!   [`TriadPolicy`] triad itself, and links to its two peers over channels only the attested key holders can
 //!   use. Pairwise `dark-3pc-core` seeds are negotiated exclusively inside each pairwise attested channel so
 //!   no third shard ever observes a pair's seed, while the joint public-coin seed comes from a commit-reveal
@@ -53,11 +53,13 @@ use crate::program::{IMat, NodeId, Op, TensorProgram, FRAC, RANGE};
 #[cfg(any(test, feature = "insecure-synthetic-pki"))]
 use crate::tee_triad::{report_data_binding, sha384, TrustAnchors, VerifyPolicy, VerifyTime};
 use crate::tee_triad::{EnclaveOffer, Evidence, NonceLedger, QuoteEnvelope, TriadPolicy, TriadSeed, Vendor};
+use dregg_id::node::{NodeDescriptor, OperatorId, TeeVendorTag};
+use dregg_id::transport::ClientVerifyPolicy;
+
 use crate::wire::{self, os_random, Channel, Keypair, Reader, Writer};
 
 const HELLO: u8 = 1;
 const OFFER: u8 = 2;
-const CLIENT_KEY: u8 = 3;
 const PEER: u8 = 4;
 const SETUP: u8 = 10;
 const DROPLETS: u8 = 11;
@@ -237,6 +239,37 @@ pub fn vendor_index(v: Vendor) -> usize {
         Vendor::IntelTdx => 1,
         Vendor::AwsNitro => 2,
     }
+}
+
+fn tee_vendor_tag(v: Vendor) -> TeeVendorTag {
+    match v {
+        Vendor::AmdSevSnp => TeeVendorTag::AmdSevSnp,
+        Vendor::IntelTdx => TeeVendorTag::IntelTdx,
+        Vendor::AwsNitro => TeeVendorTag::AwsNitro,
+    }
+}
+
+fn evidence_quote_digest(ev: &Evidence) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"DRAGONSBREATH/CONDENSER/QUOTE/v1");
+    match ev {
+        Evidence::SevSnp { report, vcek, ask, ark } => {
+            h.update(&[0]);
+            h.update(report);
+            h.update(vcek);
+            h.update(ask);
+            h.update(ark);
+        }
+        Evidence::Tdx(b) => {
+            h.update(&[1]);
+            h.update(b);
+        }
+        Evidence::Nitro(b) => {
+            h.update(&[2]);
+            h.update(b);
+        }
+    }
+    *h.finalize().as_bytes()
 }
 
 fn put_offer(w: &mut Writer, o: &EnclaveOffer) {
@@ -664,7 +697,7 @@ fn read_unix_framed(r: &mut UnixStream) -> io::Result<Option<Vec<u8>>> {
 }
 
 /// Build a `dark_3pc_core::Mesh` backed by local anonymous `AF_UNIX` streams bridged onto the
-/// attested X25519 + ChaCha20-Poly1305 peer TCP [`Channel`]s.
+/// attested `DRGNET01` (`X448 + ML-KEM-768 + Ed448 + ChaCha20-Poly1305`) peer TCP [`Channel`]s.
 fn start_mesh_over_channels(
     me: usize,
     peers: Vec<(usize, Channel)>,
@@ -728,7 +761,7 @@ fn start_mesh_over_channels(
         let mut uwrite = usock.try_clone()?;
         unix_controls.push(usock);
         tcp_controls.push(ch.tx.try_clone_stream()?);
-        let Channel { mut tx, mut rx } = ch;
+        let Channel { mut tx, mut rx, .. } = ch;
 
         let ab_tx = aborted.clone();
         let tamper_this_link = corrupt_frame.filter(|_| idx == 0);
@@ -1214,16 +1247,30 @@ impl<A: Attestor> Shard<A> {
         let hello = wire::read_frame(&mut stream)?;
         let mut r = expect_tag(&hello, HELLO)?;
         let nonce: [u8; 32] = r.array()?;
-        let keys = Keypair::generate();
+        let keys = Keypair::generate_for_session(&nonce);
         let offer = self.attestor.offer(&nonce, keys.public);
+        let self_measurement = self
+            .attestor
+            .policy(nonce)
+            .verify_offer(&offer)
+            .map(|e| e.measurement_sha384)
+            .unwrap_or([0u8; 48]);
+        let descriptor = keys.sign_enclave_descriptor(
+            tee_vendor_tag(self.attestor.vendor()),
+            self_measurement,
+            evidence_quote_digest(&offer.evidence),
+        );
         let mut m = Writer::tagged(OFFER);
         put_offer(&mut m, &offer);
         wire::write_frame(&mut stream, &m.0)?;
-        let ck = wire::read_frame(&mut stream)?;
-        let client_pk: [u8; 32] = expect_tag(&ck, CLIENT_KEY)?.array()?;
-        let mut client = keys.channel(stream, &client_pk, &nonce)?;
+        let mut client = keys.accept_enclave_channel(
+            stream,
+            &descriptor,
+            ClientVerifyPolicy::ServerAuthOnly,
+            None,
+        )?;
         let setup = client.recv()?;
-        match self.session(me, nonce, &keys, client, &setup, transcript) {
+        match self.session(me, nonce, &keys, &descriptor, client, &setup, transcript) {
             Ok(()) => Ok(()),
             Err((e, client)) => {
                 if let Some(mut c) = client {
@@ -1242,11 +1289,12 @@ impl<A: Attestor> Shard<A> {
         me: usize,
         nonce: [u8; 32],
         keys: &Keypair,
+        descriptor: &NodeDescriptor,
         client: Channel,
         setup: &[u8],
         transcript: Option<File>,
     ) -> Result<(), (NetError, Option<Channel>)> {
-        let joined = match self.join(me, nonce, keys, setup, transcript) {
+        let joined = match self.join(me, nonce, keys, descriptor, setup, transcript) {
             Ok(j) => j,
             Err(e) => return Err((e, Some(client))),
         };
@@ -1341,6 +1389,7 @@ impl<A: Attestor> Shard<A> {
         me: usize,
         nonce: [u8; 32],
         keys: &Keypair,
+        descriptor: &NodeDescriptor,
         setup: &[u8],
         transcript: Option<File>,
     ) -> Result<Joined, NetError> {
@@ -1367,7 +1416,13 @@ impl<A: Attestor> Shard<A> {
             m.u8(me as u8);
             m.raw(&nonce);
             wire::write_frame(&mut s, &m.0)?;
-            peers.push((j, keys.channel(s, &env.shard_pubkey, &nonce)?));
+            let ch = wire::connect_enclave_channel(
+                s,
+                OperatorId(env.shard_pubkey),
+                &nonce,
+                Some(keys.client_auth(descriptor)),
+            )?;
+            peers.push((j, ch));
         }
         for _ in me + 1..3 {
             let mut s = wire::accept(&self.listener)?;
@@ -1377,7 +1432,16 @@ impl<A: Attestor> Shard<A> {
             if j <= me || j >= 3 || p.array::<32>()? != nonce || peers.iter().any(|q| q.0 == j) {
                 return proto("unexpected peer");
             }
-            peers.push((j, keys.channel(s, &envelopes[j].shard_pubkey, &nonce)?));
+            let ch = keys.accept_enclave_channel(
+                s,
+                descriptor,
+                ClientVerifyPolicy::PinnedClient {
+                    operator_id: OperatorId(envelopes[j].shard_pubkey),
+                    ed448_pk: None,
+                },
+                Some(&nonce),
+            )?;
+            peers.push((j, ch));
         }
         peers.sort_by_key(|p| p.0);
 
@@ -1575,12 +1639,9 @@ pub fn run_session(
     }
 
     let mut links = Vec::new();
-    for (i, mut s) in streams.into_iter().enumerate() {
-        let keys = Keypair::generate();
-        let mut m = Writer::tagged(CLIENT_KEY);
-        m.raw(&keys.public);
-        wire::write_frame(&mut s, &m.0)?;
-        let mut ch = keys.channel(s, &envelopes[i].shard_pubkey, &nonce)?;
+    for (i, s) in streams.into_iter().enumerate() {
+        let mut ch =
+            wire::connect_enclave_channel(s, OperatorId(envelopes[i].shard_pubkey), &nonce, None)?;
         let mut m = Writer::tagged(SETUP);
         m.u8(i as u8);
         shards.iter().for_each(|a| m.bytes(a.to_string().as_bytes()));

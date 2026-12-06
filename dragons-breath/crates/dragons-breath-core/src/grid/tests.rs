@@ -3,7 +3,7 @@ extern crate std;
 use super::*;
 use crate::column_fountain::CertError;
 use crate::field::{fadd, matmul, Xof};
-use ed25519_dalek::SigningKey;
+use dregg_id::ed448::{Ed448SigningKey, Ed448VerifyingKey, SECRET_KEY_LEN};
 use std::eprintln;
 use std::time::{Duration, Instant};
 
@@ -53,7 +53,7 @@ impl RowCode for ClearRows {
 struct Fleet {
     strips: Vec<Mat>,
     strip_digests: Vec<[u8; 32]>,
-    keys: Vec<SigningKey>,
+    keys: Vec<Ed448SigningKey>,
     byzantine: BTreeSet<u32>,
     straggle_permille: u64,
     stragglers: BTreeMap<[u8; 32], BTreeSet<u32>>,
@@ -62,14 +62,14 @@ struct Fleet {
 }
 
 impl Fleet {
-    fn new(w: &Mat, fountain: &ColumnFountain, n: usize, straggle_permille: u64, byz: &[u32]) -> (Fleet, BTreeMap<u32, VerifyingKey>) {
+    fn new(w: &Mat, fountain: &ColumnFountain, n: usize, straggle_permille: u64, byz: &[u32]) -> (Fleet, BTreeMap<u32, Ed448VerifyingKey>) {
         let strips: Vec<Mat> = (0..n as u32).map(|t| fountain.strip_for(w, t)).collect();
         let strip_digests: Vec<[u8; 32]> = strips.iter().map(strip_digest).collect();
-        let keys: Vec<SigningKey> = (0..n)
+        let keys: Vec<Ed448SigningKey> = (0..n)
             .map(|i| {
-                let mut seed = [0x42u8; 32];
+                let mut seed = [0x42u8; SECRET_KEY_LEN];
                 seed[..8].copy_from_slice(&(i as u64).to_le_bytes());
-                SigningKey::from_bytes(&seed)
+                Ed448SigningKey::from_seed(seed)
             })
             .collect();
         let workers = keys.iter().enumerate().map(|(i, k)| (i as u32, k.verifying_key())).collect();
@@ -127,7 +127,7 @@ struct Run {
     encode: Duration,
     total: Duration,
     device: Duration,
-    workers: BTreeMap<u32, VerifyingKey>,
+    workers: BTreeMap<u32, Ed448VerifyingKey>,
 }
 
 #[allow(clippy::too_many_arguments)]

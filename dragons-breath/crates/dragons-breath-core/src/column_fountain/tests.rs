@@ -109,13 +109,13 @@ fn over_radius_miscorrection_blames_honest_workers() {
     }
 }
 
-fn keys(n: usize) -> (Vec<SigningKey>, BTreeMap<u32, VerifyingKey>) {
-    let sks: Vec<SigningKey> = (0..n)
+fn keys(n: usize) -> (Vec<Ed448SigningKey>, BTreeMap<u32, Ed448VerifyingKey>) {
+    let sks: Vec<Ed448SigningKey> = (0..n)
         .map(|i| {
-            let mut seed = [0u8; 32];
+            let mut seed = [0u8; dregg_id::ed448::SECRET_KEY_LEN];
             seed[..8].copy_from_slice(&(i as u64).to_le_bytes());
             seed[31] = 0x7a;
-            SigningKey::from_bytes(&seed)
+            Ed448SigningKey::from_seed(seed)
         })
         .collect();
     let vks = sks.iter().enumerate().map(|(i, k)| (i as u32, k.verifying_key())).collect();
@@ -763,4 +763,70 @@ fn inner_k_decode_rejects_wrong_column_width_and_non_canonical_values() {
     non_canon[0].d[0] = P;
     let refs2: Vec<&Mat> = non_canon.iter().collect();
     assert_eq!(ik.decode(&tasks, &refs2, 0), Err(FountainError::Shape));
+}
+
+
+#[test]
+fn slash_cert_to_fraud_envelope_verifies_on_chain_and_rejects_mismatches() {
+    use dregg_id::slash::{verify_accused_signed_statement, FraudKind, FraudProofEnvelope};
+
+    let mut x = Xof::new(&[b"cf/fraud-envelope"]);
+    let f = ColumnFountain::new(8, 12, 3).unwrap();
+    let w = Mat::rand(8, 12, &mut x);
+    let q = Mat::rand(2, 8, &mut x);
+    let ctx = query_context(99, &q);
+    let epoch = 42u64;
+    let session_id = [0xABu8; 32];
+    let pq_root = [0xCDu8; 32];
+    let (sks, vks) = keys(5);
+
+    let mut signed = Vec::new();
+    for t in 0..5u32 {
+        let strip = f.strip_for(&w, t);
+        let mut ans = ColumnFountain::respond(&strip, &q);
+        if t == 3 {
+            ans.d[1] = fadd(ans.d[1], 7);
+        }
+        signed.push(SignedResponse::sign_for_epoch(
+            t,
+            ctx,
+            strip_digest(&strip),
+            &ans,
+            epoch,
+            session_id,
+            pq_root,
+            &sks[t as usize],
+        ));
+    }
+
+    let cert = SlashCert::new(3, 1, ctx, 1, 3, signed);
+    cert.verify(&vks).unwrap();
+    cert.verify_against_strip(99, &q, &f.strip_for(&w, 3), &vks).unwrap();
+
+    let env = cert.to_fraud_envelope(epoch, session_id, pq_root);
+    assert_eq!(env.stmt_a.kind, FraudKind::CorruptDropletStrip);
+    assert_eq!(env.stmt_a.epoch, epoch);
+    assert_eq!(env.stmt_a.session_id, session_id);
+    assert_eq!(env.stmt_a.round_or_step, 3);
+    assert_eq!(env.accused_pk, vks[&3]);
+    assert!(env.equivocation_b.is_none());
+    env.verify().expect("DRGSLSH1 FraudProofEnvelope must verify");
+    verify_accused_signed_statement(&env.accused_pk, &env.pq_root, &env.stmt_a, &env.sig_a)
+        .expect("zero-alloc on-chain verifier must accept DRGSLSH1 statement");
+
+    // Canonical wire round-trip
+    let wire = env.to_bytes();
+    let rt = FraudProofEnvelope::from_bytes(&wire).unwrap();
+    assert_eq!(rt, env);
+    rt.verify().unwrap();
+
+    // Wrong epoch / session_id / pq_root MUST fail closed
+    assert!(cert.to_fraud_envelope(epoch + 1, session_id, pq_root).verify().is_err());
+    assert!(cert.to_fraud_envelope(epoch, [0x11u8; 32], pq_root).verify().is_err());
+    assert!(cert.to_fraud_envelope(epoch, session_id, [0x22u8; 32]).verify().is_err());
+
+    // Tampered signature MUST fail closed
+    let mut bad_env = env.clone();
+    bad_env.sig_a.0[0] ^= 0x01;
+    assert!(bad_env.verify().is_err());
 }
