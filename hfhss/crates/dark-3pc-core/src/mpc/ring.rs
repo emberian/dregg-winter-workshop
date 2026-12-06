@@ -1120,18 +1120,16 @@ pub mod linear {
                 }
             }
         }
-        /// Row `j`'s `k` codes into `out`.
+        /// Row `j`'s `k` codes into `out` (as `i8`, or widened, e.g. to the `i32` lanes of the ternary GEMM).
         #[inline]
-        pub fn row(&self, j: usize, k: usize, out: &mut [i8]) {
+        pub fn row<T: From<i8>>(&self, j: usize, k: usize, out: &mut [T]) {
             match self {
-                Codes::I8(c) => out.copy_from_slice(&c[j * k..(j + 1) * k]),
-                Codes::Packed(w) => {
-                    for (i, &word) in w[j * k / 16..(j + 1) * k / 16].iter().enumerate() {
-                        for l in 0..16 {
-                            out[16 * i + l] = ((word >> (2 * l)) & 3) as i8 - 1;
-                        }
+                Codes::I8(c) => {
+                    for (o, &v) in out.iter_mut().zip(&c[j * k..(j + 1) * k]) {
+                        *o = T::from(v);
                     }
                 }
+                Codes::Packed(w) => unpack_packed_row(w, j, k, out),
             }
         }
     }
@@ -1219,91 +1217,23 @@ pub mod linear {
         x.chunks_exact(group).map(|c| c.iter().fold(0, |s, &v| F::add(s, v))).collect()
     }
 
-    /// Single-unpack 2-stream ternary GEMM over `Fp61`: unpacks each row of `codes` ONCE across `(x.v, x.m)` and
-    /// accumulates using three 21-bit `i32` limbs per 61-bit element (`|sum_{c<128} code * limb| <= 2^28 < i32::MAX`).
+    /// Single-unpack 2-stream ternary GEMM over `Fp61` (`x.v`, `x.m`), [`gemm_streams`].
     pub fn gemm_fp61_aw(codes: &Codes, q: &[i128], n: usize, k: usize, x: &Aw<Fp61>, t: usize) -> Aw<Fp61> {
-        let g = k / GROUP;
-        assert_eq!(x.len(), t * k);
         assert_eq!(codes.len(k), n * k);
-        let qp: Vec<u64> = q.iter().map(|&v| Fp61::from_i128(v)).collect();
-        let mut limbs = vec![0i32; t * 6 * k];
-        const M21: u64 = (1u64 << 21) - 1;
-        for r in 0..t {
-            let base = r * 6 * k;
-            for c in 0..k {
-                for (s, &v) in [x.v[r * k + c], x.m[r * k + c]].iter().enumerate() {
-                    let sb = base + s * 3 * k;
-                    limbs[sb + c] = (v & M21) as i32;
-                    limbs[sb + k + c] = ((v >> 21) & M21) as i32;
-                    limbs[sb + 2 * k + c] = (v >> 42) as i32;
-                }
-            }
-        }
-        const NB: usize = 32;
-        let blocks = par_map(n.div_ceil(NB), |cb| {
-            let (n0, n1) = (cb * NB, ((cb + 1) * NB).min(n));
-            let nb = n1 - n0;
-            let mut out_v = vec![0u64; t * nb];
-            let mut out_m = vec![0u64; t * nb];
-            let mut row_i8 = vec![0i8; k];
-            let mut row = vec![0i32; k];
-            for j in n0..n1 {
-                codes.row(j, k, &mut row_i8);
-                for c in 0..k {
-                    row[c] = row_i8[c] as i32;
-                }
-                let qpr = &qp[j * g..(j + 1) * g];
-                for r in 0..t {
-                    let base = r * 6 * k;
-                    let (mut av, mut am) = (0u64, 0u64);
-                    for gi in 0..g {
-                        let go = gi * GROUP;
-                        let cs = &row[go..go + GROUP];
-                        let mut p = [0i128; 2];
-                        for s in 0..2 {
-                            let sb = base + s * 3 * k + go;
-                            let l0 = &limbs[sb..sb + GROUP];
-                            let l1 = &limbs[sb + k..sb + k + GROUP];
-                            let l2 = &limbs[sb + 2 * k..sb + 2 * k + GROUP];
-                            let (mut s0, mut s1, mut s2) = (0i32, 0i32, 0i32);
-                            for c in 0..GROUP {
-                                let w = cs[c];
-                                s0 += w * l0[c];
-                                s1 += w * l1[c];
-                                s2 += w * l2[c];
-                            }
-                            p[s] = (s0 as i128) + ((s1 as i128) << 21) + ((s2 as i128) << 42);
-                        }
-                        let gp = qpr[gi];
-                        av = Fp61::add(av, Fp61::mul(Fp61::from_i128(p[0]), gp));
-                        am = Fp61::add(am, Fp61::mul(Fp61::from_i128(p[1]), gp));
-                    }
-                    let idx = r * nb + (j - n0);
-                    out_v[idx] = av;
-                    out_m[idx] = am;
-                }
-            }
-            (out_v, out_m)
-        });
-        let mut yv = vec![0u64; t * n];
-        let mut ym = vec![0u64; t * n];
-        for (cb, (bv, bm)) in blocks.into_iter().enumerate() {
-            let (n0, n1) = (cb * NB, ((cb + 1) * NB).min(n));
-            let nb = n1 - n0;
-            for r in 0..t {
-                yv[r * n + n0..r * n + n1].copy_from_slice(&bv[r * nb..(r + 1) * nb]);
-                ym[r * n + n0..r * n + n1].copy_from_slice(&bm[r * nb..(r + 1) * nb]);
-            }
-        }
-        Aw { v: yv, m: ym }
+        assert_eq!(x.len(), t * k);
+        let xs: Vec<[u64; 2]> = x.v.iter().zip(&x.m).map(|(&v, &m)| [v, m]).collect();
+        let y = gemm_streams(q, n, k, &xs, t, [false, false], |j, row| codes.row(j, k, row));
+        Aw { v: y.iter().map(|o| o[0]).collect(), m: y.iter().map(|o| o[1]).collect() }
     }
 
-    /// Unpack row `j` (`k` codes, `k % 16 == 0`) from a borrowed slice of MLX-packed 2-bit ternary words (`c + 1`).
-    #[inline]
-    pub fn unpack_packed_row(words: &[u32], j: usize, k: usize, out: &mut [i8]) {
-        for (i, &word) in words[j * k / 16..(j + 1) * k / 16].iter().enumerate() {
-            for l in 0..16 {
-                out[16 * i + l] = ((word >> (2 * l)) & 3) as i8 - 1;
+    /// Unpack row `j` (`k` codes, `k % 16 == 0`) from a borrowed slice of MLX-packed 2-bit ternary words (`c + 1`),
+    /// sixteen codes per word.
+    #[inline(always)]
+    pub fn unpack_packed_row<T: From<i8>>(words: &[u32], j: usize, k: usize, out: &mut [T]) {
+        assert_eq!(out.len(), k);
+        for (o16, &word) in out.chunks_exact_mut(16).zip(&words[j * k / 16..(j + 1) * k / 16]) {
+            for (l, o) in o16.iter_mut().enumerate() {
+                *o = T::from(((word >> (2 * l)) & 3) as i8 - 1);
             }
         }
     }
@@ -1314,94 +1244,17 @@ pub mod linear {
         gemm_zm_with(q, n, k, x, t, |j, row| unpack_packed_row(words, j, k, row))
     }
 
-    /// Single-unpack 4-stream ternary GEMM over `Zm`: unpacks each 2-bit `Codes` row ONCE and accumulates
-    /// `(v.p, v.q, m.p, m.q)` in one `par_map` pass using three 21-bit `i32` limbs per 61-bit element
-    /// (`|sum_{c<128} code * limb| <= 2^28 < i32::MAX`, auto-vectorizing cleanly on AVX2 and ARM64 SIMD).
+    /// Single-unpack 4-stream ternary GEMM over `Zm` (`v.p, v.q, m.p, m.q`), [`gemm_streams`].
     pub fn gemm_zm_aw(codes: &Codes, q: &[i128], n: usize, k: usize, x: &Aw<Zm>, t: usize) -> Aw<Zm> {
         assert_eq!(codes.len(k), n * k);
         gemm_zm_with(q, n, k, x, t, |j, row| codes.row(j, k, row))
     }
 
-    fn gemm_zm_with(q: &[i128], n: usize, k: usize, x: &Aw<Zm>, t: usize, row_fn: impl Fn(usize, &mut [i8]) + Sync) -> Aw<Zm> {
-        let g = k / GROUP;
+    fn gemm_zm_with(q: &[i128], n: usize, k: usize, x: &Aw<Zm>, t: usize, row_fn: impl Fn(usize, &mut [i32]) + Sync) -> Aw<Zm> {
         assert_eq!(x.len(), t * k);
-        let qp: Vec<u64> = q.iter().map(|&v| Fp61::from_i128(v)).collect();
-        let qq: Vec<u64> = q.iter().map(|&v| Fm61::from_i128(v)).collect();
-        let mut limbs = vec![0i32; t * 12 * k];
-        const M21: u64 = (1u64 << 21) - 1;
-        for r in 0..t {
-            let base = r * 12 * k;
-            for c in 0..k {
-                let (vp, vq) = x.v[r * k + c];
-                let (mp, mq) = x.m[r * k + c];
-                for (s, &v) in [vp, vq, mp, mq].iter().enumerate() {
-                    let sb = base + s * 3 * k;
-                    limbs[sb + c] = (v & M21) as i32;
-                    limbs[sb + k + c] = ((v >> 21) & M21) as i32;
-                    limbs[sb + 2 * k + c] = (v >> 42) as i32;
-                }
-            }
-        }
-        const NB: usize = 32;
-        let blocks = par_map(n.div_ceil(NB), |cb| {
-            let (n0, n1) = (cb * NB, ((cb + 1) * NB).min(n));
-            let nb = n1 - n0;
-            let mut out_v = vec![(0u64, 0u64); t * nb];
-            let mut out_m = vec![(0u64, 0u64); t * nb];
-            let mut row_i8 = vec![0i8; k];
-            let mut row = vec![0i32; k];
-            for j in n0..n1 {
-                row_fn(j, &mut row_i8);
-                for c in 0..k {
-                    row[c] = row_i8[c] as i32;
-                }
-                let qpr = &qp[j * g..(j + 1) * g];
-                let qqr = &qq[j * g..(j + 1) * g];
-                for r in 0..t {
-                    let base = r * 12 * k;
-                    let (mut avp, mut avq, mut amp, mut amq) = (0u64, 0u64, 0u64, 0u64);
-                    for gi in 0..g {
-                        let go = gi * GROUP;
-                        let cs = &row[go..go + GROUP];
-                        let mut p = [0i128; 4];
-                        for s in 0..4 {
-                            let sb = base + s * 3 * k + go;
-                            let l0 = &limbs[sb..sb + GROUP];
-                            let l1 = &limbs[sb + k..sb + k + GROUP];
-                            let l2 = &limbs[sb + 2 * k..sb + 2 * k + GROUP];
-                            let (mut s0, mut s1, mut s2) = (0i32, 0i32, 0i32);
-                            for c in 0..GROUP {
-                                let w = cs[c];
-                                s0 += w * l0[c];
-                                s1 += w * l1[c];
-                                s2 += w * l2[c];
-                            }
-                            p[s] = (s0 as i128) + ((s1 as i128) << 21) + ((s2 as i128) << 42);
-                        }
-                        let (gp, gq) = (qpr[gi], qqr[gi]);
-                        avp = Fp61::add(avp, Fp61::mul(Fp61::from_i128(p[0]), gp));
-                        avq = Fm61::add(avq, Fm61::mul(Fm61::from_i128(p[1]), gq));
-                        amp = Fp61::add(amp, Fp61::mul(Fp61::from_i128(p[2]), gp));
-                        amq = Fm61::add(amq, Fm61::mul(Fm61::from_i128(p[3]), gq));
-                    }
-                    let idx = r * nb + (j - n0);
-                    out_v[idx] = (avp, avq);
-                    out_m[idx] = (amp, amq);
-                }
-            }
-            (out_v, out_m)
-        });
-        let mut yv = vec![(0u64, 0u64); t * n];
-        let mut ym = vec![(0u64, 0u64); t * n];
-        for (cb, (bv, bm)) in blocks.into_iter().enumerate() {
-            let (n0, n1) = (cb * NB, ((cb + 1) * NB).min(n));
-            let nb = n1 - n0;
-            for r in 0..t {
-                yv[r * n + n0..r * n + n1].copy_from_slice(&bv[r * nb..(r + 1) * nb]);
-                ym[r * n + n0..r * n + n1].copy_from_slice(&bm[r * nb..(r + 1) * nb]);
-            }
-        }
-        Aw { v: yv, m: ym }
+        let xs: Vec<[u64; 4]> = x.v.iter().zip(&x.m).map(|(&(vp, vq), &(mp, mq))| [vp, vq, mp, mq]).collect();
+        let y = gemm_streams(q, n, k, &xs, t, [false, true, false, true], row_fn);
+        Aw { v: y.iter().map(|o| (o[0], o[1])).collect(), m: y.iter().map(|o| (o[2], o[3])).collect() }
     }
 
     /// Single-unpack 6-stream ternary GEMM over `ZmExt2` from borrowed packed words (zero clone of weight storage).
@@ -1410,95 +1263,168 @@ pub mod linear {
         gemm_zm_ext2_with(q, n, k, x, t, |j, row| unpack_packed_row(words, j, k, row))
     }
 
-    /// Single-unpack 6-stream ternary GEMM over `ZmExt2`: unpacks each 2-bit `Codes` row ONCE and accumulates
-    /// `(v.p, v.q, m0.p, m0.q, m1.p, m1.q)` in one `par_map` pass using three 21-bit `i32` limbs per 61-bit element.
+    /// Single-unpack 6-stream ternary GEMM over `ZmExt2` (`v.p, v.q, m0.p, m0.q, m1.p, m1.q`), [`gemm_streams`].
     pub fn gemm_zm_ext2_aw(codes: &Codes, q: &[i128], n: usize, k: usize, x: &AwExt2, t: usize) -> AwExt2 {
         assert_eq!(codes.len(k), n * k);
         gemm_zm_ext2_with(q, n, k, x, t, |j, row| codes.row(j, k, row))
     }
 
-    fn gemm_zm_ext2_with(q: &[i128], n: usize, k: usize, x: &AwExt2, t: usize, row_fn: impl Fn(usize, &mut [i8]) + Sync) -> AwExt2 {
-        let g = k / GROUP;
+    fn gemm_zm_ext2_with(q: &[i128], n: usize, k: usize, x: &AwExt2, t: usize, row_fn: impl Fn(usize, &mut [i32]) + Sync) -> AwExt2 {
         assert_eq!(x.len(), t * k);
+        let xs: Vec<[u64; 6]> = x.v.iter().zip(&x.m).map(|(&(vp, vq), &((mp0, mq0), (mp1, mq1)))| [vp, vq, mp0, mq0, mp1, mq1]).collect();
+        let y = gemm_streams(q, n, k, &xs, t, [false, true, false, true, false, true], row_fn);
+        AwExt2 { v: y.iter().map(|o| (o[0], o[1])).collect(), m: y.iter().map(|o| ((o[2], o[3]), (o[4], o[5]))).collect() }
+    }
+
+    /// The single-unpack ternary GEMM over `S` streams of 61-bit words (the value and MAC planes of a wire), `codes`
+    /// `n x k` row by row from `row_fn`, integer group scales `q` (`n x k / GROUP`): each row of codes is unpacked
+    /// ONCE and applied to every stream. Per `(row, group)` each stream splits into three 21-bit `i32` limbs whose dot
+    /// products with the codes are exact (`|sum_{c<128} code * limb| <= 2^28`); they recombine into an `i128`, reduce
+    /// once into the stream's plane (`F_m61` where `in_m61[s]`, else `F_p61`) and multiply the group scale, and those
+    /// products accumulate lazily in `u128` (each `< 2^122`), folding once per 32 groups. The limbs are stored group by
+    /// group, so one group's `3 S x 128` limbs are one contiguous run that every row streams through in order.
+    fn gemm_streams<const S: usize>(q: &[i128], n: usize, k: usize, x: &[[u64; S]], t: usize, in_m61: [bool; S], row_fn: impl Fn(usize, &mut [i32]) + Sync) -> Vec<[u64; S]> {
+        assert_eq!(k % GROUP, 0);
+        assert_eq!(x.len(), t * k);
+        let g = k / GROUP;
+        assert_eq!(q.len(), n * g);
         let qp: Vec<u64> = q.iter().map(|&v| Fp61::from_i128(v)).collect();
-        let qq: Vec<u64> = q.iter().map(|&v| Fm61::from_i128(v)).collect();
-        let mut limbs = vec![0i32; t * 18 * k];
+        let qq: Vec<u64> = if in_m61.contains(&true) { q.iter().map(|&v| Fm61::from_i128(v)).collect() } else { Vec::new() };
+        // Limb `l` of stream `s` of token `r` in group `gi` is the run of `GROUP` entries at `limb_at(r, gi, s, l)`.
+        let mut limbs = vec![0i32; t * S * 3 * k];
         const M21: u64 = (1u64 << 21) - 1;
         for r in 0..t {
-            let base = r * 18 * k;
             for c in 0..k {
-                let (vp, vq) = x.v[r * k + c];
-                let ((mp0, mq0), (mp1, mq1)) = x.m[r * k + c];
-                for (s, &v) in [vp, vq, mp0, mq0, mp1, mq1].iter().enumerate() {
-                    let sb = base + s * 3 * k;
-                    limbs[sb + c] = (v & M21) as i32;
-                    limbs[sb + k + c] = ((v >> 21) & M21) as i32;
-                    limbs[sb + 2 * k + c] = (v >> 42) as i32;
+                let (gi, cc) = (c / GROUP, c % GROUP);
+                for (s, &v) in x[r * k + c].iter().enumerate() {
+                    let at = limb_at::<S>(g, r, gi, s) + cc;
+                    limbs[at] = (v & M21) as i32;
+                    limbs[at + GROUP] = ((v >> 21) & M21) as i32;
+                    limbs[at + 2 * GROUP] = (v >> 42) as i32;
                 }
             }
         }
         const NB: usize = 32;
-        let blocks = par_map(n.div_ceil(NB), |cb| {
+        let ctx = StreamGemm { k, t, g, limbs: &limbs, qp: &qp, qq: &qq, in_m61 };
+        let blocks = par_map(n.div_ceil(NB), |cb| ctx.rows(cb * NB..((cb + 1) * NB).min(n), &row_fn));
+        let mut y = vec![[0u64; S]; t * n];
+        for (cb, blk) in blocks.into_iter().enumerate() {
             let (n0, n1) = (cb * NB, ((cb + 1) * NB).min(n));
-            let nb = n1 - n0;
-            let mut out_v = vec![(0u64, 0u64); t * nb];
-            let mut out_m = vec![ext2::zm_ext2_zero(); t * nb];
-            let mut row_i8 = vec![0i8; k];
-            let mut row = vec![0i32; k];
-            for j in n0..n1 {
-                row_fn(j, &mut row_i8);
-                for c in 0..k {
-                    row[c] = row_i8[c] as i32;
-                }
-                let qpr = &qp[j * g..(j + 1) * g];
-                let qqr = &qq[j * g..(j + 1) * g];
-                for r in 0..t {
-                    let base = r * 18 * k;
-                    let (mut avp, mut avq, mut amp0, mut amq0, mut amp1, mut amq1) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
-                    for gi in 0..g {
-                        let go = gi * GROUP;
-                        let cs = &row[go..go + GROUP];
-                        let mut p = [0i128; 6];
-                        for s in 0..6 {
-                            let sb = base + s * 3 * k + go;
-                            let l0 = &limbs[sb..sb + GROUP];
-                            let l1 = &limbs[sb + k..sb + k + GROUP];
-                            let l2 = &limbs[sb + 2 * k..sb + 2 * k + GROUP];
-                            let (mut s0, mut s1, mut s2) = (0i32, 0i32, 0i32);
-                            for c in 0..GROUP {
-                                let w = cs[c];
-                                s0 += w * l0[c];
-                                s1 += w * l1[c];
-                                s2 += w * l2[c];
-                            }
-                            p[s] = (s0 as i128) + ((s1 as i128) << 21) + ((s2 as i128) << 42);
-                        }
-                        let (gp, gq) = (qpr[gi], qqr[gi]);
-                        avp = Fp61::add(avp, Fp61::mul(Fp61::from_i128(p[0]), gp));
-                        avq = Fm61::add(avq, Fm61::mul(Fm61::from_i128(p[1]), gq));
-                        amp0 = Fp61::add(amp0, Fp61::mul(Fp61::from_i128(p[2]), gp));
-                        amq0 = Fm61::add(amq0, Fm61::mul(Fm61::from_i128(p[3]), gq));
-                        amp1 = Fp61::add(amp1, Fp61::mul(Fp61::from_i128(p[4]), gp));
-                        amq1 = Fm61::add(amq1, Fm61::mul(Fm61::from_i128(p[5]), gq));
-                    }
-                    let idx = r * nb + (j - n0);
-                    out_v[idx] = (avp, avq);
-                    out_m[idx] = ((amp0, amq0), (amp1, amq1));
-                }
-            }
-            (out_v, out_m)
-        });
-        let mut yv = vec![(0u64, 0u64); t * n];
-        let mut ym = vec![ext2::zm_ext2_zero(); t * n];
-        for (cb, (bv, bm)) in blocks.into_iter().enumerate() {
-            let (n0, n1) = (cb * NB, ((cb + 1) * NB).min(n));
-            let nb = n1 - n0;
             for r in 0..t {
-                yv[r * n + n0..r * n + n1].copy_from_slice(&bv[r * nb..(r + 1) * nb]);
-                ym[r * n + n0..r * n + n1].copy_from_slice(&bm[r * nb..(r + 1) * nb]);
+                y[r * n + n0..r * n + n1].copy_from_slice(&blk[r * (n1 - n0)..(r + 1) * (n1 - n0)]);
             }
         }
-        AwExt2 { v: yv, m: ym }
+        y
+    }
+
+    /// Start of limb 0 of stream `s` of token `r` in group `gi` (limbs 1 and 2 follow, `GROUP` entries each).
+    #[inline(always)]
+    fn limb_at<const S: usize>(g: usize, r: usize, gi: usize, s: usize) -> usize {
+        ((r * g + gi) * S + s) * 3 * GROUP
+    }
+
+    /// `v mod p61` (`m61` if `in_m61`) of a signed group sum, inlined into the vector kernel.
+    #[inline(always)]
+    fn plane_from_i128(v: i128, in_m61: bool) -> u64 {
+        let a = v.unsigned_abs();
+        if in_m61 {
+            let r = Fm61::fold(a);
+            if v < 0 { Fm61::sub(0, r) } else { r }
+        } else {
+            let r = Fp61::fold(a);
+            if v < 0 { Fp61::sub(0, r) } else { r }
+        }
+    }
+
+    /// The `GROUP` entries of `x` from `at`, as a fixed-size array so the dot products below have a static trip count.
+    #[inline(always)]
+    fn group(x: &[i32], at: usize) -> &[i32; GROUP] {
+        x[at..at + GROUP].try_into().unwrap()
+    }
+
+    /// The three limb dot products with one group's codes: exact, `|sum_{c<128} code * limb| <= 2^28`.
+    #[inline(always)]
+    fn dot3(cs: &[i32; GROUP], l: [&[i32; GROUP]; 3]) -> [i32; 3] {
+        let mut acc = [0i32; 3];
+        for (a, li) in acc.iter_mut().zip(l) {
+            *a = cs.iter().zip(li).fold(0i32, |s, (&w, &x)| s.wrapping_add(w.wrapping_mul(x)));
+        }
+        acc
+    }
+
+    /// The read-only inputs of [`gemm_streams`]' row blocks.
+    struct StreamGemm<'a, const S: usize> {
+        k: usize,
+        t: usize,
+        g: usize,
+        limbs: &'a [i32],
+        qp: &'a [u64],
+        qq: &'a [u64],
+        in_m61: [bool; S],
+    }
+
+    impl<const S: usize> StreamGemm<'_, S> {
+        /// Rows `rows` for every token (`t x |rows|`, token-major), on the widest vector unit the CPU has.
+        fn rows(&self, rows: std::ops::Range<usize>, row_fn: &(impl Fn(usize, &mut [i32]) + Sync)) -> Vec<[u64; S]> {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx512bw") {
+                    // SAFETY: the running CPU supports AVX-512 F and BW (checked just above).
+                    return unsafe { self.rows_avx512(rows, row_fn) };
+                }
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    // SAFETY: the running CPU supports AVX2 (checked just above).
+                    return unsafe { self.rows_avx2(rows, row_fn) };
+                }
+            }
+            self.rows_body(rows, row_fn)
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx512f,avx512bw")]
+        fn rows_avx512(&self, rows: std::ops::Range<usize>, row_fn: &(impl Fn(usize, &mut [i32]) + Sync)) -> Vec<[u64; S]> {
+            self.rows_body(rows, row_fn)
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx2")]
+        fn rows_avx2(&self, rows: std::ops::Range<usize>, row_fn: &(impl Fn(usize, &mut [i32]) + Sync)) -> Vec<[u64; S]> {
+            self.rows_body(rows, row_fn)
+        }
+
+        #[inline(always)]
+        fn rows_body(&self, rows: std::ops::Range<usize>, row_fn: &(impl Fn(usize, &mut [i32]) + Sync)) -> Vec<[u64; S]> {
+            let (k, t, g) = (self.k, self.t, self.g);
+            let nb = rows.len();
+            let mut out = vec![[0u64; S]; t * nb];
+            let mut row = vec![0i32; k];
+            for (jj, j) in rows.enumerate() {
+                row_fn(j, &mut row);
+                for r in 0..t {
+                    let mut acc = [0u128; S];
+                    let mut res = [0u64; S];
+                    for gi in 0..g {
+                        let go = gi * GROUP;
+                        let cs = group(&row, go);
+                        for s in 0..S {
+                            let at = limb_at::<S>(g, r, gi, s);
+                            let [s0, s1, s2] = dot3(cs, [group(self.limbs, at), group(self.limbs, at + GROUP), group(self.limbs, at + 2 * GROUP)]);
+                            let p = (s0 as i128) + ((s1 as i128) << 21) + ((s2 as i128) << 42);
+                            let qf = if self.in_m61[s] { self.qq[j * g + gi] } else { self.qp[j * g + gi] };
+                            acc[s] += plane_from_i128(p, self.in_m61[s]) as u128 * qf as u128;
+                        }
+                        if gi % 32 == 31 || gi + 1 == g {
+                            for s in 0..S {
+                                res[s] = if self.in_m61[s] { Fm61::add(res[s], Fm61::fold(acc[s])) } else { Fp61::add(res[s], Fp61::fold(acc[s])) };
+                                acc[s] = 0;
+                            }
+                        }
+                    }
+                    out[r * nb + jj] = res;
+                }
+            }
+            out
+        }
     }
 
     /// Multithreaded cache-blocked matrix multiplication over prime plane `F`: `X (m x k) * Y` (`k x n`, or `n x k`
@@ -1729,6 +1655,45 @@ mod tests {
         let slow_f = xf.lin(|v| linear::gemm::<Fp61>(&packed, &q, n, k, v, t), |_| unreachable!());
         assert_eq!(fast_f.v, slow_f.v);
         assert_eq!(fast_f.m, slow_f.m);
+    }
+
+    /// 6-stream `ZmExt2` ternary GEMM at a 27B projection width (`k = 5120`): matches the plane-wise reference on a
+    /// slice of rows, and prints the best-of-7 single-thread and pool throughput at decode (`t = 1`) and prefill (`t = 8`).
+    #[test]
+    fn ternary_gemm_ext2_matches_reference_and_reports_throughput() {
+        let mut st = Stream::new(&[0x51; 32], "ring/tgemm-ext2-throughput", 0);
+        let (n, k) = (1024usize, 5120usize);
+        let g = k / linear::GROUP;
+        let raw: Vec<i8> = (0..n * k).map(|_| (st.below(3) as i8) - 1).collect();
+        let q: Vec<i128> = (0..n * g).map(|_| st.below(1 << 20) as i128 - (1 << 19)).collect();
+        let codes = linear::Codes::pack(&raw);
+        let words = match &codes {
+            linear::Codes::Packed(w) => w.clone(),
+            linear::Codes::I8(_) => unreachable!(),
+        };
+        for t in [1usize, 8] {
+            let x = AwExt2 { v: Zm::rands(&mut st, t * k), m: (0..t * k).map(|_| ext2::zm_ext2_rand(&mut st)).collect() };
+            let rows = 8;
+            let head = linear::Codes::Packed(words[..rows * k / 16].to_vec());
+            let slow = x.lin(|v| linear::gemm::<Fp61>(&head, &q[..rows * g], rows, k, v, t), |v| linear::gemm::<Fm61>(&head, &q[..rows * g], rows, k, v, t));
+            let fast = linear::gemm_zm_ext2_packed(&words, &q, n, k, &x, t);
+            for r in 0..t {
+                assert_eq!(&fast.v[r * n..r * n + rows], &slow.v[r * rows..(r + 1) * rows]);
+                assert_eq!(&fast.m[r * n..r * n + rows], &slow.m[r * rows..(r + 1) * rows]);
+            }
+            for threads in [1usize, 0] {
+                crate::par::set_num_threads(threads);
+                let ms = (0..7)
+                    .map(|_| {
+                        let t0 = std::time::Instant::now();
+                        std::hint::black_box(linear::gemm_zm_ext2_packed(&words, &q, n, k, &x, t));
+                        t0.elapsed().as_secs_f64() * 1e3
+                    })
+                    .fold(f64::INFINITY, f64::min);
+                let macs = (18 * n * k * t) as f64;
+                eprintln!("ternary_gemm_ext2 {n}x{k} t={t} threads={}: {ms:.2} ms ({:.2} G limb-MAC/s)", crate::par::num_threads(), macs / ms / 1e6);
+            }
+        }
     }
 
     #[test]
