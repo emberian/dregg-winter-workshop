@@ -4,18 +4,19 @@
 //! ## Zero-Cleartext-Opening Custody Invariant
 //! No [`PublicGemmTrainBackend`] implementation calls `open_raw` on secret activations or cotangents or
 //! derives quantization shifts from secret activation magnitudes:
-//! - [`ClearRefTrainBackend`]: strictly per-party local `M61` share-by-public-weight multiplication (`0` comm);
+//! - [`ClearRefTrainBackend`]: strictly per-holder local `M61` share-by-public-weight multiplication (`0` comm);
 //! - [`SprayedDropletTrainBackend`]: uses **2-prime 31-bit CRT** (`P1 = 2^31 - 1`, `P2 = 2^31 - 19`,
-//!   CRT modulus `P1 * P2 ~ 2^62 > 4 * 2^58`), converts `M61` shares to 3-party `(P1, P2)` shares via
+//!   CRT modulus `P1 * P2 ~ 2^62 > 4 * 2^58`), converts `M61` shares to `N`-holder Shamir `(P1, P2)` shares via
 //!   unbiased 1-round uniform-pad masking (`pub_shift = 0` even at 27B `K = 34816, g128 lq = 127`!),
-//!   sprays **each custodian's shares to a disjoint worker fleet** with CSPRNG 256-bit keys and 2-probe
+//!   sprays **each holder's shares to a disjoint worker fleet** with CSPRNG 256-bit keys and 2-probe
 //!   private Freivalds Byzantine rejection, and lifts `(P1, P2)` output shares back to `M61` via oblivious
 //!   Garner CRT without ever opening any secret;
 //! - [`SingleKskMultiAStreamTrainBackend`]: enforces `StreamParams::packing_noise_bound` (`delta_bits >= 25`
 //!   at `n = 2048` / `>= 26` at `n = 4096`) and `CBD(20)` noise, slices wide `g128` inputs into balanced-radix
 //!   planes with collision-free BLAKE3 `A_r` domain separation, verifies `(b_star, m_mask, a1, a2)` via
 //!   `DirectStreamSketch` 2-probe `F_{Q_STREAM}` adjoint + exact `(a1, a2)` public Horner checks strictly
-//!   before reading `secret_hat_shares`, and recovers `[y_q]` via **oblivious `Q_STREAM -> M61` MPC phase
+//!   before reading `secret_hat_shares` (the RLWE key is degree-`t` Shamir-shared over the `MpcCtx` committee and
+//!   the split-key ciphertext is robustly opened), and recovers `[y_q]` via **oblivious `Q_STREAM -> M61` MPC phase
 //!   rounding** (`convert_mod_q_to_m61_slice` + `ctx.trunc_slice`, zero smudge noise, zero phase/mask opening!);
 //! - [`PackedFountainTrainBackend`]: connects forward & backward public-transpose `PTQ1_0` (`g128` +
 //!   Hadamard `H_512`/`H_1024`) projections directly to `share-fountain`'s `N`-holder `PssContext`
@@ -23,10 +24,13 @@
 //!   `RegimeBSessionMaterial::build_fused_packed_query` (with mandatory `[[0]]_{2d}` degree-blinding and fused
 //!   algebraic Hadamard `L(x) = H_block(signs * x)` on forward passes), 58-bit Proth `Q_STREAM`
 //!   `StreamServerLayer` + `DirectStreamSketch` pre-decrypt verification (`sk_reads == 0` on tamper), and
-//!   `BfvWrapLiftParams` (`Q_STREAM -> M61`) with oblivious batched multi-plane balanced-radix slicing and masked
-//!   `Sh3 <-> N-holder PSS` share conversions (`0` cleartext openings of `x` or `y`).
+//!   `BfvWrapLiftParams` (`Q_STREAM -> M61`) with oblivious batched multi-plane balanced-radix slicing and
+//!   dealer-correlated masked `(t, N)` Shamir `<->` packed Shamir conversions (`0` cleartext openings of `x` or `y`;
+//!   activations never leave the `MpcCtx` committee's `N`-holder sharing).
 
-use crate::m61::{m61_add, m61_from_i128, m61_sub, quant_m61, to_m61, DetRng, MpcCtx, Sh3, M61};
+use crate::m61::{
+    m61_add, m61_from_i128, m61_sub, quant_m61, to_m61, Committee, DetRng, MpcCtx, OpenKind, Sh, ShQ, M61, MAX_HOLDERS,
+};
 use bonsai_model::hadamard::signed_fwht_f64;
 use dark_pouw::bonsai_ternary_pouw::IntWeight;
 use dark_pouw::stream_reinspire::{
@@ -40,7 +44,7 @@ use share_fountain::packed_pss::mod_to_signed;
 use share_fountain::stream_bridge::{add_qstream, mul_qstream, sub_qstream};
 pub use share_fountain::WorkerFaultInjection;
 use share_fountain::{
-    extract_verified_double_sharings, BfvWrapLiftParams, Degree2dZeroMask, FountainRng, MuQuotientScrape, ProthNtt,
+    extract_verified_double_sharings, BfvWrapLiftParams, FountainRng, MuQuotientScrape, ProthNtt,
     PssContext, RegimeBSessionMaterial,
 };
 use std::collections::HashMap;
@@ -57,8 +61,41 @@ pub const INV_P31_A_MOD_P31_B: u64 = 2_028_178_983;
 /// Exclusive signed integer bound for 2-prime CRT `(P31_A, P31_B)` matching `M61`'s signed range (`2^58`).
 pub const CRT_SAFE_RANGE: i128 = 1i128 << 58;
 const STREAM_M58: u64 = (1u64 << STREAM_Q_BITS) - 1;
-/// Per-party query CBD parameter so 3 additive custodians sum to `CBD(3 * eta) >= CBD(STREAM_CBD_ETA)`.
-const PARTY_QUERY_CBD_ETA: u32 = STREAM_CBD_ETA.div_ceil(3);
+/// Per-contributor query CBD parameter so the `t + 1` noise contributors of a split-key query sum to
+/// `CBD((t + 1) * eta) >= CBD(STREAM_CBD_ETA)`.
+fn query_contributor_eta(contributors: usize) -> u32 {
+    STREAM_CBD_ETA.div_ceil(contributors as u32)
+}
+
+/// Degree-`t` Shamir sharing over `F_{Q_STREAM}` of `v` at the committee points `alpha_h = h + 1` (`h < n`).
+fn shamir_share_q(rng: &mut DetRng, v: u64, t: usize, n: usize) -> ShQ {
+    let coeffs: Vec<u64> = (0..t).map(|_| rng.below(Q_STREAM)).collect();
+    let lanes: Vec<u64> = (0..n)
+        .map(|h| {
+            let x = (h + 1) as u64;
+            let hi = coeffs.iter().rev().fold(0u64, |acc, &c| mulq(addq(acc, c), x));
+            addq(hi, v)
+        })
+        .collect();
+    ShQ::from_lanes(&lanes)
+}
+
+/// Lagrange weights at `0` over the committee points of `holders` in `F_{Q_STREAM}`.
+fn lagrange_zero_q(holders: &[usize]) -> Vec<u64> {
+    let xs: Vec<u64> = holders.iter().map(|&h| (h + 1) as u64).collect();
+    (0..xs.len())
+        .map(|j| {
+            let (mut nu, mut de) = (1u64, 1u64);
+            for (i, &xi) in xs.iter().enumerate() {
+                if i != j {
+                    nu = mulq(nu, xi);
+                    de = mulq(de, subq(xi, xs[j]));
+                }
+            }
+            mulq(nu, powq(de, Q_STREAM - 2))
+        })
+        .collect()
+}
 
 /// Choose fractional precision for a public scalar multiplier `c` so `|c| * 2^sf` retains ~18 bits of
 /// mantissa precision even for tiny `m_i * hadamard_scale_adjust` while keeping `|val| * quant(c) << 2^59`.
@@ -86,7 +123,7 @@ fn hadamard_frot_and_adj(block: usize) -> (u32, f64) {
 ///
 /// - Forward (`apply_signs_before = true`): `H_block (signs * v)` (scales amplitude by `sqrt(block)`).
 /// - Backward (`apply_signs_before = false`): `signs * (H_block v)` (exact transpose of forward).
-pub fn signed_fwht_sh3(buf: &mut [Sh3], signs: &[i8], block: usize, apply_signs_before: bool) {
+pub fn signed_fwht_sh(buf: &mut [Sh], signs: &[i8], block: usize, apply_signs_before: bool) {
     assert!(block.is_power_of_two() && block >= 2, "FWHT block {block} must be a power of 2 >= 2");
     assert_eq!(buf.len(), signs.len());
     assert_eq!(buf.len() % block, 0, "length {} not a multiple of block {block}", buf.len());
@@ -311,12 +348,12 @@ impl PublicTernaryProj {
     /// Forward public projection on `M61` shares via any [`PublicGemmTrainBackend`].
     pub fn fwd_m61<B: PublicGemmTrainBackend>(
         &self,
-        x: &[Sh3],
+        x: &[Sh],
         b: usize,
         ctx: &mut MpcCtx,
         frac: u32,
         backend: &mut B,
-    ) -> Result<Vec<Sh3>, String> {
+    ) -> Result<Vec<Sh>, String> {
         assert_eq!(x.len(), b * self.cols);
         let (frot, adj) = hadamard_frot_and_adj(self.hadamard_block);
         // Purely public magnitude envelope of unrotated activations: frac + 4 bits (generous 4-sigma outlier margin, 0 secret leakage!).
@@ -348,13 +385,13 @@ impl PublicTernaryProj {
     /// 3. Local self-adjoint Hadamard pullback `s * (H_H / 2^frot) dz` + global scalar `m_ref * adj` (`0` rounds).
     pub fn bwd_m61<B: PublicGemmTrainBackend>(
         &self,
-        dy: &[Sh3],
+        dy: &[Sh],
         b: usize,
         ctx: &mut MpcCtx,
         frac: u32,
         loss_scale_shift: u32,
         backend: &mut B,
-    ) -> Result<Vec<Sh3>, String> {
+    ) -> Result<Vec<Sh>, String> {
         assert_eq!(dy.len(), b * self.rows);
         let m_ref = self.row_means.iter().map(|m| m.abs()).fold(0.0f64, f64::max);
         if m_ref == 0.0 {
@@ -388,7 +425,7 @@ impl PublicTernaryProj {
         let sf = choose_public_scale_frac(global_c, frac);
         let gq = quant_m61(global_c, sf);
         for r in 0..b {
-            signed_fwht_sh3(&mut dz[r * self.cols..(r + 1) * self.cols], &self.signs, self.hadamard_block, false);
+            signed_fwht_sh(&mut dz[r * self.cols..(r + 1) * self.cols], &self.signs, self.hadamard_block, false);
         }
         Ok(renorm_cols_m61(ctx, &dz, frot, &[(gq, sf)]))
     }
@@ -398,12 +435,12 @@ impl PublicTernaryProj {
 pub fn stacked_pair_fwd_m61<B: PublicGemmTrainBackend>(
     a: &PublicTernaryProj,
     b_proj: &PublicTernaryProj,
-    x: &[Sh3],
+    x: &[Sh],
     b: usize,
     ctx: &mut MpcCtx,
     frac: u32,
     backend: &mut B,
-) -> Result<(Vec<Sh3>, Vec<Sh3>), String> {
+) -> Result<(Vec<Sh>, Vec<Sh>), String> {
     if a.cols != b_proj.cols || a.signs != b_proj.signs || a.hadamard_block != b_proj.hadamard_block {
         let ya = a.fwd_m61(x, b, ctx, frac, backend)?;
         let yb = b_proj.fwd_m61(x, b, ctx, frac, backend)?;
@@ -453,14 +490,14 @@ pub fn stacked_pair_fwd_m61<B: PublicGemmTrainBackend>(
 pub fn stacked_pair_bwd_m61<B: PublicGemmTrainBackend>(
     a: &PublicTernaryProj,
     b_proj: &PublicTernaryProj,
-    dy_a: &[Sh3],
-    dy_b: &[Sh3],
+    dy_a: &[Sh],
+    dy_b: &[Sh],
     b: usize,
     ctx: &mut MpcCtx,
     frac: u32,
     loss_scale_shift: u32,
     backend: &mut B,
-) -> Result<Vec<Sh3>, String> {
+) -> Result<Vec<Sh>, String> {
     if a.cols != b_proj.cols || a.signs != b_proj.signs || a.hadamard_block != b_proj.hadamard_block {
         let dxa = a.bwd_m61(dy_a, b, ctx, frac, loss_scale_shift, backend)?;
         let dxb = b_proj.bwd_m61(dy_b, b, ctx, frac, loss_scale_shift, backend)?;
@@ -496,7 +533,7 @@ pub fn stacked_pair_bwd_m61<B: PublicGemmTrainBackend>(
     let sf = choose_public_scale_frac(global_c, frac);
     let gq = quant_m61(global_c, sf);
     for r in 0..b {
-        signed_fwht_sh3(&mut dz[r * k..(r + 1) * k], &a.signs, a.hadamard_block, false);
+        signed_fwht_sh(&mut dz[r * k..(r + 1) * k], &a.signs, a.hadamard_block, false);
     }
     Ok(renorm_cols_m61(ctx, &dz, frot, &[(gq, sf)]))
 }
@@ -506,12 +543,12 @@ pub fn stacked_triple_fwd_m61<B: PublicGemmTrainBackend>(
     a: &PublicTernaryProj,
     b_proj: &PublicTernaryProj,
     c_proj: &PublicTernaryProj,
-    x: &[Sh3],
+    x: &[Sh],
     b: usize,
     ctx: &mut MpcCtx,
     frac: u32,
     backend: &mut B,
-) -> Result<(Vec<Sh3>, Vec<Sh3>, Vec<Sh3>), String> {
+) -> Result<(Vec<Sh>, Vec<Sh>, Vec<Sh>), String> {
     if a.cols != b_proj.cols
         || a.cols != c_proj.cols
         || a.signs != b_proj.signs
@@ -578,15 +615,15 @@ pub fn stacked_triple_bwd_m61<B: PublicGemmTrainBackend>(
     a: &PublicTernaryProj,
     b_proj: &PublicTernaryProj,
     c_proj: &PublicTernaryProj,
-    dy_a: &[Sh3],
-    dy_b: &[Sh3],
-    dy_c: &[Sh3],
+    dy_a: &[Sh],
+    dy_b: &[Sh],
+    dy_c: &[Sh],
     b: usize,
     ctx: &mut MpcCtx,
     frac: u32,
     loss_scale_shift: u32,
     backend: &mut B,
-) -> Result<Vec<Sh3>, String> {
+) -> Result<Vec<Sh>, String> {
     if a.cols != b_proj.cols
         || a.cols != c_proj.cols
         || a.signs != b_proj.signs
@@ -636,7 +673,7 @@ pub fn stacked_triple_bwd_m61<B: PublicGemmTrainBackend>(
     let sf = choose_public_scale_frac(global_c, frac);
     let gq = quant_m61(global_c, sf);
     for r in 0..b {
-        signed_fwht_sh3(&mut dz[r * k..(r + 1) * k], &a.signs, a.hadamard_block, false);
+        signed_fwht_sh(&mut dz[r * k..(r + 1) * k], &a.signs, a.hadamard_block, false);
     }
     Ok(renorm_cols_m61(ctx, &dz, frot, &[(gq, sf)]))
 }
@@ -682,12 +719,12 @@ impl PublicDenseProj {
         dx
     }
 
-    pub fn fwd_m61(&self, x: &[Sh3], b: usize, ctx: &mut MpcCtx, frac: u32) -> Vec<Sh3> {
+    pub fn fwd_m61(&self, x: &[Sh], b: usize, ctx: &mut MpcCtx, frac: u32) -> Vec<Sh> {
         let wq: Vec<u64> = self.w.iter().map(|&v| quant_m61(v, frac)).collect();
-        let mut acc_all = vec![Sh3::default(); b * self.rows];
+        let mut acc_all = vec![Sh::default(); b * self.rows];
         for r in 0..b {
             for i in 0..self.rows {
-                let mut acc = Sh3::default();
+                let mut acc = Sh::default();
                 for c in 0..self.cols {
                     acc = MpcCtx::add(acc, MpcCtx::mul_pub(x[r * self.cols + c], wq[i * self.cols + c]));
                 }
@@ -697,12 +734,12 @@ impl PublicDenseProj {
         ctx.trunc_slice(&acc_all, frac)
     }
 
-    pub fn bwd_m61(&self, dy: &[Sh3], b: usize, ctx: &mut MpcCtx, frac: u32) -> Vec<Sh3> {
+    pub fn bwd_m61(&self, dy: &[Sh], b: usize, ctx: &mut MpcCtx, frac: u32) -> Vec<Sh> {
         let wq: Vec<u64> = self.w.iter().map(|&v| quant_m61(v, frac)).collect();
-        let mut acc_all = vec![Sh3::default(); b * self.cols];
+        let mut acc_all = vec![Sh::default(); b * self.cols];
         for r in 0..b {
             for c in 0..self.cols {
-                let mut acc = Sh3::default();
+                let mut acc = Sh::default();
                 for i in 0..self.rows {
                     acc = MpcCtx::add(acc, MpcCtx::mul_pub(dy[r * self.rows + i], wq[i * self.cols + c]));
                 }
@@ -742,7 +779,7 @@ pub trait PublicGemmTrainBackend {
     fn public_gemm_m61(
         &mut self,
         tag: u64,
-        x_sh: &[Sh3],
+        x_sh: &[Sh],
         w_int: &[i32],
         b: usize,
         k: usize,
@@ -750,18 +787,18 @@ pub trait PublicGemmTrainBackend {
         ctx: &mut MpcCtx,
         frac: u32,
         pub_mag_bits: u32,
-    ) -> Result<Vec<Sh3>, String>;
+    ) -> Result<Vec<Sh>, String>;
 
     /// Forward Hadamard-rotated public GEMM `H_block(signs * X) * W_int`.
     ///
-    /// Default implementation applies local 0-round `signed_fwht_sh3` on `M61` shares before delegating to
+    /// Default implementation applies local 0-round `signed_fwht_sh` on `M61` shares before delegating to
     /// [`Self::public_gemm_m61`]. Backends with fused algebraic Hadamard query packing (such as
     /// [`PackedFountainTrainBackend`] via `RegimeBSessionMaterial`) override this to fuse
     /// `L(x) = H_block(signs * x)` directly inside `build_fused_packed_query` + `gpu_unpack_fused_query`.
     fn public_hadamard_fwd_gemm_m61(
         &mut self,
         tag: u64,
-        x_sh: &[Sh3],
+        x_sh: &[Sh],
         signs: &[i8],
         hadamard_block: usize,
         w_int: &[i32],
@@ -771,10 +808,10 @@ pub trait PublicGemmTrainBackend {
         ctx: &mut MpcCtx,
         frac: u32,
         pub_mag_bits_unrotated: u32,
-    ) -> Result<Vec<Sh3>, String> {
+    ) -> Result<Vec<Sh>, String> {
         let mut xr = x_sh.to_vec();
         for r in 0..b {
-            signed_fwht_sh3(&mut xr[r * k..(r + 1) * k], signs, hadamard_block, true);
+            signed_fwht_sh(&mut xr[r * k..(r + 1) * k], signs, hadamard_block, true);
         }
         let (frot, _) = hadamard_frot_and_adj(hadamard_block);
         self.public_gemm_m61(tag, &xr, w_int, b, k, n, ctx, frac, pub_mag_bits_unrotated + frot)
@@ -807,7 +844,7 @@ impl PublicGemmTrainBackend for ClearRefTrainBackend {
     fn public_gemm_m61(
         &mut self,
         _tag: u64,
-        x_sh: &[Sh3],
+        x_sh: &[Sh],
         w_int: &[i32],
         b: usize,
         k: usize,
@@ -815,11 +852,11 @@ impl PublicGemmTrainBackend for ClearRefTrainBackend {
         _ctx: &mut MpcCtx,
         _frac: u32,
         _pub_mag_bits: u32,
-    ) -> Result<Vec<Sh3>, String> {
+    ) -> Result<Vec<Sh>, String> {
         if x_sh.len() != b * k || w_int.len() != k * n {
             return Err("ClearRefTrainBackend shape mismatch".into());
         }
-        let mut out = vec![Sh3::default(); b * n];
+        let mut out = vec![Sh::default(); b * n];
         for r in 0..b {
             for c in 0..k {
                 let xv = x_sh[r * k + c];
@@ -903,10 +940,10 @@ pub struct SprayedConfig {
     pub byzantine_rate: f64,
     /// Legacy single-limb target bits (kept for compatibility; 2-prime CRT achieves `pub_shift = 0` up to `2^58`).
     pub target_int_bits: u32,
-    /// 256-bit CSPRNG session key used to derive independent per-custodian ramp/probe keys.
+    /// 256-bit CSPRNG session key used to derive independent per-holder ramp/probe keys.
     pub session_key: [u8; 32],
-    /// Route each custodian `p in 0..3` to a strictly disjoint worker fleet (`worker_fleet_id = p + 1`)
-    /// so no colluding worker subset ever observes droplets from more than one custodian.
+    /// Route each holder `h` to a strictly disjoint worker fleet (`worker_fleet_id = h + 1`) so no colluding
+    /// worker subset ever observes droplets from more than one holder (`t + 1` holders' shares reconstruct).
     pub disjoint_custodian_fleets: bool,
 }
 
@@ -948,11 +985,11 @@ impl SprayedConfig {
 /// Never reconstructs cleartext activations or cotangents:
 /// 1. Enforces the exact 2-prime CRT range guard (`CRT_SAFE_RANGE = 2^58`, with NO dead `.max(1)` clamp!),
 ///    yielding `pub_shift = 0` (zero input pre-truncation loss!) even at 27B `K = 34816, g128 lq = 127`;
-/// 2. Converts `M61` shares into 3-party `(P31_A, P31_B)` additive shares via unbiased 1-round uniform-pad
+/// 2. Converts `M61` shares into `N`-holder Shamir `(P31_A, P31_B)` shares via unbiased 1-round uniform-pad
 ///    [`MpcCtx::convert_m61_to_mod_q`];
-/// 3. Each custodian `p in 0..3` independently sprays both CRT limbs under its own BLAKE3-derived key
+/// 3. Each holder independently sprays both CRT limbs of its shares under its own BLAKE3-derived key
 ///    to a **disjoint worker fleet** with 2-probe private Freivalds verification strictly before peeling;
-/// 4. Lifts the 3-party `(P31_A, P31_B)` output shares directly back to `M61` via oblivious Garner CRT
+/// 4. Lifts the `N`-holder `(P31_A, P31_B)` output shares directly back to `M61` via oblivious Garner CRT
 ///    [`MpcCtx::convert_crt2_to_m61`] without opening any secret.
 #[derive(Clone, Debug)]
 pub struct SprayedDropletTrainBackend {
@@ -962,9 +999,9 @@ pub struct SprayedDropletTrainBackend {
     call_seq: u64,
     /// Public shift selected on the most recent `public_gemm_m61` call (`0` across all 27B `g128` widths).
     pub last_pub_shift: u32,
-    /// Worker fleet IDs dispatched per custodian `p in 0..3` (pairwise distinct when `disjoint_custodian_fleets`).
-    pub fleet_ids_dispatched: [u64; 3],
-    /// Total 31-bit CRT limbs sprayed across all custodians.
+    /// Worker fleet IDs dispatched per holder (pairwise distinct when `disjoint_custodian_fleets`).
+    pub fleet_ids_dispatched: Vec<u64>,
+    /// Total 31-bit CRT limbs sprayed across all holders.
     pub crt_limbs_sprayed: u64,
 }
 
@@ -984,7 +1021,7 @@ impl SprayedDropletTrainBackend {
             session_nonce,
             call_seq: 0,
             last_pub_shift: 0,
-            fleet_ids_dispatched: [0; 3],
+            fleet_ids_dispatched: Vec::new(),
             crt_limbs_sprayed: 0,
         }
     }
@@ -1004,7 +1041,7 @@ impl SprayedDropletTrainBackend {
             session_nonce,
             call_seq: initial_call_seq,
             last_pub_shift: 0,
-            fleet_ids_dispatched: [0; 3],
+            fleet_ids_dispatched: Vec::new(),
             crt_limbs_sprayed: 0,
         }
     }
@@ -1043,7 +1080,7 @@ impl SprayedDropletTrainBackend {
             1
         };
         let rb = b / k_blocks;
-        // Disjoint fleets give each custodian independent collusion isolation; shared fleet raises ramp_t >= 3.
+        // Disjoint fleets give each holder independent collusion isolation; shared fleet raises ramp_t >= 3.
         let min_ramp = if self.cfg.disjoint_custodian_fleets { 2 } else { 3 };
         let ramp_t = self.cfg.ramp_t.max(min_ramp);
         let total_unknowns = k_blocks + ramp_t;
@@ -1053,12 +1090,13 @@ impl SprayedDropletTrainBackend {
         } else {
             1
         };
-        if (party_id as usize) < 3 {
-            self.fleet_ids_dispatched[party_id as usize] = worker_fleet_id;
+        if self.fleet_ids_dispatched.len() <= party_id as usize {
+            self.fleet_ids_dispatched.resize(party_id as usize + 1, 0);
         }
+        self.fleet_ids_dispatched[party_id as usize] = worker_fleet_id;
 
         self.call_seq = self.call_seq.checked_add(1).ok_or("SprayedDropletTrainBackend call_seq overflow")?;
-        // Per-custodian BLAKE3-256 key + collision-free fixed-width domain-separated CSPRNG stream.
+        // Per-holder BLAKE3-256 key + collision-free fixed-width domain-separated CSPRNG stream.
         let mut party_h = blake3::Hasher::new_keyed(&self.cfg.session_key);
         party_h.update(b"bonsai-lora/drgbrth1-crt-1d/v2");
         party_h.update(&self.session_nonce);
@@ -1328,7 +1366,7 @@ impl PublicGemmTrainBackend for SprayedDropletTrainBackend {
     fn public_gemm_m61(
         &mut self,
         tag: u64,
-        x_sh: &[Sh3],
+        x_sh: &[Sh],
         w_int: &[i32],
         b: usize,
         k: usize,
@@ -1336,7 +1374,7 @@ impl PublicGemmTrainBackend for SprayedDropletTrainBackend {
         ctx: &mut MpcCtx,
         _frac: u32,
         pub_mag_bits: u32,
-    ) -> Result<Vec<Sh3>, String> {
+    ) -> Result<Vec<Sh>, String> {
         if x_sh.len() != b * k || w_int.len() != k * n {
             return Err("SprayedDropletTrainBackend shape mismatch".into());
         }
@@ -1358,37 +1396,30 @@ impl PublicGemmTrainBackend for SprayedDropletTrainBackend {
         let pub_shift = pub_mag_bits.saturating_sub(avail_bits);
         self.last_pub_shift = pub_shift;
 
-        // 2. Convert M61 shares (with pub_shift == 0 across all 27B widths!) into 3-party (P31_A, P31_B) shares.
-        // Both CRT limbs come from ONE masked opening per element.
+        // 2. Convert M61 shares (with pub_shift == 0 across all 27B widths!) into N-holder Shamir (P31_A, P31_B)
+        //    shares. Both CRT limbs come from ONE masked opening per element.
         let truncated = ctx.trunc_slice(x_sh, pub_shift);
         let limbs = ctx.convert_m61_to_mod_qs_slice(&truncated, &[P31_A as u64, P31_B as u64]);
-        let mut x_a_parties = [vec![0u32; b * k], vec![0u32; b * k], vec![0u32; b * k]];
-        let mut x_b_parties = [vec![0u32; b * k], vec![0u32; b * k], vec![0u32; b * k]];
-        for idx in 0..b * k {
-            for p in 0..3 {
-                x_a_parties[p][idx] = limbs[0][idx][p] as u32;
-                x_b_parties[p][idx] = limbs[1][idx][p] as u32;
-            }
-        }
+        let nh = ctx.holders();
 
-        // 3. Each custodian independently sprays BOTH 31-bit CRT limbs to its OWN disjoint worker fleet!
-        let mut y_a_parties = [Vec::new(), Vec::new(), Vec::new()];
-        let mut y_b_parties = [Vec::new(), Vec::new(), Vec::new()];
-        for p in 0..3 {
-            y_a_parties[p] = self.spray_prime31_field_matmul(P31_A, p as u8, 0, tag, &x_a_parties[p], w_int, b, k, n)?;
-            y_b_parties[p] = self.spray_prime31_field_matmul(P31_B, p as u8, 1, tag, &x_b_parties[p], w_int, b, k, n)?;
+        // 3. Each holder independently sprays BOTH 31-bit CRT limbs of its own shares to its OWN disjoint worker
+        //    fleet. The public GEMM is linear, so holder h's outputs are its Shamir shares of y.
+        let mut y_a = Vec::with_capacity(nh);
+        let mut y_b = Vec::with_capacity(nh);
+        for h in 0..nh {
+            let xa: Vec<u32> = limbs[0].iter().map(|s| s.lane(h) as u32).collect();
+            let xb: Vec<u32> = limbs[1].iter().map(|s| s.lane(h) as u32).collect();
+            y_a.push(self.spray_prime31_field_matmul(P31_A, h as u8, 0, tag, &xa, w_int, b, k, n)?);
+            y_b.push(self.spray_prime31_field_matmul(P31_B, h as u8, 1, tag, &xb, w_int, b, k, n)?);
         }
 
         // 4. Oblivious 2-prime Garner CRT lift back into M61 shares (ZERO open_raw!) and local 2^pub_shift rescale.
         let scale_back = to_m61(1i128 << pub_shift);
-        let ya: Vec<[u64; 3]> = (0..b * n)
-            .map(|i| [y_a_parties[0][i] as u64, y_a_parties[1][i] as u64, y_a_parties[2][i] as u64])
-            .collect();
-        let yb: Vec<[u64; 3]> = (0..b * n)
-            .map(|i| [y_b_parties[0][i] as u64, y_b_parties[1][i] as u64, y_b_parties[2][i] as u64])
-            .collect();
+        let gather = |ys: &[Vec<u32>], i: usize| ShQ::from_lanes(&ys.iter().map(|v| v[i] as u64).collect::<Vec<_>>());
+        let ya: Vec<ShQ> = (0..b * n).map(|i| gather(&y_a, i)).collect();
+        let yb: Vec<ShQ> = (0..b * n).map(|i| gather(&y_b, i)).collect();
         let lifted = ctx.convert_crt2_to_m61_slice(&ya, P31_A as u64, &yb, P31_B as u64, INV_P31_A_MOD_P31_B);
-        let out: Vec<Sh3> =
+        let out: Vec<Sh> =
             lifted.into_iter().map(|y_sh| if pub_shift == 0 { y_sh } else { MpcCtx::mul_pub(y_sh, scale_back) }).collect();
         self.stats.calls += 1;
         self.stats.total_rows += b as u64;
@@ -1701,25 +1732,30 @@ struct StreamSchedule {
 /// pre-decrypt verification.
 ///
 /// Security invariants:
-/// - **Zero cleartext phase or mask opening:** NEVER opens `z_masked` or `y + m` in clear. Each custodian `p`
-///   computes local additive share `z_p in Z_{Q_STREAM}` of `Delta * y_q + e_total`, lifts `(z_0, z_1, z_2)`
-///   directly into `M61` shares via [`MpcCtx::convert_q_stream_to_m61`], and rounds obliviously with `ctx.trunc`.
+/// - **Zero cleartext phase or mask opening:** NEVER opens `z_masked` or `y + m` in clear. Each holder `h`
+///   computes its Shamir share `z_h in Z_{Q_STREAM}` of `Delta * y_q + e_total` from its degree-`t` key share,
+///   lifts `[z]` directly into `M61` shares via [`MpcCtx::convert_q_stream_to_m61`], and rounds obliviously with
+///   `ctx.trunc`.
 ///   Zero smudge noise required, zero RLWE noise leaked, zero plaintext bits leaked.
 /// - **Zero decryption oracle:** Strictly BEFORE touching `secret_hat_shares`, verifies exact `(a1, a2)` against
 ///   the public `c1`-only Horner chains AND verifies `b_star` via 2-probe private `DirectStreamSketch` adjoint
 ///   `<rho, b*> == <rho, B_in W> + <H'^T rho, ksk_b>` (never trusting the server's `m_mask`).
 /// - **Verified noise floor + balanced-radix slicing:** Enforces `StreamParams::packing_noise_bound` (`delta_bits >= 25`
-///   at `n = 2048` / `>= 26` at `n = 4096`), uses full `CBD(20)` (`STREAM_CBD_ETA`) for `ksk` and `CBD(7)` per
-///   custodian (`CBD(21)` sum), slices wide `g128` (`lq <= 127`) inputs into exact balanced-radix planes, and
+///   at `n = 2048` / `>= 26` at `n = 4096`), uses full `CBD(20)` (`STREAM_CBD_ETA`) for `ksk` and
+///   `CBD(ceil(20 / (t + 1)))` from each of `t + 1` Shamir-sharing noise contributors (no `t` holders know the
+///   total query noise), slices wide `g128` (`lq <= 127`) inputs into exact balanced-radix planes, and
 ///   derives `A_r` via collision-free BLAKE3-256 keyed XOF over `(crs, session_nonce, params, call_seq, plane, tag, r, blk)`.
 pub struct SingleKskMultiAStreamTrainBackend {
     pub params: StreamParams,
     ntt: NativeNttQ,
     crs: Digest,
     session_nonce: [u8; 32],
-    /// 3-party additive NTT shares of `s` and `tau_{-1}(s)` (sum_p s_p == s mod Q_STREAM).
-    secret_hat_shares: [Vec<u64>; 3],
-    secret_neg1_hat_shares: [Vec<u64>; 3],
+    /// Committee geometry of the key sharing (must match the `MpcCtx` the backend serves).
+    holders: usize,
+    t: usize,
+    /// Per-holder NTT Shamir shares of `s` and `tau_{-1}(s)` over `F_{Q_STREAM}` (degree `t`).
+    secret_hat_shares: Vec<Vec<u64>>,
+    secret_neg1_hat_shares: Vec<Vec<u64>>,
     /// Custodians' own uploaded `ksk_b` polynomials (`b_l = -a_l s + e_l + g_l tau_5(s)`), read by the
     /// pre-decrypt `DirectStreamSketch` verifier without ever accessing `secret_hat_shares`.
     ksk_b_raw: Vec<Vec<u64>>,
@@ -1729,7 +1765,10 @@ pub struct SingleKskMultiAStreamTrainBackend {
     ksk_a_minus_hat: Vec<Vec<u64>>,
     ksk_b_minus_hat: Vec<Vec<u64>>,
     call_seq: u64,
-    party_rngs: [DetRng; 3],
+    /// Holder-local streams of the `t + 1` query-noise contributors.
+    contributor_rngs: Vec<DetRng>,
+    /// Client stream sharing cleartext test inputs (`eval_exact_int_matmul`).
+    client_rng: DetRng,
     verifier_rng: DetRng,
     pub inject_tamper_next: bool,
     pub inject_tamper_mode: StreamTamperMode,
@@ -1752,13 +1791,18 @@ impl Drop for SingleKskMultiAStreamTrainBackend {
 }
 
 impl SingleKskMultiAStreamTrainBackend {
-    /// Deterministic CSPRNG-seeded backend for reproducible tests.
+    /// Deterministic CSPRNG-seeded backend for reproducible tests (`(1, 3, 0)` committee).
     pub fn new(params: StreamParams, seed: u64) -> Self {
+        Self::new_for_committee(params, seed, &Committee::three_party())
+    }
+
+    /// Deterministic CSPRNG-seeded backend whose RLWE key is Shamir-shared over `committee`.
+    pub fn new_for_committee(params: StreamParams, seed: u64, committee: &Committee) -> Self {
         let mut h = blake3::Hasher::new_derive_key("bonsai-lora/stream-backend/test-seed/v2");
         h.update(&seed.to_le_bytes());
         let session_key = *h.finalize().as_bytes();
         let session_nonce = *blake3::keyed_hash(&session_key, b"bonsai-lora/stream-backend/nonce/v2").as_bytes();
-        Self::new_with_session_nonce(params, session_key, session_nonce)
+        Self::new_with_session_nonce_for(params, session_key, session_nonce, committee)
     }
 
     /// Ephemeral OS-entropy backend (`getrandom`) generating a fresh 256-bit key & `session_nonce` per session.
@@ -1772,34 +1816,50 @@ impl SingleKskMultiAStreamTrainBackend {
 
     /// Construct with explicit 256-bit `session_key` and unique `session_nonce` (never reuse across restarts!).
     pub fn new_with_session_nonce(params: StreamParams, session_key: [u8; 32], session_nonce: [u8; 32]) -> Self {
+        Self::new_with_session_nonce_for(params, session_key, session_nonce, &Committee::three_party())
+    }
+
+    /// Construct over `committee` with explicit 256-bit `session_key` and unique `session_nonce`.
+    pub fn new_with_session_nonce_for(
+        params: StreamParams,
+        session_key: [u8; 32],
+        session_nonce: [u8; 32],
+        committee: &Committee,
+    ) -> Self {
         assert!(params.executable(), "StreamParams must use 58-bit Q_STREAM");
         let n = params.n;
+        let (holders, t) = (committee.n, committee.t);
         let ntt = NativeNttQ::new(n);
         let master = DetRng::from_key(session_key);
-        let mut keygen_rng = master.derive_substream(b"bonsai-lora/stream/keygen/v2");
-        let party_rngs = [
-            master.derive_substream(b"bonsai-lora/stream/party-0/v2"),
-            master.derive_substream(b"bonsai-lora/stream/party-1/v2"),
-            master.derive_substream(b"bonsai-lora/stream/party-2/v2"),
-        ];
-        let verifier_rng = master.derive_substream(b"bonsai-lora/stream/verifier/v2");
+        let mut keygen_rng = master.derive_substream(b"bonsai-lora/stream/keygen/v3");
+        let contributor_rngs = (0..=t)
+            .map(|h| {
+                let mut label = b"bonsai-lora/stream/noise-contributor/v3/".to_vec();
+                label.extend_from_slice(&(h as u64).to_le_bytes());
+                master.derive_substream(&label)
+            })
+            .collect();
+        let client_rng = master.derive_substream(b"bonsai-lora/stream/client/v3");
+        let verifier_rng = master.derive_substream(b"bonsai-lora/stream/verifier/v3");
 
         let mut crs = [0u8; 32];
         keygen_rng.fill_bytes(&mut crs);
 
-        // Single ternary RLWE secret s split into 3 unbiased additive Q_STREAM custodian shares.
+        // Single ternary RLWE secret s, degree-t Shamir-shared over F_{Q_STREAM} to every holder.
         let secret_q: Vec<u64> = (0..n).map(|_| res_q(keygen_rng.below(3) as i128 - 1)).collect();
-        let mut s_shares = [vec![0u64; n], vec![0u64; n], vec![0u64; n]];
+        let mut s_shares = vec![vec![0u64; n]; holders];
         for c in 0..n {
-            let a = keygen_rng.below(Q_STREAM);
-            let b = keygen_rng.below(Q_STREAM);
-            s_shares[0][c] = a;
-            s_shares[1][c] = b;
-            s_shares[2][c] = subq(subq(secret_q[c], a), b);
+            let sh = shamir_share_q(&mut keygen_rng, secret_q[c], t, holders);
+            for h in 0..holders {
+                s_shares[h][c] = sh.lane(h);
+            }
         }
-        let secret_hat_shares: [Vec<u64>; 3] = std::array::from_fn(|p| ntt.fwd_negacyclic(&s_shares[p]));
-        let secret_neg1_hat_shares: [Vec<u64>; 3] =
-            std::array::from_fn(|p| ntt.fwd_negacyclic(&tau(2 * n - 1, &s_shares[p])));
+        let secret_hat_shares: Vec<Vec<u64>> = s_shares.iter().map(|s| ntt.fwd_negacyclic(s)).collect();
+        let secret_neg1_hat_shares: Vec<Vec<u64>> =
+            s_shares.iter().map(|s| ntt.fwd_negacyclic(&tau(2 * n - 1, s))).collect();
+        for s in &mut s_shares {
+            s.zeroize();
+        }
 
         // Single Galois key ksk = (a_l, b_l) with full CBD(STREAM_CBD_ETA = 20) lattice error distribution!
         let secret_t5 = tau(5, &secret_q);
@@ -1831,6 +1891,8 @@ impl SingleKskMultiAStreamTrainBackend {
             ntt,
             crs,
             session_nonce,
+            holders,
+            t,
             secret_hat_shares,
             secret_neg1_hat_shares,
             ksk_b_raw: ksk_b,
@@ -1839,7 +1901,8 @@ impl SingleKskMultiAStreamTrainBackend {
             ksk_a_minus_hat,
             ksk_b_minus_hat,
             call_seq: 0,
-            party_rngs,
+            contributor_rngs,
+            client_rng,
             verifier_rng,
             inject_tamper_next: false,
             inject_tamper_mode: StreamTamperMode::None,
@@ -1933,8 +1996,9 @@ impl SingleKskMultiAStreamTrainBackend {
         col_l1_max = col_l1_max.max(1);
 
         let tau_pack = self.params.packing_noise_bound(entries);
-        // 3 additive custodians with CBD(7) each sum to CBD(21) (var = 10.5, max abs = 21).
-        let eta_scan = (3 * PARTY_QUERY_CBD_ETA) as f64;
+        // t + 1 noise contributors with CBD(eta_c) each sum to CBD((t + 1) eta_c) >= CBD(STREAM_CBD_ETA).
+        let contributors = self.t + 1;
+        let eta_scan = (contributors as u32 * query_contributor_eta(contributors)) as f64;
         let tau_scan = bernstein_tau(
             eta_scan / 2.0,
             col_l2sq_max as f64,
@@ -1992,7 +2056,7 @@ impl SingleKskMultiAStreamTrainBackend {
     }
 
     /// Core split-key encrypt -> server scan -> Single-`ksk` packing -> **Full `DirectStreamSketch` + `(a1, a2)`
-    /// pre-decrypt verification** over 3-party `Q_STREAM` additive shares `x_q_shares`.
+    /// pre-decrypt verification** over `N`-holder Shamir `Q_STREAM` shares `x_q_shares`.
     ///
     /// Strictly BEFORE returning `(b_stars, a1s, a2s)` (and strictly before ANY read of `secret_hat_shares`
     /// for decryption), verifies BOTH `(a1, a2)` against the public `c1`-only Horner chains AND `b_star` via
@@ -2001,12 +2065,13 @@ impl SingleKskMultiAStreamTrainBackend {
         &mut self,
         tag: u64,
         plane_idx: u32,
-        x_q_shares: &[Vec<u64>; 3],
+        x_q_shares: &[ShQ],
         w_int: &[i32],
         b: usize,
         k: usize,
         n_cols: usize,
         delta_bits: u32,
+        open_ct: &mut dyn FnMut(&[ShQ]) -> Vec<u64>,
     ) -> Result<(Vec<Vec<u64>>, Vec<Vec<u64>>, Vec<Vec<u64>>), String> {
         let n = self.params.n;
         let two_n = 2 * n;
@@ -2016,34 +2081,47 @@ impl SingleKskMultiAStreamTrainBackend {
             return Err(format!("Delta = 2^{delta_bits} failed Proth alignment with Q_STREAM"));
         }
 
-        // 1. Split-key encryption: each custodian p computes B_{in,p}^(r) = -s_p * A_r + e_{p,r} + Delta * u_p
-        //    using its OWN independent CSPRNG stream and collision-free BLAKE3 A_r derivation (ZERO cleartext x!).
+        // 1. Split-key encryption: holder h computes its Shamir share ct_h = -s_h * A_r + eps_h + Delta * x_h of
+        //    B_in = -s * A_r + e + Delta * x, where eps is the sum of the t + 1 contributors' Shamir-shared CBD noise
+        //    (no t holders know e). B_in is an RLWE ciphertext, public by design: it is robustly opened (SCRAPE +
+        //    Berlekamp-Welch over F_{Q_STREAM}) with collision-free BLAKE3 A_r derivation (ZERO cleartext x!).
         self.call_seq = self.call_seq.checked_add(1).ok_or("call_seq overflow")?;
         let call_seq = self.call_seq;
+        let (holders, t) = (self.holders, self.t);
+        let eta_c = query_contributor_eta(t + 1);
         let mut a_rows_hat: Vec<Vec<Vec<u64>>> = Vec::with_capacity(b);
-        let mut b_in = vec![0u64; b * k];
+        let mut ct_lanes = vec![[0u64; MAX_HOLDERS]; b * k];
         for r in 0..b {
             let mut row_a_hat = Vec::with_capacity(k_blocks);
             for blk in 0..k_blocks {
                 let a_poly = self.expand_a_block_train(call_seq, plane_idx, tag, r as u64, blk as u64);
                 let a_hat = self.ntt.fwd_negacyclic(&a_poly);
-                for p in 0..3 {
-                    let sa_p = self.ntt.mul_specs(&a_hat, &self.secret_hat_shares[p]);
+                for h in 0..holders {
+                    let sa_h = self.ntt.mul_specs(&a_hat, &self.secret_hat_shares[h]);
                     for c in 0..n {
                         let col = blk * n + c;
                         if col >= k {
                             break;
                         }
-                        let e_p = Self::sample_cbd_eta(&mut self.party_rngs[p], PARTY_QUERY_CBD_ETA);
-                        let msg_p = mulq(x_q_shares[p][r * k + col], delta);
-                        let share_ct = addq(addq(negq(sa_p[c]), res_q(e_p as i128)), msg_p);
-                        b_in[r * k + col] = addq(b_in[r * k + col], share_ct);
+                        let msg_h = mulq(x_q_shares[r * k + col].lane(h), delta);
+                        ct_lanes[r * k + col][h] = addq(negq(sa_h[c]), msg_h);
                     }
                 }
                 row_a_hat.push(a_hat);
             }
             a_rows_hat.push(row_a_hat);
         }
+        for lanes in &mut ct_lanes {
+            for rng in &mut self.contributor_rngs {
+                let e_j = Self::sample_cbd_eta(rng, eta_c);
+                let eps = shamir_share_q(rng, res_q(e_j as i128), t, holders);
+                for (h, lane) in lanes.iter_mut().enumerate().take(holders) {
+                    *lane = addq(*lane, eps.lane(h));
+                }
+            }
+        }
+        let cts: Vec<ShQ> = ct_lanes.iter().map(|l| ShQ::from_lanes(&l[..holders])).collect();
+        let b_in = open_ct(&cts);
 
         // 2. Untrusted server scan: Y = B_in * W_int mod Q_STREAM (pure integer GEMM, 0 NTTs).
         let mut y_scan = vec![0u64; b * n_cols];
@@ -2417,17 +2495,25 @@ impl SingleKskMultiAStreamTrainBackend {
         let mut out_acc = vec![0i128; total_outputs];
 
         for (plane_idx, x_plane) in planes.iter().enumerate() {
-            let mut x_q_shares = [vec![0u64; b * k], vec![0u64; b * k], vec![0u64; b * k]];
-            for (i, &v) in x_plane.iter().enumerate() {
-                let vq = res_q(v as i128);
-                let a = self.party_rngs[0].below(Q_STREAM);
-                let b_s = self.party_rngs[1].below(Q_STREAM);
-                x_q_shares[0][i] = a;
-                x_q_shares[1][i] = b_s;
-                x_q_shares[2][i] = subq(subq(vq, a), b_s);
-            }
-            let (b_stars, a1s, a2s) =
-                self.run_split_key_packing(tag, plane_idx as u32, &x_q_shares, w_int, b, k, n_cols, delta_bits)?;
+            let (t, holders) = (self.t, self.holders);
+            let x_q_shares: Vec<ShQ> =
+                x_plane.iter().map(|&v| shamir_share_q(&mut self.client_rng, res_q(v as i128), t, holders)).collect();
+            let rec: Vec<usize> = (0..=t).collect();
+            let lam = lagrange_zero_q(&rec);
+            let mut open_ct = |cts: &[ShQ]| -> Vec<u64> {
+                cts.iter().map(|c| rec.iter().zip(&lam).fold(0u64, |acc, (&h, &l)| addq(acc, mulq(l, c.lane(h))))).collect()
+            };
+            let (b_stars, a1s, a2s) = self.run_split_key_packing(
+                tag,
+                plane_idx as u32,
+                &x_q_shares,
+                w_int,
+                b,
+                k,
+                n_cols,
+                delta_bits,
+                &mut open_ct,
+            )?;
 
             let shift_plane = (plane_idx as u32) * plane_bits;
             for (pblk, ((b_star, a1), a2)) in b_stars.iter().zip(&a1s).zip(&a2s).enumerate() {
@@ -2438,11 +2524,11 @@ impl SingleKskMultiAStreamTrainBackend {
                 let a1_hat = self.ntt.fwd_negacyclic(a1);
                 let a2_hat = self.ntt.fwd_negacyclic(a2);
                 let mut phase = b_star.clone();
-                for p in 0..3 {
-                    let p1 = self.ntt.mul_specs(&a1_hat, &self.secret_hat_shares[p]);
-                    let p2 = self.ntt.mul_specs(&a2_hat, &self.secret_neg1_hat_shares[p]);
+                for (&h, &l) in rec.iter().zip(&lam) {
+                    let p1 = self.ntt.mul_specs(&a1_hat, &self.secret_hat_shares[h]);
+                    let p2 = self.ntt.mul_specs(&a2_hat, &self.secret_neg1_hat_shares[h]);
                     for i in 0..slot_count {
-                        phase[i] = addq(phase[i], addq(p1[i], p2[i]));
+                        phase[i] = addq(phase[i], mulq(l, addq(p1[i], p2[i])));
                     }
                 }
                 for i in 0..slot_count {
@@ -2464,7 +2550,7 @@ impl PublicGemmTrainBackend for SingleKskMultiAStreamTrainBackend {
     fn public_gemm_m61(
         &mut self,
         tag: u64,
-        x_sh: &[Sh3],
+        x_sh: &[Sh],
         w_int: &[i32],
         b: usize,
         k: usize,
@@ -2472,9 +2558,16 @@ impl PublicGemmTrainBackend for SingleKskMultiAStreamTrainBackend {
         ctx: &mut MpcCtx,
         _frac: u32,
         pub_mag_bits: u32,
-    ) -> Result<Vec<Sh3>, String> {
+    ) -> Result<Vec<Sh>, String> {
         if x_sh.len() != b * k || w_int.len() != k * n {
             return Err("SingleKskMultiAStreamTrainBackend shape mismatch".into());
+        }
+        if ctx.holders() != self.holders {
+            return Err(format!(
+                "SingleKskMultiAStreamTrainBackend: RLWE key shared over {} holders, MpcCtx has {}",
+                self.holders,
+                ctx.holders()
+            ));
         }
         // 1. Derive verified delta_bits >= noise floor (e.g. >= 25 at n=2048, >= 26 at n=4096) & balanced-radix plane width.
         let sched = self.derive_stream_schedule(w_int, b, k, n)?;
@@ -2501,40 +2594,45 @@ impl PublicGemmTrainBackend for SingleKskMultiAStreamTrainBackend {
         self.last_noise_bound = sched.total_noise_bound;
 
         // 2. Truncate M61 shares by public shift and obliviously slice into balanced-radix planes (ZERO open_raw!).
-        let mut x_rem: Vec<Sh3> = ctx.trunc_slice(x_sh, pub_shift);
+        let mut x_rem: Vec<Sh> = ctx.trunc_slice(x_sh, pub_shift);
 
         let ring_n = self.params.n;
         let total_outputs = b * n;
-        let mut out = vec![Sh3::default(); total_outputs];
+        let mut out = vec![Sh::default(); total_outputs];
         let base_pub = to_m61(1i128 << plane_bits);
 
         for plane_idx in 0..num_planes {
-            let x_plane: Vec<Sh3> = if plane_idx + 1 == num_planes {
+            let x_plane: Vec<Sh> = if plane_idx + 1 == num_planes {
                 x_rem.clone()
             } else {
                 // Exact balanced-radix digit: d = rem - round(rem / 2^plane_bits) * 2^plane_bits
                 // in [-2^(plane_bits - 1), +2^(plane_bits - 1) - 1], zero rounding error (one batched truncation)!
                 let hi = ctx.trunc_slice(&x_rem, plane_bits);
-                let digits: Vec<Sh3> =
+                let digits: Vec<Sh> =
                     x_rem.iter().zip(&hi).map(|(&rem, &h)| MpcCtx::sub(rem, MpcCtx::mul_pub(h, base_pub))).collect();
                 x_rem = hi;
                 digits
             };
 
-            let mut x_q_shares = [vec![0u64; b * k], vec![0u64; b * k], vec![0u64; b * k]];
-            for (idx, sq) in ctx.convert_m61_to_mod_q_slice(&x_plane, Q_STREAM).into_iter().enumerate() {
-                for p in 0..3 {
-                    x_q_shares[p][idx] = sq[p];
-                }
-            }
+            let x_q_shares = ctx.convert_m61_to_mod_q_slice(&x_plane, Q_STREAM);
 
             // 3. Split-key encrypt -> GPU scan -> Single-ksk packing -> DirectStreamSketch + (a1, a2) verification!
-            let (b_stars, a1s, a2s) =
-                self.run_split_key_packing(tag, plane_idx as u32, &x_q_shares, w_int, b, k, n, delta_bits)?;
+            let mut open_ct = |cts: &[ShQ]| ctx.open_mod_q_batch(OpenKind::ModQ, Q_STREAM, cts);
+            let (b_stars, a1s, a2s) = self.run_split_key_packing(
+                tag,
+                plane_idx as u32,
+                &x_q_shares,
+                w_int,
+                b,
+                k,
+                n,
+                delta_bits,
+                &mut open_ct,
+            )?;
 
             // 4. Oblivious Q_STREAM -> M61 MPC Phase Rounding (ZERO cleartext phase opening, ZERO smudge noise!):
-            //    Each custodian computes local additive share z_p in Z_{Q_STREAM} of z = Delta * y_q + e_total;
-            //    convert (z_0, z_1, z_2) directly into M61 shares [z] and compute [y_q] = ctx.trunc([z], delta_bits)!
+            //    Each holder computes its Shamir share z_h in Z_{Q_STREAM} of z = Delta * y_q + e_total;
+            //    convert [z] directly into M61 shares and compute [y_q] = ctx.trunc([z], delta_bits)!
             let plane_scale = to_m61(1i128 << ((plane_idx as u32) * plane_bits));
             for (pblk, ((b_star, a1), a2)) in b_stars.iter().zip(&a1s).zip(&a2s).enumerate() {
                 let slot_start = pblk * ring_n;
@@ -2544,21 +2642,16 @@ impl PublicGemmTrainBackend for SingleKskMultiAStreamTrainBackend {
                 let a1_hat = self.ntt.fwd_negacyclic(a1);
                 let a2_hat = self.ntt.fwd_negacyclic(a2);
 
-                let mut z_shares = [vec![0u64; slot_count], vec![0u64; slot_count], vec![0u64; slot_count]];
-                for p in 0..3 {
-                    let p1 = self.ntt.mul_specs(&a1_hat, &self.secret_hat_shares[p]);
-                    let p2 = self.ntt.mul_specs(&a2_hat, &self.secret_neg1_hat_shares[p]);
+                let mut z_lanes = vec![[0u64; MAX_HOLDERS]; slot_count];
+                for h in 0..self.holders {
+                    let p1 = self.ntt.mul_specs(&a1_hat, &self.secret_hat_shares[h]);
+                    let p2 = self.ntt.mul_specs(&a2_hat, &self.secret_neg1_hat_shares[h]);
                     for i in 0..slot_count {
-                        let mut zp = addq(p1[i], p2[i]);
-                        if p == 0 {
-                            zp = addq(zp, b_star[i]);
-                        }
-                        z_shares[p][i] = zp;
+                        // b_star is public: the constant polynomial adds it on every holder lane.
+                        z_lanes[i][h] = addq(addq(p1[i], p2[i]), b_star[i]);
                     }
                 }
-
-                let z_q: Vec<[u64; 3]> =
-                    (0..slot_count).map(|i| [z_shares[0][i], z_shares[1][i], z_shares[2][i]]).collect();
+                let z_q: Vec<ShQ> = z_lanes.iter().map(|l| ShQ::from_lanes(&l[..self.holders])).collect();
                 let z_m61 = ctx.convert_mod_q_to_m61_slice(&z_q, Q_STREAM);
                 let y_plane = ctx.trunc_slice(&z_m61, delta_bits);
                 for (i, &y_plane_sh) in y_plane.iter().enumerate() {
@@ -2586,18 +2679,18 @@ impl PublicGemmTrainBackend for SingleKskMultiAStreamTrainBackend {
 
 /// Batched `y[r, c] = trunc(trunc(raw[r, c], frot) * cols[c].0, cols[c].1)` over a row-major tensor whose row
 /// width is `cols.len()` (a single entry broadcasts to every column): two batched truncations in total.
-fn renorm_cols_m61(ctx: &mut MpcCtx, raw: &[Sh3], frot: u32, cols: &[(u64, u32)]) -> Vec<Sh3> {
+fn renorm_cols_m61(ctx: &mut MpcCtx, raw: &[Sh], frot: u32, cols: &[(u64, u32)]) -> Vec<Sh> {
     let n = cols.len();
     let norm = ctx.trunc_slice(raw, frot);
-    let scaled: Vec<Sh3> = norm.iter().enumerate().map(|(i, &v)| MpcCtx::mul_pub(v, cols[i % n].0)).collect();
+    let scaled: Vec<Sh> = norm.iter().enumerate().map(|(i, &v)| MpcCtx::mul_pub(v, cols[i % n].0)).collect();
     let shifts: Vec<u32> = (0..raw.len()).map(|i| cols[i % n].1).collect();
     ctx.trunc_mixed_slice(&scaled, &shifts)
 }
 
 /// Batched optional per-column prescale `trunc(dy * rq, frac)` (`None` columns pass through untouched).
-fn prescale_cols_m61(ctx: &mut MpcCtx, dy: &[Sh3], ratios: &[Option<u64>], frac: u32) -> Vec<Sh3> {
+fn prescale_cols_m61(ctx: &mut MpcCtx, dy: &[Sh], ratios: &[Option<u64>], frac: u32) -> Vec<Sh> {
     let n = ratios.len();
-    let pre: Vec<Sh3> = dy
+    let pre: Vec<Sh> = dy
         .iter()
         .enumerate()
         .map(|(i, &v)| match ratios[i % n] {
@@ -2610,7 +2703,7 @@ fn prescale_cols_m61(ctx: &mut MpcCtx, dy: &[Sh3], ratios: &[Option<u64>], frac:
 }
 
 /// Interleave per-part row-major tensors `[(t_j, width_j)]` into one `b x sum(width_j)` stacked tensor.
-fn interleave_cols(parts: &[(&[Sh3], usize)], b: usize) -> Vec<Sh3> {
+fn interleave_cols(parts: &[(&[Sh], usize)], b: usize) -> Vec<Sh> {
     let mut out = Vec::with_capacity(b * parts.iter().map(|p| p.1).sum::<usize>());
     for r in 0..b {
         for &(t, w) in parts {
@@ -2621,10 +2714,10 @@ fn interleave_cols(parts: &[(&[Sh3], usize)], b: usize) -> Vec<Sh3> {
 }
 
 /// Split a row-major stacked tensor into its per-part row-major tensors of the given widths.
-fn split_cols(y: &[Sh3], widths: &[usize]) -> Vec<Vec<Sh3>> {
+fn split_cols(y: &[Sh], widths: &[usize]) -> Vec<Vec<Sh>> {
     let n_tot: usize = widths.iter().sum();
     let b = y.len() / n_tot;
-    let mut parts: Vec<Vec<Sh3>> = widths.iter().map(|&w| Vec::with_capacity(b * w)).collect();
+    let mut parts: Vec<Vec<Sh>> = widths.iter().map(|&w| Vec::with_capacity(b * w)).collect();
     for row in y.chunks(n_tot) {
         let mut off = 0;
         for (p, &w) in parts.iter_mut().zip(widths) {
@@ -2755,9 +2848,9 @@ pub struct PackedFountainAudit {
     pub cleartext_x_openings: u64,
     /// Cleartext output `y` openings inside the backend (ALWAYS `0`!).
     pub cleartext_y_openings: u64,
-    /// Masked `Sh3 -> N-holder PSS M61` conversions executed.
+    /// Masked `Sh -> N-holder PSS M61` conversions executed.
     pub masked_input_conversions: u64,
-    /// Masked `HighDegreeShare M61 -> Sh3` conversions executed (`Degree2dZeroMask`, Trap 2B safe).
+    /// Masked `HighDegreeShare M61 -> Sh` conversions executed (`Degree2dZeroMask`, Trap 2B safe).
     pub masked_output_conversions: u64,
     /// `DRG-SCRAPE-FS-v1` Fiat-Shamir `MuQuotientScrape` dealer double-sharing batch checks executed.
     pub mu_quotient_scrape_checks: u64,
@@ -2957,11 +3050,12 @@ fn effective_col_l1_max_fused(w_iw: &IntWeight, n_live: usize, hadamard_block: u
 ///
 /// Protocol & security guarantees:
 /// 1. **Zero cleartext openings (`cleartext_x_openings == 0`, `cleartext_y_openings == 0`):**
-///    - Input `Sh3` -> `N`-holder `PssContext` (`M61`, deg `d`) uses 3-custodian `MuQuotientScrape`-verified
-///      (`DRG-SCRAPE-FS-v1` Fiat-Shamir) one-time-pad masked conversion (`ctx.open_masked_uniform`),
+///    - Input `[x]` (`MpcCtx` `(t, N)` Shamir) -> `N`-holder `PssContext` (`M61`, deg `d`) uses a dealer-correlated
+///      `([m], [[m]]_d, [[m]]_{2d})` mask whose packed degrees are `MuQuotientScrape`-verified (`DRG-SCRAPE-FS-v1`),
+///      opening only `x + m` through the `MpcCtx` grief-repellent engine (`ctx.open_masked_batch`),
 ///    - `M61` -> `Q_STREAM` uses exact Mersenne `C_msb` masked conversion opened via
 ///      `PssContext::rotating_king_open_grief_free` (Berlekamp-Welch Byzantine liar recovery & exact holder blame!),
-///    - Output `HighDegreeShare` (`M61`, deg `d + l - 1`) -> `Sh3` uses Trap-2B-safe `Degree2dZeroMask`
+///    - Output `HighDegreeShare` (`M61`, deg `d + l - 1`) -> `[y]` (`MpcCtx` committee) uses Trap-2B-safe `Degree2dZeroMask`
 ///      (degree `d + l - 1`) masked conversion opened via `rotating_king_open_grief_free` (Berlekamp-Welch)!
 /// 2. **Mandatory `[[0]]_{2d}` degree-blinding & fused Hadamard:**
 ///    Every RLWE query is constructed via `RegimeBSessionMaterial::build_fused_packed_query` (always enforcing
@@ -2981,7 +3075,6 @@ pub struct PackedFountainTrainBackend {
     pub ctx_q: PssContext,
     pub ntt: ProthNtt,
     session_nonce: [u8; 32],
-    party_rngs: [FountainRng; 3],
     offline_rng: FountainRng,
     verifier_rng: FountainRng,
     king_seq: usize,
@@ -3030,11 +3123,6 @@ impl PackedFountainTrainBackend {
             h.update(label);
             *h.finalize().as_bytes()
         };
-        let party_rngs = [
-            FountainRng::from_seed_32(derive_seed(b"bonsai-lora/packed-fountain/party-0/v1")),
-            FountainRng::from_seed_32(derive_seed(b"bonsai-lora/packed-fountain/party-1/v1")),
-            FountainRng::from_seed_32(derive_seed(b"bonsai-lora/packed-fountain/party-2/v1")),
-        ];
         let offline_rng = FountainRng::from_seed_32(derive_seed(b"bonsai-lora/packed-fountain/offline/v1"));
         let verifier_rng = FountainRng::from_seed_32(derive_seed(b"bonsai-lora/packed-fountain/verifier/v1"));
 
@@ -3044,7 +3132,6 @@ impl PackedFountainTrainBackend {
             ctx_q,
             ntt,
             session_nonce,
-            party_rngs,
             offline_rng,
             verifier_rng,
             king_seq: 0,
@@ -3258,7 +3345,7 @@ impl PackedFountainTrainBackend {
     fn eval_regime_b_gemm_m61(
         &mut self,
         tag: u64,
-        x_sh: &[Sh3],
+        x_sh: &[Sh],
         signs: Option<&[i8]>,
         hadamard_block: usize,
         w_int: &[i32],
@@ -3267,7 +3354,7 @@ impl PackedFountainTrainBackend {
         n: usize,
         ctx: &mut MpcCtx,
         pub_mag_bits: u32,
-    ) -> Result<Vec<Sh3>, String> {
+    ) -> Result<Vec<Sh>, String> {
         if x_sh.len() != b * k || w_int.len() != k * n {
             return Err("PackedFountainTrainBackend shape mismatch".into());
         }
@@ -3303,17 +3390,17 @@ impl PackedFountainTrainBackend {
         if w_planes.is_empty() {
             self.stats.calls += 1;
             self.stats.total_rows += b as u64;
-            return Ok(vec![Sh3::default(); b * n]);
+            return Ok(vec![Sh::default(); b * n]);
         }
         let num_w_planes = w_planes.len();
 
         // 3. Pad input `M61` shares `x_sh` (b x k -> b x k_pad) with secret-shared zeros.
-        let mut x_pad_sh = vec![Sh3::default(); b * k_pad];
+        let mut x_pad_sh = vec![Sh::default(); b * k_pad];
         for r in 0..b {
             x_pad_sh[r * k_pad..r * k_pad + k].copy_from_slice(&x_sh[r * k..(r + 1) * k]);
         }
 
-        let mut out_sh = vec![Sh3::default(); b * n];
+        let mut out_sh = vec![Sh::default(); b * n];
         let mut last_num_x_planes = 1usize;
         let mut last_k_msg = 0u32;
         let mut last_delta = 0u64;
@@ -3373,7 +3460,7 @@ impl PackedFountainTrainBackend {
                     // Extreme width fallback: apply 0-round local FWHT so eff_col_l1 drops by sqrt(H_block).
                     let mut xr = x_pad_sh.clone();
                     for r in 0..b {
-                        signed_fwht_sh3(&mut xr[r * k_pad..r * k_pad + k], signs.unwrap(), hadamard_block, true);
+                        signed_fwht_sh(&mut xr[r * k_pad..r * k_pad + k], signs.unwrap(), hadamard_block, true);
                     }
                     let (frot, _) = hadamard_frot_and_adj(hadamard_block);
                     (1usize, vec![1i8; k_pad], eff_col_l1_plain, xr, pub_mag_bits + frot)
@@ -3412,11 +3499,11 @@ impl PackedFountainTrainBackend {
             // 6. Oblivious batched balanced-radix slicing in M61 (pub_shift == 0, ZERO open_raw!).
             let mut x_rem = active_x_base_sh;
             for x_plane_idx in 0..num_x_planes {
-                let x_plane_sh: Vec<Sh3> = if x_plane_idx + 1 == num_x_planes {
+                let x_plane_sh: Vec<Sh> = if x_plane_idx + 1 == num_x_planes {
                     x_rem.clone()
                 } else {
                     let hi = ctx.trunc_slice(&x_rem, plane_bits);
-                    let digits: Vec<Sh3> = x_rem
+                    let digits: Vec<Sh> = x_rem
                         .iter()
                         .zip(&hi)
                         .map(|(&rem, &h)| MpcCtx::sub(rem, MpcCtx::mul_pub(h, base_pub_m61)))
@@ -3425,51 +3512,34 @@ impl PackedFountainTrainBackend {
                     digits
                 };
 
-                // 7. Masked Share Conversion `Sh3 (M61)` -> `N-holder PSS [[x_plane]]_{M61, d}` with
-                //    `DRG-SCRAPE-FS-v1` Fiat-Shamir `MuQuotientScrape` double-sharing verification (0 cleartext opens!).
+                // 7. Masked Share Conversion `[x_plane]` (MpcCtx (t, N) Shamir, M61) -> packed `[[x_plane]]_{M61, d}`:
+                //    the offline dealer supplies `[m]` in the MpcCtx committee together with the packed double sharing
+                //    `([[m]]_d, [[m]]_{2d})` (degrees verified by `DRG-SCRAPE-FS-v1` `MuQuotientScrape`); the MpcCtx
+                //    holders robustly open ONLY `z = x + m` for the whole tensor in ONE batch, then
+                //    `[[x]]_d = encode(z) - [[m]]_d` (0 cleartext opens of x).
                 let total_in_blocks = b * blocks_k;
-                let mut dealer_d = Vec::with_capacity(3 * total_in_blocks);
-                let mut dealer_2d = Vec::with_capacity(3 * total_in_blocks);
-                let mut mask_m_sh = Vec::with_capacity(b * k_pad);
-                for _blk_flat in 0..total_in_blocks {
-                    let mut m_cust: [Vec<u64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-                    for p in 0..3 {
-                        let mp: Vec<u64> = (0..l).map(|_| self.party_rngs[p].next_m61()).collect();
-                        let (sd, s2d) = self.ctx_m61.share_double(&mp, &mut self.party_rngs[p]);
-                        dealer_d.push(sd);
-                        dealer_2d.push(s2d);
-                        m_cust[p] = mp;
-                    }
-                    for s in 0..l {
-                        mask_m_sh.push(Sh3([m_cust[0][s], m_cust[1][s], m_cust[2][s]]));
-                    }
-                }
+                let (mask_m_sh, dealer_d, dealer_2d) = ctx.deal_pss_input_masks(&self.ctx_m61, total_in_blocks);
                 let mu_checker = MuQuotientScrape::from_dealer_batch(&self.ctx_m61, &dealer_d, &dealer_2d);
                 self.audit.mu_quotient_scrape_checks += 1;
                 for i in 0..dealer_d.len() {
                     if !mu_checker.verify_dealer(&dealer_d[i], &dealer_2d[i]) {
                         self.audit.mu_quotient_malicious_dealers_rejected += 1;
-                        return Err(format!("MuQuotientScrape rejected corrupted custodian mask dealer #{i}"));
+                        return Err(format!("MuQuotientScrape rejected corrupted mask dealer block #{i}"));
                     }
                 }
+                let masked_x: Vec<Sh> =
+                    x_plane_sh.iter().zip(&mask_m_sh).map(|(&x, &m)| MpcCtx::add(x, m)).collect();
+                let z_all = ctx.open_masked_batch(OpenKind::Conversion, &masked_x);
 
                 let mut sh_x_m61 = vec![vec![vec![0u64; n_h]; blocks_k]; b];
                 for r in 0..b {
                     for blk in 0..blocks_k {
                         let flat_blk = r * blocks_k + blk;
                         let off = r * k_pad + blk * l;
-                        let mut z_slots = vec![0u64; l];
-                        for s in 0..l {
-                            // Strictly uniform one-time-pad masked opening: z = (x + m_0 + m_1 + m_2) mod M61.
-                            z_slots[s] = ctx.open_masked_uniform(MpcCtx::add(x_plane_sh[off + s], mask_m_sh[off + s]));
-                        }
-                        let z_evals = self.ctx_m61.encode_public(&z_slots);
-                        let d0 = &dealer_d[3 * flat_blk];
-                        let d1 = &dealer_d[3 * flat_blk + 1];
-                        let d2 = &dealer_d[3 * flat_blk + 2];
+                        let z_evals = self.ctx_m61.encode_public(&z_all[off..off + l]);
+                        let d_m = &dealer_d[flat_blk];
                         for i in 0..n_h {
-                            let m_sum = m61_add(m61_add(d0[i], d1[i]), d2[i]);
-                            sh_x_m61[r][blk][i] = m61_sub(z_evals[i], m_sum);
+                            sh_x_m61[r][blk][i] = m61_sub(z_evals[i], d_m[i]);
                         }
                     }
                 }
@@ -3647,28 +3717,13 @@ impl PackedFountainTrainBackend {
                         );
                         self.audit.bfv_wrap_lifts_executed += n_sub as u64;
 
-                        // 12. Trap-2B-Safe Masked Conversion `HighDegreeShare (M61, deg d+l-1)` -> `3PC Sh3 (M61)`
-                        //     using `Degree2dZeroMask` + `rotating_king_open_grief_free` (Berlekamp-Welch, 0 cleartext y opens!).
+                        // 12. Trap-2B-Safe Masked Conversion `HighDegreeShare (M61, deg d+l-1)` -> `[y]` in the MpcCtx
+                        //     (t, N) committee: the dealer supplies a `Degree2dZeroMask` `[[u]]_{deg_high}` per block with
+                        //     `[u]` in the MpcCtx committee; only `y + u` is opened (Rotating-King, Berlekamp-Welch).
+                        let (u_sh_all, u_masks) = ctx.deal_pss_output_masks(&self.ctx_m61, sh_y_high_blocks.len(), deg_high)?;
                         for (sb, sh_y_high) in sh_y_high_blocks.into_iter().enumerate() {
                             let blk = blk_start + sb;
-                            let mut u_cust: [Vec<u64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-                            let mut u_mask_shares = vec![0u64; n_h];
-                            for p in 0..3 {
-                                let up: Vec<u64> = (0..l).map(|_| self.party_rngs[p].next_m61()).collect();
-                                let mask_p = Degree2dZeroMask::generate_with_slots(
-                                    &self.ctx_m61,
-                                    &up,
-                                    deg_high,
-                                    &mut self.party_rngs[p],
-                                )
-                                .map_err(|e| format!("Degree2dZeroMask failed: {e}"))?;
-                                for i in 0..n_h {
-                                    u_mask_shares[i] = m61_add(u_mask_shares[i], mask_p.shares()[i]);
-                                }
-                                u_cust[p] = up;
-                            }
-                            let typed_mask = Degree2dZeroMask::new(&self.ctx_m61, u_mask_shares, deg_high)
-                                .map_err(|e| format!("Degree2dZeroMask::new failed: {e}"))?;
+                            let typed_mask = &u_masks[sb];
                             let masked_y: Vec<u64> = (0..n_h)
                                 .map(|i| m61_add(sh_y_high.shares()[i], typed_mask.shares()[i]))
                                 .collect();
@@ -3680,7 +3735,7 @@ impl PackedFountainTrainBackend {
                                 if col >= n {
                                     break;
                                 }
-                                let u_sh = Sh3([u_cust[0][s], u_cust[1][s], u_cust[2][s]]);
+                                let u_sh = u_sh_all[sb * l + s];
                                 let y_plane_sh = MpcCtx::sub(MpcCtx::pub_const(v_slots[s]), u_sh);
                                 let term = if total_scale_i128 == 1 {
                                     y_plane_sh
@@ -3719,7 +3774,7 @@ impl PublicGemmTrainBackend for PackedFountainTrainBackend {
     fn public_gemm_m61(
         &mut self,
         tag: u64,
-        x_sh: &[Sh3],
+        x_sh: &[Sh],
         w_int: &[i32],
         b: usize,
         k: usize,
@@ -3727,14 +3782,14 @@ impl PublicGemmTrainBackend for PackedFountainTrainBackend {
         ctx: &mut MpcCtx,
         _frac: u32,
         pub_mag_bits: u32,
-    ) -> Result<Vec<Sh3>, String> {
+    ) -> Result<Vec<Sh>, String> {
         self.eval_regime_b_gemm_m61(tag, x_sh, None, 1, w_int, b, k, n, ctx, pub_mag_bits)
     }
 
     fn public_hadamard_fwd_gemm_m61(
         &mut self,
         tag: u64,
-        x_sh: &[Sh3],
+        x_sh: &[Sh],
         signs: &[i8],
         hadamard_block: usize,
         w_int: &[i32],
@@ -3744,7 +3799,7 @@ impl PublicGemmTrainBackend for PackedFountainTrainBackend {
         ctx: &mut MpcCtx,
         _frac: u32,
         pub_mag_bits_unrotated: u32,
-    ) -> Result<Vec<Sh3>, String> {
+    ) -> Result<Vec<Sh>, String> {
         self.eval_regime_b_gemm_m61(
             tag,
             x_sh,

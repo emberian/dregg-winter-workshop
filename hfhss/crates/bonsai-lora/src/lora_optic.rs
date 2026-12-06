@@ -14,7 +14,7 @@
 //!    - Round 1: open `g` once (`B x N`), compute `dB = u^T g` and `du = g B^T` in parallel;
 //!    - Round 2: open `du` once (`B x r`), compute `dA = x^T du` and `dx = du A^T` in parallel.
 
-use crate::m61::{quant_m61, DetRng, MaskedMatrix, MpcCtx, Sh3};
+use crate::m61::{quant_m61, DetRng, MaskedMatrix, MpcCtx, Sh};
 use bonsai_model::{BonsaiConfig, LayerKind, ProjKind};
 use serde::{Deserialize, Serialize};
 
@@ -288,9 +288,9 @@ pub struct LoraForwardResidual {
 /// Reverse-mode VJP outputs `(dx, da, db)` of the LoRA monoidal optic `rev: M (x) Y' -> X' (x) (A', B')`.
 #[derive(Clone, Debug)]
 pub struct LoraVjpOutput {
-    pub dx: Vec<Sh3>,
-    pub da: Vec<Sh3>,
-    pub db: Vec<Sh3>,
+    pub dx: Vec<Sh>,
+    pub da: Vec<Sh>,
+    pub db: Vec<Sh>,
     /// Number of online MPC rounds spent in LoRA backward (always `2`).
     pub online_rounds: u64,
 }
@@ -304,9 +304,9 @@ pub struct LoraAdapterM61 {
     pub n: usize,
     pub scale: f64,
     /// `A` master shares at fixed-point `2^frac_master` (`k x r`).
-    pub a_master: Vec<Sh3>,
+    pub a_master: Vec<Sh>,
     /// `B` master shares at fixed-point `2^frac_master` (`r x n`).
-    pub b_master: Vec<Sh3>,
+    pub b_master: Vec<Sh>,
     pub frac_master: u32,
 }
 
@@ -329,8 +329,8 @@ impl LoraAdapterM61 {
     /// multi-microbatch step (`4` microbatches => `8` uses from `1` mask opening!).
     pub fn mask_for_step(&self, ctx: &mut MpcCtx, frac_act: u32) -> MaskedAdapterPair {
         let sh = self.frac_master - frac_act;
-        let a_act: Vec<Sh3> = ctx.trunc_slice(&self.a_master, sh);
-        let b_act: Vec<Sh3> = ctx.trunc_slice(&self.b_master, sh);
+        let a_act: Vec<Sh> = ctx.trunc_slice(&self.a_master, sh);
+        let b_act: Vec<Sh> = ctx.trunc_slice(&self.b_master, sh);
         let a = ctx.mask_matrix(&a_act, self.k, self.r);
         let b = ctx.mask_matrix(&b_act, self.r, self.n);
         // Opening A and B happens in parallel in 1 online matrix-masking round.
@@ -362,7 +362,7 @@ impl LoraAdapterM61 {
         x_masked: &MaskedMatrix,
         ctx: &mut MpcCtx,
         frac_act: u32,
-    ) -> (Vec<Sh3>, LoraForwardResidual) {
+    ) -> (Vec<Sh>, LoraForwardResidual) {
         assert_eq!(x_masked.cols, masks.k);
         let b_tok = x_masked.rows;
         let u = ctx.matmul_masked(x_masked, &masks.a, frac_act);
@@ -370,7 +370,7 @@ impl LoraAdapterM61 {
         let mut y = ctx.matmul_masked(&u_masked, &masks.b, frac_act);
         if (masks.scale - 1.0).abs() > 1e-12 {
             let sq = quant_m61(masks.scale, frac_act);
-            let scaled: Vec<Sh3> = y.iter().map(|&v| MpcCtx::mul_pub(v, sq)).collect();
+            let scaled: Vec<Sh> = y.iter().map(|&v| MpcCtx::mul_pub(v, sq)).collect();
             y = ctx.trunc_slice(&scaled, frac_act);
         }
         masks.fwd_uses += 1;
@@ -383,7 +383,7 @@ impl LoraAdapterM61 {
     pub fn optic_vjp(
         masks: &mut MaskedAdapterPair,
         res: &LoraForwardResidual,
-        dy: &[Sh3],
+        dy: &[Sh],
         ctx: &mut MpcCtx,
         frac_act: u32,
     ) -> LoraVjpOutput {
@@ -391,9 +391,9 @@ impl LoraAdapterM61 {
         assert_eq!(dy.len(), b_tok * masks.n);
 
         // Local 0-round LoRA alpha scaling on cotangent if scale != 1.0.
-        let g_sc: Vec<Sh3> = if (masks.scale - 1.0).abs() > 1e-12 {
+        let g_sc: Vec<Sh> = if (masks.scale - 1.0).abs() > 1e-12 {
             let sq = quant_m61(masks.scale, frac_act);
-            ctx.trunc_slice(&dy.iter().map(|&v| MpcCtx::mul_pub(v, sq)).collect::<Vec<Sh3>>(), frac_act)
+            ctx.trunc_slice(&dy.iter().map(|&v| MpcCtx::mul_pub(v, sq)).collect::<Vec<Sh>>(), frac_act)
         } else {
             dy.to_vec()
         };
@@ -419,7 +419,7 @@ impl LoraAdapterM61 {
 }
 
 /// Accumulate `src` gradient shares into `dst` (local `0`-round `M61` addition across microbatches).
-pub fn accum_grad_sh3(dst: &mut [Sh3], src: &[Sh3]) {
+pub fn accum_grad_sh(dst: &mut [Sh], src: &[Sh]) {
     assert_eq!(dst.len(), src.len());
     for (d, &s) in dst.iter_mut().zip(src) {
         *d = MpcCtx::add(*d, s);
