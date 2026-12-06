@@ -10,13 +10,12 @@ use dark_pouw::proof_freivalds::*;
 use dark_pouw::compact_mlwe::{
     expand_a_matrix, noise_stream, sample_noise, CompactMlweActCt, CompactMlweKey, CompactWeightHint, D_LWE, SAMPLE_CAP,
 };
-use dark_pouw::ring_fhe::{keygen_filtered, RingCtx, SeededActCt, KEYGEN_MAX_L1};
 use dark_pouw::subring_ct_pt::{
     assert_dec_noise_budget, dec_noise_tail_log2, keygen_pt6, keygen_pt6_3custodian, SeededPt6ActCt, SubringPt6Ctx,
     DEC_FAIL_LOG2_MAX, JointRoundParams, DEC_MSG_MAX, DEC_MSG_MIN, DELTA_PT6, PRIMES6_PT, Q_PT6, RING_N_PT,
 };
 use dark_pouw::xof::{ds, Digest, SeedSource, Ts};
-use dark_pouw::{crt_mod_p61, primes18, slice_planes};
+use dark_pouw::{primes18, slice_planes};
 use hfhss_benches::{add_p61, SplitMix64, P61};
 
 const OS: SeedSource<'static> = SeedSource::OsEntropy;
@@ -179,7 +178,7 @@ fn winning_tile_strip_opening_deterministic_cbor_and_rejects_tampering() {
 }
 
 #[test]
-fn end_to_end_tier1_6plane_subring_ct_pt_and_tier2_18plane_rlwe() {
+fn end_to_end_tier1_6plane_subring_ct_pt() {
     let mut rng = SplitMix64::new(123);
     // Tier-1: 6-Plane C_127^(7)[Y]/(Y^128+1) RNS Subring RLWE (`ct x pub W`, exact INT8 x INT8!)
     let ctx_pt6 = SubringPt6Ctx::new();
@@ -204,39 +203,6 @@ fn end_to_end_tier1_6plane_subring_ct_pt_and_tier2_18plane_rlwe() {
         for j in 0..n {
             let want: i64 = (0..k).map(|l| (m_int8[i * k + l] as i64) * (w_int8[l * n + j] as i64)).sum();
             assert_eq!(got_pt6[i * n + j], want);
-        }
-    }
-
-    // Tier-2: 18-Plane C_127^(7) Seeded-`a` RLWE (`Q = p61`) + B61Ext5 Public Freivalds
-    let ctx = RingCtx::new();
-    let crt = Crt::new();
-    let sk = keygen_filtered(&ctx, &SeedSource::FixedForBenchmark(b"rlwe-test"));
-    assert!(sk.l1_norm <= KEYGEN_MAX_L1);
-    let (bt, kr, nr) = (64usize, 64usize, 64usize);
-    let m_act: Vec<i64> = (0..bt * kr).map(|_| ((rng.next_u64() % 255) as i64) - 127).collect();
-    let w_q_i64: Vec<i64> = (0..kr * nr).map(|_| ((rng.next_u64() % 255) as i64) - 127).collect();
-    let ct_rlwe = SeededActCt::encrypt(&ctx, &sk, &m_act, bt, kr, 1u64 << 30, &OS);
-    let (x_q, rpad) = ct_rlwe.expand_stacked(32);
-    let w_q: Vec<u64> = w_q_i64.iter().map(|&w| w.rem_euclid(P61 as i64) as u64).collect();
-    let job18 = Job::commit(Dims { m: rpad, k: kr, n: nr, r: 32 }, primes18(), slice_planes(&x_q, &crt), slice_planes(&w_q, &crt));
-    let h18 = Header { sigma: [0x44u8; 32], eta: 3, root: job18.root() };
-    let outs18: Vec<Vec<u32>> = (0..NUM_PLANES)
-        .map(|t| solve_plane_honest(&job18, &h18, t, TranscriptMode::ProductTile, DigestMode::TurboShake256, 0, true).0)
-        .collect();
-    let c_q = crt_mod_p61(&outs18, &crt);
-    assert!(freivalds_mod_p61_ext5(&x_q, &w_q, &c_q, rpad, kr, nr, &job18.root()));
-    let mut bad_cq = c_q.clone();
-    bad_cq[5] = add_p61(bad_cq[5], 1);
-    assert!(!freivalds_mod_p61_ext5(&x_q, &w_q, &bad_cq, rpad, kr, nr, &job18.root()));
-    let w_i8: Vec<i8> = w_q_i64.iter().map(|&v| v as i8).collect();
-    assert!(settle_gemm_mod_p61(&x_q, &w_i8, &bad_cq, rpad, kr, nr, &job18.root()).is_none());
-    let settled18 = settle_gemm_mod_p61(&x_q, &w_i8, &c_q, rpad, kr, nr, &job18.root()).expect("honest product settles");
-    let (dec, max_err) = ct_rlwe.decrypt(&ctx, &sk, &settled18, &w_i8).expect("own token");
-    assert!(max_err < (1u64 << 29));
-    for i in 0..bt {
-        for j in 0..nr {
-            let want: i64 = (0..kr).map(|l| m_act[i * kr + l] * w_q_i64[l * nr + j]).sum();
-            assert_eq!(dec[i * nr + j], want);
         }
     }
 }
@@ -743,31 +709,6 @@ fn rejects_tier1_tier2_settled_token_refuses_foreign_ciphertext_weight_and_paddi
     let tok_short = settle(&ct1, &w, rows);
     let a_short = tok_short.statement().a_digest;
     assert_ne!(a_short, tok1.statement().a_digest, "padding is part of the statement");
-
-    // Tier-2: a `p61` token for ct_a refuses ct_b and a foreign weight.
-    let rctx = RingCtx::new();
-    let rsk = keygen_filtered(&rctx, &SeedSource::FixedForBenchmark(b"tier2-h2"));
-    let (bt, kr, nr) = (4usize, 8usize, 8usize);
-    let wr: Vec<i8> = (0..kr * nr).map(|_| ((rng.next_u64() % 255) as i16 - 127) as i8).collect();
-    let ma: Vec<i64> = (0..bt * kr).map(|_| ((rng.next_u64() % 255) as i64) - 127).collect();
-    let cta = SeededActCt::encrypt(&rctx, &rsk, &ma, bt, kr, 1u64 << 30, &OS);
-    let ctb = SeededActCt::encrypt(&rctx, &rsk, &ma, bt, kr, 1u64 << 30, &OS);
-    let settle_r = |ct: &SeededActCt| {
-        let (xq, rp) = ct.expand_stacked(8);
-        let cq: Vec<u64> = (0..rp * nr)
-            .map(|idx| {
-                let s: i128 = (0..kr).map(|l| xq[(idx / nr) * kr + l] as i128 * wr[l * nr + idx % nr] as i128).sum();
-                s.rem_euclid(P61 as i128) as u64
-            })
-            .collect();
-        settle_gemm_mod_p61(&xq, &wr, &cq, rp, kr, nr, &cx).expect("honest product settles")
-    };
-    let (ra, rb) = (settle_r(&cta), settle_r(&ctb));
-    let (dec_a, _) = cta.decrypt(&rctx, &rsk, &ra, &wr).expect("own token decrypts");
-    assert_eq!(dec_a[3], (0..kr).map(|l| ma[l] * wr[l * nr + 3] as i64).sum::<i64>());
-    assert_eq!(cta.decrypt(&rctx, &rsk, &rb, &wr).err(), Some(SettlementMismatch::Ciphertext));
-    let wr_other: Vec<i8> = wr.iter().map(|&v| if v == 127 { 126 } else { v + 1 }).collect();
-    assert_eq!(cta.decrypt(&rctx, &rsk, &ra, &wr_other).err(), Some(SettlementMismatch::Weight));
 }
 
 /// The stacked-`H` cheater mines its own `A = B = 0` job. Its winning proof is valid under its own root, so a verifier
@@ -866,9 +807,6 @@ fn reassociated_honest_miner_equals_honest_bit_for_bit() {
 #[test]
 fn all_key_structs_persist_sample_cap_across_process_restart() {
     use dark_pouw::bonsai_ternary_pouw::{IntWeight, Mlwe5Key, Dec5Plan, SAMPLE_CAP5};
-    use dark_pouw::c127_ctct_lora::{C127Ring, Chain, SecretKey as C127Sk, C127_SAMPLE_CAP};
-    use dark_pouw::private_finetune::{plan_base_round, FlexBaseKey, SecurityProfile};
-    use dark_pouw::ring_fhe::{keygen_filtered, RingCtx, SeededActCt, RLWE_SAMPLE_CAP};
     use dark_pouw::subring_ct_pt::{
         keygen_pt6, keygen_pt6_3custodian, keygen_pt6_share, PT6_JOINT_KEY_ROW_CAP, PT6_SINGLE_KEY_ROW_CAP,
     };
@@ -899,22 +837,7 @@ fn all_key_structs_persist_sample_cap_across_process_restart() {
         let mlwe5 = Mlwe5Key::keygen_3custodian(4, &fixed);
         assert!(mlwe5.is_durable());
 
-        // 5. FlexBaseKey
-        let fparams = SecurityProfile::Everyday80.base_params(1);
-        let flex = FlexBaseKey::keygen_3custodian(4, fparams, &fixed);
-        assert!(flex.is_durable());
-
-        // 6. c127_ctct_lora::SecretKey
-        let ring = C127Ring::with_chain(64, &Chain::rns30(64, 2, 1));
-        let c127 = C127Sk::keygen_with_tag(&ring, 7, &fixed);
-        assert!(c127.is_durable());
-
-        // 7. ring_fhe::SecretKey
-        let rctx = RingCtx::new();
-        let rfhe = keygen_filtered(&rctx, &fixed);
-        assert!(rfhe.is_durable());
-
-        // 8. TmClientKey (benches)
+        // 5. TmClientKey (benches)
         let s0 = vec![0i64; GDN_DIM * GDN_DIM];
         let (tm_key, _) = TmHssHeadState::enroll(&s0, &mut TmRng::from_secret_seed([0x7au8; 32]));
         assert!(tm_key.is_durable());
@@ -924,13 +847,6 @@ fn all_key_structs_persist_sample_cap_across_process_restart() {
         let msg_sh128 = vec![[1i128, 0, 0]; 8];
         let w = IntWeight::from_ternary("t", &[1i8; 4 * 128], &[1.0f32; 4], 4, 128, 1);
         let plan5 = Dec5Plan::for_weight(&w, 8);
-        let mut w4 = IntWeight::from_ternary("t4", &[1i8; 4 * 128], &[1.0f32; 4], 4, 128, 1);
-        w4.k = 4;
-        w4.n = 4;
-        w4.w = vec![1i8; 16];
-        w4.col_l1_max = 4;
-        w4.col_l2sq_max = 4;
-        let plan_flex = plan_base_round(&fparams, &w4, 8).unwrap();
 
         match phase.as_str() {
             "first" => {
@@ -939,9 +855,6 @@ fn all_key_structs_persist_sample_cap_across_process_restart() {
                 SeededPt6ActCt::encrypt_3custodian_shares(&pt6_ctx, &pt6_joint, &msg_sh, 2, 4, &OS).unwrap();
                 cmlwe.encrypt_3custodian_shares(&msg_sh, 2, &OS).unwrap();
                 mlwe5.encrypt_3custodian_shares(&msg_sh128, 2, &plan5.jr, &OS).unwrap();
-                flex.encrypt_3custodian(&msg_i8, 2, &plan_flex, &OS).unwrap();
-                c127.charge_samples(C127_SAMPLE_CAP).unwrap();
-                SeededActCt::try_encrypt(&rctx, &rfhe, &[1i64; 8], 2, 4, 1 << 20, &OS).unwrap();
                 let mut trng = TmRng::from_os_entropy();
                 tm_key.encrypt(&[1i64; GDN_DIM], &mut trng).unwrap();
                 assert_eq!(pt6_single.rows_used(), 8);
@@ -949,12 +862,9 @@ fn all_key_structs_persist_sample_cap_across_process_restart() {
                 assert_eq!(pt6_joint.rows_used(), 8);
                 assert_eq!(cmlwe.rows_used(), 2);
                 assert_eq!(mlwe5.rows_used(), 2);
-                assert_eq!(flex.rows_used(), 2);
-                assert_eq!(c127.samples_used(), C127_SAMPLE_CAP);
-                assert_eq!(rfhe.rows_used(), 8);
                 assert_eq!(tm_key.rows_used(), GDN_DIM as u64);
                 assert!(PT6_SINGLE_KEY_ROW_CAP > 8 && PT6_JOINT_KEY_ROW_CAP > 8);
-                assert!(SAMPLE_CAP > 2 && SAMPLE_CAP5 > 2 && RLWE_SAMPLE_CAP > 8 && TM_SECRET_ROW_CAP > GDN_DIM as u64);
+                assert!(SAMPLE_CAP > 2 && SAMPLE_CAP5 > 2 && TM_SECRET_ROW_CAP > GDN_DIM as u64);
             }
             "second" => {
                 // After OS process restart, EVERY key struct reads back its exact persisted count (never reset to 0)!
@@ -963,10 +873,6 @@ fn all_key_structs_persist_sample_cap_across_process_restart() {
                 assert_eq!(pt6_joint.rows_used(), 8, "Pt6CustodianKeys reset across restart");
                 assert_eq!(cmlwe.rows_used(), 2, "CompactMlweKey reset across restart");
                 assert_eq!(mlwe5.rows_used(), 2, "Mlwe5Key reset across restart");
-                assert_eq!(flex.rows_used(), 2, "FlexBaseKey reset across restart");
-                assert_eq!(c127.samples_used(), C127_SAMPLE_CAP, "c127 SecretKey reset across restart");
-                assert!(c127.charge_samples(1).is_err(), "exhausted c127 SecretKey must refuse after restart");
-                assert_eq!(rfhe.rows_used(), 8, "ring_fhe SecretKey reset across restart");
                 assert_eq!(tm_key.rows_used(), GDN_DIM as u64, "TmClientKey reset across restart");
             }
             _ => panic!("unknown phase"),

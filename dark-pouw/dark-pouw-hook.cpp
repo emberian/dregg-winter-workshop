@@ -29,11 +29,15 @@
 //   DPW_GPU=0|1            use the GPU miner if it loads       DPW_STATS=path      JSON written at exit
 //   DPW_SEED=n             fixed seeds (benchmark only)        DPW_TARGET_BITS=20  ticket target 2^(64-bits)
 //   DPW_PAD=16|128         job rows = T rounded up to 16 (default) or to 128
-//   DPW_NONLIN=0|1         RMS_NORM, SILU, SWIGLU, SOFT_MAX through three custodian processes (DPW_NONLIN_BIN,
-//                          DPW_NONLIN_THREADS=2); DPW_NONLIN_CHECK=n compares every n-th call per op with f32 (measurement)
+//   DPW_NONLIN=0|1|false|true|off|on|no|yes  RMS_NORM, SILU, SWIGLU, SOFT_MAX through three custodian processes
+//                          (DPW_NONLIN_BIN, DPW_NONLIN_THREADS=2); strictly parsed (unrecognized values abort
+//                          fail-closed). Sealed share lookup misses abort fail-closed (no plaintext fallback).
+//                          Requires DPW_NONLIN_CLIENT_OWNED_HOOK=1 acknowledging that all 3 custodian share pipes
+//                          terminate in this local data-owner client hook process.
 //   DPW_CUSTODIAN_ENDPOINTS=h0:p0,h1:p1,h2:p2  with DPW_NONLIN=1: use three already-running remote custodians over an
 //                          authenticated encrypted TCP channel (DPW_CUSTODIAN_PSK_FILE, 32 raw bytes or 64 hex digits)
-//                          instead of spawning DPW_NONLIN_BIN; each custodian is sent only its own share stream
+//                          instead of spawning DPW_NONLIN_BIN; requires DPW_NONLIN_CLIENT_OWNED_HOOK=1 since all 3
+//                          channels terminate in this local hook process.
 //   DPW_DENOISE=auto|rank|rows  denoise path (auto: n_out-row path below 128 active rows; rank: the E_R B' path always)
 //   DPW_OVERLAP=0|1        run the hooked matmuls that read one input (llama lists them on the first node) as one
 //                          pipeline: one call's CPU phases while its sibling mines on the GPU, for both schemes
@@ -2352,20 +2356,6 @@ void write_stats() {
 
 // ---------------------------------------------------------------- nonlinear ops through the custodians
 
-// Row-major copy of an F32 tensor of any strides (rows of ne[0]).
-std::vector<float> f32_rows(const ggml_tensor * t) {
-    GGML_ASSERT(t->type == GGML_TYPE_F32);
-    std::vector<float> out((size_t) ggml_nelements(t));
-    size_t o = 0;
-    for (int64_t i3 = 0; i3 < t->ne[3]; ++i3)
-        for (int64_t i2 = 0; i2 < t->ne[2]; ++i2)
-            for (int64_t i1 = 0; i1 < t->ne[1]; ++i1) {
-                const char * row = (const char *) t->data + i1 * t->nb[1] + i2 * t->nb[2] + i3 * t->nb[3];
-                for (int64_t i0 = 0; i0 < t->ne[0]; ++i0) out[o++] = *(const float *) (row + i0 * t->nb[0]);
-            }
-    return out;
-}
-
 void put_f32_rows(ggml_tensor * t, const std::vector<float> & v) {
     GGML_ASSERT(t->type == GGML_TYPE_F32 && (int64_t) v.size() == ggml_nelements(t));
     size_t o = 0;
@@ -2403,13 +2393,15 @@ void * nl_prepare(int kind, const ggml_tensor * node, void *) {
 void nl_compute(ggml_tensor * dst, void * data, void *) {
     std::lock_guard<std::mutex> lk(S->mu);
     const nl_rec & r = *(const nl_rec *) data;
-    if (!S->dnl) {
-        if (!S->custodian_endpoints.empty()) {
-            S->dnl = new dnl_client(S->custodian_endpoints, chan_key_from_file(S->custodian_psk_file));
-        } else {
-            S->dnl = new dnl_client(S->nonlin_bin, S->nonlin_threads);
+    auto ensure_dnl_ready = [&]() {
+        if (!S->dnl) {
+            if (!S->custodian_endpoints.empty()) {
+                S->dnl = new dnl_client(S->custodian_endpoints, chan_key_from_file(S->custodian_psk_file));
+            } else {
+                S->dnl = new dnl_client(S->nonlin_bin, S->nonlin_threads);
+            }
         }
-    }
+    };
     const int k = r.kind;
     S->nl_calls[k]++;
     const size_t n_out = (size_t) ggml_nelements(dst);
@@ -2428,6 +2420,7 @@ void nl_compute(ggml_tensor * dst, void * data, void *) {
         const ggml_tensor * src0 = dst->src[0];
         const int64_t d = src0->ne[0], rows = ggml_nelements(src0) / d;
         if (const sealed_tensor_entry * se = find_sealed(src0)) {
+            ensure_dnl_ready();
             S->nl_sealed_routed++;
             const int e_pub = dnl_public_rms_exp(r.eps, d, se->pub_abs_bound);
             std::array<std::vector<uint64_t>, 3> x24_sh, x20_sh;
@@ -2442,12 +2435,15 @@ void nl_compute(ggml_tensor * dst, void * data, void *) {
             }
             S->dnl->rms_norm_shares(x24_sh, x20_sh, rows, d, r.eps, e_pub, &out_sh, y.data());
         } else {
-            const auto x = f32_rows(src0);
-            S->dnl->rms_norm(x.data(), rows, d, r.eps, &out_sh, y.data());
+            GGML_ABORT(
+                "dark-pouw: DPW_NONLIN fail-closed: RMS_NORM '%s' input '%s' has no sealed 3PC share entry; "
+                "plaintext absmax/cleartext fallback is forbidden",
+                dst->name, src0 ? src0->name : "<null>");
         }
     } else if (k == LLAMA_NONLIN_SILU) {
         const ggml_tensor * src0 = dst->src[0];
         if (const sealed_tensor_entry * se = find_sealed(src0)) {
+            ensure_dnl_ready();
             S->nl_sealed_routed++;
             std::array<std::vector<uint64_t>, 3> g_sh;
             if (se->frac_bits == 0) {
@@ -2457,8 +2453,10 @@ void nl_compute(ggml_tensor * dst, void * data, void *) {
             }
             S->dnl->silu_shares(g_sh, (int64_t) n_out, &out_sh, y.data());
         } else {
-            const auto g = f32_rows(src0);
-            S->dnl->silu(g.data(), (int64_t) g.size(), &out_sh, y.data());
+            GGML_ABORT(
+                "dark-pouw: DPW_NONLIN fail-closed: SILU '%s' input '%s' has no sealed 3PC share entry; "
+                "plaintext fallback is forbidden",
+                dst->name, src0 ? src0->name : "<null>");
         }
     } else if (k == LLAMA_NONLIN_SWIGLU) {
         const ggml_tensor * a = dst->src[0];
@@ -2466,12 +2464,14 @@ void nl_compute(ggml_tensor * dst, void * data, void *) {
         const sealed_tensor_entry * sa = find_sealed(a);
         const sealed_tensor_entry * sb = b ? find_sealed(b) : nullptr;
         if (b && sa && sb && sa->frac_bits == 0 && sb->frac_bits == 0) {
+            ensure_dnl_ready();
             S->nl_sealed_routed++;
             std::array<std::vector<uint64_t>, 3> g_sh, u_sh;
             dnl_scale_int_shares(sa->sh.z, sa->rows, sa->cols, sa->sx.data(), sa->sw.data(), DNL_GATE_FRAC, 0, g_sh);
             dnl_scale_int_shares(sb->sh.z, sb->rows, sb->cols, sb->sx.data(), sb->sw.data(), DNL_UP_FRAC, 0, u_sh);
             S->dnl->swiglu_shares(g_sh, u_sh, (int64_t) n_out, &out_sh, y.data());
         } else if (!b && sa && sa->frac_bits == 0) {
+            ensure_dnl_ready();
             S->nl_sealed_routed++;
             const int64_t nc = dst->ne[0], nr = ggml_nrows(dst);
             std::array<std::vector<uint64_t>, 3> g_raw, u_raw, g_sh, u_sh;
@@ -2491,20 +2491,10 @@ void nl_compute(ggml_tensor * dst, void * data, void *) {
             dnl_scale_int_shares(u_raw, nr, nc, sa->sx.data(), sw_u, DNL_UP_FRAC, 0, u_sh);
             S->dnl->swiglu_shares(g_sh, u_sh, nr * nc, &out_sh, y.data());
         } else {
-            const auto av = f32_rows(a);
-            const int64_t nc = dst->ne[0], nr = ggml_nrows(dst);
-            std::vector<float> g((size_t) (nr * nc)), u((size_t) (nr * nc));
-            if (b) {
-                g = av;
-                u = f32_rows(b);
-            } else {
-                for (int64_t i = 0; i < nr; ++i)
-                    for (int64_t j = 0; j < nc; ++j) {
-                        g[(size_t) (i * nc + j)] = av[(size_t) (i * 2 * nc + (r.swapped ? nc : 0) + j)];
-                        u[(size_t) (i * nc + j)] = av[(size_t) (i * 2 * nc + (r.swapped ? 0 : nc) + j)];
-                    }
-            }
-            S->dnl->swiglu(g.data(), u.data(), (int64_t) g.size(), &out_sh, y.data());
+            GGML_ABORT(
+                "dark-pouw: DPW_NONLIN fail-closed: SWIGLU '%s' inputs ('%s', '%s') lack sealed integer 3PC shares; "
+                "plaintext fallback is forbidden",
+                dst->name, a ? a->name : "<null>", b ? b->name : "<none>");
         }
     } else if (k == LLAMA_NONLIN_SOFT_MAX) {
         const ggml_tensor * kq = dst->src[0];
@@ -2512,6 +2502,7 @@ void nl_compute(ggml_tensor * dst, void * data, void *) {
         const int64_t len = kq->ne[0];
         const int64_t rows = ggml_nelements(kq) / len;
         if (const sealed_tensor_entry * se = find_sealed(kq); se && !mk && se->frac_bits == 0) {
+            ensure_dnl_ready();
             S->nl_sealed_routed++;
             std::vector<float> sx_scaled = se->sx;
             for (float & v : sx_scaled) v *= r.scale;
@@ -2519,25 +2510,13 @@ void nl_compute(ggml_tensor * dst, void * data, void *) {
             dnl_scale_int_shares(se->sh.z, rows, len, sx_scaled.data(), se->sw.data(), DNL_SCORE_FRAC, 0, s_sh);
             S->dnl->soft_max_shares(s_sh, nullptr, rows, len, &out_sh, y.data());
         } else {
-            const auto sv = f32_rows(kq);
-            std::vector<float> s(sv.size());
-            std::vector<uint8_t> masked(sv.size(), 0);
-            size_t o = 0;
-            for (int64_t i3 = 0; i3 < kq->ne[3]; ++i3)
-                for (int64_t i2 = 0; i2 < kq->ne[2]; ++i2)
-                    for (int64_t i1 = 0; i1 < kq->ne[1]; ++i1) {
-                        const char * mrow = mk ? (const char *) mk->data + i1 * mk->nb[1] + (i2 % mk->ne[2]) * mk->nb[2] + (i3 % mk->ne[3]) * mk->nb[3] : nullptr;
-                        for (int64_t i0 = 0; i0 < len; ++i0, ++o) {
-                            float m = 0.0f;
-                            if (mrow) {
-                                m = mk->type == GGML_TYPE_F16 ? ggml_fp16_to_fp32(*(const ggml_fp16_t *) (mrow + i0 * mk->nb[0])) : *(const float *) (mrow + i0 * mk->nb[0]);
-                            }
-                            s[o] = sv[o] * r.scale + m;
-                            masked[o] = std::isinf(s[o]) && s[o] < 0;
-                        }
-                    }
-            S->dnl->soft_max(s.data(), masked.data(), rows, len, &out_sh, y.data());
+            GGML_ABORT(
+                "dark-pouw: DPW_NONLIN fail-closed: SOFT_MAX '%s' input '%s' lacks sealed unmasked 3PC share entry%s; "
+                "plaintext row-max fallback is forbidden",
+                dst->name, kq ? kq->name : "<null>", mk ? " (mask tensor present)" : "");
         }
+    } else {
+        GGML_ABORT("dark-pouw: DPW_NONLIN fail-closed: unsupported nonlinear op kind %d on '%s'", k, dst->name);
     }
     sealed_tensor_entry se_dst;
     se_dst.producer = dst;
@@ -2551,11 +2530,6 @@ void nl_compute(ggml_tensor * dst, void * data, void *) {
 }
 
 llama_nonlin_hook_i g_nl_hook;
-
-int env_int(const char * k, int def) {
-    const char * v = getenv(k);
-    return v ? atoi(v) : def;
-}
 
 llama_mul_mat_hook_i g_hook;
 
@@ -2603,10 +2577,12 @@ extern "C" __attribute__((visibility("default"))) const llama_mul_mat_hook_i * l
             S->has_pinned_worker_pubkey = true;
         }
         const char * unmask = getenv("DPW_UNMASK");
+        const bool stream_flag = env_bool_strict("DPW_STREAM", false);
+        const bool is_stream_mode = stream_flag || (unmask && !strcmp(unmask, "stream"));
         // with a miner behind a link the output head stays here unless asked for
-        S->head = env_int("DPW_HEAD", S->worker_endpoint.empty() && !(unmask && !strcmp(unmask, "stream")) ? 1 : 0) != 0;
-        S->L = env_int("DPW_L", 127);
-        const int sec_bits = env_int("DPW_SECURITY", 128);
+        S->head = env_bool_strict("DPW_HEAD", S->worker_endpoint.empty() && !is_stream_mode);
+        S->L = env_int_strict("DPW_L", 127);
+        const int sec_bits = env_int_strict("DPW_SECURITY", 128);
         if (sec_bits == 128) {
             S->sec = security_level::standard_128;
         } else if (sec_bits == 80) {
@@ -2614,21 +2590,27 @@ extern "C" __attribute__((visibility("default"))) const llama_mul_mat_hook_i * l
         } else {
             GGML_ABORT("dark-pouw: DPW_SECURITY=%d must be 128 (standard) or 80 (everyday)", sec_bits);
         }
-        S->d_lwe = env_int("DPW_D_LWE", 0);
+        S->d_lwe = env_int_strict("DPW_D_LWE", 0);
         if (S->d_lwe < 0 || S->d_lwe % 16 != 0) {
             GGML_ABORT("dark-pouw: DPW_D_LWE=%d must be 0 (per-plane-count minimum) or a positive multiple of 16", S->d_lwe);
         }
-        S->settle_every = env_int("DPW_SETTLE", 1);
-        S->verify_tiles = env_int("DPW_VERIFY_TILES", 1) != 0;
-        S->hint_budget_mb = env_int("DPW_HINT_MB", 16384);
-        S->check_every = env_int("DPW_CHECK", 0);
-        S->target_bits = env_int("DPW_TARGET_BITS", 20);
+        S->settle_every = env_int_strict("DPW_SETTLE", 1);
+        S->verify_tiles = env_bool_strict("DPW_VERIFY_TILES", true);
+        S->hint_budget_mb = env_int_strict("DPW_HINT_MB", 16384);
+        S->check_every = env_int_strict("DPW_CHECK", 0);
+        S->target_bits = env_int_strict("DPW_TARGET_BITS", 20);
         if (S->target_bits < 0 || S->target_bits > 63 || S->L < 1 || S->L > 127) GGML_ABORT("invalid DPW_TARGET_BITS or DPW_L");
-        S->pad = env_int("DPW_PAD", SUB);
-        if (const char * v = getenv("DPW_UNMASK")) {
-            if (!strcmp(v, "rlwe")) S->zc = true;
-            else if (!strcmp(v, "stream")) S->stream = true;
-            else if (strcmp(v, "mlwe")) GGML_ABORT("dark-pouw: DPW_UNMASK=%s must be stream, rlwe or mlwe", v);
+        S->pad = env_int_strict("DPW_PAD", SUB);
+        if (unmask) {
+            if (!strcmp(unmask, "rlwe")) S->zc = true;
+            else if (!strcmp(unmask, "stream")) S->stream = true;
+            else if (strcmp(unmask, "mlwe")) GGML_ABORT("dark-pouw: DPW_UNMASK=%s must be stream, rlwe or mlwe", unmask);
+        }
+        if (stream_flag) {
+            if (unmask && strcmp(unmask, "stream") != 0) {
+                GGML_ABORT("dark-pouw: DPW_STREAM=1 conflicts with DPW_UNMASK=%s", unmask);
+            }
+            S->stream = true;
         }
         if (S->stream) {
             if (S->lpn) GGML_ABORT("dark-pouw: DPW_UNMASK=stream replaces the pipeline; DPW_SCHEME=lpn cannot combine with it");
@@ -2636,12 +2618,12 @@ extern "C" __attribute__((visibility("default"))) const llama_mul_mat_hook_i * l
             if (!getenv("DPW_SECURITY")) S->sec = security_level::everyday_80;
             S->st.p = S->sec == security_level::everyday_80 ? stream_params::everyday80() : stream_params::standard128();
             if (const char * v = getenv("DPW_STREAM_PARAMS")) {
-                S->st.p = stream_params::insecure_test(atoi(v));
+                S->st.p = stream_params::insecure_test(env_int_strict("DPW_STREAM_PARAMS", 0));
                 if (!S->st.p.valid()) GGML_ABORT("dark-pouw: DPW_STREAM_PARAMS=%s must be a power of two from 16 to %d", v, ZC_RING_N_MAX);
                 fprintf(stderr, "dark-pouw: DPW_STREAM_PARAMS=%s overrides the stream ring degree: INSECURE, testing only\n", v);
             }
-            S->st.force_chunks = env_int("DPW_STREAM_CHUNKS", 0);
-            S->st.prestage = env_int("DPW_STREAM_PRESTAGE", 1) != 0;
+            S->st.force_chunks = env_int_strict("DPW_STREAM_CHUNKS", 0);
+            S->st.prestage = env_bool_strict("DPW_STREAM_PRESTAGE", true);
             fprintf(stderr, "dark-pouw: zero-custodian StreamReinsPIRe (ring_n=%d, %s), %zu B key per row and session, sketch tau=%d, settle before every sk read\n",
                     S->st.p.n, S->st.p.production ? "production" : "INSECURE test parameters", S->st.p.upload_bytes_per_row(), STREAM_SKETCH_TAU);
         }
@@ -2662,13 +2644,13 @@ extern "C" __attribute__((visibility("default"))) const llama_mul_mat_hook_i * l
                 S->zc_p = zc_params::insecure_test(d, n);
                 fprintf(stderr, "dark-pouw: DPW_ZC_PARAMS=%s overrides the zc parameters: INSECURE, testing only\n", v);
             }
-            S->zc_expand_mb = env_int("DPW_ZC_EXPAND_MB", 8192);
+            S->zc_expand_mb = env_int_strict("DPW_ZC_EXPAND_MB", 8192);
             fprintf(stderr, "dark-pouw: zero-custodian RLWE unmasking (d=%d, ring_n=%d, %s), sketch tau=%d, settle before every sk read\n",
                     S->zc_p.d, S->zc_p.ring_n, S->zc_p.production ? "production" : "INSECURE test parameters", ZC_SKETCH_TAU);
         }
-        S->nonlin = env_int("DPW_NONLIN", 0) != 0;
-        S->nonlin_threads = env_int("DPW_NONLIN_THREADS", 2);
-        S->nonlin_check_every = env_int("DPW_NONLIN_CHECK", 0);
+        S->nonlin = env_bool_strict("DPW_NONLIN", false);
+        S->nonlin_threads = env_int_strict("DPW_NONLIN_THREADS", 2);
+        S->nonlin_check_every = env_int_strict("DPW_NONLIN_CHECK", 0);
         if (const char * eps = getenv("DPW_CUSTODIAN_ENDPOINTS")) {
             std::stringstream ss(eps);
             for (std::string e; std::getline(ss, e, ',');) S->custodian_endpoints.push_back(e);
@@ -2686,6 +2668,12 @@ extern "C" __attribute__((visibility("default"))) const llama_mul_mat_hook_i * l
                 GGML_ABORT("dark-pouw: the remote custodians verify the settled token before decrypting; DPW_CUSTODIAN_ENDPOINTS needs DPW_SETTLE=1");
             }
             S->custodian_psk_file = psk;
+        }
+        if ((S->nonlin || !S->custodian_endpoints.empty()) && !env_bool_strict("DPW_NONLIN_CLIENT_OWNED_HOOK", false)) {
+            GGML_ABORT(
+                "dark-pouw: DPW_NONLIN / DPW_CUSTODIAN_ENDPOINTS terminates all 3 custodian share pipes in this local "
+                "hook process (sovereign data-owner client hook, NOT multi-host oblivious custody); "
+                "set DPW_NONLIN_CLIENT_OWNED_HOOK=1 only when this process runs on the data-owner host");
         }
         if (S->nonlin && S->custodian_endpoints.empty()) {
             const char * b = getenv("DPW_NONLIN_BIN");
@@ -2714,16 +2702,16 @@ extern "C" __attribute__((visibility("default"))) const llama_mul_mat_hook_i * l
         }
         if (S->stream && (S->nonlin || !S->custodian_endpoints.empty())) GGML_ABORT("dark-pouw: DPW_UNMASK=stream has no custodians");
         if (S->zc && S->nonlin) GGML_ABORT("dark-pouw: DPW_NONLIN=1 needs the custodians of the MLWE path; DPW_UNMASK=rlwe has none");
-        if (S->lpn && S->nonlin && !S->combine_3pc) GGML_ABORT("sealed LPN outputs require DPW_COMBINE=3pc");
-        S->use_gpu = env_int("DPW_GPU", 1) != 0;
+        if (S->nonlin && !S->combine_3pc) GGML_ABORT("dark-pouw: DPW_NONLIN requires DPW_COMBINE=3pc (sealed 3PC share handoff)");
+        S->use_gpu = env_bool_strict("DPW_GPU", true);
         if (!S->worker_endpoint.empty() && !S->lpn) S->use_gpu = false; // the GPU work is the worker's
-        S->overlap = env_int("DPW_OVERLAP", 1) != 0;
+        S->overlap = env_bool_strict("DPW_OVERLAP", true);
         if (const char * v = getenv("DPW_SEED")) {
             S->fixed_seed = true;
             S->seed = strtoull(v, nullptr, 0);
         }
         if (const char * v = getenv("DPW_STATS")) S->stats_path = v;
-        if (const char * v = getenv("DPW_THREADS")) set_threads(atoi(v));
+        if (getenv("DPW_THREADS")) set_threads(env_int_strict("DPW_THREADS", 1));
 #ifdef DPW_HAVE_GPU
         if (S->use_gpu) {
             std::string err;

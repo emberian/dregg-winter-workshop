@@ -1,9 +1,19 @@
 // Client side of the three-custodian nonlinear-op service (`dark_custodiand` in the dark-pouw reference crate),
 // request magic DNL2.
 //
-// In DPW_NONLIN=1 mode, 3-custodian F_p61 additive shares produced by linear Compact-MLWE decryption stay sealed per
-// custodian and are handed directly to dark_custodiand without reconstructing cleartext Z, amax, or softmax row-max
-// at the client.
+// TRUST MODEL — SOVEREIGN DATA-OWNER CLIENT HOOK vs. MULTI-HOST OBLIVIOUS CUSTODY:
+//   - `dnl_client` terminates ALL THREE custodian channels in this single local process (either three spawned local
+//     `dark_custodiand` child processes over Unix sockets or three TCP endpoints).
+//   - Input handoff (`*_shares`) forwards each custodian only its own F_p61 share array, but `call_shares` receives
+//     ALL THREE output shares back into this process, verifies MAC2, and when `y_opt != nullptr` (as in
+//     `dark-pouw-hook.cpp` returning tensors to `ggml`) reconstructs the cleartext f32 activation locally.
+//   - Accordingly, this client hook is ONLY valid on the sovereign data-owner client host reconstructing its own
+//     activations — NOT as an untrusted server enforcing multi-host oblivious custody. Constructing `dnl_client` or
+//     calling `call_shares` therefore requires explicit `DPW_NONLIN_CLIENT_OWNED_HOOK=1` (strictly parsed; any
+//     unrecognized value aborts fail-closed).
+//   - True multi-host oblivious custody requires keeping custodian shares strictly separated across 3 non-colluding
+//     custodian hosts (e.g. `dpd2_decrypt(..., sealed=true, z_client=nullptr)`) without terminating all 3 share pipes
+//     in one hook process.
 #pragma once
 
 #include "dark-custodian-channel.h"
@@ -15,6 +25,18 @@
 #include <vector>
 
 namespace dpw {
+
+// Strict fail-closed boolean environment parser:
+//   - Unset -> `def`
+//   - "0"|"false"|"off"|"no" (ASCII case-insensitive) -> false
+//   - "1"|"true"|"on"|"yes" (ASCII case-insensitive) -> true
+//   - Any other value (including "", "3pc", "2", whitespace, garbage) -> GGML_ABORT.
+bool env_bool_strict(const char * key, bool def);
+
+// Strict fail-closed base-10 signed integer environment parser:
+//   - Unset -> `def`
+//   - Empty, non-numeric, trailing characters, or out of int range -> GGML_ABORT.
+int env_int_strict(const char * key, int def);
 
 enum dnl_op : uint8_t { DNL_QUIT = 0, DNL_RMS_NORM = 1, DNL_SILU = 2, DNL_SWIGLU = 3, DNL_SOFT_MAX = 4 };
 
@@ -53,8 +75,10 @@ class dnl_client {
     dnl_client(const std::vector<std::string> & endpoints, const chan_key & psk);
     ~dnl_client();
 
-    // Share-native API: sends sealed 3-custodian F_p61 shares directly per custodian (zero client cleartext Z/amax/row-max).
-    // When out_shares != nullptr, stores each custodian's output F_p61 shares; when y_opt != nullptr, writes decoded f32.
+    // Share-native API: forwards each custodian only its own F_p61 input share array (never computes cleartext Z/amax/
+    // row-max on input). Receives all 3 custodian output shares in this local client-owned process, verifies MAC2,
+    // stores output F_p61 shares when out_shares != nullptr, and reconstructs cleartext f32 into *y_opt when
+    // y_opt != nullptr (sovereign data-owner client hook only; requires DPW_NONLIN_CLIENT_OWNED_HOOK=1).
     void rms_norm_shares(const std::array<std::vector<uint64_t>, 3> & x24_sh,
                          const std::array<std::vector<uint64_t>, 3> & x20_sh,
                          int64_t rows, int64_t d, float eps, int pub_scale_exp,
