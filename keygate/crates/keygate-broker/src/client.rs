@@ -125,6 +125,8 @@ impl Client {
             if frame.len() > self.frame_limit {
                 if let Some((namespace, token, row)) = call_route(request) {
                     self.present(namespace, token, row).await?;
+                } else if matches!(request, Request::ChannelPasskeyEnroll { .. }) {
+                    self.present_operator().await?;
                 }
             }
             write_raw_frame(&mut self.writer, &frame).await
@@ -132,6 +134,23 @@ impl Client {
         .await;
         frame.zeroize();
         sent
+    }
+
+    async fn present_operator(&mut self) -> io::Result<()> {
+        write_frame(&mut self.writer, &Request::PresentOperator).await?;
+        match self.recv().await? {
+            Response::Presented { max_frame_bytes } => {
+                self.frame_limit = max_frame_bytes;
+                Ok(())
+            }
+            Response::Error(refusal) => {
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, refusal))
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected answer to present-operator",
+            )),
+        }
     }
 
     async fn present(&mut self, namespace: Namespace, token: &str, row: &str) -> io::Result<()> {

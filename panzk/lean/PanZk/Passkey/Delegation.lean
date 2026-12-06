@@ -1,36 +1,51 @@
 import PanZk.Passkey.ZkPasskeySound
 
-/-! # Passkey-to-Channel Delegation & Unlinkable Epoch Binding
+/-! # Unlinkable Channel-Scoped Passkey Delegation (`DRGDEL02`) & Non-Vacuous Commitment Hiding
 
-Mechanizes the composition between `panzk-passkey` (`ZkPasskeySystem`) and off-chain `DRGCHN01`
-Ed25519 payment-channel state vouchers (`crates/panzk-passkey-wasm/src/chan.rs`,
-`crates/panzk-passkey/src/delegation.rs`):
+Mechanizes the composition between `panzk-passkey` (`ZkPasskeySystem`), `keygate`, and off-chain
+`DRGCHN01` Ed25519 payment-channel state vouchers (`crates/panzk-passkey/src/delegation.rs`,
+`crates/panzk-passkey-wasm/src/chan.rs`, `keygate/crates/keygate-solana-policy/src/passkey.rs`):
 
-1. **Exact Wire Codecs & Bijections (`delegationPreimage`, `encodeStateMessage`, `decodeStateMessage`):**
-   - `delegationChallenge pkChan epoch = SHA-256("DRGCHN/PASSKEY-DELEGATE/v1" ‖ pkChan ‖ leBytes 8 epoch)`
-     (`66`-byte domain-separated preimage, injective in `(pkChan, epoch)`);
-   - `encodeStateMessage` / `decodeStateMessage` for the `127`-byte `DRGCHN/STATE/v1` channel state
-     `"DRGCHN/STATE/v1" ‖ channel (32) ‖ seq (8 LE) ‖ cumFee (8 LE) ‖ mmrRoot (32) ‖ receiptLeaf (32)`,
-     proved bijective (`decodeStateMessage bs = some v ↔ bs = encodeStateMessage v`), domain-disjoint
-     from `delegationPreimage`, and non-confusable with any Solana legacy or v0 transaction message.
+1. **Exact Channel-Scoped Wire Codecs & Bijections (`delegationPreimage`, `channelBlindPreimage`,
+   `encodeStateMessage`, `decodeStateMessage`):**
+   - `delegationChallenge pkChan epoch scope = SHA-256("DRGCHN/PASSKEY-DELEGATE/v2" ‖ pkChan ‖
+     leBytes 8 epoch ‖ scope.channelId ‖ leBytes 8 scope.spendCap ‖ leBytes 8 scope.expiryEpoch)`
+     (`114`-byte domain-separated preimage, injective in all 5 fields);
+   - `deriveChannelBlind salt pkChan epoch scope = SHA-256("DRGDEL/KEY-COMMIT" ‖ salt ‖ pkChan ‖
+     leBytes 8 epoch ‖ scope.channelId ‖ leBytes 8 scope.spendCap ‖ leBytes 8 scope.expiryEpoch)`
+     (`137`-byte domain-separated preimage, injective in all 6 fields) feeding
+     `blindedKeyCommitment qx qy blind = SHA-256(es256Template qx qy ‖ blind)` (`109`-byte circuit
+     input);
+   - `encodeStateMessage` / `decodeStateMessage` for the `127`-byte `DRGCHN/STATE/v1` voucher,
+     proved bijective, domain-disjoint from `delegationPreimage` (`127 ≠ 114`), and non-confusable
+     with any Solana legacy or v0 transaction message.
 2. **Client-Data Challenge Uniqueness (`base64url_inj`, `clientDataOk_challenge_unique`):**
    - Proves `base64url` injective on all `List UInt8` and deduces that any `clientDataJSON` passing
      `clientDataOk` binds a *unique* challenge byte string `c`; hence any attempt to reuse an
-     assertion across distinct `(pkChan, epoch)` pairs requires an explicit 66-byte SHA-256 collision.
-3. **End-to-End Passkey-to-Channel Delegation Soundness (`passkey_channel_delegation_sound`,
+     assertion across distinct `(pkChan, epoch, channelId, spendCap, expiryEpoch)` tuples requires
+     an explicit 114-byte SHA-256 collision.
+3. **End-to-End Scoped Passkey-to-Channel Delegation Soundness (`passkey_channel_delegation_sound`,
    `passkey_channel_delegation_rbr_sound_qromS`):**
    - Composes `ZkPasskeySound.zk_passkey_sound` (and `zk_passkey_rbr_sound_qromS` at `B = 265`,
-     `3 × GF(2^128)` `MacLink`) with `verifyVoucher` under `pkChan`: an accepted delegation bundle
-     binds the `DRGCHN01` `(channel, seq, cumFee, mmrRoot, receiptLeaf)` transition to a valid
-     WebAuthn §7.2 P-256 ECDSA assertion from the exact ES256 credential `(qx, qy)` committed behind
-     `pkCommit` (`SHA-256(es256Template qx qy ‖ blind) = pkCommit`) for `epoch`.
-4. **Unlinkable Epoch Binding & Hiding of `credentialId` and `prf` Vault Outputs
-   (`delegation_hides_credentialId_and_prf`, `delegation_cross_epoch_mac_hvzk`):**
-   - Models the `WebAuthn prf` HKDF-SHA256 vault/wrap/KV-index hierarchy (`hmacSha256`, `hkdf32`,
-     verified against RFC 5869 Case 1) and proves that `delegationStatement`, `verifies`, the
-     768-bit witness interface, and the exported bundle are completely invariant under arbitrary
-     substitutions of `(credentialId, prf, vaultPlaintext)`, while `zk_passkey_mac_hvzk` gives an
-     exact 3-mask bijection across any two epochs or credentials. -/
+     `3 × GF(2^128)` `MacLink`) with `verifyScopedVoucher` under `pkChan` and `scope`: an accepted
+     `DRGDEL02` bundle binds `(channel, seq, cumFee ≤ spendCap, mmrRoot, receiptLeaf)` and
+     `epoch ≤ expiryEpoch` to a valid WebAuthn §7.2 P-256 ECDSA assertion from the exact ES256
+     credential `(qx, qy)` committed behind `pkCommit`.
+4. **Non-Vacuous Commitment-Blinding Witness-Indistinguishability, Cross-Channel Unlinkability &
+   Negative Floor Checks (`salted_commitment_witness_indistinguishable`,
+   `salted_commitment_exact_count_wi`, `channel_salted_cross_channel_unlinkable`,
+   `unblinded_fails_known_key_hiding_floor`, `unblinded_and_static_fail_cross_channel_unlinkability`):**
+   - Operates directly on the real `es256Template`, `commitmentPreimage`, `deriveChannelBlind`,
+     `blindedKeyCommitment`, and `unblindedKeyCommitment` functions (zero ignored secret arguments!);
+   - Proves an explicit involutive oracle-reprogramming bijection `swapOracle` and exact finite-domain
+     uniform preimage counts showing that `saltedCommit` hides `(qx, qy)` even when the adversary
+     queries `es256Template qx1 qy1` and `es256Template qx2 qy2`, and that `channelSaltedCommit`
+     yields independent uniform commitments across distinct channels from the same hardware passkey;
+   - Proves explicit negative floor checks establishing that `unblindedKeyCommitment` provably fails
+     known-key hiding (count `0` for every non-matching digest; concrete `sha256` counterexample)
+     and that both `unblindedKeyCommitment` and static-blind `DRGDEL01` fail cross-channel
+     unlinkability with advantage `1`, whereas concrete `DRGDEL02` `channelKeyCommitment` separates
+     channels under real `sha256`. -/
 
 namespace PanZk.Passkey.Delegation
 
@@ -237,7 +252,7 @@ theorem clientDataOk_challenge_unique (cdj c1 c2 : List UInt8) (orig1 orig2 : Li
       exact base64url_inj c1 c2 (codePoints_inj (uniqueStr_unique ms _ _ _ hu1 hu2))
     | null | bool _ | num _ | str _ | arr _ => simp [hparse] at hp1
 
-/-! ## 3. Delegation challenge (`DRGCHN/PASSKEY-DELEGATE/v1`) and SHA-256 length/collision bounds -/
+/-! ## 3. Channel-Scoped Delegation Challenge (`DRGDEL02`) & Salted Key Commitments -/
 
 @[simp] theorem length_beBytes (k n : Nat) : (beBytes k n).length = k := by
   induction k generalizing n with
@@ -248,70 +263,265 @@ theorem clientDataOk_challenge_unique (cdj c1 c2 : List UInt8) (orig1 orig2 : Li
   simp only [sha256, digestBytes, List.length_flatMap, length_beBytes]
   decide
 
-/-- Domain tag `"DRGCHN/PASSKEY-DELEGATE/v1"` (`26` bytes), matching `chan::DELEGATE_DOMAIN`. -/
-def delegateDomain : List UInt8 := asciiBytes "DRGCHN/PASSKEY-DELEGATE/v1"
+/-- Channel authority scope bound into every `DRGDEL02` delegation challenge and verified against
+the enrolled channel policy (`panzk_passkey::delegation::ChannelDelegationScope`). -/
+structure ChannelDelegationScope where
+  channelId : Vector UInt8 32
+  spendCap : UInt64
+  expiryEpoch : UInt64
+  deriving DecidableEq, Repr
 
-#guard delegateDomain == ascii "DRGCHN/PASSKEY-DELEGATE/v1"
+/-- Domain tag `"DRGCHN/PASSKEY-DELEGATE/v2"` (`26` bytes), matching `delegation::DELEGATE_DOMAIN`. -/
+def delegateDomain : List UInt8 := asciiBytes "DRGCHN/PASSKEY-DELEGATE/v2"
 
-/-- The `66`-byte preimage `"DRGCHN/PASSKEY-DELEGATE/v1" ‖ pkChan (32) ‖ epoch (8 LE)`. -/
-def delegationPreimage (pkChan : Vector UInt8 32) (epoch : UInt64) : List UInt8 :=
-  delegateDomain ++ pkChan.toList ++ leBytes 8 epoch.toNat
+#guard delegateDomain == ascii "DRGCHN/PASSKEY-DELEGATE/v2"
 
-/-- The `32`-byte WebAuthn challenge `SHA-256("DRGCHN/PASSKEY-DELEGATE/v1" ‖ pkChan ‖ epoch_le8)`,
-matching `chan::delegation_challenge`. -/
-def delegationChallenge (pkChan : Vector UInt8 32) (epoch : UInt64) : List UInt8 :=
-  sha256 (delegationPreimage pkChan epoch)
+/-- Domain tag `"DRGDEL/KEY-COMMIT"` (`17` bytes), matching `delegation::KEY_COMMIT_DOMAIN`. -/
+def keyCommitDomain : List UInt8 := asciiBytes "DRGDEL/KEY-COMMIT"
+
+#guard keyCommitDomain == ascii "DRGDEL/KEY-COMMIT"
+
+/-- The `114`-byte preimage:
+`"DRGCHN/PASSKEY-DELEGATE/v2" ‖ pkChan (32) ‖ epoch (8 LE) ‖ channelId (32) ‖ spendCap (8 LE) ‖ expiryEpoch (8 LE)`. -/
+def delegationPreimage (pkChan : Vector UInt8 32) (epoch : UInt64)
+    (scope : ChannelDelegationScope) : List UInt8 :=
+  delegateDomain ++ pkChan.toList ++ leBytes 8 epoch.toNat ++
+    scope.channelId.toList ++ leBytes 8 scope.spendCap.toNat ++ leBytes 8 scope.expiryEpoch.toNat
+
+/-- The `32`-byte WebAuthn challenge matching `panzk_passkey::delegation::delegation_challenge`. -/
+def delegationChallenge (pkChan : Vector UInt8 32) (epoch : UInt64)
+    (scope : ChannelDelegationScope) : List UInt8 :=
+  sha256 (delegationPreimage pkChan epoch scope)
 
 @[simp] theorem length_delegateDomain : delegateDomain.length = 26 := rfl
 
-@[simp] theorem length_delegationPreimage (pkChan : Vector UInt8 32) (epoch : UInt64) :
-    (delegationPreimage pkChan epoch).length = 66 := by
+@[simp] theorem length_keyCommitDomain : keyCommitDomain.length = 17 := rfl
+
+@[simp] theorem length_delegationPreimage (pkChan : Vector UInt8 32) (epoch : UInt64)
+    (scope : ChannelDelegationScope) :
+    (delegationPreimage pkChan epoch scope).length = 114 := by
   simp [delegationPreimage, Vector.length_toList]
 
-@[simp] theorem length_delegationChallenge (pkChan : Vector UInt8 32) (epoch : UInt64) :
-    (delegationChallenge pkChan epoch).length = 32 :=
+@[simp] theorem length_delegationChallenge (pkChan : Vector UInt8 32) (epoch : UInt64)
+    (scope : ChannelDelegationScope) :
+    (delegationChallenge pkChan epoch scope).length = 32 :=
   length_sha256 _
 
-theorem delegationPreimage_lt_sha256_bound (pkChan : Vector UInt8 32) (epoch : UInt64) :
-    (delegationPreimage pkChan epoch).length < 2 ^ 61 := by
+theorem delegationPreimage_lt_sha256_bound (pkChan : Vector UInt8 32) (epoch : UInt64)
+    (scope : ChannelDelegationScope) :
+    (delegationPreimage pkChan epoch scope).length < 2 ^ 61 := by
   rw [length_delegationPreimage]; decide
 
-/-- **`delegationPreimage` is injective in `(pkChan, epoch)`.** -/
-theorem delegationPreimage_inj (pk1 pk2 : Vector UInt8 32) (ep1 ep2 : UInt64) :
-    delegationPreimage pk1 ep1 = delegationPreimage pk2 ep2 ↔ pk1 = pk2 ∧ ep1 = ep2 := by
+/-- **`delegationPreimage` is injective in `(pkChan, epoch, scope)` (all 5 fields).** -/
+theorem delegationPreimage_inj (pk1 pk2 : Vector UInt8 32) (ep1 ep2 : UInt64)
+    (sc1 sc2 : ChannelDelegationScope) :
+    delegationPreimage pk1 ep1 sc1 = delegationPreimage pk2 ep2 sc2 ↔
+      pk1 = pk2 ∧ ep1 = ep2 ∧ sc1 = sc2 := by
   constructor
   · intro h
     unfold delegationPreimage at h
-    rw [List.append_assoc, List.append_assoc] at h
-    have hrest := List.append_cancel_left h
-    have hsplit := List.append_inj hrest (by simp [Vector.length_toList])
-    exact ⟨Vector.toList_inj.mp hsplit.1, u64_leBytes_inj ep1 ep2 hsplit.2⟩
-  · rintro ⟨rfl, rfl⟩; rfl
-
-/-- Distinct epochs always produce distinct delegation preimages, even if `pkChan` were reused. -/
-theorem delegationPreimage_ne_of_epoch_ne (pk1 pk2 : Vector UInt8 32) {ep1 ep2 : UInt64}
-    (hne : ep1 ≠ ep2) : delegationPreimage pk1 ep1 ≠ delegationPreimage pk2 ep2 := by
-  intro heq
-  exact hne ((delegationPreimage_inj pk1 pk2 ep1 ep2).mp heq).2
+    rw [List.append_assoc, List.append_assoc, List.append_assoc, List.append_assoc,
+        List.append_assoc, List.append_assoc, List.append_assoc, List.append_assoc] at h
+    have h1 := List.append_cancel_left h
+    have s1 := List.append_inj h1 (by simp [Vector.length_toList])
+    have s2 := List.append_inj s1.2 (by simp)
+    have s3 := List.append_inj s2.2 (by simp [Vector.length_toList])
+    have s4 := List.append_inj s3.2 (by simp)
+    have hpk : pk1 = pk2 := Vector.toList_inj.mp s1.1
+    have hep : ep1 = ep2 := u64_leBytes_inj ep1 ep2 s2.1
+    have hch : sc1.channelId = sc2.channelId := Vector.toList_inj.mp s3.1
+    have hcap : sc1.spendCap = sc2.spendCap := u64_leBytes_inj sc1.spendCap sc2.spendCap s4.1
+    have hexp : sc1.expiryEpoch = sc2.expiryEpoch :=
+      u64_leBytes_inj sc1.expiryEpoch sc2.expiryEpoch s4.2
+    cases sc1; cases sc2
+    simp only [ChannelDelegationScope.mk.injEq] at hch hcap hexp ⊢
+    exact ⟨hpk, hep, hch, hcap, hexp⟩
+  · rintro ⟨rfl, rfl, rfl⟩; rfl
 
 /-- Concrete SHA-256 collision pair witness on messages strictly below the FIPS 180-4 `2^61`-byte bound. -/
 def Sha256CollisionPair (m1 m2 : List UInt8) : Prop :=
   m1.length < 2 ^ 61 ∧ m2.length < 2 ^ 61 ∧ m1 ≠ m2 ∧ sha256 m1 = sha256 m2
 
-/-- Equal `delegationChallenge` digests imply either identical `(pkChan, epoch)` or an explicit
-66-byte SHA-256 collision pair. -/
+/-- Equal `delegationChallenge` digests imply identical `(pkChan, epoch, scope)` or an explicit
+114-byte SHA-256 collision pair. -/
 theorem delegationChallenge_binding_or_collision
-    (pk1 pk2 : Vector UInt8 32) (ep1 ep2 : UInt64)
-    (heq : delegationChallenge pk1 ep1 = delegationChallenge pk2 ep2) :
-    (pk1 = pk2 ∧ ep1 = ep2) ∨
-      Sha256CollisionPair (delegationPreimage pk1 ep1) (delegationPreimage pk2 ep2) := by
-  by_cases hpair : pk1 = pk2 ∧ ep1 = ep2
+    (pk1 pk2 : Vector UInt8 32) (ep1 ep2 : UInt64) (sc1 sc2 : ChannelDelegationScope)
+    (heq : delegationChallenge pk1 ep1 sc1 = delegationChallenge pk2 ep2 sc2) :
+    (pk1 = pk2 ∧ ep1 = ep2 ∧ sc1 = sc2) ∨
+      Sha256CollisionPair (delegationPreimage pk1 ep1 sc1) (delegationPreimage pk2 ep2 sc2) := by
+  by_cases hpair : pk1 = pk2 ∧ ep1 = ep2 ∧ sc1 = sc2
   · exact Or.inl hpair
   · right
-    refine ⟨delegationPreimage_lt_sha256_bound pk1 ep1,
-      delegationPreimage_lt_sha256_bound pk2 ep2, ?_, heq⟩
+    refine ⟨delegationPreimage_lt_sha256_bound pk1 ep1 sc1,
+      delegationPreimage_lt_sha256_bound pk2 ep2 sc2, ?_, heq⟩
     intro hpre
-    exact hpair ((delegationPreimage_inj pk1 pk2 ep1 ep2).mp hpre)
+    exact hpair ((delegationPreimage_inj pk1 pk2 ep1 ep2 sc1 sc2).mp hpre)
+
+/-- The `137`-byte preimage for per-channel unlinkable commitment blind derivation:
+`"DRGDEL/KEY-COMMIT" ‖ salt (32) ‖ pkChan (32) ‖ epoch (8 LE) ‖ channelId (32) ‖ spendCap (8 LE) ‖ expiryEpoch (8 LE)`. -/
+def channelBlindPreimage (salt pkChan : Vector UInt8 32) (epoch : UInt64)
+    (scope : ChannelDelegationScope) : List UInt8 :=
+  keyCommitDomain ++ salt.toList ++ pkChan.toList ++ leBytes 8 epoch.toNat ++
+    scope.channelId.toList ++ leBytes 8 scope.spendCap.toNat ++ leBytes 8 scope.expiryEpoch.toNat
+
+@[simp] theorem length_channelBlindPreimage (salt pkChan : Vector UInt8 32) (epoch : UInt64)
+    (scope : ChannelDelegationScope) :
+    (channelBlindPreimage salt pkChan epoch scope).length = 137 := by
+  simp [channelBlindPreimage, Vector.length_toList]
+
+theorem channelBlindPreimage_lt_sha256_bound (salt pkChan : Vector UInt8 32) (epoch : UInt64)
+    (scope : ChannelDelegationScope) :
+    (channelBlindPreimage salt pkChan epoch scope).length < 2 ^ 61 := by
+  rw [length_channelBlindPreimage]; decide
+
+/-- **`channelBlindPreimage` is injective in all 6 fields `(salt, pkChan, epoch, scope)`.** -/
+theorem channelBlindPreimage_inj (s1 s2 pk1 pk2 : Vector UInt8 32) (ep1 ep2 : UInt64)
+    (sc1 sc2 : ChannelDelegationScope) :
+    channelBlindPreimage s1 pk1 ep1 sc1 = channelBlindPreimage s2 pk2 ep2 sc2 ↔
+      s1 = s2 ∧ pk1 = pk2 ∧ ep1 = ep2 ∧ sc1 = sc2 := by
+  constructor
+  · intro h
+    unfold channelBlindPreimage at h
+    rw [List.append_assoc, List.append_assoc, List.append_assoc, List.append_assoc,
+        List.append_assoc, List.append_assoc, List.append_assoc, List.append_assoc,
+        List.append_assoc, List.append_assoc] at h
+    have h0 := List.append_cancel_left h
+    have a0 := List.append_inj h0 (by simp [Vector.length_toList])
+    have a1 := List.append_inj a0.2 (by simp [Vector.length_toList])
+    have a2 := List.append_inj a1.2 (by simp)
+    have a3 := List.append_inj a2.2 (by simp [Vector.length_toList])
+    have a4 := List.append_inj a3.2 (by simp)
+    have hs : s1 = s2 := Vector.toList_inj.mp a0.1
+    have hpk : pk1 = pk2 := Vector.toList_inj.mp a1.1
+    have hep : ep1 = ep2 := u64_leBytes_inj ep1 ep2 a2.1
+    have hch : sc1.channelId = sc2.channelId := Vector.toList_inj.mp a3.1
+    have hcap : sc1.spendCap = sc2.spendCap := u64_leBytes_inj sc1.spendCap sc2.spendCap a4.1
+    have hexp : sc1.expiryEpoch = sc2.expiryEpoch :=
+      u64_leBytes_inj sc1.expiryEpoch sc2.expiryEpoch a4.2
+    cases sc1; cases sc2
+    simp only [ChannelDelegationScope.mk.injEq] at hch hcap hexp ⊢
+    exact ⟨hs, hpk, hep, hch, hcap, hexp⟩
+  · rintro ⟨rfl, rfl, rfl, rfl⟩; rfl
+
+/-- Per-channel `32`-byte commitment blind matching `panzk_passkey::delegation::derive_commitment_blind`. -/
+def deriveChannelBlind (salt pkChan : Vector UInt8 32) (epoch : UInt64)
+    (scope : ChannelDelegationScope) : Vector UInt8 32 :=
+  ⟨(sha256 (channelBlindPreimage salt pkChan epoch scope)).toArray, by simp⟩
+
+/-- The `109`-byte circuit preimage `es256Template qx qy ‖ blind` checked inside `ZkPasskeySystem`. -/
+def commitmentPreimage (qx qy blind : Vector UInt8 32) : List UInt8 :=
+  es256Template qx.toList qy.toList ++ blind.toList
+
+@[simp] theorem length_es256Template (qx qy : Vector UInt8 32) :
+    (es256Template qx.toList qy.toList).length = 77 := by
+  simp [es256Template, Vector.length_toList]
+
+@[simp] theorem length_commitmentPreimage (qx qy blind : Vector UInt8 32) :
+    (commitmentPreimage qx qy blind).length = 109 := by
+  simp [commitmentPreimage, length_es256Template, Vector.length_toList]
+
+theorem commitmentPreimage_lt_sha256_bound (qx qy blind : Vector UInt8 32) :
+    (commitmentPreimage qx qy blind).length < 2 ^ 61 := by
+  rw [length_commitmentPreimage]; decide
+
+/-- **`es256Template` is injective on 32-byte P-256 coordinate pairs.** -/
+theorem es256Template_inj (qx1 qy1 qx2 qy2 : Vector UInt8 32) :
+    es256Template qx1.toList qy1.toList = es256Template qx2.toList qy2.toList ↔
+      qx1 = qx2 ∧ qy1 = qy2 := by
+  constructor
+  · intro h
+    unfold es256Template at h
+    rw [List.append_assoc, List.append_assoc, List.append_assoc, List.append_assoc] at h
+    have h1 := List.append_cancel_left h
+    have s1 := List.append_inj h1 (by simp [Vector.length_toList])
+    have h2 := List.append_cancel_left s1.2
+    exact ⟨Vector.toList_inj.mp s1.1, Vector.toList_inj.mp h2⟩
+  · rintro ⟨rfl, rfl⟩; rfl
+
+/-- **`commitmentPreimage` is injective in `(qx, qy, blind)`.** -/
+theorem commitmentPreimage_inj (qx1 qy1 b1 qx2 qy2 b2 : Vector UInt8 32) :
+    commitmentPreimage qx1 qy1 b1 = commitmentPreimage qx2 qy2 b2 ↔
+      qx1 = qx2 ∧ qy1 = qy2 ∧ b1 = b2 := by
+  constructor
+  · intro h
+    unfold commitmentPreimage at h
+    have s := List.append_inj h (by simp [length_es256Template])
+    have hxy := (es256Template_inj qx1 qy1 qx2 qy2).mp s.1
+    exact ⟨hxy.1, hxy.2, Vector.toList_inj.mp s.2⟩
+  · rintro ⟨rfl, rfl, rfl⟩; rfl
+
+/-- An unblinded `77`-byte `es256Template` never equals a `109`-byte salted `commitmentPreimage`. -/
+theorem es256Template_ne_commitmentPreimage (qx1 qy1 qx2 qy2 blind : Vector UInt8 32) :
+    es256Template qx1.toList qy1.toList ≠ commitmentPreimage qx2 qy2 blind := by
+  intro h
+  have := congrArg List.length h
+  rw [length_es256Template, length_commitmentPreimage] at this
+  omega
+
+/-- The actual salted credential commitment checked inside the ZK circuit:
+`SHA-256(es256Template qx qy ‖ blind)`. -/
+def blindedKeyCommitment (qx qy blind : Vector UInt8 32) : Vector UInt8 32 :=
+  ⟨(sha256 (commitmentPreimage qx qy blind)).toArray, by simp⟩
+
+/-- Channel-salted `DRGDEL02` credential commitment matching `channel_key_commitment`. -/
+def channelKeyCommitment (qx qy salt pkChan : Vector UInt8 32) (epoch : UInt64)
+    (scope : ChannelDelegationScope) : Vector UInt8 32 :=
+  blindedKeyCommitment qx qy (deriveChannelBlind salt pkChan epoch scope)
+
+/-- Unblinded credential commitment (broken baseline for negative floor checks):
+`SHA-256(es256Template qx qy)`. -/
+def unblindedKeyCommitment (qx qy : Vector UInt8 32) : Vector UInt8 32 :=
+  ⟨(sha256 (es256Template qx.toList qy.toList)).toArray, by simp⟩
+
+/-- Binding: equal `blindedKeyCommitment` for distinct `(qx, qy, blind)` yields a `109`-byte
+SHA-256 collision pair. -/
+theorem blindedKeyCommitment_binding_or_collision
+    (qx1 qy1 b1 qx2 qy2 b2 : Vector UInt8 32)
+    (heq : blindedKeyCommitment qx1 qy1 b1 = blindedKeyCommitment qx2 qy2 b2) :
+    (qx1 = qx2 ∧ qy1 = qy2 ∧ b1 = b2) ∨
+      Sha256CollisionPair (commitmentPreimage qx1 qy1 b1) (commitmentPreimage qx2 qy2 b2) := by
+  by_cases h : qx1 = qx2 ∧ qy1 = qy2 ∧ b1 = b2
+  · exact Or.inl h
+  · right
+    have hsha : sha256 (commitmentPreimage qx1 qy1 b1) = sha256 (commitmentPreimage qx2 qy2 b2) := by
+      have hlist := congrArg Vector.toList heq
+      simpa [blindedKeyCommitment] using hlist
+    refine ⟨commitmentPreimage_lt_sha256_bound qx1 qy1 b1,
+      commitmentPreimage_lt_sha256_bound qx2 qy2 b2, ?_, hsha⟩
+    intro hpre
+    exact h ((commitmentPreimage_inj qx1 qy1 b1 qx2 qy2 b2).mp hpre)
+
+/-- Cross-channel separation: two distinct channel contexts from the SAME passkey `(qx, qy)` and
+SAME `salt` can produce equal `channelKeyCommitment`s ONLY by exhibiting a SHA-256 collision pair
+(either in the `137`-byte blind derivation or in the `109`-byte key commitment). -/
+theorem channelKeyCommitment_distinct_or_collision
+    (qx qy salt pk1 pk2 : Vector UInt8 32) (ep1 ep2 : UInt64)
+    (sc1 sc2 : ChannelDelegationScope)
+    (hdiff : pk1 ≠ pk2 ∨ ep1 ≠ ep2 ∨ sc1 ≠ sc2)
+    (heq : channelKeyCommitment qx qy salt pk1 ep1 sc1 =
+      channelKeyCommitment qx qy salt pk2 ep2 sc2) :
+    Sha256CollisionPair (channelBlindPreimage salt pk1 ep1 sc1)
+        (channelBlindPreimage salt pk2 ep2 sc2) ∨
+      Sha256CollisionPair
+        (commitmentPreimage qx qy (deriveChannelBlind salt pk1 ep1 sc1))
+        (commitmentPreimage qx qy (deriveChannelBlind salt pk2 ep2 sc2)) := by
+  rcases blindedKeyCommitment_binding_or_collision qx qy
+      (deriveChannelBlind salt pk1 ep1 sc1) qx qy (deriveChannelBlind salt pk2 ep2 sc2) heq with
+    ⟨_, _, hblindEq⟩ | hcommitCol
+  · left
+    have hsha : sha256 (channelBlindPreimage salt pk1 ep1 sc1) =
+        sha256 (channelBlindPreimage salt pk2 ep2 sc2) := by
+      have hlist := congrArg Vector.toList hblindEq
+      simpa [deriveChannelBlind] using hlist
+    refine ⟨channelBlindPreimage_lt_sha256_bound salt pk1 ep1 sc1,
+      channelBlindPreimage_lt_sha256_bound salt pk2 ep2 sc2, ?_, hsha⟩
+    intro hpre
+    obtain ⟨_, hpk, hep, hsc⟩ := (channelBlindPreimage_inj salt salt pk1 pk2 ep1 ep2 sc1 sc2).mp hpre
+    rcases hdiff with h1 | h2 | h3
+    · exact h1 hpk
+    · exact h2 hep
+    · exact h3 hsc
+  · exact Or.inr hcommitCol
 
 /-! ## 4. `DRGCHN01` 127-byte channel state voucher codec & domain separation -/
 
@@ -488,21 +698,17 @@ theorem encodeStateMessage_inj (v1 v2 : ChannelVoucherPayload) :
     exact Option.some.inj h1
   · rintro rfl; rfl
 
-/-- Domain separation: a `127`-byte channel state voucher never equals a `66`-byte delegation preimage. -/
+/-- Domain separation: a `127`-byte channel state voucher never equals a `114`-byte `DRGDEL02`
+delegation preimage. -/
 theorem stateMessage_ne_delegationPreimage (v : ChannelVoucherPayload)
-    (pkChan : Vector UInt8 32) (epoch : UInt64) :
-    encodeStateMessage v ≠ delegationPreimage pkChan epoch := by
+    (pkChan : Vector UInt8 32) (epoch : UInt64) (scope : ChannelDelegationScope) :
+    encodeStateMessage v ≠ delegationPreimage pkChan epoch scope := by
   intro h
   have := congrArg List.length h
   rw [length_encodeStateMessage, length_delegationPreimage] at this
   omega
 
-/-- **Solana transaction non-confusion (`keygate` safety invariant).**
-Every `DRGCHN/STATE/v1` message starts with `[0x44, 0x52]` (`"DR"`):
-- High bit of byte `0` is `0` (`0x44 &&& 0x80 = 0`), so it cannot parse as a Solana versioned (`v0`)
-  transaction message;
-- Viewed as a legacy Solana `MessageHeader`, `num_required_signatures = 68` alone would require at
-  least `3 + 32 * 68 = 2179` header + account-key bytes, strictly exceeding the `127`-byte voucher! -/
+/-- **Solana transaction non-confusion (`keygate` safety invariant).** -/
 theorem stateMessage_not_solana_tx (v : ChannelVoucherPayload) :
     let msg := encodeStateMessage v
     (msg.getD 0 0 &&& 0x80) = 0 ∧
@@ -513,7 +719,7 @@ theorem stateMessage_not_solana_tx (v : ChannelVoucherPayload) :
   rw [h0, hlen]
   decide
 
-/-! ## 5. HKDF-SHA256 PRF Vault / Wrap / KV-Index Hierarchy (`chan.rs`) -/
+/-! ## 5. HKDF-SHA256 PRF Vault / Wrap / KV-Index / Snapshot-Latch Hierarchy (`chan.rs`) -/
 
 /-- Byte-wise XOR of a `64`-byte HMAC key block with `pad`. -/
 def xorBlock64 (k : List UInt8) (pad : UInt8) : List UInt8 :=
@@ -538,51 +744,79 @@ def hkdf32 (salt ikm info : List UInt8) : List UInt8 :=
 def vaultInfo : List UInt8 := asciiBytes "DRGCHN/VAULT/v1"
 def wrapInfo : List UInt8 := asciiBytes "DRGCHN/CHANWRAP/v1"
 def kvIndexInfo : List UInt8 := asciiBytes "DRGCHN/KV-INDEX/v1"
+def snapshotLatchInfo : List UInt8 := asciiBytes "DRGCHN/SNAP-LATCH-KEY/v1"
 
-/-- Domain-separated HKDF info blocks for `vault_key`, `wrap_key`, and `kv_index_key` are
+/-- All four HKDF info blocks (`vault_key`, `wrap_key`, `kv_index_key`, `latch_key`) are
 pairwise distinct prior to the final `HMAC-SHA256(prk, ·)` compression. -/
 theorem hkdf_domain_infos_disjoint :
     vaultInfo ++ [0x01] ≠ wrapInfo ++ [0x01] ∧
     vaultInfo ++ [0x01] ≠ kvIndexInfo ++ [0x01] ∧
-    wrapInfo ++ [0x01] ≠ kvIndexInfo ++ [0x01] := by
+    vaultInfo ++ [0x01] ≠ snapshotLatchInfo ++ [0x01] ∧
+    wrapInfo ++ [0x01] ≠ kvIndexInfo ++ [0x01] ∧
+    wrapInfo ++ [0x01] ≠ snapshotLatchInfo ++ [0x01] ∧
+    kvIndexInfo ++ [0x01] ≠ snapshotLatchInfo ++ [0x01] := by
   decide
 
-/-! ## 6. Passkey-to-Channel Delegation Relation & Composed Theorems -/
+/-! ## 6. Scoped Passkey-to-Channel Delegation Relation & Composed Soundness Theorems -/
 
-/-- The public WebAuthn `Statement` for delegating Ed25519 channel key `pkChan` in `epoch`
-under credential commitment `pkCommit`. -/
+/-- The public WebAuthn `Statement` for delegating `(pkChan, epoch, scope)` under salted
+credential commitment `pkCommit`. -/
 def delegationStatement (rpId : List UInt8) (origin : String) (storedSignCount : UInt32)
-    (requireUV : Bool) (pkCommit pkChan : Vector UInt8 32) (epoch : UInt64) : Statement where
+    (requireUV : Bool) (pkCommit pkChan : Vector UInt8 32) (epoch : UInt64)
+    (scope : ChannelDelegationScope) : Statement where
   rpId := rpId
-  challenge := delegationChallenge pkChan epoch
+  challenge := delegationChallenge pkChan epoch scope
   origin := origin
   storedSignCount := storedSignCount
   requireUV := requireUV
   keyCommitment := pkCommit
 
-/-- Verify a signed `127`-byte `DRGCHN01` voucher under `pkChan`, returning its decoded payload. -/
-def verifyVoucher (ed25519Verify : Vector UInt8 32 → List UInt8 → Vector UInt8 64 → Bool)
-    (pkChan : Vector UInt8 32) (voucherBytes : List UInt8) (voucherSig : Vector UInt8 64) :
+/-- Verify a signed `127`-byte `DRGCHN01` voucher under `pkChan` AND enforce `scope`
+(`epoch ≤ expiryEpoch`, `v.channel = scope.channelId`, `v.cumFee ≤ scope.spendCap`). -/
+def verifyScopedVoucher (ed25519Verify : Vector UInt8 32 → List UInt8 → Vector UInt8 64 → Bool)
+    (pkChan : Vector UInt8 32) (epoch : UInt64) (scope : ChannelDelegationScope)
+    (voucherBytes : List UInt8) (voucherSig : Vector UInt8 64) :
     Option ChannelVoucherPayload :=
-  if ed25519Verify pkChan voucherBytes voucherSig then
-    decodeStateMessage voucherBytes
-  else
-    none
+  if epoch ≤ scope.expiryEpoch then
+    if ed25519Verify pkChan voucherBytes voucherSig then
+      match decodeStateMessage voucherBytes with
+      | some v =>
+        if v.channel == scope.channelId && v.cumFee ≤ scope.spendCap then some v else none
+      | none => none
+    else none
+  else none
 
-theorem verifyVoucher_sound
+theorem verifyScopedVoucher_sound
     (ed25519Verify : Vector UInt8 32 → List UInt8 → Vector UInt8 64 → Bool)
-    (pkChan : Vector UInt8 32) (voucherBytes : List UInt8) (voucherSig : Vector UInt8 64)
+    (pkChan : Vector UInt8 32) (epoch : UInt64) (scope : ChannelDelegationScope)
+    (voucherBytes : List UInt8) (voucherSig : Vector UInt8 64)
     (v : ChannelVoucherPayload)
-    (hv : verifyVoucher ed25519Verify pkChan voucherBytes voucherSig = some v) :
+    (hv : verifyScopedVoucher ed25519Verify pkChan epoch scope voucherBytes voucherSig = some v) :
+    epoch ≤ scope.expiryEpoch ∧
+    v.channel = scope.channelId ∧
+    v.cumFee ≤ scope.spendCap ∧
     ed25519Verify pkChan (encodeStateMessage v) voucherSig = true ∧
     voucherBytes = encodeStateMessage v ∧
     voucherBytes.length = 127 := by
-  unfold verifyVoucher at hv
+  unfold verifyScopedVoucher at hv
   split at hv
-  · rename_i hsig
-    have henc := (decodeStateMessage_iff voucherBytes v).mp hv
-    subst henc
-    exact ⟨hsig, rfl, length_encodeStateMessage v⟩
+  · rename_i hexp
+    split at hv
+    · rename_i hsig
+      cases hdec : decodeStateMessage voucherBytes with
+      | none => simp [hdec] at hv
+      | some v' =>
+        simp only [hdec] at hv
+        split at hv
+        · rename_i hsc
+          simp only [Option.some.injEq] at hv
+          subst hv
+          simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hsc
+          have henc := (decodeStateMessage_iff voucherBytes v').mp hdec
+          subst henc
+          exact ⟨hexp, hsc.1, hsc.2, hsig, rfl, length_encodeStateMessage v'⟩
+        · cases hv
+    · cases hv
   · cases hv
 
 /-- Extract the explicit WebAuthn §7.2 guarantees and committed ES256 key `(qx, qy)` from
@@ -624,44 +858,35 @@ theorem verifies_extract_committed_es256 (st : Statement) (a : Assertion)
     · intro hreq; simp [hreq] at huvB; exact huvB
     · rw [hbx, hby]; exact hsig
 
-/-- **Main Theorem 1: Passkey-to-Channel Delegation Soundness (`passkey_channel_delegation_sound`).**
+/-- **Main Theorem 1: Scoped Passkey-to-Channel Delegation Soundness (`passkey_channel_delegation_sound`).**
 
-Suppose:
-1. `ZkPasskeySystem` holds on `st = delegationStatement rpId origin storedSignCount requireUV pkCommit pkChan epoch`
-   (`BinaryHalfHolds`, `PrimeHalfHolds`, and 768-bit `GF(2^128)` interface MAC-link equality);
-2. `verifyVoucher ed25519Verify pkChan voucherBytes voucherSig = some v`.
-
-Then:
-- **(Credential & Epoch Binding):** There exists a valid WebAuthn §7.2 assertion `a` signed under
-  P-256 ECDSA by the ES256 public key `(qxBytes, qyBytes)` committed behind `pkCommit`
-  (`SHA-256(es256Template qxBytes qyBytes ‖ a.blind) = pkCommit.toList`), whose `clientDataJSON`
-  satisfies both §5.8.1.2 prefix verification and unique-key RFC 8259 `Json.parse` over the exact
-  delegation challenge `SHA-256("DRGCHN/PASSKEY-DELEGATE/v1" ‖ pkChan ‖ leBytes 8 epoch)` and `origin`;
-- **(Channel Voucher Binding):** `voucherBytes` is the unique `127`-byte `DRGCHN/STATE/v1` encoding of
-  `(v.channel, v.seq, v.cumFee, v.mmrRoot, v.receiptLeaf)`, verified by `ed25519Verify` under that
-  exact delegated `pkChan`, and cannot parse as a Solana transaction;
-- **(Cross-Epoch / Cross-Key Non-Replayability):** The same `a.clientDataJSON` cannot pass
-  `clientDataOk` for any other `(pkChan', epoch') ≠ (pkChan, epoch)` without exhibiting an explicit
-  66-byte SHA-256 collision pair! -/
+An accepted `DRGDEL02` bundle binds `(v.channel = scope.channelId, v.cumFee ≤ scope.spendCap,
+epoch ≤ scope.expiryEpoch)` and its `127`-byte voucher to a valid WebAuthn §7.2 P-256 ECDSA
+assertion from `(qxBytes, qyBytes)` behind `pkCommit`, and cannot be replayed for ANY other
+`(pkChan', epoch', channelId', spendCap', expiryEpoch')` without an explicit 114-byte SHA-256
+collision pair. -/
 theorem passkey_channel_delegation_sound
     {Fmac : Type} (pack128 : (Nat → Bool) → Fmac)
     (hpack : ∀ f g : Nat → Bool, pack128 f = pack128 g → ∀ k < 128, f k = g k)
     (ed25519Verify : Vector UInt8 32 → List UInt8 → Vector UInt8 64 → Bool)
     (rpId : List UInt8) (origin : String) (storedSignCount : UInt32) (requireUV : Bool)
-    (pkCommit pkChan : Vector UInt8 32) (epoch : UInt64)
+    (pkCommit pkChan : Vector UInt8 32) (epoch : UInt64) (scope : ChannelDelegationScope)
     (sh : Shape) (base : Pancake.Word) (mem : List Pancake.Word)
     (resp : List Pancake.Word) (k : Nat) (wGlue wDfa : Nat → Bool)
     (qxVole qyVole eVole qxFp qyFp eFp : List UInt8) (r s : Nat)
     (voucherBytes : List UInt8) (voucherSig : Vector UInt8 64) (v : ChannelVoucherPayload)
     (hbin : BinaryHalfHolds sh
-      (delegationStatement rpId origin storedSignCount requireUV pkCommit pkChan epoch)
+      (delegationStatement rpId origin storedSignCount requireUV pkCommit pkChan epoch scope)
       base mem resp k wGlue wDfa qxVole qyVole eVole)
     (hfp : PrimeHalfHolds qxFp qyFp eFp r s)
     (hlink : blocksOf768 pack128 (interfaceBits qxVole qyVole eVole) =
       blocksOf768 pack128 (interfaceBits qxFp qyFp eFp))
-    (hvoucher : verifyVoucher ed25519Verify pkChan voucherBytes voucherSig = some v) :
-    let st := delegationStatement rpId origin storedSignCount requireUV pkCommit pkChan epoch
-    (ed25519Verify pkChan (encodeStateMessage v) voucherSig = true ∧
+    (hvoucher : verifyScopedVoucher ed25519Verify pkChan epoch scope voucherBytes voucherSig = some v) :
+    let st := delegationStatement rpId origin storedSignCount requireUV pkCommit pkChan epoch scope
+    (epoch ≤ scope.expiryEpoch ∧
+     v.channel = scope.channelId ∧
+     v.cumFee ≤ scope.spendCap ∧
+     ed25519Verify pkChan (encodeStateMessage v) voucherSig = true ∧
      voucherBytes = encodeStateMessage v ∧
      voucherBytes.length = 127 ∧
      (voucherBytes.getD 0 0 &&& 0x80) = 0 ∧
@@ -673,18 +898,19 @@ theorem passkey_channel_delegation_sound
       a.credentialPublicKey = es256Template qxBytes qyBytes ∧
       a.blind.length = 32 ∧
       sha256 (es256Template qxBytes qyBytes ++ a.blind) = pkCommit.toList ∧
-      clientDataOk a.clientDataJSON (delegationChallenge pkChan epoch) st.originCps = true ∧
+      clientDataOk a.clientDataJSON (delegationChallenge pkChan epoch scope) st.originCps = true ∧
       rpIdHash a.authData = sha256 rpId ∧
       ecdsaP256Verify (beNat qxBytes, beNat qyBytes) (beNat (sha256 (signedMessage a)))
         a.sigR a.sigS = true ∧
-      (∀ (pkChan' : Vector UInt8 32) (epoch' : UInt64) (orig' : List Nat),
-        clientDataOk a.clientDataJSON (delegationChallenge pkChan' epoch') orig' = true →
-        (pkChan' = pkChan ∧ epoch' = epoch) ∨
-          Sha256CollisionPair (delegationPreimage pkChan' epoch')
-            (delegationPreimage pkChan epoch))) := by
+      (∀ (pkChan' : Vector UInt8 32) (epoch' : UInt64) (scope' : ChannelDelegationScope)
+          (orig' : List Nat),
+        clientDataOk a.clientDataJSON (delegationChallenge pkChan' epoch' scope') orig' = true →
+        (pkChan' = pkChan ∧ epoch' = epoch ∧ scope' = scope) ∨
+          Sha256CollisionPair (delegationPreimage pkChan' epoch' scope')
+            (delegationPreimage pkChan epoch scope))) := by
   intro st
-  obtain ⟨hed, henc, hlen127⟩ :=
-    verifyVoucher_sound ed25519Verify pkChan voucherBytes voucherSig v hvoucher
+  obtain ⟨hexp, hch, hcap, hed, henc, hlen127⟩ :=
+    verifyScopedVoucher_sound ed25519Verify pkChan epoch scope voucherBytes voucherSig v hvoucher
   obtain ⟨hv0, hlegacy⟩ := stateMessage_not_solana_tx v
   have hrel : Relation st :=
     zk_passkey_sound pack128 hpack sh st base mem resp k wGlue wDfa
@@ -692,25 +918,18 @@ theorem passkey_channel_delegation_sound
   obtain ⟨a, hver⟩ := hrel
   obtain ⟨qxB, qyB, hqxL, hqyL, htmpl, hblL, hkc, hcd, hrp, _, _, _, hecdsa⟩ :=
     verifies_extract_committed_es256 st a hver
-  refine ⟨⟨hed, henc, hlen127, henc ▸ hv0, henc ▸ hlegacy⟩,
+  refine ⟨⟨hexp, hch, hcap, hed, henc, hlen127, henc ▸ hv0, henc ▸ hlegacy⟩,
     ⟨a, qxB, qyB, hver, hqxL, hqyL, htmpl, hblL, hkc, hcd, hrp, hecdsa, ?_⟩⟩
-  intro pkChan' epoch' orig' hcd'
-  have hchalEq : delegationChallenge pkChan' epoch' = delegationChallenge pkChan epoch :=
+  intro pkChan' epoch' scope' orig' hcd'
+  have hchalEq : delegationChallenge pkChan' epoch' scope' = delegationChallenge pkChan epoch scope :=
     clientDataOk_challenge_unique a.clientDataJSON
-      (delegationChallenge pkChan' epoch') (delegationChallenge pkChan epoch)
+      (delegationChallenge pkChan' epoch' scope') (delegationChallenge pkChan epoch scope)
       orig' st.originCps hcd' hcd
-  exact delegationChallenge_binding_or_collision pkChan' pkChan epoch' epoch hchalEq
+  exact delegationChallenge_binding_or_collision pkChan' pkChan epoch' epoch scope' scope hchalEq
 
 open Classical in
-/-- **Main Theorem 2: Composed RBR Soundness for Passkey-Delegated Channel Vouchers
-(`passkey_channel_delegation_rbr_sound_qromS`).**
-
-At the deployed `qromS` (`B = 265`, `3 × GF(2^128)` `MacLink`) parameters: if a purported
-`(pkChan, epoch, voucherBytes, voucherSig)` bundle is NOT authorized for target state `v` by any
-valid WebAuthn assertion behind `pkCommit` — i.e.,
-`¬ (Relation (delegationStatement ... pkCommit pkChan epoch) ∧ verifyVoucher ... = some v)` —
-then EITHER `verifyVoucher` deterministically rejects (`verifyVoucher ... ≠ some v`), OR every
-interactive/Fiat–Shamir round of `ZkPasskeySystem` accepts with probability at most `2^-265`! -/
+/-- **Main Theorem 2: Composed RBR Soundness for Scoped `DRGDEL02` Passkey-Delegated Vouchers
+(`passkey_channel_delegation_rbr_sound_qromS`).** -/
 theorem passkey_channel_delegation_rbr_sound_qromS
     {Fmac : Type} [Lean.Grind.Field Fmac] [Lean.Grind.IsCharP Fmac 2] [DecidableEq Fmac]
     (univMac : List Fmac) (hndMac : univMac.Nodup) (hcardMac : univMac.length = 2 ^ 128)
@@ -718,10 +937,10 @@ theorem passkey_channel_delegation_rbr_sound_qromS
     (hpack : ∀ f g : Nat → Bool, pack128 f = pack128 g → ∀ k < 128, f k = g k)
     (ed25519Verify : Vector UInt8 32 → List UInt8 → Vector UInt8 64 → Bool)
     (rpId : List UInt8) (origin : String) (storedSignCount : UInt32) (requireUV : Bool)
-    (pkCommit pkChan : Vector UInt8 32) (epoch : UInt64)
+    (pkCommit pkChan : Vector UInt8 32) (epoch : UInt64) (scope : ChannelDelegationScope)
     (voucherBytes : List UInt8) (voucherSig : Vector UInt8 64) (v : ChannelVoucherPayload)
-    (hunauth : ¬ (Relation (delegationStatement rpId origin storedSignCount requireUV pkCommit pkChan epoch) ∧
-      verifyVoucher ed25519Verify pkChan voucherBytes voucherSig = some v))
+    (hunauth : ¬ (Relation (delegationStatement rpId origin storedSignCount requireUV pkCommit pkChan epoch scope) ∧
+      verifyScopedVoucher ed25519Verify pkChan epoch scope voucherBytes voucherSig = some v))
     (C : XorAnd.Circuit) (hord : Ordered C.inputs C.rows) (claims : List (Lin × Bool))
     (q0 : BinExt320 → Nat → BinExt320) (v0 : Nat → BinExt320) (w0 : Nat → Bool)
     (qstar : BinExt320 → BinExt320) (vstar ustar : BinExt320)
@@ -731,11 +950,11 @@ theorem passkey_channel_delegation_rbr_sound_qromS
     (wGlue wDfa : Nat → Bool) (qxVole qyVole eVole qxFp qyFp eFp : List UInt8) (r s : Nat)
     (hbinExtract : Sat C (bits C.rows w0) → (∀ cl ∈ claims, cl.1.val (bits C.rows w0) = cl.2) →
       BinaryHalfHolds sh
-        (delegationStatement rpId origin storedSignCount requireUV pkCommit pkChan epoch)
+        (delegationStatement rpId origin storedSignCount requireUV pkCommit pkChan epoch scope)
         base mem resp k wGlue wDfa qxVole qyVole eVole)
     (hfp : PrimeHalfHolds qxFp qyFp eFp r s)
     (bsVole bsFp : List Fmac) (hbV : bsVole.length = 3) (hbF : bsFp.length = 3) :
-    verifyVoucher ed25519Verify pkChan voucherBytes voucherSig ≠ some v ∨
+    verifyScopedVoucher ed25519Verify pkChan epoch scope voucherBytes voucherSig ≠ some v ∨
     ((∀ (blocks : Nat) (S : List (BinExt320 × (Nat → BinExt320))),
         S.length ≤ 2 ^ qromS.nΔ →
         (∀ a ∈ S, ∀ i, 320 * (blocks + qromS.r) ≤ i → a.2 i = 0) →
@@ -761,103 +980,449 @@ theorem passkey_channel_delegation_rbr_sound_qromS
          decide (macTuple A (blocksOf768 pack128 (interfaceBits qxVole qyVole eVole)) bsVole =
            macTuple A (blocksOf768 pack128 (interfaceBits qxFp qyFp eFp)) bsFp)).length *
          2 ^ qromS.B ≤ (prodN (prodN univMac MacLink.BLOCKS) 3).length))) := by
-  by_cases hv : verifyVoucher ed25519Verify pkChan voucherBytes voucherSig = some v
+  by_cases hv : verifyScopedVoucher ed25519Verify pkChan epoch scope voucherBytes voucherSig = some v
   · right
-    have hnoRel : ¬ Relation (delegationStatement rpId origin storedSignCount requireUV pkCommit pkChan epoch) :=
+    have hnoRel : ¬ Relation (delegationStatement rpId origin storedSignCount requireUV pkCommit pkChan epoch scope) :=
       fun hrel => hunauth ⟨hrel, hv⟩
     exact zk_passkey_rbr_sound_qromS univMac hndMac hcardMac pack128 hpack
-      (delegationStatement rpId origin storedSignCount requireUV pkCommit pkChan epoch) hnoRel
+      (delegationStatement rpId origin storedSignCount requireUV pkCommit pkChan epoch scope) hnoRel
       C hord claims q0 v0 w0 qstar vstar ustar hcorr hstar sh base mem resp k wGlue wDfa
       qxVole qyVole eVole qxFp qyFp eFp r s hbinExtract hfp bsVole bsFp hbV hbF
   · exact Or.inl hv
 
-/-! ## 7. Unlinkable Epoch Binding & Hiding of `credentialId` and `prf` Vault Secrets -/
+/-! ## 7. Non-Vacuous Commitment-Blinding Hiding, Witness-Indistinguishability & Negative Floor Checks -/
 
-/-- Full client-side secret context during a 1-tap `WebAuthn prf` + delegation ceremony:
-holds the authenticator's raw `credentialId`, `32`-byte `prf` output, derived HKDF keys,
-private episodic/steering snapshot plaintext, and WebAuthn `Assertion`. -/
-structure ClientTapSecrets where
-  credentialId : List UInt8
-  prfOutput : Vector UInt8 32
-  snapshotPlaintext : List UInt8
-  assertion : Assertion
+/-- Salted credential commitment evaluated under hash function `H`:
+`H(es256Template qx qy ‖ blind)`. Matches `blindedKeyCommitment` when `H = sha256`. -/
+def saltedCommit {D : Type} (H : List UInt8 → D) (qx qy blind : Vector UInt8 32) : D :=
+  H (commitmentPreimage qx qy blind)
 
-def ClientTapSecrets.vaultKey (s : ClientTapSecrets) : List UInt8 :=
-  hkdf32 [] s.prfOutput.toList vaultInfo
+/-- Channel-salted `DRGDEL02` credential commitment evaluated under hash function `H` and
+`deriveChannelBlind`. Matches `channelKeyCommitment` when `H = sha256`. -/
+def channelSaltedCommit {D : Type} (H : List UInt8 → D)
+    (qx qy salt pkChan : Vector UInt8 32) (epoch : UInt64)
+    (scope : ChannelDelegationScope) : D :=
+  saltedCommit H qx qy (deriveChannelBlind salt pkChan epoch scope)
 
-def ClientTapSecrets.wrapKey (s : ClientTapSecrets) : List UInt8 :=
-  hkdf32 [] s.prfOutput.toList wrapInfo
+/-- Unblinded credential commitment evaluated under hash function `H`:
+`H(es256Template qx qy)` (broken baseline with no blinding factor). -/
+def unblindedCommit {D : Type} (H : List UInt8 → D) (qx qy : Vector UInt8 32) : D :=
+  H (es256Template qx.toList qy.toList)
 
-def ClientTapSecrets.kvIndexKey (s : ClientTapSecrets) : List UInt8 :=
-  hkdf32 [] s.prfOutput.toList kvIndexInfo
+/-- Explicit oracle-reprogramming involution swapping `H p1` and `H p2` while fixing every other input. -/
+def swapOracle {D : Type} (p1 p2 : List UInt8) (H : List UInt8 → D) : List UInt8 → D :=
+  fun x => if x = p1 then H p2 else if x = p2 then H p1 else H x
 
-/-- Public view exported to `dreggference-node` / `keygate` in a `DelegationBundle`:
-statement, `pkChan`, `epoch`, and signed `DRGCHN01` voucher — ZERO `credentialId` or `prf` fields. -/
-structure PublicDelegationView where
-  statement : Statement
-  pkChan : Vector UInt8 32
-  epoch : UInt64
-  voucherBytes : List UInt8
-  voucherSig : Vector UInt8 64
+theorem swapOracle_involutive {D : Type} (p1 p2 : List UInt8) (H : List UInt8 → D) :
+    swapOracle p1 p2 (swapOracle p1 p2 H) = H := by
+  funext x
+  unfold swapOracle
+  by_cases h1 : x = p1
+  · subst h1
+    by_cases h12 : x = p2
+    · simp [h12]
+    · simp [Ne.symm h12]
+  · by_cases h2 : x = p2
+    · subst h2
+      simp [h1]
+    · simp [h1, h2]
 
-def projectDelegationView (rpId : List UInt8) (origin : String) (storedSignCount : UInt32)
-    (requireUV : Bool) (pkCommit pkChan : Vector UInt8 32) (epoch : UInt64)
-    (_secrets : ClientTapSecrets) (v : ChannelVoucherPayload) (voucherSig : Vector UInt8 64) :
-    PublicDelegationView where
-  statement := delegationStatement rpId origin storedSignCount requireUV pkCommit pkChan epoch
-  pkChan := pkChan
-  epoch := epoch
-  voucherBytes := encodeStateMessage v
-  voucherSig := voucherSig
+theorem swapOracle_left {D : Type} (p1 p2 : List UInt8) (H : List UInt8 → D) :
+    swapOracle p1 p2 H p1 = H p2 := by
+  simp [swapOracle]
 
-/-- **Main Theorem 3: Strict Non-Interference / Hiding of `credentialId`, `prf`, and Vault State.**
-For any two client tap contexts `s1, s2` sharing `assertion` but holding *arbitrary* distinct
-`credentialId`s, `prfOutput`s (hence distinct `vaultKey`, `wrapKey`, and `kvIndexKey`), and
-`snapshotPlaintext`s (residual-steering vectors + conversation prefixes):
-1. The projected `PublicDelegationView` is bit-for-bit identical;
-2. `verifies` on `delegationStatement` evaluates identically;
-3. The 768-bit `ZkPasskeySystem` witness interface `interfaceBits qx qy (sha256 (signedMessage a))`
-   is bit-for-bit identical, leaking zero bits of `credentialId`, `prfOutput`, or vault contents! -/
-theorem delegation_hides_credentialId_and_prf
-    (rpId : List UInt8) (origin : String) (storedSignCount : UInt32) (requireUV : Bool)
-    (pkCommit pkChan : Vector UInt8 32) (epoch : UInt64)
-    (v : ChannelVoucherPayload) (voucherSig : Vector UInt8 64)
-    (s1 s2 : ClientTapSecrets) (hass : s1.assertion = s2.assertion)
-    (qx qy : List UInt8) :
-    projectDelegationView rpId origin storedSignCount requireUV pkCommit pkChan epoch s1 v voucherSig =
-      projectDelegationView rpId origin storedSignCount requireUV pkCommit pkChan epoch s2 v voucherSig ∧
-    verifies (delegationStatement rpId origin storedSignCount requireUV pkCommit pkChan epoch) s1.assertion =
-      verifies (delegationStatement rpId origin storedSignCount requireUV pkCommit pkChan epoch) s2.assertion ∧
-    interfaceBits qx qy (sha256 (signedMessage s1.assertion)) =
-      interfaceBits qx qy (sha256 (signedMessage s2.assertion)) := by
-  refine ⟨rfl, ?_, ?_⟩
-  · rw [hass]
-  · rw [hass]
+theorem swapOracle_right {D : Type} (p1 p2 : List UInt8) (H : List UInt8 → D) :
+    swapOracle p1 p2 H p2 = H p1 := by
+  unfold swapOracle
+  by_cases h : p2 = p1
+  · subst h; simp
+  · simp [h]
 
-/-- **Main Theorem 4: Cross-Epoch Unlinkable Interface HVZK (`delegation_cross_epoch_mac_hvzk`).**
-Across any two delegation sessions `(pkChan1, epoch1)` and `(pkChan2, epoch2)` (whether produced
-by the same committed P-256 credential across two epochs with `epoch1 ≠ epoch2` or by two distinct
-P-256 credentials `(qx1, qy1)` and `(qx2, qy2)`):
-1. Whenever `(pkChan1, epoch1) ≠ (pkChan2, epoch2)`, the 66-byte delegation preimages are strictly
-   distinct (`delegationPreimage pkChan1 epoch1 ≠ delegationPreimage pkChan2 epoch2`);
-2. On the 768-bit `(qx, qy, e)` `MacLink` interface between the binary spine and `Circle-P256`,
-   for every 3-repetition challenge `A`, `reprogMasks` is an explicit involuntary bijection between
-   the 3-mask spaces of session 1 and session 2, and every revealed 3-MAC tuple `ms ∈ Fmac^3` has
-   exact preimage count `1` under both sessions! -/
-theorem delegation_cross_epoch_mac_hvzk
+theorem swapOracle_preserves_queries {D : Type} (p1 p2 : List UInt8) (H : List UInt8 → D)
+    (Q : List (List UInt8)) (hp1 : p1 ∉ Q) (hp2 : p2 ∉ Q) :
+    ∀ q ∈ Q, swapOracle p1 p2 H q = H q := by
+  intro q hq
+  have hne1 : q ≠ p1 := fun heq => hp1 (heq ▸ hq)
+  have hne2 : q ≠ p2 := fun heq => hp2 (heq ▸ hq)
+  simp [swapOracle, hne1, hne2]
+
+/-- Two-slot oracle patch overriding `H0` at distinct inputs `p1 ≠ p2` with `(d1, d2)`. -/
+def patch2 {D : Type} (H0 : List UInt8 → D) (p1 p2 : List UInt8) (d1 d2 : D) : List UInt8 → D :=
+  fun x => if x = p1 then d1 else if x = p2 then d2 else H0 x
+
+/-- Cartesian product `xs × ys` of finite lists for exact counting proofs. -/
+def listProd {α β : Type} (xs : List α) (ys : List β) : List (α × β) :=
+  xs.flatMap fun x => ys.map fun y => (x, y)
+
+private theorem count_eq_one {D : Type} [DecidableEq D] (univ : List D)
+    (hnd : univ.Nodup) (hmem : ∀ d : D, d ∈ univ) (t : D) :
+    (univ.filter fun x => decide (x = t)).length = 1 := by
+  have ht : t ∈ univ := hmem t
+  clear hmem
+  induction univ with
+  | nil => cases ht
+  | cons a as ih =>
+    rw [List.nodup_cons] at hnd
+    rcases List.mem_cons.mp ht with rfl | htail
+    · have hzero : (as.filter fun x => decide (x = t)).length = 0 := by
+        rw [List.length_eq_zero_iff, List.filter_eq_nil_iff]
+        intro x hx
+        simp only [decide_eq_true_eq]
+        intro hxt
+        exact hnd.1 (hxt ▸ hx)
+      simp [hzero]
+    · have hne : a ≠ t := fun h => hnd.1 (h ▸ htail)
+      simp [hne, ih hnd.2 htail]
+
+private theorem listProd_nil {α β : Type} (ys : List β) : listProd ([] : List α) ys = [] := rfl
+
+private theorem listProd_cons {α β : Type} (x : α) (xs : List α) (ys : List β) :
+    listProd (x :: xs) ys = ys.map (fun y => (x, y)) ++ listProd xs ys := rfl
+
+private theorem count_listProd_fst {D : Type} [DecidableEq D] (univ : List D)
+    (hnd : univ.Nodup) (hall : ∀ d : D, d ∈ univ) (t : D) :
+    ((listProd univ univ).filter fun p => decide (p.1 = t)).length = univ.length := by
+  have hflat : ∀ (xs : List D),
+      ((listProd xs univ).filter fun p => decide (p.1 = t)).length =
+        (xs.filter fun x => decide (x = t)).length * univ.length := by
+    intro xs
+    induction xs with
+    | nil => simp [listProd_nil]
+    | cons x xs ih =>
+      rw [listProd_cons, List.filter_append, List.length_append, List.filter_map, List.length_map,
+        ih, List.filter_cons]
+      by_cases hx : x = t
+      · have hmap : (univ.filter ((fun p : D × D => decide (p.1 = t)) ∘ fun y => (x, y))).length =
+            univ.length := by
+          have hself : (univ.filter ((fun p : D × D => decide (p.1 = t)) ∘ fun y => (x, y))) = univ := by
+            rw [List.filter_eq_self]
+            intro _ _; simp [hx]
+          rw [hself]
+        rw [hmap]
+        simp only [hx, decide_true, ite_true, List.length_cons, Nat.succ_mul]
+        omega
+      · have hmap : (univ.filter ((fun p : D × D => decide (p.1 = t)) ∘ fun y => (x, y))).length = 0 := by
+          rw [List.length_eq_zero_iff, List.filter_eq_nil_iff]
+          intro _ _; simp [hx]
+        rw [hmap]
+        simp [hx]
+  rw [hflat univ, count_eq_one univ hnd hall t, Nat.one_mul]
+
+private theorem count_listProd_snd {D : Type} [DecidableEq D] (univ : List D)
+    (hnd : univ.Nodup) (hall : ∀ d : D, d ∈ univ) (t : D) :
+    ((listProd univ univ).filter fun p => decide (p.2 = t)).length = univ.length := by
+  have hsingle := count_eq_one univ hnd hall t
+  have hflat : ∀ (xs : List D),
+      ((listProd xs univ).filter fun p => decide (p.2 = t)).length = xs.length := by
+    intro xs
+    induction xs with
+    | nil => simp [listProd_nil]
+    | cons x xs ih =>
+      rw [listProd_cons, List.filter_append, List.length_append, List.filter_map, List.length_map, ih]
+      have hpred : ((fun p : D × D => decide (p.2 = t)) ∘ fun y => (x, y)) =
+          (fun y : D => decide (y = t)) := rfl
+      rw [hpred, hsingle, List.length_cons]
+      omega
+  exact hflat univ
+
+private theorem count_listProd_pair {D : Type} [DecidableEq D] (univ : List D)
+    (hnd : univ.Nodup) (hall : ∀ d : D, d ∈ univ) (t1 t2 : D) :
+    ((listProd univ univ).filter fun p => decide (p.1 = t1 ∧ p.2 = t2)).length = 1 := by
+  have hsingle1 := count_eq_one univ hnd hall t1
+  have hsingle2 := count_eq_one univ hnd hall t2
+  have hflat : ∀ (xs : List D),
+      ((listProd xs univ).filter fun p => decide (p.1 = t1 ∧ p.2 = t2)).length =
+        (xs.filter fun x => decide (x = t1)).length := by
+    intro xs
+    induction xs with
+    | nil => simp [listProd_nil]
+    | cons x xs ih =>
+      rw [listProd_cons, List.filter_append, List.length_append, List.filter_map, List.length_map,
+        ih, List.filter_cons]
+      by_cases hx : x = t1
+      · have hmap : (univ.filter ((fun p : D × D => decide (p.1 = t1 ∧ p.2 = t2)) ∘
+            fun y => (x, y))).length = 1 := by
+          have heq : (univ.filter ((fun p : D × D => decide (p.1 = t1 ∧ p.2 = t2)) ∘
+              fun y => (x, y))) = univ.filter (fun y => decide (y = t2)) := by
+            congr 1; funext y; simp [hx]
+          rw [heq]; exact hsingle2
+        rw [hmap]
+        simp only [hx, decide_true, ite_true, List.length_cons]
+        omega
+      · have hmap : (univ.filter ((fun p : D × D => decide (p.1 = t1 ∧ p.2 = t2)) ∘
+            fun y => (x, y))).length = 0 := by
+          rw [List.length_eq_zero_iff, List.filter_eq_nil_iff]
+          intro _ _; simp [hx]
+        rw [hmap]
+        simp [hx]
+  rw [hflat univ, hsingle1]
+
+/-- **Main Theorem 3A (Non-Vacuous Commitment-Blinding Witness-Indistinguishability):**
+Over the actual `es256Template` and `commitmentPreimage` (`saltedCommit H qx qy blind`), for ANY
+two distinct credential-blind witnesses `(qx1, qy1, b1) ≠ (qx2, qy2, b2)` and ANY adversary query
+transcript `Q` that does not guess the secret 109-byte preimages `p1, p2` (even when `Q` includes
+BOTH public keys `es256Template qx1 qy1` and `es256Template qx2 qy2`!):
+1. `p1 ≠ p2` and neither `es256Template qx1 qy1` nor `es256Template qx2 qy2` can equal `p1` or `p2`;
+2. `swapOracle p1 p2` is an explicit involutive bijection on hash oracles that preserves EVERY
+   adversary query `q ∈ Q` identically;
+3. `swapOracle p1 p2` maps the commitment of witness 2 to witness 1's exact digest (and vice versa):
+   `saltedCommit (swapOracle p1 p2 H) qx2 qy2 b2 = saltedCommit H qx1 qy1 b1`! -/
+theorem salted_commitment_witness_indistinguishable
+    {D : Type} (H : List UInt8 → D)
+    (qx1 qy1 b1 qx2 qy2 b2 : Vector UInt8 32)
+    (hdiff : qx1 ≠ qx2 ∨ qy1 ≠ qy2 ∨ b1 ≠ b2)
+    (Q : List (List UInt8))
+    (hp1 : commitmentPreimage qx1 qy1 b1 ∉ Q)
+    (hp2 : commitmentPreimage qx2 qy2 b2 ∉ Q) :
+    let p1 := commitmentPreimage qx1 qy1 b1
+    let p2 := commitmentPreimage qx2 qy2 b2
+    let Qpub := es256Template qx1.toList qy1.toList :: es256Template qx2.toList qy2.toList :: Q
+    p1 ≠ p2 ∧
+    swapOracle p1 p2 (swapOracle p1 p2 H) = H ∧
+    (∀ q ∈ Qpub, swapOracle p1 p2 H q = H q) ∧
+    saltedCommit (swapOracle p1 p2 H) qx2 qy2 b2 = saltedCommit H qx1 qy1 b1 ∧
+    saltedCommit (swapOracle p1 p2 H) qx1 qy1 b1 = saltedCommit H qx2 qy2 b2 := by
+  intro p1 p2 Qpub
+  have hne : p1 ≠ p2 := by
+    intro heq
+    obtain ⟨hx, hy, hb⟩ := (commitmentPreimage_inj qx1 qy1 b1 qx2 qy2 b2).mp heq
+    rcases hdiff with h1 | h2 | h3
+    · exact h1 hx
+    · exact h2 hy
+    · exact h3 hb
+  have hp1_pub : p1 ∉ Qpub := by
+    simp only [Qpub, List.mem_cons, not_or]
+    exact ⟨(es256Template_ne_commitmentPreimage qx1 qy1 qx1 qy1 b1).symm,
+      (es256Template_ne_commitmentPreimage qx2 qy2 qx1 qy1 b1).symm, hp1⟩
+  have hp2_pub : p2 ∉ Qpub := by
+    simp only [Qpub, List.mem_cons, not_or]
+    exact ⟨(es256Template_ne_commitmentPreimage qx1 qy1 qx2 qy2 b2).symm,
+      (es256Template_ne_commitmentPreimage qx2 qy2 qx2 qy2 b2).symm, hp2⟩
+  refine ⟨hne, swapOracle_involutive p1 p2 H,
+    swapOracle_preserves_queries p1 p2 H Qpub hp1_pub hp2_pub, ?_, ?_⟩
+  · exact swapOracle_right p1 p2 H
+  · exact swapOracle_left p1 p2 H
+
+/-- **Main Theorem 3B (Exact Finite-Domain Counting Witness-Indistinguishability & Cross-Channel
+Independence):**
+For any finite digest universe `univ` (`Nodup`, exhaustive) and base oracle `H0`, given any two
+distinct salted commitment preimages `(qx1, qy1, b1) ≠ (qx2, qy2, b2)` and any query list `Q`
+avoiding `p1, p2` (augmented with BOTH public keys `es256Template qx1 qy1` and `es256Template qx2 qy2`):
+1. Every `(d1, d2) ∈ univ × univ` leaves EVERY query `q ∈ Qpub` invariant (`patch2 H0 p1 p2 d1 d2 q = H0 q`);
+2. For EVERY target digest `t ∈ univ`, witness 1 and witness 2 achieve the EXACT SAME uniform count
+   `univ.length` (out of `univ.length²`, i.e., probability `1 / |univ|`);
+3. Jointly across both channels, EVERY target pair `(t1, t2) ∈ univ × univ` has exact count `1`
+   (probability `1 / |univ|²`, proving mutual statistical independence of the two commitments!). -/
+theorem salted_commitment_exact_count_wi
+    {D : Type} [DecidableEq D] (univ : List D) (hnd : univ.Nodup) (hall : ∀ d : D, d ∈ univ)
+    (H0 : List UInt8 → D)
+    (qx1 qy1 b1 qx2 qy2 b2 : Vector UInt8 32)
+    (hdiff : qx1 ≠ qx2 ∨ qy1 ≠ qy2 ∨ b1 ≠ b2)
+    (Q : List (List UInt8))
+    (hp1 : commitmentPreimage qx1 qy1 b1 ∉ Q)
+    (hp2 : commitmentPreimage qx2 qy2 b2 ∉ Q) :
+    let p1 := commitmentPreimage qx1 qy1 b1
+    let p2 := commitmentPreimage qx2 qy2 b2
+    let Qpub := es256Template qx1.toList qy1.toList :: es256Template qx2.toList qy2.toList :: Q
+    (∀ d1 d2 q, q ∈ Qpub → patch2 H0 p1 p2 d1 d2 q = H0 q) ∧
+    (∀ t : D,
+      ((listProd univ univ).filter fun p =>
+        decide (saltedCommit (patch2 H0 p1 p2 p.1 p.2) qx1 qy1 b1 = t)).length = univ.length ∧
+      ((listProd univ univ).filter fun p =>
+        decide (saltedCommit (patch2 H0 p1 p2 p.1 p.2) qx2 qy2 b2 = t)).length = univ.length) ∧
+    (∀ t1 t2 : D,
+      ((listProd univ univ).filter fun p =>
+        decide (saltedCommit (patch2 H0 p1 p2 p.1 p.2) qx1 qy1 b1 = t1 ∧
+                saltedCommit (patch2 H0 p1 p2 p.1 p.2) qx2 qy2 b2 = t2)).length = 1) := by
+  intro p1 p2 Qpub
+  have hne : p1 ≠ p2 := by
+    intro heq
+    obtain ⟨hx, hy, hb⟩ := (commitmentPreimage_inj qx1 qy1 b1 qx2 qy2 b2).mp heq
+    rcases hdiff with h1 | h2 | h3
+    · exact h1 hx
+    · exact h2 hy
+    · exact h3 hb
+  have hp1_pub : p1 ∉ Qpub := by
+    simp only [Qpub, List.mem_cons, not_or]
+    exact ⟨(es256Template_ne_commitmentPreimage qx1 qy1 qx1 qy1 b1).symm,
+      (es256Template_ne_commitmentPreimage qx2 qy2 qx1 qy1 b1).symm, hp1⟩
+  have hp2_pub : p2 ∉ Qpub := by
+    simp only [Qpub, List.mem_cons, not_or]
+    exact ⟨(es256Template_ne_commitmentPreimage qx1 qy1 qx2 qy2 b2).symm,
+      (es256Template_ne_commitmentPreimage qx2 qy2 qx2 qy2 b2).symm, hp2⟩
+  refine ⟨?_, ?_, ?_⟩
+  · intro d1 d2 q hq
+    have hq1 : q ≠ p1 := fun h => hp1_pub (h ▸ hq)
+    have hq2 : q ≠ p2 := fun h => hp2_pub (h ▸ hq)
+    simp [patch2, hq1, hq2]
+  · intro t
+    have h1 : (fun p : D × D => decide (saltedCommit (patch2 H0 p1 p2 p.1 p.2) qx1 qy1 b1 = t)) =
+        (fun p : D × D => decide (p.1 = t)) := by
+      funext p; simp [saltedCommit, patch2, p1]
+    have h2 : (fun p : D × D => decide (saltedCommit (patch2 H0 p1 p2 p.1 p.2) qx2 qy2 b2 = t)) =
+        (fun p : D × D => decide (p.2 = t)) := by
+      funext p; simp [saltedCommit, patch2, p2, Ne.symm hne]
+    rw [h1, h2]
+    exact ⟨count_listProd_fst univ hnd hall t, count_listProd_snd univ hnd hall t⟩
+  · intro t1 t2
+    have h12 : (fun p : D × D =>
+          decide (saltedCommit (patch2 H0 p1 p2 p.1 p.2) qx1 qy1 b1 = t1 ∧
+                  saltedCommit (patch2 H0 p1 p2 p.1 p.2) qx2 qy2 b2 = t2)) =
+        (fun p : D × D => decide (p.1 = t1 ∧ p.2 = t2)) := by
+      funext p; simp [saltedCommit, patch2, p1, p2, Ne.symm hne]
+    rw [h12]
+    exact count_listProd_pair univ hnd hall t1 t2
+
+/-- **Main Theorem 3C (Cross-Channel `DRGDEL02` Unlinkability for the SAME Hardware Passkey):**
+Given ONE hardware passkey `(qx, qy)` and ONE secret `salt` used across two distinct channel
+delegations `(pk1, ep1, sc1) ≠ (pk2, ep2, sc2)`: either a `137`-byte SHA-256 collision occurs in
+`deriveChannelBlind`, OR the two derived channel commitments `(channelSaltedCommit ... ctx1,
+channelSaltedCommit ... ctx2)` are mutually independent and uniform (`count = 1` for every pair
+`(t1, t2) ∈ univ × univ`), indistinguishable from two completely unrelated passkeys! -/
+theorem channel_salted_cross_channel_unlinkable
+    {D : Type} [DecidableEq D] (univ : List D) (hnd : univ.Nodup) (hall : ∀ d : D, d ∈ univ)
+    (H0 : List UInt8 → D)
+    (qx qy salt pk1 pk2 : Vector UInt8 32) (ep1 ep2 : UInt64)
+    (sc1 sc2 : ChannelDelegationScope)
+    (hdiff : pk1 ≠ pk2 ∨ ep1 ≠ ep2 ∨ sc1 ≠ sc2)
+    (Q : List (List UInt8))
+    (hp1 : commitmentPreimage qx qy (deriveChannelBlind salt pk1 ep1 sc1) ∉ Q)
+    (hp2 : commitmentPreimage qx qy (deriveChannelBlind salt pk2 ep2 sc2) ∉ Q) :
+    Sha256CollisionPair (channelBlindPreimage salt pk1 ep1 sc1)
+        (channelBlindPreimage salt pk2 ep2 sc2) ∨
+    (let p1 := commitmentPreimage qx qy (deriveChannelBlind salt pk1 ep1 sc1)
+     let p2 := commitmentPreimage qx qy (deriveChannelBlind salt pk2 ep2 sc2)
+     let Qpub := es256Template qx.toList qy.toList :: Q
+     (∀ d1 d2 q, q ∈ Qpub → patch2 H0 p1 p2 d1 d2 q = H0 q) ∧
+     (∀ t1 t2 : D,
+       ((listProd univ univ).filter fun p =>
+         decide (channelSaltedCommit (patch2 H0 p1 p2 p.1 p.2) qx qy salt pk1 ep1 sc1 = t1 ∧
+                 channelSaltedCommit (patch2 H0 p1 p2 p.1 p.2) qx qy salt pk2 ep2 sc2 = t2)).length = 1)) := by
+  by_cases hbeq : deriveChannelBlind salt pk1 ep1 sc1 = deriveChannelBlind salt pk2 ep2 sc2
+  · left
+    have hsha : sha256 (channelBlindPreimage salt pk1 ep1 sc1) =
+        sha256 (channelBlindPreimage salt pk2 ep2 sc2) := by
+      have hlist := congrArg Vector.toList hbeq
+      simpa [deriveChannelBlind] using hlist
+    refine ⟨channelBlindPreimage_lt_sha256_bound salt pk1 ep1 sc1,
+      channelBlindPreimage_lt_sha256_bound salt pk2 ep2 sc2, ?_, hsha⟩
+    intro hpre
+    obtain ⟨_, hpk, hep, hsc⟩ := (channelBlindPreimage_inj salt salt pk1 pk2 ep1 ep2 sc1 sc2).mp hpre
+    rcases hdiff with h1 | h2 | h3
+    · exact h1 hpk
+    · exact h2 hep
+    · exact h3 hsc
+  · right
+    obtain ⟨hpres, _, hpair⟩ :=
+      salted_commitment_exact_count_wi univ hnd hall H0 qx qy
+        (deriveChannelBlind salt pk1 ep1 sc1) qx qy (deriveChannelBlind salt pk2 ep2 sc2)
+        (Or.inr (Or.inr hbeq)) Q hp1 hp2
+    refine ⟨?_, hpair⟩
+    intro d1 d2 q hq
+    apply hpres d1 d2 q
+    rcases List.mem_cons.mp hq with rfl | hqQ
+    · exact List.mem_cons_self
+    · exact List.mem_cons_of_mem _ (List.mem_cons_of_mem _ hqQ)
+
+/-- **NEGATIVE FLOOR CHECK 1: Unblinded commitment PROVABLY FAILS known-key hiding!**
+Under the EXACT SAME public adversary query `Qpub := [es256Template qx1 qy1]` (which `saltedCommit`
+hides with exact uniform count `|univ|` in `salted_commitment_exact_count_wi` above):
+1. EVERY oracle `H'` agreeing with `H` on `Qpub` fixes `unblindedCommit H' qx1 qy1 = H (es256Template qx1 qy1)`;
+2. Therefore, for ANY target digest `t ≠ unblindedCommit H qx1 qy1` (in particular `unblindedCommit H qx2 qy2`
+   for any non-colliding second key!), ZERO query-preserving oracles can witness-switch `(qx1, qy1)`
+   to `t` (`¬ ∃ H', (∀ q ∈ Qpub, H' q = H q) ∧ unblindedCommit H' qx1 qy1 = t`)! -/
+theorem unblinded_fails_known_key_hiding_floor
+    {D : Type} (H : List UInt8 → D) (qx1 qy1 : Vector UInt8 32) (t : D)
+    (hne : unblindedCommit H qx1 qy1 ≠ t) :
+    let Qpub : List (List UInt8) := [es256Template qx1.toList qy1.toList]
+    ¬ ∃ H' : List UInt8 → D,
+      (∀ q ∈ Qpub, H' q = H q) ∧ unblindedCommit H' qx1 qy1 = t := by
+  intro Qpub ⟨H', hagree, heq⟩
+  have hfix : unblindedCommit H' qx1 qy1 = unblindedCommit H qx1 qy1 :=
+    hagree (es256Template qx1.toList qy1.toList) List.mem_cons_self
+  exact hne (hfix.symm.trans heq)
+
+/-- Trivial 1-step cross-channel linkability distinguisher checking whether two bundles carry equal
+`key_commitment` digests. -/
+def linkDistinguisher {D : Type} [DecidableEq D] (c1 c2 : D) : Bool :=
+  decide (c1 = c2)
+
+/-- Concrete test keys and channel scopes for kernel-evaluated and `sha256` `#guard` floor checks. -/
+private def testQx1 : Vector UInt8 32 := ⟨Array.replicate 32 0x11, by simp⟩
+private def testQy1 : Vector UInt8 32 := ⟨Array.replicate 32 0x22, by simp⟩
+private def testQx2 : Vector UInt8 32 := ⟨Array.replicate 32 0x33, by simp⟩
+private def testQy2 : Vector UInt8 32 := ⟨Array.replicate 32 0x44, by simp⟩
+private def testSalt : Vector UInt8 32 := ⟨Array.replicate 32 0x99, by simp⟩
+private def testPk1 : Vector UInt8 32 := ⟨Array.replicate 32 0xA1, by simp⟩
+private def testPk2 : Vector UInt8 32 := ⟨Array.replicate 32 0xB2, by simp⟩
+private def testScope1 : ChannelDelegationScope :=
+  { channelId := ⟨Array.replicate 32 0xC1, by simp⟩, spendCap := 100000, expiryEpoch := 10 }
+private def testScope2 : ChannelDelegationScope :=
+  { channelId := ⟨Array.replicate 32 0xC2, by simp⟩, spendCap := 100000, expiryEpoch := 10 }
+
+/-- **NEGATIVE FLOOR CHECK 2: Unblinded & static-blind `DRGDEL01` commitments FAIL cross-channel
+unlinkability (advantage = 1) and known-key hiding!**
+1. Under `unblindedCommit H`, `linkDistinguisher` returns `true` for EVERY `(H, qx, qy)` across
+   any two channels, while returning `false` on any two non-colliding credentials (`unblindedCommit H
+   qx1 qy1 ≠ unblindedCommit H qx2 qy2`, e.g., any collision-free hash or real `sha256`), giving
+   linkability advantage `1`;
+2. Under static-blind `DRGDEL01` (`saltedCommit H qx qy rootBlind` reused across channels),
+   `linkDistinguisher` returns `true` unconditionally for EVERY `(H, qx, qy, rootBlind)`;
+3. Under `unblindedCommit H`, any single public query `es256Template qx1 qy1` makes witness
+   switching to any non-colliding second key `(qx2, qy2)` impossible (and under `H = id` on
+   concrete `(testQx1, testQy1)` vs `(testQx2, testQy2)` this holds unconditionally without any
+   hash assumption; concrete FIPS 180-4 `sha256` separation for `channelKeyCommitment` is verified
+   by `#guard` below). -/
+theorem unblinded_and_static_fail_cross_channel_unlinkability :
+    (∀ {D : Type} [DecidableEq D] (H : List UInt8 → D) (qx qy : Vector UInt8 32),
+      linkDistinguisher (unblindedCommit H qx qy) (unblindedCommit H qx qy) = true) ∧
+    (∀ {D : Type} [DecidableEq D] (H : List UInt8 → D) (qx qy rootBlind : Vector UInt8 32),
+      linkDistinguisher (saltedCommit H qx qy rootBlind) (saltedCommit H qx qy rootBlind) = true) ∧
+    (∀ {D : Type} [DecidableEq D] (H : List UInt8 → D) (qx1 qy1 qx2 qy2 : Vector UInt8 32),
+      unblindedCommit H qx1 qy1 ≠ unblindedCommit H qx2 qy2 →
+        linkDistinguisher (unblindedCommit H qx1 qy1) (unblindedCommit H qx2 qy2) = false ∧
+        (¬ ∃ H' : List UInt8 → D,
+          (∀ q ∈ [es256Template qx1.toList qy1.toList], H' q = H q) ∧
+          unblindedCommit H' qx1 qy1 = unblindedCommit H qx2 qy2)) ∧
+    (¬ ∃ H' : List UInt8 → List UInt8,
+      (∀ q ∈ [es256Template testQx1.toList testQy1.toList], H' q = q) ∧
+      unblindedCommit H' testQx1 testQy1 = unblindedCommit id testQx2 testQy2) := by
+  have hidDiff : unblindedCommit id testQx1 testQy1 ≠ unblindedCommit id testQx2 testQy2 := by
+    intro h
+    have hxy := (es256Template_inj testQx1 testQy1 testQx2 testQy2).mp h
+    have h0 : testQx1.toList[0]? = testQx2.toList[0]? := congrArg (fun v => v.toList[0]?) hxy.1
+    simp [testQx1, testQx2] at h0
+  refine ⟨fun _ _ _ => by simp [linkDistinguisher],
+    fun _ _ _ _ => by simp [linkDistinguisher],
+    fun H qx1 qy1 qx2 qy2 hne =>
+      ⟨by simp [linkDistinguisher, hne],
+       unblinded_fails_known_key_hiding_floor H qx1 qy1 (unblindedCommit H qx2 qy2) hne⟩,
+    unblinded_fails_known_key_hiding_floor id testQx1 testQy1
+      (unblindedCommit id testQx2 testQy2) hidDiff⟩
+
+/-- **Main Theorem 4: Cross-Channel Unlinkable `DRGDEL02` Interface HVZK (`delegation_cross_channel_mac_hvzk`).**
+Across any two distinct channel delegations `(pkChan1, epoch1, scope1) ≠ (pkChan2, epoch2, scope2)`:
+1. The `114`-byte `delegationPreimage`s are strictly distinct;
+2. The `137`-byte `channelBlindPreimage`s are strictly distinct even under the same `salt`;
+3. On the 768-bit `(qx, qy, e)` `MacLink` interface between the binary spine and `Circle-P256`,
+   `reprogMasks` is an explicit involutive bijection with exact preimage count `1` for every
+   revealed 3-MAC tuple `ms ∈ Fmac^3`! -/
+theorem delegation_cross_channel_mac_hvzk
     {Fmac : Type} [Lean.Grind.Field Fmac] [Lean.Grind.IsCharP Fmac 2] [DecidableEq Fmac]
     (univMac : List Fmac) (hndMac : univMac.Nodup) (hallMac : ∀ x : Fmac, x ∈ univMac)
     (pack128 : (Nat → Bool) → Fmac)
     (A : List (List Fmac)) (hA : A.length = MacLink.REPS)
-    (pkChan1 pkChan2 : Vector UInt8 32) (epoch1 epoch2 : UInt64)
-    (hdiff : pkChan1 ≠ pkChan2 ∨ epoch1 ≠ epoch2)
+    (salt pkChan1 pkChan2 : Vector UInt8 32) (epoch1 epoch2 : UInt64)
+    (scope1 scope2 : ChannelDelegationScope)
+    (hdiff : pkChan1 ≠ pkChan2 ∨ epoch1 ≠ epoch2 ∨ scope1 ≠ scope2)
     (qx1 qy1 : List UInt8) (a1 : Assertion)
     (qx2 qy2 : List UInt8) (a2 : Assertion) :
     let e1 := sha256 (signedMessage a1)
     let e2 := sha256 (signedMessage a2)
     let X1 := blocksOf768 pack128 (interfaceBits qx1 qy1 e1)
     let X2 := blocksOf768 pack128 (interfaceBits qx2 qy2 e2)
-    delegationPreimage pkChan1 epoch1 ≠ delegationPreimage pkChan2 epoch2 ∧
+    delegationPreimage pkChan1 epoch1 scope1 ≠ delegationPreimage pkChan2 epoch2 scope2 ∧
+    channelBlindPreimage salt pkChan1 epoch1 scope1 ≠ channelBlindPreimage salt pkChan2 epoch2 scope2 ∧
     (∀ bs : List Fmac, bs.length = MacLink.REPS →
       (reprogMasks A X1 X2 bs).length = MacLink.REPS ∧
       macTuple A X2 (reprogMasks A X1 X2 bs) = macTuple A X1 bs ∧
@@ -866,12 +1431,20 @@ theorem delegation_cross_epoch_mac_hvzk
       ((prodN univMac MacLink.REPS).filter fun bs => decide (macTuple A X1 bs = ms)).length = 1 ∧
       ((prodN univMac MacLink.REPS).filter fun bs => decide (macTuple A X2 bs = ms)).length = 1) := by
   intro e1 e2 X1 X2
-  refine ⟨?_, zk_passkey_mac_hvzk univMac hndMac hallMac pack128 A hA qx1 qy1 e1 qx2 qy2 e2⟩
-  intro heq
-  obtain ⟨hpk, hep⟩ := (delegationPreimage_inj pkChan1 pkChan2 epoch1 epoch2).mp heq
-  rcases hdiff with hnePk | hneEp
-  · exact hnePk hpk
-  · exact hneEp hep
+  refine ⟨?_, ?_, zk_passkey_mac_hvzk univMac hndMac hallMac pack128 A hA qx1 qy1 e1 qx2 qy2 e2⟩
+  · intro heq
+    obtain ⟨hpk, hep, hsc⟩ := (delegationPreimage_inj pkChan1 pkChan2 epoch1 epoch2 scope1 scope2).mp heq
+    rcases hdiff with h1 | h2 | h3
+    · exact h1 hpk
+    · exact h2 hep
+    · exact h3 hsc
+  · intro heq
+    obtain ⟨_, hpk, hep, hsc⟩ :=
+      (channelBlindPreimage_inj salt salt pkChan1 pkChan2 epoch1 epoch2 scope1 scope2).mp heq
+    rcases hdiff with h1 | h2 | h3
+    · exact h1 hpk
+    · exact h2 hep
+    · exact h3 hsc
 
 /-! ## 8. Known-Answer Vector Guards & Axiom Pins -/
 
@@ -882,10 +1455,14 @@ theorem delegation_cross_epoch_mac_hvzk
     [0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9] ==
   beBytes 32 0x3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf
 
--- Delegation challenge cross-epoch distinctness & 32-byte digest check (`pk = [9; 32]`, `epoch = 7 vs 8`)
-private def testPk9 : Vector UInt8 32 := ⟨Array.replicate 32 9, by simp⟩
-#guard (delegationChallenge testPk9 7).length == 32
-#guard delegationChallenge testPk9 7 != delegationChallenge testPk9 8
+-- Channel-scoped delegation challenge & unlinkable commitment guards (real FIPS 180-4 SHA-256!)
+#guard (delegationChallenge testPk1 7 testScope1).length == 32
+#guard delegationChallenge testPk1 7 testScope1 != delegationChallenge testPk1 8 testScope1
+#guard delegationChallenge testPk1 7 testScope1 != delegationChallenge testPk1 7 testScope2
+#guard linkDistinguisher (unblindedKeyCommitment testQx1 testQy1) (unblindedKeyCommitment testQx1 testQy1) == true
+#guard linkDistinguisher (unblindedKeyCommitment testQx1 testQy1) (unblindedKeyCommitment testQx2 testQy2) == false
+#guard linkDistinguisher (channelKeyCommitment testQx1 testQy1 testSalt testPk1 1 testScope1)
+  (channelKeyCommitment testQx1 testQy1 testSalt testPk2 1 testScope2) == false
 
 -- 127 B `DRGCHN/STATE/v1` roundtrip and tamper/domain rejection
 private def testVoucher : ChannelVoucherPayload := {
@@ -910,14 +1487,26 @@ info: 'PanZk.Passkey.Delegation.passkey_channel_delegation_rbr_sound_qromS' depe
 -/
 #guard_msgs in #print axioms passkey_channel_delegation_rbr_sound_qromS
 
+/-- info: 'PanZk.Passkey.Delegation.salted_commitment_witness_indistinguishable' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms salted_commitment_witness_indistinguishable
+
+/-- info: 'PanZk.Passkey.Delegation.salted_commitment_exact_count_wi' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms salted_commitment_exact_count_wi
+
 /--
-info: 'PanZk.Passkey.Delegation.delegation_hides_credentialId_and_prf' depends on axioms: [propext,
+info: 'PanZk.Passkey.Delegation.channel_salted_cross_channel_unlinkable' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
 -/
-#guard_msgs in #print axioms delegation_hides_credentialId_and_prf
+#guard_msgs in #print axioms channel_salted_cross_channel_unlinkable
 
-/-- info: 'PanZk.Passkey.Delegation.delegation_cross_epoch_mac_hvzk' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in #print axioms delegation_cross_epoch_mac_hvzk
+/-- info: 'PanZk.Passkey.Delegation.unblinded_fails_known_key_hiding_floor' does not depend on any axioms -/
+#guard_msgs in #print axioms unblinded_fails_known_key_hiding_floor
+
+/-- info: 'PanZk.Passkey.Delegation.unblinded_and_static_fail_cross_channel_unlinkability' depends on axioms: [propext] -/
+#guard_msgs in #print axioms unblinded_and_static_fail_cross_channel_unlinkability
+
+/-- info: 'PanZk.Passkey.Delegation.delegation_cross_channel_mac_hvzk' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms delegation_cross_channel_mac_hvzk
 
 end PanZk.Passkey.Delegation

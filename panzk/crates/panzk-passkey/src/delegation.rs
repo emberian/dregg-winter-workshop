@@ -1,20 +1,39 @@
-//! Passkey-to-`DRGCHN01` channel delegation wire codecs and verifier (`DRGDEL01`),
+//! Unlinkable channel-scoped passkey-to-`DRGCHN01` delegation wire codecs and verifier (`DRGDEL02`),
 //! matching `PanZk.Passkey.Delegation` (`lean/PanZk/Passkey/Delegation.lean`).
 //!
-//! A [`DelegationBundle`] binds an off-chain Ed25519 channel key `pk_chan` for `epoch` to a
-//! committed WebAuthn ES256 credential `key_commitment = SHA-256(COSE_Key || blind)` by verifying
-//! [`ZkPasskeySystem`] on `challenge = SHA-256("DRGCHN/PASSKEY-DELEGATE/v1" || pk_chan || epoch_le8)`,
-//! optionally paired with a signed `127`-byte `DRGCHN/STATE/v1` channel state voucher under `pk_chan`.
-//! Neither `credentialId` nor any `WebAuthn prf` secret appears in the bundle.
+//! A [`DelegationBundle`] binds an off-chain Ed25519 channel key `pk_chan` for `epoch` and
+//! explicit [`ChannelDelegationScope`] `(channel_id, spend_cap, expiry_epoch)` to a per-channel
+//! blinded WebAuthn ES256 credential commitment `key_commitment = SHA-256(COSE_Key || commitment_blind)`,
+//! where `commitment_blind = SHA-256("DRGDEL/KEY-COMMIT" || salt || pk_chan || epoch || scope)` (or
+//! fresh 32-byte per-channel CSPRNG randomness) is kept off the wire so two channels delegated from
+//! the same hardware passkey share **zero linkable bytes**.
+//!
+//! Verification checks [`ZkPasskeySystem`] on:
+//! ```text
+//! challenge = SHA-256(
+//!     "DRGCHN/PASSKEY-DELEGATE/v2"
+//!     || pk_chan (32)
+//!     || epoch (u64 LE)
+//!     || channel_id (32)
+//!     || spend_cap (u64 LE)
+//!     || expiry_epoch (u64 LE)
+//! )
+//! ```
+//! optionally paired with a signed `127`-byte `DRGCHN/STATE/v1` channel state voucher under `pk_chan`
+//! whose `channel` equals `scope.channel_id` and whose `cum_fee <= scope.spend_cap`. Neither
+//! `credentialId`, `commitment_blind`, nor any `WebAuthn prf` secret appears in the bundle.
 
 use dsig_realcrypto::sha256::sha256;
 
 use crate::PasskeyError;
-use crate::statement::Statement;
+use crate::statement::{COSE_CONSTANTS, COSE_KEY_LEN, COSE_X, COSE_Y, Statement};
 use crate::zk_passkey::{PasskeyProfile, ZkPasskeySystem, ZkSpinePasskeyProof};
 
-/// Domain tag for passkey-to-channel delegation challenges (`26` bytes).
-pub const DELEGATE_DOMAIN: &[u8] = b"DRGCHN/PASSKEY-DELEGATE/v1";
+/// Domain tag for channel-scoped passkey-to-channel delegation challenges (`26` bytes).
+pub const DELEGATE_DOMAIN: &[u8] = b"DRGCHN/PASSKEY-DELEGATE/v2";
+
+/// Domain tag for deriving per-channel unlinkable 32-byte commitment blinds (`17` bytes).
+pub const KEY_COMMIT_DOMAIN: &[u8] = b"DRGDEL/KEY-COMMIT";
 
 /// Domain tag for `127`-byte `DRGCHN01` co-signed channel states (`15` bytes).
 pub const STATE_DOMAIN: &[u8; 15] = b"DRGCHN/STATE/v1";
@@ -23,21 +42,149 @@ pub const STATE_DOMAIN: &[u8; 15] = b"DRGCHN/STATE/v1";
 pub const STATE_MESSAGE_LEN: usize = 127;
 
 /// Wire magic for a serialized [`DelegationBundle`] (`8` bytes).
-pub const DELEGATION_BUNDLE_MAGIC: &[u8; 8] = b"DRGDEL01";
+pub const DELEGATION_BUNDLE_MAGIC: &[u8; 8] = b"DRGDEL02";
 
 /// Current [`DelegationBundle`] wire format version.
-pub const DELEGATION_BUNDLE_VERSION: u8 = 1;
+pub const DELEGATION_BUNDLE_VERSION: u8 = 2;
 
 /// Default memory base used by browser and node passkey statements (`1 MiB`).
 pub const DEFAULT_STATEMENT_BASE: u64 = 1 << 20;
 
-/// Compute `SHA-256("DRGCHN/PASSKEY-DELEGATE/v1" || pk_chan || epoch_le8)`, matching
-/// `PanZk.Passkey.Delegation.delegationChallenge`.
-pub fn delegation_challenge(pk_chan: &[u8; 32], epoch: u64) -> [u8; 32] {
-    let mut pre = Vec::with_capacity(DELEGATE_DOMAIN.len() + 32 + 8);
+/// Explicit channel authority scope bound into every `DRGDEL02` delegation challenge so one
+/// passkey tap can never be replayed across channels, inflate a spend cap, or outlive its expiry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChannelDelegationScope {
+    /// Target `DRGCHN01` channel identifier (`32` bytes, must be non-zero).
+    pub channel_id: [u8; 32],
+    /// Maximum cumulative spend (lamports / base units) authorized on this channel.
+    pub spend_cap: u64,
+    /// Inclusive final epoch authorized by this delegation (`expiry_epoch >= epoch`).
+    pub expiry_epoch: u64,
+}
+
+impl ChannelDelegationScope {
+    /// Check structural invariants of the scope against the bundle's `epoch`.
+    pub fn validate(&self, epoch: u64) -> Result<(), PasskeyError> {
+        if self.channel_id == [0u8; 32] {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "delegation-scope",
+                reason: "channel_id in delegation scope must be non-zero".into(),
+            });
+        }
+        if epoch > self.expiry_epoch {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "delegation-scope",
+                reason: format!(
+                    "delegation epoch {epoch} exceeds scope expiry_epoch {}",
+                    self.expiry_epoch
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Check that a `DRGCHN/STATE/v1` voucher stays strictly inside this delegated channel scope.
+    pub fn admits_voucher(&self, payload: &ChannelVoucherPayload) -> Result<(), PasskeyError> {
+        if payload.channel != self.channel_id {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "delegation-scope",
+                reason: "voucher channel_id does not match delegated scope.channel_id".into(),
+            });
+        }
+        if payload.cum_fee > self.spend_cap {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "delegation-scope",
+                reason: format!(
+                    "voucher cum_fee {} exceeds delegated spend_cap {}",
+                    payload.cum_fee, self.spend_cap
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Build the canonical `77`-byte CTAP2 ES256 `COSE_Key` encoding for uncompressed P-256
+/// coordinates `(qx, qy)`, matching `PanZk.Passkey.es256Template`.
+pub fn es256_cose_key(qx: &[u8; 32], qy: &[u8; 32]) -> [u8; COSE_KEY_LEN] {
+    let mut cose = [0u8; COSE_KEY_LEN];
+    for &(off, byte) in COSE_CONSTANTS.iter() {
+        cose[off] = byte;
+    }
+    cose[COSE_X..COSE_X + 32].copy_from_slice(qx);
+    cose[COSE_Y..COSE_Y + 32].copy_from_slice(qy);
+    cose
+}
+
+/// Derive a per-channel unlinkable `32`-byte `commitment_blind` from secret blinding entropy
+/// `salt` bound to `(pk_chan, epoch, scope)`:
+/// `SHA-256("DRGDEL/KEY-COMMIT" || salt || pk_chan || epoch_le8 || channel_id || spend_cap_le8 || expiry_epoch_le8)`.
+///
+/// Matching `PanZk.Passkey.Delegation.deriveChannelBlind`, feeding this derived blind into
+/// [`blinded_key_commitment`] ensures every `(channel_id, epoch)` yields an independent,
+/// unlinkable `key_commitment` verified inside [`ZkPasskeySystem`].
+pub fn derive_commitment_blind(
+    salt: &[u8; 32],
+    pk_chan: &[u8; 32],
+    epoch: u64,
+    scope: &ChannelDelegationScope,
+) -> [u8; 32] {
+    let mut pre = Vec::with_capacity(KEY_COMMIT_DOMAIN.len() + 32 + 32 + 8 + 32 + 8 + 8);
+    pre.extend_from_slice(KEY_COMMIT_DOMAIN);
+    pre.extend_from_slice(salt);
+    pre.extend_from_slice(pk_chan);
+    pre.extend_from_slice(&epoch.to_le_bytes());
+    pre.extend_from_slice(&scope.channel_id);
+    pre.extend_from_slice(&scope.spend_cap.to_le_bytes());
+    pre.extend_from_slice(&scope.expiry_epoch.to_le_bytes());
+    sha256(&pre)
+}
+
+/// Compute the ZK passkey statement's salted credential key commitment
+/// `SHA-256(es256_cose_key(qx, qy) || commitment_blind)`, matching
+/// `PanZk.Passkey.Delegation.blindedKeyCommitment` and `PanZk.Passkey.Relation.verifies`.
+pub fn blinded_key_commitment(
+    qx: &[u8; 32],
+    qy: &[u8; 32],
+    commitment_blind: &[u8; 32],
+) -> [u8; 32] {
+    let cose = es256_cose_key(qx, qy);
+    let mut pre = [0u8; COSE_KEY_LEN + 32];
+    pre[..COSE_KEY_LEN].copy_from_slice(&cose);
+    pre[COSE_KEY_LEN..].copy_from_slice(commitment_blind);
+    sha256(&pre)
+}
+
+/// Derive both the per-channel `commitment_blind` and the corresponding unlinkable
+/// `key_commitment` for a channel delegation.
+pub fn channel_key_commitment(
+    qx: &[u8; 32],
+    qy: &[u8; 32],
+    salt: &[u8; 32],
+    pk_chan: &[u8; 32],
+    epoch: u64,
+    scope: &ChannelDelegationScope,
+) -> ([u8; 32], [u8; 32]) {
+    let blind = derive_commitment_blind(salt, pk_chan, epoch, scope);
+    let commit = blinded_key_commitment(qx, qy, &blind);
+    (blind, commit)
+}
+
+/// Compute the `114`-byte preimage digest:
+/// `SHA-256("DRGCHN/PASSKEY-DELEGATE/v2" || pk_chan || epoch_le8 || channel_id || spend_cap_le8 || expiry_epoch_le8)`,
+/// matching `PanZk.Passkey.Delegation.delegationChallenge`.
+pub fn delegation_challenge(
+    pk_chan: &[u8; 32],
+    epoch: u64,
+    scope: &ChannelDelegationScope,
+) -> [u8; 32] {
+    let mut pre = Vec::with_capacity(DELEGATE_DOMAIN.len() + 32 + 8 + 32 + 8 + 8);
     pre.extend_from_slice(DELEGATE_DOMAIN);
     pre.extend_from_slice(pk_chan);
     pre.extend_from_slice(&epoch.to_le_bytes());
+    pre.extend_from_slice(&scope.channel_id);
+    pre.extend_from_slice(&scope.spend_cap.to_le_bytes());
+    pre.extend_from_slice(&scope.expiry_epoch.to_le_bytes());
     sha256(&pre)
 }
 
@@ -87,20 +234,22 @@ pub struct SignedChannelVoucher {
     pub signature: [u8; 64],
 }
 
-/// Self-contained passkey-to-channel delegation bundle (`DRGDEL01`) ready for verification by
-/// `dreggference-node`, `keygate`, or another browser client.
+/// Self-contained unlinkable passkey-to-channel delegation bundle (`DRGDEL02`) ready for
+/// verification by `dreggference-node`, `keygate`, or another browser client.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DelegationBundle {
     pub profile: PasskeyProfile,
     pub base: u64,
     pub rp_id: Vec<u8>,
     pub origin: String,
+    /// Per-channel blinded commitment `SHA-256(COSE_Key || commitment_blind)`.
     pub key_commitment: [u8; 32],
     pub require_uv: bool,
     pub stored_sign_count: u32,
     pub cdj_len: usize,
     pub pk_chan: [u8; 32],
     pub epoch: u64,
+    pub scope: ChannelDelegationScope,
     pub proof: ZkSpinePasskeyProof,
     pub voucher: Option<SignedChannelVoucher>,
 }
@@ -138,13 +287,13 @@ fn take_fixed<const N: usize>(rest: &mut &[u8], what: &str) -> Result<[u8; N], P
 }
 
 impl DelegationBundle {
-    /// Derive the exact WebAuthn [`Statement`] for `(self.pk_chan, self.epoch)` without trusting
-    /// any externally supplied challenge bytes.
+    /// Derive the exact WebAuthn [`Statement`] for `(self.pk_chan, self.epoch, self.scope)` without
+    /// trusting any externally supplied challenge bytes.
     pub fn statement(&self) -> Statement {
         Statement {
             base: self.base,
             rp_id: self.rp_id.clone(),
-            challenge: delegation_challenge(&self.pk_chan, self.epoch).to_vec(),
+            challenge: delegation_challenge(&self.pk_chan, self.epoch, &self.scope).to_vec(),
             origin: self.origin.clone(),
             stored_sign_count: self.stored_sign_count,
             require_uv: self.require_uv,
@@ -153,10 +302,12 @@ impl DelegationBundle {
         }
     }
 
-    /// Encode this bundle into canonical `DRGDEL01` wire bytes.
+    /// Encode this bundle into canonical `DRGDEL02` wire bytes.
     pub fn to_bytes(&self) -> Vec<u8> {
         let proof_bytes = self.proof.to_bytes();
-        let mut out = Vec::with_capacity(128 + self.rp_id.len() + self.origin.len() + proof_bytes.len() + 192);
+        let mut out = Vec::with_capacity(
+            176 + self.rp_id.len() + self.origin.len() + proof_bytes.len() + 192,
+        );
         out.extend_from_slice(DELEGATION_BUNDLE_MAGIC);
         out.push(DELEGATION_BUNDLE_VERSION);
         out.push(self.profile.tag());
@@ -169,6 +320,9 @@ impl DelegationBundle {
         out.extend_from_slice(&(self.cdj_len as u32).to_le_bytes());
         out.extend_from_slice(&self.pk_chan);
         out.extend_from_slice(&self.epoch.to_le_bytes());
+        out.extend_from_slice(&self.scope.channel_id);
+        out.extend_from_slice(&self.scope.spend_cap.to_le_bytes());
+        out.extend_from_slice(&self.scope.expiry_epoch.to_le_bytes());
         put_bytes(&mut out, &proof_bytes);
         match &self.voucher {
             None => out.push(0),
@@ -181,8 +335,9 @@ impl DelegationBundle {
         out
     }
 
-    /// Decode a canonical `DRGDEL01` wire bundle, rejecting unknown versions, profile mismatches,
-    /// malformed UTF-8, invalid voucher headers, or trailing bytes.
+    /// Decode a canonical `DRGDEL02` wire bundle, rejecting legacy/unknown versions, invalid scopes,
+    /// profile mismatches, malformed UTF-8, invalid voucher headers, out-of-scope vouchers, or
+    /// trailing bytes.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, PasskeyError> {
         let err = |reason: &str| PasskeyError::Rejected {
             coprocessor: "delegation-codec",
@@ -191,11 +346,11 @@ impl DelegationBundle {
         let mut rest = bytes;
         let magic = take_fixed::<8>(&mut rest, "magic")?;
         if &magic != DELEGATION_BUNDLE_MAGIC {
-            return Err(err("invalid DRGDEL01 magic"));
+            return Err(err("invalid DRGDEL02 magic"));
         }
         let [ver] = take_fixed::<1>(&mut rest, "version")?;
         if ver != DELEGATION_BUNDLE_VERSION {
-            return Err(err("unsupported DRGDEL01 version"));
+            return Err(err("unsupported DRGDEL02 version"));
         }
         let [ptag] = take_fixed::<1>(&mut rest, "profile")?;
         let profile = PasskeyProfile::from_tag(ptag).ok_or_else(|| err("unknown PasskeyProfile tag"))?;
@@ -212,6 +367,11 @@ impl DelegationBundle {
         let cdj_len = u32::from_le_bytes(take_fixed::<4>(&mut rest, "cdj_len")?) as usize;
         let pk_chan = take_fixed::<32>(&mut rest, "pk_chan")?;
         let epoch = u64::from_le_bytes(take_fixed::<8>(&mut rest, "epoch")?);
+        let channel_id = take_fixed::<32>(&mut rest, "scope.channel_id")?;
+        let spend_cap = u64::from_le_bytes(take_fixed::<8>(&mut rest, "scope.spend_cap")?);
+        let expiry_epoch = u64::from_le_bytes(take_fixed::<8>(&mut rest, "scope.expiry_epoch")?);
+        let scope = ChannelDelegationScope { channel_id, spend_cap, expiry_epoch };
+        scope.validate(epoch)?;
         let proof_bytes = take_bytes(&mut rest, "proof")?;
         let proof = ZkSpinePasskeyProof::from_bytes(proof_bytes)?;
         if proof.profile != profile {
@@ -224,13 +384,14 @@ impl DelegationBundle {
                 let msg = take_fixed::<STATE_MESSAGE_LEN>(&mut rest, "voucher_msg")?;
                 let payload = ChannelVoucherPayload::decode(&msg)
                     .ok_or_else(|| err("voucher message does not begin with DRGCHN/STATE/v1"))?;
+                scope.admits_voucher(&payload)?;
                 let signature = take_fixed::<64>(&mut rest, "voucher_sig")?;
                 Some(SignedChannelVoucher { payload, signature })
             }
             _ => return Err(err("non-canonical has_voucher tag")),
         };
         if !rest.is_empty() {
-            return Err(err("trailing bytes after DRGDEL01 bundle"));
+            return Err(err("trailing bytes after DRGDEL02 bundle"));
         }
         Ok(Self {
             profile,
@@ -243,17 +404,20 @@ impl DelegationBundle {
             cdj_len,
             pk_chan,
             epoch,
+            scope,
             proof,
             voucher,
         })
     }
 
-    /// Verify the zero-knowledge passkey delegation proof over `delegation_challenge(&pk_chan, epoch)`
-    /// and, if present, verify the attached `127`-byte `DRGCHN/STATE/v1` voucher under `pk_chan`.
+    /// Verify the zero-knowledge passkey delegation proof over
+    /// `delegation_challenge(&pk_chan, epoch, &scope)` and, if present, verify that the attached
+    /// `127`-byte `DRGCHN/STATE/v1` voucher sits inside `scope` and verifies under `pk_chan`.
     pub fn verify_with<F>(&self, verify_ed25519: F) -> Result<Option<ChannelVoucherPayload>, PasskeyError>
     where
         F: FnOnce(&[u8; 32], &[u8], &[u8; 64]) -> bool,
     {
+        self.scope.validate(self.epoch)?;
         if self.proof.profile != self.profile {
             return Err(PasskeyError::Rejected {
                 coprocessor: "profile",
@@ -266,6 +430,7 @@ impl DelegationBundle {
         match &self.voucher {
             None => Ok(None),
             Some(v) => {
+                self.scope.admits_voucher(&v.payload)?;
                 let msg = v.payload.encode();
                 if !verify_ed25519(&self.pk_chan, &msg, &v.signature) {
                     return Err(PasskeyError::Rejected {
@@ -282,6 +447,14 @@ impl DelegationBundle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_scope() -> ChannelDelegationScope {
+        ChannelDelegationScope {
+            channel_id: [0xC4; 32],
+            spend_cap: 100_000,
+            expiry_epoch: 12,
+        }
+    }
 
     #[test]
     fn voucher_payload_roundtrip_and_domain_guard() {
@@ -300,5 +473,91 @@ mod tests {
         let mut wrong_dom = enc;
         wrong_dom[0] ^= 1;
         assert!(ChannelVoucherPayload::decode(&wrong_dom).is_none());
+    }
+
+    #[test]
+    fn delegation_challenge_binds_all_scope_fields() {
+        let pk = [0x11; 32];
+        let scope = sample_scope();
+        let base = delegation_challenge(&pk, 7, &scope);
+
+        assert_ne!(base, delegation_challenge(&[0x12; 32], 7, &scope));
+        assert_ne!(base, delegation_challenge(&pk, 8, &scope));
+        assert_ne!(
+            base,
+            delegation_challenge(&pk, 7, &ChannelDelegationScope { channel_id: [0xC5; 32], ..scope })
+        );
+        assert_ne!(
+            base,
+            delegation_challenge(&pk, 7, &ChannelDelegationScope { spend_cap: 100_001, ..scope })
+        );
+        assert_ne!(
+            base,
+            delegation_challenge(&pk, 7, &ChannelDelegationScope { expiry_epoch: 13, ..scope })
+        );
+    }
+
+    #[test]
+    fn channel_salted_key_commitments_are_unlinkable_across_channels_and_epochs() {
+        let qx = [0x33; 32];
+        let qy = [0x44; 32];
+        let root_salt = [0x99; 32];
+        let pk_a = [0xA1; 32];
+        let pk_b = [0xB2; 32];
+        let scope_a = ChannelDelegationScope {
+            channel_id: [0x10; 32],
+            spend_cap: 50_000,
+            expiry_epoch: 10,
+        };
+        let scope_b = ChannelDelegationScope {
+            channel_id: [0x20; 32],
+            spend_cap: 50_000,
+            expiry_epoch: 10,
+        };
+
+        let (blind_a, commit_a) = channel_key_commitment(&qx, &qy, &root_salt, &pk_a, 1, &scope_a);
+        let (blind_b, commit_b) = channel_key_commitment(&qx, &qy, &root_salt, &pk_b, 1, &scope_b);
+        let (blind_a_ep2, commit_a_ep2) =
+            channel_key_commitment(&qx, &qy, &root_salt, &pk_a, 2, &scope_a);
+        let (blind_other_salt, commit_other_salt) =
+            channel_key_commitment(&qx, &qy, &[0x9A; 32], &pk_a, 1, &scope_a);
+
+        // Two channels or two epochs from the SAME hardware passkey share zero linkable commitment bytes.
+        assert_ne!(blind_a, blind_b);
+        assert_ne!(commit_a, commit_b);
+        assert_ne!(blind_a, blind_a_ep2);
+        assert_ne!(commit_a, commit_a_ep2);
+        assert_ne!(blind_a, blind_other_salt);
+        assert_ne!(commit_a, commit_other_salt);
+
+        // And the commitment matches SHA-256(es256_cose_key(qx, qy) || commitment_blind) exactly.
+        assert_eq!(commit_a, blinded_key_commitment(&qx, &qy, &blind_a));
+    }
+
+    #[test]
+    fn scope_validation_rejects_zero_channel_expired_epoch_and_out_of_scope_vouchers() {
+        let scope = sample_scope();
+        assert!(scope.validate(12).is_ok());
+        assert!(scope.validate(13).is_err());
+        assert!(
+            ChannelDelegationScope { channel_id: [0; 32], ..scope }
+                .validate(1)
+                .is_err()
+        );
+
+        let good_voucher = ChannelVoucherPayload {
+            channel: scope.channel_id,
+            seq: 1,
+            cum_fee: scope.spend_cap,
+            mmr_root: [0xAA; 32],
+            receipt_leaf: [0xBB; 32],
+        };
+        assert!(scope.admits_voucher(&good_voucher).is_ok());
+
+        let wrong_channel = ChannelVoucherPayload { channel: [0xC5; 32], ..good_voucher };
+        assert!(scope.admits_voucher(&wrong_channel).is_err());
+
+        let over_cap = ChannelVoucherPayload { cum_fee: scope.spend_cap + 1, ..good_voucher };
+        assert!(scope.admits_voucher(&over_cap).is_err());
     }
 }
