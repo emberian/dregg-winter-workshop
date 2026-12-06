@@ -388,7 +388,18 @@ fn srpm3_obs1_colluding_precommit_forgery_fails_1000_of_1000() {
             "trial {trial}: exact colluders [0, 1] must be convicted, 0 honest framed"
         );
 
-        // 2. Precomputed `StripSparkHint` post-commitment 2-probe Freivalds verification:
+        // 2. Fresh full-width post-commitment Freivalds verification (ZERO static bank!):
+        let dec_fw = fountain
+            .decode_postcommit_fullwidth_freivalds(&q, &w, &ctx, &ent, &signed)
+            .expect("6 honest >= 6 strips decodes exact qW");
+        assert_eq!(dec_fw.product, clear, "trial {trial}: full-width fresh Freivalds must decode exact qW");
+        assert_eq!(
+            dec_fw.bad.iter().map(|b| b.task).collect::<Vec<_>>(),
+            vec![0, 1],
+            "trial {trial}: full-width fresh Freivalds must convict exact [0, 1] with 0 honest framed"
+        );
+
+        // 3. Legacy precomputed `StripSparkHint` post-commitment 2-probe Freivalds verification:
         let dec_fv = fountain
             .decode_postcommit_freivalds(&q, &spark, &ctx, &ent, &signed)
             .expect("6 honest >= 6 strips decodes exact qW");
@@ -556,5 +567,199 @@ fn postcommit_freivalds_frames_zero_honest_when_e_plus_1_lie_and_decodes_2x_beyo
             assert_eq!(bad.iter().map(|b| b.task).collect::<Vec<_>>(), (0..7u32).collect::<Vec<_>>());
         }
         other => panic!("expected StallAfterBlame(11/12), got {other:?}"),
+    }
+}
+
+/// Find a nonzero vector `e in F_{M31}^width` lying strictly in the left kernel of `bank`
+/// (`e^T * bank == 0` over `F_{M31}`), demonstrating the exact static-bank evasion vector (`DB-P1-6`).
+fn find_left_kernel_vector(bank: &Mat) -> Vec<u32> {
+    let m = bank.c; // 4 columns
+    assert!(bank.r > m, "need width > bank columns for non-trivial kernel");
+    // Solve `sum_{j=0}^{m} bank[j, r] * x_j == 0` for `r in 0..m` with `x_m = 1` (or free variable).
+    // Build `m x (m + 1)` augmented matrix `A[r][j] = bank[j, r]` over `F_{M31}`.
+    let vars = m + 1;
+    let mut a: Vec<Vec<u32>> = (0..m)
+        .map(|r| (0..vars).map(|j| bank.at(j, r)).collect())
+        .collect();
+    let mut pivot_cols = Vec::new();
+    let mut row = 0usize;
+    for col in 0..vars {
+        if row >= m {
+            break;
+        }
+        let Some(p) = (row..m).find(|&r| a[r][col] != 0) else { continue };
+        a.swap(row, p);
+        let inv = finv(a[row][col]);
+        for v in &mut a[row] {
+            *v = fmul(*v, inv);
+        }
+        for r in 0..m {
+            if r != row && a[r][col] != 0 {
+                let f = a[r][col];
+                for j in col..vars {
+                    let sub = fmul(f, a[row][j]);
+                    a[r][j] = fsub(a[r][j], sub);
+                }
+            }
+        }
+        pivot_cols.push((row, col));
+        row += 1;
+    }
+    let pivot_set: BTreeSet<usize> = pivot_cols.iter().map(|&(_, c)| c).collect();
+    let free_col = (0..vars).find(|c| !pivot_set.contains(c)).expect("rank <= m < m+1 implies free col");
+    let mut e = vec![0u32; bank.r];
+    e[free_col] = 1;
+    for &(r, pc) in &pivot_cols {
+        e[pc] = fsub(0, a[r][free_col]);
+    }
+    assert!(e.iter().any(|&v| v != 0));
+    for col in 0..m {
+        let mut s = 0u32;
+        for r in 0..bank.r {
+            s = fadd(s, fmul(e[r], bank.at(r, col)));
+        }
+        assert_eq!(s, 0, "kernel vector must annihilate every column of static bank");
+    }
+    e
+}
+
+#[test]
+fn fresh_fullwidth_freivalds_catches_static_bank_kernel_evasion_and_verifies_slash_cert() {
+    // Regression test for DB-P1-6:
+    // 1. Construct a nonzero error vector `e` in the left kernel of a leaked 4-column `StripSparkHint`.
+    // 2. Confirm legacy `decode_postcommit_freivalds` FAILS to catch worker 0's kernel error.
+    // 3. Confirm default `decode_postcommit_fullwidth_freivalds` catches worker 0 100% of the time
+    //    for BOTH `rows <= 4` (exact full-rank alpha) AND `rows = 8 > 4` (4 fresh independent rounds,
+    //    `<= (1/(M31-1))^4 < 2^-123 < (4/M31)^4 < 2^-116`), pinpointing the exact bad `(row, col)`
+    //    and passing `SlashCert::verify_against_strip` with 0 honest workers blamed!
+    let (k, strips, width) = (24usize, 6usize, 16usize);
+    let n_cols = strips * width;
+    let n_resp = strips + 2; // 8 workers (1 corruptor + 7 honest)
+    let (sks, vks) = keys(n_resp);
+    let mut rng = xof("db-p1-6-kernel-evasion");
+    let w = Mat::rand(k, n_cols, &mut rng);
+    let fountain = ColumnFountain::new(k, n_cols, strips).unwrap();
+    let coded: Vec<Mat> = (0..n_resp as u32).map(|t| fountain.strip_for(&w, t)).collect();
+    let static_spark = StripSparkHint::new(&w, &fountain, &[0x9Au8; 32]);
+    let kern_err = find_left_kernel_vector(&static_spark.bank);
+    let first_nz_col = kern_err.iter().position(|&v| v != 0).unwrap();
+
+    for &rows in &[1usize, 2, 4, 8] {
+        let q = Mat::rand(rows, k, &mut rng);
+        let clear = matmul(&q, &w);
+        let target_row = rows - 1;
+        let query_id = 7000 + rows as u64;
+        let ctx = query_context(query_id, &q);
+
+        let signed: Vec<SignedResponse> = (0..n_resp)
+            .map(|t| {
+                let mut ans = ColumnFountain::respond(&coded[t], &q);
+                if t == 0 {
+                    // Worker 0 adds the static-bank kernel vector `kern_err` to `target_row`!
+                    for c in 0..width {
+                        ans.d[target_row * width + c] =
+                            fadd(ans.d[target_row * width + c], kern_err[c]);
+                    }
+                }
+                SignedResponse::sign(t as u32, ctx, strip_digest(&coded[t]), &ans, &sks[t])
+            })
+            .collect();
+
+        // Legacy static 4-column bank CANNOT see `kern_err` at all: worker 0 slips past unblamed!
+        let legacy = fountain
+            .decode_postcommit_freivalds(&q, &static_spark, &ctx, &[0x44u8; 32], &signed)
+            .expect("legacy runs");
+        assert!(
+            legacy.bad.is_empty(),
+            "sanity: static 4-column bank fails to detect an error in its kernel"
+        );
+        assert_ne!(
+            legacy.product, clear,
+            "sanity: static bank accepted corrupted worker 0 into the interpolated product"
+        );
+
+        // New default fresh per-query full-width post-commit Freivalds catches worker 0 cleanly!
+        let fresh = fountain
+            .decode_postcommit_fullwidth_freivalds(&q, &w, &ctx, &[0x44u8; 32], &signed)
+            .expect("fresh full-width Freivalds decodes exact qW");
+        assert_eq!(fresh.product, clear, "exact clear product at rows={rows}");
+        assert_eq!(fresh.bad.len(), 1, "exactly worker 0 convicted at rows={rows}");
+        assert_eq!(fresh.bad[0].task, 0);
+        assert_eq!(
+            fresh.bad[0].flat,
+            target_row * width + first_nz_col,
+            "must pinpoint exact corrupted (row, col)"
+        );
+
+        // `SlashCert::verify_against_strip` succeeds for convicted worker 0 and rejects every honest worker.
+        let cert = SlashCert::new(strips, 1, ctx, fresh.bad[0].flat, 0, signed.clone());
+        assert_eq!(
+            cert.verify_against_strip(query_id, &q, &coded[0], &vks),
+            Ok(())
+        );
+        for honest in 1..n_resp {
+            let fake = SlashCert::new(strips, 1, ctx, fresh.bad[0].flat, honest as u32, signed.clone());
+            assert_eq!(
+                fake.verify_against_strip(query_id, &q, &coded[honest], &vks),
+                Err(CertError::NotBlamed)
+            );
+        }
+    }
+}
+
+#[test]
+fn fresh_fullwidth_freivalds_2x_beyond_singleton_and_stall_after_blame_pinpoints_exact_entry() {
+    let (k, strips, width, n_resp, rows) = (24usize, 8usize, 8usize, 12usize, 6usize);
+    let (sks, vks) = keys(n_resp);
+    let mut rng = xof("fresh-fullwidth-2x-singleton");
+    let w = Mat::rand(k, strips * width, &mut rng);
+    let q = Mat::rand(rows, k, &mut rng);
+    let clear = matmul(&q, &w);
+    let fountain = ColumnFountain::new(k, strips * width, strips).unwrap();
+    let coded: Vec<Mat> = (0..n_resp as u32).map(|t| fountain.strip_for(&w, t)).collect();
+    let ctx = query_context(4242, &q);
+    let bad_flat = 4 * width + 6; // row 4, col 6
+
+    // Up to `n_resp - strips = 4` liars (2x Singleton max `e = 2`) decoded cleanly with exact blame.
+    let signed_4: Vec<SignedResponse> = (0..n_resp)
+        .map(|t| {
+            let mut ans = ColumnFountain::respond(&coded[t], &q);
+            if t < 4 {
+                ans.d[bad_flat] = fadd(ans.d[bad_flat], rng.m31_nonzero());
+            }
+            SignedResponse::sign(t as u32, ctx, strip_digest(&coded[t]), &ans, &sks[t])
+        })
+        .collect();
+    let dec = fountain
+        .decode_postcommit_fullwidth_freivalds(&q, &w, &ctx, &[0x55u8; 32], &signed_4)
+        .expect("4 liars <= n - B = 4 decodes cleanly");
+    assert_eq!(dec.product, clear);
+    assert_eq!(dec.bad.iter().map(|b| b.task).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+    for b in &dec.bad {
+        assert_eq!(b.flat, bad_flat);
+        let cert = SlashCert::new(strips, 2, ctx, b.flat, b.task, signed_4.clone());
+        assert_eq!(cert.verify_against_strip(4242, &q, &coded[b.task as usize], &vks), Ok(()));
+    }
+
+    // With 5 liars (`12 - 5 = 7 < 8`), StallAfterBlame STILL pinpoints exact `bad_flat` for all 5 liars!
+    let signed_5: Vec<SignedResponse> = (0..n_resp)
+        .map(|t| {
+            let mut ans = ColumnFountain::respond(&coded[t], &q);
+            if t < 5 {
+                ans.d[bad_flat] = fadd(ans.d[bad_flat], rng.m31_nonzero());
+            }
+            SignedResponse::sign(t as u32, ctx, strip_digest(&coded[t]), &ans, &sks[t])
+        })
+        .collect();
+    match fountain.decode_postcommit_fullwidth_freivalds(&q, &w, &ctx, &[0x66u8; 32], &signed_5) {
+        Err(FountainError::StallAfterBlame { have: 7, need: 8, bad }) => {
+            assert_eq!(bad.iter().map(|b| b.task).collect::<Vec<_>>(), vec![0, 1, 2, 3, 4]);
+            for b in &bad {
+                assert_eq!(b.flat, bad_flat, "StallAfterBlame must pinpoint exact bad (row, col)");
+                let cert = SlashCert::new(strips, 2, ctx, b.flat, b.task, signed_5.clone());
+                assert_eq!(cert.verify_against_strip(4242, &q, &coded[b.task as usize], &vks), Ok(()));
+            }
+        }
+        other => panic!("expected StallAfterBlame(7/8), got {other:?}"),
     }
 }
