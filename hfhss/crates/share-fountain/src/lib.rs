@@ -30,9 +30,9 @@ pub mod stream_bridge;
 pub mod trunc_m61;
 
 pub use barriers::{
-    local_lagrange_expand_and_fwht_m61, rmsnorm_correlated_sum_pair_fold, signed_fwht_m61, silu,
+    local_lagrange_expand_and_fwht_m61, rmsnorm_correlated_sum_pair_fold, rmsnorm_mpc_m61, signed_fwht_m61, silu,
     BlindedNormFoldResult, CorrelatedSumPair, LogBucketRsqrt, OneHotQuadPreproc, OneHotQuadSwiGlu,
-    UniformOverlapSpline,
+    RmsNormMpcResult, RsqrtMpcResult, UniformOverlapSpline,
 };
 pub use ceremony::{
     allocate_virtual_shares_knapsack, apply_cauchy_vec_m61, build_cauchy_m61, damgard_packed_bits_from_random,
@@ -46,20 +46,22 @@ pub use conveyor::{
     GQA_HEAD_DIM, ROPE_PAIRS, ROPE_THETA, T_MTP,
 };
 pub use packed_pss::{
-    barycentric_weights_mod, berlekamp_welch_decode_m61, lagrange_matrix_mod, m61_add, m61_batch_inv, m61_dot,
-    m61_from_i128, m61_from_i64, m61_inv, m61_mul, m61_neg, m61_pow, m61_reduce128, m61_sqrt, m61_sub,
-    m61_to_signed, poly_div_rem_m61, poly_eval_m61, poly_interp_m61, BerlekampWelchResult, DecodeError,
-    FountainRng, KingOpeningResult, PssContext, M31, M61, Q_STREAM,
+    barycentric_weights_mod, berlekamp_welch_decode_m61, commit_dealer_double_shares, commit_share_vec,
+    derive_scrape_dual_coeffs, lagrange_matrix_mod, m61_add, m61_batch_inv, m61_dot, m61_from_i128, m61_from_i64,
+    m61_inv, m61_mul, m61_neg, m61_pow, m61_reduce128, m61_sqrt, m61_sub, m61_to_signed, poly_div_rem_m61,
+    poly_eval_m61, poly_interp_m61, BerlekampWelchResult, DecodeError, FountainRng, KingOpeningResult, PssContext,
+    M31, M61, Q_STREAM, SCRAPE_FS_DOMAIN,
 };
 pub use stream_bridge::{
     apply_l_inv_qstream, apply_l_qstream, tau_neg1_qstream, BfvWrapLiftParams, FusedQueryPreproc,
     PackedDecryptPreproc, ProthNtt, RegimeACrossTokenAdapter, RegimeBBandwidthReport, RegimeBSessionMaterial,
-    ShareFountainBackend, ShareFountainBonsaiExecutor, ShareFountainExecutor, ShareFountainRegime, Q_BRIDGE_54,
+    ShareFountainAudit, ShareFountainBackend, ShareFountainBonsaiExecutor, ShareFountainExecutor,
+    ShareFountainRegime, WorkerFaultInjection, Q_BRIDGE_54,
 };
 pub use trunc_m61::{
     exact_signed_bounds, packed_dense_cmsb_trunc, scalar_unsigned_shift_trunc,
-    scalar_unsigned_shift_trunc_checked, trap2b_poly_division_attack_m61, DenseCmsbPreproc,
-    DenseCmsbTruncResult, HighDegreeShare, Trap2BAttackReport, TruncError,
+    scalar_unsigned_shift_trunc_checked, trap2b_poly_division_attack_m61, Degree2dZeroMask, DenseCmsbPreproc,
+    DenseCmsbTruncResult, FountainError, HighDegreeShare, Trap2BAttackReport, TruncError,
 };
 
 #[cfg(test)]
@@ -110,7 +112,7 @@ mod tests {
         // Reverse order so fastest-(d+1) are high indices (proving subset interpolation!)
         arrivals.reverse();
         let happy = ctx
-            .rotating_king_open_grief_free(17, &arrivals, ctx.d, &mut rng)
+            .rotating_king_open_grief_free(17, &arrivals, ctx.d)
             .expect("optimistic opening with 43 dropouts must succeed");
         assert_eq!(happy.king_id, 17);
         assert_eq!(happy.bytes_per_holder, 16);
@@ -130,7 +132,7 @@ mod tests {
             evil_arrivals[liar_id].1 = m61_add(evil_arrivals[liar_id].1, 1337 + liar_id as u64);
         }
         let recovered = ctx
-            .rotating_king_open_grief_free(29, &evil_arrivals, ctx.d, &mut rng)
+            .rotating_king_open_grief_free(29, &evil_arrivals, ctx.d)
             .expect("Berlekamp-Welch fallback must recover with 0 abort!");
         assert!(!recovered.optimistic_hit, "SCRAPE must catch liars and invoke Berlekamp-Welch");
         assert_eq!(recovered.slots, secrets, "Berlekamp-Welch must recover exact slots");
@@ -166,9 +168,6 @@ mod tests {
         let d = ctx.d;
         let d2 = 2 * d;
 
-        let scrape_d = ScrapeChecker::for_context(&ctx, d, &mut rng);
-        let scrape_2d = ScrapeChecker::for_context(&ctx, d2, &mut rng);
-
         let mal_deg = [2usize, 11, 29, 63, 100];
         let mal_secret_mismatch = 77usize;
 
@@ -199,23 +198,55 @@ mod tests {
         }
 
         // Naive separate SCRAPE checks MISS secret-mismatch dealer #77!
+        let scrape_d = ScrapeChecker::for_batch(&ctx, d, &dealer_d);
+        let scrape_2d = ScrapeChecker::for_batch(&ctx, d2, &dealer_2d);
         let naive_caught: Vec<usize> = (0..ctx.n)
             .filter(|&i| !(scrape_d.check(&dealer_d[i]) && scrape_2d.check(&dealer_2d[i])))
             .collect();
         assert_eq!(naive_caught, mal_deg.to_vec(), "naive separate SCRAPE misses dealer #77");
 
-        // mu-Quotient SCRAPE catches ALL 6 malicious dealers (including #77) with ZERO abort!
-        let out = extract_verified_double_sharings(&ctx, &dealer_d, &dealer_2d, &mut rng);
+        // BLAKE3 Fiat-Shamir ("DRG-SCRAPE-FS-v1") mu-Quotient SCRAPE catches ALL 6 malicious dealers (including #77) with ZERO abort!
+        let out = extract_verified_double_sharings(&ctx, &dealer_d, &dealer_2d);
         let mut expected_bad = mal_deg.to_vec();
         expected_bad.push(mal_secret_mismatch);
         expected_bad.sort();
         assert_eq!(out.rejected_dealers, expected_bad);
         assert_eq!(out.shares_d.len(), ctx.n - 6 - ctx.t);
 
+        // Adaptive dealer defense: craft an error vector orthogonal to a prior checker `v_perp_before`.
+        // Static `v_perp_before` FAILS to catch the adaptive cheat, whereas Fiat-Shamir re-binds ALL dealers'
+        // BLAKE3 commitments into "DRG-SCRAPE-FS-v1", re-randomizing `v_perp_after` and catching the liar!
+        let prior_checker = MuQuotientScrape::from_dealer_batch(&ctx, &dealer_d, &dealer_2d);
+        let vp = &prior_checker.scrape_d.v_perp;
+        let idx_a = (0..ctx.n).find(|&j| vp[j] != 0).unwrap();
+        let idx_b = (idx_a + 1..ctx.n).find(|&j| vp[j] != 0).unwrap();
+        let delta_a = 12345u64;
+        let delta_b = m61_neg(m61_mul(m61_mul(vp[idx_a], delta_a), m61_inv(vp[idx_b])));
+        let mut adaptive_d = dealer_d.clone();
+        let adaptive_2d = dealer_2d.clone();
+        // Corrupt honest dealer #0 with an error orthogonal to `prior_checker.scrape_d.v_perp`!
+        adaptive_d[0][idx_a] = m61_add(adaptive_d[0][idx_a], delta_a);
+        adaptive_d[0][idx_b] = m61_add(adaptive_d[0][idx_b], delta_b);
+        assert!(
+            prior_checker.scrape_d.check(&adaptive_d[0]),
+            "adaptive error must be orthogonal to pre-chosen v_perp"
+        );
+        let fs_checker = MuQuotientScrape::from_dealer_batch(&ctx, &adaptive_d, &adaptive_2d);
+        assert_ne!(
+            fs_checker.scrape_d.transcript_digest, prior_checker.scrape_d.transcript_digest,
+            "modifying any dealer share must change the BLAKE3 Fiat-Shamir transcript"
+        );
+        assert!(
+            !fs_checker.verify_dealer(&adaptive_d[0], &adaptive_2d[0]),
+            "BLAKE3 Fiat-Shamir mu-Quotient SCRAPE must catch adaptive orthogonal error!"
+        );
+
         // Verify every extracted double-sharing has exact degrees (d, 2d) and identical slots!
+        let out_scrape_d = ScrapeChecker::for_batch(&ctx, d, &out.shares_d);
+        let out_scrape_2d = ScrapeChecker::for_batch(&ctx, d2, &out.shares_2d);
         for r in 0..out.shares_d.len() {
-            assert!(scrape_d.check(&out.shares_d[r]));
-            assert!(scrape_2d.check(&out.shares_2d[r]));
+            assert!(out_scrape_d.check(&out.shares_d[r]));
+            assert!(out_scrape_2d.check(&out.shares_2d[r]));
             assert_eq!(ctx.open_d(&out.shares_d[r]), ctx.open_2d(&out.shares_2d[r]));
         }
 
@@ -321,9 +352,10 @@ mod tests {
         let (pre, true_rmsb) = DenseCmsbPreproc::generate(&ctx, ctx.d, f, &mut rng).unwrap();
         let res = packed_dense_cmsb_trunc(&ctx, &sh_x, &pre).unwrap();
 
-        // Check exact degree d+l-1 and exact truncated slot values
-        assert!(ctx.has_max_degree(&res.output.shares, ctx.deg_high()));
-        let rec_slots = ctx.open_high(&res.output.shares);
+        // Check exact degree d+l-1 and exact truncated slot values via read-only getters
+        assert_eq!(res.output.deg(), ctx.deg_high());
+        assert!(ctx.has_max_degree(res.output.shares(), ctx.deg_high()));
+        let rec_slots = ctx.open_high(res.output.shares());
         for s in 0..ctx.l {
             let got = m61_to_signed(rec_slots[s]);
             let exact_floor = x_signed[s].div_euclid(1i64 << f);
@@ -331,17 +363,27 @@ mod tests {
             assert!(err == 0 || err == 1, "packed slot {s} error {err} outside {{0, +1}}");
         }
 
-        // Safe API MUST REFUSE degree-d mask (Trap 2B guard!)
+        // Typed Degree2dZeroMask MUST REFUSE degree-d mask (< ctx.d + ctx.l - 1, Trap 2B guard!)
         let mask_d_slots: Vec<u64> = (0..ctx.l).map(|_| rng.next_m61()).collect();
         let sh_mask_d = ctx.share_d(&mask_d_slots, &mut rng);
         assert!(matches!(
-            res.output.open_masked_checked(&ctx, &sh_mask_d, ctx.d),
-            Err(TruncError::MaskDegreeTooLow { .. })
+            Degree2dZeroMask::new(&ctx, sh_mask_d.clone(), ctx.d),
+            Err(FountainError::MaskDegreeTooLow { .. })
+        ));
+        // Zero raw panics when open_deg >= ctx.n (both on mask creation and on HighDegreeShare::open_masked_checked!)
+        assert!(matches!(
+            Degree2dZeroMask::new(&ctx, vec![0u64; ctx.n], ctx.n),
+            Err(FountainError::OpenDegreeExceedsCommittee { .. })
+        ));
+        let tiny_ctx = PssContext::new_m61(20, 8, 4); // d = 11, 2d = 22 >= N = 20
+        assert!(matches!(
+            Degree2dZeroMask::generate_zero_2d(&tiny_ctx, &mut rng),
+            Err(FountainError::OpenDegreeExceedsCommittee { .. })
         ));
 
         // Adversarial Trap 2B proof: bypassing guard with degree-d mask leaks 64/64 secret r_msb bits!
         let opened_leaky: Vec<u64> = (0..ctx.n)
-            .map(|i| m61_add(res.output.shares[i], sh_mask_d[i]))
+            .map(|i| m61_add(res.output.shares()[i], sh_mask_d[i]))
             .collect();
         let leak_report = trap2b_poly_division_attack_m61(
             &ctx,
@@ -354,13 +396,20 @@ mod tests {
         assert_eq!(leak_report.top_coeffs_recovered, ctx.l - 1, "degree-d mask leaks all l-1 top coeffs");
         assert!(leak_report.full_rmsb_recovered && leak_report.bits_matched == ctx.l, "degree-d mask leaks 64/64 r_msb bits!");
 
-        // Mandatory fix: masking with degree-(d + l - 1) mask passes safe API AND recovers 0 coefficients / 0 bits!
+        // Mandatory fix: masking with typed Degree2dZeroMask (deg = d + l - 1) passes safe API AND recovers 0 coeffs / 0 bits!
         let mask_hi_slots: Vec<u64> = (0..ctx.l).map(|_| rng.next_m61()).collect();
-        let sh_mask_hi = ctx.share_deg(&mask_hi_slots, ctx.deg_high(), &mut rng);
+        let typed_mask_hi = Degree2dZeroMask::generate_with_slots(&ctx, &mask_hi_slots, ctx.deg_high(), &mut rng)
+            .expect("degree-(d+l-1) typed mask must succeed");
         let (opened_safe, _) = res
             .output
-            .open_masked_checked(&ctx, &sh_mask_hi, ctx.deg_high())
+            .open_masked_checked(&ctx, &typed_mask_hi)
             .expect("degree-(d+l-1) mask must be accepted");
+        // Verify open_masked_checked returns Err(OpenDegreeExceedsCommittee) with ZERO panics if share deg >= ctx.n!
+        let oversized_share = HighDegreeShare::new(res.output.shares().to_vec(), ctx.n);
+        assert!(matches!(
+            oversized_share.open_masked_checked(&ctx, &typed_mask_hi),
+            Err(FountainError::MaskDegreeTooLow { .. } | FountainError::OpenDegreeExceedsCommittee { .. })
+        ));
         let safe_report = trap2b_poly_division_attack_m61(
             &ctx,
             &opened_safe,
@@ -372,10 +421,10 @@ mod tests {
         assert_eq!(safe_report.top_coeffs_recovered, 0, "degree-(d+l-1) mask must completely blind top coeffs");
         assert!(!safe_report.full_rmsb_recovered, "degree-(d+l-1) mask must prevent r_msb recovery");
 
-        // Also check DIK degree reduction back to degree d
+        // Also check DIK degree reduction back to degree d (returns Result, zero raw panics!)
         let rr: Vec<u64> = (0..ctx.l).map(|_| rng.next_m61()).collect();
         let (rr_d, rr_2d) = ctx.share_double(&rr, &mut rng);
-        let sh_reduced = res.output.reduce_to_deg_d(&ctx, &rr_d, &rr_2d);
+        let sh_reduced = res.output.reduce_to_deg_d(&ctx, &rr_d, &rr_2d).expect("DIK reduce must succeed");
         assert!(ctx.has_max_degree(&sh_reduced, ctx.d));
         assert_eq!(ctx.open_d(&sh_reduced), rec_slots);
     }
@@ -432,14 +481,31 @@ mod tests {
         let mut expected_clear = Vec::with_capacity(total_dim);
         let mut mpc_decoded = Vec::with_capacity(total_dim);
         let mut exact_m61_vec = Vec::with_capacity(total_dim);
+        let mut boundary_max_err = 0.0f64;
 
-        for _ in 0..n_blocks {
+        for blk_idx in 0..n_blocks {
             let pre = barrier.preprocess_block(&ctx, &mut rng);
             let mut g_m61 = vec![0u64; ctx.l];
             let mut u_m61 = vec![0u64; ctx.l];
+            let mut blk_g = Vec::with_capacity(ctx.l);
+            let mut blk_u = Vec::with_capacity(ctx.l);
             for i in 0..ctx.l {
-                let gf = (rng.next_normal() * 2.0).clamp(-14.5, 14.5);
-                let uf = (rng.next_normal() * 2.0).clamp(-16.0, 16.0);
+                // Stress-test FULL domain [-15.99, +15.99] including dense top-bucket [15.0, 15.99] (b_g == K-1, carry == 1)!
+                let (gf, uf) = if blk_idx == 0 {
+                    // Explicit sweep over [15.0, 15.99] where old modulo-K bug wrapped to bucket 0 (~16.0 spike)!
+                    let g = 15.0 + 0.99 * (i as f64 / (ctx.l - 1) as f64);
+                    (g, 1.0)
+                } else if blk_idx == 1 {
+                    // Full uniform sweep across [-15.99, +15.99]
+                    let g = -15.99 + 31.98 * (i as f64 / (ctx.l - 1) as f64);
+                    (g, (rng.next_normal() * 2.0).clamp(-16.0, 16.0))
+                } else {
+                    let g = (rng.next_normal() * 4.0).clamp(-15.99, 15.99);
+                    let u = (rng.next_normal() * 2.0).clamp(-16.0, 16.0);
+                    (g, u)
+                };
+                blk_g.push(gf);
+                blk_u.push(uf);
                 expected_clear.push(silu(gf) * uf);
                 let gi = (gf * (1u64 << barrier.f_g) as f64).round() as i64;
                 let ui = (uf * (1u64 << barrier.f_u) as f64).round() as i64;
@@ -449,14 +515,22 @@ mod tests {
             let sh_g = ctx.share_d(&g_m61, &mut rng);
             let sh_u = ctx.share_d(&u_m61, &mut rng);
             let out_hi = barrier.eval_one_hop(&ctx, &sh_g, &sh_u, &pre);
-            assert!(ctx.has_max_degree(&out_hi.shares, ctx.deg_high()));
-            let slots = ctx.open_high(&out_hi.shares);
-            for &v in &slots {
+            assert!(ctx.has_max_degree(out_hi.shares(), ctx.deg_high()));
+            let slots = ctx.open_high(out_hi.shares());
+            for (i, &v) in slots.iter().enumerate() {
                 exact_m61_vec.push(v);
-                mpc_decoded.push(m61_to_signed(v) as f64 / out_scale);
+                let val = m61_to_signed(v) as f64 / out_scale;
+                if blk_idx == 0 {
+                    boundary_max_err = boundary_max_err.max((val - silu(blk_g[i]) * blk_u[i]).abs());
+                }
+                mpc_decoded.push(val);
             }
             block_outputs.push(out_hi);
         }
+        assert!(
+            boundary_max_err < 0.08,
+            "OneHotQuadSwiGlu top-bucket [15.0, 15.99] wrap spike detected: max_err={boundary_max_err:.4}"
+        );
         let sw_err2: f64 = mpc_decoded.iter().zip(&expected_clear).map(|(a, b)| (a - b).powi(2)).sum();
         let sw_ref2: f64 = expected_clear.iter().map(|b| b * b).sum();
         let mpc_rel_l2 = (sw_err2 / sw_ref2).sqrt();
@@ -492,7 +566,7 @@ mod tests {
         }
         assert!(rel_max < 3.0e-5, "Log-Bucket Linear K=64+N1 relMax={rel_max:.3e} >= 3e-5");
 
-        // (d) Correlated Sum-Pair Norm Blinding (16 B, 0 bits of ||x||_2^2 leaked to King!)
+        // (d) Correlated Sum-Pair Norm Blinding (single-use move semantics, 16 B, 0 bits leaked!)
         let dim = 5120usize;
         let blocks = dim / ctx.l; // 80 blocks of l=64
         let x_vec: Vec<u64> = (0..dim).map(|_| rng.next_u64() % 1000).collect();
@@ -501,11 +575,71 @@ mod tests {
             .map(|b| ctx.share_d(&x_vec[b * ctx.l..(b + 1) * ctx.l], &mut rng))
             .collect();
         let pair = CorrelatedSumPair::generate(&ctx, &mut rng);
-        let fold = rmsnorm_correlated_sum_pair_fold(&ctx, &sh_x_blocks, &pair);
+        let fold = rmsnorm_correlated_sum_pair_fold(&ctx, &sh_x_blocks, pair);
         assert_eq!(fold.bytes_per_holder, 16);
         assert_ne!(fold.king_blinded_scalar, true_norm_sq);
         let rec_norm = ctx.open_d(&fold.sh_norm_sq_rep_d);
         assert!(rec_norm.iter().all(|&v| v == true_norm_sq));
+
+        // (e) Genuine Secret-Shared M61 `LogBucketRsqrt::eval_mpc_m61` across 8 decades [1e-4, 1e4]
+        //     + Full 5,120-dim M61 Secret-Shared `RMSNorm` (< 1e-4 rel error, 0 bits of ||x||_2^2 leaked!)
+        for &s_val in &[1e-4_f64, 3.7e-3, 0.42, 1.0, 17.5, 420.0, 9.8e3] {
+            let f_s = 26u32;
+            let f_out = 22u32;
+            let s_fp = (s_val * (1u64 << f_s) as f64).round() as u64;
+            let sh_s = ctx.share_replicated(s_fp, &mut rng);
+            let mpc_res = rsqrt
+                .eval_mpc_m61(&ctx, &sh_s, f_s, f_out, 40, &mut rng)
+                .expect("eval_mpc_m61 must succeed");
+            assert_eq!(mpc_res.unmasked_openings, 0);
+            assert_ne!(mpc_res.masked_bit_decomp_c, s_fp);
+            assert!(ctx.has_max_degree(&mpc_res.sh_rsqrt_rep_d, ctx.d));
+            let opened = ctx.open_d(&mpc_res.sh_rsqrt_rep_d);
+            assert!(opened.iter().all(|&v| v == opened[0]), "replicated rsqrt slots must match");
+            let approx = m61_to_signed(opened[0]) as f64 / (1u64 << f_out) as f64;
+            let exact = 1.0 / s_val.sqrt();
+            let rel = (approx - exact).abs() / exact;
+            assert!(rel < 8e-5, "eval_mpc_m61 rel error {rel:.3e} >= 8e-5 at s={s_val}");
+        }
+
+        // Full 5120-dim M61 secret-shared RMSNorm across wide variance regimes!
+        // Uses Bonsai's native FN=16 fixed-point scale (and f_x=17 for ultra-small sigma=0.05) so even raw f64
+        // input quantization + full MPC RMSNorm stays strictly < 1e-4 Rel-L2!
+        let eps = 1e-6_f64;
+        for &(sigma, f_x) in &[(0.05_f64, 17u32), (0.1, 16), (1.0, 16), (25.0, 16)] {
+            let scale_x = (1u64 << f_x) as f64;
+            let x_f64: Vec<f64> = (0..dim).map(|_| rng.next_normal() * sigma).collect();
+            let mean_sq = x_f64.iter().map(|v| v * v).sum::<f64>() / dim as f64;
+            let exact_inv_rms = 1.0 / (mean_sq + eps).sqrt();
+            let x_ref: Vec<f64> = x_f64.iter().map(|&v| v * exact_inv_rms).collect();
+
+            let x_m61: Vec<u64> = x_f64
+                .iter()
+                .map(|&v| m61_from_i64((v * scale_x).round() as i64))
+                .collect();
+            let sh_blocks: Vec<Vec<u64>> = (0..blocks)
+                .map(|b| ctx.share_d(&x_m61[b * ctx.l..(b + 1) * ctx.l], &mut rng))
+                .collect();
+            let rms_pair = CorrelatedSumPair::generate(&ctx, &mut rng);
+            let rms_out = rmsnorm_mpc_m61(&ctx, &rsqrt, &sh_blocks, f_x, eps, rms_pair, &mut rng)
+                .expect("5120-dim secret-shared M61 RMSNorm must succeed");
+            assert_eq!(rms_out.unmasked_openings, 0);
+
+            let mut mpc_out = Vec::with_capacity(dim);
+            for blk in &rms_out.sh_out_blocks {
+                assert!(ctx.has_max_degree(blk, ctx.d));
+                for &v in &ctx.open_d(blk) {
+                    mpc_out.push(m61_to_signed(v) as f64 / scale_x);
+                }
+            }
+            let err2: f64 = mpc_out.iter().zip(&x_ref).map(|(a, b)| (a - b).powi(2)).sum();
+            let ref2: f64 = x_ref.iter().map(|b| b * b).sum();
+            let rel_l2 = (err2 / ref2).sqrt();
+            assert!(
+                rel_l2 < 1e-4,
+                "5120-dim secret-shared M61 RMSNorm rel-L2={rel_l2:.3e} >= 1e-4 at sigma={sigma}, f_x={f_x}"
+            );
+        }
     }
 
     // -----------------------------------------------------------------------------------------------------
@@ -595,7 +729,7 @@ mod tests {
         let b_star_packed = sess.gpu_prepack_b_star_block(&b_star);
         let pre_dec = sess.preprocess_packed_decrypt(bfv_58, 1i64 << 36, &mut rng);
         let sh_y_m61 = sess.packed_decrypt_block_to_m61(&b_star_packed, &a1, &a2, &pre_dec);
-        let rec_y = sess.ctx_m61.open_high(&sh_y_m61.shares);
+        let rec_y = sess.ctx_m61.open_high(sh_y_m61.shares());
         for s in 0..l {
             assert_eq!(m61_to_signed(rec_y[s]), y_true[s], "packed BFV decrypt Q_STREAM->M61 mismatch at slot {s}");
         }
@@ -625,7 +759,8 @@ mod tests {
         }
 
         // (c) Live 3PC `bonsai-model` `ShareFountainBackend` test (BOTH Regime A Cross-Token & Regime B Packed Stream!)
-        //     Uses 54-bit prime Q_BRIDGE_54 (< 2^56 for checked ZmExt2 <-> Z_q active-malicious MAC bridge).
+        //     Proves: (1) 0 cleartext openings of x or y, (2) corrupting a worker RLWE/NTT response is caught before
+        //     decryption, and (3) numerical parity < 1e-4 against `LocalShareMatmul`!
         let cfg = BonsaiConfig::tiny_test();
         let (k, n_out, t_rows) = (cfg.hidden_size, 16usize, 4usize);
         let frot = cfg.hadamard_frot();
@@ -640,10 +775,16 @@ mod tests {
             out_vb: 16 + frot + FQ + 6,
             out_shift: (16 + frot + FQ) - 24,
         };
-        let x_vals: Vec<i128> = (0..t_rows * k).map(|i| ((i as i128 % 7) - 3) << 12).collect();
+        // Mix discrete and continuous activations to test both exact and shifted parity (< 1e-4).
+        let x_vals: Vec<i128> = (0..t_rows * k)
+            .map(|i| {
+                let centered = ((i as i128 * 37 + 11) % 41) - 20;
+                centered * 413 // continuous non-power-of-2 magnitudes in [-8260, +8260]
+            })
+            .collect();
 
         let (meshes, _clients) = Mesh::local_three().expect("local_three");
-        let x_arc = Arc::new(x_vals);
+        let x_arc = Arc::new(x_vals.clone());
         let handles: Vec<_> = meshes
             .into_iter()
             .map(|mesh| {
@@ -671,10 +812,47 @@ mod tests {
 
                     let x = Aw::<ZmExt2>::from(&p.pair_value_ext2(0, 1, &x_arc));
                     let y_local = LocalShareMatmul.project(&mut p, desc, &proj, &x, t_rows);
+
+                    // Regime A (OS CSPRNG)
                     let mut sf_a = ShareFountainBackend::new(ShareFountainBonsaiExecutor::regime_a(Q_BRIDGE_54, 16, 4, 0, 0));
                     let y_a = sf_a.project(&mut p, desc, &proj, &x, t_rows);
-                    let mut sf_b = ShareFountainBackend::new(ShareFountainBonsaiExecutor::regime_b(Q_BRIDGE_54, 80, 4, 0, 0));
+                    let audit_a = sf_a.executor.audit().clone();
+
+                    // Regime B (OS CSPRNG, exact 0-shift through full 58-bit Q_STREAM RLWE/NTT + BFV wrap-lift!)
+                    let mut sf_b = ShareFountainBackend::new(ShareFountainBonsaiExecutor::regime_b(Q_BRIDGE_54, 99, 33, 0, 0));
                     let y_b = sf_b.project(&mut p, desc, &proj, &x, t_rows);
+                    let audit_b = sf_b.executor.audit().clone();
+
+                    // Regime B with caller-supplied [u8; 32] session seed and non-zero act_shift=2 (< 1e-4 parity!)
+                    let mut seed32 = [0u8; 32];
+                    seed32[0] = (id as u8) ^ 0xA5;
+                    seed32[31] = (id as u8).wrapping_mul(29).wrapping_add(7);
+                    let mut sf_b_shift = ShareFountainBackend::new(
+                        ShareFountainBonsaiExecutor::regime_b_with_seed(Q_BRIDGE_54, 99, 33, 2, 0, seed32),
+                    );
+                    let y_b_shift = sf_b_shift.project(&mut p, desc, &proj, &x, t_rows);
+
+                    // Adversarial worker tests: corrupting worker b* (+1 mod Q_STREAM) AND corrupting mask A1
+                    // MUST BOTH be rejected BEFORE touching any secret share or BFV decryption!
+                    let mut bad_bstar = ShareFountainBonsaiExecutor::regime_b(Q_BRIDGE_54, 99, 33, 0, 0)
+                        .with_fault(WorkerFaultInjection::TamperBStar { idx: 0, delta: 1 });
+                    let err_bstar = bad_bstar.try_project_shares(&mut p, desc, &proj, &x, t_rows);
+                    assert!(
+                        matches!(err_bstar, Err(FountainError::WorkerResponseRejected { .. })),
+                        "tampered b* must be rejected before decryption"
+                    );
+                    assert_eq!(bad_bstar.audit().rlwe_ntt_responses_verified, 0);
+                    assert_eq!(bad_bstar.audit().bfv_wrap_lifts_executed, 0);
+
+                    let mut bad_mask = ShareFountainBonsaiExecutor::regime_b(Q_BRIDGE_54, 99, 33, 0, 0)
+                        .with_fault(WorkerFaultInjection::TamperMaskA1 { block: 0, coeff: 3, delta: 1 });
+                    let err_mask = bad_mask.try_project_shares(&mut p, desc, &proj, &x, t_rows);
+                    assert!(
+                        matches!(err_mask, Err(FountainError::WorkerResponseRejected { .. })),
+                        "tampered RLWE public mask A1 must be rejected before decryption"
+                    );
+                    assert_eq!(bad_mask.audit().rlwe_ntt_responses_verified, 0);
+                    assert_eq!(bad_mask.audit().bfv_wrap_lifts_executed, 0);
 
                     let open = |p: &mut Party, w: &Aw<ZmExt2>| -> Option<Vec<i128>> {
                         let (z, mz) = p.open_any_r::<ZmExt2>(2, w, "sf_open");
@@ -689,7 +867,14 @@ mod tests {
                             None
                         }
                     };
-                    (open(&mut p, &y_local), open(&mut p, &y_a), open(&mut p, &y_b))
+                    (
+                        open(&mut p, &y_local),
+                        open(&mut p, &y_a),
+                        open(&mut p, &y_b),
+                        open(&mut p, &y_b_shift),
+                        audit_a,
+                        audit_b,
+                    )
                 })
             })
             .collect();
@@ -697,11 +882,45 @@ mod tests {
         let loc = res[0].0.as_ref().unwrap();
         let out_a = res[0].1.as_ref().unwrap();
         let out_b = res[0].2.as_ref().unwrap();
+        let out_b_shift = res[0].3.as_ref().unwrap();
+
+        // (a) Verify 0 cleartext openings and strict per-party Shamir privacy bound across ALL 3 parties!
+        for party_idx in 0..3 {
+            let aa = &res[party_idx].4;
+            let ab = &res[party_idx].5;
+            assert_eq!(aa.cleartext_x_openings, 0);
+            assert_eq!(aa.cleartext_y_openings, 0);
+            assert_eq!(ab.cleartext_x_openings, 0, "Regime B MUST have 0 cleartext x openings");
+            assert_eq!(ab.cleartext_y_openings, 0, "Regime B MUST have 0 cleartext y openings");
+            assert_eq!(ab.masked_input_conversions, 1);
+            assert_eq!(ab.fused_queries_built, t_rows as u64);
+            assert!(ab.zero_2d_blinding_enforced, "Regime B MUST enforce [[0]]_2d degree-blinding");
+            assert_eq!(ab.rlwe_ntt_responses_verified, t_rows as u64);
+            assert!(ab.bfv_wrap_lifts_executed > 0);
+            assert_eq!(ab.masked_output_conversions, 1);
+            assert!(
+                ab.max_holders_per_party <= ab.shamir_privacy_threshold,
+                "party {party_idx} held {} > t={} Shamir shares!",
+                ab.max_holders_per_party,
+                ab.shamir_privacy_threshold
+            );
+            assert!(!ab.opened_masked_input_samples.is_empty());
+            for (idx, &masked_val) in ab.opened_masked_input_samples.iter().enumerate() {
+                let raw_x_m61 = m61_from_i128(x_vals[idx]);
+                assert_ne!(masked_val, raw_x_m61, "opened masked input must never equal cleartext x");
+            }
+        }
+        assert!(!res[0].5.opened_masked_phase_samples.is_empty());
+        assert!(res[2].5.opened_masked_phase_samples.is_empty(), "dealer P2 must NEVER see opened BFV phase");
+
+        // (c) Verify numerical parity < 1e-4 against LocalShareMatmul!
         let scale = (1u64 << 24) as f64;
         let max_a = loc.iter().zip(out_a).map(|(&a, &b)| ((a - b) as f64).abs() / scale).fold(0.0f64, f64::max);
         let max_b = loc.iter().zip(out_b).map(|(&a, &b)| ((a - b) as f64).abs() / scale).fold(0.0f64, f64::max);
+        let max_b_shift = loc.iter().zip(out_b_shift).map(|(&a, &b)| ((a - b) as f64).abs() / scale).fold(0.0f64, f64::max);
         assert!(max_a < 1e-5, "ShareFountainBackend Regime A diverged from LocalShareMatmul: {max_a}");
-        assert!(max_b < 1e-5, "ShareFountainBackend Regime B diverged from LocalShareMatmul: {max_b}");
+        assert!(max_b < 1e-5, "ShareFountainBackend Regime B (0-shift) diverged from LocalShareMatmul: {max_b}");
+        assert!(max_b_shift < 1e-4, "ShareFountainBackend Regime B (act_shift=2) diverged from LocalShareMatmul: {max_b_shift}");
         let _ = (mod_add(1, 1, Q_BRIDGE_54), mod_mul(1, 1, Q_BRIDGE_54));
     }
 

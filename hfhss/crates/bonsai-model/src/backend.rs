@@ -388,20 +388,30 @@ pub trait ShareFountainExecutor {
     /// Active packing / transport regime (`RegimeACrossToken` or `RegimeBPackedStream`).
     fn regime(&self) -> ShareFountainRegime;
 
-    /// Working modulus `q` for checked `ZmExt2 <-> Z_q` bridge (`2 <= q < 2^56`, e.g., `Q5` or `M31`).
+    /// Working modulus `q` for checked `ZmExt2 <-> Z_q` bridge (`2 <= q < 2^56`, used by `RegimeACrossToken`).
     fn modulus(&self) -> u64;
 
-    /// Quantization shifts `(act_shift, scale_shift, export_vb)` ensuring outputs stay wrap-free modulo `q`.
+    /// Quantization shifts `(act_shift, scale_shift, export_vb)` ensuring outputs stay wrap-free.
     fn quant_params(&self, desc: ProjDescriptor) -> (u32, u32, u32);
 
-    /// Evaluate the linear projection on this party's rotated mod-`q` share `x_q` (`t x desc.in_dim`),
-    /// returning this party's mod-`q` output share (`t x desc.out_dim`).
-    fn project_shares(&mut self, desc: ProjDescriptor, proj: &ProjR, x_q: &[u64], t: usize) -> Vec<u64>;
+    /// Execute the secret-shared linear projection directly on 3PC authenticated `Aw<ZmExt2>` shares `x`
+    /// (`t x desc.in_dim`, unrotated at `desc.in_frac`), returning authenticated `Aw<ZmExt2>` shares of
+    /// `H_block(signs * x) * W^T` at scale `desc.in_frac + frot + FQ - act_shift - scale_shift` with
+    /// ZERO cleartext openings of `x` or `y`.
+    fn project_shares(
+        &mut self,
+        p: &mut Party,
+        desc: ProjDescriptor,
+        proj: &ProjR,
+        x: &Aw<ZmExt2>,
+        t: usize,
+    ) -> Aw<ZmExt2>;
 }
 
 /// Checked `share-fountain` [`ProjectionBackend`] adapter over `ZmExt2`:
 /// bridges Bonsai trunk/MTP/LM-head projections into either Regime A (Cross-`(User x MTP-Token)` uniform-share
-/// matvec with zero GEMM repacking) or Regime B (Fused Algebraic Packed `StreamReinsPIRe`).
+/// matvec with zero GEMM repacking) or Regime B (Fused Algebraic Packed `StreamReinsPIRe` over 58-bit `Q_STREAM`
+/// with masked `ZmExt2 <-> M61` share conversions and zero cleartext openings).
 pub struct ShareFountainBackend<E> {
     pub executor: E,
 }
@@ -414,19 +424,10 @@ impl<E> ShareFountainBackend<E> {
 
 impl<E: ShareFountainExecutor> ProjectionBackend<ZmExt2> for ShareFountainBackend<E> {
     fn project(&mut self, p: &mut Party, desc: ProjDescriptor, proj: &ProjR, x: &Aw<ZmExt2>, t: usize) -> Aw<ZmExt2> {
-        let q = self.executor.modulus();
         let frot = desc.hadamard_block.trailing_zeros() / 2;
-        let (act_shift, scale_shift, export_vb) = self.executor.quant_params(desc);
-        let xr = signed_fwht_ring(x, t, &proj.signs, desc.hadamard_block);
-        let x_in = if act_shift > 0 {
-            tv(p, &xr, (desc.in_frac + frot + 8).min(58), act_shift)
-        } else {
-            xr
-        };
-        let x_q = p.convert_to_mod_checked(&x_in, q, export_vb.min(58));
-        let y_q = self.executor.project_shares(desc, proj, &x_q, t);
-        assert_eq!(y_q.len(), t * desc.out_dim, "ShareFountainExecutor output length mismatch");
-        let y_zm = p.import_from_mod_checked(&y_q, q, true);
+        let (act_shift, scale_shift, _export_vb) = self.executor.quant_params(desc);
+        let y_zm = self.executor.project_shares(p, desc, proj, x, t);
+        assert_eq!(y_zm.len(), t * desc.out_dim, "ShareFountainExecutor output length mismatch");
         let exec_out_frac = desc.in_frac + frot + crate::layer::FQ - act_shift - scale_shift;
         if exec_out_frac > desc.out_frac {
             tv(p, &y_zm, desc.out_vb.saturating_sub(act_shift + scale_shift).min(58), exec_out_frac - desc.out_frac)

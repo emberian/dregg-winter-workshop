@@ -10,41 +10,71 @@
 //!    rounds above virtual threshold `t_virt`.
 
 use crate::packed_pss::{
-    barycentric_weights_mod, m61_add, m61_batch_inv, m61_dot, m61_inv, m61_mul, m61_reduce128, m61_sqrt, m61_sub,
-    poly_eval_m61, FountainRng, PssContext, M61,
+    barycentric_weights_mod, commit_dealer_double_shares, commit_share_vec, derive_scrape_dual_coeffs,
+    m61_add, m61_batch_inv, m61_dot, m61_inv, m61_mul, m61_reduce128, m61_sqrt, m61_sub, poly_eval_m61,
+    PssContext, M61,
 };
 
 // =========================================================================================================
-// 1. SCRAPE Dual-RS & mu-Quotient Double-Sharing Verifier
+// 1. BLAKE3 Fiat-Shamir ("DRG-SCRAPE-FS-v1") SCRAPE Dual-RS & mu-Quotient Double-Sharing Verifier
 // =========================================================================================================
 
 /// Precomputed `SCRAPE` dual Reed-Solomon checker over `F_M61` for code length `N` and max degree `D`.
 ///
 /// A vector `y[0..N]` lies on a polynomial of degree `<= D` iff `<v_perp, y> == 0` where
-/// `v_perp[j] = bary[j] * g(alpha_j)` for random `deg(g) <= N - D - 2` (false-accept prob `<= 2^-61`).
+/// `v_perp[j] = bary[j] * g(alpha_j)` for `deg(g) <= N - D - 2` (false-accept prob `<= 2^-61`).
+///
+/// All dual polynomial coefficients `g` are derived strictly from a **BLAKE3 Fiat-Shamir transcript**
+/// (`"DRG-SCRAPE-FS-v1"`) binding `(N, deg, l)` AND cryptographic commitments to ALL dealers' share
+/// vectors BEFORE drawing `g`, defeating adaptive dealers that know prior seeds!
 #[derive(Clone, Debug)]
 pub struct ScrapeChecker {
     pub n: usize,
     pub deg: usize,
     pub v_perp: Vec<u64>,
+    pub transcript_digest: [u8; 32],
 }
 
 impl ScrapeChecker {
-    pub fn new(alphas: &[u64], bary: &[u64], deg: usize, rng: &mut FountainRng) -> Self {
+    /// Construct a Fiat-Shamir `SCRAPE` checker from precomputed BLAKE3 share commitments.
+    pub fn from_commitments(
+        alphas: &[u64],
+        bary: &[u64],
+        deg: usize,
+        l: usize,
+        sub_domain: &[u8],
+        commitments: &[[u8; 32]],
+    ) -> Self {
         let n = alphas.len();
         assert_eq!(n, bary.len());
         assert!(deg + 1 < n, "SCRAPE requires deg + 1 < N (got deg={deg}, N={n})");
+        assert!(!commitments.is_empty(), "Fiat-Shamir SCRAPE must bind at least one share commitment");
         let dual_deg = n - deg - 2;
-        let g_coeffs: Vec<u64> = (0..=dual_deg).map(|_| rng.next_m61()).collect();
+        let (g_coeffs, transcript_digest) =
+            derive_scrape_dual_coeffs(sub_domain, n, deg, l, commitments, dual_deg);
         let v_perp: Vec<u64> = (0..n)
             .map(|j| m61_mul(bary[j], poly_eval_m61(&g_coeffs, alphas[j])))
             .collect();
-        Self { n, deg, v_perp }
+        Self {
+            n,
+            deg,
+            v_perp,
+            transcript_digest,
+        }
     }
 
-    pub fn for_context(ctx: &PssContext, deg: usize, rng: &mut FountainRng) -> Self {
+    /// Construct a Fiat-Shamir `SCRAPE` checker binding ALL share vectors in `dealer_shares`.
+    pub fn for_batch(ctx: &PssContext, deg: usize, dealer_shares: &[Vec<u64>]) -> Self {
         assert_eq!(ctx.q, M61);
-        Self::new(&ctx.alphas, &ctx.alpha_bary, deg, rng)
+        let commitments: Vec<[u8; 32]> = dealer_shares.iter().map(|s| commit_share_vec(s)).collect();
+        Self::from_commitments(&ctx.alphas, &ctx.alpha_bary, deg, ctx.l, b"/single-batch", &commitments)
+    }
+
+    /// Construct a Fiat-Shamir `SCRAPE` checker binding a single share vector `shares`.
+    pub fn for_single(ctx: &PssContext, deg: usize, shares: &[u64]) -> Self {
+        assert_eq!(ctx.q, M61);
+        let commit = commit_share_vec(shares);
+        Self::from_commitments(&ctx.alphas, &ctx.alpha_bary, deg, ctx.l, b"/single", &[commit])
     }
 
     /// Return `true` iff `shares` passes the dual-RS codeword check `<v_perp, shares> == 0`.
@@ -62,24 +92,56 @@ impl ScrapeChecker {
 /// Instead, checking `SCRAPE(f_d, d)` AND `SCRAPE((f_2d - f_d) / mu, 2d - l)` enforces all three invariants
 /// simultaneously (`deg(f_d) <= d`, `deg(f_2d) <= 2d`, and `f_2d(beta_s) == f_d(beta_s)` for all `s`)
 /// with soundness `1 / M61 = 2^-61` and zero batch abort.
+///
+/// Both dual checkers derive their randomness via **BLAKE3 Fiat-Shamir** (`"DRG-SCRAPE-FS-v1"`) binding
+/// `(N, d, l)` + commitments to ALL dealers' `(sh_d, sh_2d)` vectors before sampling `g`.
 #[derive(Clone, Debug)]
 pub struct MuQuotientScrape {
     pub scrape_d: ScrapeChecker,
     pub scrape_quot: ScrapeChecker,
     pub mu_inv: Vec<u64>,
+    pub dealer_commitments: Vec<[u8; 32]>,
 }
 
 impl MuQuotientScrape {
-    pub fn new(ctx: &PssContext, rng: &mut FountainRng) -> Self {
+    /// Construct a Fiat-Shamir `mu`-Quotient `SCRAPE` verifier bound to ALL dealers' double-sharings.
+    pub fn from_dealer_batch(
+        ctx: &PssContext,
+        dealer_sh_d: &[Vec<u64>],
+        dealer_sh_2d: &[Vec<u64>],
+    ) -> Self {
         assert_eq!(ctx.q, M61);
+        assert_eq!(dealer_sh_d.len(), dealer_sh_2d.len());
+        assert!(!dealer_sh_d.is_empty(), "dealer batch must be non-empty");
         let d2 = 2 * ctx.d;
         assert!(d2 + 1 < ctx.n, "mu-quotient SCRAPE requires 2d + 1 < N (got 2d={d2}, N={})", ctx.n);
-        let scrape_d = ScrapeChecker::for_context(ctx, ctx.d, rng);
-        let scrape_quot = ScrapeChecker::for_context(ctx, d2 - ctx.l, rng);
+
+        // Commit to ALL dealers' (sh_d, sh_2d) vectors BEFORE drawing any dual check weights!
+        let dealer_commitments: Vec<[u8; 32]> = (0..dealer_sh_d.len())
+            .map(|i| commit_dealer_double_shares(i, &dealer_sh_d[i], &dealer_sh_2d[i]))
+            .collect();
+
+        let scrape_d = ScrapeChecker::from_commitments(
+            &ctx.alphas,
+            &ctx.alpha_bary,
+            ctx.d,
+            ctx.l,
+            b"/mu-d",
+            &dealer_commitments,
+        );
+        let scrape_quot = ScrapeChecker::from_commitments(
+            &ctx.alphas,
+            &ctx.alpha_bary,
+            d2 - ctx.l,
+            ctx.l,
+            b"/mu-quot",
+            &dealer_commitments,
+        );
         Self {
             scrape_d,
             scrape_quot,
             mu_inv: ctx.mu_alpha_inv.clone(),
+            dealer_commitments,
         }
     }
 
@@ -145,16 +207,16 @@ pub struct CeremonyDoubleOutput {
     pub shares_2d: Vec<Vec<u64>>,
 }
 
-/// Filter dealer double-sharing contributions via `mu`-Quotient `SCRAPE` and extract `m - t` uniformly random
-/// verified double-sharings `(shares_d, shares_2d)` via Cauchy submatrix extraction — ZERO aborts!
+/// Filter dealer double-sharing contributions via BLAKE3 Fiat-Shamir `mu`-Quotient `SCRAPE`
+/// (`"DRG-SCRAPE-FS-v1"`) and extract `m - t` uniformly random verified double-sharings
+/// `(shares_d, shares_2d)` via Cauchy submatrix extraction — ZERO aborts!
 pub fn extract_verified_double_sharings(
     ctx: &PssContext,
     dealer_sh_d: &[Vec<u64>],
     dealer_sh_2d: &[Vec<u64>],
-    rng: &mut FountainRng,
 ) -> CeremonyDoubleOutput {
     assert_eq!(dealer_sh_d.len(), dealer_sh_2d.len());
-    let checker = MuQuotientScrape::new(ctx, rng);
+    let checker = MuQuotientScrape::from_dealer_batch(ctx, dealer_sh_d, dealer_sh_2d);
 
     let mut valid_dealers = Vec::new();
     let mut rejected_dealers = Vec::new();
@@ -375,10 +437,12 @@ pub fn knapsack_rounding_excess(alloc: &StakeVirtualAllocation, alpha: f64) -> i
     alloc.t_virt as isize - naive_t
 }
 
-/// Keep `barycentric_weights_mod` and `m61_inv` accessible for callers verifying custom evaluation sets.
-pub fn check_single_degree_scrape(alphas: &[u64], shares: &[u64], deg: usize, rng: &mut FountainRng) -> bool {
+/// Keep `barycentric_weights_mod` and `m61_inv` accessible for callers verifying custom evaluation sets
+/// under BLAKE3 Fiat-Shamir `"DRG-SCRAPE-FS-v1"`.
+pub fn check_single_degree_scrape(alphas: &[u64], shares: &[u64], deg: usize, l: usize) -> bool {
     let bary = barycentric_weights_mod(alphas, M61);
-    let checker = ScrapeChecker::new(alphas, &bary, deg, rng);
+    let commit = commit_share_vec(shares);
+    let checker = ScrapeChecker::from_commitments(alphas, &bary, deg, l, b"/custom-single", &[commit]);
     let _ = m61_inv(1);
     checker.check(shares)
 }
