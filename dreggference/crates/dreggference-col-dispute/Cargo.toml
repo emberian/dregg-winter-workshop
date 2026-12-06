@@ -19,6 +19,14 @@ solana-sha256-hasher = { version = "3.1", features = ["sha2"] }
 [target.'cfg(not(target_os = "solana"))'.dependencies]
 solana-address = { version = ">=2.7.0, <2.9", features = ["curve25519", "sha2"] }
 
+[dev-dependencies]
+hfhss-wire = { path = "../../../hfhss/crates/hfhss-wire", features = ["alloc"] }
+litesvm = "0.18.3"
+solana-instruction = "~3.5.0"
+solana-keypair = "3.1.2"
+solana-signer = "3.0.1"
+solana-transaction = "4.3"
+
 [profile.release]
 lto = "fat"
 codegen-units = 1

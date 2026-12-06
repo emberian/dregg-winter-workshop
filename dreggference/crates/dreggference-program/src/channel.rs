@@ -2,7 +2,7 @@
 //! Zero-alloc `DRGCHN01` inference payment channels (instructions `7..=16`, `19`, `0 B` heap).
 
 use dreggference_wire::anon_pool::{
-    AnonPoolState, OpenAnonPoolChannelArgs, PoolNullifierRecord, PoolVaultState,
+    AnonPoolState, OpenAnonPoolChannelArgs, PoolNullifierRecord, PoolVaultState, SEED_ANON_POOL,
     SEED_POOL_NULLIFIER,
 };
 use dreggference_wire::channel::{
@@ -39,7 +39,7 @@ use crate::cpi::{
     transfer_pda_lamports_indexed, verify_pda, writable_data, SPL_TOKEN_ACCOUNT_LEN,
 };
 use crate::processor::{
-    load_anon_pool_header, load_config, load_model, load_pool_vault, operator_bond_for,
+    check_bump, load_config, load_model, load_pool_vault, operator_bond_for,
     release_bond_dispute_count, release_challenge, require_program_owned,
     slash_operator_bond_indexed, store_bond, store_pool_vault, update_registry_weight,
     verify_token_account,
@@ -623,54 +623,91 @@ pub(crate) fn force_close_finalize(
     )
 }
 
-/// Pack `d58_op::OPEN_FROM_PROGRAM` CPI payload with distinct real `(query_root, ksk_root, y_root, b_star_root)`.
-#[allow(clippy::too_many_arguments)]
-fn pack_dispute58_open_cpi(
-    cpi_buf: &mut [u8],
+/// `d58_op::OPEN_FROM_PROGRAM` CPI payload with distinct real `(query_root, ksk_root, y_root, b_star_root)`.
+struct Dispute58OpenCpi<'a> {
     scale_mode: u8,
     scale_shift_s: i8,
-    receipt_digest: &[u8; 32],
-    worker: &[u8; 32],
-    w_mat_root: &[u8; 32],
-    h_mat_root: &[u8; 32],
-    receipt: &StreamReceipt,
+    receipt_digest: &'a [u8; 32],
+    worker: &'a [u8; 32],
+    w_mat_root: &'a [u8; 32],
+    h_mat_root: &'a [u8; 32],
+    receipt: &'a StreamReceipt,
     dim_k: u32,
     dim_n: u32,
     case_a_len: u32,
-    b_star_opening: Option<(u32, u32, u64, &[u8])>,
-) -> Option<usize> {
-    if cpi_buf.len() < 276 {
-        return None;
-    }
-    cpi_buf[0] = d58_op::OPEN_FROM_PROGRAM;
-    cpi_buf[2] = scale_mode;
-    cpi_buf[3] = scale_shift_s as u8;
-    cpi_buf[4..36].copy_from_slice(receipt_digest);
-    cpi_buf[36..68].copy_from_slice(worker);
-    cpi_buf[68..100].copy_from_slice(w_mat_root);
-    cpi_buf[100..132].copy_from_slice(h_mat_root);
-    cpi_buf[132..164].copy_from_slice(&receipt.query_root);
-    cpi_buf[164..196].copy_from_slice(&receipt.ksk_root);
-    cpi_buf[196..228].copy_from_slice(&receipt.y_root);
-    cpi_buf[228..260].copy_from_slice(&receipt.b_star_root);
-    cpi_buf[260..264].copy_from_slice(&receipt.m_rows.to_le_bytes());
-    cpi_buf[264..268].copy_from_slice(&dim_k.to_le_bytes());
-    cpi_buf[268..272].copy_from_slice(&dim_n.to_le_bytes());
-    cpi_buf[272..276].copy_from_slice(&case_a_len.to_le_bytes());
-    if let Some((row_t, col_j, b_star_val, path_bytes)) = b_star_opening {
-        let need = 292 + path_bytes.len();
-        if need > cpi_buf.len() {
+    b_star_opening: Option<(u32, u32, u64, &'a [u8])>,
+}
+
+impl Dispute58OpenCpi<'_> {
+    /// Largest payload: `292 B` header + `28`-level `b_star` path.
+    const MAX_LEN: usize = 1188;
+
+    fn pack(&self, cpi_buf: &mut [u8]) -> Option<usize> {
+        if cpi_buf.len() < 276 {
             return None;
         }
-        cpi_buf[1] = 1;
-        cpi_buf[276..280].copy_from_slice(&row_t.to_le_bytes());
-        cpi_buf[280..284].copy_from_slice(&col_j.to_le_bytes());
-        cpi_buf[284..292].copy_from_slice(&b_star_val.to_le_bytes());
-        cpi_buf[292..need].copy_from_slice(path_bytes);
-        Some(need)
-    } else {
-        cpi_buf[1] = 0;
-        Some(276)
+        cpi_buf[0] = d58_op::OPEN_FROM_PROGRAM;
+        cpi_buf[2] = self.scale_mode;
+        cpi_buf[3] = self.scale_shift_s as u8;
+        cpi_buf[4..36].copy_from_slice(self.receipt_digest);
+        cpi_buf[36..68].copy_from_slice(self.worker);
+        cpi_buf[68..100].copy_from_slice(self.w_mat_root);
+        cpi_buf[100..132].copy_from_slice(self.h_mat_root);
+        cpi_buf[132..164].copy_from_slice(&self.receipt.query_root);
+        cpi_buf[164..196].copy_from_slice(&self.receipt.ksk_root);
+        cpi_buf[196..228].copy_from_slice(&self.receipt.y_root);
+        cpi_buf[228..260].copy_from_slice(&self.receipt.b_star_root);
+        cpi_buf[260..264].copy_from_slice(&self.receipt.m_rows.to_le_bytes());
+        cpi_buf[264..268].copy_from_slice(&self.dim_k.to_le_bytes());
+        cpi_buf[268..272].copy_from_slice(&self.dim_n.to_le_bytes());
+        cpi_buf[272..276].copy_from_slice(&self.case_a_len.to_le_bytes());
+        if let Some((row_t, col_j, b_star_val, path_bytes)) = self.b_star_opening {
+            let need = 292 + path_bytes.len();
+            if need > cpi_buf.len() {
+                return None;
+            }
+            cpi_buf[1] = 1;
+            cpi_buf[276..280].copy_from_slice(&row_t.to_le_bytes());
+            cpi_buf[280..284].copy_from_slice(&col_j.to_le_bytes());
+            cpi_buf[284..292].copy_from_slice(&b_star_val.to_le_bytes());
+            cpi_buf[292..need].copy_from_slice(path_bytes);
+            Some(need)
+        } else {
+            cpi_buf[1] = 0;
+            Some(276)
+        }
+    }
+
+    /// Pack and invoke `OPEN_FROM_PROGRAM` on the court, signed by the opening record PDA.
+    ///
+    /// Kept out of line so the `1,188 B` payload buffer lives in its own `4 KiB` SBF frame
+    /// instead of on top of the caller's decoded accounts and receipt.
+    #[inline(never)]
+    fn invoke(
+        &self,
+        court: &AccountView,
+        [opener, d58_pda, record, system]: [&AccountView; 4],
+        record_signer: Signer,
+    ) -> ProgramResult {
+        let mut cpi_buf = [0u8; Self::MAX_LEN];
+        let cpi_len = self
+            .pack(&mut cpi_buf)
+            .ok_or(err(DreggError::InvalidInstruction))?;
+        let metas = [
+            InstructionAccount::writable_signer(opener.address()),
+            InstructionAccount::writable(d58_pda.address()),
+            InstructionAccount::readonly_signer(record.address()),
+            InstructionAccount::readonly(system.address()),
+        ];
+        pinocchio::cpi::invoke_signed(
+            &InstructionView {
+                program_id: court.address(),
+                accounts: &metas,
+                data: &cpi_buf[..cpi_len],
+            },
+            &[opener, d58_pda, record, system],
+            &[record_signer],
+        )
     }
 }
 
@@ -857,39 +894,24 @@ pub(crate) fn dispute(
             .ok_or(err(DreggError::InvalidAccountData))?;
     }
 
-    let mut cpi_data = [0u8; 276];
-    let cpi_len = pack_dispute58_open_cpi(
-        &mut cpi_data,
-        model.scale_mode,
-        model.scale_shift_s,
-        &receipt_digest,
-        &channel.worker,
-        &w_mat_root,
-        &h_mat_root,
-        sr,
+    Dispute58OpenCpi {
+        scale_mode: model.scale_mode,
+        scale_shift_s: model.scale_shift_s,
+        receipt_digest: &receipt_digest,
+        worker: &channel.worker,
+        w_mat_root: &w_mat_root,
+        h_mat_root: &h_mat_root,
+        receipt: sr,
         dim_k,
         dim_n,
-        cpi_case_a_len,
-        None,
-    )
-    .ok_or(err(DreggError::InvalidInstruction))?;
-    {
-        let metas = [
-            InstructionAccount::writable_signer(accounts[0].address()),
-            InstructionAccount::writable(accounts[4].address()),
-            InstructionAccount::readonly_signer(accounts[6].address()),
-            InstructionAccount::readonly(accounts[8].address()),
-        ];
-        pinocchio::cpi::invoke_signed(
-            &InstructionView {
-                program_id: accounts[5].address(),
-                accounts: &metas,
-                data: &cpi_data[..cpi_len],
-            },
-            &[&accounts[0], &accounts[4], &accounts[6], &accounts[8]],
-            &[Signer::from(&record_seeds)],
-        )?;
+        case_a_len: cpi_case_a_len,
+        b_star_opening: None,
     }
+    .invoke(
+        &accounts[5],
+        [&accounts[0], &accounts[4], &accounts[6], &accounts[8]],
+        Signer::from(&record_seeds),
+    )?;
 
     Transfer {
         from: &accounts[0],
@@ -1212,40 +1234,24 @@ pub(crate) fn open_bond_dispute(
             .ok_or(err(DreggError::InvalidAccountData))?;
     }
 
-    let mut cpi_buf = [0u8; 1188];
-    let cpi_len = pack_dispute58_open_cpi(
-        &mut cpi_buf,
-        model.scale_mode,
-        model.scale_shift_s,
-        &receipt_digest,
-        &bond.operator,
-        &w_matrix_root,
-        &h_matrix_root,
-        &receipt,
+    Dispute58OpenCpi {
+        scale_mode: model.scale_mode,
+        scale_shift_s: model.scale_shift_s,
+        receipt_digest: &receipt_digest,
+        worker: &bond.operator,
+        w_mat_root: &w_matrix_root,
+        h_mat_root: &h_matrix_root,
+        receipt: &receipt,
         dim_k,
         dim_n,
-        cpi_case_a_len,
-        args.b_star_opening,
-    )
-    .ok_or(err(DreggError::InvalidInstruction))?;
-
-    {
-        let metas = [
-            InstructionAccount::writable_signer(accounts[0].address()),
-            InstructionAccount::writable(accounts[5].address()),
-            InstructionAccount::readonly_signer(accounts[4].address()),
-            InstructionAccount::readonly(accounts[6].address()),
-        ];
-        pinocchio::cpi::invoke_signed(
-            &InstructionView {
-                program_id: accounts[7].address(),
-                accounts: &metas,
-                data: &cpi_buf[..cpi_len],
-            },
-            &[&accounts[0], &accounts[5], &accounts[4], &accounts[6]],
-            &[Signer::from(&record_seeds)],
-        )?;
+        case_a_len: cpi_case_a_len,
+        b_star_opening: args.b_star_opening,
     }
+    .invoke(
+        &accounts[7],
+        [&accounts[0], &accounts[5], &accounts[4], &accounts[6]],
+        Signer::from(&record_seeds),
+    )?;
 
     bond.active_disputes = bond
         .active_disputes
@@ -1399,6 +1405,7 @@ struct ValidatedAnonPoolOpen {
     channel_bump: u8,
 }
 
+#[inline(never)]
 fn validate_open_anon_pool_channel(
     program: &Address,
     accounts: &[AccountView],
@@ -1417,26 +1424,33 @@ fn validate_open_anon_pool_channel(
         return Err(ProgramError::MissingRequiredSignature);
     }
 
-    let hdr = load_anon_pool_header(&accounts[2], program)?;
-    if hdr.payment_mint != NATIVE_SOL_MINT {
-        return Err(err(DreggError::MintMismatch));
-    }
-    let vault = load_pool_vault(&accounts[3], program, &hdr.pool_id)?;
-    if accounts[1].address().as_array() != &vault.verifier_authority {
-        return Err(err(DreggError::Unauthorized));
-    }
-
+    require_program_owned(&accounts[2], program)?;
     let claim = args.to_open_claim();
     let nullifier_spent =
         accounts[4].data_len() != 0 || !accounts[4].owned_by(&pinocchio_system::ID);
-    {
+    let (pool_id, qsag_vault, vault) = {
         let pool_data = accounts[2].try_borrow()?;
-        AnonPoolState::verify_open_claim_in_place(&pool_data, &claim, nullifier_spent)
+        let pool = AnonPoolState::load(&*pool_data).ok_or(err(DreggError::InvalidAccountData))?;
+        check_bump(
+            &accounts[2],
+            program,
+            &[SEED_ANON_POOL, pool.pool_id()],
+            pool.bump(),
+        )?;
+        if pool.payment_mint() != &NATIVE_SOL_MINT {
+            return Err(err(DreggError::MintMismatch));
+        }
+        let vault = load_pool_vault(&accounts[3], program, pool.pool_id())?;
+        if accounts[1].address().as_array() != &vault.verifier_authority {
+            return Err(err(DreggError::Unauthorized));
+        }
+        pool.verify_open_claim(&claim, nullifier_spent)
             .map_err(|e| err(DreggError::from(e)))?;
-    }
+        (*pool.pool_id(), *pool.qsag_vault(), vault)
+    };
     let nullifier_bump = verify_pda(
         accounts[4].address(),
-        &[SEED_POOL_NULLIFIER, &hdr.pool_id, &args.nullifier],
+        &[SEED_POOL_NULLIFIER, &pool_id, &args.nullifier],
         program,
     )?;
 
@@ -1478,7 +1492,7 @@ fn validate_open_anon_pool_channel(
         || args.pk_chan == worker
         || !strict_ed25519_point(&args.pk_chan)
         || args.refund_owner == [0u8; 32]
-        || (hdr.qsag_vault != [0u8; 32] && args.refund_owner == hdr.qsag_vault)
+        || (qsag_vault != [0u8; 32] && args.refund_owner == qsag_vault)
     {
         return Err(err(DreggError::InvalidInstruction));
     }
@@ -1527,6 +1541,7 @@ fn validate_open_anon_pool_channel(
     })
 }
 
+#[inline(never)]
 fn finalize_open_anon_pool_channel(
     accounts: &mut [AccountView],
     v: &ValidatedAnonPoolOpen,
@@ -1634,7 +1649,7 @@ mod tests {
     use dreggference_wire::anon_pool::{
         blake3_compress_pair, encode_qsag_spend_atomic_1tx, redelegation_ticket_nonce,
         spend_ticket_nonce, InitAnonPoolArgs, PoolOpenClaim, ANON_POOL_FAST_DEPTH,
-        QSAG_CAT1_SIG_BYTES, QSAG_CAT1_SPEND_IX_BYTES, QSAG_EV80_SIG_BYTES,
+        ANON_POOL_STATE_LEN, QSAG_CAT1_SIG_BYTES, QSAG_CAT1_SPEND_IX_BYTES, QSAG_EV80_SIG_BYTES,
         QSAG_EV80_SPEND_IX_BYTES, QSAG_PROFILE_CAT1_1TX, QSAG_PROFILE_EV80_1TX, QSAG_VAULT_BYTES,
         QSAG_VAULT_MAGIC, QSAG_VAULT_PROFILE_OFFSET, SEED_ANON_POOL, SEED_ANON_POOL_VAULT,
     };
@@ -1848,7 +1863,7 @@ mod tests {
             pool_pda,
             program_id,
             70_000_000,
-            &vec![0u8; AnonPoolState::LEN],
+            &vec![0u8; ANON_POOL_STATE_LEN],
             false,
             true,
             false,
@@ -1870,7 +1885,7 @@ mod tests {
             pool_vault_bump,
         )
         .unwrap();
-        let empty_root = AnonPoolState::current_root_from_bytes(pool_buf.data()).unwrap();
+        let empty_root = AnonPoolState::load(pool_buf.data()).unwrap().current_root();
 
         // 3. Deposit leaf 0 via verified `qsag` `SPEND_ATOMIC_1TX` (`Ev80-1TX`, 877 B) co-execution!
         let mut qsag_vault_data = vec![0u8; QSAG_VAULT_BYTES];
@@ -1921,7 +1936,7 @@ mod tests {
             false,
         );
 
-        let hdr = load_anon_pool_header(&pool_buf.view(), &program_id).unwrap();
+        let hdr = crate::processor::load_anon_pool_header(&pool_buf.view(), &program_id).unwrap();
         let vault = load_pool_vault(&pool_vault_buf.view(), &program_id, &pool_id).unwrap();
         crate::processor::verify_qsag_spend_atomic_1tx_ix(
             &hdr,
@@ -1958,7 +1973,7 @@ mod tests {
             vault_rent_min,
         )
         .unwrap();
-        let root_after_0 = AnonPoolState::current_root_from_bytes(pool_buf.data()).unwrap();
+        let root_after_0 = AnonPoolState::load(pool_buf.data()).unwrap().current_root();
         assert_ne!(root_after_0, empty_root);
 
         // Non-adjacent `SPEND_ATOMIC_1TX` (ix 2 trying to reuse ix 0) MUST FAIL CLOSED!
@@ -2286,20 +2301,21 @@ mod tests {
         let w_root = [0xAA; 32];
         let h_root = [0xBB; 32];
         let mut buf = [0u8; 400];
-        let len = pack_dispute58_open_cpi(
-            &mut buf,
-            0,
-            0,
-            &digest,
-            &receipt.worker,
-            &w_root,
-            &h_root,
-            &receipt,
-            5120,
-            128,
-            16_384,
-            Some((3, 17, 42_000, &[0xCC; 64])),
-        )
+        let path = [0xCC; 64];
+        let len = Dispute58OpenCpi {
+            scale_mode: 0,
+            scale_shift_s: 0,
+            receipt_digest: &digest,
+            worker: &receipt.worker,
+            w_mat_root: &w_root,
+            h_mat_root: &h_root,
+            receipt: &receipt,
+            dim_k: 5120,
+            dim_n: 128,
+            case_a_len: 16_384,
+            b_star_opening: Some((3, 17, 42_000, &path)),
+        }
+        .pack(&mut buf)
         .unwrap();
         assert_eq!(len, 292 + 64);
         assert_eq!(buf[0], d58_op::OPEN_FROM_PROGRAM);
@@ -2318,5 +2334,22 @@ mod tests {
         assert_eq!(u32::from_le_bytes(buf[280..284].try_into().unwrap()), 17);
         assert_eq!(u64::from_le_bytes(buf[284..292].try_into().unwrap()), 42_000);
         assert_eq!(&buf[292..356], &[0xCC; 64]);
+        // The deepest `b_star` path the court accepts (`d_b = 28`) fills the buffer exactly.
+        let deep = [0xDD; 28 * 32];
+        let mut max_buf = [0u8; Dispute58OpenCpi::MAX_LEN];
+        let deep_cpi = Dispute58OpenCpi {
+            scale_mode: 0,
+            scale_shift_s: 0,
+            receipt_digest: &digest,
+            worker: &receipt.worker,
+            w_mat_root: &w_root,
+            h_mat_root: &h_root,
+            receipt: &receipt,
+            dim_k: 5120,
+            dim_n: 128,
+            case_a_len: 0,
+            b_star_opening: Some((0, 0, 1, &deep)),
+        };
+        assert_eq!(deep_cpi.pack(&mut max_buf), Some(Dispute58OpenCpi::MAX_LEN));
     }
 }

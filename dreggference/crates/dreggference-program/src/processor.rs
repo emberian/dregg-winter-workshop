@@ -2,11 +2,11 @@
 //! Zero-alloc instruction processor for `dreggference-program` (`20` opcodes: `0..=19`, `0 B` heap).
 
 use dreggference_wire::anon_pool::{
-    decode_qsag_spend_atomic_1tx, AnonPoolHeader, AnonPoolState, DepositAnonPoolLeafArgs,
-    InitAnonPoolArgs, PoolVaultState, ANON_POOL_DEPTH, DEPOSIT_MODE_DIRECT_SIGNER,
-    DEPOSIT_MODE_QSAG_ATOMIC_1TX, QSAG_PROFILE_CAT1_1TX, QSAG_PROFILE_EV80_1TX,
-    QSAG_VAULT_BYTES, QSAG_VAULT_MAGIC, QSAG_VAULT_PROFILE_OFFSET, SEED_ANON_POOL,
-    SEED_ANON_POOL_VAULT,
+    decode_qsag_spend_atomic_1tx, AnonPoolHeader, AnonPoolParams, AnonPoolState,
+    DepositAnonPoolLeafArgs, InitAnonPoolArgs, PoolVaultState, ANON_POOL_DEPTH,
+    ANON_POOL_STATE_LEN, DEPOSIT_MODE_DIRECT_SIGNER, DEPOSIT_MODE_QSAG_ATOMIC_1TX,
+    QSAG_PROFILE_CAT1_1TX, QSAG_PROFILE_EV80_1TX, QSAG_VAULT_BYTES, QSAG_VAULT_MAGIC,
+    QSAG_VAULT_PROFILE_OFFSET, SEED_ANON_POOL, SEED_ANON_POOL_VAULT,
 };
 use dreggference_wire::channel::{
     court_width, expected_manifest_depth, ix as chan, manifest_root_from_path_bytes, ManifestEntry,
@@ -102,7 +102,7 @@ pub(crate) fn require_program_owned(acc: &AccountView, program_id: &Address) -> 
     Ok(())
 }
 
-fn check_bump(
+pub(crate) fn check_bump(
     acc: &AccountView,
     program_id: &Address,
     seeds: &[&[u8]],
@@ -1038,10 +1038,15 @@ pub(crate) fn load_anon_pool_header(
     program_id: &Address,
 ) -> Result<AnonPoolHeader, ProgramError> {
     require_program_owned(account, program_id)?;
-    let hdr = AnonPoolState::header_from_bytes(&account.try_borrow()?)
-        .ok_or(err(DreggError::InvalidAccountData))?;
-    check_bump(account, program_id, &[SEED_ANON_POOL, &hdr.pool_id], hdr.bump)?;
-    Ok(hdr)
+    let data = account.try_borrow()?;
+    let pool = AnonPoolState::load(&*data).ok_or(err(DreggError::InvalidAccountData))?;
+    check_bump(
+        account,
+        program_id,
+        &[SEED_ANON_POOL, pool.pool_id()],
+        pool.bump(),
+    )?;
+    Ok(pool.header())
 }
 
 pub(crate) fn load_pool_vault(
@@ -1077,17 +1082,21 @@ pub(crate) fn init_anon_pool_accounts_in_place(
     pool_bump: u8,
     vault_bump: u8,
 ) -> ProgramResult {
-    AnonPoolState::init_in_place(
-        &mut writable_data(pool_acc)?,
-        args.pool_id,
-        args.payment_mint,
-        args.denomination,
-        args.qsag_vault,
-        args.depth,
-        pool_bump,
-        blake3_pair_onchain,
-    )
-    .map_err(|e| err(DreggError::from(e)))?;
+    {
+        let mut pool_data = writable_data(pool_acc)?;
+        AnonPoolState::init(
+            &mut *pool_data,
+            &AnonPoolParams {
+                pool_id: args.pool_id,
+                payment_mint: args.payment_mint,
+                denomination: args.denomination,
+                qsag_vault: args.qsag_vault,
+                depth: args.depth,
+                bump: pool_bump,
+            },
+        )
+        .map_err(|e| err(DreggError::from(e)))?;
+    }
     let vault = PoolVaultState {
         pool_id: args.pool_id,
         verifier_authority: args.verifier_authority,
@@ -1148,7 +1157,7 @@ fn handle_init_anon_pool(
     create_pda_account(
         &accounts[0],
         &accounts[2],
-        AnonPoolState::LEN,
+        ANON_POOL_STATE_LEN,
         program_id,
         &[
             Seed::from(SEED_ANON_POOL),
@@ -1249,12 +1258,13 @@ pub(crate) fn commit_deposit_anon_pool_leaf(
     if vault_acc.lamports() < min_required {
         return Err(err(DreggError::AnonPoolInsufficientVaultFunds));
     }
-    AnonPoolState::insert_leaf_in_place_with(
-        &mut writable_data(pool_acc)?,
-        id_leaf,
-        blake3_pair_onchain,
-    )
-    .map_err(|e| err(DreggError::from(e)))?;
+    {
+        let mut pool_data = writable_data(pool_acc)?;
+        let mut pool =
+            AnonPoolState::load(&mut *pool_data).ok_or(err(DreggError::InvalidAccountData))?;
+        pool.insert_leaf_with(id_leaf, blake3_pair_onchain)
+            .map_err(|e| err(DreggError::from(e)))?;
+    }
     vault.liability_lamports = new_liability;
     vault.total_deposits = vault
         .total_deposits
