@@ -38,7 +38,9 @@ use dsig_binfield::zk_masks::{MaskBank, MaskLayout, sumcheck_queries};
 use dsig_binfield::zk_sumcheck::{self, Char2Mask, MaskQueries, RoundOracle};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
 use dsig_field::keccak::{DIGEST_BYTES, DIGEST32_BYTES};
+use dsig_field::Field;
 use dsig_field::par;
+use dsig_field::sumcheck::pair_products;
 use dsig_field::rng::XofRng;
 
 use crate::layout::Layout;
@@ -436,8 +438,6 @@ impl<'a> BatchOracle<'a> {
 impl RoundOracle for BatchOracle<'_> {
     fn round_evals(&mut self, degree: usize) -> Vec<BinExt> {
         assert_eq!(degree, 2);
-        let x2 = <BinExt as dsig_field::Field>::domain_node(2);
-        let one_plus_x2 = BinExt::ONE ^ x2;
         let (e0, e1, e2) = match (&self.m, &self.w) {
             (
                 BatchM::SparseBits { data_words, blind_prefix, half_data_pairs },
@@ -465,11 +465,8 @@ impl RoundOracle for BatchOracle<'_> {
                             let s0 = s * (BinExt::ONE ^ *z0);
                             let s1 = s * *z0;
                             let lo_tab = stream.lo_table();
-                            for k in 0..lo_len {
-                                let e = lo_tab[k];
-                                w0[k] ^= s0 * e;
-                                w1[k] ^= s1 * e;
-                            }
+                            BinExt::mul_add_into(s0, lo_tab, &mut w0[..lo_len]);
+                            BinExt::mul_add_into(s1, lo_tab, &mut w1[..lo_len]);
                         }
                         let active = lo_len.min(nonzero_limit - base);
                         for k in 0..active {
@@ -481,14 +478,14 @@ impl RoundOracle for BatchOracle<'_> {
                             if b1 {
                                 a1 += wv1;
                             }
-                            let m2 = match (b0, b1) {
-                                (false, false) => BinExt::ZERO,
-                                (true, false) => one_plus_x2,
-                                (false, true) => x2,
-                                (true, true) => BinExt::ONE,
-                            };
-                            if m2 != BinExt::ZERO {
-                                a2 += m2 * (wv0 + x2 * (wv1 + wv0));
+                            // `m(2) w(2)` with `m(2)` one of the nodes `1 + X`, `X`, `1`.
+                            if b0 || b1 {
+                                let w2 = wv0 + (wv1 + wv0).mul_node(2);
+                                a2 += match (b0, b1) {
+                                    (true, false) => w2.mul_node(3),
+                                    (false, true) => w2.mul_node(2),
+                                    _ => w2,
+                                };
                             }
                         }
                         (a0, a1, a2)
@@ -496,23 +493,14 @@ impl RoundOracle for BatchOracle<'_> {
                     |(x0, x1, x2), (y0, y1, y2)| (x0 + y0, x1 + y1, x2 + y2),
                 )
             }
-            (BatchM::Folded(m), BatchW::Folded(w)) => par::fold_range(
-                w.len() / 2,
-                1 << 12,
-                || (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO),
-                |(mut a0, mut a1, mut a2), j| {
-                    let (m0, m1) = (m[2 * j], m[2 * j + 1]);
-                    if m0 == BinExt::ZERO && m1 == BinExt::ZERO {
-                        return (a0, a1, a2);
-                    }
-                    let (w0, w1) = (w[2 * j], w[2 * j + 1]);
-                    a0 += m0 * w0;
-                    a1 += m1 * w1;
-                    a2 += (m0 + x2 * (m1 + m0)) * (w0 + x2 * (w1 + w0));
-                    (a0, a1, a2)
-                },
-                |(x0, x1, x2), (y0, y1, y2)| (x0 + y0, x1 + y1, x2 + y2),
-            ),
+            (BatchM::Folded(m), BatchW::Folded(w)) => {
+                // `m` is zero past the data and blinding bits; those pairs add nothing.
+                let zero_tail = m.chunks_exact(2).rev().take_while(|p| p[0] == BinExt::ZERO && p[1] == BinExt::ZERO).count();
+                let live = m.len() - 2 * zero_tail;
+                let [c0, c1, c2] = pair_products(&m[..live], &w[..live]);
+                // `sum m(X) w(X) = c0 + X (c0 + c1 + c2) + X^2 c2` (its value at 1 is `c1`).
+                (c0, c1, c0 + (c0 + c1 + c2).mul_node(2) + c2.mul_node(4))
+            }
             _ => unreachable!("m and w transition from round 0 to folded in lockstep"),
         };
         vec![e0, e1, e2]
