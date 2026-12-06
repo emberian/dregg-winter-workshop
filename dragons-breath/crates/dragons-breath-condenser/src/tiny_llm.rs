@@ -1460,7 +1460,11 @@ mod tests {
 
     fn spray_cfg() -> crate::backend::SprayConfig {
         use dragons_breath_core::security::SecurityTier;
-        crate::backend::SprayConfig { tier: SecurityTier::TestFast, loss: 0.25, byzantine: 0.10, ..Default::default() }
+        let mut c = crate::backend::SprayConfig::default();
+        c.tier = SecurityTier::TestFast;
+        c.loss = 0.25;
+        c.byzantine = 0.10;
+        c
     }
 
     #[test]
@@ -1469,7 +1473,7 @@ mod tests {
         let (core, qw) = synthetic_model();
         let prompt = [3u32, 9, 14];
         let mut clear = QuantLinear { weights: &qw, backend: ClearBackend::new(&qw) };
-        let mut sprayed = QuantLinear { weights: &qw, backend: SprayedBackend::new(&qw, spray_cfg()) };
+        let mut sprayed = QuantLinear { weights: &qw, backend: SprayedBackend::new_simulated(&qw, spray_cfg()) };
 
         let mut h_clear = demo_hook(&core);
         let mut h_spray = demo_hook(&core);

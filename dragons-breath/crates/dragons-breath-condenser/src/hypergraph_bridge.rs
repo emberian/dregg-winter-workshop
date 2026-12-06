@@ -14,6 +14,7 @@
 use std::fmt;
 
 use dragons_breath_core::engine::{SprayConfig, SprayEngine};
+use dragons_breath_core::grid::FleetProvider;
 use dragons_breath_core::field::{centered, lift, Mat};
 use dsig_field::fp::P as FP;
 use dsig_field::Fp;
@@ -94,8 +95,14 @@ fn weight_key(rows: u32, cols: u32, m: &[Fp]) -> u64 {
 }
 
 impl HypergraphBridge {
-    pub fn new(cfg: SprayConfig) -> Self {
-        HypergraphBridge { engine: SprayEngine::new(cfg), stats: BridgeStats::default() }
+    /// Run sprayed `MatVec` edges on an external [`FleetProvider`].
+    pub fn with_provider(cfg: SprayConfig, provider: Box<dyn FleetProvider>) -> Self {
+        HypergraphBridge { engine: SprayEngine::with_provider(cfg, provider), stats: BridgeStats::default() }
+    }
+
+    /// Run sprayed `MatVec` edges on an in-process **simulated** fleet (tests/benchmarks only).
+    pub fn new_simulated(cfg: SprayConfig) -> Self {
+        HypergraphBridge { engine: SprayEngine::new_simulated(cfg), stats: BridgeStats::default() }
     }
 
     fn matvec(&mut self, edge: usize, rows: u32, cols: u32, m: &[Fp], xs: &[&Vec<Fp>]) -> Result<Vec<Vec<Fp>>, BridgeError> {
@@ -215,7 +222,11 @@ mod tests {
     fn cfg() -> SprayConfig {
         // 25% stragglers, 10% poisoners; TestFast because the toy matrices are far below any real tier's
         // minimum inner dimension.
-        SprayConfig { tier: SecurityTier::TestFast, loss: 0.25, byzantine: 0.10, ..SprayConfig::default() }
+        let mut c = SprayConfig::default();
+        c.tier = SecurityTier::TestFast;
+        c.loss = 0.25;
+        c.byzantine = 0.10;
+        c
     }
 
     fn fp(v: i64) -> Fp {
@@ -230,8 +241,11 @@ mod tests {
     fn weightless_ramp_runs_graphs_of_any_width() {
         let g = test_circuit("optic_linear").unwrap();
         let xs = batch(4, 4, 13);
-        let cfg = SprayConfig { weightless_ramp: true, loss: 0.25, byzantine: 0.10, ..SprayConfig::default() };
-        let mut br = HypergraphBridge::new(cfg);
+        let mut cfg = SprayConfig::default();
+        cfg.weightless_ramp = true;
+        cfg.loss = 0.25;
+        cfg.byzantine = 0.10;
+        let mut br = HypergraphBridge::new_simulated(cfg);
         let got = br.eval_sprayed(&g, &xs).unwrap();
         let want: Vec<_> = xs.iter().map(|x| g.eval::<Fp>(x).unwrap()).collect();
         assert_eq!(got, want);
@@ -274,7 +288,7 @@ mod tests {
             row[12] = fp((b % 2) as i64); // act in {0,1}
             row.push(fp((b % 8) as i64)); // idx
         }
-        let mut br = HypergraphBridge::new(cfg());
+        let mut br = HypergraphBridge::new_simulated(cfg());
         let got = br.eval_sprayed(&g, &xs).unwrap();
         let want: Vec<Vec<Fp>> = xs.iter().map(|x| g.eval::<Fp>(x).unwrap()).collect();
         assert_eq!(got, want);
@@ -297,7 +311,7 @@ mod tests {
                 }
             }
             let qs = batch(rows, n_out, 3);
-            let mut br = HypergraphBridge::new(cfg());
+            let mut br = HypergraphBridge::new_simulated(cfg());
             let (ys, dxs) = br.vjp_sprayed(&optic, &xs, &qs).unwrap();
             for b in 0..rows {
                 let (y, dx) = optic.vjp::<Fp>(&xs[b], &qs[b]).unwrap();
@@ -313,7 +327,7 @@ mod tests {
     #[test]
     fn full_field_payloads_are_refused_not_wrapped() {
         let big = test_circuits_with_matvec();
-        let mut br = HypergraphBridge::new(cfg());
+        let mut br = HypergraphBridge::new_simulated(cfg());
         let g = &big;
         let xs = batch(3, g.inputs().len(), 11);
         match br.eval_sprayed(g, &xs) {
@@ -335,7 +349,7 @@ mod tests {
     fn pinned_linear_circuit_forward() {
         let g = test_circuit("optic_linear").unwrap();
         let xs = batch(5, 4, 9);
-        let mut br = HypergraphBridge::new(cfg());
+        let mut br = HypergraphBridge::new_simulated(cfg());
         let got = br.eval_sprayed(&g, &xs).unwrap();
         let want: Vec<_> = xs.iter().map(|x| g.eval::<Fp>(x).unwrap()).collect();
         assert_eq!(got, want);
