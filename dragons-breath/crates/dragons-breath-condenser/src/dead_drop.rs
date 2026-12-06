@@ -1,40 +1,44 @@
-//! Dead drop: a content-addressed epoch board with private pickup.
+//! Dead drop: content-addressed immutable epoch boards with private pickup.
 //!
-//! The condenser posts each result into a fixed-size slot of the current epoch's [`Board`] and hands the
-//! owner a [`Receipt`] (epoch, slot, content address) over its private channel. The owner later fetches
-//! that slot without telling the board's servers which slot it wants, using one of two private
-//! information retrieval (PIR) schemes over the same board:
+//! The condenser posts each result into a fixed-size slot of the active epoch's [`Board`] and hands
+//! the owner a [`Receipt`] (epoch, slot, content address) over its private channel. On epoch
+//! rollover ([`EpochBoardManager::rollover`]), epoch `E - 1` freezes into an immutable
+//! [`FrozenEpochBoard`] for PIR pickup while open epoch `E` accepts new `/post`s without ever
+//! invalidating or rebuilding hints or causing `409 Conflict` races.
 //!
-//! * **Two-server XOR PIR** ([`xor_query`], [`xor_answer`], [`xor_reconstruct`]). The client sends a uniform
-//!   bit-vector `q0` to one server and `q0 xor e_i` to the other; each returns the XOR of the selected
-//!   slots, and the XOR of the two answers is slot `i`. Each server's query is *exactly uniform*, so it
-//!   learns 0 bits about `i`, information-theoretically, **provided the two servers do not collude**.
-//!   Cost: `n_slots / 8` bytes up, `slot_bytes` back, per server.
-//! * **Single-server LWE PIR** ([`LwePirServer`], [`LwePirClient`]), in the SimplePIR style over the
-//!   power-of-two modulus `q = 2^32` (native `u32` wrapping arithmetic) with plaintext modulus `p = 2^8`
-//!   (one board byte per matrix entry). The board is the `slot_bytes x n_slots` byte matrix `D`, one slot
-//!   per column. A public matrix `A` (`n_slots x lwe_dim`) is expanded from a public seed. For each epoch the
-//!   server publishes the hint `H = D A` (`slot_bytes x lwe_dim`). To fetch slot `c` the client sends
-//!   `qu = A s + e + Delta u_c` with `Delta = q / p = 2^24`, a fresh secret `s` and small noise `e`
-//!   (centered binomial, standard deviation about 6.3). The server returns `ans = D qu`, and the client
-//!   computes `ans - H s = D e + Delta D[:, c]` and rounds each entry to the nearest multiple of `Delta`.
-//!   Correctness needs `|D e| < Delta / 2`; with `n_slots <= 2^20` that is more than 8 standard
-//!   deviations for any byte contents, and the parameters are checked on construction. Each coordinate
-//!   of `qu` is individually uniform; its joint distribution is indistinguishable from uniform under
-//!   the decisional LWE assumption with the parameters `lwe_dim = 1024`, `q = 2^32`, noise s.d. 6.3,
-//!   which are the published SimplePIR setting (this module did not re-run a lattice estimator). Under that
-//!   assumption a single server learns 0 bits about `c`. Cost: `4 * n_slots` bytes up, `4 * slot_bytes`
-//!   back, and a per-epoch hint of `4 * slot_bytes * lwe_dim` bytes.
+//! Supported PIR schemes over the same board:
 //!
-//! Neither scheme authenticates the servers: a lying server can corrupt the answer but cannot make a
-//! corrupted slot pass [`open_slot`], which recomputes the content address from the retrieved bytes and
-//! compares it with the address in the receipt.
-//!
-//! Randomness comes from an [`Xof`] supplied by the caller; [`os_rng`] seeds one from the operating system.
+//! * **Two-server AES-NI BGI16 DPF-XOR PIR** ([`DpfKey`], [`dpf_gen`], [`dpf_eval_all`],
+//!   [`dpf_answer`], [`dpf_answer_u64_batch`], [`pickup_dpf`]). Default for both `4 KiB` async token
+//!   boards (`256 B` upload at `M = 16,384`, `0 B` client hint) and sharded `M = 64` (`4.03 GiB`)
+//!   hibernated agent snapshot buckets ([`ShardedBoard`]). Multi-query cohort pickups scan board
+//!   DRAM once using L2-cache-tiled `8 KiB` stripes ([`DPF_L2_TILE_WORDS`]).
+//! * **Two-server raw XOR PIR** ([`xor_query`], [`xor_answer`], [`xor_reconstruct`], [`pickup_xor`]).
+//!   Information-theoretically uniform queries, word-vectorized XOR scan.
+//! * **Single-server `StreamReinsPIRe-PIR`** ([`StreamReinsPirePirServer`],
+//!   [`StreamReinsPirePirClient`], [`pickup_stream_rlwe`]). Reuses `dark-pouw::stream_reinspire`'s
+//!   58-bit Delta-aligned Proth prime [`dark_pouw::stream_reinspire::Q_STREAM`], `KskUpload`,
+//!   `StreamQuery`, `StreamMaskPublic`, and two-mask Horner packing over `u16` board columns —
+//!   delivering a `29.0 KiB` `(A_1, A_2)` epoch hint on `4 KiB` boards (`>550×` smaller than
+//!   SimplePIR's `16 MiB` hint!).
+//! * **Single-server Zero-Hint Packed-RLWE PIR** ([`PackedRlwePirServer`],
+//!   [`PackedRlwePirClient`], [`pickup_packed_rlwe`]). Native negacyclic NTT mod `Q_STREAM` with
+//!   `p = 2^16` (`1` polynomial per `4 KiB` slot) and **`0 B` client hint**.
+//! * **Legacy single-server LWE SimplePIR** ([`LwePirServer`], [`LwePirClient`]). Retained strictly
+//!   for tiny boards (`slot_bytes < 1024`, e.g. `17 B` biometric matches); refused for
+//!   `slot_bytes >= 1024` where SimplePIR's `4,096 * slot_bytes` hint blows up to `>= 4–16 MiB`.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use aes::cipher::{BlockEncrypt, KeyInit};
+use aes::{Aes128, Block};
 use crate::program::{IMat, Op, Outsourcer, ProgramError, TensorProgram, WeightRef, ONE};
 use dragons_breath_core::field::Xof;
 use sha2::{Digest, Sha256};
+
+#[cfg(not(target_arch = "wasm32"))]
+use rayon::prelude::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeadDropError {
@@ -69,7 +73,7 @@ pub fn os_rng() -> Xof {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The board
+// The board & immutable epoch rollover manager
 // ---------------------------------------------------------------------------------------------
 
 /// Slot header: 32-byte content address, then the payload length as `u32` little endian.
@@ -151,6 +155,9 @@ impl Board {
     pub fn slot(&self, i: usize) -> &[u8] {
         &self.data[i * self.slot_bytes..(i + 1) * self.slot_bytes]
     }
+    pub fn raw_bytes(&self) -> &[u8] {
+        &self.data
+    }
     /// Publish `payload` into the next free slot.
     pub fn post(&mut self, payload: &[u8]) -> Result<Receipt, DeadDropError> {
         if payload.len() > self.max_payload() {
@@ -178,6 +185,22 @@ impl Board {
         h.update(&self.data);
         h.finalize().into()
     }
+    /// Pack every slot into aligned little-endian `u64` words (`n_slots * ceil(slot_bytes / 8)`)
+    /// for vectorized AVX2 / L2-cache-tiled DPF-XOR scans.
+    pub fn pack_u64_words(&self) -> (Vec<u64>, usize) {
+        let slot_words = self.slot_bytes.div_ceil(8);
+        let mut out = vec![0u64; self.n_slots * slot_words];
+        for i in 0..self.n_slots {
+            let src = self.slot(i);
+            let dst = &mut out[i * slot_words..(i + 1) * slot_words];
+            for (w, chunk) in src.chunks(8).enumerate() {
+                let mut tmp = [0u8; 8];
+                tmp[..chunk.len()].copy_from_slice(chunk);
+                dst[w] = u64::from_le_bytes(tmp);
+            }
+        }
+        (out, slot_words)
+    }
 }
 
 /// Check a retrieved raw slot against the receipt and return its payload.
@@ -193,8 +216,134 @@ pub fn open_slot(raw: &[u8], receipt: &Receipt) -> Result<Vec<u8>, DeadDropError
     Ok(payload.to_vec())
 }
 
+/// An immutable frozen epoch board snapshot with precomputed digest and `u64`-aligned DRAM layout.
+/// Once frozen, its contents never change, eliminating per-post hint rebuild stalls and `409 Conflict`
+/// pickup races while the next epoch accepts new `/post`s.
+#[derive(Clone, Debug)]
+pub struct FrozenEpochBoard {
+    board: Board,
+    digest: [u8; 32],
+    board_u64: Vec<u64>,
+    slot_words: usize,
+}
+
+impl FrozenEpochBoard {
+    pub fn freeze(board: Board) -> Self {
+        let digest = board.digest();
+        let (board_u64, slot_words) = board.pack_u64_words();
+        Self { board, digest, board_u64, slot_words }
+    }
+
+    pub fn board(&self) -> &Board {
+        &self.board
+    }
+    pub fn epoch(&self) -> u64 {
+        self.board.epoch()
+    }
+    pub fn n_slots(&self) -> usize {
+        self.board.n_slots()
+    }
+    pub fn slot_bytes(&self) -> usize {
+        self.board.slot_bytes()
+    }
+    pub fn filled(&self) -> usize {
+        self.board.filled()
+    }
+    pub fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+    pub fn board_u64(&self) -> &[u64] {
+        &self.board_u64
+    }
+    pub fn slot_words(&self) -> usize {
+        self.slot_words
+    }
+
+    /// Answer a single BGI16 DPF-XOR query directly from this immutable `u64`-aligned snapshot.
+    pub fn dpf_answer(&self, key: &DpfKey) -> Result<Vec<u8>, DeadDropError> {
+        let mut res = self.dpf_answer_batch(std::slice::from_ref(key))?;
+        Ok(res.pop().expect("single DPF result"))
+    }
+
+    /// Answer a cohort batch of `Q` simultaneous BGI16 DPF-XOR queries in a single L2-cache-tiled
+    /// (`8 KiB` stripe) pass over this immutable snapshot.
+    pub fn dpf_answer_batch(&self, keys: &[DpfKey]) -> Result<Vec<Vec<u8>>, DeadDropError> {
+        dpf_answer_u64_batch(
+            &self.board_u64,
+            self.board.n_slots(),
+            self.board.slot_bytes(),
+            self.slot_words,
+            keys,
+        )
+    }
+}
+
+/// Manages an active writable epoch `E` alongside immutable frozen epochs `E - 1, E - 2, ...`
+/// ready for concurrent lock-free PIR pickup.
+#[derive(Clone, Debug)]
+pub struct EpochBoardManager {
+    active: Board,
+    frozen: BTreeMap<u64, Arc<FrozenEpochBoard>>,
+    max_retained: usize,
+}
+
+impl EpochBoardManager {
+    pub const DEFAULT_RETAINED_EPOCHS: usize = 4;
+
+    pub fn new(initial_board: Board) -> Self {
+        Self::with_retention(initial_board, Self::DEFAULT_RETAINED_EPOCHS)
+    }
+
+    pub fn with_retention(initial_board: Board, max_retained: usize) -> Self {
+        Self {
+            active: initial_board,
+            frozen: BTreeMap::new(),
+            max_retained: max_retained.max(1),
+        }
+    }
+
+    pub fn active(&self) -> &Board {
+        &self.active
+    }
+
+    /// Post `payload` into the currently open epoch `E`. Never mutates or invalidates any frozen
+    /// epoch (`E - 1`, etc.).
+    pub fn post(&mut self, payload: &[u8]) -> Result<Receipt, DeadDropError> {
+        self.active.post(payload)
+    }
+
+    /// Atomically freeze the active epoch `E` into an immutable [`FrozenEpochBoard`] for PIR
+    /// pickup, and open an empty fresh board for epoch `E + 1`.
+    pub fn rollover(&mut self) -> Result<Arc<FrozenEpochBoard>, DeadDropError> {
+        let next_epoch = self.active.epoch().checked_add(1).ok_or(DeadDropError::BadParams("epoch overflow"))?;
+        let next_board = Board::new(next_epoch, self.active.n_slots(), self.active.slot_bytes())?;
+        let prev_board = std::mem::replace(&mut self.active, next_board);
+        let frozen_epoch = prev_board.epoch();
+        let frozen = Arc::new(FrozenEpochBoard::freeze(prev_board));
+        self.frozen.insert(frozen_epoch, frozen.clone());
+        while self.frozen.len() > self.max_retained {
+            if let Some(&oldest) = self.frozen.keys().next() {
+                self.frozen.remove(&oldest);
+            }
+        }
+        Ok(frozen)
+    }
+
+    pub fn frozen_epoch(&self, epoch: u64) -> Option<Arc<FrozenEpochBoard>> {
+        self.frozen.get(&epoch).cloned()
+    }
+
+    pub fn latest_frozen(&self) -> Option<Arc<FrozenEpochBoard>> {
+        self.frozen.values().next_back().cloned()
+    }
+
+    pub fn frozen_epochs(&self) -> Vec<Arc<FrozenEpochBoard>> {
+        self.frozen.values().cloned().collect()
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
-// Two-server XOR PIR
+// Two-server XOR PIR (word-vectorized)
 // ---------------------------------------------------------------------------------------------
 
 /// A bit-vector selecting slots, `ceil(n_slots / 8)` bytes, bit `i` of byte `i / 8` at `1 << (i % 8)`.
@@ -213,6 +362,20 @@ pub fn xor_query(n_slots: usize, index: usize, rng: &mut Xof) -> Result<[XorQuer
     Ok([XorQuery(q0), XorQuery(q1)])
 }
 
+#[inline]
+fn xor_bytes_fast(acc: &mut [u8], src: &[u8]) {
+    let mut a_chunks = acc.chunks_exact_mut(8);
+    let mut s_chunks = src.chunks_exact(8);
+    for (ac, sc) in (&mut a_chunks).zip(&mut s_chunks) {
+        let av = u64::from_ne_bytes(ac.try_into().unwrap());
+        let sv = u64::from_ne_bytes(sc.try_into().unwrap());
+        ac.copy_from_slice(&(av ^ sv).to_ne_bytes());
+    }
+    for (a, &b) in a_chunks.into_remainder().iter_mut().zip(s_chunks.remainder()) {
+        *a ^= b;
+    }
+}
+
 /// A server's answer: the XOR of the slots selected by `q`. Bits at positions `>= n_slots` are ignored.
 pub fn xor_answer(board: &Board, q: &XorQuery) -> Result<Vec<u8>, DeadDropError> {
     let want = board.n_slots.div_ceil(8);
@@ -222,16 +385,16 @@ pub fn xor_answer(board: &Board, q: &XorQuery) -> Result<Vec<u8>, DeadDropError>
     let mut acc = vec![0u8; board.slot_bytes];
     for i in 0..board.n_slots {
         if q.0[i / 8] >> (i % 8) & 1 == 1 {
-            for (a, b) in acc.iter_mut().zip(board.slot(i)) {
-                *a ^= b;
-            }
+            xor_bytes_fast(&mut acc, board.slot(i));
         }
     }
     Ok(acc)
 }
 
 pub fn xor_reconstruct(a0: &[u8], a1: &[u8]) -> Vec<u8> {
-    a0.iter().zip(a1).map(|(x, y)| x ^ y).collect()
+    let mut out = a0.to_vec();
+    xor_bytes_fast(&mut out, a1);
+    out
 }
 
 /// Fetch and verify the slot named by `receipt` from two replicas of the board.
@@ -242,7 +405,1680 @@ pub fn pickup_xor(boards: [&Board; 2], receipt: &Receipt, rng: &mut Xof) -> Resu
 }
 
 // ---------------------------------------------------------------------------------------------
-// Single-server LWE PIR over Z_{2^32}
+// Two-server AES-NI / Fast-PRG BGI16 DPF-XOR PIR + L2-Cache-Tiled Cohort Batching
+// ---------------------------------------------------------------------------------------------
+
+/// Maximum supported BGI16 DPF tree depth (`2^24 = 16,777,216` slots).
+pub const DPF_MAX_DEPTH: usize = 24;
+/// L2-cache stripe width in `u64` words (`1024 * 8 B = 8 KiB` per query, so `Q = 32` simultaneous
+/// queries fit in `256 KiB` inside a `512 KiB` per-core L2 cache).
+pub const DPF_L2_TILE_WORDS: usize = 1024;
+/// Recommended sharded bucket slot count (`M = 64` -> `4.03 GiB` RAM per `63 MiB` snapshot bucket,
+/// matching a `B = 64` Conveyor Cohort anonymity set).
+pub const SNAPSHOT_BUCKET_SLOTS: usize = 64;
+
+struct DpfPrg {
+    aes_l: Aes128,
+    aes_r: Aes128,
+}
+
+impl DpfPrg {
+    #[inline]
+    fn new() -> Self {
+        // Fixed public correlation-robust AES-128 keys for the Davies-Meyer GGM PRG.
+        const KL: [u8; 16] = [
+            0x44, 0x52, 0x47, 0x44, 0x50, 0x46, 0x31, 0x4c, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+        ];
+        const KR: [u8; 16] = [
+            0x44, 0x52, 0x47, 0x44, 0x50, 0x46, 0x31, 0x52, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x11,
+        ];
+        Self {
+            aes_l: Aes128::new((&KL).into()),
+            aes_r: Aes128::new((&KR).into()),
+        }
+    }
+
+    /// Davies-Meyer AES-128 PRG: maps 127-bit seed -> `(sL, tL, sR, tR)`.
+    #[inline(always)]
+    fn expand(&self, seed: [u8; 16]) -> ([u8; 16], u8, [u8; 16], u8) {
+        let mut base = seed;
+        base[0] &= 0xfe;
+        let mut bl = Block::from(base);
+        let mut br = Block::from(base);
+        self.aes_l.encrypt_block(&mut bl);
+        self.aes_r.encrypt_block(&mut br);
+        let mut sl = [0u8; 16];
+        let mut sr = [0u8; 16];
+        for i in 0..16 {
+            sl[i] = bl[i] ^ base[i];
+            sr[i] = br[i] ^ base[i];
+        }
+        let tl = sl[0] & 1;
+        let tr = sr[0] & 1;
+        sl[0] &= 0xfe;
+        sr[0] &= 0xfe;
+        (sl, tl, sr, tr)
+    }
+}
+
+#[inline(always)]
+fn xor16(a: &[u8; 16], b: &[u8; 16]) -> [u8; 16] {
+    let mut o = [0u8; 16];
+    for i in 0..16 {
+        o[i] = a[i] ^ b[i];
+    }
+    o
+}
+
+/// One GGM level correction word of a BGI16 Distributed Point Function (`17 B` packed on the wire).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DpfCw {
+    pub scw: [u8; 16],
+    pub tcw_l: u8,
+    pub tcw_r: u8,
+}
+
+/// Compressed 2-party BGI16 DPF key (`18 + 17 * depth` wire bytes: `120 B` at `M = 64`, `188 B` at
+/// `M = 1,024`, `256 B` at `M = 16,384`, `0 B` client hint!).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DpfKey {
+    pub party: u8,
+    pub depth: usize,
+    pub root_seed: [u8; 16],
+    pub root_t: u8,
+    pub cws: Vec<DpfCw>,
+    pub final_cw: u8,
+}
+
+impl DpfKey {
+    /// Exact compact wire byte length: `18 + 17 * depth`.
+    pub fn wire_bytes(&self) -> usize {
+        18 + self.cws.len() * 17
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.wire_bytes());
+        out.push(self.depth as u8);
+        let flags = (self.party & 1) | ((self.root_t & 1) << 1) | ((self.final_cw & 1) << 2);
+        out.push(flags);
+        out.extend_from_slice(&self.root_seed);
+        for cw in &self.cws {
+            out.extend_from_slice(&cw.scw);
+            out.push((cw.tcw_l & 1) | ((cw.tcw_r & 1) << 1));
+        }
+        out
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Result<Self, DeadDropError> {
+        if b.len() < 18 {
+            return Err(DeadDropError::QueryLength { have: b.len(), want: 18 });
+        }
+        let depth = b[0] as usize;
+        if depth == 0 || depth > DPF_MAX_DEPTH {
+            return Err(DeadDropError::BadParams("DPF depth must be in 1..=24"));
+        }
+        let want = 18 + depth * 17;
+        if b.len() != want {
+            return Err(DeadDropError::QueryLength { have: b.len(), want });
+        }
+        let flags = b[1];
+        if (flags & !0x07) != 0 {
+            return Err(DeadDropError::BadParams("non-zero reserved DPF flag bits"));
+        }
+        let party = flags & 1;
+        let root_t = (flags >> 1) & 1;
+        let final_cw = (flags >> 2) & 1;
+        let root_seed: [u8; 16] = b[2..18].try_into().unwrap();
+        if (root_seed[0] & 1) != 0 {
+            return Err(DeadDropError::BadParams("non-canonical DPF root_seed LSB"));
+        }
+        let mut cws = Vec::with_capacity(depth);
+        for level in 0..depth {
+            let off = 18 + level * 17;
+            let scw: [u8; 16] = b[off..off + 16].try_into().unwrap();
+            let tcw = b[off + 16];
+            if (scw[0] & 1) != 0 || (tcw & !0x03) != 0 {
+                return Err(DeadDropError::BadParams("non-canonical DPF correction word"));
+            }
+            cws.push(DpfCw {
+                scw,
+                tcw_l: tcw & 1,
+                tcw_r: (tcw >> 1) & 1,
+            });
+        }
+        Ok(Self {
+            party,
+            depth,
+            root_seed,
+            root_t,
+            cws,
+            final_cw,
+        })
+    }
+}
+
+/// Smallest BGI16 DPF tree depth `>= 1` covering `n_slots`.
+pub fn dpf_depth_for(n_slots: usize) -> Result<usize, DeadDropError> {
+    if n_slots == 0 || n_slots > (1usize << DPF_MAX_DEPTH) {
+        return Err(DeadDropError::BadParams("n_slots must be in 1..=2^24 for DPF PIR"));
+    }
+    let d = n_slots.next_power_of_two().trailing_zeros().max(1) as usize;
+    Ok(d)
+}
+
+/// Generate a pair of 2-server BGI16 DPF keys `[k0, k1]` for point function `f_{index, 1}` over
+/// `[0, n_slots)`. Each key alone is computationally indistinguishable from random under AES-128.
+pub fn dpf_gen(n_slots: usize, index: usize, rng: &mut Xof) -> Result<[DpfKey; 2], DeadDropError> {
+    let depth = dpf_depth_for(n_slots)?;
+    if index >= n_slots {
+        return Err(DeadDropError::IndexOutOfRange { index, n_slots });
+    }
+    let prg = DpfPrg::new();
+    let mut s0 = [0u8; 16];
+    let mut s1 = [0u8; 16];
+    rng.bytes(&mut s0);
+    rng.bytes(&mut s1);
+    s0[0] &= 0xfe;
+    s1[0] &= 0xfe;
+    let (root_s0, root_s1) = (s0, s1);
+    let mut t0 = 0u8;
+    let mut t1 = 1u8;
+
+    let mut cws = Vec::with_capacity(depth);
+    for level in 0..depth {
+        let bit = ((index >> (depth - 1 - level)) & 1) as u8;
+        let (s0_l, t0_l, s0_r, t0_r) = prg.expand(s0);
+        let (s1_l, t1_l, s1_r, t1_r) = prg.expand(s1);
+
+        let (s0_keep, s0_lose) = if bit == 0 { (s0_l, s0_r) } else { (s0_r, s0_l) };
+        let (s1_keep, s1_lose) = if bit == 0 { (s1_l, s1_r) } else { (s1_r, s1_l) };
+
+        let scw = xor16(&s0_lose, &s1_lose);
+        let tcw_l = t0_l ^ t1_l ^ bit ^ 1;
+        let tcw_r = t0_r ^ t1_r ^ bit;
+        cws.push(DpfCw { scw, tcw_l, tcw_r });
+
+        let (t0_keep, t1_keep, tcw_keep) = if bit == 0 {
+            (t0_l, t1_l, tcw_l)
+        } else {
+            (t0_r, t1_r, tcw_r)
+        };
+        s0 = if t0 == 1 { xor16(&s0_keep, &scw) } else { s0_keep };
+        s1 = if t1 == 1 { xor16(&s1_keep, &scw) } else { s1_keep };
+        t0 = t0_keep ^ (t0 & tcw_keep);
+        t1 = t1_keep ^ (t1 & tcw_keep);
+    }
+    let final_cw = 1 ^ (s0[1] & 1) ^ (s1[1] & 1);
+    Ok([
+        DpfKey {
+            party: 0,
+            depth,
+            root_seed: root_s0,
+            root_t: 0,
+            cws: cws.clone(),
+            final_cw,
+        },
+        DpfKey {
+            party: 1,
+            depth,
+            root_seed: root_s1,
+            root_t: 1,
+            cws,
+            final_cw,
+        },
+    ])
+}
+
+/// Full-domain BGI16 DPF evaluation returning `2^depth` secret-shared selection bits packed LSB-first.
+pub fn dpf_eval_all(key: &DpfKey) -> Vec<u8> {
+    let prg = DpfPrg::new();
+    let n = 1usize << key.depth;
+    let mut cur: Vec<([u8; 16], u8)> = Vec::with_capacity(n);
+    let mut next: Vec<([u8; 16], u8)> = Vec::with_capacity(n);
+    cur.push((key.root_seed, key.root_t));
+
+    for cw in &key.cws {
+        next.clear();
+        for &(s, t) in &cur {
+            let (mut sl, mut tl, mut sr, mut tr) = prg.expand(s);
+            if t == 1 {
+                sl = xor16(&sl, &cw.scw);
+                tl ^= cw.tcw_l;
+                sr = xor16(&sr, &cw.scw);
+                tr ^= cw.tcw_r;
+            }
+            next.push((sl, tl));
+            next.push((sr, tr));
+        }
+        std::mem::swap(&mut cur, &mut next);
+    }
+
+    let mut bits = vec![0u8; n.div_ceil(8)];
+    for (i, &(s, t)) in cur.iter().enumerate() {
+        let b = (s[1] & 1) ^ (t & key.final_cw);
+        if b == 1 {
+            bits[i / 8] |= 1 << (i % 8);
+        }
+    }
+    bits
+}
+
+#[inline(always)]
+fn xor_u64_slice(dst: &mut [u64], src: &[u64]) {
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d ^= s;
+    }
+}
+
+/// L2-cache-tiled (`8 KiB` stripe = `1024` `u64` words) batched multi-query BGI16 DPF-XOR scan.
+/// Reads `board_u64` once across all `Q = keys.len()` simultaneous cohort queries while keeping
+/// each tile's `Q * 8 KiB` accumulators hot inside L2 cache.
+pub fn dpf_answer_u64_batch(
+    board_u64: &[u64],
+    n_slots: usize,
+    slot_bytes: usize,
+    slot_words: usize,
+    keys: &[DpfKey],
+) -> Result<Vec<Vec<u8>>, DeadDropError> {
+    let want_depth = dpf_depth_for(n_slots)?;
+    if board_u64.len() != n_slots * slot_words || slot_words != slot_bytes.div_ceil(8) {
+        return Err(DeadDropError::BadParams("board_u64 shape mismatch"));
+    }
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    for k in keys {
+        if k.depth != want_depth || k.cws.len() != want_depth {
+            return Err(DeadDropError::BadParams("DPF key depth does not match board n_slots"));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let qbits: Vec<Vec<u8>> = keys.par_iter().map(dpf_eval_all).collect();
+    #[cfg(target_arch = "wasm32")]
+    let qbits: Vec<Vec<u8>> = keys.iter().map(dpf_eval_all).collect();
+
+    let q_count = qbits.len();
+    let tile_words = DPF_L2_TILE_WORDS;
+    let n_tiles = slot_words.div_ceil(tile_words);
+
+    let compute_tile = |tile: usize| -> Vec<Vec<u64>> {
+        let w0 = tile * tile_words;
+        let w1 = (w0 + tile_words).min(slot_words);
+        let wlen = w1 - w0;
+        let mut accs = vec![vec![0u64; wlen]; q_count];
+        for i in 0..n_slots {
+            let src = &board_u64[i * slot_words + w0..i * slot_words + w1];
+            let byte_idx = i / 8;
+            let bit_mask = 1u8 << (i % 8);
+            for (qi, qb) in qbits.iter().enumerate() {
+                if (qb[byte_idx] & bit_mask) != 0 {
+                    xor_u64_slice(&mut accs[qi], src);
+                }
+            }
+        }
+        accs
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let tile_outs: Vec<Vec<Vec<u64>>> = (0..n_tiles).into_par_iter().map(compute_tile).collect();
+    #[cfg(target_arch = "wasm32")]
+    let tile_outs: Vec<Vec<Vec<u64>>> = (0..n_tiles).map(compute_tile).collect();
+
+    let mut outputs = vec![vec![0u8; slot_bytes]; q_count];
+    for (tile, locals) in tile_outs.into_iter().enumerate() {
+        let w0 = tile * tile_words;
+        for (qi, words) in locals.into_iter().enumerate() {
+            let out = &mut outputs[qi];
+            for (offset, word) in words.into_iter().enumerate() {
+                let byte_off = (w0 + offset) * 8;
+                if byte_off >= slot_bytes {
+                    break;
+                }
+                let take = (slot_bytes - byte_off).min(8);
+                out[byte_off..byte_off + take].copy_from_slice(&word.to_le_bytes()[..take]);
+            }
+        }
+    }
+    Ok(outputs)
+}
+
+/// Answer one BGI16 DPF-XOR query over `board`. For hot servers, prefer [`FrozenEpochBoard::dpf_answer`]
+/// or [`FrozenEpochBoard::dpf_answer_batch`] which reuse pre-aligned `u64` words.
+pub fn dpf_answer(board: &Board, key: &DpfKey) -> Result<Vec<u8>, DeadDropError> {
+    let (board_u64, slot_words) = board.pack_u64_words();
+    let mut out = dpf_answer_u64_batch(
+        &board_u64,
+        board.n_slots(),
+        board.slot_bytes(),
+        slot_words,
+        std::slice::from_ref(key),
+    )?;
+    Ok(out.pop().expect("single answer"))
+}
+
+/// Answer a cohort batch of BGI16 DPF-XOR queries over `board`.
+pub fn dpf_answer_batch(board: &Board, keys: &[DpfKey]) -> Result<Vec<Vec<u8>>, DeadDropError> {
+    let (board_u64, slot_words) = board.pack_u64_words();
+    dpf_answer_u64_batch(&board_u64, board.n_slots(), board.slot_bytes(), slot_words, keys)
+}
+
+/// Fetch and verify the slot named by `receipt` from two non-colluding board replicas via BGI16 DPF-XOR.
+pub fn pickup_dpf(boards: [&Board; 2], receipt: &Receipt, rng: &mut Xof) -> Result<Vec<u8>, DeadDropError> {
+    if boards[0].n_slots != boards[1].n_slots || boards[0].slot_bytes != boards[1].slot_bytes {
+        return Err(DeadDropError::BadParams("replica board shapes differ"));
+    }
+    let [k0, k1] = dpf_gen(boards[0].n_slots, receipt.slot, rng)?;
+    let a0 = dpf_answer(boards[0], &k0)?;
+    let a1 = dpf_answer(boards[1], &k1)?;
+    open_slot(&xor_reconstruct(&a0, &a1), receipt)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sharded M = 64 Bucket Support (e.g., 63 MiB Hibernated Agent State Snapshots)
+// ---------------------------------------------------------------------------------------------
+
+/// Receipt for a sharded dead-drop board (`bucket_id: u32 || Receipt(48 B)` = `52 B`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShardedReceipt {
+    pub bucket_id: u32,
+    pub receipt: Receipt,
+}
+
+impl ShardedReceipt {
+    pub const BYTES: usize = 4 + Receipt::BYTES;
+
+    pub fn to_bytes(&self) -> [u8; Self::BYTES] {
+        let mut out = [0u8; Self::BYTES];
+        out[..4].copy_from_slice(&self.bucket_id.to_le_bytes());
+        out[4..].copy_from_slice(&self.receipt.to_bytes());
+        out
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        if b.len() != Self::BYTES {
+            return None;
+        }
+        Some(Self {
+            bucket_id: u32::from_le_bytes(b[..4].try_into().ok()?),
+            receipt: Receipt::from_bytes(&b[4..])?,
+        })
+    }
+}
+
+/// Sharded dead-drop board partitioned into `n_buckets` independent [`EpochBoardManager`]s of
+/// `bucket_slots` (default [`SNAPSHOT_BUCKET_SLOTS`] = `64`) slots each.
+///
+/// For `63 MiB` hibernated agent state snapshots, each `M = 64` bucket is `4.03 GiB` — matching a
+/// `B = 64` Conveyor Cohort anonymity set (`6 bits` inside the bucket, `0` cross-bucket leak when
+/// the cohort shares one bucket) with `120 B` DPF upload and L2-tiled cohort batch scans.
+#[derive(Clone, Debug)]
+pub struct ShardedBoard {
+    buckets: Vec<EpochBoardManager>,
+    bucket_slots: usize,
+    slot_bytes: usize,
+}
+
+impl ShardedBoard {
+    pub fn new(
+        epoch: u64,
+        n_buckets: usize,
+        bucket_slots: usize,
+        slot_bytes: usize,
+    ) -> Result<Self, DeadDropError> {
+        if n_buckets == 0 {
+            return Err(DeadDropError::BadParams("sharded board needs at least one bucket"));
+        }
+        let mut buckets = Vec::with_capacity(n_buckets);
+        for _ in 0..n_buckets {
+            buckets.push(EpochBoardManager::new(Board::new(epoch, bucket_slots, slot_bytes)?));
+        }
+        Ok(Self {
+            buckets,
+            bucket_slots,
+            slot_bytes,
+        })
+    }
+
+    /// Construct a sharded snapshot board with the recommended `M = 64` slots per bucket.
+    pub fn new_snapshot_buckets(
+        epoch: u64,
+        n_buckets: usize,
+        slot_bytes: usize,
+    ) -> Result<Self, DeadDropError> {
+        Self::new(epoch, n_buckets, SNAPSHOT_BUCKET_SLOTS, slot_bytes)
+    }
+
+    pub fn n_buckets(&self) -> usize {
+        self.buckets.len()
+    }
+    pub fn bucket_slots(&self) -> usize {
+        self.bucket_slots
+    }
+    pub fn slot_bytes(&self) -> usize {
+        self.slot_bytes
+    }
+
+    pub fn post_to_bucket(&mut self, bucket_id: u32, payload: &[u8]) -> Result<ShardedReceipt, DeadDropError> {
+        let n_buckets = self.buckets.len();
+        let mgr = self
+            .buckets
+            .get_mut(bucket_id as usize)
+            .ok_or(DeadDropError::IndexOutOfRange {
+                index: bucket_id as usize,
+                n_slots: n_buckets,
+            })?;
+        let receipt = mgr.post(payload)?;
+        Ok(ShardedReceipt { bucket_id, receipt })
+    }
+
+    /// Roll over every bucket atomically into immutable frozen snapshots for the closing epoch.
+    pub fn rollover_all(&mut self) -> Result<Vec<Arc<FrozenEpochBoard>>, DeadDropError> {
+        self.buckets.iter_mut().map(EpochBoardManager::rollover).collect()
+    }
+
+    pub fn frozen_bucket(&self, bucket_id: u32, epoch: u64) -> Option<Arc<FrozenEpochBoard>> {
+        self.buckets.get(bucket_id as usize)?.frozen_epoch(epoch)
+    }
+
+    /// Answer a batch of BGI16 DPF-XOR queries targeting frozen `epoch` of `bucket_id`.
+    pub fn dpf_answer_frozen_batch(
+        &self,
+        bucket_id: u32,
+        epoch: u64,
+        keys: &[DpfKey],
+    ) -> Result<Vec<Vec<u8>>, DeadDropError> {
+        let frozen = self
+            .frozen_bucket(bucket_id, epoch)
+            .ok_or(DeadDropError::BadParams("requested bucket/epoch is not frozen"))?;
+        frozen.dpf_answer_batch(keys)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Single-server StreamReinsPIRe-PIR & Zero-Hint Packed-RLWE PIR (reusing dark-pouw::stream_reinspire)
+// ---------------------------------------------------------------------------------------------
+
+#[cfg(not(target_arch = "wasm32"))]
+pub mod rlwe_pir {
+    use super::*;
+    use dark_pouw::stream_reinspire::{
+        decompose, expand_a_block, expand_ksk_a, pack_bits, tau, unpack_bits, KskUpload,
+        StreamMaskPublic, StreamParams, StreamQuery, StreamReinsPireProfile, Q_STREAM,
+        STREAM_CBD_ETA, STREAM_Q_BITS, STREAM_Q_FOLD,
+    };
+    use std::sync::{Mutex, OnceLock};
+
+    /// Scaling exponent `Delta = 2^41` for `u16` centered board columns `[-32768, 32767]` mod 58-bit
+    /// `Q_STREAM` (`|Delta * d| <= 2^56 < Q_STREAM / 2`, noise budget `Delta / 2 = 2^40` -> `>10 b` margin).
+    pub const STREAM_PIR_DELTA_BITS: u32 = 41;
+    pub const STREAM_PIR_DELTA: u64 = 1u64 << STREAM_PIR_DELTA_BITS;
+    const STREAM_M58: u64 = (1u64 << STREAM_Q_BITS) - 1;
+
+    #[inline(always)]
+    fn addq(a: u64, b: u64) -> u64 {
+        let s = a + b;
+        if s >= Q_STREAM { s - Q_STREAM } else { s }
+    }
+
+    #[inline(always)]
+    fn subq(a: u64, b: u64) -> u64 {
+        if a >= b { a - b } else { a + Q_STREAM - b }
+    }
+
+    #[inline(always)]
+    fn negq(a: u64) -> u64 {
+        if a == 0 { 0 } else { Q_STREAM - a }
+    }
+
+    /// Exact division-free modular product `a * b mod Q_STREAM` using the 58-bit Proth fold constant.
+    #[inline(always)]
+    fn mulq(a: u64, b: u64) -> u64 {
+        let prod = a as u128 * b as u128;
+        let x1 = (prod >> STREAM_Q_BITS) as u64;
+        let x0 = (prod as u64) & STREAM_M58;
+        let y = x1 as u128 * STREAM_Q_FOLD as u128;
+        let y_hi = (y >> STREAM_Q_BITS) as u64;
+        let t = y_hi * STREAM_Q_FOLD + ((y as u64) & STREAM_M58) + x0;
+        let t2 = (t >> STREAM_Q_BITS) * STREAM_Q_FOLD + (t & STREAM_M58);
+        if t2 >= Q_STREAM { t2 - Q_STREAM } else { t2 }
+    }
+
+    fn powq(mut base: u64, mut exp: u64) -> u64 {
+        let mut r = 1u64;
+        while exp > 0 {
+            if exp & 1 == 1 {
+                r = mulq(r, base);
+            }
+            base = mulq(base, base);
+            exp >>= 1;
+        }
+        r
+    }
+
+    #[inline(always)]
+    fn center_q(v: u64) -> i64 {
+        if v > Q_STREAM / 2 {
+            v as i64 - Q_STREAM as i64
+        } else {
+            v as i64
+        }
+    }
+
+    #[inline(always)]
+    fn res_q(v: i128) -> u64 {
+        v.rem_euclid(Q_STREAM as i128) as u64
+    }
+
+    #[inline(always)]
+    fn shoup(w: u64) -> (u64, u64) {
+        (w, (((w as u128) << 64) / Q_STREAM as u128) as u64)
+    }
+
+    #[inline(always)]
+    fn mul_shoup(a: u64, w: u64, ws: u64) -> u64 {
+        let hi = ((a as u128 * ws as u128) >> 64) as u64;
+        let r = a.wrapping_mul(w).wrapping_sub(hi.wrapping_mul(Q_STREAM));
+        if r >= Q_STREAM { r - Q_STREAM } else { r }
+    }
+
+    /// Native negacyclic NTT & length-`2n` DFT directly modulo `dark-pouw::stream_reinspire::Q_STREAM`
+    /// (`2^28 | (Q_STREAM - 1)` gives exact primitive `2n`-th roots for all power-of-two `n <= 4096`).
+    pub(crate) struct Ntt58 {
+        n: usize,
+        psi_pow: Vec<(u64, u64)>,
+        inv_post: Vec<(u64, u64)>,
+    }
+
+    impl Ntt58 {
+        fn new(n: usize) -> Self {
+            assert!(n.is_power_of_two() && (4..=4096).contains(&n));
+            let two_n = 2 * n;
+            let exp = (Q_STREAM - 1) / two_n as u64;
+            let psi = (2u64..)
+                .map(|g| powq(g, exp))
+                .find(|&p| powq(p, n as u64) == Q_STREAM - 1)
+                .expect("primitive 2n-th root mod Q_STREAM");
+            let mut raw = vec![1u64; two_n];
+            for i in 1..two_n {
+                raw[i] = mulq(raw[i - 1], psi);
+            }
+            let n_inv = powq(n as u64, Q_STREAM - 2);
+            let psi_pow = raw.iter().map(|&w| shoup(w)).collect();
+            let inv_post = (0..n)
+                .map(|i| shoup(mulq(n_inv, raw[(two_n - i) % two_n])))
+                .collect();
+            Self { n, psi_pow, inv_post }
+        }
+
+        pub(crate) fn for_degree(n: usize) -> Arc<Self> {
+            static CACHE: OnceLock<Mutex<Vec<Arc<Ntt58>>>> = OnceLock::new();
+            let mut list = CACHE.get_or_init(|| Mutex::new(Vec::new())).lock().expect("ntt58 cache");
+            if let Some(t) = list.iter().find(|t| t.n == n) {
+                return t.clone();
+            }
+            let t = Arc::new(Self::new(n));
+            list.push(t.clone());
+            t
+        }
+
+        fn cyc(&self, a: &mut [u64], inverse: bool) {
+            let l = a.len();
+            let two_n = 2 * self.n;
+            let bits = l.trailing_zeros();
+            for i in 0..l {
+                let j = i.reverse_bits() >> (usize::BITS - bits);
+                if i < j {
+                    a.swap(i, j);
+                }
+            }
+            let mut len = 2;
+            while len <= l {
+                let (stride, half) = (two_n / len, len / 2);
+                for start in (0..l).step_by(len) {
+                    for j in 0..half {
+                        let idx = j * stride;
+                        let (w, ws) = if inverse {
+                            self.psi_pow[(two_n - idx) % two_n]
+                        } else {
+                            self.psi_pow[idx]
+                        };
+                        let u = a[start + j];
+                        let v = mul_shoup(a[start + j + half], w, ws);
+                        a[start + j] = addq(u, v);
+                        a[start + j + half] = subq(u, v);
+                    }
+                }
+                len <<= 1;
+            }
+        }
+
+        /// Forward negacyclic NTT: `a_hat[r] = a(psi^{2r + 1}) mod Q_STREAM`.
+        #[inline]
+        fn fwd(&self, a: &mut [u64]) {
+            debug_assert_eq!(a.len(), self.n);
+            for (x, &(w, ws)) in a.iter_mut().zip(&self.psi_pow[..self.n]) {
+                *x = mul_shoup(*x, w, ws);
+            }
+            self.cyc(a, false);
+        }
+
+        /// Inverse negacyclic NTT: slots to coefficients mod `Q_STREAM`.
+        #[inline]
+        fn inv(&self, a: &mut [u64]) {
+            debug_assert_eq!(a.len(), self.n);
+            self.cyc(a, true);
+            for (x, &(w, ws)) in a.iter_mut().zip(&self.inv_post) {
+                *x = mul_shoup(*x, w, ws);
+            }
+        }
+
+        /// Length-`2n` cyclic DFT: `out[e] = sum_i v[i] psi^{e i} mod Q_STREAM`.
+        #[inline]
+        fn dft2n(&self, v: &mut [u64]) {
+            debug_assert_eq!(v.len(), 2 * self.n);
+            self.cyc(v, false);
+        }
+
+        #[inline]
+        fn mul_poly(&self, a: &[u64], b: &[u64]) -> Vec<u64> {
+            let mut ah = a.to_vec();
+            let mut bh = b.to_vec();
+            self.fwd(&mut ah);
+            self.fwd(&mut bh);
+            for (x, &y) in ah.iter_mut().zip(&bh) {
+                *x = mulq(*x, y);
+            }
+            self.inv(&mut ah);
+            ah
+        }
+    }
+
+    /// `5^{-k} mod 2n` for `k < n / 2`.
+    fn inv5_powers(n: usize, count: usize) -> Vec<usize> {
+        let two_n = 2 * n;
+        let (mut inv5, mut e, mut base) = (1usize, n / 2 - 1, 5usize);
+        while e > 0 {
+            if e & 1 == 1 {
+                inv5 = (inv5 * base) % two_n;
+            }
+            base = (base * base) % two_n;
+            e >>= 1;
+        }
+        let mut out = Vec::with_capacity(count);
+        let mut h = 1usize;
+        for _ in 0..count {
+            out.push(h);
+            h = (h * inv5) % two_n;
+        }
+        out
+    }
+
+    #[inline]
+    fn sample_cbd(rng: &mut Xof) -> i64 {
+        let mut b = [0u8; 8];
+        rng.bytes(&mut b);
+        let x = u64::from_le_bytes(b);
+        let m = (1u64 << STREAM_CBD_ETA) - 1;
+        (x & m).count_ones() as i64 - ((x >> STREAM_CBD_ETA) & m).count_ones() as i64
+    }
+
+    #[inline]
+    fn add_poly(a: &mut [u64], b: &[u64]) {
+        for (x, &y) in a.iter_mut().zip(b) {
+            *x = addq(*x, y);
+        }
+    }
+
+    /// Encode `Board` bytes into centered `i32` `u16` limbs (`[-32768, 32767]`), `n_slots x n_cols`.
+    fn board_to_centered_u16(board: &Board) -> (Vec<i32>, usize) {
+        let n_cols = board.slot_bytes().div_ceil(2);
+        let mut mat = vec![0i32; board.n_slots() * n_cols];
+        for r in 0..board.n_slots() {
+            let s = board.slot(r);
+            let row = &mut mat[r * n_cols..(r + 1) * n_cols];
+            for c in 0..n_cols {
+                let lo = s[2 * c];
+                let hi = if 2 * c + 1 < s.len() { s[2 * c + 1] } else { 0 };
+                let val = u16::from_le_bytes([lo, hi]);
+                row[c] = val as i32 - 32768;
+            }
+        }
+        (mat, n_cols)
+    }
+
+    fn decode_centered_u16_slot(vals: &[i32], slot_bytes: usize) -> Vec<u8> {
+        let mut out = vec![0u8; slot_bytes];
+        for (c, &d) in vals.iter().enumerate() {
+            let u = (d + 32768).clamp(0, 65535) as u16;
+            let bytes = u.to_le_bytes();
+            if 2 * c < slot_bytes {
+                out[2 * c] = bytes[0];
+            }
+            if 2 * c + 1 < slot_bytes {
+                out[2 * c + 1] = bytes[1];
+            }
+        }
+        out
+    }
+
+    /// Deterministic public seed for `StreamReinsPIRe-PIR` bound to `(epoch, n_slots, slot_bytes)`.
+    pub fn stream_pir_seed(epoch: u64, n_slots: usize, slot_bytes: usize) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"DRAGONSBREATH/DEADDROP/STREAM-REINSPIRE-PIR-SEED/v1");
+        h.update(epoch.to_le_bytes());
+        h.update((n_slots as u64).to_le_bytes());
+        h.update((slot_bytes as u64).to_le_bytes());
+        h.finalize().into()
+    }
+
+    /// Compact per-epoch `StreamReinsPIRe-PIR` hint: `(A_1, A_2)` packed at 58 bits (`29.0 KiB` for
+    /// a `4 KiB` board at `Everyday80` `n = 2048` — `565×` smaller than `16 MiB` SimplePIR!).
+    #[derive(Clone, PartialEq, Eq)]
+    pub struct StreamRlweHint {
+        pub epoch: u64,
+        pub n_slots: usize,
+        pub slot_bytes: usize,
+        pub params: StreamParams,
+        pub seed: [u8; 32],
+        pub board_digest: [u8; 32],
+        pub mask: StreamMaskPublic,
+    }
+
+    impl std::fmt::Debug for StreamRlweHint {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("StreamRlweHint")
+                .field("epoch", &self.epoch)
+                .field("n_slots", &self.n_slots)
+                .field("slot_bytes", &self.slot_bytes)
+                .field("params", &self.params)
+                .field("blocks", &self.blocks())
+                .field("mask_wire_bytes", &self.mask_wire_bytes())
+                .finish()
+        }
+    }
+
+    impl StreamRlweHint {
+        pub fn n_cols(&self) -> usize {
+            self.slot_bytes.div_ceil(2)
+        }
+
+        pub fn blocks(&self) -> usize {
+            self.params.blocks(self.n_cols())
+        }
+
+        /// Exact byte size of the 58-bit packed `(A_1, A_2)` polynomials (`29,696 B` for 1 block at `n=2048`).
+        pub fn mask_wire_bytes(&self) -> usize {
+            self.params.mask_public_bytes(self.n_cols())
+        }
+
+        pub fn to_bytes(&self) -> Vec<u8> {
+            let mut flat = Vec::with_capacity(2 * self.blocks() * self.params.n);
+            for poly in self.mask.a1.iter().chain(&self.mask.a2) {
+                flat.extend_from_slice(poly);
+            }
+            let packed = pack_bits(&flat, STREAM_Q_BITS);
+            let mut out = Vec::with_capacity(8 + 8 + 8 + 4 + 1 + 32 + 32 + packed.len());
+            out.extend_from_slice(&self.epoch.to_le_bytes());
+            out.extend_from_slice(&(self.n_slots as u64).to_le_bytes());
+            out.extend_from_slice(&(self.slot_bytes as u64).to_le_bytes());
+            out.extend_from_slice(&(self.params.n as u32).to_le_bytes());
+            let profile_tag: u8 = match self.params.profile() {
+                Some(StreamReinsPireProfile::Everyday80) => 1,
+                Some(StreamReinsPireProfile::Standard128) => 2,
+                _ => 0,
+            };
+            out.push(profile_tag);
+            out.extend_from_slice(&self.seed);
+            out.extend_from_slice(&self.board_digest);
+            out.extend_from_slice(&packed);
+            out
+        }
+
+        pub fn from_bytes(b: &[u8]) -> Result<Self, DeadDropError> {
+            let hdr = 8 + 8 + 8 + 4 + 1 + 32 + 32;
+            if b.len() < hdr {
+                return Err(DeadDropError::QueryLength { have: b.len(), want: hdr });
+            }
+            let epoch = u64::from_le_bytes(b[0..8].try_into().unwrap());
+            let n_slots = u64::from_le_bytes(b[8..16].try_into().unwrap()) as usize;
+            let slot_bytes = u64::from_le_bytes(b[16..24].try_into().unwrap()) as usize;
+            let n = u32::from_le_bytes(b[24..28].try_into().unwrap()) as usize;
+            let profile_tag = b[28];
+            let params = match profile_tag {
+                1 => StreamReinsPireProfile::Everyday80.params(),
+                2 => StreamReinsPireProfile::Standard128.params(),
+                0 if n.is_power_of_two() && (4..=4096).contains(&n) => StreamParams::insecure_test(n),
+                _ => return Err(DeadDropError::BadParams("invalid StreamReinsPIRe profile in hint")),
+            };
+            if params.n != n {
+                return Err(DeadDropError::BadParams("ring degree mismatch in hint"));
+            }
+            let seed: [u8; 32] = b[29..61].try_into().unwrap();
+            let board_digest: [u8; 32] = b[61..93].try_into().unwrap();
+            let n_cols = slot_bytes.div_ceil(2);
+            let blocks = params.blocks(n_cols);
+            let count = 2 * blocks * params.n;
+            let flat = unpack_bits(&b[hdr..], STREAM_Q_BITS, count)
+                .ok_or(DeadDropError::BadParams("corrupt 58-bit packed RLWE hint"))?;
+            if flat.iter().any(|&v| v >= Q_STREAM) {
+                return Err(DeadDropError::BadParams("non-canonical residue in RLWE hint"));
+            }
+            let half = blocks * params.n;
+            let a1: Vec<Vec<u64>> = flat[..half].chunks_exact(params.n).map(|c| c.to_vec()).collect();
+            let a2: Vec<Vec<u64>> = flat[half..].chunks_exact(params.n).map(|c| c.to_vec()).collect();
+            Ok(Self {
+                epoch,
+                n_slots,
+                slot_bytes,
+                params,
+                seed,
+                board_digest,
+                mask: StreamMaskPublic { a1, a2 },
+            })
+        }
+    }
+
+    struct PrecomputedBlock {
+        wp: Vec<Vec<u64>>,
+        wm: Vec<Vec<u64>>,
+        a1: Vec<u64>,
+        a2: Vec<u64>,
+    }
+
+    /// Single-server `StreamReinsPIRe-PIR` server for one immutable frozen epoch board.
+    /// Reuses `dark-pouw::stream_reinspire` (`Q_STREAM` 58-bit Proth prime, `expand_a_block`,
+    /// `expand_ksk_a`, `KskUpload`, `StreamQuery`, `StreamMaskPublic`).
+    pub struct StreamReinsPirePirServer {
+        epoch: u64,
+        n_slots: usize,
+        slot_bytes: usize,
+        n_cols: usize,
+        params: StreamParams,
+        seed: [u8; 32],
+        board_digest: [u8; 32],
+        /// Centered `u16` board matrix (`n_slots x n_cols`, values in `[-32768, 32767]`).
+        db_cols: Vec<i32>,
+        ksk_a_plus_hat: Vec<Vec<u64>>,
+        ksk_a_minus_hat: Vec<Vec<u64>>,
+        blocks: Vec<PrecomputedBlock>,
+        ntt: Arc<Ntt58>,
+    }
+
+    impl StreamReinsPirePirServer {
+        /// Build a `StreamReinsPIRe-PIR` server and its compact epoch hint `(A_1, A_2)` for a frozen board.
+        /// Uses [`StreamReinsPireProfile::Everyday80`] (`n = 2048`, `29.0 KiB` hint for `4 KiB` slots)
+        /// or any caller-specified [`StreamParams`].
+        pub fn new(
+            board: &Board,
+            seed: [u8; 32],
+            params: StreamParams,
+        ) -> Result<(Self, StreamRlweHint), DeadDropError> {
+            if !params.executable() {
+                return Err(DeadDropError::BadParams("StreamParams must use 58-bit Q_STREAM"));
+            }
+            let n = params.n;
+            let ntt = Ntt58::for_degree(n);
+            let (db_cols, n_cols) = board_to_centered_u16(board);
+            let n_blocks_in = board.n_slots().div_ceil(n);
+            let a_hats: Vec<Vec<u64>> = (0..n_blocks_in)
+                .map(|b| {
+                    let mut a = expand_a_block(&seed, &params, board.epoch(), b);
+                    ntt.fwd(&mut a);
+                    a
+                })
+                .collect();
+
+            let ksk_a = expand_ksk_a(&seed, &params);
+            let ksk_a_plus_hat: Vec<Vec<u64>> = ksk_a
+                .iter()
+                .map(|p| {
+                    let mut v = p.clone();
+                    ntt.fwd(&mut v);
+                    v
+                })
+                .collect();
+            let ksk_a_minus_hat: Vec<Vec<u64>> = ksk_a
+                .iter()
+                .map(|p| {
+                    let mut v = tau(2 * n - 1, p);
+                    ntt.fwd(&mut v);
+                    v
+                })
+                .collect();
+
+            let n_inv = powq(n as u64, Q_STREAM - 2);
+            let m = params.chain_len();
+            let hk = inv5_powers(n, m);
+            let two_n = 2 * n;
+            let out_blocks = params.blocks(n_cols);
+
+            let mut blocks = Vec::with_capacity(out_blocks);
+            let mut a1_all = Vec::with_capacity(out_blocks);
+            let mut a2_all = Vec::with_capacity(out_blocks);
+
+            for jb in 0..out_blocks {
+                // 1. Compute f'_i directly in NTT slots (zero inverse/forward round-trip!).
+                let f_hats: Vec<Vec<u64>> = (0..n)
+                    .into_par_iter()
+                    .map(|i| {
+                        let col = jb * n + i;
+                        let mut acc = vec![0u64; n];
+                        if col < n_cols {
+                            for (b, ah) in a_hats.iter().enumerate() {
+                                let mut wp = vec![0u64; n];
+                                for c in 0..n {
+                                    let row = b * n + c;
+                                    if row >= board.n_slots() {
+                                        break;
+                                    }
+                                    let d = db_cols[row * n_cols + col] as i128;
+                                    if c == 0 {
+                                        wp[0] = res_q(d);
+                                    } else {
+                                        wp[n - c] = res_q(-d);
+                                    }
+                                }
+                                ntt.fwd(&mut wp);
+                                for r in 0..n {
+                                    acc[r] = addq(acc[r], mulq(ah[r], wp[r]));
+                                }
+                            }
+                            for v in &mut acc {
+                                *v = mulq(*v, n_inv);
+                            }
+                        }
+                        acc
+                    })
+                    .collect();
+
+                // 2. Single-pass length-2n DFT per NTT slot r to produce W^+_k, W^-_k!
+                let slot_evals: Vec<(Vec<u64>, Vec<u64>)> = (0..n)
+                    .into_par_iter()
+                    .map(|r| {
+                        let mut v = vec![0u64; two_n];
+                        for i in 0..n {
+                            v[i] = f_hats[i][r];
+                        }
+                        ntt.dft2n(&mut v);
+                        let u = 2 * r + 1;
+                        let mut vp = Vec::with_capacity(m);
+                        let mut vm = Vec::with_capacity(m);
+                        for &h in &hk {
+                            let e = (u * h) % two_n;
+                            vp.push(v[e]);
+                            vm.push(v[(two_n - e) % two_n]);
+                        }
+                        (vp, vm)
+                    })
+                    .collect();
+
+                let (wp, wm): (Vec<Vec<u64>>, Vec<Vec<u64>>) = (0..m)
+                    .into_par_iter()
+                    .map(|k| {
+                        let mut hp = vec![0u64; n];
+                        let mut hm = vec![0u64; n];
+                        for r in 0..n {
+                            hp[r] = slot_evals[r].0[k];
+                            hm[n - 1 - r] = slot_evals[r].1[k];
+                        }
+                        ntt.inv(&mut hp);
+                        ntt.inv(&mut hm);
+                        (hp, hm)
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .unzip();
+
+                // 3. Evaluate public Horner chains once to obtain epoch hint (A_1, A_2).
+                let (a1, a2) = rayon::join(
+                    || Self::run_chain_public(&ntt, &params, &wp, &ksk_a_plus_hat),
+                    || Self::run_chain_public(&ntt, &params, &wm, &ksk_a_minus_hat),
+                );
+                a1_all.push(a1.clone());
+                a2_all.push(a2.clone());
+                blocks.push(PrecomputedBlock { wp, wm, a1, a2 });
+            }
+
+            let board_digest = board.digest();
+            let hint = StreamRlweHint {
+                epoch: board.epoch(),
+                n_slots: board.n_slots(),
+                slot_bytes: board.slot_bytes(),
+                params,
+                seed,
+                board_digest,
+                mask: StreamMaskPublic {
+                    a1: a1_all,
+                    a2: a2_all,
+                },
+            };
+            let srv = Self {
+                epoch: board.epoch(),
+                n_slots: board.n_slots(),
+                slot_bytes: board.slot_bytes(),
+                n_cols,
+                params,
+                seed,
+                board_digest,
+                db_cols,
+                ksk_a_plus_hat,
+                ksk_a_minus_hat,
+                blocks,
+                ntt,
+            };
+            Ok((srv, hint))
+        }
+
+        fn run_chain_public(
+            ntt: &Ntt58,
+            p: &StreamParams,
+            w_k: &[Vec<u64>],
+            ksk_a_hat: &[Vec<u64>],
+        ) -> Vec<u64> {
+            let (n, m) = (p.n, p.chain_len());
+            let mut c1 = vec![0u64; n];
+            let mut d_hats = vec![vec![0u64; n]; p.ell];
+            let mut acc = vec![0u64; n];
+            for k in (0..m).rev() {
+                let c1p = tau(5, &c1);
+                for d_hat in &mut d_hats {
+                    d_hat.fill(0);
+                }
+                for (coeff_idx, &v) in c1p.iter().enumerate() {
+                    let digs = decompose(v, p.z_bits, p.ell);
+                    for l in 0..p.ell {
+                        d_hats[l][coeff_idx] = res_q(digs[l] as i128);
+                    }
+                }
+                acc.fill(0);
+                for l in 0..p.ell {
+                    ntt.fwd(&mut d_hats[l]);
+                    let ka = &ksk_a_hat[l];
+                    let dh = &d_hats[l];
+                    for r in 0..n {
+                        acc[r] = addq(acc[r], mulq(ka[r], dh[r]));
+                    }
+                }
+                ntt.inv(&mut acc);
+                add_poly(&mut acc, &w_k[k]);
+                c1.copy_from_slice(&acc);
+            }
+            c1
+        }
+
+        fn run_chain_with_ksk(
+            ntt: &Ntt58,
+            p: &StreamParams,
+            w_k: &[Vec<u64>],
+            ksk_a_hat: &[Vec<u64>],
+            ksk_b_hat: &[Vec<u64>],
+        ) -> Vec<u64> {
+            let (n, m) = (p.n, p.chain_len());
+            let mut c0 = vec![0u64; n];
+            let mut c1 = vec![0u64; n];
+            let mut d_hats = vec![vec![0u64; n]; p.ell];
+            let mut acc1 = vec![0u64; n];
+            let mut acc0 = vec![0u64; n];
+            for k in (0..m).rev() {
+                let c1p = tau(5, &c1);
+                for d_hat in &mut d_hats {
+                    d_hat.fill(0);
+                }
+                for (coeff_idx, &v) in c1p.iter().enumerate() {
+                    let digs = decompose(v, p.z_bits, p.ell);
+                    for l in 0..p.ell {
+                        d_hats[l][coeff_idx] = res_q(digs[l] as i128);
+                    }
+                }
+                acc1.fill(0);
+                acc0.fill(0);
+                for l in 0..p.ell {
+                    ntt.fwd(&mut d_hats[l]);
+                    let ka = &ksk_a_hat[l];
+                    let kb = &ksk_b_hat[l];
+                    let dh = &d_hats[l];
+                    for r in 0..n {
+                        acc1[r] = addq(acc1[r], mulq(ka[r], dh[r]));
+                        acc0[r] = addq(acc0[r], mulq(kb[r], dh[r]));
+                    }
+                }
+                ntt.inv(&mut acc1);
+                add_poly(&mut acc1, &w_k[k]);
+                c1.copy_from_slice(&acc1);
+
+                ntt.inv(&mut acc0);
+                let moved = tau(5, &c0);
+                add_poly(&mut acc0, &moved);
+                c0.copy_from_slice(&acc0);
+            }
+            c0
+        }
+
+        pub fn hint(&self) -> StreamRlweHint {
+            StreamRlweHint {
+                epoch: self.epoch,
+                n_slots: self.n_slots,
+                slot_bytes: self.slot_bytes,
+                params: self.params,
+                seed: self.seed,
+                board_digest: self.board_digest,
+                mask: StreamMaskPublic {
+                    a1: self.blocks.iter().map(|b| b.a1.clone()).collect(),
+                    a2: self.blocks.iter().map(|b| b.a2.clone()).collect(),
+                },
+            }
+        }
+
+        pub fn board_digest(&self) -> [u8; 32] {
+            self.board_digest
+        }
+
+        pub fn params(&self) -> StreamParams {
+            self.params
+        }
+
+        /// Answer one single-server `StreamReinsPIRe-PIR` query (`query`, `ksk`), returning canonical
+        /// 58-bit `b*` residues (`n_cols` elements mod `Q_STREAM`).
+        pub fn answer(
+            &self,
+            query: &StreamQuery,
+            ksk: &KskUpload,
+        ) -> Result<Vec<u64>, DeadDropError> {
+            let p = &self.params;
+            if query.layer != self.epoch
+                || query.rows != 1
+                || query.k != self.n_slots
+                || query.b.len() != self.n_slots
+                || query.b.iter().any(|&v| v.unsigned_abs() > Q_STREAM / 2)
+            {
+                return Err(DeadDropError::BadParams("malformed StreamReinsPIRe-PIR query"));
+            }
+            if ksk.b.len() != p.ell
+                || ksk.b.iter().any(|poly| poly.len() != p.n || poly.iter().any(|&v| v >= Q_STREAM))
+            {
+                return Err(DeadDropError::BadParams("malformed StreamReinsPIRe-PIR KskUpload"));
+            }
+
+            // 1. Scan Y = B_in * D mod Q_STREAM (exact i128 GEMV, zero overflow for M <= 2^20).
+            let y: Vec<u64> = (0..self.n_cols)
+                .into_par_iter()
+                .map(|c| {
+                    let mut sum = 0i128;
+                    for r in 0..self.n_slots {
+                        sum += (query.b[r] as i128) * (self.db_cols[r * self.n_cols + c] as i128);
+                    }
+                    res_q(sum)
+                })
+                .collect();
+
+            // 2. Compute client key-switched packing masks c0^+ + c0^- per block.
+            let ksk_b_plus_hat: Vec<Vec<u64>> = ksk
+                .b
+                .iter()
+                .map(|poly| {
+                    let mut v = poly.clone();
+                    self.ntt.fwd(&mut v);
+                    v
+                })
+                .collect();
+            let ksk_b_minus_hat: Vec<Vec<u64>> = ksk
+                .b
+                .iter()
+                .map(|poly| {
+                    let mut v = tau(2 * p.n - 1, poly);
+                    self.ntt.fwd(&mut v);
+                    v
+                })
+                .collect();
+
+            let mut b_star = y;
+            for (jb, blk) in self.blocks.iter().enumerate() {
+                let (c0_p, c0_m) = rayon::join(
+                    || {
+                        Self::run_chain_with_ksk(
+                            &self.ntt,
+                            p,
+                            &blk.wp,
+                            &self.ksk_a_plus_hat,
+                            &ksk_b_plus_hat,
+                        )
+                    },
+                    || {
+                        Self::run_chain_with_ksk(
+                            &self.ntt,
+                            p,
+                            &blk.wm,
+                            &self.ksk_a_minus_hat,
+                            &ksk_b_minus_hat,
+                        )
+                    },
+                );
+                let base = jb * p.n;
+                let live = (self.n_cols - base).min(p.n);
+                for c in 0..live {
+                    b_star[base + c] = addq(b_star[base + c], addq(c0_p[c], c0_m[c]));
+                }
+            }
+            Ok(b_star)
+        }
+    }
+
+    /// Client-side state for one `StreamReinsPIRe-PIR` query (ephemeral ternary secret `s`).
+    pub struct StreamRlweQueryState {
+        s_q: Vec<u64>,
+        s_conj_q: Vec<u64>,
+    }
+
+    /// Single-server `StreamReinsPIRe-PIR` client holding only the compact epoch hint `(A_1, A_2)`.
+    pub struct StreamReinsPirePirClient {
+        hint: StreamRlweHint,
+        ntt: Arc<Ntt58>,
+    }
+
+    impl StreamReinsPirePirClient {
+        pub fn new(hint: StreamRlweHint) -> Self {
+            let ntt = Ntt58::for_degree(hint.params.n);
+            Self { hint, ntt }
+        }
+
+        pub fn hint(&self) -> &StreamRlweHint {
+            &self.hint
+        }
+
+        /// Generate an ephemeral ternary secret `s`, one `KskUpload`, and a 1-hot LWE query
+        /// `B_in = -s A + e + Delta * e_slot mod Q_STREAM` for `slot`.
+        pub fn query(
+            &self,
+            slot: usize,
+            rng: &mut Xof,
+        ) -> Result<(KskUpload, StreamQuery, StreamRlweQueryState), DeadDropError> {
+            let p = &self.hint.params;
+            if slot >= self.hint.n_slots {
+                return Err(DeadDropError::IndexOutOfRange {
+                    index: slot,
+                    n_slots: self.hint.n_slots,
+                });
+            }
+            let n = p.n;
+            // Sample ternary secret s in {-1, 0, 1}^n (matching StreamReinsPIRe).
+            let s_q: Vec<u64> = (0..n)
+                .map(|_| match rng.below(3) {
+                    0 => Q_STREAM - 1,
+                    1 => 0,
+                    _ => 1,
+                })
+                .collect();
+            let s_conj_q = tau(2 * n - 1, &s_q);
+            let s_t5 = tau(5, &s_q);
+
+            // Build canonical KskUpload: b_l = -ksk_a[l] * s + e_l + 2^{z_bits * l} * tau_5(s).
+            let ksk_a = expand_ksk_a(&self.hint.seed, p);
+            let step = 1u64 << p.z_bits;
+            let mut g = 1u64;
+            let mut ksk_b = Vec::with_capacity(p.ell);
+            for l in 0..p.ell {
+                let prod = self.ntt.mul_poly(&ksk_a[l], &s_q);
+                let mut poly = Vec::with_capacity(n);
+                for c in 0..n {
+                    let e = res_q(sample_cbd(rng) as i128);
+                    let v = addq(addq(negq(prod[c]), e), mulq(g, s_t5[c]));
+                    poly.push(v);
+                }
+                ksk_b.push(poly);
+                g = mulq(g, step);
+            }
+            let ksk = KskUpload { b: ksk_b };
+
+            // Build B_in = -s A + e + Delta * e_slot (centered mod Q_STREAM).
+            let n_blocks_in = self.hint.n_slots.div_ceil(n);
+            let mut b_centered = Vec::with_capacity(self.hint.n_slots);
+            for blk in 0..n_blocks_in {
+                let a_b = expand_a_block(&self.hint.seed, p, self.hint.epoch, blk);
+                let mask = self.ntt.mul_poly(&a_b, &s_q);
+                for c in 0..n {
+                    let row = blk * n + c;
+                    if row >= self.hint.n_slots {
+                        break;
+                    }
+                    let e = sample_cbd(rng) as i128;
+                    let msg = if row == slot { STREAM_PIR_DELTA as i128 } else { 0 };
+                    let v = res_q(-(mask[c] as i128) + e + msg);
+                    b_centered.push(center_q(v));
+                }
+            }
+            let query = StreamQuery {
+                layer: self.hint.epoch,
+                rows: 1,
+                k: self.hint.n_slots,
+                b: b_centered,
+            };
+            Ok((ksk, query, StreamRlweQueryState { s_q, s_conj_q }))
+        }
+
+        /// Decrypt `b*` using `(A_1, A_2)` from the compact epoch hint and return the raw slot bytes.
+        pub fn recover(
+            &self,
+            state: &StreamRlweQueryState,
+            b_star: &[u64],
+        ) -> Result<Vec<u8>, DeadDropError> {
+            let n_cols = self.hint.n_cols();
+            if b_star.len() != n_cols || b_star.iter().any(|&v| v >= Q_STREAM) {
+                return Err(DeadDropError::QueryLength {
+                    have: b_star.len(),
+                    want: n_cols,
+                });
+            }
+            let n = self.hint.params.n;
+            let blocks = self.hint.blocks();
+            let delta = STREAM_PIR_DELTA as i128;
+            let mut decoded = Vec::with_capacity(n_cols);
+            for jb in 0..blocks {
+                let p1 = self.ntt.mul_poly(&self.hint.mask.a1[jb], &state.s_q);
+                let p2 = self.ntt.mul_poly(&self.hint.mask.a2[jb], &state.s_conj_q);
+                let base = jb * n;
+                let live = (n_cols - base).min(n);
+                for c in 0..live {
+                    let phase = addq(b_star[base + c], addq(p1[c], p2[c]));
+                    let cv = center_q(phase) as i128;
+                    let d = (cv + delta / 2).div_euclid(delta) as i32;
+                    decoded.push(d);
+                }
+            }
+            Ok(decode_centered_u16_slot(&decoded, self.hint.slot_bytes))
+        }
+    }
+
+    /// Fetch and verify `receipt` from a single `StreamReinsPIRe-PIR` server.
+    pub fn pickup_stream_rlwe(
+        server: &StreamReinsPirePirServer,
+        client: &StreamReinsPirePirClient,
+        receipt: &Receipt,
+        rng: &mut Xof,
+    ) -> Result<Vec<u8>, DeadDropError> {
+        let (ksk, query, state) = client.query(receipt.slot, rng)?;
+        let b_star = server.answer(&query, &ksk)?;
+        let raw = client.recover(&state, &b_star)?;
+        open_slot(&raw, receipt)
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Zero-Hint Packed-RLWE PIR (0 B Client Hint, n = 2048, Q_STREAM 58-bit, p = 2^16)
+    // -----------------------------------------------------------------------------------------
+
+    /// Seed-compressed Zero-Hint Packed-RLWE PIR query (`0 B` client hint!).
+    /// Public `a_j` polynomials are expanded deterministically from `a_seed`, so the client only
+    /// transmits `a_seed` (`32 B`) plus the `M` masked polynomials `b_j` in NTT form.
+    #[derive(Clone, Debug)]
+    pub struct PackedRlweQuery {
+        pub a_seed: [u8; 32],
+        pub b_ntt: Vec<Vec<u64>>,
+    }
+
+    /// Zero-Hint Packed-RLWE PIR answer: `polys_per_slot` RLWE ciphertexts `(a_out, b_out)` mod `Q_STREAM`.
+    #[derive(Clone, Debug)]
+    pub struct PackedRlweAnswer {
+        pub a_out: Vec<Vec<u64>>,
+        pub b_out: Vec<Vec<u64>>,
+    }
+
+    pub struct PackedRlweQueryState {
+        s_ntt: Vec<u64>,
+    }
+
+    /// Single-server Zero-Hint Packed-RLWE PIR over 58-bit `Q_STREAM` (`0 B` client hint,
+    /// `p = 2^16`, `1` degree-2048 polynomial per `4 KiB` slot, `>10 bits` noise margin).
+    pub struct PackedRlwePirServer {
+        n: usize,
+        n_slots: usize,
+        slot_bytes: usize,
+        polys_per_slot: usize,
+        db_ntt: Vec<Vec<u64>>,
+        ntt: Arc<Ntt58>,
+    }
+
+    fn expand_packed_a(a_seed: &[u8; 32], slot: usize, n: usize) -> Vec<u64> {
+        let mut h = blake3::Hasher::new();
+        h.update(b"DRAGONSBREATH/DEADDROP/PACKED-RLWE-A/v1");
+        h.update(a_seed);
+        h.update(&(slot as u64).to_le_bytes());
+        let mut xof = h.finalize_xof();
+        let mut out = Vec::with_capacity(n);
+        let mut buf = [0u8; 8];
+        while out.len() < n {
+            xof.fill(&mut buf);
+            let v = u64::from_le_bytes(buf) & STREAM_M58;
+            if v < Q_STREAM {
+                out.push(v);
+            }
+        }
+        out
+    }
+
+    impl PackedRlwePirServer {
+        pub fn ring_degree(&self) -> usize {
+            self.n
+        }
+        pub fn n_slots(&self) -> usize {
+            self.n_slots
+        }
+        pub fn slot_bytes(&self) -> usize {
+            self.slot_bytes
+        }
+        pub fn polys_per_slot(&self) -> usize {
+            self.polys_per_slot
+        }
+
+        /// Precompute the NTT representation of an immutable board (`n = 2048` for production, or
+        /// smaller power-of-two `n` for fast tests). Client needs **`0 B` offline hint**.
+        pub fn new(board: &Board, n: usize) -> Result<Self, DeadDropError> {
+            if !n.is_power_of_two() || !(4..=4096).contains(&n) {
+                return Err(DeadDropError::BadParams("Packed-RLWE ring degree must be power-of-two in 4..=4096"));
+            }
+            let ntt = Ntt58::for_degree(n);
+            let polys_per_slot = board.slot_bytes().div_ceil(2 * n);
+            let db_ntt: Vec<Vec<u64>> = (0..board.n_slots() * polys_per_slot)
+                .into_par_iter()
+                .map(|idx| {
+                    let s_idx = idx / polys_per_slot;
+                    let p_idx = idx % polys_per_slot;
+                    let slot = board.slot(s_idx);
+                    let base = p_idx * 2 * n;
+                    let mut poly = vec![0u64; n];
+                    for k in 0..n {
+                        let off = base + 2 * k;
+                        if off < slot.len() {
+                            let lo = slot[off];
+                            let hi = if off + 1 < slot.len() { slot[off + 1] } else { 0 };
+                            poly[k] = u16::from_le_bytes([lo, hi]) as u64;
+                        }
+                    }
+                    ntt.fwd(&mut poly);
+                    poly
+                })
+                .collect();
+            Ok(Self {
+                n,
+                n_slots: board.n_slots(),
+                slot_bytes: board.slot_bytes(),
+                polys_per_slot,
+                db_ntt,
+                ntt,
+            })
+        }
+
+        pub fn answer(&self, query: &PackedRlweQuery) -> Result<PackedRlweAnswer, DeadDropError> {
+            if query.b_ntt.len() != self.n_slots
+                || query.b_ntt.iter().any(|v| v.len() != self.n || v.iter().any(|&c| c >= Q_STREAM))
+            {
+                return Err(DeadDropError::QueryLength {
+                    have: query.b_ntt.len(),
+                    want: self.n_slots,
+                });
+            }
+            let q_a: Vec<Vec<u64>> = (0..self.n_slots)
+                .into_par_iter()
+                .map(|j| expand_packed_a(&query.a_seed, j, self.n))
+                .collect();
+
+            let (a_out, b_out): (Vec<Vec<u64>>, Vec<Vec<u64>>) = (0..self.polys_per_slot)
+                .into_par_iter()
+                .map(|l| {
+                    let mut acc_a = vec![0u128; self.n];
+                    let mut acc_b = vec![0u128; self.n];
+                    for j in 0..self.n_slots {
+                        let d = &self.db_ntt[j * self.polys_per_slot + l];
+                        let qa = &q_a[j];
+                        let qb = &query.b_ntt[j];
+                        for k in 0..self.n {
+                            acc_a[k] += qa[k] as u128 * d[k] as u128;
+                            acc_b[k] += qb[k] as u128 * d[k] as u128;
+                        }
+                        if (j & 1023) == 1023 {
+                            for k in 0..self.n {
+                                acc_a[k] %= Q_STREAM as u128;
+                                acc_b[k] %= Q_STREAM as u128;
+                            }
+                        }
+                    }
+                    let mut oa: Vec<u64> = acc_a.into_iter().map(|v| (v % Q_STREAM as u128) as u64).collect();
+                    let mut ob: Vec<u64> = acc_b.into_iter().map(|v| (v % Q_STREAM as u128) as u64).collect();
+                    self.ntt.inv(&mut oa);
+                    self.ntt.inv(&mut ob);
+                    (oa, ob)
+                })
+                .unzip();
+
+            Ok(PackedRlweAnswer { a_out, b_out })
+        }
+    }
+
+    /// Zero-Hint Packed-RLWE PIR client (`0 B` offline hint!).
+    pub struct PackedRlwePirClient {
+        n: usize,
+        n_slots: usize,
+        slot_bytes: usize,
+        polys_per_slot: usize,
+        ntt: Arc<Ntt58>,
+    }
+
+    impl PackedRlwePirClient {
+        pub fn new(n_slots: usize, slot_bytes: usize, n: usize) -> Result<Self, DeadDropError> {
+            if n_slots == 0 || slot_bytes == 0 || !n.is_power_of_two() || !(4..=4096).contains(&n) {
+                return Err(DeadDropError::BadParams("invalid Packed-RLWE PIR parameters"));
+            }
+            Ok(Self {
+                n,
+                n_slots,
+                slot_bytes,
+                polys_per_slot: slot_bytes.div_ceil(2 * n),
+                ntt: Ntt58::for_degree(n),
+            })
+        }
+
+        pub fn query(
+            &self,
+            slot: usize,
+            rng: &mut Xof,
+        ) -> Result<(PackedRlweQuery, PackedRlweQueryState), DeadDropError> {
+            if slot >= self.n_slots {
+                return Err(DeadDropError::IndexOutOfRange {
+                    index: slot,
+                    n_slots: self.n_slots,
+                });
+            }
+            let delta = Q_STREAM >> 16; // ~ 2^42
+            let mut s_ntt: Vec<u64> = (0..self.n)
+                .map(|_| match rng.below(3) {
+                    0 => Q_STREAM - 1,
+                    1 => 0,
+                    _ => 1,
+                })
+                .collect();
+            self.ntt.fwd(&mut s_ntt);
+
+            let mut a_seed = [0u8; 32];
+            rng.bytes(&mut a_seed);
+
+            let mut b_ntt = Vec::with_capacity(self.n_slots);
+            for j in 0..self.n_slots {
+                let a = expand_packed_a(&a_seed, j, self.n);
+                let mut e: Vec<u64> = (0..self.n).map(|_| res_q(sample_cbd(rng) as i128)).collect();
+                if j == slot {
+                    e[0] = addq(e[0], delta);
+                }
+                self.ntt.fwd(&mut e);
+                let mut b = vec![0u64; self.n];
+                for k in 0..self.n {
+                    b[k] = subq(e[k], mulq(a[k], s_ntt[k]));
+                }
+                b_ntt.push(b);
+            }
+            Ok((PackedRlweQuery { a_seed, b_ntt }, PackedRlweQueryState { s_ntt }))
+        }
+
+        pub fn recover(
+            &self,
+            state: &PackedRlweQueryState,
+            ans: &PackedRlweAnswer,
+        ) -> Result<Vec<u8>, DeadDropError> {
+            if ans.a_out.len() != self.polys_per_slot || ans.b_out.len() != self.polys_per_slot {
+                return Err(DeadDropError::QueryLength {
+                    have: ans.a_out.len(),
+                    want: self.polys_per_slot,
+                });
+            }
+            let delta = Q_STREAM >> 16;
+            let mut out = vec![0u8; self.slot_bytes];
+            for l in 0..self.polys_per_slot {
+                let mut a_ntt = ans.a_out[l].clone();
+                self.ntt.fwd(&mut a_ntt);
+                let mut prod = vec![0u64; self.n];
+                for k in 0..self.n {
+                    prod[k] = mulq(a_ntt[k], state.s_ntt[k]);
+                }
+                self.ntt.inv(&mut prod);
+                let base = l * 2 * self.n;
+                for k in 0..self.n {
+                    let phase = addq(ans.b_out[l][k], prod[k]);
+                    let val = (((phase as u128) + (delta as u128 / 2)) / (delta as u128)) as u16;
+                    let bytes = val.to_le_bytes();
+                    let off = base + 2 * k;
+                    if off < self.slot_bytes {
+                        out[off] = bytes[0];
+                    }
+                    if off + 1 < self.slot_bytes {
+                        out[off + 1] = bytes[1];
+                    }
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    pub fn pickup_packed_rlwe(
+        server: &PackedRlwePirServer,
+        client: &PackedRlwePirClient,
+        receipt: &Receipt,
+        rng: &mut Xof,
+    ) -> Result<Vec<u8>, DeadDropError> {
+        let (q, st) = client.query(receipt.slot, rng)?;
+        let ans = server.answer(&q)?;
+        let raw = client.recover(&st, &ans)?;
+        open_slot(&raw, receipt)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use rlwe_pir::{
+    pickup_packed_rlwe, pickup_stream_rlwe, stream_pir_seed, PackedRlweAnswer, PackedRlwePirClient,
+    PackedRlwePirServer, PackedRlweQuery, PackedRlweQueryState, StreamReinsPirePirClient,
+    StreamReinsPirePirServer, StreamRlweHint, StreamRlweQueryState, STREAM_PIR_DELTA,
+    STREAM_PIR_DELTA_BITS,
+};
+
+// ---------------------------------------------------------------------------------------------
+// Legacy Single-server LWE PIR over Z_{2^32} (guarded to slot_bytes < 1024)
 // ---------------------------------------------------------------------------------------------
 
 /// `Delta = q / p` for `q = 2^32`, `p = 2^8`.
@@ -253,6 +2089,9 @@ pub const LWE_DIM: usize = 1024;
 const NOISE_ETA: usize = 80;
 /// Largest board the correctness bound covers.
 pub const MAX_LWE_SLOTS: usize = 1 << 20;
+/// Exclusive upper bound on `slot_bytes` for legacy SimplePIR (`>= 1 KiB` boards MUST use
+/// `StreamReinsPirePir` / `PackedRlwePir` or `DPF-XOR` to avoid SimplePIR's `4..16+ MiB` hint blowup).
+pub const SIMPLE_PIR_MAX_SLOT_BYTES: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LweParams {
@@ -262,14 +2101,21 @@ pub struct LweParams {
 }
 
 impl LweParams {
-    /// The published SimplePIR setting: `lwe_dim = 1024`.
+    /// The published SimplePIR setting: `lwe_dim = 1024` (small boards `< 1 KiB` only).
     pub fn standard(n_slots: usize, slot_bytes: usize) -> Result<Self, DeadDropError> {
         Self::with_dim(n_slots, slot_bytes, LWE_DIM)
     }
     /// A custom LWE dimension. Dimensions below [`LWE_DIM`] are for tests and carry no security claim.
+    /// Rejects `slot_bytes >= 1024` where tall-skinny SimplePIR hints blow up (`>= 4 MiB`); use
+    /// [`StreamReinsPirePirServer`] (`~29 KiB` hint) or [`DpfKey`] (`0 B` hint) instead.
     pub fn with_dim(n_slots: usize, slot_bytes: usize, lwe_dim: usize) -> Result<Self, DeadDropError> {
         if n_slots == 0 || n_slots > MAX_LWE_SLOTS || slot_bytes == 0 || lwe_dim == 0 {
             return Err(DeadDropError::BadParams("n_slots in 1..=2^20, slot_bytes >= 1, lwe_dim >= 1"));
+        }
+        if slot_bytes >= SIMPLE_PIR_MAX_SLOT_BYTES {
+            return Err(DeadDropError::BadParams(
+                "SimplePIR hint blows up for slot_bytes >= 1024; use StreamReinsPirePir or DPF-XOR",
+            ));
         }
         Ok(LweParams { n_slots, slot_bytes, lwe_dim })
     }
@@ -560,6 +2406,141 @@ mod tests {
     }
 
     #[test]
+    fn immutable_epoch_rollover_freezes_previous_epoch_while_accepting_posts() {
+        let mut mgr = EpochBoardManager::new(Board::new(10, 64, 4096).unwrap());
+        let r_a = mgr.post(b"epoch-10-alpha").unwrap();
+        let r_b = mgr.post(b"epoch-10-beta").unwrap();
+        assert_eq!(r_a.epoch, 10);
+
+        let frozen_10 = mgr.rollover().unwrap();
+        assert_eq!(frozen_10.epoch(), 10);
+        assert_eq!(mgr.active().epoch(), 11);
+        assert_eq!(mgr.active().filled(), 0);
+        let d10 = frozen_10.digest();
+
+        // Flooding epoch 11 with new posts MUST NOT mutate frozen epoch 10!
+        for i in 0..32u32 {
+            let r = mgr.post(&format!("epoch-11-msg-{i}").into_bytes()).unwrap();
+            assert_eq!(r.epoch, 11);
+        }
+        assert_eq!(mgr.frozen_epoch(10).unwrap().digest(), d10);
+
+        // Pick up epoch 10 via DPF-XOR directly from frozen_10.
+        let mut x = rng("rollover-dpf");
+        let [k0, k1] = dpf_gen(64, r_b.slot, &mut x).unwrap();
+        let a0 = frozen_10.dpf_answer(&k0).unwrap();
+        let a1 = frozen_10.dpf_answer(&k1).unwrap();
+        assert_eq!(open_slot(&xor_reconstruct(&a0, &a1), &r_b).unwrap(), b"epoch-10-beta");
+    }
+
+    #[test]
+    fn dpf_xor_pir_batched_l2_tiled_and_sharded_m64_buckets() {
+        // Test non-power-of-two AND 4 KiB AND 24 KiB (> 8 KiB L2 tile!) multi-query batched recovery.
+        for (n, sb) in [(17usize, 64usize), (64, 4096), (64, 24_576)] {
+            let (board, posted) = random_board(5, n, sb, &format!("dpf-{n}-{sb}"));
+            let frozen = FrozenEpochBoard::freeze(board.clone());
+            let mut x = rng(&format!("dpf-q-{n}-{sb}"));
+
+            // Check compact wire lengths (18 + 17 * depth).
+            let [k0_test, _] = dpf_gen(n, 0, &mut x).unwrap();
+            let rt = DpfKey::from_bytes(&k0_test.to_bytes()).unwrap();
+            assert_eq!(rt, k0_test);
+            if n == 64 {
+                assert_eq!(k0_test.wire_bytes(), 120);
+            }
+
+            // Batch Q = 16 simultaneous cohort queries in ONE L2-tiled DRAM pass!
+            let idxs: Vec<usize> = (0..16).map(|j| (j * 5 + 3) % n).collect();
+            let mut ks0 = Vec::with_capacity(idxs.len());
+            let mut ks1 = Vec::with_capacity(idxs.len());
+            for &idx in &idxs {
+                let [k0, k1] = dpf_gen(n, idx, &mut x).unwrap();
+                ks0.push(k0);
+                ks1.push(k1);
+            }
+            let ans0 = frozen.dpf_answer_batch(&ks0).unwrap();
+            let ans1 = frozen.dpf_answer_batch(&ks1).unwrap();
+            for (qi, &idx) in idxs.iter().enumerate() {
+                let raw = xor_reconstruct(&ans0[qi], &ans1[qi]);
+                assert_eq!(open_slot(&raw, &posted[idx].1).unwrap(), posted[idx].0);
+            }
+        }
+
+        // Verify wire sizes at production dimensions M = 1,024 (188 B) and M = 16,384 (256 B).
+        let mut x = rng("dpf-sizes");
+        let [k1024, _] = dpf_gen(1024, 777, &mut x).unwrap();
+        assert_eq!(k1024.wire_bytes(), 188);
+        let [k16384, _] = dpf_gen(16_384, 12_345, &mut x).unwrap();
+        assert_eq!(k16384.wire_bytes(), 256);
+
+        // Sharded M = 64 bucket snapshot board (4 buckets x 64 slots x 16 KiB).
+        let mut sharded0 = ShardedBoard::new_snapshot_buckets(3, 4, 16_384).unwrap();
+        let mut sharded1 = ShardedBoard::new_snapshot_buckets(3, 4, 16_384).unwrap();
+        let snap = vec![0xA5u8; 16_000];
+        let sr0 = sharded0.post_to_bucket(2, &snap).unwrap();
+        let sr1 = sharded1.post_to_bucket(2, &snap).unwrap();
+        assert_eq!(sr0, sr1);
+        assert_eq!(ShardedReceipt::from_bytes(&sr0.to_bytes()), Some(sr0));
+        sharded0.rollover_all().unwrap();
+        sharded1.rollover_all().unwrap();
+
+        let [k0, k1] = dpf_gen(SNAPSHOT_BUCKET_SLOTS, sr0.receipt.slot, &mut x).unwrap();
+        let a0 = sharded0.dpf_answer_frozen_batch(2, 3, &[k0]).unwrap();
+        let a1 = sharded1.dpf_answer_frozen_batch(2, 3, &[k1]).unwrap();
+        assert_eq!(open_slot(&xor_reconstruct(&a0[0], &a1[0]), &sr0.receipt).unwrap(), snap);
+    }
+
+    #[test]
+    fn simplepir_refuses_1kib_plus_boards_preventing_16mib_hint_blowup() {
+        assert!(LweParams::standard(64, 1023).is_ok());
+        assert!(LweParams::standard(64, 1024).is_err());
+        assert!(LweParams::standard(1024, 4096).is_err());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn stream_reinspire_pir_and_zero_hint_packed_rlwe_recover_4kib_slots_with_29kib_hint() {
+        use dark_pouw::stream_reinspire::{StreamParams, StreamReinsPireProfile};
+
+        // 1. Fast small-ring test across multiple blocks (n = 32, M = 48, S = 200 B -> 4 blocks).
+        let (board_sm, posted_sm) = random_board(7, 48, 200, "stream-pir-small");
+        let seed_sm = stream_pir_seed(7, 48, 200);
+        let (srv_sm, hint_sm) =
+            StreamReinsPirePirServer::new(&board_sm, seed_sm, StreamParams::insecure_test(32)).unwrap();
+        let hint_rt = StreamRlweHint::from_bytes(&hint_sm.to_bytes()).unwrap();
+        assert_eq!(hint_rt, hint_sm);
+        let cli_sm = StreamReinsPirePirClient::new(hint_rt);
+        let mut x = rng("stream-pir-q");
+        for &idx in &[0usize, 1, 17, 31, 47] {
+            let got = pickup_stream_rlwe(&srv_sm, &cli_sm, &posted_sm[idx].1, &mut x).unwrap();
+            assert_eq!(got, posted_sm[idx].0, "small StreamReinsPIRe-PIR mismatch at slot {idx}");
+        }
+
+        // 2. PRODUCTION Everyday80 (n = 2048, 58-bit Q_STREAM) on a real 4 KiB slot board!
+        //    Verifies exact 29,696 B (29.0 KiB) (A_1, A_2) epoch hint (>550x smaller than 16 MiB SimplePIR!)
+        //    and bit-exact 4 KiB slot recovery!
+        let (board_4k, posted_4k) = random_board(12, 64, 4096, "stream-pir-4k-prod");
+        let seed_4k = stream_pir_seed(12, 64, 4096);
+        let prod_params = StreamReinsPireProfile::Everyday80.params();
+        let (srv_4k, hint_4k) = StreamReinsPirePirServer::new(&board_4k, seed_4k, prod_params).unwrap();
+        // Exact 58-bit 1-block (A_1, A_2) hint size = 2 * 2048 * 58 / 8 = 29,696 B (29.0 KiB)!
+        assert_eq!(hint_4k.blocks(), 1);
+        assert_eq!(hint_4k.mask_wire_bytes(), 29_696);
+        assert!(16 * 1024 * 1024 / hint_4k.mask_wire_bytes() > 550);
+
+        let cli_4k = StreamReinsPirePirClient::new(StreamRlweHint::from_bytes(&hint_4k.to_bytes()).unwrap());
+        let target = 37usize;
+        let got_4k = pickup_stream_rlwe(&srv_4k, &cli_4k, &posted_4k[target].1, &mut x).unwrap();
+        assert_eq!(got_4k, posted_4k[target].0, "Everyday80 4 KiB StreamReinsPIRe-PIR mismatch!");
+
+        // 3. Zero-Hint Packed-RLWE PIR (0 B client hint, n = 2048, Q_STREAM 58-bit, 1 poly / 4 KiB slot)!
+        let packed_srv = PackedRlwePirServer::new(&board_4k, 2048).unwrap();
+        let packed_cli = PackedRlwePirClient::new(64, 4096, 2048).unwrap();
+        let got_packed = pickup_packed_rlwe(&packed_srv, &packed_cli, &posted_4k[target].1, &mut x).unwrap();
+        assert_eq!(got_packed, posted_4k[target].0, "Zero-Hint Packed-RLWE PIR mismatch!");
+    }
+
+    #[test]
     fn xor_pir_is_correct_over_random_boards() {
         for (n, sb) in [(1usize, 40usize), (2, 37), (7, 64), (8, 100), (9, 48), (64, 80), (257, 50)] {
             let (board, posted) = random_board(3, n, sb, &format!("xor-{n}"));
@@ -682,7 +2663,6 @@ mod tests {
         let (_, hint) = LwePirServer::new(&board, [3u8; 32], 64).unwrap();
         let client = LwePirClient::new(hint);
         let mut r = rng("lwe-uni-q");
-        // top 4 bits of the wanted-slot coordinate and of another coordinate, over many fresh queries
         let trials = 3200;
         let mut want = [0u32; 16];
         let mut other = [0u32; 16];
@@ -694,7 +2674,7 @@ mod tests {
         let e = trials as f64 / 16.0;
         for h in [want, other] {
             let chi2: f64 = h.iter().map(|&c| (c as f64 - e).powi(2) / e).sum();
-            assert!(chi2 < 50.0, "chi2 {chi2} with 15 dof: {h:?}"); // p ~ 1e-5
+            assert!(chi2 < 50.0, "chi2 {chi2} with 15 dof: {h:?}");
         }
         assert!(LweParams::standard(0, 8).is_err());
         assert!(LweParams::standard(MAX_LWE_SLOTS + 1, 8).is_err());
@@ -711,7 +2691,6 @@ mod tests {
         let client = std::sync::Arc::new(LwePirClient::new(hint));
         let want: Vec<(usize, Vec<u8>, Receipt)> = (0..12).map(|u| (u, posted[(u * 7 + 3) % 96].0.clone(), posted[(u * 7 + 3) % 96].1)).collect();
 
-        // single-server scheme: a server thread answers queries in arrival order; users send from threads
         let (qtx, qrx) = mpsc::channel::<(usize, LweQuery)>();
         let (atx, arx) = mpsc::channel::<(usize, Vec<u32>)>();
         let srv = thread::spawn(move || {
@@ -739,14 +2718,13 @@ mod tests {
         srv.join().unwrap();
         let mut answers: Vec<(usize, Vec<u32>)> = arx.iter().collect();
         assert_eq!(answers.len(), 12);
-        answers.reverse(); // any arrival order works
+        answers.reverse();
         for (uid, ans) in answers {
             let (_, payload, receipt) = &want[uid];
             let raw = client.recover(&states[&uid], &ans).unwrap();
             assert_eq!(&open_slot(&raw, receipt).unwrap(), payload, "user {uid}");
         }
 
-        // two-server scheme with the same users, answered out of order
         let mut r = rng("async-xor");
         let queries: Vec<_> = want.iter().map(|(uid, _, rc)| (*uid, xor_query(96, rc.slot, &mut r).unwrap())).collect();
         let mut a0: Vec<_> = queries.iter().map(|(u, q)| (*u, xor_answer(&board, &q[0]).unwrap())).collect();
@@ -768,23 +2746,19 @@ mod tests {
         let mut r = rng("integrity-q");
         assert_eq!(&pickup_xor([&board, &replica], receipt, &mut r).unwrap(), payload);
 
-        // a lying server flips a bit in a slot it holds
         let mut bad = replica.clone();
         let off = 10 * bad.slot_bytes + SLOT_HEADER;
         bad.data[off] ^= 1;
         if !payload.is_empty() {
-            // the corrupted slot is in the bad server's selection half of the time
             let outcomes: Vec<_> = (0..24).map(|_| pickup_xor([&board, &bad], receipt, &mut r)).collect();
             assert!(outcomes.iter().any(|o| *o == Err(DeadDropError::Integrity)));
             assert!(outcomes.iter().all(|o| *o == Err(DeadDropError::Integrity) || o.as_ref() == Ok(payload)));
         }
-        // a different (valid) slot's contents, or the wrong epoch, never opens under this receipt
         let other = posted[11].1;
         assert_eq!(open_slot(board.slot(11), receipt), Err(DeadDropError::Integrity));
         assert!(open_slot(board.slot(11), &other).is_ok());
         let wrong_epoch = Receipt { epoch: receipt.epoch + 1, ..*receipt };
         assert_eq!(open_slot(board.slot(10), &wrong_epoch), Err(DeadDropError::Integrity));
-        // a slot whose stored digest matches but whose payload was swapped
         let mut forged = board.slot(10).to_vec();
         if !payload.is_empty() {
             forged[SLOT_HEADER] ^= 0x80;
@@ -793,7 +2767,6 @@ mod tests {
         let mut forged = board.slot(10).to_vec();
         forged[32..36].copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(open_slot(&forged, receipt), Err(DeadDropError::Integrity));
-        // LWE: a corrupted answer decodes to garbage that fails the check
         let (server, hint) = LwePirServer::new(&board, [2u8; 32], 64).unwrap();
         let client = LwePirClient::new(hint);
         let (q, st) = client.query(receipt.slot, &mut r).unwrap();
@@ -812,7 +2785,6 @@ mod tests {
         let (dim, gallery, batch) = (64usize, 300usize, 10usize);
         let mut x = rng("bio");
         let gal: Vec<Vec<f64>> = (0..gallery).map(|_| unit_vec(&mut x, dim)).collect();
-        // queries: noisy copies of known identities, the last two are strangers
         let truth: Vec<Option<usize>> = (0..batch).map(|i| if i < batch - 2 { Some((i * 37 + 5) % gallery) } else { None }).collect();
         let qs: Vec<Vec<f64>> = truth
             .iter()
@@ -821,7 +2793,7 @@ mod tests {
                 None => unit_vec(&mut x, dim),
             })
             .collect();
-        let gal_q = quantize_embeddings(&gal); // gallery rows are people; `G` is dim x gallery
+        let gal_q = quantize_embeddings(&gal);
         let qry_q = quantize_embeddings(&qs);
 
         let search = BiometricSearch::new(batch, dim, gallery).unwrap();
@@ -831,7 +2803,6 @@ mod tests {
         let matches = search.search(&mut out, &qry_q, 1000, threshold).unwrap();
         assert_eq!(out.calls, 1);
 
-        // reference: float argmax of the same quantized vectors
         for (i, m) in matches.iter().enumerate() {
             let (mut best, mut bs) = (0usize, i64::MIN);
             for g in 0..gallery {
@@ -849,7 +2820,6 @@ mod tests {
             }
         }
 
-        // results go onto the epoch board; owners pick up by receipt through both PIR schemes
         let mut board = Board::new(21, 16, 64).unwrap();
         let receipts = post_matches(&mut board, &matches).unwrap();
         let replica = board.clone();
@@ -859,58 +2829,15 @@ mod tests {
         for (m, rc) in matches.iter().zip(&receipts) {
             let a = Match::from_payload(&pickup_xor([&board, &replica], rc, &mut r).unwrap()).unwrap();
             let b = Match::from_payload(&pickup_lwe(&server, &client, rc, &mut r).unwrap()).unwrap();
-            assert_eq!((&a, &b), (m, m));
+            let c = Match::from_payload(&pickup_dpf([&board, &replica], rc, &mut r).unwrap()).unwrap();
+            assert_eq!((&a, &b, &c), (m, m, m));
         }
         assert_eq!(Match::from_payload(&[0; 3]), None);
     }
 
     #[test]
     fn biometric_contraction_range_is_checked() {
-        // 16383 dims of unit-range embeddings still fit; past 2^30 / 2^16 = 16384 they do not
         assert!(BiometricSearch::new(1, 16383, 2).is_ok());
         assert!(matches!(BiometricSearch::new(1, 16385, 2), Err(ProgramError::Range { .. })));
-    }
-
-    /// Timing and sizes for a 16384-slot board; run with `--ignored --nocapture`.
-    #[test]
-    #[ignore]
-    fn measure_pir_costs() {
-        use std::time::Instant;
-        let (n, sb) = (16384usize, 64usize);
-        let mut b = Board::new(1, n, sb).unwrap();
-        let mut x = rng("measure");
-        let mut rcs = Vec::new();
-        for _ in 0..n {
-            let mut p = [0u8; 17];
-            x.bytes(&mut p);
-            rcs.push(b.post(&p).unwrap());
-        }
-        let t = Instant::now();
-        let (server, hint) = LwePirServer::new(&b, [1u8; 32], LWE_DIM).unwrap();
-        let t_setup = t.elapsed();
-        let t = Instant::now();
-        let client = LwePirClient::new(hint);
-        let t_expand = t.elapsed();
-        let params = *client.params();
-        let t = Instant::now();
-        let (q, st) = client.query(777, &mut x).unwrap();
-        let t_query = t.elapsed();
-        let t = Instant::now();
-        let ans = server.answer(&q).unwrap();
-        let t_answer = t.elapsed();
-        let t = Instant::now();
-        let raw = client.recover(&st, &ans).unwrap();
-        let t_recover = t.elapsed();
-        assert!(open_slot(&raw, &rcs[777]).is_ok());
-        eprintln!(
-            "LWE n_slots={n} slot={sb}B: setup(hint) {t_setup:?}, client A-expand {t_expand:?}, query {t_query:?}, answer {t_answer:?}, recover {t_recover:?}; up {} B, down {} B, hint {} B",
-            params.query_bytes(), params.answer_bytes(), params.hint_bytes()
-        );
-        let t = Instant::now();
-        let [q0, q1] = xor_query(n, 777, &mut x).unwrap();
-        let a0 = xor_answer(&b, &q0).unwrap();
-        let a1 = xor_answer(&b, &q1).unwrap();
-        eprintln!("XOR n_slots={n}: query+2 answers {:?}; up {} B/server, down {} B/server", t.elapsed(), q0.0.len(), a0.len());
-        assert!(open_slot(&xor_reconstruct(&a0, &a1), &rcs[777]).is_ok());
     }
 }
