@@ -45,6 +45,8 @@ use thiserror::Error;
 
 const MAX_AUTHENTICATOR_DATA: usize = 1024;
 const MAX_CLIENT_DATA_JSON: usize = 4096;
+/// Maximum ASN.1 DER P-256 ECDSA signature length (canonical max is 72 B; 128 B leaves safe margin).
+const MAX_SIGNATURE_DER: usize = 128;
 /// Maximum serialized `DRGDEL02` bundle accepted by the broker (`768 KiB`, covering both
 /// `Everyday80` ~200 KiB and `Standard128` ~340 KiB proofs with headroom).
 pub const MAX_ZK_BUNDLE_BYTES: usize = 768 << 10;
@@ -153,15 +155,8 @@ impl AnonPoolPolicy {
         if *root == [0u8; 32] {
             return false;
         }
-        let mut found = false;
-        for candidate in &self.valid_pool_roots {
-            let mut diff = 0u8;
-            for i in 0..32 {
-                diff |= candidate[i] ^ root[i];
-            }
-            found |= diff == 0;
-        }
-        found
+        // Pool roots are public on-chain commitments; early exit avoids scanning all 288 slots.
+        self.valid_pool_roots.iter().any(|candidate| candidate == root)
     }
 
     /// Replace `valid_pool_roots` with the deduplicated union of both `DRGPOOL2` rings:
@@ -372,6 +367,7 @@ pub fn verify_passkey_delegation(
     validate_scope(epoch, scope)?;
     if a.authenticator_data.len() > MAX_AUTHENTICATOR_DATA
         || a.client_data_json.len() > MAX_CLIENT_DATA_JSON
+        || a.signature.len() > MAX_SIGNATURE_DER
     {
         return Err(PasskeyError::PayloadTooLarge);
     }
@@ -1062,6 +1058,29 @@ mod tests {
         assert_eq!(
             verify_passkey_delegation(&pin, &chan, 3, &SCOPE, &short),
             Err(PasskeyError::MalformedAuthenticatorData)
+        );
+        let big_sig = PasskeyAssertion {
+            signature: vec![0x30; MAX_SIGNATURE_DER + 1],
+            ..ok.clone()
+        };
+        assert_eq!(
+            verify_passkey_delegation(&pin, &chan, 3, &SCOPE, &big_sig),
+            Err(PasskeyError::PayloadTooLarge)
+        );
+        // Duplicate JSON keys in clientDataJSON must be rejected fail-closed.
+        let dup_origin = format!(
+            r#"{{"type":"webauthn.get","challenge":"{}","origin":"https://evil.example","origin":"{ORIGIN}","crossOrigin":false}}"#,
+            URL_SAFE_NO_PAD.encode(ch)
+        );
+        assert_eq!(
+            verify_passkey_delegation(
+                &pin,
+                &chan,
+                3,
+                &SCOPE,
+                &pk.assert_raw(RP_ID, up_uv, dup_origin.into_bytes()),
+            ),
+            Err(PasskeyError::MalformedClientData)
         );
         let big = PasskeyAssertion {
             client_data_json: vec![b' '; 5000],

@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -24,8 +24,8 @@ use dark_pouw::stream_reinspire::{
     KskUpload, PrestagedMask, StreamLayerParams, StreamMaskPublic, StreamParams, StreamResponse,
 };
 use dreggference_sdk::channel::{
-    ix_channel_signatures, ix_checkpoint_channel, ix_verified_open_attestation, ChannelKeys,
-    ChannelToken, Payees,
+    build_open_anon_pool_v0_tx, decode_address_lookup_table_addresses, ix_channel_signatures,
+    ix_checkpoint_channel, ix_verified_open_attestation, ChannelKeys, ChannelToken, Payees,
 };
 use dreggference_sdk::{anon_pool_pda, anon_pool_vault_pda, pool_nullifier_pda};
 use dreggference_wire::anon_pool::{
@@ -39,8 +39,11 @@ use dreggference_wire::channel::{
 use dreggference_wire::protocol::NATIVE_SOL_MINT;
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value as JsonValue};
 use solana_address::Address;
+use solana_hash::Hash;
 use solana_keypair::Keypair;
+use solana_message::AddressLookupTableAccount;
 use solana_signer::Signer;
 
 use crate::binwire::{
@@ -54,6 +57,7 @@ use crate::chain::{derive_ata, ChainClient, RpcChainClient};
 use crate::channel::{
     hex_decode_fixed, hex_encode, Acknowledgement, AnonPoolLedger, AnonPoolPolicyConfig,
     AttestedResponse, CoSigned, ColumnWatcher, Conviction, Evidence, EvidenceWire, WorkerChannel,
+    MAX_POOL_BUNDLE_BYTES,
 };
 use crate::connections::Permit;
 use crate::inference::{
@@ -64,7 +68,47 @@ use crate::NodeError;
 const MAX_HTTP_BODY: usize = 32 * 1024 * 1024;
 const WORKER_POOL_THREADS: usize = 16;
 const MAX_EVIDENCE_CACHE_PER_CHANNEL: usize = 32;
+/// Maximum base64 length of a `DRGDEL02` anonymous-pool bundle (`768 KiB` decoded).
+const MAX_POOL_BUNDLE_B64_LEN: usize = MAX_POOL_BUNDLE_BYTES.div_ceil(3) * 4 + 4;
+/// Maximum JSON response body accepted from an attestation peer (`4 KiB`).
+const MAX_ATTEST_RESPONSE_BYTES: usize = 4096;
+/// Global cap on concurrent outbound peer-attestation threads (prevents thread-exhaustion DoS).
+const MAX_GLOBAL_PEER_THREADS: usize = 64;
+/// Maximum concurrent background wavefront prestage threads per worker process.
+const MAX_PRESTAGE_THREADS: usize = 8;
+/// Maximum cached sessions / channels per worker before refusing new entries (memory cap).
+const MAX_SESSIONS: usize = 4096;
+const MAX_CHANNELS: usize = 4096;
+/// Timeout waiting for background wavefront prestage so a stalled/failed prestage never deadlocks.
+const PRESTAGE_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 pub const STREAM_CRS: [u8; 32] = *b"dreggference/stream-reinspire/v1";
+
+static ACTIVE_PEER_THREADS: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_PRESTAGE_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// RAII counter slot for bounding background thread concurrency.
+struct ThreadSlot(&'static AtomicUsize);
+
+impl ThreadSlot {
+    fn try_acquire(counter: &'static AtomicUsize, max: usize) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= max {
+                return None;
+            }
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(Self(counter)),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+impl Drop for ThreadSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 // -----------------------------------------------------------------------------------------------
 // Bounded Connection Worker Pool (`0` per-request thread spawns)
@@ -637,6 +681,7 @@ fn decode_i64_slice(s: &str) -> Result<Vec<i64>, NodeError> {
 // Persistent HTTP/1.1 `Keep-Alive` Framing (`application/json` & `application/octet-stream`)
 // -----------------------------------------------------------------------------------------------
 
+#[derive(Debug)]
 struct HttpReq {
     method: String,
     path: String,
@@ -678,9 +723,10 @@ fn read_http_request_keepalive(
     let path = parts.next().unwrap_or("").to_string();
     let version = parts.next().unwrap_or("HTTP/1.1");
     let mut keep_alive = !version.eq_ignore_ascii_case("HTTP/1.0");
-    let mut content_len = 0usize;
+    let mut content_len: Option<usize> = None;
     let mut content_type = String::new();
     let mut header_bytes = n;
+    let mut header_count = 0usize;
     loop {
         let mut line = String::new();
         let ln = {
@@ -691,7 +737,8 @@ fn read_http_request_keepalive(
             break;
         }
         header_bytes += ln;
-        if header_bytes > 32 * 1024 {
+        header_count += 1;
+        if header_bytes > 32 * 1024 || header_count > 128 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "HTTP headers too large",
@@ -700,10 +747,28 @@ fn read_http_request_keepalive(
         if let Some((k, v)) = line.split_once(':') {
             let k = k.trim();
             let v = v.trim();
-            if k.eq_ignore_ascii_case("content-length") {
-                if let Ok(len) = v.parse::<usize>() {
-                    content_len = len;
+            if k.eq_ignore_ascii_case("transfer-encoding") {
+                // Fail closed on Transfer-Encoding (chunked/etc.) to prevent HTTP request smuggling.
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Transfer-Encoding is not supported",
+                ));
+            } else if k.eq_ignore_ascii_case("content-length") {
+                let len = v.parse::<usize>().map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "malformed Content-Length header",
+                    )
+                })?;
+                if let Some(prev) = content_len {
+                    if prev != len {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "conflicting duplicate Content-Length headers",
+                        ));
+                    }
                 }
+                content_len = Some(len);
             } else if k.eq_ignore_ascii_case("content-type") {
                 content_type = v.to_ascii_lowercase();
             } else if k.eq_ignore_ascii_case("connection") {
@@ -715,15 +780,31 @@ fn read_http_request_keepalive(
             }
         }
     }
+    let content_len = content_len.unwrap_or(0);
     if content_len > MAX_HTTP_BODY {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "body exceeds 32 MiB limit",
         ));
     }
-    let mut body = vec![0u8; content_len];
+    // Read incrementally (never pre-allocate 32 MiB up front before receiving bytes, preventing
+    // single-packet OOM DoS from stalled clients advertising a huge Content-Length).
+    let mut body = Vec::with_capacity(content_len.min(64 * 1024));
     if content_len > 0 {
-        reader.read_exact(&mut body)?;
+        let mut remaining = content_len;
+        let mut chunk = [0u8; 16 * 1024];
+        while remaining > 0 {
+            let want = remaining.min(chunk.len());
+            let got = reader.read(&mut chunk[..want])?;
+            if got == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated HTTP request body",
+                ));
+            }
+            body.extend_from_slice(&chunk[..got]);
+            remaining -= got;
+        }
     }
     Ok(Some(HttpReq {
         method,
@@ -818,7 +899,7 @@ impl WorkerState {
         }
         let uploads = session.uploads.clone();
         let prestaged = Arc::clone(&session.prestaged);
-        thread::spawn(move || {
+        let run_work = move || {
             for (m_idx, srv) in to_run {
                 let res = srv
                     .prestage(&uploads)
@@ -829,7 +910,16 @@ impl WorkerState {
                 map.insert(m_idx, res);
                 cv.notify_all();
             }
-        });
+        };
+        if let Some(slot) = ThreadSlot::try_acquire(&ACTIVE_PRESTAGE_THREADS, MAX_PRESTAGE_THREADS) {
+            thread::spawn(move || {
+                let _slot = slot;
+                run_work();
+            });
+        } else {
+            // Bounded concurrency fallback: execute inline instead of unbounded thread fan-out.
+            run_work();
+        }
     }
 
     fn stage_session_ksk(&self, session_id: String, uploads: Vec<KskUpload>, matrix_idx: usize) {
@@ -838,10 +928,15 @@ impl WorkerState {
             prestaged: Arc::new((Mutex::new(BTreeMap::new()), Condvar::new())),
             started: Mutex::new(BTreeSet::new()),
         });
-        self.sessions
-            .lock()
-            .unwrap()
-            .insert(session_id, Arc::clone(&staged));
+        {
+            let mut sessions = self.sessions.lock().unwrap();
+            if sessions.len() >= MAX_SESSIONS && !sessions.contains_key(&session_id) {
+                if let Some(oldest) = sessions.keys().next().cloned() {
+                    sessions.remove(&oldest);
+                }
+            }
+            sessions.insert(session_id, Arc::clone(&staged));
+        }
         self.trigger_wavefront_prestage(&staged, matrix_idx.min(self.matrices.len().saturating_sub(1)));
     }
 
@@ -851,13 +946,27 @@ impl WorkerState {
         matrix_idx: usize,
     ) -> Result<Arc<PrestagedMask>, String> {
         self.trigger_wavefront_prestage(session, matrix_idx);
+        let deadline = Instant::now() + PRESTAGE_WAIT_TIMEOUT;
         let (lock, cv) = &*session.prestaged;
         let mut map = lock.lock().unwrap();
         loop {
             if let Some(res) = map.get(&matrix_idx) {
                 return res.clone();
             }
-            map = cv.wait(map).unwrap();
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(format!(
+                    "prestage timed out after {}s for matrix {matrix_idx}",
+                    PRESTAGE_WAIT_TIMEOUT.as_secs()
+                ));
+            };
+            let (next_map, wait_res) = cv.wait_timeout(map, remaining).unwrap();
+            map = next_map;
+            if wait_res.timed_out() && !map.contains_key(&matrix_idx) {
+                return Err(format!(
+                    "prestage timed out after {}s for matrix {matrix_idx}",
+                    PRESTAGE_WAIT_TIMEOUT.as_secs()
+                ));
+            }
         }
     }
 
@@ -1804,11 +1913,125 @@ fn handle_pool_merkle_proof_post(state: &WorkerState, body: &[u8]) -> (&'static 
     respond_pool_merkle_proof(state, pool_id, req.leaf_index)
 }
 
+/// RAII guard releasing an in-flight nullifier reservation if an open aborts before commit.
+struct InFlightNullifierGuard {
+    ledger: Arc<Mutex<AnonPoolLedger>>,
+    nullifier: [u8; 32],
+    committed: bool,
+}
+
+impl Drop for InFlightNullifierGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            if let Ok(mut g) = self.ledger.lock() {
+                g.release_in_flight(&self.nullifier);
+            }
+        }
+    }
+}
+
+/// Submit a signed Solana `v0` transaction (`VersionedTransaction`) with an on-chain Address
+/// Lookup Table via JSON-RPC `sendTransaction` and wait for confirmation.
+fn submit_v0_open_anon_pool_rpc(
+    rpc_url: &str,
+    rpc: &RpcChainClient,
+    payer: &Keypair,
+    att_ix: solana_instruction::Instruction,
+    open_ix: solana_instruction::Instruction,
+    alt_address: Address,
+) -> Result<String, String> {
+    let alt_data = rpc
+        .get_account_data(&alt_address)
+        .map_err(|e| format!("fetch lookup table {alt_address}: {e}"))?
+        .ok_or_else(|| format!("lookup table account {alt_address} not found on chain"))?;
+    let alt_addresses = decode_address_lookup_table_addresses(&alt_data)?;
+    let lookup_table = AddressLookupTableAccount {
+        key: alt_address,
+        addresses: alt_addresses,
+    };
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(30))
+        .build();
+    let rpc_call = |method: &str, params: JsonValue| -> Result<JsonValue, String> {
+        let payload = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let resp: JsonValue = agent
+            .post(rpc_url)
+            .set("Content-Type", "application/json")
+            .send_json(payload)
+            .map_err(|e| format!("RPC {method} transport: {e}"))?
+            .into_json()
+            .map_err(|e| format!("RPC {method} json: {e}"))?;
+        if let Some(err) = resp.get("error") {
+            return Err(format!("RPC {method} error: {err}"));
+        }
+        resp.get("result")
+            .cloned()
+            .ok_or_else(|| format!("RPC {method} missing result"))
+    };
+
+    let bh_res = rpc_call("getLatestBlockhash", json!([{"commitment": "confirmed"}]))?;
+    let bh_str = bh_res["value"]["blockhash"]
+        .as_str()
+        .ok_or_else(|| format!("missing blockhash in {bh_res}"))?;
+    let bh_bytes = bs58::decode(bh_str)
+        .into_vec()
+        .map_err(|e| format!("decode blockhash: {e}"))?;
+    let bh_arr: [u8; 32] = bh_bytes
+        .try_into()
+        .map_err(|_| "decoded blockhash is not 32 bytes".to_string())?;
+    let blockhash = Hash::new_from_array(bh_arr);
+
+    let (_v0_tx, wire) =
+        build_open_anon_pool_v0_tx(payer, att_ix, open_ix, blockhash, Some(lookup_table))?;
+    let b64 = BASE64.encode(&wire);
+    let send_res = rpc_call(
+        "sendTransaction",
+        json!([b64, {"encoding": "base64", "preflightCommitment": "confirmed", "skipPreflight": false, "maxSupportedTransactionVersion": 0}]),
+    )?;
+    let sig = send_res
+        .as_str()
+        .ok_or_else(|| format!("sendTransaction returned non-string: {send_res}"))?
+        .to_string();
+
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while Instant::now() < deadline {
+        let st = rpc_call(
+            "getSignatureStatuses",
+            json!([[sig], {"searchTransactionHistory": true}]),
+        )?;
+        if let Some(entry) = st["value"].as_array().and_then(|a| a.first()) {
+            if !entry.is_null() {
+                if let Some(err) = entry.get("err") {
+                    if !err.is_null() {
+                        return Err(format!("v0 open tx failed on chain: {err}"));
+                    }
+                }
+                let status = entry
+                    .get("confirmationStatus")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if status == "confirmed" || status == "finalized" {
+                    return Ok(sig);
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    Err(format!("v0 open tx confirmation timeout for {sig}"))
+}
+
 fn handle_pool_open_channel(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u8>) {
     let req: PoolOpenChannelRequest = match serde_json::from_slice(body) {
         Ok(r) => r,
         Err(e) => return ("400 Bad Request", err_json(e)),
     };
+    if req.bundle_b64.len() > MAX_POOL_BUNDLE_B64_LEN {
+        return (
+            "413 Payload Too Large",
+            err_json("bundle_b64 exceeds maximum DRGDEL02 bundle size"),
+        );
+    }
     let pool_id = match hex_decode_fixed::<32>(&req.pool_id_hex) {
         Ok(id) => id,
         Err(e) => return ("400 Bad Request", err_json(e)),
@@ -1817,6 +2040,12 @@ fn handle_pool_open_channel(state: &WorkerState, body: &[u8]) -> (&'static str, 
         Ok(b) => b,
         Err(e) => return ("400 Bad Request", err_json(e)),
     };
+    if bundle_bytes.len() > MAX_POOL_BUNDLE_BYTES {
+        return (
+            "413 Payload Too Large",
+            err_json("decoded bundle exceeds 768 KiB limit"),
+        );
+    }
     let refund_owner = match &req.refund_owner_hex {
         Some(h) => match hex_decode_fixed::<32>(h) {
             Ok(pk) => Some(pk),
@@ -1829,13 +2058,34 @@ fn handle_pool_open_channel(state: &WorkerState, body: &[u8]) -> (&'static str, 
         Ok(l) => l,
         Err(e) => return e,
     };
-    let guard = ledger.lock().unwrap();
-    let prepared = match guard.prepare_open_channel(
-        &bundle_bytes,
-        req.open_slot,
-        refund_owner,
-        current_slot,
-    ) {
+
+    // Phase 1 (under lock, microseconds): policy/root/nullifier precheck + atomic in-flight reservation.
+    let (pending, vault, peers, peer_keys, deadline, lookup_table) = {
+        let mut guard = ledger.lock().unwrap();
+        let pending = match guard.precheck_and_reserve_open_channel(
+            &bundle_bytes,
+            req.open_slot,
+            refund_owner,
+            current_slot,
+        ) {
+            Ok(p) => p,
+            Err(e) => return (e.http_status(), err_json(e)),
+        };
+        let vault = guard.vault().clone();
+        let peers = guard.policy().attest_peers.clone();
+        let peer_keys = guard.policy().attest_peer_keys.clone();
+        let deadline = guard.policy().attest_deadline;
+        let lookup_table = guard.policy().lookup_table;
+        (pending, vault, peers, peer_keys, deadline, lookup_table)
+    };
+    let mut in_flight = InFlightNullifierGuard {
+        ledger: Arc::clone(&ledger),
+        nullifier: pending.prepared.claim.nullifier,
+        committed: false,
+    };
+
+    // Phase 2 (lock-free, multi-core parallel): full zero-knowledge proof verification!
+    let prepared = match pending.verify_zk_proof() {
         Ok(p) => p,
         Err(e) => return (e.http_status(), err_json(e)),
     };
@@ -1843,10 +2093,6 @@ fn handle_pool_open_channel(state: &WorkerState, body: &[u8]) -> (&'static str, 
     // This node verified the bundle; if it is a pinned attester it vouches for the claim.
     let message = prepared.claim.verified_open_message();
     let node_pk = state.worker_sk.verifying_key().to_bytes();
-    let vault = guard.vault().clone();
-    let peers = guard.policy().attest_peers.clone();
-    let deadline = guard.policy().attest_deadline;
-    drop(guard);
     let node_attestation = vault
         .slot_of(&node_pk)
         .map(|_| (node_pk, state.worker_sk.sign(&message).to_bytes()));
@@ -1862,11 +2108,12 @@ fn handle_pool_open_channel(state: &WorkerState, body: &[u8]) -> (&'static str, 
             worker_hex: hex_encode(&node_pk),
             model_id: state.model_id,
         };
-        quorum = match collect_quorum_attestations(
+        quorum = match collect_quorum_attestations_pinned(
             &vault,
             &prepared.claim,
             node_attestation,
             &peers,
+            &peer_keys,
             &peer_req,
             deadline,
         ) {
@@ -1885,12 +2132,6 @@ fn handle_pool_open_channel(state: &WorkerState, body: &[u8]) -> (&'static str, 
             );
         }
         if let Some(ref rpc_url) = state.rpc_url {
-            if quorum.signers.len() > POOL_ATTEST_K_MAX_LEGACY_TX {
-                return (
-                    "501 Not Implemented",
-                    err_json("an attested open with k > 3 fits the packet only as a v0 transaction with the pool's lookup table; this node submits legacy transactions"),
-                );
-            }
             let att_ix = match ix_verified_open_attestation(&quorum.signers, 1) {
                 Ok(ix) => ix,
                 Err(e) => return ("500 Internal Server Error", err_json(format!("{e:?}"))),
@@ -1899,10 +2140,30 @@ fn handle_pool_open_channel(state: &WorkerState, body: &[u8]) -> (&'static str, 
                 Ok(r) => r,
                 Err(e) => return ("500 Internal Server Error", err_json(e)),
             };
-            let ixs = [att_ix, prepared.open_ix.clone()];
-            match rpc.send_and_confirm(&ixs, &state.worker_kp, &[&state.worker_kp]) {
-                Ok(tx) => tx_signature = Some(tx.signature),
-                Err(e) => return ("500 Internal Server Error", err_json(e)),
+            if quorum.signers.len() > POOL_ATTEST_K_MAX_LEGACY_TX || lookup_table.is_some() {
+                let Some(alt_addr) = lookup_table else {
+                    return (
+                        "400 Bad Request",
+                        err_json("an attested open with k > 3 requires policy.lookup_table (Solana Address Lookup Table) for v0 packet MTU fit"),
+                    );
+                };
+                match submit_v0_open_anon_pool_rpc(
+                    rpc_url,
+                    &rpc,
+                    &state.worker_kp,
+                    att_ix,
+                    prepared.open_ix.clone(),
+                    alt_addr,
+                ) {
+                    Ok(sig) => tx_signature = Some(sig),
+                    Err(e) => return ("500 Internal Server Error", err_json(e)),
+                }
+            } else {
+                let ixs = [att_ix, prepared.open_ix.clone()];
+                match rpc.send_and_confirm(&ixs, &state.worker_kp, &[&state.worker_kp]) {
+                    Ok(tx) => tx_signature = Some(tx.signature),
+                    Err(e) => return ("500 Internal Server Error", err_json(e)),
+                }
             }
         }
     }
@@ -1911,19 +2172,28 @@ fn handle_pool_open_channel(state: &WorkerState, body: &[u8]) -> (&'static str, 
     if let Err(e) = guard.commit_open_channel(&prepared) {
         return (e.http_status(), err_json(e));
     }
+    in_flight.committed = true;
     drop(guard);
 
-    // Enroll the newly opened unlinkable inference channel on the worker immediately!
-    state.channels.lock().unwrap().insert(
-        prepared.binding.channel_pda,
-        WorkerChannel::new(
+    // Enroll the newly opened unlinkable inference channel on the worker immediately (bounded map).
+    {
+        let mut channels = state.channels.lock().unwrap();
+        if channels.len() >= MAX_CHANNELS && !channels.contains_key(&prepared.binding.channel_pda) {
+            if let Some(oldest) = channels.keys().next().copied() {
+                channels.remove(&oldest);
+            }
+        }
+        channels.insert(
             prepared.binding.channel_pda,
-            prepared.binding.pk_chan,
-            state.model_id,
-            prepared.binding.denomination,
-            state.worker_sk.clone(),
-        ),
-    );
+            WorkerChannel::new(
+                prepared.binding.channel_pda,
+                prepared.binding.pk_chan,
+                state.model_id,
+                prepared.binding.denomination,
+                state.worker_sk.clone(),
+            ),
+        );
+    }
 
     let (pool_pda, _) = anon_pool_pda(&state.program_id, &pool_id);
     let (pool_vault_pda, _) = anon_pool_vault_pda(&state.program_id, &pool_id);
@@ -1968,6 +2238,12 @@ fn handle_pool_attest_open(state: &WorkerState, body: &[u8]) -> (&'static str, V
         Ok(r) => r,
         Err(e) => return ("400 Bad Request", err_json(e)),
     };
+    if req.bundle_b64.len() > MAX_POOL_BUNDLE_B64_LEN {
+        return (
+            "413 Payload Too Large",
+            err_json("bundle_b64 exceeds maximum DRGDEL02 bundle size"),
+        );
+    }
     let parsed = (|| {
         let pool_id = hex_decode_fixed::<32>(&req.pool_id_hex)?;
         let worker = hex_decode_fixed::<32>(&req.worker_hex)?;
@@ -1977,6 +2253,9 @@ fn handle_pool_attest_open(state: &WorkerState, body: &[u8]) -> (&'static str, V
             .map(hex_decode_fixed::<32>)
             .transpose()?;
         let bundle = BASE64.decode(&req.bundle_b64).map_err(|e| e.to_string())?;
+        if bundle.len() > MAX_POOL_BUNDLE_BYTES {
+            return Err("decoded bundle exceeds 768 KiB limit".into());
+        }
         Ok::<_, String>((pool_id, worker, refund_owner, bundle))
     })();
     let (pool_id, worker, refund_owner, bundle) = match parsed {
@@ -1988,24 +2267,30 @@ fn handle_pool_attest_open(state: &WorkerState, body: &[u8]) -> (&'static str, V
         Err(e) => return e,
     };
     let node_pk = state.worker_sk.verifying_key().to_bytes();
-    let guard = ledger.lock().unwrap();
-    if guard.vault().slot_of(&node_pk).is_none() {
-        return (
-            "403 Forbidden",
-            err_json("this node is not a pinned attester of the pool"),
-        );
-    }
-    let claim = match guard.attest_open(
-        &bundle,
-        req.open_slot,
-        refund_owner,
-        Address::new_from_array(worker),
-        req.model_id,
-    ) {
+    let pending = {
+        let guard = ledger.lock().unwrap();
+        if guard.vault().slot_of(&node_pk).is_none() {
+            return (
+                "403 Forbidden",
+                err_json("this node is not a pinned attester of the pool"),
+            );
+        }
+        match guard.precheck_attest_open(
+            &bundle,
+            req.open_slot,
+            refund_owner,
+            Address::new_from_array(worker),
+            req.model_id,
+        ) {
+            Ok(p) => p,
+            Err(e) => return (e.http_status(), err_json(e)),
+        }
+    };
+    // Run CPU-intensive ZK proof verification completely lock-free!
+    let claim = match pending.verify_zk_proof() {
         Ok(c) => c,
         Err(e) => return (e.http_status(), err_json(e)),
     };
-    drop(guard);
     let signature = state.worker_sk.sign(&claim.verified_open_message());
     let resp = PoolAttestOpenResponse {
         pool_id_hex: hex_encode(&pool_id),
@@ -2066,6 +2351,34 @@ pub fn collect_quorum_attestations<D: AsRef<[u8]>>(
     req: &PoolAttestOpenRequest,
     deadline: Duration,
 ) -> Result<QuorumCollection, NodeError> {
+    collect_quorum_attestations_pinned(
+        vault,
+        claim,
+        own,
+        peers,
+        &BTreeMap::new(),
+        req,
+        deadline,
+    )
+}
+
+/// Hardened quorum attestation collector with:
+/// - bounded global peer-fetch thread concurrency (`MAX_GLOBAL_PEER_THREADS`),
+/// - capped peer response body reading (`MAX_ATTEST_RESPONSE_BYTES = 4 KiB`),
+/// - `pool_id_hex` verification against `claim.pool_id`,
+/// - optional URL -> pubkey pinning (`peer_keys`), blaming any peer returning a mismatched key,
+/// - honest-peer anti-framing: a valid signature echoing a remote peer's key on an unpinned URL
+///   cannot frame an honest peer as malicious (while invalid signatures and self-replays of `own`
+///   are strictly blamed).
+pub fn collect_quorum_attestations_pinned<D: AsRef<[u8]>>(
+    vault: &PoolVaultState<D>,
+    claim: &PoolOpenClaim,
+    own: Option<([u8; 32], [u8; 64])>,
+    peers: &[String],
+    peer_keys: &BTreeMap<String, [u8; 32]>,
+    req: &PoolAttestOpenRequest,
+    deadline: Duration,
+) -> Result<QuorumCollection, NodeError> {
     let start = Instant::now();
     let mut builder = OpenQuorumBuilder::new(vault, claim)
         .map_err(|e| NodeError::Serialization(format!("pool roster: {e:?}")))?;
@@ -2074,6 +2387,8 @@ pub fn collect_quorum_attestations<D: AsRef<[u8]>>(
             .is_ok_and(|vk| vk.verify_strict(msg, &Signature::from_bytes(sig)).is_ok())
     };
     let strict = hfhss_wire::ed25519_strict::strict_point;
+    let claim_msg = claim.verified_open_message();
+    let own_pk = own.map(|(pk, _)| pk);
     let mut out = QuorumCollection {
         threshold: usize::from(vault.threshold_k()),
         ..QuorumCollection::default()
@@ -2085,23 +2400,53 @@ pub fn collect_quorum_attestations<D: AsRef<[u8]>>(
     }
     let body =
         Arc::new(serde_json::to_vec(req).map_err(|e| NodeError::Serialization(e.to_string()))?);
+    let expected_pool_id = claim.pool_id;
     let (tx, rx) = mpsc::channel();
+    let mut answered = vec![builder.is_complete(); peers.len()];
     if !builder.is_complete() {
+        let connect_timeout = deadline.min(Duration::from_secs(5));
         for (i, peer) in peers.iter().enumerate() {
+            let Some(slot) = ThreadSlot::try_acquire(&ACTIVE_PEER_THREADS, MAX_GLOBAL_PEER_THREADS)
+            else {
+                answered[i] = true;
+                out.unavailable.push((
+                    peer.clone(),
+                    "peer fan-out concurrency cap reached".to_string(),
+                ));
+                continue;
+            };
             let (tx, body) = (tx.clone(), Arc::clone(&body));
             let url = format!("{}/v1/pool/attest-open", peer.trim_end_matches('/'));
             thread::spawn(move || {
-                let agent = ureq::AgentBuilder::new().timeout(deadline).build();
+                let _slot = slot;
+                let agent = ureq::AgentBuilder::new()
+                    .timeout_connect(connect_timeout)
+                    .timeout(deadline)
+                    .build();
                 let answer = agent
                     .post(&url)
                     .set("Content-Type", "application/json")
                     .send_bytes(&body)
                     .map_err(ureq_err_msg)
                     .and_then(|r| {
-                        r.into_json::<PoolAttestOpenResponse>()
+                        let mut buf = Vec::with_capacity(512);
+                        r.into_reader()
+                            .take(MAX_ATTEST_RESPONSE_BYTES as u64 + 1)
+                            .read_to_end(&mut buf)
+                            .map_err(|e| format!("read response: {e}"))?;
+                        if buf.len() > MAX_ATTEST_RESPONSE_BYTES {
+                            return Err(format!(
+                                "peer response exceeds {MAX_ATTEST_RESPONSE_BYTES} B limit"
+                            ));
+                        }
+                        serde_json::from_slice::<PoolAttestOpenResponse>(&buf)
                             .map_err(|e| format!("malformed response: {e}"))
                     })
                     .and_then(|r| {
+                        let resp_pool = hex_decode_fixed::<32>(&r.pool_id_hex)?;
+                        if resp_pool != expected_pool_id {
+                            return Err("response pool_id does not match requested pool".into());
+                        }
                         Ok((
                             hex_decode_fixed::<32>(&r.attester_hex)?,
                             hex_decode_fixed::<64>(&r.signature_hex)?,
@@ -2112,7 +2457,6 @@ pub fn collect_quorum_attestations<D: AsRef<[u8]>>(
         }
     }
     drop(tx);
-    let mut answered = vec![builder.is_complete(); peers.len()];
     while !builder.is_complete() {
         let Some(left) = deadline.checked_sub(start.elapsed()) else {
             break;
@@ -2123,11 +2467,39 @@ pub fn collect_quorum_attestations<D: AsRef<[u8]>>(
         answered[i] = true;
         match answer {
             Err(e) => out.unavailable.push((peers[i].clone(), e)),
-            Ok((pk, sig)) => match builder.offer(&pk, &sig, verify, strict) {
-                Ok(_) => {}
-                Err(r) if r.blames_peer() => out.blamed.push((peers[i].clone(), r)),
-                Err(_) => out.surplus.push(peers[i].clone()),
-            },
+            Ok((pk, sig)) => {
+                // If this peer URL is pinned to a specific attester pubkey, reject spoofing immediately.
+                let peer_norm = peers[i].trim_end_matches('/');
+                if let Some(expected_pk) = peer_keys
+                    .get(&peers[i])
+                    .or_else(|| peer_keys.get(peer_norm))
+                {
+                    if expected_pk != &pk {
+                        out.blamed.push((peers[i].clone(), QuorumReject::NotPinned));
+                        continue;
+                    }
+                }
+                match builder.offer(&pk, &sig, verify, strict) {
+                    Ok(_) => {}
+                    Err(QuorumReject::Duplicate) => {
+                        // Distinguish unambiguous misbehavior from unpinned valid-signature echo:
+                        // 1. A bad signature claiming an already-seen key is always `BadSignature`.
+                        // 2. Echoing our own locally-signed key is unambiguously a replay (`Duplicate`).
+                        // 3. A valid signature for another remote peer's key (unpinned URL) cannot
+                        //    reliably identify which responder echoed, so treat as `surplus` instead
+                        //    of framing an honest peer!
+                        if own_pk == Some(pk) {
+                            out.blamed.push((peers[i].clone(), QuorumReject::Duplicate));
+                        } else if !verify(&pk, &claim_msg, &sig) {
+                            out.blamed.push((peers[i].clone(), QuorumReject::BadSignature));
+                        } else {
+                            out.surplus.push(peers[i].clone());
+                        }
+                    }
+                    Err(r) if r.blames_peer() => out.blamed.push((peers[i].clone(), r)),
+                    Err(_) => out.surplus.push(peers[i].clone()),
+                }
+            }
         }
     }
     out.pending = peers
@@ -2626,8 +2998,14 @@ impl HttpWorkerClient {
             .map_err(|e| NodeError::Http(e.to_string()))?;
         let mut out = Vec::new();
         resp.into_reader()
+            .take(MAX_HTTP_BODY as u64 + 1)
             .read_to_end(&mut out)
             .map_err(NodeError::Io)?;
+        if out.len() > MAX_HTTP_BODY {
+            return Err(NodeError::Http(
+                "HTTP /bin response exceeds 32 MiB limit".into(),
+            ));
+        }
         let len = out.len();
         let decoded = DrgBinFrame::decode_http_body(&out)?;
         if decoded.op == OP_ERROR {
@@ -3194,6 +3572,8 @@ mod tests {
                     attesters: attesters.clone(),
                     attest_peers: peers,
                     attest_deadline: Duration::from_secs(120),
+                    attest_peer_keys: BTreeMap::new(),
+                    lookup_table: None,
                 },
             )
             .unwrap()
@@ -3476,6 +3856,8 @@ mod tests {
                 attesters: test_attesters(&worker_kp),
                 attest_peers: Vec::new(),
                 attest_deadline: Duration::from_secs(5),
+                attest_peer_keys: BTreeMap::new(),
+                lookup_table: None,
             },
         )
         .unwrap();
@@ -3883,6 +4265,8 @@ mod tests {
                 attesters: test_attesters(&worker_kp),
                 attest_peers: Vec::new(),
                 attest_deadline: Duration::from_secs(5),
+                attest_peer_keys: BTreeMap::new(),
+                lookup_table: None,
             },
         )
         .unwrap();
@@ -4009,6 +4393,8 @@ mod tests {
                 attesters: test_attesters(&worker_kp),
                 attest_peers: Vec::new(),
                 attest_deadline: Duration::from_secs(5),
+                attest_peer_keys: BTreeMap::new(),
+                lookup_table: None,
             },
         )
         .unwrap();
@@ -4138,5 +4524,280 @@ mod tests {
             .unwrap();
         assert_eq!(open.pool_root_hex, hex_encode(&root_5));
         assert!(open.node_attestation_hex.is_some());
+    }
+
+    #[test]
+    fn http_keepalive_rejects_smuggling_and_truncated_oom_body() {
+        use std::net::TcpListener;
+
+        let check_raw = |raw: &'static [u8]| -> std::io::Result<Option<HttpReq>> {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let t = thread::spawn(move || {
+                let mut client = TcpStream::connect(addr).unwrap();
+                client.write_all(raw).unwrap();
+                client.shutdown(std::net::Shutdown::Write).unwrap();
+            });
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let res = read_http_request_keepalive(&mut reader);
+            t.join().unwrap();
+            res
+        };
+
+        // 1. Transfer-Encoding: chunked is rejected fail-closed (no request smuggling).
+        let err = check_raw(
+            b"POST /info HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Transfer-Encoding"), "{err}");
+
+        // 2. Conflicting duplicate Content-Length headers are rejected fail-closed.
+        let err = check_raw(
+            b"POST /info HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Content-Length"), "{err}");
+
+        // 3. Stalled/truncated 32 MiB Content-Length does NOT OOM-preallocate and fails cleanly on EOF.
+        let err = check_raw(
+            b"POST /info HTTP/1.1\r\nHost: localhost\r\nContent-Length: 33554432\r\n\r\nshort",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn quorum_collection_pinned_keys_catch_echoer_and_unpinned_echo_does_not_frame_honest_peer() {
+        use dreggference_wire::anon_pool::{PoolAttester, PoolQuorumPolicy, PoolVaultState};
+
+        let pool_id = [0x88u8; 32];
+        let sk_a = SigningKey::from_bytes(&[0x11; 32]);
+        let sk_b = SigningKey::from_bytes(&[0x22; 32]);
+        let sk_c = SigningKey::from_bytes(&[0x33; 32]);
+        let pk_a = sk_a.verifying_key().to_bytes();
+        let pk_b = sk_b.verifying_key().to_bytes();
+        let pk_c = sk_c.verifying_key().to_bytes();
+        let attesters = vec![
+            PoolAttester { key: pk_a, vendor: 1 },
+            PoolAttester { key: pk_b, vendor: 2 },
+            PoolAttester { key: pk_c, vendor: 3 },
+        ];
+        let vault = PoolVaultState::new_boxed(
+            &pool_id,
+            250,
+            &PoolQuorumPolicy {
+                threshold_k: 2,
+                num_attesters: 3,
+                max_per_vendor: 1,
+            },
+            &attesters,
+            hfhss_wire::ed25519_strict::strict_point,
+        )
+        .unwrap();
+        let claim = PoolOpenClaim {
+            pool_id,
+            depth: 10,
+            pool_root: [0x12; 32],
+            ticket_nonce: spend_ticket_nonce(&pool_id),
+            nullifier: [0x34; 32],
+            chan_nym: [0x56; 32],
+            channel_pda: [0x78; 32],
+            amount: 100_000_000,
+        };
+        let msg = claim.verified_open_message();
+        let sig_b = sk_b.sign(&msg).to_bytes();
+
+        // Spawn two HTTP peers that BOTH serve B's valid signature: peer1 is an echoer (malicious),
+        // peer2 is honest B.
+        let serve_sig = |resp_body: Vec<u8>, delay_ms: u64| -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            thread::spawn(move || {
+                for _ in 0..2 {
+                    let Ok((mut s, _)) = listener.accept() else { break };
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf);
+                    if delay_ms > 0 {
+                        thread::sleep(Duration::from_millis(delay_ms));
+                    }
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(&resp_body);
+                }
+            });
+            format!("http://{addr}")
+        };
+        let valid_b_json = serde_json::to_vec(&PoolAttestOpenResponse {
+            pool_id_hex: hex_encode(&pool_id),
+            attester_hex: hex_encode(&pk_b),
+            signature_hex: hex_encode(&sig_b),
+        })
+        .unwrap();
+        let echoer_url = serve_sig(valid_b_json.clone(), 0);
+        let honest_b_url = serve_sig(valid_b_json, 40);
+
+        let peer_req = PoolAttestOpenRequest {
+            pool_id_hex: hex_encode(&pool_id),
+            bundle_b64: String::new(),
+            open_slot: 1,
+            refund_owner_hex: None,
+            worker_hex: hex_encode(&pk_a),
+            model_id: 1,
+        };
+
+        // Case 1 (unpinned): echoer races ahead with B's valid sig; honest B arriving second is
+        // classified as `surplus`, NEVER framed in `blamed`!
+        let unpinned = collect_quorum_attestations(
+            &vault,
+            &claim,
+            None,
+            &[echoer_url.clone(), honest_b_url.clone()],
+            &peer_req,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert!(unpinned.blamed.is_empty(), "honest peer must not be framed: {:?}", unpinned.blamed);
+        assert_eq!(unpinned.signers.len(), 1);
+        assert_eq!(unpinned.surplus, vec![honest_b_url.clone()]);
+
+        // Case 2 (pinned URL -> pubkey): echoer URL is pinned to C's key, so returning B's key
+        // immediately blames `echoer_url` while honest B is accepted!
+        let mut pinned_keys = BTreeMap::new();
+        pinned_keys.insert(echoer_url.clone(), pk_c);
+        pinned_keys.insert(honest_b_url.clone(), pk_b);
+        let pinned = collect_quorum_attestations_pinned(
+            &vault,
+            &claim,
+            None,
+            &[echoer_url.clone(), honest_b_url.clone()],
+            &pinned_keys,
+            &peer_req,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert_eq!(pinned.blamed, vec![(echoer_url, QuorumReject::NotPinned)]);
+        assert_eq!(pinned.signers, vec![(pk_b, sig_b)]);
+    }
+
+    #[test]
+    fn v0_alt_k5_open_anon_pool_fits_mtu_and_submits_via_rpc() {
+        use dreggference_sdk::channel::{
+            anon_pool_open_lookup_addresses, encode_address_lookup_table_account,
+            ix_open_anon_pool_channel, SOLANA_PACKET_MTU,
+        };
+        use dreggference_wire::anon_pool::OpenAnonPoolChannelArgs;
+        use solana_transaction::versioned::VersionedTransaction;
+
+        let program_id = Address::new_unique();
+        let worker_kp = Keypair::new();
+        let pool_id = [0x99u8; 32];
+        let model_id = 7u64;
+        let alt_addr = Address::new_unique();
+        let lookup_addrs =
+            anon_pool_open_lookup_addresses(&program_id, &pool_id, model_id, &worker_kp.pubkey());
+        let alt_account_data = encode_address_lookup_table_account(&lookup_addrs);
+
+        let user_sk = SigningKey::from_bytes(&[0x44; 32]);
+        let user_pk = user_sk.verifying_key().to_bytes();
+        let keys = ChannelKeys::new(
+            program_id,
+            Address::new_from_array(user_pk),
+            worker_kp.pubkey(),
+            Address::new_from_array(user_pk),
+            model_id,
+            100,
+        );
+        let claim = PoolOpenClaim {
+            pool_id,
+            depth: 20,
+            pool_root: [0xA1; 32],
+            ticket_nonce: spend_ticket_nonce(&pool_id),
+            nullifier: [0xB2; 32],
+            chan_nym: [0xC3; 32],
+            channel_pda: keys.address().to_bytes(),
+            amount: 100_000_000,
+        };
+        let open_args =
+            OpenAnonPoolChannelArgs::from_claim_and_channel(&claim, keys.nonce, user_pk, user_pk);
+        let open_ix = ix_open_anon_pool_channel(&program_id, &worker_kp.pubkey(), &keys, &open_args);
+
+        // Build k = 5 distinct attester signatures (exceeds legacy 1,232 B MTU!).
+        let msg = claim.verified_open_message();
+        let signers: Vec<([u8; 32], [u8; 64])> = (1u8..=5)
+            .map(|i| {
+                let sk = SigningKey::from_bytes(&[0x70 + i; 32]);
+                (sk.verifying_key().to_bytes(), sk.sign(&msg).to_bytes())
+            })
+            .collect();
+        let att_ix = ix_verified_open_attestation(&signers, 1).unwrap();
+
+        // Spin up a minimal local JSON-RPC server validating the submitted v0 ALT transaction!
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let rpc_addr = listener.local_addr().unwrap();
+        let captured_wire = Arc::new(Mutex::new(Vec::new()));
+        let cap_clone = Arc::clone(&captured_wire);
+        let alt_b64 = BASE64.encode(&alt_account_data);
+        let mock_bh = Hash::new_from_array([0x5Au8; 32]).to_string();
+        let mock_sig = "5v0AltOpenSigMock1111111111111111111111111111111111111111111111111111111111111111111111";
+        let rpc_thread = thread::spawn(move || {
+            for _ in 0..5 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let Ok(Some(req)) = read_http_request_keepalive(&mut reader) else { break };
+                let body: JsonValue = serde_json::from_slice(&req.body).unwrap();
+                let method = body["method"].as_str().unwrap_or("");
+                let result = match method {
+                    "getGenesisHash" => json!("DevnetMockGenesisHash11111111111111111111111"),
+                    "getAccountInfo" => json!({"value": {"data": [alt_b64, "base64"]}}),
+                    "getLatestBlockhash" => json!({"value": {"blockhash": mock_bh, "lastValidBlockHeight": 1000}}),
+                    "sendTransaction" => {
+                        let tx_b64 = body["params"][0].as_str().unwrap();
+                        let raw = BASE64.decode(tx_b64).unwrap();
+                        *cap_clone.lock().unwrap() = raw;
+                        json!(mock_sig)
+                    }
+                    "getSignatureStatuses" => json!({"value": [{"confirmationStatus": "confirmed", "err": null}]}),
+                    other => panic!("unexpected RPC method {other}"),
+                };
+                let resp = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 1, "result": result})).unwrap();
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(&resp);
+                if method == "getSignatureStatuses" {
+                    break;
+                }
+            }
+        });
+
+        let rpc_url = format!("http://{rpc_addr}");
+        let rpc = RpcChainClient::new(&rpc_url).unwrap();
+        let sig = submit_v0_open_anon_pool_rpc(
+            &rpc_url,
+            &rpc,
+            &worker_kp,
+            att_ix,
+            open_ix,
+            alt_addr,
+        )
+        .expect("k=5 v0 ALT open submission must succeed");
+        rpc_thread.join().unwrap();
+        assert_eq!(sig, mock_sig);
+
+        let wire = captured_wire.lock().unwrap();
+        assert!(
+            wire.len() <= SOLANA_PACKET_MTU,
+            "k=5 v0 ALT wire tx {} B must fit <= {SOLANA_PACKET_MTU} B",
+            wire.len()
+        );
+        let decoded: VersionedTransaction = bincode::deserialize(&wire).unwrap();
+        assert!(matches!(decoded.message, solana_message::VersionedMessage::V0(_)));
+        println!("k=5 v0 ALT wire tx size: {} B (MTU {SOLANA_PACKET_MTU} B)", wire.len());
     }
 }

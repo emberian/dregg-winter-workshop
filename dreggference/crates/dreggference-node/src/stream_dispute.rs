@@ -13,7 +13,8 @@ use dark_pouw::stream_reinspire::{
 };
 use dreggference_sdk::channel::{ix_open_bond_dispute, ix_stream_receipt_sig};
 use dreggference_sdk::{
-    dispute58_pda, ix_d58_challenger_pick_chunk, ix_d58_claim_timeout, ix_d58_close_dispute,
+    dispute58_pda, dispute58_program_pda, ix_d58_challenger_pick_chunk, ix_d58_claim_timeout,
+    ix_d58_close_dispute,
     ix_d58_open_dispute, ix_d58_resolve_case_a_step, ix_d58_resolve_case_b_step,
     ix_d58_select_case_a, ix_d58_select_case_b, ix_d58_worker_open_y, ix_d58_worker_post_coarse,
     ix_d58_worker_post_fine, D58OpenDisputeArgs,
@@ -868,10 +869,12 @@ impl<'a> StreamDisputeChallenger<'a> {
         let worker_addr = Address::new_from_array(evidence.receipt.receipt.worker);
         let receipt_digest = evidence.receipt.digest();
         let open_bond_ix = ix_open_bond_dispute(&program_id, &court_id, &challenger, &bond_args);
-        let (expected_pda, _) = dispute58_pda(&court_id, &worker_addr, &receipt_digest);
-        if open_bond_ix.accounts[5].pubkey != expected_pda {
-            return Err("ix_open_bond_dispute PDA mismatch against dispute58_pda".into());
+        let (expected_bond_pda, _) =
+            dispute58_program_pda(&court_id, &program_id, &worker_addr, &receipt_digest, &challenger);
+        if open_bond_ix.accounts[5].pubkey != expected_bond_pda {
+            return Err("ix_open_bond_dispute PDA mismatch against dispute58_program_pda".into());
         }
+        let (expected_pda, _) = dispute58_pda(&court_id, &worker_addr, &receipt_digest);
 
         // 4. Open Dispute58 PDA via canonical `ix_d58_open_dispute` (`has_b_star = 1`).
         let mut proc = Dispute58CourtProcessor::new(court_id, start_slot);
@@ -2241,7 +2244,8 @@ mod tests {
             let chal_addr = Address::new_from_array([0x22; 32]);
             let worker_addr = Address::new_from_array(signed.receipt.worker);
             let ix = ix_open_bond_dispute(&prog_id, &court_id, &chal_addr, &bond_args);
-            let (expected_pda, bump) = dispute58_pda(&court_id, &worker_addr, &signed.digest());
+            let (expected_pda, bump) =
+                dispute58_program_pda(&court_id, &prog_id, &worker_addr, &signed.digest(), &chal_addr);
             assert_eq!(ix.accounts[5].pubkey, expected_pda);
 
             let (b_val, b_path) = chal.open_b_star(row_t, col_j);

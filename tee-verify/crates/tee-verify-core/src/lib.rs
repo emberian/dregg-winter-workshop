@@ -144,7 +144,10 @@ pub fn verify_evidence_with_policy(
                 if policy.tdx_allow_debug {
                     v = v.allow_debug_tds_insecure();
                 }
-                v.verify_tdx_core(quote, now_secs).map_err(map_tdx_err)?
+                let rep = v.verify_tdx_core(quote, now_secs).map_err(map_tdx_err)?;
+                tdx::verify_intel_crls_for_quote(quote, &anchors.intel_crls, time.now_unix)
+                    .map_err(map_tdx_err)?;
+                rep
             } else if policy.require_tdx_collateral {
                 return Err(VerifyError::MissingCollateral);
             } else {
@@ -337,5 +340,138 @@ mod tests {
             assert_eq!(err, VerifyError::UnpinnedRoot);
             assert_eq!(err.to_string(), "chain does not end at a pinned root");
         }
+    }
+
+    #[test]
+    fn x509_pathlen_ca_leaf_cose_headers_snp_product_and_tdx_invariants_fail_closed() {
+        use ciborium::value::Value as CborValue;
+        use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose};
+
+        // 1. CA pathLenConstraint=0 must reject a sub-CA below it.
+        let rk = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let mut rp = CertificateParams::new(Vec::<String>::new()).unwrap();
+        rp.distinguished_name.push(DnType::CommonName, "root");
+        rp.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        rp.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let root_cert = rp.self_signed(&rk).unwrap();
+
+        let ik = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let mut ip = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ip.distinguished_name.push(DnType::CommonName, "int-pl0");
+        ip.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        ip.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        let int_cert = ip.signed_by(&ik, &Issuer::from_params(&rp, &rk)).unwrap();
+
+        let sk = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let mut sp = CertificateParams::new(Vec::<String>::new()).unwrap();
+        sp.distinguished_name.push(DnType::CommonName, "sub-ca");
+        sp.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        sp.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        let sub_cert = sp.signed_by(&sk, &Issuer::from_params(&ip, &ik)).unwrap();
+
+        let lk = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let mut lp = CertificateParams::new(Vec::<String>::new()).unwrap();
+        lp.distinguished_name.push(DnType::CommonName, "leaf");
+        let leaf_cert = lp.signed_by(&lk, &Issuer::from_params(&sp, &sk)).unwrap();
+
+        let err = verify_chain(
+            &[
+                leaf_cert.der().as_ref(),
+                sub_cert.der().as_ref(),
+                int_cert.der().as_ref(),
+                root_cert.der().as_ref(),
+            ],
+            &[root_cert.der().to_vec()],
+            NOW,
+        )
+        .unwrap_err();
+        assert!(err.contains("pathLenConstraint"), "{err}");
+
+        // 2. CA certificate impersonating an AWS Nitro end-entity leaf is rejected.
+        let ca_as_leaf_pki = synthetic::Pki {
+            root: root_cert.der().to_vec(),
+            int: int_cert.der().to_vec(),
+            leaf: int_cert.der().to_vec(),
+            leaf_key: ik.serialized_der().to_vec(),
+        };
+        let ca_doc = synthetic::nitro_doc(
+            &ca_as_leaf_pki,
+            [0x11; 48],
+            b"ca-leaf",
+            NOW as u64 * 1000,
+            &[root_cert.der().as_ref()],
+        );
+        let err = verify_nitro(&ca_doc, &[root_cert.der().to_vec()], VerifyTime::at(NOW))
+            .unwrap_err();
+        assert!(matches!(err, NitroError::CertChain(ref s) if s.contains("must not be a CA")), "{err}");
+
+        // 3. COSE protected header with duplicate `alg` key or `crit` header (label 2) fails closed.
+        let good_pki = synthetic::vendor_pki(TeeVendor::AwsNitro, "cose-dup");
+        let good_doc = synthetic::nitro_doc(
+            &good_pki,
+            [0x22; 48],
+            b"ok",
+            NOW as u64 * 1000,
+            &[&good_pki.root, &good_pki.int],
+        );
+        for bad_hdr in [
+            CborValue::Map(vec![
+                (CborValue::Integer(1.into()), CborValue::Integer((-35).into())),
+                (CborValue::Integer(1.into()), CborValue::Integer((-7).into())),
+            ]),
+            CborValue::Map(vec![
+                (CborValue::Integer(1.into()), CborValue::Integer((-35).into())),
+                (CborValue::Integer(2.into()), CborValue::Array(vec![CborValue::Integer(99.into())])),
+            ]),
+        ] {
+            let mut v: CborValue = ciborium::from_reader(good_doc.as_slice()).unwrap();
+            let mut hdr_bytes = Vec::new();
+            ciborium::into_writer(&bad_hdr, &mut hdr_bytes).unwrap();
+            if let CborValue::Array(parts) = &mut v {
+                parts[0] = CborValue::Bytes(hdr_bytes);
+            }
+            let mut out = Vec::new();
+            ciborium::into_writer(&v, &mut out).unwrap();
+            assert!(matches!(
+                verify_nitro(&out, &[good_pki.root.clone()], VerifyTime::at(NOW)),
+                Err(NitroError::CoseParse(_))
+            ));
+        }
+
+        // 4. SNP explicit product override (Genoa) MUST reject a Milan production ARK!
+        let milan = SnpTrust::for_product(SnpProduct::Milan).unwrap();
+        let prod_anchors = TrustAnchors::production();
+        let err = verify_snp_evidence(
+            &[0u8; SNP_REPORT_LEN],
+            &milan.ask_der,
+            &milan.ask_der,
+            &milan.ark_der,
+            &prod_anchors.amd_ark,
+            &[],
+            &SnpPolicy::new(TcbVersion::default(), 0),
+            Some(SnpProduct::Genoa),
+            NOW,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            SnpError::ProductMismatch {
+                expected: SnpProduct::Genoa,
+                actual: SnpProduct::Milan,
+            }
+        );
+
+        // 5. TDX chain-only rejects trailing bytes inside sig_slice and non-zero QE REPORTDATA tail.
+        let tdx_pki = synthetic::vendor_pki(TeeVendor::IntelTdx, "tdx-inv");
+        let q = synthetic::tdx_quote(&tdx_pki, [0x33; 48], [0x44; 64]);
+        verify_tdx_chain_only(&q, &[tdx_pki.root.clone()], &[], false, NOW).unwrap();
+        let mut q_trail = q.clone();
+        let old_sig_len = u32::from_le_bytes(q_trail[632..636].try_into().unwrap());
+        q_trail[632..636].copy_from_slice(&(old_sig_len + 4).to_le_bytes());
+        q_trail.extend_from_slice(&[0xAA; 4]);
+        assert!(matches!(
+            verify_tdx_chain_only(&q_trail, &[tdx_pki.root.clone()], &[], false, NOW),
+            Err(TdxError::Parse(s)) if s.contains("trailing")
+        ));
     }
 }

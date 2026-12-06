@@ -2,7 +2,7 @@
 //! Off-chain `DRGCHN01` channel exchange: user session, worker session, `KeygateSigner`
 //! Unix-socket broker signer (`TAG_SIGN_CHANNEL_STATE = 4`), and weight-holding `ColumnWatcher`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -1189,6 +1189,13 @@ pub struct AnonPoolPolicyConfig {
     /// soon as the `k`-th arrives; only a pool with fewer than `k` live honest attesters waits
     /// this long.
     pub attest_deadline: std::time::Duration,
+    /// Optional URL -> pinned attester Ed25519 pubkey mapping for `attest_peers`. When a peer URL
+    /// is pinned here, responses claiming any other attester key are immediately blamed (preventing
+    /// cross-peer key echoing and honest-peer framing).
+    pub attest_peer_keys: BTreeMap<String, [u8; 32]>,
+    /// Optional on-chain Solana Address Lookup Table address holding `anon_pool_open_lookup_addresses`,
+    /// enabling `v0` transaction submission for `k = 4..=5` quorum opens under the 1,232 B MTU.
+    pub lookup_table: Option<Address>,
 }
 
 /// Verified channel binding opened from a `DRGPOOL2` anonymous pool.
@@ -1300,7 +1307,49 @@ pub struct AnonPoolLedger {
     vault: PoolVaultState<Box<[u8]>>,
     tree: SparseAnonPoolTree,
     spent_nullifiers: BTreeMap<[u8; 32], PoolNullifierRecord>,
+    in_flight_nullifiers: BTreeSet<[u8; 32]>,
     channels_by_nym: BTreeMap<[u8; 32], AnonPoolChannelBinding>,
+}
+
+/// Pre-checked anonymous-pool open carrying the decoded `DRGDEL02` bundle and derived claim/ix,
+/// ready for lock-free zero-knowledge proof verification outside the `AnonPoolLedger` mutex.
+pub struct PendingPoolOpen {
+    bundle: PoolDelegationBundle,
+    depth: usize,
+    pool_id: [u8; 32],
+    pub prepared: PreparedAnonPoolOpen,
+}
+
+impl PendingPoolOpen {
+    /// Run the CPU-intensive `panzk-passkey` zero-knowledge verification with NO ledger lock held.
+    pub fn verify_zk_proof(self) -> Result<PreparedAnonPoolOpen, AnonPoolOpenError> {
+        self.bundle
+            .verify_with(self.depth, &self.pool_id, |pk, msg, sig| {
+                verify(pk, msg, sig).is_some()
+            })
+            .map_err(|e| AnonPoolOpenError::ZkProofRejected(format!("{e:?}")))?;
+        Ok(self.prepared)
+    }
+}
+
+/// Pre-checked peer co-attestation bundle ready for lock-free ZK proof verification.
+pub struct PendingPoolAttest {
+    bundle: PoolDelegationBundle,
+    depth: usize,
+    pool_id: [u8; 32],
+    claim: PoolOpenClaim,
+}
+
+impl PendingPoolAttest {
+    /// Run the CPU-intensive `panzk-passkey` zero-knowledge verification with NO ledger lock held.
+    pub fn verify_zk_proof(self) -> Result<PoolOpenClaim, AnonPoolOpenError> {
+        self.bundle
+            .verify_with(self.depth, &self.pool_id, |pk, msg, sig| {
+                verify(pk, msg, sig).is_some()
+            })
+            .map_err(|e| AnonPoolOpenError::ZkProofRejected(format!("{e:?}")))?;
+        Ok(self.claim)
+    }
 }
 
 impl AnonPoolLedger {
@@ -1342,8 +1391,30 @@ impl AnonPoolLedger {
             vault,
             tree,
             spent_nullifiers: BTreeMap::new(),
+            in_flight_nullifiers: BTreeSet::new(),
             channels_by_nym: BTreeMap::new(),
         })
+    }
+
+    /// Mirror on-chain `ROTATE_POOL_ATTESTER`: replace one pinned attester in `vault` while
+    /// enforcing strict Ed25519 validity, uniqueness, and multi-vendor liveness.
+    pub fn rotate_attester(
+        &mut self,
+        old_key: &[u8; 32],
+        new_entry: PoolAttester,
+    ) -> Result<(), AnonPoolOpenError> {
+        self.vault
+            .rotate_attester(old_key, new_entry, hfhss_wire::ed25519_strict::strict_point)
+            .map_err(AnonPoolOpenError::Pool)?;
+        if let Some(slot) = self.policy.attesters.iter_mut().find(|a| &a.key == old_key) {
+            *slot = new_entry;
+        }
+        Ok(())
+    }
+
+    /// Release an in-flight nullifier reservation after a failed/aborted open attempt.
+    pub fn release_in_flight(&mut self, nullifier: &[u8; 32]) {
+        self.in_flight_nullifiers.remove(nullifier);
     }
 
     pub fn pool_id(&self) -> [u8; 32] {
@@ -1490,6 +1561,76 @@ impl AnonPoolLedger {
     /// Verify a `panzk-passkey` `DRGDEL02` v3 [`PoolDelegationBundle`] + [`AnonPoolState::verify_open_claim`]
     /// without mutating state yet. Call [`Self::commit_open_channel`] to atomically record the
     /// [`PoolNullifierRecord`] and debit pool vault liability.
+    /// Cheap metadata + policy + root + nullifier check under the ledger lock, atomically reserving
+    /// `nullifier` in `in_flight_nullifiers` so concurrent double-opens cannot race quorum fan-out
+    /// or submit duplicate on-chain transactions. Call [`PendingPoolOpen::verify_zk_proof`] AFTER
+    /// dropping the ledger mutex, and call [`Self::release_in_flight`] if the open aborts before
+    /// [`Self::commit_open_channel`].
+    pub fn precheck_and_reserve_open_channel(
+        &mut self,
+        bundle_bytes: &[u8],
+        open_slot: u64,
+        refund_owner: Option<[u8; 32]>,
+        current_slot: u64,
+    ) -> Result<PendingPoolOpen, AnonPoolOpenError> {
+        let (bundle, v) = self.precheck_open_bundle(
+            bundle_bytes,
+            open_slot,
+            refund_owner,
+            self.worker,
+            self.model_id,
+        )?;
+        let claim = v.claim;
+        let pool_id = claim.pool_id;
+        if self.in_flight_nullifiers.contains(&claim.nullifier) {
+            return Err(AnonPoolOpenError::NullifierAlreadySpent);
+        }
+        if self.vault.liability_lamports() < claim.amount {
+            return Err(AnonPoolOpenError::InsufficientVaultFunds);
+        }
+        let (_, null_bump) = pool_nullifier_pda(&self.program_id, &pool_id, &claim.nullifier);
+        let nullifier_record = PoolNullifierRecord {
+            pool_id,
+            nullifier: claim.nullifier,
+            chan_nym: claim.chan_nym,
+            channel_pda: claim.channel_pda,
+            spent_slot: current_slot,
+            bump: null_bump,
+        };
+        let open_args = OpenAnonPoolChannelArgs::from_claim_and_channel(
+            &claim,
+            v.keys.nonce,
+            v.pk_chan,
+            v.refund_owner,
+        );
+        let open_ix = ix_open_anon_pool_channel(&self.program_id, &self.payer, &v.keys, &open_args);
+        let binding = AnonPoolChannelBinding {
+            pool_id,
+            chan_nym: claim.chan_nym,
+            nullifier: claim.nullifier,
+            channel_pda: claim.channel_pda,
+            channel_nonce: v.keys.nonce,
+            pk_chan: v.pk_chan,
+            refund_owner: v.refund_owner,
+            epoch: v.epoch,
+            denomination: claim.amount,
+            spent_slot: current_slot,
+        };
+        self.in_flight_nullifiers.insert(claim.nullifier);
+        Ok(PendingPoolOpen {
+            bundle,
+            depth: usize::from(self.state.depth()),
+            pool_id,
+            prepared: PreparedAnonPoolOpen {
+                claim,
+                binding,
+                nullifier_record,
+                open_args,
+                open_ix,
+            },
+        })
+    }
+
     pub fn prepare_open_channel(
         &self,
         bundle_bytes: &[u8],
@@ -1497,7 +1638,7 @@ impl AnonPoolLedger {
         refund_owner: Option<[u8; 32]>,
         current_slot: u64,
     ) -> Result<PreparedAnonPoolOpen, AnonPoolOpenError> {
-        let v = self.verify_open_bundle(
+        let (bundle, v) = self.precheck_open_bundle(
             bundle_bytes,
             open_slot,
             refund_owner,
@@ -1509,6 +1650,11 @@ impl AnonPoolLedger {
         if self.vault.liability_lamports() < claim.amount {
             return Err(AnonPoolOpenError::InsufficientVaultFunds);
         }
+        bundle
+            .verify_with(usize::from(self.state.depth()), &pool_id, |pk, msg, sig| {
+                verify(pk, msg, sig).is_some()
+            })
+            .map_err(|e| AnonPoolOpenError::ZkProofRejected(format!("{e:?}")))?;
         let (_, null_bump) = pool_nullifier_pda(&self.program_id, &pool_id, &claim.nullifier);
         let nullifier_record = PoolNullifierRecord {
             pool_id,
@@ -1546,6 +1692,26 @@ impl AnonPoolLedger {
         })
     }
 
+    /// Cheap precheck for peer co-attestation so callers can drop the ledger lock before running
+    /// [`PendingPoolAttest::verify_zk_proof`].
+    pub fn precheck_attest_open(
+        &self,
+        bundle_bytes: &[u8],
+        open_slot: u64,
+        refund_owner: Option<[u8; 32]>,
+        worker: Address,
+        model_id: u64,
+    ) -> Result<PendingPoolAttest, AnonPoolOpenError> {
+        let (bundle, v) =
+            self.precheck_open_bundle(bundle_bytes, open_slot, refund_owner, worker, model_id)?;
+        Ok(PendingPoolAttest {
+            bundle,
+            depth: usize::from(self.state.depth()),
+            pool_id: v.claim.pool_id,
+            claim: v.claim,
+        })
+    }
+
     /// As one of the pool's attesters, verify the bundle of an open that `worker` serves on
     /// `model_id` (the channel PDA, and so the claim, binds the serving worker) and return the
     /// claim to sign. Nothing is recorded: the open's nullifier PDA is what makes it single-use.
@@ -1557,19 +1723,18 @@ impl AnonPoolLedger {
         worker: Address,
         model_id: u64,
     ) -> Result<PoolOpenClaim, AnonPoolOpenError> {
-        Ok(self
-            .verify_open_bundle(bundle_bytes, open_slot, refund_owner, worker, model_id)?
-            .claim)
+        self.precheck_attest_open(bundle_bytes, open_slot, refund_owner, worker, model_id)?
+            .verify_zk_proof()
     }
 
-    fn verify_open_bundle(
+    fn precheck_open_bundle(
         &self,
         bundle_bytes: &[u8],
         open_slot: u64,
         refund_owner: Option<[u8; 32]>,
         worker: Address,
         model_id: u64,
-    ) -> Result<VerifiedPoolBundle, AnonPoolOpenError> {
+    ) -> Result<(PoolDelegationBundle, VerifiedPoolBundle), AnonPoolOpenError> {
         if bundle_bytes.len() > MAX_POOL_BUNDLE_BYTES {
             return Err(AnonPoolOpenError::InvalidBundle(
                 "DRGDEL02 pool bundle exceeds 768 KiB limit".into(),
@@ -1688,15 +1853,6 @@ impl AnonPoolLedger {
             ));
         }
 
-        // Full zero-knowledge `panzk-passkey` proof verification (P-256 + WebAuthn + D-level BLAKE3 Merkle + nym + nullifier).
-        bundle
-            .verify_with(
-                usize::from(depth),
-                &pool_id,
-                |pk, msg, sig| verify(pk, msg, sig).is_some(),
-            )
-            .map_err(|e| AnonPoolOpenError::ZkProofRejected(format!("{e:?}")))?;
-
         let claim = PoolOpenClaim {
             pool_id,
             depth: bundle.pool.depth as u8,
@@ -1727,13 +1883,14 @@ impl AnonPoolLedger {
                 other => AnonPoolOpenError::Pool(other),
             })?;
 
-        Ok(VerifiedPoolBundle {
+        let verified = VerifiedPoolBundle {
             claim,
             keys,
             pk_chan: bundle.pk_chan,
             refund_owner: refund_owner_arr,
             epoch: bundle.epoch,
-        })
+        };
+        Ok((bundle, verified))
     }
 
     /// Atomically commit a [`PreparedAnonPoolOpen`] into the pool nullifier set & vault ledger.
@@ -1758,6 +1915,7 @@ impl AnonPoolLedger {
         self.vault.set_liability_lamports(liability);
         self.vault
             .set_total_opens(self.vault.total_opens().saturating_add(1));
+        self.in_flight_nullifiers.remove(&prepared.claim.nullifier);
         self.spent_nullifiers
             .insert(prepared.claim.nullifier, prepared.nullifier_record);
         self.channels_by_nym
@@ -1778,6 +1936,98 @@ impl AnonPoolLedger {
         self.commit_open_channel(&prepared)?;
         Ok(prepared)
     }
+}
+
+/// Parse instruction `ix_idx`'s raw data slice from a serialized Solana `Instructions` sysvar.
+fn sysvar_ix_data(sysvar: &[u8], ix_idx: usize) -> Option<&[u8]> {
+    let n = u16::from_le_bytes(sysvar.get(0..2)?.try_into().ok()?) as usize;
+    if ix_idx >= n {
+        return None;
+    }
+    let off = u16::from_le_bytes(sysvar.get(2 + ix_idx * 2..4 + ix_idx * 2)?.try_into().ok()?)
+        as usize;
+    let num_accts = u16::from_le_bytes(sysvar.get(off..off + 2)?.try_into().ok()?) as usize;
+    let p = off.checked_add(2)?.checked_add(num_accts.checked_mul(33)?)?.checked_add(32)?;
+    let dlen = u16::from_le_bytes(sysvar.get(p..p + 2)?.try_into().ok()?) as usize;
+    sysvar.get(p + 2..p + 2 + dlen)
+}
+
+fn verify_full_ed25519_precompile(data: &[u8], sysvar: Option<&[u8]>) -> Result<(), ()> {
+    if data.len() < 2 {
+        return Err(());
+    }
+    let num_sigs = data[0] as usize;
+    if num_sigs == 0 || data[1] != 0 {
+        return Err(());
+    }
+    let header_end = 2usize
+        .checked_add(num_sigs.checked_mul(14).ok_or(())?)
+        .ok_or(())?;
+    if data.len() < header_end {
+        return Err(());
+    }
+    let slice_from = |ix: u16, off: usize, len: usize| -> Result<&[u8], ()> {
+        let src = if ix == u16::MAX {
+            data
+        } else {
+            let sv = sysvar.ok_or(())?;
+            sysvar_ix_data(sv, usize::from(ix)).ok_or(())?
+        };
+        src.get(off..off.checked_add(len).ok_or(())?).ok_or(())
+    };
+    for i in 0..num_sigs {
+        let base = 2 + i * 14;
+        let sig_off = u16::from_le_bytes(data[base..base + 2].try_into().unwrap()) as usize;
+        let sig_ix = u16::from_le_bytes(data[base + 2..base + 4].try_into().unwrap());
+        let pk_off = u16::from_le_bytes(data[base + 4..base + 6].try_into().unwrap()) as usize;
+        let pk_ix = u16::from_le_bytes(data[base + 6..base + 8].try_into().unwrap());
+        let msg_off = u16::from_le_bytes(data[base + 8..base + 10].try_into().unwrap()) as usize;
+        let msg_len = u16::from_le_bytes(data[base + 10..base + 12].try_into().unwrap()) as usize;
+        let msg_ix = u16::from_le_bytes(data[base + 12..base + 14].try_into().unwrap());
+        let sig_bytes: [u8; 64] = slice_from(sig_ix, sig_off, 64)?.try_into().map_err(|_| ())?;
+        let pk_bytes: [u8; 32] = slice_from(pk_ix, pk_off, 32)?.try_into().map_err(|_| ())?;
+        let msg = slice_from(msg_ix, msg_off, msg_len)?;
+        let vk = ed25519_dalek::VerifyingKey::from_bytes(&pk_bytes).map_err(|_| ())?;
+        let sig = ed25519_dalek::Signature::from_bytes(&sig_bytes);
+        vk.verify_strict(msg, &sig).map_err(|_| ())?;
+    }
+    Ok(())
+}
+
+solana_program_runtime::declare_process_instruction!(
+    FullEd25519SigVerifyPrecompile,
+    2_280,
+    |invoke_context| {
+        let ix_ctx = invoke_context
+            .transaction_context
+            .get_current_instruction_context()?;
+        let data = ix_ctx.get_instruction_data().to_vec();
+        use solana_account::ReadableAccount;
+        let sysvar_key = dreggference_sdk::instructions_sysvar_address();
+        let sysvar_bytes = invoke_context
+            .transaction_context
+            .find_index_of_account(&sysvar_key)
+            .and_then(|idx| {
+                invoke_context
+                    .transaction_context
+                    .accounts()
+                    .try_borrow(idx)
+                    .ok()
+                    .map(|acc| acc.data().to_vec())
+            });
+        verify_full_ed25519_precompile(&data, sysvar_bytes.as_deref())
+            .map_err(|_| solana_program_runtime::__private::InstructionError::Custom(1))
+    }
+);
+
+/// Install a spec-compliant `Ed25519SigVerify` precompile into `svm` supporting both inline
+/// (`0xFFFF`) and cross-instruction (`Instructions` sysvar) pubkey/signature/message offsets.
+pub fn install_full_ed25519_precompile(svm: &mut litesvm::LiteSVM) {
+    use solana_program_runtime::solana_sbpf::program::BuiltinFunctionDefinition;
+    svm.add_builtin(
+        dreggference_sdk::ed25519_program_address(),
+        FullEd25519SigVerifyPrecompile::register,
+    );
 }
 
 #[cfg(test)]

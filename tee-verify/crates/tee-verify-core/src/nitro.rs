@@ -56,6 +56,10 @@ const CBOR_TAG_COSE_SIGN1: u64 = 18;
 
 /// Maximum `user_data` length permitted by the Nitro NSM specification.
 pub const NITRO_MAX_USER_DATA_LEN: usize = 1024;
+/// Maximum `nonce` / `public_key` length permitted by the Nitro NSM specification.
+pub const NITRO_MAX_FIELD_LEN: usize = 1024;
+/// Maximum serialized Nitro `COSE_Sign1` document size accepted (DoS guard before CBOR decode).
+pub const MAX_NITRO_DOC_BYTES: usize = 64 * 1024;
 
 /// Return the embedded AWS Nitro Enclaves Root G1 DER bytes.
 pub fn aws_nitro_root_der() -> Vec<u8> {
@@ -238,10 +242,17 @@ fn verify_nitro_inner(
             "no pinned AWS Nitro root certificates configured".into(),
         ));
     }
+    if doc_bytes.len() > MAX_NITRO_DOC_BYTES {
+        return Err(NitroError::CoseParse(format!(
+            "Nitro document length {} exceeds maximum {MAX_NITRO_DOC_BYTES}",
+            doc_bytes.len()
+        )));
+    }
 
     let (protected, payload, signature) = parse_cose_sign1(doc_bytes)?;
 
-    // Check protected header contains alg = -35 (ES384).
+    // Check protected header is a map with unique keys, no unsupported critical headers (label 2),
+    // and alg (label 1) == -35 (ES384).
     let mut hdr_cursor = protected.as_slice();
     let hdr: CborValue = ciborium::from_reader(&mut hdr_cursor)
         .map_err(|e| NitroError::CoseParse(format!("protected header: {e}")))?;
@@ -250,12 +261,32 @@ fn verify_nitro_inner(
             "trailing bytes in COSE protected header".into(),
         ));
     }
-    let alg = hdr.as_map().and_then(|m| {
-        m.iter()
-            .find(|(k, _)| k.as_integer().map(i128::from) == Some(1))
-            .and_then(|(_, v)| v.as_integer())
-            .map(i128::from)
-    });
+    let map = hdr
+        .as_map()
+        .ok_or_else(|| NitroError::CoseParse("protected header must be a map".into()))?;
+    let mut seen_keys: Vec<i128> = Vec::with_capacity(map.len());
+    let mut alg: Option<i128> = None;
+    for (k, v) in map {
+        let Some(ki) = k.as_integer().map(i128::from) else {
+            return Err(NitroError::CoseParse(
+                "protected header key must be an integer".into(),
+            ));
+        };
+        if seen_keys.contains(&ki) {
+            return Err(NitroError::CoseParse(format!(
+                "duplicate key {ki} in COSE protected header"
+            )));
+        }
+        seen_keys.push(ki);
+        if ki == 1 {
+            alg = v.as_integer().map(i128::from);
+        } else if ki == 2 {
+            // RFC 9052 §3.1: fail closed on any unhandled critical header parameter.
+            return Err(NitroError::CoseParse(
+                "unsupported critical header (crit) in COSE protected header".into(),
+            ));
+        }
+    }
     if alg != Some(COSE_ALG_ES384) {
         return Err(NitroError::UnsupportedAlgorithm);
     }
@@ -287,16 +318,33 @@ fn verify_nitro_inner(
     if doc.cabundle.is_empty() {
         return Err(NitroError::CertChain("empty cabundle".into()));
     }
+    if doc.cabundle.len() >= x509_chain::MAX_CHAIN_LEN {
+        return Err(NitroError::CertChain(format!(
+            "cabundle length {} exceeds maximum {}",
+            doc.cabundle.len(),
+            x509_chain::MAX_CHAIN_LEN - 1
+        )));
+    }
     let mut chain: Vec<&[u8]> = Vec::with_capacity(doc.cabundle.len() + 1);
     chain.push(doc.certificate.as_ref());
     chain.extend(doc.cabundle.iter().rev().map(|c| c.as_ref()));
     let doc_ts_secs = i64::try_from(doc.timestamp / 1000)
         .map_err(|_| NitroError::PayloadParse("timestamp overflow".into()))?;
-    x509_chain::verify_chain(&chain, anchors, doc_ts_secs).map_err(NitroError::CertChain)?;
+    // Verify the X.509 link signatures ONCE across both document time and verifier clock.
     if let Some(t) = time {
-        x509_chain::verify_chain(&chain, anchors, t.now_unix)
-            .map_err(|e| NitroError::CertChain(format!("at verifier clock: {e}")))?;
+        x509_chain::verify_chain_at_times(
+            &chain,
+            anchors,
+            &[(None, doc_ts_secs), (Some("at verifier clock"), t.now_unix)],
+        )
+        .map_err(NitroError::CertChain)?;
+    } else {
+        x509_chain::verify_chain_at_times(&chain, anchors, &[(None, doc_ts_secs)])
+            .map_err(NitroError::CertChain)?;
     }
+
+    let leaf = parse_cert(doc.certificate.as_ref()).map_err(NitroError::CertChain)?;
+    x509_chain::check_end_entity_signing_leaf(&leaf).map_err(NitroError::CertChain)?;
 
     // RFC 9052 Sig_structure = ["Signature1", protected, external_aad(empty), payload].
     let sig_structure = CborValue::Array(vec![
@@ -309,7 +357,6 @@ fn verify_nitro_inner(
     ciborium::into_writer(&sig_structure, &mut signed)
         .map_err(|e| NitroError::CoseParse(format!("Sig_structure encode: {e}")))?;
 
-    let leaf = parse_cert(doc.certificate.as_ref()).map_err(NitroError::CertChain)?;
     let vk = x509_chain::p384_key(&leaf).map_err(NitroError::Signature)?;
     let sig = p384::ecdsa::Signature::from_slice(&signature)
         .map_err(|e| NitroError::Signature(e.to_string()))?;
@@ -336,6 +383,24 @@ fn verify_nitro_inner(
             return Err(NitroError::UserDataTooLong(ud.len()));
         }
     }
+    let nonce = doc.nonce.map(|n| n.into_vec());
+    if let Some(ref n) = nonce {
+        if n.len() > NITRO_MAX_FIELD_LEN {
+            return Err(NitroError::PayloadParse(format!(
+                "nonce length {} exceeds maximum {NITRO_MAX_FIELD_LEN}",
+                n.len()
+            )));
+        }
+    }
+    let public_key = doc.public_key.map(|p| p.into_vec());
+    if let Some(ref pk) = public_key {
+        if pk.len() > NITRO_MAX_FIELD_LEN {
+            return Err(NitroError::PayloadParse(format!(
+                "public_key length {} exceeds maximum {NITRO_MAX_FIELD_LEN}",
+                pk.len()
+            )));
+        }
+    }
     let pcrs = doc
         .pcrs
         .into_iter()
@@ -352,8 +417,8 @@ fn verify_nitro_inner(
         pcrs,
         folded_measurement,
         user_data,
-        nonce: doc.nonce.map(|n| n.into_vec()),
-        public_key: doc.public_key.map(|p| p.into_vec()),
+        nonce,
+        public_key,
         tcb: TcbStatus::NoPolicyOnPlatform,
     })
 }

@@ -279,6 +279,13 @@ pub enum SnpError {
     Signature(String),
     #[error("SNP report SIGNING_KEY is {signing_key}, not the VCEK (0); refused")]
     SigningKeyNotVcek { signing_key: u32 },
+    #[error("SNP report KEY_INFO {key_info:#x} sets reserved bits 31:5; refused")]
+    KeyInfoReservedBitsSet { key_info: u32 },
+    #[error("SNP ARK belongs to {actual:?}, violating required product {expected:?}; refused")]
+    ProductMismatch {
+        expected: SnpProduct,
+        actual: SnpProduct,
+    },
     #[error("SNP REPORTED_TCB {report:?} is not the TCB the VCEK certifies {vcek:?}; refused")]
     ReportedTcbNotCorroborated { report: TcbVersion, vcek: TcbVersion },
     #[error("SNP CHIP_ID does not match the VCEK hwID; refused")]
@@ -317,6 +324,11 @@ fn evaluate_snp_core(
     let vcek = verify_snp_cert_chain_at(vcek_der, trust, at_unix)?;
     verify_snp_signature(&report, &vcek.key).map_err(SnpError::Signature)?;
 
+    if report.key_info >> 5 != 0 {
+        return Err(SnpError::KeyInfoReservedBitsSet {
+            key_info: report.key_info,
+        });
+    }
     if report.signing_key() != SIGNING_KEY_VCEK {
         return Err(SnpError::SigningKeyNotVcek {
             signing_key: report.signing_key(),
@@ -392,8 +404,14 @@ pub fn verify_snp_evidence(
     if !anchors.iter().any(|a| a.as_slice() == ark) {
         return Err(SnpError::Chain(SnpChainError::UnpinnedRoot));
     }
+    let embedded_product = SnpProduct::from_embedded_ark(ark);
+    if let (Some(expected), Some(actual)) = (product_override, embedded_product) {
+        if expected != actual {
+            return Err(SnpError::ProductMismatch { expected, actual });
+        }
+    }
     let product = product_override
-        .or_else(|| SnpProduct::from_embedded_ark(ark))
+        .or(embedded_product)
         .unwrap_or_else(|| {
             if crate::snp_chain::vcek_has_fmc_extension(vcek) {
                 SnpProduct::Turin

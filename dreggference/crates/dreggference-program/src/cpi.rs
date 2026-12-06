@@ -276,15 +276,15 @@ pub fn token_transfer_checked(
         return Err(ProgramError::IncorrectProgramId);
     }
     validate_transfer_mint(&mint.try_borrow()?, decimals)?;
-    if amount == 0 {
-        return Ok(());
-    }
     if !source.is_writable()
         || !destination.is_writable()
         || !source.owned_by(token_program.address())
         || !destination.owned_by(token_program.address())
     {
         return Err(err(DreggError::InvalidAccountData));
+    }
+    if amount == 0 {
+        return Ok(());
     }
     let mut data = [0u8; 10];
     data[0] = 12; // TransferChecked

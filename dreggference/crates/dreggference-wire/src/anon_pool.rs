@@ -155,11 +155,19 @@ const BLAKE3_IV: [u32; 8] = [
     0x1F83_D9AB,
     0x5BE0_CD19,
 ];
-const BLAKE3_MSG_PERM: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+const BLAKE3_MSG_SCHEDULE: [[usize; 16]; 7] = [
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8],
+    [3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1],
+    [10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6],
+    [12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4],
+    [9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7],
+    [11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13],
+];
 const BLAKE3_ROOT_SINGLE_FLAGS: u32 = 0x0b; // CHUNK_START | CHUNK_END | ROOT
 const BLAKE3_KEYED_ROOT_SINGLE_FLAGS: u32 = 0x1b; // CHUNK_START | CHUNK_END | ROOT | KEYED_HASH
 
-#[inline]
+#[inline(always)]
 const fn blake3_g(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
     s[a] = s[a].wrapping_add(s[b]).wrapping_add(mx);
     s[d] = (s[d] ^ s[a]).rotate_right(16);
@@ -171,37 +179,25 @@ const fn blake3_g(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx:
     s[b] = (s[b] ^ s[c]).rotate_right(7);
 }
 
-#[inline]
-const fn blake3_round(s: &mut [u32; 16], m: &[u32; 16]) {
-    blake3_g(s, 0, 4, 8, 12, m[0], m[1]);
-    blake3_g(s, 1, 5, 9, 13, m[2], m[3]);
-    blake3_g(s, 2, 6, 10, 14, m[4], m[5]);
-    blake3_g(s, 3, 7, 11, 15, m[6], m[7]);
-    blake3_g(s, 0, 5, 10, 15, m[8], m[9]);
-    blake3_g(s, 1, 6, 11, 12, m[10], m[11]);
-    blake3_g(s, 2, 7, 8, 13, m[12], m[13]);
-    blake3_g(s, 3, 4, 9, 14, m[14], m[15]);
+#[inline(always)]
+const fn blake3_round_sched(s: &mut [u32; 16], m: &[u32; 16], sched: &[usize; 16]) {
+    blake3_g(s, 0, 4, 8, 12, m[sched[0]], m[sched[1]]);
+    blake3_g(s, 1, 5, 9, 13, m[sched[2]], m[sched[3]]);
+    blake3_g(s, 2, 6, 10, 14, m[sched[4]], m[sched[5]]);
+    blake3_g(s, 3, 7, 11, 15, m[sched[6]], m[sched[7]]);
+    blake3_g(s, 0, 5, 10, 15, m[sched[8]], m[sched[9]]);
+    blake3_g(s, 1, 6, 11, 12, m[sched[10]], m[sched[11]]);
+    blake3_g(s, 2, 7, 8, 13, m[sched[12]], m[sched[13]]);
+    blake3_g(s, 3, 4, 9, 14, m[sched[14]], m[sched[15]]);
 }
 
-const fn blake3_compress_single_block(cv: &[u32; 8], msg: &[u8], flags: u32) -> [u8; 32] {
-    debug_assert!(msg.len() <= 64);
-    let mut padded = [0u8; 64];
-    let mut i = 0;
-    while i < msg.len() {
-        padded[i] = msg[i];
-        i += 1;
-    }
-    let mut m = [0u32; 16];
-    i = 0;
-    while i < 16 {
-        m[i] = u32::from_le_bytes([
-            padded[4 * i],
-            padded[4 * i + 1],
-            padded[4 * i + 2],
-            padded[4 * i + 3],
-        ]);
-        i += 1;
-    }
+#[inline(never)]
+const fn blake3_compress_words(
+    cv: &[u32; 8],
+    m: [u32; 16],
+    block_len: u32,
+    flags: u32,
+) -> [u8; 32] {
     let mut s = [
         cv[0],
         cv[1],
@@ -217,60 +213,104 @@ const fn blake3_compress_single_block(cv: &[u32; 8], msg: &[u8], flags: u32) -> 
         BLAKE3_IV[3],
         0,
         0,
-        msg.len() as u32,
+        block_len,
         flags,
     ];
-    let mut r = 0;
-    while r < 7 {
-        blake3_round(&mut s, &m);
-        if r < 6 {
-            let mut next = [0u32; 16];
-            i = 0;
-            while i < 16 {
-                next[i] = m[BLAKE3_MSG_PERM[i]];
-                i += 1;
-            }
-            m = next;
-        }
-        r += 1;
-    }
+    blake3_round_sched(&mut s, &m, &BLAKE3_MSG_SCHEDULE[0]);
+    blake3_round_sched(&mut s, &m, &BLAKE3_MSG_SCHEDULE[1]);
+    blake3_round_sched(&mut s, &m, &BLAKE3_MSG_SCHEDULE[2]);
+    blake3_round_sched(&mut s, &m, &BLAKE3_MSG_SCHEDULE[3]);
+    blake3_round_sched(&mut s, &m, &BLAKE3_MSG_SCHEDULE[4]);
+    blake3_round_sched(&mut s, &m, &BLAKE3_MSG_SCHEDULE[5]);
+    blake3_round_sched(&mut s, &m, &BLAKE3_MSG_SCHEDULE[6]);
     let mut out = [0u8; 32];
-    i = 0;
+    let mut i = 0usize;
     while i < 8 {
-        let w = (s[i] ^ s[i + 8]).to_le_bytes();
-        out[4 * i] = w[0];
-        out[4 * i + 1] = w[1];
-        out[4 * i + 2] = w[2];
-        out[4 * i + 3] = w[3];
-        i += 1;
+        let w = (s[i] ^ s[i.wrapping_add(8)]).to_le_bytes();
+        let off = i << 2;
+        out[off] = w[0];
+        out[off.wrapping_add(1)] = w[1];
+        out[off.wrapping_add(2)] = w[2];
+        out[off.wrapping_add(3)] = w[3];
+        i = i.wrapping_add(1);
     }
     out
 }
 
-fn blake3_keyed_short(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
-    let mut cv = [0u32; 8];
-    for i in 0..8 {
-        cv[i] = u32::from_le_bytes([
-            key[4 * i],
-            key[4 * i + 1],
-            key[4 * i + 2],
-            key[4 * i + 3],
-        ]);
+const fn blake3_compress_single_block(cv: &[u32; 8], msg: &[u8], flags: u32) -> [u8; 32] {
+    debug_assert!(msg.len() <= 64);
+    let mut padded = [0u8; 64];
+    let mut i = 0usize;
+    while i < msg.len() {
+        padded[i] = msg[i];
+        i = i.wrapping_add(1);
     }
+    let mut m = [0u32; 16];
+    i = 0;
+    while i < 16 {
+        let off = i << 2;
+        m[i] = u32::from_le_bytes([
+            padded[off],
+            padded[off.wrapping_add(1)],
+            padded[off.wrapping_add(2)],
+            padded[off.wrapping_add(3)],
+        ]);
+        i = i.wrapping_add(1);
+    }
+    blake3_compress_words(cv, m, msg.len() as u32, flags)
+}
+
+const fn bytes32_to_cv(key: &[u8; 32]) -> [u32; 8] {
+    let mut cv = [0u32; 8];
+    let mut i = 0usize;
+    while i < 8 {
+        let off = i << 2;
+        cv[i] = u32::from_le_bytes([
+            key[off],
+            key[off.wrapping_add(1)],
+            key[off.wrapping_add(2)],
+            key[off.wrapping_add(3)],
+        ]);
+        i = i.wrapping_add(1);
+    }
+    cv
+}
+
+/// Compile-time precomputed keyed-BLAKE3 chaining value for `POOL_SPEND_NONCE_DOMAIN`,
+/// halving runtime BLAKE3 compression cost on SBF during `OPEN_ANON_POOL_CHANNEL`.
+const POOL_SPEND_NONCE_CV: [u32; 8] = bytes32_to_cv(&blake3_compress_single_block(
+    &BLAKE3_IV,
+    POOL_SPEND_NONCE_DOMAIN,
+    BLAKE3_ROOT_SINGLE_FLAGS,
+));
+
+fn blake3_keyed_short(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
+    let cv = bytes32_to_cv(key);
     blake3_compress_single_block(&cv, msg, BLAKE3_KEYED_ROOT_SINGLE_FLAGS)
 }
 
 /// Pure `#![no_std]` single-chunk 64-byte root BLAKE3 compression (`BLAKE3(left || right)`),
 /// used exclusively for `sol_blake3`-exact Merkle internal nodes.
 pub const fn blake3_compress_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
-    let mut block = [0u8; 64];
-    let mut i = 0;
-    while i < 32 {
-        block[i] = left[i];
-        block[32 + i] = right[i];
-        i += 1;
+    let mut m = [0u32; 16];
+    let mut i = 0usize;
+    while i < 8 {
+        let off = i << 2;
+        m[i] = u32::from_le_bytes([
+            left[off],
+            left[off.wrapping_add(1)],
+            left[off.wrapping_add(2)],
+            left[off.wrapping_add(3)],
+        ]);
+        m[i.wrapping_add(8)] = u32::from_le_bytes([
+            right[off],
+            right[off.wrapping_add(1)],
+            right[off.wrapping_add(2)],
+            right[off.wrapping_add(3)],
+        ]);
+        i = i.wrapping_add(1);
     }
-    blake3_compress_single_block(&BLAKE3_IV, &block, BLAKE3_ROOT_SINGLE_FLAGS)
+    blake3_compress_words(&BLAKE3_IV, m, 64, BLAKE3_ROOT_SINGLE_FLAGS)
 }
 
 /// Canonical `#![no_std]` single-spend `ticket_nonce` for `pool_id`:
@@ -278,14 +318,19 @@ pub const fn blake3_compress_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32]
 ///
 /// Bit-identical to `panzk_passkey::statement::spend_ticket_nonce`.
 pub fn spend_ticket_nonce(pool_id: &[u8; 32]) -> [u8; 32] {
-    let key = blake3_compress_single_block(
-        &BLAKE3_IV,
-        POOL_SPEND_NONCE_DOMAIN,
-        BLAKE3_ROOT_SINGLE_FLAGS,
-    );
-    let mut block = [0u8; 64];
-    block[..32].copy_from_slice(pool_id);
-    blake3_keyed_short(&key, &block)
+    let mut m = [0u32; 16];
+    let mut i = 0usize;
+    while i < 8 {
+        let off = i << 2;
+        m[i] = u32::from_le_bytes([
+            pool_id[off],
+            pool_id[off.wrapping_add(1)],
+            pool_id[off.wrapping_add(2)],
+            pool_id[off.wrapping_add(3)],
+        ]);
+        i = i.wrapping_add(1);
+    }
+    blake3_compress_words(&POOL_SPEND_NONCE_CV, m, 64, BLAKE3_KEYED_ROOT_SINGLE_FLAGS)
 }
 
 /// Canonical `#![no_std]` channel re-delegation `ticket_nonce` for `(pool_id, channel_pda, epoch)`:
@@ -466,7 +511,8 @@ pub struct PoolQuorumPolicy {
 }
 
 impl PoolQuorumPolicy {
-    /// `1 <= k <= POOL_ATTEST_K_MAX`, `k <= M <= POOL_ATTESTERS_MAX`, and
+    /// `1 <= k <= POOL_ATTEST_K_MAX`, `k + 1 <= M <= POOL_ATTESTERS_MAX` (an `M == k` pool can
+    /// never satisfy vendor-outage liveness because losing any vendor leaves `< k` signers), and
     /// `1 <= max_per_vendor < k` (`max_per_vendor = 1` when `k = 1`).
     pub const fn validate(&self) -> Result<(), AnonPoolError> {
         let k = self.threshold_k as usize;
@@ -476,7 +522,7 @@ impl PoolQuorumPolicy {
         } else {
             self.max_per_vendor >= 1 && self.max_per_vendor < self.threshold_k
         };
-        if k == 0 || k > POOL_ATTEST_K_MAX || m < k || m > POOL_ATTESTERS_MAX || !cap_ok {
+        if k == 0 || k > POOL_ATTEST_K_MAX || m <= k || m > POOL_ATTESTERS_MAX || !cap_ok {
             return Err(AnonPoolError::InvalidQuorumPolicy);
         }
         Ok(())
@@ -1086,19 +1132,55 @@ impl<D: AsRef<[u8]>> AnonPoolState<D> {
         Some(*self.checkpoint_root_at(Self::checkpoint_slot(made)))
     }
 
-    /// Membership of `root` in either the fast ring or the checkpoint ring (visiting every filled
-    /// slot; the root is public), with zero heap and minimal SBF stack.
+    #[inline(always)]
+    fn eq_root_words(a: &[u8; 32], r0: u64, r1: u64, r2: u64, r3: u64) -> bool {
+        u64::from_ne_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]) == r0
+            && u64::from_ne_bytes([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]]) == r1
+            && u64::from_ne_bytes([a[16], a[17], a[18], a[19], a[20], a[21], a[22], a[23]]) == r2
+            && u64::from_ne_bytes([a[24], a[25], a[26], a[27], a[28], a[29], a[30], a[31]]) == r3
+    }
+
+    /// Membership of `root` in either the fast ring or the checkpoint ring (zero heap, minimal SBF
+    /// stack). Searches reverse-chronologically from the newest fast root, then newest checkpoint,
+    /// using 64-bit word comparisons with immediate early exit (pool roots are public on-chain
+    /// commitments).
     pub fn is_known_root(&self, root: &[u8; 32]) -> bool {
-        let mut found = false;
+        let r0 = u64::from_ne_bytes([root[0], root[1], root[2], root[3], root[4], root[5], root[6], root[7]]);
+        let r1 = u64::from_ne_bytes([root[8], root[9], root[10], root[11], root[12], root[13], root[14], root[15]]);
+        let r2 = u64::from_ne_bytes([root[16], root[17], root[18], root[19], root[20], root[21], root[22], root[23]]);
+        let r3 = u64::from_ne_bytes([root[24], root[25], root[26], root[27], root[28], root[29], root[30], root[31]]);
+        if (r0 | r1 | r2 | r3) == 0 {
+            return false;
+        }
+        let next = self.next_leaf_index() as usize;
         let fast_count = self.root_count();
-        for i in 0..fast_count {
-            found |= ct_eq_32(self.recent_root_at(i), root);
+        let mut idx = next % RECENT_ROOTS_CAP;
+        let mut rem = fast_count;
+        while rem > 0 {
+            if Self::eq_root_words(self.recent_root_at(idx), r0, r1, r2, r3) {
+                return true;
+            }
+            idx = if idx == 0 {
+                RECENT_ROOTS_CAP - 1
+            } else {
+                idx.wrapping_sub(1)
+            };
+            rem = rem.wrapping_sub(1);
         }
         let ckpt_count = self.checkpoint_count();
-        for i in 0..ckpt_count {
-            found |= ct_eq_32(self.checkpoint_root_at(i), root);
+        if ckpt_count > 0 {
+            let made = (self.next_leaf_index() / CHECKPOINT_INTERVAL) as usize;
+            let mut cidx = made.wrapping_sub(1) & (CHECKPOINT_ROOTS_CAP - 1);
+            let mut crem = ckpt_count;
+            while crem > 0 {
+                if Self::eq_root_words(self.checkpoint_root_at(cidx), r0, r1, r2, r3) {
+                    return true;
+                }
+                cidx = cidx.wrapping_sub(1) & (CHECKPOINT_ROOTS_CAP - 1);
+                crem = crem.wrapping_sub(1);
+            }
         }
-        found
+        false
     }
 
     /// Check all `DRGPOOL2` pool rules for opening a channel from the pool:
@@ -1523,6 +1605,41 @@ impl<D: AsRef<[u8]> + AsMut<[u8]>> PoolVaultState<D> {
         Ok(complete)
     }
 
+    /// Replace one existing pinned attester `old_key` in place with `new_entry`, re-checking
+    /// strict Ed25519 key validity, roster uniqueness, and full multi-vendor liveness before
+    /// writing. Requires a complete roster (`roster_len == M`).
+    pub fn rotate_attester(
+        &mut self,
+        old_key: &[u8; 32],
+        new_entry: PoolAttester,
+        check_point: fn(&[u8; 32]) -> bool,
+    ) -> Result<(), AnonPoolError> {
+        if !self.is_roster_complete() {
+            return Err(AnonPoolError::RosterIncomplete);
+        }
+        let m = usize::from(self.num_attesters());
+        let idx = self.slot_of(old_key).ok_or(AnonPoolError::InvalidAttesters)?;
+        if is_zero_32(&new_entry.key)
+            || new_entry.vendor == 0
+            || !check_point(&new_entry.key)
+            || new_entry.key == *old_key
+            || (0..m).any(|i| self.entry_key(i) == &new_entry.key)
+        {
+            return Err(AnonPoolError::InvalidAttesters);
+        }
+        let vendor_at = |i: usize| {
+            if i == idx {
+                new_entry.vendor
+            } else {
+                self.entry_vendor(i)
+            }
+        };
+        check_roster_vendor_liveness(&self.policy(), vendor_at)?;
+        let at = vault_off::ROSTER + idx * POOL_ATTESTER_ENTRY_BYTES;
+        new_entry.write(&mut self.data.as_mut()[at..at + POOL_ATTESTER_ENTRY_BYTES]);
+        Ok(())
+    }
+
     #[inline]
     fn set_u64(&mut self, at: usize, v: u64) {
         self.data.as_mut()[at..at + 8].copy_from_slice(&v.to_le_bytes());
@@ -1713,6 +1830,44 @@ impl<'a> InitAnonPoolArgs<'a> {
                 max_per_vendor: body[107],
             },
             attesters: &body[Self::FIXED_LEN..],
+        })
+    }
+}
+
+/// Instruction payload for `ROTATE_POOL_ATTESTER` (opcode `21`, `97 B` body):
+/// `pool_id(32) || old_attester(32) || new_attester_key(32) || new_vendor(1)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RotatePoolAttesterArgs {
+    pub pool_id: [u8; 32],
+    pub old_attester: [u8; 32],
+    pub new_attester: PoolAttester,
+}
+
+impl RotatePoolAttesterArgs {
+    pub const BODY_LEN: usize = 32 + 32 + POOL_ATTESTER_ENTRY_BYTES;
+
+    #[cfg(feature = "alloc")]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = alloc::vec![0u8; 1 + Self::BODY_LEN];
+        out[0] = crate::protocol::ix::ROTATE_POOL_ATTESTER;
+        out[1..33].copy_from_slice(&self.pool_id);
+        out[33..65].copy_from_slice(&self.old_attester);
+        self.new_attester
+            .write(&mut out[65..65 + POOL_ATTESTER_ENTRY_BYTES]);
+        out
+    }
+
+    pub fn decode(body: &[u8]) -> Option<Self> {
+        if body.len() != Self::BODY_LEN {
+            return None;
+        }
+        Some(Self {
+            pool_id: *arr32(body, 0),
+            old_attester: *arr32(body, 32),
+            new_attester: PoolAttester {
+                key: *arr32(body, 64),
+                vendor: body[96],
+            },
         })
     }
 }
@@ -3253,14 +3408,27 @@ mod tests {
         };
         // The classic 2-of-3 across three vendors survives any one vendor going dark.
         assert_eq!(with(POLICY_2_OF_3, &|i| i as u8 + 1), Ok(()));
-        // `k = M` is all-of-N: one dead vendor freezes every open, so it is refused.
+        // `k = M` is all-of-N: mathematically uncompletable under vendor-outage liveness,
+        // so it is rejected immediately at policy validation (before creating a bricked PDA).
+        assert_eq!(
+            pol(3, 3, 2).validate(),
+            Err(AnonPoolError::InvalidQuorumPolicy)
+        );
         assert_eq!(
             with(pol(3, 3, 2), &|i| i as u8 + 1),
-            Err(AnonPoolError::InvalidAttesters)
+            Err(AnonPoolError::InvalidQuorumPolicy)
         );
-        // A lone key, or keys all in one vendor, cannot survive that vendor's outage.
+        assert_eq!(
+            pol(1, 1, 1).validate(),
+            Err(AnonPoolError::InvalidQuorumPolicy)
+        );
         assert_eq!(
             with(pol(1, 1, 1), &|_| 7),
+            Err(AnonPoolError::InvalidQuorumPolicy)
+        );
+        // Keys all in one vendor (with valid M > k) fail vendor-liveness at roster check.
+        assert_eq!(
+            with(pol(1, 2, 1), &|_| 7),
             Err(AnonPoolError::InvalidAttesters)
         );
         assert_eq!(with(pol(1, 2, 1), &|i| i as u8 + 1), Ok(()));
@@ -3528,5 +3696,88 @@ mod tests {
             check(&vault, &claim, &attestation(&four, &open)),
             Err(AnonPoolError::MalformedAttestation)
         );
+    }
+
+    #[test]
+    fn rotate_attester_preserves_vendor_liveness_and_precomputed_spend_nonce_matches_blake3() {
+        let pool_id = [0x9Bu8; 32];
+        // Precomputed POOL_SPEND_NONCE_CV must match official blake3::keyed_hash bit-for-bit.
+        let expected_key = *blake3::hash(POOL_SPEND_NONCE_DOMAIN).as_bytes();
+        let mut msg = [0u8; 64];
+        msg[..32].copy_from_slice(&pool_id);
+        let expected = *blake3::keyed_hash(&expected_key, &msg).as_bytes();
+        assert_eq!(spend_ticket_nonce(&pool_id), expected);
+
+        let (keys, entries) = roster(3, &|i| i as u8 + 1);
+        let mut vault = PoolVaultState::new_boxed(&pool_id, 250, &POLICY_2_OF_3, &entries, strict_point).unwrap();
+
+        // Rotating vendor 2 -> fresh key on vendor 2 succeeds.
+        let fresh_sk = SigningKey::from_bytes(&[0xEE; 32]);
+        let fresh_pk = fresh_sk.verifying_key().to_bytes();
+        vault
+            .rotate_attester(
+                &entries[1].key,
+                PoolAttester {
+                    key: fresh_pk,
+                    vendor: 2,
+                },
+                strict_point,
+            )
+            .unwrap();
+        assert!(vault.slot_of(&entries[1].key).is_none());
+        assert_eq!(vault.slot_of(&fresh_pk), Some(1));
+
+        // Rotating vendor 3 -> vendor 1 would leave 2 keys on vendor 1 + 1 on vendor 2, failing
+        // vendor-outage liveness (removing vendor 1 leaves only 1 < k=2), so it MUST be rejected!
+        let fresh2_sk = SigningKey::from_bytes(&[0xEF; 32]);
+        let fresh2_pk = fresh2_sk.verifying_key().to_bytes();
+        assert_eq!(
+            vault.rotate_attester(
+                &entries[2].key,
+                PoolAttester {
+                    key: fresh2_pk,
+                    vendor: 1,
+                },
+                strict_point,
+            ),
+            Err(AnonPoolError::InvalidAttesters)
+        );
+        // Unknown old key or duplicate new key rejected.
+        assert_eq!(
+            vault.rotate_attester(
+                &entries[1].key,
+                PoolAttester {
+                    key: fresh2_pk,
+                    vendor: 3,
+                },
+                strict_point,
+            ),
+            Err(AnonPoolError::InvalidAttesters)
+        );
+        assert_eq!(
+            vault.rotate_attester(
+                &entries[0].key,
+                PoolAttester {
+                    key: fresh_pk,
+                    vendor: 1,
+                },
+                strict_point,
+            ),
+            Err(AnonPoolError::InvalidAttesters)
+        );
+
+        // Wire codec roundtrip.
+        let args = RotatePoolAttesterArgs {
+            pool_id,
+            old_attester: entries[2].key,
+            new_attester: PoolAttester {
+                key: fresh2_pk,
+                vendor: 3,
+            },
+        };
+        let enc = args.encode();
+        assert_eq!(enc[0], crate::protocol::ix::ROTATE_POOL_ATTESTER);
+        assert_eq!(RotatePoolAttesterArgs::decode(&enc[1..]), Some(args));
+        let _ = keys;
     }
 }

@@ -212,12 +212,20 @@ pub fn check_pck_chain_roots_at_pinned(cert_chain_pem: &[u8]) -> Result<(), TdxE
     if ders.is_empty() {
         return Err(TdxError::CertChain("empty PCK certificate chain".into()));
     }
+    if ders.len() > x509_chain::MAX_CHAIN_LEN {
+        return Err(TdxError::CertChain(format!(
+            "PCK chain length {} exceeds maximum {}",
+            ders.len(),
+            x509_chain::MAX_CHAIN_LEN
+        )));
+    }
+    let last_idx = ders.len() - 1;
     let mut found_pinned = false;
-    for der in &ders {
+    for (i, der) in ders.iter().enumerate() {
         let cert = parse_cert(der).map_err(TdxError::CertChain)?;
         if cert.issuer() == cert.subject() {
             let fp: [u8; 32] = Sha256::digest(der).into();
-            if fp == INTEL_SGX_ROOT_CA_SHA256 {
+            if i == last_idx && fp == INTEL_SGX_ROOT_CA_SHA256 {
                 found_pinned = true;
             } else {
                 return Err(TdxError::UnpinnedRoot);
@@ -226,6 +234,48 @@ pub fn check_pck_chain_roots_at_pinned(cert_chain_pem: &[u8]) -> Result<(), TdxE
     }
     if !found_pinned {
         return Err(TdxError::UnpinnedRoot);
+    }
+    Ok(())
+}
+
+/// Verify operator-supplied Intel DER CRLs against a quote's embedded PCK PEM chain at `at_unix`.
+pub(crate) fn verify_intel_crls_for_quote(
+    quote_bytes: &[u8],
+    crls: &[Vec<u8>],
+    at_unix: i64,
+) -> Result<(), TdxError> {
+    if crls.is_empty() {
+        return Ok(());
+    }
+    let quote = Quote::parse(quote_bytes).map_err(|e| TdxError::Parse(e.to_string()))?;
+    let cert_chain_pem = quote
+        .raw_cert_chain()
+        .map_err(|e| TdxError::CertChain(format!("PCK cert chain (cert_type 5): {e}")))?;
+    let chain_der = pem_certs(cert_chain_pem).map_err(TdxError::CertChain)?;
+    let at = ASN1Time::from_timestamp(at_unix)
+        .map_err(|e| TdxError::Parse(format!("verification time: {e}")))?;
+    let parsed: Vec<_> = chain_der
+        .iter()
+        .map(|d| parse_cert(d))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(TdxError::CertChain)?;
+    let named: Vec<(&'static str, _)> = parsed
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let name = if i == 0 {
+                "PCK leaf"
+            } else if i + 1 == parsed.len() {
+                "Intel Root CA"
+            } else {
+                "Intel PCK CA"
+            };
+            (name, c)
+        })
+        .collect();
+    for crl in crls {
+        x509_chain::verify_crl_against_chain(crl, &named, at)
+            .map_err(|e| TdxError::Crl(e.to_string()))?;
     }
     Ok(())
 }
@@ -468,6 +518,11 @@ pub fn verify_tdx_chain_only(
     }
     let qe_len = sc.u32()? as usize;
     let qe_slice = sc.take(qe_len)?;
+    if !sc.0.is_empty() {
+        return Err(TdxError::Parse(
+            "trailing bytes inside TDX signature data".into(),
+        ));
+    }
     let mut q = Cursor(qe_slice);
     let qe_report = q.take(QE_REPORT_LEN)?;
     let qe_sig = q.take(64)?;
@@ -480,6 +535,11 @@ pub fn verify_tdx_chain_only(
     }
     let chain_len = q.u32()? as usize;
     let chain_pem = q.take(chain_len)?;
+    if !q.0.is_empty() {
+        return Err(TdxError::Parse(
+            "trailing bytes inside TDX QE certification data".into(),
+        ));
+    }
 
     let chain_der = pem_certs(chain_pem).map_err(TdxError::CertChain)?;
     let chain_refs: Vec<&[u8]> = chain_der.iter().map(|d| d.as_slice()).collect();
@@ -521,6 +581,7 @@ pub fn verify_tdx_chain_only(
     }
 
     let pck = parse_cert(&chain_der[0]).map_err(TdxError::CertChain)?;
+    x509_chain::check_end_entity_signing_leaf(&pck).map_err(TdxError::CertChain)?;
     let fmspc = dcap_qvl::intel::parse_pck_extension(&chain_der[0])
         .ok()
         .map(|ext| ext.fmspc);
@@ -537,7 +598,8 @@ pub fn verify_tdx_chain_only(
     h.update(ak);
     h.update(auth);
     let bound = &qe_report[QE_REPORT_OFF_REPORTDATA..QE_REPORT_OFF_REPORTDATA + 32];
-    if h.finalize().as_slice() != bound {
+    let bound_pad = &qe_report[QE_REPORT_OFF_REPORTDATA + 32..QE_REPORT_OFF_REPORTDATA + 64];
+    if h.finalize().as_slice() != bound || bound_pad.iter().any(|&b| b != 0) {
         return Err(TdxError::Signature(
             "attestation key is not bound by the QE report".into(),
         ));
