@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Zero-alloc `#![no_std]` Solana SBF program for `dreggference` (`0 B` heap, `pinocchio 0.12.0`).
+//! Zero-alloc `#![no_std]` Solana SBF program for `dreggference` (`0 B` heap, `pinocchio 0.12.0`):
+//! `$DREGG` operator bonds, `PTQ1_0` model registry, `DRGCHN01` payment channels, `Dispute58`
+//! bond-direct slashing, and `DRGPOOL1`/`DRGPNUL1` unlinkable anonymous Merkle pools.
 
 #![cfg_attr(target_os = "solana", no_std)]
 #![allow(clippy::manual_is_multiple_of, clippy::needless_range_loop)]

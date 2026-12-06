@@ -2,10 +2,11 @@
 //! PDA derivation and instruction builders for `DRGCHN01` channels.
 
 use crate::{
-    config_pda, dispute58_pda, dregg_mint_address, ed25519_program_address,
-    instructions_sysvar_address, model_pda, operator_bond_pda, operator_vault_pda, registry_pda,
-    token_2022_program_address,
+    anon_pool_pda, anon_pool_vault_pda, config_pda, dispute58_pda, dregg_mint_address,
+    ed25519_program_address, instructions_sysvar_address, model_pda, operator_bond_pda,
+    operator_vault_pda, pool_nullifier_pda, registry_pda, token_2022_program_address,
 };
+use dreggference_wire::anon_pool::OpenAnonPoolChannelArgs;
 use dreggference_wire::channel::{
     channel_nonce, ed25519_ix_data, ix, qauth_message, sha256, stream_attest_message, ChannelState,
     DisputeArgs, OpenBondDisputeArgs, ReceiptSource, StreamReceipt, SEED_BONDCASE, SEED_CASE,
@@ -143,6 +144,43 @@ pub fn ix_open_channel(
         program_id: keys.program,
         accounts,
         data,
+    }
+}
+
+/// `OPEN_ANON_POOL_CHANNEL` (opcode `19`): verifies `AnonPoolState::verify_open_claim`, allocates
+/// the `[b"poolnull", pool_id, nullifier]` [`PoolNullifierRecord`] PDA, and opens/funds the
+/// `DRGCHN01` inference channel bound to `keys.user` (`pk_chan`) and `args.chan_nym` directly from
+/// `[b"anonpool_vault", pool_id]`.
+pub fn ix_open_anon_pool_channel(
+    program_id: &Address,
+    payer: &Address,
+    verifier_authority: &Address,
+    keys: &ChannelKeys,
+    args: &OpenAnonPoolChannelArgs,
+) -> Instruction {
+    debug_assert_eq!(keys.program, *program_id);
+    debug_assert_eq!(keys.address().to_bytes(), args.channel_pda);
+    debug_assert_eq!(keys.user.to_bytes(), args.pk_chan);
+    debug_assert_eq!(keys.owner.to_bytes(), args.refund_owner);
+    debug_assert_eq!(keys.nonce, args.channel_nonce);
+    let (pool, _) = anon_pool_pda(program_id, &args.pool_id);
+    let (vault, _) = anon_pool_vault_pda(program_id, &args.pool_id);
+    let (nullifier, _) = pool_nullifier_pda(program_id, &args.pool_id, &args.nullifier);
+    Instruction {
+        program_id: *program_id,
+        accounts: vec![
+            AccountMeta::new(*payer, true),
+            AccountMeta::new_readonly(*verifier_authority, true),
+            AccountMeta::new_readonly(pool, false),
+            AccountMeta::new(vault, false),
+            AccountMeta::new(nullifier, false),
+            AccountMeta::new(keys.address(), false),
+            AccountMeta::new_readonly(config_pda(program_id).0, false),
+            AccountMeta::new_readonly(model_pda(program_id, keys.model_id).0, false),
+            AccountMeta::new_readonly(operator_bond_pda(program_id, &keys.worker).0, false),
+            AccountMeta::new_readonly(system_program::ID, false),
+        ],
+        data: args.encode_bytes().to_vec(),
     }
 }
 

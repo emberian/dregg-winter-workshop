@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Zero-alloc `DRGCHN01` inference payment channels (instructions `7..=13`, `0 B` heap).
+//! Zero-alloc `DRGCHN01` inference payment channels (instructions `7..=16`, `19`, `0 B` heap).
 
+use dreggference_wire::anon_pool::{
+    AnonPoolState, OpenAnonPoolChannelArgs, PoolNullifierRecord, PoolVaultState,
+    SEED_POOL_NULLIFIER,
+};
 use dreggference_wire::channel::{
     attest_message, channel_nonce, court_width, ed25519_ix_covers_with,
     manifest_root_from_path_bytes, mmr_root_from_path_bytes, nonce_open_slot,
@@ -23,7 +27,7 @@ use pinocchio::{
     cpi::{Seed, Signer},
     error::ProgramError,
     instruction::{InstructionAccount, InstructionView},
-    sysvars::{clock::Clock, instructions::Instructions, Sysvar},
+    sysvars::{clock::Clock, instructions::Instructions, rent::Rent, Sysvar},
     AccountView, Address, ProgramResult,
 };
 use pinocchio_system::instructions::Transfer;
@@ -35,8 +39,9 @@ use crate::cpi::{
     transfer_pda_lamports_indexed, verify_pda, writable_data, SPL_TOKEN_ACCOUNT_LEN,
 };
 use crate::processor::{
-    load_config, load_model, operator_bond_for, release_bond_dispute_count, release_challenge,
-    require_program_owned, slash_operator_bond_indexed, store_bond, update_registry_weight,
+    load_anon_pool_header, load_config, load_model, load_pool_vault, operator_bond_for,
+    release_bond_dispute_count, release_challenge, require_program_owned,
+    slash_operator_bond_indexed, store_bond, store_pool_vault, update_registry_weight,
     verify_token_account,
 };
 
@@ -1381,9 +1386,885 @@ pub(crate) fn release_bond_dispute(
     close_pda_account(&mut head[1], &mut tail[0])
 }
 
+// =================================================================================================
+// `DRGPOOL1` Unlinkable Channel Opening (`OPEN_ANON_POOL_CHANNEL`, opcode `19`)
+// =================================================================================================
+
+struct ValidatedAnonPoolOpen {
+    args: OpenAnonPoolChannelArgs,
+    vault: PoolVaultState,
+    model_id: u64,
+    worker: [u8; 32],
+    nullifier_bump: u8,
+    channel_bump: u8,
+}
+
+fn validate_open_anon_pool_channel(
+    program: &Address,
+    accounts: &[AccountView],
+    body: &[u8],
+    slot: u64,
+    vault_rent_min: u64,
+) -> Result<ValidatedAnonPoolOpen, ProgramError> {
+    if accounts.len() != 10 {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    }
+    if accounts[9].address() != &pinocchio_system::ID {
+        return Err(ProgramError::IncorrectProgramId);
+    }
+    let args = OpenAnonPoolChannelArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
+    if !accounts[0].is_signer() || !accounts[1].is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+
+    let hdr = load_anon_pool_header(&accounts[2], program)?;
+    if hdr.payment_mint != NATIVE_SOL_MINT {
+        return Err(err(DreggError::MintMismatch));
+    }
+    let vault = load_pool_vault(&accounts[3], program, &hdr.pool_id)?;
+    if accounts[1].address().as_array() != &vault.verifier_authority {
+        return Err(err(DreggError::Unauthorized));
+    }
+
+    let claim = args.to_open_claim();
+    let nullifier_spent =
+        accounts[4].data_len() != 0 || !accounts[4].owned_by(&pinocchio_system::ID);
+    {
+        let pool_data = accounts[2].try_borrow()?;
+        AnonPoolState::verify_open_claim_in_place(&pool_data, &claim, nullifier_spent)
+            .map_err(|e| err(DreggError::from(e)))?;
+    }
+    let nullifier_bump = verify_pda(
+        accounts[4].address(),
+        &[SEED_POOL_NULLIFIER, &hdr.pool_id, &args.nullifier],
+        program,
+    )?;
+
+    let cfg = load_config(&accounts[6], program)?;
+    let model = load_model(&accounts[7], program)?;
+    if model.block_admissible_flag != 1
+        || model.dim_r != 128
+        || model.num_layers == 0
+        || model.num_layers > MAX_MANIFEST_MATRICES
+        || (model.num_layers == 1
+            && !if model.w_mat_root != [0; 32] {
+                dispute58_width(model.dim_k)
+            } else {
+                court_width(model.dim_k)
+            })
+    {
+        return Err(err(DreggError::ChannelDisputeInvalid));
+    }
+
+    require_program_owned(&accounts[8], program)?;
+    let worker: [u8; 32] = accounts[8]
+        .try_borrow()?
+        .get(8..40)
+        .ok_or(err(DreggError::InvalidAccountData))?
+        .try_into()
+        .expect("32");
+    let bond = operator_bond_for(&accounts[8], program, &worker)?;
+    if bond.unbonding_amount > 0 {
+        return Err(err(DreggError::OperatorUnbonding));
+    }
+    if bond.active == 0 {
+        return Err(err(DreggError::OperatorNotActive));
+    }
+    if bond.bonded_amount < cfg.slash_penalty_floor() {
+        return Err(err(DreggError::InsufficientBond));
+    }
+
+    if args.pk_chan == [0u8; 32]
+        || args.pk_chan == worker
+        || !strict_ed25519_point(&args.pk_chan)
+        || args.refund_owner == [0u8; 32]
+        || (hdr.qsag_vault != [0u8; 32] && args.refund_owner == hdr.qsag_vault)
+    {
+        return Err(err(DreggError::InvalidInstruction));
+    }
+    let open_slot = nonce_open_slot(&args.channel_nonce);
+    if open_slot > slot || slot - open_slot > OPEN_WINDOW_SLOTS {
+        return Err(err(DreggError::ChannelWindow));
+    }
+    if channel_nonce(sha, open_slot, &args.refund_owner) != args.channel_nonce {
+        return Err(err(DreggError::Unauthorized));
+    }
+
+    if accounts[5].address().as_array() != &args.channel_pda {
+        return Err(err(DreggError::InvalidPda));
+    }
+    let channel_bump = verify_pda(
+        accounts[5].address(),
+        &[SEED_CHANNEL, &args.pk_chan, &worker, &args.channel_nonce],
+        program,
+    )?;
+    if accounts[5].data_len() != 0 || !accounts[5].owned_by(&pinocchio_system::ID) {
+        return Err(err(DreggError::AlreadyInitialized));
+    }
+
+    let new_liability = vault
+        .liability_lamports
+        .checked_sub(args.amount)
+        .ok_or(err(DreggError::AnonPoolInsufficientVaultFunds))?;
+    let remaining_lamports = accounts[3]
+        .lamports()
+        .checked_sub(args.amount)
+        .ok_or(err(DreggError::AnonPoolInsufficientVaultFunds))?;
+    let min_vault_lamports = vault_rent_min
+        .checked_add(new_liability)
+        .ok_or(err(DreggError::ArithmeticOverflow))?;
+    if remaining_lamports < min_vault_lamports {
+        return Err(err(DreggError::AnonPoolInsufficientVaultFunds));
+    }
+
+    Ok(ValidatedAnonPoolOpen {
+        args,
+        vault,
+        model_id: model.model_id,
+        worker,
+        nullifier_bump,
+        channel_bump,
+    })
+}
+
+fn finalize_open_anon_pool_channel(
+    accounts: &mut [AccountView],
+    v: &ValidatedAnonPoolOpen,
+    slot: u64,
+) -> ProgramResult {
+    transfer_pda_lamports_indexed(accounts, 3, 5, v.args.amount)?;
+
+    let nullifier_rec = PoolNullifierRecord {
+        pool_id: v.args.pool_id,
+        nullifier: v.args.nullifier,
+        chan_nym: v.args.chan_nym,
+        channel_pda: v.args.channel_pda,
+        spent_slot: slot,
+        bump: v.nullifier_bump,
+    };
+    nullifier_rec
+        .pack(&mut writable_data(&mut accounts[4])?)
+        .ok_or(err(DreggError::InvalidAccountData))?;
+
+    store_channel(
+        &mut accounts[5],
+        &Channel {
+            user: v.args.pk_chan,
+            worker: v.worker,
+            model_id: v.model_id,
+            payment_mint: NATIVE_SOL_MINT,
+            deposit_cap: v.args.amount,
+            settled_seq: 0,
+            settled_cum_fee: 0,
+            settled_mmr_root: [0; 32],
+            close_deadline_slot: 0,
+            last_dispute_case: [0; 32],
+            status: ChannelStatus::Open as u8,
+            bump: v.channel_bump,
+            payment_decimals: 9,
+            escrow_bump: 0,
+        },
+    )?;
+
+    let mut updated_vault = v.vault;
+    updated_vault.liability_lamports = updated_vault
+        .liability_lamports
+        .checked_sub(v.args.amount)
+        .ok_or(err(DreggError::AnonPoolInsufficientVaultFunds))?;
+    updated_vault.total_opens = updated_vault
+        .total_opens
+        .checked_add(1)
+        .ok_or(err(DreggError::ArithmeticOverflow))?;
+    store_pool_vault(&mut accounts[3], &updated_vault)
+}
+
+/// Open an unlinkable SOL `DRGCHN01` channel directly from a `DRGPOOL1` anonymous pool vault,
+/// creating the `[b"poolnull", pool_id, nullifier]` [`PoolNullifierRecord`] PDA and funding
+/// `channel` with `pool.denomination` lamports (zero link between depositor/qsag and `channel`).
+///
+/// Accounts (`10`):
+/// `0: payer(s,w) | 1: verifier_authority(s,ro) | 2: anon_pool(ro) | 3: pool_vault(w) |`
+/// `4: pool_nullifier(w) | 5: channel(w) | 6: config(ro) | 7: model(ro) | 8: operator_bond(ro) |`
+/// `9: system_program(ro)`.
+#[inline(never)]
+pub(crate) fn open_anon_pool_channel(
+    program: &Address,
+    accounts: &mut [AccountView],
+    body: &[u8],
+) -> ProgramResult {
+    let slot = Clock::get()?.slot;
+    let vault_rent_min = Rent::get()?.try_minimum_balance(PoolVaultState::LEN)?;
+    let validated = validate_open_anon_pool_channel(program, accounts, body, slot, vault_rent_min)?;
+
+    let null_bump_s = [validated.nullifier_bump];
+    create_pda_account(
+        &accounts[0],
+        &accounts[4],
+        PoolNullifierRecord::LEN,
+        program,
+        &[
+            Seed::from(SEED_POOL_NULLIFIER),
+            Seed::from(&validated.args.pool_id[..]),
+            Seed::from(&validated.args.nullifier[..]),
+            Seed::from(&null_bump_s),
+        ],
+    )?;
+
+    let chan_bump_s = [validated.channel_bump];
+    create_pda_account(
+        &accounts[0],
+        &accounts[5],
+        Channel::LEN,
+        program,
+        &[
+            Seed::from(SEED_CHANNEL),
+            Seed::from(&validated.args.pk_chan[..]),
+            Seed::from(&validated.worker[..]),
+            Seed::from(&validated.args.channel_nonce[..]),
+            Seed::from(&chan_bump_s),
+        ],
+    )?;
+
+    finalize_open_anon_pool_channel(accounts, &validated, slot)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dreggference_wire::anon_pool::{
+        blake3_compress_pair, encode_qsag_spend_atomic_1tx, redelegation_ticket_nonce,
+        spend_ticket_nonce, InitAnonPoolArgs, PoolOpenClaim, ANON_POOL_FAST_DEPTH,
+        QSAG_CAT1_SIG_BYTES, QSAG_CAT1_SPEND_IX_BYTES, QSAG_EV80_SIG_BYTES,
+        QSAG_EV80_SPEND_IX_BYTES, QSAG_PROFILE_CAT1_1TX, QSAG_PROFILE_EV80_1TX, QSAG_VAULT_BYTES,
+        QSAG_VAULT_MAGIC, QSAG_VAULT_PROFILE_OFFSET, SEED_ANON_POOL, SEED_ANON_POOL_VAULT,
+    };
+    use dreggference_wire::protocol::{
+        seeds as proto_seeds, ModelRecord, OperatorBond, DEFAULT_SLASH_BPS, DEFAULT_TREASURY_BPS,
+        INSTRUCTIONS_SYSVAR_ID, MIN_UNBOND_SLOTS,
+    };
+    use pinocchio::account::{RuntimeAccount, NOT_BORROWED};
+
+    struct HostAccountBuf {
+        words: Vec<u64>,
+    }
+
+    impl HostAccountBuf {
+        fn new(
+            address: Address,
+            owner: Address,
+            lamports: u64,
+            data: &[u8],
+            is_signer: bool,
+            is_writable: bool,
+            executable: bool,
+        ) -> Self {
+            let hdr_size = core::mem::size_of::<RuntimeAccount>();
+            let total_bytes = hdr_size + data.len();
+            let num_words = total_bytes.div_ceil(8);
+            let mut words = vec![0u64; num_words];
+            let ptr = words.as_mut_ptr() as *mut RuntimeAccount;
+            unsafe {
+                (*ptr).borrow_state = NOT_BORROWED;
+                (*ptr).is_signer = u8::from(is_signer);
+                (*ptr).is_writable = u8::from(is_writable);
+                (*ptr).executable = u8::from(executable);
+                (*ptr).address = address;
+                (*ptr).owner = owner;
+                (*ptr).lamports = lamports;
+                (*ptr).data_len = data.len() as u64;
+                let data_dst = (ptr as *mut u8).add(hdr_size);
+                core::ptr::copy_nonoverlapping(data.as_ptr(), data_dst, data.len());
+            }
+            Self { words }
+        }
+
+        fn view(&mut self) -> AccountView {
+            unsafe { AccountView::new_unchecked(self.words.as_mut_ptr() as *mut RuntimeAccount) }
+        }
+
+        fn data(&self) -> &[u8] {
+            let hdr_size = core::mem::size_of::<RuntimeAccount>();
+            let ptr = self.words.as_ptr() as *const RuntimeAccount;
+            let len = unsafe { (*ptr).data_len as usize };
+            unsafe { core::slice::from_raw_parts((ptr as *const u8).add(hdr_size), len) }
+        }
+
+        fn lamports(&self) -> u64 {
+            let ptr = self.words.as_ptr() as *const RuntimeAccount;
+            unsafe { (*ptr).lamports }
+        }
+
+        fn set_lamports(&mut self, lamports: u64) {
+            let ptr = self.words.as_mut_ptr() as *mut RuntimeAccount;
+            unsafe {
+                (*ptr).lamports = lamports;
+            }
+        }
+    }
+
+    /// Serialize a genuine Solana `Sysvar1nstructions` buffer matching Agave / `pinocchio::sysvars::instructions`.
+    fn build_instructions_sysvar(
+        ixs: &[(Address, &[(Address, bool, bool)], &[u8])],
+        current_index: u16,
+    ) -> Vec<u8> {
+        let count = ixs.len();
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(count as u16).to_le_bytes());
+        let offsets_pos = buf.len();
+        buf.resize(offsets_pos + count * 2, 0);
+        for (i, (prog_id, metas, data)) in ixs.iter().enumerate() {
+            let off = buf.len() as u16;
+            buf[offsets_pos + i * 2..offsets_pos + (i + 1) * 2].copy_from_slice(&off.to_le_bytes());
+            buf.extend_from_slice(&(metas.len() as u16).to_le_bytes());
+            for (key, is_signer, is_writable) in *metas {
+                let mut flags = 0u8;
+                if *is_signer {
+                    flags |= 1;
+                }
+                if *is_writable {
+                    flags |= 2;
+                }
+                buf.push(flags);
+                buf.extend_from_slice(key.as_ref());
+            }
+            buf.extend_from_slice(prog_id.as_ref());
+            buf.extend_from_slice(&(data.len() as u16).to_le_bytes());
+            buf.extend_from_slice(data);
+        }
+        buf.extend_from_slice(&current_index.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn anon_pool_onchain_lifecycle_qsag_1tx_and_all_fail_closed_rejections() {
+        let program_id = Address::new_from_array([0xA1; 32]);
+        let court_id = Address::new_from_array([0xC2; 32]);
+        let qsag_program_id = Address::new_from_array([0xB3; 32]);
+        let dregg_mint = Address::new_from_array([0xD4; 32]);
+        let authority = Address::new_from_array([0x11; 32]);
+        let verifier = Address::new_from_array([0x22; 32]);
+        let relayer = Address::new_from_array([0x33; 32]);
+        let worker = Address::new_from_array([0x44; 32]);
+        let qsag_vault_addr = Address::new_from_array([0x55; 32]);
+        let pool_id = [0x77u8; 32];
+        let denomination = 100_000_000u64;
+        let vault_rent_min = 2_000_000u64;
+        let depth = ANON_POOL_FAST_DEPTH as u8;
+        let open_slot = 500u64;
+        let current_slot = 510u64;
+
+        let (cfg_pda, cfg_bump) =
+            Address::find_program_address(&[proto_seeds::CONFIG], &program_id);
+        let (model_pda, model_bump) =
+            Address::find_program_address(&[proto_seeds::MODEL, &1u64.to_le_bytes()], &program_id);
+        let (bond_pda, bond_bump) =
+            Address::find_program_address(&[proto_seeds::OPERATOR, worker.as_ref()], &program_id);
+        let (bond_vault_pda, bond_vault_bump) = Address::find_program_address(
+            &[proto_seeds::OPERATOR_VAULT, worker.as_ref()],
+            &program_id,
+        );
+        let (pool_pda, pool_bump) =
+            Address::find_program_address(&[SEED_ANON_POOL, &pool_id], &program_id);
+        let (pool_vault_pda, pool_vault_bump) =
+            Address::find_program_address(&[SEED_ANON_POOL_VAULT, &pool_id], &program_id);
+
+        // 1. Pack Config, Model, and active OperatorBond PDAs.
+        let mut cfg_bytes = vec![0u8; ProtocolConfig::LEN];
+        ProtocolConfig {
+            authority: *authority.as_array(),
+            dregg_mint: *dregg_mint.as_array(),
+            builder_treasury: [0xEE; 32],
+            col_dispute_program_id: *court_id.as_array(),
+            treasury_bps: DEFAULT_TREASURY_BPS,
+            slash_bps: DEFAULT_SLASH_BPS,
+            unbond_slots: MIN_UNBOND_SLOTS,
+            challenge_window_slots: 100,
+            max_bond_cap: 100_000_000_000,
+            min_operator_bond: 1_000_000_000,
+            active_operator_count: 1,
+            dregg_decimals: 6,
+            bump: cfg_bump,
+        }
+        .pack(&mut cfg_bytes)
+        .unwrap();
+
+        let mut model_bytes = vec![0u8; ModelRecord::LEN];
+        ModelRecord {
+            model_id: 1,
+            registrar: *authority.as_array(),
+            ptq1_merkle_root: [0xAB; 32],
+            dim_m: 1,
+            dim_k: 5120,
+            dim_n: 128,
+            dim_r: 128,
+            num_layers: 1,
+            block_admissible_flag: 1,
+            creator_royalty_pubkey: [0xEE; 32],
+            royalty_bps: 0,
+            bump: model_bump,
+            w_mat_root: [0xCD; 32],
+            h_mat_root: [0xEF; 32],
+            case_a_len: 16_384,
+            scale_mode: 0,
+            scale_shift_s: 0,
+        }
+        .pack(&mut model_bytes)
+        .unwrap();
+
+        let mut bond_bytes = vec![0u8; OperatorBond::LEN];
+        OperatorBond {
+            operator: *worker.as_array(),
+            vault: *bond_vault_pda.as_array(),
+            bonded_amount: 5_000_000_000,
+            unbonding_amount: 0,
+            unbond_requested_slot: 0,
+            unbond_ready_slot: 0,
+            withdraw_locked_until_slot: 0,
+            epochs_clean: 1,
+            reputation_weight: 5_000_000_000,
+            slashed_count: 0,
+            active_challenges: 0,
+            active_disputes: 0,
+            total_slashed: 0,
+            auto_compound: 1,
+            active: 1,
+            bump: bond_bump,
+            vault_bump: bond_vault_bump,
+            last_clean_epoch: 1,
+        }
+        .pack(&mut bond_bytes)
+        .unwrap();
+
+        // 2. Initialize AnonPoolState + PoolVaultState in-place (matching INIT_ANON_POOL).
+        let init_args = InitAnonPoolArgs {
+            pool_id,
+            payment_mint: NATIVE_SOL_MINT,
+            denomination,
+            qsag_vault: *qsag_vault_addr.as_array(),
+            verifier_authority: *verifier.as_array(),
+            depth,
+        };
+        let mut pool_buf = HostAccountBuf::new(
+            pool_pda,
+            program_id,
+            70_000_000,
+            &vec![0u8; AnonPoolState::LEN],
+            false,
+            true,
+            false,
+        );
+        let mut pool_vault_buf = HostAccountBuf::new(
+            pool_vault_pda,
+            program_id,
+            vault_rent_min,
+            &vec![0u8; PoolVaultState::LEN],
+            false,
+            true,
+            false,
+        );
+        crate::processor::init_anon_pool_accounts_in_place(
+            &mut pool_buf.view(),
+            &mut pool_vault_buf.view(),
+            &init_args,
+            pool_bump,
+            pool_vault_bump,
+        )
+        .unwrap();
+        let empty_root = AnonPoolState::current_root_from_bytes(pool_buf.data()).unwrap();
+
+        // 3. Deposit leaf 0 via verified `qsag` `SPEND_ATOMIC_1TX` (`Ev80-1TX`, 877 B) co-execution!
+        let mut qsag_vault_data = vec![0u8; QSAG_VAULT_BYTES];
+        qsag_vault_data[..8].copy_from_slice(&QSAG_VAULT_MAGIC);
+        qsag_vault_data[QSAG_VAULT_PROFILE_OFFSET] = QSAG_PROFILE_EV80_1TX;
+        let mut qsag_vault_buf = HostAccountBuf::new(
+            qsag_vault_addr,
+            qsag_program_id,
+            500_000_000,
+            &qsag_vault_data,
+            false,
+            false,
+            false,
+        );
+        let mut qsag_prog_buf =
+            HostAccountBuf::new(qsag_program_id, Address::new_from_array([0xFF; 32]), 1, &[], false, false, true);
+
+        let mut ev80_sig = [0x4Au8; QSAG_EV80_SIG_BYTES];
+        ev80_sig[..4].copy_from_slice(&7u32.to_le_bytes());
+        let mut spend_ix_data = [0u8; QSAG_EV80_SPEND_IX_BYTES];
+        let n = encode_qsag_spend_atomic_1tx(
+            QSAG_PROFILE_EV80_1TX,
+            denomination,
+            &ev80_sig,
+            &mut spend_ix_data,
+        )
+        .unwrap();
+        assert_eq!(n, 877);
+
+        let sysvar_bytes = build_instructions_sysvar(
+            &[
+                (
+                    qsag_program_id,
+                    &[(qsag_vault_addr, false, true), (pool_vault_pda, false, true)],
+                    &spend_ix_data,
+                ),
+                (program_id, &[], &[18]),
+            ],
+            1,
+        );
+        let mut sysvar_buf = HostAccountBuf::new(
+            Address::new_from_array(INSTRUCTIONS_SYSVAR_ID),
+            Address::new_from_array([0xFE; 32]),
+            1,
+            &sysvar_bytes,
+            false,
+            false,
+            false,
+        );
+
+        let hdr = load_anon_pool_header(&pool_buf.view(), &program_id).unwrap();
+        let vault = load_pool_vault(&pool_vault_buf.view(), &program_id, &pool_id).unwrap();
+        crate::processor::verify_qsag_spend_atomic_1tx_ix(
+            &hdr,
+            &pool_vault_pda,
+            &qsag_vault_buf.view(),
+            &qsag_prog_buf.view(),
+            &sysvar_buf.view(),
+            &program_id,
+        )
+        .unwrap();
+
+        // Trying to commit deposit BEFORE pool_vault actually receives lamports MUST FAIL CLOSED!
+        let leaf_0 = [0x91u8; 32];
+        assert_eq!(
+            crate::processor::commit_deposit_anon_pool_leaf(
+                &mut pool_buf.view(),
+                &mut pool_vault_buf.view(),
+                &hdr,
+                vault,
+                leaf_0,
+                vault_rent_min,
+            ),
+            Err(err(DreggError::AnonPoolInsufficientVaultFunds))
+        );
+
+        // Credit pool_vault with exact denomination (as qsag SPEND_ATOMIC_1TX does) -> deposit succeeds!
+        pool_vault_buf.set_lamports(vault_rent_min + denomination);
+        crate::processor::commit_deposit_anon_pool_leaf(
+            &mut pool_buf.view(),
+            &mut pool_vault_buf.view(),
+            &hdr,
+            vault,
+            leaf_0,
+            vault_rent_min,
+        )
+        .unwrap();
+        let root_after_0 = AnonPoolState::current_root_from_bytes(pool_buf.data()).unwrap();
+        assert_ne!(root_after_0, empty_root);
+
+        // Non-adjacent `SPEND_ATOMIC_1TX` (ix 2 trying to reuse ix 0) MUST FAIL CLOSED!
+        let non_adj_sysvar = build_instructions_sysvar(
+            &[
+                (
+                    qsag_program_id,
+                    &[(qsag_vault_addr, false, true), (pool_vault_pda, false, true)],
+                    &spend_ix_data,
+                ),
+                (program_id, &[], &[18]),
+                (program_id, &[], &[18]),
+            ],
+            2,
+        );
+        let mut non_adj_buf = HostAccountBuf::new(
+            Address::new_from_array(INSTRUCTIONS_SYSVAR_ID),
+            Address::new_from_array([0xFE; 32]),
+            1,
+            &non_adj_sysvar,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            crate::processor::verify_qsag_spend_atomic_1tx_ix(
+                &hdr,
+                &pool_vault_pda,
+                &qsag_vault_buf.view(),
+                &qsag_prog_buf.view(),
+                &non_adj_buf.view(),
+                &program_id,
+            ),
+            Err(err(DreggError::AnonPoolInvalidFunding))
+        );
+
+        // Cat1-1TX (705 B) with wrong amount MUST FAIL with AnonPoolDenominationMismatch!
+        let mut cat1_vault_data = vec![0u8; QSAG_VAULT_BYTES];
+        cat1_vault_data[..8].copy_from_slice(&QSAG_VAULT_MAGIC);
+        cat1_vault_data[QSAG_VAULT_PROFILE_OFFSET] = QSAG_PROFILE_CAT1_1TX;
+        let mut cat1_vault_buf = HostAccountBuf::new(
+            qsag_vault_addr,
+            qsag_program_id,
+            500_000_000,
+            &cat1_vault_data,
+            false,
+            false,
+            false,
+        );
+        let mut cat1_sig = [0x5Bu8; QSAG_CAT1_SIG_BYTES];
+        cat1_sig[..4].copy_from_slice(&8u32.to_le_bytes());
+        let mut bad_amt_ix = [0u8; QSAG_CAT1_SPEND_IX_BYTES];
+        encode_qsag_spend_atomic_1tx(
+            QSAG_PROFILE_CAT1_1TX,
+            denomination - 1,
+            &cat1_sig,
+            &mut bad_amt_ix,
+        )
+        .unwrap();
+        let bad_amt_sysvar = build_instructions_sysvar(
+            &[
+                (
+                    qsag_program_id,
+                    &[(qsag_vault_addr, false, true), (pool_vault_pda, false, true)],
+                    &bad_amt_ix,
+                ),
+                (program_id, &[], &[18]),
+            ],
+            1,
+        );
+        let mut bad_amt_buf = HostAccountBuf::new(
+            Address::new_from_array(INSTRUCTIONS_SYSVAR_ID),
+            Address::new_from_array([0xFE; 32]),
+            1,
+            &bad_amt_sysvar,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            crate::processor::verify_qsag_spend_atomic_1tx_ix(
+                &hdr,
+                &pool_vault_pda,
+                &cat1_vault_buf.view(),
+                &qsag_prog_buf.view(),
+                &bad_amt_buf.view(),
+                &program_id,
+            ),
+            Err(err(DreggError::AnonPoolDenominationMismatch))
+        );
+
+        // 4. OPEN_ANON_POOL_CHANNEL: verify honest open, double-spend rejection, D-1 rejection,
+        //    unknown root rejection, and redelegation nonce rejection!
+        let pk_chan = [0x21u8; 32];
+        let refund_owner = [0x23u8; 32];
+        let ch_nonce = channel_nonce(sha, open_slot, &refund_owner);
+        let (channel_pda, _) = Address::find_program_address(
+            &[SEED_CHANNEL, &pk_chan, worker.as_ref(), &ch_nonce],
+            &program_id,
+        );
+        let nullifier = [0x66u8; 32];
+        let chan_nym = [0x88u8; 32];
+        let (nullifier_pda, _) = Address::find_program_address(
+            &[SEED_POOL_NULLIFIER, &pool_id, &nullifier],
+            &program_id,
+        );
+
+        let claim = PoolOpenClaim {
+            pool_id,
+            depth,
+            pool_root: root_after_0,
+            ticket_nonce: spend_ticket_nonce(&pool_id),
+            nullifier,
+            chan_nym,
+            channel_pda: *channel_pda.as_array(),
+            amount: denomination,
+        };
+        let open_args = OpenAnonPoolChannelArgs::from_claim_and_channel(
+            &claim,
+            ch_nonce,
+            pk_chan,
+            refund_owner,
+        );
+
+        let mut payer_buf =
+            HostAccountBuf::new(relayer, pinocchio_system::ID, 1_000_000_000, &[], true, true, false);
+        let mut verifier_buf =
+            HostAccountBuf::new(verifier, pinocchio_system::ID, 1, &[], true, false, false);
+        let mut null_fresh_buf = HostAccountBuf::new(
+            nullifier_pda,
+            pinocchio_system::ID,
+            0,
+            &[],
+            false,
+            true,
+            false,
+        );
+        let mut chan_fresh_buf = HostAccountBuf::new(
+            channel_pda,
+            pinocchio_system::ID,
+            0,
+            &[],
+            false,
+            true,
+            false,
+        );
+        let mut cfg_buf =
+            HostAccountBuf::new(cfg_pda, program_id, 10_000_000, &cfg_bytes, false, false, false);
+        let mut model_buf =
+            HostAccountBuf::new(model_pda, program_id, 10_000_000, &model_bytes, false, false, false);
+        let mut bond_buf =
+            HostAccountBuf::new(bond_pda, program_id, 10_000_000, &bond_bytes, false, false, false);
+        let mut sys_buf =
+            HostAccountBuf::new(pinocchio_system::ID, Address::new_from_array([0xFE; 32]), 1, &[], false, false, true);
+
+        let mut open_views = [
+            payer_buf.view(),
+            verifier_buf.view(),
+            pool_buf.view(),
+            pool_vault_buf.view(),
+            null_fresh_buf.view(),
+            chan_fresh_buf.view(),
+            cfg_buf.view(),
+            model_buf.view(),
+            bond_buf.view(),
+            sys_buf.view(),
+        ];
+
+        // (a) D - 1 depth mismatch -> AnonPoolDepthMismatch!
+        let mut bad_depth_args = open_args;
+        bad_depth_args.depth = depth - 1;
+        assert_eq!(
+            validate_open_anon_pool_channel(
+                &program_id,
+                &open_views,
+                &bad_depth_args.encode_bytes()[1..],
+                current_slot,
+                vault_rent_min,
+            )
+            .err(),
+            Some(err(DreggError::AnonPoolDepthMismatch))
+        );
+
+        // (b) Unknown root -> AnonPoolUnknownRoot!
+        let mut bad_root_args = open_args;
+        bad_root_args.pool_root = [0xDE; 32];
+        assert_eq!(
+            validate_open_anon_pool_channel(
+                &program_id,
+                &open_views,
+                &bad_root_args.encode_bytes()[1..],
+                current_slot,
+                vault_rent_min,
+            )
+            .err(),
+            Some(err(DreggError::AnonPoolUnknownRoot))
+        );
+
+        // (c) Re-delegation ticket_nonce -> AnonPoolInvalidSpendNonce!
+        let mut redel_args = open_args;
+        redel_args.ticket_nonce = redelegation_ticket_nonce(&pool_id, &claim.channel_pda, 1);
+        assert_eq!(
+            validate_open_anon_pool_channel(
+                &program_id,
+                &open_views,
+                &redel_args.encode_bytes()[1..],
+                current_slot,
+                vault_rent_min,
+            )
+            .err(),
+            Some(err(DreggError::AnonPoolInvalidSpendNonce))
+        );
+
+        // (d) Honest open validates and finalizes cleanly!
+        let validated = validate_open_anon_pool_channel(
+            &program_id,
+            &open_views,
+            &open_args.encode_bytes()[1..],
+            current_slot,
+            vault_rent_min,
+        )
+        .unwrap();
+
+        // Simulate System CreateAccount allocating the two PDAs owned by program_id.
+        let mut null_alloc_buf = HostAccountBuf::new(
+            nullifier_pda,
+            program_id,
+            2_000_000,
+            &vec![0u8; PoolNullifierRecord::LEN],
+            false,
+            true,
+            false,
+        );
+        let mut chan_alloc_buf = HostAccountBuf::new(
+            channel_pda,
+            program_id,
+            3_000_000,
+            &vec![0u8; Channel::LEN],
+            false,
+            true,
+            false,
+        );
+        open_views[4] = null_alloc_buf.view();
+        open_views[5] = chan_alloc_buf.view();
+        finalize_open_anon_pool_channel(&mut open_views, &validated, current_slot).unwrap();
+
+        // Verify Channel funded with exact denomination, bound to pk_chan, zero depositor/qsag link!
+        assert_eq!(chan_alloc_buf.lamports(), 3_000_000 + denomination);
+        assert_eq!(pool_vault_buf.lamports(), vault_rent_min);
+        let opened_ch = Channel::unpack(chan_alloc_buf.data()).unwrap();
+        assert_eq!(opened_ch.user, pk_chan);
+        assert_eq!(opened_ch.worker, *worker.as_array());
+        assert_eq!(opened_ch.deposit_cap, denomination);
+        assert_eq!(opened_ch.payment_mint, NATIVE_SOL_MINT);
+
+        let spent_rec = PoolNullifierRecord::unpack(null_alloc_buf.data()).unwrap();
+        assert_eq!(spent_rec.pool_id, pool_id);
+        assert_eq!(spent_rec.nullifier, nullifier);
+        assert_eq!(spent_rec.chan_nym, chan_nym);
+        assert_eq!(spent_rec.channel_pda, *channel_pda.as_array());
+        assert_eq!(spent_rec.spent_slot, current_slot);
+
+        let post_vault = PoolVaultState::unpack(pool_vault_buf.data()).unwrap();
+        assert_eq!(post_vault.liability_lamports, 0);
+        assert_eq!(post_vault.total_deposits, 1);
+        assert_eq!(post_vault.total_opens, 1);
+
+        // (e) Double-spend replay with the ALREADY-INITIALIZED PoolNullifierRecord PDA MUST FAIL CLOSED
+        //     with `DreggError::NullifierAlreadySpent`!
+        let ch_nonce_2 = channel_nonce(sha, open_slot + 1, &refund_owner);
+        let (channel_pda_2, _) = Address::find_program_address(
+            &[SEED_CHANNEL, &pk_chan, worker.as_ref(), &ch_nonce_2],
+            &program_id,
+        );
+        let mut chan2_fresh_buf = HostAccountBuf::new(
+            channel_pda_2,
+            pinocchio_system::ID,
+            0,
+            &[],
+            false,
+            true,
+            false,
+        );
+        let mut replay_args = open_args;
+        replay_args.channel_pda = *channel_pda_2.as_array();
+        replay_args.channel_nonce = ch_nonce_2;
+        open_views[4] = null_alloc_buf.view();
+        open_views[5] = chan2_fresh_buf.view();
+        assert_eq!(
+            validate_open_anon_pool_channel(
+                &program_id,
+                &open_views,
+                &replay_args.encode_bytes()[1..],
+                current_slot,
+                vault_rent_min,
+            )
+            .err(),
+            Some(err(DreggError::NullifierAlreadySpent))
+        );
+
+        // Also check blake3_pair_onchain matches blake3_compress_pair.
+        assert_eq!(
+            crate::processor::blake3_pair_onchain(&leaf_0, &[0u8; 32]),
+            blake3_compress_pair(&leaf_0, &[0u8; 32])
+        );
+    }
 
     #[test]
     fn cpi_payload_carries_distinct_query_ksk_y_and_b_star_roots() {

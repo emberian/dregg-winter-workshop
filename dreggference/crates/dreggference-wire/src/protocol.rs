@@ -78,6 +78,9 @@ pub mod seeds {
     pub const MODEL: &[u8] = b"model";
     pub const OPERATOR: &[u8] = b"operator";
     pub const OPERATOR_VAULT: &[u8] = b"operator_vault";
+    pub const ANON_POOL: &[u8] = crate::anon_pool::SEED_ANON_POOL;
+    pub const ANON_POOL_VAULT: &[u8] = crate::anon_pool::SEED_ANON_POOL_VAULT;
+    pub const POOL_NULLIFIER: &[u8] = crate::anon_pool::SEED_POOL_NULLIFIER;
 }
 
 /// Account discriminators (8-byte magic headers).
@@ -86,9 +89,12 @@ pub mod disc {
     pub const REGISTRY: [u8; 8] = *b"DRGREG02";
     pub const MODEL: [u8; 8] = *b"DRGMODL2";
     pub const OPERATOR: [u8; 8] = *b"DRGOPBD4";
+    pub const ANON_POOL: [u8; 8] = crate::anon_pool::POOL_DISC;
+    pub const ANON_POOL_VAULT: [u8; 8] = crate::anon_pool::POOL_VAULT_DISC;
+    pub const POOL_NULLIFIER: [u8; 8] = crate::anon_pool::POOL_NULLIFIER_DISC;
 }
 
-/// Instruction opcodes for `dreggference-program` (`0..=6`, channels `7..=13`).
+/// Instruction opcodes for `dreggference-program` (`0..=6`, channels `7..=16`, anon pool `17..=19`).
 pub mod ix {
     pub const INIT_CONFIG: u8 = 0;
     pub const REGISTER_MODEL: u8 = 1;
@@ -97,6 +103,9 @@ pub mod ix {
     pub const WITHDRAW_UNBOND: u8 = 4;
     pub const ADVANCE_OPERATOR_EPOCH: u8 = 5;
     pub const DISPUTE_WINNING_TILE: u8 = 6;
+    pub const INIT_ANON_POOL: u8 = 17;
+    pub const DEPOSIT_ANON_POOL_LEAF: u8 = 18;
+    pub const OPEN_ANON_POOL_CHANNEL: u8 = 19;
 }
 
 /// Custom Solana program error codes (`ProgramError::Custom(code)`).
@@ -125,6 +134,40 @@ pub enum DreggError {
     OperatorUnbonding = 20,
     ReceiptExpiredOrSkewed = 21,
     ReceiptAlreadySlashed = 22,
+    AnonPoolInvalidConfig = 23,
+    AnonPoolIdMismatch = 24,
+    AnonPoolDepthMismatch = 25,
+    AnonPoolInvalidSpendNonce = 26,
+    AnonPoolZeroLeaf = 27,
+    AnonPoolFull = 28,
+    AnonPoolUnknownRoot = 29,
+    NullifierAlreadySpent = 30,
+    AnonPoolDenominationMismatch = 31,
+    AnonPoolInvalidFunding = 32,
+    AnonPoolInsufficientVaultFunds = 33,
+}
+
+impl From<crate::anon_pool::AnonPoolError> for DreggError {
+    #[inline]
+    fn from(e: crate::anon_pool::AnonPoolError) -> Self {
+        use crate::anon_pool::AnonPoolError;
+        match e {
+            AnonPoolError::ZeroPoolId
+            | AnonPoolError::InvalidDepth
+            | AnonPoolError::InvalidDenomination
+            | AnonPoolError::ZeroNullifier
+            | AnonPoolError::ZeroChanNym
+            | AnonPoolError::ZeroChannelPda => Self::AnonPoolInvalidConfig,
+            AnonPoolError::PoolIdMismatch => Self::AnonPoolIdMismatch,
+            AnonPoolError::DepthMismatch => Self::AnonPoolDepthMismatch,
+            AnonPoolError::InvalidSpendTicketNonce => Self::AnonPoolInvalidSpendNonce,
+            AnonPoolError::ZeroLeaf => Self::AnonPoolZeroLeaf,
+            AnonPoolError::PoolFull => Self::AnonPoolFull,
+            AnonPoolError::UnknownRoot => Self::AnonPoolUnknownRoot,
+            AnonPoolError::NullifierAlreadySpent => Self::NullifierAlreadySpent,
+            AnonPoolError::DenominationMismatch => Self::AnonPoolDenominationMismatch,
+        }
+    }
 }
 
 /// Sybil-capped reputation weight: `min(bond, max_bond_cap) * isqrt(min(epochs_clean, 15) + 1)`.
