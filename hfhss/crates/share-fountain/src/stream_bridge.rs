@@ -239,8 +239,9 @@ pub fn tau_neg1_qstream(a: &[u64]) -> Vec<u64> {
 }
 
 /// Forward fused linear bijection `L(x) = H_block(signs * (gain * x)) mod Q_STREAM`.
+/// Supports `block == 1` (`H_1 = I`, pure diagonal/identity transform) as well as power-of-two `H_block`.
 pub fn apply_l_qstream(x: &[u64], signs: &[i8], gain: &[u64], block: usize) -> Vec<u64> {
-    assert!(block.is_power_of_two() && block >= 2);
+    assert!(block.is_power_of_two() && block >= 1);
     assert_eq!(x.len(), signs.len());
     assert_eq!(x.len(), gain.len());
     assert_eq!(x.len() % block, 0);
@@ -270,8 +271,9 @@ pub fn apply_l_qstream(x: &[u64], signs: &[i8], gain: &[u64], block: usize) -> V
 }
 
 /// Exact inverse `L^{-1}(y) = gain^{-1} * signs * (block^{-1} * H_block(y)) mod Q_STREAM`.
+/// Supports `block == 1` (`H_1 = I`) as well as power-of-two `H_block`.
 pub fn apply_l_inv_qstream(y: &[u64], signs: &[i8], gain_inv: &[u64], block: usize) -> Vec<u64> {
-    assert!(block.is_power_of_two() && block >= 2);
+    assert!(block.is_power_of_two() && block >= 1);
     assert_eq!(y.len(), signs.len());
     assert_eq!(y.len(), gain_inv.len());
     assert_eq!(y.len() % block, 0);
@@ -474,6 +476,93 @@ impl RegimeBSessionMaterial {
             holder_u,
             secret_s_mod_q,
         }
+    }
+
+    /// Construct a Regime B session bound directly to an external `StreamServerLayer`'s public `a_blocks_ntt`
+    /// and `ksk_a_ntt` (reusing precomputed `ctx_q`, `ctx_m61`, and `ntt` tables) and derive its matching
+    /// Galois key [`KskUpload`] (`b_l = -ksk_a[l] * S + e_l + z^l * tau_5(S) mod Q_STREAM`, `e_l ~ CBD(ksk_cbd_eta)`).
+    pub fn setup_for_stream_layer(
+        ctx_q: PssContext,
+        ctx_m61: PssContext,
+        ntt: ProthNtt,
+        k_dim: usize,
+        hadamard_block: usize,
+        signs: Vec<i8>,
+        gain: Vec<u64>,
+        a_blocks_ntt: Vec<Vec<u64>>,
+        ksk_a_ntt: &[Vec<u64>],
+        z_bits: u32,
+        ksk_cbd_eta: u32,
+        rng: &mut FountainRng,
+    ) -> (Self, KskUpload) {
+        assert_eq!(ctx_q.q, Q_STREAM);
+        assert_eq!(ctx_m61.q, M61);
+        assert_eq!(ctx_q.n, ctx_m61.n);
+        assert_eq!(ctx_q.l, ctx_m61.l);
+        assert_eq!(ctx_q.t, ctx_m61.t);
+        assert_eq!(k_dim % ctx_q.l, 0, "k_dim={k_dim} must be a multiple of l={}", ctx_q.l);
+        assert!(hadamard_block.is_power_of_two() && hadamard_block >= 1);
+        assert_eq!(k_dim % hadamard_block, 0);
+        assert_eq!(signs.len(), k_dim);
+        assert_eq!(gain.len(), k_dim);
+        assert_eq!(a_blocks_ntt.len(), k_dim.div_ceil(ntt.n));
+
+        let n_holders = ctx_q.n;
+        let n_rlwe = ntt.n;
+        let gain_inv: Vec<u64> = if gain.iter().all(|&g| g == 1) {
+            vec![1u64; k_dim]
+        } else {
+            gain.iter().map(|&g| inv_qstream(g)).collect()
+        };
+
+        // Sample fresh non-zero ternary RLWE secret S in {-1, 0, 1}^{n_rlwe} and share as replicated degree-d shares.
+        let mut secret_s_mod_q: Vec<u64> = (0..n_rlwe)
+            .map(|_| mod_from_i128((rng.next_u64() % 3) as i128 - 1, Q_STREAM))
+            .collect();
+        if secret_s_mod_q.iter().all(|&v| v == 0) {
+            secret_s_mod_q[0] = 1;
+        }
+        let mut holder_u = vec![vec![0u64; n_rlwe]; n_holders];
+        for c in 0..n_rlwe {
+            let sh = ctx_q.share_replicated(secret_s_mod_q[c], rng);
+            for i in 0..n_holders {
+                holder_u[i][c] = sh[i];
+            }
+        }
+
+        // Build matching Galois key KskUpload: b_l = -ksk_a[l] * S + e_l + z^l * tau_5(S) mod Q_STREAM.
+        let s_t5 = tau_stream(5, &secret_s_mod_q);
+        let step_z = 1u64 << z_bits;
+        let mut g_pow = 1u64;
+        let mut b_polys = Vec::with_capacity(ksk_a_ntt.len());
+        for a_hat in ksk_a_ntt {
+            let prod = ntt.mul_with_ntt(a_hat, &secret_s_mod_q);
+            let mut b_l = vec![0u64; n_rlwe];
+            for c in 0..n_rlwe {
+                let e_c = mod_from_i128(rng.next_cbd(ksk_cbd_eta) as i128, Q_STREAM);
+                b_l[c] = add_qstream(
+                    add_qstream(neg_qstream(prod[c]), e_c),
+                    mul_qstream(g_pow, s_t5[c]),
+                );
+            }
+            b_polys.push(b_l);
+            g_pow = mul_qstream(g_pow, step_z);
+        }
+
+        let sess = Self {
+            ctx_q,
+            ctx_m61,
+            ntt,
+            k_dim,
+            hadamard_block,
+            signs,
+            gain,
+            gain_inv,
+            a_blocks_ntt,
+            holder_u,
+            secret_s_mod_q,
+        };
+        (sess, KskUpload { b: b_polys })
     }
 
     /// Generate offline small-noise `E` + mandatory degree-`2d` zero-slot blinding `[[0]]_{2d}` for 1 query.
@@ -698,6 +787,77 @@ impl RegimeBSessionMaterial {
         pre: &PackedDecryptPreproc,
     ) -> HighDegreeShare {
         self.packed_decrypt_block_slice_to_m61(b_star_packed, a1, a2, 0, pre)
+    }
+
+    /// Batched Packed BFV Decryption + MSB Wrap-Lift (`Q_STREAM -> M61`) for all `l`-slot output blocks
+    /// packed inside one `n_rlwe`-coefficient RLWE ciphertext `(a1, a2)`: computes `a1 * holder_u[i]` and
+    /// `a2 * tau_{-1}(holder_u[i])` ONCE per holder per RLWE block and lifts every sub-block `s_blk`
+    /// (`coeff_offset = s_blk * l`) into a degree-`(d + l - 1)` `M61` [`HighDegreeShare`].
+    pub fn packed_decrypt_rlwe_block_to_m61(
+        &self,
+        b_star_packed_blocks: &[Vec<u64>],
+        a1: &[u64],
+        a2: &[u64],
+        pre_blocks: &[PackedDecryptPreproc],
+    ) -> Vec<HighDegreeShare> {
+        let n = self.ctx_q.n;
+        let l = self.ctx_q.l;
+        let n_rlwe = self.ntt.n;
+        let n_sub = b_star_packed_blocks.len();
+        assert_eq!(n_sub, pre_blocks.len());
+        assert_eq!(a1.len(), n_rlwe);
+        assert_eq!(a2.len(), n_rlwe);
+        assert!(n_sub * l <= n_rlwe);
+
+        let mut a1_ntt = a1.to_vec();
+        let mut a2_ntt = a2.to_vec();
+        self.ntt.fwd(&mut a1_ntt);
+        self.ntt.fwd(&mut a2_ntt);
+
+        let mut to_king_all = vec![vec![0u64; n]; n_sub];
+        for i in 0..n {
+            let p1 = self.ntt.mul_with_ntt(&a1_ntt, &self.holder_u[i]);
+            let u_conj = tau_neg1_qstream(&self.holder_u[i]);
+            let p2 = self.ntt.mul_with_ntt(&a2_ntt, &u_conj);
+            let ell_i = &self.ctx_q.l_to_alpha[i];
+            for sb in 0..n_sub {
+                let coeff_off = sb * l;
+                let p_sum: Vec<u64> = (0..l).map(|s| add_qstream(p1[coeff_off + s], p2[coeff_off + s])).collect();
+                let p_packed = mod_dot(ell_i, &p_sum, Q_STREAM);
+                let phase_i = add_qstream(b_star_packed_blocks[sb][i], p_packed);
+                to_king_all[sb][i] = add_qstream(phase_i, pre_blocks[sb].sh_mask_q_high[i]);
+            }
+        }
+
+        let q128 = Q_STREAM as u128;
+        let deg_high = self.ctx_m61.deg_high();
+        let mut outs = Vec::with_capacity(n_sub);
+        for sb in 0..n_sub {
+            let pre = &pre_blocks[sb];
+            let z_slots = self.ctx_q.open_high(&to_king_all[sb]);
+            let p_msg = pre.bfv.p_msg;
+            let c_slots: Vec<u64> = z_slots
+                .iter()
+                .map(|&z| (((z as u128 * p_msg + q128 / 2) / q128) & (p_msg - 1)) as u64)
+                .collect();
+            let c_bar_msb: Vec<u64> = c_slots
+                .iter()
+                .map(|&c| 1 - ((c >> (pre.bfv.k_msg - 1)) & 1))
+                .collect();
+            let poly_c_m61 = self.ctx_m61.encode_public(&c_slots);
+            let poly_cbm_m61 = self.ctx_m61.encode_public(&c_bar_msb);
+            let shift_off = m61_from_i64(-(1i64 << (pre.bfv.k_msg - 2)));
+            let p_msg_m61 = p_msg as u64;
+            let sh_y_m61: Vec<u64> = (0..n)
+                .map(|i| {
+                    let wrap = m61_mul(poly_cbm_m61[i], pre.sh_r_msb_m61[i]);
+                    let lifted = m61_add(m61_sub(poly_c_m61[i], pre.sh_r_m61[i]), m61_mul(p_msg_m61, wrap));
+                    m61_add(lifted, shift_off)
+                })
+                .collect();
+            outs.push(HighDegreeShare::new(sh_y_m61, deg_high));
+        }
+        outs
     }
 }
 

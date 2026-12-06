@@ -4,8 +4,9 @@
 //!   (`F = 18, S = 12, F_master = 30`), shared-mask matrix Beaver triples, and overflow-audited nonlinearities.
 //! - [`public_bwd`]: Self-adjoint Walsh-Hadamard (`H_512` / `H_1024`) + `g128` public-transpose GEMM backends:
 //!   [`ClearRefTrainBackend`], [`SprayedDropletTrainBackend`] (`DRGBRTH1` `M31` + `INT12` dynamic scaling +
-//!   private Freivalds Byzantine rejection), and [`SingleKskMultiAStreamTrainBackend`] (single-`ksk` multi-`A_r`
-//!   over 58-bit Proth `Q_STREAM`).
+//!   private Freivalds Byzantine rejection), [`SingleKskMultiAStreamTrainBackend`] (single-`ksk` multi-`A_r`
+//!   over 58-bit Proth `Q_STREAM`), and [`PackedFountainTrainBackend`] (`share-fountain` `N`-holder Packed Shamir
+//!   `MuQuotientScrape` + Berlekamp-Welch + Regime B Fused Algebraic Packed `StreamReinsPIRe` + `BfvWrapLiftParams`).
 //! - [`lora_optic`]: Shared-mask private rank-`r` LoRA bidirectional monoidal optic (`fwd` + `2`-round `vjp`)
 //!   with step-level mask amortization across microbatches and `SlimMixer` / `FullMixer` / `AllLinear` profiles.
 //! - [`vjp`]: Zero-transcendental `M61` backward VJPs (overflow-free normalized `RMSNorm`/`L2Norm`, `SwiGLU`,
@@ -35,17 +36,18 @@ pub use lora_optic::{
     MaskedAdapterPair,
 };
 pub use m61::{
-    DetRng, MaskedMatrix, MpcCtx, MpcStats, PartyState, PrecisionContract, Sh3, DEFAULT_FRAC_ACT,
-    DEFAULT_FRAC_MASTER, DEFAULT_LOSS_SCALE_SHIFT, M61, SIGNED_OFFSET,
+    m61_add, m61_dot, m61_inv, m61_mul, m61_reduce128, m61_sub, DetRng, MaskedMatrix, MpcCtx, MpcStats, PartyState,
+    PrecisionContract, Sh3, DEFAULT_FRAC_ACT, DEFAULT_FRAC_MASTER, DEFAULT_LOSS_SCALE_SHIFT, M61, SIGNED_OFFSET,
 };
 pub use optim::{
     AdapterGradF64, AdapterGradM61, AdamWOracleF64, M61LoraOptimizer, M61OptimizerConfig,
 };
 pub use public_bwd::{
     signed_fwht_adjoint_f64, signed_fwht_sh3, stacked_pair_bwd_m61, stacked_pair_fwd_m61, stacked_triple_bwd_m61,
-    stacked_triple_fwd_m61, ClearRefTrainBackend, PublicBackendStats, PublicDenseProj, PublicGemmTrainBackend,
-    PublicTernaryProj, SingleKskMultiAStreamTrainBackend, SprayedConfig, SprayedDropletTrainBackend,
-    StreamTamperMode, CRT_SAFE_RANGE, INV_P31_A_MOD_P31_B, M31_SAFE_RANGE, P31_A, P31_B,
+    stacked_triple_fwd_m61, ClearRefTrainBackend, PackedFountainAudit, PackedFountainConfig,
+    PackedFountainTrainBackend, PublicBackendStats, PublicDenseProj, PublicGemmTrainBackend, PublicTernaryProj,
+    SingleKskMultiAStreamTrainBackend, SprayedConfig, SprayedDropletTrainBackend, StreamTamperMode,
+    WorkerFaultInjection, CRT_SAFE_RANGE, INV_P31_A_MOD_P31_B, M31_SAFE_RANGE, P31_A, P31_B,
 };
 pub use trainer::{
     cosine_similarity, flatten_grads_f64, forward_backward_f64, forward_backward_m61, BaseLayer, BonsaiBaseTrunk,
@@ -1478,5 +1480,239 @@ mod tests {
             }
         }
         println!("[T11 27B-Torture] D=5120 RMSNorm (rms 0.5..4.0), AdamW |g|=4, ThinMuon 5120x16 & 17408x4, SGD lr=1e-6, GDN hd=128, V=248,320 CE, & 61-bit trunc/decomp overflow audits ALL PASSED!");
+    }
+
+    // -----------------------------------------------------------------------------------------------------
+    // Test 12: PackedFountainTrainBackend — Canonical M61 Delegation, H_512/H_1024 + g128 Fused Hadamard
+    //          Multi-Plane Regime B, MuQuotientScrape + Pre-Decrypt Tamper (sk_reads == 0), AND Multi-Step
+    //          Confidential LoRA Convergence + Berlekamp-Welch Byzantine Shamir Liar Blame (< 0.005 gap)!
+    // -----------------------------------------------------------------------------------------------------
+    #[test]
+    fn packed_fountain_regime_b_lora_vjp_convergence_and_byzantine_blame() {
+        // 1. Canonical share-fountain M61 arithmetic delegation sanity (M61, add, sub, mul, reduce128, inv, dot)
+        assert_eq!(M61, share_fountain::M61);
+        let a_vec = [123_456_789_012u64, M61 - 7, 42u64, (1u64 << 55) + 19];
+        let b_vec = [987_654_321_098u64, 13u64, M61 - 1, (1u64 << 54) + 3];
+        for (&a, &b) in a_vec.iter().zip(&b_vec) {
+            assert_eq!(m61_add(a, b), share_fountain::m61_add(a, b));
+            assert_eq!(m61_sub(a, b), share_fountain::m61_sub(a, b));
+            assert_eq!(m61_mul(a, b), share_fountain::m61_mul(a, b));
+            assert_eq!(m61_mul(a, m61_inv(a)), 1);
+            assert_eq!(m61_reduce128((a as u128) * (b as u128)), m61_mul(a, b));
+        }
+        assert_eq!(m61_dot(&a_vec, &b_vec), share_fountain::m61_dot(&a_vec, &b_vec));
+
+        // 2. Self-adjoint H_512 (2B) & H_1024 (27B) + g128 (lq = 12) forward (fused Hadamard!) & backward transpose
+        //    over PackedFountainTrainBackend with multi-plane balanced-radix slicing & 0 cleartext openings!
+        {
+            let mut rng = DetRng::new(0xF001_0512);
+            let mut pf_cfg = PackedFountainConfig::deterministic_for_test(
+                0xF001_1024,
+                StreamParams::insecure_test(64),
+                64,
+                16,
+                8,
+            );
+            pf_cfg.shamir_dropouts = 3;
+            pf_cfg.shamir_liars = 2;
+            pf_cfg.shamir_liar_stride = 19;
+            let mut pf_be = PackedFountainTrainBackend::new(pf_cfg).unwrap();
+
+            for (hb, k, n) in [(512usize, 512usize, 32usize), (1024usize, 1024usize, 32usize)] {
+                let proj = PublicTernaryProj::random(hb as u64 + 100, n, k, hb, 128, 0.04, 12, &mut rng);
+                let b = 2;
+                let x: Vec<f64> = (0..b * k).map(|_| rng.normal_f64() * 0.4).collect();
+                let g: Vec<f64> = (0..b * n).map(|_| rng.normal_f64() * 0.4).collect();
+                let y_ref = proj.fwd_f64(&x, b);
+                let dx_ref = proj.bwd_f64(&g, b);
+
+                let mut ctx = MpcCtx::new(0xF002 + hb as u64, 18);
+                let x_sh: Vec<Sh3> = x.iter().map(|&v| ctx.share_f64(v, 18)).collect();
+                let g_sh: Vec<Sh3> = g.iter().map(|&v| ctx.share_f64(v, 18)).collect();
+
+                let y_sh = proj.fwd_m61(&x_sh, b, &mut ctx, 18, &mut pf_be).unwrap();
+                let dx_sh = proj.bwd_m61(&g_sh, b, &mut ctx, 18, 0, &mut pf_be).unwrap();
+
+                let y_got: Vec<f64> = y_sh.iter().map(|&s| ctx.open_f64(s, 18)).collect();
+                let dx_got: Vec<f64> = dx_sh.iter().map(|&s| ctx.open_f64(s, 18)).collect();
+                assert!(cosine_similarity(&y_ref, &y_got) > 0.99999, "PackedFountain H_{hb} g128 fwd mismatch");
+                assert!(cosine_similarity(&dx_ref, &dx_got) > 0.99999, "PackedFountain H_{hb} g128 bwd mismatch");
+                assert_eq!(ctx.audit_overflow_count(), 0);
+            }
+            assert!(pf_be.audit.fused_hadamard_fwd_calls >= 2, "must fuse H_512 and H_1024 into RegimeBSessionMaterial");
+            assert!(pf_be.audit.multi_plane_calls >= 2, "must trigger multi-plane balanced-radix slicing on H_512/H_1024 g128");
+            assert!(pf_be.audit.zero_2d_blinding_enforced);
+            assert_eq!(pf_be.audit.cleartext_x_openings, 0);
+            assert_eq!(pf_be.audit.cleartext_y_openings, 0);
+            assert_eq!(pf_be.audit.shamir_honest_blamed, 0);
+
+            // Exact integer parity vs ClearRefTrainBackend on wide g128 lq = 127 (|w_int| > 127, 2 weight planes + 2 x-planes!)
+            let (bw, kw, nw) = (2usize, 32usize, 16usize);
+            let x_int: Vec<i64> = (0..bw * kw).map(|i| ((i as i64) * 37 % 4096) - 2048).collect();
+            let w_int: Vec<i32> = (0..kw * nw).map(|i| (((i % 3) as i32) - 1) * 200).collect(); // |w| = 200 > 127!
+            let mut ctx_ex = MpcCtx::new(0xF003, 18);
+            let x_ex_sh: Vec<Sh3> = x_int.iter().map(|&v| ctx_ex.share_int(v as i128)).collect();
+            let mut clear_be = ClearRefTrainBackend::new();
+            let y_clear = clear_be.public_gemm_m61(777, &x_ex_sh, &w_int, bw, kw, nw, &mut ctx_ex, 18, 12).unwrap();
+            let y_pf = pf_be.public_gemm_m61(777, &x_ex_sh, &w_int, bw, kw, nw, &mut ctx_ex, 18, 12).unwrap();
+            assert_eq!(pf_be.audit.last_num_w_planes, 2, "|w|=200 must decompose into 2 balanced base-128 i8 weight planes");
+            for idx in 0..bw * nw {
+                assert_eq!(ctx_ex.open_raw(y_pf[idx]), ctx_ex.open_raw(y_clear[idx]));
+            }
+            assert_eq!(ctx_ex.audit_overflow_count(), 0);
+        }
+
+        // 3. End-to-End Multi-Step Confidential LoRA Training Convergence (forward_backward_m61 + AdamW + Strategy B2)
+        //    over PackedFountainTrainBackend with:
+        //    - MuQuotientScrape DRG-SCRAPE-FS-v1 ceremony catching malicious degree & secret-mismatch dealers (0 abort),
+        //    - Active straggler dropouts (4) + injected Byzantine Shamir liars (3) caught & blamed by Berlekamp-Welch,
+        //    - Live mid-training tampered RLWE worker responses (TamperBStar & TamperMaskA1) rejected with sk_reads == 0!
+        let cfg = hybrid_micro_config();
+        let base = BonsaiBaseTrunk::random(cfg.clone(), 4, 0xF101);
+        let loras_init = init_loras_f64(&cfg, LoraProfile::AllLinear, 4, 0xF102);
+        let ds = synth_dataset(cfg.vocab_size, 1, 1, 8, 0xF103);
+        let mbs: Vec<(&[usize], &[usize])> = ds.iter().map(|(x, y)| (x.as_slice(), y.as_slice())).collect();
+        let steps = 25usize;
+        let prec = PrecisionContract::default(); // F=18, S=12, F_master=30
+
+        // 3a. f64 Oracle AdamW baseline
+        let mut loras_oracle = loras_init.clone();
+        let mut opt_oracle = {
+            let refs: Vec<&LoraAdapterF64> = loras_oracle.iter().flat_map(|l| l.active_refs()).collect();
+            AdamWOracleF64::new(&refs, 8e-3, 0.01)
+        };
+        let mut loss0_f64 = 0.0;
+        let mut loss_final_f64 = 0.0;
+        for step in 0..steps {
+            let (loss, grads) = forward_backward_f64(&base, &loras_oracle, &mbs, 1, 8, 4);
+            if step == 0 {
+                loss0_f64 = loss;
+            }
+            loss_final_f64 = loss;
+            let mut muts: Vec<&mut LoraAdapterF64> = loras_oracle.iter_mut().flat_map(|l| l.active_muts()).collect();
+            let grefs: Vec<&AdapterGradF64> = grads.iter().flat_map(|g| g.active_refs()).collect();
+            opt_oracle.step_adapters(&mut muts, &grefs);
+        }
+        assert!(
+            loss_final_f64 < loss0_f64 - 1.5,
+            "f64 oracle must converge strongly: {loss0_f64:.4} -> {loss_final_f64:.4}"
+        );
+
+        // 3b. Confidential M61 + PackedFountainTrainBackend (N=64, l=16, t=8, 4 dropouts, 3 Byzantine Shamir liars!)
+        let mut ctx_pf = MpcCtx::new(0xF104, prec.frac_act);
+        let mut loras_pf: Vec<LayerLoraM61> =
+            loras_init.iter().map(|ll| LayerLoraM61::from_f64(ll, &mut ctx_pf, prec.frac_master)).collect();
+        let mut opt_pf = {
+            let refs: Vec<&LoraAdapterM61> = loras_pf.iter().flat_map(|l| l.active_refs()).collect();
+            M61LoraOptimizer::new(M61OptimizerConfig::adamw(8e-3, 0.01), prec, &refs, &mut ctx_pf)
+        };
+
+        let mut pf_cfg = PackedFountainConfig::deterministic_for_test(
+            0xF105,
+            StreamParams::insecure_test(64),
+            64,
+            16,
+            8,
+        );
+        pf_cfg.shamir_dropouts = 4; // 60 responders >= deg_high + 1 = 39; BW radius = (60 - 39)/2 = 10 >= 3!
+        pf_cfg.shamir_liars = 3;
+        pf_cfg.shamir_liar_stride = 47; // periodic Byzantine Shamir liar strikes across both input & output King openings
+        let mut pf_backend = PackedFountainTrainBackend::new(pf_cfg).unwrap();
+
+        // Offline MuQuotientScrape DRG-SCRAPE-FS-v1 ceremony probe: must catch degree-cheating AND secret-mismatch dealers!
+        let (extracted_cnt, rejected_dealers) = pf_backend
+            .verify_ceremony_double_sharing_batch(32, &[3, 14], &[21])
+            .unwrap();
+        assert_eq!(rejected_dealers, vec![3, 14, 21], "MuQuotientScrape must expel degree + secret-mismatch dealers");
+        assert_eq!(extracted_cnt, 32 - 3 - 8, "Cauchy extraction must yield m - t verified double-sharings with 0 abort");
+
+        let mut loss0_pf = 0.0;
+        let mut loss_final_pf = 0.0;
+        for step in 0..steps {
+            // Mid-training RLWE worker tamper injection on steps 5 (TamperBStar) and 15 (TamperMaskA1):
+            // must be rejected strictly BEFORE decryption with 0 RLWE secret-key reads!
+            if step == 5 || step == 15 {
+                let sk_before = pf_backend.stats.stream_sk_reads;
+                let rej_before = pf_backend.stats.stream_tamper_rejected;
+                pf_backend.inject_worker_fault = if step == 5 {
+                    WorkerFaultInjection::TamperBStar { idx: 0, delta: 1 }
+                } else {
+                    WorkerFaultInjection::TamperMaskA1 { block: 0, coeff: 0, delta: 1 }
+                };
+                let tampered = forward_backward_m61(
+                    &base,
+                    &loras_pf,
+                    &mbs,
+                    1,
+                    8,
+                    4,
+                    prec,
+                    CheckpointStrategy::ResidualPairB2,
+                    &mut ctx_pf,
+                    &mut pf_backend,
+                );
+                assert!(tampered.is_err(), "tampered RLWE worker response at step {step} MUST be rejected");
+                assert_eq!(pf_backend.stats.stream_tamper_rejected, rej_before + 1);
+                assert_eq!(
+                    pf_backend.stats.stream_sk_reads, sk_before,
+                    "secret key shares MUST NEVER be read on tampered worker response at step {step}"
+                );
+            }
+
+            let out = forward_backward_m61(
+                &base,
+                &loras_pf,
+                &mbs,
+                1,
+                8,
+                4,
+                prec,
+                CheckpointStrategy::ResidualPairB2,
+                &mut ctx_pf,
+                &mut pf_backend,
+            )
+            .unwrap();
+            let loss_val = ctx_pf.open_f64(out.loss_sh, prec.frac_act);
+            if step == 0 {
+                loss0_pf = loss_val;
+            }
+            loss_final_pf = loss_val;
+            let mut muts: Vec<&mut LoraAdapterM61> = loras_pf.iter_mut().flat_map(|l| l.active_muts()).collect();
+            let grefs: Vec<&AdapterGradM61> = out.grads.iter().flat_map(|g| g.active_refs()).collect();
+            opt_pf.step_adapters(&mut muts, &grefs, &mut ctx_pf);
+        }
+
+        let gap = (loss_final_pf - loss_final_f64).abs();
+        let ovf = ctx_pf.audit_overflow_count();
+        assert_eq!(ovf, 0, "PackedFountainTrainBackend confidential LoRA training must have 0 M61 overflows");
+        assert_eq!(pf_backend.audit.cleartext_x_openings, 0, "0 cleartext x openings");
+        assert_eq!(pf_backend.audit.cleartext_y_openings, 0, "0 cleartext y openings");
+        assert!(pf_backend.audit.zero_2d_blinding_enforced, "mandatory [[0]]_2d blinding must be enforced");
+        assert!(pf_backend.audit.fused_queries_built > 0);
+        assert!(pf_backend.audit.fused_hadamard_fwd_calls > 0);
+        assert!(pf_backend.audit.mu_quotient_scrape_checks > 0);
+        assert_eq!(pf_backend.audit.mu_quotient_malicious_dealers_rejected, 3);
+        assert!(pf_backend.audit.bw_fallbacks >= 20, "expected >= 20 Berlekamp-Welch liar recoveries, got {}", pf_backend.audit.bw_fallbacks);
+        assert!(pf_backend.audit.shamir_liars_caught >= 60, "expected >= 60 Byzantine Shamir liars blamed, got {}", pf_backend.audit.shamir_liars_caught);
+        assert_eq!(pf_backend.audit.shamir_honest_blamed, 0, "0 honest Shamir holders falsely blamed");
+        assert!(pf_backend.audit.rlwe_responses_verified > 0);
+        assert!(pf_backend.audit.bfv_wrap_lifts_executed > 0);
+        assert_eq!(pf_backend.stats.stream_tamper_rejected, 2, "both TamperBStar and TamperMaskA1 must be rejected");
+        assert_eq!(pf_backend.stats.stream_sk_reads_on_tamper, 0, "0 sk_reads on worker tamper");
+        assert!(
+            gap < 0.005,
+            "PackedFountainTrainBackend final loss ({loss_final_pf:.5}) must match f64 oracle ({loss_final_f64:.5}) within < 0.005 (gap={gap:.6})"
+        );
+        println!(
+            "[T12 PackedFountain] f64={loss0_f64:.4}->{loss_final_f64:.4} | PackedFountain={loss0_pf:.4}->{loss_final_pf:.4} (gap={gap:.6}, ovf={ovf}) | bwFallbacks={} shamirLiarsCaught={} honestBlamed={} | tamperRej={} skReadsOnTamper={} | muScrapeChecks={} fusedHadCalls={} multiPlaneCalls={}",
+            pf_backend.audit.bw_fallbacks,
+            pf_backend.audit.shamir_liars_caught,
+            pf_backend.audit.shamir_honest_blamed,
+            pf_backend.stats.stream_tamper_rejected,
+            pf_backend.stats.stream_sk_reads_on_tamper,
+            pf_backend.audit.mu_quotient_scrape_checks,
+            pf_backend.audit.fused_hadamard_fwd_calls,
+            pf_backend.audit.multi_plane_calls,
+        );
     }
 }
