@@ -14,6 +14,7 @@
 //!   its `Ext5` evaluation claims bridged by [`dsig_ring_switch::bitz_bridge`].
 //! * [`circuit`]: a boolean gate circuit, as the Lean-emitted table of `GF(2)` rows.
 //! * [`twist`]: the read/write memory argument of `dsig-twist` on columns of the table.
+//! * [`self_shout`]: read-only lookups into a committed write-once arena segment, no Twist.
 //! * [`keccak`], [`ext5`]: the Keccak-GKR and a bare `Ext5` evaluation claim as coprocessors;
 //!   together they are `dsig_ring_switch::seam::prove_keccak_bitz`.
 //!
@@ -33,6 +34,7 @@ pub mod intmul;
 pub mod keccak;
 pub mod layout;
 pub mod piop;
+pub mod self_shout;
 pub mod shout;
 pub mod spine;
 pub mod twist;
@@ -40,7 +42,10 @@ pub mod wiring;
 pub mod word_ops;
 pub mod zk;
 
+pub use keccak::{KeccakCo, KeccakSponge1BlockCo, SpongeError, SpongeProof};
 pub use layout::{Layout, LayoutError, SegId, Segment};
+pub use self_shout::{SelfShoutCo, SelfShoutError, SelfShoutProof};
+pub use wiring::{Wiring, WiringError, WiringProof};
 pub use spine::{Claim, CoProver, CoVerifier, SpineError, SpineOpening, SpineProver, SpineVerifier, Bits};
 pub use zk::{
     Blinding, ZkBits, ZkClaim, ZkCoProver, ZkCoVerifier, ZkOpening, ZkProved, ZkSpineError, ZkSpineProver,
