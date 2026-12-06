@@ -1,5 +1,5 @@
-//! Binary Shout read-only table coprocessor (`ShoutTable`, `ShoutZkCo`) with explicit
-//! characteristic-2 exact 1-hotness verification.
+//! Binary Shout read-only table coprocessors ([`ShoutTable`], [`ShoutCo`], and [`ShoutZkCo`])
+//! with explicit characteristic-2 exact 1-hotness verification.
 //!
 //! Supports multi-table concatenation (offset-prefixed public tables flattened into one power-of-two
 //! table `T` of size `K = 2^log_k`) and `N = 2^log_n` read queries `(addr_i, val_i)` proving
@@ -18,14 +18,18 @@
 //! is rejected!). [`ShoutDigitBase::Base2`] commits 1 bit per digit (`r_0 = 1 + a`, `r_1 = a`),
 //! which is 1-hot by construction.
 
-use dsig_binfield::poly::{eq_at_index, eq_table, fold, mle_eval, mle_eval_bits};
+use dsig_binfield::ext::pair_products_c02;
+use dsig_binfield::poly::{eq_at_index, eq_eval, eq_table, fold, mle_eval, mle_eval_bits};
 use dsig_binfield::zk_bitpcs::eq_spans_gf320;
 use dsig_binfield::zk_sumcheck::{self, Char2Mask, MaskQueries, RoundOracle, ZkSumcheckProof};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
 use dsig_field::Field;
 use dsig_field::rng::XofRng;
+use dsig_field::sumcheck::{prove_multivariate_with, transcript_channel, verify_rounds};
 
 use crate::layout::{Layout, SegId};
+use crate::spine::{Bits, Claim, CoProver, CoVerifier};
+use crate::wiring::codec::{Reader, Writer};
 use crate::zk::{Blinding, ZkBits, ZkClaim, ZkCoProver, ZkCoVerifier, ZkProved};
 
 const LABEL: &[u8] = b"dsig-spine/shout";
@@ -38,6 +42,17 @@ const LABEL_OH_SC: &[u8] = b"dsig-spine/shout/oh-sc";
 const LABEL_OH_FINALS: &[u8] = b"dsig-spine/shout/oh-finals";
 const LABEL_LIN_SC: &[u8] = b"dsig-spine/shout/lin-sc";
 const LABEL_SEG_VAL: &[u8] = b"dsig-spine/shout/seg-val";
+
+const LABEL_PLAIN: &[u8] = b"dsig-spine/shout/plain";
+const LABEL_PLAIN_VAL: &[u8] = b"dsig-spine/shout/plain/val";
+const LABEL_PLAIN_K: &[u8] = b"dsig-spine/shout/plain/k";
+const LABEL_PLAIN_EK: &[u8] = b"dsig-spine/shout/plain/ek";
+const LABEL_PLAIN_PROD: &[u8] = b"dsig-spine/shout/plain/prod";
+const LABEL_PLAIN_PROD_FINALS: &[u8] = b"dsig-spine/shout/plain/prod-finals";
+const LABEL_PLAIN_OH: &[u8] = b"dsig-spine/shout/plain/oh";
+const LABEL_PLAIN_OH_FINALS: &[u8] = b"dsig-spine/shout/plain/oh-finals";
+const LABEL_PLAIN_LIN: &[u8] = b"dsig-spine/shout/plain/lin";
+const LABEL_PLAIN_SEG: &[u8] = b"dsig-spine/shout/plain/seg";
 
 const VAL_BITS: usize = 64;
 const VAL_BIT_VARS: usize = 6;
@@ -138,6 +153,719 @@ pub enum ShoutError {
     LinearFinal,
 }
 
+#[inline]
+fn read_bit(words: &[u64], idx: usize) -> bool {
+    ((words[idx >> 6] >> (idx & 63)) & 1) == 1
+}
+
+#[inline]
+fn write_bit(words: &mut [u64], idx: usize, val: bool) {
+    let mask = 1u64 << (idx & 63);
+    if val {
+        words[idx >> 6] |= mask;
+    } else {
+        words[idx >> 6] &= !mask;
+    }
+}
+
+#[inline]
+fn ra_col_offset_for(base: ShoutDigitBase, digit: usize, u: usize) -> usize {
+    match base {
+        ShoutDigitBase::Base4 => VAL_BITS + 4 * digit + u,
+        ShoutDigitBase::Base2 => {
+            debug_assert_eq!(u, 0);
+            VAL_BITS + digit
+        }
+    }
+}
+
+#[inline]
+fn addr_col_offset_for(base: ShoutDigitBase, digits: usize, bit_idx: usize) -> usize {
+    match base {
+        ShoutDigitBase::Base4 => VAL_BITS + 4 * digits + bit_idx,
+        ShoutDigitBase::Base2 => VAL_BITS + bit_idx,
+    }
+}
+
+fn fill_queries_data(
+    table: &ShoutTable,
+    log_n: usize,
+    base: ShoutDigitBase,
+    cv: usize,
+    queries: &[ShoutQuery],
+    data_words: &mut [u64],
+) {
+    let n = 1usize << log_n;
+    assert_eq!(queries.len(), n);
+    data_words.fill(0);
+    let d = table.digits(base);
+    for (i, q) in queries.iter().enumerate() {
+        assert!(q.addr < table.entries.len());
+        let row_base = i << cv;
+        for j in 0..VAL_BITS {
+            write_bit(data_words, row_base + j, ((q.val >> j) & 1) == 1);
+        }
+        match base {
+            ShoutDigitBase::Base4 => {
+                for dig in 0..d {
+                    let nibble = (q.addr >> (2 * dig)) & 3;
+                    write_bit(data_words, row_base + ra_col_offset_for(base, dig, nibble), true);
+                    write_bit(data_words, row_base + addr_col_offset_for(base, d, 2 * dig), (nibble & 1) == 1);
+                    write_bit(data_words, row_base + addr_col_offset_for(base, d, 2 * dig + 1), (nibble & 2) == 2);
+                }
+            }
+            ShoutDigitBase::Base2 => {
+                for dig in 0..d {
+                    write_bit(data_words, row_base + ra_col_offset_for(base, dig, 0), ((q.addr >> dig) & 1) == 1);
+                }
+            }
+        }
+    }
+}
+
+/// Fold public table `T(j, k)` against `eq(tau_j, j)` into `T_tau[k]` (`k in 0..2^log_k`).
+fn fold_public_table(table: &ShoutTable, eq_tau_j: &[BinExt]) -> Vec<BinExt> {
+    table
+        .entries
+        .iter()
+        .map(|&entry| {
+            let mut x = entry;
+            let mut acc = BinExt::ZERO;
+            while x != 0 {
+                let j = x.trailing_zeros() as usize;
+                acc ^= eq_tau_j[j];
+                x &= x - 1;
+            }
+            acc
+        })
+        .collect()
+}
+
+/// Scatter `eq_tau_i[i]` into `E_k[k]` according to the ACTUAL committed indicator bits in `data_words`.
+fn scatter_ek_data(
+    table: &ShoutTable,
+    log_n: usize,
+    base: ShoutDigitBase,
+    cv: usize,
+    data_words: &[u64],
+    eq_tau_i: &[BinExt],
+) -> Vec<BinExt> {
+    let k_size = 1usize << table.log_k;
+    let n = 1usize << log_n;
+    let d = table.digits(base);
+    let mut ek = vec![BinExt::ZERO; k_size];
+    for i in 0..n {
+        let row_base = i << cv;
+        let eti = eq_tau_i[i];
+        match base {
+            ShoutDigitBase::Base2 => {
+                let mut addr = 0usize;
+                for dig in 0..d {
+                    if read_bit(data_words, row_base + ra_col_offset_for(base, dig, 0)) {
+                        addr |= 1usize << dig;
+                    }
+                }
+                ek[addr] ^= eti;
+            }
+            ShoutDigitBase::Base4 => {
+                let mut addrs = vec![0usize];
+                for dig in 0..d {
+                    let mut active = [false; 4];
+                    for u in 0..4 {
+                        active[u] = read_bit(data_words, row_base + ra_col_offset_for(base, dig, u));
+                    }
+                    let mut next = Vec::with_capacity(addrs.len());
+                    for &base_a in &addrs {
+                        for u in 0..4 {
+                            if active[u] {
+                                next.push(base_a | (u << (2 * dig)));
+                            }
+                        }
+                    }
+                    addrs = next;
+                    if addrs.is_empty() {
+                        break;
+                    }
+                }
+                for addr in addrs {
+                    ek[addr] ^= eti;
+                }
+            }
+        }
+    }
+    ek
+}
+
+#[inline]
+fn eval_one_hot_poly(
+    r0: BinExt,
+    r1: BinExt,
+    r2: BinExt,
+    r3: BinExt,
+    a0: BinExt,
+    a1: BinExt,
+    beta: BinExt,
+) -> BinExt {
+    let e1 = r0 ^ r1 ^ r2 ^ r3 ^ BinExt::ONE;
+    let e2 = (r0 * (r1 ^ r2 ^ r3)) ^ (r1 * (r2 ^ r3)) ^ (r2 * r3);
+    let ca0 = a0 ^ r1 ^ r3;
+    let ca1 = a1 ^ r2 ^ r3;
+    let b2 = beta * beta;
+    let b3 = b2 * beta;
+    e1 ^ (beta * e2) ^ (b2 * ca0) ^ (b3 * ca1)
+}
+
+#[inline]
+fn quad_next_claim(claim: BinExt, [c0, c2]: [BinExt; 2], r: BinExt) -> BinExt {
+    c0 ^ (r * ((claim ^ c2) ^ (c2 * r)))
+}
+
+fn prove_quad(
+    mut a: Vec<BinExt>,
+    mut b: Vec<BinExt>,
+    label: &[u8],
+    t: &mut BinTranscript,
+) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt, BinExt) {
+    assert_eq!(a.len(), b.len());
+    assert!(a.len().is_power_of_two());
+    let vars = a.len().trailing_zeros() as usize;
+    let mut rounds = Vec::with_capacity(vars);
+    let mut point = Vec::with_capacity(vars);
+    for _ in 0..vars {
+        let msg = pair_products_c02(&a, &b);
+        t.absorb_ext(label, &msg);
+        let r = t.challenge_ext();
+        rounds.push(msg);
+        point.push(r);
+        a = fold(&a, r);
+        b = fold(&b, r);
+    }
+    (rounds, point, a[0], b[0])
+}
+
+fn verify_quad(
+    mut claim: BinExt,
+    rounds: &[[BinExt; 2]],
+    expected_vars: usize,
+    label: &[u8],
+    t: &mut BinTranscript,
+) -> Option<(Vec<BinExt>, BinExt)> {
+    if rounds.len() != expected_vars {
+        return None;
+    }
+    let mut point = Vec::with_capacity(expected_vars);
+    for &msg in rounds {
+        t.absorb_ext(label, &msg);
+        let r = t.challenge_ext();
+        claim = quad_next_claim(claim, msg, r);
+        point.push(r);
+    }
+    Some((point, claim))
+}
+
+fn write_quad_rounds(w: &mut Writer, rounds: &[[BinExt; 2]]) {
+    w.u32(rounds.len());
+    for pair in rounds {
+        w.exts(pair);
+    }
+}
+
+fn read_quad_rounds(r: &mut Reader<'_>) -> Option<Vec<[BinExt; 2]>> {
+    let count = r.u32()?;
+    let elems = r.exts(count.checked_mul(2)?)?;
+    Some(elems.chunks_exact(2).map(|c| [c[0], c[1]]).collect())
+}
+
+// ------------------------------------------------------------------------------------------------
+// Transparent Binary Shout coprocessor (`ShoutCo`)
+// ------------------------------------------------------------------------------------------------
+
+/// Transparent proof emitted by [`ShoutCo`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShoutProof {
+    /// `val~(tau_j, tau_i)`.
+    pub val_claim: BinExt,
+    /// `log_k` degree-2 rounds (`[c0, c2]` per round).
+    pub k_rounds: Vec<[BinExt; 2]>,
+    /// `E~(r_k)`.
+    pub ek_val: BinExt,
+    /// `log_n` degree-`(d + 1)` product sumcheck rounds.
+    pub prod_rounds: Vec<Vec<BinExt>>,
+    /// `[R_0~(r_i), ..., R_{d-1}~(r_i)]`.
+    pub prod_finals: Vec<BinExt>,
+    /// Present iff `base == ShoutDigitBase::Base4`: char-2 `(e_1 = 1, e_2 = 0)` + addr binding.
+    pub one_hot: Option<(Vec<Vec<BinExt>>, [BinExt; 6])>,
+    /// `segment_vars` degree-2 linear reduction rounds (`[c0, c2]` per round).
+    pub lin_rounds: Vec<[BinExt; 2]>,
+    /// Final committed segment evaluation `m_seg~(rho)`.
+    pub seg_val: BinExt,
+}
+
+impl ShoutProof {
+    pub fn byte_len(&self) -> usize {
+        let prod_elems: usize = self.prod_rounds.iter().map(Vec::len).sum();
+        let oh_elems: usize = self.one_hot.as_ref().map_or(0, |(rs, _)| rs.iter().map(Vec::len).sum::<usize>() + 6);
+        BIN_EXT_BYTES * (3 + 2 * self.k_rounds.len() + prod_elems + self.prod_finals.len() + oh_elems + 2 * self.lin_rounds.len())
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.ext(self.val_claim);
+        write_quad_rounds(&mut w, &self.k_rounds);
+        w.ext(self.ek_val);
+        w.rounds(&self.prod_rounds);
+        w.u32(self.prod_finals.len());
+        w.exts(&self.prod_finals);
+        match &self.one_hot {
+            None => w.0.push(0),
+            Some((rounds, finals)) => {
+                w.0.push(1);
+                w.rounds(rounds);
+                w.exts(finals);
+            }
+        }
+        write_quad_rounds(&mut w, &self.lin_rounds);
+        w.ext(self.seg_val);
+        w.0
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let mut r = Reader(bytes);
+        let val_claim = r.ext()?;
+        let k_rounds = read_quad_rounds(&mut r)?;
+        let ek_val = r.ext()?;
+        let prod_rounds = r.rounds()?;
+        let d = r.u32()?;
+        let prod_finals = r.exts(d)?;
+        let (&tag, rest) = r.0.split_first()?;
+        r.0 = rest;
+        let one_hot = match tag {
+            0 => None,
+            1 => {
+                let rounds = r.rounds()?;
+                let finals: [BinExt; 6] = r.exts(6)?.try_into().ok()?;
+                Some((rounds, finals))
+            }
+            _ => return None,
+        };
+        let lin_rounds = read_quad_rounds(&mut r)?;
+        let seg_val = r.ext()?;
+        r.finish()?;
+        Some(Self { val_claim, k_rounds, ek_val, prod_rounds, prod_finals, one_hot, lin_rounds, seg_val })
+    }
+}
+
+/// Transparent Binary Shout read-only table coprocessor on one `(col_vars + log_n).max(6)`-bit
+/// segment (zero blinding half).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShoutCo<'a> {
+    pub table: &'a ShoutTable,
+    pub log_n: usize,
+    pub base: ShoutDigitBase,
+    pub seg: SegId,
+}
+
+impl<'a> ShoutCo<'a> {
+    pub fn col_vars(table: &ShoutTable, base: ShoutDigitBase) -> usize {
+        ShoutZkCo::col_vars(table, base)
+    }
+
+    pub fn segment_vars(table: &ShoutTable, log_n: usize, base: ShoutDigitBase) -> usize {
+        (Self::col_vars(table, base) + log_n).max(6)
+    }
+
+    pub fn new(layout: &Layout, name: &str, table: &'a ShoutTable, log_n: usize, base: ShoutDigitBase) -> Result<Self, ShoutError> {
+        if log_n == 0 {
+            return Err(ShoutError::Segment);
+        }
+        let seg = layout.id(name).ok_or(ShoutError::Segment)?;
+        if layout.segment(seg).vars != Self::segment_vars(table, log_n, base) {
+            return Err(ShoutError::Segment);
+        }
+        Ok(Self { table, log_n, base, seg })
+    }
+
+    fn cv(&self) -> usize {
+        Self::col_vars(self.table, self.base)
+    }
+
+    fn sv(&self) -> usize {
+        Self::segment_vars(self.table, self.log_n, self.base)
+    }
+
+    fn digits(&self) -> usize {
+        self.table.digits(self.base)
+    }
+
+    fn digit_vars(&self) -> usize {
+        self.digits().max(1).next_power_of_two().trailing_zeros().max(1) as usize
+    }
+
+    pub fn val_bit_position(&self, layout: &Layout, query_idx: usize, bit_idx: usize) -> usize {
+        assert!(query_idx < (1usize << self.log_n) && bit_idx < VAL_BITS);
+        layout.position(self.seg, (query_idx << self.cv()) + bit_idx)
+    }
+
+    pub fn addr_bit_position(&self, layout: &Layout, query_idx: usize, bit_idx: usize) -> usize {
+        assert!(query_idx < (1usize << self.log_n) && bit_idx < self.table.log_k);
+        layout.position(self.seg, (query_idx << self.cv()) + addr_col_offset_for(self.base, self.digits(), bit_idx))
+    }
+
+    pub fn indicator_bit_position(&self, layout: &Layout, query_idx: usize, digit: usize, u: usize) -> usize {
+        assert!(query_idx < (1usize << self.log_n) && digit < self.digits());
+        layout.position(self.seg, (query_idx << self.cv()) + ra_col_offset_for(self.base, digit, u))
+    }
+
+    pub fn fill(&self, layout: &Layout, queries: &[ShoutQuery], table_words: &mut [u64]) {
+        let seg_words = &mut table_words[layout.word_range(self.seg)];
+        fill_queries_data(self.table, self.log_n, self.base, self.cv(), queries, seg_words);
+    }
+
+    fn bind(&self, layout: &Layout, t: &mut BinTranscript) -> Result<(Vec<BinExt>, Vec<BinExt>), ShoutError> {
+        if layout.segments().get(self.seg.0).is_none_or(|s| s.vars != self.sv()) {
+            return Err(ShoutError::Segment);
+        }
+        let base_tag = match self.base {
+            ShoutDigitBase::Base4 => 4u8,
+            ShoutDigitBase::Base2 => 2u8,
+        };
+        t.absorb(LABEL_PLAIN, &self.table.digest);
+        t.absorb(LABEL_PLAIN, &[base_tag, self.log_n as u8]);
+        t.absorb(LABEL_PLAIN, &(self.seg.0 as u64).to_le_bytes());
+        Ok((t.challenge_exts(VAL_BIT_VARS), t.challenge_exts(self.log_n)))
+    }
+}
+
+impl CoProver for ShoutCo<'_> {
+    type Proof = ShoutProof;
+    type Error = ShoutError;
+
+    fn prove(
+        &self,
+        table: &Bits<'_>,
+        _rng: &mut XofRng,
+        t: &mut BinTranscript,
+    ) -> Result<(ShoutProof, Vec<Claim>), ShoutError> {
+        let (tau_j, tau_i) = self.bind(table.layout, t)?;
+        let data_words = table.segment(self.seg);
+        let n = 1usize << self.log_n;
+        let cv = self.cv();
+        let sv = self.sv();
+        let d = self.digits();
+        let eq_tau_j = eq_table(&tau_j);
+        let eq_tau_i = eq_table(&tau_i);
+
+        let mut val_claim = BinExt::ZERO;
+        for i in 0..n {
+            let row_base = i << cv;
+            let eti = eq_tau_i[i];
+            for j in 0..VAL_BITS {
+                if read_bit(data_words, row_base + j) {
+                    val_claim ^= eti * eq_tau_j[j];
+                }
+            }
+        }
+        t.absorb_ext(LABEL_PLAIN_VAL, &[val_claim]);
+
+        // Step 1a: `k`-sumcheck (`log_k` vars, degree 2).
+        let t_tau = fold_public_table(self.table, &eq_tau_j);
+        let ek = scatter_ek_data(self.table, self.log_n, self.base, cv, data_words, &eq_tau_i);
+        let (k_rounds, r_k, _, ek_val) = prove_quad(t_tau, ek, LABEL_PLAIN_K, t);
+        t.absorb_ext(LABEL_PLAIN_EK, &[ek_val]);
+
+        // Step 1b: `i`-product sumcheck (`log_n` vars, degree `d + 1`).
+        let mut prod_tables = Vec::with_capacity(d + 1);
+        prod_tables.push(eq_tau_i.clone());
+        let mut digit_eqs: Vec<[BinExt; 4]> = Vec::with_capacity(d);
+        for m in 0..d {
+            match self.base {
+                ShoutDigitBase::Base4 => {
+                    let eq_m = eq_table(&r_k[2 * m..2 * m + 2]);
+                    digit_eqs.push([eq_m[0], eq_m[1], eq_m[2], eq_m[3]]);
+                    let col: Vec<BinExt> = (0..n)
+                        .map(|i| {
+                            let row_base = i << cv;
+                            (0..4)
+                                .filter(|&u| read_bit(data_words, row_base + ra_col_offset_for(self.base, m, u)))
+                                .fold(BinExt::ZERO, |acc, u| acc ^ eq_m[u])
+                        })
+                        .collect();
+                    prod_tables.push(col);
+                }
+                ShoutDigitBase::Base2 => {
+                    let c0 = BinExt::ONE ^ r_k[m];
+                    digit_eqs.push([c0, BinExt::ZERO, BinExt::ZERO, BinExt::ZERO]);
+                    let col: Vec<BinExt> = (0..n)
+                        .map(|i| {
+                            let bit = read_bit(data_words, (i << cv) + ra_col_offset_for(self.base, m, 0));
+                            c0 ^ BinExt::from_bit(bit)
+                        })
+                        .collect();
+                    prod_tables.push(col);
+                }
+            }
+        }
+        let mut prod_rounds = Vec::with_capacity(self.log_n);
+        let (r_i, prod_fin) = prove_multivariate_with(
+            prod_tables,
+            d + 1,
+            |v: &[BinExt]| v.iter().copied().fold(BinExt::ONE, |acc, x| acc * x),
+            transcript_channel(t.inner_mut(), LABEL_PLAIN_PROD, &mut prod_rounds),
+        );
+        let prod_finals = prod_fin[1..].to_vec();
+        t.absorb_ext(LABEL_PLAIN_PROD_FINALS, &prod_finals);
+
+        // Step 2 (`Base4` only): char-2 `(e_1 = 1, e_2 = 0)` + address binding zerocheck.
+        let (one_hot, z_oh_opt) = if matches!(self.base, ShoutDigitBase::Base4) {
+            let dig_v = self.digit_vars();
+            let tau_m = t.challenge_exts(dig_v);
+            let tau_i2 = t.challenge_exts(self.log_n);
+            let beta = t.challenge_ext();
+            let eq_tm = eq_table(&tau_m);
+            let eq_ti2 = eq_table(&tau_i2);
+            let size = 1usize << (dig_v + self.log_n);
+            let mut tables = vec![vec![BinExt::ZERO; size]; 7];
+            for i in 0..n {
+                let row_base = i << cv;
+                let eti = eq_ti2[i];
+                for m in 0..d {
+                    let idx = (i << dig_v) | m;
+                    tables[0][idx] = eti * eq_tm[m];
+                    for u in 0..4 {
+                        tables[1 + u][idx] =
+                            BinExt::from_bit(read_bit(data_words, row_base + ra_col_offset_for(self.base, m, u)));
+                    }
+                    tables[5][idx] =
+                        BinExt::from_bit(read_bit(data_words, row_base + addr_col_offset_for(self.base, d, 2 * m)));
+                    tables[6][idx] =
+                        BinExt::from_bit(read_bit(data_words, row_base + addr_col_offset_for(self.base, d, 2 * m + 1)));
+                }
+            }
+            let mut oh_rounds = Vec::with_capacity(dig_v + self.log_n);
+            let (zp, fin) = prove_multivariate_with(
+                tables,
+                3,
+                move |v: &[BinExt]| v[0] * eval_one_hot_poly(v[1], v[2], v[3], v[4], v[5], v[6], beta),
+                transcript_channel(t.inner_mut(), LABEL_PLAIN_OH, &mut oh_rounds),
+            );
+            let oh_finals: [BinExt; 6] = core::array::from_fn(|c| fin[1 + c]);
+            t.absorb_ext(LABEL_PLAIN_OH_FINALS, &oh_finals);
+            (Some((oh_rounds, oh_finals)), Some(zp))
+        } else {
+            (None, None)
+        };
+
+        // Step 3: Final linear reduction over `sv` variables.
+        let gamma = t.challenge_ext();
+        let eq_r_i = eq_table(&r_i);
+        let seg_size = 1usize << sv;
+        let mut w_tbl = vec![BinExt::ZERO; seg_size];
+
+        for i in 0..n {
+            let row_base = i << cv;
+            let eti = eq_tau_i[i];
+            for j in 0..VAL_BITS {
+                w_tbl[row_base + j] ^= eti * eq_tau_j[j];
+            }
+        }
+        let mut gpow = gamma;
+        for m in 0..d {
+            match self.base {
+                ShoutDigitBase::Base4 => {
+                    for i in 0..n {
+                        let row_base = i << cv;
+                        let s = gpow * eq_r_i[i];
+                        for u in 0..4 {
+                            w_tbl[row_base + ra_col_offset_for(self.base, m, u)] ^= s * digit_eqs[m][u];
+                        }
+                    }
+                }
+                ShoutDigitBase::Base2 => {
+                    for i in 0..n {
+                        let row_base = i << cv;
+                        w_tbl[row_base + ra_col_offset_for(self.base, m, 0)] ^= gpow * eq_r_i[i];
+                    }
+                }
+            }
+            gpow *= gamma;
+        }
+        if let Some(z_oh) = &z_oh_opt {
+            let dig_v = self.digit_vars();
+            let eq_zm = eq_table(&z_oh[..dig_v]);
+            let eq_zi = eq_table(&z_oh[dig_v..]);
+            for c_idx in 0..6 {
+                for i in 0..n {
+                    let row_base = i << cv;
+                    let si = gpow * eq_zi[i];
+                    for m in 0..d {
+                        let col = if c_idx < 4 {
+                            ra_col_offset_for(self.base, m, c_idx)
+                        } else {
+                            addr_col_offset_for(self.base, d, 2 * m + (c_idx - 4))
+                        };
+                        w_tbl[row_base + col] ^= si * eq_zm[m];
+                    }
+                }
+                gpow *= gamma;
+            }
+        }
+
+        let m_tbl: Vec<BinExt> = (0..seg_size).map(|idx| BinExt::from_bit(read_bit(data_words, idx))).collect();
+        let (lin_rounds, rho, _, seg_val) = prove_quad(w_tbl, m_tbl, LABEL_PLAIN_LIN, t);
+        debug_assert_eq!(seg_val, mle_eval_bits(data_words, &rho));
+        t.absorb_ext(LABEL_PLAIN_SEG, &[seg_val]);
+
+        let claim = (table.layout.lift(self.seg, &rho), seg_val);
+        Ok((ShoutProof { val_claim, k_rounds, ek_val, prod_rounds, prod_finals, one_hot, lin_rounds, seg_val }, vec![claim]))
+    }
+}
+
+impl CoVerifier for ShoutCo<'_> {
+    type Proof = ShoutProof;
+    type Error = ShoutError;
+
+    fn verify(&self, layout: &Layout, proof: &ShoutProof, t: &mut BinTranscript) -> Result<Vec<Claim>, ShoutError> {
+        let (tau_j, tau_i) = self.bind(layout, t)?;
+        let cv = self.cv();
+        let sv = self.sv();
+        let d = self.digits();
+        if proof.prod_finals.len() != d || proof.one_hot.is_some() != matches!(self.base, ShoutDigitBase::Base4) {
+            return Err(ShoutError::ProofShape);
+        }
+
+        let eq_tau_j = eq_table(&tau_j);
+        t.absorb_ext(LABEL_PLAIN_VAL, &[proof.val_claim]);
+
+        // Step 1a: verify `k`-sumcheck.
+        let (r_k, f_k) = verify_quad(proof.val_claim, &proof.k_rounds, self.table.log_k, LABEL_PLAIN_K, t)
+            .ok_or(ShoutError::ProofShape)?;
+        t.absorb_ext(LABEL_PLAIN_EK, &[proof.ek_val]);
+
+        let t_tau = fold_public_table(self.table, &eq_tau_j);
+        let t_rk = mle_eval(&t_tau, &r_k);
+        if f_k != t_rk * proof.ek_val {
+            return Err(ShoutError::KFinal);
+        }
+
+        // Step 1b: verify `i`-product sumcheck.
+        let (r_i, f_prod) =
+            verify_rounds(t.inner_mut(), LABEL_PLAIN_PROD, proof.ek_val, &proof.prod_rounds, self.log_n, d + 1)
+                .ok_or(ShoutError::ProofShape)?;
+        t.absorb_ext(LABEL_PLAIN_PROD_FINALS, &proof.prod_finals);
+
+        let prod_val = proof.prod_finals.iter().copied().fold(BinExt::ONE, |acc, x| acc * x);
+        if f_prod != eq_eval(&tau_i, &r_i) * prod_val {
+            return Err(ShoutError::ProdFinal);
+        }
+
+        // Step 2 (`Base4` only): verify 1-hotness + address binding zerocheck.
+        let z_oh_opt = match (self.base, &proof.one_hot) {
+            (ShoutDigitBase::Base4, Some((oh_rounds, oh_finals))) => {
+                let dig_v = self.digit_vars();
+                let tau_m = t.challenge_exts(dig_v);
+                let tau_i2 = t.challenge_exts(self.log_n);
+                let beta = t.challenge_ext();
+                let (z_oh, f_oh) =
+                    verify_rounds(t.inner_mut(), LABEL_PLAIN_OH, BinExt::ZERO, oh_rounds, dig_v + self.log_n, 3)
+                        .ok_or(ShoutError::ProofShape)?;
+                t.absorb_ext(LABEL_PLAIN_OH_FINALS, oh_finals);
+
+                let eq_tm = eq_table(&tau_m);
+                let eq_zm = eq_table(&z_oh[..dig_v]);
+                let m_dot = (0..d).fold(BinExt::ZERO, |acc, m| acc ^ (eq_tm[m] * eq_zm[m]));
+                let i2_dot = eq_eval(&tau_i2, &z_oh[dig_v..]);
+                let poly_val = eval_one_hot_poly(
+                    oh_finals[0],
+                    oh_finals[1],
+                    oh_finals[2],
+                    oh_finals[3],
+                    oh_finals[4],
+                    oh_finals[5],
+                    beta,
+                );
+                if f_oh != (m_dot * i2_dot) * poly_val {
+                    return Err(ShoutError::OneHotFinal);
+                }
+                Some(z_oh)
+            }
+            (ShoutDigitBase::Base2, None) => None,
+            _ => return Err(ShoutError::ProofShape),
+        };
+
+        // Step 3: verify final linear reduction over `sv` variables.
+        let gamma = t.challenge_ext();
+        let mut target = proof.val_claim;
+        let mut gpow = gamma;
+        for m in 0..d {
+            let c_const = match self.base {
+                ShoutDigitBase::Base4 => BinExt::ZERO,
+                ShoutDigitBase::Base2 => BinExt::ONE ^ r_k[m],
+            };
+            target ^= gpow * (proof.prod_finals[m] ^ c_const);
+            gpow *= gamma;
+        }
+        if let Some((_, oh_finals)) = &proof.one_hot {
+            for &v in oh_finals {
+                target ^= gpow * v;
+                gpow *= gamma;
+            }
+        }
+
+        let (rho, f_lin) = verify_quad(target, &proof.lin_rounds, sv, LABEL_PLAIN_LIN, t)
+            .ok_or(ShoutError::ProofShape)?;
+        t.absorb_ext(LABEL_PLAIN_SEG, &[proof.seg_val]);
+
+        let eq_col = eq_table(&rho[..cv]);
+        let rho_row = &rho[cv..cv + self.log_n];
+        let pad_hi = rho[cv + self.log_n..].iter().fold(BinExt::ONE, |acc, &x| acc * (BinExt::ONE ^ x));
+
+        let val_col_dot = (0..VAL_BITS).fold(BinExt::ZERO, |acc, j| acc ^ (eq_tau_j[j] * eq_col[j]));
+        let mut w_rho = val_col_dot * eq_eval(&tau_i, rho_row);
+
+        let ri_row_dot = eq_eval(&r_i, rho_row);
+        let mut gpow = gamma;
+        for m in 0..d {
+            let col_dot = match self.base {
+                ShoutDigitBase::Base4 => {
+                    let eq_m = eq_table(&r_k[2 * m..2 * m + 2]);
+                    (0..4).fold(BinExt::ZERO, |acc, u| acc ^ (eq_m[u] * eq_col[ra_col_offset_for(self.base, m, u)]))
+                }
+                ShoutDigitBase::Base2 => eq_col[ra_col_offset_for(self.base, m, 0)],
+            };
+            w_rho ^= gpow * ri_row_dot * col_dot;
+            gpow *= gamma;
+        }
+        if let Some(z_oh) = &z_oh_opt {
+            let dig_v = self.digit_vars();
+            let eq_zm = eq_table(&z_oh[..dig_v]);
+            let zi_row_dot = eq_eval(&z_oh[dig_v..], rho_row);
+            for c_idx in 0..6 {
+                let col_dot = (0..d).fold(BinExt::ZERO, |acc, m| {
+                    let col = if c_idx < 4 {
+                        ra_col_offset_for(self.base, m, c_idx)
+                    } else {
+                        addr_col_offset_for(self.base, d, 2 * m + (c_idx - 4))
+                    };
+                    acc ^ (eq_zm[m] * eq_col[col])
+                });
+                w_rho ^= gpow * zi_row_dot * col_dot;
+                gpow *= gamma;
+            }
+        }
+        w_rho *= pad_hi;
+
+        if f_lin != w_rho * proof.seg_val {
+            return Err(ShoutError::LinearFinal);
+        }
+
+        Ok(vec![(layout.lift(self.seg, &rho), proof.seg_val)])
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Zero-knowledge Binary Shout coprocessor (`ShoutZkCo`)
+// ------------------------------------------------------------------------------------------------
+
 /// Zero-knowledge proof emitted by [`ShoutZkCo`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShoutZkProof {
@@ -174,19 +902,6 @@ pub struct ShoutZkCo<'a> {
     pub log_n: usize,
     pub base: ShoutDigitBase,
     pub seg: SegId,
-}
-
-fn read_bit(words: &[u64], idx: usize) -> bool {
-    ((words[idx >> 6] >> (idx & 63)) & 1) == 1
-}
-
-fn write_bit(words: &mut [u64], idx: usize, val: bool) {
-    let mask = 1u64 << (idx & 63);
-    if val {
-        words[idx >> 6] |= mask;
-    } else {
-        words[idx >> 6] &= !mask;
-    }
 }
 
 /// Read the `slot`-th 320-bit blinding element from `blind_words` (contiguous bits `320*slot..320*(slot+1)`).
@@ -259,20 +974,11 @@ impl<'a> ShoutZkCo<'a> {
     }
 
     fn ra_col_offset(&self, digit: usize, u: usize) -> usize {
-        match self.base {
-            ShoutDigitBase::Base4 => VAL_BITS + 4 * digit + u,
-            ShoutDigitBase::Base2 => {
-                debug_assert_eq!(u, 0);
-                VAL_BITS + digit
-            }
-        }
+        ra_col_offset_for(self.base, digit, u)
     }
 
     fn addr_col_offset(&self, bit_idx: usize) -> usize {
-        match self.base {
-            ShoutDigitBase::Base4 => VAL_BITS + 4 * self.digits() + bit_idx,
-            ShoutDigitBase::Base2 => VAL_BITS + bit_idx,
-        }
+        addr_col_offset_for(self.base, self.digits(), bit_idx)
     }
 
     /// Global bit position in the spine table of bit `bit_idx in 0..64` of `val_i`.
@@ -296,38 +1002,11 @@ impl<'a> ShoutZkCo<'a> {
     /// Fill the segment inside `table_words` with honest query values, 1-hot address indicators,
     /// address bits (`b = 0`), and uniform random blinding bits (`b = 1`).
     pub fn fill(&self, layout: &Layout, queries: &[ShoutQuery], table_words: &mut [u64], rng: &mut XofRng) {
-        let n = 1usize << self.log_n;
-        assert_eq!(queries.len(), n);
         let range = layout.word_range(self.seg);
         let half_words = 1usize << (self.my_data_vars() - 6);
         assert_eq!(range.len(), 2 * half_words);
         let seg_words = &mut table_words[range];
-        seg_words[..half_words].fill(0);
-
-        let cv = self.my_col_vars();
-        let d = self.digits();
-        for (i, q) in queries.iter().enumerate() {
-            assert!(q.addr < self.table.entries.len());
-            let row_base = i << cv;
-            for j in 0..VAL_BITS {
-                write_bit(seg_words, row_base + j, ((q.val >> j) & 1) == 1);
-            }
-            match self.base {
-                ShoutDigitBase::Base4 => {
-                    for dig in 0..d {
-                        let nibble = (q.addr >> (2 * dig)) & 3;
-                        write_bit(seg_words, row_base + self.ra_col_offset(dig, nibble), true);
-                        write_bit(seg_words, row_base + self.addr_col_offset(2 * dig), (nibble & 1) == 1);
-                        write_bit(seg_words, row_base + self.addr_col_offset(2 * dig + 1), (nibble & 2) == 2);
-                    }
-                }
-                ShoutDigitBase::Base2 => {
-                    for dig in 0..d {
-                        write_bit(seg_words, row_base + self.ra_col_offset(dig, 0), ((q.addr >> dig) & 1) == 1);
-                    }
-                }
-            }
-        }
+        fill_queries_data(self.table, self.log_n, self.base, self.my_col_vars(), queries, &mut seg_words[..half_words]);
         for slot in &mut seg_words[half_words..] {
             *slot = rng.next_u64();
         }
@@ -449,8 +1128,7 @@ impl RoundOracle for ShoutProdOracle {
     }
 }
 
-/// Degree-3 characteristic-2 1-hotness + address-binding zerocheck oracle:
-/// `e * ((r0 + r1 + r2 + r3 + 1) + beta * e_2(r) + beta^2 * (a0 + r1 + r3) + beta^3 * (a1 + r2 + r3))`.
+/// Degree-3 characteristic-2 1-hotness + address-binding zerocheck oracle.
 struct ShoutOneHotOracle {
     e: Vec<BinExt>,
     r0: Vec<BinExt>,
@@ -460,25 +1138,6 @@ struct ShoutOneHotOracle {
     a0: Vec<BinExt>,
     a1: Vec<BinExt>,
     beta: BinExt,
-}
-
-#[inline]
-fn eval_one_hot_poly(
-    r0: BinExt,
-    r1: BinExt,
-    r2: BinExt,
-    r3: BinExt,
-    a0: BinExt,
-    a1: BinExt,
-    beta: BinExt,
-) -> BinExt {
-    let e1 = r0 ^ r1 ^ r2 ^ r3 ^ BinExt::ONE;
-    let e2 = (r0 * (r1 ^ r2 ^ r3)) ^ (r1 * (r2 ^ r3)) ^ (r2 * r3);
-    let ca0 = a0 ^ r1 ^ r3;
-    let ca1 = a1 ^ r2 ^ r3;
-    let b2 = beta * beta;
-    let b3 = b2 * beta;
-    e1 ^ (beta * e2) ^ (b2 * ca0) ^ (b3 * ca1)
 }
 
 impl RoundOracle for ShoutOneHotOracle {
@@ -535,76 +1194,6 @@ impl RoundOracle for ShoutOneHotOracle {
     }
 }
 
-/// Fold public table `T(j, k)` against `eq(tau_j, j)` into `T_tau[k]` (`k in 0..2^log_k`).
-fn fold_public_table(table: &ShoutTable, eq_tau_j: &[BinExt]) -> Vec<BinExt> {
-    table
-        .entries
-        .iter()
-        .map(|&entry| {
-            let mut x = entry;
-            let mut acc = BinExt::ZERO;
-            while x != 0 {
-                let j = x.trailing_zeros() as usize;
-                acc ^= eq_tau_j[j];
-                x &= x - 1;
-            }
-            acc
-        })
-        .collect()
-}
-
-/// Scatter `eq_tau_i[i]` into `E_k[k]` according to the ACTUAL committed indicator bits in
-/// `data_words` (for honest 1-hot vectors this is O(N); for corrupted non-1-hot indicators such as
-/// Hamming weight 3, this computes the exact true sum `sum_i eq(tau_i, i) prod_m r_{m, k_m}(i)`!).
-fn scatter_ek(co: &ShoutZkCo<'_>, data_words: &[u64], eq_tau_i: &[BinExt]) -> Vec<BinExt> {
-    let k_size = 1usize << co.table.log_k;
-    let n = 1usize << co.log_n;
-    let cv = co.my_col_vars();
-    let d = co.digits();
-    let mut ek = vec![BinExt::ZERO; k_size];
-    for i in 0..n {
-        let row_base = i << cv;
-        let eti = eq_tau_i[i];
-        match co.base {
-            ShoutDigitBase::Base2 => {
-                let mut addr = 0usize;
-                for dig in 0..d {
-                    if read_bit(data_words, row_base + co.ra_col_offset(dig, 0)) {
-                        addr |= 1usize << dig;
-                    }
-                }
-                ek[addr] ^= eti;
-            }
-            ShoutDigitBase::Base4 => {
-                // Collect active digit indices (usually 1 per digit; up to 4 if non-1-hot).
-                let mut addrs = vec![0usize];
-                for dig in 0..d {
-                    let mut active = [false; 4];
-                    for u in 0..4 {
-                        active[u] = read_bit(data_words, row_base + co.ra_col_offset(dig, u));
-                    }
-                    let mut next = Vec::with_capacity(addrs.len());
-                    for &base_a in &addrs {
-                        for u in 0..4 {
-                            if active[u] {
-                                next.push(base_a | (u << (2 * dig)));
-                            }
-                        }
-                    }
-                    addrs = next;
-                    if addrs.is_empty() {
-                        break;
-                    }
-                }
-                for addr in addrs {
-                    ek[addr] ^= eti;
-                }
-            }
-        }
-    }
-    ek
-}
-
 fn check_shout_blinding(
     co: &ShoutZkCo<'_>,
     r_k_full: &[BinExt],
@@ -631,7 +1220,6 @@ fn check_shout_blinding(
             return Err(ShoutError::Blinding);
         }
     }
-    // Untouched high half of `b = 1` (`rho[dv] != 0 && rho[dv - 1] != 0 && eq_spans_gf320(&rho[..dv - 1])`).
     let dv = co.my_data_vars();
     if rho[dv] == BinExt::ZERO || rho[dv - 1] == BinExt::ZERO || !eq_spans_gf320(&rho[..dv - 1]) {
         return Err(ShoutError::Blinding);
@@ -671,14 +1259,11 @@ impl ZkCoProver for ShoutZkCo<'_> {
         let eq_tau_j = eq_table(&tau_j);
         let eq_tau_i = eq_table(&tau_i);
 
-        // Blinding elements stored in low half of `b = 1`:
-        // slot 0: R_read, slot 1: R_ek, slots 2..2+d: R_prod[0..d], slots 2+d..8+d: R_oh[0..6].
         let r_read = read_blind_elem(blind_words, 0);
         let r_ek = read_blind_elem(blind_words, 1);
         let r_prod: Vec<BinExt> = (0..d).map(|m| read_blind_elem(blind_words, 2 + m)).collect();
         let r_oh: [BinExt; 6] = core::array::from_fn(|c| read_blind_elem(blind_words, 2 + d + c));
 
-        // Compute `val~(tau_j, tau_i)` and send blinded `v_hat = val~(tau_j, tau_i) ^ R_read`.
         let mut val_claim = BinExt::ZERO;
         for i in 0..n {
             let row_base = i << cv;
@@ -692,10 +1277,9 @@ impl ZkCoProver for ShoutZkCo<'_> {
         let v_hat = val_claim ^ r_read;
         t.absorb_ext(LABEL_VHAT, &[v_hat]);
 
-        // Step 1a: `k`-sumcheck (`log_k + 1` vars, degree 2) proving `v_hat = sum_{k, kb} T_ext * E_ext`.
         let k_size = 1usize << self.table.log_k;
         let t_tau = fold_public_table(self.table, &eq_tau_j);
-        let ek = scatter_ek(self, data_words, &eq_tau_i);
+        let ek = scatter_ek_data(self.table, self.log_n, self.base, cv, data_words, &eq_tau_i);
 
         let mut t_ext = vec![BinExt::ZERO; 2 * k_size];
         let mut e_ext = vec![BinExt::ZERO; 2 * k_size];
@@ -711,7 +1295,6 @@ impl ZkCoProver for ShoutZkCo<'_> {
         let ek_val = k_oracle.b[0];
         t.absorb_ext(LABEL_EK_VAL, &[ek_val]);
 
-        // Step 1b: `i`-product sumcheck (`log_n + 1` vars, degree `d + 1`).
         let r_k = &r_k_full[..self.table.log_k];
         let r_kb = r_k_full[self.table.log_k];
         let scale_k0 = BinExt::ONE ^ r_kb;
@@ -752,8 +1335,6 @@ impl ZkCoProver for ShoutZkCo<'_> {
                     }
                 }
             }
-            // `rb = 1`: `i = 0` carries `(eq(r_k, 0) R_read ^ eq(r_k, 1) R_ek)` in factor 0 (and `1` in others);
-            // `i = 1` carries fresh `R_prod[m]` (where `e_prod[n + 1] = 0`).
             factors[m][n] = if m == 0 { (eq_rk0 * r_read) ^ (eq_rk1 * r_ek) } else { BinExt::ONE };
             factors[m][n + 1] = r_prod[m];
         }
@@ -765,8 +1346,7 @@ impl ZkCoProver for ShoutZkCo<'_> {
         let prod_finals: Vec<BinExt> = prod_oracle.factors.iter().map(|f| f[0]).collect();
         t.absorb_ext(LABEL_PROD_FINALS, &prod_finals);
 
-        // Step 2 (Base4 only): Characteristic-2 exact 1-hotness `(e_1 = 1, e_2 = 0)` + addr binding zerocheck.
-        let (one_hot, z_oh_opt, oh_meta) = if matches!(self.base, ShoutDigitBase::Base4) {
+        let (one_hot, z_oh_opt) = if matches!(self.base, ShoutDigitBase::Base4) {
             let dig_v = self.digit_vars();
             let tau_m = t.challenge_exts(dig_v);
             let tau_i2 = t.challenge_exts(self.log_n);
@@ -795,7 +1375,6 @@ impl ZkCoProver for ShoutZkCo<'_> {
                     a1[idx] = BinExt::from_bit(read_bit(data_words, row_base + self.addr_col_offset(2 * m + 1)));
                 }
             }
-            // `ob = 1` at `(m = 0, i = 0)`: `e_oh = 0`, 6 fresh blinding elements `R_oh[0..6]`.
             r0[oh_half] = r_oh[0];
             r1[oh_half] = r_oh[1];
             r2[oh_half] = r_oh[2];
@@ -815,13 +1394,11 @@ impl ZkCoProver for ShoutZkCo<'_> {
                 oh_oracle.a1[0],
             ];
             t.absorb_ext(LABEL_OH_FINALS, &oh_finals);
-            (Some((oh_sc, oh_finals)), Some(z_oh), Some((tau_m, tau_i2, beta)))
+            (Some((oh_sc, oh_finals)), Some(z_oh))
         } else {
-            (None, None, None)
+            (None, None)
         };
-        let _ = oh_meta;
 
-        // Step 3: Final linear reduction over the full segment (`data_vars + 1` vars, degree 2).
         let gamma = t.challenge_ext();
         let r_i = &r_i_full[..self.log_n];
         let r_rb = r_i_full[self.log_n];
@@ -832,7 +1409,6 @@ impl ZkCoProver for ShoutZkCo<'_> {
         let seg_half = seg_size / 2;
         let mut w_tbl = vec![BinExt::ZERO; seg_size];
 
-        // Claim 0 (`pow = 1`): `v_hat = val~(tau_j, tau_i) ^ R_read`.
         let mut target = v_hat;
         for i in 0..n {
             let row_base = i << cv;
@@ -844,7 +1420,6 @@ impl ZkCoProver for ShoutZkCo<'_> {
         let mut blind_slot_coeffs = vec![BinExt::ZERO; 8 + d];
         blind_slot_coeffs[0] ^= BinExt::ONE;
 
-        // Claims `1..=d`: `prod_finals[m]` for `m in 0..d`.
         let mut gpow = gamma;
         for m in 0..d {
             let mut c_const = BinExt::ZERO;
@@ -859,7 +1434,6 @@ impl ZkCoProver for ShoutZkCo<'_> {
                     }
                 }
                 ShoutDigitBase::Base2 => {
-                    // `R_m(i, 0) = (1 ^ r_k[m]) ^ a_m(i)`, and `sum_{i=0}^{n-1} eq(r_i, i) == 1`.
                     c_const ^= scale_rb0 * (BinExt::ONE ^ r_k[m]);
                     for i in 0..n {
                         let row_base = i << cv;
@@ -879,7 +1453,6 @@ impl ZkCoProver for ShoutZkCo<'_> {
             gpow *= gamma;
         }
 
-        // Claims for `Base4` 1-hotness: `oh_finals[0..6]`.
         if let (Some((_, oh_finals)), Some(z_oh)) = (&one_hot, &z_oh_opt) {
             let dig_v = self.digit_vars();
             let eq_zm = eq_table(&z_oh[..dig_v]);
@@ -906,7 +1479,6 @@ impl ZkCoProver for ShoutZkCo<'_> {
             }
         }
 
-        // Write blinding slot weights into `b = 1` low half.
         for (slot, &coeff) in blind_slot_coeffs.iter().enumerate() {
             if coeff == BinExt::ZERO {
                 continue;
@@ -960,7 +1532,6 @@ impl ZkCoVerifier for ShoutZkCo<'_> {
         t: &mut BinTranscript,
     ) -> Result<(Vec<ZkClaim>, Vec<MaskQueries>), ShoutError> {
         let (tau_j, tau_i) = self.bind(layout, t)?;
-        let n = 1usize << self.log_n;
         let cv = self.my_col_vars();
         let dv = self.my_data_vars();
         let d = self.digits();
@@ -969,10 +1540,8 @@ impl ZkCoVerifier for ShoutZkCo<'_> {
         }
 
         let eq_tau_j = eq_table(&tau_j);
-        let eq_tau_i = eq_table(&tau_i);
         t.absorb_ext(LABEL_VHAT, &[proof.v_hat]);
 
-        // Step 1a: verify `k`-sumcheck.
         let k_deg = vec![2; self.table.log_k + 1];
         let (r_k_full, f_k, q_k) = zk_sumcheck::verify(proof.v_hat, &proof.k_sumcheck, &k_deg, LABEL_K_SC, t)
             .ok_or(ShoutError::ProofShape)?;
@@ -989,7 +1558,6 @@ impl ZkCoVerifier for ShoutZkCo<'_> {
             return Err(ShoutError::KFinal);
         }
 
-        // Step 1b: verify `i`-product sumcheck.
         let prod_deg = vec![d + 1; self.log_n + 1];
         let (r_i_full, f_prod, q_prod) =
             zk_sumcheck::verify(proof.ek_val, &proof.prod_sumcheck, &prod_deg, LABEL_PROD_SC, t)
@@ -999,14 +1567,13 @@ impl ZkCoVerifier for ShoutZkCo<'_> {
         let r_i = &r_i_full[..self.log_n];
         let r_rb = r_i_full[self.log_n];
         let eq_r_i = eq_table(r_i);
-        let i_dot = (0..n).fold(BinExt::ZERO, |acc, i| acc ^ (eq_tau_i[i] * eq_r_i[i]));
+        let i_dot = eq_eval(&tau_i, r_i);
         let e_prod_eval = ((BinExt::ONE ^ r_rb) * (BinExt::ONE ^ r_kb) * i_dot) ^ (r_rb * r_kb * eq_r_i[0]);
         let prod_val = proof.prod_finals.iter().copied().fold(BinExt::ONE, |acc, x| acc * x);
         if f_prod != e_prod_eval * prod_val {
             return Err(ShoutError::ProdFinal);
         }
 
-        // Step 2 (Base4 only): verify char-2 1-hotness + address binding zerocheck.
         let (z_oh_opt, q_oh_opt) = match (self.base, &proof.one_hot) {
             (ShoutDigitBase::Base4, Some((oh_sc, oh_finals))) => {
                 let dig_v = self.digit_vars();
@@ -1019,12 +1586,11 @@ impl ZkCoVerifier for ShoutZkCo<'_> {
                 t.absorb_ext(LABEL_OH_FINALS, oh_finals);
 
                 let eq_tm = eq_table(&tau_m);
-                let eq_ti2 = eq_table(&tau_i2);
                 let eq_zm = eq_table(&z_oh[..dig_v]);
-                let eq_zi = eq_table(&z_oh[dig_v..dig_v + self.log_n]);
+                let z_i = &z_oh[dig_v..dig_v + self.log_n];
                 let z_ob = z_oh[dig_v + self.log_n];
                 let m_dot = (0..d).fold(BinExt::ZERO, |acc, m| acc ^ (eq_tm[m] * eq_zm[m]));
-                let i2_dot = (0..n).fold(BinExt::ZERO, |acc, i| acc ^ (eq_ti2[i] * eq_zi[i]));
+                let i2_dot = eq_eval(&tau_i2, z_i);
                 let e_oh_eval = (BinExt::ONE ^ z_ob) * m_dot * i2_dot;
                 let poly_val = eval_one_hot_poly(
                     oh_finals[0],
@@ -1044,7 +1610,6 @@ impl ZkCoVerifier for ShoutZkCo<'_> {
             _ => return Err(ShoutError::ProofShape),
         };
 
-        // Step 3: verify final linear reduction over the full segment.
         let gamma = t.challenge_ext();
         let scale_rb0 = BinExt::ONE ^ r_rb;
         let mut target = proof.v_hat;
@@ -1073,25 +1638,22 @@ impl ZkCoVerifier for ShoutZkCo<'_> {
         t.absorb_ext(LABEL_SEG_VAL, &[proof.seg_val]);
         check_shout_blinding(self, &r_k_full, &r_i_full, z_oh_opt.as_deref(), &rho)?;
 
-        // Analytically evaluate `W~(rho)` in `O(2^col_vars + N + 320 * (8 + d))`.
         let rho_data = &rho[..dv];
         let rho_b = rho[dv];
         let eq_col = eq_table(&rho_data[..cv]);
-        let eq_row = eq_table(&rho_data[cv..cv + self.log_n]);
+        let rho_row = &rho_data[cv..cv + self.log_n];
         let pad_hi = rho_data[cv + self.log_n..dv]
             .iter()
             .fold(BinExt::ONE, |acc, &x| acc * (BinExt::ONE ^ x));
 
-        // Claim 0 (`val` columns).
         let val_col_dot = (0..VAL_BITS).fold(BinExt::ZERO, |acc, j| acc ^ (eq_tau_j[j] * eq_col[j]));
-        let tau_row_dot = (0..n).fold(BinExt::ZERO, |acc, i| acc ^ (eq_tau_i[i] * eq_row[i]));
+        let tau_row_dot = eq_eval(&tau_i, rho_row);
         let mut w0 = val_col_dot * tau_row_dot;
 
         let mut blind_slot_coeffs = vec![BinExt::ZERO; 8 + d];
         blind_slot_coeffs[0] ^= BinExt::ONE;
 
-        // Claims `1..=d` (`prod_finals`).
-        let ri_row_dot = (0..n).fold(BinExt::ZERO, |acc, i| acc ^ (eq_r_i[i] * eq_row[i]));
+        let ri_row_dot = eq_eval(r_i, rho_row);
         let mut gpow = gamma;
         for m in 0..d {
             let col_dot = match self.base {
@@ -1111,15 +1673,14 @@ impl ZkCoVerifier for ShoutZkCo<'_> {
             gpow *= gamma;
         }
 
-        // Claims for `Base4` 1-hotness.
         if let Some(z_oh) = &z_oh_opt {
             let dig_v = self.digit_vars();
             let eq_zm = eq_table(&z_oh[..dig_v]);
-            let eq_zi = eq_table(&z_oh[dig_v..dig_v + self.log_n]);
+            let z_i = &z_oh[dig_v..dig_v + self.log_n];
             let z_ob = z_oh[dig_v + self.log_n];
             let scale_ob0 = BinExt::ONE ^ z_ob;
-            let zi_row_dot = (0..n).fold(BinExt::ZERO, |acc, i| acc ^ (eq_zi[i] * eq_row[i]));
-            let blind_scale = z_ob * eq_zm[0] * eq_zi[0];
+            let zi_row_dot = eq_eval(z_i, rho_row);
+            let blind_scale = z_ob * eq_zm[0] * eq_at_index(z_i, 0);
             for c_idx in 0..6 {
                 let col_dot = (0..d).fold(BinExt::ZERO, |acc, m| {
                     let col = if c_idx < 4 {
@@ -1163,15 +1724,100 @@ impl ZkCoVerifier for ShoutZkCo<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spine::{SpineError, SpineProver, SpineVerifier};
     use crate::zk::{ZkSpineProver, ZkSpineVerifier};
+    use dsig_binfield::BinTarget;
+
+    #[test]
+    fn transparent_shout_co_roundtrip_codec_and_rejections() {
+        let t0: Vec<u64> = (0..16u64).map(|x| x.wrapping_mul(x).wrapping_add(7)).collect();
+        let t1: Vec<u64> = (0..16u64).map(|x| x.wrapping_mul(0x9E37_79B9) ^ 0xA5A5_5A5A).collect();
+        let table = ShoutTable::from_tables(&[t0, t1]);
+        let queries: Vec<ShoutQuery> = (0..8)
+            .map(|i| {
+                let addr = if i % 2 == 0 {
+                    table.global_addr(0, (i * 3) % 16)
+                } else {
+                    table.global_addr(1, (i * 5) % 16)
+                };
+                ShoutQuery { addr, val: table.read(addr) }
+            })
+            .collect();
+
+        let mut rng = XofRng::from_seed([0x62; 32]);
+        for base in [ShoutDigitBase::Base4, ShoutDigitBase::Base2] {
+            assert!(ShoutCo::segment_vars(&table, 3, base) < ShoutZkCo::segment_vars(&table, 3, base));
+            let layout = Layout::new(&[("shout", ShoutCo::segment_vars(&table, 3, base))]).unwrap();
+            let co = ShoutCo::new(&layout, "shout", &table, 3, base).unwrap();
+            let mut words = vec![0u64; layout.words()];
+            co.fill(&layout, &queries, &mut words);
+
+            let mut tp = BinTranscript::new(b"test-shout-plain");
+            let mut sp = SpineProver::commit(layout.clone(), words.clone(), BinTarget::Classical128, b"s", &mut tp).unwrap();
+            let proof = sp.run(&co, &mut rng, &mut tp).unwrap();
+            let opening = sp.open(&mut tp).unwrap();
+
+            let raw = proof.to_bytes();
+            let dec = ShoutProof::from_bytes(&raw).expect("decodes");
+            assert_eq!(dec, proof);
+            assert!(ShoutProof::from_bytes(&raw[..raw.len() - 1]).is_none());
+            assert!(ShoutProof::from_bytes(&[raw.as_slice(), &[0]].concat()).is_none());
+
+            let mut tv = BinTranscript::new(b"test-shout-plain");
+            let mut sv = SpineVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, b"s", &mut tv).unwrap();
+            sv.run(&co, &dec, &mut tv).unwrap();
+            sv.finish(&opening.pcs, &mut tv).unwrap();
+
+            // Mutated lookup value must be rejected!
+            let mut bad_words = words;
+            let p = co.val_bit_position(&layout, 3, 19);
+            bad_words[p / 64] ^= 1 << (p % 64);
+            let mut tp2 = BinTranscript::new(b"test-shout-plain-bad");
+            let mut sp2 = SpineProver::commit(layout.clone(), bad_words, BinTarget::Classical128, b"s", &mut tp2).unwrap();
+            let bad_proof = sp2.run(&co, &mut rng, &mut tp2).unwrap();
+            let bad_opening = sp2.open(&mut tp2).unwrap();
+            let mut tv2 = BinTranscript::new(b"test-shout-plain-bad");
+            let mut sv2 = SpineVerifier::new(layout, &bad_opening.commitment, BinTarget::Classical128, b"s", &mut tv2).unwrap();
+            assert_eq!(sv2.run(&co, &bad_proof, &mut tv2), Err(SpineError::Coprocessor(ShoutError::KFinal)));
+        }
+
+        // Hamming-weight-3 indicator forgery must be rejected via `OneHotFinal` on transparent `ShoutCo`!
+        let small = ShoutTable::from_tables(&[vec![
+            0x1111_2222_3333_4444,
+            0x5555_6666_7777_8888,
+            0x9999_AAAA_BBBB_CCCC,
+            0xDDDD_EEEE_FFFF_0000,
+        ]]);
+        let qs: Vec<ShoutQuery> = (0..4).map(|a| ShoutQuery { addr: a, val: small.read(a) }).collect();
+        let layout = Layout::new(&[("shout", ShoutCo::segment_vars(&small, 2, ShoutDigitBase::Base4))]).unwrap();
+        let co = ShoutCo::new(&layout, "shout", &small, 2, ShoutDigitBase::Base4).unwrap();
+        let mut words = vec![0u64; layout.words()];
+        co.fill(&layout, &qs, &mut words);
+        write_bit(&mut words, co.indicator_bit_position(&layout, 0, 0, 0), true);
+        write_bit(&mut words, co.indicator_bit_position(&layout, 0, 0, 1), true);
+        write_bit(&mut words, co.indicator_bit_position(&layout, 0, 0, 2), true);
+        write_bit(&mut words, co.indicator_bit_position(&layout, 0, 0, 3), false);
+        write_bit(&mut words, co.addr_bit_position(&layout, 0, 0), true);
+        write_bit(&mut words, co.addr_bit_position(&layout, 0, 1), true);
+        let xor_val = small.read(0) ^ small.read(1) ^ small.read(2);
+        for j in 0..VAL_BITS {
+            write_bit(&mut words, co.val_bit_position(&layout, 0, j), ((xor_val >> j) & 1) == 1);
+        }
+        let mut tp = BinTranscript::new(b"test-shout-plain-hw3");
+        let mut sp = SpineProver::commit(layout.clone(), words, BinTarget::Classical128, b"h", &mut tp).unwrap();
+        let proof = sp.run(&co, &mut rng, &mut tp).unwrap();
+        let opening = sp.open(&mut tp).unwrap();
+        let mut tv = BinTranscript::new(b"test-shout-plain-hw3");
+        let mut sv = SpineVerifier::new(layout, &opening.commitment, BinTarget::Classical128, b"h", &mut tv).unwrap();
+        assert_eq!(sv.run(&co, &proof, &mut tv), Err(SpineError::Coprocessor(ShoutError::OneHotFinal)));
+    }
 
     #[test]
     fn shout_multi_table_roundtrip_base4_and_base2() {
-        // Two concatenated tables: 8-bit square table (16 entries) + XOR-const table (16 entries).
         let t0: Vec<u64> = (0..16u64).map(|x| x * x + 7).collect();
         let t1: Vec<u64> = (0..16u64).map(|x| (x * 0x9E37_79B9) ^ 0xA5A5_5A5A).collect();
         let table = ShoutTable::from_tables(&[t0, t1]);
-        assert_eq!(table.log_k, 6); // 32 rounded to even log_k = 6 (64 entries, 3 base-4 digits)
+        assert_eq!(table.log_k, 6);
 
         let queries: Vec<ShoutQuery> = (0..8)
             .map(|i| {
@@ -1204,10 +1850,6 @@ mod tests {
         }
     }
 
-    /// Negative test: plant a Hamming-weight-3 indicator `[1, 1, 1, 0]` on digit 0 of query 0
-    /// (which STILL satisfies `e_1 = 1 + 1 + 1 + 0 = 1` over `GF(2)`!) AND set `val_0 = T[0] ^ T[1] ^ T[2]`
-    /// so the read-check sumcheck STILL passes! The verifier MUST reject specifically via `OneHotFinal`
-    /// (`e_2 = 3 = 1 != 0`).
     #[test]
     fn shout_base4_rejects_hamming_weight_3_indicator() {
         let t0: Vec<u64> = vec![
@@ -1217,7 +1859,7 @@ mod tests {
             0xDDDD_EEEE_FFFF_0000,
         ];
         let table = ShoutTable::from_tables(&[t0]);
-        assert_eq!(table.log_k, 2); // 1 base-4 digit!
+        assert_eq!(table.log_k, 2);
 
         let queries = vec![
             ShoutQuery { addr: 0, val: table.read(0) },
@@ -1233,18 +1875,13 @@ mod tests {
         let mut data = vec![0u64; layout.words()];
         co.fill(&layout, &queries, &mut data, &mut rng);
 
-        // Plant Hamming-weight-3 `[1, 1, 1, 0]` in digit 0 of query 0:
-        //   e_1 = 1 ^ 1 ^ 1 ^ 0 = 1 (passes naive sum check!)
-        //   e_2 = 1 + 1 + 1 = 1 != 0 (caught by char-2 e_2 guard!)
-        // Also adjust `val_0` to `T[0] ^ T[1] ^ T[2]` and `addr_0` to `(r1 ^ r3, r2 ^ r3) = (1, 1)`
-        // so EVERY OTHER CHECK (read sumcheck, e_1, addr binding) passes!
         let set_bit = |words: &mut [u64], pos: usize, b: bool| write_bit(words, pos, b);
         set_bit(&mut data, co.indicator_bit_position(&layout, 0, 0, 0), true);
         set_bit(&mut data, co.indicator_bit_position(&layout, 0, 0, 1), true);
         set_bit(&mut data, co.indicator_bit_position(&layout, 0, 0, 2), true);
         set_bit(&mut data, co.indicator_bit_position(&layout, 0, 0, 3), false);
-        set_bit(&mut data, co.addr_bit_position(&layout, 0, 0), true); // r1 ^ r3 = 1
-        set_bit(&mut data, co.addr_bit_position(&layout, 0, 1), true); // r2 ^ r3 = 1
+        set_bit(&mut data, co.addr_bit_position(&layout, 0, 0), true);
+        set_bit(&mut data, co.addr_bit_position(&layout, 0, 1), true);
         let xor_val = table.read(0) ^ table.read(1) ^ table.read(2);
         for j in 0..VAL_BITS {
             set_bit(&mut data, co.val_bit_position(&layout, 0, j), ((xor_val >> j) & 1) == 1);

@@ -2499,7 +2499,7 @@ fn build_word_chacha_poly_system(aad: &[u8], ct: &[u8]) -> (WordSystem, WordChaC
         tag_tc[1],
     );
 
-    let sys = WordSystem { word_count: next_word, entries };
+    let sys = WordSystem::from_entries(next_word, entries);
     let layout = WordChaChaPolyLayout {
         key,
         nonce_w,
@@ -2946,5 +2946,5 @@ pub fn word_chacha_poly_stats(aad: &[u8], ct: &[u8]) -> Result<(usize, usize, us
         ("poly_intmul", intmul_mode.segment_vars()),
     ])
     .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
-    Ok((word_sys.word_count, word_sys.entries.len(), n_poly, spine_layout.bit_vars()))
+    Ok((word_sys.word_count, word_sys.num_rows(), n_poly, spine_layout.bit_vars()))
 }
