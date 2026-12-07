@@ -204,6 +204,7 @@ import Dsig.Spine.Batch
 import Dsig.ConcreteSecurity.Audit
 import Dsig.Spine.Wiring
 import Dsig.Spine.Circuit
+import Dsig.Spine.BinPcsBridge
 import Dsig.BinField.Poly
 import Dsig.BinField.Algebra
 import Dsig.BinField.Quot
@@ -228,6 +229,8 @@ import Dsig.Logic.TuAndSos
 import Dsig.Crypto.OuterLabSound
 import Dsig.Crypto.Ring71Crt
 import Dsig.Crypto.Ring71Fold
+import Dsig.Crypto.Gf162Field
+import Dsig.Crypto.LaBinius71Reduction
 import Dsig.DarkCoord.CceSound
 import Dsig.DarkCoord.CollabProverPrivacy
 import Dsig.DarkCoord.DarkFbaSound
