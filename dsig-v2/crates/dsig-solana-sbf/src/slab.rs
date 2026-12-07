@@ -1,25 +1,35 @@
-//! Zero-alloc stateful cursor verifier for `SolanaKeccakSlab` proofs (Lean `WPRG` + `ShoutRead`
-//! + `PublicIO` + Galois–Vandermonde Ring-Switching + Disjoint-Coset Interleaved ZK BaseFold).
+//! Zero-alloc stateful cursor verifier for `SolanaKeccakSlab` v2 proofs (Lean `WPRG` + `ShoutRead`
+//! + `PublicIO` + Multi-Statement Batching `B = 2^{log_b}` + Wiedemann-Tower Galois–Vandermonde
+//! Ring-Switching + Disjoint-Coset Interleaved ZK BaseFold).
 //!
 //! All working tables (`eq_r_j`, `eq_r_i`, `eq_rho_j`, `eq_rho_w`, `s_work`, `CosetDomain`,
 //! `active_values`, `merkle_hashes`, `final_code`) live inside the caller-owned `StageBuffer`
-//! account slice (`&mut [u8]`), keeping every Solana SBF stack frame well under 4 KiB!
+//! account slice (`&mut [u8]`), keeping every Solana `SBPFv3` stack frame well under 4 KiB.
 
 use crate::field::{
-    EXT3_BYTES, Ext3, GF2_64, bit_reverse, deg3_next_claim, eq_at_index, eq_eval,
-    prefix_eq_dot, quad_next_claim, xor_transform_ext3,
+    EXT3_BYTES, Ext3, GF2_64, PreFoldExt3, PreMulExt3, bit_reverse, deg3_next_claim, eq_at_index,
+    eq_eval, prefix_eq_dot, quad_next_claim, xor_transform_ext3,
 };
 use crate::keccak::{Digest, Keccak256Oracle};
 use crate::pcs::{
-    BaseFoldParams, MAX_FINAL_COEFFS, MAX_QUERIES, STAGE0_SALT_BYTES, TIER_EVERYDAY80,
-    fold_pair, hash_inner_leaf_4, hash_merkle_node, hash_stage0_leaf, ring_switch_w_final,
+    BaseFoldParams, MAX_FINAL_COEFFS, MAX_QUERIES, MAX_TREES, STAGE0_SALT_BYTES, TIER_EVERYDAY80,
+    hash_inner_leaf_4, hash_merkle_node, hash_stage0_leaf,
 };
 use crate::transcript::KeccakTranscript;
 use crate::wire::*;
-use crate::wprg::{LeanShiftOp, MAX_ROW_VARS, MAX_WORD_VARS, VkView};
+use crate::wprg::{LeanShiftOp, MAX_ROW_VARS, VkView};
 
 pub const PROOF_MAGIC: &[u8; 4] = b"SLAB";
-pub const PROOF_VERSION: u8 = 1;
+pub const PROOF_VERSION: u8 = 2;
+
+/// Maximum total word-index variables including batch axis (`wv_s + log_b <= 11`).
+pub const MAX_WORD_VARS_TOTAL: usize = 11;
+/// Maximum total outer row variables including batch axis (`rv_s + log_b <= 13`).
+pub const MAX_ROW_VARS_TOTAL: usize = MAX_ROW_VARS + MAX_LOG_BATCH;
+/// Maximum total ShoutRead read variables including batch axis (`6 + 3 = 9`).
+pub const MAX_SHOUT_RVARS_TOTAL: usize = 6 + MAX_LOG_BATCH;
+/// Maximum total BaseFold fold steps (`13 - 2 = 11`).
+pub const MAX_TOTAL_FOLDS: usize = 11;
 
 /// Crank cursor phases executed sequentially by [`verify_crank_step`].
 pub const STEP_OUTER: u8 = 0;
@@ -28,22 +38,22 @@ pub const STEP_SHOUT_GKR: u8 = 2;
 pub const STEP_PUB_AND_INNER: u8 = 3;
 pub const STEP_WPRG_WEIGHTS: u8 = 4;
 pub const STEP_INNER_FINAL: u8 = 5;
-pub const STEP_RING_SWITCH_0: u8 = 6;
-pub const STEP_RING_SWITCH_1: u8 = 7;
-pub const STEP_BF_SUMCHECK: u8 = 8;
-pub const STEP_BF_WFINAL: u8 = 9;
-pub const STEP_TREE0_LEAVES: u8 = 10;
-pub const STEP_TREE0_MERKLE: u8 = 11;
-pub const STEP_INNER_TREES: u8 = 12;
-pub const STEP_FINAL_CHECK: u8 = 13;
-pub const STEP_DONE: u8 = 14;
+pub const STEP_RING_SWITCH: u8 = 6;
+pub const STEP_BF_SUMCHECK: u8 = 7;
+pub const STEP_BF_WFINAL: u8 = 8;
+pub const STEP_TREE0_LEAVES: u8 = 9;
+pub const STEP_TREE0_MERKLE: u8 = 10;
+pub const STEP_INNER_TREES: u8 = 11;
+pub const STEP_FINAL_CHECK: u8 = 12;
+pub const STEP_DONE: u8 = 13;
 
-/// Default row chunk processed per `STEP_WPRG_WEIGHTS` crank.
-pub const DEFAULT_ROW_CHUNK: usize = 112;
+/// Default row chunk processed per `STEP_WPRG_WEIGHTS` step (covers all K=4 rows in 1 step).
+pub const DEFAULT_ROW_CHUNK: usize = 512;
 
 /// Transcript domain tags (shared identically between host prover and SBF verifier).
 pub const TAG_VK: u8 = 0x01;
 pub const TAG_PUB_IO: u8 = 0x02;
+pub const TAG_BATCH: u8 = 0x05;
 pub const TAG_PARAMS: u8 = 0x03;
 pub const TAG_ROOT0: u8 = 0x04;
 pub const TAG_OUTER_RD: u8 = 0x10;
@@ -108,102 +118,181 @@ fn wr_ext3(b: &mut [u8], off: usize, v: Ext3) {
         core::ptr::write_unaligned(p.add(2), v.0[2].to_le());
     }
 }
-#[inline(always)]
-fn xor_ext3_at(b: &mut [u8], off: usize, v: Ext3) {
-    assert!(off + EXT3_BYTES <= b.len());
-    // SAFETY: bounds checked above; single bounds check for read-xor-write.
-    unsafe {
-        let p = b.as_mut_ptr().add(off).cast::<u64>();
-        let a0 = u64::from_le(core::ptr::read_unaligned(p)) ^ v.0[0];
-        let a1 = u64::from_le(core::ptr::read_unaligned(p.add(1))) ^ v.0[1];
-        let a2 = u64::from_le(core::ptr::read_unaligned(p.add(2))) ^ v.0[2];
-        core::ptr::write_unaligned(p, a0.to_le());
-        core::ptr::write_unaligned(p.add(1), a1.to_le());
-        core::ptr::write_unaligned(p.add(2), a2.to_le());
+/// Evaluate bit-transposed `T~(r_t, tau_j_shout)` reading `eq_t` from `SCR_EQ_RHO_W` and
+/// `eq_j` from `SCR_EQ_RHO_J` into a stack-resident `[Ext3; 64]` (`1,536 B`, zero bounds checks).
+#[inline(never)]
+fn eval_shout_table_mle_from_scratch(vk: &VkView<'_>, scratch: &[u8]) -> Ext3 {
+    let mut bit_acc = [Ext3::ZERO; 64];
+    let table_len = vk.shout.table_len();
+    let mut or_mask = 0u64;
+    for tidx in 0..table_len {
+        let entry = vk.shout.table_entry(tidx);
+        if entry == 0 {
+            continue;
+        }
+        or_mask |= entry;
+        let et = rd_ext3(scratch, SCR_EQ_RHO_W + tidx * EXT3_BYTES);
+        let mut x = entry;
+        while x != 0 {
+            let j = x.trailing_zeros() as usize;
+            x &= x - 1;
+            // SAFETY: `x != 0`, so `j = x.trailing_zeros() <= 63 < 64`.
+            unsafe {
+                *bit_acc.get_unchecked_mut(j) ^= et;
+            }
+        }
     }
+    let mut t_mle = Ext3::ZERO;
+    while or_mask != 0 {
+        let j = or_mask.trailing_zeros() as usize;
+        or_mask &= or_mask - 1;
+        // SAFETY: `or_mask != 0`, so `j <= 63 < 64`.
+        let sum_t = unsafe { *bit_acc.get_unchecked(j) };
+        t_mle ^= rd_ext3(scratch, SCR_EQ_RHO_J + j * EXT3_BYTES) * sum_t;
+    }
+    t_mle
 }
 
-/// Fixed offsets inside `StageBuffer[STAGE_STATE_OFF..STAGE_SCRATCH_OFF]` (`2,048 B` persistent state).
-const ST_TRANSCRIPT: usize = 0; // 36 B
-const ST_GAMMA_WORD: usize = 40; // 24 B
+/// Fixed offsets inside `StageBuffer[STAGE_STATE_OFF..STAGE_SCRATCH_OFF]` (`2,432 B` persistent state).
+const ST_TRANSCRIPT: usize = 0; // 36 B (padded to 40)
+const ST_GAMMA_WORD: usize = 40;
 const ST_BETA_SV: usize = 64;
 const ST_BETA_SA: usize = 88;
 const ST_BETA_SHI: usize = 112;
 const ST_BETA_PUB: usize = 136;
 const ST_ETA_PUB: usize = 160;
-const ST_ALPHA_RS: usize = 184;
-const ST_GAMMA_BF: usize = 208;
-const ST_SCALE_DATA: usize = 232;
-const ST_R_RB: usize = 256;
-const ST_SEG_VAL: usize = 280;
-const ST_INNER_CLAIM: usize = 304;
-const ST_BF_CLAIM: usize = 328;
-const ST_W_DATA_ACC: usize = 352;
-const ST_RHO_B: usize = 376;
-const ST_R_J: usize = 400; // 6 * 24 = 144 B
-const ST_R_I: usize = 544; // 10 * 24 = 240 B
-const ST_RHO_J: usize = 784; // 6 * 24 = 144 B
-const ST_RHO_W: usize = 928; // 9 * 24 = 216 B
-const ST_TAU_J_PUB: usize = 1144; // 6 * 24 = 144 B
-const ST_TAU_J_SHOUT: usize = 1288; // 6 * 24 = 144 B
-const ST_TAU_K_SHOUT: usize = 1432; // 6 * 24 = 144 B
-const ST_R_GKR_K: usize = 1576; // 6 * 24 = 144 B
-const ST_R_GKR_B: usize = 1720; // 3 * 24 = 72 B
-const ST_R_FOLD: usize = 1792; // 9 * 24 = 216 B -> 2008
-const ST_SHOUT_VREAD: usize = 1792; // reused before ST_R_FOLD (used only in STEP_SHOUT -> STEP_PUB_AND_INNER)
-const ST_SHOUT_ADDR: usize = 1816; // reused before ST_R_FOLD (used only in STEP_SHOUT -> STEP_PUB_AND_INNER)
-const ST_SHOUT_EK: usize = 1840; // reused before ST_R_FOLD (used only in STEP_SHOUT_T -> STEP_SHOUT_GKR)
-// `r_t[0..8]` (192 B) stored in scratch tail `SCR_EQ_RHO_W + 256 * 24` between STEP_SHOUT_T and STEP_SHOUT_GKR!
-const SCR_SHOUT_R_T: usize = SCR_EQ_RHO_W + 256 * EXT3_BYTES; // 21,504..21,696 <= 28,672!
+const ST_ETA_BATCH: usize = 184;
+const ST_ALPHA_RS: usize = 208;
+const ST_GAMMA_BF: usize = 232;
+const ST_SCALE_DATA: usize = 256;
+const ST_R_RB: usize = 280;
+const ST_SEG_VAL: usize = 304;
+const ST_INNER_CLAIM: usize = 328;
+const ST_BF_CLAIM: usize = 352;
+const ST_W_DATA_ACC: usize = 376;
+const ST_RHO_B: usize = 400;
+const ST_R_J: usize = 424; // 6 * 24 = 144 B -> 568
+const ST_R_I: usize = 568; // 10 * 24 = 240 B -> 808
+const ST_R_B: usize = 808; // 3 * 24 = 72 B -> 880
+const ST_RHO_J: usize = 880; // 6 * 24 = 144 B -> 1024
+const ST_RHO_W: usize = 1024; // 11 * 24 = 264 B -> 1288 (rho_w_single[..wv_s] || rho_batch[..log_b])
+const ST_TAU_J_PUB: usize = 1288; // 6 * 24 = 144 B -> 1432
+const ST_TAU_J_SHOUT: usize = 1432; // 6 * 24 = 144 B -> 1576
+const ST_TAU_K_SHOUT: usize = 1576; // 9 * 24 = 216 B -> 1792
+const ST_R_GKR_K: usize = 1792; // 9 * 24 = 216 B -> 2008
+const ST_R_GKR_B: usize = 2008; // 3 * 24 = 72 B -> 2080
+const ST_R_FOLD: usize = 2080; // 11 * 24 = 264 B -> 2344 <= 2432
+const ST_SHOUT_VREAD: usize = 2080; // reused before ST_R_FOLD
+const ST_SHOUT_ADDR: usize = 2104; // reused before ST_R_FOLD
+const ST_SHOUT_EK: usize = 2128; // reused before ST_R_FOLD
+
+const _: () = {
+    assert!(ST_R_FOLD + MAX_TOTAL_FOLDS * EXT3_BYTES <= STAGE_STATE_BYTES);
+};
 
 /// Fixed offsets inside `StageBuffer[STAGE_SCRATCH_OFF..STAGE_PAYLOAD_OFF]` (`28,672 B`).
-/// Layout A (`STEP_OUTER_AND_SHOUT` & `STEP_WPRG_WEIGHTS`):
+/// Layout A (`STEP_OUTER` .. `STEP_INNER_FINAL`):
 const SCR_EQ_R_J: usize = 0; // 64 * 24 = 1,536 B
 const SCR_EQ_RHO_J: usize = 1_536; // 64 * 24 = 1,536 B
 const SCR_EQ_R_I: usize = 3_072; // 512 * 24 = 12,288 B
 const SCR_EQ_RHO_W: usize = 15_360; // 512 * 24 = 12,288 B -> 27,648 <= 28,672
+const SCR_SHOUT_R_T: usize = SCR_EQ_RHO_W + 256 * EXT3_BYTES; // 21,504..21,696 (only during Shout!)
 
-/// Layout B (`STEP_RING_AND_BF_SUMCHECK`, `STEP_TREE0`, `STEP_INNER_TREES`, `STEP_FINAL_CHECK`):
+/// Layout B (`STEP_RING_SWITCH` .. `STEP_FINAL_CHECK`):
 const SCR_ACTIVE_IDX: usize = 0; // 200 * 2 = 400 B
 const SCR_ACTIVE_VAL: usize = 400; // 200 * 24 = 4,800 B -> 5,200
 const SCR_MERKLE_IDX: usize = 5_200; // 200 * 2 = 400 B -> 5,600
 const SCR_MERKLE_HASH: usize = 5_600; // 200 * 32 = 6,400 B -> 12,000
-const SCR_ROOTS: usize = 12_000; // 5 * 32 = 160 B -> 12,160
-const SCR_FINAL_COEFFS: usize = 12_160; // 8 * 24 = 192 B -> 12,352
-const SCR_NEXT_IDX: usize = 12_352; // 200 * 2 = 400 B -> 12,752
-const SCR_NEXT_VAL: usize = 12_752; // 200 * 24 = 4,800 B -> 17,552
-const SCR_S_WORK: usize = 17_552; // 64 * 24 = 1,536 B -> 19,088
-const SCR_FINAL_CODE: usize = 19_088; // 64 * 24 = 1,536 B -> 20,624
-const SCR_FINAL_TMP: usize = 20_624; // 64 * 24 = 1,536 B -> 22,160
-const SCR_DOM_TW: usize = 22_160; // 16 * 16 * 8 = 2,048 B -> 24,208
-const SCR_DOM_SH: usize = 24_208; // 16 * 8 = 128 B -> 24,336 <= 28,672
+const SCR_ROOTS: usize = 12_000; // 6 * 32 = 192 B -> 12,192
+const SCR_FINAL_COEFFS: usize = 12_192; // 8 * 24 = 192 B -> 12,384
+const SCR_NEXT_IDX: usize = 12_384; // 200 * 2 = 400 B -> 12,784
+const SCR_NEXT_VAL: usize = 12_784; // 200 * 24 = 4,800 B -> 17,584
+const SCR_S_WORK: usize = 17_584; // 64 * 24 = 1,536 B -> 19,120
+const SCR_FINAL_CODE: usize = 19_120; // 64 * 24 = 1,536 B -> 20,656
+const SCR_FINAL_TMP: usize = 20_656; // 64 * 24 = 1,536 B -> 22,192
+const SCR_DOM_TW: usize = 22_192; // 16 * 16 * 8 = 2,048 B -> 24,240
+const SCR_DOM_SH: usize = 24_240; // 16 * 8 = 128 B -> 24,368 <= 28,672
 
-/// Fixed proof header (44 bytes):
-/// `magic[4]="SLAB" | version[1]=1 | tier[1]=1 | word_vars[1] | row_vars[1] | num_pub[2] | reserved[2] | root0[32]`
+const _: () = {
+    assert!(SCR_ROOTS + MAX_TREES * 32 <= SCR_FINAL_COEFFS);
+    assert!(SCR_DOM_SH + 16 * 8 <= STAGE_SCRATCH_BYTES);
+};
+
+/// Fixed v2 proof header (44 bytes):
+/// `magic[4]="SLAB" | version[1]=2 | tier[1]=1 | word_vars_single[1] | row_vars_single[1]
+///  | log_b[1] | reserved[1]=0 | pub_io_total_bytes[2] | root0[32]`
+/// followed immediately by `B = 1 << log_b` packed canonical `pub_io` blocks totaling
+/// `pub_io_total_bytes` bytes.
 pub const PROOF_HEADER_BYTES: usize = 44;
 
-/// Zero-copy public I/O view at offset `44 .. 44 + 2 + 10 * num_pub` inside the proof payload.
-pub fn parse_pub_io(proof: &[u8]) -> Option<(usize, &[u8])> {
+/// Parse the batched public I/O section (`B = 1 << log_b` concatenated canonical `pub_io` blocks)
+/// and return `(log_b, pub_blocks_slice)`.
+pub fn parse_batched_pub_io(proof: &[u8]) -> Option<(usize, &[u8])> {
     if proof.len() < PROOF_HEADER_BYTES + 2 {
         return None;
     }
-    let num_pub = rd_u16(proof, PROOF_HEADER_BYTES) as usize;
-    if num_pub > 64 {
+    let log_b = proof[8] as usize;
+    if log_b > MAX_LOG_BATCH || proof[9] != 0 {
         return None;
     }
-    let end = PROOF_HEADER_BYTES.checked_add(2 + 10 * num_pub)?;
+    let total_pub_bytes = rd_u16(proof, 10) as usize;
+    let end = PROOF_HEADER_BYTES.checked_add(total_pub_bytes)?;
     if proof.len() < end {
         return None;
     }
-    Some((num_pub, &proof[PROOF_HEADER_BYTES..end]))
+    Some((log_b, &proof[PROOF_HEADER_BYTES..end]))
 }
 
-/// Validate the proof header and public I/O prefix when freezing a Stage PDA (`OP_FREEZE_STAGE`).
+/// Compute `statements_root = keccak256(B_u16_le || pub_io_digest_0 || ... || pub_io_digest_{B-1})`
+/// while strictly validating every block's length and word indices against `num_words`.
+pub fn compute_statements_root<H: Keccak256Oracle>(
+    h: &H,
+    log_b: usize,
+    pub_blocks: &[u8],
+    num_words: usize,
+) -> Option<Digest> {
+    let batch_count = 1usize << log_b;
+    let mut root_buf = [0u8; 2 + 32 * MAX_BATCH_COUNT];
+    root_buf[0..2].copy_from_slice(&(batch_count as u16).to_le_bytes());
+
+    let mut pos = 0usize;
+    for inst in 0..batch_count {
+        if pos + 2 > pub_blocks.len() {
+            return None;
+        }
+        let num_pub = rd_u16(pub_blocks, pos) as usize;
+        if num_pub > 64 {
+            return None;
+        }
+        let blk_len = 2usize.checked_add(10 * num_pub)?;
+        let blk_end = pos.checked_add(blk_len)?;
+        if blk_end > pub_blocks.len() {
+            return None;
+        }
+        let blk = &pub_blocks[pos..blk_end];
+        for p in 0..num_pub {
+            let w_idx = rd_u16(blk, 2 + 10 * p) as usize;
+            if w_idx >= num_words {
+                return None;
+            }
+        }
+        let d = h.keccak256(blk);
+        root_buf[2 + inst * 32..2 + (inst + 1) * 32].copy_from_slice(&d);
+        pos = blk_end;
+    }
+    if pos != pub_blocks.len() {
+        return None;
+    }
+    Some(h.keccak256(&root_buf[..2 + 32 * batch_count]))
+}
+
+/// Validate the v2 proof header and batched public I/O prefix when freezing a Stage PDA.
 pub fn validate_proof_prefix<H: Keccak256Oracle>(
     h: &H,
     vk: &VkView<'_>,
     expected_tier: u8,
-    expected_pub_digest: &Digest,
+    expected_batch_count: u16,
+    expected_statements_root: &Digest,
     proof: &[u8],
 ) -> Result<(), u32> {
     if proof.len() < PROOF_HEADER_BYTES + 2 || &proof[0..4] != PROOF_MAGIC {
@@ -212,45 +301,53 @@ pub fn validate_proof_prefix<H: Keccak256Oracle>(
     if proof[4] != PROOF_VERSION || proof[5] != expected_tier || expected_tier != TIER_EVERYDAY80 {
         return Err(ERR_PROOF_FORMAT);
     }
-    let word_vars = proof[6] as usize;
-    let row_vars = proof[7] as usize;
-    if word_vars != vk.wprg.word_vars() || row_vars != vk.wprg.row_vars() {
+    let wv_s = proof[6] as usize;
+    let rv_s = proof[7] as usize;
+    if wv_s != vk.wprg.word_vars() || rv_s != vk.wprg.row_vars() {
         return Err(ERR_PROOF_FORMAT);
     }
-    let _params = BaseFoldParams::everyday80(word_vars).ok_or(ERR_PROOF_FORMAT)?;
-    let (num_pub, pub_slice) = parse_pub_io(proof).ok_or(ERR_PROOF_FORMAT)?;
-    if rd_u16(proof, 8) as usize != num_pub || rd_u16(proof, 10) != 0 {
+    let (log_b, pub_blocks) = parse_batched_pub_io(proof).ok_or(ERR_PROOF_FORMAT)?;
+    let batch_count = 1u16 << log_b;
+    if batch_count != expected_batch_count {
         return Err(ERR_PROOF_FORMAT);
     }
-    for p in 0..num_pub {
-        let w_idx = rd_u16(pub_slice, 2 + 10 * p) as usize;
-        if w_idx >= vk.wprg.num_words {
-            return Err(ERR_PROOF_FORMAT);
-        }
-    }
-    if h.keccak256(pub_slice) != *expected_pub_digest {
+    let wv_total = wv_s + log_b;
+    let _params = BaseFoldParams::everyday80(wv_total).ok_or(ERR_PROOF_FORMAT)?;
+    let computed_root =
+        compute_statements_root(h, log_b, pub_blocks, vk.wprg.num_words).ok_or(ERR_PROOF_FORMAT)?;
+    if computed_root != *expected_statements_root {
         return Err(ERR_PUBLIC_IO_MISMATCH);
     }
     Ok(())
 }
 
 /// Fill `eq(r, .)` directly into `scratch[base_off .. base_off + (1 << r.len()) * 24]`
-/// (LSB-first: bit `k` of index binds `r[k]`, zero stack!).
+/// (LSB-first: bit `k` of index binds `r[k]`, zero stack!) using [`PreMulExt3`] for `half >= 4`.
 #[inline(never)]
 fn fill_eq_in_scratch(scratch: &mut [u8], base_off: usize, r: &[Ext3]) {
     wr_ext3(scratch, base_off, Ext3::ONE);
     for (var, &rv) in r.iter().enumerate() {
         let half = 1usize << var;
-        for idx in 0..half {
-            let c = rd_ext3(scratch, base_off + idx * EXT3_BYTES);
-            let hi = c * rv;
-            wr_ext3(scratch, base_off + (idx + half) * EXT3_BYTES, hi);
-            wr_ext3(scratch, base_off + idx * EXT3_BYTES, c ^ hi);
+        if half >= 4 {
+            let pre = PreMulExt3::new(rv);
+            for idx in 0..half {
+                let c = rd_ext3(scratch, base_off + idx * EXT3_BYTES);
+                let hi = pre.mul(c);
+                wr_ext3(scratch, base_off + (idx + half) * EXT3_BYTES, hi);
+                wr_ext3(scratch, base_off + idx * EXT3_BYTES, c ^ hi);
+            }
+        } else {
+            for idx in 0..half {
+                let c = rd_ext3(scratch, base_off + idx * EXT3_BYTES);
+                let hi = c * rv;
+                wr_ext3(scratch, base_off + (idx + half) * EXT3_BYTES, hi);
+                wr_ext3(scratch, base_off + idx * EXT3_BYTES, c ^ hi);
+            }
         }
     }
 }
 
-/// Evaluate `mle_u64(word, eq_64)` reading `eq_64` directly from `scratch[base_off..]` (zero stack!).
+/// Evaluate `mle_u64(word, eq_64)` reading `eq_64` directly from `scratch[base_off..]` (zero stack).
 #[inline]
 fn mle_u64_from_scratch(mut word: u64, scratch: &[u8], base_off: usize) -> Ext3 {
     let mut acc = Ext3::ZERO;
@@ -262,17 +359,65 @@ fn mle_u64_from_scratch(mut word: u64, scratch: &[u8], base_off: usize) -> Ext3 
     acc
 }
 
-/// Compute `shift_bilinear(op)` reading `eq_r_j` and `eq_rho_j` directly from scratch,
-/// with exact closed-form shortcuts for common Lean `WPRG` shifts (`Id`, `Srl(63)`, `Sar(63)`).
+/// 6-bit binary carry-addition DP computing `(S_nc, S_c)` in `<= 18` `Ext3` multiplies (instead of 64!):
+/// * `S_nc = sum_{x + s < 64} eq(a, x + s) * eq(b, x)`
+/// * `S_c  = sum_{x + s >= 64} eq(a, (x + s) % 64) * eq(b, x)`
+#[inline(never)]
+fn dp_shift_add_6(a: &[Ext3; 6], b: &[Ext3; 6], s: u8) -> (Ext3, Ext3) {
+    let mut nc = Ext3::ONE;
+    let mut c = Ext3::ZERO;
+    for k in 0..6 {
+        let ak = a[k];
+        let bk = b[k];
+        let p11 = ak * bk;
+        let p10 = ak ^ p11;
+        let p01 = bk ^ p11;
+        let p_eq = Ext3::ONE ^ ak ^ bk; // p00 ^ p11 = (1 ^ ak ^ bk ^ p11) ^ p11
+        if ((s >> k) & 1) == 0 {
+            if k == 0 {
+                nc = p_eq;
+                c = Ext3::ZERO;
+            } else {
+                let n_nc = (nc * p_eq) ^ (c * p10);
+                let n_c = c * p01;
+                nc = n_nc;
+                c = n_c;
+            }
+        } else if k == 0 {
+            nc = p10;
+            c = p01;
+        } else {
+            let n_nc = nc * p10;
+            let n_c = (nc * p01) ^ (c * p_eq);
+            nc = n_nc;
+            c = n_c;
+        }
+    }
+    (nc, c)
+}
+
+/// Compute `shift_bilinear(op)` using `O(6)` carry-DP for `Sll`/`Srl`/`Rotr64` (~15 muls instead
+/// of 64!) and exact closed-form shortcuts for `Id`, `Srl(63)`, `Sar(63)`.
 fn shift_bilinear_scratch(op: LeanShiftOp, r_j: &[Ext3; 6], rho_j: &[Ext3; 6], scratch: &[u8]) -> Ext3 {
     match op {
         LeanShiftOp::Id => eq_eval(r_j, rho_j),
+        LeanShiftOp::Sll(0) | LeanShiftOp::Srl(0) | LeanShiftOp::Sar(0) => eq_eval(r_j, rho_j),
+        LeanShiftOp::Sll(s) if s >= 64 => Ext3::ZERO,
+        LeanShiftOp::Srl(s) if s >= 64 => Ext3::ZERO,
         LeanShiftOp::Srl(63) => {
             rd_ext3(scratch, SCR_EQ_R_J) * rd_ext3(scratch, SCR_EQ_RHO_J + 63 * EXT3_BYTES)
         }
-        LeanShiftOp::Sar(63) => {
-            // `sum_{dst=0..63} eq_r_j[dst] == 1` in characteristic 2, so `1 * eq_rho_j[63]`.
-            rd_ext3(scratch, SCR_EQ_RHO_J + 63 * EXT3_BYTES)
+        LeanShiftOp::Sar(63) => rd_ext3(scratch, SCR_EQ_RHO_J + 63 * EXT3_BYTES),
+        LeanShiftOp::Sll(s) => dp_shift_add_6(r_j, rho_j, s).0,
+        LeanShiftOp::Srl(s) => dp_shift_add_6(rho_j, r_j, s).0,
+        LeanShiftOp::Rotr64(s) => {
+            let s = s & 63;
+            if s == 0 {
+                eq_eval(r_j, rho_j)
+            } else {
+                let (nc, c) = dp_shift_add_6(rho_j, r_j, s);
+                nc ^ c
+            }
         }
         _ => {
             let mut acc = Ext3::ZERO;
@@ -288,7 +433,7 @@ fn shift_bilinear_scratch(op: LeanShiftOp, r_j: &[Ext3; 6], rho_j: &[Ext3; 6], s
     }
 }
 
-/// Tiny 12-entry memoization cache (~312 B on stack!) for `shift_bilinear_scratch`.
+/// Compact 12-entry memoization cache (~312 B on stack) for `shift_bilinear_scratch`.
 struct SmallShiftCache {
     keys: [u16; 12],
     vals: [Ext3; 12],
@@ -318,7 +463,7 @@ impl SmallShiftCache {
     }
 }
 
-/// Build the disjoint coset domain `X^d + U^(0)` directly into `scratch[SCR_DOM_TW/SCR_DOM_SH]`
+/// Build the disjoint coset domain `e_d + span(e_0, ..., e_{d-1})` directly into scratch
 /// using only 256 B of stack (`[GF2_64; 16]`).
 #[inline(never)]
 fn store_disjoint_dom_in_scratch(scratch: &mut [u8], d: usize, steps: usize) {
@@ -362,30 +507,84 @@ fn dom_twiddle_scratch(scratch: &[u8], step: usize, mut j: usize) -> GF2_64 {
     GF2_64(acc)
 }
 
-/// Evaluate `iters` Frobenius steps of Galois–Vandermonde Ring-Switching LHS directly inside
-/// `scratch[SCR_S_WORK..]` (zero stack array!), returning `(updated_acc, updated_alpha_pow)`.
+/// Evaluate ALL 64 Frobenius steps of Wiedemann-tower Galois–Vandermonde Ring-Switching LHS
+/// in ONLY 16 outer iterations using the exact `T_4 = GF(2^16)` Frobenius decomposition
+/// `i = r + 16 * q` (`r in 0..16`, `q in 0..4`):
+/// * Since `beta_{u_lo} in T_4` is fixed by `x -> x^(2^16)`, folding the inner 4 tower layers
+///   (`64 -> 4`) happens only **16 times** (instead of 64) and `s_work[0..64]` is squared only
+///   **15 times** (`960` `Ext3::square` instead of `4,032` — **4.2x fewer!**).
+/// * The 4 high-limb combinations `q = 0, 1, 2, 3` come from 4-element `frob16` / `frob32` maps!
 #[inline(never)]
-fn ring_switch_lhs_chunk_in_scratch(
-    scratch: &mut [u8],
-    alpha: Ext3,
-    mut acc: Ext3,
-    mut alpha_pow: Ext3,
-    iters: usize,
-) -> (Ext3, Ext3) {
-    for _ in 0..iters {
-        let mut inner = rd_ext3(scratch, SCR_S_WORK + 63 * EXT3_BYTES);
-        for u in (0..63).rev() {
-            inner = inner.mul_x() ^ rd_ext3(scratch, SCR_S_WORK + u * EXT3_BYTES);
+fn ring_switch_lhs_d4_in_scratch(scratch: &mut [u8], alpha: Ext3) -> Ext3 {
+    let pre_alpha = PreMulExt3::new(alpha);
+    let mut t = [Ext3::ZERO; 32];
+    let mut acc0 = Ext3::ZERO;
+    let mut acc1 = Ext3::ZERO;
+    let mut acc2 = Ext3::ZERO;
+    let mut acc3 = Ext3::ZERO;
+    let mut ap = Ext3::ONE;
+
+    #[inline(always)]
+    fn fold_top4(a: [Ext3; 4]) -> Ext3 {
+        (a[0] ^ a[1].mul_x4()) ^ (a[2] ^ a[3].mul_x4()).mul_x5()
+    }
+
+    for r in 0..16 {
+        // Fold inner 4 tower layers (`T_0..T_4`: `64 -> 32 -> 16 -> 8 -> 4`).
+        for k in 0..32 {
+            let s0 = rd_ext3(scratch, SCR_S_WORK + (2 * k) * EXT3_BYTES);
+            let s1 = rd_ext3(scratch, SCR_S_WORK + (2 * k + 1) * EXT3_BYTES);
+            t[k] = s0 ^ s1.mul_x0();
         }
-        acc ^= alpha_pow * inner;
-        alpha_pow *= alpha;
-        for u in 0..64 {
-            let off = SCR_S_WORK + u * EXT3_BYTES;
-            let sq = rd_ext3(scratch, off).square();
-            wr_ext3(scratch, off, sq);
+        for k in 0..16 {
+            t[k] = t[2 * k] ^ t[2 * k + 1].mul_x1();
+        }
+        for k in 0..8 {
+            t[k] = t[2 * k] ^ t[2 * k + 1].mul_x2();
+        }
+        let a0 = [
+            t[0] ^ t[1].mul_x3(),
+            t[2] ^ t[3].mul_x3(),
+            t[4] ^ t[5].mul_x3(),
+            t[6] ^ t[7].mul_x3(),
+        ];
+        let a1 = [a0[0].frob16(), a0[1].frob16(), a0[2].frob16(), a0[3].frob16()];
+        let a2 = [a0[0].frob32(), a0[1].frob32(), a0[2].frob32(), a0[3].frob32()];
+        let a3 = [a1[0].frob32(), a1[1].frob32(), a1[2].frob32(), a1[3].frob32()];
+
+        let i0 = fold_top4(a0);
+        let i1 = fold_top4(a1);
+        let i2 = fold_top4(a2);
+        let i3 = fold_top4(a3);
+
+        if r == 0 {
+            acc0 ^= i0;
+            acc1 ^= i1;
+            acc2 ^= i2;
+            acc3 ^= i3;
+        } else {
+            let pre_ap = PreMulExt3::new(ap);
+            acc0 ^= pre_ap.mul(i0);
+            acc1 ^= pre_ap.mul(i1);
+            acc2 ^= pre_ap.mul(i2);
+            acc3 ^= pre_ap.mul(i3);
+        }
+
+        if r + 1 < 16 {
+            ap = pre_alpha.mul(ap);
+            for u in 0..64 {
+                let off = SCR_S_WORK + u * EXT3_BYTES;
+                let sq = rd_ext3(scratch, off).square();
+                wr_ext3(scratch, off, sq);
+            }
         }
     }
-    (acc, alpha_pow)
+
+    // `ap` is now `alpha^15`, so `alpha^16 = pre_alpha.mul(ap)`!
+    let a16 = pre_alpha.mul(ap);
+    let a32 = a16 * a16;
+    let a48 = a32 * a16;
+    acc0 ^ (a16 * acc1) ^ (a32 * acc2) ^ (a48 * acc3)
 }
 
 fn read_proof_ext3(proof: &[u8], cursor: &mut usize) -> Result<Ext3, u32> {
@@ -409,7 +608,17 @@ fn read_proof_u64(proof: &[u8], cursor: &mut usize) -> Result<u64, u32> {
     Ok(u64::from_le_bytes(slice.try_into().unwrap()))
 }
 
-/// Advance the deterministic verifier cursor inside `stage` by ONE atomic sub-step (`<= 1.4M CU`).
+#[inline(always)]
+fn stage_log_b(stage: &[u8]) -> Result<usize, u32> {
+    let bc = rd_u16(stage, STAGE_BATCH_COUNT) as usize;
+    if bc == 0 || !bc.is_power_of_two() || bc > MAX_BATCH_COUNT {
+        return Err(ERR_PROOF_FORMAT);
+    }
+    Ok(bc.trailing_zeros() as usize)
+}
+
+/// Advance the deterministic verifier cursor inside `stage` by ONE atomic sub-step.
+/// Multiple sub-steps can be packed into a single `OP_VERIFY_CRANK` transaction (`max_steps`).
 pub fn verify_crank_step<H: Keccak256Oracle>(
     h: &H,
     vk: &VkView<'_>,
@@ -455,12 +664,8 @@ pub fn verify_crank_step<H: Keccak256Oracle>(
             crank_inner_final(vk, stage, proof_len)?;
             Ok(false)
         }
-        STEP_RING_SWITCH_0 => {
-            crank_ring_switch_0(h, vk, stage, proof_len)?;
-            Ok(false)
-        }
-        STEP_RING_SWITCH_1 => {
-            crank_ring_switch_1(stage, proof_len)?;
+        STEP_RING_SWITCH => {
+            crank_ring_switch(h, vk, stage, proof_len)?;
             Ok(false)
         }
         STEP_BF_SUMCHECK => {
@@ -513,32 +718,38 @@ fn crank_outer<H: Keccak256Oracle>(
     proof_len: usize,
 ) -> Result<(), u32> {
     let vk_digest: Digest = stage[STAGE_VK_DIGEST..STAGE_VK_DIGEST + 32].try_into().unwrap();
-    let pub_digest: Digest = stage[STAGE_PUB_DIGEST..STAGE_PUB_DIGEST + 32].try_into().unwrap();
+    let statements_root: Digest = stage[STAGE_STATEMENTS_ROOT..STAGE_STATEMENTS_ROOT + 32].try_into().unwrap();
     let tier = stage[STAGE_TIER];
+    let batch_count = rd_u16(stage, STAGE_BATCH_COUNT);
+    let log_b = stage_log_b(stage)?;
     let (header, state_buf, scratch, proof) = split_stage(stage, proof_len);
-    validate_proof_prefix(h, vk, tier, &pub_digest, proof)?;
+    validate_proof_prefix(h, vk, tier, batch_count, &statements_root, proof)?;
 
-    let wv = vk.wprg.word_vars();
-    let rv = vk.wprg.row_vars();
-    let params = BaseFoldParams::everyday80(wv).ok_or(ERR_PROOF_FORMAT)?;
+    let wv_s = vk.wprg.word_vars();
+    let rv_s = vk.wprg.row_vars();
+    let wv_total = wv_s + log_b;
+    let params = BaseFoldParams::everyday80(wv_total).ok_or(ERR_PROOF_FORMAT)?;
     let root0: Digest = proof[12..44].try_into().unwrap();
-    let (_, pub_slice) = parse_pub_io(proof).ok_or(ERR_PROOF_FORMAT)?;
-    let mut cur = PROOF_HEADER_BYTES + pub_slice.len();
+    let (_, pub_blocks) = parse_batched_pub_io(proof).ok_or(ERR_PROOF_FORMAT)?;
+    let mut cur = PROOF_HEADER_BYTES + pub_blocks.len();
 
     let mut t = KeccakTranscript::new(h, b"solana-keccak-slab");
     t.absorb_digest(h, TAG_VK, &vk_digest);
-    t.absorb_digest(h, TAG_PUB_IO, &pub_digest);
+    t.absorb_digest(h, TAG_PUB_IO, &statements_root);
+    t.absorb_u64(h, TAG_BATCH, batch_count as u64);
     t.absorb(h, TAG_PARAMS, &params.descriptor());
     t.absorb_digest(h, TAG_ROOT0, &root0);
 
-    // 1. WPRG Outer Zerocheck (`6 + rv + 1` degree-3 rounds).
+    // 1. WPRG Outer Zerocheck (`6 + rv_s + log_b + 1` degree-3 rounds).
     let mut tau_j = [Ext3::ZERO; 6];
     let mut tau_i = [Ext3::ZERO; MAX_ROW_VARS];
+    let mut tau_b = [Ext3::ZERO; MAX_LOG_BATCH];
     t.fill_challenges(h, &mut tau_j);
-    t.fill_challenges(h, &mut tau_i[..rv]);
+    t.fill_challenges(h, &mut tau_i[..rv_s]);
+    t.fill_challenges(h, &mut tau_b[..log_b]);
 
-    let outer_vars = 6 + rv + 1;
-    let mut r_outer = [Ext3::ZERO; 6 + MAX_ROW_VARS + 1];
+    let outer_vars = 6 + rv_s + log_b + 1;
+    let mut r_outer = [Ext3::ZERO; 6 + MAX_ROW_VARS_TOTAL + 1];
     let mut outer_claim = Ext3::ZERO;
     for r_slot in r_outer.iter_mut().take(outer_vars) {
         let g0 = read_proof_ext3(proof, &mut cur)?;
@@ -557,26 +768,31 @@ fn crank_outer<H: Keccak256Oracle>(
     let gamma_word = t.challenge_ext3(h);
 
     let r_j: [Ext3; 6] = r_outer[0..6].try_into().unwrap();
-    let r_i = &r_outer[6..6 + rv];
-    let r_rb = r_outer[6 + rv];
+    let r_i = &r_outer[6..6 + rv_s];
+    let r_b = &r_outer[6 + rv_s..6 + rv_s + log_b];
+    let r_rb = r_outer[6 + rv_s + log_b];
     if r_rb.is_zero() || r_rb == Ext3::ONE {
         return Err(ERR_OUTER_SUMCHECK);
     }
     let scale_data = Ext3::ONE ^ r_rb;
-    let i_dot = prefix_eq_dot(&tau_i[..rv], r_i, vk.wprg.num_and_rows);
-    let e_eval = scale_data * eq_eval(&tau_j, &r_j) * i_dot;
+    let i_dot = prefix_eq_dot(&tau_i[..rv_s], r_i, vk.wprg.num_and_rows);
+    let b_dot = eq_eval(&tau_b[..log_b], r_b);
+    let e_eval = scale_data * eq_eval(&tau_j, &r_j) * i_dot * b_dot;
     if outer_claim != e_eval * ((va * vb) ^ vc) {
         return Err(ERR_OUTER_SUMCHECK);
     }
 
-    // 2. Populate `eq_r_j` & `eq_r_i` directly in scratch and compute `const_sum`.
-    if (1usize << rv) > 512 {
+    // 2. Populate `eq_r_j` & `eq_r_i` directly in scratch and compute `const_sum`
+    //    (identical across all `B` instances since `sum_{inst} eq(r_b, inst) == 1` in char 2!).
+    if (1usize << rv_s) > 512 {
         return Err(ERR_PROOF_FORMAT);
     }
     fill_eq_in_scratch(scratch, SCR_EQ_R_J, &r_j);
     fill_eq_in_scratch(scratch, SCR_EQ_R_I, r_i);
 
     let g2 = gamma_word * gamma_word;
+    let pre_gamma = PreMulExt3::new(gamma_word);
+    let pre_g2 = PreMulExt3::new(g2);
     let mut const_sum = Ext3::ZERO;
     for i in 0..vk.wprg.num_and_rows {
         let ca = vk.wprg.row_const(i, 0);
@@ -585,32 +801,36 @@ fn crank_outer<H: Keccak256Oracle>(
         if (ca | cb | cc) == 0 {
             continue;
         }
-        let ei = scale_data * rd_ext3(scratch, SCR_EQ_R_I + i * EXT3_BYTES);
+        let ei = rd_ext3(scratch, SCR_EQ_R_I + i * EXT3_BYTES);
         let mut row_acc = Ext3::ZERO;
         if ca != 0 {
             row_acc ^= mle_u64_from_scratch(ca, scratch, SCR_EQ_R_J);
         }
         if cb != 0 {
-            row_acc ^= gamma_word * mle_u64_from_scratch(cb, scratch, SCR_EQ_R_J);
+            row_acc ^= pre_gamma.mul(mle_u64_from_scratch(cb, scratch, SCR_EQ_R_J));
         }
         if cc != 0 {
-            row_acc ^= g2 * mle_u64_from_scratch(cc, scratch, SCR_EQ_R_J);
+            row_acc ^= pre_g2.mul(mle_u64_from_scratch(cc, scratch, SCR_EQ_R_J));
         }
         const_sum ^= ei * row_acc;
     }
-    let word_target = va ^ (gamma_word * vb) ^ (g2 * vc) ^ const_sum;
+    const_sum *= scale_data;
+    let word_target = va ^ pre_gamma.mul(vb) ^ pre_g2.mul(vc) ^ const_sum;
 
     state_buf[ST_TRANSCRIPT..ST_TRANSCRIPT + 36].copy_from_slice(&t.to_bytes());
     wr_ext3(state_buf, ST_GAMMA_WORD, gamma_word);
     wr_ext3(state_buf, ST_SCALE_DATA, scale_data);
     wr_ext3(state_buf, ST_R_RB, r_rb);
-    // Stash `word_target` in `ST_W_DATA_ACC` until `STEP_SHOUT_AND_INNER` consumes it.
+    // Stash `word_target` in `ST_W_DATA_ACC` until `STEP_PUB_AND_INNER` consumes it.
     wr_ext3(state_buf, ST_W_DATA_ACC, word_target);
     for k in 0..6 {
         wr_ext3(state_buf, ST_R_J + k * EXT3_BYTES, r_j[k]);
     }
-    for k in 0..rv {
+    for k in 0..rv_s {
         wr_ext3(state_buf, ST_R_I + k * EXT3_BYTES, r_i[k]);
+    }
+    for k in 0..log_b {
+        wr_ext3(state_buf, ST_R_B + k * EXT3_BYTES, r_b[k]);
     }
     wr_u32(header, STAGE_PROOF_CURSOR, cur as u32);
     header[STAGE_CRANK_STEP] = if vk.shout.enabled() { STEP_SHOUT_T } else { STEP_PUB_AND_INNER };
@@ -624,17 +844,18 @@ fn crank_shout_t<H: Keccak256Oracle>(
     stage: &mut [u8],
     proof_len: usize,
 ) -> Result<(), u32> {
+    let log_b = stage_log_b(stage)?;
     let mut cur = rd_u32(stage, STAGE_PROOF_CURSOR) as usize;
     let (header, state_buf, scratch, proof) = split_stage(stage, proof_len);
     let mut t = KeccakTranscript::from_bytes(
         state_buf[ST_TRANSCRIPT..ST_TRANSCRIPT + 36].try_into().unwrap(),
     );
 
-    let rvars = vk.shout.read_vars();
+    let rvars_total = vk.shout.read_vars() + log_b;
     let log_t = vk.shout.log_table;
-    let mut tau_k_shout = [Ext3::ZERO; 6];
+    let mut tau_k_shout = [Ext3::ZERO; MAX_SHOUT_RVARS_TOTAL];
     let mut tau_j_shout = [Ext3::ZERO; 6];
-    t.fill_challenges(h, &mut tau_k_shout[..rvars]);
+    t.fill_challenges(h, &mut tau_k_shout[..rvars_total]);
     t.fill_challenges(h, &mut tau_j_shout);
 
     let shout_v_read = read_proof_ext3(proof, &mut cur)?;
@@ -653,37 +874,11 @@ fn crank_shout_t<H: Keccak256Oracle>(
     let ek_val = read_proof_ext3(proof, &mut cur)?;
     t.absorb_ext3(h, TAG_SHOUT_EK, &[ek_val]);
 
-    // Single-pass bit-transposed `T~(r_t, tau_j_shout)`: reads each table entry & `eq_t` ONCE
-    // into `scratch[BIT_ACC_OFF..]` (64 Ext3 accumulators), then does at most 64 Ext3 multiplies!
+    // Single-pass bit-transposed `T~(r_t, tau_j_shout)` using stack-resident `[Ext3; 64]`
+    // accumulators (zero bounds checks on inner bit loop -> saves ~155k CU on dense S-box tables!).
     fill_eq_in_scratch(scratch, SCR_EQ_RHO_J, &tau_j_shout);
     fill_eq_in_scratch(scratch, SCR_EQ_RHO_W, &r_t[..log_t]);
-    const BIT_ACC_OFF: usize = SCR_SHOUT_R_T + 8 * EXT3_BYTES; // 21,696..23,232 <= 28,672!
-    for j in 0..64 {
-        wr_ext3(scratch, BIT_ACC_OFF + j * EXT3_BYTES, Ext3::ZERO);
-    }
-    let table_len = vk.shout.table_len();
-    let mut or_mask = 0u64;
-    for tidx in 0..table_len {
-        let entry = vk.shout.table_entry(tidx);
-        if entry == 0 {
-            continue;
-        }
-        or_mask |= entry;
-        let et = rd_ext3(scratch, SCR_EQ_RHO_W + tidx * EXT3_BYTES);
-        let mut x = entry;
-        while x != 0 {
-            let j = x.trailing_zeros() as usize;
-            x &= x - 1;
-            xor_ext3_at(scratch, BIT_ACC_OFF + j * EXT3_BYTES, et);
-        }
-    }
-    let mut t_mle = Ext3::ZERO;
-    while or_mask != 0 {
-        let j = or_mask.trailing_zeros() as usize;
-        or_mask &= or_mask - 1;
-        let sum_t = rd_ext3(scratch, BIT_ACC_OFF + j * EXT3_BYTES);
-        t_mle ^= rd_ext3(scratch, SCR_EQ_RHO_J + j * EXT3_BYTES) * sum_t;
-    }
+    let t_mle = eval_shout_table_mle_from_scratch(vk, scratch);
     if t_claim != t_mle * ek_val {
         return Err(ERR_SHOUT_SUMCHECK);
     }
@@ -696,6 +891,8 @@ fn crank_shout_t<H: Keccak256Oracle>(
     wr_ext3(state_buf, ST_SHOUT_EK, ek_val);
     for k in 0..6 {
         wr_ext3(state_buf, ST_TAU_J_SHOUT + k * EXT3_BYTES, tau_j_shout[k]);
+    }
+    for k in 0..rvars_total {
         wr_ext3(state_buf, ST_TAU_K_SHOUT + k * EXT3_BYTES, tau_k_shout[k]);
     }
     wr_u32(header, STAGE_PROOF_CURSOR, cur as u32);
@@ -710,25 +907,26 @@ fn crank_shout_gkr<H: Keccak256Oracle>(
     stage: &mut [u8],
     proof_len: usize,
 ) -> Result<(), u32> {
+    let log_b = stage_log_b(stage)?;
     let mut cur = rd_u32(stage, STAGE_PROOF_CURSOR) as usize;
     let (header, state_buf, scratch, proof) = split_stage(stage, proof_len);
     let mut t = KeccakTranscript::from_bytes(
         state_buf[ST_TRANSCRIPT..ST_TRANSCRIPT + 36].try_into().unwrap(),
     );
 
-    let rvars = vk.shout.read_vars();
+    let rvars_total = vk.shout.read_vars() + log_b;
     let log_t = vk.shout.log_table;
     let depth = vk.shout.gkr_depth();
     let ek_val = rd_ext3(state_buf, ST_SHOUT_EK);
 
-    let mut cur_z = [Ext3::ZERO; 9];
-    for k in 0..rvars {
+    let mut cur_z = [Ext3::ZERO; MAX_SHOUT_RVARS_TOTAL + 3];
+    for k in 0..rvars_total {
         cur_z[k] = rd_ext3(state_buf, ST_TAU_K_SHOUT + k * EXT3_BYTES);
     }
-    let mut cur_z_len = rvars;
+    let mut cur_z_len = rvars_total;
     let mut cur_claim = ek_val;
     for _layer in 0..depth {
-        let mut r_layer = [Ext3::ZERO; 9];
+        let mut r_layer = [Ext3::ZERO; MAX_SHOUT_RVARS_TOTAL + 3];
         let mut sc = cur_claim;
         for slot in r_layer.iter_mut().take(cur_z_len) {
             let g0 = read_proof_ext3(proof, &mut cur)?;
@@ -766,7 +964,7 @@ fn crank_shout_gkr<H: Keccak256Oracle>(
     for k in 0..depth {
         wr_ext3(state_buf, ST_R_GKR_B + k * EXT3_BYTES, cur_z[k]);
     }
-    for k in 0..rvars {
+    for k in 0..rvars_total {
         wr_ext3(state_buf, ST_R_GKR_K + k * EXT3_BYTES, cur_z[depth + k]);
     }
     wr_u32(header, STAGE_PROOF_CURSOR, cur as u32);
@@ -781,10 +979,13 @@ fn crank_pub_and_inner<H: Keccak256Oracle>(
     stage: &mut [u8],
     proof_len: usize,
 ) -> Result<(), u32> {
-    let wv = vk.wprg.word_vars();
+    let wv_s = vk.wprg.word_vars();
+    let log_b = stage_log_b(stage)?;
+    let batch_count = 1usize << log_b;
+    let wv_total = wv_s + log_b;
     let mut cur = rd_u32(stage, STAGE_PROOF_CURSOR) as usize;
     let (header, state_buf, scratch, proof) = split_stage(stage, proof_len);
-    let (num_pub, pub_slice) = parse_pub_io(proof).ok_or(ERR_PROOF_FORMAT)?;
+    let (_, pub_blocks) = parse_batched_pub_io(proof).ok_or(ERR_PROOF_FORMAT)?;
     let mut t = KeccakTranscript::from_bytes(
         state_buf[ST_TRANSCRIPT..ST_TRANSCRIPT + 36].try_into().unwrap(),
     );
@@ -792,22 +993,36 @@ fn crank_pub_and_inner<H: Keccak256Oracle>(
     let shout_v_read = if vk.shout.enabled() { rd_ext3(state_buf, ST_SHOUT_VREAD) } else { Ext3::ZERO };
     let shout_addr_target = if vk.shout.enabled() { rd_ext3(state_buf, ST_SHOUT_ADDR) } else { Ext3::ZERO };
 
-    // Public I/O target using scratch slot `SCR_EQ_RHO_J`.
+    // Batched Public I/O target across `B = 2^{log_b}` instances using scratch slot `SCR_EQ_RHO_J`.
     let mut tau_j_pub = [Ext3::ZERO; 6];
     t.fill_challenges(h, &mut tau_j_pub);
     let eta_pub = t.challenge_ext3(h);
+    let eta_batch = t.challenge_ext3(h);
     fill_eq_in_scratch(scratch, SCR_EQ_RHO_J, &tau_j_pub);
+
+    let pre_eta_pub = PreMulExt3::new(eta_pub);
+    let pre_eta_batch = PreMulExt3::new(eta_batch);
     let mut pub_target = Ext3::ZERO;
-    let mut eta_pow = Ext3::ONE;
-    for p in 0..num_pub {
-        let val = rd_u64(pub_slice, 2 + 10 * p + 2);
-        if val != 0 {
-            pub_target ^= eta_pow * mle_u64_from_scratch(val, scratch, SCR_EQ_RHO_J);
+    let mut eta_b_pow = Ext3::ONE;
+    let mut pos = 0usize;
+    for _inst in 0..batch_count {
+        let num_pub = rd_u16(pub_blocks, pos) as usize;
+        let blk = &pub_blocks[pos..pos + 2 + 10 * num_pub];
+        let mut inst_acc = Ext3::ZERO;
+        let mut eta_p_pow = Ext3::ONE;
+        for p in 0..num_pub {
+            let val = rd_u64(blk, 2 + 10 * p + 2);
+            if val != 0 {
+                inst_acc ^= eta_p_pow * mle_u64_from_scratch(val, scratch, SCR_EQ_RHO_J);
+            }
+            eta_p_pow = pre_eta_pub.mul(eta_p_pow);
         }
-        eta_pow *= eta_pub;
+        pub_target ^= eta_b_pow * inst_acc;
+        eta_b_pow = pre_eta_batch.mul(eta_b_pow);
+        pos += 2 + 10 * num_pub;
     }
 
-    // Unified Inner Sumcheck (`6 + wv + 1` degree-2 rounds on `M`).
+    // Unified Inner Sumcheck (`6 + wv_total + 1` degree-2 rounds on `M`).
     let beta_sv = t.challenge_ext3(h);
     let beta_sa = t.challenge_ext3(h);
     let beta_shi = t.challenge_ext3(h);
@@ -818,8 +1033,8 @@ fn crank_pub_and_inner<H: Keccak256Oracle>(
         inner_claim ^= (beta_sv * shout_v_read) ^ (beta_sa * shout_addr_target);
     }
 
-    let inner_vars = 6 + wv + 1;
-    let mut rho = [Ext3::ZERO; 6 + MAX_WORD_VARS + 1];
+    let inner_vars = 6 + wv_total + 1;
+    let mut rho = [Ext3::ZERO; 6 + MAX_WORD_VARS_TOTAL + 1];
     for slot in rho.iter_mut().take(inner_vars) {
         let c0 = read_proof_ext3(proof, &mut cur)?;
         let c2 = read_proof_ext3(proof, &mut cur)?;
@@ -830,15 +1045,14 @@ fn crank_pub_and_inner<H: Keccak256Oracle>(
     }
     let seg_val = read_proof_ext3(proof, &mut cur)?;
     t.absorb_ext3(h, TAG_SEG_VAL, &[seg_val]);
-    let rho_b = rho[6 + wv];
+    let rho_b = rho[6 + wv_total];
     if rho_b.is_zero() || rho_b == Ext3::ONE {
         return Err(ERR_INNER_SUMCHECK);
     }
 
-    // Precompute `eq_rho_j` and `eq_rho_w` into scratch right here so `STEP_WPRG_WEIGHTS` starts
-    // with full 1.4M CU headroom for WPRG row evaluation!
+    // Precompute `eq_rho_j` (`64`) and `eq_rho_w` (`1 << wv_s <= 512`, rank-1 collapsed across `B`!).
     fill_eq_in_scratch(scratch, SCR_EQ_RHO_J, &rho[0..6]);
-    fill_eq_in_scratch(scratch, SCR_EQ_RHO_W, &rho[6..6 + wv]);
+    fill_eq_in_scratch(scratch, SCR_EQ_RHO_W, &rho[6..6 + wv_s]);
 
     state_buf[ST_TRANSCRIPT..ST_TRANSCRIPT + 36].copy_from_slice(&t.to_bytes());
     wr_ext3(state_buf, ST_BETA_SV, beta_sv);
@@ -846,6 +1060,7 @@ fn crank_pub_and_inner<H: Keccak256Oracle>(
     wr_ext3(state_buf, ST_BETA_SHI, beta_shi);
     wr_ext3(state_buf, ST_BETA_PUB, beta_pub);
     wr_ext3(state_buf, ST_ETA_PUB, eta_pub);
+    wr_ext3(state_buf, ST_ETA_BATCH, eta_batch);
     wr_ext3(state_buf, ST_SEG_VAL, seg_val);
     wr_ext3(state_buf, ST_INNER_CLAIM, inner_claim);
     wr_ext3(state_buf, ST_W_DATA_ACC, Ext3::ZERO);
@@ -854,7 +1069,7 @@ fn crank_pub_and_inner<H: Keccak256Oracle>(
         wr_ext3(state_buf, ST_RHO_J + k * EXT3_BYTES, rho[k]);
         wr_ext3(state_buf, ST_TAU_J_PUB + k * EXT3_BYTES, tau_j_pub[k]);
     }
-    for k in 0..wv {
+    for k in 0..wv_total {
         wr_ext3(state_buf, ST_RHO_W + k * EXT3_BYTES, rho[6 + k]);
     }
     wr_u32(header, STAGE_PROOF_CURSOR, cur as u32);
@@ -870,7 +1085,6 @@ fn crank_wprg_weights(
     proof_len: usize,
     row_chunk: usize,
 ) -> Result<(), u32> {
-    let wv = vk.wprg.word_vars();
     let row_cursor = rd_u32(stage, STAGE_ROW_CURSOR) as usize;
     let (header, state_buf, scratch, _proof) = split_stage(stage, proof_len);
 
@@ -878,89 +1092,88 @@ fn crank_wprg_weights(
     let scale_data = rd_ext3(state_buf, ST_SCALE_DATA);
     let mut r_j = [Ext3::ZERO; 6];
     let mut rho_j = [Ext3::ZERO; 6];
-    let mut rho_w = [Ext3::ZERO; MAX_WORD_VARS];
     for k in 0..6 {
         r_j[k] = rd_ext3(state_buf, ST_R_J + k * EXT3_BYTES);
         rho_j[k] = rd_ext3(state_buf, ST_RHO_J + k * EXT3_BYTES);
     }
-    for k in 0..wv {
-        rho_w[k] = rd_ext3(state_buf, ST_RHO_W + k * EXT3_BYTES);
-    }
 
-    // `eq_rho_j` and `eq_rho_w` were already populated in scratch by `STEP_PUB_AND_INNER`!
     // Outer-factored `(side, op)` buckets eliminate ALL per-row `gamma` and `shift_bilinear` muls:
-    // only 1 `Ext3` mul per non-empty `(row, side, op)` pair across the entire chunk!
+    // only 1 `Ext3` mul per non-empty `(row, side, op)` pair across the entire chunk (independent of `B`!).
     let row_end = (row_cursor + row_chunk).min(vk.wprg.num_and_rows);
     let mut cache = SmallShiftCache::new();
     let g2 = gamma_word * gamma_word;
     let side_coeffs = [Ext3::ONE, gamma_word, g2];
     let mut chunk_acc = Ext3::ZERO;
 
-    let mut b_keys = [0u16; 12]; // key = `(side << 14) | op.pack_u16()` (unique for side 0..3, tag 0..8, arg 0..256)
+    let mut b_keys = [0u16; 12];
     let mut b_vals = [Ext3::ZERO; 12];
     let mut b_len = 0usize;
 
     for i in row_cursor..row_end {
         let ei = rd_ext3(scratch, SCR_EQ_R_I + i * EXT3_BYTES);
+        // Collect all distinct `(side, op)` XOR sums for row `i` first so when a row has >= 3
+        // `(side, op)` pairs (typical on Lean `Add64Eq`/`Borrow64Eq`), we pre-log `ei` ONCE!
+        let mut r_keys = [0u16; 12];
+        let mut r_xors = [Ext3::ZERO; 12];
+        let mut r_len = 0usize;
         for side in 0..3 {
             let (lo, hi) = vk.wprg.row_term_range(i, side);
             if lo == hi {
                 continue;
             }
-            let mut side_ops = [0u16; 8];
-            let mut side_xors = [Ext3::ZERO; 8];
-            let mut side_op_len = 0usize;
             for idx in lo..hi {
                 let (w, op) = vk.wprg.term(idx);
                 let eq_w = rd_ext3(scratch, SCR_EQ_RHO_W + w * EXT3_BYTES);
-                let key = op.pack_u16();
+                let bucket_key = ((side as u16) << 4) | op.pack_u16();
                 let mut found = false;
-                for k in 0..side_op_len {
-                    if side_ops[k] == key {
-                        side_xors[k] ^= eq_w;
+                for k in 0..r_len {
+                    if r_keys[k] == bucket_key {
+                        r_xors[k] ^= eq_w;
                         found = true;
                         break;
                     }
                 }
                 if !found {
-                    if side_op_len < 8 {
-                        side_ops[side_op_len] = key;
-                        side_xors[side_op_len] = eq_w;
-                        side_op_len += 1;
+                    if r_len < 12 {
+                        r_keys[r_len] = bucket_key;
+                        r_xors[r_len] = eq_w;
+                        r_len += 1;
                     } else {
                         let sc = if side == 0 { eq_w } else { side_coeffs[side] * eq_w };
                         chunk_acc ^= ei * sc * cache.get(op, &r_j, &rho_j, scratch);
                     }
                 }
             }
-            for k in 0..side_op_len {
-                let prod = ei * side_xors[k];
-                let op_key = side_ops[k];
-                // `tag < 8` occupies bits 0..3, `arg` occupies bits 8..16, so `side in 0..3` fits cleanly at bits 4..6!
-                let bucket_key = ((side as u16) << 4) | op_key;
-                let mut found = false;
-                for b in 0..b_len {
-                    if b_keys[b] == bucket_key {
-                        b_vals[b] ^= prod;
-                        found = true;
-                        break;
-                    }
+        }
+        let pre_ei = if r_len >= 3 { Some(PreMulExt3::new(ei)) } else { None };
+        for k in 0..r_len {
+            let prod = match &pre_ei {
+                Some(pre) => pre.mul(r_xors[k]),
+                None => ei * r_xors[k],
+            };
+            let bucket_key = r_keys[k];
+            let mut found = false;
+            for b in 0..b_len {
+                if b_keys[b] == bucket_key {
+                    b_vals[b] ^= prod;
+                    found = true;
+                    break;
                 }
-                if !found {
-                    if b_len < 12 {
-                        b_keys[b_len] = bucket_key;
-                        b_vals[b_len] = prod;
-                        b_len += 1;
-                    } else {
-                        let op = LeanShiftOp::decode((op_key & 0xFF) as u8, (op_key >> 8) as u8).unwrap();
-                        let sc = if side == 0 { prod } else { side_coeffs[side] * prod };
-                        chunk_acc ^= sc * cache.get(op, &r_j, &rho_j, scratch);
-                    }
+            }
+            if !found {
+                if b_len < 12 {
+                    b_keys[b_len] = bucket_key;
+                    b_vals[b_len] = prod;
+                    b_len += 1;
+                } else {
+                    let side = ((bucket_key >> 4) & 3) as usize;
+                    let op = LeanShiftOp::decode((bucket_key & 0x0F) as u8, (bucket_key >> 8) as u8).unwrap();
+                    let sc = if side == 0 { prod } else { side_coeffs[side] * prod };
+                    chunk_acc ^= sc * cache.get(op, &r_j, &rho_j, scratch);
                 }
             }
         }
     }
-    // Multiply each `(side, op)` bucket by `gamma^side * shift_bilinear(op)` ONCE at end of chunk!
     for b in 0..b_len {
         let bk = b_keys[b];
         let side = ((bk >> 4) & 3) as usize;
@@ -985,13 +1198,17 @@ fn crank_inner_final(
     stage: &mut [u8],
     proof_len: usize,
 ) -> Result<(), u32> {
-    let wv = vk.wprg.word_vars();
-    let rv = vk.wprg.row_vars();
+    let wv_s = vk.wprg.word_vars();
+    let rv_s = vk.wprg.row_vars();
+    let log_b = stage_log_b(stage)?;
+    let batch_count = 1usize << log_b;
+    let wv_total = wv_s + log_b;
+    let rv_total = rv_s + log_b;
     let (header, state_buf, scratch, proof) = split_stage(stage, proof_len);
 
     let gamma_word = rd_ext3(state_buf, ST_GAMMA_WORD);
     let g2 = gamma_word * gamma_word;
-    let w_data_acc = rd_ext3(state_buf, ST_W_DATA_ACC);
+    let w_data_single = rd_ext3(state_buf, ST_W_DATA_ACC);
     let r_rb = rd_ext3(state_buf, ST_R_RB);
     let rho_b = rd_ext3(state_buf, ST_RHO_B);
     let seg_val = rd_ext3(state_buf, ST_SEG_VAL);
@@ -999,52 +1216,64 @@ fn crank_inner_final(
 
     let mut r_j = [Ext3::ZERO; 6];
     let mut rho_j = [Ext3::ZERO; 6];
-    let mut r_i = [Ext3::ZERO; MAX_ROW_VARS];
-    let mut rho_w = [Ext3::ZERO; MAX_WORD_VARS];
+    let mut r_rows = [Ext3::ZERO; MAX_ROW_VARS_TOTAL];
+    let mut rho_w_full = [Ext3::ZERO; MAX_WORD_VARS_TOTAL];
     for k in 0..6 {
         r_j[k] = rd_ext3(state_buf, ST_R_J + k * EXT3_BYTES);
         rho_j[k] = rd_ext3(state_buf, ST_RHO_J + k * EXT3_BYTES);
     }
-    for k in 0..rv {
-        r_i[k] = rd_ext3(state_buf, ST_R_I + k * EXT3_BYTES);
+    for k in 0..rv_s {
+        r_rows[k] = rd_ext3(state_buf, ST_R_I + k * EXT3_BYTES);
     }
-    for k in 0..wv {
-        rho_w[k] = rd_ext3(state_buf, ST_RHO_W + k * EXT3_BYTES);
+    for k in 0..log_b {
+        r_rows[rv_s + k] = rd_ext3(state_buf, ST_R_B + k * EXT3_BYTES);
     }
+    for k in 0..wv_total {
+        rho_w_full[k] = rd_ext3(state_buf, ST_RHO_W + k * EXT3_BYTES);
+    }
+    let r_b = &r_rows[rv_s..rv_total];
+    let rho_batch = &rho_w_full[wv_s..wv_total];
 
-    let sub = vk.wprg.sub_word_vars();
-    let mv = vk.wprg.blind_row_vars();
+    // Rank-1 batch collapse for WPRG data transpose weight (`O(log B)` muls!).
+    let w_data_total = eq_eval(r_b, rho_batch) * w_data_single;
+
+    // Blinding weight on `b = 1` across unified `(r_rows[..rv_total], rho_w_full[..wv_total])`.
+    let sub_total = wv_total - 2;
+    let mv = rv_total.min(sub_total);
     let j_inner = eq_eval(&r_j, &rho_j);
-    let i_inner = eq_eval(&r_i[..mv], &rho_w[..mv]);
+    let i_inner = eq_eval(&r_rows[..mv], &rho_w_full[..mv]);
     let mut pad_i = Ext3::ONE;
-    for k in mv..rv {
-        pad_i *= Ext3::ONE ^ r_i[k];
+    for k in mv..rv_total {
+        pad_i *= Ext3::ONE ^ r_rows[k];
     }
     let mut pad_w = Ext3::ONE;
-    for k in mv..sub {
-        pad_w *= Ext3::ONE ^ rho_w[k];
+    for k in mv..sub_total {
+        pad_w *= Ext3::ONE ^ rho_w_full[k];
     }
     let mut eq_quad = [Ext3::ZERO; 4];
-    crate::field::fill_eq_table(&rho_w[sub..wv], &mut eq_quad);
+    crate::field::fill_eq_table(&rho_w_full[sub_total..wv_total], &mut eq_quad);
     let quad_factor = eq_quad[0] ^ (gamma_word * eq_quad[1]) ^ (g2 * eq_quad[2]);
     let w_blind = r_rb * pad_i * pad_w * j_inner * i_inner * quad_factor;
 
-    // ShoutRead linear weights on `b = 0`.
+    // ShoutRead linear weights on `b = 0` with rank-1 batch collapse!
     let mut w_shout = Ext3::ZERO;
     if vk.shout.enabled() {
         let beta_sv = rd_ext3(state_buf, ST_BETA_SV);
         let beta_sa = rd_ext3(state_buf, ST_BETA_SA);
         let beta_shi = rd_ext3(state_buf, ST_BETA_SHI);
-        let rvars = vk.shout.read_vars();
+        let rvars_s = vk.shout.read_vars();
+        let rvars_total = rvars_s + log_b;
         let depth = vk.shout.gkr_depth();
         let log_t = vk.shout.log_table;
 
         let mut tau_j_shout = [Ext3::ZERO; 6];
-        let mut tau_k_shout = [Ext3::ZERO; 6];
-        let mut r_gkr_k = [Ext3::ZERO; 6];
+        let mut tau_k_shout = [Ext3::ZERO; MAX_SHOUT_RVARS_TOTAL];
+        let mut r_gkr_k = [Ext3::ZERO; MAX_SHOUT_RVARS_TOTAL];
         let mut r_gkr_b = [Ext3::ZERO; 3];
         for k in 0..6 {
             tau_j_shout[k] = rd_ext3(state_buf, ST_TAU_J_SHOUT + k * EXT3_BYTES);
+        }
+        for k in 0..rvars_total {
             tau_k_shout[k] = rd_ext3(state_buf, ST_TAU_K_SHOUT + k * EXT3_BYTES);
             r_gkr_k[k] = rd_ext3(state_buf, ST_R_GKR_K + k * EXT3_BYTES);
         }
@@ -1052,65 +1281,94 @@ fn crank_inner_final(
             r_gkr_b[k] = rd_ext3(state_buf, ST_R_GKR_B + k * EXT3_BYTES);
         }
         let eq_js_rho = eq_eval(&tau_j_shout, &rho_j);
-        // Reuse `SCR_EQ_R_J` (now dead) for `eq_js`!
-        fill_eq_in_scratch(scratch, SCR_EQ_R_J, &tau_j_shout);
-        let mut hi_bit_dot = Ext3::ZERO;
-        for j in log_t..64 {
-            hi_bit_dot ^=
-                rd_ext3(scratch, SCR_EQ_R_J + j * EXT3_BYTES) * rd_ext3(scratch, SCR_EQ_RHO_J + j * EXT3_BYTES);
-        }
+        // Exact characteristic-2 complement identity:
+        // `sum_{j=log_t..64} eq(tau_j, j) * eq(rho_j, j) = eq(tau_j, rho_j) ^ sum_{j=0..log_t} eq(tau_j, j) * eq(rho_j, j)`!
+        // Saves 111 `Ext3` multiplies (no 64-entry `eq(tau_j_shout)` table build, only `log_t <= 8` terms!).
+        let mut hi_bit_dot = eq_js_rho;
         let mut lo_bit_dot = Ext3::ZERO;
-        for b in 0..log_t {
-            lo_bit_dot ^=
-                eq_at_index(&r_gkr_b[..depth], b) * rd_ext3(scratch, SCR_EQ_RHO_J + b * EXT3_BYTES);
+        // Fill small `log_t` eq-tables (`<= 8` entries) for `tau_j_shout[..depth]` and `r_gkr_b[..depth]`.
+        let mut tau_j_hi_zero = Ext3::ONE;
+        for bit in depth..6 {
+            tau_j_hi_zero *= Ext3::ONE ^ tau_j_shout[bit];
         }
+        let mut eq_tj_lo = [Ext3::ZERO; 8];
+        let mut eq_gb = [Ext3::ZERO; 8];
+        crate::field::fill_eq_table(&tau_j_shout[..depth], &mut eq_tj_lo);
+        crate::field::fill_eq_table(&r_gkr_b[..depth], &mut eq_gb);
+        let mut lo_tj_dot = Ext3::ZERO;
+        for b in 0..log_t {
+            let eq_rho_b = rd_ext3(scratch, SCR_EQ_RHO_J + b * EXT3_BYTES);
+            lo_tj_dot ^= eq_tj_lo[b] * eq_rho_b;
+            lo_bit_dot ^= eq_gb[b] * eq_rho_b;
+        }
+        hi_bit_dot ^= tau_j_hi_zero * lo_tj_dot;
+
+        // Fill `eq(tau_k_shout[..rvars_s])` and `eq(r_gkr_k[..rvars_s])` in dead scratch slots
+        // (`<= 64` entries each), replacing `2 * num_reads * rvars_s` multiplies with `2 * num_reads`!
+        fill_eq_in_scratch(scratch, SCR_EQ_R_J, &tau_k_shout[..rvars_s]);
+        fill_eq_in_scratch(scratch, SCR_EQ_R_I, &r_gkr_k[..rvars_s]);
 
         let mut sv_acc = Ext3::ZERO;
         let mut sa_acc = Ext3::ZERO;
         let mut shi_acc = Ext3::ZERO;
         for k in 0..vk.shout.num_reads {
             let (aw, vw) = vk.shout.read_pair(k);
-            let ek_tau = eq_at_index(&tau_k_shout[..rvars], k);
-            let ek_gkr = eq_at_index(&r_gkr_k[..rvars], k);
+            let ek_tau = rd_ext3(scratch, SCR_EQ_R_J + k * EXT3_BYTES);
+            let ek_gkr = rd_ext3(scratch, SCR_EQ_R_I + k * EXT3_BYTES);
             let eq_vw = rd_ext3(scratch, SCR_EQ_RHO_W + vw * EXT3_BYTES);
             let eq_aw = rd_ext3(scratch, SCR_EQ_RHO_W + aw * EXT3_BYTES);
             sv_acc ^= ek_tau * eq_vw;
             sa_acc ^= ek_gkr * eq_aw;
             shi_acc ^= ek_tau * eq_aw;
         }
-        w_shout = (beta_sv * eq_js_rho * sv_acc)
-            ^ (beta_sa * lo_bit_dot * sa_acc)
-            ^ (beta_shi * hi_bit_dot * shi_acc);
+        let eq_tau_kb = eq_eval(&tau_k_shout[rvars_s..rvars_total], rho_batch);
+        let eq_gkr_kb = eq_eval(&r_gkr_k[rvars_s..rvars_total], rho_batch);
+        w_shout = (beta_sv * eq_js_rho * eq_tau_kb * sv_acc)
+            ^ (beta_sa * lo_bit_dot * eq_gkr_kb * sa_acc)
+            ^ (beta_shi * hi_bit_dot * eq_tau_kb * shi_acc);
     }
 
-    // Public I/O linear weights on `b = 0`.
+    // Batched Public I/O linear weights on `b = 0`.
     let beta_pub = rd_ext3(state_buf, ST_BETA_PUB);
     let eta_pub = rd_ext3(state_buf, ST_ETA_PUB);
+    let eta_batch = rd_ext3(state_buf, ST_ETA_BATCH);
     let mut tau_j_pub = [Ext3::ZERO; 6];
     for k in 0..6 {
         tau_j_pub[k] = rd_ext3(state_buf, ST_TAU_J_PUB + k * EXT3_BYTES);
     }
-    let (num_pub, pub_slice) = parse_pub_io(proof).ok_or(ERR_PROOF_FORMAT)?;
+    let (_, pub_blocks) = parse_batched_pub_io(proof).ok_or(ERR_PROOF_FORMAT)?;
+    let pre_eta_pub = PreMulExt3::new(eta_pub);
+    let pre_eta_batch = PreMulExt3::new(eta_batch);
     let mut pub_w_acc = Ext3::ZERO;
-    let mut eta_pow = Ext3::ONE;
-    for p in 0..num_pub {
-        let w_idx = rd_u16(pub_slice, 2 + 10 * p) as usize;
-        pub_w_acc ^= eta_pow * rd_ext3(scratch, SCR_EQ_RHO_W + w_idx * EXT3_BYTES);
-        eta_pow *= eta_pub;
+    let mut eta_b_pow = Ext3::ONE;
+    let mut pos = 0usize;
+    for inst in 0..batch_count {
+        let num_pub = rd_u16(pub_blocks, pos) as usize;
+        let blk = &pub_blocks[pos..pos + 2 + 10 * num_pub];
+        let mut inst_w = Ext3::ZERO;
+        let mut eta_p_pow = Ext3::ONE;
+        for p in 0..num_pub {
+            let w_idx = rd_u16(blk, 2 + 10 * p) as usize;
+            inst_w ^= eta_p_pow * rd_ext3(scratch, SCR_EQ_RHO_W + w_idx * EXT3_BYTES);
+            eta_p_pow = pre_eta_pub.mul(eta_p_pow);
+        }
+        pub_w_acc ^= (eta_b_pow * eq_at_index(rho_batch, inst)) * inst_w;
+        eta_b_pow = pre_eta_batch.mul(eta_b_pow);
+        pos += 2 + 10 * num_pub;
     }
     let w_pub = beta_pub * eq_eval(&tau_j_pub, &rho_j) * pub_w_acc;
 
-    let w_total = ((Ext3::ONE ^ rho_b) * (w_data_acc ^ w_shout ^ w_pub)) ^ (rho_b * w_blind);
+    let w_total = ((Ext3::ONE ^ rho_b) * (w_data_total ^ w_shout ^ w_pub)) ^ (rho_b * w_blind);
     if inner_claim != w_total * seg_val {
         return Err(ERR_INNER_SUMCHECK);
     }
 
-    header[STAGE_CRANK_STEP] = STEP_RING_SWITCH_0;
+    header[STAGE_CRANK_STEP] = STEP_RING_SWITCH;
     Ok(())
 }
 
 #[inline(never)]
-fn crank_ring_switch_0<H: Keccak256Oracle>(
+fn crank_ring_switch<H: Keccak256Oracle>(
     h: &H,
     _vk: &VkView<'_>,
     stage: &mut [u8],
@@ -1123,7 +1381,7 @@ fn crank_ring_switch_0<H: Keccak256Oracle>(
     );
     let seg_val = rd_ext3(state_buf, ST_SEG_VAL);
 
-    // `eq(rho_j)` ALREADY lives in `scratch[SCR_EQ_RHO_J..]` from `STEP_PUB_AND_INNER`!
+    // `eq(rho_j)` ALREADY lives in `scratch[SCR_EQ_RHO_J..]` from `STEP_PUB_AND_INNER`.
     let mut s_dot = Ext3::ZERO;
     let s_start = cur;
     for u in 0..64 {
@@ -1137,28 +1395,13 @@ fn crank_ring_switch_0<H: Keccak256Oracle>(
     t.absorb(h, TAG_RS_S, &proof[s_start..cur]);
     let alpha_rs = t.challenge_nonzero_ext3(h);
 
-    // First half (`i = 0..32`) of Galois–Vandermonde Ring-Switching LHS.
-    let (acc_mid, alpha_mid) = ring_switch_lhs_chunk_in_scratch(scratch, alpha_rs, Ext3::ZERO, Ext3::ONE, 32);
+    // ALL 64 Frobenius steps in ONE fast `d = 4` Frobenius-2^16/2^32 pass (~400k CU!).
+    let target_rs = ring_switch_lhs_d4_in_scratch(scratch, alpha_rs);
 
     state_buf[ST_TRANSCRIPT..ST_TRANSCRIPT + 36].copy_from_slice(&t.to_bytes());
     wr_ext3(state_buf, ST_ALPHA_RS, alpha_rs);
-    wr_ext3(state_buf, ST_W_DATA_ACC, acc_mid);
-    wr_ext3(state_buf, ST_BF_CLAIM, alpha_mid);
-    wr_u32(header, STAGE_PROOF_CURSOR, cur as u32);
-    header[STAGE_CRANK_STEP] = STEP_RING_SWITCH_1;
-    Ok(())
-}
-
-#[inline(never)]
-fn crank_ring_switch_1(stage: &mut [u8], proof_len: usize) -> Result<(), u32> {
-    let (header, state_buf, scratch, _proof) = split_stage(stage, proof_len);
-    let alpha_rs = rd_ext3(state_buf, ST_ALPHA_RS);
-    let acc_mid = rd_ext3(state_buf, ST_W_DATA_ACC);
-    let alpha_mid = rd_ext3(state_buf, ST_BF_CLAIM);
-
-    // Second half (`i = 32..64`) of Galois–Vandermonde Ring-Switching LHS.
-    let (target_rs, _) = ring_switch_lhs_chunk_in_scratch(scratch, alpha_rs, acc_mid, alpha_mid, 32);
     wr_ext3(state_buf, ST_W_DATA_ACC, target_rs);
+    wr_u32(header, STAGE_PROOF_CURSOR, cur as u32);
     header[STAGE_CRANK_STEP] = STEP_BF_SUMCHECK;
     Ok(())
 }
@@ -1170,8 +1413,9 @@ fn crank_bf_sumcheck<H: Keccak256Oracle>(
     stage: &mut [u8],
     proof_len: usize,
 ) -> Result<(), u32> {
-    let wv = vk.wprg.word_vars();
-    let params = BaseFoldParams::everyday80(wv).ok_or(ERR_PROOF_FORMAT)?;
+    let log_b = stage_log_b(stage)?;
+    let wv_total = vk.wprg.word_vars() + log_b;
+    let params = BaseFoldParams::everyday80(wv_total).ok_or(ERR_PROOF_FORMAT)?;
     let mut cur = rd_u32(stage, STAGE_PROOF_CURSOR) as usize;
     let (header, state_buf, scratch, proof) = split_stage(stage, proof_len);
 
@@ -1181,11 +1425,11 @@ fn crank_bf_sumcheck<H: Keccak256Oracle>(
     let alpha_rs = rd_ext3(state_buf, ST_ALPHA_RS);
     let target_rs = rd_ext3(state_buf, ST_W_DATA_ACC);
     let rho_b = rd_ext3(state_buf, ST_RHO_B);
-    let mut z_hi = [Ext3::ZERO; MAX_WORD_VARS + 1];
-    for k in 0..wv {
+    let mut z_hi = [Ext3::ZERO; MAX_WORD_VARS_TOTAL + 1];
+    for k in 0..wv_total {
         z_hi[k] = rd_ext3(state_buf, ST_RHO_W + k * EXT3_BYTES);
     }
-    z_hi[wv] = rho_b;
+    z_hi[wv_total] = rho_b;
 
     // 2. Interleaved mask fold + lockstep BaseFold sumcheck.
     let mask_claim = read_proof_ext3(proof, &mut cur)?;
@@ -1197,7 +1441,7 @@ fn crank_bf_sumcheck<H: Keccak256Oracle>(
     scratch[SCR_ROOTS..SCR_ROOTS + 32].copy_from_slice(&root0);
 
     let total_folds = params.total_folds();
-    let mut r_fold = [Ext3::ZERO; 9];
+    let mut r_fold = [Ext3::ZERO; MAX_TOTAL_FOLDS];
     let mut tree_idx = 0usize;
     let mut next_commit_step = params.fold_schedule[0];
 
@@ -1229,82 +1473,132 @@ fn crank_bf_sumcheck<H: Keccak256Oracle>(
     t.absorb(h, TAG_BF_FINAL, &proof[fc_start..cur]);
 
     let mut w_final = [Ext3::ZERO; MAX_FINAL_COEFFS];
-    let mut z_cur = [Ext3::ZERO; MAX_WORD_VARS + 1];
-    z_cur[..wv + 1].copy_from_slice(&z_hi[..wv + 1]);
-    let alpha_mid = ring_switch_w_final_chunk(
+    let mut z0 = [Ext3::ZERO; MAX_WORD_VARS_TOTAL + 1];
+    z0[..wv_total + 1].copy_from_slice(&z_hi[..wv_total + 1]);
+    // Compute Frobenius quadrants `q = 0 (0..16)` and `q = 2 (32..48)` via 15 squarings + `frob32`!
+    let a16 = ring_switch_w_final_paired_16(
         alpha_rs,
-        Ext3::ONE,
         &r_fold[..total_folds],
-        &mut z_cur[..wv + 1],
+        &mut z0[..wv_total + 1],
         params.final_vars,
         &mut w_final,
-        32,
+        None,
     );
 
-    // Save partial `w_final`, `z_cur`, `alpha_mid`, `r_fold`, `bf_claim`, `gamma_bf`, and transcript!
     state_buf[ST_TRANSCRIPT..ST_TRANSCRIPT + 36].copy_from_slice(&t.to_bytes());
     wr_ext3(state_buf, ST_ALPHA_RS, alpha_rs);
     wr_ext3(state_buf, ST_GAMMA_BF, gamma_bf);
     wr_ext3(state_buf, ST_BF_CLAIM, bf_claim);
-    wr_ext3(state_buf, ST_W_DATA_ACC, alpha_mid);
+    wr_ext3(state_buf, ST_W_DATA_ACC, a16);
     for step in 0..total_folds {
         wr_ext3(state_buf, ST_R_FOLD + step * EXT3_BYTES, r_fold[step]);
     }
     for i in 0..n_final {
         wr_ext3(scratch, SCR_FINAL_TMP + i * EXT3_BYTES, w_final[i]);
     }
-    for k in 0..wv + 1 {
-        wr_ext3(scratch, SCR_S_WORK + k * EXT3_BYTES, z_cur[k]);
+    // Store `z_hi^(2^16)` for `STEP_BF_WFINAL` (`q = 1 (16..32)` and `q = 3 (48..64)`).
+    for k in 0..wv_total + 1 {
+        wr_ext3(scratch, SCR_S_WORK + k * EXT3_BYTES, z_hi[k].frob16());
     }
     wr_u32(header, STAGE_PROOF_CURSOR, cur as u32);
     header[STAGE_CRANK_STEP] = STEP_BF_WFINAL;
     Ok(())
 }
 
-/// Fast binary-tree `eq`-folded chunk of `ring_switch_w_final` (`iters` Frobenius steps):
-/// uses only `active_u - 1` multiplies per step (`1` for `m=11`, `3` for `m=10`).
+/// Fast `frob32`-paired `ring_switch_w_final` pass: evaluates 32 Frobenius steps (`r` and `r + 32`
+/// for `r in 0..16`) using ONLY 15 squarings of `z_cur` and 15 `alpha_pow` updates!
+///
+/// * If `scale_lo` is `None`: computes `q = 0 (0..16)` (scale `1`) + `q = 2 (32..48)` (scale `a32`)
+///   and returns `a16 = alpha^16`.
+/// * If `scale_lo` is `Some(a16)`: computes `q = 1 (16..32)` (scale `a16`) + `q = 3 (48..64)`
+///   (scale `a48 = a32 * a16`), accumulating into `w_final`, and returns `a16`.
 #[inline(never)]
-fn ring_switch_w_final_chunk(
+fn ring_switch_w_final_paired_16(
     alpha: Ext3,
-    mut alpha_pow: Ext3,
     r_fold: &[Ext3],
     z_cur: &mut [Ext3],
     final_vars: usize,
     w_final: &mut [Ext3],
-    iters: usize,
+    scale_lo: Option<Ext3>,
 ) -> Ext3 {
     let tf = r_fold.len();
-    let tail_vars = final_vars - 1; // 1 for m=11, 2 for m=10
-    let mut one_plus_r = [Ext3::ZERO; 10];
+    let tail_vars = final_vars - 1;
+    let active_u = 1usize << tail_vars;
+    let mut one_plus_r = [Ext3::ZERO; MAX_TOTAL_FOLDS];
     for t in 0..tf {
         one_plus_r[t] = Ext3::ONE ^ r_fold[t];
     }
-    for _ in 0..iters {
-        let mut prod = alpha_pow;
-        for t in 0..tf {
-            prod *= one_plus_r[t] ^ z_cur[t];
-        }
+    let pre_alpha = PreMulExt3::new(alpha);
+    let mut w_lo = [Ext3::ZERO; 4];
+    let mut w_hi = [Ext3::ZERO; 4];
+    let mut ap = Ext3::ONE;
+
+    #[inline(always)]
+    fn accum_tail(prod: Ext3, z_tail: &[Ext3], tail_vars: usize, dst: &mut [Ext3; 4]) {
         if tail_vars == 1 {
-            let t1 = prod * z_cur[tf];
-            w_final[0] ^= prod ^ t1;
-            w_final[1] ^= t1;
+            let t1 = prod * z_tail[0];
+            dst[0] ^= prod ^ t1;
+            dst[1] ^= t1;
         } else {
-            // tail_vars == 2 (active_u == 4): 3 multiplies!
-            let p1 = prod * z_cur[tf];
+            let p1 = prod * z_tail[0];
             let p0 = prod ^ p1;
-            let q2 = p0 * z_cur[tf + 1];
-            let q3 = p1 * z_cur[tf + 1];
-            w_final[0] ^= p0 ^ q2;
-            w_final[1] ^= p1 ^ q3;
-            w_final[2] ^= q2;
-            w_final[3] ^= q3;
-        }
-        alpha_pow *= alpha;
-        for zc in z_cur.iter_mut() {
-            *zc = zc.square();
+            let q2 = p0 * z_tail[1];
+            let q3 = p1 * z_tail[1];
+            dst[0] ^= p0 ^ q2;
+            dst[1] ^= p1 ^ q3;
+            dst[2] ^= q2;
+            dst[3] ^= q3;
         }
     }
-    alpha_pow
+
+    for r in 0..16 {
+        let mut prod0 = one_plus_r[0] ^ z_cur[0];
+        for t in 1..tf {
+            prod0 *= one_plus_r[t] ^ z_cur[t];
+        }
+        if r != 0 {
+            prod0 *= ap;
+        }
+        accum_tail(prod0, &z_cur[tf..], tail_vars, &mut w_lo);
+
+        let mut prod2 = one_plus_r[0] ^ z_cur[0].frob32();
+        for t in 1..tf {
+            prod2 *= one_plus_r[t] ^ z_cur[t].frob32();
+        }
+        if r != 0 {
+            prod2 *= ap;
+        }
+        let z2_tail = if tail_vars == 1 {
+            [z_cur[tf].frob32(), Ext3::ZERO]
+        } else {
+            [z_cur[tf].frob32(), z_cur[tf + 1].frob32()]
+        };
+        accum_tail(prod2, &z2_tail, tail_vars, &mut w_hi);
+
+        if r + 1 < 16 {
+            ap = pre_alpha.mul(ap);
+            for zc in z_cur.iter_mut() {
+                *zc = zc.square();
+            }
+        }
+    }
+
+    let a16 = match scale_lo {
+        Some(v) => v,
+        None => pre_alpha.mul(ap),
+    };
+    let a32 = a16 * a16;
+    if let Some(s_lo) = scale_lo {
+        let s_hi = a32 * s_lo;
+        for u in 0..active_u {
+            w_final[u] ^= (s_lo * w_lo[u]) ^ (s_hi * w_hi[u]);
+        }
+    } else {
+        for u in 0..active_u {
+            w_final[u] ^= w_lo[u] ^ (a32 * w_hi[u]);
+        }
+    }
+    a16
 }
 
 #[inline(never)]
@@ -1314,9 +1608,9 @@ fn crank_bf_wfinal_and_pow<H: Keccak256Oracle>(
     stage: &mut [u8],
     proof_len: usize,
 ) -> Result<(), u32> {
-    let _ = ring_switch_w_final;
-    let wv = vk.wprg.word_vars();
-    let params = BaseFoldParams::everyday80(wv).ok_or(ERR_PROOF_FORMAT)?;
+    let log_b = stage_log_b(stage)?;
+    let wv_total = vk.wprg.word_vars() + log_b;
+    let params = BaseFoldParams::everyday80(wv_total).ok_or(ERR_PROOF_FORMAT)?;
     let total_folds = params.total_folds();
     let n_final = 1usize << params.final_vars;
     let mut cur = rd_u32(stage, STAGE_PROOF_CURSOR) as usize;
@@ -1326,9 +1620,9 @@ fn crank_bf_wfinal_and_pow<H: Keccak256Oracle>(
         state_buf[ST_TRANSCRIPT..ST_TRANSCRIPT + 36].try_into().unwrap(),
     );
     let alpha_rs = rd_ext3(state_buf, ST_ALPHA_RS);
-    let alpha_mid = rd_ext3(state_buf, ST_W_DATA_ACC);
+    let a16 = rd_ext3(state_buf, ST_W_DATA_ACC);
     let bf_claim = rd_ext3(state_buf, ST_BF_CLAIM);
-    let mut r_fold = [Ext3::ZERO; 9];
+    let mut r_fold = [Ext3::ZERO; MAX_TOTAL_FOLDS];
     for step in 0..total_folds {
         r_fold[step] = rd_ext3(state_buf, ST_R_FOLD + step * EXT3_BYTES);
     }
@@ -1338,20 +1632,19 @@ fn crank_bf_wfinal_and_pow<H: Keccak256Oracle>(
         w_final[i] = rd_ext3(scratch, SCR_FINAL_TMP + i * EXT3_BYTES);
         final_hyp[i] = rd_ext3(scratch, SCR_FINAL_COEFFS + i * EXT3_BYTES);
     }
-    let mut z_cur = [Ext3::ZERO; MAX_WORD_VARS + 1];
-    for k in 0..wv + 1 {
-        z_cur[k] = rd_ext3(scratch, SCR_S_WORK + k * EXT3_BYTES);
+    let mut z1 = [Ext3::ZERO; MAX_WORD_VARS_TOTAL + 1];
+    for k in 0..wv_total + 1 {
+        z1[k] = rd_ext3(scratch, SCR_S_WORK + k * EXT3_BYTES);
     }
 
-    // Complete second half (`i = 32..64`) of `w_final` and check BaseFold sumcheck final claim!
-    ring_switch_w_final_chunk(
+    // Complete quadrants `q = 1 (16..32)` and `q = 3 (48..64)` via 15 squarings + `frob32`!
+    ring_switch_w_final_paired_16(
         alpha_rs,
-        alpha_mid,
         &r_fold[..total_folds],
-        &mut z_cur[..wv + 1],
+        &mut z1[..wv_total + 1],
         params.final_vars,
         &mut w_final,
-        32,
+        Some(a16),
     );
     xor_transform_ext3(&mut final_hyp[..n_final]);
     let mut dot_val = Ext3::ZERO;
@@ -1374,7 +1667,6 @@ fn crank_bf_wfinal_and_pow<H: Keccak256Oracle>(
     }
 
     state_buf[ST_TRANSCRIPT..ST_TRANSCRIPT + 36].copy_from_slice(&t.to_bytes());
-    store_disjoint_dom_in_scratch(scratch, params.d0(), params.code_word_vars);
     wr_u16(header, STAGE_ACTIVE_COUNT, unique_q as u16);
     wr_u32(header, STAGE_PROOF_CURSOR, cur as u32);
     header[STAGE_TREE_CURSOR] = 0;
@@ -1389,14 +1681,16 @@ fn crank_tree0_leaves<H: Keccak256Oracle>(
     stage: &mut [u8],
     proof_len: usize,
 ) -> Result<(), u32> {
-    let wv = vk.wprg.word_vars();
-    let _params = BaseFoldParams::everyday80(wv).ok_or(ERR_PROOF_FORMAT)?;
+    let log_b = stage_log_b(stage)?;
+    let wv_total = vk.wprg.word_vars() + log_b;
+    let params = BaseFoldParams::everyday80(wv_total).ok_or(ERR_PROOF_FORMAT)?;
     let count = rd_u16(stage, STAGE_ACTIVE_COUNT) as usize;
     let mut cur = rd_u32(stage, STAGE_PROOF_CURSOR) as usize;
     let (header, state_buf, scratch, proof) = split_stage(stage, proof_len);
+    store_disjoint_dom_in_scratch(scratch, params.d0(), params.code_word_vars);
 
-    let gamma_bf = rd_ext3(state_buf, ST_GAMMA_BF);
-    let r0 = rd_ext3(state_buf, ST_R_FOLD);
+    let pre_gamma = PreMulExt3::new(rd_ext3(state_buf, ST_GAMMA_BF));
+    let pre_r0 = PreFoldExt3::new(rd_ext3(state_buf, ST_R_FOLD));
 
     const LEAF0_BYTES: usize = 16 + 48 + STAGE0_SALT_BYTES;
     let leaves_end = cur.checked_add(count * LEAF0_BYTES).ok_or(ERR_PROOF_FORMAT)?;
@@ -1417,12 +1711,10 @@ fn crank_tree0_leaves<H: Keccak256Oracle>(
         wr_u16(scratch, SCR_MERKLE_IDX + 2 * i, q as u16);
         scratch[SCR_MERKLE_HASH + i * 32..SCR_MERKLE_HASH + (i + 1) * 32].copy_from_slice(&leaf_hash);
 
-        // Factored blend + fold: `fold(m0 + g*w0, m1 + g*w1) = fold(m0, m1) + g * fold(w0, w1)`
         let tw = dom_twiddle_scratch(scratch, 0, q);
-        let coeff = Ext3([r0.0[0] ^ tw.0, r0.0[1], r0.0[2]]);
-        let fold_m = Ext3::from_gf64(m0) ^ coeff.mul_gf64(m0 ^ m1);
-        let fold_w = w0 ^ (coeff * (w0 ^ w1));
-        let folded = fold_m ^ (gamma_bf * fold_w);
+        let fold_m = pre_r0.fold_pair_gf64(m0, m1, tw);
+        let fold_w = pre_r0.fold_pair(w0, w1, tw);
+        let folded = fold_m ^ pre_gamma.mul(fold_w);
         wr_ext3(scratch, SCR_ACTIVE_VAL + i * EXT3_BYTES, folded);
     }
     cur = leaves_end;
@@ -1439,8 +1731,9 @@ fn crank_tree0_merkle<H: Keccak256Oracle>(
     stage: &mut [u8],
     proof_len: usize,
 ) -> Result<(), u32> {
-    let wv = vk.wprg.word_vars();
-    let params = BaseFoldParams::everyday80(wv).ok_or(ERR_PROOF_FORMAT)?;
+    let log_b = stage_log_b(stage)?;
+    let wv_total = vk.wprg.word_vars() + log_b;
+    let params = BaseFoldParams::everyday80(wv_total).ok_or(ERR_PROOF_FORMAT)?;
     let count = rd_u16(stage, STAGE_ACTIVE_COUNT) as usize;
     let mut cur = rd_u32(stage, STAGE_PROOF_CURSOR) as usize;
     let (header, _state_buf, scratch, proof) = split_stage(stage, proof_len);
@@ -1519,8 +1812,9 @@ fn crank_inner_tree<H: Keccak256Oracle>(
     stage: &mut [u8],
     proof_len: usize,
 ) -> Result<(), u32> {
-    let wv = vk.wprg.word_vars();
-    let params = BaseFoldParams::everyday80(wv).ok_or(ERR_PROOF_FORMAT)?;
+    let log_b = stage_log_b(stage)?;
+    let wv_total = vk.wprg.word_vars() + log_b;
+    let params = BaseFoldParams::everyday80(wv_total).ok_or(ERR_PROOF_FORMAT)?;
     let tree_idx = stage[STAGE_TREE_CURSOR] as usize;
     if tree_idx == 0 || tree_idx >= params.num_trees {
         return Err(ERR_PROOF_FORMAT);
@@ -1538,8 +1832,8 @@ fn crank_inner_tree<H: Keccak256Oracle>(
         return Err(ERR_PROOF_FORMAT);
     }
     let height = params.d0() - step0 - k_fold;
-    let r0 = rd_ext3(state_buf, ST_R_FOLD + step0 * EXT3_BYTES);
-    let r1 = rd_ext3(state_buf, ST_R_FOLD + (step0 + 1) * EXT3_BYTES);
+    let pre_r0 = PreFoldExt3::new(rd_ext3(state_buf, ST_R_FOLD + step0 * EXT3_BYTES));
+    let pre_r1 = PreFoldExt3::new(rd_ext3(state_buf, ST_R_FOLD + (step0 + 1) * EXT3_BYTES));
 
     let mut next_count = 0usize;
     let mut a_pos = 0usize;
@@ -1566,10 +1860,10 @@ fn crank_inner_tree<H: Keccak256Oracle>(
         let base_j = fib << 1;
         let tw0 = dom_twiddle_scratch(scratch, step0, base_j);
         let tw1 = dom_twiddle_scratch(scratch, step0, base_j + 1);
-        let u0 = fold_pair(full_fiber[0], full_fiber[1], tw0, r0);
-        let u1 = fold_pair(full_fiber[2], full_fiber[3], tw1, r0);
+        let u0 = pre_r0.fold_pair(full_fiber[0], full_fiber[1], tw0);
+        let u1 = pre_r0.fold_pair(full_fiber[2], full_fiber[3], tw1);
         let tw_hi = dom_twiddle_scratch(scratch, step0 + 1, fib);
-        let folded = fold_pair(u0, u1, tw_hi, r1);
+        let folded = pre_r1.fold_pair(u0, u1, tw_hi);
 
         wr_u16(scratch, SCR_NEXT_IDX + 2 * next_count, fib as u16);
         wr_ext3(scratch, SCR_NEXT_VAL + next_count * EXT3_BYTES, folded);
@@ -1601,8 +1895,9 @@ fn crank_inner_tree<H: Keccak256Oracle>(
 
 #[inline(never)]
 fn crank_final_check(vk: &VkView<'_>, stage: &mut [u8], proof_len: usize) -> Result<(), u32> {
-    let wv = vk.wprg.word_vars();
-    let params = BaseFoldParams::everyday80(wv).ok_or(ERR_PROOF_FORMAT)?;
+    let log_b = stage_log_b(stage)?;
+    let wv_total = vk.wprg.word_vars() + log_b;
+    let params = BaseFoldParams::everyday80(wv_total).ok_or(ERR_PROOF_FORMAT)?;
     let count = rd_u16(stage, STAGE_ACTIVE_COUNT) as usize;
     let cur = rd_u32(stage, STAGE_PROOF_CURSOR) as usize;
     if cur != proof_len {

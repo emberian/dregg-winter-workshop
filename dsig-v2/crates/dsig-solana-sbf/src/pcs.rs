@@ -1,22 +1,22 @@
 //! `SolanaKeccakBaseFold`: Disjoint-Coset Interleaved Zero-Knowledge BaseFold over
-//! `(GF(2^64), Ext3 = GF(2^192))` with `32 B` `sol_keccak256` Octopus-deduplicated Merkle trees
-//! and `[HKKTW26]` pre-query proof-of-work grinding.
+//! the Wiedemann binary tower `(GF(2^64), Ext3 = GF(2^192))` with `32 B` `sol_keccak256`
+//! Octopus-deduplicated Merkle trees and `[HKKTW26]` pre-query proof-of-work grinding.
 //!
-//! # Security Regime (`Everyday80`)
+//! # Security Regime (`Everyday80`, `word_vars in 8..=11`, `m in 10..=13`, `d0 in 13..=16`)
 //! * Analyzed strictly at the Unique Decoding Radius `delta = (1 - rho) / 2` (`rho = 1/8`,
 //!   `delta = 7/16`, `per_query = -log2(9/16) = 0.830075` bits/query), where `[BCIKS20]` Thm 1.4
 //!   holds unconditionally on additive domains over proper subfields (`GF(2^64) ⊂ GF(2^192)`).
 //! * `32 B` (`256`-bit) `sol_keccak256` Merkle commitments (`123.36` bits QROM at `t = 2^40`,
 //!   `126.0` bits classical at `t = 2^64`).
 //! * `pow_bits = 24` (`12.0` bits Grover-halved QROM, `24.0` bits classical), `q = 190` queries:
-//!   * `query_rbr_qrom = 190 * 0.830075 + 12.0 = 169.71` bits, `mca_bits = 192 - 14 = 178.0` bits
-//!   * `rbr_qrom = 169.66` bits => `qrom_bits = 81.31 >= 80.0` bits at `t = 2^40` quantum queries!
-//!   * `rbr_classical = 177.99` bits => `classical_bits = 113.99 >= 104.0` bits at `t = 2^64`!
+//!   * `m = 10..11`: `qrom_bits = 81.31 >= 80.0`, `classical_bits = 113.99 >= 104.0`
+//!   * `m = 12`: `qrom_bits = 81.25 >= 80.0`, `classical_bits = 112.99 >= 104.0`
+//!   * `m = 13`: `qrom_bits = 81.18 >= 80.0`, `classical_bits = 111.99 >= 104.0`
 
-use crate::field::{CosetDomain, EXT3_BYTES, Ext3, GF2_64, eq_at_index};
+use crate::field::{CosetDomain, EXT3_BYTES, Ext3, GF2_64, PreMulExt3, eq_at_index};
 use crate::keccak::{Digest, Keccak256Oracle};
 
-/// Security tier IDs stored in `StatementAttestation` PDA.
+/// Security tier ID stored in receipts and MMR leaves.
 pub const TIER_EVERYDAY80: u8 = 1;
 
 /// Canonical `Everyday80` BaseFold constants (enforced identically on host and on-chain).
@@ -25,7 +25,7 @@ pub const POW_BITS: u32 = 24;
 pub const NUM_QUERIES: usize = 190;
 pub const MAX_QUERIES: usize = 196;
 pub const STAGE0_SALT_BYTES: usize = 16;
-pub const MAX_TREES: usize = 5;
+pub const MAX_TREES: usize = 6;
 pub const MAX_FINAL_COEFFS: usize = 8;
 
 /// Merkle domain separators.
@@ -33,7 +33,7 @@ pub const DOMAIN_LEAF0: u8 = 0x00;
 pub const DOMAIN_LEAF_INNER: u8 = 0x01;
 pub const DOMAIN_NODE: u8 = 0x02;
 
-/// Canonical BaseFold dimensions for `code_word_vars in {10, 11}` (`word_vars in {8, 9}`).
+/// Canonical BaseFold dimensions for `word_vars_total in 8..=11` (`code_word_vars in 10..=13`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BaseFoldParams {
     pub security_tier: u8,
@@ -49,30 +49,54 @@ pub struct BaseFoldParams {
 }
 
 impl BaseFoldParams {
-    /// Construct canonical `Everyday80` BaseFold parameters for `word_vars in {8, 9}`.
+    /// Construct canonical `Everyday80` BaseFold parameters for `word_vars in 8..=11`.
     pub const fn everyday80(word_vars: usize) -> Option<Self> {
         match word_vars {
             8 => Some(Self {
                 security_tier: TIER_EVERYDAY80,
                 word_vars: 8,
-                code_word_vars: 10, // 512 M words (256 data + 256 blind) + 512 pads = 1024
+                code_word_vars: 10, // 512 M words + 512 pads = 1,024
                 pad_vars: 9,
                 log_inv_rate: LOG_INV_RATE,
-                final_vars: 3, // 8 final coeffs, d_final = 6 (64 points)
+                final_vars: 3, // 8 final coeffs, d_final = 6 (64 pts)
                 num_trees: 4,
-                fold_schedule: [1, 2, 2, 2, 0], // sum = 7 = 10 - 3
+                fold_schedule: [1, 2, 2, 2, 0, 0], // sum = 7 = 10 - 3
                 queries: NUM_QUERIES,
                 pow_bits: POW_BITS,
             }),
             9 => Some(Self {
                 security_tier: TIER_EVERYDAY80,
                 word_vars: 9,
-                code_word_vars: 11, // 1024 M words (512 data + 512 blind) + 512 pads <= 2048
+                code_word_vars: 11, // 1,024 M words + 512 pads <= 2,048
                 pad_vars: 9,
                 log_inv_rate: LOG_INV_RATE,
-                final_vars: 2, // 4 final coeffs, d_final = 5 (32 points)
+                final_vars: 2, // 4 final coeffs, d_final = 5 (32 pts)
                 num_trees: 5,
-                fold_schedule: [1, 2, 2, 2, 2], // sum = 9 = 11 - 2
+                fold_schedule: [1, 2, 2, 2, 2, 0], // sum = 9 = 11 - 2
+                queries: NUM_QUERIES,
+                pow_bits: POW_BITS,
+            }),
+            10 => Some(Self {
+                security_tier: TIER_EVERYDAY80,
+                word_vars: 10,
+                code_word_vars: 12, // 2,048 M words + 512 pads <= 4,096
+                pad_vars: 9,
+                log_inv_rate: LOG_INV_RATE,
+                final_vars: 3, // 8 final coeffs, d_final = 6 (64 pts)
+                num_trees: 5,
+                fold_schedule: [1, 2, 2, 2, 2, 0], // sum = 9 = 12 - 3
+                queries: NUM_QUERIES,
+                pow_bits: POW_BITS,
+            }),
+            11 => Some(Self {
+                security_tier: TIER_EVERYDAY80,
+                word_vars: 11,
+                code_word_vars: 13, // 4,096 M words + 512 pads <= 8,192
+                pad_vars: 9,
+                log_inv_rate: LOG_INV_RATE,
+                final_vars: 2, // 4 final coeffs, d_final = 5 (32 pts)
+                num_trees: 6,
+                fold_schedule: [1, 2, 2, 2, 2, 2], // sum = 11 = 13 - 2
                 queries: NUM_QUERIES,
                 pow_bits: POW_BITS,
             }),
@@ -115,16 +139,16 @@ impl BaseFoldParams {
             self.fold_schedule[2] as u8,
             self.fold_schedule[3] as u8,
             self.fold_schedule[4] as u8,
+            self.fold_schedule[5] as u8,
             (self.queries & 0xFF) as u8,
             ((self.queries >> 8) & 0xFF) as u8,
             self.pow_bits as u8,
-            0,
         ]
     }
 }
 
 /// Hash one Stage-0 leaf `(fiber_m: [GF2_64; 2], fiber_omega: [Ext3; 2], salt: [u8; 16])`
-/// in ONE contiguous `81`-byte `sol_keccak256` (`k = 1`) call!
+/// in ONE contiguous `81`-byte `sol_keccak256` (`k = 1`) call.
 #[inline]
 pub fn hash_stage0_leaf<H: Keccak256Oracle>(
     h: &H,
@@ -145,7 +169,7 @@ pub fn hash_stage0_leaf<H: Keccak256Oracle>(
 }
 
 /// Hash one inner stage leaf (`fold = 2`, 4 `Ext3` elements = `96 B`) in ONE contiguous `97`-byte
-/// `sol_keccak256` (`k = 1`) call!
+/// `sol_keccak256` (`k = 1`) call.
 #[inline]
 pub fn hash_inner_leaf_4<H: Keccak256Oracle>(h: &H, vals: &[Ext3; 4]) -> Digest {
     let mut buf = [0u8; 1 + 4 * EXT3_BYTES];
@@ -175,9 +199,6 @@ pub fn hash_merkle_node<H: Keccak256Oracle>(
 }
 
 /// Zero-alloc in-place Octopus-deduplicated Merkle opening verifier.
-///
-/// Mutates `indices[..count]` and `hashes[..count]` in place bottom-up from level `0` to `height`,
-/// consuming sibling digests sequentially from `siblings` starting at `*sib_cursor`.
 pub fn verify_octopus_merkle<H: Keccak256Oracle>(
     h: &H,
     expected_root: &Digest,
@@ -233,7 +254,7 @@ pub fn fold_pair(lo: Ext3, hi: Ext3, tw: GF2_64, r: Ext3) -> Ext3 {
 }
 
 /// Fold a 4-element `fold = 2` fiber at fiber index `q` starting at `step0` with `(r0, r1)` in
-/// ONLY 3 `Ext3` multiplications!
+/// ONLY 3 `Ext3` multiplications.
 #[inline]
 pub fn fold_fiber_4(
     vals: &[Ext3; 4],
@@ -252,25 +273,42 @@ pub fn fold_fiber_4(
     fold_pair(u0, u1, tw_hi, r1)
 }
 
-/// Galois–Vandermonde Ring-Switching map `phi(x) = sum_{i=0}^{63} alpha^i * x^{2^i}`.
+/// Exact 6-step Wiedemann tower basis inner product `sum_{u=0}^{63} beta_u * s[u]`,
+/// where `beta_u = GF2_64(1 << u) = prod_{k=0}^5 X_k^{(u >> k) & 1}`.
+/// Uses ZERO table loads (pure bit-level `mul_x0..mul_x5`) and only `768 B` temp buffer!
+#[inline(never)]
+pub fn tower_basis_dot_64(s: &[Ext3; 64]) -> Ext3 {
+    let mut t = [Ext3::ZERO; 32];
+    for k in 0..32 {
+        t[k] = s[2 * k] ^ s[2 * k + 1].mul_x0();
+    }
+    for k in 0..16 {
+        t[k] = t[2 * k] ^ t[2 * k + 1].mul_x1();
+    }
+    for k in 0..8 {
+        t[k] = t[2 * k] ^ t[2 * k + 1].mul_x2();
+    }
+    for k in 0..4 {
+        t[k] = t[2 * k] ^ t[2 * k + 1].mul_x3();
+    }
+    for k in 0..2 {
+        t[k] = t[2 * k] ^ t[2 * k + 1].mul_x4();
+    }
+    t[0] ^ t[1].mul_x5()
+}
+
+/// Galois–Vandermonde Ring-Switching map `phi(x) = sum_{i=0}^{63} alpha^i * x^{2^i}` over the
+/// Wiedemann tower basis `beta_u = GF2_64(1 << u)`.
 ///
-/// Soundness over `GF(2^64) ⊂ Ext3`: the `64 × 64` matrix `V_{i, u} = (X^{2^{-i}})^u` is a
-/// Vandermonde matrix on the 64 distinct Galois conjugates of `X`, hence invertible over `GF(2^64)`,
-/// giving soundness error `<= 63 / 2^192 < 2^{-186}` with zero dual-basis tables.
-///
-/// Computes `LHS = sum_{u=0}^{63} X^u * phi(s[u])` in-place using `s_work` (caller-provided
-/// scratch slice of length 64 so zero large buffers live on the SBF stack!).
+/// Computes `LHS = sum_{u=0}^{63} beta_u * phi(s[u])` in-place on `s_work`.
 pub fn ring_switch_lhs_in_place(s_work: &mut [Ext3; 64], alpha: Ext3) -> Ext3 {
+    let pre_alpha = PreMulExt3::new(alpha);
     let mut acc = Ext3::ZERO;
     let mut alpha_pow = Ext3::ONE;
     for _i in 0..64 {
-        // Evaluate `sum_{u=0}^{63} X^u * s_work[u]` via Horner in `X` (`mul_x` = 9 bit ops, 0 clmul!).
-        let mut inner = s_work[63];
-        for u in (0..63).rev() {
-            inner = inner.mul_x() ^ s_work[u];
-        }
+        let inner = tower_basis_dot_64(s_work);
         acc ^= alpha_pow * inner;
-        alpha_pow *= alpha;
+        alpha_pow = pre_alpha.mul(alpha_pow);
         for slot in s_work.iter_mut() {
             *slot = slot.square();
         }
@@ -279,10 +317,7 @@ pub fn ring_switch_lhs_in_place(s_work: &mut [Ext3; 64], alpha: Ext3) -> Ext3 {
 }
 
 /// Evaluate `W_rs(r_fold, u)` for all `u in 0..(1 << final_vars)` at the end of BaseFold sumcheck,
-/// where `M` occupies the lower half `y_{m-1} == 0` of `P_M[0..2^m]` and `z_hi` has length `m - 1`:
-/// * For `u >= (1 << (final_vars - 1))` (`y_{m-1} == 1`, pad half): `w_final[u] = 0`.
-/// * For `u < (1 << (final_vars - 1))`:
-///   `w_final[u] = sum_{i=0}^{63} alpha^i * (prod_{t=0}^{tf-1} (1 ^ r_fold[t] ^ z_hi[t]^{2^i})) * eq(z_hi[tf..m-1]^{2^i}, u)`.
+/// where `M` occupies the lower half `y_{m-1} == 0` of `P_M[0..2^m]` and `z_hi` has length `m - 1`.
 #[inline(never)]
 pub fn ring_switch_w_final(
     alpha: Ext3,
@@ -292,7 +327,7 @@ pub fn ring_switch_w_final(
     w_final: &mut [Ext3],
 ) {
     let tf = r_fold.len();
-    let tail_vars = final_vars - 1; // top variable `y_{m-1}` is fixed to 0 (`1 ^ y_{m-1}`)
+    let tail_vars = final_vars - 1;
     let active_u = 1usize << tail_vars;
     debug_assert_eq!(z_hi.len(), tf + tail_vars);
     debug_assert!(w_final.len() >= (1usize << final_vars));
@@ -300,14 +335,15 @@ pub fn ring_switch_w_final(
         *slot = Ext3::ZERO;
     }
 
-    let mut one_plus_r = [Ext3::ZERO; 12];
+    let mut one_plus_r = [Ext3::ZERO; 13];
     for t in 0..tf {
         one_plus_r[t] = Ext3::ONE ^ r_fold[t];
     }
-    let mut z_cur = [Ext3::ZERO; 12];
+    let mut z_cur = [Ext3::ZERO; 13];
     let z_len = z_hi.len();
     z_cur[..z_len].copy_from_slice(z_hi);
 
+    let pre_alpha = PreMulExt3::new(alpha);
     let mut alpha_pow = Ext3::ONE;
     for _i in 0..64 {
         let mut prod = alpha_pow;
@@ -317,7 +353,7 @@ pub fn ring_switch_w_final(
         for u in 0..active_u {
             w_final[u] ^= prod * eq_at_index(&z_cur[tf..z_len], u);
         }
-        alpha_pow *= alpha;
+        alpha_pow = pre_alpha.mul(alpha_pow);
         for t in 0..z_len {
             z_cur[t] = z_cur[t].square();
         }
@@ -326,11 +362,12 @@ pub fn ring_switch_w_final(
 
 /// Evaluate `phi(x) = sum_{i=0}^{63} alpha^i * x^{2^i}` for a single `Ext3` element (used by host prover).
 pub fn eval_phi(alpha: Ext3, mut x: Ext3) -> Ext3 {
+    let pre_alpha = PreMulExt3::new(alpha);
     let mut acc = Ext3::ZERO;
     let mut ap = Ext3::ONE;
     for _ in 0..64 {
         acc ^= ap * x;
-        ap *= alpha;
+        ap = pre_alpha.mul(ap);
         x = x.square();
     }
     acc
@@ -342,24 +379,33 @@ mod tests {
     use crate::field::{fill_eq_table, xor_transform_ext3};
 
     #[test]
-    fn galois_vandermonde_ring_switching_matches_dense_sum() {
+    fn tower_basis_dot_and_ring_switching_match_dense_sum() {
         let mut st = 0x1234_5678_9ABC_DEF0u64;
         let mut next = || {
             st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             st
         };
-        // Small table: m = 5 (`m_vars = 4`, 16 packed u64 words in lower half, 16 pads in upper half).
-        let final_vars = 2usize;
         let mut words = [0u64; 32];
         for w in &mut words {
             *w = next();
         }
         let mut ext = || Ext3([next(), next(), next()]);
+
+        // Direct check: 6-step tower_basis_dot_64 == dense sum_u s[u] * GF2_64(1 << u).
+        let s_rand: [Ext3; 64] = core::array::from_fn(|_| ext());
+        let fast_dot = tower_basis_dot_64(&s_rand);
+        let mut dense_dot = Ext3::ZERO;
+        for u in 0..64 {
+            dense_dot ^= s_rand[u].mul_gf64(GF2_64(1u64 << u));
+        }
+        assert_eq!(fast_dot, dense_dot, "6-step tower basis fold must match dense basis sum");
+
+        // Small table: m = 5 (`m_vars = 4`, 16 packed u64 words in lower half, 16 pads in upper half).
+        let final_vars = 2usize;
         let z_hi: [Ext3; 4] = core::array::from_fn(|_| ext());
         let r_fold: [Ext3; 3] = core::array::from_fn(|_| ext());
         let alpha = ext();
 
-        // Compute s[u] = M~(u, z_hi) on lower half (16 words).
         let mut eq_z = [Ext3::ZERO; 16];
         fill_eq_table(&z_hi, &mut eq_z);
         let mut s = [Ext3::ZERO; 64];
@@ -383,7 +429,7 @@ mod tests {
         }
         assert_eq!(lhs, rhs, "Ring-switching LHS == <P_M, W_rs>");
 
-        // Check `ring_switch_w_final` equals dense folding of `w_dense` by `r_fold`!
+        // Check `ring_switch_w_final` equals dense folding of `w_dense` by `r_fold`.
         let mut cur_w = w_dense;
         let mut len = 32usize;
         for &r in &r_fold {
@@ -396,7 +442,15 @@ mod tests {
         ring_switch_w_final(alpha, &r_fold, &z_hi, final_vars, &mut w_final);
         assert_eq!(&w_final[..], &cur_w[..4], "ring_switch_w_final must match dense fold");
 
-        // Also check xor_transform involution.
+        // Check BaseFoldParams::everyday80 for all word_vars 8..=11.
+        for wv in 8..=11 {
+            let p = BaseFoldParams::everyday80(wv).unwrap();
+            let sum_f: usize = p.fold_schedule[..p.num_trees].iter().sum();
+            assert_eq!(sum_f, p.total_folds());
+            assert!(p.stage0_leaves() <= 32_768);
+        }
+
+        // Check xor_transform involution.
         let mut p = w_final;
         xor_transform_ext3(&mut p);
         xor_transform_ext3(&mut p);

@@ -1,6 +1,7 @@
-//! Host-side `SolanaKeccakSlab` prover (`std` feature): builds Lean `WPRG` + `ShoutRead`
-//! proofs over `GF(2^64) ⊂ GF(2^192)` and Keccak-256 (`sol_keccak256`-identical) with parallel
-//! `[HKKTW26]` PoW grinding and exact HVZK disjoint-coset BaseFold openings.
+//! Host-side `SolanaKeccakSlab` v2 prover (`std` feature): builds single-instance (`B = 1`) and
+//! algebraically batched (`B = 2^{log_b}`, `1 <= B <= 8`) Lean `WPRG` + `ShoutRead` + `PublicIO`
+//! proofs over the Wiedemann binary tower `GF(2^16) ⊂ GF(2^64) ⊂ GF(2^192)` and Keccak-256
+//! (`sol_keccak256`-identical) with parallel `[HKKTW26]` PoW grinding and exact HVZK BaseFold openings.
 
 extern crate std;
 
@@ -8,8 +9,8 @@ use std::vec;
 use std::vec::Vec;
 
 use crate::field::{
-    CosetDomain, Ext3, GF2_64, bit_reverse, eq_at_index, eq_eval, fill_eq_table,
-    mle_u64_with_eq, xor_transform_ext3,
+    CosetDomain, Ext3, GF2_64, bit_reverse, eq_at_index, fill_eq_table, mle_u64_with_eq,
+    xor_transform_ext3,
 };
 use crate::keccak::{Digest, HostKeccak256, host_keccak256};
 use crate::pcs::{
@@ -18,6 +19,7 @@ use crate::pcs::{
 };
 use crate::slab::*;
 use crate::transcript::KeccakTranscript;
+use crate::wire::MAX_BATCH_COUNT;
 use crate::wprg::{LeanShiftOp, VkView, WprgView};
 
 /// Deterministic host PRNG (SplitMix64) for reproducible tests & blinding pads.
@@ -273,6 +275,23 @@ pub fn encode_public_io(pub_words: &[(u16, u64)]) -> (Vec<u8>, Digest) {
     (out, digest)
 }
 
+/// Encode `B = 2^{log_b}` batched public I/O statements into packed blocks and compute
+/// `statements_root = keccak256(B_u16_le || pub_io_digest_0 || ... || pub_io_digest_{B-1})`.
+pub fn encode_batched_statements(pub_words_batch: &[&[(u16, u64)]]) -> (Vec<u8>, Digest) {
+    let b = pub_words_batch.len();
+    assert!(b.is_power_of_two() && b <= MAX_BATCH_COUNT);
+    let mut packed = Vec::new();
+    let mut root_in = Vec::with_capacity(2 + 32 * b);
+    root_in.extend_from_slice(&(b as u16).to_le_bytes());
+    for pw in pub_words_batch {
+        let (blk, d) = encode_public_io(pw);
+        packed.extend_from_slice(&blk);
+        root_in.extend_from_slice(&d);
+    }
+    let root = host_keccak256(&root_in);
+    (packed, root)
+}
+
 /// Encode a `WprgVk` PDA payload (`[wprg_len: u32][wprg_bytes][shout_spec_bytes]`) and return `(payload, vk_digest)`.
 pub fn encode_vk_payload(
     wprg_bytes: &[u8],
@@ -304,51 +323,78 @@ pub fn encode_vk_payload(
     (out, digest)
 }
 
-/// Output of the host prover: canonical binary proof + digests for Solana instructions.
+/// Output of the host prover: canonical v2 binary proof + digests for Solana instructions.
 pub struct ProvedSlab {
     pub proof_bytes: Vec<u8>,
     pub vk_digest: Digest,
-    pub pub_io_digest: Digest,
+    pub statements_root: Digest,
+    pub batch_count: u16,
     pub security_tier: u8,
 }
 
-/// Prove a Lean `WPRG` + optional `ShoutRead` + `PublicIO` statement under `Everyday80`
-/// (`>= 81b` QROM / `>= 113b` classical), emitting the exact binary proof verified on-chain.
+/// Prove a single (`B = 1`) Lean `WPRG` + optional `ShoutRead` + `PublicIO` statement under `Everyday80`.
 pub fn prove_solana_slab(
     vk_payload: &[u8],
     witness: &[u64],
     pub_words: &[(u16, u64)],
     seed: u64,
 ) -> ProvedSlab {
+    prove_solana_slab_batch(vk_payload, &[witness], &[pub_words], seed)
+}
+
+/// Prove `B = 2^{log_b}` (`1 <= B <= 8`) independent statements of the same frozen `WprgVk` inside
+/// ONE unified `SolanaKeccakSlab` v2 proof sharing ONE outer zerocheck, ONE `ShoutRead` GKR + table
+/// check, ONE Ring-Switch, and ONE 190-query Disjoint-Coset `ZkBaseFold` opening.
+pub fn prove_solana_slab_batch(
+    vk_payload: &[u8],
+    witnesses: &[&[u64]],
+    pub_words_batch: &[&[(u16, u64)]],
+    seed: u64,
+) -> ProvedSlab {
+    let batch_count = witnesses.len();
+    assert_eq!(batch_count, pub_words_batch.len());
+    assert!(batch_count.is_power_of_two() && batch_count <= MAX_BATCH_COUNT);
+    let log_b = batch_count.trailing_zeros() as usize;
+
     let vk = VkView::parse(vk_payload).expect("valid VK payload");
-    assert_eq!(witness.len(), vk.wprg.num_words);
-    assert!(vk.wprg.eval_check(witness), "witness must satisfy WPRG WordAndRows");
-    assert!(vk.shout.eval_check(witness), "witness must satisfy ShoutRead table lookups");
-    for &(w, v) in pub_words {
-        assert_eq!(witness[w as usize], v, "witness must satisfy PublicIO word {w}");
+    for inst in 0..batch_count {
+        let w = witnesses[inst];
+        assert_eq!(w.len(), vk.wprg.num_words);
+        assert!(vk.wprg.eval_check(w), "witness[{inst}] must satisfy WPRG WordAndRows");
+        assert!(vk.shout.eval_check(w), "witness[{inst}] must satisfy ShoutRead table lookups");
+        for &(w_idx, val) in pub_words_batch[inst] {
+            assert_eq!(w[w_idx as usize], val, "witness[{inst}] must satisfy PublicIO word {w_idx}");
+        }
     }
 
     let vk_digest = host_keccak256(vk_payload);
-    let (pub_io_bytes, pub_io_digest) = encode_public_io(pub_words);
-    let wv = vk.wprg.word_vars();
-    let rv = vk.wprg.row_vars();
-    let params = BaseFoldParams::everyday80(wv).expect("supported word_vars");
+    let (pub_blocks, statements_root) = encode_batched_statements(pub_words_batch);
+    let wv_s = vk.wprg.word_vars();
+    let rv_s = vk.wprg.row_vars();
+    let wv_total = wv_s + log_b;
+    let rv_total = rv_s + log_b;
+    let params = BaseFoldParams::everyday80(wv_total).expect("supported word_vars_total in 8..=11");
     let m = params.code_word_vars;
     let d0 = params.d0();
     let h = HostKeccak256;
     let dom = CosetDomain::disjoint(d0, m);
+
+    let single_words = 1usize << wv_s;
+    let half_words = 1usize << wv_total;
 
     let mut attempt = 0u64;
     loop {
         let mut rng = HostRng::from_seed(seed ^ attempt.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         attempt += 1;
 
-        let half_words = 1usize << wv;
         let mut data_words = vec![0u64; half_words];
-        data_words[..witness.len()].copy_from_slice(witness);
+        for (inst, w) in witnesses.iter().enumerate() {
+            let base = inst << wv_s;
+            data_words[base..base + w.len()].copy_from_slice(w);
+        }
         let blind_words: Vec<u64> = (0..half_words).map(|_| rng.next_u64()).collect();
 
-        // Build `P_M[0..2^m]`: lower half `M` (`b = 0` then `b = 1`), upper subcube `P_r` uniform pads!
+        // Build `P_M[0..2^m]`: lower half `M` (`b = 0` then `b = 1`), upper subcube `P_r` uniform pads.
         let mut p_m = vec![GF2_64::ZERO; 1usize << m];
         for i in 0..half_words {
             p_m[i] = GF2_64(data_words[i]);
@@ -360,7 +406,7 @@ pub fn prove_solana_slab(
         }
         let omega: Vec<Ext3> = (0..(1usize << m)).map(|_| rng.next_ext3()).collect();
 
-        // Encode `P_M` and `omega` on disjoint coset `X^d0 + U^(0)`.
+        // Encode `P_M` and `omega` on disjoint coset `e_d0 + span(e_0, ..., e_{d0-1})`.
         let mut p_m_coeffs = p_m.clone();
         mobius_gf64(&mut p_m_coeffs);
         let code_m = coset_fft_gf64(&p_m_coeffs, d0, &dom);
@@ -387,59 +433,68 @@ pub fn prove_solana_slab(
         let tree0 = MerkleTree::build(leaves0);
         let root0 = tree0.root();
 
-        // Start assembling proof bytes.
-        let mut proof = Vec::with_capacity(96_000);
+        // Assemble v2 proof header + batched public I/O blocks.
+        let mut proof = Vec::with_capacity(108_000);
         proof.extend_from_slice(PROOF_MAGIC);
         proof.push(PROOF_VERSION);
         proof.push(params.security_tier);
-        proof.push(wv as u8);
-        proof.push(rv as u8);
-        proof.extend_from_slice(&(pub_words.len() as u16).to_le_bytes());
-        proof.extend_from_slice(&0u16.to_le_bytes());
+        proof.push(wv_s as u8);
+        proof.push(rv_s as u8);
+        proof.push(log_b as u8);
+        proof.push(0u8);
+        proof.extend_from_slice(&(pub_blocks.len() as u16).to_le_bytes());
         proof.extend_from_slice(&root0);
-        proof.extend_from_slice(&pub_io_bytes);
+        proof.extend_from_slice(&pub_blocks);
 
         let mut t = KeccakTranscript::new(&h, b"solana-keccak-slab");
         t.absorb_digest(&h, TAG_VK, &vk_digest);
-        t.absorb_digest(&h, TAG_PUB_IO, &pub_io_digest);
+        t.absorb_digest(&h, TAG_PUB_IO, &statements_root);
+        t.absorb_u64(&h, TAG_BATCH, batch_count as u64);
         t.absorb(&h, TAG_PARAMS, &params.descriptor());
         t.absorb_digest(&h, TAG_ROOT0, &root0);
 
-        // 1. WPRG Outer Zerocheck (`6 + rv + 1` degree-3 rounds).
+        // 1. WPRG Outer Zerocheck (`6 + rv_s + log_b + 1` degree-3 rounds on Wiedemann nodes `{0, 1, X_0, X_0+1}`).
         let mut tau_j = [Ext3::ZERO; 6];
-        let mut tau_i = vec![Ext3::ZERO; rv];
+        let mut tau_i = vec![Ext3::ZERO; rv_s];
+        let mut tau_b = vec![Ext3::ZERO; log_b];
         t.fill_challenges(&h, &mut tau_j);
         t.fill_challenges(&h, &mut tau_i);
+        t.fill_challenges(&h, &mut tau_b);
 
         let mut eq_tau_j = [Ext3::ZERO; 64];
         fill_eq_table(&tau_j, &mut eq_tau_j);
-        let mut eq_tau_i = vec![Ext3::ZERO; 1usize << rv];
+        let mut eq_tau_i = vec![Ext3::ZERO; 1usize << rv_s];
         fill_eq_table(&tau_i, &mut eq_tau_i);
+        let mut eq_tau_b = vec![Ext3::ZERO; batch_count];
+        fill_eq_table(&tau_b, &mut eq_tau_b);
 
-        let outer_vars = 6 + rv + 1;
+        let outer_vars = 6 + rv_total + 1;
         let outer_size = 1usize << outer_vars;
-        let rows_half = 1usize << rv;
-        let sub = vk.wprg.sub_word_vars();
-        let mv = vk.wprg.blind_row_vars();
-        let quad_stride = 1usize << sub;
+        let sub_total = wv_total - 2;
+        let mv = rv_total.min(sub_total);
+        let quad_stride = 1usize << sub_total;
 
         let mut e_tbl = vec![Ext3::ZERO; outer_size];
         let mut a_tbl = vec![Ext3::ZERO; outer_size];
         let mut b_tbl = vec![Ext3::ZERO; outer_size];
         let mut c_tbl = vec![Ext3::ZERO; outer_size];
 
-        for i in 0..vk.wprg.num_and_rows {
-            let [va, vb, vc] = vk.wprg.eval_row(i, &data_words);
-            let base = i << 6;
-            let eti = eq_tau_i[i];
-            for j in 0..64 {
-                e_tbl[base | j] = eti * eq_tau_j[j];
-                a_tbl[base | j] = Ext3::from_bit(((va >> j) & 1) == 1);
-                b_tbl[base | j] = Ext3::from_bit(((vb >> j) & 1) == 1);
-                c_tbl[base | j] = Ext3::from_bit(((vc >> j) & 1) == 1);
+        for inst in 0..batch_count {
+            let inst_words = &data_words[inst * single_words..(inst + 1) * single_words];
+            let etb = eq_tau_b[inst];
+            for i in 0..vk.wprg.num_and_rows {
+                let [va, vb, vc] = vk.wprg.eval_row(i, inst_words);
+                let base = (inst << (rv_s + 6)) | (i << 6);
+                let eti = etb * eq_tau_i[i];
+                for j in 0..64 {
+                    e_tbl[base | j] = eti * eq_tau_j[j];
+                    a_tbl[base | j] = Ext3::from_bit(((va >> j) & 1) == 1);
+                    b_tbl[base | j] = Ext3::from_bit(((vb >> j) & 1) == 1);
+                    c_tbl[base | j] = Ext3::from_bit(((vc >> j) & 1) == 1);
+                }
             }
         }
-        let rb1_base = rows_half << 6;
+        let rb1_base = 1usize << (6 + rv_total);
         for i in 0..(1usize << mv) {
             let base = rb1_base | (i << 6);
             let ba = blind_words[i];
@@ -463,10 +518,10 @@ pub fn prove_solana_slab(
                 let (c0, c1) = (c_tbl[2 * k], c_tbl[2 * k + 1]);
                 g0 ^= e0 * ((a0 * b0) ^ c0);
                 let (de, da, db, dc) = (e0 ^ e1, a0 ^ a1, b0 ^ b1, c0 ^ c1);
-                let ex = e0 ^ de.mul_x();
-                let ax = a0 ^ da.mul_x();
-                let bx = b0 ^ db.mul_x();
-                let cx = c0 ^ dc.mul_x();
+                let ex = e0 ^ de.mul_x0();
+                let ax = a0 ^ da.mul_x0();
+                let bx = b0 ^ db.mul_x0();
+                let cx = c0 ^ dc.mul_x0();
                 g2 ^= ex * ((ax * bx) ^ cx);
                 let ex1 = ex ^ de;
                 let ax1 = ax ^ da;
@@ -493,37 +548,46 @@ pub fn prove_solana_slab(
         let gamma_word = t.challenge_ext3(&h);
 
         let r_j = &r_outer[0..6];
-        let r_i = &r_outer[6..6 + rv];
-        let r_rb = r_outer[6 + rv];
+        let r_i = &r_outer[6..6 + rv_s];
+        let r_b = &r_outer[6 + rv_s..6 + rv_total];
+        let r_rows = &r_outer[6..6 + rv_total];
+        let r_rb = r_outer[6 + rv_total];
         if r_rb.is_zero() || r_rb == Ext3::ONE {
             continue;
         }
         let scale_data = Ext3::ONE ^ r_rb;
 
-        // 2. Optional ShoutRead sub-protocol.
+        // 2. Optional batched ShoutRead sub-protocol (`num_reads_s * B` reads into ONE shared table).
         let mut tau_k_shout = Vec::new();
         let mut tau_j_shout = [Ext3::ZERO; 6];
         let mut r_gkr_b = Vec::new();
         let mut r_gkr_k = Vec::new();
         if vk.shout.enabled() {
-            let rvars = vk.shout.read_vars();
+            let rvars_s = vk.shout.read_vars();
+            let rvars_total = rvars_s + log_b;
+            let num_reads_total = vk.shout.num_reads * batch_count;
             let log_t = vk.shout.log_table;
             let depth = vk.shout.gkr_depth();
-            tau_k_shout = vec![Ext3::ZERO; rvars];
+            tau_k_shout = vec![Ext3::ZERO; rvars_total];
             t.fill_challenges(&h, &mut tau_k_shout);
             t.fill_challenges(&h, &mut tau_j_shout);
 
-            let mut eq_tk = vec![Ext3::ZERO; 1usize << rvars];
+            let mut eq_tk = vec![Ext3::ZERO; 1usize << rvars_total];
             fill_eq_table(&tau_k_shout, &mut eq_tk);
             let mut eq_tj = [Ext3::ZERO; 64];
             fill_eq_table(&tau_j_shout, &mut eq_tj);
 
             let mut v_read = Ext3::ZERO;
             let mut e_vec = vec![Ext3::ZERO; 1usize << log_t];
-            for k in 0..vk.shout.num_reads {
-                let (aw, vw) = vk.shout.read_pair(k);
-                v_read ^= eq_tk[k] * mle_u64_with_eq(data_words[vw], &eq_tj);
-                e_vec[data_words[aw] as usize] ^= eq_tk[k];
+            for inst in 0..batch_count {
+                for k in 0..vk.shout.num_reads {
+                    let (aw, vw) = vk.shout.read_pair(k);
+                    let k_tot = (inst << rvars_s) | k;
+                    let aw_tot = (inst << wv_s) | aw;
+                    let vw_tot = (inst << wv_s) | vw;
+                    v_read ^= eq_tk[k_tot] * mle_u64_with_eq(data_words[vw_tot], &eq_tj);
+                    e_vec[data_words[aw_tot] as usize] ^= eq_tk[k_tot];
+                }
             }
             proof.extend_from_slice(&v_read.to_bytes());
             t.absorb_ext3(&h, TAG_SHOUT_VREAD, &[v_read]);
@@ -546,15 +610,17 @@ pub fn prove_solana_slab(
             proof.extend_from_slice(&ek_val.to_bytes());
             t.absorb_ext3(&h, TAG_SHOUT_EK, &[ek_val]);
 
-            // Build binary GKR product tree layers bottom-up (`L[depth]` = leaves, `L[0]` = outputs).
             let mut layers: Vec<Vec<Ext3>> = vec![Vec::new(); depth + 1];
-            let mut leaves = vec![Ext3::ZERO; vk.shout.num_reads * log_t];
-            for k in 0..vk.shout.num_reads {
-                let (aw, _) = vk.shout.read_pair(k);
-                let addr = data_words[aw];
-                for b in 0..log_t {
-                    let bit = ((addr >> b) & 1) == 1;
-                    leaves[(k << depth) | b] = (Ext3::ONE ^ r_t[b]) ^ Ext3::from_bit(bit);
+            let mut leaves = vec![Ext3::ZERO; num_reads_total * log_t];
+            for inst in 0..batch_count {
+                for k in 0..vk.shout.num_reads {
+                    let (aw, _) = vk.shout.read_pair(k);
+                    let k_tot = (inst << rvars_s) | k;
+                    let addr = data_words[(inst << wv_s) | aw];
+                    for b in 0..log_t {
+                        let bit = ((addr >> b) & 1) == 1;
+                        leaves[(k_tot << depth) | b] = (Ext3::ONE ^ r_t[b]) ^ Ext3::from_bit(bit);
+                    }
                 }
             }
             layers[depth] = leaves;
@@ -581,9 +647,9 @@ pub fn prove_solana_slab(
                         let (r0, r1) = (right_v[2 * k], right_v[2 * k + 1]);
                         g0 ^= e0 * l0 * r0;
                         let (de, dl, dr) = (e0 ^ e1, l0 ^ l1, r0 ^ r1);
-                        let ex = e0 ^ de.mul_x();
-                        let lx = l0 ^ dl.mul_x();
-                        let rx = r0 ^ dr.mul_x();
+                        let ex = e0 ^ de.mul_x0();
+                        let lx = l0 ^ dl.mul_x0();
+                        let rx = r0 ^ dr.mul_x0();
                         g2 ^= ex * lx * rx;
                         g3 ^= (ex ^ de) * (lx ^ dl) * (rx ^ dr);
                     }
@@ -611,53 +677,59 @@ pub fn prove_solana_slab(
             r_gkr_k = cur_z[depth..].to_vec();
         }
 
-        // 3. Public I/O challenges.
+        // 3. Batched Public I/O challenges.
         let mut tau_j_pub = [Ext3::ZERO; 6];
         t.fill_challenges(&h, &mut tau_j_pub);
         let eta_pub = t.challenge_ext3(&h);
+        let eta_batch = t.challenge_ext3(&h);
 
-        // 4. Unified Inner Sumcheck (`6 + wv + 1` degree-2 rounds on `M`).
+        // 4. Unified Inner Sumcheck (`6 + wv_total + 1` degree-2 rounds on `M`).
         let beta_sv = t.challenge_ext3(&h);
         let beta_sa = t.challenge_ext3(&h);
         let beta_shi = t.challenge_ext3(&h);
         let beta_pub = t.challenge_ext3(&h);
 
-        let inner_vars = 6 + wv + 1;
+        let inner_vars = 6 + wv_total + 1;
         let inner_size = 1usize << inner_vars;
         let b1_off = half_words << 6;
         let mut w_tbl = vec![Ext3::ZERO; inner_size];
 
         let mut eq_r_j = [Ext3::ZERO; 64];
         fill_eq_table(r_j, &mut eq_r_j);
-        let mut eq_r_i = vec![Ext3::ZERO; 1usize << rv];
+        let mut eq_r_i = vec![Ext3::ZERO; 1usize << rv_s];
         fill_eq_table(r_i, &mut eq_r_i);
+        let mut eq_r_b = vec![Ext3::ZERO; batch_count];
+        fill_eq_table(r_b, &mut eq_r_b);
         let g2 = gamma_word * gamma_word;
 
-        // Data half (`b = 0`): WPRG transpose weights.
-        for i in 0..vk.wprg.num_and_rows {
-            let ei = scale_data * eq_r_i[i];
-            let coeffs = [ei, ei * gamma_word, ei * g2];
-            for (side, &coeff) in coeffs.iter().enumerate() {
-                let (lo, hi) = vk.wprg.row_term_range(i, side);
-                for idx in lo..hi {
-                    let (w, op) = vk.wprg.term(idx);
-                    let base = w << 6;
-                    for dst_bit in 0..64 {
-                        if let Some(src_bit) = op.src_bit(dst_bit) {
-                            w_tbl[base | src_bit] ^= coeff * eq_r_j[dst_bit];
+        // Data half (`b = 0`): batched WPRG transpose weights.
+        for inst in 0..batch_count {
+            let inst_scale = scale_data * eq_r_b[inst];
+            for i in 0..vk.wprg.num_and_rows {
+                let ei = inst_scale * eq_r_i[i];
+                let coeffs = [ei, ei * gamma_word, ei * g2];
+                for (side, &coeff) in coeffs.iter().enumerate() {
+                    let (lo, hi) = vk.wprg.row_term_range(i, side);
+                    for idx in lo..hi {
+                        let (w, op) = vk.wprg.term(idx);
+                        let base = ((inst << wv_s) | w) << 6;
+                        for dst_bit in 0..64 {
+                            if let Some(src_bit) = op.src_bit(dst_bit) {
+                                w_tbl[base | src_bit] ^= coeff * eq_r_j[dst_bit];
+                            }
                         }
                     }
                 }
             }
         }
 
-        // Blinding half (`b = 1`): WPRG blinding quadrants 0, 1, 2.
-        let mut eq_r_i_lo = vec![Ext3::ZERO; 1usize << mv];
-        fill_eq_table(&r_i[..mv], &mut eq_r_i_lo);
-        let pad_tail = r_i[mv..rv].iter().fold(Ext3::ONE, |acc, &x| acc * (Ext3::ONE ^ x));
+        // Blinding half (`b = 1`): WPRG blinding quadrants 0, 1, 2 across unified `r_rows`.
+        let mut eq_r_rows_lo = vec![Ext3::ZERO; 1usize << mv];
+        fill_eq_table(&r_rows[..mv], &mut eq_r_rows_lo);
+        let pad_tail = r_rows[mv..rv_total].iter().fold(Ext3::ONE, |acc, &x| acc * (Ext3::ONE ^ x));
         let scale_blind = r_rb * pad_tail;
         for i in 0..(1usize << mv) {
-            let si = scale_blind * eq_r_i_lo[i];
+            let si = scale_blind * eq_r_rows_lo[i];
             let base_a = b1_off | (i << 6);
             let base_b = b1_off | ((quad_stride + i) << 6);
             let base_c = b1_off | ((2 * quad_stride + i) << 6);
@@ -669,38 +741,48 @@ pub fn prove_solana_slab(
             }
         }
 
-        // Data half (`b = 0`): ShoutRead weights.
+        // Data half (`b = 0`): batched ShoutRead weights.
         if vk.shout.enabled() {
+            let rvars_s = vk.shout.read_vars();
             let log_t = vk.shout.log_table;
             let mut eq_js = [Ext3::ZERO; 64];
             fill_eq_table(&tau_j_shout, &mut eq_js);
-            for k in 0..vk.shout.num_reads {
-                let (aw, vw) = vk.shout.read_pair(k);
-                let ek_tau = eq_at_index(&tau_k_shout, k);
-                let ek_gkr = eq_at_index(&r_gkr_k, k);
-                for j in 0..64 {
-                    w_tbl[(vw << 6) | j] ^= beta_sv * ek_tau * eq_js[j];
-                }
-                for b in 0..log_t {
-                    w_tbl[(aw << 6) | b] ^= beta_sa * ek_gkr * eq_at_index(&r_gkr_b, b);
-                }
-                for j in log_t..64 {
-                    w_tbl[(aw << 6) | j] ^= beta_shi * ek_tau * eq_js[j];
+            for inst in 0..batch_count {
+                for k in 0..vk.shout.num_reads {
+                    let (aw, vw) = vk.shout.read_pair(k);
+                    let k_tot = (inst << rvars_s) | k;
+                    let aw_tot = (inst << wv_s) | aw;
+                    let vw_tot = (inst << wv_s) | vw;
+                    let ek_tau = eq_at_index(&tau_k_shout, k_tot);
+                    let ek_gkr = eq_at_index(&r_gkr_k, k_tot);
+                    for j in 0..64 {
+                        w_tbl[(vw_tot << 6) | j] ^= beta_sv * ek_tau * eq_js[j];
+                    }
+                    for b in 0..log_t {
+                        w_tbl[(aw_tot << 6) | b] ^= beta_sa * ek_gkr * eq_at_index(&r_gkr_b, b);
+                    }
+                    for j in log_t..64 {
+                        w_tbl[(aw_tot << 6) | j] ^= beta_shi * ek_tau * eq_js[j];
+                    }
                 }
             }
         }
 
-        // Data half (`b = 0`): Public I/O weights.
+        // Data half (`b = 0`): batched Public I/O weights.
         let mut eq_jp = [Ext3::ZERO; 64];
         fill_eq_table(&tau_j_pub, &mut eq_jp);
-        let mut eta_pow = Ext3::ONE;
-        for &(w_idx, _) in pub_words {
-            let base = (w_idx as usize) << 6;
-            let sc = beta_pub * eta_pow;
-            for j in 0..64 {
-                w_tbl[base | j] ^= sc * eq_jp[j];
+        let mut eta_b_pow = Ext3::ONE;
+        for (inst, pub_words) in pub_words_batch.iter().enumerate() {
+            let mut eta_p_pow = Ext3::ONE;
+            for &(w_idx, _) in *pub_words {
+                let base = ((inst << wv_s) | (w_idx as usize)) << 6;
+                let sc = beta_pub * eta_b_pow * eta_p_pow;
+                for j in 0..64 {
+                    w_tbl[base | j] ^= sc * eq_jp[j];
+                }
+                eta_p_pow *= eta_pub;
             }
-            eta_pow *= eta_pub;
+            eta_b_pow *= eta_batch;
         }
 
         let mut m_tbl = Vec::with_capacity(inner_size);
@@ -725,15 +807,15 @@ pub fn prove_solana_slab(
         proof.extend_from_slice(&seg_val.to_bytes());
         t.absorb_ext3(&h, TAG_SEG_VAL, &[seg_val]);
 
-        let rho_w = &rho[6..6 + wv];
-        let rho_b = rho[6 + wv];
+        let rho_w = &rho[6..6 + wv_total];
+        let rho_b = rho[6 + wv_total];
         if rho_b.is_zero() || rho_b == Ext3::ONE || !eq_spans_gf192(rho_w) {
             continue;
         }
 
-        // 5. Galois–Vandermonde Ring-Switching (`s[0..64]` hidden unconditionally by full-rank `b = 1` blinding!).
-        let z_hi = &rho[6..6 + wv + 1];
-        let mut eq_zhi = vec![Ext3::ZERO; 1usize << (wv + 1)];
+        // 5. Wiedemann-Tower Galois–Vandermonde Ring-Switching (`s[0..64]` hidden unconditionally).
+        let z_hi = &rho[6..6 + wv_total + 1];
+        let mut eq_zhi = vec![Ext3::ZERO; 1usize << (wv_total + 1)];
         fill_eq_table(z_hi, &mut eq_zhi);
         let mut s_vec = [Ext3::ZERO; 64];
         for (y, &word) in data_words.iter().chain(&blind_words).enumerate() {
@@ -754,7 +836,7 @@ pub fn prove_solana_slab(
 
         // 6. Interleaved mask fold + Lockstep BaseFold sumcheck & Merkle commitments.
         let mut w_rs = vec![Ext3::ZERO; 1usize << m];
-        for y in 0..(1usize << (wv + 1)) {
+        for y in 0..(1usize << (wv_total + 1)) {
             w_rs[y] = eval_phi(alpha_rs, eq_zhi[y]);
         }
         let mut mask_claim = Ext3::ZERO;
@@ -826,7 +908,6 @@ pub fn prove_solana_slab(
         let unique_q = t.sample_sorted_unique_queries(&h, params.stage0_leaves(), params.queries, &mut q_buf);
         let mut active: Vec<usize> = q_buf[..unique_q].iter().map(|&q| q as usize).collect();
 
-        // Emit Stage-0 fibers (`80 B` each) + Stage-0 Octopus siblings.
         for &q in &active {
             proof.extend_from_slice(&code_m[2 * q].to_bytes());
             proof.extend_from_slice(&code_m[2 * q + 1].to_bytes());
@@ -836,7 +917,6 @@ pub fn prove_solana_slab(
         }
         tree0.emit_octopus_siblings(&active, &mut proof);
 
-        // Emit each inner tree's missing fiber slots (eliding already-folded parent slots!) + Octopus siblings.
         for (stage_code, stage_tree) in &inner_trees {
             let mut next_active = Vec::with_capacity(active.len());
             let mut pos = 0usize;
@@ -858,11 +938,11 @@ pub fn prove_solana_slab(
             active = next_active;
         }
 
-        let _ = eq_eval;
         return ProvedSlab {
             proof_bytes: proof,
             vk_digest,
-            pub_io_digest,
+            statements_root,
+            batch_count: batch_count as u16,
             security_tier: params.security_tier,
         };
     }
