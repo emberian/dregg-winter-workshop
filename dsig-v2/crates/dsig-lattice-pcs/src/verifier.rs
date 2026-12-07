@@ -15,7 +15,7 @@ use crate::prover::{
     AkitaProof, LinearForm, absorb_linear_header, absorb_open_header, sample_opening_terms,
     sample_row_fold_chals,
 };
-use crate::ring71::{sample_deg2_71, sample_uniform71};
+use crate::ring71::{CHAL71_MAX_TRIALS, sample_deg2_71, sample_uniform71};
 use crate::sumcheck::verify_opening_sumcheck;
 use crate::jl::TailError;
 
@@ -154,6 +154,7 @@ fn verify_open_with(
         || proof.sumcheck_p4.len() != expected_p4
         || proof.row_evals.len() != s.m_rows
         || proof.u_v.len() != s.kappa_v
+        || proof.row_fold_nonce >= CHAL71_MAX_TRIALS
     {
         return Err(AkitaVerifyError::Shape);
     }
@@ -198,6 +199,7 @@ fn verify_open_with(
     for e in &proof.u_v {
         tr.absorb(b"akita71/u_v", &e.to_wire_bytes());
     }
+    tr.absorb(b"akita71/row-fold-nonce", &[proof.row_fold_nonce]);
     let c_rows = sample_row_fold_chals(tr, s.m_rows);
 
     // 4. Outer-committed LaBRADOR + Exact-`l_2` Tail verification.

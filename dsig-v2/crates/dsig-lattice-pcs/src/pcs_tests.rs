@@ -15,7 +15,7 @@ use crate::fold_rel::BridgeMaskClaim;
 use crate::outer_lab::{TCommitMsg, pack_l2_witness, unpack_l2_witness};
 use crate::params::{AkitaParams, BRIDGE_MASK_MAX, ColumnKind};
 use crate::prover::{prove_open, prove_open_linear, prove_open_linear_with_mask};
-use crate::ring71::{DEG71, Ring71Coeff, fp_from_signed};
+use crate::ring71::{CHAL71_MAX_TRIALS, DEG71, Ring71Coeff, fp_from_signed};
 use crate::jl::{TailError, ceil_sqrt};
 use crate::verifier::{
     AkitaVerifyError, verify_open, verify_open_linear, verify_open_linear_with_mask,
@@ -158,6 +158,21 @@ fn adversarial_mutations_all_rejected() {
     short.outer_lab.final_witness.pop();
     assert_eq!(run(&short, v_claim), Err(AkitaVerifyError::Tail(TailError::Shape)));
 
+    // Out-of-range or tampered `[HKKTW26]` challenge nonces: rejected cleanly.
+    let mut oob_row_nonce = proof.clone();
+    oob_row_nonce.row_fold_nonce = CHAL71_MAX_TRIALS;
+    assert_eq!(run(&oob_row_nonce, v_claim), Err(AkitaVerifyError::Shape));
+    let mut bad_row_nonce = proof.clone();
+    bad_row_nonce.row_fold_nonce ^= 1;
+    assert!(matches!(run(&bad_row_nonce, v_claim), Err(AkitaVerifyError::Tail(_))));
+
+    let mut oob_fold_nonce = proof.clone();
+    oob_fold_nonce.outer_lab.rounds[0].fold_nonce = CHAL71_MAX_TRIALS;
+    assert_eq!(run(&oob_fold_nonce, v_claim), Err(AkitaVerifyError::Tail(TailError::Shape)));
+    let mut bad_fold_nonce = proof.clone();
+    bad_fold_nonce.outer_lab.rounds[0].fold_nonce ^= 1;
+    assert!(matches!(run(&bad_fold_nonce, v_claim), Err(AkitaVerifyError::Tail(_))));
+
     // Non-boolean `{0, 1, -1}` witness: weight 1, yet `(-1)(1 - (-1)) != 0` violates `b(1 - b) = 0`.
     let (m_rows, n_col) = (params.shape.m_rows, params.shape.n_col);
     let mut nonbool_limbs: Vec<Vec<Ring71Coeff>> = (0..m_rows).map(|_| vec![Ring71Coeff::ZERO; n_col]).collect();
@@ -247,4 +262,350 @@ fn proof_size_report() {
             pf.wire_bytes() as f64 / 1024.0,
         );
     }
+}
+
+struct PointEqForm {
+    point: Vec<Ext5>,
+}
+
+impl crate::prover::LinearForm for PointEqForm {
+    fn num_weights(&self) -> usize {
+        1usize << self.point.len()
+    }
+
+    fn absorb(&self, tr: &mut Transcript) {
+        tr.absorb_ext(b"akita71/test-eq-point", &self.point);
+    }
+
+    fn weights(&self) -> Vec<Ext5> {
+        dsig_field::poly::eq_table(&self.point)
+    }
+
+    fn weight_at(&self, z: &[Ext5]) -> Ext5 {
+        dsig_field::poly::eq_eval(&self.point, z)
+    }
+}
+
+#[test]
+fn adversarial_completeness_torture() {
+    use dsig_field::fp::P;
+    use dsig_field::par;
+    use crate::jl::ProveError;
+    use crate::outer_lab::ratio_probe;
+    use crate::params::LEAF_SCALARS_PER_RING;
+    use crate::ternary_bonsai::{PackedTernaryTile, commit_ternary_packed};
+
+    const SEEDS: usize = 128;
+
+    // Saturated 6-limb GeneralFp values:
+    // v_sat_pos decomposes in balanced base-2^11 to [+1024, +1024, +1024, +1024, +1024, +31],
+    // v_sat_neg decomposes in balanced base-2^11 to [-1023, -1023, -1023, -1023, -1023, -31].
+    let mut v_pos_i128 = 31i128 << 55;
+    let mut v_neg_i128 = -(31i128 << 55);
+    for l in 0..5 {
+        v_pos_i128 += 1024i128 << (11 * l);
+        v_neg_i128 -= 1023i128 << (11 * l);
+    }
+    assert!(v_pos_i128 <= ((P - 1) / 2) as i128);
+    assert!(-v_neg_i128 <= ((P - 1) / 2) as i128);
+    let fp_sat_pos = Fp::new(v_pos_i128 as u64);
+    let fp_sat_neg = -Fp::new((-v_neg_i128) as u64);
+    let fp_half_p = Fp::new((P - 1) / 2);
+
+    let mut total_failures = 0usize;
+    let mut overall_max_jl = 0.0f64;
+    let mut overall_max_final = 0.0f64;
+    let mut hot_cases: Vec<String> = Vec::new();
+
+    for nv in [12usize, 13, 16, 18] {
+        // 1. Norm-1 (`Bit` and `Ternary`)
+        let norm1_params = AkitaParams::setup_norm1(nv, [0x41u8; 32]).unwrap();
+        let num_rings = norm1_params.shape.num_rings();
+        let n_col = norm1_params.shape.n_col;
+
+        let bit_cases: [(&str, Vec<u64>); 9] = [
+            ("bit_all_zeros", vec![0u64; num_rings]),
+            ("bit_all_ones", vec![u64::MAX; num_rings]),
+            ("bit_sqwave_32", vec![0x0000_0000_FFFF_FFFFu64; num_rings]),
+            ("bit_sqwave_48", vec![0x0000_FFFF_FFFF_FFFFu64; num_rings]),
+            ("bit_sqwave_49", vec![0x0001_FFFF_FFFF_FFFFu64; num_rings]),
+            ("bit_sqwave_hi32", vec![0xFFFF_FFFF_0000_0000u64; num_rings]),
+            ("bit_alternating", vec![0x5555_5555_5555_5555u64; num_rings]),
+            ("bit_phase_shifted_cols", {
+                (0..num_rings)
+                    .map(|r_idx| {
+                        let col = r_idx % n_col;
+                        let mut word = 0u64;
+                        for k in 0..64usize {
+                            if (k + col) % 71 < 35 {
+                                word |= 1u64 << k;
+                            }
+                        }
+                        word
+                    })
+                    .collect()
+            }),
+            ("bit_single_row_sq49", {
+                let mut w = vec![0u64; num_rings];
+                w[..n_col].fill(0x0001_FFFF_FFFF_FFFFu64);
+                w
+            }),
+        ];
+
+        for (label, words) in &bit_cases {
+            let st = commit_bits_packed(&norm1_params, words, [0x42u8; 32]);
+            ratio_probe::reset();
+            let outcomes: Vec<Result<(), ProveError>> = par::map_range(SEEDS, 1, |seed_idx| {
+                let mut rng = SplitMix64::new(0xB170_0000_0000u64 ^ ((nv as u64) << 16) ^ (seed_idx as u64));
+                let pt = random_point(&mut rng, nv);
+                let mut tr = Transcript::new(b"torture-bit");
+                tr.absorb(b"seed", &(seed_idx as u64).to_le_bytes());
+                let (v, pf) = prove_open(&norm1_params, &st, &pt, &mut tr)?;
+                let mut vtr = Transcript::new(b"torture-bit");
+                vtr.absorb(b"seed", &(seed_idx as u64).to_le_bytes());
+                verify_open(&norm1_params, &st.root, &pt, v, ColumnKind::Bit, None, &pf, &mut vtr)
+                    .expect("honest bit proof must verify");
+                if seed_idx == 0 {
+                    let wire = pf.to_bytes();
+                    let decoded = crate::prover::AkitaProof::from_bytes(&norm1_params, ColumnKind::Bit, &wire)
+                        .expect("canonical wire roundtrip");
+                    assert_eq!(decoded, pf);
+                }
+                Ok(())
+            });
+            let (max_jl, max_fin) = ratio_probe::read();
+            let jl_errs = outcomes.iter().filter(|r| matches!(r, Err(ProveError::JlProjection { .. }))).count();
+            let fin_errs = outcomes.iter().filter(|r| matches!(r, Err(ProveError::FinalL2 { .. }))).count();
+            let errs = outcomes.iter().filter(|r| r.is_err()).count();
+            total_failures += errs;
+            overall_max_jl = overall_max_jl.max(max_jl);
+            overall_max_final = overall_max_final.max(max_fin);
+            if errs > 0 || max_jl > 0.80 || max_fin > 0.80 {
+                hot_cases.push(format!(
+                    "nv={nv} {label}: errs={errs}/{SEEDS} (jl={jl_errs}, fin={fin_errs}) max_jl={max_jl:.4} max_fin={max_fin:.4}"
+                ));
+            }
+            eprintln!(
+                "[torture] nv={nv:2} {label:<24} errs={errs:3}/{SEEDS} (jl={jl_errs:2}, fin={fin_errs:2}) max_jl={max_jl:.4} max_fin={max_fin:.4}"
+            );
+        }
+
+        // 2. Ternary (`[-1, 0, +1]`, including `[+1; 35] || [-1; 29]` fundamental mode concentrator)
+        let pos_35 = (1u64 << 35) - 1;
+        let neg_29 = !pos_35;
+        let mut dense_rng = SplitMix64::new(0xD3A5_0000 ^ nv as u64);
+        let dense_pos: Vec<u64> = (0..num_rings).map(|_| dense_rng.next_u64()).collect();
+        let dense_neg: Vec<u64> = dense_pos.iter().map(|&p| !p).collect();
+        let tern_cases: [(&str, Vec<u64>, Vec<u64>); 5] = [
+            ("tern_all_pos1", vec![u64::MAX; num_rings], vec![0u64; num_rings]),
+            ("tern_sqwave_35_29", vec![pos_35; num_rings], vec![neg_29; num_rings]),
+            (
+                "tern_alternating",
+                vec![0x5555_5555_5555_5555u64; num_rings],
+                vec![0xAAAA_AAAA_AAAA_AAAAu64; num_rings],
+            ),
+            ("tern_dense_iid_pm1", dense_pos, dense_neg),
+            ("tern_single_row_35_29", {
+                let mut p = vec![0u64; num_rings];
+                p[..n_col].fill(pos_35);
+                p
+            }, {
+                let mut n = vec![0u64; num_rings];
+                n[..n_col].fill(neg_29);
+                n
+            }),
+        ];
+
+        for (label, pos_words, neg_words) in tern_cases {
+            let tile = PackedTernaryTile {
+                rows: 1,
+                cols: 1usize << nv,
+                num_rings_padded: num_rings,
+                pos_words,
+                neg_words,
+            };
+            let (st, _) = commit_ternary_packed(&norm1_params, &tile, [0x43u8; 32]);
+            ratio_probe::reset();
+            let outcomes: Vec<Result<(), ProveError>> = par::map_range(SEEDS, 1, |seed_idx| {
+                let mut rng = SplitMix64::new(0x7E24_0000_0000u64 ^ ((nv as u64) << 16) ^ (seed_idx as u64));
+                let pt = random_point(&mut rng, nv);
+                let mut tr = Transcript::new(b"torture-tern");
+                tr.absorb(b"seed", &(seed_idx as u64).to_le_bytes());
+                let (v, pf) = prove_open(&norm1_params, &st, &pt, &mut tr)?;
+                let mut vtr = Transcript::new(b"torture-tern");
+                vtr.absorb(b"seed", &(seed_idx as u64).to_le_bytes());
+                verify_open(&norm1_params, &st.root, &pt, v, ColumnKind::Ternary, None, &pf, &mut vtr)
+                    .expect("honest ternary proof must verify");
+                if seed_idx == 0 {
+                    let wire = pf.to_bytes();
+                    let decoded = crate::prover::AkitaProof::from_bytes(&norm1_params, ColumnKind::Ternary, &wire)
+                        .expect("canonical wire roundtrip");
+                    assert_eq!(decoded, pf);
+                }
+                Ok(())
+            });
+            let (max_jl, max_fin) = ratio_probe::read();
+            let jl_errs = outcomes.iter().filter(|r| matches!(r, Err(ProveError::JlProjection { .. }))).count();
+            let fin_errs = outcomes.iter().filter(|r| matches!(r, Err(ProveError::FinalL2 { .. }))).count();
+            let errs = outcomes.iter().filter(|r| r.is_err()).count();
+            total_failures += errs;
+            overall_max_jl = overall_max_jl.max(max_jl);
+            overall_max_final = overall_max_final.max(max_fin);
+            if errs > 0 || max_jl > 0.80 || max_fin > 0.80 {
+                hot_cases.push(format!(
+                    "nv={nv} {label}: errs={errs}/{SEEDS} (jl={jl_errs}, fin={fin_errs}) max_jl={max_jl:.4} max_fin={max_fin:.4}"
+                ));
+            }
+            eprintln!(
+                "[torture] nv={nv:2} {label:<24} errs={errs:3}/{SEEDS} (jl={jl_errs:2}, fin={fin_errs:2}) max_jl={max_jl:.4} max_fin={max_fin:.4}"
+            );
+        }
+
+        // 3. Blinded bridge mask (`with_mask`, `mask_counts = 1280`)
+        let mask_counts = 1280usize;
+        let mask_params = AkitaParams::setup_norm1_with_mask(nv, mask_counts, [0x44u8; 32]).unwrap();
+        let m_rings = mask_params.shape.num_rings();
+        let m_ncol = mask_params.shape.n_col;
+        let masks_sqwave: Vec<i64> = (0..mask_counts)
+            .map(|idx| if (idx % DEG71) < 35 { BRIDGE_MASK_MAX } else { -BRIDGE_MASK_MAX })
+            .collect();
+        let mut mask_rng = SplitMix64::new(0xAA55_0000 ^ nv as u64);
+        let eta = mask_rng.ext5();
+        let eta_powers: Vec<Ext5> = core::iter::successors(Some(Ext5::ONE), |p| Some(*p * eta))
+            .take(mask_counts)
+            .collect();
+        let mask_eval: Ext5 = masks_sqwave
+            .iter()
+            .zip(&eta_powers)
+            .map(|(&m, &ep)| ep.mul_base(fp_from_signed(m)))
+            .sum();
+
+        let mask_cases: [(&str, Vec<u64>); 5] = [
+            ("mask_all_zeros", vec![0u64; m_rings]),
+            ("mask_all_ones", vec![u64::MAX; m_rings]),
+            ("mask_sqwave_32", vec![0x0000_0000_FFFF_FFFFu64; m_rings]),
+            ("mask_sqwave_49", vec![0x0001_FFFF_FFFF_FFFFu64; m_rings]),
+            ("mask_single_row_sq49", {
+                let mut w = vec![0u64; m_rings];
+                w[..m_ncol].fill(0x0001_FFFF_FFFF_FFFFu64);
+                w
+            }),
+        ];
+
+        for (label, words) in &mask_cases {
+            let st = commit_bits_packed_with_mask(&mask_params, words, masks_sqwave.clone(), [0x45u8; 32]);
+            ratio_probe::reset();
+            let outcomes: Vec<Result<(), ProveError>> = par::map_range(SEEDS, 1, |seed_idx| {
+                let mut rng = SplitMix64::new(0x9A5C_0000_0000u64 ^ ((nv as u64) << 16) ^ (seed_idx as u64));
+                let form = PointEqForm { point: random_point(&mut rng, nv) };
+                let mc = BridgeMaskClaim { eta_powers: &eta_powers, mask_eval };
+                let mut tr = Transcript::new(b"torture-mask");
+                tr.absorb(b"seed", &(seed_idx as u64).to_le_bytes());
+                let (v, pf) = prove_open_linear_with_mask(&mask_params, &st, &form, Some(mc), &mut tr)?;
+                let mut vtr = Transcript::new(b"torture-mask");
+                vtr.absorb(b"seed", &(seed_idx as u64).to_le_bytes());
+                verify_open_linear_with_mask(
+                    &mask_params,
+                    &st.root,
+                    &form,
+                    v,
+                    ColumnKind::Bit,
+                    None,
+                    Some(mc),
+                    &pf,
+                    &mut vtr,
+                )
+                .expect("honest masked bit proof must verify");
+                Ok(())
+            });
+            let (max_jl, max_fin) = ratio_probe::read();
+            let jl_errs = outcomes.iter().filter(|r| matches!(r, Err(ProveError::JlProjection { .. }))).count();
+            let fin_errs = outcomes.iter().filter(|r| matches!(r, Err(ProveError::FinalL2 { .. }))).count();
+            let errs = outcomes.iter().filter(|r| r.is_err()).count();
+            total_failures += errs;
+            overall_max_jl = overall_max_jl.max(max_jl);
+            overall_max_final = overall_max_final.max(max_fin);
+            if errs > 0 || max_jl > 0.80 || max_fin > 0.80 {
+                hot_cases.push(format!(
+                    "nv={nv} {label}: errs={errs}/{SEEDS} (jl={jl_errs}, fin={fin_errs}) max_jl={max_jl:.4} max_fin={max_fin:.4}"
+                ));
+            }
+            eprintln!(
+                "[torture] nv={nv:2} {label:<24} errs={errs:3}/{SEEDS} (jl={jl_errs:2}, fin={fin_errs:2}) max_jl={max_jl:.4} max_fin={max_fin:.4}"
+            );
+        }
+
+        // 4. GeneralFp (saturated balanced limbs & correlated square-wave concentrators)
+        let fp_params = AkitaParams::setup(nv, [0x46u8; 32]).unwrap();
+        let n_scalars = fp_params.shape.num_scalars();
+        let fp_row_scalars = fp_params.shape.n_col * LEAF_SCALARS_PER_RING;
+
+        let sqwave_fp: Vec<Fp> = (0..n_scalars)
+            .map(|idx| if (idx & 63) < 35 { fp_sat_pos } else { fp_sat_neg })
+            .collect();
+        let alt_fp: Vec<Fp> = (0..n_scalars)
+            .map(|idx| if (idx & 1) == 0 { fp_sat_pos } else { fp_sat_neg })
+            .collect();
+        let mut single_row_fp = vec![Fp::ZERO; n_scalars];
+        single_row_fp[..fp_row_scalars].copy_from_slice(&sqwave_fp[..fp_row_scalars]);
+
+        let fp_cases: [(&str, Vec<Fp>); 5] = [
+            ("fp_const_half_p", vec![fp_half_p; n_scalars]),
+            ("fp_sat_all_pos1024", vec![fp_sat_pos; n_scalars]),
+            ("fp_sat_sqwave_35_29", sqwave_fp),
+            ("fp_sat_alternating", alt_fp),
+            ("fp_single_row_sqwave", single_row_fp),
+        ];
+
+        for (label, evals) in &fp_cases {
+            let st = commit_fp_int16(&fp_params, evals, [0x47u8; 32]);
+            ratio_probe::reset();
+            let outcomes: Vec<Result<(), ProveError>> = par::map_range(SEEDS, 1, |seed_idx| {
+                let mut rng = SplitMix64::new(0xF661_0000_0000u64 ^ ((nv as u64) << 16) ^ (seed_idx as u64));
+                let pt = random_point(&mut rng, nv);
+                let mut tr = Transcript::new(b"torture-fp");
+                tr.absorb(b"seed", &(seed_idx as u64).to_le_bytes());
+                let (v, pf) = prove_open(&fp_params, &st, &pt, &mut tr)?;
+                let mut vtr = Transcript::new(b"torture-fp");
+                vtr.absorb(b"seed", &(seed_idx as u64).to_le_bytes());
+                verify_open(&fp_params, &st.root, &pt, v, ColumnKind::GeneralFp, None, &pf, &mut vtr)
+                    .expect("honest GeneralFp proof must verify");
+                if seed_idx == 0 {
+                    let wire = pf.to_bytes();
+                    let decoded = crate::prover::AkitaProof::from_bytes(&fp_params, ColumnKind::GeneralFp, &wire)
+                        .expect("canonical wire roundtrip");
+                    assert_eq!(decoded, pf);
+                }
+                Ok(())
+            });
+            let (max_jl, max_fin) = ratio_probe::read();
+            let jl_errs = outcomes.iter().filter(|r| matches!(r, Err(ProveError::JlProjection { .. }))).count();
+            let fin_errs = outcomes.iter().filter(|r| matches!(r, Err(ProveError::FinalL2 { .. }))).count();
+            let errs = outcomes.iter().filter(|r| r.is_err()).count();
+            total_failures += errs;
+            overall_max_jl = overall_max_jl.max(max_jl);
+            overall_max_final = overall_max_final.max(max_fin);
+            if errs > 0 || max_jl > 0.80 || max_fin > 0.80 {
+                hot_cases.push(format!(
+                    "nv={nv} {label}: errs={errs}/{SEEDS} (jl={jl_errs}, fin={fin_errs}) max_jl={max_jl:.4} max_fin={max_fin:.4}"
+                ));
+            }
+            eprintln!(
+                "[torture] nv={nv:2} {label:<24} errs={errs:3}/{SEEDS} (jl={jl_errs:2}, fin={fin_errs:2}) max_jl={max_jl:.4} max_fin={max_fin:.4}"
+            );
+        }
+    }
+
+    eprintln!(
+        "[torture-summary] total_failures={total_failures} overall_max_jl={overall_max_jl:.4} overall_max_final={overall_max_final:.4} hot_cases={}",
+        hot_cases.len()
+    );
+    for hc in &hot_cases {
+        eprintln!("  HOT: {hc}");
+    }
+    assert_eq!(total_failures, 0, "adversarial completeness failures: {hot_cases:#?}");
+    assert!(
+        overall_max_jl <= 0.80 && overall_max_final <= 0.80,
+        "observed ratio exceeded 0.80 safety margin (max_jl={overall_max_jl:.4}, max_final={overall_max_final:.4}): {hot_cases:#?}"
+    );
 }
