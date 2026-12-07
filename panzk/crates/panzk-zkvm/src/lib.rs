@@ -67,12 +67,16 @@ pub mod angelic_cert;
 pub mod app_glue;
 pub mod bundle;
 pub mod program;
+pub mod residual_membrane;
 pub mod sem_vm;
 pub mod simd_jit;
 pub mod sorted_gap_nft;
 pub mod target_a;
 pub mod zero_copy_parser;
+pub mod zkhol;
+pub mod zkhol_circuit;
 pub mod zk;
+pub mod zklean;
 
 use program::*;
 
