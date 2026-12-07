@@ -5,6 +5,7 @@ import Dsig.CertCheckers.PolymatrixCceKat
 import Dsig.Rewrite.InteractionNet
 import Dsig.Rewrite.DpoAndCanonRelay
 import Dsig.Coalgebra.BisimUpTo
+import Dsig.Coalgebra.SymbolicBisimUpTo
 import Dsig.Automata.AdvancedZoo
 import Dsig.Automata.RegexNfa
 import Dsig.Kripke.ParityProgress
@@ -61,6 +62,7 @@ import Dsig.Automata.Compositional
 import Dsig.Automata.DcborTreeAut
 import Dsig.Category.OpenPiop
 import Dsig.Category.HypergraphOptic
+import Dsig.Category.BlindedPortZk
 import Dsig.Hypergraph.Ir
 import Dsig.Hypergraph.Net
 import Dsig.Hypergraph.Terms
@@ -205,6 +207,7 @@ import Dsig.ConcreteSecurity.Audit
 import Dsig.Spine.Wiring
 import Dsig.Spine.Circuit
 import Dsig.Spine.BinPcsBridge
+import Dsig.Spine.SheetpanIvcBridge
 import Dsig.BinField.Poly
 import Dsig.BinField.Algebra
 import Dsig.BinField.Quot
@@ -227,6 +230,7 @@ import Dsig.Automata.BuchiAndAfa
 import Dsig.Automata.RmfePacking
 import Dsig.Logic.TuAndSos
 import Dsig.Crypto.OuterLabSound
+import Dsig.Crypto.OuterLabHvzk
 import Dsig.Crypto.Ring71Crt
 import Dsig.Crypto.Ring71Fold
 import Dsig.Crypto.Gf162Field
@@ -241,7 +245,10 @@ import Dsig.Emit.P256.EcdsaLinkedSound
 import Dsig.Compiler.WRegion
 import Dsig.Compiler.CatenaLower
 import Dsig.Compiler.ZeroCopyParser
+import Dsig.Compiler.FutamuraWordMembrane
+import Dsig.Compiler.SlabCircuit
 import Dsig.ConcreteSecurity.SecurityTier
 import Dsig.Crypto.CircleP256
 import Dsig.Crypto.CosetZkBaseFold
 import Dsig.Crypto.GaloisRingRlweFba
+import Dsig.Certs.RankedReasonsZk
