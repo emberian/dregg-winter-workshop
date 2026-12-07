@@ -1,5 +1,5 @@
 //! IETF RFC 8439 `ChaCha20` stream cipher, `Poly1305` `mod (2^130 - 5)` authenticator, and
-//! composed `ChaCha20-Poly1305` AEAD on `dsig-spine` (plain [`XorAndCo`](crate::XorAndCo) and
+//! composed `ChaCha20-Poly1305` AEAD on `dsig-slab` (plain [`XorAndCo`](crate::XorAndCo) and
 //! zero-knowledge [`XorAndZkCo`](crate::zk::XorAndZkCo)).
 //!
 //! ### Exact Binary-Field Circuit Decomposition
@@ -19,15 +19,15 @@
 //!    * Links ChaCha20 block `0`'s keystream `(r, s)` to every Poly1305 step segment via [`Wiring`]
 //!      copy constraints (`equal_run`), links the shared 256-bit `key` across all ChaCha20 blocks,
 //!      chains `acc_out -> acc_in` across Poly1305 steps, and binds public `(nonce, aad, ciphertext, tag)`
-//!      while keeping `(key, plaintext, otk)` secret (and statistically hidden in `ZkSpineProver`).
+//!      while keeping `(key, plaintext, otk)` secret (and statistically hidden in `ZkSlabProver`).
 
 use std::sync::OnceLock;
 
 use dsig_binfield::{BinTarget, BinTranscript};
 use dsig_field::rng::XofRng;
-use dsig_spine::wiring::{Wiring, WiringProof, WiringZk, WiringZkProof};
-use dsig_spine::zk::{ZkCoProver, ZkOpening, ZkSpineProver, ZkSpineVerifier};
-use dsig_spine::{Layout, SpineOpening, SpineProver, SpineVerifier};
+use dsig_slab::wiring::{Wiring, WiringProof, WiringZk, WiringZkProof};
+use dsig_slab::zk::{ZkCoProver, ZkOpening, ZkSlabProver, ZkSlabVerifier};
+use dsig_slab::{Layout, SlabOpening, SlabProver, SlabVerifier};
 
 use crate::zk::{XorAndZkCo, XorAndZkProof};
 use crate::{Circuit, CircuitBuilder, Lin, XorAndCo, XorAndProof, const_word32, rotl_word32, xor_word32};
@@ -527,7 +527,7 @@ pub struct ChaCha20Poly1305Proof {
     pub chacha_proofs: Vec<XorAndProof>,
     pub poly_proofs: Vec<XorAndProof>,
     pub wiring_proof: WiringProof,
-    pub opening: SpineOpening,
+    pub opening: SlabOpening,
 }
 
 impl ChaCha20Poly1305Proof {
@@ -756,7 +756,7 @@ pub fn prove_chacha20_poly1305(
 
     let stmt = aead_statement_bytes(nonce, aad, &ciphertext, &tag);
     let mut t = BinTranscript::new(AEAD_SPINE_DOMAIN);
-    let mut prover = SpineProver::commit(layout, words, target, &stmt, &mut t)
+    let mut prover = SlabProver::commit(layout, words, target, &stmt, &mut t)
         .map_err(|e| format!("{e:?}"))?;
     let mut chacha_proofs = Vec::with_capacity(chacha_cos.len());
     for co in &chacha_cos {
@@ -831,7 +831,7 @@ pub fn verify_chacha20_poly1305(
 
     let stmt = aead_statement_bytes(nonce, aad, ciphertext, tag);
     let mut t = BinTranscript::new(AEAD_SPINE_DOMAIN);
-    let mut verifier = SpineVerifier::new(layout, &proof.opening.commitment, target, &stmt, &mut t)
+    let mut verifier = SlabVerifier::new(layout, &proof.opening.commitment, target, &stmt, &mut t)
         .map_err(|e| format!("{e:?}"))?;
     for (co, pr) in chacha_cos.iter().zip(&proof.chacha_proofs) {
         verifier.run(co, pr, &mut t).map_err(|e| format!("{e:?}"))?;
@@ -854,7 +854,7 @@ fn zk_aead_layout(chacha_names: &[String], poly_names: &[String]) -> Result<Layo
         seg_specs.push((n.as_str(), pvars));
     }
     let total_bits: usize = seg_specs.iter().map(|&(_, v)| 1usize << v).sum();
-    // Ensure `layout.bit_vars() >= 17` (`bit_vars + 1 >= 18` for `ZkSpineProver`).
+    // Ensure `layout.bit_vars() >= 17` (`bit_vars + 1 >= 18` for `ZkSlabProver`).
     if total_bits < (1 << 17) {
         seg_specs.push(("zk_pad", 16));
     }
@@ -862,7 +862,7 @@ fn zk_aead_layout(chacha_names: &[String], poly_names: &[String]) -> Result<Layo
 }
 
 /// Prove an entire RFC 8439 ChaCha20-Poly1305 AEAD encryption + Poly1305 tag in zero knowledge
-/// (`XorAndZkCo` + `WiringZk` on `ZkSpineProver`), keeping `(key, plaintext, otk)` hidden.
+/// (`XorAndZkCo` + `WiringZk` on `ZkSlabProver`), keeping `(key, plaintext, otk)` hidden.
 pub fn prove_chacha20_poly1305_zk(
     key: &[u8; 32],
     nonce: &[u8; 12],
@@ -918,7 +918,7 @@ pub fn prove_chacha20_poly1305_zk(
 
     let stmt = aead_statement_bytes(nonce, aad, &ciphertext, &tag);
     let mut t = BinTranscript::new(AEAD_ZK_DOMAIN);
-    let mut prover = ZkSpineProver::commit(layout, &data, &shapes, &stmt, rng, &mut t)
+    let mut prover = ZkSlabProver::commit(layout, &data, &shapes, &stmt, rng, &mut t)
         .map_err(|e| format!("{e:?}"))?;
     let mut chacha_proofs = Vec::with_capacity(chacha_cos.len());
     for co in &chacha_cos {
@@ -994,7 +994,7 @@ pub fn verify_chacha20_poly1305_zk(
 
     let stmt = aead_statement_bytes(nonce, aad, ciphertext, tag);
     let mut t = BinTranscript::new(AEAD_ZK_DOMAIN);
-    let mut verifier = ZkSpineVerifier::new(layout, &shapes, &proof.opening, &stmt, &mut t)
+    let mut verifier = ZkSlabVerifier::new(layout, &shapes, &proof.opening, &stmt, &mut t)
         .map_err(|e| format!("{e:?}"))?;
     for (co, pr) in chacha_cos.iter().zip(&proof.chacha_proofs) {
         verifier.run(co, pr, &mut t).map_err(|e| format!("{e:?}"))?;

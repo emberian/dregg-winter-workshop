@@ -1,4 +1,4 @@
-//! A committed `Keccak-GKR` or general `dsig-spine` proof whose table opening is one `Ring71` +
+//! A committed `Keccak-GKR` or general `dsig-slab` proof whose table opening is one `Ring71` +
 //! Outer-Committed `LaBRADOR` + Exact-`l_2` Tail proof.
 //!
 //! 1. [`crate::batch`]: all `GF(2^320)` claims on the table become one claim `T~(r) = v`;
@@ -24,7 +24,7 @@ use dsig_lattice_pcs::fold_rel::BridgeMaskClaim;
 use dsig_lattice_pcs::params::{AkitaParams, ColumnKind};
 use dsig_lattice_pcs::prover::{AkitaProof, prove_open_linear_with_mask};
 use dsig_lattice_pcs::verifier::{AkitaVerifyError, verify_open_linear_with_mask};
-use dsig_spine::{Bits, Claim, CoProver, CoVerifier, Layout};
+use dsig_slab::{Bits, Claim, CoProver, CoVerifier, Layout};
 
 use crate::batch::{BatchError, BatchProof, BinClaim, prove_batch, verify_batch};
 use crate::bridge::{
@@ -40,13 +40,13 @@ pub const CRS_SEED: [u8; 32] = *b"dsig-compress/ring71-crs/v2\0\0\0\0\0";
 /// while halving `bridge::weight_at` (`2^(n - 2)`) so total verification stays `<= 15 ms`.
 pub const DEFAULT_BRIDGE_L2: usize = 2;
 
-/// Default bridge high-bit split for [`SpineAkitaParams::new`]: `l2 = 0` (`320` blinded counts =
+/// Default bridge high-bit split for [`SlabAkitaParams::new`]: `l2 = 0` (`320` blinded counts =
 /// `1.40 KiB`), minimizing bridge overhead so `root + batch + bridge` stays `~4.2 KiB` alongside
 /// the `Ring71` `AkitaProof` opening (`~31–36 KiB`, well below `BinPcs`).
-pub const DEFAULT_SPINE_BRIDGE_L2: usize = 0;
+pub const DEFAULT_SLAB_BRIDGE_L2: usize = 0;
 
-/// Canonical 4-byte magic prefix for [`SpineAkitaProof::to_bytes`].
-pub const SPINE_AKITA_MAGIC: [u8; 4] = *b"SPA1";
+/// Canonical 4-byte magic prefix for [`SlabAkitaProof::to_bytes`].
+pub const SLAB_AKITA_MAGIC: [u8; 4] = *b"SPA1";
 
 const LABEL_SPINE_PARAMS: &[u8] = b"dsig-compress/spine-akita/params";
 const LABEL_SPINE_ROOT: &[u8] = b"dsig-compress/spine-akita/root";
@@ -443,13 +443,13 @@ pub fn verify_wrapped<E: From<WrapError>>(
 }
 
 // ------------------------------------------------------------------------------------------------
-// Generalized `dsig-spine` outer Akita wrap (`SpineAkitaParams` / `SpineAkitaProof`)
+// Generalized `dsig-slab` outer Akita wrap (`SlabAkitaParams` / `SlabAkitaProof`)
 // ------------------------------------------------------------------------------------------------
 
-/// Public parameters for compressing arbitrary `dsig-spine` multilinear claims on a `2^bit_vars`-bit
+/// Public parameters for compressing arbitrary `dsig-slab` multilinear claims on a `2^bit_vars`-bit
 /// table into one `Ring71` `AkitaProof` opening.
 #[derive(Clone)]
-pub struct SpineAkitaParams {
+pub struct SlabAkitaParams {
     pub bit_vars: usize,
     /// Low index bits summed over by the parity bridge (`bridge_l2 = bit_vars - bridge_l1`).
     pub bridge_l1: usize,
@@ -457,13 +457,13 @@ pub struct SpineAkitaParams {
     pub akita: Arc<AkitaParams>,
 }
 
-impl SpineAkitaParams {
-    /// Build parameters for a `2^bit_vars`-bit table using [`DEFAULT_SPINE_BRIDGE_L2`] (`l2 = 0`).
+impl SlabAkitaParams {
+    /// Build parameters for a `2^bit_vars`-bit table using [`DEFAULT_SLAB_BRIDGE_L2`] (`l2 = 0`).
     pub fn new(bit_vars: usize) -> Option<Self> {
-        Self::with_bridge_l2(bit_vars, DEFAULT_SPINE_BRIDGE_L2)
+        Self::with_bridge_l2(bit_vars, DEFAULT_SLAB_BRIDGE_L2)
     }
 
-    /// Build parameters directly from a `dsig-spine` [`Layout`].
+    /// Build parameters directly from a `dsig-slab` [`Layout`].
     pub fn for_layout(layout: &Layout) -> Option<Self> {
         Self::new(layout.bit_vars())
     }
@@ -501,7 +501,7 @@ impl SpineAkitaParams {
     /// Canonical transcript encoding of the spine Akita parameters.
     pub fn descriptor(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(4 + 16 + 64);
-        out.extend_from_slice(&SPINE_AKITA_MAGIC);
+        out.extend_from_slice(&SLAB_AKITA_MAGIC);
         out.extend_from_slice(&(self.bit_vars as u64).to_le_bytes());
         out.extend_from_slice(&(self.bridge_l1 as u64).to_le_bytes());
         out.extend_from_slice(&self.akita.transcript_descriptor());
@@ -509,23 +509,23 @@ impl SpineAkitaParams {
     }
 }
 
-/// Prover commitment state returned by [`commit_spine_akita`] and consumed by [`prove_spine_akita`].
+/// Prover commitment state returned by [`commit_slab_akita`] and consumed by [`prove_slab_akita`].
 ///
 /// The inner [`AkitaProverState`] (containing the one-time parity mask `mask_raw`) is `pub(crate)`
 /// and non-`Clone` so external callers cannot extract or reuse the commitment's parity mask.
-pub struct SpineAkitaCommitState {
+pub struct SlabAkitaCommitState {
     pub(crate) state: AkitaProverState,
 }
 
-impl SpineAkitaCommitState {
+impl SlabAkitaCommitState {
     pub fn root(&self) -> &AkitaCommitment {
         &self.state.root
     }
 }
 
-/// Byte breakdown of a serialized [`SpineAkitaProof`].
+/// Byte breakdown of a serialized [`SlabAkitaProof`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SpineAkitaBytes {
+pub struct SlabAkitaBytes {
     pub magic: usize,
     pub root: usize,
     pub batch: usize,
@@ -533,25 +533,25 @@ pub struct SpineAkitaBytes {
     pub opening: usize,
 }
 
-impl SpineAkitaBytes {
+impl SlabAkitaBytes {
     pub fn total(&self) -> usize {
         self.magic + self.root + self.batch + self.bridge + self.opening
     }
 }
 
-/// Compressed `Ring71` Akita opening discharging an arbitrary slice of `dsig-spine` [`Claim`]s.
+/// Compressed `Ring71` Akita opening discharging an arbitrary slice of `dsig-slab` [`Claim`]s.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SpineAkitaProof {
+pub struct SlabAkitaProof {
     pub root: AkitaCommitment,
     pub batch: BatchProof,
     pub bridge: BridgeProof,
     pub opening: AkitaProof,
 }
 
-impl SpineAkitaProof {
-    pub fn bytes(&self, params: &SpineAkitaParams) -> SpineAkitaBytes {
-        SpineAkitaBytes {
-            magic: SPINE_AKITA_MAGIC.len(),
+impl SlabAkitaProof {
+    pub fn bytes(&self, params: &SlabAkitaParams) -> SlabAkitaBytes {
+        SlabAkitaBytes {
+            magic: SLAB_AKITA_MAGIC.len(),
             root: params.akita.commit_wire_bytes(),
             batch: self.batch.byte_len(),
             bridge: BridgeProof::byte_len_for(params.bridge_l1, params.bridge_l2()),
@@ -560,9 +560,9 @@ impl SpineAkitaProof {
     }
 
     /// Canonical binary encoding: `b"SPA1" | root | batch | bridge | opening`.
-    pub fn to_bytes(&self, params: &SpineAkitaParams) -> Vec<u8> {
+    pub fn to_bytes(&self, params: &SlabAkitaParams) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.bytes(params).total());
-        out.extend_from_slice(&SPINE_AKITA_MAGIC);
+        out.extend_from_slice(&SLAB_AKITA_MAGIC);
         out.extend_from_slice(&self.root.to_wire_bytes());
         out.extend_from_slice(&self.batch.to_bytes());
         out.extend_from_slice(&self.bridge.to_bytes(params.bridge_l1));
@@ -570,12 +570,12 @@ impl SpineAkitaProof {
         out
     }
 
-    /// Decode a canonical [`SpineAkitaProof`]; returns `None` on bad magic, invalid params,
+    /// Decode a canonical [`SlabAkitaProof`]; returns `None` on bad magic, invalid params,
     /// truncation, or trailing bytes.
-    pub fn from_bytes(params: &SpineAkitaParams, bytes: &[u8]) -> Option<Self> {
+    pub fn from_bytes(params: &SlabAkitaParams, bytes: &[u8]) -> Option<Self> {
         params.check().ok()?;
-        let (magic, rest) = bytes.split_at_checked(SPINE_AKITA_MAGIC.len())?;
-        if magic != SPINE_AKITA_MAGIC {
+        let (magic, rest) = bytes.split_at_checked(SLAB_AKITA_MAGIC.len())?;
+        if magic != SLAB_AKITA_MAGIC {
             return None;
         }
         let (root, rest) = rest.split_at_checked(params.akita.commit_wire_bytes())?;
@@ -589,14 +589,14 @@ impl SpineAkitaProof {
     }
 }
 
-/// Commit a `dsig-spine` [`Bits`] table under [`SpineAkitaParams`] using `rng` and bind the
+/// Commit a `dsig-slab` [`Bits`] table under [`SlabAkitaParams`] using `rng` and bind the
 /// parameters and commitment root into `t` before any coprocessor runs.
-pub fn commit_spine_akita(
-    params: &SpineAkitaParams,
+pub fn commit_slab_akita(
+    params: &SlabAkitaParams,
     table: &Bits<'_>,
     rng: &mut XofRng,
     t: &mut BinTranscript,
-) -> Result<SpineAkitaCommitState, WrapError> {
+) -> Result<SlabAkitaCommitState, WrapError> {
     params.check()?;
     if table.layout.bit_vars() != params.bit_vars || table.words.len() != table.layout.words() {
         return Err(WrapError::Shape);
@@ -607,22 +607,22 @@ pub fn commit_spine_akita(
     let state = commit_bits_packed_with_mask(&params.akita, table.words, masks, blinder_seed);
     t.absorb(LABEL_SPINE_PARAMS, &params.descriptor());
     t.absorb(LABEL_SPINE_ROOT, &state.root.to_wire_bytes());
-    Ok(SpineAkitaCommitState { state })
+    Ok(SlabAkitaCommitState { state })
 }
 
-/// [`commit_spine_akita`] seeded from the OS CSPRNG (`XofRng::from_os()`).
-pub fn commit_spine_akita_os(
-    params: &SpineAkitaParams,
+/// [`commit_slab_akita`] seeded from the OS CSPRNG (`XofRng::from_os()`).
+pub fn commit_slab_akita_os(
+    params: &SlabAkitaParams,
     table: &Bits<'_>,
     t: &mut BinTranscript,
-) -> Result<SpineAkitaCommitState, WrapError> {
+) -> Result<SlabAkitaCommitState, WrapError> {
     let mut rng = XofRng::from_os().expect("OS CSPRNG unavailable");
-    commit_spine_akita(params, table, &mut rng, t)
+    commit_slab_akita(params, table, &mut rng, t)
 }
 
-/// Verifier-side binding matching [`commit_spine_akita`]: call before running coprocessor verifiers.
-pub fn bind_spine_akita(
-    params: &SpineAkitaParams,
+/// Verifier-side binding matching [`commit_slab_akita`]: call before running coprocessor verifiers.
+pub fn bind_slab_akita(
+    params: &SlabAkitaParams,
     root: &AkitaCommitment,
     t: &mut BinTranscript,
 ) -> Result<(), WrapError> {
@@ -635,18 +635,18 @@ pub fn bind_spine_akita(
     Ok(())
 }
 
-/// Discharge an arbitrary non-empty slice of `dsig-spine` [`Claim`]s against a committed
-/// [`SpineAkitaCommitState`] on the shared [`BinTranscript`].
+/// Discharge an arbitrary non-empty slice of `dsig-slab` [`Claim`]s against a committed
+/// [`SlabAkitaCommitState`] on the shared [`BinTranscript`].
 ///
 /// Consumes `commit` by value so the commit-time one-time parity mask `mask_raw` cannot be reused
 /// across two openings.
-pub fn prove_spine_akita(
-    params: &SpineAkitaParams,
+pub fn prove_slab_akita(
+    params: &SlabAkitaParams,
     table: &Bits<'_>,
-    commit: SpineAkitaCommitState,
+    commit: SlabAkitaCommitState,
     claims: &[Claim],
     t: &mut BinTranscript,
-) -> Result<SpineAkitaProof, WrapError> {
+) -> Result<SlabAkitaProof, WrapError> {
     params.check()?;
     if table.layout.bit_vars() != params.bit_vars
         || table.words.len() != table.layout.words()
@@ -664,16 +664,16 @@ pub fn prove_spine_akita(
     let (value, opening) = prove_open_linear_with_mask(&params.akita, &commit.state, &form, Some(mc), t.inner_mut())
         .map_err(WrapError::Proving)?;
     debug_assert_eq!(value, form.value);
-    Ok(SpineAkitaProof { root: commit.state.root.clone(), batch, bridge, opening })
+    Ok(SlabAkitaProof { root: commit.state.root.clone(), batch, bridge, opening })
 }
 
-/// Verify a [`SpineAkitaProof`] discharging `claims` against `expected_root` on the shared
+/// Verify a [`SlabAkitaProof`] discharging `claims` against `expected_root` on the shared
 /// [`BinTranscript`].
-pub fn verify_spine_akita(
-    params: &SpineAkitaParams,
+pub fn verify_slab_akita(
+    params: &SlabAkitaParams,
     expected_root: &AkitaCommitment,
     claims: &[Claim],
-    proof: &SpineAkitaProof,
+    proof: &SlabAkitaProof,
     t: &mut BinTranscript,
 ) -> Result<(), WrapError> {
     params.check()?;
@@ -705,20 +705,20 @@ pub fn verify_spine_akita(
     .map_err(WrapError::Opening)
 }
 
-/// High-level `dsig-spine` prover driver backed by [`SpineAkitaProof`] instead of `BinPcs`.
-pub struct SpineAkitaProver {
-    params: SpineAkitaParams,
+/// High-level `dsig-slab` prover driver backed by [`SlabAkitaProof`] instead of `BinPcs`.
+pub struct SlabAkitaProver {
+    params: SlabAkitaParams,
     layout: Layout,
     words: Vec<u64>,
-    commit: SpineAkitaCommitState,
+    commit: SlabAkitaCommitState,
     claims: Vec<Claim>,
     runs: usize,
 }
 
-impl SpineAkitaProver {
+impl SlabAkitaProver {
     /// Commit `words` (length `layout.words()`), bind `statement` and the Akita root into `t`.
     pub fn commit(
-        params: SpineAkitaParams,
+        params: SlabAkitaParams,
         layout: Layout,
         words: Vec<u64>,
         statement: &[u8],
@@ -730,7 +730,7 @@ impl SpineAkitaProver {
         }
         t.absorb(LABEL_SPINE_STATEMENT, statement);
         let bits = Bits { layout: &layout, words: &words };
-        let commit = commit_spine_akita(&params, &bits, rng, t)?;
+        let commit = commit_slab_akita(&params, &bits, rng, t)?;
         Ok(Self { params, layout, words, commit, claims: Vec::new(), runs: 0 })
     }
 
@@ -742,7 +742,7 @@ impl SpineAkitaProver {
         self.commit.root()
     }
 
-    /// Run a transparent `dsig-spine` coprocessor on the shared table and record its claims.
+    /// Run a transparent `dsig-slab` coprocessor on the shared table and record its claims.
     pub fn run<C: CoProver>(&mut self, co: &C, rng: &mut XofRng, t: &mut BinTranscript) -> Result<C::Proof, C::Error> {
         t.absorb(LABEL_SPINE_RUN, &(self.runs as u64).to_le_bytes());
         self.runs += 1;
@@ -757,26 +757,26 @@ impl SpineAkitaProver {
         self.claims.extend(claims);
     }
 
-    /// Discharge all collected claims into one compressed [`SpineAkitaProof`].
-    pub fn open(self, t: &mut BinTranscript) -> Result<SpineAkitaProof, WrapError> {
+    /// Discharge all collected claims into one compressed [`SlabAkitaProof`].
+    pub fn open(self, t: &mut BinTranscript) -> Result<SlabAkitaProof, WrapError> {
         let bits = Bits { layout: &self.layout, words: &self.words };
-        prove_spine_akita(&self.params, &bits, self.commit, &self.claims, t)
+        prove_slab_akita(&self.params, &bits, self.commit, &self.claims, t)
     }
 }
 
-/// High-level `dsig-spine` verifier driver matching [`SpineAkitaProver`].
-pub struct SpineAkitaVerifier {
-    params: SpineAkitaParams,
+/// High-level `dsig-slab` verifier driver matching [`SlabAkitaProver`].
+pub struct SlabAkitaVerifier {
+    params: SlabAkitaParams,
     layout: Layout,
     root: AkitaCommitment,
     claims: Vec<Claim>,
     runs: usize,
 }
 
-impl SpineAkitaVerifier {
+impl SlabAkitaVerifier {
     /// Bind `statement` and `root` into `t` before running coprocessor verifiers.
     pub fn new(
-        params: SpineAkitaParams,
+        params: SlabAkitaParams,
         layout: Layout,
         root: &AkitaCommitment,
         statement: &[u8],
@@ -786,7 +786,7 @@ impl SpineAkitaVerifier {
             return Err(WrapError::Shape);
         }
         t.absorb(LABEL_SPINE_STATEMENT, statement);
-        bind_spine_akita(&params, root, t)?;
+        bind_slab_akita(&params, root, t)?;
         Ok(Self { params, layout, root: root.clone(), claims: Vec::new(), runs: 0 })
     }
 
@@ -809,10 +809,10 @@ impl SpineAkitaVerifier {
     }
 
     /// Verify `opening` against the bound root and every recorded claim.
-    pub fn finish(self, opening: &SpineAkitaProof, t: &mut BinTranscript) -> Result<(), WrapError> {
+    pub fn finish(self, opening: &SlabAkitaProof, t: &mut BinTranscript) -> Result<(), WrapError> {
         if opening.root != self.root {
             return Err(WrapError::RootMismatch);
         }
-        verify_spine_akita(&self.params, &self.root, &self.claims, opening, t)
+        verify_slab_akita(&self.params, &self.root, &self.claims, opening, t)
     }
 }

@@ -10,7 +10,7 @@
 //! `&` instruction and its output words *are* the segment.
 //!
 //! **Assertions.** Each form `F` in `asserts` adds an outer row `(a, b, c) = (0, 0, F)`, so the
-//! zero-check enforces `F(w_l) = 0` in every lane: no [`dsig_spine::wiring::Wiring`] constant
+//! zero-check enforces `F(w_l) = 0` in every lane: no [`dsig_slab::wiring::Wiring`] constant
 //! per lane, and the verifier pays for `F` once.
 //!
 //! **Protocol.** With rows `0 .. R` the circuit's (`c_k = C_k(w) + w(out_k)`) followed by the
@@ -40,8 +40,8 @@ use dsig_binfield::poly::{eq_eval, eq_table};
 use dsig_binfield::{BinExt, BinTranscript};
 use dsig_field::rng::XofRng;
 use dsig_field::sumcheck::verify_rounds;
-use dsig_spine::wiring::codec::{Reader, Writer};
-use dsig_spine::{Bits, Claim, CoProver, CoVerifier, Layout, SegId};
+use dsig_slab::wiring::codec::{Reader, Writer};
+use dsig_slab::{Bits, Claim, CoProver, CoVerifier, Layout, SegId};
 
 use crate::{Circuit, Lin, XorAndError, XorAndProof};
 
@@ -72,7 +72,7 @@ fn get_proof(bytes: &[u8]) -> Option<(Vec<Vec<BinExt>>, [BinExt; 3], Vec<Vec<Bin
 }
 
 impl XorAndProof {
-    /// `outer finals inner value` in the encoding of [`dsig_spine::wiring::codec`].
+    /// `outer finals inner value` in the encoding of [`dsig_slab::wiring::codec`].
     pub fn to_bytes(&self) -> Vec<u8> {
         put_proof(&self.outer, &self.finals, &self.inner, self.value)
     }
@@ -96,7 +96,7 @@ pub struct SimdXorAndProof {
 }
 
 impl SimdXorAndProof {
-    /// `outer finals inner value` in the encoding of [`dsig_spine::wiring::codec`].
+    /// `outer finals inner value` in the encoding of [`dsig_slab::wiring::codec`].
     pub fn to_bytes(&self) -> Vec<u8> {
         put_proof(&self.outer, &self.finals, &self.inner, self.value)
     }
@@ -643,10 +643,10 @@ mod tests {
     use super::rollup::*;
     use super::*;
     use dsig_binfield::BinTarget;
-    use dsig_spine::keccak::{KeccakCo, KeccakSponge1BlockCo, SpongeProof, Variant};
-    use dsig_spine::self_shout::{SelfShoutCo, SelfShoutProof, ShoutDigitBase};
-    use dsig_spine::wiring::{Wiring, WiringProof};
-    use dsig_spine::{SpineError, SpineOpening, SpineProver, SpineVerifier};
+    use dsig_slab::keccak::{KeccakCo, KeccakSponge1BlockCo, SpongeProof, Variant};
+    use dsig_slab::self_shout::{SelfShoutCo, SelfShoutProof, ShoutDigitBase};
+    use dsig_slab::wiring::{Wiring, WiringProof};
+    use dsig_slab::{SlabError, SlabOpening, SlabProver, SlabVerifier};
     use std::time::{Duration, Instant};
 
     /// Honest lanes of the step circuit: a chain of `B` updates of one tree.
@@ -880,7 +880,7 @@ mod tests {
         let sponge = KeccakSponge1BlockCo::new(Variant::Keccak24, bt.layout.id("sponge").unwrap(), 1, 8, 0x01).unwrap();
         let mut rng = XofRng::from_seed([2; 32]);
         let mut t = BinTranscript::new(b"rollup-batch");
-        let mut sp = SpineProver::commit(bt.layout.clone(), bt.words.clone(), target, &bt.digest, &mut t).unwrap();
+        let mut sp = SlabProver::commit(bt.layout.clone(), bt.words.clone(), target, &bt.digest, &mut t).unwrap();
         let p1 = sp.run(&simd, &mut rng, &mut t).unwrap();
         let p2 = sp.run(&shout, &mut rng, &mut t).unwrap();
         let p3 = sp.run(&sponge, &mut rng, &mut t).unwrap();
@@ -892,10 +892,10 @@ mod tests {
     #[derive(Debug, PartialEq)]
     enum Reject {
         Decode,
-        Simd(SpineError<XorAndError>),
-        Shout(SpineError<dsig_spine::SelfShoutError>),
-        Sponge(SpineError<dsig_spine::SpongeError>),
-        Wiring(SpineError<dsig_spine::WiringError>),
+        Simd(SlabError<XorAndError>),
+        Shout(SlabError<dsig_slab::SelfShoutError>),
+        Sponge(SlabError<dsig_slab::SpongeError>),
+        Wiring(SlabError<dsig_slab::WiringError>),
         Opening(dsig_binfield::BinPcsError),
     }
 
@@ -910,13 +910,13 @@ mod tests {
         let simd = SimdXorAndCo::new(&bt.layout, "steps", &bt.circuit, LANES_LOG, bt.asserts.clone()).unwrap();
         let shout = SelfShoutCo::new(&bt.layout, "arena", "reads", ARENA_LOG, LANES_LOG, 6, ShoutDigitBase::Base4).unwrap();
         let sponge = KeccakSponge1BlockCo::new(Variant::Keccak24, bt.layout.id("sponge").unwrap(), 1, 8, 0x01).unwrap();
-        let opening = SpineOpening::from_bytes(&p.opening).ok_or(Reject::Decode)?;
+        let opening = SlabOpening::from_bytes(&p.opening).ok_or(Reject::Decode)?;
         let p1 = SimdXorAndProof::from_bytes(&p.simd).ok_or(Reject::Decode)?;
         let p2 = SelfShoutProof::from_bytes(&p.shout).ok_or(Reject::Decode)?;
         let p3 = SpongeProof::from_bytes(&p.sponge).ok_or(Reject::Decode)?;
         let p4 = WiringProof::from_bytes(&p.wiring).ok_or(Reject::Decode)?;
         let mut t = BinTranscript::new(b"rollup-batch");
-        let mut sv = SpineVerifier::new(bt.layout.clone(), &opening.commitment, target, digest, &mut t).unwrap();
+        let mut sv = SlabVerifier::new(bt.layout.clone(), &opening.commitment, target, digest, &mut t).unwrap();
         lap(0);
         sv.run(&simd, &p1, &mut t).map_err(Reject::Simd)?;
         lap(1);

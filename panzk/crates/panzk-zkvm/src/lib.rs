@@ -17,12 +17,12 @@
 //! **Statement.** For public `base` and `digest`: there is a message whose magic and length are
 //! right and whose payload hashes to `digest`. The message is secret.
 //!
-//! **Proof.** One `BinPcs` bit table ([`dsig_spine`]) with these coprocessors:
+//! **Proof.** One `BinPcs` bit table ([`dsig_slab`]) with these coprocessors:
 //!
 //! * `prog`: the boolean circuit the verified compiler (`lean/PanZk/Compile`) produces for the
 //!   function with its effects externalized, as the binary gate table
 //!   (`PanZk.Zkvm.BinaryCircuit`, emitted by `panzk-zkvm-emit gates`), checked over `GF(2)` by
-//!   [`dsig_spine::circuit`]. Every load is a *request* variable holding the address and a
+//!   [`dsig_slab::circuit`]. Every load is a *request* variable holding the address and a
 //!   *response* variable holding the value; the call is `k + 4` request variables. The program's
 //!   input and output state are the wires of the circuit's input and output rows.
 //! * `sha{b}`: one SHA-256 compression per block of the padded payload, by one of two backends
@@ -55,11 +55,11 @@ use dsig_binfield::{BinTarget, BinTranscript};
 use dsig_field::rng::XofRng;
 use dsig_realcrypto::sha256::{CompressionTrace, H0, hash_trace, pad};
 use dsig_realcrypto::sha256_circuit::{FIN_ROW, Sha256Circuit, TABLE as SHA_TABLE};
-use dsig_spine::circuit::{CircuitCo, CircuitProof, CircuitTable, Wire};
-use dsig_spine::piop::{PiopMap, PiopProver, PiopSpineProof, PiopVerifier};
-use dsig_spine::twist::{self, TwistCo, TwistZkCo};
-use dsig_spine::wiring::{Wiring, WiringProof};
-use dsig_spine::{Layout, SpineOpening, SpineProver, SpineVerifier};
+use dsig_slab::circuit::{CircuitCo, CircuitProof, CircuitTable, Wire};
+use dsig_slab::piop::{PiopMap, PiopProver, PiopSlabProof, PiopVerifier};
+use dsig_slab::twist::{self, TwistCo, TwistZkCo};
+use dsig_slab::wiring::{Wiring, WiringProof};
+use dsig_slab::{Layout, SlabOpening, SlabProver, SlabVerifier};
 use dsig_twist::{ColumnId, Cycle, Init, TwistProof, TwistWitness};
 use panzk_xorand::{Circuit as XorAndCircuit, XorAndCo, XorAndProof};
 
@@ -212,7 +212,7 @@ impl ProgProof {
 /// The proof of one block's compression.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShaProof {
-    Fp(PiopSpineProof),
+    Fp(PiopSlabProof),
     XorAnd(XorAndProof),
 }
 
@@ -235,7 +235,7 @@ impl ShaProof {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SliceProof {
-    pub opening: SpineOpening,
+    pub opening: SlabOpening,
     /// Absent only under [`Checks`] with `prog` off.
     pub prog: Option<ProgProof>,
     /// One per block.
@@ -733,7 +733,7 @@ impl System {
 
     /// Whether `words` satisfies the wiring of `checks`.
     pub fn wiring_holds(&self, checks: &Checks, words: &[u64]) -> bool {
-        checks.wiring.holds(&dsig_spine::Bits { layout: &self.layout, words })
+        checks.wiring.holds(&dsig_slab::Bits { layout: &self.layout, words })
     }
 
     /// The checks of the real verifier.
@@ -747,7 +747,7 @@ impl System {
     pub fn prove(&self, stmt: &Statement, msg: &Message, seed: [u8; 32]) -> Result<SliceProof, SliceError> {
         let words = self.table(stmt, msg)?;
         let checks = self.checks(stmt);
-        if !checks.wiring.holds(&dsig_spine::Bits { layout: &self.layout, words: &words }) {
+        if !checks.wiring.holds(&dsig_slab::Bits { layout: &self.layout, words: &words }) {
             return Err(SliceError::WitnessMismatch("the program does not accept this message for this statement"));
         }
         self.prove_table(stmt, msg, words, &checks, seed)
@@ -809,7 +809,7 @@ impl System {
             Sha::XorAnd(_) => Vec::new(),
         };
         lap(&mut times.commit);
-        let mut p = SpineProver::commit(self.layout.clone(), words, TARGET, &statement_bytes(stmt), &mut t).map_err(|e| fail(format!("{e:?}")))?;
+        let mut p = SlabProver::commit(self.layout.clone(), words, TARGET, &statement_bytes(stmt), &mut t).map_err(|e| fail(format!("{e:?}")))?;
         lap(&mut times.commit);
         let prog = match checks.prog {
             true => Some(match self.prog_xorand() {
@@ -861,7 +861,7 @@ impl System {
         };
         let rejected = |coprocessor: &'static str| move |reason: String| SliceError::Rejected { coprocessor, reason };
         let mut t = BinTranscript::new(PROTOCOL);
-        let mut v = SpineVerifier::new(self.layout.clone(), &proof.opening.commitment, TARGET, &statement_bytes(stmt), &mut t)
+        let mut v = SlabVerifier::new(self.layout.clone(), &proof.opening.commitment, TARGET, &statement_bytes(stmt), &mut t)
             .map_err(|e| SliceError::Opening(format!("{e:?}")))?;
         match (checks.prog, &proof.prog) {
             (true, Some(prog)) => match (self.prog_xorand(), prog) {

@@ -2,7 +2,7 @@
 //! and the digest public, the block secret, the digest pinned by wiring):
 //!
 //! * `fp`: today's coprocessor, the `F_p` descriptor of `dsig-realcrypto` through `dsig-piop`
-//!   and its two BitZ bridges (`dsig_spine::piop`);
+//!   and its two BitZ bridges (`dsig_slab::piop`);
 //! * `xorand`: the Lean-emitted AND-constraint circuit of this crate on one `2^15` segment.
 //!
 //! Median of `RUNS` (default 5). Build with `-C target-cpu=native` so the binary-field
@@ -14,9 +14,9 @@ use dsig_binfield::{BinTarget, BinTranscript};
 use dsig_field::rng::XofRng;
 use dsig_realcrypto::sha256::{H0, compress};
 use dsig_realcrypto::sha256_circuit::{FIN_ROW, Sha256Circuit, TABLE};
-use dsig_spine::piop::{PiopMap, PiopProver, PiopVerifier};
-use dsig_spine::wiring::Wiring;
-use dsig_spine::{Layout, SpineProver, SpineVerifier};
+use dsig_slab::piop::{PiopMap, PiopProver, PiopVerifier};
+use dsig_slab::wiring::Wiring;
+use dsig_slab::{Layout, SlabProver, SlabVerifier};
 use panzk_xorand::{Circuit, SHA256, XorAndCo, sha256_inputs};
 
 const TARGET: BinTarget = BinTarget::Qrom128;
@@ -78,7 +78,7 @@ fn xorand(block: &[u8; 64], h: &[u32; 8], runs: usize) {
         let mut words = vec![0u64; layout.words()];
         co.fill(&layout, &wires, &mut words);
         let mut t = BinTranscript::new(b"bench");
-        let mut p = SpineProver::commit(layout.clone(), words, TARGET, b"", &mut t).unwrap();
+        let mut p = SlabProver::commit(layout.clone(), words, TARGET, b"", &mut t).unwrap();
         let c0 = Instant::now();
         let sha = p.run(&co, &mut rng, &mut t).unwrap();
         let co_time = c0.elapsed();
@@ -89,7 +89,7 @@ fn xorand(block: &[u8; 64], h: &[u32; 8], runs: usize) {
         let prove = start.elapsed();
         let start = Instant::now();
         let mut t = BinTranscript::new(b"bench");
-        let mut v = SpineVerifier::new(layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
+        let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
         v.run(&co, &sha, &mut t).unwrap();
         v.run(&wiring, &wire, &mut t).unwrap();
         v.finish(&opening.pcs, &mut t).unwrap();
@@ -123,7 +123,7 @@ fn fp(block: &[u8; 64], h: &[u32; 8], runs: usize) {
         let mut words = vec![0u64; layout.words()];
         map.fill(&layout, &witness, &mut words).unwrap();
         let mut t = BinTranscript::new(b"bench");
-        let mut p = SpineProver::commit(layout.clone(), words, TARGET, b"", &mut t).unwrap();
+        let mut p = SlabProver::commit(layout.clone(), words, TARGET, b"", &mut t).unwrap();
         let c0 = Instant::now();
         let sha = p.run(&PiopProver { map: &map, witness: &witness }, &mut rng, &mut t).unwrap();
         let co_time = c0.elapsed();
@@ -134,7 +134,7 @@ fn fp(block: &[u8; 64], h: &[u32; 8], runs: usize) {
         let prove = start.elapsed();
         let start = Instant::now();
         let mut t = BinTranscript::new(b"bench");
-        let mut v = SpineVerifier::new(layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
+        let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
         v.run(&PiopVerifier { map: &map, public: &public }, &sha, &mut t).unwrap();
         v.run(&wiring, &wire, &mut t).unwrap();
         v.finish(&opening.pcs, &mut t).unwrap();

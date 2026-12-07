@@ -17,6 +17,7 @@ public import Qsag.Tactic.AssuranceKit
 public import Qsag.Tactic.AuditRegistry
 public import Qsag.Tactic.CathedralKit
 public import Qsag.Tactic.Prelude
+public import Qsag.Tactic.WireMagic
 
 -- Qsag/Spec
 public import Qsag.Spec.Algebra

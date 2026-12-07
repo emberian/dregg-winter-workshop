@@ -1,5 +1,5 @@
 //! Official BLAKE3 and IETF RFC 8439 `ChaCha20-Poly1305` test vectors, plain (`XorAndCo`) and
-//! zero-knowledge (`XorAndZkCo`) `dsig-spine` proofs, and soundness / tamper falsifier tests.
+//! zero-knowledge (`XorAndZkCo`) `dsig-slab` proofs, and soundness / tamper falsifier tests.
 
 use dsig_binfield::{BinExt, BinTarget};
 use dsig_field::rng::XofRng;

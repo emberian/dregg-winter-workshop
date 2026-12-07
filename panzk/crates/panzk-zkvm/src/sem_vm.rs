@@ -1,4 +1,4 @@
-//! Semantic zkVM v2: dynamic multi-region 64-bit word execution on `dsig-spine` with zero CPU
+//! Semantic zkVM v2: dynamic multi-region 64-bit word execution on `dsig-slab` with zero CPU
 //! fetch/decode/register Twist tax.
 //!
 //! # Architecture
@@ -29,29 +29,29 @@
 //! * **Total fuel & atomic revert ([`SemOutcome`]):** when `fuel_in < cost`, an activation takes
 //!   the `OutOfFuel` branch cleanly and the `"entry"` settlement boundary enforces
 //!   `settled_root = if outcome == Ok { post_root } else { pre_root }`.
-//! * **Three opening backends:** transparent `BinPcs` (`SPO1` [`SpineOpening`]), compressed
-//!   [`SpineAkitaProof`] (`dsig_compress::wrap`), and hiding [`ZkSpineProver`] (`SelfShoutZkCo` +
+//! * **Three opening backends:** transparent `BinPcs` (`SPO1` [`SlabOpening`]), compressed
+//!   [`SlabAkitaProof`] (`dsig_compress::wrap`), and hiding [`ZkSlabProver`] (`SelfShoutZkCo` +
 //!   `ChannelZkCo` + `WordAndZkCo`).
 
 use dsig_binfield::{BinTarget, BinTranscript, BinZkProfile};
-use dsig_compress::{SpineAkitaParams, SpineAkitaProof, SpineAkitaProver, SpineAkitaVerifier};
+use dsig_compress::{SlabAkitaParams, SlabAkitaProof, SlabAkitaProver, SlabAkitaVerifier};
 use dsig_field::keccak::{PI_SRC, RHO, RC, keccak_p, round as keccak_round};
 use dsig_field::rng::XofRng;
-use dsig_spine::channel::{ChannelCo, ChannelPort, ChannelProof, ChannelZkCo, ChannelZkProof};
-use dsig_spine::intmul::{
+use dsig_slab::channel::{ChannelCo, ChannelPort, ChannelProof, ChannelZkCo, ChannelZkProof};
+use dsig_slab::intmul::{
     IntMulCo, IntMulInstance, IntMulMode, IntMulProof, IntMulZkCo, IntMulZkProof, mul_u64_to_u128,
 };
-use dsig_spine::keccak::{KeccakCo, KeccakSponge1BlockCo, SpongeProof, State as KeccakState, Variant as KeccakVariant};
-use dsig_spine::self_shout::{SelfShoutCo, SelfShoutProof, SelfShoutZkCo, SelfShoutZkProof};
-use dsig_spine::shout::ShoutDigitBase;
-use dsig_spine::wiring::{Wiring, WiringProof, WiringZk, WiringZkProof};
-use dsig_spine::word_ops::{
+use dsig_slab::keccak::{KeccakCo, KeccakSponge1BlockCo, SpongeProof, State as KeccakState, Variant as KeccakVariant};
+use dsig_slab::self_shout::{SelfShoutCo, SelfShoutProof, SelfShoutZkCo, SelfShoutZkProof};
+use dsig_slab::shout::ShoutDigitBase;
+use dsig_slab::wiring::{Wiring, WiringProof, WiringZk, WiringZkProof};
+use dsig_slab::word_ops::{
     BitAndEntry, RaggedRegionSpec, RaggedSimdWordAndCo, RaggedSimdWordAndProof, ShiftOp,
     SimdWordAndCo, SimdWordAndProof, WordAndCo, WordAndProof, WordAndZkCo, WordAndZkProof,
     WordLin, WordSystem,
 };
-use dsig_spine::zk::{ZkCoProver, ZkOpening, ZkSpineProver, ZkSpineVerifier};
-use dsig_spine::{Layout, SegId, SpineOpening, SpineProver, SpineVerifier};
+use dsig_slab::zk::{ZkCoProver, ZkOpening, ZkSlabProver, ZkSlabVerifier};
+use dsig_slab::{Layout, SegId, SlabOpening, SlabProver, SlabVerifier};
 
 use crate::bundle::{INTMUL_OFF_A, INTMUL_OFF_B, INTMUL_OFF_C, WordMulBinding};
 use crate::simd_jit::CompiledWordWitness;
@@ -224,7 +224,7 @@ fn tile_word_system(sys: &WordSystem, lane_vars: usize) -> WordSystem {
         for r in 0..m {
             for side in 0..3 {
                 for &t in sys.row_terms(r, side) {
-                    out.terms.push(dsig_spine::word_ops::PackedWordTerm {
+                    out.terms.push(dsig_slab::word_ops::PackedWordTerm {
                         word_idx: t.word_idx.wrapping_add(off),
                         op: t.op,
                     });
@@ -264,7 +264,7 @@ struct KeccakZkLayout {
 
 /// Build an exact 64-byte 1-block Keccak-p sponge [`WordSystem`] for `instances` parallel hashes
 /// (verifying both the padding/capacity AND every round of `Keccak-p[1600, rounds]`), used in
-/// hiding [`ZkSpineProver`] mode via [`WordAndZkCo`].
+/// hiding [`ZkSlabProver`] mode via [`WordAndZkCo`].
 fn build_keccak_zk_system(kind: HashSpongeKind, instances: usize) -> KeccakZkLayout {
     let rounds = kind.rounds();
     let words_per_inst = 25 * (rounds + 1);
@@ -3261,7 +3261,7 @@ impl SemVmProgram {
         Ok(SemPlainTable { shape, layout, words })
     }
 
-    /// Prove a transparent `BinPcs` (`SPO1` [`SpineOpening`]) proof from an assembled table.
+    /// Prove a transparent `BinPcs` (`SPO1` [`SlabOpening`]) proof from an assembled table.
     pub fn prove_plain_table_binpcs(
         &self,
         stmt: &SemVmStatement,
@@ -3290,7 +3290,7 @@ impl SemVmProgram {
         let mut rng = XofRng::from_seed(seed);
         let mut t = BinTranscript::new(PROTOCOL_BINPCS);
         let stmt_bytes = self.statement_bytes(stmt, &shape);
-        let mut sp = SpineProver::commit(layout.clone(), assembled.words, target, &stmt_bytes, &mut t)
+        let mut sp = SlabProver::commit(layout.clone(), assembled.words, target, &stmt_bytes, &mut t)
             .map_err(|e| SemVmError::Prove(format!("commit: {e:?}")))?;
 
         let entry_proof = sp.run(&entry_co, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("entry: {e:?}")))?;
@@ -3421,7 +3421,7 @@ impl SemVmProgram {
 
         let mut t = BinTranscript::new(PROTOCOL_BINPCS);
         let stmt_bytes = self.statement_bytes(stmt, shape);
-        let mut sv = SpineVerifier::new(layout.clone(), &proof.opening.commitment, target, &stmt_bytes, &mut t)
+        let mut sv = SlabVerifier::new(layout.clone(), &proof.opening.commitment, target, &stmt_bytes, &mut t)
             .map_err(|e| SemVmError::Opening(format!("{e:?}")))?;
 
         sv.run(&entry_co, &proof.inner.entry, &mut t).map_err(|e| SemVmError::Rejected {
@@ -3502,7 +3502,7 @@ impl SemVmProgram {
             .map_err(|e| SemVmError::Opening(format!("{e:?}")))
     }
 
-    /// Prove a compressed [`SpineAkitaProof`] (`~28-38 KiB` table opening) from an assembled table.
+    /// Prove a compressed [`SlabAkitaProof`] (`~28-38 KiB` table opening) from an assembled table.
     pub fn prove_plain_table_akita(
         &self,
         stmt: &SemVmStatement,
@@ -3513,7 +3513,7 @@ impl SemVmProgram {
         let entry = build_entry_system(self.root_mode);
         let layout = assembled.layout;
         let shape = assembled.shape;
-        let params = SpineAkitaParams::for_layout(&layout)
+        let params = SlabAkitaParams::for_layout(&layout)
             .ok_or_else(|| SemVmError::Layout(format!("unsupported Akita bit_vars={}", layout.bit_vars())))?;
         let entry_co = WordAndCo::new(&layout, "entry", &entry.sys)
             .map_err(|e| SemVmError::Prove(format!("entry co: {e:?}")))?;
@@ -3532,7 +3532,7 @@ impl SemVmProgram {
         let mut rng = XofRng::from_seed(seed);
         let mut t = BinTranscript::new(PROTOCOL_AKITA);
         let stmt_bytes = self.statement_bytes(stmt, &shape);
-        let mut sp = SpineAkitaProver::commit(params, layout.clone(), assembled.words, &stmt_bytes, &mut rng, &mut t)
+        let mut sp = SlabAkitaProver::commit(params, layout.clone(), assembled.words, &stmt_bytes, &mut rng, &mut t)
             .map_err(|e| SemVmError::Prove(format!("akita commit: {e:?}")))?;
 
         let entry_proof = sp.run(&entry_co, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("entry: {e:?}")))?;
@@ -3609,17 +3609,17 @@ impl SemVmProgram {
         })
     }
 
-    /// Prove a compressed [`SpineAkitaProof`] for `exec`.
+    /// Prove a compressed [`SlabAkitaProof`] for `exec`.
     pub fn prove_akita(&self, exec: &SemExecution, seed: [u8; 32]) -> Result<SemVmAkitaProof, SemVmError> {
         let assembled = self.assemble_plain_table(exec, true)?;
         self.prove_plain_table_akita(&exec.statement, assembled, seed)
     }
 
-    /// Return the [`SpineAkitaParams`] for a given [`SemTraceShape`] (used for wire serialization).
-    pub fn akita_params(&self, shape: &SemTraceShape) -> Result<SpineAkitaParams, SemVmError> {
+    /// Return the [`SlabAkitaParams`] for a given [`SemTraceShape`] (used for wire serialization).
+    pub fn akita_params(&self, shape: &SemTraceShape) -> Result<SlabAkitaParams, SemVmError> {
         self.validate_shape(shape, false)?;
         let layout = self.build_plain_layout(shape)?;
-        SpineAkitaParams::for_layout(&layout)
+        SlabAkitaParams::for_layout(&layout)
             .ok_or_else(|| SemVmError::Layout(format!("unsupported Akita bit_vars={}", layout.bit_vars())))
     }
 
@@ -3629,7 +3629,7 @@ impl SemVmProgram {
         self.validate_shape(shape, false)?;
         let entry = build_entry_system(self.root_mode);
         let layout = self.build_plain_layout(shape)?;
-        let params = SpineAkitaParams::for_layout(&layout)
+        let params = SlabAkitaParams::for_layout(&layout)
             .ok_or_else(|| SemVmError::Layout(format!("unsupported Akita bit_vars={}", layout.bit_vars())))?;
         let entry_co = WordAndCo::new(&layout, "entry", &entry.sys)
             .map_err(|e| SemVmError::Layout(format!("entry: {e:?}")))?;
@@ -3663,7 +3663,7 @@ impl SemVmProgram {
 
         let mut t = BinTranscript::new(PROTOCOL_AKITA);
         let stmt_bytes = self.statement_bytes(stmt, shape);
-        let mut sv = SpineAkitaVerifier::new(params, layout.clone(), &proof.opening.root, &stmt_bytes, &mut t)
+        let mut sv = SlabAkitaVerifier::new(params, layout.clone(), &proof.opening.root, &stmt_bytes, &mut t)
             .map_err(|e| SemVmError::Opening(format!("{e:?}")))?;
 
         sv.run(&entry_co, &proof.inner.entry, &mut t).map_err(|e| SemVmError::Rejected {
@@ -3935,7 +3935,7 @@ impl SemVmProgram {
 
         let mut t = BinTranscript::new(if oblivious { PROTOCOL_ZK_OBLIVIOUS } else { PROTOCOL_ZK });
         let stmt_bytes = self.statement_bytes(&exec.statement, &shape);
-        let mut sp = ZkSpineProver::commit_with_profile(
+        let mut sp = ZkSlabProver::commit_with_profile(
             layout.clone(),
             &data_words,
             &shapes,
@@ -4147,7 +4147,7 @@ impl SemVmProgram {
 
         let mut t = BinTranscript::new(if oblivious { PROTOCOL_ZK_OBLIVIOUS } else { PROTOCOL_ZK });
         let stmt_bytes = self.statement_bytes(stmt, shape);
-        let mut sv = ZkSpineVerifier::new_with_profile(
+        let mut sv = ZkSlabVerifier::new_with_profile(
             layout.clone(),
             &shapes,
             &proof.opening,
@@ -4344,11 +4344,11 @@ impl SemPlainTable {
 /// Opening backend selector for [`SemVmProgram::prove`] / [`SemVmProgram::verify`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SemOpeningMode {
-    /// Transparent `BinPcs` (`SPO1` [`SpineOpening`]).
+    /// Transparent `BinPcs` (`SPO1` [`SlabOpening`]).
     BinPcs(BinTarget),
-    /// Compressed `Ring71` LaBRADOR [`SpineAkitaProof`] (`SPA1`).
+    /// Compressed `Ring71` LaBRADOR [`SlabAkitaProof`] (`SPA1`).
     Akita,
-    /// Hiding zero-knowledge [`ZkSpineProver`] (`SelfShoutZkCo` + `ChannelZkCo` + `WordAndZkCo`).
+    /// Hiding zero-knowledge [`ZkSlabProver`] (`SelfShoutZkCo` + `ChannelZkCo` + `WordAndZkCo`).
     Zk(BinZkProfile),
 }
 
@@ -4475,11 +4475,11 @@ impl SemTransparentInner {
     }
 }
 
-/// Transparent `BinPcs` (`SPO1` [`SpineOpening`]) proof of a [`SemVmProgram`] execution.
+/// Transparent `BinPcs` (`SPO1` [`SlabOpening`]) proof of a [`SemVmProgram`] execution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SemVmBinPcsProof {
     pub trace_shape: SemTraceShape,
-    pub opening: SpineOpening,
+    pub opening: SlabOpening,
     pub inner: SemTransparentInner,
 }
 
@@ -4501,7 +4501,7 @@ impl SemVmBinPcsProof {
             return None;
         }
         let (ob, rest) = read_blob(rest)?;
-        let opening = SpineOpening::from_bytes(ob)?;
+        let opening = SlabOpening::from_bytes(ob)?;
         let (inner, rem) = SemTransparentInner::read_from(rest)?;
         if !rem.is_empty() {
             return None;
@@ -4510,16 +4510,16 @@ impl SemVmBinPcsProof {
     }
 }
 
-/// Compressed `Ring71` [`SpineAkitaProof`] proof of a [`SemVmProgram`] execution.
+/// Compressed `Ring71` [`SlabAkitaProof`] proof of a [`SemVmProgram`] execution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SemVmAkitaProof {
     pub trace_shape: SemTraceShape,
-    pub opening: SpineAkitaProof,
+    pub opening: SlabAkitaProof,
     pub inner: SemTransparentInner,
 }
 
 impl SemVmAkitaProof {
-    pub fn to_bytes(&self, params: &SpineAkitaParams) -> Vec<u8> {
+    pub fn to_bytes(&self, params: &SlabAkitaParams) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&SEM_AKITA_PROOF_MAGIC);
         write_blob(&mut out, &self.trace_shape.to_bytes());
@@ -4537,7 +4537,7 @@ impl SemVmAkitaProof {
         }
         let params = program.akita_params(&trace_shape).ok()?;
         let (ob, rest) = read_blob(rest)?;
-        let opening = SpineAkitaProof::from_bytes(&params, ob)?;
+        let opening = SlabAkitaProof::from_bytes(&params, ob)?;
         let (inner, rem) = SemTransparentInner::read_from(rest)?;
         if !rem.is_empty() {
             return None;
@@ -4546,7 +4546,7 @@ impl SemVmAkitaProof {
     }
 }
 
-/// Zero-knowledge hiding proof of a [`SemVmProgram`] execution (`ZkSpineProver`).
+/// Zero-knowledge hiding proof of a [`SemVmProgram`] execution (`ZkSlabProver`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SemVmZkProof {
     pub trace_shape: SemTraceShape,

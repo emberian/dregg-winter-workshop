@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use dsig_binfield::{BinTarget, BinTranscript};
 use dsig_field::rng::XofRng;
 use dsig_realcrypto::sha256::{H0, compress};
-use dsig_spine::wiring::Wiring;
-use dsig_spine::{Layout, SpineProver, SpineVerifier};
+use dsig_slab::wiring::Wiring;
+use dsig_slab::{Layout, SlabProver, SlabVerifier};
 use panzk_xorand::{XorAndCo, sha256, sha256_inputs};
 
 fn median(mut v: Vec<Duration>) -> Duration {
@@ -41,14 +41,14 @@ fn main() {
         let mut words = vec![0u64; layout.words()];
         co.fill(&layout, &wires, &mut words);
         let mut t = BinTranscript::new(b"bench");
-        let mut p = SpineProver::commit(layout.clone(), words, BinTarget::Qrom128, b"", &mut t).unwrap();
+        let mut p = SlabProver::commit(layout.clone(), words, BinTarget::Qrom128, b"", &mut t).unwrap();
         let sha = p.run(&co, &mut rng, &mut t).unwrap();
         let wire = p.run(&wiring, &mut rng, &mut t).unwrap();
         let opening = p.open(&mut t).unwrap();
         pt.push(start.elapsed());
         let start = Instant::now();
         let mut t = BinTranscript::new(b"bench");
-        let mut v = SpineVerifier::new(layout.clone(), &opening.commitment, BinTarget::Qrom128, b"", &mut t).unwrap();
+        let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Qrom128, b"", &mut t).unwrap();
         v.run(&co, &sha, &mut t).unwrap();
         v.run(&wiring, &wire, &mut t).unwrap();
         v.finish(&opening.pcs, &mut t).unwrap();

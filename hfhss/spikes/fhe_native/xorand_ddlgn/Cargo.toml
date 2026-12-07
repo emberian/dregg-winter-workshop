@@ -11,7 +11,7 @@ description = "Prove one DDLGN drafter inference (exported by ddlgn_export.py) w
 panzk-xorand = { path = "../../../../panzk/crates/panzk-xorand" }
 dsig-field = { path = "../../../../dsig-v2/crates/dsig-field" }
 dsig-binfield = { path = "../../../../dsig-v2/crates/dsig-binfield" }
-dsig-spine = { path = "../../../../dsig-v2/crates/dsig-spine" }
+dsig-slab = { path = "../../../../dsig-v2/crates/dsig-slab" }
 serde_json = "1"
 
 [profile.release]

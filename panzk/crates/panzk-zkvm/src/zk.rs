@@ -1,17 +1,17 @@
 //! The slice in zero knowledge: the same statement and wiring as the XOR-AND system, proved on
-//! `dsig-spine`'s hiding spine.
+//! `dsig-slab`'s hiding spine.
 //!
 //! * `prog` and every `sha{b}`: [`panzk_xorand::zk::XorAndZkCo`], the XOR-AND rows with masked
 //!   sumchecks, blinding rows and a blinding half of the wire segment.
-//! * `ram`: [`dsig_spine::twist::TwistZkCo`], Twist in zero knowledge, every column with its
+//! * `ram`: [`dsig_slab::twist::TwistZkCo`], Twist in zero knowledge, every column with its
 //!   blinding half; the trace is padded with idle cycles to `2^ZK_LOG_CYCLES` cycles
 //!   ([`crate::program::ZK_LOG_CYCLES`]).
-//! * wiring: [`dsig_spine::wiring::WiringZk`], the same constraints as [`System::wiring`].
+//! * wiring: [`dsig_slab::wiring::WiringZk`], the same constraints as [`System::wiring`].
 //!
 //! The table is `zk_ligero`'s unified hiding commitment (`BinZkProfile::Everyday80` default,
 //! `BinZkProfile::Standard128` side-by-side), every mask is committed in one bank before any
 //! challenge, and all claims are batched by a masked sumcheck to one hiding opening
-//! ([`dsig_spine::zk`]). What this hides, and under which hypotheses, is
+//! ([`dsig_slab::zk`]). What this hides, and under which hypotheses, is
 //! `Dsig.Crypto.ZkSpine.spine_simulator` (`spine_simulator_of_triangular_pads` with Lemma 4.4's
 //! algebra discharged): honest-verifier zero knowledge of the interactive protocol with ideal
 //! commitments. The proof here is a Fiat–Shamir transcript with salted Merkle commitments, which
@@ -21,9 +21,9 @@ pub use dsig_binfield::BinZkProfile;
 use dsig_binfield::BinTranscript;
 use dsig_field::rng::XofRng;
 use dsig_realcrypto::sha256::{CompressionTrace, hash_trace};
-use dsig_spine::twist::TwistZkCo;
-use dsig_spine::wiring::{WiringZk, WiringZkProof};
-use dsig_spine::zk::{ZkCoProver, ZkOpening, ZkSpineProver, ZkSpineVerifier};
+use dsig_slab::twist::TwistZkCo;
+use dsig_slab::wiring::{WiringZk, WiringZkProof};
+use dsig_slab::zk::{ZkCoProver, ZkOpening, ZkSlabProver, ZkSlabVerifier};
 use dsig_twist::{TwistWitness, ZkTwistProof};
 use panzk_xorand::zk::{XorAndZkCo, XorAndZkProof};
 
@@ -101,7 +101,7 @@ impl System {
         shapes.extend(sha.iter().map(|co| co.mask_degrees(&self.layout)));
         shapes.push(ram.mask_degrees(&self.layout));
         // The wiring's mask shape depends on the table only.
-        shapes.push(ZkCoProver::mask_degrees(&WiringZk(&dsig_spine::wiring::Wiring::default()), &self.layout));
+        shapes.push(ZkCoProver::mask_degrees(&WiringZk(&dsig_slab::wiring::Wiring::default()), &self.layout));
         Ok(shapes)
     }
 
@@ -148,7 +148,7 @@ impl System {
     ) -> Result<ZkSliceProof, SliceError> {
         let mut rng = XofRng::from_seed(seed);
         let words = self.zk_table(stmt, msg, &mut rng)?;
-        if !self.wiring(stmt).holds(&dsig_spine::Bits { layout: &self.layout, words: &words }) {
+        if !self.wiring(stmt).holds(&dsig_slab::Bits { layout: &self.layout, words: &words }) {
             return Err(SliceError::WitnessMismatch("the program does not accept this message for this statement"));
         }
         self.zk_prove_table_with_profile(stmt, &words, profile, &mut rng)
@@ -178,7 +178,7 @@ impl System {
         let wz = WiringZk(&wiring);
         let shapes = self.zk_shapes()?;
         let mut t = BinTranscript::new(PROTOCOL_ZK);
-        let mut p = ZkSpineProver::commit_with_profile(
+        let mut p = ZkSlabProver::commit_with_profile(
             self.layout.clone(),
             words,
             &shapes,
@@ -222,7 +222,7 @@ impl System {
         let wz = WiringZk(&wiring);
         let shapes = self.zk_shapes()?;
         let mut t = BinTranscript::new(PROTOCOL_ZK);
-        let mut v = ZkSpineVerifier::new_with_profile(
+        let mut v = ZkSlabVerifier::new_with_profile(
             self.layout.clone(),
             &shapes,
             &proof.opening,

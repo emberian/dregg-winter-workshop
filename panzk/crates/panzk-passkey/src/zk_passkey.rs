@@ -6,7 +6,7 @@
 //!    RSS).
 //! 2. **Binary half (Unified `GF(2^64)` Binary Spine — default — OR `panzk-voleith`):**
 //!    * **Default ([`ZkSpinePasskeyProof`]):** Unified `GF(2^64)` `ZK-Ligero` + Frigo–shelat
-//!      Trace Bit-Packing (`ZkSpineProver`) running `XorAndZkCo` (lowered Pancake glue, three
+//!      Trace Bit-Packing (`ZkSlabProver`) running `XorAndZkCo` (lowered Pancake glue, three
 //!      SHA-256 compressions, and the `clientDataJSON` DFA) plus one batched linear coprocessor
 //!      checking all fixed statement bits, output claims, and 384 `GF(2^128)` `MacLink` forms.
 //!    * **VOLEitH mode ([`ZkPasskeyProof`]):** `panzk-voleith` (`everyday_80`, `qrom_s` at
@@ -23,10 +23,10 @@ use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, BinZkProfile};
 use dsig_circle_p256::{CircleEcdsaLinked, CircleLinkedProof, CircleP256Profile};
 use dsig_field::rng::XofRng;
 use dsig_realcrypto::sha256::sha256;
-use dsig_spine::layout::Layout;
-use dsig_spine::zk::{
-    Blinding, ZkBits, ZkClaim, ZkCoProver, ZkCoVerifier, ZkOpening, ZkProved, ZkSpineProver,
-    ZkSpineVerifier,
+use dsig_slab::layout::Layout;
+use dsig_slab::zk::{
+    Blinding, ZkBits, ZkClaim, ZkCoProver, ZkCoVerifier, ZkOpening, ZkProved, ZkSlabProver,
+    ZkSlabVerifier,
 };
 use panzk_xorand::zk::{XorAndZkCo, XorAndZkProof, ZkShape};
 use panzk_xorand::{Circuit, Lin, Row};
@@ -965,7 +965,7 @@ impl ZkPasskeySystem {
         // Phase 1: Commit binary spine (`GF(2^64)` ZK-Ligero) and Circle-P256 concurrently on the shared pool.
         let (bin_res, p256_res) = dsig_field::par::join(
             || {
-                ZkSpineProver::commit_with_profile(
+                ZkSlabProver::commit_with_profile(
                     self.spine_layout.clone(),
                     &words,
                     &shapes,
@@ -1046,7 +1046,7 @@ impl ZkPasskeySystem {
             PasskeyLinearCo::mask_shape(&self.spine_layout),
         ];
         let mut tr = BinTranscript::new(SPINE_PASSKEY_PROTOCOL);
-        let mut verifier = ZkSpineVerifier::new_with_profile(
+        let mut verifier = ZkSlabVerifier::new_with_profile(
             self.spine_layout.clone(),
             &shapes,
             &proof.bin_opening,

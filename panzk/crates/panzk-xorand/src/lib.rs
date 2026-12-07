@@ -1,4 +1,4 @@
-//! AND constraints with XOR operands over `GF(2)`, checked on the `dsig-spine` bit table.
+//! AND constraints with XOR operands over `GF(2)`, checked on the `dsig-slab` bit table.
 //!
 //! A circuit is the text `panzk-xorand-emit` prints from Lean (`PanZk.Zkvm.XorAnd`): `inputs`
 //! input wires, then rows, row `k` defining wire `out_k = inputs + k` by
@@ -48,7 +48,7 @@ use dsig_binfield::poly::{eq_eval, eq_table};
 use dsig_binfield::{BinExt, BinTranscript};
 use dsig_field::rng::XofRng;
 use dsig_field::sumcheck::verify_rounds;
-use dsig_spine::{Bits, Claim, CoProver, CoVerifier, Layout, SegId};
+use dsig_slab::{Bits, Claim, CoProver, CoVerifier, Layout, SegId};
 
 const LABEL: &[u8] = b"panzk-xorand";
 const LABEL_OUTER: &[u8] = b"panzk-xorand/outer";

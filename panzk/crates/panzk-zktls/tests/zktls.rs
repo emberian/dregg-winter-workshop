@@ -199,7 +199,7 @@ fn hides_secret_auth_headers_and_session_key() {
         .collect();
 
     // Verify all three private header styles (`Authorization: Bearer`, `Cookie:`, `X-Api-Key:`)
-    // prove and verify cleanly on `ZkSpineProver`.
+    // prove and verify cleanly on `ZkSlabProver`.
     let mut rng = XofRng::from_seed([0x81; 32]);
     let receipt0 = prover.prove(&sessions[0].0, &sessions[0].1, &mut rng).unwrap();
     prover.verify(&sessions[0].0, &receipt0).unwrap();

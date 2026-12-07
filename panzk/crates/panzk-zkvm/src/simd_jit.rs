@@ -6,10 +6,10 @@
 //!
 //! * [`CompiledWordWitness::eval_1`]: evaluates one lane in a single linear pass.
 //! * [`CompiledWordWitness::eval_batch`]: evaluates an arbitrary batch of lanes directly into a
-//!   [`dsig_spine::word_ops::SimdWordAndCo`] segment word buffer using explicit AVX2 4x64-bit
+//!   [`dsig_slab::word_ops::SimdWordAndCo`] segment word buffer using explicit AVX2 4x64-bit
 //!   (`x86_64`), ARM64 2x64-bit (`aarch64`), or portable 4-lane SoA vector loops.
 
-use dsig_spine::word_ops::{PackedWordTerm, ShiftOp, WordSystem};
+use dsig_slab::word_ops::{PackedWordTerm, ShiftOp, WordSystem};
 
 const TAG_ID: u8 = 0;
 const TAG_SLL: u8 = 1;
@@ -652,7 +652,7 @@ impl CompiledWordWitness {
         out
     }
 
-    /// Evaluate a batch of witness lanes directly into a [`dsig_spine::word_ops::SimdWordAndCo`]
+    /// Evaluate a batch of witness lanes directly into a [`dsig_slab::word_ops::SimdWordAndCo`]
     /// segment word buffer (`out_segment_words.len() >= inputs_by_lane.len() * lane_stride`).
     ///
     /// Lane `l` is written to `out_segment_words[l * lane_stride .. l * lane_stride + word_count]`,
@@ -1409,8 +1409,8 @@ mod tests {
     use super::*;
     use dsig_binfield::{BinTarget, BinTranscript};
     use dsig_field::rng::XofRng;
-    use dsig_spine::word_ops::{BitAndEntry, SimdWordAndCo, WordLin, fill_chacha20_witness};
-    use dsig_spine::{Layout, SpineProver, SpineVerifier};
+    use dsig_slab::word_ops::{BitAndEntry, SimdWordAndCo, WordLin, fill_chacha20_witness};
+    use dsig_slab::{Layout, SlabProver, SlabVerifier};
 
     fn add64_row(x: &WordLin, y: &WordLin, sum_word: usize, carry_in: bool) -> BitAndEntry {
         let s = WordLin::word(sum_word);
@@ -1507,18 +1507,18 @@ mod tests {
             assert_eq!(lane[13], owned_inputs[l][0].wrapping_sub(owned_inputs[l][1]));
         }
 
-        // Feed `seg_simd` directly into `SimdWordAndCo` on `SpineProver` & verify!
+        // Feed `seg_simd` directly into `SimdWordAndCo` on `SlabProver` & verify!
         let layout = Layout::new(&[("jit_simd", SimdWordAndCo::segment_vars(&sys, lane_vars))]).unwrap();
         let co = SimdWordAndCo::new(&layout, "jit_simd", &sys, lane_vars).unwrap();
         let mut table = vec![0u64; layout.words()];
         table[layout.word_range(co.seg)].copy_from_slice(&seg_simd);
         let mut rng = XofRng::from_seed([0x71; 32]);
         let mut tp = BinTranscript::new(b"simd-jit-test");
-        let mut sp = SpineProver::commit(layout.clone(), table, BinTarget::Classical128, b"jit", &mut tp).unwrap();
+        let mut sp = SlabProver::commit(layout.clone(), table, BinTarget::Classical128, b"jit", &mut tp).unwrap();
         let proof = sp.run(&co, &mut rng, &mut tp).unwrap();
         let opening = sp.open(&mut tp).unwrap();
         let mut tv = BinTranscript::new(b"simd-jit-test");
-        let mut sv = SpineVerifier::new(layout, &opening.commitment, BinTarget::Classical128, b"jit", &mut tv).unwrap();
+        let mut sv = SlabVerifier::new(layout, &opening.commitment, BinTarget::Classical128, b"jit", &mut tv).unwrap();
         sv.run(&co, &proof, &mut tv).unwrap();
         sv.finish(&opening.pcs, &mut tv).unwrap();
 
