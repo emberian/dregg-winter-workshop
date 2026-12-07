@@ -103,3 +103,4 @@ import PanZk.Zkvm.TotalFuel
 import PanZk.Zkvm.ActivationChannel
 import PanZk.Zkvm.BinExtRecursion
 import PanZk.Zkvm.StraightlineIvcReduction
+import PanZk.Zkvm.SortedGapNft
