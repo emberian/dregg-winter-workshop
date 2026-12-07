@@ -19,12 +19,13 @@
 use keygate_core::audit::{AuditEvent, AuditLog};
 use keygate_core::secret::SecretBytes;
 use keygate_solana_policy::{
-    AgentVaultAction, EvaluationContext, ExecuteTypedActionWire, PolicyAdmissionReceipt,
-    PolicyEngine, PolicyError, PositionCheckResult, SchemaError, SignedVaultPolicy, MAX_ASSETS,
+    broker_action_signing_digest, AgentVaultAction, EvaluationContext, ExecuteTypedActionWire,
+    PolicyAdmissionReceipt, PolicyEngine, PolicyError, PositionCheckResult, SchemaError,
+    SignedVaultPolicy, MAX_ASSETS,
 };
 use ring::signature::{self, Ed25519KeyPair, KeyPair};
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
 /// Error returned by [`SolanaVaultSigner`] and broker Solana vault hooks.
@@ -54,10 +55,13 @@ pub enum SolanaVaultError {
 ///
 /// `instruction_data` holds the canonical `ExecuteTypedActionWire` bytes
 /// (leading `IX_EXECUTE_TYPED_ACTION` opcode + typed action fields + market
-/// snapshot + position-limit headrooms), and `signature` is the broker's
-/// Ed25519 signature directly over `instruction_data`.
+/// snapshot + position-limit headrooms), `signing_digest` is the domain-separated
+/// [`broker_action_signing_digest`] binding `(program_id, vault_id, policy_hash,
+/// instruction_data, action, position_check, receipt)`, and `signature` is the
+/// broker's Ed25519 signature over `signing_digest`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedVaultAction {
+    pub program_id: [u8; 32],
     pub vault_id: [u8; 32],
     pub broker_pubkey: [u8; 32],
     pub action: AgentVaultAction,
@@ -67,20 +71,23 @@ pub struct SignedVaultAction {
     pub executed_amount_out: u64,
     pub position_check: PositionCheckResult,
     pub receipt: PolicyAdmissionReceipt,
-    /// Canonical `ExecuteTypedActionWire` bytes signed by the broker.
+    /// Canonical `ExecuteTypedActionWire` bytes covered by `signing_digest`.
     pub instruction_data: Vec<u8>,
-    /// Canonical BLAKE3 digest of `instruction_data`.
+    /// Domain-separated [`broker_action_signing_digest`] signed by the broker.
     pub signing_digest: [u8; 32],
-    /// Broker Ed25519 signature over the exact `instruction_data` bytes.
+    /// Broker Ed25519 signature over `signing_digest`.
     pub signature: [u8; 64],
 }
 
 impl SignedVaultAction {
     /// Independently reconstruct the canonical `ExecuteTypedActionWire`
-    /// payload, verify exact byte equality with `self.instruction_data` and
-    /// `self.signing_digest`, and verify the broker's Ed25519 signature over
-    /// `self.instruction_data`.
+    /// payload and domain-separated [`broker_action_signing_digest`], verify
+    /// exact equality with `self.instruction_data` and `self.signing_digest`,
+    /// and verify the broker's Ed25519 signature over `self.signing_digest`.
     pub fn verify_signature(&self) -> Result<(), SolanaVaultError> {
+        if self.receipt.vault_id != self.vault_id {
+            return Err(SolanaVaultError::InvalidBrokerSignature);
+        }
         let expected_wire = ExecuteTypedActionWire::from_action_parts(
             self.action,
             self.pool_id,
@@ -93,13 +100,38 @@ impl SignedVaultAction {
         if expected_bytes != self.instruction_data {
             return Err(SolanaVaultError::InvalidBrokerSignature);
         }
-        let expected_digest = *blake3::hash(&self.instruction_data).as_bytes();
+        let expected_digest = broker_action_signing_digest(
+            &self.program_id,
+            &self.vault_id,
+            &self.receipt.policy_hash,
+            &self.instruction_data,
+            &self.action,
+            &self.position_check,
+            &self.receipt,
+        );
         if expected_digest != self.signing_digest {
             return Err(SolanaVaultError::InvalidBrokerSignature);
         }
         let pk = signature::UnparsedPublicKey::new(&signature::ED25519, &self.broker_pubkey);
-        pk.verify(&self.instruction_data, &self.signature)
+        pk.verify(&self.signing_digest, &self.signature)
             .map_err(|_| SolanaVaultError::InvalidBrokerSignature)
+    }
+
+    /// Verify both domain binding (`program_id`, `vault_id`, `policy_hash`) and
+    /// the broker's Ed25519 signature over `signing_digest`.
+    pub fn verify_for_vault(
+        &self,
+        expected_program_id: &[u8; 32],
+        expected_vault_id: &[u8; 32],
+        expected_policy_hash: &[u8; 32],
+    ) -> Result<(), SolanaVaultError> {
+        if &self.program_id != expected_program_id
+            || &self.vault_id != expected_vault_id
+            || &self.receipt.policy_hash != expected_policy_hash
+        {
+            return Err(SolanaVaultError::InvalidBrokerSignature);
+        }
+        self.verify_signature()
     }
 }
 
@@ -110,13 +142,16 @@ impl SignedVaultAction {
 pub struct SolanaVaultSigner {
     broker_seed: SecretBytes,
     broker_pubkey: [u8; 32],
+    program_id: [u8; 32],
     vault_id: [u8; 32],
     engine: Mutex<PolicyEngine>,
+    trusted_slot_source: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
 }
 
 impl fmt::Debug for SolanaVaultSigner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SolanaVaultSigner")
+            .field("program_id", &hex::encode(self.program_id))
             .field("vault_id", &hex::encode(self.vault_id))
             .field("broker_pubkey", &hex::encode(self.broker_pubkey))
             .field("broker_seed", &self.broker_seed)
@@ -148,14 +183,28 @@ impl SolanaVaultSigner {
             return Err(SolanaVaultError::BrokerPubkeyMismatch);
         }
 
+        let program_id = signed_policy.policy.program_id;
         let vault_id = signed_policy.policy.vault_id;
         let engine = PolicyEngine::new(signed_policy, initial_high_water_mark_usd, initial_epoch)?;
         Ok(Self {
             broker_seed,
             broker_pubkey,
+            program_id,
             vault_id,
             engine: Mutex::new(engine),
+            trusted_slot_source: None,
         })
+    }
+
+    /// Attach a broker-trusted Solana slot ceiling source so callers cannot fast-forward
+    /// `EvaluationContext::current_slot` ahead of the verified chain tip to bypass sliding-window
+    /// or epoch spend caps.
+    pub fn with_trusted_slot_source<F>(mut self, slot_source: F) -> Self
+    where
+        F: Fn() -> u64 + Send + Sync + 'static,
+    {
+        self.trusted_slot_source = Some(Arc::new(slot_source));
+        self
     }
 
     /// Public key of the isolated broker signer (safe to share with Solana and agents).
@@ -163,9 +212,22 @@ impl SolanaVaultSigner {
         self.broker_pubkey
     }
 
+    /// Target Solana program identifier bound to this signer.
+    pub fn program_id(&self) -> [u8; 32] {
+        self.program_id
+    }
+
     /// Vault PDA identifier bound to this signer.
     pub fn vault_id(&self) -> [u8; 32] {
         self.vault_id
+    }
+
+    /// Current policy signing digest committed by this signer.
+    pub fn policy_hash(&self) -> [u8; 32] {
+        self.engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .policy_hash()
     }
 
     /// Current monotonic nonce committed by this signer.
@@ -196,7 +258,8 @@ impl SolanaVaultSigner {
         }
         let mut engine = self.engine.lock().unwrap_or_else(|e| e.into_inner());
         next.verify()?;
-        if next.policy.vault_id != self.vault_id
+        if next.policy.program_id != self.program_id
+            || next.policy.vault_id != self.vault_id
             || next.policy.owner_pubkey != engine.policy().owner_pubkey
         {
             return Err(PolicyError::PolicyIdentityMismatch.into());
@@ -245,17 +308,35 @@ impl SolanaVaultSigner {
         ctx: &EvaluationContext,
         audit: Option<(&AuditLog, Option<u32>)>,
     ) -> Result<SignedVaultAction, SolanaVaultError> {
+        if let Some(ref slot_source) = self.trusted_slot_source {
+            let trusted_slot = slot_source();
+            if ctx.current_slot > trusted_slot {
+                return Err(PolicyError::UntrustedFutureSlot {
+                    claimed_slot: ctx.current_slot,
+                    trusted_slot,
+                }
+                .into());
+            }
+        }
         let mut engine = self.engine.lock().unwrap_or_else(|e| e.into_inner());
         let prepared = engine.prepare(action, ctx)?;
         let instruction_data = prepared.to_execute_typed_action_wire().encode()?;
-        let signing_digest = *blake3::hash(&instruction_data).as_bytes();
+        let signing_digest = broker_action_signing_digest(
+            &self.program_id,
+            &self.vault_id,
+            &prepared.policy_hash,
+            &instruction_data,
+            &prepared.action,
+            &prepared.position_check,
+            &prepared.receipt,
+        );
 
         // Audit-before-effect: persist durable audit record BEFORE committing
         // state or producing any Ed25519 signature.
         if let Some((log, uid)) = audit {
             let target = hex::encode(self.vault_id);
             let detail = format!(
-                "tag={} nonce={} slot={} policy_version={} notional_usd={} post_nav_usd={} wire_bytes={} wire_digest={} receipt={}",
+                "tag={} nonce={} slot={} policy_version={} notional_usd={} post_nav_usd={} wire_bytes={} signing_digest={} receipt={}",
                 prepared.action.tag(),
                 prepared.receipt.nonce,
                 prepared.receipt.slot,
@@ -279,7 +360,7 @@ impl SolanaVaultSigner {
         let kp = Ed25519KeyPair::from_seed_unchecked(self.broker_seed.expose())
             .map_err(|_| SolanaVaultError::CryptoFailure)?;
         let sig_bytes: [u8; 64] = kp
-            .sign(&instruction_data)
+            .sign(&signing_digest)
             .as_ref()
             .try_into()
             .map_err(|_| SolanaVaultError::CryptoFailure)?;
@@ -287,6 +368,7 @@ impl SolanaVaultSigner {
         engine.commit(&prepared)?;
 
         Ok(SignedVaultAction {
+            program_id: self.program_id,
             vault_id: self.vault_id,
             broker_pubkey: self.broker_pubkey,
             action: prepared.action,

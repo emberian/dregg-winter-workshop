@@ -51,7 +51,7 @@ pub use limits::{
 pub use policy::{
     broker_action_signing_digest, EvaluationContext, PinnedPool, PolicyAdmissionReceipt,
     PolicyEngine, PolicyError, PreparedAction, SignedVaultPolicy, VaultPolicy, ACTION_SIGN_DOMAIN,
-    POLICY_SIGN_DOMAIN, RECEIPT_DOMAIN,
+    DEFAULT_SOLANA_SLOTS_PER_EPOCH, POLICY_SIGN_DOMAIN, RECEIPT_DOMAIN,
 };
 pub use schema::{
     AgentVaultAction, DcborTreeAut, ExecuteTypedActionWire, SchemaError, BPS_DENOM,
@@ -102,10 +102,12 @@ mod tests {
         let row2 = PositionLimit::new([-1, 100, 0, 0, 0, 0, 0, 0], 20_000_000_000i128);
 
         let policy = VaultPolicy {
+            program_id: [0x91; 32],
             vault_id: [0x77; 32],
             owner_pubkey: owner_pk,
             broker_pubkey: broker_pk,
             policy_version: 1,
+            slots_per_epoch: 20,                     // 20 slots per epoch in unit fixtures
             max_action_notional_usd: 25_000_000_000, // $25,000 per action
             max_drawdown_bps: 500,                   // 5.00% max cumulative drawdown
             epoch_spend_cap_usd: 80_000_000_000,     // $80,000 per epoch
@@ -136,7 +138,7 @@ mod tests {
         let prices = [1_000_000, 100_000_000, 50_000_000_000, 0, 0, 0, 0, 0];
         let initial_nav = compute_nav_usd(&balances, &prices, 3).unwrap();
         assert_eq!(initial_nav, 100_000_000_000);
-        let engine = PolicyEngine::new(signed, initial_nav, 1).expect("init engine");
+        let engine = PolicyEngine::new(signed, initial_nav, 0).expect("init engine");
         (engine, owner, balances, prices)
     }
 
@@ -253,7 +255,7 @@ mod tests {
         };
         let ctx = EvaluationContext {
             current_slot: 10,
-            current_epoch: 1,
+            current_epoch: 0,
             pre_balances: balances,
             oracle_prices: prices,
             executed_amount_out: 10_000_000,
@@ -273,7 +275,7 @@ mod tests {
         // each losing ~0.9% (well under the 1.0% per-swap slippage cap!), trying to
         // drain > 5% of the $100,000 vault via slow bleed.
         let (mut engine, _owner, mut balances, prices) = fixture_engine();
-        let mut slot = 10u64;
+        let mut slot = 20u64;
         let mut epoch = 1u64;
         let mut nonce = 1u64;
         let mut hit_drawdown = false;
@@ -352,7 +354,7 @@ mod tests {
         };
         let c1 = EvaluationContext {
             current_slot: 100,
-            current_epoch: 1,
+            current_epoch: 5,
             pre_balances: balances,
             oracle_prices: prices,
             executed_amount_out: 200_000_000,
@@ -373,7 +375,7 @@ mod tests {
         };
         let c2 = EvaluationContext {
             current_slot: 105,
-            current_epoch: 1,
+            current_epoch: 5,
             pre_balances: balances,
             oracle_prices: prices,
             executed_amount_out: 15_000_000_000,
@@ -413,7 +415,7 @@ mod tests {
         };
         let ctx = EvaluationContext {
             current_slot: 10,
-            current_epoch: 1,
+            current_epoch: 0,
             pre_balances: balances,
             oracle_prices: prices,
             executed_amount_out: 210_000_000,
@@ -443,7 +445,7 @@ mod tests {
         };
         let c1 = EvaluationContext {
             current_slot: 10,
-            current_epoch: 1,
+            current_epoch: 0,
             pre_balances: balances,
             oracle_prices: prices,
             executed_amount_out: 50_000_000,
@@ -535,7 +537,7 @@ mod tests {
         };
         let ctx = EvaluationContext {
             current_slot: 50,
-            current_epoch: 1,
+            current_epoch: 2,
             pre_balances: balances,
             oracle_prices: prices,
             executed_amount_out: 200_000_000,
@@ -592,7 +594,7 @@ mod tests {
         let (mut engine, _owner, balances, prices) = fixture_engine();
         let mut ctx = EvaluationContext {
             current_slot: 100,
-            current_epoch: 1,
+            current_epoch: 5,
             pre_balances: balances,
             oracle_prices: prices,
             executed_amount_out: 10_000_000,
@@ -629,5 +631,142 @@ mod tests {
         };
         engine.evaluate_and_commit(action, &ctx).unwrap();
         assert_eq!(engine.window_log().len(), 2);
+    }
+
+    /// Regression test: caller-bumped `current_epoch` at an unchanged or same-epoch slot MUST be
+    /// rejected (`EpochSlotMismatch`) so spend caps cannot be reset without advancing `slot` across
+    /// an authentic `slots_per_epoch` boundary; slot regressions must also be rejected.
+    #[test]
+    fn rejects_caller_bumped_epoch_spend_cap_reset_and_slot_regression() {
+        let owner = deterministic_keypair(0x11);
+        let broker = deterministic_keypair(0x22);
+        let owner_pk: [u8; 32] = owner.public_key().as_ref().try_into().unwrap();
+        let broker_pk: [u8; 32] = broker.public_key().as_ref().try_into().unwrap();
+
+        let policy = VaultPolicy {
+            program_id: [0x91; 32],
+            vault_id: [0x77; 32],
+            owner_pubkey: owner_pk,
+            broker_pubkey: broker_pk,
+            policy_version: 1,
+            slots_per_epoch: 100,
+            max_action_notional_usd: 60_000_000_000, // $60k per action
+            max_drawdown_bps: 500,
+            epoch_spend_cap_usd: 100_000_000_000, // $100k per epoch
+            sliding_window_slots: 1,
+            sliding_window_cap_usd: 100_000_000_000,
+            pinned_pools: vec![PinnedPool {
+                pool_id: [0xA1; 32],
+                in_asset: 0,
+                out_asset: 1,
+                max_slippage_bps: 100,
+            }],
+            position_limits: PositionLimits {
+                num_assets: 2,
+                limits: vec![],
+            },
+        };
+        let signed = SignedVaultPolicy::sign(policy, &owner).unwrap();
+        let balances = [200_000_000_000, 0, 0, 0, 0, 0, 0, 0];
+        let prices = [1_000_000, 100_000_000, 0, 0, 0, 0, 0, 0];
+        let nav = compute_nav_usd(&balances, &prices, 2).unwrap();
+        let mut engine = PolicyEngine::new(signed, nav, 1).unwrap();
+
+        // Action 1 at slot 100 (derived epoch 1): spends $60k -> succeeds.
+        let a1 = AgentVaultAction::SwapPinned {
+            pool_idx: 0,
+            in_asset: 0,
+            out_asset: 1,
+            amount_in: 60_000_000_000,
+            min_amount_out: 600_000_000,
+            max_slippage_bps: 50,
+            deadline_slot: 500,
+            nonce: 1,
+        };
+        let c1 = EvaluationContext {
+            current_slot: 100,
+            current_epoch: 1,
+            pre_balances: balances,
+            oracle_prices: prices,
+            executed_amount_out: 600_000_000,
+        };
+        let post1 = engine
+            .evaluate_and_commit(a1, &c1)
+            .expect("first $60k spend ok")
+            .position_check
+            .post_balances;
+        assert_eq!(engine.epoch_spent_usd(), 60_000_000_000);
+
+        // Action 2 at slot 102 (still derived epoch 1), but attacker bumps `current_epoch = 2`!
+        let a2 = AgentVaultAction::SwapPinned {
+            pool_idx: 0,
+            in_asset: 0,
+            out_asset: 1,
+            amount_in: 60_000_000_000,
+            min_amount_out: 600_000_000,
+            max_slippage_bps: 50,
+            deadline_slot: 500,
+            nonce: 2,
+        };
+        let c_spoof = EvaluationContext {
+            current_slot: 102,
+            current_epoch: 2,
+            pre_balances: post1,
+            oracle_prices: prices,
+            executed_amount_out: 600_000_000,
+        };
+        assert_eq!(
+            engine.evaluate_and_commit(a2, &c_spoof).unwrap_err(),
+            PolicyError::EpochSlotMismatch {
+                claimed_epoch: 2,
+                derived_epoch: 1,
+                slot: 102,
+            }
+        );
+
+        // Action 2 with honest derived epoch 1 hits epoch spend cap ($120k > $100k)!
+        let c_same_epoch = EvaluationContext {
+            current_slot: 102,
+            current_epoch: 1,
+            pre_balances: post1,
+            oracle_prices: prices,
+            executed_amount_out: 600_000_000,
+        };
+        assert_eq!(
+            engine.evaluate_and_commit(a2, &c_same_epoch).unwrap_err(),
+            PolicyError::EpochSpendCapExceeded {
+                projected_usd: 120_000_000_000,
+                cap_usd: 100_000_000_000,
+            }
+        );
+
+        // Slot regression (slot 99 < last_slot 100) is rejected.
+        let c_regress = EvaluationContext {
+            current_slot: 99,
+            current_epoch: 0,
+            pre_balances: post1,
+            oracle_prices: prices,
+            executed_amount_out: 600_000_000,
+        };
+        assert_eq!(
+            engine.evaluate_and_commit(a2, &c_regress).unwrap_err(),
+            PolicyError::SlotRegression {
+                current_slot: 99,
+                last_slot: 100,
+            }
+        );
+
+        // Advancing to slot 200 genuinely rolls into derived epoch 2 and resets epoch spend!
+        let c_next_epoch = EvaluationContext {
+            current_slot: 200,
+            current_epoch: 2,
+            pre_balances: post1,
+            oracle_prices: prices,
+            executed_amount_out: 600_000_000,
+        };
+        engine
+            .evaluate_and_commit(a2, &c_next_epoch)
+            .expect("slot-derived epoch rollover resets spend cap cleanly");
+        assert_eq!(engine.epoch_spent_usd(), 60_000_000_000);
     }
 }

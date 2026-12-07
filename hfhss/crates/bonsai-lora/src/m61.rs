@@ -738,8 +738,10 @@ fn barycentric_eval_mod(xs: &[u64], ys: &[u64], bary: &[u64], x_eval: u64, q: u6
 ///    inclusion proof proving `holder` actually broadcast `sent` at `value_index`;
 /// 2. `corroborators` carries `>= t + 1 + e_live` distinct non-evicted holders' Ed448-signed Merkle attestations
 ///    for the same `(session_id, opening_seq, kind, value_index)` that ALL lie on one unique degree-`<= t`
-///    polynomial `P` (proving `>= t + 1` honest holders agree on `P`, since `<= e_live` liars can forge at most
-///    `e_live` signatures and two distinct degree-`<= t` polynomials agree on at most `t` honest points);
+///    polynomial `P`. Requiring `>= max(2 * t + 1, t + 1 + e_live)` agreeing corroborators guarantees
+///    that even a coalition of `t` corrupt holders (the privacy threshold) dragging at most `t` honest
+///    holders onto a forged degree-`t` polynomial `Q != P*` (`<= 2 * t` agreeing shares) can NEVER
+///    frame an honest holder;
 /// 3. `P(alpha_holder) == expected != sent`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlashReceipt {
@@ -764,13 +766,25 @@ pub struct SlashReceipt {
     pub expected: u64,
     /// Signed Merkle attestation proving `holder` sent `sent`.
     pub liar_attestation: SignedShareAttestation,
-    /// `>= t + 1 + e_live` corroborating signed Merkle attestations fixing the unique degree-`<= t` polynomial `P`.
+    /// `>= max(2 * t + 1, t + 1 + e_live)` corroborating signed Merkle attestations fixing the unique degree-`<= t` polynomial `P`.
     pub corroborators: Vec<SignedShareAttestation>,
     /// BLAKE3 digest committing to every canonical field of this receipt.
     pub digest: [u8; 32],
 }
 
 impl SlashReceipt {
+    /// Minimum distinct non-evicted agreeing corroborators required for an unforgeable third-party
+    /// [`SlashReceipt`]: `max(2 * t + 1, t + 1 + e_live)`.
+    ///
+    /// A coalition of `<= t` corrupt holders can agree with at most `t` honest holders on any bogus
+    /// degree-`t` polynomial `Q != P*` (`<= 2 * t` corroborators total). Requiring `>= 2 * t + 1`
+    /// corroborators guarantees `>= t + 1` honest holders agree on `P`. Committees where
+    /// `N - 1 < 2 * t + 1` (such as semi-honest `(1, 3, 0)`) cannot produce third-party convictions.
+    #[inline]
+    pub fn min_corroborators(committee: &Committee, evicted_prior_len: usize) -> usize {
+        let e_live = committee.e.saturating_sub(evicted_prior_len);
+        (2 * committee.t + 1).max(committee.t + 1 + e_live)
+    }
     fn compute_digest(&self) -> [u8; 32] {
         let mut h = blake3::Hasher::new_derive_key("bonsai-lora/mpc/slash-receipt/v2");
         h.update(&self.session_id);
@@ -881,11 +895,10 @@ impl SlashReceipt {
         if self.digest != self.compute_digest() {
             return Err("SlashReceipt: receipt digest mismatch".into());
         }
-        let e_live = committee.e - evicted_prior.len();
-        let need_corroborators = committee.t + 1 + e_live;
+        let need_corroborators = Self::min_corroborators(committee, evicted_prior.len());
         if self.corroborators.len() < need_corroborators {
             return Err(format!(
-                "SlashReceipt: {} corroborators < required t + 1 + e_live = {need_corroborators}",
+                "SlashReceipt: {} corroborators < required max(2t + 1, t + 1 + e_live) = {need_corroborators}",
                 self.corroborators.len()
             ));
         }
@@ -1081,18 +1094,31 @@ pub struct Sh {
 }
 
 impl Sh {
-    /// Share of a public constant (every lane `c`).
+    /// Share of a public constant (every lane canonical `c < M61`).
     #[inline(always)]
     pub const fn public(c: u64) -> Self {
+        assert!(c < M61, "Sh::public: constant must be canonical (< M61)");
         Self { n: MAX_HOLDERS as u8, s: [c; MAX_HOLDERS] }
     }
 
-    /// Build a share from explicit holder lanes.
-    pub fn from_lanes(lanes: &[u64]) -> Self {
-        assert!(lanes.len() <= MAX_HOLDERS, "Sh::from_lanes: {} lanes > MAX_HOLDERS", lanes.len());
+    /// Build a share from explicit canonical holder lanes, rejecting any lane `>= M61` or length `> MAX_HOLDERS`.
+    pub fn try_from_lanes(lanes: &[u64]) -> Result<Self, String> {
+        if lanes.len() > MAX_HOLDERS {
+            return Err(format!("Sh::try_from_lanes: {} lanes > MAX_HOLDERS", lanes.len()));
+        }
+        for (i, &v) in lanes.iter().enumerate() {
+            if v >= M61 {
+                return Err(format!("Sh::try_from_lanes: non-canonical lane {i} value {v} >= M61"));
+            }
+        }
         let mut s = [0u64; MAX_HOLDERS];
         s[..lanes.len()].copy_from_slice(lanes);
-        Self { n: lanes.len() as u8, s }
+        Ok(Self { n: lanes.len() as u8, s })
+    }
+
+    /// Build a share from explicit canonical holder lanes (`< M61`).
+    pub fn from_lanes(lanes: &[u64]) -> Self {
+        Self::try_from_lanes(lanes).unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// Holder lanes (`MAX_HOLDERS` lanes for a public constant).
@@ -2343,9 +2369,12 @@ impl OpenEngine {
         let any_receipt = liars.iter().any(|&pos| self.needs_receipt(pq.basis.holders[pos], kind));
         let corroborators = if any_receipt {
             let evicted_cnt = self.evicted.iter().filter(|&&v| v).count();
-            let e_live = self.committee.e.saturating_sub(evicted_cnt);
-            let need_corrs = self.committee.t + 1 + e_live;
+            let need_corrs = SlashReceipt::min_corroborators(&self.committee, evicted_cnt);
             let mut corrs = Vec::with_capacity(need_corrs);
+            let mut seen_mask = 0u64;
+            for &pos in liars {
+                seen_mask |= 1u64 << pq.basis.holders[pos];
+            }
             for (pos, &h) in pq.basis.holders.iter().enumerate() {
                 if liars.contains(&pos) {
                     continue;
@@ -2353,6 +2382,7 @@ impl OpenEngine {
                 if corrs.len() >= need_corrs {
                     break;
                 }
+                seen_mask |= 1u64 << h;
                 let leaves: Vec<[u8; 32]> = (0..count)
                     .map(|j| {
                         let v = if j == vi {
@@ -2366,7 +2396,37 @@ impl OpenEngine {
                     .collect();
                 corrs.push(self.sign_attestation(h, kind, q, 0, count, vi, vec![ys[pos]], leaves));
             }
-            Some(corrs)
+            // On the cold fraud-proof path, if the fast hedged quorum had fewer than `2*t + 1`
+            // agreeing responders (e.g. `2` liars inside an 8-holder quorum for `(3, 13, 2)`),
+            // pull additional live non-evicted committee holders whose shares lie on `poly`.
+            if corrs.len() < need_corrs {
+                for h in 0..self.committee.n {
+                    if corrs.len() >= need_corrs {
+                        break;
+                    }
+                    if (seen_mask & (1u64 << h)) != 0 || self.dead[h] || self.evicted[h] || self.liar[h] {
+                        continue;
+                    }
+                    let y_h = {
+                        let r = lane(vi, h);
+                        if q == M61 { r } else { r % q }
+                    };
+                    let want_h = share_fountain::packed_pss::poly_eval_mod(poly, (h + 1) as u64, q);
+                    if y_h != want_h {
+                        continue;
+                    }
+                    seen_mask |= 1u64 << h;
+                    let leaves: Vec<[u8; 32]> = (0..count)
+                        .map(|j| {
+                            let r = lane(j, h);
+                            let v = if q == M61 { r } else { r % q };
+                            merkle_leaf_hash(j as u64, &[v])
+                        })
+                        .collect();
+                    corrs.push(self.sign_attestation(h, kind, q, 0, count, vi, vec![y_h], leaves));
+                }
+            }
+            (corrs.len() >= need_corrs).then_some(corrs)
         } else {
             None
         };
@@ -2374,37 +2434,39 @@ impl OpenEngine {
         for &pos in liars {
             let h = pq.basis.holders[pos];
             let receipt = if self.needs_receipt(h, kind) {
-                let expected = share_fountain::packed_pss::poly_eval_mod(poly, pq.basis.xs[pos], q);
-                let leaves: Vec<[u8; 32]> = (0..count)
-                    .map(|j| {
-                        let v = if j == vi {
-                            ys[pos]
-                        } else {
-                            let r = lane(j, h);
-                            if q == M61 { r } else { r % q }
-                        };
-                        merkle_leaf_hash(j as u64, &[v])
-                    })
-                    .collect();
-                let liar_att = self.sign_attestation(h, kind, q, 0, count, vi, vec![ys[pos]], leaves);
-                let mut r = SlashReceipt {
-                    holder: h,
-                    kind,
-                    session_id: self.session_id,
-                    opening_seq: self.seq,
-                    value_index: vi as u64,
-                    field_modulus: q,
-                    gf2_k: 0,
-                    bit_lane: 0,
-                    batch_len: count as u64,
-                    sent: ys[pos],
-                    expected,
-                    liar_attestation: liar_att,
-                    corroborators: corroborators.as_ref().expect("corroborators built").clone(),
-                    digest: [0u8; 32],
-                };
-                r.digest = r.compute_digest();
-                Some(r)
+                corroborators.as_ref().map(|corrs| {
+                    let expected = share_fountain::packed_pss::poly_eval_mod(poly, pq.basis.xs[pos], q);
+                    let leaves: Vec<[u8; 32]> = (0..count)
+                        .map(|j| {
+                            let v = if j == vi {
+                                ys[pos]
+                            } else {
+                                let r = lane(j, h);
+                                if q == M61 { r } else { r % q }
+                            };
+                            merkle_leaf_hash(j as u64, &[v])
+                        })
+                        .collect();
+                    let liar_att = self.sign_attestation(h, kind, q, 0, count, vi, vec![ys[pos]], leaves);
+                    let mut r = SlashReceipt {
+                        holder: h,
+                        kind,
+                        session_id: self.session_id,
+                        opening_seq: self.seq,
+                        value_index: vi as u64,
+                        field_modulus: q,
+                        gf2_k: 0,
+                        bit_lane: 0,
+                        batch_len: count as u64,
+                        sent: ys[pos],
+                        expected,
+                        liar_attestation: liar_att,
+                        corroborators: corrs.clone(),
+                        digest: [0u8; 32],
+                    };
+                    r.digest = r.compute_digest();
+                    r
+                })
             } else {
                 None
             };
@@ -2511,16 +2573,25 @@ impl OpenEngine {
                 let any_receipt = found_liars.iter().any(|&(pos, _, _, _)| self.needs_receipt(bq.holders[pos], kind));
                 let corroborators = if any_receipt {
                     let evicted_cnt = self.evicted.iter().filter(|&&v| v).count();
-                    let e_live = self.committee.e.saturating_sub(evicted_cnt);
-                    let need_corrs = self.committee.t + 1 + e_live;
+                    let need_corrs = SlashReceipt::min_corroborators(&self.committee, evicted_cnt);
                     let mut corrs = Vec::with_capacity(need_corrs);
+                    let mut seen_mask = 0u64;
+                    for &(pos, _, _, _) in &found_liars {
+                        seen_mask |= 1u64 << bq.holders[pos];
+                    }
+                    let mut honest_base: Vec<(usize, Vec<u64>)> = Vec::with_capacity(t + 1);
                     for (pos, &h) in bq.holders.iter().enumerate() {
                         if found_liars.iter().any(|l| l.0 == pos) {
                             continue;
                         }
-                        if corrs.len() >= need_corrs {
-                            break;
+                        let lw = ys_word[pos * k..(pos + 1) * k].to_vec();
+                        if honest_base.len() < t + 1 {
+                            honest_base.push((h, lw.clone()));
                         }
+                        if corrs.len() >= need_corrs {
+                            continue;
+                        }
+                        seen_mask |= 1u64 << h;
                         let leaves = build_leaves_for_holder(h, pos);
                         corrs.push(self.sign_attestation(
                             h,
@@ -2529,11 +2600,85 @@ impl OpenEngine {
                             k as u8,
                             total_len,
                             global_vi,
-                            ys_word[pos * k..(pos + 1) * k].to_vec(),
+                            lw,
                             leaves,
                         ));
                     }
-                    Some(corrs)
+                    // On the cold fraud-proof path, pull extra live non-evicted committee holders
+                    // whose shares agree with the interpolated degree-t polynomials across all
+                    // caught bit lanes until we reach `max(2*t + 1, t + 1 + e_live)` corroborators.
+                    if corrs.len() < need_corrs && honest_base.len() == t + 1 {
+                        let base_xs: Vec<u8> = honest_base.iter().map(|&(bh, _)| (bh + 1) as u8).collect();
+                        let bary: Vec<u8> = (0..=t)
+                            .map(|j| {
+                                self.gf.inv(
+                                    (0..=t)
+                                        .filter(|&i| i != j)
+                                        .fold(1u8, |acc, i| self.gf.mul(acc, base_xs[j] ^ base_xs[i])),
+                                )
+                            })
+                            .collect();
+                        let eval_lane = |lane_idx: u8, x: u8| -> u8 {
+                            let mut num = 0u8;
+                            let mut den = 0u8;
+                            for j in 0..=t {
+                                let yj = (0..k).fold(0u8, |a, b| {
+                                    a | ((((honest_base[j].1[b] >> lane_idx as u32) & 1) as u8) << b)
+                                });
+                                let term = self.gf.mul(bary[j], self.gf.inv(x ^ base_xs[j]));
+                                den ^= term;
+                                num ^= self.gf.mul(term, yj);
+                            }
+                            self.gf.mul(num, self.gf.inv(den))
+                        };
+                        for h in 0..self.committee.n {
+                            if corrs.len() >= need_corrs {
+                                break;
+                            }
+                            if (seen_mask & (1u64 << h)) != 0 || self.dead[h] || self.evicted[h] || self.liar[h] {
+                                continue;
+                            }
+                            let mut leaves = Vec::with_capacity(total_len);
+                            let mut pw = [0u64; 8];
+                            let mut leaf_at_vi = vec![0u64; k];
+                            let mut g_idx = 0usize;
+                            for part in parts {
+                                let plen = part.len();
+                                for wj in 0..plen {
+                                    for b in 0..k {
+                                        pw[b] = part.plane(h, b)[wj];
+                                    }
+                                    if g_idx == global_vi {
+                                        leaf_at_vi.copy_from_slice(&pw[..k]);
+                                    }
+                                    leaves.push(merkle_leaf_hash(g_idx as u64, &pw[..k]));
+                                    g_idx += 1;
+                                }
+                            }
+                            let x_h = (h + 1) as u8;
+                            let all_match = found_liars.iter().all(|&(_, bit_lane, _, _)| {
+                                let got = (0..k).fold(0u8, |a, b| {
+                                    a | ((((leaf_at_vi[b] >> bit_lane as u32) & 1) as u8) << b)
+                                });
+                                got == eval_lane(bit_lane, x_h)
+                            });
+                            if !all_match {
+                                continue;
+                            }
+                            seen_mask |= 1u64 << h;
+                            corrs.push(self.sign_attestation(
+                                h,
+                                kind,
+                                0,
+                                k as u8,
+                                total_len,
+                                global_vi,
+                                leaf_at_vi,
+                                leaves,
+                            ));
+                        }
+                    }
+                    (corrs.len() >= need_corrs).then_some(corrs)
                 } else {
                     None
                 };
@@ -2541,35 +2686,37 @@ impl OpenEngine {
                 for &(pos, bit_lane, sent, expected) in &found_liars {
                     let h = bq.holders[pos];
                     let receipt = if self.needs_receipt(h, kind) {
-                        let leaves = build_leaves_for_holder(h, pos);
-                        let liar_att = self.sign_attestation(
-                            h,
-                            kind,
-                            0,
-                            k as u8,
-                            total_len,
-                            global_vi,
-                            ys_word[pos * k..(pos + 1) * k].to_vec(),
-                            leaves,
-                        );
-                        let mut r = SlashReceipt {
-                            holder: h,
-                            kind,
-                            session_id: self.session_id,
-                            opening_seq: self.seq,
-                            value_index: global_vi as u64,
-                            field_modulus: 0,
-                            gf2_k: k as u8,
-                            bit_lane,
-                            batch_len: total_len as u64,
-                            sent,
-                            expected,
-                            liar_attestation: liar_att,
-                            corroborators: corroborators.as_ref().expect("corroborators built").clone(),
-                            digest: [0u8; 32],
-                        };
-                        r.digest = r.compute_digest();
-                        Some(r)
+                        corroborators.as_ref().map(|corrs| {
+                            let leaves = build_leaves_for_holder(h, pos);
+                            let liar_att = self.sign_attestation(
+                                h,
+                                kind,
+                                0,
+                                k as u8,
+                                total_len,
+                                global_vi,
+                                ys_word[pos * k..(pos + 1) * k].to_vec(),
+                                leaves,
+                            );
+                            let mut r = SlashReceipt {
+                                holder: h,
+                                kind,
+                                session_id: self.session_id,
+                                opening_seq: self.seq,
+                                value_index: global_vi as u64,
+                                field_modulus: 0,
+                                gf2_k: k as u8,
+                                bit_lane,
+                                batch_len: total_len as u64,
+                                sent,
+                                expected,
+                                liar_attestation: liar_att,
+                                corroborators: corrs.clone(),
+                                digest: [0u8; 32],
+                            };
+                            r.digest = r.compute_digest();
+                            r
+                        })
                     } else {
                         None
                     };
@@ -5234,38 +5381,49 @@ impl MpcCtx {
         }
         let m = pq.basis.holders.len();
         for (d, batch) in dealer_batches.iter().enumerate() {
-            let mut valid = true;
-            for rep in 0..2 {
-                let mut acc = [0u128; MAX_HOLDERS];
-                let g_slice = &gammas[rep * batch_len..(rep + 1) * batch_len];
-                for (i, sh) in batch.iter().enumerate() {
-                    let g = g_slice[i] as u128;
-                    for j in 0..m {
-                        let h = pq.basis.holders[j];
-                        acc[j] = acc[j].wrapping_add((sh.s[h] as u128).wrapping_mul(g));
-                    }
-                    if (i & 31) == 31 {
+            // Strictly enforce canonical `< M61` residues on EVERY holder lane (and full lane count)
+            // before folding or summing, preventing non-canonical lanes such as `u64::MAX` (`== 7 mod M61`)
+            // from passing modular checks and shifting `fast_m61_add` by 8 to frame an honest holder.
+            let mut valid = batch
+                .iter()
+                .all(|sh| sh.active_len() >= nh && sh.s[..nh].iter().all(|&v| v < M61));
+            if valid {
+                for rep in 0..2 {
+                    let mut acc = [0u128; MAX_HOLDERS];
+                    let g_slice = &gammas[rep * batch_len..(rep + 1) * batch_len];
+                    for (i, sh) in batch.iter().enumerate() {
+                        let g = g_slice[i] as u128;
                         for j in 0..m {
-                            acc[j] = fast_m61_reduce128(acc[j]) as u128;
+                            let h = pq.basis.holders[j];
+                            acc[j] = acc[j].wrapping_add((sh.s[h] as u128).wrapping_mul(g));
+                        }
+                        // Reduce every 16 terms: `16 * (M61 - 1)^2 + (M61 - 1) < 2^126 << 2^128`.
+                        if (i & 15) == 15 {
+                            for j in 0..m {
+                                acc[j] = fast_m61_reduce128(acc[j]) as u128;
+                            }
                         }
                     }
-                }
-                let mut ys = [0u64; MAX_HOLDERS];
-                for j in 0..m {
-                    ys[j] = fast_m61_reduce128(acc[j]);
-                }
-                for r in 0..pq.nprobes {
-                    let mut syn = 0u128;
+                    let mut ys = [0u64; MAX_HOLDERS];
                     for j in 0..m {
-                        syn = syn.wrapping_add((pq.probes[r][j] as u128).wrapping_mul(ys[j] as u128));
+                        ys[j] = fast_m61_reduce128(acc[j]);
                     }
-                    if fast_m61_reduce128(syn) != 0 {
-                        valid = false;
+                    for r in 0..pq.nprobes {
+                        let mut syn = 0u128;
+                        for j in 0..m {
+                            syn = syn.wrapping_add((pq.probes[r][j] as u128).wrapping_mul(ys[j] as u128));
+                            if (j & 15) == 15 {
+                                syn = fast_m61_reduce128(syn) as u128;
+                            }
+                        }
+                        if fast_m61_reduce128(syn) != 0 {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    if !valid {
                         break;
                     }
-                }
-                if !valid {
-                    break;
                 }
             }
             if valid {
@@ -5422,5 +5580,139 @@ mod foreign_context_tests {
         let local_a = ctx_a.mask_matrix(&sh_local, 2, 3);
         let foreign_b_t = ctx_b.mask_matrix(&sh_foreign, 2, 3).transpose();
         let _ = ctx_a.matmul_masked_raw(&local_a, &foreign_b_t);
+    }
+
+    /// Regression test: a coalition of `c = t` corrupt holders MUST NOT be able to forge a valid
+    /// third-party `SlashReceipt` framing an honest holder on either `(1, 3, 0)` or `(3, 13, 2)`.
+    #[test]
+    fn slash_receipt_rejects_framing_by_t_colluding_holders_on_1_3_0_and_3_13_2() {
+        for (t, n, e) in [(1usize, 3usize, 0usize), (3usize, 13usize, 2usize)] {
+            let committee = Committee::new(t, n, e).unwrap();
+            let ctx = MpcCtx::with_committee(0xB100 + n as u64, 18, committee.clone(), FaultPlan::default()).unwrap();
+            let roster = ctx.holder_roster().clone();
+            let sid = *ctx.session_id();
+            let seq = 7u64;
+            let kind = OpenKind::Beaver;
+
+            // Honest secret polynomial P*(x) = 42 + 17*x (degree <= t), evaluated at alpha_h = h + 1.
+            let p_star = |x: u64| m61_add(42, m61_mul(17, x));
+            let victim = 0usize;
+            // Coalition chooses `t` honest holders {1..=t} plus `t` colluding holders {t+1..=2*t}
+            // (for (1, 3, 0): honest={1}, corrupt={2}; for (3, 13, 2): honest={1,2,3}, corrupt={4,5,6}).
+            // Forged degree-t polynomial Q(x) = P*(x) + prod_{h in honest}(x - alpha_h) matches P* on
+            // all `t` honest holders, differs at victim, and is signed by all `t` corrupt holders!
+            let honest_set: Vec<usize> = (1..=t).collect();
+            let corrupt_set: Vec<usize> = (t + 1..=2 * t).collect();
+            let q_forged = |x: u64| -> u64 {
+                let mut vanish = 1u64;
+                for &hh in &honest_set {
+                    vanish = m61_mul(vanish, m61_sub(x, (hh + 1) as u64));
+                }
+                m61_add(p_star(x), vanish)
+            };
+
+            let victim_honest_val = p_star((victim + 1) as u64);
+            let forged_expected = q_forged((victim + 1) as u64);
+            assert_ne!(victim_honest_val, forged_expected);
+
+            let sign_single = |h: usize, val: u64| -> SignedShareAttestation {
+                let leaves = vec![merkle_leaf_hash(0, &[val])];
+                let (batch_root, merkle_proof) = build_merkle_proof(leaves, 0);
+                let digest = batch_attestation_message(&sid, seq, kind, M61, 0, 1, h, &batch_root);
+                let stmt = roster
+                    .statement(h, FraudKind::OffCodewordShare, &sid, seq, digest)
+                    .unwrap();
+                SignedShareAttestation {
+                    holder: h,
+                    leaf_words: vec![val],
+                    batch_root,
+                    merkle_proof,
+                    signature: stmt.sign(&ctx.engine.holder_keys[h]).0.to_vec(),
+                }
+            };
+
+            let liar_att = sign_single(victim, victim_honest_val);
+            let mut corrs = Vec::with_capacity(2 * t);
+            for &hh in &honest_set {
+                corrs.push(sign_single(hh, p_star((hh + 1) as u64)));
+            }
+            for &ch in &corrupt_set {
+                corrs.push(sign_single(ch, q_forged((ch + 1) as u64)));
+            }
+            assert_eq!(corrs.len(), 2 * t);
+
+            let mut forged = SlashReceipt {
+                holder: victim,
+                kind,
+                session_id: sid,
+                opening_seq: seq,
+                value_index: 0,
+                field_modulus: M61,
+                gf2_k: 0,
+                bit_lane: 0,
+                batch_len: 1,
+                sent: victim_honest_val,
+                expected: forged_expected,
+                liar_attestation: liar_att,
+                corroborators: corrs,
+                digest: [0u8; 32],
+            };
+            forged.digest = forged.compute_digest();
+
+            let err = forged
+                .verify(&committee, &roster, &sid, &[])
+                .expect_err("coalition of t colluding holders MUST NOT forge a valid SlashReceipt");
+            assert!(
+                err.contains("corroborators"),
+                "expected insufficient corroborators error for ({t},{n},{e}), got: {err}"
+            );
+        }
+    }
+
+    /// Regression test: `combine_multi_dealer_shares` and `Sh::try_from_lanes` MUST reject
+    /// non-canonical lanes `>= M61` (such as `u64::MAX`, which satisfies `2^64 - 1 == 7 mod M61`
+    /// under modular reduction but shifts `fast_m61_add` by 8).
+    #[test]
+    fn combine_multi_dealer_shares_rejects_non_canonical_u64_max_lane() {
+        assert!(Sh::try_from_lanes(&[M61, 1, 2]).is_err());
+        assert!(Sh::try_from_lanes(&[u64::MAX, 1, 2]).is_err());
+
+        let committee = Committee::new(3, 13, 2).unwrap();
+        let mut ctx = MpcCtx::with_committee(0x4200, 18, committee, FaultPlan::default()).unwrap();
+        let nh = ctx.holders();
+
+        // Build 64 shares per dealer so the `u128` folding loop also exercises multiple reductions.
+        let batch_len = 64usize;
+        let honest_batch: Vec<Sh> = (0..batch_len)
+            .map(|i| ctx.share_int(((M61 - 5) - (i as u64 % 3)) as i128))
+            .collect();
+
+        // Corrupt dealer deals a valid degree-3 polynomial whose lane at victim h=0 is 7,
+        // then replaces canonical 7 with non-canonical `u64::MAX` (`2^64 - 1 == 7 mod M61`)!
+        let mut poison_batch: Vec<Sh> = (0..batch_len)
+            .map(|i| ctx.share_int((100 + i as u64) as i128))
+            .collect();
+        // Construct a share whose degree-3 polynomial evaluates to 7 at holder 0 (alpha_0 = 1):
+        // constant polynomial f(x) = 7 has every lane == 7.
+        let mut raw_poison = [7u64; MAX_HOLDERS];
+        raw_poison[0] = u64::MAX; // 2^64 - 1 == 7 mod M61, but >= M61!
+        poison_batch[0] = Sh::from_raw(nh, raw_poison);
+
+        let (combined, audit) = ctx
+            .combine_multi_dealer_shares(&[honest_batch.clone(), poison_batch])
+            .unwrap();
+        assert_eq!(audit.valid_dealers, vec![0]);
+        assert_eq!(audit.blamed_dealers, vec![1], "dealer with u64::MAX lane MUST be blamed and excluded");
+        for i in 0..batch_len {
+            assert_eq!(combined[i], honest_batch[i]);
+            assert_eq!(ctx.open_u64(combined[i]), (M61 - 5) - (i as u64 % 3));
+        }
+
+        // All-corrupt dealer batches MUST fail outright.
+        let mut only_poison = honest_batch;
+        let mut bad_raw = *only_poison[10].raw_lanes();
+        bad_raw[2] = M61; // boundary non-canonical value == M61
+        only_poison[10] = Sh::from_raw(nh, bad_raw);
+        assert!(ctx.combine_multi_dealer_shares(&[only_poison]).is_err());
     }
 }
