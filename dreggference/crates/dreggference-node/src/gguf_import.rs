@@ -56,7 +56,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as Sha2Digest, Sha256};
 
 use crate::http_node::STREAM_CRS;
-use crate::inference::{InferenceError, Ptq1MatrixWorker, SecurityTier, PTJ1_TILE_BYTES};
+use crate::inference::{InferenceError, Ptq1MatrixWorker, SecurityTier, PTQ1_TILE_BYTES};
 
 /// `ggml_type` of `F32`.
 pub const GGML_TYPE_F32: u32 = 0;
@@ -1321,7 +1321,7 @@ pub fn transcode_tensor(
     let mut nonzero_groups = 0usize;
     let (mut max_rel, mut sum_rel, mut sum_rel_sq) = (0f32, 0f64, 0f64);
     let tile_cols = n / TILE;
-    let mut out = Vec::with_capacity(kb * tile_cols * PTJ1_TILE_BYTES);
+    let mut out = Vec::with_capacity(kb * tile_cols * PTQ1_TILE_BYTES);
 
     for bl in 0..kb {
         for bj in 0..tile_cols {
@@ -1631,7 +1631,7 @@ pub fn w_matrix_root_from_ptq1_tiles(
     }
     let groups = dim_k / TILE;
     let tile_cols = dim_n / TILE;
-    let expected = groups * tile_cols * PTJ1_TILE_BYTES;
+    let expected = groups * tile_cols * PTQ1_TILE_BYTES;
     if tiles.len() != expected {
         return Err(bad(format!(
             "w_matrix_root: tile byte len {} != expected {expected}",
@@ -1645,7 +1645,7 @@ pub fn w_matrix_root_from_ptq1_tiles(
             let c = col % TILE;
             let mut col_blocks = Vec::with_capacity(groups);
             for bl in 0..groups {
-                let tile_off = (bl * tile_cols + bj) * PTJ1_TILE_BYTES;
+                let tile_off = (bl * tile_cols + bj) * PTQ1_TILE_BYTES;
                 let blk_off = tile_off + c * PTQ1_0_BLOCK_BYTES;
                 let mut blk: [u8; PTQ1_0_BLOCK_BYTES] =
                     tiles[blk_off..blk_off + PTQ1_0_BLOCK_BYTES].try_into().unwrap();

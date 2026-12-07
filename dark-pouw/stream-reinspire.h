@@ -71,15 +71,35 @@ struct stream_block_engine {
     virtual bool supports(int ring_n) const = 0;
     virtual bool chain_inputs(int ring_n, const std::vector<uint64_t> & a_specs, const stream_weight & w, int jb,
                               std::vector<uint64_t> out[2], std::string & err) = 0;
+    // Multi-row ring-slot packed (S4) chain inputs for block `jb < ceil(packed_rows * w.n / ring_n)`.
+    // `a_specs` holds the Montgomery aux-prime spectra of `k_tiles = ceil(w.k / block_cols)` packed A blocks.
+    virtual bool chain_inputs_packed(int ring_n, const std::vector<uint64_t> & a_specs, const stream_weight & w,
+                                     int packed_rows, int block_cols, int jb,
+                                     std::vector<uint64_t> out[2], std::string & err) {
+        if (packed_rows == 1 && block_cols == ring_n) {
+            return chain_inputs(ring_n, a_specs, w, jb, out, err);
+        }
+        err = "packed chain_inputs not supported by this block engine";
+        return false;
+    }
 };
 
 // Block b of the public matrix of `layer`: a polynomial mod q (byte-exact with Rust `expand_a_block`).
 std::vector<uint64_t> stream_expand_a(const digest & seed, const stream_params & p, uint64_t layer, int b);
+// Default packed slot width `min(ring_n / packed_rows, k)` (0 on invalid geometry).
+size_t stream_default_packed_block_cols(int ring_n, int64_t k, size_t packed_rows);
+// Packed multi-row public matrix tile `tb` (byte-exact with Rust `expand_packed_a_block`).
+std::vector<uint64_t> stream_expand_packed_a(const digest & seed, const stream_params & p, uint64_t layer,
+                                             size_t packed_rows, size_t block_cols, size_t tb);
 // Public `a_l` polynomial of the Galois key-switching key (byte-exact with Rust `expand_ksk_a`).
 std::vector<uint64_t> stream_expand_ksk_a(const digest & seed, const stream_params & p, int l);
 // Canonical digest of public masks `(A_1, A_2)` (byte-exact with Rust `mask_public_digest`).
 digest stream_mask_public_digest(const stream_params & p, const digest & seed, uint64_t layer, const digest & w_digest,
                                  const std::vector<uint64_t> & a1, const std::vector<uint64_t> & a2);
+// Canonical digest of packed multi-row public masks `(A_1, A_2)` (byte-exact with Rust `packed_mask_public_digest`).
+digest stream_packed_mask_public_digest(const stream_params & p, const digest & seed, uint64_t layer,
+                                        size_t packed_rows, size_t block_cols, const digest & w_digest,
+                                        const std::vector<uint64_t> & a1, const std::vector<uint64_t> & a2);
 // Canonical Merkle root over `Y = B_in W mod q` (Y_CHUNK=64, byte-exact with Rust `ScanRecord::root`).
 digest stream_y_merkle_root(const digest & context, const std::vector<uint64_t> & y);
 
@@ -87,7 +107,8 @@ digest stream_y_merkle_root(const digest & context, const std::vector<uint64_t> 
 std::vector<uint8_t> stream_pack_bits(const uint64_t * vals, size_t count, int bits);
 bool stream_unpack_bits(const uint8_t * bytes, size_t len, int bits, size_t count, std::vector<uint64_t> & out);
 
-// Canonical wire codecs matching Rust `KskUpload`, `StreamQuery`, and `StreamResponse`.
+// Canonical wire codecs matching Rust `KskUpload`, `StreamQuery`, `StreamResponse`,
+// `PackedStreamBatchQuery`, and `PackedStreamResponse`.
 std::vector<uint8_t> stream_ksk_to_bytes(const stream_params & p, const uint64_t * ksk);
 bool stream_ksk_from_bytes(const stream_params & p, const uint8_t * bytes, size_t len, std::vector<uint64_t> & out);
 std::vector<uint8_t> stream_query_to_bytes(uint64_t layer, size_t rows, int64_t k, const uint64_t * b);
@@ -95,6 +116,14 @@ bool stream_query_from_bytes(const uint8_t * bytes, size_t len, uint64_t & layer
 std::vector<uint8_t> stream_response_to_bytes(size_t rows, size_t n_cols, const uint64_t * b_star_live, const digest & y_root);
 bool stream_response_from_bytes(const uint8_t * bytes, size_t len, size_t & rows, size_t & n_cols, std::vector<uint64_t> & b_star_live,
                                 digest & y_root);
+std::vector<uint8_t> stream_packed_query_to_bytes(uint64_t layer, size_t packed_rows, int64_t k,
+                                                  size_t block_cols, int ring_n, const uint64_t * b_mod_q);
+bool stream_packed_query_from_bytes(const uint8_t * bytes, size_t len, uint64_t & layer, size_t & packed_rows,
+                                    int64_t & k, size_t & block_cols, int & ring_n, std::vector<uint64_t> & b_mod_q);
+std::vector<uint8_t> stream_packed_response_to_bytes(size_t packed_rows, size_t n_cols,
+                                                     const uint64_t * b_star_live, const digest & y_root);
+bool stream_packed_response_from_bytes(const uint8_t * bytes, size_t len, size_t & packed_rows, size_t & n_cols,
+                                       std::vector<uint64_t> & b_star_live, digest & y_root);
 
 // Public per-weight record the client derives from W. Sibling weights over one input share `layer` and Delta.
 struct stream_layer {
@@ -154,6 +183,100 @@ void stream_prepare(const stream_params & p, const digest & seed, uint64_t layer
                     stream_block_engine * engine = nullptr, stream_pack_stats * stats = nullptr);
 // H' vec(ksk_t) (rows x blocks x n), element for element what stream_pack returns.
 void stream_pack_prepared(const stream_prepared & prep, const std::vector<const uint64_t *> & keys, std::vector<uint64_t> & out);
+
+// Multi-row ring-slot packed (S4) server packing: 1 shared Galois key `ksk` (ell * n residues) across `packed_rows`
+// activation rows packed into disjoint negacyclic coefficient slots of width `block_cols`.
+// `out` receives `out_blocks * p.n` coefficients (`out_blocks = ceil(packed_rows * w.n / p.n)`), and when
+// `want_masks` is true `a1`/`a2` receive the public masks matching Rust `PackedStreamServerLayer::prestage_mask`.
+struct stream_packed_job {
+    uint64_t layer = 0;
+    size_t packed_rows = 1;
+    size_t block_cols = 0; // 0 => stream_default_packed_block_cols(p.n, w.k, packed_rows)
+    stream_weight w;
+    bool want_masks = false;
+    std::vector<uint64_t> out; // out_blocks x n
+    std::vector<uint64_t> a1;  // out_blocks x n (when want_masks)
+    std::vector<uint64_t> a2;  // out_blocks x n (when want_masks)
+};
+void stream_pack_packed(const stream_params & p, const digest & seed, const uint64_t * ksk,
+                        std::vector<stream_packed_job> & jobs,
+                        stream_block_engine * engine = nullptr, stream_pack_stats * stats = nullptr);
+
+// Exact CPU scan Y = B * W mod STREAM_Q (rows x w.n, row-major) supporting both int8 (ColMaxNorm7) and
+// int16 (ColMaxNorm8 / ColSharedExp) weights, bit-exact with GPU stream_gpu::scan and Rust scan_mod_q.
+void stream_scan_cpu(const stream_weight & w, const int64_t * b, size_t rows, std::vector<uint64_t> & out);
+
+// Per-column PTQ1_0 scale quantization matching dreggference-node::gguf_import::quantize_ptq1_columns bit-for-bit.
+struct ptq1_quantized_weight {
+    int64_t k = 0, n = 0;
+    uint8_t scale_mode = PTQ1_SCALE_COL_MAX_NORM7;
+    uint8_t scale_bits = 7;
+    std::vector<int8_t> w8;       // K x N row-major when scale_mode == PTQ1_SCALE_COL_MAX_NORM7
+    std::vector<int16_t> w16;     // K x N row-major when ColMaxNorm8 or ColSharedExp
+    std::vector<float> col_scale; // N per-column scales
+
+    stream_weight view(std::shared_ptr<void> * dev_slot = nullptr) const {
+        stream_weight sw;
+        sw.k = k;
+        sw.n = n;
+        sw.w8 = w8.empty() ? nullptr : w8.data();
+        sw.w16 = w16.empty() ? nullptr : w16.data();
+        sw.dev = dev_slot;
+        return sw;
+    }
+};
+bool ptq1_quantize_columns(const uint8_t * blocks, int64_t k, int64_t n, uint8_t scale_mode, uint8_t scale_bits,
+                           ptq1_quantized_weight & out, std::string & err);
+
+// ---------------------------------------------------------------- Post-Quantum Tab / PayWord ("DTIK0001")
+
+// Canonical 108 B post-quantum PayWord tick frame ("DTIK0001" || tab_id || allowance_id || tick_le4 || preimage).
+// Bit-for-bit identical to dreggference-wire::tab_voucher::TabTickFrame.
+struct tab_tick_frame {
+    digest tab_id{};
+    digest allowance_id{};
+    uint32_t tick = 0;
+    digest preimage{};
+
+    static bool from_wire_bytes(const uint8_t * data, size_t len, tab_tick_frame & out);
+    std::array<uint8_t, TAB_TICK_WIRE_BYTES_CONST> to_wire_bytes() const;
+};
+
+// Evaluates H^{steps}(start) where H(x) = TurboSHAKE256("DTABPW01" || tab_id || chain_id || x)[0..32] (domain 0x1F).
+digest tab_payword_iterate(const digest & tab_id, const digest & chain_id, const digest & start, uint32_t steps);
+
+// Streaming O(delta) PayWord tick verifier capped strictly at max_step_ticks <= 4096 before any hashing.
+class tab_tick_verifier {
+  public:
+    bool init(const digest & tab_id, const digest & allowance_id, const digest & chain_id,
+              const digest & pay_root, uint32_t max_ticks, uint64_t unit_price,
+              uint32_t max_step_ticks = TAB_DEFAULT_MAX_STEP_TICKS_CONST);
+    bool verify_tick(const tab_tick_frame & frame, uint32_t & out_delta, std::string & err);
+    bool verify_wire_tick(const uint8_t * data, size_t len, uint32_t & out_delta, std::string & err);
+
+    const digest & tab_id() const { return tab_id_; }
+    const digest & allowance_id() const { return allowance_id_; }
+    const digest & chain_id() const { return chain_id_; }
+    const digest & pay_root() const { return pay_root_; }
+    uint32_t max_ticks() const { return max_ticks_; }
+    uint64_t unit_price() const { return unit_price_; }
+    uint32_t max_step_ticks() const { return max_step_ticks_; }
+    uint32_t highest_tick() const { return highest_tick_; }
+    uint64_t accrued_payout() const { return (uint64_t) highest_tick_ * unit_price_; }
+    const digest & highest_preimage() const { return highest_preimage_; }
+    void close() { closed_ = true; }
+    bool is_closed() const { return closed_; }
+
+  private:
+    digest tab_id_{}, allowance_id_{}, chain_id_{}, pay_root_{}, highest_preimage_{};
+    uint64_t tab_w_[4]{}, allowance_w_[4]{}, chain_w_[4]{}, highest_preimage_w_[4]{};
+    uint32_t max_ticks_ = 0;
+    uint64_t unit_price_ = 0;
+    uint32_t max_step_ticks_ = TAB_DEFAULT_MAX_STEP_TICKS_CONST;
+    uint32_t highest_tick_ = 0;
+    bool closed_ = false;
+    bool initialized_ = false;
+};
 
 // ---------------------------------------------------------------- client
 

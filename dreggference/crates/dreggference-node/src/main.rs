@@ -16,17 +16,15 @@ use dreggference_node::binwire::QueryBinReq;
 use dreggference_node::cli_total;
 use dreggference_node::chain::{derive_ata, load_keypair_file, ChainClient, RpcChainClient};
 use dreggference_node::channel::{
-    ChannelSessionError, ColumnWatcher, Evidence, KeygateSigner, LocalSigner, StateSigner,
-    UserChannel,
+    ChannelSessionError, KeygateSigner, LocalSigner, StateSigner, UserChannel,
 };
 use dreggference_node::http_node::{
-    HttpWatcherClient, HttpWorkerClient, QueryRequest, SettleChannelRequest, WatcherHttpServer,
-    WatcherServerConfig, WorkerEd448PersistentConfig, WorkerHttpServer, WorkerServerConfig,
-    STREAM_CRS,
+    HttpWorkerClient, QueryRequest, SettleChannelRequest, WorkerEd448PersistentConfig,
+    WorkerHttpServer, WorkerServerConfig, STREAM_CRS,
 };
 use dreggference_node::inference::{
     ClientTier, MobileEdgeSpecRunner, ModelSketchBundle, Ptq1MatrixWorker, SecurityTier,
-    StageSettledVerifier, StreamReinsPireClient, ThinClientHint, PTJ1_K,
+    StreamReinsPireClient, DEFAULT_DIM_K,
 };
 use dreggference_node::worker_ed448::DEFAULT_SIGNER_CACHE_CAPACITY;
 use dreggference_sdk::channel::{
@@ -36,7 +34,7 @@ use dreggference_sdk::{
     dregg_mint_address, ix_bond_operator, ix_init_config, ix_register_model,
     token_2022_program_address,
 };
-use dreggference_wire::channel::{Channel, DisputedReceipt, CHANNEL_DISC};
+use dreggference_wire::channel::{Channel, CHANNEL_DISC};
 use dreggference_wire::protocol::{
     disc, InitConfigArgs, ModelRecord, OperatorBond, RegisterModelArgs, DEFAULT_SLASH_BPS,
     DEFAULT_TREASURY_BPS, NATIVE_SOL_MINT,
@@ -58,7 +56,7 @@ GLOBAL OPTIONS:
 
 ON-CHAIN ADMIN & CHANNELS:
   init-config            Initialize ProtocolConfig & OperatorRegistry PDAs
-  register-model         Register a PTQ1_0 model (court widths K in {{5120, 6144, 10240, 17408}})
+  register-model         Register a PTQ1_0 model (Dispute58 widths: K any multiple of 128 up to 32,640)
   bond                   Bond Token-2022 $DREGG stake into an OperatorBondVault PDA
   open-channel           Open a DRGCHN01 channel (SOL or Token-2022 $DREGG / SPL)
   force-close-channel    Force-close an open DRGCHN01 channel (init + finalize) and refund 100% rent/deposit
@@ -68,22 +66,17 @@ OFF-CHAIN PREPARATION:
   import-gguf            Transcode the PTQ1_0 projection tensors of a GGUF v3 file into column-tile .ptq1
                          files plus import.json (--gguf FILE --out-dir DIR [--layers A..B | A..=B]
                          [--compute-court-roots] [--security 80|128])
-  export-sketch          Export compact signed DRGSKT02 zero-weight client verification bundle
+  export-sketch          Export compact signed DRGSKT03 zero-weight client verification bundle
                          (--weights FILE --dim-k K --dim-n N | --matrix K:N:FILE ... | --import-dir DIR --out model.sketch)
-  prepare-matrix-hint WEIGHTS N FILE [--dim-k K] [--security 80|128] [--lwe-dim D]
-                         Precompute reusable zero-weight TCH1 hint (Everyday80 D=1536 default)
-  prepare-settled-verifier WEIGHTS N WORKER_PK FILE [--dim-k K]
-                         Precompute zero-weight SSV1 pre-decrypt Settled verifier
 
 NETWORKED BINARY (`DRGBIN01`) & HTTP/1.1 KEEP-ALIVE NODES:
   serve                  Run GPU worker (--listen HOST:PORT --weights FILE [--matrix K:N:FILE ...] --keypair KP
                          [--ed448-key FILE --ed448-journal FILE [--ed448-epoch N] [--ed448-pq-root HEX] [--ed448-cache-capacity N]])
   query                  Stream verified confidential queries (--worker URL --channel PDA ...)
                          Tiers: --client-tier laptop (mmap --weights) | mobile (--sketch + EdgeSovereignHead/SpecBatcher T=8)
-                                | browser (--sketch only, 0 B weights, Watcher auto-slash on cheat).
+                                | browser (--sketch only, 0 B weights).
                          Defaults to Everyday80 (--security 80), persistent DRGBIN01 binary framing,
-                         wavefront ksk pre-staging, and b*-only compact downlink (0 B of Y_q5/Z_wrap).
-  watcher                Run zero-leakage Bounty Watcher (--listen HOST:PORT --weights FILE [--matrix K:N:FILE ...])
+                         wavefront ksk pre-staging, and b*-only compact downlink (0 B of Y).
 "#
     );
     eprintln!("{}", cli_total::USAGE);
@@ -201,8 +194,6 @@ fn run() -> Result<(), String> {
     match sub.as_str() {
         "import-gguf" => return cmd_import_gguf(&mut p),
         "export-sketch" => return cmd_export_sketch(&mut p),
-        "prepare-matrix-hint" => return cmd_prepare_matrix_hint(&mut p),
-        "prepare-settled-verifier" => return cmd_prepare_settled_verifier(&mut p),
         _ => {}
     }
 
@@ -216,7 +207,6 @@ fn run() -> Result<(), String> {
     match sub.as_str() {
         "serve" => return cmd_serve(rpc_url, program_id, &mut p),
         "query" => return cmd_query(rpc_url, program_id, &mut p),
-        "watcher" => return cmd_watcher(rpc_url, program_id, &mut p),
         _ => {}
     }
 
@@ -342,12 +332,11 @@ fn cmd_export_sketch(p: &mut ArgParser) -> Result<(), String> {
     let mut matrix_specs: Vec<(u32, u32, PathBuf)> = Vec::new();
     let mut out_path: Option<PathBuf> = None;
     let mut model_id: u64 = 1;
-    let mut dim_k: u32 = PTJ1_K as u32;
+    let mut dim_k: u32 = DEFAULT_DIM_K as u32;
     let mut dim_n: u32 = 128;
     let mut max_rows: usize = 1;
     let mut security = SecurityTier::Everyday80;
     let mut sign_kp_path: Option<PathBuf> = None;
-    let mut worker_pk_opt: Option<Address> = None;
     let mut test_ring_n: Option<usize> = None;
 
     while let Some(flag) = p.next() {
@@ -369,9 +358,6 @@ fn cmd_export_sketch(p: &mut ArgParser) -> Result<(), String> {
                 security = SecurityTier::parse_bits(bits).map_err(|e| e.to_string())?;
             }
             "--sign-keypair" => sign_kp_path = Some(PathBuf::from(p.take_val("--sign-keypair")?)),
-            "--worker-pubkey" => {
-                worker_pk_opt = Some(parse_addr(&p.take_val("--worker-pubkey")?, "worker-pubkey")?)
-            }
             "--allow-insecure-test-ring" => {
                 test_ring_n = Some(
                     p.take_val("--allow-insecure-test-ring")?
@@ -407,14 +393,12 @@ fn cmd_export_sketch(p: &mut ArgParser) -> Result<(), String> {
         }
         None => None,
     };
-    let worker_pk = worker_pk_opt.map(|a| a.to_bytes()).unwrap_or([0; 32]);
     let bundle = ModelSketchBundle::build(
         model_id,
         security,
         test_ring_n.map(StreamParams::insecure_test),
         &STREAM_CRS,
         max_rows,
-        worker_pk,
         &workers,
         signer_sk.as_ref(),
     )
@@ -429,81 +413,6 @@ fn cmd_export_sketch(p: &mut ArgParser) -> Result<(), String> {
         bundle.signer_pk != [0; 32],
         written,
         out.display()
-    );
-    Ok(())
-}
-
-fn cmd_prepare_matrix_hint(p: &mut ArgParser) -> Result<(), String> {
-    let weights = std::fs::read(p.take_val("weights")?).map_err(|e| e.to_string())?;
-    let cols: u32 = p
-        .take_val("columns")?
-        .parse()
-        .map_err(|_| "invalid columns")?;
-    let path = PathBuf::from(p.take_val("hint path")?);
-    let mut dim_k: u32 = PTJ1_K as u32;
-    let mut tier = SecurityTier::Everyday80;
-    let mut lwe_dim_override: Option<usize> = None;
-    let mut allow_insecure = false;
-    while let Some(flag) = p.next() {
-        match flag.as_str() {
-            "--dim-k" => dim_k = p.take_val("--dim-k")?.parse().map_err(|_| "bad --dim-k")?,
-            "--security" => {
-                let bits: u32 = p
-                    .take_val("--security")?
-                    .parse()
-                    .map_err(|_| "bad --security")?;
-                tier = SecurityTier::parse_bits(bits).map_err(|e| e.to_string())?;
-            }
-            "--lwe-dim" => {
-                lwe_dim_override = Some(
-                    p.take_val("--lwe-dim")?
-                        .parse()
-                        .map_err(|_| "bad --lwe-dim")?,
-                );
-            }
-            "--allow-insecure-test-dim" => allow_insecure = true,
-            other => return Err(format!("unknown option '{other}'")),
-        }
-    }
-    let lwe_dim = lwe_dim_override.unwrap_or_else(|| tier.thin_lwe_dim_q5());
-    let worker = Ptq1MatrixWorker::new_with_k(1, dim_k, cols)
-        .and_then(|w| w.with_weight_tiles(weights))
-        .map_err(|e| e.to_string())?;
-    let hint = ThinClientHint::precompute_with_policy(&worker, lwe_dim, allow_insecure)
-        .map_err(|e| e.to_string())?;
-    hint.write_file(&path).map_err(|e| e.to_string())?;
-    println!(
-        "prepare-matrix-hint OK | tier={} lwe_dim={lwe_dim} dims={dim_k}x{cols} path={}",
-        tier.name(),
-        path.display()
-    );
-    Ok(())
-}
-
-fn cmd_prepare_settled_verifier(p: &mut ArgParser) -> Result<(), String> {
-    let weights = std::fs::read(p.take_val("weights")?).map_err(|e| e.to_string())?;
-    let cols: u32 = p
-        .take_val("columns")?
-        .parse()
-        .map_err(|_| "invalid columns")?;
-    let worker_pk = parse_addr(&p.take_val("worker_pk")?, "worker_pk")?;
-    let path = PathBuf::from(p.take_val("output path")?);
-    let mut dim_k: u32 = PTJ1_K as u32;
-    while let Some(flag) = p.next() {
-        match flag.as_str() {
-            "--dim-k" => dim_k = p.take_val("--dim-k")?.parse().map_err(|_| "bad --dim-k")?,
-            other => return Err(format!("unknown option '{other}'")),
-        }
-    }
-    let worker = Ptq1MatrixWorker::new_with_k(1, dim_k, cols)
-        .and_then(|w| w.with_weight_tiles(weights))
-        .map_err(|e| e.to_string())?;
-    let v = StageSettledVerifier::precompute(0, worker_pk.to_bytes(), &worker)
-        .map_err(|e| e.to_string())?;
-    v.write_file(&path).map_err(|e| e.to_string())?;
-    println!(
-        "prepare-settled-verifier OK | dims={dim_k}x{cols} path={}",
-        path.display()
     );
     Ok(())
 }
@@ -870,7 +779,7 @@ fn cmd_serve(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
     let mut extra_specs: Vec<(u32, u32, PathBuf)> = Vec::new();
     let mut keypair_path: Option<PathBuf> = None;
     let mut model_id: u64 = 1;
-    let mut dim_k: u32 = PTJ1_K as u32;
+    let mut dim_k: u32 = DEFAULT_DIM_K as u32;
     let mut dim_n: u32 = 128;
     let mut max_rows: u32 = 1;
     let mut security = SecurityTier::Everyday80;
@@ -1040,18 +949,14 @@ impl StateSigner for AnyStateSigner {
 
 fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result<(), String> {
     let mut worker_url: Option<String> = None;
-    let mut watcher_url: Option<String> = None;
     let mut channel_addr: Option<Address> = None;
     let mut owner_addr: Option<Address> = None;
     let mut keypair_path: Option<PathBuf> = None;
     let mut keygate_sock: Option<PathBuf> = None;
-    let mut mode = "stream".to_string();
     let mut transport = "bin".to_string();
     let mut client_tier_opt: Option<ClientTier> = None;
     let mut security = SecurityTier::Everyday80;
     let mut sketch_path: Option<PathBuf> = None;
-    let mut hint_path: Option<PathBuf> = None;
-    let mut verifier_path: Option<PathBuf> = None;
     let mut weights_path: Option<PathBuf> = None;
     let mut input_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
@@ -1067,12 +972,10 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
     while let Some(flag) = p.next() {
         match flag.as_str() {
             "--worker" => worker_url = Some(p.take_val("--worker")?),
-            "--watcher" => watcher_url = Some(p.take_val("--watcher")?),
             "--channel" => channel_addr = Some(parse_addr(&p.take_val("--channel")?, "channel")?),
             "--owner" => owner_addr = Some(parse_addr(&p.take_val("--owner")?, "owner")?),
             "--keypair" => keypair_path = Some(PathBuf::from(p.take_val("--keypair")?)),
             "--keygate-sock" => keygate_sock = Some(PathBuf::from(p.take_val("--keygate-sock")?)),
-            "--mode" => mode = p.take_val("--mode")?,
             "--transport" => transport = p.take_val("--transport")?,
             "--client-tier" => {
                 client_tier_opt = Some(
@@ -1084,10 +987,6 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
                 security = SecurityTier::parse_bits(bits).map_err(|e| e.to_string())?;
             }
             "--sketch" => sketch_path = Some(PathBuf::from(p.take_val("--sketch")?)),
-            "--hint" => hint_path = Some(PathBuf::from(p.take_val("--hint")?)),
-            "--settled-verifier" => {
-                verifier_path = Some(PathBuf::from(p.take_val("--settled-verifier")?))
-            }
             "--weights" => weights_path = Some(PathBuf::from(p.take_val("--weights")?)),
             "--matrix-idx" => {
                 matrix_idx = p.take_val("--matrix-idx")?.parse().map_err(|e| format!("{e}"))?
@@ -1207,17 +1106,6 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
         None => (info.dim_k, info.dim_n),
     };
 
-    let verifier = if let Some(ref vp) = verifier_path {
-        StageSettledVerifier::load_file(vp).map_err(|e| e.to_string())?
-    } else if let Some(sm) = sketch_matrix {
-        sm.settled_verifier.clone()
-    } else if let Some(ref lw) = local_worker {
-        StageSettledVerifier::precompute(matrix_idx as usize, worker_pk.to_bytes(), lw)
-            .map_err(|e| e.to_string())?
-    } else {
-        return Err("provide --sketch <DRGSKT02>, --settled-verifier <SSV1>, or --weights <PTQ1>".into());
-    };
-
     let input_bytes = match &input_path {
         Some(ip) => std::fs::read(ip).map_err(|e| format!("read --input: {e}"))?,
         None => (0..eff_k as usize)
@@ -1245,270 +1133,163 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
     let mut final_output: Vec<i64> = Vec::new();
     let use_bin = transport == "bin";
 
-    match mode.as_str() {
-        "stream" => {
-            let (lp, mask, local_sketch) = if let Some(sm) = sketch_matrix {
-                (sm.sketch.layer, sm.mask_public.clone(), None)
+    {
+        let (lp, mask, local_sketch) = if let Some(sm) = sketch_matrix {
+            (sm.sketch.layer, sm.mask_public.clone(), None)
+        } else {
+            let sp_wire = worker_client
+                .stream_params_for_matrix(matrix_idx)
+                .map_err(|e| e.to_string())?;
+            let (lp, mask) = sp_wire
+                .to_layer_and_mask(allow_insecure)
+                .map_err(|e| e.to_string())?;
+            let lw = local_worker
+                .as_ref()
+                .ok_or("provide --sketch <DRGSKT03> (0 B weights) or --weights <PTQ1> (Tier L)")?;
+            let iw = lw.to_int_weight("stream-layer").map_err(|e| e.to_string())?;
+            let sketch = DirectStreamSketch::build(&lp, &iw, &SeedSource::OsEntropy)
+                .map_err(|e| format!("{e:?}"))?;
+            (lp, mask, Some(sketch))
+        };
+        // One sketch serves every prompt of this run and retires on its first failed check.
+        let sketch: &DirectStreamSketch = match (&local_sketch, sketch_matrix) {
+            (Some(s), _) => s,
+            (None, Some(sm)) => &sm.sketch.sketch,
+            (None, None) => unreachable!("a sketch is built or loaded above"),
+        };
+
+        let amp = lp.x_abs_max().min(127) as i8;
+        let clamped_x: Vec<i8> = x_i8.iter().map(|&v| v.clamp(-amp, amp)).collect();
+
+        for p_idx in 0..prompts {
+            let seq = user_ch.next_seq();
+            let client = StreamReinsPireClient::new(&lp.params, &lp.seed, m_rows)
+                .map_err(|e| e.to_string())?;
+            let sid = format!("{}-{seq}", hex_of(&channel_pk.to_bytes()[..8]));
+
+            // Wavefront ksk pre-staging ahead of query execution!
+            if use_bin {
+                worker_client
+                    .stage_ksk_bin(matrix_idx as u16, &sid, client.upload())
+                    .map_err(|e| e.to_string())?;
             } else {
-                let sp_wire = worker_client
-                    .stream_params_for_matrix(matrix_idx)
+                worker_client
+                    .upload_ksk(&sid, client.upload())
                     .map_err(|e| e.to_string())?;
-                let (lp, mask) = sp_wire
-                    .to_layer_and_mask(allow_insecure)
-                    .map_err(|e| e.to_string())?;
-                let lw = local_worker
-                    .as_ref()
-                    .ok_or("provide --sketch <DRGSKT02> (0 B weights) or --weights <PTQ1> (Tier L)")?;
-                let iw = lw.to_int_weight("stream-layer").map_err(|e| e.to_string())?;
-                let sketch = DirectStreamSketch::build(&lp, &iw, &SeedSource::OsEntropy)
-                    .map_err(|e| format!("{e:?}"))?;
-                (lp, mask, Some(sketch))
-            };
-            // One sketch serves every prompt of this run and retires on its first failed check.
-            let sketch: &DirectStreamSketch = match (&local_sketch, sketch_matrix) {
-                (Some(s), _) => s,
-                (None, Some(sm)) => &sm.sketch.sketch,
-                (None, None) => unreachable!("a sketch is built or loaded above"),
-            };
+            }
+            let (query, _q, pending) =
+                client.encrypt(&lp, &clamped_x).map_err(|e| e.to_string())?;
 
-            let amp = lp.x_abs_max().min(127) as i8;
-            let clamped_x: Vec<i8> = x_i8.iter().map(|&v| v.clamp(-amp, amp)).collect();
-
-            for p_idx in 0..prompts {
-                let seq = user_ch.next_seq();
-                let client = StreamReinsPireClient::new(&lp.params, &lp.seed, m_rows)
-                    .map_err(|e| e.to_string())?;
-                let sid = format!("{}-{seq}", hex_of(&channel_pk.to_bytes()[..8]));
-
-                // Wavefront ksk pre-staging ahead of query execution!
-                if use_bin {
-                    worker_client
-                        .stage_ksk_bin(matrix_idx as u16, &sid, client.upload())
-                        .map_err(|e| e.to_string())?;
-                } else {
-                    worker_client
-                        .upload_ksk(&sid, client.upload())
-                        .map_err(|e| e.to_string())?;
-                }
-                let (query, _q, pending) =
-                    client.encrypt(&lp, &clamped_x).map_err(|e| e.to_string())?;
-
-                let (attested, resp, wire_bytes) = if use_bin {
-                    worker_client
-                        .query_compact_bin(
-                            matrix_idx as u16,
-                            &QueryBinReq {
-                                channel: channel_pk.to_bytes(),
-                                user: user_pk,
-                                deposit_cap: cap,
-                                seq,
-                                fee: info.fee_per_prompt,
-                                m_rows: m_rows as u32,
-                                session_id: Some(sid),
-                                query: query.clone(),
-                            },
-                        )
-                        .map_err(|e| e.to_string())?
-                } else {
-                    let qresp = worker_client
-                        .query(&QueryRequest {
-                            channel_hex: hex_of(channel_pk.as_array()),
-                            user_hex: hex_of(&user_pk),
+            let (attested, resp, wire_bytes) = if use_bin {
+                worker_client
+                    .query_compact_bin(
+                        matrix_idx as u16,
+                        &QueryBinReq {
+                            channel: channel_pk.to_bytes(),
+                            user: user_pk,
                             deposit_cap: cap,
                             seq,
                             fee: info.fee_per_prompt,
                             m_rows: m_rows as u32,
-                            query_b64: BASE64.encode(&query),
                             session_id: Some(sid),
-                            matrix_idx,
-                        })
-                        .map_err(|e| e.to_string())?;
-                    let wb = serde_json::to_vec(&qresp).map(|v| v.len()).unwrap_or(0);
-                    let (att, stream) = qresp.to_attested().map_err(|e| e.to_string())?;
-                    let resp = stream.ok_or("worker did not return a StreamReinsPIRe response")?;
-                    (att, resp, wb)
-                };
-
-                // 1. Pre-decrypt check + channel accounting strictly BEFORE decrypting & BEFORE signing!
-                let ack = match user_ch.accept_stream(
-                    &pending,
-                    &query,
-                    &lp,
-                    &mask,
-                    sketch,
-                    client.upload(),
-                    &attested,
-                    &resp,
-                ) {
-                    Ok(a) => a,
-                    Err(ChannelSessionError::CompactCheckFailed { row }) => {
-                        return Err(format!(
-                            "ALERT: direct check REJECTED row={row} seq={seq} (0 sk reads, 0 payment signed, sketch retired); \
-                             the worker-signed receipt commits to y_root={}",
-                            hex_of(&resp.y_root)
-                        ));
-                    }
-                    Err(e) => return Err(format!("prompt {seq} rejected before decrypt: {e}")),
-                };
-                // 2. Both public relations hold: decrypt (consumes `pending`).
-                let clear = client
-                    .verify_and_decrypt(pending, &lp, &resp, &mask, sketch)
-                    .map_err(|e| format!("StreamReinsPIRe reject: {e}"))?;
-
-                // 3. Deliver signed ChannelState Acknowledgement to worker over persistent connection.
-                let cosigned = if use_bin {
-                    worker_client
-                        .ack_bin(channel_pk.as_array(), &ack)
-                        .map_err(|e| e.to_string())?
-                } else {
-                    worker_client
-                        .ack(channel_pk.as_array(), &ack)
-                        .map_err(|e| e.to_string())?
-                };
-                println!(
-                    "query OK [{}/{}] | tier={} transport={} mode=StreamReinsPIRe({}) seq={} cum_fee={} downlink={}B tcp_conns={} sk_reads={}",
-                    p_idx + 1,
-                    prompts,
-                    client_tier.name(),
-                    transport,
-                    security.name(),
-                    cosigned.state.seq,
-                    cosigned.state.cum_fee,
-                    wire_bytes,
-                    worker_client.tcp_connections_opened(),
-                    client.sk_reads(),
-                );
-                final_output = clear;
-            }
-
-            // Tier M (Mobile): optional local EdgeSovereignHead + constant-shape SpecBatcher (T = 8)!
-            if matches!(client_tier, ClientTier::Mobile) && spec_batch_enabled {
-                let vocab = edge_head_vocab.unwrap_or(64);
-                let hidden = ((eff_n as usize).max(1024) / 1024) * 1024;
-                let runner = MobileEdgeSpecRunner::deterministic_for_dim(vocab, hidden)
-                    .map_err(|e| e.to_string())?;
-                let mut hidden_rows = vec![0.0f32; runner.batch_rows() * hidden];
-                for r in 0..runner.batch_rows() {
-                    for c in 0..hidden {
-                        let v = final_output[c % final_output.len().max(1)];
-                        hidden_rows[r * hidden + c] = (v as f32) * 1e-3;
-                    }
-                }
-                let verified = runner.verify_spec_batch(1, &hidden_rows);
-                println!(
-                    "mobile EdgeSovereignHead + SpecBatcher OK | T={} vocab={} hidden={} emitted={:?} accepted={}",
-                    runner.batch_rows(),
-                    vocab,
-                    hidden,
-                    verified.emitted,
-                    verified.accepted()
-                );
-            }
-        }
-        "tch1" => {
-            let mut hint = if let Some(ref hp) = hint_path {
-                ThinClientHint::load_file_with_policy(
-                    hp,
-                    eff_k,
-                    eff_n,
-                    weight_root,
-                    allow_insecure,
-                )
-                .map_err(|e| e.to_string())?
-            } else if let Some(ref lw) = local_worker {
-                ThinClientHint::precompute_with_policy(
-                    lw,
-                    security.thin_lwe_dim_q5(),
-                    allow_insecure,
-                )
-                .map_err(|e| e.to_string())?
+                            query: query.clone(),
+                        },
+                    )
+                    .map_err(|e| e.to_string())?
             } else {
-                return Err("tch1 mode requires --hint <TCH2> or --weights <PTQ1>".into());
+                let qresp = worker_client
+                    .query(&QueryRequest {
+                        channel_hex: hex_of(channel_pk.as_array()),
+                        user_hex: hex_of(&user_pk),
+                        deposit_cap: cap,
+                        seq,
+                        fee: info.fee_per_prompt,
+                        m_rows: m_rows as u32,
+                        query_b64: BASE64.encode(&query),
+                        session_id: sid,
+                        matrix_idx,
+                    })
+                    .map_err(|e| e.to_string())?;
+                let wb = serde_json::to_vec(&qresp).map(|v| v.len()).unwrap_or(0);
+                let (att, resp) = qresp.to_attested().map_err(|e| e.to_string())?;
+                (att, resp, wb)
             };
 
-            for p_idx in 0..prompts {
-                let seq = user_ch.next_seq();
-                let (masked, handle) = hint
-                    .mask_int8_rows(&x_i8, m_rows)
-                    .map_err(|e| e.to_string())?;
-                let attested = if use_bin {
-                    worker_client
-                        .query_full_bin(
-                            matrix_idx as u16,
-                            &QueryBinReq {
-                                channel: channel_pk.to_bytes(),
-                                user: user_pk,
-                                deposit_cap: cap,
-                                seq,
-                                fee: info.fee_per_prompt,
-                                m_rows: m_rows as u32,
-                                session_id: None,
-                                query: masked.public_b_i40.clone(),
-                            },
-                        )
-                        .map_err(|e| e.to_string())?
-                        .0
-                } else {
-                    worker_client
-                        .query(&QueryRequest {
-                            channel_hex: hex_of(channel_pk.as_array()),
-                            user_hex: hex_of(&user_pk),
-                            deposit_cap: cap,
-                            seq,
-                            fee: info.fee_per_prompt,
-                            m_rows: m_rows as u32,
-                            query_b64: BASE64.encode(&masked.public_b_i40),
-                            session_id: None,
-                            matrix_idx,
-                        })
-                        .map_err(|e| e.to_string())?
-                        .to_attested()
-                        .map_err(|e| e.to_string())?
-                        .0
-                };
+            // 1. Pre-decrypt check + channel accounting strictly BEFORE decrypting & BEFORE signing!
+            let ack = match user_ch.accept_stream(
+                &pending,
+                &query,
+                &lp,
+                &mask,
+                sketch,
+                client.upload(),
+                &attested,
+                &resp,
+            ) {
+                Ok(a) => a,
+                Err(ChannelSessionError::CompactCheckFailed { row }) => {
+                    return Err(format!(
+                        "ALERT: direct check REJECTED row={row} seq={seq} (0 sk reads, 0 payment signed, sketch retired); \
+                         the worker-signed receipt commits to y_root={}",
+                        hex_of(&resp.y_root)
+                    ));
+                }
+                Err(e) => return Err(format!("prompt {seq} rejected before decrypt: {e}")),
+            };
+            // 2. Both public relations hold: decrypt (consumes `pending`).
+            let clear = client
+                .verify_and_decrypt(pending, &lp, &resp, &mask, sketch)
+                .map_err(|e| format!("StreamReinsPIRe reject: {e}"))?;
 
-                let ack = match user_ch.accept(&masked.public_b_i40, &verifier, &attested) {
-                    Ok(a) => a,
-                    Err(ChannelSessionError::Unsettled(ev)) => {
-                        return handle_unsettled_evidence(
-                            watcher_url.as_deref(),
-                            &worker_pk,
-                            &ev,
-                            local_worker.as_ref(),
-                        );
-                    }
-                    Err(e) => return Err(format!("prompt {seq} rejected before decrypt: {e}")),
-                };
-                let cert = verifier
-                    .certify_output(&masked.public_b_i40, &attested.y_q5, &attested.z_wrap, m_rows)
-                    .map_err(|r| format!("Settled cert failed on row {r}"))?;
-                let clear = hint.unmask(&handle, &cert).map_err(|e| e.to_string())?;
-                let cosigned = if use_bin {
-                    worker_client
-                        .ack_bin(channel_pk.as_array(), &ack)
-                        .map_err(|e| e.to_string())?
-                } else {
-                    worker_client
-                        .ack(channel_pk.as_array(), &ack)
-                        .map_err(|e| e.to_string())?
-                };
-                println!(
-                    "query OK [{}/{}] | tier={} transport={} mode=TCH1(D={}) seq={} cum_fee={}",
-                    p_idx + 1,
-                    prompts,
-                    client_tier.name(),
-                    transport,
-                    hint.lwe_dim,
-                    cosigned.state.seq,
-                    cosigned.state.cum_fee,
-                );
-                final_output = clear;
-            }
-            if let Some(ref hp) = hint_path {
-                hint.write_file(hp).map_err(|e| e.to_string())?;
-            }
+            // 3. Deliver signed ChannelState Acknowledgement to worker over persistent connection.
+            let cosigned = if use_bin {
+                worker_client
+                    .ack_bin(channel_pk.as_array(), &ack)
+                    .map_err(|e| e.to_string())?
+            } else {
+                worker_client
+                    .ack(channel_pk.as_array(), &ack)
+                    .map_err(|e| e.to_string())?
+            };
+            println!(
+                "query OK [{}/{}] | tier={} transport={} mode=StreamReinsPIRe({}) seq={} cum_fee={} downlink={}B tcp_conns={} sk_reads={}",
+                p_idx + 1,
+                prompts,
+                client_tier.name(),
+                transport,
+                security.name(),
+                cosigned.state.seq,
+                cosigned.state.cum_fee,
+                wire_bytes,
+                worker_client.tcp_connections_opened(),
+                client.sk_reads(),
+            );
+            final_output = clear;
         }
-        other => return Err(format!("unknown --mode '{other}' (stream|tch1)")),
+
+        // Tier M (Mobile): optional local EdgeSovereignHead + constant-shape SpecBatcher (T = 8)!
+        if matches!(client_tier, ClientTier::Mobile) && spec_batch_enabled {
+            let vocab = edge_head_vocab.unwrap_or(64);
+            let hidden = ((eff_n as usize).max(1024) / 1024) * 1024;
+            let runner = MobileEdgeSpecRunner::deterministic_for_dim(vocab, hidden)
+                .map_err(|e| e.to_string())?;
+            let mut hidden_rows = vec![0.0f32; runner.batch_rows() * hidden];
+            for r in 0..runner.batch_rows() {
+                for c in 0..hidden {
+                    let v = final_output[c % final_output.len().max(1)];
+                    hidden_rows[r * hidden + c] = (v as f32) * 1e-3;
+                }
+            }
+            let verified = runner.verify_spec_batch(1, &hidden_rows);
+            println!(
+                "mobile EdgeSovereignHead + SpecBatcher OK | T={} vocab={} hidden={} emitted={:?} accepted={}",
+                runner.batch_rows(),
+                vocab,
+                hidden,
+                verified.emitted,
+                verified.accepted()
+            );
+        }
     }
 
     if let Some(ref out) = out_path {
@@ -1539,148 +1320,6 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
     }
 
     Ok(())
-}
-
-fn handle_unsettled_evidence(
-    watcher_url: Option<&str>,
-    worker_pk: &Address,
-    ev: &Evidence,
-    local_worker: Option<&Ptq1MatrixWorker>,
-) -> Result<(), String> {
-    let _ = DisputedReceipt::Flat {
-        projection: *ev.receipt.projection(),
-        fee: 0,
-        aux_tag: [0; 32],
-    };
-    eprintln!(
-        "ALERT: pre-decrypt Settled REJECTED row={} seq={} (0 sk reads, 0 payment signed!)",
-        ev.row, ev.seq
-    );
-    if let Some(url) = watcher_url {
-        let client = HttpWatcherClient::new(url);
-        let rep = client
-            .report_evidence(worker_pk.as_array(), ev, true)
-            .map_err(|e| format!("watcher report failed: {e}"))?;
-        println!(
-            "watcher CONVICTED & SLASHED | row={} col={} claimed={} actual={} dispute_cu={:?} resolve_cu={:?} slash_cu={:?} dispute_sig={:?} resolve_sig={:?} slash_sig={:?} close_sig={:?}",
-            rep.row,
-            rep.col,
-            rep.claimed,
-            rep.actual,
-            rep.dispute_cu,
-            rep.resolve_cu,
-            rep.slash_cu,
-            rep.dispute_sig,
-            rep.resolve_sig,
-            rep.slash_sig,
-            rep.close_sig
-        );
-        return Ok(());
-    }
-    if let Some(lw) = local_worker {
-        let local_watcher =
-            ColumnWatcher::new(lw.k_cols, lw.n_cols, lw.weight_tiles().to_vec())
-                .map_err(|e| e.to_string())?;
-        let conv = local_watcher
-            .convict(worker_pk.as_array(), ev)
-            .map_err(|e| format!("local watcher conviction failed: {e}"))?;
-        println!(
-            "local Tier-L watcher CONVICTED | row={} col={} claimed={} actual={} (pass --watcher URL for auto on-chain PTJ1 slash)",
-            conv.row, conv.col, conv.claimed, conv.actual
-        );
-        return Ok(());
-    }
-    Err(format!(
-        "response failed pre-decrypt Settled on row {} (pass --watcher URL to auto-slash)",
-        ev.row
-    ))
-}
-
-fn cmd_watcher(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<(), String> {
-    let mut listen = "127.0.0.1:8081".to_string();
-    let mut weights_path: Option<PathBuf> = None;
-    let mut extra_specs: Vec<(u32, u32, PathBuf)> = Vec::new();
-    let mut keypair_path: Option<PathBuf> = None;
-    let mut court_id: Option<Address> = None;
-    let mut model_id: u64 = 1;
-    let mut dim_k: u32 = PTJ1_K as u32;
-    let mut dim_n: u32 = 128;
-    let mut watcher_ata: Option<Address> = None;
-    let mut treasury_ata: Option<Address> = None;
-
-    while let Some(flag) = p.next() {
-        match flag.as_str() {
-            "--listen" => listen = p.take_val("--listen")?,
-            "--weights" => weights_path = Some(PathBuf::from(p.take_val("--weights")?)),
-            "--matrix" => extra_specs.push(parse_matrix_spec(&p.take_val("--matrix")?)?),
-            "--keypair" => keypair_path = Some(PathBuf::from(p.take_val("--keypair")?)),
-            "--col-dispute-program" => {
-                court_id = Some(parse_addr(
-                    &p.take_val("--col-dispute-program")?,
-                    "col-dispute-program",
-                )?)
-            }
-            "--model-id" => model_id = p.take_val("--model-id")?.parse().map_err(|e| format!("{e}"))?,
-            "--dim-k" => dim_k = p.take_val("--dim-k")?.parse().map_err(|e| format!("{e}"))?,
-            "--dim-n" => dim_n = p.take_val("--dim-n")?.parse().map_err(|e| format!("{e}"))?,
-            "--watcher-dregg" => {
-                watcher_ata = Some(parse_addr(&p.take_val("--watcher-dregg")?, "watcher-dregg")?)
-            }
-            "--treasury-dregg" => {
-                treasury_ata = Some(parse_addr(&p.take_val("--treasury-dregg")?, "treasury-dregg")?)
-            }
-            other => return Err(format!("unknown flag for watcher: {other}")),
-        }
-    }
-
-    let kp = load_keypair_file(keypair_path.as_deref().ok_or("missing --keypair")?)
-        .map_err(|e| e.to_string())?;
-    let tiles = std::fs::read(weights_path.ok_or("missing --weights")?)
-        .map_err(|e| format!("read --weights: {e}"))?;
-    let watcher = ColumnWatcher::new(dim_k, dim_n, tiles).map_err(|e| e.to_string())?;
-    let mut extra_watchers = Vec::with_capacity(extra_specs.len());
-    for (mk, mn, mp) in extra_specs {
-        let mtiles = std::fs::read(&mp).map_err(|e| format!("read --matrix {}: {e}", mp.display()))?;
-        extra_watchers.push(ColumnWatcher::new(mk, mn, mtiles).map_err(|e| e.to_string())?);
-    }
-    let root = watcher.weight_root();
-    let court = match court_id {
-        Some(c) => c,
-        None => {
-            let rpc = RpcChainClient::new(&rpc_url).map_err(|e| e.to_string())?;
-            let cfg = rpc.fetch_config(&program_id).map_err(|e| e.to_string())?;
-            Address::new_from_array(cfg.col_dispute_program_id)
-        }
-    };
-    let pubkey = kp.pubkey();
-    let srv = WatcherHttpServer::start(
-        &listen,
-        WatcherServerConfig {
-            program_id,
-            court_id: court,
-            model_id,
-            watcher_keypair: kp,
-            watcher,
-            extra_watchers,
-            rpc_url: Some(rpc_url),
-            watcher_dregg_ata: watcher_ata,
-            treasury_dregg_ata: treasury_ata,
-        },
-    )
-    .map_err(|e| e.to_string())?;
-    println!(
-        "watcher listening | url={} pubkey={} court={} model_id={} dims={}x{} root={}",
-        srv.base_url(),
-        pubkey,
-        court,
-        model_id,
-        dim_k,
-        dim_n,
-        hex_of(&root)
-    );
-    loop {
-        std::thread::sleep(std::time::Duration::from_secs(60));
-    }
 }
 
 fn cmd_status(rpc: &RpcChainClient, program_id: Address, genesis: &str) -> Result<(), String> {

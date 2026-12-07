@@ -20,7 +20,10 @@ class stream_gpu : public stream_block_engine {
     bool supports(int ring_n) const override { return ring_n == 256 || ring_n == 2048 || ring_n == 4096; }
     bool chain_inputs(int ring_n, const std::vector<uint64_t> & a_specs, const stream_weight & w, int jb, std::vector<uint64_t> out[2],
                       std::string & err) override;
-    // out = B W mod q (rows x N) for an int8 weight; |b| <= q / 2
+    bool chain_inputs_packed(int ring_n, const std::vector<uint64_t> & a_specs, const stream_weight & w,
+                             int packed_rows, int block_cols, int jb, std::vector<uint64_t> out[2],
+                             std::string & err) override;
+    // out = B W mod q (rows x N) for int8 (ColMaxNorm7) or int16 (ColMaxNorm8 / ColSharedExp) weights; |b| <= q / 2
     bool scan(const stream_weight & w, const int64_t * b, size_t rows, std::vector<uint64_t> & out, std::string & err);
 
     int block_runs() const { return runs; }
