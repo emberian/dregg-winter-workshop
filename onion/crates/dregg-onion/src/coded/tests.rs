@@ -271,7 +271,7 @@ fn snapshot_reply_survives_backward_droppers_and_tamperers() {
         .map(|(e, c)| (e, c.cohort_id))
         .collect();
     let snapshot = random_payload(65_536);
-    let replies = seal_coded_reply(class, &stripe_key, TICK, params, &surbs, &snapshot).unwrap();
+    let replies = seal_coded_reply(class, &stripe_key, TICK, params, surbs, &snapshot).unwrap();
     assert!(replies
         .iter()
         .all(|r| r.payload.len() == class.payload_bytes()));
@@ -585,4 +585,27 @@ fn open_coded_reply_rejects_mismatched_slice_lengths() {
         conv.open_coded_reply(TICK, &states, &replies[..2]),
         Err(CodedError::CircuitCountMismatch { have: 2, want: 3 })
     );
+}
+
+/// Exit relays must not be able to link the `n` relay-disjoint circuits of one stripe by a shared
+/// clear-text `stripe_id` (or `(k, m)`) in the shard header.
+#[test]
+fn shard_headers_do_not_link_circuits_of_one_stripe() {
+    let stripe_key = derive_stripe_key(&[0x5Eu8; 32]);
+    let params = CodeParams::new(4, 2).unwrap();
+    let payload = random_payload(3_000);
+    let msgs = seal_stripe(&stripe_key, StripeDirection::Forward, TICK, params, 1024, &payload).unwrap();
+    for i in 0..msgs.len() {
+        for j in i + 1..msgs.len() {
+            assert_ne!(msgs[i][..16], msgs[j][..16], "shards {i} and {j} share a visible stripe id");
+        }
+    }
+    assert!(
+        !msgs.iter().all(|m| m[16] == 4 && m[17] == 2),
+        "(k, m) must not be readable on the wire"
+    );
+    let opened = open_stripe(&stripe_key, StripeDirection::Forward, TICK, msgs.iter().map(Vec::as_slice)).unwrap();
+    assert_eq!(opened.payload, payload);
+    let wrong = derive_stripe_key(&[0x5Fu8; 32]);
+    assert!(open_stripe(&wrong, StripeDirection::Forward, TICK, msgs.iter().map(Vec::as_slice)).is_err());
 }
