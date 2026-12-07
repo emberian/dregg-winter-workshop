@@ -6,6 +6,7 @@ import PanZk.Zkvm.ProgramBundle
 import PanZk.Zkvm.ProgramSexp
 import PanZk.Compile.Recognize
 import PanZk.Pancake.Codec
+import PanZk.Layerless.WprgEmit
 
 open PanZk.Pancake PanZk.Compile PanZk.Zkvm PanZk.Zkvm.BinaryCircuit PanZk.Zkvm.WordCompile
 open PanZk.Zkvm.ProgramBundle PanZk.Zkvm.ProgramSexp
@@ -31,6 +32,9 @@ open Dsig.Compiler.RegionDescriptor
   parse a `.sexp` `ZkvmProgram`, verify `P.wfB = true`, compile directly into a 64-bit
   `WordCircuit`, write binary `WPRG` v1 bytes to `OUT.wprog`, and print row reduction stats versus
   `regionGatesBit`.
+* `panzk-zkvm-emit layerless-conservation OUT.wprog`:
+  write the compiled `K = 4` multi-asset conservation kernel (`PanZk.Layerless.WprgEmit`)
+  as `WPRG` v1 bytes; `conservationWprg_sound_iff` and `conservationKernelWprg_decode` cover them.
 * `panzk-zkvm-emit (bundle-wiring | bundle-gates | bundle-xorand | bundle-pancake) PROGRAM.sexp`:
   print a single bundle artifact to stdout. -/
 
@@ -160,6 +164,12 @@ def main (args : List String) : IO UInt32 := do
       IO.println s!"WPROG {path} -> {outPath} (words={wc.numWords}, inputs={wc.inputWords}, outputs={wc.outputWords}, andRows={wc.andRows.length}, mulRows={wc.mulRows.length}, totalRows={totalRows}, bitGates={bitGates}, reduction={formatRatio bitGates totalRows}, bytes={bytes.size})"
       return 0
     | .error e => IO.eprintln e; return 1
+  | ["layerless-conservation", outPath] =>
+    let bytes := PanZk.Layerless.WprgEmit.conservationKernelWprg
+    let wc := PanZk.Layerless.WprgEmit.conservationCircuit
+    IO.FS.writeBinFile outPath bytes
+    IO.println s!"LAYERLESS-CONSERVATION -> {outPath} (words={wc.numWords}, inputs={wc.inputWords}, outputs={wc.outputWords}, andRows={wc.andRows.length}, mulRows={wc.mulRows.length}, bytes={bytes.size})"
+    return 0
   | ["bundle-wprog", path, outPath] =>
     match ← loadCheckedProgram path with
     | .ok P =>
@@ -235,5 +245,5 @@ def main (args : List String) : IO UInt32 := do
         let ok4 ← checkFileExact s!"{outDir}/{P.name}.pnk" pnk
         return if ok1 && ok2 && ok3 && ok4 then 0 else 1
   | _ =>
-    IO.eprintln "usage: panzk-zkvm-emit program [K] | gates VECTOR | xorand VECTOR | wprog VECTOR OUT.wprog | dump-sexp NAME | emit-bundle PROG.sexp OUT_DIR | check-bundle PROG.sexp OUT_DIR | bundle-{wiring,gates,xorand,pancake} PROG.sexp | bundle-wprog PROG.sexp OUT.wprog"
+    IO.eprintln "usage: panzk-zkvm-emit program [K] | gates VECTOR | xorand VECTOR | wprog VECTOR OUT.wprog | dump-sexp NAME | emit-bundle PROG.sexp OUT_DIR | check-bundle PROG.sexp OUT_DIR | bundle-{wiring,gates,xorand,pancake} PROG.sexp | bundle-wprog PROG.sexp OUT.wprog | layerless-conservation OUT.wprog"
     return 2

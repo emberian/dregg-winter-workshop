@@ -9,14 +9,20 @@
 //! target, and verifies the winning tile at it against the registered weight.
 
 use crate::field::Prime;
+use crate::lpn_pouw::{
+    denoise_lpn_short_cpu, mine_lpn_cpu, prepare_lpn_plane, prove_lpn_winning_tile,
+    verify_lpn_winning_tile, LpnJob, LpnVulkanMiner, LpnWinningTileProof,
+};
 use crate::pouw::{DigestMode, Dims, Header, Job, TranscriptMode};
 use crate::proof_freivalds::{prove_winning_tile, WinningTileProof};
-use crate::vulkan_miner::{prepare_plane, VulkanMiner};
+use crate::vulkan_miner::{prepare_plane, Ptq1Weight, VulkanMiner};
 use crate::weight_binding::{
     verify_winning_tile_ptq1, verify_winning_tile_registered, Ptq1WeightOpening, Ptq1WeightTree,
     RegisteredPtq1Weight, RegisteredWeight, WeightOpening,
 };
-use crate::xof::{ds, Digest, Ts};
+use crate::xof::{ds, merkle_verify, Digest, Merkle, Ts};
+use dregg_id::ed448::{Ed448Signature, Ed448VerifyingKey, PUBLIC_KEY_LEN, SIGNATURE_LEN};
+use std::collections::HashMap;
 
 /// Everything a block commits to before mining starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +47,243 @@ pub struct Block {
 
 /// Hash of the genesis block's (absent) parent.
 pub const GENESIS_PARENT: Digest = [0u8; 32];
+
+/// Exact fixed-point numerator `2^96` for ASERT difficulty-weighted cumulative work:
+/// `target_work(target) = floor(2^96 / target)`.
+/// - At easiest target `u64::MAX`: `work = 2^32` (32 bits of fractional headroom, zero collapse).
+/// - At hardest target `1`: `work = 2^96` (supports `> 2^31` max-difficulty blocks in `u128`).
+pub const WORK_NUMERATOR: u128 = 1u128 << 96;
+
+/// Default numerator of the discounted idle ticket weight `gamma = num / den < 1`.
+pub const DEFAULT_IDLE_GAMMA_NUM: u64 = 1;
+/// Default denominator of the discounted idle ticket weight `gamma = num / den < 1`.
+pub const DEFAULT_IDLE_GAMMA_DEN: u64 = 2;
+
+/// Canonical 32-byte miner identifier derived from a 57-byte RFC 8032 Ed448 verifying key.
+pub fn miner_pk_digest(miner_pk: &[u8; PUBLIC_KEY_LEN]) -> Digest {
+    let mut h = Ts::new(ds::LEAF);
+    h.absorb(b"dark-pouw/ed448-miner-pk/v1").absorb(miner_pk);
+    h.digest()
+}
+
+/// Strictly validate a 57-byte Ed448 verifying key (rejecting non-canonical encodings and 4-torsion).
+pub fn validate_miner_pk(miner_pk: &[u8; PUBLIC_KEY_LEN]) -> Result<Ed448VerifyingKey, &'static str> {
+    Ed448VerifyingKey::from_bytes(*miner_pk).map_err(|_| "invalid or non-canonical Ed448 public key")
+}
+
+/// Strictly verify an Ed448 signature under `miner_pk`.
+pub fn verify_miner_signature(
+    miner_pk: &[u8; PUBLIC_KEY_LEN],
+    msg: &[u8],
+    signature: &[u8; SIGNATURE_LEN],
+) -> bool {
+    let Ok(vk) = Ed448VerifyingKey::from_bytes(*miner_pk) else {
+        return false;
+    };
+    vk.verify_strict(msg, &Ed448Signature(*signature)).is_ok()
+}
+
+/// Exact integer ASERT difficulty-weighted work for a single useful block at `target`:
+/// `floor(WORK_NUMERATOR / max(target, 1))`.
+pub const fn target_work(target: u64) -> u128 {
+    let t = if target == 0 { 1 } else { target } as u128;
+    let w = WORK_NUMERATOR / t;
+    if w == 0 { 1 } else { w }
+}
+
+/// Discounted ticket target for an idle audit checkpoint (`required_target * gamma_num / gamma_den`,
+/// strictly harder when `0 < gamma_num < gamma_den`).
+pub fn idle_target_for(required_target: u64, gamma_num: u64, gamma_den: u64) -> u64 {
+    assert!(gamma_num >= 1 && gamma_num < gamma_den, "idle weight gamma must satisfy 0 < num < den");
+    ((required_target as u128 * gamma_num as u128) / gamma_den as u128).max(1) as u64
+}
+
+/// Exact integer consensus work credited to a verified checkpoint block:
+/// - Useful bounty checkpoint (`is_idle == false`): full `target_work(required_target)`.
+/// - Idle audit checkpoint (`is_idle == true`): strictly discounted `target_work(required_target) * gamma_num / gamma_den`
+///   with `0 < gamma_num < gamma_den`.
+pub fn checkpoint_block_work(required_target: u64, is_idle: bool, gamma_num: u64, gamma_den: u64) -> u128 {
+    assert!(gamma_num >= 1 && gamma_num < gamma_den, "idle weight gamma must satisfy 0 < num < den");
+    let base = target_work(required_target);
+    if is_idle {
+        ((base * gamma_num as u128) / gamma_den as u128).max(1)
+    } else {
+        base
+    }
+}
+
+/// Canonical Merkle leaf hash for a registered `PTQ1_0` weight tree root inside `WeightRegistry`.
+pub fn weight_registry_leaf(w: &RegisteredPtq1Weight) -> Digest {
+    let mut h = Ts::new(ds::LEAF);
+    h.absorb(b"dark-pouw/weight-registry-leaf/v1")
+        .absorb(&w.root)
+        .absorb_u64(w.k as u64)
+        .absorb_u64(w.n as u64);
+    h.digest()
+}
+
+/// Stateless Merkle inclusion proof that a `RegisteredPtq1Weight` belongs to `weight_registry_root`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WeightRegistryProof {
+    pub leaf_index: usize,
+    pub total_weights: usize,
+    pub path: Vec<Digest>,
+}
+
+/// Canonical registry of admissible `Ptq1WeightTree` roots committed under `weight_registry_root`.
+pub struct WeightRegistry {
+    records: Vec<RegisteredPtq1Weight>,
+    tree: Merkle,
+}
+
+impl WeightRegistry {
+    pub fn commit(records: Vec<RegisteredPtq1Weight>) -> Self {
+        assert!(!records.is_empty(), "weight registry must contain at least one registered weight");
+        let leaves: Vec<Digest> = records.iter().map(weight_registry_leaf).collect();
+        let tree = Merkle::build(leaves);
+        Self { records, tree }
+    }
+
+    pub fn root(&self) -> Digest {
+        self.tree.root()
+    }
+
+    pub fn proof_for(&self, w: &RegisteredPtq1Weight) -> Option<WeightRegistryProof> {
+        let leaf_index = self.records.iter().position(|r| r == w)?;
+        Some(WeightRegistryProof {
+            leaf_index,
+            total_weights: self.records.len(),
+            path: self.tree.path(leaf_index),
+        })
+    }
+
+    pub fn contains(&self, w: &RegisteredPtq1Weight) -> bool {
+        self.records.contains(w)
+    }
+}
+
+/// Stateless public check that `w` is a canonical leaf of `weight_registry_root`.
+pub fn verify_weight_registry_membership(
+    weight_registry_root: &Digest,
+    w: &RegisteredPtq1Weight,
+    proof: &WeightRegistryProof,
+) -> bool {
+    if proof.total_weights == 0 || proof.leaf_index >= proof.total_weights {
+        return false;
+    }
+    let leaf = weight_registry_leaf(w);
+    merkle_verify(weight_registry_root, leaf, proof.leaf_index, &proof.path, proof.total_weights)
+}
+
+/// Active bonded worker record gating Sybil-proof 1-pass (`eta == 0`) mining.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BondedWorkerEntry {
+    pub miner_pk: [u8; PUBLIC_KEY_LEN],
+    pub miner_id: Digest,
+    /// Era in which the worker's bond was registered; eligible for 1-pass tickets ONLY once
+    /// `active_since_era + 1 <= current_era`.
+    pub active_since_era: u64,
+    pub bond: u64,
+}
+
+/// Era-gated bonded-worker set preventing ephemeral-`miner_pk` nonce grinding on 1-pass jobs.
+#[derive(Clone, Debug)]
+pub struct BondedWorkerSet {
+    pub era_length_blocks: u64,
+    pub genesis_era: u64,
+    pub min_bond: u64,
+    workers: HashMap<Digest, BondedWorkerEntry>,
+}
+
+impl BondedWorkerSet {
+    /// Creates an era-gated bonded-worker set starting at `genesis_era = 1` (so genesis workers
+    /// registered at `active_since_era = 0` satisfy `0 + 1 <= 1`, while any worker registered in
+    /// `current_era = e` must wait until `e + 1`).
+    pub fn new(era_length_blocks: u64, min_bond: u64) -> Self {
+        assert!(era_length_blocks >= 1, "era_length_blocks must be >= 1");
+        Self { era_length_blocks, genesis_era: 1, min_bond, workers: HashMap::new() }
+    }
+
+    /// Era index for block `height`: `genesis_era + height / era_length_blocks`.
+    pub fn era_for_height(&self, height: u64) -> u64 {
+        self.genesis_era.saturating_add(height / self.era_length_blocks)
+    }
+
+    /// Register a bonded worker at `active_since_era` (rejecting non-canonical / 4-torsion Ed448 keys).
+    pub fn register_worker(
+        &mut self,
+        miner_pk: [u8; PUBLIC_KEY_LEN],
+        bond: u64,
+        active_since_era: u64,
+    ) -> Result<Digest, &'static str> {
+        let _ = validate_miner_pk(&miner_pk)?;
+        let miner_id = miner_pk_digest(&miner_pk);
+        if let Some(existing) = self.workers.get_mut(&miner_id) {
+            existing.bond = existing.bond.saturating_add(bond);
+            return Ok(miner_id);
+        }
+        self.workers.insert(miner_id, BondedWorkerEntry { miner_pk, miner_id, active_since_era, bond });
+        Ok(miner_id)
+    }
+
+    /// Register a genesis worker (`active_since_era = 0`, immediately eligible at `genesis_era = 1`).
+    pub fn register_genesis_worker(
+        &mut self,
+        miner_pk: [u8; PUBLIC_KEY_LEN],
+        bond: u64,
+    ) -> Result<Digest, &'static str> {
+        self.register_worker(miner_pk, bond, 0)
+    }
+
+    pub fn set_bond(&mut self, miner_id: &Digest, bond: u64) {
+        if let Some(entry) = self.workers.get_mut(miner_id) {
+            entry.bond = bond;
+        }
+    }
+
+    pub fn entry(&self, miner_id: &Digest) -> Option<&BondedWorkerEntry> {
+        self.workers.get(miner_id)
+    }
+
+    /// Enforces `bond >= min_bond` AND `active_since_era + 1 <= current_era`: an attacker cannot
+    /// mint ephemeral `miner_pk`s in `current_era` to grind free `eta == 0` passes on one job.
+    pub fn is_active_at_era(&self, miner_id: &Digest, current_era: u64) -> bool {
+        self.workers.get(miner_id).is_some_and(|e| {
+            e.bond >= self.min_bond && e.active_since_era.checked_add(1).is_some_and(|elig| elig <= current_era)
+        })
+    }
+
+    /// Deterministically sorted list of active bonded miner IDs eligible at `current_era`.
+    pub fn active_miners_at_era(&self, current_era: u64) -> Vec<Digest> {
+        let mut out: Vec<Digest> = self
+            .workers
+            .values()
+            .filter(|e| e.bond >= self.min_bond && e.active_since_era.checked_add(1).is_some_and(|elig| elig <= current_era))
+            .map(|e| e.miner_id)
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Canonical commitment root to the active bonded-worker set at `current_era`.
+    pub fn active_set_root(&self, current_era: u64) -> Digest {
+        let mut entries: Vec<BondedWorkerEntry> = self
+            .workers
+            .values()
+            .copied()
+            .filter(|e| e.bond >= self.min_bond && e.active_since_era.checked_add(1).is_some_and(|elig| elig <= current_era))
+            .collect();
+        entries.sort_unstable_by_key(|e| e.miner_id);
+        let mut h = Ts::new(ds::NODE);
+        h.absorb(b"dark-pouw/bonded-worker-set/v1")
+            .absorb_u64(current_era)
+            .absorb_u64(entries.len() as u64);
+        for e in entries {
+            h.absorb(&e.miner_pk).absorb_u64(e.active_since_era).absorb_u64(e.bond);
+        }
+        h.digest()
+    }
+}
 
 impl BlockTemplate {
     pub fn sigma(&self) -> Digest {
@@ -226,12 +469,19 @@ pub fn asert_step(prev_target: u64, actual_dt_ms: u64, params: &AsertParams) -> 
     asert_scale_target(prev_target, delta, params.halflife_ms, params.min_target, params.max_target)
 }
 
-/// Live chain consensus state tracking tip and anchor-based ASERT difficulty schedule.
+/// Live chain consensus state tracking tip, ASERT difficulty-weighted cumulative work (`cum_work`),
+/// discounted idle weight `gamma < 1`, and anchor-based ASERT difficulty schedule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChainState {
     pub tip_hash: Digest,
     pub tip_height: Option<u64>,
     pub tip_time_ms: u64,
+    /// ASERT difficulty-weighted cumulative work (consensus fork-choice metric; NEVER block count).
+    pub cum_work: u128,
+    /// Discounted idle ticket weight numerator (`0 < idle_gamma_num < idle_gamma_den`).
+    pub idle_gamma_num: u64,
+    /// Discounted idle ticket weight denominator.
+    pub idle_gamma_den: u64,
     recent_times: [u64; 11],
     time_count: usize,
     pub anchor_target: u64,
@@ -247,6 +497,9 @@ impl ChainState {
             tip_hash: GENESIS_PARENT,
             tip_height: None,
             tip_time_ms: genesis_time_ms,
+            cum_work: 0,
+            idle_gamma_num: DEFAULT_IDLE_GAMMA_NUM,
+            idle_gamma_den: DEFAULT_IDLE_GAMMA_DEN,
             recent_times: [0; 11],
             time_count: 0,
             anchor_target: initial_target,
@@ -254,6 +507,19 @@ impl ChainState {
             anchor_time_ms: genesis_time_ms,
             asert,
         }
+    }
+
+    /// Configure discounted idle ticket weight `gamma = num / den` (`0 < num < den`).
+    pub fn with_idle_gamma(mut self, num: u64, den: u64) -> Self {
+        assert!(num >= 1 && num < den, "idle gamma must satisfy 0 < num < den");
+        self.idle_gamma_num = num;
+        self.idle_gamma_den = den;
+        self
+    }
+
+    /// Discounted difficulty target for idle audit fallback checkpoints (`required_target * gamma`).
+    pub fn idle_required_target(&self) -> u64 {
+        idle_target_for(self.required_target(), self.idle_gamma_num, self.idle_gamma_den)
     }
 
     pub fn next_height(&self) -> u64 {
@@ -316,6 +582,12 @@ impl ChainState {
 
     // Pool settlement already checked the timestamp before its first accounting operation.
     pub(crate) fn apply_verified_tip(&mut self, hash: Digest, height: u64, timestamp_ms: u64) {
+        let work_delta = target_work(self.required_target());
+        self.apply_verified_tip_with_work(hash, height, timestamp_ms, work_delta);
+    }
+
+    /// Advance the tip with an explicit verified ASERT work contribution (`work_delta`).
+    pub fn apply_verified_tip_with_work(&mut self, hash: Digest, height: u64, timestamp_ms: u64, work_delta: u128) {
         assert_eq!(height, self.next_height());
         if self.tip_height.is_none() {
             self.anchor_height = 0;
@@ -327,7 +599,25 @@ impl ChainState {
         self.tip_hash = hash;
         self.tip_height = Some(height);
         self.tip_time_ms = timestamp_ms;
+        self.cum_work = self.cum_work.saturating_add(work_delta);
     }
+
+    /// Apply a committee-free verified `DPWT` checkpoint directly to consensus state.
+    pub fn apply_dpwt_checkpoint(&mut self, verified: &VerifiedDpwtCheckpoint) {
+        self.apply_verified_tip_with_work(
+            verified.block_hash,
+            verified.height,
+            verified.timestamp_ms,
+            verified.work_delta,
+        );
+    }
+}
+
+/// Committee-free consensus fork-choice rule: strictly prefers higher ASERT difficulty-weighted
+/// `cum_work` (NEVER block/sub-block count), breaking exact ties by smaller `tip_hash`.
+pub fn prefers_chain(candidate: &ChainState, current: &ChainState) -> bool {
+    candidate.cum_work > current.cum_work
+        || (candidate.cum_work == current.cum_work && candidate.tip_hash < current.tip_hash)
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -537,6 +827,485 @@ pub fn mine_block_gpu_one_pass(
     }))
 }
 
+/// A mined single-plane exact `LPN-PoUW` block over `GF(M31)` bound directly to a `PTQ1_0` registered weight.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LpnBlock {
+    pub template: BlockTemplate,
+    pub timestamp_ms: u64,
+    pub eta: u64,
+    pub root: Digest,
+    pub proof: LpnWinningTileProof,
+}
+
+pub fn lpn_block_hash(b: &LpnBlock) -> Digest {
+    let p = &b.proof;
+    let mut h = Ts::new(ds::LEAF);
+    h.absorb(b"dark-pouw/lpn-block/v1")
+        .absorb(&b.template.sigma())
+        .absorb_u64(b.timestamp_ms)
+        .absorb_u64(b.eta)
+        .absorb(&b.root)
+        .absorb(&p.a_root)
+        .absorb(&[p.su, p.sv])
+        .absorb_u32(p.i as u32)
+        .absorb_u32(p.l as u32)
+        .absorb_u32(p.j as u32);
+    for &v in &p.m_sub {
+        h.absorb_u32(v);
+    }
+    h.digest()
+}
+
+/// Verifies a single-plane `LPN-PoUW` block: parent hash, height, chain's `required_target`, job root,
+/// `A`-strip proof, `PTQ1_0` weight Merkle proof, and full/off-diagonal/Kronecker admissibility over `GF(M31)`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_lpn_block(
+    parent_hash: &Digest, parent_height: Option<u64>, required_target: u64, block: &LpnBlock, d: &Dims,
+    dm: DigestMode, weight: &RegisteredPtq1Weight,
+) -> bool {
+    let t = &block.template;
+    if t.target != required_target {
+        return false;
+    }
+    let height_ok = match parent_height {
+        Some(hp) => hp.checked_add(1) == Some(t.height),
+        None => t.height == 0 && *parent_hash == GENESIS_PARENT,
+    };
+    if !height_ok || t.prev_hash != *parent_hash {
+        return false;
+    }
+    let h = t.header(block.eta, block.root);
+    verify_lpn_winning_tile(&h, d, &block.proof, dm, t.target, weight)
+}
+
+/// Result of mining a single-plane exact `LPN-PoUW` block (GPU or CPU).
+pub struct MinedLpnBlock {
+    pub block: LpnBlock,
+    /// Denoised exact `Y = X' W mod M31` on the `job.t_tok` active rows, ready for settlement.
+    pub y_denoised: Vec<u32>,
+    pub nonces_tried: u64,
+    pub host_prep_ms: f64,
+    pub gpu_upload_ms: f64,
+    pub mine_ms: f64,
+    pub denoise_ms: f64,
+    pub tm_used: usize,
+}
+
+/// Mines a single-plane `LPN-PoUW` block on GPU using `LpnVulkanMiner` (`shaders/lpn_pouw.comp`).
+pub fn mine_block_lpn_gpu(
+    miner: &mut LpnVulkanMiner,
+    template: &BlockTemplate,
+    timestamp_ms: u64,
+    job: &LpnJob,
+    weight: &Ptq1WeightTree,
+    dm: DigestMode,
+) -> Result<MinedLpnBlock, String> {
+    let root = job.root();
+    let d = &job.dims;
+    let mut host_prep_ms = 0.0;
+    let mut gpu_upload_ms = 0.0;
+    let mut mine_ms = 0.0;
+
+    for eta in 1u64.. {
+        let h = template.header(eta, root);
+        let tp = std::time::Instant::now();
+        let ops = prepare_lpn_plane(&job.a_pad, &h, d);
+        host_prep_ms += tp.elapsed().as_secs_f64() * 1e3;
+
+        let g = miner.mine_plane(&ops, d, TranscriptMode::ProductTile, dm, template.target, true, job.t_tok)?;
+        gpu_upload_ms += g.upload_ms;
+        mine_ms += g.kernel_ms;
+        if g.stats.winners == 0 {
+            continue;
+        }
+        let td = std::time::Instant::now();
+        let (y_denoised, _dkms) = miner.denoise_gpu(&job.a_pad, &ops, d, &g.c_prime, job.t_tok)?;
+        let denoise_ms = td.elapsed().as_secs_f64() * 1e3;
+
+        let (i, l, j, su, sv) = g.stats.best_at;
+        let proof = prove_lpn_winning_tile(job, weight, &h, i as usize, l as usize, j as usize, su as usize, sv as usize);
+        let block = LpnBlock { template: *template, timestamp_ms, eta, root, proof };
+        return Ok(MinedLpnBlock {
+            block,
+            y_denoised,
+            nonces_tried: eta,
+            host_prep_ms,
+            gpu_upload_ms,
+            mine_ms,
+            denoise_ms,
+            tm_used: g.tm_used,
+        });
+    }
+    unreachable!()
+}
+
+/// 1-pass (`eta == 0`) GPU miner for single-plane `LPN-PoUW` bounty jobs.
+/// Evaluates ONLY `eta = 0` and returns `Ok(None)` if no sub-tile beats `template.target`.
+pub fn mine_block_lpn_gpu_one_pass(
+    miner: &mut LpnVulkanMiner,
+    template: &BlockTemplate,
+    timestamp_ms: u64,
+    job: &LpnJob,
+    weight: &Ptq1WeightTree,
+    dm: DigestMode,
+) -> Result<Option<MinedLpnBlock>, String> {
+    let eta = 0u64;
+    let root = job.root();
+    let d = &job.dims;
+    let h = template.header(eta, root);
+
+    let tp = std::time::Instant::now();
+    let ops = prepare_lpn_plane(&job.a_pad, &h, d);
+    let host_prep_ms = tp.elapsed().as_secs_f64() * 1e3;
+
+    let g = miner.mine_plane(&ops, d, TranscriptMode::ProductTile, dm, template.target, true, job.t_tok)?;
+    if g.stats.winners == 0 {
+        return Ok(None);
+    }
+
+    let td = std::time::Instant::now();
+    let (y_denoised, _dkms) = miner.denoise_gpu(&job.a_pad, &ops, d, &g.c_prime, job.t_tok)?;
+    let denoise_ms = td.elapsed().as_secs_f64() * 1e3;
+
+    let (i, l, j, su, sv) = g.stats.best_at;
+    let proof = prove_lpn_winning_tile(job, weight, &h, i as usize, l as usize, j as usize, su as usize, sv as usize);
+    let block = LpnBlock { template: *template, timestamp_ms, eta, root, proof };
+    Ok(Some(MinedLpnBlock {
+        block,
+        y_denoised,
+        nonces_tried: 1,
+        host_prep_ms,
+        gpu_upload_ms: g.upload_ms,
+        mine_ms: g.kernel_ms,
+        denoise_ms,
+        tm_used: g.tm_used,
+    }))
+}
+
+/// Mines a single-plane `LPN-PoUW` block on CPU (`mine_lpn_cpu` + `denoise_lpn_short_cpu`).
+pub fn mine_block_lpn_cpu(
+    template: &BlockTemplate,
+    timestamp_ms: u64,
+    job: &LpnJob,
+    w_ptq: &Ptq1Weight,
+    w_i8: &[i8],
+    weight: &Ptq1WeightTree,
+    dm: DigestMode,
+) -> MinedLpnBlock {
+    let root = job.root();
+    let d = &job.dims;
+    let mut host_prep_ms = 0.0;
+    let mut mine_ms = 0.0;
+
+    for eta in 1u64.. {
+        let h = template.header(eta, root);
+        let tp = std::time::Instant::now();
+        let ops = prepare_lpn_plane(&job.a_pad, &h, d);
+        host_prep_ms += tp.elapsed().as_secs_f64() * 1e3;
+
+        let tm = std::time::Instant::now();
+        let (c_prime, st) = mine_lpn_cpu(&ops, w_ptq, d, TranscriptMode::ProductTile, dm, template.target, true);
+        mine_ms += tm.elapsed().as_secs_f64() * 1e3;
+        if st.winners == 0 {
+            continue;
+        }
+        let td = std::time::Instant::now();
+        let y_denoised = denoise_lpn_short_cpu(&job.a_pad, &ops, w_i8, d, &c_prime, job.t_tok);
+        let denoise_ms = td.elapsed().as_secs_f64() * 1e3;
+
+        let (i, l, j, su, sv) = st.best_at;
+        let proof = prove_lpn_winning_tile(job, weight, &h, i as usize, l as usize, j as usize, su as usize, sv as usize);
+        let block = LpnBlock { template: *template, timestamp_ms, eta, root, proof };
+        return MinedLpnBlock {
+            block,
+            y_denoised,
+            nonces_tried: eta,
+            host_prep_ms,
+            gpu_upload_ms: 0.0,
+            mine_ms,
+            denoise_ms,
+            tm_used: d.m.min(128),
+        };
+    }
+    unreachable!()
+}
+
+/// 1-pass (`eta == 0`) CPU miner for single-plane `LPN-PoUW` bounty jobs.
+/// Evaluates ONLY `eta = 0` and returns `None` if no sub-tile beats `template.target`.
+pub fn mine_block_lpn_cpu_one_pass(
+    template: &BlockTemplate,
+    timestamp_ms: u64,
+    job: &LpnJob,
+    w_ptq: &Ptq1Weight,
+    w_i8: &[i8],
+    weight: &Ptq1WeightTree,
+    dm: DigestMode,
+) -> Option<MinedLpnBlock> {
+    let eta = 0u64;
+    let root = job.root();
+    let d = &job.dims;
+    let h = template.header(eta, root);
+
+    let tp = std::time::Instant::now();
+    let ops = prepare_lpn_plane(&job.a_pad, &h, d);
+    let host_prep_ms = tp.elapsed().as_secs_f64() * 1e3;
+
+    let tm = std::time::Instant::now();
+    let (c_prime, st) = mine_lpn_cpu(&ops, w_ptq, d, TranscriptMode::ProductTile, dm, template.target, true);
+    let mine_ms = tm.elapsed().as_secs_f64() * 1e3;
+    if st.winners == 0 {
+        return None;
+    }
+
+    let td = std::time::Instant::now();
+    let y_denoised = denoise_lpn_short_cpu(&job.a_pad, &ops, w_i8, d, &c_prime, job.t_tok);
+    let denoise_ms = td.elapsed().as_secs_f64() * 1e3;
+
+    let (i, l, j, su, sv) = st.best_at;
+    let proof = prove_lpn_winning_tile(job, weight, &h, i as usize, l as usize, j as usize, su as usize, sv as usize);
+    let block = LpnBlock { template: *template, timestamp_ms, eta, root, proof };
+    Some(MinedLpnBlock {
+        block,
+        y_denoised,
+        nonces_tried: 1,
+        host_prep_ms,
+        gpu_upload_ms: 0.0,
+        mine_ms,
+        denoise_ms,
+        tm_used: d.m.min(128),
+    })
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Committee-Free Public Stateless DPWT Checkpoint Verifier (Consensus Fork-Choice Work Rule)
+// ---------------------------------------------------------------------------------------------------------
+
+/// Consensus work mode of a public `DPWT` checkpoint block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DpwtTicketKind {
+    /// Useful 1-pass (`eta == 0`) inference ticket bound to `(prev, height, target, job_id, payload_digest, bonded_miner_pk)`.
+    UsefulBounty {
+        job_id: u64,
+        payload_digest: Digest,
+        miner_pk: [u8; PUBLIC_KEY_LEN],
+    },
+    /// Discounted idle audit ticket (`gamma < 1`) against a canonically registered weight root.
+    IdleAudit {
+        miner_pk: [u8; PUBLIC_KEY_LEN],
+    },
+}
+
+impl DpwtTicketKind {
+    pub fn miner_pk(&self) -> &[u8; PUBLIC_KEY_LEN] {
+        match self {
+            DpwtTicketKind::UsefulBounty { miner_pk, .. } | DpwtTicketKind::IdleAudit { miner_pk } => miner_pk,
+        }
+    }
+
+    pub fn is_idle(&self) -> bool {
+        matches!(self, DpwtTicketKind::IdleAudit { .. })
+    }
+}
+
+/// Public stateless `DPWT` winning-tile proof payload (either 1-plane `LPN-PoUW` or multi-plane `PTQ1_0`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DpwtProofPayload {
+    LpnM31 {
+        block: LpnBlock,
+        dims: Dims,
+        dm: DigestMode,
+    },
+    MlwePtq1 {
+        block: Ptq1Block,
+        dims: Dims,
+        primes: Vec<Prime>,
+        dm: DigestMode,
+    },
+}
+
+impl DpwtProofPayload {
+    pub fn template(&self) -> &BlockTemplate {
+        match self {
+            DpwtProofPayload::LpnM31 { block, .. } => &block.template,
+            DpwtProofPayload::MlwePtq1 { block, .. } => &block.template,
+        }
+    }
+
+    pub fn timestamp_ms(&self) -> u64 {
+        match self {
+            DpwtProofPayload::LpnM31 { block, .. } => block.timestamp_ms,
+            DpwtProofPayload::MlwePtq1 { block, .. } => block.timestamp_ms,
+        }
+    }
+
+    pub fn eta(&self) -> u64 {
+        match self {
+            DpwtProofPayload::LpnM31 { block, .. } => block.eta,
+            DpwtProofPayload::MlwePtq1 { block, .. } => block.eta,
+        }
+    }
+
+    pub fn block_hash(&self) -> Digest {
+        match self {
+            DpwtProofPayload::LpnM31 { block, .. } => lpn_block_hash(block),
+            DpwtProofPayload::MlwePtq1 { block, .. } => ptq1_block_hash(block),
+        }
+    }
+}
+
+/// Self-contained public `DPWT` checkpoint block verified with ZERO custodian secret keys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DpwtCheckpointBlock {
+    pub kind: DpwtTicketKind,
+    pub payload: DpwtProofPayload,
+    pub weight: RegisteredPtq1Weight,
+    pub weight_proof: WeightRegistryProof,
+    pub signature: [u8; SIGNATURE_LEN],
+}
+
+/// Result of committee-free public `DPWT` checkpoint verification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifiedDpwtCheckpoint {
+    pub block_hash: Digest,
+    pub height: u64,
+    pub timestamp_ms: u64,
+    pub miner_id: Digest,
+    pub work_delta: u128,
+    pub next_cum_work: u128,
+    pub is_idle: bool,
+}
+
+/// Rejection reasons for committee-free `DPWT` checkpoint verification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DpwtReject {
+    InvalidSignature,
+    CoinbaseMismatch,
+    UnregisteredWeight,
+    WorkerNotActiveForEra { active_since_era: Option<u64>, current_era: u64 },
+    NonZeroEtaOnOnePass { got: u64 },
+    SigmaMismatch,
+    PayloadBindingMismatch,
+    InvalidTimestamp,
+    InvalidProof,
+}
+
+/// Canonical Ed448 signing digest binding chain ID, ticket kind, checkpoint block hash, and weight root.
+pub fn dpwt_checkpoint_signing_digest(
+    chain_id: &Digest,
+    kind: &DpwtTicketKind,
+    payload: &DpwtProofPayload,
+    weight: &RegisteredPtq1Weight,
+) -> Digest {
+    let mut h = Ts::new(ds::LEAF);
+    h.absorb(b"dark-pouw/dpwt-checkpoint-sig/v1")
+        .absorb(chain_id)
+        .absorb(&payload.block_hash())
+        .absorb(&weight.root)
+        .absorb_u64(weight.k as u64)
+        .absorb_u64(weight.n as u64);
+    match kind {
+        DpwtTicketKind::UsefulBounty { job_id, payload_digest, miner_pk } => {
+            h.absorb(&[1u8]).absorb_u64(*job_id).absorb(payload_digest).absorb(miner_pk);
+        }
+        DpwtTicketKind::IdleAudit { miner_pk } => {
+            h.absorb(&[0u8]).absorb(miner_pk);
+        }
+    }
+    h.digest()
+}
+
+/// **100% Public, Stateless, Committee-Free `DPWT` Checkpoint Verifier.**
+///
+/// Consensus fork-choice validity and `cum_work` accumulation depend ONLY on public state
+/// (`state`, `workers`, `weight_registry_root`, `now_ms`) — NEVER on custodian `LpnSettleKey`
+/// probes or any secret share! Custodian probes gate ONLY off-spine escrow/Tab payout.
+pub fn verify_dpwt_checkpoint_block(
+    chain_id: &Digest,
+    state: &ChainState,
+    workers: &BondedWorkerSet,
+    weight_registry_root: &Digest,
+    now_ms: u64,
+    checkpoint: &DpwtCheckpointBlock,
+) -> Result<VerifiedDpwtCheckpoint, DpwtReject> {
+    let miner_pk = checkpoint.kind.miner_pk();
+    let miner_id = miner_pk_digest(miner_pk);
+    let tmpl = checkpoint.payload.template();
+    if tmpl.coinbase != miner_id {
+        return Err(DpwtReject::CoinbaseMismatch);
+    }
+    let sig_digest = dpwt_checkpoint_signing_digest(chain_id, &checkpoint.kind, &checkpoint.payload, &checkpoint.weight);
+    if !verify_miner_signature(miner_pk, &sig_digest, &checkpoint.signature) {
+        return Err(DpwtReject::InvalidSignature);
+    }
+    if !verify_weight_registry_membership(weight_registry_root, &checkpoint.weight, &checkpoint.weight_proof) {
+        return Err(DpwtReject::UnregisteredWeight);
+    }
+    let next_h = state.next_height();
+    let current_era = workers.era_for_height(next_h);
+    if !workers.is_active_at_era(&miner_id, current_era) {
+        let active_since_era = workers.entry(&miner_id).map(|e| e.active_since_era);
+        return Err(DpwtReject::WorkerNotActiveForEra { active_since_era, current_era });
+    }
+    let ts = checkpoint.payload.timestamp_ms();
+    if !state.timestamp_valid_at(ts, now_ms) {
+        return Err(DpwtReject::InvalidTimestamp);
+    }
+    let req_target = state.required_target();
+    let (expected_target, is_idle) = match &checkpoint.kind {
+        DpwtTicketKind::UsefulBounty { job_id, payload_digest, .. } => {
+            if checkpoint.payload.eta() != 0 {
+                return Err(DpwtReject::NonZeroEtaOnOnePass { got: checkpoint.payload.eta() });
+            }
+            let expected_tx_root = derive_job_miner_sigma(
+                &state.tip_hash,
+                next_h,
+                req_target,
+                *job_id,
+                payload_digest,
+                &miner_id,
+            );
+            if tmpl.tx_root != expected_tx_root {
+                return Err(DpwtReject::SigmaMismatch);
+            }
+            match &checkpoint.payload {
+                DpwtProofPayload::LpnM31 { block, .. } => {
+                    if block.proof.a_root != *payload_digest {
+                        return Err(DpwtReject::PayloadBindingMismatch);
+                    }
+                }
+                DpwtProofPayload::MlwePtq1 { block, .. } => {
+                    if block.root != *payload_digest {
+                        return Err(DpwtReject::PayloadBindingMismatch);
+                    }
+                }
+            }
+            (req_target, false)
+        }
+        DpwtTicketKind::IdleAudit { .. } => (state.idle_required_target(), true),
+    };
+    let proof_ok = match &checkpoint.payload {
+        DpwtProofPayload::LpnM31 { block, dims, dm } => {
+            verify_lpn_block(&state.tip_hash, state.tip_height, expected_target, block, dims, *dm, &checkpoint.weight)
+        }
+        DpwtProofPayload::MlwePtq1 { block, dims, primes, dm } => {
+            verify_ptq1_block(&state.tip_hash, state.tip_height, expected_target, block, dims, primes, *dm, &checkpoint.weight)
+        }
+    };
+    if !proof_ok {
+        return Err(DpwtReject::InvalidProof);
+    }
+    let work_delta = checkpoint_block_work(req_target, is_idle, state.idle_gamma_num, state.idle_gamma_den);
+    Ok(VerifiedDpwtCheckpoint {
+        block_hash: checkpoint.payload.block_hash(),
+        height: next_h,
+        timestamp_ms: ts,
+        miner_id,
+        work_delta,
+        next_cum_work: state.cum_work.saturating_add(work_delta),
+        is_idle,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -689,4 +1458,163 @@ fn checks_median_and_future_before_acceptance() {
     assert_eq!(chain.tip_hash, [1; 32]);
     assert!(!chain.timestamp_valid_at(1020, 1020));
     assert!(chain.timestamp_valid_at(1021, 1020));
+}
+
+#[cfg(test)]
+mod dpwt_consensus_tests {
+    use super::*;
+    use crate::bonsai_ternary_pouw::IntWeight;
+    use crate::lpn_pouw::LpnJob;
+    use crate::vulkan_miner::{Ptq1Weight, TILE};
+    use dregg_id::ed448::{Ed448SigningKey, SECRET_KEY_LEN};
+
+    fn test_ed448_key(tag: u8) -> (Ed448SigningKey, [u8; PUBLIC_KEY_LEN], Digest) {
+        let sk = Ed448SigningKey::from_seed([tag; SECRET_KEY_LEN]);
+        let pk = *sk.verifying_key().as_bytes();
+        let id = miner_pk_digest(&pk);
+        (sk, pk, id)
+    }
+
+    fn test_ptq1_fixture(seed: u64) -> (IntWeight, Ptq1Weight, Ptq1WeightTree, LpnJob, Dims) {
+        let (k, n) = (256usize, 128usize);
+        let mut s = seed;
+        let mut next = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (s >> 33) as u32
+        };
+        let codes: Vec<i8> = (0..n * k).map(|_| (next() % 3) as i8 - 1).collect();
+        let scales = vec![0.01f32; n * k / TILE];
+        let iw = IntWeight::from_ternary("dpwt_consensus", &codes, &scales, n, k, 10);
+        let ptq = Ptq1Weight::from_int_weight(&iw.w, k, n).unwrap();
+        let wtree = Ptq1WeightTree::commit(&ptq);
+        let dims = Dims { m: 16, k, n, r: TILE };
+        let a_pad: Vec<u32> = (0..dims.m * k).map(|i| ((i as u64 * 1_000_003 + 19) % crate::lpn_mask::P31) as u32).collect();
+        let job = LpnJob::commit_raw(a_pad, 16, dims, wtree.record.root);
+        (iw, ptq, wtree, job, dims)
+    }
+
+    /// Committee-free `DPWT` checkpoint verification succeeds with ZERO custodian keys, rejects
+    /// unregistered weights, rejects ephemeral freshly-minted `miner_pk`s until `active_since_era + 1 <= current_era`,
+    /// and strictly discounts idle audit checkpoints (`gamma < 1`).
+    #[test]
+    fn dpwt_committee_free_era_gate_weight_registry_and_idle_discount() {
+        let chain_id = [0x42u8; 32];
+        let (iw, ptq, wtree, job, dims) = test_ptq1_fixture(0xCAFE_BABE);
+        let (_, _, rogue_wtree, _, _) = test_ptq1_fixture(0xDEAD_BEEF);
+        let registry = WeightRegistry::commit(vec![wtree.record.clone()]);
+        let w_proof = registry.proof_for(&wtree.record).unwrap();
+
+        let (sk_gen, pk_gen, id_gen) = test_ed448_key(0x11);
+        let (sk_eph, pk_eph, id_eph) = test_ed448_key(0x22);
+
+        let mut workers = BondedWorkerSet::new(2, 100);
+        workers.register_genesis_worker(pk_gen, 200).unwrap();
+        // Register ephemeral attacker key IN era 1 (current era at height 0 is 1 -> 1 + 1 <= 1 is FALSE!).
+        workers.register_worker(pk_eph, 200, workers.era_for_height(0)).unwrap();
+
+        let asert = AsertParams::new(1_000, 4_000, 1, u64::MAX);
+        let mut chain = ChainState::new(u64::MAX / 2, 1_000, asert).with_idle_gamma(1, 2);
+
+        // 1. Ephemeral miner registered in current_era=1 CANNOT mine 1-pass (eta=0) ticket in era 1!
+        let job_id = 7u64;
+        let eph_tx_root = derive_job_miner_sigma(&chain.tip_hash, 0, chain.required_target(), job_id, &job.a_root(), &id_eph);
+        let eph_tmpl = chain.next_template(id_eph, eph_tx_root);
+        let eph_mined = mine_block_lpn_cpu_one_pass(&eph_tmpl, 1_500, &job, &ptq, &iw.w, &wtree, DigestMode::TurboShake256).unwrap();
+        let eph_kind = DpwtTicketKind::UsefulBounty { job_id, payload_digest: job.a_root(), miner_pk: pk_eph };
+        let eph_payload = DpwtProofPayload::LpnM31 { block: eph_mined.block, dims, dm: DigestMode::TurboShake256 };
+        let eph_sig = sk_eph.sign(&dpwt_checkpoint_signing_digest(&chain_id, &eph_kind, &eph_payload, &wtree.record)).to_bytes();
+        let eph_cp = DpwtCheckpointBlock { kind: eph_kind, payload: eph_payload, weight: wtree.record.clone(), weight_proof: w_proof.clone(), signature: eph_sig };
+        assert_eq!(
+            verify_dpwt_checkpoint_block(&chain_id, &chain, &workers, &registry.root(), 2_000, &eph_cp),
+            Err(DpwtReject::WorkerNotActiveForEra { active_since_era: Some(1), current_era: 1 })
+        );
+
+        // 2. Genesis bonded worker (`active_since_era = 0`, `0 + 1 <= 1`) succeeds with ZERO custodian keys!
+        let gen_tx_root = derive_job_miner_sigma(&chain.tip_hash, 0, chain.required_target(), job_id, &job.a_root(), &id_gen);
+        let gen_tmpl = chain.next_template(id_gen, gen_tx_root);
+        let gen_mined = mine_block_lpn_cpu_one_pass(&gen_tmpl, 1_500, &job, &ptq, &iw.w, &wtree, DigestMode::TurboShake256).unwrap();
+        let gen_kind = DpwtTicketKind::UsefulBounty { job_id, payload_digest: job.a_root(), miner_pk: pk_gen };
+        let gen_payload = DpwtProofPayload::LpnM31 { block: gen_mined.block.clone(), dims, dm: DigestMode::TurboShake256 };
+        let gen_sig = sk_gen.sign(&dpwt_checkpoint_signing_digest(&chain_id, &gen_kind, &gen_payload, &wtree.record)).to_bytes();
+        let gen_cp = DpwtCheckpointBlock { kind: gen_kind.clone(), payload: gen_payload.clone(), weight: wtree.record.clone(), weight_proof: w_proof.clone(), signature: gen_sig };
+
+        // Unregistered weight root is rejected outright.
+        let rogue_sig = sk_gen.sign(&dpwt_checkpoint_signing_digest(&chain_id, &gen_kind, &gen_payload, &rogue_wtree.record)).to_bytes();
+        let rogue_cp = DpwtCheckpointBlock { kind: gen_kind, payload: gen_payload, weight: rogue_wtree.record.clone(), weight_proof: w_proof.clone(), signature: rogue_sig };
+        assert_eq!(
+            verify_dpwt_checkpoint_block(&chain_id, &chain, &workers, &registry.root(), 2_000, &rogue_cp),
+            Err(DpwtReject::UnregisteredWeight)
+        );
+
+        // Compare useful vs discounted idle work at the same parent state!
+        let verified_useful = verify_dpwt_checkpoint_block(&chain_id, &chain, &workers, &registry.root(), 2_000, &gen_cp).unwrap();
+        assert!(!verified_useful.is_idle);
+
+        let idle_tmpl = BlockTemplate { target: chain.idle_required_target(), ..chain.next_template(id_gen, [0x99; 32]) };
+        let idle_mined = mine_block_lpn_cpu(&idle_tmpl, 1_500, &job, &ptq, &iw.w, &wtree, DigestMode::TurboShake256);
+        let idle_kind = DpwtTicketKind::IdleAudit { miner_pk: pk_gen };
+        let idle_payload = DpwtProofPayload::LpnM31 { block: idle_mined.block, dims, dm: DigestMode::TurboShake256 };
+        let idle_sig = sk_gen.sign(&dpwt_checkpoint_signing_digest(&chain_id, &idle_kind, &idle_payload, &wtree.record)).to_bytes();
+        let idle_cp = DpwtCheckpointBlock { kind: idle_kind, payload: idle_payload, weight: wtree.record.clone(), weight_proof: w_proof.clone(), signature: idle_sig };
+        let verified_idle = verify_dpwt_checkpoint_block(&chain_id, &chain, &workers, &registry.root(), 2_000, &idle_cp).unwrap();
+        assert!(verified_idle.is_idle);
+        assert!(verified_idle.work_delta < verified_useful.work_delta, "idle audit work must be strictly discounted (gamma < 1)");
+        assert_eq!(verified_idle.work_delta * 2, verified_useful.work_delta);
+
+        // Advance through height 0 and height 1 (both era 1) into height 2 (era 2): now `pk_eph` (`active_since_era=1`) IS eligible!
+        chain.apply_dpwt_checkpoint(&verified_useful);
+        // Height 1 (still era 1) by genesis worker:
+        let h1_tx_root = derive_job_miner_sigma(&chain.tip_hash, 1, chain.required_target(), 8, &job.a_root(), &id_gen);
+        let h1_tmpl = chain.next_template(id_gen, h1_tx_root);
+        let h1_mined = mine_block_lpn_cpu_one_pass(&h1_tmpl, 2_500, &job, &ptq, &iw.w, &wtree, DigestMode::TurboShake256).unwrap();
+        let h1_kind = DpwtTicketKind::UsefulBounty { job_id: 8, payload_digest: job.a_root(), miner_pk: pk_gen };
+        let h1_payload = DpwtProofPayload::LpnM31 { block: h1_mined.block, dims, dm: DigestMode::TurboShake256 };
+        let h1_sig = sk_gen.sign(&dpwt_checkpoint_signing_digest(&chain_id, &h1_kind, &h1_payload, &wtree.record)).to_bytes();
+        let h1_cp = DpwtCheckpointBlock { kind: h1_kind, payload: h1_payload, weight: wtree.record.clone(), weight_proof: w_proof.clone(), signature: h1_sig };
+        let v1 = verify_dpwt_checkpoint_block(&chain_id, &chain, &workers, &registry.root(), 3_000, &h1_cp).unwrap();
+        chain.apply_dpwt_checkpoint(&v1);
+
+        // Height 2 is era 2 (`1 + 2/2 = 2`): `pk_eph` now satisfies `1 + 1 <= 2`!
+        assert_eq!(workers.era_for_height(2), 2);
+        let h2_tx_root = derive_job_miner_sigma(&chain.tip_hash, 2, chain.required_target(), 9, &job.a_root(), &id_eph);
+        let h2_tmpl = chain.next_template(id_eph, h2_tx_root);
+        let h2_mined = mine_block_lpn_cpu_one_pass(&h2_tmpl, 3_500, &job, &ptq, &iw.w, &wtree, DigestMode::TurboShake256).unwrap();
+        let h2_kind = DpwtTicketKind::UsefulBounty { job_id: 9, payload_digest: job.a_root(), miner_pk: pk_eph };
+        let h2_payload = DpwtProofPayload::LpnM31 { block: h2_mined.block, dims, dm: DigestMode::TurboShake256 };
+        let h2_sig = sk_eph.sign(&dpwt_checkpoint_signing_digest(&chain_id, &h2_kind, &h2_payload, &wtree.record)).to_bytes();
+        let h2_cp = DpwtCheckpointBlock { kind: h2_kind, payload: h2_payload, weight: wtree.record.clone(), weight_proof: w_proof, signature: h2_sig };
+        let v2 = verify_dpwt_checkpoint_block(&chain_id, &chain, &workers, &registry.root(), 4_000, &h2_cp).unwrap();
+        chain.apply_dpwt_checkpoint(&v2);
+        assert_eq!(chain.tip_height, Some(2));
+    }
+
+    /// ASERT difficulty-weighted `cum_work` resists forward timestamp-jump chains that have MORE
+    /// blocks (higher block count) at relaxed targets!
+    #[test]
+    fn asert_cum_work_fork_choice_rejects_longer_timestamp_jump_chain() {
+        let p = AsertParams::new(1_000, 2_000, 1, u64::MAX);
+        let base_target = 1u64 << 52;
+        let mut honest = ChainState::new(base_target, 0, p);
+        let mut attacker = ChainState::new(base_target, 0, p);
+
+        // Shared genesis block at height 0, t = 1_000.
+        honest.apply_verified_tip([1u8; 32], 0, 1_000);
+        attacker.apply_verified_tip([1u8; 32], 0, 1_000);
+
+        // Honest chain mines 2 normal-spacing blocks (t = 2_000, 3_000) at full target `base_target`.
+        honest.apply_verified_tip([2u8; 32], 1, 2_000);
+        honest.apply_verified_tip([3u8; 32], 2, 3_000);
+
+        // Attacker jumps timestamp forward by +6_000ms per step (+5_000ms drift = +2.5 halflives = ~5.65x easier!),
+        // producing 4 blocks (height 4 > honest height 2!) at relaxed targets.
+        attacker.apply_verified_tip([0xA1; 32], 1, 7_000);
+        attacker.apply_verified_tip([0xA2; 32], 2, 13_000);
+        attacker.apply_verified_tip([0xA3; 32], 3, 19_000);
+        attacker.apply_verified_tip([0xA4; 32], 4, 25_000);
+
+        assert!(attacker.tip_height.unwrap() > honest.tip_height.unwrap(), "attacker chain has more blocks");
+        assert!(honest.cum_work > attacker.cum_work, "honest chain has strictly higher ASERT cumulative work");
+        assert!(prefers_chain(&honest, &attacker), "fork choice must select higher cum_work, not longer block count");
+        assert!(!prefers_chain(&attacker, &honest));
+    }
 }

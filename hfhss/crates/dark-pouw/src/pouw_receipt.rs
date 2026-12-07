@@ -83,6 +83,7 @@ pub fn settled_statement_digest(st: &SettledStatement) -> Digest {
         SettledRelation::IntegerGemm => 0u8,
         SettledRelation::Q5Lift => 1u8,
         SettledRelation::GemmModP61 => 2u8,
+        SettledRelation::GemmModM31 => 3u8,
     };
     let mut h = Ts::new(ds::FREIVALDS);
     h.absorb(b"hfhss/bonsai-audit/settled/v1")

@@ -18,6 +18,7 @@
 
 pub mod barrett;
 pub mod bonsai_ternary_pouw;
+pub mod bounty_pool;
 pub mod cbor;
 pub mod chain;
 pub mod cheater;
@@ -29,6 +30,8 @@ pub mod field;
 pub mod gemm;
 pub mod keccak_x4;
 pub mod limb_gemm;
+pub mod lpn_mask;
+pub mod lpn_pouw;
 pub use dark_3pc_core::par;
 pub mod pouw;
 pub mod pouw_receipt;
