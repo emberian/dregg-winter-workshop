@@ -25,6 +25,8 @@ import Dsig.Ir.EvalCheck
 import Dsig.Ir.SecondPhase
 import Dsig.Emit.MlDsa65ResidueDescriptor
 import Dsig.Emit.P256.Link
+import Dsig.Category.BlindedPortSlabEmit
+import Dsig.Coalgebra.SymbolicBisimSlabEmit
 
 open Dsig.Ir
 open Dsig.Emit
@@ -156,6 +158,16 @@ private def allArtifacts (root : System.FilePath) :
     let (bytes, pin) ← descriptorArtifact name desc
     files := files ++ [(agg / "tests" / "descriptors" / s!"{name}.dsig.cbor", bytes)]
     report := report ++ [s!"{name}\tcbor_bytes={bytes.size}\tcbor_pin={pin}"]
+  let slab := root / "crates" / "dsig-slab"
+  for (dir, arts) in
+      [(slab / "descriptors", Dsig.Category.BlindedPortSlab.slbcArtifacts),
+       (slab / "tests" / "descriptors", Dsig.Category.BlindedPortSlab.slbcTestArtifacts),
+       (root / "crates" / "dsig-certs" / "descriptors", Dsig.Coalgebra.SymbolicBisimSlabEmit.slbcArtifacts),
+       (root / "crates" / "dsig-certs" / "tests" / "descriptors",
+         Dsig.Coalgebra.SymbolicBisimSlabEmit.slbcTestArtifacts)] do
+    for (name, bytes) in arts do
+      files := files ++ [(dir / name, bytes)]
+      report := report ++ [s!"{name}\tslbc_bytes={bytes.size}"]
   let certs := root / "crates" / "dsig-certs"
   for (name, desc) in Dsig.Emit.Certs.certEmittedDescriptors ++ Dsig.Emit.Certs.lpEmittedDescriptors do
     let (bytes, pin) ← descriptorArtifact name desc
