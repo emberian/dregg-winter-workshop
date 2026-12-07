@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Multi-process system tests over real TCP, driving the `dreggference-node` binary:
 //!
-//! 1. four `shard-serve` processes (SEV-SNP under two operators, TDX, Nitro) forming a
-//!    `(t = 1, N = 4, e = 1)` quorum, each presenting vendor-native evidence under a synthetic PKI
-//!    whose root the client pins from disk, and one `serve` worker process on real Bonsai `PTQ1_0`
-//!    tiles; the quorum decrypts to exactly `X * W`;
-//! 2. (`--ignored`, needs `$DRGNODE_SMOLLM_DIR`) confidential `SmolLM2-135M-Instruct` text
-//!    generation against a `chat-serve` process, token-for-token equal to the in-process
-//!    reference, through the shard quorum, through a keygate-protocol signer, and under a
-//!    passkey-delegated channel key.
+//! 1. One zero-committee `query --client-tier browser` client (0 B raw weights, 0 TEEs, 0
+//!    custodians) against one untrusted `serve` worker process over real `DRGBIN01` TCP on real
+//!    Bonsai-27B `PTQ1_0` tiles — verifying exact `X * W` recovery (both with a local keypair and
+//!    through a Unix-socket `keygate` channel signer), pre-decrypt cheat rejection (`0 sk reads`,
+//!    `0 payment signed`), and rejection of removed legacy shard-quorum / SmolLM2 subcommands.
+//! 2. Unified confidential Ternary Bonsai 2.5 (`PTQ1_0` GGUF, `ChunkBuf(W=32)` GDN + GQA) CLI:
+//!    `import-gguf`, `bonsai-reference`, and `bonsai-infer --in-process-dev --verify-fp32` agree
+//!    token-for-token on a synthetic 2-layer `PTQ1_0` GGUF, and `bonsai-infer` fails closed
+//!    without `--worker` + `--worker-pubkey` (or explicit `--in-process-dev`).
+//! 3. (`--ignored`, needs `$DREGG_BONSAI_GGUF`) live Ternary Bonsai 2.5 `PTQ1_0` GGUF parity
+//!    between `bonsai-infer --in-process-dev --verify-fp32` and `bonsai-reference`.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixListener;
@@ -17,21 +20,16 @@ use std::process::{Child, Command, Output, Stdio};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use dreggference_node::binwire::decode_cosigned_bin;
+use dreggference_node::gguf_import::{ImportManifest, GGML_TYPE_F32, GGML_TYPE_PTQ1_0};
 use dreggference_node::inference::{Ptq1MatrixWorker, PTJ1_K};
 use dreggference_wire::channel::ChannelState;
-use tee_verify_core::synthetic::{self, Pki};
-use tee_verify_core::TeeVendor;
 use dsig_field::dcbor::{self, Cbor};
-use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signer as _, SigningKey};
 use solana_address::Address;
 use solana_keypair::Keypair;
-use solana_signer::Signer;
 
 #[path = "bonsai_column/mod.rs"]
 mod bonsai_column;
-mod passkey_fixture;
-mod synthetic_llama;
 
 const BIN: &str = env!("CARGO_BIN_EXE_dreggference-node");
 
@@ -43,9 +41,15 @@ struct Daemon {
 
 impl Daemon {
     fn spawn(args: &[&str]) -> Self {
-        let mut child = Command::new(BIN).args(args).stdout(Stdio::piped()).spawn().unwrap();
+        let mut child = Command::new(BIN)
+            .args(args)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
         let mut banner = String::new();
-        BufReader::new(child.stdout.take().unwrap()).read_line(&mut banner).unwrap();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut banner)
+            .unwrap();
         assert!(!banner.is_empty(), "daemon {args:?} exited without a banner");
         eprintln!("[daemon] {}", banner.trim_end());
         Self { child, banner }
@@ -70,6 +74,14 @@ fn field(text: &str, name: &str) -> String {
         .to_string()
 }
 
+fn line(stdout: &str, prefix: &str) -> String {
+    stdout
+        .lines()
+        .find(|l| l.starts_with(prefix))
+        .unwrap_or_else(|| panic!("no {prefix} in {stdout}"))
+        .to_string()
+}
+
 fn run(args: &[&str]) -> Output {
     Command::new(BIN).args(args).output().unwrap()
 }
@@ -77,14 +89,22 @@ fn run(args: &[&str]) -> Output {
 fn ok(args: &[&str]) -> String {
     let out = run(args);
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    assert!(out.status.success(), "{args:?}\n{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{args:?}\n{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     eprintln!("{}", stdout.trim_end());
     stdout
 }
 
 fn fails(args: &[&str]) -> String {
     let out = run(args);
-    assert!(!out.status.success(), "{args:?} should fail\n{}", String::from_utf8_lossy(&out.stdout));
+    assert!(
+        !out.status.success(),
+        "{args:?} should fail\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
     let err = String::from_utf8_lossy(&out.stderr).into_owned();
     eprintln!("{}", err.trim_end());
     err
@@ -97,203 +117,6 @@ fn keypair_file(dir: &Path, name: &str) -> (String, Keypair) {
     (path.to_str().unwrap().to_string(), kp)
 }
 
-const VENDORS: [&str; 3] = ["snp", "tdx", "nitro"];
-/// The quorum's shards: every vendor once, then a second SEV-SNP shard under another operator.
-const SHARDS: [&str; 4] = ["snp", "tdx", "nitro", "snp"];
-
-fn pki_dir(dir: &Path, v: &str) -> String {
-    dir.join(format!("{v}.pki")).to_str().unwrap().to_string()
-}
-
-fn root_file(dir: &Path, v: &str) -> String {
-    dir.join(format!("{v}-root.der")).to_str().unwrap().to_string()
-}
-
-fn vendor(v: &str) -> TeeVendor {
-    match v {
-        "snp" => TeeVendor::AmdSevSnp,
-        "tdx" => TeeVendor::IntelTdx,
-        _ => TeeVendor::AwsNitro,
-    }
-}
-
-/// A fresh `root -> int -> leaf` chain for `v` in the vendor's curve, written as the four files
-/// `shard-serve --evidence-pki` reads plus the root alone for `--pin-anchor`.
-fn write_pki(dir: &Path, v: &str, tag: &str) -> Pki {
-    let pki = synthetic::vendor_pki(vendor(v), tag);
-    pki.write_dir(Path::new(&pki_dir(dir, v))).unwrap();
-    std::fs::write(root_file(dir, v), &pki.root).unwrap();
-    pki
-}
-
-struct Quorum {
-    dir: PathBuf,
-    shards: Vec<Daemon>,
-}
-
-impl Quorum {
-    fn spawn(dir: &Path) -> Self {
-        for v in VENDORS {
-            write_pki(dir, v, v);
-        }
-        let shards = SHARDS
-            .iter()
-            .enumerate()
-            .map(|(i, v)| {
-                // Each shard answers as its own staked operator (57-byte Ed448 seed, 114 hex digits).
-                let key = dir.join(format!("operator{i}.key"));
-                std::fs::write(&key, format!("{:02x}", i + 1).repeat(57)).unwrap();
-                let pq_root = format!("{:02x}", 0x40 + i).repeat(32);
-                Daemon::spawn(&[
-                    "shard-serve",
-                    "--listen",
-                    "127.0.0.1:0",
-                    "--vendor",
-                    v,
-                    "--evidence-pki",
-                    &pki_dir(dir, v),
-                    "--operator-key",
-                    key.to_str().unwrap(),
-                    "--pq-root",
-                    &pq_root,
-                ])
-            })
-            .collect();
-        Self { dir: dir.to_path_buf(), shards }
-    }
-
-    /// `--shard`/`--pin-anchor` for every vendor, pinning each PKI's root, and the daemons'
-    /// measurement (the executable's SHA-384) as the only allowed one.
-    fn flags(&self) -> Vec<String> {
-        let mut f = Vec::new();
-        for (i, (v, d)) in SHARDS.iter().zip(&self.shards).enumerate() {
-            f.extend(["--shard".into(), format!("{v}/operator{i}={}", d.field("addr"))]);
-            if i < VENDORS.len() {
-                f.extend(["--pin-anchor".into(), format!("{v}={}", root_file(&self.dir, v))]);
-            }
-        }
-        // Four shards on three silicon vendors put two on SEV-SNP: say so explicitly.
-        f.extend(["--quorum-max-per-silicon".into(), "2".into()]);
-        f.extend(["--allow-binary".into(), self.shards[0].field("measurement")]);
-        f
-    }
-}
-
-fn with<'a>(base: &[&'a str], extra: &'a [String]) -> Vec<&'a str> {
-    base.iter().copied().chain(extra.iter().map(String::as_str)).collect()
-}
-
-#[test]
-fn four_shard_processes_and_a_worker_process_decrypt_exactly() {
-    let dir = tempfile::tempdir().unwrap();
-    let d = dir.path();
-    let path = |n: &str| d.join(n).to_str().unwrap().to_string();
-    let weights = bonsai_column::packed_weights();
-    std::fs::write(path("w.ptq1"), &weights).unwrap();
-    let (worker_kp, _) = keypair_file(d, "worker.json");
-    let (user_kp, _) = keypair_file(d, "user.json");
-    let program = Address::new_unique().to_string();
-    ok(&["export-sketch", "--weights", &path("w.ptq1"), "--dim-n", "128", "--max-rows", "2", "--out", &path("m.sketch")]);
-
-    let quorum = Quorum::spawn(d);
-    let serve = |cheat: bool| {
-        let (w, kp) = (path("w.ptq1"), worker_kp.clone());
-        let mut args = vec![
-            "--program-id", &program, "serve", "--listen", "127.0.0.1:0", "--weights", &w, "--dim-n", "128",
-            "--max-rows", "2", "--keypair", &kp,
-        ];
-        if cheat {
-            args.extend(["--cheat-cell", "1:7"]);
-        }
-        Daemon::spawn(&args)
-    };
-    let worker = serve(false);
-    let pids: std::collections::BTreeSet<u32> =
-        quorum.shards.iter().chain([&worker]).map(|d| d.child.id()).collect();
-    assert_eq!(pids.len(), 5, "four shards and one worker are five processes");
-
-    let k = PTJ1_K;
-    let x: Vec<i8> = (0..2 * k).map(|i| ((i * 31 + i / 7) % 9) as i8 - 4).collect();
-    std::fs::write(path("x.i8"), x.iter().map(|&v| v as u8).collect::<Vec<_>>()).unwrap();
-    let w = Ptq1MatrixWorker::new_with_k(2, k as u32, 128)
-        .unwrap()
-        .with_weight_tiles(weights.clone())
-        .unwrap()
-        .decode_int_weights()
-        .unwrap();
-    let expected: Vec<i64> = (0..2)
-        .flat_map(|r| {
-            let (x, w) = (&x, &w);
-            (0..128).map(move |c| (0..k).map(|i| i64::from(x[r * k + i]) * i64::from(w[i * 128 + c])).sum::<i64>())
-        })
-        .collect();
-
-    let channel = Address::new_unique().to_string();
-    let flags = quorum.flags();
-    let url = worker.field("url");
-    let (sketch, input, out) = (path("m.sketch"), path("x.i8"), path("y.i64"));
-    let query = |url: &str, flags: &[String]| -> Vec<String> {
-        with(
-            &[
-                "quorum-query", "--worker", url, "--channel", &channel, "--keypair", &user_kp, "--sketch", &sketch,
-                "--input", &input, "--out", &out, "--deposit-cap", "1000000", "--prompts", "2",
-            ],
-            flags,
-        )
-        .into_iter()
-        .map(String::from)
-        .collect()
-    };
-    let refs = |v: &[String]| -> Vec<String> { v.to_vec() };
-    let good = refs(&query(&url, &flags));
-    let stdout = ok(&good.iter().map(String::as_str).collect::<Vec<_>>());
-    assert!(stdout.contains("quorum attested | shards=4 live=4 t=1 e=1 round=4 distinct_vendors=3"), "{stdout}");
-    assert!(stdout.contains("local_sk_reads=0"), "{stdout}");
-    let got: Vec<i64> = std::fs::read(&out)
-        .unwrap()
-        .chunks_exact(8)
-        .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-    assert_eq!(got, expected, "quorum decryption must equal X * W");
-
-    // A measurement not on the allowlist, a root the client does not pin, a vendor with no
-    // pinned root at all, and a vendor floor that two shards cannot meet. Flags are
-    // [--shard V/op=addr --pin-anchor V=file] x3, --shard snp/op=addr, --quorum-max-per-silicon 2,
-    // then --allow-binary HEX. With N = t + 1 + 2e every shard must attest.
-    let foreign = root_file(d, "snp-foreign");
-    std::fs::write(&foreign, &synthetic::vendor_pki(TeeVendor::AmdSevSnp, "foreign").root).unwrap();
-    let refused = |mutate: &dyn Fn(&mut Vec<String>), why: &str| {
-        let mut f = flags.clone();
-        mutate(&mut f);
-        let a = query(&url, &f);
-        let err = fails(&a.iter().map(String::as_str).collect::<Vec<_>>());
-        assert!(err.contains(why), "{err}");
-    };
-    refused(&|f| *f.last_mut().unwrap() = "00".repeat(48), "not in the governance allowlist");
-    refused(
-        &|f| f[3] = format!("snp={foreign}"),
-        "AmdSevSnp evidence does not verify: chain does not end at a pinned root",
-    );
-    refused(
-        &|f| {
-            f.drain(2..4);
-        },
-        "no pinned attestation root for AmdSevSnp",
-    );
-    refused(&|f| f.extend(["--min-vendors".into(), "4".into()]), "3 distinct vendors attested, 4 required");
-    refused(&|f| { f.drain(f.len() - 4..f.len() - 2); }, "2 shards on AmdSevSnp silicon, at most 1 allowed");
-
-    // A worker that flips one coefficient is refused before payment and before any shard unmasks.
-    let cheat = serve(true);
-    let a = query(&cheat.field("url"), &flags);
-    let err = fails(&a.iter().map(String::as_str).collect::<Vec<_>>());
-    assert!(err.contains("REJECTED pre-decrypt seq=1"), "{err}");
-}
-
-// ---------------------------------------------------------------------------------------------
-// Text generation
-// ---------------------------------------------------------------------------------------------
-
 /// A broker speaking keygate's channel protocol (`channel-status`, `channel-sign`) over a Unix
 /// socket. It is a test double: it applies no policy.
 fn protocol_keygate(sock: &Path, key: SigningKey) {
@@ -302,9 +125,13 @@ fn protocol_keygate(sock: &Path, key: SigningKey) {
         for conn in listener.incoming() {
             let Ok(mut conn) = conn else { break };
             let mut len = [0u8; 4];
-            conn.read_exact(&mut len).unwrap();
+            if conn.read_exact(&mut len).is_err() {
+                continue;
+            }
             let mut buf = vec![0u8; u32::from_be_bytes(len) as usize];
-            conn.read_exact(&mut buf).unwrap();
+            if conn.read_exact(&mut buf).is_err() {
+                continue;
+            }
             let req: serde_json::Value = serde_json::from_slice(&buf).unwrap();
             let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
             let pk = hex(&key.verifying_key().to_bytes());
@@ -312,7 +139,9 @@ fn protocol_keygate(sock: &Path, key: SigningKey) {
                 "channel-status" => serde_json::json!({ "type": "channel", "signer_pubkey": pk }),
                 "channel-sign" => {
                     let raw = BASE64.decode(req["action"].as_str().unwrap()).unwrap();
-                    let Some(Cbor::Array(a)) = dcbor::decode(&raw) else { panic!("action") };
+                    let Some(Cbor::Array(a)) = dcbor::decode(&raw) else {
+                        panic!("action");
+                    };
                     let uint = |v: &Cbor| match v {
                         Cbor::Uint(u) => *u,
                         _ => panic!("uint"),
@@ -340,159 +169,617 @@ fn protocol_keygate(sock: &Path, key: SigningKey) {
                 other => panic!("unexpected op {other}"),
             };
             let raw = serde_json::to_vec(&resp).unwrap();
-            conn.write_all(&(raw.len() as u32).to_be_bytes()).unwrap();
-            conn.write_all(&raw).unwrap();
+            let _ = conn.write_all(&(raw.len() as u32).to_be_bytes());
+            let _ = conn.write_all(&raw);
         }
     });
 }
 
-fn line(stdout: &str, prefix: &str) -> String {
-    stdout.lines().find(|l| l.starts_with(prefix)).unwrap_or_else(|| panic!("no {prefix} in {stdout}")).to_string()
-}
-
 #[test]
-fn confidential_chat_on_a_synthetic_llama_equals_the_reference() {
+fn single_worker_process_and_zero_committee_stream_client_decrypt_and_reject_cheat() {
     let dir = tempfile::tempdir().unwrap();
-    let model = dir.path().join("model");
-    synthetic_llama::write(&model);
-    chat_system(dir.path(), &model, 4);
-}
-
-#[test]
-#[ignore = "needs SmolLM2-135M-Instruct in $DRGNODE_SMOLLM_DIR; tens of minutes of CPU"]
-fn confidential_smollm_chat_equals_the_reference_token_for_token() {
-    let model = PathBuf::from(std::env::var("DRGNODE_SMOLLM_DIR").expect("DRGNODE_SMOLLM_DIR"));
-    let max_new = std::env::var("DRGNODE_MAX_NEW").map_or(8, |v| v.parse().unwrap());
-    let dir = tempfile::tempdir().unwrap();
-    chat_system(dir.path(), &model, max_new);
-}
-
-/// `chat-serve`, four shards and `chat-query` processes over one model directory.
-fn chat_system(d: &Path, model: &Path, max_new: usize) {
-    let model = model.to_str().unwrap();
+    let d = dir.path();
     let path = |n: &str| d.join(n).to_str().unwrap().to_string();
-    let (worker_kp, worker) = keypair_file(d, "worker.json");
-    let (user_kp, user) = keypair_file(d, "user.json");
-    let (signer_kp, signer) = keypair_file(d, "signer.json");
-    let signer = signer.pubkey().to_string();
+    let weights = bonsai_column::packed_weights();
+    std::fs::write(path("w.ptq1"), &weights).unwrap();
+    let (worker_kp, _) = keypair_file(d, "worker.json");
+    let (user_kp, _) = keypair_file(d, "user.json");
     let program = Address::new_unique().to_string();
-    let client = path("client");
-    ok(&["chat-export", "--model-dir", model, "--out-dir", &client, "--sign-keypair", &signer_kp]);
 
-    // The client directory holds no projection tensor.
-    let core = std::fs::read(Path::new(&client).join("client_core.safetensors")).unwrap();
-    let header = usize::try_from(u64::from_le_bytes(core[..8].try_into().unwrap())).unwrap();
-    assert!(!String::from_utf8_lossy(&core[8..8 + header]).contains("_proj"));
-    assert!(!Path::new(&client).join("model.safetensors").exists());
+    ok(&[
+        "export-sketch",
+        "--weights",
+        &path("w.ptq1"),
+        "--dim-n",
+        "128",
+        "--max-rows",
+        "2",
+        "--out",
+        &path("m.sketch"),
+    ]);
 
-    let serve = |extra: &[&str]| {
+    let serve = |cheat: bool| {
+        let (w, kp) = (path("w.ptq1"), worker_kp.clone());
         let mut args = vec![
-            "--program-id", &program, "chat-serve", "--listen", "127.0.0.1:0", "--model-dir", model, "--keypair", &worker_kp,
+            "--program-id",
+            &program,
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+            "--weights",
+            &w,
+            "--dim-n",
+            "128",
+            "--max-rows",
+            "2",
+            "--keypair",
+            &kp,
         ];
-        args.extend_from_slice(extra);
+        if cheat {
+            args.extend(["--cheat-cell", "1:7"]);
+        }
         Daemon::spawn(&args)
     };
-    let server = serve(&[]);
-    let addr = server.field("addr");
-    let quorum = Quorum::spawn(d);
-    let max_new = max_new.to_string();
+    let worker = serve(false);
 
+    let k = PTJ1_K;
+    let x: Vec<i8> = (0..2 * k).map(|i| ((i * 31 + i / 7) % 9) as i8 - 4).collect();
+    std::fs::write(path("x.i8"), x.iter().map(|&v| v as u8).collect::<Vec<_>>()).unwrap();
+    let w = Ptq1MatrixWorker::new_with_k(2, k as u32, 128)
+        .unwrap()
+        .with_weight_tiles(weights.clone())
+        .unwrap()
+        .decode_int_weights()
+        .unwrap();
+    let expected: Vec<i64> = (0..2)
+        .flat_map(|r| {
+            let (x, w) = (&x, &w);
+            (0..128).map(move |c| {
+                (0..k)
+                    .map(|i| i64::from(x[r * k + i]) * i64::from(w[i * 128 + c]))
+                    .sum::<i64>()
+            })
+        })
+        .collect();
+
+    let url = worker.field("url");
+    let (sketch, input, out) = (path("m.sketch"), path("x.i8"), path("y.i64"));
+
+    // 1. Direct local keypair over persistent DRGBIN01 (0 B raw weights on client, 0 committees).
+    let channel = Address::new_unique().to_string();
+    let stdout = ok(&[
+        "--program-id",
+        &program,
+        "query",
+        "--worker",
+        &url,
+        "--channel",
+        &channel,
+        "--keypair",
+        &user_kp,
+        "--client-tier",
+        "browser",
+        "--sketch",
+        &sketch,
+        "--input",
+        &input,
+        "--out",
+        &out,
+        "--deposit-cap",
+        "1000000",
+        "--prompts",
+        "2",
+    ]);
+    assert!(stdout.contains("query OK [2/2]"), "{stdout}");
+    assert!(stdout.contains("sk_reads=2"), "{stdout}");
+    let got: Vec<i64> = std::fs::read(&out)
+        .unwrap()
+        .chunks_exact(8)
+        .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(got, expected, "zero-committee StreamReinsPIRe must equal X * W");
+
+    // 2. Unix-socket keygate signer over the same worker.
     let keygate_key = SigningKey::from_bytes(&[0x6b; 32]);
     let sock = d.join("keygate.sock");
-    protocol_keygate(&sock, keygate_key.clone());
-    let sock = sock.to_str().unwrap().to_string();
-
-    let cases: [(&str, Vec<String>, [u8; 32]); 2] = [
-        (
-            "What is the capital of France?",
-            [vec!["--keypair".to_string(), user_kp.clone()], quorum.flags()].concat(),
-            user.pubkey().to_bytes(),
-        ),
-        (
-            "How many r's are in strawberry?",
-            vec!["--keygate-sock".to_string(), sock],
-            keygate_key.verifying_key().to_bytes(),
-        ),
-    ];
-    for (i, (prompt, flags, user_pk)) in cases.iter().enumerate() {
-        let channel = Address::new_unique();
-        let voucher = path(&format!("voucher{i}.bin"));
-        let channel_s = channel.to_string();
-        let got = ok(&with(
-            &[
-                "chat-query", "--worker", &addr, "--client-dir", &client, "--pin-signer", &signer, "--channel",
-                &channel_s, "--prompt", prompt, "--max-new", &max_new, "--voucher-out", &voucher,
-            ],
-            flags,
-        ));
-        let reference = ok(&["chat-reference", "--model-dir", model, "--prompt", prompt, "--max-new", &max_new]);
-        assert_eq!(line(&got, "token_ids="), line(&reference, "token_ids="), "{prompt}");
-        assert_eq!(line(&got, "text="), line(&reference, "text="));
-        let summary = line(&got, "chat-query OK");
-        assert_eq!(field(&summary, "local_sk_reads") == "0", i == 0, "{summary}");
-        assert_eq!(field(&summary, "vouchers"), field(&summary, "projections"));
-
-        // The final voucher is co-signed over the 127-byte channel state by both parties.
-        let cs = decode_cosigned_bin(&std::fs::read(&voucher).unwrap()).unwrap();
-        let msg = cs.state.message(channel.as_array());
-        assert_eq!(msg.len(), 127);
-        for (pk, sig) in [(*user_pk, cs.user_signature), (worker.pubkey().to_bytes(), cs.worker_signature)] {
-            VerifyingKey::from_bytes(&pk).unwrap().verify_strict(&msg, &Signature::from_bytes(&sig)).unwrap();
-        }
-        assert_eq!(cs.state.cum_fee.to_string(), field(&summary, "cum_fee"));
-    }
-
-    drop(server);
-
-    // A worker that pins a passkey serves only the channel key that passkey delegated.
-    let passkey = passkey_fixture::Credential::new(7);
-    let (chan_kp, chan) = keypair_file(d, "pk_chan.json");
-    let channel_addr = Address::new_unique();
-    let channel = channel_addr.to_string();
-    let scope = panzk_passkey::delegation::ChannelDelegationScope {
-        channel_id: channel_addr.to_bytes(),
-        spend_cap: 100_000_000,
-        expiry_epoch: 10,
-    };
-    let delegated = passkey.delegate_unlinkable(chan.pubkey().to_bytes(), 1, scope, [0x42; 32]);
-    let commitment: String = delegated.key_commitment.iter().map(|b| format!("{b:02x}")).collect();
-    let pinned = serve(&[
-        "--passkey-commitment", &commitment, "--passkey-rp-id", passkey_fixture::RP_ID, "--passkey-origin",
-        passkey_fixture::ORIGIN,
+    protocol_keygate(&sock, keygate_key);
+    let sock_str = sock.to_str().unwrap().to_string();
+    let channel_kg = Address::new_unique().to_string();
+    let out_kg = path("y_kg.i64");
+    let stdout_kg = ok(&[
+        "--program-id",
+        &program,
+        "query",
+        "--worker",
+        &url,
+        "--channel",
+        &channel_kg,
+        "--keygate-sock",
+        &sock_str,
+        "--client-tier",
+        "browser",
+        "--sketch",
+        &sketch,
+        "--input",
+        &input,
+        "--out",
+        &out_kg,
+        "--deposit-cap",
+        "1000000",
+        "--prompts",
+        "1",
     ]);
-    let bundle = path("delegation.drgdel");
-    std::fs::write(&bundle, delegated.to_bytes()).unwrap();
-    let addr = pinned.field("addr");
-    let base = [
-        "chat-query", "--worker", &addr, "--client-dir", &client, "--pin-signer", &signer, "--channel", &channel,
-        "--keypair", &chan_kp, "--prompt", "What is the capital of France?", "--max-new", "2",
-    ];
-    let err = fails(&base);
-    assert!(err.contains("no accepted passkey delegation"), "{err}");
-    let got = ok(&with(&base, &["--passkey-bundle".to_string(), bundle]));
-    let reference = ok(&["chat-reference", "--model-dir", model, "--prompt", "What is the capital of France?", "--max-new", "2"]);
-    assert_eq!(line(&got, "token_ids="), line(&reference, "token_ids="));
-    drop(pinned);
+    assert!(stdout_kg.contains("query OK [1/1]"), "{stdout_kg}");
+    let got_kg: Vec<i64> = std::fs::read(&out_kg)
+        .unwrap()
+        .chunks_exact(8)
+        .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(got_kg, expected, "keygate-signed StreamReinsPIRe must equal X * W");
 
-    // A worker that flips one coefficient of the first matrix gets no signature and causes no
-    // decryption, locally or on the shards.
-    let cheat = serve(&["--cheat-matrix", "0"]);
-    let addr = cheat.field("addr");
-    let flags = quorum.flags();
-    for extra in [flags.clone(), Vec::new()] {
-        // The refused answer stays unpaid, so the worker serves that channel nothing more.
-        let channel = Address::new_unique().to_string();
-        let err = fails(&with(
-            &[
-                "chat-query", "--worker", &addr, "--client-dir", &client, "--pin-signer", &signer, "--channel",
-                &channel, "--keypair", &user_kp, "--prompt", "hello", "--max-new", "1",
-            ],
-            &extra,
-        ));
+    // 3. A worker that flips one coefficient is refused pre-decrypt (0 sk reads, 0 payment).
+    let cheat = serve(true);
+    let channel_cheat = Address::new_unique().to_string();
+    let err = fails(&[
+        "--program-id",
+        &program,
+        "query",
+        "--worker",
+        &cheat.field("url"),
+        "--channel",
+        &channel_cheat,
+        "--keypair",
+        &user_kp,
+        "--client-tier",
+        "browser",
+        "--sketch",
+        &sketch,
+        "--input",
+        &input,
+        "--deposit-cap",
+        "1000000",
+        "--prompts",
+        "1",
+    ]);
+    assert!(
+        err.contains("ALERT: direct check REJECTED")
+            && err.contains("0 sk reads, 0 payment signed, sketch retired"),
+        "{err}"
+    );
+
+    // 4. Purged shard-quorum & SmolLM2 legacy subcommands must not appear in --help or be accepted.
+    let help = run(&["--help"]);
+    assert!(help.status.success());
+    let help_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&help.stdout),
+        String::from_utf8_lossy(&help.stderr)
+    );
+    assert!(help_text.contains("bonsai-infer") && help_text.contains("bonsai-reference"), "{help_text}");
+    for removed in [
+        "shard-serve",
+        "quorum-query",
+        "chat-export",
+        "chat-serve",
+        "chat-query",
+        "chat-reference",
+    ] {
+        assert!(!help_text.contains(removed), "--help must not advertise removed '{removed}'");
         assert!(
-            err.contains("REJECTED pre-decrypt at matrix 0 seq 1")
-                && err.contains("vouchers_signed=0 sk_reads_total=0 quorum_unmask_rounds=0"),
-            "{err}"
+            !dreggference_node::cli_total::handles(removed),
+            "cli_total must not handle removed '{removed}'"
         );
+        let _ = fails(&[removed]);
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Synthetic Ternary Bonsai 2.5 (PTQ1_0 GGUF) unified CLI end-to-end tests
+// ---------------------------------------------------------------------------------------------
+
+fn lcg(state: &mut u64) -> u64 {
+    *state = state
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    *state >> 16
+}
+
+fn f32_to_f16_pos(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mant = (bits >> 13) & 0x03ff;
+    if exp <= 0 {
+        0x0001
+    } else if exp >= 31 {
+        0x7bff
+    } else {
+        ((exp as u16) << 10) | (mant as u16)
+    }
+}
+
+fn put_gguf_string(v: &mut Vec<u8>, s: &str) {
+    v.extend_from_slice(&(s.len() as u64).to_le_bytes());
+    v.extend_from_slice(s.as_bytes());
+}
+
+fn put_kv_str(v: &mut Vec<u8>, k: &str, val: &str) {
+    put_gguf_string(v, k);
+    v.extend_from_slice(&8u32.to_le_bytes());
+    put_gguf_string(v, val);
+}
+
+fn put_kv_u32(v: &mut Vec<u8>, k: &str, val: u32) {
+    put_gguf_string(v, k);
+    v.extend_from_slice(&4u32.to_le_bytes());
+    v.extend_from_slice(&val.to_le_bytes());
+}
+
+fn put_kv_f32(v: &mut Vec<u8>, k: &str, val: f32) {
+    put_gguf_string(v, k);
+    v.extend_from_slice(&6u32.to_le_bytes());
+    v.extend_from_slice(&val.to_le_bytes());
+}
+
+fn put_kv_bool(v: &mut Vec<u8>, k: &str, val: bool) {
+    put_gguf_string(v, k);
+    v.extend_from_slice(&7u32.to_le_bytes());
+    v.push(u8::from(val));
+}
+
+fn synth_ptq1_bytes(k: usize, n: usize, scale: f32, seed: &mut u64) -> Vec<u8> {
+    let kb = k / 128;
+    let mut raw = Vec::with_capacity(n * kb * 28);
+    for col in 0..n {
+        let col_mult = 0.5 + ((col % 7) as f32) * 0.25;
+        for _ in 0..kb {
+            for b in 0..25 {
+                let _ = b;
+                raw.push((lcg(seed) % 243) as u8);
+            }
+            raw.push((lcg(seed) % 27) as u8);
+            let jitter = 0.8 + 0.4 * ((lcg(seed) % 100) as f32 / 100.0);
+            raw.extend_from_slice(&f32_to_f16_pos(scale * col_mult * jitter).to_le_bytes());
+        }
+    }
+    raw
+}
+
+fn synth_f32_bytes(len: usize, lo: f32, hi: f32, seed: &mut u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len * 4);
+    for _ in 0..len {
+        let u = (lcg(seed) % 10_000) as f32 / 10_000.0;
+        out.extend_from_slice(&(lo + (hi - lo) * u).to_le_bytes());
+    }
+    out
+}
+
+/// Write a valid 2-layer (`1 GDN + 1 GQA`) Ternary Bonsai 2.5 `PTQ1_0` GGUF v3 fixture on disk.
+fn write_synthetic_bonsai_gguf(path: &Path) {
+    let d = 256usize;
+    let inter = 512usize;
+    let vocab = 128usize;
+    let hblock = 128usize;
+    let nk = 2usize;
+    let nv = 2usize;
+    let hd = 128usize;
+    let ck = 4usize;
+    let qkv_d = 2 * nk * hd + nv * hd; // 768
+    let v_d = nv * hd; // 256
+    let nh = 4usize;
+    let nkv = 2usize;
+    let ahd = 64usize;
+
+    let mut seed = 0xB05A_2501u64;
+    let signs_d: Vec<i8> = (0..d)
+        .map(|i| if (i + lcg(&mut seed) as usize) % 2 == 0 { 1 } else { -1 })
+        .collect();
+    let signs_i: Vec<i8> = (0..inter)
+        .map(|i| if (i + lcg(&mut seed) as usize) % 2 == 0 { 1 } else { -1 })
+        .collect();
+
+    let mut kv = Vec::new();
+    let mut kv_count = 0u64;
+    let mut add_kv = |f: &dyn Fn(&mut Vec<u8>)| {
+        f(&mut kv);
+        kv_count += 1;
+    };
+    add_kv(&|v| put_kv_str(v, "general.architecture", "qwen35"));
+    add_kv(&|v| put_kv_str(v, "general.name", "Ternary-Bonsai-2.5-Synthetic-2L"));
+    add_kv(&|v| put_kv_u32(v, "qwen35.block_count", 2));
+    add_kv(&|v| put_kv_u32(v, "qwen35.embedding_length", d as u32));
+    add_kv(&|v| put_kv_u32(v, "qwen35.feed_forward_length", inter as u32));
+    add_kv(&|v| put_kv_u32(v, "qwen35.vocab_size", vocab as u32));
+    add_kv(&|v| put_kv_u32(v, "qwen35.full_attention_interval", 2));
+    add_kv(&|v| put_kv_u32(v, "qwen35.attention.head_count", nh as u32));
+    add_kv(&|v| put_kv_u32(v, "qwen35.attention.head_count_kv", nkv as u32));
+    add_kv(&|v| put_kv_u32(v, "qwen35.attention.key_length", ahd as u32));
+    add_kv(&|v| put_kv_f32(v, "qwen35.attention.layer_norm_rms_epsilon", 1e-6));
+    add_kv(&|v| put_kv_u32(v, "qwen35.rope.dimension_count", 16));
+    add_kv(&|v| put_kv_f32(v, "qwen35.rope.freq_base", 1e7));
+    add_kv(&|v| put_kv_u32(v, "qwen35.ssm.conv_kernel", ck as u32));
+    add_kv(&|v| put_kv_u32(v, "qwen35.ssm.state_size", hd as u32));
+    add_kv(&|v| put_kv_u32(v, "qwen35.ssm.group_count", nk as u32));
+    add_kv(&|v| put_kv_u32(v, "qwen35.ssm.time_step_rank", nv as u32));
+    add_kv(&|v| put_kv_u32(v, "prism.hadamard.version", 2));
+    add_kv(&|v| put_kv_u32(v, "prism.hadamard.block_size", hblock as u32));
+    add_kv(&|v| put_kv_str(v, "prism.hadamard.transform", "normalized-sylvester-walsh-hadamard"));
+    add_kv(&|v| put_kv_str(v, "prism.hadamard.axis", "input-last-dimension"));
+    add_kv(&|v| put_kv_str(v, "prism.hadamard.sign_mode", "explicit"));
+    add_kv(&|v| put_kv_bool(v, "prism.hadamard.tied_output", true));
+
+    // prism.hadamard.inverse_weight_names = ["token_embd.weight"]
+    put_gguf_string(&mut kv, "prism.hadamard.inverse_weight_names");
+    kv.extend_from_slice(&9u32.to_le_bytes());
+    kv.extend_from_slice(&8u32.to_le_bytes());
+    kv.extend_from_slice(&1u64.to_le_bytes());
+    put_gguf_string(&mut kv, "token_embd.weight");
+    kv_count += 1;
+
+    // prism.hadamard.sign_widths = [d, inter]
+    put_gguf_string(&mut kv, "prism.hadamard.sign_widths");
+    kv.extend_from_slice(&9u32.to_le_bytes());
+    kv.extend_from_slice(&4u32.to_le_bytes());
+    kv.extend_from_slice(&2u64.to_le_bytes());
+    kv.extend_from_slice(&(d as u32).to_le_bytes());
+    kv.extend_from_slice(&(inter as u32).to_le_bytes());
+    kv_count += 1;
+
+    // prism.hadamard.sign_values
+    put_gguf_string(&mut kv, "prism.hadamard.sign_values");
+    kv.extend_from_slice(&9u32.to_le_bytes());
+    kv.extend_from_slice(&1u32.to_le_bytes());
+    kv.extend_from_slice(&((d + inter) as u64).to_le_bytes());
+    for &s in signs_d.iter().chain(&signs_i) {
+        kv.push(s as u8);
+    }
+    kv_count += 1;
+
+    // tokenizer.ggml.tokens
+    put_gguf_string(&mut kv, "tokenizer.ggml.tokens");
+    kv.extend_from_slice(&9u32.to_le_bytes());
+    kv.extend_from_slice(&8u32.to_le_bytes());
+    kv.extend_from_slice(&(vocab as u64).to_le_bytes());
+    for i in 0..vocab {
+        put_gguf_string(&mut kv, &format!("t{i}"));
+    }
+    kv_count += 1;
+
+    let mut tensors: Vec<(String, Vec<u64>, u32, Vec<u8>)> = Vec::new();
+    let ones = |n: usize| -> Vec<u8> {
+        let mut out = Vec::with_capacity(n * 4);
+        for _ in 0..n {
+            out.extend_from_slice(&1.0f32.to_le_bytes());
+        }
+        out
+    };
+    let const_f32 = |n: usize, val: f32| -> Vec<u8> {
+        let mut out = Vec::with_capacity(n * 4);
+        for _ in 0..n {
+            out.extend_from_slice(&val.to_le_bytes());
+        }
+        out
+    };
+
+    // Embedding + final norm
+    tensors.push((
+        "token_embd.weight".into(),
+        vec![d as u64, vocab as u64],
+        GGML_TYPE_PTQ1_0,
+        synth_ptq1_bytes(d, vocab, 0.06, &mut seed),
+    ));
+    tensors.push(("output_norm.weight".into(), vec![d as u64], GGML_TYPE_F32, ones(d)));
+
+    // Layer 0: GDN
+    tensors.push(("blk.0.attn_norm.weight".into(), vec![d as u64], GGML_TYPE_F32, ones(d)));
+    tensors.push((
+        "blk.0.attn_qkv.weight".into(),
+        vec![d as u64, qkv_d as u64],
+        GGML_TYPE_PTQ1_0,
+        synth_ptq1_bytes(d, qkv_d, 0.04, &mut seed),
+    ));
+    tensors.push((
+        "blk.0.attn_gate.weight".into(),
+        vec![d as u64, v_d as u64],
+        GGML_TYPE_PTQ1_0,
+        synth_ptq1_bytes(d, v_d, 0.04, &mut seed),
+    ));
+    tensors.push((
+        "blk.0.ssm_out.weight".into(),
+        vec![v_d as u64, d as u64],
+        GGML_TYPE_PTQ1_0,
+        synth_ptq1_bytes(v_d, d, 0.04, &mut seed),
+    ));
+    tensors.push((
+        "blk.0.ssm_conv1d.weight".into(),
+        vec![ck as u64, qkv_d as u64],
+        GGML_TYPE_F32,
+        synth_f32_bytes(qkv_d * ck, -0.3, 0.3, &mut seed),
+    ));
+    tensors.push(("blk.0.ssm_a".into(), vec![nv as u64], GGML_TYPE_F32, const_f32(nv, -0.4)));
+    tensors.push(("blk.0.ssm_dt.bias".into(), vec![nv as u64], GGML_TYPE_F32, const_f32(nv, 0.1)));
+    tensors.push((
+        "blk.0.ssm_alpha.weight".into(),
+        vec![d as u64, nv as u64],
+        GGML_TYPE_F32,
+        synth_f32_bytes(nv * d, -0.05, 0.05, &mut seed),
+    ));
+    tensors.push((
+        "blk.0.ssm_beta.weight".into(),
+        vec![d as u64, nv as u64],
+        GGML_TYPE_F32,
+        synth_f32_bytes(nv * d, -0.05, 0.05, &mut seed),
+    ));
+    tensors.push(("blk.0.ssm_norm.weight".into(), vec![hd as u64], GGML_TYPE_F32, ones(hd)));
+    tensors.push(("blk.0.post_attention_norm.weight".into(), vec![d as u64], GGML_TYPE_F32, ones(d)));
+    tensors.push((
+        "blk.0.ffn_gate.weight".into(),
+        vec![d as u64, inter as u64],
+        GGML_TYPE_PTQ1_0,
+        synth_ptq1_bytes(d, inter, 0.04, &mut seed),
+    ));
+    tensors.push((
+        "blk.0.ffn_up.weight".into(),
+        vec![d as u64, inter as u64],
+        GGML_TYPE_PTQ1_0,
+        synth_ptq1_bytes(d, inter, 0.04, &mut seed),
+    ));
+    tensors.push((
+        "blk.0.ffn_down.weight".into(),
+        vec![inter as u64, d as u64],
+        GGML_TYPE_PTQ1_0,
+        synth_ptq1_bytes(inter, d, 0.03, &mut seed),
+    ));
+
+    // Layer 1: Full GQA
+    tensors.push(("blk.1.attn_norm.weight".into(), vec![d as u64], GGML_TYPE_F32, ones(d)));
+    tensors.push((
+        "blk.1.attn_q.weight".into(),
+        vec![d as u64, (2 * nh * ahd) as u64],
+        GGML_TYPE_PTQ1_0,
+        synth_ptq1_bytes(d, 2 * nh * ahd, 0.04, &mut seed),
+    ));
+    tensors.push((
+        "blk.1.attn_k.weight".into(),
+        vec![d as u64, (nkv * ahd) as u64],
+        GGML_TYPE_PTQ1_0,
+        synth_ptq1_bytes(d, nkv * ahd, 0.04, &mut seed),
+    ));
+    tensors.push((
+        "blk.1.attn_v.weight".into(),
+        vec![d as u64, (nkv * ahd) as u64],
+        GGML_TYPE_PTQ1_0,
+        synth_ptq1_bytes(d, nkv * ahd, 0.04, &mut seed),
+    ));
+    tensors.push((
+        "blk.1.attn_output.weight".into(),
+        vec![(nh * ahd) as u64, d as u64],
+        GGML_TYPE_PTQ1_0,
+        synth_ptq1_bytes(nh * ahd, d, 0.04, &mut seed),
+    ));
+    tensors.push(("blk.1.attn_q_norm.weight".into(), vec![ahd as u64], GGML_TYPE_F32, ones(ahd)));
+    tensors.push(("blk.1.attn_k_norm.weight".into(), vec![ahd as u64], GGML_TYPE_F32, ones(ahd)));
+    tensors.push(("blk.1.post_attention_norm.weight".into(), vec![d as u64], GGML_TYPE_F32, ones(d)));
+    tensors.push((
+        "blk.1.ffn_gate.weight".into(),
+        vec![d as u64, inter as u64],
+        GGML_TYPE_PTQ1_0,
+        synth_ptq1_bytes(d, inter, 0.04, &mut seed),
+    ));
+    tensors.push((
+        "blk.1.ffn_up.weight".into(),
+        vec![d as u64, inter as u64],
+        GGML_TYPE_PTQ1_0,
+        synth_ptq1_bytes(d, inter, 0.04, &mut seed),
+    ));
+    tensors.push((
+        "blk.1.ffn_down.weight".into(),
+        vec![inter as u64, d as u64],
+        GGML_TYPE_PTQ1_0,
+        synth_ptq1_bytes(inter, d, 0.03, &mut seed),
+    ));
+
+    let mut header = Vec::new();
+    header.extend_from_slice(b"GGUF");
+    header.extend_from_slice(&3u32.to_le_bytes());
+    header.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    header.extend_from_slice(&kv_count.to_le_bytes());
+    header.extend_from_slice(&kv);
+
+    let mut data = Vec::new();
+    for (name, dims, ty, bytes) in &tensors {
+        put_gguf_string(&mut header, name);
+        header.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for &dim in dims {
+            header.extend_from_slice(&dim.to_le_bytes());
+        }
+        header.extend_from_slice(&ty.to_le_bytes());
+        header.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        data.extend_from_slice(bytes);
+        while data.len() % 32 != 0 {
+            data.push(0);
+        }
+    }
+    while header.len() % 32 != 0 {
+        header.push(0);
+    }
+    header.extend_from_slice(&data);
+    std::fs::write(path, header).unwrap();
+}
+
+#[test]
+fn bonsai_infer_cli_matches_bonsai_reference_and_rejects_unpinned_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let gguf = dir.path().join("bonsai_2l.gguf");
+    write_synthetic_bonsai_gguf(&gguf);
+    let gguf_s = gguf.to_str().unwrap();
+
+    // 1. Streaming GGUF v3 import produces per-column .ptq1 tiles + import.json manifest.
+    let imported = dir.path().join("imported");
+    let imp_out = ok(&[
+        "import-gguf",
+        "--gguf",
+        gguf_s,
+        "--out-dir",
+        imported.to_str().unwrap(),
+    ]);
+    assert!(imp_out.contains("import-gguf OK"), "{imp_out}");
+    let manifest = ImportManifest::load(&imported).unwrap();
+    assert_eq!(manifest.matrices.len(), 13, "1 GDN (6) + 1 GQA (7) = 13 PTQ1_0 matrices");
+
+    // 2. Default bonsai-infer without --worker/--worker-pubkey or --in-process-dev MUST fail closed.
+    let err = fails(&["bonsai-infer", "--gguf", gguf_s]);
+    assert!(err.contains("requires --worker"), "{err}");
+
+    // 3. bonsai-infer (--in-process-dev --verify-fp32) matches bonsai-reference token-for-token.
+    let reference = ok(&[
+        "bonsai-reference",
+        "--gguf",
+        gguf_s,
+        "--tokens",
+        "1,2,3,4",
+        "--max-new",
+        "3",
+    ]);
+    let confidential = ok(&[
+        "bonsai-infer",
+        "--gguf",
+        gguf_s,
+        "--in-process-dev",
+        "--tokens",
+        "1,2,3,4",
+        "--max-new",
+        "3",
+        "--verify-fp32",
+    ]);
+    assert!(confidential.contains("bonsai-infer OK"), "{confidential}");
+    assert!(confidential.contains("exact_top1_parity=true"), "{confidential}");
+    assert_eq!(
+        line(&confidential, "generated_tokens="),
+        line(&reference, "generated_tokens="),
+        "confidential StreamReinsPIRe Bonsai CLI must match FP32 reference token-for-token"
+    );
+}
+
+#[test]
+#[ignore = "needs DREGG_BONSAI_GGUF=<path to Ternary-Bonsai-2.5 PTQ1_0 GGUF>"]
+fn confidential_bonsai_gguf_equals_reference_token_for_token() {
+    let gguf = PathBuf::from(std::env::var("DREGG_BONSAI_GGUF").expect("DREGG_BONSAI_GGUF"));
+    let max_new = std::env::var("DREGG_BONSAI_MAX_NEW").unwrap_or_else(|_| "4".to_string());
+    let gguf_s = gguf.to_str().unwrap();
+
+    let reference = ok(&["bonsai-reference", "--gguf", gguf_s, "--max-new", &max_new]);
+    let confidential = ok(&[
+        "bonsai-infer",
+        "--gguf",
+        gguf_s,
+        "--in-process-dev",
+        "--max-new",
+        &max_new,
+        "--verify-fp32",
+    ]);
+    assert!(confidential.contains("exact_top1_parity=true"), "{confidential}");
+    assert_eq!(
+        line(&confidential, "generated_tokens="),
+        line(&reference, "generated_tokens=")
+    );
 }
