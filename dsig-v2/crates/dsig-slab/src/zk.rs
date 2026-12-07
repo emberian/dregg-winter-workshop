@@ -29,6 +29,10 @@
 //!   with all coprocessor mask queries in ONE single `ZkTraceBitPcs` opening.
 
 use dsig_binfield::poly::{StreamingEq, eq_at_index, eq_eval, eq_table, fold};
+use dsig_binfield::zk_basefold::{
+    self, ZkBaseFoldCommitment, ZkBaseFoldError, ZkBaseFoldProof, ZkBaseFoldTraceParams,
+    ZkBaseFoldTraceState, ZkDigest,
+};
 use dsig_binfield::zk_bitpcs::{self, LANE_VARS};
 use dsig_binfield::zk_ligero::{
     self, BinZkProfile, LigeroRoot, TraceLinearQuery, ZkLigeroCommitment, ZkLigeroError, ZkTraceCommitment,
@@ -46,10 +50,21 @@ use dsig_field::rng::XofRng;
 use crate::layout::Layout;
 
 const LABEL_STATEMENT: &[u8] = b"dsig-spine/zk/statement";
+const LABEL_PCS_MODE_COSET_BASEFOLD: &[u8] = b"dsig-spine/zk/pcs/coset-basefold/v1";
 const LABEL_ROOTS: &[u8] = b"dsig-spine/zk/roots";
 const LABEL_RUN: &[u8] = b"dsig-spine/zk/coprocessor";
 const LABEL_BATCH: &[u8] = b"dsig-spine/zk/batch";
 const LABEL_MU: &[u8] = b"dsig-spine/zk/mu";
+
+/// Polynomial commitment scheme backend for [`ZkSlabProver`] / [`ZkSlabVerifier`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ZkPcsMode {
+    /// 1-level `ZK-Ligero(GF2^64)` with Frigo–shelat trace bit-packing (`ZKO2`).
+    #[default]
+    Ligero,
+    /// Disjoint-Coset Interleaved Zero-Knowledge BaseFold (`ZKB1`, polylogarithmic verifier).
+    CosetBaseFold,
+}
 
 /// Number of uniform `u64` words (2,048 bits) placed at the start of the `b = 1` blinding half
 /// (capped at `layout.words()` when `bit_vars < 11`).
@@ -150,6 +165,8 @@ pub enum ZkSlabError<E> {
     Commitment,
     /// The opening's security profile does not match the verifier's required profile.
     ProfileMismatch,
+    /// The opening's PCS backend mode does not match the prover/verifier's configured [`ZkPcsMode`].
+    PcsModeMismatch,
     /// Two segment-blinded claims read the same blinding region.
     BlindingReused,
     /// A claim's blinding condition fails at its point.
@@ -160,6 +177,7 @@ pub enum ZkSlabError<E> {
     Bit(zk_bitpcs::ZkBitError),
     Pcs(dsig_binfield::BinPcsError),
     Ligero(ZkLigeroError),
+    BaseFold(ZkBaseFoldError),
     Coprocessor(E),
 }
 
@@ -751,6 +769,152 @@ impl ZkOpening {
     }
 }
 
+/// The proof's unified zero-knowledge opening backed by Disjoint-Coset Interleaved ZK BaseFold (`ZKB1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZkCosetBaseFoldOpening {
+    pub profile: BinZkProfile,
+    pub commitment: ZkBaseFoldCommitment,
+    pub batch: BatchSumcheckProof,
+    /// `mu_blind = m~(rho) ^ p_otp` (one-time-pad blinded evaluation at `rho`).
+    pub mu_blind: BinExt,
+    pub basefold: ZkBaseFoldProof,
+}
+
+impl ZkCosetBaseFoldOpening {
+    const WIRE_TAG: &'static [u8; 4] = b"ZKB1";
+
+    #[inline]
+    pub fn profile(&self) -> BinZkProfile {
+        self.profile
+    }
+
+    #[inline]
+    pub fn commitment_root(&self) -> &[u8] {
+        self.commitment.root.as_bytes()
+    }
+
+    pub fn byte_len(&self) -> usize {
+        Self::WIRE_TAG.len()
+            + 1
+            + self.commitment.root.as_bytes().len()
+            + self.batch.byte_len()
+            + BIN_EXT_BYTES
+            + self.basefold.byte_len()
+    }
+
+    /// Canonical bounded little-endian encoding of a `CosetZkBaseFold` slab opening (`ZKB1`).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.byte_len());
+        out.extend_from_slice(Self::WIRE_TAG);
+        out.push(self.profile.id());
+        out.extend_from_slice(self.commitment.root.as_bytes());
+        out.extend_from_slice(&self.batch.mask_sum.to_bytes());
+        out.extend_from_slice(&(self.batch.rounds.len() as u32).to_le_bytes());
+        for &[c0, c2] in &self.batch.rounds {
+            out.extend_from_slice(&c0.to_bytes());
+            out.extend_from_slice(&c2.to_bytes());
+        }
+        out.extend_from_slice(&self.mu_blind.to_bytes());
+        out.extend_from_slice(&self.basefold.to_bytes());
+        debug_assert_eq!(out.len(), self.byte_len());
+        out
+    }
+
+    /// Decode one `CosetZkBaseFold` slab opening (`ZKB1`), checking every length prefix against
+    /// remaining wire bytes before allocating.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        fn take<'a>(inp: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+            let (head, tail) = inp.split_at_checked(n)?;
+            *inp = tail;
+            Some(head)
+        }
+        fn take_ext(inp: &mut &[u8]) -> Option<BinExt> {
+            Some(BinExt::from_bytes(take(inp, BIN_EXT_BYTES)?.try_into().ok()?))
+        }
+
+        let mut input = bytes.strip_prefix(Self::WIRE_TAG.as_slice())?;
+        let profile = BinZkProfile::from_id(take(&mut input, 1)?[0])?;
+        let root = match profile {
+            BinZkProfile::Everyday80 => ZkDigest::D32(take(&mut input, DIGEST32_BYTES)?.try_into().ok()?),
+            BinZkProfile::Standard128 => ZkDigest::D50(take(&mut input, DIGEST_BYTES)?.try_into().ok()?),
+        };
+        let commitment = ZkBaseFoldCommitment { profile, root };
+        let mask_sum = take_ext(&mut input)?;
+        let n_rounds = u32::from_le_bytes(take(&mut input, 4)?.try_into().ok()?) as usize;
+        if n_rounds > 64 || n_rounds > input.len() / (2 * BIN_EXT_BYTES) {
+            return None;
+        }
+        let mut rounds = Vec::with_capacity(n_rounds);
+        for _ in 0..n_rounds {
+            rounds.push([take_ext(&mut input)?, take_ext(&mut input)?]);
+        }
+        let mu_blind = take_ext(&mut input)?;
+        let basefold = ZkBaseFoldProof::from_bytes(input)?;
+        if basefold.profile != profile {
+            return None;
+        }
+        Some(Self { profile, commitment, batch: BatchSumcheckProof { mask_sum, rounds }, mu_blind, basefold })
+    }
+}
+
+/// Unified zero-knowledge slab opening across both [`ZkPcsMode::Ligero`] (`ZKO2`) and
+/// [`ZkPcsMode::CosetBaseFold`] (`ZKB1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ZkSlabOpening {
+    Ligero(ZkOpening),
+    CosetBaseFold(ZkCosetBaseFoldOpening),
+}
+
+impl ZkSlabOpening {
+    #[inline]
+    pub const fn mode(&self) -> ZkPcsMode {
+        match self {
+            Self::Ligero(_) => ZkPcsMode::Ligero,
+            Self::CosetBaseFold(_) => ZkPcsMode::CosetBaseFold,
+        }
+    }
+
+    #[inline]
+    pub fn profile(&self) -> BinZkProfile {
+        match self {
+            Self::Ligero(o) => o.profile(),
+            Self::CosetBaseFold(o) => o.profile(),
+        }
+    }
+
+    #[inline]
+    pub fn commitment_root(&self) -> &[u8] {
+        match self {
+            Self::Ligero(o) => o.commitment_root(),
+            Self::CosetBaseFold(o) => o.commitment_root(),
+        }
+    }
+
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Self::Ligero(o) => o.byte_len(),
+            Self::CosetBaseFold(o) => o.byte_len(),
+        }
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        match self {
+            Self::Ligero(o) => o.to_bytes(),
+            Self::CosetBaseFold(o) => o.to_bytes(),
+        }
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.starts_with(ZkOpening::WIRE_TAG.as_slice()) {
+            ZkOpening::from_bytes(bytes).map(Self::Ligero)
+        } else if bytes.starts_with(ZkCosetBaseFoldOpening::WIRE_TAG.as_slice()) {
+            ZkCosetBaseFoldOpening::from_bytes(bytes).map(Self::CosetBaseFold)
+        } else {
+            None
+        }
+    }
+}
+
 /// Total number of `BinExt` mask slots required by all coprocessors plus the batching sumcheck.
 fn total_mask_slots(shapes: &[Vec<Vec<usize>>], table_vars: usize) -> usize {
     let cop_slots: usize = shapes.iter().flatten().flatten().map(|d| d + 1).sum();
@@ -761,12 +925,43 @@ fn ext(rng: &mut XofRng) -> BinExt {
     BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())))
 }
 
+enum ZkSlabPcsState {
+    Ligero(ZkTraceState),
+    CosetBaseFold(ZkBaseFoldTraceState),
+}
+
+impl ZkSlabPcsState {
+    #[inline]
+    const fn mode(&self) -> ZkPcsMode {
+        match self {
+            Self::Ligero(_) => ZkPcsMode::Ligero,
+            Self::CosetBaseFold(_) => ZkPcsMode::CosetBaseFold,
+        }
+    }
+
+    #[inline]
+    fn commitment_root(&self) -> Vec<u8> {
+        match self {
+            Self::Ligero(s) => s.commitment().root_bytes().to_vec(),
+            Self::CosetBaseFold(s) => s.commitment().root.as_bytes().to_vec(),
+        }
+    }
+
+    #[inline]
+    fn p_otp(&self) -> BinExt {
+        match self {
+            Self::Ligero(s) => s.p_otp(),
+            Self::CosetBaseFold(s) => s.p_otp(),
+        }
+    }
+}
+
 pub struct ZkSlabProver {
     profile: BinZkProfile,
     layout: Layout,
     data_words: Vec<u64>,
     blind_prefix: Vec<u64>,
-    trace_state: ZkTraceState,
+    pcs_state: ZkSlabPcsState,
     bank: MaskBank,
     masks: Vec<Vec<(Char2Mask, MaskLayout)>>,
     batch_mask: (Char2Mask, MaskLayout),
@@ -776,14 +971,21 @@ pub struct ZkSlabProver {
 }
 
 impl ZkSlabProver {
+    /// Configured polynomial commitment scheme backend ([`ZkPcsMode::Ligero`] or
+    /// [`ZkPcsMode::CosetBaseFold`]).
+    #[inline]
+    pub const fn pcs_mode(&self) -> ZkPcsMode {
+        self.pcs_state.mode()
+    }
+
     /// The Merkle commitment root bytes (`32 B` for `Everyday80`, `50 B` for `Standard128`),
     /// bound before the first challenge and suitable as an external commitment for cross-engine linking.
     #[inline]
     pub fn commitment_root(&self) -> Vec<u8> {
-        self.trace_state.commitment().root_bytes().to_vec()
+        self.pcs_state.commitment_root()
     }
 
-    /// Commit with the default [`BinZkProfile::Everyday80`] profile.
+    /// Commit with the default [`BinZkProfile::Everyday80`] profile under [`ZkPcsMode::Ligero`].
     pub fn commit(
         layout: Layout,
         data: &[u64],
@@ -805,6 +1007,36 @@ impl ZkSlabProver {
         shapes: &[Vec<Vec<usize>>],
         statement: &[u8],
         profile: BinZkProfile,
+        rng: &mut XofRng,
+        t: &mut BinTranscript,
+    ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
+        Self::commit_with_mode(layout, data, shapes, statement, profile, ZkPcsMode::Ligero, rng, t)
+    }
+
+    /// Commit under the polylogarithmic Disjoint-Coset Interleaved ZK BaseFold PCS backend
+    /// ([`ZkPcsMode::CosetBaseFold`]).
+    pub fn commit_coset_basefold(
+        layout: Layout,
+        data: &[u64],
+        shapes: &[Vec<Vec<usize>>],
+        statement: &[u8],
+        profile: BinZkProfile,
+        rng: &mut XofRng,
+        t: &mut BinTranscript,
+    ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
+        Self::commit_with_mode(layout, data, shapes, statement, profile, ZkPcsMode::CosetBaseFold, rng, t)
+    }
+
+    /// Commit under an explicit `(profile, mode)` PCS backend ([`ZkPcsMode::Ligero`] or
+    /// [`ZkPcsMode::CosetBaseFold`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_with_mode(
+        layout: Layout,
+        data: &[u64],
+        shapes: &[Vec<Vec<usize>>],
+        statement: &[u8],
+        profile: BinZkProfile,
+        mode: ZkPcsMode,
         rng: &mut XofRng,
         t: &mut BinTranscript,
     ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
@@ -833,22 +1065,39 @@ impl ZkSlabProver {
         let bl = bank.push_mask(&bm);
         debug_assert_eq!(bank.values.len(), total_mask_slots(shapes, n));
 
-        let params = ZkTraceParams::new(bit_vars, blind_words, bank.values.len(), profile)
-            .map_err(ZkSlabError::Ligero)?;
-        let (commitment, trace_state) =
-            zk_ligero::commit_trace(&params, data, &blind_prefix, &bank.values, rng).map_err(ZkSlabError::Ligero)?;
+        let (pcs_state, root_bytes) = match mode {
+            ZkPcsMode::Ligero => {
+                let params = ZkTraceParams::new(bit_vars, blind_words, bank.values.len(), profile)
+                    .map_err(ZkSlabError::Ligero)?;
+                let (commitment, trace_state) =
+                    zk_ligero::commit_trace(&params, data, &blind_prefix, &bank.values, rng)
+                        .map_err(ZkSlabError::Ligero)?;
+                (ZkSlabPcsState::Ligero(trace_state), commitment.root_bytes().to_vec())
+            }
+            ZkPcsMode::CosetBaseFold => {
+                let params = ZkBaseFoldTraceParams::new(bit_vars, blind_words, bank.values.len(), profile)
+                    .map_err(ZkSlabError::BaseFold)?;
+                let (commitment, bf_state) =
+                    zk_basefold::commit_zk_basefold_trace(&params, data, &blind_prefix, &bank.values, rng)
+                        .map_err(ZkSlabError::BaseFold)?;
+                (ZkSlabPcsState::CosetBaseFold(bf_state), commitment.root.as_bytes().to_vec())
+            }
+        };
 
+        if mode == ZkPcsMode::CosetBaseFold {
+            t.absorb(LABEL_STATEMENT, LABEL_PCS_MODE_COSET_BASEFOLD);
+        }
         t.absorb(LABEL_STATEMENT, statement);
         t.absorb(LABEL_STATEMENT, &layout.descriptor());
         t.absorb(LABEL_STATEMENT, &[profile.id()]);
-        t.absorb(LABEL_ROOTS, commitment.root_bytes());
+        t.absorb(LABEL_ROOTS, &root_bytes);
 
         Ok(Self {
             profile,
             layout,
             data_words: data.to_vec(),
             blind_prefix,
-            trace_state,
+            pcs_state,
             bank,
             masks,
             batch_mask: (bm, bl),
@@ -880,8 +1129,8 @@ impl ZkSlabProver {
     }
 
     /// Batch every claim to one point and open the unified bit-table + mask-bank commitment in ONE
-    /// `ZkTraceBitPcs` opening.
-    pub fn open(self, t: &mut BinTranscript) -> Result<ZkOpening, ZkSlabError<core::convert::Infallible>> {
+    /// opening matching this prover's [`ZkPcsMode`].
+    pub fn open_slab(self, t: &mut BinTranscript) -> Result<ZkSlabOpening, ZkSlabError<core::convert::Infallible>> {
         if self.next != self.masks.len() || self.claims.is_empty() {
             return Err(ZkSlabError::Masks);
         }
@@ -895,7 +1144,7 @@ impl ZkSlabProver {
             unreachable!("batch sumcheck runs at least one round");
         };
         let mu = m_final[0];
-        let p_otp = self.trace_state.p_otp();
+        let p_otp = self.pcs_state.p_otp();
         let mu_blind = mu ^ p_otp;
         t.absorb_ext(LABEL_MU, &[mu_blind]);
 
@@ -930,18 +1179,83 @@ impl ZkSlabProver {
         );
         extra.push(batch_q);
 
-        let commitment = self.trace_state.commitment();
-        let trace = zk_ligero::open_trace(self.trace_state, &rho, mu_blind, &extra, t)
-            .map_err(ZkSlabError::Ligero)?;
-        Ok(ZkOpening { profile: self.profile, commitment, batch, mu_blind, trace })
+        match self.pcs_state {
+            ZkSlabPcsState::Ligero(trace_state) => {
+                let commitment = trace_state.commitment();
+                let trace = zk_ligero::open_trace(trace_state, &rho, mu_blind, &extra, t)
+                    .map_err(ZkSlabError::Ligero)?;
+                Ok(ZkSlabOpening::Ligero(ZkOpening {
+                    profile: self.profile,
+                    commitment,
+                    batch,
+                    mu_blind,
+                    trace,
+                }))
+            }
+            ZkSlabPcsState::CosetBaseFold(bf_state) => {
+                let commitment = bf_state.commitment();
+                let basefold = zk_basefold::open_zk_basefold_trace(bf_state, &rho, mu_blind, &extra, t)
+                    .map_err(ZkSlabError::BaseFold)?;
+                Ok(ZkSlabOpening::CosetBaseFold(ZkCosetBaseFoldOpening {
+                    profile: self.profile,
+                    commitment,
+                    batch,
+                    mu_blind,
+                    basefold,
+                }))
+            }
+        }
+    }
+
+    /// Batch every claim to one point and open the unified bit-table + mask-bank commitment in ONE
+    /// `ZkTraceBitPcs` (`ZK-Ligero`) opening.
+    pub fn open(self, t: &mut BinTranscript) -> Result<ZkOpening, ZkSlabError<core::convert::Infallible>> {
+        if self.pcs_mode() != ZkPcsMode::Ligero {
+            return Err(ZkSlabError::PcsModeMismatch);
+        }
+        match self.open_slab(t)? {
+            ZkSlabOpening::Ligero(o) => Ok(o),
+            ZkSlabOpening::CosetBaseFold(_) => unreachable!("checked Ligero mode above"),
+        }
+    }
+
+    /// Batch every claim to one point and open the unified bit-table + mask-bank commitment in ONE
+    /// polylogarithmic Disjoint-Coset Interleaved ZK BaseFold opening.
+    pub fn open_coset_basefold(
+        self,
+        t: &mut BinTranscript,
+    ) -> Result<ZkCosetBaseFoldOpening, ZkSlabError<core::convert::Infallible>> {
+        if self.pcs_mode() != ZkPcsMode::CosetBaseFold {
+            return Err(ZkSlabError::PcsModeMismatch);
+        }
+        match self.open_slab(t)? {
+            ZkSlabOpening::CosetBaseFold(o) => Ok(o),
+            ZkSlabOpening::Ligero(_) => unreachable!("checked CosetBaseFold mode above"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ZkSlabCommitment {
+    Ligero(ZkTraceCommitment),
+    CosetBaseFold(ZkBaseFoldCommitment),
+}
+
+impl ZkSlabCommitment {
+    #[inline]
+    const fn mode(&self) -> ZkPcsMode {
+        match self {
+            Self::Ligero(_) => ZkPcsMode::Ligero,
+            Self::CosetBaseFold(_) => ZkPcsMode::CosetBaseFold,
+        }
     }
 }
 
 pub struct ZkSlabVerifier {
     profile: BinZkProfile,
     layout: Layout,
-    /// The unified commitment bound before the first challenge; `finish` accepts only this.
-    commitment: ZkTraceCommitment,
+    /// The unified commitment bound before the first challenge; `finish*` accepts only this.
+    commitment: ZkSlabCommitment,
     shapes: Vec<Vec<Vec<usize>>>,
     num_masks: usize,
     bank_layouts: Vec<Vec<MaskLayout>>,
@@ -952,7 +1266,15 @@ pub struct ZkSlabVerifier {
 }
 
 impl ZkSlabVerifier {
-    /// Create a verifier enforcing the default [`BinZkProfile::Everyday80`] profile.
+    /// Configured polynomial commitment scheme backend ([`ZkPcsMode::Ligero`] or
+    /// [`ZkPcsMode::CosetBaseFold`]).
+    #[inline]
+    pub const fn pcs_mode(&self) -> ZkPcsMode {
+        self.commitment.mode()
+    }
+
+    /// Create a verifier enforcing the default [`BinZkProfile::Everyday80`] profile under
+    /// [`ZkPcsMode::Ligero`].
     pub fn new(
         layout: Layout,
         shapes: &[Vec<Vec<usize>>],
@@ -963,22 +1285,15 @@ impl ZkSlabVerifier {
         Self::new_with_profile(layout, shapes, opening, statement, BinZkProfile::Everyday80, t)
     }
 
-    /// Create a verifier enforcing `profile` (rejecting any opening with a mismatched or downgraded
-    /// profile before absorbing the commitment).
-    pub fn new_with_profile(
+    fn init_with_bound_commitment(
         layout: Layout,
         shapes: &[Vec<Vec<usize>>],
-        opening: &ZkOpening,
+        commitment: ZkSlabCommitment,
+        root_bytes: &[u8],
         statement: &[u8],
         profile: BinZkProfile,
         t: &mut BinTranscript,
-    ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
-        if opening.profile != profile
-            || opening.commitment.profile() != profile
-            || opening.commitment.0.root.profile() != profile
-        {
-            return Err(ZkSlabError::ProfileMismatch);
-        }
+    ) -> Self {
         let n = layout.bit_vars() + 1;
         let mut slot = 0usize;
         let bank_layouts: Vec<Vec<MaskLayout>> = shapes
@@ -994,14 +1309,17 @@ impl ZkSlabVerifier {
             })
             .collect();
         let (batch_layout, num_masks) = MaskLayout::at(slot, &vec![2; n]);
+        if commitment.mode() == ZkPcsMode::CosetBaseFold {
+            t.absorb(LABEL_STATEMENT, LABEL_PCS_MODE_COSET_BASEFOLD);
+        }
         t.absorb(LABEL_STATEMENT, statement);
         t.absorb(LABEL_STATEMENT, &layout.descriptor());
         t.absorb(LABEL_STATEMENT, &[profile.id()]);
-        t.absorb(LABEL_ROOTS, opening.commitment.root_bytes());
-        Ok(Self {
+        t.absorb(LABEL_ROOTS, root_bytes);
+        Self {
             profile,
             layout,
-            commitment: opening.commitment,
+            commitment,
             shapes: shapes.to_vec(),
             num_masks,
             bank_layouts,
@@ -1009,7 +1327,83 @@ impl ZkSlabVerifier {
             next: 0,
             claims: Vec::new(),
             queries: Vec::new(),
-        })
+        }
+    }
+
+    /// Create a verifier enforcing `profile` under [`ZkPcsMode::Ligero`] (rejecting any opening
+    /// with a mismatched or downgraded profile before absorbing the commitment).
+    pub fn new_with_profile(
+        layout: Layout,
+        shapes: &[Vec<Vec<usize>>],
+        opening: &ZkOpening,
+        statement: &[u8],
+        profile: BinZkProfile,
+        t: &mut BinTranscript,
+    ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
+        if opening.profile != profile
+            || opening.commitment.profile() != profile
+            || opening.commitment.0.root.profile() != profile
+        {
+            return Err(ZkSlabError::ProfileMismatch);
+        }
+        Ok(Self::init_with_bound_commitment(
+            layout,
+            shapes,
+            ZkSlabCommitment::Ligero(opening.commitment),
+            opening.commitment.root_bytes(),
+            statement,
+            profile,
+            t,
+        ))
+    }
+
+    /// Create a verifier enforcing `profile` under the polylogarithmic Disjoint-Coset Interleaved
+    /// ZK BaseFold backend ([`ZkPcsMode::CosetBaseFold`]).
+    pub fn new_coset_basefold(
+        layout: Layout,
+        shapes: &[Vec<Vec<usize>>],
+        opening: &ZkCosetBaseFoldOpening,
+        statement: &[u8],
+        profile: BinZkProfile,
+        t: &mut BinTranscript,
+    ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
+        if opening.profile != profile
+            || opening.commitment.profile != profile
+            || opening.commitment.root.profile() != profile
+            || opening.basefold.profile != profile
+        {
+            return Err(ZkSlabError::ProfileMismatch);
+        }
+        Ok(Self::init_with_bound_commitment(
+            layout,
+            shapes,
+            ZkSlabCommitment::CosetBaseFold(opening.commitment),
+            opening.commitment.root.as_bytes(),
+            statement,
+            profile,
+            t,
+        ))
+    }
+
+    /// Create a verifier enforcing both `profile` and `mode` against a unified [`ZkSlabOpening`].
+    pub fn new_with_mode(
+        layout: Layout,
+        shapes: &[Vec<Vec<usize>>],
+        opening: &ZkSlabOpening,
+        statement: &[u8],
+        profile: BinZkProfile,
+        mode: ZkPcsMode,
+        t: &mut BinTranscript,
+    ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
+        match (mode, opening) {
+            (ZkPcsMode::Ligero, ZkSlabOpening::Ligero(o)) => {
+                Self::new_with_profile(layout, shapes, o, statement, profile, t)
+            }
+            (ZkPcsMode::CosetBaseFold, ZkSlabOpening::CosetBaseFold(o)) => {
+                Self::new_coset_basefold(layout, shapes, o, statement, profile, t)
+            }
+            _ => Err(ZkSlabError::PcsModeMismatch),
+        }
     }
 
     pub fn run<C: ZkCoVerifier>(&mut self, c: &C, proof: &C::Proof, t: &mut BinTranscript) -> Result<(), ZkSlabError<C::Error>> {
@@ -1030,18 +1424,14 @@ impl ZkSlabVerifier {
         Ok(())
     }
 
-    /// Check the batching sumcheck and the single unified `ZkTraceBitPcs` opening. Nothing a
-    /// coprocessor accepted is established before this returns `Ok`.
-    pub fn finish(self, opening: &ZkOpening, t: &mut BinTranscript) -> Result<(), ZkSlabError<core::convert::Infallible>> {
+    fn prepare_finish(
+        &self,
+        batch: &BatchSumcheckProof,
+        mu_blind: BinExt,
+        t: &mut BinTranscript,
+    ) -> Result<(usize, usize, Vec<BinExt>, Vec<TraceLinearQuery>), ZkSlabError<core::convert::Infallible>> {
         if self.next != self.shapes.len() || self.claims.is_empty() {
             return Err(ZkSlabError::Masks);
-        }
-        if opening.profile != self.profile || opening.commitment.profile() != self.profile {
-            return Err(ZkSlabError::ProfileMismatch);
-        }
-        // The commitment must be the exact one bound before the first challenge.
-        if opening.commitment != self.commitment {
-            return Err(ZkSlabError::Commitment);
         }
         let bit_vars = self.layout.bit_vars();
         let n = bit_vars + 1;
@@ -1050,8 +1440,8 @@ impl ZkSlabVerifier {
         let eta = t.challenge_ext();
         let h = batch_value(&self.claims, eta);
         let (rho, rho_batch, sc_final) =
-            verify_batch_sumcheck(h, &opening.batch, n, LABEL_BATCH, t).ok_or(ZkSlabError::Batch)?;
-        t.absorb_ext(LABEL_MU, &[opening.mu_blind]);
+            verify_batch_sumcheck(h, batch, n, LABEL_BATCH, t).ok_or(ZkSlabError::Batch)?;
+        t.absorb_ext(LABEL_MU, &[mu_blind]);
 
         let table_points: Vec<&[BinExt]> =
             self.claims.iter().filter(|c| c.blind == Blinding::Table).map(|c| c.point.as_slice()).collect();
@@ -1078,13 +1468,79 @@ impl ZkSlabVerifier {
             rho_batch,
             w_rho,
             sc_final,
-            opening.mu_blind,
+            mu_blind,
         ));
+        Ok((bit_vars, blind_words, rho, extra))
+    }
 
+    /// Check the batching sumcheck and the single unified `ZkTraceBitPcs` (`ZK-Ligero`) opening.
+    /// Nothing a coprocessor accepted is established before this returns `Ok`.
+    pub fn finish(self, opening: &ZkOpening, t: &mut BinTranscript) -> Result<(), ZkSlabError<core::convert::Infallible>> {
+        let ZkSlabCommitment::Ligero(bound_commitment) = self.commitment else {
+            return Err(ZkSlabError::PcsModeMismatch);
+        };
+        if opening.profile != self.profile || opening.commitment.profile() != self.profile {
+            return Err(ZkSlabError::ProfileMismatch);
+        }
+        // The commitment must be the exact one bound before the first challenge.
+        if opening.commitment != bound_commitment {
+            return Err(ZkSlabError::Commitment);
+        }
+        let (bit_vars, blind_words, rho, extra) = self.prepare_finish(&opening.batch, opening.mu_blind, t)?;
         let params = ZkTraceParams::new(bit_vars, blind_words, self.num_masks, self.profile)
             .map_err(ZkSlabError::Ligero)?;
         zk_ligero::verify_trace(&params, &opening.commitment, &rho, opening.mu_blind, &extra, &opening.trace, t)
             .map_err(ZkSlabError::Ligero)
+    }
+
+    /// Check the batching sumcheck and the single unified polylogarithmic Disjoint-Coset
+    /// Interleaved ZK BaseFold opening. Nothing a coprocessor accepted is established before this
+    /// returns `Ok`.
+    pub fn finish_coset_basefold(
+        self,
+        opening: &ZkCosetBaseFoldOpening,
+        t: &mut BinTranscript,
+    ) -> Result<(), ZkSlabError<core::convert::Infallible>> {
+        let ZkSlabCommitment::CosetBaseFold(bound_commitment) = self.commitment else {
+            return Err(ZkSlabError::PcsModeMismatch);
+        };
+        if opening.profile != self.profile
+            || opening.commitment.profile != self.profile
+            || opening.basefold.profile != self.profile
+        {
+            return Err(ZkSlabError::ProfileMismatch);
+        }
+        if opening.commitment != bound_commitment {
+            return Err(ZkSlabError::Commitment);
+        }
+        let (bit_vars, blind_words, rho, extra) = self.prepare_finish(&opening.batch, opening.mu_blind, t)?;
+        let params = ZkBaseFoldTraceParams::new(bit_vars, blind_words, self.num_masks, self.profile)
+            .map_err(ZkSlabError::BaseFold)?;
+        zk_basefold::verify_zk_basefold_trace(
+            &params,
+            &opening.commitment,
+            &rho,
+            opening.mu_blind,
+            &extra,
+            &opening.basefold,
+            t,
+        )
+        .map_err(ZkSlabError::BaseFold)
+    }
+
+    /// Finish verification against a unified [`ZkSlabOpening`], enforcing exact PCS mode parity.
+    pub fn finish_slab(
+        self,
+        opening: &ZkSlabOpening,
+        t: &mut BinTranscript,
+    ) -> Result<(), ZkSlabError<core::convert::Infallible>> {
+        match (self.commitment, opening) {
+            (ZkSlabCommitment::Ligero(_), ZkSlabOpening::Ligero(o)) => self.finish(o, t),
+            (ZkSlabCommitment::CosetBaseFold(_), ZkSlabOpening::CosetBaseFold(o)) => {
+                self.finish_coset_basefold(o, t)
+            }
+            _ => Err(ZkSlabError::PcsModeMismatch),
+        }
     }
 }
 
