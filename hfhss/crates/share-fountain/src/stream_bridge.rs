@@ -35,7 +35,13 @@ use crate::packed_pss::{
     m61_add, m61_from_i128, m61_from_i64, m61_mul, m61_sub, mod_dot, mod_from_i128, mod_inv, mod_mul, mod_neg,
     mod_pow, mod_sub, mod_to_signed, DecodeError, FountainRng, PssContext, M61, Q_STREAM,
 };
+use crate::simd_m61::{
+    m61_add_assign, m61_add_const_inplace, m61_mul_scalar_inplace, m61_mul_slice, m61_sub_slice, qstream_dot_simd,
+    qstream_mul_scalar_inplace, qstream_mul_slice,
+};
 use crate::trunc_m61::{FountainError, HighDegreeShare};
+use std::sync::Arc;
+use dark_pouw::stream_reinspire::ntt_q_simd::{self, NttQTables};
 use bonsai_model::config::BonsaiConfig;
 use bonsai_model::backend::ternary_matvec_mod_q;
 use bonsai_model::hadamard::{signed_fwht_ring, GROUP};
@@ -112,128 +118,88 @@ pub fn pow_qstream(mut base: u64, mut exp: u64) -> u64 {
     r
 }
 
+/// Multiplicative inverse in `F_{Q_STREAM}` (`a != 0`) via short addition chain for
+/// `Q_STREAM - 2 = 2^58 - 9 * 2^28 - 1 = (((2^26 - 1) * 16 + 6) * 2^28) + (2^28 - 1)`.
 #[inline]
 pub fn inv_qstream(a: u64) -> u64 {
     assert_ne!(a, 0, "inv_qstream(0)");
-    pow_qstream(a, Q_STREAM - 2)
+    let sq_n = |mut x: u64, n: usize| -> u64 {
+        for _ in 0..n {
+            x = mul_qstream(x, x);
+        }
+        x
+    };
+    let e2 = mul_qstream(mul_qstream(a, a), a); // 2^2 - 1
+    let e3 = mul_qstream(mul_qstream(e2, e2), a); // 2^3 - 1
+    let e6 = mul_qstream(sq_n(e3, 3), e3); // 2^6 - 1
+    let e7 = mul_qstream(mul_qstream(e6, e6), a); // 2^7 - 1
+    let e13 = mul_qstream(sq_n(e7, 6), e6); // 2^13 - 1
+    let e26 = mul_qstream(sq_n(e13, 13), e13); // 2^26 - 1
+    let e28 = mul_qstream(sq_n(e26, 2), e2); // 2^28 - 1
+    let t_hi = mul_qstream(sq_n(e26, 3), e2); // (2^26 - 1) * 8 + 3
+    let t_hi2 = mul_qstream(t_hi, t_hi); // (2^26 - 1) * 16 + 6
+    mul_qstream(sq_n(t_hi2, 28), e28) // 2^58 - 9 * 2^28 - 1 = Q_STREAM - 2
 }
 
 /// Fused Cooley-Tukey (DIF) / Gentleman-Sande (DIT) negacyclic NTT in `Z_{Q_STREAM}[X] / (X^n + 1)`
-/// exploiting `2^28 | (Q_STREAM - 1)`: zero bit-reversal passes, zero separate twist loops, twiddle hoisted per block.
+/// backed by runtime-dispatched AVX2/NEON 62-bit Shoup kernels from `dark_pouw::stream_reinspire::ntt_q_simd`.
+/// Cloning is `O(1)` (`Arc<NttQTables>`).
 #[derive(Clone, Debug)]
 pub struct ProthNtt {
     pub n: usize,
-    psi_br: Vec<u64>,
-    psi_inv_br: Vec<u64>,
-    n_inv: u64,
+    tables: Arc<NttQTables>,
 }
 
 impl ProthNtt {
     pub fn new(n: usize) -> Self {
         assert!(n.is_power_of_two() && (4..=4096).contains(&n), "ring degree {n} must be power of 2 in 4..=4096");
-        let exp = (Q_STREAM - 1) / (2 * n as u64);
-        let psi = (2u64..)
-            .map(|g| pow_qstream(g, exp))
-            .find(|&r| pow_qstream(r, n as u64) == Q_STREAM - 1)
-            .expect("primitive 2n-th root of unity mod Q_STREAM");
-        let psi_inv = inv_qstream(psi);
-        let mut psi_pow = vec![1u64; n];
-        let mut psi_inv_pow = vec![1u64; n];
-        for i in 1..n {
-            psi_pow[i] = mul_qstream(psi_pow[i - 1], psi);
-            psi_inv_pow[i] = mul_qstream(psi_inv_pow[i - 1], psi_inv);
-        }
-        let bits = n.trailing_zeros();
-        let mut psi_br = vec![1u64; n];
-        let mut psi_inv_br = vec![1u64; n];
-        for k in 0..n {
-            let br = k.reverse_bits() >> (usize::BITS - bits);
-            psi_br[k] = psi_pow[br];
-            psi_inv_br[k] = psi_inv_pow[br];
-        }
         Self {
             n,
-            psi_br,
-            psi_inv_br,
-            n_inv: inv_qstream(n as u64),
+            tables: NttQTables::for_degree(n),
         }
     }
 
     /// Forward fused negacyclic Cooley-Tukey NTT (natural order -> bit-reversed evaluation order).
     /// Note that Galois conjugation `tau_{-1}` maps `u_hat[i] -> u_hat[n - 1 - i]` identically in this order.
+    #[inline]
     pub fn fwd(&self, a: &mut [u64]) {
-        let n = self.n;
-        assert_eq!(a.len(), n);
-        let mut m = 1usize;
-        let mut len = n >> 1;
-        while len >= 1 {
-            let mut k = 0usize;
-            let mut start = 0usize;
-            while start < n {
-                let zeta = self.psi_br[m + k];
-                k += 1;
-                let (lo, hi) = a[start..start + (len << 1)].split_at_mut(len);
-                for j in 0..len {
-                    let u = lo[j];
-                    let v = mul_qstream(hi[j], zeta);
-                    lo[j] = add_qstream(u, v);
-                    hi[j] = sub_qstream(u, v);
-                }
-                start += len << 1;
-            }
-            m <<= 1;
-            len >>= 1;
-        }
+        assert_eq!(a.len(), self.n);
+        ntt_q_simd::forward_bitrev(a, &self.tables);
     }
 
     /// Inverse fused negacyclic Gentleman-Sande NTT (bit-reversed evaluation order -> natural coefficient order).
+    #[inline]
     pub fn inv(&self, a: &mut [u64]) {
-        let n = self.n;
-        assert_eq!(a.len(), n);
-        let mut m = n >> 1;
-        let mut len = 1usize;
-        while len < n {
-            let mut k = 0usize;
-            let mut start = 0usize;
-            while start < n {
-                let zeta_inv = self.psi_inv_br[m + k];
-                k += 1;
-                let (lo, hi) = a[start..start + (len << 1)].split_at_mut(len);
-                for j in 0..len {
-                    let u = lo[j];
-                    let v = hi[j];
-                    lo[j] = add_qstream(u, v);
-                    hi[j] = mul_qstream(sub_qstream(u, v), zeta_inv);
-                }
-                start += len << 1;
-            }
-            m >>= 1;
-            len <<= 1;
-        }
-        let n_inv = self.n_inv;
-        for x in a.iter_mut() {
-            *x = mul_qstream(*x, n_inv);
-        }
+        assert_eq!(a.len(), self.n);
+        ntt_q_simd::inverse_bitrev_scaled(a, &self.tables);
+    }
+
+    /// Negacyclic product `a * b mod (X^n + 1, Q_STREAM)` into `out` where both operands are in NTT domain.
+    #[inline]
+    pub fn mul_ntt_pair_into(&self, a_ntt: &[u64], b_ntt: &[u64], out: &mut [u64]) {
+        ntt_q_simd::pointwise_mul_q(a_ntt, b_ntt, out);
+        self.inv(out);
     }
 
     /// Negacyclic product `a * b mod (X^n + 1, Q_STREAM)` where both operands are already in NTT domain.
     pub fn mul_ntt_pair(&self, a_ntt: &[u64], b_ntt: &[u64]) -> Vec<u64> {
-        let mut prod: Vec<u64> = a_ntt.iter().zip(b_ntt).map(|(&x, &y)| mul_qstream(x, y)).collect();
-        self.inv(&mut prod);
+        let mut prod = vec![0u64; self.n];
+        self.mul_ntt_pair_into(a_ntt, b_ntt, &mut prod);
         prod
+    }
+
+    /// Zero-allocation fused RLWE decryption phase `a1 * u + a2 * tau_{-1}(u)` into `out` (`len = n`).
+    #[inline]
+    pub fn decrypt_phase_pair_into(&self, a1_ntt: &[u64], a2_ntt: &[u64], u_hat: &[u64], out: &mut [u64]) {
+        ntt_q_simd::pointwise_decrypt_phase_q(a1_ntt, a2_ntt, u_hat, out);
+        self.inv(out);
     }
 
     /// Fused RLWE decryption phase `a1 * u + a2 * tau_{-1}(u) mod (X^n + 1, Q_STREAM)` in ONE inverse NTT,
     /// using `u_hat` already in NTT domain (`tau_{-1}(u)_hat[i] == u_hat[n - 1 - i]`).
     pub fn decrypt_phase_pair(&self, a1_ntt: &[u64], a2_ntt: &[u64], u_hat: &[u64]) -> Vec<u64> {
-        let n = self.n;
-        let mut acc = vec![0u64; n];
-        for i in 0..n {
-            let p1 = mul_qstream(a1_ntt[i], u_hat[i]);
-            let p2 = mul_qstream(a2_ntt[i], u_hat[n - 1 - i]);
-            acc[i] = add_qstream(p1, p2);
-        }
-        self.inv(&mut acc);
+        let mut acc = vec![0u64; self.n];
+        self.decrypt_phase_pair_into(a1_ntt, a2_ntt, u_hat, &mut acc);
         acc
     }
 
@@ -241,11 +207,9 @@ impl ProthNtt {
     pub fn mul_with_ntt(&self, a_ntt: &[u64], b: &[u64]) -> Vec<u64> {
         let mut b_hat = b.to_vec();
         self.fwd(&mut b_hat);
-        for (x, &y) in b_hat.iter_mut().zip(a_ntt) {
-            *x = mul_qstream(*x, y);
-        }
-        self.inv(&mut b_hat);
-        b_hat
+        let mut out = vec![0u64; self.n];
+        self.mul_ntt_pair_into(&b_hat, a_ntt, &mut out);
+        out
     }
 
     /// Negacyclic product `a * b mod (X^n + 1, Q_STREAM)`.
@@ -255,17 +219,36 @@ impl ProthNtt {
         self.mul_with_ntt(&a_hat, b)
     }
 
+    /// Block-negacyclic `s * A` from pre-transformed `s_hat` into `out` (`len = k_dim`), reusing `prod_buf` (`len = n`).
+    pub(crate) fn mul_block_negacyclic_from_hat_into(
+        &self,
+        s_hat: &[u64],
+        a_blocks_ntt: &[Vec<u64>],
+        k_dim: usize,
+        prod_buf: &mut [u64],
+        out: &mut [u64],
+    ) {
+        debug_assert_eq!(prod_buf.len(), self.n);
+        debug_assert_eq!(out.len(), k_dim);
+        let mut off = 0usize;
+        for ap in a_blocks_ntt {
+            self.mul_ntt_pair_into(s_hat, ap, prod_buf);
+            let take = (k_dim - off).min(self.n);
+            out[off..off + take].copy_from_slice(&prod_buf[..take]);
+            off += take;
+            if off >= k_dim {
+                break;
+            }
+        }
+    }
+
     /// Block-negacyclic `s * A` for `a_blocks_ntt` (length `ceil(k_dim / n)`), truncated to `k_dim`.
     pub fn mul_block_negacyclic(&self, s: &[u64], a_blocks_ntt: &[Vec<u64>], k_dim: usize) -> Vec<u64> {
         let mut s_hat = s.to_vec();
         self.fwd(&mut s_hat);
-        let mut out = Vec::with_capacity(a_blocks_ntt.len() * self.n);
-        for ap in a_blocks_ntt {
-            let mut prod: Vec<u64> = s_hat.iter().zip(ap).map(|(&x, &y)| mul_qstream(x, y)).collect();
-            self.inv(&mut prod);
-            out.extend_from_slice(&prod);
-        }
-        out.truncate(k_dim);
+        let mut prod_buf = vec![0u64; self.n];
+        let mut out = vec![0u64; k_dim];
+        self.mul_block_negacyclic_from_hat_into(&s_hat, a_blocks_ntt, k_dim, &mut prod_buf, &mut out);
         out
     }
 }
@@ -288,60 +271,55 @@ pub fn apply_l_qstream(x: &[u64], signs: &[i8], gain: &[u64], block: usize) -> V
     assert_eq!(x.len(), signs.len());
     assert_eq!(x.len(), gain.len());
     assert_eq!(x.len() % block, 0);
-    let mut v: Vec<u64> = x
-        .iter()
-        .zip(gain)
-        .zip(signs)
-        .map(|((&xi, &gi), &si)| {
-            let p = mul_qstream(xi, gi);
-            if si < 0 { neg_qstream(p) } else { p }
-        })
-        .collect();
-    for chunk in v.chunks_exact_mut(block) {
-        let mut h = 1;
-        while h < block {
-            for base in (0..block).step_by(2 * h) {
-                for i in base..base + h {
-                    let (a, b) = (chunk[i], chunk[i + h]);
-                    chunk[i] = add_qstream(a, b);
-                    chunk[i + h] = sub_qstream(a, b);
-                }
-            }
-            h <<= 1;
+    let mut v = vec![0u64; x.len()];
+    if gain.iter().all(|&g| g == 1) {
+        v.copy_from_slice(x);
+    } else {
+        qstream_mul_slice(x, gain, &mut v);
+    }
+    for (val, &si) in v.iter_mut().zip(signs) {
+        if si < 0 {
+            *val = neg_qstream(*val);
+        }
+    }
+    if block >= 2 {
+        for chunk in v.chunks_exact_mut(block) {
+            ntt_q_simd::fwht_block_q(chunk);
         }
     }
     v
 }
 
+/// In-place `L^{-1}(v) = gain^{-1} * signs * (block^{-1} * H_block(v)) mod Q_STREAM` (zero alloc).
+fn apply_l_inv_qstream_inplace(v: &mut [u64], signs: &[i8], gain_inv: &[u64], gain_is_one: bool, block: usize) {
+    assert!(block.is_power_of_two() && block >= 1);
+    assert_eq!(v.len(), signs.len());
+    assert_eq!(v.len(), gain_inv.len());
+    assert_eq!(v.len() % block, 0);
+    if block >= 2 {
+        let blk_inv = inv_qstream(block as u64);
+        for chunk in v.chunks_exact_mut(block) {
+            ntt_q_simd::fwht_block_q(chunk);
+        }
+        qstream_mul_scalar_inplace(v, blk_inv);
+    }
+    for (val, &si) in v.iter_mut().zip(signs) {
+        if si < 0 {
+            *val = neg_qstream(*val);
+        }
+    }
+    if !gain_is_one {
+        let tmp = v.to_vec();
+        qstream_mul_slice(&tmp, gain_inv, v);
+    }
+}
+
 /// Exact inverse `L^{-1}(y) = gain^{-1} * signs * (block^{-1} * H_block(y)) mod Q_STREAM`.
 /// Supports `block == 1` (`H_1 = I`) as well as power-of-two `H_block`.
 pub fn apply_l_inv_qstream(y: &[u64], signs: &[i8], gain_inv: &[u64], block: usize) -> Vec<u64> {
-    assert!(block.is_power_of_two() && block >= 1);
-    assert_eq!(y.len(), signs.len());
-    assert_eq!(y.len(), gain_inv.len());
-    assert_eq!(y.len() % block, 0);
     let mut v = y.to_vec();
-    let blk_inv = inv_qstream(block as u64);
-    for chunk in v.chunks_exact_mut(block) {
-        let mut h = 1;
-        while h < block {
-            for base in (0..block).step_by(2 * h) {
-                for i in base..base + h {
-                    let (a, b) = (chunk[i], chunk[i + h]);
-                    chunk[i] = add_qstream(a, b);
-                    chunk[i + h] = sub_qstream(a, b);
-                }
-            }
-            h <<= 1;
-        }
-    }
-    for i in 0..v.len() {
-        let mut val = mul_qstream(v[i], blk_inv);
-        if signs[i] < 0 {
-            val = neg_qstream(val);
-        }
-        v[i] = mul_qstream(val, gain_inv[i]);
-    }
+    let gain_is_one = gain_inv.iter().all(|&g| g == 1);
+    apply_l_inv_qstream_inplace(&mut v, signs, gain_inv, gain_is_one, block);
     v
 }
 
@@ -438,6 +416,9 @@ pub struct RegimeBSessionMaterial {
     pub holder_u: Vec<Vec<u64>>,
     /// Ground-truth ternary RLWE secret `S mod Q_STREAM` (for test/audit reference).
     pub secret_s_mod_q: Vec<u64>,
+    /// Pre-transformed forward NTTs of `holder_u[i]` (reused across query & multi-block decrypt!).
+    holder_u_hat: Vec<Vec<u64>>,
+    gain_inv_is_one: bool,
 }
 
 /// Offline preprocessing for one Regime B Fused Algebraic Packed Query (`K / l` blocks).
@@ -499,12 +480,19 @@ impl RegimeBSessionMaterial {
             .map(|_| mod_from_i128((rng.next_u64() % 3) as i128 - 1, Q_STREAM))
             .collect();
         let mut holder_u = vec![vec![0u64; n_rlwe]; n_holders];
+        let mut coeffs_buf = Vec::with_capacity(ctx_q.t);
+        let mut sh_buf = vec![0u64; n_holders];
         for k in 0..n_rlwe {
-            let sh = ctx_q.share_replicated(secret_s_mod_q[k], rng);
+            ctx_q.share_replicated_into(secret_s_mod_q[k], rng, &mut coeffs_buf, &mut sh_buf);
             for i in 0..n_holders {
-                holder_u[i][k] = sh[i];
+                holder_u[i][k] = sh_buf[i];
             }
         }
+        let mut holder_u_hat = holder_u.clone();
+        for u_hat in &mut holder_u_hat {
+            ntt.fwd(u_hat);
+        }
+        let gain_inv_is_one = gain_inv.iter().all(|&g| g == 1);
 
         Self {
             ctx_q,
@@ -518,6 +506,8 @@ impl RegimeBSessionMaterial {
             a_blocks_ntt,
             holder_u,
             secret_s_mod_q,
+            holder_u_hat,
+            gain_inv_is_one,
         }
     }
 
@@ -552,7 +542,8 @@ impl RegimeBSessionMaterial {
 
         let n_holders = ctx_q.n;
         let n_rlwe = ntt.n;
-        let gain_inv: Vec<u64> = if gain.iter().all(|&g| g == 1) {
+        let gain_inv_is_one = gain.iter().all(|&g| g == 1);
+        let gain_inv: Vec<u64> = if gain_inv_is_one {
             vec![1u64; k_dim]
         } else {
             gain.iter().map(|&g| inv_qstream(g)).collect()
@@ -566,20 +557,30 @@ impl RegimeBSessionMaterial {
             secret_s_mod_q[0] = 1;
         }
         let mut holder_u = vec![vec![0u64; n_rlwe]; n_holders];
+        let mut coeffs_buf = Vec::with_capacity(ctx_q.t);
+        let mut sh_buf = vec![0u64; n_holders];
         for c in 0..n_rlwe {
-            let sh = ctx_q.share_replicated(secret_s_mod_q[c], rng);
+            ctx_q.share_replicated_into(secret_s_mod_q[c], rng, &mut coeffs_buf, &mut sh_buf);
             for i in 0..n_holders {
-                holder_u[i][c] = sh[i];
+                holder_u[i][c] = sh_buf[i];
             }
+        }
+        let mut holder_u_hat = holder_u.clone();
+        for u_hat in &mut holder_u_hat {
+            ntt.fwd(u_hat);
         }
 
         // Build matching Galois key KskUpload: b_l = -ksk_a[l] * S + e_l + z^l * tau_5(S) mod Q_STREAM.
+        // Forward-NTT `secret_s_mod_q` ONCE outside the `ell` loop!
         let s_t5 = tau_stream(5, &secret_s_mod_q);
+        let mut s_hat = secret_s_mod_q.clone();
+        ntt.fwd(&mut s_hat);
         let step_z = 1u64 << z_bits;
         let mut g_pow = 1u64;
+        let mut prod = vec![0u64; n_rlwe];
         let mut b_polys = Vec::with_capacity(ksk_a_ntt.len());
         for a_hat in ksk_a_ntt {
-            let prod = ntt.mul_with_ntt(a_hat, &secret_s_mod_q);
+            ntt.mul_ntt_pair_into(&s_hat, a_hat, &mut prod);
             let mut b_l = vec![0u64; n_rlwe];
             for c in 0..n_rlwe {
                 let e_c = mod_from_i128(rng.next_cbd(ksk_cbd_eta) as i128, Q_STREAM);
@@ -604,6 +605,8 @@ impl RegimeBSessionMaterial {
             a_blocks_ntt,
             holder_u,
             secret_s_mod_q,
+            holder_u_hat,
+            gain_inv_is_one,
         };
         (sess, KskUpload { b: b_polys })
     }
@@ -663,17 +666,29 @@ impl RegimeBSessionMaterial {
         assert_eq!(sh_x_2d.len(), blocks_k);
 
         let mut holder_msgs = vec![vec![0u64; blocks_k]; n];
+        let mut prod_buf = vec![0u64; self.ntt.n];
+        let mut neg_sa_buf = vec![0u64; self.k_dim];
         for i in 0..n {
-            let neg_sa_i: Vec<u64> = self
-                .ntt
-                .mul_block_negacyclic(&self.holder_u[i], &self.a_blocks_ntt, self.k_dim)
-                .into_iter()
-                .map(neg_qstream)
-                .collect();
-            let neg_sa_linv_i = apply_l_inv_qstream(&neg_sa_i, &self.signs, &self.gain_inv, self.hadamard_block);
-            let ell_i = &self.ctx_q.l_to_alpha[i];
+            self.ntt.mul_block_negacyclic_from_hat_into(
+                &self.holder_u_hat[i],
+                &self.a_blocks_ntt,
+                self.k_dim,
+                &mut prod_buf,
+                &mut neg_sa_buf,
+            );
+            for v in &mut neg_sa_buf {
+                *v = neg_qstream(*v);
+            }
+            apply_l_inv_qstream_inplace(
+                &mut neg_sa_buf,
+                &self.signs,
+                &self.gain_inv,
+                self.gain_inv_is_one,
+                self.hadamard_block,
+            );
+            let ell_i = self.ctx_q.l_to_alpha_row(i);
             for b in 0..blocks_k {
-                let q_bi = mod_dot(ell_i, &neg_sa_linv_i[b * l..(b + 1) * l], Q_STREAM);
+                let q_bi = qstream_dot_simd(ell_i, &neg_sa_buf[b * l..(b + 1) * l]);
                 let mut term = add_qstream(mul_qstream(delta, sh_x_2d[b][i]), q_bi);
                 term = add_qstream(term, pre.sh_e_d[b][i]);
                 if include_zero_2d {
@@ -805,12 +820,11 @@ impl RegimeBSessionMaterial {
 
         // 1. Holder local phase share + smudged mask mod Q_STREAM (1 scalar up to King!)
         let mut to_king = vec![0u64; n];
-        let mut u_hat = vec![0u64; n_rlwe];
+        let mut p_total = vec![0u64; n_rlwe];
         for i in 0..n {
-            u_hat.copy_from_slice(&self.holder_u[i]);
-            self.ntt.fwd(&mut u_hat);
-            let p_total = self.ntt.decrypt_phase_pair(&a1_ntt, &a2_ntt, &u_hat);
-            let p_packed = dot_qstream(&self.ctx_q.l_to_alpha[i], &p_total[coeff_offset..coeff_offset + l]);
+            self.ntt
+                .decrypt_phase_pair_into(&a1_ntt, &a2_ntt, &self.holder_u_hat[i], &mut p_total);
+            let p_packed = qstream_dot_simd(self.ctx_q.l_to_alpha_row(i), &p_total[coeff_offset..coeff_offset + l]);
             let phase_i = add_qstream(b_star_packed[i], p_packed);
             to_king[i] = add_qstream(phase_i, pre.sh_mask_q_high[i]);
         }
@@ -834,13 +848,13 @@ impl RegimeBSessionMaterial {
         // 3. Holders locally compute exact M61 packed shares of y (deg = d + l - 1):
         let shift_off = m61_from_i64(-(1i64 << (pre.bfv.k_msg - 2)));
         let p_msg_m61 = p_msg as u64;
-        let sh_y_m61: Vec<u64> = (0..n)
-            .map(|i| {
-                let wrap = m61_mul(poly_cbm_m61[i], pre.sh_r_msb_m61[i]);
-                let lifted = m61_add(m61_sub(poly_c_m61[i], pre.sh_r_m61[i]), m61_mul(p_msg_m61, wrap));
-                m61_add(lifted, shift_off)
-            })
-            .collect();
+        let mut wrap = vec![0u64; n];
+        m61_mul_slice(&poly_cbm_m61, &pre.sh_r_msb_m61, &mut wrap);
+        m61_mul_scalar_inplace(&mut wrap, p_msg_m61);
+        let mut sh_y_m61 = vec![0u64; n];
+        m61_sub_slice(&poly_c_m61, &pre.sh_r_m61, &mut sh_y_m61);
+        m61_add_assign(&mut sh_y_m61, &wrap);
+        m61_add_const_inplace(&mut sh_y_m61, shift_off);
 
         Ok(HighDegreeShare::new(sh_y_m61, self.ctx_m61.deg_high()))
     }
@@ -903,15 +917,14 @@ impl RegimeBSessionMaterial {
         self.ntt.fwd(&mut a2_ntt);
 
         let mut to_king_all = vec![vec![0u64; n]; n_sub];
-        let mut u_hat = vec![0u64; n_rlwe];
+        let mut p_total = vec![0u64; n_rlwe];
         for i in 0..n {
-            u_hat.copy_from_slice(&self.holder_u[i]);
-            self.ntt.fwd(&mut u_hat);
-            let p_total = self.ntt.decrypt_phase_pair(&a1_ntt, &a2_ntt, &u_hat);
-            let ell_i = &self.ctx_q.l_to_alpha[i];
+            self.ntt
+                .decrypt_phase_pair_into(&a1_ntt, &a2_ntt, &self.holder_u_hat[i], &mut p_total);
+            let ell_i = self.ctx_q.l_to_alpha_row(i);
             for sb in 0..n_sub {
                 let coeff_off = sb * l;
-                let p_packed = dot_qstream(ell_i, &p_total[coeff_off..coeff_off + l]);
+                let p_packed = qstream_dot_simd(ell_i, &p_total[coeff_off..coeff_off + l]);
                 let phase_i = add_qstream(b_star_packed_blocks[sb][i], p_packed);
                 to_king_all[sb][i] = add_qstream(phase_i, pre_blocks[sb].sh_mask_q_high[i]);
             }
@@ -920,6 +933,7 @@ impl RegimeBSessionMaterial {
         let q128 = Q_STREAM as u128;
         let deg_high = self.ctx_m61.deg_high();
         let mut outs = Vec::with_capacity(n_sub);
+        let mut wrap = vec![0u64; n];
         for sb in 0..n_sub {
             let pre = &pre_blocks[sb];
             let z_slots = self.ctx_q.open_high(&to_king_all[sb])?.slots;
@@ -936,13 +950,12 @@ impl RegimeBSessionMaterial {
             let poly_cbm_m61 = self.ctx_m61.encode_public(&c_bar_msb);
             let shift_off = m61_from_i64(-(1i64 << (pre.bfv.k_msg - 2)));
             let p_msg_m61 = p_msg as u64;
-            let sh_y_m61: Vec<u64> = (0..n)
-                .map(|i| {
-                    let wrap = m61_mul(poly_cbm_m61[i], pre.sh_r_msb_m61[i]);
-                    let lifted = m61_add(m61_sub(poly_c_m61[i], pre.sh_r_m61[i]), m61_mul(p_msg_m61, wrap));
-                    m61_add(lifted, shift_off)
-                })
-                .collect();
+            m61_mul_slice(&poly_cbm_m61, &pre.sh_r_msb_m61, &mut wrap);
+            m61_mul_scalar_inplace(&mut wrap, p_msg_m61);
+            let mut sh_y_m61 = vec![0u64; n];
+            m61_sub_slice(&poly_c_m61, &pre.sh_r_m61, &mut sh_y_m61);
+            m61_add_assign(&mut sh_y_m61, &wrap);
+            m61_add_const_inplace(&mut sh_y_m61, shift_off);
             outs.push(HighDegreeShare::new(sh_y_m61, deg_high));
         }
         Ok(outs)
@@ -1287,15 +1300,10 @@ fn enc_u64_slice(v: &[u64]) -> Vec<u8> {
     out
 }
 
-/// Fast dot product mod `Q_STREAM` (zero 128-bit division).
+/// Fast SIMD-accelerated dot product mod `Q_STREAM` (zero 128-bit division).
 #[inline]
 fn dot_qstream(a: &[u64], b: &[u64]) -> u64 {
-    debug_assert_eq!(a.len(), b.len());
-    let mut acc = 0u64;
-    for (&x, &y) in a.iter().zip(b) {
-        acc = add_qstream(acc, mul_qstream(x, y));
-    }
-    acc
+    qstream_dot_simd(a, b)
 }
 
 /// Non-panicking decode for messages a malicious peer controls.
@@ -2064,10 +2072,12 @@ impl ShareFountainBonsaiExecutor {
                 s_me_q[0] = 1;
             }
             let mut sh_u_all = vec![vec![0u64; n_rlwe]; n_eff];
+            let mut coeffs_buf = Vec::with_capacity(ctx_q.t);
+            let mut sh_buf = vec![0u64; n_eff];
             for coeff in 0..n_rlwe {
-                let sh = ctx_q.share_replicated(s_me_q[coeff], &mut rng);
+                ctx_q.share_replicated_into(s_me_q[coeff], &mut rng, &mut coeffs_buf, &mut sh_buf);
                 for h in 0..n_eff {
-                    sh_u_all[h][coeff] = sh[h];
+                    sh_u_all[h][coeff] = sh_buf[h];
                 }
             }
             for lh in 0..t_eff {
@@ -2396,15 +2406,16 @@ impl ShareFountainBonsaiExecutor {
         let king_len = t * blocks_out * t_eff;
         let mut my_to_king = vec![0u64; king_len];
         let mut u_hat = vec![0u64; n_rlwe];
+        let mut p_total = vec![0u64; n_rlwe];
         for r in 0..t {
             for lh in 0..t_eff {
                 let h = my_start + lh;
                 // Compute forward NTT of holder_u ONCE outside the RLWE block loop; tau_{-1} is reverse in NTT domain!
                 u_hat.copy_from_slice(&holder_u[r][lh]);
                 ntt.fwd(&mut u_hat);
-                let ell_h = &ctx_q.l_to_alpha[h];
+                let ell_h = ctx_q.l_to_alpha_row(h);
                 for jb in 0..n_rlwe_blocks {
-                    let p_total = ntt.decrypt_phase_pair(&a1_ntt[jb], &a2_ntt[jb], &u_hat);
+                    ntt.decrypt_phase_pair_into(&a1_ntt[jb], &a2_ntt[jb], &u_hat, &mut p_total);
                     let blk_start = (jb * n_rlwe) / l_pack;
                     let blk_end = ((jb + 1) * n_rlwe / l_pack).min(blocks_out);
                     for blk in blk_start..blk_end {

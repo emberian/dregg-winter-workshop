@@ -21,6 +21,11 @@
 use crate::packed_pss::{
     m61_add, m61_dot, m61_from_i128, m61_mul, m61_neg, m61_reduce128, m61_sub, FountainRng, PssContext, M61,
 };
+use crate::simd_m61::{
+    m61_add_assign, m61_add_const_inplace, m61_add_const_slice, m61_add_mul_scalar_assign, m61_add_slice,
+    m61_apply_signs_i8, m61_dot3, m61_fma_assign, m61_fwht_block, m61_mul_scalar_slice, m61_mul_slice,
+    m61_sq_acc_assign, m61_sub_assign, m61_sub_from_const_slice, m61_sub_slice,
+};
 use crate::trunc_m61::{packed_dense_cmsb_trunc, DenseCmsbPreproc, FountainError, HighDegreeShare};
 
 /// Exact `SiLU(x) = x / (1 + e^{-x})`.
@@ -425,13 +430,19 @@ impl OneHotQuadSwiGlu {
         let mut sh_rg2 = Vec::with_capacity(m);
         let mut sh_rg2u = Vec::with_capacity(m);
 
+        let mut v1 = vec![0u64; l];
+        let mut vu = vec![0u64; l];
+        let mut vg = vec![0u64; l];
+        let mut vgu = vec![0u64; l];
+        let mut vg2 = vec![0u64; l];
+        let mut vg2u = vec![0u64; l];
         for j in 0..m {
-            let mut v1 = vec![0u64; l];
-            let mut vu = vec![0u64; l];
-            let mut vg = vec![0u64; l];
-            let mut vgu = vec![0u64; l];
-            let mut vg2 = vec![0u64; l];
-            let mut vg2u = vec![0u64; l];
+            v1.fill(0);
+            vu.fill(0);
+            vg.fill(0);
+            vgu.fill(0);
+            vg2.fill(0);
+            vg2u.fill(0);
             for i in 0..l {
                 if rg_top[i] == j {
                     let g = rg[i];
@@ -485,10 +496,13 @@ impl OneHotQuadSwiGlu {
         let mut sh_one = Vec::with_capacity(m);
         let mut sh_rg = Vec::with_capacity(m);
         let mut sh_rg2 = Vec::with_capacity(m);
+        let mut v1 = vec![0u64; l];
+        let mut vg = vec![0u64; l];
+        let mut vg2 = vec![0u64; l];
         for j in 0..m {
-            let mut v1 = vec![0u64; l];
-            let mut vg = vec![0u64; l];
-            let mut vg2 = vec![0u64; l];
+            v1.fill(0);
+            vg.fill(0);
+            vg2.fill(0);
             for i in 0..l {
                 if rg_top[i] == j {
                     v1[i] = 1;
@@ -539,7 +553,9 @@ impl OneHotQuadSwiGlu {
             })
             .collect();
         let mut out_shares = vec![0u64; ctx.n];
-        let mut tj = vec![[0u64; 3]; l];
+        let mut t0 = vec![0u64; l];
+        let mut t1 = vec![0u64; l];
+        let mut t2 = vec![0u64; l];
         for j in 0..m {
             for i in 0..l {
                 let ring_idx = if pow2_ring {
@@ -550,34 +566,15 @@ impl OneHotQuadSwiGlu {
                 let b_idx = self.segment_of_ring(ring_idx);
                 let (a2, a1, a0) = (self.c2[b_idx], self.c1[b_idx], self.c0[b_idx]);
                 let cgi = cg[i];
-                tj[i] = [
-                    m61_add(m61_add(m61_mul(a2, cg2[i]), m61_mul(a1, cgi)), a0),
-                    m61_neg(m61_add(m61_mul(m61_add(a2, a2), cgi), a1)),
-                    a2,
-                ];
+                t0[i] = m61_add(m61_add(m61_mul(a2, cg2[i]), m61_mul(a1, cgi)), a0);
+                t1[i] = m61_neg(m61_add(m61_mul(m61_add(a2, a2), cgi), a1));
+                t2[i] = a2;
             }
             let s_one = &pre.sh_one[j];
             let s_rg = &pre.sh_rg[j];
             let s_rg2 = &pre.sh_rg2[j];
             for p in 0..ctx.n {
-                let w = &ctx.l_to_alpha[p];
-                let (mut r0, mut r1, mut r2) = (0u64, 0u64, 0u64);
-                let mut off = 0usize;
-                while off < l {
-                    let end = (off + 32).min(l);
-                    let (mut a0, mut a1, mut a2) = (0u128, 0u128, 0u128);
-                    for i in off..end {
-                        let wi = w[i] as u128;
-                        let ti = tj[i];
-                        a0 = a0.wrapping_add(wi.wrapping_mul(ti[0] as u128));
-                        a1 = a1.wrapping_add(wi.wrapping_mul(ti[1] as u128));
-                        a2 = a2.wrapping_add(wi.wrapping_mul(ti[2] as u128));
-                    }
-                    r0 = m61_add(r0, m61_reduce128(a0));
-                    r1 = m61_add(r1, m61_reduce128(a1));
-                    r2 = m61_add(r2, m61_reduce128(a2));
-                    off = end;
-                }
+                let [r0, r1, r2] = m61_dot3(ctx.l_to_alpha_row(p), &t0, &t1, &t2);
                 let sum = (r0 as u128)
                     .wrapping_mul(s_one[p] as u128)
                     .wrapping_add((r1 as u128).wrapping_mul(s_rg[p] as u128))
@@ -619,12 +616,11 @@ impl OneHotQuadSwiGlu {
         }
 
         // Online Round 1: open shifted gate c_g_sh = g + x_min_ticks + r_g and up c_u = u + r_u
-        let sh_cg_sh: Vec<u64> = (0..ctx.n)
-            .map(|p| m61_add(m61_add(sh_g[p], self.x_min_ticks), pre.sh_rg_open[p]))
-            .collect();
-        let sh_cu: Vec<u64> = (0..ctx.n)
-            .map(|p| m61_add(sh_u[p], pre.sh_ru_open[p]))
-            .collect();
+        let mut sh_cg_sh = vec![0u64; ctx.n];
+        m61_add_slice(sh_g, &pre.sh_rg_open, &mut sh_cg_sh);
+        m61_add_const_inplace(&mut sh_cg_sh, self.x_min_ticks);
+        let mut sh_cu = vec![0u64; ctx.n];
+        m61_add_slice(sh_u, &pre.sh_ru_open, &mut sh_cu);
 
         let cg_sh = ctx.open_d(&sh_cg_sh)?.slots;
         let cu = ctx.open_d(&sh_cu)?.slots;
@@ -659,9 +655,13 @@ impl OneHotQuadSwiGlu {
             })
             .collect();
 
-        // Single flat buffer for one ring bucket `j` at a time (eliminates 6*m Vec allocs) and fused 6-way dot product
-        // over `ctx.l_to_alpha[p]` so each Lagrange weight `w[i]` is read once instead of six times.
-        let mut tj = vec![[0u64; 6]; l];
+        // SoA buffers reused across all ring buckets `j` + fused 3-way SIMD dot products over flat `l_to_alpha`.
+        let mut t0 = vec![0u64; l];
+        let mut t1 = vec![0u64; l];
+        let mut t2 = vec![0u64; l];
+        let mut t3 = vec![0u64; l];
+        let mut t4 = vec![0u64; l];
+        let mut t5 = vec![0u64; l];
         let mut out_shares = vec![0u64; ctx.n];
         for j in 0..m {
             for i in 0..l {
@@ -677,14 +677,12 @@ impl OneHotQuadSwiGlu {
                 let fc = m61_add(m61_add(m61_mul(a2, cg2[i]), m61_mul(a1, cg[i])), a0);
                 let fpc = m61_add(m61_mul(m61_add(a2, a2), cg[i]), a1);
                 let cui = cu[i];
-                tj[i] = [
-                    m61_mul(fc, cui),
-                    m61_neg(fc),
-                    m61_neg(m61_mul(fpc, cui)),
-                    fpc,
-                    m61_mul(a2, cui),
-                    m61_neg(a2),
-                ];
+                t0[i] = m61_mul(fc, cui);
+                t1[i] = m61_neg(fc);
+                t2[i] = m61_neg(m61_mul(fpc, cui));
+                t3[i] = fpc;
+                t4[i] = m61_mul(a2, cui);
+                t5[i] = m61_neg(a2);
             }
             let s0 = &pre.sh_one[j];
             let s1 = &pre.sh_ru[j];
@@ -693,30 +691,9 @@ impl OneHotQuadSwiGlu {
             let s4 = &pre.sh_rg2[j];
             let s5 = &pre.sh_rg2u[j];
             for p in 0..ctx.n {
-                let w = &ctx.l_to_alpha[p];
-                let (mut p0, mut p1, mut p2, mut p3, mut p4, mut p5) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
-                let mut off = 0usize;
-                while off < l {
-                    let end = (off + 32).min(l);
-                    let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5) = (0u128, 0u128, 0u128, 0u128, 0u128, 0u128);
-                    for i in off..end {
-                        let wi = w[i] as u128;
-                        let ti = tj[i];
-                        a0 = a0.wrapping_add(wi.wrapping_mul(ti[0] as u128));
-                        a1 = a1.wrapping_add(wi.wrapping_mul(ti[1] as u128));
-                        a2 = a2.wrapping_add(wi.wrapping_mul(ti[2] as u128));
-                        a3 = a3.wrapping_add(wi.wrapping_mul(ti[3] as u128));
-                        a4 = a4.wrapping_add(wi.wrapping_mul(ti[4] as u128));
-                        a5 = a5.wrapping_add(wi.wrapping_mul(ti[5] as u128));
-                    }
-                    p0 = m61_add(p0, m61_reduce128(a0));
-                    p1 = m61_add(p1, m61_reduce128(a1));
-                    p2 = m61_add(p2, m61_reduce128(a2));
-                    p3 = m61_add(p3, m61_reduce128(a3));
-                    p4 = m61_add(p4, m61_reduce128(a4));
-                    p5 = m61_add(p5, m61_reduce128(a5));
-                    off = end;
-                }
+                let w = ctx.l_to_alpha_row(p);
+                let [p0, p1, p2] = m61_dot3(w, &t0, &t1, &t2);
+                let [p3, p4, p5] = m61_dot3(w, &t3, &t4, &t5);
                 let sum_j = (p0 as u128)
                     .wrapping_mul(s0[p] as u128)
                     .wrapping_add((p1 as u128).wrapping_mul(s1[p] as u128))
@@ -742,47 +719,9 @@ pub fn signed_fwht_m61(v: &mut [u64], signs: &[i8], block: usize) {
     assert!(block.is_power_of_two() && block >= 2, "FWHT block {block} must be power of 2 >= 2");
     assert_eq!(v.len(), signs.len());
     assert_eq!(v.len() % block, 0, "len {} not divisible by block {block}", v.len());
-    for (x, &s) in v.iter_mut().zip(signs) {
-        if s < 0 {
-            *x = m61_neg(*x);
-        }
-    }
+    m61_apply_signs_i8(v, signs);
     for chunk in v.chunks_exact_mut(block) {
-        let mut h = 1usize;
-        while h * 4 <= block {
-            let (h2, h3, step) = (2 * h, 3 * h, 4 * h);
-            let mut base = 0;
-            while base < block {
-                for i in 0..h {
-                    let x0 = chunk[base + i];
-                    let x1 = chunk[base + i + h];
-                    let x2 = chunk[base + i + h2];
-                    let x3 = chunk[base + i + h3];
-                    let a0 = m61_add(x0, x1);
-                    let a1 = m61_sub(x0, x1);
-                    let a2 = m61_add(x2, x3);
-                    let a3 = m61_sub(x2, x3);
-                    chunk[base + i] = m61_add(a0, a2);
-                    chunk[base + i + h] = m61_add(a1, a3);
-                    chunk[base + i + h2] = m61_sub(a0, a2);
-                    chunk[base + i + h3] = m61_sub(a1, a3);
-                }
-                base += step;
-            }
-            h = step;
-        }
-        if h < block {
-            let mut base = 0;
-            while base < block {
-                for i in 0..h {
-                    let a = chunk[base + i];
-                    let b = chunk[base + i + h];
-                    chunk[base + i] = m61_add(a, b);
-                    chunk[base + i + h] = m61_sub(a, b);
-                }
-                base += 2 * h;
-            }
-        }
+        m61_fwht_block(chunk);
     }
 }
 
@@ -798,10 +737,7 @@ pub fn local_lagrange_expand_and_fwht_m61(
     hadamard_block: usize,
 ) -> Vec<Vec<u64>> {
     assert_eq!(ctx.q, M61);
-    let dl_mat = ctx
-        .dl_to_beta
-        .as_ref()
-        .expect("local_lagrange_expand_and_fwht_m61 requires d + l <= N");
+    assert!(ctx.dl_to_beta.is_some(), "local_lagrange_expand_and_fwht_m61 requires d + l <= N");
     let k_holders = ctx.deg_high() + 1;
     let total_dim = block_shares.len() * ctx.l;
     assert_eq!(signs.len(), total_dim);
@@ -809,14 +745,13 @@ pub fn local_lagrange_expand_and_fwht_m61(
 
     let mut holder_vecs = vec![vec![0u64; total_dim]; k_holders];
     for p in 0..k_holders {
+        let dl_col = ctx.dl_to_beta_col(p).expect("dl_to_beta present");
         let out_p = &mut holder_vecs[p];
         for (blk_idx, blk) in block_shares.iter().enumerate() {
             debug_assert_eq!(blk.deg(), ctx.deg_high());
             let share_p = blk.shares()[p];
             let base = blk_idx * ctx.l;
-            for s in 0..ctx.l {
-                out_p[base + s] = m61_mul(dl_mat[s][p], share_p);
-            }
+            m61_mul_scalar_slice(dl_col, share_p, &mut out_p[base..base + ctx.l]);
         }
         signed_fwht_m61(out_p, signs, hadamard_block);
     }
@@ -967,9 +902,8 @@ impl LogBucketRsqrt {
             let prods = mpc_mul_batch_rep(ctx, &pairs, rng, &mut log)?;
             let mut next = sh_pref.clone();
             for (k, prod) in prods[..or_cnt].iter().enumerate() {
-                for i in 0..n {
-                    next[k][i] = m61_sub(m61_add(sh_pref[k][i], sh_pref[k + span][i]), prod[i]);
-                }
+                m61_add_slice(&sh_pref[k], &sh_pref[k + span], &mut next[k]);
+                m61_sub_assign(&mut next[k], prod);
             }
             if last_level {
                 sh_adj_and = prods[or_cnt..].to_vec();
@@ -980,9 +914,7 @@ impl LogBucketRsqrt {
         let mut sh_msb = vec![vec![0u64; n]; n_bits];
         sh_msb[n_bits - 1] = sh_pref[n_bits - 1].clone();
         for k in 0..n_bits - 1 {
-            for i in 0..n {
-                sh_msb[k][i] = m61_sub(sh_pref[k][i], sh_pref[k + 1][i]);
-            }
+            m61_sub_slice(&sh_pref[k], &sh_pref[k + 1], &mut sh_msb[k]);
         }
 
         // 3. Oblivious mantissa extraction `[[u_fp]]_d` AND all 4 sub-bucket bits `(sub1, sub0, q11 = sub1*sub0)`
@@ -992,10 +924,7 @@ impl LogBucketRsqrt {
             let r_max = k.min(F_WORK as usize);
             for r in 0..=r_max {
                 let w_pow = 1u64 << (F_WORK as usize - r);
-                let bit_sh = &sh_bits[k - r];
-                for i in 0..n {
-                    windows[k][i] = m61_add(windows[k][i], m61_mul(bit_sh[i], w_pow));
-                }
+                m61_add_mul_scalar_assign(&mut windows[k], &sh_bits[k - r], w_pow);
             }
         }
         let dots = mpc_dot_batch_rep(
@@ -1032,18 +961,17 @@ impl LogBucketRsqrt {
         }
         let mut sh_c0 = vec![0u64; n];
         let mut sh_c1 = vec![0u64; n];
-        for i in 0..n {
-            let qs = [sh_q00[i], sh_q01[i], sh_q10[i], sh_q11[i]];
-            for q in 0..4 {
-                sh_c0[i] = m61_add(sh_c0[i], m61_mul(c0_tab[q], qs[q]));
-                sh_c1[i] = m61_add(sh_c1[i], m61_mul(c1_tab[q], qs[q]));
-            }
+        for (q, sel) in [&sh_q00, &sh_q01, &sh_q10, sh_q11].into_iter().enumerate() {
+            m61_add_mul_scalar_assign(&mut sh_c0, sel, c0_tab[q]);
+            m61_add_mul_scalar_assign(&mut sh_c1, sel, c1_tab[q]);
         }
 
         // Initial secret-shared guess y0 = c0 + trunc(c1 * u_fp, F_WORK) at scale 2^{F_WORK}.
-        let sh_c1_u_raw: Vec<u64> = (0..n).map(|i| m61_mul(sh_c1[i], sh_u_fp[i])).collect();
+        let mut sh_c1_u_raw = vec![0u64; n];
+        m61_mul_slice(&sh_c1, sh_u_fp, &mut sh_c1_u_raw);
         let sh_c1_u = mpc_trunc_rep_m61(ctx, &sh_c1_u_raw, 2 * ctx.d, F_WORK, rng, &mut log)?;
-        let mut sh_y: Vec<u64> = (0..n).map(|i| m61_add(sh_c0[i], sh_c1_u[i])).collect();
+        let mut sh_y = vec![0u64; n];
+        m61_add_slice(&sh_c0, &sh_c1_u, &mut sh_y);
 
         // 4-5. Oblivious power-of-2 exponent recombination `pow_scale = 2^{(f_s - k)/2} * 2^{f_out}` (0 rounds!)
         //      folded into the final Newton-Raphson step: `yp = trunc(y * pow_scale, F_WORK)` runs in PARALLEL
@@ -1053,19 +981,20 @@ impl LogBucketRsqrt {
         for k in 0..n_bits {
             let fac = 2.0f64.powf((f_s as f64 - k as f64) * 0.5);
             let fac_fp = m61_from_i128((fac * scale_out).round() as i128);
-            for i in 0..n {
-                sh_pow_scale[i] = m61_add(sh_pow_scale[i], m61_mul(fac_fp, sh_msb[k][i]));
-            }
+            m61_add_mul_scalar_assign(&mut sh_pow_scale, &sh_msb[k], fac_fp);
         }
         let steps = self.newton_steps.max(1);
         let three_f = 3u64 << F_WORK;
         let mut sh_rsqrt_rep_d = Vec::new();
         for step in 0..steps {
-            let sh_y2_raw: Vec<u64> = (0..n).map(|i| m61_mul(sh_y[i], sh_y[i])).collect();
+            let mut sh_y2_raw = vec![0u64; n];
+            m61_mul_slice(&sh_y, &sh_y, &mut sh_y2_raw);
             let sh_y2 = mpc_trunc_rep_m61(ctx, &sh_y2_raw, 2 * ctx.d, F_WORK, rng, &mut log)?;
-            let sh_uy2_raw: Vec<u64> = (0..n).map(|i| m61_mul(sh_u_fp[i], sh_y2[i])).collect();
+            let mut sh_uy2_raw = vec![0u64; n];
+            m61_mul_slice(sh_u_fp, &sh_y2, &mut sh_uy2_raw);
             if step + 1 == steps {
-                let sh_yp_raw: Vec<u64> = (0..n).map(|i| m61_mul(sh_y[i], sh_pow_scale[i])).collect();
+                let mut sh_yp_raw = vec![0u64; n];
+                m61_mul_slice(&sh_y, &sh_pow_scale, &mut sh_yp_raw);
                 let mut pair_tr = mpc_trunc_batch_rep_m61(
                     ctx,
                     &[(&sh_uy2_raw, 2 * ctx.d, F_WORK), (&sh_yp_raw, 2 * ctx.d, F_WORK)],
@@ -1074,13 +1003,17 @@ impl LogBucketRsqrt {
                 )?;
                 let sh_yp = pair_tr.pop().unwrap();
                 let sh_uy2 = pair_tr.pop().unwrap();
-                let sh_corr: Vec<u64> = (0..n).map(|i| m61_sub(three_f, sh_uy2[i])).collect();
-                let sh_final_raw: Vec<u64> = (0..n).map(|i| m61_mul(sh_yp[i], sh_corr[i])).collect();
+                let mut sh_corr = vec![0u64; n];
+                m61_sub_from_const_slice(three_f, &sh_uy2, &mut sh_corr);
+                let mut sh_final_raw = vec![0u64; n];
+                m61_mul_slice(&sh_yp, &sh_corr, &mut sh_final_raw);
                 sh_rsqrt_rep_d = mpc_trunc_rep_m61(ctx, &sh_final_raw, 2 * ctx.d, F_WORK + 1, rng, &mut log)?;
             } else {
                 let sh_uy2 = mpc_trunc_rep_m61(ctx, &sh_uy2_raw, 2 * ctx.d, F_WORK, rng, &mut log)?;
-                let sh_corr: Vec<u64> = (0..n).map(|i| m61_sub(three_f, sh_uy2[i])).collect();
-                let sh_ynext_raw: Vec<u64> = (0..n).map(|i| m61_mul(sh_y[i], sh_corr[i])).collect();
+                let mut sh_corr = vec![0u64; n];
+                m61_sub_from_const_slice(three_f, &sh_uy2, &mut sh_corr);
+                let mut sh_ynext_raw = vec![0u64; n];
+                m61_mul_slice(&sh_y, &sh_corr, &mut sh_ynext_raw);
                 sh_y = mpc_trunc_rep_m61(ctx, &sh_ynext_raw, 2 * ctx.d, F_WORK + 1, rng, &mut log)?;
             }
         }
@@ -1142,6 +1075,17 @@ pub struct RsqrtMpcResult {
     pub log: MpcRoundLog,
 }
 
+/// Deal a replicated scalar `val` at degree `deg >= ctx.l - 1` without `encode_public`.
+#[inline]
+fn share_replicated_deg(ctx: &PssContext, val: u64, deg: usize, rng: &mut FountainRng) -> Vec<u64> {
+    if deg + 1 == ctx.l {
+        return vec![val; ctx.n];
+    }
+    let mut out = ctx.rand_zero(deg, rng);
+    m61_add_const_inplace(&mut out, val);
+    out
+}
+
 /// One verified `DIK` reduction of a replicated degree-`2d` product with a fresh replicated double-sharing.
 fn dik_rep(
     ctx: &PssContext,
@@ -1150,7 +1094,8 @@ fn dik_rep(
     log: &mut MpcRoundLog,
 ) -> Result<Vec<u64>, FountainError> {
     let r_val = rng.next_m61();
-    let (r_d, r_2d) = ctx.share_double(&vec![r_val; ctx.l], rng);
+    let r_d = share_replicated_deg(ctx, r_val, ctx.d, rng);
+    let r_2d = share_replicated_deg(ctx, r_val, 2 * ctx.d, rng);
     let red = ctx.dik_deg_red(z_2d, &r_d, &r_2d)?;
     log.openings += 1;
     log.words_per_holder += 2; // 1 masked share up to the King, 1 evaluation down
@@ -1166,10 +1111,11 @@ fn mpc_mul_batch_rep(
     log: &mut MpcRoundLog,
 ) -> Result<Vec<Vec<u64>>, FountainError> {
     log.rounds += 1;
+    let mut z = vec![0u64; ctx.n];
     pairs
         .iter()
         .map(|&(a, b)| {
-            let z: Vec<u64> = (0..ctx.n).map(|i| m61_mul(a[i], b[i])).collect();
+            m61_mul_slice(a, b, &mut z);
             dik_rep(ctx, &z, rng, log)
         })
         .collect()
@@ -1183,15 +1129,14 @@ fn mpc_dot_batch_rep(
     log: &mut MpcRoundLog,
 ) -> Result<Vec<Vec<u64>>, FountainError> {
     log.rounds += 1;
+    let mut z = vec![0u64; ctx.n];
     items
         .iter()
         .map(|&(xs, ys)| {
             debug_assert_eq!(xs.len(), ys.len());
-            let mut z = vec![0u64; ctx.n];
+            z.fill(0);
             for (x, y) in xs.iter().zip(ys) {
-                for i in 0..ctx.n {
-                    z[i] = m61_add(z[i], m61_mul(x[i], y[i]));
-                }
+                m61_fma_assign(&mut z, x, y);
             }
             dik_rep(ctx, &z, rng, log)
         })
@@ -1209,11 +1154,10 @@ fn mpc_trunc_rep_m61(
     log: &mut MpcRoundLog,
 ) -> Result<Vec<u64>, FountainError> {
     let r_val = rng.next_m61();
-    let r_slots = vec![r_val; ctx.l];
     let pre = DenseCmsbPreproc {
-        sh_r_in: ctx.share_deg(&r_slots, deg_in, rng),
-        sh_r_shift: ctx.share_d(&vec![r_val >> shift_f; ctx.l], rng),
-        sh_r_msb: ctx.share_d(&vec![(r_val >> 60) & 1; ctx.l], rng),
+        sh_r_in: share_replicated_deg(ctx, r_val, deg_in, rng),
+        sh_r_shift: ctx.share_replicated(r_val >> shift_f, rng),
+        sh_r_msb: ctx.share_replicated((r_val >> 60) & 1, rng),
         deg_in,
         shift_f,
     };
@@ -1236,11 +1180,10 @@ fn mpc_trunc_batch_rep_m61(
     let mut outs = Vec::with_capacity(items.len());
     for &(sh_x, deg_in, shift_f) in items {
         let r_val = rng.next_m61();
-        let r_slots = vec![r_val; ctx.l];
         let pre = DenseCmsbPreproc {
-            sh_r_in: ctx.share_deg(&r_slots, deg_in, rng),
-            sh_r_shift: ctx.share_d(&vec![r_val >> shift_f; ctx.l], rng),
-            sh_r_msb: ctx.share_d(&vec![(r_val >> 60) & 1; ctx.l], rng),
+            sh_r_in: share_replicated_deg(ctx, r_val, deg_in, rng),
+            sh_r_shift: ctx.share_replicated(r_val >> shift_f, rng),
+            sh_r_msb: ctx.share_replicated((r_val >> 60) & 1, rng),
             deg_in,
             shift_f,
         };
@@ -1331,9 +1274,7 @@ fn mpc_bit_decompose_m61(
         }
         for ((i, is_gen), prod) in targets.into_iter().zip(prods) {
             if is_gen {
-                for j in 0..n {
-                    next_gen[i][j] = m61_add(gen[i][j], prod[j]);
-                }
+                m61_add_assign(&mut next_gen[i], &prod);
             } else {
                 next_prop[i] = Some(prod);
             }
@@ -1440,13 +1381,12 @@ pub fn rmsnorm_correlated_sum_pair_fold(
         if blk.len() != n {
             return Err(FountainError::ShareLengthMismatch { got: blk.len(), expected: n });
         }
-        for i in 0..n {
-            sh_sq_sum[i] = m61_add(sh_sq_sum[i], m61_mul(blk[i], blk[i]));
-        }
+        m61_sq_acc_assign(&mut sh_sq_sum, blk);
     }
 
     // 2. Round 1a (All -> King, 8 B/party): send masked share m_i = S(alpha_i) + r(alpha_i)
-    let msg_to_king: Vec<u64> = (0..n).map(|i| m61_add(sh_sq_sum[i], pair.sh_r_2d[i])).collect();
+    let mut msg_to_king = vec![0u64; n];
+    m61_add_slice(&sh_sq_sum, &pair.sh_r_2d, &mut msg_to_king);
 
     // 3. King verifies all N contributions, then folds the l slots.
     let (king_blinded_scalar, blamed_holders) = if ctx.scrape_passes(&msg_to_king, 2 * ctx.d)? {
@@ -1457,9 +1397,8 @@ pub fn rmsnorm_correlated_sum_pair_fold(
     };
 
     // 4. Round 1b (King -> All, 8 B/party): broadcast single uniform scalar C, holders subtract [[rho * 1]]_d
-    let sh_norm_sq_rep_d: Vec<u64> = (0..n)
-        .map(|i| m61_sub(king_blinded_scalar, pair.sh_rho_rep_d[i]))
-        .collect();
+    let mut sh_norm_sq_rep_d = vec![0u64; n];
+    m61_sub_from_const_slice(king_blinded_scalar, &pair.sh_rho_rep_d, &mut sh_norm_sq_rep_d);
 
     // `pair` is dropped and zeroized here!
     Ok(BlindedNormFoldResult {
@@ -1556,7 +1495,8 @@ pub fn rmsnorm_mpc_m61(
     };
 
     let eps_fp = ((eps * (1u64 << F_S) as f64).round() as u64).max(1);
-    let sh_s_fp: Vec<u64> = sh_mean_sq.iter().map(|&v| m61_add(v, eps_fp)).collect();
+    let mut sh_s_fp = vec![0u64; ctx.n];
+    m61_add_const_slice(&sh_mean_sq, eps_fp, &mut sh_s_fp);
 
     // 3. Oblivious secret-shared rsqrt(s) over the FULL non-negative M61 range (no 40-bit wrap hazard).
     let rsqrt_res = rsqrt.eval_mpc_m61(ctx, &sh_s_fp, F_S, F_OUT, RSQRT_INPUT_BITS, rng)?;
@@ -1567,10 +1507,9 @@ pub fn rmsnorm_mpc_m61(
     // 4. Per-block elementwise scaling `x_blk * inv_rms >> F_OUT`: one batch (2 rounds for all blocks).
     let mut sh_out_blocks = Vec::with_capacity(sh_x_blocks.len());
     let mut blk_log = MpcRoundLog::default();
+    let mut sh_prod_2d = vec![0u64; ctx.n];
     for blk in sh_x_blocks {
-        let sh_prod_2d: Vec<u64> = (0..ctx.n)
-            .map(|i| m61_mul(blk[i], rsqrt_res.sh_rsqrt_rep_d[i]))
-            .collect();
+        m61_mul_slice(blk, &rsqrt_res.sh_rsqrt_rep_d, &mut sh_prod_2d);
         let (pre, _) = DenseCmsbPreproc::generate(ctx, 2 * ctx.d, F_OUT, rng)?;
         let tr = packed_dense_cmsb_trunc(ctx, &sh_prod_2d, &pre)?;
         blk_log.openings += 1;

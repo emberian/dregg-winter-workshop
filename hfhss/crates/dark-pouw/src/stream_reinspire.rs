@@ -1018,8 +1018,1609 @@ impl<'a> Ctx<'a> {
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Native transform over Z_q
+// Native transform over Z_q (runtime-dispatched AVX2 / NEON + scalar 62-bit Shoup & Proth-58 fold)
 // ---------------------------------------------------------------------------------------------------------
+
+/// Runtime-dispatched AVX2 (`x86_64`) / NEON (`aarch64`) / scalar 58-bit `Q_STREAM` NTT butterflies
+/// and pointwise arithmetic (`Q_STREAM = 2^58 - 9 * 2^28 + 1`).
+pub mod ntt_q_simd {
+    use super::{addq, mulq, powq, red_2q, red_q, Q_STREAM, STREAM_RING_N_MAX};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    const _: () = assert!(Q_STREAM == (1u64 << 58) - 9 * (1u64 << 28) + 1);
+    const TWO_Q: u64 = 2 * Q_STREAM;
+
+    /// Precompute `(w, floor(w * 2^62 / Q_STREAM))` for 62-bit Shoup modular multiplication.
+    #[inline(always)]
+    pub const fn shoup62_q(w: u64) -> (u64, u64) {
+        (w, (((w as u128) << 62) / Q_STREAM as u128) as u64)
+    }
+
+    /// Exact lazy 62-bit Shoup product `a * w mod Q_STREAM` in `[0, 2 * Q_STREAM)` for any `a < 4 * Q_STREAM`.
+    #[inline(always)]
+    pub fn mul_shoup62_lazy(a: u64, w: u64, ws62: u64) -> u64 {
+        let hi = ((a as u128).wrapping_mul(ws62 as u128) >> 62) as u64;
+        a.wrapping_mul(w).wrapping_sub(hi.wrapping_mul(Q_STREAM))
+    }
+
+    /// Canonical 62-bit Shoup product `a * w mod Q_STREAM` in `[0, Q_STREAM)` for any `a < 4 * Q_STREAM`.
+    #[inline(always)]
+    pub fn mul_shoup62_q(a: u64, w: u64, ws62: u64) -> u64 {
+        red_q(mul_shoup62_lazy(a, w, ws62))
+    }
+
+    /// Prepacked 4-lane `(w_lo, w_hi, ws_lo, ws_hi)` arrays for `half == 2` and `half == 1` AVX2 stages.
+    #[derive(Clone, Debug)]
+    pub struct PackedStageTwiddles {
+        pub w_lo: Vec<u64>,
+        pub w_hi: Vec<u64>,
+        pub ws_lo: Vec<u64>,
+        pub ws_hi: Vec<u64>,
+    }
+
+    impl PackedStageTwiddles {
+        fn pack_t2(tw: &[(u64, u64)]) -> Self {
+            // Two blocks per 8-element step: [wA, wA, wB, wB].
+            let len = tw.len() * 2;
+            let mut w_lo = Vec::with_capacity(len);
+            let mut w_hi = Vec::with_capacity(len);
+            let mut ws_lo = Vec::with_capacity(len);
+            let mut ws_hi = Vec::with_capacity(len);
+            for &(w, ws) in tw {
+                let wl = w & 0xffff_ffff;
+                let wh = w >> 32;
+                let sl = ws & 0xffff_ffff;
+                let sh = ws >> 32;
+                w_lo.push(wl);
+                w_lo.push(wl);
+                w_hi.push(wh);
+                w_hi.push(wh);
+                ws_lo.push(sl);
+                ws_lo.push(sl);
+                ws_hi.push(sh);
+                ws_hi.push(sh);
+            }
+            Self { w_lo, w_hi, ws_lo, ws_hi }
+        }
+
+        fn pack_t1_avx2(tw: &[(u64, u64)]) -> Self {
+            // In-lane unpacklo/unpackhi deinterleaves [x0,y0,x1,y1] + [x2,y2,x3,y3] into
+            // x=[x0,x2,x1,x3], y=[y0,y2,y1,y3], so pack twiddles in [0, 2, 1, 3] order per group of 4.
+            let len = tw.len();
+            let mut w_lo = Vec::with_capacity(len);
+            let mut w_hi = Vec::with_capacity(len);
+            let mut ws_lo = Vec::with_capacity(len);
+            let mut ws_hi = Vec::with_capacity(len);
+            for chunk in tw.chunks_exact(4) {
+                for &idx in &[0usize, 2, 1, 3] {
+                    let (w, ws) = chunk[idx];
+                    w_lo.push(w & 0xffff_ffff);
+                    w_hi.push(w >> 32);
+                    ws_lo.push(ws & 0xffff_ffff);
+                    ws_hi.push(ws >> 32);
+                }
+            }
+            Self { w_lo, w_hi, ws_lo, ws_hi }
+        }
+    }
+
+    /// Cached power-of-two negacyclic NTT tables over `Z_{Q_STREAM}[X] / (X^n + 1)`.
+    #[derive(Clone, Debug)]
+    pub struct NttQTables {
+        pub n: usize,
+        /// `psi^brv(i)` as 62-bit Shoup pairs `(w, ws62)`.
+        pub fwd_tw: Vec<(u64, u64)>,
+        /// `psi^-brv(i)` as 62-bit Shoup pairs `(w, ws62)`.
+        pub inv_tw: Vec<(u64, u64)>,
+        /// `n^{-1} mod Q_STREAM` as `(w, ws62)`.
+        pub n_inv: (u64, u64),
+        /// `(inv_tw[1] * n^{-1}) mod Q_STREAM` as `(w, ws62)` for single-mul fused final inverse stage.
+        pub w1_n_inv: (u64, u64),
+        pub fwd_t2: PackedStageTwiddles,
+        pub fwd_t1: PackedStageTwiddles,
+        pub inv_t2: PackedStageTwiddles,
+        pub inv_t1: PackedStageTwiddles,
+    }
+
+    impl NttQTables {
+        pub fn new(n: usize) -> Self {
+            assert!(
+                n.is_power_of_two() && (4..=STREAM_RING_N_MAX).contains(&n),
+                "ring degree {n} outside 4..={STREAM_RING_N_MAX}"
+            );
+            let two_n = 2 * n;
+            let exp = (Q_STREAM - 1) / two_n as u64;
+            let psi = (2u64..)
+                .map(|g| powq(g, exp))
+                .find(|&p| powq(p, n as u64) == Q_STREAM - 1)
+                .expect("primitive 2n-th root in Z_{Q_STREAM}");
+            let mut raw = vec![1u64; two_n];
+            for i in 1..two_n {
+                raw[i] = mulq(raw[i - 1], psi);
+            }
+            let bits = n.trailing_zeros();
+            let brv = |i: usize| i.reverse_bits() >> (usize::BITS - bits);
+            let fwd_tw: Vec<(u64, u64)> = (0..n).map(|i| shoup62_q(raw[brv(i)])).collect();
+            let inv_tw: Vec<(u64, u64)> = (0..n).map(|i| shoup62_q(raw[(two_n - brv(i)) % two_n])).collect();
+            let n_inv_raw = powq(n as u64, Q_STREAM - 2);
+            let n_inv = shoup62_q(n_inv_raw);
+            let w1_n_inv = shoup62_q(mulq(inv_tw[1].0, n_inv_raw));
+            let half_n = n >> 1;
+            let qtr_n = n >> 2;
+            let fwd_t2 = PackedStageTwiddles::pack_t2(&fwd_tw[qtr_n..half_n]);
+            let fwd_t1 = PackedStageTwiddles::pack_t1_avx2(&fwd_tw[half_n..n]);
+            let inv_t2 = PackedStageTwiddles::pack_t2(&inv_tw[qtr_n..half_n]);
+            let inv_t1 = PackedStageTwiddles::pack_t1_avx2(&inv_tw[half_n..n]);
+            Self {
+                n,
+                fwd_tw,
+                inv_tw,
+                n_inv,
+                w1_n_inv,
+                fwd_t2,
+                fwd_t1,
+                inv_t2,
+                inv_t1,
+            }
+        }
+
+        pub fn for_degree(n: usize) -> Arc<Self> {
+            static CACHE: OnceLock<Mutex<Vec<Arc<NttQTables>>>> = OnceLock::new();
+            let mut tables = CACHE
+                .get_or_init(|| Mutex::new(Vec::new()))
+                .lock()
+                .expect("ntt_q_simd table lock");
+            if let Some(t) = tables.iter().find(|t| t.n == n) {
+                return t.clone();
+            }
+            let t = Arc::new(Self::new(n));
+            tables.push(t.clone());
+            t
+        }
+    }
+
+    /// SoA 62-bit Shoup polynomial representation for contiguous SIMD pointwise multiply-accumulate.
+    #[derive(Clone, Debug)]
+    pub struct ShoupPoly {
+        pub w: Vec<u64>,
+        pub ws62: Vec<u64>,
+    }
+
+    impl ShoupPoly {
+        pub fn from_canonical(vals: &[u64]) -> Self {
+            let mut w = Vec::with_capacity(vals.len());
+            let mut ws62 = Vec::with_capacity(vals.len());
+            for &v in vals {
+                let (wv, ws) = shoup62_q(v);
+                w.push(wv);
+                ws62.push(ws);
+            }
+            Self { w, ws62 }
+        }
+
+        pub fn reversed(&self) -> Self {
+            Self {
+                w: self.w.iter().rev().copied().collect(),
+                ws62: self.ws62.iter().rev().copied().collect(),
+            }
+        }
+    }
+
+    // ---- Scalar fallbacks ----
+
+    #[inline]
+    fn ct_block_scalar(lo: &mut [u64], hi: &mut [u64], w: u64, ws62: u64) {
+        for (x, y) in lo.iter_mut().zip(hi.iter_mut()) {
+            let u = red_2q(*x);
+            let v = mul_shoup62_lazy(*y, w, ws62);
+            *x = u.wrapping_add(v);
+            *y = u.wrapping_add(TWO_Q).wrapping_sub(v);
+        }
+    }
+
+    #[inline]
+    fn gs_block_scalar(lo: &mut [u64], hi: &mut [u64], w: u64, ws62: u64) {
+        for (x, y) in lo.iter_mut().zip(hi.iter_mut()) {
+            let (u, v) = (*x, *y);
+            *x = red_2q(u.wrapping_add(v));
+            *y = mul_shoup62_lazy(u.wrapping_add(TWO_Q).wrapping_sub(v), w, ws62);
+        }
+    }
+
+    #[inline]
+    fn gs_last_scaled_block_scalar(
+        lo: &mut [u64],
+        hi: &mut [u64],
+        n_inv: (u64, u64),
+        w1_n_inv: (u64, u64),
+    ) {
+        let (ni, nis) = n_inv;
+        let (wn, wns) = w1_n_inv;
+        for (x, y) in lo.iter_mut().zip(hi.iter_mut()) {
+            let (u, v) = (*x, *y);
+            *x = mul_shoup62_q(u.wrapping_add(v), ni, nis);
+            *y = mul_shoup62_q(u.wrapping_add(TWO_Q).wrapping_sub(v), wn, wns);
+        }
+    }
+
+    pub fn forward_bitrev_scalar(a: &mut [u64], t: &NttQTables) {
+        let n = t.n;
+        assert_eq!(a.len(), n);
+        let (mut half, mut m) = (n >> 1, 1usize);
+        while half > 1 {
+            for (blk, &(w, ws)) in a.chunks_exact_mut(2 * half).zip(&t.fwd_tw[m..2 * m]) {
+                let (lo, hi) = blk.split_at_mut(half);
+                ct_block_scalar(lo, hi, w, ws);
+            }
+            m <<= 1;
+            half >>= 1;
+        }
+        for (blk, &(w, ws)) in a.chunks_exact_mut(2).zip(&t.fwd_tw[m..2 * m]) {
+            let u = red_2q(blk[0]);
+            let v = mul_shoup62_lazy(blk[1], w, ws);
+            blk[0] = red_q(red_2q(u.wrapping_add(v)));
+            blk[1] = red_q(red_2q(u.wrapping_add(TWO_Q).wrapping_sub(v)));
+        }
+    }
+
+    pub fn inverse_bitrev_unscaled_lazy_scalar(a: &mut [u64], t: &NttQTables) {
+        let n = t.n;
+        assert_eq!(a.len(), n);
+        let (mut half, mut m) = (1usize, n);
+        while m > 1 {
+            let h = m >> 1;
+            for (blk, &(w, ws)) in a.chunks_exact_mut(2 * half).zip(&t.inv_tw[h..m]) {
+                let (lo, hi) = blk.split_at_mut(half);
+                gs_block_scalar(lo, hi, w, ws);
+            }
+            half <<= 1;
+            m = h;
+        }
+    }
+
+    pub fn inverse_bitrev_scaled_scalar(a: &mut [u64], t: &NttQTables) {
+        let n = t.n;
+        assert_eq!(a.len(), n);
+        let (mut half, mut m) = (1usize, n);
+        while m > 2 {
+            let h = m >> 1;
+            for (blk, &(w, ws)) in a.chunks_exact_mut(2 * half).zip(&t.inv_tw[h..m]) {
+                let (lo, hi) = blk.split_at_mut(half);
+                gs_block_scalar(lo, hi, w, ws);
+            }
+            half <<= 1;
+            m = h;
+        }
+        let (lo, hi) = a.split_at_mut(half);
+        gs_last_scaled_block_scalar(lo, hi, t.n_inv, t.w1_n_inv);
+    }
+
+    // ---- AVX2 x86_64 kernels (4-wide u64) ----
+
+    #[cfg(target_arch = "x86_64")]
+    mod avx2 {
+        use super::{NttQTables, PackedStageTwiddles, Q_STREAM, TWO_Q};
+        use core::arch::x86_64::*;
+
+        const M29: u64 = (1u64 << 29) - 1;
+        const M30: u64 = (1u64 << 30) - 1;
+        const M58: u64 = (1u64 << 58) - 1;
+
+        #[target_feature(enable = "avx2")]
+        #[inline]
+        unsafe fn red_q_x4(x: __m256i, q_vec: __m256i, zero: __m256i) -> __m256i {
+            let d = _mm256_sub_epi64(x, q_vec);
+            let neg = _mm256_cmpgt_epi64(zero, d);
+            _mm256_add_epi64(d, _mm256_and_si256(neg, q_vec))
+        }
+
+        #[target_feature(enable = "avx2")]
+        #[inline]
+        unsafe fn add_q_x4(a: __m256i, b: __m256i, q_vec: __m256i, zero: __m256i) -> __m256i {
+            red_q_x4(_mm256_add_epi64(a, b), q_vec, zero)
+        }
+
+        #[target_feature(enable = "avx2")]
+        #[inline]
+        unsafe fn sub_q_x4(a: __m256i, b: __m256i, q_vec: __m256i, zero: __m256i) -> __m256i {
+            let d = _mm256_sub_epi64(a, b);
+            let neg = _mm256_cmpgt_epi64(zero, d);
+            _mm256_add_epi64(d, _mm256_and_si256(neg, q_vec))
+        }
+
+        #[target_feature(enable = "avx2")]
+        #[inline]
+        unsafe fn mul_shoup62_lazy_x4(
+            a: __m256i,
+            w_lo: __m256i,
+            w_hi: __m256i,
+            ws_lo: __m256i,
+            ws_hi: __m256i,
+        ) -> __m256i {
+            let a_hi = _mm256_srli_epi64::<32>(a);
+            let p00 = _mm256_mul_epu32(a, ws_lo);
+            let p01 = _mm256_mul_epu32(a, ws_hi);
+            let p10 = _mm256_mul_epu32(a_hi, ws_lo);
+            let p11 = _mm256_mul_epu32(a_hi, ws_hi);
+            let mid = _mm256_add_epi64(
+                _mm256_add_epi64(p01, p10),
+                _mm256_srli_epi64::<32>(p00),
+            );
+            let q_hat = _mm256_add_epi64(
+                _mm256_slli_epi64::<2>(p11),
+                _mm256_srli_epi64::<30>(mid),
+            );
+
+            let aw_lo = _mm256_mul_epu32(a, w_lo);
+            let aw_mid = _mm256_add_epi64(
+                _mm256_mul_epu32(a, w_hi),
+                _mm256_mul_epu32(a_hi, w_lo),
+            );
+            let aw = _mm256_add_epi64(aw_lo, _mm256_slli_epi64::<32>(aw_mid));
+
+            // q_hat * Q_STREAM = q_hat * (2^58 - 9 * 2^28 + 1) mod 2^64
+            let q9 = _mm256_add_epi64(_mm256_slli_epi64::<3>(q_hat), q_hat);
+            let qq = _mm256_sub_epi64(
+                _mm256_add_epi64(_mm256_slli_epi64::<58>(q_hat), q_hat),
+                _mm256_slli_epi64::<28>(q9),
+            );
+            _mm256_sub_epi64(aw, qq)
+        }
+
+        /// General canonical `(a * b) mod Q_STREAM` for canonical `a, b < Q_STREAM` (4 `vpmuludq`, zero division).
+        #[target_feature(enable = "avx2")]
+        #[inline]
+        unsafe fn mul_q_x4(
+            a: __m256i,
+            b: __m256i,
+            m29: __m256i,
+            m30: __m256i,
+            m58: __m256i,
+            q_vec: __m256i,
+            two_q: __m256i,
+            zero: __m256i,
+        ) -> __m256i {
+            let a0 = _mm256_and_si256(a, m29);
+            let a1 = _mm256_srli_epi64::<29>(a);
+            let b0 = _mm256_and_si256(b, m29);
+            let b1 = _mm256_srli_epi64::<29>(b);
+
+            let p00 = _mm256_mul_epu32(a0, b0);
+            let p01 = _mm256_mul_epu32(a0, b1);
+            let p10 = _mm256_mul_epu32(a1, b0);
+            let p11 = _mm256_mul_epu32(a1, b1);
+
+            let pmid = _mm256_add_epi64(p01, p10);
+            let t0 = _mm256_add_epi64(p00, _mm256_slli_epi64::<29>(_mm256_and_si256(pmid, m29)));
+            let x0 = _mm256_and_si256(t0, m58);
+            let x1 = _mm256_add_epi64(
+                _mm256_add_epi64(p11, _mm256_srli_epi64::<29>(pmid)),
+                _mm256_srli_epi64::<58>(t0),
+            );
+
+            let lo = _mm256_and_si256(x1, m30);
+            let hi = _mm256_srli_epi64::<30>(x1);
+            let lo9 = _mm256_add_epi64(_mm256_slli_epi64::<3>(lo), lo);
+            let hi9 = _mm256_add_epi64(_mm256_slli_epi64::<3>(hi), hi);
+            let hi81 = _mm256_add_epi64(_mm256_slli_epi64::<3>(hi9), hi9);
+            let s = _mm256_add_epi64(lo9, hi81);
+            let s_lo = _mm256_and_si256(s, m30);
+            let s_hi = _mm256_srli_epi64::<30>(s);
+            let s_hi9 = _mm256_add_epi64(_mm256_slli_epi64::<3>(s_hi), s_hi);
+
+            let pos = _mm256_add_epi64(
+                _mm256_add_epi64(x0, two_q),
+                _mm256_slli_epi64::<28>(_mm256_add_epi64(s_lo, s_hi9)),
+            );
+            let neg = _mm256_add_epi64(_mm256_add_epi64(x1, hi9), s_hi);
+            let t = _mm256_sub_epi64(pos, neg);
+
+            let qt = _mm256_srli_epi64::<58>(t);
+            let qt9 = _mm256_add_epi64(_mm256_slli_epi64::<3>(qt), qt);
+            let qt_f = _mm256_sub_epi64(_mm256_slli_epi64::<28>(qt9), qt);
+            let r = _mm256_add_epi64(_mm256_and_si256(t, m58), qt_f);
+            red_q_x4(r, q_vec, zero)
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub unsafe fn ct_block_avx2(lo: &mut [u64], hi: &mut [u64], w: u64, ws62: u64) {
+            let len = lo.len();
+            debug_assert_eq!(len, hi.len());
+            let two_q = _mm256_set1_epi64x(TWO_Q as i64);
+            let zero = _mm256_setzero_si256();
+            let w_lo = _mm256_set1_epi64x((w & 0xffff_ffff) as i64);
+            let w_hi = _mm256_set1_epi64x((w >> 32) as i64);
+            let ws_lo = _mm256_set1_epi64x((ws62 & 0xffff_ffff) as i64);
+            let ws_hi = _mm256_set1_epi64x((ws62 >> 32) as i64);
+            let lp = lo.as_mut_ptr();
+            let hp = hi.as_mut_ptr();
+            let mut j = 0usize;
+            while j + 4 <= len {
+                let x = _mm256_loadu_si256(lp.add(j) as *const __m256i);
+                let y = _mm256_loadu_si256(hp.add(j) as *const __m256i);
+                let u = red_q_x4(x, two_q, zero);
+                let v = mul_shoup62_lazy_x4(y, w_lo, w_hi, ws_lo, ws_hi);
+                _mm256_storeu_si256(lp.add(j) as *mut __m256i, _mm256_add_epi64(u, v));
+                _mm256_storeu_si256(
+                    hp.add(j) as *mut __m256i,
+                    _mm256_sub_epi64(_mm256_add_epi64(u, two_q), v),
+                );
+                j += 4;
+            }
+            if j < len {
+                super::ct_block_scalar(&mut lo[j..], &mut hi[j..], w, ws62);
+            }
+        }
+
+        #[target_feature(enable = "avx2")]
+        unsafe fn ct_stage_t2_avx2(a: &mut [u64], tw: &PackedStageTwiddles) {
+            let n = a.len();
+            let two_q = _mm256_set1_epi64x(TWO_Q as i64);
+            let zero = _mm256_setzero_si256();
+            let ptr = a.as_mut_ptr();
+            let wl_p = tw.w_lo.as_ptr();
+            let wh_p = tw.w_hi.as_ptr();
+            let sl_p = tw.ws_lo.as_ptr();
+            let sh_p = tw.ws_hi.as_ptr();
+            let mut i = 0usize;
+            let mut t_off = 0usize;
+            while i + 8 <= n {
+                let v0 = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+                let v1 = _mm256_loadu_si256(ptr.add(i + 4) as *const __m256i);
+                let x = _mm256_permute2x128_si256::<0x20>(v0, v1);
+                let y = _mm256_permute2x128_si256::<0x31>(v0, v1);
+                let w_lo = _mm256_loadu_si256(wl_p.add(t_off) as *const __m256i);
+                let w_hi = _mm256_loadu_si256(wh_p.add(t_off) as *const __m256i);
+                let ws_lo = _mm256_loadu_si256(sl_p.add(t_off) as *const __m256i);
+                let ws_hi = _mm256_loadu_si256(sh_p.add(t_off) as *const __m256i);
+                let u = red_q_x4(x, two_q, zero);
+                let v = mul_shoup62_lazy_x4(y, w_lo, w_hi, ws_lo, ws_hi);
+                let xp = _mm256_add_epi64(u, v);
+                let yp = _mm256_sub_epi64(_mm256_add_epi64(u, two_q), v);
+                let o0 = _mm256_permute2x128_si256::<0x20>(xp, yp);
+                let o1 = _mm256_permute2x128_si256::<0x31>(xp, yp);
+                _mm256_storeu_si256(ptr.add(i) as *mut __m256i, o0);
+                _mm256_storeu_si256(ptr.add(i + 4) as *mut __m256i, o1);
+                i += 8;
+                t_off += 4;
+            }
+        }
+
+        #[target_feature(enable = "avx2")]
+        unsafe fn ct_stage_t1_final_avx2(a: &mut [u64], tw: &PackedStageTwiddles) {
+            let n = a.len();
+            let q_vec = _mm256_set1_epi64x(Q_STREAM as i64);
+            let two_q = _mm256_set1_epi64x(TWO_Q as i64);
+            let zero = _mm256_setzero_si256();
+            let ptr = a.as_mut_ptr();
+            let wl_p = tw.w_lo.as_ptr();
+            let wh_p = tw.w_hi.as_ptr();
+            let sl_p = tw.ws_lo.as_ptr();
+            let sh_p = tw.ws_hi.as_ptr();
+            let mut i = 0usize;
+            let mut t_off = 0usize;
+            while i + 8 <= n {
+                let v0 = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+                let v1 = _mm256_loadu_si256(ptr.add(i + 4) as *const __m256i);
+                let x = _mm256_unpacklo_epi64(v0, v1);
+                let y = _mm256_unpackhi_epi64(v0, v1);
+                let w_lo = _mm256_loadu_si256(wl_p.add(t_off) as *const __m256i);
+                let w_hi = _mm256_loadu_si256(wh_p.add(t_off) as *const __m256i);
+                let ws_lo = _mm256_loadu_si256(sl_p.add(t_off) as *const __m256i);
+                let ws_hi = _mm256_loadu_si256(sh_p.add(t_off) as *const __m256i);
+                let u = red_q_x4(x, two_q, zero);
+                let v = mul_shoup62_lazy_x4(y, w_lo, w_hi, ws_lo, ws_hi);
+                let xp = red_q_x4(red_q_x4(_mm256_add_epi64(u, v), two_q, zero), q_vec, zero);
+                let yp = red_q_x4(
+                    red_q_x4(_mm256_sub_epi64(_mm256_add_epi64(u, two_q), v), two_q, zero),
+                    q_vec,
+                    zero,
+                );
+                let o0 = _mm256_unpacklo_epi64(xp, yp);
+                let o1 = _mm256_unpackhi_epi64(xp, yp);
+                _mm256_storeu_si256(ptr.add(i) as *mut __m256i, o0);
+                _mm256_storeu_si256(ptr.add(i + 4) as *mut __m256i, o1);
+                i += 8;
+                t_off += 4;
+            }
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub unsafe fn forward_bitrev_avx2(a: &mut [u64], t: &NttQTables) {
+            let n = t.n;
+            assert_eq!(a.len(), n);
+            if n < 8 {
+                super::forward_bitrev_scalar(a, t);
+                return;
+            }
+            let (mut half, mut m) = (n >> 1, 1usize);
+            while half >= 4 {
+                for (blk, &(w, ws)) in a.chunks_exact_mut(2 * half).zip(&t.fwd_tw[m..2 * m]) {
+                    let (lo, hi) = blk.split_at_mut(half);
+                    ct_block_avx2(lo, hi, w, ws);
+                }
+                m <<= 1;
+                half >>= 1;
+            }
+            ct_stage_t2_avx2(a, &t.fwd_t2);
+            ct_stage_t1_final_avx2(a, &t.fwd_t1);
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub unsafe fn gs_block_avx2(lo: &mut [u64], hi: &mut [u64], w: u64, ws62: u64) {
+            let len = lo.len();
+            debug_assert_eq!(len, hi.len());
+            let two_q = _mm256_set1_epi64x(TWO_Q as i64);
+            let zero = _mm256_setzero_si256();
+            let w_lo = _mm256_set1_epi64x((w & 0xffff_ffff) as i64);
+            let w_hi = _mm256_set1_epi64x((w >> 32) as i64);
+            let ws_lo = _mm256_set1_epi64x((ws62 & 0xffff_ffff) as i64);
+            let ws_hi = _mm256_set1_epi64x((ws62 >> 32) as i64);
+            let lp = lo.as_mut_ptr();
+            let hp = hi.as_mut_ptr();
+            let mut j = 0usize;
+            while j + 4 <= len {
+                let u = _mm256_loadu_si256(lp.add(j) as *const __m256i);
+                let v = _mm256_loadu_si256(hp.add(j) as *const __m256i);
+                let xp = red_q_x4(_mm256_add_epi64(u, v), two_q, zero);
+                let diff = _mm256_sub_epi64(_mm256_add_epi64(u, two_q), v);
+                let yp = mul_shoup62_lazy_x4(diff, w_lo, w_hi, ws_lo, ws_hi);
+                _mm256_storeu_si256(lp.add(j) as *mut __m256i, xp);
+                _mm256_storeu_si256(hp.add(j) as *mut __m256i, yp);
+                j += 4;
+            }
+            if j < len {
+                super::gs_block_scalar(&mut lo[j..], &mut hi[j..], w, ws62);
+            }
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub unsafe fn gs_last_scaled_block_avx2(
+            lo: &mut [u64],
+            hi: &mut [u64],
+            n_inv: (u64, u64),
+            w1_n_inv: (u64, u64),
+        ) {
+            let len = lo.len();
+            debug_assert_eq!(len, hi.len());
+            let q_vec = _mm256_set1_epi64x(Q_STREAM as i64);
+            let two_q = _mm256_set1_epi64x(TWO_Q as i64);
+            let zero = _mm256_setzero_si256();
+            let ni_lo = _mm256_set1_epi64x((n_inv.0 & 0xffff_ffff) as i64);
+            let ni_hi = _mm256_set1_epi64x((n_inv.0 >> 32) as i64);
+            let nis_lo = _mm256_set1_epi64x((n_inv.1 & 0xffff_ffff) as i64);
+            let nis_hi = _mm256_set1_epi64x((n_inv.1 >> 32) as i64);
+            let wn_lo = _mm256_set1_epi64x((w1_n_inv.0 & 0xffff_ffff) as i64);
+            let wn_hi = _mm256_set1_epi64x((w1_n_inv.0 >> 32) as i64);
+            let wns_lo = _mm256_set1_epi64x((w1_n_inv.1 & 0xffff_ffff) as i64);
+            let wns_hi = _mm256_set1_epi64x((w1_n_inv.1 >> 32) as i64);
+            let lp = lo.as_mut_ptr();
+            let hp = hi.as_mut_ptr();
+            let mut j = 0usize;
+            while j + 4 <= len {
+                let u = _mm256_loadu_si256(lp.add(j) as *const __m256i);
+                let v = _mm256_loadu_si256(hp.add(j) as *const __m256i);
+                let sum = _mm256_add_epi64(u, v);
+                let diff = _mm256_sub_epi64(_mm256_add_epi64(u, two_q), v);
+                let xp = red_q_x4(mul_shoup62_lazy_x4(sum, ni_lo, ni_hi, nis_lo, nis_hi), q_vec, zero);
+                let yp = red_q_x4(mul_shoup62_lazy_x4(diff, wn_lo, wn_hi, wns_lo, wns_hi), q_vec, zero);
+                _mm256_storeu_si256(lp.add(j) as *mut __m256i, xp);
+                _mm256_storeu_si256(hp.add(j) as *mut __m256i, yp);
+                j += 4;
+            }
+            if j < len {
+                super::gs_last_scaled_block_scalar(&mut lo[j..], &mut hi[j..], n_inv, w1_n_inv);
+            }
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub unsafe fn gs_stage_t1_slice_avx2(a: &mut [u64], tw: &PackedStageTwiddles, tw_start: usize) {
+            let n = a.len();
+            let two_q = _mm256_set1_epi64x(TWO_Q as i64);
+            let zero = _mm256_setzero_si256();
+            let ptr = a.as_mut_ptr();
+            let wl_p = tw.w_lo.as_ptr().add(tw_start);
+            let wh_p = tw.w_hi.as_ptr().add(tw_start);
+            let sl_p = tw.ws_lo.as_ptr().add(tw_start);
+            let sh_p = tw.ws_hi.as_ptr().add(tw_start);
+            let mut i = 0usize;
+            let mut t_off = 0usize;
+            while i + 8 <= n {
+                let v0 = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+                let v1 = _mm256_loadu_si256(ptr.add(i + 4) as *const __m256i);
+                let u = _mm256_unpacklo_epi64(v0, v1);
+                let v = _mm256_unpackhi_epi64(v0, v1);
+                let w_lo = _mm256_loadu_si256(wl_p.add(t_off) as *const __m256i);
+                let w_hi = _mm256_loadu_si256(wh_p.add(t_off) as *const __m256i);
+                let ws_lo = _mm256_loadu_si256(sl_p.add(t_off) as *const __m256i);
+                let ws_hi = _mm256_loadu_si256(sh_p.add(t_off) as *const __m256i);
+                let xp = red_q_x4(_mm256_add_epi64(u, v), two_q, zero);
+                let diff = _mm256_sub_epi64(_mm256_add_epi64(u, two_q), v);
+                let yp = mul_shoup62_lazy_x4(diff, w_lo, w_hi, ws_lo, ws_hi);
+                let o0 = _mm256_unpacklo_epi64(xp, yp);
+                let o1 = _mm256_unpackhi_epi64(xp, yp);
+                _mm256_storeu_si256(ptr.add(i) as *mut __m256i, o0);
+                _mm256_storeu_si256(ptr.add(i + 4) as *mut __m256i, o1);
+                i += 8;
+                t_off += 4;
+            }
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub unsafe fn gs_stage_t2_slice_avx2(a: &mut [u64], tw: &PackedStageTwiddles, tw_start: usize) {
+            let n = a.len();
+            let two_q = _mm256_set1_epi64x(TWO_Q as i64);
+            let zero = _mm256_setzero_si256();
+            let ptr = a.as_mut_ptr();
+            let wl_p = tw.w_lo.as_ptr().add(tw_start);
+            let wh_p = tw.w_hi.as_ptr().add(tw_start);
+            let sl_p = tw.ws_lo.as_ptr().add(tw_start);
+            let sh_p = tw.ws_hi.as_ptr().add(tw_start);
+            let mut i = 0usize;
+            let mut t_off = 0usize;
+            while i + 8 <= n {
+                let v0 = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+                let v1 = _mm256_loadu_si256(ptr.add(i + 4) as *const __m256i);
+                let u = _mm256_permute2x128_si256::<0x20>(v0, v1);
+                let v = _mm256_permute2x128_si256::<0x31>(v0, v1);
+                let w_lo = _mm256_loadu_si256(wl_p.add(t_off) as *const __m256i);
+                let w_hi = _mm256_loadu_si256(wh_p.add(t_off) as *const __m256i);
+                let ws_lo = _mm256_loadu_si256(sl_p.add(t_off) as *const __m256i);
+                let ws_hi = _mm256_loadu_si256(sh_p.add(t_off) as *const __m256i);
+                let xp = red_q_x4(_mm256_add_epi64(u, v), two_q, zero);
+                let diff = _mm256_sub_epi64(_mm256_add_epi64(u, two_q), v);
+                let yp = mul_shoup62_lazy_x4(diff, w_lo, w_hi, ws_lo, ws_hi);
+                let o0 = _mm256_permute2x128_si256::<0x20>(xp, yp);
+                let o1 = _mm256_permute2x128_si256::<0x31>(xp, yp);
+                _mm256_storeu_si256(ptr.add(i) as *mut __m256i, o0);
+                _mm256_storeu_si256(ptr.add(i + 4) as *mut __m256i, o1);
+                i += 8;
+                t_off += 4;
+            }
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub unsafe fn inverse_bitrev_unscaled_lazy_avx2(a: &mut [u64], t: &NttQTables) {
+            let n = t.n;
+            assert_eq!(a.len(), n);
+            if n < 8 {
+                super::inverse_bitrev_unscaled_lazy_scalar(a, t);
+                return;
+            }
+            gs_stage_t1_slice_avx2(a, &t.inv_t1, 0);
+            gs_stage_t2_slice_avx2(a, &t.inv_t2, 0);
+            let mut half = 4usize;
+            let mut m = n >> 2;
+            while m > 1 {
+                let h = m >> 1;
+                for (blk, &(w, ws)) in a.chunks_exact_mut(2 * half).zip(&t.inv_tw[h..m]) {
+                    let (lo, hi) = blk.split_at_mut(half);
+                    gs_block_avx2(lo, hi, w, ws);
+                }
+                half <<= 1;
+                m = h;
+            }
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub unsafe fn inverse_bitrev_scaled_avx2(a: &mut [u64], t: &NttQTables) {
+            let n = t.n;
+            assert_eq!(a.len(), n);
+            if n < 8 {
+                super::inverse_bitrev_scaled_scalar(a, t);
+                return;
+            }
+            gs_stage_t1_slice_avx2(a, &t.inv_t1, 0);
+            gs_stage_t2_slice_avx2(a, &t.inv_t2, 0);
+            let mut half = 4usize;
+            let mut m = n >> 2;
+            while m > 2 {
+                let h = m >> 1;
+                for (blk, &(w, ws)) in a.chunks_exact_mut(2 * half).zip(&t.inv_tw[h..m]) {
+                    let (lo, hi) = blk.split_at_mut(half);
+                    gs_block_avx2(lo, hi, w, ws);
+                }
+                half <<= 1;
+                m = h;
+            }
+            let (lo, hi) = a.split_at_mut(half);
+            gs_last_scaled_block_avx2(lo, hi, t.n_inv, t.w1_n_inv);
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub unsafe fn pointwise_mul_q_avx2(a: &[u64], b: &[u64], out: &mut [u64]) {
+            let n = out.len();
+            let m29 = _mm256_set1_epi64x(M29 as i64);
+            let m30 = _mm256_set1_epi64x(M30 as i64);
+            let m58 = _mm256_set1_epi64x(M58 as i64);
+            let q_vec = _mm256_set1_epi64x(Q_STREAM as i64);
+            let two_q = _mm256_set1_epi64x(TWO_Q as i64);
+            let zero = _mm256_setzero_si256();
+            let mut i = 0usize;
+            while i + 4 <= n {
+                let va = _mm256_loadu_si256(a.as_ptr().add(i) as *const __m256i);
+                let vb = _mm256_loadu_si256(b.as_ptr().add(i) as *const __m256i);
+                let prod = mul_q_x4(va, vb, m29, m30, m58, q_vec, two_q, zero);
+                _mm256_storeu_si256(out.as_mut_ptr().add(i) as *mut __m256i, prod);
+                i += 4;
+            }
+            while i < n {
+                out[i] = super::mulq(a[i], b[i]);
+                i += 1;
+            }
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub unsafe fn pointwise_dot2_q_avx2(a1: &[u64], s1: &[u64], a2: &[u64], s2: &[u64], out: &mut [u64]) {
+            let n = out.len();
+            let m29 = _mm256_set1_epi64x(M29 as i64);
+            let m30 = _mm256_set1_epi64x(M30 as i64);
+            let m58 = _mm256_set1_epi64x(M58 as i64);
+            let q_vec = _mm256_set1_epi64x(Q_STREAM as i64);
+            let two_q = _mm256_set1_epi64x(TWO_Q as i64);
+            let zero = _mm256_setzero_si256();
+            let mut i = 0usize;
+            while i + 4 <= n {
+                let p1 = mul_q_x4(
+                    _mm256_loadu_si256(a1.as_ptr().add(i) as *const __m256i),
+                    _mm256_loadu_si256(s1.as_ptr().add(i) as *const __m256i),
+                    m29, m30, m58, q_vec, two_q, zero,
+                );
+                let p2 = mul_q_x4(
+                    _mm256_loadu_si256(a2.as_ptr().add(i) as *const __m256i),
+                    _mm256_loadu_si256(s2.as_ptr().add(i) as *const __m256i),
+                    m29, m30, m58, q_vec, two_q, zero,
+                );
+                _mm256_storeu_si256(
+                    out.as_mut_ptr().add(i) as *mut __m256i,
+                    add_q_x4(p1, p2, q_vec, zero),
+                );
+                i += 4;
+            }
+            while i < n {
+                out[i] = super::addq(super::mulq(a1[i], s1[i]), super::mulq(a2[i], s2[i]));
+                i += 1;
+            }
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub unsafe fn pointwise_decrypt_phase_q_avx2(a1: &[u64], a2: &[u64], u_hat: &[u64], out: &mut [u64]) {
+            let n = out.len();
+            let m29 = _mm256_set1_epi64x(M29 as i64);
+            let m30 = _mm256_set1_epi64x(M30 as i64);
+            let m58 = _mm256_set1_epi64x(M58 as i64);
+            let q_vec = _mm256_set1_epi64x(Q_STREAM as i64);
+            let two_q = _mm256_set1_epi64x(TWO_Q as i64);
+            let zero = _mm256_setzero_si256();
+            let mut i = 0usize;
+            while i + 4 <= n {
+                let va1 = _mm256_loadu_si256(a1.as_ptr().add(i) as *const __m256i);
+                let va2 = _mm256_loadu_si256(a2.as_ptr().add(i) as *const __m256i);
+                let vu = _mm256_loadu_si256(u_hat.as_ptr().add(i) as *const __m256i);
+                // Load [u[n-i-4], u[n-i-3], u[n-i-2], u[n-i-1]] and reverse lanes to [u[n-1-i], u[n-2-i], u[n-3-i], u[n-4-i]].
+                let vu_rev_raw = _mm256_loadu_si256(u_hat.as_ptr().add(n - i - 4) as *const __m256i);
+                let vu_rev = _mm256_permute4x64_epi64::<0x1B>(vu_rev_raw);
+                let p1 = mul_q_x4(va1, vu, m29, m30, m58, q_vec, two_q, zero);
+                let p2 = mul_q_x4(va2, vu_rev, m29, m30, m58, q_vec, two_q, zero);
+                _mm256_storeu_si256(
+                    out.as_mut_ptr().add(i) as *mut __m256i,
+                    add_q_x4(p1, p2, q_vec, zero),
+                );
+                i += 4;
+            }
+            while i < n {
+                out[i] = super::addq(
+                    super::mulq(a1[i], u_hat[i]),
+                    super::mulq(a2[i], u_hat[n - 1 - i]),
+                );
+                i += 1;
+            }
+        }
+
+        /// Fused `acc[i] = red_2q(acc[i] + mul_shoup62_lazy(x[i], w[i], ws62[i]))` for `acc[i] < 2Q`, `x[i] < 4Q`.
+        #[target_feature(enable = "avx2")]
+        pub unsafe fn pointwise_mul_shoup_acc_lazy_avx2(acc: &mut [u64], x: &[u64], w: &[u64], ws62: &[u64]) {
+            let n = acc.len();
+            let two_q = _mm256_set1_epi64x(TWO_Q as i64);
+            let zero = _mm256_setzero_si256();
+            let mut i = 0usize;
+            while i + 4 <= n {
+                let va = _mm256_loadu_si256(acc.as_ptr().add(i) as *const __m256i);
+                let vx = _mm256_loadu_si256(x.as_ptr().add(i) as *const __m256i);
+                let vw = _mm256_loadu_si256(w.as_ptr().add(i) as *const __m256i);
+                let vws = _mm256_loadu_si256(ws62.as_ptr().add(i) as *const __m256i);
+                let w_hi = _mm256_srli_epi64::<32>(vw);
+                let ws_hi = _mm256_srli_epi64::<32>(vws);
+                let prod = mul_shoup62_lazy_x4(vx, vw, w_hi, vws, ws_hi);
+                let sum = red_q_x4(_mm256_add_epi64(va, prod), two_q, zero);
+                _mm256_storeu_si256(acc.as_mut_ptr().add(i) as *mut __m256i, sum);
+                i += 4;
+            }
+            while i < n {
+                acc[i] = super::red_2q(acc[i].wrapping_add(super::mul_shoup62_lazy(x[i], w[i], ws62[i])));
+                i += 1;
+            }
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub unsafe fn mul_scalar_shoup_q_inplace_avx2(a: &mut [u64], w: u64, ws62: u64) {
+            let n = a.len();
+            let q_vec = _mm256_set1_epi64x(Q_STREAM as i64);
+            let zero = _mm256_setzero_si256();
+            let w_lo = _mm256_set1_epi64x((w & 0xffff_ffff) as i64);
+            let w_hi = _mm256_set1_epi64x((w >> 32) as i64);
+            let ws_lo = _mm256_set1_epi64x((ws62 & 0xffff_ffff) as i64);
+            let ws_hi = _mm256_set1_epi64x((ws62 >> 32) as i64);
+            let mut i = 0usize;
+            while i + 4 <= n {
+                let va = _mm256_loadu_si256(a.as_ptr().add(i) as *const __m256i);
+                let prod = red_q_x4(mul_shoup62_lazy_x4(va, w_lo, w_hi, ws_lo, ws_hi), q_vec, zero);
+                _mm256_storeu_si256(a.as_mut_ptr().add(i) as *mut __m256i, prod);
+                i += 4;
+            }
+            while i < n {
+                a[i] = super::mul_shoup62_q(a[i], w, ws62);
+                i += 1;
+            }
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub unsafe fn fwht_block_q_avx2(chunk: &mut [u64]) {
+            let block = chunk.len();
+            let q_vec = _mm256_set1_epi64x(Q_STREAM as i64);
+            let zero = _mm256_setzero_si256();
+            let mut h = 1usize;
+            while h < block && h < 4 {
+                let mut base = 0usize;
+                while base < block {
+                    for i in base..base + h {
+                        let (a, b) = (chunk[i], chunk[i + h]);
+                        chunk[i] = super::addq(a, b);
+                        chunk[i + h] = if a >= b { a.wrapping_sub(b) } else { a.wrapping_add(Q_STREAM).wrapping_sub(b) };
+                    }
+                    base += 2 * h;
+                }
+                h <<= 1;
+            }
+            let ptr = chunk.as_mut_ptr();
+            while h < block {
+                let mut base = 0usize;
+                while base < block {
+                    let mut i = 0usize;
+                    while i + 4 <= h {
+                        let va = _mm256_loadu_si256(ptr.add(base + i) as *const __m256i);
+                        let vb = _mm256_loadu_si256(ptr.add(base + i + h) as *const __m256i);
+                        _mm256_storeu_si256(ptr.add(base + i) as *mut __m256i, add_q_x4(va, vb, q_vec, zero));
+                        _mm256_storeu_si256(ptr.add(base + i + h) as *mut __m256i, sub_q_x4(va, vb, q_vec, zero));
+                        i += 4;
+                    }
+                    base += 2 * h;
+                }
+                h <<= 1;
+            }
+        }
+    }
+
+    // ---- NEON aarch64 kernels (2-wide u64) ----
+
+    #[cfg(target_arch = "aarch64")]
+    mod neon {
+        use super::{NttQTables, Q_STREAM, TWO_Q};
+        use core::arch::aarch64::*;
+
+        const M29: u64 = (1u64 << 29) - 1;
+        const M30: u64 = (1u64 << 30) - 1;
+        const M58: u64 = (1u64 << 58) - 1;
+
+        #[target_feature(enable = "neon")]
+        #[inline]
+        unsafe fn red_q_x2(x: uint64x2_t, q_vec: uint64x2_t) -> uint64x2_t {
+            let ge = vcgeq_u64(x, q_vec);
+            vsubq_u64(x, vandq_u64(ge, q_vec))
+        }
+
+        #[target_feature(enable = "neon")]
+        #[inline]
+        unsafe fn add_q_x2(a: uint64x2_t, b: uint64x2_t, q_vec: uint64x2_t) -> uint64x2_t {
+            red_q_x2(vaddq_u64(a, b), q_vec)
+        }
+
+        #[target_feature(enable = "neon")]
+        #[inline]
+        unsafe fn sub_q_x2(a: uint64x2_t, b: uint64x2_t, q_vec: uint64x2_t) -> uint64x2_t {
+            let lt = vcltq_u64(a, b);
+            vaddq_u64(vsubq_u64(a, b), vandq_u64(lt, q_vec))
+        }
+
+        #[target_feature(enable = "neon")]
+        #[inline]
+        unsafe fn mul_shoup62_lazy_x2(
+            a: uint64x2_t,
+            w_lo: uint32x2_t,
+            w_hi: uint32x2_t,
+            ws_lo: uint32x2_t,
+            ws_hi: uint32x2_t,
+        ) -> uint64x2_t {
+            let a_lo = vmovn_u64(a);
+            let a_hi = vshrn_n_u64::<32>(a);
+            let p00 = vmull_u32(a_lo, ws_lo);
+            let mid = vaddq_u64(
+                vmlal_u32(vmull_u32(a_lo, ws_hi), a_hi, ws_lo),
+                vshrq_n_u64::<32>(p00),
+            );
+            let p11 = vmull_u32(a_hi, ws_hi);
+            let q_hat = vaddq_u64(vshlq_n_u64::<2>(p11), vshrq_n_u64::<30>(mid));
+
+            let aw_lo = vmull_u32(a_lo, w_lo);
+            let aw_mid = vmlal_u32(vmull_u32(a_lo, w_hi), a_hi, w_lo);
+            let aw = vaddq_u64(aw_lo, vshlq_n_u64::<32>(aw_mid));
+
+            let q9 = vaddq_u64(vshlq_n_u64::<3>(q_hat), q_hat);
+            let qq = vsubq_u64(
+                vaddq_u64(vshlq_n_u64::<58>(q_hat), q_hat),
+                vshlq_n_u64::<28>(q9),
+            );
+            vsubq_u64(aw, qq)
+        }
+
+        #[target_feature(enable = "neon")]
+        #[inline]
+        unsafe fn mul_q_x2(
+            a: uint64x2_t,
+            b: uint64x2_t,
+            m29: uint64x2_t,
+            m30: uint64x2_t,
+            m58: uint64x2_t,
+            q_vec: uint64x2_t,
+            two_q: uint64x2_t,
+        ) -> uint64x2_t {
+            let a0 = vmovn_u64(vandq_u64(a, m29));
+            let a1 = vmovn_u64(vshrq_n_u64::<29>(a));
+            let b0 = vmovn_u64(vandq_u64(b, m29));
+            let b1 = vmovn_u64(vshrq_n_u64::<29>(b));
+
+            let p00 = vmull_u32(a0, b0);
+            let pmid = vmlal_u32(vmull_u32(a0, b1), a1, b0);
+            let p11 = vmull_u32(a1, b1);
+
+            let t0 = vaddq_u64(p00, vshlq_n_u64::<29>(vandq_u64(pmid, m29)));
+            let x0 = vandq_u64(t0, m58);
+            let x1 = vaddq_u64(vaddq_u64(p11, vshrq_n_u64::<29>(pmid)), vshrq_n_u64::<58>(t0));
+
+            let lo = vandq_u64(x1, m30);
+            let hi = vshrq_n_u64::<30>(x1);
+            let lo9 = vaddq_u64(vshlq_n_u64::<3>(lo), lo);
+            let hi9 = vaddq_u64(vshlq_n_u64::<3>(hi), hi);
+            let hi81 = vaddq_u64(vshlq_n_u64::<3>(hi9), hi9);
+            let s = vaddq_u64(lo9, hi81);
+            let s_lo = vandq_u64(s, m30);
+            let s_hi = vshrq_n_u64::<30>(s);
+            let s_hi9 = vaddq_u64(vshlq_n_u64::<3>(s_hi), s_hi);
+
+            let pos = vaddq_u64(vaddq_u64(x0, two_q), vshlq_n_u64::<28>(vaddq_u64(s_lo, s_hi9)));
+            let neg = vaddq_u64(vaddq_u64(x1, hi9), s_hi);
+            let t = vsubq_u64(pos, neg);
+
+            let qt = vshrq_n_u64::<58>(t);
+            let qt9 = vaddq_u64(vshlq_n_u64::<3>(qt), qt);
+            let qt_f = vsubq_u64(vshlq_n_u64::<28>(qt9), qt);
+            let r = vaddq_u64(vandq_u64(t, m58), qt_f);
+            red_q_x2(r, q_vec)
+        }
+
+        #[target_feature(enable = "neon")]
+        pub unsafe fn ct_block_neon(lo: &mut [u64], hi: &mut [u64], w: u64, ws62: u64) {
+            let len = lo.len();
+            let two_q = vdupq_n_u64(TWO_Q);
+            let w_lo = vdup_n_u32(w as u32);
+            let w_hi = vdup_n_u32((w >> 32) as u32);
+            let ws_lo = vdup_n_u32(ws62 as u32);
+            let ws_hi = vdup_n_u32((ws62 >> 32) as u32);
+            let lp = lo.as_mut_ptr();
+            let hp = hi.as_mut_ptr();
+            let mut j = 0usize;
+            while j + 2 <= len {
+                let x = vld1q_u64(lp.add(j));
+                let y = vld1q_u64(hp.add(j));
+                let u = red_q_x2(x, two_q);
+                let v = mul_shoup62_lazy_x2(y, w_lo, w_hi, ws_lo, ws_hi);
+                vst1q_u64(lp.add(j), vaddq_u64(u, v));
+                vst1q_u64(hp.add(j), vsubq_u64(vaddq_u64(u, two_q), v));
+                j += 2;
+            }
+            if j < len {
+                super::ct_block_scalar(&mut lo[j..], &mut hi[j..], w, ws62);
+            }
+        }
+
+        #[target_feature(enable = "neon")]
+        pub unsafe fn forward_bitrev_neon(a: &mut [u64], t: &NttQTables) {
+            let n = t.n;
+            assert_eq!(a.len(), n);
+            let (mut half, mut m) = (n >> 1, 1usize);
+            while half >= 2 {
+                for (blk, &(w, ws)) in a.chunks_exact_mut(2 * half).zip(&t.fwd_tw[m..2 * m]) {
+                    let (lo, hi) = blk.split_at_mut(half);
+                    ct_block_neon(lo, hi, w, ws);
+                }
+                m <<= 1;
+                half >>= 1;
+            }
+            // Final stage half == 1 (2 blocks = 4 elements per step).
+            let q_vec = vdupq_n_u64(Q_STREAM);
+            let two_q = vdupq_n_u64(TWO_Q);
+            let ptr = a.as_mut_ptr();
+            let tw = &t.fwd_tw[m..2 * m];
+            let mut k = 0usize;
+            while k + 2 <= tw.len() {
+                let v0 = vld1q_u64(ptr.add(2 * k));
+                let v1 = vld1q_u64(ptr.add(2 * k + 2));
+                let x = vuzp1q_u64(v0, v1);
+                let y = vuzp2q_u64(v0, v1);
+                let (w0, s0) = tw[k];
+                let (w1, s1) = tw[k + 1];
+                let w_lo = vld1_u32([w0 as u32, w1 as u32].as_ptr());
+                let w_hi = vld1_u32([(w0 >> 32) as u32, (w1 >> 32) as u32].as_ptr());
+                let ws_lo = vld1_u32([s0 as u32, s1 as u32].as_ptr());
+                let ws_hi = vld1_u32([(s0 >> 32) as u32, (s1 >> 32) as u32].as_ptr());
+                let u = red_q_x2(x, two_q);
+                let v = mul_shoup62_lazy_x2(y, w_lo, w_hi, ws_lo, ws_hi);
+                let xp = red_q_x2(red_q_x2(vaddq_u64(u, v), two_q), q_vec);
+                let yp = red_q_x2(red_q_x2(vsubq_u64(vaddq_u64(u, two_q), v), two_q), q_vec);
+                vst1q_u64(ptr.add(2 * k), vzip1q_u64(xp, yp));
+                vst1q_u64(ptr.add(2 * k + 2), vzip2q_u64(xp, yp));
+                k += 2;
+            }
+        }
+
+        #[target_feature(enable = "neon")]
+        pub unsafe fn gs_block_neon(lo: &mut [u64], hi: &mut [u64], w: u64, ws62: u64) {
+            let len = lo.len();
+            let two_q = vdupq_n_u64(TWO_Q);
+            let w_lo = vdup_n_u32(w as u32);
+            let w_hi = vdup_n_u32((w >> 32) as u32);
+            let ws_lo = vdup_n_u32(ws62 as u32);
+            let ws_hi = vdup_n_u32((ws62 >> 32) as u32);
+            let lp = lo.as_mut_ptr();
+            let hp = hi.as_mut_ptr();
+            let mut j = 0usize;
+            while j + 2 <= len {
+                let u = vld1q_u64(lp.add(j));
+                let v = vld1q_u64(hp.add(j));
+                let xp = red_q_x2(vaddq_u64(u, v), two_q);
+                let diff = vsubq_u64(vaddq_u64(u, two_q), v);
+                let yp = mul_shoup62_lazy_x2(diff, w_lo, w_hi, ws_lo, ws_hi);
+                vst1q_u64(lp.add(j), xp);
+                vst1q_u64(hp.add(j), yp);
+                j += 2;
+            }
+            if j < len {
+                super::gs_block_scalar(&mut lo[j..], &mut hi[j..], w, ws62);
+            }
+        }
+
+        #[target_feature(enable = "neon")]
+        pub unsafe fn gs_last_scaled_block_neon(
+            lo: &mut [u64],
+            hi: &mut [u64],
+            n_inv: (u64, u64),
+            w1_n_inv: (u64, u64),
+        ) {
+            let len = lo.len();
+            let q_vec = vdupq_n_u64(Q_STREAM);
+            let two_q = vdupq_n_u64(TWO_Q);
+            let ni_lo = vdup_n_u32(n_inv.0 as u32);
+            let ni_hi = vdup_n_u32((n_inv.0 >> 32) as u32);
+            let nis_lo = vdup_n_u32(n_inv.1 as u32);
+            let nis_hi = vdup_n_u32((n_inv.1 >> 32) as u32);
+            let wn_lo = vdup_n_u32(w1_n_inv.0 as u32);
+            let wn_hi = vdup_n_u32((w1_n_inv.0 >> 32) as u32);
+            let wns_lo = vdup_n_u32(w1_n_inv.1 as u32);
+            let wns_hi = vdup_n_u32((w1_n_inv.1 >> 32) as u32);
+            let lp = lo.as_mut_ptr();
+            let hp = hi.as_mut_ptr();
+            let mut j = 0usize;
+            while j + 2 <= len {
+                let u = vld1q_u64(lp.add(j));
+                let v = vld1q_u64(hp.add(j));
+                let xp = red_q_x2(mul_shoup62_lazy_x2(vaddq_u64(u, v), ni_lo, ni_hi, nis_lo, nis_hi), q_vec);
+                let diff = vsubq_u64(vaddq_u64(u, two_q), v);
+                let yp = red_q_x2(mul_shoup62_lazy_x2(diff, wn_lo, wn_hi, wns_lo, wns_hi), q_vec);
+                vst1q_u64(lp.add(j), xp);
+                vst1q_u64(hp.add(j), yp);
+                j += 2;
+            }
+            if j < len {
+                super::gs_last_scaled_block_scalar(&mut lo[j..], &mut hi[j..], n_inv, w1_n_inv);
+            }
+        }
+
+        #[target_feature(enable = "neon")]
+        unsafe fn gs_stage_t1_neon(a: &mut [u64], tw: &[(u64, u64)]) {
+            let two_q = vdupq_n_u64(TWO_Q);
+            let ptr = a.as_mut_ptr();
+            let mut k = 0usize;
+            while k + 2 <= tw.len() {
+                let v0 = vld1q_u64(ptr.add(2 * k));
+                let v1 = vld1q_u64(ptr.add(2 * k + 2));
+                let u = vuzp1q_u64(v0, v1);
+                let v = vuzp2q_u64(v0, v1);
+                let (w0, s0) = tw[k];
+                let (w1, s1) = tw[k + 1];
+                let w_lo = vld1_u32([w0 as u32, w1 as u32].as_ptr());
+                let w_hi = vld1_u32([(w0 >> 32) as u32, (w1 >> 32) as u32].as_ptr());
+                let ws_lo = vld1_u32([s0 as u32, s1 as u32].as_ptr());
+                let ws_hi = vld1_u32([(s0 >> 32) as u32, (s1 >> 32) as u32].as_ptr());
+                let xp = red_q_x2(vaddq_u64(u, v), two_q);
+                let diff = vsubq_u64(vaddq_u64(u, two_q), v);
+                let yp = mul_shoup62_lazy_x2(diff, w_lo, w_hi, ws_lo, ws_hi);
+                vst1q_u64(ptr.add(2 * k), vzip1q_u64(xp, yp));
+                vst1q_u64(ptr.add(2 * k + 2), vzip2q_u64(xp, yp));
+                k += 2;
+            }
+        }
+
+        #[target_feature(enable = "neon")]
+        pub unsafe fn inverse_bitrev_unscaled_lazy_neon(a: &mut [u64], t: &NttQTables) {
+            let n = t.n;
+            assert_eq!(a.len(), n);
+            let half_n = n >> 1;
+            gs_stage_t1_neon(a, &t.inv_tw[half_n..n]);
+            let mut half = 2usize;
+            let mut m = half_n;
+            while m > 1 {
+                let h = m >> 1;
+                for (blk, &(w, ws)) in a.chunks_exact_mut(2 * half).zip(&t.inv_tw[h..m]) {
+                    let (lo, hi) = blk.split_at_mut(half);
+                    gs_block_neon(lo, hi, w, ws);
+                }
+                half <<= 1;
+                m = h;
+            }
+        }
+
+        #[target_feature(enable = "neon")]
+        pub unsafe fn inverse_bitrev_scaled_neon(a: &mut [u64], t: &NttQTables) {
+            let n = t.n;
+            assert_eq!(a.len(), n);
+            let half_n = n >> 1;
+            gs_stage_t1_neon(a, &t.inv_tw[half_n..n]);
+            let mut half = 2usize;
+            let mut m = half_n;
+            while m > 2 {
+                let h = m >> 1;
+                for (blk, &(w, ws)) in a.chunks_exact_mut(2 * half).zip(&t.inv_tw[h..m]) {
+                    let (lo, hi) = blk.split_at_mut(half);
+                    gs_block_neon(lo, hi, w, ws);
+                }
+                half <<= 1;
+                m = h;
+            }
+            let (lo, hi) = a.split_at_mut(half);
+            gs_last_scaled_block_neon(lo, hi, t.n_inv, t.w1_n_inv);
+        }
+
+        #[target_feature(enable = "neon")]
+        pub unsafe fn pointwise_mul_q_neon(a: &[u64], b: &[u64], out: &mut [u64]) {
+            let n = out.len();
+            let m29 = vdupq_n_u64(M29);
+            let m30 = vdupq_n_u64(M30);
+            let m58 = vdupq_n_u64(M58);
+            let q_vec = vdupq_n_u64(Q_STREAM);
+            let two_q = vdupq_n_u64(TWO_Q);
+            let mut i = 0usize;
+            while i + 2 <= n {
+                let va = vld1q_u64(a.as_ptr().add(i));
+                let vb = vld1q_u64(b.as_ptr().add(i));
+                vst1q_u64(out.as_mut_ptr().add(i), mul_q_x2(va, vb, m29, m30, m58, q_vec, two_q));
+                i += 2;
+            }
+            while i < n {
+                out[i] = super::mulq(a[i], b[i]);
+                i += 1;
+            }
+        }
+
+        #[target_feature(enable = "neon")]
+        pub unsafe fn pointwise_dot2_q_neon(a1: &[u64], s1: &[u64], a2: &[u64], s2: &[u64], out: &mut [u64]) {
+            let n = out.len();
+            let m29 = vdupq_n_u64(M29);
+            let m30 = vdupq_n_u64(M30);
+            let m58 = vdupq_n_u64(M58);
+            let q_vec = vdupq_n_u64(Q_STREAM);
+            let two_q = vdupq_n_u64(TWO_Q);
+            let mut i = 0usize;
+            while i + 2 <= n {
+                let p1 = mul_q_x2(vld1q_u64(a1.as_ptr().add(i)), vld1q_u64(s1.as_ptr().add(i)), m29, m30, m58, q_vec, two_q);
+                let p2 = mul_q_x2(vld1q_u64(a2.as_ptr().add(i)), vld1q_u64(s2.as_ptr().add(i)), m29, m30, m58, q_vec, two_q);
+                vst1q_u64(out.as_mut_ptr().add(i), add_q_x2(p1, p2, q_vec));
+                i += 2;
+            }
+            while i < n {
+                out[i] = super::addq(super::mulq(a1[i], s1[i]), super::mulq(a2[i], s2[i]));
+                i += 1;
+            }
+        }
+
+        #[target_feature(enable = "neon")]
+        pub unsafe fn pointwise_decrypt_phase_q_neon(a1: &[u64], a2: &[u64], u_hat: &[u64], out: &mut [u64]) {
+            let n = out.len();
+            let m29 = vdupq_n_u64(M29);
+            let m30 = vdupq_n_u64(M30);
+            let m58 = vdupq_n_u64(M58);
+            let q_vec = vdupq_n_u64(Q_STREAM);
+            let two_q = vdupq_n_u64(TWO_Q);
+            let mut i = 0usize;
+            while i + 2 <= n {
+                let va1 = vld1q_u64(a1.as_ptr().add(i));
+                let va2 = vld1q_u64(a2.as_ptr().add(i));
+                let vu = vld1q_u64(u_hat.as_ptr().add(i));
+                let vu_rev_raw = vld1q_u64(u_hat.as_ptr().add(n - i - 2));
+                let vu_rev = vextq_u64::<1>(vu_rev_raw, vu_rev_raw);
+                let p1 = mul_q_x2(va1, vu, m29, m30, m58, q_vec, two_q);
+                let p2 = mul_q_x2(va2, vu_rev, m29, m30, m58, q_vec, two_q);
+                vst1q_u64(out.as_mut_ptr().add(i), add_q_x2(p1, p2, q_vec));
+                i += 2;
+            }
+            while i < n {
+                out[i] = super::addq(super::mulq(a1[i], u_hat[i]), super::mulq(a2[i], u_hat[n - 1 - i]));
+                i += 1;
+            }
+        }
+
+        #[target_feature(enable = "neon")]
+        pub unsafe fn pointwise_mul_shoup_acc_lazy_neon(acc: &mut [u64], x: &[u64], w: &[u64], ws62: &[u64]) {
+            let n = acc.len();
+            let two_q = vdupq_n_u64(TWO_Q);
+            let mut i = 0usize;
+            while i + 2 <= n {
+                let va = vld1q_u64(acc.as_ptr().add(i));
+                let vx = vld1q_u64(x.as_ptr().add(i));
+                let vw = vld1q_u64(w.as_ptr().add(i));
+                let vws = vld1q_u64(ws62.as_ptr().add(i));
+                let prod = mul_shoup62_lazy_x2(
+                    vx,
+                    vmovn_u64(vw),
+                    vshrn_n_u64::<32>(vw),
+                    vmovn_u64(vws),
+                    vshrn_n_u64::<32>(vws),
+                );
+                vst1q_u64(acc.as_mut_ptr().add(i), red_q_x2(vaddq_u64(va, prod), two_q));
+                i += 2;
+            }
+            while i < n {
+                acc[i] = super::red_2q(acc[i].wrapping_add(super::mul_shoup62_lazy(x[i], w[i], ws62[i])));
+                i += 1;
+            }
+        }
+
+        #[target_feature(enable = "neon")]
+        pub unsafe fn mul_scalar_shoup_q_inplace_neon(a: &mut [u64], w: u64, ws62: u64) {
+            let n = a.len();
+            let q_vec = vdupq_n_u64(Q_STREAM);
+            let w_lo = vdup_n_u32(w as u32);
+            let w_hi = vdup_n_u32((w >> 32) as u32);
+            let ws_lo = vdup_n_u32(ws62 as u32);
+            let ws_hi = vdup_n_u32((ws62 >> 32) as u32);
+            let mut i = 0usize;
+            while i + 2 <= n {
+                let va = vld1q_u64(a.as_ptr().add(i));
+                let prod = red_q_x2(mul_shoup62_lazy_x2(va, w_lo, w_hi, ws_lo, ws_hi), q_vec);
+                vst1q_u64(a.as_mut_ptr().add(i), prod);
+                i += 2;
+            }
+            while i < n {
+                a[i] = super::mul_shoup62_q(a[i], w, ws62);
+                i += 1;
+            }
+        }
+
+        #[target_feature(enable = "neon")]
+        pub unsafe fn fwht_block_q_neon(chunk: &mut [u64]) {
+            let block = chunk.len();
+            let q_vec = vdupq_n_u64(Q_STREAM);
+            if block >= 2 {
+                let mut base = 0usize;
+                while base < block {
+                    let (a, b) = (chunk[base], chunk[base + 1]);
+                    chunk[base] = super::addq(a, b);
+                    chunk[base + 1] = if a >= b { a.wrapping_sub(b) } else { a.wrapping_add(Q_STREAM).wrapping_sub(b) };
+                    base += 2;
+                }
+            }
+            let ptr = chunk.as_mut_ptr();
+            let mut h = 2usize;
+            while h < block {
+                let mut base = 0usize;
+                while base < block {
+                    let mut i = 0usize;
+                    while i + 2 <= h {
+                        let va = vld1q_u64(ptr.add(base + i));
+                        let vb = vld1q_u64(ptr.add(base + i + h));
+                        vst1q_u64(ptr.add(base + i), add_q_x2(va, vb, q_vec));
+                        vst1q_u64(ptr.add(base + i + h), sub_q_x2(va, vb, q_vec));
+                        i += 2;
+                    }
+                    base += 2 * h;
+                }
+                h <<= 1;
+            }
+        }
+    }
+
+    // ---- Runtime-dispatched public entry points ----
+
+    /// Forward Cooley-Tukey negacyclic NTT (natural order -> bit-reversed order, canonical `[0, Q_STREAM)`).
+    #[inline]
+    pub fn forward_bitrev(a: &mut [u64], t: &NttQTables) {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 verified via runtime CPUID; `a.len() == t.n` checked inside.
+            unsafe { avx2::forward_bitrev_avx2(a, t) };
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON verified via runtime detection; `a.len() == t.n` checked inside.
+            unsafe { neon::forward_bitrev_neon(a, t) };
+            return;
+        }
+        forward_bitrev_scalar(a, t);
+    }
+
+    /// Unscaled Gentleman-Sande inverse NTT (bit-reversed order -> natural order, lazy output in `[0, 2*Q_STREAM)`).
+    #[inline]
+    pub fn inverse_bitrev_unscaled_lazy(a: &mut [u64], t: &NttQTables) {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 verified via runtime CPUID; `a.len() == t.n` checked inside.
+            unsafe { avx2::inverse_bitrev_unscaled_lazy_avx2(a, t) };
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON verified via runtime detection; `a.len() == t.n` checked inside.
+            unsafe { neon::inverse_bitrev_unscaled_lazy_neon(a, t) };
+            return;
+        }
+        inverse_bitrev_unscaled_lazy_scalar(a, t);
+    }
+
+    /// Scaled Gentleman-Sande inverse NTT (bit-reversed order -> natural order, fused `n^{-1}` scaling, canonical `[0, Q_STREAM)`).
+    #[inline]
+    pub fn inverse_bitrev_scaled(a: &mut [u64], t: &NttQTables) {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 verified via runtime CPUID; `a.len() == t.n` checked inside.
+            unsafe { avx2::inverse_bitrev_scaled_avx2(a, t) };
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON verified via runtime detection; `a.len() == t.n` checked inside.
+            unsafe { neon::inverse_bitrev_scaled_neon(a, t) };
+            return;
+        }
+        inverse_bitrev_scaled_scalar(a, t);
+    }
+
+    /// Single Gentleman-Sande butterfly block on contiguous `(lo, hi)` (used by parallel inverse NTT).
+    #[inline]
+    pub fn gs_block(lo: &mut [u64], hi: &mut [u64], w: u64, ws62: u64) {
+        #[cfg(target_arch = "x86_64")]
+        if lo.len() >= 4 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 verified; lengths checked by caller.
+            unsafe { avx2::gs_block_avx2(lo, hi, w, ws62) };
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if lo.len() >= 2 && std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON verified; lengths checked by caller.
+            unsafe { neon::gs_block_neon(lo, hi, w, ws62) };
+            return;
+        }
+        gs_block_scalar(lo, hi, w, ws62);
+    }
+
+    /// Final scaled Gentleman-Sande butterfly block on contiguous `(lo, hi)`.
+    #[inline]
+    pub fn gs_last_scaled_block(lo: &mut [u64], hi: &mut [u64], n_inv: (u64, u64), w1_n_inv: (u64, u64)) {
+        #[cfg(target_arch = "x86_64")]
+        if lo.len() >= 4 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 verified; lengths checked by caller.
+            unsafe { avx2::gs_last_scaled_block_avx2(lo, hi, n_inv, w1_n_inv) };
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if lo.len() >= 2 && std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON verified; lengths checked by caller.
+            unsafe { neon::gs_last_scaled_block_neon(lo, hi, n_inv, w1_n_inv) };
+            return;
+        }
+        gs_last_scaled_block_scalar(lo, hi, n_inv, w1_n_inv);
+    }
+
+    /// Worker-slice Gentleman-Sande `t == 1` stage (`a` holds `2 * blocks` elements, `block_start` is multiple of 4).
+    #[inline]
+    pub fn gs_stage_t1_slice(a: &mut [u64], t: &NttQTables, block_start: usize) {
+        #[cfg(target_arch = "x86_64")]
+        if a.len() >= 8 && (a.len() & 7) == 0 && (block_start & 3) == 0 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 verified; bounds checked (`block_start + a.len()/2 <= t.n/2`).
+            unsafe { avx2::gs_stage_t1_slice_avx2(a, &t.inv_t1, block_start) };
+            return;
+        }
+        let h = t.n >> 1;
+        for (k, blk) in a.chunks_exact_mut(2).enumerate() {
+            let (w, ws) = t.inv_tw[h + block_start + k];
+            let (u, v) = (blk[0], blk[1]);
+            blk[0] = red_2q(u.wrapping_add(v));
+            blk[1] = mul_shoup62_lazy(u.wrapping_add(TWO_Q).wrapping_sub(v), w, ws);
+        }
+    }
+
+    /// Worker-slice Gentleman-Sande `t == 2` stage (`a` holds `4 * blocks` elements, `block_start` is even).
+    #[inline]
+    pub fn gs_stage_t2_slice(a: &mut [u64], t: &NttQTables, block_start: usize) {
+        #[cfg(target_arch = "x86_64")]
+        if a.len() >= 8 && (a.len() & 7) == 0 && (block_start & 1) == 0 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 verified; `tw_start = 2 * block_start`, `a.len()/2` entries exist in `inv_t2`.
+            unsafe { avx2::gs_stage_t2_slice_avx2(a, &t.inv_t2, block_start * 2) };
+            return;
+        }
+        let h = t.n >> 2;
+        for (k, blk) in a.chunks_exact_mut(4).enumerate() {
+            let (w, ws) = t.inv_tw[h + block_start + k];
+            let (lo, hi) = blk.split_at_mut(2);
+            gs_block_scalar(lo, hi, w, ws);
+        }
+    }
+
+    /// Pointwise canonical product `out[i] = a[i] * b[i] mod Q_STREAM`.
+    #[inline]
+    pub fn pointwise_mul_q(a: &[u64], b: &[u64], out: &mut [u64]) {
+        assert_eq!(a.len(), out.len());
+        assert_eq!(b.len(), out.len());
+        #[cfg(target_arch = "x86_64")]
+        if out.len() >= 4 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 verified; slice lengths asserted equal.
+            unsafe { avx2::pointwise_mul_q_avx2(a, b, out) };
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if out.len() >= 2 && std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON verified; slice lengths asserted equal.
+            unsafe { neon::pointwise_mul_q_neon(a, b, out) };
+            return;
+        }
+        for i in 0..out.len() {
+            out[i] = mulq(a[i], b[i]);
+        }
+    }
+
+    /// Pointwise canonical 2-term dot `out[i] = (a1[i]*s1[i] + a2[i]*s2[i]) mod Q_STREAM`.
+    #[inline]
+    pub fn pointwise_dot2_q(a1: &[u64], s1: &[u64], a2: &[u64], s2: &[u64], out: &mut [u64]) {
+        assert_eq!(a1.len(), out.len());
+        assert_eq!(s1.len(), out.len());
+        assert_eq!(a2.len(), out.len());
+        assert_eq!(s2.len(), out.len());
+        #[cfg(target_arch = "x86_64")]
+        if out.len() >= 4 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 verified; slice lengths asserted equal.
+            unsafe { avx2::pointwise_dot2_q_avx2(a1, s1, a2, s2, out) };
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if out.len() >= 2 && std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON verified; slice lengths asserted equal.
+            unsafe { neon::pointwise_dot2_q_neon(a1, s1, a2, s2, out) };
+            return;
+        }
+        for i in 0..out.len() {
+            out[i] = addq(mulq(a1[i], s1[i]), mulq(a2[i], s2[i]));
+        }
+    }
+
+    /// Pointwise RLWE decryption phase `out[i] = (a1[i]*u_hat[i] + a2[i]*u_hat[n - 1 - i]) mod Q_STREAM`.
+    #[inline]
+    pub fn pointwise_decrypt_phase_q(a1: &[u64], a2: &[u64], u_hat: &[u64], out: &mut [u64]) {
+        let n = out.len();
+        assert_eq!(a1.len(), n);
+        assert_eq!(a2.len(), n);
+        assert_eq!(u_hat.len(), n);
+        #[cfg(target_arch = "x86_64")]
+        if n >= 4 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 verified; slice lengths asserted equal.
+            unsafe { avx2::pointwise_decrypt_phase_q_avx2(a1, a2, u_hat, out) };
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if n >= 2 && std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON verified; slice lengths asserted equal.
+            unsafe { neon::pointwise_decrypt_phase_q_neon(a1, a2, u_hat, out) };
+            return;
+        }
+        for i in 0..n {
+            out[i] = addq(mulq(a1[i], u_hat[i]), mulq(a2[i], u_hat[n - 1 - i]));
+        }
+    }
+
+    /// Fused `acc[i] = red_2q(acc[i] + mul_shoup62_lazy(x[i], w[i], ws62[i]))`.
+    #[inline]
+    pub fn pointwise_mul_shoup_acc_lazy(acc: &mut [u64], x: &[u64], w: &[u64], ws62: &[u64]) {
+        assert_eq!(acc.len(), x.len());
+        assert_eq!(acc.len(), w.len());
+        assert_eq!(acc.len(), ws62.len());
+        #[cfg(target_arch = "x86_64")]
+        if acc.len() >= 4 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 verified; slice lengths asserted equal.
+            unsafe { avx2::pointwise_mul_shoup_acc_lazy_avx2(acc, x, w, ws62) };
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if acc.len() >= 2 && std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON verified; slice lengths asserted equal.
+            unsafe { neon::pointwise_mul_shoup_acc_lazy_neon(acc, x, w, ws62) };
+            return;
+        }
+        for i in 0..acc.len() {
+            acc[i] = red_2q(acc[i].wrapping_add(mul_shoup62_lazy(x[i], w[i], ws62[i])));
+        }
+    }
+
+    /// In-place scalar Shoup multiply `a[i] = (a[i] * w) mod Q_STREAM` (for `a[i] < 4 * Q_STREAM`).
+    #[inline]
+    pub fn mul_scalar_shoup_q_inplace(a: &mut [u64], w: u64, ws62: u64) {
+        #[cfg(target_arch = "x86_64")]
+        if a.len() >= 4 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 verified.
+            unsafe { avx2::mul_scalar_shoup_q_inplace_avx2(a, w, ws62) };
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if a.len() >= 2 && std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON verified.
+            unsafe { neon::mul_scalar_shoup_q_inplace_neon(a, w, ws62) };
+            return;
+        }
+        for x in a.iter_mut() {
+            *x = mul_shoup62_q(*x, w, ws62);
+        }
+    }
+
+    /// Vectorized in-place power-of-two Walsh-Hadamard transform over `Z_{Q_STREAM}` on one block.
+    #[inline]
+    pub fn fwht_block_q(chunk: &mut [u64]) {
+        let block = chunk.len();
+        debug_assert!(block.is_power_of_two());
+        if block <= 1 {
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if block >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 verified; `block` is power of two >= 8.
+            unsafe { avx2::fwht_block_q_avx2(chunk) };
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if block >= 4 && std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON verified; `block` is power of two >= 4.
+            unsafe { neon::fwht_block_q_neon(chunk) };
+            return;
+        }
+        let mut h = 1usize;
+        while h < block {
+            for base in (0..block).step_by(2 * h) {
+                for i in base..base + h {
+                    let (a, b) = (chunk[i], chunk[i + h]);
+                    chunk[i] = addq(a, b);
+                    chunk[i + h] = if a >= b { a.wrapping_sub(b) } else { a.wrapping_add(Q_STREAM).wrapping_sub(b) };
+                }
+            }
+            h <<= 1;
+        }
+    }
+}
 
 #[inline(always)]
 fn shoup_q(w: u64) -> (u64, u64) {
@@ -1073,16 +2674,15 @@ pub(crate) fn advise_hugepages(ptr: *mut u8, bytes: usize) {
 /// Native negacyclic NTT over `Z_{Q_STREAM}[X] / (X^n + 1)` (`2^28 | (Q_STREAM - 1)` gives primitive
 /// `2n`-th roots of unity for every power-of-two `4 <= n <= STREAM_RING_N_MAX`), in natural slot order:
 /// `hat[r] = p(psi_q^(2r + 1))`. Cooley-Tukey forward and Gentleman-Sande inverse with the `psi` twist merged
-/// into the twiddles (no twist pass) and Shoup products; one bit-reversal permutation per transform.
+/// into the twiddles (no twist pass) and runtime-dispatched AVX2/NEON 62-bit Shoup butterflies; one bit-reversal
+/// permutation per transform.
 pub(crate) struct NttQ {
     n: usize,
     /// `psi^i` for `i < 2n`.
     psi_pow: Vec<(u64, u64)>,
-    /// `psi^brv(i)` for `i < n`.
-    fwd_tw: Vec<(u64, u64)>,
-    /// `psi^-brv(i)` for `i < n`.
-    inv_tw: Vec<(u64, u64)>,
     n_inv: (u64, u64),
+    /// Shared SIMD-prepacked 62-bit Shoup twiddle tables.
+    simd: Arc<ntt_q_simd::NttQTables>,
     /// The transpositions `(i, brv(i))`, `i < brv(i)`, of the bit-reversal permutation.
     swaps: Vec<(u32, u32)>,
 }
@@ -1105,9 +2705,8 @@ impl NttQ {
         Self {
             n,
             psi_pow: raw.iter().map(|&w| shoup_q(w)).collect(),
-            fwd_tw: (0..n).map(|i| shoup_q(raw[brv(i)])).collect(),
-            inv_tw: (0..n).map(|i| shoup_q(raw[(two_n - brv(i)) % two_n])).collect(),
             n_inv: shoup_q(powq(n as u64, Q_STREAM - 2)),
+            simd: ntt_q_simd::NttQTables::for_degree(n),
             swaps: (0..n).filter_map(|i| (i < brv(i)).then(|| (i as u32, brv(i) as u32))).collect(),
         }
     }
@@ -1132,105 +2731,46 @@ impl NttQ {
     /// Forward negacyclic NTT: `out[r] = sum_i a[i] * psi_q^((2r + 1) * i)` (canonical residues in and out).
     /// Harvey butterflies keep every value in `[0, 4q)` (`4q < 2^60`), fusing the final reduction into `t == 1`.
     pub(crate) fn fwd(&self, a: &mut [u64]) {
-        let n = self.n;
-        assert_eq!(a.len(), n);
-        let two_q = 2 * Q_STREAM;
-        let (mut t, mut m) = (n >> 1, 1);
-        while t > 1 {
-            for (blk, &(w, ws)) in a.chunks_exact_mut(2 * t).zip(&self.fwd_tw[m..2 * m]) {
-                let (lo, hi) = blk.split_at_mut(t);
-                for (x, y) in lo.iter_mut().zip(hi.iter_mut()) {
-                    let u = red_2q(*x);
-                    let v = mul_shoup_lazy(*y, w, ws);
-                    *x = u.wrapping_add(v);
-                    *y = u.wrapping_add(two_q).wrapping_sub(v);
-                }
-            }
-            m <<= 1;
-            t >>= 1;
-        }
-        for (blk, &(w, ws)) in a.chunks_exact_mut(2).zip(&self.fwd_tw[m..2 * m]) {
-            let u = red_2q(blk[0]);
-            let v = mul_shoup_lazy(blk[1], w, ws);
-            blk[0] = red_q(red_2q(u.wrapping_add(v)));
-            blk[1] = red_q(red_2q(u.wrapping_add(two_q).wrapping_sub(v)));
-        }
+        ntt_q_simd::forward_bitrev(a, &self.simd);
         self.bit_reverse(a);
     }
 
     /// `n` times the inverse transform, Gentleman-Sande with values in `[0, 2q)`; the output is left in `[0, 2q)`.
     fn inv_unscaled_lazy(&self, a: &mut [u64]) {
-        let n = self.n;
-        assert_eq!(a.len(), n);
-        let two_q = 2 * Q_STREAM;
         self.bit_reverse(a);
-        let (mut t, mut m) = (1, n);
-        while m > 1 {
-            let h = m >> 1;
-            for (blk, &(w, ws)) in a.chunks_exact_mut(2 * t).zip(&self.inv_tw[h..m]) {
-                let (lo, hi) = blk.split_at_mut(t);
-                for (x, y) in lo.iter_mut().zip(hi.iter_mut()) {
-                    let (u, v) = (*x, *y);
-                    *x = red_2q(u.wrapping_add(v));
-                    *y = mul_shoup_lazy(u.wrapping_add(two_q).wrapping_sub(v), w, ws);
-                }
-            }
-            t <<= 1;
-            m = h;
-        }
+        ntt_q_simd::inverse_bitrev_unscaled_lazy(a, &self.simd);
     }
 
     /// Inverse negacyclic NTT: `out[j] = n^{-1} * sum_r a[r] * psi_q^(-(2r + 1) * j)`, fusing `n^{-1}` scaling
     /// into the last Gentleman-Sande stage (`m == 2`).
     pub(crate) fn inv(&self, a: &mut [u64]) {
-        let n = self.n;
-        assert_eq!(a.len(), n);
-        let two_q = 2 * Q_STREAM;
         self.bit_reverse(a);
-        let (mut t, mut m) = (1, n);
-        while m > 2 {
-            let h = m >> 1;
-            for (blk, &(w, ws)) in a.chunks_exact_mut(2 * t).zip(&self.inv_tw[h..m]) {
-                let (lo, hi) = blk.split_at_mut(t);
-                for (x, y) in lo.iter_mut().zip(hi.iter_mut()) {
-                    let (u, v) = (*x, *y);
-                    *x = red_2q(u.wrapping_add(v));
-                    *y = mul_shoup_lazy(u.wrapping_add(two_q).wrapping_sub(v), w, ws);
-                }
-            }
-            t <<= 1;
-            m = h;
-        }
-        let (w, ws) = self.inv_tw[1];
-        let (ni, nis) = self.n_inv;
-        let (lo, hi) = a.split_at_mut(t);
-        for (x, y) in lo.iter_mut().zip(hi.iter_mut()) {
-            let (u, v) = (*x, *y);
-            *x = mul_shoup_q(red_2q(u.wrapping_add(v)), ni, nis);
-            *y = mul_shoup_q(mul_shoup_lazy(u.wrapping_add(two_q).wrapping_sub(v), w, ws), ni, nis);
-        }
+        ntt_q_simd::inverse_bitrev_scaled(a, &self.simd);
     }
 
     /// Parallel Gentleman-Sande inverse NTT on an ALREADY bit-reversed `a` (`team` a power of two `<= n / 2`).
     /// Stages with `h >= team` run strictly inside each worker's contiguous L1-resident slice with zero barriers.
     unsafe fn inv_from_bitrev_parallel(&self, a_ptr: *mut u64, wid: usize, team: usize, bar: &SpinBarrier) {
         let n = self.n;
-        let two_q = 2 * Q_STREAM;
+        let simd = &self.simd;
         let (mut m, mut t) = (n, 1usize);
         while (m >> 1) >= team && m > 2 {
             let h = m >> 1;
             let i_per = h / team;
             let i0 = wid * i_per;
             let i1 = i0 + i_per;
-            for i in i0..i1 {
-                let (w, ws) = self.inv_tw[h + i];
-                let lo = a_ptr.add(2 * t * i);
-                let hi = lo.add(t);
-                for j in 0..t {
-                    let u = *lo.add(j);
-                    let v = *hi.add(j);
-                    *lo.add(j) = red_2q(u.wrapping_add(v));
-                    *hi.add(j) = mul_shoup_lazy(u.wrapping_add(two_q).wrapping_sub(v), w, ws);
+            if t == 1 {
+                let slice = std::slice::from_raw_parts_mut(a_ptr.add(2 * i0), 2 * i_per);
+                ntt_q_simd::gs_stage_t1_slice(slice, simd, i0);
+            } else if t == 2 {
+                let slice = std::slice::from_raw_parts_mut(a_ptr.add(4 * i0), 4 * i_per);
+                ntt_q_simd::gs_stage_t2_slice(slice, simd, i0);
+            } else {
+                for i in i0..i1 {
+                    let (w, ws) = simd.inv_tw[h + i];
+                    let lo = std::slice::from_raw_parts_mut(a_ptr.add(2 * t * i), t);
+                    let hi = std::slice::from_raw_parts_mut(a_ptr.add(2 * t * i + t), t);
+                    ntt_q_simd::gs_block(lo, hi, w, ws);
                 }
             }
             m = h;
@@ -1245,31 +2785,24 @@ impl NttQ {
             let h = m >> 1;
             let t_mask = t - 1;
             let t_shift = t.trailing_zeros();
-            for bf in bf0..bf1 {
+            let mut bf = bf0;
+            while bf < bf1 {
                 let i = bf >> t_shift;
-                let j = bf & t_mask;
-                let (w, ws) = self.inv_tw[h + i];
-                let lo = a_ptr.add(2 * t * i + j);
-                let hi = lo.add(t);
-                let u = *lo;
-                let v = *hi;
-                *lo = red_2q(u.wrapping_add(v));
-                *hi = mul_shoup_lazy(u.wrapping_add(two_q).wrapping_sub(v), w, ws);
+                let j0 = bf & t_mask;
+                let run = (t - j0).min(bf1 - bf);
+                let (w, ws) = simd.inv_tw[h + i];
+                let lo = std::slice::from_raw_parts_mut(a_ptr.add(2 * t * i + j0), run);
+                let hi = std::slice::from_raw_parts_mut(a_ptr.add(2 * t * i + t + j0), run);
+                ntt_q_simd::gs_block(lo, hi, w, ws);
+                bf += run;
             }
             m = h;
             t <<= 1;
         }
         bar.wait();
-        let (w, ws) = self.inv_tw[1];
-        let (ni, nis) = self.n_inv;
-        let lo = a_ptr;
-        let hi = a_ptr.add(t);
-        for j in bf0..bf1 {
-            let u = *lo.add(j);
-            let v = *hi.add(j);
-            *lo.add(j) = mul_shoup_q(red_2q(u.wrapping_add(v)), ni, nis);
-            *hi.add(j) = mul_shoup_q(mul_shoup_lazy(u.wrapping_add(two_q).wrapping_sub(v), w, ws), ni, nis);
-        }
+        let lo = std::slice::from_raw_parts_mut(a_ptr.add(bf0), bf_per);
+        let hi = std::slice::from_raw_parts_mut(a_ptr.add(t + bf0), bf_per);
+        ntt_q_simd::gs_last_scaled_block(lo, hi, simd.n_inv, simd.w1_n_inv);
     }
 
     /// Transpose of [`Self::fwd`]: `out[i] = sum_s a[s] * psi_q^((2s + 1) * i)`, which is `n * inv(reverse(a))`
@@ -1312,13 +2845,13 @@ pub(crate) struct BlockChains {
     d: [Vec<u64>; 2],
 }
 
-/// Everything about a layer the block engine reads: the Shoup pairs of `NTT(a_b)` of every `A` block and of
-/// `NTT(a_l)` of the key's public parts, slot-reversed for the `-` chain.
+/// Everything about a layer the block engine reads: SoA 62-bit Shoup spectra of `NTT(a_b)` of every `A` block
+/// and of `NTT(a_l)` of the key's public parts, slot-reversed for the `-` chain.
 pub(crate) struct Engine<'a> {
     ntt: Arc<NttQ>,
     p: StreamParams,
-    a_hat: Vec<Vec<(u64, u64)>>,
-    ksk_a_hat: [Vec<Vec<(u64, u64)>>; 2],
+    a_hat: Vec<ntt_q_simd::ShoupPoly>,
+    ksk_a_hat: [Vec<ntt_q_simd::ShoupPoly>; 2],
     w: &'a IntWeight,
 }
 
@@ -1328,16 +2861,16 @@ impl<'a> Engine<'a> {
         let a_hat = par_map(w.k.div_ceil(p.n), |b| {
             let mut a = expand_a_block(seed, p, layer, b);
             ntt.fwd(&mut a);
-            a.into_iter().map(shoup_q).collect()
+            ntt_q_simd::ShoupPoly::from_canonical(&a)
         });
-        let plus: Vec<Vec<(u64, u64)>> = expand_ksk_a(seed, p)
+        let plus: Vec<ntt_q_simd::ShoupPoly> = expand_ksk_a(seed, p)
             .into_iter()
             .map(|mut a| {
                 ntt.fwd(&mut a);
-                a.into_iter().map(shoup_q).collect()
+                ntt_q_simd::ShoupPoly::from_canonical(&a)
             })
             .collect();
-        let minus = plus.iter().map(|v| v.iter().rev().copied().collect()).collect();
+        let minus = plus.iter().map(ntt_q_simd::ShoupPoly::reversed).collect();
         Self { ntt, p: *p, a_hat, ksk_a_hat: [plus, minus], w }
     }
 
@@ -1345,14 +2878,14 @@ impl<'a> Engine<'a> {
     /// skipping redundant CPU expansion of `a_hat`.
     pub(crate) fn new_for_chains(p: &StreamParams, seed: &Digest, w: &'a IntWeight) -> Self {
         let ntt = NttQ::for_degree(p.n);
-        let plus: Vec<Vec<(u64, u64)>> = expand_ksk_a(seed, p)
+        let plus: Vec<ntt_q_simd::ShoupPoly> = expand_ksk_a(seed, p)
             .into_iter()
             .map(|mut a| {
                 ntt.fwd(&mut a);
-                a.into_iter().map(shoup_q).collect()
+                ntt_q_simd::ShoupPoly::from_canonical(&a)
             })
             .collect();
-        let minus = plus.iter().map(|v| v.iter().rev().copied().collect()).collect();
+        let minus = plus.iter().map(ntt_q_simd::ShoupPoly::reversed).collect();
         Self { ntt, p: *p, a_hat: Vec::new(), ksk_a_hat: [plus, minus], w }
     }
 
@@ -1361,7 +2894,7 @@ impl<'a> Engine<'a> {
     /// weight row is read as one contiguous run.
     pub(crate) fn mask_spectra(&self, jb: usize) -> Vec<Vec<u64>> {
         let (n, w) = (self.p.n, self.w);
-        let (ni, nis) = shoup_q(powq(n as u64, Q_STREAM - 2));
+        let (ni, nis) = self.ntt.simd.n_inv;
         let groups = par_map(n.div_ceil(MASK_GROUP), |g| {
             let c0 = jb * n + g * MASK_GROUP;
             let cols = MASK_GROUP.min(w.n.saturating_sub(c0)).min(n - g * MASK_GROUP);
@@ -1394,15 +2927,11 @@ impl<'a> Engine<'a> {
                 }
                 for (o, v) in acc.iter_mut().zip(&mut wp) {
                     self.ntt.fwd(v);
-                    for ((o, &x), &(aw, aws)) in o.iter_mut().zip(v.iter()).zip(a) {
-                        *o = red_2q(o.wrapping_add(mul_shoup_lazy(x, aw, aws)));
-                    }
+                    ntt_q_simd::pointwise_mul_shoup_acc_lazy(o, v, &a.w, &a.ws62);
                 }
             }
             for o in acc.iter_mut().take(cols) {
-                for x in o.iter_mut() {
-                    *x = mul_shoup_q(*x, ni, nis);
-                }
+                ntt_q_simd::mul_scalar_shoup_q_inplace(o, ni, nis);
             }
             acc
         });
@@ -1500,9 +3029,7 @@ impl<'a> Engine<'a> {
                 c1.copy_from_slice(&w_hat[k * n..(k + 1) * n]);
                 for (l, dl) in dig.chunks_exact_mut(n).enumerate() {
                     self.ntt.fwd(dl);
-                    for ((o, &x), &(w, ws)) in c1.iter_mut().zip(dl.iter()).zip(&a[l]) {
-                        *o = red_2q(o.wrapping_add(mul_shoup_lazy(x, w, ws)));
-                    }
+                    ntt_q_simd::pointwise_mul_shoup_acc_lazy(&mut c1, dl, &a[l].w, &a[l].ws62);
                 }
                 self.ntt.inv(&mut c1);
                 if keep {
@@ -1623,11 +3150,14 @@ impl<'a> Engine<'a> {
                             let mut blk = [[0u64; 8]; 8];
                             for l in 0..8 {
                                 let dl = unsafe { std::slice::from_raw_parts(digp.add(l * n + s0), 8) };
-                                let al = &a[l][s0..s0 + 8];
+                                ntt_q_simd::pointwise_mul_shoup_acc_lazy(
+                                    &mut acc,
+                                    dl,
+                                    &a[l].w[s0..s0 + 8],
+                                    &a[l].ws62[s0..s0 + 8],
+                                );
                                 for i in 0..8 {
-                                    let dv = dl[i];
-                                    acc[i] = red_2q(acc[i].wrapping_add(mul_shoup_lazy(dv, al[i].0, al[i].1)));
-                                    blk[i][l] = dv;
+                                    blk[i][l] = dl[i];
                                 }
                             }
                             unsafe {
@@ -1642,9 +3172,12 @@ impl<'a> Engine<'a> {
                         c1_part.copy_from_slice(&wk[i_lo..i_hi]);
                         for l in 0..ell {
                             let dl = unsafe { std::slice::from_raw_parts(digp.add(l * n + i_lo), i_per) };
-                            for ((o, &x), &(aw, aws)) in c1_part.iter_mut().zip(dl.iter()).zip(&a[l][i_lo..i_hi]) {
-                                *o = red_2q(o.wrapping_add(mul_shoup_lazy(x, aw, aws)));
-                            }
+                            ntt_q_simd::pointwise_mul_shoup_acc_lazy(
+                                c1_part,
+                                dl,
+                                &a[l].w[i_lo..i_hi],
+                                &a[l].ws62[i_lo..i_hi],
+                            );
                         }
                         for o in c1_part.iter_mut() {
                             *o = red_q(*o);
@@ -1918,6 +3451,9 @@ impl SpinBarrier {
 
 /// Largest power-of-two team size `<= available_per_chain` that divides `ell` and `n` with `team^2 <= n`.
 fn chain_team_size(n: usize, ell: usize, num_chains: usize) -> usize {
+    if n < 512 {
+        return 1;
+    }
     let threads = crate::par::num_threads().max(1);
     // Avoid spinning SMT siblings against each other: only use a multi-thread team when few chains
     // are running in parallel (e.g. 1-2 blocks); wide batches already saturate all cores at team=1.
@@ -1927,7 +3463,11 @@ fn chain_team_size(n: usize, ell: usize, num_chains: usize) -> usize {
     }
     let per_chain = (budget / num_chains.max(1)).clamp(1, ell);
     let mut team = 1usize;
-    while (team << 1) <= per_chain && ell % (team << 1) == 0 && n % (team << 1) == 0 {
+    while (team << 1) <= per_chain
+        && ell % (team << 1) == 0
+        && n % (team << 1) == 0
+        && (team << 1) * (team << 1) <= n
+    {
         team <<= 1;
     }
     team

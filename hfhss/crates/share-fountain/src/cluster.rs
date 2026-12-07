@@ -39,9 +39,11 @@ use dregg_id::ed448::{Ed448Signature, Ed448SigningKey, SECRET_KEY_LEN, SIGNATURE
 use dregg_id::node::{EpochDirectory, ROLE_FOUNTAIN_HOLDER, ROLE_FOUNTAIN_KING};
 use dregg_id::slash::{FraudKind, FraudProofEnvelope, FraudStatement};
 
+#[cfg(test)]
+use crate::packed_pss::m61_add;
 use crate::packed_pss::{
-    barycentric_weights_mod, berlekamp_welch_decode_mod, lagrange_matrix_mod, m61_add, m61_batch_inv, m61_reduce128,
-    m61_sqrt, mod_batch_inv, mod_dot, mod_mul, mod_pow, mod_sub, poly_eval_mod, DecodeError, PssContext, M61,
+    berlekamp_welch_decode_mod, lagrange_matrix_mod, m61_batch_inv, m61_sqrt, mod_dot, poly_eval_mod, DecodeError,
+    PssContext, M61,
 };
 use crate::roster::{HolderRoster, SimulatedCommittee};
 
@@ -910,19 +912,13 @@ fn verify_contribution(
     c.verify(session_id, roster)
 }
 
-/// Fast canonical dot product mod `q` (lazy wrapping `u128` Mersenne fold for `M61`, else `mod_dot`).
+/// Fast SIMD-accelerated canonical dot product mod `q`.
 #[inline]
 fn fast_dot_mod(a: &[u64], b: &[u64], q: u64) -> u64 {
     if q == M61 {
-        let mut acc = 0u64;
-        for (ca, cb) in a.chunks(32).zip(b.chunks(32)) {
-            let mut s = 0u128;
-            for (&x, &y) in ca.iter().zip(cb) {
-                s = s.wrapping_add((x as u128).wrapping_mul(y as u128));
-            }
-            acc = m61_add(acc, m61_reduce128(s));
-        }
-        acc
+        crate::simd_m61::m61_dot_simd(a, b)
+    } else if q == crate::packed_pss::Q_STREAM {
+        crate::simd_m61::qstream_dot_simd(a, b)
     } else {
         mod_dot(a, b, q)
     }
@@ -1038,23 +1034,7 @@ fn batch_scrape_weights(
             break v;
         }
     };
-    let dual_len = (m - deg - 1) as u64;
-    let mut num = Vec::with_capacity(m);
-    let mut den = Vec::with_capacity(m);
-    for &x in xs {
-        let t = mod_mul(rho, x, q);
-        if t == 1 {
-            num.push(dual_len % q);
-            den.push(1);
-        } else {
-            num.push(mod_sub(mod_pow(t, dual_len, q), 1, q));
-            den.push(mod_sub(t, 1, q));
-        }
-    }
-    let den_inv = mod_batch_inv(&den, q);
-    (0..m)
-        .map(|i| mod_mul(mod_mul(bary[i], num[i], q), den_inv[i], q))
-        .collect()
+    crate::packed_pss::scrape_dual_weights(xs, bary, deg, rho, q)
 }
 
 /// Canonical slots of every sharing, and the sharings each corrected holder lied in.
@@ -1070,8 +1050,9 @@ fn king_decode(
     arrivals: &[SignedContribution],
 ) -> Result<KingDecode, DecodeError> {
     let m = arrivals.len();
-    let xs: Vec<u64> = arrivals.iter().map(|c| ctx.alphas[c.holder]).collect();
-    let bary = barycentric_weights_mod(&xs, ctx.q);
+    let ids: Vec<usize> = arrivals.iter().map(|c| c.holder).collect();
+    let xs: Vec<u64> = ids.iter().map(|&h| ctx.alphas[h]).collect();
+    let bary = ctx.subset_barycentric_weights(&ids, &xs);
     let mut deg_jobs: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     let mut job_has_oob = vec![false; specs.len()];
     for (j, spec) in specs.iter().enumerate() {
@@ -1090,7 +1071,7 @@ fn king_decode(
         dual_by_deg.insert(deg, batch_scrape_weights(round, ctx.q, deg, ctx.l, &xs, &bary, arrivals, indices));
     }
 
-    let mut interp: BTreeMap<usize, Vec<Vec<u64>>> = BTreeMap::new();
+    let mut interp: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
     let mut slots_out = Vec::with_capacity(specs.len());
     let mut blamed: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     let mut ys = vec![0u64; m];
@@ -1114,7 +1095,15 @@ fn king_decode(
                 return Err(DecodeError::NoRedundancy { deg, received: valid_xs.len() });
             }
             let bw = berlekamp_welch_decode_mod(&valid_xs, &valid_ys, deg, ctx.q)?;
-            slots_out.push(ctx.betas.iter().map(|&b| poly_eval_mod(&bw.poly, b, ctx.q)).collect());
+            let mut sl = vec![0u64; ctx.l];
+            if ctx.q == M61 {
+                crate::simd_m61::m61_horner_eval_multi(&bw.poly, &ctx.betas, None, &mut sl);
+            } else {
+                for s in 0..ctx.l {
+                    sl[s] = poly_eval_mod(&bw.poly, ctx.betas[s], ctx.q);
+                }
+            }
+            slots_out.push(sl);
             for pos in bw.liar_positions {
                 blamed.entry(valid_holders[pos]).or_default().push(j);
             }
@@ -1125,13 +1114,37 @@ fn king_decode(
         }
         let weights = &dual_by_deg[&deg];
         if fast_dot_mod(weights, &ys, ctx.q) == 0 {
-            let mat = interp
-                .entry(deg)
-                .or_insert_with(|| lagrange_matrix_mod(&xs[..=deg], &ctx.betas, ctx.q));
-            slots_out.push((0..ctx.l).map(|s| fast_dot_mod(&mat[s], &ys[..=deg], ctx.q)).collect());
+            let k = deg + 1;
+            let flat_mat = interp.entry(deg).or_insert_with(|| {
+                let mat = lagrange_matrix_mod(&xs[..k], &ctx.betas, ctx.q);
+                let mut flat = Vec::with_capacity(ctx.l * k);
+                for row in &mat {
+                    flat.extend_from_slice(row);
+                }
+                flat
+            });
+            let mut sl = vec![0u64; ctx.l];
+            if ctx.q == M61 {
+                crate::simd_m61::m61_matvec_flat(flat_mat, ctx.l, k, &ys[..k], &mut sl);
+            } else if ctx.q == crate::packed_pss::Q_STREAM {
+                crate::simd_m61::qstream_matvec_flat(flat_mat, ctx.l, k, &ys[..k], &mut sl);
+            } else {
+                for s in 0..ctx.l {
+                    sl[s] = fast_dot_mod(&flat_mat[s * k..(s + 1) * k], &ys[..k], ctx.q);
+                }
+            }
+            slots_out.push(sl);
         } else {
             let bw = berlekamp_welch_decode_mod(&xs, &ys, deg, ctx.q)?;
-            slots_out.push(ctx.betas.iter().map(|&b| poly_eval_mod(&bw.poly, b, ctx.q)).collect());
+            let mut sl = vec![0u64; ctx.l];
+            if ctx.q == M61 {
+                crate::simd_m61::m61_horner_eval_multi(&bw.poly, &ctx.betas, None, &mut sl);
+            } else {
+                for s in 0..ctx.l {
+                    sl[s] = poly_eval_mod(&bw.poly, ctx.betas[s], ctx.q);
+                }
+            }
+            slots_out.push(sl);
             for pos in bw.liar_positions {
                 blamed.entry(arrivals[pos].holder).or_default().push(j);
             }
@@ -1238,11 +1251,13 @@ impl Broadcast {
             })
             .sum();
         let mut holder_evals: Vec<Vec<u64>> = (0..ctx.n).map(|_| Vec::with_capacity(eval_polys_total)).collect();
+        let mut evals_buf = vec![0u64; ctx.n];
         for (spec, s) in specs.iter().zip(slots) {
             if let Delivery::Evals(derive) = spec.delivery {
                 for poly in derive.apply(s) {
+                    ctx.encode_public_into(&poly, &mut evals_buf);
                     for i in 0..ctx.n {
-                        holder_evals[i].push(fast_dot_mod(&ctx.l_to_alpha[i], &poly, ctx.q));
+                        holder_evals[i].push(evals_buf[i]);
                     }
                 }
             }

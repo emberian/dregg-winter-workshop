@@ -33,8 +33,13 @@ use crate::barriers::{fit_cheb_poly, sigmoid, silu, softplus, OneHotGatePreproc,
 use crate::ceremony::{apply_cauchy_vec_m61, build_cauchy_m61, extract_verified_double_sharings};
 use crate::cluster::{ClusterError, ClusterLog, ClusterSession, Delivery, Derive, HolderBehavior, OpenJob};
 use crate::packed_pss::{
-    m61_add, m61_from_i128, m61_from_i64, m61_mul, m61_reduce128, m61_sub, scrape_dual_check, scrape_rho,
-    FountainRng, PssContext, M61,
+    m61_from_i128, m61_from_i64, m61_mul, m61_neg, m61_reduce128, scrape_dual_check, scrape_rho, FountainRng,
+    PssContext, M61,
+};
+use crate::simd_m61::{
+    m61_add_assign, m61_add_const_inplace, m61_add_const_slice, m61_add_mul_scalar_assign, m61_add_slice,
+    m61_fma_assign, m61_mul_scalar_inplace, m61_mul_scalar_slice, m61_mul_slice, m61_sq_acc_assign, m61_sub_assign,
+    m61_sub_from_const_slice, m61_sub_slice,
 };
 
 /// Fixed-point fraction bits of activations on the cluster path (equal to the 1-hop spline input scale).
@@ -50,46 +55,54 @@ const RSQRT_BITS: usize = 60;
 
 #[inline]
 fn add_const(x: &[u64], c: u64) -> Vec<u64> {
-    x.iter().map(|&v| m61_add(v, c)).collect()
+    let mut out = vec![0u64; x.len()];
+    m61_add_const_slice(x, c, &mut out);
+    out
 }
 
 #[inline]
 fn sub_from_const(c: u64, x: &[u64]) -> Vec<u64> {
-    x.iter().map(|&v| m61_sub(c, v)).collect()
+    let mut out = vec![0u64; x.len()];
+    m61_sub_from_const_slice(c, x, &mut out);
+    out
 }
 
 #[inline]
 fn scale(x: &[u64], c: u64) -> Vec<u64> {
-    x.iter().map(|&v| m61_mul(v, c)).collect()
+    let mut out = vec![0u64; x.len()];
+    m61_mul_scalar_slice(x, c, &mut out);
+    out
 }
 
 #[inline]
 fn hadamard(a: &[u64], b: &[u64]) -> Vec<u64> {
-    a.iter().zip(b).map(|(&x, &y)| m61_mul(x, y)).collect()
+    let mut out = vec![0u64; a.len()];
+    m61_mul_slice(a, b, &mut out);
+    out
 }
 
 #[inline]
 fn vadd(a: &[u64], b: &[u64]) -> Vec<u64> {
-    a.iter().zip(b).map(|(&x, &y)| m61_add(x, y)).collect()
+    let mut out = vec![0u64; a.len()];
+    m61_add_slice(a, b, &mut out);
+    out
 }
 
 #[inline]
 fn vadd_assign(dst: &mut [u64], src: &[u64]) {
-    for (d, &s) in dst.iter_mut().zip(src) {
-        *d = m61_add(*d, s);
-    }
+    m61_add_assign(dst, src);
 }
 
 #[inline]
 fn vsub(a: &[u64], b: &[u64]) -> Vec<u64> {
-    a.iter().zip(b).map(|(&x, &y)| m61_sub(x, y)).collect()
+    let mut out = vec![0u64; a.len()];
+    m61_sub_slice(a, b, &mut out);
+    out
 }
 
 #[inline]
 fn vsub_assign(dst: &mut [u64], src: &[u64]) {
-    for (d, &s) in dst.iter_mut().zip(src) {
-        *d = m61_sub(*d, s);
-    }
+    m61_sub_assign(dst, src);
 }
 
 /// `public_slots (.) x`: multiply a sharing by the public degree-`(l - 1)` polynomial through `public_slots`
@@ -351,9 +364,11 @@ impl ClusterPreproc {
             .iter()
             .zip(&out.evals)
             .map(|((ad, _), ev)| {
-                (0..ctx.n)
-                    .map(|i| m61_mul(m61_add(m61_mul(ad[i], ev[0][i]), 1), inv2))
-                    .collect()
+                let mut h = vec![0u64; ctx.n];
+                m61_mul_slice(ad, &ev[0], &mut h);
+                m61_add_const_inplace(&mut h, 1);
+                m61_mul_scalar_inplace(&mut h, inv2);
+                h
             })
             .collect();
         let bits = self.reduce_with(s, &highs, ctx.deg_high())?;
@@ -1416,20 +1431,8 @@ impl ClusterEngine {
             .iter()
             .map(|(xs, ys)| {
                 let mut z = vec![0u64; n];
-                let len = xs.len().min(ys.len());
-                for i in 0..n {
-                    let mut off = 0usize;
-                    let mut total = 0u64;
-                    while off < len {
-                        let end = (off + 32).min(len);
-                        let mut acc = 0u128;
-                        for k in off..end {
-                            acc = acc.wrapping_add((xs[k][i] as u128).wrapping_mul(ys[k][i] as u128));
-                        }
-                        total = m61_add(total, m61_reduce128(acc));
-                        off = end;
-                    }
-                    z[i] = total;
+                for (x, y) in xs.iter().zip(ys.iter()) {
+                    m61_fma_assign(&mut z, x, y);
                 }
                 z
             })
@@ -1487,12 +1490,14 @@ impl ClusterEngine {
             .map(|((ev, corr), &(_, f))| {
                 let scale_2bf = 1u64 << (61 - f);
                 let offset_out = 1u64 << (59 - f);
-                (0..ctx.n)
-                    .map(|i| {
-                        let wrap = m61_mul(scale_2bf, m61_mul(ev[1][i], corr.r_msb[i]));
-                        m61_sub(m61_add(m61_sub(ev[0][i], corr.r_shift[i]), wrap), offset_out)
-                    })
-                    .collect()
+                let mut wrap = vec![0u64; ctx.n];
+                m61_mul_slice(&ev[1], &corr.r_msb, &mut wrap);
+                m61_mul_scalar_inplace(&mut wrap, scale_2bf);
+                let mut res = vec![0u64; ctx.n];
+                m61_sub_slice(&ev[0], &corr.r_shift, &mut res);
+                m61_add_assign(&mut res, &wrap);
+                m61_add_const_inplace(&mut res, m61_neg(offset_out));
+                res
             })
             .collect();
         if self.high_mode() {
@@ -1839,8 +1844,8 @@ impl ClusterEngine {
             let mut c0 = vec![0u64; n];
             let mut c1 = vec![0u64; n];
             for (q, sel) in [&q00, &q01, &q10, q11].into_iter().enumerate() {
-                vadd_assign(&mut c0, &scale(sel, polys[q][0]));
-                vadd_assign(&mut c1, &scale(sel, polys[q][1]));
+                m61_add_mul_scalar_assign(&mut c0, sel, polys[q][0]);
+                m61_add_mul_scalar_assign(&mut c1, sel, polys[q][1]);
             }
             c1u_raw.push(hadamard(&c1, u_fp));
             c0s.push(c0);
@@ -1859,7 +1864,7 @@ impl ClusterEngine {
             let mut ps = vec![0u64; n];
             for (k, m) in msbs[ch].iter().enumerate() {
                 let fac = extra * 2.0f64.powf((F_S as f64 - k as f64) * 0.5);
-                vadd_assign(&mut ps, &scale(m, m61_from_i128((fac * scale_out).round() as i128)));
+                m61_add_mul_scalar_assign(&mut ps, m, m61_from_i128((fac * scale_out).round() as i128));
             }
             pow_scales.push(ps);
         }
@@ -1940,20 +1945,8 @@ impl ClusterEngine {
 
     fn sum_squares(&self, xs: &[Vec<u64>], n: usize) -> Vec<u64> {
         let mut sumsq = vec![0u64; n];
-        for i in 0..n {
-            let mut off = 0usize;
-            let mut total = 0u64;
-            while off < xs.len() {
-                let end = (off + 32).min(xs.len());
-                let mut acc = 0u128;
-                for x in &xs[off..end] {
-                    let v = x[i] as u128;
-                    acc = acc.wrapping_add(v.wrapping_mul(v));
-                }
-                total = m61_add(total, m61_reduce128(acc));
-                off = end;
-            }
-            sumsq[i] = total;
+        for x in xs {
+            m61_sq_acc_assign(&mut sumsq, x);
         }
         sumsq
     }
@@ -2002,7 +1995,7 @@ impl ClusterEngine {
             let row = &p.w[o * p.cols..(o + 1) * p.cols];
             for (c, &wf) in row.iter().enumerate() {
                 let w_fp = m61_from_i128((wf * w_scale).round() as i128);
-                vadd_assign(&mut acc, &scale(&xs[c], w_fp));
+                m61_add_mul_scalar_assign(&mut acc, &xs[c], w_fp);
             }
             out.push(acc);
         }
@@ -2222,7 +2215,7 @@ impl ClusterEngine {
                 if age <= past {
                     let tap = conv_k - 1 - age;
                     let tw = m61_from_i128((w.conv_w[ch * conv_k + tap] * cw_scale).round() as i128);
-                    vadd_assign(&mut acc, &scale(&state.conv_buf[past - age][ch], tw));
+                    m61_add_mul_scalar_assign(&mut acc, &state.conv_buf[past - age][ch], tw);
                 }
             }
             conv_raw.push(acc);
@@ -2326,7 +2319,7 @@ impl ClusterEngine {
             for j in 0..hd {
                 let mut acc = vec![0u64; n];
                 for i in 0..hd {
-                    vadd_assign(&mut acc, &hadamard(&state.s[(vh * hd + i) * hd + j], &k_norm[kh * hd + i]));
+                    m61_fma_assign(&mut acc, &state.s[(vh * hd + i) * hd + j], &k_norm[kh * hd + i]);
                 }
                 r7a_raw.push(acc);
             }
@@ -2336,7 +2329,7 @@ impl ClusterEngine {
             for j in 0..hd {
                 let mut acc = vec![0u64; n];
                 for i in 0..hd {
-                    vadd_assign(&mut acc, &hadamard(&state.s[(vh * hd + i) * hd + j], &q_norm[kh * hd + i]));
+                    m61_fma_assign(&mut acc, &state.s[(vh * hd + i) * hd + j], &q_norm[kh * hd + i]);
                 }
                 r7a_raw.push(acc);
             }
@@ -2353,7 +2346,7 @@ impl ClusterEngine {
         for kh in 0..nk {
             let mut acc = vec![0u64; n];
             for i in 0..hd {
-                vadd_assign(&mut acc, &hadamard(&k_norm[kh * hd + i], &q_norm[kh * hd + i]));
+                m61_fma_assign(&mut acc, &k_norm[kh * hd + i], &q_norm[kh * hd + i]);
             }
             r7a_raw.push(acc);
         }
