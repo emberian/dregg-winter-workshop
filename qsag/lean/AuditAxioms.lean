@@ -4,6 +4,7 @@ import all Qsag.Tactic.AssuranceKit
 import all Qsag.Tactic.AuditRegistry
 import all Qsag.Tactic.CathedralKit
 import all Qsag.Tactic.Prelude
+import all Qsag.Tactic.WireMagic
 import all Qsag.Spec.Algebra
 import all Qsag.Spec.Assumptions
 import all Qsag.Spec.Bounds
@@ -412,6 +413,7 @@ run_cmd do
     `Qsag.Tactic.AuditRegistry,
     `Qsag.Tactic.CathedralKit,
     `Qsag.Tactic.Prelude,
+    `Qsag.Tactic.WireMagic,
     `Qsag.Math.Tactic.CommRing,
     `Qsag.Math.Tactic.MaskBijection,
     `Qsag.Exec.Tactic.SimulationKit,

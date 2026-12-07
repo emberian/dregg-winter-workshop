@@ -1,5 +1,5 @@
 //! The passkey's binary half on the hiding spine: the same XOR-AND instance `examples/vole.rs`
-//! proves by VOLE-in-the-head, proved by `XorAndZkCo` and `WiringZk` on `dsig-spine`'s hiding
+//! proves by VOLE-in-the-head, proved by `XorAndZkCo` and `WiringZk` on `dsig-slab`'s hiding
 //! table, so the two zero-knowledge backends are compared on identical rows.
 //!
 //! The spine has no claims, so each claim `L(w) = b` becomes a linear row `o = 1 · L` whose
@@ -12,9 +12,9 @@ use std::time::Instant;
 
 use dsig_binfield::BinTranscript;
 use dsig_field::rng::XofRng;
-use dsig_spine::Layout;
-use dsig_spine::wiring::{Wiring, WiringZk};
-use dsig_spine::zk::{ZkCoProver, ZkSpineProver, ZkSpineVerifier};
+use dsig_slab::Layout;
+use dsig_slab::wiring::{Wiring, WiringZk};
+use dsig_slab::zk::{ZkCoProver, ZkSlabProver, ZkSlabVerifier};
 use panzk_passkey::statement::{Assertion, Statement};
 use panzk_passkey::vole::VoleSystem;
 use panzk_xorand::zk::XorAndZkCo;
@@ -100,14 +100,14 @@ fn main() {
     let mut words = vec![0u64; layout.words()];
     co.fill(&layout, &w2, &mut words, &mut rng);
     let mut tr = BinTranscript::new(b"panzk-passkey/binary-half/zk-spine/v1");
-    let mut p = ZkSpineProver::commit(layout.clone(), &words, &shapes, statement, &mut rng, &mut tr).unwrap();
+    let mut p = ZkSlabProver::commit(layout.clone(), &words, &shapes, statement, &mut rng, &mut tr).unwrap();
     let cp = p.run(&co, &mut rng, &mut tr).unwrap();
     let wp = p.run(&wz, &mut rng, &mut tr).unwrap();
     let opening = p.open(&mut tr).unwrap();
     let pt = t.elapsed();
     let t = Instant::now();
     let mut tr = BinTranscript::new(b"panzk-passkey/binary-half/zk-spine/v1");
-    let mut v = ZkSpineVerifier::new(layout.clone(), &shapes, &opening, statement, &mut tr).unwrap();
+    let mut v = ZkSlabVerifier::new(layout.clone(), &shapes, &opening, statement, &mut tr).unwrap();
     v.run(&co, &cp, &mut tr).unwrap();
     v.run(&wz, &wp, &mut tr).unwrap();
     v.finish(&opening, &mut tr).unwrap();

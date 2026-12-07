@@ -52,7 +52,7 @@ public import Qsag.Protocol.Aggregation.ZkHemV2
 public import Qsag.Protocol.Aggregation.ZkHemV2PackedFiberCerts
 public import Qsag.Protocol.Aggregation.ZkHemV2JohnsonCert
 import Qsag.Math.Tactic.CommRing
-public meta import Qsag.Tactics.WireMagic
+public meta import Qsag.Tactic.WireMagic
 import Qsag.Tactic.AssuranceKit
 
 public section

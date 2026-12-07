@@ -15,5 +15,5 @@ zeroize = "1"
 
 [dev-dependencies]
 dsig-realcrypto = { workspace = true }
-dsig-spine = { workspace = true }
+dsig-slab = { workspace = true }
 panzk-zkvm = { path = "../panzk-zkvm" }

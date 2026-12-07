@@ -17,7 +17,7 @@ dsig-keccak-gkr = { path = "../dsig-keccak-gkr" }
 dsig-lattice-pcs = { path = "../dsig-lattice-pcs" }
 dsig-ring-switch = { path = "../dsig-ring-switch" }
 dsig-agg = { path = "../dsig-agg" }
-dsig-spine = { path = "../dsig-spine" }
+dsig-slab = { path = "../dsig-slab" }
 
 [lints]
 workspace = true
