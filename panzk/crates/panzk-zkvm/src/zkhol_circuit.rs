@@ -1,76 +1,62 @@
-//! The HOL proof-DAG checker as a zero-knowledge `ZkSlab` proof.
+//! The HOL proof-DAG checker as a zero-knowledge `ZkSlab` proof of a Lean-authored circuit.
 //!
-//! **Statement.** For public name tables, public axioms and a public target sequent (both
-//! given as a small public term arena, [`PubArena`]): there is a proof DAG ([`Dag`]) that
-//! [`check_dag`] accepts and one of whose steps is the target. By
-//! `PanZk.ZkHol.zkHolDag_sound_implies_deriv` the target is then derivable from the axioms in
-//! the HOL proof system (`PanZk.HolMeta.Deriv`).
+//! **Circuit.** `PanZk.ZkHol.Slab.zkHolSlabCircuit` (Lean) maps a public *shape* — the name and
+//! string tables, the public axioms and target sequent as a small public term arena, the table
+//! capacities and a structured tape of tags, memo kinds, branches and rules — to a `SlabCircuit`.
+//! `zkHolSlabCircuit_sat_implies_deriv` proves that every word trace satisfying it derives the
+//! public target from the public axioms in the HOL proof system (`PanZk.HolMeta.Deriv`). The
+//! circuit's `SLBC` v1 bytes are emitted by Lean from the shape's `ZHSH` v1 bytes and checked in
+//! (`artifacts/zkhol_default.{zhsh,slbc}`, pinned by SHA-256); [`dsig_slab::slab_circuit`] proves
+//! and verifies them. This file builds no constraint.
 //!
-//! **Proof.** One `ZkSlab` commitment with five coprocessors:
+//! **This file** is the untrusted prover side: [`shape_for`] computes the public shape of a DAG,
+//! and [`fill_zkhol_slab_witness`] writes the DAG into the primary word regions of the circuit's
+//! layout (arena, memo and step tables, the sorted arena, pointers, environments, public-row
+//! handles). Every other word (lookup results, masks, carries) is completed by unique propagation
+//! over the circuit's own rows and reads ([`solve`]). A wrong witness only fails to satisfy the
+//! circuit; soundness rests on the Lean theorem and the interpreter.
 //!
-//! * `ckt` ([`WordAndZkCo`]): every check of `checkDag` as 64-bit word-AND rows. One block of
-//!   rows per arena row (`rowOk`, `absCovered`), memo row (`memoOk`), environment entry
-//!   (`envsOk`), step (`stepOk`), embedded public term row, and pair of arena rows with the same
-//!   tag (`tablesOk`: the arena is duplicate free). `x < y` is the borrow out of `x + !y + 1`
-//!   (one carry word, one row); `x ≠ y` ORs the bits of `x ⊕ y` together (six folds).
-//! * `nodes`, `memo`, `steps` ([`SelfShoutZkCo`]): the arena (each [`Node`] as two words), the
-//!   memo table (`kind | cut << 32`, `src | env << 32`, `dst`) and the step sequents
-//!   (`hyps | concl << 32`) as committed write-once tables; every read at a private handle or
-//!   pointer is a lookup. Padding rows carry tag/kind `0xff`, which no check accepts.
-//! * wiring: each table entry is the checking row's own words; each lookup's address bits are
-//!   the bits of the handle field it reads and its value is a word of `ckt`.
-//!
-//! **What is public.** The tables, the public terms, the sizes of the arena, memo table, steps
-//! and environments, and the *tape*: the tag of every arena row and of every node a check reads,
-//! the kind of every memo row, the branch each check takes (for example which `rng` is the
-//! larger, or whether a type variable is found in its environment), the rule of every step, the
-//! environment a substitution row uses and the axiom an axiom step uses. What is hidden: every
-//! handle and pointer, every name and type a row refers to, every memo result, and therefore the
-//! terms of every intermediate sequent. The tape fixes the shape of the circuit, so prover and
-//! verifier build the same constraint system from it.
-//!
-//! The correspondence between these constraints and `PanZk.ZkHol.checkDag` is by construction
-//! (each block mirrors one Lean definition) and tested, not proved. Arena distinctness is checked
-//! pairwise within each tag, quadratic in the size of a tag class.
+//! **What is public:** the shape. Hidden: every handle and pointer, every name and type a row
+//! refers to, every memo result, and so every intermediate term of the proof.
 
 use crate::zkhol::*;
-use dsig_binfield::{BinTranscript, BinZkProfile};
-use dsig_field::keccak::turboshake256;
+use dsig_binfield::BinZkProfile;
 use dsig_field::rng::XofRng;
-use dsig_slab::Layout;
-use dsig_slab::self_shout::{SelfShoutZkCo, SelfShoutZkProof, ShoutDigitBase};
-use dsig_slab::wiring::{Wiring, WiringZk, WiringZkProof};
-use dsig_slab::word_ops::{ShiftOp, WordAndZkCo, WordAndZkProof, WordLin, WordSystem};
-use dsig_slab::zk::{ZkCoProver, ZkOpening, ZkSlabProver, ZkSlabVerifier};
+use dsig_realcrypto::sha256::sha256;
+use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitError, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit};
+use dsig_slab::zk::ZkPcsMode;
 
-const PROTOCOL: &[u8] = b"panzk-zkhol/dag-v1";
-/// Domain byte of the statement digest.
-const DOMAIN_ZKHOL_STATEMENT: u8 = 0x4B;
+/// Context bound into the transcript after the circuit digest.
+const CONTEXT: &[u8] = b"panzk-zkhol/slab-v1";
+const PROFILE: BinZkProfile = BinZkProfile::Everyday80;
+const PCS_MODE: ZkPcsMode = ZkPcsMode::Ligero;
 
-const TAB_NODE: usize = 0;
-const TAB_MEMO: usize = 1;
-const TAB_STEP: usize = 2;
-
-const TY_TAGS: &[u8] = &[T_TYVAR, T_TYOP0, T_TYOP1, T_TYOP2];
-const TM_TAGS: &[u8] = &[T_CONST, T_FVAR, T_BVAR, T_APP, T_ABS];
-const LIST_TAGS: &[u8] = &[T_HNIL, T_HCONS];
-const MASK32: u64 = 0xffff_ffff;
+/// `ZHSH` v1 bytes of the shape of [`sample_dag`], exporting its last step.
+pub const DEFAULT_SHAPE: &[u8] = include_bytes!("../artifacts/zkhol_default.zhsh");
+/// `SLBC` v1 bytes Lean emits for [`DEFAULT_SHAPE`].
+pub const DEFAULT_SLBC: &[u8] = include_bytes!("../artifacts/zkhol_default.slbc");
+/// SHA-256 of [`DEFAULT_SHAPE`].
+pub const DEFAULT_SHAPE_SHA256: &str = "38187c51ecfdf4a0817072dd7fb86c13ab019dcacf034c72adfb3228df9fed40";
+/// SHA-256 of [`DEFAULT_SLBC`].
+pub const DEFAULT_SLBC_SHA256: &str = "0f284b8614e6777d07d05ff12eac5c42bd715b4a75ba6032039d51e0d19b3b3b";
 
 #[derive(Debug)]
 pub enum ZkHolError {
     /// The DAG does not check.
     Check(String),
-    /// The witness violates a circuit row (index).
-    Constraint(usize),
-    /// The public statement is malformed or its tape does not replay.
-    Statement(&'static str),
-    Layout(String),
-    Prove(String),
-    Verify(String),
+    /// The pinned artifacts do not match their hashes, or the DAG's shape is not the circuit's.
+    Artifact(&'static str),
+    /// The witness could not be completed or does not satisfy the circuit.
+    Witness(String),
+    Circuit(SlabCircuitError),
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 // ------------------------------------------------------------------------------------------------
-// The public statement
+// The public shape (`PanZk.ZkHol.Slab.ZkHolShape`)
 // ------------------------------------------------------------------------------------------------
 
 /// A field of a public row: a literal (name or string handle, de Bruijn index) or an earlier
@@ -81,40 +67,45 @@ pub enum PubField {
     Row(u32),
 }
 
-/// A public arena row: the same fields as a [`Node`], with child handles replaced by indices of
+/// A public arena row: the fields of a [`Node`], with child handles replaced by indices of
 /// earlier public rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PubRow {
     pub tag: u8,
-    pub rng: u16,
     pub a: PubField,
     pub b: PubField,
     pub c: PubField,
 }
 
-/// The public terms: the axioms and the target sequent.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
-pub struct PubArena {
-    pub rows: Vec<PubRow>,
+/// Public tape of one memo row (`PanZk.ZkHol.Slab.MemoT`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct MemoTape {
+    pub kind: u32,
+    pub stag: u32,
+    pub br: u32,
+    pub env: u32,
+    pub found: u32,
 }
 
-/// The public statement.
+/// The public statement and the shape of the circuit (`PanZk.ZkHol.Slab.ZkHolShape`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Statement {
+pub struct Shape {
     pub tb: Tables,
-    pub terms: PubArena,
-    /// Each axiom as (hypothesis list row, conclusion row) of `terms`.
-    pub axioms: Vec<(u32, u32)>,
-    /// The exported step and its sequent as rows of `terms`.
-    pub target_step: u32,
-    pub target_hyps: u32,
-    pub target_concl: u32,
-    pub n_nodes: u32,
-    pub n_memo: u32,
-    pub n_steps: u32,
+    pub arena_log_k: u32,
+    pub memo_log_k: u32,
+    pub step_log_k: u32,
+    /// `(tag, branch)` of each arena row.
+    pub rows: Vec<(u32, u32)>,
+    pub memo: Vec<MemoTape>,
+    /// `(rule, axiom index)` of each step.
+    pub steps: Vec<(u32, u32)>,
     pub ty_env_lens: Vec<u32>,
     pub fv_env_lens: Vec<u32>,
-    pub tape: Vec<u32>,
+    pub pub_rows: Vec<PubRow>,
+    /// Each axiom as `(hypothesis list, conclusion)` public rows.
+    pub axioms: Vec<(u32, u32)>,
+    /// `(step, hypothesis list, conclusion)`.
+    pub target: (u32, u32, u32),
 }
 
 fn put_u32(out: &mut Vec<u8>, x: u32) {
@@ -126,10 +117,12 @@ fn put_str(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(s.as_bytes());
 }
 
-impl Statement {
+impl Shape {
+    /// `ZHSH` v1 bytes, read by `PanZk.ZkHol.Slab.decodeShape`.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut o = Vec::new();
-        o.extend_from_slice(PROTOCOL);
+        o.extend_from_slice(b"ZHSH");
+        put_u32(&mut o, 1);
         put_u32(&mut o, self.tb.names.len() as u32);
         for n in &self.tb.names {
             put_u32(&mut o, n.len() as u32);
@@ -141,21 +134,41 @@ impl Statement {
         for s in &self.tb.strs {
             put_str(&mut o, s);
         }
-        put_u32(&mut o, self.terms.rows.len() as u32);
-        for r in &self.terms.rows {
-            o.push(r.tag);
-            o.extend_from_slice(&r.rng.to_le_bytes());
+        for x in [self.arena_log_k, self.memo_log_k, self.step_log_k] {
+            put_u32(&mut o, x);
+        }
+        put_u32(&mut o, self.rows.len() as u32);
+        for &(t, br) in &self.rows {
+            put_u32(&mut o, t);
+            put_u32(&mut o, br);
+        }
+        put_u32(&mut o, self.memo.len() as u32);
+        for m in &self.memo {
+            for x in [m.kind, m.stag, m.br, m.env, m.found] {
+                put_u32(&mut o, x);
+            }
+        }
+        put_u32(&mut o, self.steps.len() as u32);
+        for &(r, ax) in &self.steps {
+            put_u32(&mut o, r);
+            put_u32(&mut o, ax);
+        }
+        for lens in [&self.ty_env_lens, &self.fv_env_lens] {
+            put_u32(&mut o, lens.len() as u32);
+            for &l in lens.iter() {
+                put_u32(&mut o, l);
+            }
+        }
+        put_u32(&mut o, self.pub_rows.len() as u32);
+        for r in &self.pub_rows {
+            put_u32(&mut o, u32::from(r.tag));
             for f in [r.a, r.b, r.c] {
-                match f {
-                    PubField::Lit(x) => {
-                        o.push(0);
-                        put_u32(&mut o, x);
-                    }
-                    PubField::Row(x) => {
-                        o.push(1);
-                        put_u32(&mut o, x);
-                    }
-                }
+                let (k, v) = match f {
+                    PubField::Lit(x) => (0, x),
+                    PubField::Row(x) => (1, x),
+                };
+                put_u32(&mut o, k);
+                put_u32(&mut o, v);
             }
         }
         put_u32(&mut o, self.axioms.len() as u32);
@@ -163,1387 +176,126 @@ impl Statement {
             put_u32(&mut o, h);
             put_u32(&mut o, c);
         }
-        for x in [self.target_step, self.target_hyps, self.target_concl, self.n_nodes, self.n_memo, self.n_steps] {
+        for x in [self.target.0, self.target.1, self.target.2] {
             put_u32(&mut o, x);
-        }
-        for v in [&self.ty_env_lens, &self.fv_env_lens, &self.tape] {
-            put_u32(&mut o, v.len() as u32);
-            for &x in v.iter() {
-                put_u32(&mut o, x);
-            }
         }
         o
     }
-
-    /// `TurboSHAKE256` (12 rounds) of [`Statement::to_bytes`], 400 bits.
-    pub fn digest(&self) -> [u8; 50] {
-        let mut out = [0u8; 50];
-        turboshake256(&self.to_bytes(), DOMAIN_ZKHOL_STATEMENT, &mut out);
-        out
-    }
-
-    /// The checks `tablesOk` makes of the public tables.
-    fn tables_ok(&self) -> bool {
-        let n = &self.tb.names;
-        let want = |i: usize, s: &str| n.get(i).is_some_and(|c| c.len() == 1 && c[0] == s);
-        let mut seen = std::collections::HashSet::new();
-        let mut seen_s = std::collections::HashSet::new();
-        want(0, "=")
-            && want(1, "->")
-            && want(2, "bool")
-            && n.iter().all(|x| seen.insert(x.clone()))
-            && self.tb.strs.iter().all(|x| seen_s.insert(x.clone()))
-    }
-}
-
-/// Copy the arena rows reachable from `roots` into a public arena; returns it and the public
-/// index of each root.
-fn public_terms(w: &Witness, roots: &[u32]) -> (PubArena, HashMapU32) {
-    let mut map = HashMapU32::new();
-    let mut pa = PubArena::default();
-    fn go(w: &Witness, h: u32, map: &mut HashMapU32, pa: &mut PubArena) -> u32 {
-        if let Some(&i) = map.get(&h) {
-            return i;
-        }
-        let n = w.ar[h as usize];
-        let kid = |x: u32, map: &mut HashMapU32, pa: &mut PubArena| PubField::Row(go(w, x, map, pa));
-        let (a, b, c) = match n.view() {
-            View::TyVar(s) => (PubField::Lit(s), PubField::Lit(0), PubField::Lit(0)),
-            View::TyOp0(nm) => (PubField::Lit(nm), PubField::Lit(0), PubField::Lit(0)),
-            View::TyOp1(nm, x) => (PubField::Lit(nm), kid(x, map, pa), PubField::Lit(0)),
-            View::TyOp2(nm, x, y) => {
-                let bx = kid(x, map, pa);
-                (PubField::Lit(nm), bx, kid(y, map, pa))
-            }
-            View::Const(nm, ty) | View::Fvar(nm, ty) => (PubField::Lit(nm), kid(ty, map, pa), PubField::Lit(0)),
-            View::Bvar(i, ty) => (PubField::Lit(i), kid(ty, map, pa), PubField::Lit(0)),
-            View::App(f, x, ty) | View::Abs(f, x, ty) => {
-                let fa = kid(f, map, pa);
-                let xb = kid(x, map, pa);
-                (fa, xb, kid(ty, map, pa))
-            }
-            View::HNil => (PubField::Lit(0), PubField::Lit(0), PubField::Lit(0)),
-            View::HCons(hd, tl) => {
-                let ha = kid(hd, map, pa);
-                (ha, kid(tl, map, pa), PubField::Lit(0))
-            }
-            View::Bad => panic!("public term reaches a bad row"),
-        };
-        let i = pa.rows.len() as u32;
-        pa.rows.push(PubRow { tag: n.tag, rng: n.rng, a, b, c });
-        map.insert(h, i);
-        i
-    }
-    for &r in roots {
-        go(w, r, &mut map, &mut pa);
-    }
-    (pa, map)
 }
 
 type HashMapU32 = std::collections::HashMap<u32, u32>;
 
-// ------------------------------------------------------------------------------------------------
-// The constraint builder
-// ------------------------------------------------------------------------------------------------
-
-/// A 32-bit handle held in a word: its low half, its high half, a whole cell, or a constant.
-#[derive(Clone, Copy, Debug)]
-enum H {
-    Lo(usize),
-    Hi(usize),
-    Cell(usize),
-    Const(u64),
-}
-
-/// The `cut` a pointed memo row must carry.
-#[derive(Clone, Copy, Debug)]
-enum Cut {
-    Eq(H),
-    Plus1(H),
-}
-
-#[derive(Clone, Copy, Debug)]
-struct NodeR {
-    w0: usize,
-    w1: usize,
-    tag: u8,
-}
-
-impl NodeR {
-    fn a(&self) -> H {
-        H::Hi(self.w0)
-    }
-    fn b(&self) -> H {
-        H::Lo(self.w1)
-    }
-    fn c(&self) -> H {
-        H::Hi(self.w1)
-    }
-    fn ty(&self) -> H {
-        match self.tag {
-            T_APP | T_ABS => self.c(),
-            _ => self.b(),
+/// Copy the arena rows reachable from `roots` into public rows; returns them and the public
+/// index of each copied arena handle.
+fn public_terms(w: &Witness, roots: &[u32]) -> (Vec<PubRow>, HashMapU32) {
+    fn go(w: &Witness, h: u32, map: &mut HashMapU32, rows: &mut Vec<PubRow>) -> u32 {
+        if let Some(&i) = map.get(&h) {
+            return i;
         }
-    }
-}
-
-struct Query {
-    tab: usize,
-    /// The handle's word and bit offset, or a constant handle.
-    src: Result<(usize, usize), u64>,
-    /// Address `handle << shift | low`.
-    shift: usize,
-    low: u64,
-    val: usize,
-}
-
-struct Ckt<'a> {
-    wit: Option<&'a Dag>,
-    tape: Vec<u32>,
-    pos: usize,
-    ok: bool,
-    vals: Vec<u64>,
-    cons: Vec<(WordLin, WordLin, WordLin)>,
-    queries: Vec<Query>,
-    tables: [Vec<u64>; 3],
-    log_k: [usize; 3],
-    /// `(table, entry, word)`: the entry is the word.
-    own: Vec<(usize, usize, usize)>,
-    /// `(table, entry, value)`: the entry is fixed.
-    fixed: Vec<(usize, usize, u64)>,
-    lookups: [usize; 3],
-    /// The public tag of each arena row, in order.
-    row_tags: Vec<u8>,
-}
-
-fn even_log(n: usize) -> usize {
-    let mut k = 2;
-    while (1usize << k) < n {
-        k += 2;
-    }
-    k
-}
-
-fn lin(h: H) -> WordLin {
-    match h {
-        H::Lo(w) | H::Cell(w) => WordLin::word(w),
-        H::Hi(w) => WordLin::shifted(w, ShiftOp::Srl(32)),
-        H::Const(v) => WordLin::from_const(v),
-    }
-}
-
-impl<'a> Ckt<'a> {
-    fn new(wit: Option<&'a Dag>, tape: Vec<u32>, sizes: [usize; 3]) -> Self {
-        let log_k = [even_log(2 * sizes[0].max(1)), even_log(4 * sizes[1].max(1)), even_log(sizes[2].max(1))];
-        let mut tables = [vec![0u64; 1 << log_k[0]], vec![0u64; 1 << log_k[1]], vec![0u64; 1 << log_k[2]]];
-        if let Some(d) = wit {
-            for (h, n) in d.w.ar.iter().enumerate() {
-                let p = n.pack();
-                tables[TAB_NODE][2 * h] = p[0];
-                tables[TAB_NODE][2 * h + 1] = p[1];
+        let n = w.ar[h as usize];
+        let mut kid = |x: u32| PubField::Row(go(w, x, map, rows));
+        let (a, b, c) = match n.view() {
+            View::TyVar(s) => (PubField::Lit(s), PubField::Lit(0), PubField::Lit(0)),
+            View::TyOp0(nm) => (PubField::Lit(nm), PubField::Lit(0), PubField::Lit(0)),
+            View::TyOp1(nm, x) => (PubField::Lit(nm), kid(x), PubField::Lit(0)),
+            View::TyOp2(nm, x, y) => {
+                let bx = kid(x);
+                (PubField::Lit(nm), bx, kid(y))
             }
-            for (j, m) in d.w.memo.iter().enumerate() {
-                tables[TAB_MEMO][4 * j] = u64::from(m.kind) | (u64::from(m.cut) << 32);
-                tables[TAB_MEMO][4 * j + 1] = u64::from(m.src) | (u64::from(m.env) << 32);
-                tables[TAB_MEMO][4 * j + 2] = u64::from(m.dst);
+            View::Const(nm, ty) | View::Fvar(nm, ty) => (PubField::Lit(nm), kid(ty), PubField::Lit(0)),
+            View::Bvar(i, ty) => (PubField::Lit(i), kid(ty), PubField::Lit(0)),
+            View::App(f, x, ty) | View::Abs(f, x, ty) => {
+                let fa = kid(f);
+                let xb = kid(x);
+                (fa, xb, kid(ty))
             }
-            for (k, s) in d.steps.iter().enumerate() {
-                tables[TAB_STEP][k] = u64::from(s.hyps) | (u64::from(s.concl) << 32);
+            View::HNil => (PubField::Lit(0), PubField::Lit(0), PubField::Lit(0)),
+            View::HCons(hd, tl) => {
+                let ha = kid(hd);
+                (ha, kid(tl), PubField::Lit(0))
             }
-        }
-        let mut c = Ckt {
-            wit,
-            tape,
-            pos: 0,
-            ok: true,
-            vals: Vec::new(),
-            cons: Vec::new(),
-            queries: Vec::new(),
-            tables,
-            log_k,
-            own: Vec::new(),
-            fixed: Vec::new(),
-            lookups: [0; 3],
-            row_tags: Vec::new(),
+            View::Bad => panic!("public term reaches a bad row"),
         };
-        for e in 2 * sizes[0]..1 << log_k[0] {
-            let v = if e % 2 == 0 { 0xff } else { 0 };
-            c.tables[TAB_NODE][e] = v;
-            c.fixed.push((TAB_NODE, e, v));
-        }
-        for e in 4 * sizes[1]..1 << log_k[1] {
-            let v = if e % 4 == 0 { 0xff } else { 0 };
-            c.tables[TAB_MEMO][e] = v;
-            c.fixed.push((TAB_MEMO, e, v));
-        }
-        c
+        let i = rows.len() as u32;
+        rows.push(PubRow { tag: n.tag, a, b, c });
+        map.insert(h, i);
+        i
     }
-
-    /// Record (prover) or replay (verifier) one public tape entry.
-    fn tp(&mut self, v: Option<u32>) -> u32 {
-        if self.wit.is_some() {
-            let v = v.expect("prover tape value");
-            self.tape.push(v);
-            v
-        } else if let Some(&v) = self.tape.get(self.pos) {
-            self.pos += 1;
-            v
-        } else {
-            self.ok = false;
-            0
-        }
+    let (mut map, mut rows) = (HashMapU32::new(), Vec::new());
+    for &r in roots {
+        go(w, r, &mut map, &mut rows);
     }
-
-    fn need(&mut self, cond: bool) {
-        if !cond {
-            self.ok = false;
-        }
-    }
-
-    fn cell(&mut self, v: u64) -> usize {
-        self.vals.push(v);
-        self.vals.len() - 1
-    }
-
-    fn input(&mut self, v: Option<u64>) -> usize {
-        self.cell(v.unwrap_or(0))
-    }
-
-    fn eval(&self, l: &WordLin) -> u64 {
-        l.eval(&self.vals)
-    }
-
-    fn push(&mut self, a: WordLin, b: WordLin, c: WordLin) {
-        self.cons.push((a, b, c));
-    }
-
-    fn hv(&self, h: H) -> u64 {
-        match h {
-            H::Lo(w) => self.vals[w] & MASK32,
-            H::Hi(w) => self.vals[w] >> 32,
-            H::Cell(w) => self.vals[w],
-            H::Const(v) => v,
-        }
-    }
-
-    /// `c = a & b`.
-    fn and_cell(&mut self, a: WordLin, b: WordLin) -> usize {
-        let v = self.eval(&a) & self.eval(&b);
-        let c = self.cell(v);
-        self.push(a, b, WordLin::word(c));
-        c
-    }
-
-    /// `c = l`.
-    fn lin_cell(&mut self, l: WordLin) -> usize {
-        let v = self.eval(&l);
-        let c = self.cell(v);
-        self.push(WordLin::zero(), WordLin::zero(), l.xor_with(&WordLin::word(c)));
-        c
-    }
-
-    /// The exact 32-bit value of a handle.
-    fn exact(&mut self, h: H) -> WordLin {
-        match h {
-            H::Lo(w) => WordLin::word(self.and_cell(WordLin::word(w), WordLin::from_const(MASK32))),
-            _ => lin(h),
-        }
-    }
-
-    /// `x == y` on 32 bits.
-    fn eq(&mut self, x: H, y: H) {
-        self.push(lin(x).xor_with(&lin(y)), WordLin::from_const(MASK32), WordLin::zero());
-    }
-
-    /// `x == y` on 64 bits.
-    fn eq64(&mut self, x: WordLin, y: WordLin) {
-        self.push(WordLin::zero(), WordLin::zero(), x.xor_with(&y));
-    }
-
-    /// The carry word of `a + b + cin`.
-    fn carry(&mut self, a: WordLin, b: WordLin, cin: bool) -> usize {
-        let (av, bv) = (self.eval(&a), self.eval(&b));
-        let mut c = 0u64;
-        let mut prev = cin as u64;
-        for i in 0..64 {
-            let (ai, bi) = ((av >> i) & 1, (bv >> i) & 1);
-            let ci = (ai & bi) | (prev & (ai ^ bi));
-            c |= ci << i;
-            prev = ci;
-        }
-        let w = self.cell(c);
-        let cin_l = WordLin::shifted(w, ShiftOp::Sll(1)).xor_with(&WordLin::from_const(cin as u64));
-        self.push(a.xor_with(&cin_l), b.xor_with(&cin_l), WordLin::word(w).xor_with(&cin_l));
-        w
-    }
-
-    /// `x < y` (`want`) or `x ≥ y` (`!want`) on 32-bit values.
-    fn cmp(&mut self, x: H, y: H, want_lt: bool) {
-        let (xl, yl) = (self.exact(x), self.exact(y));
-        let c = self.carry(xl, yl.xor_with(&WordLin::from_const(!0)), true);
-        self.push(WordLin::shifted(c, ShiftOp::Srl(63)), WordLin::from_const(1), WordLin::from_const(u64::from(!want_lt)));
-    }
-
-    fn lt(&mut self, x: H, y: H) {
-        self.cmp(x, y, true);
-    }
-
-    fn le(&mut self, x: H, y: H) {
-        self.cmp(y, x, false);
-    }
-
-    /// `z == x + k`.
-    fn add_eq(&mut self, x: H, k: u64, z: H) {
-        let xl = self.exact(x);
-        let c = self.carry(xl.clone(), WordLin::from_const(k), false);
-        let sum = xl.xor_with(&WordLin::from_const(k)).xor_with(&WordLin::shifted(c, ShiftOp::Sll(1)));
-        let zl = self.exact(z);
-        self.eq64(sum, zl);
-    }
-
-    /// `l ≠ 0`.
-    fn nonzero(&mut self, l: WordLin) {
-        let mut z = self.lin_cell(l);
-        for s in [32u8, 16, 8, 4, 2, 1] {
-            let t = self.and_cell(WordLin::word(z), WordLin::shifted(z, ShiftOp::Srl(s)));
-            z = self.lin_cell(WordLin::word(z).xor_with(&WordLin::shifted(z, ShiftOp::Srl(s))).xor_with(&WordLin::word(t)));
-        }
-        self.push(WordLin::word(z), WordLin::from_const(1), WordLin::from_const(1));
-    }
-
-    /// `x ≠ y` on 32 bits.
-    fn ne(&mut self, x: H, y: H) {
-        let d = self.and_cell(lin(x).xor_with(&lin(y)), WordLin::from_const(MASK32));
-        self.nonzero(WordLin::word(d));
-    }
-
-    /// The handle's bits at and above `bits` are zero.
-    fn bound(&mut self, h: H, bits: usize) {
-        match h {
-            H::Const(v) => self.need(v >> bits == 0),
-            H::Lo(_) | H::Hi(_) => {
-                let mask = MASK32 & !((1u64 << bits) - 1);
-                self.push(lin(h), WordLin::from_const(mask), WordLin::zero());
-            }
-            H::Cell(_) => {
-                let mask = !((1u64 << bits) - 1);
-                self.push(lin(h), WordLin::from_const(mask), WordLin::zero());
-            }
-        }
-    }
-
-    fn lookup(&mut self, tab: usize, h: H, shift: usize, low: u64) -> usize {
-        let addr = ((self.hv(h) << shift) | low) as usize;
-        let v = self.tables[tab].get(addr).copied().unwrap_or(0);
-        let val = self.cell(v);
-        let src = match h {
-            H::Lo(w) | H::Cell(w) => Ok((w, 0)),
-            H::Hi(w) => Ok((w, 32)),
-            H::Const(c) => Err(c),
-        };
-        self.queries.push(Query { tab, src, shift, low, val });
-        val
-    }
-
-    /// Read node `h`, whose tag must be one of `tags` (public, on the tape).
-    fn node(&mut self, h: H, tags: &[u8]) -> NodeR {
-        let hv = self.hv(h) as usize;
-        let d = self.wit;
-        let tag = self.tp(d.map(|d| u32::from(d.w.ar.get(hv).map_or(0xff, |n| n.tag)))) as u8;
-        self.need(tags.contains(&tag));
-        let bits = self.log_k[TAB_NODE] - 1;
-        self.bound(h, bits);
-        self.lookups[TAB_NODE] += 1;
-        let w0 = self.lookup(TAB_NODE, h, 1, 0);
-        let w1 = self.lookup(TAB_NODE, h, 1, 1);
-        self.push(WordLin::word(w0).xor_with(&WordLin::from_const(u64::from(tag))), WordLin::from_const(0xff), WordLin::zero());
-        NodeR { w0, w1, tag }
-    }
-
-    /// The 16-bit `rng` of a node, as a cell.
-    fn rng(&mut self, n: NodeR) -> H {
-        H::Cell(self.and_cell(WordLin::shifted(n.w0, ShiftOp::Srl(8)), WordLin::from_const(0xffff)))
-    }
-
-    fn rng_zero(&mut self, n: NodeR) {
-        self.push(WordLin::shifted(n.w0, ShiftOp::Srl(8)), WordLin::from_const(0xffff), WordLin::zero());
-    }
-
-    /// Read memo row `p`: `(kind | cut << 32, src | env << 32, dst)`.
-    fn memo(&mut self, p: H) -> [usize; 3] {
-        let bits = self.log_k[TAB_MEMO] - 2;
-        self.bound(p, bits);
-        self.lookups[TAB_MEMO] += 1;
-        [self.lookup(TAB_MEMO, p, 2, 0), self.lookup(TAB_MEMO, p, 2, 1), self.lookup(TAB_MEMO, p, 2, 2)]
-    }
-
-    /// Memo row `p` has this kind, key and (optionally) result; returns its result.
-    fn memo_is(&mut self, p: H, kind: u8, src: H, env: H, cut: Cut, dst: Option<H>) -> H {
-        let [e0, e1, e2] = self.memo(p);
-        self.push(WordLin::word(e0).xor_with(&WordLin::from_const(u64::from(kind))), WordLin::from_const(0xff), WordLin::zero());
-        match cut {
-            Cut::Eq(c) => self.eq(H::Hi(e0), c),
-            Cut::Plus1(c) => self.add_eq(c, 1, H::Hi(e0)),
-        }
-        self.eq(H::Lo(e1), src);
-        self.eq(H::Hi(e1), env);
-        if let Some(d) = dst {
-            self.eq(H::Lo(e2), d);
-        }
-        H::Lo(e2)
-    }
-
-    /// `ptrOk`: an older memo row (`p < j`) with this kind and key; returns its result.
-    fn ptr(&mut self, j: u32, p: H, kind: u8, src: H, env: H, cut: Cut) -> H {
-        self.lt(p, H::Const(u64::from(j)));
-        self.memo_is(p, kind, src, env, cut, None)
-    }
-
-    /// Read step `p`'s sequent `hyps | concl << 32`.
-    fn step(&mut self, p: H) -> usize {
-        let bits = self.log_k[TAB_STEP];
-        self.bound(p, bits);
-        self.lookups[TAB_STEP] += 1;
-        self.lookup(TAB_STEP, p, 0, 0)
-    }
-
-    // --------------------------------------------------------------------------------------------
-    // `rowOk`, `absCovered`
-    // --------------------------------------------------------------------------------------------
-
-    fn arena_row(&mut self, h: u32, nn: u64, ns: u64) {
-        let d = self.wit;
-        let node = d.map(|d| d.w.ar[h as usize]);
-        let tag = self.tp(node.map(|n| u32::from(n.tag))) as u8;
-        self.need(tag <= T_HCONS);
-        self.row_tags.push(tag);
-        let p = node.map(|n| n.pack());
-        let w0 = self.input(p.map(|p| p[0]));
-        let w1 = self.input(p.map(|p| p[1]));
-        self.own.push((TAB_NODE, 2 * h as usize, w0));
-        self.own.push((TAB_NODE, 2 * h as usize + 1, w1));
-        let me = NodeR { w0, w1, tag };
-        self.push(WordLin::word(w0).xor_with(&WordLin::from_const(u64::from(tag))), WordLin::from_const(0xff), WordLin::zero());
-        self.push(WordLin::word(w0), WordLin::from_const(0xff00_0000), WordLin::zero());
-        let hh = H::Const(u64::from(h));
-        let (a, b, c) = (me.a(), me.b(), me.c());
-        match tag {
-            T_TYVAR | T_TYOP0 => {
-                self.lt(a, H::Const(if tag == T_TYVAR { ns } else { nn }));
-                self.rng_zero(me);
-                self.eq64(WordLin::word(w1), WordLin::zero());
-            }
-            T_TYOP1 => {
-                self.lt(a, H::Const(nn));
-                self.lt(b, hh);
-                self.node(b, TY_TAGS);
-                self.rng_zero(me);
-                self.eq(c, H::Const(0));
-            }
-            T_TYOP2 => {
-                self.lt(a, H::Const(nn));
-                self.lt(b, hh);
-                self.lt(c, hh);
-                self.node(b, TY_TAGS);
-                self.node(c, TY_TAGS);
-                self.rng_zero(me);
-            }
-            T_CONST | T_FVAR => {
-                self.lt(a, H::Const(nn));
-                self.lt(b, hh);
-                self.node(b, TY_TAGS);
-                self.rng_zero(me);
-                self.eq(c, H::Const(0));
-            }
-            T_BVAR => {
-                self.lt(b, hh);
-                self.node(b, TY_TAGS);
-                let r = self.rng(me);
-                self.add_eq(a, 1, r);
-                self.eq(c, H::Const(0));
-            }
-            T_APP => {
-                self.lt(a, hh);
-                self.lt(b, hh);
-                self.lt(c, hh);
-                let nf = self.node(a, TM_TAGS);
-                let nx = self.node(b, TM_TAGS);
-                self.node(c, TY_TAGS);
-                let nt = self.node(nf.ty(), &[T_TYOP2]);
-                self.eq(nt.a(), H::Const(u64::from(NAME_ARROW)));
-                self.eq(nt.b(), nx.ty());
-                self.eq(nt.c(), c);
-                let (rf, rx, r) = (self.rng(nf), self.rng(nx), self.rng(me));
-                let br = self.tp(d.map(|d| {
-                    let (f, x) = (d.w.rng_at(node.unwrap().a), d.w.rng_at(node.unwrap().b));
-                    u32::from(f < x)
-                }));
-                if br == 0 {
-                    self.le(rx, rf);
-                    self.eq(r, rf);
-                } else {
-                    self.lt(rf, rx);
-                    self.eq(r, rx);
-                }
-            }
-            T_ABS => {
-                self.lt(a, hh);
-                self.lt(b, hh);
-                self.lt(c, hh);
-                self.node(a, TY_TAGS);
-                let nb = self.node(b, TM_TAGS);
-                let nt = self.node(c, &[T_TYOP2]);
-                self.eq(nt.a(), H::Const(u64::from(NAME_ARROW)));
-                self.eq(nt.b(), a);
-                self.eq(nt.c(), nb.ty());
-                let (rb, r) = (self.rng(nb), self.rng(me));
-                let br = self.tp(d.map(|d| u32::from(d.w.rng_at(node.unwrap().b) != 0)));
-                if br == 0 {
-                    self.eq(rb, H::Const(0));
-                    self.eq(r, H::Const(0));
-                } else {
-                    self.add_eq(r, 1, rb);
-                }
-                // `absCovered`: a binder row for the body at the binder type.
-                let q = d.map(|d| {
-                    let n = node.unwrap();
-                    d.w.memo
-                        .iter()
-                        .position(|q| q.kind == K_BVOK && q.src == n.b && q.env == n.a && q.cut == 0)
-                        .expect("abstraction without binder row") as u64
-                });
-                let pq = self.input(q);
-                self.memo_is(H::Cell(pq), K_BVOK, b, a, Cut::Eq(H::Const(0)), None);
-            }
-            T_HNIL => {
-                self.eq64(WordLin::word(w0), WordLin::from_const(u64::from(T_HNIL)));
-                self.eq64(WordLin::word(w1), WordLin::zero());
-            }
-            T_HCONS => {
-                self.lt(a, hh);
-                self.lt(b, hh);
-                let nh = self.node(a, TM_TAGS);
-                self.node(b, LIST_TAGS);
-                let nt = self.node(nh.ty(), &[T_TYOP0]);
-                self.eq(nt.a(), H::Const(u64::from(NAME_BOOL)));
-                self.rng_zero(nh);
-                self.rng_zero(me);
-                self.eq(c, H::Const(0));
-            }
-            _ => {}
-        }
-    }
-
-    // --------------------------------------------------------------------------------------------
-    // `envsOk`
-    // --------------------------------------------------------------------------------------------
-
-    fn envs(&mut self, ty_lens: &[u32], fv_lens: &[u32], ns: u64) -> (Vec<Vec<(usize, usize)>>, Vec<Vec<(usize, usize)>>) {
-        let d = self.wit;
-        let mut tys = Vec::new();
-        for (e, &len) in ty_lens.iter().enumerate() {
-            let mut env = Vec::new();
-            for i in 0..len as usize {
-                let p = d.map(|d| d.w.ty_envs[e][i]);
-                let k = self.input(p.map(|p| u64::from(p.0)));
-                let v = self.input(p.map(|p| u64::from(p.1)));
-                self.lt(H::Cell(k), H::Const(ns));
-                self.node(H::Cell(v), TY_TAGS);
-                env.push((k, v));
-            }
-            for i in 0..env.len() {
-                for i2 in i + 1..env.len() {
-                    self.ne(H::Cell(env[i].0), H::Cell(env[i2].0));
-                }
-            }
-            tys.push(env);
-        }
-        let mut fvs = Vec::new();
-        for (e, &len) in fv_lens.iter().enumerate() {
-            let mut env = Vec::new();
-            for i in 0..len as usize {
-                let p = d.map(|d| d.w.fv_envs[e][i]);
-                let k = self.input(p.map(|p| u64::from(p.0)));
-                let v = self.input(p.map(|p| u64::from(p.1)));
-                let nk = self.node(H::Cell(k), &[T_FVAR]);
-                let nv = self.node(H::Cell(v), TM_TAGS);
-                self.eq(nv.ty(), nk.b());
-                self.rng_zero(nv);
-                env.push((k, v));
-            }
-            for i in 0..env.len() {
-                for i2 in i + 1..env.len() {
-                    self.ne(H::Cell(env[i].0), H::Cell(env[i2].0));
-                }
-            }
-            fvs.push(env);
-        }
-        (tys, fvs)
-    }
-
-    /// An environment lookup: `found` at the public index, or absent.
-    fn env_look(&mut self, env: &[(usize, usize)], key: H, dst: H, src: H, found: u32) {
-        if found == 0 {
-            for &(k, _) in env {
-                self.ne(key, H::Cell(k));
-            }
-            self.eq(dst, src);
-        } else if let Some(&(k, v)) = env.get(found as usize - 1) {
-            self.eq(key, H::Cell(k));
-            self.eq(dst, H::Cell(v));
-        } else {
-            self.ok = false;
-        }
-    }
-
-    // --------------------------------------------------------------------------------------------
-    // `memoOk`
-    // --------------------------------------------------------------------------------------------
-
-    fn memo_row(&mut self, j: u32, tys: &[Vec<(usize, usize)>], fvs: &[Vec<(usize, usize)>]) {
-        let d = self.wit;
-        let m = d.map(|d| d.w.memo[j as usize]);
-        let kind = self.tp(m.map(|m| u32::from(m.kind))) as u8;
-        self.need(kind <= K_MAPSUB);
-        let e0 = self.input(m.map(|m| u64::from(m.kind) | (u64::from(m.cut) << 32)));
-        let e1 = self.input(m.map(|m| u64::from(m.src) | (u64::from(m.env) << 32)));
-        let e2 = self.input(m.map(|m| u64::from(m.dst)));
-        let p1 = self.input(m.map(|m| u64::from(m.m1)));
-        let p2 = self.input(m.map(|m| u64::from(m.m2)));
-        let p3 = self.input(m.map(|m| u64::from(m.m3)));
-        for t in 0..3 {
-            self.own.push((TAB_MEMO, 4 * j as usize + t, [e0, e1, e2][t]));
-        }
-        self.push(WordLin::word(e0).xor_with(&WordLin::from_const(u64::from(kind))), WordLin::from_const(MASK32), WordLin::zero());
-        self.eq(H::Hi(e2), H::Const(0));
-        let (src, env, cut, dst) = (H::Lo(e1), H::Hi(e1), H::Hi(e0), H::Lo(e2));
-        let (p1, p2, p3) = (H::Cell(p1), H::Cell(p2), H::Cell(p3));
-        let w = d.map(|d| &d.w);
-        let zero = Cut::Eq(H::Const(0));
-        let tag_of = |h: u32| w.map(|w| w.view_at(h));
-        match kind {
-            K_TSUB => {
-                let ns = self.node(src, TM_TAGS);
-                self.node(env, TM_TAGS);
-                let rs = self.rng(ns);
-                let br = self.tp(m.map(|m| {
-                    let w = w.unwrap();
-                    if w.rng_at(m.src) <= m.cut {
-                        0
-                    } else {
-                        match w.view_at(m.src) {
-                            View::Bvar(i, _) if i == m.cut => 1,
-                            View::Bvar(i, _) if m.cut < i => 2,
-                            View::Bvar(..) => 3,
-                            _ => 4,
-                        }
-                    }
-                }));
-                if br == 0 {
-                    self.le(rs, cut);
-                    self.eq(dst, src);
-                    return;
-                }
-                self.lt(cut, rs);
-                match ns.tag {
-                    T_BVAR => match br {
-                        1 => {
-                            self.eq(ns.a(), cut);
-                            self.eq(dst, env);
-                        }
-                        2 => {
-                            self.lt(cut, ns.a());
-                            let nd = self.node(dst, &[T_BVAR]);
-                            self.add_eq(nd.a(), 1, ns.a());
-                            self.eq(nd.b(), ns.b());
-                        }
-                        3 => {
-                            self.lt(ns.a(), cut);
-                            self.eq(dst, src);
-                        }
-                        _ => self.ok = false,
-                    },
-                    T_APP => {
-                        self.need(br == 4);
-                        let d1 = self.ptr(j, p1, K_TSUB, ns.a(), env, Cut::Eq(cut));
-                        let d2 = self.ptr(j, p2, K_TSUB, ns.b(), env, Cut::Eq(cut));
-                        let nd = self.node(dst, &[T_APP]);
-                        self.eq(nd.a(), d1);
-                        self.eq(nd.b(), d2);
-                        self.eq(nd.c(), ns.c());
-                    }
-                    T_ABS => {
-                        self.need(br == 4);
-                        let d1 = self.ptr(j, p1, K_TSUB, ns.b(), env, Cut::Plus1(cut));
-                        let nd = self.node(dst, &[T_ABS]);
-                        self.eq(nd.a(), ns.a());
-                        self.eq(nd.b(), d1);
-                        self.eq(nd.c(), ns.c());
-                    }
-                    _ => {
-                        self.need(br == 4);
-                        self.eq(dst, src);
-                    }
-                }
-            }
-            K_CLOSE => {
-                let nv = self.node(env, &[T_FVAR]);
-                let ns = self.node(src, TM_TAGS);
-                match ns.tag {
-                    T_FVAR => {
-                        let br = self.tp(m.map(|m| u32::from(tag_of(m.src) == tag_of(m.env))));
-                        if br == 1 {
-                            self.eq(ns.a(), nv.a());
-                            self.eq(ns.b(), nv.b());
-                            let nd = self.node(dst, &[T_BVAR]);
-                            self.eq(nd.a(), cut);
-                            self.eq(nd.b(), nv.b());
-                        } else {
-                            self.ne(src, env);
-                            self.eq(dst, src);
-                        }
-                    }
-                    T_APP => {
-                        let d1 = self.ptr(j, p1, K_CLOSE, ns.a(), env, Cut::Eq(cut));
-                        let d2 = self.ptr(j, p2, K_CLOSE, ns.b(), env, Cut::Eq(cut));
-                        let nd = self.node(dst, &[T_APP]);
-                        self.eq(nd.a(), d1);
-                        self.eq(nd.b(), d2);
-                        self.eq(nd.c(), ns.c());
-                    }
-                    T_ABS => {
-                        let d1 = self.ptr(j, p1, K_CLOSE, ns.b(), env, Cut::Plus1(cut));
-                        let nd = self.node(dst, &[T_ABS]);
-                        self.eq(nd.a(), ns.a());
-                        self.eq(nd.b(), d1);
-                        self.eq(nd.c(), ns.c());
-                    }
-                    _ => self.eq(dst, src),
-                }
-            }
-            K_NFREE => {
-                self.node(env, &[T_FVAR]);
-                let ns = self.node(src, TM_TAGS);
-                match ns.tag {
-                    T_FVAR => self.ne(src, env),
-                    T_APP => {
-                        self.ptr(j, p1, K_NFREE, ns.a(), env, zero);
-                        self.ptr(j, p2, K_NFREE, ns.b(), env, zero);
-                    }
-                    T_ABS => {
-                        self.ptr(j, p1, K_NFREE, ns.b(), env, zero);
-                    }
-                    _ => {}
-                }
-            }
-            K_BVOK => {
-                let ns = self.node(src, TM_TAGS);
-                let rs = self.rng(ns);
-                let br = self.tp(m.map(|m| {
-                    let w = w.unwrap();
-                    if w.rng_at(m.src) <= m.cut {
-                        0
-                    } else {
-                        match w.view_at(m.src) {
-                            View::Bvar(i, _) if i != m.cut => 1,
-                            View::Bvar(..) => 2,
-                            _ => 3,
-                        }
-                    }
-                }));
-                if br == 0 {
-                    self.le(rs, cut);
-                    return;
-                }
-                self.lt(cut, rs);
-                match ns.tag {
-                    T_BVAR => match br {
-                        1 => self.ne(ns.a(), cut),
-                        2 => self.eq(ns.b(), env),
-                        _ => self.ok = false,
-                    },
-                    T_APP => {
-                        self.need(br == 3);
-                        self.ptr(j, p1, K_BVOK, ns.a(), env, Cut::Eq(cut));
-                        self.ptr(j, p2, K_BVOK, ns.b(), env, Cut::Eq(cut));
-                    }
-                    T_ABS => {
-                        self.need(br == 3);
-                        self.ptr(j, p1, K_BVOK, ns.b(), env, Cut::Plus1(cut));
-                    }
-                    _ => self.need(br == 3),
-                }
-            }
-            K_TYINST => {
-                let e = self.tp(m.map(|m| m.env));
-                self.eq(env, H::Const(u64::from(e)));
-                let Some(envc) = tys.get(e as usize).cloned() else {
-                    self.ok = false;
-                    return;
-                };
-                let ns = self.node(src, TY_TAGS);
-                match ns.tag {
-                    T_TYVAR => {
-                        let found = self.tp(m.map(|m| {
-                            let w = w.unwrap();
-                            let View::TyVar(s) = w.view_at(m.src) else { unreachable!() };
-                            w.ty_envs[m.env as usize].iter().position(|p| p.0 == s).map_or(0, |i| i as u32 + 1)
-                        }));
-                        self.env_look(&envc, ns.a(), dst, src, found);
-                    }
-                    T_TYOP0 => self.eq(dst, src),
-                    T_TYOP1 => {
-                        let d1 = self.ptr(j, p1, K_TYINST, ns.b(), env, zero);
-                        let nd = self.node(dst, &[T_TYOP1]);
-                        self.eq(nd.a(), ns.a());
-                        self.eq(nd.b(), d1);
-                    }
-                    _ => {
-                        let d1 = self.ptr(j, p1, K_TYINST, ns.b(), env, zero);
-                        let d2 = self.ptr(j, p2, K_TYINST, ns.c(), env, zero);
-                        let nd = self.node(dst, &[T_TYOP2]);
-                        self.eq(nd.a(), ns.a());
-                        self.eq(nd.b(), d1);
-                        self.eq(nd.c(), d2);
-                    }
-                }
-            }
-            K_TMINST => {
-                let e = self.tp(m.map(|m| m.env));
-                self.eq(env, H::Const(u64::from(e)));
-                self.need((e as usize) < tys.len());
-                let ns = self.node(src, TM_TAGS);
-                match ns.tag {
-                    T_CONST | T_FVAR | T_BVAR => {
-                        let d1 = self.ptr(j, p1, K_TYINST, ns.b(), env, zero);
-                        let nd = self.node(dst, &[ns.tag]);
-                        self.eq(nd.a(), ns.a());
-                        self.eq(nd.b(), d1);
-                    }
-                    T_APP => {
-                        let d1 = self.ptr(j, p1, K_TMINST, ns.a(), env, zero);
-                        let d2 = self.ptr(j, p2, K_TMINST, ns.b(), env, zero);
-                        let d3 = self.ptr(j, p3, K_TYINST, ns.c(), env, zero);
-                        let nd = self.node(dst, &[T_APP]);
-                        self.eq(nd.a(), d1);
-                        self.eq(nd.b(), d2);
-                        self.eq(nd.c(), d3);
-                    }
-                    _ => {
-                        let d1 = self.ptr(j, p1, K_TYINST, ns.a(), env, zero);
-                        let d2 = self.ptr(j, p2, K_TMINST, ns.b(), env, zero);
-                        let d3 = self.ptr(j, p3, K_TYINST, ns.c(), env, zero);
-                        let nd = self.node(dst, &[T_ABS]);
-                        self.eq(nd.a(), d1);
-                        self.eq(nd.b(), d2);
-                        self.eq(nd.c(), d3);
-                    }
-                }
-            }
-            K_FSUB => {
-                let e = self.tp(m.map(|m| m.env));
-                self.eq(env, H::Const(u64::from(e)));
-                let Some(envc) = fvs.get(e as usize).cloned() else {
-                    self.ok = false;
-                    return;
-                };
-                let ns = self.node(src, TM_TAGS);
-                match ns.tag {
-                    T_FVAR => {
-                        let found = self.tp(m.map(|m| {
-                            let w = w.unwrap();
-                            w.fv_envs[m.env as usize].iter().position(|p| p.0 == m.src).map_or(0, |i| i as u32 + 1)
-                        }));
-                        self.env_look(&envc, src, dst, src, found);
-                    }
-                    T_APP => {
-                        let d1 = self.ptr(j, p1, K_FSUB, ns.a(), env, zero);
-                        let d2 = self.ptr(j, p2, K_FSUB, ns.b(), env, zero);
-                        let nd = self.node(dst, &[T_APP]);
-                        self.eq(nd.a(), d1);
-                        self.eq(nd.b(), d2);
-                        self.eq(nd.c(), ns.c());
-                    }
-                    T_ABS => {
-                        let d1 = self.ptr(j, p1, K_FSUB, ns.b(), env, zero);
-                        let nd = self.node(dst, &[T_ABS]);
-                        self.eq(nd.a(), ns.a());
-                        self.eq(nd.b(), d1);
-                        self.eq(nd.c(), ns.c());
-                    }
-                    _ => self.eq(dst, src),
-                }
-            }
-            K_MEM => {
-                let ns = self.node(src, &[T_HCONS]);
-                let br = self.tp(m.map(|m| {
-                    let View::HCons(hd, _) = w.unwrap().view_at(m.src) else { unreachable!() };
-                    u32::from(m.env != hd)
-                }));
-                if br == 0 {
-                    self.eq(env, ns.a());
-                } else {
-                    self.ptr(j, p1, K_MEM, ns.b(), env, zero);
-                }
-            }
-            K_SUB => {
-                let ns = self.node(src, LIST_TAGS);
-                if ns.tag == T_HCONS {
-                    let br = self.tp(m.map(|m| {
-                        let View::HCons(hd, _) = w.unwrap().view_at(m.src) else { unreachable!() };
-                        u32::from(!(m.cut != 0 && hd == m.cut - 1))
-                    }));
-                    if br == 0 {
-                        self.add_eq(ns.a(), 1, cut);
-                    } else {
-                        self.ptr(j, p1, K_MEM, env, ns.a(), zero);
-                    }
-                    self.ptr(j, p2, K_SUB, ns.b(), env, Cut::Eq(cut));
-                }
-            }
-            K_NFREEL => {
-                let ns = self.node(src, LIST_TAGS);
-                if ns.tag == T_HCONS {
-                    self.ptr(j, p1, K_NFREE, ns.a(), env, zero);
-                    self.ptr(j, p2, K_NFREEL, ns.b(), env, zero);
-                }
-            }
-            K_MAPSUB => {
-                let e = self.tp(m.map(|m| m.env));
-                self.eq(env, H::Const(u64::from(e)));
-                let mode = self.tp(m.map(|m| m.cut));
-                self.eq(cut, H::Const(u64::from(mode)));
-                self.need((e as usize) < if mode == 0 { fvs.len() } else { tys.len() });
-                let ns = self.node(src, LIST_TAGS);
-                if ns.tag == T_HCONS {
-                    let k = if mode == 0 { K_FSUB } else { K_TMINST };
-                    let d1 = self.ptr(j, p1, k, ns.a(), env, zero);
-                    self.ptr(j, p2, K_MEM, dst, d1, zero);
-                    let d3 = self.ptr(j, p3, K_MAPSUB, ns.b(), env, Cut::Eq(cut));
-                    self.eq(d3, dst);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // --------------------------------------------------------------------------------------------
-    // `stepOk`
-    // --------------------------------------------------------------------------------------------
-
-    /// `eqParts c`: `(l, r, α)`.
-    fn eq_parts(&mut self, c: H) -> (H, H, H) {
-        let nc = self.node(c, &[T_APP]);
-        let n1 = self.node(nc.a(), &[T_APP]);
-        let ne = self.node(n1.a(), &[T_CONST]);
-        let na1 = self.node(n1.c(), &[T_TYOP2]);
-        let neq = self.node(ne.b(), &[T_TYOP2]);
-        self.eq(ne.a(), H::Const(u64::from(NAME_EQ)));
-        self.eq(na1.a(), H::Const(u64::from(NAME_ARROW)));
-        self.eq(neq.a(), H::Const(u64::from(NAME_ARROW)));
-        self.eq(neq.b(), na1.b());
-        self.eq(neq.c(), n1.c());
-        let nb = self.node(na1.c(), &[T_TYOP0]);
-        self.eq(nb.a(), H::Const(u64::from(NAME_BOOL)));
-        let ntb = self.node(nc.c(), &[T_TYOP0]);
-        self.eq(ntb.a(), H::Const(u64::from(NAME_BOOL)));
-        (n1.b(), nc.b(), na1.b())
-    }
-
-    fn premise(&mut self, k: u32, p: H) -> (H, H) {
-        self.lt(p, H::Const(u64::from(k)));
-        let e = self.step(p);
-        (H::Lo(e), H::Hi(e))
-    }
-
-    fn step_row(&mut self, k: u32, axioms: &[(H, H)]) -> usize {
-        let d = self.wit;
-        let s = d.map(|d| d.steps[k as usize]);
-        let rule = self.tp(s.map(|s| u32::from(s.rule))) as u8;
-        self.need(rule <= R_AXIOM);
-        let e = self.input(s.map(|s| u64::from(s.hyps) | (u64::from(s.concl) << 32)));
-        self.own.push((TAB_STEP, k as usize, e));
-        let f = |g: fn(&Step) -> u32| s.map(|s| u64::from(g(&s)));
-        let (p0, p1, aux) = (self.input(f(|s| s.p0)), self.input(f(|s| s.p1)), self.input(f(|s| s.aux)));
-        let (o1, o2, o3, o4) =
-            (self.input(f(|s| s.o1)), self.input(f(|s| s.o2)), self.input(f(|s| s.o3)), self.input(f(|s| s.o4)));
-        let (p0, p1, aux) = (H::Cell(p0), H::Cell(p1), H::Cell(aux));
-        let (o1, o2, o3, o4) = (H::Cell(o1), H::Cell(o2), H::Cell(o3), H::Cell(o4));
-        let (hyps, concl) = (H::Lo(e), H::Hi(e));
-        let nc = self.node(concl, TM_TAGS);
-        let nt = self.node(nc.ty(), &[T_TYOP0]);
-        self.eq(nt.a(), H::Const(u64::from(NAME_BOOL)));
-        self.rng_zero(nc);
-        self.node(hyps, LIST_TAGS);
-        let zero = Cut::Eq(H::Const(0));
-        match rule {
-            R_REFL => {
-                let (l, r, _) = self.eq_parts(concl);
-                self.eq(l, r);
-            }
-            R_TRANS => {
-                let (h0, c0) = self.premise(k, p0);
-                let (h1, c1) = self.premise(k, p1);
-                let (l, mid, al) = self.eq_parts(c0);
-                let (mid2, r, al2) = self.eq_parts(c1);
-                let (l3, r3, al3) = self.eq_parts(concl);
-                self.eq(mid, mid2);
-                self.eq(al, al2);
-                self.eq(l3, l);
-                self.eq(r3, r);
-                self.eq(al3, al);
-                self.memo_is(o1, K_SUB, h0, hyps, zero, None);
-                self.memo_is(o2, K_SUB, h1, hyps, zero, None);
-            }
-            R_APP => {
-                let (h0, c0) = self.premise(k, p0);
-                let (h1, c1) = self.premise(k, p1);
-                let (fh, gh, phi) = self.eq_parts(c0);
-                let (xh, yh, a2) = self.eq_parts(c1);
-                let (ll, rr, b2) = self.eq_parts(concl);
-                let np = self.node(phi, &[T_TYOP2]);
-                self.eq(np.a(), H::Const(u64::from(NAME_ARROW)));
-                self.eq(a2, np.b());
-                self.eq(b2, np.c());
-                let nl = self.node(ll, &[T_APP]);
-                self.eq(nl.a(), fh);
-                self.eq(nl.b(), xh);
-                self.eq(nl.c(), np.c());
-                let nr = self.node(rr, &[T_APP]);
-                self.eq(nr.a(), gh);
-                self.eq(nr.b(), yh);
-                self.eq(nr.c(), np.c());
-                self.memo_is(o1, K_SUB, h0, hyps, zero, None);
-                self.memo_is(o2, K_SUB, h1, hyps, zero, None);
-            }
-            R_ABS => {
-                let (h0, c0) = self.premise(k, p0);
-                let nv = self.node(aux, &[T_FVAR]);
-                let (l, r, al) = self.eq_parts(c0);
-                let (ll, rr, be) = self.eq_parts(concl);
-                let nl = self.node(ll, &[T_ABS]);
-                let nr = self.node(rr, &[T_ABS]);
-                let nbe = self.node(be, &[T_TYOP2]);
-                self.eq(nbe.a(), H::Const(u64::from(NAME_ARROW)));
-                self.eq(nbe.b(), nv.b());
-                self.eq(nbe.c(), al);
-                self.eq(nl.a(), nv.b());
-                self.eq(nr.a(), nv.b());
-                self.eq(nl.c(), be);
-                self.eq(nr.c(), be);
-                self.memo_is(o1, K_CLOSE, l, aux, zero, Some(nl.b()));
-                self.memo_is(o2, K_CLOSE, r, aux, zero, Some(nr.b()));
-                self.memo_is(o3, K_NFREEL, h0, aux, zero, None);
-                self.memo_is(o4, K_SUB, h0, hyps, zero, None);
-            }
-            R_BETA => {
-                let (ll, res, cod) = self.eq_parts(concl);
-                let nl = self.node(ll, &[T_APP]);
-                self.eq(nl.c(), cod);
-                let nab = self.node(nl.a(), &[T_ABS]);
-                let nphi = self.node(nab.c(), &[T_TYOP2]);
-                self.eq(nphi.a(), H::Const(u64::from(NAME_ARROW)));
-                self.eq(nphi.b(), nab.a());
-                self.eq(nphi.c(), cod);
-                self.memo_is(o1, K_TSUB, nab.b(), nl.b(), zero, Some(res));
-            }
-            R_ASSUME => {
-                self.memo_is(o1, K_MEM, hyps, concl, zero, None);
-            }
-            R_EQMP => {
-                let (h0, c0) = self.premise(k, p0);
-                let (h1, c1) = self.premise(k, p1);
-                let (l, r, al) = self.eq_parts(c0);
-                let na = self.node(al, &[T_TYOP0]);
-                self.eq(na.a(), H::Const(u64::from(NAME_BOOL)));
-                self.eq(l, c1);
-                self.eq(r, concl);
-                self.memo_is(o1, K_SUB, h0, hyps, zero, None);
-                self.memo_is(o2, K_SUB, h1, hyps, zero, None);
-            }
-            R_DEDUCT => {
-                let (h0, c0) = self.premise(k, p0);
-                let (h1, c1) = self.premise(k, p1);
-                let (t, u, be) = self.eq_parts(concl);
-                self.eq(t, c0);
-                self.eq(u, c1);
-                let nb = self.node(be, &[T_TYOP0]);
-                self.eq(nb.a(), H::Const(u64::from(NAME_BOOL)));
-                self.memo_is(o1, K_SUB, h0, hyps, Cut::Plus1(c1), None);
-                self.memo_is(o2, K_SUB, h1, hyps, Cut::Plus1(c0), None);
-            }
-            R_SUBST | R_INST => {
-                let (h0, c0) = self.premise(k, p0);
-                let (kind, mode) = if rule == R_SUBST { (K_FSUB, 0) } else { (K_TMINST, 1) };
-                self.memo_is(o1, kind, c0, aux, zero, Some(concl));
-                self.memo_is(o2, K_MAPSUB, h0, aux, Cut::Eq(H::Const(mode)), Some(hyps));
-            }
-            R_AXIOM => {
-                let i = self.tp(s.map(|s| s.aux));
-                self.eq(aux, H::Const(u64::from(i)));
-                match axioms.get(i as usize).copied() {
-                    Some((ah, ac)) => {
-                        self.eq(ac, concl);
-                        self.memo_is(o1, K_SUB, ah, hyps, zero, None);
-                    }
-                    None => self.ok = false,
-                }
-            }
-            _ => {}
-        }
-        e
-    }
-
-    // --------------------------------------------------------------------------------------------
-    // Public terms and distinctness
-    // --------------------------------------------------------------------------------------------
-
-    /// Each public row is the arena row at a private handle; returns the handles.
-    fn embed(&mut self, terms: &PubArena, handles: Option<&HashMapU32>) -> Vec<H> {
-        let inv: Option<Vec<u32>> = handles.map(|m| {
-            let mut v = vec![0; terms.rows.len()];
-            for (&h, &i) in m {
-                v[i as usize] = h;
-            }
-            v
-        });
-        let mut hs: Vec<H> = Vec::new();
-        for (i, r) in terms.rows.iter().enumerate() {
-            let hc = self.input(inv.as_ref().map(|v| u64::from(v[i])));
-            let n = self.node(H::Cell(hc), &[r.tag]);
-            let field = |c: &mut Self, got: H, f: PubField| match f {
-                PubField::Lit(x) => c.eq(got, H::Const(u64::from(x))),
-                PubField::Row(x) => match hs.get(x as usize) {
-                    Some(&hx) => c.eq(got, hx),
-                    None => c.ok = false,
-                },
-            };
-            field(self, n.a(), r.a);
-            field(self, n.b(), r.b);
-            field(self, n.c(), r.c);
-            self.push(
-                WordLin::shifted(n.w0, ShiftOp::Srl(8)).xor_with(&WordLin::from_const(u64::from(r.rng))),
-                WordLin::from_const(0xffff),
-                WordLin::zero(),
-            );
-            hs.push(H::Cell(hc));
-        }
-        hs
-    }
-
-    /// Arena rows with one tag are pairwise distinct (rows of different tags differ in the tag).
-    fn distinct(&mut self, rows: &[(u8, usize, usize)]) {
-        for i in 0..rows.len() {
-            for i2 in i + 1..rows.len() {
-                if rows[i].0 != rows[i2].0 {
-                    continue;
-                }
-                let z0 = WordLin::word(rows[i].1).xor_with(&WordLin::word(rows[i2].1));
-                let z1 = WordLin::word(rows[i].2).xor_with(&WordLin::word(rows[i2].2));
-                let t = self.and_cell(z0.clone(), z1.clone());
-                self.nonzero(z0.xor_with(&z1).xor_with(&WordLin::word(t)));
-            }
-        }
-    }
+    (rows, map)
 }
 
-/// The built circuit: constraints, cell values, lookups, wiring and the tape.
-struct Built {
-    sys: WordSystem,
-    cons: Vec<(WordLin, WordLin, WordLin)>,
-    vals: Vec<u64>,
-    queries: Vec<Query>,
-    tables: [Vec<u64>; 3],
-    log_k: [usize; 3],
-    own: Vec<(usize, usize, usize)>,
-    fixed: Vec<(usize, usize, u64)>,
-    tape: Vec<u32>,
-    lookups: [usize; 3],
-    ok: bool,
-}
-
-/// Build the circuit for `st` (verifier: `wit = None`, tape replayed) or for a DAG (prover:
-/// the tape is recorded into the returned value).
-fn build(st: &Statement, wit: Option<(&Dag, &HashMapU32)>) -> Built {
-    let tape = if wit.is_some() { Vec::new() } else { st.tape.clone() };
-    let sizes = [st.n_nodes as usize, st.n_memo as usize, st.n_steps as usize];
-    let mut c = Ckt::new(wit.map(|w| w.0), tape, sizes);
-    let (nn, ns) = (st.tb.names.len() as u64, st.tb.strs.len() as u64);
-    let hs = c.embed(&st.terms, wit.map(|w| w.1));
-    let axioms: Vec<(H, H)> = st
-        .axioms
-        .iter()
-        .map(|&(h, cc)| match (hs.get(h as usize), hs.get(cc as usize)) {
-            (Some(&a), Some(&b)) => (a, b),
-            _ => (H::Const(0), H::Const(0)),
-        })
-        .collect();
-    c.need(st.axioms.iter().all(|&(h, cc)| (h as usize) < hs.len() && (cc as usize) < hs.len()));
-    let mut rows = Vec::new();
-    for h in 0..st.n_nodes {
-        let before = c.own.len();
-        c.arena_row(h, nn, ns);
-        rows.push((c.own[before].2, c.own[before + 1].2));
-    }
-    let (tys, fvs) = c.envs(&st.ty_env_lens, &st.fv_env_lens, ns);
-    for j in 0..st.n_memo {
-        c.memo_row(j, &tys, &fvs);
-    }
-    let mut step_words = Vec::new();
-    for k in 0..st.n_steps {
-        step_words.push(c.step_row(k, &axioms));
-    }
-    match (step_words.get(st.target_step as usize), hs.get(st.target_hyps as usize), hs.get(st.target_concl as usize)) {
-        (Some(&e), Some(&th), Some(&tc)) => {
-            c.eq(H::Lo(e), th);
-            c.eq(H::Hi(e), tc);
-        }
-        _ => c.ok = false,
-    }
-    let triples: Vec<(u8, usize, usize)> = rows.iter().zip(&c.row_tags).map(|(&(a, b), &t)| (t, a, b)).collect();
-    c.distinct(&triples);
-    let mut sys = WordSystem::new(c.vals.len().max(1));
-    for (a, b, cc) in &c.cons {
-        sys.push_lin(a, b, cc);
-    }
-    let ok = c.ok && (wit.is_some() || c.pos == c.tape.len());
-    Built {
-        sys,
-        cons: c.cons,
-        vals: c.vals,
-        queries: c.queries,
-        tables: c.tables,
-        log_k: c.log_k,
-        own: c.own,
-        fixed: c.fixed,
-        tape: c.tape,
-        lookups: c.lookups,
-        ok,
-    }
-}
-
-
-// ------------------------------------------------------------------------------------------------
-// Prover and verifier
-// ------------------------------------------------------------------------------------------------
-
-/// The proof: one opening and one proof per coprocessor.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ZkHolProof {
-    pub opening: ZkOpening,
-    pub ckt: WordAndZkProof,
-    pub nodes: SelfShoutZkProof,
-    pub memo: SelfShoutZkProof,
-    pub steps: SelfShoutZkProof,
-    pub wiring: WiringZkProof,
-}
-
-impl ZkHolProof {
-    pub fn byte_len(&self) -> usize {
-        self.opening.byte_len()
-            + self.ckt.byte_len()
-            + self.nodes.byte_len()
-            + self.memo.byte_len()
-            + self.steps.byte_len()
-            + self.wiring.byte_len()
-    }
-}
-
-/// Sizes of one proof.
-#[derive(Clone, Debug, Default)]
-pub struct ZkHolStats {
-    pub arena_rows: usize,
-    pub memo_rows: usize,
-    pub steps: usize,
-    pub word_and_rows: usize,
-    pub words: usize,
-    /// Lookups into the node, memo and step tables (a node lookup reads two entries, a memo
-    /// lookup three).
-    pub lookups: [usize; 3],
-    pub table_log_k: [usize; 3],
-    pub tape_len: usize,
-    pub proof_bytes: usize,
-}
-
-const TABS: [(&str, &str); 3] = [("nodes_t", "nodes_q"), ("memo_t", "memo_q"), ("steps_t", "steps_q")];
-
-fn log_n(count: usize) -> usize {
+/// The least `k ≥ 1` with `2^k ≥ n`.
+fn log_k(n: usize) -> u32 {
     let mut k = 1;
-    while (1usize << k) < count {
+    while (1usize << k) < n {
         k += 1;
     }
     k
 }
 
-struct Plan<'s> {
-    layout: Layout,
-    ckt: WordAndZkCo<'s>,
-    shouts: Vec<SelfShoutZkCo>,
-    wiring: Wiring,
-    per_tab: [Vec<usize>; 3],
-    log_n: [usize; 3],
-}
-
-fn plan(b: &Built) -> Result<Plan<'_>, ZkHolError> {
-    let mut per_tab: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    for (i, q) in b.queries.iter().enumerate() {
-        per_tab[q.tab].push(i);
-    }
-    let ln = [log_n(per_tab[0].len()), log_n(per_tab[1].len()), log_n(per_tab[2].len())];
-    let mut segs: Vec<(&str, usize)> = vec![("ckt", b.sys.segment_vars())];
-    for t in 0..3 {
-        segs.push((TABS[t].0, SelfShoutZkCo::arena_vars(b.log_k[t], 6)));
-        segs.push((TABS[t].1, SelfShoutZkCo::query_vars(b.log_k[t], ln[t], 6, ShoutDigitBase::Base4)));
-    }
-    let layout = Layout::new(&segs).map_err(|e| ZkHolError::Layout(format!("{e:?}")))?;
-    let ckt = WordAndZkCo::new(&layout, "ckt", &b.sys).map_err(|e| ZkHolError::Layout(format!("{e:?}")))?;
-    let mut shouts = Vec::new();
-    for t in 0..3 {
-        shouts.push(
-            SelfShoutZkCo::new(&layout, TABS[t].0, TABS[t].1, b.log_k[t], ln[t], 6, ShoutDigitBase::Base4)
-                .map_err(|e| ZkHolError::Layout(format!("{e:?}")))?,
-        );
-    }
-    let mut w = Wiring::default();
-    for &(t, entry, word) in &b.own {
-        w.equal_run(ckt.bit_position(&layout, word, 0), shouts[t].arena_bit_position(&layout, entry, 0), 64);
-    }
-    for &(t, entry, v) in &b.fixed {
-        w.fix_word(shouts[t].arena_bit_position(&layout, entry, 0), v, 64);
-    }
-    for t in 0..3 {
-        for (i, &qi) in per_tab[t].iter().enumerate() {
-            let q = &b.queries[qi];
-            for bit in 0..b.log_k[t] {
-                let pos = shouts[t].addr_bit_position(&layout, i, bit);
-                if bit < q.shift {
-                    w.fix(pos, (q.low >> bit) & 1 == 1);
-                } else {
-                    let hb = bit - q.shift;
-                    match q.src {
-                        Ok((word, off)) => w.equal(ckt.bit_position(&layout, word, off + hb), pos),
-                        Err(c) => w.fix(pos, (c >> hb) & 1 == 1),
-                    }
-                }
+/// The memo tape entry of row `m`: which branch of `memoOk` it takes.
+fn memo_tape(w: &Witness, m: &MRow) -> MemoTape {
+    let src = w.view_at(m.src);
+    let stag = w.ar.get(m.src as usize).map_or(255, |n| u32::from(n.tag));
+    let rng_le = w.rng_at(m.src) <= m.cut;
+    let (mut br, mut env, mut found) = (0, 0, 0);
+    match m.kind {
+        K_TSUB => {
+            br = match src {
+                _ if rng_le => 0,
+                View::Bvar(i, _) if i == m.cut => 1,
+                View::Bvar(i, _) if m.cut < i => 2,
+                View::Bvar(..) => 3,
+                _ => 4,
             }
-            w.equal_run(ckt.bit_position(&layout, q.val, 0), shouts[t].val_bit_position(&layout, i, 0), 64);
         }
+        K_CLOSE => br = u32::from(matches!(src, View::Fvar(..)) && src == w.view_at(m.env)),
+        K_BVOK => {
+            br = match src {
+                _ if rng_le => 0,
+                View::Bvar(i, _) if i != m.cut => 1,
+                View::Bvar(..) => 2,
+                _ => 3,
+            }
+        }
+        K_TYINST => {
+            if let View::TyVar(s) = src {
+                env = m.env;
+                let e = w.ty_envs.get(m.env as usize).map_or(&[][..], |v| &v[..]);
+                found = e.iter().position(|p| p.0 == s).map_or(0, |i| i as u32 + 1);
+            }
+        }
+        K_FSUB => {
+            if let View::Fvar(..) = src {
+                env = m.env;
+                let e = w.fv_envs.get(m.env as usize).map_or(&[][..], |v| &v[..]);
+                found = e.iter().position(|p| w.view_at(p.0) == src).map_or(0, |i| i as u32 + 1);
+            }
+        }
+        K_MEM => {
+            if let View::HCons(hd, _) = src {
+                br = u32::from(m.env != hd);
+            }
+        }
+        K_SUB => {
+            if let View::HCons(hd, _) = src {
+                br = u32::from(!(m.cut != 0 && hd == m.cut - 1));
+            }
+        }
+        K_MAPSUB => br = u32::from(m.cut != 0),
+        _ => {}
     }
-    Ok(Plan { layout, ckt, shouts, wiring: w, per_tab, log_n: ln })
+    MemoTape { kind: u32::from(m.kind), stag, br, env, found }
 }
 
-fn shapes(p: &Plan<'_>, wz: &WiringZk<'_>) -> Vec<Vec<Vec<usize>>> {
-    let mut v = vec![p.ckt.mask_degrees(&p.layout)];
-    for s in &p.shouts {
-        v.push(s.mask_degrees(&p.layout));
-    }
-    v.push(ZkCoProver::mask_degrees(wz, &p.layout));
-    v
-}
-
-/// The public statement for exporting step `target` of `d`, and the arena handle of each
-/// public row.
-pub fn statement_for(d: &Dag, target: u32) -> (Statement, HashMapU32) {
+/// The public shape for exporting step `target` of `d`, and the public row of each copied arena
+/// handle.
+pub fn shape_for(d: &Dag, target: u32) -> (Shape, HashMapU32) {
+    let w = &d.w;
     let s = d.steps[target as usize];
     let mut roots: Vec<u32> = Vec::new();
     for &(h, c) in &d.axs {
@@ -1552,145 +304,488 @@ pub fn statement_for(d: &Dag, target: u32) -> (Statement, HashMapU32) {
     }
     roots.push(s.hyps);
     roots.push(s.concl);
-    let (terms, map) = public_terms(&d.w, &roots);
-    let st = Statement {
-        tb: d.w.tb.clone(),
+    let (pub_rows, map) = public_terms(w, &roots);
+    let rows = w
+        .ar
+        .iter()
+        .map(|n| {
+            let br = match n.view() {
+                View::App(f, x, _) => u32::from(w.rng_at(f) < w.rng_at(x)),
+                View::Abs(_, body, _) => u32::from(w.rng_at(body) != 0),
+                _ => 0,
+            };
+            (u32::from(n.tag), br)
+        })
+        .collect();
+    let shape = Shape {
+        tb: w.tb.clone(),
+        arena_log_k: log_k(w.ar.len()),
+        memo_log_k: log_k(w.memo.len()),
+        step_log_k: log_k(d.steps.len()),
+        rows,
+        memo: w.memo.iter().map(|m| memo_tape(w, m)).collect(),
+        steps: d.steps.iter().map(|s| (u32::from(s.rule), if s.rule == R_AXIOM { s.aux } else { 0 })).collect(),
+        ty_env_lens: w.ty_envs.iter().map(|e| e.len() as u32).collect(),
+        fv_env_lens: w.fv_envs.iter().map(|e| e.len() as u32).collect(),
+        pub_rows,
         axioms: d.axs.iter().map(|&(h, c)| (map[&h], map[&c])).collect(),
-        target_step: target,
-        target_hyps: map[&s.hyps],
-        target_concl: map[&s.concl],
-        terms,
-        n_nodes: d.w.ar.len() as u32,
-        n_memo: d.w.memo.len() as u32,
-        n_steps: d.steps.len() as u32,
-        ty_env_lens: d.w.ty_envs.iter().map(|e| e.len() as u32).collect(),
-        fv_env_lens: d.w.fv_envs.iter().map(|e| e.len() as u32).collect(),
-        tape: Vec::new(),
+        target: (target, map[&s.hyps], map[&s.concl]),
     };
-    let map = map.into_iter().map(|(h, i)| (h, i)).collect();
-    (st, map)
+    (shape, map)
 }
 
-/// Prove that step `target` of `d` is derivable, in zero knowledge of the DAG.
-pub fn prove(d: &Dag, target: u32, seed: [u8; 32]) -> Result<(Statement, ZkHolProof, ZkHolStats), ZkHolError> {
-    check_dag(d).map_err(ZkHolError::Check)?;
-    prove_inner(d, target, seed, false)
+// ------------------------------------------------------------------------------------------------
+// The word layout (`PanZk.ZkHol.Slab.oNode` …) and the primary words
+// ------------------------------------------------------------------------------------------------
+
+/// Offsets of the primary word regions, as `PanZk.ZkHol.Slab` lays them out.
+struct Layout {
+    nk: usize,
+    mk: usize,
+    sk: usize,
+    o_memo: usize,
+    o_step: usize,
+    o_sort: usize,
+    o_arx: usize,
+    o_stx: usize,
+    o_env: usize,
+    o_emb: usize,
+    o_blk: usize,
 }
 
-fn prove_inner(
+impl Layout {
+    fn of(sh: &Shape) -> Self {
+        let (nk, mk, sk) = (1usize << sh.arena_log_k, 1usize << sh.memo_log_k, 1usize << sh.step_log_k);
+        let n_env: usize = sh.ty_env_lens.iter().chain(&sh.fv_env_lens).map(|&l| l as usize).sum();
+        let o_memo = 2 * nk;
+        let o_step = o_memo + 4 * mk;
+        let o_sort = o_step + sk;
+        let o_arx = o_sort + 4 * nk;
+        let o_stx = o_arx + sh.rows.len();
+        let o_env = o_stx + 4 * sh.steps.len();
+        let o_emb = o_env + n_env;
+        let o_blk = o_emb + sh.pub_rows.len();
+        Layout { nk, mk, sk, o_memo, o_step, o_sort, o_arx, o_stx, o_env, o_emb, o_blk }
+    }
+}
+
+fn pair(lo: u32, hi: u32) -> u64 {
+    u64::from(lo) | (u64::from(hi) << 32)
+}
+
+/// The word trace of `d` for the circuit of `sh`: the primary regions from the DAG, the rest by
+/// [`solve::complete`]. `map` is the public row of each copied arena handle ([`shape_for`]).
+pub fn fill_zkhol_slab_witness(
     d: &Dag,
-    target: u32,
-    seed: [u8; 32],
-    force: bool,
-) -> Result<(Statement, ZkHolProof, ZkHolStats), ZkHolError> {
-    let (mut st, map) = statement_for(d, target);
-    let b = build(&st, Some((d, &map)));
-    st.tape = b.tape.clone();
-    if !force {
-        if !b.ok {
-            return Err(ZkHolError::Statement("the witness does not follow its tape"));
-        }
-        if let Some(r) = b.first_failing() {
-            return Err(ZkHolError::Constraint(r));
-        }
+    sh: &Shape,
+    map: &HashMapU32,
+    slbc: &[u8],
+) -> Result<Vec<u64>, ZkHolError> {
+    let raw = solve::Raw::parse(slbc).map_err(|e| ZkHolError::Witness(e.to_string()))?;
+    let lay = Layout::of(sh);
+    let w = &d.w;
+    if w.ar.len() > lay.nk || w.memo.len() > lay.mk || d.steps.len() > lay.sk || raw.num_words < lay.o_blk {
+        return Err(ZkHolError::Witness("the DAG does not fit the circuit".into()));
     }
-    let p = plan(&b)?;
-    let wz = WiringZk(&p.wiring);
-    let mut rng = XofRng::from_seed(seed);
-    let mut data = vec![0u64; p.layout.words()];
-    p.ckt.fill(&p.layout, &b.vals, &mut data, &mut rng);
-    for t in 0..3 {
-        p.shouts[t].fill_arena(&p.layout, &b.tables[t], &mut data, &mut rng);
-        let mut qs: Vec<(usize, u64)> = p.per_tab[t]
-            .iter()
-            .map(|&qi| {
-                let q = &b.queries[qi];
-                (((b.vals_handle(q)) << q.shift | q.low as usize), b.vals[q.val])
-            })
-            .collect();
-        qs.resize(1 << p.log_n[t], (0, b.tables[t][0]));
-        p.shouts[t].fill_queries(&p.layout, &qs, &mut data, &mut rng);
-    }
-    let digest = st.digest();
-    let sh = shapes(&p, &wz);
-    let mut tr = BinTranscript::new(PROTOCOL);
-    let e = |x: String| ZkHolError::Prove(x);
-    let mut sp = ZkSlabProver::commit_with_profile(
-        p.layout.clone(),
-        &data,
-        &sh,
-        &digest,
-        BinZkProfile::Everyday80,
-        &mut rng,
-        &mut tr,
-    )
-    .map_err(|x| e(format!("{x:?}")))?;
-    let ckt = sp.run(&p.ckt, &mut rng, &mut tr).map_err(|x| e(format!("ckt {x:?}")))?;
-    let nodes = sp.run(&p.shouts[0], &mut rng, &mut tr).map_err(|x| e(format!("nodes {x:?}")))?;
-    let memo = sp.run(&p.shouts[1], &mut rng, &mut tr).map_err(|x| e(format!("memo {x:?}")))?;
-    let steps = sp.run(&p.shouts[2], &mut rng, &mut tr).map_err(|x| e(format!("steps {x:?}")))?;
-    let wiring = sp.run(&wz, &mut rng, &mut tr).map_err(|x| e(format!("wiring {x:?}")))?;
-    let opening = sp.open(&mut tr).map_err(|x| e(format!("{x:?}")))?;
-    let proof = ZkHolProof { opening, ckt, nodes, memo, steps, wiring };
-    let stats = ZkHolStats {
-        arena_rows: d.w.ar.len(),
-        memo_rows: d.w.memo.len(),
-        steps: d.steps.len(),
-        word_and_rows: b.cons.len(),
-        words: b.vals.len(),
-        lookups: b.lookups,
-        table_log_k: b.log_k,
-        tape_len: st.tape.len(),
-        proof_bytes: proof.byte_len(),
+    let mut words = vec![0u64; raw.num_words];
+    let mut known = vec![false; raw.num_words];
+    let mut set = |i: usize, v: u64, words: &mut Vec<u64>| {
+        words[i] = v;
+        known[i] = true;
     };
-    Ok((st, proof, stats))
+    for h in 0..lay.nk {
+        let p = w.ar.get(h).map_or([0xff, 0], Node::pack);
+        set(2 * h, p[0], &mut words);
+        set(2 * h + 1, p[1], &mut words);
+    }
+    for j in 0..lay.mk {
+        let e = match w.memo.get(j) {
+            Some(m) => [pair(u32::from(m.kind), m.cut), pair(m.src, m.env), pair(m.dst, m.m1), pair(m.m2, m.m3)],
+            None => [0xff, 0, 0, 0],
+        };
+        for (t, &v) in e.iter().enumerate() {
+            set(lay.o_memo + 4 * j + t, v, &mut words);
+        }
+    }
+    for k in 0..lay.sk {
+        let v = d.steps.get(k).map_or(0, |s| pair(s.hyps, s.concl));
+        set(lay.o_step + k, v, &mut words);
+    }
+    // The sorted arena: keys `(word0, word1)` strictly increasing, padding keys above every row.
+    let mut order: Vec<usize> = (0..w.ar.len()).collect();
+    order.sort_by_key(|&h| w.ar[h].pack());
+    let mut pos = vec![0u32; w.ar.len()];
+    for i in 0..lay.nk {
+        let e = match order.get(i) {
+            Some(&h) => {
+                pos[h] = i as u32;
+                let p = w.ar[h].pack();
+                [p[0], p[1], h as u64, 0]
+            }
+            None => [u64::MAX, i as u64, 0, 0],
+        };
+        for (t, &v) in e.iter().enumerate() {
+            set(lay.o_sort + 4 * i + t, v, &mut words);
+        }
+    }
+    for (h, n) in w.ar.iter().enumerate() {
+        let binder = match n.view() {
+            View::Abs(bty, body, _) => w
+                .memo
+                .iter()
+                .position(|q| q.kind == K_BVOK && q.src == body && q.env == bty && q.cut == 0)
+                .map_or(0, |p| p as u32),
+            _ => 0,
+        };
+        set(lay.o_arx + h, pair(binder, pos[h]), &mut words);
+    }
+    for (k, s) in d.steps.iter().enumerate() {
+        let x = lay.o_stx + 4 * k;
+        set(x, pair(s.p0, s.p1), &mut words);
+        set(x + 1, pair(s.aux, s.o1), &mut words);
+        set(x + 2, pair(s.o2, s.o3), &mut words);
+        set(x + 3, u64::from(s.o4), &mut words);
+    }
+    let mut g = lay.o_env;
+    for env in w.ty_envs.iter().chain(&w.fv_envs) {
+        for &(key, val) in env {
+            set(g, pair(key, val), &mut words);
+            g += 1;
+        }
+    }
+    let mut handle = vec![0u32; sh.pub_rows.len()];
+    for (&h, &i) in map {
+        handle[i as usize] = h;
+    }
+    for (i, &h) in handle.iter().enumerate() {
+        set(lay.o_emb + i, u64::from(h), &mut words);
+    }
+    raw.complete(&mut words, &mut known);
+    Ok(words)
 }
 
-impl Built {
-    /// The first row `a & b = c` the cell values violate.
-    fn first_failing(&self) -> Option<usize> {
-        self.cons.iter().position(|(a, b, c)| a.eval(&self.vals) & b.eval(&self.vals) != c.eval(&self.vals))
+// ------------------------------------------------------------------------------------------------
+// Completing a witness over the circuit's own rows
+// ------------------------------------------------------------------------------------------------
+
+/// Generic completion of an `SLBC` v1 word trace: a lookup whose address is known fills its
+/// value words, and a row whose only unknown word enters through unshifted or left-shifted terms
+/// fixes that word bit by bit when every bit is forced. Words nothing forces stay zero.
+pub mod solve {
+    /// A linear form: constant and `(word, shift tag, amount)` terms.
+    #[derive(Clone, Debug)]
+    pub struct Lin {
+        pub c: u64,
+        pub terms: Vec<(usize, u8, u8)>,
     }
 
-    /// The handle value a query reads.
-    fn vals_handle(&self, q: &Query) -> usize {
-        match q.src {
-            Ok((w, off)) => ((self.vals[w] >> off) & MASK32) as usize,
-            Err(c) => c as usize,
+    /// `Dsig.Compiler.SlabCircuit.SlabShiftOp.eval`.
+    fn shift(tag: u8, s: u8, x: u64) -> u64 {
+        let s32 = |f: fn(u32, u32) -> u32, s: u32| {
+            let (lo, hi) = (x as u32, (x >> 32) as u32);
+            u64::from(f(lo, s)) | (u64::from(f(hi, s)) << 32)
+        };
+        let s = u32::from(s);
+        match tag {
+            0 => x,
+            1 => x.checked_shl(s).unwrap_or(0),
+            2 => x.checked_shr(s).unwrap_or(0),
+            3 => ((x as i64) >> s.min(63)) as u64,
+            4 => s32(|v, r| v.rotate_right(r), s % 32),
+            5 => x.rotate_right(s % 64),
+            6 => {
+                if s >= 32 {
+                    0
+                } else {
+                    s32(|v, r| v << r, s)
+                }
+            }
+            _ => {
+                if s >= 32 {
+                    0
+                } else {
+                    s32(|v, r| v >> r, s)
+                }
+            }
+        }
+    }
+
+    impl Lin {
+        pub fn eval(&self, w: &[u64]) -> u64 {
+            self.terms.iter().fold(self.c, |acc, &(i, t, s)| acc ^ shift(t, s, w[i]))
+        }
+        fn single(&self) -> Option<usize> {
+            match self.terms[..] {
+                [(i, 0, _)] if self.c == 0 => Some(i),
+                _ => None,
+            }
+        }
+    }
+
+    pub enum Source {
+        Public(Vec<u64>),
+        Slice(usize),
+    }
+
+    pub struct Table {
+        pub addr_bits: usize,
+        pub tuple: usize,
+        pub source: Source,
+    }
+
+    pub struct Raw {
+        pub num_words: usize,
+        pub ands: Vec<[Lin; 3]>,
+        pub tables: Vec<Table>,
+        pub reads: Vec<(usize, Lin, Vec<Lin>)>,
+    }
+
+    struct Rd<'a> {
+        b: &'a [u8],
+        p: usize,
+    }
+
+    impl Rd<'_> {
+        fn u8(&mut self) -> Result<u8, &'static str> {
+            let v = *self.b.get(self.p).ok_or("slbc: truncated")?;
+            self.p += 1;
+            Ok(v)
+        }
+        fn u32(&mut self) -> Result<usize, &'static str> {
+            let s = self.b.get(self.p..self.p + 4).ok_or("slbc: truncated")?;
+            self.p += 4;
+            Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize)
+        }
+        fn u64(&mut self) -> Result<u64, &'static str> {
+            let lo = self.u32()? as u64;
+            Ok(lo | ((self.u32()? as u64) << 32))
+        }
+        fn lin(&mut self, n: usize) -> Result<Lin, &'static str> {
+            let c = self.u64()?;
+            let k = self.u32()?;
+            let mut terms = Vec::with_capacity(k);
+            for _ in 0..k {
+                let i = self.u32()?;
+                if i >= n {
+                    return Err("slbc: word index out of range");
+                }
+                terms.push((i, self.u8()?, self.u8()?));
+            }
+            Ok(Lin { c, terms })
+        }
+    }
+
+    impl Raw {
+        pub fn parse(b: &[u8]) -> Result<Self, &'static str> {
+            let mut r = Rd { b, p: 0 };
+            if b.get(..4) != Some(&b"SLBC"[..]) {
+                return Err("slbc: magic");
+            }
+            r.p = 4;
+            if r.u32()? != 1 {
+                return Err("slbc: version");
+            }
+            let n = r.u32()?;
+            let [n_pub, n_and, n_mul, n_tab, n_rd] = [r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?];
+            for _ in 0..n_pub {
+                r.u32()?;
+            }
+            let mut ands = Vec::with_capacity(n_and);
+            for _ in 0..n_and {
+                ands.push([r.lin(n)?, r.lin(n)?, r.lin(n)?]);
+            }
+            for _ in 0..n_mul {
+                for _ in 0..4 {
+                    r.lin(n)?;
+                }
+            }
+            let mut tables = Vec::with_capacity(n_tab);
+            for _ in 0..n_tab {
+                let (addr_bits, tuple) = (r.u32()?, r.u32()?);
+                let source = match r.u8()? {
+                    0 => {
+                        let len = (1usize << addr_bits) * tuple;
+                        Source::Public((0..len).map(|_| r.u64()).collect::<Result<_, _>>()?)
+                    }
+                    _ => Source::Slice(r.u32()?),
+                };
+                tables.push(Table { addr_bits, tuple, source });
+            }
+            let mut reads = Vec::with_capacity(n_rd);
+            for _ in 0..n_rd {
+                let (t, k) = (r.u32()?, r.u32()?);
+                let addr = r.lin(n)?;
+                let vals = (0..k).map(|_| r.lin(n)).collect::<Result<_, _>>()?;
+                reads.push((t, addr, vals));
+            }
+            Ok(Raw { num_words: n, ands, tables, reads })
+        }
+
+        /// The only unknown word of a row, if it is unique and enters unshifted or shifted left.
+        fn lone_unknown(row: &[Lin; 3], known: &[bool]) -> Option<Option<usize>> {
+            let mut x = None;
+            for l in row {
+                for &(i, t, _) in &l.terms {
+                    if known[i] {
+                        continue;
+                    }
+                    if t > 1 || x.is_some_and(|y| y != i) {
+                        return Some(None);
+                    }
+                    x = Some(i);
+                }
+            }
+            x.map(Some)
+        }
+
+        /// Fix word `x` bit by bit so that `(a & b) ^ c = 0`, when every bit is forced.
+        fn force(row: &[Lin; 3], x: usize, w: &mut [u64]) -> bool {
+            let mut v = 0u64;
+            for bit in 0..64 {
+                let mut ok = [false; 2];
+                for (b, okb) in ok.iter_mut().enumerate() {
+                    w[x] = v | ((b as u64) << bit);
+                    let r = (row[0].eval(w) & row[1].eval(w)) ^ row[2].eval(w);
+                    *okb = (r >> bit) & 1 == 0;
+                }
+                match ok {
+                    [true, false] => {}
+                    [false, true] => v |= 1 << bit,
+                    _ => {
+                        w[x] = 0;
+                        return false;
+                    }
+                }
+            }
+            w[x] = v;
+            true
+        }
+
+        /// Complete `w` (words flagged in `known` are given). Returns the number of words left
+        /// unforced (set to zero).
+        pub fn complete(&self, w: &mut [u64], known: &mut [bool]) -> usize {
+            let mut row_done = vec![false; self.ands.len()];
+            let mut read_done = vec![false; self.reads.len()];
+            loop {
+                let mut progress = false;
+                for (k, (t, addr, vals)) in self.reads.iter().enumerate() {
+                    if read_done[k] || !addr.terms.iter().all(|&(i, _, _)| known[i]) {
+                        continue;
+                    }
+                    let Some(tab) = self.tables.get(*t) else { continue };
+                    let a = addr.eval(w) as usize;
+                    if a >> tab.addr_bits != 0 {
+                        read_done[k] = true;
+                        continue;
+                    }
+                    let mut all = true;
+                    for (j, v) in vals.iter().enumerate() {
+                        let entry = match &tab.source {
+                            Source::Public(rows) => Some(rows[a * tab.tuple + j]),
+                            Source::Slice(off) => {
+                                let i = off + a * tab.tuple + j;
+                                known.get(i).copied().unwrap_or(false).then(|| w[i])
+                            }
+                        };
+                        match (v.single(), entry) {
+                            (Some(i), Some(e)) if !known[i] => {
+                                w[i] = e;
+                                known[i] = true;
+                                progress = true;
+                            }
+                            (Some(i), _) if known[i] => {}
+                            _ => all = false,
+                        }
+                    }
+                    read_done[k] = all;
+                }
+                for (k, row) in self.ands.iter().enumerate() {
+                    if row_done[k] {
+                        continue;
+                    }
+                    match Self::lone_unknown(row, known) {
+                        None => row_done[k] = true,
+                        Some(Some(x)) => {
+                            if Self::force(row, x, w) {
+                                known[x] = true;
+                                row_done[k] = true;
+                                progress = true;
+                            }
+                        }
+                        Some(None) => {}
+                    }
+                }
+                if !progress {
+                    break;
+                }
+            }
+            known.iter().filter(|&&k| !k).count()
         }
     }
 }
 
-/// Verify a proof against its public statement.
-pub fn verify(st: &Statement, proof: &ZkHolProof) -> Result<(), ZkHolError> {
-    if !st.tables_ok() {
-        return Err(ZkHolError::Statement("tables"));
+// ------------------------------------------------------------------------------------------------
+// The pinned circuit, prover and verifier
+// ------------------------------------------------------------------------------------------------
+
+/// A Lean-emitted zkHOL circuit with its public shape.
+pub struct ZkHolCircuit {
+    pub shape: Shape,
+    shape_bytes: Vec<u8>,
+    slbc: Vec<u8>,
+    circuit: LoadedSlabCircuit,
+}
+
+impl ZkHolCircuit {
+    /// The circuit of a shape from its `ZHSH` and `SLBC` bytes, checked against SHA-256 pins.
+    pub fn pinned(shape: Shape, shape_bytes: &[u8], slbc: &[u8], shape_sha: &str, slbc_sha: &str) -> Result<Self, ZkHolError> {
+        if hex(&sha256(shape_bytes)) != shape_sha || hex(&sha256(slbc)) != slbc_sha {
+            return Err(ZkHolError::Artifact("artifact hash"));
+        }
+        if shape.to_bytes() != shape_bytes {
+            return Err(ZkHolError::Artifact("shape bytes"));
+        }
+        let circuit = LoadedSlabCircuit::from_slbc_bytes(slbc).map_err(ZkHolError::Circuit)?;
+        Ok(ZkHolCircuit { shape, shape_bytes: shape_bytes.to_vec(), slbc: slbc.to_vec(), circuit })
     }
-    let b = build(st, None);
-    if !b.ok {
-        return Err(ZkHolError::Statement("the tape does not replay"));
+
+    /// The circuit of [`sample_dag`] exporting its last step ([`DEFAULT_SHAPE`], [`DEFAULT_SLBC`]).
+    pub fn default_pinned() -> Result<Self, ZkHolError> {
+        let (d, last) = sample_dag();
+        let (shape, _) = shape_for(&d, last);
+        Self::pinned(shape, DEFAULT_SHAPE, DEFAULT_SLBC, DEFAULT_SHAPE_SHA256, DEFAULT_SLBC_SHA256)
     }
-    let p = plan(&b)?;
-    let wz = WiringZk(&p.wiring);
-    let digest = st.digest();
-    let sh = shapes(&p, &wz);
-    let mut tr = BinTranscript::new(PROTOCOL);
-    let e = |x: String| ZkHolError::Verify(x);
-    let mut sv = ZkSlabVerifier::new_with_profile(
-        p.layout.clone(),
-        &sh,
-        &proof.opening,
-        &digest,
-        BinZkProfile::Everyday80,
-        &mut tr,
-    )
-    .map_err(|x| e(format!("{x:?}")))?;
-    sv.run(&p.ckt, &proof.ckt, &mut tr).map_err(|x| e(format!("ckt {x:?}")))?;
-    sv.run(&p.shouts[0], &proof.nodes, &mut tr).map_err(|x| e(format!("nodes {x:?}")))?;
-    sv.run(&p.shouts[1], &proof.memo, &mut tr).map_err(|x| e(format!("memo {x:?}")))?;
-    sv.run(&p.shouts[2], &proof.steps, &mut tr).map_err(|x| e(format!("steps {x:?}")))?;
-    sv.run(&wz, &proof.wiring, &mut tr).map_err(|x| e(format!("wiring {x:?}")))?;
-    sv.finish(&proof.opening, &mut tr).map_err(|x| e(format!("{x:?}")))
+
+    pub fn num_words(&self) -> usize {
+        self.circuit.num_words()
+    }
+
+    /// The word trace of `d` exporting step `target`, which must have this circuit's shape.
+    pub fn witness(&self, d: &Dag, target: u32) -> Result<Vec<u64>, ZkHolError> {
+        let (shape, map) = shape_for(d, target);
+        if shape.to_bytes() != self.shape_bytes {
+            return Err(ZkHolError::Artifact("the DAG's shape is not the circuit's"));
+        }
+        fill_zkhol_slab_witness(d, &shape, &map, &self.slbc)
+    }
+
+    /// Check a word trace against the circuit.
+    pub fn check(&self, words: &[u64]) -> Result<(), ZkHolError> {
+        self.circuit.check_witness(&[], words).map_err(ZkHolError::Circuit)
+    }
+
+    /// Prove that step `target` of `d` is derivable, in zero knowledge of the DAG.
+    pub fn prove(&self, d: &Dag, target: u32, seed: [u8; 32]) -> Result<SlabCircuitProof, ZkHolError> {
+        check_dag(d).map_err(ZkHolError::Check)?;
+        let words = self.witness(d, target)?;
+        let mut rng = XofRng::from_seed(seed);
+        prove_slab_circuit(&self.circuit, &[], &words, CONTEXT, PROFILE, PCS_MODE, &mut rng).map_err(ZkHolError::Circuit)
+    }
+
+    /// Verify a proof against this circuit's public shape.
+    pub fn verify(&self, proof: &SlabCircuitProof) -> Result<(), ZkHolError> {
+        verify_slab_circuit(&self.circuit, &[], CONTEXT, PROFILE, PCS_MODE, proof).map_err(ZkHolError::Circuit)
+    }
 }
 
 #[cfg(test)]
@@ -1698,92 +793,113 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
+    /// Writes the `ZHSH` bytes of the default shape to `$ZKHOL_SHAPE_OUT`, the input of the Lean
+    /// emitter for [`DEFAULT_SLBC`].
     #[test]
-    fn zkhol_zk_prove_verify_and_tamper() {
+    #[ignore]
+    fn zkhol_write_default_shape() {
         let (d, last) = sample_dag();
+        let out = std::env::var("ZKHOL_SHAPE_OUT").expect("ZKHOL_SHAPE_OUT");
+        std::fs::write(out, shape_for(&d, last).0.to_bytes()).unwrap();
+    }
+
+    #[test]
+    fn zkhol_slab_artifacts_pinned() {
+        let (d, last) = sample_dag();
+        assert_eq!(shape_for(&d, last).0.to_bytes(), DEFAULT_SHAPE, "the default shape is the sample DAG's");
+        assert_eq!(hex(&sha256(DEFAULT_SHAPE)), DEFAULT_SHAPE_SHA256);
+        assert_eq!(hex(&sha256(DEFAULT_SLBC)), DEFAULT_SLBC_SHA256);
+        let c = ZkHolCircuit::default_pinned().unwrap();
+        assert!(c.num_words() > 0);
+        let mut bad = DEFAULT_SLBC.to_vec();
+        bad[40] ^= 1;
+        assert!(ZkHolCircuit::pinned(c.shape.clone(), DEFAULT_SHAPE, &bad, DEFAULT_SHAPE_SHA256, DEFAULT_SLBC_SHA256).is_err());
+    }
+
+    #[test]
+    fn zkhol_slab_prove_verify_and_tamper() {
+        let (d, last) = sample_dag();
+        let c = ZkHolCircuit::default_pinned().unwrap();
+        let words = c.witness(&d, last).unwrap();
+        c.check(&words).unwrap();
         let t0 = Instant::now();
-        let (st, proof, stats) = prove(&d, last, [7; 32]).unwrap();
+        let proof = c.prove(&d, last, [7; 32]).unwrap();
         let prove_ms = t0.elapsed().as_millis();
         let t1 = Instant::now();
-        verify(&st, &proof).unwrap();
+        c.verify(&proof).unwrap();
         let verify_ms = t1.elapsed().as_millis();
+        let raw = solve::Raw::parse(DEFAULT_SLBC).unwrap();
         eprintln!(
-            "zkhol: arena rows {} memo rows {} steps {} | WordAnd rows {} words {} | lookups node {} memo {} step {} | \
-             table log_k {:?} | tape {} | proof {} B ({:.1} KiB) | prove {} ms verify {} ms",
-            stats.arena_rows,
-            stats.memo_rows,
-            stats.steps,
-            stats.word_and_rows,
-            stats.words,
-            stats.lookups[0],
-            stats.lookups[1],
-            stats.lookups[2],
-            stats.table_log_k,
-            stats.tape_len,
-            stats.proof_bytes,
-            stats.proof_bytes as f64 / 1024.0,
+            "zkhol slab: arena rows {} memo rows {} steps {} | words {} and-rows {} reads {} | proof {} B ({:.1} KiB) | \
+             prove {} ms verify {} ms",
+            d.w.ar.len(),
+            d.w.memo.len(),
+            d.steps.len(),
+            raw.num_words,
+            raw.ands.len(),
+            raw.reads.len(),
+            proof.byte_len(),
+            proof.byte_len() as f64 / 1024.0,
             prove_ms,
             verify_ms
         );
 
-        // One flipped bit of the opening, at several positions: each is refused by the decoder or
-        // by the verifier.
-        let bytes = proof.opening.to_bytes();
-        let (mut decoded_bad, mut verify_bad) = (0, 0);
-        for pos in [bytes.len() / 3, bytes.len() / 2, (2 * bytes.len()) / 3, bytes.len() - 1] {
-            let mut b2 = bytes.clone();
-            b2[pos] ^= 1;
-            match ZkOpening::from_bytes(&b2) {
-                None => decoded_bad += 1,
-                Some(op) => {
-                    let mut bad = proof.clone();
-                    bad.opening = op;
-                    assert!(verify(&st, &bad).is_err(), "a flipped opening bit at {pos} is rejected");
-                    verify_bad += 1;
-                }
-            }
-        }
-        eprintln!("zkhol: flipped opening bits: {decoded_bad} refused by the decoder, {verify_bad} by the verifier");
-
-        // One flipped bit inside the word-AND proof.
         let mut bad = proof.clone();
-        bad.ckt = flip_ckt(&proof.ckt);
-        assert!(verify(&st, &bad).is_err(), "a flipped word-AND proof bit is rejected");
+        bad.and_proof.seg_val ^= dsig_binfield::BinExt::ONE;
+        assert!(c.verify(&bad).is_err(), "a flipped word-AND proof bit is rejected");
+        let mut bad = proof.clone();
+        bad.and_proof.finals[0] ^= dsig_binfield::BinExt::ONE;
+        assert!(c.verify(&bad).is_err(), "a flipped word-AND final evaluation is rejected");
+        let mut bad = proof.clone();
+        bad.shout_proofs.pop();
+        assert!(c.verify(&bad).is_err(), "a missing lookup proof is rejected");
+        assert!(
+            verify_slab_circuit(&c.circuit, &[], b"another context", PROFILE, PCS_MODE, &proof).is_err(),
+            "another context is rejected"
+        );
+    }
 
-        // A different public target.
-        let mut st2 = st.clone();
-        st2.target_concl = st2.axioms[0].1;
-        assert!(verify(&st2, &proof).is_err(), "another target is rejected");
-
-        // One flipped bit of the public tape.
-        let mut st3 = st.clone();
-        let i = st3.tape.len() / 2;
-        st3.tape[i] ^= 1;
-        assert!(verify(&st3, &proof).is_err(), "a flipped tape bit is rejected");
-
-        // A DAG with one flipped bit in a memo result: the circuit has a failing row, and a proof
-        // forced through anyway does not verify.
+    /// Each corrupted DAG, written with the honest shape, leaves the circuit unsatisfied.
+    #[test]
+    fn zkhol_slab_bad_dags_rejected() {
+        let (d, last) = sample_dag();
+        let c = ZkHolCircuit::default_pinned().unwrap();
+        let (shape, map) = shape_for(&d, last);
+        let unsat = |bad: &Dag| {
+            let words = fill_zkhol_slab_witness(bad, &shape, &map, DEFAULT_SLBC).unwrap();
+            c.check(&words).is_err()
+        };
+        // A memo result with one bit flipped.
         let mut bad = d.clone();
         let j = bad.w.memo.iter().position(|m| m.kind == K_TSUB && m.dst != m.src).unwrap();
         bad.w.memo[j].dst ^= 1;
         assert!(check_dag(&bad).is_err());
-        let (stb, _) = statement_for(&bad, last);
-        let (map_st, map) = (stb, statement_for(&bad, last).1);
-        let built = build(&map_st, Some((&bad, &map)));
-        assert!(!built.ok || built.first_failing().is_some(), "the circuit catches it");
-        match prove_inner(&bad, last, [9; 32], true) {
-            Ok((stf, pf, _)) => {
-                assert!(verify(&stf, &pf).is_err(), "a forced proof of a bad DAG is rejected");
-                eprintln!("zkhol: forced proof of the bad DAG produced and rejected by the verifier");
-            }
-            Err(e) => eprintln!("zkhol: forced proof of the bad DAG refused by the prover: {e:?}"),
+        assert!(unsat(&bad), "a flipped memo result");
+        // A premise that is not earlier.
+        let mut bad = d.clone();
+        let k = bad.steps.iter().position(|s| s.rule == R_EQMP).unwrap();
+        bad.steps[k].p0 = k as u32;
+        assert!(unsat(&bad), "a cyclic premise");
+        // A bound variable whose stored range is spoofed.
+        let mut bad = d.clone();
+        let h = bad.w.ar.iter().position(|n| n.tag == T_BVAR).unwrap();
+        bad.w.ar[h].rng = 0;
+        assert!(unsat(&bad), "a spoofed range");
+        // A conclusion rewritten to another row.
+        let mut bad = d.clone();
+        let s = bad.steps[last as usize];
+        bad.steps[last as usize].concl = bad.steps[0].concl;
+        assert!(s.concl != bad.steps[0].concl);
+        assert!(unsat(&bad), "a rewritten conclusion");
+        // The honest witness with one flipped word anywhere in the primary regions.
+        let words = fill_zkhol_slab_witness(&d, &shape, &map, DEFAULT_SLBC).unwrap();
+        c.check(&words).unwrap();
+        // One flipped bit in an arena row, a padding row and a sorted-arena key.
+        let lay = Layout::of(&shape);
+        for (i, bit) in [(0, 33), (2 * (lay.nk - 1), 0), (lay.o_sort + 4, 33)] {
+            let mut w2 = words.clone();
+            w2[i] ^= 1 << bit;
+            assert!(c.check(&w2).is_err(), "a flipped bit of word {i}");
         }
-    }
-
-    /// The word-AND proof with one bit of its final segment evaluation flipped.
-    fn flip_ckt(p: &WordAndZkProof) -> WordAndZkProof {
-        let mut q = p.clone();
-        q.seg_val ^= dsig_binfield::BinExt::ONE;
-        q
     }
 }
