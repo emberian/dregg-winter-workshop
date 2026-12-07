@@ -413,7 +413,8 @@ fn prove_inner(
         sumcheck_mask: leaf_mask,
     };
     let t_leaf = t.clone();
-    let (mut leaf, mut claims) = zk_leaf::prove_leaf(params, &public, &hat_claim, &corr_claim, &witness, &mut t)?;
+    let (mut leaf, mut claims) =
+        zk_leaf::prove_leaf_with_roots(params, &public, &g_m, &sigma_gp, &hat_claim, &corr_claim, &witness, &mut t)?;
     if let Some(adapt) = cheat.adapt_leaf {
         adapt(&mut leaf, &claims);
         t = t_leaf;

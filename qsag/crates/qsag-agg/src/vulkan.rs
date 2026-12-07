@@ -24,35 +24,6 @@ pub(crate) fn ext_words(values: &[Fp5]) -> SecretBuffer<Vec<[u64; 5]>> {
     )
 }
 
-#[allow(dead_code)]
-pub(crate) fn encode_base(
-    gpu: &VulkanFp5Session<'_>,
-    values: &[F],
-    log: usize,
-) -> Result<Vec<F>, VulkanError> {
-    let words = SecretBuffer::new(gpu.coset_lde(
-        &base_words(values),
-        1 << log,
-        F::NON_RESIDUE.to_canonical_u64(),
-    )?);
-    Ok(words.iter().map(|x| F::from_u64_reduced(x[0])).collect())
-}
-
-#[allow(dead_code)]
-pub(crate) fn encode_ext(
-    gpu: &VulkanFp5Session<'_>,
-    values: &[Fp5],
-    log: usize,
-    shift: F,
-) -> Result<Vec<Fp5>, VulkanError> {
-    let words =
-        SecretBuffer::new(gpu.coset_lde(&ext_words(values), 1 << log, shift.to_canonical_u64())?);
-    Ok(words
-        .iter()
-        .map(|x| Fp5(x.map(F::from_u64_reduced)))
-        .collect())
-}
-
 fn heap_to_tree<const N: usize>(
     hasher: impl CanopyHash<N>,
     stage: u8,
@@ -70,19 +41,6 @@ fn heap_to_tree<const N: usize>(
         nodes.push(node);
     }
     CanopyTree::from_heap(hasher, stage, nodes)
-}
-
-#[allow(dead_code)]
-pub(crate) fn tree<const N: usize, const L: usize>(
-    gpu: &VulkanFp5Session<'_>,
-    hasher: impl CanopyHash<N>,
-    profile: CanopyProfile<'_>,
-    stage: u8,
-    arity: usize,
-    code: &[[u64; L]],
-) -> Result<CanopyTree<N>, VulkanError> {
-    let heap = gpu.canopy(profile, stage, arity, code)?;
-    Ok(heap_to_tree(hasher, stage, &heap))
 }
 
 /// VRAM-resident base-field `coset_lde -> canopy` returning raw canonical codeword words
@@ -160,27 +118,6 @@ pub(crate) fn commit_ext<const N: usize>(
         .map(|x| Fp5(x.map(F::from_u64_reduced)))
         .collect();
     Ok((code, heap_to_tree(hasher, stage, &heap)))
-}
-
-/// Guard the first codeword while the second dispatch can still fail.
-#[allow(dead_code)]
-type Stage0Code = (SecretBuffer<Vec<F>>, SecretBuffer<Vec<Fp5>>);
-#[allow(dead_code)]
-pub(crate) fn encode_stage0(
-    gpu: &VulkanFp5Session<'_>,
-    coeffs: &[F],
-    mask: &[Fp5],
-    log: usize,
-    step: usize,
-) -> Result<Stage0Code, VulkanError> {
-    let z = SecretBuffer::new(encode_base(gpu, coeffs, log)?);
-    let r = SecretBuffer::new(encode_ext(
-        gpu,
-        mask,
-        log - step,
-        F::NON_RESIDUE.pow(1 << step),
-    )?);
-    Ok((z, r))
 }
 
 /// Single-submission VRAM-resident Stage-0 commitment for zk-Hem v2: evaluates both `z_code`

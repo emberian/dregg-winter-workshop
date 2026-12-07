@@ -51,33 +51,39 @@ struct MeshHandle {
     owner: PlasticOwner,
     threads: Vec<JoinHandle<std::io::Result<HashMap<u64, PlasticRealmSnapshot>>>>,
     dir: PathBuf,
+    n_custodians: usize,
     _permit: MeshPermit,
 }
 
-fn mesh_with_faults(faults: [Fault; 3]) -> MeshHandle {
+fn mesh_with_faults_n(faults: &[Fault]) -> MeshHandle {
+    let n = faults.len();
     let permit = MeshPermit::acquire();
     let mut tag = [0u8; 8];
     OsEntropy::open().unwrap().fill(&mut tag);
     let hex: String = tag.iter().map(|b| format!("{b:02x}")).collect();
     let dir = std::env::temp_dir().join(format!("pmt-{}-{hex}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
-    let threads = (0..3)
+    let threads = (0..n)
         .map(|i| {
             let d = dir.clone();
             let f = faults[i];
-            std::thread::spawn(move || PlasticCustodian::start_with_fault(i, &d, f)?.serve_with_snapshot())
+            std::thread::spawn(move || PlasticCustodian::start_n_with_fault(i, n, &d, f)?.serve_with_snapshot())
         })
         .collect();
-    let owner = PlasticOwner::connect(&dir).unwrap();
-    MeshHandle { owner, threads, dir, _permit: permit }
+    let owner = PlasticOwner::connect_n(n, &dir).unwrap();
+    MeshHandle { owner, threads, dir, n_custodians: n, _permit: permit }
+}
+
+fn mesh_with_faults(faults: [Fault; 3]) -> MeshHandle {
+    mesh_with_faults_n(&faults)
 }
 
 fn mesh() -> MeshHandle {
     mesh_with_faults([Fault::Honest; 3])
 }
 
-fn cleanup_dir(dir: &std::path::Path) {
-    for i in 0..3 {
+fn cleanup_dir_n(dir: &std::path::Path, n_custodians: usize) {
+    for i in 0..n_custodians {
         for f in [format!("pm-peer{i}.sock"), format!("pm-owner{i}.sock")] {
             let _ = std::fs::remove_file(dir.join(f));
         }
@@ -85,11 +91,15 @@ fn cleanup_dir(dir: &std::path::Path) {
     let _ = std::fs::remove_dir(dir);
 }
 
+fn cleanup_dir(dir: &std::path::Path) {
+    cleanup_dir_n(dir, 3);
+}
+
 impl MeshHandle {
     fn close_with_snapshots(mut self) -> Vec<HashMap<u64, PlasticRealmSnapshot>> {
         self.owner.shutdown().unwrap();
         let snaps = self.threads.into_iter().map(|t| t.join().unwrap().unwrap()).collect();
-        cleanup_dir(&self.dir);
+        cleanup_dir_n(&self.dir, self.n_custodians);
         snaps
     }
 
@@ -102,7 +112,7 @@ impl MeshHandle {
         for t in self.threads {
             let _ = t.join();
         }
-        cleanup_dir(&self.dir);
+        cleanup_dir_n(&self.dir, self.n_custodians);
     }
 }
 
@@ -161,8 +171,15 @@ fn argmax(s: &[Score]) -> usize {
     (0..s.len()).max_by_key(|&j| s[j].total()).unwrap()
 }
 
+fn recon_vec_n(parts: &[&[u64]]) -> Vec<i64> {
+    let len = parts[0].len();
+    (0..len)
+        .map(|k| field::to_centered(parts.iter().fold(0u64, |acc, p| field::add(acc, p[k]))))
+        .collect()
+}
+
 fn recon_vec(a: &[u64], b: &[u64], c: &[u64]) -> Vec<i64> {
-    (0..a.len()).map(|k| field::to_centered(field::add(field::add(a[k], b[k]), c[k]))).collect()
+    recon_vec_n(&[a, b, c])
 }
 
 #[test]
@@ -288,10 +305,10 @@ fn rejects_erasure_receipt_zeros_and_every_byte_flip() {
     noncanonical_scalar.signatures[0][SIGNATURE_LEN / 2..].fill(0xff);
     assert_eq!(noncanonical_scalar.verify(&SCOPE, &custodians, &prev_commits), Err(ErasureReject::InvalidSignature));
     let mut small_order_key = rc.clone();
-    let mut keys = custodians;
+    let mut keys = custodians.clone();
     keys[0] = [0; PUBLIC_KEY_LEN];
     keys[0][0] = 1;
-    small_order_key.custodian_pks = keys.to_vec();
+    small_order_key.custodian_pks = keys.clone();
     // The Ed448 identity point is small-order: a committee containing it is rejected outright.
     assert_eq!(small_order_key.verify(&SCOPE, &keys, &prev_commits), Err(ErasureReject::CustodianMismatch));
 
@@ -357,7 +374,7 @@ fn damaged_attestation_preserves_the_head_and_retry_recovers_the_signed_transiti
     m.owner.ingest(55, 2, &payload).unwrap().verdict.unwrap();
     let head = m.owner.realm_state_commits(55).unwrap();
     assert!(m.owner.revoke_episode(55, 1, &SCOPE).is_err());
-    assert_eq!(m.owner.realm_state_commits(55), Some(head));
+    assert_eq!(m.owner.realm_state_commits(55), Some(head.clone()));
     let second = m.owner.revoke_episode(55, 2, &SCOPE).unwrap().receipt;
     second.verify(&SCOPE, &m.owner.custodian_pks(), &head).unwrap();
     m.close();
@@ -656,7 +673,7 @@ fn two_corrupt_pre_and_post_snapshots_cannot_reconstruct_erased_episode() {
                 }));
             }
             let mut owner = PlasticOwner::connect_pinned(&dir2, pks).unwrap();
-            owner.track_realm(realm, pre_commits).unwrap();
+            owner.track_realm(realm, &pre_commits).unwrap();
             let rv = owner.revoke_episode(realm, 5, &SCOPE).unwrap();
             assert_eq!(rv.custodian_ok, [true; 3]);
             assert_eq!(rv.receipt.verify(&SCOPE, &pks, &pre_commits), Ok(()));
@@ -1028,14 +1045,270 @@ fn live_revocation_is_attested_for_its_scope_only() {
     m.close();
 }
 
+fn custodian_seeds_n(rng: &mut OsEntropy, n: usize) -> Vec<[u8; SECRET_KEY_LEN]> {
+    (0..n)
+        .map(|_| {
+            let mut seed = [0u8; SECRET_KEY_LEN];
+            rng.fill(&mut seed);
+            seed
+        })
+        .collect()
+}
+
+fn custodian_pks_of_n(seeds: &[[u8; SECRET_KEY_LEN]]) -> Vec<CustodianPk> {
+    seeds.iter().map(|s| Ed448SigningKey::from_seed(*s).verifying_key().0).collect()
+}
+
 fn custodian_seeds(rng: &mut OsEntropy) -> [[u8; SECRET_KEY_LEN]; 3] {
-    std::array::from_fn(|_| {
-        let mut seed = [0u8; SECRET_KEY_LEN];
-        rng.fill(&mut seed);
-        seed
-    })
+    custodian_seeds_n(rng, 3).try_into().unwrap()
 }
 
 fn custodian_pks_of(seeds: &[[u8; SECRET_KEY_LEN]; 3]) -> [CustodianPk; 3] {
-    std::array::from_fn(|i| Ed448SigningKey::from_seed(seeds[i]).verifying_key().0)
+    custodian_pks_of_n(seeds).try_into().unwrap()
+}
+
+#[test]
+fn n_custodian_committees_5_and_7_revoke_verify_and_reject_tamper() {
+    let ep = episodes();
+    let ids = [1u64, 3, 5];
+    let kept = [1u64, 3];
+    let cands: Vec<Vec<i64>> = (1..=8u64).map(|e| ep.t[&e].clone()).collect();
+    let own5 = {
+        let s = reference_step(&ep.x[&5], &ep.t[&5]);
+        let tu: i64 = ep.t[&5].iter().zip(&s.u).map(|(a, b)| a * b).sum();
+        let vx: i64 = s.v.iter().zip(&ep.x[&5]).map(|(a, b)| a * b).sum();
+        tu * vx
+    };
+
+    for (n, realm_a, realm_b) in [(5usize, 501u64, 502u64), (7usize, 701u64, 702u64)] {
+        let mut m = mesh_with_faults_n(&vec![Fault::Honest; n]);
+        let o = &mut m.owner;
+        assert_eq!(o.n_custodians(), n);
+        ingest_all(o, realm_a, &ep, &ids);
+        ingest_all(o, realm_b, &ep, &kept);
+
+        let q5_before = o.query(realm_a, &ep.x[&5], &cands).unwrap().expect("pre-revoke query");
+        assert_eq!(argmax(&q5_before), 4, "N={n}: episode 5 must be top-1 before erasure");
+
+        let prev_commits = o.realm_state_commits(realm_a).unwrap();
+        let custodians = o.custodian_pks();
+        assert_eq!(prev_commits.len(), n);
+        assert_eq!(custodians.len(), n);
+
+        let rv = o.revoke_episode(realm_a, 5, &SCOPE).unwrap();
+        assert_eq!(rv.custodian_ok, vec![true; n]);
+        assert_eq!(rv.receipt.custodians(), n);
+        assert_eq!(rv.receipt.to_core_bytes().len(), erasure_receipt_core_bytes(n));
+        let bytes = rv.receipt.to_bytes();
+        assert_eq!(bytes.len(), erasure_receipt_bytes(n));
+        assert_eq!(bytes.len(), 17 + 427 * n);
+        assert_eq!(rv.receipt.verify(&SCOPE, &custodians, &prev_commits), Ok(()));
+        assert_eq!(ErasureReceipt::from_bytes(&bytes).as_ref(), Some(&rv.receipt));
+        assert_eq!(ErasureReceipt::from_dcbor(&rv.receipt.to_dcbor()).as_ref(), Some(&rv.receipt));
+
+        // Wrong scope, wrong prev_commits, and wrong committee size/order must all be rejected.
+        let wrong_scope = ErasureScope { job_id: SCOPE.job_id + 1, ..SCOPE };
+        assert_eq!(rv.receipt.verify(&wrong_scope, &custodians, &prev_commits), Err(ErasureReject::InvalidSignature));
+        assert_eq!(rv.receipt.verify(&SCOPE, &custodians, &rv.receipt.commits), Err(ErasureReject::PrevCommitMismatch));
+        assert_eq!(rv.receipt.verify(&SCOPE, &custodians[..n - 1], &prev_commits), Err(ErasureReject::CustodianMismatch));
+
+        // Byte-level tamper rejection across every header byte and the start/mid/end bytes of every
+        // field (per-custodian core: commit, pi[0..4], tag; attestation: prev_commit, pk, sig)
+        // for every custodian in N=5 and N=7.
+        let mut tamper_offsets: Vec<usize> = (0..17).collect();
+        let mut off = 17usize;
+        for _ in 0..n {
+            for field_len in [32usize, 40, 40, 40, 40, 32] {
+                tamper_offsets.push(off);
+                tamper_offsets.push(off + field_len / 2);
+                tamper_offsets.push(off + field_len - 1);
+                off += field_len;
+            }
+        }
+        for field_len in [32usize, 57, SIGNATURE_LEN] {
+            for _ in 0..n {
+                tamper_offsets.push(off);
+                tamper_offsets.push(off + field_len / 2);
+                tamper_offsets.push(off + field_len - 1);
+                off += field_len;
+            }
+        }
+        assert_eq!(off, bytes.len());
+        for pos in tamper_offsets {
+            let mut flip = bytes.clone();
+            flip[pos] ^= 1;
+            let rejected = match ErasureReceipt::from_bytes(&flip) {
+                None => true,
+                Some(r) => r.verify(&SCOPE, &custodians, &prev_commits).is_err(),
+            };
+            assert!(rejected, "N={n}: flipped byte offset {pos} was accepted!");
+        }
+        // Also explicitly check the penultimate signature byte of every custodian.
+        for i in 0..n {
+            let mut bad = rv.receipt.clone();
+            bad.signatures[i][SIGNATURE_LEN - 2] ^= 1;
+            assert_eq!(bad.verify(&SCOPE, &custodians, &prev_commits), Err(ErasureReject::InvalidSignature));
+        }
+
+        // Post-revocation query matches counterfactual twin exactly.
+        let q5_after = o.query(realm_a, &ep.x[&5], &cands).unwrap().expect("post-revoke query");
+        let q5_twin = o.query(realm_b, &ep.x[&5], &cands).unwrap().expect("twin query");
+        assert_eq!(q5_after, q5_twin);
+        assert_eq!(q5_before[4].memory - q5_after[4].memory, own5, "N={n}: removed exact episode 5 term");
+        assert_ne!(argmax(&q5_after), 4);
+
+        let snaps = m.close_with_snapshots();
+        assert_eq!(snaps.len(), n);
+        let u_parts: Vec<&[u64]> = snaps.iter().map(|s| s[&realm_a].agg_u.as_slice()).collect();
+        let v_parts: Vec<&[u64]> = snaps.iter().map(|s| s[&realm_a].agg_v.as_slice()).collect();
+        let (want_u, want_v) = cleartext_factors(&ep, &kept);
+        assert_eq!(recon_vec_n(&u_parts), want_u);
+        assert_eq!(recon_vec_n(&v_parts), want_v);
+        for snap in &snaps {
+            assert!(!snap[&realm_a].table.contains_key(&5));
+        }
+    }
+}
+
+#[test]
+fn n_custodian_5_and_7_reject_lazy_and_stale_custodians_up_to_n_minus_1_corrupt() {
+    let ep = episodes();
+    let cands: Vec<Vec<i64>> = [1u64, 2, 3].iter().map(|e| ep.t[e].clone()).collect();
+
+    let cases = [
+        // N = 5: single lazy custodian.
+        (510u64, 0usize, vec![Fault::Honest, Fault::Honest, Fault::LazyRevocation, Fault::Honest, Fault::Honest]),
+        // N = 5: 4-of-5 colluding lazy custodians against 1 honest custodian!
+        (511u64, 3usize, vec![Fault::LazyRevocation, Fault::LazyRevocation, Fault::LazyRevocation, Fault::Honest, Fault::LazyRevocation]),
+        // N = 7: 6-of-7 colluding stale-replay custodians against 1 honest custodian!
+        (710u64, 4usize, vec![
+            Fault::StaleReplay,
+            Fault::StaleReplay,
+            Fault::StaleReplay,
+            Fault::StaleReplay,
+            Fault::Honest,
+            Fault::StaleReplay,
+            Fault::StaleReplay,
+        ]),
+    ];
+
+    for (realm, honest_id, faults) in cases {
+        let n = faults.len();
+        let mut m = mesh_with_faults_n(&faults);
+        let o = &mut m.owner;
+        ingest_all(o, realm, &ep, &[1, 2, 3]);
+        assert!(o.query(realm, &ep.x[&2], &cands).unwrap().is_some());
+        let prev_commits = o.realm_state_commits(realm).unwrap();
+        let custodians = o.custodian_pks();
+
+        let rv = o.revoke_episode(realm, 2, &SCOPE).unwrap();
+        assert_eq!(rv.receipt.verify(&SCOPE, &custodians, &prev_commits), Err(ErasureReject::ValueRelation));
+        let mac_sum = rv.receipt.pi.iter().fold(Ext5::ZERO, |acc, row| acc.add(row[3]));
+        assert_ne!(mac_sum, Ext5::ZERO, "N={n}: honest alpha must fail live-state MAC check");
+        assert_eq!(rv.receipt.signatures[honest_id], [0u8; SIGNATURE_LEN]);
+        assert_eq!(rv.custodian_ok, vec![false; n]);
+        assert_eq!(o.realm_state_commits(realm), Some(prev_commits));
+        assert_poisoned(o.query(realm, &ep.x[&2], &cands), realm);
+        for snap in m.close_with_snapshots() {
+            assert!(!snap.contains_key(&realm), "N={n}: rejected revocation must destroy realm");
+        }
+    }
+}
+
+#[test]
+fn n_custodian_5_four_corrupt_pre_and_post_snapshots_cannot_recover_erased_episode() {
+    let _permit = MeshPermit::acquire();
+    let n = 5usize;
+    let realm = 520u64;
+    let ep = episodes();
+    let ids = [2u64, 5, 7];
+    let mut rng = OsEntropy::open().unwrap();
+    let seeds = custodian_seeds_n(&mut rng, n);
+    let pks = custodian_pks_of_n(&seeds);
+    let context = [0x5Au8; 32];
+    let checkpoint = [0xC3u8; 32];
+    let mut states: Vec<PlasticCustodianState> = (0..n)
+        .map(|i| PlasticCustodianState::new(pks[i], i, realm, context, checkpoint))
+        .collect();
+
+    let run_session = |states: &mut [PlasticCustodianState],
+                       seeds: &[[u8; SECRET_KEY_LEN]],
+                       pks: &[CustodianPk],
+                       tag_prefix: &str,
+                       drive: &dyn Fn(&mut PlasticOwner) -> Vec<[u8; 32]>| {
+        let mut tag = [0u8; 8];
+        OsEntropy::open().unwrap().fill(&mut tag);
+        let hex: String = tag.iter().map(|b| format!("{b:02x}")).collect();
+        let dir = std::env::temp_dir().join(format!("{tag_prefix}-{}-{hex}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let out = std::thread::scope(|sc| {
+            let mut handles = Vec::new();
+            for (i, st) in states.iter_mut().enumerate() {
+                let d = dir.clone();
+                let sk = Ed448SigningKey::from_seed(seeds[i]);
+                handles.push(sc.spawn(move || {
+                    PlasticCustodian::start_n_with_key_and_fault(i, n, &d, sk, Fault::Honest)?
+                        .serve_with_state(st, context)
+                }));
+            }
+            let mut owner = PlasticOwner::connect_pinned(&dir, pks).unwrap();
+            let res = drive(&mut owner);
+            owner.shutdown().unwrap();
+            for h in handles {
+                h.join().unwrap().unwrap();
+            }
+            res
+        });
+        cleanup_dir_n(&dir, n);
+        out
+    };
+
+    let pre_commits = run_session(&mut states, &seeds, &pks, "pmt-n5-s1", &|owner| {
+        ingest_all(owner, realm, &ep, &ids);
+        owner.realm_state_commits(realm).unwrap()
+    });
+    let pre_snaps: Vec<PlasticRealmSnapshot> =
+        states.iter().map(|st| st.realm_snapshot(realm).expect("pre snapshot")).collect();
+
+    run_session(&mut states, &seeds, &pks, "pmt-n5-s2", &|owner| {
+        owner.track_realm(realm, &pre_commits).unwrap();
+        let rv = owner.revoke_episode(realm, 5, &SCOPE).unwrap();
+        assert_eq!(rv.custodian_ok, vec![true; n]);
+        assert_eq!(rv.receipt.verify(&SCOPE, &pks, &pre_commits), Ok(()));
+        rv.receipt.commits
+    });
+    let post_snaps: Vec<PlasticRealmSnapshot> =
+        states.iter().map(|st| st.realm_snapshot(realm).expect("post snapshot")).collect();
+
+    let s5 = reference_step(&ep.x[&5], &ep.t[&5]);
+    let target_u_fp: Vec<u64> = s5.u.iter().map(|&v| field::from_i64(v)).collect();
+    let rho_u: Vec<Vec<u64>> = (0..n)
+        .map(|i| {
+            (0..DK)
+                .map(|k| field::sub(post_snaps[i].agg_u[k], field::sub(pre_snaps[i].agg_u[k], pre_snaps[i].table[&5].0[k])))
+                .collect()
+        })
+        .collect();
+    for k in 0..DK {
+        assert_eq!(rho_u.iter().fold(0u64, |acc, r| field::add(acc, r[k])), 0);
+    }
+
+    // For every lone honest custodian h in 0..5, the 4 corrupt pre+post snapshots remain compatible
+    // with an arbitrary counterfactual target episode (all-zero u').
+    for honest in 0..n {
+        let sum_corrupt: Vec<u64> = (0..DK)
+            .map(|k| {
+                (0..n)
+                    .filter(|&i| i != honest)
+                    .fold(0u64, |acc, i| field::add(acc, pre_snaps[i].table[&5].0[k]))
+            })
+            .collect();
+        assert_ne!(sum_corrupt, target_u_fp, "4 corrupt shares must not reconstruct u");
+        for k in 0..DK {
+            let cf_u_h = field::sub(pre_snaps[honest].table[&5].0[k], target_u_fp[k]);
+            let cf_agg_u_h = field::sub(pre_snaps[honest].agg_u[k], target_u_fp[k]);
+            assert_eq!(field::add(cf_u_h, sum_corrupt[k]), 0);
+            assert_eq!(field::add(field::sub(cf_agg_u_h, cf_u_h), rho_u[honest][k]), post_snaps[honest].agg_u[k]);
+        }
+    }
 }
