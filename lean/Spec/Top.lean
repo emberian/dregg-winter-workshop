@@ -2,6 +2,8 @@ import Spec.StreamReinsPire
 import Spec.PreDecryptSketch
 import Spec.DropletSrpm3
 import Spec.Dispute58
+import Spec.CourtNoFramingReduction
+import Spec.ThresholdQuorumIndCpaD
 
 /-!
 # Top-Level Formal Specification (`Spec/Top.lean`)
@@ -77,6 +79,21 @@ export Spec.Dispute58 (
   bond_direct_unbond_extension_prevents_escape
   single_sig_fraud_statement_slashes_honest_floor
   equivocation_or_fault_witness_never_slashes_honest
+  bisect_court_false_claim_slashed_or_collision
+  bisect_court_honest_worker_exonerated
+  bisect_court_false_claim_slashed_of_injective
+)
+
+export Spec.CourtNoFraming (
+  court_no_framing_reduction
+  court_no_framing_reduction_of_injective_rng
+  client_chosen_ctx_breaks_no_framing_zero_forgery
+  client_chosen_session_nonce_breaks_no_framing_zero_forgery
+)
+
+export Spec.ThresholdQuorumIndCpaD (
+  threshold_quorum_indcpad_simulation
+  threshold_quorum_indcpad_simulation_q_stream_1_3_1
 )
 
 end Spec.Top
@@ -288,5 +305,52 @@ info: 'Spec.DropletSrpm3.cohort_intersection_random_vs_sticky_separation' depend
 /-- info: 'Spec.Dispute58.equivocation_or_fault_witness_never_slashes_honest' depends on axioms: [propext] -/
 #guard_msgs in
 #print axioms Spec.Top.equivocation_or_fault_witness_never_slashes_honest
+
+/-- info: 'Spec.Dispute58.bisect_court_false_claim_slashed_or_collision' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Spec.Top.bisect_court_false_claim_slashed_or_collision
+
+/-- info: 'Spec.Dispute58.bisect_court_honest_worker_exonerated' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Spec.Top.bisect_court_honest_worker_exonerated
+
+/-- info: 'Spec.Dispute58.bisect_court_false_claim_slashed_of_injective' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Spec.Top.bisect_court_false_claim_slashed_of_injective
+
+/-- info: 'Spec.CourtNoFraming.court_no_framing_reduction' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Spec.Top.court_no_framing_reduction
+
+/-- info: 'Spec.CourtNoFraming.court_no_framing_reduction_of_injective_rng' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Spec.Top.court_no_framing_reduction_of_injective_rng
+
+/-- info: 'Spec.CourtNoFraming.client_chosen_ctx_breaks_no_framing_zero_forgery' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Spec.Top.client_chosen_ctx_breaks_no_framing_zero_forgery
+
+/--
+info: 'Spec.CourtNoFraming.client_chosen_session_nonce_breaks_no_framing_zero_forgery' depends on axioms: [propext,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms Spec.Top.client_chosen_session_nonce_breaks_no_framing_zero_forgery
+
+/--
+info: 'Spec.ThresholdQuorumIndCpaD.threshold_quorum_indcpad_simulation' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms Spec.Top.threshold_quorum_indcpad_simulation
+
+/--
+info: 'Spec.ThresholdQuorumIndCpaD.threshold_quorum_indcpad_simulation_q_stream_1_3_1' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms Spec.Top.threshold_quorum_indcpad_simulation_q_stream_1_3_1
 
 end AxiomAudit

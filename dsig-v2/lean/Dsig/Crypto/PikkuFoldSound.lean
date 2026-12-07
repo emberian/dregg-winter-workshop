@@ -1,3 +1,5 @@
+import Dsig.Crypto.TailExtraction
+
 /-!
 # `Dsig.Crypto.PikkuFoldSound` — Formal Reductions for `TTRP-PikkuFold` & `Radix8-Ajtai-Dot4`
 
@@ -21,10 +23,23 @@ Mechanizes the cryptographic soundness invariants of
    `reQ16^2 + imQ16^2 ≤ (18 * 65536 - 57)^2` strictly implies `reExact^2 + imExact^2 ≤ (18 * 65536)^2`.
 4. **Explicit Witness Extractors & Deployed `Everyday80` vs `Standard128` Core-SVP Reductions**:
    Deployed parameter structs (`deployedEveryday80_n28`, `deployedStandard128_n28`,
-   `deployedStandard128Lrp_n28`) flow directly into the formalized folding norm induction,
-   two-transcript Module-SIS collision extractor `extractSisCollision`, and BKZ Core-SVP rank
-   check (`beta = 350`, `delta_0 ≤ 1.0045` for `Everyday80`; `beta = 499`, `delta_0 ≤ 1.003409`
-   for `Standard128`), alongside an inhabited honest-witness check and explicit falsifiers.
+   `deployedStandard128Lrp_n28`) flow directly into the formalized folding norm induction and
+   BKZ Core-SVP rank check (`delta_0 ≤ 1.0045`, first reached at `beta ~ 335`, about 86 bits
+   quantum, for `Everyday80`; `beta = 499`, `delta_0 ≤ 1.003409`, about 128.2 bits quantum, for
+   `Standard128`), alongside an inhabited honest-witness check and explicit falsifiers.
+5. **Module-SIS rewinding extraction over `Z_q[X]/(X^m + 1)` (§5)**: ring elements are coefficient
+   lifts with the negacyclic product `TailExtraction.conv m (-1)`, commitments are `A w (mod q)` for a
+   `kappa × n` matrix of ring elements. Proved: the ring product is left-commutative
+   (`rmul_left_comm`), so `A (d w) = d (A w)`; two accepting fold transcripts with challenges
+   `c1, c2` give a relaxed opening `(c1 - c2, z1 - z2)` of the fresh commitment
+   (`pikku_relaxed_opening`); against a reference opening, or against a second relaxed opening, the
+   extracted vector is either consistent with it or is a short kernel vector that is NONZERO mod `q`
+   (`pikku_two_transcript_extract_or_sis`, `pikku_cross_relaxed_extract_or_sis`); two distinct
+   openings of one commitment give a nonzero-mod-`q` Module-SIS solution
+   (`extractSisCollision_sound_for_deployed_params`), instantiated on the deployed parameters.
+   Not proved: the forking lemma (that a successful prover yields two accepting transcripts with
+   distinct challenges with good probability), the JL lemma behind the norm hypotheses, and that the
+   challenge difference is invertible (§2 proves the latter for the `[LS18]` subalgebra separately).
 -/
 
 namespace Dsig.Crypto.PikkuFoldSound
@@ -333,12 +348,13 @@ inductive SecurityTier where
 /-- Conservative integer lower bound on `10^7 * log2(delta_0_max)`, matching
 `dsig_lattice_pcs::ring71::SecurityTier::max_delta0_log2_x10m`. -/
 def SecurityTier.maxDelta0Log2X10m : SecurityTier → Nat
-  | .Everyday80 => 64775   -- delta_0 ≤ 1.0045  (beta = 350 -> 102.2b cl / 90.0b qu)
+  | .Everyday80 => 64775   -- delta_0 ≤ 1.0045  (first reached at beta ~ 335 -> 97.8b cl / 86.1b qu)
   | .Standard128 => 49096  -- delta_0 ≤ 1.003409 (beta = 499 -> 145.7b cl / 128.2b qu)
 
-/-- Minimum BKZ blocksize `beta` for the tier. -/
+/-- Smallest BKZ blocksize `beta` whose `[Che13]` root-Hermite factor reaches the tier's `delta_0`
+(`delta(335) = 1.0044966`, `delta(499) = 1.0034089`, evaluated outside Lean). -/
 def SecurityTier.bkzBlocksize : SecurityTier → Nat
-  | .Everyday80 => 350
+  | .Everyday80 => 335
   | .Standard128 => 499
 
 /-- Exact `ceil(8 * log2(x))`, matching `dsig_lattice_pcs::ring71::ceil_log2_x8`. -/
@@ -419,10 +435,6 @@ def vecScale (c : Int) (v : List Int) : List Int :=
 def extractFoldedWitness (wAcc wFresh : List Int) (c : Int) : List Int :=
   vecAdd wAcc (vecScale c wFresh)
 
-/-- Explicit two-transcript Module-SIS collision extractor `z = w_1 - w_2`. -/
-def extractSisCollision (w1 w2 : List Int) : List Int :=
-  vecSub w1 w2
-
 theorem dotInt_vecAdd : ∀ (a u v : List Int), a.length = u.length → u.length = v.length →
     dotInt a (vecAdd u v) = dotInt a u + dotInt a v
   | [], [], [], _, _ => rfl
@@ -489,34 +501,6 @@ theorem deterministic_epoch_norm_and_sis_bound (p : PikkuFoldParamsSpec) (t : Na
     Nat.mul_le_mul_right p.bFresh (Nat.mul_le_mul_right p.opBound ht)
   exact ⟨h1, Nat.mul_le_mul_left (2 * p.jlSlack) h1⟩
 
-/-- **Explicit Two-Transcript Module-SIS Collision Extractor Reduction**:
-Given any deployed parameter struct `p` satisfying `sisRankOkPow2 p targetTier = true` and
-`p.extractedBetaSis < p.modulus / 2`, if two openings `w1, w2` agree on `cm = A w (mod q)` with
-extracted norms `norm1, norm2 ≤ p.jlSlack * p.maxBAcc`, then `extractSisCollision w1 w2` is a
-zero-commitment Module-SIS solution with `dotInt a (extractSisCollision w1 w2) % q = 0` and
-norm bound `norm1 + norm2 ≤ p.extractedBetaSis < p.modulus / 2` achieving `targetTier`'s BKZ
-Core-SVP bound (`beta = 350` for `Everyday80`, `beta = 499` for `Standard128`). -/
-theorem extractSisCollision_sound_for_deployed_params
-    (p : PikkuFoldParamsSpec) (targetTier : SecurityTier)
-    (hSis : sisRankOkPow2 p targetTier = true)
-    (hNoWrap : p.extractedBetaSis < p.modulus / 2)
-    (a w1 w2 : List Int) (cm : Int) (norm1 norm2 : Nat)
-    (hLen1 : a.length = w1.length) (hLen2 : w1.length = w2.length)
-    (hOpen1 : dotInt a w1 % (p.modulus : Int) = cm % (p.modulus : Int))
-    (hOpen2 : dotInt a w2 % (p.modulus : Int) = cm % (p.modulus : Int))
-    (hNorm1 : norm1 ≤ p.jlSlack * p.maxBAcc)
-    (hNorm2 : norm2 ≤ p.jlSlack * p.maxBAcc) :
-    dotInt a (extractSisCollision w1 w2) % (p.modulus : Int) = 0 ∧
-    norm1 + norm2 ≤ p.extractedBetaSis ∧
-    p.extractedBetaSis < p.modulus / 2 ∧
-    sisRankOkPow2 p targetTier = true := by
-  refine ⟨?_, ?_, hNoWrap, hSis⟩
-  · unfold extractSisCollision
-    rw [dotInt_vecSub a w1 w2 hLen1 hLen2, Int.sub_emod, hOpen1, hOpen2, Int.sub_self, Int.zero_emod]
-  · unfold PikkuFoldParamsSpec.extractedBetaSis
-    rw [Nat.mul_assoc, Nat.two_mul]
-    exact Nat.add_le_add hNorm1 hNorm2
-
 /-- Inhabited honest-witness check: concrete witness extraction produces the exact expected
 folded vector and commitment residue. -/
 theorem honest_witness_extractor_inhabited :
@@ -531,7 +515,7 @@ theorem honest_witness_extractor_inhabited :
 /-! ### Exact Deployed `N = 2^28` (`268M` weights) Parameter Instantiations -/
 
 /-- First-class default shipping profile: `Everyday80` (`N = 2^28`, `kappa = 4`, `m_JL = 320`,
-`K_4`, `256b` FS, `beta_BKZ = 350` -> `102.2b` cl / `90.0b` qu Core-SVP). -/
+`K_4`, `256b` FS, `delta_0 ≤ 1.0045`, `beta_BKZ ~ 335` -> `97.8b` cl / `86.1b` qu Core-SVP). -/
 def deployedEveryday80_n28 : PikkuFoldParamsSpec :=
   { tier := .Everyday80, degree := 256, modulus := q49, log2QX100 := 4899,
     kappa := 4, gGroups := 10, nTrace := 4, extDeg := 4, fsBits := 256,
@@ -552,7 +536,7 @@ def deployedStandard128Lrp_n28 : PikkuFoldParamsSpec :=
     tMax := 64, opBound := 18, bFresh := 16384, jlSlack := 32 }
 
 /-- **Deployed Parameter Instantiation Theorem**:
-* `deployedEveryday80_n28` satisfies `Everyday80` Core-SVP (`delta_0 ≤ 1.0045`, `beta ≥ 350`)
+* `deployedEveryday80_n28` satisfies `Everyday80` Core-SVP (`delta_0 ≤ 1.0045`, `beta ≥ 335`)
   and `beta_sis < q_49 / 2`.
 * `deployedStandard128_n28` (`kappa = 6`) and `deployedStandard128Lrp_n28` (`kappa = 4`)
   BOTH satisfy `Standard128` Core-SVP (`delta_0 ≤ 1.003409`, `beta ≥ 499`) and `beta_sis < q_49 / 2`.
@@ -569,5 +553,521 @@ theorem deployed_n28_core_svp_and_falsifiers :
     sisRankOkPow2 deployedStandard128Lrp_n28 .Standard128 = true ∧
     deployedStandard128Lrp_n28.extractedBetaSis < deployedStandard128Lrp_n28.modulus / 2 := by
   decide +kernel
+
+/-! ## 5. Module-SIS Rewinding Extraction over `Z_q[X]/(X^m + 1)`
+
+Ring elements are coefficient lifts `Nat → Int` read on `[0, m)`; the product is the negacyclic
+`TailExtraction.conv m (-1)` (`m = 256` for PikkuFold). A module vector is `Nat → Nat → Int`
+(`w j` is its `j`-th ring element, `j < n`), a commitment matrix `A i j` is a ring element
+(`i < kappa`, `j < n`), and `w` opens `t` when `A w ≡ t (mod q)` coefficientwise. -/
+
+section ModuleExtraction
+
+open Dsig.Crypto.TailExtraction (sumR sumR_succ sumR_congr sumR_add sumR_neg sumR_mul_left sumR_comm
+  sq sq_neg minkowski young l1 l1_nonneg conv shift term_le_sumR)
+
+/-- Product in `Z[X] / (X^m + 1)`. -/
+abbrev rmul (m : Nat) (x v : Nat → Int) : Nat → Int := conv m (-1) x v
+
+/-- `A w`, row `i`, coefficient `k`. -/
+def mv (m n : Nat) (A : Nat → Nat → Nat → Int) (w : Nat → Nat → Int) : Nat → Nat → Int :=
+  fun i k => sumR n (fun j => rmul m (A i j) (w j) k)
+
+/-- `A w ≡ t (mod q)` on rows `i < kappa` and coefficients `k < m`. -/
+def Opens (m n kappa q : Nat) (A : Nat → Nat → Nat → Int) (w t : Nat → Nat → Int) : Prop :=
+  ∀ i, i < kappa → ∀ k, k < m → (q : Int) ∣ mv m n A w i k - t i k
+
+/-- Squared Euclidean norm of a module vector (its `n * m` coefficients). -/
+def mnorm (m n : Nat) (w : Nat → Nat → Int) : Int :=
+  sq (n * m) (fun i => w (i / m) (i % m))
+
+/-! ### Linear algebra of the negacyclic product -/
+
+theorem sumR_sub' (n : Nat) (f g : Nat → Int) :
+    sumR n (fun i => f i - g i) = sumR n f - sumR n g := by
+  induction n with
+  | zero => rfl
+  | succ n ih => simp only [sumR_succ, ih]; omega
+
+theorem shift_sub' (m : Nat) (eps : Int) (j : Nat) (v w : Nat → Int) (i : Nat) :
+    shift m eps j (fun k => v k - w k) i = shift m eps j v i - shift m eps j w i := by
+  by_cases h : j ≤ i
+  · simp only [shift, h, ↓reduceIte]
+  · simp only [shift, h, ↓reduceIte]; rw [Int.mul_sub]
+
+theorem shift_sumR' (m : Nat) (eps : Int) (j n : Nat) (f : Nat → Nat → Int) (i : Nat) :
+    shift m eps j (fun k => sumR n (fun l => f l k)) i = sumR n (fun l => shift m eps j (f l) i) := by
+  by_cases h : j ≤ i
+  · simp only [shift, h, ↓reduceIte]
+  · simp only [shift, h, ↓reduceIte]; rw [sumR_mul_left]
+
+/-- Coefficient `i` of `X^j (y v)` expanded over `y`. -/
+theorem shift_conv' (m : Nat) (eps : Int) (j : Nat) (y v : Nat → Int) (i : Nat) :
+    shift m eps j (conv m eps y v) i = sumR m (fun l => y l * shift m eps j (shift m eps l v) i) := by
+  by_cases h : j ≤ i
+  · have hL : shift m eps j (conv m eps y v) i = conv m eps y v (i - j) := by
+      simp only [shift, h, ↓reduceIte]
+    rw [hL]
+    apply sumR_congr; intro l _
+    simp only [shift, h, ↓reduceIte]
+  · have hL : shift m eps j (conv m eps y v) i = eps * conv m eps y v (i + m - j) := by
+      simp only [shift, h, ↓reduceIte]
+    rw [hL]
+    show eps * sumR m (fun l => y l * shift m eps l v (i + m - j)) = _
+    rw [← sumR_mul_left]
+    apply sumR_congr; intro l _
+    have e : shift m eps j (shift m eps l v) i = eps * shift m eps l v (i + m - j) := by
+      simp only [shift, h, ↓reduceIte]
+    rw [e, Int.mul_left_comm]
+
+/-- `X^j X^k v` in canonical form (`j, k < m`, `i < m`, `eps^2 = 1`). -/
+def shiftCanon (m : Nat) (eps : Int) (s : Nat) (v : Nat → Int) (i : Nat) : Int :=
+  if s ≤ i then v (i - s) else if s ≤ i + m then eps * v (i + m - s) else v (i + m + m - s)
+
+theorem shift_shift_canon (m : Nat) (eps : Int) (heps : eps * eps = 1) (j k : Nat) (v : Nat → Int)
+    (i : Nat) (hj : j < m) (hk : k < m) :
+    shift m eps j (shift m eps k v) i = shiftCanon m eps (j + k) v i := by
+  by_cases h1 : j ≤ i
+  · by_cases h2 : k ≤ i - j
+    · have h3 : j + k ≤ i := by omega
+      simp only [shift, shiftCanon, h1, h2, h3, ↓reduceIte]
+      rw [show i - j - k = i - (j + k) by omega]
+    · have h3 : ¬ j + k ≤ i := by omega
+      have h4 : j + k ≤ i + m := by omega
+      simp only [shift, shiftCanon, h1, h2, h3, h4, ↓reduceIte]
+      rw [show i - j + m - k = i + m - (j + k) by omega]
+  · have h3 : ¬ j + k ≤ i := by omega
+    by_cases h2 : k ≤ i + m - j
+    · have h4 : j + k ≤ i + m := by omega
+      simp only [shift, shiftCanon, h1, h2, h3, h4, ↓reduceIte]
+      rw [show i + m - j - k = i + m - (j + k) by omega]
+    · have h4 : ¬ j + k ≤ i + m := by omega
+      simp only [shift, shiftCanon, h1, h2, h3, h4, ↓reduceIte]
+      rw [← Int.mul_assoc, heps, Int.one_mul, show i + m - j + m - k = i + m + m - (j + k) by omega]
+
+theorem shift_shift_comm (m : Nat) (eps : Int) (heps : eps * eps = 1) (j k : Nat) (v : Nat → Int)
+    (i : Nat) (hj : j < m) (hk : k < m) :
+    shift m eps j (shift m eps k v) i = shift m eps k (shift m eps j v) i := by
+  rw [shift_shift_canon m eps heps j k v i hj hk, shift_shift_canon m eps heps k j v i hk hj, Nat.add_comm]
+
+/-- **The negacyclic product is left-commutative**: `x (y v) = y (x v)` in `Z[X] / (X^m + 1)`
+(equivalently commutative and associative), coefficientwise. -/
+theorem rmul_left_comm (m : Nat) (x y v : Nat → Int) (i : Nat) :
+    rmul m x (rmul m y v) i = rmul m y (rmul m x v) i := by
+  have heps : (-1 : Int) * (-1) = 1 := by decide
+  show sumR m (fun j => x j * shift m (-1) j (conv m (-1) y v) i) =
+    sumR m (fun l => y l * shift m (-1) l (conv m (-1) x v) i)
+  simp only [shift_conv']
+  have hL : sumR m (fun j => x j * sumR m (fun l => y l * shift m (-1) j (shift m (-1) l v) i)) =
+      sumR m (fun j => sumR m (fun l => y l * (x j * shift m (-1) l (shift m (-1) j v) i))) := by
+    apply sumR_congr; intro j hj
+    rw [← sumR_mul_left]
+    apply sumR_congr; intro l hl
+    rw [shift_shift_comm m (-1) heps j l v i hj hl, Int.mul_left_comm]
+  have hR : sumR m (fun l => y l * sumR m (fun j => x j * shift m (-1) l (shift m (-1) j v) i)) =
+      sumR m (fun l => sumR m (fun j => y l * (x j * shift m (-1) l (shift m (-1) j v) i))) := by
+    apply sumR_congr; intro l _
+    rw [← sumR_mul_left]
+  rw [hL, hR]
+  exact sumR_comm m m (fun j l => y l * (x j * shift m (-1) l (shift m (-1) j v) i))
+
+theorem rmul_sub_right (m : Nat) (x v w : Nat → Int) (i : Nat) :
+    rmul m x (fun k => v k - w k) i = rmul m x v i - rmul m x w i := by
+  show sumR m (fun j => x j * shift m (-1) j (fun k => v k - w k) i) =
+    sumR m (fun j => x j * shift m (-1) j v i) - sumR m (fun j => x j * shift m (-1) j w i)
+  rw [← sumR_sub']
+  apply sumR_congr; intro j _
+  rw [shift_sub', Int.mul_sub]
+
+theorem rmul_sub_left (m : Nat) (x y v : Nat → Int) (i : Nat) :
+    rmul m (fun l => x l - y l) v i = rmul m x v i - rmul m y v i := by
+  show sumR m (fun j => (x j - y j) * shift m (-1) j v i) =
+    sumR m (fun j => x j * shift m (-1) j v i) - sumR m (fun j => y j * shift m (-1) j v i)
+  rw [← sumR_sub']
+  apply sumR_congr; intro j _
+  rw [Int.sub_mul]
+
+theorem rmul_sumR_right (m n : Nat) (x : Nat → Int) (f : Nat → Nat → Int) (i : Nat) :
+    rmul m x (fun k => sumR n (fun l => f l k)) i = sumR n (fun l => rmul m x (f l) i) := by
+  show sumR m (fun j => x j * shift m (-1) j (fun k => sumR n (fun l => f l k)) i) =
+    sumR n (fun l => sumR m (fun j => x j * shift m (-1) j (f l) i))
+  rw [sumR_comm n m (fun l j => x j * shift m (-1) j (f l) i)]
+  apply sumR_congr; intro j _
+  rw [shift_sumR', ← sumR_mul_left]
+
+theorem mv_sub (m n : Nat) (A : Nat → Nat → Nat → Int) (a b : Nat → Nat → Int) (i k : Nat) :
+    mv m n A (fun j l => a j l - b j l) i k = mv m n A a i k - mv m n A b i k := by
+  show sumR n (fun j => rmul m (A i j) (fun l => a j l - b j l) k) =
+    sumR n (fun j => rmul m (A i j) (a j) k) - sumR n (fun j => rmul m (A i j) (b j) k)
+  rw [← sumR_sub']
+  apply sumR_congr; intro j _
+  exact rmul_sub_right m (A i j) (a j) (b j) k
+
+/-- `A (d w) = d (A w)`: the challenge passes through the commitment. -/
+theorem mv_rmul (m n : Nat) (A : Nat → Nat → Nat → Int) (d : Nat → Int) (w : Nat → Nat → Int)
+    (i k : Nat) :
+    mv m n A (fun j => rmul m d (w j)) i k = rmul m d (mv m n A w i) k := by
+  show sumR n (fun j => rmul m (A i j) (rmul m d (w j)) k) =
+    rmul m d (fun k => sumR n (fun j => rmul m (A i j) (w j) k)) k
+  rw [rmul_sumR_right]
+  apply sumR_congr; intro j _
+  exact rmul_left_comm m (A i j) d (w j) k
+
+/-! ### Divisibility by `q` -/
+
+theorem dvd_sumR' (q : Int) (n : Nat) (f : Nat → Int) (h : ∀ j, j < n → q ∣ f j) : q ∣ sumR n f := by
+  induction n with
+  | zero => exact Int.dvd_zero q
+  | succ n ih =>
+    rw [sumR_succ]
+    exact Int.dvd_add (ih (fun j hj => h j (by omega))) (h n (by omega))
+
+theorem dvd_rmul (q : Int) (m : Nat) (x v : Nat → Int) (hv : ∀ k, k < m → q ∣ v k)
+    (i : Nat) (hi : i < m) : q ∣ rmul m x v i := by
+  apply dvd_sumR'; intro j _
+  apply Int.dvd_trans _ (Int.dvd_mul_left (x j) _)
+  by_cases h : j ≤ i
+  · simp only [shift, h, ↓reduceIte]; exact hv _ (by omega)
+  · simp only [shift, h, ↓reduceIte]
+    exact Int.dvd_trans (hv _ (by omega)) (Int.dvd_mul_left (-1) _)
+
+/-- A nonzero integer smaller than `q` in absolute value is not `0 mod q`. -/
+theorem not_dvd_of_small (q : Nat) (x : Int) (hx : x ≠ 0) (hsmall : x * x < (q : Int) * q) :
+    ¬ (q : Int) ∣ x := by
+  intro hd
+  have hd' : q ∣ x.natAbs := by
+    have := Int.natAbs_dvd_natAbs.mpr hd
+    simpa using this
+  have hpos : 0 < x.natAbs := Int.natAbs_pos.mpr hx
+  have hle : q ≤ x.natAbs := Nat.le_of_dvd hpos hd'
+  have hsq : q * q ≤ x.natAbs * x.natAbs := Nat.mul_le_mul hle hle
+  have hcast : ((q * q : Nat) : Int) ≤ ((x.natAbs * x.natAbs : Nat) : Int) := Int.ofNat_le.mpr hsq
+  rw [Int.natAbs_mul_self, Int.natCast_mul] at hcast
+  omega
+
+theorem sq_lt_of_lt (β : Int) (q : Nat) (hβ : 0 ≤ β) (hlt : β < q) : β * β < (q : Int) * q := by
+  have h1 : β * β ≤ β * q := Int.mul_le_mul_of_nonneg_left (Int.le_of_lt hlt) hβ
+  have h2 : β * (q : Int) < (q : Int) * q := Int.mul_lt_mul_of_pos_right hlt (by omega)
+  omega
+
+/-- A coefficient of a ring element whose squared norm is at most `β^2`, `β < q`, is either `0`
+or nonzero mod `q`. -/
+theorem coeff_not_dvd (m q : Nat) (v : Nat → Int) (β : Int) (hβ : 0 ≤ β) (hq : β < q)
+    (hv : sq m v ≤ β * β) (k : Nat) (hk : k < m) (hne : v k ≠ 0) : ¬ (q : Int) ∣ v k := by
+  apply not_dvd_of_small q (v k) hne
+  have hc : v k * v k ≤ sq m v :=
+    term_le_sumR m (fun i => v i * v i)
+      (fun i _ => Dsig.Crypto.TailExtraction.mul_self_nonneg (v i)) k hk
+  have := sq_lt_of_lt β q hβ hq
+  omega
+
+/-! ### The extractors -/
+
+/-- **Relaxed opening from two accepting fold transcripts.** If `z1` opens `t + c1 u` and `z2` opens
+`t + c2 u`, then `z1 - z2` opens `(c1 - c2) u`, with `||z1_j - z2_j|| ≤ 2B`. -/
+theorem pikku_relaxed_opening (m n kappa q : Nat) (A : Nat → Nat → Nat → Int)
+    (t u : Nat → Nat → Int) (c1 c2 : Nat → Int) (z1 z2 : Nat → Nat → Int) (B : Int) (hB : 0 ≤ B)
+    (hAcc1 : Opens m n kappa q A z1 (fun i k => t i k + rmul m c1 (u i) k))
+    (hAcc2 : Opens m n kappa q A z2 (fun i k => t i k + rmul m c2 (u i) k))
+    (hz1 : ∀ j, j < n → sq m (z1 j) ≤ B * B) (hz2 : ∀ j, j < n → sq m (z2 j) ≤ B * B) :
+    Opens m n kappa q A (fun j k => z1 j k - z2 j k)
+        (fun i k => rmul m (fun l => c1 l - c2 l) (u i) k) ∧
+    ∀ j, j < n → sq m (fun k => z1 j k - z2 j k) ≤ (B + B) * (B + B) := by
+  refine ⟨?_, ?_⟩
+  · intro i hi k hk
+    dsimp only
+    rw [mv_sub, rmul_sub_left]
+    have h := Int.dvd_sub (hAcc1 i hi k hk) (hAcc2 i hi k hk)
+    have e : mv m n A z1 i k - mv m n A z2 i k - (rmul m c1 (u i) k - rmul m c2 (u i) k) =
+        mv m n A z1 i k - (t i k + rmul m c1 (u i) k) - (mv m n A z2 i k - (t i k + rmul m c2 (u i) k)) := by
+      omega
+    rw [e]; exact h
+  · intro j hj
+    have hn : sq m (fun k => -z2 j k) ≤ B * B := by rw [sq_neg]; exact hz2 j hj
+    exact minkowski m B B (z1 j) (fun k => -z2 j k) hB hB (hz1 j hj) hn
+
+/-- The two-transcript extractor against a reference opening `wRef` of the fresh commitment:
+`wDiff = (z1 - z2) - (c1 - c2) wRef`. -/
+def pikkuKernelVec (m : Nat) (c1 c2 : Nat → Int) (z1 z2 wRef : Nat → Nat → Int) : Nat → Nat → Int :=
+  fun j k => (z1 j k - z2 j k) - rmul m (fun l => c1 l - c2 l) (wRef j) k
+
+/-- **Two-transcript extraction or Module-SIS** (`pikku_two_transcript_extract_or_sis`).
+Two accepting fold transcripts `z1` (challenge `c1`) and `z2` (challenge `c2`) over the same
+accumulated commitment `t` and fresh commitment `u`, and an opening `wRef` of `u`, all with
+per-ring-element norms `||z_j|| ≤ B`, `||wRef_j|| ≤ W`, `||c1 - c2||_1 ≤ D`. The extracted
+`wDiff = (z1 - z2) - (c1 - c2) wRef` satisfies `A wDiff ≡ 0 (mod q)` and `||wDiff_j|| ≤ 2B + D W`;
+and when `2B + D W < q`, EITHER the transcripts are consistent with `wRef`
+(`z1 - z2 = (c1 - c2) wRef` exactly), OR `wDiff` has a coefficient that is nonzero mod `q`, i.e.
+it is a genuine Module-SIS solution for `A`. -/
+theorem pikku_two_transcript_extract_or_sis (m n kappa q : Nat) (A : Nat → Nat → Nat → Int)
+    (t u : Nat → Nat → Int) (c1 c2 : Nat → Int) (z1 z2 wRef : Nat → Nat → Int) (B W D : Int)
+    (hB : 0 ≤ B) (hW : 0 ≤ W)
+    (hAcc1 : Opens m n kappa q A z1 (fun i k => t i k + rmul m c1 (u i) k))
+    (hAcc2 : Opens m n kappa q A z2 (fun i k => t i k + rmul m c2 (u i) k))
+    (hRef : Opens m n kappa q A wRef u)
+    (hz1 : ∀ j, j < n → sq m (z1 j) ≤ B * B) (hz2 : ∀ j, j < n → sq m (z2 j) ≤ B * B)
+    (hw : ∀ j, j < n → sq m (wRef j) ≤ W * W)
+    (hD : l1 m (fun l => c1 l - c2 l) ≤ D)
+    (hq : B + B + D * W < q) :
+    Opens m n kappa q A (pikkuKernelVec m c1 c2 z1 z2 wRef) (fun _ _ => 0) ∧
+    (∀ j, j < n → sq m (pikkuKernelVec m c1 c2 z1 z2 wRef j) ≤ (B + B + D * W) * (B + B + D * W)) ∧
+    ((∀ j, j < n → ∀ k, k < m → z1 j k - z2 j k = rmul m (fun l => c1 l - c2 l) (wRef j) k) ∨
+     (∃ j, j < n ∧ ∃ k, k < m ∧ ¬ (q : Int) ∣ pikkuKernelVec m c1 c2 z1 z2 wRef j k)) := by
+  obtain ⟨hRel, hRelNorm⟩ := pikku_relaxed_opening m n kappa q A t u c1 c2 z1 z2 B hB hAcc1 hAcc2 hz1 hz2
+  let d : Nat → Int := fun l => c1 l - c2 l
+  have hD0 : 0 ≤ D := Int.le_trans (l1_nonneg m d) hD
+  have hKer : Opens m n kappa q A (pikkuKernelVec m c1 c2 z1 z2 wRef) (fun _ _ => 0) := by
+    intro i hi k hk
+    have e1 : mv m n A (pikkuKernelVec m c1 c2 z1 z2 wRef) i k =
+        mv m n A (fun j l => z1 j l - z2 j l) i k - rmul m d (mv m n A wRef i) k := by
+      rw [← mv_rmul]; exact mv_sub m n A _ _ i k
+    have h2 : (q : Int) ∣ rmul m d (fun k => mv m n A wRef i k - u i k) k :=
+      dvd_rmul q m d _ (fun k hk => hRef i hi k hk) k hk
+    rw [rmul_sub_right] at h2
+    have h := Int.dvd_sub (hRel i hi k hk) h2
+    rw [e1]
+    have e : mv m n A (fun j l => z1 j l - z2 j l) i k - rmul m d (mv m n A wRef i) k - 0 =
+        mv m n A (fun j k => z1 j k - z2 j k) i k - rmul m d (u i) k -
+          (rmul m d (mv m n A wRef i) k - rmul m d (u i) k) := by omega
+    rw [e]; exact h
+  have hNorm : ∀ j, j < n →
+      sq m (pikkuKernelVec m c1 c2 z1 z2 wRef j) ≤ (B + B + D * W) * (B + B + D * W) := by
+    intro j hj
+    have hy := young m (-1) (Or.inr rfl) d (wRef j) W hW (hw j hj)
+    have hlw : l1 m d * W ≤ D * W := Int.mul_le_mul_of_nonneg_right hD hW
+    have hlw0 : 0 ≤ l1 m d * W := Int.mul_nonneg (l1_nonneg m d) hW
+    have hy' : sq m (fun k => -rmul m d (wRef j) k) ≤ (D * W) * (D * W) := by
+      rw [sq_neg]
+      exact Int.le_trans hy (Int.mul_le_mul hlw hlw hlw0 (Int.le_trans hlw0 hlw))
+    have hm := minkowski m (B + B) (D * W) (fun k => z1 j k - z2 j k) (fun k => -rmul m d (wRef j) k)
+      (by omega) (Int.mul_nonneg hD0 hW) (hRelNorm j hj) hy'
+    have e : pikkuKernelVec m c1 c2 z1 z2 wRef j =
+        fun k => (fun k => z1 j k - z2 j k) k + (fun k => -rmul m d (wRef j) k) k := by
+      funext k; show (z1 j k - z2 j k) - rmul m d (wRef j) k = _; simp only; omega
+    rw [e]; exact hm
+  refine ⟨hKer, hNorm, ?_⟩
+  have hβ : 0 ≤ B + B + D * W := by have := Int.mul_nonneg hD0 hW; omega
+  by_cases hcons : ∀ j, j < n → ∀ k, k < m → z1 j k - z2 j k = rmul m d (wRef j) k
+  · exact Or.inl hcons
+  · refine Or.inr (Classical.byContradiction fun hno => hcons fun j hj k hk => ?_)
+    refine Classical.byContradiction fun hne => hno ⟨j, hj, k, hk, ?_⟩
+    apply coeff_not_dvd m q _ _ hβ hq (hNorm j hj) k hk
+    show (z1 j k - z2 j k) - rmul m d (wRef j) k ≠ 0
+    omega
+
+/-- The four-transcript (cross-multiplied) extractor for two relaxed openings `(d, f)`, `(d', f')`
+of one commitment: `d' f - d f'`. -/
+def pikkuCrossVec (m : Nat) (d d' : Nat → Int) (f f' : Nat → Nat → Int) : Nat → Nat → Int :=
+  fun j k => rmul m d' (f j) k - rmul m d (f' j) k
+
+/-- **Two relaxed openings: consistent, or Module-SIS** (`pikku_cross_relaxed_extract_or_sis`).
+If `A f ≡ d u` and `A f' ≡ d' u` (each from `pikku_relaxed_opening` on a pair of transcripts) with
+`||f_j||, ||f'_j|| ≤ F` and `||d||_1, ||d'||_1 ≤ D`, then `w = d' f - d f'` has `A w ≡ 0`,
+`||w_j|| ≤ 2 D F`, and, when `2 D F < q`, either `d' f = d f'` exactly (the two relaxed openings
+define the same witness `f / d = f' / d'`), or `w` is nonzero mod `q`. No reference opening needed. -/
+theorem pikku_cross_relaxed_extract_or_sis (m n kappa q : Nat) (A : Nat → Nat → Nat → Int)
+    (u : Nat → Nat → Int) (d d' : Nat → Int) (f f' : Nat → Nat → Int) (F D : Int) (hF : 0 ≤ F)
+    (hOpen : Opens m n kappa q A f (fun i k => rmul m d (u i) k))
+    (hOpen' : Opens m n kappa q A f' (fun i k => rmul m d' (u i) k))
+    (hf : ∀ j, j < n → sq m (f j) ≤ F * F) (hf' : ∀ j, j < n → sq m (f' j) ≤ F * F)
+    (hd : l1 m d ≤ D) (hd' : l1 m d' ≤ D)
+    (hq : D * F + D * F < q) :
+    Opens m n kappa q A (pikkuCrossVec m d d' f f') (fun _ _ => 0) ∧
+    (∀ j, j < n → sq m (pikkuCrossVec m d d' f f' j) ≤ (D * F + D * F) * (D * F + D * F)) ∧
+    ((∀ j, j < n → ∀ k, k < m → rmul m d' (f j) k = rmul m d (f' j) k) ∨
+     (∃ j, j < n ∧ ∃ k, k < m ∧ ¬ (q : Int) ∣ pikkuCrossVec m d d' f f' j k)) := by
+  have hD0 : 0 ≤ D := Int.le_trans (l1_nonneg m d) hd
+  have hDF : 0 ≤ D * F := Int.mul_nonneg hD0 hF
+  have hKer : Opens m n kappa q A (pikkuCrossVec m d d' f f') (fun _ _ => 0) := by
+    intro i hi k hk
+    have e1 : mv m n A (pikkuCrossVec m d d' f f') i k =
+        rmul m d' (mv m n A f i) k - rmul m d (mv m n A f' i) k := by
+      rw [← mv_rmul, ← mv_rmul]; exact mv_sub m n A _ _ i k
+    have h1 : (q : Int) ∣ rmul m d' (fun k => mv m n A f i k - rmul m d (u i) k) k :=
+      dvd_rmul q m d' _ (fun k hk => hOpen i hi k hk) k hk
+    have h2 : (q : Int) ∣ rmul m d (fun k => mv m n A f' i k - rmul m d' (u i) k) k :=
+      dvd_rmul q m d _ (fun k hk => hOpen' i hi k hk) k hk
+    rw [rmul_sub_right] at h1 h2
+    have hc := rmul_left_comm m d' d (u i) k
+    rw [e1]
+    have e : rmul m d' (mv m n A f i) k - rmul m d (mv m n A f' i) k - 0 =
+        (rmul m d' (mv m n A f i) k - rmul m d' (rmul m d (u i)) k) -
+          (rmul m d (mv m n A f' i) k - rmul m d (rmul m d' (u i)) k) := by omega
+    rw [e]; exact Int.dvd_sub h1 h2
+  have hNorm : ∀ j, j < n → sq m (pikkuCrossVec m d d' f f' j) ≤ (D * F + D * F) * (D * F + D * F) := by
+    intro j hj
+    have bound : ∀ (x : Nat → Int) (g : Nat → Int), l1 m x ≤ D → sq m g ≤ F * F →
+        sq m (rmul m x g) ≤ (D * F) * (D * F) := by
+      intro x g hx hg
+      have hy := young m (-1) (Or.inr rfl) x g F hF hg
+      have hlw : l1 m x * F ≤ D * F := Int.mul_le_mul_of_nonneg_right hx hF
+      have hlw0 : 0 ≤ l1 m x * F := Int.mul_nonneg (l1_nonneg m x) hF
+      exact Int.le_trans hy (Int.mul_le_mul hlw hlw hlw0 (Int.le_trans hlw0 hlw))
+    have h1 := bound d' (f j) hd' (hf j hj)
+    have h2 : sq m (fun k => -rmul m d (f' j) k) ≤ (D * F) * (D * F) := by
+      rw [sq_neg]; exact bound d (f' j) hd (hf' j hj)
+    exact minkowski m (D * F) (D * F) (rmul m d' (f j)) (fun k => -rmul m d (f' j) k) hDF hDF h1 h2
+      |> fun hm => by
+        have e : pikkuCrossVec m d d' f f' j =
+            fun k => rmul m d' (f j) k + (fun k => -rmul m d (f' j) k) k := by
+          funext k; show rmul m d' (f j) k - rmul m d (f' j) k = _; simp only; omega
+        rw [e]; exact hm
+  refine ⟨hKer, hNorm, ?_⟩
+  by_cases hcons : ∀ j, j < n → ∀ k, k < m → rmul m d' (f j) k = rmul m d (f' j) k
+  · exact Or.inl hcons
+  · refine Or.inr (Classical.byContradiction fun hno => hcons fun j hj k hk => ?_)
+    refine Classical.byContradiction fun hne => hno ⟨j, hj, k, hk, ?_⟩
+    apply coeff_not_dvd m q _ _ (by omega) hq (hNorm j hj) k hk
+    show rmul m d' (f j) k - rmul m d (f' j) k ≠ 0
+    omega
+
+/-- Two-opening Module-SIS collision `z1 - z2`. -/
+def extractSisCollision (z1 z2 : Nat → Nat → Int) : Nat → Nat → Int :=
+  fun j k => z1 j k - z2 j k
+
+theorem flat_index (m n j k : Nat) (hj : j < n) (hk : k < m) :
+    j * m + k < n * m ∧ (j * m + k) / m = j ∧ (j * m + k) % m = k := by
+  have hm : 0 < m := by omega
+  refine ⟨?_, ?_, ?_⟩
+  · have h1 : (j + 1) * m ≤ n * m := Nat.mul_le_mul_right m hj
+    rw [Nat.succ_mul] at h1; omega
+  · rw [Nat.mul_comm, Nat.mul_add_div hm, Nat.div_eq_of_lt hk, Nat.add_zero]
+  · rw [Nat.mul_comm, Nat.mul_add_mod, Nat.mod_eq_of_lt hk]
+
+/-- **Distinct openings give a nonzero Module-SIS solution, at the deployed parameters**
+(`extractSisCollision_sound_for_deployed_params`). Let `z1 ≠ z2` (some coefficient differs) both
+open the same commitment `cm` under the `kappa × n` matrix `A` over `Z_q[X]/(X^m + 1)`,
+`q = p.modulus`, with module norms `||z_i||_2 ≤ S_JL * maxBAcc` (the JL-certified bound). Then
+`z1 - z2` is a kernel vector, `||z1 - z2||_2 ≤ p.extractedBetaSis`, and it is NONZERO mod `q`
+because `p.extractedBetaSis < q / 2`; `sisRankOkPow2 p targetTier` is the Core-SVP hardness of
+that Module-SIS instance. -/
+theorem extractSisCollision_sound_for_deployed_params
+    (p : PikkuFoldParamsSpec) (targetTier : SecurityTier)
+    (hSis : sisRankOkPow2 p targetTier = true)
+    (hNoWrap : p.extractedBetaSis < p.modulus / 2)
+    (m n kappa : Nat) (A : Nat → Nat → Nat → Int) (z1 z2 cm : Nat → Nat → Int)
+    (hOpen1 : Opens m n kappa p.modulus A z1 cm) (hOpen2 : Opens m n kappa p.modulus A z2 cm)
+    (hNorm1 : mnorm m n z1 ≤ ((p.jlSlack * p.maxBAcc : Nat) : Int) * ((p.jlSlack * p.maxBAcc : Nat) : Int))
+    (hNorm2 : mnorm m n z2 ≤ ((p.jlSlack * p.maxBAcc : Nat) : Int) * ((p.jlSlack * p.maxBAcc : Nat) : Int))
+    (hDistinct : ∃ j, j < n ∧ ∃ k, k < m ∧ z1 j k ≠ z2 j k) :
+    Opens m n kappa p.modulus A (extractSisCollision z1 z2) (fun _ _ => 0) ∧
+    mnorm m n (extractSisCollision z1 z2) ≤
+      (p.extractedBetaSis : Int) * (p.extractedBetaSis : Int) ∧
+    (∃ j, j < n ∧ ∃ k, k < m ∧ ¬ (p.modulus : Int) ∣ extractSisCollision z1 z2 j k) ∧
+    sisRankOkPow2 p targetTier = true := by
+  let S : Int := ((p.jlSlack * p.maxBAcc : Nat) : Int)
+  have hS : 0 ≤ S := Int.natCast_nonneg _
+  have hβ : (p.extractedBetaSis : Int) = S + S := by
+    show ((2 * p.jlSlack * p.maxBAcc : Nat) : Int) = _
+    rw [Nat.mul_assoc, Nat.two_mul, Int.natCast_add]
+  have hKer : Opens m n kappa p.modulus A (extractSisCollision z1 z2) (fun _ _ => 0) := by
+    intro i hi k hk
+    show (p.modulus : Int) ∣ mv m n A (fun j l => z1 j l - z2 j l) i k - 0
+    rw [mv_sub, Int.sub_zero]
+    have h := Int.dvd_sub (hOpen1 i hi k hk) (hOpen2 i hi k hk)
+    have e : mv m n A z1 i k - mv m n A z2 i k =
+        mv m n A z1 i k - cm i k - (mv m n A z2 i k - cm i k) := by omega
+    rw [e]; exact h
+  have hNorm : mnorm m n (extractSisCollision z1 z2) ≤ (p.extractedBetaSis : Int) * (p.extractedBetaSis : Int) := by
+    rw [hβ]
+    have hn : sq (n * m) (fun i => -z2 (i / m) (i % m)) ≤ S * S := by rw [sq_neg]; exact hNorm2
+    exact minkowski (n * m) S S (fun i => z1 (i / m) (i % m)) (fun i => -z2 (i / m) (i % m)) hS hS hNorm1 hn
+  refine ⟨hKer, hNorm, ?_, hSis⟩
+  obtain ⟨j, hj, k, hk, hne⟩ := hDistinct
+  refine ⟨j, hj, k, hk, ?_⟩
+  obtain ⟨hlt, hdiv, hmod⟩ := flat_index m n j k hj hk
+  apply not_dvd_of_small p.modulus _ (by show z1 j k - z2 j k ≠ 0; omega)
+  have hc := term_le_sumR (n * m)
+    (fun i => extractSisCollision z1 z2 (i / m) (i % m) * extractSisCollision z1 z2 (i / m) (i % m))
+    (fun i _ => Dsig.Crypto.TailExtraction.mul_self_nonneg _) (j * m + k) hlt
+  simp only [hdiv, hmod] at hc
+  have hβq : (p.extractedBetaSis : Int) < (p.modulus : Int) := by
+    have : p.extractedBetaSis < p.modulus := Nat.lt_of_lt_of_le hNoWrap (Nat.div_le_self _ _)
+    exact Int.ofNat_lt.mpr this
+  have := sq_lt_of_lt (p.extractedBetaSis : Int) p.modulus (Int.natCast_nonneg _) hβq
+  have hN : mnorm m n (extractSisCollision z1 z2) = sumR (n * m)
+      (fun i => extractSisCollision z1 z2 (i / m) (i % m) * extractSisCollision z1 z2 (i / m) (i % m)) := rfl
+  omega
+
+/-- **Deployed instance** (`Standard128`, `N = 2^28`, `q = q_49`, `kappa = 6`): any two distinct
+openings of one commitment with JL-certified norms yield a nonzero-mod-`q_49` Module-SIS solution of
+norm at most `extractedBetaSis`, a Core-SVP-`Standard128` instance. The arithmetic side conditions
+are discharged by the kernel, not assumed. -/
+theorem deployed_standard128_distinct_openings_sis
+    (n kappa : Nat) (A : Nat → Nat → Nat → Int) (z1 z2 cm : Nat → Nat → Int)
+    (hOpen1 : Opens 256 n kappa deployedStandard128_n28.modulus A z1 cm)
+    (hOpen2 : Opens 256 n kappa deployedStandard128_n28.modulus A z2 cm)
+    (hNorm1 : mnorm 256 n z1 ≤ ((deployedStandard128_n28.jlSlack * deployedStandard128_n28.maxBAcc : Nat) : Int) *
+      ((deployedStandard128_n28.jlSlack * deployedStandard128_n28.maxBAcc : Nat) : Int))
+    (hNorm2 : mnorm 256 n z2 ≤ ((deployedStandard128_n28.jlSlack * deployedStandard128_n28.maxBAcc : Nat) : Int) *
+      ((deployedStandard128_n28.jlSlack * deployedStandard128_n28.maxBAcc : Nat) : Int))
+    (hDistinct : ∃ j, j < n ∧ ∃ k, k < 256 ∧ z1 j k ≠ z2 j k) :
+    Opens 256 n kappa deployedStandard128_n28.modulus A (extractSisCollision z1 z2) (fun _ _ => 0) ∧
+    mnorm 256 n (extractSisCollision z1 z2) ≤
+      (deployedStandard128_n28.extractedBetaSis : Int) * (deployedStandard128_n28.extractedBetaSis : Int) ∧
+    (∃ j, j < n ∧ ∃ k, k < 256 ∧
+      ¬ (deployedStandard128_n28.modulus : Int) ∣ extractSisCollision z1 z2 j k) ∧
+    sisRankOkPow2 deployedStandard128_n28 .Standard128 = true :=
+  extractSisCollision_sound_for_deployed_params deployedStandard128_n28 .Standard128
+    deployed_n28_core_svp_and_falsifiers.2.2.2.1 deployed_n28_core_svp_and_falsifiers.2.2.2.2.1
+    256 n kappa A z1 z2 cm hOpen1 hOpen2 hNorm1 hNorm2 hDistinct
+
+/-- `rmul` is the negacyclic product: `(1 + X)(1 + X) = 2X` in `Z[X]/(X^2 + 1)`. -/
+example : (List.range 2).map (rmul 2 (fun i => if i < 2 then 1 else 0) (fun i => if i < 2 then 1 else 0))
+    = [0, 2] := by decide
+
+/-- Non-vacuity of the Module-SIS conclusion: over `Z_5[X]/(X^2 + 1)` with `A = [X - 2]`, the vector
+`w = [X + 2]` is a kernel vector (`(X - 2)(X + 2) = X^2 - 4 ≡ -5`), short, and nonzero mod `5`; so
+`w` and `0` are two distinct openings of the commitment `0`, as in
+`extractSisCollision_sound_for_deployed_params`. -/
+example :
+    Opens 2 1 1 5 (fun _ _ k => if k = 0 then -2 else if k = 1 then 1 else 0)
+      (fun _ k => if k = 0 then 2 else if k = 1 then 1 else 0) (fun _ _ => 0) ∧
+    Opens 2 1 1 5 (fun _ _ k => if k = 0 then -2 else if k = 1 then 1 else 0)
+      (fun _ _ => 0) (fun _ _ => 0) ∧
+    ¬ (5 : Int) ∣ 2 := by
+  unfold Opens; decide
+
+end ModuleExtraction
+
+/-- info: 'Dsig.Crypto.PikkuFoldSound.rmul_left_comm' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms rmul_left_comm
+
+/-- info: 'Dsig.Crypto.PikkuFoldSound.pikku_relaxed_opening' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms pikku_relaxed_opening
+
+/--
+info: 'Dsig.Crypto.PikkuFoldSound.pikku_two_transcript_extract_or_sis' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms pikku_two_transcript_extract_or_sis
+
+/--
+info: 'Dsig.Crypto.PikkuFoldSound.pikku_cross_relaxed_extract_or_sis' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms pikku_cross_relaxed_extract_or_sis
+
+/--
+info: 'Dsig.Crypto.PikkuFoldSound.extractSisCollision_sound_for_deployed_params' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms extractSisCollision_sound_for_deployed_params
+
+/--
+info: 'Dsig.Crypto.PikkuFoldSound.deployed_standard128_distinct_openings_sis' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms deployed_standard128_distinct_openings_sis
 
 end Dsig.Crypto.PikkuFoldSound

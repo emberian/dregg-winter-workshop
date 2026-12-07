@@ -39,7 +39,8 @@ Mechanizes `crates/dsig-lattice-pcs/src/outer_lab.rs` over `Ring71 = Fp61[X] / P
 5. **Real Deployed `OuterLabPlan` Schedules (`nv = 16, 20, 24`) Checked as Concrete Inputs**:
    Feeds all six deployed `OuterLabPlan` schedules (`norm1_mask1280` and `generalfp` at
    `nv = 16, 20, 24`) into `planSoundnessCheck`, proving round chaining, exact `beta_a_sq` and
-   `beta_o_sq`, no wraparound `< (p61/2)^2`, and `delta_0 ≤ 1.0045` on every matrix of every round.
+   `beta_o_sq`, no wraparound `< (p61/2)^2`, and `delta_0 ≤ 1.0045` (`Everyday80` Module-SIS, ~86 bits
+   quantum / ~98 bits classical Core-SVP) on every matrix of every round.
 -/
 
 namespace Dsig.Crypto.OuterLabSound
@@ -2194,11 +2195,12 @@ def ceilLog2X8 (x : Nat) : Nat :=
 def geometryScaled71 (betaSq : Nat) : Nat :=
   (betaSq * 10_629 + 9_999) / 10_000
 
-/-- Exact 128-bit (`delta_0 <= 1.0045`) Module-SIS rank check matching `ring71.rs::sis_rank_ring71`. -/
+/-- Exact `Everyday80` (`delta_0 <= 1.0045`, BKZ `beta ~ 335`, ~86 bits quantum / ~98 bits classical
+Core-SVP) Module-SIS rank check matching `ring71.rs::sis_rank_ring71`. -/
 def sisRankOk71Exact (betaSq kappa : Nat) : Bool :=
   let geoSq := max 1 (geometryScaled71 betaSq)
   let lb8 := ceilLog2X8 geoSq
-  sisRankOk71 lb8 kappa
+  sisRankOk71Everyday80 lb8 kappa
 
 /-- Deployed per-round specification matching `outer_lab.rs::OuterRoundPlan`. -/
 structure OuterRoundSpec where
@@ -2306,52 +2308,53 @@ theorem planSoundnessCheck_implies_all_rounds_ok (plan : OuterLabPlanSpec)
             · exact ih r.nOut r.outBoundSq h0.2 rp hrest
   exact haux plan.n0 plan.inBoundSq plan.rounds h
 
-/-! ### Exact deployed schedules emitted by `OuterLabPlan::build` for `nv = 16, 20, 24` -/
+/-! ### Exact LEASH-safe deployed schedules emitted by `OuterLabPlan::build` for `nv = 16, 20, 24` -/
 
 def deployedPlan_norm1_nv16 : OuterLabPlanSpec :=
-  ⟨654, 195078656, [
-    ⟨654, 4, 164, 5, false, false, 0, 0, 0, 195078656, 42136989696, 67090842810000, 0⟩
+  ⟨666, 191928320, [
+    ⟨666, 4, 167, 5, false, false, 0, 0, 0, 191928320, 41456517120, 66007386507049, 0⟩
   ]⟩
 
 def deployedPlan_norm1_nv20 : OuterLabPlanSpec :=
-  ⟨2418, 387282944, [
-    ⟨2418, 6, 403, 6, true, true, 4, 11, 6, 387282944, 104253763584, 239290425070225, 3558528463668⟩,
-    ⟨739, 4, 185, 7, true, false, 6, 16, 4, 104253763584, 26009098344448, 39802469268935844, 887777223490492⟩,
-    ⟨297, 3, 99, 9, false, false, 0, 0, 0, 26009098344448, 4993746882134016, 6009715540428461689, 0⟩
+  ⟨2629, 376910400, [
+    ⟨2629, 6, 439, 6, true, true, 4, 11, 6, 376910400, 111014599680, 234190286938729, 3789298335744⟩,
+    ⟨775, 4, 194, 7, true, false, 6, 16, 4, 111014599680, 30325127004160, 42677816713210000, 1035097668408664⟩,
+    ⟨306, 3, 102, 9, false, false, 0, 0, 0, 30325127004160, 5822424384798720, 7006985964340152025, 0⟩
   ]⟩
 
 def deployedPlan_norm1_nv24 : OuterLabPlanSpec :=
-  ⟨11171, 3442366464, [
-    ⟨11171, 8, 1397, 6, true, true, 5, 13, 5, 3442366464, 1040820487150, 2939942541810169, 35526672628056⟩,
-    ⟨1812, 6, 302, 8, true, true, 7, 16, 4, 1040820487150, 258273324341024, 639966798830604001, 8815729470840288⟩,
-    ⟨574, 3, 192, 10, true, false, 9, 21, 3, 258273324341024, 52206485801883648, 66746763382358439121, 1781981382037628520⟩,
-    ⟨282, 3, 94, 13, false, false, 0, 0, 0, 52206485801883648, 10023645273961660416, 12062937537673456413721, 0⟩
+  ⟨11542, 3961359680, [
+    ⟨11542, 12, 962, 7, true, true, 5, 11, 6, 3961359680, 1009825121280, 5161219513690384, 34468697473024⟩,
+    ⟨1928, 6, 322, 8, true, true, 7, 16, 4, 1009825121280, 257769678970880, 621946966045916449, 8798538375539372⟩,
+    ⟨594, 3, 198, 10, true, false, 9, 21, 3, 257769678970880, 54251792050421760, 66838792712189212521, 1851794501987729408⟩,
+    ⟨288, 3, 96, 13, false, false, 0, 0, 0, 54251792050421760, 10416344073680977920, 12535530188572376349849, 0⟩
   ]⟩
 
 def deployedPlan_fp_nv16 : OuterLabPlanSpec :=
-  ⟨1223, 119803631329280, [
-    ⟨1223, 4, 306, 10, true, false, 9, 21, 3, 119803631329280, 29368261071667200, 45679479750879990544, 1002436644579573760⟩,
-    ⟨426, 3, 142, 12, false, false, 0, 0, 0, 29368261071667200, 5638706125760102400, 6785890554863572374121, 0⟩
+  ⟨1223, 131463143653376, [
+    ⟨1223, 4, 306, 10, true, false, 9, 21, 3, 131463143653376, 34742723946479616, 50409942518416386304, 1185884977373170896⟩,
+    ⟨426, 3, 142, 13, false, false, 0, 0, 0, 34742723946479616, 6670602997724086272, 8027724954527531218564, 0⟩
   ]⟩
 
 def deployedPlan_fp_nv20 : OuterLabPlanSpec :=
-  ⟨5128, 1753002934534144, [
-    ⟨5128, 8, 641, 12, true, true, 10, 16, 4, 1753002934534144, 420737033837792768, 1479253762854333741025, 14361157421663326484⟩,
-    ⟨1165, 4, 292, 14, true, false, 12, 21, 3, 420737033837792768, 90884086256349597696, 158968183017804997878409, 3102176810883399601360⟩,
-    ⟨460, 3, 154, 17, false, false, 0, 0, 0, 90884086256349597696, 17449744561219122757632, 20999863117121276473246225, 0⟩
+  ⟨5128, 1805491813482496, [
+    ⟨5128, 8, 641, 12, true, true, 10, 16, 4, 1805491813482496, 433347725325977600, 1523548200924317336041, 14791602357793368748⟩,
+    ⟨1165, 4, 292, 14, true, false, 12, 21, 3, 433347725325977600, 93611994029295452160, 163733384431385777184400, 3195289396199951433728⟩,
+    ⟨460, 3, 154, 17, false, false, 0, 0, 0, 93611994029295452160, 17973502853624726814720, 21630179074374081079373376, 0⟩
   ]⟩
 
 def deployedPlan_fp_nv24 : OuterLabPlanSpec :=
-  ⟨28937, 27157592334565376, [
-    ⟨28937, 16, 1809, 13, true, true, 11, 16, 4, 27157592334565376, 6517864916291966464, 47585566648584402786436, 222476455809432455308⟩,
-    ⟨3181, 6, 531, 16, true, true, 13, 16, 4, 6517864916291966464, 1564287594369825794048, 3999844742162591493706896, 53394349887823387103508⟩,
-    ⟨995, 4, 249, 18, true, false, 16, 21, 3, 1564287594369825794048, 337886126667100439691264, 591036687888835752333422884, 11533179790237028341461812⟩,
-    ⟨465, 3, 155, 21, false, false, 0, 0, 0, 337886126667100439691264, 64874136320083284420722688, 78072660478382104575064078756, 0⟩
+  ⟨28937, 27268860619390976, [
+    ⟨28937, 16, 1809, 13, true, true, 11, 16, 4, 27268860619390976, 6544604286828881920, 47780539761662835324961, 223389159657092502872⟩,
+    ⟨3181, 6, 531, 16, true, true, 13, 16, 4, 6544604286828881920, 1570705055129393192960, 4016254002461875835664784, 53613399215083287653036⟩,
+    ⟨995, 4, 249, 18, true, false, 16, 21, 3, 1570705055129393192960, 339272303331981780910080, 593461405532292110180535169, 11580494620398311455064064⟩,
+    ⟨465, 3, 155, 21, false, false, 0, 0, 0, 339272303331981780910080, 65140282239740501934735360, 78392953297704675345873997284, 0⟩
   ]⟩
 
 /-- **All six real deployed `OuterLabPlan` schedules (`nv = 16, 20, 24`, both `norm1_mask1280`
-and `generalfp`) pass full round chaining, exact norm-extraction, no-wraparound, and 128-bit
-Module-SIS verification in the Lean kernel.** -/
+and `generalfp`) pass full round chaining, exact norm-extraction, no-wraparound, and `Everyday80`
+(`delta_0 <= 1.0045`, ~86 bits quantum / ~98 bits classical Core-SVP) Module-SIS verification in
+the Lean kernel.** -/
 theorem deployed_plans_nv_16_20_24_verified :
     planSoundnessCheck deployedPlan_norm1_nv16 = true ∧
     planSoundnessCheck deployedPlan_norm1_nv20 = true ∧
@@ -2386,10 +2389,10 @@ theorem nonzero_mean_lift_strictly_larger_than_trace_zero_projection :
 /-- **Falsifier (`insufficient_sis_rank_rejected_by_plan_check`)**: lowering `rank_a` by 1 on
 `deployedPlan_norm1_nv20`'s final round (`9 -> 8`) fails `planSoundnessCheck`. -/
 theorem insufficient_sis_rank_rejected_by_plan_check :
-    let badPlan : OuterLabPlanSpec := ⟨2418, 387282944, [
-      ⟨2418, 6, 403, 6, true, true, 4, 11, 6, 387282944, 104253763584, 239290425070225, 3558528463668⟩,
-      ⟨739, 4, 185, 7, true, false, 6, 16, 4, 104253763584, 26009098344448, 39802469268935844, 887777223490492⟩,
-      ⟨297, 3, 99, 8, false, false, 0, 0, 0, 26009098344448, 4993746882134016, 6009715540428461689, 0⟩
+    let badPlan : OuterLabPlanSpec := ⟨2629, 376910400, [
+      ⟨2629, 6, 439, 6, true, true, 4, 11, 6, 376910400, 111014599680, 234190286938729, 3789298335744⟩,
+      ⟨775, 4, 194, 7, true, false, 6, 16, 4, 111014599680, 30325127004160, 42677816713210000, 1035097668408664⟩,
+      ⟨306, 3, 102, 8, false, false, 0, 0, 0, 30325127004160, 5822424384798720, 7006985964340152025, 0⟩
     ]⟩
     planSoundnessCheck badPlan = false := by
   decide +kernel

@@ -2,14 +2,22 @@ import Hfhss.LpnMask
 import Hfhss.StreamReinsPire
 
 /-!
-# Maverick RAA-Code Transparent `vMVMD` & Recursive Batch Soundness (`crates/dark-pouw/src/request_ceremony.rs`)
+# Maverick RAA-Code Transparent `vMVMD` & Recursive Batch Soundness
 
-Formalizes the zero-secret-verifier-state, information-theoretically post-quantum batched MVM
-verifier over `M31` (`2^31 - 1`) and `Q_STREAM` (`18_014_398_508_400_641`):
+**Rust status.** There is no shipped RAA verifier. `crates/dark-pouw/src/request_ceremony.rs` was deleted
+in `1399fed7`; what remains is a crate-internal stub module `request_ceremony` in
+`crates/dark-pouw/src/lib.rs` whose `RaaVerifiedVerdict` wraps `std::convert::Infallible` and so has no
+values, and nothing in `hfhss/crates` constructs or consumes it. This file is a specification of the
+protocol, not a model of running code. `RaaProfile` below mirrors no Rust struct.
 
-1. **Primality of `Q_STREAM` (`qStream_is_prime`)**: Full Lucas primality certificate for
-   `Q_STREAM = 18_014_398_508_400_641` (`Q_STREAM - 1 = 2^15 * 5 * 109951162771`, generator `3`),
-   alongside `Hfhss.DarkPouw.LpnMask.m31_is_prime` for `M31 = 2^31 - 1`.
+Formalizes the zero-secret-verifier-state batched MVM verifier over `M31` (`2^31 - 1`) and the shipped
+stream modulus `Q_STREAM = 2^58 - 9 * 2^28 + 1 = 288_230_373_735_792_641`
+(`dark_pouw::stream_reinspire::Q_STREAM`):
+
+1. **Primality of `Q_STREAM` (`qStream_is_prime`)**: Lucas certificate,
+   `Q_STREAM - 1 = 2^28 * 5 * 6553 * 32771`, generator `6`, alongside
+   `Hfhss.DarkPouw.LpnMask.m31_is_prime` for `M31 = 2^31 - 1`. (An earlier revision used
+   `18_014_398_508_400_641`, which is `share_fountain::stream_bridge::Q_BRIDGE_54`, not `Q_STREAM`.)
 2. **Linear-time RAA Encoder & Exact Adjoint (`raaEncode`, `raaAdjoint`, `raa_adjoint_exact`)**:
    Repetition (`r = 4`), two fixed public permutations `pi1, pi2`, and prefix-sum accumulators
    (`O(N)` additions, `0` multiplications), proving `<E_G(v), e> = <v, E_G^T(e)>` over any
@@ -23,9 +31,15 @@ verifier over `M31` (`2^31 - 1`) and `Q_STREAM` (`18_014_398_508_400_641`):
    `(((distDen - distNum)^t * (p - 1) + distDen^t) / (distDen^t * (p - 1)))^ell`,
    and extends to Maverick Protocol 2 recursive sparse batch delegation (`ε_1^ell1 + ε_2^ell2`).
 4. **Certified `Everyday80` & `Standard128` Profile Theorems**:
-   Parameterized by `RaaProfile`, certifying all four deployed profiles (`M31` and `Q_STREAM`,
+   Parameterized by `RaaProfile`, certifying all four profiles (`M31` and `Q_STREAM`,
    `Everyday80 ≤ 2^-80` and `Standard128 ≤ 2^-128` for 2-stage recursive batches) directly into the
-   matrix-discrepancy soundness theorem.
+   matrix-discrepancy soundness theorem. These take `CodeDistance` as a hypothesis.
+4b. **Concrete codes (`repCode_codeDistance_quarter`, `raaEncode_identity_perms_not_codeDistance`)**:
+   the repetition code `Rep_r` on `N ≤ 4` symbols discharges `CodeDistance … 1 4`, giving the
+   hypothesis-free `standard128_qstream_recursive_sound_rep32` and
+   `everyday80_qstream_recursive_sound_rep32`; `raaEncode` with identity permutations provably does not
+   have relative distance `1/4`, so the RAA instantiation needs a distance proof for the chosen
+   permutations, which is not given here.
 5. **Zero-Secret-State Public Gate (`raa_public_gate_secret_independent`)**:
    Connects to `StreamReinsPire.Gate`: rejection performs zero secret-key reads and leaks zero
    verifier state.
@@ -39,51 +53,49 @@ open Hfhss.DarkPouw.LpnMask
 open Hfhss.StreamReinsPire
 open Lean.Grind
 
-/-! ## 1. Lucas Primality Certificate for `Q_STREAM = 18_014_398_508_400_641` -/
+/-! ## 1. Lucas Primality Certificate for `Q_STREAM = 2^58 - 9 * 2^28 + 1 = 288_230_373_735_792_641` -/
 
-def qStream : Nat := 18014398508400641
+/-- The shipped stream modulus `dark_pouw::stream_reinspire::Q_STREAM` (`stream_reinspire.rs:83`). -/
+def qStream : Nat := 288230373735792641
 
-private def qStreamBaseFactors : List Nat := [2, 3, 5, 7, 17, 59, 97, 149]
+theorem qStream_eq_pow : qStream = 2 ^ 58 - 9 * 2 ^ 28 + 1 := by decide
 
+theorem qStream_eq_qStream58 : qStream = qStream58 := qStream58_eq.symm
+
+private def qStreamBaseFactors : List Nat := [2, 3, 5, 7, 13, 29, 113]
+
+set_option maxRecDepth 8192 in
 private theorem qStreamBaseFactors_prime :
     ∀ q ∈ qStreamBaseFactors, 2 ≤ q ∧ IsPrimeC q :=
   allPrime_of_check qStreamBaseFactors (by decide)
 
-private theorem prime_307 : IsPrimeC 307 :=
-  lucas_prime 307 5 [2, 3, 3, 17] (by decide) (by decide)
+/-- `6553 - 1 = 2^3 * 3^2 * 7 * 13`, generator `10`. -/
+private theorem prime_6553 : IsPrimeC 6553 :=
+  lucas_prime 6553 10 [2, 2, 2, 3, 3, 7, 13] (by decide) (by decide)
     (fun q hq => qStreamBaseFactors_prime q (by simp [qStreamBaseFactors] at hq ⊢; omega))
     (by decide) (by decide) (by decide)
 
-private theorem prime_202343 : IsPrimeC 202343 :=
-  lucas_prime 202343 5 [2, 7, 97, 149] (by decide) (by decide)
+/-- `32771 - 1 = 2 * 5 * 29 * 113`, generator `2`. -/
+private theorem prime_32771 : IsPrimeC 32771 :=
+  lucas_prime 32771 2 [2, 5, 29, 113] (by decide) (by decide)
     (fun q hq => qStreamBaseFactors_prime q (by simp [qStreamBaseFactors] at hq ⊢; omega))
-    (by decide) (by decide) (by decide)
-
-private theorem prime_109951162771 : IsPrimeC 109951162771 :=
-  lucas_prime 109951162771 2 [2, 3, 5, 59, 307, 202343] (by decide) (by decide)
-    (fun q hq => by
-      simp at hq
-      rcases hq with rfl | rfl | rfl | rfl | rfl | rfl
-      · exact qStreamBaseFactors_prime 2 (by simp [qStreamBaseFactors])
-      · exact qStreamBaseFactors_prime 3 (by simp [qStreamBaseFactors])
-      · exact qStreamBaseFactors_prime 5 (by simp [qStreamBaseFactors])
-      · exact qStreamBaseFactors_prime 59 (by simp [qStreamBaseFactors])
-      · exact ⟨by decide, prime_307⟩
-      · exact ⟨by decide, prime_202343⟩)
     (by decide) (by decide) (by decide)
 
 set_option maxRecDepth 8192 in
-/-- Full kernel-verified Lucas primality certificate for `Q_STREAM = 18_014_398_508_400_641`. -/
+/-- Kernel-checked Lucas certificate for `Q_STREAM = 288_230_373_735_792_641`:
+    `Q_STREAM - 1 = 2^28 * 5 * 6553 * 32771`, generator `6`. -/
 theorem qStream_is_prime : IsPrimeC qStream :=
-  lucas_prime qStream 3
-    [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 5, 109951162771]
+  lucas_prime qStream 6
+    [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+     5, 6553, 32771]
     (by decide) (by decide)
     (fun q hq => by
       simp at hq
-      rcases hq with rfl | rfl | rfl
+      rcases hq with rfl | rfl | rfl | rfl
       · exact qStreamBaseFactors_prime 2 (by simp [qStreamBaseFactors])
       · exact qStreamBaseFactors_prime 5 (by simp [qStreamBaseFactors])
-      · exact ⟨by decide, prime_109951162771⟩)
+      · exact ⟨by decide, prime_6553⟩
+      · exact ⟨by decide, prime_32771⟩)
     (by decide) (by decide) (by decide)
 
 /-! ## 2. Linear-Time RAA Encoder & Exact Adjoint Over Any Commutative Ring -/
@@ -848,7 +860,7 @@ theorem pow_le_pow_of_mul_le {a b c d : Nat} (h : a * d ≤ b * c) :
       _ ≤ (b ^ ell * c ^ ell) * (b * c) := Nat.mul_le_mul ih h
       _ = b ^ ell * b * (c ^ ell * c) := by grind
 
-/-- Profile structure matching `crates/dark-pouw/src/request_ceremony.rs::RaaProfile`. -/
+/-- RAA verifier profile (specification only; no shipped Rust counterpart). -/
 structure RaaProfile where
   p : Nat
   r : Nat
@@ -994,7 +1006,7 @@ theorem raa_batch_recursive_sound (prof : RaaProfile) {rows K N N1 dMin1 BK N2 d
       Classical.byContradiction (fun h => hbadU ⟨k0, h⟩)
     refine ⟨hall, raa_mvmd_sound_bits prof prof.kappa hp2 hp hnum hden_pos hsingle enc1 hcode1 B W Y i0 j0 hD⟩
 
-/-! ## 4. Certified Deployed `Everyday80` & `Standard128` Profiles (`M31` & `Q_STREAM`) -/
+/-! ## 4. Certified `Everyday80` & `Standard128` Profiles (`M31` & `Q_STREAM`, specification only) -/
 
 def profileEveryday80M31 : RaaProfile :=
   { p := m31, r := 4, distNum := 1, distDen := 4, t := 75, ell := 3, kappa := 80 }
@@ -1096,7 +1108,174 @@ theorem standard128_qstream_recursive_sound {rows K N N1 dMin1 BK N2 dMin2 : Nat
   raa_batch_recursive_sound profileStandard128QStream (by decide) qStream_is_prime (by decide) (by decide)
     standard128_qstream_batch_certified enc1 hcode1 enc2 hcode2 B W Y i0 j0 hD deltaU
 
-/-! ## 5. Zero-Secret-State Public Gate (`RequestCeremony` Pre-Decrypt Invariant) -/
+/-! ## 4b. Concrete `CodeDistance` Instances and the RAA Permutation Caveat
+
+The soundness theorems above take `CodeDistance` as a hypothesis. This section discharges it for a
+concrete code (the repetition code `Rep_r`, i.e. the first RAA stage `repVec`) and shows why it cannot be
+discharged for `raaEncode` uniformly in the permutations: with identity permutations the RAA code has a
+weight-`4` codeword at length `32`, so relative distance `1/4` fails. The distance of RAA with random
+permutations is a probabilistic statement that this file does not prove. -/
+
+/-- `k` distinct positions satisfying `A` force `k ≤ countIn A`. -/
+theorem countIn_ge_of_injective {n : Nat} : ∀ (k : Nat) (A : Fin n → Bool) (f : Fin k → Fin n),
+    (∀ i j, f i = f j → i = j) → (∀ i, A (f i) = true) → k ≤ countIn A
+  | 0, _, _, _, _ => Nat.zero_le _
+  | k + 1, A, f, hinj, hA => by
+    let x := f ⟨0, Nat.zero_lt_succ k⟩
+    let g : Fin k → Fin n := fun i => f ⟨i.val + 1, Nat.succ_lt_succ i.isLt⟩
+    have hg : ∀ i j, g i = g j → i = j := fun i j h =>
+      Fin.ext (Nat.succ.inj (congrArg Fin.val (hinj _ _ h)))
+    have hgA : ∀ i, (A (g i) && decide (g i ≠ x)) = true := by
+      intro i
+      have hne : g i ≠ x := by
+        intro h
+        have h2 : i.val + 1 = 0 := congrArg Fin.val (hinj _ _ h)
+        exact Nat.succ_ne_zero _ h2
+      have hAi : A (g i) = true := hA _
+      simp [hAi, hne]
+    have ih := countIn_ge_of_injective k (fun y => A y && decide (y ≠ x)) g hg hgA
+    have hrem := countIn_remove A x (hA _)
+    omega
+
+/-- Repetition code `Rep_r` on `Fin`-indexed vectors (the RAA stage `repVec`): position `j` carries
+    `v (j / r)`. -/
+def repCode (N r : Nat) (v : Fin N → Int) (j : Fin (N * r)) : Int :=
+  v ⟨j.val / r, Nat.div_lt_of_lt_mul (Nat.lt_of_lt_of_eq j.isLt (Nat.mul_comm N r))⟩
+
+/-- Every coordinate of `v` not divisible by `p` appears `r` times in `Rep_r(v)`. -/
+theorem repCode_weight_ge (p N r : Nat) (v : Fin N → Int) (j0 : Fin N) (hj0 : ¬ (p : Int) ∣ v j0) :
+    r ≤ hammingWeightMod p (repCode N r v) := by
+  unfold hammingWeightMod
+  have hlt : ∀ c : Fin r, j0.val * r + c.val < N * r := fun c => by
+    have h1 : (j0.val + 1) * r ≤ N * r := Nat.mul_le_mul_right r j0.isLt
+    have h2 : (j0.val + 1) * r = j0.val * r + r := Nat.succ_mul _ _
+    have h3 := c.isLt
+    omega
+  refine countIn_ge_of_injective r _ (fun c => ⟨j0.val * r + c.val, hlt c⟩) ?_ ?_
+  · intro a b h
+    have h1 : j0.val * r + a.val = j0.val * r + b.val := congrArg Fin.val h
+    exact Fin.ext (by omega)
+  · intro c
+    have hr : 0 < r := Nat.lt_of_le_of_lt (Nat.zero_le _) c.isLt
+    have hdiv : (j0.val * r + c.val) / r = j0.val := by
+      rw [Nat.mul_comm j0.val r, Nat.mul_add_div hr, Nat.div_eq_of_lt c.isLt, Nat.add_zero]
+    apply _root_.decide_eq_true
+    have heq : repCode N r v ⟨j0.val * r + c.val, hlt c⟩ = v j0 := by
+      unfold repCode
+      congr 1
+      exact Fin.ext hdiv
+    show ¬ (p : Int) ∣ repCode N r v ⟨j0.val * r + c.val, hlt c⟩
+    rw [heq]
+    exact hj0
+
+/-- `Rep_r` on `N` symbols has relative distance `1 / N` over every modulus. -/
+theorem repCode_codeDistance (p N r : Nat) :
+    CodeDistance p N (N * r) r 1 N (repCode N r) where
+  dist_ratio := by rw [Nat.mul_one, Nat.mul_comm]; exact Nat.le_refl _
+  weight_lower := fun Delta ⟨j0, hj0⟩ => repCode_weight_ge p N r Delta j0 hj0
+
+/-- For `N ≤ 4`, `Rep_r` meets the profile ratio `distNum / distDen = 1 / 4`. -/
+theorem repCode_codeDistance_quarter (p N r : Nat) (hN : N ≤ 4) :
+    CodeDistance p N (N * r) r 1 4 (repCode N r) where
+  dist_ratio := by rw [Nat.mul_one, Nat.mul_comm r 4]; exact Nat.mul_le_mul_right r hN
+  weight_lower := fun Delta ⟨j0, hj0⟩ => repCode_weight_ge p N r Delta j0 hj0
+
+/-- The identity permutation on `[0, M)`. -/
+def Perm.id (M : Nat) : Perm M :=
+  { fwd := fun j => j, inv := fun i => i, fwd_lt := fun _ h => h, inv_lt := fun _ h => h,
+    inv_fwd := fun _ _ => rfl, fwd_inv := fun _ _ => rfl }
+
+/-- `raaEncode` over `Int` on `Fin`-indexed vectors. -/
+def raaEncodeFin (N r : Nat) (pi1 pi2 : Perm (N * r)) (v : Fin N → Int) (j : Fin (N * r)) : Int :=
+  raaEncode N r pi1 pi2 (fun i => if h : i < N then v ⟨i, h⟩ else 0) j.val
+
+/-- **`raaEncode_identity_perms_not_codeDistance`**: `CodeDistance … 1 4 raaEncode` is not a property of
+    the RAA shape alone. With `N = 8`, `r = 4` and identity permutations, the unit vector `e_7` encodes to a
+    codeword of weight `4 < 32 / 4`, so no `dMin` works. -/
+theorem raaEncode_identity_perms_not_codeDistance (dMin : Nat) :
+    ¬ CodeDistance qStream 8 (8 * 4) dMin 1 4 (raaEncodeFin 8 4 (Perm.id _) (Perm.id _)) := by
+  intro h
+  have hw := h.weight_lower (fun i => if i.val = 7 then 1 else 0) ⟨⟨7, by decide⟩, by decide⟩
+  have hc : hammingWeightMod qStream (raaEncodeFin 8 4 (Perm.id _) (Perm.id _)
+      (fun i => if i.val = 7 then 1 else 0)) = 4 := by decide +kernel
+  have hr := h.dist_ratio
+  omega
+
+/-- The `Rep_32` challenge space at `t = 108` is nonempty, so the instantiations below are not vacuous. -/
+theorem rep32_sparseTotal_pos_108 : 0 < sparseTotal qStream (4 * 32) 108 := by
+  unfold sparseTotal
+  exact Nat.mul_pos (by decide +kernel) (Nat.pow_pos (by decide))
+
+/-- The `Rep_32` challenge space at `t = 100` is nonempty. -/
+theorem rep32_sparseTotal_pos_100 : 0 < sparseTotal qStream (4 * 32) 100 := by
+  unfold sparseTotal
+  exact Nat.mul_pos (by decide +kernel) (Nat.pow_pos (by decide))
+
+/-- **`standard128_qstream_recursive_sound_rep32`**: `Standard128` over `Q_STREAM` with both codes the
+    concrete repetition code `Rep_32` on `4`-symbol rows (`nCode = 128 ≥ t = 108`). No code-distance
+    hypothesis remains. -/
+theorem standard128_qstream_recursive_sound_rep32 {rows K : Nat}
+    (B : DarkPouw.Mat Int rows K) (W : DarkPouw.Mat Int K 4) (Y : DarkPouw.Mat Int rows 4)
+    (i0 : Fin rows) (j0 : Fin 4) (hD : ¬ (qStream : Int) ∣ (B * W) i0 j0 - Y i0 j0)
+    (deltaU : Fin 4 → Int) :
+    ((∃ k0 : Fin 4, ¬ (qStream : Int) ∣ deltaU k0) ∧
+      sparseEllCount qStream (4 * 32) 108 (sparseDotZero qStream (repCode 4 32 deltaU)) 3 * 2 ^ 128 ≤
+        sparseTotal qStream (4 * 32) 108 ^ 3) ∨
+    ((∀ k0 : Fin 4, (qStream : Int) ∣ deltaU k0) ∧
+      sparseEllCount qStream (4 * 32) 108 (mvmdRowAccept qStream (repCode 4 32) B W Y i0) 3 * 2 ^ 128 ≤
+        sparseTotal qStream (4 * 32) 108 ^ 3) :=
+  standard128_qstream_recursive_sound (repCode 4 32) (repCode_codeDistance_quarter qStream 4 32 (by decide))
+    (repCode 4 32) (repCode_codeDistance_quarter qStream 4 32 (by decide)) B W Y i0 j0 hD deltaU
+
+/-- **`everyday80_qstream_recursive_sound_rep32`**: `Everyday80` over `Q_STREAM` at `Rep_32`
+    (`nCode = 128 ≥ t = 100`). -/
+theorem everyday80_qstream_recursive_sound_rep32 {rows K : Nat}
+    (B : DarkPouw.Mat Int rows K) (W : DarkPouw.Mat Int K 4) (Y : DarkPouw.Mat Int rows 4)
+    (i0 : Fin rows) (j0 : Fin 4) (hD : ¬ (qStream : Int) ∣ (B * W) i0 j0 - Y i0 j0)
+    (deltaU : Fin 4 → Int) :
+    ((∃ k0 : Fin 4, ¬ (qStream : Int) ∣ deltaU k0) ∧
+      sparseEllCount qStream (4 * 32) 100 (sparseDotZero qStream (repCode 4 32 deltaU)) 2 * 2 ^ 80 ≤
+        sparseTotal qStream (4 * 32) 100 ^ 2) ∨
+    ((∀ k0 : Fin 4, (qStream : Int) ∣ deltaU k0) ∧
+      sparseEllCount qStream (4 * 32) 100 (mvmdRowAccept qStream (repCode 4 32) B W Y i0) 2 * 2 ^ 80 ≤
+        sparseTotal qStream (4 * 32) 100 ^ 2) :=
+  everyday80_qstream_recursive_sound (repCode 4 32) (repCode_codeDistance_quarter qStream 4 32 (by decide))
+    (repCode 4 32) (repCode_codeDistance_quarter qStream 4 32 (by decide)) B W Y i0 j0 hD deltaU
+
+/-- The `Rep_32` challenge space over `M31` at `t = 75` is nonempty. -/
+theorem rep32_sparseTotal_pos_75_m31 : 0 < sparseTotal m31 (4 * 32) 75 := by
+  unfold sparseTotal
+  exact Nat.mul_pos (by decide +kernel) (Nat.pow_pos (by decide))
+
+/-- **`everyday80_m31_recursive_sound_rep32`**: `Everyday80` over `M31` at `Rep_32` (`nCode = 128 ≥ t = 75`). -/
+theorem everyday80_m31_recursive_sound_rep32 {rows K : Nat}
+    (B : DarkPouw.Mat Int rows K) (W : DarkPouw.Mat Int K 4) (Y : DarkPouw.Mat Int rows 4)
+    (i0 : Fin rows) (j0 : Fin 4) (hD : ¬ (m31 : Int) ∣ (B * W) i0 j0 - Y i0 j0)
+    (deltaU : Fin 4 → Int) :
+    ((∃ k0 : Fin 4, ¬ (m31 : Int) ∣ deltaU k0) ∧
+      sparseEllCount m31 (4 * 32) 75 (sparseDotZero m31 (repCode 4 32 deltaU)) 3 * 2 ^ 80 ≤
+        sparseTotal m31 (4 * 32) 75 ^ 3) ∨
+    ((∀ k0 : Fin 4, (m31 : Int) ∣ deltaU k0) ∧
+      sparseEllCount m31 (4 * 32) 75 (mvmdRowAccept m31 (repCode 4 32) B W Y i0) 3 * 2 ^ 80 ≤
+        sparseTotal m31 (4 * 32) 75 ^ 3) :=
+  everyday80_m31_recursive_sound (repCode 4 32) (repCode_codeDistance_quarter m31 4 32 (by decide))
+    (repCode 4 32) (repCode_codeDistance_quarter m31 4 32 (by decide)) B W Y i0 j0 hD deltaU
+
+/-- **`standard128_m31_recursive_sound_rep32`**: `Standard128` over `M31` at `Rep_32` (`nCode = 128 ≥ t = 75`). -/
+theorem standard128_m31_recursive_sound_rep32 {rows K : Nat}
+    (B : DarkPouw.Mat Int rows K) (W : DarkPouw.Mat Int K 4) (Y : DarkPouw.Mat Int rows 4)
+    (i0 : Fin rows) (j0 : Fin 4) (hD : ¬ (m31 : Int) ∣ (B * W) i0 j0 - Y i0 j0)
+    (deltaU : Fin 4 → Int) :
+    ((∃ k0 : Fin 4, ¬ (m31 : Int) ∣ deltaU k0) ∧
+      sparseEllCount m31 (4 * 32) 75 (sparseDotZero m31 (repCode 4 32 deltaU)) 5 * 2 ^ 128 ≤
+        sparseTotal m31 (4 * 32) 75 ^ 5) ∨
+    ((∀ k0 : Fin 4, (m31 : Int) ∣ deltaU k0) ∧
+      sparseEllCount m31 (4 * 32) 75 (mvmdRowAccept m31 (repCode 4 32) B W Y i0) 5 * 2 ^ 128 ≤
+        sparseTotal m31 (4 * 32) 75 ^ 5) :=
+  standard128_m31_recursive_sound (repCode 4 32) (repCode_codeDistance_quarter m31 4 32 (by decide))
+    (repCode 4 32) (repCode_codeDistance_quarter m31 4 32 (by decide)) B W Y i0 j0 hD deltaU
+
+/-! ## 5. Zero-Secret-State Public Gate (pre-decrypt invariant, stated over `StreamReinsPire.Gate`) -/
 
 /-- **`raa_public_gate_secret_independent`**: a transparent RAA verifier depends strictly on public
     commitments `(Q_aux_root, B, Y, proof)` and never reads any client secret or private sketch state;
@@ -1130,3 +1309,30 @@ end Hfhss.RaaMvmdSound
 #guard_msgs in
 #print axioms Hfhss.RaaMvmdSound.standard128_qstream_recursive_sound
 
+/-- info: 'Hfhss.RaaMvmdSound.repCode_codeDistance_quarter' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.RaaMvmdSound.repCode_codeDistance_quarter
+
+/-- info: 'Hfhss.RaaMvmdSound.raaEncode_identity_perms_not_codeDistance' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.RaaMvmdSound.raaEncode_identity_perms_not_codeDistance
+
+/--
+info: 'Hfhss.RaaMvmdSound.standard128_qstream_recursive_sound_rep32' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms Hfhss.RaaMvmdSound.standard128_qstream_recursive_sound_rep32
+
+/-- info: 'Hfhss.RaaMvmdSound.everyday80_qstream_recursive_sound_rep32' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.RaaMvmdSound.everyday80_qstream_recursive_sound_rep32
+
+/-- info: 'Hfhss.RaaMvmdSound.everyday80_m31_recursive_sound_rep32' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.RaaMvmdSound.everyday80_m31_recursive_sound_rep32
+
+/-- info: 'Hfhss.RaaMvmdSound.standard128_m31_recursive_sound_rep32' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.RaaMvmdSound.standard128_m31_recursive_sound_rep32
