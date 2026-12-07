@@ -301,8 +301,11 @@ fn scenario1_recursive_adt_tree_evaluator_and_untaken_zero_cost() {
     // Prove & verify in Transparent BinPcs (`SPO1`) mode + binary wire codec roundtrip.
     let proof = prog.prove_binpcs(&exec, BinTarget::Qrom128, [0x11; 32]).unwrap();
     assert_eq!(proof.trace_shape.region_lane_vars, vec![Some(3), Some(2), None]);
-    // Untaken region R_2 produces ZERO region proofs!
-    assert_eq!(proof.inner.regions.len(), 2);
+    // Untaken region R_2 produces ZERO region entries, and active regions share ONE ragged outer sumcheck!
+    assert_eq!(proof.inner.regions.num_regions(), 2);
+    let expected_w_max = (6 + prog.regions[0].system.transparent_row_vars() + 3)
+        .max(6 + prog.regions[1].system.transparent_row_vars() + 2);
+    assert_eq!(proof.inner.regions.outer.len(), expected_w_max);
 
     let wire = proof.to_bytes();
     assert_eq!(&wire[..4], &SEM_BINPCS_PROOF_MAGIC);
@@ -719,4 +722,209 @@ fn trap_outcome_triggers_atomic_state_revert_across_binpcs_and_akita() {
     assert_eq!(exec_ok.statement.settled_root, [42, 0, 0, 0]);
     let p_ok = prog.prove(&exec_ok, SemOpeningMode::Akita, [0x63; 32]).unwrap();
     prog.verify(&exec_ok.statement, SemOpeningMode::Akita, &p_ok).unwrap();
+}
+
+#[test]
+fn scenario6_skewed_multi_region_ragged_sumcheck_benchmark_and_falsifiers() {
+    use std::time::Instant;
+
+    use dsig_binfield::BinTranscript;
+    use dsig_field::rng::XofRng;
+    use dsig_spine::spine::Bits;
+    use dsig_spine::{CoProver, CoVerifier, RaggedRegionSpec, RaggedSimdWordAndCo, SimdWordAndCo};
+
+    // Build a 6-region book with wildly skewed activation counts `[1, 4, 16, 64, 256, 0]`:
+    // * `R_0`..`R_3`: 4-way fan-out tiers (`lane_vars = 0, 2, 4, 6` => `1, 4, 16, 64` activations)
+    // * `R_4`: hot inner mixing kernel (`lane_vars = 8` => `256` activations)
+    // * `R_5`: untaken fallback (`0` activations => `None`, 0 segment bits)
+    let make_tier = |id: u64, name: &str, child_id: u64| {
+        let mut b = RegionBuilder::new(id, name, 1);
+        let one = b.const_u64(1);
+        let cid = b.const_u64(child_id);
+        let x = b.arg0();
+        let y = b.arg1();
+        let mut acc = b.const_u64(0x9E37_79B9_7F4A_7C15u64.wrapping_mul(id + 1));
+        for arm in 0..4u64 {
+            let sub_x = b.add64_const(x, arm.wrapping_mul(0x1000_0003).wrapping_add(1));
+            let sub_y = b.rotr64(y, ((arm as u8) * 7 + 3) & 63);
+            let (child_ret, _) = b.call(one, cid, sub_x, sub_y);
+            let mixed = b.add64(acc, child_ret);
+            acc = b.rotr64(mixed, ((arm as u8) * 11 + 5) & 63);
+        }
+        b.finish(acc).unwrap()
+    };
+
+    let reg0 = make_tier(0, "tier0_entry", 1);
+    let reg1 = make_tier(1, "tier1_fanout", 2);
+    let reg2 = make_tier(2, "tier2_fanout", 3);
+    let reg3 = make_tier(3, "tier3_fanout", 4);
+
+    let mut r4 = RegionBuilder::new(4, "hot_inner_kernel", 1);
+    let mut s = r4.add64(r4.arg0(), r4.arg1());
+    for step in 0..6u8 {
+        let rot = r4.rotr64(s, step * 9 + 7);
+        let masked = r4.and(s, rot);
+        let shifted = r4.shl(masked, (step & 3) + 1);
+        let added = r4.add64_const(shifted, 0x517C_C1B7_2722_0A95u64.wrapping_mul(step as u64 + 1));
+        s = r4.xor(s, added);
+    }
+    let reg4 = r4.finish(s).unwrap();
+
+    let mut r5 = RegionBuilder::new(5, "untaken_fallback", 1);
+    let dead_c = r5.const_u64(0xDEAD_C0DE);
+    let out5 = r5.xor(r5.arg0(), dead_c);
+    let reg5 = r5.finish(out5).unwrap();
+
+    let prog = SemVmProgram::new(
+        "skewed_multi_region_book",
+        vec![reg0, reg1, reg2, reg3, reg4, reg5],
+        HashSpongeKind::Keccak256,
+        StateRootMode::RetWord,
+    )
+    .unwrap();
+
+    let pre_root = [0x1010, 0x2020, 0x3030, 0x4040];
+    let exec = prog
+        .execute(0, 0x1234_5678_9ABC_DEF0, 0x0FED_CBA9_8765_4321, 500, pre_root, vec![])
+        .unwrap();
+    assert_eq!(exec.statement.outcome, SemOutcome::Ok);
+    assert_eq!(exec.activation_counts, vec![1, 4, 16, 64, 256, 0]);
+
+    // End-to-end `BinPcs` & `Akita` roundtrip on the skewed 5-active-region execution!
+    let binpcs_proof = prog.prove_binpcs(&exec, BinTarget::Qrom128, [0x71; 32]).unwrap();
+    assert_eq!(
+        binpcs_proof.trace_shape.region_lane_vars,
+        vec![Some(0), Some(2), Some(4), Some(6), Some(8), None]
+    );
+    assert_eq!(binpcs_proof.inner.regions.num_regions(), 5);
+    let binpcs_wire = binpcs_proof.to_bytes();
+    let binpcs_dec = SemVmBinPcsProof::from_bytes(&binpcs_wire).unwrap();
+    assert_eq!(binpcs_dec, binpcs_proof);
+    prog.verify_binpcs(&exec.statement, BinTarget::Qrom128, &binpcs_dec).unwrap();
+
+    let akita_proof = prog.prove_akita(&exec, [0x72; 32]).unwrap();
+    let akita_params = prog.akita_params(&akita_proof.trace_shape).unwrap();
+    let akita_wire = akita_proof.to_bytes(&akita_params);
+    let akita_dec = SemVmAkitaProof::from_bytes(&prog, &akita_wire).unwrap();
+    assert_eq!(akita_dec, akita_proof);
+    prog.verify_akita(&exec.statement, &akita_dec).unwrap();
+
+    // Direct side-by-side coprocessor benchmark: 1 `RaggedSimdWordAndCo` vs 5 separate `SimdWordAndCo`s!
+    let plain_tbl = prog.assemble_plain_table(&exec, false).unwrap();
+    let bits = Bits { layout: &plain_tbl.layout, words: &plain_tbl.words };
+    let active_specs: Vec<RaggedRegionSpec<'_>> = (0..5usize)
+        .map(|k| {
+            let lv = plain_tbl.shape.region_lane_vars[k].unwrap();
+            let seg = plain_tbl.layout.id(&format!("r{k}")).unwrap();
+            RaggedRegionSpec::new(seg, lv, &prog.regions[k].system)
+        })
+        .collect();
+    let ragged_co = RaggedSimdWordAndCo::new(&plain_tbl.layout, &active_specs).unwrap();
+    let separate_cos: Vec<SimdWordAndCo<'_>> = (0..5usize)
+        .map(|k| {
+            let lv = plain_tbl.shape.region_lane_vars[k].unwrap();
+            SimdWordAndCo::new(&plain_tbl.layout, &format!("r{k}"), &prog.regions[k].system, lv).unwrap()
+        })
+        .collect();
+
+    let sum_outer_vars: usize = active_specs.iter().map(RaggedRegionSpec::outer_vars).sum();
+    let max_outer_vars = ragged_co.max_outer_vars();
+    assert_eq!(binpcs_proof.inner.regions.outer.len(), max_outer_vars);
+    assert!(max_outer_vars < sum_outer_vars);
+
+    // Warmup + timed runs (8 iterations each) on the identical committed table, separating prove & verify!
+    let iters = 8usize;
+    let mut sep_bytes = 0usize;
+    let mut sep_prove_ns = 0u128;
+    let mut sep_verify_ns = 0u128;
+    for iter in 0..=iters {
+        let mut rng = XofRng::from_seed([iter as u8; 32]);
+        let mut tp = BinTranscript::new(b"bench-separate-simd");
+        let t0 = Instant::now();
+        let mut proofs = Vec::with_capacity(separate_cos.len());
+        for co in &separate_cos {
+            let (p, _) = co.prove(&bits, &mut rng, &mut tp).unwrap();
+            proofs.push(p);
+        }
+        let dp = t0.elapsed().as_nanos();
+        if iter == 0 {
+            sep_bytes = 4 + proofs.iter().map(|p| 4 + p.to_bytes().len()).sum::<usize>();
+        }
+        let mut tv = BinTranscript::new(b"bench-separate-simd");
+        let t1 = Instant::now();
+        for (co, p) in separate_cos.iter().zip(&proofs) {
+            co.verify(&plain_tbl.layout, p, &mut tv).unwrap();
+        }
+        let dv = t1.elapsed().as_nanos();
+        if iter > 0 {
+            sep_prove_ns += dp;
+            sep_verify_ns += dv;
+        }
+    }
+
+    let mut rag_bytes = 0usize;
+    let mut rag_prove_ns = 0u128;
+    let mut rag_verify_ns = 0u128;
+    for iter in 0..=iters {
+        let mut rng = XofRng::from_seed([iter as u8; 32]);
+        let mut tp = BinTranscript::new(b"bench-ragged-simd");
+        let t0 = Instant::now();
+        let (p, _) = ragged_co.prove(&bits, &mut rng, &mut tp).unwrap();
+        let dp = t0.elapsed().as_nanos();
+        if iter == 0 {
+            rag_bytes = 4 + p.to_bytes().len();
+        }
+        let mut tv = BinTranscript::new(b"bench-ragged-simd");
+        let t1 = Instant::now();
+        ragged_co.verify(&plain_tbl.layout, &p, &mut tv).unwrap();
+        let dv = t1.elapsed().as_nanos();
+        if iter > 0 {
+            rag_prove_ns += dp;
+            rag_verify_ns += dv;
+        }
+    }
+    let sep_prove_ms = (sep_prove_ns as f64) / (iters as f64 * 1e6);
+    let sep_verify_ms = (sep_verify_ns as f64) / (iters as f64 * 1e6);
+    let rag_prove_ms = (rag_prove_ns as f64) / (iters as f64 * 1e6);
+    let rag_verify_ms = (rag_verify_ns as f64) / (iters as f64 * 1e6);
+
+    eprintln!(
+        "Skewed 5-region SemVmProgram [1, 4, 16, 64, 256]: RaggedSimdWordAndCo outer_rounds={} ({} B) vs 5x SimdWordAndCo outer_rounds={} ({} B) => saved {} B ({:.2}x smaller region proof); prove {:.2} ms vs {:.2} ms ({:.2}x faster), verify {:.3} ms vs {:.3} ms ({:.2}x faster); full BinPcs wire = {} B, full Akita wire = {} B",
+        max_outer_vars,
+        rag_bytes,
+        sum_outer_vars,
+        sep_bytes,
+        sep_bytes - rag_bytes,
+        sep_bytes as f64 / rag_bytes as f64,
+        rag_prove_ms,
+        sep_prove_ms,
+        sep_prove_ms / rag_prove_ms,
+        rag_verify_ms,
+        sep_verify_ms,
+        sep_verify_ms / rag_verify_ms,
+        binpcs_wire.len(),
+        akita_wire.len(),
+    );
+    assert!(
+        rag_bytes < sep_bytes,
+        "ragged proof ({rag_bytes} B) must be strictly smaller than 5 separate proofs ({sep_bytes} B)"
+    );
+
+    // Per-region 1-bit witness tamper falsifiers across single-lane R_0, mid-tier R_2, and hot R_4!
+    for (reg_idx, lane) in [(0usize, 0usize), (2usize, 13usize), (4usize, 255usize)] {
+        let mut bad_tbl = prog.assemble_plain_table(&exec, false).unwrap();
+        bad_tbl.flip_region_word_bit(&prog.regions[reg_idx], lane, prog.regions[reg_idx].ret0_word, 9);
+        let res = prog.prove_plain_table_binpcs(
+            &exec.statement,
+            bad_tbl,
+            BinTarget::Classical128,
+            [0x73 + reg_idx as u8; 32],
+        );
+        if let Ok(bp) = res {
+            assert!(
+                prog.verify_binpcs(&exec.statement, BinTarget::Classical128, &bp).is_err(),
+                "1-bit tamper in skewed region R_{reg_idx} (lane {lane}) MUST be rejected"
+            );
+        }
+    }
 }

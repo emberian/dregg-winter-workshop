@@ -10,8 +10,9 @@
 //! * [`layout`]: segments, and lifting a claim on a segment to a claim on the table.
 //! * [`spine`]: [`SpineProver`] / [`SpineVerifier`], the traits [`CoProver`] / [`CoVerifier`].
 //! * [`wiring`]: public copy and constant constraints between table positions.
-//! * [`word_ops`]: contiguous CSR [`WordSystem`] (`WPRG` binary codec), transparent [`WordAndCo`]
-//!   and rank-1 lane-collapsed [`SimdWordAndCo`], and hiding `WordAndZkCo`.
+//! * [`word_ops`]: contiguous CSR [`WordSystem`] (`WPRG` binary codec), transparent [`WordAndCo`],
+//!   rank-1 lane-collapsed [`SimdWordAndCo`], ragged multi-region [`RaggedSimdWordAndCo`], and
+//!   hiding `WordAndZkCo`.
 //! * [`intmul`]: 130x130->260 (and 64x64->128) Frobenius integer multiplication ([`IntMulCo`] and
 //!   `IntMulZkCo`).
 //! * [`shout`]: public-table read-only lookups ([`ShoutCo`] and `ShoutZkCo`).
@@ -36,6 +37,7 @@
 
 #![deny(warnings)]
 
+pub mod binext_mul;
 pub mod channel;
 pub mod circuit;
 pub mod ext5;
@@ -51,6 +53,11 @@ pub mod wiring;
 pub mod word_ops;
 pub mod zk;
 
+pub use binext_mul::{
+    BinExtLin, BinExtMulCo, BinExtMulError, BinExtMulProof, BinExtMulZkCo, BinExtMulZkProof,
+    BinExtSystem, PackedBinExtTerm, SLOT_BIT_VARS, SLOT_WORD_STRIDE, SimdBinExtMulCo,
+    SimdBinExtMulProof, apply_frob, tilde_beta_frob,
+};
 pub use channel::{ChannelCo, ChannelError, ChannelPort, ChannelProof, ChannelZkCo, ChannelZkProof};
 pub use intmul::{IntMulCo, IntMulProof, mul_u64_to_u128};
 pub use keccak::{KeccakCo, KeccakSponge1BlockCo, SpongeError, SpongeProof};
@@ -58,8 +65,11 @@ pub use layout::{Layout, LayoutError, SegId, Segment};
 pub use self_shout::{SelfShoutCo, SelfShoutError, SelfShoutProof, SelfShoutZkCo, SelfShoutZkProof};
 pub use shout::{ShoutCo, ShoutProof};
 pub use spine::{Bits, Claim, CoProver, CoVerifier, SpineError, SpineOpening, SpineProver, SpineVerifier};
-pub use wiring::{Wiring, WiringError, WiringProof};
-pub use word_ops::{PackedWordTerm, SimdWordAndCo, SimdWordAndProof, WordAndCo, WordAndProof, WordSystem};
+pub use wiring::{Wiring, WiringError, WiringProof, WordWiring, WordWiringProof};
+pub use word_ops::{
+    PackedWordTerm, RaggedRegionSpec, RaggedSimdWordAndCo, RaggedSimdWordAndProof, SimdWordAndCo,
+    SimdWordAndProof, WordAndCo, WordAndProof, WordSystem,
+};
 pub use zk::{
     Blinding, ZkBits, ZkClaim, ZkCoProver, ZkCoVerifier, ZkOpening, ZkProved, ZkSpineError, ZkSpineProver,
     ZkSpineVerifier,

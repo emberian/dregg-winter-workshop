@@ -9,9 +9,12 @@
 //! * **Untaken regions cost zero (`n_k == 0`):** any region executed `0` times in a trace
 //!   allocates zero segment bits and zero prover/verifier work.
 //! * **Active regions (`n_k > 0`):** all `n_k` activations of region `R_k` (padded to
-//!   `2^lane_vars` with `en = 0` inactive lanes) are packed into one [`SimdWordAndCo`] segment
-//!   (evaluated in 1 pass via [`CompiledWordWitness::eval_batch`]), so the verifier checks each
-//!   static region once in `O(|R_k| + log n_k)` independent of recursion depth or loop trip count.
+//!   `2^lane_vars` with `en = 0` inactive lanes) are evaluated in 1 pass via
+//!   [`CompiledWordWitness::eval_batch`], and in transparent / Akita modes all active regions
+//!   are proved together by a **single** [`RaggedSimdWordAndCo`] (`max_k w_k` outer sumcheck
+//!   rounds across heterogeneous region widths in `O(sum_k 2^{w_k})` work, zero padding to `2^W`),
+//!   followed by rank-1 collapsed inner sumchecks so the verifier checks each active static region
+//!   once in `O(|R_k| + log n_k)` independent of recursion depth or loop trip count.
 //! * **Call/return balance (`ChannelCo` / `ChannelZkCo`):** every region has fuel cost `cost >= 1`
 //!   and enforces `c_fuel_out <= c_fuel_in` on enabled child calls, giving a strict well-founded
 //!   descent on `fuel_in in N` across the char-2 UFD multiplicative multiset channel (preventing
@@ -43,8 +46,9 @@ use dsig_spine::self_shout::{SelfShoutCo, SelfShoutProof, SelfShoutZkCo, SelfSho
 use dsig_spine::shout::ShoutDigitBase;
 use dsig_spine::wiring::{Wiring, WiringProof, WiringZk, WiringZkProof};
 use dsig_spine::word_ops::{
-    BitAndEntry, ShiftOp, SimdWordAndCo, SimdWordAndProof, WordAndCo, WordAndProof, WordAndZkCo,
-    WordAndZkProof, WordLin, WordSystem,
+    BitAndEntry, RaggedRegionSpec, RaggedSimdWordAndCo, RaggedSimdWordAndProof, ShiftOp,
+    SimdWordAndCo, SimdWordAndProof, WordAndCo, WordAndProof, WordAndZkCo, WordAndZkProof,
+    WordLin, WordSystem,
 };
 use dsig_spine::zk::{ZkCoProver, ZkOpening, ZkSpineProver, ZkSpineVerifier};
 use dsig_spine::{Layout, SegId, SpineOpening, SpineProver, SpineVerifier};
@@ -1941,6 +1945,9 @@ impl SemTraceShape {
                 return None;
             }
         }
+        if region_lane_vars.iter().all(Option::is_none) {
+            return None;
+        }
         let (&has_arena, rem) = rest.split_first()?;
         rest = rem;
         let arena = match has_arena {
@@ -2530,6 +2537,9 @@ impl SemVmProgram {
         if shape.region_lane_vars.len() != self.regions.len() {
             return Err(SemVmError::InvalidStatement("trace_shape region count mismatch".into()));
         }
+        if shape.region_lane_vars.iter().all(Option::is_none) {
+            return Err(SemVmError::InvalidStatement("at least one region must be active".into()));
+        }
         let total_muls: usize = self
             .regions
             .iter()
@@ -2605,6 +2615,24 @@ impl SemVmProgram {
         }
         let refs: Vec<(&str, usize)> = specs.iter().map(|(n, v)| (n.as_str(), *v)).collect();
         Layout::new(&refs).map_err(|e| SemVmError::Layout(format!("{e:?}")))
+    }
+
+    fn build_ragged_regions_co<'a>(
+        &'a self,
+        layout: &Layout,
+        shape: &SemTraceShape,
+    ) -> Result<RaggedSimdWordAndCo<'a>, SemVmError> {
+        let mut specs = Vec::new();
+        for (k, opt_lv) in shape.region_lane_vars.iter().enumerate() {
+            if let Some(lv) = *opt_lv {
+                let seg = layout
+                    .id(&format!("r{k}"))
+                    .ok_or_else(|| SemVmError::Layout(format!("missing r{k} seg")))?;
+                specs.push(RaggedRegionSpec::new(seg, lv, &self.regions[k].system));
+            }
+        }
+        RaggedSimdWordAndCo::new(layout, &specs)
+            .map_err(|e| SemVmError::Layout(format!("ragged regions: {e:?}")))
     }
 
     fn build_zk_systems_and_layout(&self, shape: &SemTraceShape) -> Result<ZkPlan, SemVmError> {
@@ -3141,15 +3169,10 @@ impl SemVmProgram {
             .map_err(|e| SemVmError::Prove(format!("commit: {e:?}")))?;
 
         let entry_proof = sp.run(&entry_co, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("entry: {e:?}")))?;
-        let mut region_proofs = Vec::new();
-        for (k, opt_lv) in shape.region_lane_vars.iter().enumerate() {
-            if let Some(lv) = *opt_lv {
-                let rco = SimdWordAndCo::new(&layout, &format!("r{k}"), &self.regions[k].system, lv)
-                    .map_err(|e| SemVmError::Prove(format!("r{k}: {e:?}")))?;
-                let rp = sp.run(&rco, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("r{k}: {e:?}")))?;
-                region_proofs.push(rp);
-            }
-        }
+        let regions_co = self.build_ragged_regions_co(&layout, &shape)?;
+        let regions_proof = sp
+            .run(&regions_co, &mut rng, &mut t)
+            .map_err(|e| SemVmError::Prove(format!("regions: {e:?}")))?;
         let (arena_proof, arena_port_proof) = if let Some(a) = shape.arena {
             let shout = SelfShoutCo::new(&layout, "arena", "arena_q", a.log_k, a.log_n, 6, ShoutDigitBase::Base4)
                 .map_err(|e| SemVmError::Prove(format!("shout: {e:?}")))?;
@@ -3205,7 +3228,7 @@ impl SemVmProgram {
             opening,
             inner: SemTransparentInner {
                 entry: entry_proof,
-                regions: region_proofs,
+                regions: regions_proof,
                 arena: arena_proof,
                 arena_port: arena_port_proof,
                 keccak: keccak_proof,
@@ -3256,7 +3279,7 @@ impl SemVmProgram {
         let wiring = self.build_plain_wiring(&layout, &entry, stmt, shape)?;
 
         let active_regions = shape.region_lane_vars.iter().filter(|x| x.is_some()).count();
-        if proof.inner.regions.len() != active_regions
+        if proof.inner.regions.num_regions() != active_regions
             || proof.inner.arena.is_some() != shape.arena.is_some()
             || proof.inner.arena_port.is_some() != shape.arena.is_some()
             || proof.inner.keccak.is_some() != shape.hash_log_instances.is_some()
@@ -3280,18 +3303,11 @@ impl SemVmProgram {
             coprocessor: "entry".into(),
             reason: format!("{e:?}"),
         })?;
-        let mut r_idx = 0usize;
-        for (k, opt_lv) in shape.region_lane_vars.iter().enumerate() {
-            if let Some(lv) = *opt_lv {
-                let rco = SimdWordAndCo::new(&layout, &format!("r{k}"), &self.regions[k].system, lv)
-                    .map_err(|e| SemVmError::Layout(format!("r{k}: {e:?}")))?;
-                sv.run(&rco, &proof.inner.regions[r_idx], &mut t).map_err(|e| SemVmError::Rejected {
-                    coprocessor: format!("r{k}"),
-                    reason: format!("{e:?}"),
-                })?;
-                r_idx += 1;
-            }
-        }
+        let regions_co = self.build_ragged_regions_co(&layout, shape)?;
+        sv.run(&regions_co, &proof.inner.regions, &mut t).map_err(|e| SemVmError::Rejected {
+            coprocessor: "regions".into(),
+            reason: format!("{e:?}"),
+        })?;
         if let Some(a) = shape.arena {
             let shout = SelfShoutCo::new(&layout, "arena", "arena_q", a.log_k, a.log_n, 6, ShoutDigitBase::Base4)
                 .map_err(|e| SemVmError::Layout(format!("shout: {e:?}")))?;
@@ -3395,15 +3411,10 @@ impl SemVmProgram {
             .map_err(|e| SemVmError::Prove(format!("akita commit: {e:?}")))?;
 
         let entry_proof = sp.run(&entry_co, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("entry: {e:?}")))?;
-        let mut region_proofs = Vec::new();
-        for (k, opt_lv) in shape.region_lane_vars.iter().enumerate() {
-            if let Some(lv) = *opt_lv {
-                let rco = SimdWordAndCo::new(&layout, &format!("r{k}"), &self.regions[k].system, lv)
-                    .map_err(|e| SemVmError::Prove(format!("r{k}: {e:?}")))?;
-                let rp = sp.run(&rco, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("r{k}: {e:?}")))?;
-                region_proofs.push(rp);
-            }
-        }
+        let regions_co = self.build_ragged_regions_co(&layout, &shape)?;
+        let regions_proof = sp
+            .run(&regions_co, &mut rng, &mut t)
+            .map_err(|e| SemVmError::Prove(format!("regions: {e:?}")))?;
         let (arena_proof, arena_port_proof) = if let Some(a) = shape.arena {
             let shout = SelfShoutCo::new(&layout, "arena", "arena_q", a.log_k, a.log_n, 6, ShoutDigitBase::Base4)
                 .map_err(|e| SemVmError::Prove(format!("shout: {e:?}")))?;
@@ -3459,7 +3470,7 @@ impl SemVmProgram {
             opening,
             inner: SemTransparentInner {
                 entry: entry_proof,
-                regions: region_proofs,
+                regions: regions_proof,
                 arena: arena_proof,
                 arena_port: arena_port_proof,
                 keccak: keccak_proof,
@@ -3510,7 +3521,7 @@ impl SemVmProgram {
         let wiring = self.build_plain_wiring(&layout, &entry, stmt, shape)?;
 
         let active_regions = shape.region_lane_vars.iter().filter(|x| x.is_some()).count();
-        if proof.inner.regions.len() != active_regions
+        if proof.inner.regions.num_regions() != active_regions
             || proof.inner.arena.is_some() != shape.arena.is_some()
             || proof.inner.arena_port.is_some() != shape.arena.is_some()
             || proof.inner.keccak.is_some() != shape.hash_log_instances.is_some()
@@ -3534,18 +3545,11 @@ impl SemVmProgram {
             coprocessor: "entry".into(),
             reason: format!("{e:?}"),
         })?;
-        let mut r_idx = 0usize;
-        for (k, opt_lv) in shape.region_lane_vars.iter().enumerate() {
-            if let Some(lv) = *opt_lv {
-                let rco = SimdWordAndCo::new(&layout, &format!("r{k}"), &self.regions[k].system, lv)
-                    .map_err(|e| SemVmError::Layout(format!("r{k}: {e:?}")))?;
-                sv.run(&rco, &proof.inner.regions[r_idx], &mut t).map_err(|e| SemVmError::Rejected {
-                    coprocessor: format!("r{k}"),
-                    reason: format!("{e:?}"),
-                })?;
-                r_idx += 1;
-            }
-        }
+        let regions_co = self.build_ragged_regions_co(&layout, shape)?;
+        sv.run(&regions_co, &proof.inner.regions, &mut t).map_err(|e| SemVmError::Rejected {
+            coprocessor: "regions".into(),
+            reason: format!("{e:?}"),
+        })?;
         if let Some(a) = shape.arena {
             let shout = SelfShoutCo::new(&layout, "arena", "arena_q", a.log_k, a.log_n, 6, ShoutDigitBase::Base4)
                 .map_err(|e| SemVmError::Layout(format!("shout: {e:?}")))?;
@@ -4162,7 +4166,7 @@ pub enum SemOpeningMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SemTransparentInner {
     pub entry: WordAndProof,
-    pub regions: Vec<SimdWordAndProof>,
+    pub regions: RaggedSimdWordAndProof,
     pub arena: Option<SelfShoutProof>,
     pub arena_port: Option<SimdWordAndProof>,
     pub keccak: Option<SpongeProof>,
@@ -4218,11 +4222,7 @@ fn decode_opt<T>(opt: Option<&[u8]>, f: fn(&[u8]) -> Option<T>) -> Option<Option
 impl SemTransparentInner {
     fn write_to(&self, out: &mut Vec<u8>) {
         write_blob(out, &self.entry.to_bytes());
-        let n_reg = u32::try_from(self.regions.len()).expect("region proof count fits u32");
-        out.extend_from_slice(&n_reg.to_le_bytes());
-        for rp in &self.regions {
-            write_blob(out, &rp.to_bytes());
-        }
+        write_blob(out, &self.regions.to_bytes());
         write_opt_blob(out, self.arena.as_ref().map(SelfShoutProof::to_bytes));
         write_opt_blob(out, self.arena_port.as_ref().map(SimdWordAndProof::to_bytes));
         write_opt_blob(out, self.keccak.as_ref().map(SpongeProof::to_bytes));
@@ -4237,18 +4237,9 @@ impl SemTransparentInner {
     fn read_from<'a>(bytes: &'a [u8]) -> Option<(Self, &'a [u8])> {
         let (eb, mut rest) = read_blob(bytes)?;
         let entry = WordAndProof::from_bytes(eb)?;
-        let (n_b, rem) = rest.split_at_checked(4)?;
+        let (rb, rem) = read_blob(rest)?;
         rest = rem;
-        let n_reg = u32::from_le_bytes(n_b.try_into().ok()?) as usize;
-        if n_reg.checked_mul(4).is_none_or(|need| need > rest.len()) {
-            return None;
-        }
-        let mut regions = Vec::with_capacity(n_reg);
-        for _ in 0..n_reg {
-            let (rb, rem2) = read_blob(rest)?;
-            rest = rem2;
-            regions.push(SimdWordAndProof::from_bytes(rb)?);
-        }
+        let regions = RaggedSimdWordAndProof::from_bytes(rb)?;
         let (ab, rem) = read_opt_blob(rest)?;
         rest = rem;
         let arena = decode_opt(ab, SelfShoutProof::from_bytes)?;
