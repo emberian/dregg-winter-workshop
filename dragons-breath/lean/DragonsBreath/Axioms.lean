@@ -46,3 +46,8 @@ import DragonsBreath.PositiveCryptanalysis
 #print axioms DragonsBreath.PositiveCryptanalysis.matrix_hom_injective_of_ne_zero
 #print axioms DragonsBreath.PositiveCryptanalysis.matrix_hom_injective
 #print axioms DragonsBreath.PositiveCryptanalysis.nested_security
+#print axioms DragonsBreath.PositiveCryptanalysis.cohort_intersection_expectation
+#print axioms DragonsBreath.PositiveCryptanalysis.sticky_vs_random_cohort_separation
+#print axioms DragonsBreath.PositiveCryptanalysis.deployed_b128_cohort_separation
+#print axioms DragonsBreath.PositiveCryptanalysis.postcommit_freivalds_exact_cheat_rate
+#print axioms DragonsBreath.PositiveCryptanalysis.coded_kn_relay_disjoint_recovery

@@ -16,9 +16,11 @@ Formalizes:
    (`distinctA_blocks_rotation_cancellation`)** showing fresh per-query `A_p ≠ A_0` retains the
    secret-dependent LWE mask `(A_0 - A_p) · X^p s`.
 3. **Negative Floor 2 (`unaligned_modulus_flips_wrapped_decrypt`)** vs
-   **Positive Theorem (`delta_aligned_rQ_eq_one_exact_split_decrypt` + `three_share_sum_wrap_count_le_two`)**:
-   proving exact wrap-around rounding invariance for `Q_STREAM` and deriving the `k ∈ {0, 1, 2}`
-   wrap bound directly from 3-party shares in `[0, Q_STREAM)`!
+   **Positive Theorem (`delta_aligned_rQ_eq_one_exact_split_decrypt` + `m_share_lagrange_wrap_le_one_exact_decrypt`)**:
+   proving exact wrap-around rounding invariance for `Q_STREAM` and deriving the `k ∈ {0, 1}`
+   modular wrap bound directly from an arbitrary `m`-party Shamir Lagrange / additive combination
+   `u = (∑_{i=0}^{m-1} λ_i u_i) mod Q_STREAM ∈ [0, Q_STREAM)` under bounded RLWE noise `|e| < Δ / 2 - 1`
+   with **zero** wrap-count hypotheses!
 -/
 
 namespace Spec.StreamReinsPire
@@ -1118,46 +1120,156 @@ theorem delta_aligned_wrap_vanishes_mod_ring
   have hquot := (q_stream_int_quot_dvd_ring d r hdr).symm
   rw [hquot, ← Int.mul_assoc, Int.add_mul_emod_self_right]
 
-/-- **End-to-End 3-Party Share Wrap Bound (`three_share_sum_wrap_count_le_two`):**
-    Rather than assuming wrap count `k` as an unverified hypothesis, any three canonical partial
-    decryption shares `b₀, b₁, b₂ ∈ [0, Q_STREAM)` reconstructing `u = Δ · m + e ∈ [0, Q_STREAM)`
-    modulo `Q_STREAM` satisfy `b₀ + b₁ + b₂ = Δ · m + e + k · Q_STREAM` with **proved `0 ≤ k ≤ 2`**,
-    yielding exact decryption `(roundDiv Δ (b₀ + b₁ + b₂)) % 2^r = m % 2^r` whenever
-    `-Δ / 2 ≤ e` and `e + 2 < Δ / 2`! -/
-theorem three_share_sum_wrap_count_le_two
-    (d r : Fin 29) (hd : 3 ≤ d.val) (hdr : d.val + r.val ≤ 28)
-    (b₀ b₁ b₂ m e : Int)
-    (hb0 : 0 ≤ b₀ ∧ b₀ < Int.ofNat Q_STREAM)
-    (hb1 : 0 ≤ b₁ ∧ b₁ < Int.ofNat Q_STREAM)
-    (hb2 : 0 ≤ b₂ ∧ b₂ < Int.ofNat Q_STREAM)
-    (hu_range : 0 ≤ ((2 : Int) ^ d.val) * m + e ∧ ((2 : Int) ^ d.val) * m + e < Int.ofNat Q_STREAM)
-    (hmod : (b₀ + b₁ + b₂) % Int.ofNat Q_STREAM = ((2 : Int) ^ d.val) * m + e)
-    (he_lo : -(((2 : Int) ^ d.val) / 2) ≤ e)
-    (he_hi : e + 2 < ((2 : Int) ^ d.val) / 2) :
+/-- Finite integer sum `∑_{i=0}^{m-1} f(i)` for arbitrary `m`-party Lagrange / additive combinations. -/
+def intSum : Nat → (Nat → Int) → Int
+  | 0, _ => 0
+  | k + 1, f => intSum k f + f k
+
+/-- Arbitrary `m`-party Shamir Lagrange / additive modular combination
+    `u = (∑_{i=0}^{m-1} λ_i · u_i) mod Q_STREAM ∈ [0, Q_STREAM)`,
+    matching `enclave_quorum.rs::interpolate_at_zero` (`dot_column(lambda, ys)`). -/
+def lagrangeModCombine (m : Nat) (lam u_share : Fin m → Int) : Int :=
+  (intSum m (fun i => if hi : i < m then lam ⟨i, hi⟩ * u_share ⟨i, hi⟩ else 0)) % Int.ofNat Q_STREAM
+
+/-- Canonical modular decryption phase `(b_star - u) mod Q_STREAM ∈ [0, Q_STREAM)`,
+    matching `sub_q(b_star, u)` in `stream_reinspire.rs` / `enclave_quorum.rs`. -/
+def streamPhaseModQ (b_star u : Int) : Int :=
+  (b_star - u) % Int.ofNat Q_STREAM
+
+private theorem q_stream_int_scale_ring_bounds :
+    ∀ d r : Fin 29, 1 ≤ d.val → d.val + r.val ≤ 28 →
+      (2 : Int) ≤ (2 : Int) ^ d.val ∧
+      (1 : Int) ≤ (2 : Int) ^ r.val ∧
+      ((2 : Int) ^ d.val) * ((2 : Int) ^ r.val) ≤ (2 : Int) ^ 28 ∧
+      (2 : Int) ^ 28 < Int.ofNat Q_STREAM := by
+  decide
+
+/-- **End-to-End `m`-Party Shamir/Additive Modular Wrap & Exact Split-Decrypt Theorem
+    (`m_share_lagrange_wrap_le_one_exact_decrypt`):**
+    For **any** party count `numParties : Nat`, **any** Lagrange/additive weights `lam : Fin numParties → Int`,
+    and **any** shard unmask replies `u_share : Fin numParties → Int`, reducing
+    `u = (∑_{i=0}^{numParties-1} λ_i · u_i) mod Q_STREAM ∈ [0, Q_STREAM)` before computing
+    `phase = (b_star - u) mod Q_STREAM ∈ [0, Q_STREAM)` guarantees:
+    1. `0 ≤ u < Q_STREAM` and `0 ≤ phase < Q_STREAM`,
+    2. **At most `1` modular wrap (`k = 0 ∨ k = 1`)** — derived unconditionally from canonical
+       plaintext `m_pt ∈ [0, 2^r)` (`d + r ≤ 28`) and bounded RLWE noise `|e| < Δ / 2 - 1`
+       with **zero** wrap-count hypothesis `k` in the theorem signature!
+    3. Exact `Δ`-aligned split decryption `(roundDiv Δ phase) % 2^r = m_pt` (and `= m_pt % 2^r`)! -/
+theorem m_share_lagrange_wrap_le_one_exact_decrypt
+    (d r : Fin 29) (hd : 1 ≤ d.val) (hdr : d.val + r.val ≤ 28)
+    (numParties : Nat) (lam u_share : Fin numParties → Int)
+    (b_star m_pt e : Int)
+    (hm_pt : 0 ≤ m_pt ∧ m_pt < (2 : Int) ^ r.val)
+    (hcipher :
+      b_star % Int.ofNat Q_STREAM =
+        (intSum numParties (fun i => if hi : i < numParties then lam ⟨i, hi⟩ * u_share ⟨i, hi⟩ else 0) +
+         ((2 : Int) ^ d.val) * m_pt + e) % Int.ofNat Q_STREAM)
+    (he_abs : Int.ofNat e.natAbs < ((2 : Int) ^ d.val) / 2 - 1) :
     let Q := Int.ofNat Q_STREAM
-    let k := (b₀ + b₁ + b₂) / Q
-    0 ≤ k ∧ k ≤ 2 ∧
-    b₀ + b₁ + b₂ = ((2 : Int) ^ d.val) * m + e + k * Q ∧
-    (roundDiv ((2 : Int) ^ d.val) (b₀ + b₁ + b₂)) % ((2 : Int) ^ r.val) = m % ((2 : Int) ^ r.val) := by
-  intro Q k
+    let Δ := (2 : Int) ^ d.val
+    let M_ring := (2 : Int) ^ r.val
+    let u := lagrangeModCombine numParties lam u_share
+    let phase := streamPhaseModQ b_star u
+    0 ≤ u ∧ u < Q ∧
+    0 ≤ phase ∧ phase < Q ∧
+    ∃ k : Int,
+      (k = 0 ∨ k = 1) ∧
+      phase = Δ * m_pt + e + k * Q ∧
+      (roundDiv Δ phase) % M_ring = m_pt % M_ring ∧
+      (roundDiv Δ phase) % M_ring = m_pt := by
+  intro Q Δ M_ring u phase
   have hQ_pos : 0 < Q := by dsimp [Q]; decide
-  have hsum_decomp : b₀ + b₁ + b₂ = ((2 : Int) ^ d.val) * m + e + k * Q := by
-    have hdef := Int.emod_def (b₀ + b₁ + b₂) Q
-    rw [hmod, Int.mul_comm Q ((b₀ + b₁ + b₂) / Q)] at hdef
-    dsimp [k]
+  rcases q_stream_int_scale_ring_bounds d r hd hdr with ⟨hΔ_ge2, _hM_ge1, hProd_le, h28_lt_Q⟩
+  have hu_lo : 0 ≤ u := Int.emod_nonneg _ (by omega)
+  have hu_hi : u < Q := Int.emod_lt_of_pos _ hQ_pos
+  have hph_lo : 0 ≤ phase := Int.emod_nonneg _ (by omega)
+  have hph_hi : phase < Q := Int.emod_lt_of_pos _ hQ_pos
+  -- Step 1: Cancel the arbitrary `m`-term Lagrange sum `S` modulo `Q`:
+  let S := intSum numParties (fun i => if hi : i < numParties then lam ⟨i, hi⟩ * u_share ⟨i, hi⟩ else 0)
+  let v := Δ * m_pt + e
+  have hphase_eq_vmod : phase = v % Q := by
+    dsimp only [phase, streamPhaseModQ, u, lagrangeModCombine, S, v, Q, Δ]
+    rw [Int.sub_emod b_star (S % Int.ofNat Q_STREAM) (Int.ofNat Q_STREAM),
+        Int.emod_emod_of_dvd S (Int.dvd_refl (Int.ofNat Q_STREAM)),
+        hcipher]
+    have hsum_split : S + (((2 : Int) ^ d.val) * m_pt + e) = S + ((2 : Int) ^ d.val) * m_pt + e := by omega
+    rw [← hsum_split, ← Int.sub_emod (S + (((2 : Int) ^ d.val) * m_pt + e)) S (Int.ofNat Q_STREAM)]
+    have hcancel : S + (((2 : Int) ^ d.val) * m_pt + e) - S = ((2 : Int) ^ d.val) * m_pt + e := by omega
+    rw [hcancel]
+  -- Step 2: Bound `v = Δ * m_pt + e ∈ (-Q, Q)`:
+  have hm_le : m_pt ≤ M_ring - 1 := by dsimp [M_ring]; omega
+  have hΔm_lo : 0 ≤ Δ * m_pt := Int.mul_nonneg (by dsimp [Δ] at *; omega) hm_pt.1
+  have hΔm_hi : Δ * m_pt ≤ Δ * M_ring - Δ := by
+    have hmul : Δ * m_pt ≤ Δ * (M_ring - 1) :=
+      Int.mul_le_mul_of_nonneg_left hm_le (by dsimp [Δ] at *; omega)
+    have hsub : Δ * (M_ring - 1) = Δ * M_ring - Δ := by rw [Int.mul_sub, Int.mul_one]
     omega
-  have hk_lo : 0 ≤ k := by
-    by_cases hneg : k < 0
-    · have hkQ : k * Q ≤ (-1) * Q := Int.mul_le_mul_of_nonneg_right (by omega) (by omega)
-      omega
-    · omega
-  have hk_hi : k ≤ 2 := by
-    by_cases hgt : 3 ≤ k
-    · have hkQ : 3 * Q ≤ k * Q := Int.mul_le_mul_of_nonneg_right hgt (by omega)
-      omega
-    · omega
-  refine ⟨hk_lo, hk_hi, hsum_decomp, ?_⟩
-  rw [hsum_decomp]
-  exact delta_aligned_wrap_vanishes_mod_ring d r (by omega) hdr m e k (by omega) (by omega)
+  have hv_lo : -Q < v := by
+    dsimp [v, Δ, M_ring, Q] at *
+    omega
+  have hv_hi : v < Q := by
+    dsimp [v, Δ, M_ring, Q] at *
+    omega
+  -- Step 3: Derive `k ∈ {0, 1}` directly from the sign of `v = Δ * m_pt + e`:
+  have hm_mod : m_pt % M_ring = m_pt := Int.emod_eq_of_lt hm_pt.1 hm_pt.2
+  refine ⟨hu_lo, hu_hi, hph_lo, hph_hi, ?_⟩
+  by_cases hv_nonneg : 0 ≤ v
+  · refine ⟨0, Or.inl rfl, ?_, ?_, ?_⟩
+    · have hv_mod : v % Q = v := Int.emod_eq_of_lt hv_nonneg hv_hi
+      rw [hphase_eq_vmod, hv_mod]
+      dsimp [v]; omega
+    · have hv_mod : v % Q = v := Int.emod_eq_of_lt hv_nonneg hv_hi
+      have hph0 : phase = Δ * m_pt + e + 0 * Q := by rw [hphase_eq_vmod, hv_mod]; dsimp [v]; omega
+      rw [hph0]
+      exact delta_aligned_wrap_vanishes_mod_ring d r hd hdr m_pt e 0
+        (by dsimp [Δ] at *; omega) (by dsimp [Δ] at *; omega)
+    · have hv_mod : v % Q = v := Int.emod_eq_of_lt hv_nonneg hv_hi
+      have hph0 : phase = Δ * m_pt + e + 0 * Q := by rw [hphase_eq_vmod, hv_mod]; dsimp [v]; omega
+      rw [hph0, delta_aligned_wrap_vanishes_mod_ring d r hd hdr m_pt e 0
+        (by dsimp [Δ] at *; omega) (by dsimp [Δ] at *; omega), hm_mod]
+  · refine ⟨1, Or.inr rfl, ?_, ?_, ?_⟩
+    · have hvQ_lo : 0 ≤ v + Q := by omega
+      have hvQ_hi : v + Q < Q := by omega
+      have hv_mod : v % Q = v + Q := by
+        rw [← Int.add_emod_right v Q]
+        exact Int.emod_eq_of_lt hvQ_lo hvQ_hi
+      rw [hphase_eq_vmod, hv_mod]
+      dsimp [v]; omega
+    · have hvQ_lo : 0 ≤ v + Q := by omega
+      have hvQ_hi : v + Q < Q := by omega
+      have hv_mod : v % Q = v + Q := by
+        rw [← Int.add_emod_right v Q]
+        exact Int.emod_eq_of_lt hvQ_lo hvQ_hi
+      have hph1 : phase = Δ * m_pt + e + 1 * Q := by rw [hphase_eq_vmod, hv_mod]; dsimp [v]; omega
+      rw [hph1]
+      exact delta_aligned_wrap_vanishes_mod_ring d r hd hdr m_pt e 1
+        (by dsimp [Δ] at *; omega) (by dsimp [Δ] at *; omega)
+    · have hvQ_lo : 0 ≤ v + Q := by omega
+      have hvQ_hi : v + Q < Q := by omega
+      have hv_mod : v % Q = v + Q := by
+        rw [← Int.add_emod_right v Q]
+        exact Int.emod_eq_of_lt hvQ_lo hvQ_hi
+      have hph1 : phase = Δ * m_pt + e + 1 * Q := by rw [hphase_eq_vmod, hv_mod]; dsimp [v]; omega
+      rw [hph1, delta_aligned_wrap_vanishes_mod_ring d r hd hdr m_pt e 1
+        (by dsimp [Δ] at *; omega) (by dsimp [Δ] at *; omega), hm_mod]
+
+/-- Concrete non-vacuity witness on `Everyday80` (`d = 20, r = 8, z_bits = 8`) with a `5`-party
+    Lagrange combination whose unreduced integer sum exceeds `3 * Q_STREAM` and negative RLWE noise
+    `e = -100` where the `k = 1` wrap branch actively fires yet recovers `m_pt = 0` exactly! -/
+theorem m_share_lagrange_wrap_everyday80_witness :
+    let d : Fin 29 := ⟨20, by decide⟩
+    let r : Fin 29 := ⟨8, by decide⟩
+    let lam : Fin 5 → Int := fun i => Int.ofNat (i.val + 2)
+    let u_sh : Fin 5 → Int := fun _ => Int.ofNat (Q_STREAM - 7)
+    let S := intSum 5 (fun i => if hi : i < 5 then lam ⟨i, hi⟩ * u_sh ⟨i, hi⟩ else 0)
+    let m_pt : Int := 0
+    let e : Int := -100
+    let b_star : Int := (S + ((2 : Int) ^ d.val) * m_pt + e) % Int.ofNat Q_STREAM
+    let u := lagrangeModCombine 5 lam u_sh
+    let phase := streamPhaseModQ b_star u
+    3 * Int.ofNat Q_STREAM < S ∧
+    phase = e + 1 * Int.ofNat Q_STREAM ∧
+    (roundDiv ((2 : Int) ^ d.val) phase) % ((2 : Int) ^ r.val) = m_pt := by
+  decide
 
 end Spec.StreamReinsPire

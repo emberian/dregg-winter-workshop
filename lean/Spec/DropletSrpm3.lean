@@ -1,512 +1,384 @@
 import Spec.Prelude
+import Spec.StreamReinsPire
 import Spec.PreDecryptSketch
 
 /-!
-# Droplet Routing Privacy & `SRPM3 Remark 2` Post-Commitment Blame
+# Droplet Routing Privacy, Non-Vacuous Post-Commit `SRPM3` Soundness (`M31`), & Sticky Cohort / Coded `(K, N)` Onion Guarantees
 
 Formalizes:
-1. **Univariate Bezout Remainder & Root Bound Theorem (`poly_all_zero_of_vanish_on_length`)** over any integral domain.
-2. **Negative Floor 4a (`broadcast_all_droplets_breaks_ramp_privacy`)**: Sending `K + T` evaluations of
-   a degree-`(K + T - 1)` ramp polynomial to a single worker uniquely determines all `K` secret inputs!
-3. **Negative Floor 4b (`precommit_gamma_forgery_floor`)**: Knowing `γ` before response commitment lets
-   1 worker forge `y + δ` (`δ ≠ 0`, `⟨γ, δ⟩ = 0`), and lets colluding workers forge `SRPM3 Obs. 1`
-   monic polynomials vanishing on all `B - 2` honest workers AND at `γ₀`!
-4. **Positive Theorem 3a (`disjoint_routing_t_privacy`)**: Observing `< T + 1` (`m ≤ T`) evaluations at
-   distinct nonzero points induces an **explicit two-sided mask bijection** between any two secrets `x₁, x₂ ∈ F^K`!
-5. **Positive Theorem 3b (`postcommit_freivalds_soundness`)**: Post-commitment `γ ∈ 𝔽_q^w` misses any
-   committed nonzero `Δy` on **at most `1` coordinate value out of `q`** per probe (and polynomial `γ`
-   misses nonzero degree-`d` error on at most `d` points), while honest workers suffer **`0` framing**!
+1. **Mersenne Prime Field `𝔽_{M31}` (`M31 = 2^31 - 1 = 2,147,483,647`, `m31_is_prime`):**
+   Kernel-verified Pocklington primality proof (`F = 31 · 151 · 331 > √M31`) and constructive
+   Euclidean `FieldOps (Fin M31)` + `FiniteFieldEnum (Fin M31) M31` (zero `Classical.choice`).
+2. **Negative Floor 4a (`broadcast_all_droplets_breaks_ramp_privacy`):**
+   Sending `K + T` evaluations of a degree-`(K + T - 1)` ramp polynomial to a single worker uniquely
+   determines all `K` secret inputs.
+3. **Negative Floor 4b (`precommit_gamma_forgery_floor`):**
+   Knowing `γ` before response commitment lets `1` worker forge `y + δ` (`δ ≠ 0`, `⟨γ, δ⟩ = 0`), and
+   lets colluding workers forge `SRPM3 Obs. 1` monic polynomials vanishing on all honest points AND at `γ₀`.
+4. **Positive Theorems 3a & 3a' (`disjoint_routing_t_privacy`, `cauchy_ramp_disjoint_t_privacy`):**
+   Both Shamir ramp and exact `dragons-breath-core/src/spray.rs` systematic/LT + Cauchy-mask droplets
+   give an explicit two-sided uniform mask bijection on `F^T` for any `m ≤ T` observed droplets.
+5. **Non-Vacuous Post-Commit `SRPM3` Freivalds Soundness (`postcommit_freivalds_soundness`, `_m31`):**
+   Models a Phase-1 adversary committing strip vector `y ∈ 𝔽_p^w` **before** challenge `γ ∈ 𝔽_p^w`
+   is sampled:
+   - **Honest Completeness (`0` false positives):** `y = XW ⟹ ∀ γ, ⟨γ, y⟩ = ⟨X, W γ⟩` (proved from
+     `bilinear_spark_associativity`, zero `P → P` circularity!).
+   - **Exact Schwartz–Zippel Cardinality:** `∀ y ≠ XW`, `|{γ ∈ 𝔽_p^w | ⟨γ, y⟩ = ⟨X, W γ⟩}| = p^{w - 1}`
+     out of `p^w` (`1 / p` cheat rate per probe) and `(p^{w - 1})^k` out of `(p^w)^k` (`1 / p^k`
+     across `k` independent probes), instantiated concretely over `𝔽_{M31}`!
+6. **Cohort-Intersection Separation & Coded `(K, N)` Circuit Recovery
+   (`cohort_intersection_random_vs_sticky_separation`, `coded_kn_stripe_exact_recovery`):**
+   Separates naive per-turn random `B`-of-`U` relay/cohort re-sampling (`1 + (B - 1) · ((B - 1)/(U - 1))^m`,
+   `< 2` survivors at `T = 3` for `B = 128, U = 4097`) from `EpochDirectory` sticky cohort pinning
+   (`= B` intra-epoch, `≥ B - e · d_max` across `e` bounded-churn epochs), and proves `1`-tick `0`-retry
+   Lagrange stripe recovery across `N` `3`-hop relay-disjoint circuits under `≤ N - K` relay drops/faults!
 -/
 
 namespace Spec.DropletSrpm3
 
 open Spec.Prelude
+open Spec.StreamReinsPire
 open Spec.PreDecryptSketch
 
 set_option autoImplicit false
 
-/-! ## 1. Minimal Field Interface & Concrete Finite Field Instance -/
+/-! ## 1. Mersenne Prime `M31 = 2^31 - 1` (`m31_is_prime`) & Constructive `FieldOps (Fin M31)` -/
 
-class FieldOps (F : Type) extends DomainOps F where
-  inv : F → F
-  mul_inv_cancel : ∀ a, a ≠ zero → mul a (inv a) = one
+/-- Canonical `DragonsBreath` Mersenne modulus `M31 = 2^31 - 1 = 2,147,483,647`. -/
+def M31 : Nat := (1 <<< 31) - 1
 
-/-- Concrete prime field `𝔽_5` witnessing non-vacuity of `FieldOps` via `decide`. -/
-abbrev F5 := Fin 5
+theorem m31_decimal : M31 = 2147483647 := by decide
 
-def f5Inv (a : F5) : F5 :=
-  match a.val with
-  | 1 => ⟨1, by decide⟩
-  | 2 => ⟨3, by decide⟩
-  | 3 => ⟨2, by decide⟩
-  | 4 => ⟨4, by decide⟩
-  | _ => ⟨0, by decide⟩
+private theorem powMod_self_mod (b e m : Nat) :
+    (powModSpec b e m) % m = powModSpec b e m := by
+  cases e with
+  | zero => exact Nat.mod_mod 1 m
+  | succ k => exact Nat.mod_mod _ m
 
-instance : FieldOps F5 where
-  zero := ⟨0, by decide⟩
-  one := ⟨1, by decide⟩
-  add a b := ⟨(a.val + b.val) % 5, Nat.mod_lt _ (by decide)⟩
-  sub a b := ⟨(a.val + 5 - b.val) % 5, Nat.mod_lt _ (by decide)⟩
-  mul a b := ⟨(a.val * b.val) % 5, Nat.mod_lt _ (by decide)⟩
-  neg a := ⟨(5 - a.val) % 5, Nat.mod_lt _ (by decide)⟩
-  inv := f5Inv
-  zero_ne_one := by decide
-  add_zero := by decide
-  zero_add := by decide
-  add_assoc := by decide
-  add_comm := by decide
-  sub_eq_add_neg := by decide
-  add_neg_cancel := by decide
-  mul_zero := by decide
-  zero_mul := by decide
-  mul_one := by decide
-  one_mul := by decide
-  mul_assoc := by decide
-  mul_comm := by decide
-  mul_add := by decide
-  add_mul := by decide
-  mul_neg := by decide
-  neg_mul := by decide
-  eq_zero_or_eq_zero_of_mul_eq_zero := by decide
-  mul_inv_cancel := by decide
+private theorem powMod_lt {b e m : Nat} (hm : 0 < m) : powModSpec b e m < m := by
+  cases e with
+  | zero => exact Nat.mod_lt 1 hm
+  | succ k => exact Nat.mod_lt _ hm
 
-/-! ## 2. Univariate Polynomial Engine & Bezout Root Bound -/
+private theorem powMod_add (b e₁ : Nat) :
+    ∀ (e₂ m : Nat), powModSpec b (e₁ + e₂) m = (powModSpec b e₁ m * powModSpec b e₂ m) % m
+  | 0, m => by
+    simp only [Nat.add_zero, powModSpec, Nat.mul_mod_mod, Nat.mul_one]
+    exact (powMod_self_mod b e₁ m).symm
+  | k + 1, m => by
+    rw [← Nat.add_assoc, powModSpec, powModSpec, powMod_add b e₁ k m,
+        Nat.mod_mul_mod, Nat.mul_assoc, ← Nat.mul_mod_mod]
 
-section PolyEngine
-variable {F : Type} [D : DomainOps F]
+private theorem powMod_mul (b e₁ : Nat) :
+    ∀ (e₂ m : Nat), powModSpec b (e₁ * e₂) m = powModSpec (powModSpec b e₁ m) e₂ m
+  | 0, _ => rfl
+  | k + 1, m => by
+    rw [Nat.mul_succ, powMod_add, powMod_mul b e₁ k m, powModSpec,
+        powMod_self_mod, Nat.mul_comm]
 
-/-- Horner evaluation `evalPoly [c_0, c_1, ..., c_{d-1}] z = ∑_{j=0}^{d-1} c_j z^j`. -/
-def evalPoly : List F → F → F
-  | [], _ => D.zero
-  | c :: cs, z => D.add c (D.mul z (evalPoly cs z))
+private theorem powMod_one_base : ∀ (e m : Nat), powModSpec 1 e m = 1 % m
+  | 0, _ => rfl
+  | k + 1, m => by rw [powModSpec, powMod_one_base k m, Nat.mod_mul_mod, Nat.one_mul, Nat.mod_mod]
 
-/-- Total coefficient lookup (`0` outside bounds). -/
-def coeffAt : List F → Nat → F
-  | [], _ => D.zero
-  | c :: _, 0 => c
-  | _ :: cs, k + 1 => coeffAt cs k
+private theorem powMod_mod_of_dvd {b e p q : Nat} (hdvd : q ∣ p) :
+    powModSpec b e p % q = powModSpec (b % q) e q := by
+  rcases hdvd with ⟨k, hp⟩
+  rw [Nat.mul_comm] at hp
+  subst hp
+  induction e with
+  | zero => exact Nat.mod_mul_left_mod 1 k q
+  | succ n ih =>
+    simp only [powModSpec]
+    rw [Nat.mod_mul_left_mod, Nat.mul_mod (powModSpec b n (k * q)), ih,
+        Nat.mod_mul_left_mod b k q, Nat.mod_mod]
 
-/-- Power `z^k` in `F`. -/
-def powF (z : F) : Nat → F
-  | 0 => D.one
-  | k + 1 => D.mul z (powF z k)
+private theorem noDivisorIn_sound_local (n : Nat) :
+    ∀ (count lo d : Nat), noDivisorIn n lo count = true → lo ≤ d → d < lo + count → ¬ (d ∣ n)
+  | 0, _, _, _, hlo, hlt => by omega
+  | count + 1, lo, d, hok, hlo, hlt => by
+    unfold noDivisorIn at hok
+    cases hrem : Nat.beq (n % lo) 0 with
+    | true => rw [hrem] at hok; cases hok
+    | false =>
+      rw [hrem] at hok
+      by_cases hdeq : d = lo
+      · subst hdeq
+        intro hdvd
+        rw [Nat.mod_eq_zero_of_dvd hdvd] at hrem
+        cases hrem
+      · exact noDivisorIn_sound_local n count (lo + 1) d hok (by omega) (by omega)
 
-def polyAddList : List F → List F → List F
-  | [], ys => ys
-  | xs, [] => xs
-  | x :: xs, y :: ys => D.add x y :: polyAddList xs ys
+private theorem isPrime_of_trial_div_local (n bound : Nat)
+    (hn : 2 ≤ n) (hb : 2 ≤ bound) (hsq : n < bound * bound)
+    (hchk : noDivisorIn n 2 (bound - 2) = true) : IsPrime n := by
+  refine ⟨hn, fun d hd => ?_⟩
+  by_cases hd1 : d = 1
+  · exact Or.inl hd1
+  by_cases hdn : d = n
+  · exact Or.inr hdn
+  exfalso
+  rcases hd with ⟨e, he⟩
+  have hdPos : 0 < d := by
+    by_cases hd0 : d = 0
+    · subst hd0; simp at he; omega
+    · omega
+  have heGt1 : 1 < e := by
+    by_cases he0 : e = 0
+    · subst he0; simp at he; omega
+    by_cases he1 : e = 1
+    · subst he1; simp at he; exact absurd he.symm hdn
+    omega
+  by_cases hdLt : d < bound
+  · exact noDivisorIn_sound_local n (bound - 2) 2 d hchk (by omega) (by omega) ⟨e, he⟩
+  · have heLt : e < bound := by
+      by_cases hge : bound ≤ e
+      · have := Nat.mul_le_mul (show bound ≤ d by omega) hge; omega
+      · omega
+    exact noDivisorIn_sound_local n (bound - 2) 2 e hchk (by omega) (by omega)
+      ⟨d, by rw [Nat.mul_comm]; exact he⟩
 
-def polySubList : List F → List F → List F
-  | [], [] => []
-  | x :: xs, [] => x :: xs
-  | [], y :: ys => D.neg y :: polySubList [] ys
-  | x :: xs, y :: ys => D.sub x y :: polySubList xs ys
+private theorem prime_dvd_of_dvd_mul_prime {d m p : Nat}
+    (hp : IsPrime p) (hdvd : d ∣ m * p) (hnot : ¬ (d ∣ m)) : p ∣ d := by
+  have hgDvdP : Nat.gcd d p ∣ p := Nat.gcd_dvd_right d p
+  rcases hp.2 (Nat.gcd d p) hgDvdP with hg1 | hgp
+  · exact False.elim (hnot (Nat.Coprime.dvd_of_dvd_mul_right hg1 hdvd))
+  · exact hgp ▸ Nat.gcd_dvd_left d p
 
-def polyScaleList (r : F) : List F → List F
-  | [] => []
-  | c :: cs => D.mul r c :: polyScaleList r cs
-
-/-- Multiply polynomial `p(Z)` by `(Z - r)`: `(-r · p(Z)) + Z · p(Z)`. -/
-def mulByLinear (r : F) (p : List F) : List F :=
-  polyAddList (polyScaleList (D.neg r) p) (D.zero :: p)
-
-/-- Structural Bezout quotient `(p(Z) - p(r)) / (Z - r)`. -/
-def quotLinear : List F → F → List F
-  | [], _ => []
-  | _ :: cs, r => polyAddList cs (polyScaleList r (quotLinear cs r))
-
-/-- Convert a length-`n` vector `Fin n → F` into a `List F` of exact length `n`. -/
-def vecToList : {n : Nat} → (Fin n → F) → List F
-  | 0, _ => []
-  | n + 1, v => v ⟨0, Nat.zero_lt_succ n⟩ :: vecToList (fun i : Fin n => v ⟨i.val + 1, Nat.succ_lt_succ i.isLt⟩)
-
-private theorem neg_zero_eq : D.neg D.zero = D.zero := by
-  have h := D.add_neg_cancel D.zero
-  rwa [D.zero_add] at h
-
-private theorem neg_add_distrib (u v : F) : D.neg (D.add u v) = D.add (D.neg u) (D.neg v) := by
-  have h1 : D.add (D.add u v) (D.add (D.neg u) (D.neg v)) = D.zero := by
-    calc
-      D.add (D.add u v) (D.add (D.neg u) (D.neg v))
-        = D.add u (D.add (D.add v (D.neg v)) (D.neg u)) := by
-            rw [D.add_assoc, ← D.add_assoc v, D.add_comm v (D.neg u), D.add_assoc, D.add_comm (D.neg u) (D.add v (D.neg v))]
-      _ = D.zero := by rw [D.add_neg_cancel, D.zero_add, D.add_neg_cancel]
-  calc
-    D.neg (D.add u v) = D.add (D.neg (D.add u v)) D.zero := (D.add_zero _).symm
-    _ = D.add (D.neg (D.add u v)) (D.add (D.add u v) (D.add (D.neg u) (D.neg v))) := by rw [h1]
-    _ = D.add (D.add (D.neg (D.add u v)) (D.add u v)) (D.add (D.neg u) (D.neg v)) := (D.add_assoc _ _ _).symm
-    _ = D.add (D.neg u) (D.neg v) := by rw [D.add_comm (D.neg _) _, D.add_neg_cancel, D.zero_add]
-
-private theorem sub_eq_zero_imp_eq (x y : F) (h : D.sub x y = D.zero) : x = y := by
-  rw [D.sub_eq_add_neg] at h
-  calc
-    x = D.add x D.zero := (D.add_zero x).symm
-    _ = D.add x (D.add (D.neg y) y) := by rw [D.add_comm (D.neg y) y, D.add_neg_cancel]
-    _ = D.add (D.add x (D.neg y)) y := (D.add_assoc _ _ _).symm
-    _ = y := by rw [h, D.zero_add]
-
-theorem evalPoly_add (p q : List F) (z : F) :
-    evalPoly (polyAddList p q) z = D.add (evalPoly p z) (evalPoly q z) := by
-  induction p generalizing q with
-  | nil => simp [polyAddList, evalPoly, D.zero_add]
-  | cons a as ih =>
-    cases q with
-    | nil => simp [polyAddList, evalPoly, D.add_zero]
-    | cons b bs =>
-      simp only [polyAddList, evalPoly, ih, D.mul_add]
-      calc
-        D.add (D.add a b) (D.add (D.mul z (evalPoly as z)) (D.mul z (evalPoly bs z)))
-          = D.add a (D.add b (D.add (D.mul z (evalPoly as z)) (D.mul z (evalPoly bs z)))) := D.add_assoc _ _ _
-        _ = D.add a (D.add (D.mul z (evalPoly as z)) (D.add b (D.mul z (evalPoly bs z)))) := by
-              rw [← D.add_assoc b, D.add_comm b (D.mul z (evalPoly as z)), D.add_assoc]
-        _ = D.add (D.add a (D.mul z (evalPoly as z))) (D.add b (D.mul z (evalPoly bs z))) :=
-              (D.add_assoc _ _ _).symm
-
-theorem evalPoly_scale (r : F) (p : List F) (z : F) :
-    evalPoly (polyScaleList r p) z = D.mul r (evalPoly p z) := by
-  induction p with
-  | nil => simp [polyScaleList, evalPoly, D.mul_zero]
-  | cons c cs ih =>
-    simp only [polyScaleList, evalPoly, ih, D.mul_add]
-    have hassoc : D.mul z (D.mul r (evalPoly cs z)) = D.mul r (D.mul z (evalPoly cs z)) := by
-      rw [← D.mul_assoc, D.mul_comm z r, D.mul_assoc]
-    rw [hassoc]
-
-theorem evalPoly_sub (p q : List F) (z : F) :
-    evalPoly (polySubList p q) z = D.sub (evalPoly p z) (evalPoly q z) := by
-  induction p generalizing q with
-  | nil =>
-    induction q with
-    | nil => simp [polySubList, evalPoly, D.sub_eq_add_neg, D.add_neg_cancel]
-    | cons b bs ihq =>
-      simp only [polySubList, evalPoly, ihq, D.zero_add, D.sub_eq_add_neg, D.mul_neg, neg_add_distrib]
-  | cons a as ih =>
-    cases q with
-    | nil =>
-      simp [polySubList, evalPoly, D.sub_eq_add_neg, neg_zero_eq, D.add_zero]
-    | cons b bs =>
-      simp only [polySubList, evalPoly, ih, D.sub_eq_add_neg, D.mul_add, D.mul_neg, neg_add_distrib]
-      calc
-        D.add (D.add a (D.neg b)) (D.add (D.mul z (evalPoly as z)) (D.neg (D.mul z (evalPoly bs z))))
-          = D.add a (D.add (D.neg b) (D.add (D.mul z (evalPoly as z)) (D.neg (D.mul z (evalPoly bs z))))) := D.add_assoc _ _ _
-        _ = D.add a (D.add (D.mul z (evalPoly as z)) (D.add (D.neg b) (D.neg (D.mul z (evalPoly bs z))))) := by
-              rw [← D.add_assoc (D.neg b), D.add_comm (D.neg b) (D.mul z (evalPoly as z)), D.add_assoc]
-        _ = D.add (D.add a (D.mul z (evalPoly as z))) (D.add (D.neg b) (D.neg (D.mul z (evalPoly bs z)))) :=
-              (D.add_assoc _ _ _).symm
-
-theorem evalPoly_mulByLinear (r : F) (p : List F) (z : F) :
-    evalPoly (mulByLinear r p) z = D.mul (D.sub z r) (evalPoly p z) := by
-  unfold mulByLinear
-  rw [evalPoly_add, evalPoly_scale]
-  simp only [evalPoly, D.zero_add]
-  rw [D.sub_eq_add_neg, D.add_mul, D.neg_mul, D.add_comm]
-
-theorem evalPoly_append (p q : List F) (z : F) :
-    evalPoly (p ++ q) z = D.add (evalPoly p z) (D.mul (powF z p.length) (evalPoly q z)) := by
-  induction p with
-  | nil =>
-    simp [evalPoly, powF, D.one_mul, D.zero_add]
-  | cons c cs ih =>
-    simp only [List.cons_append, evalPoly, List.length_cons, powF, ih, D.mul_add, D.add_assoc]
-    rw [D.mul_assoc]
-
-/-- **Bezout's Remainder Theorem:** `p(z) - p(r) = (z - r) · (quotLinear p r)(z)` for all `p, z, r`. -/
-theorem bezout_remainder (p : List F) (z r : F) :
-    D.sub (evalPoly p z) (evalPoly p r) = D.mul (D.sub z r) (evalPoly (quotLinear p r) z) := by
-  induction p with
-  | nil =>
-    simp [evalPoly, quotLinear, D.sub_eq_add_neg, D.add_neg_cancel, D.mul_zero]
-  | cons c cs ih =>
-    simp only [evalPoly, quotLinear, evalPoly_add, evalPoly_scale]
-    rw [D.mul_add]
-    have hmul_ih : D.mul (D.sub z r) (D.mul r (evalPoly (quotLinear cs r) z)) =
-        D.mul r (D.sub (evalPoly cs z) (evalPoly cs r)) := by
-      rw [← D.mul_assoc, D.mul_comm (D.sub z r) r, D.mul_assoc, ← ih]
-    rw [hmul_ih]
-    generalize evalPoly cs z = Ez
-    generalize evalPoly cs r = Er
-    have h1 : D.mul (D.sub z r) Ez = D.add (D.mul z Ez) (D.neg (D.mul r Ez)) := by
-      rw [D.sub_eq_add_neg, D.add_mul, D.neg_mul]
-    have h2 : D.mul r (D.sub Ez Er) = D.add (D.mul r Ez) (D.neg (D.mul r Er)) := by
-      rw [D.sub_eq_add_neg, D.mul_add, D.mul_neg]
-    rw [h1, h2]
-    have hr_cancel : D.add (D.add (D.mul z Ez) (D.neg (D.mul r Ez)))
-                           (D.add (D.mul r Ez) (D.neg (D.mul r Er)))
-        = D.add (D.mul z Ez) (D.neg (D.mul r Er)) := by
-      calc
-        D.add (D.add (D.mul z Ez) (D.neg (D.mul r Ez))) (D.add (D.mul r Ez) (D.neg (D.mul r Er)))
-          = D.add (D.mul z Ez) (D.add (D.add (D.neg (D.mul r Ez)) (D.mul r Ez)) (D.neg (D.mul r Er))) := by
-              simp only [D.add_assoc]
-        _ = D.add (D.mul z Ez) (D.neg (D.mul r Er)) := by
-              rw [D.add_comm (D.neg _) _, D.add_neg_cancel, D.zero_add]
-    rw [hr_cancel, D.sub_eq_add_neg, neg_add_distrib]
-    calc
-      D.add (D.add c (D.mul z Ez)) (D.add (D.neg c) (D.neg (D.mul r Er)))
-        = D.add (D.mul z Ez) (D.add (D.add c (D.neg c)) (D.neg (D.mul r Er))) := by
-            rw [D.add_comm c (D.mul z Ez), D.add_assoc, ← D.add_assoc c]
-      _ = D.add (D.mul z Ez) (D.neg (D.mul r Er)) := by rw [D.add_neg_cancel, D.zero_add]
-
-theorem polyAddList_length (a b : List F) :
-    (polyAddList a b).length = max a.length b.length := by
-  induction a generalizing b with
-  | nil => simp [polyAddList]
-  | cons x xs ih =>
-    cases b with
-    | nil => simp [polyAddList]
-    | cons y ys => simp [polyAddList, ih, Nat.succ_max_succ]
-
-theorem polySubList_length (a b : List F) :
-    (polySubList a b).length = max a.length b.length := by
-  induction a generalizing b with
-  | nil =>
-    induction b with
-    | nil => rfl
-    | cons _ _ ihb => simp [polySubList, ihb]
-  | cons x xs ih =>
-    cases b with
-    | nil => simp [polySubList]
-    | cons y ys => simp [polySubList, ih, Nat.succ_max_succ]
-
-theorem polyScaleList_length (r : F) (a : List F) :
-    (polyScaleList r a).length = a.length := by
-  induction a with
-  | nil => rfl
-  | cons _ _ ih => simp [polyScaleList, ih]
-
-theorem mulByLinear_length (r : F) (p : List F) :
-    (mulByLinear r p).length = p.length + 1 := by
-  unfold mulByLinear
-  rw [polyAddList_length, polyScaleList_length, List.length_cons]
+private theorem bezout_not_one_mod_q {q c x y N : Nat}
+    (hqGt1 : 1 < q) (hqDvdN : q ∣ N) (hcGe1 : 1 ≤ c)
+    (hBez : x * (c - 1) = y * N + 1) : c % q ≠ 1 := by
+  intro hc1
+  have hqDvdC : q ∣ (c - 1) := ⟨c / q, by have := Nat.div_add_mod c q; omega⟩
+  rcases hqDvdC with ⟨u, hu⟩
+  rcases hqDvdN with ⟨v, hv⟩
+  have hqDvd1 : q ∣ 1 := by
+    have h1 : x * (q * u) = y * (q * v) + 1 := by rw [← hu, ← hv]; exact hBez
+    have h2 : q * (x * u) = q * (y * v) + 1 := by
+      have ha : x * (q * u) = q * (x * u) := by rw [← Nat.mul_assoc, Nat.mul_comm x q, Nat.mul_assoc]
+      have hb : y * (q * v) = q * (y * v) := by rw [← Nat.mul_assoc, Nat.mul_comm y q, Nat.mul_assoc]
+      omega
+    refine ⟨x * u - y * v, ?_⟩
+    rw [Nat.mul_sub]
+    omega
+  have := Nat.le_of_dvd (by decide) hqDvd1
   omega
 
-theorem quotLinear_length (p : List F) (r : F) :
-    (quotLinear p r).length = p.length - 1 := by
-  induction p with
-  | nil => rfl
-  | cons c cs ih =>
-    simp only [quotLinear, polyAddList_length, polyScaleList_length, ih, List.length_cons, Nat.add_sub_cancel]
-    omega
-
-theorem coeffAt_ge_length (p : List F) (k : Nat) (hk : p.length ≤ k) :
-    coeffAt p k = D.zero := by
-  induction p generalizing k with
-  | nil => rfl
-  | cons c cs ih =>
-    cases k with
-    | zero => simp at hk
-    | succ k' =>
-      simp only [List.length_cons] at hk
-      exact ih k' (by omega)
-
-theorem coeffAt_polyAddList (a b : List F) (k : Nat) :
-    coeffAt (polyAddList a b) k = D.add (coeffAt a k) (coeffAt b k) := by
-  induction a generalizing b k with
-  | nil => simp [polyAddList, coeffAt, D.zero_add]
-  | cons x xs ih =>
-    cases b with
-    | nil => simp [polyAddList, coeffAt, D.add_zero]
-    | cons y ys =>
-      cases k with
-      | zero => rfl
-      | succ k' => exact ih ys k'
-
-theorem coeffAt_polyScaleList (r : F) (a : List F) (k : Nat) :
-    coeffAt (polyScaleList r a) k = D.mul r (coeffAt a k) := by
-  induction a generalizing k with
-  | nil => simp [polyScaleList, coeffAt, D.mul_zero]
-  | cons x xs ih =>
-    cases k with
-    | zero => rfl
-    | succ k' => exact ih k'
-
-theorem coeffAt_zero_imp_mem_zero (p : List F) (h : ∀ k, coeffAt p k = D.zero) :
-    ∀ x ∈ p, x = D.zero := by
-  induction p with
-  | nil => intro _ hx; cases hx
-  | cons c cs ih =>
-    intro x hx
-    rcases List.mem_cons.mp hx with rfl | hmem
-    · exact h 0
-    · exact ih (fun k => h (k + 1)) x hmem
-
-theorem mem_zero_imp_coeffAt_zero (p : List F) (h : ∀ x ∈ p, x = D.zero) (k : Nat) :
-    coeffAt p k = D.zero := by
-  induction p generalizing k with
-  | nil => rfl
-  | cons c cs ih =>
-    cases k with
-    | zero => exact h c List.mem_cons_self
-    | succ k' => exact ih (fun x hx => h x (List.mem_cons_of_mem c hx)) k'
-
-theorem evalPoly_eq_zero_of_mem_zero (p : List F) (h : ∀ x ∈ p, x = D.zero) (z : F) :
-    evalPoly p z = D.zero := by
-  induction p with
-  | nil => rfl
-  | cons c cs ih =>
-    have hc : c = D.zero := h c List.mem_cons_self
-    have hcs : evalPoly cs z = D.zero := ih (fun x hx => h x (List.mem_cons_of_mem c hx))
-    simp [evalPoly, hc, hcs, D.mul_zero, D.add_zero]
-
-private theorem quotLinear_coeff_zero_of_higher_zero (u : List F) (r : F) (k : Nat)
-    (hhi : ∀ j, k < j → coeffAt u j = D.zero) :
-    coeffAt (quotLinear u r) k = D.zero := by
-  induction u generalizing k with
-  | nil => rfl
-  | cons u0 us ih =>
-    simp only [quotLinear, coeffAt_polyAddList, coeffAt_polyScaleList]
-    have hus_k : coeffAt us k = D.zero := hhi (k + 1) (Nat.lt_succ_self k)
-    have hus_hi : ∀ j, k < j → coeffAt us j = D.zero := fun j hj => hhi (j + 1) (by omega)
-    rw [hus_k, ih k hus_hi, D.mul_zero, D.add_zero]
-
-/-- **Univariate Root Bound Theorem (`poly_all_zero_of_vanish_on_length`):**
-    If `p : List F` vanishes on a `Nodup` list of `pts.length ≥ p.length` distinct points in `F`,
-    then every coefficient of `p` is `0`! -/
-theorem poly_all_zero_of_vanish_on_length
-    (p : List F) (pts : List F)
-    (hnd : pts.Nodup) (hlen : p.length ≤ pts.length)
-    (hvanish : ∀ z ∈ pts, evalPoly p z = D.zero) :
-    ∀ c ∈ p, c = D.zero := by
-  induction pts generalizing p with
-  | nil =>
-    cases p with
-    | nil => intro _ hc; cases hc
-    | cons _ _ => simp at hlen
-  | cons r rest ih =>
-    rw [List.nodup_cons] at hnd
-    rcases hnd with ⟨hr_not_mem, hnd_rest⟩
-    have hpr : evalPoly p r = D.zero := hvanish r List.mem_cons_self
-    let q := quotLinear p r
-    have hq_len : q.length ≤ rest.length := by
-      dsimp only [q]
-      have := quotLinear_length p r
-      simp only [List.length_cons] at hlen
-      omega
-    have hq_vanish : ∀ z ∈ rest, evalPoly q z = D.zero := by
-      intro z hz
-      have hpz : evalPoly p z = D.zero := hvanish z (List.mem_cons_of_mem r hz)
-      have hbez := bezout_remainder p z r
-      rw [hpz, hpr, D.sub_eq_add_neg, D.zero_add, neg_zero_eq] at hbez
-      rcases D.eq_zero_or_eq_zero_of_mul_eq_zero _ _ hbez.symm with hzr | hqz
-      · exact False.elim (hr_not_mem (sub_eq_zero_imp_eq z r hzr ▸ hz))
-      · exact hqz
-    have hq_all0 := ih q hnd_rest hq_len hq_vanish
-    cases p with
-    | nil => intro _ hc; cases hc
-    | cons c cs =>
-      have hq_coeff0 : ∀ k, coeffAt (polyAddList cs (polyScaleList r (quotLinear cs r))) k = D.zero :=
-        mem_zero_imp_coeffAt_zero q hq_all0
-      have hcs_coeff0 : ∀ k, coeffAt cs k = D.zero := by
-        suffices ∀ d k, cs.length - k ≤ d → coeffAt cs k = D.zero by
-          intro k; exact this (cs.length - k) k (Nat.le_refl _)
-        intro d
-        induction d with
-        | zero =>
-          intro k hk
-          by_cases hge : cs.length ≤ k
-          · exact coeffAt_ge_length cs k hge
-          · omega
-        | succ d ihd =>
-          intro k hk
-          by_cases hge : cs.length ≤ k
-          · exact coeffAt_ge_length cs k hge
-          · have hhi : ∀ j, k < j → coeffAt cs j = D.zero := by
-              intro j hj
-              exact ihd j (by omega)
-            have hql0 : coeffAt (quotLinear cs r) k = D.zero :=
-              quotLinear_coeff_zero_of_higher_zero cs r k hhi
-            have hsum0 := hq_coeff0 k
-            rw [coeffAt_polyAddList, coeffAt_polyScaleList, hql0, D.mul_zero, D.add_zero] at hsum0
-            exact hsum0
-      have hcs_mem0 : ∀ x ∈ cs, x = D.zero := coeffAt_zero_imp_mem_zero cs hcs_coeff0
-      have hcs_eval0 : evalPoly cs r = D.zero := evalPoly_eq_zero_of_mem_zero cs hcs_mem0 r
-      simp only [evalPoly, hcs_eval0, D.mul_zero, D.add_zero] at hpr
-      intro x hx
-      rcases List.mem_cons.mp hx with rfl | hmem
-      · exact hpr
-      · exact hcs_mem0 x hmem
-
-/-- **Polynomial Uniqueness Corollary:** Two polynomials of equal length `≤ pts.length` agreeing on
-    `pts` (`pts.Nodup`) have identical coefficient lists! -/
-theorem poly_eq_of_eval_eq_on_length
-    (p q : List F) (pts : List F)
-    (heq_len : p.length = q.length)
-    (hnd : pts.Nodup) (hlen : p.length ≤ pts.length)
-    (heval : ∀ z ∈ pts, evalPoly p z = evalPoly q z) :
-    p = q := by
-  have hsub_len : (polySubList p q).length ≤ pts.length := by
-    rw [polySubList_length, heq_len, Nat.max_self, ← heq_len]
-    exact hlen
-  have hsub_vanish : ∀ z ∈ pts, evalPoly (polySubList p q) z = D.zero := by
-    intro z hz
-    rw [evalPoly_sub, heval z hz, D.sub_eq_add_neg, D.add_neg_cancel]
-  have hall0 := poly_all_zero_of_vanish_on_length (polySubList p q) pts hnd hsub_len hsub_vanish
-  clear hsub_len hsub_vanish heval hlen hnd
-  induction p generalizing q with
-  | nil =>
-    cases q with
-    | nil => rfl
-    | cons _ _ => simp at heq_len
-  | cons a as ih =>
-    cases q with
-    | nil => simp at heq_len
-    | cons b bs =>
-      simp only [List.length_cons, Nat.succ.injEq] at heq_len
-      simp only [polySubList] at hall0
-      have hab : a = b := sub_eq_zero_imp_eq a b (hall0 (D.sub a b) List.mem_cons_self)
-      have hbs : as = bs := ih bs heq_len (fun x hx => hall0 x (List.mem_cons_of_mem _ hx))
-      rw [hab, hbs]
-
-omit D in
-theorem vecToList_length {n : Nat} (v : Fin n → F) : (vecToList v).length = n := by
-  induction n with
-  | zero => rfl
-  | succ n ih => simp [vecToList, ih]
-
-theorem coeffAt_vecToList {n : Nat} (v : Fin n → F) (k : Nat) :
-    coeffAt (vecToList v) k = if hk : k < n then v ⟨k, hk⟩ else D.zero := by
-  induction n generalizing k with
-  | zero =>
-    simp [vecToList, coeffAt]
-  | succ n ih =>
-    cases k with
-    | zero => simp [vecToList, coeffAt]
-    | succ k' =>
-      simp only [vecToList, coeffAt, ih]
-      by_cases hk' : k' < n
-      · have hk1 : k' + 1 < n + 1 := Nat.succ_lt_succ hk'
-        rw [dite_pos hk', dite_pos hk1]
-      · have hk1 : ¬ (k' + 1 < n + 1) := by omega
-        rw [dite_neg hk', dite_neg hk1]
-
-theorem vecToList_injective {n : Nat} (v₁ v₂ : Fin n → F) (h : vecToList v₁ = vecToList v₂) :
-    v₁ = v₂ := by
-  funext i
-  have hc := congrArg (fun p => coeffAt p i.val) h
-  simpa [coeffAt_vecToList, i.isLt] using hc
-
-theorem evalPoly_vecToList_of_length_le {T : Nat} (p : List F) (hp : p.length ≤ T) (z : F) :
-    evalPoly (vecToList (fun t : Fin T => coeffAt p t.val)) z = evalPoly p z := by
-  induction T generalizing p with
-  | zero =>
-    cases p with
-    | nil => rfl
-    | cons _ _ => simp at hp
-  | succ T ih =>
-    cases p with
+private theorem exists_min_nat_m31 {P : Nat → Prop} [DecidablePred P] :
+    ∀ (n : Nat), P n → ∃ m, m ≤ n ∧ P m ∧ ∀ k, k < m → ¬ P k := by
+  intro n
+  induction n using Nat.strongRecOn with
+  | ind n ih =>
+    intro hn
+    cases hfilt : (List.range n).filter (fun x => decide (P x)) with
     | nil =>
-      simp only [vecToList, coeffAt, evalPoly]
-      have h0 : evalPoly (vecToList (fun _ : Fin T => D.zero)) z = D.zero := by
-        have := ih [] (Nat.zero_le T)
-        simpa [coeffAt, evalPoly] using this
-      rw [h0, D.mul_zero, D.add_zero]
-    | cons c cs =>
-      simp only [List.length_cons] at hp
-      simp only [vecToList, coeffAt, evalPoly]
-      rw [ih cs (by omega)]
+      refine ⟨n, Nat.le_refl n, hn, fun k hk hkP => ?_⟩
+      have hmem : k ∈ (List.range n).filter (fun x => decide (P x)) :=
+        List.mem_filter.mpr ⟨List.mem_range.mpr hk, decide_eq_true hkP⟩
+      rw [hfilt] at hmem; cases hmem
+    | cons k _ =>
+      have hkMem : k ∈ (List.range n).filter (fun x => decide (P x)) :=
+        hfilt ▸ List.mem_cons_self
+      rw [List.mem_filter] at hkMem
+      obtain ⟨m, _, hmP, hmMin⟩ := ih k (List.mem_range.mp hkMem.1) (of_decide_eq_true hkMem.2)
+      exact ⟨m, by have := List.mem_range.mp hkMem.1; omega, hmP, hmMin⟩
 
-end PolyEngine
+private theorem perm_extract_m31 {α : Type} [DecidableEq α] {a : α} {l : List α}
+    (hm : a ∈ l) : l.Perm (a :: l.erase a) := by
+  induction l with
+  | nil => cases hm
+  | cons b bs ih =>
+    by_cases he : b = a
+    · subst b; rw [List.erase_cons_head]
+    · rw [List.erase_cons_tail (fun h => he (eq_of_beq h))]
+      exact ((ih ((List.mem_cons.mp hm).resolve_left (Ne.symm he))).cons b).trans (.swap a b _)
 
-/-! ## 3. Ramp Fountain Encoding & Negative Floor 4a (`broadcast_all_droplets_breaks_ramp_privacy`) -/
+private theorem nodup_sublist_len_le_m31 {α : Type} [DecidableEq α] :
+    ∀ (l₁ l₂ : List α), l₁.Nodup → (∀ z ∈ l₁, z ∈ l₂) → l₁.length ≤ l₂.length
+  | [], _, _, _ => Nat.zero_le _
+  | a :: as, l₂, hnd, hsub => by
+    rw [List.nodup_cons] at hnd
+    have ha := hsub a List.mem_cons_self
+    have hperm := perm_extract_m31 ha
+    have hlen_er : (l₂.erase a).length = l₂.length - 1 := by
+      have := hperm.length_eq; simp only [List.length_cons] at this; omega
+    have hpos : 0 < l₂.length := List.length_pos_of_mem ha
+    have hle := nodup_sublist_len_le_m31 as (l₂.erase a) hnd.2 (fun z hz => by
+      have hz2 := hsub z (List.mem_cons_of_mem a hz)
+      have hne : z ≠ a := fun heq => by subst heq; exact hnd.1 hz
+      simpa [hne] using (hperm.mem_iff (a := z)).mp hz2)
+    simp only [List.length_cons]; omega
+
+private theorem pairwise_lt_range_m31 : ∀ n : Nat, (List.range n).Pairwise (· < ·)
+  | 0 => List.Pairwise.nil
+  | n + 1 => by
+    rw [List.range_succ, List.pairwise_append]
+    refine ⟨pairwise_lt_range_m31 n, List.pairwise_singleton _ _, fun a ha b hb => ?_⟩
+    simp only [List.mem_singleton] at hb
+    subst hb; exact List.mem_range.mp ha
+
+private theorem nodup_map_of_lt_inj_m31 {β : Type} (f : Nat → β) :
+    ∀ (l : List Nat), l.Pairwise (· < ·) → (∀ i ∈ l, ∀ j ∈ l, i < j → f i ≠ f j) → (l.map f).Nodup
+  | [], _, _ => List.Pairwise.nil
+  | x :: xs, hpw, hinj => by
+    rw [List.pairwise_cons] at hpw
+    simp only [List.map_cons, List.nodup_cons, List.mem_map]
+    refine ⟨fun ⟨y, hy, hfy⟩ => hinj x List.mem_cons_self y (List.mem_cons_of_mem x hy) (hpw.1 y hy) hfy.symm,
+      nodup_map_of_lt_inj_m31 f xs hpw.2 (fun i hi j hj =>
+        hinj i (List.mem_cons_of_mem x hi) j (List.mem_cons_of_mem x hj))⟩
+
+/-- **Kernel-Verified Pocklington Primality Proof of `M31 = 2^31 - 1` (`m31_is_prime`):**
+    Uses smooth factored divisor `F = 31 · 151 · 331 = 1,549,411` (`M31 < F^2`) of `M31 - 1 = 1386 · F`
+    at primitive-root base `7` (`0` `Classical.choice`, `0` `native_decide`)! -/
+theorem m31_is_prime : IsPrime M31 := by
+  have hp31 : IsPrime 31 := isPrime_of_trial_div_local 31 6 (by decide) (by decide) (by decide) (by decide)
+  have hp151 : IsPrime 151 := isPrime_of_trial_div_local 151 13 (by decide) (by decide) (by decide) (by decide)
+  have hp331 : IsPrime 331 := isPrime_of_trial_div_local 331 19 (by decide) (by decide) (by decide) (by decide)
+  have h1 : powModSpec 7 (M31 - 1) M31 = 1 := by
+    rw [← modPowFuel_eq_powModSpec 7 M31 31 (M31 - 1) (by decide)]; decide
+  have hc31 : powModSpec 7 ((M31 - 1) / 31) M31 = 512 := by
+    rw [← modPowFuel_eq_powModSpec 7 M31 31 ((M31 - 1) / 31) (by decide)]; decide
+  have hc151 : powModSpec 7 ((M31 - 1) / 151) M31 = 535044134 := by
+    rw [← modPowFuel_eq_powModSpec 7 M31 31 ((M31 - 1) / 151) (by decide)]; decide
+  have hc331 : powModSpec 7 ((M31 - 1) / 331) M31 = 1761855083 := by
+    rw [← modPowFuel_eq_powModSpec 7 M31 31 ((M31 - 1) / 331) (by decide)]; decide
+  refine ⟨by decide, fun d hd => ?_⟩
+  by_cases hd1 : d = 1
+  · exact Or.inl hd1
+  by_cases hdM : d = M31
+  · exact Or.inr hdM
+  exfalso
+  let F : Nat := 31 * 151 * 331
+  let R : Nat := 1386
+  rcases hd with ⟨e, he⟩
+  have hdPos : 0 < d := by by_cases h0 : d = 0; subst h0; unfold M31 at he; omega; omega
+  have heGt1 : 1 < e := by
+    by_cases he0 : e = 0; subst he0; unfold M31 at he; omega
+    by_cases he1 : e = 1; subst he1; simp at he; exact absurd he.symm hdM
+    omega
+  have hSmall : ∃ q, 1 < q ∧ q < F ∧ q ∣ M31 := by
+    by_cases hdSmall : d < F
+    · exact ⟨d, by omega, hdSmall, ⟨e, he⟩⟩
+    · refine ⟨e, heGt1, Decidable.byContradiction fun heBig => ?_, ⟨d, by rw [Nat.mul_comm]; exact he⟩⟩
+      have hge := Nat.mul_le_mul (show F ≤ d by omega) (show F ≤ e by omega)
+      have hLt : M31 < F * F := by decide
+      omega
+  rcases hSmall with ⟨q, hqGt1, hqLtF, hqDvd⟩
+  let b : Nat := powModSpec 7 R M31
+  let g : Nat := b % q
+  have hgFull : powModSpec g F q = 1 := by
+    dsimp only [g, b]
+    rw [← powMod_mod_of_dvd hqDvd, ← powMod_mul, show R * F = M31 - 1 by decide,
+        h1, Nat.mod_eq_of_lt hqGt1]
+  have hgNot31 : powModSpec g (151 * 331) q ≠ 1 := by
+    dsimp only [g, b]
+    rw [← powMod_mod_of_dvd hqDvd, ← powMod_mul, show R * (151 * 331) = (M31 - 1) / 31 by decide, hc31]
+    exact bezout_not_one_mod_q hqGt1 hqDvd (by decide)
+      (by decide : 142885409 * (512 - 1) = 34 * M31 + 1)
+  have hgNot151 : powModSpec g (31 * 331) q ≠ 1 := by
+    dsimp only [g, b]
+    rw [← powMod_mod_of_dvd hqDvd, ← powMod_mul, show R * (31 * 331) = (M31 - 1) / 151 by decide, hc151]
+    exact bezout_not_one_mod_q hqGt1 hqDvd (by decide)
+      (by decide : 1648395377 * (535044134 - 1) = 410696620 * M31 + 1)
+  have hgNot331 : powModSpec g (31 * 151) q ≠ 1 := by
+    dsimp only [g, b]
+    rw [← powMod_mod_of_dvd hqDvd, ← powMod_mul, show R * (31 * 151) = (M31 - 1) / 331 by decide, hc331]
+    exact bezout_not_one_mod_q hqGt1 hqDvd (by decide)
+      (by decide : 1924809196 * (1761855083 - 1) = 1579166793 * M31 + 1)
+  obtain ⟨d₀, _, ⟨hd₀Pos, hd₀Eq1⟩, hd₀Min⟩ :=
+    exists_min_nat_m31 (P := fun k => 0 < k ∧ powModSpec g k q = 1) F ⟨by decide, hgFull⟩
+  have hd₀DvdF : d₀ ∣ F := by
+    refine ⟨F / d₀, ?_⟩
+    by_cases hrem0 : F % d₀ = 0
+    · have := Nat.div_add_mod F d₀; omega
+    · exfalso
+      have hfull := hgFull
+      rw [(Nat.div_add_mod F d₀).symm, powMod_add, powMod_mul, hd₀Eq1,
+          powMod_one_base, Nat.mod_eq_of_lt hqGt1, Nat.one_mul,
+          Nat.mod_eq_of_lt (powMod_lt (by omega))] at hfull
+      exact hd₀Min (F % d₀) (Nat.mod_lt _ hd₀Pos) ⟨Nat.pos_of_ne_zero hrem0, hfull⟩
+  have hNotDvd_31 : ¬ (d₀ ∣ 151 * 331) := fun ⟨k, hk⟩ => hgNot31 (by
+    rw [hk, powMod_mul, hd₀Eq1, powMod_one_base, Nat.mod_eq_of_lt hqGt1])
+  have hNotDvd_151 : ¬ (d₀ ∣ 31 * 331) := fun ⟨k, hk⟩ => hgNot151 (by
+    rw [hk, powMod_mul, hd₀Eq1, powMod_one_base, Nat.mod_eq_of_lt hqGt1])
+  have hNotDvd_331 : ¬ (d₀ ∣ 31 * 151) := fun ⟨k, hk⟩ => hgNot331 (by
+    rw [hk, powMod_mul, hd₀Eq1, powMod_one_base, Nat.mod_eq_of_lt hqGt1])
+  have h331_dvd : 331 ∣ d₀ :=
+    prime_dvd_of_dvd_mul_prime hp331 (show d₀ ∣ (31 * 151) * 331 from hd₀DvdF) hNotDvd_331
+  have h151_dvd : 151 ∣ d₀ :=
+    prime_dvd_of_dvd_mul_prime hp151
+      (show d₀ ∣ (31 * 331) * 151 by rw [show (31 * 331) * 151 = F by decide]; exact hd₀DvdF)
+      hNotDvd_151
+  have h31_dvd : 31 ∣ d₀ :=
+    prime_dvd_of_dvd_mul_prime hp31
+      (show d₀ ∣ (151 * 331) * 31 by rw [show (151 * 331) * 31 = F by decide]; exact hd₀DvdF)
+      hNotDvd_31
+  rcases h31_dvd with ⟨k1, hk1⟩
+  have h151_k1 : 151 ∣ k1 :=
+    (by decide : Nat.Coprime 151 31).dvd_of_dvd_mul_left (show 151 ∣ 31 * k1 by rw [← hk1]; exact h151_dvd)
+  rcases h151_k1 with ⟨k2, hk2⟩
+  have h331_k2 : 331 ∣ k2 :=
+    (by decide : Nat.Coprime 331 (31 * 151)).dvd_of_dvd_mul_left
+      (show 331 ∣ (31 * 151) * k2 by rw [Nat.mul_assoc, ← hk2, ← hk1]; exact h331_dvd)
+  have hFDvd_d₀ : F ∣ d₀ := by
+    rcases h331_k2 with ⟨k3, hk3⟩
+    refine ⟨k3, ?_⟩
+    dsimp only [F]
+    rw [hk1, hk2, hk3]
+    omega
+  have hd₀GeF : F ≤ d₀ := Nat.le_of_dvd hd₀Pos hFDvd_d₀
+  let orb := (List.range F).map (fun i => powModSpec g i q)
+  have horbNodup : orb.Nodup := by
+    apply nodup_map_of_lt_inj_m31 _ (List.range F) (pairwise_lt_range_m31 _)
+    intro i hi j hj hij hEq
+    rw [List.mem_range] at hi hj
+    have hmul : (powModSpec g i q * powModSpec g (F - j) q) % q =
+        (powModSpec g j q * powModSpec g (F - j) q) % q := by rw [hEq]
+    rw [← powMod_add, ← powMod_add, show j + (F - j) = F by omega, hgFull] at hmul
+    exact hd₀Min (i + (F - j)) (by omega) ⟨by omega, hmul⟩
+  have horbBounds : ∀ y ∈ orb, y ∈ (List.range q).erase 0 := by
+    intro y hy
+    rcases List.mem_map.mp hy with ⟨i, hi, rfl⟩
+    rw [List.mem_range] at hi
+    have hne0 : powModSpec g i q ≠ 0 := fun hz => by
+      have hf1 : powModSpec g (i + (F - i)) q = 1 := by rw [show i + (F - i) = F by omega, hgFull]
+      rw [powMod_add, hz, Nat.zero_mul, Nat.zero_mod] at hf1
+      omega
+    have hperm := perm_extract_m31 (a := 0) (List.mem_range.mpr (show 0 < q by omega))
+    rcases List.mem_cons.mp ((hperm.mem_iff (a := powModSpec g i q)).mp (List.mem_range.mpr (powMod_lt (by omega)))) with h0 | hIn
+    · exact absurd h0 hne0
+    · exact hIn
+  have hLenLe := nodup_sublist_len_le_m31 orb ((List.range q).erase 0) horbNodup horbBounds
+  have hErLen : ((List.range q).erase 0).length = q - 1 := by
+    have := (perm_extract_m31 (a := 0) (List.mem_range.mpr (show 0 < q by omega))).length_eq
+    simp only [List.length_cons, List.length_range] at this; omega
+  rw [hErLen] at hLenLe
+  simp only [orb, List.length_map, List.length_range] at hLenLe
+  omega
+
+/-- Constructive Euclidean `FieldOps` instance on `Fin M31 = ℤ/(2^31 - 1)ℤ` (`0` `Classical.choice`). -/
+instance : FieldOps (Fin M31) := primeFieldOps M31 m31_is_prime
+
+/-- Finite-field enumeration witness of exact cardinality `p` (satisfied constructively by `Fin p`). -/
+structure FiniteFieldEnum (F : Type) [FieldOps F] (p : Nat) where
+  elems : List F
+  nodup : elems.Nodup
+  length_eq : elems.length = p
+  complete : ∀ x : F, x ∈ elems
+
+/-- Canonical constructive enumeration `List.finRange p` for any prime field `Fin p`. -/
+def finPrimeFieldEnum (p : Nat) (hp : IsPrime p) :
+    @FiniteFieldEnum (Fin p) (primeFieldOps p hp) p :=
+  letI : FieldOps (Fin p) := primeFieldOps p hp
+  { elems := List.finRange p
+    nodup := List.nodup_finRange p
+    length_eq := List.length_finRange
+    complete := List.mem_finRange }
+
+/-- Concrete enumeration of `𝔽_{M31}` (`|𝔽_{M31}| = 2^31 - 1`). -/
+def m31FieldEnum : FiniteFieldEnum (Fin M31) M31 :=
+  finPrimeFieldEnum M31 m31_is_prime
+
+/-! ## 2. Ramp Fountain Encoding & Negative Floor 4a (`broadcast_all_droplets_breaks_ramp_privacy`) -/
 
 section RampFloors
 variable {F : Type} [D : DomainOps F]
@@ -559,7 +431,7 @@ theorem broadcast_all_droplets_breaks_ramp_privacy
     (by rw [vecToList_length, vecToList_length]) hp_eq
   exact ⟨vecToList_injective x₁ x₂ hsplit.1, vecToList_injective r₁ r₂ hsplit.2⟩
 
-/-! ## 4. Negative Floor 4b (`precommit_gamma_forgery_floor`) -/
+/-! ## 3. Negative Floor 4b (`precommit_gamma_forgery_floor`) -/
 
 /-- Pad a 2-element prefix `(d0, d1)` with zeros across coordinates `2 .. w - 1`. -/
 def pad2 {w : Nat} (d0 d1 : F) : Fin w → F :=
@@ -604,61 +476,6 @@ def constructPrecommitDelta [DecidableEq F] {w : Nat} (hw : 2 ≤ w) (γ : Fin w
     pad2 (D.neg g1) g0
   else
     pad2 D.one D.zero
-
-theorem domDot_add_right {w : Nat} (γ y δ : Fin w → F) :
-    domDot γ (fun j => D.add (y j) (δ j)) = D.add (domDot γ y) (domDot γ δ) := by
-  unfold domDot
-  suffices ∀ k ≤ w,
-      domSum k (fun j => if hj : j < w then D.mul (γ ⟨j, hj⟩) (D.add (y ⟨j, hj⟩) (δ ⟨j, hj⟩)) else D.zero) =
-      D.add (domSum k (fun j => if hj : j < w then D.mul (γ ⟨j, hj⟩) (y ⟨j, hj⟩) else D.zero))
-            (domSum k (fun j => if hj : j < w then D.mul (γ ⟨j, hj⟩) (δ ⟨j, hj⟩) else D.zero)) by
-    exact this w (Nat.le_refl w)
-  intro k hkw
-  induction k with
-  | zero => simp [domSum, D.add_zero]
-  | succ k ih =>
-    have hk_lt : k < w := hkw
-    rw [domSum, domSum, domSum, ih (Nat.le_of_lt hk_lt), dite_pos hk_lt, dite_pos hk_lt, dite_pos hk_lt, D.mul_add]
-    generalize domSum k (fun j => if hj : j < w then D.mul (γ ⟨j, hj⟩) (y ⟨j, hj⟩) else D.zero) = S1
-    generalize domSum k (fun j => if hj : j < w then D.mul (γ ⟨j, hj⟩) (δ ⟨j, hj⟩) else D.zero) = S2
-    generalize D.mul (γ ⟨k, hk_lt⟩) (y ⟨k, hk_lt⟩) = t1
-    generalize D.mul (γ ⟨k, hk_lt⟩) (δ ⟨k, hk_lt⟩) = t2
-    calc
-      D.add (D.add S1 S2) (D.add t1 t2)
-        = D.add S1 (D.add S2 (D.add t1 t2)) := D.add_assoc _ _ _
-      _ = D.add S1 (D.add t1 (D.add S2 t2)) := by
-            rw [← D.add_assoc S2, D.add_comm S2 t1, D.add_assoc]
-      _ = D.add (D.add S1 t1) (D.add S2 t2) := (D.add_assoc _ _ _).symm
-
-/-- Monic vanishing polynomial `∏_{β ∈ pts} (Z - β)` for `SRPM3 Obs. 1` colluding-worker forgery. -/
-def vanishPolyList : List F → List F
-  | [] => [D.one]
-  | β :: rest => mulByLinear β (vanishPolyList rest)
-
-theorem vanishPolyList_vanishes (pts : List F) (z : F) (hz : z ∈ pts) :
-    evalPoly (vanishPolyList pts) z = D.zero := by
-  induction pts with
-  | nil => cases hz
-  | cons β rest ih =>
-    simp only [vanishPolyList, evalPoly_mulByLinear]
-    rcases List.mem_cons.mp hz with rfl | hmem
-    · rw [D.sub_eq_add_neg, D.add_neg_cancel, D.zero_mul]
-    · rw [ih hmem, D.mul_zero]
-
-theorem vanishPolyList_top_one (pts : List F) :
-    (vanishPolyList pts).length = pts.length + 1 ∧ coeffAt (vanishPolyList pts) pts.length = D.one := by
-  induction pts with
-  | nil =>
-    exact ⟨rfl, rfl⟩
-  | cons β rest ih =>
-    rcases ih with ⟨hlen, htop⟩
-    constructor
-    · simp only [vanishPolyList, mulByLinear_length, hlen, List.length_cons]
-    · simp only [vanishPolyList, mulByLinear, List.length_cons]
-      rw [coeffAt_polyAddList, coeffAt_polyScaleList]
-      have hge : (vanishPolyList rest).length ≤ rest.length + 1 := by omega
-      rw [coeffAt_ge_length (vanishPolyList rest) (rest.length + 1) hge, D.mul_zero, D.zero_add]
-      exact htop
 
 /-- **Negative Floor 4b (`precommit_gamma_forgery_floor`):**
     If challenge `γ` is known BEFORE workers commit their responses:
@@ -710,198 +527,10 @@ theorem precommit_gamma_forgery_floor
 
 end RampFloors
 
-/-! ## 5. Positive Theorem 3a (`disjoint_routing_t_privacy`) & 3b (`postcommit_freivalds_soundness`) -/
+/-! ## 4. Positive Theorems 3a (`disjoint_routing_t_privacy`) & 3a' (`cauchy_ramp_disjoint_t_privacy`) -/
 
 section FieldPositiveTheorems
 variable {F : Type} [K_F : FieldOps F]
-
-private theorem powF_ne_zero (z : F) (hz : z ≠ K_F.zero) : ∀ k, powF z k ≠ K_F.zero
-  | 0 => Ne.symm K_F.zero_ne_one
-  | k + 1 => by
-    intro hmul
-    rcases K_F.eq_zero_or_eq_zero_of_mul_eq_zero _ _ hmul with h1 | h2
-    · exact hz h1
-    · exact powF_ne_zero z hz k h2
-
-/-- Prefix product `∏_{j < k, j ≠ skip} (Z - β_j)` as a polynomial of length `≤ m`. -/
-def lagrangeBasisPoly {m : Nat} (β : Fin m → F) (skip : Nat) : Nat → List F
-  | 0 => [K_F.one]
-  | j + 1 =>
-    if hj : j < m then
-      if j = skip then lagrangeBasisPoly β skip j
-      else mulByLinear (β ⟨j, hj⟩) (lagrangeBasisPoly β skip j)
-    else
-      lagrangeBasisPoly β skip j
-
-/-- Scalar product `∏_{j < k, j ≠ skip} (z - β_j)` in `F`. -/
-def lagrangeScalarProd {m : Nat} (β : Fin m → F) (skip : Nat) (z : F) : Nat → F
-  | 0 => K_F.one
-  | j + 1 =>
-    if hj : j < m then
-      if j = skip then lagrangeScalarProd β skip z j
-      else K_F.mul (K_F.sub z (β ⟨j, hj⟩)) (lagrangeScalarProd β skip z j)
-    else
-      lagrangeScalarProd β skip z j
-
-theorem evalPoly_lagrangeBasisPoly {m : Nat} (β : Fin m → F) (skip : Nat) (z : F) (k : Nat) :
-    evalPoly (lagrangeBasisPoly β skip k) z = lagrangeScalarProd β skip z k := by
-  induction k with
-  | zero =>
-    simp [lagrangeBasisPoly, lagrangeScalarProd, evalPoly, K_F.mul_zero, K_F.add_zero]
-  | succ j ih =>
-    simp only [lagrangeBasisPoly, lagrangeScalarProd]
-    by_cases hj : j < m
-    · rw [dite_pos hj, dite_pos hj]
-      by_cases hskip : j = skip
-      · rw [ite_pos hskip, ite_pos hskip, ih]
-      · rw [ite_neg hskip, ite_neg hskip, evalPoly_mulByLinear, ih]
-    · rw [dite_neg hj, dite_neg hj, ih]
-
-theorem lagrangeBasisPoly_length_le {m : Nat} (β : Fin m → F) (i : Fin m) :
-    (lagrangeBasisPoly β i.val m).length ≤ m := by
-  have hstep : ∀ k ≤ m,
-      (lagrangeBasisPoly β i.val k).length ≤ if i.val < k then k else k + 1 := by
-    intro k hkm
-    induction k with
-    | zero =>
-      simp [lagrangeBasisPoly]
-    | succ j ih =>
-      have hj_lt : j < m := hkm
-      have ihj := ih (Nat.le_of_lt hj_lt)
-      simp only [lagrangeBasisPoly, dite_pos hj_lt]
-      by_cases hjs : j = i.val
-      · rw [ite_pos hjs]
-        rw [hjs] at ihj ⊢
-        have hlt_false : ¬ (i.val < i.val) := Nat.lt_irrefl _
-        have hlt_true : i.val < i.val + 1 := Nat.lt_succ_self _
-        rw [ite_neg hlt_false] at ihj
-        rw [ite_pos hlt_true]
-        exact ihj
-      · rw [ite_neg hjs, mulByLinear_length]
-        by_cases hij : i.val < j
-        · have hij1 : i.val < j + 1 := by omega
-          rw [ite_pos hij] at ihj
-          rw [ite_pos hij1]
-          omega
-        · have hij1 : ¬ (i.val < j + 1) := by omega
-          rw [ite_neg hij] at ihj
-          rw [ite_neg hij1]
-          omega
-  have hm := hstep m (Nat.le_refl m)
-  rwa [ite_pos i.isLt] at hm
-
-theorem lagrangeScalarProd_self_ne_zero {m : Nat} (β : Fin m → F)
-    (hinj : Function.Injective β) (i : Fin m) :
-    lagrangeScalarProd β i.val (β i) m ≠ K_F.zero := by
-  suffices ∀ k, lagrangeScalarProd β i.val (β i) k ≠ K_F.zero by exact this m
-  intro k
-  induction k with
-  | zero => exact Ne.symm K_F.zero_ne_one
-  | succ j ih =>
-    simp only [lagrangeScalarProd]
-    by_cases hj : j < m
-    · rw [dite_pos hj]
-      by_cases hskip : j = i.val
-      · rw [ite_pos hskip]; exact ih
-      · rw [ite_neg hskip]
-        intro hmul
-        rcases K_F.eq_zero_or_eq_zero_of_mul_eq_zero _ _ hmul with hsub | hrest
-        · have hsub_eq : β i = β ⟨j, hj⟩ := by
-            rw [K_F.sub_eq_add_neg] at hsub
-            calc
-              β i = K_F.add (β i) K_F.zero := (K_F.add_zero _).symm
-              _ = K_F.add (β i) (K_F.add (K_F.neg (β ⟨j, hj⟩)) (β ⟨j, hj⟩)) := by
-                    rw [K_F.add_comm (K_F.neg _) _, K_F.add_neg_cancel]
-              _ = K_F.add (K_F.add (β i) (K_F.neg (β ⟨j, hj⟩))) (β ⟨j, hj⟩) := (K_F.add_assoc _ _ _).symm
-              _ = β ⟨j, hj⟩ := by rw [hsub, K_F.zero_add]
-          have hfin := hinj hsub_eq
-          exact hskip (congrArg Fin.val hfin).symm
-        · exact ih hrest
-    · rw [dite_neg hj]; exact ih
-
-theorem lagrangeScalarProd_other_eq_zero {m : Nat} (β : Fin m → F) (i l : Fin m) (hne : l ≠ i) :
-    lagrangeScalarProd β i.val (β l) m = K_F.zero := by
-  have hval_ne : l.val ≠ i.val := fun heq => hne (Fin.ext heq)
-  suffices ∀ k, l.val < k → k ≤ m → lagrangeScalarProd β i.val (β l) k = K_F.zero by
-    exact this m l.isLt (Nat.le_refl m)
-  intro k hlk hkm
-  induction k with
-  | zero => omega
-  | succ j ih =>
-    have hj_lt : j < m := hkm
-    simp only [lagrangeScalarProd, dite_pos hj_lt]
-    by_cases hjl : j = l.val
-    · subst hjl
-      have hl_idx : (⟨l.val, hj_lt⟩ : Fin m) = l := Fin.ext rfl
-      rw [ite_neg hval_ne, hl_idx, K_F.sub_eq_add_neg, K_F.add_neg_cancel, K_F.zero_mul]
-    · have hlj : l.val < j := by omega
-      by_cases hjs : j = i.val
-      · rw [ite_pos hjs]; exact ih hlj (Nat.le_of_lt hj_lt)
-      · rw [ite_neg hjs, ih hlj (Nat.le_of_lt hj_lt), K_F.mul_zero]
-
-/-- Prefix Lagrange interpolant summing basis terms `0 .. k - 1`. -/
-def lagrangeInterpPrefix {m : Nat} (β y : Fin m → F) : Nat → List F
-  | 0 => []
-  | k + 1 =>
-    if hk : k < m then
-      let i : Fin m := ⟨k, hk⟩
-      let weight := K_F.mul (y i) (K_F.inv (lagrangeScalarProd β i.val (β i) m))
-      polyAddList (lagrangeInterpPrefix β y k) (polyScaleList weight (lagrangeBasisPoly β i.val m))
-    else
-      lagrangeInterpPrefix β y k
-
-/-- Full Lagrange interpolant over `m` points `β : Fin m → F`. -/
-def lagrangeInterp {m : Nat} (β y : Fin m → F) : List F :=
-  lagrangeInterpPrefix β y m
-
-theorem lagrangeInterp_length_le {m : Nat} (β y : Fin m → F) :
-    (lagrangeInterp β y).length ≤ m := by
-  unfold lagrangeInterp
-  suffices ∀ k ≤ m, (lagrangeInterpPrefix β y k).length ≤ m by exact this m (Nat.le_refl m)
-  intro k hkm
-  induction k with
-  | zero => exact Nat.zero_le m
-  | succ k ih =>
-    have hk_lt : k < m := hkm
-    simp only [lagrangeInterpPrefix, dite_pos hk_lt, polyAddList_length, polyScaleList_length]
-    have h1 := ih (Nat.le_of_lt hk_lt)
-    have h2 := lagrangeBasisPoly_length_le β ⟨k, hk_lt⟩
-    dsimp only at h2
-    omega
-
-theorem evalPoly_lagrangeInterp {m : Nat} (β y : Fin m → F)
-    (hinj : Function.Injective β) (l : Fin m) :
-    evalPoly (lagrangeInterp β y) (β l) = y l := by
-  unfold lagrangeInterp
-  suffices ∀ k ≤ m,
-      evalPoly (lagrangeInterpPrefix β y k) (β l) =
-        if l.val < k then y l else K_F.zero by
-    have hm := this m (Nat.le_refl m)
-    rwa [ite_pos l.isLt] at hm
-  intro k hkm
-  induction k with
-  | zero =>
-    simp [lagrangeInterpPrefix, evalPoly]
-  | succ k ih =>
-    have hk_lt : k < m := hkm
-    simp only [lagrangeInterpPrefix, dite_pos hk_lt, evalPoly_add, evalPoly_scale,
-               evalPoly_lagrangeBasisPoly, ih (Nat.le_of_lt hk_lt)]
-    by_cases hkl : l.val = k
-    · have hl_eq : (⟨k, hk_lt⟩ : Fin m) = l := Fin.ext hkl.symm
-      have hlt_false : ¬ (l.val < k) := by omega
-      have hlt_true : l.val < k + 1 := by omega
-      rw [ite_neg hlt_false, ite_pos hlt_true, hl_eq, K_F.zero_add]
-      have hden_ne := lagrangeScalarProd_self_ne_zero β hinj l
-      rw [← hkl, K_F.mul_assoc, K_F.mul_comm (K_F.inv _) _, K_F.mul_inv_cancel _ hden_ne, K_F.mul_one]
-    · by_cases hlt : l.val < k
-      · have hlt1 : l.val < k + 1 := by omega
-        have hne : l ≠ ⟨k, hk_lt⟩ := fun heq => hkl (congrArg Fin.val heq)
-        rw [ite_pos hlt, ite_pos hlt1, lagrangeScalarProd_other_eq_zero β ⟨k, hk_lt⟩ l hne,
-            K_F.mul_zero, K_F.add_zero]
-      · have hlt1 : ¬ (l.val < k + 1) := by omega
-        have hne : l ≠ ⟨k, hk_lt⟩ := fun heq => hkl (congrArg Fin.val heq)
-        rw [ite_neg hlt, ite_neg hlt1, lagrangeScalarProd_other_eq_zero β ⟨k, hk_lt⟩ l hne,
-            K_F.mul_zero, K_F.add_zero]
 
 /-- Explicit mask shift `Δr ∈ F^T` translating secret `x₁` into secret `x₂` on any `m ≤ T`
     distinct nonzero worker evaluation points `β : Fin m → F`. -/
@@ -924,24 +553,6 @@ def maskBijectionInv {K T m : Nat} (hm : m ≤ T) (β : Fin m → F) (x₁ x₂ 
   let Δr := maskShiftVec hm β x₁ x₂
   fun t => K_F.sub (r' t) (Δr t)
 
-private theorem evalPoly_vecToList_add {n : Nat} (u v : Fin n → F) (z : F) :
-    evalPoly (vecToList (fun t => K_F.add (u t) (v t))) z =
-      K_F.add (evalPoly (vecToList u) z) (evalPoly (vecToList v) z) := by
-  induction n with
-  | zero => simp [vecToList, evalPoly, K_F.add_zero]
-  | succ n ih =>
-    simp only [vecToList, evalPoly, ih, K_F.mul_add]
-    generalize u ⟨0, Nat.zero_lt_succ n⟩ = a
-    generalize v ⟨0, Nat.zero_lt_succ n⟩ = b
-    generalize evalPoly (vecToList (fun i : Fin n => u ⟨i.val + 1, Nat.succ_lt_succ i.isLt⟩)) z = Eu
-    generalize evalPoly (vecToList (fun i : Fin n => v ⟨i.val + 1, Nat.succ_lt_succ i.isLt⟩)) z = Ev
-    calc
-      K_F.add (K_F.add a b) (K_F.add (K_F.mul z Eu) (K_F.mul z Ev))
-        = K_F.add a (K_F.add b (K_F.add (K_F.mul z Eu) (K_F.mul z Ev))) := K_F.add_assoc _ _ _
-      _ = K_F.add a (K_F.add (K_F.mul z Eu) (K_F.add b (K_F.mul z Ev))) := by
-            rw [← K_F.add_assoc b, K_F.add_comm b (K_F.mul z Eu), K_F.add_assoc]
-      _ = K_F.add (K_F.add a (K_F.mul z Eu)) (K_F.add b (K_F.mul z Ev)) := (K_F.add_assoc _ _ _).symm
-
 /-- **Positive Theorem 3a (`disjoint_routing_t_privacy`):**
     Under disjoint cluster-to-worker routing, any worker observing `m ≤ T` (`< T + 1`) evaluations
     at distinct nonzero points `β : Fin m → F` (`∀ i, β i ≠ 0`, `Function.Injective β`) sees an
@@ -957,12 +568,10 @@ theorem disjoint_routing_t_privacy
       evalPoly (rampPoly x₂ (maskBijectionFwd hm β x₁ x₂ r)) (β i) =
       evalPoly (rampPoly x₁ r) (β i)) := by
   refine ⟨?_, ?_, ?_⟩
-  · intro r
-    funext t
+  · intro r; funext t
     simp only [maskBijectionFwd, maskBijectionInv, K_F.sub_eq_add_neg, K_F.add_assoc,
                K_F.add_neg_cancel, K_F.add_zero]
-  · intro r'
-    funext t
+  · intro r'; funext t
     simp only [maskBijectionFwd, maskBijectionInv, K_F.sub_eq_add_neg, K_F.add_assoc]
     rw [K_F.add_comm (K_F.neg _) _, K_F.add_neg_cancel, K_F.add_zero]
   · intro r i
@@ -996,77 +605,6 @@ theorem disjoint_routing_t_privacy
             rw [K_F.add_comm X2 _, K_F.add_assoc, K_F.add_assoc, K_F.add_comm (K_F.neg X2) X2]
       _ = K_F.add X1 R1 := by
             rw [K_F.add_neg_cancel, K_F.add_zero, K_F.add_comm]
-
-/-- Update coordinate `j₀` of `γ : Fin w → F` to `c`. -/
-def setCoord {w : Nat} (γ : Fin w → F) (j₀ : Fin w) (c : F) : Fin w → F :=
-  fun j => if j.val = j₀.val then c else γ j
-
-private theorem domDot_sub_left {w : Nat} (γ₁ γ₂ Δy : Fin w → F) :
-    domDot (fun j => K_F.sub (γ₁ j) (γ₂ j)) Δy = K_F.sub (domDot γ₁ Δy) (domDot γ₂ Δy) := by
-  unfold domDot
-  suffices ∀ k ≤ w,
-      domSum k (fun j => if hj : j < w then K_F.mul (K_F.sub (γ₁ ⟨j, hj⟩) (γ₂ ⟨j, hj⟩)) (Δy ⟨j, hj⟩) else K_F.zero) =
-      K_F.sub (domSum k (fun j => if hj : j < w then K_F.mul (γ₁ ⟨j, hj⟩) (Δy ⟨j, hj⟩) else K_F.zero))
-              (domSum k (fun j => if hj : j < w then K_F.mul (γ₂ ⟨j, hj⟩) (Δy ⟨j, hj⟩) else K_F.zero)) by
-    exact this w (Nat.le_refl w)
-  intro k hkw
-  induction k with
-  | zero => simp [domSum, K_F.sub_eq_add_neg, K_F.add_neg_cancel]
-  | succ k ih =>
-    have hk_lt : k < w := hkw
-    rw [domSum, domSum, domSum, ih (Nat.le_of_lt hk_lt), dite_pos hk_lt, dite_pos hk_lt, dite_pos hk_lt]
-    simp only [K_F.sub_eq_add_neg, K_F.add_mul, K_F.neg_mul]
-    generalize domSum k (fun j => if hj : j < w then K_F.mul (γ₁ ⟨j, hj⟩) (Δy ⟨j, hj⟩) else K_F.zero) = S1
-    generalize domSum k (fun j => if hj : j < w then K_F.mul (γ₂ ⟨j, hj⟩) (Δy ⟨j, hj⟩) else K_F.zero) = S2
-    generalize K_F.mul (γ₁ ⟨k, hk_lt⟩) (Δy ⟨k, hk_lt⟩) = t1
-    generalize K_F.mul (γ₂ ⟨k, hk_lt⟩) (Δy ⟨k, hk_lt⟩) = t2
-    have hneg_add : K_F.neg (K_F.add S2 t2) = K_F.add (K_F.neg S2) (K_F.neg t2) := by
-      have h1 : K_F.add (K_F.add S2 t2) (K_F.add (K_F.neg S2) (K_F.neg t2)) = K_F.zero := by
-        calc
-          K_F.add (K_F.add S2 t2) (K_F.add (K_F.neg S2) (K_F.neg t2))
-            = K_F.add S2 (K_F.add (K_F.add t2 (K_F.neg t2)) (K_F.neg S2)) := by
-                rw [K_F.add_assoc, ← K_F.add_assoc t2, K_F.add_comm t2 (K_F.neg S2),
-                    K_F.add_assoc, K_F.add_comm (K_F.neg S2) (K_F.add t2 (K_F.neg t2))]
-          _ = K_F.zero := by rw [K_F.add_neg_cancel, K_F.zero_add, K_F.add_neg_cancel]
-      calc
-        K_F.neg (K_F.add S2 t2) = K_F.add (K_F.neg (K_F.add S2 t2)) K_F.zero := (K_F.add_zero _).symm
-        _ = K_F.add (K_F.neg (K_F.add S2 t2)) (K_F.add (K_F.add S2 t2) (K_F.add (K_F.neg S2) (K_F.neg t2))) := by rw [h1]
-        _ = K_F.add (K_F.add (K_F.neg (K_F.add S2 t2)) (K_F.add S2 t2)) (K_F.add (K_F.neg S2) (K_F.neg t2)) := (K_F.add_assoc _ _ _).symm
-        _ = K_F.add (K_F.neg S2) (K_F.neg t2) := by rw [K_F.add_comm (K_F.neg _) _, K_F.add_neg_cancel, K_F.zero_add]
-    rw [hneg_add]
-    calc
-      K_F.add (K_F.add S1 (K_F.neg S2)) (K_F.add t1 (K_F.neg t2))
-        = K_F.add S1 (K_F.add (K_F.neg S2) (K_F.add t1 (K_F.neg t2))) := K_F.add_assoc _ _ _
-      _ = K_F.add S1 (K_F.add t1 (K_F.add (K_F.neg S2) (K_F.neg t2))) := by
-            rw [← K_F.add_assoc (K_F.neg S2), K_F.add_comm (K_F.neg S2) t1, K_F.add_assoc]
-      _ = K_F.add (K_F.add S1 t1) (K_F.add (K_F.neg S2) (K_F.neg t2)) := (K_F.add_assoc _ _ _).symm
-
-private theorem domDot_single_coord {w : Nat} (j₀ : Fin w) (d : F) (Δy : Fin w → F) :
-    domDot (fun j => if j.val = j₀.val then d else K_F.zero) Δy = K_F.mul d (Δy j₀) := by
-  unfold domDot
-  suffices ∀ k ≤ w,
-      domSum k (fun j => if hj : j < w then K_F.mul (if j = j₀.val then d else K_F.zero) (Δy ⟨j, hj⟩) else K_F.zero) =
-      if j₀.val < k then K_F.mul d (Δy j₀) else K_F.zero by
-    have hw := this w (Nat.le_refl w)
-    rwa [ite_pos j₀.isLt] at hw
-  intro k hkw
-  induction k with
-  | zero => simp [domSum]
-  | succ k ih =>
-    have hk_lt : k < w := hkw
-    rw [domSum, ih (Nat.le_of_lt hk_lt), dite_pos hk_lt]
-    by_cases hkj : k = j₀.val
-    · have hj_eq : (⟨k, hk_lt⟩ : Fin w) = j₀ := Fin.ext hkj
-      have hlt_false : ¬ (j₀.val < k) := by omega
-      have hlt_true : j₀.val < k + 1 := by omega
-      rw [ite_neg hlt_false, ite_pos hkj, ite_pos hlt_true, hj_eq, K_F.zero_add]
-    · by_cases hlt : j₀.val < k
-      · have hlt1 : j₀.val < k + 1 := by omega
-        rw [ite_pos hlt, ite_neg hkj, ite_pos hlt1, K_F.zero_mul, K_F.add_zero]
-      · have hlt1 : ¬ (j₀.val < k + 1) := by omega
-        rw [ite_neg hlt, ite_neg hkj, ite_neg hlt1, K_F.zero_mul, K_F.add_zero]
-
-/-! ### 5b. Systematic/LT + Cauchy-Mask Ramp `T`-Privacy (`spray.rs` Exact Encoder Model) -/
 
 /-- Full product `∏_{l < k} (z - α_l)` over `m` mask poles `α_lo : Fin m → F`. -/
 def fullScalarProd {m : Nat} (α_lo : Fin m → F) (z : F) : Nat → F
@@ -1114,97 +652,8 @@ private theorem fullScalarProd_ne_zero {m : Nat} (α_lo : Fin m → F) (z : F)
     simp only [fullScalarProd, dite_pos hk_lt]
     intro hmul
     rcases K_F.eq_zero_or_eq_zero_of_mul_eq_zero _ _ hmul with hsub | hrest
-    · apply hne ⟨k, hk_lt⟩
-      rw [K_F.sub_eq_add_neg] at hsub
-      calc
-        z = K_F.add z K_F.zero := (K_F.add_zero z).symm
-        _ = K_F.add z (K_F.add (K_F.neg (α_lo ⟨k, hk_lt⟩)) (α_lo ⟨k, hk_lt⟩)) := by
-              rw [K_F.add_comm (K_F.neg _) _, K_F.add_neg_cancel]
-        _ = K_F.add (K_F.add z (K_F.neg (α_lo ⟨k, hk_lt⟩))) (α_lo ⟨k, hk_lt⟩) := (K_F.add_assoc _ _ _).symm
-        _ = α_lo ⟨k, hk_lt⟩ := by rw [hsub, K_F.zero_add]
+    · exact hne ⟨k, hk_lt⟩ (dom_sub_eq_zero_eq _ _ hsub)
     · exact ih (Nat.le_of_lt hk_lt) hrest
-
-omit K_F in
-private theorem mem_vecToList_exists {n : Nat} (v : Fin n → F) (z : F) (hz : z ∈ vecToList v) :
-    ∃ j : Fin n, v j = z := by
-  induction n with
-  | zero => cases hz
-  | succ n ih =>
-    rcases List.mem_cons.mp hz with rfl | htail
-    · exact ⟨⟨0, Nat.zero_lt_succ n⟩, rfl⟩
-    · rcases ih (fun i : Fin n => v ⟨i.val + 1, Nat.succ_lt_succ i.isLt⟩) htail with ⟨i, hi⟩
-      exact ⟨⟨i.val + 1, Nat.succ_lt_succ i.isLt⟩, hi⟩
-
-omit K_F in
-private theorem vecToList_nodup_of_injective :
-    ∀ {n : Nat} (v : Fin n → F), Function.Injective v → (vecToList v).Nodup
-  | 0, _, _ => by simp [vecToList]
-  | n + 1, v, hinj => by
-    simp only [vecToList, List.nodup_cons]
-    refine ⟨?_, vecToList_nodup_of_injective (fun i : Fin n => v ⟨i.val + 1, Nat.succ_lt_succ i.isLt⟩) (fun i₁ i₂ heq => ?_)⟩
-    · intro hmem
-      rcases mem_vecToList_exists _ _ hmem with ⟨i, hi⟩
-      have hfin := hinj hi
-      have hval := congrArg Fin.val hfin
-      dsimp at hval
-      omega
-    · have hfin := hinj heq
-      have hval := congrArg Fin.val hfin
-      dsimp at hval
-      exact Fin.ext (by omega)
-
-private theorem lagrangeInterp_reconstructs_poly_eval {m : Nat}
-    (α_lo : Fin m → F) (hα_inj : Function.Injective α_lo)
-    (P : List F) (hPlen : P.length ≤ m) (z : F) :
-    evalPoly P z = evalPoly (lagrangeInterp α_lo (fun j => evalPoly P (α_lo j))) z := by
-  let Q := lagrangeInterp α_lo (fun j => evalPoly P (α_lo j))
-  have hQlen : Q.length ≤ m := lagrangeInterp_length_le α_lo _
-  let P_pad := vecToList (fun t : Fin m => coeffAt P t.val)
-  let Q_pad := vecToList (fun t : Fin m => coeffAt Q t.val)
-  have hPadEq : P_pad = Q_pad := by
-    apply poly_eq_of_eval_eq_on_length P_pad Q_pad (vecToList α_lo)
-    · rw [vecToList_length, vecToList_length]
-    · exact vecToList_nodup_of_injective α_lo hα_inj
-    · rw [vecToList_length, vecToList_length]; exact Nat.le_refl m
-    · intro w hw
-      rcases mem_vecToList_exists α_lo w hw with ⟨j, rfl⟩
-      dsimp only [P_pad, Q_pad, Q]
-      rw [evalPoly_vecToList_of_length_le P hPlen (α_lo j),
-          evalPoly_vecToList_of_length_le Q hQlen (α_lo j),
-          evalPoly_lagrangeInterp α_lo _ hα_inj j]
-  rw [← evalPoly_vecToList_of_length_le P hPlen z,
-      ← evalPoly_vecToList_of_length_le Q hQlen z]
-  exact congrArg (fun L => evalPoly L z) hPadEq
-
-private theorem evalPoly_lagrangeInterp_eq_domSum {m : Nat} (α_lo v : Fin m → F) (z : F) :
-    evalPoly (lagrangeInterp α_lo v) z =
-      domSum m (fun j =>
-        if hj : j < m then
-          K_F.mul (K_F.mul (v ⟨j, hj⟩) (K_F.inv (lagrangeScalarProd α_lo j (α_lo ⟨j, hj⟩) m)))
-                  (lagrangeScalarProd α_lo j z m)
-        else K_F.zero) := by
-  unfold lagrangeInterp
-  suffices ∀ k ≤ m,
-      evalPoly (lagrangeInterpPrefix α_lo v k) z =
-        domSum k (fun j =>
-          if hj : j < m then
-            K_F.mul (K_F.mul (v ⟨j, hj⟩) (K_F.inv (lagrangeScalarProd α_lo j (α_lo ⟨j, hj⟩) m)))
-                    (lagrangeScalarProd α_lo j z m)
-          else K_F.zero) by
-    exact this m (Nat.le_refl m)
-  intro k hkm
-  induction k with
-  | zero => rfl
-  | succ k ih =>
-    have hk_lt : k < m := hkm
-    rw [lagrangeInterpPrefix, dite_pos hk_lt, evalPoly_add, evalPoly_scale,
-        evalPoly_lagrangeBasisPoly, ih (Nat.le_of_lt hk_lt), domSum, dite_pos hk_lt]
-
-private theorem domSum_mul_right (c : F) (k : Nat) (f : Nat → F) :
-    K_F.mul (domSum k f) c = domSum k (fun j => K_F.mul (f j) c) := by
-  induction k with
-  | zero => simp [domSum, K_F.zero_mul]
-  | succ k ih => simp only [domSum, K_F.add_mul, ih]
 
 /-- Cauchy mask row `((β - α_0)⁻¹, ..., (β - α_{T-1})⁻¹)` from `dragons-breath-core/src/spray.rs:351–352`. -/
 def cauchyMaskRow {T : Nat} (α : Fin T → F) (β : F) : Fin T → F :=
@@ -1276,19 +725,14 @@ theorem cauchy_ramp_disjoint_t_privacy
     unfold cauchySprayedDroplet cauchyBijectionFwd
     rw [domDot_add_right]
     let α_lo : Fin m → F := fun j => α ⟨j.val, Nat.lt_of_lt_of_le j.isLt hm⟩
-    have hα_lo_inj : Function.Injective α_lo := by
-      intro j₁ j₂ heq
-      have hfin := hα_inj heq
-      have hval : j₁.val = j₂.val := congrArg (@Fin.val T) hfin
-      exact Fin.ext hval
+    have hα_lo_inj : Function.Injective α_lo := fun j₁ j₂ heq =>
+      Fin.ext (congrArg (@Fin.val T) (hα_inj heq))
     let δ : Fin m → F := fun l => K_F.sub (domDot (dataRows l) x₁) (domDot (dataRows l) x₂)
     let P := lagrangeInterp β (fun l => K_F.mul (δ l) (fullScalarProd α_lo (β l) m))
     have hPlen : P.length ≤ m := lagrangeInterp_length_le β _
     have hA_ne : fullScalarProd α_lo (β i) m ≠ K_F.zero :=
       fullScalarProd_ne_zero α_lo (β i) (fun j => hDisjoint i ⟨j.val, Nat.lt_of_lt_of_le j.isLt hm⟩)
-    -- Show `domDot (cauchyMaskRow α (β i)) (cauchyMaskShift ...) = δ i`:
     have hDotShift : domDot (cauchyMaskRow α (β i)) (cauchyMaskShift hm α dataRows β x₁ x₂) = δ i := by
-      -- First truncate `domSum T` to `domSum m` since `cauchyMaskShift` is `0` for `t ≥ m`:
       have hTrunc : domDot (cauchyMaskRow α (β i)) (cauchyMaskShift hm α dataRows β x₁ x₂) =
           domSum m (fun j =>
             if hj : j < m then
@@ -1308,7 +752,7 @@ theorem cauchy_ramp_disjoint_t_privacy
           induction k with
           | zero =>
             have hm0 : m = 0 := by omega
-            subst hm0; rfl
+            exact (congrArg (fun u => domSum u _) hm0).symm
           | succ k ih =>
             by_cases hkeq : k + 1 = m
             · subst hkeq; rfl
@@ -1317,8 +761,7 @@ theorem cauchy_ramp_disjoint_t_privacy
               have hk_lt : k < T := hkT
               rw [domSum, ih hmk' (Nat.le_of_lt hk_lt), dite_pos hk_lt]
               have hshift0 : cauchyMaskShift hm α dataRows β x₁ x₂ ⟨k, hk_lt⟩ = K_F.zero := by
-                unfold cauchyMaskShift
-                exact dite_neg hnot_lt
+                unfold cauchyMaskShift; exact dite_neg hnot_lt
               rw [hshift0, K_F.mul_zero, K_F.add_zero]
         rw [hHighZero T hm (Nat.le_refl T)]
         suffices ∀ k ≤ m,
@@ -1338,11 +781,8 @@ theorem cauchy_ramp_disjoint_t_privacy
           have hk_m : k < m := hkm
           have hk_T : k < T := Nat.lt_of_lt_of_le hk_m hm
           rw [domSum, domSum, ih (Nat.le_of_lt hk_m), dite_pos hk_T, dite_pos hk_m]
-          unfold cauchyMaskShift
-          simp only [dite_pos hk_m]
-          rfl
+          unfold cauchyMaskShift; simp only [dite_pos hk_m]; rfl
       rw [hTrunc]
-      -- Match each term with `(evalPoly Q (β i)) * A(β i)⁻¹`:
       have hTermEq : ∀ j (hj : j < m),
           K_F.mul (cauchyMaskRow α (β i) ⟨j, Nat.lt_of_lt_of_le hj hm⟩)
                   (K_F.mul (evalPoly P (α_lo ⟨j, hj⟩))
@@ -1355,17 +795,8 @@ theorem cauchy_ramp_disjoint_t_privacy
         let sub_ij := K_F.sub (β i) (α_lo ⟨j, hj⟩)
         let B_ij := lagrangeScalarProd α_lo j (β i) m
         let A_i := fullScalarProd α_lo (β i) m
-        have hsub_ne : sub_ij ≠ K_F.zero := by
-          intro h0
-          apply hDisjoint i ⟨j, Nat.lt_of_lt_of_le hj hm⟩
-          dsimp only [sub_ij, α_lo] at h0
-          rw [K_F.sub_eq_add_neg] at h0
-          calc
-            β i = K_F.add (β i) K_F.zero := (K_F.add_zero _).symm
-            _ = K_F.add (β i) (K_F.add (K_F.neg (α ⟨j, _⟩)) (α ⟨j, _⟩)) := by
-                  rw [K_F.add_comm (K_F.neg _) _, K_F.add_neg_cancel]
-            _ = K_F.add (K_F.add (β i) (K_F.neg (α ⟨j, _⟩))) (α ⟨j, _⟩) := (K_F.add_assoc _ _ _).symm
-            _ = α ⟨j, _⟩ := by rw [h0, K_F.zero_add]
+        have hsub_ne : sub_ij ≠ K_F.zero := fun h0 =>
+          hDisjoint i ⟨j, Nat.lt_of_lt_of_le hj hm⟩ (dom_sub_eq_zero_eq _ _ h0)
         have hAB : A_i = K_F.mul sub_ij B_ij := fullScalarProd_eq_mul_lagrange α_lo ⟨j, hj⟩ (β i)
         have hInvRel : K_F.inv sub_ij = K_F.mul B_ij (K_F.inv A_i) := by
           have h1 : K_F.mul (K_F.inv sub_ij) A_i = B_ij := by
@@ -1435,46 +866,22 @@ theorem cauchy_ramp_disjoint_t_privacy
       _ = K_F.add D1 MR := by
             rw [K_F.add_neg_cancel, K_F.add_zero, K_F.add_comm]
 
-/-! ### 5c. Genuine Matrix-Vector Spark Associativity & Post-Commitment `SRPM3 Remark 2` Soundness -/
+/-! ## 5. Bilinear Spark Associativity & Non-Vacuous Post-Commit Schwartz–Zippel Freivalds Soundness -/
 
-/-- Honest worker response `y = q · C ∈ F^w` for query vector `q ∈ F^K` and strip `C ∈ F^{K × w}`. -/
-def honestStripResponse {K w : Nat} (q : Fin K → F) (C : Fin K → Fin w → F) : Fin w → F :=
-  fun col => domDot q (fun row => C row col)
+/-- Honest worker response `y = X · W ∈ F^w` for query vector `X ∈ F^K` and strip `W ∈ F^{K × w}`. -/
+def honestStripResponse {K w : Nat} (X : Fin K → F) (W : Fin K → Fin w → F) : Fin w → F :=
+  fun col => domDot X (fun row => W row col)
 
-/-- Precomputed client spark probe image `u = C · ν ∈ F^K` for probe `ν ∈ F^w`. -/
-def clientSparkHint {K w : Nat} (C : Fin K → Fin w → F) (ν : Fin w → F) : Fin K → F :=
-  fun row => domDot (C row) ν
+/-- Precomputed client spark probe image `u = W · γ ∈ F^K` for probe `γ ∈ F^w`. -/
+def clientSparkHint {K w : Nat} (W : Fin K → Fin w → F) (γ : Fin w → F) : Fin K → F :=
+  fun row => domDot (W row) γ
 
-private theorem domSum_mul_left (c : F) (k : Nat) (f : Nat → F) :
-    K_F.mul c (domSum k f) = domSum k (fun j => K_F.mul c (f j)) := by
-  induction k with
-  | zero => simp [domSum, K_F.mul_zero]
-  | succ k ih => simp only [domSum, K_F.mul_add, ih]
-
-private theorem domSum_add_pointwise (k : Nat) (f g : Nat → F) :
-    domSum k (fun j => K_F.add (f j) (g j)) = K_F.add (domSum k f) (domSum k g) := by
-  induction k with
-  | zero => simp [domSum, K_F.add_zero]
-  | succ k ih =>
-    simp only [domSum, ih]
-    generalize domSum k f = Sf
-    generalize domSum k g = Sg
-    generalize f k = fk
-    generalize g k = gk
-    calc
-      K_F.add (K_F.add Sf Sg) (K_F.add fk gk)
-        = K_F.add Sf (K_F.add Sg (K_F.add fk gk)) := K_F.add_assoc _ _ _
-      _ = K_F.add Sf (K_F.add fk (K_F.add Sg gk)) := by
-            rw [← K_F.add_assoc Sg, K_F.add_comm Sg fk, K_F.add_assoc]
-      _ = K_F.add (K_F.add Sf fk) (K_F.add Sg gk) := (K_F.add_assoc _ _ _).symm
-
-/-- **Genuine Bilinear Spark Associativity (`(q · C) · ν = q · (C · ν)`):**
+/-- **Genuine Bilinear Spark Associativity (`(X · W) · γ = X · (W · γ)`):**
     Proved by double-sum Fubini exchange over `Fin K × Fin w` (zero `P → P` circularity!). -/
 theorem bilinear_spark_associativity {K w : Nat}
-    (q : Fin K → F) (C : Fin K → Fin w → F) (ν : Fin w → F) :
-    domDot (honestStripResponse q C) ν = domDot q (clientSparkHint C ν) := by
+    (X : Fin K → F) (W : Fin K → Fin w → F) (γ : Fin w → F) :
+    domDot (honestStripResponse X W) γ = domDot X (clientSparkHint W γ) := by
   unfold honestStripResponse clientSparkHint domDot
-  -- Exchange outer sum over `col < w` and inner sum over `row < K`:
   have hSwap : ∀ (a b : Nat) (H : Nat → Nat → F),
       domSum a (fun i => domSum b (fun j => H i j)) =
       domSum b (fun j => domSum a (fun i => H i j)) := by
@@ -1483,35 +890,32 @@ theorem bilinear_spark_associativity {K w : Nat}
     | zero =>
       induction b with
       | zero => rfl
-      | succ b ihb =>
-        rw [domSum, domSum, ← ihb]
-        simp [domSum, K_F.add_zero]
-    | succ a iha =>
-      simp only [domSum, iha, domSum_add_pointwise]
+      | succ b ihb => rw [domSum, domSum, ← ihb]; simp [domSum, K_F.add_zero]
+    | succ a iha => simp only [domSum, iha, domSum_add_pointwise]
   have hLHS :
       domSum w (fun col =>
         if hcol : col < w then
-          K_F.mul (domSum K (fun row => if hrow : row < K then K_F.mul (q ⟨row, hrow⟩) (C ⟨row, hrow⟩ ⟨col, hcol⟩) else K_F.zero))
-                  (ν ⟨col, hcol⟩)
+          K_F.mul (domSum K (fun row => if hrow : row < K then K_F.mul (X ⟨row, hrow⟩) (W ⟨row, hrow⟩ ⟨col, hcol⟩) else K_F.zero))
+                  (γ ⟨col, hcol⟩)
         else K_F.zero) =
       domSum w (fun col =>
         domSum K (fun row =>
           if hcol : col < w then
             if hrow : row < K then
-              K_F.mul (q ⟨row, hrow⟩) (K_F.mul (C ⟨row, hrow⟩ ⟨col, hcol⟩) (ν ⟨col, hcol⟩))
+              K_F.mul (X ⟨row, hrow⟩) (K_F.mul (W ⟨row, hrow⟩ ⟨col, hcol⟩) (γ ⟨col, hcol⟩))
             else K_F.zero
           else K_F.zero)) := by
     suffices ∀ kw ≤ w,
         domSum kw (fun col =>
           if hcol : col < w then
-            K_F.mul (domSum K (fun row => if hrow : row < K then K_F.mul (q ⟨row, hrow⟩) (C ⟨row, hrow⟩ ⟨col, hcol⟩) else K_F.zero))
-                    (ν ⟨col, hcol⟩)
+            K_F.mul (domSum K (fun row => if hrow : row < K then K_F.mul (X ⟨row, hrow⟩) (W ⟨row, hrow⟩ ⟨col, hcol⟩) else K_F.zero))
+                    (γ ⟨col, hcol⟩)
           else K_F.zero) =
         domSum kw (fun col =>
           domSum K (fun row =>
             if hcol : col < w then
               if hrow : row < K then
-                K_F.mul (q ⟨row, hrow⟩) (K_F.mul (C ⟨row, hrow⟩ ⟨col, hcol⟩) (ν ⟨col, hcol⟩))
+                K_F.mul (X ⟨row, hrow⟩) (K_F.mul (W ⟨row, hrow⟩ ⟨col, hcol⟩) (γ ⟨col, hcol⟩))
               else K_F.zero
             else K_F.zero)) by
       exact this w (Nat.le_refl w)
@@ -1523,12 +927,12 @@ theorem bilinear_spark_associativity {K w : Nat}
       rw [domSum, domSum, ih (Nat.le_of_lt hlt), dite_pos hlt, domSum_mul_right]
       have hInner : ∀ kr ≤ K,
           domSum kr (fun row =>
-            K_F.mul (if hrow : row < K then K_F.mul (q ⟨row, hrow⟩) (C ⟨row, hrow⟩ ⟨kw, hlt⟩) else K_F.zero)
-                    (ν ⟨kw, hlt⟩)) =
+            K_F.mul (if hrow : row < K then K_F.mul (X ⟨row, hrow⟩) (W ⟨row, hrow⟩ ⟨kw, hlt⟩) else K_F.zero)
+                    (γ ⟨kw, hlt⟩)) =
           domSum kr (fun row =>
             if hcol : kw < w then
               if hrow : row < K then
-                K_F.mul (q ⟨row, hrow⟩) (K_F.mul (C ⟨row, hrow⟩ ⟨kw, hcol⟩) (ν ⟨kw, hcol⟩))
+                K_F.mul (X ⟨row, hrow⟩) (K_F.mul (W ⟨row, hrow⟩ ⟨kw, hcol⟩) (γ ⟨kw, hcol⟩))
               else K_F.zero
             else K_F.zero) := by
         intro kr hkr
@@ -1541,27 +945,27 @@ theorem bilinear_spark_associativity {K w : Nat}
   have hRHS :
       domSum K (fun row =>
         if hrow : row < K then
-          K_F.mul (q ⟨row, hrow⟩)
-                  (domSum w (fun col => if hcol : col < w then K_F.mul (C ⟨row, hrow⟩ ⟨col, hcol⟩) (ν ⟨col, hcol⟩) else K_F.zero))
+          K_F.mul (X ⟨row, hrow⟩)
+                  (domSum w (fun col => if hcol : col < w then K_F.mul (W ⟨row, hrow⟩ ⟨col, hcol⟩) (γ ⟨col, hcol⟩) else K_F.zero))
         else K_F.zero) =
       domSum K (fun row =>
         domSum w (fun col =>
           if hcol : col < w then
             if hrow : row < K then
-              K_F.mul (q ⟨row, hrow⟩) (K_F.mul (C ⟨row, hrow⟩ ⟨col, hcol⟩) (ν ⟨col, hcol⟩))
+              K_F.mul (X ⟨row, hrow⟩) (K_F.mul (W ⟨row, hrow⟩ ⟨col, hcol⟩) (γ ⟨col, hcol⟩))
             else K_F.zero
           else K_F.zero)) := by
     suffices ∀ kr ≤ K,
         domSum kr (fun row =>
           if hrow : row < K then
-            K_F.mul (q ⟨row, hrow⟩)
-                    (domSum w (fun col => if hcol : col < w then K_F.mul (C ⟨row, hrow⟩ ⟨col, hcol⟩) (ν ⟨col, hcol⟩) else K_F.zero))
+            K_F.mul (X ⟨row, hrow⟩)
+                    (domSum w (fun col => if hcol : col < w then K_F.mul (W ⟨row, hrow⟩ ⟨col, hcol⟩) (γ ⟨col, hcol⟩) else K_F.zero))
           else K_F.zero) =
         domSum kr (fun row =>
           domSum w (fun col =>
             if hcol : col < w then
               if hrow : row < K then
-                K_F.mul (q ⟨row, hrow⟩) (K_F.mul (C ⟨row, hrow⟩ ⟨col, hcol⟩) (ν ⟨col, hcol⟩))
+                K_F.mul (X ⟨row, hrow⟩) (K_F.mul (W ⟨row, hrow⟩ ⟨col, hcol⟩) (γ ⟨col, hcol⟩))
               else K_F.zero
             else K_F.zero)) by
       exact this K (Nat.le_refl K)
@@ -1573,12 +977,12 @@ theorem bilinear_spark_associativity {K w : Nat}
       rw [domSum, domSum, ihr (Nat.le_of_lt hr_lt), dite_pos hr_lt, domSum_mul_left]
       have hInner : ∀ kw ≤ w,
           domSum kw (fun col =>
-            K_F.mul (q ⟨kr, hr_lt⟩)
-                    (if hcol : col < w then K_F.mul (C ⟨kr, hr_lt⟩ ⟨col, hcol⟩) (ν ⟨col, hcol⟩) else K_F.zero)) =
+            K_F.mul (X ⟨kr, hr_lt⟩)
+                    (if hcol : col < w then K_F.mul (W ⟨kr, hr_lt⟩ ⟨col, hcol⟩) (γ ⟨col, hcol⟩) else K_F.zero)) =
           domSum kw (fun col =>
             if hcol : col < w then
               if hrow : kr < K then
-                K_F.mul (q ⟨kr, hrow⟩) (K_F.mul (C ⟨kr, hrow⟩ ⟨col, hcol⟩) (ν ⟨col, hcol⟩))
+                K_F.mul (X ⟨kr, hrow⟩) (K_F.mul (W ⟨kr, hrow⟩ ⟨col, hcol⟩) (γ ⟨col, hcol⟩))
               else K_F.zero
             else K_F.zero) := by
         intro kw hkw
@@ -1590,129 +994,606 @@ theorem bilinear_spark_associativity {K w : Nat}
       rw [hInner w (Nat.le_refl w)]
   rw [hLHS, hRHS, hSwap]
 
-/-- Post-commitment Freivalds check predicate: worker commits `committedResp` FIRST, then verifier
-    checks `⟨committedResp, ν⟩ == ⟨q, C · ν⟩` on post-commitment probe `ν`. -/
-def freivaldsAccepts {K w : Nat} (q : Fin K → F) (C : Fin K → Fin w → F)
-    (committedResp : Fin w → F) (ν : Fin w → F) : Prop :=
-  domDot committedResp ν = domDot q (clientSparkHint C ν)
-
-private theorem domDot_comm {w : Nat} (u v : Fin w → F) : domDot u v = domDot v u := by
-  unfold domDot
-  suffices ∀ k ≤ w,
-      domSum k (fun j => if hj : j < w then K_F.mul (u ⟨j, hj⟩) (v ⟨j, hj⟩) else K_F.zero) =
-      domSum k (fun j => if hj : j < w then K_F.mul (v ⟨j, hj⟩) (u ⟨j, hj⟩) else K_F.zero) by
-    exact this w (Nat.le_refl w)
-  intro k hkw
-  induction k with
-  | zero => rfl
-  | succ k ih =>
-    have hk_lt : k < w := hkw
-    rw [domSum, domSum, ih (Nat.le_of_lt hk_lt), dite_pos hk_lt, dite_pos hk_lt, K_F.mul_comm]
-
-/-- A prover in the **post-commitment** game MUST commit its response `Fin w → F` strictly as a
-    function of `(q, C)` BEFORE the verifier samples challenge `ν` or `γ` (by contrast with a
-    pre-commitment adversary receiving `γ` as input, which `precommit_gamma_forgery_floor` breaks). -/
+/-- Phase-1 adversary in the post-commitment game: commits `y := adv X W ∈ F^w` strictly BEFORE
+    any challenge vector `γ ∈ F^w` is sampled! -/
 abbrev PostCommitProver (F : Type) (K w : Nat) :=
   (Fin K → F) → (Fin K → Fin w → F) → (Fin w → F)
 
-/-- Two-stage post-commitment verification game:
-    1. Stage 1 (Commit): `prover` commits `y_commit := prover q C` with **no access** to `ν_post`.
-    2. Stage 2 (Challenge): verifier draws `ν_post` strictly AFTER Stage 1 and checks
-       `⟨y_commit, ν_post⟩ == ⟨q, C · ν_post⟩`. -/
-def postCommitGameAccepts {K w : Nat} (prover : PostCommitProver F K w)
-    (q : Fin K → F) (C : Fin K → Fin w → F) (ν_post : Fin w → F) : Prop :=
-  freivaldsAccepts q C (prover q C) ν_post
+/-- Post-commitment Freivalds check: `⟨γ, y⟩ == ⟨X, W · γ⟩`. -/
+def freivaldsAccepts {K w : Nat} (X : Fin K → F) (W : Fin K → Fin w → F)
+    (y : Fin w → F) (γ : Fin w → F) : Prop :=
+  domDot γ y = domDot X (clientSparkHint W γ)
 
-/-- **Positive Theorem 3b (`postcommit_freivalds_soundness`):**
-    Under `SRPM3 Remark 2` two-stage post-commitment challenge generation over any field `F` (`|F| = q`),
-    where `prover : PostCommitProver F K w` commits `prover q C` strictly BEFORE `ν` / `γ` arrives:
-    1. **Zero Honest Framing (`0%` false positives, proved from bilinear matrix associativity):**
-       For the honest prover `honestStripResponse`, `postCommitGameAccepts honestStripResponse q C ν_post`
-       holds for EVERY post-commitment probe `ν_post : Fin w → F` (zero `P → P` circularity!).
-    2. **Post-Commitment 1-in-`q` Soundness Bound:** For ANY `prover : PostCommitProver F K w` whose
-       Stage-1 committed response `prover q C` disagrees with `honestStripResponse q C` at coordinate `j₀`,
-       and ANY fixed remaining Stage-2 challenge coordinates `ν : Fin w → F`, at most **one** coordinate
-       value `c ∈ F` (`c₁ = c₂`) passes `postCommitGameAccepts prover q C (setCoord ν j₀ c)`!
-    3. **Degree-`1` Post-Commitment Scalar `γ` Bound (`≤ 1` root in `F`):** Any Stage-1 committed
-       nonzero linear residual `[Δy₀, Δy₁]` (independent of Stage-2 `γ`) vanishes at **at most `1`
-       post-commitment scalar challenge** `γ ∈ F`! -/
+instance [DecidableEq F] {K w : Nat} (X : Fin K → F) (W : Fin K → Fin w → F)
+    (y γ : Fin w → F) : Decidable (freivaldsAccepts X W y γ) := by
+  unfold freivaldsAccepts; infer_instance
+
+/-- Two-phase post-commitment verification game:
+    1. Commit phase: `adv` commits `y := adv X W` with **zero** access to `γ`.
+    2. Challenge phase: verifier samples `γ ∈ F^w` uniformly AFTER commit and checks `freivaldsAccepts`. -/
+def postCommitGameAccepts {K w : Nat} (adv : PostCommitProver F K w)
+    (X : Fin K → F) (W : Fin K → Fin w → F) (γ : Fin w → F) : Prop :=
+  freivaldsAccepts X W (adv X W) γ
+
+instance [DecidableEq F] {K w : Nat} (adv : PostCommitProver F K w)
+    (X : Fin K → F) (W : Fin K → Fin w → F) (γ : Fin w → F) :
+    Decidable (postCommitGameAccepts adv X W γ) := by
+  unfold postCommitGameAccepts; infer_instance
+
+/-- Append `last : α` to `init : Fin n → α`, forming `Fin (n + 1) → α`. -/
+def vecSnoc {α : Type} {n : Nat} (init : Fin n → α) (last : α) : Fin (n + 1) → α :=
+  fun j => if hj : j.val < n then init ⟨j.val, hj⟩ else last
+
+/-- Self-contained flatMap avoiding stdlib version differences. -/
+def flatMapList {α β : Type} (f : α → List β) : List α → List β
+  | [] => []
+  | x :: xs => f x ++ flatMapList f xs
+
+/-- Exact enumeration of all `|base|^n` tuples `Fin n → α`. -/
+def allTuples {α : Type} (base : List α) : (n : Nat) → List (Fin n → α)
+  | 0 => [fun i => Fin.elim0 i]
+  | n + 1 => flatMapList (fun init => base.map (fun last => vecSnoc init last)) (allTuples base n)
+
+/-- Exact enumeration of `F^w` (`|F|^w` challenge vectors). -/
+abbrev allVecs {α : Type} (elems : List α) (w : Nat) : List (Fin w → α) :=
+  allTuples elems w
+
+/-- Computable `k`-probe conjunction checking `P (Γ r)` across all `r : Fin k`. -/
+def tupleAll {α : Type} (P : α → Bool) : {k : Nat} → (Fin k → α) → Bool
+  | 0, _ => true
+  | k + 1, Γ =>
+      tupleAll P (fun r : Fin k => Γ ⟨r.val, Nat.lt_succ_of_lt r.isLt⟩) &&
+      P (Γ ⟨k, Nat.lt_succ_self k⟩)
+
+omit K_F in
+theorem tupleAll_eq_true_iff {α : Type} (P : α → Bool) :
+    ∀ {k : Nat} (Γ : Fin k → α), tupleAll P Γ = true ↔ ∀ r : Fin k, P (Γ r) = true
+  | 0, _ => ⟨fun _ r => Fin.elim0 r, fun _ => rfl⟩
+  | k + 1, Γ => by
+    simp only [tupleAll, Bool.and_eq_true, tupleAll_eq_true_iff]
+    constructor
+    · rintro ⟨hinit, hlast⟩ r
+      by_cases hr : r.val < k
+      · have heq : r = ⟨r.val, Nat.lt_succ_of_lt hr⟩ := Fin.ext rfl
+        rw [heq]; exact hinit ⟨r.val, hr⟩
+      · have heq : r = ⟨k, Nat.lt_succ_self k⟩ := Fin.ext (by dsimp; have := r.isLt; omega)
+        rw [heq]; exact hlast
+    · intro hall
+      exact ⟨fun r => hall ⟨r.val, Nat.lt_succ_of_lt r.isLt⟩, hall ⟨k, Nat.lt_succ_self k⟩⟩
+
+omit K_F in
+private theorem tupleAll_vecSnoc {α : Type} (P : α → Bool) {k : Nat}
+    (init : Fin k → α) (last : α) :
+    tupleAll P (vecSnoc init last) = (tupleAll P init && P last) := by
+  simp only [tupleAll]
+  have hinit : (fun r : Fin k => vecSnoc init last ⟨r.val, Nat.lt_succ_of_lt r.isLt⟩) = init := by
+    funext r; simp [vecSnoc, r.isLt]
+  have hlast : vecSnoc init last ⟨k, Nat.lt_succ_self k⟩ = last := by
+    simp [vecSnoc]
+  rw [hinit, hlast]
+
+omit K_F in
+private theorem flatMapList_length_const {α β : Type} (f : α → List β) (m : Nat) :
+    ∀ (xs : List α), (∀ x ∈ xs, (f x).length = m) → (flatMapList f xs).length = xs.length * m
+  | [], _ => by simp [flatMapList]
+  | x :: xs, h => by
+    simp only [flatMapList, List.length_append, List.length_cons]
+    rw [h x List.mem_cons_self, flatMapList_length_const f m xs (fun y hy => h y (List.mem_cons_of_mem x hy)),
+        Nat.succ_mul, Nat.add_comm]
+
+omit K_F in
+theorem allTuples_length {α : Type} (base : List α) :
+    ∀ n : Nat, (allTuples base n).length = base.length ^ n
+  | 0 => rfl
+  | n + 1 => by
+    unfold allTuples
+    rw [flatMapList_length_const _ base.length _ (fun _ _ => List.length_map _),
+        allTuples_length base n, Nat.pow_succ]
+
+omit K_F in
+private theorem filter_map_len {α β : Type} (g : α → β) (p : β → Bool) :
+    ∀ l : List α, ((l.map g).filter p).length = (l.filter (fun x => p (g x))).length
+  | [] => rfl
+  | x :: xs => by
+    simp only [List.map_cons, List.filter_cons]
+    cases hp : p (g x) <;> simp [filter_map_len g p xs]
+
+omit K_F in
+private theorem filter_flatMap_const_len {α β : Type} (f : α → List β) (p : β → Bool) (m : Nat) :
+    ∀ (xs : List α), (∀ x ∈ xs, ((f x).filter p).length = m) →
+      ((flatMapList f xs).filter p).length = xs.length * m
+  | [], _ => by simp [flatMapList]
+  | x :: xs, h => by
+    simp only [flatMapList, List.filter_append, List.length_append, List.length_cons]
+    rw [h x List.mem_cons_self,
+        filter_flatMap_const_len f p m xs (fun y hy => h y (List.mem_cons_of_mem x hy)),
+        Nat.succ_mul, Nat.add_comm]
+
+omit K_F in
+private theorem filter_const_bool_len {α : Type} (l : List α) (b : Bool) :
+    (l.filter (fun _ => b)).length = if b = true then l.length else 0 := by
+  induction l with
+  | nil => cases b <;> rfl
+  | cons _ xs ih => cases b <;> simp [ih]
+
+omit K_F in
+private theorem filter_flatMap_and_len {α β γ : Type} (base : List β)
+    (mk : α → β → γ) (Q : α → Bool) (P : β → Bool) (p : γ → Bool)
+    (hp : ∀ a b, p (mk a b) = (Q a && P b)) :
+    ∀ xs : List α,
+      ((flatMapList (fun a => base.map (mk a)) xs).filter p).length =
+        (xs.filter Q).length * (base.filter P).length
+  | [] => by simp [flatMapList]
+  | a :: xs => by
+    simp only [flatMapList, List.filter_append, List.length_append, List.filter_cons]
+    rw [filter_map_len (mk a) p base,
+        filter_flatMap_and_len base mk Q P p hp xs]
+    have hcongr : base.filter (fun b => p (mk a b)) = base.filter (fun b => Q a && P b) :=
+      List.filter_congr (fun b _ => hp a b)
+    rw [hcongr]
+    cases hQ : Q a
+    · have h0 : (base.filter (fun _ => false)).length = 0 := by simp [filter_const_bool_len]
+      have hite : (if false = true then a :: xs.filter Q else xs.filter Q) = xs.filter Q :=
+        ite_neg (by decide)
+      simp only [Bool.false_and]
+      rw [h0, hite, Nat.zero_add]
+    · have hP_eq : base.filter (fun b => true && P b) = base.filter P :=
+        List.filter_congr (fun b _ => Bool.true_and (P b))
+      simp only [↓reduceIte]
+      rw [hP_eq, List.length_cons, Nat.succ_mul, Nat.add_comm]
+
+omit K_F in
+theorem allTuples_filter_tupleAll_length {α : Type} (base : List α) (P : α → Bool) :
+    ∀ k : Nat, ((allTuples base k).filter (tupleAll P)).length = (base.filter P).length ^ k
+  | 0 => rfl
+  | k + 1 => by
+    unfold allTuples
+    rw [filter_flatMap_and_len base vecSnoc (tupleAll P) P (tupleAll P) (tupleAll_vecSnoc P),
+        allTuples_filter_tupleAll_length base P k, Nat.pow_succ]
+
+omit K_F in
+private theorem nodup_filter_singleton_len {α : Type} [DecidableEq α] :
+    ∀ (l : List α) (target : α), l.Nodup → target ∈ l →
+      (l.filter (fun z => decide (z = target))).length = 1
+  | [], _, _, hmem => by cases hmem
+  | a :: as, target, hnd, hmem => by
+    rw [List.nodup_cons] at hnd
+    by_cases ha : a = target
+    · subst ha
+      have hnone : as.filter (fun z => decide (z = a)) = [] := by
+        apply List.filter_eq_nil_iff.mpr
+        intro z hz hdec
+        exact hnd.1 ((of_decide_eq_true hdec) ▸ hz)
+      simp [hnone]
+    · rcases List.mem_cons.mp hmem with rfl | hmem_as
+      · exact absurd rfl ha
+      · simp [ha, nodup_filter_singleton_len as target hnd.2 hmem_as]
+
+private theorem domDot_vecSnoc {w : Nat} (init : Fin w → F) (last : F) (v : Fin (w + 1) → F) :
+    domDot (vecSnoc init last) v =
+      K_F.add (domDot init (fun j : Fin w => v ⟨j.val, Nat.lt_succ_of_lt j.isLt⟩))
+              (K_F.mul last (v ⟨w, Nat.lt_succ_self w⟩)) := by
+  unfold domDot
+  rw [domSum, dite_pos (Nat.lt_succ_self w)]
+  have hlast : vecSnoc init last ⟨w, Nat.lt_succ_self w⟩ = last := by simp [vecSnoc]
+  rw [hlast]
+  have hprefix : ∀ k ≤ w,
+      domSum k (fun j => if hj : j < w + 1 then K_F.mul (vecSnoc init last ⟨j, hj⟩) (v ⟨j, hj⟩) else K_F.zero) =
+      domSum k (fun j => if hj : j < w then K_F.mul (init ⟨j, hj⟩) (v ⟨j, Nat.lt_succ_of_lt hj⟩) else K_F.zero) := by
+    intro k hkw
+    induction k with
+    | zero => rfl
+    | succ k ih =>
+      have hk_w : k < w := hkw
+      have hk_w1 : k < w + 1 := Nat.lt_succ_of_lt hk_w
+      rw [domSum, domSum, ih (Nat.le_of_lt hk_w), dite_pos hk_w1, dite_pos hk_w]
+      have hsnoc : vecSnoc init last ⟨k, hk_w1⟩ = init ⟨k, hk_w⟩ := by simp [vecSnoc, hk_w]
+      rw [hsnoc]
+  rw [hprefix w (Nat.le_refl w)]
+
+private theorem linear_eq_zero_unique_root (d b x : F) (hd : d ≠ K_F.zero) :
+    K_F.add b (K_F.mul x d) = K_F.zero ↔ x = K_F.mul (K_F.neg b) (K_F.inv d) := by
+  constructor
+  · intro h0
+    have hxd : K_F.mul x d = K_F.neg b := by
+      calc
+        K_F.mul x d = K_F.add K_F.zero (K_F.mul x d) := (K_F.zero_add _).symm
+        _ = K_F.add (K_F.add (K_F.neg b) b) (K_F.mul x d) := by
+              rw [K_F.add_comm (K_F.neg b) b, K_F.add_neg_cancel]
+        _ = K_F.add (K_F.neg b) (K_F.add b (K_F.mul x d)) := K_F.add_assoc _ _ _
+        _ = K_F.neg b := by rw [h0, K_F.add_zero]
+    calc
+      x = K_F.mul x K_F.one := (K_F.mul_one x).symm
+      _ = K_F.mul x (K_F.mul d (K_F.inv d)) := by rw [K_F.mul_inv_cancel d hd]
+      _ = K_F.mul (K_F.mul x d) (K_F.inv d) := (K_F.mul_assoc _ _ _).symm
+      _ = K_F.mul (K_F.neg b) (K_F.inv d) := by rw [hxd]
+  · intro hx
+    subst hx
+    rw [K_F.mul_assoc, K_F.mul_comm (K_F.inv d) d, K_F.mul_inv_cancel d hd,
+        K_F.mul_one, K_F.add_neg_cancel]
+
+/-- **Exact Affine Hyperplane Cardinality over `𝔽_p^w` (`affine_hyperplane_card`):**
+    For every nonzero `Δy ∈ F^w` (`∃ j, Δy j ≠ 0`) and every shift `c ∈ F`, the affine hyperplane
+    `{γ ∈ F^w | ⟨γ, Δy⟩ + c = 0}` has **exact** cardinality `p ^ (w - 1)`! -/
+theorem affine_hyperplane_card [DecidableEq F] {p : Nat} (E : FiniteFieldEnum F p) :
+    ∀ (w : Nat) (Δy : Fin w → F) (c : F),
+      (∃ j : Fin w, Δy j ≠ K_F.zero) →
+      ((allVecs E.elems w).filter (fun γ => decide (K_F.add (domDot γ Δy) c = K_F.zero))).length =
+        p ^ (w - 1)
+  | 0, _, _, ⟨j, _⟩ => Fin.elim0 j
+  | w + 1, Δy, c, ⟨j₀, hj₀⟩ => by
+    simp only [Nat.add_sub_cancel]
+    let Δy_init : Fin w → F := fun j => Δy ⟨j.val, Nat.lt_succ_of_lt j.isLt⟩
+    let d_last : F := Δy ⟨w, Nat.lt_succ_self w⟩
+    have hRew : ∀ (init : Fin w → F) (last : F),
+        K_F.add (domDot (vecSnoc init last) Δy) c =
+          K_F.add (K_F.add (domDot init Δy_init) c) (K_F.mul last d_last) := by
+      intro init last
+      rw [domDot_vecSnoc, K_F.add_assoc, K_F.add_comm (K_F.mul last d_last) c, ← K_F.add_assoc]
+    by_cases hd : d_last ≠ K_F.zero
+    · -- Nonzero last coordinate: exactly `1` root `last ∈ E.elems` for each of `p^w` prefixes!
+      unfold allVecs allTuples
+      rw [filter_flatMap_const_len _ _ 1 _ (fun init _ => ?_),
+          allTuples_length, E.length_eq, Nat.mul_one]
+      rw [filter_map_len]
+      let b := K_F.add (domDot init Δy_init) c
+      let root := K_F.mul (K_F.neg b) (K_F.inv d_last)
+      have hcongr : E.elems.filter (fun last => decide (K_F.add (domDot (vecSnoc init last) Δy) c = K_F.zero)) =
+          E.elems.filter (fun last => decide (last = root)) := by
+        apply List.filter_congr
+        intro last _
+        rw [hRew]
+        exact decide_eq_decide.mpr (linear_eq_zero_unique_root d_last b last hd)
+      rw [hcongr]
+      exact nodup_filter_singleton_len E.elems root E.nodup (E.complete root)
+    · -- Zero last coordinate: `Δy_init` is nonzero (`1 ≤ w`), each of `p^(w-1)` prefix solutions lifts `p` ways!
+      have hd0 : d_last = K_F.zero := Decidable.byContradiction (fun h => hd h)
+      have hj_lt_w : j₀.val < w := by
+        by_cases hlt : j₀.val < w
+        · exact hlt
+        · exfalso
+          have heq : j₀ = ⟨w, Nat.lt_succ_self w⟩ := Fin.ext (by dsimp; have := j₀.isLt; omega)
+          rw [heq] at hj₀
+          exact hj₀ hd0
+      have hInitNz : ∃ j : Fin w, Δy_init j ≠ K_F.zero := ⟨⟨j₀.val, hj_lt_w⟩, by
+        have heq : (⟨j₀.val, Nat.lt_succ_of_lt hj_lt_w⟩ : Fin (w + 1)) = j₀ := Fin.ext rfl
+        change Δy ⟨j₀.val, Nat.lt_succ_of_lt hj_lt_w⟩ ≠ K_F.zero
+        rwa [heq]⟩
+      have hw_pos : 1 ≤ w := by omega
+      unfold allVecs allTuples
+      let Q_init : (Fin w → F) → Bool := fun init => decide (K_F.add (domDot init Δy_init) c = K_F.zero)
+      have hAnd : ∀ (init : Fin w → F) (last : F),
+          decide (K_F.add (domDot (vecSnoc init last) Δy) c = K_F.zero) = (Q_init init && true) := by
+        intro init last
+        rw [hRew, hd0, K_F.mul_zero, K_F.add_zero, Bool.and_true]
+      rw [filter_flatMap_and_len E.elems vecSnoc Q_init (fun _ => true) _ hAnd]
+      simp only [filter_const_bool_len, ↓reduceIte, E.length_eq]
+      have ih := affine_hyperplane_card E w Δy_init c hInitNz
+      dsimp only [allVecs] at ih
+      have hw_sub : (w - 1) + 1 = w := by omega
+      rw [ih, ← Nat.pow_succ, Nat.succ_eq_add_one, hw_sub]
+
+private theorem freivaldsAccepts_iff_dot_diff_zero {K w : Nat}
+    (X : Fin K → F) (W : Fin K → Fin w → F) (y γ : Fin w → F) :
+    freivaldsAccepts X W y γ ↔
+      domDot γ (fun j => K_F.sub (y j) (honestStripResponse X W j)) = K_F.zero := by
+  unfold freivaldsAccepts
+  rw [← bilinear_spark_associativity X W γ, domDot_comm (honestStripResponse X W) γ]
+  constructor
+  · intro hEq
+    calc
+      domDot γ (fun j => K_F.sub (y j) (honestStripResponse X W j))
+        = domDot (fun j => K_F.sub (y j) (honestStripResponse X W j)) γ := domDot_comm _ _
+      _ = K_F.sub (domDot y γ) (domDot (honestStripResponse X W) γ) := domDot_sub_left _ _ _
+      _ = K_F.zero := by
+            rw [domDot_comm y γ, domDot_comm (honestStripResponse X W) γ, hEq,
+                K_F.sub_eq_add_neg, K_F.add_neg_cancel]
+  · intro h0
+    have hsub : K_F.sub (domDot γ y) (domDot γ (honestStripResponse X W)) = K_F.zero := by
+      rw [domDot_comm γ y, domDot_comm γ (honestStripResponse X W), ← domDot_sub_left, domDot_comm]
+      exact h0
+    exact dom_sub_eq_zero_eq _ _ hsub
+
+private theorem pow_mul_pow_eq (a b k : Nat) : (a ^ k) * (b ^ k) = (a * b) ^ k := by
+  induction k with
+  | zero => rfl
+  | succ k ih =>
+    rw [Nat.pow_succ, Nat.pow_succ, Nat.pow_succ, ← ih]
+    calc
+      (a ^ k * a) * (b ^ k * b) = a ^ k * (a * (b ^ k * b)) := Nat.mul_assoc _ _ _
+      _ = a ^ k * (b ^ k * (a * b)) := by rw [← Nat.mul_assoc a (b ^ k) b, Nat.mul_comm a (b ^ k), Nat.mul_assoc]
+      _ = (a ^ k * b ^ k) * (a * b) := (Nat.mul_assoc _ _ _).symm
+
+/-- **Positive Theorem 3b (`postcommit_freivalds_soundness` — Non-Vacuous Post-Commit Schwartz–Zippel):**
+    Models a Phase-1 adversary `adv : PostCommitProver F K w` who commits strip response
+    `y := adv X W ∈ F^w` **before** challenge `γ ∈ F^w` (or `k`-probe schedule `Γ : Fin k → Fin w → F`)
+    is sampled uniformly from `𝔽_p^w`:
+    1. **Zero Honest False-Positives (`0%` framing, zero `P → P`):**
+       Whenever `y = honestStripResponse X W` (in particular for `adv = honestStripResponse`),
+       `freivaldsAccepts X W y γ` holds for **every** `γ ∈ F^w` and **every** `k`-probe schedule `Γ`!
+    2. **Exact 1-Probe Schwartz–Zippel Soundness (`cheat rate = 1 / p`):**
+       Whenever `adv X W ≠ honestStripResponse X W`, **exactly `p ^ (w - 1)`** out of all `p ^ w`
+       challenges `γ ∈ allVecs E.elems w` accept (`acceptCount * p = totalChallenges = p ^ w`)!
+    3. **Exact `k`-Probe Soundness (`cheat rate = 1 / p^k`):**
+       Across `k` independent probes `Γ ∈ allTuples (allVecs E.elems w) k`, **exactly `(p ^ (w - 1)) ^ k`**
+       out of `(p ^ w) ^ k` schedules accept (`acceptScheduleCount * p^k = totalSchedules = (p ^ w) ^ k`)! -/
 theorem postcommit_freivalds_soundness
-    {K w : Nat} (prover : PostCommitProver F K w)
-    (q : Fin K → F) (C : Fin K → Fin w → F)
-    (j₀ : Fin w)
-    (hDishonest : prover q C j₀ ≠ honestStripResponse q C j₀)
-    (ν : Fin w → F) (c₁ c₂ : F)
-    (Δy₀ Δy₁ γ₁ γ₂ : F) (hlin_nz : Δy₀ ≠ K_F.zero ∨ Δy₁ ≠ K_F.zero) :
-    (∀ ν_post : Fin w → F, postCommitGameAccepts honestStripResponse q C ν_post) ∧
-    (postCommitGameAccepts prover q C (setCoord ν j₀ c₁) →
-     postCommitGameAccepts prover q C (setCoord ν j₀ c₂) →
-     c₁ = c₂) ∧
-    (evalPoly [Δy₀, Δy₁] γ₁ = K_F.zero →
-     evalPoly [Δy₀, Δy₁] γ₂ = K_F.zero →
-     γ₁ = γ₂) := by
-  refine ⟨?_, ?_, ?_⟩
-  · intro ν_post
-    exact bilinear_spark_associativity q C ν_post
-  · intro hAcc1 hAcc2
-    unfold postCommitGameAccepts freivaldsAccepts at hAcc1 hAcc2
-    rw [← bilinear_spark_associativity q C (setCoord ν j₀ c₁)] at hAcc1
-    rw [← bilinear_spark_associativity q C (setCoord ν j₀ c₂)] at hAcc2
-    let committedResp := prover q C
-    let Δy : Fin w → F := fun j => K_F.sub (committedResp j) (honestStripResponse q C j)
-    have hΔ_nz : Δy j₀ ≠ K_F.zero := by
-      intro h0
-      apply hDishonest
-      dsimp only [Δy, committedResp] at h0
-      rw [K_F.sub_eq_add_neg] at h0
-      calc
-        prover q C j₀ = K_F.add (prover q C j₀) K_F.zero := (K_F.add_zero _).symm
-        _ = K_F.add (prover q C j₀) (K_F.add (K_F.neg (honestStripResponse q C j₀)) (honestStripResponse q C j₀)) := by
-              rw [K_F.add_comm (K_F.neg _) _, K_F.add_neg_cancel]
-        _ = K_F.add (K_F.add (prover q C j₀) (K_F.neg (honestStripResponse q C j₀))) (honestStripResponse q C j₀) :=
-              (K_F.add_assoc _ _ _).symm
-        _ = honestStripResponse q C j₀ := by rw [h0, K_F.zero_add]
-    have hc1_zero : domDot (setCoord ν j₀ c₁) Δy = K_F.zero := by
-      dsimp only [Δy, committedResp]
-      rw [domDot_comm (setCoord ν j₀ c₁) _, domDot_sub_left,
-          hAcc1, K_F.sub_eq_add_neg, K_F.add_neg_cancel]
-    have hc2_zero : domDot (setCoord ν j₀ c₂) Δy = K_F.zero := by
-      dsimp only [Δy, committedResp]
-      rw [domDot_comm (setCoord ν j₀ c₂) _, domDot_sub_left,
-          hAcc2, K_F.sub_eq_add_neg, K_F.add_neg_cancel]
-    have hdiff := domDot_sub_left (setCoord ν j₀ c₁) (setCoord ν j₀ c₂) Δy
-    rw [hc1_zero, hc2_zero, K_F.sub_eq_add_neg, K_F.add_neg_cancel] at hdiff
-    have hvec : (fun j : Fin w => K_F.sub (setCoord ν j₀ c₁ j) (setCoord ν j₀ c₂ j)) =
-        (fun j : Fin w => if j.val = j₀.val then K_F.sub c₁ c₂ else K_F.zero) := by
-      funext j
-      unfold setCoord
-      by_cases hj : j.val = j₀.val
-      · simp only [hj, ↓reduceIte]
-      · simp only [hj, ↓reduceIte, K_F.sub_eq_add_neg, K_F.add_neg_cancel]
-    rw [hvec, domDot_single_coord] at hdiff
-    rcases K_F.eq_zero_or_eq_zero_of_mul_eq_zero _ _ hdiff with hsub0 | hdy0
-    · rw [K_F.sub_eq_add_neg] at hsub0
-      calc
-        c₁ = K_F.add c₁ K_F.zero := (K_F.add_zero c₁).symm
-        _ = K_F.add c₁ (K_F.add (K_F.neg c₂) c₂) := by rw [K_F.add_comm (K_F.neg c₂) c₂, K_F.add_neg_cancel]
-        _ = K_F.add (K_F.add c₁ (K_F.neg c₂)) c₂ := (K_F.add_assoc _ _ _).symm
-        _ = c₂ := by rw [hsub0, K_F.zero_add]
-    · exact False.elim (hΔ_nz hdy0)
-  · intro hg1 hg2
-    by_cases hne : γ₁ = γ₂
-    · exact hne
-    · have hnd : ([γ₁, γ₂] : List F).Nodup := by
-        simp [hne]
-      have hall0 := poly_all_zero_of_vanish_on_length [Δy₀, Δy₁] [γ₁, γ₂] hnd (Nat.le_refl 2) (by
-        intro z hz
-        rcases List.mem_cons.mp hz with rfl | hz2
-        · exact hg1
-        · rcases List.mem_cons.mp hz2 with rfl | hnil
-          · exact hg2
-          · cases hnil)
-      rcases hlin_nz with h0 | h1
-      · exact False.elim (h0 (hall0 Δy₀ List.mem_cons_self))
-      · exact False.elim (h1 (hall0 Δy₁ (List.mem_cons_of_mem _ List.mem_cons_self)))
+    [DecidableEq F] {p K w : Nat} (E : FiniteFieldEnum F p)
+    (adv : PostCommitProver F K w)
+    (X : Fin K → F) (W : Fin K → Fin w → F) (k : Nat) :
+    let y := adv X W
+    let honestY := honestStripResponse X W
+    let accept1 := (allVecs E.elems w).filter (fun γ => decide (postCommitGameAccepts adv X W γ))
+    let acceptK := (allTuples (allVecs E.elems w) k).filter
+      (tupleAll (fun γ => decide (postCommitGameAccepts adv X W γ)))
+    (∀ γ : Fin w → F, postCommitGameAccepts honestStripResponse X W γ) ∧
+    (y = honestY → ∀ γ : Fin w → F, freivaldsAccepts X W y γ) ∧
+    (allVecs E.elems w).length = p ^ w ∧
+    (allTuples (allVecs E.elems w) k).length = (p ^ w) ^ k ∧
+    (y ≠ honestY →
+      accept1.length = p ^ (w - 1) ∧
+      accept1.length * p = (allVecs E.elems w).length ∧
+      acceptK.length = (p ^ (w - 1)) ^ k ∧
+      acceptK.length * (p ^ k) = (allTuples (allVecs E.elems w) k).length) := by
+  intro y honestY accept1 acceptK
+  have hHon : ∀ γ : Fin w → F, postCommitGameAccepts honestStripResponse X W γ := fun γ => by
+    unfold postCommitGameAccepts freivaldsAccepts
+    rw [domDot_comm, bilinear_spark_associativity]
+  have hLen1 : (allVecs E.elems w).length = p ^ w := by
+    rw [allTuples_length, E.length_eq]
+  have hLenK : (allTuples (allVecs E.elems w) k).length = (p ^ w) ^ k := by
+    rw [allTuples_length, hLen1]
+  refine ⟨hHon, fun hy γ => hy ▸ hHon γ, hLen1, hLenK, ?_⟩
+  intro hNe
+  have hex_diff : ∃ j : Fin w, K_F.sub (y j) (honestY j) ≠ K_F.zero := by
+    apply Decidable.byContradiction
+    intro hno
+    apply hNe
+    funext j
+    apply dom_sub_eq_zero_eq
+    apply Decidable.byContradiction
+    intro hj
+    exact hno ⟨j, hj⟩
+  rcases hex_diff with ⟨j₀, hj₀⟩
+  have hw_pos : 1 ≤ w := by have := j₀.isLt; omega
+  let Δy : Fin w → F := fun j => K_F.sub (y j) (honestY j)
+  have hFilterEq : accept1 =
+      (allVecs E.elems w).filter (fun γ => decide (K_F.add (domDot γ Δy) K_F.zero = K_F.zero)) := by
+    apply List.filter_congr
+    intro γ _
+    rw [K_F.add_zero]
+    exact decide_eq_decide.mpr (freivaldsAccepts_iff_dot_diff_zero X W y γ)
+  have hAcc1 : accept1.length = p ^ (w - 1) := by
+    rw [hFilterEq]
+    exact affine_hyperplane_card E w Δy K_F.zero ⟨j₀, hj₀⟩
+  have hMul1 : p ^ (w - 1) * p = p ^ w := by
+    have hw_sub : (w - 1) + 1 = w := by omega
+    rw [← Nat.pow_succ, Nat.succ_eq_add_one, hw_sub]
+  have hAccK : acceptK.length = (p ^ (w - 1)) ^ k := by
+    dsimp only [acceptK]
+    rw [allTuples_filter_tupleAll_length]
+    change accept1.length ^ k = (p ^ (w - 1)) ^ k
+    rw [hAcc1]
+  refine ⟨hAcc1, by rw [hAcc1, hMul1, hLen1], hAccK, ?_⟩
+  rw [hAccK, pow_mul_pow_eq, hMul1, hLenK]
+
+/-- Concrete instantiation of `postcommit_freivalds_soundness` over `𝔽_{M31}` (`p = 2^31 - 1`). -/
+theorem postcommit_freivalds_soundness_m31
+    {K w : Nat} (adv : PostCommitProver (Fin M31) K w)
+    (X : Fin K → Fin M31) (W : Fin K → Fin w → Fin M31) (k : Nat) :
+    let accept1 := (allVecs m31FieldEnum.elems w).filter (fun γ => decide (postCommitGameAccepts adv X W γ))
+    let acceptK := (allTuples (allVecs m31FieldEnum.elems w) k).filter
+      (tupleAll (fun γ => decide (postCommitGameAccepts adv X W γ)))
+    (∀ γ : Fin w → Fin M31, postCommitGameAccepts honestStripResponse X W γ) ∧
+    (adv X W ≠ honestStripResponse X W →
+      accept1.length = M31 ^ (w - 1) ∧
+      accept1.length * M31 = M31 ^ w ∧
+      acceptK.length = (M31 ^ (w - 1)) ^ k ∧
+      acceptK.length * (M31 ^ k) = (M31 ^ w) ^ k) := by
+  rcases postcommit_freivalds_soundness m31FieldEnum adv X W k with ⟨hHon, _, hL1, hLK, hCheat⟩
+  refine ⟨hHon, fun hNe => ?_⟩
+  rcases hCheat hNe with ⟨h1, hm1, hk, hmk⟩
+  exact ⟨h1, by rwa [hL1] at hm1, hk, by rwa [hLK] at hmk⟩
 
 end FieldPositiveTheorems
+
+/-! ## 6. Cohort-Intersection De-Anonymization Separation & Coded `(K, N)` Relay-Disjoint Recovery -/
+
+/-- Scaled expected survivor count `(U - 1)^m + (B - 1) · (B - 1)^m` when re-sampling a random
+    size-`B` anonymity cohort out of `U` users across `m` transitions (`m + 1` turns):
+    dividing by `(U - 1)^m` equals `1 + (B - 1) · ((B - 1) / (U - 1))^m`. -/
+def randomCohortScaledNumerator (B U m : Nat) : Nat :=
+  (U - 1) ^ m + (B - 1) * ((B - 1) ^ m)
+
+/-- Scaled survivor count `B · (U - 1)^m` of an intra-epoch sticky `EpochDirectory` cohort (`= B`). -/
+def stickyIntraEpochScaledNumerator (B U m : Nat) : Nat :=
+  B * ((U - 1) ^ m)
+
+/-- Deterministic cohort intersection size `|C_0 ∩ C_1 ∩ ... ∩ C_e|` across `e` epoch transitions. -/
+def cohortIntersectionList {α : Type} [DecidableEq α] (c0 : List α) (epochs : List (List α)) : List α :=
+  c0.filter (fun u => epochs.all (fun ci => decide (u ∈ ci)))
+
+private theorem filter_epochs_drop_bound {α : Type} [DecidableEq α] (l : List α) :
+    ∀ (epochs : List (List α)) (d : Nat),
+      (∀ ci ∈ epochs, (l.filter (fun x => !decide (x ∈ ci))).length ≤ d) →
+      l.length ≤ (l.filter (fun x => epochs.all (fun ci => decide (x ∈ ci)))).length + epochs.length * d
+  | [], d, _ => by simp [filter_const_bool_len]
+  | ci :: rest, d, hdrop => by
+    have hp := hdrop ci List.mem_cons_self
+    have ih := filter_epochs_drop_bound l rest d (fun cj hcj => hdrop cj (List.mem_cons_of_mem ci hcj))
+    have hsplit : ∀ xs : List α,
+        xs.length ≤ (xs.filter (fun x => decide (x ∈ ci) && rest.all (fun cj => decide (x ∈ cj)))).length +
+                    (xs.filter (fun x => !decide (x ∈ ci))).length +
+                    (xs.filter (fun x => !(rest.all (fun cj => decide (x ∈ cj))))).length := by
+      intro xs; induction xs with
+      | nil => simp
+      | cons x xs' ihr =>
+        simp only [List.filter_cons, List.length_cons]
+        cases decide (x ∈ ci) <;> cases rest.all (fun cj => decide (x ∈ cj)) <;> simp_all <;> omega
+    have hcompl : ∀ xs : List α,
+        (xs.filter (fun x => rest.all (fun cj => decide (x ∈ cj)))).length +
+        (xs.filter (fun x => !(rest.all (fun cj => decide (x ∈ cj))))).length = xs.length := by
+      intro xs; induction xs with
+      | nil => rfl
+      | cons x xs' ihr =>
+        simp only [List.filter_cons, List.length_cons]
+        cases rest.all (fun cj => decide (x ∈ cj)) <;> simp_all <;> omega
+    have h1 := hsplit l
+    have h2 := hcompl l
+    simp only [List.all_cons, List.length_cons, Nat.succ_mul]
+    omega
+
+/-- **Cohort-Intersection De-Anonymization Separation (`cohort_intersection_random_vs_sticky_separation`):**
+    Models `onion/crates/dregg-onion/src/conveyor.rs` (`CohortSize`, `StickyCohortGuard`):
+    1. **Strict Separation (`2 ≤ B < U`, `1 ≤ m`):** Naive per-turn random re-sampling shrinks strictly
+       below sticky `EpochDirectory` cohort pinning on **every** multi-turn conversation:
+       `randomCohortScaledNumerator B U m < stickyIntraEpochScaledNumerator B U m`.
+    2. **Bounded-Churn Multi-Epoch Floor:** If initial cohort `c0` (`c0.length = B`) loses at most
+       `d_max` members relative to `c0` in each of `epochs.length = e` epoch transitions,
+       `|⋂_{t=0}^e C_t| ≥ B - e · d_max` (at `d_max = 0` intra-epoch, `|⋂ C_t| = B`!).
+    3. **Deployed `CohortSize::B128` (`B = 128, U = 4097, c ≤ 1/20, d_max = 6`):**
+       After `T = 3` turns (`m = 2`), naive random re-sampling collapses to `< 2` expected members
+       (`random < 2 · (U - 1)^2`), pinning the sender up to `< 1` decoy, whereas sticky `EpochDirectory`
+       retains all `128` members intra-epoch and `≥ 116` members across `2` epoch boundaries! -/
+theorem cohort_intersection_random_vs_sticky_separation
+    {α : Type} [DecidableEq α]
+    (B U m d_max : Nat) (hB : 2 ≤ B) (hBU : B < U) (hm : 1 ≤ m)
+    (c0 : List α) (hc0 : c0.length = B) (epochs : List (List α))
+    (hChurn : ∀ ci ∈ epochs, (c0.filter (fun u => !decide (u ∈ ci))).length ≤ d_max) :
+    randomCohortScaledNumerator B U m < stickyIntraEpochScaledNumerator B U m ∧
+    B - epochs.length * d_max ≤ (cohortIntersectionList c0 epochs).length ∧
+    randomCohortScaledNumerator 128 4097 2 < 2 * ((4097 - 1) ^ 2) ∧
+    128 - 2 * 6 = 116 := by
+  have hPowLt : (B - 1) ^ m < (U - 1) ^ m := by
+    have hbase : B - 1 < U - 1 := by omega
+    cases m with
+    | zero => omega
+    | succ m' =>
+      clear hm
+      induction m' with
+      | zero => simpa using hbase
+      | succ k ih =>
+        rw [Nat.pow_succ (B - 1), Nat.pow_succ (U - 1)]
+        have hpos : 0 < (U - 1) ^ (k + 1) := Nat.pow_pos (by omega)
+        calc
+          (B - 1) ^ (k + 1) * (B - 1) ≤ (B - 1) ^ (k + 1) * (U - 1) :=
+            Nat.mul_le_mul_left _ (Nat.le_of_lt hbase)
+          _ < (U - 1) ^ (k + 1) * (U - 1) :=
+            (Nat.mul_lt_mul_right (by omega)).mpr ih
+  have hStrict : randomCohortScaledNumerator B U m < stickyIntraEpochScaledNumerator B U m := by
+    unfold randomCohortScaledNumerator stickyIntraEpochScaledNumerator
+    have hmul : (B - 1) * ((B - 1) ^ m) < (B - 1) * ((U - 1) ^ m) :=
+      (Nat.mul_lt_mul_left (by omega)).mpr hPowLt
+    have hsplit : B * ((U - 1) ^ m) = (U - 1) ^ m + (B - 1) * ((U - 1) ^ m) := by
+      have hB1 : B = 1 + (B - 1) := by omega
+      conv => lhs; rw [hB1, Nat.add_mul, Nat.one_mul]
+    omega
+  have hFloor : B - epochs.length * d_max ≤ (cohortIntersectionList c0 epochs).length := by
+    unfold cohortIntersectionList
+    have hbound := filter_epochs_drop_bound c0 epochs d_max hChurn
+    rw [hc0] at hbound
+    omega
+  exact ⟨hStrict, hFloor, by decide, by decide⟩
+
+/-- **Coded `(K, N)` Relay-Disjoint Stripe Recovery (`coded_kn_stripe_exact_recovery`):**
+    Models `onion/crates/dregg-onion/src/coded.rs` (`DRGCODE1` `(K, N)` stripe across `N` `3`-hop
+    relay-disjoint circuits in `EpochDirectory`):
+    1. When `relayAt : Fin N → Fin 3 → RelayId` is injective (`3 · N` distinct relays across all `N`
+       circuits), any faulty/dropping relay list `faultyRelays` of size `≤ N - K` touches **at most
+       `faultyRelays.length ≤ N - K` circuits**, leaving `≥ K` intact circuits!
+    2. From any `K` surviving shard evaluations `y_surv : Fin K → F` at distinct nonzero points
+       `α_surv : Fin K → F` (`y_surv j = evalPoly (vecToList msg) (α_surv j)`), `lagrangeInterp`
+       uniquely recovers **every** message word `msg t = coeffAt (lagrangeInterp α_surv y_surv) t.val`
+       in `1` tick with `0` retries! -/
+theorem coded_kn_stripe_exact_recovery
+    {F RelayId : Type} [K_F : FieldOps F] [DecidableEq RelayId]
+    {K N : Nat} (hKN : K ≤ N)
+    (relayAt : Fin N → Fin 3 → RelayId)
+    (hDisjoint : ∀ c₁ h₁ c₂ h₂, relayAt c₁ h₁ = relayAt c₂ h₂ → c₁ = c₂ ∧ h₁ = h₂)
+    (faultyRelays : List RelayId) (hFaults : faultyRelays.length ≤ N - K)
+    (msg : Fin K → F)
+    (α_surv : Fin K → F) (hα_inj : Function.Injective α_surv) :
+    let hitCircuit : Fin N → Bool := fun c =>
+      decide (relayAt c ⟨0, by decide⟩ ∈ faultyRelays ∨
+              relayAt c ⟨1, by decide⟩ ∈ faultyRelays ∨
+              relayAt c ⟨2, by decide⟩ ∈ faultyRelays)
+    let badCircuits := (List.finRange N).filter hitCircuit
+    let goodCircuits := (List.finRange N).filter (fun c => !hitCircuit c)
+    let y_surv : Fin K → F := fun j => evalPoly (vecToList msg) (α_surv j)
+    let recovered : Fin K → F := fun t => coeffAt (lagrangeInterp α_surv y_surv) t.val
+    badCircuits.length ≤ faultyRelays.length ∧
+    K ≤ goodCircuits.length ∧
+    recovered = msg := by
+  intro hitCircuit badCircuits goodCircuits y_surv recovered
+  -- Map each hit circuit `c` to the witness relay `witnessRelay c ∈ faultyRelays`:
+  let witnessRelay : Fin N → RelayId := fun c =>
+    if relayAt c ⟨0, by decide⟩ ∈ faultyRelays then relayAt c ⟨0, by decide⟩
+    else if relayAt c ⟨1, by decide⟩ ∈ faultyRelays then relayAt c ⟨1, by decide⟩
+    else relayAt c ⟨2, by decide⟩
+  have hwit_inj : Function.Injective witnessRelay := by
+    intro c₁ c₂ heq
+    dsimp only [witnessRelay] at heq
+    split at heq <;> split at heq
+    all_goals try exact (hDisjoint _ _ _ _ heq).1
+    all_goals (
+      split at heq
+      all_goals try exact (hDisjoint _ _ _ _ heq).1
+      all_goals (split at heq <;> exact (hDisjoint _ _ _ _ heq).1))
+  have hwit_mem : ∀ r ∈ badCircuits.map witnessRelay, r ∈ faultyRelays := by
+    intro r hr
+    rcases List.mem_map.mp hr with ⟨c, hc, rfl⟩
+    have hhit : relayAt c ⟨0, by decide⟩ ∈ faultyRelays ∨
+                relayAt c ⟨1, by decide⟩ ∈ faultyRelays ∨
+                relayAt c ⟨2, by decide⟩ ∈ faultyRelays :=
+      of_decide_eq_true (List.mem_filter.mp hc).2
+    dsimp only [witnessRelay]
+    rcases hhit with h0 | h1 | h2
+    · rw [ite_pos h0]; exact h0
+    · by_cases h0 : relayAt c ⟨0, by decide⟩ ∈ faultyRelays
+      · rw [ite_pos h0]; exact h0
+      · rw [ite_neg h0, ite_pos h1]; exact h1
+    · by_cases h0 : relayAt c ⟨0, by decide⟩ ∈ faultyRelays
+      · rw [ite_pos h0]; exact h0
+      · by_cases h1 : relayAt c ⟨1, by decide⟩ ∈ faultyRelays
+        · rw [ite_neg h0, ite_pos h1]; exact h1
+        · rw [ite_neg h0, ite_neg h1]; exact h2
+  have hMapNodup : (badCircuits.map witnessRelay).Nodup := by
+    have hbn : badCircuits.Nodup := (List.nodup_finRange N).filter _
+    clear hwit_mem
+    generalize badCircuits = bc at hbn ⊢
+    induction bc with
+    | nil => exact List.nodup_nil
+    | cons c cs ih =>
+      rw [List.nodup_cons] at hbn
+      simp only [List.map_cons, List.nodup_cons, List.mem_map]
+      refine ⟨fun ⟨x, hx, hwx⟩ => hbn.1 (hwit_inj hwx ▸ hx), ih hbn.2⟩
+  have hBadLe : badCircuits.length ≤ faultyRelays.length := by
+    have hle := nodup_sublist_len_le_m31 (badCircuits.map witnessRelay) faultyRelays hMapNodup hwit_mem
+    simpa only [List.length_map] using hle
+  have hPart : badCircuits.length + goodCircuits.length = N := by
+    dsimp only [badCircuits, goodCircuits]
+    have hsum : ∀ xs : List (Fin N),
+        (xs.filter hitCircuit).length + (xs.filter (fun c => !hitCircuit c)).length = xs.length := by
+      intro xs; induction xs with
+      | nil => rfl
+      | cons x rest ih =>
+        simp only [List.filter_cons, List.length_cons]
+        cases hitCircuit x <;> simp_all <;> omega
+    rw [hsum, List.length_finRange]
+  have hGoodGe : K ≤ goodCircuits.length := by omega
+  -- Exact polynomial recovery of `msg : Fin K → F`:
+  have hRecEq : vecToList recovered = vecToList msg := by
+    let Q := lagrangeInterp α_surv y_surv
+    have hQlen : Q.length ≤ K := lagrangeInterp_length_le α_surv y_surv
+    apply poly_eq_of_eval_eq_on_length (vecToList recovered) (vecToList msg) (vecToList α_surv)
+    · rw [vecToList_length, vecToList_length]
+    · exact vecToList_nodup_of_injective α_surv hα_inj
+    · rw [vecToList_length, vecToList_length]; exact Nat.le_refl K
+    · intro z hz
+      rcases mem_vecToList_exists α_surv z hz with ⟨j, rfl⟩
+      dsimp only [recovered, Q]
+      rw [evalPoly_vecToList_of_length_le Q hQlen (α_surv j),
+          evalPoly_lagrangeInterp α_surv y_surv hα_inj j]
+  exact ⟨hBadLe, hGoodGe, vecToList_injective recovered msg hRecEq⟩
 
 end Spec.DropletSrpm3

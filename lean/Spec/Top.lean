@@ -6,12 +6,11 @@ import Spec.Dispute58
 /-!
 # Top-Level Formal Specification (`Spec/Top.lean`)
 
-Single authoritative Lean 4 (`v4.36.0`, standalone core, zero `sorry`) specification uniting the
-four cryptographic, coding-theoretic, and settlement pillars of the architecture — together with
-**proved-false literature/design-bug floors** (`EpochPIR` shared-`A` rotation leak, unaligned modulus
-wrap-around ULP flips, public 2-probe `DataSeal` forgery, full-droplet ramp broadcast leak,
-pre-committed `γ` `SRPM3` forgery, ephemeral `Channel` PDA deletion escape, and `unbond <= open`
-court race) and compile-time `#guard_msgs in #print axioms` verification!
+Single authoritative Lean 4 (`v4.36.0`, standalone `Init` core, zero `sorry`, zero `native_decide`,
+zero custom `axiom`s) specification uniting all four cryptographic, coding-theoretic, onion-routing,
+and on-chain settlement pillars of the shipped `(t, N, e)` grief-repellent Shamir + `Ed448` + `Dispute58`
+architecture — together with **sharp cryptanalytic attack floors** and compile-time
+`#guard_msgs in #print axioms` verification on every headline theorem!
 -/
 
 namespace Spec.Top
@@ -34,23 +33,35 @@ export Spec.StreamReinsPire (
   unaligned_modulus_flips_wrapped_decrypt
   delta_aligned_rQ_eq_one_exact_split_decrypt
   delta_aligned_wrap_vanishes_mod_ring
-  three_share_sum_wrap_count_le_two
+  m_share_lagrange_wrap_le_one_exact_decrypt
+  m_share_lagrange_wrap_everyday80_witness
 )
 
 export Spec.PreDecryptSketch (
   public_two_probe_sketch_admits_nonzero_forger
   public_two_probe_sketch_forger_mod5
-  pairwise_2of3_hides_probe_under_one_corrupt_vendor
-  pairwise_2of3_detects_single_lying_enclave
+  public_two_probe_sketch_forger_q_stream
+  shamir_t_collusion_perfect_privacy
+  shamir_t_collusion_perfect_privacy_q_stream
+  scrape_dual_screen_completeness_and_soundness
+  berlekamp_welch_inband_unique_decode_and_blame
+  vendor_operator_domain_cap_survives_full_break
+  reply_mask_pad_budget_sharp
+  reply_mask_reuse_leaks_linear_diff
 )
 
 export Spec.DropletSrpm3 (
+  M31
+  m31_is_prime
   broadcast_all_droplets_breaks_ramp_privacy
   precommit_gamma_forgery_floor
   disjoint_routing_t_privacy
   cauchy_ramp_disjoint_t_privacy
   bilinear_spark_associativity
   postcommit_freivalds_soundness
+  postcommit_freivalds_soundness_m31
+  cohort_intersection_random_vs_sticky_separation
+  coded_kn_stripe_exact_recovery
 )
 
 export Spec.Dispute58 (
@@ -64,6 +75,8 @@ export Spec.Dispute58 (
   channel_pda_deletion_slash_escape
   unbond_eq_open_races_court
   bond_direct_unbond_extension_prevents_escape
+  single_sig_fraud_statement_slashes_honest_floor
+  equivocation_or_fault_witness_never_slashes_honest
 )
 
 end Spec.Top
@@ -112,9 +125,13 @@ info: 'Spec.StreamReinsPire.sharedA_negacyclic_leaks_plaintext_diff' depends on 
 #guard_msgs in
 #print axioms Spec.Top.delta_aligned_rQ_eq_one_exact_split_decrypt
 
-/-- info: 'Spec.StreamReinsPire.three_share_sum_wrap_count_le_two' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'Spec.StreamReinsPire.m_share_lagrange_wrap_le_one_exact_decrypt' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
-#print axioms Spec.Top.three_share_sum_wrap_count_le_two
+#print axioms Spec.Top.m_share_lagrange_wrap_le_one_exact_decrypt
+
+/-- info: 'Spec.StreamReinsPire.m_share_lagrange_wrap_everyday80_witness' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Spec.Top.m_share_lagrange_wrap_everyday80_witness
 
 /--
 info: 'Spec.PreDecryptSketch.public_two_probe_sketch_admits_nonzero_forger' depends on axioms: [propext,
@@ -128,13 +145,61 @@ info: 'Spec.PreDecryptSketch.public_two_probe_sketch_admits_nonzero_forger' depe
 #guard_msgs in
 #print axioms Spec.Top.public_two_probe_sketch_forger_mod5
 
-/-- info: 'Spec.PreDecryptSketch.pairwise_2of3_hides_probe_under_one_corrupt_vendor' depends on axioms: [propext, Quot.sound] -/
+/--
+info: 'Spec.PreDecryptSketch.public_two_probe_sketch_forger_q_stream' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
 #guard_msgs in
-#print axioms Spec.Top.pairwise_2of3_hides_probe_under_one_corrupt_vendor
+#print axioms Spec.Top.public_two_probe_sketch_forger_q_stream
 
-/-- info: 'Spec.PreDecryptSketch.pairwise_2of3_detects_single_lying_enclave' depends on axioms: [propext] -/
+/-- info: 'Spec.PreDecryptSketch.shamir_t_collusion_perfect_privacy' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
-#print axioms Spec.Top.pairwise_2of3_detects_single_lying_enclave
+#print axioms Spec.Top.shamir_t_collusion_perfect_privacy
+
+/--
+info: 'Spec.PreDecryptSketch.shamir_t_collusion_perfect_privacy_q_stream' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms Spec.Top.shamir_t_collusion_perfect_privacy_q_stream
+
+/--
+info: 'Spec.PreDecryptSketch.scrape_dual_screen_completeness_and_soundness' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms Spec.Top.scrape_dual_screen_completeness_and_soundness
+
+/--
+info: 'Spec.PreDecryptSketch.berlekamp_welch_inband_unique_decode_and_blame' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms Spec.Top.berlekamp_welch_inband_unique_decode_and_blame
+
+/--
+info: 'Spec.PreDecryptSketch.vendor_operator_domain_cap_survives_full_break' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms Spec.Top.vendor_operator_domain_cap_survives_full_break
+
+/-- info: 'Spec.PreDecryptSketch.reply_mask_pad_budget_sharp' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Spec.Top.reply_mask_pad_budget_sharp
+
+/-- info: 'Spec.PreDecryptSketch.reply_mask_reuse_leaks_linear_diff' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Spec.Top.reply_mask_reuse_leaks_linear_diff
+
+/-- info: 'Spec.DropletSrpm3.m31_is_prime' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Spec.Top.m31_is_prime
 
 /--
 info: 'Spec.DropletSrpm3.broadcast_all_droplets_breaks_ramp_privacy' depends on axioms: [propext,
@@ -163,6 +228,22 @@ info: 'Spec.DropletSrpm3.broadcast_all_droplets_breaks_ramp_privacy' depends on 
 /-- info: 'Spec.DropletSrpm3.postcommit_freivalds_soundness' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms Spec.Top.postcommit_freivalds_soundness
+
+/-- info: 'Spec.DropletSrpm3.postcommit_freivalds_soundness_m31' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Spec.Top.postcommit_freivalds_soundness_m31
+
+/--
+info: 'Spec.DropletSrpm3.cohort_intersection_random_vs_sticky_separation' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms Spec.Top.cohort_intersection_random_vs_sticky_separation
+
+/-- info: 'Spec.DropletSrpm3.coded_kn_stripe_exact_recovery' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Spec.Top.coded_kn_stripe_exact_recovery
 
 /-- info: 'Spec.Dispute58.leaf_pair_telescoping_completeness' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
@@ -199,5 +280,13 @@ info: 'Spec.DropletSrpm3.broadcast_all_droplets_breaks_ramp_privacy' depends on 
 /-- info: 'Spec.Dispute58.bond_direct_unbond_extension_prevents_escape' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
 #print axioms Spec.Top.bond_direct_unbond_extension_prevents_escape
+
+/-- info: 'Spec.Dispute58.single_sig_fraud_statement_slashes_honest_floor' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms Spec.Top.single_sig_fraud_statement_slashes_honest_floor
+
+/-- info: 'Spec.Dispute58.equivocation_or_fault_witness_never_slashes_honest' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms Spec.Top.equivocation_or_fault_witness_never_slashes_honest
 
 end AxiomAudit
