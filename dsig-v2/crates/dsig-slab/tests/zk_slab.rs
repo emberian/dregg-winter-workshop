@@ -276,3 +276,386 @@ fn a_second_run_on_one_segment_verifies_with_joint_rank() {
     let s = setup();
     run_t(&s, honest(&s), &s.inputs, BinZkProfile::Everyday80, Tamper::TwiceOnOneSegment).unwrap();
 }
+
+/// End-to-end test of `ZkPcsMode::CosetBaseFold` welded into `ZkSlabProver` / `ZkSlabVerifier`,
+/// composing a multi-lane tiled `WordAndZkCo` + `ChannelZkCo` (unequal-depth ragged ports) +
+/// ZK 1-block TurboSHAKE12 sponge `WordAndZkCo` + `WiringZk`, verifying both `Everyday80` and
+/// `Standard128`, canonical `ZKB1` wire roundtrip, and adversarial tamper rejections.
+#[test]
+fn coset_basefold_zk_slab_end_to_end_word_channel_keccak_and_falsifiers() {
+    use dsig_binfield::zk_basefold::ZkBaseFoldError;
+    use dsig_field::keccak::keccak_p;
+    use dsig_slab::channel::{ChannelPort, ChannelZkCo};
+    use dsig_slab::word_ops::{ShiftOp, WordAndZkCo, WordLin, WordSystem};
+    use dsig_slab::zk::{ZkCosetBaseFoldOpening, ZkPcsMode, ZkSlabOpening};
+
+    const RC: [u64; 24] = [
+        0x0000_0000_0000_0001, 0x0000_0000_0000_8082, 0x8000_0000_0000_808a, 0x8000_0000_8000_8000,
+        0x0000_0000_0000_808b, 0x0000_0000_8000_0001, 0x8000_0000_8000_8081, 0x8000_0000_0000_8009,
+        0x0000_0000_0000_008a, 0x0000_0000_0000_0088, 0x0000_0000_8000_8009, 0x0000_0000_8000_000a,
+        0x0000_0000_8000_808b, 0x8000_0000_0000_008b, 0x8000_0000_0000_8089, 0x8000_0000_0000_8003,
+        0x8000_0000_0000_8002, 0x8000_0000_0000_0080, 0x0000_0000_0000_800a, 0x8000_0000_8000_000a,
+        0x8000_0000_8000_8081, 0x8000_0000_0000_8080, 0x0000_0000_8000_0001, 0x8000_0000_8000_8008,
+    ];
+    const RHO: [u8; 25] = [
+        0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8, 18, 2, 61, 56, 14,
+    ];
+    const PI_SRC: [usize; 25] = [
+        0, 6, 12, 18, 24, 3, 9, 10, 16, 22, 1, 7, 13, 19, 20, 4, 5, 11, 17, 23, 2, 8, 14, 15, 21,
+    ];
+    let rotl_lin = |lin: &WordLin, shift: u8| -> WordLin {
+        let s = shift & 63;
+        if s == 0 {
+            return lin.clone();
+        }
+        let add_r = 64 - s;
+        let terms = lin
+            .terms
+            .iter()
+            .map(|&(w, prev)| {
+                let prev_r = match prev {
+                    ShiftOp::Id => 0u8,
+                    ShiftOp::Rotr64(k) => k & 63,
+                    other => panic!("unexpected shift op in Keccak theta: {other:?}"),
+                };
+                let total_r = (prev_r + add_r) & 63;
+                let next_op = if total_r == 0 { ShiftOp::Id } else { ShiftOp::Rotr64(total_r) };
+                (w, next_op)
+            })
+            .collect();
+        WordLin { terms, constant: lin.constant.rotate_left(u32::from(s)) }
+    };
+
+    // 1. Build a 4-lane tiled SIMD WordSystem (`4` lanes x `4` words = `[en, a, b, out]` where
+    //    `out = (a & b) ^ rotr64(a, 7)` and `en in {0, 1}`).
+    let mut simd_sys = WordSystem::new(16);
+    for lane in 0..4usize {
+        let base = lane * 4;
+        simd_sys.push_lin(&WordLin::word(base), &WordLin::from_const(!1u64), &WordLin::zero());
+        simd_sys.push_lin(
+            &WordLin::word(base + 1),
+            &WordLin::word(base + 2),
+            &WordLin::word(base + 3).xor_with(&WordLin::shifted(base + 1, ShiftOp::Rotr64(7))),
+        );
+    }
+
+    // 2. Build a 1-block TurboSHAKE12 (12-round Keccak-p, 64-byte message, domain `0x1F`)
+    //    ZK sponge `WordSystem` (`25 * 13 = 325` words).
+    let domain_byte = 0x1Fu8;
+    let rounds = 12usize;
+    let mut keccak_sys = WordSystem::new(25 * (rounds + 1));
+    let mut cur: [usize; 25] = core::array::from_fn(|k| k);
+    for lane in 8..25usize {
+        let expected = match lane {
+            8 => domain_byte as u64,
+            16 => 1u64 << 63,
+            _ => 0u64,
+        };
+        keccak_sys.push_lin(
+            &WordLin::zero(),
+            &WordLin::zero(),
+            &WordLin::word(cur[lane]).xor_with(&WordLin::from_const(expected)),
+        );
+    }
+    for r_idx in 0..rounds {
+        let rc = RC[24 - rounds + r_idx];
+        let c: [WordLin; 5] = core::array::from_fn(|x| {
+            WordLin::word(cur[x])
+                .xor_with(&WordLin::word(cur[x + 5]))
+                .xor_with(&WordLin::word(cur[x + 10]))
+                .xor_with(&WordLin::word(cur[x + 15]))
+                .xor_with(&WordLin::word(cur[x + 20]))
+        });
+        let c_rot1: [WordLin; 5] = core::array::from_fn(|x| WordLin {
+            terms: c[x].terms.iter().map(|&(w, _)| (w, ShiftOp::Rotr64(63))).collect(),
+            constant: 0,
+        });
+        let d: [WordLin; 5] = core::array::from_fn(|x| c[(x + 4) % 5].xor_with(&c_rot1[(x + 1) % 5]));
+        let theta: [WordLin; 25] = core::array::from_fn(|i| WordLin::word(cur[i]).xor_with(&d[i % 5]));
+        let b: [WordLin; 25] = core::array::from_fn(|i| {
+            let src = PI_SRC[i];
+            rotl_lin(&theta[src], RHO[src])
+        });
+        let next: [usize; 25] = core::array::from_fn(|k| (r_idx + 1) * 25 + k);
+        for y in 0..5usize {
+            for x in 0..5usize {
+                let i = x + 5 * y;
+                let i1 = ((x + 1) % 5) + 5 * y;
+                let i2 = ((x + 2) % 5) + 5 * y;
+                let iota = if i == 0 { rc } else { 0 };
+                keccak_sys.push_lin(
+                    &b[i1].xor_with(&WordLin::from_const(!0u64)),
+                    &b[i2],
+                    &WordLin::word(next[i]).xor_with(&b[i]).xor_with(&WordLin::from_const(iota)),
+                );
+            }
+        }
+        cur = next;
+    }
+    let keccak_out_words = [cur[0], cur[1], cur[2], cur[3]];
+
+    // 3. Receiver sink segment (`8` rows x `4` words = `[en, a, b, out]`, unequal depth vs 4-row emitter!).
+    let mut sink_sys = WordSystem::new(32);
+    for lane in 0..8usize {
+        sink_sys.push_lin(&WordLin::word(lane * 4), &WordLin::from_const(!1u64), &WordLin::zero());
+    }
+
+    let layout = Layout::new(&[
+        ("simd", simd_sys.segment_vars()),
+        ("sink", sink_sys.segment_vars()),
+        ("keccak", keccak_sys.segment_vars()),
+    ])
+    .unwrap();
+
+    let simd_co = WordAndZkCo::new(&layout, "simd", &simd_sys).unwrap();
+    let sink_co = WordAndZkCo::new(&layout, "sink", &sink_sys).unwrap();
+    let keccak_co = WordAndZkCo::new(&layout, "keccak", &keccak_sys).unwrap();
+
+    // Populate honest witnesses: 3 enabled SIMD rows + 1 disabled row, permuted into the 8-row sink,
+    // and feed `(a, b, out)` from the SIMD lanes into the 1-block TurboSHAKE12 sponge!
+    let pairs: [(bool, u64, u64); 4] = [
+        (true, 0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210),
+        (false, 0xDEAD_BEEF_0000_1111, 0xCAFE_BABE_2222_3333),
+        (true, 0xAAAA_5555_FFFF_0000, 0x1357_9BDF_2468_ACE0),
+        (true, 0x9E37_79B9_7F4A_7C15, 0x517C_C1B7_2722_0A95),
+    ];
+    let mut simd_wit = vec![0u64; 16];
+    for (lane, &(en, a, b)) in pairs.iter().enumerate() {
+        let out = (a & b) ^ a.rotate_right(7);
+        simd_wit[lane * 4] = u64::from(en);
+        simd_wit[lane * 4 + 1] = a;
+        simd_wit[lane * 4 + 2] = b;
+        simd_wit[lane * 4 + 3] = out;
+    }
+    let mut sink_wit = vec![0u64; 32];
+    // Place the 3 active tuples in permuted order inside the 8-row sink (leaving 5 disabled rows).
+    let active_lanes = [3usize, 0, 2];
+    for (dst_row, &src_lane) in [1usize, 4, 7].iter().zip(&active_lanes) {
+        sink_wit[dst_row * 4] = 1;
+        sink_wit[dst_row * 4 + 1] = simd_wit[src_lane * 4 + 1];
+        sink_wit[dst_row * 4 + 2] = simd_wit[src_lane * 4 + 2];
+        sink_wit[dst_row * 4 + 3] = simd_wit[src_lane * 4 + 3];
+    }
+
+    // Build 1-block TurboSHAKE12 sponge witness absorbing the SIMD outputs into message words 0..4!
+    let msg: [u64; 8] = [
+        simd_wit[3],
+        simd_wit[7],
+        simd_wit[11],
+        simd_wit[15],
+        0x1111_2222_3333_4444,
+        0x5555_6666_7777_8888,
+        0x9999_AAAA_BBBB_CCCC,
+        0xDDDD_EEEE_FFFF_0000,
+    ];
+    let mut keccak_wit = vec![0u64; 25 * (rounds + 1)];
+    let mut st = [0u64; 25];
+    st[..8].copy_from_slice(&msg);
+    st[8] = domain_byte as u64;
+    st[16] = 1u64 << 63;
+    keccak_wit[..25].copy_from_slice(&st);
+    for r_idx in 0..rounds {
+        let mut c = [0u64; 5];
+        for x in 0..5 {
+            c[x] = st[x] ^ st[x + 5] ^ st[x + 10] ^ st[x + 15] ^ st[x + 20];
+        }
+        let mut d = [0u64; 5];
+        for x in 0..5 {
+            d[x] = c[(x + 4) % 5] ^ c[(x + 1) % 5].rotate_left(1);
+        }
+        for i in 0..25 {
+            st[i] ^= d[i % 5];
+        }
+        let mut b = [0u64; 25];
+        for i in 0..25 {
+            let src = PI_SRC[i];
+            b[i] = st[src].rotate_left(u32::from(RHO[src]));
+        }
+        for y in 0..5 {
+            for x in 0..5 {
+                let i = x + 5 * y;
+                st[i] = b[i] ^ ((!b[((x + 1) % 5) + 5 * y]) & b[((x + 2) % 5) + 5 * y]);
+            }
+        }
+        st[0] ^= RC[24 - rounds + r_idx];
+        keccak_wit[(r_idx + 1) * 25..(r_idx + 2) * 25].copy_from_slice(&st);
+    }
+    let mut ref_st = [0u64; 25];
+    ref_st[..8].copy_from_slice(&msg);
+    ref_st[8] = domain_byte as u64;
+    ref_st[16] = 1u64 << 63;
+    keccak_p(&mut ref_st, rounds);
+    assert_eq!([st[0], st[1], st[2], st[3]], [ref_st[0], ref_st[1], ref_st[2], ref_st[3]]);
+
+    let mut data = vec![0u64; layout.words()];
+    let mut fill_rng = XofRng::from_seed([0x31; 32]);
+    simd_co.fill(&layout, &simd_wit, &mut data, &mut fill_rng);
+    sink_co.fill(&layout, &sink_wit, &mut data, &mut fill_rng);
+    keccak_co.fill(&layout, &keccak_wit, &mut data, &mut fill_rng);
+
+    // Unequal-depth `ChannelZkCo`: 4-row emitter (`depth = 2`) -> 8-row receiver (`depth = 3`).
+    let emit_port = ChannelPort::from_word_layout(layout.id("simd").unwrap(), 4, 2, 0, 0, &[1, 2, 3]).unwrap();
+    let recv_port = ChannelPort::from_word_layout(layout.id("sink").unwrap(), 8, 2, 0, 0, &[1, 2, 3]).unwrap();
+    let chan_co = ChannelZkCo::new_oblivious(vec![emit_port], vec![recv_port]).unwrap();
+
+    // Wire SIMD outputs into Keccak input words `0..4` and pin the public 256-bit sponge digest!
+    let mut wiring = Wiring::default();
+    for lane in 0..4usize {
+        wiring.equal_run(
+            simd_co.bit_position(&layout, lane * 4 + 3, 0),
+            keccak_co.bit_position(&layout, lane, 0),
+            64,
+        );
+    }
+    for j in 0..4usize {
+        wiring.fix_word(keccak_co.bit_position(&layout, keccak_out_words[j], 0), ref_st[j], 64);
+    }
+    let wz = WiringZk(&wiring);
+
+    let shapes = vec![
+        simd_co.mask_degrees(&layout),
+        sink_co.mask_degrees(&layout),
+        keccak_co.mask_degrees(&layout),
+        chan_co.mask_degrees(&layout),
+        wz.mask_degrees(&layout),
+    ];
+
+    for profile in [BinZkProfile::Everyday80, BinZkProfile::Standard128] {
+        let mut rng = XofRng::from_seed([0x42 ^ profile.id(); 32]);
+        let mut tp = BinTranscript::new(b"zk-slab-coset-bf");
+        let mut prover = ZkSlabProver::commit_coset_basefold(
+            layout.clone(),
+            &data,
+            &shapes,
+            b"coset-e2e",
+            profile,
+            &mut rng,
+            &mut tp,
+        )
+        .unwrap();
+        assert_eq!(prover.pcs_mode(), ZkPcsMode::CosetBaseFold);
+        let p_simd = prover.run(&simd_co, &mut rng, &mut tp).unwrap();
+        let p_sink = prover.run(&sink_co, &mut rng, &mut tp).unwrap();
+        let p_keccak = prover.run(&keccak_co, &mut rng, &mut tp).unwrap();
+        let p_chan = prover.run(&chan_co, &mut rng, &mut tp).unwrap();
+        let p_wire = prover.run(&wz, &mut rng, &mut tp).unwrap();
+        let opening = prover.open_coset_basefold(&mut tp).unwrap();
+
+        // Canonical `ZKB1` and unified `ZkSlabOpening` wire roundtrip + OOM / truncation rejection.
+        let wire = opening.to_bytes();
+        assert_eq!(wire.len(), opening.byte_len());
+        assert_eq!(ZkCosetBaseFoldOpening::from_bytes(&wire), Some(opening.clone()));
+        assert_eq!(ZkSlabOpening::from_bytes(&wire), Some(ZkSlabOpening::CosetBaseFold(opening.clone())));
+        assert!(ZkCosetBaseFoldOpening::from_bytes(&wire[..wire.len() - 1]).is_none());
+        let mut bad_tag = wire.clone();
+        bad_tag[0] ^= 1;
+        assert!(ZkCosetBaseFoldOpening::from_bytes(&bad_tag).is_none());
+
+        // Honest verification via `new_coset_basefold` / `finish_coset_basefold` AND `new_with_mode` / `finish_slab`.
+        let mut tv = BinTranscript::new(b"zk-slab-coset-bf");
+        let mut verifier = ZkSlabVerifier::new_coset_basefold(
+            layout.clone(),
+            &shapes,
+            &opening,
+            b"coset-e2e",
+            profile,
+            &mut tv,
+        )
+        .unwrap();
+        assert_eq!(verifier.pcs_mode(), ZkPcsMode::CosetBaseFold);
+        verifier.run(&simd_co, &p_simd, &mut tv).unwrap();
+        verifier.run(&sink_co, &p_sink, &mut tv).unwrap();
+        verifier.run(&keccak_co, &p_keccak, &mut tv).unwrap();
+        verifier.run(&chan_co, &p_chan, &mut tv).unwrap();
+        verifier.run(&wz, &p_wire, &mut tv).unwrap();
+        verifier.finish_coset_basefold(&opening, &mut tv).unwrap();
+
+        let unified = ZkSlabOpening::CosetBaseFold(opening.clone());
+        let mut tv_u = BinTranscript::new(b"zk-slab-coset-bf");
+        let mut vu = ZkSlabVerifier::new_with_mode(
+            layout.clone(),
+            &shapes,
+            &unified,
+            b"coset-e2e",
+            profile,
+            ZkPcsMode::CosetBaseFold,
+            &mut tv_u,
+        )
+        .unwrap();
+        vu.run(&simd_co, &p_simd, &mut tv_u).unwrap();
+        vu.run(&sink_co, &p_sink, &mut tv_u).unwrap();
+        vu.run(&keccak_co, &p_keccak, &mut tv_u).unwrap();
+        vu.run(&chan_co, &p_chan, &mut tv_u).unwrap();
+        vu.run(&wz, &p_wire, &mut tv_u).unwrap();
+        vu.finish_slab(&unified, &mut tv_u).unwrap();
+
+        // Negative control 1: mode mismatch rejected.
+        assert_eq!(
+            ZkSlabVerifier::new_with_mode(
+                layout.clone(),
+                &shapes,
+                &unified,
+                b"coset-e2e",
+                profile,
+                ZkPcsMode::Ligero,
+                &mut BinTranscript::new(b"zk-slab-coset-bf"),
+            )
+            .err(),
+            Some(ZkSlabError::PcsModeMismatch)
+        );
+
+        // Negative control 2: profile mismatch rejected.
+        let other_prof = match profile {
+            BinZkProfile::Everyday80 => BinZkProfile::Standard128,
+            BinZkProfile::Standard128 => BinZkProfile::Everyday80,
+        };
+        assert_eq!(
+            ZkSlabVerifier::new_coset_basefold(
+                layout.clone(),
+                &shapes,
+                &opening,
+                b"coset-e2e",
+                other_prof,
+                &mut BinTranscript::new(b"zk-slab-coset-bf"),
+            )
+            .err(),
+            Some(ZkSlabError::ProfileMismatch)
+        );
+
+        // Negative control 3: tampered `mu_blind`, non-zero trace `U_k`, bad PoW, tampered stage-0 fiber rejected.
+        let check_tamper = |bad: ZkCosetBaseFoldOpening| -> ZkSlabError<core::convert::Infallible> {
+            let mut tv_b = BinTranscript::new(b"zk-slab-coset-bf");
+            let mut vb = ZkSlabVerifier::new_coset_basefold(
+                layout.clone(),
+                &shapes,
+                &opening,
+                b"coset-e2e",
+                profile,
+                &mut tv_b,
+            )
+            .unwrap();
+            vb.run(&simd_co, &p_simd, &mut tv_b).unwrap();
+            vb.run(&sink_co, &p_sink, &mut tv_b).unwrap();
+            vb.run(&keccak_co, &p_keccak, &mut tv_b).unwrap();
+            vb.run(&chan_co, &p_chan, &mut tv_b).unwrap();
+            vb.run(&wz, &p_wire, &mut tv_b).unwrap();
+            vb.finish_coset_basefold(&bad, &mut tv_b).unwrap_err()
+        };
+
+        let mut b_mu = opening.clone();
+        b_mu.mu_blind ^= BinExt::ONE;
+        assert!(matches!(check_tamper(b_mu), ZkSlabError::BaseFold(_)));
+
+        let mut b_u = opening.clone();
+        b_u.basefold.u_trace[0] ^= dsig_binfield::gf64::trace_one_elem();
+        assert_eq!(check_tamper(b_u), ZkSlabError::BaseFold(ZkBaseFoldError::TraceNonZero));
+
+        let mut b_pow = opening.clone();
+        b_pow.basefold.pow_nonce ^= 1;
+        assert_eq!(check_tamper(b_pow), ZkSlabError::BaseFold(ZkBaseFoldError::Pow));
+
+        let mut b_fib = opening.clone();
+        b_fib.basefold.stage0.fibers_m[0] ^= GF2_64::ONE;
+        assert_eq!(check_tamper(b_fib), ZkSlabError::BaseFold(ZkBaseFoldError::Merkle { tree: 0 }));
+    }
+}
