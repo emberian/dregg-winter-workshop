@@ -20,6 +20,7 @@ members = [
     "dsig-v2/crates/dsig-twist",
     "dsig-v2/crates/dsig-spine",
     "dsig-v2/crates/dsig-compress",
+    "dsig-v2/crates/dsig-recursion",
     "dsig-v2/crates/dsig-catena",
     "dsig-v2/crates/dsig-circle-p256",
 
@@ -147,6 +148,7 @@ dsig-satkat = { path = "dsig-v2/crates/dsig-satkat" }
 dsig-twist = { path = "dsig-v2/crates/dsig-twist" }
 dsig-spine = { path = "dsig-v2/crates/dsig-spine" }
 dsig-compress = { path = "dsig-v2/crates/dsig-compress" }
+dsig-recursion = { path = "dsig-v2/crates/dsig-recursion" }
 dsig-catena = { path = "dsig-v2/crates/dsig-catena" }
 dsig-circle-p256 = { path = "dsig-v2/crates/dsig-circle-p256" }
 

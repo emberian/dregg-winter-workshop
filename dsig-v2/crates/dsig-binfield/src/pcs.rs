@@ -57,8 +57,10 @@ pub struct BinPcsParams {
     pub log_inv_rate: usize,
     pub fold: usize,
     pub fold_schedule: Vec<usize>,
+    pub final_vars: usize,
     pub queries: usize,
     pub target: BinTarget,
+    pub pow_bits: u32,
     pub rbr_bits: f64,
     pub qrom_bits: f64,
     pub classical_bits: f64,
@@ -72,6 +74,7 @@ pub enum BinPcsError {
     RingSumcheck,
     BaseFoldSumcheck,
     FinalPoly,
+    Pow,
     Merkle { tree: usize },
     FoldConsistency { tree: usize },
     Shape,
@@ -112,8 +115,22 @@ pub fn proximity_radius(log_inv_rate: usize) -> f64 {
 
 impl BinPcsParams {
     pub fn new(bit_vars: usize, log_inv_rate: usize, fold: usize, target: BinTarget) -> Result<Self, BinPcsError> {
-        if !(1..=4).contains(&log_inv_rate) || !(2..=6).contains(&fold)
-            || !(6 + FINAL_VARS + 1..=66 - log_inv_rate).contains(&bit_vars) {
+        Self::new_with_pow(bit_vars, log_inv_rate, fold, target, 0)
+    }
+
+    /// Build parameters with optional `[HKKTW26]` pre-query proof-of-work grinding (`pow_bits` in `0..=63`).
+    /// When `pow_bits == 0`, this is identical to [`Self::new`] and preserves legacy wire bytes.
+    pub fn new_with_pow(
+        bit_vars: usize,
+        log_inv_rate: usize,
+        fold: usize,
+        target: BinTarget,
+        pow_bits: u32,
+    ) -> Result<Self, BinPcsError> {
+        if !(1..=4).contains(&log_inv_rate)
+            || !(2..=6).contains(&fold)
+            || !(6 + FINAL_VARS + 1..=66 - log_inv_rate).contains(&bit_vars)
+        {
             return Err(BinPcsError::Size);
         }
         let word_vars = bit_vars - 6;
@@ -121,45 +138,100 @@ impl BinPcsParams {
         let num_trees = total_folds.div_ceil(fold);
         let mut fold_schedule = vec![fold; num_trees];
         fold_schedule[num_trees - 1] = total_folds - fold * (num_trees - 1);
+        Self::build_params(bit_vars, log_inv_rate, fold, fold_schedule, FINAL_VARS, target, pow_bits)
+    }
 
+    /// Build parameters with an explicit folding schedule, `final_vars` (`FINAL_VARS..=12`), and
+    /// pre-query PoW grinding (`pow_bits` in `0..=63`).
+    pub fn new_with_schedule(
+        bit_vars: usize,
+        log_inv_rate: usize,
+        fold_schedule: Vec<usize>,
+        final_vars: usize,
+        target: BinTarget,
+        pow_bits: u32,
+    ) -> Result<Self, BinPcsError> {
+        if !(1..=4).contains(&log_inv_rate)
+            || !(FINAL_VARS..=12).contains(&final_vars)
+            || !(6 + final_vars + 1..=66 - log_inv_rate).contains(&bit_vars)
+            || fold_schedule.is_empty()
+            || fold_schedule.len() > 64
+            || fold_schedule.iter().any(|&k| !(1..=8).contains(&k))
+        {
+            return Err(BinPcsError::Size);
+        }
+        let word_vars = bit_vars - 6;
+        let total_folds = word_vars - final_vars;
+        if fold_schedule.iter().sum::<usize>() != total_folds {
+            return Err(BinPcsError::Size);
+        }
+        let fold = fold_schedule[0];
+        Self::build_params(bit_vars, log_inv_rate, fold, fold_schedule, final_vars, target, pow_bits)
+    }
+
+    fn build_params(
+        bit_vars: usize,
+        log_inv_rate: usize,
+        fold: usize,
+        fold_schedule: Vec<usize>,
+        final_vars: usize,
+        target: BinTarget,
+        pow_bits: u32,
+    ) -> Result<Self, BinPcsError> {
+        if pow_bits > 63 {
+            return Err(BinPcsError::Size);
+        }
+        let word_vars = bit_vars - 6;
+        let num_trees = fold_schedule.len();
         let per_query_bits = -(1.0 - proximity_radius(log_inv_rate)).log2();
-        let challenge_rounds = 4 + 2 * word_vars + num_trees;
+        let challenge_rounds = 4 + 2 * word_vars + num_trees + usize::from(pow_bits > 0);
         let mca_bits = BIN_FIELD_BITS - (word_vars + log_inv_rate) as f64;
         let q_max = ((mca_bits + 64.0) / per_query_bits).ceil() as usize;
+        let pow_classical = pow_bits as f64;
+        // Under QROM, Grover halves PoW security using integer floor division (`pow_bits / 2`) matching
+        // the formal reduction, whereas classical ROM credits full `pow_bits`.
+        let pow_qrom = (pow_bits / 2) as f64;
 
         let queries = match target {
             BinTarget::Qrom128 => {
-                if qrom_bits_at(sum_bits(q_max as f64 * per_query_bits, mca_bits), challenge_rounds) < 128.0 {
+                if qrom_bits_at(sum_bits(q_max as f64 * per_query_bits + pow_qrom, mca_bits), challenge_rounds) < 128.0 {
                     return Err(BinPcsError::Size);
                 }
                 let mut q = 1usize;
-                while qrom_bits_at(sum_bits(q as f64 * per_query_bits, mca_bits), challenge_rounds) < 128.0 {
+                while qrom_bits_at(sum_bits(q as f64 * per_query_bits + pow_qrom, mca_bits), challenge_rounds) < 128.0 {
                     q += 1;
                 }
                 q
             }
             BinTarget::Classical128 => {
-                if classical_bits_at(sum_bits(q_max as f64 * per_query_bits, mca_bits)) < 128.0 {
+                if classical_bits_at(sum_bits(q_max as f64 * per_query_bits + pow_classical, mca_bits)) < 128.0 {
                     return Err(BinPcsError::Size);
                 }
                 let mut q = 1usize;
-                while classical_bits_at(sum_bits(q as f64 * per_query_bits, mca_bits)) < 128.0 {
+                while classical_bits_at(sum_bits(q as f64 * per_query_bits + pow_classical, mca_bits)) < 128.0 {
                     q += 1;
                 }
                 q
             }
         };
-        let rbr_bits = sum_bits(queries as f64 * per_query_bits, mca_bits);
-        let qrom_bits = qrom_bits_at(rbr_bits, challenge_rounds);
-        let classical_bits = classical_bits_at(rbr_bits);
+        let rbr_qrom = sum_bits(queries as f64 * per_query_bits + pow_qrom, mca_bits);
+        let rbr_classical = sum_bits(queries as f64 * per_query_bits + pow_classical, mca_bits);
+        let rbr_bits = match target {
+            BinTarget::Qrom128 => rbr_qrom,
+            BinTarget::Classical128 => rbr_classical,
+        };
+        let qrom_bits = qrom_bits_at(rbr_qrom, challenge_rounds);
+        let classical_bits = classical_bits_at(rbr_classical);
         Ok(Self {
             bit_vars,
             word_vars,
             log_inv_rate,
             fold,
             fold_schedule,
+            final_vars,
             queries,
             target,
+            pow_bits,
             rbr_bits,
             qrom_bits,
             classical_bits,
@@ -174,10 +246,52 @@ impl BinPcsParams {
         Self::new(bit_vars, 2, 3, BinTarget::Classical128)
     }
 
+    /// Recompute canonical parameters matching `self`'s `(bit_vars, log_inv_rate, fold/schedule,
+    /// final_vars, target, pow_bits)` for verifier validation.
+    pub fn canonical(&self) -> Result<Self, BinPcsError> {
+        if self.final_vars == FINAL_VARS && (2..=6).contains(&self.fold) {
+            if let Ok(cand) = Self::new_with_pow(self.bit_vars, self.log_inv_rate, self.fold, self.target, self.pow_bits) {
+                if cand == *self {
+                    return Ok(cand);
+                }
+            }
+        }
+        Self::new_with_schedule(
+            self.bit_vars,
+            self.log_inv_rate,
+            self.fold_schedule.clone(),
+            self.final_vars,
+            self.target,
+            self.pow_bits,
+        )
+    }
+
+    pub fn is_legacy_uniform(&self) -> bool {
+        if self.pow_bits != 0 || self.final_vars != FINAL_VARS || !(2..=6).contains(&self.fold) {
+            return false;
+        }
+        let total_folds = self.word_vars - FINAL_VARS;
+        let num_trees = total_folds.div_ceil(self.fold);
+        if self.fold_schedule.len() != num_trees {
+            return false;
+        }
+        let mut expected = vec![self.fold; num_trees];
+        expected[num_trees - 1] = total_folds - self.fold * (num_trees - 1);
+        self.fold_schedule == expected
+    }
+
     pub fn descriptor(&self) -> Vec<u8> {
         let mut out = b"dsig-binpcs/v1".to_vec();
         for x in [self.bit_vars, self.log_inv_rate, self.fold, self.queries, (self.target == BinTarget::Qrom128) as usize] {
             out.extend_from_slice(&(x as u64).to_le_bytes());
+        }
+        if !self.is_legacy_uniform() {
+            out.extend_from_slice(&(self.pow_bits as u64).to_le_bytes());
+            out.extend_from_slice(&(self.final_vars as u64).to_le_bytes());
+            out.extend_from_slice(&(self.fold_schedule.len() as u64).to_le_bytes());
+            for &k in &self.fold_schedule {
+                out.extend_from_slice(&(k as u64).to_le_bytes());
+            }
         }
         out
     }
@@ -185,12 +299,12 @@ impl BinPcsParams {
 
 /// Precomputed subspace bases `b^(s)` and normalized twiddle bases `tw^(s)_i = b^(s)_{i+1} / b^(s)_0`
 /// for `s = 0..word_vars` on `U^(0) = span(1, X, ..., X^(d-1))`.
-struct Subspaces {
+pub struct Subspaces {
     twiddle_basis: Vec<Vec<GF2_64>>,
 }
 
 impl Subspaces {
-    fn new(d: usize, max_steps: usize) -> Self {
+    pub fn new(d: usize, max_steps: usize) -> Self {
         let mut basis: Vec<GF2_64> = (0..d).map(|i| GF2_64(1u64 << i)).collect();
         let mut twiddle_basis = Vec::with_capacity(max_steps);
         for _ in 0..max_steps {
@@ -204,7 +318,12 @@ impl Subspaces {
     }
 
     #[inline(always)]
-    fn twiddle(&self, step: usize, mut j: usize) -> GF2_64 {
+    pub fn step_basis(&self, step: usize) -> &[GF2_64] {
+        &self.twiddle_basis[step]
+    }
+
+    #[inline(always)]
+    pub fn twiddle(&self, step: usize, mut j: usize) -> GF2_64 {
         let tw = &self.twiddle_basis[step];
         let mut acc = GF2_64::ZERO;
         while j != 0 {
@@ -307,6 +426,31 @@ impl BinProverState {
     pub fn commitment(&self) -> &BinCommitment {
         &self.commitment
     }
+
+    /// Recompute the `2^min(depth, height_0)` depth-`depth` Merkle canopy nodes for stage 0.
+    pub fn stage0_canopy(&self, depth: usize) -> Vec<Digest> {
+        let f0 = 1usize << self.params.fold_schedule[0];
+        let num_fibers = self.code0.len() / f0;
+        let digests = hash_leaves(num_fibers, |j| hash_leaf_gf64(&self.code0[j * f0..(j + 1) * f0]));
+        canopy_from_leaves(&digests, depth)
+    }
+}
+
+/// Reduce `leaves` (power-of-two length `L`) bottom-up to the `2^min(depth, log2 L)` nodes at `depth`
+/// below the root, matching [`MerkleTree`] internal hashing (`hash_nodes_batch`).
+pub fn canopy_from_leaves(leaves: &[Digest], depth: usize) -> Vec<Digest> {
+    assert!(leaves.len().is_power_of_two() && !leaves.is_empty());
+    let target = (1usize << depth).min(leaves.len());
+    let mut cur = leaves.to_vec();
+    while cur.len() > target {
+        let half = cur.len() / 2;
+        let mut next = vec![[0u8; 50]; half];
+        par::for_each_chunk_mut(&mut next, 512, |off, chunk| {
+            dsig_field::keccak::hash_nodes_batch(&cur[2 * off..2 * (off + chunk.len())], chunk);
+        });
+        cur = next;
+    }
+    cur
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -315,6 +459,8 @@ pub struct TreeOpening {
     pub ext_fibers: Vec<BinExt>,
     pub siblings: Vec<Digest>,
 }
+
+const POW_TRAILER_MAGIC: &[u8; 4] = b"BPOW";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BinPcsProof {
@@ -328,6 +474,8 @@ pub struct BinPcsProof {
     pub inner_roots: Vec<Digest>,
     pub final_coeffs: Vec<BinExt>,
     pub openings: Vec<TreeOpening>,
+    /// Pre-query PoW grinding nonce (`0` when `params.pow_bits == 0` or external consensus PoW is used).
+    pub pow_nonce: u64,
 }
 
 impl BinPcsProof {
@@ -373,6 +521,10 @@ impl BinPcsProof {
             for s in &op.siblings {
                 out.extend_from_slice(s);
             }
+        }
+        if self.pow_nonce != 0 {
+            out.extend_from_slice(POW_TRAILER_MAGIC);
+            out.extend_from_slice(&self.pow_nonce.to_le_bytes());
         }
         out
     }
@@ -450,6 +602,18 @@ impl BinPcsProof {
             }
             openings.push(TreeOpening { base_fibers, ext_fibers, siblings });
         }
+        let pow_nonce = if at == bytes.len() {
+            0
+        } else if bytes.len() - at == 12 && &bytes[at..at + 4] == POW_TRAILER_MAGIC {
+            let nonce = u64::from_le_bytes(bytes[at + 4..at + 12].try_into().ok()?);
+            if nonce == 0 {
+                return None;
+            }
+            at += 12;
+            nonce
+        } else {
+            return None;
+        };
         (at == bytes.len()).then_some(Self {
             lane_evals,
             ring_sumcheck,
@@ -458,6 +622,7 @@ impl BinPcsProof {
             inner_roots,
             final_coeffs,
             openings,
+            pow_nonce,
         })
     }
 }
@@ -482,7 +647,7 @@ pub fn commit(params: &BinPcsParams, bit_words: &[u64]) -> (BinCommitment, BinPr
     )
 }
 
-pub(crate) fn powers_alpha(alpha: BinExt) -> [BinExt; 320] {
+pub fn powers_alpha(alpha: BinExt) -> [BinExt; 320] {
     let mut out = [BinExt::ZERO; 320];
     let mut cur = BinExt::ONE;
     for slot in &mut out {
@@ -568,13 +733,23 @@ fn dual_frob_tables() -> &'static DualFrobTables {
     })
 }
 
+/// Read-only access to `dual_x_frob[a][u] = dual_X(u)^{2^a}` (`0 <= a, u < 64`) in `GF(2^64)`.
+pub fn dual_x_frob_tables() -> &'static [[GF2_64; 64]; 64] {
+    &dual_frob_tables().dual_x_frob
+}
+
+/// Read-only access to `dual_y_frob[b][v] = dual_Y(v)^{2^b}` (`0 <= b, v < 5`) as 5-bit masks.
+pub fn dual_y_frob_tables() -> &'static [[u8; 5]; 5] {
+    &dual_frob_tables().dual_y_frob
+}
+
 /// Linearized-polynomial coefficients `c[0..320]` of `phi_alpha(x) = sum_{i=0}^{319} c[i] * x^{2^i}`
 /// where `phi_alpha(gamma_k) = alpha^k`. Evaluates the Ring-Switching weight polynomial in
 /// `O(320 * word_vars)` field operations instead of the `O(320 * 160 * word_vars)` tensor expansion.
-pub(crate) struct RingFrobCoeffs([BinExt; 320]);
+pub struct RingFrobCoeffs([BinExt; 320]);
 
 impl RingFrobCoeffs {
-    pub(crate) fn new(pows: &[BinExt; 320]) -> Self {
+    pub fn new(pows: &[BinExt; 320]) -> Self {
         let tab = dual_frob_tables();
         let mut s_tab = [BinExt::ZERO; 64];
         for a in 0..64 {
@@ -609,9 +784,14 @@ impl RingFrobCoeffs {
         Self(coeffs)
     }
 
+    #[inline]
+    pub fn coeffs(&self) -> &[BinExt; 320] {
+        &self.0
+    }
+
     /// Evaluate `sum_y eq(r_prime, y) * phi_alpha(eq(z_hi, y) * weight)` in characteristic 2:
     /// `= sum_{i=0}^{319} c[i] * weight^{2^i} * prod_t (1 + r_prime[t] + z_hi[t]^{2^i})`.
-    pub(crate) fn eval(&self, r_prime: &[BinExt], z_hi: &[BinExt], weight: BinExt) -> BinExt {
+    pub fn eval(&self, r_prime: &[BinExt], z_hi: &[BinExt], weight: BinExt) -> BinExt {
         assert_eq!(r_prime.len(), z_hi.len());
         if weight == BinExt::ZERO {
             return BinExt::ZERO;
@@ -766,6 +946,11 @@ fn prove_product_sumcheck_gf64(
     (msgs, point, p_cur[0])
 }
 
+enum OpenPow<'a> {
+    Internal,
+    External(&'a [u8]),
+}
+
 /// Open `claims` `(z, m~(z))` against `state`.
 pub fn open(
     params: &BinPcsParams,
@@ -773,6 +958,121 @@ pub fn open(
     claims: &[(Vec<BinExt>, BinExt)],
     t: &mut BinTranscript,
 ) -> Result<BinPcsProof, BinPcsError> {
+    open_inner(params, state, claims, OpenPow::Internal, None, t).map(|(p, _)| p)
+}
+
+/// Open `claims` against `state`, also extracting each stage's `2^min(canopy_depth, height)`
+/// depth-`canopy_depth` Merkle canopy nodes as prover hints for recursive verification.
+pub fn open_with_canopy(
+    params: &BinPcsParams,
+    state: &BinProverState,
+    claims: &[(Vec<BinExt>, BinExt)],
+    canopy_depth: usize,
+    t: &mut BinTranscript,
+) -> Result<(BinPcsProof, Vec<Vec<Digest>>), BinPcsError> {
+    open_inner(params, state, claims, OpenPow::Internal, Some(canopy_depth), t)
+}
+
+/// Open `claims` against `state` using an external consensus PoW header/nonce (`external_pow`)
+/// bound before query sampling (`b"binpcs/ext_pow"`). Returns [`BinPcsError::Pow`] if `params.pow_bits > 0`
+/// and the squeezed word's low `pow_bits` bits are nonzero.
+pub fn open_with_external_pow(
+    params: &BinPcsParams,
+    state: &BinProverState,
+    claims: &[(Vec<BinExt>, BinExt)],
+    external_pow: &[u8],
+    t: &mut BinTranscript,
+) -> Result<BinPcsProof, BinPcsError> {
+    open_inner(params, state, claims, OpenPow::External(external_pow), None, t).map(|(p, _)| p)
+}
+
+/// Open `claims` with an external consensus-PoW mining callback invoked on the exact pre-query
+/// transcript (right after absorbing `b"binpcs/final"`). Returns `(proof, external_pow_bytes)`.
+pub fn open_with_external_pow_miner(
+    params: &BinPcsParams,
+    state: &BinProverState,
+    claims: &[(Vec<BinExt>, BinExt)],
+    t: &mut BinTranscript,
+    mine: impl FnOnce(&BinTranscript) -> Vec<u8>,
+) -> Result<(BinPcsProof, Vec<u8>), BinPcsError> {
+    open_inner_with_miner(params, state, claims, None, t, mine).map(|(p, ext, _)| (p, ext))
+}
+
+fn open_inner(
+    params: &BinPcsParams,
+    state: &BinProverState,
+    claims: &[(Vec<BinExt>, BinExt)],
+    pow_mode: OpenPow<'_>,
+    canopy_depth: Option<usize>,
+    t: &mut BinTranscript,
+) -> Result<(BinPcsProof, Vec<Vec<Digest>>), BinPcsError> {
+    let mut fixed = match pow_mode {
+        OpenPow::Internal => None,
+        OpenPow::External(bytes) => Some(bytes.to_vec()),
+    };
+    let use_external = fixed.is_some();
+    if use_external {
+        let ext = fixed.take().unwrap();
+        open_inner_with_miner(params, state, claims, canopy_depth, t, |_| ext).map(|(p, _, c)| (p, c))
+    } else {
+        open_inner_internal(params, state, claims, canopy_depth, t)
+    }
+}
+
+fn open_inner_internal(
+    params: &BinPcsParams,
+    state: &BinProverState,
+    claims: &[(Vec<BinExt>, BinExt)],
+    canopy_depth: Option<usize>,
+    t: &mut BinTranscript,
+) -> Result<(BinPcsProof, Vec<Vec<Digest>>), BinPcsError> {
+    open_pre_and_post(params, state, claims, canopy_depth, t, |t_pre, pow_bits| {
+        if pow_bits > 0 {
+            let nonce = t_pre.inner().find_pow_nonce(b"binpcs/pow", pow_bits, None);
+            t_pre.absorb(b"binpcs/pow", &nonce.to_le_bytes());
+            let w = t_pre.next_u64();
+            if (w & ((1u64 << pow_bits) - 1)) != 0 {
+                return Err(BinPcsError::Pow);
+            }
+            Ok((nonce, Vec::new()))
+        } else {
+            Ok((0, Vec::new()))
+        }
+    })
+    .map(|(p, _, c)| (p, c))
+}
+
+fn open_inner_with_miner(
+    params: &BinPcsParams,
+    state: &BinProverState,
+    claims: &[(Vec<BinExt>, BinExt)],
+    canopy_depth: Option<usize>,
+    t: &mut BinTranscript,
+    mine: impl FnOnce(&BinTranscript) -> Vec<u8>,
+) -> Result<(BinPcsProof, Vec<u8>, Vec<Vec<Digest>>), BinPcsError> {
+    let mut mine_opt = Some(mine);
+    open_pre_and_post(params, state, claims, canopy_depth, t, |t_pre, pow_bits| {
+        if pow_bits == 0 {
+            return Err(BinPcsError::Shape);
+        }
+        let ext = (mine_opt.take().expect("called once"))(t_pre);
+        t_pre.absorb(b"binpcs/ext_pow", &ext);
+        let w = t_pre.next_u64();
+        if (w & ((1u64 << pow_bits) - 1)) != 0 {
+            return Err(BinPcsError::Pow);
+        }
+        Ok((0, ext))
+    })
+}
+
+fn open_pre_and_post(
+    params: &BinPcsParams,
+    state: &BinProverState,
+    claims: &[(Vec<BinExt>, BinExt)],
+    canopy_depth: Option<usize>,
+    t: &mut BinTranscript,
+    mut apply_pow: impl FnMut(&mut BinTranscript, u32) -> Result<(u64, Vec<u8>), BinPcsError>,
+) -> Result<(BinPcsProof, Vec<u8>, Vec<Vec<Digest>>), BinPcsError> {
     if *params != state.params {
         return Err(BinPcsError::Shape);
     }
@@ -909,9 +1209,14 @@ pub fn open(
     let mut code_ext: Vec<BinExt> = Vec::new();
     let mut cur_claim = p_eval;
 
-    let mut fold_sumcheck = Vec::with_capacity(params.word_vars - FINAL_VARS);
+    let total_folds = params.word_vars - params.final_vars;
+    let mut fold_sumcheck = Vec::with_capacity(total_folds);
     let mut inner_roots = Vec::with_capacity(params.fold_schedule.len() - 1);
     let mut inner_trees: Vec<(Vec<BinExt>, MerkleTree, usize)> = Vec::with_capacity(params.fold_schedule.len() - 1);
+    let mut canopies: Vec<Vec<Digest>> = Vec::with_capacity(if canopy_depth.is_some() { params.fold_schedule.len() } else { 0 });
+    if let Some(depth) = canopy_depth {
+        canopies.push(state.stage0_canopy(depth));
+    }
 
     let mut step = 0usize;
     for (stage_idx, &k_fold) in params.fold_schedule.iter().enumerate() {
@@ -989,7 +1294,11 @@ pub fn open(
             let next_fold = params.fold_schedule[stage_idx + 1];
             let f_width = 1usize << next_fold;
             let n_fib = code_ext.len() / f_width;
-            let tree = MerkleTree::new(hash_leaves(n_fib, |j| hash_leaf_ext(&code_ext[j * f_width..(j + 1) * f_width])));
+            let leaf_digests = hash_leaves(n_fib, |j| hash_leaf_ext(&code_ext[j * f_width..(j + 1) * f_width]));
+            if let Some(depth) = canopy_depth {
+                canopies.push(canopy_from_leaves(&leaf_digests, depth));
+            }
+            let tree = MerkleTree::new(leaf_digests);
             let root = tree.root();
             t.absorb_digest(b"binpcs/inner_root", &root);
             inner_roots.push(root);
@@ -997,9 +1306,9 @@ pub fn open(
         }
     }
 
-    // `p_hyp` now has `2^FINAL_VARS = 64` hypercube evaluations; convert to Novel-Basis (= multilinear monomial) coeffs.
+    // `p_hyp` now has `2^final_vars` hypercube evaluations; convert to Novel-Basis (= multilinear monomial) coeffs.
     let mut final_coeffs = p_hyp;
-    for half_log in 0..FINAL_VARS {
+    for half_log in 0..params.final_vars {
         let half = 1usize << half_log;
         let step_sz = half << 1;
         for blk in final_coeffs.chunks_exact_mut(step_sz) {
@@ -1010,6 +1319,9 @@ pub fn open(
         }
     }
     t.absorb_ext(b"binpcs/final", &final_coeffs);
+
+    // Optional pre-query `[HKKTW26]` PoW grinding or external consensus PoW binding.
+    let (pow_nonce, ext_pow) = apply_pow(t, params.pow_bits)?;
 
     // 4. Sample correlated query trajectories on Tree 0's fiber index space `0 .. 2^(d0 - fold0)`.
     let top_fiber_bits = d0 - params.fold_schedule[0];
@@ -1043,15 +1355,20 @@ pub fn open(
         stage_queries = next_q;
     }
 
-    Ok(BinPcsProof {
-        lane_evals,
-        ring_sumcheck,
-        p_eval,
-        fold_sumcheck,
-        inner_roots,
-        final_coeffs,
-        openings,
-    })
+    Ok((
+        BinPcsProof {
+            lane_evals,
+            ring_sumcheck,
+            p_eval,
+            fold_sumcheck,
+            inner_roots,
+            final_coeffs,
+            openings,
+            pow_nonce,
+        },
+        ext_pow,
+        canopies,
+    ))
 }
 
 /// Verify `proof` for `claims` against `commitment`.
@@ -1062,18 +1379,42 @@ pub fn verify(
     proof: &BinPcsProof,
     t: &mut BinTranscript,
 ) -> Result<(), BinPcsError> {
-    let canonical = BinPcsParams::new(params.bit_vars, params.log_inv_rate, params.fold, params.target)?;
+    verify_inner(params, commitment, claims, proof, None, t)
+}
+
+/// Verify `proof` for `claims` against `commitment` with an external consensus PoW header/nonce
+/// (`external_pow`) bound under `b"binpcs/ext_pow"` before query sampling.
+pub fn verify_with_external_pow(
+    params: &BinPcsParams,
+    commitment: &BinCommitment,
+    claims: &[(Vec<BinExt>, BinExt)],
+    proof: &BinPcsProof,
+    external_pow: &[u8],
+    t: &mut BinTranscript,
+) -> Result<(), BinPcsError> {
+    verify_inner(params, commitment, claims, proof, Some(external_pow), t)
+}
+
+fn verify_inner(
+    params: &BinPcsParams,
+    commitment: &BinCommitment,
+    claims: &[(Vec<BinExt>, BinExt)],
+    proof: &BinPcsProof,
+    external_pow: Option<&[u8]>,
+    t: &mut BinTranscript,
+) -> Result<(), BinPcsError> {
+    let canonical = params.canonical()?;
     if *params != canonical {
         return Err(BinPcsError::Shape);
     }
     bind_pcs_statement(params, commitment, claims, t)?;
-    let total_folds = params.word_vars - FINAL_VARS;
+    let total_folds = params.word_vars - params.final_vars;
     let n_stages = params.fold_schedule.len();
     if proof.lane_evals.len() != claims.len()
         || proof.ring_sumcheck.len() != params.word_vars
         || proof.fold_sumcheck.len() != total_folds
         || proof.inner_roots.len() != n_stages - 1
-        || proof.final_coeffs.len() != (1 << FINAL_VARS)
+        || proof.final_coeffs.len() != (1 << params.final_vars)
         || proof.openings.len() != n_stages
     {
         return Err(BinPcsError::Shape);
@@ -1153,7 +1494,7 @@ pub fn verify(
     // Check final BaseFold sumcheck claim against `final_coeffs` and `eq(r_prime, (fold_challenges, .))`.
     let eq_prefix = crate::poly::eq_eval(&r_prime[..total_folds], &fold_challenges);
     let mut final_hyp = proof.final_coeffs.clone();
-    for half_log in 0..FINAL_VARS {
+    for half_log in 0..params.final_vars {
         let half = 1usize << half_log;
         let step_sz = half << 1;
         for blk in final_hyp.chunks_exact_mut(step_sz) {
@@ -1168,19 +1509,44 @@ pub fn verify(
         return Err(BinPcsError::BaseFoldSumcheck);
     }
 
-    // Evaluate `final_coeffs` on its `2^(FINAL_VARS + log_inv_rate)` subspace `U^(total_folds)` to check final queries.
+    // Verify optional pre-query `[HKKTW26]` PoW grinding or external consensus PoW before sampling queries.
+    match external_pow {
+        None => {
+            if params.pow_bits > 0 {
+                t.absorb(b"binpcs/pow", &proof.pow_nonce.to_le_bytes());
+                let w = t.next_u64();
+                if (w & ((1u64 << params.pow_bits) - 1)) != 0 {
+                    return Err(BinPcsError::Pow);
+                }
+            } else if proof.pow_nonce != 0 {
+                return Err(BinPcsError::Shape);
+            }
+        }
+        Some(ext) => {
+            if proof.pow_nonce != 0 || params.pow_bits == 0 {
+                return Err(BinPcsError::Shape);
+            }
+            t.absorb(b"binpcs/ext_pow", ext);
+            let w = t.next_u64();
+            if (w & ((1u64 << params.pow_bits) - 1)) != 0 {
+                return Err(BinPcsError::Pow);
+            }
+        }
+    }
+
+    // Evaluate `final_coeffs` on its `2^(final_vars + log_inv_rate)` subspace `U^(total_folds)` to check final queries.
     let d0 = params.word_vars + params.log_inv_rate;
     let subs = Subspaces::new(d0, params.word_vars);
-    let d_final = FINAL_VARS + params.log_inv_rate;
+    let d_final = params.final_vars + params.log_inv_rate;
     let final_codeword = {
         let rep = 1usize << params.log_inv_rate;
         let mut cur = vec![BinExt::ZERO; 1 << d_final];
-        for blk in 0..(1usize << FINAL_VARS) {
-            let c = proof.final_coeffs[bit_reverse(blk, FINAL_VARS)];
+        for blk in 0..(1usize << params.final_vars) {
+            let c = proof.final_coeffs[bit_reverse(blk, params.final_vars)];
             cur[blk * rep..(blk + 1) * rep].fill(c);
         }
         let mut next = vec![BinExt::ZERO; 1 << d_final];
-        for s_local in (0..FINAL_VARS).rev() {
+        for s_local in (0..params.final_vars).rev() {
             let step_global = total_folds + s_local;
             let half = 1usize << (d_final - s_local - 1);
             let block = half << 1;
@@ -1440,5 +1806,125 @@ mod tests {
             assert!(p.classical_bits >= 128.0);
         }
         assert_eq!(BinPcsParams::classical_128(65), Err(BinPcsError::Size));
+    }
+
+    #[test]
+    fn pow_grinding_and_external_consensus_pow_work_and_reject_forgeries() {
+        // Verify exact `[HKKTW26]` Classical128 query reduction with PoW grinding.
+        let p20 = BinPcsParams::new_with_pow(24, 4, 4, BinTarget::Classical128, 20).unwrap();
+        assert_eq!(p20.queries, 189);
+        assert!(p20.classical_bits >= 128.0);
+        let p20_f5 = BinPcsParams::new_with_pow(24, 4, 5, BinTarget::Classical128, 20).unwrap();
+        assert_eq!(p20_f5.queries, 189);
+        let p0 = BinPcsParams::new(24, 4, 4, BinTarget::Classical128).unwrap();
+        assert_eq!(p0.pow_bits, 0);
+        assert!(p20.queries < p0.queries);
+        assert_eq!(BinPcsParams::new_with_pow(24, 4, 4, BinTarget::Classical128, 64), Err(BinPcsError::Size));
+
+        // Internal SIMD PoW grinding round-trip + bad-nonce rejection.
+        let mut rng = SplitMix64::new(919);
+        let params = BinPcsParams::new_with_pow(15, 4, 3, BinTarget::Classical128, 12).unwrap();
+        let words: Vec<u64> = (0..1 << 9).map(|_| rng.next_u64()).collect();
+        let (comm, state) = commit(&params, &words);
+        let z0: Vec<BinExt> = (0..15).map(|_| BinExt([(); 5].map(|_| GF2_64(rng.next_u64())))).collect();
+        let claims = vec![(z0.clone(), mle_eval_bits(&words, &z0))];
+
+        let (proof, canopies) = open_with_canopy(&params, &state, &claims, 4, &mut BinTranscript::new(b"pow-int")).unwrap();
+        assert_eq!(canopies.len(), params.fold_schedule.len());
+        // Verify canopy roots equal commitment.root and inner_roots.
+        for (stage, can) in canopies.iter().enumerate() {
+            let expected_root = if stage == 0 { comm.root } else { proof.inner_roots[stage - 1] };
+            let tree = MerkleTree::new(can.clone());
+            assert_eq!(tree.root(), expected_root, "canopy root stage {stage}");
+        }
+        let wire = proof.to_bytes();
+        assert_eq!(BinPcsProof::from_bytes(&wire).unwrap(), proof);
+        verify(&params, &comm, &claims, &proof, &mut BinTranscript::new(b"pow-int")).unwrap();
+
+        // Tampered pow_nonce must fail with BinPcsError::Pow.
+        let mut bad_pow = proof.clone();
+        bad_pow.pow_nonce ^= 1;
+        assert_eq!(
+            verify(&params, &comm, &claims, &bad_pow, &mut BinTranscript::new(b"pow-int")),
+            Err(BinPcsError::Pow)
+        );
+
+        // External "Prove-Your-Parent" consensus PoW round-trip + bad-header rejection.
+        let header_prefix = b"block-header-v1:parent-hash-0123456789abcdef";
+        let (ext_proof, ext_pow) = open_with_external_pow_miner(
+            &params,
+            &state,
+            &claims,
+            &mut BinTranscript::new(b"pow-ext"),
+            |t_pre| {
+                let mask = (1u64 << params.pow_bits) - 1;
+                for nonce in 0u64.. {
+                    let mut cand = header_prefix.to_vec();
+                    cand.extend_from_slice(&nonce.to_le_bytes());
+                    let mut tc = t_pre.clone();
+                    tc.absorb(b"binpcs/ext_pow", &cand);
+                    if (tc.next_u64() & mask) == 0 {
+                        return cand;
+                    }
+                }
+                unreachable!()
+            },
+        )
+        .unwrap();
+        assert_eq!(ext_proof.pow_nonce, 0);
+        // Deterministic replay via `open_with_external_pow` matches bit-for-bit.
+        let ext_proof2 = open_with_external_pow(
+            &params,
+            &state,
+            &claims,
+            &ext_pow,
+            &mut BinTranscript::new(b"pow-ext"),
+        )
+        .unwrap();
+        assert_eq!(ext_proof2, ext_proof);
+        verify_with_external_pow(&params, &comm, &claims, &ext_proof, &ext_pow, &mut BinTranscript::new(b"pow-ext")).unwrap();
+
+        // Corrupting the external PoW header/nonce fails with BinPcsError::Pow.
+        let mut bad_ext = ext_pow.clone();
+        *bad_ext.last_mut().unwrap() ^= 1;
+        assert_eq!(
+            verify_with_external_pow(&params, &comm, &claims, &ext_proof, &bad_ext, &mut BinTranscript::new(b"pow-ext")),
+            Err(BinPcsError::Pow)
+        );
+        assert_eq!(
+            open_with_external_pow(&params, &state, &claims, &bad_ext, &mut BinTranscript::new(b"pow-ext")),
+            Err(BinPcsError::Pow)
+        );
+
+        // Custom heterogeneous schedule + larger final_vars round-trip.
+        let sched_params = BinPcsParams::new_with_schedule(16, 3, vec![2, 1], 7, BinTarget::Classical128, 10).unwrap();
+        let w16: Vec<u64> = (0..1 << 10).map(|_| rng.next_u64()).collect();
+        let (c16, s16) = commit(&sched_params, &w16);
+        let z16: Vec<BinExt> = (0..16).map(|_| BinExt([(); 5].map(|_| GF2_64(rng.next_u64())))).collect();
+        let cl16 = vec![(z16.clone(), mle_eval_bits(&w16, &z16))];
+        let p16 = open(&sched_params, &s16, &cl16, &mut BinTranscript::new(b"sched")).unwrap();
+        assert_eq!(p16.final_coeffs.len(), 1 << 7);
+        verify(&sched_params, &c16, &cl16, &p16, &mut BinTranscript::new(b"sched")).unwrap();
+
+        // External PoW with `pow_bits == 0` must be rejected (never silently ignored).
+        let zero_pow = BinPcsParams::new(15, 3, 2, BinTarget::Classical128).unwrap();
+        let (cz, sz) = commit(&zero_pow, &words);
+        let pz = open(&zero_pow, &sz, &claims, &mut BinTranscript::new(b"zpow")).unwrap();
+        assert_eq!(
+            open_with_external_pow(&zero_pow, &sz, &claims, b"hdr", &mut BinTranscript::new(b"zpow")),
+            Err(BinPcsError::Shape)
+        );
+        assert_eq!(
+            verify_with_external_pow(&zero_pow, &cz, &claims, &pz, b"hdr", &mut BinTranscript::new(b"zpow")),
+            Err(BinPcsError::Shape)
+        );
+
+        // Under QROM, Grover halves PoW security (`0.5 * pow_bits`), so Qrom128 with pow_bits=20
+        // saves half as many bits as Classical128 and still satisfies qrom_bits >= 128.0.
+        let q0 = BinPcsParams::new_with_pow(20, 4, 4, BinTarget::Qrom128, 0).unwrap();
+        let q20 = BinPcsParams::new_with_pow(20, 4, 4, BinTarget::Qrom128, 20).unwrap();
+        assert!(q20.qrom_bits >= 128.0);
+        // 10 bits / 0.9125 bits per query = ~11 queries saved (NOT 22!).
+        assert!(q0.queries - q20.queries <= 12 && q0.queries - q20.queries >= 10);
     }
 }
