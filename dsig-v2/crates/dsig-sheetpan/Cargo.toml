@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Single-field (GF2_64, BinExt, TurboShake12) flat block-wide linear Sheetpan IVC with PoW grinding, Merkle canopy, and optional SlabAkitaProof tip compression."
+description = "Single-field (GF2_64, BinExt, TurboShake12) block-step proofs: Lean-emitted conservation-receipt steps, and a flat recursive IVC (PoW grinding, Merkle canopy, optional SlabAkitaProof tip) over a synthetic mixer."
 
 [dependencies]
 dsig-field = { path = "../dsig-field", features = ["std"] }
