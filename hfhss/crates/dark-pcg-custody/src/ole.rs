@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Pairwise post-quantum RLWE 1-out-of-2 base OT, forward-ratcheted KOS15 OT extension,
-//! `B61Ext5` COPEe vector authentication, and 3-of-3 `F_p61` Beaver multiplication.
+//! `B61Ext5` COPEe vector authentication, and `N`-of-`N` `F_p61` Beaver multiplication (`2 <= N <= 64`).
 //!
 //! # Construction
 //!
@@ -1084,24 +1084,28 @@ impl IknpReceiver {
     }
 }
 
-/// All 4 directed OT-extension endpoints held by one custodian (`id <-> next`, `id <-> prev`).
-/// Contains zero shared seeds with the third party.
+/// Directed OT-extension endpoints for one peer `peer_id != id`.
+struct PeerChannel {
+    peer_id: usize,
+    sender: IknpSender,
+    receiver: IknpReceiver,
+}
+
+/// All `2 * (N - 1)` directed OT-extension endpoints held by one custodian across an `N`-custodian
+/// committee (`2 <= N <= 64`). Contains zero shared seeds with any third party.
 ///
 /// Every method that returns `Err` leaves the endpoints unusable for good: the caller must drop
 /// (and thereby zeroize) the mesh and never extend from it again.
 pub struct PeerOleMesh {
-    sender_next: IknpSender,
-    sender_prev: IknpSender,
-    recv_next: IknpReceiver,
-    recv_prev: IknpReceiver,
+    channels: Vec<PeerChannel>,
 }
 
 impl Zeroize for PeerOleMesh {
     fn zeroize(&mut self) {
-        self.sender_next.zeroize();
-        self.sender_prev.zeroize();
-        self.recv_next.zeroize();
-        self.recv_prev.zeroize();
+        for ch in &mut self.channels {
+            ch.sender.zeroize();
+            ch.receiver.zeroize();
+        }
     }
 }
 
@@ -1109,24 +1113,24 @@ impl PeerOleMesh {
     /// Local-only adversarial behaviour for tests (never reachable from a wire command): as
     /// receiver, flip row 0 of every column in `columns` of each extension message.
     pub fn inject_inconsistent_choice_columns(&mut self, columns: u128) {
-        self.recv_next.fault_columns = columns;
-        self.recv_prev.fault_columns = columns;
+        for ch in &mut self.channels {
+            ch.receiver.fault_columns = columns;
+        }
     }
 
-    /// True once every secret of all four endpoints has been wiped.
+    /// True once every secret of all `2 * (N - 1)` endpoints has been wiped.
     pub fn is_zeroized(&self) -> bool {
         let sender = |s: &IknpSender| s.delta == 0 && s.seeds.iter().all(|k| *k == [0u8; 32]);
         let receiver = |r: &IknpReceiver| {
             r.seeds.iter().all(|k| *k == [[0u8; 32]; 2]) && r.pending_rows.is_empty() && r.pending_bits.is_empty()
         };
-        sender(&self.sender_next) && sender(&self.sender_prev) && receiver(&self.recv_next) && receiver(&self.recv_prev)
+        self.channels.iter().all(|ch| sender(&ch.sender) && receiver(&ch.receiver))
     }
 
-    /// Run post-quantum RLWE 1-out-of-2 base OTs across all 6 directed peer channels.
+    /// Run post-quantum RLWE 1-out-of-2 base OTs across all `N * (N - 1)` directed peer channels.
     pub fn setup(mesh: &mut Mesh, rng: &mut OsEntropy, realm: u64) -> io::Result<Self> {
         let id = mesh.id;
-        let next = mesh.next();
-        let prev = mesh.prev();
+        let peer_ids = mesh.peer_ids();
 
         let own_seed = Zeroizing::new(rng.seed32());
         let mut domain = b"pm/ole-crs/v3".to_vec();
@@ -1140,23 +1144,43 @@ impl PeerOleMesh {
             }
         }
 
-        // Round 1: `id` acts as Base OT Receiver (= IKNP Sender) towards `next` and `prev`.
-        let (pend_next, pk0_to_next) = base_ot_receiver_round1(rng, &crs_seed, id, next);
-        let (pend_prev, pk0_to_prev) = base_ot_receiver_round1(rng, &crs_seed, id, prev);
-        let (pk0_from_next, pk0_from_prev) = mesh.exchange_directed(&pk0_to_next, &pk0_to_prev)?;
+        // Round 1: `id` acts as Base OT Receiver (= IKNP Sender) towards every peer `j != id`.
+        let mut pendings = Vec::with_capacity(peer_ids.len());
+        let mut pk0_msgs = Vec::with_capacity(peer_ids.len());
+        for &peer_id in &peer_ids {
+            let (pend, pk0_msg) = base_ot_receiver_round1(rng, &crs_seed, id, peer_id);
+            pendings.push(pend);
+            pk0_msgs.push((peer_id, pk0_msg));
+        }
+        let pk0_refs: Vec<(usize, &[u8])> = pk0_msgs.iter().map(|(pid, m)| (*pid, m.as_slice())).collect();
+        let pk0_from = mesh.exchange_directed_all(&pk0_refs)?;
+        drop(pk0_msgs);
 
-        // Round 2: `id` acts as Base OT Sender (= IKNP Receiver) for `next` and `prev`.
-        let (recv_next, ct_to_next) = base_ot_sender_round2(rng, &crs_seed, next, id, &pk0_from_next)?;
-        let (recv_prev, ct_to_prev) = base_ot_sender_round2(rng, &crs_seed, prev, id, &pk0_from_prev)?;
-        let (ct_from_next, ct_from_prev) = mesh.exchange_directed(&ct_to_next, &ct_to_prev)?;
+        // Round 2: `id` acts as Base OT Sender (= IKNP Receiver) for every peer `j != id`.
+        let mut receivers = Vec::with_capacity(peer_ids.len());
+        let mut ct_msgs = Vec::with_capacity(peer_ids.len());
+        for (peer_id, pk0_msg) in &pk0_from {
+            let (recv, ct_msg) = base_ot_sender_round2(rng, &crs_seed, *peer_id, id, pk0_msg)?;
+            receivers.push(recv);
+            ct_msgs.push((*peer_id, ct_msg));
+        }
+        let ct_refs: Vec<(usize, &[u8])> = ct_msgs.iter().map(|(pid, m)| (*pid, m.as_slice())).collect();
+        let ct_from = mesh.exchange_directed_all(&ct_refs)?;
+        drop(ct_msgs);
 
-        let sender_next = base_ot_receiver_finish(pend_next, id, next, &ct_from_next)?;
-        let sender_prev = base_ot_receiver_finish(pend_prev, id, prev, &ct_from_prev)?;
+        let mut channels = Vec::with_capacity(peer_ids.len());
+        for (((&peer_id, pend), receiver), (from_pid, ct_msg)) in
+            peer_ids.iter().zip(pendings).zip(receivers).zip(ct_from)
+        {
+            debug_assert_eq!(peer_id, from_pid);
+            let sender = base_ot_receiver_finish(pend, id, peer_id, &ct_msg)?;
+            channels.push(PeerChannel { peer_id, sender, receiver });
+        }
 
-        Ok(Self { sender_next, sender_prev, recv_next, recv_prev })
+        Ok(Self { channels })
     }
 
-    /// Authenticate 3-of-3 additive value shares `x_i` under 3-of-3 global MAC key `alpha = sum alpha_j`.
+    /// Authenticate `N`-of-`N` additive value shares `x_i` under `N`-of-`N` global MAC key `alpha = sum alpha_j`.
     /// Returns custodian `id`'s additive `B61Ext5` MAC shares `m_i` such that `sum m_j = alpha * sum x_j`.
     pub fn authenticate_batch(
         &mut self,
@@ -1165,34 +1189,54 @@ impl PeerOleMesh {
         alpha_i: Ext5,
         x_i: &[u64],
     ) -> io::Result<Vec<Ext5>> {
+        let n_peers = self.channels.len();
+        if n_peers + 1 != mesh.n_parties() {
+            return Err(invalid("OLE mesh size mismatch"));
+        }
         let mut macs = Vec::with_capacity(x_i.len());
         for chunk in x_i.chunks(CHUNK_ELEMS) {
             let n = chunk.len();
-            let (meta_next, u_to_next) = self.recv_next.prepare_choice(rng, chunk);
-            let (meta_prev, u_to_prev) = self.recv_prev.prepare_choice(rng, chunk);
-            let (u_from_next, u_from_prev) = mesh.exchange_directed(&u_to_next, &u_to_prev)?;
+            let mut metas = Vec::with_capacity(n_peers);
+            let mut u_msgs = Vec::with_capacity(n_peers);
+            for ch in &mut self.channels {
+                let (meta, u_msg) = ch.receiver.prepare_choice(rng, chunk);
+                metas.push(meta);
+                u_msgs.push((ch.peer_id, u_msg));
+            }
+            let u_refs: Vec<(usize, &[u8])> = u_msgs.iter().map(|(pid, m)| (*pid, m.as_slice())).collect();
+            let u_from = mesh.exchange_directed_all(&u_refs)?;
+            drop(u_msgs);
 
-            let (s_next, tau_to_next) = self.sender_next.copee_send(alpha_i, n, &u_from_next)?;
-            let (s_prev, tau_to_prev) = self.sender_prev.copee_send(alpha_i, n, &u_from_prev)?;
-            let (tau_from_next, tau_from_prev) = mesh.exchange_directed(&tau_to_next, &tau_to_prev)?;
+            let mut s_all = Vec::with_capacity(n_peers);
+            let mut tau_msgs = Vec::with_capacity(n_peers);
+            for (ch, (pid, u_msg)) in self.channels.iter_mut().zip(&u_from) {
+                debug_assert_eq!(ch.peer_id, *pid);
+                let (s, tau_msg) = ch.sender.copee_send(alpha_i, n, u_msg)?;
+                s_all.push(s);
+                tau_msgs.push((ch.peer_id, tau_msg));
+            }
+            let tau_refs: Vec<(usize, &[u8])> = tau_msgs.iter().map(|(pid, m)| (*pid, m.as_slice())).collect();
+            let tau_from = mesh.exchange_directed_all(&tau_refs)?;
+            drop(tau_msgs);
 
-            let r_next = self.recv_next.copee_recv(meta_next, n, &tau_from_next)?;
-            let r_prev = self.recv_prev.copee_recv(meta_prev, n, &tau_from_prev)?;
+            let mut r_all = Vec::with_capacity(n_peers);
+            for ((ch, meta), (pid, tau_msg)) in self.channels.iter_mut().zip(metas).zip(&tau_from) {
+                debug_assert_eq!(ch.peer_id, *pid);
+                r_all.push(ch.receiver.copee_recv(meta, n, tau_msg)?);
+            }
 
             for l in 0..n {
-                let m = alpha_i
-                    .scale(chunk[l])
-                    .add(s_next[l])
-                    .add(s_prev[l])
-                    .add(r_next[l])
-                    .add(r_prev[l]);
+                let mut m = alpha_i.scale(chunk[l]);
+                for p in 0..n_peers {
+                    m = m.add(s_all[p][l]).add(r_all[p][l]);
+                }
                 macs.push(m);
             }
         }
         Ok(macs)
     }
 
-    /// Compute 3-of-3 elementwise `F_p61` product shares `([x1 * y], [x2 * y])` in a single IKNP pass on `y`.
+    /// Compute `N`-of-`N` elementwise `F_p61` product shares `([x1 * y], [x2 * y])` in a single IKNP pass on `y`.
     pub fn elem2_shares(
         &mut self,
         mesh: &mut Mesh,
@@ -1203,31 +1247,51 @@ impl PeerOleMesh {
     ) -> io::Result<(Vec<u64>, Vec<u64>)> {
         assert_eq!(x1_i.len(), y_i.len());
         assert_eq!(x2_i.len(), y_i.len());
+        let n_peers = self.channels.len();
+        if n_peers + 1 != mesh.n_parties() {
+            return Err(invalid("OLE mesh size mismatch"));
+        }
         let mut z1 = Vec::with_capacity(y_i.len());
         let mut z2 = Vec::with_capacity(y_i.len());
 
         for ((c_x1, c_x2), c_y) in x1_i.chunks(CHUNK_ELEMS).zip(x2_i.chunks(CHUNK_ELEMS)).zip(y_i.chunks(CHUNK_ELEMS)) {
             let n = c_y.len();
-            let (meta_next, u_to_next) = self.recv_next.prepare_choice(rng, c_y);
-            let (meta_prev, u_to_prev) = self.recv_prev.prepare_choice(rng, c_y);
-            let (u_from_next, u_from_prev) = mesh.exchange_directed(&u_to_next, &u_to_prev)?;
+            let mut metas = Vec::with_capacity(n_peers);
+            let mut u_msgs = Vec::with_capacity(n_peers);
+            for ch in &mut self.channels {
+                let (meta, u_msg) = ch.receiver.prepare_choice(rng, c_y);
+                metas.push(meta);
+                u_msgs.push((ch.peer_id, u_msg));
+            }
+            let u_refs: Vec<(usize, &[u8])> = u_msgs.iter().map(|(pid, m)| (*pid, m.as_slice())).collect();
+            let u_from = mesh.exchange_directed_all(&u_refs)?;
+            drop(u_msgs);
 
-            let (s1_n, s2_n, tau_to_next) = self.sender_next.mul2_send(c_x1, c_x2, &u_from_next)?;
-            let (s1_p, s2_p, tau_to_prev) = self.sender_prev.mul2_send(c_x1, c_x2, &u_from_prev)?;
-            let (tau_from_next, tau_from_prev) = mesh.exchange_directed(&tau_to_next, &tau_to_prev)?;
+            let mut s_all = Vec::with_capacity(n_peers);
+            let mut tau_msgs = Vec::with_capacity(n_peers);
+            for (ch, (pid, u_msg)) in self.channels.iter_mut().zip(&u_from) {
+                debug_assert_eq!(ch.peer_id, *pid);
+                let (s1, s2, tau_msg) = ch.sender.mul2_send(c_x1, c_x2, u_msg)?;
+                s_all.push((s1, s2));
+                tau_msgs.push((ch.peer_id, tau_msg));
+            }
+            let tau_refs: Vec<(usize, &[u8])> = tau_msgs.iter().map(|(pid, m)| (*pid, m.as_slice())).collect();
+            let tau_from = mesh.exchange_directed_all(&tau_refs)?;
+            drop(tau_msgs);
 
-            let (r1_n, r2_n) = self.recv_next.mul2_recv(meta_next, n, &tau_from_next)?;
-            let (r1_p, r2_p) = self.recv_prev.mul2_recv(meta_prev, n, &tau_from_prev)?;
+            let mut r_all = Vec::with_capacity(n_peers);
+            for ((ch, meta), (pid, tau_msg)) in self.channels.iter_mut().zip(metas).zip(&tau_from) {
+                debug_assert_eq!(ch.peer_id, *pid);
+                r_all.push(ch.receiver.mul2_recv(meta, n, tau_msg)?);
+            }
 
             for l in 0..n {
-                let p1 = field::add(
-                    field::mul(c_x1[l], c_y[l]),
-                    field::add(field::add(s1_n[l], s1_p[l]), field::add(r1_n[l], r1_p[l])),
-                );
-                let p2 = field::add(
-                    field::mul(c_x2[l], c_y[l]),
-                    field::add(field::add(s2_n[l], s2_p[l]), field::add(r2_n[l], r2_p[l])),
-                );
+                let mut p1 = field::mul(c_x1[l], c_y[l]);
+                let mut p2 = field::mul(c_x2[l], c_y[l]);
+                for p in 0..n_peers {
+                    p1 = field::add(p1, field::add(s_all[p].0[l], r_all[p].0[l]));
+                    p2 = field::add(p2, field::add(s_all[p].1[l], r_all[p].1[l]));
+                }
                 z1.push(p1);
                 z2.push(p2);
             }
@@ -1235,7 +1299,7 @@ impl PeerOleMesh {
         Ok((z1, z2))
     }
 
-    /// Compute 3-of-3 `F_p61` dot-product shares `([<x1, y_j>], [<x2, y_j>])` across `ys_i`.
+    /// Compute `N`-of-`N` `F_p61` dot-product shares `([<x1, y_j>], [<x2, y_j>])` across `ys_i`.
     pub fn dot2_shares(
         &mut self,
         mesh: &mut Mesh,
@@ -1246,6 +1310,10 @@ impl PeerOleMesh {
     ) -> io::Result<(Vec<u64>, Vec<u64>)> {
         let d = x1_i.len();
         assert_eq!(x2_i.len(), d);
+        let n_peers = self.channels.len();
+        if n_peers + 1 != mesh.n_parties() {
+            return Err(invalid("OLE mesh size mismatch"));
+        }
         let mut out1 = vec![0u64; ys_i.len()];
         let mut out2 = vec![0u64; ys_i.len()];
 
@@ -1258,19 +1326,39 @@ impl PeerOleMesh {
                 x1_i.chunks(CHUNK_ELEMS).zip(x2_i.chunks(CHUNK_ELEMS)).zip(y_i.chunks(CHUNK_ELEMS))
             {
                 let n = c_y.len();
-                let (meta_next, u_to_next) = self.recv_next.prepare_choice(rng, c_y);
-                let (meta_prev, u_to_prev) = self.recv_prev.prepare_choice(rng, c_y);
-                let (u_from_next, u_from_prev) = mesh.exchange_directed(&u_to_next, &u_to_prev)?;
+                let mut metas = Vec::with_capacity(n_peers);
+                let mut u_msgs = Vec::with_capacity(n_peers);
+                for ch in &mut self.channels {
+                    let (meta, u_msg) = ch.receiver.prepare_choice(rng, c_y);
+                    metas.push(meta);
+                    u_msgs.push((ch.peer_id, u_msg));
+                }
+                let u_refs: Vec<(usize, &[u8])> = u_msgs.iter().map(|(pid, m)| (*pid, m.as_slice())).collect();
+                let u_from = mesh.exchange_directed_all(&u_refs)?;
+                drop(u_msgs);
 
-                let (s1_n, s2_n, tau_to_next) = self.sender_next.dot2_send(c_x1, c_x2, &u_from_next)?;
-                let (s1_p, s2_p, tau_to_prev) = self.sender_prev.dot2_send(c_x1, c_x2, &u_from_prev)?;
-                let (tau_from_next, tau_from_prev) = mesh.exchange_directed(&tau_to_next, &tau_to_prev)?;
+                let mut s_all = Vec::with_capacity(n_peers);
+                let mut tau_msgs = Vec::with_capacity(n_peers);
+                for (ch, (pid, u_msg)) in self.channels.iter_mut().zip(&u_from) {
+                    debug_assert_eq!(ch.peer_id, *pid);
+                    let (s1, s2, tau_msg) = ch.sender.dot2_send(c_x1, c_x2, u_msg)?;
+                    s_all.push((s1, s2));
+                    tau_msgs.push((ch.peer_id, tau_msg));
+                }
+                let tau_refs: Vec<(usize, &[u8])> = tau_msgs.iter().map(|(pid, m)| (*pid, m.as_slice())).collect();
+                let tau_from = mesh.exchange_directed_all(&tau_refs)?;
+                drop(tau_msgs);
 
-                let (r1_n, r2_n) = self.recv_next.dot2_recv(meta_next, n, &tau_from_next)?;
-                let (r1_p, r2_p) = self.recv_prev.dot2_recv(meta_prev, n, &tau_from_prev)?;
-
-                acc1 = field::add(acc1, field::add(field::add(s1_n, s1_p), field::add(r1_n, r1_p)));
-                acc2 = field::add(acc2, field::add(field::add(s2_n, s2_p), field::add(r2_n, r2_p)));
+                for ((ch, meta), (pid, tau_msg)) in self.channels.iter_mut().zip(metas).zip(&tau_from) {
+                    debug_assert_eq!(ch.peer_id, *pid);
+                    let (r1, r2) = ch.receiver.dot2_recv(meta, n, tau_msg)?;
+                    acc1 = field::add(acc1, r1);
+                    acc2 = field::add(acc2, r2);
+                }
+                for (s1, s2) in s_all {
+                    acc1 = field::add(acc1, s1);
+                    acc2 = field::add(acc2, s2);
+                }
             }
             out1[j] = acc1;
             out2[j] = acc2;
@@ -1643,31 +1731,33 @@ mod tests {
         }
         let (s1, r1) = ends.pop().unwrap();
         let (s0, r0) = ends.pop().unwrap();
-        let mut mesh = PeerOleMesh { sender_next: s0, sender_prev: s1, recv_next: r0, recv_prev: r1 };
+        let mut mesh = PeerOleMesh {
+            channels: vec![
+                PeerChannel { peer_id: 1, sender: s0, receiver: r0 },
+                PeerChannel { peer_id: 2, sender: s1, receiver: r1 },
+            ],
+        };
         assert!(!mesh.is_zeroized());
         mesh.zeroize();
         assert!(mesh.is_zeroized());
-        assert_eq!((mesh.sender_next.seq, mesh.recv_prev.seq), (0, 0));
+        assert_eq!((mesh.channels[0].sender.seq, mesh.channels[1].receiver.seq), (0, 0));
     }
 
-    fn connected_meshes() -> [Mesh; 3] {
-        let mut peers: [BTreeMap<usize, (Link, Link)>; 3] = Default::default();
-        for i in 0..3 {
-            for j in (i + 1)..3 {
+    fn connected_meshes(n_parties: usize) -> Vec<Mesh> {
+        let mut peers: Vec<BTreeMap<usize, (Link, Link)>> = (0..n_parties).map(|_| BTreeMap::new()).collect();
+        for i in 0..n_parties {
+            for j in (i + 1)..n_parties {
                 let (i_to_j_tx, i_to_j_rx) = UnixStream::pair().unwrap();
                 let (j_to_i_tx, j_to_i_rx) = UnixStream::pair().unwrap();
                 peers[i].insert(j, (Link::new(j_to_i_rx), Link::new(i_to_j_tx)));
                 peers[j].insert(i, (Link::new(i_to_j_rx), Link::new(j_to_i_tx)));
             }
         }
-        let [p0, p1, p2] = peers;
-        [Mesh::from_peers(0, p0), Mesh::from_peers(1, p1), Mesh::from_peers(2, p2)]
+        peers.into_iter().enumerate().map(|(id, p)| Mesh::from_peers(id, p)).collect()
     }
 
-    #[test]
-    fn three_party_ole_mesh_authenticates_and_multiplies_multi_chunk() {
-        let meshes = connected_meshes();
-        let len = CHUNK_ELEMS + 73;
+    fn assert_n_party_ole_mesh(n_parties: usize, len: usize) {
+        let meshes = connected_meshes(n_parties);
         let out: Vec<_> = std::thread::scope(|sc| {
             meshes
                 .into_iter()
@@ -1675,7 +1765,7 @@ mod tests {
                     sc.spawn(move || {
                         let mut rng = OsEntropy::open().unwrap();
                         let alpha_i = sample_ext5_os(&mut rng);
-                        let mut ole = PeerOleMesh::setup(&mut mesh, &mut rng, 99).unwrap();
+                        let mut ole = PeerOleMesh::setup(&mut mesh, &mut rng, 99 + n_parties as u64).unwrap();
                         let x_i = sample_fps_os(&mut rng, len);
                         let x2_i = sample_fps_os(&mut rng, len);
                         let y_i = sample_fps_os(&mut rng, len);
@@ -1691,25 +1781,36 @@ mod tests {
                 .collect()
         });
 
-        let alpha = out[0].0.add(out[1].0).add(out[2].0);
+        let alpha = out.iter().fold(Ext5::ZERO, |acc, r| acc.add(r.0));
         let mut want_dot1 = 0u64;
         let mut want_dot2 = 0u64;
         for k in 0..len {
-            let x = field::add(field::add(out[0].1[k], out[1].1[k]), out[2].1[k]);
-            let x2 = field::add(field::add(out[0].2[k], out[1].2[k]), out[2].2[k]);
-            let y = field::add(field::add(out[0].3[k], out[1].3[k]), out[2].3[k]);
-            let mac = out[0].4[k].add(out[1].4[k]).add(out[2].4[k]);
+            let x = out.iter().fold(0u64, |acc, r| field::add(acc, r.1[k]));
+            let x2 = out.iter().fold(0u64, |acc, r| field::add(acc, r.2[k]));
+            let y = out.iter().fold(0u64, |acc, r| field::add(acc, r.3[k]));
+            let mac = out.iter().fold(Ext5::ZERO, |acc, r| acc.add(r.4[k]));
             assert_eq!(mac, alpha.scale(x));
-            let z1 = field::add(field::add(out[0].5[k], out[1].5[k]), out[2].5[k]);
-            let z2 = field::add(field::add(out[0].6[k], out[1].6[k]), out[2].6[k]);
+            let z1 = out.iter().fold(0u64, |acc, r| field::add(acc, r.5[k]));
+            let z2 = out.iter().fold(0u64, |acc, r| field::add(acc, r.6[k]));
             assert_eq!(z1, field::mul(x, y));
             assert_eq!(z2, field::mul(x2, y));
             want_dot1 = field::add(want_dot1, field::mul(x, y));
             want_dot2 = field::add(want_dot2, field::mul(x2, y));
         }
-        let got_dot1 = field::add(field::add(out[0].7, out[1].7), out[2].7);
-        let got_dot2 = field::add(field::add(out[0].8, out[1].8), out[2].8);
+        let got_dot1 = out.iter().fold(0u64, |acc, r| field::add(acc, r.7));
+        let got_dot2 = out.iter().fold(0u64, |acc, r| field::add(acc, r.8));
         assert_eq!(got_dot1, want_dot1);
         assert_eq!(got_dot2, want_dot2);
+    }
+
+    #[test]
+    fn three_party_ole_mesh_authenticates_and_multiplies_multi_chunk() {
+        assert_n_party_ole_mesh(3, CHUNK_ELEMS + 73);
+    }
+
+    #[test]
+    fn two_and_five_party_ole_mesh_authenticates_and_multiplies() {
+        assert_n_party_ole_mesh(2, 137);
+        assert_n_party_ole_mesh(5, 137);
     }
 }

@@ -14,10 +14,14 @@ use super::field5::Fp5;
 use super::params::{DIGEST_BYTES, EXT_BYTES, Profile, SALT_BYTES, TREE_NONCE_BYTES};
 use crate::field::{Goldilocks, GoldilocksOps as _};
 use crate::sponge::{
-    cshake256_from_midstate_50_x4, cshake256_from_midstate_50_x8, cshake256_from_midstate_into,
-    cshake256_static_midstate, turboshake256_from_midstate_50_x4,
-    turboshake256_from_midstate_50_x8, turboshake256_from_midstate_into,
-    turboshake256_static_midstate,
+    cshake256_from_midstate_32_x4_wipe, cshake256_from_midstate_32_x8_wipe,
+    cshake256_from_midstate_50_x4, cshake256_from_midstate_50_x4_wipe,
+    cshake256_from_midstate_50_x8, cshake256_from_midstate_50_x8_wipe,
+    cshake256_from_midstate_into, cshake256_static_midstate,
+    turboshake256_from_midstate_32_x4_wipe, turboshake256_from_midstate_32_x8_wipe,
+    turboshake256_from_midstate_50_x4, turboshake256_from_midstate_50_x4_wipe,
+    turboshake256_from_midstate_50_x8, turboshake256_from_midstate_50_x8_wipe,
+    turboshake256_from_midstate_into, turboshake256_static_midstate,
 };
 
 /// A Merkle digest or a transcript chain value.
@@ -76,6 +80,60 @@ impl Hasher {
         let mut out = [0u8; DIGEST_BYTES];
         self.tree_into(input, &mut out);
         out
+    }
+
+    #[inline]
+    fn tree_32_x4_wipe(self, inputs: [&[u8]; 4]) -> [[u8; SALT_BYTES]; 4] {
+        if self.turbo {
+            turboshake256_from_midstate_32_x4_wipe(&TURBO_TREE_MIDSTATE, inputs)
+        } else {
+            cshake256_from_midstate_32_x4_wipe(&TREE_MIDSTATE, inputs)
+        }
+    }
+
+    #[inline]
+    fn tree_32_x8_wipe(self, inputs: [&[u8]; 8]) -> [[u8; SALT_BYTES]; 8] {
+        if self.turbo {
+            turboshake256_from_midstate_32_x8_wipe(&TURBO_TREE_MIDSTATE, inputs)
+        } else {
+            cshake256_from_midstate_32_x8_wipe(&TREE_MIDSTATE, inputs)
+        }
+    }
+
+    #[inline]
+    fn tree_50_x4(self, inputs: [&[u8]; 4]) -> [Digest; 4] {
+        if self.turbo {
+            turboshake256_from_midstate_50_x4(&TURBO_TREE_MIDSTATE, inputs)
+        } else {
+            cshake256_from_midstate_50_x4(&TREE_MIDSTATE, inputs)
+        }
+    }
+
+    #[inline]
+    fn tree_50_x8(self, inputs: [&[u8]; 8]) -> [Digest; 8] {
+        if self.turbo {
+            turboshake256_from_midstate_50_x8(&TURBO_TREE_MIDSTATE, inputs)
+        } else {
+            cshake256_from_midstate_50_x8(&TREE_MIDSTATE, inputs)
+        }
+    }
+
+    #[inline]
+    fn tree_50_x4_wipe(self, inputs: [&[u8]; 4]) -> [Digest; 4] {
+        if self.turbo {
+            turboshake256_from_midstate_50_x4_wipe(&TURBO_TREE_MIDSTATE, inputs)
+        } else {
+            cshake256_from_midstate_50_x4_wipe(&TREE_MIDSTATE, inputs)
+        }
+    }
+
+    #[inline]
+    fn tree_50_x8_wipe(self, inputs: [&[u8]; 8]) -> [Digest; 8] {
+        if self.turbo {
+            turboshake256_from_midstate_50_x8_wipe(&TURBO_TREE_MIDSTATE, inputs)
+        } else {
+            cshake256_from_midstate_50_x8_wipe(&TREE_MIDSTATE, inputs)
+        }
     }
 
     #[inline]
@@ -155,6 +213,237 @@ impl Hasher {
         out
     }
 
+    /// Batched 4x/8x SIMD Stage-0 salt derivation (bit-identical to [`Self::salt`], wiping secrets).
+    pub fn salts_batch(self, salt_seed: &[u8; 32], indices: &[u32], out: &mut [[u8; SALT_BYTES]]) {
+        debug_assert_eq!(indices.len(), out.len());
+        let pack = |leaf_idx: u32| -> [u8; 37] {
+            let mut buf = [0u8; 37];
+            buf[0] = TAG_SALT;
+            buf[1..33].copy_from_slice(salt_seed);
+            buf[33..].copy_from_slice(&leaf_idx.to_le_bytes());
+            buf
+        };
+        let mut i = 0usize;
+        if qsag_asm::cpuid::probe_capabilities().avx512 {
+            while i + 8 <= indices.len() {
+                let mut bufs: [[u8; 37]; 8] = core::array::from_fn(|k| pack(indices[i + k]));
+                let refs: [&[u8]; 8] = core::array::from_fn(|k| bufs[k].as_slice());
+                let salts = self.tree_32_x8_wipe(refs);
+                out[i..i + 8].copy_from_slice(&salts);
+                for b in &mut bufs {
+                    qsag_asm::volatile_fill(b, 0u8);
+                }
+                i += 8;
+            }
+        }
+        while i + 4 <= indices.len() {
+            let mut bufs: [[u8; 37]; 4] = core::array::from_fn(|k| pack(indices[i + k]));
+            let refs: [&[u8]; 4] = core::array::from_fn(|k| bufs[k].as_slice());
+            let salts = self.tree_32_x4_wipe(refs);
+            out[i..i + 4].copy_from_slice(&salts);
+            for b in &mut bufs {
+                qsag_asm::volatile_fill(b, 0u8);
+            }
+            i += 4;
+        }
+        let rem = indices.len() - i;
+        if rem >= 2 {
+            let mut bufs: [[u8; 37]; 4] =
+                core::array::from_fn(|k| pack(indices[i + k.min(rem - 1)]));
+            let refs: [&[u8]; 4] = core::array::from_fn(|k| bufs[k].as_slice());
+            let salts = self.tree_32_x4_wipe(refs);
+            out[i..i + rem].copy_from_slice(&salts[..rem]);
+            for b in &mut bufs {
+                qsag_asm::volatile_fill(b, 0u8);
+            }
+        } else if rem == 1 {
+            out[i] = self.salt(salt_seed, indices[i]);
+        }
+    }
+
+    /// Hash a contiguous range of Stage-0 leaves `[start_idx .. start_idx + out.len()]` directly
+    /// from `(z_code, r_code)` via 4x/8x SIMD Keccak (zero per-leaf heap allocations, full secret wipe).
+    #[allow(clippy::too_many_arguments)]
+    pub fn leaves_stage0_from_code(
+        self,
+        tree_nonce: &[u8; TREE_NONCE_BYTES],
+        salt_seed: &[u8; 32],
+        start_idx: usize,
+        z_code: &[Goldilocks],
+        fibers: usize,
+        arity: usize,
+        r_code: &[Fp5],
+        out: &mut [Digest],
+    ) {
+        debug_assert!(arity.is_power_of_two() && arity <= 64);
+        let log_arity = arity.trailing_zeros() as u8;
+        let header = 6 + TREE_NONCE_BYTES + SALT_BYTES;
+        let used = header + 8 * arity + EXT_BYTES;
+        let avx512 = qsag_asm::cpuid::probe_capabilities().avx512;
+        let lanes = if avx512 { 8 } else { 4 };
+        let mut frame_buf = qsag_core::wipe::SecretBuffer::new(vec![0u8; lanes * used]);
+        let fill_leaf = |dst: &mut [u8], j: usize, salt: &[u8; SALT_BYTES]| {
+            dst[0] = TAG_LEAF_STAGE0;
+            dst[1] = log_arity;
+            dst[2..6].copy_from_slice(&(j as u32).to_le_bytes());
+            dst[6..6 + TREE_NONCE_BYTES].copy_from_slice(tree_nonce);
+            dst[6 + TREE_NONCE_BYTES..header].copy_from_slice(salt);
+            let (zs, rs) = dst[header..used].split_at_mut(8 * arity);
+            for (t, chunk) in zs.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                *chunk = z_code[j + t * fibers].to_le_bytes();
+            }
+            rs.copy_from_slice(&r_code[j].to_le_bytes());
+        };
+        let mut pos = 0usize;
+        if avx512 {
+            let mut salts = [[0u8; SALT_BYTES]; 8];
+            while pos + 8 <= out.len() {
+                let idxs: [u32; 8] = core::array::from_fn(|k| (start_idx + pos + k) as u32);
+                self.salts_batch(salt_seed, &idxs, &mut salts);
+                for k in 0..8 {
+                    fill_leaf(
+                        &mut frame_buf[k * used..(k + 1) * used],
+                        start_idx + pos + k,
+                        &salts[k],
+                    );
+                }
+                let refs: [&[u8]; 8] =
+                    core::array::from_fn(|k| &frame_buf[k * used..(k + 1) * used]);
+                let digests = self.tree_50_x8_wipe(refs);
+                out[pos..pos + 8].copy_from_slice(&digests);
+                for s in &mut salts {
+                    qsag_asm::volatile_fill(s, 0u8);
+                }
+                pos += 8;
+            }
+        }
+        let mut salts4 = [[0u8; SALT_BYTES]; 4];
+        while pos + 4 <= out.len() {
+            let idxs: [u32; 4] = core::array::from_fn(|k| (start_idx + pos + k) as u32);
+            self.salts_batch(salt_seed, &idxs, &mut salts4);
+            for k in 0..4 {
+                fill_leaf(
+                    &mut frame_buf[k * used..(k + 1) * used],
+                    start_idx + pos + k,
+                    &salts4[k],
+                );
+            }
+            let refs: [&[u8]; 4] = core::array::from_fn(|k| &frame_buf[k * used..(k + 1) * used]);
+            let digests = self.tree_50_x4_wipe(refs);
+            out[pos..pos + 4].copy_from_slice(&digests);
+            for s in &mut salts4 {
+                qsag_asm::volatile_fill(s, 0u8);
+            }
+            pos += 4;
+        }
+        let rem = out.len() - pos;
+        if rem >= 2 {
+            let idxs: [u32; 4] =
+                core::array::from_fn(|k| (start_idx + pos + k.min(rem - 1)) as u32);
+            self.salts_batch(salt_seed, &idxs, &mut salts4);
+            for k in 0..4 {
+                let j = start_idx + pos + k.min(rem - 1);
+                fill_leaf(&mut frame_buf[k * used..(k + 1) * used], j, &salts4[k]);
+            }
+            let refs: [&[u8]; 4] = core::array::from_fn(|k| &frame_buf[k * used..(k + 1) * used]);
+            let digests = self.tree_50_x4_wipe(refs);
+            out[pos..pos + rem].copy_from_slice(&digests[..rem]);
+            for s in &mut salts4 {
+                qsag_asm::volatile_fill(s, 0u8);
+            }
+        } else if rem == 1 {
+            let j = start_idx + pos;
+            let mut salt = self.salt(salt_seed, j as u32);
+            fill_leaf(&mut frame_buf[..used], j, &salt);
+            out[pos] = self.tree(&frame_buf[..used]);
+            qsag_asm::volatile_fill(&mut salt, 0u8);
+        }
+    }
+
+    /// Batched 4x/8x SIMD Stage-0 leaf hashing for opened verifier queries.
+    pub fn leaves_stage0_batch(
+        self,
+        tree_nonce: &[u8; TREE_NONCE_BYTES],
+        indices: &[usize],
+        leaves: &[super::pcs::Stage0Leaf],
+        out: &mut [Digest],
+    ) {
+        debug_assert_eq!(indices.len(), leaves.len());
+        debug_assert_eq!(indices.len(), out.len());
+        if leaves.is_empty() {
+            return;
+        }
+        let arity = leaves[0].z.len();
+        debug_assert!(arity.is_power_of_two() && arity <= 64);
+        let log_arity = arity.trailing_zeros() as u8;
+        let header = 6 + TREE_NONCE_BYTES + SALT_BYTES;
+        let used = header + 8 * arity + EXT_BYTES;
+        let avx512 = qsag_asm::cpuid::probe_capabilities().avx512;
+        let lanes = if avx512 { 8 } else { 4 };
+        let mut frame_buf = vec![0u8; lanes * used];
+        let fill_leaf = |dst: &mut [u8], j: usize, leaf: &super::pcs::Stage0Leaf| {
+            debug_assert_eq!(leaf.z.len(), arity);
+            dst[0] = TAG_LEAF_STAGE0;
+            dst[1] = log_arity;
+            dst[2..6].copy_from_slice(&(j as u32).to_le_bytes());
+            dst[6..6 + TREE_NONCE_BYTES].copy_from_slice(tree_nonce);
+            dst[6 + TREE_NONCE_BYTES..header].copy_from_slice(&leaf.salt);
+            let (zs, rs) = dst[header..used].split_at_mut(8 * arity);
+            for (chunk, v) in zs.as_chunks_mut::<8>().0.iter_mut().zip(&leaf.z) {
+                *chunk = v.to_le_bytes();
+            }
+            rs.copy_from_slice(&leaf.r.to_le_bytes());
+        };
+        let mut pos = 0usize;
+        if avx512 {
+            while pos + 8 <= out.len() {
+                for k in 0..8 {
+                    fill_leaf(
+                        &mut frame_buf[k * used..(k + 1) * used],
+                        indices[pos + k],
+                        &leaves[pos + k],
+                    );
+                }
+                let refs: [&[u8]; 8] =
+                    core::array::from_fn(|k| &frame_buf[k * used..(k + 1) * used]);
+                let digests = self.tree_50_x8(refs);
+                out[pos..pos + 8].copy_from_slice(&digests);
+                pos += 8;
+            }
+        }
+        while pos + 4 <= out.len() {
+            for k in 0..4 {
+                fill_leaf(
+                    &mut frame_buf[k * used..(k + 1) * used],
+                    indices[pos + k],
+                    &leaves[pos + k],
+                );
+            }
+            let refs: [&[u8]; 4] = core::array::from_fn(|k| &frame_buf[k * used..(k + 1) * used]);
+            let digests = self.tree_50_x4(refs);
+            out[pos..pos + 4].copy_from_slice(&digests);
+            pos += 4;
+        }
+        let rem = out.len() - pos;
+        if rem >= 2 {
+            for k in 0..4 {
+                let idx = pos + k.min(rem - 1);
+                fill_leaf(&mut frame_buf[k * used..(k + 1) * used], indices[idx], &leaves[idx]);
+            }
+            let refs: [&[u8]; 4] = core::array::from_fn(|k| &frame_buf[k * used..(k + 1) * used]);
+            let digests = self.tree_50_x4(refs);
+            out[pos..pos + rem].copy_from_slice(&digests[..rem]);
+        } else if rem == 1 {
+            out[pos] = self.leaf_stage0(
+                tree_nonce,
+                indices[pos] as u32,
+                &leaves[pos].salt,
+                &leaves[pos].z,
+                leaves[pos].r,
+            );
+        }
+    }
+
     /// One fiber from every table in an interleaved IVC commitment. The
     /// little-endian width-minus-one bounds the encoded symbols per leaf.
     pub(in crate::zk_hem) fn leaf_interleaved(
@@ -180,6 +469,206 @@ impl Hasher {
         Some(self.tree(&bytes))
     }
 
+    /// Batched 4x/8x SIMD interleaved Stage-0 leaf hashing directly from `codes` (zero per-leaf
+    /// heap allocation, full secret zeroization).
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::zk_hem) fn leaves_interleaved_from_codes(
+        self,
+        nonce: &[u8; 32],
+        salt_seed: &[u8; 32],
+        start_idx: usize,
+        codes: &[Vec<Goldilocks>],
+        fibers: usize,
+        arity: usize,
+        mask_code: &[Fp5],
+        out: &mut [Digest],
+    ) -> Option<()> {
+        let words = codes.len().checked_mul(arity)?;
+        let width = u16::try_from(words.checked_sub(1)?).ok()?;
+        let log_arity = arity.ilog2() as u8;
+        let header = 72usize; // 2 + 2 + 4 + 32 + 32
+        let used = header + 8 * words + EXT_BYTES;
+        let avx512 = qsag_asm::cpuid::probe_capabilities().avx512;
+        let lanes = if avx512 { 8 } else { 4 };
+        let mut frame_buf = qsag_core::wipe::SecretBuffer::new(vec![0u8; lanes * used]);
+        let fill_leaf = |dst: &mut [u8], j: usize, salt: &[u8; 32]| {
+            dst[0] = 0x13;
+            dst[1] = log_arity;
+            dst[2..4].copy_from_slice(&width.to_le_bytes());
+            dst[4..8].copy_from_slice(&(j as u32).to_le_bytes());
+            dst[8..40].copy_from_slice(nonce);
+            dst[40..72].copy_from_slice(salt);
+            let mut off = header;
+            for code in codes {
+                for t in 0..arity {
+                    dst[off..off + 8].copy_from_slice(&code[j + t * fibers].to_le_bytes());
+                    off += 8;
+                }
+            }
+            dst[off..used].copy_from_slice(&mask_code[j].to_le_bytes());
+        };
+        let mut pos = 0usize;
+        if avx512 {
+            let mut salts = [[0u8; SALT_BYTES]; 8];
+            while pos + 8 <= out.len() {
+                let idxs: [u32; 8] = core::array::from_fn(|k| (start_idx + pos + k) as u32);
+                self.salts_batch(salt_seed, &idxs, &mut salts);
+                for k in 0..8 {
+                    fill_leaf(
+                        &mut frame_buf[k * used..(k + 1) * used],
+                        start_idx + pos + k,
+                        &salts[k],
+                    );
+                }
+                let refs: [&[u8]; 8] =
+                    core::array::from_fn(|k| &frame_buf[k * used..(k + 1) * used]);
+                let digests = self.tree_50_x8_wipe(refs);
+                out[pos..pos + 8].copy_from_slice(&digests);
+                for s in &mut salts {
+                    qsag_asm::volatile_fill(s, 0u8);
+                }
+                pos += 8;
+            }
+        }
+        let mut salts4 = [[0u8; SALT_BYTES]; 4];
+        while pos + 4 <= out.len() {
+            let idxs: [u32; 4] = core::array::from_fn(|k| (start_idx + pos + k) as u32);
+            self.salts_batch(salt_seed, &idxs, &mut salts4);
+            for k in 0..4 {
+                fill_leaf(
+                    &mut frame_buf[k * used..(k + 1) * used],
+                    start_idx + pos + k,
+                    &salts4[k],
+                );
+            }
+            let refs: [&[u8]; 4] = core::array::from_fn(|k| &frame_buf[k * used..(k + 1) * used]);
+            let digests = self.tree_50_x4_wipe(refs);
+            out[pos..pos + 4].copy_from_slice(&digests);
+            for s in &mut salts4 {
+                qsag_asm::volatile_fill(s, 0u8);
+            }
+            pos += 4;
+        }
+        let rem = out.len() - pos;
+        if rem >= 2 {
+            let idxs: [u32; 4] =
+                core::array::from_fn(|k| (start_idx + pos + k.min(rem - 1)) as u32);
+            self.salts_batch(salt_seed, &idxs, &mut salts4);
+            for k in 0..4 {
+                let j = start_idx + pos + k.min(rem - 1);
+                fill_leaf(&mut frame_buf[k * used..(k + 1) * used], j, &salts4[k]);
+            }
+            let refs: [&[u8]; 4] = core::array::from_fn(|k| &frame_buf[k * used..(k + 1) * used]);
+            let digests = self.tree_50_x4_wipe(refs);
+            out[pos..pos + rem].copy_from_slice(&digests[..rem]);
+            for s in &mut salts4 {
+                qsag_asm::volatile_fill(s, 0u8);
+            }
+        } else if rem == 1 {
+            let j = start_idx + pos;
+            let mut salt = self.salt(salt_seed, j as u32);
+            fill_leaf(&mut frame_buf[..used], j, &salt);
+            out[pos] = self.tree(&frame_buf[..used]);
+            qsag_asm::volatile_fill(&mut salt, 0u8);
+        }
+        Some(())
+    }
+
+    /// Batched 4x/8x SIMD interleaved leaf hashing for verifier queries.
+    pub(in crate::zk_hem) fn leaves_interleaved_batch(
+        self,
+        nonce: &[u8; 32],
+        arity: usize,
+        words: usize,
+        indices: &[usize],
+        leaves: &[super::pcs::Stage0Leaf],
+        out: &mut [Digest],
+    ) -> Option<()> {
+        debug_assert_eq!(indices.len(), leaves.len());
+        debug_assert_eq!(indices.len(), out.len());
+        let width = u16::try_from(words.checked_sub(1)?).ok()?;
+        if leaves.is_empty() {
+            return Some(());
+        }
+        let log_arity = arity.ilog2() as u8;
+        let header = 72usize;
+        let used = header + 8 * words + EXT_BYTES;
+        let avx512 = qsag_asm::cpuid::probe_capabilities().avx512;
+        let lanes = if avx512 { 8 } else { 4 };
+        let mut frame_buf = vec![0u8; lanes * used];
+        let fill_leaf = |dst: &mut [u8], j: usize, leaf: &super::pcs::Stage0Leaf| -> Option<()> {
+            if leaf.z.len() != words {
+                return None;
+            }
+            dst[0] = 0x13;
+            dst[1] = log_arity;
+            dst[2..4].copy_from_slice(&width.to_le_bytes());
+            dst[4..8].copy_from_slice(&(j as u32).to_le_bytes());
+            dst[8..40].copy_from_slice(nonce);
+            dst[40..72].copy_from_slice(&leaf.salt);
+            let (zs, rs) = dst[header..used].split_at_mut(8 * words);
+            for (chunk, v) in zs.as_chunks_mut::<8>().0.iter_mut().zip(&leaf.z) {
+                *chunk = v.to_le_bytes();
+            }
+            rs.copy_from_slice(&leaf.r.to_le_bytes());
+            Some(())
+        };
+        let mut pos = 0usize;
+        if avx512 {
+            while pos + 8 <= out.len() {
+                for k in 0..8 {
+                    fill_leaf(
+                        &mut frame_buf[k * used..(k + 1) * used],
+                        indices[pos + k],
+                        &leaves[pos + k],
+                    )?;
+                }
+                let refs: [&[u8]; 8] =
+                    core::array::from_fn(|k| &frame_buf[k * used..(k + 1) * used]);
+                let digests = self.tree_50_x8(refs);
+                out[pos..pos + 8].copy_from_slice(&digests);
+                pos += 8;
+            }
+        }
+        while pos + 4 <= out.len() {
+            for k in 0..4 {
+                fill_leaf(
+                    &mut frame_buf[k * used..(k + 1) * used],
+                    indices[pos + k],
+                    &leaves[pos + k],
+                )?;
+            }
+            let refs: [&[u8]; 4] = core::array::from_fn(|k| &frame_buf[k * used..(k + 1) * used]);
+            let digests = self.tree_50_x4(refs);
+            out[pos..pos + 4].copy_from_slice(&digests);
+            pos += 4;
+        }
+        let rem = out.len() - pos;
+        if rem >= 2 {
+            for k in 0..4 {
+                let idx = pos + k.min(rem - 1);
+                fill_leaf(&mut frame_buf[k * used..(k + 1) * used], indices[idx], &leaves[idx])?;
+            }
+            let refs: [&[u8]; 4] = core::array::from_fn(|k| &frame_buf[k * used..(k + 1) * used]);
+            let digests = self.tree_50_x4(refs);
+            out[pos..pos + rem].copy_from_slice(&digests[..rem]);
+        } else if rem == 1 {
+            let leaf = &leaves[pos];
+            if leaf.z.len() != words {
+                return None;
+            }
+            out[pos] = self.leaf_interleaved(
+                nonce,
+                indices[pos] as u32,
+                &leaf.salt,
+                arity,
+                &leaf.z,
+                leaf.r,
+            )?;
+        }
+        Some(())
+    }
+
     /// Leaf of a later stage: the symbols of a challenge-field codeword on one fiber.
     pub fn leaf_ext(self, stage: u8, leaf_idx: u32, vals: &[Fp5]) -> Digest {
         debug_assert!(vals.len().is_power_of_two() && vals.len() <= 64);
@@ -199,6 +688,143 @@ impl Hasher {
         }
         self.tree(&buf[..used])
     }
+
+    /// Hash a contiguous range of Stage `1..` extension leaves `[start_idx .. start_idx + out.len()]`
+    /// directly from `code` via 4x/8x SIMD Keccak (zero per-leaf heap allocations).
+    pub fn leaves_ext_from_code(
+        self,
+        stage: u8,
+        start_idx: usize,
+        code: &[Fp5],
+        fibers: usize,
+        arity: usize,
+        out: &mut [Digest],
+    ) {
+        debug_assert!(arity.is_power_of_two() && arity <= 64);
+        let log_arity = arity.trailing_zeros() as u8;
+        let used = 7 + EXT_BYTES * arity;
+        let avx512 = qsag_asm::cpuid::probe_capabilities().avx512;
+        let lanes = if avx512 { 8 } else { 4 };
+        let mut frame_buf = vec![0u8; lanes * used];
+        let fill_leaf = |dst: &mut [u8], j: usize| {
+            dst[0] = TAG_LEAF_EXT;
+            dst[1] = stage;
+            dst[2] = log_arity;
+            dst[3..7].copy_from_slice(&(j as u32).to_le_bytes());
+            for (t, chunk) in dst[7..used].as_chunks_mut::<EXT_BYTES>().0.iter_mut().enumerate() {
+                *chunk = code[j + t * fibers].to_le_bytes();
+            }
+        };
+        let mut pos = 0usize;
+        if avx512 {
+            while pos + 8 <= out.len() {
+                for k in 0..8 {
+                    fill_leaf(&mut frame_buf[k * used..(k + 1) * used], start_idx + pos + k);
+                }
+                let refs: [&[u8]; 8] =
+                    core::array::from_fn(|k| &frame_buf[k * used..(k + 1) * used]);
+                let digests = self.tree_50_x8(refs);
+                out[pos..pos + 8].copy_from_slice(&digests);
+                pos += 8;
+            }
+        }
+        while pos + 4 <= out.len() {
+            for k in 0..4 {
+                fill_leaf(&mut frame_buf[k * used..(k + 1) * used], start_idx + pos + k);
+            }
+            let refs: [&[u8]; 4] = core::array::from_fn(|k| &frame_buf[k * used..(k + 1) * used]);
+            let digests = self.tree_50_x4(refs);
+            out[pos..pos + 4].copy_from_slice(&digests);
+            pos += 4;
+        }
+        let rem = out.len() - pos;
+        if rem >= 2 {
+            for k in 0..4 {
+                let j = start_idx + pos + k.min(rem - 1);
+                fill_leaf(&mut frame_buf[k * used..(k + 1) * used], j);
+            }
+            let refs: [&[u8]; 4] = core::array::from_fn(|k| &frame_buf[k * used..(k + 1) * used]);
+            let digests = self.tree_50_x4(refs);
+            out[pos..pos + rem].copy_from_slice(&digests[..rem]);
+        } else if rem == 1 {
+            fill_leaf(&mut frame_buf[..used], start_idx + pos);
+            out[pos] = self.tree(&frame_buf[..used]);
+        }
+    }
+
+    /// Batched 4x/8x SIMD extension leaf hashing for opened verifier queries.
+    pub fn leaves_ext_batch(
+        self,
+        stage: u8,
+        indices: &[usize],
+        leaves: &[Vec<Fp5>],
+        out: &mut [Digest],
+    ) {
+        debug_assert_eq!(indices.len(), leaves.len());
+        debug_assert_eq!(indices.len(), out.len());
+        if leaves.is_empty() {
+            return;
+        }
+        let arity = leaves[0].len();
+        debug_assert!(arity.is_power_of_two() && arity <= 64);
+        let log_arity = arity.trailing_zeros() as u8;
+        let used = 7 + EXT_BYTES * arity;
+        let avx512 = qsag_asm::cpuid::probe_capabilities().avx512;
+        let lanes = if avx512 { 8 } else { 4 };
+        let mut frame_buf = vec![0u8; lanes * used];
+        let fill_leaf = |dst: &mut [u8], j: usize, vals: &[Fp5]| {
+            debug_assert_eq!(vals.len(), arity);
+            dst[0] = TAG_LEAF_EXT;
+            dst[1] = stage;
+            dst[2] = log_arity;
+            dst[3..7].copy_from_slice(&(j as u32).to_le_bytes());
+            for (chunk, v) in dst[7..used].as_chunks_mut::<EXT_BYTES>().0.iter_mut().zip(vals) {
+                *chunk = v.to_le_bytes();
+            }
+        };
+        let mut pos = 0usize;
+        if avx512 {
+            while pos + 8 <= out.len() {
+                for k in 0..8 {
+                    fill_leaf(
+                        &mut frame_buf[k * used..(k + 1) * used],
+                        indices[pos + k],
+                        &leaves[pos + k],
+                    );
+                }
+                let refs: [&[u8]; 8] =
+                    core::array::from_fn(|k| &frame_buf[k * used..(k + 1) * used]);
+                let digests = self.tree_50_x8(refs);
+                out[pos..pos + 8].copy_from_slice(&digests);
+                pos += 8;
+            }
+        }
+        while pos + 4 <= out.len() {
+            for k in 0..4 {
+                fill_leaf(
+                    &mut frame_buf[k * used..(k + 1) * used],
+                    indices[pos + k],
+                    &leaves[pos + k],
+                );
+            }
+            let refs: [&[u8]; 4] = core::array::from_fn(|k| &frame_buf[k * used..(k + 1) * used]);
+            let digests = self.tree_50_x4(refs);
+            out[pos..pos + 4].copy_from_slice(&digests);
+            pos += 4;
+        }
+        let rem = out.len() - pos;
+        if rem >= 2 {
+            for k in 0..4 {
+                let idx = pos + k.min(rem - 1);
+                fill_leaf(&mut frame_buf[k * used..(k + 1) * used], indices[idx], &leaves[idx]);
+            }
+            let refs: [&[u8]; 4] = core::array::from_fn(|k| &frame_buf[k * used..(k + 1) * used]);
+            let digests = self.tree_50_x4(refs);
+            out[pos..pos + rem].copy_from_slice(&digests[..rem]);
+        } else if rem == 1 {
+            out[pos] = self.leaf_ext(stage, indices[pos] as u32, &leaves[pos]);
+        }
+    }
 }
 
 /// Hash operations used by the binary Canopy multiproof traversal.
@@ -209,6 +835,14 @@ pub trait CanopyHash<const N: usize>: Copy + Sync {
         debug_assert_eq!(indices.len(), out.len());
         for ((dst, &idx), (left, right)) in out.iter_mut().zip(indices).zip(pairs) {
             *dst = self.node(idx, left, right);
+        }
+    }
+    /// Hash contiguous parent slice `[start_idx .. start_idx + out.len()]` directly from packed
+    /// `children` (`len == 2 * out.len()`), avoiding intermediate pair copies in [`CanopyTree::build`].
+    fn nodes_from_children(self, start_idx: u32, children: &[[u8; N]], out: &mut [[u8; N]]) {
+        debug_assert_eq!(children.len(), 2 * out.len());
+        for (i, dst) in out.iter_mut().enumerate() {
+            *dst = self.node(start_idx + i as u32, &children[2 * i], &children[2 * i + 1]);
         }
     }
     fn root(self, stage: u8, depth: u8, top: &[u8; N]) -> [u8; N];
@@ -278,6 +912,45 @@ impl CanopyHash<DIGEST_BYTES> for Hasher {
             out[i] = self.node(indices[i], &pairs[i].0, &pairs[i].1);
         }
     }
+    fn nodes_from_children(self, start_idx: u32, children: &[Digest], out: &mut [Digest]) {
+        debug_assert_eq!(children.len(), 2 * out.len());
+        let mut i = 0usize;
+        if qsag_asm::cpuid::probe_capabilities().avx512 {
+            while i + 8 <= out.len() {
+                let bufs: [[u8; 105]; 8] = core::array::from_fn(|k| {
+                    let c = 2 * (i + k);
+                    pack_zkhem_node(start_idx + (i + k) as u32, &children[c], &children[c + 1])
+                });
+                let refs: [&[u8]; 8] = core::array::from_fn(|k| bufs[k].as_slice());
+                let digests = self.tree_50_x8(refs);
+                out[i..i + 8].copy_from_slice(&digests);
+                i += 8;
+            }
+        }
+        while i + 4 <= out.len() {
+            let bufs: [[u8; 105]; 4] = core::array::from_fn(|k| {
+                let c = 2 * (i + k);
+                pack_zkhem_node(start_idx + (i + k) as u32, &children[c], &children[c + 1])
+            });
+            let refs: [&[u8]; 4] = core::array::from_fn(|k| bufs[k].as_slice());
+            let digests = self.tree_50_x4(refs);
+            out[i..i + 4].copy_from_slice(&digests);
+            i += 4;
+        }
+        let rem = out.len() - i;
+        if rem >= 2 {
+            let bufs: [[u8; 105]; 4] = core::array::from_fn(|k| {
+                let idx = i + k.min(rem - 1);
+                let c = 2 * idx;
+                pack_zkhem_node(start_idx + idx as u32, &children[c], &children[c + 1])
+            });
+            let refs: [&[u8]; 4] = core::array::from_fn(|k| bufs[k].as_slice());
+            let digests = self.tree_50_x4(refs);
+            out[i..i + rem].copy_from_slice(&digests[..rem]);
+        } else if rem == 1 {
+            out[i] = self.node(start_idx + i as u32, &children[2 * i], &children[2 * i + 1]);
+        }
+    }
     fn root(self, stage: u8, depth: u8, top: &Digest) -> Digest {
         self.root(stage, depth, top)
     }
@@ -320,23 +993,11 @@ impl<const N: usize> CanopyTree<N> {
             let (upper, lower) = nodes.split_at_mut(2 * width);
             let children = &lower[..2 * width];
             super::pcs::par_chunks_mut(&mut upper[width..], |off, part| {
-                let mut idx_buf = [0u32; 8];
-                let mut pair_buf = [([0u8; N], [0u8; N]); 8];
-                let mut pos = 0usize;
-                while pos < part.len() {
-                    let take = (part.len() - pos).min(8);
-                    for k in 0..take {
-                        let i = off + pos + k;
-                        idx_buf[k] = (width + i) as u32;
-                        pair_buf[k] = (children[2 * i], children[2 * i + 1]);
-                    }
-                    hasher.nodes_batch(
-                        &idx_buf[..take],
-                        &pair_buf[..take],
-                        &mut part[pos..pos + take],
-                    );
-                    pos += take;
-                }
+                hasher.nodes_from_children(
+                    (width + off) as u32,
+                    &children[2 * off..2 * (off + part.len())],
+                    part,
+                );
             });
             width /= 2;
         }
@@ -1035,5 +1696,227 @@ mod tests {
         assert!(seen_high.iter().all(|&b| b));
         let b = t.squeeze_base(b"b");
         assert_ne!(b, t.squeeze_base(b"b"));
+    }
+
+    #[test]
+    fn batched_simd_salts_leaves_and_nodes_match_scalar_bit_for_bit() {
+        let salt_seed = [0x3Au8; 32];
+        let nonce = [0x7Cu8; TREE_NONCE_BYTES];
+        let arity = 8usize;
+        for profile in Profile::ALL {
+            let h = Hasher::new(profile);
+            for count in [1usize, 2, 3, 4, 5, 7, 8, 9, 13, 17] {
+                let fibers = count;
+                let idxs_u32: Vec<u32> = (0..count).map(|i| (i * 3 + 5) as u32).collect();
+                let idxs_usize: Vec<usize> = idxs_u32.iter().map(|&i| i as usize).collect();
+
+                // 1. salts_batch
+                let mut got_salts = vec![[0u8; SALT_BYTES]; count];
+                h.salts_batch(&salt_seed, &idxs_u32, &mut got_salts);
+                for (k, &idx) in idxs_u32.iter().enumerate() {
+                    assert_eq!(got_salts[k], h.salt(&salt_seed, idx));
+                }
+
+                // 2. Stage-0 leaves (from_code + batch)
+                let z_code: Vec<Goldilocks> = (0..fibers * arity)
+                    .map(|i| Goldilocks::from_u64_reduced((i as u64 + 1) * 17))
+                    .collect();
+                let r_code: Vec<Fp5> = (0..fibers)
+                    .map(|i| Fp5::from_u64((i as u64 + 1) * 31))
+                    .collect();
+                let mut got_s0 = vec![[0u8; DIGEST_BYTES]; count];
+                h.leaves_stage0_from_code(
+                    &nonce,
+                    &salt_seed,
+                    0,
+                    &z_code,
+                    fibers,
+                    arity,
+                    &r_code,
+                    &mut got_s0,
+                );
+                let mut stage0_leaves = Vec::with_capacity(count);
+                for j in 0..count {
+                    let salt = h.salt(&salt_seed, j as u32);
+                    let z: Vec<Goldilocks> = (0..arity).map(|t| z_code[j + t * fibers]).collect();
+                    let want = h.leaf_stage0(&nonce, j as u32, &salt, &z, r_code[j]);
+                    assert_eq!(got_s0[j], want);
+                    stage0_leaves.push(super::super::pcs::Stage0Leaf {
+                        salt,
+                        z,
+                        r: r_code[j],
+                    });
+                }
+                let seq_idx: Vec<usize> = (0..count).collect();
+                let mut got_s0_batch = vec![[0u8; DIGEST_BYTES]; count];
+                h.leaves_stage0_batch(&nonce, &seq_idx, &stage0_leaves, &mut got_s0_batch);
+                assert_eq!(got_s0_batch, got_s0);
+
+                // 3. Extension leaves (from_code + batch)
+                let ext_code: Vec<Fp5> = (0..fibers * arity)
+                    .map(|i| Fp5::from_u64((i as u64 + 3) * 19))
+                    .collect();
+                let mut got_ext = vec![[0u8; DIGEST_BYTES]; count];
+                h.leaves_ext_from_code(2, 0, &ext_code, fibers, arity, &mut got_ext);
+                let mut ext_leaves = Vec::with_capacity(count);
+                for j in 0..count {
+                    let vals: Vec<Fp5> = (0..arity).map(|t| ext_code[j + t * fibers]).collect();
+                    assert_eq!(got_ext[j], h.leaf_ext(2, j as u32, &vals));
+                    ext_leaves.push(vals);
+                }
+                let mut got_ext_batch = vec![[0u8; DIGEST_BYTES]; count];
+                h.leaves_ext_batch(2, &seq_idx, &ext_leaves, &mut got_ext_batch);
+                assert_eq!(got_ext_batch, got_ext);
+
+                // 4. Interleaved leaves (from_codes + batch)
+                let codes = vec![z_code.clone(), z_code.iter().map(|&v| v + Goldilocks::ONE).collect()];
+                let mut got_iv = vec![[0u8; DIGEST_BYTES]; count];
+                h.leaves_interleaved_from_codes(
+                    &nonce,
+                    &salt_seed,
+                    0,
+                    &codes,
+                    fibers,
+                    arity,
+                    &r_code,
+                    &mut got_iv,
+                )
+                .unwrap();
+                let mut iv_leaves = Vec::with_capacity(count);
+                for j in 0..count {
+                    let salt = h.salt(&salt_seed, j as u32);
+                    let mut words = Vec::with_capacity(2 * arity);
+                    for code in &codes {
+                        for t in 0..arity {
+                            words.push(code[j + t * fibers]);
+                        }
+                    }
+                    let want = h
+                        .leaf_interleaved(&nonce, j as u32, &salt, arity, &words, r_code[j])
+                        .unwrap();
+                    assert_eq!(got_iv[j], want);
+                    iv_leaves.push(super::super::pcs::Stage0Leaf {
+                        salt,
+                        z: words,
+                        r: r_code[j],
+                    });
+                }
+                let mut got_iv_batch = vec![[0u8; DIGEST_BYTES]; count];
+                h.leaves_interleaved_batch(&nonce, arity, 2 * arity, &seq_idx, &iv_leaves, &mut got_iv_batch)
+                    .unwrap();
+                assert_eq!(got_iv_batch, got_iv);
+
+                // 5. Internal nodes_from_children
+                let children: Vec<Digest> = (0..2 * count)
+                    .map(|k| [k as u8; DIGEST_BYTES])
+                    .collect();
+                let mut got_nodes = vec![[0u8; DIGEST_BYTES]; count];
+                h.nodes_from_children(100, &children, &mut got_nodes);
+                for j in 0..count {
+                    assert_eq!(
+                        got_nodes[j],
+                        h.node(100 + j as u32, &children[2 * j], &children[2 * j + 1])
+                    );
+                }
+                let _ = idxs_usize;
+            }
+        }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    #[ignore = "canopy SIMD vs scalar microbench"]
+    fn bench_canopy_simd_vs_scalar() {
+        let fibers = 16_384usize;
+        let arity = 16usize;
+        let nonce = [0x11u8; TREE_NONCE_BYTES];
+        let salt_seed = [0x22u8; 32];
+        let z_code: Vec<Goldilocks> = (0..fibers * arity)
+            .map(|i| Goldilocks::from_u64_reduced((i as u64).wrapping_mul(17) + 1))
+            .collect();
+        let r_code: Vec<Fp5> = (0..fibers)
+            .map(|i| Fp5::from_u64((i as u64).wrapping_mul(31) + 5))
+            .collect();
+        let ext_code: Vec<Fp5> = (0..fibers * arity)
+            .map(|i| Fp5::from_u64((i as u64).wrapping_mul(19) + 3))
+            .collect();
+        let caps = qsag_asm::cpuid::probe_capabilities();
+        std::println!("CAPS avx2={} avx512={}", caps.avx2, caps.avx512);
+        for (name, h) in [
+            ("cshake", Hasher::new(Profile::CshakeJohnson400)),
+            ("turboshake", Hasher::new(Profile::TurboShakeJohnson400)),
+        ] {
+            // Stage-0 leaves + Canopy build: scalar vs SIMD
+            let t0 = std::time::Instant::now();
+            let mut s0_scalar = vec![[0u8; DIGEST_BYTES]; fibers];
+            let mut fiber = vec![Goldilocks::ZERO; arity];
+            for j in 0..fibers {
+                for t in 0..arity {
+                    fiber[t] = z_code[j + t * fibers];
+                }
+                let salt = h.salt(&salt_seed, j as u32);
+                s0_scalar[j] = h.leaf_stage0(&nonce, j as u32, &salt, &fiber, r_code[j]);
+            }
+            let s0_leaf_scalar_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+            let t1 = std::time::Instant::now();
+            let mut s0_simd = vec![[0u8; DIGEST_BYTES]; fibers];
+            h.leaves_stage0_from_code(&nonce, &salt_seed, 0, &z_code, fibers, arity, &r_code, &mut s0_simd);
+            let s0_leaf_simd_ms = t1.elapsed().as_secs_f64() * 1e3;
+            assert_eq!(s0_scalar, s0_simd);
+
+            // Ext leaves: scalar vs SIMD
+            let t2 = std::time::Instant::now();
+            let mut ext_scalar = vec![[0u8; DIGEST_BYTES]; fibers];
+            let mut efiber = vec![Fp5::ZERO; arity];
+            for j in 0..fibers {
+                for t in 0..arity {
+                    efiber[t] = ext_code[j + t * fibers];
+                }
+                ext_scalar[j] = h.leaf_ext(1, j as u32, &efiber);
+            }
+            let ext_leaf_scalar_ms = t2.elapsed().as_secs_f64() * 1e3;
+
+            let t3 = std::time::Instant::now();
+            let mut ext_simd = vec![[0u8; DIGEST_BYTES]; fibers];
+            h.leaves_ext_from_code(1, 0, &ext_code, fibers, arity, &mut ext_simd);
+            let ext_leaf_simd_ms = t3.elapsed().as_secs_f64() * 1e3;
+            assert_eq!(ext_scalar, ext_simd);
+
+            // Canopy internal tree (scalar node vs SIMD nodes_from_children)
+            let t4 = std::time::Instant::now();
+            let mut cur = s0_scalar.clone();
+            let mut base = fibers as u32;
+            while cur.len() > 1 {
+                let half = cur.len() / 2;
+                let mut next = vec![[0u8; DIGEST_BYTES]; half];
+                for i in 0..half {
+                    next[i] = h.node(base + i as u32, &cur[2 * i], &cur[2 * i + 1]);
+                }
+                cur = next;
+                base += half as u32;
+            }
+            let tree_scalar_ms = t4.elapsed().as_secs_f64() * 1e3;
+
+            let t5 = std::time::Instant::now();
+            let mut cur_s = s0_simd.clone();
+            let mut base_s = fibers as u32;
+            while cur_s.len() > 1 {
+                let half = cur_s.len() / 2;
+                let mut next = vec![[0u8; DIGEST_BYTES]; half];
+                h.nodes_from_children(base_s, &cur_s, &mut next);
+                cur_s = next;
+                base_s += half as u32;
+            }
+            let tree_simd_ms = t5.elapsed().as_secs_f64() * 1e3;
+            assert_eq!(cur[0], cur_s[0]);
+
+            std::println!(
+                "CANOPY_BENCH proto={name} fibers={fibers} arity={arity} | s0_leaves: {s0_leaf_scalar_ms:.2}ms -> {s0_leaf_simd_ms:.2}ms ({:.2}x) | ext_leaves: {ext_leaf_scalar_ms:.2}ms -> {ext_leaf_simd_ms:.2}ms ({:.2}x) | internal_tree: {tree_scalar_ms:.2}ms -> {tree_simd_ms:.2}ms ({:.2}x)",
+                s0_leaf_scalar_ms / s0_leaf_simd_ms,
+                ext_leaf_scalar_ms / ext_leaf_simd_ms,
+                tree_scalar_ms / tree_simd_ms,
+            );
+        }
     }
 }

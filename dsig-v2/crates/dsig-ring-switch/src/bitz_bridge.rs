@@ -669,14 +669,15 @@ fn correction_weight_from_roots(params: &BitzParams, g_m: &[BinExt], sigma_gp: &
             let (k, j) = (blk & 7, blk >> K_VARS);
             let w_kj = eq_k[k] * eq_j[j];
             if k < COORDS {
+                let eq_c_w: [BinExt; COORDS] = core::array::from_fn(|c| w_kj * eq_c[c]);
                 let mut ys: [BinExt; COORDS] = core::array::from_fn(|c| g_m[(c * l2 + j) * COORDS + k]);
                 for t in 0..kb {
                     let mut s = BinExt::ZERO;
                     for c in 0..COORDS {
-                        s ^= eq_c[c] * (ys[c] ^ BinExt::ONE);
+                        s ^= eq_c_w[c] * (ys[c] ^ BinExt::ONE);
                         ys[c] = ys[c].square();
                     }
-                    block[t] = eq_t[t] * w_kj * s;
+                    block[t] = eq_t[t] * s;
                 }
             } else {
                 let mut ec_sum = BinExt::ZERO;

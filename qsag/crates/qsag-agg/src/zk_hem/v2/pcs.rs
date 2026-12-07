@@ -121,6 +121,7 @@ pub fn mask_len(log_cells: usize, step_vars: usize) -> usize {
 // Parallel helpers
 // ============================================================================
 
+#[cfg(feature = "std")]
 const PAR_MIN: usize = 1 << 12;
 
 /// Chunk size for data-parallel passes: about eight claims per worker so a delayed worker
@@ -639,13 +640,18 @@ pub(crate) fn commit_inner(
         drop(phase);
         let _merkle = crate::profile::span("zkhem2_commit_merkle");
         let mut leaves = vec![[0u8; DIGEST_BYTES]; d0.fibers];
-        crate::pcs::fill_indexed(&mut leaves, |j| {
-            let mut salt = hasher.salt(salt_seed, j as u32);
-            let mut z = fiber(&z_code, &d0, j);
-            let digest = hasher.leaf_stage0(tree_nonce, j as u32, &salt, &z, r_code[j]);
-            qsag_asm::volatile_fill(&mut salt, 0u8);
-            qsag_asm::volatile_fill(&mut z, Goldilocks::ZERO);
-            digest
+        let arity = d0.arity();
+        par_chunks_mut(&mut leaves, |off, part| {
+            hasher.leaves_stage0_from_code(
+                tree_nonce,
+                salt_seed,
+                off,
+                &z_code,
+                d0.fibers,
+                arity,
+                &r_code,
+                part,
+            );
         });
         (z_code, r_code, MerkleTree::build(hasher, 0, leaves))
     };
@@ -1601,11 +1607,15 @@ fn stage0_reduce_verify_fields<C: Channel>(
 pub fn stage0_answer(st: &Committed, idx: &[usize]) -> Stage0Query {
     let hasher = Hasher::new(st.profile);
     let d0 = &st.dims[0];
+    let idx_u32: Vec<u32> = idx.iter().map(|&j| j as u32).collect();
+    let mut salts = vec![[0u8; SALT_BYTES]; idx.len()];
+    hasher.salts_batch(&st.salt_seed, &idx_u32, &mut salts);
     Stage0Query {
         leaves: idx
             .iter()
-            .map(|&j| Stage0Leaf {
-                salt: hasher.salt(&st.salt_seed, j as u32),
+            .zip(salts)
+            .map(|(&j, salt)| Stage0Leaf {
+                salt,
                 z: fiber(&st.z_code, d0, j),
                 r: st.r_code[j],
             })
@@ -1648,16 +1658,9 @@ fn stage0_check_split_fibers(
         if query.leaves.len() != idx.len() || query.leaves.iter().any(|l| l.z.len() != d0.arity()) {
             return None;
         }
-        let digests: Vec<(usize, Digest)> = idx
-            .iter()
-            .zip(&query.leaves)
-            .map(|(&j, leaf)| {
-                (
-                    j,
-                    hasher.leaf_stage0(nonce, j as u32, &leaf.salt, &leaf.z, leaf.r),
-                )
-            })
-            .collect();
+        let mut raw_digests = vec![[0u8; DIGEST_BYTES]; idx.len()];
+        hasher.leaves_stage0_batch(nonce, idx, &query.leaves, &mut raw_digests);
+        let digests: Vec<(usize, Digest)> = idx.iter().copied().zip(raw_digests).collect();
         if !verify_multiproof(hasher, 0, d0.log_leaves(), root, &digests, &query.siblings) {
             return None;
         }
@@ -1696,11 +1699,9 @@ fn ext_check_fibers(
     if query.leaves.len() != idx.len() || query.leaves.iter().any(|l| l.len() != dims.arity()) {
         return None;
     }
-    let digests: Vec<(usize, Digest)> = idx
-        .iter()
-        .zip(&query.leaves)
-        .map(|(&j, leaf)| (j, hasher.leaf_ext(stage as u8, j as u32, leaf)))
-        .collect();
+    let mut raw_digests = vec![[0u8; DIGEST_BYTES]; idx.len()];
+    hasher.leaves_ext_batch(stage as u8, idx, &query.leaves, &mut raw_digests);
+    let digests: Vec<(usize, Digest)> = idx.iter().copied().zip(raw_digests).collect();
     if !verify_multiproof(
         hasher,
         stage as u8,
@@ -1781,8 +1782,9 @@ pub fn open_from_reduced_split<C: Channel>(
     for (i, d) in dims.iter().enumerate().skip(1) {
         let code = encode_ext(&poly, d.log_domain);
         let mut leaves = vec![[0u8; DIGEST_BYTES]; d.fibers];
-        crate::pcs::fill_indexed(&mut leaves, |j| {
-            hasher.leaf_ext(i as u8, j as u32, &fiber(&code, d, j))
+        let arity = d.arity();
+        par_chunks_mut(&mut leaves, |off, part| {
+            hasher.leaves_ext_from_code(i as u8, off, &code, d.fibers, arity, part);
         });
         let tree = MerkleTree::build(hasher, i as u8, leaves);
         let root = tree.root();
@@ -1904,8 +1906,9 @@ fn cpu_oracle(
     drop(phase);
     let _phase = crate::profile::span("zkhem2_open_merkle");
     let mut leaves = vec![[0u8; DIGEST_BYTES]; d.fibers];
-    crate::pcs::fill_indexed(&mut leaves, |j| {
-        hasher.leaf_ext(i as u8, j as u32, &fiber(&code, d, j))
+    let arity = d.arity();
+    par_chunks_mut(&mut leaves, |off, part| {
+        hasher.leaves_ext_from_code(i as u8, off, &code, d.fibers, arity, part);
     });
     Ok((code, MerkleTree::build(hasher, i as u8, leaves)))
 }

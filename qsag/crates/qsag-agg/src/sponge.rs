@@ -246,7 +246,21 @@ fn absorb_final_tail_8(
 }
 
 #[inline]
-fn sponge_from_midstate_x4_generic<const OUT: usize, const TURBO: bool>(
+fn wipe_state_4(st: &mut qsag_asm::KeccakState4x) {
+    for lane in &mut st.0 {
+        qsag_asm::volatile_fill(lane, 0u64);
+    }
+}
+
+#[inline]
+fn wipe_state_8(st: &mut qsag_asm::KeccakState8x) {
+    for lane in &mut st.0 {
+        qsag_asm::volatile_fill(lane, 0u64);
+    }
+}
+
+#[inline]
+fn sponge_from_midstate_x4_generic<const OUT: usize, const TURBO: bool, const WIPE: bool>(
     midstate: &[u64; 25],
     inputs: [&[u8]; 4],
 ) -> [[u8; OUT]; 4] {
@@ -286,6 +300,12 @@ fn sponge_from_midstate_x4_generic<const OUT: usize, const TURBO: bool>(
             } else {
                 absorb_and_squeeze_from_state(lane_state, &inp[off..], 0x04, &mut out[k]);
             }
+            if WIPE {
+                qsag_asm::volatile_fill(&mut lane_state, 0u64);
+            }
+        }
+        if WIPE {
+            wipe_state_4(&mut st);
         }
         return out;
     }
@@ -295,21 +315,25 @@ fn sponge_from_midstate_x4_generic<const OUT: usize, const TURBO: bool>(
     } else {
         qsag_asm::keccak_f1600_x4(&mut st);
     }
-    squeeze_out_from_lanes_4::<OUT>(&st)
+    let out = squeeze_out_from_lanes_4::<OUT>(&st);
+    if WIPE {
+        wipe_state_4(&mut st);
+    }
+    out
 }
 
 #[inline]
-fn sponge_from_midstate_x8_generic<const OUT: usize, const TURBO: bool>(
+fn sponge_from_midstate_x8_generic<const OUT: usize, const TURBO: bool, const WIPE: bool>(
     midstate: &[u64; 25],
     inputs: [&[u8]; 8],
 ) -> [[u8; OUT]; 8] {
     const { assert!(OUT <= SHAKE256_RATE) };
     if !qsag_asm::cpuid::probe_capabilities().avx512 {
-        let lo = sponge_from_midstate_x4_generic::<OUT, TURBO>(
+        let lo = sponge_from_midstate_x4_generic::<OUT, TURBO, WIPE>(
             midstate,
             [inputs[0], inputs[1], inputs[2], inputs[3]],
         );
-        let hi = sponge_from_midstate_x4_generic::<OUT, TURBO>(
+        let hi = sponge_from_midstate_x4_generic::<OUT, TURBO, WIPE>(
             midstate,
             [inputs[4], inputs[5], inputs[6], inputs[7]],
         );
@@ -350,6 +374,12 @@ fn sponge_from_midstate_x8_generic<const OUT: usize, const TURBO: bool>(
             } else {
                 absorb_and_squeeze_from_state(lane_state, &inp[off..], 0x04, &mut out[k]);
             }
+            if WIPE {
+                qsag_asm::volatile_fill(&mut lane_state, 0u64);
+            }
+        }
+        if WIPE {
+            wipe_state_8(&mut st);
         }
         return out;
     }
@@ -359,7 +389,11 @@ fn sponge_from_midstate_x8_generic<const OUT: usize, const TURBO: bool>(
     } else {
         qsag_asm::keccak_f1600_x8(&mut st);
     }
-    squeeze_out_from_lanes_8::<OUT>(&st)
+    let out = squeeze_out_from_lanes_8::<OUT>(&st);
+    if WIPE {
+        wipe_state_8(&mut st);
+    }
+    out
 }
 
 #[inline]
@@ -367,7 +401,15 @@ pub fn turboshake256_from_midstate_32_x4(
     midstate: &[u64; 25],
     inputs: [&[u8]; 4],
 ) -> [[u8; 32]; 4] {
-    sponge_from_midstate_x4_generic::<32, true>(midstate, inputs)
+    sponge_from_midstate_x4_generic::<32, true, false>(midstate, inputs)
+}
+
+#[inline]
+pub fn turboshake256_from_midstate_32_x4_wipe(
+    midstate: &[u64; 25],
+    inputs: [&[u8]; 4],
+) -> [[u8; 32]; 4] {
+    sponge_from_midstate_x4_generic::<32, true, true>(midstate, inputs)
 }
 
 #[inline]
@@ -375,7 +417,15 @@ pub fn turboshake256_from_midstate_32_x8(
     midstate: &[u64; 25],
     inputs: [&[u8]; 8],
 ) -> [[u8; 32]; 8] {
-    sponge_from_midstate_x8_generic::<32, true>(midstate, inputs)
+    sponge_from_midstate_x8_generic::<32, true, false>(midstate, inputs)
+}
+
+#[inline]
+pub fn turboshake256_from_midstate_32_x8_wipe(
+    midstate: &[u64; 25],
+    inputs: [&[u8]; 8],
+) -> [[u8; 32]; 8] {
+    sponge_from_midstate_x8_generic::<32, true, true>(midstate, inputs)
 }
 
 /// Evaluate 4 independent 50-byte (`TurboShake400`) digests simultaneously from `midstate`
@@ -385,7 +435,16 @@ pub fn turboshake256_from_midstate_50_x4(
     midstate: &[u64; 25],
     inputs: [&[u8]; 4],
 ) -> [[u8; 50]; 4] {
-    sponge_from_midstate_x4_generic::<50, true>(midstate, inputs)
+    sponge_from_midstate_x4_generic::<50, true, false>(midstate, inputs)
+}
+
+/// Secret-wiping variant of [`turboshake256_from_midstate_50_x4`].
+#[inline]
+pub fn turboshake256_from_midstate_50_x4_wipe(
+    midstate: &[u64; 25],
+    inputs: [&[u8]; 4],
+) -> [[u8; 50]; 4] {
+    sponge_from_midstate_x4_generic::<50, true, true>(midstate, inputs)
 }
 
 /// Evaluate 8 independent 50-byte (`TurboShake400`) digests simultaneously from `midstate`
@@ -395,7 +454,16 @@ pub fn turboshake256_from_midstate_50_x8(
     midstate: &[u64; 25],
     inputs: [&[u8]; 8],
 ) -> [[u8; 50]; 8] {
-    sponge_from_midstate_x8_generic::<50, true>(midstate, inputs)
+    sponge_from_midstate_x8_generic::<50, true, false>(midstate, inputs)
+}
+
+/// Secret-wiping variant of [`turboshake256_from_midstate_50_x8`].
+#[inline]
+pub fn turboshake256_from_midstate_50_x8_wipe(
+    midstate: &[u64; 25],
+    inputs: [&[u8]; 8],
+) -> [[u8; 50]; 8] {
+    sponge_from_midstate_x8_generic::<50, true, true>(midstate, inputs)
 }
 
 #[inline]
@@ -403,7 +471,7 @@ pub fn turboshake256_from_midstate_16_x4(
     midstate: &[u64; 25],
     inputs: [&[u8]; 4],
 ) -> [[u8; 16]; 4] {
-    sponge_from_midstate_x4_generic::<16, true>(midstate, inputs)
+    sponge_from_midstate_x4_generic::<16, true, false>(midstate, inputs)
 }
 
 #[inline]
@@ -411,7 +479,7 @@ pub fn turboshake256_from_midstate_16_x8(
     midstate: &[u64; 25],
     inputs: [&[u8]; 8],
 ) -> [[u8; 16]; 8] {
-    sponge_from_midstate_x8_generic::<16, true>(midstate, inputs)
+    sponge_from_midstate_x8_generic::<16, true, false>(midstate, inputs)
 }
 
 #[inline]
@@ -563,39 +631,75 @@ pub fn cshake256_from_midstate_32(midstate: &[u64; 25], input: &[u8]) -> [u8; 32
 /// using 4-way SIMD `qsag_asm::keccak_f1600_x4` (`AVX2` / `SHA3-NEON` / portable).
 #[inline]
 pub fn cshake256_from_midstate_32_x4(midstate: &[u64; 25], inputs: [&[u8]; 4]) -> [[u8; 32]; 4] {
-    sponge_from_midstate_x4_generic::<32, false>(midstate, inputs)
+    sponge_from_midstate_x4_generic::<32, false, false>(midstate, inputs)
+}
+
+/// Secret-wiping variant of [`cshake256_from_midstate_32_x4`].
+#[inline]
+pub fn cshake256_from_midstate_32_x4_wipe(
+    midstate: &[u64; 25],
+    inputs: [&[u8]; 4],
+) -> [[u8; 32]; 4] {
+    sponge_from_midstate_x4_generic::<32, false, true>(midstate, inputs)
 }
 
 /// Evaluate 4 independent 50-byte `cSHAKE256` digests simultaneously from `midstate`
 /// using 4-way SIMD `qsag_asm::keccak_f1600_x4`.
 #[inline]
 pub fn cshake256_from_midstate_50_x4(midstate: &[u64; 25], inputs: [&[u8]; 4]) -> [[u8; 50]; 4] {
-    sponge_from_midstate_x4_generic::<50, false>(midstate, inputs)
+    sponge_from_midstate_x4_generic::<50, false, false>(midstate, inputs)
+}
+
+/// Secret-wiping variant of [`cshake256_from_midstate_50_x4`].
+#[inline]
+pub fn cshake256_from_midstate_50_x4_wipe(
+    midstate: &[u64; 25],
+    inputs: [&[u8]; 4],
+) -> [[u8; 50]; 4] {
+    sponge_from_midstate_x4_generic::<50, false, true>(midstate, inputs)
 }
 
 /// Evaluate 4 independent 16-byte `cSHAKE256` digests simultaneously from `midstate`.
 #[inline]
 pub fn cshake256_from_midstate_16_x4(midstate: &[u64; 25], inputs: [&[u8]; 4]) -> [[u8; 16]; 4] {
-    sponge_from_midstate_x4_generic::<16, false>(midstate, inputs)
+    sponge_from_midstate_x4_generic::<16, false, false>(midstate, inputs)
 }
 
 /// Evaluate 8 independent 32-byte `cSHAKE256` digests simultaneously from `midstate`
 /// using 8-way SIMD `qsag_asm::keccak_f1600_x8` (`AVX-512` ZMM / `2x AVX2` / `2x SHA3-NEON` / portable).
 #[inline]
 pub fn cshake256_from_midstate_32_x8(midstate: &[u64; 25], inputs: [&[u8]; 8]) -> [[u8; 32]; 8] {
-    sponge_from_midstate_x8_generic::<32, false>(midstate, inputs)
+    sponge_from_midstate_x8_generic::<32, false, false>(midstate, inputs)
+}
+
+/// Secret-wiping variant of [`cshake256_from_midstate_32_x8`].
+#[inline]
+pub fn cshake256_from_midstate_32_x8_wipe(
+    midstate: &[u64; 25],
+    inputs: [&[u8]; 8],
+) -> [[u8; 32]; 8] {
+    sponge_from_midstate_x8_generic::<32, false, true>(midstate, inputs)
 }
 
 /// Evaluate 8 independent 50-byte `cSHAKE256` digests simultaneously from `midstate`.
 #[inline]
 pub fn cshake256_from_midstate_50_x8(midstate: &[u64; 25], inputs: [&[u8]; 8]) -> [[u8; 50]; 8] {
-    sponge_from_midstate_x8_generic::<50, false>(midstate, inputs)
+    sponge_from_midstate_x8_generic::<50, false, false>(midstate, inputs)
+}
+
+/// Secret-wiping variant of [`cshake256_from_midstate_50_x8`].
+#[inline]
+pub fn cshake256_from_midstate_50_x8_wipe(
+    midstate: &[u64; 25],
+    inputs: [&[u8]; 8],
+) -> [[u8; 50]; 8] {
+    sponge_from_midstate_x8_generic::<50, false, true>(midstate, inputs)
 }
 
 /// Evaluate 8 independent 16-byte `cSHAKE256` digests simultaneously from `midstate`.
 #[inline]
 pub fn cshake256_from_midstate_16_x8(midstate: &[u64; 25], inputs: [&[u8]; 8]) -> [[u8; 16]; 8] {
-    sponge_from_midstate_x8_generic::<16, false>(midstate, inputs)
+    sponge_from_midstate_x8_generic::<16, false, false>(midstate, inputs)
 }
 
 /// Zero-allocation incremental `cSHAKE256` absorber starting from a compile-time `midstate`.
