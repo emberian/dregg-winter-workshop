@@ -18,7 +18,7 @@
 //! | [`dpo_inet`] | `Dsig.Rewrite.checkDpoStep`, `RowLegs`, `FlatInetValidReduction` | `dpoStep_sound`, `dpoStep_pushouts`, `canonRelay_exact_int_tracking`, `lafontStep_diamond` |
 //! | [`tu_sos`] | `Dsig.Logic.checkNetworkTU`, `checkBipartiteTU`, `checkTuZeroGapCert`, `checkExactSosCert`, `checkPsatzUnsat`, `checkSosAtPoint` | `networkTU_ghouilaHouri`, `checkTuZeroGapCert_sound`, `checkExactSosCert_nonneg`, `checkPsatzUnsat_sound`, `sosUnivariate_roots_le_deg` |
 //! | [`rmfe`] | `Dsig.Automata.phiExt5`, `psiExt5`, `checkPacked3NfaPaths`, `checkPacked3NfaPathsBinExt` | `psiExt5_mul_phiExt5`, `psiBinExt_mul_phiBinExt`, `checkPacked3NfaPaths_sound`, `checkPacked3NfaPathsBinExt_sound` |
-//! | [`symbolic_bisim_zk`] | `Dsig.Coalgebra.SymbolicBisimUpTo` (`SymbolicSimCert`, `LiveSymbolicSimCert`) | `symbolicSim_preserves_safety_floor`, `new_refines_old_nonregressive`, `splitVault_live_refines_oldVault`, `escalating_64bit_vault_upgrade_refused` |
+//! | [`symbolic_bisim_zk`] | `Dsig.Coalgebra.SymbolicBisimUpTo` (`SymbolicSimCert`, `LiveSymbolicSimCert`), `Dsig.Coalgebra.SymbolicBisimSlabEmit` (`upgradeGateCircuit`, the pinned `SLBC` gate) | `symbolicSim_preserves_safety_floor`, `new_refines_old_nonregressive`, `splitVault_live_refines_oldVault`, `escalating_64bit_vault_upgrade_refused`, `upgradeGateCircuit_sound`, `upgradeGate_chained_exec`, `upgradeGate_chained_safety_floor` |
 //! | [`ranked_reasons_zk`] | `Dsig.Certs.RankedReasonsZk` (`GlZkValid`, `WfsZkValid`) | `rankedReasonsZk_gl_sound`, `rankedReasonsZk_gl_complete`, `rankedReasonsZk_wfs_sound`, `rankedReasonsZk_wfs_complete`, `positive_cycle_refused`, `self_defeating_odd_loop_refused`, `even_neg_cycle_wfs_refuses_2valued_choice` |
 
 #![deny(warnings)]
