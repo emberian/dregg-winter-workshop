@@ -89,9 +89,9 @@ theorem fld_lt (i s : Nat) : (HV.f i s 32).val w < 2 ^ 32 := HV.val_f_lt w i s 3
 theorem arena_own (P : Parts sh w) {h : Nat} (hh : h < nN sh) :
     (fT (oNode sh + 2 * h)).val w = (sh.rows.getD h (0, 0)).1 ∧
       (HV.f (oNode sh + 2 * h) 24 8).val w = 0 ∧
-      Holds (tablesOf sh) w (sortRd sh h (oBlkA sh + 32 * h + 28)) := by
+      Holds (tablesOf sh) w (sortRd sh h (blkA sh h)) := by
   have hc := P.arena h hh
-  unfold arenaChks at hc
+  unfold arenaChks arenaChksAt at hc
   simp only [holds_append, holds_cons, holds_nil, and_true] at hc
   obtain ⟨⟨⟨h1, h2⟩, h3⟩, _⟩ := hc
   simp only [Chk.Sem, HV.val_cst] at h1 h2
@@ -106,7 +106,7 @@ theorem arena_view (P : Parts sh w) {h : Nat} (hh : h < nN sh) :
 theorem arena_body (P : Parts sh w) {h : Nat} (hh : h < nN sh) :
     Holds (tablesOf sh) w (
       let o := oNode sh + 2 * h
-      let v := oBlkA sh + 32 * h
+      let v := blkA sh h + 4
       let hh := HV.cst h
       let br := (sh.rows.getD h (0, 0)).2
       match (sh.rows.getD h (0, 0)).1 with
@@ -143,7 +143,7 @@ theorem arena_body (P : Parts sh w) {h : Nat} (hh : h < nN sh) :
             .eq (fC o) (.cst 0)]
       | _ => [.fail]) := by
   have hc := P.arena h hh
-  unfold arenaChks at hc
+  unfold arenaChks arenaChksAt at hc
   rw [holds_append] at hc
   exact hc.2
 
@@ -169,7 +169,7 @@ theorem row_facts (P : Parts sh w) {h : Nat} (hh : h < nN sh) : RowFacts sh w h 
   generalize ht : (sh.rows.getD h (0, 0)).1 = t at hown hv hb
   generalize (sh.rows.getD h (0, 0)).2 = br at hb
   generalize hoo : oNode sh + 2 * h = o at hown hv hr hb
-  generalize oBlkA sh + 32 * h = v at hb
+  generalize blkA sh h + 4 = v at hb
   obtain ⟨htag, hb3, _⟩ := hown
   unfold RowFacts
   simp only [hoo]
@@ -376,12 +376,12 @@ theorem sort_entry (P : Parts sh w) {h : Nat} (hh : h < nN sh) :
   refine ⟨(hi (oArx sh + h)).val w, hb, ?_, ?_, ?_⟩
   · rw [show oSort sh + 4 * (hi (oArx sh + h)).val w = oSort sh + (hi (oArx sh + h)).val w * 4 + 0
       by omega, ← h0]
-    have := (w (oBlkA sh + 32 * h + 28)).isLt
+    have := (w (blkA sh h)).isLt
     have := (w (oNode sh + 2 * h)).isLt
     omega
   · rw [show oSort sh + 4 * (hi (oArx sh + h)).val w + 1 =
       oSort sh + (hi (oArx sh + h)).val w * 4 + 1 by omega, ← h1]
-    have := (w (oBlkA sh + 32 * h + 28 + 1)).isLt
+    have := (w (blkA sh h + 1)).isLt
     have := (w (oNode sh + 2 * h + 1)).isLt
     omega
   · simp only [lo, HV.val_f, Nat.pow_zero, Nat.div_one]

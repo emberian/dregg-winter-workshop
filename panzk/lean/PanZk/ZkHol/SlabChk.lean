@@ -5,9 +5,11 @@ import Dsig.Compiler.SlabCircuit
 
 A small check language between the zkHOL proof-DAG checker and `SlabCircuit` rows. A check
 talks about *values* (`HV`): a bit field `[s, s+k)` of a witness word, or a constant. Each check
-compiles to a few `SlabAndRow`s and `ShoutReadRow`s using at most three private auxiliary words,
-and `Chk.compile_sound` proves that satisfying the rows makes the check's meaning (`Chk.Sem`)
-true. `compileAll_sound` lifts this to a list of checks laid out one after another.
+compiles to a few `SlabAndRow`s and `ShoutReadRow`s using exactly `Chk.auxN` private auxiliary
+words (at most three: a mask word per bit-field operand that needs one, and a carry word), and
+`Chk.compile_sound` proves that satisfying the rows makes the check's meaning (`Chk.Sem`) true.
+`compileAll_sound` lifts this to a list of checks laid out one after another, each check taking
+only the auxiliary words it uses.
 
 Every comparison goes through one gadget, the carry word of a 64-bit addition
 (`carryRow`, `carry_spec`): `x < y` is the absence of a carry out of `x + ¬y + 1`, `x ≠ y` the
@@ -120,6 +122,11 @@ def HV.exact (x : HV) (e : Nat) : List SlabAndRow × SlabLin :=
     else ([⟨SlabLin.shift i (.srl (UInt8.ofNat s)), SlabLin.const (maskW k), SlabLin.word e⟩],
       SlabLin.word e)
   | .cst v => if v < 2 ^ 64 then ([], SlabLin.const (BitVec.ofNat 64 v)) else ([failRow], SlabLin.zero)
+
+/-- Auxiliary words `HV.exact` uses: one for a masked bit field, none otherwise. -/
+def HV.auxW : HV → Nat
+  | .f _ s k => if 64 ≤ s then 0 else if 64 ≤ s + k then 0 else 1
+  | .cst _ => 0
 
 theorem failRow_unsat (w : Nat → BitVec 64) : ¬ failRow.Sat w := by
   simp [failRow, SlabAndRow.Sat]
@@ -362,32 +369,47 @@ def Chk.Sem (tables : List ShoutTableDecl) (w : Nat → BitVec 64) : Chk → Pro
       (w a0).toNat * 2 ^ 64 + (w a1).toNat < (w b0).toNat * 2 ^ 64 + (w b1).toNat
   | .fail => False
 
-/-- The rows of a check, with auxiliary words `e`, `e + 1`, `e + 2`. -/
+/-- Auxiliary words a check uses: the mask words of its operands, then a carry word. -/
+def Chk.auxN : Chk → Nat
+  | .eq x y => x.auxW + y.auxW
+  | .ne x y | .lt x y | .le x y => x.auxW + y.auxW + 1
+  | .add x _ z => x.auxW + z.auxW + 1
+  | .andc _ _ _ => 0
+  | .read _ addr _ => addr.auxW
+  | .lt128 _ _ _ _ => 2
+  | .fail => 0
+
+/-- The rows of a check, with auxiliary words `e … e + auxN - 1`: the first operand's mask word
+(if any) at `e`, the second's after it, the carry word last. -/
 def Chk.compile (c : Chk) (e : Nat) : List SlabAndRow × List ShoutReadRow :=
   match c with
   | .eq x y =>
     let (r1, X) := x.exact e
-    let (r2, Y) := y.exact (e + 1)
+    let (r2, Y) := y.exact (e + x.auxW)
     (r1 ++ r2 ++ [eqRow X Y], [])
   | .ne x y =>
     let (r1, X) := x.exact e
-    let (r2, Y) := y.exact (e + 1)
-    (r1 ++ r2 ++ [carryRow (X.xor Y) (SlabLin.const (BitVec.allOnes 64)) (SlabLin.const 0#64) (e + 2),
-      bitRow (e + 2) 1], [])
+    let (r2, Y) := y.exact (e + x.auxW)
+    let cw := e + x.auxW + y.auxW
+    (r1 ++ r2 ++ [carryRow (X.xor Y) (SlabLin.const (BitVec.allOnes 64)) (SlabLin.const 0#64) cw,
+      bitRow cw 1], [])
   | .lt x y =>
     let (r1, X) := x.exact e
-    let (r2, Y) := y.exact (e + 1)
-    (r1 ++ r2 ++ [carryRow X Y.not (SlabLin.const 1#64) (e + 2), bitRow (e + 2) 0], [])
+    let (r2, Y) := y.exact (e + x.auxW)
+    let cw := e + x.auxW + y.auxW
+    (r1 ++ r2 ++ [carryRow X Y.not (SlabLin.const 1#64) cw, bitRow cw 0], [])
   | .le x y =>
     let (r1, X) := x.exact e
-    let (r2, Y) := y.exact (e + 1)
-    (r1 ++ r2 ++ [carryRow Y X.not (SlabLin.const 1#64) (e + 2), bitRow (e + 2) 1], [])
+    let (r2, Y) := y.exact (e + x.auxW)
+    let cw := e + x.auxW + y.auxW
+    (r1 ++ r2 ++ [carryRow Y X.not (SlabLin.const 1#64) cw, bitRow cw 1], [])
   | .add x c z =>
     let (r1, X) := x.exact e
-    let (r2, Z) := z.exact (e + 1)
+    let (r2, Z) := z.exact (e + x.auxW)
+    let cw := e + x.auxW + z.auxW
     let K := SlabLin.const (BitVec.ofNat 64 c)
-    let L := (SlabLin.shift (e + 2) (.sll 1)).xor (SlabLin.const 0#64)
-    (r1 ++ r2 ++ [carryRow X K (SlabLin.const 0#64) (e + 2), eqRow ((X.xor K).xor L) Z], [])
+    let L := (SlabLin.shift cw (.sll 1)).xor (SlabLin.const 0#64)
+    (r1 ++ r2 ++ [carryRow X K (SlabLin.const 0#64) cw, eqRow ((X.xor K).xor L) Z], [])
   | .andc d a b => ([⟨a, b, SlabLin.word d⟩], [])
   | .read t addr vals =>
     let (r1, A) := addr.exact e
@@ -414,20 +436,20 @@ theorem Chk.compile_sound (c : Chk) (e : Nat) (tables : List ShoutTableDecl)
   | eq x y =>
     simp only [Chk.compile, List.mem_append, List.mem_singleton] at hr
     have hx := HV.exact_sound x e w (fun r h => hr r (Or.inl (Or.inl h)))
-    have hy := HV.exact_sound y (e + 1) w (fun r h => hr r (Or.inl (Or.inr h)))
+    have hy := HV.exact_sound y (e + x.auxW) w (fun r h => hr r (Or.inl (Or.inr h)))
     have he := eqRow_sat (hr _ (Or.inr rfl))
     simp only [Chk.Sem]
     rw [← hx, ← hy, he]
   | ne x y =>
     simp only [Chk.compile, List.mem_append, List.mem_cons, List.mem_nil_iff, or_false] at hr
     have hx := HV.exact_sound x e w (fun r h => hr r (Or.inl (Or.inl h)))
-    have hy := HV.exact_sound y (e + 1) w (fun r h => hr r (Or.inl (Or.inr h)))
+    have hy := HV.exact_sound y (e + x.auxW) w (fun r h => hr r (Or.inl (Or.inr h)))
     have hc := carryRow_spec (hci_const 0 (by decide) w) (hr _ (Or.inr (Or.inl rfl)))
     have hb := bitRow_sat (by decide) (hr _ (Or.inr (Or.inr rfl)))
     simp only [Chk.Sem]
     rw [← hx, ← hy]
     intro heq
-    have hX : (x.exact e).2.eval w = (y.exact (e + 1)).2.eval w := BitVec.eq_of_toNat_eq heq
+    have hX : (x.exact e).2.eval w = (y.exact (e + x.auxW)).2.eval w := BitVec.eq_of_toNat_eq heq
     rw [hb] at hc
     simp only [SlabLin.eval_xor, SlabLin.eval_const, hX, BitVec.xor_self, BitVec.toNat_zero,
       BitVec.toNat_allOnes, const_bit0 0 (by decide)] at hc
@@ -435,7 +457,7 @@ theorem Chk.compile_sound (c : Chk) (e : Nat) (tables : List ShoutTableDecl)
   | lt x y =>
     simp only [Chk.compile, List.mem_append, List.mem_cons, List.mem_nil_iff, or_false] at hr
     have hx := HV.exact_sound x e w (fun r h => hr r (Or.inl (Or.inl h)))
-    have hy := HV.exact_sound y (e + 1) w (fun r h => hr r (Or.inl (Or.inr h)))
+    have hy := HV.exact_sound y (e + x.auxW) w (fun r h => hr r (Or.inl (Or.inr h)))
     have hc := carryRow_spec (hci_const 1 (by decide) w) (hr _ (Or.inr (Or.inl rfl)))
     have hb := bitRow_sat (by decide) (hr _ (Or.inr (Or.inr rfl)))
     simp only [SlabLin.eval_const, SlabLin.eval_not, const_bit0 1 (by decide)] at hc
@@ -445,7 +467,7 @@ theorem Chk.compile_sound (c : Chk) (e : Nat) (tables : List ShoutTableDecl)
   | le x y =>
     simp only [Chk.compile, List.mem_append, List.mem_cons, List.mem_nil_iff, or_false] at hr
     have hx := HV.exact_sound x e w (fun r h => hr r (Or.inl (Or.inl h)))
-    have hy := HV.exact_sound y (e + 1) w (fun r h => hr r (Or.inl (Or.inr h)))
+    have hy := HV.exact_sound y (e + x.auxW) w (fun r h => hr r (Or.inl (Or.inr h)))
     have hc := carryRow_spec (hci_const 1 (by decide) w) (hr _ (Or.inr (Or.inl rfl)))
     have hb := bitRow_sat (by decide) (hr _ (Or.inr (Or.inr rfl)))
     simp only [SlabLin.eval_const, SlabLin.eval_not, const_bit0 1 (by decide)] at hc
@@ -458,7 +480,7 @@ theorem Chk.compile_sound (c : Chk) (e : Nat) (tables : List ShoutTableDecl)
   | add x c z =>
     simp only [Chk.compile, List.mem_append, List.mem_cons, List.mem_nil_iff, or_false] at hr
     have hx := HV.exact_sound x e w (fun r h => hr r (Or.inl (Or.inl h)))
-    have hz := HV.exact_sound z (e + 1) w (fun r h => hr r (Or.inl (Or.inr h)))
+    have hz := HV.exact_sound z (e + x.auxW) w (fun r h => hr r (Or.inl (Or.inr h)))
     have hc := carryRow_spec (hci_const 0 (by decide) w) (hr _ (Or.inr (Or.inl rfl)))
     have he := eqRow_sat (hr _ (Or.inr (Or.inr rfl)))
     simp only [SlabLin.eval_xor, SlabLin.eval_const, SlabLin.eval_shift, sll1_eval,
@@ -503,12 +525,12 @@ theorem Chk.compile_sound (c : Chk) (e : Nat) (tables : List ShoutTableDecl)
 
 /-! ## A list of checks -/
 
-/-- Compile checks one after another; check `i` uses auxiliary words `e + 4 i …`. -/
+/-- Compile checks one after another; each check's auxiliary words follow the previous one's. -/
 def compileAll : List Chk → Nat → List SlabAndRow × List ShoutReadRow
   | [], _ => ([], [])
   | c :: cs, e =>
     let p := c.compile e
-    let q := compileAll cs (e + 4)
+    let q := compileAll cs (e + c.auxN)
     (p.1 ++ q.1, p.2 ++ q.2)
 
 theorem compileAll_sound (tables : List ShoutTableDecl) (w : Nat → BitVec 64) :
@@ -520,13 +542,13 @@ theorem compileAll_sound (tables : List ShoutTableDecl) (w : Nat → BitVec 64) 
     intro c' hc'
     rcases List.mem_cons.mp hc' with rfl | hc'
     · exact Chk.compile_sound c' e tables w (fun r h => hr r (Or.inl h)) (fun r h => hs r (Or.inl h))
-    · exact compileAll_sound tables w cs (e + 4) (fun r h => hr r (Or.inr h))
+    · exact compileAll_sound tables w cs (e + c.auxN) (fun r h => hr r (Or.inr h))
         (fun r h => hs r (Or.inr h)) c' hc'
 
 /-- The circuit of a list of checks over `base` primary words and the given tables. -/
 def chkCircuit (base : Nat) (tables : List ShoutTableDecl) (cs : List Chk) : SlabCircuit :=
   let p := compileAll cs base
-  { numWords := base + 4 * cs.length
+  { numWords := base + (cs.map Chk.auxN).sum
     pubIoWords := []
     andRows := p.1
     shoutTables := tables

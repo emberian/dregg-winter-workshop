@@ -328,11 +328,11 @@ theorem stepOk_dec (P : Parts sh w) {k : Nat} (hk : k < nS sh) :
     stepOk (decDag sh w) k (decStep sh w k) = true := by
   obtain ⟨_, _, _, eH, eC, _⟩ := dS (sh := sh) (w := w) k
   have hc := P.step k hk
-  simp only [stepChks, holds_append, holds_cons, holds_nil, and_true] at hc
+  simp only [stepChks, stepChksAt, holds_append, holds_cons, holds_nil, and_true] at hc
   obtain ⟨⟨⟨⟨hCT, hT1⟩, hA6, hR0⟩, hL⟩, hrule⟩ := hc
   obtain ⟨_, htm, hty, hrng, _⟩ := rdCT_sound P.padN hCT
-  have hv1 : viewAt (decAr sh w) ((tyOf (oBlkS sh + 128 * k)).val w) =
-      .tyop0 ((fA (oBlkS sh + 128 * k + 6)).val w) := rdT_view P.padN (by decide) hT1
+  have hv1 : viewAt (decAr sh w) ((tyOf (blkS sh k)).val w) =
+      .tyop0 ((fA (blkS sh k + 6)).val w) := rdT_view P.padN (by decide) hT1
   obtain ⟨_, hls, _, _⟩ := rdC_sound P.padN (by decide) hL
   have hls' : (viewAt (decAr sh w) ((lo (oStep sh + k)).val w)).isList = true := hls
   simp only [Chk.Sem, HV.val_cst] at hA6 hR0

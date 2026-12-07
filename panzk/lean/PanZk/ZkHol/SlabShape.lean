@@ -22,8 +22,13 @@ handles, pointers, names, types and memo results stay in the private word trace.
 | `oStx` | four per step | `p0 | p1 << 32`, `aux | o1 << 32`, `o2 | o3 << 32`, `o4` |
 | `oEnv` | one per environment entry | `key | value << 32`, type environments first |
 | `oEmb` | one per public row | the arena handle of the public row |
-| `oBlkA` … | per block | lookup results of each block's checks |
-| `oAux` | four per check | auxiliary words of the compiled checks |
+| `oBlkA` … | per block | lookup results of each block's checks, `blockNeed` words per block |
+| `oAux` | `Chk.auxN` per check | auxiliary words of the compiled checks |
+
+A block (one arena row, environment entry, memo row, step or public row) takes exactly the words
+its checks read into: `blockNeed` of the block's checks generated at offset `0`. Blocks follow
+one another (`blkA`, `blkM`, `blkS`), so a block's size depends on its tag, kind or rule, not on
+the largest one.
 
 The tables are: `0` arena (2 words per entry), `1` memo (4), `2` steps (1), `3` the public tag
 class table (16 entries, 2 words), `4` the sorted arena (4).
@@ -109,11 +114,6 @@ def oStx : Nat := oArx sh + nN sh
 def oEnv : Nat := oStx sh + 4 * nS sh
 def oEmb : Nat := oEnv sh + nTyE sh + nFvE sh
 def oBlkA : Nat := oEmb sh + nP sh
-def oBlkE : Nat := oBlkA sh + 32 * nN sh
-def oBlkM : Nat := oBlkE sh + 8 * (nTyE sh + nFvE sh)
-def oBlkS : Nat := oBlkM sh + 32 * nM sh
-def oBlkP : Nat := oBlkS sh + 128 * nS sh
-def oAux : Nat := oBlkP sh + 2 * nP sh
 
 /-- Global index of entry `i` of type environment `e`. -/
 def tyG (e i : Nat) : Nat := (sh.tyEnvLens.take e).sum + i
@@ -147,6 +147,17 @@ def tablesOf (sh : ZkHolShape) : List ShoutTableDecl :=
     ⟨sh.stepLogK, 1, .witnessSlice (oStep sh)⟩,
     ⟨4, 2, .publicTable classRows⟩,
     ⟨sh.arenaLogK, 4, .witnessSlice (oSort sh)⟩ ]
+
+/-! ## Block sizes -/
+
+/-- One past the last word a check writes: the value words of a read, the result of an `andc`. -/
+def Chk.outEnd : Chk → Nat
+  | .read _ _ vals => vals.foldr (fun i m => max (i + 1) m) 0
+  | .andc d _ _ => d + 1
+  | _ => 0
+
+/-- Words a block of checks generated at offset `0` writes into: its size. -/
+def blockNeed (cs : List Chk) : Nat := cs.foldr (fun c m => max c.outEnd m) 0
 
 /-! ## Field views -/
 
@@ -220,17 +231,17 @@ def sortRd (sh : ZkHolShape) (h v : Nat) : List Chk :=
     .eq (lo (v + 2)) (.cst h)]
 
 /-- `rowOk` of arena row `h`, its canonical form, its sorted entry and (for an abstraction)
-`absCovered`. -/
-def arenaChks (sh : ZkHolShape) (h : Nat) : List Chk :=
+`absCovered`, with its block at `b`: the sorted entry in `b … b + 3`, lookups from `b + 4`. -/
+def arenaChksAt (sh : ZkHolShape) (h b : Nat) : List Chk :=
   let tb := sh.rows.getD h (0, 0)
   let t := tb.1
   let br := tb.2
   let o := oNode sh + 2 * h
-  let v := oBlkA sh + 32 * h
+  let v := b + 4
   let nn := sh.names.length
   let ns := sh.strs.length
   let hh := HV.cst h
-  [.eq (fT o) (.cst t), .eq (.f o 24 8) (.cst 0)] ++ sortRd sh h (v + 28) ++
+  [.eq (fT o) (.cst t), .eq (.f o 24 8) (.cst 0)] ++ sortRd sh h b ++
   match t with
   | 0 => [.lt (fA o) (.cst ns), .eq (fR o) (.cst 0), .eq (fB o) (.cst 0), .eq (fC o) (.cst 0)]
   | 1 => [.lt (fA o) (.cst nn), .eq (fR o) (.cst 0), .eq (fB o) (.cst 0), .eq (fC o) (.cst 0)]
@@ -263,15 +274,26 @@ def arenaChks (sh : ZkHolShape) (h : Nat) : List Chk :=
         .eq (fC o) (.cst 0)]
   | _ => [.fail]
 
+/-- Start of the block of arena row `h`. -/
+def blkA (sh : ZkHolShape) (h : Nat) : Nat :=
+  oBlkA sh + ((List.range h).map fun i => blockNeed (arenaChksAt sh i 0)).sum
+
+def arenaChks (sh : ZkHolShape) (h : Nat) : List Chk := arenaChksAt sh h (blkA sh h)
+
+/-- Environment blocks: four words per type entry (`rdC`), then eight per term entry (`rdT`,
+`rdCT`). -/
+def oBlkE (sh : ZkHolShape) : Nat := blkA sh (nN sh)
+def oBlkF (sh : ZkHolShape) : Nat := oBlkE sh + 4 * nTyE sh
+
 /-- `envsOk` for entry `i` of type environment `e`. -/
 def tyEnvChks (sh : ZkHolShape) (e i : Nat) : List Chk :=
   let g := tyG sh e i
-  .lt (lo (oEnv sh + g)) (.cst sh.strs.length) :: rdC (hi (oEnv sh + g)) 0 (oBlkE sh + 8 * g)
+  .lt (lo (oEnv sh + g)) (.cst sh.strs.length) :: rdC (hi (oEnv sh + g)) 0 (oBlkE sh + 4 * g)
 
 /-- `envsOk` for entry `i` of term environment `e`. -/
 def fvEnvChks (sh : ZkHolShape) (e i : Nat) : List Chk :=
   let g := fvG sh e i
-  let v := oBlkE sh + 8 * g
+  let v := oBlkF sh + 8 * (g - nTyE sh)
   rdT (lo (oEnv sh + g)) 5 v ++ rdCT (hi (oEnv sh + g)) (v + 2) ++
     [.eq (tyOf (v + 2)) (fB v), .eq (fR (v + 2)) (.cst 0)]
 
@@ -454,10 +476,17 @@ def memoBody (sh : ZkHolShape) (j : Nat) (m : MemoT) (E v : Nat) : List Chk :=
     | _ => [.fail]
   | _ => [.fail]
 
+def oBlkM (sh : ZkHolShape) : Nat := oBlkF sh + 8 * nFvE sh
+
+/-- Start of the block of memo row `j`. -/
+def blkM (sh : ZkHolShape) (j : Nat) : Nat :=
+  oBlkM sh + ((List.range j).map fun i =>
+    blockNeed (memoBody sh i (sh.memo.getD i default) (oMemo sh + 4 * i) 0)).sum
+
 def memoChks (sh : ZkHolShape) (j : Nat) : List Chk :=
   let m := sh.memo.getD j default
   let E := oMemo sh + 4 * j
-  .eq (mKind E) (.cst m.kind) :: memoBody sh j m E (oBlkM sh + 32 * j)
+  .eq (mKind E) (.cst m.kind) :: memoBody sh j m E (blkM sh j)
 
 /-- `eqParts c` read into `v … v + 13`: `(l, r, α)` are `eL v`, `eR v`, `eA v`. -/
 def eqP (c : HV) (v : Nat) : List Chk :=
@@ -563,17 +592,26 @@ def ruleChks (sh : ZkHolShape) (k rule ax : Nat) (X u : Nat) (hyps concl : HV) :
     | none => [.fail]
   | _ => [.fail]
 
-/-- `stepOk` of step `k`. -/
-def stepChks (sh : ZkHolShape) (k : Nat) : List Chk :=
+/-- `stepOk` of step `k`, with its block at `v`. -/
+def stepChksAt (sh : ZkHolShape) (k v : Nat) : List Chk :=
   let rs := sh.steps.getD k (0, 0)
   let S := oStep sh + k
   let X := oStx sh + 4 * k
-  let v := oBlkS sh + 128 * k
   let hyps := lo S
   let concl := hi S
   rdCT concl v ++ rdT (tyOf v) 1 (v + 6) ++
     [.eq (fA (v + 6)) (.cst NAME_BOOL), .eq (fR v) (.cst 0)] ++ rdC hyps 2 (v + 8) ++
     ruleChks sh k rs.1 rs.2 X (v + 12) hyps concl
+
+def oBlkS (sh : ZkHolShape) : Nat := blkM sh (nM sh)
+
+/-- Start of the block of step `k`. -/
+def blkS (sh : ZkHolShape) (k : Nat) : Nat :=
+  oBlkS sh + ((List.range k).map fun i => blockNeed (stepChksAt sh i 0)).sum
+
+def stepChks (sh : ZkHolShape) (k : Nat) : List Chk := stepChksAt sh k (blkS sh k)
+
+def oBlkP (sh : ZkHolShape) : Nat := blkS sh (nS sh)
 
 /-- Which fields of a public row are literals (`1`) or earlier rows (`2`), by tag. -/
 def fieldKind (t pos : Nat) : Nat :=
@@ -629,6 +667,8 @@ def allChks (sh : ZkHolShape) : List Chk :=
     (List.range (nN sh)).flatMap (arenaChks sh) ++ envChks sh ++
     (List.range (nM sh)).flatMap (memoChks sh) ++ (List.range (nS sh)).flatMap (stepChks sh) ++
     (List.range (nP sh)).flatMap (pubChks sh) ++ targetChks sh
+
+def oAux (sh : ZkHolShape) : Nat := oBlkP sh + 2 * nP sh
 
 /-- **The zkHOL checker circuit** of a public shape. -/
 def zkHolSlabCircuit (sh : ZkHolShape) : SlabCircuit :=
