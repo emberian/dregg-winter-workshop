@@ -18,8 +18,8 @@
 
 use dsig_binfield::{BinTarget, BinZkProfile};
 use panzk_zkvm::sem_vm::{
-    HashSpongeKind, RegionBuilder, SEM_AKITA_PROOF_MAGIC, SEM_BINPCS_PROOF_MAGIC, SemOpeningMode,
-    SemOutcome, SemVmAkitaProof, SemVmBinPcsProof, SemVmProgram, StateRootMode,
+    CondSClkEnvelope, HashSpongeKind, RegionBuilder, SEM_AKITA_PROOF_MAGIC, SEM_BINPCS_PROOF_MAGIC,
+    SemOpeningMode, SemOutcome, SemVmAkitaProof, SemVmBinPcsProof, SemVmProgram, StateRootMode,
 };
 
 // ================================================================================================
@@ -797,6 +797,9 @@ fn scenario6_skewed_multi_region_ragged_sumcheck_benchmark_and_falsifiers() {
         vec![Some(0), Some(2), Some(4), Some(6), Some(8), None]
     );
     assert_eq!(binpcs_proof.inner.regions.num_regions(), 5);
+    // All 22 active ports in `exec_chan` across unequal depths `0..=8` collapse into ONE 8-layer `OnePad_ν` GKR walk!
+    let exec_gkr = binpcs_proof.inner.exec_chan.gkr.as_ref().expect("shared ragged channel GKR");
+    assert_eq!(exec_gkr.layers.len(), 8);
     let binpcs_wire = binpcs_proof.to_bytes();
     let binpcs_dec = SemVmBinPcsProof::from_bytes(&binpcs_wire).unwrap();
     assert_eq!(binpcs_dec, binpcs_proof);
@@ -927,4 +930,123 @@ fn scenario6_skewed_multi_region_ragged_sumcheck_benchmark_and_falsifiers() {
             );
         }
     }
+}
+
+#[test]
+fn scenario7_oblivious_cond_sclk_hides_branches_and_loop_trip_counts() {
+    // Program with:
+    // * `R_0` (`dispatch`, cost 1): inspects `arg0 & 1`:
+    //   - if `0`, calls `R_1` (`branch_even`) — `R_2` stays at `0` activations!
+    //   - if `1`, calls `R_2` (`branch_odd`)  — `R_1` stays at `0` activations!
+    //   Then calls `R_3` (`countdown_loop`) with `arg1` iterations (`1` vs `5` in the two traces!).
+    let mut r0 = RegionBuilder::new(0, "dispatch", 1);
+    let one = r0.const_u64(1);
+    let r1_id = r0.const_u64(1);
+    let r2_id = r0.const_u64(2);
+    let r3_id = r0.const_u64(3);
+    let is_odd = r0.and(r0.arg0(), one);
+    let is_even = r0.xor(is_odd, one);
+    let is_odd_mask = r0.bit0_to_mask(is_odd);
+    let (even_ret, _) = r0.call(is_even, r1_id, r0.arg0(), r0.arg1());
+    let (odd_ret, _) = r0.call(is_odd, r2_id, r0.arg0(), r0.arg1());
+    let br_ret = r0.mux(is_odd_mask, odd_ret, even_ret);
+    let (loop_ret, _) = r0.call(one, r3_id, br_ret, r0.arg1());
+    let reg0 = r0.finish(loop_ret).unwrap();
+
+    // `R_1` (`branch_even`): `arg0 + 0x1111`
+    let mut r1 = RegionBuilder::new(1, "branch_even", 1);
+    let out1 = r1.add64_const(r1.arg0(), 0x1111);
+    let reg1 = r1.finish(out1).unwrap();
+
+    // `R_2` (`branch_odd`): `(arg0 ^ 0x2222) + 7`
+    let mut r2 = RegionBuilder::new(2, "branch_odd", 1);
+    let k2 = r2.const_u64(0x2222);
+    let x2 = r2.xor(r2.arg0(), k2);
+    let out2 = r2.add64_const(x2, 7);
+    let reg2 = r2.finish(out2).unwrap();
+
+    // `R_3` (`countdown_loop`): loops `arg1` times (total activations = `arg1 + 1`), mixing `arg0`.
+    let mut r3 = RegionBuilder::new(3, "countdown_loop", 1);
+    let self_id = r3.const_u64(3);
+    let cont = r3.ne_zero_bit(r3.arg1());
+    let cont_mask = r3.bit0_to_mask(cont);
+    let next_n = r3.sub64_const(r3.arg1(), 1);
+    let rot_acc = r3.rotr64(r3.arg0(), 5);
+    let next_acc = r3.add64_const(rot_acc, 0x9E37);
+    let (rec_ret, _) = r3.call(cont, self_id, next_acc, next_n);
+    let out3 = r3.mux(cont_mask, rec_ret, r3.arg0());
+    let reg3 = r3.finish(out3).unwrap();
+
+    let prog = SemVmProgram::new(
+        "oblivious_branch_and_loop",
+        vec![reg0, reg1, reg2, reg3],
+        HashSpongeKind::TurboShake12,
+        StateRootMode::RetWord,
+    )
+    .unwrap();
+
+    // Fixed public `CondSClk` envelope covering ALL 4 regions regardless of which branch or how many loop steps run!
+    let envelope = CondSClkEnvelope::new(vec![0, 0, 0, 3], None, None);
+
+    // Trace A: even branch (`R_1 = 1`, `R_2 = 0` UNTAKEN!), loop runs `1` step (`R_3 = 2` activations).
+    let exec_a = prog.execute(0, 100, 1, 50, [1, 2, 3, 4], vec![]).unwrap();
+    assert_eq!(exec_a.statement.outcome, SemOutcome::Ok);
+    assert_eq!(exec_a.activation_counts, vec![1, 1, 0, 2]);
+
+    // Trace B: odd branch (`R_1 = 0` UNTAKEN!, `R_2 = 1`), loop runs `6` steps (`R_3 = 7` activations).
+    let exec_b = prog.execute(0, 101, 6, 50, [1, 2, 3, 4], vec![]).unwrap();
+    assert_eq!(exec_b.statement.outcome, SemOutcome::Ok);
+    assert_eq!(exec_b.activation_counts, vec![1, 0, 1, 7]);
+
+    let proof_a = prog
+        .prove_zk_oblivious(&exec_a, &envelope, BinZkProfile::Everyday80, [0xA1; 32])
+        .unwrap();
+    let proof_b = prog
+        .prove_zk_oblivious(&exec_b, &envelope, BinZkProfile::Everyday80, [0xB2; 32])
+        .unwrap();
+
+    // Both traces produce IDENTICALLY shaped proofs across every coprocessor & opening batch!
+    // (Only the random-query deduplicated Merkle multiproof sibling count in `opening.trace` varies with Fiat-Shamir coins.)
+    assert_eq!(proof_a.trace_shape, proof_b.trace_shape);
+    assert_eq!(proof_a.regions.len(), 4);
+    assert_eq!(proof_b.regions.len(), 4);
+    assert_eq!(proof_a.entry.byte_len(), proof_b.entry.byte_len());
+    for k in 0..4 {
+        assert_eq!(proof_a.regions[k].byte_len(), proof_b.regions[k].byte_len());
+    }
+    assert_eq!(proof_a.exec_chan.byte_len(), proof_b.exec_chan.byte_len());
+    assert_eq!(proof_a.wiring.byte_len(), proof_b.wiring.byte_len());
+    assert_eq!(proof_a.opening.batch.byte_len(), proof_b.opening.batch.byte_len());
+    let ca = proof_a.exec_chan.active.as_ref().unwrap();
+    let cb = proof_b.exec_chan.active.as_ref().unwrap();
+    assert_eq!(ca.gkr.layers.len(), cb.gkr.layers.len());
+    assert_eq!(ca.leaf_sc.rounds.len(), cb.leaf_sc.rounds.len());
+    assert_eq!(ca.linear_sc.rounds.len(), cb.linear_sc.rounds.len());
+
+    prog.verify_zk_oblivious(&exec_a.statement, &envelope, BinZkProfile::Everyday80, &proof_a)
+        .unwrap();
+    prog.verify_zk_oblivious(&exec_b.statement, &envelope, BinZkProfile::Everyday80, &proof_b)
+        .unwrap();
+
+    // Negative controls:
+    // 1. Wrong `CondSClkEnvelope` rejected by verifier.
+    let wrong_env = CondSClkEnvelope::new(vec![0, 0, 0, 2], None, None);
+    assert!(
+        prog.verify_zk_oblivious(&exec_a.statement, &wrong_env, BinZkProfile::Everyday80, &proof_a)
+            .is_err(),
+        "mismatched CondSClkEnvelope MUST be rejected"
+    );
+    // 2. Execution exceeding envelope capacity rejected by prover (`7 > 4`).
+    assert!(
+        prog.prove_zk_oblivious(&exec_b, &wrong_env, BinZkProfile::Everyday80, [0xC3; 32])
+            .is_err(),
+        "execution exceeding CondSClkEnvelope MUST be rejected"
+    );
+    // 3. Non-oblivious proof rejected by oblivious verifier (domain + shape separation).
+    let non_obliv = prog.prove_zk(&exec_a, BinZkProfile::Everyday80, [0xD4; 32]).unwrap();
+    assert!(
+        prog.verify_zk_oblivious(&exec_a.statement, &envelope, BinZkProfile::Everyday80, &non_obliv)
+            .is_err(),
+        "non-oblivious proof MUST be rejected by verify_zk_oblivious"
+    );
 }

@@ -58,7 +58,11 @@ pub use binext_mul::{
     BinExtSystem, PackedBinExtTerm, SLOT_BIT_VARS, SLOT_WORD_STRIDE, SimdBinExtMulCo,
     SimdBinExtMulProof, apply_frob, tilde_beta_frob,
 };
-pub use channel::{ChannelCo, ChannelError, ChannelPort, ChannelProof, ChannelZkCo, ChannelZkProof};
+pub use channel::{
+    ChannelCo, ChannelError, ChannelPort, ChannelProof, ChannelZkCo, ChannelZkProof,
+    RaggedChannelCo, RaggedGpLayer, RaggedGrandProductProof, prove_ragged_grand_product,
+    verify_ragged_grand_product,
+};
 pub use intmul::{IntMulCo, IntMulProof, mul_u64_to_u128};
 pub use keccak::{KeccakCo, KeccakSponge1BlockCo, SpongeError, SpongeProof};
 pub use layout::{Layout, LayoutError, SegId, Segment};

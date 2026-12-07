@@ -59,6 +59,7 @@ use crate::simd_jit::CompiledWordWitness;
 const PROTOCOL_BINPCS: &[u8] = b"panzk-zkvm/sem-vm/binpcs/v2";
 const PROTOCOL_AKITA: &[u8] = b"panzk-zkvm/sem-vm/akita/v2";
 const PROTOCOL_ZK: &[u8] = b"panzk-zkvm/sem-vm/zk/v2";
+const PROTOCOL_ZK_OBLIVIOUS: &[u8] = b"panzk-zkvm/sem-vm/zk-oblivious/v1";
 
 /// Canonical magic for serialized transparent `BinPcs` [`SemVmBinPcsProof`].
 pub const SEM_BINPCS_PROOF_MAGIC: [u8; 4] = *b"SVM2";
@@ -1884,6 +1885,130 @@ pub struct ArenaShape {
     pub log_n: usize,
 }
 
+/// Public control-flow-oblivious `CondSClk` execution envelope for hiding ZK proofs.
+///
+/// Every static region `R_k` is fixed to `1 << region_lane_vars[k]` lanes regardless of whether
+/// `0`, `1`, or up to `1 << region_lane_vars[k]` activations occurred in the private trace.
+/// Untaken branch arms and unused loop iterations pad with `en = 0` (`pad_jit_inputs`), so
+/// [`ChannelZkCo::new_oblivious`] evaluates every disabled row to multiplicative factor `1` inside
+/// fixed-depth segments without revealing branch choices or loop trip counts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CondSClkEnvelope {
+    /// Fixed public `log2` lane count (`row_vars_envelope`) for every region `R_0 .. R_{K-1}`.
+    pub region_lane_vars: Vec<usize>,
+    /// Fixed public arena envelope (must be `Some` whenever any region uses the arena).
+    pub arena: Option<ArenaShape>,
+    /// Fixed public hash-instance envelope `log2(instances)` (must be `Some` whenever any region hashes).
+    pub hash_log_instances: Option<usize>,
+}
+
+impl CondSClkEnvelope {
+    /// Construct a `CondSClkEnvelope` directly from per-region `row_vars_envelope` bounds and
+    /// optional arena/hash envelopes.
+    pub fn new(
+        region_lane_vars: Vec<usize>,
+        arena: Option<ArenaShape>,
+        hash_log_instances: Option<usize>,
+    ) -> Self {
+        Self { region_lane_vars, arena, hash_log_instances }
+    }
+
+    /// Derive the unique deterministic [`SemTraceShape`] pinned by this public `CondSClk` envelope.
+    pub fn to_trace_shape(&self, program: &SemVmProgram) -> Result<SemTraceShape, SemVmError> {
+        if self.region_lane_vars.len() != program.regions.len() {
+            return Err(SemVmError::InvalidStatement("CondSClkEnvelope region count mismatch".into()));
+        }
+        if self.region_lane_vars.is_empty() {
+            return Err(SemVmError::InvalidStatement("CondSClkEnvelope requires at least one region".into()));
+        }
+        for &lv in &self.region_lane_vars {
+            if lv > 24 {
+                return Err(SemVmError::InvalidStatement("CondSClkEnvelope region_lane_vars exceeds 24".into()));
+            }
+        }
+        let needs_arena = program.root_mode == StateRootMode::ArenaHashPtr
+            || program.regions.iter().any(|r| !r.arena_reads.is_empty());
+        if needs_arena && self.arena.is_none() {
+            return Err(SemVmError::InvalidStatement(
+                "CondSClkEnvelope missing arena envelope for program with arena operations".into(),
+            ));
+        }
+        let needs_hash = program.regions.iter().any(|r| !r.hash_ops.is_empty());
+        if needs_hash && self.hash_log_instances.is_none() {
+            return Err(SemVmError::InvalidStatement(
+                "CondSClkEnvelope missing hash_log_instances envelope for program with hash operations".into(),
+            ));
+        }
+        let total_muls: usize = program
+            .regions
+            .iter()
+            .zip(&self.region_lane_vars)
+            .map(|(r, &lv)| r.muls.len().saturating_mul(1usize << lv))
+            .sum();
+        let intmul_log_n = if total_muls == 0 {
+            None
+        } else {
+            Some((total_muls.next_power_of_two().trailing_zeros() as usize).max(2))
+        };
+        let shape = SemTraceShape {
+            region_lane_vars: self.region_lane_vars.iter().map(|&lv| Some(lv)).collect(),
+            arena: self.arena,
+            hash_log_instances: self.hash_log_instances,
+            intmul_log_n,
+            akita_pad: false,
+        };
+        program.validate_shape(&shape, true)?;
+        Ok(shape)
+    }
+
+    /// Verify that a private [`SemExecution`] fits inside this public `CondSClkEnvelope`.
+    pub fn check_execution_fits(&self, exec: &SemExecution) -> Result<(), SemVmError> {
+        if exec.activation_counts.len() != self.region_lane_vars.len() {
+            return Err(SemVmError::InvalidStatement("execution region count mismatch for CondSClkEnvelope".into()));
+        }
+        for (k, (&count, &lv)) in exec.activation_counts.iter().zip(&self.region_lane_vars).enumerate() {
+            let cap = 1usize << lv;
+            if count > cap {
+                return Err(SemVmError::InvalidStatement(format!(
+                    "region {k} activations ({count}) exceed CondSClkEnvelope capacity ({cap})"
+                )));
+            }
+        }
+        match self.arena {
+            None => {
+                if !exec.arena_queries.is_empty() {
+                    return Err(SemVmError::InvalidStatement(
+                        "execution has arena queries but CondSClkEnvelope.arena is None".into(),
+                    ));
+                }
+            }
+            Some(a) => {
+                if exec.arena_words.len() > (1usize << a.log_k) {
+                    return Err(SemVmError::InvalidStatement("execution arena_words exceed CondSClkEnvelope".into()));
+                }
+                if exec.arena_queries.len() > (1usize << a.log_n) {
+                    return Err(SemVmError::InvalidStatement("execution arena_queries exceed CondSClkEnvelope".into()));
+                }
+            }
+        }
+        match self.hash_log_instances {
+            None => {
+                if !exec.hash_ops.is_empty() {
+                    return Err(SemVmError::InvalidStatement(
+                        "execution has hash ops but CondSClkEnvelope.hash_log_instances is None".into(),
+                    ));
+                }
+            }
+            Some(lh) => {
+                if exec.hash_ops.len() > (1usize << lh) {
+                    return Err(SemVmError::InvalidStatement("execution hash_ops exceed CondSClkEnvelope".into()));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Dynamic trace geometry committed in a proof. Untaken regions (`None`) allocate `0` segment bits.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SemTraceShape {
@@ -3627,6 +3752,33 @@ impl SemVmProgram {
         seed: [u8; 32],
     ) -> Result<SemVmZkProof, SemVmError> {
         let shape = self.compute_shape(exec, true, false);
+        self.prove_zk_with_shape(exec, shape, false, profile, seed)
+    }
+
+    /// Prove a control-flow-oblivious hiding zero-knowledge [`SemVmZkProof`] padded to a public
+    /// [`CondSClkEnvelope`]. All regions (including untaken `0`-activation branch arms) are padded
+    /// with `en = 0` lanes to `1 << envelope.region_lane_vars[k]` and balanced through
+    /// [`ChannelZkCo::new_oblivious`], hiding branch decisions and loop trip counts.
+    pub fn prove_zk_oblivious(
+        &self,
+        exec: &SemExecution,
+        envelope: &CondSClkEnvelope,
+        profile: BinZkProfile,
+        seed: [u8; 32],
+    ) -> Result<SemVmZkProof, SemVmError> {
+        envelope.check_execution_fits(exec)?;
+        let shape = envelope.to_trace_shape(self)?;
+        self.prove_zk_with_shape(exec, shape, true, profile, seed)
+    }
+
+    fn prove_zk_with_shape(
+        &self,
+        exec: &SemExecution,
+        shape: SemTraceShape,
+        oblivious: bool,
+        profile: BinZkProfile,
+        seed: [u8; 32],
+    ) -> Result<SemVmZkProof, SemVmError> {
         self.validate_shape(&shape, true)?;
         let plan = self.build_zk_systems_and_layout(&shape)?;
         let layout = &plan.layout;
@@ -3742,13 +3894,16 @@ impl SemVmProgram {
         };
 
         let ((ee, er), arena_ports, hash_ports) = self.build_channel_ports(layout, &plan.entry, &shape)?;
-        let exec_chan = ChannelZkCo::new(ee, er).map_err(|e| SemVmError::Prove(format!("exec_chan zk: {e:?}")))?;
+        let make_chan = |e: Vec<ChannelPort>, r: Vec<ChannelPort>| {
+            if oblivious { ChannelZkCo::new_oblivious(e, r) } else { ChannelZkCo::new(e, r) }
+        };
+        let exec_chan = make_chan(ee, er).map_err(|e| SemVmError::Prove(format!("exec_chan zk: {e:?}")))?;
         let arena_chan = arena_ports
-            .map(|(e, r)| ChannelZkCo::new(e, r))
+            .map(|(e, r)| make_chan(e, r))
             .transpose()
             .map_err(|e| SemVmError::Prove(format!("arena_chan zk: {e:?}")))?;
         let hash_chan = hash_ports
-            .map(|(e, r)| ChannelZkCo::new(e, r))
+            .map(|(e, r)| make_chan(e, r))
             .transpose()
             .map_err(|e| SemVmError::Prove(format!("hash_chan zk: {e:?}")))?;
         let wiring = self.build_zk_wiring(&plan, &exec.statement, &shape)?;
@@ -3778,7 +3933,7 @@ impl SemVmProgram {
         }
         shapes.push(ZkCoProver::mask_degrees(&wz, layout));
 
-        let mut t = BinTranscript::new(PROTOCOL_ZK);
+        let mut t = BinTranscript::new(if oblivious { PROTOCOL_ZK_OBLIVIOUS } else { PROTOCOL_ZK });
         let stmt_bytes = self.statement_bytes(&exec.statement, &shape);
         let mut sp = ZkSpineProver::commit_with_profile(
             layout.clone(),
@@ -3850,7 +4005,39 @@ impl SemVmProgram {
         profile: BinZkProfile,
         proof: &SemVmZkProof,
     ) -> Result<(), SemVmError> {
+        self.verify_zk_inner(stmt, None, false, profile, proof)
+    }
+
+    /// Verify a control-flow-oblivious hiding zero-knowledge [`SemVmZkProof`] strictly enforcing
+    /// both `envelope` (public `CondSClk` shape) and `profile`.
+    pub fn verify_zk_oblivious(
+        &self,
+        stmt: &SemVmStatement,
+        envelope: &CondSClkEnvelope,
+        profile: BinZkProfile,
+        proof: &SemVmZkProof,
+    ) -> Result<(), SemVmError> {
+        let expected_shape = envelope.to_trace_shape(self)?;
+        self.verify_zk_inner(stmt, Some(&expected_shape), true, profile, proof)
+    }
+
+    fn verify_zk_inner(
+        &self,
+        stmt: &SemVmStatement,
+        expected_shape: Option<&SemTraceShape>,
+        oblivious: bool,
+        profile: BinZkProfile,
+        proof: &SemVmZkProof,
+    ) -> Result<(), SemVmError> {
         let shape = &proof.trace_shape;
+        if let Some(exp) = expected_shape {
+            if shape != exp {
+                return Err(SemVmError::Rejected {
+                    coprocessor: "envelope".into(),
+                    reason: "proof trace_shape does not match public CondSClkEnvelope".into(),
+                });
+            }
+        }
         self.validate_shape(shape, true)?;
         let plan = self.build_zk_systems_and_layout(shape)?;
         let layout = &plan.layout;
@@ -3904,13 +4091,16 @@ impl SemVmProgram {
             .map_err(|e| SemVmError::Layout(format!("intmul zk: {e:?}")))?;
 
         let ((ee, er), arena_ports, hash_ports) = self.build_channel_ports(layout, &plan.entry, shape)?;
-        let exec_chan = ChannelZkCo::new(ee, er).map_err(|e| SemVmError::Layout(format!("exec_chan zk: {e:?}")))?;
+        let make_chan = |e: Vec<ChannelPort>, r: Vec<ChannelPort>| {
+            if oblivious { ChannelZkCo::new_oblivious(e, r) } else { ChannelZkCo::new(e, r) }
+        };
+        let exec_chan = make_chan(ee, er).map_err(|e| SemVmError::Layout(format!("exec_chan zk: {e:?}")))?;
         let arena_chan = arena_ports
-            .map(|(e, r)| ChannelZkCo::new(e, r))
+            .map(|(e, r)| make_chan(e, r))
             .transpose()
             .map_err(|e| SemVmError::Layout(format!("arena_chan zk: {e:?}")))?;
         let hash_chan = hash_ports
-            .map(|(e, r)| ChannelZkCo::new(e, r))
+            .map(|(e, r)| make_chan(e, r))
             .transpose()
             .map_err(|e| SemVmError::Layout(format!("hash_chan zk: {e:?}")))?;
         let wiring = self.build_zk_wiring(&plan, stmt, shape)?;
@@ -3955,7 +4145,7 @@ impl SemVmProgram {
         }
         shapes.push(ZkCoProver::mask_degrees(&wz, layout));
 
-        let mut t = BinTranscript::new(PROTOCOL_ZK);
+        let mut t = BinTranscript::new(if oblivious { PROTOCOL_ZK_OBLIVIOUS } else { PROTOCOL_ZK });
         let stmt_bytes = self.statement_bytes(stmt, shape);
         let mut sv = ZkSpineVerifier::new_with_profile(
             layout.clone(),
