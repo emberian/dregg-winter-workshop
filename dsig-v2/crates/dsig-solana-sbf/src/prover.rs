@@ -1,0 +1,945 @@
+//! Host-side `SolanaKeccakSlab` prover (`std` feature): builds Lean `WPRG` + `ShoutRead`
+//! proofs over `GF(2^64) ⊂ GF(2^192)` and Keccak-256 (`sol_keccak256`-identical) with parallel
+//! `[HKKTW26]` PoW grinding and exact HVZK disjoint-coset BaseFold openings.
+
+extern crate std;
+
+use std::vec;
+use std::vec::Vec;
+
+use crate::field::{
+    CosetDomain, Ext3, GF2_64, bit_reverse, eq_at_index, eq_eval, fill_eq_table,
+    mle_u64_with_eq, xor_transform_ext3,
+};
+use crate::keccak::{Digest, HostKeccak256, host_keccak256};
+use crate::pcs::{
+    BaseFoldParams, MAX_QUERIES, STAGE0_SALT_BYTES, eval_phi, fold_pair, hash_inner_leaf_4,
+    hash_merkle_node, hash_stage0_leaf,
+};
+use crate::slab::*;
+use crate::transcript::KeccakTranscript;
+use crate::wprg::{LeanShiftOp, VkView, WprgView};
+
+/// Deterministic host PRNG (SplitMix64) for reproducible tests & blinding pads.
+#[derive(Clone, Debug)]
+pub struct HostRng(u64);
+
+impl HostRng {
+    pub fn from_seed(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    pub fn next_ext3(&mut self) -> Ext3 {
+        Ext3([self.next_u64(), self.next_u64(), self.next_u64()])
+    }
+
+    pub fn next_salt(&mut self) -> [u8; STAGE0_SALT_BYTES] {
+        let mut out = [0u8; STAGE0_SALT_BYTES];
+        out[0..8].copy_from_slice(&self.next_u64().to_le_bytes());
+        out[8..16].copy_from_slice(&self.next_u64().to_le_bytes());
+        out
+    }
+}
+
+/// Complete Merkle tree storing all levels bottom-up for Octopus-deduplicated opening emission.
+struct MerkleTree {
+    levels: Vec<Vec<Digest>>,
+}
+
+impl MerkleTree {
+    fn build(leaves: Vec<Digest>) -> Self {
+        assert!(leaves.len().is_power_of_two());
+        let mut levels = vec![leaves];
+        let mut lvl_idx = 0u8;
+        while levels.last().unwrap().len() > 1 {
+            let prev = levels.last().unwrap();
+            let mut next = Vec::with_capacity(prev.len() / 2);
+            for (p, pair) in prev.chunks_exact(2).enumerate() {
+                next.push(hash_merkle_node(&HostKeccak256, lvl_idx, p as u32, &pair[0], &pair[1]));
+            }
+            levels.push(next);
+            lvl_idx += 1;
+        }
+        Self { levels }
+    }
+
+    fn root(&self) -> Digest {
+        self.levels.last().unwrap()[0]
+    }
+
+    fn emit_octopus_siblings(&self, sorted_unique_indices: &[usize], out: &mut Vec<u8>) {
+        let height = self.levels.len() - 1;
+        let mut cur: Vec<usize> = sorted_unique_indices.to_vec();
+        for lvl in 0..height {
+            let nodes = &self.levels[lvl];
+            let mut next = Vec::with_capacity(cur.len());
+            let mut i = 0usize;
+            while i < cur.len() {
+                let idx = cur[i];
+                let parent = idx >> 1;
+                if (idx & 1) == 0 && i + 1 < cur.len() && cur[i + 1] == idx + 1 {
+                    next.push(parent);
+                    i += 2;
+                } else {
+                    let sib = idx ^ 1;
+                    out.extend_from_slice(&nodes[sib]);
+                    next.push(parent);
+                    i += 1;
+                }
+            }
+            cur = next;
+        }
+        debug_assert_eq!(cur, vec![0]);
+    }
+}
+
+/// In-place Möbius transform on `GF(2^64)` vector of power-of-two length.
+fn mobius_gf64(a: &mut [GF2_64]) {
+    let n = a.len();
+    debug_assert!(n.is_power_of_two());
+    let mut step = 1usize;
+    while step < n {
+        let chunk = step << 1;
+        let mut base = 0usize;
+        while base < n {
+            for i in 0..step {
+                let lo = a[base + i];
+                a[base + step + i] ^= lo;
+            }
+            base += chunk;
+        }
+        step = chunk;
+    }
+}
+
+/// Evaluate `2^m` LCH novel-basis `GF(2^64)` coefficients on disjoint coset `dom` at step 0.
+fn coset_fft_gf64(coeffs: &[GF2_64], d: usize, dom: &CosetDomain) -> Vec<GF2_64> {
+    let m = coeffs.len().trailing_zeros() as usize;
+    let n = 1usize << d;
+    let mut cur: Vec<GF2_64> = (0..n).map(|k| coeffs[bit_reverse(k >> (d - m), m)]).collect();
+    let mut next = vec![GF2_64::ZERO; n];
+    for s in (0..m).rev() {
+        let half_bits = d - s - 1;
+        let half = 1usize << half_bits;
+        let half_mask = half - 1;
+        let block = half << 1;
+        for p in 0..(n / 2) {
+            let group = p >> half_bits;
+            let j = p & half_mask;
+            let base = group * block;
+            let tw = dom.twiddle(s, p);
+            let o = cur[base + half + j];
+            let lo = cur[base + j] ^ (o * tw);
+            next[2 * p] = lo;
+            next[2 * p + 1] = lo ^ o;
+        }
+        core::mem::swap(&mut cur, &mut next);
+    }
+    cur
+}
+
+/// Evaluate `2^m` LCH novel-basis `Ext3` coefficients on disjoint coset `dom` at step 0.
+fn coset_fft_ext3(coeffs: &[Ext3], d: usize, dom: &CosetDomain) -> Vec<Ext3> {
+    let m = coeffs.len().trailing_zeros() as usize;
+    let n = 1usize << d;
+    let mut cur: Vec<Ext3> = (0..n).map(|k| coeffs[bit_reverse(k >> (d - m), m)]).collect();
+    let mut next = vec![Ext3::ZERO; n];
+    for s in (0..m).rev() {
+        let half_bits = d - s - 1;
+        let half = 1usize << half_bits;
+        let half_mask = half - 1;
+        let block = half << 1;
+        for p in 0..(n / 2) {
+            let group = p >> half_bits;
+            let j = p & half_mask;
+            let base = group * block;
+            let tw = dom.twiddle(s, p);
+            let o = cur[base + half + j];
+            let lo = cur[base + j] ^ o.mul_gf64(tw);
+            next[2 * p] = lo;
+            next[2 * p + 1] = lo ^ o;
+        }
+        core::mem::swap(&mut cur, &mut next);
+    }
+    cur
+}
+
+fn fold_ext3_vec(v: &[Ext3], r: Ext3) -> Vec<Ext3> {
+    v.chunks_exact(2).map(|p| p[0] ^ (r * (p[0] ^ p[1]))).collect()
+}
+
+fn quad_round_msg(a: &[Ext3], b: &[Ext3]) -> [Ext3; 2] {
+    let (mut c0, mut c2) = (Ext3::ZERO, Ext3::ZERO);
+    for (p, q) in a.chunks_exact(2).zip(b.chunks_exact(2)) {
+        c0 ^= p[0] * q[0];
+        c2 ^= (p[0] ^ p[1]) * (q[0] ^ q[1]);
+    }
+    [c0, c2]
+}
+
+/// Parallel multi-threaded `[HKKTW26]` Keccak-256 PoW grinder on host.
+fn grind_pow_host(t: &KeccakTranscript, pow_bits: u32) -> u64 {
+    if pow_bits == 0 {
+        return 0;
+    }
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(24);
+    let found = AtomicBool::new(false);
+    let winner = AtomicU64::new(0);
+    let state = t.state;
+    std::thread::scope(|s| {
+        for tid in 0..n_threads {
+            let found_ref = &found;
+            let winner_ref = &winner;
+            s.spawn(move || {
+                let mut frame = [0u8; 44];
+                frame[..32].copy_from_slice(&state);
+                frame[32..36].copy_from_slice(b"POW1");
+                let mut nonce = tid as u64;
+                let stride = n_threads as u64;
+                let mut iter = 0u32;
+                loop {
+                    if (iter & 0x3FFF) == 0 && found_ref.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    frame[36..44].copy_from_slice(&nonce.to_le_bytes());
+                    let d = host_keccak256(&frame);
+                    let lo = u64::from_le_bytes(d[0..8].try_into().unwrap());
+                    if lo.trailing_zeros() >= pow_bits {
+                        if !found_ref.swap(true, Ordering::SeqCst) {
+                            winner_ref.store(nonce, Ordering::SeqCst);
+                        }
+                        return;
+                    }
+                    nonce = nonce.wrapping_add(stride);
+                    iter = iter.wrapping_add(1);
+                }
+            });
+        }
+    });
+    winner.load(Ordering::SeqCst)
+}
+
+/// Check `GF(2)`-span of `{eq(rho_w, w)}_{w < 2^wv}` equals `Ext3` (`192` bits) for exact HVZK.
+fn eq_spans_gf192(rho_w: &[Ext3]) -> bool {
+    let n = 1usize << rho_w.len();
+    let mut eq = vec![Ext3::ZERO; n];
+    fill_eq_table(rho_w, &mut eq);
+    let mut basis: Vec<([u64; 3], usize)> = Vec::with_capacity(192);
+    for e in eq {
+        let mut x = e.0;
+        for &(b, p) in &basis {
+            if ((x[p / 64] >> (p % 64)) & 1) == 1 {
+                x[0] ^= b[0];
+                x[1] ^= b[1];
+                x[2] ^= b[2];
+            }
+        }
+        let mut piv = None;
+        for limb in 0..3 {
+            if x[limb] != 0 {
+                piv = Some(limb * 64 + x[limb].trailing_zeros() as usize);
+                break;
+            }
+        }
+        if let Some(p) = piv {
+            basis.push((x, p));
+            if basis.len() == 192 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Encode public I/O word constraints `[(word_idx, value)]` into canonical bytes and return `(bytes, digest)`.
+pub fn encode_public_io(pub_words: &[(u16, u64)]) -> (Vec<u8>, Digest) {
+    assert!(pub_words.len() <= 64);
+    let mut out = Vec::with_capacity(2 + 10 * pub_words.len());
+    out.extend_from_slice(&(pub_words.len() as u16).to_le_bytes());
+    for &(w, v) in pub_words {
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    let digest = host_keccak256(&out);
+    (out, digest)
+}
+
+/// Encode a `WprgVk` PDA payload (`[wprg_len: u32][wprg_bytes][shout_spec_bytes]`) and return `(payload, vk_digest)`.
+pub fn encode_vk_payload(
+    wprg_bytes: &[u8],
+    shout_pairs: &[(u16, u16)],
+    shout_table: &[u64],
+) -> (Vec<u8>, Digest) {
+    let mut out = Vec::with_capacity(4 + wprg_bytes.len() + 4 + 4 * shout_pairs.len() + 8 * shout_table.len());
+    out.extend_from_slice(&(wprg_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(wprg_bytes);
+    if shout_pairs.is_empty() {
+        assert!(shout_table.is_empty());
+        out.extend_from_slice(&[0u8; 4]);
+    } else {
+        assert!(shout_pairs.len().is_power_of_two() && shout_table.len().is_power_of_two());
+        let log_t = shout_table.len().trailing_zeros() as u8;
+        out.extend_from_slice(&(shout_pairs.len() as u16).to_le_bytes());
+        out.push(log_t);
+        out.push(0);
+        for &(aw, vw) in shout_pairs {
+            out.extend_from_slice(&aw.to_le_bytes());
+            out.extend_from_slice(&vw.to_le_bytes());
+        }
+        for &entry in shout_table {
+            out.extend_from_slice(&entry.to_le_bytes());
+        }
+    }
+    assert!(VkView::parse(&out).is_some(), "encoded VK payload must parse cleanly");
+    let digest = host_keccak256(&out);
+    (out, digest)
+}
+
+/// Output of the host prover: canonical binary proof + digests for Solana instructions.
+pub struct ProvedSlab {
+    pub proof_bytes: Vec<u8>,
+    pub vk_digest: Digest,
+    pub pub_io_digest: Digest,
+    pub security_tier: u8,
+}
+
+/// Prove a Lean `WPRG` + optional `ShoutRead` + `PublicIO` statement under `Everyday80`
+/// (`>= 81b` QROM / `>= 113b` classical), emitting the exact binary proof verified on-chain.
+pub fn prove_solana_slab(
+    vk_payload: &[u8],
+    witness: &[u64],
+    pub_words: &[(u16, u64)],
+    seed: u64,
+) -> ProvedSlab {
+    let vk = VkView::parse(vk_payload).expect("valid VK payload");
+    assert_eq!(witness.len(), vk.wprg.num_words);
+    assert!(vk.wprg.eval_check(witness), "witness must satisfy WPRG WordAndRows");
+    assert!(vk.shout.eval_check(witness), "witness must satisfy ShoutRead table lookups");
+    for &(w, v) in pub_words {
+        assert_eq!(witness[w as usize], v, "witness must satisfy PublicIO word {w}");
+    }
+
+    let vk_digest = host_keccak256(vk_payload);
+    let (pub_io_bytes, pub_io_digest) = encode_public_io(pub_words);
+    let wv = vk.wprg.word_vars();
+    let rv = vk.wprg.row_vars();
+    let params = BaseFoldParams::everyday80(wv).expect("supported word_vars");
+    let m = params.code_word_vars;
+    let d0 = params.d0();
+    let h = HostKeccak256;
+    let dom = CosetDomain::disjoint(d0, m);
+
+    let mut attempt = 0u64;
+    loop {
+        let mut rng = HostRng::from_seed(seed ^ attempt.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        attempt += 1;
+
+        let half_words = 1usize << wv;
+        let mut data_words = vec![0u64; half_words];
+        data_words[..witness.len()].copy_from_slice(witness);
+        let blind_words: Vec<u64> = (0..half_words).map(|_| rng.next_u64()).collect();
+
+        // Build `P_M[0..2^m]`: lower half `M` (`b = 0` then `b = 1`), upper subcube `P_r` uniform pads!
+        let mut p_m = vec![GF2_64::ZERO; 1usize << m];
+        for i in 0..half_words {
+            p_m[i] = GF2_64(data_words[i]);
+            p_m[half_words + i] = GF2_64(blind_words[i]);
+        }
+        let pad_start = (1usize << m) - (1usize << params.pad_vars);
+        for slot in &mut p_m[pad_start..] {
+            *slot = GF2_64(rng.next_u64());
+        }
+        let omega: Vec<Ext3> = (0..(1usize << m)).map(|_| rng.next_ext3()).collect();
+
+        // Encode `P_M` and `omega` on disjoint coset `X^d0 + U^(0)`.
+        let mut p_m_coeffs = p_m.clone();
+        mobius_gf64(&mut p_m_coeffs);
+        let code_m = coset_fft_gf64(&p_m_coeffs, d0, &dom);
+
+        let mut omega_coeffs = omega.clone();
+        xor_transform_ext3(&mut omega_coeffs);
+        let code_omega = coset_fft_ext3(&omega_coeffs, d0, &dom);
+
+        // Build Stage-0 Merkle tree (`fold_0 = 1`, 2 symbols per leaf + 16 B salt).
+        let n_leaves0 = params.stage0_leaves();
+        let salts0: Vec<[u8; STAGE0_SALT_BYTES]> = (0..n_leaves0).map(|_| rng.next_salt()).collect();
+        let leaves0: Vec<Digest> = (0..n_leaves0)
+            .map(|q| {
+                hash_stage0_leaf(
+                    &h,
+                    code_m[2 * q],
+                    code_m[2 * q + 1],
+                    code_omega[2 * q],
+                    code_omega[2 * q + 1],
+                    &salts0[q],
+                )
+            })
+            .collect();
+        let tree0 = MerkleTree::build(leaves0);
+        let root0 = tree0.root();
+
+        // Start assembling proof bytes.
+        let mut proof = Vec::with_capacity(96_000);
+        proof.extend_from_slice(PROOF_MAGIC);
+        proof.push(PROOF_VERSION);
+        proof.push(params.security_tier);
+        proof.push(wv as u8);
+        proof.push(rv as u8);
+        proof.extend_from_slice(&(pub_words.len() as u16).to_le_bytes());
+        proof.extend_from_slice(&0u16.to_le_bytes());
+        proof.extend_from_slice(&root0);
+        proof.extend_from_slice(&pub_io_bytes);
+
+        let mut t = KeccakTranscript::new(&h, b"solana-keccak-slab");
+        t.absorb_digest(&h, TAG_VK, &vk_digest);
+        t.absorb_digest(&h, TAG_PUB_IO, &pub_io_digest);
+        t.absorb(&h, TAG_PARAMS, &params.descriptor());
+        t.absorb_digest(&h, TAG_ROOT0, &root0);
+
+        // 1. WPRG Outer Zerocheck (`6 + rv + 1` degree-3 rounds).
+        let mut tau_j = [Ext3::ZERO; 6];
+        let mut tau_i = vec![Ext3::ZERO; rv];
+        t.fill_challenges(&h, &mut tau_j);
+        t.fill_challenges(&h, &mut tau_i);
+
+        let mut eq_tau_j = [Ext3::ZERO; 64];
+        fill_eq_table(&tau_j, &mut eq_tau_j);
+        let mut eq_tau_i = vec![Ext3::ZERO; 1usize << rv];
+        fill_eq_table(&tau_i, &mut eq_tau_i);
+
+        let outer_vars = 6 + rv + 1;
+        let outer_size = 1usize << outer_vars;
+        let rows_half = 1usize << rv;
+        let sub = vk.wprg.sub_word_vars();
+        let mv = vk.wprg.blind_row_vars();
+        let quad_stride = 1usize << sub;
+
+        let mut e_tbl = vec![Ext3::ZERO; outer_size];
+        let mut a_tbl = vec![Ext3::ZERO; outer_size];
+        let mut b_tbl = vec![Ext3::ZERO; outer_size];
+        let mut c_tbl = vec![Ext3::ZERO; outer_size];
+
+        for i in 0..vk.wprg.num_and_rows {
+            let [va, vb, vc] = vk.wprg.eval_row(i, &data_words);
+            let base = i << 6;
+            let eti = eq_tau_i[i];
+            for j in 0..64 {
+                e_tbl[base | j] = eti * eq_tau_j[j];
+                a_tbl[base | j] = Ext3::from_bit(((va >> j) & 1) == 1);
+                b_tbl[base | j] = Ext3::from_bit(((vb >> j) & 1) == 1);
+                c_tbl[base | j] = Ext3::from_bit(((vc >> j) & 1) == 1);
+            }
+        }
+        let rb1_base = rows_half << 6;
+        for i in 0..(1usize << mv) {
+            let base = rb1_base | (i << 6);
+            let ba = blind_words[i];
+            let bb = blind_words[quad_stride + i];
+            let bc = blind_words[2 * quad_stride + i];
+            for j in 0..64 {
+                a_tbl[base | j] = Ext3::from_bit(((ba >> j) & 1) == 1);
+                b_tbl[base | j] = Ext3::from_bit(((bb >> j) & 1) == 1);
+                c_tbl[base | j] = Ext3::from_bit(((bc >> j) & 1) == 1);
+            }
+        }
+
+        let mut r_outer = Vec::with_capacity(outer_vars);
+        for _ in 0..outer_vars {
+            let half = e_tbl.len() / 2;
+            let (mut g0, mut g2, mut g3) = (Ext3::ZERO, Ext3::ZERO, Ext3::ZERO);
+            for k in 0..half {
+                let (e0, e1) = (e_tbl[2 * k], e_tbl[2 * k + 1]);
+                let (a0, a1) = (a_tbl[2 * k], a_tbl[2 * k + 1]);
+                let (b0, b1) = (b_tbl[2 * k], b_tbl[2 * k + 1]);
+                let (c0, c1) = (c_tbl[2 * k], c_tbl[2 * k + 1]);
+                g0 ^= e0 * ((a0 * b0) ^ c0);
+                let (de, da, db, dc) = (e0 ^ e1, a0 ^ a1, b0 ^ b1, c0 ^ c1);
+                let ex = e0 ^ de.mul_x();
+                let ax = a0 ^ da.mul_x();
+                let bx = b0 ^ db.mul_x();
+                let cx = c0 ^ dc.mul_x();
+                g2 ^= ex * ((ax * bx) ^ cx);
+                let ex1 = ex ^ de;
+                let ax1 = ax ^ da;
+                let bx1 = bx ^ db;
+                let cx1 = cx ^ dc;
+                g3 ^= ex1 * ((ax1 * bx1) ^ cx1);
+            }
+            proof.extend_from_slice(&g0.to_bytes());
+            proof.extend_from_slice(&g2.to_bytes());
+            proof.extend_from_slice(&g3.to_bytes());
+            t.absorb_ext3(&h, TAG_OUTER_RD, &[g0, g2, g3]);
+            let r = t.challenge_ext3(&h);
+            r_outer.push(r);
+            e_tbl = fold_ext3_vec(&e_tbl, r);
+            a_tbl = fold_ext3_vec(&a_tbl, r);
+            b_tbl = fold_ext3_vec(&b_tbl, r);
+            c_tbl = fold_ext3_vec(&c_tbl, r);
+        }
+        let finals = [a_tbl[0], b_tbl[0], c_tbl[0]];
+        for f in finals {
+            proof.extend_from_slice(&f.to_bytes());
+        }
+        t.absorb_ext3(&h, TAG_OUTER_FIN, &finals);
+        let gamma_word = t.challenge_ext3(&h);
+
+        let r_j = &r_outer[0..6];
+        let r_i = &r_outer[6..6 + rv];
+        let r_rb = r_outer[6 + rv];
+        if r_rb.is_zero() || r_rb == Ext3::ONE {
+            continue;
+        }
+        let scale_data = Ext3::ONE ^ r_rb;
+
+        // 2. Optional ShoutRead sub-protocol.
+        let mut tau_k_shout = Vec::new();
+        let mut tau_j_shout = [Ext3::ZERO; 6];
+        let mut r_gkr_b = Vec::new();
+        let mut r_gkr_k = Vec::new();
+        if vk.shout.enabled() {
+            let rvars = vk.shout.read_vars();
+            let log_t = vk.shout.log_table;
+            let depth = vk.shout.gkr_depth();
+            tau_k_shout = vec![Ext3::ZERO; rvars];
+            t.fill_challenges(&h, &mut tau_k_shout);
+            t.fill_challenges(&h, &mut tau_j_shout);
+
+            let mut eq_tk = vec![Ext3::ZERO; 1usize << rvars];
+            fill_eq_table(&tau_k_shout, &mut eq_tk);
+            let mut eq_tj = [Ext3::ZERO; 64];
+            fill_eq_table(&tau_j_shout, &mut eq_tj);
+
+            let mut v_read = Ext3::ZERO;
+            let mut e_vec = vec![Ext3::ZERO; 1usize << log_t];
+            for k in 0..vk.shout.num_reads {
+                let (aw, vw) = vk.shout.read_pair(k);
+                v_read ^= eq_tk[k] * mle_u64_with_eq(data_words[vw], &eq_tj);
+                e_vec[data_words[aw] as usize] ^= eq_tk[k];
+            }
+            proof.extend_from_slice(&v_read.to_bytes());
+            t.absorb_ext3(&h, TAG_SHOUT_VREAD, &[v_read]);
+
+            let mut t_vec: Vec<Ext3> = (0..(1usize << log_t))
+                .map(|ti| mle_u64_with_eq(vk.shout.table_entry(ti), &eq_tj))
+                .collect();
+            let mut r_t = Vec::with_capacity(log_t);
+            for _ in 0..log_t {
+                let [c0, c2] = quad_round_msg(&t_vec, &e_vec);
+                proof.extend_from_slice(&c0.to_bytes());
+                proof.extend_from_slice(&c2.to_bytes());
+                t.absorb_ext3(&h, TAG_SHOUT_T_RD, &[c0, c2]);
+                let r = t.challenge_ext3(&h);
+                r_t.push(r);
+                t_vec = fold_ext3_vec(&t_vec, r);
+                e_vec = fold_ext3_vec(&e_vec, r);
+            }
+            let ek_val = e_vec[0];
+            proof.extend_from_slice(&ek_val.to_bytes());
+            t.absorb_ext3(&h, TAG_SHOUT_EK, &[ek_val]);
+
+            // Build binary GKR product tree layers bottom-up (`L[depth]` = leaves, `L[0]` = outputs).
+            let mut layers: Vec<Vec<Ext3>> = vec![Vec::new(); depth + 1];
+            let mut leaves = vec![Ext3::ZERO; vk.shout.num_reads * log_t];
+            for k in 0..vk.shout.num_reads {
+                let (aw, _) = vk.shout.read_pair(k);
+                let addr = data_words[aw];
+                for b in 0..log_t {
+                    let bit = ((addr >> b) & 1) == 1;
+                    leaves[(k << depth) | b] = (Ext3::ONE ^ r_t[b]) ^ Ext3::from_bit(bit);
+                }
+            }
+            layers[depth] = leaves;
+            for d in (0..depth).rev() {
+                let child = &layers[d + 1];
+                layers[d] = child.chunks_exact(2).map(|p| p[0] * p[1]).collect();
+            }
+
+            let mut cur_z = tau_k_shout.clone();
+            for layer in 0..depth {
+                let child = &layers[layer + 1];
+                let mut left_v: Vec<Ext3> = child.chunks_exact(2).map(|p| p[0]).collect();
+                let mut right_v: Vec<Ext3> = child.chunks_exact(2).map(|p| p[1]).collect();
+                let mut eq_z = vec![Ext3::ZERO; 1usize << cur_z.len()];
+                fill_eq_table(&cur_z, &mut eq_z);
+
+                let mut r_layer = Vec::with_capacity(cur_z.len());
+                for _ in 0..cur_z.len() {
+                    let half = eq_z.len() / 2;
+                    let (mut g0, mut g2, mut g3) = (Ext3::ZERO, Ext3::ZERO, Ext3::ZERO);
+                    for k in 0..half {
+                        let (e0, e1) = (eq_z[2 * k], eq_z[2 * k + 1]);
+                        let (l0, l1) = (left_v[2 * k], left_v[2 * k + 1]);
+                        let (r0, r1) = (right_v[2 * k], right_v[2 * k + 1]);
+                        g0 ^= e0 * l0 * r0;
+                        let (de, dl, dr) = (e0 ^ e1, l0 ^ l1, r0 ^ r1);
+                        let ex = e0 ^ de.mul_x();
+                        let lx = l0 ^ dl.mul_x();
+                        let rx = r0 ^ dr.mul_x();
+                        g2 ^= ex * lx * rx;
+                        g3 ^= (ex ^ de) * (lx ^ dl) * (rx ^ dr);
+                    }
+                    proof.extend_from_slice(&g0.to_bytes());
+                    proof.extend_from_slice(&g2.to_bytes());
+                    proof.extend_from_slice(&g3.to_bytes());
+                    t.absorb_ext3(&h, TAG_SHOUT_GKR_RD, &[g0, g2, g3]);
+                    let r = t.challenge_ext3(&h);
+                    r_layer.push(r);
+                    eq_z = fold_ext3_vec(&eq_z, r);
+                    left_v = fold_ext3_vec(&left_v, r);
+                    right_v = fold_ext3_vec(&right_v, r);
+                }
+                let (lv, rv_elem) = (left_v[0], right_v[0]);
+                proof.extend_from_slice(&lv.to_bytes());
+                proof.extend_from_slice(&rv_elem.to_bytes());
+                t.absorb_ext3(&h, TAG_SHOUT_GKR_LR, &[lv, rv_elem]);
+                let chal = t.challenge_ext3(&h);
+                let mut next_z = Vec::with_capacity(r_layer.len() + 1);
+                next_z.push(chal);
+                next_z.extend_from_slice(&r_layer);
+                cur_z = next_z;
+            }
+            r_gkr_b = cur_z[..depth].to_vec();
+            r_gkr_k = cur_z[depth..].to_vec();
+        }
+
+        // 3. Public I/O challenges.
+        let mut tau_j_pub = [Ext3::ZERO; 6];
+        t.fill_challenges(&h, &mut tau_j_pub);
+        let eta_pub = t.challenge_ext3(&h);
+
+        // 4. Unified Inner Sumcheck (`6 + wv + 1` degree-2 rounds on `M`).
+        let beta_sv = t.challenge_ext3(&h);
+        let beta_sa = t.challenge_ext3(&h);
+        let beta_shi = t.challenge_ext3(&h);
+        let beta_pub = t.challenge_ext3(&h);
+
+        let inner_vars = 6 + wv + 1;
+        let inner_size = 1usize << inner_vars;
+        let b1_off = half_words << 6;
+        let mut w_tbl = vec![Ext3::ZERO; inner_size];
+
+        let mut eq_r_j = [Ext3::ZERO; 64];
+        fill_eq_table(r_j, &mut eq_r_j);
+        let mut eq_r_i = vec![Ext3::ZERO; 1usize << rv];
+        fill_eq_table(r_i, &mut eq_r_i);
+        let g2 = gamma_word * gamma_word;
+
+        // Data half (`b = 0`): WPRG transpose weights.
+        for i in 0..vk.wprg.num_and_rows {
+            let ei = scale_data * eq_r_i[i];
+            let coeffs = [ei, ei * gamma_word, ei * g2];
+            for (side, &coeff) in coeffs.iter().enumerate() {
+                let (lo, hi) = vk.wprg.row_term_range(i, side);
+                for idx in lo..hi {
+                    let (w, op) = vk.wprg.term(idx);
+                    let base = w << 6;
+                    for dst_bit in 0..64 {
+                        if let Some(src_bit) = op.src_bit(dst_bit) {
+                            w_tbl[base | src_bit] ^= coeff * eq_r_j[dst_bit];
+                        }
+                    }
+                }
+            }
+        }
+
+        // Blinding half (`b = 1`): WPRG blinding quadrants 0, 1, 2.
+        let mut eq_r_i_lo = vec![Ext3::ZERO; 1usize << mv];
+        fill_eq_table(&r_i[..mv], &mut eq_r_i_lo);
+        let pad_tail = r_i[mv..rv].iter().fold(Ext3::ONE, |acc, &x| acc * (Ext3::ONE ^ x));
+        let scale_blind = r_rb * pad_tail;
+        for i in 0..(1usize << mv) {
+            let si = scale_blind * eq_r_i_lo[i];
+            let base_a = b1_off | (i << 6);
+            let base_b = b1_off | ((quad_stride + i) << 6);
+            let base_c = b1_off | ((2 * quad_stride + i) << 6);
+            for j in 0..64 {
+                let wij = si * eq_r_j[j];
+                w_tbl[base_a | j] ^= wij;
+                w_tbl[base_b | j] ^= gamma_word * wij;
+                w_tbl[base_c | j] ^= g2 * wij;
+            }
+        }
+
+        // Data half (`b = 0`): ShoutRead weights.
+        if vk.shout.enabled() {
+            let log_t = vk.shout.log_table;
+            let mut eq_js = [Ext3::ZERO; 64];
+            fill_eq_table(&tau_j_shout, &mut eq_js);
+            for k in 0..vk.shout.num_reads {
+                let (aw, vw) = vk.shout.read_pair(k);
+                let ek_tau = eq_at_index(&tau_k_shout, k);
+                let ek_gkr = eq_at_index(&r_gkr_k, k);
+                for j in 0..64 {
+                    w_tbl[(vw << 6) | j] ^= beta_sv * ek_tau * eq_js[j];
+                }
+                for b in 0..log_t {
+                    w_tbl[(aw << 6) | b] ^= beta_sa * ek_gkr * eq_at_index(&r_gkr_b, b);
+                }
+                for j in log_t..64 {
+                    w_tbl[(aw << 6) | j] ^= beta_shi * ek_tau * eq_js[j];
+                }
+            }
+        }
+
+        // Data half (`b = 0`): Public I/O weights.
+        let mut eq_jp = [Ext3::ZERO; 64];
+        fill_eq_table(&tau_j_pub, &mut eq_jp);
+        let mut eta_pow = Ext3::ONE;
+        for &(w_idx, _) in pub_words {
+            let base = (w_idx as usize) << 6;
+            let sc = beta_pub * eta_pow;
+            for j in 0..64 {
+                w_tbl[base | j] ^= sc * eq_jp[j];
+            }
+            eta_pow *= eta_pub;
+        }
+
+        let mut m_tbl = Vec::with_capacity(inner_size);
+        for &word in data_words.iter().chain(&blind_words) {
+            for j in 0..64 {
+                m_tbl.push(Ext3::from_bit(((word >> j) & 1) == 1));
+            }
+        }
+
+        let mut rho = Vec::with_capacity(inner_vars);
+        for _ in 0..inner_vars {
+            let [c0, c2] = quad_round_msg(&w_tbl, &m_tbl);
+            proof.extend_from_slice(&c0.to_bytes());
+            proof.extend_from_slice(&c2.to_bytes());
+            t.absorb_ext3(&h, TAG_INNER_RD, &[c0, c2]);
+            let r = t.challenge_ext3(&h);
+            rho.push(r);
+            w_tbl = fold_ext3_vec(&w_tbl, r);
+            m_tbl = fold_ext3_vec(&m_tbl, r);
+        }
+        let seg_val = m_tbl[0];
+        proof.extend_from_slice(&seg_val.to_bytes());
+        t.absorb_ext3(&h, TAG_SEG_VAL, &[seg_val]);
+
+        let rho_w = &rho[6..6 + wv];
+        let rho_b = rho[6 + wv];
+        if rho_b.is_zero() || rho_b == Ext3::ONE || !eq_spans_gf192(rho_w) {
+            continue;
+        }
+
+        // 5. Galois–Vandermonde Ring-Switching (`s[0..64]` hidden unconditionally by full-rank `b = 1` blinding!).
+        let z_hi = &rho[6..6 + wv + 1];
+        let mut eq_zhi = vec![Ext3::ZERO; 1usize << (wv + 1)];
+        fill_eq_table(z_hi, &mut eq_zhi);
+        let mut s_vec = [Ext3::ZERO; 64];
+        for (y, &word) in data_words.iter().chain(&blind_words).enumerate() {
+            let ey = eq_zhi[y];
+            let mut bits = word;
+            while bits != 0 {
+                let u = bits.trailing_zeros() as usize;
+                s_vec[u] ^= ey;
+                bits &= bits - 1;
+            }
+        }
+        let s_start = proof.len();
+        for su in s_vec {
+            proof.extend_from_slice(&su.to_bytes());
+        }
+        t.absorb(&h, TAG_RS_S, &proof[s_start..]);
+        let alpha_rs = t.challenge_nonzero_ext3(&h);
+
+        // 6. Interleaved mask fold + Lockstep BaseFold sumcheck & Merkle commitments.
+        let mut w_rs = vec![Ext3::ZERO; 1usize << m];
+        for y in 0..(1usize << (wv + 1)) {
+            w_rs[y] = eval_phi(alpha_rs, eq_zhi[y]);
+        }
+        let mut mask_claim = Ext3::ZERO;
+        for (om, wr) in omega.iter().zip(&w_rs) {
+            mask_claim ^= *om * *wr;
+        }
+        proof.extend_from_slice(&mask_claim.to_bytes());
+        t.absorb_ext3(&h, TAG_BF_MASK, &[mask_claim]);
+        let gamma_bf = t.challenge_nonzero_ext3(&h);
+
+        let mut p_gamma: Vec<Ext3> = p_m
+            .iter()
+            .zip(&omega)
+            .map(|(&pm, &om)| Ext3::from_gf64(pm) ^ (gamma_bf * om))
+            .collect();
+        let mut code_cur: Vec<Ext3> = code_m
+            .iter()
+            .zip(&code_omega)
+            .map(|(&cm, &co)| Ext3::from_gf64(cm) ^ (gamma_bf * co))
+            .collect();
+
+        let total_folds = params.total_folds();
+        let mut inner_trees: Vec<(Vec<Ext3>, MerkleTree)> = Vec::new();
+        let mut tree_idx = 0usize;
+        let mut next_commit_step = params.fold_schedule[0];
+
+        for step in 0..total_folds {
+            let [c0, c2] = quad_round_msg(&p_gamma, &w_rs);
+            proof.extend_from_slice(&c0.to_bytes());
+            proof.extend_from_slice(&c2.to_bytes());
+            t.absorb_ext3(&h, TAG_BF_RD, &[c0, c2]);
+            let r = t.challenge_ext3(&h);
+
+            p_gamma = fold_ext3_vec(&p_gamma, r);
+            w_rs = fold_ext3_vec(&w_rs, r);
+            code_cur = (0..code_cur.len() / 2)
+                .map(|j| fold_pair(code_cur[2 * j], code_cur[2 * j + 1], dom.twiddle(step, j), r))
+                .collect();
+
+            if step + 1 == next_commit_step && tree_idx + 1 < params.num_trees {
+                tree_idx += 1;
+                let leaves: Vec<Digest> = code_cur
+                    .chunks_exact(4)
+                    .map(|ch| hash_inner_leaf_4(&h, &[ch[0], ch[1], ch[2], ch[3]]))
+                    .collect();
+                let tree = MerkleTree::build(leaves);
+                let root_t = tree.root();
+                proof.extend_from_slice(&root_t);
+                t.absorb_digest(&h, TAG_BF_ROOT, &root_t);
+                inner_trees.push((code_cur.clone(), tree));
+                next_commit_step += params.fold_schedule[tree_idx];
+            }
+        }
+
+        let mut final_coeffs = p_gamma;
+        xor_transform_ext3(&mut final_coeffs);
+        let fc_start = proof.len();
+        for &c in &final_coeffs {
+            proof.extend_from_slice(&c.to_bytes());
+        }
+        t.absorb(&h, TAG_BF_FINAL, &proof[fc_start..]);
+
+        // 7. PoW grinding + sorted deduplicated Stage-0 & inner Octopus openings.
+        let pow_nonce = grind_pow_host(&t, params.pow_bits);
+        proof.extend_from_slice(&pow_nonce.to_le_bytes());
+        assert!(t.verify_pow(&h, params.pow_bits, pow_nonce));
+
+        let mut q_buf = [0u16; MAX_QUERIES];
+        let unique_q = t.sample_sorted_unique_queries(&h, params.stage0_leaves(), params.queries, &mut q_buf);
+        let mut active: Vec<usize> = q_buf[..unique_q].iter().map(|&q| q as usize).collect();
+
+        // Emit Stage-0 fibers (`80 B` each) + Stage-0 Octopus siblings.
+        for &q in &active {
+            proof.extend_from_slice(&code_m[2 * q].to_bytes());
+            proof.extend_from_slice(&code_m[2 * q + 1].to_bytes());
+            proof.extend_from_slice(&code_omega[2 * q].to_bytes());
+            proof.extend_from_slice(&code_omega[2 * q + 1].to_bytes());
+            proof.extend_from_slice(&salts0[q]);
+        }
+        tree0.emit_octopus_siblings(&active, &mut proof);
+
+        // Emit each inner tree's missing fiber slots (eliding already-folded parent slots!) + Octopus siblings.
+        for (stage_code, stage_tree) in &inner_trees {
+            let mut next_active = Vec::with_capacity(active.len());
+            let mut pos = 0usize;
+            while pos < active.len() {
+                let fib = active[pos] >> 2;
+                let mut present = [false; 4];
+                while pos < active.len() && (active[pos] >> 2) == fib {
+                    present[active[pos] & 3] = true;
+                    pos += 1;
+                }
+                for slot in 0..4 {
+                    if !present[slot] {
+                        proof.extend_from_slice(&stage_code[4 * fib + slot].to_bytes());
+                    }
+                }
+                next_active.push(fib);
+            }
+            stage_tree.emit_octopus_siblings(&next_active, &mut proof);
+            active = next_active;
+        }
+
+        let _ = eq_eval;
+        return ProvedSlab {
+            proof_bytes: proof,
+            vk_digest,
+            pub_io_digest,
+            security_tier: params.security_tier,
+        };
+    }
+}
+
+/// Host builder for a canonical 36-byte Lean `WPRG` v1 binary circuit (exact mirror of
+/// `PanZk.Zkvm.WordCompile.encodeWordCircuitWprg`).
+pub struct LeanWprgBuilder {
+    pub num_words: usize,
+    pub input_words: usize,
+    pub output_offset: usize,
+    pub output_words: usize,
+    rows: Vec<([u64; 3], [Vec<(usize, LeanShiftOp)>; 3])>,
+}
+
+impl LeanWprgBuilder {
+    pub fn new(input_words: usize) -> Self {
+        Self { num_words: input_words, input_words, output_offset: 0, output_words: 0, rows: Vec::new() }
+    }
+
+    pub fn alloc_word(&mut self) -> usize {
+        let id = self.num_words;
+        self.num_words += 1;
+        id
+    }
+
+    pub fn push_row(
+        &mut self,
+        ca: u64,
+        ta: Vec<(usize, LeanShiftOp)>,
+        cb: u64,
+        tb: Vec<(usize, LeanShiftOp)>,
+        cc: u64,
+        tc: Vec<(usize, LeanShiftOp)>,
+    ) {
+        self.rows.push(([ca, cb, cc], [ta, tb, tc]));
+    }
+
+    /// Encode into exact 36-byte-header Lean `WPRG` v1 format.
+    pub fn encode(&self) -> Vec<u8> {
+        let num_and_rows = self.rows.len();
+        let num_lins = 3 * num_and_rows;
+        let total_terms: usize = self.rows.iter().map(|(_, t)| t[0].len() + t[1].len() + t[2].len()).sum();
+        let mut out = Vec::with_capacity(36 + 8 * num_lins + 4 * (num_lins + 1) + 6 * total_terms);
+        out.extend_from_slice(b"WPRG");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(self.num_words as u32).to_le_bytes());
+        out.extend_from_slice(&(self.input_words as u32).to_le_bytes());
+        out.extend_from_slice(&(self.output_offset as u32).to_le_bytes());
+        out.extend_from_slice(&(self.output_words as u32).to_le_bytes());
+        out.extend_from_slice(&(num_and_rows as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(total_terms as u32).to_le_bytes());
+        for (c, _) in &self.rows {
+            for &cv in c {
+                out.extend_from_slice(&cv.to_le_bytes());
+            }
+        }
+        let mut off = 0u32;
+        out.extend_from_slice(&off.to_le_bytes());
+        for (_, t) in &self.rows {
+            for side in t {
+                off += side.len() as u32;
+                out.extend_from_slice(&off.to_le_bytes());
+            }
+        }
+        for (_, t) in &self.rows {
+            for side in t {
+                for &(w, op) in side {
+                    let (tag, arg) = op.encode();
+                    out.extend_from_slice(&(w as u32).to_le_bytes());
+                    out.push(tag);
+                    out.push(arg);
+                }
+            }
+        }
+        assert!(WprgView::parse(&out).is_some());
+        out
+    }
+}

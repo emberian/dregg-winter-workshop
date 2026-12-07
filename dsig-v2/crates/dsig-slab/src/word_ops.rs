@@ -74,6 +74,7 @@ const MIN_ROW_VARS: usize = 4;
 const WPRG_MAGIC: &[u8; 4] = b"WPRG";
 const WPRG_VERSION: u32 = 1;
 const WPRG_HEADER_BYTES: usize = 20;
+const LEAN_WPRG_HEADER_BYTES: usize = 36;
 
 /// Bit-level shift or rotation applied to a 64-bit word (or parallel 32-bit half-words).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -141,6 +142,40 @@ impl ShiftOp {
                 rotr: arg,
                 sll1: (hi & 4) != 0,
             }),
+            _ => None,
+        }
+    }
+
+    /// Encode this shift operation into the 2-byte `(tag, arg)` format emitted by Lean
+    /// `PanZk.Zkvm.WordCompile.ShiftOp.encodeTag`. Returns `None` for `LaneRot32`.
+    #[inline]
+    pub const fn encode_lean_tag(self) -> Option<(u8, u8)> {
+        match self {
+            ShiftOp::Id => Some((0, 0)),
+            ShiftOp::Sll(s) => Some((1, s)),
+            ShiftOp::Srl(s) => Some((2, s)),
+            ShiftOp::Sar(s) => Some((3, s)),
+            ShiftOp::Rotr32(s) => Some((4, s)),
+            ShiftOp::Rotr64(s) => Some((5, s)),
+            ShiftOp::Sll32(s) => Some((6, s)),
+            ShiftOp::Srl32(s) => Some((7, s)),
+            ShiftOp::LaneRot32 { .. } => None,
+        }
+    }
+
+    /// Decode a 2-byte `(tag, arg)` shift operation matching Lean
+    /// `PanZk.Zkvm.WordCompile.ShiftOp.decodeTag` (rejecting nonzero `arg` for `Id` and tags >= 8).
+    #[inline]
+    pub const fn decode_lean_tag(tag: u8, arg: u8) -> Option<Self> {
+        match tag {
+            0 => if arg == 0 { Some(ShiftOp::Id) } else { None },
+            1 => Some(ShiftOp::Sll(arg)),
+            2 => Some(ShiftOp::Srl(arg)),
+            3 => Some(ShiftOp::Sar(arg)),
+            4 => Some(ShiftOp::Rotr32(arg)),
+            5 => Some(ShiftOp::Rotr64(arg)),
+            6 => Some(ShiftOp::Sll32(arg)),
+            7 => Some(ShiftOp::Srl32(arg)),
             _ => None,
         }
     }
@@ -609,9 +644,31 @@ impl WordSystem {
         out
     }
 
-    /// Decode a canonical `b"WPRG"` v1 binary program with strict length, offset, and term checks
-    /// performed before allocating large buffers.
+    /// Decode a canonical `b"WPRG"` v1 binary program, auto-detecting both the 20-byte CSR layout
+    /// emitted by [`Self::to_bytes`] and the 36-byte Lean `PanZk.Zkvm.WordCompile` layout emitted
+    /// by `encodeWordCircuitWprg` (when `numMulRows == 0`; circuits with explicit `IntMul64Row`s
+    /// must be loaded via [`WordCircuitBundle::from_lean_wprg_bytes`] so multiplication constraints
+    /// are never dropped).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, WordOpsError> {
+        if let Ok(sys) = Self::from_csr_wprg_bytes(bytes) {
+            return Ok(sys);
+        }
+        Self::from_lean_wprg_bytes(bytes)
+    }
+
+    /// Decode a Lean-emitted 36-byte-header `b"WPRG"` v1 program containing only `WordAndRow`s
+    /// (`numMulRows == 0`). Returns [`WordOpsError::Codec`] if `numMulRows > 0`.
+    pub fn from_lean_wprg_bytes(bytes: &[u8]) -> Result<Self, WordOpsError> {
+        let bundle = WordCircuitBundle::from_lean_wprg_bytes(bytes)?;
+        if !bundle.mul_rows.is_empty() {
+            return Err(WordOpsError::Codec);
+        }
+        Ok(bundle.and_system)
+    }
+
+    /// Decode the 20-byte-header CSR `b"WPRG"` v1 binary program emitted by [`Self::to_bytes`]
+    /// with strict length, offset, and term checks performed before allocating large buffers.
+    pub fn from_csr_wprg_bytes(bytes: &[u8]) -> Result<Self, WordOpsError> {
         if bytes.len() < WPRG_HEADER_BYTES || &bytes[0..4] != WPRG_MAGIC {
             return Err(WordOpsError::Codec);
         }
@@ -1024,6 +1081,414 @@ impl WordSystem {
         let mut out = [0u8; 32];
         dsig_field::keccak::turboshake256(&buf, dsig_field::keccak::DOMAIN_GATE_TABLE, &mut out);
         out
+    }
+}
+
+/// One 64×64 → 128-bit unsigned integer multiplication constraint matching Lean
+/// `PanZk.Zkvm.WordCompile.IntMul64Row`:
+/// `lhs(w) * rhs(w) == lo(w) + 2^64 * hi(w)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IntMul64Row {
+    pub lhs: WordLin,
+    pub rhs: WordLin,
+    pub lo: WordLin,
+    pub hi: WordLin,
+}
+
+impl IntMul64Row {
+    /// Evaluate `(lhs, rhs, lo, hi)` on a witness slice of 64-bit words.
+    pub fn eval(&self, words: &[u64]) -> (u64, u64, u64, u64) {
+        (self.lhs.eval(words), self.rhs.eval(words), self.lo.eval(words), self.hi.eval(words))
+    }
+
+    /// Check `lhs(w) * rhs(w) == lo(w) + 2^64 * hi(w)` over the unsigned integers.
+    pub fn holds(&self, words: &[u64]) -> bool {
+        let (lhs, rhs, lo, hi) = self.eval(words);
+        (lhs as u128).wrapping_mul(rhs as u128) == (lo as u128) | ((hi as u128) << 64)
+    }
+
+    /// Build the corresponding [`crate::intmul::IntMulInstance`] preserving the exact witness
+    /// `(lhs, rhs, lo, hi)` values (so forged `lo`/`hi` are faithfully exposed to `IntMulCo`/`IntMulZkCo`).
+    pub fn to_intmul_instance(&self, words: &[u64]) -> crate::intmul::IntMulInstance {
+        let (lhs, rhs, lo, hi) = self.eval(words);
+        let prod = (lo as u128) | ((hi as u128) << 64);
+        crate::intmul::IntMulInstance::from_u64_parts(lhs, rhs, prod)
+    }
+}
+
+/// Full Lean-emitted `WPRG` v1 word circuit matching `PanZk.Zkvm.WordCompile.WordCircuit`.
+///
+/// Decodes and encodes the exact 36-byte header, constants-then-offsets CSR layout, 6-byte
+/// `(u32 wordIdx, u8 opTag, u8 shiftArg)` terms, and both `WordAndRow`s (`and_system`) and
+/// explicit 64×64 → 128 `IntMul64Row`s (`mul_rows`) bit-for-bit identically to
+/// `PanZk.Zkvm.WordCompile.encodeWordCircuitWprg` / `decodeWordCircuitWprg`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WordCircuitBundle {
+    pub input_words: usize,
+    pub output_offset: usize,
+    pub output_words: usize,
+    pub and_system: WordSystem,
+    pub mul_rows: Vec<IntMul64Row>,
+}
+
+/// Lowered representation of a [`WordCircuitBundle`] ready to run on [`crate::slab::SlabProver`]
+/// or [`crate::zk::ZkSlabProver`] by combining [`WordAndCo`]/[`WordAndZkCo`],
+/// [`crate::intmul::IntMulCo`]/[`crate::intmul::IntMulZkCo`], and [`crate::wiring::Wiring`]/[`crate::wiring::WiringZk`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoweredWordMulCircuit {
+    pub base_word_count: usize,
+    pub and_system: WordSystem,
+    /// For each `IntMul64Row`, the 4 word indices `[lhs, rhs, lo, hi]` in `and_system`.
+    pub mul_word_slots: Vec<[usize; 4]>,
+    /// Linear forms used to materialize any appended projection words beyond `base_word_count`.
+    projected_lins: Vec<WordLin>,
+}
+
+impl LoweredWordMulCircuit {
+    /// Extend a `base_word_count`-word witness with any materialized projection words needed by
+    /// non-trivial `IntMul64Row` linear operands.
+    pub fn extend_witness(&self, base_words: &[u64]) -> Vec<u64> {
+        assert_eq!(base_words.len(), self.base_word_count, "base witness length mismatch");
+        let mut out = Vec::with_capacity(self.and_system.word_count);
+        out.extend_from_slice(base_words);
+        for lin in &self.projected_lins {
+            out.push(lin.eval(base_words));
+        }
+        debug_assert_eq!(out.len(), self.and_system.word_count);
+        out
+    }
+
+    /// Build `batch_count` (power-of-two `>= mul_word_slots.len()`) [`crate::intmul::IntMulInstance`]
+    /// entries from `ext_words` (padding unused slots with `0 * 0 = 0`).
+    pub fn mul_instances(&self, ext_words: &[u64], batch_count: usize) -> Vec<crate::intmul::IntMulInstance> {
+        assert!(batch_count >= self.mul_word_slots.len() && batch_count.is_power_of_two());
+        let mut out = Vec::with_capacity(batch_count);
+        for &[w_lhs, w_rhs, w_lo, w_hi] in &self.mul_word_slots {
+            let prod = (ext_words[w_lo] as u128) | ((ext_words[w_hi] as u128) << 64);
+            out.push(crate::intmul::IntMulInstance::from_u64_parts(ext_words[w_lhs], ext_words[w_rhs], prod));
+        }
+        while out.len() < batch_count {
+            out.push(crate::intmul::IntMulInstance::from_u64(0, 0));
+        }
+        out
+    }
+
+    /// Build the [`crate::wiring::Wiring`] gluing every `IntMul64Row`'s 4 materialized 64-bit words
+    /// in `word_seg` to the corresponding 64×64 → 128 slot in `mul_seg`, AND pinning all unused
+    /// upper bits (`a[64..130]`, `b[64..130]`, `c[128..260]`) to `0` so 130×130 → 260 multiplication
+    /// soundly enforces exact 64×64 → 128 multiplication.
+    pub fn build_mul_wiring(&self, layout: &Layout, word_seg: SegId, mul_seg: SegId) -> crate::wiring::Wiring {
+        const INTMUL_SLOT_VARS: usize = 10;
+        const INTMUL_OFF_A: usize = 0;
+        const INTMUL_OFF_B: usize = 130;
+        const INTMUL_OFF_C: usize = 260;
+        const INTMUL_A_BITS: usize = 130;
+        const INTMUL_B_BITS: usize = 130;
+        const INTMUL_C_BITS: usize = 260;
+
+        let mut w = crate::wiring::Wiring::default();
+        for (k, &[w_lhs, w_rhs, w_lo, w_hi]) in self.mul_word_slots.iter().enumerate() {
+            let slot_base = k << INTMUL_SLOT_VARS;
+            let mul_a = layout.position(mul_seg, slot_base + INTMUL_OFF_A);
+            let mul_b = layout.position(mul_seg, slot_base + INTMUL_OFF_B);
+            let mul_c_lo = layout.position(mul_seg, slot_base + INTMUL_OFF_C);
+            let mul_c_hi = layout.position(mul_seg, slot_base + INTMUL_OFF_C + 64);
+
+            w.equal_run(layout.position(word_seg, w_lhs << BIT_VARS), mul_a, 64);
+            w.equal_run(layout.position(word_seg, w_rhs << BIT_VARS), mul_b, 64);
+            w.equal_run(layout.position(word_seg, w_lo << BIT_VARS), mul_c_lo, 64);
+            w.equal_run(layout.position(word_seg, w_hi << BIT_VARS), mul_c_hi, 64);
+
+            for bit in 64..INTMUL_A_BITS {
+                w.fix(mul_a + bit, false);
+            }
+            for bit in 64..INTMUL_B_BITS {
+                w.fix(mul_b + bit, false);
+            }
+            for bit in 128..INTMUL_C_BITS {
+                w.fix(mul_c_lo + bit, false);
+            }
+        }
+        w
+    }
+}
+
+impl WordCircuitBundle {
+    /// Total witness words in the circuit (`numWords`).
+    #[inline]
+    pub fn num_words(&self) -> usize {
+        self.and_system.word_count
+    }
+
+    /// Validate structural invariants, I/O bounds, CSR integrity, and Lean shift-op compatibility.
+    pub fn validate(&self) -> Result<(), WordOpsError> {
+        self.and_system.validate()?;
+        let nw = self.and_system.word_count;
+        if self.input_words > nw
+            || self.output_offset.checked_add(self.output_words).is_none_or(|end| end > nw)
+        {
+            return Err(WordOpsError::Codec);
+        }
+        for &term in &self.and_system.terms {
+            if term.shift_op().encode_lean_tag().is_none() {
+                return Err(WordOpsError::Codec);
+            }
+        }
+        for row in &self.mul_rows {
+            for lin in [&row.lhs, &row.rhs, &row.lo, &row.hi] {
+                for &(w, op) in &lin.terms {
+                    if w >= nw || op.encode_lean_tag().is_none() {
+                        return Err(WordOpsError::Codec);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Check that every `WordAndRow` and every `IntMul64Row` holds on `words`.
+    pub fn eval_check(&self, words: &[u64]) -> bool {
+        self.and_system.eval_check(words) && self.mul_rows.iter().all(|r| r.holds(words))
+    }
+
+    /// Decode a Lean-emitted 36-byte-header `b"WPRG"` v1 binary circuit bit-for-bit identically
+    /// to `PanZk.Zkvm.WordCompile.decodeWordCircuitWprg`:
+    /// * `[0..4]`: `b"WPRG"`
+    /// * `[4..8]`: `version = 1u32` (LE)
+    /// * `[8..12]`: `numWords: u32` (LE)
+    /// * `[12..16]`: `inputWords: u32` (LE)
+    /// * `[16..20]`: `outputOffset: u32` (LE)
+    /// * `[20..24]`: `outputWords: u32` (LE)
+    /// * `[24..28]`: `numAndRows: u32` (LE)
+    /// * `[28..32]`: `numMulRows: u32` (LE)
+    /// * `[32..36]`: `totalTerms: u32` (LE)
+    /// * `consts`: `L = 3 * numAndRows + 4 * numMulRows` little-endian `u64` constants
+    /// * `termOffsets`: `L + 1` little-endian `u32` CSR offsets (`off[0] == 0`, monotonic, `off[L] == totalTerms`)
+    /// * `terms`: `totalTerms` packed 6-byte entries (`u32 LE wordIdx`, `u8 opTag`, `u8 shiftArg`).
+    pub fn from_lean_wprg_bytes(bytes: &[u8]) -> Result<Self, WordOpsError> {
+        if bytes.len() < LEAN_WPRG_HEADER_BYTES || &bytes[0..4] != WPRG_MAGIC {
+            return Err(WordOpsError::Codec);
+        }
+        let read_u32 = |off: usize| u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        let version = read_u32(4);
+        if version != WPRG_VERSION {
+            return Err(WordOpsError::Codec);
+        }
+        let num_words = read_u32(8) as usize;
+        let input_words = read_u32(12) as usize;
+        let output_offset = read_u32(16) as usize;
+        let output_words = read_u32(20) as usize;
+        let num_and_rows = read_u32(24) as usize;
+        let num_mul_rows = read_u32(28) as usize;
+        let total_terms = read_u32(32) as usize;
+
+        if input_words > num_words
+            || output_offset.checked_add(output_words).is_none_or(|end| end > num_words)
+        {
+            return Err(WordOpsError::Codec);
+        }
+
+        let and_lins = num_and_rows.checked_mul(3).ok_or(WordOpsError::Codec)?;
+        let mul_lins = num_mul_rows.checked_mul(4).ok_or(WordOpsError::Codec)?;
+        let num_lins = and_lins.checked_add(mul_lins).ok_or(WordOpsError::Codec)?;
+        let consts_base = LEAN_WPRG_HEADER_BYTES;
+        let consts_bytes = num_lins.checked_mul(8).ok_or(WordOpsError::Codec)?;
+        let offsets_base = consts_base.checked_add(consts_bytes).ok_or(WordOpsError::Codec)?;
+        let offsets_len = num_lins.checked_add(1).ok_or(WordOpsError::Codec)?;
+        let offsets_bytes = offsets_len.checked_mul(4).ok_or(WordOpsError::Codec)?;
+        let terms_base = offsets_base.checked_add(offsets_bytes).ok_or(WordOpsError::Codec)?;
+        let terms_bytes = total_terms.checked_mul(6).ok_or(WordOpsError::Codec)?;
+        let expected_size = terms_base.checked_add(terms_bytes).ok_or(WordOpsError::Codec)?;
+        if bytes.len() != expected_size {
+            return Err(WordOpsError::Codec);
+        }
+
+        // Validate CSR offsets monotonically before allocating term storage.
+        let mut prev_off = 0u32;
+        for k in 0..offsets_len {
+            let off = read_u32(offsets_base + 4 * k);
+            if (k == 0 && off != 0) || off < prev_off || (off as usize) > total_terms {
+                return Err(WordOpsError::Codec);
+            }
+            prev_off = off;
+        }
+        if prev_off as usize != total_terms {
+            return Err(WordOpsError::Codec);
+        }
+
+        let decode_term = |idx: usize| -> Result<(u32, ShiftOp), WordOpsError> {
+            let pos = terms_base + 6 * idx;
+            let w_idx = read_u32(pos);
+            if (w_idx as usize) >= num_words {
+                return Err(WordOpsError::Codec);
+            }
+            let op = ShiftOp::decode_lean_tag(bytes[pos + 4], bytes[pos + 5]).ok_or(WordOpsError::Codec)?;
+            Ok((w_idx, op))
+        };
+
+        let and_term_count = read_u32(offsets_base + 4 * and_lins) as usize;
+        let mut row_offs = Vec::with_capacity(and_lins + 1);
+        for k in 0..=and_lins {
+            row_offs.push(read_u32(offsets_base + 4 * k));
+        }
+        let mut consts = Vec::with_capacity(num_and_rows);
+        for r in 0..num_and_rows {
+            let base = consts_base + 24 * r;
+            let ca = u64::from_le_bytes(bytes[base..base + 8].try_into().unwrap());
+            let cb = u64::from_le_bytes(bytes[base + 8..base + 16].try_into().unwrap());
+            let cc = u64::from_le_bytes(bytes[base + 16..base + 24].try_into().unwrap());
+            consts.push([ca, cb, cc]);
+        }
+        let mut and_terms = Vec::with_capacity(and_term_count);
+        for idx in 0..and_term_count {
+            let (w_idx, op) = decode_term(idx)?;
+            and_terms.push(PackedWordTerm::new(w_idx, op));
+        }
+        let and_system = WordSystem { word_count: num_words, terms: and_terms, row_offs, consts };
+
+        let decode_lin = |lin_idx: usize| -> Result<WordLin, WordOpsError> {
+            let c_pos = consts_base + 8 * lin_idx;
+            let constant = u64::from_le_bytes(bytes[c_pos..c_pos + 8].try_into().unwrap());
+            let s0 = read_u32(offsets_base + 4 * lin_idx) as usize;
+            let s1 = read_u32(offsets_base + 4 * (lin_idx + 1)) as usize;
+            let mut terms = Vec::with_capacity(s1 - s0);
+            for idx in s0..s1 {
+                let (w_idx, op) = decode_term(idx)?;
+                terms.push((w_idx as usize, op));
+            }
+            Ok(WordLin { terms, constant })
+        };
+
+        let mut mul_rows = Vec::with_capacity(num_mul_rows);
+        for m in 0..num_mul_rows {
+            let base = and_lins + 4 * m;
+            mul_rows.push(IntMul64Row {
+                lhs: decode_lin(base)?,
+                rhs: decode_lin(base + 1)?,
+                lo: decode_lin(base + 2)?,
+                hi: decode_lin(base + 3)?,
+            });
+        }
+
+        Ok(Self { input_words, output_offset, output_words, and_system, mul_rows })
+    }
+
+    /// Encode this bundle into the exact 36-byte-header Lean `b"WPRG"` v1 binary format
+    /// matching `PanZk.Zkvm.WordCompile.encodeWordCircuitWprg` byte-for-byte.
+    pub fn to_lean_wprg_bytes(&self) -> Result<Vec<u8>, WordOpsError> {
+        self.validate()?;
+        let num_words = u32::try_from(self.and_system.word_count).map_err(|_| WordOpsError::Codec)?;
+        let input_words = u32::try_from(self.input_words).map_err(|_| WordOpsError::Codec)?;
+        let output_offset = u32::try_from(self.output_offset).map_err(|_| WordOpsError::Codec)?;
+        let output_words = u32::try_from(self.output_words).map_err(|_| WordOpsError::Codec)?;
+        let num_and_rows = u32::try_from(self.and_system.num_rows()).map_err(|_| WordOpsError::Codec)?;
+        let num_mul_rows = u32::try_from(self.mul_rows.len()).map_err(|_| WordOpsError::Codec)?;
+
+        let mul_term_count: usize = self
+            .mul_rows
+            .iter()
+            .map(|r| r.lhs.terms.len() + r.rhs.terms.len() + r.lo.terms.len() + r.hi.terms.len())
+            .sum();
+        let total_terms_usize = self
+            .and_system
+            .num_terms()
+            .checked_add(mul_term_count)
+            .ok_or(WordOpsError::Codec)?;
+        let total_terms = u32::try_from(total_terms_usize).map_err(|_| WordOpsError::Codec)?;
+
+        let num_lins = 3 * self.and_system.num_rows() + 4 * self.mul_rows.len();
+        let total_bytes = LEAN_WPRG_HEADER_BYTES + 8 * num_lins + 4 * (num_lins + 1) + 6 * total_terms_usize;
+        let mut out = Vec::with_capacity(total_bytes);
+
+        out.extend_from_slice(WPRG_MAGIC);
+        out.extend_from_slice(&WPRG_VERSION.to_le_bytes());
+        out.extend_from_slice(&num_words.to_le_bytes());
+        out.extend_from_slice(&input_words.to_le_bytes());
+        out.extend_from_slice(&output_offset.to_le_bytes());
+        out.extend_from_slice(&output_words.to_le_bytes());
+        out.extend_from_slice(&num_and_rows.to_le_bytes());
+        out.extend_from_slice(&num_mul_rows.to_le_bytes());
+        out.extend_from_slice(&total_terms.to_le_bytes());
+
+        // Constants: 3 * numAndRows followed by 4 * numMulRows.
+        for &[ca, cb, cc] in &self.and_system.consts {
+            out.extend_from_slice(&ca.to_le_bytes());
+            out.extend_from_slice(&cb.to_le_bytes());
+            out.extend_from_slice(&cc.to_le_bytes());
+        }
+        for row in &self.mul_rows {
+            for c in [row.lhs.constant, row.rhs.constant, row.lo.constant, row.hi.constant] {
+                out.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+
+        // CSR offsets: L + 1 entries (`0 ..= total_terms`).
+        for &off in &self.and_system.row_offs {
+            out.extend_from_slice(&off.to_le_bytes());
+        }
+        let mut cur = self.and_system.num_terms() as u32;
+        for row in &self.mul_rows {
+            for lin in [&row.lhs, &row.rhs, &row.lo, &row.hi] {
+                cur = cur.checked_add(lin.terms.len() as u32).ok_or(WordOpsError::Codec)?;
+                out.extend_from_slice(&cur.to_le_bytes());
+            }
+        }
+
+        // Packed 6-byte terms: `(u32 LE wordIdx, u8 opTag, u8 shiftArg)`.
+        for &term in &self.and_system.terms {
+            let (tag, arg) = term.shift_op().encode_lean_tag().ok_or(WordOpsError::Codec)?;
+            out.extend_from_slice(&term.word_idx.to_le_bytes());
+            out.push(tag);
+            out.push(arg);
+        }
+        for row in &self.mul_rows {
+            for lin in [&row.lhs, &row.rhs, &row.lo, &row.hi] {
+                for &(w, op) in &lin.terms {
+                    let w32 = u32::try_from(w).map_err(|_| WordOpsError::Codec)?;
+                    let (tag, arg) = op.encode_lean_tag().ok_or(WordOpsError::Codec)?;
+                    out.extend_from_slice(&w32.to_le_bytes());
+                    out.push(tag);
+                    out.push(arg);
+                }
+            }
+        }
+        debug_assert_eq!(out.len(), total_bytes);
+        Ok(out)
+    }
+
+    /// Lower all `WordAndRow`s and `IntMul64Row`s for unified slab proving: any non-trivial
+    /// `IntMul64Row` linear operand is materialized into an explicit word via one linear-equality
+    /// `WordAndRow` (`(0 & 0) ^ (lin ^ dst) == 0`), while direct single-word operands reuse their
+    /// existing word index with zero overhead.
+    pub fn lower_for_slab(&self) -> Result<LoweredWordMulCircuit, WordOpsError> {
+        self.validate()?;
+        let base_word_count = self.and_system.word_count;
+        let mut and_system = self.and_system.clone();
+        let mut projected_lins = Vec::new();
+        let mut mul_word_slots = Vec::with_capacity(self.mul_rows.len());
+
+        let mut materialize = |lin: &WordLin| -> usize {
+            if lin.constant == 0 && lin.terms.len() == 1 && lin.terms[0].1 == ShiftOp::Id {
+                return lin.terms[0].0;
+            }
+            let dst = and_system.word_count;
+            and_system.word_count += 1;
+            projected_lins.push(lin.clone());
+            let mut eq_rhs = lin.clone();
+            eq_rhs.terms.push((dst, ShiftOp::Id));
+            and_system.push_lin(&WordLin::zero(), &WordLin::zero(), &eq_rhs);
+            dst
+        };
+
+        for row in &self.mul_rows {
+            let w_lhs = materialize(&row.lhs);
+            let w_rhs = materialize(&row.rhs);
+            let w_lo = materialize(&row.lo);
+            let w_hi = materialize(&row.hi);
+            mul_word_slots.push([w_lhs, w_rhs, w_lo, w_hi]);
+        }
+
+        Ok(LoweredWordMulCircuit { base_word_count, and_system, mul_word_slots, projected_lins })
     }
 }
 
@@ -3657,5 +4122,652 @@ mod tests {
         let q1 = (finals[1][0] * finals[1][1]) ^ finals[1][2];
         let expected = eq_eval(&tau_v, &r_v) * ((chi0 * q0) ^ (alpha_v * chi1 * q1));
         assert_eq!(f_outer, expected);
+    }
+
+    /// Helper: 1-row 64-bit wrapping addition `Add64Eq` matching `PanZk.Zkvm.WordCompile.Add64Eq`.
+    fn add64_row(x: usize, y: usize, s: usize) -> BitAndEntry {
+        let wx = WordLin::word(x);
+        let wy = WordLin::word(y);
+        let ws = WordLin::word(s);
+        let y_xor_s_sh1 = WordLin {
+            terms: vec![(y, ShiftOp::Sll(1)), (s, ShiftOp::Sll(1))],
+            constant: 0,
+        };
+        let x_xor_s_sh1 = WordLin {
+            terms: vec![(x, ShiftOp::Sll(1)), (s, ShiftOp::Sll(1))],
+            constant: 0,
+        };
+        let cin_sh1_xor_cin = WordLin {
+            terms: vec![
+                (x, ShiftOp::Sll(1)),
+                (y, ShiftOp::Sll(1)),
+                (s, ShiftOp::Sll(1)),
+                (x, ShiftOp::Id),
+                (y, ShiftOp::Id),
+                (s, ShiftOp::Id),
+            ],
+            constant: 0,
+        };
+        let _ = (wx, wy, ws);
+        BitAndEntry { a: y_xor_s_sh1, b: x_xor_s_sh1, c: cin_sh1_xor_cin }
+    }
+
+    /// Helper: compute the 64-bit borrow-scan word matching `PanZk.Zkvm.WordCompile.borrowWord`.
+    fn borrow64_word(x: u64, y: u64) -> u64 {
+        let mut c = 0u64;
+        let mut b = 0u64;
+        for i in 0..64u32 {
+            let xb = (x >> i) & 1;
+            let yb = (y >> i) & 1;
+            let next_b = ((xb ^ yb) & (yb ^ b)) ^ b;
+            c |= next_b << i;
+            b = next_b;
+        }
+        c
+    }
+
+    /// Helper: 1-row 64-bit borrow-scan constraint matching `PanZk.Zkvm.WordCompile.Borrow64Eq`.
+    fn borrow64_row(x: &WordLin, y: &WordLin, c_word: usize) -> BitAndEntry {
+        let c_sh1 = WordLin::shifted(c_word, ShiftOp::Sll(1));
+        BitAndEntry {
+            a: x.xor_with(y),
+            b: y.xor_with(&c_sh1),
+            c: c_sh1.xor_with(&WordLin::word(c_word)),
+        }
+    }
+
+    #[test]
+    fn lean_wprg_word_and_mul_codec_roundtrip_and_negative_checks() {
+        // Exercise every Lean ShiftOp tag (0..=7), constants, non-trivial WordAndRows, and
+        // explicit IntMul64Rows with shifted+constant linear operands.
+        let mut sys = WordSystem::new(10);
+        sys.push(add64_row(0, 1, 2));
+        sys.push(BitAndEntry {
+            a: WordLin {
+                terms: vec![
+                    (0, ShiftOp::Id),
+                    (1, ShiftOp::Sll(3)),
+                    (2, ShiftOp::Srl(5)),
+                    (0, ShiftOp::Sar(7)),
+                ],
+                constant: 0x0123_4567_89AB_CDEF,
+            },
+            b: WordLin {
+                terms: vec![
+                    (1, ShiftOp::Rotr32(11)),
+                    (2, ShiftOp::Rotr64(17)),
+                    (0, ShiftOp::Sll32(4)),
+                    (1, ShiftOp::Srl32(6)),
+                ],
+                constant: 0xFEDC_BA98_7654_3210,
+            },
+            c: WordLin::word(3),
+        });
+        let mul_rows = vec![
+            IntMul64Row {
+                lhs: WordLin::word(0),
+                rhs: WordLin::word(1),
+                lo: WordLin::word(4),
+                hi: WordLin::word(5),
+            },
+            IntMul64Row {
+                lhs: WordLin { terms: vec![(2, ShiftOp::Rotr64(9)), (3, ShiftOp::Id)], constant: 0x55AA_55AA_0000_0001 },
+                rhs: WordLin { terms: vec![(1, ShiftOp::Srl(2))], constant: 7 },
+                lo: WordLin::word(6),
+                hi: WordLin::word(7),
+            },
+        ];
+        let bundle = WordCircuitBundle {
+            input_words: 2,
+            output_offset: 4,
+            output_words: 4,
+            and_system: sys,
+            mul_rows,
+        };
+
+        let raw = bundle.to_lean_wprg_bytes().expect("encodes to 36-byte Lean WPRG v1");
+        // Verify exact 36-byte header fields matching WordCompile.encodeWordCircuitWprg.
+        assert_eq!(&raw[0..4], b"WPRG");
+        let rd32 = |off: usize| u32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+        assert_eq!(rd32(4), 1); // version
+        assert_eq!(rd32(8), 10); // numWords
+        assert_eq!(rd32(12), 2); // inputWords
+        assert_eq!(rd32(16), 4); // outputOffset
+        assert_eq!(rd32(20), 4); // outputWords
+        assert_eq!(rd32(24), 2); // numAndRows
+        assert_eq!(rd32(28), 2); // numMulRows
+        let total_terms = rd32(32) as usize;
+        let num_lins = 3 * 2 + 4 * 2;
+        assert_eq!(raw.len(), 36 + 8 * num_lins + 4 * (num_lins + 1) + 6 * total_terms);
+
+        let decoded = WordCircuitBundle::from_lean_wprg_bytes(&raw).expect("decodes Lean WPRG v1");
+        assert_eq!(decoded, bundle);
+        assert_eq!(decoded.to_lean_wprg_bytes().unwrap(), raw);
+
+        // WordSystem::from_bytes MUST refuse Lean WPRG bundles with mul_rows > 0 (never drop constraints!).
+        assert_eq!(WordSystem::from_bytes(&raw), Err(WordOpsError::Codec));
+        assert_eq!(WordSystem::from_lean_wprg_bytes(&raw), Err(WordOpsError::Codec));
+
+        // Lean WPRG with mul_rows == 0 auto-decodes directly via WordSystem::from_bytes!
+        let and_only = WordCircuitBundle { mul_rows: Vec::new(), ..bundle.clone() };
+        let and_only_bytes = and_only.to_lean_wprg_bytes().unwrap();
+        assert_eq!(WordSystem::from_bytes(&and_only_bytes).unwrap(), and_only.and_system);
+        assert_eq!(WordSystem::from_lean_wprg_bytes(&and_only_bytes).unwrap(), and_only.and_system);
+
+        // Malformed Lean WPRG rejection checks: truncated, trailing byte, bad magic, bad version,
+        // non-zero arg for ShiftOp::Id, tag >= 8, non-monotonic offset, OOB word index, OOM header.
+        assert_eq!(WordCircuitBundle::from_lean_wprg_bytes(&raw[..raw.len() - 1]), Err(WordOpsError::Codec));
+        assert_eq!(WordCircuitBundle::from_lean_wprg_bytes(&[raw.as_slice(), &[0]].concat()), Err(WordOpsError::Codec));
+        let mut bad_magic = raw.clone();
+        bad_magic[0] ^= 1;
+        assert_eq!(WordCircuitBundle::from_lean_wprg_bytes(&bad_magic), Err(WordOpsError::Codec));
+        let mut bad_ver = raw.clone();
+        bad_ver[4] = 2;
+        assert_eq!(WordCircuitBundle::from_lean_wprg_bytes(&bad_ver), Err(WordOpsError::Codec));
+
+        let terms_base = 36 + 8 * num_lins + 4 * (num_lins + 1);
+        // Last term is `(7, Id)`: setting shiftArg != 0 for tag 0 must fail.
+        let mut bad_id_arg = raw.clone();
+        bad_id_arg[terms_base + 6 * (total_terms - 1) + 5] = 1;
+        assert_eq!(WordCircuitBundle::from_lean_wprg_bytes(&bad_id_arg), Err(WordOpsError::Codec));
+        // Tag 8 is invalid in Lean 6-byte format.
+        let mut bad_tag = raw.clone();
+        bad_tag[terms_base + 6 * (total_terms - 1) + 4] = 8;
+        assert_eq!(WordCircuitBundle::from_lean_wprg_bytes(&bad_tag), Err(WordOpsError::Codec));
+        // OOB word index.
+        let mut bad_widx = raw.clone();
+        bad_widx[terms_base..terms_base + 4].copy_from_slice(&10u32.to_le_bytes());
+        assert_eq!(WordCircuitBundle::from_lean_wprg_bytes(&bad_widx), Err(WordOpsError::Codec));
+        // Non-monotonic CSR offset.
+        let offsets_base = 36 + 8 * num_lins;
+        let mut bad_off = raw.clone();
+        bad_off[offsets_base + 4..offsets_base + 8].copy_from_slice(&999u32.to_le_bytes());
+        assert_eq!(WordCircuitBundle::from_lean_wprg_bytes(&bad_off), Err(WordOpsError::Codec));
+        // OOM total_terms in 36-byte header.
+        let mut oom = raw[..36].to_vec();
+        oom[32..36].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(WordCircuitBundle::from_lean_wprg_bytes(&oom), Err(WordOpsError::Codec));
+    }
+
+    #[test]
+    fn lean_wprg_word_and_mul_end_to_end_slab_and_zk_slab_prove_verify() {
+        use crate::intmul::{IntMulCo, IntMulMode, IntMulZkCo};
+        use crate::wiring::WiringZk;
+
+        // Build a non-trivial word + 64x64->128 mul circuit in exact 36-byte Lean WPRG format:
+        // Words: 0=x, 1=y, 2=sum(x+y), 3=mix((sum & rotr64(x,13)) ^ C), 4=p0_lo, 5=p0_hi,
+        //        6=p1_lo, 7=p1_hi (from shifted+XOR mul operands), 8=final_out(p0_hi + p1_lo).
+        const MIX_CONST: u64 = 0xCAFE_BABE_1357_9BDF;
+        const MUL_CONST: u64 = 0x0000_0001_0000_0003;
+
+        let mut sys = WordSystem::new(9);
+        sys.push(add64_row(0, 1, 2));
+        sys.push(BitAndEntry {
+            a: WordLin::word(2),
+            b: WordLin::shifted(0, ShiftOp::Rotr64(13)),
+            c: WordLin::word(3).xor_with(&WordLin::from_const(MIX_CONST)),
+        });
+        sys.push(add64_row(5, 6, 8));
+
+        let mul_rows = vec![
+            IntMul64Row {
+                lhs: WordLin::word(0),
+                rhs: WordLin::word(1),
+                lo: WordLin::word(4),
+                hi: WordLin::word(5),
+            },
+            IntMul64Row {
+                lhs: WordLin { terms: vec![(2, ShiftOp::Id), (3, ShiftOp::Srl(1))], constant: MUL_CONST },
+                rhs: WordLin { terms: vec![(1, ShiftOp::Rotr32(7))], constant: 0 },
+                lo: WordLin::word(6),
+                hi: WordLin::word(7),
+            },
+        ];
+
+        let encoded = WordCircuitBundle {
+            input_words: 2,
+            output_offset: 8,
+            output_words: 1,
+            and_system: sys,
+            mul_rows,
+        }
+        .to_lean_wprg_bytes()
+        .unwrap();
+
+        // Decode from raw 36-byte Lean WPRG bytes and lower for unified slab proving.
+        let bundle = WordCircuitBundle::from_lean_wprg_bytes(&encoded).unwrap();
+        let lowered = bundle.lower_for_slab().unwrap();
+
+        // Full 64-bit inputs that trigger 128-bit multiplication overflow into non-zero hi words.
+        let x: u64 = 0xFEDC_BA98_7654_3211;
+        let y: u64 = 0x9182_7364_5566_7789;
+        let sum = x.wrapping_add(y);
+        let mix = (sum & x.rotate_right(13)) ^ MIX_CONST;
+        let p0 = (x as u128) * (y as u128);
+        let (p0_lo, p0_hi) = (p0 as u64, (p0 >> 64) as u64);
+        assert_ne!(p0_hi, 0);
+        let m1_lhs = (sum ^ (mix >> 1)) ^ MUL_CONST;
+        let m1_rhs = ShiftOp::Rotr32(7).apply(y);
+        let p1 = (m1_lhs as u128) * (m1_rhs as u128);
+        let (p1_lo, p1_hi) = (p1 as u64, (p1 >> 64) as u64);
+        assert_ne!(p1_hi, 0);
+        let final_out = p0_hi.wrapping_add(p1_lo);
+
+        let base_witness = vec![x, y, sum, mix, p0_lo, p0_hi, p1_lo, p1_hi, final_out];
+        assert!(bundle.eval_check(&base_witness));
+        let ext_witness = lowered.extend_witness(&base_witness);
+        assert!(lowered.and_system.eval_check(&ext_witness));
+
+        // 1. Transparent SlabProver / SlabVerifier end-to-end (WordAndCo + IntMulCo + Wiring).
+        let mul_mode_plain = IntMulMode::General { log_n: 1 };
+        let layout_plain = Layout::new(&[
+            ("word", WordAndCo::segment_vars(&lowered.and_system)),
+            ("mul", IntMulCo::segment_vars(mul_mode_plain)),
+        ])
+        .unwrap();
+        let word_co = WordAndCo::new(&layout_plain, "word", &lowered.and_system).unwrap();
+        let mul_co = IntMulCo::new(&layout_plain, "mul", mul_mode_plain).unwrap();
+        let mut wiring_plain = lowered.build_mul_wiring(&layout_plain, word_co.seg, mul_co.seg);
+        wiring_plain.fix_word(word_co.bit_position(&layout_plain, 8, 0), final_out, 64);
+
+        let mul_insts_plain = lowered.mul_instances(&ext_witness, mul_mode_plain.count());
+        let mut words_plain = vec![0u64; layout_plain.words()];
+        word_co.fill(&layout_plain, &ext_witness, &mut words_plain);
+        mul_co.fill(&layout_plain, &mul_insts_plain, &mut words_plain);
+        assert!(wiring_plain.holds(&Bits { layout: &layout_plain, words: &words_plain }));
+
+        let mut rng = XofRng::from_seed([0x41; 32]);
+        let mut tp = BinTranscript::new(b"test-lean-wprg-plain");
+        let mut sp = SlabProver::commit(layout_plain.clone(), words_plain.clone(), BinTarget::Classical128, b"wprg", &mut tp).unwrap();
+        let wp = sp.run(&word_co, &mut rng, &mut tp).unwrap();
+        let mp = sp.run(&mul_co, &mut rng, &mut tp).unwrap();
+        let wire_p = sp.run(&wiring_plain, &mut rng, &mut tp).unwrap();
+        let opening = sp.open(&mut tp).unwrap();
+
+        let mut tv = BinTranscript::new(b"test-lean-wprg-plain");
+        let mut sv = SlabVerifier::new(layout_plain.clone(), &opening.commitment, BinTarget::Classical128, b"wprg", &mut tv).unwrap();
+        sv.run(&word_co, &wp, &mut tv).unwrap();
+        sv.run(&mul_co, &mp, &mut tv).unwrap();
+        sv.run(&wiring_plain, &wire_p, &mut tv).unwrap();
+        sv.finish(&opening.pcs, &mut tv).unwrap();
+
+        // Negative transparent test 1: forging `p0_hi` (while updating `final_out` so WordAnd rows hold!)
+        // MUST be caught by IntMulCo (already fails MulGkr at prove time when product != 1).
+        let mut forged_base = base_witness.clone();
+        forged_base[5] ^= 1;
+        forged_base[8] = forged_base[5].wrapping_add(p1_lo);
+        assert!(bundle.and_system.eval_check(&forged_base));
+        assert!(!bundle.eval_check(&forged_base));
+        let forged_ext = lowered.extend_witness(&forged_base);
+        let forged_insts = lowered.mul_instances(&forged_ext, mul_mode_plain.count());
+        let mut bad_words = vec![0u64; layout_plain.words()];
+        word_co.fill(&layout_plain, &forged_ext, &mut bad_words);
+        mul_co.fill(&layout_plain, &forged_insts, &mut bad_words);
+        let mut tp_bad = BinTranscript::new(b"test-lean-wprg-plain-bad");
+        let mut sp_bad = SlabProver::commit(layout_plain.clone(), bad_words, BinTarget::Classical128, b"wprg", &mut tp_bad).unwrap();
+        let _wp_bad = sp_bad.run(&word_co, &mut rng, &mut tp_bad).unwrap();
+        assert!(
+            sp_bad.run(&mul_co, &mut rng, &mut tp_bad).is_err(),
+            "forged IntMul64Row hi word must fail IntMulCo MulGkr"
+        );
+
+        // Negative transparent test 2: keeping honest mul_seg while forging word_seg `p0_hi`
+        // passes both WordAndCo and IntMulCo individually, and MUST be caught by Wiring on verifier!
+        let mut split_words = vec![0u64; layout_plain.words()];
+        word_co.fill(&layout_plain, &forged_ext, &mut split_words);
+        mul_co.fill(&layout_plain, &mul_insts_plain, &mut split_words);
+        let mut tp_w = BinTranscript::new(b"test-lean-wprg-plain-wire-bad");
+        let mut sp_w = SlabProver::commit(layout_plain.clone(), split_words, BinTarget::Classical128, b"wprg", &mut tp_w).unwrap();
+        let wp_w = sp_w.run(&word_co, &mut rng, &mut tp_w).unwrap();
+        let mp_w = sp_w.run(&mul_co, &mut rng, &mut tp_w).unwrap();
+        let wire_w = sp_w.run(&wiring_plain, &mut rng, &mut tp_w).unwrap();
+        let open_w = sp_w.open(&mut tp_w).unwrap();
+        let mut tv_w = BinTranscript::new(b"test-lean-wprg-plain-wire-bad");
+        let mut sv_w = SlabVerifier::new(layout_plain, &open_w.commitment, BinTarget::Classical128, b"wprg", &mut tv_w).unwrap();
+        sv_w.run(&word_co, &wp_w, &mut tv_w).unwrap();
+        sv_w.run(&mul_co, &mp_w, &mut tv_w).unwrap();
+        assert!(sv_w.run(&wiring_plain, &wire_w, &mut tv_w).is_err(), "word<->mul mismatch must fail Wiring verifier");
+
+        // 2. Zero-knowledge ZkSlabProver / ZkSlabVerifier end-to-end (WordAndZkCo + IntMulZkCo + WiringZk).
+        let mul_mode_zk = IntMulMode::General { log_n: 2 };
+        let layout_zk = Layout::new(&[
+            ("word", lowered.and_system.segment_vars()),
+            ("mul", mul_mode_zk.segment_vars()),
+        ])
+        .unwrap();
+        let word_zk = WordAndZkCo::new(&layout_zk, "word", &lowered.and_system).unwrap();
+        let mul_zk = IntMulZkCo::new(&layout_zk, "mul", mul_mode_zk).unwrap();
+        let mut wiring_zk_inner = lowered.build_mul_wiring(&layout_zk, word_zk.seg, mul_zk.seg);
+        wiring_zk_inner.fix_word(layout_zk.position(word_zk.seg, 8 << BIT_VARS), final_out, 64);
+        let wiring_zk = WiringZk(&wiring_zk_inner);
+
+        let mul_insts_zk = lowered.mul_instances(&ext_witness, mul_mode_zk.count());
+        let mut data_zk = vec![0u64; layout_zk.words()];
+        word_zk.fill(&layout_zk, &ext_witness, &mut data_zk, &mut rng);
+        mul_zk.fill(&layout_zk, &mul_insts_zk, &mut data_zk, &mut rng);
+
+        let shapes = vec![
+            ZkCoProver::mask_degrees(&word_zk, &layout_zk),
+            ZkCoProver::mask_degrees(&mul_zk, &layout_zk),
+            ZkCoProver::mask_degrees(&wiring_zk, &layout_zk),
+        ];
+        let mut tp_zk = BinTranscript::new(b"test-lean-wprg-zk");
+        let mut sp_zk = ZkSlabProver::commit(layout_zk.clone(), &data_zk, &shapes, b"wprg-zk", &mut rng, &mut tp_zk).unwrap();
+        let wp_zk = sp_zk.run(&word_zk, &mut rng, &mut tp_zk).unwrap();
+        let mp_zk = sp_zk.run(&mul_zk, &mut rng, &mut tp_zk).unwrap();
+        let wire_zk_p = sp_zk.run(&wiring_zk, &mut rng, &mut tp_zk).unwrap();
+        let open_zk = sp_zk.open(&mut tp_zk).unwrap();
+
+        let mut tv_zk = BinTranscript::new(b"test-lean-wprg-zk");
+        let mut sv_zk = ZkSlabVerifier::new(layout_zk.clone(), &shapes, &open_zk, b"wprg-zk", &mut tv_zk).unwrap();
+        sv_zk.run(&word_zk, &wp_zk, &mut tv_zk).unwrap();
+        sv_zk.run(&mul_zk, &mp_zk, &mut tv_zk).unwrap();
+        sv_zk.run(&wiring_zk, &wire_zk_p, &mut tv_zk).unwrap();
+        sv_zk.finish(&open_zk, &mut tv_zk).unwrap();
+
+        // Negative ZK test: injecting a nonzero bit at a[64] in mul segment MUST be rejected
+        // (either by IntMulZkCo or by WiringZk upper-bit zero pinning on verifier!).
+        let mut bad_high_bit = data_zk;
+        let bit64 = mul_zk.bit_position(&layout_zk, 0, 0, 64);
+        bad_high_bit[bit64 / 64] ^= 1u64 << (bit64 % 64);
+        let mut tp_zk_bad = BinTranscript::new(b"test-lean-wprg-zk-bad");
+        let mut sp_zk_bad = ZkSlabProver::commit(layout_zk.clone(), &bad_high_bit, &shapes, b"wprg-zk", &mut rng, &mut tp_zk_bad).unwrap();
+        let wp_zk_b = sp_zk_bad.run(&word_zk, &mut rng, &mut tp_zk_bad).unwrap();
+        if let Ok(mp_zk_b) = sp_zk_bad.run(&mul_zk, &mut rng, &mut tp_zk_bad) {
+            let wire_zk_b = sp_zk_bad.run(&wiring_zk, &mut rng, &mut tp_zk_bad).unwrap();
+            let open_zk_b = sp_zk_bad.open(&mut tp_zk_bad).unwrap();
+            let mut tv_zk_bad = BinTranscript::new(b"test-lean-wprg-zk-bad");
+            let mut sv_zk_bad = ZkSlabVerifier::new(layout_zk.clone(), &shapes, &open_zk_b, b"wprg-zk", &mut tv_zk_bad).unwrap();
+            sv_zk_bad.run(&word_zk, &wp_zk_b, &mut tv_zk_bad).unwrap();
+            let r_mul = sv_zk_bad.run(&mul_zk, &mp_zk_b, &mut tv_zk_bad);
+            let r_wire = sv_zk_bad.run(&wiring_zk, &wire_zk_b, &mut tv_zk_bad);
+            assert!(r_mul.is_err() || r_wire.is_err(), "injected high bit a[64]=1 must be rejected");
+        }
+        // Also test ZK verifier rejection when word_seg has forged p0_hi while mul_seg is honest!
+        let mut split_zk_data = vec![0u64; layout_zk.words()];
+        word_zk.fill(&layout_zk, &forged_ext, &mut split_zk_data, &mut rng);
+        mul_zk.fill(&layout_zk, &mul_insts_zk, &mut split_zk_data, &mut rng);
+        let mut tp_zk_w = BinTranscript::new(b"test-lean-wprg-zk-wire-bad");
+        let mut sp_zk_w = ZkSlabProver::commit(layout_zk.clone(), &split_zk_data, &shapes, b"wprg-zk", &mut rng, &mut tp_zk_w).unwrap();
+        let wp_zk_w = sp_zk_w.run(&word_zk, &mut rng, &mut tp_zk_w).unwrap();
+        let mp_zk_w = sp_zk_w.run(&mul_zk, &mut rng, &mut tp_zk_w).unwrap();
+        let wire_zk_w = sp_zk_w.run(&wiring_zk, &mut rng, &mut tp_zk_w).unwrap();
+        let open_zk_w = sp_zk_w.open(&mut tp_zk_w).unwrap();
+        let mut tv_zk_w = BinTranscript::new(b"test-lean-wprg-zk-wire-bad");
+        let mut sv_zk_w = ZkSlabVerifier::new(layout_zk, &shapes, &open_zk_w, b"wprg-zk", &mut tv_zk_w).unwrap();
+        sv_zk_w.run(&word_zk, &wp_zk_w, &mut tv_zk_w).unwrap();
+        sv_zk_w.run(&mul_zk, &mp_zk_w, &mut tv_zk_w).unwrap();
+        assert!(sv_zk_w.run(&wiring_zk, &wire_zk_w, &mut tv_zk_w).is_err(), "ZK word<->mul mismatch must fail WiringZk verifier");
+    }
+
+    #[test]
+    fn lean_wprg_layerless_conservation_k4_layout_end_to_end_slab_and_zk_slab() {
+        use crate::wiring::{Wiring, WiringZk};
+
+        // Mirrors PanZk/Layerless/WprgEmit.lean's exact 25-word K=4 conservation kernel I/O layout:
+        //   0,1: cred (lo,hi); 2,3: deb (lo,hi); 4: verdict (1=accept, 0=reject);
+        //   5: fee_seen; 6: scratch; 7: native_asset; 8: fee;
+        //   9+4i .. 12+4i (i=0..4): leg i (asset, amount, is_out, same_next).
+        // Lowered directly into WordAndRows using WordCompile.lean's Add64Eq / Borrow64Eq / orScan /
+        // Sar(63) mux gadgets and encoded in the exact 36-byte Lean WPRG v1 binary format!
+        struct Builder {
+            sys: WordSystem,
+            env: [usize; 25],
+            vals: Vec<u64>,
+        }
+        impl Builder {
+            fn new(init: [u64; 25]) -> Self {
+                let mut sys = WordSystem::new(25);
+                let _ = &mut sys;
+                Self { sys, env: core::array::from_fn(|i| i), vals: init.to_vec() }
+            }
+            fn alloc(&mut self, val: u64) -> usize {
+                let idx = self.sys.word_count;
+                self.sys.word_count += 1;
+                self.vals.push(val);
+                idx
+            }
+            fn add(&mut self, x: usize, y: usize) -> usize {
+                let s = self.alloc(self.vals[x].wrapping_add(self.vals[y]));
+                self.sys.push(add64_row(x, y, s));
+                s
+            }
+            fn ltu(&mut self, x: usize, y: usize) -> usize {
+                let bw = self.alloc(borrow64_word(self.vals[x], self.vals[y]));
+                self.sys.push(borrow64_row(&WordLin::word(x), &WordLin::word(y), bw));
+                let q = self.alloc(u64::from(self.vals[x] < self.vals[y]));
+                self.sys.push(BitAndEntry {
+                    a: WordLin::zero(),
+                    b: WordLin::zero(),
+                    c: WordLin::word(q).xor_with(&WordLin::shifted(bw, ShiftOp::Srl(63))),
+                });
+                q
+            }
+            fn eq_w(&mut self, x: usize, y: usize) -> usize {
+                let z = self.vals[x] ^ self.vals[y];
+                let bw = self.alloc(borrow64_word(0, z));
+                let z_lin = WordLin::word(x).xor_with(&WordLin::word(y));
+                self.sys.push(borrow64_row(&WordLin::zero(), &z_lin, bw));
+                let q = self.alloc(u64::from(self.vals[x] == self.vals[y]));
+                self.sys.push(BitAndEntry {
+                    a: WordLin::zero(),
+                    b: WordLin::zero(),
+                    c: WordLin::word(q)
+                        .xor_with(&WordLin::shifted(bw, ShiftOp::Srl(63)))
+                        .xor_with(&WordLin::from_const(1)),
+                });
+                q
+            }
+            fn eq_zero(&mut self, x: usize) -> usize {
+                let bw = self.alloc(borrow64_word(0, self.vals[x]));
+                self.sys.push(borrow64_row(&WordLin::zero(), &WordLin::word(x), bw));
+                let q = self.alloc(u64::from(self.vals[x] == 0));
+                self.sys.push(BitAndEntry {
+                    a: WordLin::zero(),
+                    b: WordLin::zero(),
+                    c: WordLin::word(q)
+                        .xor_with(&WordLin::shifted(bw, ShiftOp::Srl(63)))
+                        .xor_with(&WordLin::from_const(1)),
+                });
+                q
+            }
+            fn bit_and(&mut self, x: usize, y: usize) -> usize {
+                let r = self.alloc(self.vals[x] & self.vals[y]);
+                self.sys.push(BitAndEntry { a: WordLin::word(x), b: WordLin::word(y), c: WordLin::word(r) });
+                r
+            }
+            fn bit_or(&mut self, x: usize, y: usize) -> usize {
+                let r = self.alloc(self.vals[x] | self.vals[y]);
+                self.sys.push(BitAndEntry {
+                    a: WordLin::word(x).xor_with(&WordLin::from_const(u64::MAX)),
+                    b: WordLin::word(y).xor_with(&WordLin::from_const(u64::MAX)),
+                    c: WordLin::word(r).xor_with(&WordLin::from_const(u64::MAX)),
+                });
+                r
+            }
+            fn const_w(&mut self, c: u64) -> usize {
+                let w = self.alloc(c);
+                self.sys.push(BitAndEntry {
+                    a: WordLin::zero(),
+                    b: WordLin::zero(),
+                    c: WordLin::word(w).xor_with(&WordLin::from_const(c)),
+                });
+                w
+            }
+            fn mux_nz(&mut self, cond: usize, t_w: usize, e_w: usize) -> usize {
+                let bw = self.alloc(borrow64_word(0, self.vals[cond]));
+                self.sys.push(borrow64_row(&WordLin::zero(), &WordLin::word(cond), bw));
+                let out_v = if self.vals[cond] != 0 { self.vals[t_w] } else { self.vals[e_w] };
+                let out = self.alloc(out_v);
+                self.sys.push(BitAndEntry {
+                    a: WordLin::shifted(bw, ShiftOp::Sar(63)),
+                    b: WordLin::word(t_w).xor_with(&WordLin::word(e_w)),
+                    c: WordLin::word(out).xor_with(&WordLin::word(e_w)),
+                });
+                out
+            }
+            fn add_to(&mut self, lo_slot: usize, hi_slot: usize, m_slot: usize) -> (usize, usize) {
+                let lo2 = self.add(self.env[lo_slot], self.env[m_slot]);
+                let carry = self.ltu(lo2, self.env[m_slot]);
+                let hi2 = self.add(self.env[hi_slot], carry);
+                (lo2, hi2)
+            }
+            fn add_leg(&mut self, i: usize) {
+                let m_slot = 10 + 4 * i;
+                let is_out = self.env[11 + 4 * i];
+                let (d_lo, d_hi) = self.add_to(2, 3, m_slot);
+                let (c_lo, c_hi) = self.add_to(0, 1, m_slot);
+                let old_c0 = self.env[0];
+                let old_c1 = self.env[1];
+                let old_d0 = self.env[2];
+                let old_d1 = self.env[3];
+                self.env[0] = self.mux_nz(is_out, old_c0, c_lo);
+                self.env[1] = self.mux_nz(is_out, old_c1, c_hi);
+                self.env[2] = self.mux_nz(is_out, d_lo, old_d0);
+                self.env[3] = self.mux_nz(is_out, d_hi, old_d1);
+            }
+            fn close_run(&mut self, a_slot: usize) {
+                let is_nat = self.eq_w(self.env[a_slot], self.env[7]);
+                let (d_lo, d_hi) = self.add_to(2, 3, 8);
+                let one = self.const_w(1);
+                let zero = self.const_w(0);
+                let old_d0 = self.env[2];
+                let old_d1 = self.env[3];
+                let old_seen = self.env[5];
+                self.env[2] = self.mux_nz(is_nat, d_lo, old_d0);
+                self.env[3] = self.mux_nz(is_nat, d_hi, old_d1);
+                self.env[5] = self.mux_nz(is_nat, one, old_seen);
+                let eq0 = self.eq_w(self.env[0], self.env[2]);
+                let ok1 = self.bit_and(self.env[4], eq0);
+                let eq1 = self.eq_w(self.env[1], self.env[3]);
+                self.env[4] = self.bit_and(ok1, eq1);
+                self.env[0] = zero;
+                self.env[1] = zero;
+                self.env[2] = zero;
+                self.env[3] = zero;
+            }
+            fn build_k4(mut self) -> (WordCircuitBundle, Vec<u64>) {
+                let zero = self.const_w(0);
+                let one = self.const_w(1);
+                self.env[0] = zero;
+                self.env[1] = zero;
+                self.env[2] = zero;
+                self.env[3] = zero;
+                self.env[4] = one;
+                self.env[5] = zero;
+                for i in 0..3 {
+                    self.add_leg(i);
+                    let same = self.env[12 + 4 * i];
+                    let saved = self.env;
+                    // Continue branch: asset_i == asset_{i+1}
+                    let eq_next = self.eq_w(self.env[9 + 4 * i], self.env[13 + 4 * i]);
+                    let ok_cont = self.bit_and(self.env[4], eq_next);
+                    // Close branch: closeRun + asset_i <u asset_{i+1}
+                    self.close_run(9 + 4 * i);
+                    let lt_next = self.ltu(self.env[9 + 4 * i], self.env[13 + 4 * i]);
+                    let ok_close = self.bit_and(self.env[4], lt_next);
+                    let closed = self.env;
+                    self.env[0] = self.mux_nz(same, saved[0], closed[0]);
+                    self.env[1] = self.mux_nz(same, saved[1], closed[1]);
+                    self.env[2] = self.mux_nz(same, saved[2], closed[2]);
+                    self.env[3] = self.mux_nz(same, saved[3], closed[3]);
+                    self.env[4] = self.mux_nz(same, ok_cont, ok_close);
+                    self.env[5] = self.mux_nz(same, saved[5], closed[5]);
+                }
+                self.add_leg(3);
+                self.close_run(21);
+                let fee_z = self.eq_zero(self.env[8]);
+                let seen_or = self.bit_or(self.env[5], fee_z);
+                self.env[4] = self.bit_and(self.env[4], seen_or);
+
+                // Copy final 25 output words contiguously at `output_offset`.
+                let output_offset = self.sys.word_count;
+                for slot in 0..25 {
+                    let src = self.env[slot];
+                    let dst = self.alloc(self.vals[src]);
+                    self.sys.push(BitAndEntry {
+                        a: WordLin::zero(),
+                        b: WordLin::zero(),
+                        c: WordLin::word(dst).xor_with(&WordLin::word(src)),
+                    });
+                }
+                let bundle = WordCircuitBundle {
+                    input_words: 25,
+                    output_offset,
+                    output_words: 25,
+                    and_system: self.sys,
+                    mul_rows: Vec::new(),
+                };
+                (bundle, self.vals)
+            }
+        }
+
+        // Exact `honestEnv` and `splitEnv` from PanZk/Layerless/WprgEmit.lean!
+        let honest_env: [u64; 25] = [
+            0, 0, 0, 0, 0, 0, 0, 1, 2,
+            1, 7, 0, 1,
+            1, 5, 1, 0,
+            9, 40, 0, 1,
+            9, 40, 1, 0,
+        ];
+        let split_env: [u64; 25] = [
+            0, 0, 0, 0, 0, 0, 0, 1, 2,
+            1, 7, 0, 0,
+            1, 5, 1, 0,
+            9, 40, 0, 1,
+            9, 40, 1, 0,
+        ];
+
+        let (honest_bundle, honest_wit) = Builder::new(honest_env).build_k4();
+        let (split_bundle, split_wit) = Builder::new(split_env).build_k4();
+        assert_eq!(honest_bundle, split_bundle, "circuit topology is input-independent");
+        assert_eq!(honest_wit[honest_bundle.output_offset + 4], 1, "honestEnv verdict must be 1");
+        assert_eq!(split_wit[split_bundle.output_offset + 4], 0, "splitEnv verdict must be 0");
+
+        // Serialize to 36-byte Lean WPRG bytes and auto-load directly via WordSystem::from_bytes!
+        let wprg_bytes = honest_bundle.to_lean_wprg_bytes().unwrap();
+        let sys = WordSystem::from_bytes(&wprg_bytes).expect("WordSystem::from_bytes decodes 36-byte Lean WPRG");
+        assert!(sys.eval_check(&honest_wit));
+        assert!(sys.eval_check(&split_wit));
+
+        // Prove & verify honest conservation turn (pinning verdict word = 1) on ZkSlabProver!
+        let layout = Layout::new(&[("cons", sys.segment_vars())]).unwrap();
+        let co = WordAndZkCo::new(&layout, "cons", &sys).unwrap();
+        let mut pub_wire = Wiring::default();
+        pub_wire.fix_word(layout.position(co.seg, (honest_bundle.output_offset + 4) << BIT_VARS), 1, 64);
+        let pub_wire_zk = WiringZk(&pub_wire);
+
+        let mut rng = XofRng::from_seed([0x7E; 32]);
+        let mut data = vec![0u64; layout.words()];
+        co.fill(&layout, &honest_wit, &mut data, &mut rng);
+
+        let shapes = vec![
+            ZkCoProver::mask_degrees(&co, &layout),
+            ZkCoProver::mask_degrees(&pub_wire_zk, &layout),
+        ];
+        let mut tp = BinTranscript::new(b"test-conservation-wprg-zk");
+        let mut sp = ZkSlabProver::commit(layout.clone(), &data, &shapes, b"k4-conservation", &mut rng, &mut tp).unwrap();
+        let wp = sp.run(&co, &mut rng, &mut tp).unwrap();
+        let wire_p = sp.run(&pub_wire_zk, &mut rng, &mut tp).unwrap();
+        let opening = sp.open(&mut tp).unwrap();
+
+        let mut tv = BinTranscript::new(b"test-conservation-wprg-zk");
+        let mut sv = ZkSlabVerifier::new(layout.clone(), &shapes, &opening, b"k4-conservation", &mut tv).unwrap();
+        sv.run(&co, &wp, &mut tv).unwrap();
+        sv.run(&pub_wire_zk, &wire_p, &mut tv).unwrap();
+        sv.finish(&opening, &mut tv).unwrap();
+
+        // Attempting to claim verdict == 1 for `splitEnv` MUST be rejected!
+        let mut split_data = vec![0u64; layout.words()];
+        co.fill(&layout, &split_wit, &mut split_data, &mut rng);
+        let mut tp2 = BinTranscript::new(b"test-conservation-wprg-split");
+        let mut sp2 = ZkSlabProver::commit(layout.clone(), &split_data, &shapes, b"k4-conservation", &mut rng, &mut tp2).unwrap();
+        let wp2 = sp2.run(&co, &mut rng, &mut tp2).unwrap();
+        let wire_p2 = sp2.run(&pub_wire_zk, &mut rng, &mut tp2).unwrap();
+        let open2 = sp2.open(&mut tp2).unwrap();
+        let mut tv2 = BinTranscript::new(b"test-conservation-wprg-split");
+        let mut sv2 = ZkSlabVerifier::new(layout, &shapes, &open2, b"k4-conservation", &mut tv2).unwrap();
+        sv2.run(&co, &wp2, &mut tv2).unwrap();
+        assert!(sv2.run(&pub_wire_zk, &wire_p2, &mut tv2).is_err(), "splitEnv cannot satisfy verdict == 1");
     }
 }
