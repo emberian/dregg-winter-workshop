@@ -259,7 +259,7 @@ for manifest, import_pattern, base_dir, prefix in (
 # proof support below everything and imports no library layer.
 LAYER_RANK = {
     "Tactic": 0, "Spec": 1, "Math": 2, "Coding": 3, "Oracle": 3,
-    "Protocol": 4, "Custody": 5, "Exec": 6, "Machine": 7, "Top": 8, "Tests": 9,
+    "Protocol": 4, "Cred": 5, "Custody": 5, "Exec": 6, "Machine": 7, "Top": 8, "Tests": 9,
 }
 module_import_pattern = re.compile(
     r"(?m)^[ \t]*(?:(?:public|private)[ \t]+)?(?:meta[ \t]+)?import[ \t]+(all[ \t]+)?([A-Za-z_][\w.]*)"

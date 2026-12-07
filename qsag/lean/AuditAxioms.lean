@@ -199,6 +199,7 @@ import all Qsag.Protocol.Threshold.ThresholdMlDsaAndToprf.CheckedSigning
 import all Qsag.Protocol.Threshold.ThresholdMlDsaAndToprf.DkgAndSigning
 import all Qsag.Protocol.Threshold.ThresholdMlDsaAndToprf.Ext6RabinField
 import all Qsag.Protocol.Threshold.ThresholdMlDsaAndToprf.ShamirAndSeedExpansion
+import all Qsag.Cred.TabAllowance
 import all Qsag.Custody.CommitteeHandoffAndDealerlessDkg
 import all Qsag.Custody.CustodySuiteFull
 import all Qsag.Custody.DistributedAuthRun
@@ -618,6 +619,7 @@ run_cmd do
     `Qsag.Protocol.Threshold.ThresholdMlDsaAndToprf.DkgAndSigning,
     `Qsag.Protocol.Threshold.ThresholdMlDsaAndToprf.Ext6RabinField,
     `Qsag.Protocol.Threshold.ThresholdMlDsaAndToprf.ShamirAndSeedExpansion,
+    `Qsag.Cred.TabAllowance,
     `Qsag.Custody.CommitteeHandoffAndDealerlessDkg,
     `Qsag.Custody.CustodySuiteFull,
     `Qsag.Custody.DistributedAuthRun,
@@ -940,3 +942,9 @@ run_cmd do
 #print axioms Qsag.JortsKeccak.deployed_profiles_expected_trials
 #print axioms Qsag.JortsKeccak.ev80_1tx_classical_159bit_and_qrom_80bit_bounds
 #print axioms Qsag.JortsKeccak.std128_classical_254_9bit_and_qrom_128bit_bounds
+#print axioms Qsag.Cred.TabAllowance.tab_conservation_invariant
+#print axioms Qsag.Cred.TabAllowance.total_payee_payout_le_total_budget
+#print axioms Qsag.Cred.TabAllowance.honest_payee_never_underpaid
+#print axioms Qsag.Cred.TabAllowance.payword_chain_sound_or_collision
+#print axioms Qsag.Cred.TabAllowance.unilateral_worker_stitch_breaks_conservation
+#print axioms Qsag.Cred.TabAllowance.crashed_worker_lockup_bounded
