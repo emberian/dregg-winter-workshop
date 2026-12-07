@@ -2,7 +2,7 @@ import Spec.Prelude
 import Spec.PreDecryptSketch
 
 /-!
-# `(t, N, e)` threshold decryption: perfect simulator from `(ct, U)` alone
+# `(t, N, e)` threshold decryption: exact-phase simulator from `(ct, U)` alone
 
 Model of one NTT slot of the `(t, N, e)` Shamir quorum (`enclave_quorum.rs`). Ring operations on
 `R_Q` are slot-wise in the NTT basis and each slot draws its own sharing, mask and pad coins, so a
@@ -24,7 +24,7 @@ decryption phases `U_s = c0_s + c1_s · sk`. It receives neither `sk` nor `L`. I
 coins `(a', b', pads')`, shares `0` instead of `sk`, interpolates
 `D'_s` through `(0, U_s - c0_s)` and `(α_C k, c1_s σ_k + ζ_{s,k})`, and outputs `D'_s(α_j)`.
 
-**Theorem** `threshold_quorum_indcpad_simulation`: an explicit coin map `simCoinMap` is a two-sided
+**Theorem** `threshold_quorum_phase_simulation`: an explicit coin map `simCoinMap` is a two-sided
 bijection, and `realView sk cts coins = simView cts (phase sk cts) (simCoinMap sk coins)` for EVERY
 ciphertext list and every coin. Uniform coins therefore give identically distributed real and
 simulated views. The coin map does not depend on the ciphertexts, so the same identity holds when
@@ -34,11 +34,13 @@ the adversary chooses `ct_s` adaptively from the views of sessions `< s`. For ev
 
 **Boundary.** `U_s` is the exact phase, which includes the RLWE noise. So the reduction is to
 single-key RLWE security with a phase-revealing decryption oracle. That matches the task's
-`(public_ct, exact_inner_product U0)` interface, but it is not IND-CPA^D with message-only
-decryption. Getting there needs noise flooding of the combined output, which is not modelled.
+`(public_ct, exact_inner_product U0)` interface (reducing threshold corruption + `≤ e` blame
+receipts to single-key phase-revealing RLWE). For full smudged message-only `IND-CPA^D` security via
+`(t, N) → (t, t)` share conversion and 12-uniform Irwin–Hall noise flooding (`σ = 2^56`), see
+`Dsig.Crypto.GaloisRingRlweFba`.
 -/
 
-namespace Spec.ThresholdQuorumIndCpaD
+namespace Spec.ThresholdQuorumPhaseSim
 
 open Spec.Prelude
 open Spec.StreamReinsPire
@@ -148,7 +150,7 @@ theorem evalPoly_partialPoly {t : Nat} (sk c1 : F) (a b : Fin t → F) (z : F) :
 theorem add_sub_cancel_left' (x y : F) : K.sub (K.add x y) x = y := by
   rw [K.sub_eq_add_neg, K.add_comm x y, K.add_assoc, K.add_neg_cancel, K.add_zero]
 
-/-- **`threshold_quorum_indcpad_simulation`.** For `t` corrupt parties at distinct nonzero points,
+/-- **`threshold_quorum_phase_simulation`.** For `t` corrupt parties at distinct nonzero points,
     `m ≤ e` opened receipts on distinct pad slots, any secret-dependent leaf map `L` and any `sk`:
     1. `simCoinMap` is a two-sided bijection on the coin space;
     2. for EVERY list of ciphertexts and EVERY coin, the real joint view (corrupt shares, corrupt
@@ -156,7 +158,7 @@ theorem add_sub_cancel_left' (x y : F) : K.sub (K.add x y) x = y := by
        coins, the simulator seeing only `(cts, U = c0 + c1·sk)`;
     3. hence every distinguisher's output on the real session equals `reductionB`'s output on the
        corresponding single-key coins. -/
-theorem threshold_quorum_indcpad_simulation {t N q m e : Nat}
+theorem threshold_quorum_phase_simulation {t N q m e : Nat}
     (α : Fin N → F) (hα_nz : ∀ j, α j ≠ K.zero) (hα_inj : Function.Injective α)
     (cor : Fin t → Fin N) (hcor : Function.Injective cor)
     (hm : m ≤ e) (slot : Fin m → Fin e) (hslot : Function.Injective slot)
@@ -214,7 +216,7 @@ end Simulation
 
 /-- Non-vacuity at the shipped modulus: `𝔽_{Q_STREAM}`, `(t, N, e) = (1, 3, 1)`, party points
     `1, 2, 3`, party `0` corrupt, one opened receipt. -/
-theorem threshold_quorum_indcpad_simulation_q_stream_1_3_1 (q : Nat)
+theorem threshold_quorum_phase_simulation_q_stream_1_3_1 (q : Nat)
     (L : Fin Q_STREAM → Fin 1 → Fin Q_STREAM) (sk : Fin Q_STREAM) :
     let α : Fin 3 → Fin Q_STREAM := fun j => ⟨j.val + 1, by unfold Q_STREAM; omega⟩
     let cor : Fin 1 → Fin 3 := fun _ => 0
@@ -223,7 +225,7 @@ theorem threshold_quorum_indcpad_simulation_q_stream_1_3_1 (q : Nat)
       realView α cor slot L sk cts ρ =
         simView α cor slot cts (phase sk cts) (simCoinMap α cor slot L sk ρ) := by
   intro α cor slot
-  refine (threshold_quorum_indcpad_simulation α ?_ ?_ cor ?_ (Nat.le_refl 1) slot ?_ L sk).2.2.1
+  refine (threshold_quorum_phase_simulation α ?_ ?_ cor ?_ (Nat.le_refl 1) slot ?_ L sk).2.2.1
   · intro j h
     have := congrArg Fin.val h
     exact absurd this (by simp [α])
@@ -234,4 +236,4 @@ theorem threshold_quorum_indcpad_simulation_q_stream_1_3_1 (q : Nat)
   · intro i j _; exact Subsingleton.elim i j
   · intro i j _; exact Subsingleton.elim i j
 
-end Spec.ThresholdQuorumIndCpaD
+end Spec.ThresholdQuorumPhaseSim

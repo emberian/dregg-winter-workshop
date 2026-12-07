@@ -650,6 +650,135 @@ theorem straightline_ivc_error_bound {Ω : Type} (coins : List Ω) (H : Nat)
     grind
   grind
 
+theorem mem_zip_snd {A B : Type} : ∀ (l₁ : List A) (l₂ : List B) {x : A} {y : B},
+    (x, y) ∈ List.zip l₁ l₂ → y ∈ l₂
+  | [], _, _, _, h => by simp at h
+  | _, [], _, _, h => by simp at h
+  | _ :: as, _ :: bs, _, _, h => by
+    simp only [List.zip_cons_cons, List.mem_cons] at h
+    rcases h with heq | hmem
+    · cases heq; exact List.mem_cons_self
+    · exact List.mem_cons_of_mem _ (mem_zip_snd as bs hmem)
+
+theorem zip_collision_implies_hasDup {Q_ty D_ty : Type} [DecidableEq D_ty] :
+    ∀ (qs : List Q_ty) (ds : List D_ty) {a b : Q_ty} {r : D_ty},
+      a ≠ b → (a, r) ∈ List.zip qs ds → (b, r) ∈ List.zip qs ds → hasDup ds = true
+  | [], _, _, _, _, _, ha, _ => by simp at ha
+  | _, [], _, _, _, _, ha, _ => by simp at ha
+  | _ :: qs, _ :: ds, _, _, _, hne, ha, hb => by
+    simp only [List.zip_cons_cons, List.mem_cons] at ha hb
+    simp only [hasDup, Bool.or_eq_true, decide_eq_true_eq]
+    rcases ha with ha0 | ha' <;> rcases hb with hb0 | hb'
+    · cases ha0; cases hb0; exact absurd rfl hne
+    · cases ha0; exact Or.inl (mem_zip_snd qs ds hb')
+    · cases hb0; exact Or.inl (mem_zip_snd qs ds ha')
+    · exact Or.inr (zip_collision_implies_hasDup qs ds hne ha' hb')
+
+/-- Cartesian product of finite coin lists (RO digest draws × interactive step coins). -/
+def ivcCoinPairs {A B : Type} (la : List A) (lb : List B) : List (A × B) :=
+  la.flatMap fun a => lb.map fun b => (a, b)
+
+theorem ivcCoinPairs_length {A B : Type} (la : List A) (lb : List B) :
+    (ivcCoinPairs la lb).length = la.length * lb.length := by
+  unfold ivcCoinPairs
+  induction la with
+  | nil => simp
+  | cons _ la ih =>
+    simp only [List.flatMap_cons, List.length_append, List.length_map, ih, List.length_cons,
+      Nat.succ_mul]; omega
+
+theorem ivcCoinPairs_filter_fst_length {A B : Type} (la : List A) (lb : List B) (p : A → Bool) :
+    ((ivcCoinPairs la lb).filter fun c => p c.1).length = (la.filter p).length * lb.length := by
+  unfold ivcCoinPairs
+  induction la with
+  | nil => simp
+  | cons a la ih =>
+    rw [List.flatMap_cons, List.filter_append, List.length_append, ih, List.filter_cons]
+    rw [List.filter_map, List.length_map]
+    cases hp : p a
+    · have e : (lb.filter ((fun c : A × B => p c.1) ∘ fun b => (a, b))) = [] :=
+        List.filter_eq_nil_iff.mpr fun b _ => by simp [Function.comp, hp]
+      rw [e]; simp
+    · have e : (lb.filter ((fun c : A × B => p c.1) ∘ fun b => (a, b))) = lb :=
+        List.filter_eq_self.mpr fun b _ => by simp [Function.comp, hp]
+      rw [e]; simp only [hp, ↓reduceIte, List.length_cons, Nat.succ_mul]; omega
+
+/-- **End-to-end `extractIvcChain` soundness implication (`extractIvcChain_unreachable_accept_implies_coll_or_bad`).**
+For ANY execution coin `ω`, let `log := List.zip (queriesOf ω) (digestsOf ω)`. If `cur` is
+unreachable from `g` in `H + 1` valid steps (`∀ ss, ¬ ValidChain stepOk g cur H ss`) and
+`StepSound` holds at `ω` with coin-bound step bad events `fun k _ _ => badAt k ω = true`, then tip
+acceptance `acceptsOf ω vk g cur H (rootOf ω) = true` implies a digest collision
+`hasDup (digestsOf ω) = true` OR a step round-by-round bad event at some height `k < H + 1`
+— proved directly via `extractIvcChain` with NO external `hfail` hypothesis. -/
+theorem extractIvcChain_unreachable_accept_implies_coll_or_bad
+    {S Q_ty D_ty Ω : Type} [DecidableEq S] [DecidableEq Q_ty] [DecidableEq D_ty]
+    (decode : Q_ty → StepWit S D_ty) (stepOk : S → S → Bool)
+    (queriesOf : Ω → List Q_ty) (digestsOf : Ω → List D_ty)
+    (acceptsOf : Ω → D_ty → S → S → Nat → D_ty → Bool)
+    (badAt : Nat → Ω → Bool) (rootOf : Ω → D_ty)
+    (vk : D_ty) (g cur : S) (H : Nat)
+    (hunreach : ∀ ss, ¬ ValidChain stepOk g cur H ss)
+    (hstep : ∀ ω, StepSound (List.zip (queriesOf ω) (digestsOf ω)) decode stepOk
+      (fun v g0 c0 h r => acceptsOf ω v g0 c0 h r = true)
+      (fun k _ _ => badAt k ω = true) vk g)
+    (ω : Ω) (hacc : acceptsOf ω vk g cur H (rootOf ω) = true) :
+    hasDup (digestsOf ω) = true ∨ (List.range (H + 1)).any (fun k => badAt k ω) = true := by
+  rcases straightline_ivc_knowledge_sound (List.zip (queriesOf ω) (digestsOf ω)) decode stepOk
+    (fun v g0 c0 h r => acceptsOf ω v g0 c0 h r = true) (fun k _ _ => badAt k ω = true)
+    vk g (hstep ω) H cur (rootOf ω) hacc with
+    ⟨ss, _, hv⟩ | ⟨a, b, _, _, hne, ha, hb⟩ | ⟨_, k, _, _, hk, hbad⟩
+  · exact absurd hv (hunreach ss)
+  · exact Or.inl (zip_collision_implies_hasDup (queriesOf ω) (digestsOf ω) hne ha hb)
+  · exact Or.inr (List.any_eq_true.mpr ⟨k, List.mem_range.mpr (by omega), hbad⟩)
+
+/-- **Composed end-to-end straight-line IVC soundness bound (`extractIvcChain_unreachable_accept_bound`).**
+Over the joint coin space `AllCoins = ivcCoinPairs (tuples digests Q) stepCoins` (`Q` uniform
+random-oracle digest draws from `digests` with `digests.Nodup`, paired with step verifier coins),
+if each height `k ≤ H` has RBR bad-event rate `≤ εnum / εden` and `cur` is unreachable from `g`
+in `H + 1` steps, then the verifier accepts `cur` on at most
+`(H + 1) · (εnum / εden) + Q (Q - 1) / (2 · |digests|)` of `AllCoins` — derived end-to-end from
+`extractIvcChain`, `union_bound_heights`, and `birthday_collision_count` without a free `hfail`
+hypothesis. -/
+theorem extractIvcChain_unreachable_accept_bound
+    {S Q_ty D_ty StepCoin : Type} [DecidableEq S] [DecidableEq Q_ty] [DecidableEq D_ty]
+    (digests : List D_ty) (hNodup : digests.Nodup) (Q : Nat) (stepCoins : List StepCoin)
+    (decode : Q_ty → StepWit S D_ty) (stepOk : S → S → Bool)
+    (queriesOf : List D_ty × StepCoin → List Q_ty)
+    (acceptsOf : List D_ty × StepCoin → D_ty → S → S → Nat → D_ty → Bool)
+    (badAt : Nat → List D_ty × StepCoin → Bool) (rootOf : List D_ty × StepCoin → D_ty)
+    (vk : D_ty) (g cur : S) (H : Nat)
+    (hunreach : ∀ ss, ¬ ValidChain stepOk g cur H ss)
+    (hstep : ∀ ω, StepSound (List.zip (queriesOf ω) ω.1) decode stepOk
+      (fun v g0 c0 h r => acceptsOf ω v g0 c0 h r = true)
+      (fun k _ _ => badAt k ω = true) vk g)
+    (εnum εden : Nat)
+    (hbad : ∀ k, k < H + 1 →
+      ((ivcCoinPairs (tuples digests Q) stepCoins).filter (badAt k)).length * εden ≤
+        εnum * (ivcCoinPairs (tuples digests Q) stepCoins).length) :
+    let AllCoins := ivcCoinPairs (tuples digests Q) stepCoins
+    (AllCoins.filter fun ω => acceptsOf ω vk g cur H (rootOf ω)).length *
+      (εden * (2 * digests.length)) ≤
+      ((H + 1) * εnum * (2 * digests.length) + Q * (Q - 1) * εden) * AllCoins.length := by
+  intro AllCoins
+  have hcoll : (AllCoins.filter fun ω => hasDup ω.1).length * (2 * digests.length) ≤
+      Q * (Q - 1) * AllCoins.length := by
+    rw [ivcCoinPairs_filter_fst_length, ivcCoinPairs_length, tuples_length]
+    cases Q with
+    | zero => simp [tuples, hasDup]
+    | succ Q' =>
+      have hb := birthday_collision_count digests hNodup (Q' + 1)
+      simp only [Nat.add_sub_cancel] at hb ⊢
+      have hpow : digests.length ^ (Q' + 1) = digests.length ^ Q' * digests.length :=
+        Nat.pow_succ digests.length Q'
+      rw [hpow]
+      have hm := Nat.mul_le_mul_right (digests.length * stepCoins.length) hb
+      grind
+  exact straightline_ivc_error_bound AllCoins H
+    (fun ω => acceptsOf ω vk g cur H (rootOf ω)) badAt (fun ω => hasDup ω.1)
+    (fun ω hacc => extractIvcChain_unreachable_accept_implies_coll_or_bad
+      decode stepOk queriesOf Prod.fst acceptsOf badAt rootOf vk g cur H hunreach hstep ω hacc)
+    εnum εden (Q * (Q - 1)) (2 * digests.length) hbad hcoll
+
 end Errors
 
 /-! ## 5. Negative tooth: a hash collision forges an unreachable state -/
@@ -739,6 +868,11 @@ end Tooth
 /-- info: 'PanZk.Zkvm.StraightlineIvcReduction.lookupRoot_collision' depends on axioms: [propext] -/
 #guard_msgs in
 #print axioms lookupRoot_collision
+/-- info: 'PanZk.Zkvm.StraightlineIvcReduction.extractIvcChain_unreachable_accept_bound' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms extractIvcChain_unreachable_accept_bound
 
 end PanZk.Zkvm.StraightlineIvcReduction
 

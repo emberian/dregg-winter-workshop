@@ -769,11 +769,19 @@ fn read_u32_at(bytes: &[u8], idx: usize) -> u32 {
     u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
 }
 
-/// Variant `1` (`DROPLET_FREIVALDS`): verifies `stmt.kind == CorruptDropletStrip`, recomputes
-/// `strip_values_digest -> commitment_header -> stmt.payload_digest` over `y_strip`, derives
-/// Fiat-Shamir `gamma` from `commitment_header`, and requires `<gamma, y_strip> != spark_hint_eval`
-/// in `F_{M31}`. Because `y_strip` is committed inside `commitment_header` and `spark_hint_eval` is
-/// committed inside `stmt.payload_digest`, no challenger witness choice can frame an honest strip.
+/// Variant `1` (`DROPLET_FREIVALDS`): 1-tx inline self-consistency court verifying
+/// `stmt.kind == CorruptDropletStrip`, recomputing `strip_values_digest -> commitment_header ->
+/// stmt.payload_digest` over `y_strip`, deriving post-commitment Fiat-Shamir `gamma` from
+/// `commitment_header`, and convicting iff `<gamma, y_strip> != spark_hint_eval` in `F_{M31}`.
+///
+/// Scope note: Variant `1` convicts self-inconsistency between a worker's committed `y_strip` and
+/// its signed `spark_hint_eval` (`<= 1` tx), while Variant `2` (`DROPLET_SIGNED_RESPONSE`) convicts
+/// inline sub-strip `(query * strip)[bad_flat] != values[bad_flat]` mismatches fitting in one SBF
+/// transaction. Ground-truth matrix-vector/matmul faults against external committed model weights
+/// at arbitrary layer shapes are adjudicated interactively via the 2-round `Dispute58` column
+/// bisection court (`dreggference-col-dispute`), not this 1-tx inline check. Because `y_strip` is
+/// committed inside `commitment_header` and `spark_hint_eval` inside `stmt.payload_digest`, no
+/// challenger witness choice can frame an honest strip.
 #[cfg_attr(target_os = "solana", inline(never))]
 fn verify_droplet_freivalds(stmt: &FraudStatement, body: &[u8]) -> bool {
     if stmt.kind != FraudKind::CorruptDropletStrip || body.len() < 40 {

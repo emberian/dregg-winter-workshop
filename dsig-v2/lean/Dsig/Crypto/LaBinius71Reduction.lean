@@ -854,6 +854,79 @@ theorem missing_root_check_allows_rogue_witness :
 
 end RootGame
 
+/-- Concrete `SLB1` inner verifier at committed root `R`: `R` commits to Tier-0 row commitments
+`t` (up to `tier1Break`), `z` is the integer-folded Tier-0 witness extracted by Tier-1 `OuterLab`
+whose parity projection passes `pi2 (Σ_j lift01(beta_j) z_j) = Σ_i pi2(c_i) Y_i`, and either `z`
+agrees with the honest integer fold `Σ_i c_i W_{ij}` of `R`'s canonical row witness `W` or a
+second transcript fork provides an inconsistent relaxed opening `(w, d)` of some row `i₀ < m`
+(`A w = d t_{i₀}` with `w_j ≠ d W_{i₀,j}`). -/
+def slb1InnerAccepts {Root : Type}
+    (A : Nat → Nat → R243) (m n kappa : Nat)
+    (RowWitnessOf : Root → (Nat → Nat → R243) → (Nat → Nat → R243) → Prop)
+    (tier1Break : Prop)
+    (R : Root) (stmt : (Nat → Gf162) × (Nat → Gf162))
+    (z : Nat → R243) (c : Nat → R243) : Prop :=
+  tier1Break ∨
+    ∃ (t : Nat → Nat → R243) (W : Nat → Nat → R243),
+      RowWitnessOf R t W ∧
+      (∀ i, i < m → ∀ k, k < kappa → matVec A n (W i) k = t i k) ∧
+      pi2 (dotN n (fun j => lift01 (stmt.1 j)) z) = dotN m (fun i => pi2 (c i)) stmt.2 ∧
+      ((∀ j, j < n → z j = dotN m c (fun i => W i j)) ∨
+        ∃ (i₀ : Nat) (w : Nat → R243) (d : R243),
+          i₀ < m ∧ (∀ k, k < kappa → matVec A n w k = mul d (t i₀ k)) ∧
+          ∃ j, j < n ∧ w j ≠ mul d (W i₀ j))
+
+/-- **Concrete `SLB1` committed-root soundness (`slb1_committedRoot_concrete_sound`).**
+Composes `verifyOpening true` (`proofRoot = expectedRoot`), `inconsistent_opening_gives_sis` (§5),
+and `parity_check_binds_row_evals` (§4) with NO abstract `hinner` hypothesis: if `expectedRoot`
+commits uniquely to `(t₀, W₀)` (up to `tier1Break`), then any accepting `SLB1` proof yields:
+1. a Tier-1 binding/extraction break `tier1Break`, OR
+2. an explicit nonzero Tier-0 Module-SIS solution `x` (`A x = 0` and `∃ j < n, x_j ≠ 0`), OR
+3. the concrete `GF(2^162)` parity Schwartz–Zippel zero-dot relation
+   `Σ_i pi2(c_i) (Y_i - Σ_j beta_j pi2(W_{0,i,j})) = 0` (which for `Y ≠ Ytrue` is bounded `< 2^-129`
+   under 64-trial grinding by `rowFold_grind64_sound` / `rowFold_grind64_error_lt_2_128`). -/
+theorem slb1_committedRoot_concrete_sound {Root : Type}
+    (A : Nat → Nat → R243) (m n kappa : Nat)
+    (RowWitnessOf : Root → (Nat → Nat → R243) → (Nat → Nat → R243) → Prop)
+    (tier1Break : Prop)
+    (hbind : ∀ R t W t' W', RowWitnessOf R t W → RowWitnessOf R t' W' →
+      (t = t' ∧ W = W') ∨ tier1Break)
+    (expectedRoot proofRoot : Root)
+    (t₀ W₀ : Nat → Nat → R243) (hR₀ : RowWitnessOf expectedRoot t₀ W₀)
+    (beta Y : Nat → Gf162)
+    (z c : Nat → R243)
+    (hacc : verifyOpening true (slb1InnerAccepts A m n kappa RowWitnessOf tier1Break)
+      expectedRoot (beta, Y) proofRoot z c) :
+    tier1Break ∨
+    (∃ x : Nat → R243, (∀ k, k < kappa → matVec A n x k = zero) ∧ ∃ j, j < n ∧ x j ≠ zero) ∨
+    dotN m (fun i => pi2 (c i)) (fun i => sub (Y i) (dotN n beta (fun j => pi2 (W₀ i j)))) = zero := by
+  obtain ⟨hroot, hin⟩ := hacc
+  have hr := hroot rfl
+  subst hr
+  rcases hin with h1 | ⟨t, W, hRW, hAW, hpar, hfold⟩
+  · exact Or.inl h1
+  · rcases hbind _ t W t₀ W₀ hRW hR₀ with ⟨rfl, rfl⟩ | h1
+    · rcases hfold with hz | ⟨i₀, w, d, hi₀, hrel, hincons⟩
+      · right; right
+        have hzeq : dotN n (fun j => lift01 (beta j)) z =
+            dotN n (fun j => lift01 (beta j)) (fun j => dotN m c (fun i => W i j)) := by
+          unfold dotN
+          have hlist : ∀ l : List Nat, (∀ j ∈ l, z j = dotN m c (fun i => W i j)) →
+              l.foldr (fun j acc => add (mul (lift01 (beta j)) (z j)) acc) zero =
+              l.foldr (fun j acc => add (mul (lift01 (beta j)) (dotN m c (fun i => W i j))) acc) zero := by
+            intro l hl
+            induction l with
+            | nil => rfl
+            | cons j js ih =>
+              simp only [List.foldr_cons]
+              rw [hl j List.mem_cons_self, ih (fun j' hj' => hl j' (List.mem_cons_of_mem j hj'))]
+          exact hlist (List.range n) (fun j hj => hz j (List.mem_range.mp hj))
+        rw [hzeq] at hpar
+        exact parity_check_binds_row_evals m n c W beta Y hpar
+      · right; left
+        exact ⟨_, inconsistent_opening_gives_sis A n kappa (t i₀) (W i₀) w d hrel (hAW i₀ hi₀) hincons⟩
+    · exact Or.inl h1
+
 /-- **Parity-binding error with 64-trial grinding is `< 2^-128`.** The row-fold term
 `64 / C(162, 46) < 2^-129`, leaving `> 2^-129` of the `2^-128` budget for the remaining
 `GF(2^320)` sumcheck and `OuterLab` terms. -/
