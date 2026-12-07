@@ -23,7 +23,7 @@
 //! `g(0) + g(1) = c1 + c2`, so `c1 = claim + c2`.
 
 use dsig_binfield::ext::pair_products_c02;
-use dsig_binfield::poly::{eq_table, fold};
+use dsig_binfield::poly::{eq_eval, eq_table, fold};
 use dsig_binfield::{BinExt, BinTranscript};
 use dsig_field::rng::XofRng;
 
@@ -243,6 +243,308 @@ impl CoVerifier for Wiring {
             w ^= e[self.equal.len() + k] * at(p);
         }
         if claim != w * proof.value {
+            return Err(WiringError::Final);
+        }
+        Ok(vec![(point, proof.value)])
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// 64-bit word wiring (`WordWiring`)
+// ------------------------------------------------------------------------------------------------
+
+pub const LABEL_WORD_WIRING: &[u8] = b"dsig-spine/word-wiring";
+pub const LABEL_WORD_WIRING_ROUND: &[u8] = b"dsig-spine/word-wiring/round";
+pub const LABEL_WORD_WIRING_VALUE: &[u8] = b"dsig-spine/word-wiring/value";
+
+/// Copy and constant constraints on aligned 64-bit table words (`0 .. layout.words()`).
+///
+/// Enforces `table.words[wp] == table.words[wq]` across all 64 bits and
+/// `table.words[wp] == const_u64` across all 64 bits in `O(M + n)` verifier work (`64x` fewer
+/// constraints than bit-level [`Wiring`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WordWiring {
+    pub equal_words: Vec<(usize, usize)>,
+    pub fixed_words: Vec<(usize, u64)>,
+}
+
+/// Proof produced by [`WordWiring`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WordWiringProof {
+    pub rounds: Vec<[BinExt; 2]>,
+    /// `m~(rho)`.
+    pub value: BinExt,
+}
+
+impl WordWiringProof {
+    pub fn byte_len(&self) -> usize {
+        dsig_binfield::BIN_EXT_BYTES * (2 * self.rounds.len() + 1)
+    }
+
+    /// Length of [`Self::to_bytes`]: `u32` round count followed by [`Self::byte_len`].
+    pub fn wire_len(&self) -> usize {
+        4 + self.byte_len()
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.wire_len());
+        let rounds = u32::try_from(self.rounds.len()).expect("fewer than 2^32 rounds");
+        out.extend_from_slice(&rounds.to_le_bytes());
+        for [c0, c2] in &self.rounds {
+            out.extend_from_slice(&c0.to_bytes());
+            out.extend_from_slice(&c2.to_bytes());
+        }
+        out.extend_from_slice(&self.value.to_bytes());
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        const E: usize = dsig_binfield::BIN_EXT_BYTES;
+        let (count, rest) = bytes.split_first_chunk::<4>()?;
+        let rounds = u32::from_le_bytes(*count) as usize;
+        if rest.len() != rounds.checked_mul(2 * E)?.checked_add(E)? {
+            return None;
+        }
+        let ext = |i: usize| BinExt::from_bytes(rest[i * E..(i + 1) * E].try_into().expect("40 bytes"));
+        Some(Self { rounds: (0..rounds).map(|r| [ext(2 * r), ext(2 * r + 1)]).collect(), value: ext(2 * rounds) })
+    }
+}
+
+impl WordWiring {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn equal(&mut self, wp: usize, wq: usize) {
+        self.equal_words.push((wp, wq));
+    }
+
+    pub fn equal_word(&mut self, wp: usize, wq: usize) {
+        self.equal_words.push((wp, wq));
+    }
+
+    pub fn equal_run(&mut self, wp: usize, wq: usize, len_words: usize) {
+        self.equal_words.extend((0..len_words).map(|i| (wp + i, wq + i)));
+    }
+
+    pub fn equal_word_run(&mut self, wp: usize, wq: usize, len_words: usize) {
+        self.equal_run(wp, wq, len_words);
+    }
+
+    pub fn fix(&mut self, wp: usize, value: u64) {
+        self.fixed_words.push((wp, value));
+    }
+
+    pub fn fix_word(&mut self, wp: usize, value: u64) {
+        self.fixed_words.push((wp, value));
+    }
+
+    pub fn fix_words(&mut self, wp: usize, values: &[u64]) {
+        self.fixed_words.extend(values.iter().copied().enumerate().map(|(i, v)| (wp + i, v)));
+    }
+
+    /// Whether `table` satisfies every 64-bit word copy and constant constraint.
+    pub fn holds(&self, table: &Bits<'_>) -> bool {
+        let num_words = table.layout.words();
+        self.equal_words.iter().all(|&(wp, wq)| wp < num_words && wq < num_words && table.words[wp] == table.words[wq])
+            && self.fixed_words.iter().all(|&(wp, c)| wp < num_words && table.words[wp] == c)
+    }
+
+    fn count(&self) -> usize {
+        self.equal_words.len() + self.fixed_words.len()
+    }
+
+    /// Canonical 32-byte `TurboSHAKE256` (`DOMAIN_GATE_TABLE`) digest of the public word wiring
+    /// constraints (`u64_le(equal_len) || u64_le(fixed_len) || equal_pairs || fixed_pairs`),
+    /// keeping Fiat-Shamir absorption `O(1)` (`32` bytes) for recursive in-circuit verification.
+    pub fn digest(&self) -> [u8; 32] {
+        let mut bytes = Vec::with_capacity(16 + 16 * (self.equal_words.len() + self.fixed_words.len()));
+        bytes.extend_from_slice(&(self.equal_words.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&(self.fixed_words.len() as u64).to_le_bytes());
+        for &(wp, wq) in &self.equal_words {
+            bytes.extend_from_slice(&(wp as u64).to_le_bytes());
+            bytes.extend_from_slice(&(wq as u64).to_le_bytes());
+        }
+        for &(wp, c) in &self.fixed_words {
+            bytes.extend_from_slice(&(wp as u64).to_le_bytes());
+            bytes.extend_from_slice(&c.to_le_bytes());
+        }
+        let mut out = [0u8; 32];
+        dsig_field::keccak::turboshake256(&bytes, dsig_field::keccak::DOMAIN_GATE_TABLE, &mut out);
+        out
+    }
+
+    /// Absorb the 32-byte constraint digest and draw `(e_i, tau_b)` where `e_i = eq(tau_i, i)` and `tau_b in E^6`.
+    fn weights(&self, layout: &Layout, t: &mut BinTranscript) -> Result<(Vec<BinExt>, Vec<BinExt>), WiringError> {
+        let num_words = layout.words();
+        if self.equal_words.iter().any(|&(wp, wq)| wp >= num_words || wq >= num_words)
+            || self.fixed_words.iter().any(|&(wp, _)| wp >= num_words)
+        {
+            return Err(WiringError::Position);
+        }
+        t.absorb(LABEL_WORD_WIRING, &self.digest());
+        let mu = self.count().max(1).next_power_of_two().trailing_zeros() as usize;
+        let tau_i = t.challenge_exts(mu);
+        let tau_b = t.challenge_exts(6);
+        Ok((eq_table(&tau_i), tau_b))
+    }
+
+    /// `sum_{k} e_{E + k} * mle_u64(c_k, tau_b)` computed in 64 field multiplications.
+    fn target(&self, e: &[BinExt], eq_tau_b: &[BinExt]) -> BinExt {
+        let base = self.equal_words.len();
+        let mut bit_acc = [BinExt::ZERO; 64];
+        for (k, &(_, mut c)) in self.fixed_words.iter().enumerate() {
+            let ek = e[base + k];
+            while c != 0 {
+                let b = c.trailing_zeros() as usize;
+                bit_acc[b] ^= ek;
+                c &= c - 1;
+            }
+        }
+        (0..64).fold(BinExt::ZERO, |acc, b| acc ^ (eq_tau_b[b] * bit_acc[b]))
+    }
+}
+
+impl CoProver for WordWiring {
+    type Proof = WordWiringProof;
+    type Error = WiringError;
+
+    fn prove(&self, table: &Bits<'_>, _rng: &mut XofRng, t: &mut BinTranscript) -> Result<(WordWiringProof, Vec<Claim>), WiringError> {
+        let n = table.layout.bit_vars();
+        let num_words = table.layout.words();
+        let (e, tau_b) = self.weights(table.layout, t)?;
+        let eq_tau_b = eq_table(&tau_b);
+        let mut claim = self.target(&e, &eq_tau_b);
+
+        // Accumulate word-level weights `W_word[w]` (`1/64` of bit-table size) and 64-element bit sum
+        // `S[b] = sum_w W_word[w] * bit(words[w], b)` for the first 6 rounds.
+        let mut w_word = vec![BinExt::ZERO; num_words];
+        for (i, &(wp, wq)) in self.equal_words.iter().enumerate() {
+            w_word[wp] ^= e[i];
+            w_word[wq] ^= e[i];
+        }
+        let base = self.equal_words.len();
+        for (k, &(wp, _)) in self.fixed_words.iter().enumerate() {
+            w_word[wp] ^= e[base + k];
+        }
+
+        let mut s_bits = vec![BinExt::ZERO; 64];
+        for (w_idx, &ww) in w_word.iter().enumerate() {
+            if ww == BinExt::ZERO {
+                continue;
+            }
+            let mut bits = table.words[w_idx];
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                s_bits[b] ^= ww;
+                bits &= bits - 1;
+            }
+        }
+
+        let mut rounds = Vec::with_capacity(n);
+        let mut point = Vec::with_capacity(n);
+
+        // Rounds 0..6: exact rank-1 bit-within-word sumcheck over `eq_tau_b[0..64]` and `s_bits[0..64]`.
+        let mut cur_eq_b = eq_tau_b;
+        for _ in 0..6 {
+            let [c0, c2] = pair_products_c02(&cur_eq_b, &s_bits);
+            t.absorb_ext(LABEL_WORD_WIRING_ROUND, &[c0, c2]);
+            let r = t.challenge_ext();
+            claim = c0 ^ (r * ((claim ^ c2) ^ (r * c2)));
+            rounds.push([c0, c2]);
+            point.push(r);
+            cur_eq_b = fold(&cur_eq_b, r);
+            s_bits = fold(&s_bits, r);
+        }
+        let eq_lo_scale = cur_eq_b[0];
+
+        // Materialize `m_word[w] = mle_u64(table.words[w], point[..6])` via 8-byte LUT and scale `w_word`.
+        let eq6 = eq_table(&point[..6]);
+        let mut lut = [[BinExt::ZERO; 256]; 8];
+        for b in 0..8 {
+            for m in 1usize..256 {
+                let lsb = m.trailing_zeros() as usize;
+                lut[b][m] = lut[b][m & (m - 1)] ^ eq6[8 * b + lsb];
+            }
+        }
+        let mut m_word = vec![BinExt::ZERO; num_words];
+        dsig_field::par::for_each_chunk_mut(&mut m_word, 1 << 11, |off, chunk| {
+            for (i, slot) in chunk.iter_mut().enumerate() {
+                let w = table.words[off + i];
+                if w != 0 {
+                    let bytes = w.to_le_bytes();
+                    let mut acc = lut[0][bytes[0] as usize];
+                    for b in 1..8 {
+                        acc ^= lut[b][bytes[b] as usize];
+                    }
+                    *slot = acc;
+                }
+            }
+        });
+        for ww in &mut w_word {
+            if *ww != BinExt::ZERO {
+                *ww *= eq_lo_scale;
+            }
+        }
+
+        // Rounds 6..n: word-index sumcheck at 1/64 table size.
+        for _ in 6..n {
+            let [c0, c2] = if w_word.len() >= 1 << 12 {
+                dsig_field::sumcheck::quadratic_message(&w_word, &m_word)
+            } else {
+                pair_products_c02(&w_word, &m_word)
+            };
+            t.absorb_ext(LABEL_WORD_WIRING_ROUND, &[c0, c2]);
+            let r = t.challenge_ext();
+            claim = c0 ^ (r * ((claim ^ c2) ^ (r * c2)));
+            rounds.push([c0, c2]);
+            point.push(r);
+            w_word = fold(&w_word, r);
+            m_word = fold(&m_word, r);
+        }
+        let value = m_word[0];
+        t.absorb_ext(LABEL_WORD_WIRING_VALUE, &[value]);
+        Ok((WordWiringProof { rounds, value }, vec![(point, value)]))
+    }
+}
+
+impl CoVerifier for WordWiring {
+    type Proof = WordWiringProof;
+    type Error = WiringError;
+
+    fn verify(&self, layout: &Layout, proof: &WordWiringProof, t: &mut BinTranscript) -> Result<Vec<Claim>, WiringError> {
+        let n = layout.bit_vars();
+        if proof.rounds.len() != n {
+            return Err(WiringError::Shape);
+        }
+        let (e, tau_b) = self.weights(layout, t)?;
+        let eq_tau_b = eq_table(&tau_b);
+        let mut claim = self.target(&e, &eq_tau_b);
+        let mut point = Vec::with_capacity(n);
+        for &[c0, c2] in &proof.rounds {
+            t.absorb_ext(LABEL_WORD_WIRING_ROUND, &[c0, c2]);
+            let r = t.challenge_ext();
+            claim = c0 ^ (r * ((claim ^ c2) ^ (r * c2)));
+            point.push(r);
+        }
+        t.absorb_ext(LABEL_WORD_WIRING_VALUE, &[proof.value]);
+
+        let rho_lo = &point[..6];
+        let rho_hi = &point[6..];
+        let eq_lo_factor = eq_eval(&tau_b, rho_lo);
+        let h = rho_hi.len() / 2;
+        let (lo, hi) = (eq_table(&rho_hi[..h]), eq_table(&rho_hi[h..]));
+        let at_word = |w: usize| lo[w & ((1 << h) - 1)] * hi[w >> h];
+        let mut w_sum = BinExt::ZERO;
+        for (i, &(wp, wq)) in self.equal_words.iter().enumerate() {
+            w_sum ^= e[i] * (at_word(wp) ^ at_word(wq));
+        }
+        let base = self.equal_words.len();
+        for (k, &(wp, _)) in self.fixed_words.iter().enumerate() {
+            w_sum ^= e[base + k] * at_word(wp);
+        }
+        let w_eval = eq_lo_factor * w_sum;
+        if claim != w_eval * proof.value {
             return Err(WiringError::Final);
         }
         Ok(vec![(point, proof.value)])
@@ -662,5 +964,98 @@ mod codec_tests {
             assert_eq!(Reader(&b).rounds(), None, "{bad:?}");
         }
         assert_eq!(Reader(&[1, 2]).finish(), None);
+    }
+}
+
+#[cfg(test)]
+mod word_wiring_tests {
+    use super::*;
+    use crate::spine::{SpineError, SpineProver, SpineVerifier};
+    use dsig_binfield::BinTarget;
+
+    #[test]
+    fn word_wiring_multi_segment_copy_constants_codec_and_tamper_rejection() {
+        let layout = Layout::new(&[("seg_a", 10), ("seg_b", 11), ("seg_c", 9)]).unwrap();
+        let mut rng = XofRng::from_seed([0x71; 32]);
+        let mut words: Vec<u64> = (0..layout.words()).map(|_| rng.next_u64()).collect();
+
+        let ra = layout.word_range(layout.id("seg_a").unwrap());
+        let rb = layout.word_range(layout.id("seg_b").unwrap());
+        let rc = layout.word_range(layout.id("seg_c").unwrap());
+
+        let mut ww = WordWiring::new();
+        // Copy a 5-word run (`BinExt` limbs) from `seg_a` to `seg_b`, plus individual word copies.
+        for i in 0..5 {
+            words[rb.start + 8 + i] = words[ra.start + 3 + i];
+        }
+        ww.equal_word_run(ra.start + 3, rb.start + 8, 5);
+
+        words[rc.start + 7] = words[rb.start + 19];
+        ww.equal_word(rb.start + 19, rc.start + 7);
+
+        // Fix several public constant 64-bit words (including 0, u64::MAX, and arbitrary patterns).
+        let fixed_vals = [0u64, u64::MAX, 0xDEAD_BEEF_CAFE_BABEu64, 0x0123_4567_89AB_CDEFu64];
+        for (idx, &val) in fixed_vals.iter().enumerate() {
+            words[rc.start + idx] = val;
+        }
+        ww.fix_words(rc.start, &fixed_vals);
+
+        let bits_view = Bits { layout: &layout, words: &words };
+        assert!(ww.holds(&bits_view));
+
+        let mut tp = BinTranscript::new(b"test-word-wiring");
+        let mut sp = SpineProver::commit(layout.clone(), words.clone(), BinTarget::Classical128, b"ww", &mut tp).unwrap();
+        let proof = sp.run(&ww, &mut rng, &mut tp).unwrap();
+        let opening = sp.open(&mut tp).unwrap();
+
+        // Codec roundtrip and exact byte-length enforcement.
+        let encoded = proof.to_bytes();
+        assert_eq!(encoded.len(), proof.wire_len());
+        let decoded = WordWiringProof::from_bytes(&encoded).expect("valid WordWiringProof");
+        assert_eq!(decoded, proof);
+        assert!(WordWiringProof::from_bytes(&encoded[..encoded.len() - 1]).is_none());
+        assert!(WordWiringProof::from_bytes(&[encoded.as_slice(), &[0]].concat()).is_none());
+
+        let mut tv = BinTranscript::new(b"test-word-wiring");
+        let mut sv =
+            SpineVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, b"ww", &mut tv).unwrap();
+        sv.run(&ww, &decoded, &mut tv).unwrap();
+        sv.finish(&opening.pcs, &mut tv).unwrap();
+
+        // 1-bit tamper in a copied word must fail with `WiringError::Final`.
+        let mut bad_copy = words.clone();
+        bad_copy[rb.start + 10] ^= 1u64 << 43;
+        assert!(!ww.holds(&Bits { layout: &layout, words: &bad_copy }));
+        let mut tp_bad = BinTranscript::new(b"test-word-wiring-bad-copy");
+        let mut sp_bad =
+            SpineProver::commit(layout.clone(), bad_copy, BinTarget::Classical128, b"ww", &mut tp_bad).unwrap();
+        let bad_proof = sp_bad.run(&ww, &mut rng, &mut tp_bad).unwrap();
+        let bad_open = sp_bad.open(&mut tp_bad).unwrap();
+        let mut tv_bad = BinTranscript::new(b"test-word-wiring-bad-copy");
+        let mut sv_bad =
+            SpineVerifier::new(layout.clone(), &bad_open.commitment, BinTarget::Classical128, b"ww", &mut tv_bad)
+                .unwrap();
+        assert_eq!(sv_bad.run(&ww, &bad_proof, &mut tv_bad), Err(SpineError::Coprocessor(WiringError::Final)));
+
+        // 1-bit tamper in a fixed constant word must also fail with `WiringError::Final`.
+        let mut bad_const = words.clone();
+        bad_const[rc.start + 2] ^= 1u64 << 0;
+        let mut tp_bad2 = BinTranscript::new(b"test-word-wiring-bad-const");
+        let mut sp_bad2 =
+            SpineProver::commit(layout.clone(), bad_const, BinTarget::Classical128, b"ww", &mut tp_bad2).unwrap();
+        let bad_proof2 = sp_bad2.run(&ww, &mut rng, &mut tp_bad2).unwrap();
+        let bad_open2 = sp_bad2.open(&mut tp_bad2).unwrap();
+        let mut tv_bad2 = BinTranscript::new(b"test-word-wiring-bad-const");
+        let mut sv_bad2 =
+            SpineVerifier::new(layout.clone(), &bad_open2.commitment, BinTarget::Classical128, b"ww", &mut tv_bad2)
+                .unwrap();
+        assert_eq!(sv_bad2.run(&ww, &bad_proof2, &mut tv_bad2), Err(SpineError::Coprocessor(WiringError::Final)));
+
+        // Out-of-bounds word index rejected with `WiringError::Position`.
+        let mut oob = WordWiring::new();
+        oob.equal_word(0, layout.words());
+        let mut tp_oob = BinTranscript::new(b"test-word-wiring-oob");
+        let mut sp_oob = SpineProver::commit(layout, words, BinTarget::Classical128, b"ww", &mut tp_oob).unwrap();
+        assert_eq!(sp_oob.run(&oob, &mut rng, &mut tp_oob), Err(SpineError::Coprocessor(WiringError::Position)));
     }
 }

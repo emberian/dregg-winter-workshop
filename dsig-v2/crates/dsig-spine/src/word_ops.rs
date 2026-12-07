@@ -1,5 +1,5 @@
 //! Binius64-style 64-bit word bitwise-AND and shift coprocessors ([`WordAndZkCo`], [`WordAndCo`],
-//! and [`SimdWordAndCo`]) over a flat CSR [`WordSystem`].
+//! [`SimdWordAndCo`], and [`RaggedSimdWordAndCo`]) over a flat CSR [`WordSystem`].
 //!
 //! Each row in a [`WordSystem`] enforces `(A(w) & B(w)) ^ C(w) == 0` simultaneously across all 64
 //! bits of committed 64-bit words, where `A`, `B`, `C` are `GF(2)`-linear combinations of shifted
@@ -18,6 +18,11 @@
 //! * [`SimdWordAndCo`]: transparent SIMD coprocessor proving `B = 2^lane_vars` independent lanes
 //!   of the same [`WordSystem`] in a `6 + word_vars + lane_vars`-bit segment, with rank-1 inner
 //!   collapse so verifier work is `O(|terms| + log B)` independent of `B`.
+//! * [`RaggedSimdWordAndCo`]: transparent ragged multi-region SIMD coprocessor proving `K >= 1`
+//!   active regions of arbitrary heterogeneous `(lane_vars, row_vars, word_vars)` dimensions in
+//!   one shared `W = max_m w_m`-round outer sumcheck (`O(sum_m 2^{w_m})` work and memory, zero
+//!   padding to `2^W`) followed by each region's rank-1 collapsed `6 + word_vars_m`-round inner
+//!   sumcheck.
 //! * [`WordAndZkCo`]: zero-knowledge coprocessor on a `6 + word_vars + 1`-bit segment (`b = 1`
 //!   holds four uniform random blinding quadrants hiding `finals` and the [`Blinding::Segment`]
 //!   claim).
@@ -53,6 +58,12 @@ const LABEL_SIMD_OUTER: &[u8] = b"dsig-spine/simd-word-and/outer";
 const LABEL_SIMD_FINALS: &[u8] = b"dsig-spine/simd-word-and/finals";
 const LABEL_SIMD_INNER: &[u8] = b"dsig-spine/simd-word-and/inner";
 const LABEL_SIMD_VAL: &[u8] = b"dsig-spine/simd-word-and/val";
+
+const LABEL_RAGGED: &[u8] = b"dsig-spine/ragged-simd-word-and";
+const LABEL_RAGGED_OUTER: &[u8] = b"dsig-spine/ragged-simd-word-and/outer";
+const LABEL_RAGGED_FINALS: &[u8] = b"dsig-spine/ragged-simd-word-and/finals";
+const LABEL_RAGGED_INNER: &[u8] = b"dsig-spine/ragged-simd-word-and/inner";
+const LABEL_RAGGED_VAL: &[u8] = b"dsig-spine/ragged-simd-word-and/val";
 
 const BIT_VARS: usize = 6;
 /// Minimum `word_vars` for [`WordAndZkCo`] so each of the 4 blinding quadrants
@@ -1992,6 +2003,698 @@ impl CoVerifier for SimdWordAndCo<'_> {
 }
 
 // ------------------------------------------------------------------------------------------------
+// Ragged characteristic-2 multi-region SIMD coprocessor (`RaggedSimdWordAndCo`)
+// ------------------------------------------------------------------------------------------------
+
+/// Region descriptor for [`RaggedSimdWordAndCo`], pairing a committed spine segment [`SegId`],
+/// `lane_vars` (`B_m = 2^lane_vars` lanes), and its flat CSR [`WordSystem`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RaggedRegionSpec<'a> {
+    pub seg: SegId,
+    pub lane_vars: usize,
+    pub system: &'a WordSystem,
+}
+
+impl<'a> RaggedRegionSpec<'a> {
+    #[inline]
+    pub const fn new(seg: SegId, lane_vars: usize, system: &'a WordSystem) -> Self {
+        Self { seg, lane_vars, system }
+    }
+
+    /// Segment bit dimension `6 + transparent_word_vars + lane_vars`.
+    #[inline]
+    pub fn segment_vars(&self) -> usize {
+        self.system.simd_segment_vars(self.lane_vars)
+    }
+
+    /// Physical outer hypercube dimension `w_m = 6 + transparent_row_vars + lane_vars`.
+    #[inline]
+    pub fn outer_vars(&self) -> usize {
+        BIT_VARS + self.system.transparent_row_vars() + self.lane_vars
+    }
+
+    /// Number of lanes `B_m = 2^lane_vars`.
+    #[inline]
+    pub fn num_lanes(&self) -> usize {
+        1usize << self.lane_vars
+    }
+}
+
+/// Transparent multi-region ragged proof produced by [`RaggedSimdWordAndCo`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RaggedSimdWordAndProof {
+    /// `W = max_m (6 + row_vars_m + lane_vars_m)` shared degree-3 zerocheck rounds (`3` elements per round).
+    pub outer: Vec<Vec<BinExt>>,
+    /// Per-region `[A_m~(r_m), B_m~(r_m), C_m~(r_m)]` at `r_m = r_outer[..w_m]`.
+    pub finals: Vec<[BinExt; 3]>,
+    /// Per-region `6 + word_vars_m` degree-2 rank-1 collapsed inner sumcheck rounds.
+    pub inners: Vec<Vec<[BinExt; 2]>>,
+    /// Per-region final committed segment evaluation `m_{seg,m}~(rho_{step,m} || rho_{lane,m})`.
+    pub seg_vals: Vec<BinExt>,
+}
+
+impl RaggedSimdWordAndProof {
+    /// Number of active regions proved in this ragged batch.
+    #[inline]
+    pub fn num_regions(&self) -> usize {
+        self.finals.len()
+    }
+
+    /// Field-element payload byte length (excluding `u32` framing headers).
+    pub fn byte_len(&self) -> usize {
+        let outer_elems: usize = self.outer.iter().map(Vec::len).sum();
+        let inner_rounds: usize = self.inners.iter().map(Vec::len).sum();
+        let k = self.finals.len();
+        BIN_EXT_BYTES * (outer_elems + 4 * k + 2 * inner_rounds)
+    }
+
+    /// Canonical little-endian binary serialization.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let k = self.finals.len();
+        assert!(k >= 1 && self.inners.len() == k && self.seg_vals.len() == k);
+        let mut w = Writer::default();
+        w.rounds(&self.outer);
+        w.u32(k);
+        for fin in &self.finals {
+            w.exts(fin);
+        }
+        for inner in &self.inners {
+            write_quad_rounds(&mut w, inner);
+        }
+        w.exts(&self.seg_vals);
+        w.0
+    }
+
+    /// Canonical little-endian binary decoder; rejects empty region lists, truncated/trailing bytes,
+    /// and oversized headers prior to buffer allocation.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let mut r = Reader(bytes);
+        let outer = r.rounds()?;
+        let k = r.u32()?;
+        if k == 0 {
+            return None;
+        }
+        let min_rem = k.checked_mul(4 * BIN_EXT_BYTES + 4)?;
+        if r.0.len() < min_rem {
+            return None;
+        }
+        let flat_finals = r.exts(k.checked_mul(3)?)?;
+        let finals: Vec<[BinExt; 3]> = flat_finals.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+        let mut inners = Vec::with_capacity(k);
+        for _ in 0..k {
+            inners.push(read_quad_rounds(&mut r)?);
+        }
+        let seg_vals = r.exts(k)?;
+        r.finish()?;
+        Some(Self { outer, finals, inners, seg_vals })
+    }
+}
+
+struct RaggedPackedRegion {
+    w_m: usize,
+    a_words: Vec<u64>,
+    b_words: Vec<u64>,
+    c_words: Vec<u64>,
+}
+
+/// Ragged characteristic-2 outer degree-3 zerocheck prover over `GF(2^320)`:
+/// proves `sum_{x in {0,1}^W} eq(tau, x) * sum_{m < K} alpha^m * chi_m(x_{w_m..W}) * (A_m(x_{..w_m}) B_m(x_{..w_m}) + C_m(x_{..w_m})) = 0`
+/// in `O(sum_m 2^{w_m})` time and memory with zero array padding to `2^W`.
+fn prove_ragged_outer_zerocheck(
+    w_max: usize,
+    tau: &[BinExt],
+    alpha_pow: &[BinExt],
+    region_words: Vec<RaggedPackedRegion>,
+    label: &[u8],
+    t: &mut BinTranscript,
+) -> (Vec<Vec<BinExt>>, Vec<BinExt>, Vec<[BinExt; 3]>) {
+    let k_reg = region_words.len();
+    assert!(k_reg >= 1 && w_max >= BIT_VARS && tau.len() == w_max && alpha_pow.len() == k_reg);
+
+    let x2 = BinExt::domain_node(2);
+    let x3 = BinExt::domain_node(3);
+
+    let lin_bit = |b0: usize, b1: usize, x: BinExt| -> BinExt {
+        match (b0, b1) {
+            (0, 0) => BinExt::ZERO,
+            (1, 1) => BinExt::ONE,
+            (0, 1) => x,
+            _ => BinExt::ONE ^ x,
+        }
+    };
+    let mut lut2 = [BinExt::ZERO; 64];
+    let mut lut3 = [BinExt::ZERO; 64];
+    for mask in 0..64usize {
+        let (a0, a1) = (mask & 1, (mask >> 1) & 1);
+        let (b0, b1) = ((mask >> 2) & 1, (mask >> 3) & 1);
+        let (c0, c1) = ((mask >> 4) & 1, (mask >> 5) & 1);
+        lut2[mask] = (lin_bit(a0, a1, x2) * lin_bit(b0, b1, x2)) ^ lin_bit(c0, c1, x2);
+        lut3[mask] = (lin_bit(a0, a1, x3) * lin_bit(b0, b1, x3)) ^ lin_bit(c0, c1, x3);
+    }
+
+    // Precompute `suf_tau0[u] = prod_{q = u .. W - 1} (1 + tau[q])` in `O(W)` muls.
+    let mut suf_tau0 = vec![BinExt::ONE; w_max + 1];
+    for q in (0..w_max).rev() {
+        suf_tau0[q] = suf_tau0[q + 1] * (BinExt::ONE ^ tau[q]);
+    }
+
+    // Shared `eq_table(tau)` of size `2^W`: for any `u < 2^{w_m}`, `e_tbl[u]` already equals
+    // `eq(tau[..w_m], u) * prod_{q = w_m .. W - 1} (1 + tau[q])`.
+    let e_tbl = eq_table(tau);
+
+    let mut rounds = Vec::with_capacity(w_max);
+    let mut challenges = Vec::with_capacity(w_max);
+
+    // Round 0: bit-packed scan across all active regions (`w_m >= 6`).
+    let (mut s0, mut s1, mut s2, mut s3) = (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO, BinExt::ZERO);
+    for (m, reg) in region_words.iter().enumerate() {
+        assert!(reg.w_m >= BIT_VARS && reg.w_m <= w_max);
+        let words_m = 1usize << (reg.w_m - BIT_VARS);
+        assert_eq!(reg.a_words.len(), words_m);
+        assert_eq!(reg.b_words.len(), words_m);
+        assert_eq!(reg.c_words.len(), words_m);
+        let [m_s0, m_s1, m_s2, m_s3] = dsig_field::par::fold_range(
+            words_m,
+            256,
+            || [BinExt::ZERO; 4],
+            |mut acc, w_idx| {
+                let (aw, bw, cw) = (reg.a_words[w_idx], reg.b_words[w_idx], reg.c_words[w_idx]);
+                if (aw | bw | cw) == 0 {
+                    return acc;
+                }
+                let base_pair = w_idx << 5;
+                for p in 0..32usize {
+                    let sh = p << 1;
+                    let a_pair = ((aw >> sh) & 3) as usize;
+                    let b_pair = ((bw >> sh) & 3) as usize;
+                    let c_pair = ((cw >> sh) & 3) as usize;
+                    let idx = a_pair | (b_pair << 2) | (c_pair << 4);
+                    if idx == 0 {
+                        continue;
+                    }
+                    let k = base_pair | p;
+                    let (e0, e1) = (e_tbl[2 * k], e_tbl[2 * k + 1]);
+                    if ((a_pair & b_pair ^ c_pair) & 1) != 0 {
+                        acc[0] ^= e0;
+                    }
+                    if ((a_pair & b_pair ^ c_pair) & 2) != 0 {
+                        acc[1] ^= e1;
+                    }
+                    let de = e0 ^ e1;
+                    let e2 = e0 ^ de.mul_node(2);
+                    let e3 = e2 ^ de;
+                    acc[2] ^= e2 * lut2[idx];
+                    acc[3] ^= e3 * lut3[idx];
+                }
+                acc
+            },
+            |x, y| [x[0] ^ y[0], x[1] ^ y[1], x[2] ^ y[2], x[3] ^ y[3]],
+        );
+        let am = alpha_pow[m];
+        s0 ^= am * m_s0;
+        s1 ^= am * m_s1;
+        s2 ^= am * m_s2;
+        s3 ^= am * m_s3;
+    }
+    let msg0 = encode_round_evals(&[s0, s1, s2, s3]);
+    t.absorb_ext(label, &msg0);
+    let r0 = t.challenge_ext();
+    rounds.push(msg0);
+    challenges.push(r0);
+
+    // Fold `e_tbl` once and unpack each region `m` to length `2^{w_m - 1}` (`w_m >= 6`).
+    let fold_pair_bit = [BinExt::ZERO, BinExt::ONE ^ r0, r0, BinExt::ONE];
+    let mut e = fold(&e_tbl, r0);
+    drop(e_tbl);
+
+    let mut active: Vec<(usize, Vec<BinExt>, Vec<BinExt>, Vec<BinExt>)> = Vec::with_capacity(k_reg);
+    for reg in region_words {
+        let half_m = 1usize << (reg.w_m - 1);
+        let mut a = vec![BinExt::ZERO; half_m];
+        let mut b = vec![BinExt::ZERO; half_m];
+        let mut c = vec![BinExt::ZERO; half_m];
+        for (w_idx, ((&aw, &bw), &cw)) in reg.a_words.iter().zip(&reg.b_words).zip(&reg.c_words).enumerate() {
+            if (aw | bw | cw) == 0 {
+                continue;
+            }
+            let base = w_idx << 5;
+            for p in 0..32usize {
+                let sh = p << 1;
+                a[base | p] = fold_pair_bit[((aw >> sh) & 3) as usize];
+                b[base | p] = fold_pair_bit[((bw >> sh) & 3) as usize];
+                c[base | p] = fold_pair_bit[((cw >> sh) & 3) as usize];
+            }
+        }
+        active.push((reg.w_m, a, b, c));
+    }
+
+    let mut finals = vec![[BinExt::ZERO; 3]; k_reg];
+    let mut eq_prefix_prod = BinExt::ONE ^ tau[0] ^ r0;
+    let mut finished_pref = BinExt::ZERO;
+
+    for round_idx in 1..w_max {
+        // O(1) total contribution across ALL regions that have already folded to scalars (`w_m <= round_idx`).
+        let (mut r_s0, mut r_s1, mut r_s2, mut r_s3) = if finished_pref == BinExt::ZERO {
+            (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO, BinExt::ZERO)
+        } else {
+            let scale = finished_pref * suf_tau0[round_idx + 1];
+            let one_plus_tau = BinExt::ONE ^ tau[round_idx];
+            (
+                scale * one_plus_tau,
+                BinExt::ZERO,
+                scale * (one_plus_tau ^ x2) * (BinExt::ONE ^ x2),
+                scale * (one_plus_tau ^ x3) * (BinExt::ONE ^ x3),
+            )
+        };
+
+        for (m, (_, a, b, c)) in active.iter().enumerate() {
+            if a.is_empty() {
+                continue;
+            }
+            let cur_half = a.len() / 2;
+            // Over GF(2^320), `x2 = GF2_64(2)` and `x3 = GF2_64(3) = x2 ^ 1`, so `x2^2 ^ x2 = x3^2 ^ x3 = GF2_64(6)`,
+            // cutting each pair from 16 full extension-field multiplications down to 7!
+            let [m_s0, m_s1, m_s2, m_s3] = dsig_field::par::fold_range(
+                cur_half,
+                1024,
+                || [BinExt::ZERO; 4],
+                |mut acc, k| {
+                    let (e0, e1) = (e[2 * k], e[2 * k + 1]);
+                    let (a0, a1) = (a[2 * k], a[2 * k + 1]);
+                    let (b0, b1) = (b[2 * k], b[2 * k + 1]);
+                    let (c0, c1) = (c[2 * k], c[2 * k + 1]);
+                    let q0 = (a0 * b0) ^ c0;
+                    let q1 = (a1 * b1) ^ c1;
+                    acc[0] ^= e0 * q0;
+                    acc[1] ^= e1 * q1;
+                    let de = e0 ^ e1;
+                    let e2 = e0 ^ de.mul_node(2);
+                    let e3 = e2 ^ de;
+                    let dq = q0 ^ q1;
+                    let p_delta = (a0 ^ a1) * (b0 ^ b1);
+                    let q2 = q0 ^ dq.mul_node(2) ^ p_delta.mul_node(6);
+                    let q3 = q2 ^ dq;
+                    acc[2] ^= e2 * q2;
+                    acc[3] ^= e3 * q3;
+                    acc
+                },
+                |x, y| [x[0] ^ y[0], x[1] ^ y[1], x[2] ^ y[2], x[3] ^ y[3]],
+            );
+            let am = alpha_pow[m];
+            r_s0 ^= am * m_s0;
+            r_s1 ^= am * m_s1;
+            r_s2 ^= am * m_s2;
+            r_s3 ^= am * m_s3;
+        }
+
+        let msg = encode_round_evals(&[r_s0, r_s1, r_s2, r_s3]);
+        t.absorb_ext(label, &msg);
+        let r = t.challenge_ext();
+        rounds.push(msg);
+        challenges.push(r);
+
+        // Advance `finished_pref` on existing finished regions by `eq(tau_t, r) * (1 + r)` before
+        // adding regions whose array folding completes at `round_idx + 1 == w_m`.
+        let eq_step = BinExt::ONE ^ tau[round_idx] ^ r;
+        if finished_pref != BinExt::ZERO {
+            finished_pref *= eq_step * (BinExt::ONE ^ r);
+        }
+        eq_prefix_prod *= eq_step;
+
+        if round_idx + 1 < w_max {
+            e = fold(&e, r);
+        }
+        for (m, (w_m, a, b, c)) in active.iter_mut().enumerate() {
+            if a.is_empty() {
+                continue;
+            }
+            *a = fold(a, r);
+            *b = fold(b, r);
+            *c = fold(c, r);
+            if round_idx + 1 == *w_m {
+                let fin = [a[0], b[0], c[0]];
+                finals[m] = fin;
+                *a = Vec::new();
+                *b = Vec::new();
+                *c = Vec::new();
+                let q_m = (fin[0] * fin[1]) ^ fin[2];
+                finished_pref ^= alpha_pow[m] * q_m * eq_prefix_prod;
+            }
+        }
+    }
+
+    (rounds, challenges, finals)
+}
+
+/// Ragged characteristic-2 multi-region SIMD 64-bit word `BitAnd`/`Shift` coprocessor.
+///
+/// Batches `K >= 1` active regions of arbitrary heterogeneous `(lane_vars, row_vars, word_vars)`
+/// dimensions into **one** shared `W = max_m w_m`-round degree-3 outer sumcheck over `GF(2^320)`
+/// (`w_m = 6 + row_vars_m + lane_vars_m`) weighted by batching power `alpha^m` and the degree-1
+/// characteristic-2 zero-suffix selector `chi_m(x_{w_m..W}) = prod_{j=w_m}^{W-1} (1 + x_j)`.
+///
+/// * **Zero padding memory & work (`O(sum_m 2^{w_m})`):** smaller regions fold only over their
+///   native `w_m` coordinates and then collapse into a single shared scalar accumulator for rounds
+///   `w_m .. W - 1`.
+/// * **Compact outer proof (`3 * W` elements):** replaces `sum_m w_m` outer rounds across `K`
+///   separate [`SimdWordAndCo`] instances with `max_m w_m` rounds.
+/// * **Rank-1 collapsed inner sumchecks:** each region `m` runs only `6 + word_vars_m` quadratic
+///   inner rounds independent of `B_m = 2^{lane_vars_m}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RaggedSimdWordAndCo<'a> {
+    pub regions: Vec<RaggedRegionSpec<'a>>,
+    max_outer_vars: usize,
+    digest: [u8; 32],
+}
+
+impl<'a> RaggedSimdWordAndCo<'a> {
+    pub fn new(layout: &Layout, regions: &[RaggedRegionSpec<'a>]) -> Result<Self, WordOpsError> {
+        if regions.is_empty() {
+            return Err(WordOpsError::Segment);
+        }
+        let mut max_outer_vars = 0usize;
+        let mut desc_bytes = Vec::with_capacity(8 + regions.len() * 48);
+        desc_bytes.extend_from_slice(&(regions.len() as u64).to_le_bytes());
+        for r in regions {
+            r.system.validate()?;
+            let sv = r.segment_vars();
+            let ov = r.outer_vars();
+            if sv >= usize::BITS as usize - 1 || ov >= usize::BITS as usize - 1 {
+                return Err(WordOpsError::Segment);
+            }
+            if layout.segments().get(r.seg.0).is_none_or(|s| s.vars != sv) {
+                return Err(WordOpsError::Segment);
+            }
+            max_outer_vars = max_outer_vars.max(ov);
+            desc_bytes.extend_from_slice(&r.system.digest());
+            desc_bytes.extend_from_slice(&(r.lane_vars as u64).to_le_bytes());
+            desc_bytes.extend_from_slice(&(r.seg.0 as u64).to_le_bytes());
+        }
+        let mut digest = [0u8; 32];
+        dsig_field::keccak::turboshake256(&desc_bytes, dsig_field::keccak::DOMAIN_GATE_TABLE, &mut digest);
+        Ok(Self { regions: regions.to_vec(), max_outer_vars, digest })
+    }
+
+    /// Construct from named layout segments `(seg_name, lane_vars, system)`.
+    pub fn from_named(layout: &Layout, specs: &[(&str, usize, &'a WordSystem)]) -> Result<Self, WordOpsError> {
+        let mut resolved = Vec::with_capacity(specs.len());
+        for &(name, lane_vars, system) in specs {
+            let seg = layout.id(name).ok_or(WordOpsError::Segment)?;
+            resolved.push(RaggedRegionSpec::new(seg, lane_vars, system));
+        }
+        Self::new(layout, &resolved)
+    }
+
+    #[inline]
+    pub fn num_regions(&self) -> usize {
+        self.regions.len()
+    }
+
+    #[inline]
+    pub fn max_outer_vars(&self) -> usize {
+        self.max_outer_vars
+    }
+
+    /// Fill region `region_idx`'s segment inside `table_words` with `2^lane_vars` witness slices.
+    pub fn fill_region<W: AsRef<[u64]>>(
+        &self,
+        layout: &Layout,
+        region_idx: usize,
+        lanes: &[W],
+        table_words: &mut [u64],
+    ) {
+        let r = &self.regions[region_idx];
+        let num_lanes = r.num_lanes();
+        assert_eq!(lanes.len(), num_lanes);
+        let wv = r.system.transparent_word_vars();
+        let lane_stride = 1usize << wv;
+        let seg_words = &mut table_words[layout.word_range(r.seg)];
+        assert_eq!(seg_words.len(), num_lanes * lane_stride);
+        seg_words.fill(0);
+        for (l, witness) in lanes.iter().enumerate() {
+            let w = witness.as_ref();
+            assert_eq!(w.len(), r.system.word_count);
+            let off = l << wv;
+            seg_words[off..off + w.len()].copy_from_slice(w);
+        }
+    }
+
+    /// Global bit position in the spine table of bit `bit_idx in 0..64` of word `word_idx` in `lane`
+    /// of region `region_idx`.
+    pub fn bit_position(
+        &self,
+        layout: &Layout,
+        region_idx: usize,
+        lane: usize,
+        word_idx: usize,
+        bit_idx: usize,
+    ) -> usize {
+        let r = &self.regions[region_idx];
+        assert!(lane < r.num_lanes() && word_idx < r.system.word_count && bit_idx < 64);
+        let wv = r.system.transparent_word_vars();
+        layout.position(r.seg, (lane << (BIT_VARS + wv)) | (word_idx << BIT_VARS) | bit_idx)
+    }
+
+    fn bind(&self, layout: &Layout, t: &mut BinTranscript) -> Result<(Vec<BinExt>, Vec<BinExt>), WordOpsError> {
+        if self.regions.is_empty() {
+            return Err(WordOpsError::Segment);
+        }
+        for r in &self.regions {
+            if layout.segments().get(r.seg.0).is_none_or(|s| s.vars != r.segment_vars()) {
+                return Err(WordOpsError::Segment);
+            }
+        }
+        t.absorb(LABEL_RAGGED, &self.digest);
+        t.absorb(LABEL_RAGGED, &(self.regions.len() as u64).to_le_bytes());
+        let tau = t.challenge_exts(self.max_outer_vars);
+        let alpha = t.challenge_ext();
+        let mut alpha_pow = Vec::with_capacity(self.regions.len());
+        let mut cur = BinExt::ONE;
+        for idx in 0..self.regions.len() {
+            alpha_pow.push(cur);
+            if idx + 1 < self.regions.len() {
+                cur *= alpha;
+            }
+        }
+        Ok((tau, alpha_pow))
+    }
+}
+
+impl CoProver for RaggedSimdWordAndCo<'_> {
+    type Proof = RaggedSimdWordAndProof;
+    type Error = WordOpsError;
+
+    fn prove(
+        &self,
+        table: &Bits<'_>,
+        _rng: &mut XofRng,
+        t: &mut BinTranscript,
+    ) -> Result<(RaggedSimdWordAndProof, Vec<Claim>), WordOpsError> {
+        let (tau, alpha_pow) = self.bind(table.layout, t)?;
+        let k_reg = self.regions.len();
+
+        let mut packed_regions = Vec::with_capacity(k_reg);
+        for r in &self.regions {
+            let seg_words = table.segment(r.seg);
+            let wv = r.system.transparent_word_vars();
+            let rv = r.system.transparent_row_vars();
+            let lv = r.lane_vars;
+            let lane_stride = 1usize << wv;
+            let num_lanes = 1usize << lv;
+            let m_rows = r.system.num_rows();
+            let total_row_words = num_lanes << rv;
+
+            let mut a_words = vec![0u64; total_row_words];
+            let mut b_words = vec![0u64; total_row_words];
+            let mut c_words = vec![0u64; total_row_words];
+            if m_rows > 0 {
+                let batch_cap = num_lanes.min(64);
+                let mut batch_a = vec![0u64; batch_cap * m_rows];
+                let mut batch_b = vec![0u64; batch_cap * m_rows];
+                let mut batch_c = vec![0u64; batch_cap * m_rows];
+                let mut l0 = 0usize;
+                while l0 < num_lanes {
+                    let take = (num_lanes - l0).min(64);
+                    let slice_start = l0 * lane_stride;
+                    let slice_end = (l0 + take) * lane_stride;
+                    r.system.eval_lanes_64(
+                        &seg_words[slice_start..slice_end],
+                        lane_stride,
+                        take,
+                        &mut batch_a[..take * m_rows],
+                        &mut batch_b[..take * m_rows],
+                        &mut batch_c[..take * m_rows],
+                    );
+                    for k in 0..take {
+                        let dst_off = (l0 + k) << rv;
+                        let src_off = k * m_rows;
+                        a_words[dst_off..dst_off + m_rows].copy_from_slice(&batch_a[src_off..src_off + m_rows]);
+                        b_words[dst_off..dst_off + m_rows].copy_from_slice(&batch_b[src_off..src_off + m_rows]);
+                        c_words[dst_off..dst_off + m_rows].copy_from_slice(&batch_c[src_off..src_off + m_rows]);
+                    }
+                    l0 += take;
+                }
+            }
+            packed_regions.push(RaggedPackedRegion {
+                w_m: BIT_VARS + rv + lv,
+                a_words,
+                b_words,
+                c_words,
+            });
+        }
+
+        let (outer, r_outer, finals) = prove_ragged_outer_zerocheck(
+            self.max_outer_vars,
+            &tau,
+            &alpha_pow,
+            packed_regions,
+            LABEL_RAGGED_OUTER,
+            t,
+        );
+        for fin in &finals {
+            t.absorb_ext(LABEL_RAGGED_FINALS, fin);
+        }
+        let gamma = t.challenge_ext();
+
+        let eq_r_j = eq_table(&r_outer[..BIT_VARS]);
+        let mut inners = Vec::with_capacity(k_reg);
+        let mut seg_vals = Vec::with_capacity(k_reg);
+        let mut claims = Vec::with_capacity(k_reg);
+
+        for r in &self.regions {
+            let seg_words = table.segment(r.seg);
+            let wv = r.system.transparent_word_vars();
+            let rv = r.system.transparent_row_vars();
+            let lv = r.lane_vars;
+            let r_i = &r_outer[BIT_VARS..BIT_VARS + rv];
+            let rho_lane = &r_outer[BIT_VARS + rv..BIT_VARS + rv + lv];
+
+            let step_bits = 1usize << (BIT_VARS + wv);
+            let eq_r_i = eq_table(r_i);
+            let mut w_step = vec![BinExt::ZERO; step_bits];
+            accumulate_step_weights(r.system, &eq_r_j, &eq_r_i, BinExt::ONE, gamma, &mut w_step);
+
+            let (inner, rho_step, seg_val) = if lv == 0 {
+                prove_quad_inner_bits(w_step, seg_words, LABEL_RAGGED_INNER, t)
+            } else {
+                let num_lanes = 1usize << lv;
+                let eq_rho_lane = eq_table(rho_lane);
+                let mut m_folded = vec![BinExt::ZERO; step_bits];
+                for (l, &erl) in eq_rho_lane.iter().enumerate().take(num_lanes) {
+                    if erl == BinExt::ZERO {
+                        continue;
+                    }
+                    let lane_words = &seg_words[(l << wv)..((l + 1) << wv)];
+                    for (w_idx, &word) in lane_words.iter().enumerate() {
+                        let mut x = word;
+                        let base = w_idx << BIT_VARS;
+                        while x != 0 {
+                            let j = x.trailing_zeros() as usize;
+                            m_folded[base | j] ^= erl;
+                            x &= x - 1;
+                        }
+                    }
+                }
+                prove_quad_inner(w_step, m_folded, LABEL_RAGGED_INNER, t)
+            };
+
+            let mut rho_full = Vec::with_capacity(BIT_VARS + wv + lv);
+            rho_full.extend_from_slice(&rho_step);
+            rho_full.extend_from_slice(rho_lane);
+            debug_assert_eq!(seg_val, mle_eval_bits(seg_words, &rho_full));
+            t.absorb_ext(LABEL_RAGGED_VAL, &[seg_val]);
+
+            inners.push(inner);
+            seg_vals.push(seg_val);
+            claims.push((table.layout.lift(r.seg, &rho_full), seg_val));
+        }
+
+        Ok((RaggedSimdWordAndProof { outer, finals, inners, seg_vals }, claims))
+    }
+}
+
+impl CoVerifier for RaggedSimdWordAndCo<'_> {
+    type Proof = RaggedSimdWordAndProof;
+    type Error = WordOpsError;
+
+    fn verify(
+        &self,
+        layout: &Layout,
+        proof: &RaggedSimdWordAndProof,
+        t: &mut BinTranscript,
+    ) -> Result<Vec<Claim>, WordOpsError> {
+        let (tau, alpha_pow) = self.bind(layout, t)?;
+        let k_reg = self.regions.len();
+        if proof.finals.len() != k_reg || proof.inners.len() != k_reg || proof.seg_vals.len() != k_reg {
+            return Err(WordOpsError::ProofShape);
+        }
+
+        let w_max = self.max_outer_vars;
+        let (r_outer, f_outer) =
+            verify_rounds(t.inner_mut(), LABEL_RAGGED_OUTER, BinExt::ZERO, &proof.outer, w_max, 3)
+                .ok_or(WordOpsError::ProofShape)?;
+        for fin in &proof.finals {
+            t.absorb_ext(LABEL_RAGGED_FINALS, fin);
+        }
+        let gamma = t.challenge_ext();
+
+        // Suffix zero-selector products `suf_chi[w] = prod_{j = w .. W - 1} (1 + r_outer[j])`.
+        let mut suf_chi = vec![BinExt::ONE; w_max + 1];
+        for j in (0..w_max).rev() {
+            suf_chi[j] = suf_chi[j + 1] * (BinExt::ONE ^ r_outer[j]);
+        }
+        // Note: `eq(tau[..w_m], r_outer[..w_m]) * prod_{j = w_m .. W - 1} eq(tau[j], r_outer[j]) == eq(tau, r_outer)`.
+        let eq_tau_rho = eq_eval(&tau, &r_outer);
+        let mut weighted_gate_sum = BinExt::ZERO;
+        for (m, r) in self.regions.iter().enumerate() {
+            let [va, vb, vc] = proof.finals[m];
+            let w_m = r.outer_vars();
+            weighted_gate_sum ^= alpha_pow[m] * suf_chi[w_m] * ((va * vb) ^ vc);
+        }
+        if f_outer != eq_tau_rho * weighted_gate_sum {
+            return Err(WordOpsError::OuterFinal);
+        }
+
+        let eq_r_j = eq_table(&r_outer[..BIT_VARS]);
+        let g2 = gamma * gamma;
+        let mut claims = Vec::with_capacity(k_reg);
+
+        for (m, r) in self.regions.iter().enumerate() {
+            let wv = r.system.transparent_word_vars();
+            let rv = r.system.transparent_row_vars();
+            let lv = r.lane_vars;
+            let r_i = &r_outer[BIT_VARS..BIT_VARS + rv];
+            let rho_lane = &r_outer[BIT_VARS + rv..BIT_VARS + rv + lv];
+            let eq_r_i = eq_table(r_i);
+
+            let [va, vb, vc] = proof.finals[m];
+            let const_sum = compute_const_sum(r.system, &eq_r_j, &eq_r_i, BinExt::ONE, gamma);
+            let target = va ^ (gamma * vb) ^ (g2 * vc) ^ const_sum;
+
+            let (rho_step, f_inner) =
+                verify_quad_inner(target, &proof.inners[m], BIT_VARS + wv, LABEL_RAGGED_INNER, t)
+                    .ok_or(WordOpsError::ProofShape)?;
+            let seg_val = proof.seg_vals[m];
+            t.absorb_ext(LABEL_RAGGED_VAL, &[seg_val]);
+
+            let eq_rho_j = eq_table(&rho_step[..BIT_VARS]);
+            let eq_rho_w = eq_table(&rho_step[BIT_VARS..]);
+            let w_rho = eval_step_weight(r.system, &eq_r_j, &eq_r_i, &eq_rho_j, &eq_rho_w, BinExt::ONE, gamma);
+            if f_inner != w_rho * seg_val {
+                return Err(WordOpsError::InnerFinal);
+            }
+
+            let mut rho_full = Vec::with_capacity(BIT_VARS + wv + lv);
+            rho_full.extend_from_slice(&rho_step);
+            rho_full.extend_from_slice(rho_lane);
+            claims.push((layout.lift(r.seg, &rho_full), seg_val));
+        }
+
+        Ok(claims)
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
 // Zero-knowledge coprocessor (`WordAndZkCo`)
 // ------------------------------------------------------------------------------------------------
 
@@ -2700,6 +3403,194 @@ mod tests {
             let mut sv2 = ZkSpineVerifier::new(layout.clone(), &shapes, &bad_opening, b"chacha20", &mut tv2).unwrap();
             let res = sv2.run(&co, &bad_proof, &mut tv2);
             assert!(res.is_err(), "corrupted word {bad_word} must be rejected");
+        }
+    }
+
+    #[test]
+    fn ragged_simd_word_and_co_skewed_lanes_1_16_1024_codec_and_tamper_rejection() {
+        // Region 0 (`lane_vars = 0` => 1 lane, `word_count = 3` => `wv_0 = 2`, `num_rows = 1` => `rv_0 = 0`, `w_0 = 6`):
+        let mut sys0 = WordSystem::new(3);
+        sys0.push(BitAndEntry {
+            a: WordLin::word(0),
+            b: WordLin::shifted(1, ShiftOp::Rotr64(19)),
+            c: WordLin::word(2).xor_with(&WordLin::from_const(0xCAFE_BABE_DEAD_BEEF)),
+        });
+
+        // Region 1 (`lane_vars = 4` => 16 lanes, ChaCha20 `word_count = 190` => `wv_1 = 8`, `num_rows = 176` => `rv_1 = 8`, `w_1 = 18`):
+        let (sys1, ch_layout) = WordSystem::chacha20_block_system();
+
+        // Region 2 (`lane_vars = 10` => 1,024 lanes, `word_count = 7` => `wv_2 = 3`, `num_rows = 5` => `rv_2 = 3`, `w_2 = 19`):
+        let mut sys2 = WordSystem::from_entries(7, WordSystem::add32_pair(0, 1, 2, 3));
+        sys2.push(BitAndEntry {
+            a: WordLin::word(2),
+            b: WordLin::shifted(0, ShiftOp::Rotr64(13)),
+            c: WordLin::word(4).xor_with(&WordLin::from_const(0x1357_9BDF_2468_ACE0)),
+        });
+        sys2.push(BitAndEntry {
+            a: WordLin::shifted(4, ShiftOp::Srl(5)),
+            b: WordLin::shifted(1, ShiftOp::Sll(7)),
+            c: WordLin::word(5),
+        });
+        sys2.push(BitAndEntry {
+            a: WordLin::word(5),
+            b: WordLin::word(3),
+            c: WordLin::word(6).xor_with(&WordLin::shifted(2, ShiftOp::Rotr32(11))),
+        });
+
+        let (lv0, lv1, lv2) = (0usize, 4usize, 10usize);
+        let layout = Layout::new(&[
+            ("r0", SimdWordAndCo::segment_vars(&sys0, lv0)),
+            ("r1", SimdWordAndCo::segment_vars(&sys1, lv1)),
+            ("r2", SimdWordAndCo::segment_vars(&sys2, lv2)),
+        ])
+        .unwrap();
+
+        // Reject empty region slice.
+        assert_eq!(RaggedSimdWordAndCo::new(&layout, &[]), Err(WordOpsError::Segment));
+
+        let ragged = RaggedSimdWordAndCo::from_named(
+            &layout,
+            &[("r0", lv0, &sys0), ("r1", lv1, &sys1), ("r2", lv2, &sys2)],
+        )
+        .unwrap();
+        assert_eq!(ragged.num_regions(), 3);
+        assert_eq!(ragged.regions[0].outer_vars(), 6);
+        assert_eq!(ragged.regions[1].outer_vars(), 18);
+        assert_eq!(ragged.regions[2].outer_vars(), 19);
+        assert_eq!(ragged.max_outer_vars(), 19);
+
+        let mut rng = XofRng::from_seed([0x77; 32]);
+        let w0_a = rng.next_u64();
+        let w0_b = rng.next_u64();
+        let w0_c = (w0_a & w0_b.rotate_right(19)) ^ 0xCAFE_BABE_DEAD_BEEF;
+        let lanes0 = vec![vec![w0_a, w0_b, w0_c]];
+        assert!(sys0.eval_check(&lanes0[0]));
+
+        let lanes1: Vec<Vec<u64>> = (0..(1usize << lv1))
+            .map(|l| {
+                let key: [u8; 32] = core::array::from_fn(|i| (l as u8).wrapping_mul(7).wrapping_add(i as u8));
+                let nonce: [u8; 12] = core::array::from_fn(|i| (l as u8).wrapping_add((i * 5) as u8));
+                let pt: [u8; 64] = core::array::from_fn(|_| rng.next_u64() as u8);
+                let wit = fill_chacha20_witness(&key, l as u32 + 1, &nonce, &pt);
+                assert!(sys1.eval_check(&wit));
+                wit
+            })
+            .collect();
+
+        let lanes2: Vec<Vec<u64>> = (0..(1usize << lv2))
+            .map(|_| {
+                let a = rng.next_u64();
+                let b = rng.next_u64();
+                let (sum, carry) = add32_pair_witness(a, b);
+                let w4 = (sum & a.rotate_right(13)) ^ 0x1357_9BDF_2468_ACE0;
+                let w5 = (w4 >> 5) & (b << 7);
+                let w6 = (w5 & carry) ^ ShiftOp::Rotr32(11).apply(sum);
+                let w = vec![a, b, sum, carry, w4, w5, w6];
+                assert!(sys2.eval_check(&w));
+                w
+            })
+            .collect();
+
+        let mut words = vec![0u64; layout.words()];
+        ragged.fill_region(&layout, 0, &lanes0, &mut words);
+        ragged.fill_region(&layout, 1, &lanes1, &mut words);
+        ragged.fill_region(&layout, 2, &lanes2, &mut words);
+
+        let mut tp = BinTranscript::new(b"test-ragged-simd-word-and");
+        let mut sp =
+            SpineProver::commit(layout.clone(), words.clone(), BinTarget::Classical128, b"ragged", &mut tp).unwrap();
+        let proof = sp.run(&ragged, &mut rng, &mut tp).unwrap();
+        let opening = sp.open(&mut tp).unwrap();
+
+        // Shared outer sumcheck uses `max_m w_m = 19` rounds instead of `6 + 18 + 19 = 43` rounds!
+        assert_eq!(proof.outer.len(), 19);
+        assert_eq!(proof.num_regions(), 3);
+        assert_eq!(
+            proof.inners.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![
+                BIT_VARS + sys0.transparent_word_vars(),
+                BIT_VARS + sys1.transparent_word_vars(),
+                BIT_VARS + sys2.transparent_word_vars(),
+            ]
+        );
+
+        // Canonical binary codec roundtrip & strict malformed rejection.
+        let raw = proof.to_bytes();
+        let dec = RaggedSimdWordAndProof::from_bytes(&raw).expect("valid ragged proof decodes");
+        assert_eq!(dec, proof);
+        assert!(RaggedSimdWordAndProof::from_bytes(&raw[..raw.len() - 1]).is_none());
+        assert!(RaggedSimdWordAndProof::from_bytes(&[raw.as_slice(), &[0]].concat()).is_none());
+        let k_off = 8 + 19 * 3 * BIN_EXT_BYTES;
+        let mut zero_k = raw.clone();
+        zero_k[k_off..k_off + 4].copy_from_slice(&0u32.to_le_bytes());
+        assert!(RaggedSimdWordAndProof::from_bytes(&zero_k).is_none());
+        let mut huge_k = raw[..k_off + 4].to_vec();
+        huge_k[k_off..k_off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(RaggedSimdWordAndProof::from_bytes(&huge_k).is_none());
+
+        let mut tv = BinTranscript::new(b"test-ragged-simd-word-and");
+        let mut sv =
+            SpineVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, b"ragged", &mut tv)
+                .unwrap();
+        sv.run(&ragged, &dec, &mut tv).unwrap();
+        sv.finish(&opening.pcs, &mut tv).unwrap();
+
+        // Forged proof fields (`finals` and `seg_vals`) in any region must be rejected directly by verifier.
+        for m in 0..3 {
+            let mut bad_fin = dec.clone();
+            bad_fin.finals[m][2] ^= BinExt::ONE;
+            let mut tv_f = BinTranscript::new(b"test-ragged-simd-word-and");
+            let mut sv_f =
+                SpineVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, b"ragged", &mut tv_f)
+                    .unwrap();
+            assert_eq!(
+                sv_f.run(&ragged, &bad_fin, &mut tv_f),
+                Err(SpineError::Coprocessor(WordOpsError::OuterFinal))
+            );
+
+            let mut bad_val = dec.clone();
+            bad_val.seg_vals[m] ^= BinExt::ONE;
+            let mut tv_v = BinTranscript::new(b"test-ragged-simd-word-and");
+            let mut sv_v =
+                SpineVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, b"ragged", &mut tv_v)
+                    .unwrap();
+            assert_eq!(
+                sv_v.run(&ragged, &bad_val, &mut tv_v),
+                Err(SpineError::Coprocessor(WordOpsError::InnerFinal))
+            );
+        }
+
+        // 1-bit committed witness tamper in EACH of the 3 skewed regions (`1`, `16`, `1,024` lanes) must be rejected!
+        for (reg_idx, bad_lane, bad_word, bad_bit) in [
+            (0usize, 0usize, 2usize, 17usize),
+            (1usize, 11usize, ch_layout.ciphertext[5], 29usize),
+            (2usize, (1usize << lv2) - 1, 6usize, 43usize),
+        ] {
+            let mut bad_words = words.clone();
+            let pos = ragged.bit_position(&layout, reg_idx, bad_lane, bad_word, bad_bit);
+            bad_words[pos / 64] ^= 1u64 << (pos % 64);
+
+            let mut tp_bad = BinTranscript::new(b"test-ragged-simd-word-and-bad");
+            let mut sp_bad =
+                SpineProver::commit(layout.clone(), bad_words, BinTarget::Classical128, b"ragged", &mut tp_bad)
+                    .unwrap();
+            let bad_proof = sp_bad.run(&ragged, &mut rng, &mut tp_bad).unwrap();
+            let bad_open = sp_bad.open(&mut tp_bad).unwrap();
+
+            let mut tv_bad = BinTranscript::new(b"test-ragged-simd-word-and-bad");
+            let mut sv_bad = SpineVerifier::new(
+                layout.clone(),
+                &bad_open.commitment,
+                BinTarget::Classical128,
+                b"ragged",
+                &mut tv_bad,
+            )
+            .unwrap();
+            assert_eq!(
+                sv_bad.run(&ragged, &bad_proof, &mut tv_bad),
+                Err(SpineError::Coprocessor(WordOpsError::OuterFinal)),
+                "1-bit tamper in region {reg_idx} (lane {bad_lane}) must fail ragged outer zerocheck"
+            );
         }
     }
 }
