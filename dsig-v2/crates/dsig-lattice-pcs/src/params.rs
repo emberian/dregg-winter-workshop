@@ -164,11 +164,11 @@ impl AkitaShape {
         mask_counts: usize,
         tier: SecurityTier,
     ) -> Option<Self> {
-        if !(12..=26).contains(&num_vars) || !(leaf_limbs == 1 || leaf_limbs == GENERAL_LIMBS) {
+        if !(12..=28).contains(&num_vars) || !(leaf_limbs == 1 || leaf_limbs == GENERAL_LIMBS) {
             return None;
         }
         let lm = num_vars - 6;
-        let max_l_row = lm.saturating_sub(2).min(7);
+        let max_l_row = lm.saturating_sub(2).min(if num_vars <= 26 { 7 } else { 9 });
         let min_l_row = 2.min(max_l_row);
 
         let b_candidates: &[u32] = if leaf_limbs == 1 {
@@ -599,8 +599,8 @@ mod tests {
 
     #[test]
     fn every_tier_and_round_meets_128bit_delta0_across_all_scales() {
-        for (leaf, mask) in [(1usize, 0usize), (1, 640), (1, 1280), (GENERAL_LIMBS, 0)] {
-            for nv in 12..=26 {
+        for (leaf, mask) in [(1usize, 0usize), (1, 320), (1, 640), (1, 1280), (GENERAL_LIMBS, 0)] {
+            for nv in 12..=28 {
                 let s = AkitaShape::with_options(nv, leaf, mask).unwrap();
                 assert_eq!(s.l_row + s.l_col + 6, nv);
                 let d0_b = root_hermite_delta0_ring71(s.beta_b_sq, s.kappa_0);
@@ -621,7 +621,8 @@ mod tests {
                         r_info.push(format!("r{r}:a={}({da:.4})", rp.rank_a));
                     }
                 }
-                if (mask == 1280 && matches!(nv, 20 | 21 | 22 | 24 | 26))
+                if (mask == 1280 && matches!(nv, 20 | 21 | 22 | 24 | 26 | 27 | 28))
+                    || (mask == 320 && matches!(nv, 27 | 28))
                     || (leaf == GENERAL_LIMBS && matches!(nv, 16 | 18 | 20 | 24))
                 {
                     println!(

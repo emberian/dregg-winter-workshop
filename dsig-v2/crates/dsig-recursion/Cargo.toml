@@ -1,0 +1,17 @@
+[package]
+name = "dsig-recursion"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Single-field (GF2_64, BinExt, TurboShake12) flat block-wide linear SpineStep IVC with PoW grinding, Merkle canopy, and optional SpineAkitaProof tip compression."
+
+[dependencies]
+dsig-field = { path = "../dsig-field", features = ["std"] }
+dsig-binfield = { path = "../dsig-binfield" }
+dsig-keccak-gkr = { path = "../dsig-keccak-gkr" }
+dsig-spine = { path = "../dsig-spine" }
+dsig-compress = { path = "../dsig-compress" }
+
+[lints]
+workspace = true
