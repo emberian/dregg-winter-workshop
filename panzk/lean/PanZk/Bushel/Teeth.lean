@@ -1,12 +1,14 @@
-import PanZk.Bushel.Examples
+import PanZk.Bushel.CompiledExamples
 import Dsig.Tooth
 
 /-! # `PanZk.Bushel.Teeth` — what the bushel theorems reject
 
 Each tooth is a concrete object on which a weakened form of a theorem of `PanZk.Bushel` fails.
 
-* A list-backed cart is not `IConfluent` (`tooth_cart_not_confluent`), and neither is the tab
-  escrow (`tooth_tab_not_confluent`): the `@confluent` classification cannot be claimed for them.
+* A list-backed cart is not `IConfluent` (`tooth_cart_not_confluent`), and no `ConfluentClass`
+  of its step contains both `add` and `remove` (`tooth_cart_cannot_be_marked_confluent`): the
+  `@confluent` mark cannot be put on them. Neither is the tab escrow coordination-free
+  (`tooth_tab_not_confluent`).
 * A joint that underpays, and a joint with one rejected leg, do not commit
   (`tooth_underpaid_trade_rejected`, `tooth_rejected_leg_blocks_joint`).
 * A satisfying trace of the compiled `revoke` circuit cannot claim an unrevoked limb
@@ -14,8 +16,10 @@ Each tooth is a concrete object on which a weakened form of a theorem of `PanZk.
 * A body that ticks under a branch consumes a clock that depends on its input
   (`tooth_branch_tick_leaks`), so the public-clock theorem is a property of the padded envelope
   and not of every procedure body.
-* The escrow rejects a reclaim one era early and an overdraw (`tooth_tab_early_expire_rejected`,
-  `tooth_tab_overdraw_rejected`). -/
+* The escrow refuses a stranger's settlement and the payee's reclaim
+  (`tooth_tab_unauthorized_refused`), a reclaim one era early (`tooth_tab_early_expire_refused`),
+  an overdraw of the budget or of an attenuated allowance (`tooth_tab_overdraw_refused`), and a
+  stale tick (`tooth_tab_stale_tick_refused`), each with its typed reason. -/
 
 namespace PanZk.Bushel.Teeth
 
@@ -35,20 +39,34 @@ bushel CartBushel where
   State := List Nat
   Params := Unit
   Op := CartOp
+  Refusal := Empty
   init := fun _ => []
-  step := fun _ s o =>
+  step := fun _ _ s o =>
     match o with
-    | .add i => some (i :: s, [])
-    | .remove i => some (s.erase i, [])
-  modality := fun _ => .ordered
+    | .add i => .accepted (i :: s, [])
+    | .remove i => .accepted (s.erase i, [])
   Inv := fun _ _ => True
   inv_init := fun _ => trivial
-  inv_step := fun _ _ _ _ _ _ _ => trivial
+  inv_step := fun _ _ _ _ _ _ _ _ => trivial
+
+/-- Some caller. -/
+def anyone : AuthCtx := AuthCtx.self 9#64 0#64
 
 /-- `add` and `remove` on a list do not commute, so the cart is not coordination-free. -/
 #tooth tooth_cart_not_confluent : ¬ IConfluent CartBushel () (fun _ => True) := by
   intro h
-  have hc : ([1] : List Nat) = [] := h.comm [] (.add 1) (.remove 1) trivial trivial
+  have hc : ([1] : List Nat) = [] :=
+    IConfluentStep.comm h [] (anyone, .add 1) (anyone, .remove 1) trivial trivial
+  cases hc
+
+/-- No `ConfluentClass` of the cart's step contains both `add 1` and `remove 1`: the mark needs
+the proof, and the proof does not exist. -/
+#tooth tooth_cart_cannot_be_marked_confluent :
+    ¬ ∃ K : ConfluentClass CartBushel.step,
+      K.isConfluent (.add 1) = true ∧ K.isConfluent (.remove 1) = true := by
+  intro ⟨K, ha, hr⟩
+  have hc : ([1] : List Nat) = [] :=
+    (K.proof ()).comm [] (anyone, .add 1) (anyone, .remove 1) ha hr
   cases hc
 
 def demoTab : TabParams where
@@ -56,14 +74,29 @@ def demoTab : TabParams where
   budget := 1000#64
   grace := 10#64
   expiry := 100#64
+  payer := 1#64
+  payee := 2#64
   budget_lt := by decide
+
+/-- The payer, on its own authority, at era `era`. -/
+def demoPayer (era : BitVec 64) : AuthCtx := AuthCtx.self 1#64 era
+
+/-- The payee holding an allowance rooted at the payer: `settle` only, capped at `cap`. -/
+def demoPayee (cap : BitVec 64) : AuthCtx where
+  caller := 2#64
+  grant := ⟨1#64, 2#64, 1#64, cap, 18446744073709551615#64⟩
+  verifiedEra := 0#64
+  holder_eq := rfl
+  live := by simp
 
 /-- A settlement moves value, so the tab escrow is not coordination-free. -/
 #tooth tooth_tab_not_confluent : ¬ IConfluent TabEscrowBushel demoTab (fun _ => True) := by
   intro h
-  obtain ⟨s', hs⟩ := h.enabled (TabEscrowBushel.init demoTab) (.settle 1#64) trivial
-  have hd := congrArg (Option.map Prod.snd) hs
-  simp [tabStep] at hd
+  have hs := tab_payee_can_settle (demoPayee 1000#64) (TabEscrowBushel.init demoTab) 1#64
+    (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
+  have hq := IConfluentStep.quiet h (demoPayee 1000#64) (TabEscrowBushel.init demoTab)
+    (.settle 1#64) _ _ trivial hs
+  cases hq
 
 /-! ## Conservation -/
 
@@ -75,14 +108,15 @@ def demoTab : TabParams where
 
 /-- A buy of `11` from a segment holding `10` is rejected. -/
 def overdrawnLpLeg : Leg :=
-  { owner := 0, vk := zeroDigest, stranger := true,
-    body := .pub ⟨PiecewiseLpBushel, demoLp, PiecewiseLpBushel.init demoLp, .buy 0 11#64⟩ }
+  { owner := 0, vk := zeroDigest,
+    body := .pub ⟨PiecewiseLpBushel, demoTrader, demoLp, PiecewiseLpBushel.init demoLp,
+      .buy 0 11#64⟩ }
 
 /-- Two private legs that balance each other. -/
 def balancedPrivPair : MixedJoint :=
-  [{ owner := 1, vk := zeroDigest, stranger := false,
+  [{ owner := 1, vk := zeroDigest,
      body := .priv ⟨zeroDigest, zeroDigest, [⟨7#64, 5#64⟩]⟩ },
-   { owner := 2, vk := zeroDigest, stranger := false,
+   { owner := 2, vk := zeroDigest,
      body := .priv ⟨zeroDigest, zeroDigest, [⟨7#64, 0#64 - 5#64⟩]⟩ }]
 
 /-- The balanced pair commits alone, and stops committing once a rejected leg joins it: a joint
@@ -100,11 +134,11 @@ operation "revoke bit 0 of limb 0", leaves limb 0 empty. -/
     ∀ (w : Nat → BitVec 64) (clock : Word) (tmp : List Word), tmp.length = 2 → 4 ≤ clock.toNat →
       (∀ i : Fin (nPortsP revSrc.L),
         (w i.val).toNat =
-          encodeP revSrc.L (revSrc.inSt () (fun _ => 0#64) ⟨0, 1#64⟩ tmp clock) i) →
+          encodeP revSrc.L (revSrc.inSt anyone () (fun _ => 0#64) ⟨0, 1#64⟩ tmp clock) i) →
       w ((opCircuit revSrc revBody).outputOffset + (revSrc.L.nvars + 0)) = 0#64 →
       ¬ (opCircuit revSrc revBody).Sat w := by
   intro w clock tmp htmp hfuel hin hbad hsat
-  have h := (bushel_wprg_ports revCert () (fun _ => 0#64) ⟨0, 1#64⟩ tmp clock htmp hfuel w hsat
+  have h := (bushel_wprg_ports revCert anyone () (fun _ => 0#64) ⟨0, 1#64⟩ tmp clock htmp hfuel w hsat
     hin).2 0 (by decide)
   rw [hbad] at h
   exact absurd h (by decide)
@@ -124,17 +158,37 @@ def leakyIn (x : Word) : St := ⟨⟨[x], [], 5#64, true⟩, false, 0#64, false,
 
 /-! ## Tab escrow -/
 
-/-- With expiry `100` and grace `10`, a reclaim at era `109` is rejected and one at era `110`
-is accepted. -/
-#tooth tooth_tab_early_expire_rejected :
-    (tabStep (TabEscrowBushel.init demoTab) (.expire 109#64)).isNone = true ∧
-      (tabStep (TabEscrowBushel.init demoTab) (.expire 110#64)).isSome = true := by
+/-- A stranger's settlement and the payee's reclaim are refused as unauthorized. -/
+#tooth tooth_tab_unauthorized_refused :
+    (tabStep anyone (TabEscrowBushel.init demoTab) (.settle 1#64)).reason? =
+        some .unauthorizedCaller ∧
+      (tabStep (demoPayee 1000#64) (TabEscrowBushel.init demoTab) .expire).reason? =
+        some .unauthorizedCaller := by
   decide
 
-/-- A settlement above the budget is rejected. -/
-#tooth tooth_tab_overdraw_rejected :
-    (tabStep (TabEscrowBushel.init demoTab) (.settle 1001#64)).isNone = true ∧
-      (tabStep (TabEscrowBushel.init demoTab) (.settle 1000#64)).isSome = true := by
+/-- With expiry `100` and grace `10`, the payer's reclaim at verified era `109` is refused
+because the grace has not elapsed, and at era `110` it is accepted. -/
+#tooth tooth_tab_early_expire_refused :
+    (tabStep (demoPayer 109#64) (TabEscrowBushel.init demoTab) .expire).reason? =
+        some .graceNotElapsed ∧
+      (tabStep (demoPayer 110#64) (TabEscrowBushel.init demoTab) .expire).toOption.isSome = true := by
+  decide
+
+/-- A tick above the budget is refused, and so is a tick within the budget but above the cap of
+an attenuated allowance; a tick at the budget is accepted. -/
+#tooth tooth_tab_overdraw_refused :
+    (tabStep (demoPayee 1000#64) (TabEscrowBushel.init demoTab) (.settle 1001#64)).reason? =
+        some .budgetExceeded ∧
+      (tabStep (demoPayee 500#64) (TabEscrowBushel.init demoTab) (.settle 501#64)).reason? =
+        some .budgetExceeded ∧
+      (tabStep (demoPayee 1000#64) (TabEscrowBushel.init demoTab)
+        (.settle 1000#64)).toOption.isSome = true := by
+  decide
+
+/-- A tick that does not exceed the amount settled is refused as stale. -/
+#tooth tooth_tab_stale_tick_refused :
+    (tabStep (demoPayee 1000#64) (TabEscrowBushel.init demoTab) (.settle 0#64)).reason? =
+      some .staleTick := by
   decide
 
 end PanZk.Bushel.Teeth
@@ -176,10 +230,10 @@ info: 'PanZk.Bushel.Examples.revCert' depends on axioms: [propext, Classical.cho
 #print axioms PanZk.Bushel.Examples.revCert
 
 /--
-info: 'PanZk.Bushel.Examples.tabCert' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: 'PanZk.Bushel.Examples.tabProgCert' depends on axioms: [propext, Classical.choice, Quot.sound]
 -/
 #guard_msgs in
-#print axioms PanZk.Bushel.Examples.tabCert
+#print axioms PanZk.Bushel.Examples.tabProgCert
 
 /--
 info: 'PanZk.Bushel.Examples.lpCert' depends on axioms: [propext, Classical.choice, Quot.sound]

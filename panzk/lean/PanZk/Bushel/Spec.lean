@@ -1,24 +1,42 @@
-/-! # `PanZk.Bushel.Spec` — durable, capability-scoped objects with conservation ports
+import PanZk.Bushel.Authmesh
 
-A `BushelSpec` is a shallow Lean object specification: a state, parameters, operations, a partial
-transition `step : Params → State → Op → Option (State × DeltaVec)`, and an invariant with its
-preservation proofs. Every accepted step emits a vector of signed asset deltas (`DeltaVec`); these
-are the bushel's *conservation ports*.
+/-! # `PanZk.Bushel.Spec` — bushels: classes of durable objects with conservation ports
 
-Value conservation is a property of several objects at once: a joint of legs commits only when all
-legs step and the deltas of all legs sum to zero per asset (`MixedJoint.Commits`). It is not a
-product of per-object properties (`conservation_not_behaviour_rectangular`), which is why it is
-stated on the joint and not on a single object's step.
+> "a bushel is more like a class than an object iykwim. (but in a weird metaprogrammable system
+> where a class itself is an instance of something and that something is maybedistributed)"
+> — Ember, 2026-12-07
 
-* An asset is named by an `AssetId`, never by the code digest `vk : Digest50` of the bushel that
-  moves it, so replacing a bushel's code leaves every balance equation unchanged
-  (`MixedJoint.commits_mapVk`).
-* A leg is either public (`PubLeg`: spec, state and operation are in the statement) or private
-  (`PrivLeg`: two state commitments and the delta vector; the state itself is not in the statement).
-  `privLeg_binding` is the binding property of the commitments, stated with an explicit collision
-  witness.
+> Refusals "WERE system interactions" — Ember, 2026-10-18
+
+A `BushelSpec` is the Lean specification of a bushel, a *class*: a state type, parameters,
+operations, a refusal type, and a transition
+`step : AuthCtx → Params → State → Op → StepOutcome Refusal (State × DeltaVec)`, with an invariant
+and its preservation proofs. An *object* is a `BushelInstance`: the id of its bushel, its own id,
+and the commitment of its state. The bushel is itself an object, an instance of `MetaBushel`
+(`PanZk.Bushel.Meta`).
+
+* **Authority.** `step` takes the verified call context (`PanZk.Bushel.Authmesh`); the era an
+  operation may compare against a deadline is `AuthCtx.verifiedEra` and no operation carries one.
+* **Refusals.** A step is `accepted` with a new state and deltas, or `refused` with a typed
+  reason. A refusal is a result, recorded like an acceptance (`PanZk.Bushel.Modality`), not the
+  absence of one.
+* **Ordering.** Every operation needs an order unless the bushel's `ConfluentClass` contains it,
+  and a `ConfluentClass` cannot be built without the proof that its operations move no value,
+  commute and are idempotent (`IConfluentStep`). The default class is empty.
+* **Deadlines.** `EraClass` says which operations read the verified era, with the proof that the
+  others do not depend on it. The default says every operation does.
+* **Conservation.** Every accepted step emits signed asset deltas (`DeltaVec`). A joint of legs
+  commits only when all legs are accepted and the deltas sum to zero per asset
+  (`MixedJoint.Commits`); this is not a product of per-object properties
+  (`conservation_not_behaviour_rectangular`).
+* An asset is named by an `AssetId`, which is the `BushelId` of the bushel that issues it, never
+  the code digest `vk : Digest50` of a leg, so replacing code leaves every balance equation
+  unchanged (`MixedJoint.commits_mapVk`).
+* A leg is public (`PubLeg`: spec, context, state and operation are in the statement) or private
+  (`PrivLeg`: two state commitments and the deltas). `privLeg_binding` is the binding property of
+  the commitments, stated with an explicit collision witness.
 * `settle_total` is the ledger form: crediting every leg's deltas to its owner changes the total
-  holding of an asset by the joint's net delta, so a committed joint leaves every total unchanged.
+  holding of an asset by the joint's net delta.
 
 `bushel Name where field := value …` is surface syntax for a `BushelSpec` definition. -/
 
@@ -32,8 +50,36 @@ structure Digest50 where
   size_eq : bytes.length = 50
   deriving DecidableEq
 
-/-- The name of an asset. It is independent of any code digest. -/
-abbrev AssetId := BitVec 64
+/-- The name of a bushel. It is assigned when the bushel is registered and never derived from
+its code. -/
+abbrev BushelId := BitVec 64
+
+/-- The name of an object among the instances of its bushel. -/
+abbrev InstanceId := BitVec 64
+
+/-- An object: which bushel it is an instance of, which instance it is, and the commitment of
+its state. -/
+structure BushelInstance where
+  bushelId : BushelId
+  instanceId : InstanceId
+  stateCommit : Digest50
+  deriving DecidableEq
+
+/-- Where the ordered history of an object is anchored. There are several, and an object can
+leave one for another (`PanZk.Bushel.Meta`). -/
+inductive OrderingDomain where
+  /-- The owner's own log. -/
+  | localPeer
+  /-- A federation with its own trust root. A root up to `staleGraceEras` eras old is still
+  accepted, with a warning. -/
+  | federation (rootId : Digest50) (staleGraceEras : UInt64)
+  /-- A checkpoint chain. -/
+  | checkpointSpine (domainId : Digest50)
+  deriving DecidableEq
+
+/-- The name of an asset: the id of the bushel that issues it. It is independent of any code
+digest. -/
+abbrev AssetId := BushelId
 
 /-- A signed change of one asset: `delta` is a two's-complement 64-bit integer, read with
 `BitVec.toInt`. -/
@@ -91,50 +137,178 @@ theorem balancedB_iff (ds : DeltaVec) : balancedB ds = true ↔ Balanced ds := b
 instance (ds : DeltaVec) : Decidable (Balanced ds) :=
   decidable_of_iff _ (balancedB_iff ds)
 
-/-- Whether an operation needs a global order. -/
+/-! ## Step outcomes -/
+
+/-- The result of a step: accepted with a value, or refused for a reason. -/
+inductive StepOutcome (R α : Type) where
+  | accepted (val : α)
+  | refused (reason : R)
+
+namespace StepOutcome
+
+variable {R α : Type}
+
+/-- The accepted value, if any. -/
+def toOption : StepOutcome R α → Option α
+  | .accepted a => some a
+  | .refused _ => none
+
+/-- The reason of a refusal, if any. -/
+def reason? : StepOutcome R α → Option R
+  | .accepted _ => none
+  | .refused r => some r
+
+/-- An optional value as an outcome, refused for `why` when absent. -/
+def ofOption (why : R) : Option α → StepOutcome R α
+  | some a => .accepted a
+  | none => .refused why
+
+@[simp] theorem toOption_accepted (a : α) : (accepted a : StepOutcome R α).toOption = some a := rfl
+
+@[simp] theorem toOption_refused (r : R) : (refused r : StepOutcome R α).toOption = none := rfl
+
+@[simp] theorem toOption_ofOption (why : R) (x : Option α) : (ofOption why x).toOption = x := by
+  cases x <;> rfl
+
+theorem ofOption_eq_accepted {why : R} {x : Option α} {a : α} :
+    ofOption why x = accepted a ↔ x = some a := by
+  cases x <;> simp [ofOption]
+
+theorem toOption_eq_some {x : StepOutcome R α} {a : α} : x.toOption = some a ↔ x = accepted a := by
+  cases x <;> simp [toOption]
+
+theorem toOption_eq_none {x : StepOutcome R α} : x.toOption = none ↔ ∃ r, x = refused r := by
+  cases x <;> simp [toOption]
+
+end StepOutcome
+
+/-! ## Steps and their classes -/
+
+/-- A transition of a bushel: the verified context, the parameters, the state and the operation
+give an outcome. -/
+abbrev StepFn (State Params Op Refusal : Type) :=
+  AuthCtx → Params → State → Op → StepOutcome Refusal (State × DeltaVec)
+
+section StepLaws
+
+variable {State Params Op Refusal : Type}
+
+/-- The state after a call; a refused call leaves the state as it was. -/
+def stepNext (step : StepFn State Params Op Refusal) (p : Params) (x : AuthCtx × Op) (s : State) :
+    State :=
+  match step x.1 p s x.2 with
+  | .accepted r => r.1
+  | .refused _ => s
+
+/-- The operations in `C` are coordination-free at parameters `p`: an accepted one emits no
+deltas, any two calls commute, and a repeated call changes nothing. -/
+structure IConfluentStep (step : StepFn State Params Op Refusal) (p : Params) (C : Op → Prop) :
+    Prop where
+  quiet : ∀ c s o s' ds, C o → step c p s o = .accepted (s', ds) → ds = []
+  comm : ∀ s (a b : AuthCtx × Op), C a.2 → C b.2 →
+    stepNext step p a (stepNext step p b s) = stepNext step p b (stepNext step p a s)
+  idem : ∀ s (a : AuthCtx × Op), C a.2 →
+    stepNext step p a (stepNext step p a s) = stepNext step p a s
+
+/-- A set of operations together with the proof that they are coordination-free. An operation is
+`@confluent` exactly when it is in the `ConfluentClass` of its bushel, so the mark cannot be put
+on an operation without this proof. -/
+structure ConfluentClass (step : StepFn State Params Op Refusal) where
+  isConfluent : Op → Bool
+  proof : ∀ p, IConfluentStep step p (fun o => isConfluent o = true)
+
+/-- No operation is coordination-free. This is the default: every operation is ordered. -/
+def emptyConfluent (step : StepFn State Params Op Refusal) : ConfluentClass step where
+  isConfluent := fun _ => false
+  proof := fun _ =>
+    ⟨by intro c s o s' ds h; simp at h, by intro s a b h; simp at h, by intro s a h; simp at h⟩
+
+/-- Which operations read the verified era, with the proof that the others give the same outcome
+at every era. -/
+structure EraClass (step : StepFn State Params Op Refusal) where
+  readsEra : Op → Bool
+  indep : ∀ (c c' : AuthCtx) p s o, readsEra o = false → c.caller = c'.caller →
+    c.grant = c'.grant → step c p s o = step c' p s o
+
+/-- Every operation reads the era. This is the default. -/
+def allEra (step : StepFn State Params Op Refusal) : EraClass step where
+  readsEra := fun _ => true
+  indep := by intro c c' p s o h; simp at h
+
+end StepLaws
+
+/-- Whether an operation needs an order. It is derived from the bushel's `ConfluentClass`
+(`BushelSpec.modality`). -/
 inductive Modality where
-  /-- Coordination-free: concurrent operations commute and are idempotent. -/
+  /-- Coordination-free: in the bushel's `ConfluentClass`. -/
   | confluent
   /-- Linear: each operation consumes the previous state commitment. -/
   | ordered
   deriving DecidableEq, Repr
 
-/-- A bushel: state, parameters, operations, a partial transition emitting conservation deltas,
-and an invariant preserved by every accepted step. -/
+/-- A bushel: state, parameters, operations, refusals, a transition emitting conservation deltas,
+its coordination-free class, its era class, the bonded cohort of an instance, and an invariant
+preserved by every accepted step. -/
 structure BushelSpec where
   State : Type
   Params : Type
   Op : Type
+  Refusal : Type
   init : Params → State
-  step : Params → State → Op → Option (State × DeltaVec)
-  modality : Op → Modality
+  step : StepFn State Params Op Refusal
+  confluent : ConfluentClass step := emptyConfluent step
+  era : EraClass step := allEra step
+  /-- The principals an instance in this state is bonded to. A caller outside it is a stranger. -/
+  cohort : Params → State → List PrincipalId := fun _ _ => []
   Inv : Params → State → Prop
   inv_init : ∀ p, Inv p (init p)
-  inv_step : ∀ p s o s' ds, Inv p s → step p s o = some (s', ds) → Inv p s'
+  inv_step : ∀ c p s o s' ds, Inv p s → step c p s o = .accepted (s', ds) → Inv p s'
 
 namespace BushelSpec
 
 variable (B : BushelSpec)
 
-/-- A sequence of operations, all of which must be accepted; the deltas are concatenated. -/
-def run (p : B.Params) : B.State → List B.Op → Option (B.State × DeltaVec)
+/-- A call: who makes it, with what authority and at what era, and the operation. -/
+abbrev Call := AuthCtx × B.Op
+
+/-- `confluent` for the operations of the bushel's `ConfluentClass`, `ordered` for all others. -/
+def modality (o : B.Op) : Modality := if B.confluent.isConfluent o then .confluent else .ordered
+
+/-- The accepted result of a step, if it was accepted. -/
+def step? (c : AuthCtx) (p : B.Params) (s : B.State) (o : B.Op) : Option (B.State × DeltaVec) :=
+  (B.step c p s o).toOption
+
+theorem step?_eq_some {c : AuthCtx} {p : B.Params} {s : B.State} {o : B.Op}
+    {r : B.State × DeltaVec} : B.step? c p s o = some r ↔ B.step c p s o = .accepted r :=
+  StepOutcome.toOption_eq_some
+
+theorem step?_eq_none {c : AuthCtx} {p : B.Params} {s : B.State} {o : B.Op} :
+    B.step? c p s o = none ↔ ∃ r, B.step c p s o = .refused r :=
+  StepOutcome.toOption_eq_none
+
+theorem inv_step? (c : AuthCtx) (p : B.Params) (s : B.State) (o : B.Op) (s' : B.State)
+    (ds : DeltaVec) (hi : B.Inv p s) (h : B.step? c p s o = some (s', ds)) : B.Inv p s' :=
+  B.inv_step c p s o s' ds hi (B.step?_eq_some.mp h)
+
+/-- A sequence of calls, all of which must be accepted; the deltas are concatenated. -/
+def run (p : B.Params) : B.State → List B.Call → Option (B.State × DeltaVec)
   | s, [] => some (s, [])
-  | s, o :: os =>
-    match B.step p s o with
+  | s, (c, o) :: os =>
+    match B.step? c p s o with
     | none => none
     | some (s1, d1) =>
       match run p s1 os with
       | none => none
       | some (s2, d2) => some (s2, d1 ++ d2)
 
-theorem inv_run (p : B.Params) : ∀ (os : List B.Op) (s s' : B.State) (ds : DeltaVec),
+theorem inv_run (p : B.Params) : ∀ (os : List B.Call) (s s' : B.State) (ds : DeltaVec),
     B.Inv p s → B.run p s os = some (s', ds) → B.Inv p s'
   | [], s, s', ds, hi, h => by
     simp only [run, Option.some.injEq, Prod.mk.injEq] at h
     exact h.1 ▸ hi
-  | o :: os, s, s', ds, hi, h => by
+  | (c, o) :: os, s, s', ds, hi, h => by
     simp only [run] at h
-    cases hs : B.step p s o with
+    cases hs : B.step? c p s o with
     | none => simp [hs] at h
     | some r =>
       obtain ⟨s1, d1⟩ := r
@@ -144,10 +318,10 @@ theorem inv_run (p : B.Params) : ∀ (os : List B.Op) (s s' : B.State) (ds : Del
       | some r2 =>
         obtain ⟨s2, d2⟩ := r2
         simp only [hr, Option.some.injEq, Prod.mk.injEq] at h
-        exact h.1 ▸ inv_run p os s1 s2 d2 (B.inv_step p s o s1 d1 hi hs) hr
+        exact h.1 ▸ inv_run p os s1 s2 d2 (B.inv_step? c p s o s1 d1 hi hs) hr
 
 /-- Every state reachable from `init` satisfies the invariant. -/
-theorem inv_reachable (p : B.Params) (os : List B.Op) (s' : B.State) (ds : DeltaVec)
+theorem inv_reachable (p : B.Params) (os : List B.Call) (s' : B.State) (ds : DeltaVec)
     (h : B.run p (B.init p) os = some (s', ds)) : B.Inv p s' :=
   B.inv_run p os _ _ _ (B.inv_init p) h
 
@@ -167,9 +341,11 @@ macro_rules
 
 /-! ## Multi-bushel joints -/
 
-/-- A public leg: the bushel's parameters, state and operation are part of the joint statement. -/
+/-- A public leg: the bushel's call context, parameters, state and operation are part of the
+joint statement. -/
 structure PubLeg where
   B : BushelSpec
+  c : AuthCtx
   p : B.Params
   s : B.State
   o : B.Op
@@ -186,18 +362,16 @@ inductive LegBody where
   | pub (l : PubLeg)
   | priv (l : PrivLeg)
 
-/-- One participant of a joint: who is credited, which code digest ran, whether the counterparty
-is outside the owner's trust boundary, and the leg itself. -/
+/-- One participant of a joint: who is credited, which code digest ran, and the leg itself. -/
 structure Leg where
   owner : Nat
   vk : Digest50
-  stranger : Bool
   body : LegBody
 
 /-- The deltas a leg contributes, when it is accepted. A public leg is accepted when its step is;
 a private leg contributes its stated deltas. -/
 def LegBody.deltas? : LegBody → Option DeltaVec
-  | .pub l => (l.B.step l.p l.s l.o).map Prod.snd
+  | .pub l => (l.B.step? l.c l.p l.s l.o).map Prod.snd
   | .priv l => some l.deltas
 
 /-- A joint of legs over several bushels. -/
@@ -312,12 +486,12 @@ structure HashCollisionWitness {α : Type} (H : α → Digest50) where
   ne : x ≠ y
   eq : H x = H y
 
-/-- `(s, o)` opens the private leg `l` of bushel `B` under the state commitment `H`: `s` has the
-consumed commitment, the step is accepted with exactly the stated deltas, and the new state has
-the created commitment. -/
+/-- `(c, s, o)` opens the private leg `l` of bushel `B` under the state commitment `H`: `s` has
+the consumed commitment, the call is accepted with exactly the stated deltas, and the new state
+has the created commitment. -/
 def PrivLeg.Opens (B : BushelSpec) (H : B.State → Digest50) (p : B.Params) (l : PrivLeg)
-    (s : B.State) (o : B.Op) : Prop :=
-  H s = l.before ∧ ∃ s', B.step p s o = some (s', l.deltas) ∧ H s' = l.after
+    (c : AuthCtx) (s : B.State) (o : B.Op) : Prop :=
+  H s = l.before ∧ ∃ s', B.step c p s o = .accepted (s', l.deltas) ∧ H s' = l.after
 
 /-- The collision two different openings of one consumed commitment exhibit. -/
 def PrivLeg.collision {B : BushelSpec} {H : B.State → Digest50} {l : PrivLeg}
@@ -328,8 +502,8 @@ def PrivLeg.collision {B : BushelSpec} {H : B.State → Digest50} {l : PrivLeg}
 /-- **Binding.** Two openings of the same private leg start from the same state, or they exhibit
 a collision of the commitment. -/
 theorem privLeg_binding (B : BushelSpec) (H : B.State → Digest50) (p : B.Params) (l : PrivLeg)
-    (s₁ s₂ : B.State) (o₁ o₂ : B.Op)
-    (h₁ : PrivLeg.Opens B H p l s₁ o₁) (h₂ : PrivLeg.Opens B H p l s₂ o₂) :
+    (c₁ c₂ : AuthCtx) (s₁ s₂ : B.State) (o₁ o₂ : B.Op)
+    (h₁ : PrivLeg.Opens B H p l c₁ s₁ o₁) (h₂ : PrivLeg.Opens B H p l c₂ s₂ o₂) :
     s₁ = s₂ ∨ Nonempty (HashCollisionWitness H) := by
   by_cases he : s₁ = s₂
   · exact .inl he
@@ -337,10 +511,10 @@ theorem privLeg_binding (B : BushelSpec) (H : B.State → Digest50) (p : B.Param
 
 /-- An opened private leg preserves its bushel's invariant. -/
 theorem privLeg_inv (B : BushelSpec) (H : B.State → Digest50) (p : B.Params) (l : PrivLeg)
-    (s : B.State) (o : B.Op) (h : PrivLeg.Opens B H p l s o) (hi : B.Inv p s) :
-    ∃ s', B.step p s o = some (s', l.deltas) ∧ H s' = l.after ∧ B.Inv p s' := by
+    (c : AuthCtx) (s : B.State) (o : B.Op) (h : PrivLeg.Opens B H p l c s o) (hi : B.Inv p s) :
+    ∃ s', B.step c p s o = .accepted (s', l.deltas) ∧ H s' = l.after ∧ B.Inv p s' := by
   obtain ⟨_, s', hs, ha⟩ := h
-  exact ⟨s', hs, ha, B.inv_step p s o s' l.deltas hi hs⟩
+  exact ⟨s', hs, ha, B.inv_step c p s o s' l.deltas hi hs⟩
 
 /-! ## The ledger form of conservation -/
 
